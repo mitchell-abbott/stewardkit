@@ -6,15 +6,15 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/condense-rules-template` | Dec 5, 2026, 4:11 PM CT | In Progress | Checkpoint & Round 1 frozen review |
+| `refactor/condense-rules-template` | Dec 5, 2026, 4:11 PM CT | Round 1 Fixes | Round 2 fresh re-review |
 
 ## Active Branch Steps & Kept Findings
 
-- Pending Round 1 frozen review on `refactor/condense-rules-template`.
+- **Round 1 Frozen Review (`1ce90cb`, Dec 5, 2026, 4:19 PM CT):** Frozen diff-scoped read-only review (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) confirmed **1 kept finding** (`F1`) and **1 out-of-bar wording nit** (logged in `docs/nits/wording.md`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `F1` | Keep | Bar #4 (Wrong docs) | Fixed (Round 1) | `src/stewardkit/templates.py:64` (and synced shims): `when matched, else switch hats per phase + isolated clean-diff review.` bound `else` to unmatched domains instead of no-subagents / single-agent fallback (`docs/intent.md` `1.11` & `1.14`); fixed to `; without subagents,`, re-synced shims, pinned regression test in `tests/test_harnesses.py`, and generalized `CHANGELOG.md` size wording (`< 3.5 KB`, down from ~4 KB wrapped). |
 
 ## Completed Branches
 

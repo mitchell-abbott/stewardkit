@@ -258,6 +258,8 @@ def test_rendered_rules_block_stays_compact_and_points_generically_to_config() -
     assert "bind delegated roles (" not in base_block
     assert "(read first, cite it)" in base_block
     assert "never invent skill-less subagents when matched" in base_block
+    assert "; without subagents, switch hats per phase + isolated clean-diff review." in base_block
+    assert "when matched, else" not in base_block
     assert "Unmatched domain: warn owner" in base_block
     assert "pause for approval if `require_specialist_skills = true`" in base_block
     assert "never merge PRs before required CI/status checks pass." in base_block
