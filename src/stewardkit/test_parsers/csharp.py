@@ -21,6 +21,7 @@ _CSHARP_LEXER_CONFIG = LexerConfig(
     single_quote_strings=True,
     csharp_verbatim_strings=True,
     csharp_raw_strings=True,
+    csharp_interpolated_strings=True,
 )
 
 _CSHARP_TEST_ATTRS = frozenset(
@@ -280,6 +281,7 @@ def discover_csharp_tests(path: Path) -> DiscoveredFileTests:
     brace_depth = 0
     type_stack: list[tuple[int, str]] = []
     type_open_braces: dict[int, str] = {}
+    after_attr_list = False
     found: list[str] = []
 
     i = 0
@@ -291,6 +293,7 @@ def discover_csharp_tests(path: Path) -> DiscoveredFileTests:
             tname = type_open_braces.pop(i, None)
             if tname is not None:
                 type_stack.append((brace_depth, tname))
+            after_attr_list = False
             i += 1
             continue
 
@@ -298,6 +301,7 @@ def discover_csharp_tests(path: Path) -> DiscoveredFileTests:
             if type_stack and type_stack[-1][0] == brace_depth:
                 type_stack.pop()
             brace_depth = max(0, brace_depth - 1)
+            after_attr_list = False
             i += 1
             continue
 
@@ -324,6 +328,7 @@ def discover_csharp_tests(path: Path) -> DiscoveredFileTests:
                 open_brace = _find_csharp_type_body_brace(tokens, name_idx + 1)
                 if open_brace is not None:
                     type_open_braces[open_brace] = tname
+                after_attr_list = False
                 i = name_idx + 1
                 continue
 
@@ -332,25 +337,34 @@ def discover_csharp_tests(path: Path) -> DiscoveredFileTests:
             after_attr = skip_balanced(tokens, i, "[", "]")
             if after_attr is not None:
                 at_member_depth = not type_stack or type_stack[-1][0] == brace_depth
-                prev_is_indexing = i > 0 and (
-                    tokens[i - 1].kind == "IDENT"
-                    or (tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value in {")", "]"})
+                prev_is_indexing = (
+                    not after_attr_list
+                    and i > 0
+                    and (
+                        tokens[i - 1].kind == "IDENT"
+                        or (tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value in {")", "]"})
+                    )
                 )
-                if (
-                    at_member_depth
-                    and not prev_is_indexing
-                    and _attribute_list_has_test_attr(tokens, i, after_attr)
-                ):
-                    method_name, next_pos = _scan_csharp_method_after_test_attr(tokens, after_attr)
-                    if method_name is not None:
-                        prefix = [name for _depth, name in type_stack]
-                        qual = ".".join((*prefix, method_name)) if prefix else method_name
-                        found.append(qual)
-                        i = next_pos
-                        continue
+                if at_member_depth and not prev_is_indexing:
+                    if _attribute_list_has_test_attr(tokens, i, after_attr):
+                        method_name, next_pos = _scan_csharp_method_after_test_attr(
+                            tokens, after_attr
+                        )
+                        if method_name is not None:
+                            prefix = [name for _depth, name in type_stack]
+                            qual = ".".join((*prefix, method_name)) if prefix else method_name
+                            found.append(qual)
+                            after_attr_list = False
+                            i = next_pos
+                            continue
+                    after_attr_list = True
+                    i = after_attr
+                    continue
+                after_attr_list = False
                 i = after_attr
                 continue
 
+        after_attr_list = False
         i += 1
 
     return DiscoveredFileTests(literal_tests=found)

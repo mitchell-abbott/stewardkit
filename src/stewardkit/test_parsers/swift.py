@@ -22,6 +22,7 @@ _SWIFT_LEXER_CONFIG = LexerConfig(
     single_quote_strings=False,
     triple_quote_strings=True,
     swift_extended_strings=True,
+    swift_interpolated_strings=True,
 )
 
 _SWIFT_TYPE_KEYWORDS = frozenset({"class", "struct", "actor"})
@@ -176,14 +177,17 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
             i = after_annot
             continue
 
-        # Type declarations: `class`, `struct`, `actor` (skipping `class func` / `class var`)
+        # Type declarations: `class`, `struct`, `actor` (skipping `class func`, `class override func`, etc.)
         if (
             tk.kind == "IDENT"
             and tk.value in _SWIFT_TYPE_KEYWORDS
             and (i == 0 or not (tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value in {".", ":"}))
             and i + 1 < total
             and tokens[i + 1].kind == "IDENT"
-            and not (tk.value == "class" and tokens[i + 1].value in _SWIFT_CLASS_MEMBER_KEYWORDS)
+            and not (
+                tk.value == "class"
+                and tokens[i + 1].value in (_SWIFT_CLASS_MEMBER_KEYWORDS | _SWIFT_FUNC_MODIFIERS)
+            )
         ):
             tname = tokens[i + 1].value
             is_class = tk.value == "class"

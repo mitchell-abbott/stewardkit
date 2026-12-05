@@ -6,15 +6,20 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/test-parity-c-family-languages` | Dec 5, 2026, 5:11 PM CT | In Progress | Checkpoint & Round 1 frozen review |
+| `feat/test-parity-c-family-languages` | Dec 5, 2026, 5:11 PM CT | Round 1 Fixes | Round 2 fresh re-review |
 
 ## Active Branch Steps & Kept Findings
 
-- Pending Round 1 frozen review on `feat/test-parity-c-family-languages`.
+- **Round 1 Frozen Review (`d322d0f`, Dec 5, 2026, 5:38 PM CT):** Two parallel frozen diff-scoped read-only reviews (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) confirmed **6 kept findings** (`F1`–`F6`, all `Bar #1` bugs) and out-of-bar nits (logged in `docs/nits/refactor.md`, `docs/nits/coverage.md`, and `docs/nits/wording.md`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `F1` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/csharp.py`: stacked attributes with a non-test attribute before `[Fact]`/`[Theory]`/`[Test]`/`[TestMethod]` dropped because `prev_is_indexing` included `"]"`. |
+| `F2` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/_c_family.py`: interpolated strings with nested quotes and braces (`C#`, `Kotlin`, `Swift`, `PHP`) corrupted brace depth or leaked tokens. |
+| `F3` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/_c_family.py`: Kotlin `"""..."""` raw strings ending in extra quotes (`""""hello""""`) left a stray `"` swallowing the rest of the file. |
+| `F4` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/_c_family.py`: `skip_angle_brackets` ignored `=>` but not `->`, dropping Rust/Kotlin/Swift generic tests with function/closure bounds. |
+| `F5` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/swift.py`: `class <modifier> func test*()` (`class override/final/private func`) misparsed as nested class declarations, causing false-positive XCTest discovery. |
+| `F6` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/php.py`: PHP 8 `new readonly class extends` / `new #[Attr] class extends` pushed `"extends"` onto `class_stack`, emitting false-positive tests. |
 
 ## Completed Branches
 

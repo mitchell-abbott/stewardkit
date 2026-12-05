@@ -105,6 +105,8 @@ def test_rust_discovery_handles_attributes_mod_nesting_lifetimes_raw_strings_and
         "    fn adds_cases(a: i32, b: i32) { let _ = (a, b); }\n\n"
         "    #[wasm_bindgen_test]\n"
         "    pub unsafe extern \"C\" fn wasm_entry() {}\n\n"
+        "    #[test]\n"
+        "    fn checks_callback<F: Fn(i32) -> i32>() {}\n\n"
         "    mod nested {\n"
         "        #[sqlx::test]\n"
         "        async fn queries_db() {}\n"
@@ -121,6 +123,7 @@ def test_rust_discovery_handles_attributes_mod_nesting_lifetimes_raw_strings_and
         "tests.checks_rstest",
         "tests.adds_cases",
         "tests.wasm_entry",
+        "tests.checks_callback",
         "tests.nested.queries_db",
     ]
 
@@ -194,9 +197,16 @@ def test_kotlin_discovery_handles_annotations_backtick_names_and_top_level_funct
         "fun topLevelSmoke() {}\n\n"
         "class CalcSpec {\n"
         "    private val kClass = InputRow::class\n"
-        "    private val anon = object : Runnable { override fun run() {} }\n\n"
+        "    private val anon = object : Runnable { override fun run() {} }\n"
+        '    private val interp = "brace ${x ?: "}"}"\n'
+        '    private val quoted1 = """"hello""""\n'
+        '    private val quoted2 = """say "hi""""\n\n'
+        "    @Test\n"
+        "    fun afterTrailingQuotes() {}\n\n"
         "    @Test\n"
         "    fun `should calculate total with spaces`() {}\n\n"
+        "    @Test\n"
+        "    fun <T : (Int) -> Unit> handlesLambda() {}\n\n"
         "    @org.junit.jupiter.api.ParameterizedTest\n"
         "    suspend fun <T> handlesGenericSuspend(value: T) {}\n\n"
         "    fun helperNotATest() {}\n\n"
@@ -211,7 +221,9 @@ def test_kotlin_discovery_handles_annotations_backtick_names_and_top_level_funct
     assert found.dynamic_count == 0
     assert found.literal_tests == [
         "topLevelSmoke",
+        "CalcSpec.afterTrailingQuotes",
         "CalcSpec.should calculate total with spaces",
+        "CalcSpec.handlesLambda",
         "CalcSpec.handlesGenericSuspend",
         "CalcSpec.NestedCases.repeatsCleanly",
     ]
@@ -238,7 +250,23 @@ def test_csharp_discovery_handles_xunit_nunit_mstest_verbatim_raw_strings_and_co
         "    public void ChargesCard()\n"
         "    {\n"
         "        var idx = items[Test].Foo.Bar(1);\n"
+        "        var idx2 = arr[0][Fact];\n"
+        '        var interp = $"brace {x ?? "}"} and {{escaped}}";\n'
+        '        var vinterp = $@"brace {x ?? "}"} ""quoted""";\n'
+        '        var rinterp = $$"""brace {{x ?? "}"}} end""";\n'
         "    }\n\n"
+        '    [Trait("Category", "Unit")]\n'
+        "    [Fact]\n"
+        "    public void StackedTraitBeforeFact() {}\n\n"
+        "    [InlineData(1)]\n"
+        "    [Theory]\n"
+        "    public void StackedInlineDataBeforeTheory(int x) {}\n\n"
+        '    [Category("Slow")]\n'
+        "    [Test]\n"
+        "    public void StackedCategoryBeforeNUnitTest() {}\n\n"
+        '    [TestCategory("CI")]\n'
+        "    [TestMethod]\n"
+        "    public void StackedTestCategoryBeforeMsTest() {}\n\n"
         "    [method: Xunit.TheoryAttribute]\n"
         "    [InlineData(1)]\n"
         "    [InlineData(2)]\n"
@@ -263,6 +291,10 @@ def test_csharp_discovery_handles_xunit_nunit_mstest_verbatim_raw_strings_and_co
     assert found.dynamic_count == 0
     assert found.literal_tests == [
         "BillingTests.ChargesCard",
+        "BillingTests.StackedTraitBeforeFact",
+        "BillingTests.StackedInlineDataBeforeTheory",
+        "BillingTests.StackedCategoryBeforeNUnitTest",
+        "BillingTests.StackedTestCategoryBeforeMsTest",
         "BillingTests.ComputesAsync",
         "BillingTests.AddsPairs",
         "BillingTests.ReturnsTuple",
@@ -285,7 +317,13 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
         "func topLevelSwiftTesting() async throws {}\n\n"
         "final class AccountTests: XCTestCase {\n"
         "    class func testClassModifierIgnored() {}\n"
-        "    func testDeposit() {}\n"
+        "    class override func testHelperOverride() {}\n"
+        "    class final func testHelperFinal() {}\n"
+        "    class private func testHelperPrivate() {}\n"
+        "    class fileprivate func testHelperFilePrivate() {}\n"
+        "    class public func testHelperPublic() {}\n"
+        "    class dynamic func testHelperDynamic() {}\n"
+        '    func testDeposit() { let msg = "val \\(x ?? "{")" }\n'
         "    func testWithdrawAsync() async throws {}\n"
         "    private func testPrivateHelperIgnored() {}\n"
         "    fileprivate func testFilePrivateHelperIgnored() {}\n"
@@ -298,6 +336,8 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
         '    @Testing.Test("checks balance", arguments: [1, 2])\n'
         "    @MainActor\n"
         "    func checksBalance(value: Int) async {}\n\n"
+        "    @Test\n"
+        "    func checksClosure<F: () -> Void>() {}\n\n"
         "    func testNotXCTestCaseIgnored() {}\n"
         "}\n\n"
         "actor SyncActorTests {\n"
@@ -315,6 +355,7 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
         "AccountTests.testWithdrawAsync",
         "AccountTests.testBothAnnotationsEmittedOnce",
         "LedgerSuite.checksBalance",
+        "LedgerSuite.checksClosure",
         "SyncActorTests.syncsState",
     ]
 
@@ -333,7 +374,15 @@ def test_php_discovery_handles_phpunit_attributes_docblocks_and_pest_literal_and
         "EOT;\n\n"
         "final class CartTest extends TestCase\n"
         "{\n"
-        "    public function testAddsItem(): void {}\n"
+        "    public function testAddsItem(): void {\n"
+        '        $interp = "{$arr["{"]}";\n'
+        "        $anon1 = new readonly class extends Base {\n"
+        "            public function testHelper(): void {}\n"
+        "        };\n"
+        "        $anon2 = new #[SomeAttr] class extends Base {\n"
+        "            public function testHelper2(): void {}\n"
+        "        };\n"
+        "    }\n"
         "    function testImplicitPublic(): void {}\n"
         "    private function testPrivateHelperIgnored(): void {}\n"
         "    protected function testProtectedHelperIgnored(): void {}\n\n"
@@ -366,6 +415,7 @@ def test_php_discovery_handles_phpunit_attributes_docblocks_and_pest_literal_and
         "<?php\n"
         "# test('hash commented pest ignored', function () {});\n"
         "function buildCase() { $obj->test('method call ignored', fn() => true); }\n"
+        '$nested = "{$arr["test(\'fake\', fn() => true)"]}";\n'
         "test('charges checkout total', function () {});\n"
         'it("sends receipt email", fn () => expect(true)->toBeTrue());\n'
         "it('supports todo chain')->todo();\n"

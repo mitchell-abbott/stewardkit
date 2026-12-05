@@ -29,6 +29,7 @@ _KOTLIN_LEXER_CONFIG = LexerConfig(
     triple_quote_strings=True,
     triple_quote_raw=True,
     backtick_identifiers=True,
+    kotlin_interpolated_strings=True,
 )
 
 _JVM_TEST_ANNOTATIONS = frozenset(

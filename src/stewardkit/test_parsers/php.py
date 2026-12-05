@@ -22,12 +22,14 @@ _PHP_LEXER_CONFIG = LexerConfig(
     single_quote_strings=True,
     php_heredoc=True,
     allow_dollar_ident=True,
+    php_interpolated_strings=True,
 )
 
 _PHP_DOCBLOCK_TEST_RE = re.compile(r"(?:^|[\s*])@test(?:\s|$)", re.MULTILINE)
 _PHP_VISIBILITY_MODIFIERS = frozenset({"public", "protected", "private"})
 _PHP_OTHER_MODIFIERS = frozenset({"static", "final", "abstract"})
 _PHP_PEST_SKIP_PREV_IDENTS = frozenset({"function", "class", "new", "extends", "implements"})
+_PHP_ANON_CLASS_CONTINUATIONS = frozenset({"extends", "implements"})
 
 
 def is_php_test_file(path: Path, rel_posix: str) -> bool:
@@ -76,6 +78,37 @@ def _php_attribute_has_test(
             continue
         break
 
+    return False
+
+
+def _is_preceded_by_php_new(tokens: Sequence[Token], class_idx: int) -> bool:
+    """Return True if `class` at `class_idx` is an anonymous `new [#[...]] [readonly] class`."""
+    pos = class_idx - 1
+    while pos >= 0:
+        tk = tokens[pos]
+        if tk.kind == "IDENT" and tk.value.lower() == "readonly":
+            pos -= 1
+            continue
+        if tk.kind == "PUNCT" and tk.value == "]":
+            depth = 1
+            scan = pos - 1
+            while scan >= 0 and depth > 0:
+                if tokens[scan].kind == "PUNCT":
+                    if tokens[scan].value == "]":
+                        depth += 1
+                    elif tokens[scan].value == "[":
+                        depth -= 1
+                scan -= 1
+            if (
+                depth == 0
+                and scan >= 0
+                and tokens[scan].kind == "PUNCT"
+                and tokens[scan].value == "#"
+            ):
+                pos = scan - 1
+                continue
+            return False
+        return tk.kind == "IDENT" and tk.value.lower() == "new"
     return False
 
 
@@ -206,14 +239,15 @@ def discover_php_tests(path: Path) -> DiscoveredFileTests:
             i += 2
             continue
 
-        # Class declaration (ignoring `Foo::class` and anonymous `new class`)
+        # Class declaration (ignoring `Foo::class` and anonymous `new [#[...]] [readonly] class`)
         if (
             tk.kind == "IDENT"
-            and tk.value == "class"
+            and tk.value.lower() == "class"
             and (i == 0 or not (tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value == ":"))
-            and (i == 0 or not (tokens[i - 1].kind == "IDENT" and tokens[i - 1].value == "new"))
+            and not _is_preceded_by_php_new(tokens, i)
             and i + 1 < total
             and tokens[i + 1].kind == "IDENT"
+            and tokens[i + 1].value.lower() not in _PHP_ANON_CLASS_CONTINUATIONS
         ):
             cname = tokens[i + 1].value
             open_brace = _find_php_body_brace(tokens, i + 2)

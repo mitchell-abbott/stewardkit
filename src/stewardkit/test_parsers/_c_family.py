@@ -42,6 +42,10 @@ class LexerConfig:
     swift_extended_strings: bool = False
     php_heredoc: bool = False
     allow_dollar_ident: bool = False
+    csharp_interpolated_strings: bool = False
+    kotlin_interpolated_strings: bool = False
+    swift_interpolated_strings: bool = False
+    php_interpolated_strings: bool = False
 
 
 _C_ESCAPES = {
@@ -230,6 +234,438 @@ def _scan_escaped_quote(source: str, start: int, quote: str) -> tuple[int, str, 
     return n, source[start + 1 : n], newlines
 
 
+def _scan_swift_extended_string(
+    source: str,
+    start: int,
+    cfg: LexerConfig,
+) -> tuple[int, str, int] | None:
+    """Scan Swift extended string literals `#"..."#`, `#\"\"\"...\"\"\"#`, `##"..."##`."""
+    n = len(source)
+    p = start
+    while p < n and source[p] == "#":
+        p += 1
+    hashes = p - start
+    if hashes == 0 or p >= n or source[p] != '"':
+        return None
+
+    esc_prefix = "\\" + ("#" * hashes)
+    interp_prefix = esc_prefix + "("
+    if source.startswith('"""', p):
+        closing = '"""' + ("#" * hashes)
+        j = p + 3
+        newlines = 0
+        while j < n:
+            if cfg.swift_interpolated_strings and source.startswith(interp_prefix, j):
+                j, added = _scan_interpolation_expr(source, j + len(interp_prefix), "(", ")", cfg)
+                newlines += added
+                continue
+            if source.startswith(esc_prefix, j):
+                if j + len(esc_prefix) < n and source[j + len(esc_prefix)] == "\n":
+                    newlines += 1
+                j += len(esc_prefix) + 1
+                continue
+            if source.startswith(closing, j):
+                return j + len(closing), source[p + 3 : j], newlines
+            if source[j] == "\n":
+                newlines += 1
+            j += 1
+        return n, source[p + 3 :], newlines
+
+    closing = '"' + ("#" * hashes)
+    j = p + 1
+    newlines = 0
+    while j < n:
+        if cfg.swift_interpolated_strings and source.startswith(interp_prefix, j):
+            j, added = _scan_interpolation_expr(source, j + len(interp_prefix), "(", ")", cfg)
+            newlines += added
+            continue
+        if source.startswith(esc_prefix, j):
+            if j + len(esc_prefix) < n and source[j + len(esc_prefix)] == "\n":
+                newlines += 1
+            j += len(esc_prefix) + 1
+            continue
+        if source.startswith(closing, j):
+            return j + len(closing), source[p + 1 : j], newlines
+        if source[j] == "\n":
+            return j + 1, source[p + 1 : j], newlines + 1
+        j += 1
+    return n, source[p + 1 :], newlines
+
+
+def _scan_csharp_raw_string(
+    source: str,
+    start: int,
+    cfg: LexerConfig,
+) -> tuple[int, str, int] | None:
+    """Scan C# 11+ raw string literals `\"\"\"...\"\"\"`, `$\"\"\"...\"\"\"`, `$$\"\"\"...\"\"\"`."""
+    n = len(source)
+    p = start
+    while p < n and source[p] == "$":
+        p += 1
+    dollar_count = p - start
+    q_start = p
+    while p < n and source[p] == '"':
+        p += 1
+    q_count = p - q_start
+    if q_count < 3:
+        return None
+
+    closing = '"' * q_count
+    if dollar_count == 0 or not cfg.csharp_interpolated_strings:
+        end = source.find(closing, p)
+        if end == -1:
+            body = source[p:]
+            return n, body, body.count("\n")
+        body = source[p:end]
+        return end + q_count, body, body.count("\n")
+
+    j = p
+    newlines = 0
+    while j < n:
+        if source.startswith(closing, j):
+            return j + q_count, source[p:j], newlines
+        if source[j] == "{":
+            brace_end = j
+            while brace_end < n and source[brace_end] == "{":
+                brace_end += 1
+            run_len = brace_end - j
+            if run_len >= dollar_count:
+                j, added = _scan_interpolation_expr(
+                    source,
+                    brace_end,
+                    "{",
+                    "}",
+                    cfg,
+                    initial_depth=dollar_count,
+                )
+                newlines += added
+                continue
+            j = brace_end
+            continue
+        if source[j] == "\n":
+            newlines += 1
+        j += 1
+    return n, source[p:], newlines
+
+
+def _scan_csharp_verbatim_string(
+    source: str,
+    start: int,
+    cfg: LexerConfig,
+) -> tuple[int, str, int] | None:
+    """Scan C# verbatim strings `@"..."`, `$@"..."`, `@$"..."` (with interpolation when prefixed by `$`)."""
+    is_interpolated = False
+    if source.startswith('@"', start):
+        quote_pos = start + 1
+    elif source.startswith(('$@"', '@$"'), start):
+        quote_pos = start + 2
+        is_interpolated = cfg.csharp_interpolated_strings
+    else:
+        return None
+
+    n = len(source)
+    j = quote_pos + 1
+    newlines = 0
+    out_chars: list[str] = []
+    while j < n:
+        c = source[j]
+        if c == '"':
+            if j + 1 < n and source[j + 1] == '"':
+                out_chars.append('"')
+                j += 2
+                continue
+            return j + 1, "".join(out_chars), newlines
+        if is_interpolated and c == "{":
+            if j + 1 < n and source[j + 1] == "{":
+                out_chars.append("{{")
+                j += 2
+                continue
+            expr_end, added = _scan_interpolation_expr(source, j + 1, "{", "}", cfg)
+            out_chars.append(source[j:expr_end])
+            newlines += added
+            j = expr_end
+            continue
+        if is_interpolated and c == "}" and j + 1 < n and source[j + 1] == "}":
+            out_chars.append("}}")
+            j += 2
+            continue
+        if c == "\n":
+            newlines += 1
+        out_chars.append(c)
+        j += 1
+    return n, "".join(out_chars), newlines
+
+
+def _scan_csharp_interpolated_string(
+    source: str,
+    start: int,
+    cfg: LexerConfig,
+) -> tuple[int, str, int] | None:
+    """Scan C# interpolated double-quoted strings `$"..."` with nested `{...}` expression handling."""
+    if not source.startswith('$"', start) or source.startswith('$"""', start):
+        return None
+    n = len(source)
+    j = start + 2
+    newlines = 0
+    while j < n:
+        c = source[j]
+        if c == "\\":
+            if j + 1 < n and source[j + 1] == "\n":
+                newlines += 1
+            j += 2
+            continue
+        if c == '"':
+            return j + 1, source[start + 2 : j], newlines
+        if c == "{":
+            if j + 1 < n and source[j + 1] == "{":
+                j += 2
+                continue
+            j, added = _scan_interpolation_expr(source, j + 1, "{", "}", cfg)
+            newlines += added
+            continue
+        if c == "}" and j + 1 < n and source[j + 1] == "}":
+            j += 2
+            continue
+        if c == "\n":
+            newlines += 1
+        j += 1
+    return n, source[start + 2 :], newlines
+
+
+def _scan_triple_quote_string(
+    source: str,
+    start: int,
+    cfg: LexerConfig,
+) -> tuple[int, str, int] | None:
+    """Scan Java/Kotlin/Swift `\"\"\"...\"\"\"` multiline strings (with trailing quotes & interpolation)."""
+    if not source.startswith('"""', start):
+        return None
+    n = len(source)
+    j = start + 3
+    newlines = 0
+
+    if cfg.triple_quote_raw:
+        while j < n:
+            if cfg.kotlin_interpolated_strings and source.startswith("${", j):
+                j, added = _scan_interpolation_expr(source, j + 2, "{", "}", cfg)
+                newlines += added
+                continue
+            if source.startswith('"""', j):
+                run_end = j + 3
+                while run_end < n and source[run_end] == '"':
+                    run_end += 1
+                return run_end, source[start + 3 : run_end - 3], newlines
+            if source[j] == "\n":
+                newlines += 1
+            j += 1
+        return n, source[start + 3 :], newlines
+
+    while j < n:
+        c = source[j]
+        if cfg.swift_interpolated_strings and c == "\\" and j + 1 < n and source[j + 1] == "(":
+            j, added = _scan_interpolation_expr(source, j + 2, "(", ")", cfg)
+            newlines += added
+            continue
+        if c == "\\":
+            if j + 1 < n and source[j + 1] == "\n":
+                newlines += 1
+            j += 2
+            continue
+        if source.startswith('"""', j):
+            return j + 3, source[start + 3 : j], newlines
+        if c == "\n":
+            newlines += 1
+        j += 1
+    return n, source[start + 3 :], newlines
+
+
+def _scan_double_quoted_string(
+    source: str,
+    start: int,
+    cfg: LexerConfig,
+) -> tuple[int, str, int, bool]:
+    """Scan a double-quoted string with optional Kotlin/Swift/PHP interpolation handling."""
+    if not (
+        cfg.kotlin_interpolated_strings
+        or cfg.swift_interpolated_strings
+        or cfg.php_interpolated_strings
+    ):
+        end_pos, raw_body, nl_count = _scan_escaped_quote(source, start, '"')
+        is_php_dyn = cfg.php_heredoc and _has_php_interpolation(raw_body)
+        return end_pos, raw_body, nl_count, is_php_dyn
+
+    n = len(source)
+    j = start + 1
+    newlines = 0
+    has_php_interp = False
+
+    while j < n:
+        c = source[j]
+        if cfg.swift_interpolated_strings and c == "\\" and j + 1 < n and source[j + 1] == "(":
+            j, added = _scan_interpolation_expr(source, j + 2, "(", ")", cfg)
+            newlines += added
+            continue
+        if c == "\\":
+            if j + 1 < n and source[j + 1] == "\n":
+                newlines += 1
+            j += 2
+            continue
+        if c == '"':
+            return j + 1, source[start + 1 : j], newlines, has_php_interp
+        if cfg.kotlin_interpolated_strings and c == "$" and j + 1 < n and source[j + 1] == "{":
+            j, added = _scan_interpolation_expr(source, j + 2, "{", "}", cfg)
+            newlines += added
+            continue
+        if cfg.php_interpolated_strings:
+            if c == "{" and j + 1 < n and source[j + 1] == "$":
+                has_php_interp = True
+                j, added = _scan_interpolation_expr(source, j + 1, "{", "}", cfg)
+                newlines += added
+                continue
+            if c == "$" and j + 1 < n and source[j + 1] == "{":
+                has_php_interp = True
+                j, added = _scan_interpolation_expr(source, j + 2, "{", "}", cfg)
+                newlines += added
+                continue
+            if c == "$" and j + 1 < n and (source[j + 1].isalpha() or source[j + 1] == "_"):
+                has_php_interp = True
+                j += 1
+                continue
+        if c == "\n":
+            newlines += 1
+        j += 1
+
+    return n, source[start + 1 : n], newlines, has_php_interp
+
+
+def _try_scan_nested_string(
+    source: str,
+    start: int,
+    cfg: LexerConfig,
+) -> tuple[int, int] | None:
+    """Scan any string/char literal appearing inside an interpolation expression."""
+    ch = source[start]
+
+    if cfg.swift_extended_strings and ch == "#":
+        res = _scan_swift_extended_string(source, start, cfg)
+        if res is not None:
+            return res[0], res[2]
+
+    if cfg.csharp_raw_strings and ch in {'"', "$"}:
+        res = _scan_csharp_raw_string(source, start, cfg)
+        if res is not None:
+            return res[0], res[2]
+
+    if cfg.csharp_verbatim_strings and ch in {"@", "$"}:
+        res = _scan_csharp_verbatim_string(source, start, cfg)
+        if res is not None:
+            return res[0], res[2]
+
+    if cfg.csharp_interpolated_strings and ch == "$":
+        res = _scan_csharp_interpolated_string(source, start, cfg)
+        if res is not None:
+            return res[0], res[2]
+
+    if cfg.triple_quote_strings and ch == '"' and source.startswith('"""', start):
+        res = _scan_triple_quote_string(source, start, cfg)
+        if res is not None:
+            return res[0], res[2]
+
+    if ch == '"':
+        end_pos, _raw, nl_count, _dyn = _scan_double_quoted_string(source, start, cfg)
+        return end_pos, nl_count
+
+    if cfg.single_quote_strings and ch == "'":
+        end_pos, _raw, nl_count = _scan_escaped_quote(source, start, "'")
+        return end_pos, nl_count
+
+    return None
+
+
+def _scan_interpolation_expr(
+    source: str,
+    start: int,
+    open_delim: str,
+    close_delim: str,
+    cfg: LexerConfig,
+    initial_depth: int = 1,
+) -> tuple[int, int]:
+    """Scan inside a string interpolation expression until balanced delimiter depth returns to 0."""
+    n = len(source)
+    j = start
+    depth = initial_depth
+    newlines = 0
+
+    while j < n and depth > 0:
+        c = source[j]
+        if c == "\n":
+            newlines += 1
+            j += 1
+            continue
+
+        # Line comment `// ...`
+        if c == "/" and j + 1 < n and source[j + 1] == "/":
+            nl = source.find("\n", j + 2)
+            if nl == -1:
+                return n, newlines
+            newlines += 1
+            j = nl + 1
+            continue
+
+        # Block comment `/* ... */`
+        if c == "/" and j + 1 < n and source[j + 1] == "*":
+            if cfg.nested_block_comments:
+                cdepth = 1
+                j += 2
+                while j < n and cdepth > 0:
+                    if source[j] == "/" and j + 1 < n and source[j + 1] == "*":
+                        cdepth += 1
+                        j += 2
+                    elif source[j] == "*" and j + 1 < n and source[j + 1] == "/":
+                        cdepth -= 1
+                        j += 2
+                    else:
+                        if source[j] == "\n":
+                            newlines += 1
+                        j += 1
+                continue
+            end = source.find("*/", j + 2)
+            if end == -1:
+                newlines += source[j:].count("\n")
+                return n, newlines
+            newlines += source[j : end + 2].count("\n")
+            j = end + 2
+            continue
+
+        # PHP `#` line comment (preserving `#[`)
+        if cfg.hash_line_comments and c == "#" and not (j + 1 < n and source[j + 1] == "["):
+            nl = source.find("\n", j + 1)
+            if nl == -1:
+                return n, newlines
+            newlines += 1
+            j = nl + 1
+            continue
+
+        nested = _try_scan_nested_string(source, j, cfg)
+        if nested is not None:
+            j, added_nl = nested
+            newlines += added_nl
+            continue
+
+        if c == open_delim:
+            depth += 1
+            j += 1
+            continue
+        if c == close_delim:
+            depth -= 1
+            j += 1
+            continue
+
+        j += 1
+
+    return j, newlines
+
+
 def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[Token]:
     """Tokenize C-family source code while stripping comments and preserving string/char boundaries."""
     cfg = config or LexerConfig()
@@ -311,56 +747,12 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
 
         # Swift extended string delimiters: `#"..."#`, `#"""..."""#`, `##"..."##`
         if cfg.swift_extended_strings and ch == "#":
-            p = i
-            while p < n and source[p] == "#":
-                p += 1
-            hashes = p - i
-            if p < n and source[p] == '"':
-                start_line = line
-                if source.startswith('"""', p):
-                    closing = '"""' + ("#" * hashes)
-                    j = p + 3
-                    esc_prefix = "\\" + ("#" * hashes)
-                    while j < n:
-                        if source.startswith(esc_prefix, j):
-                            j += len(esc_prefix) + 1
-                            continue
-                        if source.startswith(closing, j):
-                            body = source[p + 3 : j]
-                            line += body.count("\n")
-                            tokens.append(Token("RAW_STRING", body, start_line))
-                            i = j + len(closing)
-                            break
-                        j += 1
-                    else:
-                        body = source[p + 3 :]
-                        line += body.count("\n")
-                        tokens.append(Token("RAW_STRING", body, start_line))
-                        i = n
-                    continue
-                closing = '"' + ("#" * hashes)
-                j = p + 1
-                esc_prefix = "\\" + ("#" * hashes)
-                while j < n:
-                    if source.startswith(esc_prefix, j):
-                        j += len(esc_prefix) + 1
-                        continue
-                    if source.startswith(closing, j):
-                        body = source[p + 1 : j]
-                        line += body.count("\n")
-                        tokens.append(Token("RAW_STRING", body, start_line))
-                        i = j + len(closing)
-                        break
-                    if source[j] == "\n":
-                        line += 1
-                        i = j + 1
-                        break
-                    j += 1
-                else:
-                    body = source[p + 1 :]
-                    line += body.count("\n")
-                    tokens.append(Token("RAW_STRING", body, start_line))
-                    i = n
+            swift_ext = _scan_swift_extended_string(source, i, cfg)
+            if swift_ext is not None:
+                end_pos, body, nl_count = swift_ext
+                tokens.append(Token("RAW_STRING", body, line))
+                line += nl_count
+                i = end_pos
                 continue
 
         # PHP heredoc / nowdoc `<<<EOF ... EOF`
@@ -380,56 +772,22 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
 
         # C# raw string literals: `"""..."""`, `""""...""""`, `$"""..."""`, `$$"""..."""`
         if cfg.csharp_raw_strings and ch in {'"', "$"}:
-            p = i
-            while p < n and source[p] == "$":
-                p += 1
-            q_start = p
-            while p < n and source[p] == '"':
-                p += 1
-            q_count = p - q_start
-            if q_count >= 3:
-                start_line = line
-                closing = '"' * q_count
-                end = source.find(closing, p)
-                if end == -1:
-                    body = source[p:]
-                    line += body.count("\n")
-                    tokens.append(Token("RAW_STRING", body, start_line))
-                    i = n
-                else:
-                    # Consume trailing extra quotes if closing has exact run
-                    body = source[p:end]
-                    line += body.count("\n")
-                    tokens.append(Token("RAW_STRING", body, start_line))
-                    i = end + q_count
+            cs_raw = _scan_csharp_raw_string(source, i, cfg)
+            if cs_raw is not None:
+                end_pos, body, nl_count = cs_raw
+                tokens.append(Token("RAW_STRING", body, line))
+                line += nl_count
+                i = end_pos
                 continue
 
         # C# verbatim strings: `@"..."`, `$@"..."`, `@$"..."`
         if cfg.csharp_verbatim_strings and ch in {"@", "$"}:
-            quote_pos: int | None = None
-            if source.startswith('@"', i):
-                quote_pos = i + 1
-            elif source.startswith(('$@"', '@$"'), i):
-                quote_pos = i + 2
-            if quote_pos is not None:
-                start_line = line
-                j = quote_pos + 1
-                out_chars: list[str] = []
-                while j < n:
-                    c = source[j]
-                    if c == '"':
-                        if j + 1 < n and source[j + 1] == '"':
-                            out_chars.append('"')
-                            j += 2
-                            continue
-                        j += 1
-                        break
-                    if c == "\n":
-                        line += 1
-                    out_chars.append(c)
-                    j += 1
-                tokens.append(Token("RAW_STRING", "".join(out_chars), start_line))
-                i = j
+            cs_verb = _scan_csharp_verbatim_string(source, i, cfg)
+            if cs_verb is not None:
+                end_pos, body, nl_count = cs_verb
+                tokens.append(Token("RAW_STRING", body, line))
+                line += nl_count
+                i = end_pos
                 continue
             # C# verbatim identifier `@class`, `@event`
             if ch == "@" and i + 1 < n and (source[i + 1].isalpha() or source[i + 1] == "_"):
@@ -440,41 +798,25 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
                 i = j
                 continue
 
+        # C# interpolated string `$"..."`
+        if cfg.csharp_interpolated_strings and ch == "$":
+            cs_interp = _scan_csharp_interpolated_string(source, i, cfg)
+            if cs_interp is not None:
+                end_pos, body, nl_count = cs_interp
+                tokens.append(Token("STRING", decode_c_string(body), line))
+                line += nl_count
+                i = end_pos
+                continue
+
         # Java / Kotlin / Swift `"""..."""` multiline strings
         if cfg.triple_quote_strings and ch == '"' and source.startswith('"""', i):
-            start_line = line
-            j = i + 3
-            if cfg.triple_quote_raw:
-                end = source.find('"""', j)
-                if end == -1:
-                    body = source[j:]
-                    line += body.count("\n")
-                    tokens.append(Token("RAW_STRING", body, start_line))
-                    i = n
-                else:
-                    body = source[j:end]
-                    line += body.count("\n")
-                    tokens.append(Token("RAW_STRING", body, start_line))
-                    i = end + 3
+            triple = _scan_triple_quote_string(source, i, cfg)
+            if triple is not None:
+                end_pos, body, nl_count = triple
+                tokens.append(Token("RAW_STRING", body, line))
+                line += nl_count
+                i = end_pos
                 continue
-            while j < n:
-                if source[j] == "\\":
-                    if j + 1 < n and source[j + 1] == "\n":
-                        line += 1
-                    j += 2
-                    continue
-                if source.startswith('"""', j):
-                    body = source[i + 3 : j]
-                    tokens.append(Token("RAW_STRING", body, start_line))
-                    i = j + 3
-                    break
-                if source[j] == "\n":
-                    line += 1
-                j += 1
-            else:
-                tokens.append(Token("RAW_STRING", source[i + 3 :], start_line))
-                i = n
-            continue
 
         # Rust raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) & byte/C strings (`b"..."`, `c"..."`, `b'x'`)
         if cfg.rust_raw_strings and ch in {"r", "b", "c"}:
@@ -519,10 +861,10 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
                 i += 1
             continue
 
-        # Standard double-quoted string `"..."`
+        # Standard double-quoted string `"..."` (with optional Kotlin/Swift/PHP interpolation)
         if ch == '"':
-            end_pos, raw_body, nl_count = _scan_escaped_quote(source, i, '"')
-            if cfg.php_heredoc and _has_php_interpolation(raw_body):
+            end_pos, raw_body, nl_count, is_php_dyn = _scan_double_quoted_string(source, i, cfg)
+            if is_php_dyn:
                 tokens.append(Token("TEMPLATE_DYNAMIC", raw_body, line))
             else:
                 tokens.append(Token("STRING", decode_c_string(raw_body), line))
@@ -649,7 +991,11 @@ def skip_angle_brackets(tokens: Sequence[Token], open_idx: int) -> int | None:
             elif val == "<":
                 angle_depth += 1
             elif val == ">":
-                if pos > open_idx and tokens[pos - 1].kind == "PUNCT" and tokens[pos - 1].value == "=":
+                if (
+                    pos > open_idx
+                    and tokens[pos - 1].kind == "PUNCT"
+                    and tokens[pos - 1].value in {"=", "-"}
+                ):
                     pos += 1
                     continue
                 angle_depth -= 1
