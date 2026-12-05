@@ -6,21 +6,21 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/reviewer-diff-handoff-guardrail` | Dec 5, 2026, 3:21 PM CT | Sweep Clean | Push & PR (squash merge to main) |
+| `refactor/condense-rules-template` | Dec 5, 2026, 4:11 PM CT | In Progress | Checkpoint & Round 1 frozen review |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`1260602`, Dec 5, 2026, 3:33 PM CT):** Frozen diff-scoped read-only review (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) confirmed **1 kept finding** (`F1`) and **2 non-blocking wording nits** (logged in `docs/nits/wording.md`).
-- **Round 2 Fresh Re-Review (`367abca`, Dec 5, 2026, 3:35 PM CT):** Fresh read-only re-review (`agency-code-reviewer`) verified `F1` resolved and cleared with **0 findings**.
+- Pending Round 1 frozen review on `refactor/condense-rules-template`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `F1` | Keep | Bar #4 (Wrong docs) | Verified (Round 2) | `skills/steward-orchestrate/SKILL.md:47`: dropped `--json` qualifier on `sync_drift` (`warnings`/`sync_drift` instead of `warnings` / `--json` `sync_drift`); restored `--json` qualifier while staying within combined skill size budget. |
+| — | — | — | — | None |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/reviewer-diff-handoff-guardrail` | Dec 5, 2026, 3:21 PM CT | Dec 5, 2026, 3:59 PM CT | `1a7cf2c` | Strengthened the read-only reviewer diff-handoff guardrail across `rules/AGENTS.md`, managed shims, `steward-sweep`, and `steward-orchestrate`; cleared 2 review rounds (`F1` resolved, 0 findings on Round 2). |
 | `docs/readme-upgrade-prompts` | Dec 5, 2026, 3:28 AM CT | Dec 5, 2026, 3:40 AM CT | `df78c94` | Added four version-agnostic copy-paste install/onboard/upgrade AI prompts to `README.md`. |
 | `release/v0.3.0` | Dec 5, 2026, 2:58 AM CT | Dec 5, 2026, 3:09 AM CT | `0824b15` | Prepared and released v0.3.0 to PyPI, GitHub Releases, and Homebrew tap. |
 | `feat/enforce-specialist-skill-loading` | Dec 5, 2026, 1:45 AM CT | Dec 5, 2026, 2:56 AM CT | `5ff6028` | Added `require_specialist_skills`, `doctor` `FAIL` + `--allow-missing-specialists`, domain-agnostic specialist `SKILL.md` enforcement with missing-domain warnings, PR CI-checks guard, and non-blocking `config`/pre-flight sync drift warnings. |

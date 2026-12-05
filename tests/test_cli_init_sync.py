@@ -150,7 +150,7 @@ def test_cli_sync_check_detects_drift_without_modifying_files(tmp_path: Path) ->
     assert main(["init", str(tmp_path)]) == 0
     claude_md = tmp_path / "CLAUDE.md"
     drifted = claude_md.read_text(encoding="utf-8").replace(
-        "Specialists Do the Work", "Stale Heading"
+        "Workflow Contract", "Stale Heading"
     )
     claude_md.write_text(drifted, encoding="utf-8")
 
@@ -190,7 +190,7 @@ def test_cli_init_and_sync_dry_run_make_zero_filesystem_writes(tmp_path: Path) -
     assert main(["init", str(tmp_path), "--harnesses", "claude"]) == 0
     claude_md = tmp_path / "CLAUDE.md"
     drifted = claude_md.read_text(encoding="utf-8").replace(
-        "Specialists Do the Work", "Edited"
+        "Workflow Contract", "Edited"
     )
     claude_md.write_text(drifted, encoding="utf-8")
 
