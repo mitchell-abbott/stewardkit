@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
 ### Added
 
 - Added four version-agnostic copy-paste AI prompts (global install, repository onboarding, global upgrade, and project repository sync) under `AI Prompts (Install & Upgrade)` in `README.md`.
