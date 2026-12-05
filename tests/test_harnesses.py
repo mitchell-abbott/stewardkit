@@ -261,6 +261,11 @@ def test_rendered_rules_block_stays_compact_and_points_generically_to_config() -
     assert "If no installed specialist matches a task's domain, warn the owner" in base_block
     assert "pause for approval when `require_specialist_skills = true`" in base_block
     assert "Never merge a PR before all required CI/status checks pass." in base_block
+    assert "Reviewers/repeat checkers are read-only (no shell)" in base_block
+    assert "`git diff --stat`" in base_block
+    assert "`git diff <default_branch>..HEAD`" in base_block
+    assert "grep/file-list outputs upfront" in base_block
+    assert "never ask them to inspect `.git/` or run git commands" in base_block
 
     # Every configurable setting across all sections is referenced generically by key
     for key_ref in (
