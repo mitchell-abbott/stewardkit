@@ -6,11 +6,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `release/v0.4.0` | Dec 5, 2026, 4:29 PM CT | In Progress | Checkpoint & Round 1 frozen review |
+| `release/v0.4.0` | Dec 5, 2026, 4:29 PM CT | Sweep Clean | Push & PR (squash merge to main), then tag v0.4.0 |
 
 ## Active Branch Steps & Kept Findings
 
-- Pending Round 1 frozen review on `release/v0.4.0`.
+- **Round 1 Frozen Review (`ac71406`, Dec 5, 2026, 4:33 PM CT):** Frozen diff-scoped read-only review (`agency-code-reviewer`) verified all 6 version files, docs, changelog, and release workflow parity and cleared with **0 findings**.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
