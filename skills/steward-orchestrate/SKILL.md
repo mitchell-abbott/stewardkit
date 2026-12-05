@@ -44,7 +44,7 @@ Keep project rules (outside `<!-- stewardkit:start/end -->`) in **one canonical 
 
 ### 3. Branch-First & Coherence
 
-1. **Drift check (Project Mode):** check `stewardkit config` (`warnings`/`sync_drift`) or `stewardkit sync --check` at start; warn owner to run `stewardkit sync` on drift.
+1. **Drift check (Project Mode):** check `stewardkit config` (`warnings` / `--json` `sync_drift`) or `stewardkit sync --check` at start; warn owner to run `stewardkit sync` on drift.
 2. **Branch first:** confirm clean `git.default_branch`, then branch (git specialist): `git switch --no-track -c <branch> <default_branch>`. Never commit work on `git.default_branch`.
 3. **Disjoint parallel ownership:** assign non-overlapping files to concurrent writers.
 4. **Whole-round coherence check (before editing):** map changes across files/interfaces so fixes cannot undo each other; settle same-spot conflicts via architecture specialist (or Architect phase), pass both test sets, and log under **"Same-spot choices"** in `docs.how_it_works`.

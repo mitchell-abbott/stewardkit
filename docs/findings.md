@@ -6,13 +6,15 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/reviewer-diff-handoff-guardrail` | Dec 5, 2026, 3:21 PM CT | In Progress | Frozen sweep & PR |
+| `feat/reviewer-diff-handoff-guardrail` | Dec 5, 2026, 3:21 PM CT | Round 1 Fixes | Round 2 fresh re-review |
 
 ## Active Branch Steps & Kept Findings
 
+- **Round 1 Frozen Review (`1260602`, Dec 5, 2026, 3:33 PM CT):** Frozen diff-scoped read-only review (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) confirmed **1 kept finding** (`F1`) and **2 non-blocking wording nits** (logged in `docs/nits/wording.md`).
+
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `F1` | Keep | Bar #4 (Wrong docs) | Fixed (Round 1) | `skills/steward-orchestrate/SKILL.md:47`: dropped `--json` qualifier on `sync_drift` (`warnings`/`sync_drift` instead of `warnings` / `--json` `sync_drift`); restored `--json` qualifier while staying within combined skill size budget. |
 
 ## Completed Branches
 
