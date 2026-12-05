@@ -44,7 +44,11 @@ from stewardkit.installer import (
     uninstall_repo,
 )
 from stewardkit.markers import MarkerError
-from stewardkit.test_parity import check_tests_parity, find_doc_reader_tests
+from stewardkit.test_parity import (
+    SUPPORTED_LANGUAGE_SUMMARY,
+    check_tests_parity,
+    find_doc_reader_tests,
+)
 
 
 def _flatten_csv(values: Sequence[str] | None) -> list[str] | None:
@@ -463,9 +467,9 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
             (
                 "WARN",
                 "unsupported_lang",
-                f"0 Python/JS tests discovered, but {len(report.unsupported_test_files)} "
-                f"non-Python/JS test file(s) found ({sample}); check-tests currently parses "
-                "Python and JS/TS/TSX (disable parity checks via bar.require_tests_doc_parity = false)",
+                f"0 supported tests discovered, but {len(report.unsupported_test_files)} "
+                f"unsupported test file(s) found ({sample}); check-tests currently parses "
+                f"{SUPPORTED_LANGUAGE_SUMMARY} (disable parity checks via bar.require_tests_doc_parity = false)",
             )
         )
     _print_table(rows)

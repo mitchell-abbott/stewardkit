@@ -30,6 +30,7 @@ from stewardkit.doctor import (
 )
 from stewardkit.harnesses import ANTIGRAVITY_MAX_RULE_BYTES
 from stewardkit.installer import MANAGED_SKILL_NAMES, init_repo, install_global
+from stewardkit.test_parity import SUPPORTED_LANGUAGE_SUMMARY
 
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
 
@@ -735,37 +736,37 @@ def test_doctor_tests_parity_disabled_by_default_and_warns_on_unsupported_langua
     assert parity_std.status == "PASS"
     assert parity_std.detail == "disabled by config (bar.require_tests_doc_parity = false)"
 
-    # 2. Strict profile with non-Python/JS tests (discovered == 0) emits advisory WARN
-    go_repo = tmp_path / "go_repo"
-    init_repo(go_repo, profile="strict", scaffold_docs=True)
-    (go_repo / "tests").mkdir()
-    (go_repo / "tests" / "server_test.go").write_text("package main\n", encoding="utf-8")
-    (go_repo / "tests" / "integration.rs").write_text("#[test] fn ok() {}\n", encoding="utf-8")
-    _init_git_repo(go_repo, branch="feat/go")
+    # 2. Strict profile with unsupported-language tests (discovered == 0) emits advisory WARN
+    poly_repo = tmp_path / "poly_repo"
+    init_repo(poly_repo, profile="strict", scaffold_docs=True)
+    (poly_repo / "tests").mkdir()
+    (poly_repo / "tests" / "user_spec.rb").write_text("describe 'user' do end\n", encoding="utf-8")
+    (poly_repo / "tests" / "math_test.zig").write_text('test "adds" {}\n', encoding="utf-8")
+    _init_git_repo(poly_repo, branch="feat/poly")
 
-    res_go = run_doctor(
-        repo_root=go_repo,
+    res_poly = run_doctor(
+        repo_root=poly_repo,
         home_dir=home,
         kit_root=kit,
         disk_usage_fn=lambda _p: _DiskUsage(100 * 1024**3, 50 * 1024**3, 50 * 1024**3),
     )
-    assert not has_failures(res_go)
-    parity_go = next(r for r in res_go if r.name == "tests_parity")
-    assert parity_go.status == "WARN"
-    assert "Python and JS/TS/TSX" in parity_go.detail
-    assert "bar.require_tests_doc_parity = false" in parity_go.detail
+    assert not has_failures(res_poly)
+    parity_poly = next(r for r in res_poly if r.name == "tests_parity")
+    assert parity_poly.status == "WARN"
+    assert SUPPORTED_LANGUAGE_SUMMARY in parity_poly.detail
+    assert "bar.require_tests_doc_parity = false" in parity_poly.detail
 
-    # 3. Missing docs/tests.md with non-Python/JS tests under strict profile also hints cleanly
-    (go_repo / "docs" / "tests.md").unlink()
-    res_go_missing = run_doctor(
-        repo_root=go_repo,
+    # 3. Missing docs/tests.md with unsupported-language tests under strict profile also hints cleanly
+    (poly_repo / "docs" / "tests.md").unlink()
+    res_poly_missing = run_doctor(
+        repo_root=poly_repo,
         home_dir=home,
         kit_root=kit,
         disk_usage_fn=lambda _p: _DiskUsage(100 * 1024**3, 50 * 1024**3, 50 * 1024**3),
     )
-    parity_missing = next(r for r in res_go_missing if r.name == "tests_parity")
+    parity_missing = next(r for r in res_poly_missing if r.name == "tests_parity")
     assert parity_missing.status == "WARN"
-    assert "Python and JS/TS/TSX" in parity_missing.detail
+    assert SUPPORTED_LANGUAGE_SUMMARY in parity_missing.detail
     assert "bar.require_tests_doc_parity = false" in parity_missing.detail
 
 

@@ -1,0 +1,255 @@
+"""Static Swift (XCTest and Swift Testing `@Test`) test discovery."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+import re
+
+from stewardkit.test_parsers._c_family import (
+    DiscoveredFileTests,
+    LexerConfig,
+    Token,
+    skip_angle_brackets,
+    skip_balanced,
+    tokenize_c_family,
+)
+
+_SWIFT_TEST_FILE_RE = re.compile(r"Tests?\.swift$")
+
+_SWIFT_LEXER_CONFIG = LexerConfig(
+    nested_block_comments=True,
+    single_quote_strings=False,
+    triple_quote_strings=True,
+    swift_extended_strings=True,
+)
+
+_SWIFT_TYPE_KEYWORDS = frozenset({"class", "struct", "actor"})
+_SWIFT_CLASS_MEMBER_KEYWORDS = frozenset({"func", "var", "let", "subscript"})
+_SWIFT_FUNC_MODIFIERS = frozenset(
+    {
+        "private",
+        "fileprivate",
+        "internal",
+        "public",
+        "open",
+        "package",
+        "static",
+        "class",
+        "override",
+        "final",
+        "mutating",
+        "nonmutating",
+        "dynamic",
+        "nonisolated",
+        "distributed",
+        "consuming",
+        "borrowing",
+    }
+)
+
+
+def is_swift_test_file(path: Path, rel_posix: str) -> bool:
+    """Return True iff `path` matches Swift test file naming conventions (`*Test.swift`, `*Tests.swift`)."""
+    del rel_posix
+    return bool(_SWIFT_TEST_FILE_RE.search(path.name))
+
+
+def _consume_swift_attribute(tokens: Sequence[Token], at_idx: int) -> tuple[list[str], int]:
+    """Parse `@Name` / `@Testing.Test(...)` starting at `at_idx`; return `(parts, next_idx)`."""
+    total = len(tokens)
+    pos = at_idx + 1
+    if pos >= total or tokens[pos].kind != "IDENT":
+        return [], at_idx + 1
+
+    parts = [tokens[pos].value]
+    pos += 1
+    while (
+        pos + 1 < total
+        and tokens[pos].kind == "PUNCT"
+        and tokens[pos].value == "."
+        and tokens[pos + 1].kind == "IDENT"
+    ):
+        parts.append(tokens[pos + 1].value)
+        pos += 2
+
+    if pos < total and tokens[pos].kind == "PUNCT" and tokens[pos].value == "(":
+        after_args = skip_balanced(tokens, pos, "(", ")")
+        if after_args is not None:
+            pos = after_args
+
+    return parts, pos
+
+
+def _scan_swift_type_header(
+    tokens: Sequence[Token],
+    start_idx: int,
+    *,
+    is_class: bool,
+    known_xctest_classes: set[str],
+) -> tuple[int | None, bool]:
+    """Find the opening `{` of a Swift type and detect whether a `class` inherits `XCTestCase`."""
+    total = len(tokens)
+    pos = start_idx
+    in_inheritance = False
+    inherits_xctest = False
+
+    while pos < total:
+        tk = tokens[pos]
+        if tk.kind == "PUNCT":
+            if tk.value == "{":
+                return pos, inherits_xctest
+            if tk.value in {";", "}"}:
+                return None, False
+            if tk.value == "<":
+                after = skip_angle_brackets(tokens, pos)
+                if after is None:
+                    return None, False
+                pos = after
+                continue
+            if tk.value == "(":
+                after = skip_balanced(tokens, pos, "(", ")")
+                if after is None:
+                    return None, False
+                pos = after
+                continue
+            if tk.value == ":":
+                in_inheritance = True
+                pos += 1
+                continue
+        elif tk.kind == "IDENT":
+            if tk.value == "where":
+                in_inheritance = False
+            elif is_class and in_inheritance and tk.value in known_xctest_classes:
+                inherits_xctest = True
+        pos += 1
+
+    return None, False
+
+
+def discover_swift_tests(path: Path) -> DiscoveredFileTests:
+    """Extract Swift Testing `@Test` functions and `XCTestCase` `func test*()` methods."""
+    source = path.read_text(encoding="utf-8")
+    tokens = tokenize_c_family(source, _SWIFT_LEXER_CONFIG)
+    total = len(tokens)
+
+    brace_depth = 0
+    # Each entry: (brace_depth, type_name, is_xctest_subclass)
+    type_stack: list[tuple[int, str, bool]] = []
+    type_open_braces: dict[int, tuple[str, bool]] = {}
+    known_xctest_classes: set[str] = {"XCTestCase"}
+
+    has_test_attr = False
+    attr_brace_depth = -1
+    pending_modifiers: set[str] = set()
+    found: list[str] = []
+
+    i = 0
+    while i < total:
+        tk = tokens[i]
+
+        if tk.kind == "PUNCT" and tk.value == "{":
+            brace_depth += 1
+            entry = type_open_braces.pop(i, None)
+            if entry is not None:
+                type_stack.append((brace_depth, entry[0], entry[1]))
+            has_test_attr = False
+            pending_modifiers.clear()
+            i += 1
+            continue
+
+        if tk.kind == "PUNCT" and tk.value == "}":
+            if type_stack and type_stack[-1][0] == brace_depth:
+                type_stack.pop()
+            brace_depth = max(0, brace_depth - 1)
+            has_test_attr = False
+            pending_modifiers.clear()
+            i += 1
+            continue
+
+        # Attribute `@Test`, `@Testing.Test(...)`, `@MainActor`, `@available(...)`
+        if tk.kind == "PUNCT" and tk.value == "@":
+            parts, after_annot = _consume_swift_attribute(tokens, i)
+            if parts == ["Test"] or parts == ["Testing", "Test"]:
+                has_test_attr = True
+                attr_brace_depth = brace_depth
+            i = after_annot
+            continue
+
+        # Type declarations: `class`, `struct`, `actor` (skipping `class func` / `class var`)
+        if (
+            tk.kind == "IDENT"
+            and tk.value in _SWIFT_TYPE_KEYWORDS
+            and (i == 0 or not (tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value in {".", ":"}))
+            and i + 1 < total
+            and tokens[i + 1].kind == "IDENT"
+            and not (tk.value == "class" and tokens[i + 1].value in _SWIFT_CLASS_MEMBER_KEYWORDS)
+        ):
+            tname = tokens[i + 1].value
+            is_class = tk.value == "class"
+            open_brace, is_xctest = _scan_swift_type_header(
+                tokens,
+                i + 2,
+                is_class=is_class,
+                known_xctest_classes=known_xctest_classes,
+            )
+            if open_brace is not None:
+                if is_xctest:
+                    known_xctest_classes.add(tname)
+                type_open_braces[open_brace] = (tname, is_xctest)
+            has_test_attr = False
+            pending_modifiers.clear()
+            i += 2
+            continue
+
+        # Function declaration: `func <name>[<...>](...)`
+        if tk.kind == "IDENT" and tk.value == "func":
+            if i + 1 < total and tokens[i + 1].kind == "IDENT":
+                func_name = tokens[i + 1].value
+                scan = i + 2
+                if scan < total and tokens[scan].kind == "PUNCT" and tokens[scan].value == "<":
+                    after_gen = skip_angle_brackets(tokens, scan)
+                    if after_gen is not None:
+                        scan = after_gen
+                if scan < total and tokens[scan].kind == "PUNCT" and tokens[scan].value == "(":
+                    after_params = skip_balanced(tokens, scan, "(", ")")
+                    params_empty = after_params == scan + 2
+                    is_swift_testing = has_test_attr and attr_brace_depth == brace_depth
+                    in_xctest_body = bool(
+                        type_stack
+                        and type_stack[-1][2]
+                        and type_stack[-1][0] == brace_depth
+                    )
+                    is_private = bool(pending_modifiers & {"private", "fileprivate"})
+                    is_static = bool(pending_modifiers & {"static", "class"})
+                    is_xctest = (
+                        in_xctest_body
+                        and func_name.startswith("test")
+                        and params_empty
+                        and not is_private
+                        and not is_static
+                    )
+                    if is_swift_testing or is_xctest:
+                        prefix = [name for _depth, name, _xc in type_stack]
+                        qual = ".".join((*prefix, func_name)) if prefix else func_name
+                        found.append(qual)
+                    has_test_attr = False
+                    pending_modifiers.clear()
+                    i = after_params if after_params is not None else scan + 1
+                    continue
+            has_test_attr = False
+            pending_modifiers.clear()
+            i += 1
+            continue
+
+        if tk.kind == "IDENT" and tk.value in _SWIFT_FUNC_MODIFIERS:
+            pending_modifiers.add(tk.value)
+            i += 1
+            continue
+
+        # Any other token resets pending modifiers & test attribute
+        has_test_attr = False
+        pending_modifiers.clear()
+        i += 1
+
+    return DiscoveredFileTests(literal_tests=found)
