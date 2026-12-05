@@ -37,7 +37,11 @@ from stewardkit.harnesses import (
     resolve_harness_paths,
 )
 from stewardkit.installer import MANAGED_SKILL_NAMES, _is_kit_root, find_kit_root, sync_repo
-from stewardkit.test_parity import check_tests_parity, find_unsupported_language_test_files
+from stewardkit.test_parity import (
+    SUPPORTED_LANGUAGE_SUMMARY,
+    check_tests_parity,
+    find_unsupported_language_test_files,
+)
 
 
 @dataclass(frozen=True)
@@ -770,8 +774,8 @@ def _check_tests_parity(repo_root: Path, cfg: WorkflowConfig) -> CheckResult:
             return CheckResult(
                 "tests_parity",
                 "WARN",
-                f"{docs_tests} not found; found {len(unsupported)} non-Python/JS test file(s) "
-                f"({sample}); check-tests currently parses Python and JS/TS/TSX "
+                f"{docs_tests} not found; found {len(unsupported)} unsupported test file(s) "
+                f"({sample}); check-tests currently parses {SUPPORTED_LANGUAGE_SUMMARY} "
                 "(disable via bar.require_tests_doc_parity = false)",
             )
         return CheckResult("tests_parity", "WARN", f"{docs_tests} not found")
@@ -801,9 +805,9 @@ def _check_tests_parity(repo_root: Path, cfg: WorkflowConfig) -> CheckResult:
         if report.discovered_count == 0 and report.unsupported_test_files:
             sample = ", ".join(report.unsupported_test_files[:3])
             detail += (
-                f"; 0 Python/JS tests discovered, but {len(report.unsupported_test_files)} "
-                f"non-Python/JS test file(s) found ({sample}); check-tests currently parses "
-                "Python and JS/TS/TSX (disable via bar.require_tests_doc_parity = false)"
+                f"; 0 supported tests discovered, but {len(report.unsupported_test_files)} "
+                f"unsupported test file(s) found ({sample}); check-tests currently parses "
+                f"{SUPPORTED_LANGUAGE_SUMMARY} (disable via bar.require_tests_doc_parity = false)"
             )
         return CheckResult("tests_parity", "FAIL", detail)
 
@@ -812,9 +816,9 @@ def _check_tests_parity(repo_root: Path, cfg: WorkflowConfig) -> CheckResult:
         return CheckResult(
             "tests_parity",
             "WARN",
-            f"0 Python/JS tests discovered, but {len(report.unsupported_test_files)} "
-            f"non-Python/JS test file(s) found ({sample}); check-tests currently parses "
-            "Python and JS/TS/TSX (disable via bar.require_tests_doc_parity = false)",
+            f"0 supported tests discovered, but {len(report.unsupported_test_files)} "
+            f"unsupported test file(s) found ({sample}); check-tests currently parses "
+            f"{SUPPORTED_LANGUAGE_SUMMARY} (disable via bar.require_tests_doc_parity = false)",
         )
 
     return CheckResult(

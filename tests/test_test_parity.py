@@ -9,6 +9,7 @@ import pytest
 from stewardkit.cli import main
 from stewardkit.config import WorkflowConfig, write_config
 from stewardkit.test_parity import (
+    SUPPORTED_LANGUAGE_SUMMARY,
     check_tests_parity,
     discover_js_tests,
     discover_python_tests,
@@ -360,19 +361,16 @@ def test_cli_check_tests_runs_when_parity_disabled_in_config_and_warns_unsupport
     out_disabled = capsys.readouterr().out
     assert "missing=1" in out_disabled
 
-    # 2. Non-Python/JS test files trigger advisory unsupported_lang note when discovered == 0
+    # 2. Unsupported-language test files trigger advisory unsupported_lang note when discovered == 0
     poly_repo = tmp_path / "polyglot_repo"
     (poly_repo / "tests").mkdir(parents=True)
     (poly_repo / "docs").mkdir(parents=True)
     (poly_repo / "docs" / "tests.md").write_text("# Tests\n", encoding="utf-8")
     expected_files = [
-        "tests/AppTest.java",
-        "tests/CalcTest.kt",
-        "tests/ModelTests.swift",
-        "tests/OrderTest.php",
-        "tests/ServiceTests.cs",
-        "tests/foo_test.go",
-        "tests/integration.rs",
+        "tests/app_spec.lua",
+        "tests/basic.t",
+        "tests/calc_test.exs",
+        "tests/math_test.zig",
         "tests/user_spec.rb",
     ]
     for rel in expected_files:
@@ -390,7 +388,7 @@ def test_cli_check_tests_runs_when_parity_disabled_in_config_and_warns_unsupport
     assert main(["check-tests", str(poly_repo)]) == 0
     out_poly = capsys.readouterr().out
     assert "unsupported_lang" in out_poly
-    assert "Python and JS/TS/TSX" in out_poly
+    assert SUPPORTED_LANGUAGE_SUMMARY in out_poly
     assert "bar.require_tests_doc_parity = false" in out_poly
 
 
@@ -398,9 +396,16 @@ def test_rust_test_detection_skips_non_test_files_and_target_dir(tmp_path: Path)
     repo = tmp_path / "rust_repo"
     for rel_dir in ("src", "tests/common", "target/debug", "docs"):
         (repo / rel_dir).mkdir(parents=True)
-    (repo / "docs" / "tests.md").write_text("# Tests\n", encoding="utf-8")
+    (repo / "docs" / "tests.md").write_text(
+        "# Tests\n\n"
+        "### src/math.rs\n\n"
+        "- `adds`: Verifies addition.\n\n"
+        "### src/async_worker.rs\n\n"
+        "- `runs`: Verifies async worker.\n",
+        encoding="utf-8",
+    )
 
-    # Non-test Rust files and Cargo target/ outputs must never be flagged
+    # Non-test Rust files and Cargo target/ outputs must never produce tests
     (repo / "build.rs").write_text("fn main() {}\n", encoding="utf-8")
     (repo / "src" / "lib.rs").write_text("pub fn add(a: i32, b: i32) -> i32 { a + b }\n", encoding="utf-8")
     (repo / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
@@ -410,7 +415,7 @@ def test_rust_test_detection_skips_non_test_files_and_target_dir(tmp_path: Path)
         "#[test]\nfn generated_test() {}\n", encoding="utf-8"
     )
 
-    # Genuine Rust test files by path, naming convention, and test attributes must be flagged
+    # Genuine Rust test files: only real attributed tests are discovered; empty/helper files yield 0 tests
     (repo / "tests" / "integration.rs").write_text("fn integration() {}\n", encoding="utf-8")
     (repo / "src" / "math.rs").write_text("#[test]\nfn adds() {}\n", encoding="utf-8")
     (repo / "src" / "cfg_mod.rs").write_text("#[cfg(test)]\nmod tests {}\n", encoding="utf-8")
@@ -420,20 +425,13 @@ def test_rust_test_detection_skips_non_test_files_and_target_dir(tmp_path: Path)
     (repo / "src" / "foo_test.rs").write_text("fn helper() {}\n", encoding="utf-8")
     (repo / "src" / "test_bar.rs").write_text("fn helper() {}\n", encoding="utf-8")
 
-    expected = [
-        "src/async_worker.rs",
-        "src/cfg_mod.rs",
-        "src/foo_test.rs",
-        "src/math.rs",
-        "src/test_bar.rs",
-        "tests/integration.rs",
-    ]
-    assert find_unsupported_language_test_files(repo, test_roots=["."]) == expected
+    assert find_unsupported_language_test_files(repo, test_roots=["."]) == []
 
     report = check_tests_parity(repo, test_roots=["."])
     assert report.ok
-    assert report.discovered_count == 0
-    assert report.unsupported_test_files == expected
+    assert report.discovered_count == 2
+    assert report.documented_count == 2
+    assert report.unsupported_test_files == []
 
 
 def test_test_parity_skips_broken_cyclic_and_escaping_file_symlinks(tmp_path: Path) -> None:
@@ -457,19 +455,24 @@ def test_test_parity_skips_broken_cyclic_and_escaping_file_symlinks(tmp_path: Pa
     )
     (outside / "secret.test.ts").write_text('test("leaked", () => {});\n', encoding="utf-8")
     (outside / "secret.rs").write_text("#[test]\nfn leaked() {}\n", encoding="utf-8")
-    (outside / "secret_test.go").write_text("package secret\n", encoding="utf-8")
+    (outside / "secret_test.go").write_text(
+        "package secret\nfunc TestLeaked(t *testing.T) {}\n", encoding="utf-8"
+    )
+    (outside / "secret_spec.rb").write_text("describe 'leaked' do end\n", encoding="utf-8")
 
     # Escaping file symlinks
     (repo / "tests" / "test_escape.py").symlink_to(outside / "secret_test.py")
     (repo / "tests" / "escape.test.ts").symlink_to(outside / "secret.test.ts")
     (repo / "tests" / "escape.rs").symlink_to(outside / "secret.rs")
     (repo / "tests" / "escape_test.go").symlink_to(outside / "secret_test.go")
+    (repo / "tests" / "escape_spec.rb").symlink_to(outside / "secret_spec.rb")
 
     # Broken file symlinks
     (repo / "tests" / "test_broken.py").symlink_to(repo / "tests" / "missing.py")
     (repo / "tests" / "broken.test.ts").symlink_to(repo / "tests" / "missing.test.ts")
     (repo / "tests" / "broken.rs").symlink_to(repo / "tests" / "missing.rs")
     (repo / "tests" / "broken_test.go").symlink_to(repo / "tests" / "missing_test.go")
+    (repo / "tests" / "broken_spec.rb").symlink_to(repo / "tests" / "missing_spec.rb")
 
     # Cyclic file symlinks
     cyc_a = repo / "tests" / "test_cyc_a.py"
@@ -712,9 +715,10 @@ def test_test_parity_handles_non_utf8_files_and_windows_backslash_ignore_globs(
     assert find_doc_reader_tests(tmp_path) == []
     report = check_tests_parity(tmp_path)
     assert not report.ok
-    assert len(report.parse_errors) == 3
+    assert len(report.parse_errors) == 4
     assert any("test_bad_utf8.py" in e for e in report.parse_errors)
     assert any("bad_utf8.test.ts" in e for e in report.parse_errors)
+    assert any("bad_utf8.rs" in e for e in report.parse_errors)
     assert any("tests.md" in e for e in report.parse_errors)
 
     # Windows backslash ignore_globs match normalized POSIX paths cleanly

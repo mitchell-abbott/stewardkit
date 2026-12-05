@@ -58,8 +58,8 @@ All 8 CLI subcommands support `--json`. Repo commands accept optional `[PATH]` (
 
 Never overwrite existing docs unapproved; never leave blank placeholder stubs.
 
-1. **Discover (read-only):** inspect `README.md`, existing rule files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, Copilot/Junie), `.gitignore`, `git log`, test languages/roots (`check-tests` parses Python and JS/TS/TSX), and chat context.
-2. **Run `stewardkit init --update-gitignore` first** with detected flags (`--antigravity-file GEMINI.md` if `GEMINI.md` exists; keep parity off for non-Python/JS suites).
+1. **Discover (read-only):** inspect `README.md`, existing rule files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, Copilot/Junie), `.gitignore`, `git log`, test languages/roots (`check-tests` parses Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, PHP), and chat context.
+2. **Run `stewardkit init --update-gitignore` first** with detected flags (`--antigravity-file GEMINI.md` if `GEMINI.md` exists; keep parity off for unsupported test languages).
 3. **Tune non-CLI keys & sync:** set `tests.ignore_globs` / `docs.*` (file, directory, or `docs.findings = ""`) / `bar.*` (align `bar.exempt_review_files` if manually changing `docs.nits_dir` or `docs.findings`), run `stewardkit config` and `stewardkit sync`, and check `git diff` confirms unmanaged rules stayed byte-identical.
 4. **Pre-populate real drafts:** `docs.intent` with `(Owner)` vs `(Inferred — confirm)`, `docs.how_it_works`, `docs.tests` via `stewardkit check-tests` (if parity enabled, organized by behavioral category), and `docs.findings` / `<nits_dir>/README.md` (unless `light` or disabled).
 5. **Confirm inferred intent** with the owner before locking `docs.intent`.
@@ -68,7 +68,7 @@ Never overwrite existing docs unapproved; never leave blank placeholder stubs.
 
 - **Using `init --force` after manual TOML edits:** overwrites custom settings; edit `.stewardkit.toml` and run `stewardkit sync` instead.
 - **Locked keys in or git-tracking `.stewardkit.local.toml`:** fails `doctor` (`local_config` / `git_hygiene`); use `--update-gitignore` to ignore it safely.
-- **Enabling parity on non-Python/JS repos:** keep `bar.require_tests_doc_parity = false` unless on Python or JS/TS/TSX.
+- **Enabling parity on unsupported-language repos:** keep `bar.require_tests_doc_parity = false` unless supported by `check-tests`.
 - **Confusing `init` with `install-global` or copying specialist skills into repos:** workflow and specialist skills stay global.
 - **Onboarding directly on `git.default_branch` or leaving empty stubs:** branch first on existing repos and backfill from real code/history.
 

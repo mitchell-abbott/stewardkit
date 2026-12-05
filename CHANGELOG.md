@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Added the modular `stewardkit.test_parsers` package with a shared pure-stdlib C-family tokenizer and static test-parity support for **Go, Rust, Java, Kotlin, C#, Swift, and PHP** (9 languages total alongside Python and JS/TS/TSX), expanded build/vendor skip directories for co-located tests, and dynamic supported-language advisory warnings in `stewardkit check-tests` and `stewardkit doctor`.
+
 ## [0.4.0] - 2026-12-05
 
 ### Added

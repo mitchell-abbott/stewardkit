@@ -17,6 +17,21 @@ from stewardkit.config import (
     assert_contained_path,
     resolve_path_strict_cycles,
 )
+from stewardkit.test_parsers import (
+    C_FAMILY_ADAPTERS,
+    SUPPORTED_LANGUAGE_NAMES,
+    SUPPORTED_LANGUAGE_SUMMARY,
+    UNSUPPORTED_TEST_FILE_RE,
+    DiscoveredFileTests,
+    LanguageAdapter,
+    discover_csharp_tests,
+    discover_go_tests,
+    discover_java_tests,
+    discover_kotlin_tests,
+    discover_php_tests,
+    discover_rust_tests,
+    discover_swift_tests,
+)
 
 _SKIP_DIRS = frozenset(
     {
@@ -29,17 +44,22 @@ _SKIP_DIRS = frozenset(
         "dist",
         "build",
         "target",
+        "vendor",
+        ".zig-cache",
+        "zig-out",
+        "_build",
+        ".dart_tool",
+        ".gradle",
+        "bin",
+        "obj",
+        "deps",
+        "out",
+        ".next",
+        ".nuxt",
+        "coverage",
     }
 )
 _JS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:js|mjs|cjs|ts|tsx)$")
-_UNSUPPORTED_TEST_FILE_RE = re.compile(
-    r"(?:_test\.go|Tests?\.java|Tests?\.cs|(?:_spec|_test)\.rb|Test\.php|Tests?\.swift|Tests?\.kt)$"
-)
-_RUST_TEST_FILENAME_RE = re.compile(r"(?:^test_.*|_tests?)\.rs$")
-_RUST_NON_TEST_MOD_NAMES = frozenset({"mod.rs", "common.rs"})
-_RUST_TEST_ATTR_RE = re.compile(
-    r"#\[\s*(?:test\s*\]|cfg\(\s*test\s*\)|[A-Za-z0-9_:]*(?:::test)\s*(?:\(|\]))"
-)
 
 # Heading & bullet patterns for docs/tests.md
 _H12_RE = re.compile(r"^#{1,2}\s+")
@@ -52,8 +72,12 @@ _BACKTICK_QUOTED_RE = re.compile(
 _DOUBLE_QUOTED_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"(?:\s*\([^)]*\))?\s*:')
 _SINGLE_QUOTED_RE = re.compile(r"^'((?:[^'\\]|\\.)*)'(?:\s*\([^)]*\))?\s*:")
 _BACKTICK_IDENT_RE = re.compile(r"^`([^`]+)`(?:\s*\([^)]*\))?\s*:")
-_PYTHON_IDENT_RE = re.compile(
-    r"^((?:[A-Za-z_][A-Za-z0-9_]*(?:\.|::))*test_[A-Za-z0-9_]+)(?:\s*\([^)]*\))?\s*:"
+_BARE_TEST_IDENT_RE = re.compile(
+    r"^("
+    r"[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*)+"
+    r"|test_[A-Za-z0-9_]+"
+    r"|(?:Test|Benchmark|Fuzz|Example)(?![a-z])[A-Za-z0-9_]*"
+    r")(?:\s*\([^)]*\))?\s*:"
 )
 
 # Doc-reader static AST checks
@@ -148,27 +172,18 @@ def _is_contained_regular_file(fpath: Path, repo_root: Path) -> bool:
     return resolved.is_file() and resolved.is_relative_to(repo_root)
 
 
-def _is_rust_test_file(fpath: Path, rel_posix: str) -> bool:
-    """Classify a contained regular `.rs` file as a Rust test file by name, `tests/` path, or test attributes."""
-    fname = fpath.name
-    if not fname.endswith(".rs"):
-        return False
-    if _RUST_TEST_FILENAME_RE.search(fname):
-        return True
-    parts = PurePosixPath(rel_posix).parts[:-1]
-    if "tests" in parts and fname not in _RUST_NON_TEST_MOD_NAMES:
-        return True
-    try:
-        content = fpath.read_text(encoding="utf-8", errors="replace")
-    except (OSError, UnicodeDecodeError):
-        return False
-    return bool(_RUST_TEST_ATTR_RE.search(content))
+def _match_c_family_adapter(fpath: Path, rel_posix: str) -> LanguageAdapter | None:
+    """Return the first C-family `LanguageAdapter` matching `fpath`, or `None`."""
+    for adapter in C_FAMILY_ADAPTERS:
+        if adapter.matches_file(fpath, rel_posix):
+            return adapter
+    return None
 
 
 def _is_unsupported_language_test_file(fpath: Path, rel_posix: str) -> bool:
-    if _UNSUPPORTED_TEST_FILE_RE.search(fpath.name):
-        return True
-    return _is_rust_test_file(fpath, rel_posix)
+    if _match_c_family_adapter(fpath, rel_posix) is not None:
+        return False
+    return bool(UNSUPPORTED_TEST_FILE_RE.search(fpath.name))
 
 
 _TESTCASE_BASE_NAMES = frozenset({"TestCase", "IsolatedAsyncioTestCase"})
@@ -863,7 +878,7 @@ def parse_tests_doc(doc_path: Path, *, source_doc: str = "") -> list[DocTestEntr
             )
             continue
 
-        m = _PYTHON_IDENT_RE.match(body)
+        m = _BARE_TEST_IDENT_RE.match(body)
         if m:
             name = m.group(1).strip().replace("::", ".")
             entries.append(
@@ -1249,7 +1264,7 @@ def find_unsupported_language_test_files(
     test_roots: Sequence[str] = ("tests",),
     ignore_globs: Sequence[str] = (),
 ) -> list[str]:
-    """Return sorted repo-relative paths of non-Python/JS test files under `test_roots`."""
+    """Return sorted repo-relative paths of unsupported-language test files under `test_roots`."""
     root = resolve_path_strict_cycles(Path(repo_root).expanduser())
     found: list[str] = []
     visited: set[str] = set()
@@ -1285,7 +1300,7 @@ def check_tests_parity(
     check_doc_readers: bool = True,
     ignore_globs: Sequence[str] = (),
 ) -> TestParityReport:
-    """Compare statically discovered Python + JS/TS/TSX tests against `docs/tests.md`."""
+    """Compare statically discovered tests across supported languages against `docs/tests.md`."""
     root = resolve_path_strict_cycles(Path(repo_root).expanduser())
     doc_raw = str(docs_tests_path)
     doc_path = Path(docs_tests_path).expanduser()
@@ -1316,8 +1331,8 @@ def check_tests_parity(
         valid_test_roots.append(test_root)
         resolved_roots.append(abs_root)
 
-    py_tests_by_file: dict[str, list[str]] = {}
-    js_tests_by_file: dict[str, JsDiscoveredFile] = {}
+    code_named_by_file: dict[str, list[str]] = {}
+    dynamic_counts_by_file: dict[str, int] = {}
     unsupported_files: list[str] = []
     visited_files: set[str] = set()
 
@@ -1346,17 +1361,31 @@ def check_tests_parity(
                         report.parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
                         continue
                     if tests:
-                        py_tests_by_file[rel_file] = tests
+                        code_named_by_file[rel_file] = list(tests)
                 elif _is_js_test_file(fname):
                     try:
                         js_file = discover_js_tests(fpath)
                     except (UnicodeDecodeError, OSError) as exc:
                         report.parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
                         continue
-                    if js_file.literal_tests or js_file.dynamic_count:
-                        js_tests_by_file[rel_file] = js_file
-                elif _is_unsupported_language_test_file(fpath, rel_file):
-                    unsupported_files.append(rel_file)
+                    if js_file.literal_tests:
+                        code_named_by_file[rel_file] = list(js_file.literal_tests)
+                    if js_file.dynamic_count:
+                        dynamic_counts_by_file[rel_file] = js_file.dynamic_count
+                else:
+                    adapter = _match_c_family_adapter(fpath, rel_file)
+                    if adapter is not None:
+                        try:
+                            discovered = adapter.discover(fpath)
+                        except (UnicodeDecodeError, OSError) as exc:
+                            report.parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
+                            continue
+                        if discovered.literal_tests:
+                            code_named_by_file[rel_file] = list(discovered.literal_tests)
+                        if discovered.dynamic_count:
+                            dynamic_counts_by_file[rel_file] = discovered.dynamic_count
+                    elif UNSUPPORTED_TEST_FILE_RE.search(fname):
+                        unsupported_files.append(rel_file)
 
     report.unsupported_test_files = sorted(unsupported_files)
 
@@ -1395,14 +1424,8 @@ def check_tests_parity(
             doc_named_by_file[entry.file][entry.name] = (entry.line, entry.source_doc)
 
     # 3. Compare named tests per file
-    code_named_by_file: dict[str, list[str]] = {}
-    for rel_file, names in py_tests_by_file.items():
-        code_named_by_file[rel_file] = list(names)
-    for rel_file, js_file in js_tests_by_file.items():
-        code_named_by_file[rel_file] = list(js_file.literal_tests)
-
     report.discovered_count = sum(len(v) for v in code_named_by_file.values()) + sum(
-        j.dynamic_count for j in js_tests_by_file.values()
+        dynamic_counts_by_file.values()
     )
 
     unmatched_code: list[tuple[str, str]] = []
@@ -1411,7 +1434,7 @@ def check_tests_parity(
     all_files = sorted(
         set(code_named_by_file)
         | set(doc_named_by_file)
-        | set(js_tests_by_file)
+        | set(dynamic_counts_by_file)
         | set(doc_descriptive_by_file)
     )
 
@@ -1427,9 +1450,8 @@ def check_tests_parity(
             if name not in code_set:
                 unmatched_doc.append((rel_file, name, line_no))
 
-        # Dynamic JS/TS registrations vs descriptive bullets
-        js_info = js_tests_by_file.get(rel_file)
-        dyn_count = js_info.dynamic_count if js_info is not None else 0
+        # Dynamic test registrations (e.g., JS/TS loops, Pest PHP) vs descriptive bullets
+        dyn_count = dynamic_counts_by_file.get(rel_file, 0)
         desc_entries = doc_descriptive_by_file.get(rel_file, [])
 
         if dyn_count > len(desc_entries):
