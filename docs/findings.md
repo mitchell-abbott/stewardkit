@@ -6,15 +6,16 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/condense-rules-template` | Dec 5, 2026, 4:11 PM CT | Round 1 Fixes | Round 2 fresh re-review |
+| `refactor/condense-rules-template` | Dec 5, 2026, 4:11 PM CT | Sweep Clean | Push & PR (squash merge to main) |
 
 ## Active Branch Steps & Kept Findings
 
 - **Round 1 Frozen Review (`1ce90cb`, Dec 5, 2026, 4:19 PM CT):** Frozen diff-scoped read-only review (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) confirmed **1 kept finding** (`F1`) and **1 out-of-bar wording nit** (logged in `docs/nits/wording.md`).
+- **Round 2 Fresh Re-Review (`5ad514f`, Dec 5, 2026, 4:22 PM CT):** Fresh read-only re-review (`agency-code-reviewer`) verified `F1` resolved and cleared with **0 findings**.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `F1` | Keep | Bar #4 (Wrong docs) | Fixed (Round 1) | `src/stewardkit/templates.py:64` (and synced shims): `when matched, else switch hats per phase + isolated clean-diff review.` bound `else` to unmatched domains instead of no-subagents / single-agent fallback (`docs/intent.md` `1.11` & `1.14`); fixed to `; without subagents,`, re-synced shims, pinned regression test in `tests/test_harnesses.py`, and generalized `CHANGELOG.md` size wording (`< 3.5 KB`, down from ~4 KB wrapped). |
+| `F1` | Keep | Bar #4 (Wrong docs) | Verified (Round 2) | `src/stewardkit/templates.py:64` (and synced shims): `when matched, else switch hats per phase + isolated clean-diff review.` bound `else` to unmatched domains instead of no-subagents / single-agent fallback (`docs/intent.md` `1.11` & `1.14`); fixed to `; without subagents,`, re-synced shims, pinned regression test in `tests/test_harnesses.py`, and generalized `CHANGELOG.md` size wording (`< 3.5 KB`, down from ~4 KB wrapped). |
 
 ## Completed Branches
 
