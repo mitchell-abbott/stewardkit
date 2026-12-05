@@ -11,6 +11,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 ## Active Branch Steps & Kept Findings
 
 - **Round 1 Frozen Review (`ac71406`, Dec 5, 2026, 4:33 PM CT):** Frozen diff-scoped read-only review (`agency-code-reviewer`) verified all 6 version files, docs, changelog, and release workflow parity and cleared with **0 findings**.
+- **Round 2 Frozen Review (`37234f1`, Dec 5, 2026, 4:42 PM CT):** Fresh read-only review (`agency-code-reviewer`) verified the `steward-sweep` `--body-file` PR-delivery tightening, `docs/how-it-works.md`, and `CHANGELOG.md` (`30,974` B combined skills `<= 31,000` B) and cleared with **0 findings**.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
