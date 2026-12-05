@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Losslessly condensed the managed workflow contract template synced by `stewardkit sync` to `< 3.5 KB` (down from ~4 KB wrapped) while preserving every rule and all 29 generic `.stewardkit.toml` pointers to reclaim headroom under Antigravity's `24 KB` per-file rule cap.
 - Strengthened the read-only reviewer diff-handoff guardrail across `rules/AGENTS.md`, managed repository shims, `steward-sweep`, and `steward-orchestrate`: coordinators launching shell-less read-only subagents must pass `(a)` frozen `git diff --stat` + full `git diff <default_branch>..HEAD` (inline or scratchpad path), `(b)` any needed repo-wide grep/file-list outputs, and `(c)` the explicit `"Do not attempt to read .git/; the complete frozen diff is provided below."` instruction upfront, and must never ask shell-less subagents to run git/grep commands or inspect `.git/`.
 
 ## [0.3.0] - 2026-12-05

@@ -245,22 +245,24 @@ def test_repo_targets_includes_junie_legacy_guidelines_only_when_enabled() -> No
 def test_rendered_rules_block_stays_compact_and_points_generically_to_config() -> None:
     base_cfg = WorkflowConfig()
     base_block = render_rules_block(base_cfg)
-    assert len(upsert_managed_block(None, base_block).encode("utf-8")) < 4000
+    assert len(upsert_managed_block(None, base_block).encode("utf-8")) < 3500
     assert len(base_block.encode("utf-8")) < ANTIGRAVITY_MAX_RULE_BYTES
-    assert "Specialists Do the Work" in base_block
+    assert "**Specialists (" in base_block
     assert "steward-init" in base_block
     assert "stewardkit check-tests" in base_block
     assert ".stewardkit.toml" in base_block
     assert (
-        "bind every delegated task/subagent (any domain) to a matching user-installed specialist `SKILL.md`"
+        "Bind every delegated task/subagent (any domain) to a matched installed specialist `SKILL.md`"
         in base_block
     )
     assert "bind delegated roles (" not in base_block
-    assert "read that `SKILL.md` first and cite the loaded skill" in base_block
-    assert "never invent generic skill-less subagents when a match exists" in base_block
-    assert "If no installed specialist matches a task's domain, warn the owner" in base_block
-    assert "pause for approval when `require_specialist_skills = true`" in base_block
-    assert "Never merge a PR before all required CI/status checks pass." in base_block
+    assert "(read first, cite it)" in base_block
+    assert "never invent skill-less subagents when matched" in base_block
+    assert "; without subagents, switch hats per phase + isolated clean-diff review." in base_block
+    assert "when matched, else" not in base_block
+    assert "Unmatched domain: warn owner" in base_block
+    assert "pause for approval if `require_specialist_skills = true`" in base_block
+    assert "never merge PRs before required CI/status checks pass." in base_block
     assert "Reviewers/repeat checkers are read-only (no shell)" in base_block
     assert "`git diff --stat`" in base_block
     assert "`git diff <default_branch>..HEAD`" in base_block
@@ -504,7 +506,7 @@ def test_nits_dir_config_validation_exempt_default_and_rules_block_budget(tmp_pa
     assert loaded_custom.docs.nits_dir == "docs/polish"
     assert loaded_custom.bar.exempt_review_files == ["docs/log.md", "docs/polish"]
 
-    # Rules block references docs.nits_dir generically regardless of nits_dir/real_cases_only and stays < 4,000 bytes
+    # Rules block references docs.nits_dir generically regardless of nits_dir/real_cases_only and stays < 3,500 bytes
     for real_cases in (False, True):
         cfg_on = WorkflowConfig(
             bar=BarConfig(real_cases_only=real_cases),
@@ -514,7 +516,7 @@ def test_nits_dir_config_validation_exempt_default_and_rules_block_budget(tmp_pa
         assert "docs.nits_dir" in block_on
         assert "<nits_dir>/<category>.md" in block_on
         assert "docs/nits" not in block_on
-        assert len(upsert_managed_block(None, block_on).encode("utf-8")) < 4000
+        assert len(upsert_managed_block(None, block_on).encode("utf-8")) < 3500
 
         cfg_off = WorkflowConfig(
             bar=BarConfig(real_cases_only=real_cases),
@@ -522,7 +524,7 @@ def test_nits_dir_config_validation_exempt_default_and_rules_block_budget(tmp_pa
         )
         block_off = render_rules_block(cfg_off)
         assert block_off == block_on
-        assert len(upsert_managed_block(None, block_off).encode("utf-8")) < 4000
+        assert len(upsert_managed_block(None, block_off).encode("utf-8")) < 3500
 
 
 def test_workflow_profiles_apply_defaults_and_honor_explicit_toml_overrides(

@@ -1,6 +1,6 @@
 # StewardKit
 
-**`stewardkit` gives AI coding agents across 10 harnesses one consistent engineering workflow—branch-first discipline, adaptive specialist orchestration, an intent-first quality bar, and frozen read-only review sweeps—without bloating your repositories.** Install the workflow skills globally once per machine, pair them with thin `< 4 KB` managed repo shims (or run zero-footprint Global Mode with zero committed files), and enforce everything with a pure-stdlib Python `>=3.11` CLI.
+**`stewardkit` gives AI coding agents across 10 harnesses one consistent engineering workflow—branch-first discipline, adaptive specialist orchestration, an intent-first quality bar, and frozen read-only review sweeps—without bloating your repositories.** Install the workflow skills globally once per machine, pair them with thin `< 3.5 KB` managed repo shims (or run zero-footprint Global Mode with zero committed files), and enforce everything with a pure-stdlib Python `>=3.11` CLI.
 
 [Quickstart](#10-second-quickstart) · [Install Options](#install-options) · [AI Prompts](#ai-prompts-install--upgrade) · [Day-to-Day Workflow](#how-day-to-day-work-feels) · [Profiles](#workflow-profiles) · [Configuration](#configuration-overview-3-files-4-layers) · [Operating Modes](#three-operating-modes) · [Harnesses](#supported-harnesses) · [Recipes](#common-recipes) · [Full Config & CLI Reference](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)
 
@@ -9,7 +9,7 @@
 Teams mix AI coding harnesses (`Antigravity`, `Claude Code`, `Codex`, `Copilot`, `Junie`, `OpenCode`, `Pi`, `Qwen Code`, `DeepSeek Harness`, `Goose`) on the same codebase. Copying specialist skills into repos bloats git history and drifts across tools, while leaving workflow rules in chat lets agents forget them.
 
 - **Global plugin & workflow skills (once per machine):** `stewardkit install-global` installs the dual-native Antigravity + Claude Code plugin and four portable workflow skills (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`) at the user level. User specialist skills stay in your home directory and are **never** copied into repositories (`skills_mode = "global"`).
-- **Thin `< 4 KB` managed-block repo shims:** `stewardkit init` writes `.stewardkit.toml` and inserts a compact `<!-- stewardkit:start --> ... <!-- stewardkit:end -->` contract into each enabled harness's rule file—preserving your project-specific rules outside those markers byte-for-byte (including `CRLF`).
+- **Thin `< 3.5 KB` managed-block repo shims:** `stewardkit init` writes `.stewardkit.toml` and inserts a compact `<!-- stewardkit:start --> ... <!-- stewardkit:end -->` contract into each enabled harness's rule file—preserving your project-specific rules outside those markers byte-for-byte (including `CRLF`).
 
 ## 10-Second Quickstart
 
