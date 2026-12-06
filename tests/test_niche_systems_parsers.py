@@ -6,6 +6,8 @@ from pathlib import Path
 
 from stewardkit.cli import build_parser
 from stewardkit.test_parity import (
+    C_FAMILY_ADAPTERS,
+    EXTRA_LANGUAGE_ADAPTERS,
     SUPPORTED_LANGUAGE_NAMES,
     SUPPORTED_LANGUAGE_SUMMARY,
     check_tests_parity,
@@ -76,7 +78,12 @@ def test_cpp_discovery_handles_gtest_catch2_raw_strings_comments_and_define_macr
         "#define WRAP_TEST(s, n) \\\n"
         "    TEST(s, n) { \\\n"
         "        TEST_CASE(\"macro body ignored\"); \\\n"
-        "    }\n\n"
+        "    }\n"
+        "#if 0\n"
+        "#error don't compile this block\n"
+        "#warning can't optimize \\\n"
+        "    when flag isn't set\n"
+        "#endif\n\n"
         'const char* raw1 = R"(TEST(Raw, Ignored) {})";\n'
         'const char* raw2 = u8R"delim(TEST_CASE("raw delim ignored"))delim";\n'
         "constexpr int million = 1'000'000;\n"
@@ -356,7 +363,9 @@ def test_check_tests_parity_end_to_end_across_all_niche_and_systems_languages(
     # Non-test Zig file and skipped build/cache directories must never produce tests
     (repo / "src" / "util.zig").write_text("pub fn add(a: i32, b: i32) i32 { return a + b; }\n", encoding="utf-8")
     (repo / ".zig-cache" / "cached_test.zig").write_text('test "cached" {}\n', encoding="utf-8")
+    (repo / "zig-out" / "out_test.zig").write_text('test "out" {}\n', encoding="utf-8")
     (repo / "_build" / "build_test.exs").write_text('test "built" do end\n', encoding="utf-8")
+    (repo / "deps" / "dep_test.exs").write_text('test "dep" do end\n', encoding="utf-8")
     (repo / ".dart_tool" / "gen_test.dart").write_text("test('gen', () {});\n", encoding="utf-8")
 
     # Co-located Zig test in src/ (including escaped quotes) + test files for all 6 new languages
@@ -410,6 +419,7 @@ def test_check_tests_parity_end_to_end_across_all_niche_and_systems_languages(
         encoding="utf-8",
     )
 
+    assert C_FAMILY_ADAPTERS is EXTRA_LANGUAGE_ADAPTERS
     for lang in ("Zig", "C/C++", "Dart", "Gleam", "Elixir", "Scala"):
         assert lang in SUPPORTED_LANGUAGE_NAMES
         assert lang in SUPPORTED_LANGUAGE_SUMMARY

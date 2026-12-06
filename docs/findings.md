@@ -6,34 +6,30 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/test-parity-iac-policy-languages` | Dec 5, 2026, 9:34 PM CT | Clean (0 kept findings across Round 2 fresh re-review) — opening PR 5 | Open PR 5 for owner merge |
+| `chore/sweep-open-nits` | Dec 6, 2026, 10:18 AM CT | Clean (0 kept findings across Round 3 fresh re-review; Bucket 4 nits resolved & Bucket 1 closed by design) — PR #19 updated for owner merge | Owner merge of PR #19 |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review & Fixes (Dec 5, 2026, 9:49 PM CT):** Frozen read-only review + independent triage kept 4 `Bar #1` bugs (`F1`–`F4`) and dropped 9 out-of-bar items (`NA1`–`NA6`, `NB1`–`NB3`, logged in `docs/nits/`). All 4 kept finding classes were fixed and pinned with regression tests; ready for Round 2 fresh re-review.
-- **Round 2 Fresh Re-Review (`6ab2a543`, Dec 5, 2026, 9:54 PM CT):** Fresh read-only re-review verified `F1`–`F4` fixed and cleared with **0 Bar findings** (1 refactor nit `R2-N1` logged in `docs/nits/refactor.md`). Final verified gates: `pytest` (214 passed), `stewardkit sync --check` (4/4 PASS), `stewardkit check-tests` (175/175 PASS, `doc_readers=0`), `stewardkit doctor --allow-missing-specialists` (PASS).
+- **Round 1 Frozen Review & Fixes (Dec 6, 2026, 10:30 AM CT):** Frozen read-only review + independent triage kept 2 `Bar #1` bugs (`F1`, `F2`) and dropped 6 out-of-bar items (`NA1`, `NA2`, `NB1`–`NB3` logged in `docs/nits/`; `NB4` informational only). Both kept finding classes were fixed and pinned with regression tests; ready for Round 2 fresh re-review.
+- **Round 2 Fresh Re-Review (`f9ebc3eb`, Dec 6, 2026, 10:33 AM CT):** Fresh read-only re-review verified `F1` and `F2` fixed and cleared with **0 Bar findings**. Final verified gates: `pytest` (214 passed), `stewardkit sync --check` (4/4 PASS / `CLAUDE.md` 3,496 B), `stewardkit check-tests` (175/175 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor --allow-missing-specialists` (PASS).
+- **Round 3 Fresh Re-Review (`c45dc122`, Dec 6, 2026, 12:02 PM CT):** Fresh read-only re-review cleared with **0 Bar findings** after resolving all 5 Bucket 4 nits (`NA1`, `NA2`, `NB1`–`NB3`) and closing 3 Bucket 1 intentional design choices by owner approval (`docs/nits/` totals: 53 `Resolved`, 3 `Closed (by design)`, 10 deferred `Open`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `F1` | Keep | Bar #1 (Bug) | Verified Fixed (Round 2) | `src/stewardkit/test_parsers/rego.py:117-143`: OPA v1.9+ template strings escape `{` with `\{` in both `$"..."` and raw `` $`...` `` and do not use `{{`/`}}` escaping (`{{...}}` is an interpolated set/object literal); fixed in `_scan_rego_template_string` and pinned. |
-| `F2` | Keep | Bar #1 (Bug) | Verified Fixed (Round 2) | `src/stewardkit/test_parsers/rego.py:11-28,198-202,245-255`: `==` was tokenized as two `=` tokens and `at_line_start` omitted continuation keywords/operators (`if`, `else`, `with`, etc.), falsely matching `test_flag == true` in multiline `if` bodies; fixed by tokenizing `:=`/`==`/`!=`/`<=`/`>=` as `OP` and expanding `at_line_start` exclusions and pinned. |
-| `F3` | Keep | Bar #1 (Bug) | Verified Fixed (Round 2) | `src/stewardkit/test_parsers/helm.py:275-280`: Mid-token apostrophes/quotes in plain scalars inside YAML flow collections (`{ note: Bob's service }`) toggled `in_quote` and swallowed subsequent tests; fixed by requiring a token-start boundary before entering `in_quote` and pinned. |
-| `F4` | Keep | Bar #1 (Bug) | Verified Fixed (Round 2) | `src/stewardkit/test_parsers/helm.py:504-515,546-557,595,617`: Next-line quoted scalars/flow collections after mapping keys and nested sequence items fell through to `idx += 1`; fixed by routing through `_skip_value_multiline_or_block` and pinned. |
-| `NA1` | Drop | Out of Bar (Refactor) | Dropped | `src/stewardkit/test_parsers/helm.py:58`: Unused `n = len(text)` variable — internal refactor cleanup logged in `docs/nits/refactor.md`. |
-| `NA2` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/test_parsers/helm.py:52`: Edge-case `---#foo` doc-marker check — optional coverage nit logged in `docs/nits/coverage.md`. |
-| `NA3` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/test_parsers/helm.py:156-161`: `_consume_double_quoted_scalar` escaped-newline `_is_doc_marker` guard — optional coverage nit logged in `docs/nits/coverage.md`. |
-| `NA4` | Drop | Out of Bar (Refactor) | Dropped | `src/stewardkit/test_parsers/helm.py:364-365`: `_parse_yaml_scalar` next-line fallback iterative loop and `_is_seq_item` reuse — optional structural cleanup logged in `docs/nits/refactor.md`. |
-| `NA5` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/test_parsers/helm.py:488-498`: Flow-style `tests: [{it: "..."}]` items — optional coverage edge case logged in `docs/nits/coverage.md`. |
-| `NA6` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/test_parsers/terraform.py:289-290`: Top-level non-object JSON in `.tftest.json` — optional coverage edge case logged in `docs/nits/coverage.md`. |
-| `NB1` | Drop | Out of Bar (Coverage) | Dropped | `tests/test_iac_policy_parsers.py:442-446`: Optional assertion `bad_report.unsupported_test_files == []` and Erlang/Julia/Groovy fixtures — test coverage polish logged in `docs/nits/coverage.md`. |
-| `NB2` | Drop | Out of Bar (DX) | Dropped | `src/stewardkit/cli.py:431-436`: Pre-existing tabular `tests_parity` summary line omits `parse_errors=...` — ergonomic enhancement logged in `docs/nits/dx.md`. |
-| `NB3` | Drop | Out of Bar (Wording) | Dropped | `docs/how-it-works.md:242`: Pre-existing `doctor` table row wording ("non-UTF-8 parse errors" vs. broader "parse errors") — wording polish logged in `docs/nits/wording.md`. |
-| `R2-N1` | Drop | Out of Bar (Refactor) | Dropped | `src/stewardkit/test_parsers/helm.py:502-617`: Repeated `_is_seq_item` + `_split_yaml_mapping` + `_skip_value_multiline_or_block` skip pattern could be factored into a small helper — refactor cleanup logged in `docs/nits/refactor.md`. |
+| `F1` | Keep | Bar #1 (Bug) | Verified Fixed (Round 2) | `src/stewardkit/test_parsers/bats.py:221-224`: `$$` inside double quotes advanced `j += 1`, causing `"$$("`/`"$${"` to re-scan the second `$` as an unclosed `$(`/`${` group; fixed via `j += 2` and pinned. |
+| `F2` | Keep | Bar #1 (Bug) | Verified Fixed (Round 2) | `src/stewardkit/test_parsers/cobol.py:47-65`: Column-7 `D`/`d` debug check discarded 6-space-indented free-format statements starting with `D`/`d`; fixed by requiring cols 1–6 digits or col-8 whitespace/EOL and pinned. |
+| `NA1` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/test_parsers/_c_family.py:991`: Optional edge-case handling/coverage for C# `#error`/`#warning` directives — logged in `docs/nits/coverage.md`. |
+| `NA2` | Drop | Out of Bar (Refactor) | Dropped | `src/stewardkit/test_parsers/perl.py:668`: Redundant `value not in {"sub", "subtest", "package"}` guard — optional cleanup logged in `docs/nits/refactor.md`. |
+| `NB1` | Drop | Out of Bar (Coverage) | Dropped | `tests/test_harnesses.py:796-813`: Optional assertion for the 8th `loaded` profile-governed attribute — logged in `docs/nits/coverage.md`. |
+| `NB2` | Drop | Out of Bar (Coverage) | Dropped | `tests/test_enterprise_data_parsers.py`: Optional fixture exercising `:` `has_test_attr` reset — logged in `docs/nits/coverage.md`. |
+| `NB3` | Drop | Out of Bar (Wording) | Dropped | `docs/tests.md:28`: Optional wording tweak `"running git"` -> `"running git/grep"` — logged in `docs/nits/wording.md`. |
+| `NB4` | Drop | Out of Bar (Informational) | Dropped | Informational observation only (no action needed). |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/test-parity-iac-policy-languages` | Dec 5, 2026, 9:34 PM CT | Dec 6, 2026, 10:08 AM CT | `3c36f3c` | Added Terraform/OpenTofu, OPA/Rego, and Helm (`helm-unittest`) static test-parity parsers plus `.terraform/` skip (PR #18); cleared 2 review rounds (`F1`–`F4` verified, 0 findings on Round 2). |
 | `feat/test-parity-enterprise-data-languages` | Dec 5, 2026, 8:52 PM CT | Dec 5, 2026, 9:24 PM CT | `cff558f` | Added VB.NET, SQL (pgTAP/tSQLt), and COBOL (cobolcheck) static test-parity parsers (PR #17); cleared 3 review rounds (`F1`–`F7` and `R2-F1` verified, 0 findings on Round 3). |
 | `feat/test-parity-scripting-languages` | Dec 5, 2026, 6:38 PM CT | Dec 5, 2026, 8:44 PM CT | `e815d41` | Added Ruby, Lua, Perl, Bats, PowerShell, and R static test-parity parsers (PR #16); cleared 3 review rounds (all kept findings verified, 0 findings on Round 3). |
 | `feat/test-parity-niche-systems-languages` | Dec 5, 2026, 5:54 PM CT | Dec 5, 2026, 6:37 PM CT | `371bdd9` | Added Zig, C/C++, Dart/Flutter, Gleam, Elixir, and Scala test-parity parsers plus dynamic `check-tests --help` language listing; cleared 2 review rounds (`F1`–`F10` resolved, 0 findings on Round 2). |

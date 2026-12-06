@@ -1,4 +1,4 @@
-"""Static Scala (MUnit, ScalaTest FunSuite/FunSpec/FlatSpec/WordSpec, ZIO Test, JUnit) test discovery."""
+"""Static Scala (MUnit, ScalaTest FunSuite/FunSpec/FlatSpec, ZIO Test, JUnit) test discovery."""
 
 from __future__ import annotations
 
@@ -221,7 +221,7 @@ def _find_scala_type_body_brace(tokens: Sequence[Token], start_idx: int) -> int 
 
 
 def discover_scala_tests(path: Path) -> DiscoveredFileTests:
-    """Extract MUnit, ScalaTest (FunSuite/FunSpec/FlatSpec/WordSpec), ZIO Test, and JUnit Scala tests."""
+    """Extract MUnit, ScalaTest (FunSuite/FunSpec/FlatSpec), ZIO Test, and JUnit Scala tests."""
     source = path.read_text(encoding="utf-8")
     tokens = tokenize_c_family(source, _SCALA_LEXER_CONFIG)
     total = len(tokens)
@@ -301,7 +301,7 @@ def discover_scala_tests(path: Path) -> DiscoveredFileTests:
                 continue
             has_junit_test = False
 
-        # ScalaTest FlatSpec / WordSpec: `(it | they | "subject") (should | must | can) "desc" in`
+        # ScalaTest FlatSpec: `(it | they | "subject") (should | must | can) "desc" in`
         if (
             i + 3 < total
             and (

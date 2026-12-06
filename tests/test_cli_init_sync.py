@@ -1587,8 +1587,16 @@ def test_cli_config_warns_non_blocking_on_managed_instruction_drift(
     assert excl_payload["sync_drift"] == []
     assert excl_payload["warnings"] == []
 
-
-
-
-
-
+    # 6. Future schema_version (> 1) config_warnings merge cleanly with sync_warnings
+    future_repo = tmp_path / "future_schema_repo"
+    init_repo(future_repo)
+    cfg_file = future_repo / CONFIG_FILENAME
+    cfg_file.write_text(
+        cfg_file.read_text(encoding="utf-8").replace("schema_version = 1", "schema_version = 99"),
+        encoding="utf-8",
+    )
+    (future_repo / "AGENTS.md").write_text("# drifted\n", encoding="utf-8")
+    assert main(["config", str(future_repo), "--home", str(home), "--json"]) == 0
+    merged_payload = json.loads(capsys.readouterr().out)
+    assert any("schema_version" in w for w in merged_payload["warnings"])
+    assert any("stewardkit sync" in w for w in merged_payload["warnings"])

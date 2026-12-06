@@ -380,7 +380,7 @@ def _skip_vb_attr_block(tokens: Sequence[Token], open_idx: int) -> int | None:
             if (prev_non_nl.kind == "PUNCT" and prev_non_nl.value in {"<", ",", ".", ":"}) or (
                 next_non_nl is not None and next_non_nl.kind == "PUNCT" and next_non_nl.value == ">"
             ):
-                pos += 1
+                pos = p_fwd
                 continue
             return None
         if tk.kind == "PUNCT":
@@ -637,7 +637,14 @@ def discover_vbnet_tests(path: Path) -> DiscoveredFileTests:
                 i += 2
                 continue
 
-            if i + 1 < total and tokens[i + 1].kind in {"IDENT", "BRACKET_IDENT"}:
+            if i + 1 < total and (
+                tokens[i + 1].kind in {"IDENT", "BRACKET_IDENT"}
+                or (
+                    low == "operator"
+                    and tokens[i + 1].kind == "PUNCT"
+                    and tokens[i + 1].value in {"+", "-", "*", "/", "\\", "^", "&", "=", "<", ">"}
+                )
+            ):
                 member_name = tokens[i + 1].value
                 no_body = bool(pending_modifiers & _VB_NO_BODY_MODIFIERS) or interface_depth > 0
                 if low in {"sub", "function"} and has_test_attr and not no_body:
@@ -662,6 +669,7 @@ def discover_vbnet_tests(path: Path) -> DiscoveredFileTests:
 
         # Statement separator `:` resets modifiers (attributes before `:` do not span unrelated statements)
         if tk.kind == "PUNCT" and tk.value == ":":
+            has_test_attr = False
             pending_modifiers.clear()
             i += 1
             continue

@@ -50,6 +50,7 @@ class LexerConfig:
     php_interpolated_strings: bool = False
     zig_multiline_strings: bool = False
     cpp_raw_strings: bool = False
+    c_preprocessor_diagnostics: bool = False
     dart_strings: bool = False
     scala_strings: bool = False
 
@@ -986,6 +987,41 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
                 tokens.append(Token("DOCBLOCK", source[i + 3 : end], start_line))
             i = end + 2
             continue
+
+        # C/C++ `#error`/`#warning` (with `\` continuations) and C# line-leading `#...` preprocessor directives
+        # (skip free-form diagnostic/region text so apostrophes like `don't` and `#endif` before `[Fact]` never desync)
+        if cfg.c_preprocessor_diagnostics and ch == "#":
+            line_start = source.rfind("\n", 0, i) + 1
+            if all(c in {" ", "\t"} for c in source[line_start:i]):
+                if not cfg.cpp_raw_strings:
+                    nl = source.find("\n", i + 1)
+                    if nl == -1:
+                        break
+                    line += 1
+                    i = nl + 1
+                    continue
+                p = i + 1
+                while p < n and source[p] in {" ", "\t"}:
+                    p += 1
+                word_start = p
+                while p < n and source[p].isalpha():
+                    p += 1
+                if source[word_start:p] in {"error", "warning"} and (
+                    p == n or source[p].isspace()
+                ):
+                    cur = p
+                    while cur < n:
+                        nl = source.find("\n", cur)
+                        if nl == -1:
+                            cur = n
+                            break
+                        line += 1
+                        seg = source[cur:nl].rstrip(" \t\r")
+                        cur = nl + 1
+                        if not seg.endswith("\\"):
+                            break
+                    i = cur
+                    continue
 
         # PHP `#` line comment (preserving PHP 8 `#[...]` attributes)
         if cfg.hash_line_comments and ch == "#":

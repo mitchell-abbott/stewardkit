@@ -432,7 +432,7 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
         f"discovered={report.discovered_count} documented={report.documented_count} "
         f"missing={len(report.missing)} extra={len(report.extra)} "
         f"wrong_section={len(report.wrong_section)} duplicates={len(report.duplicates)} "
-        f"doc_readers={len(report.doc_readers)}"
+        f"doc_readers={len(report.doc_readers)} parse_errors={len(report.parse_errors)}"
     )
     rows: list[tuple[str, str, str]] = [
         ("PASS" if report.ok else "FAIL", "tests_parity", summary)
@@ -851,7 +851,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-specialist-skills",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Require user-level specialist skills in doctor (default: from profile).",
+        help="Require user-level specialist skills for subagent delegation and doctor (default: from profile).",
     )
     p_init.add_argument(
         "--delivery-mode",
@@ -992,7 +992,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-specialist-skills",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Require user-level specialist skills in Global Mode doctor (default: from profile).",
+        help="Require user-level specialist skills for Global Mode subagent delegation and doctor (default: from profile).",
     )
     p_uc_init.add_argument(
         "--delivery-mode",

@@ -23,8 +23,25 @@ def _scan_bats_single_quote(source: str, start: int) -> tuple[int, str, int]:
     return end + 1, body, body.count("\n")
 
 
+_ANSI_C_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+
+
 def _scan_bats_ansi_c_quote(source: str, start: int) -> tuple[int, str, int]:
-    """Scan Bash ANSI-C `$'...'` string handling `\\\\` and `\\'` escapes."""
+    """Scan Bash ANSI-C `$'...'` string handling `\\\\`, `\\'`, `\\n`, `\\t`, and standard escapes."""
     n = len(source)
     j = start + 2
     newlines = 0
@@ -35,7 +52,7 @@ def _scan_bats_ansi_c_quote(source: str, start: int) -> tuple[int, str, int]:
             nxt = source[j + 1]
             if nxt == "\n":
                 newlines += 1
-            out.append(nxt)
+            out.append(_ANSI_C_ESCAPES.get(nxt, "\\" + nxt))
             j += 2
             continue
         if c == "'":
@@ -201,9 +218,9 @@ def _scan_bats_double_quote(source: str, start: int) -> tuple[int, str, str, int
                 j, added = _scan_bats_dollar_group(source, j + 2, "{", "}")
                 newlines += added
                 continue
-            if nxt.isalnum() or nxt in {"_", "*", "@", "#", "?", "!"}:
+            if nxt.isalnum() or nxt in {"_", "*", "@", "#", "?", "!", "$", "-"}:
                 is_dynamic = True
-                j += 1
+                j += 2
                 continue
         if c == "\n":
             newlines += 1

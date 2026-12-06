@@ -369,8 +369,12 @@ def test_cli_check_tests_runs_when_parity_disabled_in_config_and_warns_unsupport
     expected_files = [
         "tests/Counter.t.sol",
         "tests/OrderTests.fs",
+        "tests/RouterSpec.groovy",
         "tests/UserSpec.hs",
         "tests/auth_test.clj",
+        "tests/math_test.jl",
+        "tests/runtests.jl",
+        "tests/worker_SUITE.erl",
     ]
     for rel in expected_files:
         (poly_repo / rel).write_text("// test\n", encoding="utf-8")
@@ -386,6 +390,7 @@ def test_cli_check_tests_runs_when_parity_disabled_in_config_and_warns_unsupport
 
     assert main(["check-tests", str(poly_repo)]) == 0
     out_poly = capsys.readouterr().out
+    assert "parse_errors=0" in out_poly
     assert "unsupported_lang" in out_poly
     assert SUPPORTED_LANGUAGE_SUMMARY in out_poly
     assert "bar.require_tests_doc_parity = false" in out_poly

@@ -128,7 +128,7 @@ timezone = "local"                     # "local" (TZ / /etc/localtime, fallback 
 clock_format = "12h"                   # "12h" | "24h"
 
 [stewardkit.tests]
-roots = ["tests"]                      # Non-empty relative paths ("." allowed for colocated JS/TS)
+roots = ["tests"]                      # Non-empty relative paths ("." allowed for co-located tests)
 check_doc_readers = true               # Flag Python tests reading repo Markdown docs
 ignore_globs = []                      # Globs excluded from discovery & doc-reader scans
 ```
@@ -159,7 +159,7 @@ ignore_globs = []                      # Globs excluded from discovery & doc-rea
 | `default_branch` | `str` | `"main"` (all profiles) | Non-empty string with no whitespace. | Locked to shared (inferred from git in Global Mode) | `default_branch = "develop"` |
 | `delivery_mode` | `str` | `direct-merge` / `pull-request` / `pull-request` | Must be `"pull-request"` or `"direct-merge"`. | Locked to shared (allowed in user config for Global Mode) | `delivery_mode = "pull-request"` |
 | `merge_strategy` | `str` | `"no-ff"` (all profiles) | Must be `"no-ff"`, `"squash"`, or `"ff-only"`. | Locked to shared | `merge_strategy = "squash"` |
-| `blocked_staged_globs` | `list[str]` | `[".env", ".env.*", "!.env.example", ".stewardkit.local.toml", "*.db", "*.sqlite", "*.sqlite3", "*.pem", "*.key"]` | List of non-empty strings (may be empty `[]`); empty or anchor/dot-only patterns (`"!"`, `"!/"`, `"./"`, `"/"`, `"."`) raise `ConfigError`. Checked by `doctor` against staged `ACMR` files (allowing `git rm`). Supports segment-aware gitignore-style `!` negation allowlist entries evaluated in order (last matching rule wins, preserving duplicate order for re-blocking): `*`/`?`/`[...]` match within a single path segment (never crossing `/`), `**` matches across directory segments (`a/**` matches nested files inside `a/`), leading `/` or `./` anchors to the repo root, unanchored patterns without `/` match both basename and repo-relative path, and trailing `/` matches files inside matching directories. | Locked to shared (allowed in user config for Global Mode) | `blocked_staged_globs = [".env", ".env.*", "!.env.example", "*.pem"]` |
+| `blocked_staged_globs` | `list[str]` | `[".env", ".env.*", "!.env.example", ".stewardkit.local.toml", "*.db", "*.sqlite", "*.sqlite3", "*.pem", "*.key"]` | List of non-empty strings (may be empty `[]`); empty or anchor/dot-only patterns (`"!"`, `"!/"`, `"./"`, `"/"`, `"."`) raise `ConfigError`. Checked by `doctor` against staged `ACMR` files (allowing `git rm`). Supports segment-aware gitignore-style `!` negation allowlist entries evaluated in order (last matching rule wins, preserving duplicate order for re-blocking): `*`/`?`/`[...]` match within a single path segment (never crossing `/`), `**` matches across directory segments (`a/**` matches nested files inside `a/`), leading `/` or `./` anchors to the repo root, unanchored patterns without `/` match the filename (basename) at any depth, and trailing `/` matches files inside matching directories. | Locked to shared (allowed in user config for Global Mode) | `blocked_staged_globs = [".env", ".env.*", "!.env.example", "*.pem"]` |
 
 #### `[stewardkit.hygiene]` (4 keys)
 
@@ -196,7 +196,7 @@ ignore_globs = []                      # Globs excluded from discovery & doc-rea
 
 | Key | Type | Default (`light` / `standard` / `strict`) | Validation Rules | Override Scope | Example |
 | --- | --- | --- | --- | --- | --- |
-| `roots` | `list[str]` | `["tests"]` (all profiles) | **Non-empty** list of contained repo-relative paths. Unlike `docs.*`, **`"."` is explicitly allowed** so JS/TS repositories with colocated `src/**/*.test.ts` files can scan from the repo root (`.git`, `node_modules`, `.venv`, `dist`, `build`, `target`, etc. are skipped automatically). | Locked to shared | `roots = ["."]` or `roots = ["tests", "frontend/src"]` |
+| `roots` | `list[str]` | `["tests"]` (all profiles) | **Non-empty** list of contained repo-relative paths. Unlike `docs.*`, **`"."` is explicitly allowed** so multi-language repositories with co-located test files (such as `src/**/*.test.ts`, `*_test.go`, `*.zig`, or `*.tftest.hcl`) can scan from the repo root (`.git`, `node_modules`, `.venv`, `dist`, `build`, `target`, `.terraform`, etc. are skipped automatically). | Locked to shared | `roots = ["."]` or `roots = ["tests", "frontend/src"]` |
 | `check_doc_readers` | `bool` | `true` (all profiles) | Boolean. Enables Python AST scanning for tests that read repository Markdown docs (`README.md`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `docs/*.md`). | Locked to shared | `check_doc_readers = true` |
 | `ignore_globs` | `list[str]` | `[]` (all profiles) | List of non-empty glob strings (Windows backslashes normalized to `/`). Excluded from both test discovery and doc-reader scanning. | Locked to shared | `ignore_globs = ["tests/fixtures/**"]` |
 

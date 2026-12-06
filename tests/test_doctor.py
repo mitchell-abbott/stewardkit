@@ -1635,9 +1635,3 @@ def test_doctor_specialists_fails_when_required_and_allows_ci_flag(
     spec_pass = next(r for r in res_pass if r.name == "specialists")
     assert spec_pass.status == "PASS"
     assert "1 user-level specialist skill" in spec_pass.detail
-
-
-
-
-
-
