@@ -6,16 +6,17 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/sweep-open-nits` | Dec 6, 2026, 10:18 AM CT | In progress — Round 1 kept findings (F1, F2) fixed & pinned; ready for Round 2 fresh re-review | Round 2 fresh re-review |
+| `chore/sweep-open-nits` | Dec 6, 2026, 10:18 AM CT | Clean (0 kept findings across Round 2 fresh re-review) — opening PR 6 | Open PR 6 for owner merge |
 
 ## Active Branch Steps & Kept Findings
 
 - **Round 1 Frozen Review & Fixes (Dec 6, 2026, 10:30 AM CT):** Frozen read-only review + independent triage kept 2 `Bar #1` bugs (`F1`, `F2`) and dropped 6 out-of-bar items (`NA1`, `NA2`, `NB1`–`NB3` logged in `docs/nits/`; `NB4` informational only). Both kept finding classes were fixed and pinned with regression tests; ready for Round 2 fresh re-review.
+- **Round 2 Fresh Re-Review (`f9ebc3eb`, Dec 6, 2026, 10:33 AM CT):** Fresh read-only re-review verified `F1` and `F2` fixed and cleared with **0 Bar findings**. Final verified gates: `pytest` (214 passed), `stewardkit sync --check` (4/4 PASS / `CLAUDE.md` 3,496 B), `stewardkit check-tests` (175/175 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor --allow-missing-specialists` (PASS).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `F1` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/bats.py:221-224`: `$$` inside double quotes advanced `j += 1`, causing `"$$("`/`"$${"` to re-scan the second `$` as an unclosed `$(`/`${` group; fixed via `j += 2` and pinned. |
-| `F2` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/cobol.py:47-65`: Column-7 `D`/`d` debug check discarded 6-space-indented free-format statements starting with `D`/`d`; fixed by requiring cols 1–6 digits or col-8 whitespace/EOL and pinned. |
+| `F1` | Keep | Bar #1 (Bug) | Verified Fixed (Round 2) | `src/stewardkit/test_parsers/bats.py:221-224`: `$$` inside double quotes advanced `j += 1`, causing `"$$("`/`"$${"` to re-scan the second `$` as an unclosed `$(`/`${` group; fixed via `j += 2` and pinned. |
+| `F2` | Keep | Bar #1 (Bug) | Verified Fixed (Round 2) | `src/stewardkit/test_parsers/cobol.py:47-65`: Column-7 `D`/`d` debug check discarded 6-space-indented free-format statements starting with `D`/`d`; fixed by requiring cols 1–6 digits or col-8 whitespace/EOL and pinned. |
 | `NA1` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/test_parsers/_c_family.py:991`: Optional edge-case handling/coverage for C# `#error`/`#warning` directives — logged in `docs/nits/coverage.md`. |
 | `NA2` | Drop | Out of Bar (Refactor) | Dropped | `src/stewardkit/test_parsers/perl.py:668`: Redundant `value not in {"sub", "subtest", "package"}` guard — optional cleanup logged in `docs/nits/refactor.md`. |
 | `NB1` | Drop | Out of Bar (Coverage) | Dropped | `tests/test_harnesses.py:796-813`: Optional assertion for the 8th `loaded` profile-governed attribute — logged in `docs/nits/coverage.md`. |
