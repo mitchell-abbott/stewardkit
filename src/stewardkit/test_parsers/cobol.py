@@ -57,9 +57,14 @@ def _tokenize_cobol(source: str) -> list[Token]:
         if stripped.startswith("*"):
             continue
 
-        # Skip fixed-format 6-digit sequence area (`000100 TESTCASE ...`)
+        # Skip fixed-format 6-column numeric/space-padded sequence area (`000100 `, `  0100 `, `0100   `)
         i = 0
-        if len(line_text) >= 7 and line_text[:6].isdigit() and line_text[6] == " ":
+        if (
+            len(line_text) >= 7
+            and line_text[6] == " "
+            and any("0" <= c <= "9" for c in line_text[:6])
+            and all(c == " " or ("0" <= c <= "9") for c in line_text[:6])
+        ):
             i = 7
 
         n = len(line_text)
@@ -89,11 +94,16 @@ def _tokenize_cobol(source: str) -> list[Token]:
                 i = j
                 continue
 
-            # Number
+            # Number (only include `.` when followed by a digit so sentence-ending `.` stays `PUNCT`)
             if ch.isdigit():
                 j = i + 1
-                while j < n and (line_text[j].isalnum() or line_text[j] in {".", "-"}):
-                    j += 1
+                while j < n:
+                    if line_text[j].isalnum() or line_text[j] == "-":
+                        j += 1
+                    elif line_text[j] == "." and j + 1 < n and line_text[j + 1].isdigit():
+                        j += 1
+                    else:
+                        break
                 tokens.append(Token("NUMBER", line_text[i:j], line_no))
                 i = j
                 continue
@@ -125,7 +135,7 @@ def discover_cobol_tests(path: Path) -> DiscoveredFileTests:
         if at_stmt_start and tk.kind == "IDENT":
             upper = tk.value.upper()
             if upper == "TESTSUITE":
-                if i + 1 < total and tokens[i + 1].line == tk.line and tokens[i + 1].kind == "STRING":
+                if i + 1 < total and tokens[i + 1].kind == "STRING":
                     current_suite = tokens[i + 1].value
                     i += 2
                     continue
@@ -134,13 +144,13 @@ def discover_cobol_tests(path: Path) -> DiscoveredFileTests:
                 continue
 
             if upper == "TESTCASE":
-                if i + 1 < total and tokens[i + 1].line == tk.line:
+                if i + 1 < total:
                     nxt = tokens[i + 1]
                     if nxt.kind == "STRING":
                         raw_literals.append((current_suite, nxt.value))
                         i += 2
                         continue
-                    if nxt.kind != "PUNCT":
+                    if nxt.line == tk.line and nxt.kind != "PUNCT":
                         dynamic_count += 1
                         i += 2
                         continue

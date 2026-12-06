@@ -92,14 +92,30 @@ def _scan_vb_double_quote(source: str, start: int) -> tuple[int, str, int]:
 
 
 def _scan_vb_interp_expr(source: str, start: int) -> tuple[int, int]:
-    """Scan inside a VB.NET `$"...{expr}..."` interpolation until balanced `}`."""
+    """Scan inside a VB.NET `$"...{expr[:format]}..."` interpolation until balanced `}`."""
     n = len(source)
     j = start
     depth = 1
+    paren_depth = 0
+    in_format_spec = False
     newlines = 0
 
     while j < n and depth > 0:
         c = source[j]
+        if in_format_spec:
+            if c == "}":
+                return j + 1, newlines
+            if c == '"':
+                if j + 1 < n and source[j + 1] == '"':
+                    j += 2
+                    continue
+                # Unclosed format spec hits the enclosing string terminator; stop without consuming `"`
+                return j, newlines
+            if c == "\n":
+                newlines += 1
+            j += 1
+            continue
+
         if c == "\n":
             newlines += 1
             j += 1
@@ -131,6 +147,18 @@ def _scan_vb_interp_expr(source: str, start: int) -> tuple[int, int]:
             if end_dt != -1 and (nl == -1 or end_dt < nl):
                 j = end_dt + 1
                 continue
+        if c == "(":
+            paren_depth += 1
+            j += 1
+            continue
+        if c == ")":
+            paren_depth = max(0, paren_depth - 1)
+            j += 1
+            continue
+        if depth == 1 and paren_depth == 0 and c == ":" and (j + 1 >= n or source[j + 1] != "="):
+            in_format_spec = True
+            j += 1
+            continue
         if c == "{":
             depth += 1
             j += 1
@@ -338,9 +366,20 @@ def _skip_vb_attr_block(tokens: Sequence[Token], open_idx: int) -> int | None:
     while pos < total:
         tk = tokens[pos]
         if tk.kind == "NEWLINE" and paren_depth == 0:
-            # VB.NET implicit line continuation inside `<...>` is legal after `<` or `,`
-            prev = tokens[pos - 1]
-            if prev.kind == "PUNCT" and prev.value in {"<", ","}:
+            # VB.NET implicit line continuation inside `<...>` is legal after `<`, `,`, `.`, `:`, or before `>`
+            p_back = pos - 1
+            while p_back > open_idx and tokens[p_back].kind == "NEWLINE":
+                p_back -= 1
+            prev_non_nl = tokens[p_back]
+
+            p_fwd = pos + 1
+            while p_fwd < total and tokens[p_fwd].kind == "NEWLINE":
+                p_fwd += 1
+            next_non_nl = tokens[p_fwd] if p_fwd < total else None
+
+            if (prev_non_nl.kind == "PUNCT" and prev_non_nl.value in {"<", ",", ".", ":"}) or (
+                next_non_nl is not None and next_non_nl.kind == "PUNCT" and next_non_nl.value == ">"
+            ):
                 pos += 1
                 continue
             return None
@@ -365,58 +404,52 @@ def _vb_attr_block_has_test_attr(
     close_after: int,
 ) -> bool:
     """Return True if a VB.NET `<...>` attribute list contains an xUnit/NUnit/MSTest attribute."""
-    pos = open_idx + 1
-    end = close_after - 1  # index of `>`
-    while pos < end and tokens[pos].kind == "NEWLINE":
-        pos += 1
+    inner = [t for t in tokens[open_idx + 1 : close_after - 1] if t.kind != "NEWLINE"]
+    end = len(inner)
+    pos = 0
     if pos >= end:
         return False
 
     # Optional target specifier: `<Method: Fact>`, `<Assembly: ...>`, `<Module: ...>`
     if (
         pos + 1 < end
-        and tokens[pos].kind == "IDENT"
-        and tokens[pos + 1].kind == "PUNCT"
-        and tokens[pos + 1].value == ":"
+        and inner[pos].kind == "IDENT"
+        and inner[pos + 1].kind == "PUNCT"
+        and inner[pos + 1].value == ":"
     ):
-        target = tokens[pos].value.lower()
+        target = inner[pos].value.lower()
         if target != "method":
             return False
         pos += 2
 
     while pos < end:
-        while pos < end and tokens[pos].kind == "NEWLINE":
-            pos += 1
-        if pos >= end:
-            break
-
         # Optional `Global.` prefix
         if (
             pos + 1 < end
-            and tokens[pos].kind == "IDENT"
-            and tokens[pos].value.lower() == "global"
-            and tokens[pos + 1].kind == "PUNCT"
-            and tokens[pos + 1].value == "."
+            and inner[pos].kind == "IDENT"
+            and inner[pos].value.lower() == "global"
+            and inner[pos + 1].kind == "PUNCT"
+            and inner[pos + 1].value == "."
         ):
             pos += 2
 
-        if pos >= end or tokens[pos].kind not in {"IDENT", "BRACKET_IDENT"}:
+        if pos >= end or inner[pos].kind not in {"IDENT", "BRACKET_IDENT"}:
             return False
 
-        last_seg = tokens[pos].value
+        last_seg = inner[pos].value
         pos += 1
         while (
             pos + 1 < end
-            and tokens[pos].kind == "PUNCT"
-            and tokens[pos].value == "."
-            and tokens[pos + 1].kind in {"IDENT", "BRACKET_IDENT"}
+            and inner[pos].kind == "PUNCT"
+            and inner[pos].value == "."
+            and inner[pos + 1].kind in {"IDENT", "BRACKET_IDENT"}
         ):
-            last_seg = tokens[pos + 1].value
+            last_seg = inner[pos + 1].value
             pos += 2
 
         # Optional constructor/named args `(...)`
-        if pos < end and tokens[pos].kind == "PUNCT" and tokens[pos].value == "(":
-            after_args = skip_balanced(tokens, pos, "(", ")")
+        if pos < end and inner[pos].kind == "PUNCT" and inner[pos].value == "(":
+            after_args = skip_balanced(inner, pos, "(", ")")
             if after_args is None or after_args > end:
                 return False
             pos = after_args
@@ -424,9 +457,7 @@ def _vb_attr_block_has_test_attr(
         if _is_vb_test_attr_name(last_seg):
             return True
 
-        while pos < end and tokens[pos].kind == "NEWLINE":
-            pos += 1
-        if pos < end and tokens[pos].kind == "PUNCT" and tokens[pos].value == ",":
+        if pos < end and inner[pos].kind == "PUNCT" and inner[pos].value == ",":
             pos += 1
             continue
         break

@@ -69,7 +69,7 @@ def _scan_sql_single_string(source: str, start: int, *, backslash_escapes: bool)
 
 
 def _scan_sql_quoted_ident(source: str, start: int, close_ch: str) -> tuple[int, str, int]:
-    """Scan ANSI `"..."` (doubled `""`) or SQL Server `[...]` (doubled `]]`) quoted identifier."""
+    """Scan ANSI `"..."` (doubled `""`) quoted identifier."""
     n = len(source)
     j = start + 1
     newlines = 0
@@ -87,6 +87,28 @@ def _scan_sql_quoted_ident(source: str, start: int, close_ch: str) -> tuple[int,
         out.append(c)
         j += 1
     return n, "".join(out), newlines
+
+
+def _try_scan_sql_bracket_ident(source: str, start: int) -> tuple[int, str] | None:
+    """Scan a single-line SQL Server `[...]` bracketed identifier (`]]` escape); return None if empty/unclosed."""
+    n = len(source)
+    j = start + 1
+    if j >= n or source[j] == "]":
+        return None
+    out: list[str] = []
+    while j < n:
+        c = source[j]
+        if c == "\n":
+            return None
+        if c == "]":
+            if j + 1 < n and source[j + 1] == "]":
+                out.append("]")
+                j += 2
+                continue
+            return j + 1, "".join(out)
+        out.append(c)
+        j += 1
+    return None
 
 
 def _tokenize_sql(source: str) -> list[Token]:
@@ -168,12 +190,21 @@ def _tokenize_sql(source: str) -> list[Token]:
             i = end_pos
             continue
 
-        # SQL Server / tSQLt bracketed identifier `[...]`
+        # SQL Server / tSQLt bracketed identifier `[...]` (avoiding PostgreSQL `ARRAY[...]` and subscripts)
         if ch == "[":
-            end_pos, ident, added = _scan_sql_quoted_ident(source, i, "]")
-            tokens.append(Token("QUOTED_IDENT", ident, line))
-            line += added
-            i = end_pos
+            prev_is_array = bool(tokens and tokens[-1].kind == "IDENT" and tokens[-1].value.lower() == "array")
+            prev_is_subscript_base = bool(
+                i > 0 and (source[i - 1].isalnum() or source[i - 1] in {"_", "$", ")", "]", '"', "'"})
+            )
+            if not prev_is_array and not prev_is_subscript_base:
+                bracket_ident = _try_scan_sql_bracket_ident(source, i)
+                if bracket_ident is not None:
+                    end_pos, ident = bracket_ident
+                    tokens.append(Token("QUOTED_IDENT", ident, line))
+                    i = end_pos
+                    continue
+            tokens.append(Token("PUNCT", "[", line))
+            i += 1
             continue
 
         # T-SQL `@variable`
@@ -185,10 +216,10 @@ def _tokenize_sql(source: str) -> list[Token]:
             i = j
             continue
 
-        # Identifier
+        # Identifier (PostgreSQL/Oracle allow `$` inside unquoted identifiers)
         if ch.isalpha() or ch == "_":
             j = i + 1
-            while j < n and (source[j].isalnum() or source[j] == "_"):
+            while j < n and (source[j].isalnum() or source[j] in {"_", "$"}):
                 j += 1
             tokens.append(Token("IDENT", source[i:j], line))
             i = j

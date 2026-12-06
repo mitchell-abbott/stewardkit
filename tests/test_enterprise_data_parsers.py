@@ -65,6 +65,9 @@ End Sub"
 <TestMethod>
 Public Sub FakeInsideInterpolatedString()
 End Sub"
+    Private ReadOnly _isoFmt As String = $"{DateTime.UtcNow:yyyy-MM-dd'T'HH:mm:ss}"
+    Private ReadOnly _hashFmt As String = $"{42:#0} #ok"
+    Private ReadOnly _namedArg As String = $"{FormatItem(bar:="}")}"
     Private ReadOnly _ch As Char = "x"c
     Private ReadOnly _remVal As Integer = 10
 
@@ -99,6 +102,26 @@ End Sub"
     <Trait("Tier", "Fast"),
      Global.NUnit.Framework.Test>
     Public Sub CommaMultilineAttribute()
+    End Sub
+
+    <
+        Trait("Group", "Multi"),
+
+        ' comment line inside attribute block
+        Fact
+    >
+    Public Sub MultilineBracketedAttributeBlock()
+    End Sub
+
+    <Global.
+     Xunit.
+     Fact>
+    Public Sub MultilineDottedAttribute()
+    End Sub
+
+    <Method:
+     Fact>
+    Public Sub MultilineTargetSpecifierAttribute()
     End Sub
 
     <TestCase(1)>
@@ -152,6 +175,9 @@ End Structure
         "OrderTests.CalculatesTotal",
         "OrderTests.AppliesDiscountAsync",
         "OrderTests.CommaMultilineAttribute",
+        "OrderTests.MultilineBracketedAttributeBlock",
+        "OrderTests.MultilineDottedAttribute",
+        "OrderTests.MultilineTargetSpecifierAttribute",
         "OrderTests.StackedTestCasesDeduped",
         "OrderTests.SourceDrivenCase",
         "OrderTests.LineContinuedMethod",
@@ -161,13 +187,19 @@ End Structure
         "OrderStructTests.StructLevelTest",
     ]
 
-    # Termination safety on unclosed string, interpolated string, and attribute block at EOF
+    # Termination safety on unclosed string, interpolated string, format spec, and attribute block at EOF
     unclosed = tmp_path / "UnclosedTests.vb"
     unclosed.write_text(
-        'Public Class BrokenTests\n  <Fact\n  Dim s = $"unclosed {1\n',
+        'Public Class BrokenTests\n'
+        '  Private ReadOnly _badFmt As String = $"{1:00"\n'
+        '  <Fact>\n'
+        '  Public Sub AfterUnclosedFormatSpec()\n'
+        '  End Sub\n'
+        '  <Fact\n'
+        '  Dim s = $"unclosed {1\n',
         encoding="utf-8",
     )
-    assert discover_vbnet_tests(unclosed).literal_tests == []
+    assert discover_vbnet_tests(unclosed).literal_tests == ["BrokenTests.AfterUnclosedFormatSpec"]
 
 
 def test_sql_discovery_handles_pgtap_tsqlt_dollar_quotes_bracket_idents_and_comments(
@@ -211,6 +243,13 @@ CREATE FUNCTION test_bare_name() RETURNS SETOF TEXT AS '
     SELECT ok(true);
 ' LANGUAGE sql;
 
+SELECT ARRAY[ARRAY[1, 2]], ARRAY[']'], arr[idx[1]], doc['a]b'], '{}'::int[];
+SELECT col$foo$bar FROM tbl;
+
+CREATE FUNCTION public.test_after_arrays_and_dollar_ident() RETURNS SETOF TEXT AS $$
+SELECT pass('ok');
+$$ LANGUAGE sql;
+
 DROP FUNCTION IF EXISTS public.test_dropped();
 ALTER FUNCTION public.test_creates_user() OWNER TO postgres;
 """,
@@ -223,6 +262,7 @@ ALTER FUNCTION public.test_creates_user() OWNER TO postgres;
         "public.test_creates_user",
         'AuditSchema.test_logs_"quoted"_event',
         "test_bare_name",
+        "public.test_after_arrays_and_dollar_ident",
     ]
 
     tsqlt_file = tmp_path / "test_orders.sql"
@@ -277,13 +317,19 @@ DROP PROCEDURE [OrderTests].[test calculates total];
         "dbo.TestAppliesTax",
     ]
 
-    # Termination safety on unclosed nested block comment and unclosed dollar-quote
+    # Termination safety on unclosed `[` (same-line fallback), nested block comment, and dollar-quote
     unclosed = tmp_path / "broken_test.sql"
     unclosed.write_text(
-        "/* unclosed /* nested\n$$ unclosed dollar quote",
+        "SELECT [unclosed_bracket\n"
+        "CREATE FUNCTION public.test_after_unclosed_bracket() RETURNS SETOF TEXT AS $$ SELECT pass('ok'); $$ LANGUAGE sql;\n"
+        "/* unclosed /* nested\n"
+        "$$ unclosed dollar quote",
         encoding="utf-8",
     )
-    assert discover_sql_tests(unclosed).literal_tests == []
+    assert discover_sql_tests(unclosed).literal_tests == ["public.test_after_unclosed_bracket"]
+    eof_bracket = tmp_path / "eof_bracket_test.sql"
+    eof_bracket.write_text("SELECT [eof_bracket", encoding="utf-8")
+    assert discover_sql_tests(eof_bracket).literal_tests == []
 
 
 def test_cobol_discovery_handles_cobolcheck_testsuites_testcases_fixed_and_free_comments(
@@ -313,6 +359,10 @@ def test_cobol_discovery_handles_cobolcheck_testsuites_testcases_fixed_and_free_
 
 000200     TESTCASE "handles ""overtime"" rate"
            PERFORM CALC-PAY. TESTCASE 'after period on same line'
+           EXPECT WS-PAY TO BE 800. TESTCASE 'after numeric period'
+100-CALC.  TESTCASE 'after numbered paragraph'
+  0100     TESTCASE 'right-padded sequence'
+0100       TESTCASE 'left-padded sequence'
 
        TESTCASE 'handles zero hours'
 
@@ -321,6 +371,17 @@ def test_cobol_discovery_handles_cobolcheck_testsuites_testcases_fixed_and_free_
            TESTCASE 'handles ''bonuses'''
            TESTCASE WS-DYNAMIC-CASE-NAME
            TESTCASE.
+           TESTCASE
+               MOVE 1 TO WS-HOURS.
+
+       TESTSUITE
+      * comment between TESTSUITE and title
+           "Multiline Suite"
+           TESTCASE
+               *> comment between TESTCASE and title
+               "handles zero hours"
+           TESTCASE
+               "handles multiline declaration"
 """,
         encoding="utf-8",
     )
@@ -330,9 +391,15 @@ def test_cobol_discovery_handles_cobolcheck_testsuites_testcases_fixed_and_free_
         "calculates regular pay",
         'handles "overtime" rate',
         "after period on same line",
+        "after numeric period",
+        "after numbered paragraph",
+        "right-padded sequence",
+        "left-padded sequence",
         "Hourly Payroll > handles zero hours",
         "Salaried Payroll > handles zero hours",
         "handles 'bonuses'",
+        "Multiline Suite > handles zero hours",
+        "handles multiline declaration",
     ]
     assert res.dynamic_count == 1
 
