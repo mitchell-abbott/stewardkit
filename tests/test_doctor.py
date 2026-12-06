@@ -740,8 +740,8 @@ def test_doctor_tests_parity_disabled_by_default_and_warns_on_unsupported_langua
     poly_repo = tmp_path / "poly_repo"
     init_repo(poly_repo, profile="strict", scaffold_docs=True)
     (poly_repo / "tests").mkdir()
-    (poly_repo / "tests" / "OrderTests.vb").write_text("Public Class OrderTests\nEnd Class\n", encoding="utf-8")
-    (poly_repo / "tests" / "users_test.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    (poly_repo / "tests" / "network.tftest.hcl").write_text('run "basic" {}\n', encoding="utf-8")
+    (poly_repo / "tests" / "policy_test.rego").write_text("package policy\ntest_allow if { true }\n", encoding="utf-8")
     _init_git_repo(poly_repo, branch="feat/poly")
 
     res_poly = run_doctor(

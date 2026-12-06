@@ -26,6 +26,7 @@ from stewardkit.test_parsers import (
     DiscoveredFileTests,
     LanguageAdapter,
     discover_bats_tests,
+    discover_cobol_tests,
     discover_cpp_tests,
     discover_csharp_tests,
     discover_dart_tests,
@@ -42,7 +43,9 @@ from stewardkit.test_parsers import (
     discover_ruby_tests,
     discover_rust_tests,
     discover_scala_tests,
+    discover_sql_tests,
     discover_swift_tests,
+    discover_vbnet_tests,
     discover_zig_tests,
 )
 

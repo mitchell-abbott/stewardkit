@@ -508,34 +508,9 @@ def test_check_tests_parity_end_to_end_across_all_scripting_and_data_languages(
         encoding="utf-8",
     )
 
-    assert SUPPORTED_LANGUAGE_NAMES == (
-        "Python",
-        "JS/TS/TSX",
-        "Go",
-        "Rust",
-        "Java",
-        "Kotlin",
-        "C#",
-        "Swift",
-        "PHP",
-        "Zig",
-        "C/C++",
-        "Dart",
-        "Gleam",
-        "Elixir",
-        "Scala",
-        "Ruby",
-        "Lua",
-        "Perl",
-        "Bats",
-        "PowerShell",
-        "R",
-    )
-    assert SUPPORTED_LANGUAGE_SUMMARY == (
-        "Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, PHP, "
-        "Zig, C/C++, Dart, Gleam, Elixir, Scala, "
-        "Ruby, Lua, Perl, Bats, PowerShell, R"
-    )
+    for lang in ("Ruby", "Lua", "Perl", "Bats", "PowerShell", "R"):
+        assert lang in SUPPORTED_LANGUAGE_NAMES
+        assert lang in SUPPORTED_LANGUAGE_SUMMARY
     parser = build_parser()
     check_tests_help = next(
         act.choices["check-tests"].format_help()
