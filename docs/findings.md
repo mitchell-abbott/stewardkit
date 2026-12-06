@@ -6,11 +6,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `release/v0.5.0` | Dec 6, 2026, 12:10 PM CT | In progress — v0.5.0 version bump & release docs ready for Round 1 frozen review | Checkpoint & Round 1 frozen review |
+| `release/v0.5.0` | Dec 6, 2026, 12:10 PM CT | Clean (0 kept findings across Round 1 frozen review) — opening release PR for v0.5.0 | Owner merge of release/v0.5.0 PR, then tag v0.5.0 |
 
 ## Active Branch Steps & Kept Findings
 
-- Pending Round 1 frozen review on `release/v0.5.0`.
+- **Round 1 Frozen Review (`f89f7342`, Dec 6, 2026, 12:14 PM CT):** Frozen read-only review cleared with **0 Bar findings, 0 Nits**. Final verified gates: `pytest` (214 passed), `stewardkit --version` (`0.5.0`), `stewardkit sync --check` (4/4 PASS), `stewardkit check-tests` (175/175 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), `uv build --offline` (wheel & sdist built).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
