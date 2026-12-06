@@ -13,6 +13,7 @@ class DiscoveredFileTests:
 
     literal_tests: list[str]
     dynamic_count: int = 0
+    parse_error: str | None = None
 
 
 class Token(NamedTuple):

@@ -367,10 +367,10 @@ def test_cli_check_tests_runs_when_parity_disabled_in_config_and_warns_unsupport
     (poly_repo / "docs").mkdir(parents=True)
     (poly_repo / "docs" / "tests.md").write_text("# Tests\n", encoding="utf-8")
     expected_files = [
-        "tests/chart_test.yaml",
-        "tests/network.tftest.hcl",
-        "tests/policy_test.rego",
-        "tests/vars.tftest.json",
+        "tests/Counter.t.sol",
+        "tests/OrderTests.fs",
+        "tests/UserSpec.hs",
+        "tests/auth_test.clj",
     ]
     for rel in expected_files:
         (poly_repo / rel).write_text("// test\n", encoding="utf-8")
@@ -463,6 +463,7 @@ def test_test_parity_skips_broken_cyclic_and_escaping_file_symlinks(tmp_path: Pa
         encoding="utf-8",
     )
     (outside / "secret.tftest.hcl").write_text('run "leaked" {}\n', encoding="utf-8")
+    (outside / "SecretSpec.hs").write_text("module SecretSpec where\n", encoding="utf-8")
 
     # Escaping file symlinks
     (repo / "tests" / "test_escape.py").symlink_to(outside / "secret_test.py")
@@ -472,6 +473,7 @@ def test_test_parity_skips_broken_cyclic_and_escaping_file_symlinks(tmp_path: Pa
     (repo / "tests" / "escape_spec.rb").symlink_to(outside / "secret_spec.rb")
     (repo / "tests" / "EscapeTests.vb").symlink_to(outside / "SecretTests.vb")
     (repo / "tests" / "escape.tftest.hcl").symlink_to(outside / "secret.tftest.hcl")
+    (repo / "tests" / "EscapeSpec.hs").symlink_to(outside / "SecretSpec.hs")
 
     # Broken file symlinks
     (repo / "tests" / "test_broken.py").symlink_to(repo / "tests" / "missing.py")
@@ -481,6 +483,7 @@ def test_test_parity_skips_broken_cyclic_and_escaping_file_symlinks(tmp_path: Pa
     (repo / "tests" / "broken_spec.rb").symlink_to(repo / "tests" / "missing_spec.rb")
     (repo / "tests" / "BrokenTests.vb").symlink_to(repo / "tests" / "MissingTests.vb")
     (repo / "tests" / "broken.tftest.hcl").symlink_to(repo / "tests" / "missing.tftest.hcl")
+    (repo / "tests" / "BrokenSpec.hs").symlink_to(repo / "tests" / "MissingSpec.hs")
 
     # Cyclic file symlinks
     cyc_a = repo / "tests" / "test_cyc_a.py"

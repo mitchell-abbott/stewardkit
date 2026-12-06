@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Added static test-parity support for **Terraform/OpenTofu (`*.tftest.{hcl,json}`/`*.tofutest.{hcl,json}`: HCL2/JSON `run` blocks), OPA/Rego (`*_test.rego`: Rego v0/v1 complete `test_*` rules), and Helm (`*_test.{yaml,yml}`: `helm-unittest` multi-doc `tests:`/`it:` with `suite:` disambiguation)** in `stewardkit.test_parsers` (27 supported languages total), plus `.terraform/` cache directory skipping in `_SKIP_DIRS`.
 - Added static test-parity support for **VB.NET (`*Test.vb`/`*Tests.vb`: xUnit/NUnit/MSTest), SQL (`*_test.sql`/`test_*.sql`: pgTAP/tSQLt), and COBOL (`*_test.{cbl,cob}`/`test_*.{cbl,cob}`/`*.cut`: cobolcheck `TESTSUITE`/`TESTCASE`)** in `stewardkit.test_parsers` (24 supported languages total).
 - Added static test-parity support for **Ruby (RSpec/Minitest/Rails/InSpec), Lua (busted/LuaUnit), Perl (Test::More/Test2 `subtest` & Test::Class), Bats (Bash), PowerShell (Pester), and R (`testthat`)** in `stewardkit.test_parsers` (21 supported languages total).
 - Added static test-parity support for **Zig, C/C++ (GoogleTest & Catch2/doctest), Dart/Flutter, Gleam (Gleeunit), Elixir (ExUnit), and Scala (MUnit/ScalaTest/ZIO Test/JUnit)** in `stewardkit.test_parsers` (15 supported languages total).
