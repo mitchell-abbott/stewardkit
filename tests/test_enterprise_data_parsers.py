@@ -146,6 +146,9 @@ End Sub"
     Public Sub NonTestHelper()
     End Sub
 
+    <Fact> : Public Sub NotAfterColon()
+    End Sub
+
     Public Shared Operator +(a As OrderTests, b As OrderTests) As OrderTests
         Dim fake = <Fact>ignored</Fact>
         Return a

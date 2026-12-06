@@ -803,6 +803,7 @@ def test_minimal_dump_config_switches_profile_and_resolve_config_with_sources_tr
         expected = PROFILE_DEFAULTS[target_profile]
         assert loaded.profile == target_profile
         assert loaded.orchestration_mode == expected["orchestration_mode"]
+        assert loaded.require_specialist_skills == expected["require_specialist_skills"]
         assert loaded.git.delivery_mode == expected["git.delivery_mode"]
         assert loaded.hygiene.max_followups_before_checkin == expected["hygiene.max_followups_before_checkin"]
         assert loaded.hygiene.allow_overnight_loops == expected["hygiene.allow_overnight_loops"]

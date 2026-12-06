@@ -50,6 +50,7 @@ class LexerConfig:
     php_interpolated_strings: bool = False
     zig_multiline_strings: bool = False
     cpp_raw_strings: bool = False
+    c_preprocessor_diagnostics: bool = False
     dart_strings: bool = False
     scala_strings: bool = False
 
@@ -987,10 +988,18 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
             i = end + 2
             continue
 
-        # C/C++ `#error` / `#warning` directives (skip diagnostic text so apostrophes like `don't` never desync)
-        if cfg.cpp_raw_strings and ch == "#":
+        # C/C++ `#error`/`#warning` (with `\` continuations) and C# line-leading `#...` preprocessor directives
+        # (skip free-form diagnostic/region text so apostrophes like `don't` and `#endif` before `[Fact]` never desync)
+        if cfg.c_preprocessor_diagnostics and ch == "#":
             line_start = source.rfind("\n", 0, i) + 1
             if all(c in {" ", "\t"} for c in source[line_start:i]):
+                if not cfg.cpp_raw_strings:
+                    nl = source.find("\n", i + 1)
+                    if nl == -1:
+                        break
+                    line += 1
+                    i = nl + 1
+                    continue
                 p = i + 1
                 while p < n and source[p] in {" ", "\t"}:
                     p += 1

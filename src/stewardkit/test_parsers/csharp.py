@@ -22,6 +22,7 @@ _CSHARP_LEXER_CONFIG = LexerConfig(
     csharp_verbatim_strings=True,
     csharp_raw_strings=True,
     csharp_interpolated_strings=True,
+    c_preprocessor_diagnostics=True,
 )
 
 _CSHARP_TEST_ATTRS = frozenset(

@@ -665,7 +665,6 @@ def discover_perl_tests(path: Path) -> DiscoveredFileTests:
                 tokens[scan].kind == "NUMBER"
                 or (
                     tokens[scan].kind == "IDENT"
-                    and tokens[scan].value not in {"sub", "subtest", "package"}
                     and tokens[scan].value.startswith("v")
                     and tokens[scan].value[1:].isdigit()
                 )

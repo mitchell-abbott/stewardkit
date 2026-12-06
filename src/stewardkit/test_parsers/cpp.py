@@ -20,6 +20,7 @@ _CPP_TEST_FILE_RE = re.compile(r"(?:^test_.*|_test|Tests?)\.(?:c|cc|cpp|cxx)$")
 _CPP_LEXER_CONFIG = LexerConfig(
     single_quote_strings=True,
     cpp_raw_strings=True,
+    c_preprocessor_diagnostics=True,
 )
 
 _GTEST_MACROS = frozenset({"TEST", "TEST_F", "TEST_P", "TYPED_TEST", "TYPED_TEST_P"})

@@ -279,6 +279,15 @@ def test_csharp_discovery_handles_xunit_nunit_mstest_verbatim_raw_strings_and_co
         "    [DataTestMethod]\n"
         "    public System.Threading.Tasks.Task RunsMsTest() => Task.CompletedTask;\n\n"
         "    public void HelperMethod() {}\n\n"
+        "#region Billing's diagnostics\n"
+        "#if false\n"
+        "#error can't run\n"
+        "#endif\n"
+        "#warning don't use legacy path\n"
+        "#warning don't break \\\n"
+        "    [Fact]\n"
+        "    public void AfterPreprocessorDiagnostics() {}\n"
+        "#endregion\n\n"
         "    public struct NestedStructTests\n"
         "    {\n"
         "        [TestMethod]\n"
@@ -299,6 +308,7 @@ def test_csharp_discovery_handles_xunit_nunit_mstest_verbatim_raw_strings_and_co
         "BillingTests.AddsPairs",
         "BillingTests.ReturnsTuple",
         "BillingTests.RunsMsTest",
+        "BillingTests.AfterPreprocessorDiagnostics",
         "BillingTests.NestedStructTests.VerifiesStruct",
     ]
 
