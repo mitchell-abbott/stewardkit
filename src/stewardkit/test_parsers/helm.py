@@ -274,7 +274,7 @@ def _consume_flow_collection(
                 continue
             if c == "#" and (j == 0 or cur[j - 1] in {" ", "\t"}):
                 break
-            if c in {'"', "'"}:
+            if c in {'"', "'"} and (j == 0 or cur[j - 1] in {" ", "\t", "{", "[", ",", ":"}):
                 in_quote = c
                 j += 1
                 continue
@@ -501,10 +501,17 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
 
                 if _is_seq_item(content):
                     after_dash = content[1:]
-                    idx = _skip_value_multiline_or_block(lines, idx, after_dash, parent_indent=0)
+                    trimmed_after = after_dash.lstrip(" \t")
+                    mapping = _split_yaml_mapping(trimmed_after)
+                    if mapping is not None:
+                        _k, raw_val = mapping
+                        nested_col = 1 + (len(after_dash) - len(trimmed_after))
+                        idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=nested_col)
+                        continue
+                    idx = _skip_value_multiline_or_block(lines, idx, trimmed_after, parent_indent=0)
                     continue
 
-                idx += 1
+                idx = _skip_value_multiline_or_block(lines, idx, content, parent_indent=0)
                 continue
 
         # Inside a `tests:` block sequence
@@ -536,12 +543,17 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
                 idx = _skip_value_multiline_or_block(lines, idx, trimmed_after, parent_indent=indent)
                 continue
 
-            # If we exited `tests_seq_indent` to a shallower indent (e.g. non-zero top-level?)
+            # If we exited `tests_seq_indent` to a shallower indent
             if tests_seq_indent is not None and indent < tests_seq_indent:
                 in_tests = False
                 tests_seq_indent = None
                 item_key_indent = None
-                idx += 1
+                mapping = _split_yaml_mapping(content)
+                if mapping is not None:
+                    _k, raw_val = mapping
+                    idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=indent)
+                    continue
+                idx = _skip_value_multiline_or_block(lines, idx, content, parent_indent=indent)
                 continue
 
             # Mapping key directly belonging to the current test item
@@ -580,7 +592,7 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
                     idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=indent)
                     continue
 
-                idx += 1
+                idx = _skip_value_multiline_or_block(lines, idx, content, parent_indent=indent)
                 continue
 
         # Outside `tests:` (indented lines under top-level `values:`, `templates:`, etc.): still skip block/quoted values
@@ -602,7 +614,7 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
             idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=indent)
             continue
 
-        idx += 1
+        idx = _skip_value_multiline_or_block(lines, idx, content, parent_indent=indent)
 
     title_counts = Counter(title for _d, title in raw_entries)
     literals: list[str] = []

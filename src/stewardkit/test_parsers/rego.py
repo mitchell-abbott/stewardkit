@@ -8,6 +8,24 @@ import re
 from stewardkit.test_parsers._c_family import DiscoveredFileTests, Token
 
 _REGO_TEST_FILE_RE = re.compile(r"_test\.rego$", re.IGNORECASE)
+_REGO_TWO_CHAR_OPS = frozenset({":=", "==", "!=", "<=", ">="})
+_REGO_CONT_KEYWORDS = frozenset(
+    {
+        "default",
+        "package",
+        "import",
+        "if",
+        "else",
+        "with",
+        "as",
+        "not",
+        "some",
+        "in",
+        "contains",
+        "every",
+    }
+)
+_REGO_CONT_PUNCT = frozenset({"=", "<", ">", "+", "-", "*", "/", "%", "&", "|", ",", "."})
 
 
 def is_rego_test_file(path: Path, rel_posix: str) -> bool:
@@ -96,7 +114,7 @@ def _scan_rego_interp_expr(source: str, start: int) -> tuple[int, int]:
 
 
 def _scan_rego_template_string(source: str, start: int, *, raw: bool) -> tuple[int, int]:
-    """Scan a Rego v1.9+ template string (`$"..."` or `` $`...` ``) with `{{`/`}}` and `{...}`."""
+    """Scan a Rego v1.9+ template string (`$"..."` or `` $`...` ``) with `\\{` escapes and `{...}`."""
     n = len(source)
     delim = "`" if raw else '"'
     j = start + 2
@@ -104,7 +122,11 @@ def _scan_rego_template_string(source: str, start: int, *, raw: bool) -> tuple[i
 
     while j < n:
         c = source[j]
-        if not raw and c == "\\" and j + 1 < n:
+        if raw:
+            if c == "\\" and j + 1 < n and source[j + 1] == "{":
+                j += 2
+                continue
+        elif c == "\\" and j + 1 < n:
             if source[j + 1] == "\n":
                 newlines += 1
             j += 2
@@ -112,14 +134,8 @@ def _scan_rego_template_string(source: str, start: int, *, raw: bool) -> tuple[i
         if c == delim:
             return j + 1, newlines
         if c == "{":
-            if j + 1 < n and source[j + 1] == "{":
-                j += 2
-                continue
             j, added = _scan_rego_interp_expr(source, j + 1)
             newlines += added
-            continue
-        if c == "}" and j + 1 < n and source[j + 1] == "}":
-            j += 2
             continue
         if c == "\n":
             newlines += 1
@@ -179,9 +195,9 @@ def _tokenize_rego(source: str) -> list[Token]:
             i = end_pos
             continue
 
-        # Assignment operator `:=`
-        if ch == ":" and i + 1 < n and source[i + 1] == "=":
-            tokens.append(Token("OP", ":=", line))
+        # Two-character operators (`:=`, `==`, `!=`, `<=`, `>=`)
+        if i + 1 < n and source[i : i + 2] in _REGO_TWO_CHAR_OPS:
+            tokens.append(Token("OP", source[i : i + 2], line))
             i += 2
             continue
 
@@ -226,15 +242,17 @@ def discover_rego_tests(path: Path) -> DiscoveredFileTests:
         tk = tokens[i]
 
         if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
-            at_line_start = (
-                i == 0
-                or tokens[i - 1].line < tk.line
-                or (tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value == ";")
-            ) and not (
-                i > 0
-                and tokens[i - 1].kind == "IDENT"
-                and tokens[i - 1].value in {"default", "package", "import"}
+            prev = tokens[i - 1] if i > 0 else None
+            prev_continues_expr = prev is not None and (
+                prev.kind == "OP"
+                or (prev.kind == "IDENT" and prev.value in _REGO_CONT_KEYWORDS)
+                or (prev.kind == "PUNCT" and prev.value in _REGO_CONT_PUNCT)
             )
+            at_line_start = (
+                prev is None
+                or prev.line < tk.line
+                or (prev.kind == "PUNCT" and prev.value == ";")
+            ) and not prev_continues_expr
             if (
                 at_line_start
                 and tk.kind == "IDENT"

@@ -172,6 +172,12 @@ helper_rule if {
     true
 }
 
+helper_ok if
+    test_flag == true
+
+helper_assign if
+    test_unify = true
+
 test_helper_fn(x) if {
     x > 0
 }
@@ -193,8 +199,14 @@ test_v0_block {
     raw := `
 test_fake_raw { true }
 `
-    tmpl := $"prefix {{escaped}} {sprintf("%s", ["test_fake_tmpl { true }"])}"
-    raw_tmpl := $`raw {{ok}} {
+    lit_brace := $"literal \\{ brace"
+    esc_bs := $"escaped \\\\{"}"}"
+    raw_lit_brace := $`literal \\{ brace`
+    win_path := $`C:\\path\\`
+    set_tmpl := $"val: {{"{"}}"
+    raw_set_tmpl := $`val: {{`{`}}`
+    tmpl := $"prefix {sprintf("%s", ["test_fake_tmpl { true }"])}"
+    raw_tmpl := $`raw {
         # comment inside interp
         "test_fake_raw_tmpl { true }"
     }
@@ -202,6 +214,9 @@ test_fake_raw_tmpl_line { true }
 `
     10 / 2 == 5
 }
+
+test_outer if
+    test_expected == data.authz.actual
 
 test_v0_assign_eq = true {
     true
@@ -242,6 +257,7 @@ test_semi_a if { true }; test_semi_b if { true }
     assert res.dynamic_count == 0
     assert res.literal_tests == [
         "test_v0_block",
+        "test_outer",
         "test_v0_assign_eq",
         "test_v1_if",
         "test_v1_assign",
@@ -279,6 +295,21 @@ def test_helm_discovery_handles_unittest_suites_multidoc_block_scalars_and_neste
 suite: Deployment Suite # trailing comment
 templates:
   - deployment.yaml
+values:
+  - "outside multiline
+tests:
+  - it: fake inside outside seq quote"
+  - |
+    tests:
+      - it: fake inside outside seq block
+  -
+    "next line outside quote
+tests:
+  - it: fake inside next line outside quote"
+  -
+    {
+tests: fake inside next line outside flow
+    }
 tests:
   - it: renders app#1 cleanly # inline comment
     set:
@@ -288,6 +319,27 @@ tests:
         - it: fake inside block scalar
         tests:
           - it: fake nested tests
+      nextLineDouble:
+        "line one
+  - it: fake inside next-line double quote"
+      nextLineSingle:
+        'line one
+  - it: fake inside next-line single quote'
+      nextLineFlow:
+        {
+    it: fake inside next-line flow map
+        }
+      flowApostrophe: { note: Bob's service }
+      flowInch: { label: 5" pipe }
+      allowedRoles: [
+        admin, # comment with } and '
+        user's-role
+      ]
+      nestedSeq:
+        - "nested seq multiline
+  - it: fake inside nested seq quote"
+        - |
+          - it: fake inside nested seq block
     asserts:
       - equal:
           path: data.note
