@@ -117,6 +117,7 @@ def _tokenize_sql(source: str) -> list[Token]:
     i = 0
     n = len(source)
     line = 1
+    pg_bracket_depth = 0
 
     while i < n:
         ch = source[i]
@@ -196,13 +197,17 @@ def _tokenize_sql(source: str) -> list[Token]:
             prev_is_subscript_base = bool(
                 i > 0 and (source[i - 1].isalnum() or source[i - 1] in {"_", "$", ")", "]", '"', "'"})
             )
-            if not prev_is_array and not prev_is_subscript_base:
-                bracket_ident = _try_scan_sql_bracket_ident(source, i)
-                if bracket_ident is not None:
-                    end_pos, ident = bracket_ident
-                    tokens.append(Token("QUOTED_IDENT", ident, line))
-                    i = end_pos
-                    continue
+            if pg_bracket_depth > 0 or prev_is_array or prev_is_subscript_base:
+                pg_bracket_depth += 1
+                tokens.append(Token("PUNCT", "[", line))
+                i += 1
+                continue
+            bracket_ident = _try_scan_sql_bracket_ident(source, i)
+            if bracket_ident is not None:
+                end_pos, ident = bracket_ident
+                tokens.append(Token("QUOTED_IDENT", ident, line))
+                i = end_pos
+                continue
             tokens.append(Token("PUNCT", "[", line))
             i += 1
             continue
@@ -233,6 +238,12 @@ def _tokenize_sql(source: str) -> list[Token]:
             tokens.append(Token("NUMBER", source[i:j], line))
             i = j
             continue
+
+        if ch == "]":
+            if pg_bracket_depth > 0:
+                pg_bracket_depth -= 1
+        elif ch == ";":
+            pg_bracket_depth = 0
 
         tokens.append(Token("PUNCT", ch, line))
         i += 1

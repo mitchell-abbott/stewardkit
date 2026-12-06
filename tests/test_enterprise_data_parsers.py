@@ -244,9 +244,21 @@ CREATE FUNCTION test_bare_name() RETURNS SETOF TEXT AS '
 ' LANGUAGE sql;
 
 SELECT ARRAY[ARRAY[1, 2]], ARRAY[']'], arr[idx[1]], doc['a]b'], '{}'::int[];
+SELECT ARRAY[[']']];
+SELECT ARRAY[['a'], ['b]c']];
+SELECT ARRAY[
+  ['a]b']
+];
 SELECT col$foo$bar FROM tbl;
 
 CREATE FUNCTION public.test_after_arrays_and_dollar_ident() RETURNS SETOF TEXT AS $$
+SELECT pass('ok');
+$$ LANGUAGE sql;
+
+SELECT ARRAY[1;
+CREATE PROC [dbo].[test_after_unclosed_array] AS SELECT 1;
+
+CREATE FUNCTION public.test_after_2d_array() RETURNS SETOF TEXT AS $$
 SELECT pass('ok');
 $$ LANGUAGE sql;
 
@@ -263,6 +275,8 @@ ALTER FUNCTION public.test_creates_user() OWNER TO postgres;
         'AuditSchema.test_logs_"quoted"_event',
         "test_bare_name",
         "public.test_after_arrays_and_dollar_ident",
+        "dbo.test_after_unclosed_array",
+        "public.test_after_2d_array",
     ]
 
     tsqlt_file = tmp_path / "test_orders.sql"
@@ -321,12 +335,16 @@ DROP PROCEDURE [OrderTests].[test calculates total];
     unclosed = tmp_path / "broken_test.sql"
     unclosed.write_text(
         "SELECT [unclosed_bracket\n"
+        "CREATE PROC [dbo].[test_bracketed_after_unclosed] AS SELECT 1;\n"
         "CREATE FUNCTION public.test_after_unclosed_bracket() RETURNS SETOF TEXT AS $$ SELECT pass('ok'); $$ LANGUAGE sql;\n"
         "/* unclosed /* nested\n"
         "$$ unclosed dollar quote",
         encoding="utf-8",
     )
-    assert discover_sql_tests(unclosed).literal_tests == ["public.test_after_unclosed_bracket"]
+    assert discover_sql_tests(unclosed).literal_tests == [
+        "dbo.test_bracketed_after_unclosed",
+        "public.test_after_unclosed_bracket",
+    ]
     eof_bracket = tmp_path / "eof_bracket_test.sql"
     eof_bracket.write_text("SELECT [eof_bracket", encoding="utf-8")
     assert discover_sql_tests(eof_bracket).literal_tests == []
