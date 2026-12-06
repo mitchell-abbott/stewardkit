@@ -58,7 +58,7 @@ All 8 CLI subcommands support `--json`. Repo commands accept optional `[PATH]` (
 
 Never overwrite existing docs unapproved; never leave blank placeholder stubs.
 
-1. **Discover (read-only):** inspect `README.md`, existing rule files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, Copilot/Junie), `.gitignore`, `git log`, test languages/roots (`check-tests` parses Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, PHP), and chat context.
+1. **Discover (read-only):** inspect `README.md`, existing rule files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, Copilot/Junie), `.gitignore`, `git log`, test languages/roots (see `docs/configuration.md` for `check-tests` parsers), and chat context.
 2. **Run `stewardkit init --update-gitignore` first** with detected flags (`--antigravity-file GEMINI.md` if `GEMINI.md` exists; keep parity off for unsupported test languages).
 3. **Tune non-CLI keys & sync:** set `tests.ignore_globs` / `docs.*` (file, directory, or `docs.findings = ""`) / `bar.*` (align `bar.exempt_review_files` if manually changing `docs.nits_dir` or `docs.findings`), run `stewardkit config` and `stewardkit sync`, and check `git diff` confirms unmanaged rules stayed byte-identical.
 4. **Pre-populate real drafts:** `docs.intent` with `(Owner)` vs `(Inferred — confirm)`, `docs.how_it_works`, `docs.tests` via `stewardkit check-tests` (if parity enabled, organized by behavioral category), and `docs.findings` / `<nits_dir>/README.md` (unless `light` or disabled).

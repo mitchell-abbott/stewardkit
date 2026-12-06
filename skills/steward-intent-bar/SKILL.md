@@ -55,7 +55,7 @@ When `bar.real_cases_only = true`:
 
 - **Pin invariants in unit tests**, never Markdown checklists; never hand-validate outputs by eyeballing logs.
 - **Zero test figures in docs (`bar.no_test_figures_in_docs = true`):** keep concrete test inputs, expected counts/amounts, and computed comparisons out of `.md` files (app config defaults are not test figures).
-- **Opt-in 1:1 `docs.tests` parity (`bar.require_tests_doc_parity`):** `stewardkit check-tests` parses Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, and PHP, always runs when invoked directly, and warns (`unsupported_lang`) on unsupported-language repos. When enabled, group `docs.tests` by behavioral category + `### <relative/path>` and update it in the same change.
+- **Opt-in 1:1 `docs.tests` parity (`bar.require_tests_doc_parity`):** `stewardkit check-tests` statically parses all supported languages (see `docs/configuration.md`), always runs when invoked directly, and warns (`unsupported_lang`) on unsupported repos. When enabled, group `docs.tests` by behavioral category + `### <relative/path>` and update it in the same change.
 - **`docs.findings`:** keep overview tables current using `docs.timezone` (`local` = local TZ, fallback `UTC`) and `docs.clock_format`, edited by a Technical Writer outside review freezes. Preserve rejected items marked **`Dropped`** with reasons; edits touching only `bar.exempt_review_files` never re-trigger sweeps.
 
 ## Pitfalls

@@ -526,18 +526,9 @@ def test_check_tests_parity_end_to_end_across_all_c_family_languages_and_skip_di
         encoding="utf-8",
     )
 
-    assert SUPPORTED_LANGUAGE_NAMES == (
-        "Python",
-        "JS/TS/TSX",
-        "Go",
-        "Rust",
-        "Java",
-        "Kotlin",
-        "C#",
-        "Swift",
-        "PHP",
-    )
-    assert SUPPORTED_LANGUAGE_SUMMARY == "Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, PHP"
+    for lang in ("Python", "JS/TS/TSX", "Go", "Rust", "Java", "Kotlin", "C#", "Swift", "PHP"):
+        assert lang in SUPPORTED_LANGUAGE_NAMES
+        assert lang in SUPPORTED_LANGUAGE_SUMMARY
     assert find_unsupported_language_test_files(repo, test_roots=["."]) == []
 
     report = check_tests_parity(repo, test_roots=["."])

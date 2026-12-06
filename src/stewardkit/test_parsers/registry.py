@@ -8,7 +8,11 @@ from pathlib import Path
 import re
 
 from stewardkit.test_parsers._c_family import DiscoveredFileTests
+from stewardkit.test_parsers.cpp import discover_cpp_tests, is_cpp_test_file
 from stewardkit.test_parsers.csharp import discover_csharp_tests, is_csharp_test_file
+from stewardkit.test_parsers.dart import discover_dart_tests, is_dart_test_file
+from stewardkit.test_parsers.elixir import discover_elixir_tests, is_elixir_test_file
+from stewardkit.test_parsers.gleam import discover_gleam_tests, is_gleam_test_file
 from stewardkit.test_parsers.go import discover_go_tests, is_go_test_file
 from stewardkit.test_parsers.jvm import (
     discover_java_tests,
@@ -18,7 +22,9 @@ from stewardkit.test_parsers.jvm import (
 )
 from stewardkit.test_parsers.php import discover_php_tests, is_php_test_file
 from stewardkit.test_parsers.rust import discover_rust_tests, is_rust_test_file
+from stewardkit.test_parsers.scala import discover_scala_tests, is_scala_test_file
 from stewardkit.test_parsers.swift import discover_swift_tests, is_swift_test_file
+from stewardkit.test_parsers.zig import discover_zig_tests, is_zig_test_file
 
 
 @dataclass(frozen=True)
@@ -40,10 +46,16 @@ SUPPORTED_LANGUAGE_NAMES: tuple[str, ...] = (
     "C#",
     "Swift",
     "PHP",
+    "Zig",
+    "C/C++",
+    "Dart",
+    "Gleam",
+    "Elixir",
+    "Scala",
 )
 SUPPORTED_LANGUAGE_SUMMARY: str = ", ".join(SUPPORTED_LANGUAGE_NAMES)
 
-C_FAMILY_ADAPTERS: tuple[LanguageAdapter, ...] = (
+EXTRA_LANGUAGE_ADAPTERS: tuple[LanguageAdapter, ...] = (
     LanguageAdapter(name="Go", matches_file=is_go_test_file, discover=discover_go_tests),
     LanguageAdapter(name="Rust", matches_file=is_rust_test_file, discover=discover_rust_tests),
     LanguageAdapter(name="Java", matches_file=is_java_test_file, discover=discover_java_tests),
@@ -51,18 +63,19 @@ C_FAMILY_ADAPTERS: tuple[LanguageAdapter, ...] = (
     LanguageAdapter(name="C#", matches_file=is_csharp_test_file, discover=discover_csharp_tests),
     LanguageAdapter(name="Swift", matches_file=is_swift_test_file, discover=discover_swift_tests),
     LanguageAdapter(name="PHP", matches_file=is_php_test_file, discover=discover_php_tests),
+    LanguageAdapter(name="Zig", matches_file=is_zig_test_file, discover=discover_zig_tests),
+    LanguageAdapter(name="C/C++", matches_file=is_cpp_test_file, discover=discover_cpp_tests),
+    LanguageAdapter(name="Dart", matches_file=is_dart_test_file, discover=discover_dart_tests),
+    LanguageAdapter(name="Gleam", matches_file=is_gleam_test_file, discover=discover_gleam_tests),
+    LanguageAdapter(name="Elixir", matches_file=is_elixir_test_file, discover=discover_elixir_tests),
+    LanguageAdapter(name="Scala", matches_file=is_scala_test_file, discover=discover_scala_tests),
 )
+# Backwards-compatible alias for callers importing `C_FAMILY_ADAPTERS`
+C_FAMILY_ADAPTERS: tuple[LanguageAdapter, ...] = EXTRA_LANGUAGE_ADAPTERS
 
 UNSUPPORTED_TEST_FILE_RE = re.compile(
     r"(?:"
     r"(?:_spec|_test)\.rb"
-    r"|_test\.zig"
-    r"|_test\.(?:c|cc|cpp|cxx)"
-    r"|Tests?\.(?:cc|cpp|cxx)"
-    r"|_test\.dart"
-    r"|_test\.exs"
-    r"|_test\.gleam"
-    r"|(?:Spec|Test|Suite)\.scala"
     r"|(?:_spec|_test)\.lua"
     r"|\.t"
     r"|\.bats"
@@ -70,6 +83,8 @@ UNSUPPORTED_TEST_FILE_RE = re.compile(
     r"|Tests?\.vb"
     r"|_test\.sql"
     r"|_test\.(?:cbl|cob)"
+    r"|\.tftest\.(?:hcl|json)"
+    r"|_test\.rego"
     r")$"
     r"|^(?:test[-_][^/]*\.R|test_.*\.sql)$"
 )
