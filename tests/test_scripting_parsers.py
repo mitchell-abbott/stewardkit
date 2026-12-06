@@ -347,9 +347,16 @@ def test_bats_discovery_handles_quoted_tags_heredocs_comments_and_dynamic_titles
         "  true\n"
         "}\n\n"
         '@test "pid $$" {\n'
+        '  echo "pid $$("\n'
+        '  echo "pid $${"\n'
+        "}\n\n"
+        '@test "pid $$(" {\n'
         "  true\n"
         "}\n\n"
         '@test "opts $-" {\n'
+        "  true\n"
+        "}\n\n"
+        '@test "after double dollar paren" {\n'
         "  true\n"
         "}\n",
         encoding="utf-8",
@@ -363,8 +370,9 @@ def test_bats_discovery_handles_quoted_tags_heredocs_comments_and_dynamic_titles
         "var tag",
         "cmd tag",
         "ansi\tcontrol\nline",
+        "after double dollar paren",
     ]
-    assert found.dynamic_count == 4
+    assert found.dynamic_count == 5
 
 
 def test_powershell_discovery_handles_pester_describe_context_it_here_strings_and_subexpressions(

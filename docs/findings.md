@@ -6,15 +6,22 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/sweep-open-nits` | Dec 6, 2026, 10:18 AM CT | In progress — PR 6 nits sweep implemented across code, tests, templates, and docs; ready for Round 1 review sweep | Checkpoint & Round 1 frozen review |
+| `chore/sweep-open-nits` | Dec 6, 2026, 10:18 AM CT | In progress — Round 1 kept findings (F1, F2) fixed & pinned; ready for Round 2 fresh re-review | Round 2 fresh re-review |
 
 ## Active Branch Steps & Kept Findings
 
-- Pending Round 1 frozen review on `chore/sweep-open-nits`.
+- **Round 1 Frozen Review & Fixes (Dec 6, 2026, 10:30 AM CT):** Frozen read-only review + independent triage kept 2 `Bar #1` bugs (`F1`, `F2`) and dropped 6 out-of-bar items (`NA1`, `NA2`, `NB1`–`NB3` logged in `docs/nits/`; `NB4` informational only). Both kept finding classes were fixed and pinned with regression tests; ready for Round 2 fresh re-review.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `F1` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/bats.py:221-224`: `$$` inside double quotes advanced `j += 1`, causing `"$$("`/`"$${"` to re-scan the second `$` as an unclosed `$(`/`${` group; fixed via `j += 2` and pinned. |
+| `F2` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/cobol.py:47-65`: Column-7 `D`/`d` debug check discarded 6-space-indented free-format statements starting with `D`/`d`; fixed by requiring cols 1–6 digits or col-8 whitespace/EOL and pinned. |
+| `NA1` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/test_parsers/_c_family.py:991`: Optional edge-case handling/coverage for C# `#error`/`#warning` directives — logged in `docs/nits/coverage.md`. |
+| `NA2` | Drop | Out of Bar (Refactor) | Dropped | `src/stewardkit/test_parsers/perl.py:668`: Redundant `value not in {"sub", "subtest", "package"}` guard — optional cleanup logged in `docs/nits/refactor.md`. |
+| `NB1` | Drop | Out of Bar (Coverage) | Dropped | `tests/test_harnesses.py:796-813`: Optional assertion for the 8th `loaded` profile-governed attribute — logged in `docs/nits/coverage.md`. |
+| `NB2` | Drop | Out of Bar (Coverage) | Dropped | `tests/test_enterprise_data_parsers.py`: Optional fixture exercising `:` `has_test_attr` reset — logged in `docs/nits/coverage.md`. |
+| `NB3` | Drop | Out of Bar (Wording) | Dropped | `docs/tests.md:28`: Optional wording tweak `"running git"` -> `"running git/grep"` — logged in `docs/nits/wording.md`. |
+| `NB4` | Drop | Out of Bar (Informational) | Dropped | Informational observation only (no action needed). |
 
 ## Completed Branches
 

@@ -220,7 +220,7 @@ def _scan_bats_double_quote(source: str, start: int) -> tuple[int, str, str, int
                 continue
             if nxt.isalnum() or nxt in {"_", "*", "@", "#", "?", "!", "$", "-"}:
                 is_dynamic = True
-                j += 1
+                j += 2
                 continue
         if c == "\n":
             newlines += 1

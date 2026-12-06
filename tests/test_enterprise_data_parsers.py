@@ -374,6 +374,7 @@ def test_cobol_discovery_handles_cobolcheck_testsuites_testcases_fixed_and_free_
 000010* Fixed-format numbered col-7 star comment: TESTCASE 'fake num star'
 000020/ Fixed-format col-7 slash comment: TESTCASE 'fake num slash'
 000030D Fixed-format col-7 upper debug line: TESTCASE 'fake debug upper'
+      D Fixed-format col-7 space-prefixed debug line: TESTCASE 'fake debug space'
       d Fixed-format col-7 lower debug line: TESTCASE 'fake debug lower'
 *> Free-format comment: TESTCASE "fake free comment"
    * Leading star comment: TESTCASE 'fake leading star'
@@ -392,6 +393,8 @@ def test_cobol_discovery_handles_cobolcheck_testsuites_testcases_fixed_and_free_
 100-CALC.  TESTCASE 'after numbered paragraph'
   0100     TESTCASE 'right-padded sequence'
 0100       TESTCASE 'left-padded sequence'
+      DISPLAY 'setup'. TESTCASE 'after six-space display'
+      data-init. TESTCASE 'after six-space label'
 
        TESTCASE 'handles zero hours'
 
@@ -424,6 +427,8 @@ def test_cobol_discovery_handles_cobolcheck_testsuites_testcases_fixed_and_free_
         "after numbered paragraph",
         "right-padded sequence",
         "left-padded sequence",
+        "after six-space display",
+        "after six-space label",
         "Hourly Payroll > handles zero hours",
         "Salaried Payroll > handles zero hours",
         "handles 'bonuses'",
