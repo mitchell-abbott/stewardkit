@@ -6,12 +6,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/sweep-open-nits` | Dec 6, 2026, 10:18 AM CT | Clean (0 kept findings across Round 2 fresh re-review) — opening PR 6 | Open PR 6 for owner merge |
+| `chore/sweep-open-nits` | Dec 6, 2026, 10:18 AM CT | Clean (0 kept findings across Round 3 fresh re-review; Bucket 4 nits resolved & Bucket 1 closed by design) — PR #19 updated for owner merge | Owner merge of PR #19 |
 
 ## Active Branch Steps & Kept Findings
 
 - **Round 1 Frozen Review & Fixes (Dec 6, 2026, 10:30 AM CT):** Frozen read-only review + independent triage kept 2 `Bar #1` bugs (`F1`, `F2`) and dropped 6 out-of-bar items (`NA1`, `NA2`, `NB1`–`NB3` logged in `docs/nits/`; `NB4` informational only). Both kept finding classes were fixed and pinned with regression tests; ready for Round 2 fresh re-review.
 - **Round 2 Fresh Re-Review (`f9ebc3eb`, Dec 6, 2026, 10:33 AM CT):** Fresh read-only re-review verified `F1` and `F2` fixed and cleared with **0 Bar findings**. Final verified gates: `pytest` (214 passed), `stewardkit sync --check` (4/4 PASS / `CLAUDE.md` 3,496 B), `stewardkit check-tests` (175/175 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor --allow-missing-specialists` (PASS).
+- **Round 3 Fresh Re-Review (`c45dc122`, Dec 6, 2026, 12:02 PM CT):** Fresh read-only re-review cleared with **0 Bar findings** after resolving all 5 Bucket 4 nits (`NA1`, `NA2`, `NB1`–`NB3`) and closing 3 Bucket 1 intentional design choices by owner approval (`docs/nits/` totals: 53 `Resolved`, 3 `Closed (by design)`, 10 deferred `Open`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
