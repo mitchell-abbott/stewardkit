@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Added static test-parity support for **Ruby (RSpec/Minitest/Rails/InSpec), Lua (busted/LuaUnit), Perl (Test::More/Test2 `subtest` & Test::Class), Bats (Bash), PowerShell (Pester), and R (`testthat`)** in `stewardkit.test_parsers` (21 supported languages total).
 - Added static test-parity support for **Zig, C/C++ (GoogleTest & Catch2/doctest), Dart/Flutter, Gleam (Gleeunit), Elixir (ExUnit), and Scala (MUnit/ScalaTest/ZIO Test/JUnit)** in `stewardkit.test_parsers` (15 supported languages total).
 - Added the modular `stewardkit.test_parsers` package with a shared pure-stdlib C-family tokenizer and static test-parity support for **Go, Rust, Java, Kotlin, C#, Swift, and PHP** (9 languages total alongside Python and JS/TS/TSX), expanded build/vendor skip directories for co-located tests, and dynamic supported-language advisory warnings in `stewardkit check-tests` and `stewardkit doctor`.
 
