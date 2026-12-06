@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from stewardkit.test_parsers._c_family import DiscoveredFileTests
+from stewardkit.test_parsers.bats import discover_bats_tests, is_bats_test_file
 from stewardkit.test_parsers.cpp import discover_cpp_tests, is_cpp_test_file
 from stewardkit.test_parsers.csharp import discover_csharp_tests, is_csharp_test_file
 from stewardkit.test_parsers.dart import discover_dart_tests, is_dart_test_file
@@ -20,7 +21,15 @@ from stewardkit.test_parsers.jvm import (
     is_java_test_file,
     is_kotlin_test_file,
 )
+from stewardkit.test_parsers.lua import discover_lua_tests, is_lua_test_file
+from stewardkit.test_parsers.perl import discover_perl_tests, is_perl_test_file
 from stewardkit.test_parsers.php import discover_php_tests, is_php_test_file
+from stewardkit.test_parsers.powershell import (
+    discover_powershell_tests,
+    is_powershell_test_file,
+)
+from stewardkit.test_parsers.r_lang import discover_r_tests, is_r_test_file
+from stewardkit.test_parsers.ruby import discover_ruby_tests, is_ruby_test_file
 from stewardkit.test_parsers.rust import discover_rust_tests, is_rust_test_file
 from stewardkit.test_parsers.scala import discover_scala_tests, is_scala_test_file
 from stewardkit.test_parsers.swift import discover_swift_tests, is_swift_test_file
@@ -52,6 +61,12 @@ SUPPORTED_LANGUAGE_NAMES: tuple[str, ...] = (
     "Gleam",
     "Elixir",
     "Scala",
+    "Ruby",
+    "Lua",
+    "Perl",
+    "Bats",
+    "PowerShell",
+    "R",
 )
 SUPPORTED_LANGUAGE_SUMMARY: str = ", ".join(SUPPORTED_LANGUAGE_NAMES)
 
@@ -69,22 +84,28 @@ EXTRA_LANGUAGE_ADAPTERS: tuple[LanguageAdapter, ...] = (
     LanguageAdapter(name="Gleam", matches_file=is_gleam_test_file, discover=discover_gleam_tests),
     LanguageAdapter(name="Elixir", matches_file=is_elixir_test_file, discover=discover_elixir_tests),
     LanguageAdapter(name="Scala", matches_file=is_scala_test_file, discover=discover_scala_tests),
+    LanguageAdapter(name="Ruby", matches_file=is_ruby_test_file, discover=discover_ruby_tests),
+    LanguageAdapter(name="Lua", matches_file=is_lua_test_file, discover=discover_lua_tests),
+    LanguageAdapter(name="Perl", matches_file=is_perl_test_file, discover=discover_perl_tests),
+    LanguageAdapter(name="Bats", matches_file=is_bats_test_file, discover=discover_bats_tests),
+    LanguageAdapter(
+        name="PowerShell",
+        matches_file=is_powershell_test_file,
+        discover=discover_powershell_tests,
+    ),
+    LanguageAdapter(name="R", matches_file=is_r_test_file, discover=discover_r_tests),
 )
 # Backwards-compatible alias for callers importing `C_FAMILY_ADAPTERS`
 C_FAMILY_ADAPTERS: tuple[LanguageAdapter, ...] = EXTRA_LANGUAGE_ADAPTERS
 
 UNSUPPORTED_TEST_FILE_RE = re.compile(
     r"(?:"
-    r"(?:_spec|_test)\.rb"
-    r"|(?:_spec|_test)\.lua"
-    r"|\.t"
-    r"|\.bats"
-    r"|\.Tests\.ps1"
-    r"|Tests?\.vb"
+    r"Tests?\.vb"
     r"|_test\.sql"
     r"|_test\.(?:cbl|cob)"
     r"|\.tftest\.(?:hcl|json)"
     r"|_test\.rego"
+    r"|_test\.ya?ml"
     r")$"
-    r"|^(?:test[-_][^/]*\.R|test_.*\.sql)$"
+    r"|^test_.*\.sql$"
 )

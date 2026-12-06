@@ -367,11 +367,11 @@ def test_cli_check_tests_runs_when_parity_disabled_in_config_and_warns_unsupport
     (poly_repo / "docs").mkdir(parents=True)
     (poly_repo / "docs" / "tests.md").write_text("# Tests\n", encoding="utf-8")
     expected_files = [
-        "tests/Module.Tests.ps1",
-        "tests/app_spec.lua",
-        "tests/basic.t",
-        "tests/cli.bats",
-        "tests/user_spec.rb",
+        "tests/OrderTests.vb",
+        "tests/network.tftest.hcl",
+        "tests/payroll_test.cbl",
+        "tests/policy_test.rego",
+        "tests/users_test.sql",
     ]
     for rel in expected_files:
         (poly_repo / rel).write_text("// test\n", encoding="utf-8")
@@ -458,7 +458,8 @@ def test_test_parity_skips_broken_cyclic_and_escaping_file_symlinks(tmp_path: Pa
     (outside / "secret_test.go").write_text(
         "package secret\nfunc TestLeaked(t *testing.T) {}\n", encoding="utf-8"
     )
-    (outside / "secret_spec.rb").write_text("describe 'leaked' do end\n", encoding="utf-8")
+    (outside / "secret_spec.rb").write_text("describe 'leaked' do it 'bad' do end end\n", encoding="utf-8")
+    (outside / "SecretTests.vb").write_text("Public Class SecretTests\nEnd Class\n", encoding="utf-8")
 
     # Escaping file symlinks
     (repo / "tests" / "test_escape.py").symlink_to(outside / "secret_test.py")
@@ -466,6 +467,7 @@ def test_test_parity_skips_broken_cyclic_and_escaping_file_symlinks(tmp_path: Pa
     (repo / "tests" / "escape.rs").symlink_to(outside / "secret.rs")
     (repo / "tests" / "escape_test.go").symlink_to(outside / "secret_test.go")
     (repo / "tests" / "escape_spec.rb").symlink_to(outside / "secret_spec.rb")
+    (repo / "tests" / "EscapeTests.vb").symlink_to(outside / "SecretTests.vb")
 
     # Broken file symlinks
     (repo / "tests" / "test_broken.py").symlink_to(repo / "tests" / "missing.py")
@@ -473,6 +475,7 @@ def test_test_parity_skips_broken_cyclic_and_escaping_file_symlinks(tmp_path: Pa
     (repo / "tests" / "broken.rs").symlink_to(repo / "tests" / "missing.rs")
     (repo / "tests" / "broken_test.go").symlink_to(repo / "tests" / "missing_test.go")
     (repo / "tests" / "broken_spec.rb").symlink_to(repo / "tests" / "missing_spec.rb")
+    (repo / "tests" / "BrokenTests.vb").symlink_to(repo / "tests" / "MissingTests.vb")
 
     # Cyclic file symlinks
     cyc_a = repo / "tests" / "test_cyc_a.py"

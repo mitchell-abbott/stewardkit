@@ -10,6 +10,7 @@ from stewardkit.test_parsers._c_family import (
     skip_balanced,
     tokenize_c_family,
 )
+from stewardkit.test_parsers.bats import discover_bats_tests, is_bats_test_file
 from stewardkit.test_parsers.cpp import discover_cpp_tests, is_cpp_test_file
 from stewardkit.test_parsers.csharp import discover_csharp_tests, is_csharp_test_file
 from stewardkit.test_parsers.dart import discover_dart_tests, is_dart_test_file
@@ -22,7 +23,14 @@ from stewardkit.test_parsers.jvm import (
     is_java_test_file,
     is_kotlin_test_file,
 )
+from stewardkit.test_parsers.lua import discover_lua_tests, is_lua_test_file
+from stewardkit.test_parsers.perl import discover_perl_tests, is_perl_test_file
 from stewardkit.test_parsers.php import discover_php_tests, is_php_test_file
+from stewardkit.test_parsers.powershell import (
+    discover_powershell_tests,
+    is_powershell_test_file,
+)
+from stewardkit.test_parsers.r_lang import discover_r_tests, is_r_test_file
 from stewardkit.test_parsers.registry import (
     C_FAMILY_ADAPTERS,
     EXTRA_LANGUAGE_ADAPTERS,
@@ -31,6 +39,7 @@ from stewardkit.test_parsers.registry import (
     UNSUPPORTED_TEST_FILE_RE,
     LanguageAdapter,
 )
+from stewardkit.test_parsers.ruby import discover_ruby_tests, is_ruby_test_file
 from stewardkit.test_parsers.rust import discover_rust_tests, is_rust_test_file
 from stewardkit.test_parsers.scala import discover_scala_tests, is_scala_test_file
 from stewardkit.test_parsers.swift import discover_swift_tests, is_swift_test_file
@@ -46,6 +55,7 @@ __all__ = [
     "SUPPORTED_LANGUAGE_SUMMARY",
     "Token",
     "UNSUPPORTED_TEST_FILE_RE",
+    "discover_bats_tests",
     "discover_cpp_tests",
     "discover_csharp_tests",
     "discover_dart_tests",
@@ -54,11 +64,17 @@ __all__ = [
     "discover_go_tests",
     "discover_java_tests",
     "discover_kotlin_tests",
+    "discover_lua_tests",
+    "discover_perl_tests",
     "discover_php_tests",
+    "discover_powershell_tests",
+    "discover_r_tests",
+    "discover_ruby_tests",
     "discover_rust_tests",
     "discover_scala_tests",
     "discover_swift_tests",
     "discover_zig_tests",
+    "is_bats_test_file",
     "is_cpp_test_file",
     "is_csharp_test_file",
     "is_dart_test_file",
@@ -67,7 +83,12 @@ __all__ = [
     "is_go_test_file",
     "is_java_test_file",
     "is_kotlin_test_file",
+    "is_lua_test_file",
+    "is_perl_test_file",
     "is_php_test_file",
+    "is_powershell_test_file",
+    "is_r_test_file",
+    "is_ruby_test_file",
     "is_rust_test_file",
     "is_scala_test_file",
     "is_swift_test_file",

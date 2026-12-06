@@ -6,30 +6,34 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/test-parity-niche-systems-languages` | Dec 5, 2026, 5:54 PM CT | Sweep Clean | Push & PR (squash merge to main) |
+| `feat/test-parity-scripting-languages` | Dec 5, 2026, 6:38 PM CT | Sweep Clean | Push & PR (squash merge to main) |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`7f2cb38`, Dec 5, 2026, 6:15 PM CT):** Two parallel frozen diff-scoped read-only reviews (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) confirmed **10 kept findings** (`F1` `Bar #4`, `F2`–`F10` `Bar #1` bugs) and **6 out-of-bar nits** (logged in `docs/nits/wording.md` and `docs/nits/coverage.md`).
-- **Round 2 Fresh Re-Review (`82d2d09`, Dec 5, 2026, 6:23 PM CT):** Fresh read-only re-review (`agency-code-reviewer`) verified `F1`–`F10` resolved and cleared with **0 findings**.
+- **Round 1 Frozen Review (`6b85f10`, Dec 5, 2026, 7:03 PM CT):** Two parallel frozen diff-scoped read-only reviews (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) confirmed **23 kept `Bar #1` bugs** (`B1`–`B5`, `PS1`–`PS4`, `RL1`, `R1`–`R7`, `P1`–`P6`; `lua.py`, `registry.py`, and docs had 0 findings) and **8 out-of-bar nits** (logged in `docs/nits/refactor.md` and `docs/nits/coverage.md`).
+- **Round 2 Fresh Re-Review (`2803291`, Dec 5, 2026, 7:19 PM CT):** Two parallel fresh read-only re-reviews (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) verified `B1`, `B3`, `B4`, `PS3`, `PS4`, `RL1`, `R2`–`R5`, `R7`, `P2`, `P3`, `P6` resolved and surfaced 5 follow-up `Bar #1` bugs (`R2-1`, `R2-2`, `R2-3`, `N1`, `N2`) + 2 regression-pin tightenings (`R2-4`, `N3`) and 4 out-of-bar nits (logged in `docs/nits/coverage.md` and `docs/nits/refactor.md`).
+- **Round 3 Fresh Re-Review (`3557407`, Dec 5, 2026, 7:26 PM CT):** Fresh read-only re-review (`agency-code-reviewer`) verified `R2-1`–`R2-4` and `N1`–`N3` resolved and cleared with **0 findings** (1 non-blocking coverage nit logged in `docs/nits/coverage.md`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `F1` | Keep | Bar #4 (Wrong docs) | Verified (Round 2) | `skills/steward-{init,intent-bar}/SKILL.md` pointed to relative `docs/configuration.md`; switched to `stewardkit check-tests --help` with dynamic `SUPPORTED_LANGUAGE_SUMMARY`. |
-| `F2` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/zig.py`: `_ZIG_TEST_DECL_RE` missed escaped quotes (`\"`) in co-located Zig test names. |
-| `F3` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/elixir.py`: `_scan_elixir_interp_expr` lacked preceding-char guard on `?`, swallowing `}` in `"ready=#{ready?}"`. |
-| `F4` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/elixir.py`: dot-accessed `.end`/`.do`/`.fn` corrupted `block_stack` and `describe` scoping. |
-| `F5` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/elixir.py`: unanchored `test`/`describe` matched inline expressions (`if test and ok do`, `assert test(...)`). |
-| `F6` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/elixir.py`: uppercase sigil delimiter escapes (`~R/...\/.../`) and inline `"""` in heredocs desynchronized the lexer. |
-| `F7` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/scala.py`: lacked `backtick_identifiers=True` and `BACKTICK_IDENT` handling for JUnit ``@Test def `...` ``. |
-| `F8` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/scala.py`: unconstrained `test`/`it`/`property`/`ignore` matched Scala `apply()` calls (`it("k")`, `it(0)`). |
-| `F9` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/_c_family.py`: Scala custom interpolators (`sql"..."`, `json"..."`, `uri"..."`) with nested quotes swallowed subsequent tests. |
-| `F10` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/dart.py`: lacked `nested_block_comments=True`, exposing tests inside nested Dart block comments. |
+| `B1`–`B5` | Keep | Bar #1 (Bug) | Verified (Round 3) | `src/stewardkit/test_parsers/bats.py`: 5 kept Bats parser bug classes (`B1`, `B2`, `B3`, `B4`, `B5`) fixed and pinned in `tests/test_scripting_parsers.py` (`B1`, `B3`, `B4` verified Round 2). |
+| `PS1`–`PS4` | Keep | Bar #1 (Bug) | Verified (Round 3) | `src/stewardkit/test_parsers/powershell.py`: 4 kept PowerShell Pester parser bug classes (`PS1`, `PS2`, `PS3`, `PS4`) fixed and pinned in `tests/test_scripting_parsers.py` (`PS3`, `PS4` verified Round 2). |
+| `RL1` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/r_lang.py`: 1 kept R `testthat` parser bug class (`RL1`) fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `R1`–`R7` | Keep | Bar #1 (Bug) | Verified (Round 3) | `src/stewardkit/test_parsers/ruby.py`: 7 kept Ruby parser bug classes (`R1`, `R2`, `R3`, `R4`, `R5`, `R6`, `R7`) fixed and pinned in `tests/test_scripting_parsers.py` (`R2`–`R5`, `R7` verified Round 2). |
+| `P1`–`P6` | Keep | Bar #1 (Bug) | Verified (Round 3) | `src/stewardkit/test_parsers/perl.py`: 6 kept Perl parser bug classes (`P1`, `P2`, `P3`, `P4`, `P5`, `P6`) fixed and pinned in `tests/test_scripting_parsers.py` (`P2`, `P3`, `P6` verified Round 2). |
+| `R2-1` | Keep | Bar #1 (Bug) | Verified (Round 3) | Follow-up parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `R2-2` | Keep | Bar #1 (Bug) | Verified (Round 3) | Follow-up parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `R2-3` | Keep | Bar #1 (Bug) | Verified (Round 3) | Follow-up parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `R2-4` | Keep | Test pin | Verified (Round 3) | Regression-pin tightening surfaced in Round 2 re-review (`2803291`); strengthened in `tests/test_scripting_parsers.py`. |
+| `N1` | Keep | Bar #1 (Bug) | Verified (Round 3) | New parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `N2` | Keep | Bar #1 (Bug) | Verified (Round 3) | New parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `N3` | Keep | Test pin | Verified (Round 3) | Regression-pin tightening surfaced in Round 2 re-review (`2803291`); strengthened in `tests/test_scripting_parsers.py`. |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/test-parity-niche-systems-languages` | Dec 5, 2026, 5:54 PM CT | Dec 5, 2026, 6:37 PM CT | `371bdd9` | Added Zig, C/C++, Dart/Flutter, Gleam, Elixir, and Scala test-parity parsers plus dynamic `check-tests --help` language listing; cleared 2 review rounds (`F1`–`F10` resolved, 0 findings on Round 2). |
 | `feat/test-parity-c-family-languages` | Dec 5, 2026, 5:11 PM CT | Dec 5, 2026, 5:52 PM CT | `433da8d` | Added modular `src/stewardkit/test_parsers/` package and static test-parity support for Go, Rust, Java, Kotlin, C#, Swift, and PHP; cleared 2 review rounds (`F1`–`F6` resolved, 0 findings on Round 2). |
 | `release/v0.4.0` | Dec 5, 2026, 4:29 PM CT | Dec 5, 2026, 4:46 PM CT | `5baaf4d` | Prepared and released v0.4.0 to PyPI, GitHub Releases, and Homebrew tap. |
 | `refactor/condense-rules-template` | Dec 5, 2026, 4:11 PM CT | Dec 5, 2026, 4:28 PM CT | `8cdd445` | Losslessly condensed `_RULES_BLOCK_TEMPLATE` to `< 3.5 KB` (`3,471` B wrapped) while preserving every rule and all 29 generic `.stewardkit.toml` pointers; cleared 2 review rounds (`F1` resolved, 0 findings on Round 2). |
