@@ -23,7 +23,7 @@ _PERL_VALUE_END_KINDS = frozenset(
     {"VAR", "NUMBER", "STRING", "RAW_STRING", "TEMPLATE_DYNAMIC", "REGEX"}
 )
 _PERL_PUNCT_VARS = frozenset(
-    {'"', "'", "`", "$", "/", "\\", "@", "!", "?", "_", "&", "+", "*", "|", "~"}
+    {'"', "'", "`", "/", "\\", "@", "!", "?", "&", "+", "*", "|", "~"}
 )
 _PERL_REGEX_PRECEDING_KEYWORDS = frozenset(
     {
@@ -213,7 +213,12 @@ def _try_perl_quote_op(
                 if source[j] == "\n":
                     newlines += 1
                 j += 1
-            if j < n and not (source[j].isalnum() or source[j] == "_"):
+            if (
+                j < n
+                and not (source[j].isalnum() or source[j] == "_")
+                and source[j] not in _PERL_INVALID_QUOTE_DELIMS
+                and not source.startswith("=>", j)
+            ):
                 end2, _raw2, nl2 = _scan_perl_delimited_part(source, j, source[j])
                 j = end2
                 newlines += nl2
@@ -487,6 +492,12 @@ def _tokenize_perl(source: str) -> list[Token]:
                     j += 1
                 tokens.append(Token("VAR", source[i:j], line))
                 i = j
+                continue
+            if source[i + 1] == "$" and (
+                i + 2 >= n or not (source[i + 2].isalpha() or source[i + 2] in {"_", "$", "{"})
+            ):
+                tokens.append(Token("VAR", "$$", line))
+                i += 2
                 continue
             if source[i + 1] in _PERL_PUNCT_VARS:
                 tokens.append(Token("VAR", source[i : i + 2], line))

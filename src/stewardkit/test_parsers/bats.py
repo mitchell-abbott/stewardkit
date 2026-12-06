@@ -52,7 +52,7 @@ def _is_bats_comment_boundary(source: str, pos: int, floor: int = 0) -> bool:
     if pos <= floor:
         return True
     prev = source[pos - 1]
-    return prev.isspace() or prev in {";", "&", "|", "(", ")"}
+    return prev.isspace() or prev in {";", "&", "|", "("}
 
 
 def _scan_bats_arith_group(source: str, start: int) -> tuple[int, int]:
@@ -444,7 +444,7 @@ def discover_bats_tests(path: Path) -> DiscoveredFileTests:
             )
             if at_stmt_start:
                 pos = i + 1
-                # Skip optional bats-core 1.8+ flags like `--tags=slow` or `--tags="slow,fast"`
+                # Skip optional bats-core 1.8+ flags like `--tags=slow`, `--tags="slow,fast"`, `--tags=${TAGS}`
                 while pos < total and tokens[pos].line == tk.line and tokens[pos].kind == "FLAG":
                     flag_val = tokens[pos].value
                     pos += 1
@@ -452,7 +452,7 @@ def discover_bats_tests(path: Path) -> DiscoveredFileTests:
                         flag_val.endswith("=")
                         and pos < total
                         and tokens[pos].line == tk.line
-                        and tokens[pos].kind in {"STRING", "TEMPLATE_DYNAMIC", "WORD"}
+                        and tokens[pos].kind in {"STRING", "TEMPLATE_DYNAMIC", "WORD", "VAR"}
                     ):
                         pos += 1
                 desc_tokens: list[Token] = []

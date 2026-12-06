@@ -10,3 +10,4 @@ Optional internal structural cleanups outside **The Bar** (sweep-exempt; address
 | `Open` | `src/stewardkit/test_parsers/r_lang.py:14` | Remove unused `skip_balanced` import (`feat/test-parity-scripting-languages`, logged Dec 5, 2026, 7:04 PM CT). |
 | `Open` | `src/stewardkit/test_parsers/r_lang.py:117-119` | Track escaped-newline line counts inside backticked identifiers (`feat/test-parity-scripting-languages`, logged Dec 5, 2026, 7:04 PM CT). |
 | `Open` | `src/stewardkit/test_parsers/ruby.py:441` | Preserve `_added` line count inside string interpolation instead of discarding it (`feat/test-parity-scripting-languages`, logged Dec 5, 2026, 7:04 PM CT). |
+| `Open` | `src/stewardkit/test_parsers/ruby.py:692-694` | Remove unreachable `is_ident_name` setter guard in `_is_ruby_endless_def` (`feat/test-parity-scripting-languages`, logged Dec 5, 2026, 7:20 PM CT). |

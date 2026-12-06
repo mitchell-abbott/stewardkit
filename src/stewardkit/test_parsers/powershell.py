@@ -511,6 +511,11 @@ def _parse_pester_header(
                                 _v, scan = _consume_ps_value_expr(tokens, scan, trail_line)
                                 if scan > 0:
                                     trail_line = tokens[scan - 1].line
+                                while scan < total and tokens[scan].kind == "PUNCT" and tokens[scan].value == ",":
+                                    scan += 1
+                                    _v, scan = _consume_ps_value_expr(tokens, scan, trail_line)
+                                    if scan > 0:
+                                        trail_line = tokens[scan - 1].line
                                 continue
                             val_toks, scan = _consume_ps_value_expr(tokens, scan, trail_line)
                             if not val_toks:

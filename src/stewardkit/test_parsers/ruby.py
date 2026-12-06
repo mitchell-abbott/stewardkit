@@ -175,6 +175,7 @@ def _try_ruby_percent_literal(
     source: str,
     start: int,
     tokens: Sequence[Token] = (),
+    line: int | None = None,
 ) -> tuple[int, str, str, int] | None:
     """Match Ruby `%q(...)`, `%Q(...)`, `%w[...]`, `%W[...]`, `%r/.../`, `%x(...)`, `%i(...)`, `%I(...)`, `%s(...)`, `%(...)`."""
     n = len(source)
@@ -184,8 +185,9 @@ def _try_ruby_percent_literal(
         return None
     if tokens:
         prev = tokens[-1]
-        if prev.kind in _RUBY_VALUE_END_KINDS or (
-            prev.kind == "PUNCT" and prev.value in {")", "]", "}"}
+        if (line is None or prev.line == line) and (
+            prev.kind in _RUBY_VALUE_END_KINDS
+            or (prev.kind == "PUNCT" and prev.value in {")", "]", "}"})
         ):
             return None
 
@@ -263,6 +265,7 @@ def _try_ruby_heredoc_opener(
     source: str,
     start: int,
     tokens: Sequence[Token],
+    line: int,
 ) -> tuple[int, str, bool, bool] | None:
     """Match `<<EOF`, `<<-EOF`, `<<~EOF`, `<<'EOF'`, `<<~'EOF'`, `<<"EOF"`, etc.
 
@@ -278,12 +281,13 @@ def _try_ruby_heredoc_opener(
         return None
     if tokens:
         prev = tokens[-1]
-        if prev.kind == "IDENT" and prev.value == "class":
-            return None
-        if prev.kind in _RUBY_VALUE_END_KINDS or (
-            prev.kind == "PUNCT" and prev.value in {")", "]", "}"}
-        ):
-            return None
+        if prev.line == line:
+            if prev.kind == "IDENT" and prev.value == "class":
+                return None
+            if prev.kind in _RUBY_VALUE_END_KINDS or (
+                prev.kind == "PUNCT" and prev.value in {")", "]", "}"}
+            ):
+                return None
     p = start + 2
     allow_indent = False
     if p < n and source[p] in {"-", "~"}:
@@ -423,7 +427,7 @@ def _tokenize_ruby(source: str) -> list[Token]:
 
         # Heredoc opener `<<EOF`, `<<-EOF`, `<<~'EOF'`, etc.
         if ch == "<" and source.startswith("<<", i):
-            hdoc = _try_ruby_heredoc_opener(source, i, tokens)
+            hdoc = _try_ruby_heredoc_opener(source, i, tokens, line)
             if hdoc is not None:
                 end_pos, label, allow_indent, is_interp = hdoc
                 tok_idx = len(tokens)
@@ -450,7 +454,7 @@ def _tokenize_ruby(source: str) -> list[Token]:
 
         # Percent literals `%q`, `%Q`, `%w`, `%W`, `%r`, `%x`, `%i`, `%I`, `%s`, `%(...)`
         if ch == "%":
-            pct = _try_ruby_percent_literal(source, i, tokens)
+            pct = _try_ruby_percent_literal(source, i, tokens, line)
             if pct is not None:
                 end_pos, kind, val, added = pct
                 tokens.append(Token(kind, val, line))

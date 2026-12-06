@@ -35,18 +35,31 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
         "SQL\n"
         "pct = %q(it 'inside percent literal ignored' do end)\n"
         "re = %r/https?:\\/\\/\"quoted/\n"
-        'fmt = "%s" % [1]\n'
-        "sym_lit = %s(end)\n"
+        'fmt = "%s" %[1]\n'
+        'fmt_hash = "%{a}" %{ a: "}" }\n'
         "opts = { end: 1, do: 2, test: 3 }\n"
         "syms = [:end, :do, :test]\n\n"
         "RSpec.describe 'Order' do\n"
         "  feature 'dark_mode'\n"
-        "  context 'when paid' do\n"
+        "  let(:tags) do\n"
+        "    prepare()\n"
+        "    %w[end]\n"
+        "  end\n"
+        "  let(:doc) do\n"
+        "    prepare()\n"
+        "    <<~SQL\n"
+        '      it "not a test" do\n'
+        "      end\n"
+        "    SQL\n"
+        "  end\n"
+        "  context 'when paid', meta: { a: 1 } do\n"
         '    it "ships order" do\n'
         '      msg = "brace #{hash.fetch("}")}"\n'
+        "      sym_lit = %s(end)\n"
         "      return if msg.nil?\n"
         "      for x in [1, 2] do\n"
-        "        @buf << x\n"
+        "        @buf <<x\n"
+        '        arr<<"foo"\n'
         "      end\n"
         "      val = msg ? 1 : begin\n"
         "        2\n"
@@ -72,7 +85,7 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
         "    it name do; end\n"
         "  end\n"
         "end\n\n"
-        "control 'cis-1.1' do\n"
+        "control 'cis-1.1', meta: { a: 1 } do\n"
         "  impact 1.0\n"
         "end\n",
         encoding="utf-8",
@@ -94,7 +107,7 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
     minitest_file = tmp_path / "billing_test.rb"
     minitest_file.write_text(
         "class BillingTest < Minitest::Test\n"
-        "  class << self\n"
+        "  class <<self\n"
         "    def class_helper; end\n"
         "  end\n"
         "  def helper_val = 42\n"
@@ -207,9 +220,12 @@ def test_perl_discovery_handles_subtest_test_class_pod_heredocs_and_flat_scripts
         "my $cmd = qx(subtest 'qx ignored');\n"
         "my $bt = `subtest 'bt ignored'`;\n"
         "my $v = $params{q}; my %h = (q=>1); foo(q); my $cmp = $a > q(b);\n"
-        "my $shift = $mask << 2; my $last = $#items; my $sep = $\"; my $post = $'; my $rs = $/;\n\n"
+        "my $shift = $mask <<BITS; my $shift2 = $a <<~MASK;\n"
+        "my $x = $_s{key}; my $y = $$s{key};\n"
+        "my $last = $#items; my $sep = $\"; my $post = $'; my $rs = $/;\n\n"
         "subtest 'coderef first' => \\&run_helper;\n"
         "subtest 'routing' => sub {\n"
+        "    s/\"/'/g; s{a}{'}g; my $c1 = qx(echo '); my $c2 = `echo '`;\n"
         "    subtest 'matches root', sub { ok(1); };\n"
         "    subtest('shared case', sub { ok(1); });\n"
         "};\n\n"
@@ -280,7 +296,8 @@ def test_bats_discovery_handles_quoted_tags_heredocs_comments_and_dynamic_titles
         "  local cnt=${#arr[@]}\n"
         "  local trimmed=${var#prefix}\n"
         "  local esc=$'it\\'s {not a brace}'\n"
-        "  local sub=$(echo $'a\\'b' # comment with ) paren\n  )\n"
+        "  local sub=$(echo $'a\\'b' # comment ) {\n  )\n"
+        "  local nested=$(echo ${FOO:-)})\n"
         "  local n=$(( a << b ))\n"
         "  (( mask = 1 << shift ))\n"
         '  grep foo <<< "here string"\n'
@@ -289,6 +306,7 @@ def test_bats_discovery_handles_quoted_tags_heredocs_comments_and_dynamic_titles
         "  foo<<<bar\n"
         "  echo foo#bar\n"
         "}\n\n"
+        'helper() { x="${a}"#tag; y=$(echo hi)#c; }\n\n'
         '@test "prints version" {\n'
         '  run ./bin/tool --msg="hello world" --data=\'{"ok": true}\'\n'
         "}\n\n"
@@ -299,6 +317,12 @@ def test_bats_discovery_handles_quoted_tags_heredocs_comments_and_dynamic_titles
         "  true\n"
         "}\n\n"
         '@test --tags="slow,fast" "runs quoted tags" {\n'
+        "  true\n"
+        "}\n\n"
+        '@test --tags=${TAGS} "var tag" {\n'
+        "  true\n"
+        "}\n\n"
+        '@test --tags=$(get_tags) "cmd tag" {\n'
         "  true\n"
         "}\n\n"
         '@test "runs for $TARGET" {\n'
@@ -315,6 +339,8 @@ def test_bats_discovery_handles_quoted_tags_heredocs_comments_and_dynamic_titles
         "handles single quotes",
         "runs tagged suite",
         "runs quoted tags",
+        "var tag",
+        "cmd tag",
     ]
     assert found.dynamic_count == 2
 
@@ -344,7 +370,10 @@ def test_powershell_discovery_handles_pester_describe_context_it_here_strings_an
         '        It "handles ""doubled"" quotes" {\n'
         "            $true | Should -BeTrue\n"
         "        }\n"
-        "        It 'bound skip' -Skip:(-not $IsLinux) -ForEach $data.Items {\n"
+        "        It -Skip:(-not $IsLinux) -ForEach $data.Items 'bound skip' {\n"
+        "            $true | Should -BeTrue\n"
+        "        }\n"
+        "        It -Name:'colon bound' {\n"
         "            $true | Should -BeTrue\n"
         "        }\n"
         "        It -Name 'shared case' -Skip {\n"
@@ -366,6 +395,7 @@ def test_powershell_discovery_handles_pester_describe_context_it_here_strings_an
         "}\n\n"
         "Describe -Fixture {\n"
         "    It -Test { $true | Should -BeTrue } -Name 'trailing named test'\n"
+        "    It -Test { $true | Should -BeTrue } -Tag 'Unit', 'Fast' 'trailing positional'\n"
         "} -Name 'NamedFixture'\n",
         encoding="utf-8",
     )
@@ -374,10 +404,12 @@ def test_powershell_discovery_handles_pester_describe_context_it_here_strings_an
         "reads bucket's key",
         'handles "doubled" quotes',
         "bound skip",
+        "colon bound",
         "Storage > when online > shared case",
         "deferred work",
         "Storage > when offline > shared case",
         "trailing named test",
+        "trailing positional",
     ]
     assert found.dynamic_count == 2
 
