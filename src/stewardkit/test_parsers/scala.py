@@ -21,6 +21,7 @@ _SCALA_LEXER_CONFIG = LexerConfig(
     nested_block_comments=True,
     single_quote_strings=False,
     rust_char_and_lifetimes=True,
+    backtick_identifiers=True,
     triple_quote_strings=True,
     triple_quote_raw=True,
     scala_strings=True,
@@ -272,7 +273,7 @@ def discover_scala_tests(path: Path) -> DiscoveredFileTests:
             and tk.value in _SCALA_TYPE_KEYWORDS
             and (i == 0 or not (tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value == "."))
             and i + 1 < total
-            and tokens[i + 1].kind == "IDENT"
+            and tokens[i + 1].kind in {"IDENT", "BACKTICK_IDENT"}
         ):
             has_junit_test = False
             tname = tokens[i + 1].value
@@ -284,7 +285,7 @@ def discover_scala_tests(path: Path) -> DiscoveredFileTests:
 
         # JUnit-annotated `def <name>`
         if tk.kind == "IDENT" and tk.value == "def":
-            if i + 1 < total and tokens[i + 1].kind == "IDENT":
+            if i + 1 < total and tokens[i + 1].kind in {"IDENT", "BACKTICK_IDENT"}:
                 if has_junit_test and junit_depth == brace_depth:
                     fn_name = tokens[i + 1].value
                     prefix = [name for _depth, name in type_stack]
@@ -333,7 +334,26 @@ def discover_scala_tests(path: Path) -> DiscoveredFileTests:
             call_idx = i + 1
             arg_tokens, _term, _end = _read_first_scala_arg(tokens, call_idx)
             after_call = skip_balanced(tokens, call_idx, "(", ")")
-            if arg_tokens:
+            has_valid_continuation = False
+            if after_call is not None and after_call < total and tokens[after_call].kind == "PUNCT":
+                cont = tokens[after_call].value
+                if cont in {"{", "("}:
+                    has_valid_continuation = True
+                elif cont == ":":
+                    # Scala 3 indentation block (`test("name"):`), not `::` list cons
+                    has_valid_continuation = not (
+                        after_call + 1 < total
+                        and tokens[after_call + 1].kind == "PUNCT"
+                        and tokens[after_call + 1].value == ":"
+                    )
+                elif cont == "=" and tk.value == "property":
+                    # ScalaCheck `property("name") = forAll { ... }`, not `==` or `=>`
+                    has_valid_continuation = not (
+                        after_call + 1 < total
+                        and tokens[after_call + 1].kind == "PUNCT"
+                        and tokens[after_call + 1].value in {"=", ">"}
+                    )
+            if arg_tokens and has_valid_continuation:
                 literal_name = _extract_scala_test_name_arg(arg_tokens)
                 if literal_name is not None:
                     raw_literals.append((suite_scope_at[i], literal_name))

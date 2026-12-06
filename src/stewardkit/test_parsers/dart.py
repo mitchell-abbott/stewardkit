@@ -15,6 +15,7 @@ from stewardkit.test_parsers._c_family import (
 )
 
 _DART_LEXER_CONFIG = LexerConfig(
+    nested_block_comments=True,
     single_quote_strings=True,
     dart_strings=True,
 )

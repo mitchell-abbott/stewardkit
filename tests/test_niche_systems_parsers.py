@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from stewardkit.cli import build_parser
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_NAMES,
     SUPPORTED_LANGUAGE_SUMMARY,
@@ -16,6 +17,7 @@ from stewardkit.test_parity import (
     discover_zig_tests,
     find_unsupported_language_test_files,
 )
+from stewardkit.test_parsers import is_zig_test_file
 
 
 def test_zig_discovery_handles_named_ident_anonymous_tests_comments_and_multiline_strings(
@@ -116,6 +118,7 @@ def test_dart_discovery_handles_groups_test_widgets_raw_interpolated_strings_and
         "import 'package:flutter_test/flutter_test.dart';\n\n"
         "// test('line comment ignored', () {});\n"
         "/* testWidgets('block comment ignored', (tester) async {}); */\n"
+        "/* outer /* inner */ test('nested block comment ignored', () {}); */\n"
         "void test(String helper) {}\n"
         "Future<void> testWidgets(String helper) async {}\n\n"
         "void main() {\n"
@@ -210,10 +213,16 @@ def test_scala_discovery_handles_munit_funspec_flatspec_junit_and_interpolated_r
         '  val raw = """test("raw ignored") {}"""\n'
         '  val trailing = """"quoted""""\n'
         '  val interp = s"brace ${x.getOrElse("}")}"\n'
+        '  val query = sql"select ${Map("k" -> "v")}"\n'
+        '  val payload = json"""{"a": "${v}"}"""\n'
+        "  val `}` = 1\n"
         "  val sym = 'mySymbol\n"
         "  val ch = '}'\n"
+        "  val mapped = List(Map(\"k\" -> 1)).map(it => it(\"k\"))\n"
+        "  val indexed = items.map(it => it(0))\n"
         "  def test(name: String): Unit = ()\n"
         '  obj.test("member call ignored")\n\n'
+        '  test("runs query") {}\n'
         '  test("calculates total") {}\n'
         '  test("focused case".only) {}\n'
         '  property("addition commutes") {}\n'
@@ -231,12 +240,15 @@ def test_scala_discovery_handles_munit_funspec_flatspec_junit_and_interpolated_r
         '  it must "reject empty pop" in {}\n'
         '  they can "grow dynamically" in {}\n\n'
         "  @org.junit.jupiter.api.Test\n"
-        "  final def verifiesJUnit(): Unit = ()\n"
+        "  final def verifiesJUnit(): Unit = ()\n\n"
+        "  @Test\n"
+        "  def `adds two numbers`(): Unit = ()\n"
         "}\n",
         encoding="utf-8",
     )
     found = discover_scala_tests(scala_file)
     assert found.literal_tests == [
+        "runs query",
         "calculates total",
         "focused case",
         "addition commutes",
@@ -249,6 +261,7 @@ def test_scala_discovery_handles_munit_funspec_flatspec_junit_and_interpolated_r
         "reject empty pop",
         "grow dynamically",
         "OrderSpec.verifiesJUnit",
+        "OrderSpec.adds two numbers",
     ]
     assert found.dynamic_count == 1
 
@@ -264,24 +277,37 @@ def test_elixir_discovery_handles_exunit_describe_nesting_heredocs_sigils_and_in
         '  @heredoc """\n'
         '  test "inside heredoc ignored" do end\n'
         '  """\n'
+        '  @doc ~S"""\n'
+        '  Inline """ triple quotes do not close heredoc\n'
+        '  test "still inside doc heredoc ignored" do end\n'
+        '  """\n'
         "  @sigil1 ~s(test \"inside sigil (nested) ignored\" do end)\n"
         "  @sigil2 ~S[test \"inside raw sigil ignored\" do end]\n"
+        '  @url_re ~R/https?:\\/\\/"quoted/\n'
         '  @codepoint ?"\n'
         "  @opts [test: \"keyword key ignored\"]\n\n"
         "  def test(x), do: x\n"
         "  defp helper(x), do: x\n\n"
         '  test "top level smoke" do\n'
         '    msg = "brace #{Map.get(m, "}")}"\n'
+        '    status = "ready=#{ready?}"\n'
         "    f = fn x -> x + 1 end\n"
         '    Module.test("module call ignored")\n'
         "    test = 1\n"
-        "    assert msg != nil and f.(test) == 2\n"
+        "    if test and ok do\n"
+        '      assert test("helper") == :ok\n'
+        "      assert test(1) == 1\n"
+        "    end\n"
+        "    assert msg != nil and status != nil and f.(test) == 2\n"
         "  end\n\n"
         '  test("parenthesized test", %{user: _u}) do\n'
         "    assert true\n"
         "  end\n\n"
         '  describe "invoicing" do\n'
         '    test "creates invoice", _ctx do\n'
+        "      _ = window.end\n"
+        "      _ = mod.do()\n"
+        "      _ = cfg.fn\n"
         "      assert true\n"
         "    end\n\n"
         '    test "shared name" do\n'
@@ -333,11 +359,14 @@ def test_check_tests_parity_end_to_end_across_all_niche_and_systems_languages(
     (repo / "_build" / "build_test.exs").write_text('test "built" do end\n', encoding="utf-8")
     (repo / ".dart_tool" / "gen_test.dart").write_text("test('gen', () {});\n", encoding="utf-8")
 
-    # Co-located Zig test in src/ + test files for all 6 new languages
+    # Co-located Zig test in src/ (including escaped quotes) + test files for all 6 new languages
     (repo / "src" / "math.zig").write_text(
         'pub fn add(a: i32, b: i32) i32 { return a + b; }\ntest "adds ints" {}\ntest {}\n',
         encoding="utf-8",
     )
+    lexer_zig = repo / "src" / "lexer.zig"
+    lexer_zig.write_text('test "parses \\"quoted\\" string" {}\n', encoding="utf-8")
+    assert is_zig_test_file(lexer_zig, "src/lexer.zig")
     (repo / "tests" / "codec_test.cpp").write_text(
         'TEST(Codec, Encodes) {}\nTEST_CASE("decodes utf8") {}\n',
         encoding="utf-8",
@@ -361,6 +390,8 @@ def test_check_tests_parity_end_to_end_across_all_niche_and_systems_languages(
 
     (repo / "docs" / "tests.md").write_text(
         "# Tests\n\n"
+        "### src/lexer.zig\n\n"
+        '- "parses \\"quoted\\" string": Verifies escaped quotes in co-located Zig test.\n\n'
         "### src/math.zig\n\n"
         '- "adds ints": Verifies Zig integer addition.\n'
         "- anonymous Zig refAllDecls test: Checks decl compilation.\n\n"
@@ -400,12 +431,19 @@ def test_check_tests_parity_end_to_end_across_all_niche_and_systems_languages(
         "Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, PHP, "
         "Zig, C/C++, Dart, Gleam, Elixir, Scala"
     )
+    parser = build_parser()
+    check_tests_help = next(
+        act.choices["check-tests"].format_help()
+        for act in parser._actions
+        if getattr(act, "choices", None) and "check-tests" in act.choices
+    )
+    assert SUPPORTED_LANGUAGE_SUMMARY in " ".join(check_tests_help.split())
     assert find_unsupported_language_test_files(repo, test_roots=["."]) == []
 
     report = check_tests_parity(repo, test_roots=["."])
     assert report.ok, report
-    assert report.discovered_count == 9
-    assert report.documented_count == 9
+    assert report.discovered_count == 10
+    assert report.documented_count == 10
     assert report.missing == []
     assert report.extra == []
     assert report.wrong_section == []

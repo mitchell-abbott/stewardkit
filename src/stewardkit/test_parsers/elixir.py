@@ -65,7 +65,12 @@ def _scan_elixir_interp_expr(source: str, start: int) -> tuple[int, int]:
             j, _kind, _val, added = _scan_elixir_quoted(source, j, c)
             newlines += added
             continue
-        if c == "?" and j + 1 < n and not source[j + 1].isspace():
+        if (
+            c == "?"
+            and j + 1 < n
+            and not source[j + 1].isspace()
+            and (j == 0 or not (source[j - 1].isalnum() or source[j - 1] == "_"))
+        ):
             j += 3 if source[j + 1] == "\\" and j + 2 < n else 2
             continue
         if c == "{":
@@ -79,6 +84,12 @@ def _scan_elixir_interp_expr(source: str, start: int) -> tuple[int, int]:
         j += 1
 
     return j, newlines
+
+
+def _is_elixir_heredoc_close(source: str, pos: int) -> bool:
+    """Return True iff `pos` is preceded only by horizontal whitespace since line start."""
+    line_start = source.rfind("\n", 0, pos) + 1
+    return all(ch in {" ", "\t"} for ch in source[line_start:pos])
 
 
 def _scan_elixir_quoted(source: str, start: int, quote: str) -> tuple[int, str, str, int]:
@@ -98,7 +109,7 @@ def _scan_elixir_quoted(source: str, start: int, quote: str) -> tuple[int, str, 
                 newlines += 1
             j += 2
             continue
-        if is_triple and source.startswith(triple, j):
+        if is_triple and source.startswith(triple, j) and _is_elixir_heredoc_close(source, j):
             raw_body = source[body_start:j]
             if is_dynamic:
                 return j + 3, "TEMPLATE_DYNAMIC", raw_body, newlines
@@ -163,7 +174,7 @@ def _scan_elixir_sigil(source: str, start: int) -> tuple[int, str, str, int] | N
                     newlines += 1
                 j += 2
                 continue
-            if source.startswith(triple, j):
+            if source.startswith(triple, j) and _is_elixir_heredoc_close(source, j):
                 body = source[body_start:j]
                 j += 3
                 while j < n and source[j].isalpha():
@@ -186,11 +197,18 @@ def _scan_elixir_sigil(source: str, start: int) -> tuple[int, str, str, int] | N
 
     while j < n:
         c = source[j]
-        if not is_upper and c == "\\":
-            if j + 1 < n and source[j + 1] == "\n":
-                newlines += 1
-            j += 2
-            continue
+        if c == "\\":
+            if not is_upper:
+                if j + 1 < n and source[j + 1] == "\n":
+                    newlines += 1
+                j += 2
+                continue
+            if j + 1 < n and (
+                source[j + 1] in {"\\", close_delim}
+                or (is_paired and source[j + 1] == open_delim)
+            ):
+                j += 2
+                continue
         if not is_upper and c == "#" and j + 1 < n and source[j + 1] == "{":
             is_dynamic = True
             j, added = _scan_elixir_interp_expr(source, j + 2)
@@ -363,6 +381,30 @@ def _is_elixir_member_or_decl(tokens: Sequence[Token], idx: int) -> bool:
     return False
 
 
+def _is_elixir_stmt_start(tokens: Sequence[Token], idx: int) -> bool:
+    """Return True iff `tokens[idx]` starts an Elixir statement or block-body expression."""
+    if idx == 0:
+        return True
+    prev = tokens[idx - 1]
+    if prev.line < tokens[idx].line:
+        return True
+    if prev.kind == "PUNCT" and prev.value == ";":
+        return True
+    if prev.kind == "IDENT" and prev.value == "do":
+        return True
+    if prev.kind == "KW_KEY" and prev.value == "do":
+        return True
+    if (
+        prev.kind == "PUNCT"
+        and prev.value == ">"
+        and idx >= 2
+        and tokens[idx - 2].kind == "PUNCT"
+        and tokens[idx - 2].value == "-"
+    ):
+        return True
+    return False
+
+
 def discover_elixir_tests(path: Path) -> DiscoveredFileTests:
     """Extract ExUnit `test` registrations and `describe` nesting from an Elixir `*_test.exs` file."""
     source = path.read_text(encoding="utf-8")
@@ -383,18 +425,18 @@ def discover_elixir_tests(path: Path) -> DiscoveredFileTests:
             i += 1
             continue
 
-        if tk.kind == "IDENT" and tk.value == "do":
+        if tk.kind == "IDENT" and tk.value == "do" and not _is_elixir_member_or_decl(tokens, i):
             block_stack.append(pending_describe)
             pending_describe = None
             i += 1
             continue
 
-        if tk.kind == "IDENT" and tk.value == "fn":
+        if tk.kind == "IDENT" and tk.value == "fn" and not _is_elixir_member_or_decl(tokens, i):
             block_stack.append(None)
             i += 1
             continue
 
-        if tk.kind == "IDENT" and tk.value == "end":
+        if tk.kind == "IDENT" and tk.value == "end" and not _is_elixir_member_or_decl(tokens, i):
             if block_stack:
                 block_stack.pop()
             pending_describe = None
@@ -406,6 +448,7 @@ def discover_elixir_tests(path: Path) -> DiscoveredFileTests:
             tk.kind == "IDENT"
             and tk.value == "describe"
             and not _is_elixir_member_or_decl(tokens, i)
+            and _is_elixir_stmt_start(tokens, i)
             and i + 1 < total
         ):
             nxt = tokens[i + 1]
@@ -434,6 +477,7 @@ def discover_elixir_tests(path: Path) -> DiscoveredFileTests:
             tk.kind == "IDENT"
             and tk.value == "test"
             and not _is_elixir_member_or_decl(tokens, i)
+            and _is_elixir_stmt_start(tokens, i)
             and i + 1 < total
         ):
             current_scope = tuple(s for s in block_stack if s is not None)

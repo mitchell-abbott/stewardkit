@@ -20,7 +20,7 @@ _ZIG_LEXER_CONFIG = LexerConfig(
 _ZIG_TEST_FILENAME_RE = re.compile(r"(?:^test_.*|_test)\.zig$")
 _ZIG_TEST_DIR_NAMES = frozenset({"tests", "test"})
 _ZIG_TEST_DECL_RE = re.compile(
-    r"(?:^|[;{},])\s*test(?:\s+(?:\"[^\"]*\"|@\"[^\"]*\"|[A-Za-z_][A-Za-z0-9_]*))?\s*\{",
+    r"(?:^|[;{},])\s*test(?:\s+(?:@?\"(?:[^\"\\]|\\.)*\"|[A-Za-z_][A-Za-z0-9_]*))?\s*\{",
     re.MULTILINE,
 )
 

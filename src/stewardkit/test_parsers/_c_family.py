@@ -666,24 +666,60 @@ def _scan_dart_string(
     return n, kind, raw_body if is_dynamic else decode_c_string(raw_body), newlines
 
 
+_SCALA_CONTROL_KEYWORDS = frozenset(
+    {
+        "return",
+        "throw",
+        "yield",
+        "case",
+        "else",
+        "do",
+        "then",
+        "if",
+        "while",
+        "match",
+        "new",
+        "val",
+        "var",
+        "def",
+        "type",
+        "class",
+        "object",
+        "trait",
+        "extends",
+        "with",
+        "for",
+        "try",
+        "catch",
+        "finally",
+        "import",
+        "package",
+    }
+)
+
+
 def _scan_scala_interpolated_string(
     source: str,
     start: int,
     cfg: LexerConfig,
 ) -> tuple[int, str, str, int] | None:
-    """Scan Scala `s\"...\"`, `f\"...\"`, `raw\"...\"` and triple-quoted interpolated strings."""
-    prefix_len: int | None = None
-    is_raw = False
-    if source.startswith('raw"', start):
-        prefix_len = 3
-        is_raw = True
-    elif source.startswith(('s"', 'f"'), start):
-        prefix_len = 1
-    else:
+    """Scan Scala interpolated strings (`s"..."`, `f"..."`, `raw"..."`, `sql"..."`, `json\"\"\"...\"\"\"`)."""
+    n = len(source)
+    if start >= n or not (source[start].isalpha() or source[start] == "_"):
+        return None
+    if start > 0 and (source[start - 1].isalnum() or source[start - 1] == "_"):
+        return None
+    p = start + 1
+    while p < n and (source[p].isalnum() or source[p] == "_"):
+        p += 1
+    if p >= n or source[p] != '"':
+        return None
+    ident = source[start:p]
+    if ident in _SCALA_CONTROL_KEYWORDS:
         return None
 
-    n = len(source)
-    quote_pos = start + prefix_len
+    is_raw = ident == "raw"
+    quote_pos = p
     is_triple = source.startswith('"""', quote_pos)
     body_start = quote_pos + (3 if is_triple else 1)
     j = body_start
@@ -748,10 +784,16 @@ def _try_scan_nested_string(
         if res is not None:
             return res[0], res[3]
 
-    if cfg.scala_strings and ch in {"s", "f", "r"}:
+    if cfg.scala_strings and (ch.isalpha() or ch == "_"):
         res = _scan_scala_interpolated_string(source, start, cfg)
         if res is not None:
             return res[0], res[3]
+
+    if cfg.backtick_identifiers and ch == "`":
+        end = source.find("`", start + 1)
+        nl = source.find("\n", start + 1)
+        if end != -1 and (nl == -1 or end < nl):
+            return end + 1, 0
 
     if cfg.swift_extended_strings and ch == "#":
         res = _scan_swift_extended_string(source, start, cfg)
@@ -1064,8 +1106,8 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
                 i = end_pos
                 continue
 
-        # Scala interpolated strings (`s"..."`, `f"..."`, `raw"..."` and triple-quoted variants)
-        if cfg.scala_strings and ch in {"s", "f", "r"}:
+        # Scala interpolated strings (`s"..."`, `f"..."`, `raw"..."`, `sql"..."`, and triple-quoted variants)
+        if cfg.scala_strings and (ch.isalpha() or ch == "_"):
             scala_str = _scan_scala_interpolated_string(source, i, cfg)
             if scala_str is not None:
                 end_pos, tok_kind, val, nl_count = scala_str
