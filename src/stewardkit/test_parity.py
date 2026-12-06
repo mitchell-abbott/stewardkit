@@ -33,6 +33,7 @@ from stewardkit.test_parsers import (
     discover_elixir_tests,
     discover_gleam_tests,
     discover_go_tests,
+    discover_helm_tests,
     discover_java_tests,
     discover_kotlin_tests,
     discover_lua_tests,
@@ -40,11 +41,13 @@ from stewardkit.test_parsers import (
     discover_php_tests,
     discover_powershell_tests,
     discover_r_tests,
+    discover_rego_tests,
     discover_ruby_tests,
     discover_rust_tests,
     discover_scala_tests,
     discover_sql_tests,
     discover_swift_tests,
+    discover_terraform_tests,
     discover_vbnet_tests,
     discover_zig_tests,
 )
@@ -72,6 +75,7 @@ _SKIP_DIRS = frozenset(
         "out",
         ".next",
         ".nuxt",
+        ".terraform",
         "coverage",
     }
 )
@@ -1395,6 +1399,9 @@ def check_tests_parity(
                             discovered = adapter.discover(fpath)
                         except (UnicodeDecodeError, OSError) as exc:
                             report.parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
+                            continue
+                        if discovered.parse_error:
+                            report.parse_errors.append(f"{rel_file}: {discovered.parse_error}")
                             continue
                         if discovered.literal_tests:
                             code_named_by_file[rel_file] = list(discovered.literal_tests)

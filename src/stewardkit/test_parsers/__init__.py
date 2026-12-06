@@ -18,6 +18,7 @@ from stewardkit.test_parsers.dart import discover_dart_tests, is_dart_test_file
 from stewardkit.test_parsers.elixir import discover_elixir_tests, is_elixir_test_file
 from stewardkit.test_parsers.gleam import discover_gleam_tests, is_gleam_test_file
 from stewardkit.test_parsers.go import discover_go_tests, is_go_test_file
+from stewardkit.test_parsers.helm import discover_helm_tests, is_helm_test_file
 from stewardkit.test_parsers.jvm import (
     discover_java_tests,
     discover_kotlin_tests,
@@ -32,6 +33,7 @@ from stewardkit.test_parsers.powershell import (
     is_powershell_test_file,
 )
 from stewardkit.test_parsers.r_lang import discover_r_tests, is_r_test_file
+from stewardkit.test_parsers.rego import discover_rego_tests, is_rego_test_file
 from stewardkit.test_parsers.registry import (
     C_FAMILY_ADAPTERS,
     EXTRA_LANGUAGE_ADAPTERS,
@@ -45,6 +47,10 @@ from stewardkit.test_parsers.rust import discover_rust_tests, is_rust_test_file
 from stewardkit.test_parsers.scala import discover_scala_tests, is_scala_test_file
 from stewardkit.test_parsers.sql import discover_sql_tests, is_sql_test_file
 from stewardkit.test_parsers.swift import discover_swift_tests, is_swift_test_file
+from stewardkit.test_parsers.terraform import (
+    discover_terraform_tests,
+    is_terraform_test_file,
+)
 from stewardkit.test_parsers.vbnet import discover_vbnet_tests, is_vbnet_test_file
 from stewardkit.test_parsers.zig import discover_zig_tests, is_zig_test_file
 
@@ -66,6 +72,7 @@ __all__ = [
     "discover_elixir_tests",
     "discover_gleam_tests",
     "discover_go_tests",
+    "discover_helm_tests",
     "discover_java_tests",
     "discover_kotlin_tests",
     "discover_lua_tests",
@@ -73,11 +80,13 @@ __all__ = [
     "discover_php_tests",
     "discover_powershell_tests",
     "discover_r_tests",
+    "discover_rego_tests",
     "discover_ruby_tests",
     "discover_rust_tests",
     "discover_scala_tests",
     "discover_sql_tests",
     "discover_swift_tests",
+    "discover_terraform_tests",
     "discover_vbnet_tests",
     "discover_zig_tests",
     "is_bats_test_file",
@@ -88,6 +97,7 @@ __all__ = [
     "is_elixir_test_file",
     "is_gleam_test_file",
     "is_go_test_file",
+    "is_helm_test_file",
     "is_java_test_file",
     "is_kotlin_test_file",
     "is_lua_test_file",
@@ -95,11 +105,13 @@ __all__ = [
     "is_php_test_file",
     "is_powershell_test_file",
     "is_r_test_file",
+    "is_rego_test_file",
     "is_ruby_test_file",
     "is_rust_test_file",
     "is_scala_test_file",
     "is_sql_test_file",
     "is_swift_test_file",
+    "is_terraform_test_file",
     "is_vbnet_test_file",
     "is_zig_test_file",
     "skip_angle_brackets",
