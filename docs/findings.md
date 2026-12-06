@@ -6,27 +6,28 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/test-parity-scripting-languages` | Dec 5, 2026, 6:38 PM CT | Round 2 Fixes | Round 3 fresh re-review |
+| `feat/test-parity-scripting-languages` | Dec 5, 2026, 6:38 PM CT | Sweep Clean | Push & PR (squash merge to main) |
 
 ## Active Branch Steps & Kept Findings
 
 - **Round 1 Frozen Review (`6b85f10`, Dec 5, 2026, 7:03 PM CT):** Two parallel frozen diff-scoped read-only reviews (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) confirmed **23 kept `Bar #1` bugs** (`B1`–`B5`, `PS1`–`PS4`, `RL1`, `R1`–`R7`, `P1`–`P6`; `lua.py`, `registry.py`, and docs had 0 findings) and **8 out-of-bar nits** (logged in `docs/nits/refactor.md` and `docs/nits/coverage.md`).
 - **Round 2 Fresh Re-Review (`2803291`, Dec 5, 2026, 7:19 PM CT):** Two parallel fresh read-only re-reviews (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) verified `B1`, `B3`, `B4`, `PS3`, `PS4`, `RL1`, `R2`–`R5`, `R7`, `P2`, `P3`, `P6` resolved and surfaced 5 follow-up `Bar #1` bugs (`R2-1`, `R2-2`, `R2-3`, `N1`, `N2`) + 2 regression-pin tightenings (`R2-4`, `N3`) and 4 out-of-bar nits (logged in `docs/nits/coverage.md` and `docs/nits/refactor.md`).
+- **Round 3 Fresh Re-Review (`3557407`, Dec 5, 2026, 7:26 PM CT):** Fresh read-only re-review (`agency-code-reviewer`) verified `R2-1`–`R2-4` and `N1`–`N3` resolved and cleared with **0 findings** (1 non-blocking coverage nit logged in `docs/nits/coverage.md`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `B1`–`B5` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/bats.py`: 5 kept Bats parser bug classes (`B1`, `B2`, `B3`, `B4`, `B5`) fixed and pinned in `tests/test_scripting_parsers.py` (`B1`, `B3`, `B4` verified Round 2). |
-| `PS1`–`PS4` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/powershell.py`: 4 kept PowerShell Pester parser bug classes (`PS1`, `PS2`, `PS3`, `PS4`) fixed and pinned in `tests/test_scripting_parsers.py` (`PS3`, `PS4` verified Round 2). |
+| `B1`–`B5` | Keep | Bar #1 (Bug) | Verified (Round 3) | `src/stewardkit/test_parsers/bats.py`: 5 kept Bats parser bug classes (`B1`, `B2`, `B3`, `B4`, `B5`) fixed and pinned in `tests/test_scripting_parsers.py` (`B1`, `B3`, `B4` verified Round 2). |
+| `PS1`–`PS4` | Keep | Bar #1 (Bug) | Verified (Round 3) | `src/stewardkit/test_parsers/powershell.py`: 4 kept PowerShell Pester parser bug classes (`PS1`, `PS2`, `PS3`, `PS4`) fixed and pinned in `tests/test_scripting_parsers.py` (`PS3`, `PS4` verified Round 2). |
 | `RL1` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/r_lang.py`: 1 kept R `testthat` parser bug class (`RL1`) fixed and pinned in `tests/test_scripting_parsers.py`. |
-| `R1`–`R7` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/ruby.py`: 7 kept Ruby parser bug classes (`R1`, `R2`, `R3`, `R4`, `R5`, `R6`, `R7`) fixed and pinned in `tests/test_scripting_parsers.py` (`R2`–`R5`, `R7` verified Round 2). |
-| `P1`–`P6` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/perl.py`: 6 kept Perl parser bug classes (`P1`, `P2`, `P3`, `P4`, `P5`, `P6`) fixed and pinned in `tests/test_scripting_parsers.py` (`P2`, `P3`, `P6` verified Round 2). |
-| `R2-1` | Keep | Bar #1 (Bug) | Fixed (Round 2) | Follow-up parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
-| `R2-2` | Keep | Bar #1 (Bug) | Fixed (Round 2) | Follow-up parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
-| `R2-3` | Keep | Bar #1 (Bug) | Fixed (Round 2) | Follow-up parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
-| `R2-4` | Keep | Test pin | Fixed (Round 2) | Regression-pin tightening surfaced in Round 2 re-review (`2803291`); strengthened in `tests/test_scripting_parsers.py`. |
-| `N1` | Keep | Bar #1 (Bug) | Fixed (Round 2) | New parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
-| `N2` | Keep | Bar #1 (Bug) | Fixed (Round 2) | New parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
-| `N3` | Keep | Test pin | Fixed (Round 2) | Regression-pin tightening surfaced in Round 2 re-review (`2803291`); strengthened in `tests/test_scripting_parsers.py`. |
+| `R1`–`R7` | Keep | Bar #1 (Bug) | Verified (Round 3) | `src/stewardkit/test_parsers/ruby.py`: 7 kept Ruby parser bug classes (`R1`, `R2`, `R3`, `R4`, `R5`, `R6`, `R7`) fixed and pinned in `tests/test_scripting_parsers.py` (`R2`–`R5`, `R7` verified Round 2). |
+| `P1`–`P6` | Keep | Bar #1 (Bug) | Verified (Round 3) | `src/stewardkit/test_parsers/perl.py`: 6 kept Perl parser bug classes (`P1`, `P2`, `P3`, `P4`, `P5`, `P6`) fixed and pinned in `tests/test_scripting_parsers.py` (`P2`, `P3`, `P6` verified Round 2). |
+| `R2-1` | Keep | Bar #1 (Bug) | Verified (Round 3) | Follow-up parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `R2-2` | Keep | Bar #1 (Bug) | Verified (Round 3) | Follow-up parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `R2-3` | Keep | Bar #1 (Bug) | Verified (Round 3) | Follow-up parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `R2-4` | Keep | Test pin | Verified (Round 3) | Regression-pin tightening surfaced in Round 2 re-review (`2803291`); strengthened in `tests/test_scripting_parsers.py`. |
+| `N1` | Keep | Bar #1 (Bug) | Verified (Round 3) | New parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `N2` | Keep | Bar #1 (Bug) | Verified (Round 3) | New parser bug class surfaced in Round 2 re-review (`2803291`); fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `N3` | Keep | Test pin | Verified (Round 3) | Regression-pin tightening surfaced in Round 2 re-review (`2803291`); strengthened in `tests/test_scripting_parsers.py`. |
 
 ## Completed Branches
 
