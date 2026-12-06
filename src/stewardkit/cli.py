@@ -484,7 +484,7 @@ def _cmd_nits_archive(args: argparse.Namespace) -> int:
             nits_dir=args.nits_dir,
             dry_run=args.dry_run,
         )
-    except (ConfigError, NitsError, OSError, UnicodeDecodeError) as exc:
+    except (ConfigError, NitsError, ValueError, OSError, RuntimeError) as exc:
         return _emit_error("nits archive", exc, as_json=args.json)
 
     if args.json:
@@ -529,7 +529,7 @@ def _cmd_nits_sync_github(args: argparse.Namespace) -> int:
             no_write=args.no_write,
             dry_run=args.dry_run,
         )
-    except (ConfigError, NitsError, OSError, UnicodeDecodeError) as exc:
+    except (ConfigError, NitsError, ValueError, OSError, RuntimeError) as exc:
         return _emit_error("nits sync-github", exc, as_json=args.json)
 
     if args.json:

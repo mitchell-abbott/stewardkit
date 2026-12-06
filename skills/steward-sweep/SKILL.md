@@ -60,7 +60,7 @@ If kept findings exist:
 ### 6. Delivery & Final Cleanup
 
 Once clean with 0 open owner calls:
-1. **Findings & nits** *(skip on `light`)*: update `docs.findings` (`docs.timezone`/`docs.clock_format`), log nits in `<nits_dir>/<category>.md`, run `stewardkit nits archive` if resolved nits accumulate (`.github/workflows/sync-nits.yml` syncs merged PRs), commit (push if `origin` exists).
+1. **Findings & nits** *(skip on `light`)*: update `docs.findings` (`docs.timezone`/`docs.clock_format`), log nits in `<nits_dir>/<category>.md`, run `stewardkit nits archive` if resolved nits accumulate (optional `sync-nits.yml` syncs merged PRs), commit (push if `origin` exists).
 2. **Deliver** (`git.delivery_mode`; git specialist if delegating):
    - **`pull-request`** (`standard`/`strict` default): check `git remote` (if none, ask to add remote or switch to `direct-merge`). Push `<branch>`, open/update PR -> `<default_branch>` via `--body-file <scratchpad>` (no `$(...)`) noting `git.merge_strategy`, delete `wip/<branch>`. **Never merge a PR (or bypass checks) before all required CI/status checks pass.**
    - **`direct-merge`** (`light` default or configured):
@@ -82,6 +82,6 @@ Once clean with 0 open owner calls:
 
 1. Final frozen review (matched installed `SKILL.md` loaded on entry; coordinator included `(a)`/`(b)`/`(c)` upfront and never asked shell-less subagents to run git/grep commands or inspect `.git/`) reports **0 new kept findings** and 0 open owner calls.
 2. `stewardkit sync --check` (Project Mode), tests under `tests.roots`, and `stewardkit check-tests` (if parity enabled) pass.
-3. `docs.findings` updated/committed (unless `light`); nits only in `<nits_dir>/<category>.md`.
+3. `docs.findings` updated/committed (unless `light`); nits in `<nits_dir>/[archive/]<category>.md`.
 4. Delivery matches `git.delivery_mode`/`git.merge_strategy` with `git remote` guards, zero force-pushes, and all required CI/status checks passing before PR merge.
 5. Temps (`--basetemp`, `pytest-of-*`, scratchpad files) deleted; free disk >= `hygiene.min_free_disk_gb` (`> 0`).

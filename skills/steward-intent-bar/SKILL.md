@@ -70,4 +70,4 @@ When `bar.real_cases_only = true`:
 1. Every kept finding maps to one of the 7 Bar items (with entity/dates/source in `docs.tests` or test docstring/comment when `bar.real_cases_only = true`).
 2. `docs.intent` changes are propagated to `README.md`, `docs.how_it_works`, and comments in the same turn.
 3. When `bar.require_tests_doc_parity = true`, `stewardkit check-tests` reports `missing=0`, `extra=0`, `wrong_section=0`, `duplicates=0`, `doc_readers=0`, with categorized headings and zero leaked test figures.
-4. `docs.findings` uses configured timezone/clock format, keeps `Dropped` items with reasons, and nits live only under `<nits_dir>/<category>.md`.
+4. `docs.findings` uses configured timezone/clock format, keeps `Dropped` items with reasons, and nits live under `<nits_dir>/[archive/]<category>.md`.

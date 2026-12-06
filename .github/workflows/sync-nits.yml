@@ -28,7 +28,11 @@ concurrency:
 
 jobs:
   sync-nits:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    # Merged fork PRs receive a read-only GITHUB_TOKEN on pull_request; sync them via workflow_dispatch.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

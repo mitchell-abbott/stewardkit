@@ -38,9 +38,9 @@ Layer 4: Local Repo Override              (.stewardkit.local.toml — gitignored
 
 | Mode (`stewardkit config`) | When It Activates | Active Layers | Repo Footprint | `external_state_dir` | `stewardkit doctor` Behavior |
 | --- | --- | --- | --- | --- | --- |
-| **`project`** | `.stewardkit.toml` exists in the repo root (always wins, even if the repo sits under `projectless.exclude_paths`) | Layer 1 -> Layer 2 (7 keys) -> Layer 3 -> Layer 4 (7 keys) | Committed `.stewardkit.toml` + managed harness shims | `null` | Runs all 10 checks (`repo_sync`, `git_hygiene`, `tests_parity` when enabled) |
-| **`global`** | Existing directory with no `.stewardkit.toml` and not matched by `projectless.exclude_paths` | Layer 1 -> Layer 2 (full 15 keys + inferred git default branch) -> Layer 4 (7 keys, if present) | **Zero** — never creates kit files in the repo | Computed when `state_mode = "external"`, else `null` | Skips `repo_sync` & `tests_parity` (`PASS`); passes `git_hygiene` on non-git scratch folders |
-| **`excluded`** | No `.stewardkit.toml` and resolved path matches `projectless.exclude_paths` | Layer 1 -> Layer 2 -> Layer 4 (workflow automation silenced) | **Zero** | `null` | Skips `specialists`, `repo_sync`, `git_hygiene`, and `tests_parity` (`PASS`) |
+| **`project`** | `.stewardkit.toml` exists in the repo root (always wins, even if the repo sits under `projectless.exclude_paths`) | Layer 1 -> Layer 2 (7 keys) -> Layer 3 -> Layer 4 (7 keys) | Committed `.stewardkit.toml` + managed harness shims | `null` | Runs all 11 checks (`repo_sync`, `git_hygiene`, `tests_parity` when enabled, and `nits_hygiene` when `docs.nits_dir` is enabled) |
+| **`global`** | Existing directory with no `.stewardkit.toml` and not matched by `projectless.exclude_paths` | Layer 1 -> Layer 2 (full 15 keys + inferred git default branch) -> Layer 4 (7 keys, if present) | **Zero** — never creates kit files in the repo | Computed when `state_mode = "external"`, else `null` | Skips `repo_sync`, `tests_parity`, & `nits_hygiene`; passes `git_hygiene` on non-git scratch folders |
+| **`excluded`** | No `.stewardkit.toml` and resolved path matches `projectless.exclude_paths` | Layer 1 -> Layer 2 -> Layer 4 (workflow automation silenced) | **Zero** | `null` | Skips `specialists`, `repo_sync`, `git_hygiene`, `tests_parity`, & `nits_hygiene` |
 
 > **Inspect effective values anytime:** Run `stewardkit config` (or `stewardkit config --json`) from anywhere inside a repo to see the active `mode`, `git_repo`, `inferred_default_branch`, `resolved_timezone`, `user_overrides`, `local_overrides`, `sync_drift` (`--json`), `warnings`, effective values, and per-key provenance.
 
@@ -225,7 +225,7 @@ Place an optional, gitignored `.stewardkit.local.toml` beside `.stewardkit.toml`
 ### Git Hygiene, CI Isolation, & Global Mode Behavior
 
 - **Git ignore hygiene:** Run `stewardkit init --update-gitignore` to idempotently add `.stewardkit.local.toml` to `.gitignore` (or add it to `.git/info/exclude` if you cannot edit `.gitignore`). `.stewardkit.local.toml` is also included in `DEFAULT_BLOCKED_STAGED_GLOBS`, so `stewardkit doctor` **fails** `git_hygiene` if it is staged or tracked in git and **warns** if it exists on disk without being gitignored.
-- **CI isolation (`include_local=False`, `include_user=False`):** `stewardkit sync`, `stewardkit uninstall-repo`, and `stewardkit check-tests` load shared `.stewardkit.toml` only. Even a broken or locked `.stewardkit.local.toml` cannot cause sync drift or break CI parity checks.
+- **CI isolation (`include_local=False`, `include_user=False`):** `stewardkit sync`, `stewardkit uninstall-repo`, `stewardkit check-tests`, and `stewardkit nits` load shared `.stewardkit.toml` only. Even a broken or locked `.stewardkit.local.toml` cannot cause sync drift or break CI parity or nits checks.
 - **Fail-closed validation:** Shared `.stewardkit.toml` is validated completely before `.stewardkit.local.toml` overrides are merged, so valid local overrides never mask an invalid shared config.
 - **Global Mode Layer 4:** Even in a repository without `.stewardkit.toml`, placing an untracked `.stewardkit.local.toml` (ignored via `.git/info/exclude`) applies Layer 4 overrides on top of user-level defaults.
 
@@ -530,7 +530,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   sync-nits:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    # Same-repo PRs only; fork PRs sync via workflow_dispatch
+    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

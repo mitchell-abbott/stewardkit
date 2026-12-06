@@ -6,15 +6,34 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/nits-archive-and-github-sync` | Dec 6, 2026, 3:18 PM CT | In progress — implementation, GHA workflow, skills, and docs ready for Round 1 review sweep | Checkpoint & Round 1 frozen review |
+| `feat/nits-archive-and-github-sync` | Dec 6, 2026, 3:18 PM CT | In progress — Round 1 kept findings (F1–F7, B1–B4, NB3) fixed & pinned; ready for Round 2 fresh re-review | Round 2 fresh re-review |
 
 ## Active Branch Steps & Kept Findings
 
-- Pending Round 1 frozen review on `feat/nits-archive-and-github-sync`.
+- **Round 1 Frozen Review & Fixes (Dec 6, 2026, 3:35 PM CT):** Frozen read-only review + independent triage kept 12 findings (`F1`–`F7`, `B1`–`B4`, `NB3`) and dropped 8 out-of-bar items (`NA1`–`NA4`, `NA5`/`NB4`, `NA6`, `NB1`, `NB2`, logged in `docs/nits/`). All 12 kept finding classes were fixed and pinned with regression tests; ready for Round 2 fresh re-review.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `F1` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/nits.py:646-647`: `_default_runner` omitted `encoding="utf-8", errors="replace"` in `subprocess.run` (Windows `cp1252` `UnicodeDecodeError`/mojibake); fixed and pinned. |
+| `F2` | Keep | Bar #1/2 (Bug / Alert) | Fixed (Round 1) | `.github/workflows/sync-nits.yml:31`: `pull_request: [closed]` receives a read-only `GITHUB_TOKEN` on merged fork PRs; guarded to same-repo PRs (`head.repo.full_name == github.repository`, fork PRs via `workflow_dispatch`) honoring owner's Option 1 choice and mirrored in `docs/configuration.md` and `docs/how-it-works.md`. |
+| `F3` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/nits.py:40-43,150-205`: `compute_nit_fingerprint` missed `fixed`/`completed`/`dropped`, broke on nested parens, and lacked boundary checks (`(closed-loop)`/`(fixed-width)`); replaced with balanced-paren stripper, full verb set, and boundary checks, and pinned. |
+| `F4` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/nits.py:559-606`: `archive_nits` used disjoint single-key dedup tuples; replaced with dual `existing_issues` + `existing_by_fp` dedup + `#NN` backfill and pinned. |
+| `F5` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/nits.py:39,119-131`: `classify_nit_status` rejected `Resolved:`/`Done:`/`Wontfix:`/`Closed:` punctuation delimiters and curly apostrophe `Won’t fix`; fixed and pinned. |
+| `F6` | Keep | Bar #1/2 (Bug / Alert) | Fixed (Round 1) | `src/stewardkit/nits.py:24,773,806-824`: `gh issue list --limit 1000` silently truncated `>= 1,000` issues risking duplicate creation; added fail-closed `_GH_ISSUE_LIST_LIMIT` guard and pinned. |
+| `F7` | Keep | Bar #1/3 (Bug / Safety) | Fixed (Round 1) | `src/stewardkit/nits.py:25-33,395-397,611-634,679,845-846`, `src/stewardkit/cli.py:487,532`: tightened `_is_valid_github_repo` against `-`/`.`/`..`, validated `isinstance(labels_list, list)`, moved `expanduser()` inside `try:`, broadened CLI `except` to `(ConfigError, NitsError, ValueError, OSError, RuntimeError)`, and pinned. |
+| `B1` | Keep | Bar #4 (Docs) | Fixed (Round 1) | `skills/steward-init/SKILL.md:40`: updated stale `"All 8 CLI subcommands"` to `9` and added `nits` alongside `init` for exact-directory targeting. |
+| `B2` | Keep | Bar #4 (Docs) | Fixed (Round 1) | `skills/steward-sweep/SKILL.md:63,85`, `skills/steward-intent-bar/SKILL.md:73`: qualified `sync-nits.yml` as optional for consumer repos and updated Verification lines to `<nits_dir>/[archive/]<category>.md`. |
+| `B3` | Keep | Bar #6 (Parity) | Fixed (Round 1) | `tests/test_nits.py:303-332`: added unlinked fingerprint-only and bidirectional cross-key dedup assertions matching `docs/tests.md:230`. |
+| `B4` | Keep | Bar #4 (Docs) | Fixed (Round 1) | `docs/configuration.md:228`: added `stewardkit nits` to the CI-isolation (`include_local=False`, `include_user=False`) command list. |
+| `NB3` | Keep | Bar #4 (Docs) | Fixed (Round 1) | `docs/configuration.md:41-43`: updated Operating Mode Matrix from `"Runs all 10 checks"` to `"Runs all 11 checks"` (including `nits_hygiene`). |
+| `NA1` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/nits.py:219-236`: `parse_nits_text` does not skip fenced code blocks before the main Markdown table — logged in `docs/nits/coverage.md`. |
+| `NA2` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/nits.py:920,976`: `gh issue create` output parsing checks `#(\d+)` before `/issues/(\d+)` — logged in `docs/nits/coverage.md`. |
+| `NA3` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/nits.py:869-900`: `--dry-run` does not mutate in-memory issue cache for duplicate unlinked rows in the same run — logged in `docs/nits/coverage.md`. |
+| `NA4` | Drop | Out of Bar (Coverage) | Dropped | `src/stewardkit/doctor.py:901-909`: `_check_nits_hygiene` checks `docs/nits` and active `*.md` symlinks but not `docs/nits/archive` symlink proactively (enforced fail-closed by `archive_nits`) — logged in `docs/nits/coverage.md`. |
+| `NA5/NB4` | Drop | Out of Bar (Coverage) | Dropped | `tests/test_nits.py:264`: internal test comment mentions symlinked archive dir while testing symlinked category file & escaping `--nits-dir` — logged in `docs/nits/coverage.md`. |
+| `NA6` | Drop | Out of Bar (DX) | Dropped | `src/stewardkit/nits.py:647`: `_build_issue_body` copies table-escaped `\|` verbatim into GitHub issue bodies instead of unescaping outside tables — logged in `docs/nits/dx.md`. |
+| `NB1` | Drop | Out of Bar (Wording) | Dropped | `docs/configuration.md:357`: Section 5 (`docs.nits_dir`) could cross-link Section 6.8 (`stewardkit nits archive`/`sync-github` and optional `Issue` column) — logged in `docs/nits/wording.md`. |
+| `NB2` | Drop | Out of Bar (Wording) | Dropped | `docs/how-it-works.md:146`: `assert_contained_path` caller summary list could also name `nits` alongside `load_config`–`doctor` (already documented at line 187 and `SECURITY.md:20`) — logged in `docs/nits/wording.md`. |
 
 ## Completed Branches
 

@@ -21,25 +21,24 @@ from stewardkit.config import (
 )
 
 NIT_MARKER_RE = re.compile(r"<!--\s*stewardkit-nit:\s*([0-9a-fA-F]{16})\s*-->")
-_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GH_ISSUE_LIST_LIMIT = 1000
+_GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+_GITHUB_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _GITHUB_HTTPS_RE = re.compile(
-    r"^https?://(?:[^/@]+@)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+    r"^https?://(?:[^/@]+@)?github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?$",
     re.IGNORECASE,
 )
 _GITHUB_SSH_RE = re.compile(
-    r"^(?:ssh://)?git@github\.com(?::\d+)?[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+    r"^(?:ssh://)?git@github\.com(?::\d+)?[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$",
     re.IGNORECASE,
 )
 _ISSUE_LINK_RE = re.compile(
     r"(?:^|[\s`\[(])(?:#(\d+)|https?://[^\s)\]]+/issues/(\d+)(?:[/?#][^\s)\]]*)?)"
 )
 _SEP_CELL_RE = re.compile(r"^:?-+:?$")
-_TRAILING_LIFECYCLE_PAREN_RE = re.compile(
-    r"\s*\((?:resolved|closed|done|wontfix|won't fix|verified)[^)]*\)\.?\s*$",
-    re.IGNORECASE,
-)
-_INLINE_LIFECYCLE_CLAUSE_RE = re.compile(
-    r"\s*;\s*(?:resolved|closed|done|wontfix|won't fix|verified)[^)]*(?=\)\.?\s*$)",
+_STATUS_DELIMS = frozenset(" (:;,-/\u2014\u2013")
+_LIFECYCLE_VERB_RE = re.compile(
+    r"^(?:resolved|closed|done|fixed|completed|wontfix|won't\s+fix|dropped|verified)(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
 
@@ -117,14 +116,18 @@ class SyncGithubResult:
 
 def classify_nit_status(raw_status: str) -> str:
     """Normalize a nit status cell into `'open'`, `'resolved'`, `'closed'`, or `'unknown'`."""
-    cleaned = raw_status.strip().strip("`").strip().lower()
+    cleaned = raw_status.strip().strip("`").strip().replace("\u2019", "'").lower()
     if cleaned == "open":
         return "open"
     for prefix in ("done", "resolved", "fixed", "completed"):
-        if cleaned == prefix or cleaned.startswith((f"{prefix} ", f"{prefix}(")):
+        if cleaned == prefix or (
+            cleaned.startswith(prefix) and cleaned[len(prefix)] in _STATUS_DELIMS
+        ):
             return "resolved"
     for prefix in ("wontfix", "won't fix", "closed", "dropped"):
-        if cleaned == prefix or cleaned.startswith((f"{prefix} ", f"{prefix}(")):
+        if cleaned == prefix or (
+            cleaned.startswith(prefix) and cleaned[len(prefix)] in _STATUS_DELIMS
+        ):
             return "closed"
     return "unknown"
 
@@ -144,19 +147,61 @@ def extract_issue_number(cell: str) -> int | None:
     return num if num > 0 else None
 
 
+def _find_matching_open_paren(text: str, close_idx: int) -> int | None:
+    depth = 0
+    for pos in range(close_idx, -1, -1):
+        ch = text[pos]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                return pos
+    return None
+
+
+def _strip_trailing_lifecycle_clauses(note: str) -> str:
+    """Strip balanced trailing lifecycle parentheticals and inline `; <lifecycle>...` clauses."""
+    cur = note.strip()
+    while True:
+        base = cur[:-1].rstrip() if cur.endswith(".") else cur
+        if not base.endswith(")"):
+            break
+        open_idx = _find_matching_open_paren(base, len(base) - 1)
+        if open_idx is None:
+            break
+        inner = base[open_idx + 1 : -1]
+        norm_inner = inner.strip().replace("\u2019", "'")
+        if _LIFECYCLE_VERB_RE.match(norm_inner):
+            cur = base[:open_idx].rstrip()
+            continue
+
+        depth = 0
+        split_pos: int | None = None
+        for pos, ch in enumerate(inner):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif ch == ";" and depth == 0:
+                rhs = inner[pos + 1 :].strip().replace("\u2019", "'")
+                if _LIFECYCLE_VERB_RE.match(rhs):
+                    split_pos = pos
+                    break
+        if split_pos is not None:
+            kept_inner = inner[:split_pos].rstrip()
+            cur = f"{base[:open_idx]}({kept_inner})" if kept_inner else base[:open_idx].rstrip()
+            continue
+        break
+    return cur
+
+
 def compute_nit_fingerprint(category: str, location: str, note: str) -> str:
     """Compute a stable 16-hex-char SHA-256 fingerprint across status/lifecycle transitions."""
     norm_cat = category.strip().lower()
     norm_loc = " ".join(location.strip().strip("`").strip().lower().split())
 
-    cleaned_note = note.strip()
-    while True:
-        updated = _TRAILING_LIFECYCLE_PAREN_RE.sub("", cleaned_note).strip()
-        updated = _INLINE_LIFECYCLE_CLAUSE_RE.sub("", updated).strip()
-        if updated == cleaned_note:
-            break
-        cleaned_note = updated
-    cleaned_note = cleaned_note.rstrip(".").strip()
+    cleaned_note = _strip_trailing_lifecycle_clauses(note).rstrip(".").strip()
     norm_note = " ".join(cleaned_note.lower().split())
 
     payload = f"{norm_cat}\n{norm_loc}\n{norm_note}".encode("utf-8")
@@ -347,9 +392,8 @@ def _resolve_repo_and_nits_dir(
     nits_dir: str | None = None,
 ) -> tuple[Path, str, Path]:
     """Resolve `repo_root` and validate the contained relative `<nits_dir>` path (refusing symlinks)."""
-    raw_repo = Path(repo_root).expanduser()
     try:
-        root = resolve_path_strict_cycles(raw_repo)
+        root = resolve_path_strict_cycles(Path(repo_root).expanduser())
     except (OSError, RuntimeError) as exc:
         raise ConfigError(f"unable to resolve repository directory {repo_root}: {exc}") from exc
     if not root.exists():
@@ -433,12 +477,6 @@ def count_nits(repo_root: Path, nits_dir: str) -> tuple[int, int]:
     return open_count, archivable_count
 
 
-def _archive_dedup_key(row: NitRow) -> tuple[Any, ...]:
-    if row.issue_number is not None:
-        return ("issue", row.issue_number)
-    return ("fp", row.fingerprint, row.status_bucket)
-
-
 def _category_title(category: str) -> str:
     if category.lower() == "dx":
         return "DX"
@@ -518,14 +556,31 @@ def archive_nits(
                 rows=[],
             )
 
-        existing_keys = {_archive_dedup_key(r) for r in archive_doc.rows}
+        existing_issues: set[int] = {
+            r.issue_number for r in archive_doc.rows if r.issue_number is not None
+        }
+        existing_by_fp: dict[tuple[str, str], NitRow] = {
+            (r.fingerprint, r.status_bucket): r for r in archive_doc.rows
+        }
         added_rows: list[NitRow] = []
+        backfilled_archive = False
         for row in to_archive:
-            key = _archive_dedup_key(row)
-            if key in existing_keys:
+            fp_key = (row.fingerprint, row.status_bucket)
+            if row.issue_number is not None and row.issue_number in existing_issues:
                 result.deduplicated_count += 1
                 continue
-            existing_keys.add(key)
+            existing_fp_row = existing_by_fp.get(fp_key)
+            if existing_fp_row is not None:
+                if existing_fp_row.issue_number is None and row.issue_number is not None:
+                    existing_fp_row.issue = row.issue
+                    existing_fp_row.issue_number = row.issue_number
+                    existing_issues.add(row.issue_number)
+                    backfilled_archive = True
+                result.deduplicated_count += 1
+                continue
+            if row.issue_number is not None:
+                existing_issues.add(row.issue_number)
+            existing_by_fp[fp_key] = row
             added_rows.append(row)
 
         archive_doc.rows.extend(added_rows)
@@ -540,16 +595,31 @@ def archive_nits(
         result.archived_count += len(to_archive)
         result.by_category[active.category] = len(to_archive)
         result.files_updated.append(active.rel_posix)
-        if added_rows or not arch_path.exists():
+        archive_changed = bool(added_rows) or backfilled_archive or not arch_path.exists()
+        if archive_changed:
             result.archive_files_updated.append(arch_rel)
 
         if not dry_run:
-            if added_rows or not arch_path.exists():
+            if archive_changed:
                 archive_dir.mkdir(parents=True, exist_ok=True)
                 _atomic_write_text(arch_path, render_nits_file(archive_doc, force_issue_col=force_archive_four))
             _atomic_write_text(fpath, render_nits_file(active))
 
     return result
+
+
+def _is_valid_github_repo(value: str) -> bool:
+    parts = value.split("/")
+    if len(parts) != 2:
+        return False
+    owner, repo = parts
+    if not _GITHUB_OWNER_RE.match(owner):
+        return False
+    if not _GITHUB_NAME_RE.match(repo):
+        return False
+    if repo in {".", ".."} or repo.startswith("-"):
+        return False
+    return True
 
 
 def parse_github_remote_url(url: str) -> str | None:
@@ -561,7 +631,7 @@ def parse_github_remote_url(url: str) -> str | None:
         m = regex.match(cleaned)
         if m is not None:
             candidate = m.group(1)
-            if _GITHUB_REPO_RE.match(candidate):
+            if _is_valid_github_repo(candidate):
                 return candidate
     return None
 
@@ -573,6 +643,8 @@ def _default_runner(cmd: Sequence[str], cwd: Path) -> subprocess.CompletedProces
             cwd=str(cwd),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
     except FileNotFoundError as exc:
@@ -604,7 +676,7 @@ def resolve_github_repo(
     """Resolve and validate `owner/repo` from explicit argument or `git remote get-url origin`."""
     if github_repo is not None:
         candidate = github_repo.strip()
-        if not _GITHUB_REPO_RE.match(candidate):
+        if not _is_valid_github_repo(candidate):
             raise ConfigError(
                 f"invalid GitHub repository {github_repo!r} (expected OWNER/REPO)"
             )
@@ -698,7 +770,7 @@ def sync_nits_github(
             "--state",
             "all",
             "--limit",
-            "1000",
+            str(_GH_ISSUE_LIST_LIMIT),
             "--json",
             "number,state,stateReason,title,body",
         ],
@@ -731,6 +803,25 @@ def sync_nits_github(
                 if (cur_open and not prev_open) or (cur_open == prev_open and num < prev["number"]):
                     issues_by_fp[fp] = item
 
+    # Fail closed if the issue list hit `_GH_ISSUE_LIST_LIMIT` and any unmatched nit would be created
+    if len(issues_list) >= _GH_ISSUE_LIST_LIMIT:
+        has_unmatched_to_create = any(
+            row.issue_number is None
+            and row.fingerprint not in issues_by_fp
+            and (
+                row.status_bucket == "open"
+                or (backfill_closed and row.status_bucket in {"resolved", "closed"})
+            )
+            for nf in parsed_files
+            for row in nf.rows
+        )
+        if has_unmatched_to_create:
+            raise NitsError(
+                f"`gh issue list` returned {len(issues_list)} issues (limit {_GH_ISSUE_LIST_LIMIT}), "
+                "so unmatched nits cannot be safely deduplicated without risking duplicate GitHub issues; "
+                "link existing issue numbers explicitly or reduce nit-labeled issues below the limit"
+            )
+
     # 2. Bulk-fetch labels and ensure `nit` + needed `nit:<category>` labels exist
     labels_raw = _run_checked(
         run,
@@ -751,6 +842,8 @@ def sync_nits_github(
         labels_list = json.loads(labels_raw or "[]")
     except json.JSONDecodeError as exc:
         raise NitsError(f"failed to parse `gh label list` JSON: {exc.msg}") from exc
+    if not isinstance(labels_list, list):
+        raise NitsError("unexpected non-list JSON returned by `gh label list`")
     existing_labels = {
         str(item["name"]).lower()
         for item in labels_list
