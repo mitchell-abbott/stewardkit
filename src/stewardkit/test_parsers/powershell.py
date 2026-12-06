@@ -28,6 +28,10 @@ def _decode_ps_double(raw: str) -> str:
             out.append(_PS_ESCAPES.get(raw[i + 1], raw[i + 1]))
             i += 2
             continue
+        if raw[i] == '"' and i + 1 < n and raw[i + 1] == '"':
+            out.append('"')
+            i += 2
+            continue
         out.append(raw[i])
         i += 1
     return "".join(out)
@@ -131,6 +135,9 @@ def _scan_ps_double_quote(source: str, start: int) -> tuple[int, str, str, int]:
             j += 2
             continue
         if c == '"':
+            if j + 1 < n and source[j + 1] == '"':
+                j += 2
+                continue
             raw = source[start + 1 : j]
             if is_dynamic:
                 return j + 1, "TEMPLATE_DYNAMIC", raw, newlines
@@ -336,10 +343,11 @@ def _is_ps_member_or_decl(tokens: Sequence[Token], idx: int) -> bool:
 
 
 def _consume_ps_value_expr(tokens: Sequence[Token], pos: int, stmt_line: int) -> tuple[list[Token], int]:
-    """Consume one PowerShell argument expression (including `@(...)`, `@{...}`, or `(...)`)."""
+    """Consume one PowerShell argument expression (including `@(...)`, `@{...}`, `(...)`, and `.Member`/`[...]` suffixes)."""
     total = len(tokens)
     if pos >= total:
         return [], pos
+    start = pos
     tk = tokens[pos]
     # `@(...)` or `@{...}`
     if tk.kind == "PUNCT" and tk.value == "@" and pos + 1 < total and tokens[pos + 1].kind == "PUNCT":
@@ -348,19 +356,62 @@ def _consume_ps_value_expr(tokens: Sequence[Token], pos: int, stmt_line: int) ->
             close_ch = ")" if nxt == "(" else "}"
             after = skip_balanced(tokens, pos + 1, nxt, close_ch)
             end = after if after is not None else pos + 2
-            return list(tokens[pos:end]), end
-    if tk.kind == "PUNCT" and tk.value == "(":
+        else:
+            end = pos + 1
+    elif tk.kind == "PUNCT" and tk.value == "(":
         after = skip_balanced(tokens, pos, "(", ")")
         end = after if after is not None else pos + 1
-        return list(tokens[pos:end]), end
-    if tk.kind == "PUNCT" and tk.value == "[":
+    elif tk.kind == "PUNCT" and tk.value == "[":
         after = skip_balanced(tokens, pos, "[", "]")
         end = after if after is not None else pos + 1
-        return list(tokens[pos:end]), end
-    # Single scalar token (or `$var.prop` / expression on same line? single token suffices for names)
-    if tk.line > stmt_line and tk.kind not in {"STRING", "RAW_STRING", "TEMPLATE_DYNAMIC", "VAR"}:
-        return [], pos
-    return [tk], pos + 1
+    else:
+        if tk.line > stmt_line and tk.kind not in {"STRING", "RAW_STRING", "TEMPLATE_DYNAMIC", "VAR"}:
+            return [], pos
+        end = pos + 1
+
+    # Consume trailing `.Member`, `::Member`, `[...]`, and attached `(...)` call suffixes on the same line
+    expr_line = tokens[end - 1].line
+    while end < total and tokens[end].line == expr_line:
+        cur = tokens[end]
+        if (
+            cur.kind == "PUNCT"
+            and cur.value == "."
+            and end + 1 < total
+            and tokens[end + 1].kind == "IDENT"
+        ):
+            end += 2
+            expr_line = tokens[end - 1].line
+            if end < total and tokens[end].line == expr_line and tokens[end].kind == "PUNCT" and tokens[end].value == "(":
+                after_call = skip_balanced(tokens, end, "(", ")")
+                if after_call is not None:
+                    end = after_call
+                    expr_line = tokens[end - 1].line
+            continue
+        if (
+            cur.kind == "PUNCT"
+            and cur.value == ":"
+            and end + 2 < total
+            and tokens[end + 1].kind == "PUNCT"
+            and tokens[end + 1].value == ":"
+            and tokens[end + 2].kind == "IDENT"
+        ):
+            end += 3
+            expr_line = tokens[end - 1].line
+            if end < total and tokens[end].line == expr_line and tokens[end].kind == "PUNCT" and tokens[end].value == "(":
+                after_call = skip_balanced(tokens, end, "(", ")")
+                if after_call is not None:
+                    end = after_call
+                    expr_line = tokens[end - 1].line
+            continue
+        if cur.kind == "PUNCT" and cur.value == "[":
+            after_idx = skip_balanced(tokens, end, "[", "]")
+            if after_idx is not None:
+                end = after_idx
+                expr_line = tokens[end - 1].line
+                continue
+        break
+
+    return list(tokens[start:end]), end
 
 
 def _parse_pester_header(
@@ -396,22 +447,92 @@ def _parse_pester_header(
         if tk.kind == "PUNCT" and tk.value in {";", "}"}:
             break
         if tk.line > last_line:
-            # Allow `{` on the very next line (Allman-style Pester blocks)
             break
 
         if tk.kind == "PARAM":
             pname = tk.value.lower()
             pos += 1
+            has_colon = (
+                pos < total
+                and tokens[pos].kind == "PUNCT"
+                and tokens[pos].value == ":"
+            )
+            if has_colon:
+                pos += 1
+
             if pname in _PS_SWITCH_PARAMS:
                 has_pending_or_skip = True
+                if has_colon:
+                    _val, pos = _consume_ps_value_expr(tokens, pos, last_line)
+                    if pos > 0:
+                        last_line = tokens[pos - 1].line
                 continue
+
+            if pname in {"test", "fixture"}:
+                if pos < total and tokens[pos].kind == "PUNCT" and tokens[pos].value == "{":
+                    open_brace_idx = pos
+                    # Look ahead past `{ ... }` in case `-Name` / `-Skip` / `-Pending` trails the block
+                    after_block = skip_balanced(tokens, pos, "{", "}")
+                    if after_block is not None and not explicit_name_tokens and not name_tokens:
+                        scan = after_block
+                        trail_line = tokens[after_block - 1].line
+                        while scan < total:
+                            stk = tokens[scan]
+                            if stk.kind == "PUNCT" and stk.value == "`":
+                                scan += 1
+                                if scan < total:
+                                    trail_line = tokens[scan].line
+                                continue
+                            if stk.line > trail_line or (stk.kind == "PUNCT" and stk.value in {";", "}"}):
+                                break
+                            if stk.kind == "PARAM":
+                                tp = stk.value.lower()
+                                scan += 1
+                                tcolon = (
+                                    scan < total
+                                    and tokens[scan].kind == "PUNCT"
+                                    and tokens[scan].value == ":"
+                                )
+                                if tcolon:
+                                    scan += 1
+                                if tp in _PS_SWITCH_PARAMS:
+                                    has_pending_or_skip = True
+                                    if tcolon:
+                                        _v, scan = _consume_ps_value_expr(tokens, scan, trail_line)
+                                        if scan > 0:
+                                            trail_line = tokens[scan - 1].line
+                                    continue
+                                if tp == "name":
+                                    val_toks, scan = _consume_ps_value_expr(tokens, scan, trail_line)
+                                    if val_toks:
+                                        explicit_name_tokens = val_toks
+                                        trail_line = tokens[scan - 1].line
+                                    continue
+                                _v, scan = _consume_ps_value_expr(tokens, scan, trail_line)
+                                if scan > 0:
+                                    trail_line = tokens[scan - 1].line
+                                continue
+                            val_toks, scan = _consume_ps_value_expr(tokens, scan, trail_line)
+                            if not val_toks:
+                                scan += 1
+                                continue
+                            trail_line = tokens[scan - 1].line
+                            if not name_tokens:
+                                name_tokens = val_toks
+                    break
+                _val, pos = _consume_ps_value_expr(tokens, pos, last_line)
+                if pos > 0:
+                    last_line = tokens[pos - 1].line
+                continue
+
             if pname == "name":
                 val_toks, pos = _consume_ps_value_expr(tokens, pos, last_line)
                 if val_toks:
                     explicit_name_tokens = val_toks
                     last_line = tokens[pos - 1].line
                 continue
-            # Value-taking parameter (`-Tag`, `-ForEach`, `-TestCases`, `-Because`, `-Fixture`, etc.)
+
+            # Value-taking parameter (`-Tag`, `-ForEach`, `-TestCases`, `-Because`, etc.)
             _val, pos = _consume_ps_value_expr(tokens, pos, last_line)
             if pos > 0:
                 last_line = tokens[pos - 1].line
@@ -432,7 +553,8 @@ def _parse_pester_header(
         if not name_tokens:
             name_tokens = val_toks
 
-    return (explicit_name_tokens or name_tokens), open_brace_idx, has_pending_or_skip, pos
+    resume_idx = open_brace_idx if open_brace_idx is not None else pos
+    return (explicit_name_tokens or name_tokens), open_brace_idx, has_pending_or_skip, resume_idx
 
 
 def discover_powershell_tests(path: Path) -> DiscoveredFileTests:
@@ -465,6 +587,7 @@ def discover_powershell_tests(path: Path) -> DiscoveredFileTests:
             tk.kind == "IDENT"
             and _is_ps_stmt_start(tokens, i)
             and not _is_ps_member_or_decl(tokens, i)
+            and not (i + 1 < total and tokens[i + 1].kind == "PUNCT" and tokens[i + 1].value == "=")
         ):
             lower = tk.value.lower()
             if lower in _PS_PESTER_SUITES:

@@ -17,7 +17,36 @@ _PERL_POD_OPENERS = frozenset(
     {"pod", "head1", "head2", "head3", "head4", "over", "item", "back", "begin", "for", "encoding"}
 )
 _PERL_PAIRED_DELIMS = {"(": ")", "[": "]", "{": "}", "<": ">"}
-_PERL_QUOTE_OPS = frozenset({"q", "qq", "qw", "qr"})
+_PERL_TWO_PART_OPS = frozenset({"s", "tr", "y"})
+_PERL_INVALID_QUOTE_DELIMS = frozenset({")", "]", "}", ";", ",", ":", ".", "+", "-", "*", "="})
+_PERL_VALUE_END_KINDS = frozenset(
+    {"VAR", "NUMBER", "STRING", "RAW_STRING", "TEMPLATE_DYNAMIC", "REGEX"}
+)
+_PERL_PUNCT_VARS = frozenset(
+    {'"', "'", "`", "$", "/", "\\", "@", "!", "?", "_", "&", "+", "*", "|", "~"}
+)
+_PERL_REGEX_PRECEDING_KEYWORDS = frozenset(
+    {
+        "if",
+        "unless",
+        "while",
+        "until",
+        "when",
+        "and",
+        "or",
+        "not",
+        "return",
+        "split",
+        "grep",
+        "map",
+        "like",
+        "unlike",
+        "cmp_ok",
+        "ok",
+        "is",
+        "isnt",
+    }
+)
 _PERL_LIFECYCLE_ATTRS = frozenset({"startup", "setup", "teardown", "shutdown"})
 
 
@@ -96,33 +125,16 @@ def _scan_perl_double_quote(source: str, start: int) -> tuple[int, str, str, int
     return n, "STRING", decode_c_string(raw), newlines
 
 
-def _try_perl_quote_op(
+def _scan_perl_delimited_part(
     source: str,
     start: int,
-    tokens: Sequence[Token],
-) -> tuple[int, str, str, int] | None:
-    """Match Perl `q(...)`, `qq(...)`, `qw(...)`, `qr(...)` quote-like operators."""
-    if tokens and tokens[-1].kind == "PUNCT" and tokens[-1].value in {">", ":", "$", "@", "%", "&"}:
-        return None
-    if tokens and tokens[-1].kind == "IDENT" and tokens[-1].value == "sub":
-        return None
-
+    open_delim: str,
+) -> tuple[int, str, int]:
+    """Scan one delimited section starting at `source[start] == open_delim`; return `(end_pos, body, newlines)`."""
     n = len(source)
-    op = ""
-    for cand in ("qq", "qw", "qr", "q"):
-        if source.startswith(cand, start):
-            after = start + len(cand)
-            if after < n and not (source[after].isalnum() or source[after] == "_" or source[after].isspace()):
-                op = cand
-                break
-    if not op:
-        return None
-
-    p = start + len(op)
-    open_delim = source[p]
     is_paired = open_delim in _PERL_PAIRED_DELIMS
     close_delim = _PERL_PAIRED_DELIMS.get(open_delim, open_delim)
-    body_start = p + 1
+    body_start = start + 1
     j = body_start
     depth = 1
     newlines = 0
@@ -141,38 +153,124 @@ def _try_perl_quote_op(
         if c == close_delim:
             depth -= 1
             if depth == 0:
-                raw = source[body_start:j]
-                j += 1
-                if op == "qr":
-                    while j < n and source[j].isalpha():
-                        j += 1
-                if op == "q":
-                    return j, "STRING", raw, newlines
-                if op == "qq":
-                    if _has_perl_interpolation(raw):
-                        return j, "TEMPLATE_DYNAMIC", raw, newlines
-                    return j, "STRING", decode_c_string(raw), newlines
-                return j, "RAW_STRING", raw, newlines
+                return j + 1, source[body_start:j], newlines
             j += 1
             continue
         if c == "\n":
             newlines += 1
         j += 1
 
-    return n, "RAW_STRING", source[body_start:n], newlines
+    return n, source[body_start:n], newlines
 
 
-def _try_perl_heredoc_opener(source: str, start: int) -> tuple[int, str, bool, bool] | None:
+def _try_perl_quote_op(
+    source: str,
+    start: int,
+    tokens: Sequence[Token],
+) -> tuple[int, str, str, int] | None:
+    """Match Perl `q`, `qq`, `qw`, `qr`, `qx`, `m`, `s`, `tr`, `y` quote-like operators."""
+    if tokens:
+        prev = tokens[-1]
+        if prev.kind == "PUNCT" and prev.value in {":", "$", "@", "%", "&"}:
+            return None
+        if (
+            prev.kind == "PUNCT"
+            and prev.value == ">"
+            and len(tokens) >= 2
+            and tokens[-2].kind == "PUNCT"
+            and tokens[-2].value == "-"
+        ):
+            return None
+        if prev.kind == "IDENT" and prev.value == "sub":
+            return None
+
+    n = len(source)
+    op = ""
+    for cand in ("qq", "qw", "qr", "qx", "tr", "q", "m", "s", "y"):
+        if source.startswith(cand, start):
+            after = start + len(cand)
+            if (
+                after < n
+                and not (source[after].isalnum() or source[after] == "_" or source[after].isspace())
+                and source[after] not in _PERL_INVALID_QUOTE_DELIMS
+                and not source.startswith("=>", after)
+            ):
+                op = cand
+                break
+    if not op:
+        return None
+
+    p = start + len(op)
+    open_delim = source[p]
+    end1, raw1, nl1 = _scan_perl_delimited_part(source, p, open_delim)
+    newlines = nl1
+    j = end1
+
+    if op in _PERL_TWO_PART_OPS:
+        if open_delim in _PERL_PAIRED_DELIMS:
+            # Two-part paired delimiter: `s{foo}{bar}g`, `tr[a-z][A-Z]`
+            while j < n and source[j].isspace():
+                if source[j] == "\n":
+                    newlines += 1
+                j += 1
+            if j < n and not (source[j].isalnum() or source[j] == "_"):
+                end2, _raw2, nl2 = _scan_perl_delimited_part(source, j, source[j])
+                j = end2
+                newlines += nl2
+        else:
+            # Same-char two-part delimiter: `s/foo/bar/g`, `tr|a|b|`
+            if j > p + 1 and source[j - 1] == open_delim:
+                end2, _raw2, nl2 = _scan_perl_delimited_part(source, j - 1, open_delim)
+                j = end2
+                newlines += nl2
+
+    if op in {"qr", "m", "s", "tr", "y"}:
+        while j < n and source[j].isalpha():
+            j += 1
+        return j, "REGEX", raw1, newlines
+
+    if op == "q":
+        return j, "STRING", raw1, newlines
+    if op == "qq":
+        if _has_perl_interpolation(raw1):
+            return j, "TEMPLATE_DYNAMIC", raw1, newlines
+        return j, "STRING", decode_c_string(raw1), newlines
+    return j, "RAW_STRING", raw1, newlines
+
+
+def _perl_can_start_regex(tokens: Sequence[Token]) -> bool:
+    if not tokens:
+        return True
+    prev = tokens[-1]
+    if prev.kind == "IDENT":
+        return prev.value in _PERL_REGEX_PRECEDING_KEYWORDS
+    if prev.kind == "PUNCT":
+        return prev.value in {"~", "(", ",", ";", "{", "=", "?", ":", "&", "|", "!", "["}
+    return False
+
+
+def _try_perl_heredoc_opener(
+    source: str,
+    start: int,
+    tokens: Sequence[Token],
+) -> tuple[int, str, bool, bool] | None:
     """Match Perl `<<'EOF'`, `<<"EOF"`, `<<EOF`, `<<~'EOF'`, `<<~"EOF"`, `<<~EOF`."""
     n = len(source)
     if not source.startswith("<<", start):
         return None
+    if start > 0 and (source[start - 1].isalnum() or source[start - 1] in {"_", ")", "]", "}"}):
+        return None
+    if tokens:
+        prev = tokens[-1]
+        if prev.kind in _PERL_VALUE_END_KINDS or (
+            prev.kind == "PUNCT" and prev.value in {")", "]", "}"}
+        ):
+            return None
     p = start + 2
     allow_indent = False
     if p < n and source[p] == "~":
         allow_indent = True
         p += 1
-    # Optional space before quoted delimiter (`<< 'EOF'`)
     had_space = False
     while p < n and source[p] in {" ", "\t"}:
         had_space = True
@@ -182,11 +280,7 @@ def _try_perl_heredoc_opener(source: str, start: int) -> tuple[int, str, bool, b
         quote = source[p]
         p += 1
     elif had_space:
-        # Unquoted heredoc cannot have space between `<<` and label
         return None
-    if not allow_indent and not quote:
-        if start > 0 and (source[start - 1].isalnum() or source[start - 1] in {"_", ")", "]", "}"}):
-            return None
     label_start = p
     if p >= n or not (source[p].isalpha() or source[p] == "_"):
         return None
@@ -300,7 +394,7 @@ def _tokenize_perl(source: str) -> list[Token]:
 
         # Heredoc opener
         if ch == "<" and source.startswith("<<", i):
-            hdoc = _try_perl_heredoc_opener(source, i)
+            hdoc = _try_perl_heredoc_opener(source, i, tokens)
             if hdoc is not None:
                 end_pos, label, allow_indent, is_interp = hdoc
                 tok_idx = len(tokens)
@@ -323,14 +417,80 @@ def _tokenize_perl(source: str) -> list[Token]:
             i = end_pos
             continue
 
-        # Quote-like operators `q(...)`, `qq(...)`, `qw(...)`, `qr(...)`
-        if ch == "q":
+        # Backtick command literal `` `...` ``
+        if ch == "`":
+            j = i + 1
+            newlines = 0
+            while j < n:
+                if source[j] == "\\":
+                    if j + 1 < n and source[j + 1] == "\n":
+                        newlines += 1
+                    j += 2
+                    continue
+                if source[j] == "`":
+                    tokens.append(Token("RAW_STRING", source[i + 1 : j], line))
+                    line += newlines
+                    i = j + 1
+                    break
+                if source[j] == "\n":
+                    newlines += 1
+                j += 1
+            else:
+                tokens.append(Token("RAW_STRING", source[i + 1 :], line))
+                line += newlines
+                i = n
+            continue
+
+        # Single-line regex literal `/.../`
+        if ch == "/" and _perl_can_start_regex(tokens):
+            j = i + 1
+            in_class = False
+            closed = False
+            while j < n:
+                c = source[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    j += 1
+                    while j < n and source[j].isalpha():
+                        j += 1
+                    closed = True
+                    break
+                elif c == "\n":
+                    break
+                j += 1
+            if closed:
+                tokens.append(Token("REGEX", source[i:j], line))
+                i = j
+                continue
+
+        # Quote-like operators `q`, `qq`, `qw`, `qr`, `qx`, `m`, `s`, `tr`, `y`
+        if ch in {"q", "m", "s", "t", "y"}:
             qop = _try_perl_quote_op(source, i, tokens)
             if qop is not None:
                 end_pos, kind, val, added = qop
                 tokens.append(Token(kind, val, line))
                 line += added
                 i = end_pos
+                continue
+
+        # `$#` array last-index variable (`$#items`, `$#_`) and built-in punctuation vars (`$"`, `$'`, `$/`, etc.)
+        if ch == "$" and i + 1 < n:
+            if source[i + 1] == "#":
+                j = i + 2
+                while j < n and (source[j].isalnum() or source[j] == "_"):
+                    j += 1
+                tokens.append(Token("VAR", source[i:j], line))
+                i = j
+                continue
+            if source[i + 1] in _PERL_PUNCT_VARS:
+                tokens.append(Token("VAR", source[i : i + 2], line))
+                i += 2
                 continue
 
         # Sigiled variables `$var`, `@arr`, `%hash`
@@ -387,16 +547,27 @@ def _is_perl_member_or_sub_decl(tokens: Sequence[Token], idx: int) -> bool:
 
 
 def _find_subtest_body_brace(tokens: Sequence[Token], start_idx: int, limit: int) -> int | None:
-    """Locate opening `{` of `sub { ... }` callback inside a `subtest` call."""
+    """Locate opening `{` of `sub { ... }` callback inside a `subtest` call, stopping on `;`/`}` at depth 0."""
     pos = start_idx
+    depth = 0
     while pos < limit:
-        if tokens[pos].kind == "IDENT" and tokens[pos].value == "sub":
+        tk = tokens[pos]
+        if tk.kind == "PUNCT":
+            if tk.value in {"(", "[", "{"}:
+                depth += 1
+            elif tk.value in {")", "]", "}"}:
+                if depth == 0 and tk.value == "}":
+                    return None
+                depth = max(0, depth - 1)
+            elif tk.value == ";" and depth == 0:
+                return None
+        elif depth == 0 and tk.kind == "IDENT" and tk.value == "sub":
             scan = pos + 1
             while scan < limit:
                 stk = tokens[scan]
                 if stk.kind == "PUNCT" and stk.value == "{":
                     return scan
-                if stk.kind == "PUNCT" and stk.value == ";":
+                if stk.kind == "PUNCT" and stk.value in {";", "}"}:
                     return None
                 if stk.kind == "PUNCT" and stk.value == "(":
                     after = skip_balanced(tokens, scan, "(", ")")
@@ -415,8 +586,10 @@ def discover_perl_tests(path: Path) -> DiscoveredFileTests:
     tokens = _tokenize_perl(source)
     total = len(tokens)
 
-    brace_stack: list[str | None] = []
+    # Each brace entry stores `(subtest_title | None, saved_outer_package)`
+    brace_stack: list[tuple[str | None, str]] = []
     subtest_open_braces: dict[int, str] = {}
+    package_open_braces: dict[int, str] = {}
     current_package = ""
     raw_literals: list[tuple[tuple[str, ...], str]] = []
     dynamic_count = 0
@@ -426,17 +599,20 @@ def discover_perl_tests(path: Path) -> DiscoveredFileTests:
         tk = tokens[i]
 
         if tk.kind == "PUNCT" and tk.value == "{":
-            brace_stack.append(subtest_open_braces.pop(i, None))
+            brace_stack.append((subtest_open_braces.pop(i, None), current_package))
+            if i in package_open_braces:
+                current_package = package_open_braces.pop(i)
             i += 1
             continue
 
         if tk.kind == "PUNCT" and tk.value == "}":
             if brace_stack:
-                brace_stack.pop()
+                _title, saved_pkg = brace_stack.pop()
+                current_package = saved_pkg
             i += 1
             continue
 
-        # `package Foo::Bar;`
+        # `package Foo::Bar;` or Perl 5.14+ `package Foo::Bar [ver] { ... }`
         if (
             tk.kind == "IDENT"
             and tk.value == "package"
@@ -457,7 +633,17 @@ def discover_perl_tests(path: Path) -> DiscoveredFileTests:
                 parts.append(tokens[pos + 2].value)
                 pos += 3
             pkg = ".".join(parts)
-            current_package = "" if pkg == "main" else pkg
+            normalized_pkg = "" if pkg == "main" else pkg
+            # Optional version token before `{` or `;`
+            scan = pos
+            if scan < total and tokens[scan].kind in {"NUMBER", "IDENT"} and not (
+                tokens[scan].kind == "IDENT" and tokens[scan].value in {"sub", "subtest", "package"}
+            ):
+                scan += 1
+            if scan < total and tokens[scan].kind == "PUNCT" and tokens[scan].value == "{":
+                package_open_braces[scan] = normalized_pkg
+            else:
+                current_package = normalized_pkg
             i = pos
             continue
 
@@ -514,7 +700,7 @@ def discover_perl_tests(path: Path) -> DiscoveredFileTests:
             and not _is_perl_member_or_sub_decl(tokens, i)
             and i + 1 < total
         ):
-            scope = tuple(s for s in brace_stack if s is not None)
+            scope = tuple(s for s, _pkg in brace_stack if s is not None)
             is_paren = tokens[i + 1].kind == "PUNCT" and tokens[i + 1].value == "("
             if is_paren:
                 after_call = skip_balanced(tokens, i + 1, "(", ")")

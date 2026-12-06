@@ -35,16 +35,29 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
         "SQL\n"
         "pct = %q(it 'inside percent literal ignored' do end)\n"
         "re = %r/https?:\\/\\/\"quoted/\n"
+        'fmt = "%s" % [1]\n'
+        "sym_lit = %s(end)\n"
         "opts = { end: 1, do: 2, test: 3 }\n"
         "syms = [:end, :do, :test]\n\n"
         "RSpec.describe 'Order' do\n"
+        "  feature 'dark_mode'\n"
         "  context 'when paid' do\n"
         '    it "ships order" do\n'
         '      msg = "brace #{hash.fetch("}")}"\n'
         "      return if msg.nil?\n"
+        "      for x in [1, 2] do\n"
+        "        @buf << x\n"
+        "      end\n"
+        "      val = msg ? 1 : begin\n"
+        "        2\n"
+        "      end\n"
+        "      example.run\n"
+        "      scenario = :ok\n"
+        "      test.each do |t| t end\n"
         "      window.end\n"
         "      obj.it('member call ignored')\n"
         "    end\n"
+        '    it "with hash", meta: { a: 1 } do; end\n'
         '    it "shared case" do; end\n'
         '    specify "prints receipt" { expect(true).to be(true) }\n'
         '    xit "pending feature"\n'
@@ -67,6 +80,7 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
     rspec_found = discover_ruby_tests(rspec_file)
     assert rspec_found.literal_tests == [
         "ships order",
+        "with hash",
         "Order > when paid > shared case",
         "prints receipt",
         "pending feature",
@@ -80,12 +94,31 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
     minitest_file = tmp_path / "billing_test.rb"
     minitest_file.write_text(
         "class BillingTest < Minitest::Test\n"
+        "  class << self\n"
+        "    def class_helper; end\n"
+        "  end\n"
         "  def helper_val = 42\n"
+        "  def name=(val)\n"
+        "    @name = val\n"
+        "  end\n"
+        "  def ==(other)\n"
+        "    true\n"
+        "  end\n"
+        "  def <=>(other)\n"
+        "    0\n"
+        "  end\n"
+        "  def []=(k, v)\n"
+        "    @map[k] = v\n"
+        "  end\n"
         "  def self.test_singleton_ignored; end\n"
         "  def test_charges_card\n"
         "    assert true\n"
         "  end\n\n"
         '  test "applies coupon" do\n'
+        "    assert true\n"
+        "  end\n\n"
+        '  test "multiline args",\n'
+        "    skip: false do\n"
         "    assert true\n"
         "  end\n"
         "end\n",
@@ -96,6 +129,7 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
     assert minitest_found.literal_tests == [
         "BillingTest.test_charges_card",
         "applies coupon",
+        "multiline args",
     ]
 
 
@@ -165,7 +199,16 @@ def test_perl_discovery_handles_subtest_test_class_pod_heredocs_and_flat_scripts
         "  subtest 'inside heredoc ignored' => sub { ok(1); };\n"
         "  EOF\n"
         "my $qstr = q(subtest 'inside q ignored' => sub {});\n"
-        "my $re = qr/subtest 'inside qr ignored'/i;\n\n"
+        "my $re = qr/subtest 'inside qr ignored'/i;\n"
+        "my $m1 = $x =~ /subtest 'regex ignored' \"quote/;\n"
+        "my $s1 = s/foo\\/bar/subtest 's ignored'/g;\n"
+        "my $s2 = s{a}{subtest 'paired s ignored'}g;\n"
+        "tr/a-z/A-Z/;\n"
+        "my $cmd = qx(subtest 'qx ignored');\n"
+        "my $bt = `subtest 'bt ignored'`;\n"
+        "my $v = $params{q}; my %h = (q=>1); foo(q); my $cmp = $a > q(b);\n"
+        "my $shift = $mask << 2; my $last = $#items; my $sep = $\"; my $post = $'; my $rs = $/;\n\n"
+        "subtest 'coderef first' => \\&run_helper;\n"
         "subtest 'routing' => sub {\n"
         "    subtest 'matches root', sub { ok(1); };\n"
         "    subtest('shared case', sub { ok(1); });\n"
@@ -180,18 +223,25 @@ def test_perl_discovery_handles_subtest_test_class_pod_heredocs_and_flat_scripts
         "sub clean : Test(teardown) {}\n"
         "sub done : Test(shutdown) {}\n"
         "sub dispatches_get : Test(2) {}\n"
+        "package Inner::Scoped {\n"
+        "    sub inner_case : Test {}\n"
+        "}\n"
+        "{ package Block::Scoped; sub block_case : Test {} }\n"
         "sub handles_errors : Tests {}\n"
         "sub helper_sub {}\n",
         encoding="utf-8",
     )
     found = discover_perl_tests(perl_file)
     assert found.literal_tests == [
+        "coderef first",
         "routing",
         "matches root",
         "routing > shared case",
         "auth",
         "auth > shared case",
         "My.RouterTest.dispatches_get",
+        "Inner.Scoped.inner_case",
+        "Block.Scoped.block_case",
         "My.RouterTest.handles_errors",
     ]
     assert found.dynamic_count == 1
@@ -227,16 +277,28 @@ def test_bats_discovery_handles_quoted_tags_heredocs_comments_and_dynamic_titles
         '\t@test "inside indented heredoc ignored" {}\n'
         "\tINDENT\n"
         '  local x=${FOO:-"}"}\n'
+        "  local cnt=${#arr[@]}\n"
+        "  local trimmed=${var#prefix}\n"
+        "  local esc=$'it\\'s {not a brace}'\n"
+        "  local sub=$(echo $'a\\'b' # comment with ) paren\n  )\n"
         "  local n=$(( a << b ))\n"
+        "  (( mask = 1 << shift ))\n"
         '  grep foo <<< "here string"\n'
+        "  cat <<< 'single'\n"
+        "  cat <<< word\n"
+        "  foo<<<bar\n"
+        "  echo foo#bar\n"
         "}\n\n"
         '@test "prints version" {\n'
-        "  run ./bin/tool --version\n"
+        '  run ./bin/tool --msg="hello world" --data=\'{"ok": true}\'\n'
         "}\n\n"
         "@test 'handles single quotes' {\n"
         "  true\n"
         "}\n\n"
         '@test --tags=slow,integration --tags=ci "runs tagged suite" {\n'
+        "  true\n"
+        "}\n\n"
+        '@test --tags="slow,fast" "runs quoted tags" {\n'
         "  true\n"
         "}\n\n"
         '@test "runs for $TARGET" {\n'
@@ -252,6 +314,7 @@ def test_bats_discovery_handles_quoted_tags_heredocs_comments_and_dynamic_titles
         "prints version",
         "handles single quotes",
         "runs tagged suite",
+        "runs quoted tags",
     ]
     assert found.dynamic_count == 2
 
@@ -272,10 +335,17 @@ def test_powershell_discovery_handles_pester_describe_context_it_here_strings_an
         'It "inside double here-string ignored" {}\n'
         '"@\n\n'
         "Describe -Tag 'Unit', 'Fast' 'Storage' {\n"
+        "    $cfg = @{ It = { return 1 } }\n"
         "    Context 'when online' {\n"
         "        It 'reads bucket''s key' {\n"
         '            $msg = "val $($map["}"]) and `$literal"\n'
         "            $msg | Should -Not -BeNullOrEmpty\n"
+        "        }\n"
+        '        It "handles ""doubled"" quotes" {\n'
+        "            $true | Should -BeTrue\n"
+        "        }\n"
+        "        It 'bound skip' -Skip:(-not $IsLinux) -ForEach $data.Items {\n"
+        "            $true | Should -BeTrue\n"
         "        }\n"
         "        It -Name 'shared case' -Skip {\n"
         "            $true | Should -BeTrue\n"
@@ -293,15 +363,21 @@ def test_powershell_discovery_handles_pester_describe_context_it_here_strings_an
         "            $true | Should -BeTrue\n"
         "        }\n"
         "    }\n"
-        "}\n",
+        "}\n\n"
+        "Describe -Fixture {\n"
+        "    It -Test { $true | Should -BeTrue } -Name 'trailing named test'\n"
+        "} -Name 'NamedFixture'\n",
         encoding="utf-8",
     )
     found = discover_powershell_tests(ps_file)
     assert found.literal_tests == [
         "reads bucket's key",
+        'handles "doubled" quotes',
+        "bound skip",
         "Storage > when online > shared case",
         "deferred work",
         "Storage > when offline > shared case",
+        "trailing named test",
     ]
     assert found.dynamic_count == 2
 
@@ -316,7 +392,8 @@ def test_r_discovery_handles_testthat_describe_it_raw_strings_and_keyword_args(
         'raw2 <- R"-[test_that("inside raw bracket ignored", {})]-"\n'
         "test_that <- function(a, b) list(a, b)\n"
         "obj$test_that('member call ignored', {})\n"
-        "otherpkg::it('other namespace ignored', {})\n\n"
+        "otherpkg::it('other namespace ignored', {})\n"
+        "my.testthat::test_that('foreign prefix ignored', {})\n\n"
         'test_that("computes mean", {\n'
         "  expect_equal(mean(c(1, 3)), 2)\n"
         "})\n\n"
@@ -328,6 +405,9 @@ def test_r_discovery_handles_testthat_describe_it_raw_strings_and_keyword_args(
         "})\n\n"
         'describe(description = "vector()", {\n'
         '  testthat::it(description = "shared case", code = {})\n'
+        "})\n\n"
+        'describe(desc = "partial()", {\n'
+        '  it(d = "uses partial kw", {})\n'
         "})\n\n"
         'test_that(paste("dynamic", idx), {})\n'
         "it(dynamic_desc, {})\n",
@@ -341,6 +421,7 @@ def test_r_discovery_handles_testthat_describe_it_raw_strings_and_keyword_args(
         "matrix() > shared case",
         "pending spec",
         "vector() > shared case",
+        "uses partial kw",
     ]
     assert found.dynamic_count == 2
 

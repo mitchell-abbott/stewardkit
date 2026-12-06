@@ -23,8 +23,81 @@ def _scan_bats_single_quote(source: str, start: int) -> tuple[int, str, int]:
     return end + 1, body, body.count("\n")
 
 
+def _scan_bats_ansi_c_quote(source: str, start: int) -> tuple[int, str, int]:
+    """Scan Bash ANSI-C `$'...'` string handling `\\\\` and `\\'` escapes."""
+    n = len(source)
+    j = start + 2
+    newlines = 0
+    out: list[str] = []
+    while j < n:
+        c = source[j]
+        if c == "\\" and j + 1 < n:
+            nxt = source[j + 1]
+            if nxt == "\n":
+                newlines += 1
+            out.append(nxt)
+            j += 2
+            continue
+        if c == "'":
+            return j + 1, "".join(out), newlines
+        if c == "\n":
+            newlines += 1
+        out.append(c)
+        j += 1
+    return n, "".join(out), newlines
+
+
+def _is_bats_comment_boundary(source: str, pos: int, floor: int = 0) -> bool:
+    """Return True iff `#` at `pos` starts a Bash comment (word start)."""
+    if pos <= floor:
+        return True
+    prev = source[pos - 1]
+    return prev.isspace() or prev in {";", "&", "|", "(", ")"}
+
+
+def _scan_bats_arith_group(source: str, start: int) -> tuple[int, int]:
+    """Scan standalone Bash arithmetic `(( ... ))` group starting right after `((`."""
+    n = len(source)
+    j = start
+    depth = 2
+    newlines = 0
+    while j < n and depth > 0:
+        c = source[j]
+        if c == "\n":
+            newlines += 1
+            j += 1
+            continue
+        if c == "\\":
+            if j + 1 < n and source[j + 1] == "\n":
+                newlines += 1
+            j += 2
+            continue
+        if c == "$" and j + 1 < n and source[j + 1] == "'":
+            j, _val, added = _scan_bats_ansi_c_quote(source, j)
+            newlines += added
+            continue
+        if c == "'":
+            j, _val, added = _scan_bats_single_quote(source, j)
+            newlines += added
+            continue
+        if c == '"':
+            j, _kind, _val, added = _scan_bats_double_quote(source, j)
+            newlines += added
+            continue
+        if c == "(":
+            depth += 1
+            j += 1
+            continue
+        if c == ")":
+            depth -= 1
+            j += 1
+            continue
+        j += 1
+    return j, newlines
+
+
 def _scan_bats_dollar_group(source: str, start: int, open_ch: str, close_ch: str) -> tuple[int, int]:
-    """Scan Bash `$(...)` or `${...}` respecting nested quotes and comments."""
+    """Scan Bash `$(...)` or `${...}` respecting nested quotes, `$'...'`, nested expansions, and comments."""
     n = len(source)
     j = start
     depth = 1
@@ -40,6 +113,23 @@ def _scan_bats_dollar_group(source: str, start: int, open_ch: str, close_ch: str
             if j + 1 < n and source[j + 1] == "\n":
                 newlines += 1
             j += 2
+            continue
+        if open_ch == "(" and c == "#" and _is_bats_comment_boundary(source, j, start):
+            nl = source.find("\n", j + 1)
+            if nl == -1:
+                return n, newlines
+            newlines += 1
+            j = nl + 1
+            continue
+        if c == "$" and j + 1 < n and source[j + 1] == "'":
+            j, _val, added = _scan_bats_ansi_c_quote(source, j)
+            newlines += added
+            continue
+        if c == "$" and j + 1 < n and source[j + 1] in {"(", "{"}:
+            nested_open = source[j + 1]
+            nested_close = ")" if nested_open == "(" else "}"
+            j, added = _scan_bats_dollar_group(source, j + 2, nested_open, nested_close)
+            newlines += added
             continue
         if c == "'":
             j, _val, added = _scan_bats_single_quote(source, j)
@@ -206,8 +296,8 @@ def _tokenize_bats(source: str) -> list[Token]:
             i += 1
             continue
 
-        # `#` line comment (leave `\n` for heredoc flush)
-        if ch == "#":
+        # `#` line comment only at word start (leave `\n` for heredoc flush)
+        if ch == "#" and _is_bats_comment_boundary(source, i):
             nl = source.find("\n", i + 1)
             if nl == -1:
                 break
@@ -221,8 +311,22 @@ def _tokenize_bats(source: str) -> list[Token]:
             i += 2
             continue
 
-        # Heredoc opener `<<EOF` / `<<-'EOF'` (excluding `<<<`)
-        if ch == "<" and source.startswith("<<", i) and not source.startswith("<<<", i):
+        # Standalone Bash arithmetic `(( ... ))` (keeps `<<` shifts out of heredoc detection)
+        if ch == "(" and i + 1 < n and source[i + 1] == "(":
+            end_pos, added = _scan_bats_arith_group(source, i + 2)
+            tokens.append(Token("WORD", source[i:end_pos], line))
+            line += added
+            i = end_pos
+            continue
+
+        # Here-string `<<<` consumed explicitly before `<<` heredoc check
+        if ch == "<" and source.startswith("<<<", i):
+            tokens.append(Token("WORD", "<<<", line))
+            i += 3
+            continue
+
+        # Heredoc opener `<<EOF` / `<<-'EOF'`
+        if ch == "<" and source.startswith("<<", i):
             hdoc = _try_bats_heredoc_opener(source, i)
             if hdoc is not None:
                 end_pos, label, strip_tabs = hdoc
@@ -230,6 +334,14 @@ def _tokenize_bats(source: str) -> list[Token]:
                 tokens.append(Token("HEREDOC", label, line))
                 i = end_pos
                 continue
+
+        # ANSI-C `$'...'` string
+        if ch == "$" and i + 1 < n and source[i + 1] == "'":
+            end_pos, val, added = _scan_bats_ansi_c_quote(source, i)
+            tokens.append(Token("STRING", val, line))
+            line += added
+            i = end_pos
+            continue
 
         # `$(...)` / `$((...))` / `${...}` outside quotes (keeps `{}` and `<<` out of brace_depth/heredocs)
         if ch == "$" and i + 1 < n and source[i + 1] in {"(", "{"}:
@@ -267,10 +379,14 @@ def _tokenize_bats(source: str) -> list[Token]:
             i += 5
             continue
 
-        # Bats option flag `--tags=slow,fast`
+        # Bats option flag `--tags=slow,fast` (stop before quotes/`$`/`\` so `--msg="a b"` stays intact)
         if ch == "-" and i + 1 < n and source[i + 1] == "-":
             j = i + 2
-            while j < n and not source[j].isspace() and source[j] not in {"{", "}", ";"}:
+            while (
+                j < n
+                and not source[j].isspace()
+                and source[j] not in {"{", "}", ";", "'", '"', "$", "\\"}
+            ):
                 j += 1
             tokens.append(Token("FLAG", source[i:j], line))
             i = j
@@ -289,6 +405,8 @@ def _tokenize_bats(source: str) -> list[Token]:
             and source[j] not in {"{", "}", ";", "'", '"', "$", "\\"}
         ):
             if source[j] == "<" and source.startswith("<<", j):
+                break
+            if source[j] == "(" and j + 1 < n and source[j + 1] == "(":
                 break
             j += 1
         tokens.append(Token("WORD", source[i:j], line))
@@ -326,9 +444,17 @@ def discover_bats_tests(path: Path) -> DiscoveredFileTests:
             )
             if at_stmt_start:
                 pos = i + 1
-                # Skip optional bats-core 1.8+ flags like `--tags=slow`
+                # Skip optional bats-core 1.8+ flags like `--tags=slow` or `--tags="slow,fast"`
                 while pos < total and tokens[pos].line == tk.line and tokens[pos].kind == "FLAG":
+                    flag_val = tokens[pos].value
                     pos += 1
+                    if (
+                        flag_val.endswith("=")
+                        and pos < total
+                        and tokens[pos].line == tk.line
+                        and tokens[pos].kind in {"STRING", "TEMPLATE_DYNAMIC", "WORD"}
+                    ):
+                        pos += 1
                 desc_tokens: list[Token] = []
                 found_brace = False
                 while pos < total:

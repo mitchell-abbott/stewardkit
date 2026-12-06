@@ -17,7 +17,14 @@ from stewardkit.test_parsers._c_family import (
 _RUBY_TEST_FILE_RE = re.compile(r"(?:^test_.*|_spec|_test)\.rb$")
 _RUBY_PAIRED_DELIMS = {"(": ")", "[": "]", "{": "}", "<": ">"}
 _RUBY_INTERP_PERCENT = frozenset({"Q", "W", "r", "x", "I"})
-_RUBY_RAW_PERCENT = frozenset({"q", "w", "i"})
+_RUBY_RAW_PERCENT = frozenset({"q", "w", "i", "s"})
+_RUBY_VALUE_END_KINDS = frozenset(
+    {"VAR", "NUMBER", "STRING", "RAW_STRING", "TEMPLATE_DYNAMIC", "REGEX", "SYMBOL"}
+)
+_RUBY_NON_ARG_START_PUNCTS = frozenset(
+    {".", "&", "=", "+", "-", "*", "/", "%", "|", "<", ">", "!", "^", "[", "?"}
+)
+_RUBY_LOOP_HEADER_KEYWORDS = frozenset({"for", "while", "until"})
 _RUBY_REGEX_PRECEDING_KEYWORDS = frozenset(
     {
         "if",
@@ -164,13 +171,23 @@ def _scan_ruby_double_quote(source: str, start: int) -> tuple[int, str, str, int
     return n, "STRING", decode_c_string(raw), newlines
 
 
-def _try_ruby_percent_literal(source: str, start: int) -> tuple[int, str, str, int] | None:
-    """Match Ruby `%q(...)`, `%Q(...)`, `%w[...]`, `%W[...]`, `%r/.../`, `%x(...)`, `%i(...)`, `%I(...)`, `%(...)`."""
+def _try_ruby_percent_literal(
+    source: str,
+    start: int,
+    tokens: Sequence[Token] = (),
+) -> tuple[int, str, str, int] | None:
+    """Match Ruby `%q(...)`, `%Q(...)`, `%w[...]`, `%W[...]`, `%r/.../`, `%x(...)`, `%i(...)`, `%I(...)`, `%s(...)`, `%(...)`."""
     n = len(source)
     if start + 1 >= n or source[start] != "%":
         return None
     if start > 0 and (source[start - 1].isalnum() or source[start - 1] in {"_", ")", "]"}):
         return None
+    if tokens:
+        prev = tokens[-1]
+        if prev.kind in _RUBY_VALUE_END_KINDS or (
+            prev.kind == "PUNCT" and prev.value in {")", "]", "}"}
+        ):
+            return None
 
     p = start + 1
     spec = ""
@@ -242,7 +259,11 @@ def _try_ruby_percent_literal(source: str, start: int) -> tuple[int, str, str, i
     return n, ("TEMPLATE_DYNAMIC" if is_dynamic else "RAW_STRING"), body, newlines
 
 
-def _try_ruby_heredoc_opener(source: str, start: int) -> tuple[int, str, bool, bool] | None:
+def _try_ruby_heredoc_opener(
+    source: str,
+    start: int,
+    tokens: Sequence[Token],
+) -> tuple[int, str, bool, bool] | None:
     """Match `<<EOF`, `<<-EOF`, `<<~EOF`, `<<'EOF'`, `<<~'EOF'`, `<<"EOF"`, etc.
 
     Returns `(end_pos, label, allow_indent, is_interpolated)` or `None`.
@@ -250,6 +271,19 @@ def _try_ruby_heredoc_opener(source: str, start: int) -> tuple[int, str, bool, b
     n = len(source)
     if not source.startswith("<<", start):
         return None
+    if start > 0 and (
+        source[start - 1].isalnum()
+        or source[start - 1] in {"_", "?", "!", ")", "]", "}", '"', "'"}
+    ):
+        return None
+    if tokens:
+        prev = tokens[-1]
+        if prev.kind == "IDENT" and prev.value == "class":
+            return None
+        if prev.kind in _RUBY_VALUE_END_KINDS or (
+            prev.kind == "PUNCT" and prev.value in {")", "]", "}"}
+        ):
+            return None
     p = start + 2
     allow_indent = False
     if p < n and source[p] in {"-", "~"}:
@@ -259,9 +293,6 @@ def _try_ruby_heredoc_opener(source: str, start: int) -> tuple[int, str, bool, b
     if p < n and source[p] in {"'", '"', "`"}:
         quote = source[p]
         p += 1
-    if not allow_indent and not quote:
-        if start > 0 and (source[start - 1].isalnum() or source[start - 1] in {"_", ")", "]", "}"}):
-            return None
     label_start = p
     if p >= n or not (source[p].isalpha() or source[p] == "_"):
         return None
@@ -392,7 +423,7 @@ def _tokenize_ruby(source: str) -> list[Token]:
 
         # Heredoc opener `<<EOF`, `<<-EOF`, `<<~'EOF'`, etc.
         if ch == "<" and source.startswith("<<", i):
-            hdoc = _try_ruby_heredoc_opener(source, i)
+            hdoc = _try_ruby_heredoc_opener(source, i, tokens)
             if hdoc is not None:
                 end_pos, label, allow_indent, is_interp = hdoc
                 tok_idx = len(tokens)
@@ -417,9 +448,9 @@ def _tokenize_ruby(source: str) -> list[Token]:
             i = end_pos
             continue
 
-        # Percent literals `%q`, `%Q`, `%w`, `%W`, `%r`, `%x`, `%i`, `%I`, `%(...)`
+        # Percent literals `%q`, `%Q`, `%w`, `%W`, `%r`, `%x`, `%i`, `%I`, `%s`, `%(...)`
         if ch == "%":
-            pct = _try_ruby_percent_literal(source, i)
+            pct = _try_ruby_percent_literal(source, i, tokens)
             if pct is not None:
                 end_pos, kind, val, added = pct
                 tokens.append(Token(kind, val, line))
@@ -531,7 +562,17 @@ def _is_ruby_member_access(tokens: Sequence[Token], idx: int) -> bool:
     if idx == 0:
         return False
     prev = tokens[idx - 1]
-    return prev.kind == "PUNCT" and prev.value in {".", ":"}
+    if prev.kind == "PUNCT" and prev.value == ".":
+        return True
+    if (
+        prev.kind == "PUNCT"
+        and prev.value == ":"
+        and idx >= 2
+        and tokens[idx - 2].kind == "PUNCT"
+        and tokens[idx - 2].value == ":"
+    ):
+        return True
+    return False
 
 
 def _is_ruby_stmt_start(tokens: Sequence[Token], idx: int) -> bool:
@@ -579,17 +620,64 @@ def _is_ruby_endless_def(tokens: Sequence[Token], def_idx: int) -> bool:
     total = len(tokens)
     line_no = tokens[def_idx].line
     pos = def_idx + 1
-    # Skip optional `self.` and method name
-    if pos + 2 < total and tokens[pos].kind == "IDENT" and tokens[pos + 1] == Token("PUNCT", ".", tokens[pos + 1].line):
+    # Skip optional receiver `self.` / `Const.` / `var.`
+    if (
+        pos + 2 < total
+        and tokens[pos].kind in {"IDENT", "VAR"}
+        and tokens[pos + 1].kind == "PUNCT"
+        and tokens[pos + 1].value == "."
+    ):
         pos += 2
-    if pos >= total:
+    if pos >= total or tokens[pos].line != line_no:
         return False
-    pos += 1
-    if pos < total and tokens[pos].kind == "PUNCT" and tokens[pos].value == "(":
+
+    # Consume method name (identifier, setter `name=`, or operator `==`, `!=`, `<=`, `>=`, `<=>`, `===`, `=~`, `[]=`, etc.)
+    is_ident_name = False
+    if tokens[pos].kind == "IDENT":
+        is_ident_name = True
+        pos += 1
+        # Setter `def name=(val)` — `=` immediately followed by `(` is part of method name
+        if (
+            pos + 1 < total
+            and tokens[pos].line == line_no
+            and tokens[pos].kind == "PUNCT"
+            and tokens[pos].value == "="
+            and tokens[pos + 1].kind == "PUNCT"
+            and tokens[pos + 1].value == "("
+        ):
+            pos += 1
+    elif tokens[pos].kind == "PUNCT":
+        # Operator method names: `[]`, `[]=`, `<=>`, `===`, `==`, `!=`, `<=`, `>=`, `=~`, `!~`, `<<`, `>>`, `**`, etc.
+        if (
+            tokens[pos].value == "["
+            and pos + 1 < total
+            and tokens[pos + 1].kind == "PUNCT"
+            and tokens[pos + 1].value == "]"
+        ):
+            pos += 2
+            if pos < total and tokens[pos].kind == "PUNCT" and tokens[pos].value == "=":
+                pos += 1
+        else:
+            op_start = pos
+            while (
+                pos < total
+                and pos - op_start < 3
+                and tokens[pos].line == line_no
+                and tokens[pos].kind == "PUNCT"
+                and tokens[pos].value in {"=", "!", "<", ">", "~", "+", "-", "*", "/", "%", "&", "|", "^", "@", "`"}
+            ):
+                pos += 1
+    else:
+        return False
+
+    had_parens = False
+    if pos < total and tokens[pos].line == line_no and tokens[pos].kind == "PUNCT" and tokens[pos].value == "(":
         after = skip_balanced(tokens, pos, "(", ")")
         if after is None:
             return False
         pos = after
+        had_parens = True
+
     if (
         pos < total
         and tokens[pos].line == line_no
@@ -601,7 +689,30 @@ def _is_ruby_endless_def(tokens: Sequence[Token], def_idx: int) -> bool:
             and tokens[pos + 1].value in {"=", ">", "~"}
         )
     ):
+        # Unparenthesized setter `def name= val` cannot be endless if followed by `(` (handled above)
+        if is_ident_name and not had_parens and pos + 1 < total and tokens[pos + 1].kind == "PUNCT" and tokens[pos + 1].value == "(":
+            return False
         return True
+    return False
+
+
+def _is_ruby_hash_brace(tokens: Sequence[Token], brace_idx: int) -> bool:
+    """Return True if `{` at `brace_idx` is a hash-literal argument rather than a block opener."""
+    if brace_idx == 0:
+        return False
+    prev = tokens[brace_idx - 1]
+    if prev.kind == "KW_KEY":
+        return True
+    if prev.kind == "PUNCT":
+        if prev.value in {",", "(", "[", "="}:
+            return True
+        if (
+            prev.value == ">"
+            and brace_idx >= 2
+            and tokens[brace_idx - 2].kind == "PUNCT"
+            and tokens[brace_idx - 2].value == "="
+        ):
+            return True
     return False
 
 
@@ -609,19 +720,19 @@ def _extract_ruby_call_first_arg(
     tokens: Sequence[Token],
     start_idx: int,
     stmt_line: int,
-) -> tuple[list[Token], bool, int]:
-    """Parse first argument of a Ruby call (`foo("a", ...)` or `foo "a", ...`) and detect block start.
+) -> tuple[list[Token], bool, int, int | None]:
+    """Parse first argument of a Ruby call (`foo("a", ...)` or `foo "a", ...`) and resolve block `do`/`{`.
 
-    Returns `(first_arg_tokens, has_block_or_pending, resume_idx)`.
+    Returns `(first_arg_tokens, is_valid_call, resume_idx, block_idx)`.
     """
     total = len(tokens)
     if start_idx >= total:
-        return [], False, start_idx
+        return [], False, start_idx, None
 
     arg_tokens: list[Token] = []
     scan = start_idx
 
-    # Parenthesized call `it("name", ...) do`
+    # Parenthesized call `it("name", ...) do` / `it("name") { ... }`
     if tokens[scan].kind == "PUNCT" and tokens[scan].value == "(":
         depth = 0
         pos = scan + 1
@@ -642,66 +753,77 @@ def _extract_ruby_call_first_arg(
             pos += 1
         after_call = skip_balanced(tokens, scan, "(", ")")
         if after_call is None:
-            return arg_tokens, False, scan + 1
+            return arg_tokens, False, scan + 1, None
         has_block = after_call < total and (
             (tokens[after_call].kind == "IDENT" and tokens[after_call].value == "do")
             or (tokens[after_call].kind == "PUNCT" and tokens[after_call].value == "{")
         )
+        if has_block:
+            return arg_tokens, True, after_call, after_call
         is_pending = (
             after_call >= total
             or tokens[after_call].line > tokens[after_call - 1].line
             or (tokens[after_call].kind == "PUNCT" and tokens[after_call].value in {";", "}"})
             or (tokens[after_call].kind == "IDENT" and tokens[after_call].value == "end")
         )
-        return arg_tokens, (has_block or is_pending), after_call
+        return arg_tokens, is_pending, after_call, None
 
-    # Unparenthesized call `it "name", :tag do` or `it "name" { ... }` or `it "name"`
+    # Unparenthesized call: reject member access, assignment, or infix operator right after keyword
     if tokens[scan].line > stmt_line:
-        return [], False, scan
+        return [], False, scan, None
+    if tokens[scan].kind == "PUNCT" and tokens[scan].value in _RUBY_NON_ARG_START_PUNCTS:
+        return [], False, scan, None
+
     depth = 0
     pos = scan
-    found_block = False
+    cur_line = stmt_line
+    collecting_first = True
+
     while pos < total:
         tk = tokens[pos]
-        if depth == 0 and tk.line > stmt_line:
+        if depth == 0 and tk.line > cur_line:
             break
-        if depth == 0 and (
-            (tk.kind == "IDENT" and tk.value == "do")
-            or (tk.kind == "PUNCT" and tk.value == "{")
-        ):
-            found_block = True
-            break
+        if depth == 0 and tk.kind == "IDENT" and tk.value == "do":
+            return arg_tokens, True, pos, pos
+        if depth == 0 and tk.kind == "PUNCT" and tk.value == "{":
+            if _is_ruby_hash_brace(tokens, pos):
+                after_hash = skip_balanced(tokens, pos, "{", "}")
+                if after_hash is None:
+                    return arg_tokens, False, pos + 1, None
+                if collecting_first:
+                    arg_tokens.extend(tokens[pos:after_hash])
+                pos = after_hash
+                cur_line = tokens[pos - 1].line
+                continue
+            return arg_tokens, True, pos, pos
         if depth == 0 and tk.kind == "PUNCT" and tk.value in {";", "}"}:
             break
         if depth == 0 and tk.kind == "IDENT" and tk.value == "end":
             break
         if depth == 0 and tk.kind == "PUNCT" and tk.value == ",":
-            # Keep scanning rest of statement line for `do` / `{`
-            check = pos + 1
-            while check < total and tokens[check].line == stmt_line:
-                ctk = tokens[check]
-                if (ctk.kind == "IDENT" and ctk.value == "do") or (
-                    ctk.kind == "PUNCT" and ctk.value == "{"
-                ):
-                    found_block = True
-                    return arg_tokens, True, check
-                check += 1
-            return arg_tokens, True, check
+            collecting_first = False
+            pos += 1
+            # Trailing comma continues onto the next line in Ruby
+            if pos < total and tokens[pos].line > cur_line:
+                cur_line = tokens[pos].line
+            continue
         if tk.kind == "PUNCT" and tk.value in {"(", "["}:
             depth += 1
         elif tk.kind == "PUNCT" and tk.value in {")", "]"}:
             depth = max(0, depth - 1)
-        arg_tokens.append(tk)
+        if collecting_first:
+            arg_tokens.append(tk)
+        cur_line = tk.line
         pos += 1
 
-    # Check if next token on same line broke out (e.g., `==` or `.`)
-    if not found_block and pos < total and tokens[pos].line == stmt_line:
+    # No block found; valid only as a clean statement-ending pending call
+    if pos < total and tokens[pos].line == cur_line:
         if not (
             (tokens[pos].kind == "PUNCT" and tokens[pos].value in {";", "}"})
             or (tokens[pos].kind == "IDENT" and tokens[pos].value == "end")
         ):
-            return arg_tokens, False, pos
-    return arg_tokens, True, pos
+            return arg_tokens, False, pos, None
+    return arg_tokens, True, pos, None
 
 
 def discover_ruby_tests(path: Path) -> DiscoveredFileTests:
@@ -712,7 +834,9 @@ def discover_ruby_tests(path: Path) -> DiscoveredFileTests:
 
     # Unified scope stack entries: (close_kind: "end" | "}", role: "class" | "describe" | "other", name)
     scope_stack: list[tuple[str, str, str | None]] = []
-    pending_describe: tuple[str, int] | None = None
+    describe_block_indices: dict[int, str] = {}
+    in_loop_header = False
+    loop_header_line = -1
 
     raw_literals: list[tuple[tuple[str, ...], str]] = []
     dynamic_count = 0
@@ -727,11 +851,16 @@ def discover_ruby_tests(path: Path) -> DiscoveredFileTests:
     while i < total:
         tk = tokens[i]
 
+        if in_loop_header and (
+            tk.line > loop_header_line or (tk.kind == "PUNCT" and tk.value == ";")
+        ):
+            in_loop_header = False
+
         # Brace blocks `{ ... }`
         if tk.kind == "PUNCT" and tk.value == "{":
-            if pending_describe is not None and pending_describe[1] == tk.line:
-                scope_stack.append(("}", "describe", pending_describe[0]))
-                pending_describe = None
+            suite_name = describe_block_indices.pop(i, None)
+            if suite_name is not None:
+                scope_stack.append(("}", "describe", suite_name))
             else:
                 scope_stack.append(("}", "other", None))
             i += 1
@@ -751,15 +880,19 @@ def discover_ruby_tests(path: Path) -> DiscoveredFileTests:
                 if scope_stack[k][0] == "end":
                     scope_stack.pop(k)
                     break
-            pending_describe = None
+            in_loop_header = False
             i += 1
             continue
 
-        # `do` opens an `"end"` scope (attaching `pending_describe` if on same statement)
+        # `do` opens an `"end"` scope (unless consuming optional `for`/`while`/`until` header `do`)
         if tk.kind == "IDENT" and tk.value == "do" and not _is_ruby_member_access(tokens, i):
-            if pending_describe is not None:
-                scope_stack.append(("end", "describe", pending_describe[0]))
-                pending_describe = None
+            if in_loop_header:
+                in_loop_header = False
+                i += 1
+                continue
+            suite_name = describe_block_indices.pop(i, None)
+            if suite_name is not None:
+                scope_stack.append(("end", "describe", suite_name))
             else:
                 scope_stack.append(("end", "other", None))
             i += 1
@@ -778,7 +911,6 @@ def discover_ruby_tests(path: Path) -> DiscoveredFileTests:
                 i += 3
                 continue
             if i + 1 < total and tokens[i + 1].kind == "IDENT":
-                # Collect qualified class name `Foo::Bar`
                 parts = [tokens[i + 1].value]
                 pos = i + 2
                 while (
@@ -836,6 +968,9 @@ def discover_ruby_tests(path: Path) -> DiscoveredFileTests:
             and _is_ruby_cond_opener(tokens, i)
         ):
             scope_stack.append(("end", "other", None))
+            if tk.value in _RUBY_LOOP_HEADER_KEYWORDS:
+                in_loop_header = True
+                loop_header_line = tk.line
             i += 1
             continue
 
@@ -857,16 +992,17 @@ def discover_ruby_tests(path: Path) -> DiscoveredFileTests:
             and _is_ruby_stmt_start(tokens, i)
         ):
             arg_start = i + 3 if is_rspec_describe else i + 1
-            arg_tokens, ok, resume_idx = _extract_ruby_call_first_arg(tokens, arg_start, tk.line)
-            if ok and arg_tokens:
+            arg_tokens, ok, resume_idx, block_idx = _extract_ruby_call_first_arg(
+                tokens, arg_start, tk.line
+            )
+            if ok and block_idx is not None and arg_tokens:
                 if len(arg_tokens) == 1 and arg_tokens[0].kind in {"STRING", "RAW_STRING", "IDENT"}:
-                    pending_describe = (arg_tokens[0].value, tokens[resume_idx].line if resume_idx < total else tk.line)
+                    describe_block_indices[block_idx] = arg_tokens[0].value
                 elif all(
                     t.kind == "IDENT" or (t.kind == "PUNCT" and t.value == ":") for t in arg_tokens
                 ):
-                    pending_describe = (
-                        "".join(t.value for t in arg_tokens).replace("::", "."),
-                        tokens[resume_idx].line if resume_idx < total else tk.line,
+                    describe_block_indices[block_idx] = "".join(t.value for t in arg_tokens).replace(
+                        "::", "."
                     )
             i = resume_idx if resume_idx > i else i + 1
             continue
@@ -878,12 +1014,14 @@ def discover_ruby_tests(path: Path) -> DiscoveredFileTests:
             and not _is_ruby_member_access(tokens, i)
             and _is_ruby_stmt_start(tokens, i)
         ):
-            arg_tokens, ok, resume_idx = _extract_ruby_call_first_arg(tokens, i + 1, tk.line)
+            arg_tokens, ok, resume_idx, block_idx = _extract_ruby_call_first_arg(
+                tokens, i + 1, tk.line
+            )
             if ok and arg_tokens:
                 scope = _current_describe_scope()
                 if len(arg_tokens) == 1 and arg_tokens[0].kind in {"STRING", "RAW_STRING"}:
                     raw_literals.append((scope, arg_tokens[0].value))
-                else:
+                elif block_idx is not None:
                     dynamic_count += 1
             i = resume_idx if resume_idx > i else i + 1
             continue
@@ -895,14 +1033,11 @@ def discover_ruby_tests(path: Path) -> DiscoveredFileTests:
             and not _is_ruby_member_access(tokens, i)
             and _is_ruby_stmt_start(tokens, i)
             and i + 1 < total
-            and not (tokens[i + 1].kind == "PUNCT" and tokens[i + 1].value == "=")
         ):
-            arg_tokens, ok, resume_idx = _extract_ruby_call_first_arg(tokens, i + 1, tk.line)
-            has_block = resume_idx < total and (
-                (tokens[resume_idx].kind == "IDENT" and tokens[resume_idx].value == "do")
-                or (tokens[resume_idx].kind == "PUNCT" and tokens[resume_idx].value == "{")
+            arg_tokens, ok, resume_idx, block_idx = _extract_ruby_call_first_arg(
+                tokens, i + 1, tk.line
             )
-            if ok and has_block and arg_tokens:
+            if ok and block_idx is not None and arg_tokens:
                 scope = _current_describe_scope() or _current_class_scope()
                 if len(arg_tokens) == 1 and arg_tokens[0].kind in {"STRING", "RAW_STRING"}:
                     raw_literals.append((scope, arg_tokens[0].value))
@@ -918,11 +1053,13 @@ def discover_ruby_tests(path: Path) -> DiscoveredFileTests:
             and not _is_ruby_member_access(tokens, i)
             and _is_ruby_stmt_start(tokens, i)
         ):
-            arg_tokens, ok, resume_idx = _extract_ruby_call_first_arg(tokens, i + 1, tk.line)
+            arg_tokens, ok, resume_idx, block_idx = _extract_ruby_call_first_arg(
+                tokens, i + 1, tk.line
+            )
             has_do = (
-                resume_idx < total
-                and tokens[resume_idx].kind == "IDENT"
-                and tokens[resume_idx].value == "do"
+                block_idx is not None
+                and tokens[block_idx].kind == "IDENT"
+                and tokens[block_idx].value == "do"
             )
             if ok and has_do and len(arg_tokens) == 1 and arg_tokens[0].kind in {"STRING", "RAW_STRING"}:
                 raw_literals.append((_current_describe_scope(), arg_tokens[0].value))

@@ -161,13 +161,18 @@ def _is_r_valid_testthat_call(tokens: Sequence[Token], idx: int) -> bool:
     if prev.kind == "PUNCT" and prev.value in {"$", "@", "."}:
         return False
     if prev.kind == "PUNCT" and prev.value == ":":
-        # Allow `testthat::fn` only; reject `otherpkg::fn`
+        # Allow `testthat::fn` only; reject `otherpkg::fn` and `my.testthat::fn`
         if (
             idx >= 3
             and tokens[idx - 2].kind == "PUNCT"
             and tokens[idx - 2].value == ":"
             and tokens[idx - 3].kind == "IDENT"
             and tokens[idx - 3].value == "testthat"
+            and not (
+                idx >= 4
+                and tokens[idx - 4].kind == "PUNCT"
+                and tokens[idx - 4].value in {".", "$", "@", ":"}
+            )
         ):
             return True
         return False
@@ -228,13 +233,25 @@ def _split_r_call_args(
     return parsed, pos
 
 
+def _matches_r_desc_kw(name: str | None, kw_name: str) -> bool:
+    """Match exact `kw_name` or unique R partial argument prefix (excluding prefixes of `code`)."""
+    if not name:
+        return False
+    if name == kw_name:
+        return True
+    return kw_name.startswith(name) and not "code".startswith(name)
+
+
 def _extract_r_desc_arg(
     args: Sequence[tuple[str | None, list[Token], int]],
     kw_name: str,
 ) -> list[Token]:
-    """Extract named `kw_name = ...` argument, or fall back to the first positional argument."""
+    """Extract exact or unique-prefix `kw_name = ...` argument, or fall back to first positional arg."""
     for name, val_toks, _start in args:
         if name == kw_name:
+            return val_toks
+    for name, val_toks, _start in args:
+        if _matches_r_desc_kw(name, kw_name):
             return val_toks
     for name, val_toks, _start in args:
         if name is None:
@@ -326,10 +343,10 @@ def discover_r_tests(path: Path) -> DiscoveredFileTests:
         desc_toks = _extract_r_desc_arg(args, kw_name)
         scope = scope_at_token[idx]
 
-        # `test_that` requires >= 2 args (or explicit `desc=`); `it` allows pending 1-arg string inside `describe`
+        # `test_that` requires >= 2 args (or explicit/prefix `desc=`); `it` allows pending 1-arg string inside `describe`
         has_enough_args = (
             len(args) >= 2
-            or any(name == kw_name for name, _v, _s in args)
+            or any(_matches_r_desc_kw(name, kw_name) for name, _v, _s in args)
             or (
                 tk.value == "it"
                 and bool(scope)

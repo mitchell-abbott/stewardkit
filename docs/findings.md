@@ -6,15 +6,19 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/test-parity-scripting-languages` | Dec 5, 2026, 6:38 PM CT | In Progress | Checkpoint & Round 1 frozen review |
+| `feat/test-parity-scripting-languages` | Dec 5, 2026, 6:38 PM CT | Round 1 Fixes | Round 2 fresh re-review |
 
 ## Active Branch Steps & Kept Findings
 
-- Pending Round 1 frozen review on `feat/test-parity-scripting-languages`.
+- **Round 1 Frozen Review (`6b85f10`, Dec 5, 2026, 7:03 PM CT):** Two parallel frozen diff-scoped read-only reviews (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) confirmed **23 kept `Bar #1` bugs** (`B1`–`B5`, `PS1`–`PS4`, `RL1`, `R1`–`R7`, `P1`–`P6`; `lua.py`, `registry.py`, and docs had 0 findings) and **8 out-of-bar nits** (logged in `docs/nits/refactor.md` and `docs/nits/coverage.md`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `B1`–`B5` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/bats.py`: 5 kept Bats parser bug classes (`B1`, `B2`, `B3`, `B4`, `B5`) fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `PS1`–`PS4` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/powershell.py`: 4 kept PowerShell Pester parser bug classes (`PS1`, `PS2`, `PS3`, `PS4`) fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `RL1` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/r_lang.py`: 1 kept R `testthat` parser bug class (`RL1`) fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `R1`–`R7` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/ruby.py`: 7 kept Ruby parser bug classes (`R1`, `R2`, `R3`, `R4`, `R5`, `R6`, `R7`) fixed and pinned in `tests/test_scripting_parsers.py`. |
+| `P1`–`P6` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/perl.py`: 6 kept Perl parser bug classes (`P1`, `P2`, `P3`, `P4`, `P5`, `P6`) fixed and pinned in `tests/test_scripting_parsers.py`. |
 
 ## Completed Branches
 
