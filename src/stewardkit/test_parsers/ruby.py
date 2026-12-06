@@ -371,6 +371,15 @@ def _tokenize_ruby(source: str) -> list[Token]:
     while i < n:
         ch = source[i]
 
+        # Column-0 `__END__` data section terminator
+        if (
+            ch == "_"
+            and (i == 0 or source[i - 1] == "\n")
+            and source.startswith("__END__", i)
+            and (i + 7 == n or source[i + 7] in {"\n", "\r"})
+        ):
+            break
+
         # Column-0 `=begin` ... `=end` block comment
         if (
             ch == "="
@@ -467,13 +476,17 @@ def _tokenize_ruby(source: str) -> list[Token]:
             j = i + 1
             in_class = False
             closed = False
+            regex_newlines = 0
             while j < n:
                 c = source[j]
                 if c == "\\":
+                    if j + 1 < n and source[j + 1] == "\n":
+                        regex_newlines += 1
                     j += 2
                     continue
                 if c == "#" and j + 1 < n and source[j + 1] == "{":
-                    j, _added = _scan_ruby_interp_expr(source, j + 2)
+                    j, added = _scan_ruby_interp_expr(source, j + 2)
+                    regex_newlines += added
                     continue
                 if c == "[":
                     in_class = True
@@ -490,6 +503,7 @@ def _tokenize_ruby(source: str) -> list[Token]:
                 j += 1
             if closed:
                 tokens.append(Token("REGEX", source[i:j], line))
+                line += regex_newlines
                 i = j
                 continue
 
@@ -636,9 +650,7 @@ def _is_ruby_endless_def(tokens: Sequence[Token], def_idx: int) -> bool:
         return False
 
     # Consume method name (identifier, setter `name=`, or operator `==`, `!=`, `<=`, `>=`, `<=>`, `===`, `=~`, `[]=`, etc.)
-    is_ident_name = False
     if tokens[pos].kind == "IDENT":
-        is_ident_name = True
         pos += 1
         # Setter `def name=(val)` — `=` immediately followed by `(` is part of method name
         if (
@@ -674,15 +686,13 @@ def _is_ruby_endless_def(tokens: Sequence[Token], def_idx: int) -> bool:
     else:
         return False
 
-    had_parens = False
     if pos < total and tokens[pos].line == line_no and tokens[pos].kind == "PUNCT" and tokens[pos].value == "(":
         after = skip_balanced(tokens, pos, "(", ")")
         if after is None:
             return False
         pos = after
-        had_parens = True
 
-    if (
+    return (
         pos < total
         and tokens[pos].line == line_no
         and tokens[pos].kind == "PUNCT"
@@ -692,12 +702,7 @@ def _is_ruby_endless_def(tokens: Sequence[Token], def_idx: int) -> bool:
             and tokens[pos + 1].kind == "PUNCT"
             and tokens[pos + 1].value in {"=", ">", "~"}
         )
-    ):
-        # Unparenthesized setter `def name= val` cannot be endless if followed by `(` (handled above)
-        if is_ident_name and not had_parens and pos + 1 < total and tokens[pos + 1].kind == "PUNCT" and tokens[pos + 1].value == "(":
-            return False
-        return True
-    return False
+    )
 
 
 def _is_ruby_hash_brace(tokens: Sequence[Token], brace_idx: int) -> bool:

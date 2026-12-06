@@ -87,7 +87,7 @@ def _extract_cpp_string_arg(arg_tokens: Sequence[Token]) -> str | None:
 def discover_cpp_tests(path: Path) -> DiscoveredFileTests:
     """Extract GoogleTest and Catch2/doctest test registrations from a C/C++ test file."""
     source = path.read_text(encoding="utf-8")
-    source_lines = source.splitlines()
+    source_lines = source.split("\n")
     tokens = tokenize_c_family(source, _CPP_LEXER_CONFIG)
     total = len(tokens)
 

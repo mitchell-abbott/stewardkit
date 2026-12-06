@@ -11,7 +11,6 @@ from stewardkit.test_parsers._c_family import (
     DiscoveredFileTests,
     Token,
     decode_c_string,
-    skip_balanced,
 )
 
 _R_TEST_FILE_RE = re.compile(r"^test[-_].*\.[Rr]$")
@@ -115,6 +114,8 @@ def _tokenize_r(source: str) -> list[Token]:
             j = i + 1
             while j < n:
                 if source[j] == "\\":
+                    if j + 1 < n and source[j + 1] == "\n":
+                        line += 1
                     j += 2
                     continue
                 if source[j] == "`":

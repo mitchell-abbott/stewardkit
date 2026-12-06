@@ -87,7 +87,10 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
         "end\n\n"
         "control 'cis-1.1', meta: { a: 1 } do\n"
         "  impact 1.0\n"
-        "end\n",
+        "end\n"
+        "__END__\n"
+        'it "after __END__ ignored" do\n'
+        '  "unclosed quote in fixture data\n',
         encoding="utf-8",
     )
     rspec_found = discover_ruby_tests(rspec_file)
@@ -221,7 +224,7 @@ def test_perl_discovery_handles_subtest_test_class_pod_heredocs_and_flat_scripts
         "my $bt = `subtest 'bt ignored'`;\n"
         "my $v = $params{q}; my %h = (q=>1); foo(q); my $cmp = $a > q(b);\n"
         "my $shift = $mask <<BITS; my $shift2 = $a <<~MASK;\n"
-        "my $x = $_s{key}; my $y = $$s{key};\n"
+        "my $x = $_s{key} ? 1 : 0; my $y = $$s{key} ? 1 : 0;\n"
         "my $last = $#items; my $sep = $\"; my $post = $'; my $rs = $/;\n\n"
         "subtest 'coderef first' => \\&run_helper;\n"
         "subtest 'routing' => sub {\n"
@@ -242,9 +245,15 @@ def test_perl_discovery_handles_subtest_test_class_pod_heredocs_and_flat_scripts
         "package Inner::Scoped {\n"
         "    sub inner_case : Test {}\n"
         "}\n"
+        "package Versioned::Pkg v1.2.3 {\n"
+        "    sub ver_case : Test {}\n"
+        "}\n"
         "{ package Block::Scoped; sub block_case : Test {} }\n"
         "sub handles_errors : Tests {}\n"
-        "sub helper_sub {}\n",
+        "sub helper_sub {}\n"
+        "__DATA__\n"
+        "subtest 'after __DATA__ ignored' => sub { ok(1); };\n"
+        "'unclosed fixture quote\n",
         encoding="utf-8",
     )
     found = discover_perl_tests(perl_file)
@@ -257,6 +266,7 @@ def test_perl_discovery_handles_subtest_test_class_pod_heredocs_and_flat_scripts
         "auth > shared case",
         "My.RouterTest.dispatches_get",
         "Inner.Scoped.inner_case",
+        "Versioned.Pkg.ver_case",
         "Block.Scoped.block_case",
         "My.RouterTest.handles_errors",
     ]
@@ -267,7 +277,9 @@ def test_perl_discovery_handles_subtest_test_class_pod_heredocs_and_flat_scripts
         "use Test::More;\n"
         "ok(1 == 1, 'basic arithmetic');\n"
         "is('a', 'a', 'strings match');\n"
-        "done_testing();\n",
+        "done_testing();\n"
+        "__END__\n"
+        "subtest 'after __END__ ignored' => sub { ok(1); };\n",
         encoding="utf-8",
     )
     flat_found = discover_perl_tests(flat_file)
@@ -325,10 +337,19 @@ def test_bats_discovery_handles_quoted_tags_heredocs_comments_and_dynamic_titles
         '@test --tags=$(get_tags) "cmd tag" {\n'
         "  true\n"
         "}\n\n"
+        "@test $'ansi\\tcontrol\\nline' {\n"
+        "  true\n"
+        "}\n\n"
         '@test "runs for $TARGET" {\n'
         "  true\n"
         "}\n\n"
         '@test "runs with $(uname)" {\n'
+        "  true\n"
+        "}\n\n"
+        '@test "pid $$" {\n'
+        "  true\n"
+        "}\n\n"
+        '@test "opts $-" {\n'
         "  true\n"
         "}\n",
         encoding="utf-8",
@@ -341,8 +362,9 @@ def test_bats_discovery_handles_quoted_tags_heredocs_comments_and_dynamic_titles
         "runs quoted tags",
         "var tag",
         "cmd tag",
+        "ansi\tcontrol\nline",
     ]
-    assert found.dynamic_count == 2
+    assert found.dynamic_count == 4
 
 
 def test_powershell_discovery_handles_pester_describe_context_it_here_strings_and_subexpressions(
@@ -396,6 +418,7 @@ def test_powershell_discovery_handles_pester_describe_context_it_here_strings_an
         "Describe -Fixture {\n"
         "    It -Test { $true | Should -BeTrue } -Name 'trailing named test'\n"
         "    It -Test { $true | Should -BeTrue } -Tag 'Unit', 'Fast' 'trailing positional'\n"
+        "    It -Test { $true | Should -BeTrue } -Name 'shared case'\n"
         "} -Name 'NamedFixture'\n",
         encoding="utf-8",
     )
@@ -410,6 +433,7 @@ def test_powershell_discovery_handles_pester_describe_context_it_here_strings_an
         "Storage > when offline > shared case",
         "trailing named test",
         "trailing positional",
+        "NamedFixture > shared case",
     ]
     assert found.dynamic_count == 2
 
@@ -440,6 +464,7 @@ def test_r_discovery_handles_testthat_describe_it_raw_strings_and_keyword_args(
         "})\n\n"
         'describe(desc = "partial()", {\n'
         '  it(d = "uses partial kw", {})\n'
+        '  it(d = "shared case", {})\n'
         "})\n\n"
         'test_that(paste("dynamic", idx), {})\n'
         "it(dynamic_desc, {})\n",
@@ -454,6 +479,7 @@ def test_r_discovery_handles_testthat_describe_it_raw_strings_and_keyword_args(
         "pending spec",
         "vector() > shared case",
         "uses partial kw",
+        "partial() > shared case",
     ]
     assert found.dynamic_count == 2
 

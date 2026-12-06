@@ -146,6 +146,11 @@ End Sub"
     Public Sub NonTestHelper()
     End Sub
 
+    Public Shared Operator +(a As OrderTests, b As OrderTests) As OrderTests
+        Dim fake = <Fact>ignored</Fact>
+        Return a
+    End Operator
+
     Public Class NestedSpec
         <Fact>
         Public Sub [End]()
@@ -264,6 +269,10 @@ $$ LANGUAGE sql;
 
 DROP FUNCTION IF EXISTS public.test_dropped();
 ALTER FUNCTION public.test_creates_user() OWNER TO postgres;
+GRANT CREATE ON SCHEMA public TO tester;
+REVOKE CREATE ON SCHEMA public FROM tester;
+GRANT EXECUTE ON FUNCTION public.test_creates_user() TO tester;
+REVOKE EXECUTE ON FUNCTION public.test_creates_user() FROM tester;
 """,
         encoding="utf-8",
     )
@@ -364,6 +373,8 @@ def test_cobol_discovery_handles_cobolcheck_testsuites_testcases_fixed_and_free_
         """      * Fixed-format col-7 star comment: TESTCASE 'fake col7 star'
 000010* Fixed-format numbered col-7 star comment: TESTCASE 'fake num star'
 000020/ Fixed-format col-7 slash comment: TESTCASE 'fake num slash'
+000030D Fixed-format col-7 upper debug line: TESTCASE 'fake debug upper'
+      d Fixed-format col-7 lower debug line: TESTCASE 'fake debug lower'
 *> Free-format comment: TESTCASE "fake free comment"
    * Leading star comment: TESTCASE 'fake leading star'
 

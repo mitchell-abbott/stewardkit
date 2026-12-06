@@ -201,9 +201,9 @@ def _match_extra_language_adapter(fpath: Path, rel_posix: str) -> LanguageAdapte
 
 
 def _is_unsupported_language_test_file(fpath: Path, rel_posix: str) -> bool:
-    if _match_extra_language_adapter(fpath, rel_posix) is not None:
+    if not UNSUPPORTED_TEST_FILE_RE.search(fpath.name):
         return False
-    return bool(UNSUPPORTED_TEST_FILE_RE.search(fpath.name))
+    return _match_extra_language_adapter(fpath, rel_posix) is None
 
 
 _TESTCASE_BASE_NAMES = frozenset({"TestCase", "IsolatedAsyncioTestCase"})
@@ -1473,7 +1473,7 @@ def check_tests_parity(
             if name not in code_set:
                 unmatched_doc.append((rel_file, name, line_no))
 
-        # Dynamic test registrations (e.g., JS/TS loops, Pest PHP) vs descriptive bullets
+        # Dynamic test registrations (e.g., JS/TS loops, Catch2 TEST_CASE(var), Pest PHP) vs descriptive bullets
         dyn_count = dynamic_counts_by_file.get(rel_file, 0)
         desc_entries = doc_descriptive_by_file.get(rel_file, [])
 

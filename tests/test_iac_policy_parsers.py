@@ -321,6 +321,7 @@ tests:
           - it: fake nested tests
       nextLineDouble:
         "line one
+---#not-a-doc-marker
   - it: fake inside next-line double quote"
       nextLineSingle:
         'line one
@@ -397,17 +398,25 @@ tests: []
         "Service Suite > shared duplicate title",
     ]
 
-    # EOF termination safety on unclosed quote and block scalar
+    # EOF termination safety on unclosed quote, escaped-newline before doc marker, and block scalar
     unclosed = tmp_path / "unclosed_test.yml"
     unclosed.write_text(
         "tests:\n"
         "  - it: valid before eof\n"
         "    set:\n"
+        '      esc: "escaped before marker\\\n'
+        "---\n"
+        "tests:\n"
+        "  - it: recovered after marker\n"
+        "    set:\n"
         '      bad: "unterminated quote\n'
         "  - it: swallowed by unclosed quote\n",
         encoding="utf-8",
     )
-    assert discover_helm_tests(unclosed).literal_tests == ["valid before eof"]
+    assert discover_helm_tests(unclosed).literal_tests == [
+        "valid before eof",
+        "recovered after marker",
+    ]
 
 
 def test_check_tests_parity_end_to_end_across_all_iac_and_policy_languages(
@@ -495,4 +504,5 @@ def test_check_tests_parity_end_to_end_across_all_iac_and_policy_languages(
     (repo / "tests" / "bad.tftest.json").write_text("{not valid json", encoding="utf-8")
     bad_report = check_tests_parity(repo, test_roots=["tests"])
     assert not bad_report.ok
+    assert bad_report.unsupported_test_files == []
     assert any("tests/bad.tftest.json" in err and "invalid JSON" in err for err in bad_report.parse_errors)

@@ -443,7 +443,7 @@ def discover_elixir_tests(path: Path) -> DiscoveredFileTests:
             i += 1
             continue
 
-        # `describe "suite" do ... end` or `describe("suite", do: ...)`
+        # `describe "suite" do ... end`
         if (
             tk.kind == "IDENT"
             and tk.value == "describe"

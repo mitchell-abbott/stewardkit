@@ -46,6 +46,7 @@ uv run stewardkit check-tests
 uv run stewardkit sync --check
 
 # Run full environment, manifest, sync, git hygiene, and parity diagnostics
+# (install at least one user-level specialist skill, or pass --allow-missing-specialists in headless/CI environments)
 uv run stewardkit doctor
 ```
 

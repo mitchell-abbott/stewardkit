@@ -44,10 +44,10 @@ def _tokenize_cobol(source: str) -> list[Token]:
         if not line_text.strip():
             continue
 
-        # Fixed-format comment line: columns 1-6 are digits/spaces and column 7 (index 6) is `*` or `/`
+        # Fixed-format comment/debug line: cols 1-6 are digits/spaces and col 7 (index 6) is `*`, `/`, `D`, or `d`
         if (
             len(line_text) >= 7
-            and line_text[6] in {"*", "/"}
+            and line_text[6] in {"*", "/", "D", "d"}
             and all(c == " " or ("0" <= c <= "9") for c in line_text[:6])
         ):
             continue

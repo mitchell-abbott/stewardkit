@@ -987,6 +987,33 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
             i = end + 2
             continue
 
+        # C/C++ `#error` / `#warning` directives (skip diagnostic text so apostrophes like `don't` never desync)
+        if cfg.cpp_raw_strings and ch == "#":
+            line_start = source.rfind("\n", 0, i) + 1
+            if all(c in {" ", "\t"} for c in source[line_start:i]):
+                p = i + 1
+                while p < n and source[p] in {" ", "\t"}:
+                    p += 1
+                word_start = p
+                while p < n and source[p].isalpha():
+                    p += 1
+                if source[word_start:p] in {"error", "warning"} and (
+                    p == n or source[p].isspace()
+                ):
+                    cur = p
+                    while cur < n:
+                        nl = source.find("\n", cur)
+                        if nl == -1:
+                            cur = n
+                            break
+                        line += 1
+                        seg = source[cur:nl].rstrip(" \t\r")
+                        cur = nl + 1
+                        if not seg.endswith("\\"):
+                            break
+                    i = cur
+                    continue
+
         # PHP `#` line comment (preserving PHP 8 `#[...]` attributes)
         if cfg.hash_line_comments and ch == "#":
             if i + 1 < n and source[i + 1] == "[":

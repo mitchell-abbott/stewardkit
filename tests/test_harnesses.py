@@ -267,7 +267,7 @@ def test_rendered_rules_block_stays_compact_and_points_generically_to_config() -
     assert "`git diff --stat`" in base_block
     assert "`git diff <default_branch>..HEAD`" in base_block
     assert "grep/file-list outputs upfront" in base_block
-    assert "never ask them to inspect `.git/` or run git commands" in base_block
+    assert "never ask them to inspect `.git/` or run git/grep commands" in base_block
 
     # Every configurable setting across all sections is referenced generically by key
     for key_ref in (
@@ -779,9 +779,10 @@ def test_minimal_dump_config_switches_profile_and_resolve_config_with_sources_tr
     minimal = dump_config(std_cfg)
     full = dump_config(std_cfg, full=True)
 
-    # All 7 profile-governed keys are omitted when matching profile defaults and emitted with full=True
+    # All 8 profile-governed keys are omitted when matching profile defaults and emitted with full=True
     for key in (
         "orchestration_mode =",
+        "require_specialist_skills =",
         "delivery_mode =",
         "max_followups_before_checkin =",
         "allow_overnight_loops =",
@@ -792,7 +793,7 @@ def test_minimal_dump_config_switches_profile_and_resolve_config_with_sources_tr
         assert key not in minimal
         assert key in full
 
-    # Editing ONLY `profile` in the dumped minimal TOML immediately switches all 7 keys
+    # Editing ONLY `profile` in the dumped minimal TOML immediately switches all 8 keys
     cfg_file = tmp_path / CONFIG_FILENAME
     cfg_file.write_text(minimal, encoding="utf-8")
     for target_profile in ("strict", "light", "standard"):
@@ -2389,10 +2390,3 @@ def test_require_specialist_skills_profile_defaults_validation_local_lock_and_us
     uc_file.write_text('[stewardkit]\nrequire_specialist_skills = "true"\n', encoding="utf-8")
     with pytest.raises(ConfigError, match="require_specialist_skills must be a boolean"):
         load_user_config_data(home_dir=home, env={}, platform="linux")
-
-
-
-
-
-
-

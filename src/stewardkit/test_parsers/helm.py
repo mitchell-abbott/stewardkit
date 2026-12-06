@@ -49,13 +49,12 @@ def _is_blank_or_comment(line: str) -> bool:
 def _is_doc_marker(line: str) -> bool:
     """Return True if `line` is a top-level YAML `---` or `...` document marker."""
     if len(line) >= 3 and line[:3] in {"---", "..."}:
-        return len(line) == 3 or line[3] in {" ", "\t", "#"}
+        return len(line) == 3 or line[3] in {" ", "\t"}
     return False
 
 
 def _strip_yaml_comment(text: str) -> str:
     """Strip an unquoted YAML `# comment` (only at start or preceded by space/tab)."""
-    n = len(text)
     for idx, ch in enumerate(text):
         if ch == "#" and (idx == 0 or text[idx - 1] in {" ", "\t"}):
             return text[:idx].rstrip(" \t")
@@ -154,6 +153,8 @@ def _consume_double_quoted_scalar(
                 if j + 1 >= n:
                     # Escaped line break: join directly with next line's stripped leading whitespace
                     if cur_idx + 1 < total:
+                        if _is_doc_marker(lines[cur_idx + 1]):
+                            return "".join(out), cur_idx + 1
                         cur_idx += 1
                         cur = lines[cur_idx].lstrip(" \t")
                         j = 0
@@ -323,48 +324,54 @@ def _parse_yaml_scalar(
     parent_indent: int,
 ) -> tuple[str | None, int]:
     """Parse a YAML scalar value (plain, single/double-quoted, or block scalar) for `suite:`/`it:`."""
-    header = _parse_block_scalar_header(raw_value)
-    if header is not None:
-        _style, explicit_indent = header
-        next_idx, body_lines = _consume_block_scalar(lines, line_idx + 1, parent_indent, explicit_indent)
-        folded = " ".join(ln.strip() for ln in body_lines if ln.strip())
-        return (folded or None), next_idx
+    cur_idx = line_idx
+    cur_raw = raw_value
 
-    s = _strip_yaml_prefixes(raw_value)
-    if s.startswith('"'):
-        val, next_idx = _consume_double_quoted_scalar(lines, line_idx, s)
-        return (val or None), next_idx
-    if s.startswith("'"):
-        val, next_idx = _consume_single_quoted_scalar(lines, line_idx, s)
-        return (val or None), next_idx
+    while True:
+        header = _parse_block_scalar_header(cur_raw)
+        if header is not None:
+            _style, explicit_indent = header
+            next_idx, body_lines = _consume_block_scalar(lines, cur_idx + 1, parent_indent, explicit_indent)
+            folded = " ".join(ln.strip() for ln in body_lines if ln.strip())
+            return (folded or None), next_idx
 
-    plain = _strip_yaml_comment(s)
-    if plain:
-        parts = [plain]
-        j = line_idx + 1
-        while j < len(lines):
-            nxt = lines[j]
-            if _is_doc_marker(nxt) or _is_blank_or_comment(nxt):
-                break
-            if _indent_of(nxt) <= parent_indent:
-                break
-            cont = _strip_yaml_comment(nxt.lstrip(" \t"))
-            if not cont:
-                break
-            parts.append(cont)
+        s = _strip_yaml_prefixes(cur_raw)
+        if s.startswith('"'):
+            val, next_idx = _consume_double_quoted_scalar(lines, cur_idx, s)
+            return (val or None), next_idx
+        if s.startswith("'"):
+            val, next_idx = _consume_single_quoted_scalar(lines, cur_idx, s)
+            return (val or None), next_idx
+
+        plain = _strip_yaml_comment(s)
+        if plain:
+            parts = [plain]
+            j = cur_idx + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if _is_doc_marker(nxt) or _is_blank_or_comment(nxt):
+                    break
+                if _indent_of(nxt) <= parent_indent:
+                    break
+                cont = _strip_yaml_comment(nxt.lstrip(" \t"))
+                if not cont:
+                    break
+                parts.append(cont)
+                j += 1
+            return " ".join(parts), j
+
+        # Empty value on the same line: scalar may start on the next more-indented line (`it:\n  "value"`)
+        j = cur_idx + 1
+        while j < len(lines) and _is_blank_or_comment(lines[j]) and not _is_doc_marker(lines[j]):
             j += 1
-        return " ".join(parts), j
+        if j < len(lines) and not _is_doc_marker(lines[j]) and _indent_of(lines[j]) > parent_indent:
+            nxt_content = lines[j].lstrip(" \t")
+            if not _is_seq_item(nxt_content) and _split_yaml_mapping(nxt_content) is None:
+                cur_idx = j
+                cur_raw = nxt_content
+                continue
 
-    # Empty value on the same line: scalar may start on the next more-indented line (`it:\n  "value"`)
-    j = line_idx + 1
-    while j < len(lines) and _is_blank_or_comment(lines[j]) and not _is_doc_marker(lines[j]):
-        j += 1
-    if j < len(lines) and not _is_doc_marker(lines[j]) and _indent_of(lines[j]) > parent_indent:
-        nxt_content = lines[j].lstrip(" \t")
-        if not nxt_content.startswith("- ") and nxt_content != "-" and _split_yaml_mapping(nxt_content) is None:
-            return _parse_yaml_scalar(lines, j, nxt_content, parent_indent)
-
-    return None, line_idx + 1
+        return None, cur_idx + 1
 
 
 def _split_yaml_mapping(content: str) -> tuple[str, str] | None:
@@ -433,6 +440,26 @@ def _is_seq_item(content: str) -> bool:
     return content == "-" or (content.startswith("-") and len(content) >= 2 and content[1] in {" ", "\t"})
 
 
+def _skip_yaml_line(lines: Sequence[str], idx: int, content: str, indent: int) -> int:
+    """Skip a non-target YAML line along with any block scalar, multiline quote, or flow collection."""
+    if _is_seq_item(content):
+        after_dash = content[1:]
+        trimmed_after = after_dash.lstrip(" \t")
+        mapping = _split_yaml_mapping(trimmed_after)
+        if mapping is not None:
+            _k, raw_val = mapping
+            nested_col = indent + 1 + (len(after_dash) - len(trimmed_after))
+            return _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=nested_col)
+        return _skip_value_multiline_or_block(lines, idx, trimmed_after, parent_indent=indent)
+
+    mapping = _split_yaml_mapping(content)
+    if mapping is not None:
+        _k, raw_val = mapping
+        return _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=indent)
+
+    return _skip_value_multiline_or_block(lines, idx, content, parent_indent=indent)
+
+
 def discover_helm_tests(path: Path) -> DiscoveredFileTests:
     """Extract `helm-unittest` `tests[].it` names (with multi-doc `suite` duplicate disambiguation)."""
     source = path.read_text(encoding="utf-8-sig")
@@ -499,19 +526,7 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
                     idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=0)
                     continue
 
-                if _is_seq_item(content):
-                    after_dash = content[1:]
-                    trimmed_after = after_dash.lstrip(" \t")
-                    mapping = _split_yaml_mapping(trimmed_after)
-                    if mapping is not None:
-                        _k, raw_val = mapping
-                        nested_col = 1 + (len(after_dash) - len(trimmed_after))
-                        idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=nested_col)
-                        continue
-                    idx = _skip_value_multiline_or_block(lines, idx, trimmed_after, parent_indent=0)
-                    continue
-
-                idx = _skip_value_multiline_or_block(lines, idx, content, parent_indent=0)
+                idx = _skip_yaml_line(lines, idx, content, indent=0)
                 continue
 
         # Inside a `tests:` block sequence
@@ -548,12 +563,7 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
                 in_tests = False
                 tests_seq_indent = None
                 item_key_indent = None
-                mapping = _split_yaml_mapping(content)
-                if mapping is not None:
-                    _k, raw_val = mapping
-                    idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=indent)
-                    continue
-                idx = _skip_value_multiline_or_block(lines, idx, content, parent_indent=indent)
+                idx = _skip_yaml_line(lines, idx, content, indent=indent)
                 continue
 
             # Mapping key directly belonging to the current test item
@@ -574,47 +584,11 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
                         continue
 
                 # Deeper nested lines inside `set:`, `values:`, `asserts:`, etc.: still skip block/quoted values!
-                if _is_seq_item(content):
-                    after_dash = content[1:]
-                    trimmed_after = after_dash.lstrip(" \t")
-                    mapping = _split_yaml_mapping(trimmed_after)
-                    if mapping is not None:
-                        _k, raw_val = mapping
-                        nested_col = indent + 1 + (len(after_dash) - len(trimmed_after))
-                        idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=nested_col)
-                        continue
-                    idx = _skip_value_multiline_or_block(lines, idx, trimmed_after, parent_indent=indent)
-                    continue
-
-                mapping = _split_yaml_mapping(content)
-                if mapping is not None:
-                    _k, raw_val = mapping
-                    idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=indent)
-                    continue
-
-                idx = _skip_value_multiline_or_block(lines, idx, content, parent_indent=indent)
+                idx = _skip_yaml_line(lines, idx, content, indent=indent)
                 continue
 
         # Outside `tests:` (indented lines under top-level `values:`, `templates:`, etc.): still skip block/quoted values
-        if _is_seq_item(content):
-            after_dash = content[1:]
-            trimmed_after = after_dash.lstrip(" \t")
-            mapping = _split_yaml_mapping(trimmed_after)
-            if mapping is not None:
-                _k, raw_val = mapping
-                nested_col = indent + 1 + (len(after_dash) - len(trimmed_after))
-                idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=nested_col)
-                continue
-            idx = _skip_value_multiline_or_block(lines, idx, trimmed_after, parent_indent=indent)
-            continue
-
-        mapping = _split_yaml_mapping(content)
-        if mapping is not None:
-            _k, raw_val = mapping
-            idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=indent)
-            continue
-
-        idx = _skip_value_multiline_or_block(lines, idx, content, parent_indent=indent)
+        idx = _skip_yaml_line(lines, idx, content, indent=indent)
 
     title_counts = Counter(title for _d, title in raw_entries)
     literals: list[str] = []

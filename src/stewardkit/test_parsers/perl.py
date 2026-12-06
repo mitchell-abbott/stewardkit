@@ -344,6 +344,20 @@ def _tokenize_perl(source: str) -> list[Token]:
     while i < n:
         ch = source[i]
 
+        # Column-0 `__END__` / `__DATA__` data section terminator
+        if ch == "_" and (i == 0 or source[i - 1] == "\n"):
+            marker_len = 0
+            if source.startswith("__END__", i):
+                marker_len = 7
+            elif source.startswith("__DATA__", i):
+                marker_len = 8
+            if marker_len:
+                p = i + marker_len
+                while p < n and source[p] in {" ", "\t"}:
+                    p += 1
+                if p == n or source[p] in {"\n", "\r"}:
+                    break
+
         # Column-0 POD block (`=pod`, `=head1`, `=begin`, ...) through column-0 `=cut`
         if ch == "=" and (i == 0 or source[i - 1] == "\n"):
             p = i + 1
@@ -645,17 +659,31 @@ def discover_perl_tests(path: Path) -> DiscoveredFileTests:
                 pos += 3
             pkg = ".".join(parts)
             normalized_pkg = "" if pkg == "main" else pkg
-            # Optional version token before `{` or `;`
+            # Optional version / v-string (`1.2`, `v1.2.3`) before `{` or `;`
             scan = pos
-            if scan < total and tokens[scan].kind in {"NUMBER", "IDENT"} and not (
-                tokens[scan].kind == "IDENT" and tokens[scan].value in {"sub", "subtest", "package"}
+            if scan < total and (
+                tokens[scan].kind == "NUMBER"
+                or (
+                    tokens[scan].kind == "IDENT"
+                    and tokens[scan].value not in {"sub", "subtest", "package"}
+                    and tokens[scan].value.startswith("v")
+                    and tokens[scan].value[1:].isdigit()
+                )
             ):
                 scan += 1
+                while (
+                    scan + 1 < total
+                    and tokens[scan].kind == "PUNCT"
+                    and tokens[scan].value == "."
+                    and tokens[scan + 1].kind == "NUMBER"
+                ):
+                    scan += 2
             if scan < total and tokens[scan].kind == "PUNCT" and tokens[scan].value == "{":
                 package_open_braces[scan] = normalized_pkg
+                i = scan
             else:
                 current_package = normalized_pkg
-            i = pos
+                i = pos
             continue
 
         # `Test::Class` / `Test::Class::Moose`: `sub <name> : Test[(...)]` / `: Tests[(...)]`
