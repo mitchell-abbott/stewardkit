@@ -1,4 +1,4 @@
-"""Modular pure-stdlib static test parsers for C-family languages."""
+"""Modular pure-stdlib static test parsers for non-Python/JS languages."""
 
 from __future__ import annotations
 
@@ -10,7 +10,11 @@ from stewardkit.test_parsers._c_family import (
     skip_balanced,
     tokenize_c_family,
 )
+from stewardkit.test_parsers.cpp import discover_cpp_tests, is_cpp_test_file
 from stewardkit.test_parsers.csharp import discover_csharp_tests, is_csharp_test_file
+from stewardkit.test_parsers.dart import discover_dart_tests, is_dart_test_file
+from stewardkit.test_parsers.elixir import discover_elixir_tests, is_elixir_test_file
+from stewardkit.test_parsers.gleam import discover_gleam_tests, is_gleam_test_file
 from stewardkit.test_parsers.go import discover_go_tests, is_go_test_file
 from stewardkit.test_parsers.jvm import (
     discover_java_tests,
@@ -21,37 +25,53 @@ from stewardkit.test_parsers.jvm import (
 from stewardkit.test_parsers.php import discover_php_tests, is_php_test_file
 from stewardkit.test_parsers.registry import (
     C_FAMILY_ADAPTERS,
+    EXTRA_LANGUAGE_ADAPTERS,
     SUPPORTED_LANGUAGE_NAMES,
     SUPPORTED_LANGUAGE_SUMMARY,
     UNSUPPORTED_TEST_FILE_RE,
     LanguageAdapter,
 )
 from stewardkit.test_parsers.rust import discover_rust_tests, is_rust_test_file
+from stewardkit.test_parsers.scala import discover_scala_tests, is_scala_test_file
 from stewardkit.test_parsers.swift import discover_swift_tests, is_swift_test_file
+from stewardkit.test_parsers.zig import discover_zig_tests, is_zig_test_file
 
 __all__ = [
     "C_FAMILY_ADAPTERS",
     "DiscoveredFileTests",
+    "EXTRA_LANGUAGE_ADAPTERS",
     "LanguageAdapter",
     "LexerConfig",
     "SUPPORTED_LANGUAGE_NAMES",
     "SUPPORTED_LANGUAGE_SUMMARY",
     "Token",
     "UNSUPPORTED_TEST_FILE_RE",
+    "discover_cpp_tests",
     "discover_csharp_tests",
+    "discover_dart_tests",
+    "discover_elixir_tests",
+    "discover_gleam_tests",
     "discover_go_tests",
     "discover_java_tests",
     "discover_kotlin_tests",
     "discover_php_tests",
     "discover_rust_tests",
+    "discover_scala_tests",
     "discover_swift_tests",
+    "discover_zig_tests",
+    "is_cpp_test_file",
     "is_csharp_test_file",
+    "is_dart_test_file",
+    "is_elixir_test_file",
+    "is_gleam_test_file",
     "is_go_test_file",
     "is_java_test_file",
     "is_kotlin_test_file",
     "is_php_test_file",
     "is_rust_test_file",
+    "is_scala_test_file",
     "is_swift_test_file",
+    "is_zig_test_file",
     "skip_angle_brackets",
     "skip_balanced",
     "tokenize_c_family",

@@ -367,10 +367,10 @@ def test_cli_check_tests_runs_when_parity_disabled_in_config_and_warns_unsupport
     (poly_repo / "docs").mkdir(parents=True)
     (poly_repo / "docs" / "tests.md").write_text("# Tests\n", encoding="utf-8")
     expected_files = [
+        "tests/Module.Tests.ps1",
         "tests/app_spec.lua",
         "tests/basic.t",
-        "tests/calc_test.exs",
-        "tests/math_test.zig",
+        "tests/cli.bats",
         "tests/user_spec.rb",
     ]
     for rel in expected_files:

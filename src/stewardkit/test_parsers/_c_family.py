@@ -28,6 +28,7 @@ class LexerConfig:
     """Syntax flags controlling C-family lexical rules."""
 
     nested_block_comments: bool = False
+    block_comments: bool = True
     hash_line_comments: bool = False
     emit_docblocks: bool = False
     single_quote_strings: bool = True
@@ -46,6 +47,10 @@ class LexerConfig:
     kotlin_interpolated_strings: bool = False
     swift_interpolated_strings: bool = False
     php_interpolated_strings: bool = False
+    zig_multiline_strings: bool = False
+    cpp_raw_strings: bool = False
+    dart_strings: bool = False
+    scala_strings: bool = False
 
 
 _C_ESCAPES = {
@@ -102,6 +107,9 @@ def _match_rust_char_literal(source: str, start: int) -> int | None:
         if j < n and source[j] == "}" and j + 1 < n and source[j + 1] == "'":
             return j + 2
         return None
+    if esc == "u" and start + 7 < n and source[start + 7] == "'":
+        if all(c in "0123456789abcdefABCDEF" for c in source[start + 3 : start + 7]):
+            return start + 8
     if start + 3 < n and source[start + 3] == "'":
         return start + 4
     return None
@@ -538,6 +546,231 @@ def _scan_double_quoted_string(
     return n, source[start + 1 : n], newlines, has_php_interp
 
 
+def _try_cpp_raw_string(source: str, start: int) -> tuple[int, str, int] | None:
+    """Match C++ raw strings `R\"delim(...)delim\"` (plus `u8R\"`, `uR\"`, `UR\"`, `LR\"`)."""
+    n = len(source)
+    quote_pos: int | None = None
+    for prefix in ('u8R"', 'uR"', 'UR"', 'LR"', 'R"'):
+        if source.startswith(prefix, start):
+            quote_pos = start + len(prefix) - 1
+            break
+    if quote_pos is None:
+        return None
+
+    p = quote_pos + 1
+    delim_start = p
+    while p < n and source[p] != "(":
+        c = source[p]
+        if c.isspace() or c in {")", "\\"} or (p - delim_start) > 16:
+            return None
+        p += 1
+    if p >= n or source[p] != "(":
+        return None
+
+    delim = source[delim_start:p]
+    closing = ")" + delim + '"'
+    body_start = p + 1
+    end = source.find(closing, body_start)
+    if end == -1:
+        body = source[body_start:]
+        return n, body, body.count("\n")
+    body = source[body_start:end]
+    return end + len(closing), body, body.count("\n")
+
+
+def _scan_dart_string(
+    source: str,
+    start: int,
+    cfg: LexerConfig,
+) -> tuple[int, str, str, int] | None:
+    """Scan Dart raw/triple/single/double strings with `${...}` and `$ident` interpolation.
+
+    Returns `(end_pos, token_kind, value, newlines_added)` or `None`.
+    """
+    n = len(source)
+    ch = source[start]
+
+    # Raw strings: `r'''...'''`, `r\"\"\"...\"\"\"`, `r'...'`, `r\"...\"`
+    if ch == "r" and start + 1 < n and source[start + 1] in {"'", '"'}:
+        q = source[start + 1]
+        triple = q * 3
+        if source.startswith(triple, start + 1):
+            body_start = start + 4
+            end = source.find(triple, body_start)
+            if end == -1:
+                body = source[body_start:]
+                return n, "RAW_STRING", body, body.count("\n")
+            run_end = end + 3
+            while run_end < n and source[run_end] == q:
+                run_end += 1
+            body = source[body_start : run_end - 3]
+            return run_end, "RAW_STRING", body, body.count("\n")
+        body_start = start + 2
+        j = body_start
+        while j < n and source[j] != q and source[j] != "\n":
+            j += 1
+        if j < n and source[j] == q:
+            return j + 1, "RAW_STRING", source[body_start:j], 0
+        if j < n and source[j] == "\n":
+            return j + 1, "RAW_STRING", source[body_start:j], 1
+        return n, "RAW_STRING", source[body_start:n], 0
+
+    if ch not in {"'", '"'}:
+        return None
+
+    q = ch
+    triple = q * 3
+    is_triple = source.startswith(triple, start)
+    body_start = start + (3 if is_triple else 1)
+    j = body_start
+    newlines = 0
+    is_dynamic = False
+
+    while j < n:
+        c = source[j]
+        if c == "\\":
+            if j + 1 < n and source[j + 1] == "\n":
+                newlines += 1
+            j += 2
+            continue
+        if is_triple and source.startswith(triple, j):
+            run_end = j + 3
+            while run_end < n and source[run_end] == q:
+                run_end += 1
+            raw_body = source[body_start : run_end - 3]
+            if is_dynamic:
+                return run_end, "TEMPLATE_DYNAMIC", raw_body, newlines
+            return run_end, "STRING", decode_c_string(raw_body), newlines
+        if not is_triple and c == q:
+            raw_body = source[body_start:j]
+            if is_dynamic:
+                return j + 1, "TEMPLATE_DYNAMIC", raw_body, newlines
+            return j + 1, "STRING", decode_c_string(raw_body), newlines
+        if c == "$" and j + 1 < n:
+            nxt = source[j + 1]
+            if nxt == "{":
+                is_dynamic = True
+                j, added = _scan_interpolation_expr(source, j + 2, "{", "}", cfg)
+                newlines += added
+                continue
+            if nxt.isalpha() or nxt == "_":
+                is_dynamic = True
+                j += 1
+                continue
+        if c == "\n":
+            newlines += 1
+        j += 1
+
+    raw_body = source[body_start:n]
+    kind = "TEMPLATE_DYNAMIC" if is_dynamic else "STRING"
+    return n, kind, raw_body if is_dynamic else decode_c_string(raw_body), newlines
+
+
+_SCALA_CONTROL_KEYWORDS = frozenset(
+    {
+        "return",
+        "throw",
+        "yield",
+        "case",
+        "else",
+        "do",
+        "then",
+        "if",
+        "while",
+        "match",
+        "new",
+        "val",
+        "var",
+        "def",
+        "type",
+        "class",
+        "object",
+        "trait",
+        "extends",
+        "with",
+        "for",
+        "try",
+        "catch",
+        "finally",
+        "import",
+        "package",
+    }
+)
+
+
+def _scan_scala_interpolated_string(
+    source: str,
+    start: int,
+    cfg: LexerConfig,
+) -> tuple[int, str, str, int] | None:
+    """Scan Scala interpolated strings (`s"..."`, `f"..."`, `raw"..."`, `sql"..."`, `json\"\"\"...\"\"\"`)."""
+    n = len(source)
+    if start >= n or not (source[start].isalpha() or source[start] == "_"):
+        return None
+    if start > 0 and (source[start - 1].isalnum() or source[start - 1] == "_"):
+        return None
+    p = start + 1
+    while p < n and (source[p].isalnum() or source[p] == "_"):
+        p += 1
+    if p >= n or source[p] != '"':
+        return None
+    ident = source[start:p]
+    if ident in _SCALA_CONTROL_KEYWORDS:
+        return None
+
+    is_raw = ident == "raw"
+    quote_pos = p
+    is_triple = source.startswith('"""', quote_pos)
+    body_start = quote_pos + (3 if is_triple else 1)
+    j = body_start
+    newlines = 0
+    is_dynamic = False
+
+    while j < n:
+        c = source[j]
+        if not is_triple and c == "\\":
+            if j + 1 < n and source[j + 1] == "\n":
+                newlines += 1
+            j += 2
+            continue
+        if is_triple and source.startswith('"""', j):
+            run_end = j + 3
+            while run_end < n and source[run_end] == '"':
+                run_end += 1
+            raw_body = source[body_start : run_end - 3]
+            if is_dynamic:
+                return run_end, "TEMPLATE_DYNAMIC", raw_body, newlines
+            return run_end, "RAW_STRING", raw_body, newlines
+        if not is_triple and c == '"':
+            raw_body = source[body_start:j]
+            if is_dynamic:
+                return j + 1, "TEMPLATE_DYNAMIC", raw_body, newlines
+            val = raw_body if is_raw else decode_c_string(raw_body)
+            return j + 1, "STRING", val, newlines
+        if c == "$" and j + 1 < n:
+            nxt = source[j + 1]
+            if nxt == "$":
+                j += 2
+                continue
+            if nxt == "{":
+                is_dynamic = True
+                j, added = _scan_interpolation_expr(source, j + 2, "{", "}", cfg)
+                newlines += added
+                continue
+            if nxt.isalpha() or nxt == "_":
+                is_dynamic = True
+                j += 1
+                continue
+        if c == "\n":
+            newlines += 1
+        j += 1
+
+    raw_body = source[body_start:n]
+    kind = "TEMPLATE_DYNAMIC" if is_dynamic else ("RAW_STRING" if is_triple else "STRING")
+    val = raw_body if (is_dynamic or is_triple or is_raw) else decode_c_string(raw_body)
+    return n, kind, val, newlines
+
+
 def _try_scan_nested_string(
     source: str,
     start: int,
@@ -545,6 +778,22 @@ def _try_scan_nested_string(
 ) -> tuple[int, int] | None:
     """Scan any string/char literal appearing inside an interpolation expression."""
     ch = source[start]
+
+    if cfg.dart_strings and ch in {"r", "'", '"'}:
+        res = _scan_dart_string(source, start, cfg)
+        if res is not None:
+            return res[0], res[3]
+
+    if cfg.scala_strings and (ch.isalpha() or ch == "_"):
+        res = _scan_scala_interpolated_string(source, start, cfg)
+        if res is not None:
+            return res[0], res[3]
+
+    if cfg.backtick_identifiers and ch == "`":
+        end = source.find("`", start + 1)
+        nl = source.find("\n", start + 1)
+        if end != -1 and (nl == -1 or end < nl):
+            return end + 1, 0
 
     if cfg.swift_extended_strings and ch == "#":
         res = _scan_swift_extended_string(source, start, cfg)
@@ -570,6 +819,11 @@ def _try_scan_nested_string(
         res = _scan_triple_quote_string(source, start, cfg)
         if res is not None:
             return res[0], res[2]
+
+    if cfg.rust_char_and_lifetimes and ch == "'":
+        char_end = _match_rust_char_literal(source, start)
+        if char_end is not None:
+            return char_end, 0
 
     if ch == '"':
         end_pos, _raw, nl_count, _dyn = _scan_double_quoted_string(source, start, cfg)
@@ -613,7 +867,7 @@ def _scan_interpolation_expr(
             continue
 
         # Block comment `/* ... */`
-        if c == "/" and j + 1 < n and source[j + 1] == "*":
+        if cfg.block_comments and c == "/" and j + 1 < n and source[j + 1] == "*":
             if cfg.nested_block_comments:
                 cdepth = 1
                 j += 2
@@ -694,7 +948,7 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
             continue
 
         # Block comment `/* ... */` (optionally nested or PHP `/** ... */` docblock)
-        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+        if cfg.block_comments and ch == "/" and i + 1 < n and source[i + 1] == "*":
             start_line = line
             if cfg.nested_block_comments:
                 depth = 1
@@ -808,7 +1062,61 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
                 i = end_pos
                 continue
 
-        # Java / Kotlin / Swift `"""..."""` multiline strings
+        # Zig multiline string line `\\...` to end of line
+        if cfg.zig_multiline_strings and ch == "\\" and i + 1 < n and source[i + 1] == "\\":
+            nl = source.find("\n", i + 2)
+            if nl == -1:
+                tokens.append(Token("RAW_STRING", source[i + 2 :], line))
+                break
+            tokens.append(Token("RAW_STRING", source[i + 2 : nl], line))
+            line += 1
+            i = nl + 1
+            continue
+
+        # C++ raw strings `R"delim(...)delim"` and prefixed string/char literals (`u8"`, `u"`, `U"`, `L"`)
+        if cfg.cpp_raw_strings and ch in {"R", "u", "U", "L"}:
+            cpp_raw = _try_cpp_raw_string(source, i)
+            if cpp_raw is not None:
+                end_pos, body, nl_count = cpp_raw
+                tokens.append(Token("RAW_STRING", body, line))
+                line += nl_count
+                i = end_pos
+                continue
+            for str_prefix in ('u8"', 'u"', 'U"', 'L"'):
+                if source.startswith(str_prefix, i):
+                    end_pos, raw_body, nl_count = _scan_escaped_quote(
+                        source, i + len(str_prefix) - 1, '"'
+                    )
+                    tokens.append(Token("STRING", decode_c_string(raw_body), line))
+                    line += nl_count
+                    i = end_pos
+                    break
+            else:
+                str_prefix = ""
+            if str_prefix:
+                continue
+
+        # Dart raw/triple/single/double strings with `${...}` / `$ident` interpolation
+        if cfg.dart_strings and ch in {"r", "'", '"'}:
+            dart_str = _scan_dart_string(source, i, cfg)
+            if dart_str is not None:
+                end_pos, tok_kind, val, nl_count = dart_str
+                tokens.append(Token(tok_kind, val, line))
+                line += nl_count
+                i = end_pos
+                continue
+
+        # Scala interpolated strings (`s"..."`, `f"..."`, `raw"..."`, `sql"..."`, and triple-quoted variants)
+        if cfg.scala_strings and (ch.isalpha() or ch == "_"):
+            scala_str = _scan_scala_interpolated_string(source, i, cfg)
+            if scala_str is not None:
+                end_pos, tok_kind, val, nl_count = scala_str
+                tokens.append(Token(tok_kind, val, line))
+                line += nl_count
+                i = end_pos
+                continue
+
+        # Java / Kotlin / Swift / Scala `"""..."""` multiline strings
         if cfg.triple_quote_strings and ch == '"' and source.startswith('"""', i):
             triple = _scan_triple_quote_string(source, i, cfg)
             if triple is not None:
@@ -921,11 +1229,17 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
             i = j
             continue
 
-        # Number
+        # Number (including C++14 `1'000` digit separators when `cpp_raw_strings` is enabled)
         if ch.isdigit():
             j = i + 1
-            while j < n and (source[j].isalnum() or source[j] in {".", "_"}):
-                j += 1
+            while j < n:
+                if source[j].isalnum() or source[j] in {".", "_"}:
+                    j += 1
+                    continue
+                if cfg.cpp_raw_strings and source[j] == "'" and j + 1 < n and source[j + 1].isalnum():
+                    j += 2
+                    continue
+                break
             tokens.append(Token("NUMBER", source[i:j], line))
             i = j
             continue

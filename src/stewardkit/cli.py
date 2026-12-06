@@ -1092,6 +1092,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tests = sub.add_parser(
         "check-tests",
         help="Verify 1:1 parity between test files and the configured tests doc (default: docs/tests.md).",
+        description=(
+            "Check 1:1 parity between test files and docs/tests.md. "
+            f"Supported languages: {SUPPORTED_LANGUAGE_SUMMARY}."
+        ),
     )
     p_tests.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
     p_tests.add_argument("--tests-doc", help="Path to tests doc (default: config or docs/tests.md).")

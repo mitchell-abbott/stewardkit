@@ -19,18 +19,25 @@ from stewardkit.config import (
 )
 from stewardkit.test_parsers import (
     C_FAMILY_ADAPTERS,
+    EXTRA_LANGUAGE_ADAPTERS,
     SUPPORTED_LANGUAGE_NAMES,
     SUPPORTED_LANGUAGE_SUMMARY,
     UNSUPPORTED_TEST_FILE_RE,
     DiscoveredFileTests,
     LanguageAdapter,
+    discover_cpp_tests,
     discover_csharp_tests,
+    discover_dart_tests,
+    discover_elixir_tests,
+    discover_gleam_tests,
     discover_go_tests,
     discover_java_tests,
     discover_kotlin_tests,
     discover_php_tests,
     discover_rust_tests,
+    discover_scala_tests,
     discover_swift_tests,
+    discover_zig_tests,
 )
 
 _SKIP_DIRS = frozenset(
@@ -172,16 +179,16 @@ def _is_contained_regular_file(fpath: Path, repo_root: Path) -> bool:
     return resolved.is_file() and resolved.is_relative_to(repo_root)
 
 
-def _match_c_family_adapter(fpath: Path, rel_posix: str) -> LanguageAdapter | None:
-    """Return the first C-family `LanguageAdapter` matching `fpath`, or `None`."""
-    for adapter in C_FAMILY_ADAPTERS:
+def _match_extra_language_adapter(fpath: Path, rel_posix: str) -> LanguageAdapter | None:
+    """Return the first registered non-Python/JS `LanguageAdapter` matching `fpath`, or `None`."""
+    for adapter in EXTRA_LANGUAGE_ADAPTERS:
         if adapter.matches_file(fpath, rel_posix):
             return adapter
     return None
 
 
 def _is_unsupported_language_test_file(fpath: Path, rel_posix: str) -> bool:
-    if _match_c_family_adapter(fpath, rel_posix) is not None:
+    if _match_extra_language_adapter(fpath, rel_posix) is not None:
         return False
     return bool(UNSUPPORTED_TEST_FILE_RE.search(fpath.name))
 
@@ -1373,7 +1380,7 @@ def check_tests_parity(
                     if js_file.dynamic_count:
                         dynamic_counts_by_file[rel_file] = js_file.dynamic_count
                 else:
-                    adapter = _match_c_family_adapter(fpath, rel_file)
+                    adapter = _match_extra_language_adapter(fpath, rel_file)
                     if adapter is not None:
                         try:
                             discovered = adapter.discover(fpath)
