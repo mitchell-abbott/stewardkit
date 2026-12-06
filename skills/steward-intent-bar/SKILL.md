@@ -11,7 +11,7 @@ description: >-
 
 ## When to use
 
-Use during planning, implementation, review sweeps, triage, and doc/test updates to separate valid findings from non-blocking nits and keep docs aligned with app behavior. Read `.stewardkit.toml` first — `bar`, `docs` paths, and `tests` are locked to shared config (never overridden locally).
+Use during planning, coding, sweeps, triage, and doc/test updates to separate findings from nits and align docs with behavior. Read `.stewardkit.toml` first (`bar`, `docs` paths, and `tests` stay locked to shared config).
 - **Automatic Global Mode (no `.stewardkit.toml`):** Treat the user's request/ticket plus existing repo README/docs as intent, skip `docs/tests.md` parity, run `stewardkit check-tests --doc-readers-only` when checking Python test suites, and record nits in chat or the external per-repo state dir rather than inside the repo.
 
 Related skills: `steward-init` (profiles & config), `steward-orchestrate` (orchestration & hygiene), `steward-sweep` (sweep execution).
@@ -37,18 +37,18 @@ An issue is a finding **only** if it matches one of these 7 items:
 
 ### 3. Categorized Out-of-Bar Nits (`docs.nits_dir`)
 
-Wording polish, style, speculative coverage edges, minor refactors, and DX polish are **not** findings and are never fixed unasked.
-- When `docs.nits_dir` is non-empty (outside streamlined `light` ceremony), log them in **`<nits_dir>/<category>.md`** — strictly **one `.md` file per category** (`style.md`, `wording.md`, `coverage.md`, `refactor.md`, `dx.md` — never one giant `nits.md`).
-- Exempt via `bar.exempt_review_files`, statuses `Open`/`Done`/`Wontfix`, never block merges, cleaned up strictly on the owner's schedule.
+Wording, style, speculative coverage, minor refactors, and DX polish are **not** findings and never fixed unasked.
+- When `docs.nits_dir` is set (non-`light`), log in **`<nits_dir>/<category>.md`** (one `.md` per category: `style`, `wording`, `coverage`, `refactor`, `dx` — never one `nits.md`), with optional `Issue` column and statuses `Open`/`Resolved`/`Done`/`Closed (by design)`/`Wontfix`.
+- Exempt via `bar.exempt_review_files`, never block merges, cleaned on owner schedule; archive resolved/closed rows with `stewardkit nits archive` (`<nits_dir>/archive/<category>.md`) and optionally sync to GitHub Issues with `stewardkit nits sync-github`.
 
 ### 4. Optional Real Cases Only Gate (`bar.real_cases_only`)
 
-- **Enable (`true`):** external-world, real-data, or integration-heavy domains with unbounded edge cases (financial/billing/tax engines, ETL/scrapers/third-party APIs, regulated workflows).
-- **Leave off (`false`, default):** general libraries, CLIs, compilers, dev tools, and standard CRUD/UI apps where boundary tests shouldn't need external citations.
+- **Enable (`true`):** real-data/integration-heavy domains with unbounded edges (finance/billing/tax, ETL/scrapers/third-party APIs, regulated flows).
+- **Leave off (`false`, default):** general libraries, CLIs, compilers, dev tools, and CRUD/UI apps where boundary tests need no external citations.
 
 When `bar.real_cases_only = true`:
 - Domain edge cases in code, tests, or findings require a verified real instance: (1) entity/subject, (2) exact dates, (3) primary/credible source (filing, spec, news, post-mortem).
-- **Cite once:** beside the pinning test in `docs.tests` when `bar.require_tests_doc_parity = true`, **or** in the pinning test's docstring/comment when `bar.require_tests_doc_parity = false`.
+- **Cite once:** beside the pinning test in `docs.tests` (if `bar.require_tests_doc_parity = true`) or in its docstring/comment (if `false`).
 - Remove unbacked hypotheticals ("could/might happen", doc-only claims, memory, near-matches) without asking; **never** cut core safety/intent guards (auth, isolation, halts, cutoffs, caps) as "hypothetical."
 
 ### 5. Tests, Parity, & Findings Tracking
@@ -70,4 +70,4 @@ When `bar.real_cases_only = true`:
 1. Every kept finding maps to one of the 7 Bar items (with entity/dates/source in `docs.tests` or test docstring/comment when `bar.real_cases_only = true`).
 2. `docs.intent` changes are propagated to `README.md`, `docs.how_it_works`, and comments in the same turn.
 3. When `bar.require_tests_doc_parity = true`, `stewardkit check-tests` reports `missing=0`, `extra=0`, `wrong_section=0`, `duplicates=0`, `doc_readers=0`, with categorized headings and zero leaked test figures.
-4. `docs.findings` uses configured timezone/clock format, keeps `Dropped` items with reasons, and nits live only under `<nits_dir>/<category>.md`.
+4. `docs.findings` uses configured timezone/clock format, keeps `Dropped` items with reasons, and nits live under `<nits_dir>/[archive/]<category>.md`.

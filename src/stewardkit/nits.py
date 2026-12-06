@@ -1,0 +1,1114 @@
+"""Pure-stdlib categorized nits archiving and one-way GitHub Issues synchronization."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+from typing import Any
+
+from stewardkit.config import (
+    ConfigError,
+    _atomic_write_text,
+    _validate_rel_path,
+    assert_contained_path,
+    load_config,
+    resolve_path_strict_cycles,
+)
+
+NIT_MARKER_RE = re.compile(r"<!--\s*stewardkit-nit:\s*([0-9a-fA-F]{16})\s*-->")
+_GH_ISSUE_LIST_LIMIT = 1000
+_GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+_GITHUB_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_GITHUB_HTTPS_RE = re.compile(
+    r"^https?://(?:[^/@]+@)?github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+_GITHUB_SSH_RE = re.compile(
+    r"^(?:ssh://)?git@github\.com(?::\d+)?[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+_ISSUE_LINK_RE = re.compile(
+    r"(?:^|[\s`\[(])(?:#(\d+)|https?://[^\s)\]]+/issues/(\d+)(?:[/?#][^\s)\]]*)?)"
+)
+_SEP_CELL_RE = re.compile(r"^:?-+:?$")
+_STATUS_DELIMS = frozenset(" (:;,-/\u2014\u2013")
+_LIFECYCLE_VERB_RE = re.compile(
+    r"^(?:resolved|closed|done|fixed|completed|wontfix|won't\s+fix|dropped|verified)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
+CommandRunner = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
+
+
+class NitsError(RuntimeError):
+    """Operational error raised during `stewardkit nits` commands (e.g., git/gh failures)."""
+
+
+@dataclass
+class NitRow:
+    """Single row parsed from a categorized nits Markdown table."""
+
+    status: str
+    location: str
+    note: str
+    issue: str = ""
+    issue_number: int | None = None
+    status_bucket: str = "unknown"
+    fingerprint: str = ""
+    raw_cells: list[str] = field(default_factory=list)
+
+
+@dataclass
+class NitsFile:
+    """Parsed representation of a single `<nits_dir>/<category>.md` (or archive) file."""
+
+    path: Path
+    rel_posix: str
+    category: str
+    has_table: bool
+    prefix_lines: list[str]
+    suffix_lines: list[str]
+    header_cells: list[str]
+    separator_cells: list[str]
+    status_col: int
+    issue_col: int | None
+    location_col: int
+    note_col: int
+    rows: list[NitRow] = field(default_factory=list)
+
+
+@dataclass
+class ArchiveResult:
+    """Structured result returned by `archive_nits`."""
+
+    nits_dir: str
+    dry_run: bool
+    archived_count: int = 0
+    deduplicated_count: int = 0
+    open_remaining: int = 0
+    files_updated: list[str] = field(default_factory=list)
+    archive_files_updated: list[str] = field(default_factory=list)
+    by_category: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class SyncGithubResult:
+    """Structured result returned by `sync_nits_github`."""
+
+    github_repo: str
+    nits_dir: str
+    dry_run: bool
+    no_write: bool
+    labels_ensured: list[str] = field(default_factory=list)
+    created: list[str] = field(default_factory=list)
+    linked: list[str] = field(default_factory=list)
+    closed: list[str] = field(default_factory=list)
+    unchanged: int = 0
+    skipped_unlinked_closed: int = 0
+    state_mismatches: list[str] = field(default_factory=list)
+    files_updated: list[str] = field(default_factory=list)
+
+
+def classify_nit_status(raw_status: str) -> str:
+    """Normalize a nit status cell into `'open'`, `'resolved'`, `'closed'`, or `'unknown'`."""
+    cleaned = raw_status.strip().strip("`").strip().replace("\u2019", "'").lower()
+    if cleaned == "open":
+        return "open"
+    for prefix in ("done", "resolved", "fixed", "completed"):
+        if cleaned == prefix or (
+            cleaned.startswith(prefix) and cleaned[len(prefix)] in _STATUS_DELIMS
+        ):
+            return "resolved"
+    for prefix in ("wontfix", "won't fix", "closed", "dropped"):
+        if cleaned == prefix or (
+            cleaned.startswith(prefix) and cleaned[len(prefix)] in _STATUS_DELIMS
+        ):
+            return "closed"
+    return "unknown"
+
+
+def extract_issue_number(cell: str) -> int | None:
+    """Extract a GitHub issue number from `#123`, `[#123](...)`, or `.../issues/123`."""
+    text = cell.strip()
+    if not text:
+        return None
+    m = _ISSUE_LINK_RE.search(text)
+    if m is None:
+        return None
+    raw_num = m.group(1) or m.group(2)
+    if not raw_num:
+        return None
+    num = int(raw_num)
+    return num if num > 0 else None
+
+
+def _find_matching_open_paren(text: str, close_idx: int) -> int | None:
+    depth = 0
+    for pos in range(close_idx, -1, -1):
+        ch = text[pos]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                return pos
+    return None
+
+
+def _strip_trailing_lifecycle_clauses(note: str) -> str:
+    """Strip balanced trailing lifecycle parentheticals and inline `; <lifecycle>...` clauses."""
+    cur = note.strip()
+    while True:
+        base = cur[:-1].rstrip() if cur.endswith(".") else cur
+        if not base.endswith(")"):
+            break
+        open_idx = _find_matching_open_paren(base, len(base) - 1)
+        if open_idx is None:
+            break
+        inner = base[open_idx + 1 : -1]
+        norm_inner = inner.strip().replace("\u2019", "'")
+        if _LIFECYCLE_VERB_RE.match(norm_inner):
+            cur = base[:open_idx].rstrip()
+            continue
+
+        depth = 0
+        split_pos: int | None = None
+        for pos, ch in enumerate(inner):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif ch == ";" and depth == 0:
+                rhs = inner[pos + 1 :].strip().replace("\u2019", "'")
+                if _LIFECYCLE_VERB_RE.match(rhs):
+                    split_pos = pos
+                    break
+        if split_pos is not None:
+            kept_inner = inner[:split_pos].rstrip()
+            cur = f"{base[:open_idx]}({kept_inner})" if kept_inner else base[:open_idx].rstrip()
+            continue
+        break
+    return cur
+
+
+def compute_nit_fingerprint(category: str, location: str, note: str) -> str:
+    """Compute a stable 16-hex-char SHA-256 fingerprint across status/lifecycle transitions."""
+    norm_cat = category.strip().lower()
+    norm_loc = " ".join(location.strip().strip("`").strip().lower().split())
+
+    cleaned_note = _strip_trailing_lifecycle_clauses(note).rstrip(".").strip()
+    norm_note = " ".join(cleaned_note.lower().split())
+
+    payload = f"{norm_cat}\n{norm_loc}\n{norm_note}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def format_nit_marker(fingerprint: str) -> str:
+    """Format the hidden HTML comment marker embedded in synced GitHub Issue bodies."""
+    return f"<!-- stewardkit-nit: {fingerprint} -->"
+
+
+def _is_escaped_at(text: str, idx: int) -> bool:
+    backslashes = 0
+    pos = idx - 1
+    while pos >= 0 and text[pos] == "\\":
+        backslashes += 1
+        pos -= 1
+    return (backslashes % 2) == 1
+
+
+def _split_md_table_row(line: str) -> list[str] | None:
+    """Split a Markdown table row on unescaped `|` only, preserving `\\|` inside cells."""
+    stripped = line.strip()
+    if len(stripped) < 2 or not stripped.startswith("|") or not stripped.endswith("|"):
+        return None
+    if _is_escaped_at(stripped, len(stripped) - 1):
+        return None
+
+    inner = stripped[1:-1]
+    cells: list[str] = []
+    cur: list[str] = []
+    for idx, ch in enumerate(inner):
+        if ch == "|" and not _is_escaped_at(inner, idx):
+            cells.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def _is_separator_row(cells: Sequence[str]) -> bool:
+    return bool(cells) and all(bool(_SEP_CELL_RE.match(c.strip())) for c in cells)
+
+
+def _format_md_table_row(cells: Sequence[str]) -> str:
+    return "| " + " | ".join(cells) + " |"
+
+
+def parse_nits_text(text: str, *, path: Path, rel_posix: str, category: str) -> NitsFile:
+    """Parse a categorized nits Markdown document (3-column or 4-column table in any column order)."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines()]
+    total = len(lines)
+
+    table_start: int | None = None
+    header_cells: list[str] = []
+    sep_cells: list[str] = []
+    col_map: dict[str, int] = {}
+
+    for idx in range(total - 1):
+        hdr = _split_md_table_row(lines[idx])
+        if hdr is None or len(hdr) not in {3, 4}:
+            continue
+        sep = _split_md_table_row(lines[idx + 1])
+        if sep is None or len(sep) != len(hdr) or not _is_separator_row(sep):
+            continue
+        lower_cols = [c.strip().lower() for c in hdr]
+        if len(set(lower_cols)) != len(lower_cols):
+            continue
+        col_set = set(lower_cols)
+        if col_set not in ({"status", "location", "note"}, {"status", "issue", "location", "note"}):
+            continue
+        table_start = idx
+        header_cells = hdr
+        sep_cells = sep
+        col_map = {name: i for i, name in enumerate(lower_cols)}
+        break
+
+    if table_start is None:
+        return NitsFile(
+            path=path,
+            rel_posix=rel_posix,
+            category=category,
+            has_table=False,
+            prefix_lines=lines,
+            suffix_lines=[],
+            header_cells=[],
+            separator_cells=[],
+            status_col=0,
+            issue_col=None,
+            location_col=1,
+            note_col=2,
+            rows=[],
+        )
+
+    status_col = col_map["status"]
+    issue_col = col_map.get("issue")
+    location_col = col_map["location"]
+    note_col = col_map["note"]
+    expected_width = len(header_cells)
+
+    rows: list[NitRow] = []
+    row_idx = table_start + 2
+    while row_idx < total:
+        cells = _split_md_table_row(lines[row_idx])
+        if cells is None or len(cells) != expected_width:
+            break
+        status = cells[status_col]
+        issue = cells[issue_col] if issue_col is not None else ""
+        location = cells[location_col]
+        note = cells[note_col]
+        rows.append(
+            NitRow(
+                status=status,
+                location=location,
+                note=note,
+                issue=issue,
+                issue_number=extract_issue_number(issue),
+                status_bucket=classify_nit_status(status),
+                fingerprint=compute_nit_fingerprint(category, location, note),
+                raw_cells=list(cells),
+            )
+        )
+        row_idx += 1
+
+    return NitsFile(
+        path=path,
+        rel_posix=rel_posix,
+        category=category,
+        has_table=True,
+        prefix_lines=lines[:table_start],
+        suffix_lines=lines[row_idx:],
+        header_cells=header_cells,
+        separator_cells=sep_cells,
+        status_col=status_col,
+        issue_col=issue_col,
+        location_col=location_col,
+        note_col=note_col,
+        rows=rows,
+    )
+
+
+def parse_nits_file(path: Path, *, repo_root: Path) -> NitsFile:
+    """Read and parse a contained nits Markdown file."""
+    rel_posix = path.relative_to(repo_root).as_posix()
+    text = path.read_text(encoding="utf-8")
+    return parse_nits_text(text, path=path, rel_posix=rel_posix, category=path.stem)
+
+
+def render_nits_file(nits_file: NitsFile, *, force_issue_col: bool = False) -> str:
+    """Render `nits_file` back to Markdown, upgrading to 4 columns if issue links are present."""
+    if not nits_file.has_table:
+        body = "\n".join(nits_file.prefix_lines)
+        return body + ("\n" if body or nits_file.prefix_lines else "")
+
+    needs_issue_col = (
+        force_issue_col
+        or nits_file.issue_col is not None
+        or any(bool(r.issue.strip()) for r in nits_file.rows)
+    )
+
+    out_lines: list[str] = list(nits_file.prefix_lines)
+    if nits_file.issue_col is None and needs_issue_col:
+        # Upgrade 3-column table cleanly to canonical `| Status | Issue | Location | Note |`
+        out_lines.append("| Status | Issue | Location | Note |")
+        out_lines.append("| --- | --- | --- | --- |")
+        for r in nits_file.rows:
+            out_lines.append(_format_md_table_row([r.status, r.issue, r.location, r.note]))
+    else:
+        out_lines.append(_format_md_table_row(nits_file.header_cells))
+        out_lines.append(_format_md_table_row(nits_file.separator_cells))
+        width = len(nits_file.header_cells)
+        for r in nits_file.rows:
+            cells = [""] * width
+            cells[nits_file.status_col] = r.status
+            if nits_file.issue_col is not None:
+                cells[nits_file.issue_col] = r.issue
+            cells[nits_file.location_col] = r.location
+            cells[nits_file.note_col] = r.note
+            out_lines.append(_format_md_table_row(cells))
+
+    out_lines.extend(nits_file.suffix_lines)
+    return "\n".join(out_lines) + "\n"
+
+
+def _resolve_repo_and_nits_dir(
+    repo_root: Path,
+    nits_dir: str | None = None,
+) -> tuple[Path, str, Path]:
+    """Resolve `repo_root` and validate the contained relative `<nits_dir>` path (refusing symlinks)."""
+    try:
+        root = resolve_path_strict_cycles(Path(repo_root).expanduser())
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError(f"unable to resolve repository directory {repo_root}: {exc}") from exc
+    if not root.exists():
+        raise ConfigError(f"repository directory does not exist: {repo_root}")
+    if not root.is_dir():
+        raise ConfigError(f"repository path is not a directory: {root}")
+
+    if nits_dir is not None:
+        rel_dir = _validate_rel_path(nits_dir, "nits_dir")
+    else:
+        cfg = load_config(root, include_local=False, include_user=False)
+        if not cfg.docs.nits_dir:
+            raise ConfigError(
+                "docs.nits_dir is disabled in .stewardkit.toml; pass --nits-dir to specify a directory"
+            )
+        rel_dir = _validate_rel_path(cfg.docs.nits_dir, "docs.nits_dir")
+
+    abs_dir = assert_contained_path(root / rel_dir, root, allow_symlinks=False)
+    if abs_dir.exists() and not abs_dir.is_dir():
+        raise ConfigError(f"nits_dir path is not a directory: {rel_dir}")
+    return root, rel_dir, abs_dir
+
+
+def discover_nits_files(
+    repo_root: Path,
+    nits_dir_abs: Path,
+    *,
+    include_archive: bool = False,
+) -> list[Path]:
+    """Return sorted contained `*.md` category files (excluding `README.md`), optionally including `archive/`."""
+    if not nits_dir_abs.exists():
+        return []
+
+    found: list[Path] = []
+    for child in sorted(nits_dir_abs.iterdir(), key=lambda p: p.name):
+        if child.name.lower() == "readme.md":
+            continue
+        if child.is_dir() and not child.is_symlink():
+            continue
+        if child.suffix.lower() != ".md":
+            continue
+        contained = assert_contained_path(child, repo_root, allow_symlinks=False)
+        if contained.is_file():
+            found.append(contained)
+
+    if include_archive:
+        archive_raw = nits_dir_abs / "archive"
+        if archive_raw.exists() or archive_raw.is_symlink():
+            archive_dir = assert_contained_path(archive_raw, repo_root, allow_symlinks=False)
+            if not archive_dir.is_dir():
+                raise ConfigError(f"nits archive path is not a directory: {archive_dir}")
+            for child in sorted(archive_dir.iterdir(), key=lambda p: p.name):
+                if child.name.lower() == "readme.md":
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    continue
+                if child.suffix.lower() != ".md":
+                    continue
+                contained = assert_contained_path(child, repo_root, allow_symlinks=False)
+                if contained.is_file():
+                    found.append(contained)
+
+    return found
+
+
+def count_nits(repo_root: Path, nits_dir: str) -> tuple[int, int]:
+    """Return `(open_count, archivable_count)` across active `<nits_dir>/*.md` files."""
+    root, _rel_dir, abs_dir = _resolve_repo_and_nits_dir(repo_root, nits_dir=nits_dir)
+    if not abs_dir.exists():
+        return 0, 0
+
+    open_count = 0
+    archivable_count = 0
+    for fpath in discover_nits_files(root, abs_dir, include_archive=False):
+        parsed = parse_nits_file(fpath, repo_root=root)
+        for row in parsed.rows:
+            if row.status_bucket == "open":
+                open_count += 1
+            elif row.status_bucket in {"resolved", "closed"}:
+                archivable_count += 1
+    return open_count, archivable_count
+
+
+def _category_title(category: str) -> str:
+    if category.lower() == "dx":
+        return "DX"
+    return category.replace("-", " ").replace("_", " ").title()
+
+
+def archive_nits(
+    repo_root: Path,
+    *,
+    nits_dir: str | None = None,
+    dry_run: bool = False,
+) -> ArchiveResult:
+    """Move resolved/closed rows from `<nits_dir>/<cat>.md` into `<nits_dir>/archive/<cat>.md`."""
+    root, rel_dir, abs_dir = _resolve_repo_and_nits_dir(repo_root, nits_dir=nits_dir)
+    result = ArchiveResult(nits_dir=rel_dir, dry_run=dry_run)
+    if not abs_dir.exists():
+        return result
+
+    active_paths = discover_nits_files(root, abs_dir, include_archive=False)
+    archive_raw = abs_dir / "archive"
+    archive_dir = assert_contained_path(archive_raw, root, allow_symlinks=False)
+    if archive_dir.exists() and not archive_dir.is_dir():
+        raise ConfigError(f"nits archive path is not a directory: {rel_dir}/archive")
+
+    for fpath in active_paths:
+        active = parse_nits_file(fpath, repo_root=root)
+        kept: list[NitRow] = []
+        to_archive: list[NitRow] = []
+        for row in active.rows:
+            if row.status_bucket in {"resolved", "closed"}:
+                to_archive.append(row)
+            else:
+                kept.append(row)
+                if row.status_bucket == "open":
+                    result.open_remaining += 1
+
+        if not to_archive:
+            continue
+
+        arch_path = assert_contained_path(archive_dir / fpath.name, root, allow_symlinks=False)
+        arch_rel = arch_path.relative_to(root).as_posix()
+        if arch_path.exists():
+            if not arch_path.is_file():
+                raise ConfigError(f"archive target is not a file: {arch_rel}")
+            archive_doc = parse_nits_file(arch_path, repo_root=root)
+            if not archive_doc.has_table:
+                raise ConfigError(f"existing archive file has no valid nits table: {arch_rel}")
+        else:
+            title = _category_title(active.category)
+            use_four = active.issue_col is not None or any(bool(r.issue.strip()) for r in to_archive)
+            if use_four:
+                hdr = ["Status", "Issue", "Location", "Note"]
+                sep = ["---", "---", "---", "---"]
+                s_col, i_col, l_col, n_col = 0, 1, 2, 3
+            else:
+                hdr = ["Status", "Location", "Note"]
+                sep = ["---", "---", "---"]
+                s_col, i_col, l_col, n_col = 0, None, 1, 2
+            archive_doc = NitsFile(
+                path=arch_path,
+                rel_posix=arch_rel,
+                category=active.category,
+                has_table=True,
+                prefix_lines=[
+                    f"# Archived {title} Nits",
+                    "",
+                    f"Resolved and closed nits archived from `{active.rel_posix}`.",
+                    "",
+                ],
+                suffix_lines=[],
+                header_cells=hdr,
+                separator_cells=sep,
+                status_col=s_col,
+                issue_col=i_col,
+                location_col=l_col,
+                note_col=n_col,
+                rows=[],
+            )
+
+        existing_issues: set[int] = {
+            r.issue_number for r in archive_doc.rows if r.issue_number is not None
+        }
+        existing_by_fp: dict[tuple[str, str], NitRow] = {
+            (r.fingerprint, r.status_bucket): r for r in archive_doc.rows
+        }
+        added_rows: list[NitRow] = []
+        backfilled_archive = False
+        for row in to_archive:
+            fp_key = (row.fingerprint, row.status_bucket)
+            if row.issue_number is not None and row.issue_number in existing_issues:
+                result.deduplicated_count += 1
+                continue
+            existing_fp_row = existing_by_fp.get(fp_key)
+            if existing_fp_row is not None:
+                if existing_fp_row.issue_number is None and row.issue_number is not None:
+                    existing_fp_row.issue = row.issue
+                    existing_fp_row.issue_number = row.issue_number
+                    existing_issues.add(row.issue_number)
+                    backfilled_archive = True
+                result.deduplicated_count += 1
+                continue
+            if row.issue_number is not None:
+                existing_issues.add(row.issue_number)
+            existing_by_fp[fp_key] = row
+            added_rows.append(row)
+
+        archive_doc.rows.extend(added_rows)
+        active.rows = kept
+
+        force_archive_four = (
+            archive_doc.issue_col is not None
+            or active.issue_col is not None
+            or any(bool(r.issue.strip()) for r in archive_doc.rows)
+        )
+
+        result.archived_count += len(to_archive)
+        result.by_category[active.category] = len(to_archive)
+        result.files_updated.append(active.rel_posix)
+        archive_changed = bool(added_rows) or backfilled_archive or not arch_path.exists()
+        if archive_changed:
+            result.archive_files_updated.append(arch_rel)
+
+        if not dry_run:
+            if archive_changed:
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_write_text(arch_path, render_nits_file(archive_doc, force_issue_col=force_archive_four))
+            _atomic_write_text(fpath, render_nits_file(active))
+
+    return result
+
+
+def _is_valid_github_repo(value: str) -> bool:
+    parts = value.split("/")
+    if len(parts) != 2:
+        return False
+    owner, repo = parts
+    if not _GITHUB_OWNER_RE.match(owner):
+        return False
+    if not _GITHUB_NAME_RE.match(repo):
+        return False
+    if repo in {".", ".."} or repo.startswith("-"):
+        return False
+    return True
+
+
+def parse_github_remote_url(url: str) -> str | None:
+    """Parse `owner/repo` from HTTPS or SSH GitHub remote URLs, or return `None`."""
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    for regex in (_GITHUB_HTTPS_RE, _GITHUB_SSH_RE):
+        m = regex.match(cleaned)
+        if m is not None:
+            candidate = m.group(1)
+            if _is_valid_github_repo(candidate):
+                return candidate
+    return None
+
+
+def _default_runner(cmd: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            list(cmd),
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        exe = cmd[0] if cmd else "command"
+        raise NitsError(
+            f"required CLI `{exe}` was not found on PATH"
+            + (
+                "; install https://cli.github.com/ and run `gh auth login`"
+                if exe == "gh"
+                else ""
+            )
+        ) from exc
+
+
+def _run_checked(runner: CommandRunner, cmd: Sequence[str], cwd: Path) -> str:
+    proc = runner(cmd, cwd)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit status {proc.returncode}").strip()
+        raise NitsError(f"command failed ({' '.join(cmd[:4])}): {err}")
+    return proc.stdout
+
+
+def resolve_github_repo(
+    repo_root: Path,
+    github_repo: str | None = None,
+    *,
+    runner: CommandRunner | None = None,
+) -> str:
+    """Resolve and validate `owner/repo` from explicit argument or `git remote get-url origin`."""
+    if github_repo is not None:
+        candidate = github_repo.strip()
+        if not _is_valid_github_repo(candidate):
+            raise ConfigError(
+                f"invalid GitHub repository {github_repo!r} (expected OWNER/REPO)"
+            )
+        return candidate
+
+    run = runner or _default_runner
+    proc = run(["git", "remote", "get-url", "origin"], repo_root)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise NitsError(
+            f"unable to detect GitHub repo from `git remote get-url origin`: {err or 'no origin remote'}; "
+            "pass --repo OWNER/REPO explicitly"
+        )
+    parsed = parse_github_remote_url(proc.stdout)
+    if parsed is None:
+        raise NitsError(
+            f"origin remote URL is not a recognized GitHub repository ({proc.stdout.strip()!r}); "
+            "pass --repo OWNER/REPO explicitly"
+        )
+    return parsed
+
+
+def _build_issue_title(category: str, row: NitRow) -> str:
+    clean_loc = " ".join(row.location.strip().strip("`").split())
+    clean_note = " ".join(row.note.strip().split())
+    prefix = f"[nit/{category}] "
+    body = f"{clean_loc}: {clean_note}" if clean_loc and clean_note else (clean_loc or clean_note or "nit")
+    full = prefix + body
+    if len(full) <= 120:
+        return full
+    return full[:117].rstrip() + "..."
+
+
+def _build_issue_body(nits_file: NitsFile, row: NitRow) -> str:
+    return (
+        f"**Category:** `{nits_file.category}`\n"
+        f"**File:** `{nits_file.rel_posix}`\n"
+        f"**Location:** {row.location}\n"
+        f"**Status:** {row.status}\n\n"
+        f"{row.note}\n\n"
+        f"{format_nit_marker(row.fingerprint)}\n"
+    )
+
+
+def _label_meta(label: str) -> tuple[str, str]:
+    if label == "nit":
+        return "d4c5f9", "Out-of-bar nit tracked by stewardkit"
+    cat = label.split(":", 1)[1] if ":" in label else label
+    return "bfdadc", f"Out-of-bar {cat} nit tracked by stewardkit"
+
+
+def sync_nits_github(
+    repo_root: Path,
+    *,
+    github_repo: str | None = None,
+    nits_dir: str | None = None,
+    include_archive: bool = False,
+    backfill_closed: bool = False,
+    no_write: bool = False,
+    dry_run: bool = False,
+    runner: CommandRunner | None = None,
+) -> SyncGithubResult:
+    """One-way sync categorized nits Markdown tables to GitHub Issues via `gh`."""
+    root, rel_dir, abs_dir = _resolve_repo_and_nits_dir(repo_root, nits_dir=nits_dir)
+    run = runner or _default_runner
+    owner_repo = resolve_github_repo(root, github_repo=github_repo, runner=run)
+
+    result = SyncGithubResult(
+        github_repo=owner_repo,
+        nits_dir=rel_dir,
+        dry_run=dry_run,
+        no_write=no_write,
+    )
+
+    paths = discover_nits_files(root, abs_dir, include_archive=include_archive)
+    parsed_files = [parse_nits_file(p, repo_root=root) for p in paths]
+    if not any(nf.rows for nf in parsed_files):
+        return result
+
+    # 1. Bulk-fetch existing `nit`-labeled issues
+    issues_raw = _run_checked(
+        run,
+        [
+            "gh",
+            "issue",
+            "list",
+            "--repo",
+            owner_repo,
+            "--label",
+            "nit",
+            "--state",
+            "all",
+            "--limit",
+            str(_GH_ISSUE_LIST_LIMIT),
+            "--json",
+            "number,state,stateReason,title,body",
+        ],
+        root,
+    )
+    try:
+        issues_list = json.loads(issues_raw or "[]")
+    except json.JSONDecodeError as exc:
+        raise NitsError(f"failed to parse `gh issue list` JSON: {exc.msg}") from exc
+    if not isinstance(issues_list, list):
+        raise NitsError("unexpected non-list JSON returned by `gh issue list`")
+
+    issues_by_num: dict[int, dict[str, Any]] = {}
+    issues_by_fp: dict[str, dict[str, Any]] = {}
+    for item in issues_list:
+        if not isinstance(item, dict) or not isinstance(item.get("number"), int):
+            continue
+        num = item["number"]
+        issues_by_num[num] = item
+        body = str(item.get("body") or "")
+        m = NIT_MARKER_RE.search(body)
+        if m is not None:
+            fp = m.group(1).lower()
+            prev = issues_by_fp.get(fp)
+            if prev is None:
+                issues_by_fp[fp] = item
+            else:
+                prev_open = str(prev.get("state", "")).upper() == "OPEN"
+                cur_open = str(item.get("state", "")).upper() == "OPEN"
+                if (cur_open and not prev_open) or (cur_open == prev_open and num < prev["number"]):
+                    issues_by_fp[fp] = item
+
+    # Fail closed if the issue list hit `_GH_ISSUE_LIST_LIMIT` and any unmatched nit would be created
+    if len(issues_list) >= _GH_ISSUE_LIST_LIMIT:
+        has_unmatched_to_create = any(
+            row.issue_number is None
+            and row.fingerprint not in issues_by_fp
+            and (
+                row.status_bucket == "open"
+                or (backfill_closed and row.status_bucket in {"resolved", "closed"})
+            )
+            for nf in parsed_files
+            for row in nf.rows
+        )
+        if has_unmatched_to_create:
+            raise NitsError(
+                f"`gh issue list` returned {len(issues_list)} issues (limit {_GH_ISSUE_LIST_LIMIT}), "
+                "so unmatched nits cannot be safely deduplicated without risking duplicate GitHub issues; "
+                "link existing issue numbers explicitly or reduce nit-labeled issues below the limit"
+            )
+
+    # 2. Bulk-fetch labels and ensure `nit` + needed `nit:<category>` labels exist
+    labels_raw = _run_checked(
+        run,
+        [
+            "gh",
+            "label",
+            "list",
+            "--repo",
+            owner_repo,
+            "--limit",
+            "200",
+            "--json",
+            "name",
+        ],
+        root,
+    )
+    try:
+        labels_list = json.loads(labels_raw or "[]")
+    except json.JSONDecodeError as exc:
+        raise NitsError(f"failed to parse `gh label list` JSON: {exc.msg}") from exc
+    if not isinstance(labels_list, list):
+        raise NitsError("unexpected non-list JSON returned by `gh label list`")
+    existing_labels = {
+        str(item["name"]).lower()
+        for item in labels_list
+        if isinstance(item, dict) and isinstance(item.get("name"), str)
+    }
+
+    needed_labels: list[str] = []
+    seen_needed: set[str] = set()
+    for nf in parsed_files:
+        file_needs_create = any(
+            row.issue_number is None
+            and row.fingerprint not in issues_by_fp
+            and (
+                row.status_bucket == "open"
+                or (backfill_closed and row.status_bucket in {"resolved", "closed"})
+            )
+            for row in nf.rows
+        )
+        if file_needs_create:
+            for lbl in ("nit", f"nit:{nf.category}"):
+                if lbl.lower() not in existing_labels and lbl.lower() not in seen_needed:
+                    seen_needed.add(lbl.lower())
+                    needed_labels.append(lbl)
+
+    for lbl in needed_labels:
+        result.labels_ensured.append(lbl)
+        if not dry_run:
+            color, desc = _label_meta(lbl)
+            _run_checked(
+                run,
+                [
+                    "gh",
+                    "label",
+                    "create",
+                    lbl,
+                    "--repo",
+                    owner_repo,
+                    "--color",
+                    color,
+                    "--description",
+                    desc,
+                    "--force",
+                ],
+                root,
+            )
+            existing_labels.add(lbl.lower())
+
+    def _flush_file(nf: NitsFile) -> None:
+        if no_write or dry_run:
+            return
+        _atomic_write_text(nf.path, render_nits_file(nf))
+        if nf.rel_posix not in result.files_updated:
+            result.files_updated.append(nf.rel_posix)
+
+    def _resolve_issue_by_number(num: int) -> dict[str, Any]:
+        cached = issues_by_num.get(num)
+        if cached is not None:
+            return cached
+        view_raw = _run_checked(
+            run,
+            [
+                "gh",
+                "issue",
+                "view",
+                str(num),
+                "--repo",
+                owner_repo,
+                "--json",
+                "number,state,stateReason,title,body",
+            ],
+            root,
+        )
+        try:
+            viewed = json.loads(view_raw)
+        except json.JSONDecodeError as exc:
+            raise NitsError(f"failed to parse `gh issue view {num}` JSON: {exc.msg}") from exc
+        if not isinstance(viewed, dict) or not isinstance(viewed.get("number"), int):
+            raise NitsError(f"unexpected JSON returned by `gh issue view {num}`")
+        issues_by_num[num] = viewed
+        return viewed
+
+    # 3. Reconcile each nit row
+    for nf in parsed_files:
+        file_dirty = False
+        for row in nf.rows:
+            matched: dict[str, Any] | None = None
+            if row.issue_number is not None:
+                matched = _resolve_issue_by_number(row.issue_number)
+            elif row.fingerprint in issues_by_fp:
+                matched = issues_by_fp[row.fingerprint]
+                matched_num = int(matched["number"])
+                row.issue_number = matched_num
+                row.issue = f"#{matched_num}"
+                file_dirty = True
+                result.linked.append(f"{nf.rel_posix}: #{matched_num} ({row.fingerprint})")
+
+            if matched is not None:
+                num = int(matched["number"])
+                gh_state = str(matched.get("state", "")).upper()
+                if row.status_bucket == "open":
+                    if gh_state == "CLOSED":
+                        result.state_mismatches.append(
+                            f"{nf.rel_posix}: #{num} is CLOSED on GitHub but Open in markdown "
+                            "(not auto-reopened)"
+                        )
+                    else:
+                        result.unchanged += 1
+                elif row.status_bucket in {"resolved", "closed"}:
+                    if gh_state == "OPEN":
+                        reason = "completed" if row.status_bucket == "resolved" else "not planned"
+                        comment = (
+                            f"Resolved in {nf.rel_posix}."
+                            if row.status_bucket == "resolved"
+                            else f"Closed in {nf.rel_posix}."
+                        )
+                        if not dry_run:
+                            _run_checked(
+                                run,
+                                [
+                                    "gh",
+                                    "issue",
+                                    "close",
+                                    str(num),
+                                    "--repo",
+                                    owner_repo,
+                                    "--reason",
+                                    reason,
+                                    "--comment",
+                                    comment,
+                                ],
+                                root,
+                            )
+                            matched["state"] = "CLOSED"
+                        result.closed.append(f"{nf.rel_posix}: #{num} ({reason})")
+                    else:
+                        result.unchanged += 1
+                else:
+                    result.unchanged += 1
+                continue
+
+            # Unmatched row
+            if row.status_bucket == "open":
+                title = _build_issue_title(nf.category, row)
+                if dry_run:
+                    result.created.append(f"{nf.rel_posix}: {title}")
+                    continue
+                body = _build_issue_body(nf, row)
+                out = _run_checked(
+                    run,
+                    [
+                        "gh",
+                        "issue",
+                        "create",
+                        "--repo",
+                        owner_repo,
+                        "--title",
+                        title,
+                        "--body",
+                        body,
+                        "--label",
+                        "nit",
+                        "--label",
+                        f"nit:{nf.category}",
+                    ],
+                    root,
+                )
+                created_num = extract_issue_number(out)
+                if created_num is None:
+                    raise NitsError(
+                        f"unable to parse issue number from `gh issue create` output: {out.strip()!r}"
+                    )
+                created_obj = {
+                    "number": created_num,
+                    "state": "OPEN",
+                    "stateReason": None,
+                    "title": title,
+                    "body": body,
+                }
+                issues_by_num[created_num] = created_obj
+                issues_by_fp[row.fingerprint] = created_obj
+                row.issue_number = created_num
+                row.issue = f"#{created_num}"
+                result.created.append(f"{nf.rel_posix}: #{created_num} {title}")
+                _flush_file(nf)
+                file_dirty = False
+                continue
+
+            if row.status_bucket in {"resolved", "closed"}:
+                if not backfill_closed:
+                    result.skipped_unlinked_closed += 1
+                    continue
+                title = _build_issue_title(nf.category, row)
+                reason = "completed" if row.status_bucket == "resolved" else "not planned"
+                comment = (
+                    f"Resolved in {nf.rel_posix}."
+                    if row.status_bucket == "resolved"
+                    else f"Closed in {nf.rel_posix}."
+                )
+                if dry_run:
+                    result.created.append(f"{nf.rel_posix}: {title}")
+                    result.closed.append(f"{nf.rel_posix}: (new) ({reason})")
+                    continue
+                body = _build_issue_body(nf, row)
+                out = _run_checked(
+                    run,
+                    [
+                        "gh",
+                        "issue",
+                        "create",
+                        "--repo",
+                        owner_repo,
+                        "--title",
+                        title,
+                        "--body",
+                        body,
+                        "--label",
+                        "nit",
+                        "--label",
+                        f"nit:{nf.category}",
+                    ],
+                    root,
+                )
+                created_num = extract_issue_number(out)
+                if created_num is None:
+                    raise NitsError(
+                        f"unable to parse issue number from `gh issue create` output: {out.strip()!r}"
+                    )
+                created_obj = {
+                    "number": created_num,
+                    "state": "OPEN",
+                    "stateReason": None,
+                    "title": title,
+                    "body": body,
+                }
+                issues_by_num[created_num] = created_obj
+                issues_by_fp[row.fingerprint] = created_obj
+                row.issue_number = created_num
+                row.issue = f"#{created_num}"
+                result.created.append(f"{nf.rel_posix}: #{created_num} {title}")
+                # Persist link incrementally before closing so mid-run failures never orphan the link
+                _flush_file(nf)
+                file_dirty = False
+                _run_checked(
+                    run,
+                    [
+                        "gh",
+                        "issue",
+                        "close",
+                        str(created_num),
+                        "--repo",
+                        owner_repo,
+                        "--reason",
+                        reason,
+                        "--comment",
+                        comment,
+                    ],
+                    root,
+                )
+                created_obj["state"] = "CLOSED"
+                result.closed.append(f"{nf.rel_posix}: #{created_num} ({reason})")
+                continue
+
+            result.unchanged += 1
+
+        if file_dirty:
+            _flush_file(nf)
+
+    return result

@@ -44,6 +44,7 @@ from stewardkit.installer import (
     uninstall_repo,
 )
 from stewardkit.markers import MarkerError
+from stewardkit.nits import NitsError, archive_nits, sync_nits_github
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_SUMMARY,
     check_tests_parity,
@@ -474,6 +475,104 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
         )
     _print_table(rows)
     return 0 if report.ok else 1
+
+
+def _cmd_nits_archive(args: argparse.Namespace) -> int:
+    try:
+        res = archive_nits(
+            Path(args.repo),
+            nits_dir=args.nits_dir,
+            dry_run=args.dry_run,
+        )
+    except (ConfigError, NitsError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("nits archive", exc, as_json=args.json)
+
+    if args.json:
+        _emit_json(
+            {
+                "ok": True,
+                "nits_dir": res.nits_dir,
+                "dry_run": res.dry_run,
+                "archived_count": res.archived_count,
+                "deduplicated_count": res.deduplicated_count,
+                "open_remaining": res.open_remaining,
+                "files_updated": list(res.files_updated),
+                "archive_files_updated": list(res.archive_files_updated),
+                "by_category": dict(res.by_category),
+            }
+        )
+        return 0
+
+    prefix = "DRY-RUN" if res.dry_run else "PASS"
+    rows: list[tuple[str, str, str]] = [
+        (
+            prefix,
+            "nits_archive",
+            f"archived={res.archived_count} deduplicated={res.deduplicated_count} "
+            f"open_remaining={res.open_remaining} nits_dir={res.nits_dir}",
+        )
+    ]
+    for cat, count in sorted(res.by_category.items()):
+        rows.append((prefix, f"archive/{cat}.md", f"moved {count} resolved/closed row(s)"))
+    _print_table(rows)
+    return 0
+
+
+def _cmd_nits_sync_github(args: argparse.Namespace) -> int:
+    try:
+        res = sync_nits_github(
+            Path(args.repo),
+            github_repo=args.github_repo,
+            nits_dir=args.nits_dir,
+            include_archive=args.include_archive,
+            backfill_closed=args.backfill_closed,
+            no_write=args.no_write,
+            dry_run=args.dry_run,
+        )
+    except (ConfigError, NitsError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("nits sync-github", exc, as_json=args.json)
+
+    if args.json:
+        _emit_json(
+            {
+                "ok": True,
+                "github_repo": res.github_repo,
+                "nits_dir": res.nits_dir,
+                "dry_run": res.dry_run,
+                "no_write": res.no_write,
+                "labels_ensured": list(res.labels_ensured),
+                "created": list(res.created),
+                "linked": list(res.linked),
+                "closed": list(res.closed),
+                "unchanged": res.unchanged,
+                "skipped_unlinked_closed": res.skipped_unlinked_closed,
+                "state_mismatches": list(res.state_mismatches),
+                "files_updated": list(res.files_updated),
+            }
+        )
+        return 0
+
+    prefix = "DRY-RUN" if res.dry_run else "PASS"
+    rows: list[tuple[str, str, str]] = [
+        (
+            prefix,
+            "nits_sync_github",
+            f"repo={res.github_repo} created={len(res.created)} linked={len(res.linked)} "
+            f"closed={len(res.closed)} unchanged={res.unchanged} "
+            f"skipped_unlinked_closed={res.skipped_unlinked_closed} "
+            f"mismatches={len(res.state_mismatches)}",
+        )
+    ]
+    for item in res.created:
+        rows.append((prefix, "created", item))
+    for item in res.linked:
+        rows.append((prefix, "linked", item))
+    for item in res.closed:
+        rows.append((prefix, "closed", item))
+    for msg in res.state_mismatches:
+        rows.append(("WARN", "state_mismatch", msg))
+    _print_table(rows)
+    return 0
 
 
 def _flatten_config_items(data: dict[str, Any], prefix: str = "") -> list[tuple[str, Any]]:
@@ -1125,6 +1224,70 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output test parity results as JSON.",
     )
     p_tests.set_defaults(func=_cmd_check_tests)
+
+    # nits
+    p_nits = sub.add_parser(
+        "nits",
+        help="Archive resolved/closed categorized nits or sync them one-way to GitHub Issues.",
+    )
+    nits_sub = p_nits.add_subparsers(dest="nits_command", required=True)
+
+    p_nits_arch = nits_sub.add_parser(
+        "archive",
+        help="Move resolved/closed nits from <nits_dir>/<category>.md into <nits_dir>/archive/<category>.md.",
+    )
+    p_nits_arch.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_nits_arch.add_argument(
+        "--nits-dir",
+        default=None,
+        help="Relative nits directory override (default: [stewardkit.docs].nits_dir).",
+    )
+    p_nits_arch.add_argument("--dry-run", action="store_true", help="Preview without writing.")
+    p_nits_arch.add_argument(
+        "--json",
+        action="store_true",
+        help="Output archive results as JSON.",
+    )
+    p_nits_arch.set_defaults(func=_cmd_nits_archive)
+
+    p_nits_gh = nits_sub.add_parser(
+        "sync-github",
+        help="One-way sync categorized nits Markdown tables to GitHub Issues via `gh`.",
+    )
+    p_nits_gh.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_nits_gh.add_argument(
+        "--repo",
+        dest="github_repo",
+        default=None,
+        help="Target GitHub repository in OWNER/REPO format (default: detected from origin remote).",
+    )
+    p_nits_gh.add_argument(
+        "--nits-dir",
+        default=None,
+        help="Relative nits directory override (default: [stewardkit.docs].nits_dir).",
+    )
+    p_nits_gh.add_argument(
+        "--include-archive",
+        action="store_true",
+        help="Also scan <nits_dir>/archive/*.md files.",
+    )
+    p_nits_gh.add_argument(
+        "--backfill-closed",
+        action="store_true",
+        help="Create and immediately close GitHub issues for unlinked resolved/closed nits.",
+    )
+    p_nits_gh.add_argument(
+        "--no-write",
+        action="store_true",
+        help="Do not write `#NN` issue links back to Markdown files.",
+    )
+    p_nits_gh.add_argument("--dry-run", action="store_true", help="Preview without calling mutating `gh` commands or writing files.")
+    p_nits_gh.add_argument(
+        "--json",
+        action="store_true",
+        help="Output GitHub sync results as JSON.",
+    )
+    p_nits_gh.set_defaults(func=_cmd_nits_sync_github)
 
     # doctor
     p_doc = sub.add_parser(
