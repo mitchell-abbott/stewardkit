@@ -6,24 +6,25 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/test-parity-niche-systems-languages` | Dec 5, 2026, 5:54 PM CT | Round 1 Fixes | Round 2 fresh re-review |
+| `feat/test-parity-niche-systems-languages` | Dec 5, 2026, 5:54 PM CT | Sweep Clean | Push & PR (squash merge to main) |
 
 ## Active Branch Steps & Kept Findings
 
 - **Round 1 Frozen Review (`7f2cb38`, Dec 5, 2026, 6:15 PM CT):** Two parallel frozen diff-scoped read-only reviews (`agency-code-reviewer`) + independent triage (`agency-reality-checker`) confirmed **10 kept findings** (`F1` `Bar #4`, `F2`–`F10` `Bar #1` bugs) and **6 out-of-bar nits** (logged in `docs/nits/wording.md` and `docs/nits/coverage.md`).
+- **Round 2 Fresh Re-Review (`82d2d09`, Dec 5, 2026, 6:23 PM CT):** Fresh read-only re-review (`agency-code-reviewer`) verified `F1`–`F10` resolved and cleared with **0 findings**.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `F1` | Keep | Bar #4 (Wrong docs) | Fixed (Round 1) | `skills/steward-{init,intent-bar}/SKILL.md` pointed to relative `docs/configuration.md`; switched to `stewardkit check-tests --help` with dynamic `SUPPORTED_LANGUAGE_SUMMARY`. |
-| `F2` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/zig.py`: `_ZIG_TEST_DECL_RE` missed escaped quotes (`\"`) in co-located Zig test names. |
-| `F3` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/elixir.py`: `_scan_elixir_interp_expr` lacked preceding-char guard on `?`, swallowing `}` in `"ready=#{ready?}"`. |
-| `F4` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/elixir.py`: dot-accessed `.end`/`.do`/`.fn` corrupted `block_stack` and `describe` scoping. |
-| `F5` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/elixir.py`: unanchored `test`/`describe` matched inline expressions (`if test and ok do`, `assert test(...)`). |
-| `F6` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/elixir.py`: uppercase sigil delimiter escapes (`~R/...\/.../`) and inline `"""` in heredocs desynchronized the lexer. |
-| `F7` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/scala.py`: lacked `backtick_identifiers=True` and `BACKTICK_IDENT` handling for JUnit ``@Test def `...` ``. |
-| `F8` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/scala.py`: unconstrained `test`/`it`/`property`/`ignore` matched Scala `apply()` calls (`it("k")`, `it(0)`). |
-| `F9` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/_c_family.py`: Scala custom interpolators (`sql"..."`, `json"..."`, `uri"..."`) with nested quotes swallowed subsequent tests. |
-| `F10` | Keep | Bar #1 (Bug) | Fixed (Round 1) | `src/stewardkit/test_parsers/dart.py`: lacked `nested_block_comments=True`, exposing tests inside nested Dart block comments. |
+| `F1` | Keep | Bar #4 (Wrong docs) | Verified (Round 2) | `skills/steward-{init,intent-bar}/SKILL.md` pointed to relative `docs/configuration.md`; switched to `stewardkit check-tests --help` with dynamic `SUPPORTED_LANGUAGE_SUMMARY`. |
+| `F2` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/zig.py`: `_ZIG_TEST_DECL_RE` missed escaped quotes (`\"`) in co-located Zig test names. |
+| `F3` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/elixir.py`: `_scan_elixir_interp_expr` lacked preceding-char guard on `?`, swallowing `}` in `"ready=#{ready?}"`. |
+| `F4` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/elixir.py`: dot-accessed `.end`/`.do`/`.fn` corrupted `block_stack` and `describe` scoping. |
+| `F5` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/elixir.py`: unanchored `test`/`describe` matched inline expressions (`if test and ok do`, `assert test(...)`). |
+| `F6` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/elixir.py`: uppercase sigil delimiter escapes (`~R/...\/.../`) and inline `"""` in heredocs desynchronized the lexer. |
+| `F7` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/scala.py`: lacked `backtick_identifiers=True` and `BACKTICK_IDENT` handling for JUnit ``@Test def `...` ``. |
+| `F8` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/scala.py`: unconstrained `test`/`it`/`property`/`ignore` matched Scala `apply()` calls (`it("k")`, `it(0)`). |
+| `F9` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/_c_family.py`: Scala custom interpolators (`sql"..."`, `json"..."`, `uri"..."`) with nested quotes swallowed subsequent tests. |
+| `F10` | Keep | Bar #1 (Bug) | Verified (Round 2) | `src/stewardkit/test_parsers/dart.py`: lacked `nested_block_comments=True`, exposing tests inside nested Dart block comments. |
 
 ## Completed Branches
 
