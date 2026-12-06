@@ -11,6 +11,7 @@ from stewardkit.test_parsers._c_family import (
     tokenize_c_family,
 )
 from stewardkit.test_parsers.bats import discover_bats_tests, is_bats_test_file
+from stewardkit.test_parsers.cobol import discover_cobol_tests, is_cobol_test_file
 from stewardkit.test_parsers.cpp import discover_cpp_tests, is_cpp_test_file
 from stewardkit.test_parsers.csharp import discover_csharp_tests, is_csharp_test_file
 from stewardkit.test_parsers.dart import discover_dart_tests, is_dart_test_file
@@ -42,7 +43,9 @@ from stewardkit.test_parsers.registry import (
 from stewardkit.test_parsers.ruby import discover_ruby_tests, is_ruby_test_file
 from stewardkit.test_parsers.rust import discover_rust_tests, is_rust_test_file
 from stewardkit.test_parsers.scala import discover_scala_tests, is_scala_test_file
+from stewardkit.test_parsers.sql import discover_sql_tests, is_sql_test_file
 from stewardkit.test_parsers.swift import discover_swift_tests, is_swift_test_file
+from stewardkit.test_parsers.vbnet import discover_vbnet_tests, is_vbnet_test_file
 from stewardkit.test_parsers.zig import discover_zig_tests, is_zig_test_file
 
 __all__ = [
@@ -56,6 +59,7 @@ __all__ = [
     "Token",
     "UNSUPPORTED_TEST_FILE_RE",
     "discover_bats_tests",
+    "discover_cobol_tests",
     "discover_cpp_tests",
     "discover_csharp_tests",
     "discover_dart_tests",
@@ -72,9 +76,12 @@ __all__ = [
     "discover_ruby_tests",
     "discover_rust_tests",
     "discover_scala_tests",
+    "discover_sql_tests",
     "discover_swift_tests",
+    "discover_vbnet_tests",
     "discover_zig_tests",
     "is_bats_test_file",
+    "is_cobol_test_file",
     "is_cpp_test_file",
     "is_csharp_test_file",
     "is_dart_test_file",
@@ -91,7 +98,9 @@ __all__ = [
     "is_ruby_test_file",
     "is_rust_test_file",
     "is_scala_test_file",
+    "is_sql_test_file",
     "is_swift_test_file",
+    "is_vbnet_test_file",
     "is_zig_test_file",
     "skip_angle_brackets",
     "skip_balanced",
