@@ -1,6 +1,6 @@
 # Configuration & CLI Reference
 
-Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all eight CLI subcommands.
+Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all nine CLI subcommands.
 
 For a quick introduction and install guide, see [README.md](../README.md). For implementation internals, see [docs/how-it-works.md](how-it-works.md).
 
@@ -368,13 +368,13 @@ Out-of-bar notes (wording polish, style, speculative coverage edges, optional re
 
 ## 6. Complete CLI Reference
 
-The `stewardkit` console entry point (`stewardkit --version`) exposes eight subcommands. All eight subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
+The `stewardkit` console entry point (`stewardkit --version`) exposes nine subcommands. All nine subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
 
 ### Upward Repository Discovery
 
 All repo-scoped commands accept an optional `[repo]` path defaulting to `.`:
 - **`config`, `sync`, `uninstall-repo`, `check-tests`, `doctor`** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
-- **`init`** always targets the exact requested directory so nested packages can be initialized independently.
+- **`init` and `nits`** always target the exact requested directory so nested packages can be initialized and maintained independently.
 
 ### 1. `stewardkit install-global`
 
@@ -481,9 +481,70 @@ Run static test-doc parity across all 27 supported languages (Python, JS/TS/TSX,
 | `--doc-readers-only` | `false` | Run only the Python doc-reader scan without requiring `.stewardkit.toml` or `docs/tests.md` (ideal for Global Mode). Mutually exclusive with `--no-doc-reader-check`. |
 | `--json` | `false` | Emit structured JSON output. |
 
-### 8. `stewardkit doctor [repo]`
+### 8. `stewardkit nits {archive, sync-github}`
 
-Run full environment, manifest, install, config, sync, git hygiene, and test-parity diagnostics.
+Archive resolved/closed categorized nits out of active `<nits_dir>/<category>.md` files or synchronize them one-way to GitHub Issues via `gh` (isolated from user and local configs; refuses symlinks and escaping paths via `assert_contained_path`).
+
+#### `stewardkit nits archive [repo]`
+
+Moves `Resolved` / `Done` / `Fixed` / `Completed` and `Closed (by design)` / `Wontfix` / `Dropped` rows from active `<nits_dir>/<category>.md` tables into `<nits_dir>/archive/<category>.md` (deduplicating by issue number or fingerprint while keeping headers, `Open`, and unknown-status rows intact).
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Target repository directory. |
+| `--nits-dir <dir>` | `[stewardkit.docs].nits_dir` | Relative nits directory override. |
+| `--dry-run` | `false` | Preview archive counts without writing files. |
+| `--json` | `false` | Emit structured JSON output. |
+
+#### `stewardkit nits sync-github [repo]`
+
+One-way sync from categorized nits Markdown tables to GitHub Issues using `gh` (creates `nit` + `nit:<category>` labels, embeds a stable 16-hex-char SHA-256 `<!-- stewardkit-nit: <fingerprint> -->` marker, closes resolved/closed issues with `completed` / `not planned` reasons, warns on upstream-closed mismatches without auto-reopening, and incrementally writes `#NN` links into the `Issue` column unless `--no-write` or `--dry-run` is set).
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Target repository directory. |
+| `--repo <OWNER/REPO>` | detected from `origin` | Explicit GitHub repository (`OWNER/REPO`). |
+| `--nits-dir <dir>` | `[stewardkit.docs].nits_dir` | Relative nits directory override. |
+| `--include-archive` | `false` | Also scan `<nits_dir>/archive/*.md` files. |
+| `--backfill-closed` | `false` | Create and immediately close GitHub issues for unlinked resolved/closed nits. |
+| `--no-write` | `false` | Do not write `#NN` issue links back to Markdown files (ideal for CI). |
+| `--dry-run` | `false` | Preview without calling mutating `gh` commands or writing files. |
+| `--json` | `false` | Emit structured JSON output. |
+
+#### Automated PR Merge Sync (`.github/workflows/sync-nits.yml`)
+
+```yaml
+# .github/workflows/sync-nits.yml
+name: Sync Nits to Issues
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+    paths: ["docs/nits/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: sync-nits
+  cancel-in-progress: false
+jobs:
+  sync-nits:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+      - uses: astral-sh/setup-uv@v10.4.1
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: uvx stewardkit nits sync-github --repo "$GITHUB_REPOSITORY" --include-archive --no-write
+```
+
+### 9. `stewardkit doctor [repo]`
+
+Run full environment, manifest, install, config, sync, git hygiene, test-parity, and nits-hygiene diagnostics.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -499,7 +560,7 @@ Run full environment, manifest, install, config, sync, git hygiene, and test-par
 - **`0`**: All checks returned `PASS` or advisory `WARN`.
 - **`1`**: At least one check returned `FAIL` (or a fatal `ConfigError` / invalid path occurred).
 
-#### All 10 Core Diagnostics (+ Conditional `schema_version`)
+#### All 10 Core Diagnostics (+ Conditional `schema_version` & `nits_hygiene`)
 
 | # | Check | Status Semantics |
 | --- | --- | --- |
@@ -514,3 +575,4 @@ Run full environment, manifest, install, config, sync, git hygiene, and test-par
 | 8 | `repo_sync` | `PASS` (`skipped`) in `global` and `excluded` modes; in `project` mode runs `sync_repo(..., check=True)` on shared config (`FAIL` on config error, drift, marker error, symlink, non-UTF-8, or `24,000`-byte cap). |
 | 9 | `git_hygiene` | `PASS` (`skipped`) in `excluded` mode and on non-git folders in `global` mode (`WARN` on non-git in `project` mode). `FAIL` if a `blocked_staged_globs` file is staged (`ACMR`) or `.stewardkit.local.toml` is tracked in git; `WARN` if an existing `.stewardkit.local.toml` is unignored or the working tree is dirty on `git.default_branch`. |
 | 10 | `tests_parity` | `PASS` (`skipped`) in `global`/`excluded` modes or when `bar.require_tests_doc_parity = false`. When enabled in `project` mode: `PASS` on 1:1 parity, `WARN` when tests doc is missing or `unsupported_lang` detected, `FAIL` on symlinks, parity gaps, parse errors, or doc-reader violations. |
+| * | `nits_hygiene` *(project mode, when `docs.nits_dir` enabled)* | `PASS` when `<nits_dir>` does not exist yet or active resolved/closed nit count is `< 10` (`NITS_ARCHIVE_WARN_THRESHOLD`); non-blocking advisory `WARN` suggesting `stewardkit nits archive` at `>= 10`; `FAIL` on symlinks, escapes, or encoding/read errors. |

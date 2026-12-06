@@ -151,6 +151,7 @@ def test_doctor_passes_healthy_repo_and_global_install(tmp_path: Path) -> None:
         "repo_sync": "PASS",
         "git_hygiene": "PASS",
         "tests_parity": "PASS",
+        "nits_hygiene": "PASS",
     }
     names_order = [r.name for r in results]
     assert names_order.index("user_config") + 1 == names_order.index("local_config")

@@ -1,0 +1,558 @@
+"""Unit and integration tests for `stewardkit nits` (`archive`, `sync-github`) and `doctor` `nits_hygiene`."""
+
+from __future__ import annotations
+
+from collections import namedtuple
+from collections.abc import Sequence
+import json
+from pathlib import Path
+import subprocess
+from typing import Any
+
+import pytest
+
+from stewardkit.cli import main
+from stewardkit.config import ConfigError
+from stewardkit.doctor import NITS_ARCHIVE_WARN_THRESHOLD, has_failures, run_doctor
+from stewardkit.installer import init_repo, install_global
+from stewardkit.nits import (
+    NitsError,
+    archive_nits,
+    classify_nit_status,
+    compute_nit_fingerprint,
+    count_nits,
+    extract_issue_number,
+    format_nit_marker,
+    parse_github_remote_url,
+    parse_nits_text,
+    render_nits_file,
+    sync_nits_github,
+)
+from stewardkit.templates import scaffold_nits_readme
+
+_DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
+
+
+def _init_git_repo(repo: Path, branch: str = "feat/nits-demo") -> None:
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", branch], cwd=repo, check=True, capture_output=True)
+
+
+def _make_fake_kit(tmp_path: Path) -> Path:
+    kit = tmp_path / "kit"
+    (kit / ".claude-plugin").mkdir(parents=True)
+    (kit / "rules").mkdir()
+    (kit / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "stewardkit",
+                "description": "Test kit",
+                "suggestedPrompts": ["Prompt 1"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (kit / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "stewardkit", "version": "1.0.0", "skills": "./skills"}),
+        encoding="utf-8",
+    )
+    (kit / "rules" / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+    for skill in ("steward-init", "steward-orchestrate", "steward-sweep", "steward-intent-bar"):
+        sdir = kit / "skills" / skill
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {skill}\ndescription: Test skill\n---\n\n# {skill}\n",
+            encoding="utf-8",
+        )
+    return kit
+
+
+def test_nits_table_parsing_escaped_pipes_statuses_and_stable_fingerprints(tmp_path: Path) -> None:
+    # 1. Status normalization across all documented variants + unknown preservation
+    assert classify_nit_status("`Open`") == "open"
+    assert classify_nit_status(" open ") == "open"
+    for raw in ("`Done`", "`Resolved`", "Fixed (PR #12)", "completed"):
+        assert classify_nit_status(raw) == "resolved"
+    for raw in ("`Wontfix`", "Won't fix (out of scope)", "`Closed (by design)`", "Dropped"):
+        assert classify_nit_status(raw) == "closed"
+    for raw in ("`In Progress`", "Deferred", ""):
+        assert classify_nit_status(raw) == "unknown"
+
+    # 2. Issue number extraction across `#NN`, markdown link, and full URL
+    assert extract_issue_number("#42") == 42
+    assert extract_issue_number("`#7`") == 7
+    assert extract_issue_number("[#123](https://github.com/acme/demo/issues/123)") == 123
+    assert extract_issue_number("https://github.com/acme/demo/issues/456") == 456
+    assert extract_issue_number("—") is None
+    assert extract_issue_number("foo#99") is None
+
+    # 3. 3-column table with escaped `\|`, prose prefix, and trailing suffix preserved byte-faithfully
+    three_col_md = (
+        "# Coverage Nits\n\n"
+        "Intro paragraph.\n\n"
+        "| Status | Location | Note |\n"
+        "| --- | --- | --- |\n"
+        "| `Open` | `src/ruby.py` | Handle `_is_ruby_cond_opener` after `\\|` (logged Dec 5). |\n"
+        "| `Resolved` | `src/cli.py` | Add summary count (logged Dec 5; resolved in PR #9, Dec 6). |\n"
+        "| `Closed (by design)` | `src/sql.py` | Intentional prefix (closed by design). |\n"
+        "| `In Progress` | `src/wip.py` | Keep unknown status untouched. |\n\n"
+        "Trailing notes stay intact.\n"
+    )
+    parsed3 = parse_nits_text(
+        three_col_md,
+        path=tmp_path / "coverage.md",
+        rel_posix="docs/nits/coverage.md",
+        category="coverage",
+    )
+    assert parsed3.has_table
+    assert len(parsed3.rows) == 4
+    assert r"after `\|`" in parsed3.rows[0].note
+    assert [r.status_bucket for r in parsed3.rows] == ["open", "resolved", "closed", "unknown"]
+    assert render_nits_file(parsed3) == three_col_md
+
+    # 4. 4-column table in non-standard column order
+    four_col_md = (
+        "# DX Nits\n\n"
+        "| Location | Issue | Status | Note |\n"
+        "| --- | --- | --- | --- |\n"
+        "| `src/cli.py` | [#15](https://github.com/acme/demo/issues/15) | `Open` | Add flag. |\n"
+    )
+    parsed4 = parse_nits_text(
+        four_col_md,
+        path=tmp_path / "dx.md",
+        rel_posix="docs/nits/dx.md",
+        category="dx",
+    )
+    assert parsed4.has_table
+    assert parsed4.issue_col == 1
+    assert parsed4.rows[0].issue_number == 15
+    assert parsed4.rows[0].status_bucket == "open"
+    assert render_nits_file(parsed4) == four_col_md
+
+    # 5. Fingerprints stay stable across standalone and semicolon-appended lifecycle suffixes
+    fp_open = compute_nit_fingerprint(
+        "coverage",
+        "`src/cli.py`",
+        "Add summary count (logged Dec 5, 2026).",
+    )
+    fp_semi_resolved = compute_nit_fingerprint(
+        "COVERAGE",
+        "src/cli.py",
+        "Add summary count (logged Dec 5, 2026; resolved in PR #9, Dec 6, 2026).",
+    )
+    fp_paren_resolved = compute_nit_fingerprint(
+        "coverage",
+        "src/cli.py",
+        "Add summary count (logged Dec 5, 2026) (resolved in PR #9) (verified Dec 6).",
+    )
+    fp_closed = compute_nit_fingerprint(
+        "coverage",
+        "src/cli.py",
+        "Add summary count (logged Dec 5, 2026; closed by design per owner approval, Dec 6).",
+    )
+    assert len(fp_open) == 16
+    assert fp_open == fp_semi_resolved == fp_paren_resolved == fp_closed
+
+    # 6. Starter scaffold documents optional Issue column, archive, and sync-github generically
+    readme_text = scaffold_nits_readme()
+    for token in (
+        "[stewardkit.docs].nits_dir",
+        "| Status | Issue | Location | Note |",
+        "stewardkit nits archive",
+        "stewardkit nits sync-github",
+        "archive/<category>.md",
+        "Open",
+        "Resolved",
+        "Done",
+        "Closed (by design)",
+        "Wontfix",
+    ):
+        assert token in readme_text
+
+
+def test_nits_archive_moves_resolved_and_closed_rows_idempotently_with_dry_run_and_symlink_guards(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    init_repo(repo, scaffold_docs=True)
+    nits_dir = repo / "docs" / "nits"
+    (nits_dir / "coverage.md").write_text(
+        "# Coverage Nits\n\n"
+        "| Status | Location | Note |\n"
+        "| --- | --- | --- |\n"
+        "| `Open` | `src/a.py` | Still open with `\\|` pipe. |\n"
+        "| `Resolved` | `src/b.py` | Fixed in PR #1 (resolved in PR #1). |\n"
+        "| `Closed (by design)` | `src/c.py` | Intentional (closed by design). |\n"
+        "| `Pending Review` | `src/d.py` | Unknown status must stay active. |\n",
+        encoding="utf-8",
+    )
+    (nits_dir / "dx.md").write_text(
+        "# DX Nits\n\n"
+        "| Status | Issue | Location | Note |\n"
+        "| --- | --- | --- | --- |\n"
+        "| `Done` | #12 | `src/cli.py` | Added parse_errors count. |\n",
+        encoding="utf-8",
+    )
+
+    assert count_nits(repo, "docs/nits") == (1, 3)
+
+    # 1. Dry run reports counts without creating archive/ or modifying active files
+    before_cov = (nits_dir / "coverage.md").read_text(encoding="utf-8")
+    dry = archive_nits(repo, dry_run=True)
+    assert dry.dry_run is True
+    assert dry.archived_count == 3
+    assert dry.open_remaining == 1
+    assert dry.by_category == {"coverage": 2, "dx": 1}
+    assert not (nits_dir / "archive").exists()
+    assert (nits_dir / "coverage.md").read_text(encoding="utf-8") == before_cov
+
+    # 2. Real archive via CLI --json moves resolved/closed rows and preserves active headers + unknown rows
+    assert main(["nits", "archive", str(repo), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["archived_count"] == 3
+    assert payload["open_remaining"] == 1
+    assert set(payload["archive_files_updated"]) == {
+        "docs/nits/archive/coverage.md",
+        "docs/nits/archive/dx.md",
+    }
+
+    active_cov = (nits_dir / "coverage.md").read_text(encoding="utf-8")
+    assert "# Coverage Nits" in active_cov
+    assert "Still open with `\\|` pipe." in active_cov
+    assert "Pending Review" in active_cov
+    assert "Fixed in PR #1" not in active_cov
+    assert "Intentional" not in active_cov
+
+    arch_cov = (nits_dir / "archive" / "coverage.md").read_text(encoding="utf-8")
+    assert "# Archived Coverage Nits" in arch_cov
+    assert "Fixed in PR #1" in arch_cov
+    assert "Intentional" in arch_cov
+
+    active_dx = (nits_dir / "dx.md").read_text(encoding="utf-8")
+    assert active_dx.startswith("# DX Nits\n")
+    assert "#12" not in active_dx
+    arch_dx = (nits_dir / "archive" / "dx.md").read_text(encoding="utf-8")
+    assert "# Archived DX Nits" in arch_dx
+    assert "| Status | Issue | Location | Note |" in arch_dx
+    assert "#12" in arch_dx
+
+    # 3. Re-running archive when 0 archivable rows exist is a zero-op
+    noop = archive_nits(repo)
+    assert noop.archived_count == 0
+    assert noop.files_updated == []
+    assert noop.archive_files_updated == []
+
+    # 4. Re-archiving a duplicate resolved row (same issue #12 or same fingerprint) deduplicates cleanly
+    (nits_dir / "dx.md").write_text(
+        "# DX Nits\n\n"
+        "| Status | Issue | Location | Note |\n"
+        "| --- | --- | --- | --- |\n"
+        "| `Done` | #12 | `src/cli.py` | Added parse_errors count. |\n",
+        encoding="utf-8",
+    )
+    dedup = archive_nits(repo)
+    assert dedup.archived_count == 1
+    assert dedup.deduplicated_count == 1
+    assert (nits_dir / "archive" / "dx.md").read_text(encoding="utf-8").count("#12") == 1
+
+    # 5. Symlinked category file, symlinked archive dir, and escaping --nits-dir are blocked
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Outside\n", encoding="utf-8")
+    (nits_dir / "evil.md").symlink_to(outside)
+    with pytest.raises(ConfigError, match="symlink"):
+        archive_nits(repo)
+    (nits_dir / "evil.md").unlink()
+
+    with pytest.raises(ConfigError):
+        archive_nits(repo, nits_dir="../outside")
+
+
+def test_nits_sync_github_creates_links_closes_backfills_and_supports_no_write_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Remote URL parser supports HTTPS, SCP-style SSH, and ssh:// URLs; rejects non-GitHub
+    assert parse_github_remote_url("https://github.com/acme/steward.git") == "acme/steward"
+    assert parse_github_remote_url("https://github.com/acme/steward/") == "acme/steward"
+    assert parse_github_remote_url("git@github.com:acme/steward.git") == "acme/steward"
+    assert parse_github_remote_url("ssh://git@github.com/acme/steward.git") == "acme/steward"
+    assert parse_github_remote_url("https://gitlab.com/acme/steward.git") is None
+
+    repo = tmp_path / "sync_repo"
+    init_repo(repo, scaffold_docs=True)
+    nits_dir = repo / "docs" / "nits"
+
+    fp_relink = compute_nit_fingerprint("coverage", "`src/relink.py`", "Already on GitHub.")
+    fp_mismatch = compute_nit_fingerprint("coverage", "`src/mismatch.py`", "Closed upstream.")
+    fp_close_res = compute_nit_fingerprint("coverage", "`src/done.py`", "Done locally.")
+    fp_close_wontfix = compute_nit_fingerprint("coverage", "`src/wontfix.py`", "Not planned.")
+
+    (nits_dir / "coverage.md").write_text(
+        "# Coverage Nits\n\n"
+        "| Status | Location | Note |\n"
+        "| --- | --- | --- |\n"
+        "| `Open` | `src/new.py` | Brand new open nit. |\n"
+        "| `Open` | `src/relink.py` | Already on GitHub. |\n"
+        "| `Open` | `src/mismatch.py` | Closed upstream. |\n"
+        "| `Resolved` | `src/done.py` | Done locally (resolved in PR #4). |\n"
+        "| `Closed (by design)` | `src/wontfix.py` | Not planned (closed by design). |\n"
+        "| `Resolved` | `src/unlinked_done.py` | Old resolved nit without issue. |\n",
+        encoding="utf-8",
+    )
+    (nits_dir / "archive").mkdir()
+    (nits_dir / "archive" / "dx.md").write_text(
+        "# Archived DX Nits\n\n"
+        "| Status | Issue | Location | Note |\n"
+        "| --- | --- | --- | --- |\n"
+        "| `Resolved` | #50 | `src/cli.py` | Archived nit still open on GitHub. |\n"
+        "| `Closed (by design)` | | `src/old.py` | Archived unlinked closed nit. |\n",
+        encoding="utf-8",
+    )
+
+    class FakeGH:
+        def __init__(self) -> None:
+            self.next_num = 100
+            self.labels: set[str] = {"bug"}
+            self.issues: dict[int, dict[str, Any]] = {
+                10: {
+                    "number": 10,
+                    "state": "OPEN",
+                    "stateReason": None,
+                    "title": "[nit/coverage] relink",
+                    "body": f"Body\n{format_nit_marker(fp_relink)}\n",
+                },
+                11: {
+                    "number": 11,
+                    "state": "CLOSED",
+                    "stateReason": "COMPLETED",
+                    "title": "[nit/coverage] mismatch",
+                    "body": f"Body\n{format_nit_marker(fp_mismatch)}\n",
+                },
+                12: {
+                    "number": 12,
+                    "state": "OPEN",
+                    "stateReason": None,
+                    "title": "[nit/coverage] done",
+                    "body": f"Body\n{format_nit_marker(fp_close_res)}\n",
+                },
+                13: {
+                    "number": 13,
+                    "state": "OPEN",
+                    "stateReason": None,
+                    "title": "[nit/coverage] wontfix",
+                    "body": f"Body\n{format_nit_marker(fp_close_wontfix)}\n",
+                },
+                # Issue #50 intentionally lacks `nit` label to exercise `gh issue view` fallback
+                50: {
+                    "number": 50,
+                    "state": "OPEN",
+                    "stateReason": None,
+                    "title": "Archived DX issue",
+                    "body": "Manually linked",
+                    "no_nit_label": True,
+                },
+            }
+            self.calls: list[list[str]] = []
+            self.fail_on_create_count: int | None = None
+            self.create_calls = 0
+
+        def __call__(self, cmd: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+            del cwd
+            args = list(cmd)
+            self.calls.append(args)
+            if args[:4] == ["git", "remote", "get-url", "origin"]:
+                return subprocess.CompletedProcess(args, 0, "git@github.com:acme/demo.git\n", "")
+            if args[:3] == ["gh", "issue", "list"]:
+                visible = [v for v in self.issues.values() if not v.get("no_nit_label")]
+                return subprocess.CompletedProcess(args, 0, json.dumps(visible), "")
+            if args[:3] == ["gh", "label", "list"]:
+                data = [{"name": n} for n in sorted(self.labels)]
+                return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+            if args[:3] == ["gh", "label", "create"]:
+                self.labels.add(args[3])
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[:3] == ["gh", "issue", "view"]:
+                num = int(args[3])
+                item = self.issues.get(num)
+                if item is None:
+                    return subprocess.CompletedProcess(args, 1, "", f"issue #{num} not found")
+                return subprocess.CompletedProcess(args, 0, json.dumps(item), "")
+            if args[:3] == ["gh", "issue", "create"]:
+                self.create_calls += 1
+                if self.fail_on_create_count is not None and self.create_calls == self.fail_on_create_count:
+                    return subprocess.CompletedProcess(args, 1, "", "simulated rate limit")
+                num = self.next_num
+                self.next_num += 1
+                title = args[args.index("--title") + 1]
+                body = args[args.index("--body") + 1]
+                self.issues[num] = {
+                    "number": num,
+                    "state": "OPEN",
+                    "stateReason": None,
+                    "title": title,
+                    "body": body,
+                }
+                return subprocess.CompletedProcess(
+                    args, 0, f"https://github.com/acme/demo/issues/{num}\n", ""
+                )
+            if args[:3] == ["gh", "issue", "close"]:
+                num = int(args[3])
+                reason = args[args.index("--reason") + 1]
+                self.issues[num]["state"] = "CLOSED"
+                self.issues[num]["stateReason"] = reason.upper().replace(" ", "_")
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 1, "", f"unexpected cmd: {args}")
+
+    gh = FakeGH()
+
+    # 2. Dry-run performs zero mutating `gh` calls and zero file writes
+    cov_before = (nits_dir / "coverage.md").read_text(encoding="utf-8")
+    dry_res = sync_nits_github(repo, dry_run=True, runner=gh)
+    assert dry_res.github_repo == "acme/demo"
+    assert dry_res.labels_ensured == ["nit", "nit:coverage"]
+    assert len(dry_res.created) == 1
+    assert len(dry_res.linked) == 4
+    assert len(dry_res.closed) == 2
+    assert len(dry_res.state_mismatches) == 1
+    assert dry_res.skipped_unlinked_closed == 1
+    assert dry_res.files_updated == []
+    assert not any(c[:3] in (["gh", "issue", "create"], ["gh", "issue", "close"], ["gh", "label", "create"]) for c in gh.calls)
+    assert (nits_dir / "coverage.md").read_text(encoding="utf-8") == cov_before
+
+    # 3. Real sync with --no-write creates/closes issues on GitHub without editing Markdown
+    gh.calls.clear()
+    no_write_res = sync_nits_github(repo, no_write=True, runner=gh)
+    assert no_write_res.files_updated == []
+    assert len(no_write_res.created) == 1
+    assert "#100" in no_write_res.created[0]
+    assert len(no_write_res.closed) == 2
+    assert gh.issues[12]["stateReason"] == "COMPLETED"
+    assert gh.issues[13]["stateReason"] == "NOT_PLANNED"
+    assert gh.issues[11]["state"] == "CLOSED"  # mismatch NOT auto-reopened
+    assert (nits_dir / "coverage.md").read_text(encoding="utf-8") == cov_before
+
+    # 4. Full sync (writing back `#NN` + upgrading 3-col -> 4-col) with --include-archive & --backfill-closed
+    #    First re-run links #100/#10/#11/#12/#13 via fingerprint (0 duplicate creations for open nit!),
+    #    closes archived #50 via `gh issue view`, and backfills the 2 unlinked closed nits.
+    gh.calls.clear()
+    full_res = sync_nits_github(
+        repo,
+        include_archive=True,
+        backfill_closed=True,
+        runner=gh,
+    )
+    assert len(full_res.created) == 2  # only the 2 unlinked closed nits backfilled (#101, #102)
+    assert len(full_res.linked) == 5  # #100, #10, #11, #12, #13 re-linked by fingerprint!
+    assert len(full_res.closed) == 3  # #50 + #101 + #102
+    assert gh.issues[50]["state"] == "CLOSED"
+    assert gh.issues[101]["state"] == "CLOSED"
+    assert gh.issues[101]["stateReason"] == "COMPLETED"
+    assert gh.issues[102]["state"] == "CLOSED"
+    assert gh.issues[102]["stateReason"] == "NOT_PLANNED"
+    assert set(full_res.files_updated) == {"docs/nits/coverage.md", "docs/nits/archive/dx.md"}
+
+    upgraded_cov = (nits_dir / "coverage.md").read_text(encoding="utf-8")
+    assert "| Status | Issue | Location | Note |" in upgraded_cov
+    for num in ("#100", "#10", "#11", "#12", "#13", "#101"):
+        assert num in upgraded_cov
+
+    # 5. Re-running via CLI `stewardkit nits sync-github --json` is idempotent (0 creates, 0 closes)
+    monkeypatch.setattr("stewardkit.nits._default_runner", gh)
+    assert main(["nits", "sync-github", str(repo), "--include-archive", "--json"]) == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["ok"] is True
+    assert cli_payload["created"] == []
+    assert cli_payload["linked"] == []
+    assert cli_payload["closed"] == []
+    assert len(cli_payload["state_mismatches"]) == 1
+
+    # 6. Incremental write-back preserves first created `#NN` link when a subsequent `gh issue create` fails
+    (nits_dir / "style.md").write_text(
+        "# Style Nits\n\n"
+        "| Status | Location | Note |\n"
+        "| --- | --- | --- |\n"
+        "| `Open` | `src/first.py` | First open nit. |\n"
+        "| `Open` | `src/second.py` | Second open nit triggers failure. |\n",
+        encoding="utf-8",
+    )
+    gh.create_calls = 0
+    gh.fail_on_create_count = 2
+    with pytest.raises(NitsError, match="simulated rate limit"):
+        sync_nits_github(repo, github_repo="acme/demo", runner=gh)
+    style_after = (nits_dir / "style.md").read_text(encoding="utf-8")
+    assert "#103" in style_after  # first link persisted incrementally before second call failed!
+
+
+def test_doctor_nits_hygiene_warns_when_resolved_nits_exceed_threshold_and_blocks_symlinks(
+    tmp_path: Path,
+) -> None:
+    kit = _make_fake_kit(tmp_path)
+    home = tmp_path / "home"
+    install_global(kit_root=kit, home_dir=home, mode="symlink", install_all=True)
+    disk_ok = lambda _p: _DiskUsage(100 * 1024**3, 50 * 1024**3, 50 * 1024**3)
+
+    # 1. Missing nits_dir -> PASS ("no nits directory yet")
+    repo = tmp_path / "repo"
+    init_repo(repo, profile="standard", scaffold_docs=False)
+    _init_git_repo(repo, branch="feat/nits-check")
+    res_none = run_doctor(repo_root=repo, home_dir=home, kit_root=kit, disk_usage_fn=disk_ok)
+    hyg_none = next(r for r in res_none if r.name == "nits_hygiene")
+    assert hyg_none.status == "PASS"
+    assert "no nits directory yet" in hyg_none.detail
+
+    # 2. Below threshold (NITS_ARCHIVE_WARN_THRESHOLD - 1 resolved rows) -> PASS
+    nits_dir = repo / "docs" / "nits"
+    nits_dir.mkdir(parents=True)
+    below_rows = [
+        f"| `Resolved` | `src/f{i}.py` | Nit {i}. |"
+        for i in range(NITS_ARCHIVE_WARN_THRESHOLD - 1)
+    ]
+    (nits_dir / "style.md").write_text(
+        "# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n"
+        "| `Open` | `src/open.py` | Open nit. |\n"
+        + "\n".join(below_rows)
+        + "\n",
+        encoding="utf-8",
+    )
+    res_below = run_doctor(repo_root=repo, home_dir=home, kit_root=kit, disk_usage_fn=disk_ok)
+    assert not has_failures(res_below)
+    hyg_below = next(r for r in res_below if r.name == "nits_hygiene")
+    assert hyg_below.status == "PASS"
+    assert f"1 open, {NITS_ARCHIVE_WARN_THRESHOLD - 1} resolved/closed" in hyg_below.detail
+
+    # 3. At/above threshold (>= NITS_ARCHIVE_WARN_THRESHOLD) -> advisory WARN (non-blocking)
+    at_rows = [
+        f"| `Resolved` | `src/f{i}.py` | Nit {i}. |"
+        for i in range(NITS_ARCHIVE_WARN_THRESHOLD)
+    ]
+    (nits_dir / "style.md").write_text(
+        "# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n"
+        "| `Open` | `src/open.py` | Open nit. |\n"
+        + "\n".join(at_rows)
+        + "\n",
+        encoding="utf-8",
+    )
+    res_warn = run_doctor(repo_root=repo, home_dir=home, kit_root=kit, disk_usage_fn=disk_ok)
+    assert not has_failures(res_warn)
+    hyg_warn = next(r for r in res_warn if r.name == "nits_hygiene")
+    assert hyg_warn.status == "WARN"
+    assert "stewardkit nits archive" in hyg_warn.detail
+    assert f"{NITS_ARCHIVE_WARN_THRESHOLD} resolved/closed" in hyg_warn.detail
+
+    # 4. Symlinked docs/nits -> FAIL
+    outside_nits = tmp_path / "outside_nits"
+    outside_nits.mkdir()
+    (nits_dir / "style.md").unlink()
+    nits_dir.rmdir()
+    nits_dir.symlink_to(outside_nits)
+    res_sym = run_doctor(repo_root=repo, home_dir=home, kit_root=kit, disk_usage_fn=disk_ok)
+    hyg_sym = next(r for r in res_sym if r.name == "nits_hygiene")
+    assert hyg_sym.status == "FAIL"
+    assert "symlink" in hyg_sym.detail

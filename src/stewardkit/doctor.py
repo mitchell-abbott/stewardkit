@@ -37,11 +37,14 @@ from stewardkit.harnesses import (
     resolve_harness_paths,
 )
 from stewardkit.installer import MANAGED_SKILL_NAMES, _is_kit_root, find_kit_root, sync_repo
+from stewardkit.nits import count_nits
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_SUMMARY,
     check_tests_parity,
     find_unsupported_language_test_files,
 )
+
+NITS_ARCHIVE_WARN_THRESHOLD = 10
 
 
 @dataclass(frozen=True)
@@ -895,6 +898,30 @@ def _check_specialists(
     )
 
 
+def _check_nits_hygiene(repo_root: Path, cfg: WorkflowConfig) -> CheckResult:
+    nits_dir = cfg.docs.nits_dir
+    try:
+        abs_dir = assert_contained_path(repo_root / nits_dir, repo_root, allow_symlinks=False)
+        if not abs_dir.exists():
+            return CheckResult("nits_hygiene", "PASS", f"no nits directory yet ({nits_dir})")
+        open_count, archivable_count = count_nits(repo_root, nits_dir)
+    except (ConfigError, OSError, UnicodeDecodeError) as exc:
+        return CheckResult("nits_hygiene", "FAIL", str(exc))
+
+    if archivable_count >= NITS_ARCHIVE_WARN_THRESHOLD:
+        return CheckResult(
+            "nits_hygiene",
+            "WARN",
+            f"{archivable_count} resolved/closed nit(s) in {nits_dir} ({open_count} open); "
+            f"run `stewardkit nits archive` to move them to {nits_dir}/archive/",
+        )
+    return CheckResult(
+        "nits_hygiene",
+        "PASS",
+        f"{open_count} open, {archivable_count} resolved/closed nit(s) in {nits_dir}",
+    )
+
+
 def run_doctor(
     repo_root: Path,
     home_dir: Path | None = None,
@@ -1032,6 +1059,8 @@ def run_doctor(
             _check_tests_parity(root, effective_cfg),
         ]
     )
+    if effective_cfg.mode == "project" and shared_config_error is None and effective_cfg.docs.nits_dir:
+        checks.append(_check_nits_hygiene(root, effective_cfg))
     return checks
 
 

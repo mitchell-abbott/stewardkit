@@ -292,6 +292,7 @@ In Global Mode, agents respect the repository's existing rules first, infer the 
 - **Co-located tests & multi-language repos:** For co-located test suites (e.g., `src/**/*.test.ts`, `*_test.go`, inline `#[cfg(test)]` Rust modules, `.zig` files), set `tests.roots = ["."]` (build/vendor/VCS dirs like `node_modules`, `target`, `vendor`, `.zig-cache`, `zig-out`, `_build`, `.dart_tool`, `.gradle`, `.terraform`, `bin`, `obj`, and `dist` are skipped automatically). `check-tests` statically parses **Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, PHP, Zig, C/C++, Dart, Gleam, Elixir, Scala, Ruby, Lua, Perl, Bats, PowerShell, R, VB.NET, SQL, COBOL, Terraform/OpenTofu, OPA/Rego, and Helm**; for other languages (such as Haskell `*Test.hs`/`*Spec.hs`, Clojure `*_test.clj`/`*_test.cljs`/`*_test.cljc`, F# `*Test.fs`/`*Tests.fs`, Erlang `*_SUITE.erl`/`*_tests.erl`, Julia `runtests.jl`/`*_test.jl`, Groovy/Spock `*Test.groovy`/`*Spec.groovy`, or Solidity/Foundry `*.t.sol`), keep `bar.require_tests_doc_parity = false` (otherwise `check-tests` and `doctor` emit an advisory `unsupported_lang` warning).
 - **PR-only teams & large repos (directory docs):** Set `docs.findings = ""` to opt out of `docs/findings.md`, and point `docs.intent`, `docs.how_it_works`, or `docs.tests` to directories (e.g., `docs.tests = "docs/tests"` scans all contained `.md` files recursively, skipping `README.md` and symlinks).
 - **Staging guard allowlists (`git.blocked_staged_globs`):** Supports gitignore-style `!` negation entries evaluated in order (last match wins, matching both repo-relative path and basename). By default, `"!.env.example"` follows `".env.*"` so `.env.example` templates remain committable while `.env`, `.env.local`, `.env.production`, and other secret variants stay blocked.
+- **Categorized nits maintenance (`stewardkit nits`):** Run `stewardkit nits archive` to move resolved/closed nits from `<nits_dir>/<category>.md` into `<nits_dir>/archive/<category>.md` (`stewardkit doctor` emits a non-blocking `nits_hygiene` reminder once resolved/closed nits accumulate), and `stewardkit nits sync-github` (with optional `--include-archive`, `--backfill-closed`, `--no-write`, `--dry-run`) to mirror nits one-way to GitHub Issues via `gh`.
 - **Clean uninstall:** `stewardkit uninstall-repo --remove-config` strips managed blocks from a repo (preserving user content and deleting kit-only files); `stewardkit install-global --uninstall` removes only `stewardkit` global assets without touching user skills.
 
 ### Pre-Commit & Consumer GitHub Actions CI
@@ -322,7 +323,7 @@ jobs:
       - run: uvx stewardkit doctor --allow-missing-specialists --json
 ```
 
-*(All 8 CLI subcommands support `--json`; `sync`, `uninstall-repo`, and `check-tests` ignore user and local configs so CI stays strictly isolated.)*
+*(All 9 CLI subcommands support `--json`; `sync`, `uninstall-repo`, `check-tests`, and `nits` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#8-stewardkit-nits-archive-sync-github).)*
 
 ## Security Highlights, Documentation, & License
 

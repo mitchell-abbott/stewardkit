@@ -6,11 +6,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `release/v0.5.0` | Dec 6, 2026, 12:10 PM CT | Clean (0 kept findings across Round 1 frozen review) — opening release PR for v0.5.0 | Owner merge of release/v0.5.0 PR, then tag v0.5.0 |
+| `feat/nits-archive-and-github-sync` | Dec 6, 2026, 3:18 PM CT | In progress — implementation, GHA workflow, skills, and docs ready for Round 1 review sweep | Checkpoint & Round 1 frozen review |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`f89f7342`, Dec 6, 2026, 12:14 PM CT):** Frozen read-only review cleared with **0 Bar findings, 0 Nits**. Final verified gates: `pytest` (214 passed), `stewardkit --version` (`0.5.0`), `stewardkit sync --check` (4/4 PASS), `stewardkit check-tests` (175/175 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), `uv build --offline` (wheel & sdist built).
+- Pending Round 1 frozen review on `feat/nits-archive-and-github-sync`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -20,6 +20,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `release/v0.5.0` | Dec 6, 2026, 12:10 PM CT | Dec 6, 2026, 12:58 PM CT | `4e233b9` | Prepared and released v0.5.0 (PR #20) to PyPI, GitHub Releases, and Homebrew tap; cleared Round 1 frozen review with 0 findings. |
 | `chore/sweep-open-nits` | Dec 6, 2026, 10:18 AM CT | Dec 6, 2026, 12:07 PM CT | `3bc0ba0` | Swept 53 open nits across code, tests, templates, and docs and closed 3 intentional design choices by owner approval (PR #19); cleared 3 review rounds (`F1`, `F2` verified, 0 findings on Round 3). |
 | `feat/test-parity-iac-policy-languages` | Dec 5, 2026, 9:34 PM CT | Dec 6, 2026, 10:08 AM CT | `3c36f3c` | Added Terraform/OpenTofu, OPA/Rego, and Helm (`helm-unittest`) static test-parity parsers plus `.terraform/` skip (PR #18); cleared 2 review rounds (`F1`–`F4` verified, 0 findings on Round 2). |
 | `feat/test-parity-enterprise-data-languages` | Dec 5, 2026, 8:52 PM CT | Dec 5, 2026, 9:24 PM CT | `cff558f` | Added VB.NET, SQL (pgTAP/tSQLt), and COBOL (cobolcheck) static test-parity parsers (PR #17); cleared 3 review rounds (`F1`–`F7` and `R2-F1` verified, 0 findings on Round 3). |

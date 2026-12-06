@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Added categorized nits archiving (`stewardkit nits archive` moving resolved/closed rows into `<nits_dir>/archive/<category>.md` with deduplication and symlink containment), idempotent one-way GitHub Issues synchronization (`stewardkit nits sync-github` with stable SHA-256 fingerprint markers, automatic 3-column to 4-column `Issue` link write-back, `--include-archive`, `--backfill-closed`, `--no-write`, and `--dry-run`), a non-blocking `doctor` `nits_hygiene` advisory check (`NITS_ARCHIVE_WARN_THRESHOLD = 10`), and `.github/workflows/sync-nits.yml` to sync merged PRs touching `docs/nits/**` to GitHub Issues.
+
 ## [0.5.0] - 2026-12-06
 
 ### Added
