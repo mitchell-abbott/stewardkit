@@ -6,9 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
 ### Added
 
 - Added the modular pure-stdlib `stewardkit.test_parsers` package and expanded static test-parity discovery (`stewardkit check-tests`) to **27 supported languages** alongside Python and JS/TS/TSX: **Go, Rust, Java, Kotlin, C#, Swift, PHP, Zig, C/C++ (GoogleTest & Catch2/doctest), Dart/Flutter, Gleam (Gleeunit), Elixir (ExUnit), Scala (MUnit/ScalaTest/ZIO Test/JUnit), Ruby (RSpec/Minitest/Rails/InSpec), Lua (busted/LuaUnit), Perl (Test::More/Test2 `subtest` & Test::Class), Bats (Bash), PowerShell (Pester), R (`testthat`), VB.NET (xUnit/NUnit/MSTest), SQL (pgTAP/tSQLt), COBOL (cobolcheck), Terraform/OpenTofu (HCL2/JSON `run` blocks), OPA/Rego (v0/v1 `test_*` rules), and Helm (`helm-unittest` multi-doc `tests:`/`it:`)**, along with expanded co-located test skip directories (including `.terraform/`), per-file `parse_error` surfacing (e.g., invalid `.tftest.json`), and dynamic supported-language advisory warnings in `stewardkit check-tests` and `stewardkit doctor`.
+
+### Changed
+
+- Hardened static test parsers and CLI/documentation ergonomics across the codebase: surfaced `parse_errors=` in the tabular `stewardkit check-tests` summary, clarified `--require-specialist-skills` CLI help text, added C/C++/C# `#error`/`#warning` directive skipping, Ruby/Perl `__END__`/`__DATA__` section and Perl v-string `package` handling, Bats ANSI-C `$'...'` escape decoding and `$$`/`$-` title handling, guarded COBOL fixed-format column-7 `D`/`d` debug-line skipping, Helm YAML scalar/doc-marker hardening, and synced rule wording polish.
 
 ## [0.4.0] - 2026-12-05
 
