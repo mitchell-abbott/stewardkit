@@ -6,11 +6,12 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/hermes-harness-support` | Dec 9, 2026, 11:29 AM CT | Clean (0 kept findings across Round 1 frozen review) — opening PR | Open PR for owner merge |
+| `feat/hermes-harness-support` | Dec 9, 2026, 11:29 AM CT | Clean (0 kept findings across Round 2 fresh re-review; count-agnostic harness phrasing applied) — PR #97 updated for owner merge | Owner merge of PR #97 |
 
 ## Active Branch Steps & Kept Findings
 
 - **Round 1 Frozen Review (`76de1c89`, Dec 9, 2026, 11:37 AM CT):** Fresh read-only frozen review cleared with **0 Bar findings** and 3 non-Bar nits (`N1`–`N3`, logged in `docs/nits/`). Final verified gates: `pytest` (220 passed), `stewardkit sync --check` (4/4 PASS), `stewardkit check-tests` (179/179 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS).
+- **Round 2 Fresh Re-Review (`5a763c75`, Dec 9, 2026, 1:44 PM CT):** Fresh read-only re-review cleared with **0 Bar findings** after owner-directed count-agnostic harness phrasing updates across docs, CLI help, and tests (`N2` resolved in-branch).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
