@@ -6,23 +6,21 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/hermes-harness-support` | Dec 9, 2026, 11:29 AM CT | Clean (0 kept findings across Round 2 fresh re-review; count-agnostic harness phrasing applied) — PR #97 updated for owner merge | Owner merge of PR #97 |
+| `docs/usage-and-runtime-tradeoffs` | Dec 9, 2026, 5:14 PM CT | In progress — usage & runtime trade-offs documented; ready for Round 1 frozen review | Checkpoint & Round 1 frozen review |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`76de1c89`, Dec 9, 2026, 11:37 AM CT):** Fresh read-only frozen review cleared with **0 Bar findings** and 3 non-Bar nits (`N1`–`N3`, logged in `docs/nits/`). Final verified gates: `pytest` (220 passed), `stewardkit sync --check` (4/4 PASS), `stewardkit check-tests` (179/179 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS).
-- **Round 2 Fresh Re-Review (`5a763c75`, Dec 9, 2026, 1:44 PM CT):** Fresh read-only re-review cleared with **0 Bar findings** after owner-directed count-agnostic harness phrasing updates across docs, CLI help, and tests (`N2` resolved in-branch).
+- Pending Round 1 frozen review on `docs/usage-and-runtime-tradeoffs`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `N1` | Drop | Out of Bar (Wording) | Dropped | `docs/configuration.md:386`: Add `$HERMES_HOME` alongside `XDG/%APPDATA%` in the `stewardkit install-global --home` table row — logged in `docs/nits/wording.md`. |
-| `N2` | Drop | Out of Bar (Style) | Resolved (in-branch) | `tests/test_install_global.py:58`: Renamed `test_install_global_symlink_mode_installs_all_ten_harnesses_and_never_touches_config_json` to `test_install_global_symlink_mode_installs_all_supported_harnesses_and_never_touches_config_json` (and matching `docs/tests.md` entry) as part of owner-directed removal of hardcoded harness counts across docs and CLI help. |
-| `N3` | Drop | Out of Bar (Coverage) | Dropped | `tests/test_harnesses.py`, `tests/test_doctor.py`, `tests/test_install_global.py`: Optional Hermes edge-case test additions (escaping-symlink `$HERMES_HOME`, `win32` `$HERMES_HOME` auto-detect, broken/cyclic symlink category dir in `_discover_specialist_skills`, explicit `SOUL.md` symlink refusal) — logged in `docs/nits/coverage.md`. |
+| — | — | — | — | None |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/hermes-harness-support` | Dec 9, 2026, 11:29 AM CT | Dec 9, 2026, 5:10 PM CT | `547954b` | Added Hermes Agent (`hermes`) as a first-class harness (`$HERMES_HOME`, `SOUL.md`, `AGENTS.md`, 2-level category specialist skill discovery) and adopted count-agnostic harness phrasing across docs, CLI, and tests (PR #97); cleared 2 review rounds (0 findings on Round 2). |
 | `feat/nits-archive-and-github-sync` | Dec 6, 2026, 3:18 PM CT | Dec 6, 2026, 4:37 PM CT | `b56749c` | Added `stewardkit nits archive`, `stewardkit nits sync-github`, `doctor` `nits_hygiene`, and `.github/workflows/sync-nits.yml`, backfilled 74 GitHub issues (`#21`–`#94`), and archived 56 resolved/closed nits (PR #95); cleared 2 review rounds (`F1`–`F7`, `B1`–`B4`, `NB3` verified, 0 findings on Round 2). |
 | `release/v0.5.0` | Dec 6, 2026, 12:10 PM CT | Dec 6, 2026, 12:58 PM CT | `4e233b9` | Prepared and released v0.5.0 (PR #20) to PyPI, GitHub Releases, and Homebrew tap; cleared Round 1 frozen review with 0 findings. |
 | `chore/sweep-open-nits` | Dec 6, 2026, 10:18 AM CT | Dec 6, 2026, 12:07 PM CT | `3bc0ba0` | Swept 53 open nits across code, tests, templates, and docs and closed 3 intentional design choices by owner approval (PR #19); cleared 3 review rounds (`F1`, `F2` verified, 0 findings on Round 3). |
