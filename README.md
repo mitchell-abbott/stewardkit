@@ -196,9 +196,20 @@ Choose a preset with `stewardkit init --profile <light|standard|strict>` (defaul
 | `bar.real_cases_only` | `false` | `false` | `false` |
 | `hygiene.max_followups_before_checkin` | `0` | `2` | `2` |
 | `hygiene.allow_overnight_loops` | `false` | `false` | `false` |
+| **Relative usage & latency** | Lowest (single-pass) | Moderate (frozen sweep) | Highest (subagents + strict parity) |
 
-- **Effortless profile switching:** By default, `stewardkit init` omits any of the 8 keys above that match the chosen profile (`--full` writes them all). Editing `profile = "strict"` later switches every omitted key automatically; explicitly written keys stay pinned.
+- **Effortless profile switching:** By default, `stewardkit init` omits any of the 8 config keys above that match the chosen profile (`--full` writes them all). Editing `profile = "strict"` later switches every omitted key automatically; explicitly written keys stay pinned.
 - **When to run `stewardkit sync`:** Only when changing `harnesses`, `antigravity_file`, `junie_legacy_guidelines`, `copilot_apply_to`, or after upgrading `stewardkit`. Changing `profile`, `git.*`, `hygiene.*`, `bar.*`, `docs.*`, or `tests.*` requires **no** `sync` because managed blocks reference `.stewardkit.toml` keys generically. In Project Mode, `stewardkit config` runs a non-blocking read-only drift check (reporting `sync_drift` in `--json` and a `stewardkit sync` reminder in `warnings`, always exiting `0`, skipped in Global/Excluded modes), and `steward-orchestrate` / `steward-sweep` verify `stewardkit sync --check` during pre-flight.
+
+### Usage & Runtime Trade-offs
+
+StewardKit's `standard` and `strict` profiles intentionally spend **more tokens and wall-clock time** than unstructured single-pass prompting. Each delegated subagent opens a fresh context window, and `steward-sweep` runs frozen diff-scoped reviews, independent triage, and fresh re-review rounds until `0 kept findings`—typically ~2–5× the usage and latency of a one-shot edit on non-trivial PRs, in exchange for catching real edge-case bugs before merge.
+
+**How to dial usage & speed down:**
+
+- Use `profile = "light"` for prototypes, scripts, or tight token budgets (single-pass review, skipping `docs/findings.md`, `docs/nits/`, and `docs/tests.md` parity).
+- Set `orchestration_mode = "single-agent"`—even just personally in gitignored `.stewardkit.local.toml` or `~/.config/stewardkit/config.toml`—to keep work in one context window via phased hat-switching instead of spawning subagents.
+- Reserve `strict` for production-critical or shared repositories where thorough multi-round verification outweighs turnaround time.
 
 ## Configuration Overview (3 Files, 4 Layers)
 

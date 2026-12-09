@@ -50,20 +50,25 @@ Layer 4: Local Repo Override              (.stewardkit.local.toml — gitignored
 
 `.stewardkit.toml` is the committed source of truth for team and CI workflow policy. All settings live under `[stewardkit]` and its five sub-tables (`git`, `hygiene`, `bar`, `docs`, `tests`).
 
-### Minimal vs. `--full` Generation & Profile Switching
+### Workflow Profiles, Minimal vs. `--full` Generation, & Usage Trade-offs
 
 By default, `stewardkit init` writes a **minimal** `.stewardkit.toml` that omits any of the **8 profile-governed keys** whose value matches `PROFILE_DEFAULTS[profile]`:
 
-- `orchestration_mode`
-- `require_specialist_skills`
-- `git.delivery_mode`
-- `hygiene.max_followups_before_checkin`
-- `hygiene.allow_overnight_loops`
-- `bar.real_cases_only`
-- `bar.no_test_figures_in_docs`
-- `bar.require_tests_doc_parity`
+| Setting | `light` | `standard` (default) | `strict` |
+| --- | --- | --- | --- |
+| `orchestration_mode` | `"auto"` | `"auto"` | `"subagents"` |
+| `require_specialist_skills` | `false` | `false` | `true` |
+| `git.delivery_mode` | `"direct-merge"` | `"pull-request"` | `"pull-request"` |
+| `bar.require_tests_doc_parity` | `false` | `false` | `true` |
+| `bar.no_test_figures_in_docs` | `false` | `true` | `true` |
+| `bar.real_cases_only` | `false` | `false` | `false` |
+| `hygiene.max_followups_before_checkin` | `0` | `2` | `2` |
+| `hygiene.allow_overnight_loops` | `false` | `false` | `false` |
+| **Relative usage & latency** | Lowest (single-pass) | Moderate (frozen sweep) | Highest (subagents + strict parity) |
 
 Because matching keys are omitted, changing `profile = "standard"` to `profile = "strict"` (or `"light"`) automatically switches all eight profile-governed defaults on the next command. Any key you write explicitly in `.stewardkit.toml` stays pinned even if you switch `profile` later. Pass `--full` to `stewardkit init` if you prefer to materialize all eight keys explicitly up front.
+
+> **Usage & runtime trade-offs:** `standard` and `strict` profiles trade higher token usage and wall-clock latency (typically ~2–5× a one-shot edit on non-trivial PRs due to fresh subagent contexts and multi-round frozen review sweeps) for catching real bugs before merge. To reduce usage and turnaround time, choose `profile = "light"` for prototypes or tight token budgets, or set `orchestration_mode = "single-agent"` (personally in gitignored `.stewardkit.local.toml` or `~/.config/stewardkit/config.toml`) to stay in a single context window via phased hat-switching.
 
 ### When Do I Need to Run `stewardkit sync`?
 
