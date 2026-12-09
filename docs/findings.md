@@ -15,7 +15,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
 | `N1` | Drop | Out of Bar (Wording) | Dropped | `docs/configuration.md:386`: Add `$HERMES_HOME` alongside `XDG/%APPDATA%` in the `stewardkit install-global --home` table row — logged in `docs/nits/wording.md`. |
-| `N2` | Drop | Out of Bar (Style) | Dropped | `tests/test_install_global.py:58`: Rename `test_install_global_symlink_mode_installs_all_ten_harnesses_and_never_touches_config_json` (and matching `docs/tests.md` entry) to drop stale `all_ten` wording now that it covers all 11 harnesses — logged in `docs/nits/style.md`. |
+| `N2` | Drop | Out of Bar (Style) | Resolved (in-branch) | `tests/test_install_global.py:58`: Renamed `test_install_global_symlink_mode_installs_all_ten_harnesses_and_never_touches_config_json` to `test_install_global_symlink_mode_installs_all_supported_harnesses_and_never_touches_config_json` (and matching `docs/tests.md` entry) as part of owner-directed removal of hardcoded harness counts across docs and CLI help. |
 | `N3` | Drop | Out of Bar (Coverage) | Dropped | `tests/test_harnesses.py`, `tests/test_doctor.py`, `tests/test_install_global.py`: Optional Hermes edge-case test additions (escaping-symlink `$HERMES_HOME`, `win32` `$HERMES_HOME` auto-detect, broken/cyclic symlink category dir in `_discover_specialist_skills`, explicit `SOUL.md` symlink refusal) — logged in `docs/nits/coverage.md`. |
 
 ## Completed Branches

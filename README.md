@@ -1,6 +1,6 @@
 # StewardKit
 
-**`stewardkit` gives AI coding agents across 11 harnesses one consistent engineering workflow—branch-first discipline, adaptive specialist orchestration, an intent-first quality bar, and frozen read-only review sweeps—without bloating your repositories.** Install the workflow skills globally once per machine, pair them with thin `< 3.5 KB` managed repo shims (or run zero-footprint Global Mode with zero committed files), and enforce everything with a pure-stdlib Python `>=3.11` CLI.
+**`stewardkit` gives AI coding agents across a wide variety of harnesses one consistent engineering workflow—branch-first discipline, adaptive specialist orchestration, an intent-first quality bar, and frozen read-only review sweeps—without bloating your repositories.** Install the workflow skills globally once per machine, pair them with thin `< 3.5 KB` managed repo shims (or run zero-footprint Global Mode with zero committed files), and enforce everything with a pure-stdlib Python `>=3.11` CLI.
 
 [Quickstart](#10-second-quickstart) · [Install Options](#install-options) · [AI Prompts](#ai-prompts-install--upgrade) · [Day-to-Day Workflow](#how-day-to-day-work-feels) · [Profiles](#workflow-profiles) · [Configuration](#configuration-overview-3-files-4-layers) · [Operating Modes](#three-operating-modes) · [Harnesses](#supported-harnesses) · [Recipes](#common-recipes) · [Full Config & CLI Reference](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)
 
@@ -266,7 +266,7 @@ In Global Mode, agents respect the repository's existing rules first, infer the 
 
 ## Supported Harnesses
 
-### First-Class Harnesses (11)
+### First-Class Harnesses
 
 | Harness ID | Global Plugin / Skills Path | Optional Global Rules (`--with-global-rules`) | Repo Shim File(s) |
 | --- | --- | --- | --- |

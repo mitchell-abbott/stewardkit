@@ -874,7 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument(
         "--all",
         action="store_true",
-        help="Install across all 11 supported harnesses instead of only auto-detected ones.",
+        help="Install across all supported harnesses instead of only auto-detected ones.",
     )
     p_inst.add_argument(
         "--mode",

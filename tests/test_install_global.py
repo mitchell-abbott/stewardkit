@@ -55,7 +55,7 @@ def _make_fake_kit(root: Path) -> Path:
     return kit
 
 
-def test_install_global_symlink_mode_installs_all_ten_harnesses_and_never_touches_config_json(
+def test_install_global_symlink_mode_installs_all_supported_harnesses_and_never_touches_config_json(
     tmp_path: Path,
 ) -> None:
     kit = _make_fake_kit(tmp_path)
@@ -893,7 +893,7 @@ def test_install_global_auto_detects_installed_harnesses_avoids_empty_home_pollu
     noop_actions = install_global(kit_root=kit, home_dir=partial_home, uninstall=True)
     assert len(noop_actions) == 1 and noop_actions[0].action == "skip"
 
-    # 3. --all installs all 11 harnesses even on an empty home
+    # 3. --all installs all supported harnesses even on an empty home
     all_home = tmp_path / "all_home"
     all_home.mkdir()
     assert (

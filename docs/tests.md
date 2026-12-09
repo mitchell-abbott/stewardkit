@@ -95,7 +95,7 @@ Every unit test in `stewardkit` paired with the application behavior it protects
 
 ### tests/test_install_global.py
 
-- `test_install_global_symlink_mode_installs_all_ten_harnesses_and_never_touches_config_json`: Symlink-mode global installation registers the Antigravity plugin and bundled workflow skills across all first-class harnesses (including Hermes Agent) idempotently while leaving `~/.gemini/config/config.json` completely untouched.
+- `test_install_global_symlink_mode_installs_all_supported_harnesses_and_never_touches_config_json`: Symlink-mode global installation registers the Antigravity plugin and bundled workflow skills across all first-class harnesses (including Hermes Agent) idempotently while leaving `~/.gemini/config/config.json` completely untouched.
 - `test_install_global_copy_mode_is_idempotent_and_excludes_git_and_pycache`: Copy-mode global installation copies plugin and skill trees idempotently while excluding repository metadata and Python bytecode caches.
 - `test_install_global_codex_also_links_dot_codex_skills_when_dir_exists`: Global installation for Codex populates `~/.codex/skills` in addition to `~/.agents/skills` when `~/.codex` already exists.
 - `test_install_global_with_global_rules_upserts_managed_blocks_preserving_user_rules`: Enabling `with_global_rules` upserts managed workflow blocks into global harness rules files across all supported harnesses (including Hermes `SOUL.md`) while preserving existing personal rules and persona prose verbatim and stripping only managed blocks on uninstall.
