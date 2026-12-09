@@ -6,11 +6,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `docs/usage-and-runtime-tradeoffs` | Dec 9, 2026, 5:14 PM CT | Clean (0 kept findings across Round 1 frozen review) — opening PR | Open PR for owner merge |
+| `feat/expanded-harness-support` | Dec 9, 2026, 5:26 PM CT | Clean (0 kept findings across Round 1 frozen review) — opening PR | Open PR for owner merge |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`26ad1c80`, Dec 9, 2026, 5:17 PM CT):** Fresh read-only frozen review cleared with **0 Bar findings**. Final verified gates: `pytest` (220 passed), `stewardkit sync --check` (4/4 PASS), `stewardkit check-tests` (179/179 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS).
+- **Round 1 Frozen Review (`25d290a`, Dec 9, 2026, 5:39 PM CT):** Fresh read-only frozen review cleared with **0 Bar findings** (2 non-Bar nits logged in `docs/nits/wording.md` and `docs/nits/coverage.md`). Final verified gates: `pytest` (238 passed), `stewardkit sync --check` (5/5 PASS including `GEMINI.md`), `stewardkit check-tests` (182/182 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -20,6 +20,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `docs/usage-and-runtime-tradeoffs` | Dec 9, 2026, 5:14 PM CT | Dec 9, 2026, 5:23 PM CT | `f9c3f9c` | Documented workflow token usage & runtime trade-offs and tuning dials (`profile = "light"`, `orchestration_mode = "single-agent"`) in `README.md` and `docs/configuration.md` (PR #100); cleared Round 1 frozen review with 0 findings. |
 | `feat/hermes-harness-support` | Dec 9, 2026, 11:29 AM CT | Dec 9, 2026, 5:10 PM CT | `547954b` | Added Hermes Agent (`hermes`) as a first-class harness (`$HERMES_HOME`, `SOUL.md`, `AGENTS.md`, 2-level category specialist skill discovery) and adopted count-agnostic harness phrasing across docs, CLI, and tests (PR #97); cleared 2 review rounds (0 findings on Round 2). |
 | `feat/nits-archive-and-github-sync` | Dec 6, 2026, 3:18 PM CT | Dec 6, 2026, 4:37 PM CT | `b56749c` | Added `stewardkit nits archive`, `stewardkit nits sync-github`, `doctor` `nits_hygiene`, and `.github/workflows/sync-nits.yml`, backfilled 74 GitHub issues (`#21`–`#94`), and archived 56 resolved/closed nits (PR #95); cleared 2 review rounds (`F1`–`F7`, `B1`–`B4`, `NB3` verified, 0 findings on Round 2). |
 | `release/v0.5.0` | Dec 6, 2026, 12:10 PM CT | Dec 6, 2026, 12:58 PM CT | `4e233b9` | Prepared and released v0.5.0 (PR #20) to PyPI, GitHub Releases, and Homebrew tap; cleared Round 1 frozen review with 0 findings. |
