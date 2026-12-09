@@ -831,6 +831,39 @@ def _check_tests_parity(repo_root: Path, cfg: WorkflowConfig) -> CheckResult:
     )
 
 
+def _discover_specialist_skills(sdir: Path, managed: frozenset[str]) -> set[str]:
+    """Return non-managed specialist skill names in `sdir` (flat `<skill>/SKILL.md` or 2-level `<category>/<skill>/SKILL.md`)."""
+    found: set[str] = set()
+    try:
+        if not sdir.is_dir():
+            return found
+        children = sorted(sdir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return found
+
+    for child in children:
+        if child.name in managed or child.name.startswith("."):
+            continue
+        try:
+            if not child.is_dir():
+                continue
+            if (child / "SKILL.md").is_file():
+                found.add(child.name)
+                continue
+            grandchildren = sorted(child.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for grandchild in grandchildren:
+            if grandchild.name in managed or grandchild.name.startswith("."):
+                continue
+            try:
+                if grandchild.is_dir() and (grandchild / "SKILL.md").is_file():
+                    found.add(grandchild.name)
+            except OSError:
+                continue
+    return found
+
+
 def _check_specialists(
     home_dir: Path,
     cfg: WorkflowConfig,
@@ -851,13 +884,9 @@ def _check_specialists(
             continue
         paths = resolve_harness_paths(spec, home=home_dir)
         for sdir in paths.specialist_skill_dirs:
-            if not sdir.is_dir():
-                continue
-            for child in sorted(sdir.iterdir()):
-                if child.name in managed or child.name.startswith("."):
-                    continue
-                if child.is_dir() and (child / "SKILL.md").is_file():
-                    found_by_harness.setdefault(harness, set()).add(child.name)
+            skills_in_dir = _discover_specialist_skills(sdir, managed)
+            if skills_in_dir:
+                found_by_harness.setdefault(harness, set()).update(skills_in_dir)
 
     if found_by_harness:
         unique_skills = {s for names in found_by_harness.values() for s in names}

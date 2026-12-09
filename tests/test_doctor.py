@@ -162,7 +162,7 @@ def test_doctor_passes_healthy_repo_and_global_install(tmp_path: Path) -> None:
     manifest = next(r for r in results if r.name == "kit_manifests")
     assert "4 skill(s)" in manifest.detail
     global_res = next(r for r in results if r.name == "global_install")
-    for harness_id in ("opencode", "pi", "qwen", "deepseek", "goose"):
+    for harness_id in ("opencode", "pi", "qwen", "deepseek", "goose", "hermes"):
         assert harness_id in global_res.detail
 
 
@@ -589,6 +589,7 @@ def test_doctor_rejects_negative_nan_and_inf_min_free_disk_gb_override(tmp_path:
         ("qwen", ".qwen/skills"),
         ("deepseek", ".dsh/skills"),
         ("goose", ".config/goose/skills"),
+        ("hermes", ".hermes/skills"),
     ],
 )
 def test_doctor_detects_extended_harnesses_global_install_and_user_specialists(
@@ -606,6 +607,27 @@ def test_doctor_detects_extended_harnesses_global_install_and_user_specialists(
         f"---\nname: my-{harness_id}-specialist\ndescription: Custom {harness_id} specialist\n---\n",
         encoding="utf-8",
     )
+    if harness_id == "hermes":
+        # Hermes also organizes skills 2 levels deep (`<category>/<skill>/SKILL.md`),
+        # while hidden directories and managed `steward-*` skills must be ignored.
+        nested_spec = home / skills_rel / "research" / "arxiv"
+        nested_spec.mkdir(parents=True)
+        (nested_spec / "SKILL.md").write_text(
+            "---\nname: arxiv\ndescription: Nested research skill\n---\n",
+            encoding="utf-8",
+        )
+        hidden_spec = home / skills_rel / ".git" / "hidden-skill"
+        hidden_spec.mkdir(parents=True)
+        (hidden_spec / "SKILL.md").write_text(
+            "---\nname: hidden-skill\ndescription: Ignored hidden dir\n---\n",
+            encoding="utf-8",
+        )
+        managed_nested = home / skills_rel / "research" / MANAGED_SKILL_NAMES[0]
+        managed_nested.mkdir(parents=True)
+        (managed_nested / "SKILL.md").write_text(
+            f"---\nname: {MANAGED_SKILL_NAMES[0]}\ndescription: Ignored managed skill\n---\n",
+            encoding="utf-8",
+        )
 
     repo = tmp_path / "repo"
     init_repo(repo, harnesses=[harness_id])
@@ -631,6 +653,8 @@ def test_doctor_detects_extended_harnesses_global_install_and_user_specialists(
     spec_res = next(r for r in res_ok if r.name == "specialists")
     assert spec_res.status == "PASS"
     assert harness_id in spec_res.detail
+    if harness_id == "hermes":
+        assert "found 2 user-level specialist skill(s)" in spec_res.detail
 
     # Broken symlink under harness global skills dir must fail global_install
     broken = home / skills_rel / MANAGED_SKILL_NAMES[0]

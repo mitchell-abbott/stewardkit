@@ -1,12 +1,12 @@
 # StewardKit
 
-**`stewardkit` gives AI coding agents across 10 harnesses one consistent engineering workflow—branch-first discipline, adaptive specialist orchestration, an intent-first quality bar, and frozen read-only review sweeps—without bloating your repositories.** Install the workflow skills globally once per machine, pair them with thin `< 3.5 KB` managed repo shims (or run zero-footprint Global Mode with zero committed files), and enforce everything with a pure-stdlib Python `>=3.11` CLI.
+**`stewardkit` gives AI coding agents across 11 harnesses one consistent engineering workflow—branch-first discipline, adaptive specialist orchestration, an intent-first quality bar, and frozen read-only review sweeps—without bloating your repositories.** Install the workflow skills globally once per machine, pair them with thin `< 3.5 KB` managed repo shims (or run zero-footprint Global Mode with zero committed files), and enforce everything with a pure-stdlib Python `>=3.11` CLI.
 
 [Quickstart](#10-second-quickstart) · [Install Options](#install-options) · [AI Prompts](#ai-prompts-install--upgrade) · [Day-to-Day Workflow](#how-day-to-day-work-feels) · [Profiles](#workflow-profiles) · [Configuration](#configuration-overview-3-files-4-layers) · [Operating Modes](#three-operating-modes) · [Harnesses](#supported-harnesses) · [Recipes](#common-recipes) · [Full Config & CLI Reference](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)
 
 ## Why `stewardkit` (Hybrid Distribution)
 
-Teams mix AI coding harnesses (`Antigravity`, `Claude Code`, `Codex`, `Copilot`, `Junie`, `OpenCode`, `Pi`, `Qwen Code`, `DeepSeek Harness`, `Goose`) on the same codebase. Copying specialist skills into repos bloats git history and drifts across tools, while leaving workflow rules in chat lets agents forget them.
+Teams mix AI coding harnesses (`Antigravity`, `Claude Code`, `Codex`, `Copilot`, `Junie`, `OpenCode`, `Pi`, `Qwen Code`, `DeepSeek Harness`, `Goose`, `Hermes Agent`) on the same codebase. Copying specialist skills into repos bloats git history and drifts across tools, while leaving workflow rules in chat lets agents forget them.
 
 - **Global plugin & workflow skills (once per machine):** `stewardkit install-global` installs the dual-native Antigravity + Claude Code plugin and four portable workflow skills (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`) at the user level. User specialist skills stay in your home directory and are **never** copied into repositories (`skills_mode = "global"`).
 - **Thin `< 3.5 KB` managed-block repo shims:** `stewardkit init` writes `.stewardkit.toml` and inserts a compact `<!-- stewardkit:start --> ... <!-- stewardkit:end -->` contract into each enabled harness's rule file—preserving your project-specific rules outside those markers byte-for-byte (including `CRLF`).
@@ -215,7 +215,7 @@ Choose a preset with `stewardkit init --profile <light|standard|strict>` (defaul
 [stewardkit]
 schema_version = 1
 profile = "standard"
-harnesses = ["antigravity", "claude", "codex", "copilot", "junie", "opencode", "pi", "qwen", "deepseek", "goose"]
+harnesses = ["antigravity", "claude", "codex", "copilot", "junie", "opencode", "pi", "qwen", "deepseek", "goose", "hermes"]
 
 [stewardkit.git]
 default_branch = "main"
@@ -266,7 +266,7 @@ In Global Mode, agents respect the repository's existing rules first, infer the 
 
 ## Supported Harnesses
 
-### First-Class Harnesses (10)
+### First-Class Harnesses (11)
 
 | Harness ID | Global Plugin / Skills Path | Optional Global Rules (`--with-global-rules`) | Repo Shim File(s) |
 | --- | --- | --- | --- |
@@ -280,6 +280,7 @@ In Global Mode, agents respect the repository's existing rules first, infer the 
 | `qwen` | `~/.qwen/skills/<skill>` | `~/.qwen/QWEN.md` | `AGENTS.md` |
 | `deepseek` | `~/.dsh/skills/<skill>` | `~/.dsh/AGENTS.md` | `AGENTS.md` |
 | `goose` | `~/.config/goose/skills/<skill>` *(`$XDG_CONFIG_HOME` / `%APPDATA%\Block\goose\config`)* | `~/.config/goose/AGENTS.md` *(XDG / `%APPDATA%`)* | `AGENTS.md` |
+| `hermes` | `~/.hermes/skills/<skill>` *(`$HERMES_HOME`)* | `~/.hermes/SOUL.md` *(`$HERMES_HOME`)* | `AGENTS.md` |
 
 - **t3code** ([t3.codes](https://t3.codes)): Works automatically through its configured underlying provider (`Codex`, `Claude Code`, `OpenCode`, `Pi`, `Antigravity`).
 - **Odysseus** ([github.com/odysseus-dev/odysseus](https://github.com/odysseus-dev/odysseus)): All 4 `skills/*/SKILL.md` files use Odysseus's 4 standard headings (`When to use`, `Procedure`, `Pitfalls`, `Verification`) for direct import; copy `rules/AGENTS.md` as the system prompt.
