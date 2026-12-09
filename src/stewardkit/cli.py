@@ -16,6 +16,7 @@ from stewardkit.config import (
     LOCAL_CONFIG_FILENAME,
     VALID_CLOCK_FORMATS,
     VALID_DELIVERY_MODES,
+    VALID_HARNESSES,
     VALID_MERGE_STRATEGIES,
     VALID_ORCHESTRATION_MODES,
     VALID_PROFILES,
@@ -869,7 +870,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument(
         "--harnesses",
         nargs="+",
-        help="Target harnesses (antigravity, claude, codex, copilot, junie, opencode, pi, qwen, deepseek, goose, hermes).",
+        help=f"Target harnesses ({', '.join(VALID_HARNESSES)}).",
     )
     p_inst.add_argument(
         "--all",
@@ -916,7 +917,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--harnesses",
         nargs="+",
-        help="Enabled harnesses (antigravity, claude, codex, copilot, junie, opencode, pi, qwen, deepseek, goose, hermes).",
+        help=f"Enabled harnesses ({', '.join(VALID_HARNESSES)}).",
     )
     p_init.add_argument(
         "--antigravity-file",

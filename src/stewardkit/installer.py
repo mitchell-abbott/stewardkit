@@ -761,9 +761,8 @@ def install_global(
             continue
 
         skill_roots = [paths.global_dir]
-        if harness == "codex" and paths.global_alt_dir is not None:
-            if (home / ".codex").exists():
-                skill_roots.append(paths.global_alt_dir)
+        if paths.global_alt_dir is not None and paths.global_alt_dir.parent.is_dir():
+            skill_roots.append(paths.global_alt_dir)
 
         for sroot in skill_roots:
             for skill_dir in skills:

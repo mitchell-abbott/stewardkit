@@ -92,8 +92,9 @@ profile = "standard"                   # "light" | "standard" | "strict"
 # orchestration_mode = "auto"          # Omitted in minimal output when matching profile
 # require_specialist_skills = false    # Omitted in minimal output when matching profile
 harnesses = [
-  "antigravity", "claude", "codex", "copilot", "junie",
-  "opencode", "pi", "qwen", "deepseek", "goose", "hermes",
+  "antigravity", "claude", "codex", "copilot", "junie", "opencode", "pi",
+  "qwen", "deepseek", "goose", "hermes", "cursor", "windsurf", "gemini",
+  "cline", "roo", "amp", "kiro", "factory",
 ]
 antigravity_file = "AGENTS.md"         # "AGENTS.md" | "GEMINI.md"
 junie_legacy_guidelines = false        # Set true to also manage .junie/guidelines.md
@@ -150,8 +151,8 @@ ignore_globs = []                      # Globs excluded from discovery & doc-rea
 | `profile` | `str` | `"standard"` (valid: `"light"`, `"standard"`, `"strict"`) | Must be one of `light`, `standard`, `strict`. Governs the 8 profile defaults when those keys are omitted. | Locked to shared (sets Global Mode preset in user config) | `profile = "strict"` |
 | `orchestration_mode` | `str` | `auto` / `auto` / `subagents` | Must be `"auto"`, `"subagents"`, or `"single-agent"`. | **Local & User** | `orchestration_mode = "auto"` |
 | `require_specialist_skills` | `bool` | `false` / `false` / `true` | Boolean. Matched user-installed specialist `SKILL.md` files are always bound when delegating (loaded on entry and cited, without unrelated-skill stretching or silent fallback). When `true`, an unmatched task domain pauses for owner approval (instead of proceeding after an explicit warning when `false`), and `doctor` `specialists` fails when zero user-level specialist skills exist unless `--allow-missing-specialists` is passed. | Locked to shared (allowed in user config for Global Mode) | `require_specialist_skills = true` |
-| `harnesses` | `list[str]` | All supported IDs (`antigravity`, `claude`, `codex`, `copilot`, `junie`, `opencode`, `pi`, `qwen`, `deepseek`, `goose`, `hermes`) | Non-empty list of valid harness IDs (case-insensitive, deduplicated). *(Hermes Agent reads repo `AGENTS.md` natively, and prioritizes `.hermes.md` / `HERMES.md` or `AGENTS.override.md` if present in a repository.)* | Locked to shared *(triggers `sync`)* | `harnesses = ["claude", "codex", "copilot"]` |
-| `antigravity_file` | `str` | `"AGENTS.md"` (all profiles) | Must be `"AGENTS.md"` or `"GEMINI.md"`. Enforces Antigravity's `24,000`-byte cap on the target file. | Locked to shared *(triggers `sync`)* | `antigravity_file = "GEMINI.md"` |
+| `harnesses` | `list[str]` | All supported IDs (`antigravity`, `claude`, `codex`, `copilot`, `junie`, `opencode`, `pi`, `qwen`, `deepseek`, `goose`, `hermes`, `cursor`, `windsurf`, `gemini`, `cline`, `roo`, `amp`, `kiro`, `factory`) | Non-empty list of valid harness IDs (case-insensitive, deduplicated). *(Hermes Agent reads repo `AGENTS.md` natively, and prioritizes `.hermes.md` / `HERMES.md` or `AGENTS.override.md` if present in a repository.)* | Locked to shared *(triggers `sync`)* | `harnesses = ["claude", "codex", "copilot"]` |
+| `antigravity_file` | `str` | `"AGENTS.md"` (all profiles) | Must be `"AGENTS.md"` or `"GEMINI.md"`. Enforces Antigravity's `24,000`-byte cap on the target file (deduplicating with `gemini` under the cap when set to `"GEMINI.md"`). | Locked to shared *(triggers `sync`)* | `antigravity_file = "GEMINI.md"` |
 | `junie_legacy_guidelines` | `bool` | `false` (all profiles) | Boolean. When `true` and `junie` is enabled, also manages `.junie/guidelines.md` alongside `AGENTS.md`. | Locked to shared *(triggers `sync`)* | `junie_legacy_guidelines = true` |
 | `copilot_apply_to` | `str` | `"**"` (all profiles) | Non-empty trimmed string written into `.github/instructions/stewardkit.instructions.md` YAML frontmatter. | Locked to shared *(triggers `sync`)* | `copilot_apply_to = "src/**"` |
 | `skills_mode` | `str` | `"global"` (all profiles) | Must be `"global"`; any other value raises `ConfigError` so user specialist skills are never copied into repos. | Locked to shared | `skills_mode = "global"` |
@@ -388,8 +389,8 @@ Install or cleanly remove global plugin assets, workflow skills, and optional gl
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--kit-root <dir>` | auto-discovered | Explicit path to a `stewardkit` root (defaults to `STEWARDKIT_ROOT`, checkout ancestors, or bundled `stewardkit/_kit_data`). |
-| `--home <dir>` | current home | Override user home directory (sandboxed; ignores out-of-home ambient XDG/`%APPDATA%` vars). |
-| `--harnesses <id ...>` | auto-detected | Explicit harness subset (`antigravity`, `claude`, `codex`, `copilot`, `junie`, `opencode`, `pi`, `qwen`, `deepseek`, `goose`, `hermes`; comma- or space-separated). Mutually exclusive with `--all`. |
+| `--home <dir>` | current home | Override user home directory (sandboxed; ignores out-of-home ambient `$XDG_CONFIG_HOME` / `%APPDATA%` / `$HERMES_HOME` vars). |
+| `--harnesses <id ...>` | auto-detected | Explicit harness subset (`antigravity`, `claude`, `codex`, `copilot`, `junie`, `opencode`, `pi`, `qwen`, `deepseek`, `goose`, `hermes`, `cursor`, `windsurf`, `gemini`, `cline`, `roo`, `amp`, `kiro`, `factory`; comma- or space-separated). Mutually exclusive with `--all`. |
 | `--all` | `false` | Install across all supported harnesses even in an empty home directory. Mutually exclusive with `--harnesses`. |
 | `--mode auto\|symlink\|copy` | `auto` | `auto` uses `copy` on Windows and whenever sourcing from bundled wheel `_kit_data` (preventing dangling symlinks from ephemeral `uvx`/`pipx run` caches), and uses `symlink` with `copy` fallback for local POSIX checkouts. Explicit `--mode symlink` is honored on POSIX and errors with Developer Mode guidance if blocked on Windows. |
 | `--with-global-rules` | `false` | Upsert managed workflow blocks into supported global harness rules files (refuses symlinked files). |

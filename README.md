@@ -6,7 +6,7 @@
 
 ## Why `stewardkit` (Hybrid Distribution)
 
-Teams mix AI coding harnesses (`Antigravity`, `Claude Code`, `Codex`, `Copilot`, `Junie`, `OpenCode`, `Pi`, `Qwen Code`, `DeepSeek Harness`, `Goose`, `Hermes Agent`) on the same codebase. Copying specialist skills into repos bloats git history and drifts across tools, while leaving workflow rules in chat lets agents forget them.
+Teams mix AI coding harnesses (`Antigravity`, `Claude Code`, `Codex`, `Copilot`, `Junie`, `OpenCode`, `Pi`, `Qwen Code`, `DeepSeek Harness`, `Goose`, `Hermes Agent`, `Cursor`, `Windsurf`, `Gemini CLI`, `Cline`, `Roo Code`, `Amp`, `Kiro`, `Factory Droid`) on the same codebase. Copying specialist skills into repos bloats git history and drifts across tools, while leaving workflow rules in chat lets agents forget them.
 
 - **Global plugin & workflow skills (once per machine):** `stewardkit install-global` installs the dual-native Antigravity + Claude Code plugin and four portable workflow skills (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`) at the user level. User specialist skills stay in your home directory and are **never** copied into repositories (`skills_mode = "global"`).
 - **Thin `< 3.5 KB` managed-block repo shims:** `stewardkit init` writes `.stewardkit.toml` and inserts a compact `<!-- stewardkit:start --> ... <!-- stewardkit:end -->` contract into each enabled harness's rule file—preserving your project-specific rules outside those markers byte-for-byte (including `CRLF`).
@@ -226,7 +226,11 @@ StewardKit's `standard` and `strict` profiles intentionally spend **more tokens 
 [stewardkit]
 schema_version = 1
 profile = "standard"
-harnesses = ["antigravity", "claude", "codex", "copilot", "junie", "opencode", "pi", "qwen", "deepseek", "goose", "hermes"]
+harnesses = [
+  "antigravity", "claude", "codex", "copilot", "junie", "opencode", "pi",
+  "qwen", "deepseek", "goose", "hermes", "cursor", "windsurf", "gemini",
+  "cline", "roo", "amp", "kiro", "factory",
+]
 
 [stewardkit.git]
 default_branch = "main"
@@ -292,6 +296,16 @@ In Global Mode, agents respect the repository's existing rules first, infer the 
 | `deepseek` | `~/.dsh/skills/<skill>` | `~/.dsh/AGENTS.md` | `AGENTS.md` |
 | `goose` | `~/.config/goose/skills/<skill>` *(`$XDG_CONFIG_HOME` / `%APPDATA%\Block\goose\config`)* | `~/.config/goose/AGENTS.md` *(XDG / `%APPDATA%`)* | `AGENTS.md` |
 | `hermes` | `~/.hermes/skills/<skill>` *(`$HERMES_HOME`)* | `~/.hermes/SOUL.md` *(`$HERMES_HOME`)* | `AGENTS.md` |
+| `cursor` | `~/.cursor/skills/<skill>` | — | `AGENTS.md` |
+| `windsurf` | `~/.codeium/windsurf/skills/<skill>` *(+ `~/.windsurf/skills/<skill>` if `~/.windsurf` exists)* | `~/.codeium/windsurf/memories/global_rules.md` | `AGENTS.md` |
+| `gemini` | `~/.gemini/skills/<skill>` | `~/.gemini/GEMINI.md` | `GEMINI.md` |
+| `cline` | `~/.cline/skills/<skill>` | — | `AGENTS.md` |
+| `roo` | `~/.roo/skills/<skill>` | `~/.roo/rules/stewardkit.md` | `AGENTS.md` |
+| `amp` | `~/.config/amp/skills/<skill>` *(`$XDG_CONFIG_HOME` / `%APPDATA%\amp`)* | `~/.config/amp/AGENTS.md` *(XDG / `%APPDATA%`)* | `AGENTS.md` |
+| `kiro` | `~/.kiro/skills/<skill>` | `~/.kiro/steering/stewardkit.md` | `AGENTS.md` |
+| `factory` | `~/.factory/skills/<skill>` | `~/.factory/AGENTS.md` | `AGENTS.md` |
+
+- **Disambiguating `~/.gemini` & `GEMINI.md` deduplication:** Auto-detection distinguishes `antigravity` (`~/.gemini/config` or `~/.gemini/antigravity`) from `gemini` (`~/.gemini/skills`, `~/.gemini/extensions`, `~/.gemini/settings.json`, or `~/.gemini/GEMINI.md`) so a bare `~/.gemini` directory triggers neither. When `antigravity_file = "GEMINI.md"`, `antigravity` and `gemini` share a single deduplicated `GEMINI.md` under Antigravity's `24,000`-byte cap.
 
 - **t3code** ([t3.codes](https://t3.codes)): Works automatically through its configured underlying provider (`Codex`, `Claude Code`, `OpenCode`, `Pi`, `Antigravity`).
 - **Odysseus** ([github.com/odysseus-dev/odysseus](https://github.com/odysseus-dev/odysseus)): All 4 `skills/*/SKILL.md` files use Odysseus's 4 standard headings (`When to use`, `Procedure`, `Pitfalls`, `Verification`) for direct import; copy `rules/AGENTS.md` as the system prompt.

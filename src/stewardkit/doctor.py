@@ -450,7 +450,7 @@ def _check_global_install(home_dir: Path, kit_root: Path | None = None) -> Check
             continue
         paths = resolve_harness_paths(spec, home=home_dir)
         roots = [paths.global_dir]
-        if paths.global_alt_dir is not None and (home_dir / ".codex").exists():
+        if paths.global_alt_dir is not None and paths.global_alt_dir.parent.is_dir():
             roots.append(paths.global_alt_dir)
 
         root_present_sets: list[set[str]] = []
