@@ -91,11 +91,7 @@ schema_version = 1                     # Config schema version (>= 1)
 profile = "standard"                   # "light" | "standard" | "strict"
 # orchestration_mode = "auto"          # Omitted in minimal output when matching profile
 # require_specialist_skills = false    # Omitted in minimal output when matching profile
-harnesses = [
-  "antigravity", "claude", "codex", "copilot", "junie", "opencode", "pi",
-  "qwen", "deepseek", "goose", "hermes", "cursor", "windsurf", "gemini",
-  "cline", "roo", "amp", "kiro", "factory",
-]
+harnesses = "all"                      # "all" or an explicit list, e.g. ["claude", "codex"]
 antigravity_file = "AGENTS.md"         # "AGENTS.md" | "GEMINI.md"
 junie_legacy_guidelines = false        # Set true to also manage .junie/guidelines.md
 copilot_apply_to = "**"                # Synced into Copilot scoped instructions frontmatter
@@ -151,7 +147,7 @@ ignore_globs = []                      # Globs excluded from discovery & doc-rea
 | `profile` | `str` | `"standard"` (valid: `"light"`, `"standard"`, `"strict"`) | Must be one of `light`, `standard`, `strict`. Governs the 8 profile defaults when those keys are omitted. | Locked to shared (sets Global Mode preset in user config) | `profile = "strict"` |
 | `orchestration_mode` | `str` | `auto` / `auto` / `subagents` | Must be `"auto"`, `"subagents"`, or `"single-agent"`. | **Local & User** | `orchestration_mode = "auto"` |
 | `require_specialist_skills` | `bool` | `false` / `false` / `true` | Boolean. Matched user-installed specialist `SKILL.md` files are always bound when delegating (loaded on entry and cited, without unrelated-skill stretching or silent fallback). When `true`, an unmatched task domain pauses for owner approval (instead of proceeding after an explicit warning when `false`), and `doctor` `specialists` fails when zero user-level specialist skills exist unless `--allow-missing-specialists` is passed. | Locked to shared (allowed in user config for Global Mode) | `require_specialist_skills = true` |
-| `harnesses` | `list[str]` | All supported IDs (`antigravity`, `claude`, `codex`, `copilot`, `junie`, `opencode`, `pi`, `qwen`, `deepseek`, `goose`, `hermes`, `cursor`, `windsurf`, `gemini`, `cline`, `roo`, `amp`, `kiro`, `factory`) | Non-empty list of valid harness IDs (case-insensitive, deduplicated). *(Hermes Agent reads repo `AGENTS.md` natively, and prioritizes `.hermes.md` / `HERMES.md` or `AGENTS.override.md` if present in a repository.)* | Locked to shared *(triggers `sync`)* | `harnesses = ["claude", "codex", "copilot"]` |
+| `harnesses` | `str \| list[str]` | `"all"` (resolves to all supported IDs: `antigravity`, `claude`, `codex`, `copilot`, `junie`, `opencode`, `pi`, `qwen`, `deepseek`, `goose`, `hermes`, `cursor`, `windsurf`, `gemini`, `cline`, `roo`, `amp`, `kiro`, `factory`) | Accepts `"all"`, `["all"]`, or a non-empty list of valid harness IDs (case-insensitive, deduplicated; cannot mix `"all"` with explicit harness names). *(Hermes Agent reads repo `AGENTS.md` natively, and prioritizes `.hermes.md` / `HERMES.md` or `AGENTS.override.md` if present in a repository.)* | Locked to shared *(triggers `sync`)* | `harnesses = "all"` or `["claude", "codex"]` |
 | `antigravity_file` | `str` | `"AGENTS.md"` (all profiles) | Must be `"AGENTS.md"` or `"GEMINI.md"`. Enforces Antigravity's `24,000`-byte cap on the target file (deduplicating with `gemini` under the cap when set to `"GEMINI.md"`). | Locked to shared *(triggers `sync`)* | `antigravity_file = "GEMINI.md"` |
 | `junie_legacy_guidelines` | `bool` | `false` (all profiles) | Boolean. When `true` and `junie` is enabled, also manages `.junie/guidelines.md` alongside `AGENTS.md`. | Locked to shared *(triggers `sync`)* | `junie_legacy_guidelines = true` |
 | `copilot_apply_to` | `str` | `"**"` (all profiles) | Non-empty trimmed string written into `.github/instructions/stewardkit.instructions.md` YAML frontmatter. | Locked to shared *(triggers `sync`)* | `copilot_apply_to = "src/**"` |
@@ -410,7 +406,7 @@ Initialize `.stewardkit.toml`, managed harness shims, optional `.gitignore` entr
 | `--require-specialist-skills` / `--no-require-specialist-skills` | from profile | Explicitly enable or disable `require_specialist_skills`. |
 | `--delivery-mode pull-request\|direct-merge` | from profile | Override `git.delivery_mode`. |
 | `--require-tests-doc-parity` / `--no-require-tests-doc-parity` | from profile | Explicitly enable or disable `bar.require_tests_doc_parity`. |
-| `--harnesses <id ...>` | all supported | Enabled harnesses (comma- or space-separated). |
+| `--harnesses <id ...>` | `"all"` | Enabled harnesses (`"all"` or comma-/space-separated IDs; cannot mix `"all"` with explicit names). |
 | `--antigravity-file AGENTS.md\|GEMINI.md` | `AGENTS.md` | Antigravity repo rule target file. |
 | `--junie-legacy-guidelines` | `false` | Also manage `.junie/guidelines.md`. |
 | `--copilot-apply-to <glob>` | `**` | `applyTo` YAML frontmatter glob for Copilot scoped instructions. |
@@ -433,7 +429,7 @@ Initialize `.stewardkit.toml`, managed harness shims, optional `.gitignore` entr
 
 ### 3. `stewardkit config [repo]`
 
-Inspect effective operating mode (`project` / `global` / `excluded`), git context, projectless state (including `external_state_dir`), resolved timezone, active user/local overrides, schema and managed-instruction drift warnings, `sync_drift` (`--json`), and per-key provenance. In Project Mode, `config` runs a read-only non-blocking drift check—listing drifted or missing managed instruction files in `sync_drift` (`--json`) and adding an actionable `stewardkit sync` warning (or sync-check error detail) to `warnings` (in both table and `--json` output) while always exiting `0` (skipped with empty `sync_drift` in `--json` in Global and Excluded modes).
+Inspect effective operating mode (`project` / `global` / `excluded`), git context, projectless state (including `external_state_dir`), resolved timezone, active user/local overrides, schema, managed-instruction drift, and legacy default `harnesses` warnings, `sync_drift` (`--json`), and per-key provenance. In Project Mode, `config` runs a read-only non-blocking drift check—listing drifted or missing managed instruction files in `sync_drift` (`--json`) and adding an actionable `stewardkit sync` warning (or sync-check error detail) to `warnings` (in both table and `--json` output)—and emits a non-blocking advisory warning when `.stewardkit.toml` pins a legacy default `harnesses` list (suggesting `stewardkit sync --backfill-harnesses`), while always exiting `0` (skipped with empty `sync_drift` in `--json` in Global and Excluded modes).
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -458,7 +454,8 @@ Idempotently update managed workflow blocks and Copilot `applyTo:` frontmatter f
 | Flag | Default | Description |
 | --- | --- | --- |
 | `repo` | `.` | Target directory (walks upward). |
-| `--check` | `false` | Verify zero drift without writing; exits `1` on drift or errors (for CI / pre-commit). |
+| `--check` | `false` | Verify zero drift without writing; exits `1` on drift or errors (for CI / pre-commit). Mutually exclusive with `--backfill-harnesses`. |
+| `--backfill-harnesses` | `false` | Surgically migrate a historical or full default `harnesses` list in `.stewardkit.toml` to `"all"` before syncing (preserves intentional custom subsets untouched, comments, and `CRLF`; supports `--dry-run`; mutually exclusive with `--check`). |
 | `--dry-run` | `false` | Preview planned actions without writing. |
 | `--json` | `false` | Emit structured JSON output. |
 

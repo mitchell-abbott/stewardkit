@@ -18,6 +18,8 @@ from stewardkit.config import (
     CURRENT_SCHEMA_VERSION,
     DEFAULT_BLOCKED_STAGED_GLOBS,
     DEFAULT_SPECIALIST_CATALOG,
+    HARNESSES_ALL,
+    HISTORICAL_DEFAULT_HARNESS_SETS,
     LOCAL_CONFIG_FILENAME,
     PROFILE_DEFAULTS,
     USER_CONFIG_FILENAME,
@@ -43,11 +45,13 @@ from stewardkit.config import (
     dump_user_config,
     external_state_dir,
     find_repo_root,
+    is_legacy_default_harnesses,
     is_path_excluded,
     load_config,
     load_user_config_data,
     local_config_path_for,
     render_config_toml,
+    replace_toml_harnesses_with_all,
     resolve_config_with_sources,
     resolve_path_strict_cycles,
     resolve_timezone,
@@ -2695,3 +2699,150 @@ def test_require_specialist_skills_profile_defaults_validation_local_lock_and_us
     uc_file.write_text('[stewardkit]\nrequire_specialist_skills = "true"\n', encoding="utf-8")
     with pytest.raises(ConfigError, match="require_specialist_skills must be a boolean"):
         load_user_config_data(home_dir=home, env={}, platform="linux")
+
+
+def test_harnesses_all_shorthand_validation_round_trip_and_legacy_detection(
+    tmp_path: Path,
+) -> None:
+    # 1. Default WorkflowConfig and "all" / ["all"] normalize to VALID_HARNESSES and dump as "all"
+    default_cfg = WorkflowConfig()
+    assert default_cfg.harnesses == list(VALID_HARNESSES)
+    assert f'harnesses = "{HARNESSES_ALL}"' in dump_config(default_cfg)
+
+    for raw_val in ("all", " ALL ", ["all"], ["ALL", "all"], list(VALID_HARNESSES)):
+        cfg = WorkflowConfig(harnesses=raw_val)  # type: ignore[arg-type]
+        assert cfg.harnesses == list(VALID_HARNESSES)
+        assert f'harnesses = "{HARNESSES_ALL}"' in dump_config(cfg)
+        repo = tmp_path / f"rt_{abs(hash(str(raw_val)))}"
+        write_config(repo, cfg)
+        loaded = load_config(repo, include_user=False)
+        assert loaded == cfg
+        assert dump_config(loaded) == dump_config(cfg)
+
+    # Explicit subset round-trips as a TOML array (not "all")
+    subset_cfg = WorkflowConfig(harnesses=["claude", "codex"])
+    subset_dumped = dump_config(subset_cfg)
+    assert 'harnesses = ["claude", "codex"]' in subset_dumped
+    subset_repo = tmp_path / "subset_repo"
+    write_config(subset_repo, subset_cfg)
+    assert load_config(subset_repo, include_user=False) == subset_cfg
+
+    # 2. Invalid string values, empty lists, non-strings, and mixed "all" lists fail closed
+    for bad_val in ("claude", "", "   ", [], [123], ["all", "claude"], ["claude", "all"], ["all", "bogus"]):
+        with pytest.raises(ConfigError):
+            WorkflowConfig(harnesses=bad_val)  # type: ignore[arg-type]
+
+    for idx, toml_snippet in enumerate(
+        (
+            '[stewardkit]\nharnesses = "claude"\n',
+            '[stewardkit]\nharnesses = ""\n',
+            "[stewardkit]\nharnesses = []\n",
+            '[stewardkit]\nharnesses = ["all", "claude"]\n',
+            '[stewardkit]\nharnesses = ["claude", "ALL"]\n',
+            '[stewardkit]\nharnesses = ["all", "unknown_agent"]\n',
+        )
+    ):
+        bad_dir = tmp_path / f"bad_harnesses_{idx}"
+        bad_dir.mkdir()
+        (bad_dir / CONFIG_FILENAME).write_text(toml_snippet, encoding="utf-8")
+        with pytest.raises(ConfigError):
+            load_config(bad_dir, include_user=False)
+
+    # 3. is_legacy_default_harnesses recognizes historical + current full lists only
+    assert len(HISTORICAL_DEFAULT_HARNESS_SETS) >= 3
+    for hist_set in HISTORICAL_DEFAULT_HARNESS_SETS:
+        assert is_legacy_default_harnesses(sorted(hist_set)) is True
+        assert is_legacy_default_harnesses([h.upper() for h in sorted(hist_set, reverse=True)]) is True
+    assert is_legacy_default_harnesses(list(VALID_HARNESSES)) is True
+
+    # Non-legacy values: omitted, "all", ["all"], invalid types, and custom subsets
+    for non_legacy in (
+        None,
+        "all",
+        " ALL ",
+        ["all"],
+        ["ALL"],
+        [],
+        123,
+        ["claude", "codex"],
+        [h for h in sorted(HISTORICAL_DEFAULT_HARNESS_SETS[1]) if h != "copilot"],
+    ):
+        assert is_legacy_default_harnesses(non_legacy) is False
+
+
+def test_replace_toml_harnesses_with_all_preserves_formatting_comments_and_crlf() -> None:
+    # 1. Single-line array with comments and inline comment preserved byte-for-byte
+    single_line = (
+        "# Top comment\n"
+        "[stewardkit]\n"
+        'profile = "strict"\n'
+        '# Keep this note\n'
+        'harnesses = ["antigravity", "claude", "codex", "copilot", "junie"]  # legacy list\n'
+        'antigravity_file = "AGENTS.md"\n'
+    )
+    single_expected = single_line.replace(
+        '["antigravity", "claude", "codex", "copilot", "junie"]',
+        '"all"',
+    )
+    assert replace_toml_harnesses_with_all(single_line) == single_expected
+
+    # 2. Multiline array with CRLF line endings and internal comments preserved
+    multiline_crlf = (
+        "# Header\r\n"
+        "[stewardkit]\r\n"
+        "harnesses = [\r\n"
+        '  "antigravity", # first\r\n'
+        '  "claude",\r\n'
+        '  "codex",\r\n'
+        '  "copilot",\r\n'
+        '  "junie",\r\n'
+        "] # trailing comment\r\n"
+        "\r\n"
+        "[stewardkit.git]\r\n"
+        'default_branch = "main"\r\n'
+    )
+    multiline_out = replace_toml_harnesses_with_all(multiline_crlf)
+    assert multiline_out == (
+        "# Header\r\n"
+        "[stewardkit]\r\n"
+        'harnesses = "all" # trailing comment\r\n'
+        "\r\n"
+        "[stewardkit.git]\r\n"
+        'default_branch = "main"\r\n'
+    )
+    assert "\n" not in multiline_out.replace("\r\n", "")
+
+    # 3. Dotted top-level key and decoy multiline strings / other tables are handled safely
+    dotted = (
+        'stewardkit.profile = "standard"\n'
+        'stewardkit.harnesses = ["antigravity", "claude", "codex", "copilot", "junie"]\n'
+    )
+    assert replace_toml_harnesses_with_all(dotted) == (
+        'stewardkit.profile = "standard"\n'
+        'stewardkit.harnesses = "all"\n'
+    )
+
+    with_multiline_decoy = (
+        "[other]\n"
+        'doc = """\n'
+        "[stewardkit]\n"
+        'harnesses = ["claude"]\n'
+        '"""\n'
+        "raw = '''\n"
+        "[stewardkit]\n"
+        'harnesses = ["codex"]\n'
+        "'''\n"
+        "\n"
+        "[stewardkit]\n"
+        'harnesses = ["antigravity", "claude", "codex", "copilot", "junie"]\n'
+    )
+    rewritten_decoy = replace_toml_harnesses_with_all(with_multiline_decoy)
+    assert 'doc = """\n[stewardkit]\nharnesses = ["claude"]\n"""' in rewritten_decoy
+    assert "raw = '''\n[stewardkit]\nharnesses = [\"codex\"]\n'''" in rewritten_decoy
+    assert rewritten_decoy.endswith('[stewardkit]\nharnesses = "all"\n')
+
+    # 4. Missing key or invalid TOML fails closed with ConfigError
+    with pytest.raises(ConfigError):
+        replace_toml_harnesses_with_all('[stewardkit]\nprofile = "standard"\n')
+    with pytest.raises(ConfigError):
+        replace_toml_harnesses_with_all("not = [valid toml")

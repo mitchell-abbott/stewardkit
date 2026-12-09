@@ -132,7 +132,7 @@ Upgrade my local `stewardkit` installation to the latest version and refresh glo
 
 1. Detect how `stewardkit` is installed on this machine (`uv tool`, Homebrew, `pipx`, `mise`, or `pip`) and upgrade whichever install(s) exist.
 2. Verify `stewardkit --version` reflects the new release.
-3. Run `stewardkit install-global` to refresh the global plugin, `rules/AGENTS.md`, and bundled `steward-*` skills for all detected harnesses (without touching unrelated user skills or config).
+3. Run `stewardkit install-global` to refresh the global plugin, `rules/AGENTS.md`, and bundled `steward-*` skills for all detected harnesses—including any newly supported harnesses now detected on this machine (without touching unrelated user skills or config).
 4. Report the upgraded version, refreshed harnesses, and any warnings.
 ```
 
@@ -141,8 +141,8 @@ Upgrade my local `stewardkit` installation to the latest version and refresh glo
 ```text
 Sync this repository to the latest installed `stewardkit` version on a feature branch (never directly on the default branch), following `steward-orchestrate` and `steward-sweep`:
 
-1. Check `stewardkit --version` and run `stewardkit config` (inspect `warnings` / `--json` `sync_drift`).
-2. Run `stewardkit sync` to update the managed `<!-- stewardkit:start/end -->` blocks across all configured harness instruction files while preserving unmanaged project rules outside the markers byte-for-byte.
+1. Check `stewardkit --version` and run `stewardkit config` (inspect `warnings`—including any legacy default `harnesses` hint—and `--json` `sync_drift`).
+2. Run `stewardkit sync --backfill-harnesses` to safely migrate any previous default `harnesses` list in `.stewardkit.toml` to `harnesses = "all"` (leaving intentional custom subsets untouched) and create/update all managed `<!-- stewardkit:start/end -->` harness instruction shims (including newly supported harnesses) while preserving unmanaged project rules outside the markers byte-for-byte.
 3. Review `.stewardkit.toml` against any new defaults or schema warnings without overwriting intentional project overrides.
 4. If `.pre-commit-config.yaml` or CI workflows exist, update any `stewardkit` hook `rev` to the installed version and ensure headless CI `stewardkit doctor` steps pass `--allow-missing-specialists` when `require_specialist_skills = true`.
 5. Verify `stewardkit sync --check`, `stewardkit doctor`, and (when `bar.require_tests_doc_parity = true`) `stewardkit check-tests`, then run the branch sweep and deliver per `git.delivery_mode` (never merge before all required CI/status checks pass).
@@ -226,11 +226,7 @@ StewardKit's `standard` and `strict` profiles intentionally spend **more tokens 
 [stewardkit]
 schema_version = 1
 profile = "standard"
-harnesses = [
-  "antigravity", "claude", "codex", "copilot", "junie", "opencode", "pi",
-  "qwen", "deepseek", "goose", "hermes", "cursor", "windsurf", "gemini",
-  "cline", "roo", "amp", "kiro", "factory",
-]
+harnesses = "all"        # Or an explicit list, e.g. ["claude", "codex"]
 
 [stewardkit.git]
 default_branch = "main"
