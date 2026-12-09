@@ -6,15 +6,17 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/hermes-harness-support` | Dec 9, 2026, 11:29 AM CT | In progress — Hermes Agent harness, tests, and docs ready for Round 1 review sweep | Checkpoint & Round 1 frozen review |
+| `feat/hermes-harness-support` | Dec 9, 2026, 11:29 AM CT | Clean (0 kept findings across Round 1 frozen review) — opening PR | Open PR for owner merge |
 
 ## Active Branch Steps & Kept Findings
 
-- Pending Round 1 frozen review on `feat/hermes-harness-support`.
+- **Round 1 Frozen Review (`76de1c89`, Dec 9, 2026, 11:37 AM CT):** Fresh read-only frozen review cleared with **0 Bar findings** and 3 non-Bar nits (`N1`–`N3`, logged in `docs/nits/`). Final verified gates: `pytest` (220 passed), `stewardkit sync --check` (4/4 PASS), `stewardkit check-tests` (179/179 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `N1` | Drop | Out of Bar (Wording) | Dropped | `docs/configuration.md:386`: Add `$HERMES_HOME` alongside `XDG/%APPDATA%` in the `stewardkit install-global --home` table row — logged in `docs/nits/wording.md`. |
+| `N2` | Drop | Out of Bar (Style) | Dropped | `tests/test_install_global.py:58`: Rename `test_install_global_symlink_mode_installs_all_ten_harnesses_and_never_touches_config_json` (and matching `docs/tests.md` entry) to drop stale `all_ten` wording now that it covers all 11 harnesses — logged in `docs/nits/style.md`. |
+| `N3` | Drop | Out of Bar (Coverage) | Dropped | `tests/test_harnesses.py`, `tests/test_doctor.py`, `tests/test_install_global.py`: Optional Hermes edge-case test additions (escaping-symlink `$HERMES_HOME`, `win32` `$HERMES_HOME` auto-detect, broken/cyclic symlink category dir in `_discover_specialist_skills`, explicit `SOUL.md` symlink refusal) — logged in `docs/nits/coverage.md`. |
 
 ## Completed Branches
 

@@ -6,3 +6,4 @@ Optional prose, comments, and phrasing polish outside **The Bar** (sweep-exempt;
 | --- | --- | --- | --- |
 | `Open` | #93 | `docs/configuration.md:357` | Section 5 (`docs.nits_dir`) could cross-link Section 6.8 (`stewardkit nits archive`/`sync-github` and optional `Issue` column) (`NB1`, `feat/nits-archive-and-github-sync`, logged Dec 6, 2026, 3:35 PM CT). |
 | `Open` | #94 | `docs/how-it-works.md:146` | `assert_contained_path` caller summary list could also name `nits` alongside `load_config`–`doctor` (already documented at line 187 and `SECURITY.md:20`) (`NB2`, `feat/nits-archive-and-github-sync`, logged Dec 6, 2026, 3:35 PM CT). |
+| `Open` | | `docs/configuration.md:386` | Add `$HERMES_HOME` alongside `XDG/%APPDATA%` in the `stewardkit install-global --home` table row (`feat/hermes-harness-support`, logged Dec 9, 2026, 11:37 AM CT). |
