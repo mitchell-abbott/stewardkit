@@ -6,11 +6,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `docs/usage-and-runtime-tradeoffs` | Dec 9, 2026, 5:14 PM CT | In progress — usage & runtime trade-offs documented; ready for Round 1 frozen review | Checkpoint & Round 1 frozen review |
+| `docs/usage-and-runtime-tradeoffs` | Dec 9, 2026, 5:14 PM CT | Clean (0 kept findings across Round 1 frozen review) — opening PR | Open PR for owner merge |
 
 ## Active Branch Steps & Kept Findings
 
-- Pending Round 1 frozen review on `docs/usage-and-runtime-tradeoffs`.
+- **Round 1 Frozen Review (`26ad1c80`, Dec 9, 2026, 5:17 PM CT):** Fresh read-only frozen review cleared with **0 Bar findings**. Final verified gates: `pytest` (220 passed), `stewardkit sync --check` (4/4 PASS), `stewardkit check-tests` (179/179 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
