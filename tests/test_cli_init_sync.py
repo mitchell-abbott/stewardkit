@@ -15,6 +15,7 @@ from stewardkit.config import (
     LOCAL_CONFIG_FILENAME,
     VALID_HARNESSES,
     ConfigError,
+    WorkflowConfig,
     external_state_dir,
     load_config,
     user_config_path,
@@ -1629,6 +1630,19 @@ def test_cli_init_harnesses_all_and_sync_backfill_harnesses_workflow(
     )
     assert (repo_explicit_all / "GEMINI.md").is_file()
 
+    # Reversed full harness list on `init` canonicalizes to `harnesses = "all"` with zero config warnings
+    repo_rev_all = tmp_path / "repo_rev_all"
+    assert (
+        main(["init", str(repo_rev_all), "--harnesses", ",".join(reversed(VALID_HARNESSES))])
+        == 0
+    )
+    capsys.readouterr()
+    assert f'harnesses = "{HARNESSES_ALL}"' in (repo_rev_all / CONFIG_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert main(["config", str(repo_rev_all), "--home", str(empty_home), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["warnings"] == []
+
     # Mixing "all" with explicit harness names fails closed on `init`
     repo_mixed = tmp_path / "repo_mixed"
     assert main(["init", str(repo_mixed), "--harnesses", "all,claude"]) == 1
@@ -1729,3 +1743,27 @@ def test_cli_init_harnesses_all_and_sync_backfill_harnesses_workflow(
     assert main(["sync", str(sym_repo), "--backfill-harnesses"]) == 1
     assert "symlink" in capsys.readouterr().err
     assert ext_cfg.read_text(encoding="utf-8") == legacy_toml.replace("\r\n", "\n")
+
+    # 5. Pre-validation of new targets (symlink or directory GEMINI.md) fails BEFORE mutating .stewardkit.toml
+    sym_target_repo = tmp_path / "sym_target_repo"
+    sym_target_repo.mkdir()
+    (sym_target_repo / CONFIG_FILENAME).write_bytes(legacy_toml.encode("utf-8"))
+    ext_gemini = outside / "ext_gemini.md"
+    ext_gemini.write_text("# external\n", encoding="utf-8")
+    (sym_target_repo / "GEMINI.md").symlink_to(ext_gemini)
+    assert main(["sync", str(sym_target_repo), "--backfill-harnesses"]) == 1
+    assert "symlink" in capsys.readouterr().err
+    assert (sym_target_repo / CONFIG_FILENAME).read_bytes() == legacy_toml.encode("utf-8")
+    assert ext_gemini.read_text(encoding="utf-8") == "# external\n"
+
+    dir_target_repo = tmp_path / "dir_target_repo"
+    dir_target_repo.mkdir()
+    (dir_target_repo / CONFIG_FILENAME).write_bytes(legacy_toml.encode("utf-8"))
+    (dir_target_repo / "GEMINI.md").mkdir()
+    assert main(["sync", str(dir_target_repo), "--backfill-harnesses"]) == 1
+    assert "regular file" in capsys.readouterr().err
+    assert (dir_target_repo / CONFIG_FILENAME).read_bytes() == legacy_toml.encode("utf-8")
+
+    # Combining explicit cfg with backfill_harnesses=True fails closed with ValueError
+    with pytest.raises(ValueError, match="backfill_harnesses"):
+        sync_repo(legacy_repo, cfg=WorkflowConfig(), backfill_harnesses=True)

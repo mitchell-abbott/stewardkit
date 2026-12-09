@@ -1247,7 +1247,10 @@ class WorkflowConfig:
                     if name not in seen:
                         seen.add(name)
                         normalized.append(name)
-                self.harnesses = normalized
+                if frozenset(normalized) == frozenset(VALID_HARNESSES):
+                    self.harnesses = list(VALID_HARNESSES)
+                else:
+                    self.harnesses = normalized
         else:
             raise ConfigError("harnesses must be 'all' or a non-empty list of harness names")
 
@@ -2858,7 +2861,7 @@ def dump_config(cfg: WorkflowConfig, *, full: bool = False) -> str:
         )
     harnesses_toml = (
         _toml_str(HARNESSES_ALL)
-        if cfg.harnesses == list(VALID_HARNESSES)
+        if frozenset(cfg.harnesses) == frozenset(VALID_HARNESSES)
         else _toml_str_list(cfg.harnesses)
     )
     lines.extend(

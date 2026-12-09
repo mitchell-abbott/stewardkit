@@ -811,17 +811,8 @@ def install_global(
     return actions
 
 
-def backfill_harnesses_config(
-    repo_root: Path,
-    *,
-    dry_run: bool = False,
-) -> tuple[str, str]:
-    """Migrate a legacy default `harnesses` list in `.stewardkit.toml` to `"all"`.
-
-    Returns `(status, detail)` where `status` is `"updated"`, `"unchanged"`, or `"skipped"`.
-    Preserves custom harness subsets without modifying `.stewardkit.toml` and refuses symlinks.
-    """
-    root = resolve_path_strict_cycles(Path(repo_root).expanduser())
+def _plan_harnesses_backfill(root: Path) -> tuple[str, str, Path, bytes | None]:
+    """Plan legacy `harnesses` backfill to `"all"` without writing to disk."""
     cfg_path = assert_contained_path(root / CONFIG_FILENAME, root, allow_symlinks=False)
     if not cfg_path.exists():
         raise ConfigError(f"config file not found: {cfg_path}")
@@ -837,26 +828,48 @@ def backfill_harnesses_config(
     raw_harnesses = wk.get("harnesses") if isinstance(wk, dict) else None
 
     if raw_harnesses is None:
-        return "unchanged", 'harnesses already set to "all"'
+        return "unchanged", 'harnesses already set to "all"', cfg_path, None
     if isinstance(raw_harnesses, str) and raw_harnesses.strip().lower() == HARNESSES_ALL:
-        return "unchanged", 'harnesses already set to "all"'
+        return "unchanged", 'harnesses already set to "all"', cfg_path, None
     if (
         isinstance(raw_harnesses, list)
         and raw_harnesses
         and all(isinstance(h, str) and h.strip().lower() == HARNESSES_ALL for h in raw_harnesses)
     ):
-        return "unchanged", 'harnesses already set to "all"'
+        return "unchanged", 'harnesses already set to "all"', cfg_path, None
 
     if is_legacy_default_harnesses(raw_harnesses):
         updated = replace_toml_harnesses_with_all(raw_text)
-        if not dry_run:
-            _atomic_write_bytes(cfg_path, updated.encode("utf-8"))
-        return "updated", 'migrated legacy default harnesses list to "all"'
+        return (
+            "updated",
+            'migrated legacy default harnesses list to "all"',
+            cfg_path,
+            updated.encode("utf-8"),
+        )
 
     return (
         "skipped",
         'custom harnesses subset preserved; set harnesses = "all" in .stewardkit.toml to opt in',
+        cfg_path,
+        None,
     )
+
+
+def backfill_harnesses_config(
+    repo_root: Path,
+    *,
+    dry_run: bool = False,
+) -> tuple[str, str]:
+    """Migrate a legacy default `harnesses` list in `.stewardkit.toml` to `"all"`.
+
+    Returns `(status, detail)` where `status` is `"updated"`, `"unchanged"`, or `"skipped"`.
+    Preserves custom harness subsets without modifying `.stewardkit.toml` and refuses symlinks.
+    """
+    root = resolve_path_strict_cycles(Path(repo_root).expanduser())
+    status, detail, cfg_path, updated_bytes = _plan_harnesses_backfill(root)
+    if not dry_run and updated_bytes is not None:
+        _atomic_write_bytes(cfg_path, updated_bytes)
+    return status, detail
 
 
 def sync_repo(
@@ -869,11 +882,15 @@ def sync_repo(
     """Idempotently sync managed workflow blocks across all configured repo targets."""
     if backfill_harnesses and check:
         raise ValueError("cannot combine --check with --backfill-harnesses")
+    if backfill_harnesses and cfg is not None:
+        raise ValueError("cannot combine explicit cfg with backfill_harnesses=True")
     root = resolve_path_strict_cycles(Path(repo_root).expanduser())
     bf_status: str | None = None
     bf_detail = ""
+    bf_cfg_path: Path | None = None
+    bf_bytes: bytes | None = None
     if backfill_harnesses:
-        bf_status, bf_detail = backfill_harnesses_config(root, dry_run=dry_run)
+        bf_status, bf_detail, bf_cfg_path, bf_bytes = _plan_harnesses_backfill(root)
     if cfg is not None:
         config = cfg
     else:
@@ -881,7 +898,7 @@ def sync_repo(
         if not (cfg_candidate.is_symlink() or cfg_candidate.exists()):
             raise ConfigError(f"config file not found: {cfg_candidate}")
         config = load_config(root, include_local=False, include_user=False)
-        if bf_status == "updated" and dry_run:
+        if bf_status == "updated":
             config.harnesses = list(VALID_HARNESSES)
     report = SyncReport(
         repo_root=root,
@@ -898,6 +915,9 @@ def sync_repo(
                 raise ConfigError(
                     f"managed target path is not a regular file: {target.rel_path}"
                 )
+
+    if not dry_run and bf_bytes is not None and bf_cfg_path is not None:
+        _atomic_write_bytes(bf_cfg_path, bf_bytes)
 
     for target in targets:
         abs_path = (

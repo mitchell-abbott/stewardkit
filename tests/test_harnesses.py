@@ -2709,7 +2709,15 @@ def test_harnesses_all_shorthand_validation_round_trip_and_legacy_detection(
     assert default_cfg.harnesses == list(VALID_HARNESSES)
     assert f'harnesses = "{HARNESSES_ALL}"' in dump_config(default_cfg)
 
-    for raw_val in ("all", " ALL ", ["all"], ["ALL", "all"], list(VALID_HARNESSES)):
+    for raw_val in (
+        "all",
+        " ALL ",
+        ["all"],
+        ["ALL", "all"],
+        list(VALID_HARNESSES),
+        sorted(VALID_HARNESSES),
+        list(reversed(VALID_HARNESSES)),
+    ):
         cfg = WorkflowConfig(harnesses=raw_val)  # type: ignore[arg-type]
         assert cfg.harnesses == list(VALID_HARNESSES)
         assert f'harnesses = "{HARNESSES_ALL}"' in dump_config(cfg)
@@ -2718,6 +2726,11 @@ def test_harnesses_all_shorthand_validation_round_trip_and_legacy_detection(
         loaded = load_config(repo, include_user=False)
         assert loaded == cfg
         assert dump_config(loaded) == dump_config(cfg)
+
+    # Defense-in-depth: post-construction reorder containing all VALID_HARNESSES still dumps as "all"
+    mutated_all = WorkflowConfig()
+    mutated_all.harnesses = sorted(VALID_HARNESSES)
+    assert f'harnesses = "{HARNESSES_ALL}"' in dump_config(mutated_all)
 
     # Explicit subset round-trips as a TOML array (not "all")
     subset_cfg = WorkflowConfig(harnesses=["claude", "codex"])
