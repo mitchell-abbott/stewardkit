@@ -88,6 +88,7 @@ def test_default_config_loads_and_round_trips_toml(tmp_path: Path) -> None:
             "qwen",
             "deepseek",
             "goose",
+            "hermes",
         ],
         antigravity_file="GEMINI.md",
         junie_legacy_guidelines=True,
@@ -197,6 +198,7 @@ def test_repo_targets_default_deduplicates_agents_md_and_omits_legacy_junie() ->
         "qwen",
         "deepseek",
         "goose",
+        "hermes",
     )
     assert agents.max_bytes == ANTIGRAVITY_MAX_RULE_BYTES
     assert ANTIGRAVITY_MAX_RULE_BYTES == 24_000
@@ -211,6 +213,7 @@ def test_repo_targets_default_deduplicates_agents_md_and_omits_legacy_junie() ->
         "qwen",
         "deepseek",
         "goose",
+        "hermes",
     }
     expected_extended = {
         "opencode": (".config/opencode/skills", ".config/opencode/AGENTS.md"),
@@ -218,6 +221,7 @@ def test_repo_targets_default_deduplicates_agents_md_and_omits_legacy_junie() ->
         "qwen": (".qwen/skills", ".qwen/QWEN.md"),
         "deepseek": (".dsh/skills", ".dsh/AGENTS.md"),
         "goose": (".config/goose/skills", ".config/goose/AGENTS.md"),
+        "hermes": (".hermes/skills", ".hermes/SOUL.md"),
     }
     for harness_id, (skills_rel, rules_rel) in expected_extended.items():
         assert HARNESS_SPECS[harness_id].global_dir_rel == skills_rel
@@ -387,7 +391,7 @@ def test_config_round_trips_non_bmp_unicode_and_del_character_through_toml(tmp_p
     assert "\x7f" not in dumped
 
 
-@pytest.mark.parametrize("harness_id", ["opencode", "pi", "qwen", "deepseek", "goose"])
+@pytest.mark.parametrize("harness_id", ["opencode", "pi", "qwen", "deepseek", "goose", "hermes"])
 def test_repo_targets_agents_md_harnesses_solo_and_deduplicated(harness_id: str) -> None:
     solo = WorkflowConfig(harnesses=[harness_id])
     solo_targets = repo_targets(solo)
@@ -1239,6 +1243,34 @@ def test_resolve_harness_paths_honors_xdg_config_home_and_windows_appdata(tmp_pa
     goose_win_fb = resolve_harness_paths("goose", home=home, env={}, platform="win32")
     assert goose_win_fb.global_dir == home.resolve() / ".config/goose/skills"
 
+    # 3b. Hermes honors $HERMES_HOME on POSIX & Windows, else falls back to home/.hermes
+    hermes_home = tmp_path / "custom_hermes"
+    hermes_posix = resolve_harness_paths(
+        HARNESS_SPECS["hermes"],
+        home=home,
+        env={"HERMES_HOME": str(hermes_home)},
+        platform="linux",
+    )
+    assert hermes_posix.global_dir == hermes_home / "skills"
+    assert hermes_posix.global_rules_path == hermes_home / "SOUL.md"
+    assert hermes_posix.specialist_skill_dirs == (hermes_home / "skills",)
+
+    for env_map in ({}, {"HERMES_HOME": "relative/hermes"}, {"HERMES_HOME": "/bad\x00path"}):
+        hermes_fb = resolve_harness_paths("hermes", home=home, env=env_map, platform="linux")
+        assert hermes_fb.global_dir == home.resolve() / ".hermes/skills"
+        assert hermes_fb.global_rules_path == home.resolve() / ".hermes/SOUL.md"
+
+    hermes_win = resolve_harness_paths(
+        "hermes",
+        home=home,
+        env={"HERMES_HOME": str(appdata / "hermes")},
+        platform="win32",
+    )
+    assert hermes_win.global_dir == appdata / "hermes" / "skills"
+    assert hermes_win.global_rules_path == appdata / "hermes" / "SOUL.md"
+    hermes_win_fb = resolve_harness_paths("hermes", home=home, env={}, platform="win32")
+    assert hermes_win_fb.global_dir == home.resolve() / ".hermes/skills"
+
     # 4. Specialist skill dirs are derived cleanly for plugin and multi-root harnesses
     ag_paths = resolve_harness_paths("antigravity", home=home, env={}, platform="linux")
     assert ag_paths.global_dir == home.resolve() / ".gemini/config/plugins/stewardkit"
@@ -1259,20 +1291,28 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
     custom_home.mkdir()
     outside_xdg = tmp_path / "dotfiles" / "xdg"
     outside_appdata = tmp_path / "redirected" / "AppData" / "Roaming"
+    outside_hermes = tmp_path / "redirected" / "hermes_home"
 
-    # 1. External ambient XDG_CONFIG_HOME is ignored when custom home is supplied (env=None)
+    # 1. External ambient XDG_CONFIG_HOME / HERMES_HOME is ignored when custom home is supplied (env=None)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(outside_xdg))
+    monkeypatch.setenv("HERMES_HOME", str(outside_hermes))
     for harness in ("opencode", "goose"):
         resolved = resolve_harness_paths(harness, home=custom_home, platform="linux")
         assert resolved.global_dir == custom_home.resolve() / ".config" / harness / "skills"
         assert resolved.global_rules_path == custom_home.resolve() / ".config" / harness / "AGENTS.md"
+    hermes_ext = resolve_harness_paths("hermes", home=custom_home, platform="linux")
+    assert hermes_ext.global_dir == custom_home.resolve() / ".hermes/skills"
+    assert hermes_ext.global_rules_path == custom_home.resolve() / ".hermes/SOUL.md"
 
-    # 2. External ambient APPDATA is ignored on Windows when custom home is supplied (env=None)
+    # 2. External ambient APPDATA / HERMES_HOME is ignored on Windows when custom home is supplied (env=None)
     monkeypatch.setenv("APPDATA", str(outside_appdata))
     for harness in ("opencode", "goose"):
         resolved = resolve_harness_paths(harness, home=custom_home, platform="win32")
         assert resolved.global_dir == custom_home.resolve() / ".config" / harness / "skills"
         assert resolved.global_rules_path == custom_home.resolve() / ".config" / harness / "AGENTS.md"
+    hermes_ext_win = resolve_harness_paths("hermes", home=custom_home, platform="win32")
+    assert hermes_ext_win.global_dir == custom_home.resolve() / ".hermes/skills"
+    assert hermes_ext_win.global_rules_path == custom_home.resolve() / ".hermes/SOUL.md"
 
     # 3. Symlink inside custom_home pointing outside custom_home (or cyclic symlink) is also ignored
     escaping_link = custom_home / "xdg_link"
@@ -1289,7 +1329,11 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
     cyc_resolved = resolve_harness_paths("goose", home=custom_home, platform="linux")
     assert cyc_resolved.global_dir == custom_home.resolve() / ".config/goose/skills"
 
-    # 4. Ambient XDG_CONFIG_HOME / APPDATA strictly inside custom_home IS honored
+    monkeypatch.setenv("HERMES_HOME", str(cyc_a))
+    hermes_cyc = resolve_harness_paths("hermes", home=custom_home, platform="linux")
+    assert hermes_cyc.global_dir == custom_home.resolve() / ".hermes/skills"
+
+    # 4. Ambient XDG_CONFIG_HOME / APPDATA / HERMES_HOME strictly inside custom_home IS honored
     inside_xdg = custom_home / "custom_xdg"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(inside_xdg))
     in_resolved = resolve_harness_paths("opencode", home=custom_home, platform="linux")
@@ -1299,6 +1343,12 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
     monkeypatch.setenv("APPDATA", str(inside_appdata))
     in_win = resolve_harness_paths("goose", home=custom_home, platform="win32")
     assert in_win.global_dir == inside_appdata / "Block" / "goose" / "config" / "skills"
+
+    inside_hermes = custom_home / "my_hermes"
+    monkeypatch.setenv("HERMES_HOME", str(inside_hermes))
+    in_hermes = resolve_harness_paths("hermes", home=custom_home, platform="linux")
+    assert in_hermes.global_dir == inside_hermes / "skills"
+    assert in_hermes.global_rules_path == inside_hermes / "SOUL.md"
 
     # 5. Explicitly passed env mapping is always honored even when pointing outside custom_home
     explicit_xdg = resolve_harness_paths(
@@ -1316,6 +1366,15 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
         platform="win32",
     )
     assert explicit_win.global_dir == outside_appdata / "Block" / "goose" / "config" / "skills"
+
+    explicit_hermes = resolve_harness_paths(
+        "hermes",
+        home=custom_home,
+        env={"HERMES_HOME": str(outside_hermes)},
+        platform="linux",
+    )
+    assert explicit_hermes.global_dir == outside_hermes / "skills"
+    assert explicit_hermes.global_rules_path == outside_hermes / "SOUL.md"
 
 
 def test_schema_version_validation_forward_compatibility_warnings_and_local_lock(
@@ -1469,6 +1528,7 @@ def test_detect_installed_harnesses_respects_xdg_appdata_and_never_creates_dirs(
     home = tmp_path / "populated"
     xdg = tmp_path / "xdg"
     appdata = tmp_path / "appdata"
+    hermes_custom = tmp_path / "hermes_custom"
     for d in (
         home / ".gemini",
         home / ".codex",
@@ -1476,6 +1536,7 @@ def test_detect_installed_harnesses_respects_xdg_appdata_and_never_creates_dirs(
         home / ".dsh",
         xdg / "opencode",
         appdata / "Block" / "goose" / "config",
+        hermes_custom,
     ):
         d.mkdir(parents=True)
 
@@ -1484,10 +1545,10 @@ def test_detect_installed_harnesses_respects_xdg_appdata_and_never_creates_dirs(
 
     linux_detected = detect_installed_harnesses(
         home=home,
-        env={"XDG_CONFIG_HOME": str(xdg)},
+        env={"XDG_CONFIG_HOME": str(xdg), "HERMES_HOME": str(hermes_custom)},
         platform="linux",
     )
-    assert linux_detected == ["antigravity", "codex", "opencode", "pi", "deepseek"]
+    assert linux_detected == ["antigravity", "codex", "opencode", "pi", "deepseek", "hermes"]
 
     win_detected = detect_installed_harnesses(
         home=home,
@@ -2038,10 +2099,15 @@ def test_windows_drive_and_root_relative_appdata_env_vars_fall_back_safely(
                 harness, home=home, env={"APPDATA": bad_env}, platform="win32"
             )
             assert h_paths.global_dir == home.resolve() / ".config" / harness / "skills"
+        hermes_bad = resolve_harness_paths(
+            "hermes", home=home, env={"HERMES_HOME": bad_env}, platform="win32"
+        )
+        assert hermes_bad.global_dir == home.resolve() / ".hermes/skills"
 
     # Truly absolute Windows paths (drive+root and UNC) are honored
     win_appdata = "C:\\Users\\dev\\AppData\\Roaming"
     win_local = "C:\\Users\\dev\\AppData\\Local"
+    win_hermes = "C:\\Users\\dev\\.hermes-custom"
     assert (
         user_config_path(home=home, env={"APPDATA": win_appdata}, platform="win32")
         == Path(win_appdata) / "stewardkit" / USER_CONFIG_FILENAME
@@ -2052,6 +2118,11 @@ def test_windows_drive_and_root_relative_appdata_env_vars_fall_back_safely(
     )
     oc_win = resolve_harness_paths("opencode", home=home, env={"APPDATA": win_appdata}, platform="win32")
     assert oc_win.global_dir == Path(win_appdata) / "opencode" / "skills"
+    hermes_win_abs = resolve_harness_paths(
+        "hermes", home=home, env={"HERMES_HOME": win_hermes}, platform="win32"
+    )
+    assert hermes_win_abs.global_dir == Path(win_hermes) / "skills"
+    assert hermes_win_abs.global_rules_path == Path(win_hermes) / "SOUL.md"
 
 
 def test_resolve_path_strict_cycles_rejects_loops_and_resolves_dangling_and_missing_paths(

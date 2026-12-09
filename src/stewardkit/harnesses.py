@@ -152,6 +152,15 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
         global_rules_rel=".config/goose/AGENTS.md",
         max_rule_bytes=None,
     ),
+    "hermes": HarnessSpec(
+        id="hermes",
+        display_name="Hermes Agent",
+        global_kind="skills",
+        global_dir_rel=".hermes/skills",
+        global_alt_dir_rel=None,
+        global_rules_rel=".hermes/SOUL.md",
+        max_rule_bytes=None,
+    ),
 }
 
 
@@ -173,6 +182,12 @@ def resolve_harness_paths(
       - When a custom `home` override is passed and `env is None`, ambient host
         `$XDG_CONFIG_HOME` / `%APPDATA%` values outside `home` are ignored so
         sandboxed `--home` installs and checks never escape `home`.
+    - For `hermes`:
+      - Honors `$HERMES_HOME` when set and truly absolute (POSIX or Windows), otherwise
+        falls back to `home / ".hermes"`, resolving `<base>/skills` and `<base>/SOUL.md`.
+      - When a custom `home` override is passed and `env is None`, ambient host
+        `$HERMES_HOME` values outside `home` are ignored so sandboxed `--home` installs
+        and checks never escape `home`.
     - All other harnesses resolve relative to `home`.
     """
     resolved_spec = HARNESS_SPECS[spec] if isinstance(spec, str) else spec
@@ -211,6 +226,27 @@ def resolve_harness_paths(
 
         global_dir = base / "skills"
         global_rules_path = base / "AGENTS.md"
+        return ResolvedHarnessPaths(
+            global_dir=global_dir,
+            global_alt_dir=None,
+            global_rules_path=global_rules_path,
+            specialist_skill_dirs=(global_dir,),
+        )
+
+    if resolved_spec.id == "hermes":
+        hermes_home = environ.get("HERMES_HOME", "").strip()
+        if plat == "win32":
+            use_hermes_home = _is_truly_absolute_env_path(hermes_home)
+        else:
+            use_hermes_home = (
+                bool(hermes_home) and "\x00" not in hermes_home and Path(hermes_home).is_absolute()
+            )
+        if use_hermes_home and env is None and custom_home:
+            if not _is_contained_in_home(hermes_home, home_path):
+                use_hermes_home = False
+        base = Path(hermes_home) if use_hermes_home else home_path / ".hermes"
+        global_dir = base / "skills"
+        global_rules_path = base / "SOUL.md"
         return ResolvedHarnessPaths(
             global_dir=global_dir,
             global_alt_dir=None,
@@ -337,7 +373,7 @@ def repo_targets(cfg: WorkflowConfig) -> list[RepoTarget]:
                 "copilot_instructions",
                 "copilot",
             )
-        elif harness in {"opencode", "pi", "qwen", "deepseek", "goose"}:
+        elif harness in {"opencode", "pi", "qwen", "deepseek", "goose", "hermes"}:
             _register("AGENTS.md", "rules", harness)
 
     return [

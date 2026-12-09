@@ -42,6 +42,7 @@ VALID_HARNESSES: tuple[str, ...] = (
     "qwen",
     "deepseek",
     "goose",
+    "hermes",
 )
 VALID_ANTIGRAVITY_FILES: tuple[str, ...] = ("AGENTS.md", "GEMINI.md")
 VALID_SKILLS_MODES: tuple[str, ...] = ("global",)

@@ -55,7 +55,7 @@ def _make_fake_kit(root: Path) -> Path:
     return kit
 
 
-def test_install_global_symlink_mode_installs_all_ten_harnesses_and_never_touches_config_json(
+def test_install_global_symlink_mode_installs_all_supported_harnesses_and_never_touches_config_json(
     tmp_path: Path,
 ) -> None:
     kit = _make_fake_kit(tmp_path)
@@ -84,6 +84,7 @@ def test_install_global_symlink_mode_installs_all_ten_harnesses_and_never_touche
         ".qwen/skills",
         ".dsh/skills",
         ".config/goose/skills",
+        ".hermes/skills",
     ):
         for skill in MANAGED_SKILL_NAMES:
             target = home / rel_dir / skill
@@ -147,10 +148,15 @@ def test_install_global_with_global_rules_upserts_managed_blocks_preserving_user
     claude_global.parent.mkdir(parents=True)
     claude_global.write_text("# My Personal Claude Preferences\n", encoding="utf-8")
 
+    hermes_soul = home / ".hermes/SOUL.md"
+    hermes_soul.parent.mkdir(parents=True)
+    original_soul = "# Persona\n\nSpeak with calm, concise curiosity.\n"
+    hermes_soul.write_text(original_soul, encoding="utf-8")
+
     install_global(
         kit_root=kit,
         home_dir=home,
-        harnesses=["claude", "codex", "junie", "opencode", "pi", "qwen", "deepseek", "goose"],
+        harnesses=["claude", "codex", "junie", "opencode", "pi", "qwen", "deepseek", "goose", "hermes"],
         with_global_rules=True,
     )
 
@@ -165,8 +171,15 @@ def test_install_global_with_global_rules_upserts_managed_blocks_preserving_user
         ".qwen/QWEN.md",
         ".dsh/AGENTS.md",
         ".config/goose/AGENTS.md",
+        ".hermes/SOUL.md",
     ):
         assert START_MARKER in (home / rel_rules).read_text(encoding="utf-8")
+
+    # Hermes SOUL.md preserves user persona/voice prose outside managed markers and strips only managed block on uninstall
+    soul_after_install = hermes_soul.read_text(encoding="utf-8")
+    assert soul_after_install.startswith(original_soul + "\n" + START_MARKER)
+    install_global(kit_root=kit, home_dir=home, harnesses=["hermes"], uninstall=True)
+    assert hermes_soul.read_text(encoding="utf-8") == original_soul
 
 
 def test_install_global_uninstall_removes_only_managed_plugin_and_workflow_skills(
@@ -192,6 +205,7 @@ def test_install_global_uninstall_removes_only_managed_plugin_and_workflow_skill
         ".qwen/skills",
         ".dsh/skills",
         ".config/goose/skills",
+        ".hermes/skills",
     )
     user_skills = [home / rel_dir / "my-custom-skill" for rel_dir in skill_dirs]
     for usp in user_skills:
@@ -265,6 +279,7 @@ def test_install_global_extended_harnesses_copy_mode_and_crlf_global_rules_prese
         "qwen": (".qwen/skills", ".qwen/QWEN.md"),
         "deepseek": (".dsh/skills", ".dsh/AGENTS.md"),
         "goose": (".config/goose/skills", ".config/goose/AGENTS.md"),
+        "hermes": (".hermes/skills", ".hermes/SOUL.md"),
     }
     crlf_prefix = b"# Personal Rules\r\nKeep CRLF intact.\r\n\r\n"
     for _h, (_sdir, rules_rel) in extended.items():
@@ -756,21 +771,24 @@ def test_install_global_and_doctor_never_escape_custom_home_under_external_xdg_o
     tmp_home = tmp_path / "sandbox_home"
     external_xdg = tmp_path / "external_xdg"
     external_appdata = tmp_path / "external_appdata"
+    external_hermes = tmp_path / "external_hermes"
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(external_xdg))
     monkeypatch.setenv("APPDATA", str(external_appdata))
+    monkeypatch.setenv("HERMES_HOME", str(external_hermes))
 
-    # Install opencode + goose into custom home_dir; external XDG/APPDATA must NEVER be created
+    # Install opencode + goose + hermes into custom home_dir; external XDG/APPDATA/HERMES_HOME must NEVER be created
     actions = install_global(
         kit_root=kit,
         home_dir=tmp_home,
-        harnesses=["opencode", "goose"],
+        harnesses=["opencode", "goose", "hermes"],
         mode="copy",
         with_global_rules=True,
     )
     assert actions
     assert not external_xdg.exists()
     assert not external_appdata.exists()
+    assert not external_hermes.exists()
     for a in actions:
         assert a.target.resolve().is_relative_to(tmp_home.resolve())
 
@@ -780,17 +798,26 @@ def test_install_global_and_doctor_never_escape_custom_home_under_external_xdg_o
         assert START_MARKER in (tmp_home / ".config" / harness / "AGENTS.md").read_text(
             encoding="utf-8"
         )
+    for skill in MANAGED_SKILL_NAMES:
+        assert (tmp_home / ".hermes/skills" / skill / "SKILL.md").is_file()
+    assert START_MARKER in (tmp_home / ".hermes/SOUL.md").read_text(encoding="utf-8")
 
-    # Plant a specialist skill inside external_xdg: run_doctor(home_dir=tmp_home) must ignore it
+    # Plant specialist skills inside external_xdg and external_hermes: run_doctor(home_dir=tmp_home) must ignore both
     ext_spec = external_xdg / "opencode" / "skills" / "external-specialist"
     ext_spec.mkdir(parents=True)
     (ext_spec / "SKILL.md").write_text(
         "---\nname: external-specialist\ndescription: Outside sandbox\n---\n",
         encoding="utf-8",
     )
+    ext_hermes_spec = external_hermes / "skills" / "research" / "external-hermes-skill"
+    ext_hermes_spec.mkdir(parents=True)
+    (ext_hermes_spec / "SKILL.md").write_text(
+        "---\nname: external-hermes-skill\ndescription: Outside hermes sandbox\n---\n",
+        encoding="utf-8",
+    )
 
     repo = tmp_path / "repo"
-    init_repo(repo, harnesses=["opencode", "goose"])
+    init_repo(repo, harnesses=["opencode", "goose", "hermes"])
     res = run_doctor(
         repo_root=repo,
         home_dir=tmp_home,
@@ -800,22 +827,26 @@ def test_install_global_and_doctor_never_escape_custom_home_under_external_xdg_o
     assert not has_failures(res)
     global_res = next(r for r in res if r.name == "global_install")
     assert global_res.status == "PASS"
-    assert "opencode" in global_res.detail and "goose" in global_res.detail
+    assert "opencode" in global_res.detail and "goose" in global_res.detail and "hermes" in global_res.detail
     spec_res = next(r for r in res if r.name == "specialists")
     assert spec_res.status == "WARN"
 
-    # Uninstall also stays strictly inside tmp_home and never touches external_xdg
+    # Uninstall also stays strictly inside tmp_home and never touches external_xdg or external_hermes
     install_global(
         kit_root=kit,
         home_dir=tmp_home,
-        harnesses=["opencode", "goose"],
+        harnesses=["opencode", "goose", "hermes"],
         uninstall=True,
     )
     assert (ext_spec / "SKILL.md").is_file()
+    assert (ext_hermes_spec / "SKILL.md").is_file()
     for harness in ("opencode", "goose"):
         assert not (tmp_home / ".config" / harness / "AGENTS.md").exists()
         for skill in MANAGED_SKILL_NAMES:
             assert not (tmp_home / ".config" / harness / "skills" / skill).exists()
+    assert not (tmp_home / ".hermes/SOUL.md").exists()
+    for skill in MANAGED_SKILL_NAMES:
+        assert not (tmp_home / ".hermes/skills" / skill).exists()
 
 
 def test_install_global_auto_detects_installed_harnesses_avoids_empty_home_pollution_and_supports_all(
@@ -847,7 +878,7 @@ def test_install_global_auto_detects_installed_harnesses_avoids_empty_home_pollu
     assert {a.harness for a in detected_actions} == {"antigravity", "claude"}
     assert (partial_home / ".gemini/config/plugins/stewardkit/plugin.json").is_file()
     assert (partial_home / ".claude/skills" / MANAGED_SKILL_NAMES[0] / "SKILL.md").is_file()
-    for untouched in (".codex", ".agents", ".copilot", ".junie", ".config", ".pi", ".qwen", ".dsh"):
+    for untouched in (".codex", ".agents", ".copilot", ".junie", ".config", ".pi", ".qwen", ".dsh", ".hermes"):
         assert not (partial_home / untouched).exists()
 
     # Auto-uninstall removes only what is present and creates zero directories
@@ -855,14 +886,14 @@ def test_install_global_auto_detects_installed_harnesses_avoids_empty_home_pollu
     assert any(a.action == "remove" for a in uninst_actions)
     assert not (partial_home / ".gemini/config/plugins/stewardkit").exists()
     assert not (partial_home / ".claude/skills" / MANAGED_SKILL_NAMES[0]).exists()
-    for untouched in (".codex", ".agents", ".copilot", ".junie", ".config", ".pi", ".qwen", ".dsh"):
+    for untouched in (".codex", ".agents", ".copilot", ".junie", ".config", ".pi", ".qwen", ".dsh", ".hermes"):
         assert not (partial_home / untouched).exists()
 
     # Second auto-uninstall when nothing is installed returns clean skip
     noop_actions = install_global(kit_root=kit, home_dir=partial_home, uninstall=True)
     assert len(noop_actions) == 1 and noop_actions[0].action == "skip"
 
-    # 3. --all installs all 10 harnesses even on an empty home
+    # 3. --all installs all supported harnesses even on an empty home
     all_home = tmp_path / "all_home"
     all_home.mkdir()
     assert (
@@ -884,6 +915,7 @@ def test_install_global_auto_detects_installed_harnesses_avoids_empty_home_pollu
     assert (all_home / ".gemini/config/plugins/stewardkit/plugin.json").is_file()
     assert (all_home / ".claude/skills" / MANAGED_SKILL_NAMES[0] / "SKILL.md").is_file()
     assert (all_home / ".config/goose/skills" / MANAGED_SKILL_NAMES[0] / "SKILL.md").is_file()
+    assert (all_home / ".hermes/skills" / MANAGED_SKILL_NAMES[0] / "SKILL.md").is_file()
 
     # 4. Combining --all with --harnesses fails cleanly on both CLI and Python API
     assert (

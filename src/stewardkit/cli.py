@@ -869,12 +869,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument(
         "--harnesses",
         nargs="+",
-        help="Target harnesses (antigravity, claude, codex, copilot, junie, opencode, pi, qwen, deepseek, goose).",
+        help="Target harnesses (antigravity, claude, codex, copilot, junie, opencode, pi, qwen, deepseek, goose, hermes).",
     )
     p_inst.add_argument(
         "--all",
         action="store_true",
-        help="Install across all 10 supported harnesses instead of only auto-detected ones.",
+        help="Install across all supported harnesses instead of only auto-detected ones.",
     )
     p_inst.add_argument(
         "--mode",
@@ -916,7 +916,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--harnesses",
         nargs="+",
-        help="Enabled harnesses (antigravity, claude, codex, copilot, junie, opencode, pi, qwen, deepseek, goose).",
+        help="Enabled harnesses (antigravity, claude, codex, copilot, junie, opencode, pi, qwen, deepseek, goose, hermes).",
     )
     p_init.add_argument(
         "--antigravity-file",
