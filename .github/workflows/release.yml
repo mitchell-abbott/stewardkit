@@ -61,7 +61,7 @@ jobs:
               missing+=("RELEASE_TOKEN (fine-grained PAT on mitchell-abbott/stewardkit with Contents: Read and write, Pull requests: Read and write; repository admin bypass for Protect main)")
             fi
             if [ "$HAS_HOMEBREW_TAP_TOKEN" != "true" ]; then
-              missing+=("HOMEBREW_TAP_TOKEN (fine-grained PAT on mitchell-abbott/homebrew-tap with Contents: Read and write, Pull requests: Read and write, Checks: Read-only, Commit statuses: Read-only; repository admin bypass for Protect main)")
+              missing+=("HOMEBREW_TAP_TOKEN (fine-grained PAT on mitchell-abbott/homebrew-tap with Contents: Read and write, Pull requests: Read and write, Actions: Read-only, Commit statuses: Read-only; repository admin bypass for Protect main)")
             fi
             if [ "${#missing[@]}" -gt 0 ]; then
               echo "::error::Missing required release secret(s):"
@@ -359,7 +359,7 @@ jobs:
     needs: [prepare-and-build, publish-pypi]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -543,36 +543,131 @@ jobs:
 
           echo "Homebrew tap PR: ${TAP_REPO}#${PR_NUMBER}"
 
-          sleep 10
-          CHECK_COUNT="$(gh pr view "$PR_NUMBER" --repo "$TAP_REPO" --json statusCheckRollup --jq '.statusCheckRollup | length')"
-          if [ "${CHECK_COUNT:-0}" -gt 0 ]; then
-            echo "Waiting for ${CHECK_COUNT} check(s) on ${TAP_REPO}#${PR_NUMBER}..."
-            gh pr checks "$PR_NUMBER" --repo "$TAP_REPO" --watch --interval 10
-          else
-            echo "No status checks registered on ${TAP_REPO}#${PR_NUMBER}."
+          HEAD_SHA="$(gh api "repos/${TAP_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+          if [ -z "$HEAD_SHA" ]; then
+            echo "::error::Could not resolve head SHA for ${TAP_REPO}#${PR_NUMBER}."
+            exit 1
           fi
+          echo "Homebrew tap PR head SHA: ${HEAD_SHA}"
+
+          sleep 10
+
+          PR_NUMBER="$PR_NUMBER" HEAD_SHA="$HEAD_SHA" python3 -c "
+          import json, os, subprocess, sys, time
+
+          tap_repo = os.environ['TAP_REPO']
+          pr_number = os.environ['PR_NUMBER']
+          head_sha = os.environ['HEAD_SHA']
+          runs_endpoint = f'repos/{tap_repo}/actions/runs?head_sha={head_sha}&per_page=100'
+          status_endpoint = f'repos/{tap_repo}/commits/{head_sha}/status'
+          ok_conclusions = {'success', 'neutral', 'skipped'}
+
+          def gh_api_json(endpoint: str) -> dict:
+              proc = subprocess.run(
+                  ['gh', 'api', endpoint],
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  print(
+                      f'::error::gh api {endpoint} failed (exit {proc.returncode}): {proc.stderr.strip()}',
+                      file=sys.stderr,
+                  )
+                  sys.exit(proc.returncode or 1)
+              return json.loads(proc.stdout)
+
+          for attempt in range(1, 61):
+              runs_data = gh_api_json(runs_endpoint)
+              workflow_runs = runs_data.get('workflow_runs', [])
+              pending_runs = [r for r in workflow_runs if r.get('status') != 'completed']
+              failed_runs = [
+                  r for r in workflow_runs
+                  if r.get('status') == 'completed' and r.get('conclusion') not in ok_conclusions
+              ]
+
+              status_data = gh_api_json(status_endpoint)
+              total_count = int(status_data.get('total_count', 0) or 0)
+              combined_state = status_data.get('state', '')
+              status_pending = False
+
+              if total_count > 0:
+                  if combined_state in {'failure', 'error'}:
+                      print(
+                          f'::error::Commit status check failed for {tap_repo}#{pr_number} ({head_sha[:12]}): state={combined_state}',
+                          file=sys.stderr,
+                      )
+                      for item in status_data.get('statuses', []):
+                          if item.get('state') in {'failure', 'error'}:
+                              print(
+                                  f'  - context={item.get(\"context\")} state={item.get(\"state\")} target_url={item.get(\"target_url\")}',
+                                  file=sys.stderr,
+                              )
+                      sys.exit(1)
+                  elif combined_state == 'pending':
+                      status_pending = True
+                  elif combined_state != 'success':
+                      print(
+                          f'::error::Unexpected combined commit status for {tap_repo}#{pr_number}: {combined_state!r}',
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+
+              if not pending_runs and failed_runs:
+                  print(
+                      f'::error::One or more workflow runs failed for {tap_repo}#{pr_number} ({head_sha[:12]}):',
+                      file=sys.stderr,
+                  )
+                  for run in failed_runs:
+                      print(
+                          f'  - name={run.get(\"name\")} status={run.get(\"status\")} conclusion={run.get(\"conclusion\")} url={run.get(\"html_url\")}',
+                          file=sys.stderr,
+                      )
+                  sys.exit(1)
+
+              if not pending_runs and not status_pending:
+                  print(
+                      f'REST checks passed for {tap_repo}#{pr_number} ({head_sha[:12]}): '
+                      f'{len(workflow_runs)} workflow run(s), {total_count} commit status(es).'
+                  )
+                  sys.exit(0)
+
+              print(
+                  f'Attempt {attempt}/60: waiting for checks on {tap_repo}#{pr_number} '
+                  f'({len(pending_runs)} pending workflow run(s), commit status={combined_state if total_count else \"none\"})...'
+              )
+              if attempt < 60:
+                  time.sleep(10)
+
+          print(
+              f'::error::Timed out after 600s waiting for workflow runs / commit statuses on {tap_repo}#{pr_number} ({head_sha}).',
+              file=sys.stderr,
+          )
+          sys.exit(1)
+          "
 
           if ! gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch; then
             echo "Direct merge blocked by branch protection/review ruleset; falling back to admin squash-merge (checks already verified)."
             gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --admin
           fi
 
-          STATE=""
+          MERGED="false"
+          PR_STATE=""
           for _attempt in $(seq 1 60); do
-            STATE="$(gh pr view "$PR_NUMBER" --repo "$TAP_REPO" --json state --jq '.state')"
-            if [ "$STATE" = "MERGED" ]; then
+            STATUS_LINE="$(gh api "repos/${TAP_REPO}/pulls/${PR_NUMBER}" --jq '[.merged, .state] | @tsv')"
+            IFS=$'\t' read -r MERGED PR_STATE <<< "$STATUS_LINE"
+            if [ "$MERGED" = "true" ]; then
               echo "Confirmed ${TAP_REPO}#${PR_NUMBER} is MERGED."
               break
             fi
-            if [ "$STATE" = "CLOSED" ]; then
+            if [ "$PR_STATE" = "closed" ]; then
               echo "::error::${TAP_REPO}#${PR_NUMBER} was closed without merging."
               exit 1
             fi
             sleep 5
           done
 
-          if [ "$STATE" != "MERGED" ]; then
-            echo "::error::Timed out waiting for ${TAP_REPO}#${PR_NUMBER} to reach MERGED state (last state: ${STATE})."
+          if [ "$MERGED" != "true" ]; then
+            echo "::error::Timed out waiting for ${TAP_REPO}#${PR_NUMBER} to reach MERGED state (last state: ${PR_STATE}, merged: ${MERGED})."
             exit 1
           fi
 

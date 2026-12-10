@@ -59,7 +59,7 @@ To cut a release:
 Non-dry-run releases require two repository secrets:
 
 - `RELEASE_TOKEN` — fine-grained PAT on `mitchell-abbott/stewardkit` (`Contents: Read and write` and `Pull requests: Read and write`, with repository admin bypass on `Protect main` to promote `main` and push tags).
-- `HOMEBREW_TAP_TOKEN` — fine-grained PAT on `mitchell-abbott/homebrew-tap` (`Contents: Read and write`, `Pull requests: Read and write`, `Checks: Read-only`, and `Commit statuses: Read-only`, with repository admin bypass on `Protect main` for automated tap PR merge).
+- `HOMEBREW_TAP_TOKEN` — fine-grained PAT on `mitchell-abbott/homebrew-tap` (`Contents: Read and write`, `Pull requests: Read and write`, `Actions: Read-only`, and `Commit statuses: Read-only`, with repository admin bypass on `Protect main` for automated tap PR merge).
 
 ## Verification Checklist
 

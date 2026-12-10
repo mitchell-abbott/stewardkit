@@ -6,31 +6,22 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/rolling-release-workflow` | Dec 9, 2026, 8:14 PM CT | Clean (11 Round 1 findings `C1`–`C11` resolved & verified across Round 2 frozen re-review; 0 kept findings) — opening PR targeting `main` (`allow-main`) | Owner merge, then bootstrap `release/next` + secrets |
+| `fix/homebrew-tap-pat-rest-checks` | Dec 9, 2026, 9:13 PM CT | Clean (0 kept findings across Round 1 frozen review) — opening PR targeting `main` (`allow-main`) | Owner merge (triggers `sync-release.yml` auto-rebase) |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`0e765c6`, Dec 9, 2026, 8:32 PM CT):** Two fresh read-only reviewers (Scripts/Tests & Workflows/Docs) + independent `agency-reality-checker` triage kept **11 Bar findings** (`C1`–`C11`, 0 dropped). All 11 fixed by class in `867a9a8` with failing-first regression tests.
-- **Round 2 Frozen Re-Review (`867a9a8`, Dec 9, 2026, 8:44 PM CT):** Fresh read-only re-reviewer verified `C1`–`C11` resolved by class and cleared with **0 Bar findings**. Final verified gates: `pytest` (268 passed), `stewardkit check-tests` (212/212 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit sync --check` (5/5 unchanged; `CLAUDE.md` `3,495 B`, `AGENTS.md` `4,916 B`), `scripts/bump_version.py --check` (exit `0`), `stewardkit doctor` (11/11 PASS on real `$HOME`).
+- **Round 1 Frozen Review (`0e1e24b`, Dec 9, 2026, 9:20 PM CT):** Fresh read-only reviewer cleared `.github/workflows/release.yml`, `CONTRIBUTING.md`, and `docs/how-it-works.md` with **0 Bar findings**. Verified gates: `stewardkit sync --check` (5/5 PASS), `stewardkit check-tests` (212/212 PASS, `doc_readers=0`), `scripts/bump_version.py --check` (exit `0`), 0 remaining `Checks: Read-only` / `statusCheckRollup` / `gh pr checks` references, Ruby Psych YAML parse + `bash -n` + `ast.parse` + 5 mocked REST poller tests PASS.
+- **Round 2 Frozen Re-Review (`68a9784`, Dec 9, 2026, 9:26 PM CT):** Fresh read-only reviewer cleared the live-tested `pr-target-branch.yml` `pull_request` + `base.sha` checkout fix (plus aligned `docs/how-it-works.md` and `CHANGELOG.md`) with **0 Bar findings, 0 nits**.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `C1` | Kept | Wrong alert | Resolved (`867a9a8`) | Fixed inverted rebase direction in `scripts/check_pr_target.py` (`rebases 'release/next' onto 'main'`) and pinned exact phrase in `tests/test_check_pr_target.py`. |
-| `C2` | Kept | Bug | Resolved (`867a9a8`) | Added full pre-bump byte-snapshot rollback across modified text files and `uv.lock` in `scripts/bump_version.py`, pinned in `test_rollback_restores_all_files_on_mid_write_or_lock_failure`. |
-| `C3` | Kept | Bug / Wrong alert | Resolved (`867a9a8`) | Wrapped `bump_version.py --json` in `.github/workflows/release.yml` with `set +e`/`STATUS=$?`/`set -e` + `=`-bound flags so JSON errors are always printed on failure. |
-| `C4` | Kept | Bug / Safety bypass | Resolved (`867a9a8`) | Updated `normalize_repo_path` in `scripts/check_pr_target.py` to collapse empty and `.` segments (keeping `..` fail-safe releasable) and trim repo names; pinned in `tests/test_check_pr_target.py`. |
-| `C5` | Kept | Bug | Resolved (`867a9a8`) | Shared repository-scoped `concurrency.group: release-next-mutation` (`cancel-in-progress: false`) across `sync-release.yml` and non-dry-run `release.yml` (isolating `dry_run` runs). |
-| `C6` | Kept | Bug / Wrong docs | Resolved (`867a9a8`) | Removed `--auto` deadlock in `release.yml` `update-homebrew`; now watches registered checks then merges via `--squash --delete-branch` with `--admin` fallback; synced docs. |
-| `C7` | Kept | Safety bypass / Bug | Resolved (`867a9a8`) | Hardened `pr-target-branch.yml` to `pull_request_target` with read-only permissions, trusted base checkout (`persist-credentials: false`), `?per_page=100`, and `=`-bound CLI flags. |
-| `C8` | Kept | Bug / Avoidable manual step | Resolved (`867a9a8`) | Made `release.yml` `update-homebrew` (skip if `origin/main` formula already matches URL + SHA-256; exact `refs/heads/${BRANCH}`) and `promote-main-and-tag` (existing tag ancestry check + `gh release upload --clobber`) retry-idempotent. |
-| `C9` | Kept | Safety bypass | Resolved (`867a9a8`) | Replaced `git add -A` in `release.yml` `prepare-and-build` with explicit 9-file staging plus fail-closed dirty/untracked guard. |
-| `C10` | Kept | Bug / Wrong alert | Resolved (`867a9a8`) | Enabled `sync-release.yml` `rebase-release-next` on `push` to `release/next` so `release-sync-conflict` issues auto-close when `origin/main` is an ancestor without attempting an unsolicited rebase. |
-| `C11` | Kept | Wrong docs | Resolved (`867a9a8`) | Documented `Checks: Read-only` and `Commit statuses: Read-only` for `HOMEBREW_TAP_TOKEN` and removed unused `Issues: Read and write` from `RELEASE_TOKEN` in `release.yml` and `CONTRIBUTING.md`. |
+| — | — | — | — | None |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/rolling-release-workflow` | Dec 9, 2026, 8:14 PM CT | Dec 9, 2026, 8:51 PM CT | `5587dc7` | Implemented Rolling Release Branch workflow (`release/next`), `pr-target-branch.yml` + `scripts/check_pr_target.py`, `sync-release.yml`, 4-job `workflow_dispatch` `release.yml` + `scripts/bump_version.py`, 25 unit tests, docs, `Protect release/next` deletion ruleset, and `check-target-branch` on `Protect main` (PR #115); cleared 2 review rounds (`C1`–`C11` resolved, 0 findings on Round 2). |
 | `release/v0.6.0` | Dec 9, 2026, 7:30 PM CT | Dec 9, 2026, 7:39 PM CT | `fdc4b9c` | Prepared and released `v0.6.0` (PR #114) to PyPI, GitHub Releases, and Homebrew tap (PR #6); cleared Round 1 frozen review with 0 findings. |
 | `feat/baseline-sweeps` | Dec 9, 2026, 7:00 PM CT | Dec 9, 2026, 7:30 PM CT | `8dc3bfb` | Added opt-in on-demand **Baseline Sweeps** (`steward-init` Mode B suggestion, `steward-sweep` Section 7, standing contract qualification in `templates.py` + 5 shims, copy-paste prompt & docs) plus personal `hygiene.min_free_disk_gb` threshold guidance keeping the shared `5.0 GB` CI-safe default (PR #112); cleared 4 review rounds (0 findings on Round 4). |
 | `feat/team-doc-conflict-mitigations` | Dec 9, 2026, 6:43 PM CT | Dec 9, 2026, 7:02 PM CT | `5cb0e3b` | Added `stewardkit init --team`, `--update-gitattributes` (`gitattributes(5)` C-quoting, `/` anchoring, `!merge` detection), `--docs-*` CLI flags, per-branch `docs.findings` directory scaffolding (`render_findings_dir_readme`), updated skills, and team recipe docs (PR #109); cleared 2 review rounds (0 findings on Round 2). |
