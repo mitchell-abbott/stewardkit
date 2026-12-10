@@ -6,26 +6,25 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/expanded-harness-support` | Dec 9, 2026, 5:26 PM CT | Clean (0 kept findings across Round 4 frozen re-review) — updating PR #101 | Owner merge of PR #101 after CI passes |
+| `feat/team-doc-conflict-mitigations` | Dec 9, 2026, 6:43 PM CT | Clean (0 kept findings across Round 2 frozen re-review) — opening PR | Owner merge after CI passes |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`25d290a`, Dec 9, 2026, 5:39 PM CT):** Fresh read-only frozen review of the 8 new harnesses cleared with **0 Bar findings** (2 non-Bar nits logged in `docs/nits/wording.md` and `docs/nits/coverage.md`).
-- **Round 2 Frozen Review (`43ba4f2`, Dec 9, 2026, 5:56 PM CT):** Fresh read-only frozen review of `harnesses = "all"` and `stewardkit sync --backfill-harnesses` surfaced 2 Bar findings (`F1`, `F2`, both kept in independent triage) + 4 non-Bar nits.
-- **Round 3 Fresh Re-Review (`efa78bf`, Dec 9, 2026, 6:01 PM CT):** Verified `F1` and `F2` fixed (`0` code/test Bar findings) and flagged 1 stale doc sentence (`R3-F1` in `docs/how-it-works.md:102`) + 2 non-Bar nits.
-- **Round 4 Fresh Re-Review (`017a27e`, Dec 9, 2026, 6:03 PM CT):** Verified `R3-F1` resolved with **0 Bar findings**.
-- **Round 5 Fresh Re-Review (`145e0b5`, Dec 9, 2026, 6:37 PM CT):** Fixed Windows CI CRLF double-translation in `tests/test_cli_init_sync.py:1739-1745` (`write_bytes`/`read_bytes`), cleared with **0 Bar findings**. Final verified gates: `pytest` (241 passed), `stewardkit sync --check` (5/5 PASS including `GEMINI.md`), `stewardkit check-tests` (185/185 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), `stewardkit config --json` (`warnings: []`).
+- **Round 1 Frozen Review (`308550b`, Dec 9, 2026, 6:52 PM CT):** Fresh read-only frozen review surfaced 3 Bar findings (`F1`–`F3`) + 3 nits (`N1` promoted in independent triage to Bar #1/#2 for misleading CLI status, `N2`–`N3` logged as non-Bar nits).
+- **Round 2 Fresh Re-Review (`a3a6a0b`, Dec 9, 2026, 6:58 PM CT):** Verified all 4 kept findings (`F1`, `F2`, `F3`, `N1`) fixed and regression-pinned with **0 Bar findings** (2 optional non-Bar nits logged). Final verified gates: `pytest` (243 passed), `stewardkit sync --check` (5/5 PASS), `stewardkit check-tests` (187/187 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), `skills/*/SKILL.md` (`30,855 B <= 31,000 B`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `F1` | Keep | Bug / Safety / Wrong docs | Verified (`efa78bf`) | `sync_repo(..., backfill_harnesses=True)` now rejects explicit `cfg`, plans via `_plan_harnesses_backfill` with zero disk writes, pre-validates all expanded managed target paths first, and only writes `.stewardkit.toml` after pre-validation passes. |
-| `F2` | Keep | Bug / Noisy alert / Wrong docs | Verified (`efa78bf`) | `WorkflowConfig.__post_init__` canonicalizes full-set permutations of `VALID_HARNESSES` and `dump_config` uses order-insensitive `frozenset` equality to emit `harnesses = "all"`, eliminating spurious `stewardkit config` legacy-list warnings. |
-| `R3-F1` | Keep | Wrong docs | Verified (`017a27e`) | Updated `docs/how-it-works.md:102` so `sync_repo(..., backfill_harnesses=True)` accurately documents `--check`/`cfg` mutual exclusion, `_plan_harnesses_backfill`, and post-pre-validation `.stewardkit.toml` persistence. |
+| `F1` | Keep | Bug | Verified (`a3a6a0b`) | Rejected `\r`/`\n`/`\x00` in `_validate_rel_path`, added `gitattributes(5)` C-quoting & leading-`!` `/` anchoring (`_format_gitattributes_pattern`), and added C-quote-aware parsing (`_parse_gitattributes_line`) in `_gitattributes_has_entry`. |
+| `F2` | Keep | Bug | Verified (`a3a6a0b`) | Recognized Git's `!merge` ("Unspecified") directive in `_gitattributes_has_entry` so explicit `!merge` rules are preserved untouched. |
+| `F3` | Keep | Wrong docs | Verified (`a3a6a0b`) | Updated Step 4 of the `README.md` onboarding prompt to reference configured `docs.intent`, `docs.how_it_works`, and `docs.tests` paths instead of hardcoding single-file names. |
+| `N1` | Keep | Bug / Misleading status | Verified (`a3a6a0b`) | Changed `stewardkit init --update-gitattributes` tabular output to `unchanged (merge rule present)` instead of `(merge=union)` when an existing merge rule is preserved. |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/expanded-harness-support` | Dec 9, 2026, 5:26 PM CT | Dec 9, 2026, 6:40 PM CT | `91e4bd7` | Added 8 first-class harnesses (`cursor`, `windsurf`, `gemini`, `cline`, `roo`, `amp`, `kiro`, `factory`), `~/.gemini` auto-detection disambiguation, `GEMINI.md` deduplication, generic dual-root `global_alt_dir` support, `harnesses = "all"` default, and `stewardkit sync --backfill-harnesses` (PR #101); cleared 5 review rounds (0 findings on Round 5). |
 | `docs/usage-and-runtime-tradeoffs` | Dec 9, 2026, 5:14 PM CT | Dec 9, 2026, 5:23 PM CT | `f9c3f9c` | Documented workflow token usage & runtime trade-offs and tuning dials (`profile = "light"`, `orchestration_mode = "single-agent"`) in `README.md` and `docs/configuration.md` (PR #100); cleared Round 1 frozen review with 0 findings. |
 | `feat/hermes-harness-support` | Dec 9, 2026, 11:29 AM CT | Dec 9, 2026, 5:10 PM CT | `547954b` | Added Hermes Agent (`hermes`) as a first-class harness (`$HERMES_HOME`, `SOUL.md`, `AGENTS.md`, 2-level category specialist skill discovery) and adopted count-agnostic harness phrasing across docs, CLI, and tests (PR #97); cleared 2 review rounds (0 findings on Round 2). |
 | `feat/nits-archive-and-github-sync` | Dec 6, 2026, 3:18 PM CT | Dec 6, 2026, 4:37 PM CT | `b56749c` | Added `stewardkit nits archive`, `stewardkit nits sync-github`, `doctor` `nits_hygiene`, and `.github/workflows/sync-nits.yml`, backfilled 74 GitHub issues (`#21`–`#94`), and archived 56 resolved/closed nits (PR #95); cleared 2 review rounds (`F1`–`F7`, `B1`–`B4`, `NB3` verified, 0 findings on Round 2). |
