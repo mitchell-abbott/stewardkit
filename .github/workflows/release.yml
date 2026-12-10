@@ -39,21 +39,31 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Verify release branch and RELEASE_TOKEN
+      - name: Verify release branch and GitHub App secrets
         shell: bash
         env:
-          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
+          HAS_APP_ID: ${{ secrets.RELEASE_APP_ID != '' }}
+          HAS_APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF" != "refs/heads/release/next" ]; then
             echo "::error::Release workflow must be dispatched from branch 'release/next' (got '${GITHUB_REF}')."
             exit 1
           fi
-          if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
-            echo "::error::Missing required secret: RELEASE_TOKEN (fine-grained PAT on mitchell-abbott/stewardkit with Contents: Read and write, Pull requests: Read and write; repository admin bypass for Protect main)"
+          if [ "$HAS_APP_ID" != "true" ] || [ "$HAS_APP_KEY" != "true" ]; then
+            echo "::error::Missing required GitHub App secrets in 'release' environment: RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY (App installed on ${GITHUB_REPOSITORY} with Contents: Read and write, Pull requests: Read and write; added as Integration bypass actor on branch rulesets)."
             exit 1
           fi
-          echo "Verified: release/next branch and RELEASE_TOKEN secret are configured."
+          echo "Verified: release/next branch and RELEASE_APP_ID / RELEASE_APP_PRIVATE_KEY secrets are configured."
+
+      - name: Smoke-mint GitHub App token for release environment
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
 
   check-homebrew-env:
     if: ${{ !inputs.dry_run }}
@@ -63,17 +73,27 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Verify HOMEBREW_TAP_TOKEN
+      - name: Verify Homebrew tap GitHub App secrets
         shell: bash
         env:
-          HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+          HAS_APP_ID: ${{ secrets.HOMEBREW_TAP_APP_ID != '' }}
+          HAS_APP_KEY: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
-          if [ "$HAS_HOMEBREW_TAP_TOKEN" != "true" ]; then
-            echo "::error::Missing required secret: HOMEBREW_TAP_TOKEN (fine-grained PAT on mitchell-abbott/homebrew-tap with Contents: Read and write, Pull requests: Read and write, Actions: Read-only, Commit statuses: Read-only; repository admin bypass for Protect main)"
+          if [ "$HAS_APP_ID" != "true" ] || [ "$HAS_APP_KEY" != "true" ]; then
+            echo "::error::Missing required GitHub App secrets in 'homebrew-tap' environment: HOMEBREW_TAP_APP_ID and HOMEBREW_TAP_APP_PRIVATE_KEY (App installed on mitchell-abbott/homebrew-tap with Contents: Read and write, Pull requests: Read and write, Actions: Read-only, Commit statuses: Read-only; added as Integration bypass actor on Protect main)."
             exit 1
           fi
-          echo "Verified: HOMEBREW_TAP_TOKEN secret is configured."
+          echo "Verified: HOMEBREW_TAP_APP_ID and HOMEBREW_TAP_APP_PRIVATE_KEY secrets are configured."
+
+      - name: Smoke-mint GitHub App token for homebrew-tap environment
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: mitchell-abbott
+          repositories: homebrew-tap
+          permission-contents: read
 
   prepare-and-build:
     needs: [check-release-env, check-homebrew-env]
@@ -599,40 +619,76 @@ jobs:
               f'pyproject.toml [project].version is {new_version!r}, expected {version!r}'
           )
 
-          old_lock_text = subprocess.run(
+          old_lock_bytes = subprocess.run(
               ['git', 'show', 'HEAD:uv.lock'],
               capture_output=True,
-              text=True,
               check=True,
           ).stdout
+          old_lock_text = old_lock_bytes.decode('utf-8')
           lock_bytes = verified_bundle['uv.lock']
+          new_lock_text = lock_bytes.decode('utf-8')
           old_lock = tomllib.loads(old_lock_text)
-          new_lock = tomllib.loads(lock_bytes.decode('utf-8'))
+          new_lock = tomllib.loads(new_lock_text)
 
           old_pkgs = [p for p in old_lock.get('package', []) if p.get('name') == 'stewardkit']
           new_pkgs = [p for p in new_lock.get('package', []) if p.get('name') == 'stewardkit']
           assert len(old_pkgs) == 1 and len(new_pkgs) == 1, 'Expected exactly one stewardkit package entry in uv.lock'
+          old_version = old_pkgs[0].get('version')
+          assert isinstance(old_version, str) and old_version, f'Unexpected base uv.lock stewardkit version: {old_version!r}'
           assert new_pkgs[0].get('version') == version, (
               f'uv.lock stewardkit version is {new_pkgs[0].get(\"version\")!r}, expected {version!r}'
           )
           old_pkgs[0]['version'] = version
           assert old_lock == new_lock, 'uv.lock changed beyond stewardkit package version'
 
+          old_lines = old_lock_text.splitlines(keepends=True)
+          new_lines = new_lock_text.splitlines(keepends=True)
+          assert len(old_lines) == len(new_lines), (
+              f'uv.lock line count changed: {len(old_lines)} -> {len(new_lines)}'
+          )
+          diff_indices = [i for i, (a, b) in enumerate(zip(old_lines, new_lines)) if a != b]
+          assert len(diff_indices) == 1, (
+              f'Expected exactly 1 changed line in uv.lock, got {len(diff_indices)} (lines: {diff_indices[:5]})'
+          )
+          idx = diff_indices[0]
+          old_line = old_lines[idx]
+          new_line = new_lines[idx]
+          eol = '\r\n' if old_line.endswith('\r\n') else ('\n' if old_line.endswith('\n') else ('\r' if old_line.endswith('\r') else ''))
+          assert old_line == f'version = \"{old_version}\"{eol}', (
+              f'Unexpected base uv.lock line {idx + 1}: {old_line!r}'
+          )
+          assert new_line == f'version = \"{version}\"{eol}', (
+              f'Unexpected updated uv.lock line {idx + 1}: {new_line!r}'
+          )
+          assert idx >= 2 and old_lines[idx - 1] == f'name = \"stewardkit\"{eol}' and old_lines[idx - 2] == f'[[package]]{eol}', (
+              f'Changed uv.lock line {idx + 1} is not directly under the stewardkit [[package]] header'
+          )
+
           lock_dest = (repo_root / 'uv.lock').resolve()
           assert lock_dest.is_relative_to(repo_root), 'Path traversal rejected: uv.lock'
           assert not (repo_root / 'uv.lock').is_symlink(), 'Destination symlink rejected: uv.lock'
           lock_dest.write_bytes(lock_bytes)
 
-          print(f'Verified byte-for-byte parity on 8 locally regenerated text files, bump manifest, and uv.lock delta for v{version}.')
+          print(f'Verified byte-for-byte parity on 8 locally regenerated text files, bump manifest, and strict single-line uv.lock delta for v{version}.')
           "
           python3 scripts/bump_version.py --check
+
+      - name: Mint GitHub App token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
 
       - name: Commit and push version bump to release/next
         id: commit_push
         shell: bash
         env:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -659,7 +715,7 @@ jobs:
           git status --short
           git commit -m "chore(release): prepare v${VERSION}"
 
-          AUTH_B64="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
+          AUTH_B64="$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::${AUTH_B64}"
           GIT_CONFIG_COUNT=1 \
           GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
@@ -804,6 +860,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Mint Homebrew tap GitHub App token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: mitchell-abbott
+          repositories: homebrew-tap
+          permission-contents: write
+          permission-pull-requests: write
+          permission-actions: read
+          permission-statuses: read
+
       - name: Update Formula/stewardkit.rb and push branch
         id: update_formula
         shell: bash
@@ -811,7 +880,7 @@ jobs:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
           SDIST_URL: ${{ steps.pypi.outputs.sdist_url }}
           SDIST_SHA256: ${{ needs.prepare-and-build.outputs.sdist_sha256 }}
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
         run: |
           set -euo pipefail
           cd homebrew-tap
@@ -877,7 +946,7 @@ jobs:
           git add Formula/stewardkit.rb
           git commit -m "stewardkit ${VERSION}"
 
-          AUTH_B64="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')"
+          AUTH_B64="$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::${AUTH_B64}"
           OLD_REMOTE_SHA="$(git ls-remote --heads origin "refs/heads/${BRANCH}" | awk 'NR==1 {print $1}')"
           if [ -n "$OLD_REMOTE_SHA" ]; then
@@ -898,7 +967,7 @@ jobs:
         if: ${{ steps.update_formula.outputs.already_updated != 'true' }}
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
           TAP_REPO: mitchell-abbott/homebrew-tap
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
           SDIST_URL: ${{ steps.pypi.outputs.sdist_url }}
@@ -1046,10 +1115,11 @@ jobs:
           sys.exit(1)
           "
 
-          if ! gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --match-head-commit "$EXPECTED_HEAD_SHA"; then
-            echo "Direct merge blocked by branch protection/review ruleset; falling back to admin squash-merge (checks already verified)."
-            gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --match-head-commit "$EXPECTED_HEAD_SHA" --admin
-          fi
+          gh api -X PUT "repos/${TAP_REPO}/pulls/${PR_NUMBER}/merge" \
+            -f sha="$EXPECTED_HEAD_SHA" \
+            -f merge_method="squash" \
+            -f commit_title="stewardkit ${VERSION}"
+          gh api -X DELETE "repos/${TAP_REPO}/git/refs/heads/${BRANCH}" >/dev/null 2>&1 || true
 
           MERGED="false"
           PR_STATE=""
@@ -1087,12 +1157,22 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Mint GitHub App token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
       - name: Promote release/next to main and push annotated tag
         shell: bash
         env:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
           RELEASE_SHA: ${{ needs.commit-bump.outputs.release_sha }}
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
         run: |
           set -euo pipefail
           git fetch origin main release/next --tags
@@ -1137,7 +1217,7 @@ jobs:
 
           git tag -a "v${VERSION}" -m "stewardkit v${VERSION}"
 
-          AUTH_B64="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
+          AUTH_B64="$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::${AUTH_B64}"
           GIT_CONFIG_COUNT=1 \
           GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
@@ -1200,7 +1280,7 @@ jobs:
       - name: Create GitHub Release
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
           SDIST_NAME: ${{ needs.prepare-and-build.outputs.sdist_name }}
           WHEEL_NAME: ${{ needs.prepare-and-build.outputs.wheel_name }}
