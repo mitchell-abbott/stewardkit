@@ -2,6 +2,12 @@
 
 This repository dogfoods `stewardkit` itself: Python `>=3.11` stdlib-only on macOS/Linux (`tzdata` on Windows) and a dual-native Antigravity (`plugin.json`) + Claude Code (`.claude-plugin/plugin.json`) plugin root.
 
+## Rolling Release Branch Rules
+
+- **PR target branches:** Target **`release/next`** for all releasable PRs (product code, skills, rules, manifests, `README.md` for upcoming features, user/technical docs, `CHANGELOG.md`, tests, synced shims, `pyproject.toml`, `uv.lock`). Target **`main`** for non-releasable maintenance PRs (`.github/workflows/`, `scripts/`, `docs/nits/`, `docs/findings.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, `.gitattributes`); `.github/workflows/sync-release.yml` rebases `release/next` onto `main` automatically.
+- **Agent label rule:** Whenever opening a non-releasable PR targeting `main` on the owner's behalf that touches `README.md` (or another gated file requiring an override), apply `--label allow-main` automatically (`gh pr create --label allow-main`). Use `hotfix` for emergency `main` fixes or `allow-release` for maintenance changes that depend on `release/next`.
+- **Cutting releases:** Never manually squash-merge the `release/next` → `main` Draft preview PR; releases are cut exclusively via the **Release** workflow (`.github/workflows/release.yml`, `workflow_dispatch` on `release/next`).
+
 <!-- stewardkit:start -->
 ## Workflow Contract (`stewardkit`)
 

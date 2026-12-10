@@ -1,0 +1,57 @@
+name: PR Target Branch
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-target-branch-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check-target-branch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate PR target branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" > /tmp/pr-files.json
+
+          set +e
+          OUTPUT="$(python3 scripts/check_pr_target.py \
+            --base-ref "$BASE_REF" \
+            --head-ref "$HEAD_REF" \
+            --base-repo "$BASE_REPO" \
+            --head-repo "$HEAD_REPO" \
+            --labels-json "$LABELS_JSON" \
+            --files-json-file /tmp/pr-files.json 2>&1)"
+          STATUS=$?
+          set -e
+
+          printf '%s\n' "$OUTPUT"
+          {
+            echo "### PR Target Branch Check"
+            echo ""
+            echo '```text'
+            printf 'Base: %s\nHead: %s\n\n%s\n' "$BASE_REF" "$HEAD_REF" "$OUTPUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$STATUS"

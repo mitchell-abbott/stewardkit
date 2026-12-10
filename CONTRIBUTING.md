@@ -24,12 +24,42 @@ uv tool install --editable .
 
 ## Workflow & Quality Rules
 
-1. **Always work on a feature branch** (for example `feat/<topic>` or `fix/<topic>`). Never commit directly to `main`.
+1. **Always work on a feature branch** (for example `feat/<topic>` or `fix/<topic>`). Never commit directly to `main` or `release/next`.
 2. **Respect owner intent and locked docs:** [`docs/intent.md`](docs/intent.md) is the source of truth for intended behavior and is protected against unapproved edits. Do not alter `docs/intent.md` without explicit maintainer approval.
 3. **Maintain 1:1 test-doc parity:** Every unit test under `tests/` must be documented under its matching `### tests/<file>.py` heading in [`docs/tests.md`](docs/tests.md) in the same change.
 4. **Keep test figures out of Markdown:** Never place concrete test inputs, expected figures, or assertion outputs in `.md` files—describe behavior in words and keep figures inside unit tests.
 5. **Preserve manifest and skill invariants:** Keep `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `rules/AGENTS.md` (`< 2,500` bytes, no YAML frontmatter), and all `skills/*/SKILL.md` files valid and compatible across harnesses (strict `name` + `description` frontmatter and the four standard headings: `When to use`, `Procedure`, `Pitfalls`, `Verification`).
 6. **Keep user-facing docs current:** Update `README.md`, `docs/how-it-works.md`, and `CHANGELOG.md` whenever CLI flags, config keys, or runtime behaviors change.
+
+## Branch Targeting & Release Workflow
+
+`stewardkit` uses a **Rolling Release Branch** model so `main` always matches the latest published release while upcoming work accumulates cleanly on `release/next`:
+
+- **Target `release/next` for releasable PRs:** Product code (`src/`), bundled skills (`skills/`), bundled rules (`rules/`), plugin manifests (`plugin.json`, `.claude-plugin/*`), `README.md`, user and technical docs (`docs/intent.md`, `docs/how-it-works.md`, `docs/configuration.md`, `docs/tests.md`, `docs/tests/**`), `CHANGELOG.md`, tests (`tests/`), synced harness shims (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.github/instructions/**`), `.pre-commit-hooks.yaml`, `.stewardkit.toml`, `pyproject.toml`, and `uv.lock`.
+- **Target `main` for non-releasable maintenance PRs:** `.github/workflows/**`, `.github/dependabot.yml`, `scripts/**`, `docs/nits/**`, `docs/findings.md`, `docs/findings/**`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, and `.gitattributes`. After merge, [`.github/workflows/sync-release.yml`](.github/workflows/sync-release.yml) automatically rebases `release/next` onto `main` (opening a `release-sync-conflict` issue with manual steps if a rebase conflict occurs).
+
+### PR Target-Branch CI Guard (`check-target-branch`)
+
+[`.github/workflows/pr-target-branch.yml`](.github/workflows/pr-target-branch.yml) runs `scripts/check_pr_target.py` on every pull request (including label updates) to enforce the branch rules above. When an intentional exception is required, apply one of the case-insensitive override labels:
+
+- **`allow-main`** — allows a PR touching `README.md` or another gated file to target `main` directly (for example, updating documentation for the currently released version).
+- **`hotfix`** — allows an emergency production fix to land directly on `main`.
+- **`allow-release`** — allows a non-releasable maintenance PR to target `release/next` when it specifically depends on unreleased changes queued on `release/next`.
+
+### Cutting a Release (Maintainers)
+
+Whenever `release/next` has commits ahead of `main`, `sync-release.yml` maintains a Draft preview PR (`chore(release): next release preview`) targeting `main`. **Never manually squash-merge this Draft preview PR.**
+
+To cut a release:
+
+1. Open GitHub Actions → **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) → **Run workflow** with branch set to **`release/next`**.
+2. Choose `bump` (`patch`, `minor`, or `major`) or provide an explicit `version` (`X.Y.Z`). You can set `dry_run: true` first to validate the bump, test suite, build, wheel smoke check, and extracted release notes without pushing, publishing, or merging.
+3. With `dry_run: false`, the workflow automatically bumps versions across all managed files and `uv.lock`, runs all verification checks, publishes to PyPI via OIDC Trusted Publishing, opens and auto-merges the verified `mitchell-abbott/homebrew-tap` formula PR, promotes `release/next` to `main` with an atomic annotated `v<version>` tag, and creates the GitHub Release from `CHANGELOG.md`.
+
+Non-dry-run releases require two repository secrets:
+
+- `RELEASE_TOKEN` — fine-grained PAT on `mitchell-abbott/stewardkit` (`Contents`, `Pull requests`, and `Issues` read/write, with branch-protection bypass to promote `main` and push tags).
+- `HOMEBREW_TAP_TOKEN` — fine-grained PAT on `mitchell-abbott/homebrew-tap` (`Contents` and `Pull requests` read/write, with branch-protection bypass for automated tap PR merge).
 
 ## Verification Checklist
 
@@ -44,6 +74,9 @@ uv run stewardkit check-tests
 
 # Verify managed harness rule blocks have zero drift
 uv run stewardkit sync --check
+
+# Verify version consistency across managed files
+uv run python scripts/bump_version.py --check
 
 # Run full environment, manifest, sync, git hygiene, and parity diagnostics
 # (install at least one user-level specialist skill, or pass --allow-missing-specialists in headless/CI environments)

@@ -1,0 +1,188 @@
+name: Sync Release Branch
+
+on:
+  push:
+    branches: [main, release/next]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-release-next
+  cancel-in-progress: false
+
+jobs:
+  rebase-release-next:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: Rebase release/next onto main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          close_conflict_issues() {
+            local reason="$1"
+            local open_issues
+            open_issues="$(gh issue list \
+              --repo "$GITHUB_REPOSITORY" \
+              --label release-sync-conflict \
+              --state open \
+              --json number \
+              --jq '.[].number')"
+            if [ -n "$open_issues" ]; then
+              while IFS= read -r issue_num; do
+                [ -n "$issue_num" ] || continue
+                gh issue close "$issue_num" --repo "$GITHUB_REPOSITORY" --comment "$reason"
+              done <<< "$open_issues"
+            fi
+          }
+
+          git fetch origin main
+
+          if ! git ls-remote --exit-code --heads origin release/next >/dev/null 2>&1; then
+            echo "Branch release/next does not exist on origin yet; skipping rebase."
+            exit 0
+          fi
+
+          git fetch origin release/next
+
+          if git merge-base --is-ancestor origin/main origin/release/next; then
+            echo "release/next is already up to date with main."
+            close_conflict_issues "Resolved: \`release/next\` is now up to date with \`main\`."
+            exit 0
+          fi
+
+          OLD_LEASE="$(git rev-parse origin/release/next)"
+          git checkout -B release/next origin/release/next
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git rebase origin/main; then
+            git push --force-with-lease="refs/heads/release/next:${OLD_LEASE}" origin HEAD:refs/heads/release/next
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            close_conflict_issues "Resolved: \`release/next\` was rebased cleanly onto \`main\` in ${RUN_URL}."
+            echo "Successfully rebased release/next onto main."
+          else
+            git rebase --abort || true
+
+            gh label create release-sync-conflict \
+              --repo "$GITHUB_REPOSITORY" \
+              --description "Automatic rebase of release/next onto main hit a conflict" \
+              --color d73a4a \
+              --force || true
+
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            MAIN_SHA="$(git rev-parse --short origin/main)"
+            RELEASE_SHA="$(git rev-parse --short origin/release/next)"
+
+            BODY=$(cat <<EOF
+          Automatic rebase of \`release/next\` (\`${RELEASE_SHA}\`) onto \`main\` (\`${MAIN_SHA}\`) hit a merge conflict.
+
+          Workflow run: ${RUN_URL}
+
+          ### Manual resolution steps
+          \`\`\`bash
+          git fetch origin
+          git checkout -B release/next origin/release/next
+          git rebase origin/main
+          # Resolve conflicts, stage resolved files, and run:
+          git rebase --continue
+          git push --force-with-lease origin release/next
+          \`\`\`
+
+          This issue will close automatically on the next successful \`Sync Release Branch\` run once \`release/next\` contains \`main\`.
+          EOF
+          )
+
+            EXISTING_ISSUE="$(gh issue list \
+              --repo "$GITHUB_REPOSITORY" \
+              --label release-sync-conflict \
+              --state open \
+              --limit 1 \
+              --json number \
+              --jq '.[0].number // empty')"
+
+            if [ -n "$EXISTING_ISSUE" ]; then
+              gh issue comment "$EXISTING_ISSUE" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+            else
+              gh issue create \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "chore(release): rebase conflict syncing release/next onto main" \
+                --label release-sync-conflict \
+                --body "$BODY"
+            fi
+
+            echo "::error::Automatic rebase of release/next onto main hit a conflict. See the release-sync-conflict issue for manual rebase steps."
+            exit 1
+          fi
+
+  ensure-preview-pr:
+    needs: [rebase-release-next]
+    if: >-
+      always() && !cancelled() &&
+      (needs.rebase-release-next.result == 'success' || needs.rebase-release-next.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: Ensure draft preview PR exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+
+          if ! git ls-remote --exit-code --heads origin release/next >/dev/null 2>&1; then
+            echo "Branch release/next does not exist on origin yet; skipping preview PR check."
+            exit 0
+          fi
+
+          git fetch origin release/next
+          AHEAD="$(git rev-list --count origin/main..origin/release/next)"
+          if [ "$AHEAD" -eq 0 ]; then
+            echo "release/next has no commits ahead of main; skipping preview PR creation."
+            exit 0
+          fi
+
+          OPEN_COUNT="$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head release/next \
+            --state open \
+            --json number \
+            --jq 'length')"
+
+          if [ "$OPEN_COUNT" -eq 0 ]; then
+            gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --base main \
+              --head release/next \
+              --title "chore(release): next release preview" \
+              --body "Rolling preview of changes queued for the next release. Do not squash-merge manually — run the **Release** workflow (\`workflow_dispatch\` on \`release/next\`) to bump versions, publish to PyPI, update Homebrew, and promote \`release/next\` to \`main\` automatically."
+          else
+            echo "Open preview PR from release/next to main already exists."
+          fi
