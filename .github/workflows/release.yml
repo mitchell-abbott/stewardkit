@@ -1,22 +1,98 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump level (ignored when explicit version is set)"
+        required: true
+        type: choice
+        default: minor
+        options:
+          - patch
+          - minor
+          - major
+      version:
+        description: "Optional explicit X.Y.Z version override (e.g. 0.7.0)"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Bump locally, test, build, and smoke-check without pushing, publishing, or merging"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ inputs.dry_run && format('release-dry-run-{0}', github.run_id) || 'release-next-mutation' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  prepare-and-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       UV_PYTHON: "3.12"
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      release_sha: ${{ steps.commit_push.outputs.release_sha }}
+      sdist_name: ${{ steps.build_smoke.outputs.sdist_name }}
+      sdist_sha256: ${{ steps.build_smoke.outputs.sdist_sha256 }}
     steps:
+      - name: Pre-flight branch and secrets check
+        shell: bash
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
+          HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/release/next" ]; then
+            echo "::error::Release workflow must be dispatched from branch 'release/next' (got '${GITHUB_REF}')."
+            exit 1
+          fi
+
+          if [ "${INPUT_DRY_RUN:-false}" != "true" ]; then
+            missing=()
+            if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
+              missing+=("RELEASE_TOKEN (fine-grained PAT on mitchell-abbott/stewardkit with Contents: Read and write, Pull requests: Read and write; repository admin bypass for Protect main)")
+            fi
+            if [ "$HAS_HOMEBREW_TAP_TOKEN" != "true" ]; then
+              missing+=("HOMEBREW_TAP_TOKEN (fine-grained PAT on mitchell-abbott/homebrew-tap with Contents: Read and write, Pull requests: Read and write, Checks: Read-only, Commit statuses: Read-only; repository admin bypass for Protect main)")
+            fi
+            if [ "${#missing[@]}" -gt 0 ]; then
+              echo "::error::Missing required release secret(s):"
+              for item in "${missing[@]}"; do
+                echo "  - ${item}"
+              done
+              exit 1
+            fi
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: Verify release/next is synced and ahead of main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags
+          if ! git merge-base --is-ancestor origin/main HEAD; then
+            echo "::error::release/next is behind origin/main. Run 'Sync Release Branch' or rebase release/next onto main before releasing."
+            exit 1
+          fi
+          AHEAD="$(git rev-list --count origin/main..HEAD)"
+          if [ "$AHEAD" -le 0 ]; then
+            echo "::error::release/next has no commits ahead of origin/main; nothing to release."
+            exit 1
+          fi
+          echo "Verified: release/next is ${AHEAD} commit(s) ahead of origin/main."
 
       - name: Set up uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
@@ -29,14 +105,53 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen --dev
 
-      - name: Verify tag matches pyproject.toml version
+      - name: Check pre-existing version consistency
+        run: uv run python scripts/bump_version.py --check
+
+      - name: Bump version and verify tag availability
+        id: bump
+        shell: bash
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}" uv run python -c "
-          import os, pathlib, tomllib
-          tag_version = os.environ['TAG_VERSION']
-          pkg_version = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']
-          assert tag_version == pkg_version, f'Tag version {tag_version!r} != pyproject.toml version {pkg_version!r}'
-          "
+          set -euo pipefail
+          set +e
+          if [ -n "${INPUT_VERSION}" ]; then
+            BUMP_JSON="$(uv run python scripts/bump_version.py --version="$INPUT_VERSION" --json)"
+          else
+            BUMP_JSON="$(uv run python scripts/bump_version.py --bump="$INPUT_BUMP" --json)"
+          fi
+          STATUS=$?
+          set -e
+
+          printf '%s\n' "$BUMP_JSON"
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::scripts/bump_version.py failed (exit ${STATUS})."
+            exit "$STATUS"
+          fi
+
+          NEW_VERSION="$(BUMP_JSON="$BUMP_JSON" uv run python -c "
+          import json, os, re
+          data = json.loads(os.environ['BUMP_JSON'])
+          version = data['new_version']
+          assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version), f'Unexpected version: {version!r}'
+          print(version)
+          ")"
+
+          if git rev-parse -q --verify "refs/tags/v${NEW_VERSION}" >/dev/null 2>&1; then
+            echo "::error::Tag v${NEW_VERSION} already exists locally."
+            exit 1
+          fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v${NEW_VERSION}")" ]; then
+            echo "::error::Tag v${NEW_VERSION} already exists on origin."
+            exit 1
+          fi
+
+          echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Sync dependencies after version bump
+        run: uv sync --frozen --dev
 
       - name: Run unit tests
         run: uv run pytest
@@ -50,19 +165,45 @@ jobs:
       - name: Run doctor diagnostics
         run: uv run stewardkit doctor --allow-missing-specialists --json
 
-      - name: Build sdist and wheel
-        run: uv build
+      - name: Verify post-bump version consistency
+        run: uv run python scripts/bump_version.py --check
 
-      - name: Wheel build smoke check
+      - name: Extract release notes
+        shell: bash
+        env:
+          NEW_VERSION: ${{ steps.bump.outputs.version }}
         run: |
+          set -euo pipefail
+          uv run python scripts/bump_version.py --extract-notes="$NEW_VERSION" > "${RUNNER_TEMP}/release-notes.md"
+          if [ ! -s "${RUNNER_TEMP}/release-notes.md" ]; then
+            echo "::error::Extracted release notes for v${NEW_VERSION} are empty."
+            exit 1
+          fi
+
+      - name: Build distributions, compute sdist SHA-256, and run wheel smoke check
+        id: build_smoke
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          uv build
           uv run python -c "
-          import json, os, pathlib, shutil, subprocess, sys, tempfile, zipfile
+          import hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile, zipfile
+
+          expected_version = os.environ['EXPECTED_VERSION']
           dist_dir = pathlib.Path('dist').resolve()
           tmp_root = pathlib.Path(tempfile.mkdtemp(prefix='sk-release-smoke-'))
           try:
               wheels = sorted(dist_dir.glob('*.whl'))
-              assert len(wheels) == 1, wheels
+              sdists = sorted(dist_dir.glob('*.tar.gz'))
+              assert len(wheels) == 1, f'Expected 1 wheel, found: {wheels}'
+              assert len(sdists) == 1, f'Expected 1 sdist, found: {sdists}'
               wheel = wheels[0]
+              sdist = sdists[0]
+
+              sdist_sha256 = hashlib.sha256(sdist.read_bytes()).hexdigest()
+
               with zipfile.ZipFile(wheel) as zf:
                   names = set(zf.namelist())
               assert 'stewardkit/_kit_data/plugin.json' in names
@@ -89,7 +230,21 @@ jobs:
               venv_cli = venv_dir / (
                   'Scripts/stewardkit.exe' if sys.platform == 'win32' else 'bin/stewardkit'
               )
-              proc = subprocess.run(
+
+              ver_proc = subprocess.run(
+                  [str(venv_cli), '--version'],
+                  cwd=str(workdir),
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              expected_cli_version = f'stewardkit {expected_version}'
+              assert ver_proc.stdout.strip() == expected_cli_version, (
+                  f'Expected {expected_cli_version!r}, got {ver_proc.stdout.strip()!r}'
+              )
+
+              cfg_proc = subprocess.run(
                   [str(venv_cli), 'config', '--home', str(home_dir), '--json'],
                   cwd=str(workdir),
                   env=env,
@@ -97,21 +252,92 @@ jobs:
                   text=True,
                   check=True,
               )
-              payload = json.loads(proc.stdout)
+              payload = json.loads(cfg_proc.stdout)
               assert payload['mode'] == 'global', payload
               assert payload['profile'] == 'standard', payload
+
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+                  out.write(f'sdist_name={sdist.name}\n')
+                  out.write(f'sdist_sha256={sdist_sha256}\n')
           finally:
               shutil.rmtree(tmp_root, ignore_errors=True)
           "
 
+      - name: Commit and push version bump to release/next
+        id: commit_push
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          NEW_VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- \
+            pyproject.toml \
+            src/stewardkit/__init__.py \
+            plugin.json \
+            .claude-plugin/plugin.json \
+            .claude-plugin/marketplace.json \
+            README.md \
+            SECURITY.md \
+            CHANGELOG.md \
+            uv.lock
+
+          UNSTAGED_OR_UNTRACKED="$(git status --porcelain | grep -E '^(.[^ ]|\?\?)' || true)"
+          if [ -n "$UNSTAGED_OR_UNTRACKED" ]; then
+            echo "::error::Unexpected unstaged modifications or untracked files in working tree:"
+            printf '%s\n' "$UNSTAGED_OR_UNTRACKED"
+            exit 1
+          fi
+
+          git status --short
+          git commit -m "chore(release): prepare v${NEW_VERSION}"
+          git push origin HEAD:refs/heads/release/next
+          echo "release_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Upload release distributions
+        if: ${{ !inputs.dry_run }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dists
           path: dist/
+          if-no-files-found: error
+
+      - name: Upload release notes
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+
+      - name: Write dry-run summary
+        if: ${{ inputs.dry_run }}
+        shell: bash
+        env:
+          NEW_VERSION: ${{ steps.bump.outputs.version }}
+          SDIST_NAME: ${{ steps.build_smoke.outputs.sdist_name }}
+          SDIST_SHA256: ${{ steps.build_smoke.outputs.sdist_sha256 }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Release Dry Run Summary"
+            echo ""
+            echo "- **Target version:** \`v${NEW_VERSION}\`"
+            echo "- **sdist:** \`${SDIST_NAME}\`"
+            echo "- **sdist SHA-256:** \`${SDIST_SHA256}\`"
+            echo "- **Actions skipped:** git push, PyPI publish, Homebrew tap update, main promotion, tag, GitHub Release"
+            echo ""
+            echo "### Extracted Release Notes"
+            echo ""
+            cat "${RUNNER_TEMP}/release-notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   publish-pypi:
-    needs: build
+    needs: [prepare-and-build]
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -129,20 +355,319 @@ jobs:
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
-  github-release:
-    needs: publish-pypi
+  update-homebrew:
+    needs: [prepare-and-build, publish-pypi]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Wait for PyPI sdist and verify SHA-256
+        id: pypi
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          EXPECTED_SDIST_NAME: ${{ needs.prepare-and-build.outputs.sdist_name }}
+          EXPECTED_SHA256: ${{ needs.prepare-and-build.outputs.sdist_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -c "
+          import json, os, sys, time, urllib.error, urllib.request
+
+          version = os.environ['VERSION']
+          expected_name = os.environ['EXPECTED_SDIST_NAME']
+          expected_sha = os.environ['EXPECTED_SHA256']
+          api_url = f'https://pypi.org/pypi/stewardkit/{version}/json'
+
+          for attempt in range(1, 25):
+              try:
+                  with urllib.request.urlopen(api_url, timeout=15) as resp:
+                      data = json.loads(resp.read().decode('utf-8'))
+              except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+                  print(f'Attempt {attempt}/24: PyPI metadata not ready ({exc})')
+                  time.sleep(5)
+                  continue
+
+              sdists = [u for u in data.get('urls', []) if u.get('packagetype') == 'sdist']
+              if expected_name:
+                  sdists = [u for u in sdists if u.get('filename') == expected_name]
+
+              if sdists:
+                  entry = sdists[0]
+                  actual_sha = entry.get('digests', {}).get('sha256', '')
+                  sdist_url = entry.get('url', '')
+                  if actual_sha != expected_sha:
+                      print(
+                          f'::error::PyPI sdist SHA-256 mismatch: expected {expected_sha}, got {actual_sha}',
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  if not sdist_url.startswith('https://files.pythonhosted.org/') or any(c.isspace() for c in sdist_url):
+                      print(f'::error::Unexpected PyPI sdist URL: {sdist_url!r}', file=sys.stderr)
+                      sys.exit(1)
+                  print(f'Verified PyPI sdist URL: {sdist_url}')
+                  with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+                      out.write(f'sdist_url={sdist_url}\n')
+                  sys.exit(0)
+
+              print(f'Attempt {attempt}/24: sdist not yet listed on PyPI')
+              time.sleep(5)
+
+          print(f'::error::Timed out waiting for stewardkit {version} sdist on PyPI.', file=sys.stderr)
+          sys.exit(1)
+          "
+
+      - name: Checkout mitchell-abbott/homebrew-tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mitchell-abbott/homebrew-tap
+          path: homebrew-tap
+          fetch-depth: 0
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Update Formula/stewardkit.rb and push branch
+        id: update_formula
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          SDIST_URL: ${{ steps.pypi.outputs.sdist_url }}
+          SDIST_SHA256: ${{ needs.prepare-and-build.outputs.sdist_sha256 }}
+        run: |
+          set -euo pipefail
+          cd homebrew-tap
+          BRANCH="bump/stewardkit-v${VERSION}"
+          git fetch origin main
+          git checkout -B "$BRANCH" origin/main
+
+          STATUS_VAL="$(python3 -c "
+          import os, pathlib, re, sys
+
+          sdist_url = os.environ['SDIST_URL']
+          sdist_sha256 = os.environ['SDIST_SHA256']
+          formula = pathlib.Path('Formula/stewardkit.rb')
+          original = formula.read_text(encoding='utf-8')
+
+          url_re = re.compile(r'^([ \t]{2}url \")([^\"]+)(\")$', re.MULTILINE)
+          sha_re = re.compile(r'^([ \t]{2}sha256 \")([0-9a-fA-F]{64})(\")$', re.MULTILINE)
+
+          url_matches = list(url_re.finditer(original))
+          sha_matches = list(sha_re.finditer(original))
+          assert len(url_matches) == 1, f'Expected exactly 1 top-level url line, matched {len(url_matches)}'
+          assert len(sha_matches) == 1, f'Expected exactly 1 top-level sha256 line, matched {len(sha_matches)}'
+
+          if url_matches[0].group(2) == sdist_url and sha_matches[0].group(2).lower() == sdist_sha256.lower():
+              print('already_updated')
+              sys.exit(0)
+
+          updated, url_count = url_re.subn(
+              lambda m: f'{m.group(1)}{sdist_url}{m.group(3)}',
+              original,
+          )
+          assert url_count == 1, f'Expected exactly 1 top-level url replacement, got {url_count}'
+
+          updated, sha_count = sha_re.subn(
+              lambda m: f'{m.group(1)}{sdist_sha256}{m.group(3)}',
+              updated,
+          )
+          assert sha_count == 1, f'Expected exactly 1 top-level sha256 replacement, got {sha_count}'
+          assert updated != original, 'Formula/stewardkit.rb content did not change'
+
+          formula.write_text(updated, encoding='utf-8')
+          print('updated')
+          ")"
+
+          if [ "$STATUS_VAL" = "already_updated" ]; then
+            echo "Formula/stewardkit.rb on origin/main already matches v${VERSION}; skipping commit, push, PR, and merge."
+            echo "already_updated=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "already_updated=false" >> "$GITHUB_OUTPUT"
+
+          if git diff --quiet Formula/stewardkit.rb; then
+            echo "::error::Expected non-empty diff in Formula/stewardkit.rb."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/stewardkit.rb
+          git commit -m "stewardkit ${VERSION}"
+
+          OLD_REMOTE_SHA="$(git ls-remote --heads origin "refs/heads/${BRANCH}" | awk 'NR==1 {print $1}')"
+          if [ -n "$OLD_REMOTE_SHA" ]; then
+            git push --force-with-lease="refs/heads/${BRANCH}:${OLD_REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
+          else
+            git push origin "HEAD:refs/heads/${BRANCH}"
+          fi
+
+      - name: Open, verify checks, and merge Homebrew tap PR
+        if: ${{ steps.update_formula.outputs.already_updated != 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: mitchell-abbott/homebrew-tap
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          SDIST_URL: ${{ steps.pypi.outputs.sdist_url }}
+          SDIST_SHA256: ${{ needs.prepare-and-build.outputs.sdist_sha256 }}
+        run: |
+          set -euo pipefail
+          BRANCH="bump/stewardkit-v${VERSION}"
+
+          PR_NUMBER="$(gh pr list \
+            --repo "$TAP_REPO" \
+            --base main \
+            --head "$BRANCH" \
+            --state open \
+            --limit 1 \
+            --json number \
+            --jq '.[0].number // empty')"
+
+          if [ -z "$PR_NUMBER" ]; then
+            PR_BODY=$(cat <<EOF
+          Automated Homebrew formula update for \`stewardkit\` v${VERSION}.
+
+          - Source URL: ${SDIST_URL}
+          - SHA-256: \`${SDIST_SHA256}\`
+          EOF
+          )
+            PR_URL="$(gh pr create \
+              --repo "$TAP_REPO" \
+              --base main \
+              --head "$BRANCH" \
+              --title "stewardkit ${VERSION}" \
+              --body "$PR_BODY")"
+            PR_NUMBER="$(gh pr view "$PR_URL" --repo "$TAP_REPO" --json number --jq '.number')"
+          fi
+
+          echo "Homebrew tap PR: ${TAP_REPO}#${PR_NUMBER}"
+
+          sleep 10
+          CHECK_COUNT="$(gh pr view "$PR_NUMBER" --repo "$TAP_REPO" --json statusCheckRollup --jq '.statusCheckRollup | length')"
+          if [ "${CHECK_COUNT:-0}" -gt 0 ]; then
+            echo "Waiting for ${CHECK_COUNT} check(s) on ${TAP_REPO}#${PR_NUMBER}..."
+            gh pr checks "$PR_NUMBER" --repo "$TAP_REPO" --watch --interval 10
+          else
+            echo "No status checks registered on ${TAP_REPO}#${PR_NUMBER}."
+          fi
+
+          if ! gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch; then
+            echo "Direct merge blocked by branch protection/review ruleset; falling back to admin squash-merge (checks already verified)."
+            gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --admin
+          fi
+
+          STATE=""
+          for _attempt in $(seq 1 60); do
+            STATE="$(gh pr view "$PR_NUMBER" --repo "$TAP_REPO" --json state --jq '.state')"
+            if [ "$STATE" = "MERGED" ]; then
+              echo "Confirmed ${TAP_REPO}#${PR_NUMBER} is MERGED."
+              break
+            fi
+            if [ "$STATE" = "CLOSED" ]; then
+              echo "::error::${TAP_REPO}#${PR_NUMBER} was closed without merging."
+              exit 1
+            fi
+            sleep 5
+          done
+
+          if [ "$STATE" != "MERGED" ]; then
+            echo "::error::Timed out waiting for ${TAP_REPO}#${PR_NUMBER} to reach MERGED state (last state: ${STATE})."
+            exit 1
+          fi
+
+  promote-main-and-tag:
+    needs: [prepare-and-build, publish-pypi, update-homebrew]
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN }}
+
+      - name: Promote release/next to main and push annotated tag
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare-and-build.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          git fetch origin main release/next --tags
+
+          if ! git cat-file -e "${RELEASE_SHA}^{commit}" 2>/dev/null; then
+            echo "::error::Release commit ${RELEASE_SHA} not found in repository."
+            exit 1
+          fi
+
+          EXISTING_TAG_SHA="$(git ls-remote --tags origin "refs/tags/v${VERSION}" | awk 'NR==1 {print $1}')"
+          if [ -n "$EXISTING_TAG_SHA" ]; then
+            echo "Tag v${VERSION} already exists on origin; verifying retry idempotency..."
+            git fetch --force origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
+            if ! git merge-base --is-ancestor "$RELEASE_SHA" origin/main; then
+              echo "::error::Tag v${VERSION} already exists on origin, but ${RELEASE_SHA} is not an ancestor of origin/main."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$RELEASE_SHA" "refs/tags/v${VERSION}^{commit}"; then
+              echo "::error::Tag v${VERSION} already exists on origin, but ${RELEASE_SHA} is not an ancestor of v${VERSION}."
+              exit 1
+            fi
+            echo "Verified: ${RELEASE_SHA} is already promoted on origin/main and tagged as v${VERSION}; skipping merge/tag/push."
+            exit 0
+          fi
+
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" origin/release/next; then
+            echo "::error::Release commit ${RELEASE_SHA} is not reachable on origin/release/next."
+            exit 1
+          fi
+
+          git checkout -B main origin/main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git merge --ff-only "$RELEASE_SHA"; then
+            echo "Fast-forwarded main to ${RELEASE_SHA}."
+          else
+            echo "Fast-forward not possible (commits landed on main during release); creating regular merge commit."
+            git merge --no-ff --no-edit "$RELEASE_SHA"
+          fi
+
+          git tag -a "v${VERSION}" -m "stewardkit v${VERSION}"
+          git push --atomic origin main "refs/tags/v${VERSION}"
+
+          if ! git merge-base --is-ancestor HEAD origin/release/next; then
+            git push origin HEAD:refs/heads/release/next || echo "release/next has newer commits; sync-release.yml will rebase them onto main."
+          fi
+
       - name: Download release distributions
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dists
           path: dist/
 
+      - name: Download release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: notes/
+
       - name: Create GitHub Release
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes --title "stewardkit $GITHUB_REF_NAME"
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release v${VERSION} already exists; uploading release distributions with --clobber."
+            gh release upload "v${VERSION}" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "v${VERSION}" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "stewardkit v${VERSION}" \
+              --notes-file notes/release-notes.md
+          fi

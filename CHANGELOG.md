@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Added the **Rolling Release Branch (`release/next`)** workflow and pure-stdlib release automation: `scripts/check_pr_target.py` + `.github/workflows/pr-target-branch.yml` (running on `pull_request_target` with trusted base-branch checkout to enforce `release/next` for releasable PRs and `main` for non-releasable maintenance PRs, with `allow-main`, `hotfix`, and `allow-release` override labels plus rename and fork-spoofing guards), `.github/workflows/sync-release.yml` (sharing the `release-next-mutation` concurrency lock with `release.yml`, automatically rebasing `release/next` onto `main`, auto-closing `release-sync-conflict` issues once resolved, and maintaining the Draft `release/next` → `main` preview PR), and `scripts/bump_version.py` (strict SemVer bumping, consistency checking, atomic CRLF-preserving updates with full byte-snapshot rollback across all managed version files plus `uv.lock`, and `CHANGELOG.md` release-note extraction).
+
+### Changed
+
+- Replaced the tag-triggered 3-job `.github/workflows/release.yml` with a 4-job `workflow_dispatch` release pipeline on `release/next` (supporting `patch`/`minor`/`major`, explicit `version`, and isolated `dry_run` previews, sharing the `release-next-mutation` concurrency lock for real releases) that bumps versions with exact 9-file staging and a clean-tree guard, validates tests/parity/sync/doctor and wheel smoke checks, publishes to PyPI via OIDC Trusted Publishing, performs retry-idempotent `mitchell-abbott/homebrew-tap` formula PR creation and direct `--squash --delete-branch` merge (with `--admin` fallback after watching any registered checks), and performs retry-idempotent promotion of `release/next` to `main` with an atomic annotated `v<version>` tag and GitHub Release.
+- Updated `.github/workflows/ci.yml` and `.github/workflows/sync-nits.yml` to trigger on both `main` and `release/next`, and added `scripts/bump_version.py --check` to `ci.yml` (`linux-fast`) to catch version drift in pull requests.
+
 ## [0.6.0] - 2026-12-09
 
 ### Added

@@ -3,7 +3,7 @@ name: Sync Nits to Issues
 on:
   pull_request:
     types: [closed]
-    branches: [main]
+    branches: [main, release/next]
     paths: ["docs/nits/**"]
   workflow_dispatch:
     inputs:
