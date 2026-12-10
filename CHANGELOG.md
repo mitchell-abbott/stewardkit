@@ -6,19 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
 ### Added
 
+- Documented workflow token usage and runtime trade-offs alongside `profile = "light"` and `orchestration_mode = "single-agent"` tuning dials in `README.md` and `docs/configuration.md`.
 - Added opt-in on-demand **Baseline Sweeps** (runnable anytime on owner request—e.g., after onboarding an existing repo, before releases, after major refactors, or periodically): `steward-init` Mode B now suggests an initial baseline sweep on a dedicated follow-up branch after onboarding, `steward-sweep` defines the baseline sweep procedure (subsystem chunking, read-only handoffs, 7-item Bar + independent triage, fix-now vs. follow-up deferral, fresh diff-scoped re-review/delivery for implemented fixes, and return to diff-scoped PR sweeps), and `README.md`, `docs/how-it-works.md`, and `docs/configuration.md` document the workflow alongside a copy-paste baseline sweep prompt.
 - Documented personal `hygiene.min_free_disk_gb` threshold guidance across `README.md`, `docs/configuration.md`, and `skills/steward-init/SKILL.md`, keeping the shared default CI-safe at `5.0 GB` while recommending a higher personal floor (`20–50 GB`) in gitignored `.stewardkit.local.toml` (or user-level `~/.config/stewardkit/config.toml` in Global Mode and repos omitting `min_free_disk_gb` from `.stewardkit.toml`).
-
 - Added multi-developer team doc-conflict mitigations: `stewardkit init --team` (directory docs `docs/decisions`, `docs/architecture`, `docs/tests`; `docs.findings = ""`; `pull-request` delivery), `--update-gitattributes` (idempotently adding `<nits_dir>/*.md merge=union` while preserving custom `merge` drivers, `CRLF`, and POSIX modes), `--docs-{intent,how-it-works,tests,findings}` CLI flags, per-branch `docs.findings` directory scaffolding (`render_findings_dir_readme`), updated `steward-init` and `steward-sweep` guidance, and a multi-developer team recipe in `README.md` and `docs/configuration.md`.
-
 - Added `harnesses = "all"` shorthand and default serialization in `.stewardkit.toml` (resolving automatically to all supported harnesses while preserving explicit subsets as arrays), `stewardkit sync --backfill-harnesses` (surgically migrating historical or full default harness lists to `"all"` while preserving comments, `CRLF`, and custom subsets), a non-blocking `stewardkit config` advisory warning for legacy default harness lists, and updated `README.md` global and repository upgrade prompts.
-
 - Expanded first-class harness support with **Cursor (`cursor`), Windsurf (`windsurf`), Gemini CLI (`gemini`), Cline (`cline`), Roo Code (`roo`), Amp (`amp`), Kiro (`kiro`), and Factory Droid (`factory`)**—including `antigravity` vs. `gemini` `~/.gemini` auto-detection disambiguation, `GEMINI.md` deduplication under Antigravity's `24,000`-byte cap when `antigravity_file = "GEMINI.md"`, generic dual-root alt-dir handling (`codex`, `windsurf`), `$XDG_CONFIG_HOME`/`%APPDATA%` support for `amp`, and dynamically generated CLI `--harnesses` help text.
-
 - Added **Hermes Agent (`hermes`)** as a first-class harness (`$HERMES_HOME` / `~/.hermes/skills`, managed-block upsert into `SOUL.md`, repo `AGENTS.md` deduplication, auto-detection, `--home` env confinement, and 2-level nested category skill discovery in `doctor`).
-
 - Added categorized nits archiving (`stewardkit nits archive` moving resolved/closed rows into `<nits_dir>/archive/<category>.md` with deduplication and symlink containment), idempotent one-way GitHub Issues synchronization (`stewardkit nits sync-github` with stable SHA-256 fingerprint markers, automatic 3-column to 4-column `Issue` link write-back, `--include-archive`, `--backfill-closed`, `--no-write`, and `--dry-run`), a non-blocking `doctor` `nits_hygiene` advisory check (`NITS_ARCHIVE_WARN_THRESHOLD = 10`), and `.github/workflows/sync-nits.yml` to sync merged PRs touching `docs/nits/**` to GitHub Issues.
 
 ## [0.5.0] - 2026-12-06

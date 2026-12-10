@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stewardkit"
-version = "0.5.0"
+version = "0.6.0"
 description = "Multi-harness orchestration, intent-first review sweep, and test-parity toolkit for AI coding agents."
 readme = "README.md"
 license = "MIT"
