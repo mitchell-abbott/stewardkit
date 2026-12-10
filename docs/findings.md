@@ -11,6 +11,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 ## Active Branch Steps & Kept Findings
 
 - **Round 1 Frozen Review (`0e1e24b`, Dec 9, 2026, 9:20 PM CT):** Fresh read-only reviewer cleared `.github/workflows/release.yml`, `CONTRIBUTING.md`, and `docs/how-it-works.md` with **0 Bar findings**. Verified gates: `stewardkit sync --check` (5/5 PASS), `stewardkit check-tests` (212/212 PASS, `doc_readers=0`), `scripts/bump_version.py --check` (exit `0`), 0 remaining `Checks: Read-only` / `statusCheckRollup` / `gh pr checks` references, Ruby Psych YAML parse + `bash -n` + `ast.parse` + 5 mocked REST poller tests PASS.
+- **Round 2 Frozen Re-Review (`68a9784`, Dec 9, 2026, 9:26 PM CT):** Fresh read-only reviewer cleared the live-tested `pr-target-branch.yml` `pull_request` + `base.sha` checkout fix (plus aligned `docs/how-it-works.md` and `CHANGELOG.md`) with **0 Bar findings, 0 nits**.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
