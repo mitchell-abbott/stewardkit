@@ -167,7 +167,7 @@ ignore_globs = []                      # Globs excluded from discovery & doc-rea
 
 | Key | Type | Default (`light` / `standard` / `strict`) | Validation Rules | Override Scope | Example |
 | --- | --- | --- | --- | --- | --- |
-| `min_free_disk_gb` | `float` | `5.0` (all profiles) | Finite number `>= 0` (booleans, negative values, `NaN`, and `Inf` rejected). `0` disables the check. | **Local & User** | `min_free_disk_gb = 10.0` |
+| `min_free_disk_gb` | `float` | `5.0` (all profiles — CI-safe default) | Finite number `>= 0` (booleans, negative values, `NaN`, and `Inf` rejected). `0` disables the check. Kept at `5.0` in shared config so hosted CI runners with limited free disk never fail `doctor`; set a higher personal floor (e.g., `20–50 GB`) in user `config.toml` or `.stewardkit.local.toml`. | **Local & User** | `min_free_disk_gb = 50.0` *(in local/user config)* |
 | `disk_check_path` | `str` | `""` (all profiles — checks repo root) | String (trimmed). Shared `.stewardkit.toml` allows contained repo-relative paths only; external host paths (`/`, `~`, Windows drives, or escapes) in shared config emit a `WARN` in `doctor` without probing—set external host paths in `.stewardkit.local.toml` or user `config.toml`. | **Local & User** | `disk_check_path = "/tmp"` *(in local/user config)* |
 | `max_followups_before_checkin` | `int` | `0` / `2` / `2` | Integer `>= 0` (booleans rejected). `0` disables the follow-up check-in cap. | Locked to shared (allowed in user config for Global Mode) | `max_followups_before_checkin = 2` |
 | `allow_overnight_loops` | `bool` | `false` / `false` / `false` | Boolean. When `false`, agents stop at a clean checkpoint rather than running unattended overnight. | **Local & User** | `allow_overnight_loops = false` |
@@ -216,7 +216,7 @@ Place an optional, gitignored `.stewardkit.local.toml` beside `.stewardkit.toml`
 | `[stewardkit]` | `recommended_specialist_catalog` | Personal preference for optional specialist catalog hints. |
 | `[stewardkit.docs]` | `timezone` | Display timestamps in your own local or preferred IANA timezone. |
 | `[stewardkit.docs]` | `clock_format` | Choose `"12h"` or `"24h"` personally. |
-| `[stewardkit.hygiene]` | `min_free_disk_gb` | Adjust disk guard threshold for your laptop or dev container. |
+| `[stewardkit.hygiene]` | `min_free_disk_gb` | Set a higher personal disk guard threshold (e.g., `20–50 GB`) for your laptop/workstation while keeping the shared repo default CI-safe at `5.0 GB`. |
 | `[stewardkit.hygiene]` | `disk_check_path` | Safely check an external host path (e.g., `/tmp` or `D:\work`) without putting host paths in committed repo config. |
 | `[stewardkit.hygiene]` | `allow_overnight_loops` | Personal preference for whether long runs pause before overnight. |
 
@@ -245,7 +245,7 @@ timezone = "America/Chicago"            # Override "local" with an explicit IANA
 clock_format = "12h"                    # "12h" or "24h"
 
 [stewardkit.hygiene]
-min_free_disk_gb = 15.0                 # Stricter local disk threshold
+min_free_disk_gb = 50.0                 # Higher personal disk floor (20–50 GB recommended; shared default stays 5.0 GB for CI)
 disk_check_path = "/tmp"                # External host path (trusted in local/user config)
 allow_overnight_loops = false
 ```
@@ -273,7 +273,7 @@ User-level config lets you set personal defaults once per machine and automatica
 | --- | --- | --- | --- | --- |
 | `[stewardkit]` | `orchestration_mode` | `str` (`profile`) | **Project Mode fallback** (if omitted in shared) | Active Global default |
 | `[stewardkit]` | `recommended_specialist_catalog` | `str` (catalog URL) | **Project Mode fallback** (if omitted in shared) | Active Global default |
-| `[stewardkit.hygiene]` | `min_free_disk_gb` | `float` (`5.0`) | **Project Mode fallback** (if omitted in shared) | Active Global default |
+| `[stewardkit.hygiene]` | `min_free_disk_gb` | `float` (`5.0`) | **Project Mode fallback** (if omitted in shared; recommended `20–50 GB` personal floor while shared stays CI-safe at `5.0 GB`) | Active Global default |
 | `[stewardkit.hygiene]` | `disk_check_path` | `str` (`""`) | **Project Mode fallback** (if omitted in shared; external paths trusted) | Active Global default (external paths trusted) |
 | `[stewardkit.hygiene]` | `allow_overnight_loops` | `bool` (`false`) | **Project Mode fallback** (if omitted in shared) | Active Global default |
 | `[stewardkit.docs]` | `timezone` | `str` (`"local"`) | **Project Mode fallback** (if omitted in shared) | Active Global default |
@@ -313,7 +313,7 @@ blocked_staged_globs = [
 ]                                      # Ordered gitignore-style rules (`!` allowlists; last match wins)
 
 [stewardkit.hygiene]
-min_free_disk_gb = 10.0                # Project Mode fallback + Global Mode default
+min_free_disk_gb = 50.0                # Project Mode fallback + Global Mode default (20–50 GB recommended; shared default stays 5.0 GB for CI)
 max_followups_before_checkin = 2       # Global Mode follow-up cap
 
 [stewardkit.docs]

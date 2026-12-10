@@ -109,7 +109,7 @@ Install `stewardkit` globally on this machine and configure my AI coding harness
 1. Check Python >= 3.11 and detect my preferred package manager (`uv` preferred, otherwise Homebrew `mitchell-abbott/tap/stewardkit`, `pipx`, `mise`, or `pip`), then install `stewardkit`.
 2. Verify `stewardkit --version`.
 3. Run `stewardkit install-global` to register the global plugin, `rules/AGENTS.md`, and bundled `steward-*` skills for all detected harnesses (never copying specialist skills into project repos).
-4. Ask whether I also want zero-footprint Global Mode defaults configured via `stewardkit user-config init` (profile, timezone, `state_mode`, and any `exclude_paths`), and run it if I confirm.
+4. Ask whether I also want zero-footprint Global Mode defaults configured via `stewardkit user-config init` (profile, timezone, `state_mode`, `exclude_paths`, and a personal `--min-free-disk-gb` such as `20`–`50` GB—noting the shared `5.0 GB` default is kept low for CI runners), and run it if I confirm.
 5. Run `stewardkit doctor` and report detected harnesses, global install status, and whether user-level specialist skills are installed.
 ```
 
@@ -120,7 +120,7 @@ Onboard this repository onto `stewardkit` using the `steward-init` skill (on a f
 
 1. Confirm `stewardkit --version` is installed globally and read `steward-init`.
 2. Inspect the repo (existing rules, `README.md`, tests, `.gitignore`, `git log`) and ask me concisely which profile (`light`, `standard`, or `strict`), delivery mode, and doc layout (solo/small single-file docs vs. multi-developer team `--team --update-gitattributes`) to use if not already clear.
-3. Run `stewardkit init --update-gitignore` (adding `--team --update-gitattributes` for multi-developer teams and `--scaffold-docs` for a new repo) while preserving any existing unmanaged rules outside `<!-- stewardkit:start/end -->` byte-for-byte.
+3. Run `stewardkit init --update-gitignore` (adding `--team --update-gitattributes` for multi-developer teams and `--scaffold-docs` for a new repo) while preserving any existing unmanaged rules outside `<!-- stewardkit:start/end -->` byte-for-byte, and remind me I can set a higher personal `hygiene.min_free_disk_gb` (e.g., `20–50 GB`) in gitignored `.stewardkit.local.toml` or `~/.config/stewardkit/config.toml` while keeping the shared `5.0 GB` CI-safe default.
 4. Pre-populate the configured `docs.intent` (tagging inferred items `(Inferred — confirm)`), `docs.how_it_works`, and `docs.tests` (if parity is enabled) paths (single file or directory under `--team`) from real code and history—no blank stubs.
 5. Verify with `stewardkit config`, `stewardkit sync --check`, `stewardkit doctor`, and (if parity enabled) `stewardkit check-tests`, then surface any `(Inferred — confirm)` intent items for my review.
 6. Once onboarding checks pass and inferred intent is confirmed on an existing repo, ask whether I want to run an optional one-time **Baseline Sweep** on a separate follow-up branch (e.g., `chore/baseline-sweep`)—noting it uses more tokens and time than diff-scoped PR sweeps—or defer it.
@@ -134,8 +134,8 @@ Run an opt-in one-time Baseline Sweep on this repository using `steward-sweep` a
 1. Read `.stewardkit.toml`, `docs.intent`, and `steward-sweep`, and confirm we are on a dedicated branch off `git.default_branch`.
 2. Give me a quick token/time heads-up and ask whether to audit the whole repo or partition into specific subsystems/modules first.
 3. Run frozen read-only specialist reviews per subsystem (passing explicit file lists and needed greps upfront—never asking shell-less reviewers to inspect `.git/` or run git/grep) strictly against the 7-item Bar and `docs.intent`, followed by independent triage.
-4. Present the triaged Bar findings and ask which classes to fix now (with failing tests first, in focused rounds/PRs) versus log as `Open Follow-Up` items or GitHub Issues; record non-Bar polish in `docs/nits/<category>.md`.
-5. Verify tests, `stewardkit sync --check`, `stewardkit doctor`, and (if parity enabled) `stewardkit check-tests`, then deliver per `git.delivery_mode`.
+4. Present the triaged Bar findings and ask which classes to fix now (with failing tests first, in focused rounds/PRs) versus log as `Open Follow-Up` items (when `docs.findings` is enabled and not on `light`) or GitHub Issues; record non-Bar polish in `<nits_dir>/<category>.md` (when `docs.nits_dir` is enabled and not on `light`).
+5. For any implemented code/test fixes, verify tests, `stewardkit sync --check`, `stewardkit doctor`, and (if parity enabled) `stewardkit check-tests`, run a fresh diff-scoped re-review (`<default_branch>..HEAD`) until clean (skipping re-review only when 0 code/test lines changed), and deliver per `git.delivery_mode` (never merge before all required CI/status checks pass).
 ```
 
 ### Upgrade StewardKit Globally (Once per Machine)
@@ -264,6 +264,9 @@ orchestration_mode = "single-agent"
 
 [stewardkit.docs]
 timezone = "America/Chicago"
+
+[stewardkit.hygiene]
+min_free_disk_gb = 50.0           # Personal machine floor (keeps shared 5.0 GB CI-safe)
 ```
 
 ```toml
@@ -276,6 +279,8 @@ profile = "standard"
 state_mode = "chat"               # "chat" or "external"
 exclude_paths = ["~/scratch"]     # Silence Global Mode in throwaway folders
 ```
+
+> **Tip — Disk Guard Threshold (`hygiene.min_free_disk_gb`):** The committed shared default stays at **`5.0 GB`** so hosted CI runners (such as GitHub Actions, which often have only ~14–25 GB free) never fail `stewardkit doctor`. On your own laptop or workstation, we strongly recommend setting a higher personal floor (e.g., `20–50 GB`) once globally via `stewardkit user-config init --min-free-disk-gb 50` or per-repo in gitignored `.stewardkit.local.toml` (`min_free_disk_gb = 50.0`).
 
 > **See [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)** for all 33 shared keys, all 15 user-level keys, validation rules, opt-in gates (`real_cases_only`, `nits_dir`, directory docs), and the complete CLI & `doctor` reference.
 

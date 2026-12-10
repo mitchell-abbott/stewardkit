@@ -32,7 +32,7 @@ Explicit CLI flags or `.stewardkit.toml` keys override profile defaults:
 | `hygiene.max_followups_before_checkin` | `0` | `2` | `2` |
 | `hygiene.allow_overnight_loops` | `false` | `false` | `false` |
 
-- Solo owners on `strict` wanting direct merges pass `--delivery-mode direct-merge`; `hygiene.min_free_disk_gb` defaults to `5.0` (`0` disables; `disk_check_path = ""` checks repo root).
+- Solo owners on `strict` wanting direct merges pass `--delivery-mode direct-merge`; `hygiene.min_free_disk_gb` defaults to `5.0` (CI-safe; recommend `20–50 GB` in user/local config; `0` disables; `disk_check_path = ""` = repo root).
 - `--scaffold-docs` creates `docs.intent` + `docs.how_it_works` (`light`); `standard`/`strict` add non-empty `docs.findings` + `<nits_dir>/README.md`; `docs.tests` only if parity is `true`; dir paths scaffold `<dir>/README.md`.
 
 ### `init` Flags, Lifecycle Commands, & Local Overrides
@@ -49,7 +49,7 @@ All 9 CLI commands support `--json` and optional `[PATH]` (`.`): `config`/`sync`
 
 ### Mode A — New Project
 
-1. **Interview concisely** (one question at a time if ambiguous): goal, safety invariants, non-goals, profile, **solo/small (single-file) vs. active team** (`--team --update-gitattributes`, or `--docs-findings docs/findings` for per-branch logs cleaned up after merge), harnesses, delivery mode, test layout (ask `bar.real_cases_only` only for real-data domains).
+1. **Interview concisely** (1 question at a time if ambiguous): goal, safety invariants, non-goals, profile, **solo/small vs. active team** (`--team --update-gitattributes`, or `--docs-findings docs/findings` for per-branch logs cleaned up post-merge), harnesses, delivery mode, test layout (ask `bar.real_cases_only` only for real-data domains).
 2. **Run `stewardkit init ... --scaffold-docs --update-gitignore`** (add `--team --update-gitattributes` for multi-person teams), tune any non-CLI keys (e.g., `tests.ignore_globs`), inspect `stewardkit config`, and run `stewardkit sync`.
 3. **Draft starter docs** (via Technical Writer when delegating): `docs.intent` tagged `(Owner)`, `docs.how_it_works` tagged `(Owner, intent N.M)` / `(Default)`, plus `docs.tests` (only if parity enabled) and `docs.findings` / `<nits_dir>/README.md` (unless `light` or disabled).
 4. **Verify** via `## Verification`. Suggest `recommended_specialist_catalog` optionally only if no user specialist skills exist locally.
@@ -58,20 +58,20 @@ All 9 CLI commands support `--json` and optional `[PATH]` (`.`): `config`/`sync`
 
 Never overwrite existing docs unapproved; never leave blank placeholder stubs.
 
-1. **Discover (read-only):** inspect `README.md`, rule files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, Copilot/Junie), `.gitignore`, `git log`, tests (`stewardkit check-tests --help`), and chat; confirm **solo/small vs. active team** (`--team --update-gitattributes`, or `--docs-findings docs/findings` for per-branch logs cleaned up after merge).
+1. **Discover (read-only):** inspect `README.md`, rule files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, Copilot/Junie), `.gitignore`, `git log`, tests (`stewardkit check-tests --help`), and chat; confirm **solo/small vs. active team** (`--team --update-gitattributes`, or `--docs-findings docs/findings` for per-branch logs cleaned up post-merge).
 2. **Run `stewardkit init --update-gitignore` first** with detected flags (`--team --update-gitattributes` for active teams; `--antigravity-file GEMINI.md` if `GEMINI.md` exists; keep parity off for unsupported test languages).
 3. **Tune & sync:** adjust `tests.ignore_globs`/`bar.*` (align `bar.exempt_review_files` if editing `docs.nits_dir`/`docs.findings`), run `stewardkit config` + `sync`, and confirm `git diff` kept unmanaged rules byte-identical.
 4. **Pre-populate drafts:** `docs.intent` (`(Owner)` vs `(Inferred — confirm)`), `docs.how_it_works`, categorized `docs.tests` via `check-tests` (if parity on), and `docs.findings`/`<nits_dir>/README.md` (if enabled).
 5. **Confirm inferred intent** with the owner before locking `docs.intent`.
-6. **Suggest an optional Baseline Sweep:** once onboarding checks pass and inferred intent is confirmed, ask whether to run a one-time **Baseline Sweep** (`steward-sweep`) on a separate follow-up branch (e.g., `chore/baseline-sweep`) to surface pre-existing Bar issues—warning of higher token/time cost than diff-scoped PR sweeps and offering subsystem scoping or deferral.
+6. **Suggest optional Baseline Sweep:** after checks pass and inferred intent is confirmed, ask whether to run a one-time **Baseline Sweep** (`steward-sweep`) on a separate branch (e.g., `chore/baseline-sweep`)—noting higher token/time cost than diff-scoped sweeps and offering subsystem scoping or deferral.
 
 ## Pitfalls
 
-- **Using `init --force` after manual TOML edits:** overwrites custom settings; edit `.stewardkit.toml` and run `stewardkit sync` instead.
-- **Locked keys in or git-tracking `.stewardkit.local.toml`:** fails `doctor` (`local_config` / `git_hygiene`); use `--update-gitignore` to ignore it safely.
-- **Enabling parity on unsupported-language repos:** keep `bar.require_tests_doc_parity = false` unless supported by `check-tests`.
-- **Confusing `init` with `install-global` or copying specialist skills into repos:** workflow and specialist skills stay global.
-- **Onboarding directly on `git.default_branch` or leaving empty stubs:** branch first on existing repos and backfill from real code/history.
+- **`init --force` after manual edits:** overwrites custom settings; edit `.stewardkit.toml` + `stewardkit sync` instead.
+- **Locked keys or git-tracked `.stewardkit.local.toml`:** fails `doctor` (`local_config`/`git_hygiene`); ignore via `--update-gitignore`.
+- **Parity on unsupported languages:** keep `bar.require_tests_doc_parity = false` unless supported by `check-tests`.
+- **Confusing `init` vs. `install-global` or copying skills into repos:** workflow/specialist skills stay global.
+- **Onboarding on `git.default_branch` or leaving stubs:** branch first on existing repos; backfill from real code/history.
 
 ## Verification
 

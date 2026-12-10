@@ -10,7 +10,7 @@ description: >-
 
 ## When to use
 
-Run diff-scoped (`<default_branch>..HEAD`) before delivering **any** branch onto `git.default_branch` (must clear with 0 kept findings and 0 open owner calls), or run an opt-in **Baseline Sweep** once after onboarding an existing repo (or on owner request). Read `.stewardkit.toml` (+ valid user/local overrides) first.
+Run diff-scoped (`<default_branch>..HEAD`) before delivering **any** branch onto `git.default_branch` (0 kept findings, 0 open owner calls), or as an opt-in **Baseline Sweep** once after onboarding an existing repo (or on owner request). Read `.stewardkit.toml` (+ valid user/local overrides) first.
 - **Global Mode (no `.stewardkit.toml`):** Infer default branch (`origin/HEAD` -> `main`/`master`), skip git steps in non-git folders, keep findings/nits in chat (or external dir if `projectless.state_mode = "external"`) without creating repo docs, run `stewardkit check-tests --doc-readers-only`, and stay silent when `mode = "excluded"`.
 
 Related: `steward-orchestrate`, `steward-intent-bar`, `steward-init`.
@@ -72,11 +72,11 @@ Once clean with 0 open owner calls:
 
 ### 7. Baseline Sweep (One-Time Opt-In)
 
-One-time audit of an existing repo after onboarding (or on owner request) to catch pre-existing Bar issues untouched by diff-scoped sweeps:
-1. **Separate branch & cost warning:** use a follow-up branch (e.g., `chore/baseline-sweep`, not `chore/init-stewardkit`); warn that repo-wide audits cost much more tokens/time than diff-scoped sweeps.
-2. **Subsystem chunking & handoff:** split medium/large repos by subsystem and pass explicit file lists + greps upfront to read-only matched specialists (never `.git/` or shell).
-3. **Bar triage & fix vs. defer:** apply the 7-item Bar + `docs.intent` + distinct triage; let the owner pick immediate class fixes (failing tests first, focused PRs) vs. `Open Follow-Up`/issues, logging nits in `<nits_dir>/<category>.md`.
-4. **Resume diff-scoped sweeps** on all future feature branches.
+One-time existing-repo audit after onboarding (or on owner request) for pre-existing Bar issues untouched by diff-scoped sweeps:
+1. **Separate branch & cost warning:** use a dedicated branch (e.g., `chore/baseline-sweep`, not `chore/init-stewardkit`); warn it costs much more tokens/time than diff-scoped sweeps.
+2. **Subsystem chunking & handoff:** split medium/large repos by subsystem; pass explicit file lists + greps upfront to read-only matched specialists (never `.git/` or shell).
+3. **Bar triage & fix vs. defer:** apply the 7-item Bar + `docs.intent` + distinct triage; let the owner pick immediate class fixes (failing tests first, focused PRs) vs. `Open Follow-Up` (if `docs.findings` enabled & non-`light`) / GitHub Issues; log nits in `<nits_dir>/<category>.md` (if `docs.nits_dir` enabled & non-`light`).
+4. **Re-review, delivery, & return:** route immediate code/test fixes through Steps 4–6 (fresh diff-scoped re-review until 0 kept findings + guarded delivery per `git.delivery_mode`, never merging PRs before required CI/status checks pass); defer-only 0-code/test runs exit via Step 5's zero-change rule. Resume diff-scoped sweeps on future branches.
 
 ## Pitfalls
 
