@@ -45,6 +45,7 @@ from stewardkit.harnesses import (
 )
 from stewardkit.markers import MarkerError, remove_managed_block, upsert_managed_block
 from stewardkit.templates import (
+    render_findings_dir_readme,
     render_findings_scaffold,
     render_how_it_works_scaffold,
     render_intent_scaffold,
@@ -118,6 +119,7 @@ class SyncReport:
     errors: list[str] = field(default_factory=list)
     scaffolded: list[str] = field(default_factory=list)
     gitignore_status: str | None = None
+    gitattributes_status: str | None = None
     harnesses_backfill: str | None = None
     harnesses_backfill_detail: str = ""
 
@@ -1133,6 +1135,59 @@ def _update_gitignore_file(root: Path, *, dry_run: bool) -> str:
     return "created"
 
 
+def _gitattributes_has_entry(text: str, pattern: str) -> bool:
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        tokens = stripped.split()
+        if len(tokens) < 2:
+            continue
+        if tokens[0] in {pattern, f"/{pattern}", f"./{pattern}"}:
+            if any(
+                tok in {"merge", "-merge"} or tok.startswith("merge=")
+                for tok in tokens[1:]
+            ):
+                return True
+    return False
+
+
+def _update_gitattributes_file(root: Path, nits_dir: str, *, dry_run: bool) -> str:
+    """Idempotently add `<nits_dir>/*.md merge=union` to `<root>/.gitattributes`."""
+    if not nits_dir:
+        return "skipped"
+    pattern = f"{nits_dir}/*.md"
+    entry = f"{pattern} merge=union"
+    ga_path = (
+        assert_contained_path(root / ".gitattributes", root, allow_symlinks=False)
+        if root.exists()
+        else (root / ".gitattributes")
+    )
+    if ga_path.exists():
+        if not ga_path.is_file():
+            raise ConfigError(f".gitattributes must be a regular file: {ga_path}")
+        existing = _read_utf8_file(ga_path)
+        if _gitattributes_has_entry(existing, pattern):
+            return "unchanged"
+        eol = "\r\n" if "\r\n" in existing else "\n"
+        if existing == "":
+            updated = f"{entry}{eol}"
+        elif existing.endswith(("\r\n", "\n")):
+            updated = f"{existing}{entry}{eol}"
+        else:
+            updated = f"{existing}{eol}{entry}{eol}"
+        if not dry_run:
+            ga_path = assert_contained_path(root / ".gitattributes", root, allow_symlinks=False)
+            _atomic_write_bytes(ga_path, updated.encode("utf-8"))
+        return "updated"
+
+    if not dry_run:
+        root.mkdir(parents=True, exist_ok=True)
+        ga_path = assert_contained_path(root / ".gitattributes", root, allow_symlinks=False)
+        _atomic_write_bytes(ga_path, f"{entry}\n".encode("utf-8"))
+    return "created"
+
+
 def _resolve_scaffold_target(root: Path, rel_doc: str) -> str:
     """Resolve a configured doc path to a concrete file path, handling directory docs."""
     if root.exists():
@@ -1176,6 +1231,8 @@ def init_repo(
     force: bool = False,
     full: bool = False,
     update_gitignore: bool = False,
+    update_gitattributes: bool = False,
+    team: bool = False,
     docs_intent: str | None = None,
     docs_how_it_works: str | None = None,
     docs_tests: str | None = None,
@@ -1184,13 +1241,18 @@ def init_repo(
     """Initialize `.stewardkit.toml`, optional starter docs, and managed harness rule files."""
     root = resolve_path_strict_cycles(Path(repo_root).expanduser())
     base = default_config_for_profile(profile)
+    default_intent = "docs/decisions" if team else DocsConfig.intent
+    default_how_it_works = "docs/architecture" if team else DocsConfig.how_it_works
+    default_tests = "docs/tests" if team else DocsConfig.tests
+    default_findings = "" if team else DocsConfig.findings
+    default_delivery_mode = "pull-request" if team else base.git.delivery_mode
     docs_cfg = DocsConfig(
-        intent=DocsConfig.intent if docs_intent is None else docs_intent,
+        intent=default_intent if docs_intent is None else docs_intent,
         how_it_works=(
-            DocsConfig.how_it_works if docs_how_it_works is None else docs_how_it_works
+            default_how_it_works if docs_how_it_works is None else docs_how_it_works
         ),
-        tests=DocsConfig.tests if docs_tests is None else docs_tests,
-        findings=DocsConfig.findings if docs_findings is None else docs_findings,
+        tests=default_tests if docs_tests is None else docs_tests,
+        findings=default_findings if docs_findings is None else docs_findings,
         nits_dir=DocsConfig.nits_dir if nits_dir is None else nits_dir,
         timezone=timezone,
         clock_format=clock_format,
@@ -1219,7 +1281,7 @@ def init_repo(
         git=GitConfig(
             default_branch=default_branch,
             delivery_mode=(
-                base.git.delivery_mode if delivery_mode is None else delivery_mode
+                default_delivery_mode if delivery_mode is None else delivery_mode
             ),
             merge_strategy=merge_strategy,
         ),
@@ -1258,12 +1320,13 @@ def init_repo(
             )
         if cfg.profile != "light":
             if cfg.docs.findings:
-                scaffolds.append(
-                    (
-                        _resolve_scaffold_target(root, cfg.docs.findings),
-                        render_findings_scaffold(cfg),
-                    )
+                findings_target = _resolve_scaffold_target(root, cfg.docs.findings)
+                findings_content = (
+                    render_findings_dir_readme(cfg)
+                    if findings_target != cfg.docs.findings
+                    else render_findings_scaffold(cfg)
                 )
+                scaffolds.append((findings_target, findings_content))
             if cfg.docs.nits_dir:
                 scaffolds.append((f"{cfg.docs.nits_dir}/README.md", scaffold_nits_readme(cfg)))
 
@@ -1288,6 +1351,12 @@ def init_repo(
                 if not gi_abs.is_file():
                     raise ConfigError(f".gitignore must be a regular file: {gi_abs}")
                 _read_utf8_file(gi_abs)
+        if update_gitattributes and cfg.docs.nits_dir:
+            ga_abs = assert_contained_path(root / ".gitattributes", root, allow_symlinks=False)
+            if ga_abs.exists():
+                if not ga_abs.is_file():
+                    raise ConfigError(f".gitattributes must be a regular file: {ga_abs}")
+                _read_utf8_file(ga_abs)
 
     if not dry_run:
         root.mkdir(parents=True, exist_ok=True)
@@ -1311,9 +1380,16 @@ def init_repo(
     if update_gitignore:
         gitignore_status = _update_gitignore_file(root, dry_run=dry_run)
 
+    gitattributes_status: str | None = None
+    if update_gitattributes:
+        gitattributes_status = _update_gitattributes_file(
+            root, cfg.docs.nits_dir, dry_run=dry_run
+        )
+
     report = sync_repo(root, check=False, dry_run=dry_run, cfg=cfg)
     report.scaffolded = scaffolded
     report.gitignore_status = gitignore_status
+    report.gitattributes_status = gitattributes_status
     return report
 
 

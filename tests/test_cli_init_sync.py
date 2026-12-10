@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import pytest
 
 from stewardkit.cli import main
@@ -1767,3 +1768,303 @@ def test_cli_init_harnesses_all_and_sync_backfill_harnesses_workflow(
     # Combining explicit cfg with backfill_harnesses=True fails closed with ValueError
     with pytest.raises(ValueError, match="backfill_harnesses"):
         sync_repo(legacy_repo, cfg=WorkflowConfig(), backfill_harnesses=True)
+
+
+def test_cli_init_team_preset_docs_flags_and_per_branch_findings_dir_scaffold(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Standard --team preset uses directory docs, PR-based findings = "", pull-request delivery,
+    #    and updates both .gitignore and .gitattributes cleanly
+    team_repo = tmp_path / "team_std"
+    assert (
+        main(
+            [
+                "init",
+                str(team_repo),
+                "--team",
+                "--scaffold-docs",
+                "--update-gitignore",
+                "--update-gitattributes",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["gitignore_status"] == "created"
+    assert payload["gitattributes_status"] == "created"
+
+    cfg = load_config(team_repo, include_user=False)
+    assert cfg.docs.intent == "docs/decisions"
+    assert cfg.docs.how_it_works == "docs/architecture"
+    assert cfg.docs.tests == "docs/tests"
+    assert cfg.docs.findings == ""
+    assert cfg.git.delivery_mode == "pull-request"
+    assert cfg.bar.protected_files == ["docs/decisions"]
+    assert cfg.bar.exempt_review_files == ["docs/nits"]
+
+    assert (team_repo / "docs/decisions/README.md").is_file()
+    assert (team_repo / "docs/architecture/README.md").is_file()
+    assert (team_repo / "docs/nits/README.md").is_file()
+    assert not (team_repo / "docs/tests").exists()
+    assert not (team_repo / "docs/findings").exists()
+    assert not (team_repo / "docs/findings.md").exists()
+    assert (team_repo / ".gitignore").read_bytes() == f"{LOCAL_CONFIG_FILENAME}\n".encode("utf-8")
+    assert (team_repo / ".gitattributes").read_bytes() == b"docs/nits/*.md merge=union\n"
+
+    # 2. --team with --profile light still defaults delivery_mode to pull-request, unless overridden
+    team_light = tmp_path / "team_light"
+    assert main(["init", str(team_light), "--team", "--profile", "light"]) == 0
+    capsys.readouterr()
+    assert load_config(team_light, include_user=False).git.delivery_mode == "pull-request"
+
+    team_light_direct = tmp_path / "team_light_direct"
+    assert (
+        main(
+            [
+                "init",
+                str(team_light_direct),
+                "--team",
+                "--profile",
+                "light",
+                "--delivery-mode",
+                "direct-merge",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert load_config(team_light_direct, include_user=False).git.delivery_mode == "direct-merge"
+
+    # 3. --team --profile strict with explicit --docs-* overrides (including per-branch findings dir)
+    #    scaffolds docs/tests/README.md and docs/findings/README.md and passes check-tests + doctor
+    strict_team = tmp_path / "strict_team"
+    assert (
+        main(
+            [
+                "init",
+                str(strict_team),
+                "--team",
+                "--profile",
+                "strict",
+                "--scaffold-docs",
+                "--docs-intent",
+                "docs/adr",
+                "--docs-how-it-works",
+                "docs/design",
+                "--docs-tests",
+                "docs/test-specs",
+                "--docs-findings",
+                "docs/findings",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    strict_cfg = load_config(strict_team, include_user=False)
+    assert strict_cfg.docs.intent == "docs/adr"
+    assert strict_cfg.docs.how_it_works == "docs/design"
+    assert strict_cfg.docs.tests == "docs/test-specs"
+    assert strict_cfg.docs.findings == "docs/findings"
+    assert strict_cfg.bar.protected_files == ["docs/adr"]
+    assert strict_cfg.bar.exempt_review_files == ["docs/findings", "docs/nits"]
+
+    assert (strict_team / "docs/adr/README.md").is_file()
+    assert (strict_team / "docs/design/README.md").is_file()
+    assert (strict_team / "docs/test-specs/README.md").is_file()
+    findings_readme = (strict_team / "docs/findings/README.md").read_text(encoding="utf-8")
+    assert "<branch-slug>.md" in findings_readme
+    assert "## Per-Branch Template" in findings_readme
+    assert "[stewardkit.docs].findings" in findings_readme
+    assert (strict_team / "docs/nits/README.md").is_file()
+
+    # Add a real test + domain tests doc under docs/test-specs/ and verify check-tests + doctor pass
+    (strict_team / "tests").mkdir()
+    (strict_team / "tests" / "test_billing.py").write_text(
+        "def test_retry_backoff():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (strict_team / "docs/test-specs/billing.md").write_text(
+        "# Billing Tests\n\n## Core\n\n### tests/test_billing.py\n\n"
+        "- test_retry_backoff: Verifies retry backoff behavior.\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-b", "main", str(strict_team)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(strict_team), "config", "user.email", "team@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(strict_team), "config", "user.name", "Team Dev"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "-C", str(strict_team), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(strict_team), "commit", "-m", "initial"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(strict_team), "checkout", "-b", "feat/team-demo"],
+        check=True,
+        capture_output=True,
+    )
+
+    assert main(["check-tests", str(strict_team)]) == 0
+    capsys.readouterr()
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    assert (
+        main(
+            [
+                "doctor",
+                str(strict_team),
+                "--home",
+                str(empty_home),
+                "--min-free-disk-gb",
+                "0",
+                "--allow-missing-specialists",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+
+def test_cli_init_update_gitattributes_idempotence_crlf_custom_merge_and_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Dry-run creates nothing; real init creates .gitattributes; re-run is idempotent
+    repo_new = tmp_path / "repo_new"
+    assert main(["init", str(repo_new), "--update-gitattributes", "--dry-run", "--json"]) == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["gitattributes_status"] == "created"
+    assert not (repo_new / ".gitattributes").exists()
+
+    assert main(["init", str(repo_new), "--update-gitattributes"]) == 0
+    table_out = capsys.readouterr().out
+    assert ".gitattributes" in table_out and "merge=union" in table_out
+    assert (repo_new / ".gitattributes").read_bytes() == b"docs/nits/*.md merge=union\n"
+
+    assert main(["init", str(repo_new), "--force", "--update-gitattributes", "--json"]) == 0
+    rerun_payload = json.loads(capsys.readouterr().out)
+    assert rerun_payload["gitattributes_status"] == "unchanged"
+    assert (repo_new / ".gitattributes").read_bytes() == b"docs/nits/*.md merge=union\n"
+
+    # 2. Commented mention & non-merge attribute do NOT block append; preserves CRLF & POSIX mode
+    repo_crlf = tmp_path / "repo_crlf"
+    repo_crlf.mkdir()
+    ga_crlf = repo_crlf / ".gitattributes"
+    ga_crlf.write_bytes(b"# docs/nits/*.md merge=union\r\ndocs/nits/*.md text=auto\r\n")
+    if os.name != "nt":
+        os.chmod(ga_crlf, 0o640)
+
+    assert main(["init", str(repo_crlf), "--update-gitattributes"]) == 0
+    capsys.readouterr()
+    expected_crlf = (
+        b"# docs/nits/*.md merge=union\r\n"
+        b"docs/nits/*.md text=auto\r\n"
+        b"docs/nits/*.md merge=union\r\n"
+    )
+    assert ga_crlf.read_bytes() == expected_crlf
+    if os.name != "nt":
+        assert stat.S_IMODE(ga_crlf.lstat().st_mode) == 0o640
+
+    # Missing trailing newline inserts separator cleanly
+    repo_no_nl = tmp_path / "repo_no_nl"
+    repo_no_nl.mkdir()
+    ga_no_nl = repo_no_nl / ".gitattributes"
+    ga_no_nl.write_bytes(b"*.png binary")
+    assert main(["init", str(repo_no_nl), "--update-gitattributes"]) == 0
+    capsys.readouterr()
+    assert ga_no_nl.read_bytes() == b"*.png binary\ndocs/nits/*.md merge=union\n"
+
+    # 3. Existing custom merge attribute (merge=ours or -merge or leading /) is preserved unchanged
+    for idx, existing_line in enumerate(
+        (
+            b"docs/nits/*.md merge=ours\n",
+            b"/docs/nits/*.md -merge\n",
+            b"./docs/nits/*.md text merge=union\n",
+        )
+    ):
+        custom_merge_repo = tmp_path / f"custom_merge_{idx}"
+        custom_merge_repo.mkdir()
+        ga_custom = custom_merge_repo / ".gitattributes"
+        ga_custom.write_bytes(existing_line)
+        assert main(["init", str(custom_merge_repo), "--update-gitattributes", "--json"]) == 0
+        cm_payload = json.loads(capsys.readouterr().out)
+        assert cm_payload["gitattributes_status"] == "unchanged"
+        assert ga_custom.read_bytes() == existing_line
+
+    # 4. Custom --nits-dir uses that pattern; disabled --nits-dir "" skips cleanly
+    repo_custom_nits = tmp_path / "repo_custom_nits"
+    assert (
+        main(
+            [
+                "init",
+                str(repo_custom_nits),
+                "--nits-dir",
+                "docs/polish",
+                "--update-gitattributes",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (repo_custom_nits / ".gitattributes").read_bytes() == b"docs/polish/*.md merge=union\n"
+
+    repo_no_nits = tmp_path / "repo_no_nits"
+    assert (
+        main(["init", str(repo_no_nits), "--nits-dir", "", "--update-gitattributes", "--json"])
+        == 0
+    )
+    skip_payload = json.loads(capsys.readouterr().out)
+    assert skip_payload["gitattributes_status"] == "skipped"
+    assert not (repo_no_nits / ".gitattributes").exists()
+
+    # Table output reports skipped (nits_dir disabled)
+    assert main(["init", str(repo_no_nits), "--force", "--nits-dir", "", "--update-gitattributes"]) == 0
+    skip_table = capsys.readouterr().out
+    assert ".gitattributes" in skip_table and "skipped (nits_dir disabled)" in skip_table
+
+    # 5. Symlinked (live & dangling), directory, and non-UTF-8 .gitattributes fail closed BEFORE writing config
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    ext_ga = outside / "shared.gitattributes"
+    ext_ga.write_bytes(b"*.txt text\n")
+
+    sym_repo = tmp_path / "sym_ga_repo"
+    sym_repo.mkdir()
+    (sym_repo / ".gitattributes").symlink_to(ext_ga)
+    assert main(["init", str(sym_repo), "--update-gitattributes"]) == 1
+    assert "symlink" in capsys.readouterr().err
+    assert not (sym_repo / CONFIG_FILENAME).exists()
+    assert ext_ga.read_bytes() == b"*.txt text\n"
+
+    dangling_repo = tmp_path / "dangling_ga_repo"
+    dangling_repo.mkdir()
+    dangling_target = outside / "created_ga"
+    (dangling_repo / ".gitattributes").symlink_to(dangling_target)
+    assert main(["init", str(dangling_repo), "--update-gitattributes"]) == 1
+    assert "symlink" in capsys.readouterr().err
+    assert not (dangling_repo / CONFIG_FILENAME).exists()
+    assert not dangling_target.exists()
+
+    dir_repo = tmp_path / "dir_ga_repo"
+    (dir_repo / ".gitattributes").mkdir(parents=True)
+    assert main(["init", str(dir_repo), "--update-gitattributes"]) == 1
+    assert "regular file" in capsys.readouterr().err
+    assert not (dir_repo / CONFIG_FILENAME).exists()
+
+    bin_repo = tmp_path / "bin_ga_repo"
+    bin_repo.mkdir()
+    (bin_repo / ".gitattributes").write_bytes(b"\xff\xfeinvalid")
+    assert main(["init", str(bin_repo), "--update-gitattributes"]) == 1
+    assert "UTF-8" in capsys.readouterr().err
+    assert not (bin_repo / CONFIG_FILENAME).exists()

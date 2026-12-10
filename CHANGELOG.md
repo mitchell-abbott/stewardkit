@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Added multi-developer team doc-conflict mitigations: `stewardkit init --team` (directory docs `docs/decisions`, `docs/architecture`, `docs/tests`; `docs.findings = ""`; `pull-request` delivery), `--update-gitattributes` (idempotently adding `<nits_dir>/*.md merge=union` while preserving custom `merge` drivers, `CRLF`, and POSIX modes), `--docs-{intent,how-it-works,tests,findings}` CLI flags, per-branch `docs.findings` directory scaffolding (`render_findings_dir_readme`), updated `steward-init` and `steward-sweep` guidance, and a multi-developer team recipe in `README.md` and `docs/configuration.md`.
+
 - Added `harnesses = "all"` shorthand and default serialization in `.stewardkit.toml` (resolving automatically to all supported harnesses while preserving explicit subsets as arrays), `stewardkit sync --backfill-harnesses` (surgically migrating historical or full default harness lists to `"all"` while preserving comments, `CRLF`, and custom subsets), a non-blocking `stewardkit config` advisory warning for legacy default harness lists, and updated `README.md` global and repository upgrade prompts.
 
 - Expanded first-class harness support with **Cursor (`cursor`), Windsurf (`windsurf`), Gemini CLI (`gemini`), Cline (`cline`), Roo Code (`roo`), Amp (`amp`), Kiro (`kiro`), and Factory Droid (`factory`)**—including `antigravity` vs. `gemini` `~/.gemini` auto-detection disambiguation, `GEMINI.md` deduplication under Antigravity's `24,000`-byte cap when `antigravity_file = "GEMINI.md"`, generic dual-root alt-dir handling (`codex`, `windsurf`), `$XDG_CONFIG_HOME`/`%APPDATA%` support for `amp`, and dynamically generated CLI `--harnesses` help text.
