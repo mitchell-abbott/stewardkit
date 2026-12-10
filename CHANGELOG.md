@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Added opt-in **Baseline Sweeps** for existing repositories: `steward-init` Mode B now suggests an optional one-time baseline sweep on a dedicated follow-up branch after onboarding, `steward-sweep` defines the baseline sweep procedure (subsystem chunking, read-only handoffs, 7-item Bar + independent triage, fix-now vs. follow-up deferral, and return to diff-scoped PR sweeps), and `README.md`, `docs/how-it-works.md`, and `docs/configuration.md` document the workflow alongside a copy-paste baseline sweep prompt.
+
 - Added multi-developer team doc-conflict mitigations: `stewardkit init --team` (directory docs `docs/decisions`, `docs/architecture`, `docs/tests`; `docs.findings = ""`; `pull-request` delivery), `--update-gitattributes` (idempotently adding `<nits_dir>/*.md merge=union` while preserving custom `merge` drivers, `CRLF`, and POSIX modes), `--docs-{intent,how-it-works,tests,findings}` CLI flags, per-branch `docs.findings` directory scaffolding (`render_findings_dir_readme`), updated `steward-init` and `steward-sweep` guidance, and a multi-developer team recipe in `README.md` and `docs/configuration.md`.
 
 - Added `harnesses = "all"` shorthand and default serialization in `.stewardkit.toml` (resolving automatically to all supported harnesses while preserving explicit subsets as arrays), `stewardkit sync --backfill-harnesses` (surgically migrating historical or full default harness lists to `"all"` while preserving comments, `CRLF`, and custom subsets), a non-blocking `stewardkit config` advisory warning for legacy default harness lists, and updated `README.md` global and repository upgrade prompts.

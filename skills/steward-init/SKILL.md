@@ -63,6 +63,7 @@ Never overwrite existing docs unapproved; never leave blank placeholder stubs.
 3. **Tune & sync:** adjust `tests.ignore_globs`/`bar.*` (align `bar.exempt_review_files` if editing `docs.nits_dir`/`docs.findings`), run `stewardkit config` + `sync`, and confirm `git diff` kept unmanaged rules byte-identical.
 4. **Pre-populate drafts:** `docs.intent` (`(Owner)` vs `(Inferred — confirm)`), `docs.how_it_works`, categorized `docs.tests` via `check-tests` (if parity on), and `docs.findings`/`<nits_dir>/README.md` (if enabled).
 5. **Confirm inferred intent** with the owner before locking `docs.intent`.
+6. **Suggest an optional Baseline Sweep:** once onboarding checks pass and inferred intent is confirmed, ask whether to run a one-time **Baseline Sweep** (`steward-sweep`) on a separate follow-up branch (e.g., `chore/baseline-sweep`) to surface pre-existing Bar issues—warning of higher token/time cost than diff-scoped PR sweeps and offering subsystem scoping or deferral.
 
 ## Pitfalls
 
