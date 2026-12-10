@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
@@ -32,27 +34,27 @@ jobs:
         run: uv python install 3.11
 
       - name: Sync dependencies
-        run: uv sync --frozen --dev
+        run: uv sync --frozen --dev --group build
 
       - name: Run unit tests
-        run: uv run pytest
+        run: uv run --no-sync pytest
 
       - name: Check test-doc parity
-        run: uv run stewardkit check-tests --json
+        run: uv run --no-sync stewardkit check-tests --json
 
       - name: Check managed harness sync
-        run: uv run stewardkit sync --check --json
+        run: uv run --no-sync stewardkit sync --check --json
 
       - name: Run doctor diagnostics
-        run: uv run stewardkit doctor --allow-missing-specialists --json
+        run: uv run --no-sync stewardkit doctor --allow-missing-specialists --json
 
       - name: Check version consistency
-        run: uv run python scripts/bump_version.py --check
+        run: uv run --no-sync python scripts/bump_version.py --check
 
       - name: Wheel build smoke check
         run: |
-          uv build --wheel --out-dir dist-ci
-          uv run python -c "
+          uv build --wheel --no-build-isolation --python .venv --out-dir dist-ci
+          uv run --no-sync python -c "
           import json, os, pathlib, shutil, subprocess, sys, tempfile, zipfile
           dist_dir = pathlib.Path('dist-ci').resolve()
           tmp_root = pathlib.Path(tempfile.mkdtemp(prefix='sk-wheel-smoke-'))
@@ -119,6 +121,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
@@ -129,24 +133,24 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Sync dependencies
-        run: uv sync --frozen --dev
+        run: uv sync --frozen --dev --group build
 
       - name: Run unit tests
-        run: uv run pytest
+        run: uv run --no-sync pytest
 
       - name: Check test-doc parity
-        run: uv run stewardkit check-tests --json
+        run: uv run --no-sync stewardkit check-tests --json
 
       - name: Check managed harness sync
-        run: uv run stewardkit sync --check --json
+        run: uv run --no-sync stewardkit sync --check --json
 
       - name: Run doctor diagnostics
-        run: uv run stewardkit doctor --allow-missing-specialists --json
+        run: uv run --no-sync stewardkit doctor --allow-missing-specialists --json
 
       - name: Wheel build smoke check
         run: |
-          uv build --wheel --out-dir dist-ci
-          uv run python -c "
+          uv build --wheel --no-build-isolation --python .venv --out-dir dist-ci
+          uv run --no-sync python -c "
           import json, os, pathlib, shutil, subprocess, sys, tempfile, zipfile
           dist_dir = pathlib.Path('dist-ci').resolve()
           tmp_root = pathlib.Path(tempfile.mkdtemp(prefix='sk-wheel-smoke-'))

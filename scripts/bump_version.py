@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
 import subprocess
@@ -126,8 +126,74 @@ def parse_iso_date(raw: str) -> str:
     return parsed.isoformat()
 
 
+def _assert_contained_repo_file(repo_root: Path, rel_path: str) -> Path:
+    """Resolve `rel_path` strictly inside `repo_root`, rejecting any symlink or escape.
+
+    Walks every path component from `repo_root.resolve()` downward and rejects:
+    - absolute paths, Windows drive/UNC/rooted paths, NUL bytes, or `..` traversal;
+    - live, dangling, cyclic, or intermediate-directory symlinks (and Windows junctions);
+    - any canonical path resolving outside `repo_root`.
+    """
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise BumpError(f"Invalid repository-relative path: {rel_path!r}")
+    if (
+        PurePosixPath(rel_path).is_absolute()
+        or PureWindowsPath(rel_path).is_absolute()
+        or bool(PureWindowsPath(rel_path).drive)
+        or bool(PureWindowsPath(rel_path).root)
+    ):
+        raise BumpError(f"Path must be repository-relative (got absolute/rooted path): {rel_path!r}")
+
+    raw_parts = rel_path.replace("\\", "/").split("/")
+    parts: list[str] = []
+    for seg in raw_parts:
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            raise BumpError(f"Path escapes repository root: {rel_path!r}")
+        win_seg = PureWindowsPath(seg)
+        if win_seg.drive or win_seg.root or win_seg.is_absolute() or ":" in seg:
+            raise BumpError(
+                f"Path segment contains forbidden drive/root/colon specifier: {rel_path!r}"
+            )
+        parts.append(seg)
+    if not parts:
+        raise BumpError(f"Invalid empty repository-relative path: {rel_path!r}")
+
+    try:
+        root = repo_root.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise BumpError(f"Invalid repository root {repo_root}: {exc}") from exc
+    if not root.is_dir():
+        raise BumpError(f"Repository root is not a directory: {root}")
+
+    is_junction_fn = getattr(os.path, "isjunction", None) if os.name == "nt" else None
+    cur = root
+    for seg in parts:
+        cur = cur / seg
+        is_link = os.path.islink(cur)
+        if not is_link and is_junction_fn is not None:
+            try:
+                is_link = bool(is_junction_fn(cur))
+            except OSError:
+                is_link = False
+        if is_link:
+            raise BumpError(f"Refusing symlinked path inside repository: {rel_path} (at {cur})")
+
+    try:
+        resolved = cur.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise BumpError(f"Failed to resolve repository path {rel_path}: {exc}") from exc
+
+    if resolved == root or not resolved.is_relative_to(root):
+        raise BumpError(f"Path escapes repository root: {rel_path}")
+    return cur
+
+
 def read_utf8_exact(path: Path) -> tuple[str, str]:
     """Read a UTF-8 file preserving exact bytes, returning (lf_normalized_text, eol)."""
+    if os.path.islink(path):
+        raise BumpError(f"Refusing to read symlinked file: {path}")
     if not path.is_file():
         raise BumpError(f"Missing required file: {path}")
     try:
@@ -151,6 +217,11 @@ def restore_eol(lf_text: str, eol: str) -> str:
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     """Write raw bytes atomically via a sibling temp file + os.replace."""
+    if os.path.islink(path):
+        raise BumpError(f"Refusing to write to symlinked file: {path}")
+    if os.path.islink(path.parent):
+        raise BumpError(f"Refusing to write inside symlinked directory: {path.parent}")
+
     existing_mode: int | None = None
     try:
         if path.exists():
@@ -192,7 +263,7 @@ def atomic_write_text(path: Path, content: str) -> None:
 
 def _read_pyproject_info(repo_root: Path) -> tuple[str, SemVer, str, str]:
     """Return (project_name, current_semver, lf_text, eol) from pyproject.toml."""
-    path = repo_root / PYPROJECT_REL
+    path = _assert_contained_repo_file(repo_root, PYPROJECT_REL)
     lf_text, eol = read_utf8_exact(path)
     try:
         parsed = tomllib.loads(lf_text)
@@ -497,7 +568,8 @@ def _plan_changelog_edit(
 def extract_release_notes(repo_root: Path, version_str: str) -> str:
     """Return the trimmed Markdown body of `## [<X.Y.Z>] - ...` from CHANGELOG.md."""
     target_ver = parse_semver(version_str)
-    lf_text, _eol = read_utf8_exact(repo_root / CHANGELOG_REL)
+    changelog_path = _assert_contained_repo_file(repo_root, CHANGELOG_REL)
+    lf_text, _eol = read_utf8_exact(changelog_path)
 
     heading_re = re.compile(
         rf"^## \[{re.escape(str(target_ver))}\][ \t]+-[ \t]+[^\n]*$",
@@ -535,8 +607,9 @@ def check_versions(repo_root: Path) -> tuple[SemVer, list[str]]:
     mismatches: list[str] = []
 
     # 2. src/stewardkit/__init__.py
+    init_path = _assert_contained_repo_file(repo_root, INIT_REL)
     try:
-        init_text, _ = read_utf8_exact(repo_root / INIT_REL)
+        init_text, _ = read_utf8_exact(init_path)
         init_matches = list(INIT_VERSION_RE.finditer(init_text))
         if len(init_matches) != 1:
             mismatches.append(
@@ -551,8 +624,9 @@ def check_versions(repo_root: Path) -> tuple[SemVer, list[str]]:
 
     # 3 & 4. plugin.json and .claude-plugin/plugin.json
     for rel in (PLUGIN_REL, CLAUDE_PLUGIN_REL):
+        plugin_path = _assert_contained_repo_file(repo_root, rel)
         try:
-            text, _ = read_utf8_exact(repo_root / rel)
+            text, _ = read_utf8_exact(plugin_path)
             data = _load_json_dict(text, rel)
             found = data.get("version")
             if found != expected_str:
@@ -561,8 +635,9 @@ def check_versions(repo_root: Path) -> tuple[SemVer, list[str]]:
             mismatches.append(str(exc))
 
     # 5. .claude-plugin/marketplace.json
+    mkt_path = _assert_contained_repo_file(repo_root, CLAUDE_MARKETPLACE_REL)
     try:
-        mkt_text, _ = read_utf8_exact(repo_root / CLAUDE_MARKETPLACE_REL)
+        mkt_text, _ = read_utf8_exact(mkt_path)
         mkt = _load_json_dict(mkt_text, CLAUDE_MARKETPLACE_REL)
         meta = mkt.get("metadata")
         if not isinstance(meta, dict) or meta.get("version") != expected_str:
@@ -588,8 +663,9 @@ def check_versions(repo_root: Path) -> tuple[SemVer, list[str]]:
         mismatches.append(str(exc))
 
     # 6. README.md
+    readme_path = _assert_contained_repo_file(repo_root, README_REL)
     try:
-        readme_text, _ = read_utf8_exact(repo_root / README_REL)
+        readme_text, _ = read_utf8_exact(readme_path)
         rev_matches = list(README_REV_ANY_RE.finditer(readme_text))
         if not rev_matches:
             mismatches.append(f"{README_REL}: no `rev: v<version>` line found")
@@ -603,8 +679,9 @@ def check_versions(repo_root: Path) -> tuple[SemVer, list[str]]:
         mismatches.append(str(exc))
 
     # 7. SECURITY.md
+    sec_path = _assert_contained_repo_file(repo_root, SECURITY_REL)
     try:
-        sec_text, _ = read_utf8_exact(repo_root / SECURITY_REL)
+        sec_text, _ = read_utf8_exact(sec_path)
         sup_matches = list(SECURITY_SUPPORTED_RE.finditer(sec_text))
         unsup_matches = list(SECURITY_UNSUPPORTED_RE.finditer(sec_text))
         if len(sup_matches) != 1:
@@ -635,7 +712,8 @@ def check_versions(repo_root: Path) -> tuple[SemVer, list[str]]:
 
 def verify_uv_lock_version(repo_root: Path, project_name: str, expected_ver: SemVer) -> None:
     """Verify uv.lock contains `project_name` at `expected_ver`."""
-    lf_text, _ = read_utf8_exact(repo_root / UV_LOCK_REL)
+    lock_path = _assert_contained_repo_file(repo_root, UV_LOCK_REL)
+    lf_text, _ = read_utf8_exact(lock_path)
     try:
         parsed = tomllib.loads(lf_text)
     except tomllib.TOMLDecodeError as exc:
@@ -658,6 +736,125 @@ def verify_uv_lock_version(repo_root: Path, project_name: str, expected_ver: Sem
         raise BumpError(
             f"{UV_LOCK_REL} has {project_name!r} version(s) {versions!r}, "
             f"expected {str(expected_ver)!r}"
+        )
+
+
+def _group_third_party_packages(
+    packages: list[Any], package_name: str
+) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    """Partition `[[package]]` entries into target entries and canonical third-party entries."""
+    target_entries: list[dict[str, Any]] = []
+    third_party: dict[str, list[str]] = {}
+    for idx, pkg in enumerate(packages):
+        if not isinstance(pkg, dict):
+            raise BumpError(f"{UV_LOCK_REL} [[package]][{idx}] must be a table")
+        name = pkg.get("name")
+        if not isinstance(name, str) or not name:
+            raise BumpError(f"{UV_LOCK_REL} [[package]][{idx}] is missing a string 'name'")
+        if name == package_name:
+            target_entries.append(pkg)
+        else:
+            canonical = json.dumps(pkg, sort_keys=True, ensure_ascii=False, default=repr)
+            third_party.setdefault(name, []).append(canonical)
+    for entries in third_party.values():
+        entries.sort()
+    return target_entries, third_party
+
+
+def verify_uv_lock_only_bumped_stewardkit(
+    before_lock_text: str,
+    after_lock_text: str,
+    old_version: str,
+    new_version: str,
+    *,
+    package_name: str = "stewardkit",
+) -> None:
+    """Verify `uv lock` changed ONLY `stewardkit`'s version and zero third-party packages."""
+    try:
+        before = tomllib.loads(before_lock_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise BumpError(f"Invalid pre-bump TOML in {UV_LOCK_REL}: {exc}") from exc
+    try:
+        after = tomllib.loads(after_lock_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise BumpError(f"Invalid post-bump TOML in {UV_LOCK_REL}: {exc}") from exc
+
+    for meta_key in ("version", "revision", "requires-python"):
+        if before.get(meta_key) != after.get(meta_key):
+            raise BumpError(
+                f"{UV_LOCK_REL} top-level metadata {meta_key!r} drifted: "
+                f"{before.get(meta_key)!r} -> {after.get(meta_key)!r}"
+            )
+
+    before_meta = {k: v for k, v in before.items() if k != "package"}
+    after_meta = {k: v for k, v in after.items() if k != "package"}
+    if before_meta != after_meta:
+        changed_meta = sorted(
+            k
+            for k in (set(before_meta) | set(after_meta))
+            if before_meta.get(k) != after_meta.get(k)
+        )
+        raise BumpError(
+            f"{UV_LOCK_REL} unexpected top-level metadata change(s): {changed_meta!r}"
+        )
+
+    before_pkgs = before.get("package")
+    after_pkgs = after.get("package")
+    if not isinstance(before_pkgs, list) or not isinstance(after_pkgs, list):
+        raise BumpError(f"{UV_LOCK_REL} is missing [[package]] entries")
+
+    before_targets, before_third = _group_third_party_packages(before_pkgs, package_name)
+    after_targets, after_third = _group_third_party_packages(after_pkgs, package_name)
+
+    if len(before_targets) != 1 or len(after_targets) != 1:
+        raise BumpError(
+            f"{UV_LOCK_REL} expected exactly 1 {package_name!r} entry before and after bump "
+            f"(before={len(before_targets)}, after={len(after_targets)})"
+        )
+
+    before_target = before_targets[0]
+    after_target = after_targets[0]
+    if before_target.get("version") != old_version:
+        raise BumpError(
+            f"{UV_LOCK_REL} pre-bump {package_name!r} version is {before_target.get('version')!r}, "
+            f"expected {old_version!r}"
+        )
+    if after_target.get("version") != new_version:
+        raise BumpError(
+            f"{UV_LOCK_REL} post-bump {package_name!r} version is {after_target.get('version')!r}, "
+            f"expected {new_version!r}"
+        )
+
+    expected_after_target = dict(before_target)
+    expected_after_target["version"] = new_version
+    if after_target != expected_after_target:
+        diff_keys = sorted(
+            k
+            for k in (set(expected_after_target) | set(after_target))
+            if expected_after_target.get(k) != after_target.get(k)
+        )
+        raise BumpError(
+            f"{UV_LOCK_REL}: package {package_name!r} changed unexpected field(s) {diff_keys!r}; "
+            "only 'version' may change"
+        )
+
+    before_names = set(before_third)
+    after_names = set(after_third)
+    added = sorted(after_names - before_names)
+    removed = sorted(before_names - after_names)
+    modified = sorted(
+        name for name in (before_names & after_names) if before_third[name] != after_third[name]
+    )
+    if added or removed or modified:
+        parts: list[str] = []
+        if added:
+            parts.append(f"added={added}")
+        if removed:
+            parts.append(f"removed={removed}")
+        if modified:
+            parts.append(f"modified={modified}")
+        raise BumpError(
+            f"{UV_LOCK_REL}: unexpected third-party package drift detected ({', '.join(parts)})"
         )
 
 
@@ -732,14 +929,26 @@ def bump_version(
                 f"Target version {new_ver} must be strictly greater than current version {old_ver}"
             )
 
-    # Read and pre-validate ALL 8 text files in memory before touching disk.
-    init_lf, init_eol = read_utf8_exact(repo_root / INIT_REL)
-    plugin_lf, plugin_eol = read_utf8_exact(repo_root / PLUGIN_REL)
-    claude_plugin_lf, claude_plugin_eol = read_utf8_exact(repo_root / CLAUDE_PLUGIN_REL)
-    marketplace_lf, marketplace_eol = read_utf8_exact(repo_root / CLAUDE_MARKETPLACE_REL)
-    readme_lf, readme_eol = read_utf8_exact(repo_root / README_REL)
-    security_lf, security_eol = read_utf8_exact(repo_root / SECURITY_REL)
-    changelog_lf, changelog_eol = read_utf8_exact(repo_root / CHANGELOG_REL)
+    # Read and pre-validate ALL 8 text files in memory before touching disk,
+    # enforcing strict repository containment and symlink blocking on every path.
+    init_lf, init_eol = read_utf8_exact(_assert_contained_repo_file(repo_root, INIT_REL))
+    plugin_lf, plugin_eol = read_utf8_exact(_assert_contained_repo_file(repo_root, PLUGIN_REL))
+    claude_plugin_lf, claude_plugin_eol = read_utf8_exact(
+        _assert_contained_repo_file(repo_root, CLAUDE_PLUGIN_REL)
+    )
+    marketplace_lf, marketplace_eol = read_utf8_exact(
+        _assert_contained_repo_file(repo_root, CLAUDE_MARKETPLACE_REL)
+    )
+    readme_lf, readme_eol = read_utf8_exact(_assert_contained_repo_file(repo_root, README_REL))
+    security_lf, security_eol = read_utf8_exact(
+        _assert_contained_repo_file(repo_root, SECURITY_REL)
+    )
+    changelog_lf, changelog_eol = read_utf8_exact(
+        _assert_contained_repo_file(repo_root, CHANGELOG_REL)
+    )
+
+    if not no_lock:
+        _assert_contained_repo_file(repo_root, UV_LOCK_REL)
 
     planned: list[tuple[str, str, str, str]] = [
         (
@@ -810,19 +1019,20 @@ def bump_version(
         )
 
     # Snapshot exact pre-bump bytes for full transactional rollback on any write/check/lock failure.
-    file_snapshots: list[tuple[Path, bytes]] = []
+    file_snapshots: list[tuple[str, Path, bytes]] = []
     for rel, old_lf, new_lf, _eol in planned:
         if new_lf != old_lf:
-            target_path = repo_root / rel
+            target_path = _assert_contained_repo_file(repo_root, rel)
             try:
-                file_snapshots.append((target_path, target_path.read_bytes()))
+                file_snapshots.append((rel, target_path, target_path.read_bytes()))
             except OSError as exc:
                 raise BumpError(f"Failed to snapshot {target_path} before write: {exc}") from exc
 
-    lock_path = repo_root / UV_LOCK_REL
+    lock_path: Path | None = None
     lock_existed = False
     lock_snapshot: bytes | None = None
     if not no_lock:
+        lock_path = _assert_contained_repo_file(repo_root, UV_LOCK_REL)
         lock_existed = lock_path.is_file()
         if lock_existed:
             try:
@@ -834,7 +1044,8 @@ def bump_version(
     try:
         for rel, old_lf, new_lf, eol in planned:
             if new_lf != old_lf:
-                atomic_write_text(repo_root / rel, restore_eol(new_lf, eol))
+                target_path = _assert_contained_repo_file(repo_root, rel)
+                atomic_write_text(target_path, restore_eol(new_lf, eol))
 
         post_ver, post_mismatches = check_versions(repo_root)
         if post_ver != new_ver or post_mismatches:
@@ -843,21 +1054,39 @@ def bump_version(
 
         if not no_lock:
             _run_uv_lock(repo_root)
+            post_lock_path = _assert_contained_repo_file(repo_root, UV_LOCK_REL)
             verify_uv_lock_version(repo_root, project_name, new_ver)
+            if lock_existed and lock_snapshot is not None:
+                try:
+                    before_lock_text = lock_snapshot.decode("utf-8").replace("\r\n", "\n")
+                except UnicodeDecodeError as exc:
+                    raise BumpError(
+                        f"Pre-bump {UV_LOCK_REL} is not valid UTF-8: {exc}"
+                    ) from exc
+                after_lock_text, _ = read_utf8_exact(post_lock_path)
+                verify_uv_lock_only_bumped_stewardkit(
+                    before_lock_text,
+                    after_lock_text,
+                    str(old_ver),
+                    str(new_ver),
+                    package_name=project_name,
+                )
             lock_updated = True
             updated_files.append(UV_LOCK_REL)
     except BaseException:
-        for snap_path, raw_bytes in file_snapshots:
+        for rel, _snap_path, raw_bytes in file_snapshots:
             try:
-                atomic_write_bytes(snap_path, raw_bytes)
+                safe_path = _assert_contained_repo_file(repo_root, rel)
+                atomic_write_bytes(safe_path, raw_bytes)
             except (OSError, BumpError):
                 pass
         if not no_lock:
             try:
+                safe_lock_path = _assert_contained_repo_file(repo_root, UV_LOCK_REL)
                 if lock_existed and lock_snapshot is not None:
-                    atomic_write_bytes(lock_path, lock_snapshot)
+                    atomic_write_bytes(safe_lock_path, lock_snapshot)
                 elif not lock_existed:
-                    lock_path.unlink(missing_ok=True)
+                    safe_lock_path.unlink(missing_ok=True)
             except (OSError, BumpError):
                 pass
         raise
@@ -935,9 +1164,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    repo_root = Path(args.repo).resolve()
 
     try:
+        try:
+            repo_root = Path(args.repo).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise BumpError(f"Invalid repository root {args.repo!r}: {exc}") from exc
+
         if args.check:
             ver, mismatches = check_versions(repo_root)
             if mismatches:
