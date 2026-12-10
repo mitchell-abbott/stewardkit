@@ -6,27 +6,21 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/baseline-sweeps` | Dec 9, 2026, 7:00 PM CT | Clean (0 kept findings across Round 3 frozen re-review) — opening PR | Owner merge after CI passes |
+| `release/v0.6.0` | Dec 9, 2026, 7:30 PM CT | Clean (0 kept findings across Round 1 frozen review) — opening release PR | Owner merge, then tag `v0.6.0` |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`352498c`, Dec 9, 2026, 7:07 PM CT):** Fresh read-only frozen review surfaced 4 Bar findings (`F1`–`F4`, all kept in independent triage) + 3 non-Bar wording nits (`N1`–`N3`).
-- **Round 2 Fresh Re-Review (`8cb7866`, Dec 9, 2026, 7:15 PM CT):** Verified all 4 Round 1 fixes (`F1`–`F4`) and flagged 1 Bar finding (`R2-F1`, 4-layer precedence accuracy in the newly added personal `hygiene.min_free_disk_gb` guidance) + 1 non-Bar wording nit.
-- **Round 3 Fresh Re-Review (`43bcc38`, Dec 9, 2026, 7:17 PM CT):** Verified `R2-F1` resolved cleanly with **0 Bar findings**.
-- **Round 4 Fresh Re-Review (`dcd61a4`, Dec 9, 2026, 7:25 PM CT):** Generalized Baseline Sweep docs/skills from "one-time" to **on-demand / runnable anytime** (after onboarding, before releases, after major refactors, periodically, or scoped by subsystem); cleared with **0 Bar findings**. Final verified gates: `pytest` (243 passed), `stewardkit sync --check` (5/5 PASS; `CLAUDE.md` `3,495 B < 3,500 B`), `stewardkit check-tests` (187/187 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), `skills/*/SKILL.md` (`31,962 B <= 32,000 B`).
+- **Round 1 Frozen Review (`6ce5710`, Dec 9, 2026, 7:33 PM CT):** Fresh read-only frozen review cleared with **0 Bar findings**. Final verified gates: `pytest` (243 passed), `stewardkit --version` (`0.6.0`), `uv build --offline` wheel verified (`0.6.0` bundled manifests), `stewardkit sync --check` (5/5 PASS), `stewardkit check-tests` (187/187 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), 0 remaining `0.5.0` refs.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `F1` | Keep | Wrong docs | Verified (`8cb7866`) | Updated `docs/how-it-works.md:40` combined skill budget note from `<= 31 KB` to `<= 32 KB` to match actual combined size (`31,983 B <= 32,000 B`). |
-| `F2` | Keep | Safety / Wrong docs | Verified (`8cb7866`) | Routed immediate Baseline Sweep code/test fixes in `README.md` and `skills/steward-sweep/SKILL.md` through Steps 4–6 (fresh diff-scoped re-review until clean + CI merge guard), with 0-code/test defer-only runs exiting via Step 5's zero-change rule. |
-| `F3` | Keep | Wrong docs | Verified (`8cb7866`) | Replaced hardcoded `docs/nits/<category>.md` with `<nits_dir>/<category>.md` (when enabled / non-`light`) and qualified `Open Follow-Up` on `docs.findings` enabled / non-`light` vs. GitHub Issues. |
-| `F4` | Keep | Wrong docs | Verified (`8cb7866`) | Qualified `src/stewardkit/templates.py:65` (`; whole-repo = opt-in baseline.`), resynced all 5 managed shims (`CLAUDE.md` `3,495 B < 3,500 B`), and pinned in `tests/test_harnesses.py`. |
-| `R2-F1` | Keep | Wrong docs | Verified (`43bcc38`) | Aligned personal `hygiene.min_free_disk_gb` guidance across `README.md`, `docs/configuration.md`, `skills/steward-init/SKILL.md`, and `CHANGELOG.md` with 4-layer config precedence (`.stewardkit.local.toml` overrides explicit shared `5.0`; omitting from `.stewardkit.toml` inherits `~/.config/stewardkit/config.toml` while CI falls back to `5.0`). |
+| — | — | — | — | None |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/baseline-sweeps` | Dec 9, 2026, 7:00 PM CT | Dec 9, 2026, 7:30 PM CT | `8dc3bfb` | Added opt-in on-demand **Baseline Sweeps** (`steward-init` Mode B suggestion, `steward-sweep` Section 7, standing contract qualification in `templates.py` + 5 shims, copy-paste prompt & docs) plus personal `hygiene.min_free_disk_gb` threshold guidance keeping the shared `5.0 GB` CI-safe default (PR #112); cleared 4 review rounds (0 findings on Round 4). |
 | `feat/team-doc-conflict-mitigations` | Dec 9, 2026, 6:43 PM CT | Dec 9, 2026, 7:02 PM CT | `5cb0e3b` | Added `stewardkit init --team`, `--update-gitattributes` (`gitattributes(5)` C-quoting, `/` anchoring, `!merge` detection), `--docs-*` CLI flags, per-branch `docs.findings` directory scaffolding (`render_findings_dir_readme`), updated skills, and team recipe docs (PR #109); cleared 2 review rounds (0 findings on Round 2). |
 | `feat/expanded-harness-support` | Dec 9, 2026, 5:26 PM CT | Dec 9, 2026, 6:40 PM CT | `91e4bd7` | Added 8 first-class harnesses (`cursor`, `windsurf`, `gemini`, `cline`, `roo`, `amp`, `kiro`, `factory`), `~/.gemini` auto-detection disambiguation, `GEMINI.md` deduplication, generic dual-root `global_alt_dir` support, `harnesses = "all"` default, and `stewardkit sync --backfill-harnesses` (PR #101); cleared 5 review rounds (0 findings on Round 5). |
 | `docs/usage-and-runtime-tradeoffs` | Dec 9, 2026, 5:14 PM CT | Dec 9, 2026, 5:23 PM CT | `f9c3f9c` | Documented workflow token usage & runtime trade-offs and tuning dials (`profile = "light"`, `orchestration_mode = "single-agent"`) in `README.md` and `docs/configuration.md` (PR #100); cleared Round 1 frozen review with 0 findings. |
