@@ -470,6 +470,8 @@ jobs:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
           RELEASE_DATE: ${{ needs.prepare-and-build.outputs.release_date }}
           EXPECTED_MANIFEST_SHA256: ${{ needs.prepare-and-build.outputs.bump_manifest_sha256 }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           python3 -c "
@@ -477,12 +479,18 @@ jobs:
 
           version = os.environ['VERSION']
           release_date = os.environ['RELEASE_DATE']
+          input_bump = os.environ.get('INPUT_BUMP', '')
+          input_version = os.environ.get('INPUT_VERSION', '').strip()
           semver_re = re.compile(r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')
           date_re = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
           assert semver_re.fullmatch(version), f'Invalid SemVer version: {version!r}'
           assert date_re.fullmatch(release_date), f'Invalid release date: {release_date!r}'
-          datetime.date.fromisoformat(release_date)
+          parsed_date = datetime.date.fromisoformat(release_date)
+          utc_today = datetime.datetime.now(datetime.timezone.utc).date()
+          assert abs((parsed_date - utc_today).days) <= 1, (
+              f'Release date {release_date!r} is outside UTC today +/- 1 day ({utc_today.isoformat()})'
+          )
 
           old_pyproject_text = subprocess.run(
               ['git', 'show', 'HEAD:pyproject.toml'],
@@ -497,6 +505,26 @@ jobs:
           assert new_tuple > old_tuple, (
               f'Target version {version} is not strictly greater than base version {old_version}'
           )
+
+          if input_version:
+              assert version == input_version, (
+                  f'Version {version!r} does not match trusted inputs.version {input_version!r}'
+              )
+          else:
+              maj, min_, pat = old_tuple
+              if input_bump == 'patch':
+                  expected_tuple = (maj, min_, pat + 1)
+              elif input_bump == 'minor':
+                  expected_tuple = (maj, min_ + 1, 0)
+              elif input_bump == 'major':
+                  expected_tuple = (maj + 1, 0, 0)
+              else:
+                  raise AssertionError(f'Unsupported inputs.bump: {input_bump!r}')
+              expected_version = f'{expected_tuple[0]}.{expected_tuple[1]}.{expected_tuple[2]}'
+              assert version == expected_version, (
+                  f'Version {version!r} does not match expected {input_bump} bump {expected_version!r} from {old_version}'
+              )
+
           print(f'Validated target bump inputs: {old_version} -> {version} ({release_date})')
           "
 
@@ -547,6 +575,7 @@ jobs:
               f'Unexpected manifest keys: {sorted(manifest.keys()) if isinstance(manifest, dict) else type(manifest)!r}'
           )
 
+          verified_bundle = {}
           for rel in managed_files:
               src = bundle_root / rel
               data = src.read_bytes()
@@ -554,14 +583,14 @@ jobs:
               assert actual_sha == manifest[rel], (
                   f'SHA-256 mismatch for {rel}: expected {manifest[rel]}, got {actual_sha}'
               )
+              verified_bundle[rel] = data
 
           for rel in managed_text_files:
               local_path = (repo_root / rel).resolve()
               assert local_path.is_relative_to(repo_root), f'Path traversal rejected: {rel}'
               assert not (repo_root / rel).is_symlink(), f'Local symlink rejected: {rel}'
               local_bytes = local_path.read_bytes()
-              artifact_bytes = (bundle_root / rel).read_bytes()
-              assert local_bytes == artifact_bytes, (
+              assert local_bytes == verified_bundle[rel], (
                   f'Tampering or drift detected: locally regenerated {rel} does not match release-bump-files byte-for-byte'
               )
 
@@ -576,7 +605,7 @@ jobs:
               text=True,
               check=True,
           ).stdout
-          lock_bytes = (bundle_root / 'uv.lock').read_bytes()
+          lock_bytes = verified_bundle['uv.lock']
           old_lock = tomllib.loads(old_lock_text)
           new_lock = tomllib.loads(lock_bytes.decode('utf-8'))
 
@@ -795,8 +824,10 @@ jobs:
 
           sdist_url = os.environ['SDIST_URL']
           sdist_sha256 = os.environ['SDIST_SHA256']
-          formula = pathlib.Path('Formula/stewardkit.rb')
-          assert not formula.is_symlink() and formula.is_file(), f'Invalid formula path: {formula}'
+          tap_root = pathlib.Path.cwd().resolve()
+          formula = tap_root / 'Formula' / 'stewardkit.rb'
+          assert not formula.parent.is_symlink() and not formula.is_symlink() and formula.is_file(), f'Invalid formula path: {formula}'
+          assert formula.resolve().is_relative_to(tap_root), f'Path traversal rejected: {formula}'
           original = formula.read_text(encoding='utf-8')
 
           url_re = re.compile(r'^([ \t]{2}url \")([^\"]+)(\")$', re.MULTILINE)
@@ -1083,8 +1114,8 @@ jobs:
               echo "::error::Tag v${VERSION} already exists on origin, but ${RELEASE_SHA} is not an ancestor of v${VERSION}."
               exit 1
             fi
-            echo "Verified: ${RELEASE_SHA} is already promoted on origin/main and tagged as v${VERSION}; checking out origin/main and skipping merge/tag/push."
-            git checkout -B main origin/main
+            echo "Verified: ${RELEASE_SHA} is already promoted on origin/main and tagged as v${VERSION}; checking out tagged commit and skipping merge/tag/push."
+            git checkout --detach "refs/tags/v${VERSION}^{commit}"
             exit 0
           fi
 
