@@ -87,6 +87,7 @@ jobs:
       UV_PYTHON: "3.12"
     outputs:
       version: ${{ steps.bump.outputs.version }}
+      release_date: ${{ steps.bump.outputs.release_date }}
       sdist_name: ${{ steps.build_smoke.outputs.sdist_name }}
       sdist_sha256: ${{ steps.build_smoke.outputs.sdist_sha256 }}
       wheel_name: ${{ steps.build_smoke.outputs.wheel_name }}
@@ -161,13 +162,17 @@ jobs:
             exit "$STATUS"
           fi
 
-          NEW_VERSION="$(BUMP_JSON="$BUMP_JSON" python3 -c "
-          import json, os, re
+          PARSED_BUMP="$(BUMP_JSON="$BUMP_JSON" python3 -c "
+          import datetime, json, os, re
           data = json.loads(os.environ['BUMP_JSON'])
           version = data['new_version']
+          release_date = data['date']
           assert re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version), f'Unexpected version: {version!r}'
-          print(version)
+          assert re.fullmatch(r'\d{4}-\d{2}-\d{2}', release_date), f'Unexpected date: {release_date!r}'
+          datetime.date.fromisoformat(release_date)
+          print(f'{version}\t{release_date}')
           ")"
+          IFS=$'\t' read -r NEW_VERSION RELEASE_DATE <<< "$PARSED_BUMP"
 
           if git rev-parse -q --verify "refs/tags/v${NEW_VERSION}" >/dev/null 2>&1; then
             echo "::error::Tag v${NEW_VERSION} already exists locally."
@@ -179,6 +184,7 @@ jobs:
           fi
 
           echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_date=${RELEASE_DATE}" >> "$GITHUB_OUTPUT"
 
       - name: Sync dependencies after version bump
         run: uv sync --frozen --dev --group build
@@ -402,14 +408,6 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-      - name: Upload release notes
-        if: ${{ !inputs.dry_run }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-notes
-          path: ${{ runner.temp }}/release-notes.md
-          if-no-files-found: error
-
       - name: Upload managed bump files
         if: ${{ !inputs.dry_run }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -466,22 +464,50 @@ jobs:
           name: release-bump-files
           path: ${{ runner.temp }}/bump-files
 
-      - name: Verify bump manifest, apply managed files, and validate uv.lock
+      - name: Regenerate managed text files locally, verify bump manifest parity, and validate uv.lock
         shell: bash
         env:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          RELEASE_DATE: ${{ needs.prepare-and-build.outputs.release_date }}
           EXPECTED_MANIFEST_SHA256: ${{ needs.prepare-and-build.outputs.bump_manifest_sha256 }}
         run: |
           set -euo pipefail
           python3 -c "
-          import hashlib, json, os, pathlib, re, subprocess, sys, tomllib
+          import datetime, os, re, subprocess, tomllib
+
+          version = os.environ['VERSION']
+          release_date = os.environ['RELEASE_DATE']
+          semver_re = re.compile(r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')
+          date_re = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+          assert semver_re.fullmatch(version), f'Invalid SemVer version: {version!r}'
+          assert date_re.fullmatch(release_date), f'Invalid release date: {release_date!r}'
+          datetime.date.fromisoformat(release_date)
+
+          old_pyproject_text = subprocess.run(
+              ['git', 'show', 'HEAD:pyproject.toml'],
+              capture_output=True,
+              text=True,
+              check=True,
+          ).stdout
+          old_version = tomllib.loads(old_pyproject_text).get('project', {}).get('version', '')
+          assert semver_re.fullmatch(old_version), f'Invalid base pyproject.toml version: {old_version!r}'
+          old_tuple = tuple(int(part) for part in old_version.split('.'))
+          new_tuple = tuple(int(part) for part in version.split('.'))
+          assert new_tuple > old_tuple, (
+              f'Target version {version} is not strictly greater than base version {old_version}'
+          )
+          print(f'Validated target bump inputs: {old_version} -> {version} ({release_date})')
+          "
+
+          python3 scripts/bump_version.py --version="$VERSION" --date="$RELEASE_DATE" --no-lock
+
+          python3 -c "
+          import hashlib, json, os, pathlib, subprocess, sys, tomllib
 
           version = os.environ['VERSION']
           expected_manifest_sha = os.environ['EXPECTED_MANIFEST_SHA256']
-          semver_re = re.compile(r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')
-          assert semver_re.fullmatch(version), f'Invalid SemVer version: {version!r}'
-
-          managed_files = sorted([
+          managed_text_files = sorted([
               'pyproject.toml',
               'src/stewardkit/__init__.py',
               'plugin.json',
@@ -490,8 +516,8 @@ jobs:
               'README.md',
               'SECURITY.md',
               'CHANGELOG.md',
-              'uv.lock',
           ])
+          managed_files = sorted(managed_text_files + ['uv.lock'])
           expected_artifact_files = sorted(managed_files + ['bump-manifest.json'])
 
           bundle_root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'bump-files'
@@ -528,27 +554,20 @@ jobs:
               assert actual_sha == manifest[rel], (
                   f'SHA-256 mismatch for {rel}: expected {manifest[rel]}, got {actual_sha}'
               )
-              dest = (repo_root / rel).resolve()
-              assert dest.is_relative_to(repo_root), f'Path traversal rejected: {rel}'
-              assert not (repo_root / rel).is_symlink(), f'Destination symlink rejected: {rel}'
-              dest.write_bytes(data)
 
-          old_pyproject_text = subprocess.run(
-              ['git', 'show', 'HEAD:pyproject.toml'],
-              capture_output=True,
-              text=True,
-              check=True,
-          ).stdout
-          old_version = tomllib.loads(old_pyproject_text).get('project', {}).get('version', '')
+          for rel in managed_text_files:
+              local_path = (repo_root / rel).resolve()
+              assert local_path.is_relative_to(repo_root), f'Path traversal rejected: {rel}'
+              assert not (repo_root / rel).is_symlink(), f'Local symlink rejected: {rel}'
+              local_bytes = local_path.read_bytes()
+              artifact_bytes = (bundle_root / rel).read_bytes()
+              assert local_bytes == artifact_bytes, (
+                  f'Tampering or drift detected: locally regenerated {rel} does not match release-bump-files byte-for-byte'
+              )
+
           new_version = tomllib.loads((repo_root / 'pyproject.toml').read_text(encoding='utf-8')).get('project', {}).get('version', '')
-          assert semver_re.fullmatch(old_version), f'Invalid base pyproject.toml version: {old_version!r}'
           assert new_version == version, (
               f'pyproject.toml [project].version is {new_version!r}, expected {version!r}'
-          )
-          old_tuple = tuple(int(part) for part in old_version.split('.'))
-          new_tuple = tuple(int(part) for part in version.split('.'))
-          assert new_tuple > old_tuple, (
-              f'Target version {version} is not strictly greater than base version {old_version}'
           )
 
           old_lock_text = subprocess.run(
@@ -557,8 +576,9 @@ jobs:
               text=True,
               check=True,
           ).stdout
+          lock_bytes = (bundle_root / 'uv.lock').read_bytes()
           old_lock = tomllib.loads(old_lock_text)
-          new_lock = tomllib.loads((repo_root / 'uv.lock').read_text(encoding='utf-8'))
+          new_lock = tomllib.loads(lock_bytes.decode('utf-8'))
 
           old_pkgs = [p for p in old_lock.get('package', []) if p.get('name') == 'stewardkit']
           new_pkgs = [p for p in new_lock.get('package', []) if p.get('name') == 'stewardkit']
@@ -568,7 +588,13 @@ jobs:
           )
           old_pkgs[0]['version'] = version
           assert old_lock == new_lock, 'uv.lock changed beyond stewardkit package version'
-          print(f'Verified SemVer ({old_version} -> {version}), bump manifest, 9 managed files, and uv.lock delta.')
+
+          lock_dest = (repo_root / 'uv.lock').resolve()
+          assert lock_dest.is_relative_to(repo_root), 'Path traversal rejected: uv.lock'
+          assert not (repo_root / 'uv.lock').is_symlink(), 'Destination symlink rejected: uv.lock'
+          lock_dest.write_bytes(lock_bytes)
+
+          print(f'Verified byte-for-byte parity on 8 locally regenerated text files, bump manifest, and uv.lock delta for v{version}.')
           "
           python3 scripts/bump_version.py --check
 
@@ -770,6 +796,7 @@ jobs:
           sdist_url = os.environ['SDIST_URL']
           sdist_sha256 = os.environ['SDIST_SHA256']
           formula = pathlib.Path('Formula/stewardkit.rb')
+          assert not formula.is_symlink() and formula.is_file(), f'Invalid formula path: {formula}'
           original = formula.read_text(encoding='utf-8')
 
           url_re = re.compile(r'^([ \t]{2}url \")([^\"]+)(\")$', re.MULTILINE)
@@ -855,14 +882,8 @@ jobs:
             exit 1
           fi
 
-          PR_NUMBER="$(gh pr list \
-            --repo "$TAP_REPO" \
-            --base main \
-            --head "$BRANCH" \
-            --state open \
-            --limit 1 \
-            --json number \
-            --jq '.[0].number // empty')"
+          TAP_OWNER="${TAP_REPO%%/*}"
+          PR_NUMBER="$(gh api "repos/${TAP_REPO}/pulls?state=open&base=main&head=${TAP_OWNER}:${BRANCH}&per_page=1" --jq '.[0].number // empty')"
 
           if [ -z "$PR_NUMBER" ]; then
             PR_BODY=$(cat <<EOF
@@ -1062,7 +1083,8 @@ jobs:
               echo "::error::Tag v${VERSION} already exists on origin, but ${RELEASE_SHA} is not an ancestor of v${VERSION}."
               exit 1
             fi
-            echo "Verified: ${RELEASE_SHA} is already promoted on origin/main and tagged as v${VERSION}; skipping merge/tag/push."
+            echo "Verified: ${RELEASE_SHA} is already promoted on origin/main and tagged as v${VERSION}; checking out origin/main and skipping merge/tag/push."
+            git checkout -B main origin/main
             exit 0
           fi
 
@@ -1104,12 +1126,6 @@ jobs:
         with:
           name: release-dists
           path: dist/
-
-      - name: Download release notes
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-notes
-          path: notes/
 
       - name: Verify distribution integrity
         shell: bash
@@ -1159,6 +1175,11 @@ jobs:
           WHEEL_NAME: ${{ needs.prepare-and-build.outputs.wheel_name }}
         run: |
           set -euo pipefail
+          python3 scripts/bump_version.py --extract-notes="$VERSION" > "${RUNNER_TEMP}/release-notes.md"
+          if [ ! -s "${RUNNER_TEMP}/release-notes.md" ]; then
+            echo "::error::Extracted release notes for v${VERSION} from promoted main are empty."
+            exit 1
+          fi
           if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "GitHub Release v${VERSION} already exists; uploading verified release distributions with --clobber."
             gh release upload "v${VERSION}" "dist/${SDIST_NAME}" "dist/${WHEEL_NAME}" --clobber --repo "$GITHUB_REPOSITORY"
@@ -1166,5 +1187,5 @@ jobs:
             gh release create "v${VERSION}" "dist/${SDIST_NAME}" "dist/${WHEEL_NAME}" \
               --repo "$GITHUB_REPOSITORY" \
               --title "stewardkit v${VERSION}" \
-              --notes-file notes/release-notes.md
+              --notes-file "${RUNNER_TEMP}/release-notes.md"
           fi
