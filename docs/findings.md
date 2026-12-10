@@ -12,7 +12,8 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 - **Round 1 Frozen Review (`352498c`, Dec 9, 2026, 7:07 PM CT):** Fresh read-only frozen review surfaced 4 Bar findings (`F1`–`F4`, all kept in independent triage) + 3 non-Bar wording nits (`N1`–`N3`).
 - **Round 2 Fresh Re-Review (`8cb7866`, Dec 9, 2026, 7:15 PM CT):** Verified all 4 Round 1 fixes (`F1`–`F4`) and flagged 1 Bar finding (`R2-F1`, 4-layer precedence accuracy in the newly added personal `hygiene.min_free_disk_gb` guidance) + 1 non-Bar wording nit.
-- **Round 3 Fresh Re-Review (`43bcc38`, Dec 9, 2026, 7:17 PM CT):** Verified `R2-F1` resolved cleanly with **0 Bar findings**. Final verified gates: `pytest` (243 passed), `stewardkit sync --check` (5/5 PASS; `CLAUDE.md` `3,495 B < 3,500 B`), `stewardkit check-tests` (187/187 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), `skills/*/SKILL.md` (`31,983 B <= 32,000 B`).
+- **Round 3 Fresh Re-Review (`43bcc38`, Dec 9, 2026, 7:17 PM CT):** Verified `R2-F1` resolved cleanly with **0 Bar findings**.
+- **Round 4 Fresh Re-Review (`dcd61a4`, Dec 9, 2026, 7:25 PM CT):** Generalized Baseline Sweep docs/skills from "one-time" to **on-demand / runnable anytime** (after onboarding, before releases, after major refactors, periodically, or scoped by subsystem); cleared with **0 Bar findings**. Final verified gates: `pytest` (243 passed), `stewardkit sync --check` (5/5 PASS; `CLAUDE.md` `3,495 B < 3,500 B`), `stewardkit check-tests` (187/187 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), `skills/*/SKILL.md` (`31,962 B <= 32,000 B`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
