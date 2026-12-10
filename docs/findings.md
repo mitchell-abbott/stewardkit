@@ -6,15 +6,20 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/expanded-harness-support` | Dec 9, 2026, 5:26 PM CT | Clean (0 kept findings across Round 1 frozen review) — opening PR | Open PR for owner merge |
+| `feat/expanded-harness-support` | Dec 9, 2026, 5:26 PM CT | Clean (0 kept findings across Round 4 frozen re-review) — updating PR #101 | Owner merge of PR #101 after CI passes |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`25d290a`, Dec 9, 2026, 5:39 PM CT):** Fresh read-only frozen review cleared with **0 Bar findings** (2 non-Bar nits logged in `docs/nits/wording.md` and `docs/nits/coverage.md`). Final verified gates: `pytest` (238 passed), `stewardkit sync --check` (5/5 PASS including `GEMINI.md`), `stewardkit check-tests` (182/182 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS).
+- **Round 1 Frozen Review (`25d290a`, Dec 9, 2026, 5:39 PM CT):** Fresh read-only frozen review of the 8 new harnesses cleared with **0 Bar findings** (2 non-Bar nits logged in `docs/nits/wording.md` and `docs/nits/coverage.md`).
+- **Round 2 Frozen Review (`43ba4f2`, Dec 9, 2026, 5:56 PM CT):** Fresh read-only frozen review of `harnesses = "all"` and `stewardkit sync --backfill-harnesses` surfaced 2 Bar findings (`F1`, `F2`, both kept in independent triage) + 4 non-Bar nits.
+- **Round 3 Fresh Re-Review (`efa78bf`, Dec 9, 2026, 6:01 PM CT):** Verified `F1` and `F2` fixed (`0` code/test Bar findings) and flagged 1 stale doc sentence (`R3-F1` in `docs/how-it-works.md:102`) + 2 non-Bar nits.
+- **Round 4 Fresh Re-Review (`017a27e`, Dec 9, 2026, 6:03 PM CT):** Verified `R3-F1` resolved with **0 Bar findings**. Final verified gates: `pytest` (241 passed), `stewardkit sync --check` (5/5 PASS including `GEMINI.md`), `stewardkit check-tests` (185/185 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), `stewardkit config --json` (`warnings: []`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `F1` | Keep | Bug / Safety / Wrong docs | Verified (`efa78bf`) | `sync_repo(..., backfill_harnesses=True)` now rejects explicit `cfg`, plans via `_plan_harnesses_backfill` with zero disk writes, pre-validates all expanded managed target paths first, and only writes `.stewardkit.toml` after pre-validation passes. |
+| `F2` | Keep | Bug / Noisy alert / Wrong docs | Verified (`efa78bf`) | `WorkflowConfig.__post_init__` canonicalizes full-set permutations of `VALID_HARNESSES` and `dump_config` uses order-insensitive `frozenset` equality to emit `harnesses = "all"`, eliminating spurious `stewardkit config` legacy-list warnings. |
+| `R3-F1` | Keep | Wrong docs | Verified (`017a27e`) | Updated `docs/how-it-works.md:102` so `sync_repo(..., backfill_harnesses=True)` accurately documents `--check`/`cfg` mutual exclusion, `_plan_harnesses_backfill`, and post-pre-validation `.stewardkit.toml` persistence. |
 
 ## Completed Branches
 
