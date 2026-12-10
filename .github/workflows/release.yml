@@ -31,23 +31,71 @@ permissions:
   contents: read
 
 jobs:
+  check-release-env:
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Verify release branch and RELEASE_TOKEN
+        shell: bash
+        env:
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/release/next" ]; then
+            echo "::error::Release workflow must be dispatched from branch 'release/next' (got '${GITHUB_REF}')."
+            exit 1
+          fi
+          if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
+            echo "::error::Missing required secret: RELEASE_TOKEN (fine-grained PAT on mitchell-abbott/stewardkit with Contents: Read and write, Pull requests: Read and write; repository admin bypass for Protect main)"
+            exit 1
+          fi
+          echo "Verified: release/next branch and RELEASE_TOKEN secret are configured."
+
+  check-homebrew-env:
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: homebrew-tap
+    permissions:
+      contents: read
+    steps:
+      - name: Verify HOMEBREW_TAP_TOKEN
+        shell: bash
+        env:
+          HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_HOMEBREW_TAP_TOKEN" != "true" ]; then
+            echo "::error::Missing required secret: HOMEBREW_TAP_TOKEN (fine-grained PAT on mitchell-abbott/homebrew-tap with Contents: Read and write, Pull requests: Read and write, Actions: Read-only, Commit statuses: Read-only; repository admin bypass for Protect main)"
+            exit 1
+          fi
+          echo "Verified: HOMEBREW_TAP_TOKEN secret is configured."
+
   prepare-and-build:
+    needs: [check-release-env, check-homebrew-env]
+    if: >-
+      !cancelled() &&
+      (inputs.dry_run ||
+       (needs.check-release-env.result == 'success' && needs.check-homebrew-env.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       UV_PYTHON: "3.12"
     outputs:
       version: ${{ steps.bump.outputs.version }}
-      release_sha: ${{ steps.commit_push.outputs.release_sha }}
+      base_sha: ${{ steps.verify_branch.outputs.base_sha }}
       sdist_name: ${{ steps.build_smoke.outputs.sdist_name }}
       sdist_sha256: ${{ steps.build_smoke.outputs.sdist_sha256 }}
+      wheel_name: ${{ steps.build_smoke.outputs.wheel_name }}
+      wheel_sha256: ${{ steps.build_smoke.outputs.wheel_sha256 }}
+      bump_manifest_sha256: ${{ steps.package_bump.outputs.bump_manifest_sha256 }}
     steps:
-      - name: Pre-flight branch and secrets check
+      - name: Verify dispatch branch
         shell: bash
-        env:
-          INPUT_DRY_RUN: ${{ inputs.dry_run }}
-          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
-          HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF" != "refs/heads/release/next" ]; then
@@ -55,33 +103,18 @@ jobs:
             exit 1
           fi
 
-          if [ "${INPUT_DRY_RUN:-false}" != "true" ]; then
-            missing=()
-            if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
-              missing+=("RELEASE_TOKEN (fine-grained PAT on mitchell-abbott/stewardkit with Contents: Read and write, Pull requests: Read and write; repository admin bypass for Protect main)")
-            fi
-            if [ "$HAS_HOMEBREW_TAP_TOKEN" != "true" ]; then
-              missing+=("HOMEBREW_TAP_TOKEN (fine-grained PAT on mitchell-abbott/homebrew-tap with Contents: Read and write, Pull requests: Read and write, Actions: Read-only, Commit statuses: Read-only; repository admin bypass for Protect main)")
-            fi
-            if [ "${#missing[@]}" -gt 0 ]; then
-              echo "::error::Missing required release secret(s):"
-              for item in "${missing[@]}"; do
-                echo "  - ${item}"
-              done
-              exit 1
-            fi
-          fi
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Verify release/next is synced and ahead of main
+        id: verify_branch
         shell: bash
         run: |
           set -euo pipefail
+          BASE_SHA="$(git rev-parse HEAD)"
           git fetch origin main --tags
           if ! git merge-base --is-ancestor origin/main HEAD; then
             echo "::error::release/next is behind origin/main. Run 'Sync Release Branch' or rebase release/next onto main before releasing."
@@ -92,18 +125,19 @@ jobs:
             echo "::error::release/next has no commits ahead of origin/main; nothing to release."
             exit 1
           fi
-          echo "Verified: release/next is ${AHEAD} commit(s) ahead of origin/main."
+          echo "Verified: release/next (${BASE_SHA}) is ${AHEAD} commit(s) ahead of origin/main."
+          echo "base_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Install Python 3.12
         run: uv python install 3.12
 
       - name: Sync dependencies
-        run: uv sync --frozen --dev
+        run: uv sync --frozen --dev --group build
 
       - name: Check pre-existing version consistency
         run: uv run python scripts/bump_version.py --check
@@ -151,7 +185,7 @@ jobs:
           echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Sync dependencies after version bump
-        run: uv sync --frozen --dev
+        run: uv sync --frozen --dev --group build
 
       - name: Run unit tests
         run: uv run pytest
@@ -180,48 +214,44 @@ jobs:
             exit 1
           fi
 
-      - name: Build distributions, compute sdist SHA-256, and run wheel smoke check
+      - name: Build distributions, compute SHA-256 digests, and smoke-check wheel and sdist
         id: build_smoke
         shell: bash
         env:
           EXPECTED_VERSION: ${{ steps.bump.outputs.version }}
         run: |
           set -euo pipefail
-          uv build
+          uv build --no-build-isolation --python .venv
+          rm -f dist/.gitignore
           uv run python -c "
           import hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile, zipfile
 
           expected_version = os.environ['EXPECTED_VERSION']
+          expected_sdist = f'stewardkit-{expected_version}.tar.gz'
+          expected_wheel = f'stewardkit-{expected_version}-py3-none-any.whl'
           dist_dir = pathlib.Path('dist').resolve()
           tmp_root = pathlib.Path(tempfile.mkdtemp(prefix='sk-release-smoke-'))
-          try:
-              wheels = sorted(dist_dir.glob('*.whl'))
-              sdists = sorted(dist_dir.glob('*.tar.gz'))
-              assert len(wheels) == 1, f'Expected 1 wheel, found: {wheels}'
-              assert len(sdists) == 1, f'Expected 1 sdist, found: {sdists}'
-              wheel = wheels[0]
-              sdist = sdists[0]
 
-              sdist_sha256 = hashlib.sha256(sdist.read_bytes()).hexdigest()
-
-              with zipfile.ZipFile(wheel) as zf:
+          def smoke_install_wheel(wheel_path: pathlib.Path, label: str) -> None:
+              with zipfile.ZipFile(wheel_path) as zf:
                   names = set(zf.namelist())
-              assert 'stewardkit/_kit_data/plugin.json' in names
-              assert 'stewardkit/_kit_data/.claude-plugin/plugin.json' in names
-              assert 'stewardkit/_kit_data/rules/AGENTS.md' in names
-              assert any(n.startswith('stewardkit/_kit_data/skills/') and n.endswith('/SKILL.md') for n in names)
-              assert any(n.endswith('.dist-info/licenses/LICENSE') for n in names)
+              assert 'stewardkit/_kit_data/plugin.json' in names, label
+              assert 'stewardkit/_kit_data/.claude-plugin/plugin.json' in names, label
+              assert 'stewardkit/_kit_data/rules/AGENTS.md' in names, label
+              assert any(n.startswith('stewardkit/_kit_data/skills/') and n.endswith('/SKILL.md') for n in names), label
+              assert any(n.endswith('.dist-info/licenses/LICENSE') for n in names), label
 
-              venv_dir = tmp_root / 'venv'
-              workdir = tmp_root / 'outside'
-              home_dir = tmp_root / 'home'
-              workdir.mkdir()
-              home_dir.mkdir()
+              case_dir = tmp_root / label
+              venv_dir = case_dir / 'venv'
+              workdir = case_dir / 'outside'
+              home_dir = case_dir / 'home'
+              workdir.mkdir(parents=True)
+              home_dir.mkdir(parents=True)
 
               subprocess.run(['uv', 'venv', '--python', sys.executable, str(venv_dir)], check=True)
               venv_python = venv_dir / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
               subprocess.run(
-                  ['uv', 'pip', 'install', '--python', str(venv_python), '--no-deps', str(wheel)],
+                  ['uv', 'pip', 'install', '--python', str(venv_python), '--no-deps', str(wheel_path)],
                   check=True,
               )
 
@@ -241,7 +271,7 @@ jobs:
               )
               expected_cli_version = f'stewardkit {expected_version}'
               assert ver_proc.stdout.strip() == expected_cli_version, (
-                  f'Expected {expected_cli_version!r}, got {ver_proc.stdout.strip()!r}'
+                  f'{label}: expected {expected_cli_version!r}, got {ver_proc.stdout.strip()!r}'
               )
 
               cfg_proc = subprocess.run(
@@ -253,22 +283,284 @@ jobs:
                   check=True,
               )
               payload = json.loads(cfg_proc.stdout)
-              assert payload['mode'] == 'global', payload
-              assert payload['profile'] == 'standard', payload
+              assert payload['mode'] == 'global', (label, payload)
+              assert payload['profile'] == 'standard', (label, payload)
+
+          try:
+              actual_entries = sorted(p.name for p in dist_dir.iterdir())
+              assert actual_entries == sorted([expected_sdist, expected_wheel]), (
+                  f'Unexpected dist/ contents: {actual_entries!r}'
+              )
+              sdist = dist_dir / expected_sdist
+              wheel = dist_dir / expected_wheel
+              assert not sdist.is_symlink() and sdist.is_file()
+              assert not wheel.is_symlink() and wheel.is_file()
+
+              sdist_sha256 = hashlib.sha256(sdist.read_bytes()).hexdigest()
+              wheel_sha256 = hashlib.sha256(wheel.read_bytes()).hexdigest()
+
+              smoke_install_wheel(wheel, 'wheel')
+
+              sdist_wheel_dir = tmp_root / 'sdist-wheel-out'
+              sdist_wheel_dir.mkdir()
+              subprocess.run(
+                  [
+                      'uv', 'build', '--wheel', '--no-build-isolation',
+                      '--python', sys.executable,
+                      '--out-dir', str(sdist_wheel_dir),
+                      str(sdist),
+                  ],
+                  check=True,
+              )
+              sdist_wheels = sorted(sdist_wheel_dir.glob('*.whl'))
+              assert len(sdist_wheels) == 1, sdist_wheels
+              smoke_install_wheel(sdist_wheels[0], 'sdist')
 
               with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
-                  out.write(f'sdist_name={sdist.name}\n')
+                  out.write(f'sdist_name={expected_sdist}\n')
                   out.write(f'sdist_sha256={sdist_sha256}\n')
+                  out.write(f'wheel_name={expected_wheel}\n')
+                  out.write(f'wheel_sha256={wheel_sha256}\n')
           finally:
               shutil.rmtree(tmp_root, ignore_errors=True)
           "
 
-      - name: Commit and push version bump to release/next
-        id: commit_push
+      - name: Verify clean bump diff and package managed bump files
+        id: package_bump
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c "
+          import hashlib, json, os, pathlib, shutil, subprocess, sys
+
+          managed_files = [
+              'pyproject.toml',
+              'src/stewardkit/__init__.py',
+              'plugin.json',
+              '.claude-plugin/plugin.json',
+              '.claude-plugin/marketplace.json',
+              'README.md',
+              'SECURITY.md',
+              'CHANGELOG.md',
+              'uv.lock',
+          ]
+          managed_set = set(managed_files)
+
+          raw = subprocess.run(
+              ['git', 'status', '--porcelain', '-z'],
+              capture_output=True,
+              check=True,
+          ).stdout
+          tokens = raw.split(b'\0')
+          idx = 0
+          unexpected = []
+          while idx < len(tokens):
+              entry = tokens[idx]
+              idx += 1
+              if not entry:
+                  continue
+              status = entry[:2].decode('utf-8', errors='replace')
+              path = entry[3:].decode('utf-8', errors='replace')
+              if path not in managed_set:
+                  unexpected.append(f'{status} {path}')
+              if status[0] in {'R', 'C'} and idx < len(tokens):
+                  orig_path = tokens[idx].decode('utf-8', errors='replace')
+                  idx += 1
+                  if orig_path not in managed_set:
+                      unexpected.append(f'{status} {orig_path}')
+
+          if unexpected:
+              print('::error::Unexpected dirty or untracked files in working tree:', file=sys.stderr)
+              for item in unexpected:
+                  print(f'  - {item}', file=sys.stderr)
+              sys.exit(1)
+
+          out_root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'bump-files'
+          if out_root.exists():
+              shutil.rmtree(out_root)
+          out_root.mkdir(parents=True)
+
+          manifest = {}
+          for rel in sorted(managed_files):
+              src = pathlib.Path(rel)
+              assert src.is_file() and not src.is_symlink(), f'Invalid managed file: {rel}'
+              data = src.read_bytes()
+              dest = out_root / rel
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              dest.write_bytes(data)
+              manifest[rel] = hashlib.sha256(data).hexdigest()
+
+          manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode('utf-8')
+          (out_root / 'bump-manifest.json').write_bytes(manifest_bytes)
+          manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'bump_manifest_sha256={manifest_sha256}\n')
+          "
+
+      - name: Upload release distributions
         if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dists
+          path: dist/
+          if-no-files-found: error
+
+      - name: Upload release notes
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+
+      - name: Upload managed bump files
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bump-files
+          path: ${{ runner.temp }}/bump-files/
+          if-no-files-found: error
+
+      - name: Write dry-run summary
+        if: ${{ inputs.dry_run }}
         shell: bash
         env:
           NEW_VERSION: ${{ steps.bump.outputs.version }}
+          SDIST_NAME: ${{ steps.build_smoke.outputs.sdist_name }}
+          SDIST_SHA256: ${{ steps.build_smoke.outputs.sdist_sha256 }}
+          WHEEL_NAME: ${{ steps.build_smoke.outputs.wheel_name }}
+          WHEEL_SHA256: ${{ steps.build_smoke.outputs.wheel_sha256 }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Release Dry Run Summary"
+            echo ""
+            echo "- **Target version:** \`v${NEW_VERSION}\`"
+            echo "- **sdist:** \`${SDIST_NAME}\` (\`${SDIST_SHA256}\`)"
+            echo "- **wheel:** \`${WHEEL_NAME}\` (\`${WHEEL_SHA256}\`)"
+            echo "- **Actions skipped:** git push, PyPI publish, Homebrew tap update, main promotion, tag, GitHub Release"
+            echo ""
+            echo "### Extracted Release Notes"
+            echo ""
+            cat "${RUNNER_TEMP}/release-notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  commit-bump:
+    needs: [prepare-and-build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      release_sha: ${{ steps.commit_push.outputs.release_sha }}
+    steps:
+      - name: Checkout repository at base SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare-and-build.outputs.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download managed bump files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bump-files
+          path: ${{ runner.temp }}/bump-files
+
+      - name: Verify bump manifest, apply managed files, and validate uv.lock
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.prepare-and-build.outputs.bump_manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -c "
+          import hashlib, json, os, pathlib, subprocess, sys, tomllib
+
+          version = os.environ['VERSION']
+          expected_manifest_sha = os.environ['EXPECTED_MANIFEST_SHA256']
+          managed_files = sorted([
+              'pyproject.toml',
+              'src/stewardkit/__init__.py',
+              'plugin.json',
+              '.claude-plugin/plugin.json',
+              '.claude-plugin/marketplace.json',
+              'README.md',
+              'SECURITY.md',
+              'CHANGELOG.md',
+              'uv.lock',
+          ])
+          expected_artifact_files = sorted(managed_files + ['bump-manifest.json'])
+
+          bundle_root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'bump-files'
+          repo_root = pathlib.Path.cwd().resolve()
+
+          discovered = []
+          for path in bundle_root.rglob('*'):
+              if path.is_symlink():
+                  print(f'::error::Symlink rejected in release-bump-files: {path}', file=sys.stderr)
+                  sys.exit(1)
+              if path.is_file():
+                  discovered.append(path.relative_to(bundle_root).as_posix())
+
+          assert sorted(discovered) == expected_artifact_files, (
+              f'Unexpected files in release-bump-files: {sorted(discovered)!r}'
+          )
+
+          manifest_path = bundle_root / 'bump-manifest.json'
+          manifest_bytes = manifest_path.read_bytes()
+          actual_manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+          assert actual_manifest_sha == expected_manifest_sha, (
+              f'bump-manifest.json SHA-256 mismatch: expected {expected_manifest_sha}, got {actual_manifest_sha}'
+          )
+
+          manifest = json.loads(manifest_bytes.decode('utf-8'))
+          assert isinstance(manifest, dict) and sorted(manifest.keys()) == managed_files, (
+              f'Unexpected manifest keys: {sorted(manifest.keys()) if isinstance(manifest, dict) else type(manifest)!r}'
+          )
+
+          for rel in managed_files:
+              src = bundle_root / rel
+              data = src.read_bytes()
+              actual_sha = hashlib.sha256(data).hexdigest()
+              assert actual_sha == manifest[rel], (
+                  f'SHA-256 mismatch for {rel}: expected {manifest[rel]}, got {actual_sha}'
+              )
+              dest = (repo_root / rel).resolve()
+              assert dest.is_relative_to(repo_root), f'Path traversal rejected: {rel}'
+              assert not (repo_root / rel).is_symlink(), f'Destination symlink rejected: {rel}'
+              dest.write_bytes(data)
+
+          old_lock_text = subprocess.run(
+              ['git', 'show', 'HEAD:uv.lock'],
+              capture_output=True,
+              text=True,
+              check=True,
+          ).stdout
+          old_lock = tomllib.loads(old_lock_text)
+          new_lock = tomllib.loads((repo_root / 'uv.lock').read_text(encoding='utf-8'))
+
+          old_pkgs = [p for p in old_lock.get('package', []) if p.get('name') == 'stewardkit']
+          new_pkgs = [p for p in new_lock.get('package', []) if p.get('name') == 'stewardkit']
+          assert len(old_pkgs) == 1 and len(new_pkgs) == 1, 'Expected exactly one stewardkit package entry in uv.lock'
+          assert new_pkgs[0].get('version') == version, (
+              f'uv.lock stewardkit version is {new_pkgs[0].get(\"version\")!r}, expected {version!r}'
+          )
+          old_pkgs[0]['version'] = version
+          assert old_lock == new_lock, 'uv.lock changed beyond stewardkit package version'
+          print(f'Verified bump manifest, 9 managed files, and uv.lock delta for v{version}.')
+          "
+          python3 scripts/bump_version.py --check
+
+      - name: Commit and push version bump to release/next
+        id: commit_push
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -293,50 +585,17 @@ jobs:
           fi
 
           git status --short
-          git commit -m "chore(release): prepare v${NEW_VERSION}"
-          git push origin HEAD:refs/heads/release/next
+          git commit -m "chore(release): prepare v${VERSION}"
+
+          AUTH_B64="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            push origin HEAD:refs/heads/release/next
+          unset AUTH_B64
+
           echo "release_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Upload release distributions
-        if: ${{ !inputs.dry_run }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-dists
-          path: dist/
-          if-no-files-found: error
-
-      - name: Upload release notes
-        if: ${{ !inputs.dry_run }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-notes
-          path: ${{ runner.temp }}/release-notes.md
-          if-no-files-found: error
-
-      - name: Write dry-run summary
-        if: ${{ inputs.dry_run }}
-        shell: bash
-        env:
-          NEW_VERSION: ${{ steps.bump.outputs.version }}
-          SDIST_NAME: ${{ steps.build_smoke.outputs.sdist_name }}
-          SDIST_SHA256: ${{ steps.build_smoke.outputs.sdist_sha256 }}
-        run: |
-          set -euo pipefail
-          {
-            echo "## Release Dry Run Summary"
-            echo ""
-            echo "- **Target version:** \`v${NEW_VERSION}\`"
-            echo "- **sdist:** \`${SDIST_NAME}\`"
-            echo "- **sdist SHA-256:** \`${SDIST_SHA256}\`"
-            echo "- **Actions skipped:** git push, PyPI publish, Homebrew tap update, main promotion, tag, GitHub Release"
-            echo ""
-            echo "### Extracted Release Notes"
-            echo ""
-            cat "${RUNNER_TEMP}/release-notes.md"
-          } >> "$GITHUB_STEP_SUMMARY"
-
   publish-pypi:
-    needs: [prepare-and-build]
+    needs: [prepare-and-build, commit-bump]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -352,14 +611,44 @@ jobs:
           name: release-dists
           path: dist/
 
+      - name: Verify distribution integrity
+        shell: bash
+        env:
+          SDIST_NAME: ${{ needs.prepare-and-build.outputs.sdist_name }}
+          SDIST_SHA256: ${{ needs.prepare-and-build.outputs.sdist_sha256 }}
+          WHEEL_NAME: ${{ needs.prepare-and-build.outputs.wheel_name }}
+          WHEEL_SHA256: ${{ needs.prepare-and-build.outputs.wheel_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -c "
+          import hashlib, os, pathlib
+
+          dist_dir = pathlib.Path('dist')
+          expected = {
+              os.environ['SDIST_NAME']: os.environ['SDIST_SHA256'],
+              os.environ['WHEEL_NAME']: os.environ['WHEEL_SHA256'],
+          }
+          actual_names = sorted(p.name for p in dist_dir.iterdir())
+          assert actual_names == sorted(expected.keys()), f'Unexpected dist/ files: {actual_names!r}'
+          for name, expected_sha in expected.items():
+              path = dist_dir / name
+              assert path.is_file() and not path.is_symlink(), f'Invalid artifact file: {name}'
+              actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+              assert actual_sha == expected_sha, (
+                  f'SHA-256 mismatch for {name}: expected {expected_sha}, got {actual_sha}'
+              )
+          print('Verified exact SHA-256 digests for sdist and wheel before PyPI publish.')
+          "
+
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   update-homebrew:
-    needs: [prepare-and-build, publish-pypi]
+    needs: [prepare-and-build, commit-bump, publish-pypi]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: homebrew-tap
     permissions:
       contents: read
     steps:
@@ -373,12 +662,16 @@ jobs:
         run: |
           set -euo pipefail
           python3 -c "
-          import json, os, sys, time, urllib.error, urllib.request
+          import json, os, re, sys, time, urllib.error, urllib.request
 
           version = os.environ['VERSION']
           expected_name = os.environ['EXPECTED_SDIST_NAME']
           expected_sha = os.environ['EXPECTED_SHA256']
           api_url = f'https://pypi.org/pypi/stewardkit/{version}/json'
+          sha_re = re.compile(r'^[0-9a-f]{64}$')
+          url_re = re.compile(r'^https://files\.pythonhosted\.org/packages/[A-Za-z0-9/._-]+\.tar\.gz$')
+
+          assert sha_re.fullmatch(expected_sha), f'Invalid expected SHA-256: {expected_sha!r}'
 
           for attempt in range(1, 25):
               try:
@@ -397,13 +690,13 @@ jobs:
                   entry = sdists[0]
                   actual_sha = entry.get('digests', {}).get('sha256', '')
                   sdist_url = entry.get('url', '')
-                  if actual_sha != expected_sha:
+                  if not sha_re.fullmatch(actual_sha) or actual_sha != expected_sha:
                       print(
-                          f'::error::PyPI sdist SHA-256 mismatch: expected {expected_sha}, got {actual_sha}',
+                          f'::error::PyPI sdist SHA-256 mismatch: expected {expected_sha}, got {actual_sha!r}',
                           file=sys.stderr,
                       )
                       sys.exit(1)
-                  if not sdist_url.startswith('https://files.pythonhosted.org/') or any(c.isspace() for c in sdist_url):
+                  if not url_re.fullmatch(sdist_url):
                       print(f'::error::Unexpected PyPI sdist URL: {sdist_url!r}', file=sys.stderr)
                       sys.exit(1)
                   print(f'Verified PyPI sdist URL: {sdist_url}')
@@ -424,7 +717,7 @@ jobs:
           repository: mitchell-abbott/homebrew-tap
           path: homebrew-tap
           fetch-depth: 0
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: false
 
       - name: Update Formula/stewardkit.rb and push branch
         id: update_formula
@@ -433,6 +726,7 @@ jobs:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
           SDIST_URL: ${{ steps.pypi.outputs.sdist_url }}
           SDIST_SHA256: ${{ needs.prepare-and-build.outputs.sdist_sha256 }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           set -euo pipefail
           cd homebrew-tap
@@ -495,12 +789,16 @@ jobs:
           git add Formula/stewardkit.rb
           git commit -m "stewardkit ${VERSION}"
 
+          AUTH_B64="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')"
           OLD_REMOTE_SHA="$(git ls-remote --heads origin "refs/heads/${BRANCH}" | awk 'NR==1 {print $1}')"
           if [ -n "$OLD_REMOTE_SHA" ]; then
-            git push --force-with-lease="refs/heads/${BRANCH}:${OLD_REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              push --force-with-lease="refs/heads/${BRANCH}:${OLD_REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
           else
-            git push origin "HEAD:refs/heads/${BRANCH}"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              push origin "HEAD:refs/heads/${BRANCH}"
           fi
+          unset AUTH_B64
 
       - name: Open, verify checks, and merge Homebrew tap PR
         if: ${{ steps.update_formula.outputs.already_updated != 'true' }}
@@ -645,9 +943,9 @@ jobs:
           sys.exit(1)
           "
 
-          if ! gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch; then
+          if ! gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --match-head-commit "$HEAD_SHA"; then
             echo "Direct merge blocked by branch protection/review ruleset; falling back to admin squash-merge (checks already verified)."
-            gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --admin
+            gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --match-head-commit "$HEAD_SHA" --admin
           fi
 
           MERGED="false"
@@ -672,10 +970,11 @@ jobs:
           fi
 
   promote-main-and-tag:
-    needs: [prepare-and-build, publish-pypi, update-homebrew]
+    needs: [prepare-and-build, commit-bump, publish-pypi, update-homebrew]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release
     permissions:
       contents: read
     steps:
@@ -683,13 +982,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_TOKEN }}
+          persist-credentials: false
 
       - name: Promote release/next to main and push annotated tag
         shell: bash
         env:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
-          RELEASE_SHA: ${{ needs.prepare-and-build.outputs.release_sha }}
+          RELEASE_SHA: ${{ needs.commit-bump.outputs.release_sha }}
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           set -euo pipefail
           git fetch origin main release/next --tags
@@ -732,11 +1032,16 @@ jobs:
           fi
 
           git tag -a "v${VERSION}" -m "stewardkit v${VERSION}"
-          git push --atomic origin main "refs/tags/v${VERSION}"
+
+          AUTH_B64="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            push --atomic origin main "refs/tags/v${VERSION}"
 
           if ! git merge-base --is-ancestor HEAD origin/release/next; then
-            git push origin HEAD:refs/heads/release/next || echo "release/next has newer commits; sync-release.yml will rebase them onto main."
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              push origin HEAD:refs/heads/release/next || echo "release/next has newer commits; sync-release.yml will rebase them onto main."
           fi
+          unset AUTH_B64
 
       - name: Download release distributions
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -750,18 +1055,49 @@ jobs:
           name: release-notes
           path: notes/
 
+      - name: Verify distribution integrity
+        shell: bash
+        env:
+          SDIST_NAME: ${{ needs.prepare-and-build.outputs.sdist_name }}
+          SDIST_SHA256: ${{ needs.prepare-and-build.outputs.sdist_sha256 }}
+          WHEEL_NAME: ${{ needs.prepare-and-build.outputs.wheel_name }}
+          WHEEL_SHA256: ${{ needs.prepare-and-build.outputs.wheel_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -c "
+          import hashlib, os, pathlib
+
+          dist_dir = pathlib.Path('dist')
+          expected = {
+              os.environ['SDIST_NAME']: os.environ['SDIST_SHA256'],
+              os.environ['WHEEL_NAME']: os.environ['WHEEL_SHA256'],
+          }
+          actual_names = sorted(p.name for p in dist_dir.iterdir())
+          assert actual_names == sorted(expected.keys()), f'Unexpected dist/ files: {actual_names!r}'
+          for name, expected_sha in expected.items():
+              path = dist_dir / name
+              assert path.is_file() and not path.is_symlink(), f'Invalid artifact file: {name}'
+              actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+              assert actual_sha == expected_sha, (
+                  f'SHA-256 mismatch for {name}: expected {expected_sha}, got {actual_sha}'
+              )
+          print('Verified exact SHA-256 digests for sdist and wheel before GitHub Release creation.')
+          "
+
       - name: Create GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          SDIST_NAME: ${{ needs.prepare-and-build.outputs.sdist_name }}
+          WHEEL_NAME: ${{ needs.prepare-and-build.outputs.wheel_name }}
         run: |
           set -euo pipefail
           if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "GitHub Release v${VERSION} already exists; uploading release distributions with --clobber."
-            gh release upload "v${VERSION}" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+            echo "GitHub Release v${VERSION} already exists; uploading verified release distributions with --clobber."
+            gh release upload "v${VERSION}" "dist/${SDIST_NAME}" "dist/${WHEEL_NAME}" --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "v${VERSION}" dist/* \
+            gh release create "v${VERSION}" "dist/${SDIST_NAME}" "dist/${WHEEL_NAME}" \
               --repo "$GITHUB_REPOSITORY" \
               --title "stewardkit v${VERSION}" \
               --notes-file notes/release-notes.md

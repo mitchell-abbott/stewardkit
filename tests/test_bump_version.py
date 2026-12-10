@@ -776,3 +776,190 @@ def test_rollback_restores_all_files_on_mid_write_or_lock_failure(
     for rel, expected_bytes in before_no_lock.items():
         assert (repo_no_lock_file / rel).read_bytes() == expected_bytes
 
+
+def test_verify_uv_lock_only_bumped_stewardkit_blocks_third_party_drift_and_rolls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_lock = (
+        "version = 1\n"
+        "revision = 5\n"
+        'requires-python = ">=3.11"\n'
+        "\n"
+        "[[package]]\n"
+        'name = "pytest"\n'
+        'version = "9.2.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://example.invalid/pytest.tar.gz", hash = "sha256:aaaa" }\n'
+        "\n"
+        "[[package]]\n"
+        'name = "stewardkit"\n'
+        'version = "0.6.0"\n'
+        'source = { editable = "." }\n'
+    )
+    clean_after = base_lock.replace('version = "0.6.0"', 'version = "0.6.1"', 1)
+
+    # Clean stewardkit-only bump passes
+    bump_mod.verify_uv_lock_only_bumped_stewardkit(base_lock, clean_after, "0.6.0", "0.6.1")
+
+    # Top-level lock metadata drift fails
+    with pytest.raises(bump_mod.BumpError, match="revision"):
+        bump_mod.verify_uv_lock_only_bumped_stewardkit(
+            base_lock,
+            clean_after.replace("revision = 5", "revision = 6", 1),
+            "0.6.0",
+            "0.6.1",
+        )
+
+    # Stewardkit own entry changing non-version field fails
+    with pytest.raises(bump_mod.BumpError, match="stewardkit"):
+        bump_mod.verify_uv_lock_only_bumped_stewardkit(
+            base_lock,
+            clean_after + 'dependencies = [{ name = "pytest" }]\n',
+            "0.6.0",
+            "0.6.1",
+        )
+
+    # Third-party hash mutation fails naming package
+    with pytest.raises(bump_mod.BumpError, match="pytest"):
+        bump_mod.verify_uv_lock_only_bumped_stewardkit(
+            base_lock,
+            clean_after.replace("sha256:aaaa", "sha256:bbbb", 1),
+            "0.6.0",
+            "0.6.1",
+        )
+
+    # Injected third-party package fails naming package
+    injected_after = (
+        clean_after
+        + '\n[[package]]\nname = "evil-pkg"\nversion = "1.0.0"\n'
+        + 'source = { registry = "https://pypi.org/simple" }\n'
+    )
+    with pytest.raises(bump_mod.BumpError, match="evil-pkg"):
+        bump_mod.verify_uv_lock_only_bumped_stewardkit(base_lock, injected_after, "0.6.0", "0.6.1")
+
+    # End-to-end bump_version rolls back all 8 text files + uv.lock on third-party drift
+    managed = (
+        "pyproject.toml",
+        "src/stewardkit/__init__.py",
+        "plugin.json",
+        ".claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+        "README.md",
+        "SECURITY.md",
+        "CHANGELOG.md",
+        "uv.lock",
+    )
+    for label, drifted_lock, expected_match in (
+        ("hash_drift", clean_after.replace("sha256:aaaa", "sha256:evil", 1), "pytest"),
+        ("injected_pkg", injected_after, "evil-pkg"),
+    ):
+        repo = _make_fixture_repo(tmp_path / label, version="0.6.0")
+        (repo / "uv.lock").write_text(base_lock, encoding="utf-8")
+        snapshots = {rel: (repo / rel).read_bytes() for rel in managed}
+
+        def fake_uv_lock_drift(
+            cmd: list[str],
+            *,
+            cwd: str,
+            capture_output: bool,
+            text: bool,
+            check: bool,
+            _payload: str = drifted_lock,
+        ) -> subprocess.CompletedProcess[str]:
+            (Path(cwd) / "uv.lock").write_text(_payload, encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(bump_mod.subprocess, "run", fake_uv_lock_drift)
+        with pytest.raises(bump_mod.BumpError, match=expected_match):
+            bump_mod.bump_version(repo, bump_part="patch", release_date="2026-12-10")
+
+        for rel, expected_bytes in snapshots.items():
+            assert (repo / rel).read_bytes() == expected_bytes, (
+                f"{label}: {rel} was not rolled back after uv.lock third-party drift"
+            )
+
+
+def test_symlinked_files_and_parent_dirs_rejected_across_all_modes(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_plugin = outside / "plugin.json"
+    outside_plugin.write_text('{"name": "stewardkit", "version": "0.6.0"}\n', encoding="utf-8")
+
+    # 1. Path traversal / absolute path rejected by containment helper
+    repo_base = _make_fixture_repo(tmp_path / "escape", version="0.6.0")
+    for bad_rel in ("../outside/plugin.json", "/etc/passwd", "src/../../outside/plugin.json"):
+        with pytest.raises(bump_mod.BumpError):
+            bump_mod._assert_contained_repo_file(repo_base, bad_rel)
+
+    # 2. Symlinked target file rejected by --check and bump_version without modifying any file
+    repo_file_link = _make_fixture_repo(tmp_path / "file_link", version="0.6.0")
+    (repo_file_link / "plugin.json").unlink()
+    (repo_file_link / "plugin.json").symlink_to(outside_plugin)
+    before_pyproject = (repo_file_link / "pyproject.toml").read_bytes()
+    before_outside = outside_plugin.read_bytes()
+
+    with pytest.raises(bump_mod.BumpError, match="symlink"):
+        bump_mod.check_versions(repo_file_link)
+    assert bump_mod.main(["--repo", str(repo_file_link), "--check"]) == 1
+
+    with pytest.raises(bump_mod.BumpError, match="symlink"):
+        bump_mod.bump_version(
+            repo_file_link, bump_part="patch", release_date="2026-12-10", no_lock=True
+        )
+    assert (repo_file_link / "pyproject.toml").read_bytes() == before_pyproject
+    assert outside_plugin.read_bytes() == before_outside
+
+    # 3. Symlinked CHANGELOG.md rejected by --extract-notes and bump_version
+    repo_changelog_link = _make_fixture_repo(tmp_path / "changelog_link", version="0.6.0")
+    outside_changelog = outside / "CHANGELOG.md"
+    outside_changelog.write_bytes((repo_changelog_link / "CHANGELOG.md").read_bytes())
+    (repo_changelog_link / "CHANGELOG.md").unlink()
+    (repo_changelog_link / "CHANGELOG.md").symlink_to(outside_changelog)
+
+    with pytest.raises(bump_mod.BumpError, match="symlink"):
+        bump_mod.extract_release_notes(repo_changelog_link, "0.6.0")
+    assert bump_mod.main(["--repo", str(repo_changelog_link), "--extract-notes", "0.6.0"]) == 1
+    with pytest.raises(bump_mod.BumpError, match="symlink"):
+        bump_mod.bump_version(
+            repo_changelog_link, bump_part="patch", release_date="2026-12-10", no_lock=True
+        )
+
+    # 4. Symlinked parent directory (.claude-plugin -> outside dir) rejected before any write
+    repo_dir_link = _make_fixture_repo(tmp_path / "dir_link", version="0.6.0")
+    outside_claude = outside / "claude_plugin_dir"
+    outside_claude.mkdir()
+    for fname in ("plugin.json", "marketplace.json"):
+        (outside_claude / fname).write_bytes(
+            (repo_dir_link / ".claude-plugin" / fname).read_bytes()
+        )
+        (repo_dir_link / ".claude-plugin" / fname).unlink()
+    (repo_dir_link / ".claude-plugin").rmdir()
+    (repo_dir_link / ".claude-plugin").symlink_to(outside_claude, target_is_directory=True)
+    before_dir_pyproject = (repo_dir_link / "pyproject.toml").read_bytes()
+    before_out_claude_plugin = (outside_claude / "plugin.json").read_bytes()
+
+    with pytest.raises(bump_mod.BumpError, match="symlink"):
+        bump_mod.check_versions(repo_dir_link)
+    with pytest.raises(bump_mod.BumpError, match="symlink"):
+        bump_mod.bump_version(
+            repo_dir_link, bump_part="patch", release_date="2026-12-10", no_lock=True
+        )
+    assert (repo_dir_link / "pyproject.toml").read_bytes() == before_dir_pyproject
+    assert (outside_claude / "plugin.json").read_bytes() == before_out_claude_plugin
+
+    # 5. Dangling symlink on uv.lock rejected when locking is enabled
+    repo_dangling_lock = _make_fixture_repo(tmp_path / "dangling_lock", version="0.6.0")
+    (repo_dangling_lock / "uv.lock").unlink()
+    (repo_dangling_lock / "uv.lock").symlink_to(outside / "nonexistent.lock")
+    before_dangling_pyproject = (repo_dangling_lock / "pyproject.toml").read_bytes()
+
+    with pytest.raises(bump_mod.BumpError, match="symlink"):
+        bump_mod.bump_version(
+            repo_dangling_lock, bump_part="patch", release_date="2026-12-10", no_lock=False
+        )
+    assert (repo_dangling_lock / "pyproject.toml").read_bytes() == before_dangling_pyproject
+
+

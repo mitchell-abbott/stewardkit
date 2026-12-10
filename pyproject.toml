@@ -46,6 +46,7 @@ stewardkit = "stewardkit.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8.0"]
+build = ["hatchling>=1.27"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/stewardkit"]

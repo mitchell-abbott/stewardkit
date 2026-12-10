@@ -35,7 +35,8 @@ jobs:
           LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
         run: |
           set -euo pipefail
-          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" > /tmp/pr-files.json
+          PR_FILES_JSON="${RUNNER_TEMP}/pr-files.json"
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" > "$PR_FILES_JSON"
 
           set +e
           OUTPUT="$(python3 scripts/check_pr_target.py \
@@ -44,17 +45,30 @@ jobs:
             --base-repo="$BASE_REPO" \
             --head-repo="$HEAD_REPO" \
             --labels-json="$LABELS_JSON" \
-            --files-json-file=/tmp/pr-files.json 2>&1)"
+            --files-json-file="$PR_FILES_JSON" 2>&1)"
           STATUS=$?
           set -e
 
           printf '%s\n' "$OUTPUT"
+
+          sanitize_fence() {
+            local text="$1"
+            while [[ "$text" == *'```'* ]]; do
+              text="${text//\`\`\`/\` \` \`}"
+            done
+            printf '%s' "$text"
+          }
+
+          SAFE_BASE="$(sanitize_fence "$BASE_REF")"
+          SAFE_HEAD="$(sanitize_fence "$HEAD_REF")"
+          SAFE_OUTPUT="$(sanitize_fence "$OUTPUT")"
+
           {
             echo "### PR Target Branch Check"
             echo ""
-            echo '```text'
-            printf 'Base: %s\nHead: %s\n\n%s\n' "$BASE_REF" "$HEAD_REF" "$OUTPUT"
-            echo '```'
+            echo '``````text'
+            printf 'Base: %s\nHead: %s\n\n%s\n' "$SAFE_BASE" "$SAFE_HEAD" "$SAFE_OUTPUT"
+            echo '``````'
           } >> "$GITHUB_STEP_SUMMARY"
 
           exit "$STATUS"
