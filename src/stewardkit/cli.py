@@ -233,11 +233,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
             )
         )
     if report.gitattributes_status is not None:
-        ga_detail = (
-            "nits_dir disabled"
-            if report.gitattributes_status == "skipped"
-            else "merge=union"
-        )
+        if report.gitattributes_status == "skipped":
+            ga_detail = "nits_dir disabled"
+        elif report.gitattributes_status == "unchanged":
+            ga_detail = "merge rule present"
+        else:
+            ga_detail = "merge=union"
         rows.append(
             (
                 "PASS",

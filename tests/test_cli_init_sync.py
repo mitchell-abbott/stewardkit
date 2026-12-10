@@ -16,6 +16,7 @@ from stewardkit.config import (
     LOCAL_CONFIG_FILENAME,
     VALID_HARNESSES,
     ConfigError,
+    DocsConfig,
     WorkflowConfig,
     external_state_dir,
     load_config,
@@ -1985,12 +1986,14 @@ def test_cli_init_update_gitattributes_idempotence_crlf_custom_merge_and_fail_cl
     capsys.readouterr()
     assert ga_no_nl.read_bytes() == b"*.png binary\ndocs/nits/*.md merge=union\n"
 
-    # 3. Existing custom merge attribute (merge=ours or -merge or leading /) is preserved unchanged
+    # 3. Existing custom merge attribute (merge=ours, -merge, !merge, C-quoted, leading /) is preserved unchanged
     for idx, existing_line in enumerate(
         (
             b"docs/nits/*.md merge=ours\n",
             b"/docs/nits/*.md -merge\n",
             b"./docs/nits/*.md text merge=union\n",
+            b'"docs/nits/*.md" merge=ours\n',
+            b"docs/nits/*.md !merge\n",
         )
     ):
         custom_merge_repo = tmp_path / f"custom_merge_{idx}"
@@ -2001,6 +2004,62 @@ def test_cli_init_update_gitattributes_idempotence_crlf_custom_merge_and_fail_cl
         cm_payload = json.loads(capsys.readouterr().out)
         assert cm_payload["gitattributes_status"] == "unchanged"
         assert ga_custom.read_bytes() == existing_line
+
+        # Table output accurately reports "merge rule present" (not "merge=union") when unchanged
+        assert main(["init", str(custom_merge_repo), "--force", "--update-gitattributes"]) == 0
+        cm_table = capsys.readouterr().out
+        assert ".gitattributes" in cm_table
+        assert "unchanged (merge rule present)" in cm_table
+        assert "merge=union" not in cm_table
+        assert ga_custom.read_bytes() == existing_line
+
+    # 3b. Special characters in nits_dir (spaces, leading #, leading !) are C-quoted/anchored and idempotent
+    for idx, (special_nits, expected_line) in enumerate(
+        (
+            ("docs/my nits", b'"docs/my nits/*.md" merge=union\n'),
+            ("#nits", b'"#nits/*.md" merge=union\n'),
+            ("!nits", b"/!nits/*.md merge=union\n"),
+            ("!my nits", b'"/!my nits/*.md" merge=union\n'),
+        )
+    ):
+        sp_repo = tmp_path / f"special_nits_{idx}"
+        assert (
+            main(
+                [
+                    "init",
+                    str(sp_repo),
+                    "--nits-dir",
+                    special_nits,
+                    "--update-gitattributes",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert (sp_repo / ".gitattributes").read_bytes() == expected_line
+
+        assert (
+            main(
+                [
+                    "init",
+                    str(sp_repo),
+                    "--force",
+                    "--nits-dir",
+                    special_nits,
+                    "--update-gitattributes",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        sp_rerun = json.loads(capsys.readouterr().out)
+        assert sp_rerun["gitattributes_status"] == "unchanged"
+        assert (sp_repo / ".gitattributes").read_bytes() == expected_line
+
+    # Control characters (\n, \r, \x00) in relative doc paths fail closed with ConfigError
+    for bad_path in ("docs/nits\ninjected", "docs/nits\rinjected", "docs/nits\x00bad"):
+        with pytest.raises(ConfigError):
+            DocsConfig(nits_dir=bad_path)
 
     # 4. Custom --nits-dir uses that pattern; disabled --nits-dir "" skips cleanly
     repo_custom_nits = tmp_path / "repo_custom_nits"

@@ -121,7 +121,7 @@ Onboard this repository onto `stewardkit` using the `steward-init` skill (on a f
 1. Confirm `stewardkit --version` is installed globally and read `steward-init`.
 2. Inspect the repo (existing rules, `README.md`, tests, `.gitignore`, `git log`) and ask me concisely which profile (`light`, `standard`, or `strict`), delivery mode, and doc layout (solo/small single-file docs vs. multi-developer team `--team --update-gitattributes`) to use if not already clear.
 3. Run `stewardkit init --update-gitignore` (adding `--team --update-gitattributes` for multi-developer teams and `--scaffold-docs` for a new repo) while preserving any existing unmanaged rules outside `<!-- stewardkit:start/end -->` byte-for-byte.
-4. Pre-populate `docs/intent.md` (tagging inferred items `(Inferred — confirm)`), `docs/how-it-works.md`, and `docs/tests.md` (if parity is enabled) from real code and history—no blank stubs.
+4. Pre-populate the configured `docs.intent` (tagging inferred items `(Inferred — confirm)`), `docs.how_it_works`, and `docs.tests` (if parity is enabled) paths (single file or directory under `--team`) from real code and history—no blank stubs.
 5. Verify with `stewardkit config`, `stewardkit sync --check`, `stewardkit doctor`, and (if parity enabled) `stewardkit check-tests`, then surface any `(Inferred — confirm)` intent items for my review.
 ```
 

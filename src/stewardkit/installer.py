@@ -1135,18 +1135,106 @@ def _update_gitignore_file(root: Path, *, dry_run: bool) -> str:
     return "created"
 
 
+def _format_gitattributes_pattern(pattern: str) -> str:
+    """Format a `.gitattributes` path pattern per `gitattributes(5)` rules."""
+    if any(ch in pattern for ch in ("\r", "\n", "\x00")):
+        raise ConfigError(
+            f".gitattributes pattern must not contain newline or NUL characters (got {pattern!r})"
+        )
+    if pattern.startswith("!"):
+        # gitattributes(5) forbids unanchored leading `!` even inside double quotes.
+        pattern = f"/{pattern}"
+    needs_quote = (
+        pattern.startswith("#")
+        or '"' in pattern
+        or "\\" in pattern
+        or any(ch.isspace() for ch in pattern)
+    )
+    if not needs_quote:
+        return pattern
+    escaped = pattern.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t")
+    return f'"{escaped}"'
+
+
+def _normalize_gitattributes_pattern(pattern: str) -> str:
+    if pattern.startswith("./"):
+        return pattern[2:]
+    if pattern.startswith("/"):
+        return pattern[1:]
+    return pattern
+
+
+def _parse_gitattributes_line(raw_line: str) -> tuple[str, list[str]] | None:
+    """Parse one non-comment `.gitattributes` line into `(pattern, attributes)`."""
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    if stripped.startswith('"'):
+        i = 1
+        n = len(stripped)
+        buf = bytearray()
+        closed = False
+        esc_map = {
+            "\\": ord("\\"),
+            '"': ord('"'),
+            "t": ord("\t"),
+            "n": ord("\n"),
+            "r": ord("\r"),
+        }
+        while i < n:
+            ch = stripped[i]
+            if ch == '"':
+                closed = True
+                i += 1
+                break
+            if ch == "\\" and i + 1 < n:
+                nxt = stripped[i + 1]
+                if nxt in "01234567":
+                    end = i + 2
+                    while end < n and end < i + 4 and stripped[end] in "01234567":
+                        end += 1
+                    val = int(stripped[i + 1 : end], 8)
+                    if val > 255:
+                        return None
+                    buf.append(val)
+                    i = end
+                    continue
+                if nxt in esc_map:
+                    buf.append(esc_map[nxt])
+                else:
+                    buf.extend(nxt.encode("utf-8"))
+                i += 2
+                continue
+            buf.extend(ch.encode("utf-8"))
+            i += 1
+        if not closed or i >= n or not stripped[i].isspace():
+            return None
+        try:
+            decoded = buf.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        attrs = stripped[i:].split()
+        if not attrs:
+            return None
+        return decoded, attrs
+
+    tokens = stripped.split()
+    if len(tokens) < 2:
+        return None
+    return tokens[0], tokens[1:]
+
+
 def _gitattributes_has_entry(text: str, pattern: str) -> bool:
+    target = _normalize_gitattributes_pattern(pattern)
     for raw_line in text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
+        parsed = _parse_gitattributes_line(raw_line)
+        if parsed is None:
             continue
-        tokens = stripped.split()
-        if len(tokens) < 2:
-            continue
-        if tokens[0] in {pattern, f"/{pattern}", f"./{pattern}"}:
+        line_pattern, attrs = parsed
+        if _normalize_gitattributes_pattern(line_pattern) == target:
             if any(
-                tok in {"merge", "-merge"} or tok.startswith("merge=")
-                for tok in tokens[1:]
+                tok in {"merge", "-merge", "!merge"} or tok.startswith("merge=")
+                for tok in attrs
             ):
                 return True
     return False
@@ -1157,7 +1245,7 @@ def _update_gitattributes_file(root: Path, nits_dir: str, *, dry_run: bool) -> s
     if not nits_dir:
         return "skipped"
     pattern = f"{nits_dir}/*.md"
-    entry = f"{pattern} merge=union"
+    entry = f"{_format_gitattributes_pattern(pattern)} merge=union"
     ga_path = (
         assert_contained_path(root / ".gitattributes", root, allow_symlinks=False)
         if root.exists()
