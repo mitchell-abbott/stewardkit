@@ -679,6 +679,10 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def _validate_rel_path(value: Any, field_name: str, *, allow_dot: bool = False) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{field_name} must be a non-empty relative path string")
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ConfigError(
+            f"{field_name} must not contain newline or NUL control characters (got {value!r})"
+        )
     raw_stripped = value.strip()
     if _is_anchored_path(raw_stripped):
         raise ConfigError(f"{field_name} must be a relative path inside the repo (got {value!r})")

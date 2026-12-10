@@ -70,6 +70,7 @@ from stewardkit.harnesses import (
 )
 from stewardkit.markers import upsert_managed_block
 from stewardkit.templates import (
+    render_findings_dir_readme,
     render_findings_scaffold,
     render_rules_block,
     render_tests_scaffold,
@@ -429,9 +430,23 @@ def test_rendered_rules_block_stays_compact_and_points_generically_to_config() -
 
     assert render_tests_scaffold(custom_cfg) == render_tests_scaffold(base_cfg)
     assert render_findings_scaffold(custom_cfg) == render_findings_scaffold(base_cfg)
+    assert render_findings_dir_readme(custom_cfg) == render_findings_dir_readme(base_cfg)
     assert scaffold_nits_readme(custom_cfg) == scaffold_nits_readme(base_cfg)
     assert "[stewardkit.tests].roots" in render_tests_scaffold(custom_cfg)
     assert "[stewardkit.git].default_branch" in render_findings_scaffold(custom_cfg)
+    findings_dir_doc = render_findings_dir_readme(custom_cfg)
+    for pointer in (
+        "[stewardkit.docs].findings",
+        "[stewardkit.bar].exempt_review_files",
+        "[stewardkit.docs].timezone",
+        "[stewardkit.docs].clock_format",
+        "[stewardkit.git].default_branch",
+        "<branch-slug>.md",
+        "## Per-Branch Template",
+    ):
+        assert pointer in findings_dir_doc
+    for baked in ("trunk", "America/Chicago", "24h", "docs/findings.md", "`main`"):
+        assert baked not in findings_dir_doc
     assert "[stewardkit.docs].nits_dir" in scaffold_nits_readme(custom_cfg)
 
 

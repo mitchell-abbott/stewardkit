@@ -366,6 +366,20 @@ Out-of-bar notes (wording polish, style, speculative coverage edges, optional re
 - **Directory-or-file docs:** `docs.intent`, `docs.how_it_works`, `docs.tests`, and `docs.findings` accept either a single `.md` file or a relative directory (e.g., `docs/tests`). For directory-configured `docs.tests`, `check-tests` recursively scans contained `.md` files (skipping `README.md` and symlinks) and detects cross-file duplicates with file paths and line numbers. Under `--scaffold-docs`, directory-configured doc paths scaffold `<dir>/README.md`.
 - **PR-only `docs.findings = ""` opt-out:** Teams tracking review state exclusively in GitHub/GitLab PRs can set `docs.findings = ""` to omit findings from default `bar.exempt_review_files` and skip scaffolding it.
 
+### Multi-Developer Teams (Avoiding Doc Merge Conflicts)
+
+Concurrent feature branches can create merge conflicts on shared single-file workflow logs—especially `docs/findings.md` (every active branch edits the top table), `docs/tests.md` (multiple branches append tests under overlapping sections), and `docs/nits/*.md` (concurrent sweeps append rows at the end of the same category table).
+
+Initialize team repositories with `--team --update-gitattributes`:
+
+```bash
+stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs
+```
+
+- **`--team` preset:** Sets directory-mode docs (`docs.intent = "docs/decisions"`, `docs.how_it_works = "docs/architecture"`, `docs.tests = "docs/tests"`), disables the shared findings log (`docs.findings = ""` so PRs hold review state), and defaults `git.delivery_mode = "pull-request"` (any individual `--docs-*` or `--delivery-mode` flag still overrides `--team`).
+- **`.gitattributes` union merge (`--update-gitattributes`):** Idempotently appends `<nits_dir>/*.md merge=union` to `.gitattributes` so concurrent nit table appends merge automatically (preserving existing custom `merge=` drivers, `CRLF`, and POSIX modes, and skipping cleanly when `nits_dir = ""`).
+- **Per-branch findings directory (`--docs-findings docs/findings`):** Teams that want committed sweep logs without conflicts can pass `--team --docs-findings docs/findings` (scaffolding `docs/findings/README.md` via `render_findings_dir_readme`), write one `<branch-slug>.md` per active branch, and delete or archive that file once merged.
+
 ---
 
 ## 6. Complete CLI Reference
@@ -402,6 +416,7 @@ Initialize `.stewardkit.toml`, managed harness shims, optional `.gitignore` entr
 | --- | --- | --- |
 | `repo` | `.` | Exact target repository directory (no upward walk). |
 | `--profile light\|standard\|strict` | `standard` | Workflow preset. |
+| `--team` | `false` | Team-friendly conflict-free doc preset (`docs/decisions`, `docs/architecture`, `docs/tests`, `docs.findings = ""`, `git.delivery_mode = "pull-request"`; explicit `--docs-*` / `--delivery-mode` flags still override). |
 | `--orchestration-mode auto\|subagents\|single-agent` | from profile | Override `orchestration_mode`. |
 | `--require-specialist-skills` / `--no-require-specialist-skills` | from profile | Explicitly enable or disable `require_specialist_skills`. |
 | `--delivery-mode pull-request\|direct-merge` | from profile | Override `git.delivery_mode`. |
@@ -418,10 +433,15 @@ Initialize `.stewardkit.toml`, managed harness shims, optional `.gitignore` entr
 | `--disk-check-path <path>` | `""` | Optional repo-relative path for disk checks. |
 | `--timezone <tz>` | `local` | `"local"` or valid IANA timezone. |
 | `--clock-format 12h\|24h` | `12h` | Timestamp clock format. |
+| `--docs-intent <path>` | `docs/intent.md` (`docs/decisions` with `--team`) | Relative path to intent doc file or directory. |
+| `--docs-how-it-works <path>` | `docs/how-it-works.md` (`docs/architecture` with `--team`) | Relative path to architecture/decisions doc file or directory. |
+| `--docs-tests <path>` | `docs/tests.md` (`docs/tests` with `--team`) | Relative path to tests parity doc file or directory. |
+| `--docs-findings <path>` | `docs/findings.md` (`""` with `--team`) | Relative path to findings log file or per-branch directory (`""` disables). |
 | `--nits-dir <dir>` | `docs/nits` | Categorized nits directory (`""` disables). |
 | `--test-roots <dir ...>` | `tests` | Repo-relative test roots (comma- or space-separated; `"."` allowed). |
-| `--scaffold-docs` | `false` | Create missing starter docs without overwriting existing ones (`light`: intent + how-it-works; `standard`/`strict`: adds findings + nits README when enabled; adds tests doc only when parity is enabled). |
+| `--scaffold-docs` | `false` | Create missing starter docs without overwriting existing ones (`light`: intent + how-it-works; `standard`/`strict`: adds findings—using per-branch `README.md` when directory-configured—plus nits README when enabled; adds tests doc only when parity is enabled). |
 | `--update-gitignore` | `false` | Idempotently append `.stewardkit.local.toml` to `.gitignore` (preserves `CRLF` and POSIX mode; blocks symlinks). |
+| `--update-gitattributes` | `false` | Idempotently append `<nits_dir>/*.md merge=union` to `.gitattributes` (preserves existing custom `merge=` drivers, `CRLF`, and POSIX mode; blocks symlinks/non-files/non-UTF-8; skipped when `nits_dir = ""`). |
 | `--full` | `false` | Materialize all 8 profile-governed keys explicitly instead of minimal TOML. |
 | `--force` | `false` | Overwrite an existing `.stewardkit.toml`. |
 | `--dry-run` | `false` | Preview actions without writing. |

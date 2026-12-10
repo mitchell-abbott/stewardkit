@@ -184,6 +184,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
             force=args.force,
             full=args.full,
             update_gitignore=args.update_gitignore,
+            update_gitattributes=args.update_gitattributes,
+            team=args.team,
+            docs_intent=args.docs_intent,
+            docs_how_it_works=args.docs_how_it_works,
+            docs_tests=args.docs_tests,
+            docs_findings=args.docs_findings,
         )
     except (ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
         return _emit_error("init", exc, as_json=args.json)
@@ -198,6 +204,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 "dry_run": bool(args.dry_run),
                 "scaffolded": list(report.scaffolded),
                 "gitignore_status": report.gitignore_status,
+                "gitattributes_status": report.gitattributes_status,
                 "actions": [
                     {
                         "path": res.rel_path,
@@ -223,6 +230,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 "PASS",
                 ".gitignore",
                 f"{prefix}{report.gitignore_status} ({LOCAL_CONFIG_FILENAME})",
+            )
+        )
+    if report.gitattributes_status is not None:
+        if report.gitattributes_status == "skipped":
+            ga_detail = "nits_dir disabled"
+        elif report.gitattributes_status == "unchanged":
+            ga_detail = "merge rule present"
+        else:
+            ga_detail = "merge=union"
+        rows.append(
+            (
+                "PASS",
+                ".gitattributes",
+                f"{prefix}{report.gitattributes_status} ({ga_detail})",
             )
         )
     for res in report.results:
@@ -985,6 +1006,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Workflow profile preset (light, standard, strict; default: standard).",
     )
     p_init.add_argument(
+        "--team",
+        action="store_true",
+        help=(
+            "Use conflict-free multi-developer doc defaults (directory docs under "
+            'docs/decisions, docs/architecture, docs/tests; PR-based findings = ""; '
+            "pull-request delivery)."
+        ),
+    )
+    p_init.add_argument(
         "--orchestration-mode",
         choices=VALID_ORCHESTRATION_MODES,
         default=None,
@@ -1058,6 +1088,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Relative directory for categorized out-of-bar nits (empty string disables; default: docs/nits).",
     )
     p_init.add_argument(
+        "--docs-intent",
+        default=None,
+        help="Relative path to intent doc file or directory (default: docs/intent.md, or docs/decisions with --team).",
+    )
+    p_init.add_argument(
+        "--docs-how-it-works",
+        default=None,
+        help="Relative path to architecture/decisions doc file or directory (default: docs/how-it-works.md, or docs/architecture with --team).",
+    )
+    p_init.add_argument(
+        "--docs-tests",
+        default=None,
+        help="Relative path to tests parity doc file or directory (default: docs/tests.md, or docs/tests with --team).",
+    )
+    p_init.add_argument(
+        "--docs-findings",
+        default=None,
+        help='Relative path to findings log file or per-branch directory, or "" to disable (default: docs/findings.md, or "" with --team).',
+    )
+    p_init.add_argument(
         "--test-roots",
         nargs="+",
         help="Relative directories containing tests (default: tests).",
@@ -1085,6 +1135,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--update-gitignore",
         action="store_true",
         help="Idempotently append .stewardkit.local.toml to .gitignore.",
+    )
+    p_init.add_argument(
+        "--update-gitattributes",
+        action="store_true",
+        help="Idempotently add '<nits_dir>/*.md merge=union' to .gitattributes (skipped when nits_dir is disabled).",
     )
     p_init.add_argument("--dry-run", action="store_true", help="Preview without writing.")
     p_init.add_argument(

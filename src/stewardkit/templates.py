@@ -154,6 +154,40 @@ def render_findings_scaffold(cfg: WorkflowConfig | None = None) -> str:
     )
 
 
+def render_findings_dir_readme(cfg: WorkflowConfig | None = None) -> str:
+    """Starter README scaffold for a per-branch findings directory (`[stewardkit.docs].findings`)."""
+    _ = cfg
+    return (
+        "# Per-Branch Findings & Sweep Logs\n\n"
+        "To avoid merge conflicts across concurrent feature branches, keep one Markdown file per active branch "
+        "in this directory (`[stewardkit.docs].findings` in `.stewardkit.toml`) named `<branch-slug>.md` "
+        "(for example, `feat-billing-retries.md`).\n\n"
+        "- Exempt from reviewer findings per `[stewardkit.bar].exempt_review_files` in `.stewardkit.toml`.\n"
+        "- Record each review round, kept findings, `Dropped` findings with reasons (never delete dropped items), "
+        "and follow-ups in the active branch file.\n"
+        "- Format timestamps per `[stewardkit.docs].timezone` and `[stewardkit.docs].clock_format`.\n"
+        "- Delete or archive the branch file once the branch merges onto `[stewardkit.git].default_branch`.\n\n"
+        "## Per-Branch Template\n\n"
+        "Copy into `<branch-slug>.md` when starting a sweep:\n\n"
+        "```markdown\n"
+        "# Sweep Log: `<branch-name>`\n\n"
+        "| Branch | Status | Notes |\n"
+        "| --- | --- | --- |\n"
+        "| `<branch-name>` | In progress | Target: `[stewardkit.git].default_branch` |\n\n"
+        "## Kept Findings\n\n"
+        "| ID | Status | Summary |\n"
+        "| --- | --- | --- |\n"
+        "| — | — | None yet |\n\n"
+        "## Dropped Findings\n\n"
+        "| ID | Status | Reason |\n"
+        "| --- | --- | --- |\n"
+        "| — | — | None yet |\n\n"
+        "## Follow-Ups\n\n"
+        "- None yet.\n"
+        "```\n"
+    )
+
+
 def scaffold_nits_readme(cfg: WorkflowConfig | None = None) -> str:
     """Starter README scaffold for `[stewardkit.docs].nits_dir`/README.md."""
     _ = cfg
