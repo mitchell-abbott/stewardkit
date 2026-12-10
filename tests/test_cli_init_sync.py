@@ -1736,13 +1736,13 @@ def test_cli_init_harnesses_all_and_sync_backfill_harnesses_workflow(
     outside = tmp_path / "outside"
     outside.mkdir()
     ext_cfg = outside / "shared.toml"
-    ext_cfg.write_text(legacy_toml, encoding="utf-8")
+    ext_cfg.write_bytes(legacy_toml.encode("utf-8"))
     sym_repo = tmp_path / "sym_repo"
     sym_repo.mkdir()
     (sym_repo / CONFIG_FILENAME).symlink_to(ext_cfg)
     assert main(["sync", str(sym_repo), "--backfill-harnesses"]) == 1
     assert "symlink" in capsys.readouterr().err
-    assert ext_cfg.read_text(encoding="utf-8") == legacy_toml.replace("\r\n", "\n")
+    assert ext_cfg.read_bytes() == legacy_toml.encode("utf-8")
 
     # 5. Pre-validation of new targets (symlink or directory GEMINI.md) fails BEFORE mutating .stewardkit.toml
     sym_target_repo = tmp_path / "sym_target_repo"
