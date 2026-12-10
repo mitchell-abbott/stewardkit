@@ -6,24 +6,27 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/team-doc-conflict-mitigations` | Dec 9, 2026, 6:43 PM CT | Clean (0 kept findings across Round 2 frozen re-review) — opening PR | Owner merge after CI passes |
+| `feat/baseline-sweeps` | Dec 9, 2026, 7:00 PM CT | Clean (0 kept findings across Round 3 frozen re-review) — opening PR | Owner merge after CI passes |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`308550b`, Dec 9, 2026, 6:52 PM CT):** Fresh read-only frozen review surfaced 3 Bar findings (`F1`–`F3`) + 3 nits (`N1` promoted in independent triage to Bar #1/#2 for misleading CLI status, `N2`–`N3` logged as non-Bar nits).
-- **Round 2 Fresh Re-Review (`a3a6a0b`, Dec 9, 2026, 6:58 PM CT):** Verified all 4 kept findings (`F1`, `F2`, `F3`, `N1`) fixed and regression-pinned with **0 Bar findings** (2 optional non-Bar nits logged). Final verified gates: `pytest` (243 passed), `stewardkit sync --check` (5/5 PASS), `stewardkit check-tests` (187/187 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), `skills/*/SKILL.md` (`30,855 B <= 31,000 B`).
+- **Round 1 Frozen Review (`352498c`, Dec 9, 2026, 7:07 PM CT):** Fresh read-only frozen review surfaced 4 Bar findings (`F1`–`F4`, all kept in independent triage) + 3 non-Bar wording nits (`N1`–`N3`).
+- **Round 2 Fresh Re-Review (`8cb7866`, Dec 9, 2026, 7:15 PM CT):** Verified all 4 Round 1 fixes (`F1`–`F4`) and flagged 1 Bar finding (`R2-F1`, 4-layer precedence accuracy in the newly added personal `hygiene.min_free_disk_gb` guidance) + 1 non-Bar wording nit.
+- **Round 3 Fresh Re-Review (`43bcc38`, Dec 9, 2026, 7:17 PM CT):** Verified `R2-F1` resolved cleanly with **0 Bar findings**. Final verified gates: `pytest` (243 passed), `stewardkit sync --check` (5/5 PASS; `CLAUDE.md` `3,495 B < 3,500 B`), `stewardkit check-tests` (187/187 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit doctor` (PASS), `skills/*/SKILL.md` (`31,983 B <= 32,000 B`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `F1` | Keep | Bug | Verified (`a3a6a0b`) | Rejected `\r`/`\n`/`\x00` in `_validate_rel_path`, added `gitattributes(5)` C-quoting & leading-`!` `/` anchoring (`_format_gitattributes_pattern`), and added C-quote-aware parsing (`_parse_gitattributes_line`) in `_gitattributes_has_entry`. |
-| `F2` | Keep | Bug | Verified (`a3a6a0b`) | Recognized Git's `!merge` ("Unspecified") directive in `_gitattributes_has_entry` so explicit `!merge` rules are preserved untouched. |
-| `F3` | Keep | Wrong docs | Verified (`a3a6a0b`) | Updated Step 4 of the `README.md` onboarding prompt to reference configured `docs.intent`, `docs.how_it_works`, and `docs.tests` paths instead of hardcoding single-file names. |
-| `N1` | Keep | Bug / Misleading status | Verified (`a3a6a0b`) | Changed `stewardkit init --update-gitattributes` tabular output to `unchanged (merge rule present)` instead of `(merge=union)` when an existing merge rule is preserved. |
+| `F1` | Keep | Wrong docs | Verified (`8cb7866`) | Updated `docs/how-it-works.md:40` combined skill budget note from `<= 31 KB` to `<= 32 KB` to match actual combined size (`31,983 B <= 32,000 B`). |
+| `F2` | Keep | Safety / Wrong docs | Verified (`8cb7866`) | Routed immediate Baseline Sweep code/test fixes in `README.md` and `skills/steward-sweep/SKILL.md` through Steps 4–6 (fresh diff-scoped re-review until clean + CI merge guard), with 0-code/test defer-only runs exiting via Step 5's zero-change rule. |
+| `F3` | Keep | Wrong docs | Verified (`8cb7866`) | Replaced hardcoded `docs/nits/<category>.md` with `<nits_dir>/<category>.md` (when enabled / non-`light`) and qualified `Open Follow-Up` on `docs.findings` enabled / non-`light` vs. GitHub Issues. |
+| `F4` | Keep | Wrong docs | Verified (`8cb7866`) | Qualified `src/stewardkit/templates.py:65` (`; whole-repo = opt-in baseline.`), resynced all 5 managed shims (`CLAUDE.md` `3,495 B < 3,500 B`), and pinned in `tests/test_harnesses.py`. |
+| `R2-F1` | Keep | Wrong docs | Verified (`43bcc38`) | Aligned personal `hygiene.min_free_disk_gb` guidance across `README.md`, `docs/configuration.md`, `skills/steward-init/SKILL.md`, and `CHANGELOG.md` with 4-layer config precedence (`.stewardkit.local.toml` overrides explicit shared `5.0`; omitting from `.stewardkit.toml` inherits `~/.config/stewardkit/config.toml` while CI falls back to `5.0`). |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/team-doc-conflict-mitigations` | Dec 9, 2026, 6:43 PM CT | Dec 9, 2026, 7:02 PM CT | `5cb0e3b` | Added `stewardkit init --team`, `--update-gitattributes` (`gitattributes(5)` C-quoting, `/` anchoring, `!merge` detection), `--docs-*` CLI flags, per-branch `docs.findings` directory scaffolding (`render_findings_dir_readme`), updated skills, and team recipe docs (PR #109); cleared 2 review rounds (0 findings on Round 2). |
 | `feat/expanded-harness-support` | Dec 9, 2026, 5:26 PM CT | Dec 9, 2026, 6:40 PM CT | `91e4bd7` | Added 8 first-class harnesses (`cursor`, `windsurf`, `gemini`, `cline`, `roo`, `amp`, `kiro`, `factory`), `~/.gemini` auto-detection disambiguation, `GEMINI.md` deduplication, generic dual-root `global_alt_dir` support, `harnesses = "all"` default, and `stewardkit sync --backfill-harnesses` (PR #101); cleared 5 review rounds (0 findings on Round 5). |
 | `docs/usage-and-runtime-tradeoffs` | Dec 9, 2026, 5:14 PM CT | Dec 9, 2026, 5:23 PM CT | `f9c3f9c` | Documented workflow token usage & runtime trade-offs and tuning dials (`profile = "light"`, `orchestration_mode = "single-agent"`) in `README.md` and `docs/configuration.md` (PR #100); cleared Round 1 frozen review with 0 findings. |
 | `feat/hermes-harness-support` | Dec 9, 2026, 11:29 AM CT | Dec 9, 2026, 5:10 PM CT | `547954b` | Added Hermes Agent (`hermes`) as a first-class harness (`$HERMES_HOME`, `SOUL.md`, `AGENTS.md`, 2-level category specialist skill discovery) and adopted count-agnostic harness phrasing across docs, CLI, and tests (PR #97); cleared 2 review rounds (0 findings on Round 2). |
