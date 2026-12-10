@@ -6,28 +6,23 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/security-hardening-workflows` | Dec 9, 2026, 9:43 PM CT | Clean (Round 1 `S1`–`S6` + Round 2 `R2-1` resolved & verified across Round 3 frozen re-review; 0 kept findings) — opening PR targeting `main` (`allow-main`) | Owner merge, then delete old repo-level secret duplicates once env secrets are verified |
+| `chore/security-reaudit-fixes` | Dec 9, 2026, 10:32 PM CT | Clean (2 Round 1 findings resolved & verified across Round 2 frozen re-review; 0 kept findings) — opening PR targeting `main` (`allow-main`) | Owner merge (closes all Medium & Low re-audit findings: `0 Critical / 0 High / 0 Medium / 0 Low`) |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`bfa02ac`, Dec 9, 2026, 10:00 PM CT):** Two fresh read-only reviewers + independent `agency-reality-checker` triage kept **6 Bar findings** (`S1`–`S6`, 0 dropped). All 6 resolved by class in `ed78d01` with failing-first regression assertions.
-- **Round 2 Frozen Re-Review (`ed78d01`, Dec 9, 2026, 10:13 PM CT):** Fresh read-only reviewer verified `S1`–`S6` resolved by class and flagged 1 Bar #4 doc mismatch (`R2-1` in `CHANGELOG.md`), resolved in `469492e`.
-- **Round 3 Frozen Re-Review (`469492e`, Dec 9, 2026, 10:14 PM CT):** Fresh read-only reviewer verified `R2-1` resolved and cleared with **0 Bar findings, 0 nits**. Final verified gates: `uv sync --frozen --dev --group build --offline` + `uv run --no-sync pytest` (270 passed), `stewardkit check-tests` (214/214 PASS, `doc_readers=0`, `parse_errors=0`), `stewardkit sync --check` (5/5 unchanged), `scripts/bump_version.py --check` (exit `0`), offline locked `uv build --no-build-isolation --python .venv` (sdist + wheel built cleanly).
+- **Round 1 Frozen Review (`1e38172`, Dec 9, 2026, 10:39 PM CT):** Fresh read-only reviewer kept 2 trust-boundary findings in `.github/workflows/release.yml` (parent `Formula/` symlink containment in `update-homebrew`, and binding `commit-bump`'s `VERSION`/`RELEASE_DATE` to trusted `inputs.version`/`inputs.bump` and UTC ±1 day); both resolved in `848cab3` alongside single-read bundle caching and tagged-commit retry checkout.
+- **Round 2 Frozen Re-Review (`848cab3`, Dec 9, 2026, 10:43 PM CT):** Fresh read-only reviewer verified both Round 1 fixes and cleared with **0 Bar findings**. Final verified gates: Ruby Psych YAML parse + `bash -n` + `ast.parse` + 5 behavioral tampering/input-binding tests PASS, `stewardkit sync --check` (5/5 unchanged), `stewardkit check-tests` (214/214 PASS, `doc_readers=0`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `S1` | Kept | Bug / Safety bypass | Resolved (`ed78d01`) | Added `--no-sync` to all post-sync `uv run` calls across `ci.yml`, `sync-nits.yml`, and `release.yml` (plus stdlib `python3` for `BUMP_JSON`) so `uv run` never triggers unfrozen re-syncs. |
-| `S2` | Kept | Safety bypass | Resolved (`ed78d01`) | Added per-segment Windows drive/root/colon rejection in `_assert_contained_repo_file` and moved `--repo` `resolve(strict=True)` inside `BumpError` guard in `scripts/bump_version.py`; pinned in `tests/test_bump_version.py`. |
-| `S3` | Kept | Safety bypass | Resolved (`ed78d01`) | Switched `release.yml` `commit-bump` to check out immutable `github.sha` directly (removing untrusted `base_sha` output from secret-free `prepare-and-build`). |
-| `S4` | Kept | Safety bypass / Bug | Resolved (`ed78d01`) | Added strict SemVer validation, `pyproject.toml [project].version == VERSION`, and monotonic SemVer increase check in `commit-bump`, plus version-bound dist filename and 64-hex SHA-256 assertions in `publish-pypi` and `promote-main-and-tag`. |
-| `S5` | Kept | Bug / Safety bypass | Resolved (`ed78d01`) | Exported `commit_sha` from `update-homebrew` `update_formula`, waited for PR `.head.sha` convergence, and pinned REST check polling + both `gh pr merge --match-head-commit` calls to `commit_sha`. |
-| `S6` | Kept | Bug | Resolved (`ed78d01`) | Placed `sync-release.yml` `ensure-preview-pr` in `environment: release` using `RELEASE_TOKEN || GITHUB_TOKEN` (no checkout) so hardened `can_approve_pull_request_reviews = false` remains intact. |
-| `R2-1` | Kept | Wrong docs | Resolved (`469492e`) | Updated `CHANGELOG.md` `## [Unreleased]` to accurately reflect `ensure-preview-pr` running in `environment: release` with `RELEASE_TOKEN || GITHUB_TOKEN` and masked `GIT_CONFIG_COUNT=1` env-var `extraheader` pushes. |
+| `R1-1` | Kept | Safety bypass | Resolved (`848cab3`) | Checked both parent `Formula/` and leaf `stewardkit.rb` symlinks plus canonical `is_relative_to(tap_root)` containment in `update-homebrew`. |
+| `R1-2` | Kept | Safety bypass | Resolved (`848cab3`) | Bound `commit-bump` `VERSION` strictly to trusted `inputs.version` / `inputs.bump` computed from `HEAD:pyproject.toml` and bounded `RELEASE_DATE` within ±1 day of UTC today. |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `chore/security-hardening-workflows` | Dec 9, 2026, 9:43 PM CT | Dec 9, 2026, 10:19 PM CT | `eddac96` | Implemented 7-job zero-trust `release.yml`, environment-scoped `release`/`homebrew-tap` secrets (0 repo secrets remaining), `release/next`-locked `pypi` environment, `Enforce PRs on release/next` & hardened `Protect main` (with native `code_scanning`), locked `hatchling` build backend, `uv.lock` drift & symlink containment guards, and Dependabot `uv` targeting `release/next` (PR #122); cleared 3 review rounds (`S1`–`S6`, `R2-1` resolved, 0 findings on Round 3). |
 | `fix/homebrew-tap-pat-rest-checks` | Dec 9, 2026, 9:13 PM CT | Dec 9, 2026, 9:32 PM CT | `f8f56cd` | Switched `update-homebrew` check waiting and merge verification to pure GitHub REST APIs (`Actions: Read-only`, `Commit statuses: Read-only`) for fine-grained PAT compatibility and switched `pr-target-branch.yml` to `on: pull_request` with explicit `base.sha` checkout (PR #119); cleared 2 review rounds (0 findings on both). |
 | `feat/rolling-release-workflow` | Dec 9, 2026, 8:14 PM CT | Dec 9, 2026, 8:51 PM CT | `5587dc7` | Implemented Rolling Release Branch workflow (`release/next`), `pr-target-branch.yml` + `scripts/check_pr_target.py`, `sync-release.yml`, 4-job `workflow_dispatch` `release.yml` + `scripts/bump_version.py`, 25 unit tests, docs, `Protect release/next` deletion ruleset, and `check-target-branch` on `Protect main` (PR #115); cleared 2 review rounds (`C1`–`C11` resolved, 0 findings on Round 2). |
 | `release/v0.6.0` | Dec 9, 2026, 7:30 PM CT | Dec 9, 2026, 7:39 PM CT | `fdc4b9c` | Prepared and released `v0.6.0` (PR #114) to PyPI, GitHub Releases, and Homebrew tap (PR #6); cleared Round 1 frozen review with 0 findings. |
