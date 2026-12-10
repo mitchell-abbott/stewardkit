@@ -71,6 +71,10 @@ def test_is_non_releasable_path_classification() -> None:
         "GEMINI.md",
         ".github/copilot-instructions.md",
         ".github/instructions/stewardkit.instructions.md",
+        ".github/./copilot-instructions.md",
+        ".github/./instructions/stewardkit.instructions.md",
+        ".github/copilot-instructions.md/",
+        ".",
         "brand_new_top_level.txt",
         "docs/findings_extra.md",
         "subdir/CONTRIBUTING.md",
@@ -102,15 +106,20 @@ def test_main_allows_same_repo_release_next_and_blocks_fork_spoofing() -> None:
     assert fork_res.ok is False
     assert fork_res.releasable_files == ["src/stewardkit/cli.py"]
 
-    # Deleted fork (empty head_repo) with head_ref == release/next is blocked
-    deleted_fork_res = target_mod.evaluate_pr_target(
-        base_ref="main",
-        head_ref="release/next",
-        base_repo="mitchell-abbott/stewardkit",
-        head_repo="",
-        files=["src/stewardkit/cli.py"],
-    )
-    assert deleted_fork_res.ok is False
+    # Deleted fork (empty or whitespace-only head_repo/base_repo) with head_ref == release/next is blocked
+    for base_r, head_r in (
+        ("mitchell-abbott/stewardkit", ""),
+        ("mitchell-abbott/stewardkit", "   "),
+        ("   ", "   "),
+    ):
+        deleted_fork_res = target_mod.evaluate_pr_target(
+            base_ref="main",
+            head_ref="release/next",
+            base_repo=base_r,
+            head_repo=head_r,
+            files=["src/stewardkit/cli.py"],
+        )
+        assert deleted_fork_res.ok is False
 
 
 def test_main_blocks_releasable_files_including_readme_without_override() -> None:
@@ -204,6 +213,7 @@ def test_release_next_requires_releasable_file_or_override_or_empty() -> None:
     joined_rem = " ".join(non_rel_only.remediation)
     assert "main" in joined_rem
     assert "sync-release.yml" in joined_rem
+    assert "rebases 'release/next' onto 'main'" in joined_rem
     assert "allow-release" in joined_rem
 
     # allow-release override passes case-insensitively

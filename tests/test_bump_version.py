@@ -673,3 +673,106 @@ def test_uv_lock_invocation_and_verification(
     fail_err = json.loads(capsys.readouterr().out)
     assert fail_err["ok"] is False
     assert "lock resolution failed" in fail_err["error"]
+
+
+def test_rollback_restores_all_files_on_mid_write_or_lock_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    managed = (
+        "pyproject.toml",
+        "src/stewardkit/__init__.py",
+        "plugin.json",
+        ".claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+        "README.md",
+        "SECURITY.md",
+        "CHANGELOG.md",
+        "uv.lock",
+    )
+
+    # 1. Mid-loop OSError on the 3rd file write rolls back previously written files
+    repo_mid = _make_fixture_repo(tmp_path / "mid_write", version="0.6.0")
+    before_mid = {rel: (repo_mid / rel).read_bytes() for rel in managed}
+    real_write_text = bump_mod.atomic_write_text
+    calls = {"n": 0}
+
+    def flaky_write_text(path: Path, content: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise OSError("simulated disk full on 3rd file")
+        real_write_text(path, content)
+
+    monkeypatch.setattr(bump_mod, "atomic_write_text", flaky_write_text)
+    with pytest.raises(OSError, match="simulated disk full"):
+        bump_mod.bump_version(
+            repo_mid,
+            bump_part="minor",
+            release_date="2026-12-10",
+            no_lock=True,
+        )
+    monkeypatch.setattr(bump_mod, "atomic_write_text", real_write_text)
+    for rel, expected_bytes in before_mid.items():
+        assert (repo_mid / rel).read_bytes() == expected_bytes, f"{rel} was not rolled back"
+
+    # 2. _run_uv_lock failure (after mutating uv.lock) rolls back all 8 text files AND uv.lock
+    repo_lock_err = _make_fixture_repo(tmp_path / "lock_err", version="0.6.0")
+    before_lock_err = {rel: (repo_lock_err / rel).read_bytes() for rel in managed}
+
+    def fake_lock_corrupt_and_fail(
+        cmd: list[str], *, cwd: str, capture_output: bool, text: bool, check: bool
+    ) -> subprocess.CompletedProcess[str]:
+        (Path(cwd) / "uv.lock").write_bytes(b"partially mutated lock")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="uv lock crashed")
+
+    monkeypatch.setattr(bump_mod.subprocess, "run", fake_lock_corrupt_and_fail)
+    with pytest.raises(bump_mod.BumpError, match="uv lock crashed"):
+        bump_mod.bump_version(repo_lock_err, bump_part="minor", release_date="2026-12-10")
+    for rel, expected_bytes in before_lock_err.items():
+        assert (repo_lock_err / rel).read_bytes() == expected_bytes, (
+            f"{rel} was not rolled back after uv lock failure"
+        )
+
+    # 3. Stale uv.lock (verify_uv_lock_version failure) rolls back all 8 text files AND uv.lock
+    repo_stale = _make_fixture_repo(tmp_path / "lock_stale", version="0.6.0")
+    before_stale = {rel: (repo_stale / rel).read_bytes() for rel in managed}
+
+    def fake_lock_stale(
+        cmd: list[str], *, cwd: str, capture_output: bool, text: bool, check: bool
+    ) -> subprocess.CompletedProcess[str]:
+        # Simulate uv writing unrelated changes without bumping stewardkit
+        lock_path = Path(cwd) / "uv.lock"
+        lock_path.write_text(
+            lock_path.read_text(encoding="utf-8") + "# stale extra comment\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(bump_mod.subprocess, "run", fake_lock_stale)
+    with pytest.raises(bump_mod.BumpError, match="uv.lock"):
+        bump_mod.bump_version(repo_stale, bump_part="minor", release_date="2026-12-10")
+    for rel, expected_bytes in before_stale.items():
+        assert (repo_stale / rel).read_bytes() == expected_bytes, (
+            f"{rel} was not rolled back after stale uv.lock verification failure"
+        )
+
+    # 4. Absent uv.lock created by failing uv lock is unlinked on rollback
+    repo_no_lock_file = _make_fixture_repo(tmp_path / "no_lock_initially", version="0.6.0")
+    (repo_no_lock_file / "uv.lock").unlink()
+    before_no_lock = {
+        rel: (repo_no_lock_file / rel).read_bytes() for rel in managed if rel != "uv.lock"
+    }
+
+    def fake_lock_creates_then_fails(
+        cmd: list[str], *, cwd: str, capture_output: bool, text: bool, check: bool
+    ) -> subprocess.CompletedProcess[str]:
+        (Path(cwd) / "uv.lock").write_bytes(b"brand new partial lock")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="failed after creating lock")
+
+    monkeypatch.setattr(bump_mod.subprocess, "run", fake_lock_creates_then_fails)
+    with pytest.raises(bump_mod.BumpError, match="failed after creating lock"):
+        bump_mod.bump_version(repo_no_lock_file, bump_part="minor", release_date="2026-12-10")
+    assert not (repo_no_lock_file / "uv.lock").exists()
+    for rel, expected_bytes in before_no_lock.items():
+        assert (repo_no_lock_file / rel).read_bytes() == expected_bytes
+

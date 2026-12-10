@@ -43,16 +43,9 @@ class CheckError(Exception):
 
 
 def normalize_repo_path(path: str) -> str:
-    """Normalize a repository path to forward-slash relative form without leading `./` or `/`."""
-    norm = path.replace("\\", "/")
-    while norm.startswith("./") or norm.startswith("/"):
-        if norm.startswith("./"):
-            norm = norm[2:]
-        else:
-            norm = norm[1:]
-    while "//" in norm:
-        norm = norm.replace("//", "/")
-    return norm
+    """Normalize a repository path to forward-slash relative form, dropping empty and `.` segments."""
+    parts = [seg for seg in path.replace("\\", "/").split("/") if seg and seg != "."]
+    return "/".join(parts)
 
 
 def is_non_releasable_path(path: str) -> bool:
@@ -203,11 +196,13 @@ def evaluate_pr_target(
     non_releasable = [p for p in normalized_unique if is_non_releasable_path(p)]
 
     label_set = {lbl.strip().lower() for lbl in labels if isinstance(lbl, str) and lbl.strip()}
+    base_repo_clean = base_repo.strip()
+    head_repo_clean = head_repo.strip()
     same_repo_release_pr = (
         head_ref == "release/next"
-        and bool(base_repo)
-        and bool(head_repo)
-        and head_repo.lower() == base_repo.lower()
+        and bool(base_repo_clean)
+        and bool(head_repo_clean)
+        and head_repo_clean.lower() == base_repo_clean.lower()
     )
 
     if base_ref == "main":
@@ -297,7 +292,7 @@ def evaluate_pr_target(
             non_releasable_files=non_releasable,
             remediation=[
                 "Retarget this PR's base branch from 'release/next' to 'main' "
-                "(sync-release.yml automatically rebases 'main' onto 'release/next' after merge).",
+                "(sync-release.yml automatically rebases 'release/next' onto 'main' after merge).",
                 "Or apply the 'allow-release' label if this change must land on 'release/next'.",
             ],
         )

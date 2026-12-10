@@ -149,9 +149,8 @@ def restore_eol(lf_text: str, eol: str) -> str:
     return lf_text
 
 
-def atomic_write_text(path: Path, content: str) -> None:
-    """Write UTF-8 text atomically via a sibling temp file + os.replace."""
-    data = content.encode("utf-8")
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write raw bytes atomically via a sibling temp file + os.replace."""
     existing_mode: int | None = None
     try:
         if path.exists():
@@ -184,6 +183,11 @@ def atomic_write_text(path: Path, content: str) -> None:
         if isinstance(exc, OSError):
             raise BumpError(f"Failed to atomically write {path}: {exc}") from exc
         raise
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via a sibling temp file + os.replace."""
+    atomic_write_bytes(path, content.encode("utf-8"))
 
 
 def _read_pyproject_info(repo_root: Path) -> tuple[str, SemVer, str, str]:
@@ -805,21 +809,58 @@ def bump_version(
             updated_files=updated_files,
         )
 
-    for rel, old_lf, new_lf, eol in planned:
+    # Snapshot exact pre-bump bytes for full transactional rollback on any write/check/lock failure.
+    file_snapshots: list[tuple[Path, bytes]] = []
+    for rel, old_lf, new_lf, _eol in planned:
         if new_lf != old_lf:
-            atomic_write_text(repo_root / rel, restore_eol(new_lf, eol))
+            target_path = repo_root / rel
+            try:
+                file_snapshots.append((target_path, target_path.read_bytes()))
+            except OSError as exc:
+                raise BumpError(f"Failed to snapshot {target_path} before write: {exc}") from exc
 
-    post_ver, post_mismatches = check_versions(repo_root)
-    if post_ver != new_ver or post_mismatches:
-        detail = "; ".join(post_mismatches) if post_mismatches else f"got {post_ver}"
-        raise BumpError(f"Post-write version verification failed: {detail}")
+    lock_path = repo_root / UV_LOCK_REL
+    lock_existed = False
+    lock_snapshot: bytes | None = None
+    if not no_lock:
+        lock_existed = lock_path.is_file()
+        if lock_existed:
+            try:
+                lock_snapshot = lock_path.read_bytes()
+            except OSError as exc:
+                raise BumpError(f"Failed to snapshot {lock_path} before write: {exc}") from exc
 
     lock_updated = False
-    if not no_lock:
-        _run_uv_lock(repo_root)
-        verify_uv_lock_version(repo_root, project_name, new_ver)
-        lock_updated = True
-        updated_files.append(UV_LOCK_REL)
+    try:
+        for rel, old_lf, new_lf, eol in planned:
+            if new_lf != old_lf:
+                atomic_write_text(repo_root / rel, restore_eol(new_lf, eol))
+
+        post_ver, post_mismatches = check_versions(repo_root)
+        if post_ver != new_ver or post_mismatches:
+            detail = "; ".join(post_mismatches) if post_mismatches else f"got {post_ver}"
+            raise BumpError(f"Post-write version verification failed: {detail}")
+
+        if not no_lock:
+            _run_uv_lock(repo_root)
+            verify_uv_lock_version(repo_root, project_name, new_ver)
+            lock_updated = True
+            updated_files.append(UV_LOCK_REL)
+    except BaseException:
+        for snap_path, raw_bytes in file_snapshots:
+            try:
+                atomic_write_bytes(snap_path, raw_bytes)
+            except (OSError, BumpError):
+                pass
+        if not no_lock:
+            try:
+                if lock_existed and lock_snapshot is not None:
+                    atomic_write_bytes(lock_path, lock_snapshot)
+                elif not lock_existed:
+                    lock_path.unlink(missing_ok=True)
+            except (OSError, BumpError):
+                pass
+        raise
 
     return BumpResult(
         old_version=str(old_ver),

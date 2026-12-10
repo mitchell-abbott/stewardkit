@@ -9,12 +9,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: sync-release-next
+  group: release-next-mutation
   cancel-in-progress: false
 
 jobs:
   rebase-release-next:
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.ref == 'refs/heads/main' ||
+      github.ref == 'refs/heads/release/next'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -53,7 +56,7 @@ jobs:
 
           git fetch origin main
 
-          if ! git ls-remote --exit-code --heads origin release/next >/dev/null 2>&1; then
+          if ! git ls-remote --exit-code --heads origin "refs/heads/release/next" >/dev/null 2>&1; then
             echo "Branch release/next does not exist on origin yet; skipping rebase."
             exit 0
           fi
@@ -63,6 +66,11 @@ jobs:
           if git merge-base --is-ancestor origin/main origin/release/next; then
             echo "release/next is already up to date with main."
             close_conflict_issues "Resolved: \`release/next\` is now up to date with \`main\`."
+            exit 0
+          fi
+
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/release/next" ]; then
+            echo "Push to release/next is still behind origin/main; skipping unsolicited rebase (rebases run on push to main or workflow_dispatch)."
             exit 0
           fi
 
@@ -155,7 +163,7 @@ jobs:
           set -euo pipefail
           git fetch origin main
 
-          if ! git ls-remote --exit-code --heads origin release/next >/dev/null 2>&1; then
+          if ! git ls-remote --exit-code --heads origin "refs/heads/release/next" >/dev/null 2>&1; then
             echo "Branch release/next does not exist on origin yet; skipping preview PR check."
             exit 0
           fi

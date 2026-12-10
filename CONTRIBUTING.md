@@ -36,7 +36,7 @@ uv tool install --editable .
 `stewardkit` uses a **Rolling Release Branch** model so `main` always matches the latest published release while upcoming work accumulates cleanly on `release/next`:
 
 - **Target `release/next` for releasable PRs:** Product code (`src/`), bundled skills (`skills/`), bundled rules (`rules/`), plugin manifests (`plugin.json`, `.claude-plugin/*`), `README.md`, user and technical docs (`docs/intent.md`, `docs/how-it-works.md`, `docs/configuration.md`, `docs/tests.md`, `docs/tests/**`), `CHANGELOG.md`, tests (`tests/`), synced harness shims (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.github/instructions/**`), `.pre-commit-hooks.yaml`, `.stewardkit.toml`, `pyproject.toml`, and `uv.lock`.
-- **Target `main` for non-releasable maintenance PRs:** `.github/workflows/**`, `.github/dependabot.yml`, `scripts/**`, `docs/nits/**`, `docs/findings.md`, `docs/findings/**`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, and `.gitattributes`. After merge, [`.github/workflows/sync-release.yml`](.github/workflows/sync-release.yml) automatically rebases `release/next` onto `main` (opening a `release-sync-conflict` issue with manual steps if a rebase conflict occurs).
+- **Target `main` for non-releasable maintenance PRs:** All `.github/**` files **except** `.github/copilot-instructions.md` and `.github/instructions/**` (for example `.github/workflows/**`, `.github/dependabot.yml`, and issue/PR templates), plus `scripts/**`, `docs/nits/**`, `docs/findings.md`, `docs/findings/**`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, and `.gitattributes`. After merge, [`.github/workflows/sync-release.yml`](.github/workflows/sync-release.yml) automatically rebases `release/next` onto `main` (opening a `release-sync-conflict` issue with manual steps if a rebase conflict occurs).
 
 ### PR Target-Branch CI Guard (`check-target-branch`)
 
@@ -54,12 +54,12 @@ To cut a release:
 
 1. Open GitHub Actions → **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) → **Run workflow** with branch set to **`release/next`**.
 2. Choose `bump` (`patch`, `minor`, or `major`) or provide an explicit `version` (`X.Y.Z`). You can set `dry_run: true` first to validate the bump, test suite, build, wheel smoke check, and extracted release notes without pushing, publishing, or merging.
-3. With `dry_run: false`, the workflow automatically bumps versions across all managed files and `uv.lock`, runs all verification checks, publishes to PyPI via OIDC Trusted Publishing, opens and auto-merges the verified `mitchell-abbott/homebrew-tap` formula PR, promotes `release/next` to `main` with an atomic annotated `v<version>` tag, and creates the GitHub Release from `CHANGELOG.md`.
+3. With `dry_run: false`, the workflow automatically bumps versions across all managed files and `uv.lock`, runs all verification checks, publishes to PyPI via OIDC Trusted Publishing, opens the `mitchell-abbott/homebrew-tap` formula PR, waits for any registered checks, merges it via `--squash --delete-branch` (falling back to `--admin` if branch protection blocks direct merge after checks pass), promotes `release/next` to `main` with an atomic annotated `v<version>` tag, and creates the GitHub Release from `CHANGELOG.md`.
 
 Non-dry-run releases require two repository secrets:
 
-- `RELEASE_TOKEN` — fine-grained PAT on `mitchell-abbott/stewardkit` (`Contents`, `Pull requests`, and `Issues` read/write, with branch-protection bypass to promote `main` and push tags).
-- `HOMEBREW_TAP_TOKEN` — fine-grained PAT on `mitchell-abbott/homebrew-tap` (`Contents` and `Pull requests` read/write, with branch-protection bypass for automated tap PR merge).
+- `RELEASE_TOKEN` — fine-grained PAT on `mitchell-abbott/stewardkit` (`Contents: Read and write` and `Pull requests: Read and write`, with repository admin bypass on `Protect main` to promote `main` and push tags).
+- `HOMEBREW_TAP_TOKEN` — fine-grained PAT on `mitchell-abbott/homebrew-tap` (`Contents: Read and write`, `Pull requests: Read and write`, `Checks: Read-only`, and `Commit statuses: Read-only`, with repository admin bypass on `Protect main` for automated tap PR merge).
 
 ## Verification Checklist
 

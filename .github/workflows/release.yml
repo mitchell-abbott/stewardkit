@@ -24,7 +24,7 @@ on:
         default: false
 
 concurrency:
-  group: release-pipeline
+  group: ${{ inputs.dry_run && format('release-dry-run-{0}', github.run_id) || 'release-next-mutation' }}
   cancel-in-progress: false
 
 permissions:
@@ -58,10 +58,10 @@ jobs:
           if [ "${INPUT_DRY_RUN:-false}" != "true" ]; then
             missing=()
             if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
-              missing+=("RELEASE_TOKEN (fine-grained PAT on mitchell-abbott/stewardkit with Contents: Read and write, Pull requests: Read and write, Issues: Read and write; repository admin bypass for Protect main)")
+              missing+=("RELEASE_TOKEN (fine-grained PAT on mitchell-abbott/stewardkit with Contents: Read and write, Pull requests: Read and write; repository admin bypass for Protect main)")
             fi
             if [ "$HAS_HOMEBREW_TAP_TOKEN" != "true" ]; then
-              missing+=("HOMEBREW_TAP_TOKEN (fine-grained PAT on mitchell-abbott/homebrew-tap with Contents: Read and write, Pull requests: Read and write; repository admin bypass for Protect main)")
+              missing+=("HOMEBREW_TAP_TOKEN (fine-grained PAT on mitchell-abbott/homebrew-tap with Contents: Read and write, Pull requests: Read and write, Checks: Read-only, Commit statuses: Read-only; repository admin bypass for Protect main)")
             fi
             if [ "${#missing[@]}" -gt 0 ]; then
               echo "::error::Missing required release secret(s):"
@@ -116,12 +116,20 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          set +e
           if [ -n "${INPUT_VERSION}" ]; then
-            BUMP_JSON="$(uv run python scripts/bump_version.py --version "$INPUT_VERSION" --json)"
+            BUMP_JSON="$(uv run python scripts/bump_version.py --version="$INPUT_VERSION" --json)"
           else
-            BUMP_JSON="$(uv run python scripts/bump_version.py --bump "$INPUT_BUMP" --json)"
+            BUMP_JSON="$(uv run python scripts/bump_version.py --bump="$INPUT_BUMP" --json)"
           fi
+          STATUS=$?
+          set -e
+
           printf '%s\n' "$BUMP_JSON"
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::scripts/bump_version.py failed (exit ${STATUS})."
+            exit "$STATUS"
+          fi
 
           NEW_VERSION="$(BUMP_JSON="$BUMP_JSON" uv run python -c "
           import json, os, re
@@ -166,7 +174,7 @@ jobs:
           NEW_VERSION: ${{ steps.bump.outputs.version }}
         run: |
           set -euo pipefail
-          uv run python scripts/bump_version.py --extract-notes "$NEW_VERSION" > "${RUNNER_TEMP}/release-notes.md"
+          uv run python scripts/bump_version.py --extract-notes="$NEW_VERSION" > "${RUNNER_TEMP}/release-notes.md"
           if [ ! -s "${RUNNER_TEMP}/release-notes.md" ]; then
             echo "::error::Extracted release notes for v${NEW_VERSION} are empty."
             exit 1
@@ -265,7 +273,25 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
+
+          git add -- \
+            pyproject.toml \
+            src/stewardkit/__init__.py \
+            plugin.json \
+            .claude-plugin/plugin.json \
+            .claude-plugin/marketplace.json \
+            README.md \
+            SECURITY.md \
+            CHANGELOG.md \
+            uv.lock
+
+          UNSTAGED_OR_UNTRACKED="$(git status --porcelain | grep -E '^(.[^ ]|\?\?)' || true)"
+          if [ -n "$UNSTAGED_OR_UNTRACKED" ]; then
+            echo "::error::Unexpected unstaged modifications or untracked files in working tree:"
+            printf '%s\n' "$UNSTAGED_OR_UNTRACKED"
+            exit 1
+          fi
+
           git status --short
           git commit -m "chore(release): prepare v${NEW_VERSION}"
           git push origin HEAD:refs/heads/release/next
@@ -401,6 +427,7 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
       - name: Update Formula/stewardkit.rb and push branch
+        id: update_formula
         shell: bash
         env:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
@@ -413,33 +440,50 @@ jobs:
           git fetch origin main
           git checkout -B "$BRANCH" origin/main
 
-          python3 -c "
-          import os, pathlib, re
+          STATUS_VAL="$(python3 -c "
+          import os, pathlib, re, sys
 
           sdist_url = os.environ['SDIST_URL']
           sdist_sha256 = os.environ['SDIST_SHA256']
           formula = pathlib.Path('Formula/stewardkit.rb')
           original = formula.read_text(encoding='utf-8')
 
-          updated, url_count = re.subn(
-              r'^([ \t]{2}url \")([^\"]+)(\")$',
+          url_re = re.compile(r'^([ \t]{2}url \")([^\"]+)(\")$', re.MULTILINE)
+          sha_re = re.compile(r'^([ \t]{2}sha256 \")([0-9a-fA-F]{64})(\")$', re.MULTILINE)
+
+          url_matches = list(url_re.finditer(original))
+          sha_matches = list(sha_re.finditer(original))
+          assert len(url_matches) == 1, f'Expected exactly 1 top-level url line, matched {len(url_matches)}'
+          assert len(sha_matches) == 1, f'Expected exactly 1 top-level sha256 line, matched {len(sha_matches)}'
+
+          if url_matches[0].group(2) == sdist_url and sha_matches[0].group(2).lower() == sdist_sha256.lower():
+              print('already_updated')
+              sys.exit(0)
+
+          updated, url_count = url_re.subn(
               lambda m: f'{m.group(1)}{sdist_url}{m.group(3)}',
               original,
-              flags=re.MULTILINE,
           )
-          assert url_count == 1, f'Expected exactly 1 top-level url line, matched {url_count}'
+          assert url_count == 1, f'Expected exactly 1 top-level url replacement, got {url_count}'
 
-          updated, sha_count = re.subn(
-              r'^([ \t]{2}sha256 \")([0-9a-fA-F]{64})(\")$',
+          updated, sha_count = sha_re.subn(
               lambda m: f'{m.group(1)}{sdist_sha256}{m.group(3)}',
               updated,
-              flags=re.MULTILINE,
           )
-          assert sha_count == 1, f'Expected exactly 1 top-level sha256 line, matched {sha_count}'
+          assert sha_count == 1, f'Expected exactly 1 top-level sha256 replacement, got {sha_count}'
           assert updated != original, 'Formula/stewardkit.rb content did not change'
 
           formula.write_text(updated, encoding='utf-8')
-          "
+          print('updated')
+          ")"
+
+          if [ "$STATUS_VAL" = "already_updated" ]; then
+            echo "Formula/stewardkit.rb on origin/main already matches v${VERSION}; skipping commit, push, PR, and merge."
+            echo "already_updated=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "already_updated=false" >> "$GITHUB_OUTPUT"
 
           if git diff --quiet Formula/stewardkit.rb; then
             echo "::error::Expected non-empty diff in Formula/stewardkit.rb."
@@ -451,7 +495,7 @@ jobs:
           git add Formula/stewardkit.rb
           git commit -m "stewardkit ${VERSION}"
 
-          OLD_REMOTE_SHA="$(git ls-remote --heads origin "$BRANCH" | awk '{print $1}')"
+          OLD_REMOTE_SHA="$(git ls-remote --heads origin "refs/heads/${BRANCH}" | awk 'NR==1 {print $1}')"
           if [ -n "$OLD_REMOTE_SHA" ]; then
             git push --force-with-lease="refs/heads/${BRANCH}:${OLD_REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
           else
@@ -459,6 +503,7 @@ jobs:
           fi
 
       - name: Open, verify checks, and merge Homebrew tap PR
+        if: ${{ steps.update_formula.outputs.already_updated != 'true' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -507,16 +552,8 @@ jobs:
             echo "No status checks registered on ${TAP_REPO}#${PR_NUMBER}."
           fi
 
-          ALLOW_AUTO_MERGE="$(gh api "repos/${TAP_REPO}" --jq '.allow_auto_merge // false')"
-          MERGED_CMD=false
-          if [ "$ALLOW_AUTO_MERGE" = "true" ]; then
-            if gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --auto; then
-              MERGED_CMD=true
-            else
-              echo "Auto-merge failed; falling back to admin squash-merge (checks already verified)."
-            fi
-          fi
-          if [ "$MERGED_CMD" != "true" ]; then
+          if ! gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch; then
+            echo "Direct merge blocked by branch protection/review ruleset; falling back to admin squash-merge (checks already verified)."
             gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --admin
           fi
 
@@ -566,6 +603,23 @@ jobs:
             echo "::error::Release commit ${RELEASE_SHA} not found in repository."
             exit 1
           fi
+
+          EXISTING_TAG_SHA="$(git ls-remote --tags origin "refs/tags/v${VERSION}" | awk 'NR==1 {print $1}')"
+          if [ -n "$EXISTING_TAG_SHA" ]; then
+            echo "Tag v${VERSION} already exists on origin; verifying retry idempotency..."
+            git fetch --force origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
+            if ! git merge-base --is-ancestor "$RELEASE_SHA" origin/main; then
+              echo "::error::Tag v${VERSION} already exists on origin, but ${RELEASE_SHA} is not an ancestor of origin/main."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$RELEASE_SHA" "refs/tags/v${VERSION}^{commit}"; then
+              echo "::error::Tag v${VERSION} already exists on origin, but ${RELEASE_SHA} is not an ancestor of v${VERSION}."
+              exit 1
+            fi
+            echo "Verified: ${RELEASE_SHA} is already promoted on origin/main and tagged as v${VERSION}; skipping merge/tag/push."
+            exit 0
+          fi
+
           if ! git merge-base --is-ancestor "$RELEASE_SHA" origin/release/next; then
             echo "::error::Release commit ${RELEASE_SHA} is not reachable on origin/release/next."
             exit 1
@@ -608,7 +662,12 @@ jobs:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
         run: |
           set -euo pipefail
-          gh release create "v${VERSION}" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "stewardkit v${VERSION}" \
-            --notes-file notes/release-notes.md
+          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release v${VERSION} already exists; uploading release distributions with --clobber."
+            gh release upload "v${VERSION}" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "v${VERSION}" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "stewardkit v${VERSION}" \
+              --notes-file notes/release-notes.md
+          fi

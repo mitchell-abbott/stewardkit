@@ -1,7 +1,7 @@
 name: PR Target Branch
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, edited, synchronize, reopened, labeled, unlabeled]
 
 permissions:
@@ -17,8 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Checkout repository
+      - name: Checkout trusted base branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Validate PR target branch
         shell: bash
@@ -32,16 +34,16 @@ jobs:
           LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
         run: |
           set -euo pipefail
-          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" > /tmp/pr-files.json
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" > /tmp/pr-files.json
 
           set +e
           OUTPUT="$(python3 scripts/check_pr_target.py \
-            --base-ref "$BASE_REF" \
-            --head-ref "$HEAD_REF" \
-            --base-repo "$BASE_REPO" \
-            --head-repo "$HEAD_REPO" \
-            --labels-json "$LABELS_JSON" \
-            --files-json-file /tmp/pr-files.json 2>&1)"
+            --base-ref="$BASE_REF" \
+            --head-ref="$HEAD_REF" \
+            --base-repo="$BASE_REPO" \
+            --head-repo="$HEAD_REPO" \
+            --labels-json="$LABELS_JSON" \
+            --files-json-file=/tmp/pr-files.json 2>&1)"
           STATUS=$?
           set -e
 
