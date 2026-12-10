@@ -6,22 +6,21 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/security-reaudit-fixes` | Dec 9, 2026, 10:32 PM CT | Clean (2 Round 1 findings resolved & verified across Round 2 frozen re-review; 0 kept findings) — opening PR targeting `main` (`allow-main`) | Owner merge (closes all Medium & Low re-audit findings: `0 Critical / 0 High / 0 Medium / 0 Low`) |
+| `chore/github-app-release-auth` | Dec 10, 2026, 5:20 PM CT | Clean (0 kept findings across Round 1 frozen review) — opening PR targeting `main` (`allow-main`) | Owner merge (triggers `sync-release.yml` live with GitHub App auth), then delete old PAT env secrets and revoke PATs |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`1e38172`, Dec 9, 2026, 10:39 PM CT):** Fresh read-only reviewer kept 2 trust-boundary findings in `.github/workflows/release.yml` (parent `Formula/` symlink containment in `update-homebrew`, and binding `commit-bump`'s `VERSION`/`RELEASE_DATE` to trusted `inputs.version`/`inputs.bump` and UTC ±1 day); both resolved in `848cab3` alongside single-read bundle caching and tagged-commit retry checkout.
-- **Round 2 Frozen Re-Review (`848cab3`, Dec 9, 2026, 10:43 PM CT):** Fresh read-only reviewer verified both Round 1 fixes and cleared with **0 Bar findings**. Final verified gates: Ruby Psych YAML parse + `bash -n` + `ast.parse` + 5 behavioral tampering/input-binding tests PASS, `stewardkit sync --check` (5/5 unchanged), `stewardkit check-tests` (214/214 PASS, `doc_readers=0`).
+- **Round 1 Frozen Review (`9cb2168`, Dec 10, 2026, 5:32 PM CT):** Fresh read-only reviewer cleared `.github/workflows/release.yml`, `.github/workflows/sync-release.yml`, `CONTRIBUTING.md`, `docs/how-it-works.md`, and `CHANGELOG.md` with **0 Bar findings**. Verified gates: Ruby Psych YAML parse, 19/19 40-char SHA-pinned actions, 31/31 `bash -n`, 10/10 embedded Python `ast.parse`, 7/7 exact extracted `uv.lock` single-line diff tests PASS, `0` stale `RELEASE_TOKEN`/`HOMEBREW_TAP_TOKEN`/`--admin` or App ID references, `stewardkit sync --check` (5/5 unchanged), `stewardkit check-tests` (214/214 PASS, `doc_readers=0`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `R1-1` | Kept | Safety bypass | Resolved (`848cab3`) | Checked both parent `Formula/` and leaf `stewardkit.rb` symlinks plus canonical `is_relative_to(tap_root)` containment in `update-homebrew`. |
-| `R1-2` | Kept | Safety bypass | Resolved (`848cab3`) | Bound `commit-bump` `VERSION` strictly to trusted `inputs.version` / `inputs.bump` computed from `HEAD:pyproject.toml` and bounded `RELEASE_DATE` within ±1 day of UTC today. |
+| — | — | — | — | None |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `chore/security-reaudit-fixes` | Dec 9, 2026, 10:32 PM CT | Dec 9, 2026, 10:47 PM CT | `be107fb` | Closed all remaining Audit #2 findings (`M-1` local regeneration + dispatch-input/date binding in `commit-bump`, `L-1` owner-qualified REST PR lookups, `L-2` dropped `release-notes` artifact with tagged-commit extraction, `L-3` zero-bypass `Protect release tags` ruleset, `I-1`/`I-3` branch guards + `Formula/` containment; PR #124), achieving `0 Critical / 0 High / 0 Medium / 0 Low` on independent Audit #3; cleared 2 review rounds (0 findings on Round 2). |
 | `chore/security-hardening-workflows` | Dec 9, 2026, 9:43 PM CT | Dec 9, 2026, 10:19 PM CT | `eddac96` | Implemented 7-job zero-trust `release.yml`, environment-scoped `release`/`homebrew-tap` secrets (0 repo secrets remaining), `release/next`-locked `pypi` environment, `Enforce PRs on release/next` & hardened `Protect main` (with native `code_scanning`), locked `hatchling` build backend, `uv.lock` drift & symlink containment guards, and Dependabot `uv` targeting `release/next` (PR #122); cleared 3 review rounds (`S1`–`S6`, `R2-1` resolved, 0 findings on Round 3). |
 | `fix/homebrew-tap-pat-rest-checks` | Dec 9, 2026, 9:13 PM CT | Dec 9, 2026, 9:32 PM CT | `f8f56cd` | Switched `update-homebrew` check waiting and merge verification to pure GitHub REST APIs (`Actions: Read-only`, `Commit statuses: Read-only`) for fine-grained PAT compatibility and switched `pr-target-branch.yml` to `on: pull_request` with explicit `base.sha` checkout (PR #119); cleared 2 review rounds (0 findings on both). |
 | `feat/rolling-release-workflow` | Dec 9, 2026, 8:14 PM CT | Dec 9, 2026, 8:51 PM CT | `5587dc7` | Implemented Rolling Release Branch workflow (`release/next`), `pr-target-branch.yml` + `scripts/check_pr_target.py`, `sync-release.yml`, 4-job `workflow_dispatch` `release.yml` + `scripts/bump_version.py`, 25 unit tests, docs, `Protect release/next` deletion ruleset, and `check-target-branch` on `Protect main` (PR #115); cleared 2 review rounds (`C1`–`C11` resolved, 0 findings on Round 2). |

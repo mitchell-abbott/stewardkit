@@ -19,21 +19,42 @@ jobs:
     timeout-minutes: 10
     environment: release
     permissions:
-      contents: write
+      contents: read
       issues: write
     steps:
+      - name: Verify release GitHub App secrets
+        shell: bash
+        env:
+          HAS_APP_ID: ${{ secrets.RELEASE_APP_ID != '' }}
+          HAS_APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_APP_ID" != "true" ] || [ "$HAS_APP_KEY" != "true" ]; then
+            echo "::error::Missing required GitHub App secrets in 'release' environment: RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY (App installed on ${GITHUB_REPOSITORY} with Contents: Read and write, Pull requests: Read and write; added as Integration bypass actor on branch rulesets)."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Mint GitHub App token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
       - name: Rebase release/next onto main
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
         run: |
           set -euo pipefail
 
@@ -80,14 +101,17 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           if git rebase origin/main; then
-            PUSH_TOKEN="${RELEASE_TOKEN:-$GITHUB_TOKEN}"
-            AUTH_B64="$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')"
+            if [ -z "$APP_TOKEN" ]; then
+              echo "::error::Missing minted GitHub App token for pushing release/next."
+              exit 1
+            fi
+            AUTH_B64="$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 | tr -d '\n')"
             echo "::add-mask::${AUTH_B64}"
             GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
               git push --force-with-lease="refs/heads/release/next:${OLD_LEASE}" origin HEAD:refs/heads/release/next
-            unset PUSH_TOKEN AUTH_B64
+            unset AUTH_B64
             RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             close_conflict_issues "Resolved: \`release/next\` was rebased cleanly onto \`main\` in ${RUN_URL}."
             echo "Successfully rebased release/next onto main."
@@ -156,12 +180,34 @@ jobs:
     environment: release
     permissions:
       contents: read
-      pull-requests: write
     steps:
+      - name: Verify release GitHub App secrets
+        shell: bash
+        env:
+          HAS_APP_ID: ${{ secrets.RELEASE_APP_ID != '' }}
+          HAS_APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_APP_ID" != "true" ] || [ "$HAS_APP_KEY" != "true" ]; then
+            echo "::error::Missing required GitHub App secrets in 'release' environment: RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY (App installed on ${GITHUB_REPOSITORY} with Contents: Read and write, Pull requests: Read and write; added as Integration bypass actor on branch rulesets)."
+            exit 1
+          fi
+
+      - name: Mint GitHub App token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-pull-requests: write
+
       - name: Ensure draft preview PR exists
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
         run: |
           set -euo pipefail
 
