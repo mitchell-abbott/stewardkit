@@ -87,7 +87,6 @@ jobs:
       UV_PYTHON: "3.12"
     outputs:
       version: ${{ steps.bump.outputs.version }}
-      base_sha: ${{ steps.verify_branch.outputs.base_sha }}
       sdist_name: ${{ steps.build_smoke.outputs.sdist_name }}
       sdist_sha256: ${{ steps.build_smoke.outputs.sdist_sha256 }}
       wheel_name: ${{ steps.build_smoke.outputs.wheel_name }}
@@ -110,11 +109,9 @@ jobs:
           persist-credentials: false
 
       - name: Verify release/next is synced and ahead of main
-        id: verify_branch
         shell: bash
         run: |
           set -euo pipefail
-          BASE_SHA="$(git rev-parse HEAD)"
           git fetch origin main --tags
           if ! git merge-base --is-ancestor origin/main HEAD; then
             echo "::error::release/next is behind origin/main. Run 'Sync Release Branch' or rebase release/next onto main before releasing."
@@ -125,8 +122,7 @@ jobs:
             echo "::error::release/next has no commits ahead of origin/main; nothing to release."
             exit 1
           fi
-          echo "Verified: release/next (${BASE_SHA}) is ${AHEAD} commit(s) ahead of origin/main."
-          echo "base_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Verified: release/next is ${AHEAD} commit(s) ahead of origin/main."
 
       - name: Set up uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
@@ -140,7 +136,7 @@ jobs:
         run: uv sync --frozen --dev --group build
 
       - name: Check pre-existing version consistency
-        run: uv run python scripts/bump_version.py --check
+        run: uv run --no-sync python scripts/bump_version.py --check
 
       - name: Bump version and verify tag availability
         id: bump
@@ -152,9 +148,9 @@ jobs:
           set -euo pipefail
           set +e
           if [ -n "${INPUT_VERSION}" ]; then
-            BUMP_JSON="$(uv run python scripts/bump_version.py --version="$INPUT_VERSION" --json)"
+            BUMP_JSON="$(uv run --no-sync python scripts/bump_version.py --version="$INPUT_VERSION" --json)"
           else
-            BUMP_JSON="$(uv run python scripts/bump_version.py --bump="$INPUT_BUMP" --json)"
+            BUMP_JSON="$(uv run --no-sync python scripts/bump_version.py --bump="$INPUT_BUMP" --json)"
           fi
           STATUS=$?
           set -e
@@ -165,11 +161,11 @@ jobs:
             exit "$STATUS"
           fi
 
-          NEW_VERSION="$(BUMP_JSON="$BUMP_JSON" uv run python -c "
+          NEW_VERSION="$(BUMP_JSON="$BUMP_JSON" python3 -c "
           import json, os, re
           data = json.loads(os.environ['BUMP_JSON'])
           version = data['new_version']
-          assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version), f'Unexpected version: {version!r}'
+          assert re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version), f'Unexpected version: {version!r}'
           print(version)
           ")"
 
@@ -188,19 +184,19 @@ jobs:
         run: uv sync --frozen --dev --group build
 
       - name: Run unit tests
-        run: uv run pytest
+        run: uv run --no-sync pytest
 
       - name: Check test-doc parity
-        run: uv run stewardkit check-tests --json
+        run: uv run --no-sync stewardkit check-tests --json
 
       - name: Check managed harness sync
-        run: uv run stewardkit sync --check --json
+        run: uv run --no-sync stewardkit sync --check --json
 
       - name: Run doctor diagnostics
-        run: uv run stewardkit doctor --allow-missing-specialists --json
+        run: uv run --no-sync stewardkit doctor --allow-missing-specialists --json
 
       - name: Verify post-bump version consistency
-        run: uv run python scripts/bump_version.py --check
+        run: uv run --no-sync python scripts/bump_version.py --check
 
       - name: Extract release notes
         shell: bash
@@ -208,7 +204,7 @@ jobs:
           NEW_VERSION: ${{ steps.bump.outputs.version }}
         run: |
           set -euo pipefail
-          uv run python scripts/bump_version.py --extract-notes="$NEW_VERSION" > "${RUNNER_TEMP}/release-notes.md"
+          uv run --no-sync python scripts/bump_version.py --extract-notes="$NEW_VERSION" > "${RUNNER_TEMP}/release-notes.md"
           if [ ! -s "${RUNNER_TEMP}/release-notes.md" ]; then
             echo "::error::Extracted release notes for v${NEW_VERSION} are empty."
             exit 1
@@ -223,7 +219,7 @@ jobs:
           set -euo pipefail
           uv build --no-build-isolation --python .venv
           rm -f dist/.gitignore
-          uv run python -c "
+          uv run --no-sync python -c "
           import hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile, zipfile
 
           expected_version = os.environ['EXPECTED_VERSION']
@@ -457,10 +453,10 @@ jobs:
     outputs:
       release_sha: ${{ steps.commit_push.outputs.release_sha }}
     steps:
-      - name: Checkout repository at base SHA
+      - name: Checkout repository at dispatch SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-and-build.outputs.base_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -478,10 +474,13 @@ jobs:
         run: |
           set -euo pipefail
           python3 -c "
-          import hashlib, json, os, pathlib, subprocess, sys, tomllib
+          import hashlib, json, os, pathlib, re, subprocess, sys, tomllib
 
           version = os.environ['VERSION']
           expected_manifest_sha = os.environ['EXPECTED_MANIFEST_SHA256']
+          semver_re = re.compile(r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')
+          assert semver_re.fullmatch(version), f'Invalid SemVer version: {version!r}'
+
           managed_files = sorted([
               'pyproject.toml',
               'src/stewardkit/__init__.py',
@@ -534,6 +533,24 @@ jobs:
               assert not (repo_root / rel).is_symlink(), f'Destination symlink rejected: {rel}'
               dest.write_bytes(data)
 
+          old_pyproject_text = subprocess.run(
+              ['git', 'show', 'HEAD:pyproject.toml'],
+              capture_output=True,
+              text=True,
+              check=True,
+          ).stdout
+          old_version = tomllib.loads(old_pyproject_text).get('project', {}).get('version', '')
+          new_version = tomllib.loads((repo_root / 'pyproject.toml').read_text(encoding='utf-8')).get('project', {}).get('version', '')
+          assert semver_re.fullmatch(old_version), f'Invalid base pyproject.toml version: {old_version!r}'
+          assert new_version == version, (
+              f'pyproject.toml [project].version is {new_version!r}, expected {version!r}'
+          )
+          old_tuple = tuple(int(part) for part in old_version.split('.'))
+          new_tuple = tuple(int(part) for part in version.split('.'))
+          assert new_tuple > old_tuple, (
+              f'Target version {version} is not strictly greater than base version {old_version}'
+          )
+
           old_lock_text = subprocess.run(
               ['git', 'show', 'HEAD:uv.lock'],
               capture_output=True,
@@ -551,7 +568,7 @@ jobs:
           )
           old_pkgs[0]['version'] = version
           assert old_lock == new_lock, 'uv.lock changed beyond stewardkit package version'
-          print(f'Verified bump manifest, 9 managed files, and uv.lock delta for v{version}.')
+          print(f'Verified SemVer ({old_version} -> {version}), bump manifest, 9 managed files, and uv.lock delta.')
           "
           python3 scripts/bump_version.py --check
 
@@ -588,8 +605,11 @@ jobs:
           git commit -m "chore(release): prepare v${VERSION}"
 
           AUTH_B64="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-            push origin HEAD:refs/heads/release/next
+          echo "::add-mask::${AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git push origin HEAD:refs/heads/release/next
           unset AUTH_B64
 
           echo "release_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -614,6 +634,7 @@ jobs:
       - name: Verify distribution integrity
         shell: bash
         env:
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
           SDIST_NAME: ${{ needs.prepare-and-build.outputs.sdist_name }}
           SDIST_SHA256: ${{ needs.prepare-and-build.outputs.sdist_sha256 }}
           WHEEL_NAME: ${{ needs.prepare-and-build.outputs.wheel_name }}
@@ -621,13 +642,22 @@ jobs:
         run: |
           set -euo pipefail
           python3 -c "
-          import hashlib, os, pathlib
+          import hashlib, os, pathlib, re
+
+          version = os.environ['VERSION']
+          sdist_name = os.environ['SDIST_NAME']
+          sdist_sha = os.environ['SDIST_SHA256']
+          wheel_name = os.environ['WHEEL_NAME']
+          wheel_sha = os.environ['WHEEL_SHA256']
+          sha_re = re.compile(r'^[0-9a-f]{64}$')
+
+          assert sdist_name == f'stewardkit-{version}.tar.gz', f'Unexpected sdist name: {sdist_name!r}'
+          assert wheel_name == f'stewardkit-{version}-py3-none-any.whl', f'Unexpected wheel name: {wheel_name!r}'
+          assert sha_re.fullmatch(sdist_sha), f'Invalid sdist SHA-256: {sdist_sha!r}'
+          assert sha_re.fullmatch(wheel_sha), f'Invalid wheel SHA-256: {wheel_sha!r}'
 
           dist_dir = pathlib.Path('dist')
-          expected = {
-              os.environ['SDIST_NAME']: os.environ['SDIST_SHA256'],
-              os.environ['WHEEL_NAME']: os.environ['WHEEL_SHA256'],
-          }
+          expected = {sdist_name: sdist_sha, wheel_name: wheel_sha}
           actual_names = sorted(p.name for p in dist_dir.iterdir())
           assert actual_names == sorted(expected.keys()), f'Unexpected dist/ files: {actual_names!r}'
           for name, expected_sha in expected.items():
@@ -637,7 +667,7 @@ jobs:
               assert actual_sha == expected_sha, (
                   f'SHA-256 mismatch for {name}: expected {expected_sha}, got {actual_sha}'
               )
-          print('Verified exact SHA-256 digests for sdist and wheel before PyPI publish.')
+          print('Verified exact filenames and SHA-256 digests for sdist and wheel before PyPI publish.')
           "
 
       - name: Publish distributions to PyPI
@@ -790,15 +820,21 @@ jobs:
           git commit -m "stewardkit ${VERSION}"
 
           AUTH_B64="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_B64}"
           OLD_REMOTE_SHA="$(git ls-remote --heads origin "refs/heads/${BRANCH}" | awk 'NR==1 {print $1}')"
           if [ -n "$OLD_REMOTE_SHA" ]; then
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-              push --force-with-lease="refs/heads/${BRANCH}:${OLD_REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git push --force-with-lease="refs/heads/${BRANCH}:${OLD_REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
           else
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-              push origin "HEAD:refs/heads/${BRANCH}"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git push origin "HEAD:refs/heads/${BRANCH}"
           fi
           unset AUTH_B64
+          echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Open, verify checks, and merge Homebrew tap PR
         if: ${{ steps.update_formula.outputs.already_updated != 'true' }}
@@ -809,9 +845,15 @@ jobs:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
           SDIST_URL: ${{ steps.pypi.outputs.sdist_url }}
           SDIST_SHA256: ${{ needs.prepare-and-build.outputs.sdist_sha256 }}
+          EXPECTED_HEAD_SHA: ${{ steps.update_formula.outputs.commit_sha }}
         run: |
           set -euo pipefail
           BRANCH="bump/stewardkit-v${VERSION}"
+
+          if [ -z "$EXPECTED_HEAD_SHA" ]; then
+            echo "::error::Missing expected Homebrew tap commit SHA from update_formula step."
+            exit 1
+          fi
 
           PR_NUMBER="$(gh pr list \
             --repo "$TAP_REPO" \
@@ -839,18 +881,27 @@ jobs:
             PR_NUMBER="$(gh pr view "$PR_URL" --repo "$TAP_REPO" --json number --jq '.number')"
           fi
 
-          echo "Homebrew tap PR: ${TAP_REPO}#${PR_NUMBER}"
+          echo "Homebrew tap PR: ${TAP_REPO}#${PR_NUMBER} (expecting head SHA ${EXPECTED_HEAD_SHA})"
 
-          HEAD_SHA="$(gh api "repos/${TAP_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
-          if [ -z "$HEAD_SHA" ]; then
-            echo "::error::Could not resolve head SHA for ${TAP_REPO}#${PR_NUMBER}."
+          HEAD_SHA=""
+          for _attempt in $(seq 1 12); do
+            HEAD_SHA="$(gh api "repos/${TAP_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+            if [ "$HEAD_SHA" = "$EXPECTED_HEAD_SHA" ]; then
+              echo "Confirmed PR head SHA matches pushed commit: ${HEAD_SHA}"
+              break
+            fi
+            echo "Waiting for ${TAP_REPO}#${PR_NUMBER} head SHA (${HEAD_SHA}) to converge to ${EXPECTED_HEAD_SHA}..."
+            sleep 5
+          done
+
+          if [ "$HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "::error::PR ${TAP_REPO}#${PR_NUMBER} head SHA (${HEAD_SHA}) did not converge to pushed commit (${EXPECTED_HEAD_SHA})."
             exit 1
           fi
-          echo "Homebrew tap PR head SHA: ${HEAD_SHA}"
 
           sleep 10
 
-          PR_NUMBER="$PR_NUMBER" HEAD_SHA="$HEAD_SHA" python3 -c "
+          PR_NUMBER="$PR_NUMBER" HEAD_SHA="$EXPECTED_HEAD_SHA" python3 -c "
           import json, os, subprocess, sys, time
 
           tap_repo = os.environ['TAP_REPO']
@@ -943,9 +994,9 @@ jobs:
           sys.exit(1)
           "
 
-          if ! gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --match-head-commit "$HEAD_SHA"; then
+          if ! gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --match-head-commit "$EXPECTED_HEAD_SHA"; then
             echo "Direct merge blocked by branch protection/review ruleset; falling back to admin squash-merge (checks already verified)."
-            gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --match-head-commit "$HEAD_SHA" --admin
+            gh pr merge "$PR_NUMBER" --repo "$TAP_REPO" --squash --delete-branch --match-head-commit "$EXPECTED_HEAD_SHA" --admin
           fi
 
           MERGED="false"
@@ -1034,12 +1085,17 @@ jobs:
           git tag -a "v${VERSION}" -m "stewardkit v${VERSION}"
 
           AUTH_B64="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-            push --atomic origin main "refs/tags/v${VERSION}"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git push --atomic origin main "refs/tags/v${VERSION}"
 
           if ! git merge-base --is-ancestor HEAD origin/release/next; then
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-              push origin HEAD:refs/heads/release/next || echo "release/next has newer commits; sync-release.yml will rebase them onto main."
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git push origin HEAD:refs/heads/release/next || echo "release/next has newer commits; sync-release.yml will rebase them onto main."
           fi
           unset AUTH_B64
 
@@ -1058,6 +1114,7 @@ jobs:
       - name: Verify distribution integrity
         shell: bash
         env:
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
           SDIST_NAME: ${{ needs.prepare-and-build.outputs.sdist_name }}
           SDIST_SHA256: ${{ needs.prepare-and-build.outputs.sdist_sha256 }}
           WHEEL_NAME: ${{ needs.prepare-and-build.outputs.wheel_name }}
@@ -1065,13 +1122,22 @@ jobs:
         run: |
           set -euo pipefail
           python3 -c "
-          import hashlib, os, pathlib
+          import hashlib, os, pathlib, re
+
+          version = os.environ['VERSION']
+          sdist_name = os.environ['SDIST_NAME']
+          sdist_sha = os.environ['SDIST_SHA256']
+          wheel_name = os.environ['WHEEL_NAME']
+          wheel_sha = os.environ['WHEEL_SHA256']
+          sha_re = re.compile(r'^[0-9a-f]{64}$')
+
+          assert sdist_name == f'stewardkit-{version}.tar.gz', f'Unexpected sdist name: {sdist_name!r}'
+          assert wheel_name == f'stewardkit-{version}-py3-none-any.whl', f'Unexpected wheel name: {wheel_name!r}'
+          assert sha_re.fullmatch(sdist_sha), f'Invalid sdist SHA-256: {sdist_sha!r}'
+          assert sha_re.fullmatch(wheel_sha), f'Invalid wheel SHA-256: {wheel_sha!r}'
 
           dist_dir = pathlib.Path('dist')
-          expected = {
-              os.environ['SDIST_NAME']: os.environ['SDIST_SHA256'],
-              os.environ['WHEEL_NAME']: os.environ['WHEEL_SHA256'],
-          }
+          expected = {sdist_name: sdist_sha, wheel_name: wheel_sha}
           actual_names = sorted(p.name for p in dist_dir.iterdir())
           assert actual_names == sorted(expected.keys()), f'Unexpected dist/ files: {actual_names!r}'
           for name, expected_sha in expected.items():
@@ -1081,7 +1147,7 @@ jobs:
               assert actual_sha == expected_sha, (
                   f'SHA-256 mismatch for {name}: expected {expected_sha}, got {actual_sha}'
               )
-          print('Verified exact SHA-256 digests for sdist and wheel before GitHub Release creation.')
+          print('Verified exact filenames and SHA-256 digests for sdist and wheel before GitHub Release creation.')
           "
 
       - name: Create GitHub Release

@@ -37,24 +37,24 @@ jobs:
         run: uv sync --frozen --dev --group build
 
       - name: Run unit tests
-        run: uv run pytest
+        run: uv run --no-sync pytest
 
       - name: Check test-doc parity
-        run: uv run stewardkit check-tests --json
+        run: uv run --no-sync stewardkit check-tests --json
 
       - name: Check managed harness sync
-        run: uv run stewardkit sync --check --json
+        run: uv run --no-sync stewardkit sync --check --json
 
       - name: Run doctor diagnostics
-        run: uv run stewardkit doctor --allow-missing-specialists --json
+        run: uv run --no-sync stewardkit doctor --allow-missing-specialists --json
 
       - name: Check version consistency
-        run: uv run python scripts/bump_version.py --check
+        run: uv run --no-sync python scripts/bump_version.py --check
 
       - name: Wheel build smoke check
         run: |
           uv build --wheel --no-build-isolation --python .venv --out-dir dist-ci
-          uv run python -c "
+          uv run --no-sync python -c "
           import json, os, pathlib, shutil, subprocess, sys, tempfile, zipfile
           dist_dir = pathlib.Path('dist-ci').resolve()
           tmp_root = pathlib.Path(tempfile.mkdtemp(prefix='sk-wheel-smoke-'))
@@ -136,21 +136,21 @@ jobs:
         run: uv sync --frozen --dev --group build
 
       - name: Run unit tests
-        run: uv run pytest
+        run: uv run --no-sync pytest
 
       - name: Check test-doc parity
-        run: uv run stewardkit check-tests --json
+        run: uv run --no-sync stewardkit check-tests --json
 
       - name: Check managed harness sync
-        run: uv run stewardkit sync --check --json
+        run: uv run --no-sync stewardkit sync --check --json
 
       - name: Run doctor diagnostics
-        run: uv run stewardkit doctor --allow-missing-specialists --json
+        run: uv run --no-sync stewardkit doctor --allow-missing-specialists --json
 
       - name: Wheel build smoke check
         run: |
           uv build --wheel --no-build-isolation --python .venv --out-dir dist-ci
-          uv run python -c "
+          uv run --no-sync python -c "
           import json, os, pathlib, shutil, subprocess, sys, tempfile, zipfile
           dist_dir = pathlib.Path('dist-ci').resolve()
           tmp_root = pathlib.Path(tempfile.mkdtemp(prefix='sk-wheel-smoke-'))

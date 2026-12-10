@@ -53,7 +53,7 @@ Whenever `release/next` has commits ahead of `main`, `sync-release.yml` maintain
 To cut a release:
 
 1. Open GitHub Actions → **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) → **Run workflow** with branch set to **`release/next`**.
-2. Choose `bump` (`patch`, `minor`, or `major`) or provide an explicit `version` (`X.Y.Z`). You can set `dry_run: true` first to validate the bump, test suite, build, wheel smoke check, and extracted release notes without pushing, publishing, or merging.
+2. Choose `bump` (`patch`, `minor`, or `major`) or provide an explicit `version` (`X.Y.Z`). You can set `dry_run: true` first to validate the bump, test suite, build, wheel + sdist smoke checks, and extracted release notes without pushing, publishing, or merging.
 3. With `dry_run: false`, the 7-job zero-trust pipeline verifies environment secrets, bumps versions across all managed files and `uv.lock` (blocking third-party `uv.lock` drift) in an isolated secret-free build job with locked `hatchling` builds (`--no-build-isolation`) and wheel + sdist smoke checks, commits the SHA-256-verified 9-file bump in `environment: release`, publishes verified distributions to PyPI via OIDC Trusted Publishing in `environment: pypi`, updates and merges the `mitchell-abbott/homebrew-tap` formula PR in `environment: homebrew-tap` via `--squash --delete-branch --match-head-commit` (falling back to `--admin` after REST workflow runs and commit statuses pass), promotes `release/next` to `main` with an atomic annotated `v<version>` tag, and creates the GitHub Release from `CHANGELOG.md`.
 
 Non-dry-run releases use three GitHub Environments (with repository-secret fallback for the PAT secrets):

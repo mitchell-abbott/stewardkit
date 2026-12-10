@@ -151,6 +151,11 @@ def _assert_contained_repo_file(repo_root: Path, rel_path: str) -> Path:
             continue
         if seg == "..":
             raise BumpError(f"Path escapes repository root: {rel_path!r}")
+        win_seg = PureWindowsPath(seg)
+        if win_seg.drive or win_seg.root or win_seg.is_absolute() or ":" in seg:
+            raise BumpError(
+                f"Path segment contains forbidden drive/root/colon specifier: {rel_path!r}"
+            )
         parts.append(seg)
     if not parts:
         raise BumpError(f"Invalid empty repository-relative path: {rel_path!r}")
@@ -1159,9 +1164,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    repo_root = Path(args.repo).resolve()
 
     try:
+        try:
+            repo_root = Path(args.repo).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise BumpError(f"Invalid repository root {args.repo!r}: {exc}") from exc
+
         if args.check:
             ver, mismatches = check_versions(repo_root)
             if mismatches:

@@ -85,8 +85,11 @@ jobs:
           if git rebase origin/main; then
             PUSH_TOKEN="${RELEASE_TOKEN:-$GITHUB_TOKEN}"
             AUTH_B64="$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')"
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-              push --force-with-lease="refs/heads/release/next:${OLD_LEASE}" origin HEAD:refs/heads/release/next
+            echo "::add-mask::${AUTH_B64}"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git push --force-with-lease="refs/heads/release/next:${OLD_LEASE}" origin HEAD:refs/heads/release/next
             unset PUSH_TOKEN AUTH_B64
             RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             close_conflict_issues "Resolved: \`release/next\` was rebased cleanly onto \`main\` in ${RUN_URL}."
@@ -152,6 +155,7 @@ jobs:
       (needs.rebase-release-next.result == 'success' || needs.rebase-release-next.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment: release
     permissions:
       contents: read
       pull-requests: write
@@ -159,7 +163,7 @@ jobs:
       - name: Ensure draft preview PR exists
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 

@@ -71,4 +71,4 @@ jobs:
           if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
             args+=(--dry-run)
           fi
-          uv run stewardkit "${args[@]}"
+          uv run --no-sync stewardkit "${args[@]}"

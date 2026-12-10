@@ -882,15 +882,24 @@ def test_verify_uv_lock_only_bumped_stewardkit_blocks_third_party_drift_and_roll
 
 def test_symlinked_files_and_parent_dirs_rejected_across_all_modes(
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     outside_plugin = outside / "plugin.json"
     outside_plugin.write_text('{"name": "stewardkit", "version": "0.6.0"}\n', encoding="utf-8")
 
-    # 1. Path traversal / absolute path rejected by containment helper
+    # 1. Path traversal / absolute / Windows drive-or-colon paths rejected by containment helper
     repo_base = _make_fixture_repo(tmp_path / "escape", version="0.6.0")
-    for bad_rel in ("../outside/plugin.json", "/etc/passwd", "src/../../outside/plugin.json"):
+    for bad_rel in (
+        "../outside/plugin.json",
+        "/etc/passwd",
+        "src/../../outside/plugin.json",
+        "C:plugin.json",
+        "\\plugin.json",
+        "./C:plugin.json",
+        "sub/C:/outside",
+    ):
         with pytest.raises(bump_mod.BumpError):
             bump_mod._assert_contained_repo_file(repo_base, bad_rel)
 
@@ -961,5 +970,17 @@ def test_symlinked_files_and_parent_dirs_rejected_across_all_modes(
             repo_dangling_lock, bump_part="patch", release_date="2026-12-10", no_lock=False
         )
     assert (repo_dangling_lock / "pyproject.toml").read_bytes() == before_dangling_pyproject
+
+    # 6. Cyclic symlink --repo returns clean exit 1 JSON error instead of unhandled traceback
+    cyclic_a = tmp_path / "cyclic_a"
+    cyclic_b = tmp_path / "cyclic_b"
+    cyclic_a.symlink_to(cyclic_b)
+    cyclic_b.symlink_to(cyclic_a)
+    _ = capsys.readouterr()
+    rc_cyclic = bump_mod.main(["--repo", str(cyclic_a), "--check", "--json"])
+    assert rc_cyclic == 1
+    cyclic_payload = json.loads(capsys.readouterr().out)
+    assert cyclic_payload["ok"] is False
+    assert "error" in cyclic_payload
 
 
