@@ -43,6 +43,47 @@ VALID_HARNESSES: tuple[str, ...] = (
     "deepseek",
     "goose",
     "hermes",
+    "cursor",
+    "windsurf",
+    "gemini",
+    "cline",
+    "roo",
+    "amp",
+    "kiro",
+    "factory",
+)
+HARNESSES_ALL = "all"
+HISTORICAL_DEFAULT_HARNESS_SETS: tuple[frozenset[str], ...] = (
+    frozenset({"antigravity", "claude", "codex", "copilot", "junie"}),
+    frozenset(
+        {
+            "antigravity",
+            "claude",
+            "codex",
+            "copilot",
+            "junie",
+            "opencode",
+            "pi",
+            "qwen",
+            "deepseek",
+            "goose",
+        }
+    ),
+    frozenset(
+        {
+            "antigravity",
+            "claude",
+            "codex",
+            "copilot",
+            "junie",
+            "opencode",
+            "pi",
+            "qwen",
+            "deepseek",
+            "goose",
+            "hermes",
+        }
+    ),
 )
 VALID_ANTIGRAVITY_FILES: tuple[str, ...] = ("AGENTS.md", "GEMINI.md")
 VALID_SKILLS_MODES: tuple[str, ...] = ("global",)
@@ -1101,6 +1142,20 @@ def detect_git_context(repo_root: Path) -> tuple[bool, str]:
     return True, "main"
 
 
+def is_legacy_default_harnesses(raw_harnesses: Any) -> bool:
+    """Return True if a raw TOML `harnesses` value matches a historical or current full default list."""
+    if raw_harnesses is None or isinstance(raw_harnesses, str):
+        return False
+    if not isinstance(raw_harnesses, list) or not raw_harnesses:
+        return False
+    if not all(isinstance(item, str) for item in raw_harnesses):
+        return False
+    normalized = frozenset(item.strip().lower() for item in raw_harnesses)
+    if normalized == frozenset({HARNESSES_ALL}):
+        return False
+    return normalized in HISTORICAL_DEFAULT_HARNESS_SETS or normalized == frozenset(VALID_HARNESSES)
+
+
 def _validate_profile(value: Any) -> str:
     if not isinstance(value, str) or value not in VALID_PROFILES:
         allowed = ", ".join(VALID_PROFILES)
@@ -1161,21 +1216,43 @@ class WorkflowConfig:
         if not isinstance(self.require_specialist_skills, bool):
             raise ConfigError("require_specialist_skills must be a boolean")
 
-        if not isinstance(self.harnesses, list) or not self.harnesses:
-            raise ConfigError("harnesses must be a non-empty list of harness names")
-        normalized: list[str] = []
-        seen: set[str] = set()
-        for h in self.harnesses:
-            if not isinstance(h, str):
-                raise ConfigError(f"harness entries must be strings (got {h!r})")
-            name = h.strip().lower()
-            if name not in VALID_HARNESSES:
-                allowed = ", ".join(VALID_HARNESSES)
-                raise ConfigError(f"unknown harness {h!r}; allowed values: {allowed}")
-            if name not in seen:
-                seen.add(name)
-                normalized.append(name)
-        self.harnesses = normalized
+        if isinstance(self.harnesses, str):
+            if self.harnesses.strip().lower() == HARNESSES_ALL:
+                self.harnesses = list(VALID_HARNESSES)
+            else:
+                raise ConfigError("harnesses must be 'all' or a non-empty list of harness names")
+        elif isinstance(self.harnesses, list) and self.harnesses:
+            cleaned_names: list[tuple[str, str]] = []
+            for h in self.harnesses:
+                if not isinstance(h, str):
+                    raise ConfigError(f"harness entries must be strings (got {h!r})")
+                cleaned_names.append((h, h.strip().lower()))
+            if any(name == HARNESSES_ALL for _raw, name in cleaned_names):
+                if all(name == HARNESSES_ALL for _raw, name in cleaned_names):
+                    self.harnesses = list(VALID_HARNESSES)
+                else:
+                    raise ConfigError(
+                        "harnesses cannot mix 'all' with explicit harness names; "
+                        "use 'all' or a list of specific harnesses"
+                    )
+            else:
+                normalized: list[str] = []
+                seen: set[str] = set()
+                for raw_h, name in cleaned_names:
+                    if name not in VALID_HARNESSES:
+                        allowed = ", ".join(VALID_HARNESSES)
+                        raise ConfigError(
+                            f"unknown harness {raw_h!r}; allowed values: {allowed}"
+                        )
+                    if name not in seen:
+                        seen.add(name)
+                        normalized.append(name)
+                if frozenset(normalized) == frozenset(VALID_HARNESSES):
+                    self.harnesses = list(VALID_HARNESSES)
+                else:
+                    self.harnesses = normalized
+        else:
+            raise ConfigError("harnesses must be 'all' or a non-empty list of harness names")
 
         if (
             not isinstance(self.antigravity_file, str)
@@ -2782,9 +2859,14 @@ def dump_config(cfg: WorkflowConfig, *, full: bool = False) -> str:
         lines.append(
             f"require_specialist_skills = {_toml_bool(cfg.require_specialist_skills)}"
         )
+    harnesses_toml = (
+        _toml_str(HARNESSES_ALL)
+        if frozenset(cfg.harnesses) == frozenset(VALID_HARNESSES)
+        else _toml_str_list(cfg.harnesses)
+    )
     lines.extend(
         [
-            f"harnesses = {_toml_str_list(cfg.harnesses)}",
+            f"harnesses = {harnesses_toml}",
             f"antigravity_file = {_toml_str(cfg.antigravity_file)}",
             f"junie_legacy_guidelines = {_toml_bool(cfg.junie_legacy_guidelines)}",
             f"copilot_apply_to = {_toml_str(cfg.copilot_apply_to)}",
@@ -2848,6 +2930,227 @@ def dump_config(cfg: WorkflowConfig, *, full: bool = False) -> str:
 
 
 render_config_toml = dump_config
+
+
+def _scan_toml_basic_string(text: str, pos: int) -> int:
+    n = len(text)
+    if text.startswith('"""', pos):
+        j = pos + 3
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text.startswith('"""', j):
+                run_end = j + 3
+                while run_end < n and text[run_end] == '"':
+                    run_end += 1
+                return run_end
+            j += 1
+        return n
+    j = pos + 1
+    while j < n:
+        ch = text[j]
+        if ch == "\\":
+            j += 2
+            continue
+        if ch == '"':
+            return j + 1
+        j += 1
+    return n
+
+
+def _scan_toml_literal_string(text: str, pos: int) -> int:
+    n = len(text)
+    if text.startswith("'''", pos):
+        j = pos + 3
+        while j < n:
+            if text.startswith("'''", j):
+                run_end = j + 3
+                while run_end < n and text[run_end] == "'":
+                    run_end += 1
+                return run_end
+            j += 1
+        return n
+    j = pos + 1
+    while j < n:
+        if text[j] == "'":
+            return j + 1
+        j += 1
+    return n
+
+
+def _skip_toml_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in {" ", "\t"}:
+        pos += 1
+    return pos
+
+
+def _skip_toml_line(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] != "\n":
+        pos += 1
+    return pos + 1 if pos < n else n
+
+
+def _parse_toml_key_path(text: str, pos: int) -> tuple[tuple[str, ...], int] | None:
+    n = len(text)
+    parts: list[str] = []
+    while True:
+        pos = _skip_toml_ws(text, pos)
+        if pos >= n:
+            return None
+        ch = text[pos]
+        if ch == '"':
+            end = _scan_toml_basic_string(text, pos)
+            try:
+                val = tomllib.loads(f"k = {text[pos:end]}")["k"]
+            except tomllib.TOMLDecodeError:
+                return None
+            parts.append(val)
+            pos = end
+        elif ch == "'":
+            end = _scan_toml_literal_string(text, pos)
+            parts.append(text[pos + 1 : end - 1])
+            pos = end
+        else:
+            start = pos
+            while pos < n and (text[pos].isalnum() or text[pos] in {"_", "-"}):
+                pos += 1
+            if pos == start:
+                return None
+            parts.append(text[start:pos])
+        pos = _skip_toml_ws(text, pos)
+        if pos < n and text[pos] == ".":
+            pos += 1
+            continue
+        return tuple(parts), pos
+
+
+def _scan_toml_value(text: str, pos: int) -> int:
+    n = len(text)
+    if pos >= n:
+        return n
+    ch = text[pos]
+    if ch == '"':
+        return _scan_toml_basic_string(text, pos)
+    if ch == "'":
+        return _scan_toml_literal_string(text, pos)
+    if ch in {"[", "{"}:
+        stack: list[str] = ["]" if ch == "[" else "}"]
+        j = pos + 1
+        while j < n and stack:
+            c = text[j]
+            if c == '"':
+                j = _scan_toml_basic_string(text, j)
+                continue
+            if c == "'":
+                j = _scan_toml_literal_string(text, j)
+                continue
+            if c == "#":
+                j = _skip_toml_line(text, j)
+                continue
+            if c == "[":
+                stack.append("]")
+            elif c == "{":
+                stack.append("}")
+            elif c == stack[-1]:
+                stack.pop()
+            j += 1
+        return j
+    j = pos
+    while j < n and text[j] not in {"#", "\r", "\n"}:
+        j += 1
+    while j > pos and text[j - 1] in {" ", "\t"}:
+        j -= 1
+    return j
+
+
+def replace_toml_harnesses_with_all(text: str) -> str:
+    """Surgically replace `[stewardkit].harnesses` in TOML text with `"all"`.
+
+    Preserves comments, inline comments, key layout, and LF/CRLF line endings, and verifies
+    with `tomllib.loads` that only `stewardkit.harnesses` changed semantically.
+    """
+    try:
+        orig_parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"invalid TOML: {exc}") from exc
+
+    n = len(text)
+    pos = 1 if text.startswith("\ufeff") else 0
+    section: tuple[str, ...] = ()
+    match_span: tuple[int, int] | None = None
+
+    while pos < n:
+        pos = _skip_toml_ws(text, pos)
+        if pos >= n:
+            break
+        ch = text[pos]
+        if ch in {"\r", "\n"}:
+            pos += 1
+            continue
+        if ch == "#":
+            pos = _skip_toml_line(text, pos)
+            continue
+        if ch == "[":
+            is_array_table = text.startswith("[[", pos)
+            parsed = _parse_toml_key_path(text, pos + (2 if is_array_table else 1))
+            if parsed is not None:
+                section, after_key = parsed
+                pos = _skip_toml_line(text, after_key)
+                continue
+            pos = _skip_toml_line(text, pos)
+            continue
+
+        parsed_key = _parse_toml_key_path(text, pos)
+        if parsed_key is None:
+            pos = _skip_toml_line(text, pos)
+            continue
+        key_path, after_key = parsed_key
+        after_key = _skip_toml_ws(text, after_key)
+        if after_key >= n or text[after_key] != "=":
+            pos = _skip_toml_line(text, after_key)
+            continue
+        val_start = _skip_toml_ws(text, after_key + 1)
+        val_end = _scan_toml_value(text, val_start)
+        if section + key_path == ("stewardkit", "harnesses"):
+            match_span = (val_start, val_end)
+            break
+        pos = _skip_toml_line(text, val_end)
+
+    if match_span is None:
+        raise ConfigError(
+            'unable to safely locate [stewardkit].harnesses in .stewardkit.toml to rewrite to "all"'
+        )
+
+    val_start, val_end = match_span
+    updated = text[:val_start] + _toml_str(HARNESSES_ALL) + text[val_end:]
+
+    try:
+        new_parsed = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"rewritten .stewardkit.toml failed TOML validation: {exc}") from exc
+
+    orig_wk = orig_parsed.get("stewardkit")
+    new_wk = new_parsed.get("stewardkit")
+    if (
+        not isinstance(orig_wk, dict)
+        or not isinstance(new_wk, dict)
+        or new_wk.get("harnesses") != HARNESSES_ALL
+    ):
+        raise ConfigError('rewritten .stewardkit.toml did not set stewardkit.harnesses = "all"')
+
+    orig_other = {k: v for k, v in orig_parsed.items() if k != "stewardkit"}
+    new_other = {k: v for k, v in new_parsed.items() if k != "stewardkit"}
+    orig_wk_rest = {k: v for k, v in orig_wk.items() if k != "harnesses"}
+    new_wk_rest = {k: v for k, v in new_wk.items() if k != "harnesses"}
+    if orig_other != new_other or orig_wk_rest != new_wk_rest:
+        raise ConfigError(
+            "rewritten .stewardkit.toml altered settings outside stewardkit.harnesses; aborting"
+        )
+
+    return updated
 
 
 def write_config(repo_root: Path, cfg: WorkflowConfig, *, full: bool = False) -> Path:

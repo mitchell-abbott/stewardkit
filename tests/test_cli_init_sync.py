@@ -11,8 +11,11 @@ import pytest
 from stewardkit.cli import main
 from stewardkit.config import (
     CONFIG_FILENAME,
+    HARNESSES_ALL,
     LOCAL_CONFIG_FILENAME,
+    VALID_HARNESSES,
     ConfigError,
+    WorkflowConfig,
     external_state_dir,
     load_config,
     user_config_path,
@@ -1600,3 +1603,167 @@ def test_cli_config_warns_non_blocking_on_managed_instruction_drift(
     merged_payload = json.loads(capsys.readouterr().out)
     assert any("schema_version" in w for w in merged_payload["warnings"])
     assert any("stewardkit sync" in w for w in merged_payload["warnings"])
+
+
+def test_cli_init_harnesses_all_and_sync_backfill_harnesses_workflow(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+
+    # 1. Default `init` and `init --harnesses all` write `harnesses = "all"` and sync all default shims
+    repo_default = tmp_path / "repo_default"
+    assert main(["init", str(repo_default)]) == 0
+    capsys.readouterr()
+    assert f'harnesses = "{HARNESSES_ALL}"' in (repo_default / CONFIG_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert load_config(repo_default, include_user=False).harnesses == list(VALID_HARNESSES)
+    assert (repo_default / "GEMINI.md").is_file()
+
+    repo_explicit_all = tmp_path / "repo_explicit_all"
+    assert main(["init", str(repo_explicit_all), "--harnesses", "all"]) == 0
+    capsys.readouterr()
+    assert f'harnesses = "{HARNESSES_ALL}"' in (repo_explicit_all / CONFIG_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert (repo_explicit_all / "GEMINI.md").is_file()
+
+    # Reversed full harness list on `init` canonicalizes to `harnesses = "all"` with zero config warnings
+    repo_rev_all = tmp_path / "repo_rev_all"
+    assert (
+        main(["init", str(repo_rev_all), "--harnesses", ",".join(reversed(VALID_HARNESSES))])
+        == 0
+    )
+    capsys.readouterr()
+    assert f'harnesses = "{HARNESSES_ALL}"' in (repo_rev_all / CONFIG_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert main(["config", str(repo_rev_all), "--home", str(empty_home), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["warnings"] == []
+
+    # Mixing "all" with explicit harness names fails closed on `init`
+    repo_mixed = tmp_path / "repo_mixed"
+    assert main(["init", str(repo_mixed), "--harnesses", "all,claude"]) == 1
+    assert "cannot mix" in capsys.readouterr().err
+    assert not (repo_mixed / CONFIG_FILENAME).exists()
+
+    # 2. Legacy historical default list triggers `config` advisory, dry-run previews new shims,
+    #    and real `--backfill-harnesses` rewrites surgically while preserving comments & CRLF
+    legacy_repo = tmp_path / "legacy_repo"
+    legacy_repo.mkdir()
+    legacy_toml = (
+        "# Legacy v0.5 config\r\n"
+        "[stewardkit]\r\n"
+        'profile = "standard"\r\n'
+        'harnesses = ["antigravity", "claude", "codex", "copilot", "junie", '
+        '"opencode", "pi", "qwen", "deepseek", "goose"]  # old default\r\n'
+        'antigravity_file = "AGENTS.md"\r\n'
+    )
+    (legacy_repo / CONFIG_FILENAME).write_bytes(legacy_toml.encode("utf-8"))
+    assert main(["sync", str(legacy_repo)]) == 0
+    capsys.readouterr()
+    assert not (legacy_repo / "GEMINI.md").exists()
+
+    # `stewardkit config` warns non-blocking in both JSON and table output
+    assert main(["config", str(legacy_repo), "--home", str(empty_home), "--json"]) == 0
+    cfg_before = json.loads(capsys.readouterr().out)
+    assert any("--backfill-harnesses" in w for w in cfg_before["warnings"])
+
+    assert main(["config", str(legacy_repo), "--home", str(empty_home)]) == 0
+    assert "--backfill-harnesses" in capsys.readouterr().out
+
+    # Combining --check and --backfill-harnesses fails closed without touching disk
+    assert main(["sync", str(legacy_repo), "--check", "--backfill-harnesses"]) == 1
+    assert "cannot combine --check with --backfill-harnesses" in capsys.readouterr().err
+    assert (legacy_repo / CONFIG_FILENAME).read_bytes() == legacy_toml.encode("utf-8")
+
+    # --backfill-harnesses --dry-run previews GEMINI.md creation without writing anything
+    assert main(["sync", str(legacy_repo), "--backfill-harnesses", "--dry-run", "--json"]) == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["ok"] is True
+    assert dry_payload["harnesses_backfill"] == "updated"
+    dry_actions = {a["path"]: a["action"] for a in dry_payload["actions"]}
+    assert dry_actions["GEMINI.md"] == "created"
+    assert not (legacy_repo / "GEMINI.md").exists()
+    assert (legacy_repo / CONFIG_FILENAME).read_bytes() == legacy_toml.encode("utf-8")
+
+    # Real --backfill-harnesses migrates to "all", preserves comments/CRLF, and creates GEMINI.md
+    assert main(["sync", str(legacy_repo), "--backfill-harnesses", "--json"]) == 0
+    real_payload = json.loads(capsys.readouterr().out)
+    assert real_payload["ok"] is True
+    assert real_payload["harnesses_backfill"] == "updated"
+    real_actions = {a["path"]: a["action"] for a in real_payload["actions"]}
+    assert real_actions["GEMINI.md"] == "created"
+    assert (legacy_repo / "GEMINI.md").is_file()
+
+    migrated_bytes = (legacy_repo / CONFIG_FILENAME).read_bytes()
+    assert b"# Legacy v0.5 config\r\n" in migrated_bytes
+    assert b'harnesses = "all"  # old default\r\n' in migrated_bytes
+    assert b"\n" not in migrated_bytes.replace(b"\r\n", b"")
+
+    # Second run is idempotent ("unchanged"), `sync --check` passes, and `config` warning clears
+    assert main(["sync", str(legacy_repo), "--backfill-harnesses"]) == 0
+    table_out = capsys.readouterr().out
+    assert CONFIG_FILENAME in table_out and "unchanged" in table_out
+    assert main(["sync", str(legacy_repo), "--check"]) == 0
+    capsys.readouterr()
+
+    assert main(["config", str(legacy_repo), "--home", str(empty_home), "--json"]) == 0
+    cfg_after = json.loads(capsys.readouterr().out)
+    assert cfg_after["warnings"] == []
+
+    # 3. Custom harness subset is preserved untouched ("skipped") and emits zero backfill warning
+    subset_repo = tmp_path / "subset_repo"
+    assert main(["init", str(subset_repo), "--harnesses", "claude,codex"]) == 0
+    capsys.readouterr()
+    subset_before = (subset_repo / CONFIG_FILENAME).read_bytes()
+
+    assert main(["config", str(subset_repo), "--home", str(empty_home), "--json"]) == 0
+    subset_cfg_payload = json.loads(capsys.readouterr().out)
+    assert subset_cfg_payload["warnings"] == []
+
+    assert main(["sync", str(subset_repo), "--backfill-harnesses", "--json"]) == 0
+    subset_bf = json.loads(capsys.readouterr().out)
+    assert subset_bf["ok"] is True
+    assert subset_bf["harnesses_backfill"] == "skipped"
+    assert (subset_repo / CONFIG_FILENAME).read_bytes() == subset_before
+    assert not (subset_repo / "GEMINI.md").exists()
+    assert not (subset_repo / ".github").exists()
+
+    # 4. Symlinked .stewardkit.toml fails closed on --backfill-harnesses without touching target
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    ext_cfg = outside / "shared.toml"
+    ext_cfg.write_bytes(legacy_toml.encode("utf-8"))
+    sym_repo = tmp_path / "sym_repo"
+    sym_repo.mkdir()
+    (sym_repo / CONFIG_FILENAME).symlink_to(ext_cfg)
+    assert main(["sync", str(sym_repo), "--backfill-harnesses"]) == 1
+    assert "symlink" in capsys.readouterr().err
+    assert ext_cfg.read_bytes() == legacy_toml.encode("utf-8")
+
+    # 5. Pre-validation of new targets (symlink or directory GEMINI.md) fails BEFORE mutating .stewardkit.toml
+    sym_target_repo = tmp_path / "sym_target_repo"
+    sym_target_repo.mkdir()
+    (sym_target_repo / CONFIG_FILENAME).write_bytes(legacy_toml.encode("utf-8"))
+    ext_gemini = outside / "ext_gemini.md"
+    ext_gemini.write_text("# external\n", encoding="utf-8")
+    (sym_target_repo / "GEMINI.md").symlink_to(ext_gemini)
+    assert main(["sync", str(sym_target_repo), "--backfill-harnesses"]) == 1
+    assert "symlink" in capsys.readouterr().err
+    assert (sym_target_repo / CONFIG_FILENAME).read_bytes() == legacy_toml.encode("utf-8")
+    assert ext_gemini.read_text(encoding="utf-8") == "# external\n"
+
+    dir_target_repo = tmp_path / "dir_target_repo"
+    dir_target_repo.mkdir()
+    (dir_target_repo / CONFIG_FILENAME).write_bytes(legacy_toml.encode("utf-8"))
+    (dir_target_repo / "GEMINI.md").mkdir()
+    assert main(["sync", str(dir_target_repo), "--backfill-harnesses"]) == 1
+    assert "regular file" in capsys.readouterr().err
+    assert (dir_target_repo / CONFIG_FILENAME).read_bytes() == legacy_toml.encode("utf-8")
+
+    # Combining explicit cfg with backfill_harnesses=True fails closed with ValueError
+    with pytest.raises(ValueError, match="backfill_harnesses"):
+        sync_repo(legacy_repo, cfg=WorkflowConfig(), backfill_harnesses=True)

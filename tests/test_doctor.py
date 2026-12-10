@@ -162,7 +162,22 @@ def test_doctor_passes_healthy_repo_and_global_install(tmp_path: Path) -> None:
     manifest = next(r for r in results if r.name == "kit_manifests")
     assert "4 skill(s)" in manifest.detail
     global_res = next(r for r in results if r.name == "global_install")
-    for harness_id in ("opencode", "pi", "qwen", "deepseek", "goose", "hermes"):
+    for harness_id in (
+        "opencode",
+        "pi",
+        "qwen",
+        "deepseek",
+        "goose",
+        "hermes",
+        "cursor",
+        "windsurf",
+        "gemini",
+        "cline",
+        "roo",
+        "amp",
+        "kiro",
+        "factory",
+    ):
         assert harness_id in global_res.detail
 
 
@@ -590,6 +605,14 @@ def test_doctor_rejects_negative_nan_and_inf_min_free_disk_gb_override(tmp_path:
         ("deepseek", ".dsh/skills"),
         ("goose", ".config/goose/skills"),
         ("hermes", ".hermes/skills"),
+        ("cursor", ".cursor/skills"),
+        ("windsurf", ".codeium/windsurf/skills"),
+        ("gemini", ".gemini/skills"),
+        ("cline", ".cline/skills"),
+        ("roo", ".roo/skills"),
+        ("amp", ".config/amp/skills"),
+        ("kiro", ".kiro/skills"),
+        ("factory", ".factory/skills"),
     ],
 )
 def test_doctor_detects_extended_harnesses_global_install_and_user_specialists(
@@ -599,6 +622,8 @@ def test_doctor_detects_extended_harnesses_global_install_and_user_specialists(
 ) -> None:
     kit = _healthy_kit(tmp_path)
     home = tmp_path / "home"
+    if harness_id == "windsurf":
+        (home / ".windsurf").mkdir(parents=True)
     install_global(kit_root=kit, home_dir=home, harnesses=[harness_id], mode="symlink")
 
     spec_dir = home / skills_rel / f"my-{harness_id}-specialist"
@@ -607,6 +632,13 @@ def test_doctor_detects_extended_harnesses_global_install_and_user_specialists(
         f"---\nname: my-{harness_id}-specialist\ndescription: Custom {harness_id} specialist\n---\n",
         encoding="utf-8",
     )
+    if harness_id == "windsurf":
+        alt_spec = home / ".windsurf/skills/my-windsurf-alt-specialist"
+        alt_spec.mkdir(parents=True)
+        (alt_spec / "SKILL.md").write_text(
+            "---\nname: my-windsurf-alt-specialist\ndescription: Alt-root Windsurf specialist\n---\n",
+            encoding="utf-8",
+        )
     if harness_id == "hermes":
         # Hermes also organizes skills 2 levels deep (`<category>/<skill>/SKILL.md`),
         # while hidden directories and managed `steward-*` skills must be ignored.
@@ -653,10 +685,25 @@ def test_doctor_detects_extended_harnesses_global_install_and_user_specialists(
     spec_res = next(r for r in res_ok if r.name == "specialists")
     assert spec_res.status == "PASS"
     assert harness_id in spec_res.detail
-    if harness_id == "hermes":
+    if harness_id in {"hermes", "windsurf"}:
         assert "found 2 user-level specialist skill(s)" in spec_res.detail
 
-    # Broken symlink under harness global skills dir must fail global_install
+    # Broken symlink under harness global skills dir (and alt dir for Windsurf) must fail global_install
+    if harness_id == "windsurf":
+        alt_broken = home / ".windsurf/skills" / MANAGED_SKILL_NAMES[0]
+        alt_target = alt_broken.resolve()
+        alt_broken.unlink()
+        alt_broken.symlink_to(tmp_path / "missing-alt-skill")
+        res_alt_broken = run_doctor(
+            repo_root=repo,
+            home_dir=home,
+            kit_root=kit,
+            disk_usage_fn=lambda _p: _DiskUsage(100 * 1024**3, 50 * 1024**3, 50 * 1024**3),
+        )
+        assert next(r for r in res_alt_broken if r.name == "global_install").status == "FAIL"
+        alt_broken.unlink()
+        alt_broken.symlink_to(alt_target)
+
     broken = home / skills_rel / MANAGED_SKILL_NAMES[0]
     broken.unlink()
     broken.symlink_to(tmp_path / "missing-skill")

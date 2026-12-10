@@ -10,11 +10,13 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tomllib
 import uuid
 
 from stewardkit.config import (
     CONFIG_FILENAME,
     DEFAULT_SPECIALIST_CATALOG,
+    HARNESSES_ALL,
     LOCAL_CONFIG_FILENAME,
     VALID_HARNESSES,
     BarConfig,
@@ -28,7 +30,9 @@ from stewardkit.config import (
     _atomic_write_text,
     assert_contained_path,
     default_config_for_profile,
+    is_legacy_default_harnesses,
     load_config,
+    replace_toml_harnesses_with_all,
     resolve_path_strict_cycles,
     write_config,
 )
@@ -114,6 +118,8 @@ class SyncReport:
     errors: list[str] = field(default_factory=list)
     scaffolded: list[str] = field(default_factory=list)
     gitignore_status: str | None = None
+    harnesses_backfill: str | None = None
+    harnesses_backfill_detail: str = ""
 
     @property
     def has_drift(self) -> bool:
@@ -595,23 +601,40 @@ def _uninstall_global_rule_file(
     )
 
 
-def _normalize_harnesses(harnesses: Sequence[str] | None) -> list[str]:
+def _normalize_harnesses(harnesses: Sequence[str] | str | None) -> list[str]:
     if harnesses is None:
         return list(VALID_HARNESSES)
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in harnesses:
+    if isinstance(harnesses, str):
+        name = harnesses.strip().lower()
+        if name == HARNESSES_ALL:
+            return list(VALID_HARNESSES)
+        items: Sequence[str] = [harnesses]
+    else:
+        items = harnesses
+    cleaned: list[tuple[str, str]] = []
+    for raw in items:
         name = raw.strip().lower()
         if not name:
             continue
+        cleaned.append((raw, name))
+    if not cleaned:
+        raise ValueError("at least one harness must be specified")
+    if any(name == HARNESSES_ALL for _raw, name in cleaned):
+        if all(name == HARNESSES_ALL for _raw, name in cleaned):
+            return list(VALID_HARNESSES)
+        raise ValueError(
+            "harnesses cannot mix 'all' with explicit harness names; "
+            "use 'all' or a list of specific harnesses"
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw, name in cleaned:
         if name not in VALID_HARNESSES:
             allowed = ", ".join(VALID_HARNESSES)
             raise ValueError(f"unknown harness {raw!r}; allowed values: {allowed}")
         if name not in seen:
             seen.add(name)
             out.append(name)
-    if not out:
-        raise ValueError("at least one harness must be specified")
     return out
 
 
@@ -761,9 +784,8 @@ def install_global(
             continue
 
         skill_roots = [paths.global_dir]
-        if harness == "codex" and paths.global_alt_dir is not None:
-            if (home / ".codex").exists():
-                skill_roots.append(paths.global_alt_dir)
+        if paths.global_alt_dir is not None and paths.global_alt_dir.parent.is_dir():
+            skill_roots.append(paths.global_alt_dir)
 
         for sroot in skill_roots:
             for skill_dir in skills:
@@ -789,14 +811,86 @@ def install_global(
     return actions
 
 
+def _plan_harnesses_backfill(root: Path) -> tuple[str, str, Path, bytes | None]:
+    """Plan legacy `harnesses` backfill to `"all"` without writing to disk."""
+    cfg_path = assert_contained_path(root / CONFIG_FILENAME, root, allow_symlinks=False)
+    if not cfg_path.exists():
+        raise ConfigError(f"config file not found: {cfg_path}")
+    if not cfg_path.is_file():
+        raise ConfigError(f"config path is not a regular file: {cfg_path}")
+
+    # Validate existing shared config before inspecting or rewriting raw TOML.
+    load_config(root, include_local=False, include_user=False)
+
+    raw_text = _read_utf8_file(cfg_path)
+    data = tomllib.loads(raw_text)
+    wk = data.get("stewardkit")
+    raw_harnesses = wk.get("harnesses") if isinstance(wk, dict) else None
+
+    if raw_harnesses is None:
+        return "unchanged", 'harnesses already set to "all"', cfg_path, None
+    if isinstance(raw_harnesses, str) and raw_harnesses.strip().lower() == HARNESSES_ALL:
+        return "unchanged", 'harnesses already set to "all"', cfg_path, None
+    if (
+        isinstance(raw_harnesses, list)
+        and raw_harnesses
+        and all(isinstance(h, str) and h.strip().lower() == HARNESSES_ALL for h in raw_harnesses)
+    ):
+        return "unchanged", 'harnesses already set to "all"', cfg_path, None
+
+    if is_legacy_default_harnesses(raw_harnesses):
+        updated = replace_toml_harnesses_with_all(raw_text)
+        return (
+            "updated",
+            'migrated legacy default harnesses list to "all"',
+            cfg_path,
+            updated.encode("utf-8"),
+        )
+
+    return (
+        "skipped",
+        'custom harnesses subset preserved; set harnesses = "all" in .stewardkit.toml to opt in',
+        cfg_path,
+        None,
+    )
+
+
+def backfill_harnesses_config(
+    repo_root: Path,
+    *,
+    dry_run: bool = False,
+) -> tuple[str, str]:
+    """Migrate a legacy default `harnesses` list in `.stewardkit.toml` to `"all"`.
+
+    Returns `(status, detail)` where `status` is `"updated"`, `"unchanged"`, or `"skipped"`.
+    Preserves custom harness subsets without modifying `.stewardkit.toml` and refuses symlinks.
+    """
+    root = resolve_path_strict_cycles(Path(repo_root).expanduser())
+    status, detail, cfg_path, updated_bytes = _plan_harnesses_backfill(root)
+    if not dry_run and updated_bytes is not None:
+        _atomic_write_bytes(cfg_path, updated_bytes)
+    return status, detail
+
+
 def sync_repo(
     repo_root: Path,
     check: bool = False,
     dry_run: bool = False,
     cfg: WorkflowConfig | None = None,
+    backfill_harnesses: bool = False,
 ) -> SyncReport:
     """Idempotently sync managed workflow blocks across all configured repo targets."""
+    if backfill_harnesses and check:
+        raise ValueError("cannot combine --check with --backfill-harnesses")
+    if backfill_harnesses and cfg is not None:
+        raise ValueError("cannot combine explicit cfg with backfill_harnesses=True")
     root = resolve_path_strict_cycles(Path(repo_root).expanduser())
+    bf_status: str | None = None
+    bf_detail = ""
+    bf_cfg_path: Path | None = None
+    bf_bytes: bytes | None = None
+    if backfill_harnesses:
+        bf_status, bf_detail, bf_cfg_path, bf_bytes = _plan_harnesses_backfill(root)
     if cfg is not None:
         config = cfg
     else:
@@ -804,7 +898,13 @@ def sync_repo(
         if not (cfg_candidate.is_symlink() or cfg_candidate.exists()):
             raise ConfigError(f"config file not found: {cfg_candidate}")
         config = load_config(root, include_local=False, include_user=False)
-    report = SyncReport(repo_root=root)
+        if bf_status == "updated":
+            config.harnesses = list(VALID_HARNESSES)
+    report = SyncReport(
+        repo_root=root,
+        harnesses_backfill=bf_status,
+        harnesses_backfill_detail=bf_detail,
+    )
     targets = repo_targets(config)
 
     # Pre-validate containment, reject symlinks, and reject non-file targets before any read or write.
@@ -815,6 +915,9 @@ def sync_repo(
                 raise ConfigError(
                     f"managed target path is not a regular file: {target.rel_path}"
                 )
+
+    if not dry_run and bf_bytes is not None and bf_cfg_path is not None:
+        _atomic_write_bytes(bf_cfg_path, bf_bytes)
 
     for target in targets:
         abs_path = (
@@ -1049,7 +1152,7 @@ def _resolve_scaffold_target(root: Path, rel_doc: str) -> str:
 
 def init_repo(
     repo_root: Path,
-    harnesses: Sequence[str] | None = None,
+    harnesses: Sequence[str] | str | None = None,
     antigravity_file: str = "AGENTS.md",
     junie_legacy_guidelines: bool = False,
     copilot_apply_to: str = "**",

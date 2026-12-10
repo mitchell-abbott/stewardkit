@@ -12,14 +12,18 @@ import stat
 import subprocess
 import pytest
 
+from stewardkit.cli import build_parser
 from stewardkit.config import (
     CONFIG_FILENAME,
     CURRENT_SCHEMA_VERSION,
     DEFAULT_BLOCKED_STAGED_GLOBS,
     DEFAULT_SPECIALIST_CATALOG,
+    HARNESSES_ALL,
+    HISTORICAL_DEFAULT_HARNESS_SETS,
     LOCAL_CONFIG_FILENAME,
     PROFILE_DEFAULTS,
     USER_CONFIG_FILENAME,
+    VALID_HARNESSES,
     BarConfig,
     ConfigError,
     DocsConfig,
@@ -41,11 +45,13 @@ from stewardkit.config import (
     dump_user_config,
     external_state_dir,
     find_repo_root,
+    is_legacy_default_harnesses,
     is_path_excluded,
     load_config,
     load_user_config_data,
     local_config_path_for,
     render_config_toml,
+    replace_toml_harnesses_with_all,
     resolve_config_with_sources,
     resolve_path_strict_cycles,
     resolve_timezone,
@@ -89,6 +95,14 @@ def test_default_config_loads_and_round_trips_toml(tmp_path: Path) -> None:
             "deepseek",
             "goose",
             "hermes",
+            "cursor",
+            "windsurf",
+            "gemini",
+            "cline",
+            "roo",
+            "amp",
+            "kiro",
+            "factory",
         ],
         antigravity_file="GEMINI.md",
         junie_legacy_guidelines=True,
@@ -187,6 +201,7 @@ def test_repo_targets_default_deduplicates_agents_md_and_omits_legacy_junie() ->
         "CLAUDE.md",
         ".github/copilot-instructions.md",
         ".github/instructions/stewardkit.instructions.md",
+        "GEMINI.md",
     ]
     agents = targets[0]
     assert agents.harnesses == (
@@ -199,9 +214,21 @@ def test_repo_targets_default_deduplicates_agents_md_and_omits_legacy_junie() ->
         "deepseek",
         "goose",
         "hermes",
+        "cursor",
+        "windsurf",
+        "cline",
+        "roo",
+        "amp",
+        "kiro",
+        "factory",
     )
     assert agents.max_bytes == ANTIGRAVITY_MAX_RULE_BYTES
     assert ANTIGRAVITY_MAX_RULE_BYTES == 24_000
+    gemini_target = targets[4]
+    assert gemini_target.rel_path == "GEMINI.md"
+    assert gemini_target.harnesses == ("gemini",)
+    assert gemini_target.max_bytes is None
+    assert tuple(HARNESS_SPECS) == VALID_HARNESSES
     assert set(HARNESS_SPECS) == {
         "antigravity",
         "claude",
@@ -214,18 +241,49 @@ def test_repo_targets_default_deduplicates_agents_md_and_omits_legacy_junie() ->
         "deepseek",
         "goose",
         "hermes",
+        "cursor",
+        "windsurf",
+        "gemini",
+        "cline",
+        "roo",
+        "amp",
+        "kiro",
+        "factory",
     }
     expected_extended = {
-        "opencode": (".config/opencode/skills", ".config/opencode/AGENTS.md"),
-        "pi": (".pi/agent/skills", ".pi/agent/AGENTS.md"),
-        "qwen": (".qwen/skills", ".qwen/QWEN.md"),
-        "deepseek": (".dsh/skills", ".dsh/AGENTS.md"),
-        "goose": (".config/goose/skills", ".config/goose/AGENTS.md"),
-        "hermes": (".hermes/skills", ".hermes/SOUL.md"),
+        "opencode": (".config/opencode/skills", None, ".config/opencode/AGENTS.md"),
+        "pi": (".pi/agent/skills", None, ".pi/agent/AGENTS.md"),
+        "qwen": (".qwen/skills", None, ".qwen/QWEN.md"),
+        "deepseek": (".dsh/skills", None, ".dsh/AGENTS.md"),
+        "goose": (".config/goose/skills", None, ".config/goose/AGENTS.md"),
+        "hermes": (".hermes/skills", None, ".hermes/SOUL.md"),
+        "cursor": (".cursor/skills", None, None),
+        "windsurf": (
+            ".codeium/windsurf/skills",
+            ".windsurf/skills",
+            ".codeium/windsurf/memories/global_rules.md",
+        ),
+        "gemini": (".gemini/skills", None, ".gemini/GEMINI.md"),
+        "cline": (".cline/skills", None, None),
+        "roo": (".roo/skills", None, ".roo/rules/stewardkit.md"),
+        "amp": (".config/amp/skills", None, ".config/amp/AGENTS.md"),
+        "kiro": (".kiro/skills", None, ".kiro/steering/stewardkit.md"),
+        "factory": (".factory/skills", None, ".factory/AGENTS.md"),
     }
-    for harness_id, (skills_rel, rules_rel) in expected_extended.items():
+    for harness_id, (skills_rel, alt_rel, rules_rel) in expected_extended.items():
         assert HARNESS_SPECS[harness_id].global_dir_rel == skills_rel
+        assert HARNESS_SPECS[harness_id].global_alt_dir_rel == alt_rel
         assert HARNESS_SPECS[harness_id].global_rules_rel == rules_rel
+
+    # CLI --harnesses help stays dynamically in sync with VALID_HARNESSES
+    parser = build_parser()
+    subparsers_action = next(
+        a for a in parser._actions if getattr(a, "choices", None) and "init" in a.choices
+    )
+    for sub_name in ("init", "install-global"):
+        help_text = subparsers_action.choices[sub_name].format_help()
+        for harness_id in VALID_HARNESSES:
+            assert harness_id in help_text
 
 
 def test_repo_targets_antigravity_gemini_file_avoids_duplicate_agents_md_when_solo() -> None:
@@ -391,7 +449,24 @@ def test_config_round_trips_non_bmp_unicode_and_del_character_through_toml(tmp_p
     assert "\x7f" not in dumped
 
 
-@pytest.mark.parametrize("harness_id", ["opencode", "pi", "qwen", "deepseek", "goose", "hermes"])
+@pytest.mark.parametrize(
+    "harness_id",
+    [
+        "opencode",
+        "pi",
+        "qwen",
+        "deepseek",
+        "goose",
+        "hermes",
+        "cursor",
+        "windsurf",
+        "cline",
+        "roo",
+        "amp",
+        "kiro",
+        "factory",
+    ],
+)
 def test_repo_targets_agents_md_harnesses_solo_and_deduplicated(harness_id: str) -> None:
     solo = WorkflowConfig(harnesses=[harness_id])
     solo_targets = repo_targets(solo)
@@ -404,6 +479,28 @@ def test_repo_targets_agents_md_harnesses_solo_and_deduplicated(harness_id: str)
     assert [t.rel_path for t in combined_targets] == ["AGENTS.md"]
     assert combined_targets[0].harnesses == ("antigravity", harness_id)
     assert combined_targets[0].max_bytes == ANTIGRAVITY_MAX_RULE_BYTES
+
+
+def test_repo_targets_gemini_deduplicates_with_antigravity_gemini_file_and_keeps_cap() -> None:
+    solo = WorkflowConfig(harnesses=["gemini"])
+    solo_targets = repo_targets(solo)
+    assert [t.rel_path for t in solo_targets] == ["GEMINI.md"]
+    assert solo_targets[0].harnesses == ("gemini",)
+    assert solo_targets[0].max_bytes is None
+
+    separate = WorkflowConfig(harnesses=["antigravity", "gemini"], antigravity_file="AGENTS.md")
+    sep_targets = repo_targets(separate)
+    assert [t.rel_path for t in sep_targets] == ["AGENTS.md", "GEMINI.md"]
+    assert sep_targets[0].harnesses == ("antigravity",)
+    assert sep_targets[0].max_bytes == ANTIGRAVITY_MAX_RULE_BYTES
+    assert sep_targets[1].harnesses == ("gemini",)
+    assert sep_targets[1].max_bytes is None
+
+    shared = WorkflowConfig(harnesses=["antigravity", "gemini"], antigravity_file="GEMINI.md")
+    shared_targets = repo_targets(shared)
+    assert [t.rel_path for t in shared_targets] == ["GEMINI.md"]
+    assert shared_targets[0].harnesses == ("antigravity", "gemini")
+    assert shared_targets[0].max_bytes == ANTIGRAVITY_MAX_RULE_BYTES
 
 
 def test_detect_and_resolve_local_timezone_falls_back_to_utc(tmp_path: Path) -> None:
@@ -1215,13 +1312,26 @@ def test_resolve_harness_paths_honors_xdg_config_home_and_windows_appdata(tmp_pa
     assert goose_xdg.global_dir == xdg / "goose" / "skills"
     assert goose_xdg.global_rules_path == xdg / "goose" / "AGENTS.md"
 
+    amp_xdg = resolve_harness_paths(
+        HARNESS_SPECS["amp"],
+        home=home,
+        env={"XDG_CONFIG_HOME": str(xdg)},
+        platform="linux",
+    )
+    assert amp_xdg.global_dir == xdg / "amp" / "skills"
+    assert amp_xdg.global_rules_path == xdg / "amp" / "AGENTS.md"
+    assert amp_xdg.specialist_skill_dirs == (xdg / "amp" / "skills",)
+
     # 2. POSIX with relative or unset XDG_CONFIG_HOME falls back to home/.config
     for env_map in ({}, {"XDG_CONFIG_HOME": "relative/xdg"}):
         oc_fb = resolve_harness_paths("opencode", home=home, env=env_map, platform="linux")
         assert oc_fb.global_dir == home.resolve() / ".config/opencode/skills"
         assert oc_fb.global_rules_path == home.resolve() / ".config/opencode/AGENTS.md"
+        amp_fb = resolve_harness_paths("amp", home=home, env=env_map, platform="linux")
+        assert amp_fb.global_dir == home.resolve() / ".config/amp/skills"
+        assert amp_fb.global_rules_path == home.resolve() / ".config/amp/AGENTS.md"
 
-    # 3. Windows honors %APPDATA% for goose (Block/goose/config) & opencode, else falls back
+    # 3. Windows honors %APPDATA% for goose (Block/goose/config), opencode & amp, else falls back
     goose_win = resolve_harness_paths(
         "goose",
         home=home,
@@ -1240,8 +1350,19 @@ def test_resolve_harness_paths_honors_xdg_config_home_and_windows_appdata(tmp_pa
     assert oc_win.global_dir == appdata / "opencode" / "skills"
     assert oc_win.global_rules_path == appdata / "opencode" / "AGENTS.md"
 
+    amp_win = resolve_harness_paths(
+        "amp",
+        home=home,
+        env={"APPDATA": str(appdata)},
+        platform="win32",
+    )
+    assert amp_win.global_dir == appdata / "amp" / "skills"
+    assert amp_win.global_rules_path == appdata / "amp" / "AGENTS.md"
+
     goose_win_fb = resolve_harness_paths("goose", home=home, env={}, platform="win32")
     assert goose_win_fb.global_dir == home.resolve() / ".config/goose/skills"
+    amp_win_fb = resolve_harness_paths("amp", home=home, env={}, platform="win32")
+    assert amp_win_fb.global_dir == home.resolve() / ".config/amp/skills"
 
     # 3b. Hermes honors $HERMES_HOME on POSIX & Windows, else falls back to home/.hermes
     hermes_home = tmp_path / "custom_hermes"
@@ -1282,6 +1403,17 @@ def test_resolve_harness_paths_honors_xdg_config_home_and_windows_appdata(tmp_pa
         home.resolve() / ".codex/skills",
     )
 
+    windsurf_paths = resolve_harness_paths("windsurf", home=home, env={}, platform="linux")
+    assert windsurf_paths.global_dir == home.resolve() / ".codeium/windsurf/skills"
+    assert windsurf_paths.global_alt_dir == home.resolve() / ".windsurf/skills"
+    assert windsurf_paths.global_rules_path == (
+        home.resolve() / ".codeium/windsurf/memories/global_rules.md"
+    )
+    assert windsurf_paths.specialist_skill_dirs == (
+        home.resolve() / ".codeium/windsurf/skills",
+        home.resolve() / ".windsurf/skills",
+    )
+
 
 def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
     tmp_path: Path,
@@ -1296,7 +1428,7 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
     # 1. External ambient XDG_CONFIG_HOME / HERMES_HOME is ignored when custom home is supplied (env=None)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(outside_xdg))
     monkeypatch.setenv("HERMES_HOME", str(outside_hermes))
-    for harness in ("opencode", "goose"):
+    for harness in ("opencode", "goose", "amp"):
         resolved = resolve_harness_paths(harness, home=custom_home, platform="linux")
         assert resolved.global_dir == custom_home.resolve() / ".config" / harness / "skills"
         assert resolved.global_rules_path == custom_home.resolve() / ".config" / harness / "AGENTS.md"
@@ -1306,7 +1438,7 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
 
     # 2. External ambient APPDATA / HERMES_HOME is ignored on Windows when custom home is supplied (env=None)
     monkeypatch.setenv("APPDATA", str(outside_appdata))
-    for harness in ("opencode", "goose"):
+    for harness in ("opencode", "goose", "amp"):
         resolved = resolve_harness_paths(harness, home=custom_home, platform="win32")
         assert resolved.global_dir == custom_home.resolve() / ".config" / harness / "skills"
         assert resolved.global_rules_path == custom_home.resolve() / ".config" / harness / "AGENTS.md"
@@ -1320,6 +1452,8 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(escaping_link))
     esc_resolved = resolve_harness_paths("opencode", home=custom_home, platform="linux")
     assert esc_resolved.global_dir == custom_home.resolve() / ".config/opencode/skills"
+    esc_amp = resolve_harness_paths("amp", home=custom_home, platform="linux")
+    assert esc_amp.global_dir == custom_home.resolve() / ".config/amp/skills"
 
     cyc_a = custom_home / "cyc_a"
     cyc_b = custom_home / "cyc_b"
@@ -1328,6 +1462,8 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(cyc_a))
     cyc_resolved = resolve_harness_paths("goose", home=custom_home, platform="linux")
     assert cyc_resolved.global_dir == custom_home.resolve() / ".config/goose/skills"
+    cyc_amp = resolve_harness_paths("amp", home=custom_home, platform="linux")
+    assert cyc_amp.global_dir == custom_home.resolve() / ".config/amp/skills"
 
     monkeypatch.setenv("HERMES_HOME", str(cyc_a))
     hermes_cyc = resolve_harness_paths("hermes", home=custom_home, platform="linux")
@@ -1338,11 +1474,15 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(inside_xdg))
     in_resolved = resolve_harness_paths("opencode", home=custom_home, platform="linux")
     assert in_resolved.global_dir == inside_xdg / "opencode" / "skills"
+    in_amp = resolve_harness_paths("amp", home=custom_home, platform="linux")
+    assert in_amp.global_dir == inside_xdg / "amp" / "skills"
 
     inside_appdata = custom_home / "Roaming"
     monkeypatch.setenv("APPDATA", str(inside_appdata))
     in_win = resolve_harness_paths("goose", home=custom_home, platform="win32")
     assert in_win.global_dir == inside_appdata / "Block" / "goose" / "config" / "skills"
+    in_amp_win = resolve_harness_paths("amp", home=custom_home, platform="win32")
+    assert in_amp_win.global_dir == inside_appdata / "amp" / "skills"
 
     inside_hermes = custom_home / "my_hermes"
     monkeypatch.setenv("HERMES_HOME", str(inside_hermes))
@@ -1358,6 +1498,13 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
         platform="linux",
     )
     assert explicit_xdg.global_dir == outside_xdg / "opencode" / "skills"
+    explicit_amp = resolve_harness_paths(
+        "amp",
+        home=custom_home,
+        env={"XDG_CONFIG_HOME": str(outside_xdg)},
+        platform="linux",
+    )
+    assert explicit_amp.global_dir == outside_xdg / "amp" / "skills"
 
     explicit_win = resolve_harness_paths(
         "goose",
@@ -1530,12 +1677,19 @@ def test_detect_installed_harnesses_respects_xdg_appdata_and_never_creates_dirs(
     appdata = tmp_path / "appdata"
     hermes_custom = tmp_path / "hermes_custom"
     for d in (
-        home / ".gemini",
+        home / ".gemini" / "config",
         home / ".codex",
         home / ".pi",
         home / ".dsh",
+        home / ".cursor",
+        home / ".cline",
+        home / ".roo",
+        home / ".kiro",
+        home / ".factory",
         xdg / "opencode",
+        xdg / "amp",
         appdata / "Block" / "goose" / "config",
+        appdata / "amp",
         hermes_custom,
     ):
         d.mkdir(parents=True)
@@ -1548,14 +1702,94 @@ def test_detect_installed_harnesses_respects_xdg_appdata_and_never_creates_dirs(
         env={"XDG_CONFIG_HOME": str(xdg), "HERMES_HOME": str(hermes_custom)},
         platform="linux",
     )
-    assert linux_detected == ["antigravity", "codex", "opencode", "pi", "deepseek", "hermes"]
+    assert linux_detected == [
+        "antigravity",
+        "codex",
+        "opencode",
+        "pi",
+        "deepseek",
+        "hermes",
+        "cursor",
+        "cline",
+        "roo",
+        "amp",
+        "kiro",
+        "factory",
+    ]
 
     win_detected = detect_installed_harnesses(
         home=home,
         env={"APPDATA": str(appdata)},
         platform="win32",
     )
-    assert win_detected == ["antigravity", "codex", "pi", "deepseek", "goose"]
+    assert win_detected == [
+        "antigravity",
+        "codex",
+        "pi",
+        "deepseek",
+        "goose",
+        "cursor",
+        "cline",
+        "roo",
+        "amp",
+        "kiro",
+        "factory",
+    ]
+
+
+def test_detect_installed_harnesses_disambiguates_antigravity_and_gemini_and_windsurf_dual_roots(
+    tmp_path: Path,
+) -> None:
+    # 1. Bare empty ~/.gemini detects neither Antigravity nor Gemini CLI
+    bare = tmp_path / "bare_gemini"
+    (bare / ".gemini").mkdir(parents=True)
+    assert detect_installed_harnesses(home=bare, env={}, platform="linux") == []
+
+    # 2. Antigravity-only markers (~/.gemini/config or ~/.gemini/antigravity) detect only antigravity
+    for ag_subdir in ("config", "antigravity"):
+        h = tmp_path / f"ag_{ag_subdir}"
+        (h / ".gemini" / ag_subdir).mkdir(parents=True)
+        assert detect_installed_harnesses(home=h, env={}, platform="linux") == ["antigravity"]
+
+    # 3. Gemini-CLI-only markers (dirs: skills, extensions; files: settings.json, GEMINI.md) detect only gemini
+    for dir_marker in ("skills", "extensions"):
+        h = tmp_path / f"gem_dir_{dir_marker}"
+        (h / ".gemini" / dir_marker).mkdir(parents=True)
+        assert detect_installed_harnesses(home=h, env={}, platform="linux") == ["gemini"]
+    for file_marker in ("settings.json", "GEMINI.md"):
+        h = tmp_path / f"gem_file_{file_marker.replace('.', '_')}"
+        (h / ".gemini").mkdir(parents=True)
+        (h / ".gemini" / file_marker).write_text("{}", encoding="utf-8")
+        assert detect_installed_harnesses(home=h, env={}, platform="linux") == ["gemini"]
+
+    # 4. Coexisting Antigravity + Gemini CLI markers detect both in canonical order
+    both = tmp_path / "both_gemini"
+    (both / ".gemini" / "config").mkdir(parents=True)
+    (both / ".gemini" / "settings.json").write_text("{}", encoding="utf-8")
+    assert detect_installed_harnesses(home=both, env={}, platform="linux") == [
+        "antigravity",
+        "gemini",
+    ]
+
+    # 5. Broken symlinks for Antigravity and Gemini CLI markers are safely ignored
+    broken = tmp_path / "broken_gemini"
+    (broken / ".gemini").mkdir(parents=True)
+    for name in ("config", "antigravity", "skills", "extensions", "settings.json", "GEMINI.md"):
+        (broken / ".gemini" / name).symlink_to(tmp_path / f"missing_{name}")
+    assert detect_installed_harnesses(home=broken, env={}, platform="linux") == []
+
+    # 6. Windsurf detects from either ~/.windsurf or ~/.codeium/windsurf, but NOT bare ~/.codeium
+    bare_codeium = tmp_path / "bare_codeium"
+    (bare_codeium / ".codeium").mkdir(parents=True)
+    assert detect_installed_harnesses(home=bare_codeium, env={}, platform="linux") == []
+
+    ws_alt = tmp_path / "ws_alt"
+    (ws_alt / ".windsurf").mkdir(parents=True)
+    assert detect_installed_harnesses(home=ws_alt, env={}, platform="linux") == ["windsurf"]
+
+    ws_primary = tmp_path / "ws_primary"
+    (ws_primary / ".codeium" / "windsurf").mkdir(parents=True)
+    assert detect_installed_harnesses(home=ws_primary, env={}, platform="linux") == ["windsurf"]
 
 
 def test_docs_findings_opt_out_and_directory_paths_in_docs_config(tmp_path: Path) -> None:
@@ -2094,7 +2328,7 @@ def test_windows_drive_and_root_relative_appdata_env_vars_fall_back_safely(
             external_state_dir(repo, home=home, env={"LOCALAPPDATA": bad_env}, platform="win32")
             == expected_state_fallback
         )
-        for harness in ("opencode", "goose"):
+        for harness in ("opencode", "goose", "amp"):
             h_paths = resolve_harness_paths(
                 harness, home=home, env={"APPDATA": bad_env}, platform="win32"
             )
@@ -2118,6 +2352,9 @@ def test_windows_drive_and_root_relative_appdata_env_vars_fall_back_safely(
     )
     oc_win = resolve_harness_paths("opencode", home=home, env={"APPDATA": win_appdata}, platform="win32")
     assert oc_win.global_dir == Path(win_appdata) / "opencode" / "skills"
+    amp_win = resolve_harness_paths("amp", home=home, env={"APPDATA": win_appdata}, platform="win32")
+    assert amp_win.global_dir == Path(win_appdata) / "amp" / "skills"
+    assert amp_win.global_rules_path == Path(win_appdata) / "amp" / "AGENTS.md"
     hermes_win_abs = resolve_harness_paths(
         "hermes", home=home, env={"HERMES_HOME": win_hermes}, platform="win32"
     )
@@ -2462,3 +2699,163 @@ def test_require_specialist_skills_profile_defaults_validation_local_lock_and_us
     uc_file.write_text('[stewardkit]\nrequire_specialist_skills = "true"\n', encoding="utf-8")
     with pytest.raises(ConfigError, match="require_specialist_skills must be a boolean"):
         load_user_config_data(home_dir=home, env={}, platform="linux")
+
+
+def test_harnesses_all_shorthand_validation_round_trip_and_legacy_detection(
+    tmp_path: Path,
+) -> None:
+    # 1. Default WorkflowConfig and "all" / ["all"] normalize to VALID_HARNESSES and dump as "all"
+    default_cfg = WorkflowConfig()
+    assert default_cfg.harnesses == list(VALID_HARNESSES)
+    assert f'harnesses = "{HARNESSES_ALL}"' in dump_config(default_cfg)
+
+    for raw_val in (
+        "all",
+        " ALL ",
+        ["all"],
+        ["ALL", "all"],
+        list(VALID_HARNESSES),
+        sorted(VALID_HARNESSES),
+        list(reversed(VALID_HARNESSES)),
+    ):
+        cfg = WorkflowConfig(harnesses=raw_val)  # type: ignore[arg-type]
+        assert cfg.harnesses == list(VALID_HARNESSES)
+        assert f'harnesses = "{HARNESSES_ALL}"' in dump_config(cfg)
+        repo = tmp_path / f"rt_{abs(hash(str(raw_val)))}"
+        write_config(repo, cfg)
+        loaded = load_config(repo, include_user=False)
+        assert loaded == cfg
+        assert dump_config(loaded) == dump_config(cfg)
+
+    # Defense-in-depth: post-construction reorder containing all VALID_HARNESSES still dumps as "all"
+    mutated_all = WorkflowConfig()
+    mutated_all.harnesses = sorted(VALID_HARNESSES)
+    assert f'harnesses = "{HARNESSES_ALL}"' in dump_config(mutated_all)
+
+    # Explicit subset round-trips as a TOML array (not "all")
+    subset_cfg = WorkflowConfig(harnesses=["claude", "codex"])
+    subset_dumped = dump_config(subset_cfg)
+    assert 'harnesses = ["claude", "codex"]' in subset_dumped
+    subset_repo = tmp_path / "subset_repo"
+    write_config(subset_repo, subset_cfg)
+    assert load_config(subset_repo, include_user=False) == subset_cfg
+
+    # 2. Invalid string values, empty lists, non-strings, and mixed "all" lists fail closed
+    for bad_val in ("claude", "", "   ", [], [123], ["all", "claude"], ["claude", "all"], ["all", "bogus"]):
+        with pytest.raises(ConfigError):
+            WorkflowConfig(harnesses=bad_val)  # type: ignore[arg-type]
+
+    for idx, toml_snippet in enumerate(
+        (
+            '[stewardkit]\nharnesses = "claude"\n',
+            '[stewardkit]\nharnesses = ""\n',
+            "[stewardkit]\nharnesses = []\n",
+            '[stewardkit]\nharnesses = ["all", "claude"]\n',
+            '[stewardkit]\nharnesses = ["claude", "ALL"]\n',
+            '[stewardkit]\nharnesses = ["all", "unknown_agent"]\n',
+        )
+    ):
+        bad_dir = tmp_path / f"bad_harnesses_{idx}"
+        bad_dir.mkdir()
+        (bad_dir / CONFIG_FILENAME).write_text(toml_snippet, encoding="utf-8")
+        with pytest.raises(ConfigError):
+            load_config(bad_dir, include_user=False)
+
+    # 3. is_legacy_default_harnesses recognizes historical + current full lists only
+    assert len(HISTORICAL_DEFAULT_HARNESS_SETS) >= 3
+    for hist_set in HISTORICAL_DEFAULT_HARNESS_SETS:
+        assert is_legacy_default_harnesses(sorted(hist_set)) is True
+        assert is_legacy_default_harnesses([h.upper() for h in sorted(hist_set, reverse=True)]) is True
+    assert is_legacy_default_harnesses(list(VALID_HARNESSES)) is True
+
+    # Non-legacy values: omitted, "all", ["all"], invalid types, and custom subsets
+    for non_legacy in (
+        None,
+        "all",
+        " ALL ",
+        ["all"],
+        ["ALL"],
+        [],
+        123,
+        ["claude", "codex"],
+        [h for h in sorted(HISTORICAL_DEFAULT_HARNESS_SETS[1]) if h != "copilot"],
+    ):
+        assert is_legacy_default_harnesses(non_legacy) is False
+
+
+def test_replace_toml_harnesses_with_all_preserves_formatting_comments_and_crlf() -> None:
+    # 1. Single-line array with comments and inline comment preserved byte-for-byte
+    single_line = (
+        "# Top comment\n"
+        "[stewardkit]\n"
+        'profile = "strict"\n'
+        '# Keep this note\n'
+        'harnesses = ["antigravity", "claude", "codex", "copilot", "junie"]  # legacy list\n'
+        'antigravity_file = "AGENTS.md"\n'
+    )
+    single_expected = single_line.replace(
+        '["antigravity", "claude", "codex", "copilot", "junie"]',
+        '"all"',
+    )
+    assert replace_toml_harnesses_with_all(single_line) == single_expected
+
+    # 2. Multiline array with CRLF line endings and internal comments preserved
+    multiline_crlf = (
+        "# Header\r\n"
+        "[stewardkit]\r\n"
+        "harnesses = [\r\n"
+        '  "antigravity", # first\r\n'
+        '  "claude",\r\n'
+        '  "codex",\r\n'
+        '  "copilot",\r\n'
+        '  "junie",\r\n'
+        "] # trailing comment\r\n"
+        "\r\n"
+        "[stewardkit.git]\r\n"
+        'default_branch = "main"\r\n'
+    )
+    multiline_out = replace_toml_harnesses_with_all(multiline_crlf)
+    assert multiline_out == (
+        "# Header\r\n"
+        "[stewardkit]\r\n"
+        'harnesses = "all" # trailing comment\r\n'
+        "\r\n"
+        "[stewardkit.git]\r\n"
+        'default_branch = "main"\r\n'
+    )
+    assert "\n" not in multiline_out.replace("\r\n", "")
+
+    # 3. Dotted top-level key and decoy multiline strings / other tables are handled safely
+    dotted = (
+        'stewardkit.profile = "standard"\n'
+        'stewardkit.harnesses = ["antigravity", "claude", "codex", "copilot", "junie"]\n'
+    )
+    assert replace_toml_harnesses_with_all(dotted) == (
+        'stewardkit.profile = "standard"\n'
+        'stewardkit.harnesses = "all"\n'
+    )
+
+    with_multiline_decoy = (
+        "[other]\n"
+        'doc = """\n'
+        "[stewardkit]\n"
+        'harnesses = ["claude"]\n'
+        '"""\n'
+        "raw = '''\n"
+        "[stewardkit]\n"
+        'harnesses = ["codex"]\n'
+        "'''\n"
+        "\n"
+        "[stewardkit]\n"
+        'harnesses = ["antigravity", "claude", "codex", "copilot", "junie"]\n'
+    )
+    rewritten_decoy = replace_toml_harnesses_with_all(with_multiline_decoy)
+    assert 'doc = """\n[stewardkit]\nharnesses = ["claude"]\n"""' in rewritten_decoy
+    assert "raw = '''\n[stewardkit]\nharnesses = [\"codex\"]\n'''" in rewritten_decoy
+    assert rewritten_decoy.endswith('[stewardkit]\nharnesses = "all"\n')
+
+    # 4. Missing key or invalid TOML fails closed with ConfigError
+    with pytest.raises(ConfigError):
+        replace_toml_harnesses_with_all('[stewardkit]\nprofile = "standard"\n')
+    with pytest.raises(ConfigError):
+        replace_toml_harnesses_with_all("not = [valid toml")

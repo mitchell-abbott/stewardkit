@@ -85,6 +85,14 @@ def test_install_global_symlink_mode_installs_all_supported_harnesses_and_never_
         ".dsh/skills",
         ".config/goose/skills",
         ".hermes/skills",
+        ".cursor/skills",
+        ".codeium/windsurf/skills",
+        ".gemini/skills",
+        ".cline/skills",
+        ".roo/skills",
+        ".config/amp/skills",
+        ".kiro/skills",
+        ".factory/skills",
     ):
         for skill in MANAGED_SKILL_NAMES:
             target = home / rel_dir / skill
@@ -156,7 +164,25 @@ def test_install_global_with_global_rules_upserts_managed_blocks_preserving_user
     install_global(
         kit_root=kit,
         home_dir=home,
-        harnesses=["claude", "codex", "junie", "opencode", "pi", "qwen", "deepseek", "goose", "hermes"],
+        harnesses=[
+            "claude",
+            "codex",
+            "junie",
+            "opencode",
+            "pi",
+            "qwen",
+            "deepseek",
+            "goose",
+            "hermes",
+            "cursor",
+            "windsurf",
+            "gemini",
+            "cline",
+            "roo",
+            "amp",
+            "kiro",
+            "factory",
+        ],
         with_global_rules=True,
     )
 
@@ -172,8 +198,17 @@ def test_install_global_with_global_rules_upserts_managed_blocks_preserving_user
         ".dsh/AGENTS.md",
         ".config/goose/AGENTS.md",
         ".hermes/SOUL.md",
+        ".codeium/windsurf/memories/global_rules.md",
+        ".gemini/GEMINI.md",
+        ".roo/rules/stewardkit.md",
+        ".config/amp/AGENTS.md",
+        ".kiro/steering/stewardkit.md",
+        ".factory/AGENTS.md",
     ):
         assert START_MARKER in (home / rel_rules).read_text(encoding="utf-8")
+    # Cursor and Cline have no managed global rules file
+    assert list((home / ".cursor").iterdir()) == [home / ".cursor" / "skills"]
+    assert list((home / ".cline").iterdir()) == [home / ".cline" / "skills"]
 
     # Hermes SOUL.md preserves user persona/voice prose outside managed markers and strips only managed block on uninstall
     soul_after_install = hermes_soul.read_text(encoding="utf-8")
@@ -188,6 +223,7 @@ def test_install_global_uninstall_removes_only_managed_plugin_and_workflow_skill
     kit = _make_fake_kit(tmp_path)
     home = tmp_path / "home"
     (home / ".codex").mkdir(parents=True)
+    (home / ".windsurf").mkdir(parents=True)
 
     # Pre-existing user skills and another Antigravity plugin that must NEVER be deleted
     other_plugin = home / ".gemini/config/plugins/my-other-plugin"
@@ -206,6 +242,15 @@ def test_install_global_uninstall_removes_only_managed_plugin_and_workflow_skill
         ".dsh/skills",
         ".config/goose/skills",
         ".hermes/skills",
+        ".cursor/skills",
+        ".codeium/windsurf/skills",
+        ".windsurf/skills",
+        ".gemini/skills",
+        ".cline/skills",
+        ".roo/skills",
+        ".config/amp/skills",
+        ".kiro/skills",
+        ".factory/skills",
     )
     user_skills = [home / rel_dir / "my-custom-skill" for rel_dir in skill_dirs]
     for usp in user_skills:
@@ -280,6 +325,19 @@ def test_install_global_extended_harnesses_copy_mode_and_crlf_global_rules_prese
         "deepseek": (".dsh/skills", ".dsh/AGENTS.md"),
         "goose": (".config/goose/skills", ".config/goose/AGENTS.md"),
         "hermes": (".hermes/skills", ".hermes/SOUL.md"),
+        "windsurf": (
+            ".codeium/windsurf/skills",
+            ".codeium/windsurf/memories/global_rules.md",
+        ),
+        "gemini": (".gemini/skills", ".gemini/GEMINI.md"),
+        "roo": (".roo/skills", ".roo/rules/stewardkit.md"),
+        "amp": (".config/amp/skills", ".config/amp/AGENTS.md"),
+        "kiro": (".kiro/skills", ".kiro/steering/stewardkit.md"),
+        "factory": (".factory/skills", ".factory/AGENTS.md"),
+    }
+    no_rules_harnesses = {
+        "cursor": ".cursor/skills",
+        "cline": ".cline/skills",
     }
     crlf_prefix = b"# Personal Rules\r\nKeep CRLF intact.\r\n\r\n"
     for _h, (_sdir, rules_rel) in extended.items():
@@ -287,10 +345,11 @@ def test_install_global_extended_harnesses_copy_mode_and_crlf_global_rules_prese
         rpath.parent.mkdir(parents=True, exist_ok=True)
         rpath.write_bytes(crlf_prefix)
 
+    all_copy_harnesses = [*extended, *no_rules_harnesses]
     first = install_global(
         kit_root=kit,
         home_dir=home,
-        harnesses=list(extended),
+        harnesses=all_copy_harnesses,
         mode="copy",
         with_global_rules=True,
     )
@@ -304,11 +363,16 @@ def test_install_global_extended_harnesses_copy_mode_and_crlf_global_rules_prese
         raw_after = (home / rules_rel).read_bytes()
         assert raw_after.startswith(crlf_prefix + START_MARKER.encode("utf-8"))
         snapshots[h] = raw_after
+    for skills_rel in no_rules_harnesses.values():
+        for skill in MANAGED_SKILL_NAMES:
+            copied = home / skills_rel / skill
+            assert copied.is_dir() and not copied.is_symlink()
+            assert (copied / "SKILL.md").is_file()
 
     second = install_global(
         kit_root=kit,
         home_dir=home,
-        harnesses=list(extended),
+        harnesses=all_copy_harnesses,
         mode="copy",
         with_global_rules=True,
     )
@@ -777,11 +841,11 @@ def test_install_global_and_doctor_never_escape_custom_home_under_external_xdg_o
     monkeypatch.setenv("APPDATA", str(external_appdata))
     monkeypatch.setenv("HERMES_HOME", str(external_hermes))
 
-    # Install opencode + goose + hermes into custom home_dir; external XDG/APPDATA/HERMES_HOME must NEVER be created
+    # Install opencode + goose + amp + hermes into custom home_dir; external XDG/APPDATA/HERMES_HOME must NEVER be created
     actions = install_global(
         kit_root=kit,
         home_dir=tmp_home,
-        harnesses=["opencode", "goose", "hermes"],
+        harnesses=["opencode", "goose", "amp", "hermes"],
         mode="copy",
         with_global_rules=True,
     )
@@ -792,7 +856,7 @@ def test_install_global_and_doctor_never_escape_custom_home_under_external_xdg_o
     for a in actions:
         assert a.target.resolve().is_relative_to(tmp_home.resolve())
 
-    for harness in ("opencode", "goose"):
+    for harness in ("opencode", "goose", "amp"):
         for skill in MANAGED_SKILL_NAMES:
             assert (tmp_home / ".config" / harness / "skills" / skill / "SKILL.md").is_file()
         assert START_MARKER in (tmp_home / ".config" / harness / "AGENTS.md").read_text(
@@ -809,6 +873,12 @@ def test_install_global_and_doctor_never_escape_custom_home_under_external_xdg_o
         "---\nname: external-specialist\ndescription: Outside sandbox\n---\n",
         encoding="utf-8",
     )
+    ext_amp_spec = external_xdg / "amp" / "skills" / "external-amp-specialist"
+    ext_amp_spec.mkdir(parents=True)
+    (ext_amp_spec / "SKILL.md").write_text(
+        "---\nname: external-amp-specialist\ndescription: Outside amp sandbox\n---\n",
+        encoding="utf-8",
+    )
     ext_hermes_spec = external_hermes / "skills" / "research" / "external-hermes-skill"
     ext_hermes_spec.mkdir(parents=True)
     (ext_hermes_spec / "SKILL.md").write_text(
@@ -817,7 +887,7 @@ def test_install_global_and_doctor_never_escape_custom_home_under_external_xdg_o
     )
 
     repo = tmp_path / "repo"
-    init_repo(repo, harnesses=["opencode", "goose", "hermes"])
+    init_repo(repo, harnesses=["opencode", "goose", "amp", "hermes"])
     res = run_doctor(
         repo_root=repo,
         home_dir=tmp_home,
@@ -827,7 +897,8 @@ def test_install_global_and_doctor_never_escape_custom_home_under_external_xdg_o
     assert not has_failures(res)
     global_res = next(r for r in res if r.name == "global_install")
     assert global_res.status == "PASS"
-    assert "opencode" in global_res.detail and "goose" in global_res.detail and "hermes" in global_res.detail
+    for h in ("opencode", "goose", "amp", "hermes"):
+        assert h in global_res.detail
     spec_res = next(r for r in res if r.name == "specialists")
     assert spec_res.status == "WARN"
 
@@ -835,12 +906,13 @@ def test_install_global_and_doctor_never_escape_custom_home_under_external_xdg_o
     install_global(
         kit_root=kit,
         home_dir=tmp_home,
-        harnesses=["opencode", "goose", "hermes"],
+        harnesses=["opencode", "goose", "amp", "hermes"],
         uninstall=True,
     )
     assert (ext_spec / "SKILL.md").is_file()
+    assert (ext_amp_spec / "SKILL.md").is_file()
     assert (ext_hermes_spec / "SKILL.md").is_file()
-    for harness in ("opencode", "goose"):
+    for harness in ("opencode", "goose", "amp"):
         assert not (tmp_home / ".config" / harness / "AGENTS.md").exists()
         for skill in MANAGED_SKILL_NAMES:
             assert not (tmp_home / ".config" / harness / "skills" / skill).exists()
@@ -870,15 +942,34 @@ def test_install_global_auto_detects_installed_harnesses_avoids_empty_home_pollu
     assert "auto:skip" in capsys.readouterr().out
     assert list(empty_home.iterdir()) == []
 
-    # 2. Home with only ~/.gemini and ~/.claude installs ONLY antigravity and claude
+    # 2. Home with only ~/.gemini/config and ~/.claude installs ONLY antigravity and claude
     partial_home = tmp_path / "partial_home"
-    (partial_home / ".gemini").mkdir(parents=True)
+    (partial_home / ".gemini" / "config").mkdir(parents=True)
     (partial_home / ".claude").mkdir(parents=True)
     detected_actions = install_global(kit_root=kit, home_dir=partial_home, mode="copy")
     assert {a.harness for a in detected_actions} == {"antigravity", "claude"}
     assert (partial_home / ".gemini/config/plugins/stewardkit/plugin.json").is_file()
     assert (partial_home / ".claude/skills" / MANAGED_SKILL_NAMES[0] / "SKILL.md").is_file()
-    for untouched in (".codex", ".agents", ".copilot", ".junie", ".config", ".pi", ".qwen", ".dsh", ".hermes"):
+    assert not (partial_home / ".gemini/skills").exists()
+    untouched_roots = (
+        ".codex",
+        ".agents",
+        ".copilot",
+        ".junie",
+        ".config",
+        ".pi",
+        ".qwen",
+        ".dsh",
+        ".hermes",
+        ".cursor",
+        ".codeium",
+        ".windsurf",
+        ".cline",
+        ".roo",
+        ".kiro",
+        ".factory",
+    )
+    for untouched in untouched_roots:
         assert not (partial_home / untouched).exists()
 
     # Auto-uninstall removes only what is present and creates zero directories
@@ -886,7 +977,8 @@ def test_install_global_auto_detects_installed_harnesses_avoids_empty_home_pollu
     assert any(a.action == "remove" for a in uninst_actions)
     assert not (partial_home / ".gemini/config/plugins/stewardkit").exists()
     assert not (partial_home / ".claude/skills" / MANAGED_SKILL_NAMES[0]).exists()
-    for untouched in (".codex", ".agents", ".copilot", ".junie", ".config", ".pi", ".qwen", ".dsh", ".hermes"):
+    assert not (partial_home / ".gemini/skills").exists()
+    for untouched in untouched_roots:
         assert not (partial_home / untouched).exists()
 
     # Second auto-uninstall when nothing is installed returns clean skip
@@ -913,9 +1005,20 @@ def test_install_global_auto_detects_installed_harnesses_avoids_empty_home_pollu
     )
     capsys.readouterr()
     assert (all_home / ".gemini/config/plugins/stewardkit/plugin.json").is_file()
-    assert (all_home / ".claude/skills" / MANAGED_SKILL_NAMES[0] / "SKILL.md").is_file()
-    assert (all_home / ".config/goose/skills" / MANAGED_SKILL_NAMES[0] / "SKILL.md").is_file()
-    assert (all_home / ".hermes/skills" / MANAGED_SKILL_NAMES[0] / "SKILL.md").is_file()
+    for rel_skill_dir in (
+        ".claude/skills",
+        ".config/goose/skills",
+        ".hermes/skills",
+        ".cursor/skills",
+        ".codeium/windsurf/skills",
+        ".gemini/skills",
+        ".cline/skills",
+        ".roo/skills",
+        ".config/amp/skills",
+        ".kiro/skills",
+        ".factory/skills",
+    ):
+        assert (all_home / rel_skill_dir / MANAGED_SKILL_NAMES[0] / "SKILL.md").is_file()
 
     # 4. Combining --all with --harnesses fails cleanly on both CLI and Python API
     assert (
@@ -1162,6 +1265,49 @@ def test_install_global_auto_mode_uses_copy_for_bundled_kit_data_and_honors_expl
         assert (home_source / ".claude/skills" / MANAGED_SKILL_NAMES[0]).is_symlink()
 
 
+def test_install_global_windsurf_dual_root_skills_and_memories_preservation(
+    tmp_path: Path,
+) -> None:
+    kit = _make_fake_kit(tmp_path)
 
+    # 1. Without ~/.windsurf present, installs only to ~/.codeium/windsurf/skills
+    primary_only_home = tmp_path / "primary_only"
+    install_global(
+        kit_root=kit,
+        home_dir=primary_only_home,
+        harnesses=["windsurf"],
+        mode="symlink",
+    )
+    for skill in MANAGED_SKILL_NAMES:
+        assert (primary_only_home / ".codeium/windsurf/skills" / skill).is_symlink()
+    assert not (primary_only_home / ".windsurf").exists()
 
+    # 2. When ~/.windsurf exists, installs to BOTH ~/.codeium/windsurf/skills and ~/.windsurf/skills
+    #    and preserves existing user memories in global_rules.md byte-for-byte
+    dual_home = tmp_path / "dual_home"
+    (dual_home / ".windsurf").mkdir(parents=True)
+    memories_file = dual_home / ".codeium/windsurf/memories/global_rules.md"
+    memories_file.parent.mkdir(parents=True)
+    original_memories = "# My Windsurf Memories\n\nPrefer explicit types.\n"
+    memories_file.write_text(original_memories, encoding="utf-8")
+
+    install_global(
+        kit_root=kit,
+        home_dir=dual_home,
+        harnesses=["windsurf"],
+        mode="symlink",
+        with_global_rules=True,
+    )
+    for skill in MANAGED_SKILL_NAMES:
+        assert (dual_home / ".codeium/windsurf/skills" / skill).is_symlink()
+        assert (dual_home / ".windsurf/skills" / skill).is_symlink()
+    after_install = memories_file.read_text(encoding="utf-8")
+    assert after_install.startswith(original_memories + "\n" + START_MARKER)
+
+    # 3. Uninstall cleans managed skills from both roots and strips only managed block from global_rules.md
+    install_global(kit_root=kit, home_dir=dual_home, harnesses=["windsurf"], uninstall=True)
+    for skill in MANAGED_SKILL_NAMES:
+        assert not (dual_home / ".codeium/windsurf/skills" / skill).exists()
+        assert not (dual_home / ".windsurf/skills" / skill).exists()
+    assert memories_file.read_text(encoding="utf-8") == original_memories
 

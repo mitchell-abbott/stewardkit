@@ -161,6 +161,78 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
         global_rules_rel=".hermes/SOUL.md",
         max_rule_bytes=None,
     ),
+    "cursor": HarnessSpec(
+        id="cursor",
+        display_name="Cursor",
+        global_kind="skills",
+        global_dir_rel=".cursor/skills",
+        global_alt_dir_rel=None,
+        global_rules_rel=None,
+        max_rule_bytes=None,
+    ),
+    "windsurf": HarnessSpec(
+        id="windsurf",
+        display_name="Windsurf",
+        global_kind="skills",
+        global_dir_rel=".codeium/windsurf/skills",
+        global_alt_dir_rel=".windsurf/skills",
+        global_rules_rel=".codeium/windsurf/memories/global_rules.md",
+        max_rule_bytes=None,
+    ),
+    "gemini": HarnessSpec(
+        id="gemini",
+        display_name="Gemini CLI",
+        global_kind="skills",
+        global_dir_rel=".gemini/skills",
+        global_alt_dir_rel=None,
+        global_rules_rel=".gemini/GEMINI.md",
+        max_rule_bytes=None,
+    ),
+    "cline": HarnessSpec(
+        id="cline",
+        display_name="Cline",
+        global_kind="skills",
+        global_dir_rel=".cline/skills",
+        global_alt_dir_rel=None,
+        global_rules_rel=None,
+        max_rule_bytes=None,
+    ),
+    "roo": HarnessSpec(
+        id="roo",
+        display_name="Roo Code",
+        global_kind="skills",
+        global_dir_rel=".roo/skills",
+        global_alt_dir_rel=None,
+        global_rules_rel=".roo/rules/stewardkit.md",
+        max_rule_bytes=None,
+    ),
+    "amp": HarnessSpec(
+        id="amp",
+        display_name="Amp",
+        global_kind="skills",
+        global_dir_rel=".config/amp/skills",
+        global_alt_dir_rel=None,
+        global_rules_rel=".config/amp/AGENTS.md",
+        max_rule_bytes=None,
+    ),
+    "kiro": HarnessSpec(
+        id="kiro",
+        display_name="Kiro",
+        global_kind="skills",
+        global_dir_rel=".kiro/skills",
+        global_alt_dir_rel=None,
+        global_rules_rel=".kiro/steering/stewardkit.md",
+        max_rule_bytes=None,
+    ),
+    "factory": HarnessSpec(
+        id="factory",
+        display_name="Factory Droid",
+        global_kind="skills",
+        global_dir_rel=".factory/skills",
+        global_alt_dir_rel=None,
+        global_rules_rel=".factory/AGENTS.md",
+        max_rule_bytes=None,
+    ),
 }
 
 
@@ -173,12 +245,12 @@ def resolve_harness_paths(
 ) -> ResolvedHarnessPaths:
     """Resolve OS-aware global directories and rule path for a harness.
 
-    - For `opencode` and `goose`:
+    - For `opencode`, `goose`, and `amp`:
       - On POSIX (`platform != "win32"`): honors `$XDG_CONFIG_HOME` when set and absolute,
         otherwise falls back to `home / ".config" / <harness>`.
       - On Windows (`platform == "win32"`): honors `%APPDATA%` (`%APPDATA%/opencode` for
-        OpenCode and `%APPDATA%/Block/goose/config` for Goose), falling back to
-        `home / ".config" / <harness>`.
+        OpenCode, `%APPDATA%/Block/goose/config` for Goose, and `%APPDATA%/amp` for Amp),
+        falling back to `home / ".config" / <harness>`.
       - When a custom `home` override is passed and `env is None`, ambient host
         `$XDG_CONFIG_HOME` / `%APPDATA%` values outside `home` are ignored so
         sandboxed `--home` installs and checks never escape `home`.
@@ -199,7 +271,7 @@ def resolve_harness_paths(
     custom_home = home is not None and home_path != real_home
     environ = env if env is not None else os.environ
 
-    if resolved_spec.id in {"opencode", "goose"}:
+    if resolved_spec.id in {"opencode", "goose", "amp"}:
         if plat == "win32":
             appdata = environ.get("APPDATA", "").strip()
             use_appdata = _is_truly_absolute_env_path(appdata)
@@ -210,7 +282,7 @@ def resolve_harness_paths(
                 if resolved_spec.id == "goose":
                     base = Path(appdata) / "Block" / "goose" / "config"
                 else:
-                    base = Path(appdata) / "opencode"
+                    base = Path(appdata) / resolved_spec.id
             else:
                 base = home_path / ".config" / resolved_spec.id
         else:
@@ -287,20 +359,42 @@ def _dir_exists_safe(path: Path) -> bool:
         return False
 
 
+def _file_exists_safe(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _harness_root_dirs(
     spec: HarnessSpec,
     paths: ResolvedHarnessPaths,
 ) -> tuple[Path, ...]:
     """Return the root config directory (or directories) indicating `spec` is installed."""
     if spec.id == "antigravity":
-        # global_dir is `<home>/.gemini/config/plugins/stewardkit`
-        return (paths.global_dir.parents[2],)
+        # global_dir is `<home>/.gemini/config/plugins/stewardkit`; require Antigravity-specific
+        # subdirs so bare `~/.gemini` or Gemini-CLI-only files do not trigger Antigravity.
+        gemini_root = paths.global_dir.parents[2]
+        return (gemini_root / "config", gemini_root / "antigravity")
     if spec.id == "pi":
         # global_dir is `<home>/.pi/agent/skills`
         return (paths.global_dir.parents[1],)
-    if spec.id == "codex" and paths.global_alt_dir is not None:
+    if paths.global_alt_dir is not None:
         return (paths.global_alt_dir.parent, paths.global_dir.parent)
     return (paths.global_dir.parent,)
+
+
+def _is_harness_installed(spec: HarnessSpec, paths: ResolvedHarnessPaths) -> bool:
+    """Return True if `spec` has on-disk markers indicating it is installed."""
+    if spec.id == "gemini":
+        gemini_root = paths.global_dir.parent
+        return (
+            _dir_exists_safe(gemini_root / "skills")
+            or _dir_exists_safe(gemini_root / "extensions")
+            or _file_exists_safe(gemini_root / "settings.json")
+            or _file_exists_safe(gemini_root / "GEMINI.md")
+        )
+    return any(_dir_exists_safe(root_dir) for root_dir in _harness_root_dirs(spec, paths))
 
 
 def detect_installed_harnesses(
@@ -316,7 +410,7 @@ def detect_installed_harnesses(
     detected: list[str] = []
     for harness_id, spec in HARNESS_SPECS.items():
         paths = resolve_harness_paths(spec, home=home, env=env, platform=platform)
-        if any(_dir_exists_safe(root_dir) for root_dir in _harness_root_dirs(spec, paths)):
+        if _is_harness_installed(spec, paths):
             detected.append(harness_id)
     return detected
 
@@ -373,7 +467,23 @@ def repo_targets(cfg: WorkflowConfig) -> list[RepoTarget]:
                 "copilot_instructions",
                 "copilot",
             )
-        elif harness in {"opencode", "pi", "qwen", "deepseek", "goose", "hermes"}:
+        elif harness == "gemini":
+            _register("GEMINI.md", "rules", "gemini")
+        elif harness in {
+            "opencode",
+            "pi",
+            "qwen",
+            "deepseek",
+            "goose",
+            "hermes",
+            "cursor",
+            "windsurf",
+            "cline",
+            "roo",
+            "amp",
+            "kiro",
+            "factory",
+        }:
             _register("AGENTS.md", "rules", harness)
 
     return [

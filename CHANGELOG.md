@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Added `harnesses = "all"` shorthand and default serialization in `.stewardkit.toml` (resolving automatically to all supported harnesses while preserving explicit subsets as arrays), `stewardkit sync --backfill-harnesses` (surgically migrating historical or full default harness lists to `"all"` while preserving comments, `CRLF`, and custom subsets), a non-blocking `stewardkit config` advisory warning for legacy default harness lists, and updated `README.md` global and repository upgrade prompts.
+
+- Expanded first-class harness support with **Cursor (`cursor`), Windsurf (`windsurf`), Gemini CLI (`gemini`), Cline (`cline`), Roo Code (`roo`), Amp (`amp`), Kiro (`kiro`), and Factory Droid (`factory`)**—including `antigravity` vs. `gemini` `~/.gemini` auto-detection disambiguation, `GEMINI.md` deduplication under Antigravity's `24,000`-byte cap when `antigravity_file = "GEMINI.md"`, generic dual-root alt-dir handling (`codex`, `windsurf`), `$XDG_CONFIG_HOME`/`%APPDATA%` support for `amp`, and dynamically generated CLI `--harnesses` help text.
+
 - Added **Hermes Agent (`hermes`)** as a first-class harness (`$HERMES_HOME` / `~/.hermes/skills`, managed-block upsert into `SOUL.md`, repo `AGENTS.md` deduplication, auto-detection, `--home` env confinement, and 2-level nested category skill discovery in `doctor`).
 
 - Added categorized nits archiving (`stewardkit nits archive` moving resolved/closed rows into `<nits_dir>/archive/<category>.md` with deduplication and symlink containment), idempotent one-way GitHub Issues synchronization (`stewardkit nits sync-github` with stable SHA-256 fingerprint markers, automatic 3-column to 4-column `Issue` link write-back, `--include-archive`, `--backfill-closed`, `--no-write`, and `--dry-run`), a non-blocking `doctor` `nits_hygiene` advisory check (`NITS_ARCHIVE_WARN_THRESHOLD = 10`), and `.github/workflows/sync-nits.yml` to sync merged PRs touching `docs/nits/**` to GitHub Issues.

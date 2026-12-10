@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import json
 from pathlib import Path
 import sys
+import tomllib
 from typing import Any
 
 from stewardkit import __version__
@@ -16,6 +17,7 @@ from stewardkit.config import (
     LOCAL_CONFIG_FILENAME,
     VALID_CLOCK_FORMATS,
     VALID_DELIVERY_MODES,
+    VALID_HARNESSES,
     VALID_MERGE_STRATEGIES,
     VALID_ORCHESTRATION_MODES,
     VALID_PROFILES,
@@ -26,6 +28,7 @@ from stewardkit.config import (
     detect_git_context,
     external_state_dir,
     find_repo_root,
+    is_legacy_default_harnesses,
     load_config,
     load_user_config_data,
     resolve_config_with_sources,
@@ -234,32 +237,47 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_sync(args: argparse.Namespace) -> int:
     try:
         repo = find_repo_root(Path(args.repo))
-        report = sync_repo(repo_root=repo, check=args.check, dry_run=args.dry_run)
+        report = sync_repo(
+            repo_root=repo,
+            check=args.check,
+            dry_run=args.dry_run,
+            backfill_harnesses=args.backfill_harnesses,
+        )
     except (ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
         return _emit_error("sync", exc, as_json=args.json)
 
     if args.json:
-        _emit_json(
-            {
-                "ok": report.ok,
-                "repo": str(repo),
-                "check": bool(args.check),
-                "dry_run": bool(args.dry_run),
-                "actions": [
-                    {
-                        "path": res.rel_path,
-                        "action": res.status,
-                        "byte_size": res.bytes_size,
-                    }
-                    for res in report.results
-                ],
-                "errors": list(report.errors),
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": report.ok,
+            "repo": str(repo),
+            "check": bool(args.check),
+            "dry_run": bool(args.dry_run),
+            "actions": [
+                {
+                    "path": res.rel_path,
+                    "action": res.status,
+                    "byte_size": res.bytes_size,
+                }
+                for res in report.results
+            ],
+            "errors": list(report.errors),
+        }
+        if report.harnesses_backfill is not None:
+            payload["harnesses_backfill"] = report.harnesses_backfill
+            payload["harnesses_backfill_detail"] = report.harnesses_backfill_detail
+        _emit_json(payload)
         return 0 if report.ok else 1
 
     prefix = "[dry-run] " if args.dry_run else ""
     rows: list[tuple[str, str, str]] = []
+    if report.harnesses_backfill is not None:
+        rows.append(
+            (
+                "PASS",
+                CONFIG_FILENAME,
+                f"{prefix}{report.harnesses_backfill} ({report.harnesses_backfill_detail})",
+            )
+        )
     for res in report.results:
         status = "FAIL" if res.status in {"drift", "error"} else "PASS"
         rows.append((status, res.rel_path, f"{prefix}{res.status} ({res.bytes_size} bytes)"))
@@ -620,6 +638,31 @@ def _collect_sync_drift_warnings(
     return drifted, sync_warnings
 
 
+def _collect_harnesses_backfill_warning(
+    repo: Path,
+    cfg: WorkflowConfig,
+) -> list[str]:
+    if cfg.mode != "project":
+        return []
+    cfg_path = repo / CONFIG_FILENAME
+    try:
+        if cfg_path.is_symlink() or not cfg_path.is_file():
+            return []
+        data = tomllib.loads(cfg_path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return []
+    wk = data.get("stewardkit")
+    if not isinstance(wk, dict):
+        return []
+    if is_legacy_default_harnesses(wk.get("harnesses")):
+        return [
+            "harnesses in .stewardkit.toml matches a previous default list — run "
+            '`stewardkit sync --backfill-harnesses` (or set `harnesses = "all"`) '
+            "to pick up newly supported harnesses automatically"
+        ]
+    return []
+
+
 def _cmd_config(args: argparse.Namespace) -> int:
     try:
         home_dir = (
@@ -638,7 +681,8 @@ def _cmd_config(args: argparse.Namespace) -> int:
         return _emit_error("config", exc, as_json=args.json)
 
     sync_drift, sync_warnings = _collect_sync_drift_warnings(repo, cfg)
-    warnings = [*cfg.config_warnings, *sync_warnings]
+    backfill_warnings = _collect_harnesses_backfill_warning(repo, cfg)
+    warnings = [*cfg.config_warnings, *sync_warnings, *backfill_warnings]
 
     cfg_dict = config_to_dict(cfg)
     if args.json:
@@ -869,7 +913,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument(
         "--harnesses",
         nargs="+",
-        help="Target harnesses (antigravity, claude, codex, copilot, junie, opencode, pi, qwen, deepseek, goose, hermes).",
+        help=f"Target harnesses ({', '.join(VALID_HARNESSES)}).",
     )
     p_inst.add_argument(
         "--all",
@@ -916,7 +960,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--harnesses",
         nargs="+",
-        help="Enabled harnesses (antigravity, claude, codex, copilot, junie, opencode, pi, qwen, deepseek, goose, hermes).",
+        help=f"Enabled harnesses ('all' or any of: {', '.join(VALID_HARNESSES)}).",
     )
     p_init.add_argument(
         "--antigravity-file",
@@ -1163,6 +1207,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--check",
         action="store_true",
         help="Report drift without writing and exit 1 if out of sync.",
+    )
+    p_sync.add_argument(
+        "--backfill-harnesses",
+        action="store_true",
+        help='Migrate a legacy default harnesses list in .stewardkit.toml to "all" before syncing (preserves custom subsets).',
     )
     p_sync.add_argument("--dry-run", action="store_true", help="Preview without writing.")
     p_sync.add_argument("--json", action="store_true", help="Output sync results as JSON.")
