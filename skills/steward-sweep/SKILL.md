@@ -10,7 +10,7 @@ description: >-
 
 ## When to use
 
-Run diff-scoped (`<default_branch>..HEAD`) before delivering **any** branch onto `git.default_branch` (0 kept findings, 0 open owner calls), or as an opt-in **Baseline Sweep** once after onboarding an existing repo (or on owner request). Read `.stewardkit.toml` (+ valid user/local overrides) first.
+Run diff-scoped (`<default_branch>..HEAD`) before delivering **any** branch onto `git.default_branch` (0 kept findings, 0 open owner calls), or as an opt-in **Baseline Sweep** anytime on owner request (e.g., after onboarding an existing repo, before a release, or periodically). Read `.stewardkit.toml` (+ valid user/local overrides) first.
 - **Global Mode (no `.stewardkit.toml`):** Infer default branch (`origin/HEAD` -> `main`/`master`), skip git steps in non-git folders, keep findings/nits in chat (or external dir if `projectless.state_mode = "external"`) without creating repo docs, run `stewardkit check-tests --doc-readers-only`, and stay silent when `mode = "excluded"`.
 
 Related: `steward-orchestrate`, `steward-intent-bar`, `steward-init`.
@@ -60,7 +60,7 @@ If kept findings exist:
 ### 6. Delivery & Final Cleanup
 
 Once clean with 0 open owner calls:
-1. **Findings & nits** *(skip findings on `light` or `docs.findings = ""`)*: update `docs.findings` (`docs.timezone`/`docs.clock_format`; if dir, write `<docs.findings>/<branch-slug>.md` and delete/archive once merged), log nits in `<nits_dir>/<category>.md`, run `stewardkit nits archive` if resolved nits accumulate (optional `sync-nits.yml` syncs merged PRs), commit (push if `origin` exists).
+1. **Findings & nits** *(skip findings if `light`/`""`)*: update `docs.findings` (`docs.timezone`/`docs.clock_format`; if dir, write `<docs.findings>/<branch-slug>.md` and delete/archive once merged), log nits in `<nits_dir>/<category>.md`, run `stewardkit nits archive` if resolved nits accumulate (optional `sync-nits.yml` syncs merged PRs), commit (push if `origin` exists).
 2. **Deliver** (`git.delivery_mode`; git specialist if delegating):
    - **`pull-request`** (`standard`/`strict` default): verify `git remote` (else ask to add remote or use `direct-merge`), push `<branch>`, open/update PR -> `<default_branch>` via `--body-file <scratchpad>` (no `$(...)`) noting `git.merge_strategy`, delete `wip/<branch>`. **Never merge or bypass before required CI/status checks pass.**
    - **`direct-merge`** (`light` default or configured):
@@ -70,10 +70,10 @@ Once clean with 0 open owner calls:
      - **If `origin` exists:** `git push origin <default_branch> && git push origin --delete <branch>`.
 3. **Cleanup:** delete scratchpads, temp DBs, `--basetemp`, `pytest-of-*` (keep shared caches); check free disk >= `hygiene.min_free_disk_gb` (`> 0`).
 
-### 7. Baseline Sweep (One-Time Opt-In)
+### 7. Baseline Sweep (On-Demand Opt-In)
 
-One-time existing-repo audit after onboarding (or on owner request) for pre-existing Bar issues untouched by diff-scoped sweeps:
-1. **Separate branch & cost warning:** use a dedicated branch (e.g., `chore/baseline-sweep`, not `chore/init-stewardkit`); warn it costs much more tokens/time than diff-scoped sweeps.
+On-demand repo-wide or subsystem audit (runnable anytime — e.g., after onboarding an existing repo, before a release, after major refactors, or periodically) to surface Bar issues untouched by diff-scoped sweeps:
+1. **Separate branch & cost warning:** use a dedicated branch (e.g., `chore/baseline-sweep`, separate from onboarding or feature work); warn it costs much more tokens/time than diff-scoped sweeps.
 2. **Subsystem chunking & handoff:** split medium/large repos by subsystem; pass explicit file lists + greps upfront to read-only matched specialists (never `.git/` or shell).
 3. **Bar triage & fix vs. defer:** apply the 7-item Bar + `docs.intent` + distinct triage; let the owner pick immediate class fixes (failing tests first, focused PRs) vs. `Open Follow-Up` (if `docs.findings` enabled & non-`light`) / GitHub Issues; log nits in `<nits_dir>/<category>.md` (if `docs.nits_dir` enabled & non-`light`).
 4. **Re-review, delivery, & return:** route immediate code/test fixes through Steps 4–6 (fresh diff-scoped re-review until 0 kept findings + guarded delivery per `git.delivery_mode`, never merging PRs before required CI/status checks pass); defer-only 0-code/test runs exit via Step 5's zero-change rule. Resume diff-scoped sweeps on future branches.
@@ -82,8 +82,8 @@ One-time existing-repo audit after onboarding (or on owner request) for pre-exis
 
 - **Freeze/handoff/scope violations:** never edit during review; pass `(a)`/`(b)`/`(c)` upfront (never ask shell-less subagents for `.git/` or git/grep); keep normal sweeps diff-scoped.
 - **Skill-less reviewers/triagers, self-triage, piecemeal/punted fixes:** bind to matched installed `SKILL.md` loaded on entry, separate reviewer/triager, fix by class in one round, fix re-review findings immediately.
-- **Re-reviewing exempt-only rounds or stale memory:** 0-code/test-line rounds exit; re-reviews use fresh reviewers with written context.
-- **Premature PR merge, broken `squash`, or unguarded `origin`:** never merge a PR before all required CI/status checks pass; `squash` needs `git commit` + `git branch -D`; check `git remote` before pull/push.
+- **Exempt-only re-reviews / stale memory:** 0-code/test rounds exit; re-reviews use fresh reviewers + written context.
+- **Early PR merge, `squash`, or unguarded `origin`:** never merge PRs before required CI/status checks pass; `squash` needs `git commit` + `git branch -D`; check `git remote` first.
 - **Wrong delivery mode or skipped cleanup:** never direct-push under `pull-request`, force-push, or stage blocked files; always clean temps.
 
 ## Verification

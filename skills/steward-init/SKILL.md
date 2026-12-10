@@ -13,7 +13,7 @@ description: >-
 
 Onboard a **new repo (Mode A)** or an **existing repo (Mode B)** (branch first, e.g. `chore/init-stewardkit`, never `git.default_branch`).
 
-Related skills: `steward-orchestrate` (orchestration, canonical repo rules, hygiene), `steward-intent-bar` (intent, The Bar, nits, `real_cases_only`, parity), `steward-sweep` (pre-delivery sweep).
+Related: `steward-orchestrate`, `steward-intent-bar`, `steward-sweep`.
 
 ## Procedure
 
@@ -63,7 +63,7 @@ Never overwrite existing docs unapproved; never leave blank placeholder stubs.
 3. **Tune & sync:** adjust `tests.ignore_globs`/`bar.*` (align `bar.exempt_review_files` if editing `docs.nits_dir`/`docs.findings`), run `stewardkit config` + `sync`, and confirm `git diff` kept unmanaged rules byte-identical.
 4. **Pre-populate drafts:** `docs.intent` (`(Owner)` vs `(Inferred — confirm)`), `docs.how_it_works`, categorized `docs.tests` via `check-tests` (if parity on), and `docs.findings`/`<nits_dir>/README.md` (if enabled).
 5. **Confirm inferred intent** with the owner before locking `docs.intent`.
-6. **Suggest optional Baseline Sweep:** after checks pass and inferred intent is confirmed, ask whether to run a one-time **Baseline Sweep** (`steward-sweep`) on a separate branch (e.g., `chore/baseline-sweep`)—noting higher token/time cost than diff-scoped sweeps and offering subsystem scoping or deferral.
+6. **Suggest optional Baseline Sweep:** after checks pass and inferred intent is confirmed, ask whether to run an initial **Baseline Sweep** (`steward-sweep`, runnable anytime later too) on a separate branch (e.g., `chore/baseline-sweep`)—noting higher token/time cost than diff-scoped sweeps and offering subsystem scoping or deferral.
 
 ## Pitfalls
 

@@ -123,13 +123,13 @@ Onboard this repository onto `stewardkit` using the `steward-init` skill (on a f
 3. Run `stewardkit init --update-gitignore` (adding `--team --update-gitattributes` for multi-developer teams and `--scaffold-docs` for a new repo) while preserving any existing unmanaged rules outside `<!-- stewardkit:start/end -->` byte-for-byte, and remind me I can raise `hygiene.min_free_disk_gb` (e.g., `20–50 GB`) per-repo in gitignored `.stewardkit.local.toml` (or omit `min_free_disk_gb` from `.stewardkit.toml` to inherit `~/.config/stewardkit/config.toml` while CI falls back to `5.0 GB`).
 4. Pre-populate the configured `docs.intent` (tagging inferred items `(Inferred — confirm)`), `docs.how_it_works`, and `docs.tests` (if parity is enabled) paths (single file or directory under `--team`) from real code and history—no blank stubs.
 5. Verify with `stewardkit config`, `stewardkit sync --check`, `stewardkit doctor`, and (if parity enabled) `stewardkit check-tests`, then surface any `(Inferred — confirm)` intent items for my review.
-6. Once onboarding checks pass and inferred intent is confirmed on an existing repo, ask whether I want to run an optional one-time **Baseline Sweep** on a separate follow-up branch (e.g., `chore/baseline-sweep`)—noting it uses more tokens and time than diff-scoped PR sweeps—or defer it.
+6. Once onboarding checks pass and inferred intent is confirmed on an existing repo, ask whether I want to run an initial **Baseline Sweep** on a separate follow-up branch (e.g., `chore/baseline-sweep`)—noting it uses more tokens and time than diff-scoped PR sweeps—or defer it for later.
 ```
 
-### Run a Baseline Sweep (Existing Repository)
+### Run a Baseline Sweep (On-Demand Repo Audit)
 
 ```text
-Run an opt-in one-time Baseline Sweep on this repository using `steward-sweep` and `docs.intent` (on a dedicated branch such as `chore/baseline-sweep`, separate from onboarding):
+Run an opt-in Baseline Sweep on this repository using `steward-sweep` and `docs.intent` (on a dedicated branch such as `chore/baseline-sweep`, separate from onboarding or feature work):
 
 1. Read `.stewardkit.toml`, `docs.intent`, and `steward-sweep`, and confirm we are on a dedicated branch off `git.default_branch`.
 2. Give me a quick token/time heads-up and ask whether to audit the whole repo or partition into specific subsystems/modules first.
@@ -179,11 +179,11 @@ Sync this repository to the latest installed `stewardkit` version on a feature b
 3. **Frozen sweep (`steward-sweep`):** Checkpoint-commit, freeze the working tree, run a diff-scoped read-only review + separate triage against The Bar, fix all kept findings in one round, and re-review with a fresh reviewer until clean.
 4. **Deliver & clean up:** Open/update a PR (`pull-request`) or merge (`direct-merge`) per `git.delivery_mode` and delete temporary scratch files.
 
-### Baseline Sweeps (Existing Codebases)
+### Baseline Sweeps (On-Demand Repo Audits)
 
-Day-to-day `steward-sweep` runs are strictly diff-scoped (`<default_branch>..HEAD` + affected callers/docs) so routine PRs stay fast and cheap. Because diff-scoped sweeps only inspect touched code, onboarding an **existing** repository via `steward-init` offers an optional one-time **Baseline Sweep** on a separate follow-up branch (e.g., `chore/baseline-sweep`)—or on explicit owner request before a major release—to surface pre-existing bugs, safety bypasses, wrong docs, or doc-reading tests in untouched files.
+Day-to-day `steward-sweep` runs are strictly diff-scoped (`<default_branch>..HEAD` + affected callers/docs) so routine PRs stay fast and cheap. Whenever you want to audit code untouched by recent PRs, you can run an opt-in **Baseline Sweep** at any time on explicit owner request—suggested right after onboarding an existing repository via `steward-init`, and equally useful before a major release, after large refactors, on a periodic health-check cadence, or scoped to a specific subsystem—always on a dedicated branch (e.g., `chore/baseline-sweep`) to surface bugs, safety bypasses, wrong docs, or doc-reading tests in untouched files.
 
-Baseline sweeps use the same 7-item Bar, `docs.intent` authority, and independent triage, partition medium/large repos by subsystem (passing explicit file lists and needed greps upfront to read-only specialists), and let you choose which Bar classes to fix immediately (with failing-first tests) versus defer as `Open Follow-Up` items or GitHub Issues while logging non-Bar polish in `<nits_dir>/<category>.md`. Once complete, day-to-day PRs immediately return to fast diff-scoped branch sweeps.
+Baseline sweeps use the same 7-item Bar, `docs.intent` authority, and independent triage, partition medium/large repos by subsystem (passing explicit file lists and needed greps upfront to read-only specialists), and let you choose which Bar classes to fix immediately (with failing-first tests, fresh diff-scoped re-review, and guarded delivery) versus defer as `Open Follow-Up` items (when `docs.findings` is enabled and not on `light`) or GitHub Issues while logging non-Bar polish in `<nits_dir>/<category>.md` (when `docs.nits_dir` is enabled and not on `light`). Routine feature branches always remain fast and diff-scoped.
 
 ### The Bar vs. Categorized Nits
 
@@ -229,7 +229,7 @@ StewardKit's `standard` and `strict` profiles intentionally spend **more tokens 
 - Use `profile = "light"` for prototypes, scripts, or tight token budgets (single-pass review, skipping `docs/findings.md`, `docs/nits/`, and `docs/tests.md` parity).
 - Set `orchestration_mode = "single-agent"`—even just personally in gitignored `.stewardkit.local.toml` or `~/.config/stewardkit/config.toml`—to keep work in one context window via phased hat-switching instead of spawning subagents.
 - Reserve `strict` for production-critical or shared repositories where thorough multi-round verification outweighs turnaround time.
-- Keep one-time **Baseline Sweeps** strictly opt-in: auditing an existing codebase consumes significantly more tokens and wall-clock time than diff-scoped PR sweeps, so scope them by subsystem on medium/large repos and defer lower-priority Bar items to follow-ups or GitHub Issues.
+- Keep on-demand **Baseline Sweeps** strictly opt-in: auditing a whole repository or subsystem consumes significantly more tokens and wall-clock time than diff-scoped PR sweeps, so scope them by subsystem on medium/large repos and defer lower-priority Bar items to follow-ups or GitHub Issues.
 
 ## Configuration Overview (3 Files, 4 Layers)
 
