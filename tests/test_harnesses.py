@@ -326,6 +326,7 @@ def test_rendered_rules_block_stays_compact_and_points_generically_to_config() -
     assert "Unmatched domain: warn owner" in base_block
     assert "pause for approval if `require_specialist_skills = true`" in base_block
     assert "never merge PRs before required CI/status checks pass." in base_block
+    assert "whole-repo = opt-in baseline" in base_block
     assert "Reviewers/repeat checkers are read-only (no shell)" in base_block
     assert "`git diff --stat`" in base_block
     assert "`git diff <default_branch>..HEAD`" in base_block
