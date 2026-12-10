@@ -14,10 +14,7 @@ concurrency:
 
 jobs:
   rebase-release-next:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      github.ref == 'refs/heads/main' ||
-      github.ref == 'refs/heads/release/next'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/next'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -152,6 +149,7 @@ jobs:
     needs: [rebase-release-next]
     if: >-
       always() && !cancelled() &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/next') &&
       (needs.rebase-release-next.result == 'success' || needs.rebase-release-next.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -187,13 +185,8 @@ jobs:
             exit 0
           fi
 
-          OPEN_COUNT="$(gh pr list \
-            --repo "$GITHUB_REPOSITORY" \
-            --base main \
-            --head release/next \
-            --state open \
-            --json number \
-            --jq 'length')"
+          REPO_OWNER="${GITHUB_REPOSITORY%%/*}"
+          OPEN_COUNT="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&head=${REPO_OWNER}:release/next&per_page=1" --jq 'length')"
 
           if [ "$OPEN_COUNT" -eq 0 ]; then
             gh pr create \
