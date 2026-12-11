@@ -6,20 +6,35 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/github-app-release-auth` | Dec 10, 2026, 5:20 PM CT | Clean (0 kept findings across Round 1 frozen review) — opening PR targeting `main` (`allow-main`) | Owner merge (triggers `sync-release.yml` live with GitHub App auth), then delete old PAT env secrets and revoke PATs |
+| `feat/sweep-prep` | Dec 10, 2026, 5:50 PM CT | Clean (0 Bar findings & `0 Critical / 0 High / 0 Medium / 0 Low` security findings on Round 3) — opening PR targeting `release/next` | Owner review & merge into `release/next` after CI checks pass |
 
 ## Active Branch Steps & Kept Findings
 
-- **Round 1 Frozen Review (`9cb2168`, Dec 10, 2026, 5:32 PM CT):** Fresh read-only reviewer cleared `.github/workflows/release.yml`, `.github/workflows/sync-release.yml`, `CONTRIBUTING.md`, `docs/how-it-works.md`, and `CHANGELOG.md` with **0 Bar findings**. Verified gates: Ruby Psych YAML parse, 19/19 40-char SHA-pinned actions, 31/31 `bash -n`, 10/10 embedded Python `ast.parse`, 7/7 exact extracted `uv.lock` single-line diff tests PASS, `0` stale `RELEASE_TOKEN`/`HOMEBREW_TAP_TOKEN`/`--admin` or App ID references, `stewardkit sync --check` (5/5 unchanged), `stewardkit check-tests` (214/214 PASS, `doc_readers=0`).
+- **Round 1 Frozen Review + Security Audit (`794ed2c`, Dec 10, 2026, 6:14 PM CT):** Parallel read-only Code Reviewer (7 Bar findings + 4 nits) and AppSec Auditor (`0 Critical | 0 High | 3 Medium | 2 Low`), independently triaged into **11 Keep findings** (`F1`–`F9`, `N1`, `N4`) and **1 non-blocking Nit** (`N2`, logged in `docs/nits/dx.md`). All 11 Keep findings were fixed by class with 7 new pinning tests in `12daabb`.
+- **Round 2 Fresh Re-Review + Security Re-Audit (`12daabb`, Dec 10, 2026, 6:32 PM CT):** Verified 10/11 Round 1 fixes (`F2`–`F9`, `N1`, `N4`) and 4/5 security findings cleanly; identified 2 residual Medium path-walker findings (`R2-M1` non-directory `..` / leaf-symlink traversal; `R2-M2`/`R2-1` macOS case-insensitive APFS, Windows `\\?\` extended prefix, and Windows 8.3 short paths). Both were fixed by class with regression tests in `a85a710`.
+- **Round 3 Fresh Re-Review + Security Re-Audit (`a85a710`, Dec 10, 2026, 6:42 PM CT):** Fresh read-only Code Reviewer returned **0 Bar findings — CLEAN**; fresh read-only Security Re-Auditor returned **`0 Critical | 0 High | 0 Medium | 0 Low` — CLEAN**. Verified gates: `pytest` (288 passed), `stewardkit check-tests` (232/232 PASS, `doc_readers=0`), `stewardkit sync --check` (5/5 PASS, `CLAUDE.md` `3,495 B`), `skills/*/SKILL.md` (`31,714 B`), `scripts/bump_version.py --check` (`0.6.0`), `stewardkit doctor` (11/11 PASS), and live dogfooded `stewardkit sweep-prep --base release/next` (`6/6 PASS`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `F1` | Keep (`M-1`) | #3, #1 | Resolved (`12daabb`, `a85a710`) | Replaced `_targets_inside_repo` + lexical `os.path.abspath` with component-by-component symlink/junction path walker in `_write_bundle_safely` (no lexical `..` collapse, `os.stat` directory traversal enforcement, `_find_repo_ancestor` `samefile` + `resolve(strict=True)` canonicalization, Windows `\\?\` stripping). |
+| `F2` | Keep (`M-2`) | #3, #1 | Resolved (`12daabb`) | Preserved literal POSIX backslashes on git `-z` paths across `_to_repo_rel`, `_is_path_exempt`, and `_parse_diff_name_status_z`. |
+| `F3` | Keep (`M-3`) | #1, #3 | Resolved (`12daabb`) | Wrapped monorepo `scope` in `:(literal)` across `git status` and all `git diff` calls. |
+| `F4` | Keep | #1 | Resolved (`12daabb`) | Added `target_is_directory=True` to every directory symlink in `tests/test_sweep_prep.py` for Windows CI compatibility. |
+| `F5` | Keep (`L-2`) | #3, #1 | Resolved (`12daabb`) | Added `--no-ext-diff --no-textconv --no-color` to all `git diff` invocations and strict hex OID checks (`_OID_HEX_RE`). |
+| `F6` | Keep (`L-1`) | #3, #1 | Resolved (`12daabb`) | Hardened Markdown bundle rendering outside diff fences with `_sanitize_inline_control_chars`, CommonMark §6.1 `_render_inline_code`, and backslash-parity-aware `_escape_md_cell`. |
+| `F7` | Keep | #1, #3 | Resolved (`12daabb`) | Enforced `_check_doc_readers` in Project Mode `sweep-prep` when `bar.require_tests_doc_parity = false` and aligned `docs/configuration.md` + `docs/how-it-works.md`. |
+| `F8` | Keep | #1 | Resolved (`12daabb`) | Rejected empty/whitespace `--out` fail-closed in CLI and `_write_bundle_safely`. |
+| `F9` | Keep | #4 | Resolved (`12daabb`) | Updated stale CLI subcommand count to 10 in `docs/configuration.md:3` and `skills/steward-init/SKILL.md:40`. |
+| `N1` | Keep | #4 | Resolved (`12daabb`) | Listed all 6 skipped checks in `--skip-checks` CLI help text. |
+| `N4` | Keep | #4 | Resolved (`12daabb`) | Clarified in `skills/steward-sweep/SKILL.md` and `docs/how-it-works.md` that `sweep-prep` produces the `(a)`/`(c)` bundle while the coordinator still supplies `(b)` greps/inventories. |
+| `R2-M1` | Keep | #3, #1 | Resolved (`a85a710`) | Enforced `os.stat` directory semantics before `..`, child descent, and external non-leaf symlinks to block `ext_link/x/..` and dangling/file symlink bypasses. |
+| `R2-M2` | Keep (`R2-1`) | #3, #1 | Resolved (`a85a710`) | Stripped Windows `\\?\` prefix upfront, canonicalized verified non-symlink existing components, and added `_find_repo_ancestor` (`samefile`) to close macOS APFS case-variant and Windows 8.3 short-path bypasses. |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `chore/github-app-release-auth` | Dec 10, 2026, 5:20 PM CT | Dec 10, 2026, 5:39 PM CT | `6bcdc9a` | Migrated `release.yml` and `sync-release.yml` from static PATs to short-lived per-job GitHub App tokens via `actions/create-github-app-token`, switched Homebrew tap merge to non-admin REST `PUT /pulls/{n}/merge`, tightened `sync-release.yml` permissions, and added strict single-line `uv.lock` diff verification (PR #125); cleared Round 1 frozen review with 0 findings. |
 | `chore/security-reaudit-fixes` | Dec 9, 2026, 10:32 PM CT | Dec 9, 2026, 10:47 PM CT | `be107fb` | Closed all remaining Audit #2 findings (`M-1` local regeneration + dispatch-input/date binding in `commit-bump`, `L-1` owner-qualified REST PR lookups, `L-2` dropped `release-notes` artifact with tagged-commit extraction, `L-3` zero-bypass `Protect release tags` ruleset, `I-1`/`I-3` branch guards + `Formula/` containment; PR #124), achieving `0 Critical / 0 High / 0 Medium / 0 Low` on independent Audit #3; cleared 2 review rounds (0 findings on Round 2). |
 | `chore/security-hardening-workflows` | Dec 9, 2026, 9:43 PM CT | Dec 9, 2026, 10:19 PM CT | `eddac96` | Implemented 7-job zero-trust `release.yml`, environment-scoped `release`/`homebrew-tap` secrets (0 repo secrets remaining), `release/next`-locked `pypi` environment, `Enforce PRs on release/next` & hardened `Protect main` (with native `code_scanning`), locked `hatchling` build backend, `uv.lock` drift & symlink containment guards, and Dependabot `uv` targeting `release/next` (PR #122); cleared 3 review rounds (`S1`–`S6`, `R2-1` resolved, 0 findings on Round 3). |
 | `fix/homebrew-tap-pat-rest-checks` | Dec 9, 2026, 9:13 PM CT | Dec 9, 2026, 9:32 PM CT | `f8f56cd` | Switched `update-homebrew` check waiting and merge verification to pure GitHub REST APIs (`Actions: Read-only`, `Commit statuses: Read-only`) for fine-grained PAT compatibility and switched `pr-target-branch.yml` to `on: pull_request` with explicit `base.sha` checkout (PR #119); cleared 2 review rounds (0 findings on both). |
@@ -57,4 +72,9 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Stage | Status | Summary |
 | --- | --- | --- |
-| — | — | None |
+| PR 1 (`feat/sweep-prep` → `release/next`) | In Review | `stewardkit sweep-prep` frozen handoff CLI + integrated security auditing in `steward-sweep` + mandatory pre-release all-0s security audit gate. |
+| PR 2 (`feat/skills-discovery` → `release/next`) | Planned | `stewardkit skills {list,match}` scanning user-level specialist `SKILL.md` frontmatter across enabled harnesses. |
+| PR 3 (`feat/check-bar-universal-languages` → `release/next`) | Planned | Unified 27-language `ALL_LANGUAGE_ADAPTERS` registry + universal doc-reader scan + `stewardkit check-bar` (`protected_files`, doc-readers, `no_test_figures_in_docs`). |
+| PR 4 (`feat/scaffold-ci` → `release/next`) | Planned | `stewardkit scaffold-ci` + `init --scaffold-ci` generating SHA-pinned, least-privilege GitHub Actions workflows. |
+| PR 5 (Open Nits Sweep → `main` / `release/next`) | Planned | Pre-release sweep of accumulated open nits in `docs/nits/` + `stewardkit nits archive`. |
+| Pre-Release Security Audit Gate (`v0.7.0`) | Planned | Fresh independent security audit returning `0 Critical / 0 High / 0 Medium / 0 Low` after the last fix before dispatching `.github/workflows/release.yml` on `release/next`. |
