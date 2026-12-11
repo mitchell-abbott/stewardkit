@@ -19,6 +19,7 @@ from stewardkit.config import (
     ConfigError,
     WorkflowConfig,
     _is_anchored_path,
+    _is_symlink_or_junction,
     apply_local_overrides,
     assert_contained_path,
     load_config,
@@ -892,6 +893,11 @@ def _check_nits_hygiene(repo_root: Path, cfg: WorkflowConfig) -> CheckResult:
         abs_dir = assert_contained_path(repo_root / nits_dir, repo_root, allow_symlinks=False)
         if not abs_dir.exists():
             return CheckResult("nits_hygiene", "PASS", f"no nits directory yet ({nits_dir})")
+        archive_raw = abs_dir / "archive"
+        if archive_raw.exists() or _is_symlink_or_junction(archive_raw):
+            archive_dir = assert_contained_path(archive_raw, repo_root, allow_symlinks=False)
+            if not archive_dir.is_dir():
+                raise ConfigError(f"nits archive path is not a directory: {nits_dir}/archive")
         open_count, archivable_count = count_nits(repo_root, nits_dir)
     except (ConfigError, OSError, UnicodeDecodeError) as exc:
         return CheckResult("nits_hygiene", "FAIL", str(exc))

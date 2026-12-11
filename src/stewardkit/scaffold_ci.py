@@ -67,7 +67,7 @@ class ScaffoldCIReport:
 def validate_workflow_branch(branch: str) -> str:
     """Strictly validate a git branch name before embedding it in GitHub Actions YAML.
 
-    Rejects empty/whitespace strings, leading `-`, `..`, `@{`, leading/trailing `/` or `.`,
+    Rejects empty/whitespace strings, leading `-`, `..`, leading/trailing `/` or `.`,
     `//`, `.lock` suffixes, dot-prefixed path components, and any character outside
     `[A-Za-z0-9._/-]` so branch names can never inject YAML syntax, quotes, GitHub Actions
     expressions, or shell metacharacters.
@@ -81,7 +81,6 @@ def validate_workflow_branch(branch: str) -> str:
     if (
         branch.startswith("-")
         or ".." in branch
-        or "@{" in branch
         or branch.startswith(("/", "."))
         or branch.endswith(("/", "."))
         or "//" in branch
@@ -359,7 +358,7 @@ def render_sync_nits_workflow(
         "      - name: Set up uv",
         f"        uses: {PINNED_SETUP_UV_ACTION}",
         "        with:",
-        "          enable-cache: true",
+        "          enable-cache: false",
         "",
         "      - name: Sync nits to GitHub Issues",
         "        shell: bash",
@@ -469,7 +468,7 @@ def scaffold_ci(
             raise ScaffoldCIError(f"unable to read existing workflow {rel_path}: {exc}") from exc
 
         if existing_bytes is not None:
-            if existing_bytes == desired_bytes:
+            if existing_bytes.replace(b"\r\n", b"\n") == desired_bytes:
                 actions.append(
                     ScaffoldAction(
                         rel_path=rel_path,

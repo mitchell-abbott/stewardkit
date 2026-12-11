@@ -718,6 +718,7 @@ def test_js_ts_discovery_supports_modern_modifiers_and_describe_scoped_duplicate
 
 def test_test_parity_handles_non_utf8_files_and_windows_backslash_ignore_globs(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / "tests" / "generated").mkdir(parents=True)
     (tmp_path / "docs").mkdir()
@@ -732,10 +733,40 @@ def test_test_parity_handles_non_utf8_files_and_windows_backslash_ignore_globs(
     report = check_tests_parity(tmp_path)
     assert not report.ok
     assert len(report.parse_errors) == 4
-    assert any("test_bad_utf8.py" in e for e in report.parse_errors)
-    assert any("bad_utf8.test.ts" in e for e in report.parse_errors)
-    assert any("bad_utf8.rs" in e for e in report.parse_errors)
-    assert any("tests.md" in e for e in report.parse_errors)
+    assert any("test_bad_utf8.py" in e and "unable to decode UTF-8" in e for e in report.parse_errors)
+    assert any("bad_utf8.test.ts" in e and "unable to decode UTF-8" in e for e in report.parse_errors)
+    assert any("bad_utf8.rs" in e and "unable to decode UTF-8" in e for e in report.parse_errors)
+    assert any("tests.md" in e and "unable to decode UTF-8" in e for e in report.parse_errors)
+
+    # OSError during file read reports "unable to read file" rather than "unable to decode UTF-8"
+    oserr_repo = tmp_path / "oserr_repo"
+    (oserr_repo / "tests").mkdir(parents=True)
+    (oserr_repo / "docs").mkdir()
+    unreadable_py = oserr_repo / "tests" / "test_unreadable.py"
+    unreadable_py.write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    (oserr_repo / "docs" / "tests.md").write_text(
+        "# Tests\n\n### tests/test_unreadable.py\n\n- test_x: ok.\n",
+        encoding="utf-8",
+    )
+
+    def _raise_oserror(*_args: object, **_kwargs: object) -> object:
+        raise PermissionError("simulated EACCES")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("stewardkit.test_parity.discover_python_tests", _raise_oserror)
+        oserr_report = check_tests_parity(oserr_repo)
+        assert any(
+            "test_unreadable.py" in e and "unable to read file" in e
+            for e in oserr_report.parse_errors
+        )
+        assert not any("unable to decode UTF-8" in e for e in oserr_report.parse_errors)
+
+        mp.setattr("stewardkit.test_parity.read_regular_utf8_bounded", _raise_oserror)
+        dr_errors: list[str] = []
+        find_doc_reader_tests(oserr_repo, parse_errors=dr_errors)
+        assert any(
+            "test_unreadable.py" in e and "unable to read file" in e for e in dr_errors
+        )
 
     # Windows backslash ignore_globs match normalized POSIX paths cleanly
     win_repo = tmp_path / "win_ignore"

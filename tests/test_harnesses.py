@@ -518,6 +518,13 @@ def test_repo_targets_gemini_deduplicates_with_antigravity_gemini_file_and_keeps
     assert shared_targets[0].harnesses == ("antigravity", "gemini")
     assert shared_targets[0].max_bytes == ANTIGRAVITY_MAX_RULE_BYTES
 
+    # Reverse order exercises the `existing_max is None` cap-merge branch directly
+    shared_rev = WorkflowConfig(harnesses=["gemini", "antigravity"], antigravity_file="GEMINI.md")
+    shared_rev_targets = repo_targets(shared_rev)
+    assert [t.rel_path for t in shared_rev_targets] == ["GEMINI.md"]
+    assert shared_rev_targets[0].harnesses == ("gemini", "antigravity")
+    assert shared_rev_targets[0].max_bytes == ANTIGRAVITY_MAX_RULE_BYTES
+
 
 def test_detect_and_resolve_local_timezone_falls_back_to_utc(tmp_path: Path) -> None:
     missing_lt = tmp_path / "no-localtime"
@@ -1471,6 +1478,13 @@ def test_resolve_harness_paths_contains_ambient_env_inside_custom_home_only(
     esc_amp = resolve_harness_paths("amp", home=custom_home, platform="linux")
     assert esc_amp.global_dir == custom_home.resolve() / ".config/amp/skills"
 
+    hermes_escaping_link = custom_home / "hermes_link"
+    hermes_escaping_link.symlink_to(outside_hermes)
+    monkeypatch.setenv("HERMES_HOME", str(hermes_escaping_link))
+    esc_hermes = resolve_harness_paths("hermes", home=custom_home, platform="linux")
+    assert esc_hermes.global_dir == custom_home.resolve() / ".hermes/skills"
+    assert esc_hermes.global_rules_path == custom_home.resolve() / ".hermes/SOUL.md"
+
     cyc_a = custom_home / "cyc_a"
     cyc_b = custom_home / "cyc_b"
     cyc_a.symlink_to(cyc_b)
@@ -1751,6 +1765,13 @@ def test_detect_installed_harnesses_respects_xdg_appdata_and_never_creates_dirs(
         "kiro",
         "factory",
     ]
+
+    win_hermes_detected = detect_installed_harnesses(
+        home=home,
+        env={"APPDATA": str(appdata), "HERMES_HOME": str(hermes_custom)},
+        platform="win32",
+    )
+    assert "hermes" in win_hermes_detected
 
 
 def test_detect_installed_harnesses_disambiguates_antigravity_and_gemini_and_windsurf_dual_roots(

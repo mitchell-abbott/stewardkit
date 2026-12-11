@@ -12,6 +12,7 @@ import stat
 
 from stewardkit.config import (
     DEFAULT_SPECIALIST_CATALOG,
+    _is_symlink_or_junction,
     resolve_config_with_sources,
     resolve_path_strict_cycles,
 )
@@ -100,12 +101,15 @@ def _has_surrogate(text: str) -> bool:
 def _unquote_yaml_scalar(val: str) -> str:
     if len(val) >= 2 and val[0] == val[-1]:
         if val[0] == "'":
-            return val[1:-1].replace("''", "'")
+            inner = val[1:-1]
+            if "'" in inner.replace("''", ""):
+                return val
+            return inner.replace("''", "'")
         if val[0] == '"':
             try:
                 decoded = json.loads(val)
             except json.JSONDecodeError:
-                return val[1:-1]
+                return val
             if isinstance(decoded, str) and not _has_surrogate(decoded):
                 return decoded
             return val[1:-1]
@@ -151,11 +155,11 @@ def _parse_frontmatter(text: str) -> dict[str, str] | None:
     """
     cleaned = text[1:] if text.startswith("\ufeff") else text
     lines = cleaned.splitlines()
-    if not lines or lines[0].strip() != "---":
+    if not lines or lines[0].rstrip(" \t") != "---":
         return None
     end_idx: int | None = None
     for idx in range(1, len(lines)):
-        if lines[idx].strip() == "---":
+        if lines[idx].rstrip(" \t") == "---":
             end_idx = idx
             break
     if end_idx is None:
@@ -387,7 +391,7 @@ def discover_skills(
 
     def _validate_dir_entry(entry: Path) -> bool:
         try:
-            is_link = entry.is_symlink()
+            is_link = entry.is_symlink() or _is_symlink_or_junction(entry)
         except OSError as exc:
             _warn(f"{entry}: unable to inspect entry ({exc})")
             return False
@@ -488,7 +492,7 @@ def discover_skills(
         paths = resolve_harness_paths(spec, home=home_dir, env=env, platform=platform)
         for sdir in paths.specialist_skill_dirs:
             try:
-                sdir_is_link = sdir.is_symlink()
+                sdir_is_link = sdir.is_symlink() or _is_symlink_or_junction(sdir)
             except OSError as exc:
                 _warn(f"{sdir}: unable to inspect skills directory ({exc})")
                 continue

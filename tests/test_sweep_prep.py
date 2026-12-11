@@ -234,6 +234,18 @@ def test_custom_base_override_and_invalid_base_rejected(tmp_path: Path) -> None:
     assert [cf.path for cf in report.reviewable_files] == ["src/feature_only.py"]
     assert "release_only.py" not in report.diff_text
 
+    # Passing --base refs/heads/<branch> while on <branch> normalizes prefix and triggers branch_target WARN
+    _git(repo, "checkout", "release/next")
+    refs_report = prepare_sweep(
+        repo,
+        base_ref="refs/heads/release/next",
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+    )
+    refs_by_name = {c.name: c for c in refs_report.checks}
+    assert refs_by_name["branch_target"].status == "WARN"
+    _git(repo, "checkout", "feat/on-release")
+
     # Unknown base ref
     with pytest.raises(SweepPrepError, match="could not be resolved"):
         prepare_sweep(repo, base_ref="refs/heads/does-not-exist", home_dir=home)

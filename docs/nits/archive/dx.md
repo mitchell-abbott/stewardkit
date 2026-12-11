@@ -5,3 +5,5 @@ Resolved and closed nits archived from `docs/nits/dx.md`.
 | Status | Issue | Location | Note |
 | --- | --- | --- | --- |
 | `Resolved` | #55 | `src/stewardkit/cli.py:431-436` | Pre-existing tabular `tests_parity` summary line omits `parse_errors=...` (`NB2`, `feat/test-parity-iac-policy-languages`, logged Dec 5, 2026, 9:49 PM CT; resolved in `chore/sweep-open-nits`, Dec 6, 2026, 10:18 AM CT). |
+| `Resolved` | #56 | `src/stewardkit/nits.py:647` | `_build_issue_body` copies table-escaped `\|` verbatim into GitHub issue bodies instead of unescaping outside tables (`NA6`, `feat/nits-archive-and-github-sync`, logged Dec 6, 2026, 3:35 PM CT; resolved on `chore/sweep-open-nits`, Dec 10, 2026, 10:10 PM CT). |
+| `Resolved` |  | `src/stewardkit/sweep_prep.py:331` | Advisory `branch_target` check could normalize `effective_base.removeprefix("refs/heads/")` so `--base refs/heads/<branch>` matches short branch names (`N2`, `feat/sweep-prep`, logged Dec 10, 2026, 6:42 PM CT; resolved on `chore/sweep-open-nits`, Dec 10, 2026, 10:10 PM CT). |

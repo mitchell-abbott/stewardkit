@@ -753,6 +753,7 @@ def discover_perl_tests(path: Path) -> DiscoveredFileTests:
             pos = arg_start
             depth = 0
             found_sep = False
+            is_fat_comma = False
             while pos < limit:
                 ptk = tokens[pos]
                 if depth == 0 and ptk.kind == "PUNCT" and ptk.value == ",":
@@ -768,6 +769,7 @@ def discover_perl_tests(path: Path) -> DiscoveredFileTests:
                     and tokens[pos + 1].value == ">"
                 ):
                     found_sep = True
+                    is_fat_comma = True
                     pos += 2
                     break
                 if depth == 0 and ptk.kind == "PUNCT" and ptk.value in {";", "}"}:
@@ -781,7 +783,10 @@ def discover_perl_tests(path: Path) -> DiscoveredFileTests:
 
             if found_sep and arg_tokens:
                 body_brace = _find_subtest_body_brace(tokens, pos, limit)
-                if len(arg_tokens) == 1 and arg_tokens[0].kind in {"STRING", "RAW_STRING"}:
+                if len(arg_tokens) == 1 and (
+                    arg_tokens[0].kind in {"STRING", "RAW_STRING"}
+                    or (is_fat_comma and arg_tokens[0].kind == "IDENT")
+                ):
                     title = arg_tokens[0].value
                     raw_literals.append((scope, title))
                     if body_brace is not None:

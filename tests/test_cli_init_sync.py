@@ -1770,6 +1770,49 @@ def test_cli_init_harnesses_all_and_sync_backfill_harnesses_workflow(
     with pytest.raises(ValueError, match="backfill_harnesses"):
         sync_repo(legacy_repo, cfg=WorkflowConfig(), backfill_harnesses=True)
 
+    # 6. Public export, omitted-harnesses wording, explicit full list warning wording,
+    #    non-UTF-8 target fail-closed before mutating config, and inline-table fail-closed
+    import stewardkit.installer as installer_mod
+
+    assert "backfill_harnesses_config" in installer_mod.__all__
+
+    omitted_repo = tmp_path / "omitted_harnesses_repo"
+    omitted_repo.mkdir()
+    (omitted_repo / CONFIG_FILENAME).write_text('[stewardkit]\nprofile = "standard"\n', encoding="utf-8")
+    omitted_status, omitted_detail = installer_mod.backfill_harnesses_config(omitted_repo)
+    assert omitted_status == "unchanged"
+    assert "omitted" in omitted_detail
+
+    explicit_full_repo = tmp_path / "explicit_full_repo"
+    explicit_full_repo.mkdir()
+    full_list_toml = (
+        "[stewardkit]\n"
+        f"harnesses = {json.dumps(list(VALID_HARNESSES))}\n"
+    )
+    (explicit_full_repo / CONFIG_FILENAME).write_text(full_list_toml, encoding="utf-8")
+    assert main(["config", str(explicit_full_repo), "--home", str(empty_home), "--json"]) == 0
+    full_warn = json.loads(capsys.readouterr().out)["warnings"]
+    assert any("explicit default list" in w for w in full_warn)
+
+    bad_utf8_target_repo = tmp_path / "bad_utf8_target_repo"
+    bad_utf8_target_repo.mkdir()
+    (bad_utf8_target_repo / CONFIG_FILENAME).write_bytes(legacy_toml.encode("utf-8"))
+    (bad_utf8_target_repo / "GEMINI.md").write_bytes(b"\xff\xfeinvalid")
+    assert main(["sync", str(bad_utf8_target_repo), "--backfill-harnesses"]) == 1
+    assert "UTF-8" in capsys.readouterr().err
+    assert (bad_utf8_target_repo / CONFIG_FILENAME).read_bytes() == legacy_toml.encode("utf-8")
+
+    inline_table_repo = tmp_path / "inline_table_repo"
+    inline_table_repo.mkdir()
+    inline_toml = (
+        'stewardkit = { profile = "standard", harnesses = ["antigravity", "claude", "codex", "copilot", "junie"] }\n'
+    )
+    (inline_table_repo / CONFIG_FILENAME).write_text(inline_toml, encoding="utf-8")
+    assert main(["sync", str(inline_table_repo), "--backfill-harnesses"]) == 1
+    err_inline = capsys.readouterr().err
+    assert "inline table" in err_inline
+    assert (inline_table_repo / CONFIG_FILENAME).read_text(encoding="utf-8") == inline_toml
+
 
 def test_cli_init_team_preset_docs_flags_and_per_branch_findings_dir_scaffold(
     tmp_path: Path,
@@ -2056,10 +2099,22 @@ def test_cli_init_update_gitattributes_idempotence_crlf_custom_merge_and_fail_cl
         assert sp_rerun["gitattributes_status"] == "unchanged"
         assert (sp_repo / ".gitattributes").read_bytes() == expected_line
 
-    # Control characters (\n, \r, \x00) in relative doc paths fail closed with ConfigError
+    # Control characters (\n, \r, \x00) in relative doc paths fail closed with ConfigError,
+    # and extended Unicode linebreaks (\x0b, \x0c, \u2028, \u2029) are rejected by _format_gitattributes_pattern
+    # and never split lines or tokens in _gitattributes_has_entry
     for bad_path in ("docs/nits\ninjected", "docs/nits\rinjected", "docs/nits\x00bad"):
         with pytest.raises(ConfigError):
             DocsConfig(nits_dir=bad_path)
+
+    from stewardkit.installer import _format_gitattributes_pattern, _gitattributes_has_entry
+
+    for bad_sep in ("\x0b", "\x0c", "\u2028", "\u2029"):
+        with pytest.raises(ConfigError):
+            _format_gitattributes_pattern(f"docs/nits{bad_sep}bad/*.md")
+        spoofed_comment = f"# comment{bad_sep}docs/nits/*.md merge=union\n"
+        assert not _gitattributes_has_entry(spoofed_comment, "docs/nits/*.md")
+        spoofed_sep = f"docs/nits/*.md{bad_sep}merge=union\n"
+        assert not _gitattributes_has_entry(spoofed_sep, "docs/nits/*.md")
 
     # 4. Custom --nits-dir uses that pattern; disabled --nits-dir "" skips cleanly
     repo_custom_nits = tmp_path / "repo_custom_nits"

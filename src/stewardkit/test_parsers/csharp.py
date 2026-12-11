@@ -37,6 +37,24 @@ _CSHARP_TEST_ATTRS = frozenset(
     }
 )
 _CSHARP_TYPE_KEYWORDS = frozenset({"class", "record", "struct"})
+_CSHARP_TYPE_MODIFIERS = frozenset(
+    {
+        "public",
+        "private",
+        "protected",
+        "internal",
+        "file",
+        "static",
+        "abstract",
+        "sealed",
+        "partial",
+        "readonly",
+        "ref",
+        "unsafe",
+        "new",
+    }
+)
+_CSHARP_NON_TYPE_NAMES = frozenset({"where", "in", "is", "as", "switch"})
 _CSHARP_METHOD_MODIFIERS = frozenset(
     {
         "public",
@@ -147,6 +165,18 @@ def _attribute_list_has_test_attr(
     return False
 
 
+def _is_csharp_type_decl_context(tokens: Sequence[Token], idx: int) -> bool:
+    """Return True if a `class`/`record`/`struct` keyword at `idx` can start a type declaration."""
+    if idx == 0:
+        return True
+    prev = tokens[idx - 1]
+    if prev.kind == "PUNCT":
+        return prev.value in {"{", "}", ";", "]"}
+    if prev.kind == "IDENT":
+        return prev.value in _CSHARP_TYPE_MODIFIERS
+    return False
+
+
 def _find_csharp_type_body_brace(tokens: Sequence[Token], start_idx: int) -> int | None:
     """Locate the opening `{` of a C# `class`/`record`/`struct`, or `None` if body-less (`;`)."""
     total = len(tokens)
@@ -156,7 +186,7 @@ def _find_csharp_type_body_brace(tokens: Sequence[Token], start_idx: int) -> int
         if tk.kind == "PUNCT":
             if tk.value == "{":
                 return pos
-            if tk.value in {";", "}", "="}:
+            if tk.value in {";", "}", "=", ")", "]"}:
                 return None
             if tk.value == "(":
                 after = skip_balanced(tokens, pos, "(", ")")
@@ -204,14 +234,26 @@ def _scan_csharp_method_after_test_attr(
         tk = tokens[pos]
         if tk.kind == "PUNCT":
             if tk.value == "(":
-                # Handle C# tuple return type `(int a, string b) MethodName(...)`
+                # Handle C# tuple return types `(int a, string b)[?][[]...] MethodName(...)`
                 if not saw_return_type and last_ident is None:
                     after_tuple = skip_balanced(tokens, pos, "(", ")")
-                    if after_tuple is not None and after_tuple < total:
-                        if tokens[after_tuple].kind == "IDENT":
+                    if after_tuple is not None:
+                        scan = after_tuple
+                        while scan < total and tokens[scan].kind == "PUNCT":
+                            if tokens[scan].value == "?":
+                                scan += 1
+                                continue
+                            if tokens[scan].value == "[":
+                                after_arr = skip_balanced(tokens, scan, "[", "]")
+                                if after_arr is None:
+                                    return None, pos + 1
+                                scan = after_arr
+                                continue
+                            break
+                        if scan < total and tokens[scan].kind == "IDENT":
                             saw_return_type = True
                             after_dot_or_colon = False
-                            pos = after_tuple
+                            pos = scan
                             continue
                     return None, pos
                 if last_ident is not None and saw_return_type and not after_dot_or_colon:
@@ -306,11 +348,13 @@ def discover_csharp_tests(path: Path) -> DiscoveredFileTests:
             i += 1
             continue
 
-        # Track `class` / `record [class|struct]` / `struct` declarations (ignoring `where T : class`)
+        # Track `class` / `record [class|struct]` / `struct` declarations (ignoring `where T : class`
+        # and contextual `record` identifiers in loops/methods such as `foreach (var record in items)`)
         if (
             tk.kind == "IDENT"
             and tk.value in _CSHARP_TYPE_KEYWORDS
-            and (i == 0 or not (tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value in {":", ",", "."}))
+            and (not type_stack or type_stack[-1][0] == brace_depth)
+            and _is_csharp_type_decl_context(tokens, i)
         ):
             name_idx = i + 1
             if (
@@ -323,7 +367,7 @@ def discover_csharp_tests(path: Path) -> DiscoveredFileTests:
             if (
                 name_idx < total
                 and tokens[name_idx].kind == "IDENT"
-                and tokens[name_idx].value != "where"
+                and tokens[name_idx].value not in _CSHARP_NON_TYPE_NAMES
             ):
                 tname = tokens[name_idx].value
                 open_brace = _find_csharp_type_body_brace(tokens, name_idx + 1)
