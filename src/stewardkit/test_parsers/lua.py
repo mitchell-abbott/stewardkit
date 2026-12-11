@@ -174,7 +174,12 @@ def _is_lua_member_access(tokens: Sequence[Token], idx: int) -> bool:
     if idx == 0:
         return False
     prev = tokens[idx - 1]
-    return prev.kind == "PUNCT" and prev.value in {".", ":"}
+    if prev.kind != "PUNCT" or prev.value not in {".", ":"}:
+        return False
+    # Reject Lua `..` concat, `...` vararg, and `::label::` delimiters
+    if idx >= 2 and tokens[idx - 2].kind == "PUNCT" and tokens[idx - 2].value == prev.value:
+        return False
+    return True
 
 
 def _is_lua_stmt_start(tokens: Sequence[Token], idx: int) -> bool:
@@ -198,6 +203,7 @@ def discover_lua_tests(path: Path) -> DiscoveredFileTests:
 
     # Track `end`-terminated Lua blocks: `function`, `if`, `do` (covers `for..do`, `while..do`, bare `do`)
     block_stack: list[str | None] = []
+    brace_depth = 0
     describe_fn_indices: dict[int, str] = {}
     raw_literals: list[tuple[tuple[str, ...], str]] = []
     dynamic_count = 0
@@ -205,6 +211,14 @@ def discover_lua_tests(path: Path) -> DiscoveredFileTests:
     i = 0
     while i < total:
         tk = tokens[i]
+
+        if tk.kind == "PUNCT":
+            if tk.value == "{":
+                brace_depth += 1
+            elif tk.value == "}":
+                brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
 
         # `end` pops innermost `end`-terminated block
         if tk.kind == "IDENT" and tk.value == "end" and not _is_lua_member_access(tokens, i):
@@ -229,30 +243,66 @@ def discover_lua_tests(path: Path) -> DiscoveredFileTests:
             block_stack.append(suite_name)
             is_local = i > 0 and tokens[i - 1].kind == "IDENT" and tokens[i - 1].value == "local"
             if not is_local and len(block_stack) == 1:
-                # `function TestSuite:testMethod(` or `function TestSuite.testMethod(`
-                if (
-                    i + 4 < total
-                    and tokens[i + 1].kind == "IDENT"
-                    and tokens[i + 2].kind == "PUNCT"
-                    and tokens[i + 2].value in {":", "."}
-                    and tokens[i + 3].kind == "IDENT"
-                    and tokens[i + 4].kind == "PUNCT"
-                    and tokens[i + 4].value == "("
-                ):
-                    suite_ident = tokens[i + 1].value
-                    method_ident = tokens[i + 3].value
-                    if method_ident.lower().startswith("test"):
-                        raw_literals.append(((), f"{suite_ident}.{method_ident}"))
-                # `function test_something(`
+                # Named function: `function [M.]Suite[:|.]testMethod(` or `function test_something(`
+                if i + 1 < total and tokens[i + 1].kind == "IDENT":
+                    parts = [tokens[i + 1].value]
+                    pos = i + 2
+                    while (
+                        pos + 1 < total
+                        and tokens[pos].kind == "PUNCT"
+                        and tokens[pos].value == "."
+                        and tokens[pos + 1].kind == "IDENT"
+                    ):
+                        parts.append(tokens[pos + 1].value)
+                        pos += 2
+                    if (
+                        pos + 1 < total
+                        and tokens[pos].kind == "PUNCT"
+                        and tokens[pos].value == ":"
+                        and tokens[pos + 1].kind == "IDENT"
+                    ):
+                        parts.append(tokens[pos + 1].value)
+                        pos += 2
+                    if pos < total and tokens[pos].kind == "PUNCT" and tokens[pos].value == "(":
+                        if len(parts) >= 2:
+                            if parts[-1].lower().startswith("test"):
+                                raw_literals.append(((), ".".join(parts)))
+                        elif _LUA_TOP_TEST_NAME_RE.match(parts[0]):
+                            raw_literals.append(((), parts[0]))
+                # Assigned anonymous function: `[M.]Suite.testAdd = function() end` or `test_foo = function() end`
                 elif (
-                    i + 2 < total
-                    and tokens[i + 1].kind == "IDENT"
-                    and tokens[i + 2].kind == "PUNCT"
-                    and tokens[i + 2].value == "("
+                    brace_depth == 0
+                    and i + 1 < total
+                    and tokens[i + 1].kind == "PUNCT"
+                    and tokens[i + 1].value == "("
+                    and i >= 2
+                    and tokens[i - 1].kind == "PUNCT"
+                    and tokens[i - 1].value == "="
+                    and tokens[i - 2].kind == "IDENT"
                 ):
-                    fn_name = tokens[i + 1].value
-                    if _LUA_TOP_TEST_NAME_RE.match(fn_name):
-                        raw_literals.append(((), fn_name))
+                    parts = [tokens[i - 2].value]
+                    pos = i - 3
+                    while (
+                        pos >= 1
+                        and tokens[pos].kind == "PUNCT"
+                        and tokens[pos].value == "."
+                        and tokens[pos - 1].kind == "IDENT"
+                    ):
+                        parts.append(tokens[pos - 1].value)
+                        pos -= 2
+                    parts.reverse()
+                    lhs_start = pos + 1
+                    lhs_is_local = (
+                        lhs_start > 0
+                        and tokens[lhs_start - 1].kind == "IDENT"
+                        and tokens[lhs_start - 1].value == "local"
+                    )
+                    if not lhs_is_local and _is_lua_stmt_start(tokens, lhs_start):
+                        if len(parts) >= 2:
+                            if parts[-1].lower().startswith("test"):
+                                raw_literals.append(((), ".".join(parts)))
+                        elif _LUA_TOP_TEST_NAME_RE.match(parts[0]):
+                            raw_literals.append(((), parts[0]))
             i += 1
             continue
 

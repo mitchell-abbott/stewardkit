@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import stat
 
+from stewardkit.test_parsers._c_family import _match_rust_char_literal
+
 DOC_BASENAMES: frozenset[str] = frozenset({"README.md", "GEMINI.md", "AGENTS.md", "CLAUDE.md"})
 DEFAULT_MAX_SCAN_BYTES: int = 10 * 1024 * 1024
 _READ_CHUNK_BYTES: int = 65536
@@ -84,6 +86,8 @@ class DocReaderLangSpec:
     read_api_re: re.Pattern[str]
     temp_anchor_re: re.Pattern[str]
     case_insensitive: bool = False
+    nested_block_comments: bool = False
+    raw_backtick_strings: bool = False
 
 
 def read_regular_utf8_bounded(
@@ -139,7 +143,14 @@ def looks_like_doc_ref(value: str) -> bool:
     return False
 
 
-def _strip_c_style(source: str, *, nested_block: bool = False, hash_comments: bool = False) -> str:
+def _strip_c_style(
+    source: str,
+    *,
+    nested_block: bool = False,
+    hash_comments: bool = False,
+    rust_literals: bool = False,
+    raw_backtick_strings: bool = False,
+) -> str:
     """Strip C-style comments (`//`, `/* */`, optional `#`) while preserving exact `\\n` positions."""
     out: list[str] = []
     i = 0
@@ -147,21 +158,42 @@ def _strip_c_style(source: str, *, nested_block: bool = False, hash_comments: bo
     while i < n:
         ch = source[i]
 
-        # Rust raw strings r#"..."# when nested_block is enabled
-        if nested_block and ch == "r" and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
-            p = i + 1
-            while p < n and source[p] == "#":
-                p += 1
-            if p < n and source[p] == '"':
-                hashes = p - (i + 1)
-                closing = '"' + ("#" * hashes)
-                end = source.find(closing, p + 1)
-                if end == -1:
-                    out.append(source[i:])
-                    break
-                out.append(source[i : end + len(closing)])
-                i = end + len(closing)
+        # Rust raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) & byte char literals (`b'"'`)
+        if rust_literals and ch in {"r", "b", "c"} and (
+            i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")
+        ):
+            p = i + 2 if source.startswith(("br", "cr"), i) else (i + 1 if ch == "r" else -1)
+            if p != -1:
+                hash_start = p
+                while p < n and source[p] == "#":
+                    p += 1
+                if p < n and source[p] == '"':
+                    hashes = p - hash_start
+                    closing = '"' + ("#" * hashes)
+                    end = source.find(closing, p + 1)
+                    if end == -1:
+                        out.append(source[i:])
+                        break
+                    out.append(source[i : end + len(closing)])
+                    i = end + len(closing)
+                    continue
+            if ch == "b" and i + 1 < n and source[i + 1] == "'":
+                char_end = _match_rust_char_literal(source, i + 1)
+                if char_end is not None:
+                    out.append(source[i:char_end])
+                    i = char_end
+                    continue
+
+        # Rust char literals (`'"'`, `'x'`, `'\n'`, `'\x7f'`, `'\u{...}'`) vs lifetimes (`'a`)
+        if rust_literals and ch == "'":
+            char_end = _match_rust_char_literal(source, i)
+            if char_end is not None:
+                out.append(source[i:char_end])
+                i = char_end
                 continue
+            out.append(ch)
+            i += 1
+            continue
 
         # Double-quoted string (single-line safe unless escaped newline)
         if ch == '"':
@@ -181,8 +213,8 @@ def _strip_c_style(source: str, *, nested_block: bool = False, hash_comments: bo
             i = j
             continue
 
-        # Single-quoted string/char (never cross newline; skip Rust lifetimes & C++ digit separators)
-        if ch == "'" and not nested_block:
+        # Single-quoted string/char (never cross newline; skip C++ digit separators)
+        if ch == "'" and not rust_literals:
             if i > 0 and source[i - 1].isalnum():
                 out.append(ch)
                 i += 1
@@ -203,8 +235,18 @@ def _strip_c_style(source: str, *, nested_block: bool = False, hash_comments: bo
             i = j
             continue
 
-        # Backtick template/raw string (JS/TS/Go)
-        if ch == "`" and not nested_block:
+        # Go raw backtick string `` `...` `` (no backslash escapes; may span lines & contain `//`, `/*`, `"`)
+        if raw_backtick_strings and ch == "`":
+            end = source.find("`", i + 1)
+            if end == -1:
+                out.append(source[i:])
+                break
+            out.append(source[i : end + 1])
+            i = end + 1
+            continue
+
+        # Backtick template string / identifier (JS/TS/Kotlin)
+        if ch == "`" and not rust_literals:
             j = i + 1
             while j < n:
                 c = source[j]
@@ -612,14 +654,38 @@ def _strip_cobol_comments(source: str) -> str:
     return "\n".join(out_lines)
 
 
-def strip_comments_preserving_lines(source: str, style: str) -> str:
+def strip_comments_preserving_lines(
+    source: str,
+    style: str,
+    *,
+    nested_block: bool = False,
+    raw_backtick_strings: bool = False,
+) -> str:
     """Strip comments according to `style` while keeping exact 1-based line numbers intact."""
     if style == "c_style":
-        return _strip_c_style(source, nested_block=False, hash_comments=False)
+        return _strip_c_style(
+            source,
+            nested_block=nested_block,
+            hash_comments=False,
+            rust_literals=False,
+            raw_backtick_strings=raw_backtick_strings,
+        )
     if style == "rust_nested":
-        return _strip_c_style(source, nested_block=True, hash_comments=False)
+        return _strip_c_style(
+            source,
+            nested_block=True,
+            hash_comments=False,
+            rust_literals=True,
+            raw_backtick_strings=False,
+        )
     if style in {"php", "hcl"}:
-        return _strip_c_style(source, nested_block=False, hash_comments=True)
+        return _strip_c_style(
+            source,
+            nested_block=nested_block,
+            hash_comments=True,
+            rust_literals=False,
+            raw_backtick_strings=False,
+        )
     if style == "hash":
         return _strip_hash_comments(source)
     if style == "powershell":
@@ -635,13 +701,34 @@ def strip_comments_preserving_lines(source: str, style: str) -> str:
     raise ValueError(f"unsupported comment_style: {style!r}")
 
 
-def _extract_quoted_strings(text: str) -> list[str]:
+def _extract_quoted_strings(
+    text: str,
+    *,
+    style: str = "c_style",
+    raw_backtick_strings: bool = False,
+) -> list[str]:
     """Extract single-, double-, and backtick-quoted string contents from `text` in linear time."""
     strings: list[str] = []
     i = 0
     n = len(text)
+    is_rust = style == "rust_nested"
     while i < n:
         ch = text[i]
+        if is_rust and ch == "'":
+            char_end = _match_rust_char_literal(text, i)
+            if char_end is not None:
+                i = char_end
+                continue
+            i += 1
+            continue
+        if raw_backtick_strings and ch == "`":
+            end = text.find("`", i + 1)
+            if end == -1:
+                strings.append(text[i + 1 :])
+                break
+            strings.append(text[i + 1 : end])
+            i = end + 1
+            continue
         if ch in {'"', "'", "`"}:
             quote = ch
             j = i + 1
@@ -669,7 +756,12 @@ def _extract_quoted_strings(text: str) -> list[str]:
     return strings
 
 
-def _mask_quoted_strings(text: str, *, style: str = "c_style") -> str:
+def _mask_quoted_strings(
+    text: str,
+    *,
+    style: str = "c_style",
+    raw_backtick_strings: bool = False,
+) -> str:
     """Replace interiors of quoted string literals with spaces in O(len(text)) time.
 
     Preserves delimiters, newline characters inside multi-line literals, and exact character
@@ -731,15 +823,14 @@ def _mask_quoted_strings(text: str, *, style: str = "c_style") -> str:
                 i = end + len(closing)
                 continue
 
-        # Rust char literals `'x'` / `'\n'` (skip lifetimes like `'a`)
+        # Rust char literals `'x'`, `'"'`, `'\n'`, `'\x7f'`, `'\u{...}'` (skip lifetimes like `'a`)
         if is_rust and ch == "'":
-            if i + 2 < n and text[i + 1] != "\\" and text[i + 1] != "\n" and text[i + 2] == "'":
-                out.append("' '")
-                i += 3
-                continue
-            if i + 3 < n and text[i + 1] == "\\" and text[i + 2] != "\n" and text[i + 3] == "'":
-                out.append("'  '")
-                i += 4
+            char_end = _match_rust_char_literal(text, i)
+            if char_end is not None:
+                out.append("'")
+                out.append(" " * (char_end - i - 2))
+                out.append("'")
+                i = char_end
                 continue
             out.append(ch)
             i += 1
@@ -837,7 +928,7 @@ def _mask_quoted_strings(text: str, *, style: str = "c_style") -> str:
             closed = False
             while j < n:
                 c = text[j]
-                if c == "\\" and j + 1 < n:
+                if not raw_backtick_strings and c == "\\" and j + 1 < n:
                     j += 2
                     continue
                 if c == "`":
@@ -867,6 +958,7 @@ def _extract_doc_refs_from_text(
     *,
     masked_text: str | None = None,
     style: str = "c_style",
+    raw_backtick_strings: bool = False,
 ) -> list[str]:
     """Return deduplicated candidate repo doc refs appearing in string literals or unquoted tokens."""
     refs: list[str] = []
@@ -877,7 +969,11 @@ def _extract_doc_refs_from_text(
             seen.add(ref)
             refs.append(ref)
 
-    quoted = _extract_quoted_strings(text)
+    quoted = _extract_quoted_strings(
+        text,
+        style=style,
+        raw_backtick_strings=raw_backtick_strings,
+    )
     for s in quoted:
         if looks_like_doc_ref(s):
             _add(s)
@@ -909,7 +1005,11 @@ def _extract_doc_refs_from_text(
                         _add(joined3)
 
     # Scan unquoted path tokens ONLY on quote-masked code text (excludes quoted English prose)
-    unquoted_source = masked_text if masked_text is not None else _mask_quoted_strings(text, style=style)
+    unquoted_source = (
+        masked_text
+        if masked_text is not None
+        else _mask_quoted_strings(text, style=style, raw_backtick_strings=raw_backtick_strings)
+    )
     for m in _UNQUOTED_TOKEN_RE.finditer(unquoted_source):
         tok = m.group(0)
         if ".md" in tok and looks_like_doc_ref(tok):
@@ -1008,7 +1108,11 @@ def _text_uses_temp(
     code_text = (
         masked_text
         if masked_text is not None
-        else _mask_quoted_strings(text, style=spec.comment_style)
+        else _mask_quoted_strings(
+            text,
+            style=spec.comment_style,
+            raw_backtick_strings=spec.raw_backtick_strings,
+        )
     )
     if spec.temp_anchor_re.search(code_text):
         return True
@@ -1018,7 +1122,11 @@ def _text_uses_temp(
             if key in temp_vars:
                 return True
     # Also inspect explicit string interpolation expressions (e.g., `$dir`, `${var.tmp_dir}`, `#{tmpdir}`)
-    for quoted_val in _extract_quoted_strings(text):
+    for quoted_val in _extract_quoted_strings(
+        text,
+        style=spec.comment_style,
+        raw_backtick_strings=spec.raw_backtick_strings,
+    ):
         if "$" not in quoted_val and "#{" not in quoted_val and "\\(" not in quoted_val:
             continue
         for interp in _INTERPOLATION_EXPR_RE.finditer(quoted_val):
@@ -1078,7 +1186,12 @@ def scan_lexer_doc_readers(
 ) -> list[DocReaderFinding]:
     """Scan one non-Python file-I/O test file for repository Markdown doc reads."""
     source = read_regular_utf8_bounded(fpath)
-    stripped = strip_comments_preserving_lines(source, spec.comment_style)
+    stripped = strip_comments_preserving_lines(
+        source,
+        spec.comment_style,
+        nested_block=spec.nested_block_comments,
+        raw_backtick_strings=spec.raw_backtick_strings,
+    )
     lines = stripped.split("\n")
 
     temp_vars: set[str] = set()
@@ -1091,7 +1204,11 @@ def scan_lexer_doc_readers(
         if not line.strip():
             continue
 
-        masked_line = _mask_quoted_strings(line, style=spec.comment_style)
+        masked_line = _mask_quoted_strings(
+            line,
+            style=spec.comment_style,
+            raw_backtick_strings=spec.raw_backtick_strings,
+        )
         assign_idx = _find_assignment_split_index(masked_line)
         binding = _extract_binding(line, masked_line, spec, assign_idx)
 
@@ -1115,7 +1232,11 @@ def scan_lexer_doc_readers(
                 masked_parts = [masked_window]
                 for lookahead in range(idx + 1, min(idx + 3, total)):
                     nxt = lines[lookahead]
-                    masked_nxt = _mask_quoted_strings(nxt, style=spec.comment_style)
+                    masked_nxt = _mask_quoted_strings(
+                        nxt,
+                        style=spec.comment_style,
+                        raw_backtick_strings=spec.raw_backtick_strings,
+                    )
                     parts.append(nxt)
                     masked_parts.append(masked_nxt)
                     depth += masked_nxt.count("(") - masked_nxt.count(")")
@@ -1129,6 +1250,7 @@ def scan_lexer_doc_readers(
                     window,
                     masked_text=masked_window,
                     style=spec.comment_style,
+                    raw_backtick_strings=spec.raw_backtick_strings,
                 )
                 if not matched_refs and doc_vars:
                     for m in _IDENT_RE.finditer(masked_window):
@@ -1168,6 +1290,7 @@ def scan_lexer_doc_readers(
                     rhs,
                     masked_text=masked_rhs,
                     style=spec.comment_style,
+                    raw_backtick_strings=spec.raw_backtick_strings,
                 )
                 if rhs_refs:
                     doc_vars[var_key] = rhs_refs[0]
@@ -1218,6 +1341,7 @@ DOC_READER_SPECS: dict[str, DocReaderLangSpec] = {
         temp_anchor_re=_compile(
             r"\b(?:TempDir|MkdirTemp|CreateTemp|TempFile|tmpDir|tempDir|tmp_dir|temp_dir)\b"
         ),
+        raw_backtick_strings=True,
     ),
     "Rust": DocReaderLangSpec(
         language="Rust",
@@ -1229,6 +1353,7 @@ DOC_READER_SPECS: dict[str, DocReaderLangSpec] = {
         temp_anchor_re=_compile(
             r"\b(?:tempdir|TempDir|temp_dir|tmp_dir|NamedTempFile|TempPath|tempfile)\b"
         ),
+        nested_block_comments=True,
     ),
     "Java": DocReaderLangSpec(
         language="Java",
@@ -1254,6 +1379,7 @@ DOC_READER_SPECS: dict[str, DocReaderLangSpec] = {
         temp_anchor_re=_compile(
             r"\b(?:tempDir|tmpDir|temp_dir|tmp_dir|TempDir|createTempDirectory|createTempFile)\b"
         ),
+        nested_block_comments=True,
     ),
     "C#": DocReaderLangSpec(
         language="C#",
@@ -1279,6 +1405,7 @@ DOC_READER_SPECS: dict[str, DocReaderLangSpec] = {
         temp_anchor_re=_compile(
             r"\b(?:temporaryDirectory|NSTemporaryDirectory|tempDir|tmpDir|temp_dir|tmp_dir)\b"
         ),
+        nested_block_comments=True,
     ),
     "PHP": DocReaderLangSpec(
         language="PHP",

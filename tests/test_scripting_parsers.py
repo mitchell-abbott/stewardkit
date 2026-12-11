@@ -64,6 +64,10 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
         "      val = msg ? 1 : begin\n"
         "        2\n"
         "      end\n"
+        "      expect(msg).to match /don't/\n"
+        "      out = `echo 'hi' \"#{hash.fetch(\"}\")}\"`\n"
+        "      [1, 2].each { |x| if x > 0; x; end }\n"
+        "      [1, 2].each do |x| if x > 0; x; end end\n"
         "      example.run\n"
         "      scenario = :ok\n"
         "      test.each do |t| t end\n"
@@ -83,6 +87,7 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
         "  items.each do |name|\n"
         '    it "handles #{name}" do; end\n'
         "    it name do; end\n"
+        "    it `echo 'dyn'` do; end\n"
         "  end\n"
         "end\n\n"
         "control 'cis-1.1', meta: { a: 1 } do\n"
@@ -105,7 +110,7 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
         "focused case",
         "cis-1.1",
     ]
-    assert rspec_found.dynamic_count == 2
+    assert rspec_found.dynamic_count == 3
 
     minitest_file = tmp_path / "billing_test.rb"
     minitest_file.write_text(
@@ -168,6 +173,8 @@ def test_lua_discovery_handles_busted_luaunit_long_brackets_comments_and_locals(
         "  for i = 1, 2 do\n"
         "    local _ = window.end\n"
         "    local _ = obj:do()\n"
+        '    local _ = "x" .. tostring(function() return 1 end)\n'
+        '    local _ = "y" .. function() return 2 end\n'
         "  end\n"
         '  obj.it("member call ignored", function() end)\n'
         '  it("parses header", function() end)\n'
@@ -184,6 +191,15 @@ def test_lua_discovery_handles_busted_luaunit_long_brackets_comments_and_locals(
         "function TestMath:setUp() end\n"
         "function TestMath:testAdd() end\n"
         "function TestMath.test_sub() end\n"
+        "function M.Suite:setUp() end\n"
+        "function M.Suite:testAdd() end\n"
+        "function M.Suite.testSub() end\n"
+        "Suite.testAdd = function() end\n"
+        "M.Suite.testMul = function() end\n"
+        "local test_local_assigned = function() end\n"
+        "local tbl = {\n"
+        "  test_table_field = function() end,\n"
+        "}\n"
         "function test_top_level() end\n",
         encoding="utf-8",
     )
@@ -195,6 +211,10 @@ def test_lua_discovery_handles_busted_luaunit_long_brackets_comments_and_locals(
         "Serializer > shared case",
         "TestMath.testAdd",
         "TestMath.test_sub",
+        "M.Suite.testAdd",
+        "M.Suite.testSub",
+        "Suite.testAdd",
+        "M.Suite.testMul",
         "test_top_level",
     ]
     assert found.dynamic_count == 2
@@ -235,6 +255,11 @@ def test_perl_discovery_handles_subtest_test_class_pod_heredocs_and_flat_scripts
         "subtest 'auth' => sub {\n"
         "    subtest 'shared case' => sub { ok(1); };\n"
         "};\n\n"
+        "subtest bareword_auth => sub {\n"
+        "    subtest 'shared case' => sub { ok(1); };\n"
+        "};\n"
+        "subtest(paren_bareword => sub { ok(1); });\n"
+        "subtest dynamic_bareword, sub { ok(1); };\n\n"
         'for my $name (@cases) { subtest "handles $name" => sub { ok(1); }; }\n\n'
         "package My::RouterTest;\n"
         "sub boot : Test(startup) {}\n"
@@ -264,13 +289,16 @@ def test_perl_discovery_handles_subtest_test_class_pod_heredocs_and_flat_scripts
         "routing > shared case",
         "auth",
         "auth > shared case",
+        "bareword_auth",
+        "bareword_auth > shared case",
+        "paren_bareword",
         "My.RouterTest.dispatches_get",
         "Inner.Scoped.inner_case",
         "Versioned.Pkg.ver_case",
         "Block.Scoped.block_case",
         "My.RouterTest.handles_errors",
     ]
-    assert found.dynamic_count == 1
+    assert found.dynamic_count == 2
 
     flat_file = tmp_path / "flat.t"
     flat_file.write_text(

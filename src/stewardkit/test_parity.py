@@ -105,7 +105,6 @@ _BARE_TEST_IDENT_RE = re.compile(
 )
 
 # Doc-reader static AST checks
-_DOC_BASENAMES = frozenset({"README.md", "GEMINI.md", "AGENTS.md", "CLAUDE.md"})
 _TMP_ANCHORS = frozenset({"tmp_path", "tmpdir", "tmp_path_factory", "temp_dir", "tempdir"})
 _TMP_CALL_NAMES = frozenset({"TemporaryDirectory", "mkdtemp"})
 _OPEN_CALLS = frozenset({"open"})
@@ -1275,9 +1274,13 @@ def find_doc_reader_tests(
                     if parse_errors is not None:
                         parse_errors.append(f"{rel_file}: {adapter.name} syntax error: {exc}")
                     continue
-                except (UnicodeDecodeError, OSError) as exc:
+                except UnicodeDecodeError as exc:
                     if parse_errors is not None:
                         parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
+                    continue
+                except OSError as exc:
+                    if parse_errors is not None:
+                        parse_errors.append(f"{rel_file}: unable to read file: {exc}")
                     continue
     return findings
 
@@ -1380,16 +1383,22 @@ def check_tests_parity(
                     except SyntaxError as exc:
                         report.parse_errors.append(f"{rel_file}: Python syntax error: {exc}")
                         continue
-                    except (UnicodeDecodeError, OSError) as exc:
+                    except UnicodeDecodeError as exc:
                         report.parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
+                        continue
+                    except OSError as exc:
+                        report.parse_errors.append(f"{rel_file}: unable to read file: {exc}")
                         continue
                     if tests:
                         code_named_by_file[rel_file] = list(tests)
                 elif _is_js_test_file(fname):
                     try:
                         js_file = discover_js_tests(fpath)
-                    except (UnicodeDecodeError, OSError) as exc:
+                    except UnicodeDecodeError as exc:
                         report.parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
+                        continue
+                    except OSError as exc:
+                        report.parse_errors.append(f"{rel_file}: unable to read file: {exc}")
                         continue
                     if js_file.literal_tests:
                         code_named_by_file[rel_file] = list(js_file.literal_tests)
@@ -1400,8 +1409,11 @@ def check_tests_parity(
                     if adapter is not None:
                         try:
                             discovered = adapter.discover(fpath)
-                        except (UnicodeDecodeError, OSError) as exc:
+                        except UnicodeDecodeError as exc:
                             report.parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
+                            continue
+                        except OSError as exc:
+                            report.parse_errors.append(f"{rel_file}: unable to read file: {exc}")
                             continue
                         if discovered.parse_error:
                             report.parse_errors.append(f"{rel_file}: {discovered.parse_error}")
@@ -1423,8 +1435,10 @@ def check_tests_parity(
             rel_doc = df.relative_to(root).as_posix() if multi_doc else ""
             try:
                 doc_entries.extend(parse_tests_doc(df, source_doc=rel_doc))
-            except (UnicodeDecodeError, OSError) as exc:
+            except UnicodeDecodeError as exc:
                 report.parse_errors.append(f"{df}: unable to decode UTF-8: {exc}")
+            except OSError as exc:
+                report.parse_errors.append(f"{df}: unable to read file: {exc}")
     report.documented_count = len(doc_entries)
 
     doc_named_by_file: dict[str, dict[str, tuple[int, str]]] = defaultdict(dict)

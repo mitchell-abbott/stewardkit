@@ -221,11 +221,24 @@ def test_discover_skills_frontmatter_variants_and_fallbacks(tmp_path: Path) -> N
         raw_content="---\nname: unclosed\ndescription: never closed\n",
     )
 
-    # Also verify _parse_frontmatter direct folded/literal behavior
+    # Also verify _parse_frontmatter direct folded/literal behavior, column-0 closing ---,
+    # and quote preservation on multi-quoted invalid YAML scalars
     parsed_folded = _parse_frontmatter("---\nname: a\ndescription: >\n  hello\n  world\n---\n")
     assert parsed_folded == {"name": "a", "description": "hello world"}
     parsed_literal = _parse_frontmatter("---\nname: a\ndescription: |\n  line1\n  line2\n---\n")
     assert parsed_literal == {"name": "a", "description": "line1\nline2"}
+    parsed_indented_sep = _parse_frontmatter(
+        "---\nname: divider\ndescription: |\n  above\n  ---\n  below\n---\n# Body\n"
+    )
+    assert parsed_indented_sep == {"name": "divider", "description": "above\n---\nbelow"}
+    parsed_multiquote = _parse_frontmatter(
+        '---\nname: mq\ndesc_dbl: "foo" and "bar"\ndesc_sgl: \'foo\' and \'bar\'\n---\n'
+    )
+    assert parsed_multiquote == {
+        "name": "mq",
+        "desc_dbl": '"foo" and "bar"',
+        "desc_sgl": "'foo' and 'bar'",
+    }
 
     inv = discover_skills(harnesses=["claude"], home_dir=home)
     by_dir = {s.dir_name: s for s in inv.skills}
@@ -243,7 +256,10 @@ def test_discover_skills_frontmatter_variants_and_fallbacks(tmp_path: Path) -> N
     assert all("frontmatter" in w for w in inv.warnings)
 
 
-def test_discover_skills_resilient_to_broken_cyclic_symlinks_and_bad_utf8(tmp_path: Path) -> None:
+def test_discover_skills_resilient_to_broken_cyclic_symlinks_and_bad_utf8(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     home = tmp_path / "home"
     sdir = home / ".claude" / "skills"
     sdir.mkdir(parents=True)
@@ -285,6 +301,29 @@ def test_discover_skills_resilient_to_broken_cyclic_symlinks_and_bad_utf8(tmp_pa
     assert "broken-md-skill" in joined
     assert "bad-utf8" in joined
     assert "short-incomplete-utf8" in joined
+
+    # Simulated Windows broken NTFS junction (is_symlink() False, _is_symlink_or_junction() True) emits warning
+    fake_junc = sdir / "broken-junction"
+    real_is_sym_or_junc = __import__(
+        "stewardkit.skills", fromlist=["_is_symlink_or_junction"]
+    )._is_symlink_or_junction
+    real_iterdir = Path.iterdir
+
+    def _iterdir_with_junc(self: Path):  # type: ignore[no-untyped-def]
+        entries = list(real_iterdir(self))
+        if self == sdir:
+            entries.append(fake_junc)
+        return iter(entries)
+
+    def _fake_junction(p: Path) -> bool:
+        if p == fake_junc:
+            return True
+        return real_is_sym_or_junc(p)
+
+    monkeypatch.setattr(Path, "iterdir", _iterdir_with_junc)
+    monkeypatch.setattr("stewardkit.skills._is_symlink_or_junction", _fake_junction)
+    inv_junc = discover_skills(harnesses=["claude"], home_dir=home)
+    assert any("broken-junction" in w and "broken symlink" in w for w in inv_junc.warnings)
 
 
 def test_discover_skills_64kib_multibyte_utf8_truncation_safety(tmp_path: Path) -> None:
@@ -328,12 +367,12 @@ def test_discover_skills_skips_non_regular_skill_md_without_blocking(
     _write_skill(sdir, "healthy", name="healthy", description="Regular file skill")
 
     # 1. Cross-platform mocked stat returning FIFO mode
-    fake_fifo_md = _write_skill(
+    _write_skill(
         sdir,
         "mocked-fifo",
         name="mocked-fifo",
         description="Should never be opened",
-    ).resolve()
+    )
     real_stat = os.stat
 
     class _FakeStat:

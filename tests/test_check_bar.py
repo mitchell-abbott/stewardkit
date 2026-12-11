@@ -1167,12 +1167,50 @@ def test_lexer_doc_reader_quote_masking_and_perl_powershell_tightening(tmp_path:
         'my %cfg = ( path => "README.md" );\n',
         encoding="utf-8",
     )
+    # Kotlin & Swift: nested block comments `/* /* ... */ */` must fully mask commented doc reads
+    (tests_dir / "NestedCommentTest.kt").write_text(
+        "import java.io.File\n"
+        "class NestedCommentTest {\n"
+        '    /* outer /* inner File("README.md").readText() */ still comment File("docs/intent.md").readText() */\n'
+        "    fun clean() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "NestedCommentTests.swift").write_text(
+        "import Foundation\n"
+        "final class NestedCommentTests {\n"
+        '    /* outer /* inner _ = try String(contentsOfFile: "README.md") */ still comment _ = try String(contentsOfFile: "docs/intent.md") */\n'
+        "    func testClean() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Rust: char literals `'"'` / `b'"'` must NOT start double-quoted strings and mask trailing comments
+    (tests_dir / "char_quote_test.rs").write_text(
+        "#[test]\n"
+        "fn handles_quote_char() {\n"
+        "    let q = '\"'; // std::fs::read_to_string(\"README.md\")\n"
+        "    let bq = b'\"'; // std::fs::read_to_string(\"AGENTS.md\")\n"
+        "    let _ = (q, bq);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Go: raw backtick strings ending in `\` must NOT escape closing `` ` `` and swallow comments
+    (tests_dir / "raw_bt_neg_test.go").write_text(
+        "package rawbt\n"
+        'import ("os"; "testing")\n'
+        "func TestRawBacktickNeg(t *testing.T) {\n"
+        "    raw := `C:\\path\\`\n"
+        '    // _, _ = os.ReadFile("README.md")\n'
+        "    _ = raw\n"
+        "}\n",
+        encoding="utf-8",
+    )
 
     parse_errors: list[str] = []
     assert find_doc_reader_tests(repo, parse_errors=parse_errors) == []
     assert parse_errors == []
 
-    # Verify genuine Perl `path(...)` and PowerShell `cat` / `gc` commands STILL fire
+    # Verify genuine Perl `path(...)`, PowerShell `cat`, Rust after `'"'`, and Go after raw backticks STILL fire
     pos_repo = tmp_path / "tight_pos_repo"
     pos_tests = pos_repo / "tests"
     pos_tests.mkdir(parents=True)
@@ -1189,11 +1227,34 @@ def test_lexer_doc_reader_quote_masking_and_perl_powershell_tightening(tmp_path:
         "}\n",
         encoding="utf-8",
     )
+    (pos_tests / "char_quote_pos_test.rs").write_text(
+        "#[test]\n"
+        "fn reads_after_quote_char() {\n"
+        "    let q = '\"'; let _ = std::fs::read_to_string(\"README.md\");\n"
+        "    let _ = q;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (pos_tests / "raw_bt_pos_test.go").write_text(
+        "package rawbt\n"
+        'import ("os"; "testing")\n'
+        "func TestRawBacktickPos(t *testing.T) {\n"
+        "    raw := `// not comment\n"
+        "/* not block comment\n"
+        '"not string\n'
+        "C:\\path\\`\n"
+        '    _, _ = os.ReadFile("docs/intent.md")\n'
+        "    _ = raw\n"
+        "}\n",
+        encoding="utf-8",
+    )
     pos_findings = find_doc_reader_tests(pos_repo)
     by_lang = {f.language: f for f in pos_findings}
-    assert set(by_lang) == {"Perl", "PowerShell"}
+    assert set(by_lang) == {"Perl", "PowerShell", "Rust", "Go"}
     assert by_lang["Perl"].doc_ref == "README.md"
     assert by_lang["PowerShell"].doc_ref == "docs/intent.md"
+    assert by_lang["Rust"].doc_ref == "README.md"
+    assert by_lang["Go"].doc_ref == "docs/intent.md"
 
 
 def test_check_bar_protected_files_untracked_dirs_merge_base_and_ignorecase(

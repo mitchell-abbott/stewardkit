@@ -2,7 +2,7 @@
 
 Verifies three deterministic Bar invariants:
 1. `protected_files`: no unapproved modifications to `bar.protected_files`
-   across committed branch diffs (`<base>..HEAD`), staged changes, and working tree.
+   across committed branch diffs (`merge-base..HEAD`), staged changes, and working tree.
 2. `doc_readers`: zero test files across all 27 supported languages reading
    repository Markdown docs instead of testing application behavior.
 3. `no_test_figures_in_docs`: zero concrete test figures leaked into `docs.tests`
@@ -318,7 +318,16 @@ def _check_protected_files(
         return CheckResult("protected_files", "PASS", "no protected files configured"), []
 
     toplevel_proc = _run_git(root, "rev-parse", "--show-toplevel")
-    if toplevel_proc is None or toplevel_proc.returncode != 0:
+    if toplevel_proc is None:
+        return (
+            CheckResult(
+                "protected_files",
+                "WARN",
+                "git executable not available; cannot verify protected_files",
+            ),
+            [],
+        )
+    if toplevel_proc.returncode != 0:
         return (
             CheckResult(
                 "protected_files",
@@ -353,7 +362,7 @@ def _check_protected_files(
     changed_paths: set[str] = set()
     advisory_note: str | None = None
 
-    # 1. Committed diff <base>..HEAD
+    # 1. Committed diff merge-base..HEAD
     head_proc = _run_git(git_toplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
     head_sha = (
         _decode_utf8(head_proc.stdout).strip()
@@ -485,24 +494,13 @@ def _check_protected_files(
     return CheckResult("protected_files", "PASS", "no protected files modified"), []
 
 
-def scan_tests_doc_for_figures(
-    repo_root: Path,
-    docs_tests_path: str | Path,
+def _scan_contained_tests_doc_for_figures(
+    root: Path,
+    contained: Path,
     *,
     allow_iso_dates: bool = False,
 ) -> tuple[list[FigureViolation], list[str]]:
-    """Scan `docs.tests` (file or directory) for concrete test figures leaked into prose."""
-    root = resolve_path_strict_cycles(Path(repo_root).expanduser())
-    doc_raw = str(docs_tests_path)
-    doc_path = Path(docs_tests_path).expanduser()
-    if not _is_anchored_path(doc_raw) and not _is_anchored_path(doc_path):
-        doc_path = root / doc_path
-
-    try:
-        contained = assert_contained_path(doc_path, root, allow_symlinks=False)
-    except ConfigError as exc:
-        return [], [str(exc)]
-
+    """Scan an already containment-verified `docs.tests` path for concrete test figures."""
     if not (contained.is_file() or contained.is_dir()):
         return [], []
 
@@ -513,8 +511,11 @@ def scan_tests_doc_for_figures(
         rel_file = df.relative_to(root).as_posix()
         try:
             content = read_regular_utf8_bounded(df, nofollow=True)
-        except (UnicodeDecodeError, OSError) as exc:
+        except UnicodeDecodeError as exc:
             parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
+            continue
+        except OSError as exc:
+            parse_errors.append(f"{rel_file}: unable to read file: {exc}")
             continue
 
         in_fence_char = ""
@@ -569,6 +570,31 @@ def scan_tests_doc_for_figures(
                     )
 
     return violations, parse_errors
+
+
+def scan_tests_doc_for_figures(
+    repo_root: Path,
+    docs_tests_path: str | Path,
+    *,
+    allow_iso_dates: bool = False,
+) -> tuple[list[FigureViolation], list[str]]:
+    """Scan `docs.tests` (file or directory) for concrete test figures leaked into prose."""
+    root = resolve_path_strict_cycles(Path(repo_root).expanduser())
+    doc_raw = str(docs_tests_path)
+    doc_path = Path(docs_tests_path).expanduser()
+    if not _is_anchored_path(doc_raw) and not _is_anchored_path(doc_path):
+        doc_path = root / doc_path
+
+    try:
+        contained = assert_contained_path(doc_path, root, allow_symlinks=False)
+    except ConfigError as exc:
+        return [], [str(exc)]
+
+    return _scan_contained_tests_doc_for_figures(
+        root,
+        contained,
+        allow_iso_dates=allow_iso_dates,
+    )
 
 
 def _check_doc_readers_gate(
@@ -659,9 +685,9 @@ def _check_no_test_figures_gate(
             [],
         )
 
-    violations, fig_parse_errors = scan_tests_doc_for_figures(
+    violations, fig_parse_errors = _scan_contained_tests_doc_for_figures(
         root,
-        docs_tests,
+        contained,
         allow_iso_dates=cfg.bar.real_cases_only,
     )
     parse_errors.extend(fig_parse_errors)

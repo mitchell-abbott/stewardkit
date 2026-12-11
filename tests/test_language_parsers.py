@@ -47,6 +47,10 @@ def test_go_discovery_handles_test_benchmark_fuzz_example_comments_raw_strings_a
         "func FuzzParse(f *testing.F) {}\n"
         "func Example() {}\n"
         "func ExampleClient_Do() {}\n"
+        "func ExampleWithComment() /* ok */ {}\n"
+        "func ExampleWithParam(x int) {}\n"
+        "func ExampleWithReturn() int { return 1 }\n"
+        "func ExampleWithTupleReturn() (int, error) { return 0, nil }\n"
         "func (s *Suite) TestMethodReceiverSkipped(t *testing.T) {}\n"
         "func helperFunc() {}\n",
         encoding="utf-8",
@@ -61,6 +65,7 @@ def test_go_discovery_handles_test_benchmark_fuzz_example_comments_raw_strings_a
         "FuzzParse",
         "Example",
         "ExampleClient_Do",
+        "ExampleWithComment",
     ]
 
 
@@ -254,6 +259,14 @@ def test_csharp_discovery_handles_xunit_nunit_mstest_verbatim_raw_strings_and_co
         '        var interp = $"brace {x ?? "}"} and {{escaped}}";\n'
         '        var vinterp = $@"brace {x ?? "}"} ""quoted""";\n'
         '        var rinterp = $$"""brace {{x ?? "}"}} end""";\n'
+        "        foreach (var record in items)\n"
+        "        {\n"
+        "            _ = record;\n"
+        "        }\n"
+        "        for (var record = 0; record < 2; record++)\n"
+        "        {\n"
+        "            _ = record;\n"
+        "        }\n"
         "    }\n\n"
         '    [Trait("Category", "Unit")]\n'
         "    [Fact]\n"
@@ -276,6 +289,12 @@ def test_csharp_discovery_handles_xunit_nunit_mstest_verbatim_raw_strings_and_co
         "    public void AddsPairs(int a, int b) {}\n\n"
         "    [TestCaseSource(nameof(Cases))]\n"
         "    public (int Sum, bool Ok) ReturnsTuple(int x) => (x, true);\n\n"
+        "    [Fact]\n"
+        "    public (int?, string[])? ReturnsNullableTuple() => null;\n\n"
+        "    [Fact]\n"
+        "    public (int, string)[] ReturnsTupleArray() => [];\n\n"
+        "    [Fact]\n"
+        "    public Task<(int?, string)?> ReturnsAsyncNullableTuple() => Task.FromResult<(int?, string)?>(null);\n\n"
         "    [DataTestMethod]\n"
         "    public System.Threading.Tasks.Task RunsMsTest() => Task.CompletedTask;\n\n"
         "    public void HelperMethod() {}\n\n"
@@ -307,6 +326,9 @@ def test_csharp_discovery_handles_xunit_nunit_mstest_verbatim_raw_strings_and_co
         "BillingTests.ComputesAsync",
         "BillingTests.AddsPairs",
         "BillingTests.ReturnsTuple",
+        "BillingTests.ReturnsNullableTuple",
+        "BillingTests.ReturnsTupleArray",
+        "BillingTests.ReturnsAsyncNullableTuple",
         "BillingTests.RunsMsTest",
         "BillingTests.AfterPreprocessorDiagnostics",
         "BillingTests.NestedStructTests.VerifiesStruct",
@@ -335,12 +357,22 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
         "    class dynamic func testHelperDynamic() {}\n"
         '    func testDeposit() { let msg = "val \\(x ?? "{")" }\n'
         "    func testWithdrawAsync() async throws {}\n"
+        "    func testReturnsVoid() async throws -> Void {}\n"
+        "    func testReturnsEmptyTuple() throws -> () {}\n"
+        "    func testReturnsSwiftVoid() -> Swift.Void {}\n"
+        "    func testHelperReturnsInt() -> Int { 42 }\n"
+        "    func testHelperReturnsOptionalVoid() -> Void? { nil }\n"
+        "    func testHelperReturnsClosure() -> () -> Int { { 1 } }\n"
         "    private func testPrivateHelperIgnored() {}\n"
         "    fileprivate func testFilePrivateHelperIgnored() {}\n"
         "    func testWithParamsIgnored(amount: Int) {}\n"
         "    func helperNotATest() {}\n"
         "    @Test\n"
         "    func testBothAnnotationsEmittedOnce() {}\n"
+        "}\n\n"
+        "extension AccountTests {\n"
+        "    func testFromExtension() {}\n"
+        "    func testExtHelperReturnsInt() -> Int { 1 }\n"
         "}\n\n"
         "struct LedgerSuite {\n"
         '    @Testing.Test("checks balance", arguments: [1, 2])\n'
@@ -349,6 +381,16 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
         "    @Test\n"
         "    func checksClosure<F: () -> Void>() {}\n\n"
         "    func testNotXCTestCaseIgnored() {}\n"
+        "}\n\n"
+        "extension LedgerSuite {\n"
+        "    @Test\n"
+        "    func checksInExtension() {}\n"
+        "    func testNonXCTestExtIgnored() {}\n"
+        "}\n\n"
+        "@Suite\n"
+        "enum EnumSuite {\n"
+        "    @Test\n"
+        "    func checksInsideEnum() {}\n"
         "}\n\n"
         "actor SyncActorTests {\n"
         "    @available(macOS 14, *)\n"
@@ -363,9 +405,15 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
         "topLevelSwiftTesting",
         "AccountTests.testDeposit",
         "AccountTests.testWithdrawAsync",
+        "AccountTests.testReturnsVoid",
+        "AccountTests.testReturnsEmptyTuple",
+        "AccountTests.testReturnsSwiftVoid",
         "AccountTests.testBothAnnotationsEmittedOnce",
+        "AccountTests.testFromExtension",
         "LedgerSuite.checksBalance",
         "LedgerSuite.checksClosure",
+        "LedgerSuite.checksInExtension",
+        "EnumSuite.checksInsideEnum",
         "SyncActorTests.syncsState",
     ]
 
@@ -427,21 +475,27 @@ def test_php_discovery_handles_phpunit_attributes_docblocks_and_pest_literal_and
         "function buildCase() { $obj->test('method call ignored', fn() => true); }\n"
         '$nested = "{$arr["test(\'fake\', fn() => true)"]}";\n'
         "test('charges checkout total', function () {});\n"
+        r"test('keeps \n and \'quote\' and \\slash', function () {});" + "\n"
         'it("sends receipt email", fn () => expect(true)->toBeTrue());\n'
         "it('supports todo chain')->todo();\n"
+        "test('supports test todo chain')->todo();\n"
         "foreach ($cases as $name) {\n"
         "    test($name, function () {});\n"
         "    it(\"handles $name\", function () {});\n"
+        "    it($name)->todo();\n"
+        "    test(\"pending $name\")->todo();\n"
         "}\n",
         encoding="utf-8",
     )
     pest_found = discover_php_tests(pest_file)
     assert pest_found.literal_tests == [
         "charges checkout total",
+        r"keeps \n and 'quote' and \slash",
         "sends receipt email",
         "supports todo chain",
+        "supports test todo chain",
     ]
-    assert pest_found.dynamic_count == 2
+    assert pest_found.dynamic_count == 4
 
 
 def test_check_tests_parity_end_to_end_across_all_c_family_languages_and_skip_dirs(

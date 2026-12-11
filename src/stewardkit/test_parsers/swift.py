@@ -25,7 +25,7 @@ _SWIFT_LEXER_CONFIG = LexerConfig(
     swift_interpolated_strings=True,
 )
 
-_SWIFT_TYPE_KEYWORDS = frozenset({"class", "struct", "actor"})
+_SWIFT_TYPE_KEYWORDS = frozenset({"class", "struct", "actor", "enum"})
 _SWIFT_CLASS_MEMBER_KEYWORDS = frozenset({"func", "var", "let", "subscript"})
 _SWIFT_FUNC_MODIFIERS = frozenset(
     {
@@ -128,6 +128,73 @@ def _scan_swift_type_header(
     return None, False
 
 
+def _swift_func_returns_void(tokens: Sequence[Token], after_params: int) -> bool:
+    """Return True iff a Swift func header after `)` omits a return type or returns `Void`/`Swift.Void`/`()`."""
+    total = len(tokens)
+    pos = after_params
+    while pos < total:
+        tk = tokens[pos]
+        if tk.kind == "PUNCT":
+            if tk.value in {"{", ";", "}"}:
+                return True
+            if (
+                tk.value == "-"
+                and pos + 1 < total
+                and tokens[pos + 1].kind == "PUNCT"
+                and tokens[pos + 1].value == ">"
+            ):
+                ret_idx = pos + 2
+                if (
+                    ret_idx + 1 < total
+                    and tokens[ret_idx].kind == "PUNCT"
+                    and tokens[ret_idx].value == "("
+                    and tokens[ret_idx + 1].kind == "PUNCT"
+                    and tokens[ret_idx + 1].value == ")"
+                ):
+                    after_ret = ret_idx + 2
+                elif (
+                    ret_idx < total
+                    and tokens[ret_idx].kind == "IDENT"
+                    and tokens[ret_idx].value == "Void"
+                ):
+                    after_ret = ret_idx + 1
+                elif (
+                    ret_idx + 2 < total
+                    and tokens[ret_idx].kind == "IDENT"
+                    and tokens[ret_idx].value == "Swift"
+                    and tokens[ret_idx + 1].kind == "PUNCT"
+                    and tokens[ret_idx + 1].value == "."
+                    and tokens[ret_idx + 2].kind == "IDENT"
+                    and tokens[ret_idx + 2].value == "Void"
+                ):
+                    after_ret = ret_idx + 3
+                else:
+                    return False
+                if after_ret >= total:
+                    return True
+                nxt = tokens[after_ret]
+                return (nxt.kind == "PUNCT" and nxt.value in {"{", ";"}) or (
+                    nxt.kind == "IDENT" and nxt.value == "where"
+                )
+            if tk.value == "(":
+                # Typed throws: `throws(MyError)`
+                after_group = skip_balanced(tokens, pos, "(", ")")
+                if after_group is None:
+                    return False
+                pos = after_group
+                continue
+            return False
+        if tk.kind == "IDENT":
+            if tk.value in {"async", "throws", "rethrows"}:
+                pos += 1
+                continue
+            if tk.value == "where":
+                return True
+            return False
+        return False
+    return True
+
+
 def discover_swift_tests(path: Path) -> DiscoveredFileTests:
     """Extract Swift Testing `@Test` functions and `XCTestCase` `func test*()` methods."""
     source = path.read_text(encoding="utf-8")
@@ -177,7 +244,7 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
             i = after_annot
             continue
 
-        # Type declarations: `class`, `struct`, `actor` (skipping `class func`, `class override func`, etc.)
+        # Type declarations: `class`, `struct`, `actor`, `enum` (skipping `class func`, `class override func`, etc.)
         if (
             tk.kind == "IDENT"
             and tk.value in _SWIFT_TYPE_KEYWORDS
@@ -200,10 +267,46 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
             if open_brace is not None:
                 if is_xctest:
                     known_xctest_classes.add(tname)
+                    if type_stack:
+                        prefix = [name for _depth, name, _xc in type_stack]
+                        known_xctest_classes.add(".".join((*prefix, tname)))
                 type_open_braces[open_brace] = (tname, is_xctest)
             has_test_attr = False
             pending_modifiers.clear()
             i += 2
+            continue
+
+        # Extension scope: `extension Foo[.Bar] [: Proto] [where ...] { ... }`
+        if (
+            tk.kind == "IDENT"
+            and tk.value == "extension"
+            and (i == 0 or not (tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value in {".", ":"}))
+            and i + 1 < total
+            and tokens[i + 1].kind == "IDENT"
+        ):
+            parts = [tokens[i + 1].value]
+            pos = i + 2
+            while (
+                pos + 1 < total
+                and tokens[pos].kind == "PUNCT"
+                and tokens[pos].value == "."
+                and tokens[pos + 1].kind == "IDENT"
+            ):
+                parts.append(tokens[pos + 1].value)
+                pos += 2
+            tname = ".".join(parts)
+            open_brace, _ = _scan_swift_type_header(
+                tokens,
+                pos,
+                is_class=False,
+                known_xctest_classes=known_xctest_classes,
+            )
+            if open_brace is not None:
+                ext_is_xctest = tname != "XCTestCase" and tname in known_xctest_classes
+                type_open_braces[open_brace] = (tname, ext_is_xctest)
+            has_test_attr = False
+            pending_modifiers.clear()
+            i = pos
             continue
 
         # Function declaration: `func <name>[<...>](...)`
@@ -226,10 +329,15 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                     )
                     is_private = bool(pending_modifiers & {"private", "fileprivate"})
                     is_static = bool(pending_modifiers & {"static", "class"})
+                    returns_void = (
+                        after_params is not None
+                        and _swift_func_returns_void(tokens, after_params)
+                    )
                     is_xctest = (
                         in_xctest_body
                         and func_name.startswith("test")
                         and params_empty
+                        and returns_void
                         and not is_private
                         and not is_static
                     )

@@ -403,7 +403,7 @@ def detect_installed_harnesses(
     env: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> list[str]:
-    """Detect harnesses whose root config directory already exists on disk.
+    """Detect harnesses whose on-disk installation markers already exist.
 
     Never creates any directories and returns harness IDs in canonical `HARNESS_SPECS` order.
     """

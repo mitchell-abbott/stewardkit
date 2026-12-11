@@ -17,6 +17,8 @@ from stewardkit.doctor import NITS_ARCHIVE_WARN_THRESHOLD, has_failures, run_doc
 from stewardkit.installer import init_repo, install_global
 from stewardkit.nits import (
     NitsError,
+    _build_issue_body,
+    _build_issue_title,
     _default_runner,
     archive_nits,
     classify_nit_status,
@@ -103,6 +105,12 @@ def test_nits_table_parsing_escaped_pipes_statuses_and_stable_fingerprints(tmp_p
     assert extract_issue_number("`#7`") == 7
     assert extract_issue_number("[#123](https://github.com/acme/demo/issues/123)") == 123
     assert extract_issue_number("https://github.com/acme/demo/issues/456") == 456
+    assert (
+        extract_issue_number(
+            "Notice: #123 is referenced in release notes\nhttps://github.com/acme/demo/issues/456\n"
+        )
+        == 456
+    )
     assert extract_issue_number("—") is None
     assert extract_issue_number("foo#99") is None
 
@@ -129,6 +137,60 @@ def test_nits_table_parsing_escaped_pipes_statuses_and_stable_fingerprints(tmp_p
     assert r"after `\|`" in parsed3.rows[0].note
     assert [r.status_bucket for r in parsed3.rows] == ["open", "resolved", "closed", "unknown"]
     assert render_nits_file(parsed3) == three_col_md
+
+    # 3b. Escaped pipes (`\|`) in nit notes/locations unescape cleanly in GitHub Issue title/body
+    body_unescaped = _build_issue_body(parsed3, parsed3.rows[0])
+    assert "after `|`" in body_unescaped
+    assert r"after `\|`" not in body_unescaped
+    title_unescaped = _build_issue_title("coverage", parsed3.rows[0])
+    assert "after `|`" in title_unescaped
+    assert r"after `\|`" not in title_unescaped
+
+    # 3c. Triple-backtick and ~~~ fenced example tables before the real table are skipped
+    fenced_md = (
+        "# Coverage Nits\n\n"
+        "Example backtick table:\n\n"
+        "```markdown\n"
+        "| Status | Location | Note |\n"
+        "| --- | --- | --- |\n"
+        "| `Open` | `src/fake1.py` | Ignore backtick example. |\n"
+        "```\n\n"
+        "Example tilde table:\n\n"
+        "~~~\n"
+        "| Status | Location | Note |\n"
+        "| --- | --- | --- |\n"
+        "| `Open` | `src/fake2.py` | Ignore tilde example. |\n"
+        "~~~\n\n"
+        "| Status | Location | Note |\n"
+        "| --- | --- | --- |\n"
+        "| `Open` | `src/real.py` | Real nit after fences. |\n"
+    )
+    parsed_fenced = parse_nits_text(
+        fenced_md,
+        path=tmp_path / "fenced.md",
+        rel_posix="docs/nits/fenced.md",
+        category="coverage",
+    )
+    assert parsed_fenced.has_table
+    assert [r.location for r in parsed_fenced.rows] == ["`src/real.py`"]
+    assert render_nits_file(parsed_fenced) == fenced_md
+
+    only_fenced_md = (
+        "# Docs Only\n\n"
+        "```\n"
+        "| Status | Location | Note |\n"
+        "| --- | --- | --- |\n"
+        "| `Open` | `src/fake.py` | Only in fence. |\n"
+        "```\n"
+    )
+    parsed_only_fenced = parse_nits_text(
+        only_fenced_md,
+        path=tmp_path / "only_fenced.md",
+        rel_posix="docs/nits/only_fenced.md",
+        category="coverage",
+    )
+    assert not parsed_only_fenced.has_table
+    assert parsed_only_fenced.rows == []
 
     # 4. 4-column table in non-standard column order
     four_col_md = (
@@ -339,6 +401,16 @@ def test_nits_archive_moves_resolved_and_closed_rows_idempotently_with_dry_run_a
         archive_nits(repo)
     (nits_dir / "evil.md").unlink()
 
+    sym_arch_repo = tmp_path / "sym_archive_repo"
+    init_repo(sym_arch_repo, scaffold_docs=True)
+    outside_arch_dir = tmp_path / "outside_archive_dir"
+    outside_arch_dir.mkdir()
+    (sym_arch_repo / "docs" / "nits" / "archive").symlink_to(
+        outside_arch_dir, target_is_directory=True
+    )
+    with pytest.raises(ConfigError, match="symlink"):
+        archive_nits(sym_arch_repo)
+
     with pytest.raises(ConfigError):
         archive_nits(repo, nits_dir="../outside")
 
@@ -470,7 +542,10 @@ def test_nits_sync_github_creates_links_closes_backfills_and_supports_no_write_m
                     "body": body,
                 }
                 return subprocess.CompletedProcess(
-                    args, 0, f"https://github.com/acme/demo/issues/{num}\n", ""
+                    args,
+                    0,
+                    f"Notice: related to #999\nhttps://github.com/acme/demo/issues/{num}\n",
+                    "",
                 )
             if args[:3] == ["gh", "issue", "close"]:
                 num = int(args[3])
@@ -595,6 +670,46 @@ def test_nits_sync_github_creates_links_closes_backfills_and_supports_no_write_m
 
     with pytest.raises(NitsError, match="unexpected non-list JSON returned by `gh label list`"):
         sync_nits_github(repo, github_repo="acme/demo", runner=_bad_labels_runner)
+
+    # 10. Dry-run deduplicates identical unlinked rows in the same run (open & backfilled closed),
+    #     and created issue bodies unescape Markdown table-escaped `\|` pipes
+    dup_repo = tmp_path / "dup_dry_run_repo"
+    init_repo(dup_repo, scaffold_docs=True)
+    dup_nits = dup_repo / "docs" / "nits"
+    (dup_nits / "coverage.md").write_text(
+        "# Coverage Nits\n\n"
+        "| Status | Location | Note |\n"
+        "| --- | --- | --- |\n"
+        "| `Open` | `src/pipe.py` | Handle `a \\| b` token. |\n"
+        "| `Open` | `src/pipe.py` | Handle `a \\| b` token. |\n"
+        "| `Resolved` | `src/dup_closed.py` | Closed duplicate (resolved in PR #2). |\n"
+        "| `Resolved` | `src/dup_closed.py` | Closed duplicate (resolved in PR #2). |\n",
+        encoding="utf-8",
+    )
+    dup_gh = FakeGH()
+    dup_gh.issues.clear()
+    dup_dry = sync_nits_github(
+        dup_repo,
+        github_repo="acme/demo",
+        backfill_closed=True,
+        dry_run=True,
+        runner=dup_gh,
+    )
+    assert len(dup_dry.created) == 2  # 1 open + 1 backfilled closed (never 4!)
+    assert len(dup_dry.linked) == 2
+    assert len(dup_dry.closed) == 1
+    assert dup_dry.unchanged == 2
+
+    dup_real = sync_nits_github(
+        dup_repo,
+        github_repo="acme/demo",
+        backfill_closed=True,
+        runner=dup_gh,
+    )
+    assert len(dup_real.created) == 2
+    created_open_issue = dup_gh.issues[100]
+    assert "Handle `a | b` token." in created_open_issue["body"]
+    assert r"\|" not in created_open_issue["body"]
 
 
 def test_doctor_nits_hygiene_warns_when_resolved_nits_exceed_threshold_and_blocks_symlinks(

@@ -216,6 +216,9 @@ def test_scaffold_ci_with_check_bar_and_sync_nits_options(tmp_path: Path) -> Non
     assert "INPUT_BACKFILL_CLOSED: ${{ inputs.backfill_closed }}" in nits_text
     assert "INPUT_DRY_RUN: ${{ inputs.dry_run }}" in nits_text
     assert 'uvx stewardkit "${args[@]}"' in nits_text
+    assert "enable-cache: false" in nits_text
+    assert "enable-cache: true" not in nits_text
+    assert "enable-cache: true" in ci_text
 
     # Disabled docs.nits_dir ("") must fail closed before writing anything.
     no_nits_repo = tmp_path / "no_nits_repo"
@@ -245,6 +248,13 @@ def test_scaffold_ci_idempotency_dry_run_and_force_overwrite(tmp_path: Path) -> 
     second = scaffold_ci(repo, with_sync_nits=True)
     assert [a.status for a in second.actions] == ["unchanged", "unchanged"]
     assert all(a.detail == "up to date" for a in second.actions)
+
+    # Windows CRLF checkout of unmodified workflow is also recognized as unchanged (never skipped).
+    crlf_ci_bytes = original_ci.replace("\n", "\r\n").encode("utf-8")
+    ci_path.write_bytes(crlf_ci_bytes)
+    crlf_check = scaffold_ci(repo, with_sync_nits=True)
+    assert [a.status for a in crlf_check.actions] == ["unchanged", "unchanged"]
+    assert ci_path.read_bytes() == crlf_ci_bytes
 
     # Custom user edit without --force -> skipped without overwriting.
     custom_content = "# user customized workflow\n"

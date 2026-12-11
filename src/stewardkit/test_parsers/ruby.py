@@ -119,6 +119,10 @@ def _scan_ruby_interp_expr(source: str, start: int) -> tuple[int, int]:
             j, _kind, _val, added = _scan_ruby_double_quote(source, j)
             newlines += added
             continue
+        if c == "`":
+            j, _raw, added = _scan_ruby_backtick(source, j)
+            newlines += added
+            continue
         if c == "%":
             pct = _try_ruby_percent_literal(source, j)
             if pct is not None:
@@ -136,6 +140,32 @@ def _scan_ruby_interp_expr(source: str, start: int) -> tuple[int, int]:
         j += 1
 
     return j, newlines
+
+
+def _scan_ruby_backtick(source: str, start: int) -> tuple[int, str, int]:
+    """Scan a Ruby backtick command literal `` `...` `` with escapes and `#{...}` interpolation."""
+    n = len(source)
+    j = start + 1
+    newlines = 0
+
+    while j < n:
+        c = source[j]
+        if c == "\\":
+            if j + 1 < n and source[j + 1] == "\n":
+                newlines += 1
+            j += 2
+            continue
+        if c == "`":
+            return j + 1, source[start + 1 : j], newlines
+        if c == "#" and j + 1 < n and source[j + 1] == "{":
+            j, added = _scan_ruby_interp_expr(source, j + 2)
+            newlines += added
+            continue
+        if c == "\n":
+            newlines += 1
+        j += 1
+
+    return n, source[start + 1 : n], newlines
 
 
 def _scan_ruby_double_quote(source: str, start: int) -> tuple[int, str, str, int]:
@@ -347,12 +377,23 @@ def _consume_pending_heredocs(
     return cur, lines_added
 
 
-def _ruby_can_start_regex(tokens: Sequence[Token]) -> bool:
+def _ruby_can_start_regex(tokens: Sequence[Token], source: str, idx: int) -> bool:
     if not tokens:
         return True
     prev = tokens[-1]
     if prev.kind == "IDENT":
-        return prev.value in _RUBY_REGEX_PRECEDING_KEYWORDS
+        if prev.value in _RUBY_REGEX_PRECEDING_KEYWORDS:
+            return True
+        # Unparenthesized method call with regex arg: `match /don't/`
+        # (whitespace before `/`, non-whitespace and non-`=` immediately after `/`)
+        if (
+            idx > 0
+            and source[idx - 1] in {" ", "\t", "\n", "\r"}
+            and idx + 1 < len(source)
+            and source[idx + 1] not in {" ", "\t", "\n", "\r", "="}
+        ):
+            return True
+        return False
     if prev.kind == "KW_KEY":
         return True
     if prev.kind == "PUNCT":
@@ -461,6 +502,20 @@ def _tokenize_ruby(source: str) -> list[Token]:
             i = end_pos
             continue
 
+        # Backtick command literal `` `...` `` (preserving `def \`(...)` and `obj.\`(...)`)
+        if ch == "`" and not (
+            tokens
+            and (
+                (tokens[-1].kind == "IDENT" and tokens[-1].value == "def")
+                or (tokens[-1].kind == "PUNCT" and tokens[-1].value == ".")
+            )
+        ):
+            end_pos, raw, added = _scan_ruby_backtick(source, i)
+            tokens.append(Token("TEMPLATE_DYNAMIC", raw, line))
+            line += added
+            i = end_pos
+            continue
+
         # Percent literals `%q`, `%Q`, `%w`, `%W`, `%r`, `%x`, `%i`, `%I`, `%s`, `%(...)`
         if ch == "%":
             pct = _try_ruby_percent_literal(source, i, tokens, line)
@@ -472,7 +527,7 @@ def _tokenize_ruby(source: str) -> list[Token]:
                 continue
 
         # Single-line regex literal `/.../`
-        if ch == "/" and _ruby_can_start_regex(tokens):
+        if ch == "/" and _ruby_can_start_regex(tokens, source, i):
             j = i + 1
             in_class = False
             closed = False
@@ -616,7 +671,7 @@ def _is_ruby_cond_opener(tokens: Sequence[Token], idx: int) -> bool:
     prev = tokens[idx - 1]
     if prev.line < tokens[idx].line:
         return True
-    if prev.kind == "PUNCT" and prev.value in {";", "(", "[", "{", ",", "=", "?", ":"}:
+    if prev.kind == "PUNCT" and prev.value in {";", "(", "[", "{", ",", "=", "?", ":", "|"}:
         return True
     if prev.kind == "KW_KEY":
         return True

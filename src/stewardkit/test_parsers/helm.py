@@ -240,17 +240,18 @@ def _consume_single_quoted_scalar(
         j = 0
 
 
-def _consume_flow_collection(
+def _collect_flow_collection(
     lines: Sequence[str],
     line_idx: int,
     text: str,
-) -> int:
-    """Advance past a single- or multi-line YAML flow collection (`{...}` or `[...]`)."""
+) -> tuple[str, int]:
+    """Collect a single- or multi-line YAML flow collection (`{...}` or `[...]`); return `(raw_text, next_idx)`."""
     total = len(lines)
     cur_idx = line_idx
     cur = text
     depth = 0
     in_quote: str | None = None
+    chunks: list[str] = []
 
     while cur_idx < total:
         n = len(cur)
@@ -284,13 +285,322 @@ def _consume_flow_collection(
             elif c in {"}", "]"}:
                 depth -= 1
                 if depth <= 0:
-                    return cur_idx + 1
+                    chunks.append(cur[: j + 1])
+                    return "\n".join(chunks), cur_idx + 1
             j += 1
+        chunks.append(cur[:j])
         cur_idx += 1
         if cur_idx >= total or _is_doc_marker(lines[cur_idx]):
-            return cur_idx
+            return "\n".join(chunks), cur_idx
         cur = lines[cur_idx]
-    return cur_idx
+    return "\n".join(chunks), cur_idx
+
+
+def _consume_flow_collection(
+    lines: Sequence[str],
+    line_idx: int,
+    text: str,
+) -> int:
+    """Advance past a single- or multi-line YAML flow collection (`{...}` or `[...]`)."""
+    _raw, next_idx = _collect_flow_collection(lines, line_idx, text)
+    return next_idx
+
+
+def _skip_flow_ws_and_comments(text: str, pos: int) -> int:
+    """Advance past whitespace and YAML `#` comments inside flow text."""
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in {" ", "\t", "\n", "\r"}:
+            pos += 1
+            continue
+        if ch == "#" and (pos == 0 or text[pos - 1] in {" ", "\t", "\n", "\r"}):
+            nl = text.find("\n", pos + 1)
+            if nl == -1:
+                return n
+            pos = nl + 1
+            continue
+        break
+    return pos
+
+
+def _skip_flow_prefixes(text: str, pos: int) -> int:
+    """Skip whitespace, comments, and optional YAML `!tag`/`&anchor` prefixes in flow text."""
+    n = len(text)
+    while True:
+        pos = _skip_flow_ws_and_comments(text, pos)
+        if pos >= n or text[pos] not in {"!", "&"}:
+            return pos
+        j = pos + 1
+        while j < n and text[j] not in {" ", "\t", "\n", "\r", ",", "[", "]", "{", "}"}:
+            j += 1
+        if text[pos] == "&" and j == pos + 1:
+            return pos
+        pos = j
+
+
+def _scan_flow_double_quoted(text: str, start: int) -> tuple[str, int]:
+    """Scan a YAML double-quoted scalar inside flow text starting at `text[start] == '\"'`."""
+    n = len(text)
+    j = start + 1
+    out: list[str] = []
+    while j < n:
+        c = text[j]
+        if c == '"':
+            return "".join(out), j + 1
+        if c == "\\":
+            if j + 1 >= n:
+                return "".join(out), n
+            nxt = text[j + 1]
+            if nxt == "\n":
+                j += 2
+                while j < n and text[j] in {" ", "\t"}:
+                    j += 1
+                continue
+            if nxt in _YAML_SIMPLE_ESCAPES:
+                out.append(_YAML_SIMPLE_ESCAPES[nxt])
+                j += 2
+                continue
+            if nxt == "x":
+                dec = _decode_yaml_hex(text, j + 2, 2)
+                if dec is not None:
+                    ch, j = dec
+                    out.append(ch)
+                    continue
+            if nxt == "u":
+                dec = _decode_yaml_hex(text, j + 2, 4)
+                if dec is not None:
+                    ch, j = dec
+                    out.append(ch)
+                    continue
+            if nxt == "U":
+                dec = _decode_yaml_hex(text, j + 2, 8)
+                if dec is not None:
+                    ch, j = dec
+                    out.append(ch)
+                    continue
+            out.append(nxt)
+            j += 2
+            continue
+        if c == "\n":
+            j += 1
+            while j < n and text[j] in {" ", "\t"}:
+                j += 1
+            if out and not out[-1].isspace():
+                out.append(" ")
+            continue
+        out.append(c)
+        j += 1
+    return "".join(out), n
+
+
+def _scan_flow_single_quoted(text: str, start: int) -> tuple[str, int]:
+    """Scan a YAML single-quoted scalar inside flow text starting at `text[start] == \"'\"`."""
+    n = len(text)
+    j = start + 1
+    out: list[str] = []
+    while j < n:
+        c = text[j]
+        if c == "'":
+            if j + 1 < n and text[j + 1] == "'":
+                out.append("'")
+                j += 2
+                continue
+            return "".join(out), j + 1
+        if c == "\n":
+            j += 1
+            while j < n and text[j] in {" ", "\t"}:
+                j += 1
+            if out and not out[-1].isspace():
+                out.append(" ")
+            continue
+        out.append(c)
+        j += 1
+    return "".join(out), n
+
+
+def _skip_nested_flow_collection(text: str, start: int) -> int:
+    """Skip a nested `{...}` or `[...]` inside flow text, respecting quotes and comments."""
+    n = len(text)
+    j = start
+    depth = 0
+    in_quote: str | None = None
+    while j < n:
+        c = text[j]
+        if in_quote == '"':
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c == '"':
+                in_quote = None
+            j += 1
+            continue
+        if in_quote == "'":
+            if c == "'":
+                if j + 1 < n and text[j + 1] == "'":
+                    j += 2
+                    continue
+                in_quote = None
+            j += 1
+            continue
+        if c == "#" and (j == 0 or text[j - 1] in {" ", "\t", "\n", "\r"}):
+            nl = text.find("\n", j + 1)
+            if nl == -1:
+                return n
+            j = nl + 1
+            continue
+        if c in {'"', "'"} and (j == 0 or text[j - 1] in {" ", "\t", "\n", "\r", "{", "[", ",", ":"}):
+            in_quote = c
+            j += 1
+            continue
+        if c in {"{", "["}:
+            depth += 1
+        elif c in {"}", "]"}:
+            depth -= 1
+            if depth <= 0:
+                return j + 1
+        j += 1
+    return n
+
+
+def _scan_flow_plain(
+    text: str,
+    start: int,
+    stop_chars: frozenset[str],
+    *,
+    stop_on_colon: bool = False,
+) -> tuple[str, int]:
+    """Scan an unquoted YAML plain scalar in flow context until a structural separator."""
+    n = len(text)
+    j = start
+    while j < n:
+        c = text[j]
+        if c in stop_chars:
+            break
+        if (
+            stop_on_colon
+            and c == ":"
+            and (j + 1 == n or text[j + 1] in {" ", "\t", "\n", "\r", ",", "}", "]"})
+        ):
+            break
+        if c == "#" and j > start and text[j - 1] in {" ", "\t", "\n", "\r"}:
+            break
+        j += 1
+    raw = text[start:j].strip(" \t\r\n")
+    if "\n" in raw:
+        raw = " ".join(part.strip(" \t\r") for part in raw.splitlines() if part.strip(" \t\r"))
+    return raw, j
+
+
+def _extract_it_from_flow_mapping(text: str, start: int) -> tuple[str | None, int]:
+    """Extract the top-level `it` scalar from a YAML flow mapping `{...}` starting at `start`."""
+    n = len(text)
+    if start >= n or text[start] != "{":
+        return None, start
+    pos = start + 1
+    found_it: str | None = None
+
+    while pos < n:
+        pos = _skip_flow_ws_and_comments(text, pos)
+        if pos >= n:
+            break
+        if text[pos] == "}":
+            return found_it, pos + 1
+        if text[pos] == ",":
+            pos += 1
+            continue
+
+        prev_pos = pos
+        pos = _skip_flow_prefixes(text, pos)
+        if pos >= n or text[pos] in {",", "}"}:
+            continue
+
+        # Parse mapping key
+        key: str | None = None
+        if text[pos] == '"':
+            key, pos = _scan_flow_double_quoted(text, pos)
+        elif text[pos] == "'":
+            key, pos = _scan_flow_single_quoted(text, pos)
+        elif text[pos] in {"{", "["}:
+            pos = _skip_nested_flow_collection(text, pos)
+        else:
+            key, pos = _scan_flow_plain(text, pos, frozenset({",", "}", "]"}), stop_on_colon=True)
+
+        pos = _skip_flow_ws_and_comments(text, pos)
+        if pos < n and text[pos] == ":":
+            pos += 1
+            pos = _skip_flow_prefixes(text, pos)
+            if pos >= n or text[pos] in {",", "}"}:
+                continue
+            if key == "it":
+                if text[pos] == '"':
+                    val, pos = _scan_flow_double_quoted(text, pos)
+                elif text[pos] == "'":
+                    val, pos = _scan_flow_single_quoted(text, pos)
+                elif text[pos] in {"{", "["}:
+                    pos = _skip_nested_flow_collection(text, pos)
+                    val = ""
+                else:
+                    val, pos = _scan_flow_plain(text, pos, frozenset({",", "}", "]"}))
+                if val:
+                    found_it = val
+            else:
+                if text[pos] == '"':
+                    _v, pos = _scan_flow_double_quoted(text, pos)
+                elif text[pos] == "'":
+                    _v, pos = _scan_flow_single_quoted(text, pos)
+                elif text[pos] in {"{", "["}:
+                    pos = _skip_nested_flow_collection(text, pos)
+                else:
+                    _v, pos = _scan_flow_plain(text, pos, frozenset({",", "}", "]"}))
+            continue
+
+        if pos == prev_pos:
+            pos += 1
+
+    return found_it, n
+
+
+def _extract_flow_tests_sequence(text: str) -> list[str]:
+    """Extract top-level `it` titles from a flow-style `tests: [{it: "..."}]` sequence."""
+    n = len(text)
+    if not text or text[0] != "[":
+        return []
+    pos = 1
+    titles: list[str] = []
+
+    while pos < n:
+        pos = _skip_flow_ws_and_comments(text, pos)
+        if pos >= n or text[pos] == "]":
+            break
+        if text[pos] == ",":
+            pos += 1
+            continue
+
+        prev_pos = pos
+        pos = _skip_flow_prefixes(text, pos)
+        if pos >= n or text[pos] in {",", "]"}:
+            continue
+
+        if text[pos] == "{":
+            it_val, pos = _extract_it_from_flow_mapping(text, pos)
+            if it_val:
+                titles.append(it_val)
+            continue
+        if text[pos] == "[":
+            pos = _skip_nested_flow_collection(text, pos)
+            continue
+        if text[pos] == '"':
+            _v, pos = _scan_flow_double_quoted(text, pos)
+            continue
+        if text[pos] == "'":
+            _v, pos = _scan_flow_single_quoted(text, pos)
+            continue
+        _v, pos = _scan_flow_plain(text, pos, frozenset({",", "]"}))
+        if pos == prev_pos:
+            pos += 1
+
+    return titles
 
 
 def _skip_value_multiline_or_block(
@@ -513,14 +823,20 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
                             doc_suites[doc_idx] = suite_val
                         continue
                     if key == "tests":
-                        cleaned = _strip_yaml_comment(_strip_yaml_prefixes(raw_val))
+                        prefixed = _strip_yaml_prefixes(raw_val)
+                        cleaned = _strip_yaml_comment(prefixed)
                         if cleaned == "":
                             in_tests = True
                             tests_seq_indent = None
                             item_key_indent = None
                             idx += 1
                             continue
-                        # `tests: []` or inline flow/block value
+                        if prefixed.startswith("["):
+                            flow_text, idx = _collect_flow_collection(lines, idx, prefixed)
+                            for title in _extract_flow_tests_sequence(flow_text):
+                                raw_entries.append((doc_idx, title))
+                            continue
+                        # Inline scalar/block value
                         idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=0)
                         continue
                     idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=0)
@@ -531,6 +847,16 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
 
         # Inside a `tests:` block sequence
         if in_tests:
+            # Next-line flow sequence: `tests:\n  [{it: "..."}]`
+            if tests_seq_indent is None and not _is_seq_item(content):
+                prefixed_seq = _strip_yaml_prefixes(content)
+                if prefixed_seq.startswith("["):
+                    flow_text, idx = _collect_flow_collection(lines, idx, prefixed_seq)
+                    for title in _extract_flow_tests_sequence(flow_text):
+                        raw_entries.append((doc_idx, title))
+                    in_tests = False
+                    continue
+
             # New sequence item at `tests_seq_indent` (or establishing `tests_seq_indent` on first item)
             if _is_seq_item(content) and (tests_seq_indent is None or indent == tests_seq_indent):
                 tests_seq_indent = indent
@@ -555,6 +881,14 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
                     idx = _skip_value_multiline_or_block(lines, idx, raw_val, parent_indent=key_col)
                     continue
 
+                prefixed_item = _strip_yaml_prefixes(trimmed_after)
+                if prefixed_item.startswith("{"):
+                    flow_text, idx = _collect_flow_collection(lines, idx, prefixed_item)
+                    it_val, _end = _extract_it_from_flow_mapping(flow_text, 0)
+                    if it_val:
+                        raw_entries.append((doc_idx, it_val))
+                    continue
+
                 idx = _skip_value_multiline_or_block(lines, idx, trimmed_after, parent_indent=indent)
                 continue
 
@@ -569,6 +903,13 @@ def discover_helm_tests(path: Path) -> DiscoveredFileTests:
             # Mapping key directly belonging to the current test item
             if tests_seq_indent is not None and indent > tests_seq_indent:
                 if item_key_indent is None and not _is_seq_item(content):
+                    prefixed_item = _strip_yaml_prefixes(content)
+                    if prefixed_item.startswith("{"):
+                        flow_text, idx = _collect_flow_collection(lines, idx, prefixed_item)
+                        it_val, _end = _extract_it_from_flow_mapping(flow_text, 0)
+                        if it_val:
+                            raw_entries.append((doc_idx, it_val))
+                        continue
                     item_key_indent = indent
 
                 if item_key_indent is not None and indent == item_key_indent:
