@@ -434,6 +434,7 @@ jobs:
         with:
           name: release-bump-files
           path: ${{ runner.temp }}/bump-files/
+          include-hidden-files: true
           if-no-files-found: error
 
       - name: Write dry-run summary
