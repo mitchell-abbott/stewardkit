@@ -38,6 +38,7 @@ from stewardkit.harnesses import (
 )
 from stewardkit.installer import MANAGED_SKILL_NAMES, _is_kit_root, find_kit_root, sync_repo
 from stewardkit.nits import count_nits
+from stewardkit.skills import _parse_frontmatter
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_SUMMARY,
     check_tests_parity,
@@ -54,48 +55,6 @@ class CheckResult:
     name: str
     status: str  # "PASS", "WARN", "FAIL"
     detail: str
-
-
-def _parse_frontmatter(text: str) -> dict[str, str] | None:
-    """Parse simple YAML frontmatter (`---\\n...\\n---`) using pure stdlib."""
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return None
-    end_idx: int | None = None
-    for idx in range(1, len(lines)):
-        if lines[idx].strip() == "---":
-            end_idx = idx
-            break
-    if end_idx is None:
-        return None
-
-    data: dict[str, str] = {}
-    current_key: str | None = None
-    for raw in lines[1:end_idx]:
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        if (raw.startswith(" ") or raw.startswith("\t")) and current_key is not None:
-            continuation = raw.strip()
-            data[current_key] = (
-                f"{data[current_key]} {continuation}".strip() if data[current_key] else continuation
-            )
-            continue
-        if ":" not in raw:
-            return None
-        key, raw_val = raw.split(":", 1)
-        key = key.strip()
-        if not key:
-            return None
-        val = raw_val.strip()
-        if val in {">", "|", ">-", "|-"}:
-            data[key] = ""
-            current_key = key
-            continue
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
-            val = val[1:-1]
-        data[key] = val
-        current_key = key
-    return data
 
 
 def _check_python_version(version_info: tuple[int, ...] | None = None) -> CheckResult:

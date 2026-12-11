@@ -1,6 +1,6 @@
 # Configuration & CLI Reference
 
-Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all ten CLI subcommands.
+Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all eleven CLI subcommands.
 
 For a quick introduction and install guide, see [README.md](../README.md). For implementation internals, see [docs/how-it-works.md](how-it-works.md).
 
@@ -384,12 +384,12 @@ stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs
 
 ## 6. Complete CLI Reference
 
-The `stewardkit` console entry point (`stewardkit --version`) exposes ten subcommands. All ten subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
+The `stewardkit` console entry point (`stewardkit --version`) exposes eleven subcommands. All eleven subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
 
 ### Upward Repository Discovery
 
-All repo-scoped commands accept an optional `[repo]` path defaulting to `.`:
-- **`config`, `sync`, `uninstall-repo`, `check-tests`, `doctor`, `sweep-prep`** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
+All repo-scoped commands accept an optional repo path defaulting to `.` (`[repo]` positional argument, or `--repo <dir>` on `skills match`):
+- **`config`, `sync`, `uninstall-repo`, `check-tests`, `doctor`, `sweep-prep`, and `skills` (`list [repo]`, `match --repo`)** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
 - **`init` and `nits`** always target the exact requested directory so nested packages can be initialized and maintained independently.
 
 ### 1. `stewardkit install-global`
@@ -633,3 +633,42 @@ Run pre-sweep verification gates and generate a self-contained Frozen Review Han
 #### JSON Output Fields (`--json`)
 
 `ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `zero_change_exit`, `bundle_path`.
+
+### 11. `stewardkit skills {list, match}`
+
+Read-only discovery and deterministic keyword ranking of user-level specialist skills installed across enabled harnesses' flat (`<skills_dir>/<skill>/SKILL.md`) and 2-level nested (`<skills_dir>/<category>/<skill>/SKILL.md`) directories. Excludes hidden directories and managed `steward-*` skills by default, deduplicates canonical symlinked `SKILL.md` paths across harnesses, guards against non-regular and oversized files, surfaces `require_specialist_skills` and `recommended_specialist_catalog`, and never copies skills into repositories.
+
+#### `stewardkit skills list [repo]`
+
+List discovered user-level specialist skills across configured (or explicitly selected) harnesses.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml` for harness, `require_specialist_skills`, and catalog settings). |
+| `--harness <id>` | configured harnesses | Filter to specific harness ID(s) (repeatable or comma-separated; overrides configured harnesses). |
+| `--home <dir>` | current home | Override user home directory (sandboxed; ignores out-of-home ambient env vars). |
+| `--include-managed` | `false` | Include `stewardkit`'s managed workflow skills (`steward-*`). |
+| `--json` | `false` | Emit structured JSON inventory. |
+
+#### `stewardkit skills match <query ...>`
+
+Deterministically rank installed specialist skills matching a task or domain query (always excludes managed `steward-*` skills).
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `query` | *(required)* | Task or domain query (one or more quoted or unquoted words; must be non-empty). |
+| `--repo <dir>` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
+| `--limit <int>` | `5` | Maximum number of ranked matches to return (must be `>= 1`). |
+| `--harness <id>` | configured harnesses | Filter to specific harness ID(s) (repeatable or comma-separated). |
+| `--home <dir>` | current home | Override user home directory. |
+| `--json` | `false` | Emit structured JSON ranked matches. |
+
+#### Exit Codes
+
+- **`0`**: Discovery or matching completed cleanly—including when zero skills are installed, zero matches are found (`"matched": false`, `"count": 0`, `"matches": []` in `--json`), or non-fatal scan warnings are emitted.
+- **`1`**: Validation, configuration, or skills error (`SkillsError`, `ConfigError`, `MarkerError`, unknown/empty harness ID, nonexistent or unresolvable repo path—regular files resolve upward from their parent directory via `find_repo_root`, while direct `discover_skills(repo_root=...)` API calls require an existing directory—empty/whitespace query, or `--limit < 1`).
+
+#### JSON Output Fields (`--json`)
+
+- **`skills list`**: `ok`, `count`, `harnesses_scanned`, `require_specialist_skills`, `recommended_specialist_catalog`, `warnings`, `skills` (`[{name, dir_name, category, description, path, harnesses, managed}]`).
+- **`skills match`**: `ok`, `query`, `matched`, `count`, `limit`, `harnesses_scanned`, `require_specialist_skills`, `recommended_specialist_catalog`, `warnings`, `matches` (`[{rank, score, matched_tokens, name, dir_name, category, description, path, harnesses}]`).

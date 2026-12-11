@@ -84,7 +84,7 @@ Install only the 4 bundled workflow skills globally (`-g` keeps skills in your u
 npx skills add mitchell-abbott/stewardkit --all -g
 ```
 
-> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the `stewardkit` CLI (`uv tool install stewardkit` or `uvx stewardkit`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `sweep-prep`, `nits`, `user-config`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
+> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the `stewardkit` CLI (`uv tool install stewardkit` or `uvx stewardkit`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `sweep-prep`, `skills`, `nits`, `user-config`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
 
 ### Claude Code Native Plugin Marketplace
 
@@ -341,6 +341,7 @@ In Global Mode, agents respect the repository's existing rules first, infer the 
 - **Staging guard allowlists (`git.blocked_staged_globs`):** Supports gitignore-style `!` negation entries evaluated in order (last match wins, matching both repo-relative path and basename). By default, `"!.env.example"` follows `".env.*"` so `.env.example` templates remain committable while `.env`, `.env.local`, `.env.production`, and other secret variants stay blocked.
 - **Categorized nits maintenance (`stewardkit nits`):** Run `stewardkit nits archive` to move resolved/closed nits from `<nits_dir>/<category>.md` into `<nits_dir>/archive/<category>.md` (`stewardkit doctor` emits a non-blocking `nits_hygiene` reminder once resolved/closed nits accumulate), and `stewardkit nits sync-github` (with optional `--include-archive`, `--backfill-closed`, `--no-write`, `--dry-run`) to mirror nits one-way to GitHub Issues via `gh`.
 - **Pre-sweep gates & frozen review bundles (`stewardkit sweep-prep`):** Run `stewardkit sweep-prep --out <scratchpad>` (with optional `--base <ref>`, `--skip-checks`, or `--json`) to verify pre-sweep gates (`disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, `working_tree`, `branch_target`), filter `bar.exempt_review_files` with boundary-safe rename handling, detect exempt-only zero-change exits, and generate a self-contained Markdown handoff bundle (with the `.git/` guardrail banner and dynamic code-fence escaping) for read-only reviewers in Project or Global Mode.
+- **Specialist skill discovery & matching (`stewardkit skills`):** Run `stewardkit skills list` (optional `--harness`, `--include-managed`, `--json`) to inspect user-installed specialist skills across enabled harnesses, or `stewardkit skills match <query>` (optional `--limit`, `--harness`, `--repo`, `--json`) to deterministically rank matching specialists before delegating—never copying skills into repositories.
 - **Clean uninstall:** `stewardkit uninstall-repo --remove-config` strips managed blocks from a repo (preserving user content and deleting kit-only files); `stewardkit install-global --uninstall` removes only `stewardkit` global assets without touching user skills.
 
 ### Pre-Commit & Consumer GitHub Actions CI
@@ -371,7 +372,7 @@ jobs:
       - run: uvx stewardkit doctor --allow-missing-specialists --json
 ```
 
-*(All 10 CLI subcommands support `--json`; `sync`, `uninstall-repo`, `check-tests`, and `nits` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#8-stewardkit-nits-archive-sync-github).)*
+*(All 11 CLI subcommands support `--json`; `sync`, `uninstall-repo`, `check-tests`, and `nits` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#8-stewardkit-nits-archive-sync-github).)*
 
 ## Security Highlights, Documentation, & License
 
