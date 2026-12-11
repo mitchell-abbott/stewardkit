@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import namedtuple
 import json
+import os
 from pathlib import Path
 import subprocess
 import pytest
@@ -14,10 +15,13 @@ from stewardkit.config import (
     user_config_path,
     write_user_config,
 )
+from stewardkit.doctor import CheckResult
 from stewardkit.installer import init_repo
 from stewardkit.sweep_prep import (
+    ChangedFile,
     SweepPrepError,
     prepare_sweep,
+    render_handoff_bundle,
 )
 
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
@@ -409,7 +413,7 @@ def test_out_writing_and_symlink_safety(tmp_path: Path) -> None:
     real_ext_parent = tmp_path / "real_scratch"
     real_ext_parent.mkdir()
     symlink_ext_parent = tmp_path / "tmp_alias"
-    symlink_ext_parent.symlink_to(real_ext_parent)
+    symlink_ext_parent.symlink_to(real_ext_parent, target_is_directory=True)
     aliased_out = symlink_ext_parent / "bundle_via_alias.md"
     rep_alias = prepare_sweep(repo, out_path=aliased_out, home_dir=home, disk_usage_fn=_AMPLE_DISK)
     assert rep_alias.bundle_path == (real_ext_parent / "bundle_via_alias.md").resolve()
@@ -452,7 +456,7 @@ def test_out_writing_and_symlink_safety(tmp_path: Path) -> None:
     outside_dir = tmp_path / "outside_target_dir"
     outside_dir.mkdir()
     symlink_parent = repo / "escape_dir"
-    symlink_parent.symlink_to(outside_dir)
+    symlink_parent.symlink_to(outside_dir, target_is_directory=True)
     with pytest.raises(SweepPrepError, match="symlink"):
         prepare_sweep(
             repo,
@@ -573,3 +577,278 @@ def test_cli_table_json_and_monorepo_subdir(
     assert rc_zero == 0
     out_zero = capsys.readouterr().out
     assert "(zero-change exit)" in out_zero
+
+
+def test_out_symlink_escape_traversal_and_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "src" / "app.py").write_text("def greet() -> str:\n    return 'safe'\n", encoding="utf-8")
+    _commit_all(repo, "change for symlink traversal test")
+
+    outside_dir = tmp_path / "outside_escape"
+    outside_dir.mkdir()
+    escape_dir = repo / "escape_dir"
+    escape_dir.symlink_to(outside_dir, target_is_directory=True)
+
+    # 1. Symlink inside repo followed by .. escaping outside repo
+    outside_target = tmp_path / "outside.md"
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(
+            repo,
+            out_path=escape_dir / ".." / ".." / "outside.md",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert not outside_target.exists()
+
+    # 2. Symlink inside repo followed by .. bouncing back inside repo
+    inside_target = repo / "inside.md"
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(
+            repo,
+            out_path=escape_dir / ".." / "inside.md",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert not inside_target.exists()
+
+    # 3. External alias to repo traversing in-repo symlink
+    repo_alias = tmp_path / "repo_alias"
+    repo_alias.symlink_to(repo, target_is_directory=True)
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(
+            repo,
+            out_path=repo_alias / "escape_dir" / "bundle.md",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert not (outside_dir / "bundle.md").exists()
+
+    # 4. External symlink pointing directly to in-repo escape symlink
+    direct_escape = tmp_path / "direct_escape"
+    direct_escape.symlink_to(escape_dir, target_is_directory=True)
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(
+            repo,
+            out_path=direct_escape / "bundle.md",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert not (outside_dir / "bundle.md").exists()
+
+    # 5. External alias to repo targeting legitimate non-symlink subdir inside repo succeeds
+    legit_via_alias = repo_alias / "artifacts" / "bundle.md"
+    rep_alias = prepare_sweep(
+        repo, out_path=legit_via_alias, home_dir=home, disk_usage_fn=_AMPLE_DISK
+    )
+    assert rep_alias.bundle_path == (repo / "artifacts" / "bundle.md").resolve()
+    assert (repo / "artifacts" / "bundle.md").is_file()
+
+    # 6. Relative ../scratch/bundle.md when cwd == repo_root succeeds (no symlinks traversed)
+    monkeypatch.chdir(repo)
+    rep_rel = prepare_sweep(
+        repo,
+        out_path=Path("..") / "scratch_rel" / "bundle.md",
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+    )
+    expected_rel = (tmp_path / "scratch_rel" / "bundle.md").resolve()
+    assert rep_rel.bundle_path == expected_rel
+    assert expected_rel.is_file()
+
+    # 7. Symlink cycle in external path is rejected
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b, target_is_directory=True)
+    loop_b.symlink_to(loop_a, target_is_directory=True)
+    with pytest.raises(SweepPrepError, match="symlink loop"):
+        prepare_sweep(
+            repo,
+            out_path=loop_a / "bundle.md",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX literal backslash filenames")
+def test_posix_backslash_filenames_not_falsely_exempt(tmp_path: Path) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / r"docs\findings.md").write_text("SNEAKY_FINDINGS_PAYLOAD = 1\n", encoding="utf-8")
+    (repo / r"docs\nits\payload.py").write_text("SNEAKY_NITS_PAYLOAD = 2\n", encoding="utf-8")
+    _commit_all(repo, "add literal backslash filenames")
+
+    report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    assert report.ok is True
+    assert report.zero_change_exit is False
+    assert report.exempt_files == []
+    assert sorted(cf.path for cf in report.reviewable_files) == [
+        r"docs\findings.md",
+        r"docs\nits\payload.py",
+    ]
+    assert "SNEAKY_FINDINGS_PAYLOAD" in report.diff_text
+    assert "SNEAKY_NITS_PAYLOAD" in report.diff_text
+
+
+def test_monorepo_bracketed_subdir_scope_literal(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    mono = tmp_path / "mono_brackets"
+    pkg_tenant = mono / "packages" / "[tenant]"
+    pkg_glob_match = mono / "packages" / "t"
+    init_repo(pkg_tenant, require_tests_doc_parity=False, min_free_disk_gb=0.0)
+    (pkg_tenant / "service.py").write_text("TENANT = 1\n", encoding="utf-8")
+    pkg_glob_match.mkdir(parents=True)
+    (pkg_glob_match / "unrelated.py").write_text("OTHER = 1\n", encoding="utf-8")
+    _init_git(mono)
+    _git(mono, "checkout", "-b", "feat/bracket-scope")
+
+    (pkg_tenant / "service.py").write_text("TENANT = 2\n", encoding="utf-8")
+    (pkg_glob_match / "unrelated.py").write_text("OTHER = 2\n", encoding="utf-8")
+    _commit_all(mono, "modify bracketed package and glob-matching sibling")
+
+    # Add an untracked dirty file inside packages/[tenant]
+    (pkg_tenant / "dirty_note.txt").write_text("untracked\n", encoding="utf-8")
+
+    report = prepare_sweep(pkg_tenant, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    assert report.ok is True
+    assert report.dirty is True
+    assert report.dirty_files == ["dirty_note.txt"]
+    assert [cf.path for cf in report.reviewable_files] == ["service.py"]
+    assert "TENANT = 2" in report.diff_text
+    assert "OTHER = 2" not in report.diff_text
+
+
+def test_git_diff_ignores_color_and_external_diff(tmp_path: Path) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    _git(repo, "config", "color.diff", "always")
+    _git(repo, "config", "diff.external", "printf EXT_DIFF_INVOKED")
+    (repo / "src" / "app.py").write_text(
+        "def greet() -> str:\n    return 'clean diff'\n", encoding="utf-8"
+    )
+    _commit_all(repo, "change under hostile git diff config")
+
+    report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    assert report.ok is True
+    assert "EXT_DIFF_INVOKED" not in report.diff_text
+    assert "\x1b[" not in report.diff_text
+    assert "\x1b[" not in report.diff_stat
+    assert "clean diff" in report.diff_text
+    assert "@@ " in report.diff_text
+
+
+def test_markdown_escaping_prevents_structure_injection(tmp_path: Path) -> None:
+    bundle = render_handoff_bundle(
+        mode="project",
+        branch="feat/`inject`\n## Fake",
+        base_ref="main`ref",
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        merge_base="a" * 40,
+        dirty=False,
+        dirty_files=[],
+        checks=[
+            CheckResult(
+                "check|`name`",
+                "WARN",
+                "bad\\|pipe | col\n| FAKE | ROW |\tC:\\Users\\dev\\repo",
+            )
+        ],
+        skip_checks=False,
+        reviewable_files=[
+            ChangedFile(status="M", path="src/evil\n## Heading ``code``.py"),
+            ChangedFile(status="R100", path=" spaced ", old_path="`lead`"),
+        ],
+        exempt_files=[],
+        diff_stat="1 file changed",
+        diff_text="diff --git a/x b/x\n",
+        zero_change_exit=False,
+    )
+
+    # No injected headings or raw table-breaking newlines
+    assert "\n## Fake" not in bundle
+    assert "\n## Heading" not in bundle
+    assert "\n| FAKE | ROW |" not in bundle
+
+    # CommonMark §6.1 inline code spans with dynamic backtick runs & space padding
+    assert "- **Branch:** ``feat/`inject`\\n## Fake``" in bundle
+    assert "- **Base:** ``main`ref`` at `" + ("a" * 40) + "`" in bundle
+    assert "- `M` ```src/evil\\n## Heading ``code``.py```" in bundle
+    assert "- `R100` `` `lead` `` -> `  spaced  `" in bundle
+
+    # Table cell escaping: \| -> \\\|, | -> \|, normal Windows path preserved
+    table_lines = [line for line in bundle.splitlines() if line.startswith("| WARN |")]
+    assert len(table_lines) == 1
+    assert r"bad\\\|pipe \| col\n\| FAKE \| ROW \|\tC:\Users\dev\repo" in table_lines[0]
+    assert r"`` check\|`name` ``" in table_lines[0]
+
+    # End-to-end POSIX filename with newline and backticks
+    if os.name != "nt":
+        home, repo = _setup_project_repo(tmp_path)
+        weird_name = "evil\n`name`.py"
+        (repo / "src" / weird_name).write_text("X = 1\n", encoding="utf-8")
+        _commit_all(repo, "add newline backtick filename")
+        report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+        assert report.ok is True
+        assert "- `A` ``src/evil\\n`name`.py``" in report.bundle_markdown
+
+
+def test_project_mode_doc_readers_enforced_when_parity_disabled(tmp_path: Path) -> None:
+    home, repo = _setup_project_repo(tmp_path, require_tests_doc_parity=False)
+    (repo / "tests" / "test_bad.py").write_text(
+        'from pathlib import Path\n\n'
+        'def test_reads_doc():\n'
+        '    text = Path("README.md").read_text(encoding="utf-8")\n'
+        '    assert text\n',
+        encoding="utf-8",
+    )
+    _commit_all(repo, "add doc-reading test with parity disabled")
+
+    # 1. Default tests.check_doc_readers = true MUST fail even when parity is false
+    rep_fail = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert rep_fail.ok is False
+    by_name_fail = {c.name: c for c in rep_fail.checks}
+    assert by_name_fail["tests_parity"].status == "FAIL"
+    assert "doc_readers=1" in by_name_fail["tests_parity"].detail
+
+    # 2. Explicitly disabling tests.check_doc_readers = false passes
+    cfg_path = repo / CONFIG_FILENAME
+    cfg_text = cfg_path.read_text(encoding="utf-8").replace(
+        "check_doc_readers = true", "check_doc_readers = false"
+    )
+    assert "check_doc_readers = false" in cfg_text
+    cfg_path.write_text(cfg_text, encoding="utf-8")
+    _commit_all(repo, "disable doc-reader check")
+
+    rep_pass = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert rep_pass.ok is True
+    by_name_pass = {c.name: c for c in rep_pass.checks}
+    assert by_name_pass["tests_parity"].status == "PASS"
+    assert "tests.check_doc_readers = false" in by_name_pass["tests_parity"].detail
+
+
+def test_cli_empty_out_path_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "src" / "app.py").write_text("def greet() -> str:\n    return 'empty out'\n", encoding="utf-8")
+    _commit_all(repo, "change for empty out test")
+
+    rc_empty = main(["sweep-prep", str(repo), "--home", str(home), "--out", ""])
+    assert rc_empty == 1
+    err_out = capsys.readouterr().err
+    assert "non-empty" in err_out
+
+    rc_spaces_json = main(
+        ["sweep-prep", str(repo), "--home", str(home), "--out", "   ", "--json"]
+    )
+    assert rc_spaces_json == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert "non-empty" in payload["error"]
+
+    with pytest.raises(SweepPrepError, match="non-empty"):
+        prepare_sweep(repo, out_path="", home_dir=home, disk_usage_fn=_AMPLE_DISK)

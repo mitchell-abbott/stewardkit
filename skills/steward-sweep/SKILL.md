@@ -27,12 +27,12 @@ Scale ceremony to `[stewardkit].profile`:
 Pre-flight:
 1. Run tests (`tests.roots`/`tests.ignore_globs`) and `stewardkit check-tests` (if `bar.require_tests_doc_parity = true`).
 2. **Checkpoint commit & push** (git specialist if delegating): commit with zero `git.blocked_staged_globs` staged (`!` negations, last match wins; `"!.env.example"` default); push `origin` only if `git remote` lists it (never force-push).
-3. Run `stewardkit sweep-prep [--base <ref>] --out <scratchpad>` on the clean tree to verify pre-sweep gates (`disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, `working_tree`, `branch_target`) and generate the frozen `(a)`/`(b)`/`(c)` handoff bundle excluding `bar.exempt_review_files`.
+3. Run `stewardkit sweep-prep [--base <ref>] --out <scratchpad>` on the clean tree to check pre-sweep gates (`disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, `working_tree`, `branch_target`) and generate the frozen `(a)`/`(c)` bundle (non-exempt diff/stat/files + `.git/` banner); supply `(b)` greps/inventories alongside it.
 
 ### 2. Frozen Diff-Scoped Read-Only Review
 
 1. **Freeze tree:** zero edits (including `docs.findings`/`docs.nits_dir`) or commits until review ends.
-2. **Scope & diff handoff:** inspect `<default_branch>..HEAD` + affected callers/readers/UI/data/config/docs (`README.md`, `docs.how_it_works`, `docs.tests`) — never whole-repo re-reads or `bar.exempt_review_files`. Pass upfront (via `stewardkit sweep-prep --out <scratchpad>` or inline): **(a)** frozen `git diff --stat` + full `git diff <default_branch>..HEAD`, **(b)** needed greps/file lists, **(c)** `"Do not attempt to read .git/; the complete frozen diff is provided below."` Never ask shell-less reviewers for `.git/` or git/grep.
+2. **Scope & diff handoff:** inspect `<default_branch>..HEAD` + affected callers/readers/UI/data/config/docs (`README.md`, `docs.how_it_works`, `docs.tests`) — never whole-repo re-reads or `bar.exempt_review_files`. Pass upfront: **(a)** frozen `git diff --stat` + full `git diff <default_branch>..HEAD` & **(c)** `"Do not attempt to read .git/; the complete frozen diff is provided below."` (`sweep-prep --out <scratchpad>` or inline), plus **(b)** coordinator greps/file lists. Never ask shell-less reviewers for `.git/` or git/grep.
 3. **Read-only reviewers:** bind each to a matched installed `SKILL.md` loaded on entry & cited (`steward-orchestrate`; warn if unmatched, pause if `require_specialist_skills = true`); no edits (cite file:line). Single-agent: read-only **Reviewer** pass on committed diff (fresh session for high stakes; never fabricate delegation).
 4. **Security Audit:** when a diff touches security-sensitive surfaces (CI/workflows, auth/secrets/permissions, path/file I/O, shell/exec, network/API, crypto, dependencies/build scripts), include a read-only security audit pass bound to a matched security specialist `SKILL.md` (or dedicated single-agent **Security Audit** pass).
 5. **Apply The Bar:** report only 7-Bar items (+ real-instance proof if `bar.real_cases_only = true`); out-of-bar notes go under **`Nits (non-blocking)`**.
@@ -73,7 +73,7 @@ Once clean with 0 open owner calls:
 
 ## Pitfalls
 
-- **Freeze/handoff/scope:** never edit during review; pass `(a)`/`(b)`/`(c)` upfront via `stewardkit sweep-prep` or inline (never ask shell-less subagents for `.git/` or git/grep); keep normal sweeps diff-scoped.
+- **Freeze/handoff/scope:** never edit during review; pass `(a)`/`(c)` via `stewardkit sweep-prep` (or inline) + coordinator `(b)` greps/inventories upfront (never ask shell-less subagents for `.git/` or git/grep); keep normal sweeps diff-scoped.
 - **Security audits:** never skip security review on security-sensitive diffs or cut a release without a fresh post-fix audit returning all 0s (`0 Critical | 0 High | 0 Medium | 0 Low`).
 - **Binding/triage/fixes:** load & cite matched `SKILL.md`, separate reviewer/triager, fix by class in one round, fix re-review findings immediately; 0-code/test rounds exit; use fresh re-reviewers.
 - **Delivery/hygiene:** never merge PRs before required CI passes; `squash` needs `git commit` + `git branch -D`; check `git remote` first; never direct-push under `pull-request`, force-push, stage blocked files, or skip temp cleanup.

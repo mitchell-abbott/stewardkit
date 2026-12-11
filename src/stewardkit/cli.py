@@ -923,7 +923,11 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
         home_dir = (
             resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
         )
-        out_path = Path(args.out) if args.out else None
+        out_path: Path | None = None
+        if args.out is not None:
+            if not args.out.strip():
+                raise SweepPrepError("output path must be non-empty")
+            out_path = Path(args.out)
         report = prepare_sweep(
             repo_root=repo,
             base_ref=args.base,
@@ -1523,7 +1527,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument(
         "--skip-checks",
         action="store_true",
-        help="Skip pre-sweep checks (disk space, repo sync, tests parity, git hygiene).",
+        help="Skip all pre-sweep checks (disk space, repo sync, tests parity, git hygiene, working tree, branch target).",
     )
     p_sp.add_argument("--home", help="Override user home directory.")
     p_sp.add_argument(

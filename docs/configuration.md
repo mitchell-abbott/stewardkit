@@ -1,6 +1,6 @@
 # Configuration & CLI Reference
 
-Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all nine CLI subcommands.
+Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all ten CLI subcommands.
 
 For a quick introduction and install guide, see [README.md](../README.md). For implementation internals, see [docs/how-it-works.md](how-it-works.md).
 
@@ -609,7 +609,7 @@ Run pre-sweep verification gates and generate a self-contained Frozen Review Han
 | --- | --- | --- |
 | `repo` | `.` | Target repository directory (walks upward; scopes diff to package subdir in monorepos). |
 | `--base <ref>` | configured `git.default_branch` | Base git ref to diff against (inferred in Global Mode; rejects empty, leading-`-`, whitespace, or control-char refs). |
-| `--out <file>` | none | Atomically write the rendered Frozen Review Handoff Bundle Markdown to `<file>` (creates missing parent dirs; refuses directories, symlinks, and repo-escaping symlinked parents inside the repo). |
+| `--out <file>` | none | Atomically write the rendered Frozen Review Handoff Bundle Markdown to `<file>` (rejects empty/whitespace paths, directories, symlink/junction leaves, symlink loops, and any symlink/junction traversed inside the repo; creates missing parent dirs). |
 | `--skip-checks` | `false` | Skip pre-sweep checks (`checks: []`, `ok: true` when git/config/output succeed) and annotate the bundle. |
 | `--home <dir>` | current home | Override user home directory for user-config resolution. |
 | `--json` | `false` | Emit structured JSON summary (omits raw `diff_text` and `bundle_markdown`; pass `--out <file>` to write the bundle). |
@@ -625,7 +625,7 @@ Run pre-sweep verification gates and generate a self-contained Frozen Review Han
 | --- | --- | --- |
 | 1 | `disk_space` | Free space on `hygiene.disk_check_path` (or repo root) vs. `hygiene.min_free_disk_gb`. |
 | 2 | `repo_sync` | Project Mode: runs `sync_repo(..., check=True)` on shared `.stewardkit.toml` (`include_local=False, include_user=False`). Global Mode: `PASS` (`skipped`). |
-| 3 | `tests_parity` | Project Mode: runs `_check_tests_parity` (1:1 parity + doc-reader scan when enabled). Global Mode: runs Python doc-reader scan (`find_doc_reader_tests`; `FAIL` on doc-reader violations or parse errors; `PASS` skipped if `tests.check_doc_readers = false`). |
+| 3 | `tests_parity` | Project Mode: runs `_check_tests_parity` (1:1 parity + doc-reader scan) when `bar.require_tests_doc_parity = true`; when `bar.require_tests_doc_parity = false`, still runs the Python doc-reader scan (`find_doc_reader_tests`; `FAIL` on doc-reader violations or parse errors) whenever `tests.check_doc_readers = true`, skipping cleanly (`PASS`) when `tests.check_doc_readers = false`. Global Mode: runs the same Python doc-reader scan (`FAIL` on violations/parse errors; `PASS` skipped if `tests.check_doc_readers = false`). |
 | 4 | `git_hygiene` | Staged `git.blocked_staged_globs`, tracked/unignored `.stewardkit.local.toml`, and dirty default-branch checks. |
 | 5 | `working_tree` | `PASS` when working tree is clean; advisory `WARN` listing uncommitted/untracked path count (`checkpoint-commit before freezing review`). |
 | 6 | `branch_target` | `PASS` on a feature branch or detached `HEAD`; advisory `WARN` when currently on the base or `git.default_branch`. |
