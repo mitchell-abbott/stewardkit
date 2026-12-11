@@ -2,7 +2,7 @@ name: PR Target Branch
 
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft]
 
 permissions:
   contents: read
@@ -32,6 +32,7 @@ jobs:
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
           LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
         run: |
           set -euo pipefail
@@ -44,6 +45,7 @@ jobs:
             --head-ref="$HEAD_REF" \
             --base-repo="$BASE_REPO" \
             --head-repo="$HEAD_REPO" \
+            --is-draft="$IS_DRAFT" \
             --labels-json="$LABELS_JSON" \
             --files-json-file="$PR_FILES_JSON" 2>&1)"
           STATUS=$?

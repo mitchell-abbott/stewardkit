@@ -85,41 +85,66 @@ def test_is_non_releasable_path_classification() -> None:
 
 
 def test_main_allows_same_repo_release_next_and_blocks_fork_spoofing() -> None:
-    # Same-repo release/next -> main is allowed (case-insensitive repo name match)
-    ok_res = target_mod.evaluate_pr_target(
+    # Same-repo release/next -> main is allowed only while Draft (case-insensitive trimmed repo match)
+    ok_draft_res = target_mod.evaluate_pr_target(
         base_ref="main",
         head_ref="release/next",
-        base_repo="mitchell-abbott/stewardkit",
-        head_repo="Mitchell-Abbott/StewardKit",
+        base_repo="  mitchell-abbott/stewardkit  ",
+        head_repo=" Mitchell-Abbott/StewardKit ",
         files=["src/stewardkit/cli.py", "CHANGELOG.md"],
+        is_draft=True,
     )
-    assert ok_res.ok is True
+    assert ok_draft_res.ok is True
+    assert "Draft" in ok_draft_res.reason
+    assert ".github/workflows/release.yml" in ok_draft_res.reason
 
-    # Fork spoofing head_ref == release/next is blocked
-    fork_res = target_mod.evaluate_pr_target(
-        base_ref="main",
-        head_ref="release/next",
-        base_repo="mitchell-abbott/stewardkit",
-        head_repo="attacker/stewardkit",
-        files=["src/stewardkit/cli.py"],
-    )
-    assert fork_res.ok is False
-    assert fork_res.releasable_files == ["src/stewardkit/cli.py"]
+    # Non-draft same-repo release/next -> main is hard-blocked (default is_draft=False),
+    # even when allow-main or hotfix override labels are present
+    for override_labels in ((), ("allow-main",), ("hotfix",), ("Allow-Main", "HOTFIX")):
+        blocked_ready = target_mod.evaluate_pr_target(
+            base_ref="main",
+            head_ref="release/next",
+            base_repo="mitchell-abbott/stewardkit",
+            head_repo="Mitchell-Abbott/StewardKit",
+            labels=override_labels,
+            files=["src/stewardkit/cli.py", "CHANGELOG.md"],
+        )
+        assert blocked_ready.ok is False
+        assert "non-draft" in blocked_ready.reason
+        joined_rem = " ".join(blocked_ready.remediation)
+        assert "Draft" in joined_rem
+        assert ".github/workflows/release.yml" in joined_rem
 
-    # Deleted fork (empty or whitespace-only head_repo/base_repo) with head_ref == release/next is blocked
+    # Fork spoofing head_ref == release/next is blocked even when Draft
+    for draft_flag in (False, True):
+        fork_res = target_mod.evaluate_pr_target(
+            base_ref="main",
+            head_ref="release/next",
+            base_repo="mitchell-abbott/stewardkit",
+            head_repo="attacker/stewardkit",
+            files=["src/stewardkit/cli.py"],
+            is_draft=draft_flag,
+        )
+        assert fork_res.ok is False
+        assert fork_res.releasable_files == ["src/stewardkit/cli.py"]
+
+    # Deleted fork (empty or whitespace-only head_repo/base_repo) with head_ref == release/next
+    # is blocked even when Draft
     for base_r, head_r in (
         ("mitchell-abbott/stewardkit", ""),
         ("mitchell-abbott/stewardkit", "   "),
         ("   ", "   "),
     ):
-        deleted_fork_res = target_mod.evaluate_pr_target(
-            base_ref="main",
-            head_ref="release/next",
-            base_repo=base_r,
-            head_repo=head_r,
-            files=["src/stewardkit/cli.py"],
-        )
-        assert deleted_fork_res.ok is False
+        for draft_flag in (False, True):
+            deleted_fork_res = target_mod.evaluate_pr_target(
+                base_ref="main",
+                head_ref="release/next",
+                base_repo=base_r,
+                head_repo=head_r,
+                files=["src/stewardkit/cli.py"],
+                is_draft=draft_flag,
+            )
+            assert deleted_fork_res.ok is False
 
 
 def test_main_blocks_releasable_files_including_readme_without_override() -> None:
@@ -438,3 +463,67 @@ def test_invalid_cli_json_inputs_exit_cleanly(
     )
     assert rc_bad == 1
     assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # Invalid --is-draft value exits non-zero cleanly with structured JSON error payload
+    for bad_draft in ("maybe", "", "   "):
+        rc_bad_draft = target_mod.main(
+            [
+                "--base-ref",
+                "main",
+                "--head-ref",
+                "release/next",
+                "--base-repo",
+                "mitchell-abbott/stewardkit",
+                "--head-repo",
+                "mitchell-abbott/stewardkit",
+                f"--is-draft={bad_draft}",
+                "--json",
+            ]
+        )
+        assert rc_bad_draft == 1
+        err_payload = json.loads(capsys.readouterr().out)
+        assert err_payload["ok"] is False
+        assert "--is-draft" in err_payload["error"]
+
+    # Valid --is-draft=true / --is-draft=false values work via CLI (case-insensitive, trimmed)
+    rc_draft_true = target_mod.main(
+        [
+            "--base-ref",
+            "main",
+            "--head-ref",
+            "release/next",
+            "--base-repo",
+            "mitchell-abbott/stewardkit",
+            "--head-repo",
+            "mitchell-abbott/stewardkit",
+            "--is-draft= TRUE ",
+            "--file",
+            "src/stewardkit/cli.py",
+            "--json",
+        ]
+    )
+    assert rc_draft_true == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    rc_draft_false = target_mod.main(
+        [
+            "--base-ref",
+            "main",
+            "--head-ref",
+            "release/next",
+            "--base-repo",
+            "mitchell-abbott/stewardkit",
+            "--head-repo",
+            "mitchell-abbott/stewardkit",
+            "--is-draft=false",
+            "--labels-json",
+            '["allow-main"]',
+            "--file",
+            "src/stewardkit/cli.py",
+            "--json",
+        ]
+    )
+    assert rc_draft_false == 1
+    payload_false = json.loads(capsys.readouterr().out)
+    assert payload_false["ok"] is False
+    assert ".github/workflows/release.yml" in " ".join(payload_false["remediation"])

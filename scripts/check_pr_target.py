@@ -72,6 +72,16 @@ def is_non_releasable_path(path: str) -> bool:
     return False
 
 
+def parse_bool_flag(raw: str, flag_name: str) -> bool:
+    """Parse a strict boolean CLI flag value ('true' or 'false', case-insensitive)."""
+    cleaned = raw.strip().lower()
+    if cleaned == "true":
+        return True
+    if cleaned == "false":
+        return False
+    raise CheckError(f"Invalid {flag_name}: expected 'true' or 'false', got {raw!r}")
+
+
 def parse_labels_json(raw: str) -> list[str]:
     """Parse a JSON array of label strings or GitHub label objects `{"name": "..."}`."""
     try:
@@ -187,6 +197,7 @@ def evaluate_pr_target(
     head_repo: str = "",
     labels: Iterable[str] = (),
     files: Iterable[str] = (),
+    is_draft: bool = False,
 ) -> TargetCheckResult:
     """Evaluate whether a PR targeting `base_ref` conforms to rolling release branch rules."""
     normalized_unique = sorted(
@@ -207,14 +218,33 @@ def evaluate_pr_target(
 
     if base_ref == "main":
         if same_repo_release_pr:
+            if is_draft:
+                return TargetCheckResult(
+                    ok=True,
+                    base_ref=base_ref,
+                    head_ref=head_ref,
+                    reason=(
+                        "Allowed: Draft preview PR from same-repo 'release/next' to 'main' "
+                        "(cut releases via .github/workflows/release.yml rather than merging manually)."
+                    ),
+                    releasable_files=releasable,
+                    non_releasable_files=non_releasable,
+                    remediation=[],
+                )
             return TargetCheckResult(
-                ok=True,
+                ok=False,
                 base_ref=base_ref,
                 head_ref=head_ref,
-                reason="Allowed: release PR from same-repo 'release/next' to 'main'.",
+                reason=(
+                    "Blocked: non-draft PR from 'release/next' to 'main' cannot be merged manually "
+                    "(even with override labels)."
+                ),
                 releasable_files=releasable,
                 non_releasable_files=non_releasable,
-                remediation=[],
+                remediation=[
+                    "Convert this preview PR back to Draft (`gh pr ready --undo <number>`).",
+                    "Cut releases exclusively via the Release workflow (.github/workflows/release.yml, workflow_dispatch on 'release/next'), which bumps versions, publishes PyPI/Homebrew, promotes 'main' cleanly via fast-forward/--no-ff, and creates the release tag.",
+                ],
             )
         matched_main = sorted(MAIN_OVERRIDE_LABELS & label_set)
         if matched_main:
@@ -325,6 +355,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Head repository full name (owner/repo), or empty if fork was deleted.",
     )
     parser.add_argument(
+        "--is-draft",
+        default="false",
+        help="Whether the pull request is a draft ('true' or 'false').",
+    )
+    parser.add_argument(
         "--labels-json",
         default="[]",
         help="JSON array of PR label strings or GitHub label objects.",
@@ -355,6 +390,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        is_draft = parse_bool_flag(args.is_draft, "--is-draft")
         labels = parse_labels_json(args.labels_json)
         all_files: list[str] = list(args.files)
         if args.files_json_file is not None:
@@ -367,6 +403,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             head_repo=args.head_repo,
             labels=labels,
             files=all_files,
+            is_draft=is_draft,
         )
     except CheckError as exc:
         if args.as_json:
