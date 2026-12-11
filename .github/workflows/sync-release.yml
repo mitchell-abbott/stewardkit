@@ -30,7 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$HAS_APP_ID" != "true" ] || [ "$HAS_APP_KEY" != "true" ]; then
-            echo "::error::Missing required GitHub App secrets in 'release' environment: RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY (App installed on ${GITHUB_REPOSITORY} with Contents: Read and write, Pull requests: Read and write; added as Integration bypass actor on branch rulesets)."
+            echo "::error::Missing required GitHub App secrets in 'release' environment: RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY (App installed on ${GITHUB_REPOSITORY} with Contents: Read and write; added as Integration bypass actor on branch rulesets)."
             exit 1
           fi
 
@@ -167,81 +167,4 @@ jobs:
 
             echo "::error::Automatic rebase of release/next onto main hit a conflict. See the release-sync-conflict issue for manual rebase steps."
             exit 1
-          fi
-
-  ensure-preview-pr:
-    needs: [rebase-release-next]
-    if: >-
-      always() && !cancelled() &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/next') &&
-      (needs.rebase-release-next.result == 'success' || needs.rebase-release-next.result == 'skipped')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    environment: release
-    permissions:
-      contents: read
-    steps:
-      - name: Verify release GitHub App secrets
-        shell: bash
-        env:
-          HAS_APP_ID: ${{ secrets.RELEASE_APP_ID != '' }}
-          HAS_APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
-        run: |
-          set -euo pipefail
-          if [ "$HAS_APP_ID" != "true" ] || [ "$HAS_APP_KEY" != "true" ]; then
-            echo "::error::Missing required GitHub App secrets in 'release' environment: RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY (App installed on ${GITHUB_REPOSITORY} with Contents: Read and write, Pull requests: Read and write; added as Integration bypass actor on branch rulesets)."
-            exit 1
-          fi
-
-      - name: Mint GitHub App token
-        id: app_token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          app-id: ${{ secrets.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: read
-          permission-pull-requests: write
-
-      - name: Ensure draft preview PR exists
-        shell: bash
-        env:
-          GH_TOKEN: ${{ steps.app_token.outputs.token }}
-        run: |
-          set -euo pipefail
-
-          set +e
-          COMPARE_OUT="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...release/next" --jq '.ahead_by' 2>&1)"
-          COMPARE_STATUS=$?
-          set -e
-
-          if [ "$COMPARE_STATUS" -ne 0 ]; then
-            if printf '%s' "$COMPARE_OUT" | grep -q "404"; then
-              echo "Branch release/next does not exist on origin yet; skipping preview PR check."
-              exit 0
-            fi
-            echo "::error::Failed to compare main...release/next: ${COMPARE_OUT}"
-            exit "$COMPARE_STATUS"
-          fi
-
-          AHEAD="$COMPARE_OUT"
-          if [ "${AHEAD:-0}" -le 0 ]; then
-            echo "release/next has no commits ahead of main; skipping preview PR creation."
-            exit 0
-          fi
-
-          REPO_OWNER="${GITHUB_REPOSITORY%%/*}"
-          OPEN_COUNT="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&head=${REPO_OWNER}:release/next&per_page=1" --jq 'length')"
-
-          if [ "$OPEN_COUNT" -eq 0 ]; then
-            gh pr create \
-              --repo "$GITHUB_REPOSITORY" \
-              --draft \
-              --base main \
-              --head release/next \
-              --title "chore(release): next release preview" \
-              --body "Rolling preview of changes queued for the next release. Do not squash-merge manually — run the **Release** workflow (\`workflow_dispatch\` on \`release/next\`) to bump versions, publish to PyPI, update Homebrew, and promote \`release/next\` to \`main\` automatically."
-          else
-            echo "Open preview PR from release/next to main already exists."
           fi

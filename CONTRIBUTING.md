@@ -48,7 +48,7 @@ uv tool install --editable .
 
 ### Cutting a Release (Maintainers)
 
-Whenever `release/next` has commits ahead of `main`, `sync-release.yml` maintains a Draft preview PR (`chore(release): next release preview`) targeting `main`. **Never manually squash-merge this Draft preview PR** — the required `check-target-branch` check intentionally stays red on the `release/next` → `main` Draft preview PR to hard-block any manual merge (even if marked ready or labeled with override labels), while the **Release** workflow promotes `main` directly via git push.
+Preview queued release changes at any time via GitHub's compare view ([`compare/main...release/next`](https://github.com/mitchell-abbott/stewardkit/compare/main...release/next)) rather than opening a permanent Draft preview PR. Any manually opened `release/next` → `main` pull request is unconditionally blocked by `check-target-branch` (even with override labels) so releases flow exclusively through the **Release** workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml)), which promotes `main` directly via git push.
 
 To cut a release:
 
@@ -58,7 +58,7 @@ To cut a release:
 
 Non-dry-run releases use three GitHub Environments and mint short-lived per-job GitHub App installation tokens via `actions/create-github-app-token`:
 
-- **`release` environment** (deployment branches: `main`, `release/next`) — holds `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` for a private GitHub App installed on `mitchell-abbott/stewardkit` (`Contents: Read and write` and `Pull requests: Read and write`), added as an `Integration` ruleset bypass actor on `Protect main` and `Enforce PRs on release/next` (never on branch-deletion or tag-immutability rulesets).
+- **`release` environment** (deployment branches: `main`, `release/next`) — holds `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` for a private GitHub App installed on `mitchell-abbott/stewardkit` (`Contents: Read and write`), added as an `Integration` ruleset bypass actor on `Protect main` and `Enforce PRs on release/next` (never on branch-deletion or tag-immutability rulesets).
 - **`homebrew-tap` environment** (deployment branch: `release/next` only) — holds `HOMEBREW_TAP_APP_ID` and `HOMEBREW_TAP_APP_PRIVATE_KEY` for a private GitHub App installed on `mitchell-abbott/homebrew-tap` (`Contents: Read and write`, `Pull requests: Read and write`, `Actions: Read-only`, and `Commit statuses: Read-only`), added as an `Integration` ruleset bypass actor on `homebrew-tap` `Protect main` for automated tap PR merges.
 - **`pypi` environment** (deployment branch: `release/next` only) — authorizes OIDC Trusted Publishing to PyPI with no stored secrets.
 

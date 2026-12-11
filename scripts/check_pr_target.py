@@ -220,7 +220,7 @@ def evaluate_pr_target(
                 releasable_files=releasable,
                 non_releasable_files=non_releasable,
                 remediation=[
-                    "Keep the 'release/next' -> 'main' PR as a Draft preview only; do not merge it via the PR button (eliminating accidental squash-merges and Draft->Ready race windows).",
+                    "Preview queued release changes via GitHub's compare view (compare/main...release/next) instead of opening a 'release/next' -> 'main' PR; close this PR rather than merging via the PR button.",
                     "Cut releases exclusively via the Release workflow (.github/workflows/release.yml, workflow_dispatch on 'release/next'), which bumps versions, publishes PyPI/Homebrew, promotes 'main' cleanly via fast-forward/--no-ff, and creates the release tag.",
                 ],
             )
