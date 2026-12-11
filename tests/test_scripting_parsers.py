@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 from stewardkit.cli import build_parser
+from stewardkit.test_parsers.ruby import _tokenize_ruby
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_NAMES,
     SUPPORTED_LANGUAGE_SUMMARY,
@@ -152,6 +154,44 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
         "applies coupon",
         "multiline args",
     ]
+
+    # SEC-M-2: Deeply nested Ruby interpolations (1,500+ levels) stay iterative with zero RecursionError
+    for idx, deep_payload in enumerate(
+        (
+            "`#{" * 1500,
+            '"#{' * 1500,
+            "%Q(#{" * 1500,
+            '("%Q(#{"`#{`#{' * 400,
+        )
+    ):
+        deep_file = tmp_path / f"deep_interp_{idx}_spec.rb"
+        deep_file.write_text(deep_payload + "\n", encoding="utf-8")
+        t_deep = time.monotonic()
+        res_deep = discover_ruby_tests(deep_file)
+        assert time.monotonic() - t_deep < 1.0
+        assert res_deep.literal_tests == []
+
+    # SEC-L-1: Speculative Ruby regex scanning stays strictly linear on adversarial payloads
+    # while preserving valid regexes after failed speculative scans
+    for idx, regex_payload in enumerate(
+        (
+            "x /[ " * 20_000,
+            "x /#{\n" * 20_000,
+            "x /#{\n" * 20_000 + "}",
+            "x /\\\n" * 20_000,
+        )
+    ):
+        perf_file = tmp_path / f"regex_perf_{idx}_spec.rb"
+        perf_file.write_text(regex_payload, encoding="utf-8")
+        t_reg = time.monotonic()
+        res_reg = discover_ruby_tests(perf_file)
+        assert time.monotonic() - t_reg < 1.0
+        assert res_reg.literal_tests == []
+
+    toks_after_class = _tokenize_ruby("a /[ b /c/")
+    assert any(t.kind == "REGEX" and t.value == "/c/" for t in toks_after_class)
+    toks_after_interp = _tokenize_ruby("a /#{\n b = /foo#{bar}/")
+    assert any(t.kind == "REGEX" and t.value == "/foo#{bar}/" for t in toks_after_interp)
 
 
 def test_lua_discovery_handles_busted_luaunit_long_brackets_comments_and_locals(

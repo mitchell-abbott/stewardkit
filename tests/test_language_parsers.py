@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_NAMES,
@@ -416,6 +417,39 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
         "EnumSuite.checksInsideEnum",
         "SyncActorTests.syncsState",
     ]
+
+    # SEC-L-2: Legacy `where T: class` constraints remain supported while adversarial
+    # brace-less/unclosed-delimiter headers stay strictly linear (< 1s)
+    constraint_file = tmp_path / "ConstraintTests.swift"
+    constraint_file.write_text(
+        "class Foo<T>: XCTestCase where T: class {\n"
+        "    func testClassConstraint() {}\n"
+        "}\n"
+        "class Bar<T> where T: class {\n"
+        "    @Test\n"
+        "    func checksClassConstraint() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert discover_swift_tests(constraint_file).literal_tests == [
+        "Foo.testClassConstraint",
+        "Bar.checksClassConstraint",
+    ]
+
+    for idx, swift_payload in enumerate(
+        (
+            "extension A\n" * 20_000,
+            "enum A\n" * 20_000,
+            "class A\n" * 20_000 + "{}",
+            "class A < " * 20_000 + "{}",
+            "class A ( " * 20_000 + "{}",
+        )
+    ):
+        perf_swift = tmp_path / f"Perf{idx}Tests.swift"
+        perf_swift.write_text(swift_payload, encoding="utf-8")
+        t_sw = time.monotonic()
+        assert discover_swift_tests(perf_swift).literal_tests == []
+        assert time.monotonic() - t_sw < 1.0
 
 
 def test_php_discovery_handles_phpunit_attributes_docblocks_and_pest_literal_and_dynamic_tests(

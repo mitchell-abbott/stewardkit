@@ -143,6 +143,40 @@ def looks_like_doc_ref(value: str) -> bool:
     return False
 
 
+def _match_rust_raw_string(text: str, start: int) -> tuple[int, int, int] | None:
+    """Match Rust raw string `r"..."`, `r#"..."#`, `br#"..."#`, or `cr#"..."#` at `start`.
+
+    Returns `(body_start, body_end, close_end)` where `body_end == close_end == len(text)`
+    when unclosed, or `None` if `start` does not open a Rust raw string.
+    """
+    n = len(text)
+    if start >= n:
+        return None
+    if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
+        return None
+    ch = text[start]
+    if ch == "r":
+        p = start + 1
+    elif ch in {"b", "c"} and start + 1 < n and text[start + 1] == "r":
+        p = start + 2
+    else:
+        return None
+
+    hash_start = p
+    while p < n and text[p] == "#":
+        p += 1
+    if p >= n or text[p] != '"':
+        return None
+
+    hashes = p - hash_start
+    body_start = p + 1
+    closing = '"' + ("#" * hashes)
+    end = text.find(closing, body_start)
+    if end == -1:
+        return body_start, n, n
+    return body_start, end, end + len(closing)
+
+
 def _strip_c_style(
     source: str,
     *,
@@ -159,25 +193,19 @@ def _strip_c_style(
         ch = source[i]
 
         # Rust raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) & byte char literals (`b'"'`)
-        if rust_literals and ch in {"r", "b", "c"} and (
-            i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")
-        ):
-            p = i + 2 if source.startswith(("br", "cr"), i) else (i + 1 if ch == "r" else -1)
-            if p != -1:
-                hash_start = p
-                while p < n and source[p] == "#":
-                    p += 1
-                if p < n and source[p] == '"':
-                    hashes = p - hash_start
-                    closing = '"' + ("#" * hashes)
-                    end = source.find(closing, p + 1)
-                    if end == -1:
-                        out.append(source[i:])
-                        break
-                    out.append(source[i : end + len(closing)])
-                    i = end + len(closing)
-                    continue
-            if ch == "b" and i + 1 < n and source[i + 1] == "'":
+        if rust_literals and ch in {"r", "b", "c"}:
+            raw = _match_rust_raw_string(source, i)
+            if raw is not None:
+                _body_start, _body_end, close_end = raw
+                out.append(source[i:close_end])
+                i = close_end
+                continue
+            if (
+                ch == "b"
+                and i + 1 < n
+                and source[i + 1] == "'"
+                and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
+            ):
                 char_end = _match_rust_char_literal(source, i + 1)
                 if char_end is not None:
                     out.append(source[i:char_end])
@@ -714,6 +742,23 @@ def _extract_quoted_strings(
     is_rust = style == "rust_nested"
     while i < n:
         ch = text[i]
+        if is_rust and ch in {"r", "b", "c"}:
+            raw = _match_rust_raw_string(text, i)
+            if raw is not None:
+                body_start, body_end, close_end = raw
+                strings.append(text[body_start:body_end])
+                i = close_end
+                continue
+            if (
+                ch == "b"
+                and i + 1 < n
+                and text[i + 1] == "'"
+                and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+            ):
+                char_end = _match_rust_char_literal(text, i + 1)
+                if char_end is not None:
+                    i = char_end
+                    continue
         if is_rust and ch == "'":
             char_end = _match_rust_char_literal(text, i)
             if char_end is not None:
@@ -787,24 +832,25 @@ def _mask_quoted_strings(
     while i < n:
         ch = text[i]
 
-        # Rust raw strings r#"..."#
-        if is_rust and ch == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            p = i + 1
-            while p < n and text[p] == "#":
-                p += 1
-            if p < n and text[p] == '"':
-                hashes = p - (i + 1)
-                closing = '"' + ("#" * hashes)
-                end = text.find(closing, p + 1)
-                if end == -1:
-                    out.append(text[i : p + 1])
-                    out.append(_mask_interior(text[p + 1 :]))
-                    break
-                out.append(text[i : p + 1])
-                out.append(_mask_interior(text[p + 1 : end]))
-                out.append(closing)
-                i = end + len(closing)
+        # Rust raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) & byte char literals (`b'"'`)
+        if is_rust and ch in {"r", "b", "c"}:
+            raw = _match_rust_raw_string(text, i)
+            if raw is not None:
+                _body_start, _body_end, close_end = raw
+                out.append(_mask_interior(text[i:close_end]))
+                i = close_end
                 continue
+            if (
+                ch == "b"
+                and i + 1 < n
+                and text[i + 1] == "'"
+                and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+            ):
+                char_end = _match_rust_char_literal(text, i + 1)
+                if char_end is not None:
+                    out.append(" " * (char_end - i))
+                    i = char_end
+                    continue
 
         # Lua long-bracket strings [===[ ... ]===]
         if is_lua and ch == "[":

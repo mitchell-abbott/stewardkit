@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 import re
 
@@ -26,6 +26,23 @@ _SWIFT_LEXER_CONFIG = LexerConfig(
 )
 
 _SWIFT_TYPE_KEYWORDS = frozenset({"class", "struct", "actor", "enum"})
+_SWIFT_DECL_STARTER_KEYWORDS = frozenset(
+    {
+        "struct",
+        "actor",
+        "enum",
+        "extension",
+        "func",
+        "protocol",
+        "import",
+        "init",
+        "deinit",
+        "subscript",
+        "var",
+        "let",
+        "typealias",
+    }
+)
 _SWIFT_CLASS_MEMBER_KEYWORDS = frozenset({"func", "var", "let", "subscript"})
 _SWIFT_FUNC_MODIFIERS = frozenset(
     {
@@ -56,7 +73,66 @@ def is_swift_test_file(path: Path, rel_posix: str) -> bool:
     return bool(_SWIFT_TEST_FILE_RE.search(path.name))
 
 
-def _consume_swift_attribute(tokens: Sequence[Token], at_idx: int) -> tuple[list[str], int]:
+def _precompute_swift_delims(
+    tokens: Sequence[Token],
+) -> tuple[int, dict[int, int], dict[int, int]]:
+    """Precompute `last_open_brace`, balanced `(...)` matches, and `<...>` matches in O(N)."""
+    last_open_brace = -1
+    paren_match: dict[int, int] = {}
+    angle_match: dict[int, int] = {}
+    paren_stack: list[int] = []
+    # Each entry: (open_idx, paren_depth_at_open, bracket_depth_at_open)
+    angle_stack: list[tuple[int, int, int]] = []
+    paren_depth = 0
+    bracket_depth = 0
+
+    for idx, tk in enumerate(tokens):
+        if tk.kind != "PUNCT":
+            continue
+        val = tk.value
+        if val == "{":
+            last_open_brace = idx
+            angle_stack.clear()
+        elif val in {"}", ";"}:
+            angle_stack.clear()
+        elif val == "(":
+            paren_stack.append(idx)
+            paren_depth += 1
+        elif val == ")":
+            if paren_stack:
+                paren_match[paren_stack.pop()] = idx + 1
+            while angle_stack and angle_stack[-1][1] >= paren_depth:
+                angle_stack.pop()
+            paren_depth -= 1
+        elif val == "[":
+            bracket_depth += 1
+        elif val == "]":
+            while angle_stack and angle_stack[-1][2] >= bracket_depth:
+                angle_stack.pop()
+            bracket_depth -= 1
+        elif val == "<":
+            angle_stack.append((idx, paren_depth, bracket_depth))
+        elif val == ">":
+            if (
+                idx > 0
+                and tokens[idx - 1].kind == "PUNCT"
+                and tokens[idx - 1].value in {"=", "-"}
+            ):
+                continue
+            if angle_stack:
+                open_idx, open_pd, open_bd = angle_stack.pop()
+                if paren_depth == open_pd and bracket_depth == open_bd:
+                    angle_match[open_idx] = idx + 1
+
+    return last_open_brace, paren_match, angle_match
+
+
+def _consume_swift_attribute(
+    tokens: Sequence[Token],
+    at_idx: int,
+    *,
+    paren_match: Mapping[int, int] | None = None,
+) -> tuple[list[str], int]:
     """Parse `@Name` / `@Testing.Test(...)` starting at `at_idx`; return `(parts, next_idx)`."""
     total = len(tokens)
     pos = at_idx + 1
@@ -75,7 +151,9 @@ def _consume_swift_attribute(tokens: Sequence[Token], at_idx: int) -> tuple[list
         pos += 2
 
     if pos < total and tokens[pos].kind == "PUNCT" and tokens[pos].value == "(":
-        after_args = skip_balanced(tokens, pos, "(", ")")
+        after_args = (
+            paren_match.get(pos) if paren_match is not None else skip_balanced(tokens, pos, "(", ")")
+        )
         if after_args is not None:
             pos = after_args
 
@@ -88,8 +166,14 @@ def _scan_swift_type_header(
     *,
     is_class: bool,
     known_xctest_classes: set[str],
+    last_open_brace: int | None = None,
+    paren_match: Mapping[int, int] | None = None,
+    angle_match: Mapping[int, int] | None = None,
 ) -> tuple[int | None, bool]:
     """Find the opening `{` of a Swift type and detect whether a `class` inherits `XCTestCase`."""
+    if last_open_brace is not None and start_idx > last_open_brace:
+        return None, False
+
     total = len(tokens)
     pos = start_idx
     in_inheritance = False
@@ -103,13 +187,21 @@ def _scan_swift_type_header(
             if tk.value in {";", "}"}:
                 return None, False
             if tk.value == "<":
-                after = skip_angle_brackets(tokens, pos)
+                after = (
+                    angle_match.get(pos)
+                    if angle_match is not None
+                    else skip_angle_brackets(tokens, pos)
+                )
                 if after is None:
                     return None, False
                 pos = after
                 continue
             if tk.value == "(":
-                after = skip_balanced(tokens, pos, "(", ")")
+                after = (
+                    paren_match.get(pos)
+                    if paren_match is not None
+                    else skip_balanced(tokens, pos, "(", ")")
+                )
                 if after is None:
                     return None, False
                 pos = after
@@ -119,6 +211,12 @@ def _scan_swift_type_header(
                 pos += 1
                 continue
         elif tk.kind == "IDENT":
+            if tk.value in _SWIFT_DECL_STARTER_KEYWORDS:
+                return None, False
+            if tk.value == "class" and not (
+                pos > 0 and tokens[pos - 1].kind == "PUNCT" and tokens[pos - 1].value == ":"
+            ):
+                return None, False
             if tk.value == "where":
                 in_inheritance = False
             elif is_class and in_inheritance and tk.value in known_xctest_classes:
@@ -128,7 +226,12 @@ def _scan_swift_type_header(
     return None, False
 
 
-def _swift_func_returns_void(tokens: Sequence[Token], after_params: int) -> bool:
+def _swift_func_returns_void(
+    tokens: Sequence[Token],
+    after_params: int,
+    *,
+    paren_match: Mapping[int, int] | None = None,
+) -> bool:
     """Return True iff a Swift func header after `)` omits a return type or returns `Void`/`Swift.Void`/`()`."""
     total = len(tokens)
     pos = after_params
@@ -178,7 +281,11 @@ def _swift_func_returns_void(tokens: Sequence[Token], after_params: int) -> bool
                 )
             if tk.value == "(":
                 # Typed throws: `throws(MyError)`
-                after_group = skip_balanced(tokens, pos, "(", ")")
+                after_group = (
+                    paren_match.get(pos)
+                    if paren_match is not None
+                    else skip_balanced(tokens, pos, "(", ")")
+                )
                 if after_group is None:
                     return False
                 pos = after_group
@@ -200,6 +307,7 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
     source = path.read_text(encoding="utf-8")
     tokens = tokenize_c_family(source, _SWIFT_LEXER_CONFIG)
     total = len(tokens)
+    last_open_brace, paren_match, angle_match = _precompute_swift_delims(tokens)
 
     brace_depth = 0
     # Each entry: (brace_depth, type_name, is_xctest_subclass)
@@ -237,7 +345,7 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
 
         # Attribute `@Test`, `@Testing.Test(...)`, `@MainActor`, `@available(...)`
         if tk.kind == "PUNCT" and tk.value == "@":
-            parts, after_annot = _consume_swift_attribute(tokens, i)
+            parts, after_annot = _consume_swift_attribute(tokens, i, paren_match=paren_match)
             if parts == ["Test"] or parts == ["Testing", "Test"]:
                 has_test_attr = True
                 attr_brace_depth = brace_depth
@@ -263,6 +371,9 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                 i + 2,
                 is_class=is_class,
                 known_xctest_classes=known_xctest_classes,
+                last_open_brace=last_open_brace,
+                paren_match=paren_match,
+                angle_match=angle_match,
             )
             if open_brace is not None:
                 if is_xctest:
@@ -300,6 +411,9 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                 pos,
                 is_class=False,
                 known_xctest_classes=known_xctest_classes,
+                last_open_brace=last_open_brace,
+                paren_match=paren_match,
+                angle_match=angle_match,
             )
             if open_brace is not None:
                 ext_is_xctest = tname != "XCTestCase" and tname in known_xctest_classes
@@ -315,11 +429,11 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                 func_name = tokens[i + 1].value
                 scan = i + 2
                 if scan < total and tokens[scan].kind == "PUNCT" and tokens[scan].value == "<":
-                    after_gen = skip_angle_brackets(tokens, scan)
+                    after_gen = angle_match.get(scan)
                     if after_gen is not None:
                         scan = after_gen
                 if scan < total and tokens[scan].kind == "PUNCT" and tokens[scan].value == "(":
-                    after_params = skip_balanced(tokens, scan, "(", ")")
+                    after_params = paren_match.get(scan)
                     params_empty = after_params == scan + 2
                     is_swift_testing = has_test_attr and attr_brace_depth == brace_depth
                     in_xctest_body = bool(
@@ -331,7 +445,7 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                     is_static = bool(pending_modifiers & {"static", "class"})
                     returns_void = (
                         after_params is not None
-                        and _swift_func_returns_void(tokens, after_params)
+                        and _swift_func_returns_void(tokens, after_params, paren_match=paren_match)
                     )
                     is_xctest = (
                         in_xctest_body

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 import re
 
@@ -91,123 +92,30 @@ def _scan_ruby_single_quote(source: str, start: int) -> tuple[int, str, int]:
     return n, _decode_ruby_single_string(source[start + 1 : n]), newlines
 
 
-def _scan_ruby_interp_expr(source: str, start: int) -> tuple[int, int]:
-    """Scan inside Ruby `#{...}` interpolation until matching `}`."""
-    n = len(source)
-    j = start
-    depth = 1
-    newlines = 0
+@dataclass(slots=True)
+class _RubyScanFrame:
+    """Explicit stack frame for iterative Ruby nested string/interpolation scanning."""
 
-    while j < n and depth > 0:
-        c = source[j]
-        if c == "\n":
-            newlines += 1
-            j += 1
-            continue
-        if c == "#":
-            nl = source.find("\n", j + 1)
-            if nl == -1:
-                return n, newlines
-            newlines += 1
-            j = nl + 1
-            continue
-        if c == "'":
-            j, _val, added = _scan_ruby_single_quote(source, j)
-            newlines += added
-            continue
-        if c == '"':
-            j, _kind, _val, added = _scan_ruby_double_quote(source, j)
-            newlines += added
-            continue
-        if c == "`":
-            j, _raw, added = _scan_ruby_backtick(source, j)
-            newlines += added
-            continue
-        if c == "%":
-            pct = _try_ruby_percent_literal(source, j)
-            if pct is not None:
-                j, _kind, _val, added = pct
-                newlines += added
-                continue
-        if c == "{":
-            depth += 1
-            j += 1
-            continue
-        if c == "}":
-            depth -= 1
-            j += 1
-            continue
-        j += 1
-
-    return j, newlines
+    kind: str  # "interp" | "dquote" | "backtick" | "percent"
+    depth: int = 1
+    is_dynamic: bool = False
+    spec: str = ""
+    open_delim: str = ""
+    close_delim: str = ""
+    is_interp: bool = False
+    is_paired: bool = False
 
 
-def _scan_ruby_backtick(source: str, start: int) -> tuple[int, str, int]:
-    """Scan a Ruby backtick command literal `` `...` `` with escapes and `#{...}` interpolation."""
-    n = len(source)
-    j = start + 1
-    newlines = 0
-
-    while j < n:
-        c = source[j]
-        if c == "\\":
-            if j + 1 < n and source[j + 1] == "\n":
-                newlines += 1
-            j += 2
-            continue
-        if c == "`":
-            return j + 1, source[start + 1 : j], newlines
-        if c == "#" and j + 1 < n and source[j + 1] == "{":
-            j, added = _scan_ruby_interp_expr(source, j + 2)
-            newlines += added
-            continue
-        if c == "\n":
-            newlines += 1
-        j += 1
-
-    return n, source[start + 1 : n], newlines
-
-
-def _scan_ruby_double_quote(source: str, start: int) -> tuple[int, str, str, int]:
-    n = len(source)
-    j = start + 1
-    newlines = 0
-    is_dynamic = False
-
-    while j < n:
-        c = source[j]
-        if c == "\\":
-            if j + 1 < n and source[j + 1] == "\n":
-                newlines += 1
-            j += 2
-            continue
-        if c == '"':
-            raw = source[start + 1 : j]
-            if is_dynamic:
-                return j + 1, "TEMPLATE_DYNAMIC", raw, newlines
-            return j + 1, "STRING", decode_c_string(raw), newlines
-        if c == "#" and j + 1 < n and source[j + 1] == "{":
-            is_dynamic = True
-            j, added = _scan_ruby_interp_expr(source, j + 2)
-            newlines += added
-            continue
-        if c == "\n":
-            newlines += 1
-        j += 1
-
-    raw = source[start + 1 : n]
-    if is_dynamic:
-        return n, "TEMPLATE_DYNAMIC", raw, newlines
-    return n, "STRING", decode_c_string(raw), newlines
-
-
-def _try_ruby_percent_literal(
+def _parse_ruby_percent_header(
     source: str,
     start: int,
     tokens: Sequence[Token] = (),
     line: int | None = None,
-) -> tuple[int, str, str, int] | None:
-    """Match Ruby `%q(...)`, `%Q(...)`, `%w[...]`, `%W[...]`, `%r/.../`, `%x(...)`, `%i(...)`, `%I(...)`, `%s(...)`, `%(...)`."""
+) -> tuple[str, str, str, bool, bool, int] | None:
+    """Parse Ruby percent-literal opener (`%q(`, `%Q[`, `%r/`, `%(`, etc.).
+
+    Returns `(spec, open_delim, close_delim, is_interp, is_paired, body_start)` or `None`.
+    """
     n = len(source)
     if start + 1 >= n or source[start] != "%":
         return None
@@ -239,56 +147,270 @@ def _try_ruby_percent_literal(
     is_interp = spec in _RUBY_INTERP_PERCENT or spec == ""
     is_paired = open_delim in _RUBY_PAIRED_DELIMS
     close_delim = _RUBY_PAIRED_DELIMS.get(open_delim, open_delim)
-    body_start = p + 1
-    j = body_start
-    depth = 1
-    newlines = 0
-    is_dynamic = False
+    return spec, open_delim, close_delim, is_interp, is_paired, p + 1
 
+
+def _scan_ruby_single_quote_inline(source: str, start: int) -> tuple[int, bool]:
+    """Scan a single-quoted Ruby string stopping at `\\n`; return `(end_pos, closed)`."""
+    n = len(source)
+    j = start + 1
     while j < n:
         c = source[j]
-        if c == "\\":
-            if is_interp:
+        if c == "\\" and j + 1 < n and source[j + 1] in {"'", "\\"}:
+            j += 2
+            continue
+        if c == "'":
+            return j + 1, True
+        if c == "\n":
+            return j, False
+        j += 1
+    return n, False
+
+
+def _scan_ruby_nested(
+    source: str,
+    start: int,
+    initial_frame: _RubyScanFrame,
+    *,
+    stop_at_newline: bool = False,
+) -> tuple[int, int, int, bool]:
+    """Iteratively scan nested Ruby `#{...}`, `"..."`, `` `...` ``, and `%` literals in O(N) time.
+
+    Returns `(end_pos, close_body_end, newlines, closed)`.
+    """
+    n = len(source)
+    j = start
+    newlines = 0
+    close_body_end = n
+    closed = False
+    stack: list[_RubyScanFrame] = [initial_frame]
+
+    while j < n and stack:
+        frame = stack[-1]
+        c = source[j]
+
+        if frame.kind == "interp":
+            if c == "\n":
+                if stop_at_newline:
+                    return j, n, newlines, False
+                newlines += 1
+                j += 1
+                continue
+            if c == "#":
+                nl = source.find("\n", j + 1)
+                if stop_at_newline:
+                    return (n if nl == -1 else nl), n, newlines, False
+                if nl == -1:
+                    return n, n, newlines, False
+                newlines += 1
+                j = nl + 1
+                continue
+            if c == "'":
+                if stop_at_newline:
+                    j, sq_closed = _scan_ruby_single_quote_inline(source, j)
+                    if not sq_closed:
+                        return j, n, newlines, False
+                    continue
+                j, _val, added = _scan_ruby_single_quote(source, j)
+                newlines += added
+                continue
+            if c == '"':
+                stack.append(_RubyScanFrame(kind="dquote"))
+                j += 1
+                continue
+            if c == "`":
+                stack.append(_RubyScanFrame(kind="backtick"))
+                j += 1
+                continue
+            if c == "%":
+                hdr = _parse_ruby_percent_header(source, j)
+                if hdr is not None:
+                    spec, open_delim, close_delim, is_interp, is_paired, body_start = hdr
+                    stack.append(
+                        _RubyScanFrame(
+                            kind="percent",
+                            depth=1,
+                            spec=spec,
+                            open_delim=open_delim,
+                            close_delim=close_delim,
+                            is_interp=is_interp,
+                            is_paired=is_paired,
+                        )
+                    )
+                    j = body_start
+                    continue
+            if c == "{":
+                frame.depth += 1
+                j += 1
+                continue
+            if c == "}":
+                frame.depth -= 1
+                j += 1
+                if frame.depth == 0:
+                    stack.pop()
+                    if not stack:
+                        closed = True
+                continue
+            j += 1
+            continue
+
+        if frame.kind == "dquote":
+            if c == "\\":
                 if j + 1 < n and source[j + 1] == "\n":
+                    if stop_at_newline:
+                        return j, n, newlines, False
                     newlines += 1
+                j = min(j + 2, n)
+                continue
+            if c == '"':
+                body_end = j
+                j += 1
+                stack.pop()
+                if not stack:
+                    close_body_end = body_end
+                    closed = True
+                continue
+            if c == "#" and j + 1 < n and source[j + 1] == "{":
+                frame.is_dynamic = True
+                stack.append(_RubyScanFrame(kind="interp", depth=1))
                 j += 2
                 continue
+            if c == "\n":
+                if stop_at_newline:
+                    return j, n, newlines, False
+                newlines += 1
+            j += 1
+            continue
+
+        if frame.kind == "backtick":
+            if c == "\\":
+                if j + 1 < n and source[j + 1] == "\n":
+                    if stop_at_newline:
+                        return j, n, newlines, False
+                    newlines += 1
+                j = min(j + 2, n)
+                continue
+            if c == "`":
+                body_end = j
+                j += 1
+                stack.pop()
+                if not stack:
+                    close_body_end = body_end
+                    closed = True
+                continue
+            if c == "#" and j + 1 < n and source[j + 1] == "{":
+                stack.append(_RubyScanFrame(kind="interp", depth=1))
+                j += 2
+                continue
+            if c == "\n":
+                if stop_at_newline:
+                    return j, n, newlines, False
+                newlines += 1
+            j += 1
+            continue
+
+        # frame.kind == "percent"
+        if c == "\\":
+            if frame.is_interp:
+                if j + 1 < n and source[j + 1] == "\n":
+                    if stop_at_newline:
+                        return j, n, newlines, False
+                    newlines += 1
+                j = min(j + 2, n)
+                continue
             if j + 1 < n and (
-                source[j + 1] in {"\\", close_delim}
-                or (is_paired and source[j + 1] == open_delim)
+                source[j + 1] in {"\\", frame.close_delim}
+                or (frame.is_paired and source[j + 1] == frame.open_delim)
             ):
                 j += 2
                 continue
-        if is_interp and c == "#" and j + 1 < n and source[j + 1] == "{":
-            is_dynamic = True
-            j, added = _scan_ruby_interp_expr(source, j + 2)
-            newlines += added
+        if frame.is_interp and c == "#" and j + 1 < n and source[j + 1] == "{":
+            frame.is_dynamic = True
+            stack.append(_RubyScanFrame(kind="interp", depth=1))
+            j += 2
             continue
-        if is_paired and c == open_delim:
-            depth += 1
+        if frame.is_paired and c == frame.open_delim:
+            frame.depth += 1
             j += 1
             continue
-        if c == close_delim:
-            depth -= 1
-            if depth == 0:
-                body = source[body_start:j]
+        if c == frame.close_delim:
+            frame.depth -= 1
+            if frame.depth == 0:
+                body_end = j
                 j += 1
-                if spec == "r":
+                if frame.spec == "r":
                     while j < n and source[j].isalpha():
                         j += 1
-                if is_dynamic:
-                    return j, "TEMPLATE_DYNAMIC", body, newlines
-                kind = "STRING" if spec in {"q", "Q", ""} else "RAW_STRING"
-                val = decode_c_string(body) if spec in {"Q", ""} else body
-                return j, kind, val, newlines
+                stack.pop()
+                if not stack:
+                    close_body_end = body_end
+                    closed = True
+                continue
             j += 1
             continue
         if c == "\n":
+            if stop_at_newline:
+                return j, n, newlines, False
             newlines += 1
         j += 1
 
-    body = source[body_start:n]
-    return n, ("TEMPLATE_DYNAMIC" if is_dynamic else "RAW_STRING"), body, newlines
+    return j, close_body_end, newlines, closed
+
+
+def _scan_ruby_interp_expr(source: str, start: int) -> tuple[int, int]:
+    """Scan inside Ruby `#{...}` interpolation until matching `}`."""
+    end_pos, _body_end, newlines, _closed = _scan_ruby_nested(
+        source, start, _RubyScanFrame(kind="interp", depth=1)
+    )
+    return end_pos, newlines
+
+
+def _scan_ruby_backtick(source: str, start: int) -> tuple[int, str, int]:
+    """Scan a Ruby backtick command literal `` `...` `` with escapes and `#{...}` interpolation."""
+    end_pos, body_end, newlines, _closed = _scan_ruby_nested(
+        source, start + 1, _RubyScanFrame(kind="backtick")
+    )
+    return end_pos, source[start + 1 : body_end], newlines
+
+
+def _scan_ruby_double_quote(source: str, start: int) -> tuple[int, str, str, int]:
+    frame = _RubyScanFrame(kind="dquote")
+    end_pos, body_end, newlines, _closed = _scan_ruby_nested(source, start + 1, frame)
+    raw = source[start + 1 : body_end]
+    if frame.is_dynamic:
+        return end_pos, "TEMPLATE_DYNAMIC", raw, newlines
+    return end_pos, "STRING", decode_c_string(raw), newlines
+
+
+def _try_ruby_percent_literal(
+    source: str,
+    start: int,
+    tokens: Sequence[Token] = (),
+    line: int | None = None,
+) -> tuple[int, str, str, int] | None:
+    """Match Ruby `%q(...)`, `%Q(...)`, `%w[...]`, `%W[...]`, `%r/.../`, `%x(...)`, `%i(...)`, `%I(...)`, `%s(...)`, `%(...)`."""
+    hdr = _parse_ruby_percent_header(source, start, tokens, line)
+    if hdr is None:
+        return None
+    spec, open_delim, close_delim, is_interp, is_paired, body_start = hdr
+    frame = _RubyScanFrame(
+        kind="percent",
+        depth=1,
+        spec=spec,
+        open_delim=open_delim,
+        close_delim=close_delim,
+        is_interp=is_interp,
+        is_paired=is_paired,
+    )
+    end_pos, body_end, newlines, closed = _scan_ruby_nested(source, body_start, frame)
+    body = source[body_start:body_end]
+    if frame.is_dynamic:
+        return end_pos, "TEMPLATE_DYNAMIC", body, newlines
+    if not closed:
+        return end_pos, "RAW_STRING", body, newlines
+    kind = "STRING" if spec in {"q", "Q", ""} else "RAW_STRING"
+    val = decode_c_string(body) if spec in {"Q", ""} else body
+    return end_pos, kind, val, newlines
 
 
 def _try_ruby_heredoc_opener(
@@ -408,6 +530,9 @@ def _tokenize_ruby(source: str) -> list[Token]:
     i = 0
     n = len(source)
     line = 1
+    no_regex_slash_before = -1
+    no_regex_rbracket_before = -1
+    no_regex_multiline_interp_before = -1
 
     while i < n:
         ch = source[i]
@@ -527,9 +652,12 @@ def _tokenize_ruby(source: str) -> list[Token]:
                 continue
 
         # Single-line regex literal `/.../`
-        if ch == "/" and _ruby_can_start_regex(tokens, source, i):
+        if ch == "/" and i >= no_regex_slash_before and _ruby_can_start_regex(tokens, source, i):
             j = i + 1
             in_class = False
+            saw_class = False
+            saw_interp = False
+            saw_multiline_interp = False
             closed = False
             regex_newlines = 0
             while j < n:
@@ -540,11 +668,26 @@ def _tokenize_ruby(source: str) -> list[Token]:
                     j += 2
                     continue
                 if c == "#" and j + 1 < n and source[j + 1] == "{":
-                    j, added = _scan_ruby_interp_expr(source, j + 2)
+                    saw_interp = True
+                    interp_end, _body_end, added, interp_closed = _scan_ruby_nested(
+                        source,
+                        j + 2,
+                        _RubyScanFrame(kind="interp", depth=1),
+                        stop_at_newline=(j < no_regex_multiline_interp_before),
+                    )
+                    if added > 0:
+                        saw_multiline_interp = True
+                    if not interp_closed:
+                        j = interp_end
+                        break
+                    j = interp_end
                     regex_newlines += added
                     continue
                 if c == "[":
+                    if j < no_regex_rbracket_before:
+                        break
                     in_class = True
+                    saw_class = True
                 elif c == "]":
                     in_class = False
                 elif c == "/" and not in_class:
@@ -561,6 +704,15 @@ def _tokenize_ruby(source: str) -> list[Token]:
                 line += regex_newlines
                 i = j
                 continue
+            if not saw_class and not saw_interp:
+                if j > no_regex_slash_before:
+                    no_regex_slash_before = j
+            if in_class and (not saw_interp or source.find("]", i + 1, j) == -1):
+                if j > no_regex_rbracket_before:
+                    no_regex_rbracket_before = j
+            if saw_multiline_interp:
+                if j > no_regex_multiline_interp_before:
+                    no_regex_multiline_interp_before = j
 
         # Symbols `:foo`, `:"foo"`, `:'foo'` (preserving `::`)
         if ch == ":" and not source.startswith("::", i):

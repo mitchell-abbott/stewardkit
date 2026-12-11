@@ -14,6 +14,7 @@ from typing import Any
 from stewardkit.config import (
     ConfigError,
     _atomic_write_text,
+    _is_symlink_or_junction,
     _validate_rel_path,
     assert_contained_path,
     load_config,
@@ -33,7 +34,7 @@ _GITHUB_SSH_RE = re.compile(
     re.IGNORECASE,
 )
 _ISSUE_URL_RE = re.compile(
-    r"(?:^|[\s`\[(])https?://[^\s)\]]+/issues/(\d+)(?:[/?#][^\s)\]]*)?"
+    r"(?:^|[\s`\[(])https?://[^\s`\[\]()]+/issues/(\d+)(?:[/?#][^\s`\[\]()]*+)?"
 )
 _ISSUE_HASH_RE = re.compile(r"(?:^|[\s`\[(])#(\d+)")
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -265,20 +266,20 @@ def parse_nits_text(text: str, *, path: Path, rel_posix: str, category: str) -> 
     header_cells: list[str] = []
     sep_cells: list[str] = []
     col_map: dict[str, int] = {}
-    in_fence_char = ""
-    in_fence_len = 0
+    in_fence_prefix = ""
 
     for idx in range(total - 1):
         raw_line = lines[idx]
         stripped_lead = raw_line.lstrip(" ")
         indent = len(raw_line) - len(stripped_lead)
 
-        if in_fence_char:
-            if indent <= 3 and stripped_lead.startswith(in_fence_char * in_fence_len):
-                rest = stripped_lead.lstrip(in_fence_char)
-                if not rest.strip():
-                    in_fence_char = ""
-                    in_fence_len = 0
+        if in_fence_prefix:
+            if (
+                indent <= 3
+                and stripped_lead.startswith(in_fence_prefix)
+                and not stripped_lead.lstrip(in_fence_prefix[0]).strip()
+            ):
+                in_fence_prefix = ""
             continue
 
         fm = _FENCE_OPEN_RE.match(raw_line)
@@ -286,8 +287,7 @@ def parse_nits_text(text: str, *, path: Path, rel_posix: str, category: str) -> 
             fence_seq = fm.group(1)
             info = fm.group(2)
             if not (fence_seq[0] == "`" and "`" in info):
-                in_fence_char = fence_seq[0]
-                in_fence_len = len(fence_seq)
+                in_fence_prefix = fence_seq
                 continue
 
         hdr = _split_md_table_row(raw_line)
@@ -459,7 +459,7 @@ def discover_nits_files(
     for child in sorted(nits_dir_abs.iterdir(), key=lambda p: p.name):
         if child.name.lower() == "readme.md":
             continue
-        if child.is_dir() and not child.is_symlink():
+        if child.is_dir() and not _is_symlink_or_junction(child):
             continue
         if child.suffix.lower() != ".md":
             continue
@@ -469,14 +469,14 @@ def discover_nits_files(
 
     if include_archive:
         archive_raw = nits_dir_abs / "archive"
-        if archive_raw.exists() or archive_raw.is_symlink():
+        if archive_raw.exists() or _is_symlink_or_junction(archive_raw):
             archive_dir = assert_contained_path(archive_raw, repo_root, allow_symlinks=False)
             if not archive_dir.is_dir():
                 raise ConfigError(f"nits archive path is not a directory: {archive_dir}")
             for child in sorted(archive_dir.iterdir(), key=lambda p: p.name):
                 if child.name.lower() == "readme.md":
                     continue
-                if child.is_dir() and not child.is_symlink():
+                if child.is_dir() and not _is_symlink_or_junction(child):
                     continue
                 if child.suffix.lower() != ".md":
                     continue

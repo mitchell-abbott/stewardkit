@@ -518,19 +518,19 @@ def _scan_contained_tests_doc_for_figures(
             parse_errors.append(f"{rel_file}: unable to read file: {exc}")
             continue
 
-        in_fence_char = ""
-        in_fence_len = 0
+        in_fence_prefix = ""
 
         for line_no, raw_line in enumerate(content.splitlines(), start=1):
             stripped_lead = raw_line.lstrip(" ")
             indent = len(raw_line) - len(stripped_lead)
 
-            if in_fence_char:
-                if indent <= 3 and stripped_lead.startswith(in_fence_char * in_fence_len):
-                    rest = stripped_lead.lstrip(in_fence_char)
-                    if not rest.strip():
-                        in_fence_char = ""
-                        in_fence_len = 0
+            if in_fence_prefix:
+                if (
+                    indent <= 3
+                    and stripped_lead.startswith(in_fence_prefix)
+                    and not stripped_lead.lstrip(in_fence_prefix[0]).strip()
+                ):
+                    in_fence_prefix = ""
                 continue
 
             fm = _FENCE_OPEN_RE.match(raw_line)
@@ -538,8 +538,7 @@ def _scan_contained_tests_doc_for_figures(
                 fence_seq = fm.group(1)
                 info = fm.group(2)
                 if not (fence_seq[0] == "`" and "`" in info):
-                    in_fence_char = fence_seq[0]
-                    in_fence_len = len(fence_seq)
+                    in_fence_prefix = fence_seq
                     continue
 
             if _HEADING_RE.match(raw_line):

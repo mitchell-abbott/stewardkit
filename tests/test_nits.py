@@ -7,12 +7,13 @@ from collections.abc import Sequence
 import json
 from pathlib import Path
 import subprocess
+import time
 from typing import Any
 
 import pytest
 
 from stewardkit.cli import main
-from stewardkit.config import ConfigError
+from stewardkit.config import ConfigError, _is_symlink_or_junction as real_is_symlink_or_junction
 from stewardkit.doctor import NITS_ARCHIVE_WARN_THRESHOLD, has_failures, run_doctor
 from stewardkit.installer import init_repo, install_global
 from stewardkit.nits import (
@@ -24,6 +25,7 @@ from stewardkit.nits import (
     classify_nit_status,
     compute_nit_fingerprint,
     count_nits,
+    discover_nits_files,
     extract_issue_number,
     format_nit_marker,
     parse_github_remote_url,
@@ -113,6 +115,29 @@ def test_nits_table_parsing_escaped_pipes_statuses_and_stable_fingerprints(tmp_p
     )
     assert extract_issue_number("—") is None
     assert extract_issue_number("foo#99") is None
+    assert extract_issue_number("[#42](https://github.com/o/r/issues/42)") == 42
+    assert extract_issue_number("`https://github.com/o/r/issues/42`") == 42
+
+    # 2b. SEC-L-3: `_ISSUE_URL_RE` stays strictly linear on repeated delimiter + scheme prefixes
+    for payload in (
+        "`https://x" * 10_000,
+        "(https://x" * 10_000,
+        "[https://x" * 10_000,
+    ):
+        t_url = time.monotonic()
+        assert extract_issue_number(payload) is None
+        assert time.monotonic() - t_url < 1.0
+
+    # 2c. SEC-M-1: Large backtick fence in `parse_nits_text` stays strictly linear
+    t_fence = time.monotonic()
+    parsed_big_fence = parse_nits_text(
+        "`" * 40_000 + "\n" + "x\n" * 10_000,
+        path=tmp_path / "big_fence.md",
+        rel_posix="docs/nits/big_fence.md",
+        category="coverage",
+    )
+    assert time.monotonic() - t_fence < 1.0
+    assert not parsed_big_fence.has_table
 
     # 3. 3-column table with escaped `\|`, prose prefix, and trailing suffix preserved byte-faithfully
     three_col_md = (
@@ -291,6 +316,7 @@ def test_nits_table_parsing_escaped_pipes_statuses_and_stable_fingerprints(tmp_p
 def test_nits_archive_moves_resolved_and_closed_rows_idempotently_with_dry_run_and_symlink_guards(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = tmp_path / "repo"
     init_repo(repo, scaffold_docs=True)
@@ -413,6 +439,63 @@ def test_nits_archive_moves_resolved_and_closed_rows_idempotently_with_dry_run_a
 
     with pytest.raises(ConfigError):
         archive_nits(repo, nits_dir="../outside")
+
+    # 6. I-1: Mocked Windows NTFS junctions fail closed for BOTH a broken `docs/nits/archive`
+    #    junction and a live `.md`-named directory junction (under `docs/nits/` and `docs/nits/archive/`)
+    junc_repo = tmp_path / "ntfs_junction_repo"
+    init_repo(junc_repo, scaffold_docs=True)
+    junc_nits = junc_repo / "docs" / "nits"
+
+    # 6a. Broken `docs/nits/archive` junction (does not exist(), is_symlink() is False, only junction helper True)
+    broken_archive_junc = junc_nits / "archive"
+    assert not broken_archive_junc.exists()
+    assert not broken_archive_junc.is_symlink()
+
+    def _fake_broken_archive_junc(p: Path) -> bool:
+        if p == broken_archive_junc or p == broken_archive_junc.resolve():
+            return True
+        return real_is_symlink_or_junction(p)
+
+    monkeypatch.setattr("stewardkit.nits._is_symlink_or_junction", _fake_broken_archive_junc)
+    monkeypatch.setattr("stewardkit.config._is_symlink_or_junction", _fake_broken_archive_junc)
+    with pytest.raises(ConfigError, match="junction"):
+        discover_nits_files(junc_repo, junc_nits, include_archive=True)
+    monkeypatch.undo()
+
+    # 6b. Live `.md`-named directory junction under `docs/nits/` (`is_dir()` True, `is_symlink()` False)
+    live_md_dir_junc = junc_nits / "evil_dir.md"
+    live_md_dir_junc.mkdir()
+    assert live_md_dir_junc.is_dir() and not live_md_dir_junc.is_symlink()
+
+    def _fake_live_md_dir_junc(p: Path) -> bool:
+        if p == live_md_dir_junc or p == live_md_dir_junc.resolve():
+            return True
+        return real_is_symlink_or_junction(p)
+
+    monkeypatch.setattr("stewardkit.nits._is_symlink_or_junction", _fake_live_md_dir_junc)
+    monkeypatch.setattr("stewardkit.config._is_symlink_or_junction", _fake_live_md_dir_junc)
+    with pytest.raises(ConfigError, match="junction"):
+        discover_nits_files(junc_repo, junc_nits, include_archive=False)
+    with pytest.raises(ConfigError, match="junction"):
+        archive_nits(junc_repo)
+    monkeypatch.undo()
+    live_md_dir_junc.rmdir()
+
+    # 6c. Live `.md`-named directory junction under `docs/nits/archive/`
+    (junc_nits / "archive").mkdir()
+    live_arch_md_junc = junc_nits / "archive" / "evil_arch.md"
+    live_arch_md_junc.mkdir()
+
+    def _fake_live_arch_md_junc(p: Path) -> bool:
+        if p == live_arch_md_junc or p == live_arch_md_junc.resolve():
+            return True
+        return real_is_symlink_or_junction(p)
+
+    monkeypatch.setattr("stewardkit.nits._is_symlink_or_junction", _fake_live_arch_md_junc)
+    monkeypatch.setattr("stewardkit.config._is_symlink_or_junction", _fake_live_arch_md_junc)
+    with pytest.raises(ConfigError, match="junction"):
+        discover_nits_files(junc_repo, junc_nits, include_archive=True)
+    monkeypatch.undo()
 
 
 def test_nits_sync_github_creates_links_closes_backfills_and_supports_no_write_mode(

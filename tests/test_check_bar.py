@@ -1256,6 +1256,31 @@ def test_lexer_doc_reader_quote_masking_and_perl_powershell_tightening(tmp_path:
     assert by_lang["Rust"].doc_ref == "README.md"
     assert by_lang["Go"].doc_ref == "docs/intent.md"
 
+    # CR-1: Rust raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`) work uniformly across comment
+    # stripping, quote extraction, and quote masking (trailing `\`, embedded `"` + temp_dir, raw doc path)
+    rust_raw_repo = tmp_path / "rust_raw_repo"
+    rust_raw_tests = rust_raw_repo / "tests"
+    rust_raw_tests.mkdir(parents=True)
+    (rust_raw_tests / "raw_strings_test.rs").write_text(
+        "#[test]\n"
+        "fn reads_with_rust_raw_strings() {\n"
+        '    let _ = r#"\\"#; let _ = std::fs::read_to_string("README.md");\n'
+        '    let _ = br#"\\"#; let _ = std::fs::read_to_string("README.md");\n'
+        '    let _ = cr#"\\"#; let _ = std::fs::read_to_string("README.md");\n'
+        '    let _ = br#"a " temp_dir"#; let _ = std::fs::read_to_string("README.md");\n'
+        '    let _ = std::fs::read_to_string(r#"README.md"#);\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    rust_raw_findings = find_doc_reader_tests(rust_raw_repo)
+    assert [(f.line, f.doc_ref) for f in rust_raw_findings] == [
+        (3, "README.md"),
+        (4, "README.md"),
+        (5, "README.md"),
+        (6, "README.md"),
+        (7, "README.md"),
+    ]
+
 
 def test_check_bar_protected_files_untracked_dirs_merge_base_and_ignorecase(
     tmp_path: Path,
@@ -1461,6 +1486,30 @@ def test_bar_and_doc_reader_scanners_stay_linear_on_pathological_inputs(tmp_path
     t4 = time.monotonic()
     assert find_doc_reader_tests(interp_repo) == []
     assert time.monotonic() - t4 < 1.0
+
+    # 6. SEC-M-1: Large backtick fence in `docs/tests.md` stays strictly linear
+    fence_repo = tmp_path / "fence_perf"
+    (fence_repo / "docs").mkdir(parents=True)
+    (fence_repo / "docs" / "tests.md").write_text(
+        "`" * 40_000 + "\n" + "x\n" * 10_000,
+        encoding="utf-8",
+    )
+    t5 = time.monotonic()
+    fence_violations, fence_errors = scan_tests_doc_for_figures(fence_repo, "docs/tests.md")
+    assert time.monotonic() - t5 < 1.0
+    assert fence_violations == []
+    assert fence_errors == []
+
+    # 7. CR-1: Unclosed Rust raw string and hash-run prefixes stay strictly linear
+    rust_perf_repo = tmp_path / "rust_raw_perf"
+    (rust_perf_repo / "tests").mkdir(parents=True)
+    (rust_perf_repo / "tests" / "raw_unclosed_test.rs").write_text(
+        'let a = r#"' + ('br#"' * 10_000) + "\n",
+        encoding="utf-8",
+    )
+    t6 = time.monotonic()
+    assert find_doc_reader_tests(rust_perf_repo) == []
+    assert time.monotonic() - t6 < 1.0
 
 
 def test_cli_check_tests_sanitization_and_bounded_regular_file_reader(

@@ -463,6 +463,12 @@ def _skip_nested_flow_collection(text: str, start: int) -> int:
     return n
 
 
+_YAML_FLOW_INDICATORS: frozenset[str] = frozenset({",", "{", "}", "[", "]"})
+_YAML_FLOW_COLON_FOLLOWERS: frozenset[str] = (
+    frozenset({" ", "\t", "\n", "\r"}) | _YAML_FLOW_INDICATORS
+)
+
+
 def _scan_flow_plain(
     text: str,
     start: int,
@@ -480,7 +486,7 @@ def _scan_flow_plain(
         if (
             stop_on_colon
             and c == ":"
-            and (j + 1 == n or text[j + 1] in {" ", "\t", "\n", "\r", ",", "}", "]"})
+            and (j + 1 == n or text[j + 1] in _YAML_FLOW_COLON_FOLLOWERS)
         ):
             break
         if c == "#" and j > start and text[j - 1] in {" ", "\t", "\n", "\r"}:
@@ -524,7 +530,7 @@ def _extract_it_from_flow_mapping(text: str, start: int) -> tuple[str | None, in
         elif text[pos] in {"{", "["}:
             pos = _skip_nested_flow_collection(text, pos)
         else:
-            key, pos = _scan_flow_plain(text, pos, frozenset({",", "}", "]"}), stop_on_colon=True)
+            key, pos = _scan_flow_plain(text, pos, _YAML_FLOW_INDICATORS, stop_on_colon=True)
 
         pos = _skip_flow_ws_and_comments(text, pos)
         if pos < n and text[pos] == ":":
@@ -541,7 +547,7 @@ def _extract_it_from_flow_mapping(text: str, start: int) -> tuple[str | None, in
                     pos = _skip_nested_flow_collection(text, pos)
                     val = ""
                 else:
-                    val, pos = _scan_flow_plain(text, pos, frozenset({",", "}", "]"}))
+                    val, pos = _scan_flow_plain(text, pos, _YAML_FLOW_INDICATORS)
                 if val:
                     found_it = val
             else:
@@ -552,7 +558,7 @@ def _extract_it_from_flow_mapping(text: str, start: int) -> tuple[str | None, in
                 elif text[pos] in {"{", "["}:
                     pos = _skip_nested_flow_collection(text, pos)
                 else:
-                    _v, pos = _scan_flow_plain(text, pos, frozenset({",", "}", "]"}))
+                    _v, pos = _scan_flow_plain(text, pos, _YAML_FLOW_INDICATORS)
             continue
 
         if pos == prev_pos:
@@ -596,7 +602,7 @@ def _extract_flow_tests_sequence(text: str) -> list[str]:
         if text[pos] == "'":
             _v, pos = _scan_flow_single_quoted(text, pos)
             continue
-        _v, pos = _scan_flow_plain(text, pos, frozenset({",", "]"}))
+        _v, pos = _scan_flow_plain(text, pos, _YAML_FLOW_INDICATORS)
         if pos == prev_pos:
             pos += 1
 

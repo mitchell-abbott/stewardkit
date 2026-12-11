@@ -447,6 +447,21 @@ tests: []
         "recovered after marker",
     ]
 
+    # CR-2: Compact flow mappings without space after `:` before `{` or `[`
+    compact_flow = tmp_path / "compact_flow_test.yaml"
+    compact_flow.write_text(
+        "tests:\n"
+        '  - {set:{replicas: 2}, it: "renders compact flow"}\n'
+        "---\n"
+        'tests: [{asserts:[{equal: {path: spec.replicas, value: 2}}], it: "first"}, {it: "second"}]\n',
+        encoding="utf-8",
+    )
+    assert discover_helm_tests(compact_flow).literal_tests == [
+        "renders compact flow",
+        "first",
+        "second",
+    ]
+
 
 def test_check_tests_parity_end_to_end_across_all_iac_and_policy_languages(
     tmp_path: Path,
