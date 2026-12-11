@@ -45,9 +45,7 @@ from stewardkit.harnesses import (
 )
 from stewardkit.markers import MarkerError, remove_managed_block, upsert_managed_block
 from stewardkit.scaffold_ci import (
-    CI_WORKFLOW_REL,
     scaffold_ci as run_scaffold_ci,
-    validate_scaffold_ci_paths,
     validate_workflow_branch,
 )
 from stewardkit.templates import (
@@ -1438,7 +1436,14 @@ def init_repo(
         for rel_doc, _content in scaffolds:
             assert_contained_path(root / rel_doc, root, allow_symlinks=False)
         if scaffold_ci:
-            validate_scaffold_ci_paths(root, (CI_WORKFLOW_REL,))
+            run_scaffold_ci(
+                root,
+                with_check_bar=False,
+                with_sync_nits=False,
+                force=force,
+                dry_run=True,
+                cfg=cfg,
+            )
         for target in repo_targets(cfg):
             target_abs = assert_contained_path(root / target.rel_path, root, allow_symlinks=False)
             if target_abs.exists() and not target_abs.is_file():

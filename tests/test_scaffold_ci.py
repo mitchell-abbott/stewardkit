@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
+from stewardkit import config as config_mod
+from stewardkit import scaffold_ci as scaffold_ci_mod
 from stewardkit.cli import main
-from stewardkit.config import CONFIG_FILENAME
+from stewardkit.config import (
+    CONFIG_FILENAME,
+    ConfigError,
+    WorkflowConfig,
+    assert_contained_path,
+    resolve_path_strict_cycles,
+)
 from stewardkit.installer import init_repo
 from stewardkit.scaffold_ci import (
     CI_WORKFLOW_REL,
@@ -19,6 +31,10 @@ from stewardkit.scaffold_ci import (
     PINNED_SETUP_UV_ACTION,
     SYNC_NITS_WORKFLOW_REL,
     ScaffoldCIError,
+    _MAX_WORKFLOW_READ_BYTES,
+    _read_regular_bytes_bounded,
+    _validate_nits_dir_for_workflow,
+    render_sync_nits_workflow,
     scaffold_ci,
     validate_workflow_branch,
 )
@@ -289,6 +305,27 @@ def test_scaffold_ci_validates_branch_project_mode_and_symlink_containment(tmp_p
         scaffold_ci(global_repo)
     assert not (global_repo / ".github").exists()
 
+    # API-level Project Mode enforcement (SEC-L-2): explicit non-project cfg rejected.
+    for non_project_mode in ("global", "excluded"):
+        for dry_run_flag in (False, True):
+            with pytest.raises(ScaffoldCIError, match="Project Mode"):
+                scaffold_ci(
+                    global_repo,
+                    dry_run=dry_run_flag,
+                    cfg=WorkflowConfig(mode=non_project_mode),
+                )
+    assert not (global_repo / ".github").exists()
+
+    with pytest.raises(ScaffoldCIError, match="WorkflowConfig"):
+        scaffold_ci(global_repo, cfg="not-a-config")  # type: ignore[arg-type]
+
+    # Workflow path existing as a directory fails closed (runs before any symlink skip).
+    repo_dir_leaf = tmp_path / "repo_dir_leaf"
+    init_repo(repo_dir_leaf, harnesses=["claude"])
+    (repo_dir_leaf / CI_WORKFLOW_REL).mkdir(parents=True)
+    with pytest.raises(ScaffoldCIError, match="not a regular file"):
+        scaffold_ci(repo_dir_leaf, force=True)
+
     outside = tmp_path / "outside_target"
     outside.mkdir()
     sentinel = outside / "sentinel.yml"
@@ -331,13 +368,6 @@ def test_scaffold_ci_validates_branch_project_mode_and_symlink_containment(tmp_p
             with pytest.raises(ScaffoldCIError, match="symlink"):
                 scaffold_ci(repo_file_link, dry_run=dry_run_flag, force=force_flag)
     assert sentinel.read_text(encoding="utf-8") == "UNTOUCHED\n"
-
-    # 4. Workflow path existing as a directory fails closed.
-    repo_dir_leaf = tmp_path / "repo_dir_leaf"
-    init_repo(repo_dir_leaf, harnesses=["claude"])
-    (repo_dir_leaf / CI_WORKFLOW_REL).mkdir(parents=True)
-    with pytest.raises(ScaffoldCIError, match="not a regular file"):
-        scaffold_ci(repo_dir_leaf, force=True)
 
 
 def test_init_with_scaffold_ci_and_cli_table_json_output(
@@ -384,25 +414,17 @@ def test_init_with_scaffold_ci_and_cli_table_json_output(
     assert ci_file.is_file()
     assert 'branches: ["develop"]' in ci_file.read_text(encoding="utf-8")
 
-    # 3. `init --scaffold-ci` fails closed BEFORE writing .stewardkit.toml on symlinked .github/workflows.
-    outside = tmp_path / "outside_init"
-    outside.mkdir()
-    sym_repo = tmp_path / "init_symlink_repo"
-    (sym_repo / ".github").mkdir(parents=True)
-    try:
-        (sym_repo / ".github" / "workflows").symlink_to(outside, target_is_directory=True)
-    except OSError as exc:
-        pytest.skip(f"symlinks unavailable in this environment: {exc}")
+    # 3. `init --scaffold-ci` fails closed BEFORE writing .stewardkit.toml on oversized workflow (N2).
+    oversized_init_repo = tmp_path / "init_oversized_wf_repo"
+    oversized_wf = oversized_init_repo / CI_WORKFLOW_REL
+    oversized_wf.parent.mkdir(parents=True)
+    oversized_wf.write_bytes(b"x" * (_MAX_WORKFLOW_READ_BYTES + 1))
+    with pytest.raises(ScaffoldCIError, match="unable to read existing workflow"):
+        init_repo(oversized_init_repo, harnesses=["claude"], scaffold_ci=True, force=True)
+    assert not (oversized_init_repo / CONFIG_FILENAME).exists()
 
-    rc_sym = main(["init", str(sym_repo), "--harnesses", "claude", "--scaffold-ci", "--json"])
-    assert rc_sym == 1
-    err_sym = json.loads(capsys.readouterr().out)
-    assert err_sym["ok"] is False
-    assert "symlink" in err_sym["error"].lower()
-    assert not (sym_repo / CONFIG_FILENAME).exists()
-    assert not (outside / "stewardkit-ci.yml").exists()
-
-    # 4. `stewardkit scaffold-ci` CLI human table and --json outputs + exit codes 0/1.
+    # 4. `stewardkit scaffold-ci` CLI human table and --json outputs + exit codes 0/1
+    #    (runs before any symlink skip so Windows without symlink privilege still executes these).
     cli_repo = tmp_path / "cli_scaffold_repo"
     init_repo(cli_repo, harnesses=["claude"], default_branch="main")
 
@@ -447,3 +469,270 @@ def test_init_with_scaffold_ci_and_cli_table_json_output(
     captured_bad = capsys.readouterr()
     assert "FAIL" in captured_bad.err
     assert "scaffold-ci" in captured_bad.err
+
+    # 5. `init --scaffold-ci` fails closed BEFORE writing .stewardkit.toml on symlinked .github/workflows.
+    outside = tmp_path / "outside_init"
+    outside.mkdir()
+    sym_repo = tmp_path / "init_symlink_repo"
+    (sym_repo / ".github").mkdir(parents=True)
+    try:
+        (sym_repo / ".github" / "workflows").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable in this environment: {exc}")
+
+    rc_sym = main(["init", str(sym_repo), "--harnesses", "claude", "--scaffold-ci", "--json"])
+    assert rc_sym == 1
+    err_sym = json.loads(capsys.readouterr().out)
+    assert err_sym["ok"] is False
+    assert "symlink" in err_sym["error"].lower()
+    assert not (sym_repo / CONFIG_FILENAME).exists()
+    assert not (outside / "stewardkit-ci.yml").exists()
+
+
+def test_scaffold_ci_validates_nits_dir_and_bounded_regular_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Strict docs.nits_dir validation (CR-1 + SEC-M-1).
+    invalid_nits_dirs = [
+        "/etc/nits",
+        r"\\server\share\nits",
+        "C:/nits",
+        "C:nits",
+        "foo:bar",
+        ".",
+        "./docs/nits",
+        "docs/./nits",
+        "docs//nits",
+        "//",
+        "docs/*",
+        "docs/?",
+        "docs/a+b",
+        "!docs/nits",
+        "docs/[a]",
+        "docs/${{ github.ref }}",
+        "\tdocs/nits",
+        "docs/nits\x1b",
+        "docs/nits\x7f",
+        "docs/nits\x85",
+        "docs/nits\u2028",
+        "docs/nits\u2029",
+    ]
+    base_repo = tmp_path / "nits_validation_repo"
+    base_repo.mkdir()
+    for bad_dir in invalid_nits_dirs:
+        bad_cfg = WorkflowConfig(mode="project")
+        bad_cfg.docs.nits_dir = bad_dir
+        with pytest.raises(ScaffoldCIError, match="nits_dir"):
+            _validate_nits_dir_for_workflow(bad_cfg)
+        with pytest.raises(ScaffoldCIError, match="nits_dir"):
+            render_sync_nits_workflow(bad_cfg, base_branch="main")
+        with pytest.raises(ScaffoldCIError, match="nits_dir"):
+            scaffold_ci(base_repo, with_sync_nits=True, cfg=bad_cfg)
+    assert not (base_repo / ".github").exists()
+
+    valid_cases = [
+        ("docs/nits", "docs/nits"),
+        ("custom/nits-log", "custom/nits-log"),
+        ("docs/nits/", "docs/nits"),
+    ]
+    for raw_dir, expected in valid_cases:
+        ok_cfg = WorkflowConfig(mode="project")
+        ok_cfg.docs.nits_dir = raw_dir
+        assert _validate_nits_dir_for_workflow(ok_cfg) == expected
+        rendered = render_sync_nits_workflow(ok_cfg, base_branch="main")
+        assert f'paths: ["{expected}/**"]' in rendered
+
+    # 2. Bounded regular-file reader rejects oversized workflows (SEC-M-2).
+    big_repo = tmp_path / "oversized_wf_repo"
+    init_repo(big_repo, harnesses=["claude"])
+    big_wf = big_repo / CI_WORKFLOW_REL
+    big_wf.parent.mkdir(parents=True, exist_ok=True)
+    big_wf.write_bytes(b"a" * (_MAX_WORKFLOW_READ_BYTES + 1))
+
+    for dry_run_flag in (True, False):
+        for force_flag in (False, True):
+            with pytest.raises(ScaffoldCIError, match="unable to read existing workflow"):
+                scaffold_ci(big_repo, dry_run=dry_run_flag, force=force_flag)
+
+    # Also test chunked streaming overflow when fstat reports st_size=0.
+    stream_file = tmp_path / "stream_overflow.yml"
+    stream_file.write_bytes(b"z" * 128)
+    real_fstat = os.fstat
+
+    def _zero_size_fstat(fd: int) -> object:
+        st = real_fstat(fd)
+        return SimpleNamespace(st_mode=st.st_mode, st_size=0)
+
+    monkeypatch.setattr(scaffold_ci_mod.os, "fstat", _zero_size_fstat)
+    with pytest.raises(OSError) as stream_exc:
+        _read_regular_bytes_bounded(stream_file, max_bytes=64)
+    assert stream_exc.value.errno == errno.EFBIG
+    monkeypatch.undo()
+
+    # 3. Cross-platform mocked os.fstat returning S_IFIFO rejected fail-closed.
+    fifo_mock_repo = tmp_path / "fifo_mock_repo"
+    init_repo(fifo_mock_repo, harnesses=["claude"])
+    mock_wf = fifo_mock_repo / CI_WORKFLOW_REL
+    mock_wf.parent.mkdir(parents=True, exist_ok=True)
+    mock_wf.write_text("# placeholder\n", encoding="utf-8")
+
+    def _fifo_fstat(_fd: int) -> object:
+        return SimpleNamespace(st_mode=stat.S_IFIFO | 0o600, st_size=0)
+
+    monkeypatch.setattr(scaffold_ci_mod.os, "fstat", _fifo_fstat)
+    with pytest.raises(ScaffoldCIError, match="non-regular file"):
+        scaffold_ci(fifo_mock_repo, force=True)
+    monkeypatch.undo()
+
+    # 4. Real POSIX FIFO rejected immediately without blocking.
+    if hasattr(os, "mkfifo"):
+        fifo_repo = tmp_path / "real_fifo_repo"
+        init_repo(fifo_repo, harnesses=["claude"])
+        fifo_path = fifo_repo / CI_WORKFLOW_REL
+        fifo_path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(fifo_path)
+
+        with pytest.raises(OSError) as fifo_err:
+            _read_regular_bytes_bounded(fifo_path, nofollow=True)
+        assert fifo_err.value.errno == errno.EINVAL
+
+        with pytest.raises(ScaffoldCIError, match="not a regular file"):
+            scaffold_ci(fifo_repo, force=True)
+
+    # 5. Direct O_NOFOLLOW symlink rejection on read (runs last before potential skip).
+    if hasattr(os, "O_NOFOLLOW"):
+        target_file = tmp_path / "real_workflow.yml"
+        target_file.write_text("name: real\n", encoding="utf-8")
+        link_file = tmp_path / "link_workflow.yml"
+        try:
+            link_file.symlink_to(target_file)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable in this environment: {exc}")
+
+        with pytest.raises(OSError) as link_err:
+            _read_regular_bytes_bounded(link_file, nofollow=True)
+        assert link_err.value.errno == errno.ELOOP
+
+
+def test_windows_ntfs_junction_containment_and_cycle_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _FakeOsPath:
+        def __init__(self, real_path: object, isjunction: object) -> None:
+            self._real = real_path
+            self.isjunction = isjunction
+
+        def __getattr__(self, item: str) -> object:
+            return getattr(self._real, item)
+
+    class _FakeNtOs:
+        name = "nt"
+
+        def __init__(
+            self,
+            real_os: object,
+            lstat_fn: object,
+            path_mod: object,
+            readlink_fn: object | None = None,
+        ) -> None:
+            self._real = real_os
+            self.lstat = lstat_fn
+            self.path = path_mod
+            if readlink_fn is not None:
+                self.readlink = readlink_fn
+
+        def __getattr__(self, item: str) -> object:
+            return getattr(self._real, item)
+
+    real_lstat = os.lstat
+    real_readlink = os.readlink
+    mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+    # 1. Python 3.11 Windows parity: os.path.isjunction=None, st_reparse_tag=0xA0000003.
+    repo_311 = tmp_path / "win311_junction_repo"
+    init_repo(repo_311, harnesses=["claude"])
+    wf_dir_311 = repo_311 / ".github" / "workflows"
+    wf_dir_311.mkdir(parents=True)
+    wf_dir_311_key = os.path.normcase(os.fspath(wf_dir_311.resolve()))
+
+    def _lstat_reparse_junction(path: object) -> object:
+        if os.path.normcase(os.fspath(path)) == wf_dir_311_key:
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=mount_point_tag)
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        config_mod,
+        "os",
+        _FakeNtOs(os, _lstat_reparse_junction, _FakeOsPath(os.path, None)),
+    )
+    with pytest.raises(ConfigError, match="symlink"):
+        assert_contained_path(repo_311 / CI_WORKFLOW_REL, repo_311, allow_symlinks=False)
+    with pytest.raises(ScaffoldCIError, match="junction"):
+        scaffold_ci(repo_311)
+    assert not (repo_311 / CI_WORKFLOW_REL).exists()
+    monkeypatch.undo()
+
+    # 2. Python 3.12+ Windows path: os.path.isjunction returns True while st_reparse_tag=0.
+    def _lstat_no_reparse(path: object) -> object:
+        if os.path.normcase(os.fspath(path)) == wf_dir_311_key:
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0)
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    def _isjunction_true(path: object) -> bool:
+        return os.path.normcase(os.fspath(path)) == wf_dir_311_key
+
+    monkeypatch.setattr(
+        config_mod,
+        "os",
+        _FakeNtOs(os, _lstat_no_reparse, _FakeOsPath(os.path, _isjunction_true)),
+    )
+    with pytest.raises(ConfigError, match="junction"):
+        assert_contained_path(repo_311 / CI_WORKFLOW_REL, repo_311, allow_symlinks=False)
+    with pytest.raises(ScaffoldCIError, match="symlink"):
+        scaffold_ci(repo_311)
+    assert not (repo_311 / CI_WORKFLOW_REL).exists()
+    monkeypatch.undo()
+
+    # 3. resolve_path_strict_cycles recognizes st_reparse_tag junctions when isjunction is None.
+    junc_dir = tmp_path / "win_junc_dir"
+    junc_dir.mkdir()
+    junc_dir_resolved = junc_dir.resolve()
+    junc_key = os.path.normcase(os.fspath(junc_dir_resolved))
+
+    target_dir = tmp_path / "win_junc_target"
+    target_dir.mkdir()
+    target_dir_resolved = target_dir.resolve()
+
+    def _lstat_cycle_junc(path: object) -> object:
+        if os.path.normcase(os.fspath(path)) == junc_key:
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=mount_point_tag)
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    def _readlink_self(path: object) -> str:
+        if os.path.normcase(os.fspath(path)) == junc_key:
+            return os.fspath(junc_dir_resolved)
+        return real_readlink(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        config_mod,
+        "os",
+        _FakeNtOs(os, _lstat_cycle_junc, _FakeOsPath(os.path, None), _readlink_self),
+    )
+    with pytest.raises(OSError) as loop_err:
+        resolve_path_strict_cycles(junc_dir_resolved / "missing_leaf")
+    assert loop_err.value.errno == errno.ELOOP
+    monkeypatch.undo()
+
+    def _readlink_redirect(path: object) -> str:
+        if os.path.normcase(os.fspath(path)) == junc_key:
+            return os.fspath(target_dir_resolved)
+        return real_readlink(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        config_mod,
+        "os",
+        _FakeNtOs(os, _lstat_cycle_junc, _FakeOsPath(os.path, None), _readlink_redirect),
+    )
+    assert resolve_path_strict_cycles(junc_dir_resolved / "missing_leaf") == (
+        target_dir_resolved / "missing_leaf"
+    )

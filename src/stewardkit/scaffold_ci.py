@@ -8,15 +8,20 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import errno
 import json
+import os
 from pathlib import Path
 import re
+import stat
 
 from stewardkit.config import (
     CONFIG_FILENAME,
     ConfigError,
     WorkflowConfig,
     _atomic_write_text,
+    _is_anchored_path,
+    _is_symlink_or_junction,
     assert_contained_path,
     load_config,
     resolve_path_strict_cycles,
@@ -29,6 +34,8 @@ CI_WORKFLOW_REL = ".github/workflows/stewardkit-ci.yml"
 SYNC_NITS_WORKFLOW_REL = ".github/workflows/stewardkit-sync-nits.yml"
 
 _WORKFLOW_BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]+", re.ASCII)
+_NITS_DIR_FORBIDDEN_CHARS = frozenset("*?+![]${}")
+_MAX_WORKFLOW_READ_BYTES = 1024 * 1024
 
 
 class ScaffoldCIError(RuntimeError):
@@ -93,12 +100,80 @@ def _validate_nits_dir_for_workflow(cfg: WorkflowConfig) -> str:
         raise ScaffoldCIError(
             'cannot scaffold sync-nits workflow when docs.nits_dir is disabled ("")'
         )
-    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+    if any(
+        ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch in ("\u2028", "\u2029")
+        for ch in raw
+    ):
         raise ScaffoldCIError(f"invalid docs.nits_dir value for workflow: {raw!r}")
-    cleaned = raw.strip().replace("\\", "/").strip("/")
-    if not cleaned or cleaned.startswith("/") or ".." in cleaned.split("/"):
+    stripped = raw.strip()
+    if _is_anchored_path(stripped):
         raise ScaffoldCIError(f"invalid docs.nits_dir value for workflow: {raw!r}")
-    return cleaned
+    normalized = stripped.replace("\\", "/")
+    if "//" in normalized:
+        raise ScaffoldCIError(f"invalid docs.nits_dir value for workflow: {raw!r}")
+    normalized = normalized.rstrip("/")
+    if not normalized:
+        raise ScaffoldCIError(f"invalid docs.nits_dir value for workflow: {raw!r}")
+    for seg in normalized.split("/"):
+        if (
+            not seg
+            or seg in {".", ".."}
+            or ":" in seg
+            or any(ch in _NITS_DIR_FORBIDDEN_CHARS for ch in seg)
+        ):
+            raise ScaffoldCIError(f"invalid docs.nits_dir value for workflow: {raw!r}")
+    return normalized
+
+
+def _read_regular_bytes_bounded(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    nofollow: bool = True,
+) -> bytes:
+    """Read a regular file up to `max_bytes` via non-blocking `O_NOFOLLOW` descriptor I/O."""
+    limit = _MAX_WORKFLOW_READ_BYTES if max_bytes is None else max_bytes
+    if limit < 0:
+        raise ValueError(f"max_bytes must be non-negative (got {limit})")
+
+    nofollow_flag = getattr(os, "O_NOFOLLOW", 0) if nofollow else 0
+    if nofollow and nofollow_flag == 0 and _is_symlink_or_junction(path):
+        raise OSError(errno.ELOOP, "Refusing to follow symlink or junction", os.fspath(path))
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+        | nofollow_flag
+    )
+    fd = os.open(os.fspath(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing to read non-regular file", os.fspath(path))
+        if st.st_size > limit:
+            raise OSError(
+                errno.EFBIG,
+                f"File exceeds maximum allowed size ({limit} bytes)",
+                os.fspath(path),
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise OSError(
+                    errno.EFBIG,
+                    f"File exceeds maximum allowed size ({limit} bytes)",
+                    os.fspath(path),
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def validate_scaffold_ci_paths(repo_root: Path, rel_paths: Sequence[str]) -> list[Path]:
@@ -331,14 +406,24 @@ def scaffold_ci(
 
     if cfg is None:
         cfg_candidate = root / CONFIG_FILENAME
-        if not (cfg_candidate.exists() or cfg_candidate.is_symlink()):
+        if not (cfg_candidate.exists() or _is_symlink_or_junction(cfg_candidate)):
             raise ScaffoldCIError(
                 f"missing {CONFIG_FILENAME}; scaffold-ci requires Project Mode — "
                 "run `stewardkit init` first"
             )
         config = load_config(root, include_local=False, include_user=False)
     else:
+        if not isinstance(cfg, WorkflowConfig):
+            raise ScaffoldCIError(
+                f"cfg must be a WorkflowConfig instance (got {type(cfg).__name__})"
+            )
         config = cfg
+
+    if config.mode != "project":
+        raise ScaffoldCIError(
+            f"scaffold-ci requires Project Mode (got mode={config.mode!r}); "
+            "run `stewardkit init` first"
+        )
 
     raw_branch = base_branch if base_branch is not None else config.git.default_branch
     effective_branch = validate_workflow_branch(raw_branch)
@@ -376,12 +461,14 @@ def scaffold_ci(
 
     for (rel_path, content), target in zip(planned, resolved_targets, strict=True):
         desired_bytes = content.encode("utf-8")
-        if target.exists():
-            try:
-                existing_bytes = target.read_bytes()
-            except OSError as exc:
-                raise ScaffoldCIError(f"unable to read existing workflow {rel_path}: {exc}") from exc
+        try:
+            existing_bytes: bytes | None = _read_regular_bytes_bounded(target, nofollow=True)
+        except FileNotFoundError:
+            existing_bytes = None
+        except OSError as exc:
+            raise ScaffoldCIError(f"unable to read existing workflow {rel_path}: {exc}") from exc
 
+        if existing_bytes is not None:
             if existing_bytes == desired_bytes:
                 actions.append(
                     ScaffoldAction(
