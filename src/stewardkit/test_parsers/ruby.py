@@ -530,8 +530,9 @@ def _tokenize_ruby(source: str) -> list[Token]:
     i = 0
     n = len(source)
     line = 1
-    no_regex_slash_before = -1
-    no_regex_rbracket_before = -1
+    # Lazy 2-state memoization for failed speculative regex scans:
+    # bit 1 = failed with in_class=False, bit 2 = failed with in_class=True
+    failed_regex_states: bytearray | None = None
     no_regex_multiline_interp_before = -1
 
     while i < n:
@@ -652,15 +653,18 @@ def _tokenize_ruby(source: str) -> list[Token]:
                 continue
 
         # Single-line regex literal `/.../`
-        if ch == "/" and i >= no_regex_slash_before and _ruby_can_start_regex(tokens, source, i):
+        if ch == "/" and _ruby_can_start_regex(tokens, source, i):
             j = i + 1
             in_class = False
-            saw_class = False
-            saw_interp = False
             saw_multiline_interp = False
             closed = False
             regex_newlines = 0
+            visited: list[tuple[int, int]] = []
             while j < n:
+                bit = 2 if in_class else 1
+                if failed_regex_states is not None and (failed_regex_states[j] & bit):
+                    break
+                visited.append((j, bit))
                 c = source[j]
                 if c == "\\":
                     if j + 1 < n and source[j + 1] == "\n":
@@ -668,7 +672,6 @@ def _tokenize_ruby(source: str) -> list[Token]:
                     j += 2
                     continue
                 if c == "#" and j + 1 < n and source[j + 1] == "{":
-                    saw_interp = True
                     interp_end, _body_end, added, interp_closed = _scan_ruby_nested(
                         source,
                         j + 2,
@@ -684,10 +687,7 @@ def _tokenize_ruby(source: str) -> list[Token]:
                     regex_newlines += added
                     continue
                 if c == "[":
-                    if j < no_regex_rbracket_before:
-                        break
                     in_class = True
-                    saw_class = True
                 elif c == "]":
                     in_class = False
                 elif c == "/" and not in_class:
@@ -704,15 +704,13 @@ def _tokenize_ruby(source: str) -> list[Token]:
                 line += regex_newlines
                 i = j
                 continue
-            if not saw_class and not saw_interp:
-                if j > no_regex_slash_before:
-                    no_regex_slash_before = j
-            if in_class and (not saw_interp or source.find("]", i + 1, j) == -1):
-                if j > no_regex_rbracket_before:
-                    no_regex_rbracket_before = j
-            if saw_multiline_interp:
-                if j > no_regex_multiline_interp_before:
-                    no_regex_multiline_interp_before = j
+            if visited:
+                if failed_regex_states is None:
+                    failed_regex_states = bytearray(n)
+                for pos, state_bit in visited:
+                    failed_regex_states[pos] |= state_bit
+            if saw_multiline_interp and j > no_regex_multiline_interp_before:
+                no_regex_multiline_interp_before = j
 
         # Symbols `:foo`, `:"foo"`, `:'foo'` (preserving `::`)
         if ch == ":" and not source.startswith("::", i):

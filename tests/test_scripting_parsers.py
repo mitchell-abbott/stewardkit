@@ -171,14 +171,22 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
         assert time.monotonic() - t_deep < 1.0
         assert res_deep.literal_tests == []
 
-    # SEC-L-1: Speculative Ruby regex scanning stays strictly linear on adversarial payloads
-    # while preserving valid regexes after failed speculative scans
+    # SEC-L-1 / SEC-R2-L-1: Speculative Ruby regex scanning stays strictly linear on adversarial
+    # payloads (including escaped-slash, bracket/interp, and line-continuation chains) while
+    # preserving valid regexes after failed speculative scans
     for idx, regex_payload in enumerate(
         (
             "x /[ " * 20_000,
             "x /#{\n" * 20_000,
             "x /#{\n" * 20_000 + "}",
             "x /\\\n" * 20_000,
+            r"\/ " * 20_000 + "[]",
+            r"\/ " * 20_000 + "#{}",
+            "\\/#{}\\\n" * 20_000,
+            "\\/[]\\\n" * 20_000,
+            "x /[\\\n" * 10_000 + "#{']'}",
+            "x /[#{a[0]}\\\n" * 10_000,
+            "x /[#{']'}\\\n" * 20_000,
         )
     ):
         perf_file = tmp_path / f"regex_perf_{idx}_spec.rb"

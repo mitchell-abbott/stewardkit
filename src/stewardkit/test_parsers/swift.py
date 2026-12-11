@@ -75,12 +75,14 @@ def is_swift_test_file(path: Path, rel_posix: str) -> bool:
 
 def _precompute_swift_delims(
     tokens: Sequence[Token],
-) -> tuple[int, dict[int, int], dict[int, int]]:
-    """Precompute `last_open_brace`, balanced `(...)` matches, and `<...>` matches in O(N)."""
+) -> tuple[int, dict[int, int], dict[int, int], dict[int, int]]:
+    """Precompute `last_open_brace`, balanced `(...)`, `[...]`, and `<...>` matches in O(N)."""
     last_open_brace = -1
     paren_match: dict[int, int] = {}
+    bracket_match: dict[int, int] = {}
     angle_match: dict[int, int] = {}
     paren_stack: list[int] = []
+    bracket_stack: list[int] = []
     # Each entry: (open_idx, paren_depth_at_open, bracket_depth_at_open)
     angle_stack: list[tuple[int, int, int]] = []
     paren_depth = 0
@@ -105,8 +107,11 @@ def _precompute_swift_delims(
                 angle_stack.pop()
             paren_depth -= 1
         elif val == "[":
+            bracket_stack.append(idx)
             bracket_depth += 1
         elif val == "]":
+            if bracket_stack:
+                bracket_match[bracket_stack.pop()] = idx + 1
             while angle_stack and angle_stack[-1][2] >= bracket_depth:
                 angle_stack.pop()
             bracket_depth -= 1
@@ -124,7 +129,7 @@ def _precompute_swift_delims(
                 if paren_depth == open_pd and bracket_depth == open_bd:
                     angle_match[open_idx] = idx + 1
 
-    return last_open_brace, paren_match, angle_match
+    return last_open_brace, paren_match, bracket_match, angle_match
 
 
 def _consume_swift_attribute(
@@ -168,6 +173,7 @@ def _scan_swift_type_header(
     known_xctest_classes: set[str],
     last_open_brace: int | None = None,
     paren_match: Mapping[int, int] | None = None,
+    bracket_match: Mapping[int, int] | None = None,
     angle_match: Mapping[int, int] | None = None,
 ) -> tuple[int | None, bool]:
     """Find the opening `{` of a Swift type and detect whether a `class` inherits `XCTestCase`."""
@@ -184,8 +190,17 @@ def _scan_swift_type_header(
         if tk.kind == "PUNCT":
             if tk.value == "{":
                 return pos, inherits_xctest
-            if tk.value in {";", "}"}:
+            if tk.value in {";", "}", ")", "]"}:
                 return None, False
+            if tk.value == ">":
+                if not (
+                    pos > 0
+                    and tokens[pos - 1].kind == "PUNCT"
+                    and tokens[pos - 1].value in {"-", "="}
+                ):
+                    return None, False
+                pos += 1
+                continue
             if tk.value == "<":
                 after = (
                     angle_match.get(pos)
@@ -201,6 +216,16 @@ def _scan_swift_type_header(
                     paren_match.get(pos)
                     if paren_match is not None
                     else skip_balanced(tokens, pos, "(", ")")
+                )
+                if after is None:
+                    return None, False
+                pos = after
+                continue
+            if tk.value == "[":
+                after = (
+                    bracket_match.get(pos)
+                    if bracket_match is not None
+                    else skip_balanced(tokens, pos, "[", "]")
                 )
                 if after is None:
                     return None, False
@@ -307,7 +332,7 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
     source = path.read_text(encoding="utf-8")
     tokens = tokenize_c_family(source, _SWIFT_LEXER_CONFIG)
     total = len(tokens)
-    last_open_brace, paren_match, angle_match = _precompute_swift_delims(tokens)
+    last_open_brace, paren_match, bracket_match, angle_match = _precompute_swift_delims(tokens)
 
     brace_depth = 0
     # Each entry: (brace_depth, type_name, is_xctest_subclass)
@@ -373,6 +398,7 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                 known_xctest_classes=known_xctest_classes,
                 last_open_brace=last_open_brace,
                 paren_match=paren_match,
+                bracket_match=bracket_match,
                 angle_match=angle_match,
             )
             if open_brace is not None:
@@ -413,6 +439,7 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                 known_xctest_classes=known_xctest_classes,
                 last_open_brace=last_open_brace,
                 paren_match=paren_match,
+                bracket_match=bracket_match,
                 angle_match=angle_match,
             )
             if open_brace is not None:

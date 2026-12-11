@@ -418,8 +418,9 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
         "SyncActorTests.syncsState",
     ]
 
-    # SEC-L-2: Legacy `where T: class` constraints remain supported while adversarial
-    # brace-less/unclosed-delimiter headers stay strictly linear (< 1s)
+    # SEC-L-2 / SEC-R2-L-2: Legacy `where T: class`, function-type arrow, and array
+    # constraints remain supported while adversarial brace-less, unclosed-delimiter, and
+    # nested-balanced headers stay strictly linear (< 1s)
     constraint_file = tmp_path / "ConstraintTests.swift"
     constraint_file.write_text(
         "class Foo<T>: XCTestCase where T: class {\n"
@@ -428,12 +429,20 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
         "class Bar<T> where T: class {\n"
         "    @Test\n"
         "    func checksClassConstraint() {}\n"
+        "}\n"
+        "class ArrowTests<T>: XCTestCase where T == (Int) -> Void {\n"
+        "    func testArrow() {}\n"
+        "}\n"
+        "class ArrayTests<T>: XCTestCase where T == [Int] {\n"
+        "    func testArray() {}\n"
         "}\n",
         encoding="utf-8",
     )
     assert discover_swift_tests(constraint_file).literal_tests == [
         "Foo.testClassConstraint",
         "Bar.checksClassConstraint",
+        "ArrowTests.testArrow",
+        "ArrayTests.testArray",
     ]
 
     for idx, swift_payload in enumerate(
@@ -443,6 +452,10 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
             "class A\n" * 20_000 + "{}",
             "class A < " * 20_000 + "{}",
             "class A ( " * 20_000 + "{}",
+            ("class A (" * 10_000) + (" )" * 10_000) + " {}",
+            ("class A <" * 10_000) + (" >" * 10_000) + " {}",
+            ("class A [" * 10_000) + (" ]" * 10_000) + " {}",
+            ("extension A (" * 10_000) + (" )" * 10_000) + " {}",
         )
     ):
         perf_swift = tmp_path / f"Perf{idx}Tests.swift"
