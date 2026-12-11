@@ -890,13 +890,14 @@ def test_cli_skills_human_output_sanitizes_terminal_escapes_bidi_and_row_forgery
         ),
     )
     # Straddle an ANSI CSI sequence right across raw index 77..80 to verify sanitize-before-truncate
+    trunc_escape_desc = ("a" * 76) + "\x1b[31;1;4m" + ("b" * 20)
     _write_skill(
         sdir,
         "trunc-escape-skill",
         raw_content=(
             "---\n"
             "name: trunc-escape-skill\n"
-            f'description: {json.dumps(("a" * 76) + "\x1b[31;1;4m" + ("b" * 20))}\n'
+            f"description: {json.dumps(trunc_escape_desc)}\n"
             "---\n# Body\n"
         ),
     )
