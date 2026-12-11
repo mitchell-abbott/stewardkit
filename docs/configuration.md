@@ -1,6 +1,6 @@
 # Configuration & CLI Reference
 
-Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all nine CLI subcommands.
+Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all ten CLI subcommands.
 
 For a quick introduction and install guide, see [README.md](../README.md). For implementation internals, see [docs/how-it-works.md](how-it-works.md).
 
@@ -384,12 +384,12 @@ stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs
 
 ## 6. Complete CLI Reference
 
-The `stewardkit` console entry point (`stewardkit --version`) exposes nine subcommands. All nine subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
+The `stewardkit` console entry point (`stewardkit --version`) exposes ten subcommands. All ten subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
 
 ### Upward Repository Discovery
 
 All repo-scoped commands accept an optional `[repo]` path defaulting to `.`:
-- **`config`, `sync`, `uninstall-repo`, `check-tests`, `doctor`** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
+- **`config`, `sync`, `uninstall-repo`, `check-tests`, `doctor`, `sweep-prep`** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
 - **`init` and `nits`** always target the exact requested directory so nested packages can be initialized and maintained independently.
 
 ### 1. `stewardkit install-global`
@@ -600,3 +600,36 @@ Run full environment, manifest, install, config, sync, git hygiene, test-parity,
 | 9 | `git_hygiene` | `PASS` (`skipped`) in `excluded` mode and on non-git folders in `global` mode (`WARN` on non-git in `project` mode). `FAIL` if a `blocked_staged_globs` file is staged (`ACMR`) or `.stewardkit.local.toml` is tracked in git; `WARN` if an existing `.stewardkit.local.toml` is unignored or the working tree is dirty on `git.default_branch`. |
 | 10 | `tests_parity` | `PASS` (`skipped`) in `global`/`excluded` modes or when `bar.require_tests_doc_parity = false`. When enabled in `project` mode: `PASS` on 1:1 parity, `WARN` when tests doc is missing or `unsupported_lang` detected, `FAIL` on symlinks, parity gaps, parse errors, or doc-reader violations. |
 | * | `nits_hygiene` *(project mode, when `docs.nits_dir` enabled)* | `PASS` when `<nits_dir>` does not exist yet or active resolved/closed nit count is `< 10` (`NITS_ARCHIVE_WARN_THRESHOLD`); non-blocking advisory `WARN` suggesting `stewardkit nits archive` at `>= 10`; `FAIL` on symlinks, escapes, or encoding/read errors. |
+
+### 10. `stewardkit sweep-prep [repo]`
+
+Run pre-sweep verification gates and generate a self-contained Frozen Review Handoff Bundle Markdown document across Project Mode and zero-footprint Global Mode (excluding `bar.exempt_review_files` via literal pathspecs with boundary-safe rename handling, detecting exempt-only zero-change exits, embedding the explicit `.git/` guardrail banner, and escaping embedded backtick fences dynamically). Fails closed in `excluded` mode, on non-git directories, on nonexistent paths, or on unborn `HEAD`.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Target repository directory (walks upward; scopes diff to package subdir in monorepos). |
+| `--base <ref>` | configured `git.default_branch` | Base git ref to diff against (inferred in Global Mode; rejects empty, leading-`-`, whitespace, or control-char refs). |
+| `--out <file>` | none | Atomically write the rendered Frozen Review Handoff Bundle Markdown to `<file>` (rejects empty/whitespace paths, directories, symlink/junction leaves, symlink loops, and any symlink/junction traversed inside the repo; creates missing parent dirs). |
+| `--skip-checks` | `false` | Skip pre-sweep checks (`checks: []`, `ok: true` when git/config/output succeed) and annotate the bundle. |
+| `--home <dir>` | current home | Override user home directory for user-config resolution. |
+| `--json` | `false` | Emit structured JSON summary (omits raw `diff_text` and `bundle_markdown`; pass `--out <file>` to write the bundle). |
+
+#### Exit Codes
+
+- **`0`**: All pre-sweep checks returned `PASS` or advisory `WARN` (or `--skip-checks` was passed) and bundle generation succeeded.
+- **`1`**: At least one pre-sweep check returned `FAIL`, or a fatal error occurred (`SweepPrepError`, `ConfigError`, `MarkerError`, invalid/excluded/non-git/unborn-HEAD repo, unresolvable/invalid `--base`, or unsafe/unwritable `--out`).
+
+#### Pre-Sweep Checks (Skipped Under `--skip-checks`)
+
+| # | Check | Status Semantics |
+| --- | --- | --- |
+| 1 | `disk_space` | Free space on `hygiene.disk_check_path` (or repo root) vs. `hygiene.min_free_disk_gb`. |
+| 2 | `repo_sync` | Project Mode: runs `sync_repo(..., check=True)` on shared `.stewardkit.toml` (`include_local=False, include_user=False`). Global Mode: `PASS` (`skipped`). |
+| 3 | `tests_parity` | Project Mode: runs `_check_tests_parity` (1:1 parity + doc-reader scan) when `bar.require_tests_doc_parity = true`; when `bar.require_tests_doc_parity = false`, still runs the Python doc-reader scan (`find_doc_reader_tests`; `FAIL` on doc-reader violations or parse errors) whenever `tests.check_doc_readers = true`, skipping cleanly (`PASS`) when `tests.check_doc_readers = false`. Global Mode: runs the same Python doc-reader scan (`FAIL` on violations/parse errors; `PASS` skipped if `tests.check_doc_readers = false`). |
+| 4 | `git_hygiene` | Staged `git.blocked_staged_globs`, tracked/unignored `.stewardkit.local.toml`, and dirty default-branch checks. |
+| 5 | `working_tree` | `PASS` when working tree is clean; advisory `WARN` listing uncommitted/untracked path count (`checkpoint-commit before freezing review`). |
+| 6 | `branch_target` | `PASS` on a feature branch or detached `HEAD`; advisory `WARN` when currently on the base or `git.default_branch`. |
+
+#### JSON Output Fields (`--json`)
+
+`ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `zero_change_exit`, `bundle_path`.
