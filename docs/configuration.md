@@ -1,6 +1,6 @@
 # Configuration & CLI Reference
 
-Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all eleven CLI subcommands.
+Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all twelve CLI subcommands.
 
 For a quick introduction and install guide, see [README.md](../README.md). For implementation internals, see [docs/how-it-works.md](how-it-works.md).
 
@@ -131,7 +131,7 @@ clock_format = "12h"                   # "12h" | "24h"
 
 [stewardkit.tests]
 roots = ["tests"]                      # Non-empty relative paths ("." allowed for co-located tests)
-check_doc_readers = true               # Flag Python tests reading repo Markdown docs
+check_doc_readers = true               # Flag tests across all 27 supported languages reading repo Markdown docs
 ignore_globs = []                      # Globs excluded from discovery & doc-reader scans
 ```
 
@@ -199,7 +199,7 @@ ignore_globs = []                      # Globs excluded from discovery & doc-rea
 | Key | Type | Default (`light` / `standard` / `strict`) | Validation Rules | Override Scope | Example |
 | --- | --- | --- | --- | --- | --- |
 | `roots` | `list[str]` | `["tests"]` (all profiles) | **Non-empty** list of contained repo-relative paths. Unlike `docs.*`, **`"."` is explicitly allowed** so multi-language repositories with co-located test files (such as `src/**/*.test.ts`, `*_test.go`, `*.zig`, or `*.tftest.hcl`) can scan from the repo root (`.git`, `node_modules`, `.venv`, `dist`, `build`, `target`, `.terraform`, etc. are skipped automatically). | Locked to shared | `roots = ["."]` or `roots = ["tests", "frontend/src"]` |
-| `check_doc_readers` | `bool` | `true` (all profiles) | Boolean. Enables Python AST scanning for tests that read repository Markdown docs (`README.md`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `docs/*.md`). | Locked to shared | `check_doc_readers = true` |
+| `check_doc_readers` | `bool` | `true` (all profiles) | Boolean. Enables universal 27-language static scanning (Python AST + 24 file-I/O language lexers; declarative DSLs `OPA/Rego` and `Helm` declare `non_file_io_dsl`) for tests that read repository Markdown docs (`README.md`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `docs/*.md`). | Locked to shared | `check_doc_readers = true` |
 | `ignore_globs` | `list[str]` | `[]` (all profiles) | List of non-empty glob strings (Windows backslashes normalized to `/`). Excluded from both test discovery and doc-reader scanning. | Locked to shared | `ignore_globs = ["tests/fixtures/**"]` |
 
 ---
@@ -333,7 +333,7 @@ exclude_paths = ["~/scratch", "~/tmp"] # Silence Global Mode in throwaway direct
    - Team gates stay intact while your personal timezone flows in cleanly.
 2. **Global Mode (`~/oss/upstream-lib` has no `.stewardkit.toml`):**
    - `stewardkit config` reports `mode = "global"`, `git_repo = true`, `inferred_default_branch = "main"` (from `origin/HEAD` -> `main` -> `master`), `profile = "standard"` (`user`), and `external_state_dir = null` (or the computed path under `~/.local/state/stewardkit/repos/...` if `state_mode = "external"`).
-   - Agents follow branch-first sweeps, respect existing repo rules, run `stewardkit check-tests --doc-readers-only` on Python suites, and never create kit files inside `~/oss/upstream-lib`.
+   - Agents follow branch-first sweeps, respect existing repo rules, run `stewardkit check-bar` or `stewardkit check-tests --doc-readers-only` across any of the 27 supported languages, and never create kit files inside `~/oss/upstream-lib`.
 3. **Excluded Mode (`~/scratch/quick-script` is under `exclude_paths = ["~/scratch"]` and has no `.stewardkit.toml`):**
    - `stewardkit config` reports `mode = "excluded"`.
    - Global workflow automation stays silent, and `stewardkit doctor` skips `specialists`, `repo_sync`, `git_hygiene`, and `tests_parity` cleanly (`PASS`).
@@ -384,12 +384,12 @@ stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs
 
 ## 6. Complete CLI Reference
 
-The `stewardkit` console entry point (`stewardkit --version`) exposes eleven subcommands. All eleven subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
+The `stewardkit` console entry point (`stewardkit --version`) exposes twelve subcommands. All twelve subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
 
 ### Upward Repository Discovery
 
 All repo-scoped commands accept an optional repo path defaulting to `.` (`[repo]` positional argument, or `--repo <dir>` on `skills match`):
-- **`config`, `sync`, `uninstall-repo`, `check-tests`, `doctor`, `sweep-prep`, and `skills` (`list [repo]`, `match --repo`)** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
+- **`config`, `sync`, `uninstall-repo`, `check-tests`, `check-bar`, `doctor`, `sweep-prep`, and `skills` (`list [repo]`, `match --repo`)** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
 - **`init` and `nits`** always target the exact requested directory so nested packages can be initialized and maintained independently.
 
 ### 1. `stewardkit install-global`
@@ -492,7 +492,7 @@ Cleanly strip managed blocks from repository harness files while preserving surr
 
 ### 7. `stewardkit check-tests [repo]`
 
-Run static test-doc parity across all 27 supported languages (Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, PHP, Zig, C/C++, Dart, Gleam, Elixir, Scala, Ruby, Lua, Perl, Bats, PowerShell, R, VB.NET, SQL, COBOL, Terraform/OpenTofu, OPA/Rego, Helm) and Python doc-reader checks (isolated from user and local configs). Always runs when invoked directly, even when `bar.require_tests_doc_parity = false`.
+Run static test-doc parity and universal 27-language doc-reader checks across all 27 supported languages (Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, PHP, Zig, C/C++, Dart, Gleam, Elixir, Scala, Ruby, Lua, Perl, Bats, PowerShell, R, VB.NET, SQL, COBOL, Terraform/OpenTofu, OPA/Rego, Helm; isolated from user and local configs). Always runs when invoked directly, even when `bar.require_tests_doc_parity = false`. Under `--json`, each `doc_readers` entry includes `file`, `test_name`, `line`, `doc_ref`, and `language`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -500,9 +500,9 @@ Run static test-doc parity across all 27 supported languages (Python, JS/TS/TSX,
 | `--tests-doc <path>` | config or `docs/tests.md` | Override tests doc file or directory path. |
 | `--test-roots <dir ...>` | config or `tests` | Override repo-relative test roots (comma- or space-separated). |
 | `--ignore-globs <glob ...>` | config or `[]` | Override excluded glob patterns (comma- or space-separated). |
-| `--no-doc-reader-check` | `false` | Skip scanning Python tests for repo Markdown doc reads. Mutually exclusive with `--doc-readers-only`. |
-| `--doc-readers-only` | `false` | Run only the Python doc-reader scan without requiring `.stewardkit.toml` or `docs/tests.md` (ideal for Global Mode). Mutually exclusive with `--no-doc-reader-check`. |
-| `--json` | `false` | Emit structured JSON output. |
+| `--no-doc-reader-check` | `false` | Skip universal 27-language scanning of tests for repo Markdown doc reads. Mutually exclusive with `--doc-readers-only`. |
+| `--doc-readers-only` | `false` | Run only the universal 27-language doc-reader scan without requiring `.stewardkit.toml` or `docs/tests.md` (ideal for Global Mode). Mutually exclusive with `--no-doc-reader-check`. |
+| `--json` | `false` | Emit structured JSON output (`doc_readers` entries include `language`). |
 
 ### 8. `stewardkit nits {archive, sync-github}`
 
@@ -625,7 +625,7 @@ Run pre-sweep verification gates and generate a self-contained Frozen Review Han
 | --- | --- | --- |
 | 1 | `disk_space` | Free space on `hygiene.disk_check_path` (or repo root) vs. `hygiene.min_free_disk_gb`. |
 | 2 | `repo_sync` | Project Mode: runs `sync_repo(..., check=True)` on shared `.stewardkit.toml` (`include_local=False, include_user=False`). Global Mode: `PASS` (`skipped`). |
-| 3 | `tests_parity` | Project Mode: runs `_check_tests_parity` (1:1 parity + doc-reader scan) when `bar.require_tests_doc_parity = true`; when `bar.require_tests_doc_parity = false`, still runs the Python doc-reader scan (`find_doc_reader_tests`; `FAIL` on doc-reader violations or parse errors) whenever `tests.check_doc_readers = true`, skipping cleanly (`PASS`) when `tests.check_doc_readers = false`. Global Mode: runs the same Python doc-reader scan (`FAIL` on violations/parse errors; `PASS` skipped if `tests.check_doc_readers = false`). |
+| 3 | `tests_parity` | Project Mode: runs `_check_tests_parity` (1:1 parity + universal 27-language doc-reader scan) when `bar.require_tests_doc_parity = true`; when `bar.require_tests_doc_parity = false`, still runs the universal 27-language doc-reader scan (`find_doc_reader_tests`; `FAIL` on doc-reader violations or parse errors) whenever `tests.check_doc_readers = true`, skipping cleanly (`PASS`) when `tests.check_doc_readers = false`. Global Mode: runs the same universal 27-language doc-reader scan (`FAIL` on violations/parse errors; `PASS` skipped if `tests.check_doc_readers = false`). |
 | 4 | `git_hygiene` | Staged `git.blocked_staged_globs`, tracked/unignored `.stewardkit.local.toml`, and dirty default-branch checks. |
 | 5 | `working_tree` | `PASS` when working tree is clean; advisory `WARN` listing uncommitted/untracked path count (`checkpoint-commit before freezing review`). |
 | 6 | `branch_target` | `PASS` on a feature branch or detached `HEAD`; advisory `WARN` when currently on the base or `git.default_branch`. |
@@ -672,3 +672,32 @@ Deterministically rank installed specialist skills matching a task or domain que
 
 - **`skills list`**: `ok`, `count`, `harnesses_scanned`, `require_specialist_skills`, `recommended_specialist_catalog`, `warnings`, `skills` (`[{name, dir_name, category, description, path, harnesses, managed}]`).
 - **`skills match`**: `ok`, `query`, `matched`, `count`, `limit`, `harnesses_scanned`, `require_specialist_skills`, `recommended_specialist_catalog`, `warnings`, `matches` (`[{rank, score, matched_tokens, name, dir_name, category, description, path, harnesses}]`).
+
+### 12. `stewardkit check-bar [repo]`
+
+Run deterministic static Bar enforcement across Project Mode and zero-footprint Global Mode, checking `bar.protected_files`, universal 27-language `tests.check_doc_readers`, and `bar.no_test_figures_in_docs`. Fails closed in `excluded` mode, on missing or non-directory repository paths, or on invalid/unresolvable explicit `--base` refs.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`; scopes `protected_files` diffs to package subdirs in monorepos). |
+| `--base <ref>` | configured `git.default_branch` | Base git ref to diff against for `protected_files` (rejects empty, leading-`-`, whitespace, control-char, or unresolvable explicit refs). |
+| `--allow-protected` | `false` | Downgrade modified `bar.protected_files` from `FAIL` to advisory `WARN` after explicit owner approval. |
+| `--home <dir>` | current home | Override user home directory for user-config resolution. |
+| `--json` | `false` | Emit structured JSON output. |
+
+#### Exit Codes
+
+- **`0`**: All three Bar checks returned `PASS` or advisory `WARN`.
+- **`1`**: At least one Bar check returned `FAIL`, or a fatal error occurred (`CheckBarError`, `ConfigError`, `MarkerError`, excluded/missing/non-directory repo, or invalid/unresolvable explicit `--base`).
+
+#### Automated Bar Checks
+
+| # | Check | Status Semantics |
+| --- | --- | --- |
+| 1 | `protected_files` | Project Mode only (`PASS` skipped in Global Mode or when `bar.protected_files` is empty). Inspects both committed `merge-base..HEAD` diffs (`git diff --name-status -z`, falling back to `<base>..HEAD` on disjoint histories) and staged/working-tree changes (`git status --porcelain -z --untracked-files=all`), catching renames/copies on either side, matching paths according to `git config core.ignorecase`, and preserving literal POSIX backslashes. Returns `FAIL` if any protected path changed (`WARN` with `--allow-protected`), `WARN` on non-git Project repos or unborn `HEAD`/missing default base ref (working tree still inspected), and `PASS` when clean. |
+| 2 | `doc_readers` | Runs universal 27-language doc-reader scanning (`find_doc_reader_tests`, honoring `tests.roots` and `tests.ignore_globs`) across both Project and Global modes (`PASS` when disabled via `tests.check_doc_readers = false` or zero violations; `FAIL` on doc-reader violations or parse errors). |
+| 3 | `no_test_figures_in_docs` | Project Mode only (`PASS` skipped in Global Mode or when `bar.no_test_figures_in_docs = false`). Enforces symlink containment on `docs.tests` (single file or directory, skipping `README.md` and symlinks), skips Markdown headings, fenced/inline code, and safe technical tokens (ratios like `1:1`, standards/versions like `UTF-8`/`RFC 3629`/`Python 3.11`/`v1.2`), permits ISO calendar dates (`YYYY-MM-DD`) when `bar.real_cases_only = true` (while currency, percentages, numeric quantities, assertion figures, and decimals remain flagged), and returns `FAIL` on leaked concrete test figures (`currency`, `percentage`, `iso_date`, `quantity_with_unit`, `assertion_figure`, `decimal_number`) or parse/symlink errors (`WARN` when `docs.tests` does not exist yet; `PASS` when clean). |
+
+#### JSON Output Fields (`--json`)
+
+`ok`, `mode`, `repo`, `base_ref`, `allow_protected`, `checks` (`[{name, status, detail}]`), `protected_violations` (`[path]`), `doc_readers` (`[{file, test_name, line, doc_ref, language}]`), `figure_violations` (`[{file, line, match, reason, excerpt}]`), `parse_errors`.
