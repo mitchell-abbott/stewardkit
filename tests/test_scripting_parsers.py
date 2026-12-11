@@ -171,9 +171,10 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
         assert time.monotonic() - t_deep < 1.0
         assert res_deep.literal_tests == []
 
-    # SEC-L-1 / SEC-R2-L-1: Speculative Ruby regex scanning stays strictly linear on adversarial
-    # payloads (including escaped-slash, bracket/interp, and line-continuation chains) while
-    # preserving valid regexes after failed speculative scans
+    # SEC-L-1 / SEC-R2-L-1 / SEC-R3-L-1: Speculative Ruby regex scanning stays strictly linear
+    # on adversarial payloads (including single-line and multi-line `#{...}` chains, nested
+    # quotes/percent literals, escaped-slash, bracket/interp, and line-continuation chains)
+    # while preserving valid regexes after failed speculative scans
     for idx, regex_payload in enumerate(
         (
             "x /[ " * 20_000,
@@ -187,6 +188,13 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
             "x /[\\\n" * 10_000 + "#{']'}",
             "x /[#{a[0]}\\\n" * 10_000,
             "x /[#{']'}\\\n" * 20_000,
+            "x /'#{\\'' " * 20_000,
+            ("x /'#{\\''{ " * 10_000) + ("}" * 10_001),
+            "x /%q(#{\\)) " * 20_000,
+            "/'#{\"' ; " * 20_000,
+            "/'#{%q[' ; " * 20_000,
+            ("/'#{\"' ; " * 10_000) + ('"}' * 10_000),
+            "/'#{' ; " * 20_000,
         )
     ):
         perf_file = tmp_path / f"regex_perf_{idx}_spec.rb"
@@ -200,6 +208,8 @@ def test_ruby_discovery_handles_rspec_minitest_inspec_heredocs_interpolation_and
     assert any(t.kind == "REGEX" and t.value == "/c/" for t in toks_after_class)
     toks_after_interp = _tokenize_ruby("a /#{\n b = /foo#{bar}/")
     assert any(t.kind == "REGEX" and t.value == "/foo#{bar}/" for t in toks_after_interp)
+    toks_after_squote_interp = _tokenize_ruby("x /'#{\\'' y = /foo#{bar}/")
+    assert any(t.kind == "REGEX" and t.value == "/foo#{bar}/" for t in toks_after_squote_interp)
 
 
 def test_lua_discovery_handles_busted_luaunit_long_brackets_comments_and_locals(

@@ -150,21 +150,23 @@ def _parse_ruby_percent_header(
     return spec, open_delim, close_delim, is_interp, is_paired, p + 1
 
 
-def _scan_ruby_single_quote_inline(source: str, start: int) -> tuple[int, bool]:
-    """Scan a single-quoted Ruby string stopping at `\\n`; return `(end_pos, closed)`."""
-    n = len(source)
+def _scan_ruby_single_quote_bounded(
+    source: str, start: int, limit: int
+) -> tuple[int, int, bool]:
+    """Scan a single-quoted Ruby string up to `limit` without allocating; return `(end_pos, newlines, closed)`."""
     j = start + 1
-    while j < n:
+    newlines = 0
+    while j < limit:
         c = source[j]
-        if c == "\\" and j + 1 < n and source[j + 1] in {"'", "\\"}:
+        if c == "\\" and j + 1 < limit and source[j + 1] in {"'", "\\"}:
             j += 2
             continue
         if c == "'":
-            return j + 1, True
+            return j + 1, newlines, True
         if c == "\n":
-            return j, False
+            newlines += 1
         j += 1
-    return n, False
+    return limit, newlines, False
 
 
 def _scan_ruby_nested(
@@ -172,47 +174,76 @@ def _scan_ruby_nested(
     start: int,
     initial_frame: _RubyScanFrame,
     *,
-    stop_at_newline: bool = False,
-) -> tuple[int, int, int, bool]:
+    max_steps: int | None = None,
+) -> tuple[int, int, int, bool, int]:
     """Iteratively scan nested Ruby `#{...}`, `"..."`, `` `...` ``, and `%` literals in O(N) time.
 
-    Returns `(end_pos, close_body_end, newlines, closed)`.
+    When `max_steps` is set, aborts with `closed=False` once the step budget is exhausted.
+    Returns `(end_pos, close_body_end, newlines, closed, steps_used)`.
     """
     n = len(source)
     j = start
     newlines = 0
     close_body_end = n
     closed = False
+    steps_left = max_steps
     stack: list[_RubyScanFrame] = [initial_frame]
 
     while j < n and stack:
+        if steps_left is not None:
+            if steps_left <= 0:
+                return j, close_body_end, newlines, False, max_steps if max_steps is not None else 0
+            steps_left -= 1
+
         frame = stack[-1]
         c = source[j]
 
         if frame.kind == "interp":
             if c == "\n":
-                if stop_at_newline:
-                    return j, n, newlines, False
                 newlines += 1
                 j += 1
                 continue
             if c == "#":
-                nl = source.find("\n", j + 1)
-                if stop_at_newline:
-                    return (n if nl == -1 else nl), n, newlines, False
+                if steps_left is None:
+                    nl = source.find("\n", j + 1)
+                    if nl == -1:
+                        return n, n, newlines, False, 0
+                    newlines += 1
+                    j = nl + 1
+                    continue
+                search_end = min(n, j + 1 + steps_left)
+                nl = source.find("\n", j + 1, search_end)
                 if nl == -1:
-                    return n, n, newlines, False
+                    steps_left = max(0, steps_left - (search_end - (j + 1)))
+                    return (
+                        search_end,
+                        n,
+                        newlines,
+                        False,
+                        (max_steps - steps_left) if max_steps is not None else 0,
+                    )
+                steps_left = max(0, steps_left - (nl - j))
                 newlines += 1
                 j = nl + 1
                 continue
             if c == "'":
-                if stop_at_newline:
-                    j, sq_closed = _scan_ruby_single_quote_inline(source, j)
-                    if not sq_closed:
-                        return j, n, newlines, False
+                if steps_left is None:
+                    j, added, _sq_closed = _scan_ruby_single_quote_bounded(source, j, n)
+                    newlines += added
                     continue
-                j, _val, added = _scan_ruby_single_quote(source, j)
+                limit = min(n, j + 1 + steps_left)
+                old_j = j
+                j, added, sq_closed = _scan_ruby_single_quote_bounded(source, old_j, limit)
                 newlines += added
+                steps_left = max(0, steps_left - (j - (old_j + 1)))
+                if not sq_closed:
+                    return (
+                        j,
+                        n,
+                        newlines,
+                        False,
+                        (max_steps - steps_left) if max_steps is not None else 0,
+                    )
                 continue
             if c == '"':
                 stack.append(_RubyScanFrame(kind="dquote"))
@@ -257,8 +288,6 @@ def _scan_ruby_nested(
         if frame.kind == "dquote":
             if c == "\\":
                 if j + 1 < n and source[j + 1] == "\n":
-                    if stop_at_newline:
-                        return j, n, newlines, False
                     newlines += 1
                 j = min(j + 2, n)
                 continue
@@ -276,8 +305,6 @@ def _scan_ruby_nested(
                 j += 2
                 continue
             if c == "\n":
-                if stop_at_newline:
-                    return j, n, newlines, False
                 newlines += 1
             j += 1
             continue
@@ -285,8 +312,6 @@ def _scan_ruby_nested(
         if frame.kind == "backtick":
             if c == "\\":
                 if j + 1 < n and source[j + 1] == "\n":
-                    if stop_at_newline:
-                        return j, n, newlines, False
                     newlines += 1
                 j = min(j + 2, n)
                 continue
@@ -303,8 +328,6 @@ def _scan_ruby_nested(
                 j += 2
                 continue
             if c == "\n":
-                if stop_at_newline:
-                    return j, n, newlines, False
                 newlines += 1
             j += 1
             continue
@@ -313,8 +336,6 @@ def _scan_ruby_nested(
         if c == "\\":
             if frame.is_interp:
                 if j + 1 < n and source[j + 1] == "\n":
-                    if stop_at_newline:
-                        return j, n, newlines, False
                     newlines += 1
                 j = min(j + 2, n)
                 continue
@@ -339,8 +360,21 @@ def _scan_ruby_nested(
                 body_end = j
                 j += 1
                 if frame.spec == "r":
-                    while j < n and source[j].isalpha():
-                        j += 1
+                    if steps_left is None:
+                        while j < n and source[j].isalpha():
+                            j += 1
+                    else:
+                        while j < n and source[j].isalpha():
+                            if steps_left <= 0:
+                                return (
+                                    j,
+                                    close_body_end,
+                                    newlines,
+                                    False,
+                                    max_steps if max_steps is not None else 0,
+                                )
+                            steps_left -= 1
+                            j += 1
                 stack.pop()
                 if not stack:
                     close_body_end = body_end
@@ -349,17 +383,16 @@ def _scan_ruby_nested(
             j += 1
             continue
         if c == "\n":
-            if stop_at_newline:
-                return j, n, newlines, False
             newlines += 1
         j += 1
 
-    return j, close_body_end, newlines, closed
+    steps_used = 0 if (max_steps is None or steps_left is None) else (max_steps - steps_left)
+    return j, close_body_end, newlines, closed, steps_used
 
 
 def _scan_ruby_interp_expr(source: str, start: int) -> tuple[int, int]:
     """Scan inside Ruby `#{...}` interpolation until matching `}`."""
-    end_pos, _body_end, newlines, _closed = _scan_ruby_nested(
+    end_pos, _body_end, newlines, _closed, _steps = _scan_ruby_nested(
         source, start, _RubyScanFrame(kind="interp", depth=1)
     )
     return end_pos, newlines
@@ -367,7 +400,7 @@ def _scan_ruby_interp_expr(source: str, start: int) -> tuple[int, int]:
 
 def _scan_ruby_backtick(source: str, start: int) -> tuple[int, str, int]:
     """Scan a Ruby backtick command literal `` `...` `` with escapes and `#{...}` interpolation."""
-    end_pos, body_end, newlines, _closed = _scan_ruby_nested(
+    end_pos, body_end, newlines, _closed, _steps = _scan_ruby_nested(
         source, start + 1, _RubyScanFrame(kind="backtick")
     )
     return end_pos, source[start + 1 : body_end], newlines
@@ -375,7 +408,7 @@ def _scan_ruby_backtick(source: str, start: int) -> tuple[int, str, int]:
 
 def _scan_ruby_double_quote(source: str, start: int) -> tuple[int, str, str, int]:
     frame = _RubyScanFrame(kind="dquote")
-    end_pos, body_end, newlines, _closed = _scan_ruby_nested(source, start + 1, frame)
+    end_pos, body_end, newlines, _closed, _steps = _scan_ruby_nested(source, start + 1, frame)
     raw = source[start + 1 : body_end]
     if frame.is_dynamic:
         return end_pos, "TEMPLATE_DYNAMIC", raw, newlines
@@ -402,7 +435,7 @@ def _try_ruby_percent_literal(
         is_interp=is_interp,
         is_paired=is_paired,
     )
-    end_pos, body_end, newlines, closed = _scan_ruby_nested(source, body_start, frame)
+    end_pos, body_end, newlines, closed, _steps = _scan_ruby_nested(source, body_start, frame)
     body = source[body_start:body_end]
     if frame.is_dynamic:
         return end_pos, "TEMPLATE_DYNAMIC", body, newlines
@@ -533,7 +566,8 @@ def _tokenize_ruby(source: str) -> list[Token]:
     # Lazy 2-state memoization for failed speculative regex scans:
     # bit 1 = failed with in_class=False, bit 2 = failed with in_class=True
     failed_regex_states: bytearray | None = None
-    no_regex_multiline_interp_before = -1
+    # Cumulative O(N) step budget across failed speculative `#{...}` scans inside `/.../`
+    failed_interp_budget = max(4096, 2 * n)
 
     while i < n:
         ch = source[i]
@@ -656,9 +690,9 @@ def _tokenize_ruby(source: str) -> list[Token]:
         if ch == "/" and _ruby_can_start_regex(tokens, source, i):
             j = i + 1
             in_class = False
-            saw_multiline_interp = False
             closed = False
             regex_newlines = 0
+            scan_interp_steps = 0
             visited: list[tuple[int, int]] = []
             while j < n:
                 bit = 2 if in_class else 1
@@ -672,14 +706,16 @@ def _tokenize_ruby(source: str) -> list[Token]:
                     j += 2
                     continue
                 if c == "#" and j + 1 < n and source[j + 1] == "{":
-                    interp_end, _body_end, added, interp_closed = _scan_ruby_nested(
+                    remaining = failed_interp_budget - scan_interp_steps
+                    if remaining <= 0:
+                        break
+                    interp_end, _body_end, added, interp_closed, used = _scan_ruby_nested(
                         source,
                         j + 2,
                         _RubyScanFrame(kind="interp", depth=1),
-                        stop_at_newline=(j < no_regex_multiline_interp_before),
+                        max_steps=remaining,
                     )
-                    if added > 0:
-                        saw_multiline_interp = True
+                    scan_interp_steps += used
                     if not interp_closed:
                         j = interp_end
                         break
@@ -704,13 +740,13 @@ def _tokenize_ruby(source: str) -> list[Token]:
                 line += regex_newlines
                 i = j
                 continue
+            if scan_interp_steps:
+                failed_interp_budget = max(0, failed_interp_budget - scan_interp_steps)
             if visited:
                 if failed_regex_states is None:
                     failed_regex_states = bytearray(n)
                 for pos, state_bit in visited:
                     failed_regex_states[pos] |= state_bit
-            if saw_multiline_interp and j > no_regex_multiline_interp_before:
-                no_regex_multiline_interp_before = j
 
         # Symbols `:foo`, `:"foo"`, `:'foo'` (preserving `::`)
         if ch == ":" and not source.startswith("::", i):

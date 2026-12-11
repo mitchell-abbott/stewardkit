@@ -335,10 +335,13 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
     last_open_brace, paren_match, bracket_match, angle_match = _precompute_swift_delims(tokens)
 
     brace_depth = 0
-    # Each entry: (brace_depth, type_name, is_xctest_subclass)
-    type_stack: list[tuple[int, str, bool]] = []
-    type_open_braces: dict[int, tuple[str, bool]] = {}
+    # Each entry: (brace_depth, type_name, is_xctest_subclass, trie_node_id)
+    type_stack: list[tuple[int, str, bool, int]] = []
+    type_open_braces: dict[int, tuple[str, bool, int]] = {}
     known_xctest_classes: set[str] = {"XCTestCase"}
+    # O(1)-per-node prefix trie for qualified nested XCTestCase class lookup (root = 0)
+    xctest_trie_children: dict[tuple[int, str], int] = {}
+    xctest_trie_valid: set[int] = set()
 
     has_test_attr = False
     attr_brace_depth = -1
@@ -353,7 +356,7 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
             brace_depth += 1
             entry = type_open_braces.pop(i, None)
             if entry is not None:
-                type_stack.append((brace_depth, entry[0], entry[1]))
+                type_stack.append((brace_depth, entry[0], entry[1], entry[2]))
             has_test_attr = False
             pending_modifiers.clear()
             i += 1
@@ -402,12 +405,15 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                 angle_match=angle_match,
             )
             if open_brace is not None:
+                parent_id = type_stack[-1][3] if type_stack else 0
+                node_id = xctest_trie_children.get((parent_id, tname))
+                if node_id is None:
+                    node_id = len(xctest_trie_children) + 1
+                    xctest_trie_children[(parent_id, tname)] = node_id
                 if is_xctest:
                     known_xctest_classes.add(tname)
-                    if type_stack:
-                        prefix = [name for _depth, name, _xc in type_stack]
-                        known_xctest_classes.add(".".join((*prefix, tname)))
-                type_open_braces[open_brace] = (tname, is_xctest)
+                    xctest_trie_valid.add(node_id)
+                type_open_braces[open_brace] = (tname, is_xctest, node_id)
             has_test_attr = False
             pending_modifiers.clear()
             i += 2
@@ -432,7 +438,7 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                 parts.append(tokens[pos + 1].value)
                 pos += 2
             tname = ".".join(parts)
-            open_brace, _ = _scan_swift_type_header(
+            open_brace, explicit_xctest = _scan_swift_type_header(
                 tokens,
                 pos,
                 is_class=False,
@@ -443,8 +449,36 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                 angle_match=angle_match,
             )
             if open_brace is not None:
-                ext_is_xctest = tname != "XCTestCase" and tname in known_xctest_classes
-                type_open_braces[open_brace] = (tname, ext_is_xctest)
+                cur_node: int | None = 0
+                for seg in parts:
+                    cur_node = xctest_trie_children.get((cur_node, seg))
+                    if cur_node is None:
+                        break
+                if cur_node is None and type_stack:
+                    cur_node = type_stack[-1][3]
+                    for seg in parts:
+                        cur_node = xctest_trie_children.get((cur_node, seg))
+                        if cur_node is None:
+                            break
+                ext_is_xctest = tname != "XCTestCase" and (
+                    (cur_node is not None and cur_node in xctest_trie_valid)
+                    or (len(parts) == 1 and tname in known_xctest_classes)
+                    or explicit_xctest
+                )
+                if cur_node is None:
+                    alloc_node = 0
+                    for seg in parts:
+                        nxt_node = xctest_trie_children.get((alloc_node, seg))
+                        if nxt_node is None:
+                            nxt_node = len(xctest_trie_children) + 1
+                            xctest_trie_children[(alloc_node, seg)] = nxt_node
+                        alloc_node = nxt_node
+                    ext_node_id = alloc_node
+                else:
+                    ext_node_id = cur_node
+                if ext_is_xctest:
+                    xctest_trie_valid.add(ext_node_id)
+                type_open_braces[open_brace] = (tname, ext_is_xctest, ext_node_id)
             has_test_attr = False
             pending_modifiers.clear()
             i = pos
@@ -483,7 +517,7 @@ def discover_swift_tests(path: Path) -> DiscoveredFileTests:
                         and not is_static
                     )
                     if is_swift_testing or is_xctest:
-                        prefix = [name for _depth, name, _xc in type_stack]
+                        prefix = [name for _depth, name, _xc, _node in type_stack]
                         qual = ".".join((*prefix, func_name)) if prefix else func_name
                         found.append(qual)
                     has_test_attr = False

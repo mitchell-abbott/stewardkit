@@ -445,6 +445,28 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
         "ArrayTests.testArray",
     ]
 
+    # SEC-R3-L-2: Nested XCTestCase prefix trie resolves `extension Outer.Inner` without
+    # quadratic qualified-name string concatenation
+    nested_ext_file = tmp_path / "NestedExtTests.swift"
+    nested_ext_file.write_text(
+        "class Outer {\n"
+        "    class Inner: XCTestCase {}\n"
+        "}\n"
+        "extension Outer.Inner {\n"
+        "    func testNestedExt() {}\n"
+        "}\n"
+        "class Other {\n"
+        "    class Inner {}\n"
+        "}\n"
+        "extension Other.Inner {\n"
+        "    func testOtherInnerIgnored() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert discover_swift_tests(nested_ext_file).literal_tests == [
+        "Outer.Inner.testNestedExt",
+    ]
+
     for idx, swift_payload in enumerate(
         (
             "extension A\n" * 20_000,
@@ -456,6 +478,7 @@ def test_swift_discovery_handles_xctestcase_and_swift_testing_macros(tmp_path: P
             ("class A <" * 10_000) + (" >" * 10_000) + " {}",
             ("class A [" * 10_000) + (" ]" * 10_000) + " {}",
             ("extension A (" * 10_000) + (" )" * 10_000) + " {}",
+            "class A:XCTestCase{" * 20_000,
         )
     ):
         perf_swift = tmp_path / f"Perf{idx}Tests.swift"
