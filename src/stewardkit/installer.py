@@ -44,6 +44,12 @@ from stewardkit.harnesses import (
     resolve_harness_paths,
 )
 from stewardkit.markers import MarkerError, remove_managed_block, upsert_managed_block
+from stewardkit.scaffold_ci import (
+    CI_WORKFLOW_REL,
+    scaffold_ci as run_scaffold_ci,
+    validate_scaffold_ci_paths,
+    validate_workflow_branch,
+)
 from stewardkit.templates import (
     render_findings_dir_readme,
     render_findings_scaffold,
@@ -1325,6 +1331,7 @@ def init_repo(
     docs_how_it_works: str | None = None,
     docs_tests: str | None = None,
     docs_findings: str | None = None,
+    scaffold_ci: bool = False,
 ) -> SyncReport:
     """Initialize `.stewardkit.toml`, optional starter docs, and managed harness rule files."""
     root = resolve_path_strict_cycles(Path(repo_root).expanduser())
@@ -1418,6 +1425,9 @@ def init_repo(
             if cfg.docs.nits_dir:
                 scaffolds.append((f"{cfg.docs.nits_dir}/README.md", scaffold_nits_readme(cfg)))
 
+    if scaffold_ci:
+        validate_workflow_branch(cfg.git.default_branch)
+
     if root.exists():
         cfg_file = assert_contained_path(root / CONFIG_FILENAME, root, allow_symlinks=False)
         if (cfg_file.exists() or cfg_file.is_symlink()) and not force:
@@ -1427,6 +1437,8 @@ def init_repo(
             )
         for rel_doc, _content in scaffolds:
             assert_contained_path(root / rel_doc, root, allow_symlinks=False)
+        if scaffold_ci:
+            validate_scaffold_ci_paths(root, (CI_WORKFLOW_REL,))
         for target in repo_targets(cfg):
             target_abs = assert_contained_path(root / target.rel_path, root, allow_symlinks=False)
             if target_abs.exists() and not target_abs.is_file():
@@ -1463,6 +1475,19 @@ def init_repo(
                     abs_doc = assert_contained_path(root / rel_doc, root, allow_symlinks=False)
                     _atomic_write_text(abs_doc, content)
                 scaffolded.append(rel_doc)
+
+    if scaffold_ci:
+        ci_report = run_scaffold_ci(
+            root,
+            with_check_bar=False,
+            with_sync_nits=False,
+            force=force,
+            dry_run=dry_run,
+            cfg=cfg,
+        )
+        for action in ci_report.actions:
+            if action.status in {"created", "updated"}:
+                scaffolded.append(action.rel_path)
 
     gitignore_status: str | None = None
     if update_gitignore:

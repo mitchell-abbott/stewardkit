@@ -1,0 +1,449 @@
+"""Unit tests for `stewardkit.scaffold_ci`, `stewardkit scaffold-ci`, and `init --scaffold-ci`."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+import pytest
+
+from stewardkit.cli import main
+from stewardkit.config import CONFIG_FILENAME
+from stewardkit.installer import init_repo
+from stewardkit.scaffold_ci import (
+    CI_WORKFLOW_REL,
+    PINNED_CHECKOUT_ACTION,
+    PINNED_SETUP_UV_ACTION,
+    SYNC_NITS_WORKFLOW_REL,
+    ScaffoldCIError,
+    scaffold_ci,
+    validate_workflow_branch,
+)
+
+_PINNED_SHA_USES_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}(?:\s+#.*)?$")
+
+
+def _extract_uses_values(workflow_text: str) -> list[str]:
+    values: list[str] = []
+    for raw_line in workflow_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("uses:"):
+            values.append(stripped[len("uses:") :].strip())
+    return values
+
+
+def _extract_run_blocks(workflow_text: str) -> list[tuple[bool, str]]:
+    """Return `(is_multiline, script_text)` tuples for every `run:` entry in a workflow."""
+    blocks: list[tuple[bool, str]] = []
+    lines = workflow_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        match = re.match(r"^(\s*)run:\s*(.*)$", line)
+        if not match:
+            idx += 1
+            continue
+        base_indent = len(match.group(1))
+        rest = match.group(2).strip()
+        if rest in {"|", "|-", "|+"}:
+            idx += 1
+            body_lines: list[str] = []
+            body_indent: int | None = None
+            while idx < len(lines):
+                nxt = lines[idx]
+                if not nxt.strip():
+                    body_lines.append("")
+                    idx += 1
+                    continue
+                cur_indent = len(nxt) - len(nxt.lstrip(" "))
+                if cur_indent <= base_indent:
+                    break
+                if body_indent is None:
+                    body_indent = cur_indent
+                body_lines.append(nxt[body_indent:] if len(nxt) >= body_indent else nxt.lstrip())
+                idx += 1
+            blocks.append((True, "\n".join(body_lines) + "\n"))
+        else:
+            blocks.append((False, rest))
+            idx += 1
+    return blocks
+
+
+def _assert_workflow_hardened(workflow_text: str) -> None:
+    uses_vals = _extract_uses_values(workflow_text)
+    assert len(uses_vals) >= 2
+    for uses_val in uses_vals:
+        assert _PINNED_SHA_USES_RE.fullmatch(uses_val), f"unpinned uses: {uses_val!r}"
+    assert "persist-credentials: false" in workflow_text
+
+    run_blocks = _extract_run_blocks(workflow_text)
+    assert run_blocks, "expected at least one run: step"
+    bash_bin = shutil.which("bash")
+    for is_multiline, script in run_blocks:
+        assert "${{" not in script, f"expression interpolation inside run: {script!r}"
+        if is_multiline and bash_bin:
+            proc = subprocess.run(
+                [bash_bin, "-n"],
+                input=script,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"
+
+    ruby_bin = shutil.which("ruby")
+    if ruby_bin:
+        proc = subprocess.run(
+            [ruby_bin, "-ryaml", "-e", "YAML.safe_load(STDIN.read)"],
+            input=workflow_text,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"YAML parse failed: {proc.stderr}"
+
+
+def test_scaffold_ci_default_workflow_security_and_structure(tmp_path: Path) -> None:
+    strict_repo = tmp_path / "strict_repo"
+    init_repo(strict_repo, profile="strict", harnesses=["claude"], default_branch="release/next")
+
+    strict_report = scaffold_ci(strict_repo)
+    assert strict_report.ok is True
+    assert strict_report.base_branch == "release/next"
+    assert len(strict_report.actions) == 1
+    assert strict_report.actions[0].rel_path == CI_WORKFLOW_REL
+    assert strict_report.actions[0].status == "created"
+
+    strict_wf_path = strict_repo / CI_WORKFLOW_REL
+    assert strict_wf_path.is_file()
+    assert not (strict_repo / SYNC_NITS_WORKFLOW_REL).exists()
+
+    strict_text = strict_wf_path.read_text(encoding="utf-8")
+    _assert_workflow_hardened(strict_text)
+    assert "name: StewardKit Checks" in strict_text
+    assert 'branches: ["release/next"]' in strict_text
+    assert "permissions:\n  contents: read\n" in strict_text
+    assert "issues: write" not in strict_text
+    assert (
+        "cancel-in-progress: ${{ github.ref != 'refs/heads/release/next' }}" in strict_text
+    )
+    assert f"uses: {PINNED_CHECKOUT_ACTION}" in strict_text
+    assert f"uses: {PINNED_SETUP_UV_ACTION}" in strict_text
+    assert "fetch-depth: 0" not in strict_text
+    assert "uvx stewardkit sync --check --json" in strict_text
+    assert "uvx stewardkit doctor --allow-missing-specialists --json" in strict_text
+    assert "uvx stewardkit check-tests --json" in strict_text
+    assert "--doc-readers-only" not in strict_text
+
+    # Standard profile: require_tests_doc_parity=False, check_doc_readers=True -> --doc-readers-only.
+    std_repo = tmp_path / "standard_repo"
+    init_repo(std_repo, profile="standard", harnesses=["claude"])
+
+    std_report = scaffold_ci(std_repo)
+    assert std_report.ok is True
+    assert std_report.base_branch == "main"
+    std_text = (std_repo / CI_WORKFLOW_REL).read_text(encoding="utf-8")
+    _assert_workflow_hardened(std_text)
+    assert 'branches: ["main"]' in std_text
+    assert "uvx stewardkit check-tests --doc-readers-only --json" in std_text
+    assert "run: uvx stewardkit check-tests --json" not in std_text
+
+
+def test_scaffold_ci_with_check_bar_and_sync_nits_options(tmp_path: Path) -> None:
+    repo = tmp_path / "full_opts_repo"
+    init_repo(
+        repo,
+        profile="standard",
+        harnesses=["claude"],
+        default_branch="main",
+        nits_dir="custom/nits-log",
+    )
+
+    report = scaffold_ci(
+        repo,
+        with_check_bar=True,
+        with_sync_nits=True,
+        base_branch="release/v2",
+    )
+    assert report.ok is True
+    assert report.base_branch == "release/v2"
+    assert [a.rel_path for a in report.actions] == [CI_WORKFLOW_REL, SYNC_NITS_WORKFLOW_REL]
+    assert all(a.status == "created" for a in report.actions)
+
+    ci_text = (repo / CI_WORKFLOW_REL).read_text(encoding="utf-8")
+    _assert_workflow_hardened(ci_text)
+    assert "fetch-depth: 0" in ci_text
+    assert "PR_BASE_REF: ${{ github.event.pull_request.base.ref }}" in ci_text
+    assert 'DEFAULT_BASE_REF: "release/v2"' in ci_text
+    assert 'BASE_BRANCH="${PR_BASE_REF:-$DEFAULT_BASE_REF}"' in ci_text
+    assert 'uvx stewardkit check-bar --base "origin/${BASE_BRANCH}" --json' in ci_text
+    # Parity is off and check-bar already covers doc_readers, so no duplicate step.
+    assert "--doc-readers-only" not in ci_text
+
+    nits_text = (repo / SYNC_NITS_WORKFLOW_REL).read_text(encoding="utf-8")
+    _assert_workflow_hardened(nits_text)
+    assert "name: Sync Nits to Issues" in nits_text
+    assert 'branches: ["release/v2"]' in nits_text
+    assert 'paths: ["custom/nits-log/**"]' in nits_text
+    assert "permissions:\n  contents: read\n  issues: write\n" in nits_text
+    assert "group: stewardkit-sync-nits" in nits_text
+    assert "cancel-in-progress: false" in nits_text
+    assert "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release/v2'" in nits_text
+    assert (
+        "github.event.pull_request.merged == true && "
+        "github.event.pull_request.head.repo.full_name == github.repository"
+    ) in nits_text
+    assert "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}" in nits_text
+    assert "INPUT_BACKFILL_CLOSED: ${{ inputs.backfill_closed }}" in nits_text
+    assert "INPUT_DRY_RUN: ${{ inputs.dry_run }}" in nits_text
+    assert 'uvx stewardkit "${args[@]}"' in nits_text
+
+    # Disabled docs.nits_dir ("") must fail closed before writing anything.
+    no_nits_repo = tmp_path / "no_nits_repo"
+    init_repo(no_nits_repo, profile="standard", harnesses=["claude"], nits_dir="")
+    with pytest.raises(ScaffoldCIError, match="nits_dir"):
+        scaffold_ci(no_nits_repo, with_sync_nits=True)
+    assert not (no_nits_repo / ".github" / "workflows").exists()
+
+
+def test_scaffold_ci_idempotency_dry_run_and_force_overwrite(tmp_path: Path) -> None:
+    repo = tmp_path / "idem_repo"
+    init_repo(repo, profile="standard", harnesses=["claude"])
+
+    # Dry-run creates no files or directories.
+    dry = scaffold_ci(repo, with_sync_nits=True, dry_run=True)
+    assert dry.dry_run is True
+    assert [a.status for a in dry.actions] == ["created", "created"]
+    assert not (repo / ".github" / "workflows").exists()
+
+    # First real run creates workflows.
+    first = scaffold_ci(repo, with_sync_nits=True)
+    assert [a.status for a in first.actions] == ["created", "created"]
+    ci_path = repo / CI_WORKFLOW_REL
+    original_ci = ci_path.read_text(encoding="utf-8")
+
+    # Second run is idempotent -> unchanged.
+    second = scaffold_ci(repo, with_sync_nits=True)
+    assert [a.status for a in second.actions] == ["unchanged", "unchanged"]
+    assert all(a.detail == "up to date" for a in second.actions)
+
+    # Custom user edit without --force -> skipped without overwriting.
+    custom_content = "# user customized workflow\n"
+    ci_path.write_text(custom_content, encoding="utf-8")
+    skipped = scaffold_ci(repo, with_sync_nits=True)
+    assert skipped.actions[0].status == "skipped"
+    assert "force" in skipped.actions[0].detail
+    assert skipped.actions[1].status == "unchanged"
+    assert ci_path.read_text(encoding="utf-8") == custom_content
+
+    # Dry-run with --force reports updated but does not modify file.
+    dry_force = scaffold_ci(repo, with_sync_nits=True, force=True, dry_run=True)
+    assert dry_force.actions[0].status == "updated"
+    assert ci_path.read_text(encoding="utf-8") == custom_content
+
+    # Real run with --force overwrites cleanly.
+    forced = scaffold_ci(repo, with_sync_nits=True, force=True)
+    assert forced.actions[0].status == "updated"
+    assert forced.actions[0].detail == "overwritten via --force"
+    assert forced.actions[1].status == "unchanged"
+    assert ci_path.read_text(encoding="utf-8") == original_ci
+
+
+def test_scaffold_ci_validates_branch_project_mode_and_symlink_containment(tmp_path: Path) -> None:
+    bad_branches = [
+        "",
+        "   ",
+        "-leading-dash",
+        "main branch",
+        "main\ninjected: true",
+        'main"',
+        "main'",
+        "${{ github.ref }}",
+        "release/..evil",
+        "release//double",
+        "/leading-slash",
+        "trailing-slash/",
+        ".hidden",
+        "release/.hidden",
+        "trailing-dot.",
+        "main.lock",
+        "a.lock/b",
+        "main@{0}",
+    ]
+    for bad in bad_branches:
+        with pytest.raises(ScaffoldCIError):
+            validate_workflow_branch(bad)
+
+    # Valid branch names pass cleanly.
+    assert validate_workflow_branch("main") == "main"
+    assert validate_workflow_branch("release/next") == "release/next"
+    assert validate_workflow_branch("release/v1.2_rc-1") == "release/v1.2_rc-1"
+
+    # Global Mode (no .stewardkit.toml) fails closed without touching disk.
+    global_repo = tmp_path / "global_only"
+    global_repo.mkdir()
+    with pytest.raises(ScaffoldCIError, match="Project Mode"):
+        scaffold_ci(global_repo)
+    assert not (global_repo / ".github").exists()
+
+    outside = tmp_path / "outside_target"
+    outside.mkdir()
+    sentinel = outside / "sentinel.yml"
+    sentinel.write_text("UNTOUCHED\n", encoding="utf-8")
+
+    # 1. Symlinked .github directory rejected even under dry_run and force.
+    repo_gh_link = tmp_path / "repo_gh_link"
+    init_repo(repo_gh_link, harnesses=["claude"])
+    gh_link = repo_gh_link / ".github"
+    try:
+        gh_link.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable in this environment: {exc}")
+
+    for dry_run_flag in (True, False):
+        for force_flag in (False, True):
+            with pytest.raises(ScaffoldCIError, match="symlink"):
+                scaffold_ci(repo_gh_link, dry_run=dry_run_flag, force=force_flag)
+    assert not (outside / "workflows").exists()
+
+    # 2. Symlinked .github/workflows directory rejected even under dry_run and force.
+    repo_wf_link = tmp_path / "repo_wf_link"
+    init_repo(repo_wf_link, harnesses=["claude"])
+    (repo_wf_link / ".github").mkdir(exist_ok=True)
+    (repo_wf_link / ".github" / "workflows").symlink_to(outside, target_is_directory=True)
+    for dry_run_flag in (True, False):
+        for force_flag in (False, True):
+            with pytest.raises(ScaffoldCIError, match="symlink"):
+                scaffold_ci(repo_wf_link, dry_run=dry_run_flag, force=force_flag)
+    assert not (outside / "stewardkit-ci.yml").exists()
+
+    # 3. Symlinked workflow leaf file rejected even under dry_run and force.
+    repo_file_link = tmp_path / "repo_file_link"
+    init_repo(repo_file_link, harnesses=["claude"])
+    wf_dir = repo_file_link / ".github" / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / "stewardkit-ci.yml").symlink_to(sentinel)
+    for dry_run_flag in (True, False):
+        for force_flag in (False, True):
+            with pytest.raises(ScaffoldCIError, match="symlink"):
+                scaffold_ci(repo_file_link, dry_run=dry_run_flag, force=force_flag)
+    assert sentinel.read_text(encoding="utf-8") == "UNTOUCHED\n"
+
+    # 4. Workflow path existing as a directory fails closed.
+    repo_dir_leaf = tmp_path / "repo_dir_leaf"
+    init_repo(repo_dir_leaf, harnesses=["claude"])
+    (repo_dir_leaf / CI_WORKFLOW_REL).mkdir(parents=True)
+    with pytest.raises(ScaffoldCIError, match="not a regular file"):
+        scaffold_ci(repo_dir_leaf, force=True)
+
+
+def test_init_with_scaffold_ci_and_cli_table_json_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. `stewardkit init --scaffold-ci --dry-run --json` previews without writing.
+    dry_repo = tmp_path / "init_dry_repo"
+    rc = main(
+        [
+            "init",
+            str(dry_repo),
+            "--harnesses",
+            "claude",
+            "--scaffold-ci",
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["ok"] is True
+    assert dry_payload["dry_run"] is True
+    assert CI_WORKFLOW_REL in dry_payload["scaffolded"]
+    assert not dry_repo.exists()
+
+    # 2. `stewardkit init --scaffold-ci` writes config, harness rules, and CI workflow.
+    init_target = tmp_path / "init_real_repo"
+    rc = main(
+        [
+            "init",
+            str(init_target),
+            "--harnesses",
+            "claude",
+            "--default-branch",
+            "develop",
+            "--scaffold-ci",
+        ]
+    )
+    assert rc == 0
+    out_init = capsys.readouterr().out
+    assert CI_WORKFLOW_REL in out_init
+    assert (init_target / CONFIG_FILENAME).is_file()
+    ci_file = init_target / CI_WORKFLOW_REL
+    assert ci_file.is_file()
+    assert 'branches: ["develop"]' in ci_file.read_text(encoding="utf-8")
+
+    # 3. `init --scaffold-ci` fails closed BEFORE writing .stewardkit.toml on symlinked .github/workflows.
+    outside = tmp_path / "outside_init"
+    outside.mkdir()
+    sym_repo = tmp_path / "init_symlink_repo"
+    (sym_repo / ".github").mkdir(parents=True)
+    try:
+        (sym_repo / ".github" / "workflows").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable in this environment: {exc}")
+
+    rc_sym = main(["init", str(sym_repo), "--harnesses", "claude", "--scaffold-ci", "--json"])
+    assert rc_sym == 1
+    err_sym = json.loads(capsys.readouterr().out)
+    assert err_sym["ok"] is False
+    assert "symlink" in err_sym["error"].lower()
+    assert not (sym_repo / CONFIG_FILENAME).exists()
+    assert not (outside / "stewardkit-ci.yml").exists()
+
+    # 4. `stewardkit scaffold-ci` CLI human table and --json outputs + exit codes 0/1.
+    cli_repo = tmp_path / "cli_scaffold_repo"
+    init_repo(cli_repo, harnesses=["claude"], default_branch="main")
+
+    rc_table = main(["scaffold-ci", str(cli_repo), "--with-check-bar", "--with-sync-nits"])
+    assert rc_table == 0
+    table_out = capsys.readouterr().out
+    assert "PASS" in table_out
+    assert CI_WORKFLOW_REL in table_out
+    assert SYNC_NITS_WORKFLOW_REL in table_out
+
+    rc_json = main(
+        [
+            "scaffold-ci",
+            str(cli_repo),
+            "--with-check-bar",
+            "--with-sync-nits",
+            "--json",
+        ]
+    )
+    assert rc_json == 0
+    json_payload = json.loads(capsys.readouterr().out)
+    assert json_payload["ok"] is True
+    assert json_payload["repo"] == str(cli_repo.resolve())
+    assert json_payload["base_branch"] == "main"
+    assert json_payload["dry_run"] is False
+    assert json_payload["force"] is False
+    assert len(json_payload["actions"]) == 2
+    assert json_payload["actions"][0]["path"] == CI_WORKFLOW_REL
+    assert json_payload["actions"][0]["action"] == "unchanged"
+    assert isinstance(json_payload["actions"][0]["byte_size"], int)
+    assert json_payload["actions"][0]["detail"] == "up to date"
+
+    # Error exit code 1 (JSON and human stderr) on invalid --base-branch.
+    rc_bad_json = main(["scaffold-ci", str(cli_repo), "--base-branch", "bad..branch", "--json"])
+    assert rc_bad_json == 1
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert bad_payload["ok"] is False
+    assert "invalid workflow base branch" in bad_payload["error"]
+
+    rc_bad_text = main(["scaffold-ci", str(cli_repo), "--base-branch", "bad branch"])
+    assert rc_bad_text == 1
+    captured_bad = capsys.readouterr()
+    assert "FAIL" in captured_bad.err
+    assert "scaffold-ci" in captured_bad.err
