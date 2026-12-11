@@ -85,17 +85,60 @@ def test_is_non_releasable_path_classification() -> None:
 
 
 def test_main_allows_same_repo_release_next_and_blocks_fork_spoofing() -> None:
-    # Same-repo release/next -> main is allowed (case-insensitive repo name match)
-    ok_res = target_mod.evaluate_pr_target(
-        base_ref="main",
-        head_ref="release/next",
-        base_repo="mitchell-abbott/stewardkit",
-        head_repo="Mitchell-Abbott/StewardKit",
-        files=["src/stewardkit/cli.py", "CHANGELOG.md"],
-    )
-    assert ok_res.ok is True
+    # Same-repo release/next -> main (case-insensitive trimmed repos) is unconditionally blocked,
+    # even with allow-main or hotfix override labels
+    for override_labels in ((), ("allow-main",), ("hotfix",), ("Allow-Main", "HOTFIX")):
+        blocked = target_mod.evaluate_pr_target(
+            base_ref="main",
+            head_ref="release/next",
+            base_repo="  mitchell-abbott/stewardkit  ",
+            head_repo=" Mitchell-Abbott/StewardKit ",
+            labels=override_labels,
+            files=["src/stewardkit/cli.py", "CHANGELOG.md"],
+        )
+        assert blocked.ok is False
+        assert "preview-only" in blocked.reason
+        joined_rem = " ".join(blocked.remediation)
+        assert ".github/workflows/release.yml" in joined_rem
 
-    # Fork spoofing head_ref == release/next is blocked
+    # Same-repo release/next -> main is still blocked with zero releasable files or empty file lists
+    for files in ([], [".github/workflows/ci.yml"]):
+        blocked_empty = target_mod.evaluate_pr_target(
+            base_ref="main",
+            head_ref="release/next",
+            base_repo="mitchell-abbott/stewardkit",
+            head_repo="Mitchell-Abbott/StewardKit",
+            files=files,
+        )
+        assert blocked_empty.ok is False
+        assert "preview-only" in blocked_empty.reason
+        assert ".github/workflows/release.yml" in " ".join(blocked_empty.remediation)
+
+    # Leading/trailing whitespace around base_ref / head_ref is trimmed (case-sensitivity preserved)
+    trimmed_blocked = target_mod.evaluate_pr_target(
+        base_ref="  main  ",
+        head_ref="  release/next  ",
+        base_repo="mitchell-abbott/stewardkit",
+        head_repo="mitchell-abbott/stewardkit",
+        files=[],
+    )
+    assert trimmed_blocked.ok is False
+    assert trimmed_blocked.base_ref == "main"
+    assert trimmed_blocked.head_ref == "release/next"
+    assert ".github/workflows/release.yml" in " ".join(trimmed_blocked.remediation)
+
+    case_sensitive_branch = target_mod.evaluate_pr_target(
+        base_ref="  main  ",
+        head_ref="  Release/Next  ",
+        base_repo="mitchell-abbott/stewardkit",
+        head_repo="mitchell-abbott/stewardkit",
+        files=[".github/workflows/ci.yml"],
+    )
+    assert case_sensitive_branch.ok is True
+    assert case_sensitive_branch.base_ref == "main"
+    assert case_sensitive_branch.head_ref == "Release/Next"
+
+    # Fork spoofing head_ref == release/next remains blocked
     fork_res = target_mod.evaluate_pr_target(
         base_ref="main",
         head_ref="release/next",
@@ -106,7 +149,8 @@ def test_main_allows_same_repo_release_next_and_blocks_fork_spoofing() -> None:
     assert fork_res.ok is False
     assert fork_res.releasable_files == ["src/stewardkit/cli.py"]
 
-    # Deleted fork (empty or whitespace-only head_repo/base_repo) with head_ref == release/next is blocked
+    # Deleted fork (empty or whitespace-only head_repo/base_repo) with head_ref == release/next
+    # remains blocked
     for base_r, head_r in (
         ("mitchell-abbott/stewardkit", ""),
         ("mitchell-abbott/stewardkit", "   "),

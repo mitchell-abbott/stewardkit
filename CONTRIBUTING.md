@@ -48,7 +48,7 @@ uv tool install --editable .
 
 ### Cutting a Release (Maintainers)
 
-Whenever `release/next` has commits ahead of `main`, `sync-release.yml` maintains a Draft preview PR (`chore(release): next release preview`) targeting `main`. **Never manually squash-merge this Draft preview PR.**
+Whenever `release/next` has commits ahead of `main`, `sync-release.yml` maintains a Draft preview PR (`chore(release): next release preview`) targeting `main`. **Never manually squash-merge this Draft preview PR** — the required `check-target-branch` check intentionally stays red on the `release/next` → `main` Draft preview PR to hard-block any manual merge (even if marked ready or labeled with override labels), while the **Release** workflow promotes `main` directly via git push.
 
 To cut a release:
 

@@ -189,6 +189,8 @@ def evaluate_pr_target(
     files: Iterable[str] = (),
 ) -> TargetCheckResult:
     """Evaluate whether a PR targeting `base_ref` conforms to rolling release branch rules."""
+    base_ref_clean = base_ref.strip()
+    head_ref_clean = head_ref.strip()
     normalized_unique = sorted(
         {normalize_repo_path(p) for p in files if p and normalize_repo_path(p)}
     )
@@ -199,29 +201,35 @@ def evaluate_pr_target(
     base_repo_clean = base_repo.strip()
     head_repo_clean = head_repo.strip()
     same_repo_release_pr = (
-        head_ref == "release/next"
+        head_ref_clean == "release/next"
         and bool(base_repo_clean)
         and bool(head_repo_clean)
         and head_repo_clean.lower() == base_repo_clean.lower()
     )
 
-    if base_ref == "main":
+    if base_ref_clean == "main":
         if same_repo_release_pr:
             return TargetCheckResult(
-                ok=True,
-                base_ref=base_ref,
-                head_ref=head_ref,
-                reason="Allowed: release PR from same-repo 'release/next' to 'main'.",
+                ok=False,
+                base_ref=base_ref_clean,
+                head_ref=head_ref_clean,
+                reason=(
+                    "Blocked: PRs from 'release/next' to 'main' are preview-only and cannot be "
+                    "merged manually (even with override labels)."
+                ),
                 releasable_files=releasable,
                 non_releasable_files=non_releasable,
-                remediation=[],
+                remediation=[
+                    "Keep the 'release/next' -> 'main' PR as a Draft preview only; do not merge it via the PR button (eliminating accidental squash-merges and Draft->Ready race windows).",
+                    "Cut releases exclusively via the Release workflow (.github/workflows/release.yml, workflow_dispatch on 'release/next'), which bumps versions, publishes PyPI/Homebrew, promotes 'main' cleanly via fast-forward/--no-ff, and creates the release tag.",
+                ],
             )
         matched_main = sorted(MAIN_OVERRIDE_LABELS & label_set)
         if matched_main:
             return TargetCheckResult(
                 ok=True,
-                base_ref=base_ref,
-                head_ref=head_ref,
+                base_ref=base_ref_clean,
+                head_ref=head_ref_clean,
                 reason=f"Allowed: override label present ({', '.join(matched_main)}).",
                 releasable_files=releasable,
                 non_releasable_files=non_releasable,
@@ -230,8 +238,8 @@ def evaluate_pr_target(
         if not releasable:
             return TargetCheckResult(
                 ok=True,
-                base_ref=base_ref,
-                head_ref=head_ref,
+                base_ref=base_ref_clean,
+                head_ref=head_ref_clean,
                 reason="Allowed: PR modifies no releasable files (main-only changes).",
                 releasable_files=releasable,
                 non_releasable_files=non_releasable,
@@ -239,8 +247,8 @@ def evaluate_pr_target(
             )
         return TargetCheckResult(
             ok=False,
-            base_ref=base_ref,
-            head_ref=head_ref,
+            base_ref=base_ref_clean,
+            head_ref=head_ref_clean,
             reason=(
                 f"Blocked: PR targeting 'main' modifies {len(releasable)} releasable file(s) "
                 "without an override label."
@@ -253,13 +261,13 @@ def evaluate_pr_target(
             ],
         )
 
-    if base_ref == "release/next":
+    if base_ref_clean == "release/next":
         matched_release = sorted(RELEASE_OVERRIDE_LABELS & label_set)
         if matched_release:
             return TargetCheckResult(
                 ok=True,
-                base_ref=base_ref,
-                head_ref=head_ref,
+                base_ref=base_ref_clean,
+                head_ref=head_ref_clean,
                 reason=f"Allowed: override label present ({', '.join(matched_release)}).",
                 releasable_files=releasable,
                 non_releasable_files=non_releasable,
@@ -273,8 +281,8 @@ def evaluate_pr_target(
             )
             return TargetCheckResult(
                 ok=True,
-                base_ref=base_ref,
-                head_ref=head_ref,
+                base_ref=base_ref_clean,
+                head_ref=head_ref_clean,
                 reason=reason,
                 releasable_files=releasable,
                 non_releasable_files=non_releasable,
@@ -282,8 +290,8 @@ def evaluate_pr_target(
             )
         return TargetCheckResult(
             ok=False,
-            base_ref=base_ref,
-            head_ref=head_ref,
+            base_ref=base_ref_clean,
+            head_ref=head_ref_clean,
             reason=(
                 f"Blocked: PR targeting 'release/next' modifies only non-releasable file(s) "
                 f"({len(non_releasable)} file(s))."
@@ -299,9 +307,9 @@ def evaluate_pr_target(
 
     return TargetCheckResult(
         ok=True,
-        base_ref=base_ref,
-        head_ref=head_ref,
-        reason=f"Allowed: base branch '{base_ref}' is not guarded by PR target policy.",
+        base_ref=base_ref_clean,
+        head_ref=head_ref_clean,
+        reason=f"Allowed: base branch '{base_ref_clean}' is not guarded by PR target policy.",
         releasable_files=releasable,
         non_releasable_files=non_releasable,
         remediation=[],
