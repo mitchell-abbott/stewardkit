@@ -1070,6 +1070,60 @@ def test_lexer_doc_reader_variable_reassignment_and_lhs_isolation(tmp_path: Path
     assert len(quoted_findings) == 1
     assert quoted_findings[0].doc_ref == "README.md"
 
+    # 5. R2-F1: Self-shadowing doc read is flagged using pre-assignment `doc_vars`, then clears `doc`
+    rust_doc_shadow = tmp_path / "rust_doc_shadow"
+    (rust_doc_shadow / "tests").mkdir(parents=True)
+    (rust_doc_shadow / "tests" / "doc_shadow.rs").write_text(
+        "#[test]\n"
+        "fn test_doc_shadow() {\n"
+        '    let doc = "README.md";\n'
+        "    let doc = std::fs::read_to_string(doc).unwrap();\n"
+        "    let _ = std::fs::read_to_string(doc);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    doc_shadow_findings = find_doc_reader_tests(rust_doc_shadow)
+    assert len(doc_shadow_findings) == 1
+    assert doc_shadow_findings[0].line == 4
+    assert doc_shadow_findings[0].doc_ref == "README.md"
+
+    # 6. R2-F1: Self-shadowing temp read uses pre-assignment `temp_vars` (not flagged), then clears `dir`
+    rust_temp_shadow = tmp_path / "rust_temp_shadow"
+    (rust_temp_shadow / "tests").mkdir(parents=True)
+    (rust_temp_shadow / "tests" / "temp_shadow.rs").write_text(
+        "#[test]\n"
+        "fn test_temp_shadow() {\n"
+        "    let dir = tempfile::tempdir().unwrap();\n"
+        '    let dir = std::fs::read_to_string(dir.path().join("README.md")).unwrap();\n'
+        "    let _ = dir;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert find_doc_reader_tests(rust_temp_shadow) == []
+
+    # 7. R2-F2: Rust lifetime annotations in LHS bind `doc_vars` and clear `temp_vars` cleanly
+    rust_lifetime = tmp_path / "rust_lifetime"
+    (rust_lifetime / "tests").mkdir(parents=True)
+    (rust_lifetime / "tests" / "lifetime_test.rs").write_text(
+        "#[test]\n"
+        "fn test_lifetime_doc_binding() {\n"
+        '    let doc: &\'a str = "README.md";\n'
+        "    let _ = std::fs::read_to_string(doc);\n"
+        "}\n"
+        "#[test]\n"
+        "fn test_lifetime_temp_clearing() {\n"
+        "    let dir = tempfile::tempdir().unwrap();\n"
+        "    let dir: &'a str = get_repo_root();\n"
+        '    let _ = std::fs::read_to_string(format!("{}/README.md", dir));\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    lifetime_findings = find_doc_reader_tests(rust_lifetime)
+    assert [(f.line, f.doc_ref) for f in lifetime_findings] == [
+        (4, "README.md"),
+        (10, "{}/README.md"),
+    ]
+
 
 def test_lexer_doc_reader_quote_masking_and_perl_powershell_tightening(tmp_path: Path) -> None:
     """Quote-masked API/unquoted scanning and tightened Perl/PowerShell patterns avoid false positives."""
@@ -1101,6 +1155,7 @@ def test_lexer_doc_reader_quote_masking_and_perl_powershell_tightening(tmp_path:
         '    $obj.Type = "README.md"\n'
         '    Invoke-Thing -Type "README.md"\n'
         '    $cfg = @{ type = "README.md" }\n'
+        '    $cfg2 = @{ cat  = "README.md" }\n'
         "  }\n"
         "}\n",
         encoding="utf-8",
@@ -1315,6 +1370,36 @@ def test_bar_and_doc_reader_scanners_stay_linear_on_pathological_inputs(tmp_path
     assert errors == []
     assert len(violations) == 5_000
     assert all(v.reason == "currency" for v in violations)
+
+    # 4. R2-M-1: Unclosed escaped quotes in `_mask_quoted_strings` stay strictly linear
+    mask_repo = tmp_path / "mask_perf"
+    (mask_repo / "tests").mkdir(parents=True)
+    (mask_repo / "tests" / "quotes.test.ts").write_text(
+        '"' + '\\"' * 25_000 + "\n"
+        "'" + "\\'" * 25_000 + "\n"
+        "`" + "\\`" * 25_000 + "\n",
+        encoding="utf-8",
+    )
+    (mask_repo / "tests" / "Quotes.Tests.ps1").write_text(
+        '"' + '`"' * 25_000 + "\n",
+        encoding="utf-8",
+    )
+    t3 = time.monotonic()
+    assert find_doc_reader_tests(mask_repo) == []
+    assert time.monotonic() - t3 < 1.0
+
+    # 5. R2-M-2: Unclosed interpolation openers in `_INTERPOLATION_EXPR_RE` stay strictly linear
+    interp_repo = tmp_path / "interp_perf"
+    (interp_repo / "tests").mkdir(parents=True)
+    (interp_repo / "tests" / "interp.test.ts").write_text(
+        'const a = "' + ("${" * 30_000) + '";\n'
+        'const b = "' + ("#{" * 30_000) + '";\n'
+        'const c = "' + ("\\(" * 30_000) + '";\n',
+        encoding="utf-8",
+    )
+    t4 = time.monotonic()
+    assert find_doc_reader_tests(interp_repo) == []
+    assert time.monotonic() - t4 < 1.0
 
 
 def test_cli_check_tests_sanitization_and_bounded_regular_file_reader(

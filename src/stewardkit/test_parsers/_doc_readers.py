@@ -21,7 +21,10 @@ _UNIVERSAL_TEMP_PATH_RE = re.compile(
 _IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_-]*)\b")
 _UNQUOTED_TOKEN_RE = re.compile(r"[^\s\"'`()\[\]{},;<>|&]+")
 _INTERPOLATION_EXPR_RE = re.compile(
-    r"\$\{[^}\n]++\}|\$[A-Za-z_][A-Za-z0-9_]*+|#\{[^}\n]++\}|\\\([^)\n]++\)"
+    r"\$\{(?:(?!\$\{)[^}\n])++\}"
+    r"|\$[A-Za-z_][A-Za-z0-9_]*+"
+    r"|#\{(?:(?!#\{)[^}\n])++\}"
+    r"|\\\((?:(?!\\\()[^)\n])++\)"
 )
 
 _NON_BINDING_KEYWORDS: frozenset[str] = frozenset(
@@ -680,6 +683,9 @@ def _mask_quoted_strings(text: str, *, style: str = "c_style") -> str:
     is_lua = style == "double_dash_lua"
     is_doubled = style in {"double_dash_sql", "vb", "cobol"}
     is_hash = style == "hash"
+    no_close_double = -1
+    no_close_single = -1
+    no_close_backtick = -1
 
     def _mask_interior(segment: str) -> str:
         if "\n" not in segment:
@@ -741,6 +747,10 @@ def _mask_quoted_strings(text: str, *, style: str = "c_style") -> str:
 
         # Double-quoted strings
         if ch == '"':
+            if not is_doubled and i < no_close_double:
+                out.append(ch)
+                i += 1
+                continue
             j = i + 1
             closed = False
             while j < n:
@@ -769,6 +779,8 @@ def _mask_quoted_strings(text: str, *, style: str = "c_style") -> str:
                 out.append('"')
                 i = j + 1
             else:
+                if not is_doubled and j > no_close_double:
+                    no_close_double = j
                 out.append(ch)
                 i += 1
             continue
@@ -780,6 +792,10 @@ def _mask_quoted_strings(text: str, *, style: str = "c_style") -> str:
                     out.append(ch)
                     i += 1
                     continue
+            if not (is_doubled or is_ps) and i < no_close_single:
+                out.append(ch)
+                i += 1
+                continue
             j = i + 1
             closed = False
             while j < n:
@@ -805,12 +821,18 @@ def _mask_quoted_strings(text: str, *, style: str = "c_style") -> str:
                 out.append("'")
                 i = j + 1
             else:
+                if not (is_doubled or is_ps) and j > no_close_single:
+                    no_close_single = j
                 out.append(ch)
                 i += 1
             continue
 
         # Backtick template/raw strings (JS/TS/Go/hash; NOT PowerShell escape char)
         if ch == "`" and not is_rust and not is_ps and not is_doubled and not is_lua:
+            if i < no_close_backtick:
+                out.append(ch)
+                i += 1
+                continue
             j = i + 1
             closed = False
             while j < n:
@@ -828,6 +850,8 @@ def _mask_quoted_strings(text: str, *, style: str = "c_style") -> str:
                 out.append("`")
                 i = j + 1
             else:
+                if j > no_close_backtick:
+                    no_close_backtick = j
                 out.append(ch)
                 i += 1
             continue
@@ -894,47 +918,33 @@ def _extract_doc_refs_from_text(
     return refs
 
 
-def _find_assignment_split_index(line: str) -> tuple[int, int] | None:
-    """Return `(op_start, op_end)` of the first assignment operator (`=`, `:=`, `<-`) outside quotes."""
-    in_quote: str | None = None
+_COMPOUND_ASSIGN_PREV: frozenset[str] = frozenset(
+    {"=", "!", "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "~", ".", "?"}
+)
+
+
+def _find_assignment_split_index(masked_line: str) -> tuple[int, int] | None:
+    """Return `(op_start, op_end)` of the first assignment operator (`=`, `:=`, `<-`) in `masked_line`."""
     i = 0
-    n = len(line)
+    n = len(masked_line)
     while i < n:
-        ch = line[i]
-        if in_quote is not None:
-            if ch == "\\" and in_quote != "'":
-                i += 2
-                continue
-            if ch == in_quote:
-                in_quote = None
-            i += 1
-            continue
-        if ch in {'"', "'", "`"}:
-            in_quote = ch
-            i += 1
-            continue
-        if ch == ":" and i + 1 < n and line[i + 1] == "=":
+        ch = masked_line[i]
+        if ch == ":" and i + 1 < n and masked_line[i + 1] == "=":
             return i, i + 2
-        if ch == "<" and i + 1 < n and line[i + 1] == "-":
+        if ch == "<" and i + 1 < n and masked_line[i + 1] == "-":
             return i, i + 2
         if ch == "=":
-            prev_ch = line[i - 1] if i > 0 else ""
-            next_ch = line[i + 1] if i + 1 < n else ""
-            if prev_ch not in {"=", "!", "<", ">"} and next_ch not in {"=", ">"}:
+            prev_ch = masked_line[i - 1] if i > 0 else ""
+            next_ch = masked_line[i + 1] if i + 1 < n else ""
+            if (
+                prev_ch not in _COMPOUND_ASSIGN_PREV
+                and next_ch not in {"=", ">"}
+                and not (prev_ch == "[" and next_ch == "[")
+                and not (prev_ch == "]" and next_ch == "]")
+            ):
                 return i, i + 1
-            i += 2
-            continue
         i += 1
     return None
-
-
-def _find_assignment_split(line: str) -> tuple[str, str] | None:
-    """Split a simple assignment statement into `(lhs, rhs)` outside quotes, or return `None`."""
-    idx = _find_assignment_split_index(line)
-    if idx is None:
-        return None
-    op_start, op_end = idx
-    return line[:op_start], line[op_end:]
 
 
 _COBOL_VALUE_RE = re.compile(
@@ -943,20 +953,28 @@ _COBOL_VALUE_RE = re.compile(
 )
 
 
-def _extract_binding(line: str, *, is_cobol: bool = False) -> tuple[str, str] | None:
-    """Extract `(var_name, rhs)` from a single-target variable declaration/assignment line, or `None`."""
-    if is_cobol:
-        cm = _COBOL_VALUE_RE.match(line)
+def _extract_binding(
+    line: str,
+    masked_line: str,
+    spec: DocReaderLangSpec,
+    assign_idx: tuple[int, int] | None,
+) -> tuple[str, str, str] | None:
+    """Extract `(var_name, rhs, masked_rhs)` from a single-target declaration/assignment line, or `None`."""
+    if spec.comment_style == "cobol":
+        cm = _COBOL_VALUE_RE.match(masked_line)
         if cm:
-            return cm.group(1), cm.group(2)
+            rhs_start, rhs_end = cm.span(2)
+            return cm.group(1), line[rhs_start:rhs_end], masked_line[rhs_start:rhs_end]
 
-    split = _find_assignment_split(line)
-    if split is None:
+    if assign_idx is None:
         return None
-    lhs, rhs = split
+    op_start, op_end = assign_idx
+    lhs = masked_line[:op_start]
+    rhs = line[op_end:]
+    masked_rhs = masked_line[op_end:]
     if "(" in lhs or ")" in lhs or "," in lhs:
         return None
-    # Strip type annotations like `let doc: PathBuf` or `val doc: String`
+    # Strip type annotations like `let doc: PathBuf`, `val doc: String`, or `let doc: &'a str`
     if ":" in lhs:
         lhs = lhs.split(":", 1)[0]
     # Strip trailing punctuation / whitespace
@@ -971,7 +989,7 @@ def _extract_binding(line: str, *, is_cobol: bool = False) -> tuple[str, str] | 
     var_name = tokens[-1]
     if var_name == "_" or var_name.lower() in _NON_BINDING_KEYWORDS:
         return None
-    return var_name, rhs
+    return var_name, rhs, masked_rhs
 
 
 def _normalize_var(name: str, case_insensitive: bool) -> str:
@@ -1001,6 +1019,8 @@ def _text_uses_temp(
                 return True
     # Also inspect explicit string interpolation expressions (e.g., `$dir`, `${var.tmp_dir}`, `#{tmpdir}`)
     for quoted_val in _extract_quoted_strings(text):
+        if "$" not in quoted_val and "#{" not in quoted_val and "\\(" not in quoted_val:
+            continue
         for interp in _INTERPOLATION_EXPR_RE.finditer(quoted_val):
             expr = interp.group(0)
             if spec.temp_anchor_re.search(expr):
@@ -1060,7 +1080,6 @@ def scan_lexer_doc_readers(
     source = read_regular_utf8_bounded(fpath)
     stripped = strip_comments_preserving_lines(source, spec.comment_style)
     lines = stripped.split("\n")
-    is_cobol = spec.comment_style == "cobol"
 
     temp_vars: set[str] = set()
     doc_vars: dict[str, str] = {}
@@ -1073,13 +1092,70 @@ def scan_lexer_doc_readers(
             continue
 
         masked_line = _mask_quoted_strings(line, style=spec.comment_style)
+        assign_idx = _find_assignment_split_index(masked_line)
+        binding = _extract_binding(line, masked_line, spec, assign_idx)
 
-        # 1. Track variable bindings (temp-anchored vars vs repo-doc vars)
-        binding = _extract_binding(line, is_cobol=is_cobol)
+        # 1. Check file-reading APIs FIRST against pre-assignment temp_vars/doc_vars
+        #    (and up to 2 continuation lines if parens stay open) so self-shadowing
+        #    like `let doc = read_to_string(doc)` sees the prior binding before Step 2 updates it.
+        api_match = spec.read_api_re.search(masked_line)
+        if api_match is not None:
+            min_start = (
+                assign_idx[1]
+                if assign_idx is not None and assign_idx[0] <= api_match.start()
+                else 0
+            )
+            call_start = _find_call_start(masked_line, api_match.start(), min_start)
+
+            window = line[call_start:]
+            masked_window = masked_line[call_start:]
+            if masked_window.count("(") > masked_window.count(")"):
+                depth = masked_window.count("(") - masked_window.count(")")
+                parts = [window]
+                masked_parts = [masked_window]
+                for lookahead in range(idx + 1, min(idx + 3, total)):
+                    nxt = lines[lookahead]
+                    masked_nxt = _mask_quoted_strings(nxt, style=spec.comment_style)
+                    parts.append(nxt)
+                    masked_parts.append(masked_nxt)
+                    depth += masked_nxt.count("(") - masked_nxt.count(")")
+                    if depth <= 0:
+                        break
+                window = " ".join(parts)
+                masked_window = " ".join(masked_parts)
+
+            if not _text_uses_temp(window, spec, temp_vars, masked_text=masked_window):
+                matched_refs = _extract_doc_refs_from_text(
+                    window,
+                    masked_text=masked_window,
+                    style=spec.comment_style,
+                )
+                if not matched_refs and doc_vars:
+                    for m in _IDENT_RE.finditer(masked_window):
+                        key = _normalize_var(m.group(1), spec.case_insensitive)
+                        if key in doc_vars:
+                            matched_refs.append(doc_vars[key])
+                            break
+
+                lineno = idx + 1
+                for ref in matched_refs:
+                    dedup_key = (lineno, ref)
+                    if dedup_key not in seen:
+                        seen.add(dedup_key)
+                        findings.append(
+                            DocReaderFinding(
+                                file=rel_file,
+                                test_name="<module>",
+                                line=lineno,
+                                doc_ref=ref,
+                                language=spec.language,
+                            )
+                        )
+
+        # 2. Track variable bindings (temp-anchored vars vs repo-doc vars) for subsequent lines
         if binding is not None:
-            raw_var, rhs = binding
+            raw_var, rhs, masked_rhs = binding
             var_key = _normalize_var(raw_var, spec.case_insensitive)
-            masked_rhs = _mask_quoted_strings(rhs, style=spec.comment_style)
             if spec.read_api_re.search(masked_rhs):
                 # File-read output is content/status, never a temp-dir or doc-path anchor
                 temp_vars.discard(var_key)
@@ -1110,66 +1186,6 @@ def scan_lexer_doc_readers(
                     else:
                         temp_vars.discard(var_key)
                         doc_vars.pop(var_key, None)
-
-        # 2. Check file-reading APIs on quote-masked line (and up to 2 continuation lines if parens stay open)
-        api_match = spec.read_api_re.search(masked_line)
-        if api_match is None:
-            continue
-
-        assign_idx = _find_assignment_split_index(line)
-        min_start = (
-            assign_idx[1]
-            if assign_idx is not None and assign_idx[0] <= api_match.start()
-            else 0
-        )
-        call_start = _find_call_start(masked_line, api_match.start(), min_start)
-
-        window = line[call_start:]
-        masked_window = masked_line[call_start:]
-        if masked_window.count("(") > masked_window.count(")"):
-            depth = masked_window.count("(") - masked_window.count(")")
-            parts = [window]
-            masked_parts = [masked_window]
-            for lookahead in range(idx + 1, min(idx + 3, total)):
-                nxt = lines[lookahead]
-                masked_nxt = _mask_quoted_strings(nxt, style=spec.comment_style)
-                parts.append(nxt)
-                masked_parts.append(masked_nxt)
-                depth += masked_nxt.count("(") - masked_nxt.count(")")
-                if depth <= 0:
-                    break
-            window = " ".join(parts)
-            masked_window = " ".join(masked_parts)
-
-        if _text_uses_temp(window, spec, temp_vars, masked_text=masked_window):
-            continue
-
-        matched_refs = _extract_doc_refs_from_text(
-            window,
-            masked_text=masked_window,
-            style=spec.comment_style,
-        )
-        if not matched_refs and doc_vars:
-            for m in _IDENT_RE.finditer(masked_window):
-                key = _normalize_var(m.group(1), spec.case_insensitive)
-                if key in doc_vars:
-                    matched_refs.append(doc_vars[key])
-                    break
-
-        lineno = idx + 1
-        for ref in matched_refs:
-            dedup_key = (lineno, ref)
-            if dedup_key not in seen:
-                seen.add(dedup_key)
-                findings.append(
-                    DocReaderFinding(
-                        file=rel_file,
-                        test_name="<module>",
-                        line=lineno,
-                        doc_ref=ref,
-                        language=spec.language,
-                    )
-                )
 
     return findings
 
@@ -1388,7 +1404,7 @@ DOC_READER_SPECS: dict[str, DocReaderLangSpec] = {
             r"(?<![$.-])\b(?:Get-Content|Import-Csv|Import-Clixml|Select-String"
             r"|File::ReadAllText|File::ReadAllLines|File::ReadAllBytes)\b"
             r"|\[(?:System\.)?IO\.File\]::Read(?:AllText|AllLines|AllBytes)\b"
-            r"|(?:^|[;|&({=])\s*(?:gc|cat|type)\s+(?!=)",
+            r"|(?:^|[;|&({=])\s*(?:gc|cat|type)\s++(?!=)",
             ci=True,
         ),
         temp_anchor_re=_compile(
