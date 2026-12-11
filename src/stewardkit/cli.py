@@ -82,11 +82,11 @@ def _print_table(rows: Sequence[tuple[str, str, str]]) -> None:
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _ANSI_ESCAPE_RE = re.compile(
     r"(?:"
-    r"\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x9b[0-?]*[ -/]*[@-~]"
-    r"|\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)"
-    r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)"
-    r"|(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c|\Z)"
+    r"\x1b\[[0-?]*+[ -/]*+[@-~]"
+    r"|\x9b[0-?]*+[ -/]*+[@-~]"
+    r"|\x1b\][^\x07\x1b\x9c]*+(?:\x07|\x1b\\|\x9c|(?=\x1b)|\Z)"
+    r"|\x9d[^\x07\x1b\x9c]*+(?:\x07|\x1b\\|\x9c|(?=\x1b)|\Z)"
+    r"|(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*+(?:\x1b\\|\x9c|(?=\x1b)|\Z)"
     r"|\x1b[@-Z\\-_]"
     r"|\x1b"
     r")"

@@ -6,9 +6,10 @@ import json
 import os
 from pathlib import Path
 import stat
+import time
 import pytest
 
-from stewardkit.cli import _emit_json, main
+from stewardkit.cli import _emit_json, _sanitize_terminal_text, main
 from stewardkit.config import (
     DEFAULT_SPECIALIST_CATALOG,
     user_config_path,
@@ -924,6 +925,19 @@ def test_cli_skills_human_output_sanitizes_terminal_escapes_bidi_and_row_forgery
     assert all(ch not in out_match for ch in forbidden_chars)
     assert "Click Here" in out_match
     assert "cHduZWQ=" not in out_match
+
+    # 3. Linear-time ReDoS hardening (CWE-1333) and ESC-aborted OSC payload stripping
+    for payload, expected in (
+        ("\x9d" * 20_000 + "\x1bX", ""),
+        ("\x90" * 20_000 + "\x1bX", ""),
+        ("\x1b[" + ("0" * 20_000), "[" + ("0" * 20_000)),
+        ("\x9b" + ("0" * 20_000), "0" * 20_000),
+    ):
+        t0 = time.monotonic()
+        assert _sanitize_terminal_text(payload) == expected
+        assert time.monotonic() - t0 < 1.0
+
+    assert _sanitize_terminal_text("\x1b]52;c;cHduZWQ=\x1b[31mhi") == "hi"
 
 
 def test_skills_unpaired_surrogates_safe_in_frontmatter_and_json_output(
