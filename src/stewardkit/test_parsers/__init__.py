@@ -10,6 +10,12 @@ from stewardkit.test_parsers._c_family import (
     skip_balanced,
     tokenize_c_family,
 )
+from stewardkit.test_parsers._doc_readers import (
+    DEFAULT_MAX_SCAN_BYTES,
+    DocReaderFinding,
+    looks_like_doc_ref,
+    read_regular_utf8_bounded,
+)
 from stewardkit.test_parsers.bats import discover_bats_tests, is_bats_test_file
 from stewardkit.test_parsers.cobol import discover_cobol_tests, is_cobol_test_file
 from stewardkit.test_parsers.cpp import discover_cpp_tests, is_cpp_test_file
@@ -35,12 +41,16 @@ from stewardkit.test_parsers.powershell import (
 from stewardkit.test_parsers.r_lang import discover_r_tests, is_r_test_file
 from stewardkit.test_parsers.rego import discover_rego_tests, is_rego_test_file
 from stewardkit.test_parsers.registry import (
+    ALL_LANGUAGE_ADAPTERS,
     C_FAMILY_ADAPTERS,
     EXTRA_LANGUAGE_ADAPTERS,
     SUPPORTED_LANGUAGE_NAMES,
     SUPPORTED_LANGUAGE_SUMMARY,
     UNSUPPORTED_TEST_FILE_RE,
+    VALID_DOC_READER_MODES,
     LanguageAdapter,
+    is_js_test_file,
+    is_python_test_file,
 )
 from stewardkit.test_parsers.ruby import discover_ruby_tests, is_ruby_test_file
 from stewardkit.test_parsers.rust import discover_rust_tests, is_rust_test_file
@@ -55,8 +65,11 @@ from stewardkit.test_parsers.vbnet import discover_vbnet_tests, is_vbnet_test_fi
 from stewardkit.test_parsers.zig import discover_zig_tests, is_zig_test_file
 
 __all__ = [
+    "ALL_LANGUAGE_ADAPTERS",
     "C_FAMILY_ADAPTERS",
+    "DEFAULT_MAX_SCAN_BYTES",
     "DiscoveredFileTests",
+    "DocReaderFinding",
     "EXTRA_LANGUAGE_ADAPTERS",
     "LanguageAdapter",
     "LexerConfig",
@@ -64,6 +77,7 @@ __all__ = [
     "SUPPORTED_LANGUAGE_SUMMARY",
     "Token",
     "UNSUPPORTED_TEST_FILE_RE",
+    "VALID_DOC_READER_MODES",
     "discover_bats_tests",
     "discover_cobol_tests",
     "discover_cpp_tests",
@@ -99,11 +113,13 @@ __all__ = [
     "is_go_test_file",
     "is_helm_test_file",
     "is_java_test_file",
+    "is_js_test_file",
     "is_kotlin_test_file",
     "is_lua_test_file",
     "is_perl_test_file",
     "is_php_test_file",
     "is_powershell_test_file",
+    "is_python_test_file",
     "is_r_test_file",
     "is_rego_test_file",
     "is_ruby_test_file",
@@ -114,6 +130,8 @@ __all__ = [
     "is_terraform_test_file",
     "is_vbnet_test_file",
     "is_zig_test_file",
+    "looks_like_doc_ref",
+    "read_regular_utf8_bounded",
     "skip_angle_brackets",
     "skip_balanced",
     "tokenize_c_family",
