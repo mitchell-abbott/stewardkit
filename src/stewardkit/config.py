@@ -322,11 +322,16 @@ def resolve_path_strict_cycles(path: Path) -> Path:
                 continue
 
             is_link = stat.S_ISLNK(st.st_mode)
-            if not is_link and is_junction_fn is not None:
-                try:
-                    is_link = bool(is_junction_fn(candidate))
-                except OSError:
-                    is_link = False
+            if not is_link and os.name == "nt":
+                if getattr(st, "st_reparse_tag", 0) == getattr(
+                    stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003
+                ):
+                    is_link = True
+                elif callable(is_junction_fn):
+                    try:
+                        is_link = bool(is_junction_fn(candidate))
+                    except OSError:
+                        is_link = False
             if not is_link:
                 current = candidate
                 continue
@@ -517,16 +522,43 @@ def _is_anchored_path(raw: str | Path) -> bool:
     return bool(wp.drive) or bool(wp.root)
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if `path` is a symlink or Windows NTFS directory junction.
+
+    Returns False on `FileNotFoundError` / `NotADirectoryError`; propagates all
+    other `OSError`s (`EACCES`, `ELOOP`, etc.) fail-closed.
+    """
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        if getattr(st, "st_reparse_tag", 0) == getattr(
+            stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003
+        ):
+            return True
+        is_junction_fn = getattr(os.path, "isjunction", None)
+        if callable(is_junction_fn):
+            try:
+                return bool(is_junction_fn(path))
+            except OSError:
+                return False
+    return False
+
+
 def assert_contained_path(
     path: Path,
     root: Path,
     *,
     allow_symlinks: bool = False,
 ) -> Path:
-    """Verify `path` stays strictly inside `root`, rejecting symlinks by default.
+    """Verify `path` stays strictly inside `root`, rejecting symlinks/junctions by default.
 
     Walks every path component from `root` down to `path` so live, dangling, and
-    cyclic symlinks at any intermediate directory or leaf are caught before I/O.
+    cyclic symlinks or Windows NTFS junctions at any intermediate directory or
+    leaf are caught before I/O.
     """
     raw_root = Path(root).expanduser()
     try:
@@ -562,7 +594,7 @@ def assert_contained_path(
         if rel_parts is None:
             for anc in (raw_path, *raw_path.parents):
                 try:
-                    if anc.is_symlink():
+                    if _is_symlink_or_junction(anc):
                         continue
                     if anc.resolve(strict=True) == root_resolved:
                         rel_parts = raw_path.relative_to(anc).parts
@@ -585,12 +617,12 @@ def assert_contained_path(
         current = current / part
         if not allow_symlinks:
             try:
-                is_link = current.is_symlink()
+                is_link = _is_symlink_or_junction(current)
             except OSError as exc:
                 raise ConfigError(f"unable to inspect path component {current}: {exc}") from exc
             if is_link:
                 raise ConfigError(
-                    f"refusing to traverse or modify symlink inside repository: {current}"
+                    f"refusing to traverse or modify symlink or junction inside repository: {current}"
                 )
 
     try:

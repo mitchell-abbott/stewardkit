@@ -84,7 +84,7 @@ Install only the 4 bundled workflow skills globally (`-g` keeps skills in your u
 npx skills add mitchell-abbott/stewardkit --all -g
 ```
 
-> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the `stewardkit` CLI (`uv tool install stewardkit` or `uvx stewardkit`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `check-bar`, `sweep-prep`, `skills`, `nits`, `user-config`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
+> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the `stewardkit` CLI (`uv tool install stewardkit` or `uvx stewardkit`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `check-bar`, `scaffold-ci`, `sweep-prep`, `skills`, `nits`, `user-config`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
 
 ### Claude Code Native Plugin Marketplace
 
@@ -342,10 +342,18 @@ In Global Mode, agents respect the repository's existing rules first, infer the 
 - **Categorized nits maintenance (`stewardkit nits`):** Run `stewardkit nits archive` to move resolved/closed nits from `<nits_dir>/<category>.md` into `<nits_dir>/archive/<category>.md` (`stewardkit doctor` emits a non-blocking `nits_hygiene` reminder once resolved/closed nits accumulate), and `stewardkit nits sync-github` (with optional `--include-archive`, `--backfill-closed`, `--no-write`, `--dry-run`) to mirror nits one-way to GitHub Issues via `gh`.
 - **Pre-sweep gates & frozen review bundles (`stewardkit sweep-prep`):** Run `stewardkit sweep-prep --out <scratchpad>` (with optional `--base <ref>`, `--skip-checks`, or `--json`) to verify pre-sweep gates (`disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, `working_tree`, `branch_target`), filter `bar.exempt_review_files` with boundary-safe rename handling, detect exempt-only zero-change exits, and generate a self-contained Markdown handoff bundle (with the `.git/` guardrail banner and dynamic code-fence escaping) for read-only reviewers in Project or Global Mode.
 - **Automated static Bar enforcement (`stewardkit check-bar`):** Run `stewardkit check-bar` (optional `--base <ref>`, `--allow-protected`, `--home <dir>`, `--json`) to enforce `bar.protected_files` (committed, staged, and working-tree changes), universal 27-language `tests.check_doc_readers`, and `bar.no_test_figures_in_docs` in Project or Global Mode.
+- **Zero-trust GitHub Actions CI scaffolding (`stewardkit scaffold-ci` & `init --scaffold-ci`):** Run `stewardkit scaffold-ci` (with optional `--with-check-bar`, `--with-sync-nits`, `--base-branch <name>`, `--force`, `--dry-run`, `--json`)—or pass `--scaffold-ci` during `stewardkit init`—to generate SHA-pinned, least-privilege, `persist-credentials: false`, expression-injection-free `.github/workflows/stewardkit-ci.yml` (and optional `.github/workflows/stewardkit-sync-nits.yml`) in Project Mode without clobbering existing customizations.
 - **Specialist skill discovery & matching (`stewardkit skills`):** Run `stewardkit skills list` (optional `--harness`, `--include-managed`, `--json`) to inspect user-installed specialist skills across enabled harnesses, or `stewardkit skills match <query>` (optional `--limit`, `--harness`, `--repo`, `--json`) to deterministically rank matching specialists before delegating—never copying skills into repositories.
 - **Clean uninstall:** `stewardkit uninstall-repo --remove-config` strips managed blocks from a repo (preserving user content and deleting kit-only files); `stewardkit install-global --uninstall` removes only `stewardkit` global assets without touching user skills.
 
 ### Pre-Commit & Consumer GitHub Actions CI
+
+Generate hardened, SHA-pinned consumer GitHub Actions workflows automatically in any Project Mode repository with `stewardkit scaffold-ci` (or `stewardkit init --scaffold-ci` during onboarding):
+
+```bash
+# Generate .github/workflows/stewardkit-ci.yml (add --with-check-bar and/or --with-sync-nits as needed)
+stewardkit scaffold-ci --with-check-bar --with-sync-nits
+```
 
 ```yaml
 # .pre-commit-config.yaml
@@ -359,7 +367,7 @@ repos:
 ```
 
 ```yaml
-# .github/workflows/stewardkit.yml (consumer repository CI)
+# .github/workflows/stewardkit.yml (minimal manual consumer CI example; prefer `stewardkit scaffold-ci` for SHA-pinned zero-trust defaults)
 name: StewardKit
 on: [push, pull_request]
 jobs:
@@ -373,7 +381,7 @@ jobs:
       - run: uvx stewardkit doctor --allow-missing-specialists --json
 ```
 
-*(All 12 CLI subcommands support `--json`; `sync`, `uninstall-repo`, `check-tests`, and `nits` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#8-stewardkit-nits-archive-sync-github).)*
+*(All 13 CLI subcommands support `--json`; `sync`, `uninstall-repo`, `check-tests`, `nits`, and `scaffold-ci` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, pass `--with-sync-nits` to `stewardkit scaffold-ci` or see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#13-stewardkit-scaffold-ci-repo).)*
 
 ## Security Highlights, Documentation, & License
 

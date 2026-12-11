@@ -50,6 +50,7 @@ from stewardkit.installer import (
 )
 from stewardkit.markers import MarkerError
 from stewardkit.nits import NitsError, archive_nits, sync_nits_github
+from stewardkit.scaffold_ci import ScaffoldCIError, scaffold_ci as run_scaffold_ci
 from stewardkit.skills import SkillsError, discover_skills, match_skills
 from stewardkit.sweep_prep import SweepPrepError, prepare_sweep
 from stewardkit.test_parity import (
@@ -224,8 +225,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
             docs_how_it_works=args.docs_how_it_works,
             docs_tests=args.docs_tests,
             docs_findings=args.docs_findings,
+            scaffold_ci=args.scaffold_ci,
         )
-    except (ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
+    except (ScaffoldCIError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
         return _emit_error("init", exc, as_json=args.json)
 
     if args.json:
@@ -285,6 +287,56 @@ def _cmd_init(args: argparse.Namespace) -> int:
         rows.append((status, res.rel_path, f"{prefix}{res.status} ({res.bytes_size} bytes)"))
     for err in report.errors:
         rows.append(("FAIL", "error", err))
+    _print_table(rows)
+    return 0 if report.ok else 1
+
+
+def _cmd_scaffold_ci(args: argparse.Namespace) -> int:
+    try:
+        repo = find_repo_root(Path(args.repo))
+        report = run_scaffold_ci(
+            repo_root=repo,
+            with_check_bar=args.with_check_bar,
+            with_sync_nits=args.with_sync_nits,
+            base_branch=args.base_branch,
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+    except (ScaffoldCIError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("scaffold-ci", exc, as_json=args.json)
+
+    if args.json:
+        _emit_json(
+            {
+                "ok": report.ok,
+                "repo": str(report.repo_root),
+                "base_branch": report.base_branch,
+                "dry_run": report.dry_run,
+                "force": report.force,
+                "actions": [
+                    {
+                        "path": action.rel_path,
+                        "action": action.status,
+                        "byte_size": action.byte_size,
+                        "detail": action.detail,
+                    }
+                    for action in report.actions
+                ],
+            }
+        )
+        return 0 if report.ok else 1
+
+    prefix = "[dry-run] " if report.dry_run else ""
+    rows: list[tuple[str, str, str]] = []
+    for action in report.actions:
+        row_status = "SKIP" if action.status == "skipped" else "PASS"
+        path_text = _sanitize_terminal_text(action.rel_path)
+        detail_text = _sanitize_terminal_text(action.detail)
+        detail = f"{prefix}{action.status} ({action.byte_size} bytes"
+        if detail_text:
+            detail += f"; {detail_text}"
+        detail += ")"
+        rows.append((row_status, path_text, detail))
     _print_table(rows)
     return 0 if report.ok else 1
 
@@ -1491,6 +1543,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_init.add_argument(
+        "--scaffold-ci",
+        action="store_true",
+        help=(
+            "Also generate hardened, SHA-pinned .github/workflows/stewardkit-ci.yml "
+            "for this repository."
+        ),
+    )
+    p_init.add_argument(
         "--force",
         action="store_true",
         help="Overwrite an existing .stewardkit.toml instead of failing closed.",
@@ -1620,6 +1680,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_uc_show.add_argument("--home", help="Override user home directory.")
     p_uc_show.add_argument("--json", action="store_true", help="Output config as JSON.")
     p_uc_show.set_defaults(func=_cmd_user_config_show)
+
+    # scaffold-ci
+    p_sci = sub.add_parser(
+        "scaffold-ci",
+        help="Generate hardened, SHA-pinned GitHub Actions CI workflows for a Project Mode repo.",
+    )
+    p_sci.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_sci.add_argument(
+        "--with-check-bar",
+        action="store_true",
+        help="Include automated `stewardkit check-bar` step (sets checkout fetch-depth: 0).",
+    )
+    p_sci.add_argument(
+        "--with-sync-nits",
+        action="store_true",
+        help="Also generate .github/workflows/stewardkit-sync-nits.yml for one-way nits-to-Issues sync.",
+    )
+    p_sci.add_argument(
+        "--base-branch",
+        default=None,
+        help="Base branch for workflow triggers and guards (default: configured git.default_branch).",
+    )
+    p_sci.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing workflow files when rendered content differs.",
+    )
+    p_sci.add_argument("--dry-run", action="store_true", help="Preview without writing.")
+    p_sci.add_argument(
+        "--json",
+        action="store_true",
+        help="Output scaffold-ci results as JSON.",
+    )
+    p_sci.set_defaults(func=_cmd_scaffold_ci)
 
     # sync
     p_sync = sub.add_parser(
