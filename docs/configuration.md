@@ -666,7 +666,7 @@ Deterministically rank installed specialist skills matching a task or domain que
 #### Exit Codes
 
 - **`0`**: Discovery or matching completed cleanly—including when zero skills are installed, zero matches are found (`"matched": false`, `"count": 0`, `"matches": []` in `--json`), or non-fatal scan warnings are emitted.
-- **`1`**: Validation, configuration, or skills error (`SkillsError`, `ConfigError`, `MarkerError`, unknown/empty harness ID, nonexistent/non-directory repo path, empty/whitespace query, or `--limit < 1`).
+- **`1`**: Validation, configuration, or skills error (`SkillsError`, `ConfigError`, `MarkerError`, unknown/empty harness ID, nonexistent or unresolvable repo path—regular files resolve upward from their parent directory via `find_repo_root`, while direct `discover_skills(repo_root=...)` API calls require an existing directory—empty/whitespace query, or `--limit < 1`).
 
 #### JSON Output Fields (`--json`)
 

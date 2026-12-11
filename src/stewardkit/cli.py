@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Sequence
 import json
 from pathlib import Path
+import re
 import sys
 import tomllib
 from typing import Any
@@ -78,15 +79,45 @@ def _print_table(rows: Sequence[tuple[str, str, str]]) -> None:
         print(f"{status:<{col1}}  {label:<{col2}}  {detail}")
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_ANSI_ESCAPE_RE = re.compile(
+    r"(?:"
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)"
+    r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)"
+    r"|(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c|\Z)"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x1b"
+    r")"
+)
+_LINE_BREAK_CTRL_RE = re.compile(r"[\t\n\r\v\f\x85\u2028\u2029]")
+_DISALLOWED_TERMINAL_CTRL_RE = re.compile(
+    r"[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def _sanitize_surrogates(text: str) -> str:
+    return _SURROGATE_RE.sub("\ufffd", text)
+
+
+def _sanitize_terminal_text(text: str) -> str:
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = _sanitize_surrogates(cleaned)
+    cleaned = _LINE_BREAK_CTRL_RE.sub(" ", cleaned)
+    cleaned = _DISALLOWED_TERMINAL_CTRL_RE.sub("", cleaned)
+    return " ".join(cleaned.split())
+
+
 def _emit_json(payload: dict[str, Any]) -> None:
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    print(_sanitize_surrogates(json.dumps(payload, indent=2, ensure_ascii=False)))
 
 
 def _emit_error(command: str, exc: Exception, *, as_json: bool) -> int:
     if as_json:
         _emit_json({"ok": False, "error": str(exc)})
     else:
-        print(f"FAIL  {command}  {exc}", file=sys.stderr)
+        print(f"FAIL  {command}  {_sanitize_surrogates(str(exc))}", file=sys.stderr)
     return 1
 
 
@@ -1001,7 +1032,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
 
 
 def _single_line_truncate(text: str, max_len: int = 80) -> str:
-    collapsed = " ".join(text.split())
+    collapsed = _sanitize_terminal_text(text)
     if len(collapsed) <= max_len:
         return collapsed
     return collapsed[: max_len - 3].rstrip() + "..."
@@ -1051,9 +1082,11 @@ def _cmd_skills_list(args: argparse.Namespace) -> int:
     rows: list[tuple[str, str, str]] = []
     if inventory.skills:
         for skill in inventory.skills:
+            name = _sanitize_terminal_text(skill.name)
             desc = _single_line_truncate(skill.description, 80)
-            detail = f"{desc} ({skill.path})" if desc else str(skill.path)
-            rows.append((skill.name, ",".join(skill.harnesses), detail))
+            path_text = _sanitize_terminal_text(str(skill.path))
+            detail = f"{desc} ({path_text})" if desc else path_text
+            rows.append((name, ",".join(skill.harnesses), detail))
         rows.append(
             (
                 "INFO",
@@ -1069,12 +1102,13 @@ def _cmd_skills_list(args: argparse.Namespace) -> int:
         )
         if inventory.require_specialist_skills:
             msg += " (require_specialist_skills = true)"
-        if inventory.recommended_specialist_catalog:
-            msg += f"; recommended catalog: {inventory.recommended_specialist_catalog}"
+        catalog = _sanitize_terminal_text(inventory.recommended_specialist_catalog)
+        if catalog:
+            msg += f"; recommended catalog: {catalog}"
         rows.append(("INFO", "skills", msg))
 
     for warning in inventory.warnings:
-        rows.append(("WARN", "warning", warning))
+        rows.append(("WARN", "warning", _sanitize_terminal_text(warning)))
     _print_table(rows)
     return 0
 
@@ -1134,19 +1168,23 @@ def _cmd_skills_match(args: argparse.Namespace) -> int:
     rows: list[tuple[str, str, str]] = []
     if matches:
         for idx, m in enumerate(matches, start=1):
+            name = _sanitize_terminal_text(m.skill.name)
             desc = _single_line_truncate(m.skill.description, 80)
-            detail = f"{m.skill.path} — {desc}" if desc else str(m.skill.path)
-            rows.append((f"#{idx} ({m.score:.2f})", m.skill.name, detail))
+            path_text = _sanitize_terminal_text(str(m.skill.path))
+            detail = f"{path_text} — {desc}" if desc else path_text
+            rows.append((f"#{idx} ({m.score:.2f})", name, detail))
     else:
-        msg = f"no matching specialist skills found for query {query!r}"
+        safe_query = _sanitize_terminal_text(query)
+        msg = f"no matching specialist skills found for query {safe_query!r}"
         if inventory.require_specialist_skills:
             msg += " (require_specialist_skills = true — pause for owner approval)"
-        if inventory.recommended_specialist_catalog:
-            msg += f"; recommended catalog: {inventory.recommended_specialist_catalog}"
+        catalog = _sanitize_terminal_text(inventory.recommended_specialist_catalog)
+        if catalog:
+            msg += f"; recommended catalog: {catalog}"
         rows.append(("INFO", "unmatched", msg))
 
     for warning in inventory.warnings:
-        rows.append(("WARN", "warning", warning))
+        rows.append(("WARN", "warning", _sanitize_terminal_text(warning)))
     _print_table(rows)
     return 0
 

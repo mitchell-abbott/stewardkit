@@ -93,6 +93,10 @@ class SkillsInventory:
     warnings: list[str]
 
 
+def _has_surrogate(text: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
 def _unquote_yaml_scalar(val: str) -> str:
     if len(val) >= 2 and val[0] == val[-1]:
         if val[0] == "'":
@@ -102,7 +106,7 @@ def _unquote_yaml_scalar(val: str) -> str:
                 decoded = json.loads(val)
             except json.JSONDecodeError:
                 return val[1:-1]
-            if isinstance(decoded, str):
+            if isinstance(decoded, str) and not _has_surrogate(decoded):
                 return decoded
             return val[1:-1]
     return val
@@ -342,9 +346,16 @@ def discover_skills(
             raise SkillsError(
                 f"unable to resolve repository directory {repo_root}: {exc}"
             ) from exc
-        if not resolved_repo.exists():
+        try:
+            repo_exists = resolved_repo.exists()
+            repo_is_dir = resolved_repo.is_dir() if repo_exists else False
+        except OSError as exc:
+            raise SkillsError(
+                f"unable to inspect repository directory {repo_root}: {exc}"
+            ) from exc
+        if not repo_exists:
             raise SkillsError(f"repository directory does not exist: {repo_root}")
-        if not resolved_repo.is_dir():
+        if not repo_is_dir:
             raise SkillsError(f"repository path is not a directory: {resolved_repo}")
         cfg, _sources = resolve_config_with_sources(
             resolved_repo,
@@ -386,7 +397,12 @@ def discover_skills(
             except (OSError, RuntimeError) as exc:
                 _warn(f"{entry}: skipping cyclic or unreadable symlink ({exc})")
                 return False
-            if not entry.exists():
+            try:
+                target_exists = entry.exists()
+            except OSError as exc:
+                _warn(f"{entry}: unable to inspect symlink target ({exc})")
+                return False
+            if not target_exists:
                 _warn(f"{entry}: skipping broken symlink")
                 return False
         try:
@@ -407,7 +423,12 @@ def discover_skills(
         except (OSError, RuntimeError) as exc:
             _warn(f"{skill_md}: skipping cyclic or unreadable symlink ({exc})")
             return
-        if not canonical.exists():
+        try:
+            canonical_exists = canonical.exists()
+        except OSError as exc:
+            _warn(f"{skill_md}: unable to inspect file ({exc})")
+            return
+        if not canonical_exists:
             _warn(f"{skill_md}: skipping broken symlink")
             return
 
@@ -477,7 +498,12 @@ def discover_skills(
                 except (OSError, RuntimeError) as exc:
                     _warn(f"{sdir}: skipping cyclic or unreadable symlink ({exc})")
                     continue
-                if not sdir.exists():
+                try:
+                    sdir_exists = sdir.exists()
+                except OSError as exc:
+                    _warn(f"{sdir}: unable to inspect skills directory ({exc})")
+                    continue
+                if not sdir_exists:
                     _warn(f"{sdir}: skipping broken symlink")
                     continue
             try:
@@ -575,14 +601,29 @@ def _normalize_phrase(text: str) -> str:
     return _NORM_SEP_RE.sub(" ", text.lower()).strip()
 
 
-def _phrase_in_normalized(phrase: str, target: str) -> bool:
-    if len(phrase) < 3 or not target:
+def _compile_phrase_pattern(phrase: str) -> re.Pattern[str] | None:
+    if len(phrase) < 3:
+        return None
+    words = phrase.split()
+    if not words:
+        return None
+    if len(words[-1]) < 4:
+        return re.compile(rf"(?<![a-z0-9+#]){re.escape(phrase)}(?![a-z0-9+#])")
+    return re.compile(rf"(?<![a-z0-9+#]){re.escape(phrase)}")
+
+
+def _phrase_in_normalized(
+    phrase: str,
+    target: str,
+    *,
+    compiled: re.Pattern[str] | None = None,
+) -> bool:
+    if not target:
         return False
-    if len(phrase) == 3:
-        pattern = rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])"
-    else:
-        pattern = rf"(?<![a-z0-9]){re.escape(phrase)}"
-    return re.search(pattern, target) is not None
+    pattern = compiled if compiled is not None else _compile_phrase_pattern(phrase)
+    if pattern is None:
+        return False
+    return pattern.search(target) is not None
 
 
 def _has_prefix_match(tok: str, candidates: frozenset[str]) -> bool:
@@ -613,28 +654,17 @@ def match_skills(
     filtered = [tok for tok in raw_tokens if tok not in _STOPWORDS]
     query_tokens = tuple(filtered if filtered else raw_tokens)
     norm_query = _normalize_phrase(query)
+    phrase_pattern = _compile_phrase_pattern(norm_query)
 
     matches: list[SkillMatch] = []
     total_query_tokens = len(query_tokens)
 
     for skill in inventory.skills:
-        norm_name = _normalize_phrase(skill.name)
-        norm_dir = _normalize_phrase(skill.dir_name)
-        norm_desc = _normalize_phrase(skill.description)
-
         name_dir_tokens = frozenset(_tokenize(skill.name) + _tokenize(skill.dir_name))
         category_tokens = frozenset(_tokenize(skill.category)) if skill.category else frozenset()
         desc_tokens = frozenset(_tokenize(skill.description))
 
         raw_score = 0.0
-        if len(norm_query) >= 3:
-            if _phrase_in_normalized(norm_query, norm_name) or _phrase_in_normalized(
-                norm_query, norm_dir
-            ):
-                raw_score += 20.0
-            elif _phrase_in_normalized(norm_query, norm_desc):
-                raw_score += 10.0
-
         matched: list[str] = []
         for tok in query_tokens:
             tok_score = 0.0
@@ -654,6 +684,20 @@ def match_skills(
             if tok_score > 0.0:
                 matched.append(tok)
                 raw_score += tok_score
+
+        if not matched:
+            continue
+
+        if phrase_pattern is not None:
+            norm_name = _normalize_phrase(skill.name)
+            norm_dir = _normalize_phrase(skill.dir_name)
+            norm_desc = _normalize_phrase(skill.description)
+            if _phrase_in_normalized(
+                norm_query, norm_name, compiled=phrase_pattern
+            ) or _phrase_in_normalized(norm_query, norm_dir, compiled=phrase_pattern):
+                raw_score += 20.0
+            elif _phrase_in_normalized(norm_query, norm_desc, compiled=phrase_pattern):
+                raw_score += 10.0
 
         if raw_score <= 0.0:
             continue

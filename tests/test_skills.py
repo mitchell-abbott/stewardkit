@@ -8,7 +8,7 @@ from pathlib import Path
 import stat
 import pytest
 
-from stewardkit.cli import main
+from stewardkit.cli import _emit_json, main
 from stewardkit.config import (
     DEFAULT_SPECIALIST_CATALOG,
     user_config_path,
@@ -809,3 +809,295 @@ def test_cli_skills_list_and_match_human_and_json_output(
         "path",
         "harnesses",
     }
+
+
+def test_cli_skills_human_output_sanitizes_terminal_escapes_bidi_and_row_forgery(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    init_repo(repo, harnesses=["claude"])
+
+    # Inject ANSI escapes and newline row-forgery into .stewardkit.toml catalog URL
+    cfg_path = repo / ".stewardkit.toml"
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    cfg_text = cfg_text.replace(
+        f'recommended_specialist_catalog = "{DEFAULT_SPECIALIST_CATALOG}"',
+        'recommended_specialist_catalog = "https://example.invalid/cat\\u001b[31m\\u202e\\nFORGED  col  row"',
+    )
+    cfg_path.write_text(cfg_text, encoding="utf-8")
+
+    forbidden_chars = (
+        "\x1b",
+        "\x9b",
+        "\x9d",
+        "\x90",
+        "\x98",
+        "\x9e",
+        "\x9f",
+        "\x07",
+        "\x7f",
+        "\u2028",
+        "\u2029",
+        "\u202e",
+        "\u2066",
+    )
+
+    # 1. Empty inventory human output (list + match with malicious query)
+    rc = main(["skills", "list", str(repo), "--home", str(home)])
+    assert rc == 0
+    out_empty_list = capsys.readouterr().out
+    assert len(out_empty_list.splitlines()) == 1
+    assert all(ch not in out_empty_list for ch in forbidden_chars)
+    assert "https://example.invalid/cat" in out_empty_list
+
+    rc = main(
+        [
+            "skills",
+            "match",
+            "unmatched\x1b[31m\u202e\nFORGED",
+            "--repo",
+            str(repo),
+            "--home",
+            str(home),
+        ]
+    )
+    assert rc == 0
+    out_empty_match = capsys.readouterr().out
+    assert len(out_empty_match.splitlines()) == 1
+    assert all(ch not in out_empty_match for ch in forbidden_chars)
+
+    # 2. Malicious skill frontmatter + mid-escape 80-char truncation + BiDi warning path
+    sdir = home / ".claude" / "skills"
+    mid_trunc_desc = (
+        "Click \x1b]8;;https://evil.invalid\x07Here\x1b]8;;\x07 "
+        "\x1b]52;c;cHduZWQ=\x07\x9d0;evil\x9c\x1bP1$q\x1b\\\u2028"
+        + ("a" * 62)
+        + "\x1b[31;1;4m"
+        + ("z" * 20)
+    )
+    evil_name = "evil-audit\x1b[31m\u202e\x07\x7f\x9b31m\nFORGED  claude  spoof"
+    _write_skill(
+        sdir,
+        "evil-skill",
+        raw_content=(
+            "---\n"
+            f"name: {json.dumps(evil_name)}\n"
+            f"description: {json.dumps(mid_trunc_desc)}\n"
+            "---\n# Body\n"
+        ),
+    )
+    # Straddle an ANSI CSI sequence right across raw index 77..80 to verify sanitize-before-truncate
+    _write_skill(
+        sdir,
+        "trunc-escape-skill",
+        raw_content=(
+            "---\n"
+            "name: trunc-escape-skill\n"
+            f'description: {json.dumps(("a" * 76) + "\x1b[31;1;4m" + ("b" * 20))}\n'
+            "---\n# Body\n"
+        ),
+    )
+    # Create a warning whose path contains BiDi override to verify warning sanitization
+    _write_skill(
+        sdir,
+        "warn\u202eskill",
+        raw_content="# No frontmatter\n",
+    )
+
+    rc = main(["skills", "list", str(repo), "--home", str(home)])
+    assert rc == 0
+    out_list = capsys.readouterr().out
+    # Expect exactly 5 lines: 3 skills + 1 INFO summary + 1 WARN warning (no forged rows)
+    assert len(out_list.splitlines()) == 5
+    assert all(ch not in out_list for ch in forbidden_chars)
+    assert "Click Here" in out_list
+    assert "cHduZWQ=" not in out_list
+    assert ("a" * 76) + "b..." in out_list
+
+    rc = main(["skills", "match", "evil", "audit", "--repo", str(repo), "--home", str(home)])
+    assert rc == 0
+    out_match = capsys.readouterr().out
+    # Expect exactly 2 lines: 1 matched skill + 1 WARN warning (no forged rows)
+    assert len(out_match.splitlines()) == 2
+    assert all(ch not in out_match for ch in forbidden_chars)
+    assert "Click Here" in out_match
+    assert "cHduZWQ=" not in out_match
+
+
+def test_skills_unpaired_surrogates_safe_in_frontmatter_and_json_output(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    init_repo(repo, harnesses=["claude"])
+    sdir = home / ".claude" / "skills"
+
+    _write_skill(
+        sdir,
+        "surrogate-skill",
+        raw_content=(
+            "---\n"
+            'name: "surrogate-\\uD800-skill"\n'
+            'description: "Contains lone \\uDFFF surrogate audit"\n'
+            "---\n# Body\n"
+        ),
+    )
+    _write_skill(
+        sdir,
+        "rocket-skill",
+        raw_content=(
+            "---\n"
+            'name: "rocket-skill"\n'
+            'description: "Valid surrogate pair \\uD83D\\uDE80 launch"\n'
+            "---\n# Body\n"
+        ),
+    )
+
+    inv = discover_skills(harnesses=["claude"], home_dir=home)
+    by_dir = {s.dir_name: s for s in inv.skills}
+    assert by_dir["surrogate-skill"].name == r"surrogate-\uD800-skill"
+    assert by_dir["surrogate-skill"].description == r"Contains lone \uDFFF surrogate audit"
+    assert by_dir["rocket-skill"].description == "Valid surrogate pair 🚀 launch"
+
+    for argv in (
+        ["skills", "list", str(repo), "--home", str(home)],
+        ["skills", "list", str(repo), "--home", str(home), "--json"],
+        ["skills", "match", "surrogate", "--repo", str(repo), "--home", str(home)],
+        ["skills", "match", "surrogate", "--repo", str(repo), "--home", str(home), "--json"],
+    ):
+        rc = main(argv)
+        assert rc == 0
+        out = capsys.readouterr().out
+        out.encode("utf-8")
+        if "--json" in argv:
+            payload = json.loads(out)
+            assert payload["ok"] is True
+
+    # Defense-in-depth: _emit_json sanitizes raw lone surrogates (e.g. POSIX surrogateescape paths)
+    _emit_json({"ok": True, "path": "/tmp/bad-\ud800-dir/SKILL.md"})
+    raw_json_out = capsys.readouterr().out
+    raw_json_out.encode("utf-8")
+    parsed = json.loads(raw_json_out)
+    assert parsed["path"] == "/tmp/bad-\ufffd-dir/SKILL.md"
+
+
+def test_discover_skills_handles_permission_error_on_exists_without_aborting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    claude_dir = home / ".claude" / "skills"
+    ag_dir = home / ".gemini" / "config" / "skills"
+
+    # 1. Healthy sibling skill under claude
+    _write_skill(claude_dir, "healthy-skill", name="healthy-skill", description="Works fine")
+
+    # 2. Skill root symlink for antigravity (sdir.exists() site)
+    ag_target = tmp_path / "ag-target"
+    ag_target.mkdir(parents=True)
+    ag_dir.parent.mkdir(parents=True, exist_ok=True)
+    ag_dir.symlink_to(ag_target, target_is_directory=True)
+
+    # 3. Skill directory symlink under claude (entry.exists() site)
+    dir_target = tmp_path / "dir-target"
+    dir_target.mkdir(parents=True)
+    bad_dir_link = claude_dir / "unreadable-dir-link"
+    bad_dir_link.symlink_to(dir_target, target_is_directory=True)
+
+    # 4. SKILL.md symlink under claude (canonical.exists() site)
+    md_target = tmp_path / "md-target-SKILL.md"
+    md_target.write_text("---\nname: target\n---\n", encoding="utf-8")
+    bad_md_dir = claude_dir / "unreadable-md-dir"
+    bad_md_dir.mkdir(parents=True)
+    (bad_md_dir / "SKILL.md").symlink_to(md_target)
+    resolved_md_target = md_target.resolve()
+
+    # 5. Unreadable repo root (resolved_repo.exists() site)
+    denied_repo = tmp_path / "denied-repo"
+    denied_repo.mkdir()
+    resolved_denied_repo = denied_repo.resolve()
+
+    real_exists = Path.exists
+    denied_paths = {ag_dir, bad_dir_link, resolved_md_target, resolved_denied_repo}
+
+    def _guarded_exists(self: Path, *args: object, **kwargs: object) -> bool:
+        if self in denied_paths:
+            raise PermissionError(f"permission denied: {self}")
+        return real_exists(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "exists", _guarded_exists)
+
+    inv = discover_skills(harnesses=["antigravity", "claude"], home_dir=home)
+    assert [s.name for s in inv.skills] == ["healthy-skill"]
+    joined = "\n".join(inv.warnings)
+    assert str(ag_dir) in joined
+    assert str(bad_dir_link) in joined
+    assert "unreadable-md-dir" in joined
+
+    with pytest.raises(SkillsError, match="unable to inspect repository directory"):
+        discover_skills(repo_root=denied_repo, home_dir=home)
+
+
+def test_match_skills_phrase_boundaries_and_non_empty_matched_tokens(tmp_path: Path) -> None:
+    def _skill(name: str, description: str) -> DiscoveredSkill:
+        return DiscoveredSkill(
+            name=name,
+            description=description,
+            dir_name=name,
+            category=None,
+            path=tmp_path / name / "SKILL.md",
+            harnesses=("claude",),
+            managed=False,
+        )
+
+    greenhouse_only = SkillsInventory(
+        skills=[
+            _skill(
+                "greenhouse-keeper",
+                "Manages the apiculture greenhouse and tends the goblin fern",
+            ),
+        ],
+        harnesses_scanned=("claude",),
+        require_specialist_skills=False,
+        recommended_specialist_catalog=DEFAULT_SPECIALIST_CATALOG,
+        warnings=[],
+    )
+
+    assert match_skills("the api", greenhouse_only) == []
+    assert match_skills("the go", greenhouse_only) == []
+
+    inv = SkillsInventory(
+        skills=[
+            greenhouse_only.skills[0],
+            _skill("api-gateway-helper", "Calls the api endpoint and runs the go binary"),
+            _skill("agency-security-auditor", "Security compliance auditor and threat modeler"),
+            _skill("agency-code-reviewer", "Expert code review specialist for pull requests"),
+        ],
+        harnesses_scanned=("claude",),
+        require_specialist_skills=False,
+        recommended_specialist_catalog=DEFAULT_SPECIALIST_CATALOG,
+        warnings=[],
+    )
+
+    api_matches = match_skills("the api", inv)
+    assert [m.skill.name for m in api_matches] == ["api-gateway-helper"]
+    assert api_matches[0].matched_tokens == ("api",)
+
+    go_matches = match_skills("the go", inv)
+    assert [m.skill.name for m in go_matches] == ["api-gateway-helper"]
+    assert go_matches[0].matched_tokens == ("go",)
+
+    audit_matches = match_skills("security audit", inv)
+    assert audit_matches[0].skill.name == "agency-security-auditor"
+    assert audit_matches[0].matched_tokens == ("security", "audit")
+
+    review_matches = match_skills("review", inv)
+    assert review_matches[0].skill.name == "agency-code-reviewer"
+    assert review_matches[0].matched_tokens == ("review",)
+
+    code_review_matches = match_skills("code review", inv)
+    assert code_review_matches[0].skill.name == "agency-code-reviewer"
+    assert code_review_matches[0].matched_tokens == ("code", "review")
