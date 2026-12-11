@@ -328,7 +328,8 @@ def _run_pre_sweep_checks(
             )
         )
 
-    if branch == effective_base or branch == cfg.git.default_branch:
+    normalized_base = effective_base.removeprefix("refs/heads/")
+    if branch == normalized_base or branch == cfg.git.default_branch:
         checks.append(
             CheckResult(
                 "branch_target",

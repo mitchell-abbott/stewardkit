@@ -48,6 +48,7 @@ class LexerConfig:
     kotlin_interpolated_strings: bool = False
     swift_interpolated_strings: bool = False
     php_interpolated_strings: bool = False
+    php_single_quote_escapes: bool = False
     zig_multiline_strings: bool = False
     cpp_raw_strings: bool = False
     c_preprocessor_diagnostics: bool = False
@@ -222,6 +223,39 @@ def _has_php_interpolation(raw: str) -> bool:
             return True
         i += 1
     return False
+
+
+def _decode_php_single_string(raw: str) -> str:
+    """Decode PHP single-quoted string escapes (`\\'` -> `'`, `\\\\` -> `\\`; all others stay literal)."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == "\\" and i + 1 < n and raw[i + 1] in {"'", "\\"}:
+            out.append(raw[i + 1])
+            i += 2
+            continue
+        out.append(raw[i])
+        i += 1
+    return "".join(out)
+
+
+def _scan_php_single_quote(source: str, start: int) -> tuple[int, str, int]:
+    """Scan a PHP single-quoted string where only `\\'` and `\\\\` are escape sequences."""
+    n = len(source)
+    j = start + 1
+    newlines = 0
+    while j < n:
+        c = source[j]
+        if c == "\\" and j + 1 < n and source[j + 1] in {"'", "\\"}:
+            j += 2
+            continue
+        if c == "'":
+            return j + 1, _decode_php_single_string(source[start + 1 : j]), newlines
+        if c == "\n":
+            newlines += 1
+        j += 1
+    return n, _decode_php_single_string(source[start + 1 : n]), newlines
 
 
 def _scan_escaped_quote(source: str, start: int, quote: str) -> tuple[int, str, int]:
@@ -832,6 +866,9 @@ def _try_scan_nested_string(
         return end_pos, nl_count
 
     if cfg.single_quote_strings and ch == "'":
+        if cfg.php_single_quote_escapes:
+            end_pos, _val, nl_count = _scan_php_single_quote(source, start)
+            return end_pos, nl_count
         end_pos, _raw, nl_count = _scan_escaped_quote(source, start, "'")
         return end_pos, nl_count
 
@@ -1219,8 +1256,12 @@ def tokenize_c_family(source: str, config: LexerConfig | None = None) -> list[To
 
         # Standard single-quoted string/char `'...'`
         if cfg.single_quote_strings and ch == "'":
-            end_pos, raw_body, nl_count = _scan_escaped_quote(source, i, "'")
-            tokens.append(Token("STRING", decode_c_string(raw_body), line))
+            if cfg.php_single_quote_escapes:
+                end_pos, val, nl_count = _scan_php_single_quote(source, i)
+                tokens.append(Token("STRING", val, line))
+            else:
+                end_pos, raw_body, nl_count = _scan_escaped_quote(source, i, "'")
+                tokens.append(Token("STRING", decode_c_string(raw_body), line))
             line += nl_count
             i = end_pos
             continue

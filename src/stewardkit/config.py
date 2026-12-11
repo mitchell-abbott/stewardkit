@@ -3114,7 +3114,7 @@ def replace_toml_harnesses_with_all(text: str) -> str:
         raise ConfigError(f"invalid TOML: {exc}") from exc
 
     n = len(text)
-    pos = 1 if text.startswith("\ufeff") else 0
+    pos = 0
     section: tuple[str, ...] = ()
     match_span: tuple[int, int] | None = None
 
@@ -3157,7 +3157,8 @@ def replace_toml_harnesses_with_all(text: str) -> str:
 
     if match_span is None:
         raise ConfigError(
-            'unable to safely locate [stewardkit].harnesses in .stewardkit.toml to rewrite to "all"'
+            'unable to safely locate [stewardkit].harnesses in .stewardkit.toml to rewrite to "all" '
+            '(inline tables such as `stewardkit = { harnesses = [...] }` must be updated manually)'
         )
 
     val_start, val_end = match_span

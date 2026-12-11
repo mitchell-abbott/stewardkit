@@ -1167,12 +1167,50 @@ def test_lexer_doc_reader_quote_masking_and_perl_powershell_tightening(tmp_path:
         'my %cfg = ( path => "README.md" );\n',
         encoding="utf-8",
     )
+    # Kotlin & Swift: nested block comments `/* /* ... */ */` must fully mask commented doc reads
+    (tests_dir / "NestedCommentTest.kt").write_text(
+        "import java.io.File\n"
+        "class NestedCommentTest {\n"
+        '    /* outer /* inner File("README.md").readText() */ still comment File("docs/intent.md").readText() */\n'
+        "    fun clean() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "NestedCommentTests.swift").write_text(
+        "import Foundation\n"
+        "final class NestedCommentTests {\n"
+        '    /* outer /* inner _ = try String(contentsOfFile: "README.md") */ still comment _ = try String(contentsOfFile: "docs/intent.md") */\n'
+        "    func testClean() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Rust: char literals `'"'` / `b'"'` must NOT start double-quoted strings and mask trailing comments
+    (tests_dir / "char_quote_test.rs").write_text(
+        "#[test]\n"
+        "fn handles_quote_char() {\n"
+        "    let q = '\"'; // std::fs::read_to_string(\"README.md\")\n"
+        "    let bq = b'\"'; // std::fs::read_to_string(\"AGENTS.md\")\n"
+        "    let _ = (q, bq);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Go: raw backtick strings ending in `\` must NOT escape closing `` ` `` and swallow comments
+    (tests_dir / "raw_bt_neg_test.go").write_text(
+        "package rawbt\n"
+        'import ("os"; "testing")\n'
+        "func TestRawBacktickNeg(t *testing.T) {\n"
+        "    raw := `C:\\path\\`\n"
+        '    // _, _ = os.ReadFile("README.md")\n'
+        "    _ = raw\n"
+        "}\n",
+        encoding="utf-8",
+    )
 
     parse_errors: list[str] = []
     assert find_doc_reader_tests(repo, parse_errors=parse_errors) == []
     assert parse_errors == []
 
-    # Verify genuine Perl `path(...)` and PowerShell `cat` / `gc` commands STILL fire
+    # Verify genuine Perl `path(...)`, PowerShell `cat`, Rust after `'"'`, and Go after raw backticks STILL fire
     pos_repo = tmp_path / "tight_pos_repo"
     pos_tests = pos_repo / "tests"
     pos_tests.mkdir(parents=True)
@@ -1189,11 +1227,59 @@ def test_lexer_doc_reader_quote_masking_and_perl_powershell_tightening(tmp_path:
         "}\n",
         encoding="utf-8",
     )
+    (pos_tests / "char_quote_pos_test.rs").write_text(
+        "#[test]\n"
+        "fn reads_after_quote_char() {\n"
+        "    let q = '\"'; let _ = std::fs::read_to_string(\"README.md\");\n"
+        "    let _ = q;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (pos_tests / "raw_bt_pos_test.go").write_text(
+        "package rawbt\n"
+        'import ("os"; "testing")\n'
+        "func TestRawBacktickPos(t *testing.T) {\n"
+        "    raw := `// not comment\n"
+        "/* not block comment\n"
+        '"not string\n'
+        "C:\\path\\`\n"
+        '    _, _ = os.ReadFile("docs/intent.md")\n'
+        "    _ = raw\n"
+        "}\n",
+        encoding="utf-8",
+    )
     pos_findings = find_doc_reader_tests(pos_repo)
     by_lang = {f.language: f for f in pos_findings}
-    assert set(by_lang) == {"Perl", "PowerShell"}
+    assert set(by_lang) == {"Perl", "PowerShell", "Rust", "Go"}
     assert by_lang["Perl"].doc_ref == "README.md"
     assert by_lang["PowerShell"].doc_ref == "docs/intent.md"
+    assert by_lang["Rust"].doc_ref == "README.md"
+    assert by_lang["Go"].doc_ref == "docs/intent.md"
+
+    # CR-1: Rust raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`) work uniformly across comment
+    # stripping, quote extraction, and quote masking (trailing `\`, embedded `"` + temp_dir, raw doc path)
+    rust_raw_repo = tmp_path / "rust_raw_repo"
+    rust_raw_tests = rust_raw_repo / "tests"
+    rust_raw_tests.mkdir(parents=True)
+    (rust_raw_tests / "raw_strings_test.rs").write_text(
+        "#[test]\n"
+        "fn reads_with_rust_raw_strings() {\n"
+        '    let _ = r#"\\"#; let _ = std::fs::read_to_string("README.md");\n'
+        '    let _ = br#"\\"#; let _ = std::fs::read_to_string("README.md");\n'
+        '    let _ = cr#"\\"#; let _ = std::fs::read_to_string("README.md");\n'
+        '    let _ = br#"a " temp_dir"#; let _ = std::fs::read_to_string("README.md");\n'
+        '    let _ = std::fs::read_to_string(r#"README.md"#);\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    rust_raw_findings = find_doc_reader_tests(rust_raw_repo)
+    assert [(f.line, f.doc_ref) for f in rust_raw_findings] == [
+        (3, "README.md"),
+        (4, "README.md"),
+        (5, "README.md"),
+        (6, "README.md"),
+        (7, "README.md"),
+    ]
 
 
 def test_check_bar_protected_files_untracked_dirs_merge_base_and_ignorecase(
@@ -1400,6 +1486,30 @@ def test_bar_and_doc_reader_scanners_stay_linear_on_pathological_inputs(tmp_path
     t4 = time.monotonic()
     assert find_doc_reader_tests(interp_repo) == []
     assert time.monotonic() - t4 < 1.0
+
+    # 6. SEC-M-1: Large backtick fence in `docs/tests.md` stays strictly linear
+    fence_repo = tmp_path / "fence_perf"
+    (fence_repo / "docs").mkdir(parents=True)
+    (fence_repo / "docs" / "tests.md").write_text(
+        "`" * 40_000 + "\n" + "x\n" * 10_000,
+        encoding="utf-8",
+    )
+    t5 = time.monotonic()
+    fence_violations, fence_errors = scan_tests_doc_for_figures(fence_repo, "docs/tests.md")
+    assert time.monotonic() - t5 < 1.0
+    assert fence_violations == []
+    assert fence_errors == []
+
+    # 7. CR-1: Unclosed Rust raw string and hash-run prefixes stay strictly linear
+    rust_perf_repo = tmp_path / "rust_raw_perf"
+    (rust_perf_repo / "tests").mkdir(parents=True)
+    (rust_perf_repo / "tests" / "raw_unclosed_test.rs").write_text(
+        'let a = r#"' + ('br#"' * 10_000) + "\n",
+        encoding="utf-8",
+    )
+    t6 = time.monotonic()
+    assert find_doc_reader_tests(rust_perf_repo) == []
+    assert time.monotonic() - t6 < 1.0
 
 
 def test_cli_check_tests_sanitization_and_bounded_regular_file_reader(

@@ -358,6 +358,7 @@ Out-of-bar notes (wording polish, style, speculative coverage edges, optional re
 - **Categorized files only:** Log nits in separate per-category files under `<nits_dir>/<category>.md` (for example `style.md`, `wording.md`, `coverage.md`, `refactor.md`, `dx.md`)—**never** one giant `nits.md`.
 - **Statuses & schedule:** Mark entries `Open`, `Done`, or `Wontfix`; address them strictly on the owner's schedule.
 - **Sweep exemption & disabling:** `docs.nits_dir` is included in default `bar.exempt_review_files`. Set `docs.nits_dir = ""` (or pass `--nits-dir ""` to `init`) to disable it completely. If your `.stewardkit.toml` explicitly lists `bar.exempt_review_files` and you manually rename or disable `docs.nits_dir`, update `bar.exempt_review_files` to match.
+- **Archiving & GitHub Issues sync:** Use [`stewardkit nits archive` / `sync-github`](#8-stewardkit-nits-archive-sync-github) to move resolved/closed entries into `<nits_dir>/archive/<category>.md` or mirror nits one-way to GitHub Issues (with optional `#NN` links in an `Issue` column).
 
 ### `bar.require_tests_doc_parity` & Directory-or-File Docs
 
@@ -377,8 +378,8 @@ stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs
 ```
 
 - **`--team` preset:** Sets directory-mode docs (`docs.intent = "docs/decisions"`, `docs.how_it_works = "docs/architecture"`, `docs.tests = "docs/tests"`), disables the shared findings log (`docs.findings = ""` so PRs hold review state), and defaults `git.delivery_mode = "pull-request"` (any individual `--docs-*` or `--delivery-mode` flag still overrides `--team`).
-- **`.gitattributes` union merge (`--update-gitattributes`):** Idempotently appends `<nits_dir>/*.md merge=union` to `.gitattributes` so concurrent nit table appends merge automatically (preserving existing custom `merge=` drivers, `CRLF`, and POSIX modes, and skipping cleanly when `nits_dir = ""`).
-- **Per-branch findings directory (`--docs-findings docs/findings`):** Teams that want committed sweep logs without conflicts can pass `--team --docs-findings docs/findings` (scaffolding `docs/findings/README.md` via `render_findings_dir_readme`), write one `<branch-slug>.md` per active branch, and delete or archive that file once merged.
+- **`.gitattributes` union merge (`--update-gitattributes`):** Idempotently appends `<nits_dir>/*.md merge=union` to `.gitattributes` so concurrent nit table appends merge automatically (preserving existing custom `merge` / `-merge` / `!merge` / `merge=...` drivers, `CRLF`, and POSIX modes, and skipping cleanly when `nits_dir = ""`).
+- **Per-branch findings directory (`--docs-findings docs/findings`):** Teams that want committed sweep logs without conflicts can pass `--team --docs-findings docs/findings` (with `--scaffold-docs` on `standard`/`strict`, scaffolding `docs/findings/README.md` via `render_findings_dir_readme`), write one `<branch-slug>.md` per active branch, and delete or archive that file once merged.
 
 ---
 
@@ -442,7 +443,7 @@ Initialize `.stewardkit.toml`, managed harness shims, optional `.gitignore`/`.gi
 | `--scaffold-docs` | `false` | Create missing starter docs without overwriting existing ones (`light`: intent + how-it-works; `standard`/`strict`: adds findings—using per-branch `README.md` when directory-configured—plus nits README when enabled; adds tests doc only when parity is enabled). |
 | `--scaffold-ci` | `false` | Also generate hardened, SHA-pinned `.github/workflows/stewardkit-ci.yml` (pre-validates branch name and `.github`/`.github/workflows` symlink containment before writing `.stewardkit.toml`; overwrites an existing workflow only when `--force` is also passed). |
 | `--update-gitignore` | `false` | Idempotently append `.stewardkit.local.toml` to `.gitignore` (preserves `CRLF` and POSIX mode; blocks symlinks). |
-| `--update-gitattributes` | `false` | Idempotently append `<nits_dir>/*.md merge=union` to `.gitattributes` (preserves existing custom `merge=` drivers, `CRLF`, and POSIX mode; blocks symlinks/non-files/non-UTF-8; skipped when `nits_dir = ""`). |
+| `--update-gitattributes` | `false` | Idempotently append `<nits_dir>/*.md merge=union` to `.gitattributes` (preserves existing custom `merge` / `-merge` / `!merge` / `merge=...` drivers, `CRLF`, and POSIX mode; blocks symlinks/non-files/non-UTF-8; skipped when `nits_dir = ""`). |
 | `--full` | `false` | Materialize all 8 profile-governed keys explicitly instead of minimal TOML. |
 | `--force` | `false` | Overwrite an existing `.stewardkit.toml`. |
 | `--dry-run` | `false` | Preview actions without writing. |
@@ -720,7 +721,7 @@ Generate hardened, SHA-pinned, least-privilege, `persist-credentials: false`, ex
 #### Generated Workflow Paths
 
 - **`.github/workflows/stewardkit-ci.yml`** *(always generated)*: Uses top-level `permissions: { contents: read }`, SHA-pinned `actions/checkout` (`persist-credentials: false`, plus `fetch-depth: 0` with `--with-check-bar`) and `astral-sh/setup-uv` (`enable-cache: true`), `timeout-minutes: 10`, concurrency cancellation for non-base refs, and zero `${{ }}` expression interpolation inside `run:` blocks. Runs `uvx stewardkit sync --check --json`, `uvx stewardkit doctor --allow-missing-specialists --json`, `uvx stewardkit check-tests --json` (when `bar.require_tests_doc_parity = true`) or `uvx stewardkit check-tests --doc-readers-only --json` (when parity is `false`, `tests.check_doc_readers = true`, and `--with-check-bar` is not set), plus env-bound `uvx stewardkit check-bar --base "origin/${BASE_BRANCH}" --json` when `--with-check-bar` is passed.
-- **`.github/workflows/stewardkit-sync-nits.yml`** *(when `--with-sync-nits` is passed)*: Uses `permissions: { contents: read, issues: write }`, serialized `concurrency: { group: stewardkit-sync-nits, cancel-in-progress: false }`, SHA-pinned `actions/checkout` (`persist-credentials: false`) and `astral-sh/setup-uv`, job-level `if:` restricting execution to merged same-repo PRs (`pull_request` `types: [closed]` on `<nits_dir>/**`) or base-branch `workflow_dispatch` (with `backfill_closed` and `dry_run` boolean inputs passed via `env:`), and runs `uvx stewardkit nits sync-github --repo "$GITHUB_REPOSITORY" --include-archive --no-write`.
+- **`.github/workflows/stewardkit-sync-nits.yml`** *(when `--with-sync-nits` is passed)*: Uses `permissions: { contents: read, issues: write }`, serialized `concurrency: { group: stewardkit-sync-nits, cancel-in-progress: false }`, SHA-pinned `actions/checkout` (`persist-credentials: false`) and `astral-sh/setup-uv` (`enable-cache: false`), job-level `if:` restricting execution to merged same-repo PRs (`pull_request` `types: [closed]` on `<nits_dir>/**`) or base-branch `workflow_dispatch` (with `backfill_closed` and `dry_run` boolean inputs passed via `env:`), and runs `uvx stewardkit nits sync-github --repo "$GITHUB_REPOSITORY" --include-archive --no-write`.
 
 #### Exit Codes
 

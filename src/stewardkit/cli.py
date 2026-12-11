@@ -858,7 +858,7 @@ def _collect_harnesses_backfill_warning(
         return []
     if is_legacy_default_harnesses(wk.get("harnesses")):
         return [
-            "harnesses in .stewardkit.toml matches a previous default list — run "
+            "harnesses in .stewardkit.toml uses an explicit default list — run "
             '`stewardkit sync --backfill-harnesses` (or set `harnesses = "all"`) '
             "to pick up newly supported harnesses automatically"
         ]

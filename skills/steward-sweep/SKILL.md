@@ -40,7 +40,7 @@ Pre-flight:
 ### 3. Independent Triage
 
 1. Bind a **distinct** triager to a matched `SKILL.md` (same load/cite/unmatched rules), or run a separate single-agent **Triage** pass checking claims against code, tests, and `docs.intent`.
-2. Classify: **Keep** (valid in-scope); **Open Follow-Up** (valid out-of-scope — log in `docs.findings` unless `light`; check in above `hygiene.max_followups_before_checkin > 0`); **Drop** (out-of-bar/false positive — keep **`Dropped`** + reason in `docs.findings`, never delete).
+2. Classify: **Keep** (valid in-scope); **Open Follow-Up** (valid out-of-scope — log in `docs.findings` unless `light`/`""`; check in above `hygiene.max_followups_before_checkin > 0`); **Drop** (out-of-bar/false positive — keep **`Dropped`** + reason in `docs.findings` if enabled, never delete).
 3. Once unfrozen, update `docs.findings` (Technical Writer; skip if `light`/`""`; if dir, write `<docs.findings>/<branch-slug>.md`).
 
 ### 4. Fix-by-Class Round
@@ -68,7 +68,7 @@ Once clean with 0 open owner calls:
 
 ### 7. Baseline Sweep & Pre-Release Security Audit Gate
 
-- **Baseline Sweep (opt-in repo/subsystem audit):** Dedicated branch (`chore/baseline-sweep`); warn on higher token/time cost; chunk medium/large repos by subsystem passing file lists + greps upfront to read-only matched specialists (no `.git/`/shell); apply 7-item Bar + `docs.intent` + distinct triage; owner picks immediate class fixes (Steps 4–6, fresh diff-scoped re-review + guarded delivery) vs. `Open Follow-Up`/Issues (defer-only exits via Step 5); nits -> `<nits_dir>/<category>.md` (non-`light`). Resume diff-scoped sweeps afterward.
+- **Baseline Sweep (opt-in repo/subsystem audit):** Dedicated branch (`chore/baseline-sweep`); warn on higher token/time cost; chunk medium/large repos by subsystem passing file lists (excluding `bar.exempt_review_files`) + greps upfront to read-only matched specialists (no `.git/`/shell); apply 7-item Bar + `docs.intent` + distinct triage; owner picks immediate class fixes (Steps 4–6, fresh diff-scoped re-review + guarded delivery) vs. `Open Follow-Up`/Issues (defer-only exits via Step 5); nits -> `<nits_dir>/<category>.md` (non-`light`). Resume diff-scoped sweeps afterward.
 - **Pre-Release Security Audit Gate:** Before cutting any release, run a fresh independent security audit across the release diff/surfaces; fix findings and re-audit with a fresh security auditor until clean with **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix.
 
 ## Pitfalls

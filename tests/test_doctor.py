@@ -660,6 +660,14 @@ def test_doctor_detects_extended_harnesses_global_install_and_user_specialists(
             f"---\nname: {MANAGED_SKILL_NAMES[0]}\ndescription: Ignored managed skill\n---\n",
             encoding="utf-8",
         )
+        # Broken and cyclic symlink category dirs must be safely ignored by _discover_specialist_skills
+        (home / skills_rel / "broken-category").symlink_to(
+            tmp_path / "missing-category-target", target_is_directory=True
+        )
+        cyc_cat_a = home / skills_rel / "cyclic-cat-a"
+        cyc_cat_b = home / skills_rel / "cyclic-cat-b"
+        cyc_cat_a.symlink_to(cyc_cat_b, target_is_directory=True)
+        cyc_cat_b.symlink_to(cyc_cat_a, target_is_directory=True)
 
     repo = tmp_path / "repo"
     init_repo(repo, harnesses=[harness_id])
@@ -920,6 +928,7 @@ def test_doctor_local_config_when_shared_config_missing_or_broken(
 
 def test_doctor_ignores_third_party_plugin_json_and_handles_symlinked_repo_files(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     kit, home, repo = _setup_healthy_repo(tmp_path)
 
@@ -959,6 +968,46 @@ def test_doctor_ignores_third_party_plugin_json_and_handles_symlinked_repo_files
     )
     assert next(r for r in res_sym if r.name == "repo_sync").status == "FAIL"
     assert next(r for r in res_sym if r.name == "tests_parity").status == "FAIL"
+
+    # Symlinked (or Windows junction) docs/nits/archive turns into clean nits_hygiene FAIL
+    nits_dir = repo / "docs" / "nits"
+    nits_dir.mkdir(parents=True, exist_ok=True)
+    outside_archive = tmp_path / "outside_archive"
+    outside_archive.mkdir()
+    archive_link = nits_dir / "archive"
+    archive_link.symlink_to(outside_archive, target_is_directory=True)
+
+    res_arch_sym = run_doctor(
+        repo_root=repo,
+        home_dir=home,
+        kit_root=kit,
+        disk_usage_fn=lambda _p: _DiskUsage(100 * 1024**3, 50 * 1024**3, 50 * 1024**3),
+    )
+    hyg_arch_sym = next(r for r in res_arch_sym if r.name == "nits_hygiene")
+    assert hyg_arch_sym.status == "FAIL"
+    assert "symlink" in hyg_arch_sym.detail
+
+    # Also verify simulated Windows junction on docs/nits/archive triggers FAIL via _is_symlink_or_junction
+    archive_link.unlink()
+    archive_link.mkdir()
+    real_is_sym_or_junc = __import__("stewardkit.config", fromlist=["_is_symlink_or_junction"])._is_symlink_or_junction
+
+    def _fake_junction(p: Path) -> bool:
+        if p == archive_link:
+            return True
+        return real_is_sym_or_junc(p)
+
+    monkeypatch.setattr("stewardkit.doctor._is_symlink_or_junction", _fake_junction)
+    monkeypatch.setattr("stewardkit.config._is_symlink_or_junction", _fake_junction)
+    res_arch_junc = run_doctor(
+        repo_root=repo,
+        home_dir=home,
+        kit_root=kit,
+        disk_usage_fn=lambda _p: _DiskUsage(100 * 1024**3, 50 * 1024**3, 50 * 1024**3),
+    )
+    hyg_arch_junc = next(r for r in res_arch_junc if r.name == "nits_hygiene")
+    assert hyg_arch_junc.status == "FAIL"
+    assert "symlink" in hyg_arch_junc.detail
 
 
 def test_doctor_global_install_warns_on_partial_skills_or_incomplete_antigravity_plugin(

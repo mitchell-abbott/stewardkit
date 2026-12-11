@@ -14,6 +14,7 @@ from typing import Any
 from stewardkit.config import (
     ConfigError,
     _atomic_write_text,
+    _is_symlink_or_junction,
     _validate_rel_path,
     assert_contained_path,
     load_config,
@@ -32,9 +33,11 @@ _GITHUB_SSH_RE = re.compile(
     r"^(?:ssh://)?git@github\.com(?::\d+)?[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$",
     re.IGNORECASE,
 )
-_ISSUE_LINK_RE = re.compile(
-    r"(?:^|[\s`\[(])(?:#(\d+)|https?://[^\s)\]]+/issues/(\d+)(?:[/?#][^\s)\]]*)?)"
+_ISSUE_URL_RE = re.compile(
+    r"(?:^|[\s`\[(])https?://[^\s`\[\]()]+/issues/(\d+)(?:[/?#][^\s`\[\]()]*+)?"
 )
+_ISSUE_HASH_RE = re.compile(r"(?:^|[\s`\[(])#(\d+)")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _SEP_CELL_RE = re.compile(r"^:?-+:?$")
 _STATUS_DELIMS = frozenset(" (:;,-/\u2014\u2013")
 _LIFECYCLE_VERB_RE = re.compile(
@@ -133,18 +136,21 @@ def classify_nit_status(raw_status: str) -> str:
 
 
 def extract_issue_number(cell: str) -> int | None:
-    """Extract a GitHub issue number from `#123`, `[#123](...)`, or `.../issues/123`."""
+    """Extract a GitHub issue number from `.../issues/123`, `[#123](...)`, or `#123`.
+
+    Checks explicit `/issues/<num>` URLs before `#<num>` references so notices
+    containing unrelated `#123` mentions cannot shadow a created issue URL.
+    """
     text = cell.strip()
     if not text:
         return None
-    m = _ISSUE_LINK_RE.search(text)
-    if m is None:
-        return None
-    raw_num = m.group(1) or m.group(2)
-    if not raw_num:
-        return None
-    num = int(raw_num)
-    return num if num > 0 else None
+    for regex in (_ISSUE_URL_RE, _ISSUE_HASH_RE):
+        m = regex.search(text)
+        if m is not None:
+            num = int(m.group(1))
+            if num > 0:
+                return num
+    return None
 
 
 def _find_matching_open_paren(text: str, close_idx: int) -> int | None:
@@ -260,9 +266,31 @@ def parse_nits_text(text: str, *, path: Path, rel_posix: str, category: str) -> 
     header_cells: list[str] = []
     sep_cells: list[str] = []
     col_map: dict[str, int] = {}
+    in_fence_prefix = ""
 
     for idx in range(total - 1):
-        hdr = _split_md_table_row(lines[idx])
+        raw_line = lines[idx]
+        stripped_lead = raw_line.lstrip(" ")
+        indent = len(raw_line) - len(stripped_lead)
+
+        if in_fence_prefix:
+            if (
+                indent <= 3
+                and stripped_lead.startswith(in_fence_prefix)
+                and not stripped_lead.lstrip(in_fence_prefix[0]).strip()
+            ):
+                in_fence_prefix = ""
+            continue
+
+        fm = _FENCE_OPEN_RE.match(raw_line)
+        if fm is not None:
+            fence_seq = fm.group(1)
+            info = fm.group(2)
+            if not (fence_seq[0] == "`" and "`" in info):
+                in_fence_prefix = fence_seq
+                continue
+
+        hdr = _split_md_table_row(raw_line)
         if hdr is None or len(hdr) not in {3, 4}:
             continue
         sep = _split_md_table_row(lines[idx + 1])
@@ -431,7 +459,7 @@ def discover_nits_files(
     for child in sorted(nits_dir_abs.iterdir(), key=lambda p: p.name):
         if child.name.lower() == "readme.md":
             continue
-        if child.is_dir() and not child.is_symlink():
+        if child.is_dir() and not _is_symlink_or_junction(child):
             continue
         if child.suffix.lower() != ".md":
             continue
@@ -441,14 +469,14 @@ def discover_nits_files(
 
     if include_archive:
         archive_raw = nits_dir_abs / "archive"
-        if archive_raw.exists() or archive_raw.is_symlink():
+        if archive_raw.exists() or _is_symlink_or_junction(archive_raw):
             archive_dir = assert_contained_path(archive_raw, repo_root, allow_symlinks=False)
             if not archive_dir.is_dir():
                 raise ConfigError(f"nits archive path is not a directory: {archive_dir}")
             for child in sorted(archive_dir.iterdir(), key=lambda p: p.name):
                 if child.name.lower() == "readme.md":
                     continue
-                if child.is_dir() and not child.is_symlink():
+                if child.is_dir() and not _is_symlink_or_junction(child):
                     continue
                 if child.suffix.lower() != ".md":
                     continue
@@ -699,9 +727,14 @@ def resolve_github_repo(
     return parsed
 
 
+def _unescape_md_table_pipes(text: str) -> str:
+    """Unescape Markdown table pipe escapes (`\\|` -> `|`) when rendering outside tables."""
+    return text.replace("\\|", "|")
+
+
 def _build_issue_title(category: str, row: NitRow) -> str:
-    clean_loc = " ".join(row.location.strip().strip("`").split())
-    clean_note = " ".join(row.note.strip().split())
+    clean_loc = " ".join(_unescape_md_table_pipes(row.location).strip().strip("`").split())
+    clean_note = " ".join(_unescape_md_table_pipes(row.note).strip().split())
     prefix = f"[nit/{category}] "
     body = f"{clean_loc}: {clean_note}" if clean_loc and clean_note else (clean_loc or clean_note or "nit")
     full = prefix + body
@@ -711,12 +744,14 @@ def _build_issue_title(category: str, row: NitRow) -> str:
 
 
 def _build_issue_body(nits_file: NitsFile, row: NitRow) -> str:
+    rendered_location = _unescape_md_table_pipes(row.location)
+    rendered_note = _unescape_md_table_pipes(row.note)
     return (
         f"**Category:** `{nits_file.category}`\n"
         f"**File:** `{nits_file.rel_posix}`\n"
-        f"**Location:** {row.location}\n"
+        f"**Location:** {rendered_location}\n"
         f"**Status:** {row.status}\n\n"
-        f"{row.note}\n\n"
+        f"{rendered_note}\n\n"
         f"{format_nit_marker(row.fingerprint)}\n"
     )
 
@@ -934,19 +969,24 @@ def sync_nits_github(
                 matched = _resolve_issue_by_number(row.issue_number)
             elif row.fingerprint in issues_by_fp:
                 matched = issues_by_fp[row.fingerprint]
-                matched_num = int(matched["number"])
-                row.issue_number = matched_num
-                row.issue = f"#{matched_num}"
-                file_dirty = True
-                result.linked.append(f"{nf.rel_posix}: #{matched_num} ({row.fingerprint})")
+                raw_matched_num = matched.get("number")
+                if raw_matched_num is not None:
+                    matched_num = int(raw_matched_num)
+                    row.issue_number = matched_num
+                    row.issue = f"#{matched_num}"
+                    file_dirty = True
+                    result.linked.append(f"{nf.rel_posix}: #{matched_num} ({row.fingerprint})")
+                else:
+                    result.linked.append(f"{nf.rel_posix}: (new) ({row.fingerprint})")
 
             if matched is not None:
-                num = int(matched["number"])
+                raw_num = matched.get("number")
+                num_label = f"#{int(raw_num)}" if raw_num is not None else "(new)"
                 gh_state = str(matched.get("state", "")).upper()
                 if row.status_bucket == "open":
                     if gh_state == "CLOSED":
                         result.state_mismatches.append(
-                            f"{nf.rel_posix}: #{num} is CLOSED on GitHub but Open in markdown "
+                            f"{nf.rel_posix}: {num_label} is CLOSED on GitHub but Open in markdown "
                             "(not auto-reopened)"
                         )
                     else:
@@ -959,14 +999,14 @@ def sync_nits_github(
                             if row.status_bucket == "resolved"
                             else f"Closed in {nf.rel_posix}."
                         )
-                        if not dry_run:
+                        if not dry_run and raw_num is not None:
                             _run_checked(
                                 run,
                                 [
                                     "gh",
                                     "issue",
                                     "close",
-                                    str(num),
+                                    str(int(raw_num)),
                                     "--repo",
                                     owner_repo,
                                     "--reason",
@@ -976,8 +1016,8 @@ def sync_nits_github(
                                 ],
                                 root,
                             )
-                            matched["state"] = "CLOSED"
-                        result.closed.append(f"{nf.rel_posix}: #{num} ({reason})")
+                        matched["state"] = "CLOSED"
+                        result.closed.append(f"{nf.rel_posix}: {num_label} ({reason})")
                     else:
                         result.unchanged += 1
                 else:
@@ -988,6 +1028,13 @@ def sync_nits_github(
             if row.status_bucket == "open":
                 title = _build_issue_title(nf.category, row)
                 if dry_run:
+                    issues_by_fp[row.fingerprint] = {
+                        "number": None,
+                        "state": "OPEN",
+                        "stateReason": None,
+                        "title": title,
+                        "body": "",
+                    }
                     result.created.append(f"{nf.rel_posix}: {title}")
                     continue
                 body = _build_issue_body(nf, row)
@@ -1043,6 +1090,13 @@ def sync_nits_github(
                     else f"Closed in {nf.rel_posix}."
                 )
                 if dry_run:
+                    issues_by_fp[row.fingerprint] = {
+                        "number": None,
+                        "state": "CLOSED",
+                        "stateReason": reason.upper().replace(" ", "_"),
+                        "title": title,
+                        "body": "",
+                    }
                     result.created.append(f"{nf.rel_posix}: {title}")
                     result.closed.append(f"{nf.rel_posix}: (new) ({reason})")
                     continue

@@ -23,6 +23,7 @@ _PHP_LEXER_CONFIG = LexerConfig(
     php_heredoc=True,
     allow_dollar_ident=True,
     php_interpolated_strings=True,
+    php_single_quote_escapes=True,
 )
 
 _PHP_DOCBLOCK_TEST_RE = re.compile(r"(?:^|[\s*])@test(?:\s|$)", re.MULTILINE)
@@ -330,20 +331,19 @@ def discover_php_tests(path: Path) -> DiscoveredFileTests:
             if not is_member_or_decl:
                 arg_tokens, term, end_arg_idx = _read_first_php_call_arg(tokens, i + 1)
                 if arg_tokens:
-                    if len(arg_tokens) == 1 and arg_tokens[0].kind in {"STRING", "RAW_STRING"}:
-                        if term == ",":
+                    is_chained = (
+                        term == ")"
+                        and end_arg_idx + 2 < total
+                        and tokens[end_arg_idx + 1].kind == "PUNCT"
+                        and tokens[end_arg_idx + 1].value == "-"
+                        and tokens[end_arg_idx + 2].kind == "PUNCT"
+                        and tokens[end_arg_idx + 2].value == ">"
+                    )
+                    if term == "," or is_chained:
+                        if len(arg_tokens) == 1 and arg_tokens[0].kind in {"STRING", "RAW_STRING"}:
                             found.append(arg_tokens[0].value)
-                        elif (
-                            term == ")"
-                            and end_arg_idx + 2 < total
-                            and tokens[end_arg_idx + 1].kind == "PUNCT"
-                            and tokens[end_arg_idx + 1].value == "-"
-                            and tokens[end_arg_idx + 2].kind == "PUNCT"
-                            and tokens[end_arg_idx + 2].value == ">"
-                        ):
-                            found.append(arg_tokens[0].value)
-                    elif term == ",":
-                        dynamic_count += 1
+                        else:
+                            dynamic_count += 1
                 has_test_attr = False
                 has_test_docblock = False
                 visibility = None

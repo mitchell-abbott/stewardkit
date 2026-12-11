@@ -99,7 +99,7 @@ Install directly inside Claude Code as a user-scoped plugin (skills/plugin only 
 
 ## AI Prompts (Install & Upgrade)
 
-Copy and paste these version-agnostic prompts into your AI coding agent to install, onboard, or upgrade `stewardkit`:
+Copy and paste these version-agnostic prompts into your AI coding agent to install, onboard, run an on-demand baseline audit, or upgrade `stewardkit`:
 
 ### Install StewardKit Globally (First-Time Machine Setup)
 
@@ -133,7 +133,7 @@ Run an opt-in Baseline Sweep on this repository using `steward-sweep` and `docs.
 
 1. Read `.stewardkit.toml`, `docs.intent`, and `steward-sweep`, and confirm we are on a dedicated branch off `git.default_branch`.
 2. Give me a quick token/time heads-up and ask whether to audit the whole repo or partition into specific subsystems/modules first.
-3. Run frozen read-only specialist reviews per subsystem (passing explicit file lists and needed greps upfront—never asking shell-less reviewers to inspect `.git/` or run git/grep) strictly against the 7-item Bar and `docs.intent`, followed by independent triage.
+3. Run frozen read-only specialist reviews per subsystem (passing explicit file lists excluding `bar.exempt_review_files` and needed greps upfront—never asking shell-less reviewers to inspect `.git/` or run git/grep) strictly against the 7-item Bar and `docs.intent`, followed by independent triage.
 4. Present the triaged Bar findings and ask which classes to fix now (with failing tests first, in focused rounds/PRs) versus log as `Open Follow-Up` items (when `docs.findings` is enabled and not on `light`) or GitHub Issues; record non-Bar polish in `<nits_dir>/<category>.md` (when `docs.nits_dir` is enabled and not on `light`).
 5. For any implemented code/test fixes, verify tests, `stewardkit sync --check`, `stewardkit doctor`, and (if parity enabled) `stewardkit check-tests`, run a fresh diff-scoped re-review (`<default_branch>..HEAD`) until clean (skipping re-review only when 0 code/test lines changed), and deliver per `git.delivery_mode` (never merge before all required CI/status checks pass).
 ```
@@ -183,7 +183,7 @@ Sync this repository to the latest installed `stewardkit` version on a feature b
 
 Day-to-day `steward-sweep` runs are strictly diff-scoped (`<default_branch>..HEAD` + affected callers/docs) so routine PRs stay fast and cheap. Whenever you want to audit code untouched by recent PRs, you can run an opt-in **Baseline Sweep** at any time on explicit owner request—suggested right after onboarding an existing repository via `steward-init`, and equally useful before a major release, after large refactors, on a periodic health-check cadence, or scoped to a specific subsystem—always on a dedicated branch (e.g., `chore/baseline-sweep`) to surface bugs, safety bypasses, wrong docs, or doc-reading tests in untouched files.
 
-Baseline sweeps use the same 7-item Bar, `docs.intent` authority, and independent triage, partition medium/large repos by subsystem (passing explicit file lists and needed greps upfront to read-only specialists), and let you choose which Bar classes to fix immediately (with failing-first tests, fresh diff-scoped re-review, and guarded delivery) versus defer as `Open Follow-Up` items (when `docs.findings` is enabled and not on `light`) or GitHub Issues while logging non-Bar polish in `<nits_dir>/<category>.md` (when `docs.nits_dir` is enabled and not on `light`). Routine feature branches always remain fast and diff-scoped.
+Baseline sweeps use the same 7-item Bar, `docs.intent` authority, and independent triage, partition medium/large repos by subsystem (passing explicit file lists excluding `bar.exempt_review_files` and needed greps upfront to read-only specialists), and let you choose which Bar classes to fix immediately (with failing-first tests, fresh diff-scoped re-review, and guarded delivery) versus defer as `Open Follow-Up` items (when `docs.findings` is enabled and not on `light`) or GitHub Issues while logging non-Bar polish in `<nits_dir>/<category>.md` (when `docs.nits_dir` is enabled and not on `light`). Routine feature branches always remain fast and diff-scoped.
 
 ### The Bar vs. Categorized Nits
 
