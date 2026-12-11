@@ -14,6 +14,7 @@ import re
 from stewardkit.config import (
     ConfigError,
     _is_anchored_path,
+    _is_symlink_or_junction,
     assert_contained_path,
     resolve_path_strict_cycles,
 )
@@ -934,7 +935,7 @@ def _collect_tests_doc_files(doc_path: Path, repo_root: Path) -> list[Path]:
         dirnames[:] = sorted(
             d
             for d in dirnames
-            if d not in _SKIP_DIRS and not (base / d).is_symlink()
+            if d not in _SKIP_DIRS and not _is_symlink_or_junction(base / d)
         )
         for fname in sorted(filenames):
             if not fname.lower().endswith(".md"):
@@ -942,7 +943,7 @@ def _collect_tests_doc_files(doc_path: Path, repo_root: Path) -> list[Path]:
             if fname.lower() == "readme.md":
                 continue
             fpath = base / fname
-            if fpath.is_symlink() or not _is_contained_regular_file(fpath, repo_root):
+            if _is_symlink_or_junction(fpath) or not _is_contained_regular_file(fpath, repo_root):
                 continue
             rel = fpath.relative_to(repo_root).as_posix()
             collected.append((rel, fpath))

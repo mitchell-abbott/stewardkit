@@ -18,6 +18,7 @@ from stewardkit.config import (
     WorkflowConfig,
     _atomic_write_text,
     _is_symlink_loop_error,
+    _is_symlink_or_junction,
     _strip_win_extended_prefix,
     assert_contained_path,
     load_config,
@@ -35,7 +36,7 @@ from stewardkit.doctor import (
 from stewardkit.test_parity import find_doc_reader_tests
 
 _BACKTICK_RUN_RE = re.compile(r"`+")
-_PIPE_ESCAPE_RE = re.compile(r"(\\*)(\|)")
+_PIPE_ESCAPE_RE = re.compile(r"(?<!\\)(\\*+)(\|)")
 _OID_HEX_RE = re.compile(r"[0-9a-f]{40,64}")
 _MAX_SYMLINK_HOPS = 40
 
@@ -500,12 +501,6 @@ def render_handoff_bundle(
 
     lines.append("")
     return "\n".join(lines)
-
-
-def _is_symlink_or_junction(path: Path) -> bool:
-    return path.is_symlink() or (
-        hasattr(os.path, "isjunction") and bool(os.path.isjunction(path))
-    )
 
 
 def _find_repo_ancestor(path: Path, resolved_repo: Path) -> Path | None:

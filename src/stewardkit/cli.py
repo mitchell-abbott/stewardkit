@@ -1153,7 +1153,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
         return 0 if report.ok else 1
 
     rows: list[tuple[str, str, str]] = [
-        (c.status, c.name, c.detail) for c in report.checks
+        (c.status, c.name, _sanitize_terminal_text(c.detail)) for c in report.checks
     ]
     changes_detail = (
         f"{len(report.reviewable_files)} reviewable, {len(report.exempt_files)} exempt, "
@@ -1168,11 +1168,11 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
     )
     rows.extend(
         [
-            ("INFO", "branch", f"{report.branch} ({report.mode} mode)"),
-            ("INFO", "base", f"{report.base_ref} ({report.base_sha[:12]})"),
+            ("INFO", "branch", f"{_sanitize_terminal_text(report.branch)} ({report.mode} mode)"),
+            ("INFO", "base", f"{_sanitize_terminal_text(report.base_ref)} ({report.base_sha[:12]})"),
             ("INFO", "head", report.head_sha[:12]),
             ("INFO", "changes", changes_detail),
-            ("INFO", "bundle", bundle_detail),
+            ("INFO", "bundle", _sanitize_terminal_text(bundle_detail)),
         ]
     )
     _print_table(rows)
