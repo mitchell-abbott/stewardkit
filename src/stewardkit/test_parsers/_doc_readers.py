@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
 import re
 import stat
 
+from stewardkit.config import _is_symlink_or_junction
 from stewardkit.test_parsers._c_family import _match_rust_char_literal
 
 DOC_BASENAMES: frozenset[str] = frozenset({"README.md", "GEMINI.md", "AGENTS.md", "CLAUDE.md"})
@@ -97,9 +99,15 @@ def read_regular_utf8_bounded(
     nofollow: bool = False,
 ) -> str:
     """Open `path` non-blocking, verify regular file via `fstat`, and decode <= `max_bytes` UTF-8."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    if nofollow:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
+    nofollow_flag = getattr(os, "O_NOFOLLOW", 0) if nofollow else 0
+    if nofollow and nofollow_flag == 0 and _is_symlink_or_junction(path):
+        raise OSError(errno.ELOOP, "Refusing to follow symlink or junction", os.fspath(path))
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+        | nofollow_flag
+    )
     fd = os.open(os.fspath(path), flags)
     try:
         st = os.fstat(fd)

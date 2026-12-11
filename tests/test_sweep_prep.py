@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 from collections import namedtuple
+import errno
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
+import time
+from types import SimpleNamespace
 import pytest
 
+import stewardkit.cli as cli_mod
 from stewardkit.cli import main
+import stewardkit.config as config_mod
 from stewardkit.config import (
     CONFIG_FILENAME,
     user_config_path,
@@ -20,6 +26,9 @@ from stewardkit.installer import init_repo
 from stewardkit.sweep_prep import (
     ChangedFile,
     SweepPrepError,
+    SweepPrepReport,
+    _escape_md_cell,
+    _write_bundle_safely,
     prepare_sweep,
     render_handoff_bundle,
 )
@@ -503,7 +512,9 @@ def test_dynamic_backtick_fence_escaping(tmp_path: Path) -> None:
 
 
 def test_cli_table_json_and_monorepo_subdir(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home, repo = _setup_project_repo(tmp_path)
     (repo / "src" / "app.py").write_text("def greet() -> str:\n    return 'cli'\n", encoding="utf-8")
@@ -589,6 +600,52 @@ def test_cli_table_json_and_monorepo_subdir(
     assert rc_zero == 0
     out_zero = capsys.readouterr().out
     assert "(zero-change exit)" in out_zero
+
+    # Terminal sanitization in human-readable sweep-prep output (ANSI/OSC, Bidi, lone surrogates)
+    hostile_report = SweepPrepReport(
+        ok=True,
+        mode="project",
+        repo_root=repo,
+        git_toplevel=repo,
+        branch="feat/\x1b]52;c;YnJhbmNo\x07\x1b[2J\u202ebranch\udc80",
+        base_ref="main\x1b]52;c;YmFzZQ==\x1b\\\x1b[2J\u202ebase\udc80",
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        merge_base="a" * 40,
+        dirty=False,
+        dirty_files=[],
+        checks=[
+            CheckResult(
+                "branch_target",
+                "WARN",
+                "detail \x1b]52;c;Y2hlY2s=\x07\x1b[2J\u202e\nSPOOFED\udc80",
+            )
+        ],
+        reviewable_files=[],
+        exempt_files=[],
+        diff_stat="",
+        diff_text="",
+        diff_bytes=0,
+        zero_change_exit=True,
+        bundle_markdown="# bundle\n",
+        bundle_path=Path("/tmp/out_\x1b]52;c;cGF0aA==\x07\x1b[2J\u202epath\udc80.md"),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(cli_mod, "prepare_sweep", lambda *_a, **_kw: hostile_report)
+        rc_san = main(["sweep-prep", str(repo), "--home", str(home)])
+    assert rc_san == 0
+    san_out = capsys.readouterr().out
+    assert "\x1b" not in san_out
+    assert "\u202e" not in san_out
+    assert "\udc80" not in san_out
+    assert "52;c;" not in san_out
+    assert "[2J" not in san_out
+    assert "\ufffd" in san_out
+    san_out.encode("utf-8")
+    detail_lines = [line for line in san_out.splitlines() if "branch_target" in line]
+    assert len(detail_lines) == 1
+    assert "SPOOFED" in detail_lines[0]
+    assert "branch" in san_out and "base" in san_out and "path" in san_out
 
 
 def test_out_symlink_escape_traversal_and_loops(
@@ -788,6 +845,100 @@ def test_out_symlink_escape_traversal_and_loops(
             )
         assert not (outside_dir / "bundle.md").exists()
 
+    # 14. Python 3.11 Windows NTFS junction parity (os.path.isjunction=None, st_reparse_tag=0xA0000003)
+    #     and fail-closed OSError propagation in `_write_bundle_safely` / `prepare_sweep`.
+    class _FakeOsPath:
+        def __init__(self, real_path: object, isjunction: object) -> None:
+            self._real = real_path
+            self.isjunction = isjunction
+
+        def __getattr__(self, item: str) -> object:
+            return getattr(self._real, item)
+
+    class _FakeNtOs:
+        name = "nt"
+
+        def __init__(self, real_os: object, lstat_fn: object, path_mod: object) -> None:
+            self._real = real_os
+            self.lstat = lstat_fn
+            self.path = path_mod
+
+        def __getattr__(self, item: str) -> object:
+            return getattr(self._real, item)
+
+    real_lstat = os.lstat
+    mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+    # 14a. Intermediate NTFS junction inside repo_root is rejected fail-closed
+    in_repo_junc = repo / "ntfs_junction_dir"
+    in_repo_junc.mkdir()
+    in_repo_junc_key = os.path.normcase(os.fspath(in_repo_junc.resolve()))
+
+    def _lstat_in_repo_junc(path: object) -> object:
+        if os.path.normcase(os.fspath(path)) == in_repo_junc_key:
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=mount_point_tag)
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            config_mod,
+            "os",
+            _FakeNtOs(os, _lstat_in_repo_junc, _FakeOsPath(os.path, None)),
+        )
+        with pytest.raises(SweepPrepError, match="symlink"):
+            prepare_sweep(
+                repo,
+                out_path=in_repo_junc / "bundle.md",
+                home_dir=home,
+                disk_usage_fn=_AMPLE_DISK,
+            )
+        assert not (in_repo_junc / "bundle.md").exists()
+
+    # 14b. Leaf NTFS junction at --out is rejected fail-closed
+    leaf_junc = tmp_path / "leaf_ntfs_junction"
+    leaf_junc.mkdir()
+    leaf_junc_key = os.path.normcase(os.fspath(leaf_junc.resolve()))
+
+    def _lstat_leaf_junc(path: object) -> object:
+        if os.path.normcase(os.fspath(path)) == leaf_junc_key:
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=mount_point_tag)
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            config_mod,
+            "os",
+            _FakeNtOs(os, _lstat_leaf_junc, _FakeOsPath(os.path, None)),
+        )
+        with pytest.raises(SweepPrepError, match="symlink"):
+            _write_bundle_safely(leaf_junc, repo, "# blocked\n")
+        with pytest.raises(SweepPrepError, match="symlink"):
+            prepare_sweep(
+                repo,
+                out_path=leaf_junc,
+                home_dir=home,
+                disk_usage_fn=_AMPLE_DISK,
+            )
+
+    # 14c. Unexpected OSError (e.g. EACCES) from lstat propagates fail-closed rather than swallowing
+    blocked_out = tmp_path / "eacces_bundle.md"
+    blocked_out_key = os.path.normcase(os.fspath(blocked_out.resolve()))
+
+    def _lstat_eacces(path: object) -> object:
+        if os.path.normcase(os.fspath(path)) == blocked_out_key:
+            raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            config_mod,
+            "os",
+            _FakeNtOs(os, _lstat_eacces, _FakeOsPath(os.path, None)),
+        )
+        with pytest.raises(SweepPrepError, match="unable to inspect"):
+            _write_bundle_safely(blocked_out, repo, "# blocked\n")
+        assert not blocked_out.exists()
+
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX literal backslash filenames")
 def test_posix_backslash_filenames_not_falsely_exempt(tmp_path: Path) -> None:
@@ -912,6 +1063,18 @@ def test_markdown_escaping_prevents_structure_injection(tmp_path: Path) -> None:
         report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
         assert report.ok is True
         assert "- `A` ``src/evil\\n`name`.py``" in report.bundle_markdown
+
+    # Exact backslash-before-pipe escaping semantics + strictly linear performance on 50k backslashes
+    assert _escape_md_cell(r"a|b") == r"a\|b"
+    assert _escape_md_cell(r"a\|b") == r"a\\\|b"
+    assert _escape_md_cell(r"a\\|b") == r"a\\\\\|b"
+    assert _escape_md_cell(r"||") == r"\|\|"
+
+    long_backslashes = "\\" * 50_000
+    t_esc = time.monotonic()
+    assert _escape_md_cell(long_backslashes) == long_backslashes
+    assert _escape_md_cell(long_backslashes + "a|b") == long_backslashes + r"a\|b"
+    assert time.monotonic() - t_esc < 0.5
 
 
 def test_project_mode_doc_readers_enforced_when_parity_disabled(tmp_path: Path) -> None:

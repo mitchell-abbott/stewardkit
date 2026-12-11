@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
 import stat
 import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,7 @@ from stewardkit.check_bar import (
     scan_tests_doc_for_figures,
 )
 from stewardkit.cli import _emit_error, main
+import stewardkit.config as config_mod
 from stewardkit.config import (
     BarConfig,
     DocsConfig,
@@ -28,6 +31,7 @@ from stewardkit.config import (
     write_user_config,
 )
 from stewardkit.test_parity import find_doc_reader_tests
+import stewardkit.test_parsers._doc_readers as doc_readers_mod
 from stewardkit.test_parsers import (
     ALL_LANGUAGE_ADAPTERS,
     DEFAULT_MAX_SCAN_BYTES,
@@ -1610,3 +1614,99 @@ def test_cli_check_tests_sanitization_and_bounded_regular_file_reader(
         with pytest.raises(OSError, match="not a regular file"):
             read_regular_utf8_bounded(fifo_path)
         assert time.monotonic() - t_fifo < 0.5
+
+    # 5. LOW-2: `read_regular_utf8_bounded(..., nofollow=True)` fails closed with ELOOP on
+    #    both symlinks and Windows NTFS junctions when `os.O_NOFOLLOW` is absent.
+    class _FakeOsWithoutNoFollow:
+        def __init__(self, real_os: object) -> None:
+            self._real = real_os
+
+        def __getattr__(self, item: str) -> object:
+            if item == "O_NOFOLLOW":
+                raise AttributeError(item)
+            return getattr(self._real, item)
+
+    class _FakeOsPath:
+        def __init__(self, real_path: object, isjunction: object) -> None:
+            self._real = real_path
+            self.isjunction = isjunction
+
+        def __getattr__(self, item: str) -> object:
+            return getattr(self._real, item)
+
+    class _FakeNtOs:
+        name = "nt"
+
+        def __init__(self, real_os: object, lstat_fn: object, path_mod: object) -> None:
+            self._real = real_os
+            self.lstat = lstat_fn
+            self.path = path_mod
+
+        def __getattr__(self, item: str) -> object:
+            return getattr(self._real, item)
+
+    no_follow_target = tmp_path / "nofollow_target.md"
+    no_follow_target.write_text("# real doc\n", encoding="utf-8")
+    no_follow_link = tmp_path / "nofollow_link.md"
+    symlink_created = False
+    try:
+        no_follow_link.symlink_to(no_follow_target)
+        symlink_created = True
+    except OSError:
+        symlink_created = False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(doc_readers_mod, "os", _FakeOsWithoutNoFollow(os))
+        assert not hasattr(doc_readers_mod.os, "O_NOFOLLOW")
+        if symlink_created:
+            with pytest.raises(OSError) as sym_err:
+                read_regular_utf8_bounded(no_follow_link, nofollow=True)
+            assert sym_err.value.errno == errno.ELOOP
+            assert read_regular_utf8_bounded(no_follow_link, nofollow=False) == "# real doc\n"
+
+        # Mocked Python 3.11 Windows NTFS junction (isjunction=None, st_reparse_tag=0xA0000003)
+        real_lstat = os.lstat
+        mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        junc_target_key = os.path.normcase(os.fspath(no_follow_target.resolve()))
+
+        def _lstat_ntfs_junc(path: object) -> object:
+            if os.path.normcase(os.fspath(path)) == junc_target_key:
+                return SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o755,
+                    st_reparse_tag=mount_point_tag,
+                )
+            return real_lstat(path)  # type: ignore[arg-type]
+
+        mp.setattr(
+            config_mod,
+            "os",
+            _FakeNtOs(os, _lstat_ntfs_junc, _FakeOsPath(os.path, None)),
+        )
+        with pytest.raises(OSError) as junc_err:
+            read_regular_utf8_bounded(no_follow_target.resolve(), nofollow=True)
+        assert junc_err.value.errno == errno.ELOOP
+
+        # Directory-mode docs.tests skips Windows NTFS junction subdirectories cleanly
+        junc_docs_repo = tmp_path / "junc_docs_repo"
+        junc_sub = junc_docs_repo / "docs" / "tests" / "ntfs_sub"
+        junc_sub.mkdir(parents=True)
+        (junc_docs_repo / "docs" / "tests" / "clean.md").write_text("# Clean\n", encoding="utf-8")
+        (junc_sub / "leaked.md").write_text("- `test_x`: expects 42\n", encoding="utf-8")
+        junc_sub_key = os.path.normcase(os.fspath(junc_sub.resolve()))
+
+        def _lstat_docs_junc(path: object) -> object:
+            if os.path.normcase(os.fspath(path)) == junc_sub_key:
+                return SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o755,
+                    st_reparse_tag=mount_point_tag,
+                )
+            return real_lstat(path)  # type: ignore[arg-type]
+
+        mp.setattr(
+            config_mod,
+            "os",
+            _FakeNtOs(os, _lstat_docs_junc, _FakeOsPath(os.path, None)),
+        )
+        junc_violations, junc_errors = scan_tests_doc_for_figures(junc_docs_repo, "docs/tests")
+        assert junc_violations == []
+        assert junc_errors == []
