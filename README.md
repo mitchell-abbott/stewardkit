@@ -84,7 +84,7 @@ Install only the 4 bundled workflow skills globally (`-g` keeps skills in your u
 npx skills add mitchell-abbott/stewardkit --all -g
 ```
 
-> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the `stewardkit` CLI (`uv tool install stewardkit` or `uvx stewardkit`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `user-config`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
+> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the `stewardkit` CLI (`uv tool install stewardkit` or `uvx stewardkit`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `sweep-prep`, `nits`, `user-config`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
 
 ### Claude Code Native Plugin Marketplace
 
@@ -169,14 +169,14 @@ Sync this repository to the latest installed `stewardkit` version on a feature b
 | --- | --- | --- |
 | **`steward-init`** | Onboards a new repo (short interview + starter docs) or an existing repo (reads code/history, backfills `docs/intent.md` with `(Inferred — confirm)` tags, preserves existing rules). | *"Run `steward-init` on this repo with the `standard` profile."* |
 | **`steward-orchestrate`** | Plans branch-first work, adapts to subagents or phased single-agent hats, checks cross-file coherence, and enforces disk/secret/anti-loop hygiene. | *"Use `steward-orchestrate` to implement webhook retries on a feature branch."* |
-| **`steward-sweep`** | Runs checkpoint commit, diff-scoped frozen read-only review, independent triage, all-inclusive class fixes, fresh re-reviews, PR/merge delivery, and temp cleanup. | *"Run `steward-sweep` on this branch before opening the PR."* |
+| **`steward-sweep`** | Runs pre-sweep gates & frozen diff handoffs (`stewardkit sweep-prep`), diff-scoped read-only review (with security auditing on security-sensitive surfaces), independent triage, all-inclusive class fixes, fresh re-reviews, pre-release all-0s security audit gates, PR/merge delivery, and temp cleanup. | *"Run `steward-sweep` on this branch before opening the PR."* |
 | **`steward-intent-bar`** | Enforces `docs.intent` authority, the 7-item Quality Bar, categorized out-of-bar nits, optional `real_cases_only`, and test/doc parity standards. | *"Triage these review findings against `steward-intent-bar`."* |
 
 ### 4-Step Branch Lifecycle
 
 1. **Branch & plan (`steward-orchestrate`):** Create a feature branch off `git.default_branch` and check cross-file coherence before editing.
 2. **Implement & test:** Delegate to user-level specialists (or switch hats cleanly in single-agent mode) with unit tests covering the full behavior class.
-3. **Frozen sweep (`steward-sweep`):** Checkpoint-commit, freeze the working tree, run a diff-scoped read-only review + separate triage against The Bar, fix all kept findings in one round, and re-review with a fresh reviewer until clean.
+3. **Frozen sweep (`steward-sweep`):** Checkpoint-commit, generate the frozen diff handoff with `stewardkit sweep-prep`, freeze the working tree, run diff-scoped read-only review (plus a dedicated read-only security audit pass when touching security-sensitive surfaces) and separate triage against The Bar, fix all kept findings in one round, and re-review with a fresh reviewer until clean. Before cutting any release, require a fresh independent security audit returning all 0s (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix.
 4. **Deliver & clean up:** Open/update a PR (`pull-request`) or merge (`direct-merge`) per `git.delivery_mode` and delete temporary scratch files.
 
 ### Baseline Sweeps (On-Demand Repo Audits)
@@ -340,6 +340,7 @@ In Global Mode, agents respect the repository's existing rules first, infer the 
 - **Multi-developer teams (avoiding doc merge conflicts):** Run `stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs` to switch workflow docs to directory layout (`docs/decisions`, `docs/architecture`, `docs/tests`—where `check-tests` scans all contained `.md` files recursively, skipping `README.md` and symlinks), set `docs.findings = ""` (PR-based review tracking) and `git.delivery_mode = "pull-request"`, and add `<nits_dir>/*.md merge=union` to `.gitattributes` so concurrent nit appends auto-merge cleanly. Teams wanting committed sweep logs without conflicts can add `--docs-findings docs/findings` to keep one `<branch-slug>.md` per active branch and delete/archive it after merge.
 - **Staging guard allowlists (`git.blocked_staged_globs`):** Supports gitignore-style `!` negation entries evaluated in order (last match wins, matching both repo-relative path and basename). By default, `"!.env.example"` follows `".env.*"` so `.env.example` templates remain committable while `.env`, `.env.local`, `.env.production`, and other secret variants stay blocked.
 - **Categorized nits maintenance (`stewardkit nits`):** Run `stewardkit nits archive` to move resolved/closed nits from `<nits_dir>/<category>.md` into `<nits_dir>/archive/<category>.md` (`stewardkit doctor` emits a non-blocking `nits_hygiene` reminder once resolved/closed nits accumulate), and `stewardkit nits sync-github` (with optional `--include-archive`, `--backfill-closed`, `--no-write`, `--dry-run`) to mirror nits one-way to GitHub Issues via `gh`.
+- **Pre-sweep gates & frozen review bundles (`stewardkit sweep-prep`):** Run `stewardkit sweep-prep --out <scratchpad>` (with optional `--base <ref>`, `--skip-checks`, or `--json`) to verify pre-sweep gates (`disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, `working_tree`, `branch_target`), filter `bar.exempt_review_files` with boundary-safe rename handling, detect exempt-only zero-change exits, and generate a self-contained Markdown handoff bundle (with the `.git/` guardrail banner and dynamic code-fence escaping) for read-only reviewers in Project or Global Mode.
 - **Clean uninstall:** `stewardkit uninstall-repo --remove-config` strips managed blocks from a repo (preserving user content and deleting kit-only files); `stewardkit install-global --uninstall` removes only `stewardkit` global assets without touching user skills.
 
 ### Pre-Commit & Consumer GitHub Actions CI
@@ -370,7 +371,7 @@ jobs:
       - run: uvx stewardkit doctor --allow-missing-specialists --json
 ```
 
-*(All 9 CLI subcommands support `--json`; `sync`, `uninstall-repo`, `check-tests`, and `nits` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#8-stewardkit-nits-archive-sync-github).)*
+*(All 10 CLI subcommands support `--json`; `sync`, `uninstall-repo`, `check-tests`, and `nits` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#8-stewardkit-nits-archive-sync-github).)*
 
 ## Security Highlights, Documentation, & License
 

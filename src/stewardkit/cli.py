@@ -48,6 +48,7 @@ from stewardkit.installer import (
 )
 from stewardkit.markers import MarkerError
 from stewardkit.nits import NitsError, archive_nits, sync_nits_github
+from stewardkit.sweep_prep import SweepPrepError, prepare_sweep
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_SUMMARY,
     check_tests_parity,
@@ -916,6 +917,84 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _cmd_sweep_prep(args: argparse.Namespace) -> int:
+    try:
+        repo = find_repo_root(Path(args.repo))
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        out_path = Path(args.out) if args.out else None
+        report = prepare_sweep(
+            repo_root=repo,
+            base_ref=args.base,
+            out_path=out_path,
+            skip_checks=args.skip_checks,
+            home_dir=home_dir,
+        )
+    except (SweepPrepError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("sweep-prep", exc, as_json=args.json)
+
+    if args.json:
+        _emit_json(
+            {
+                "ok": report.ok,
+                "mode": report.mode,
+                "repo": str(report.repo_root),
+                "git_toplevel": str(report.git_toplevel),
+                "branch": report.branch,
+                "base_ref": report.base_ref,
+                "base_sha": report.base_sha,
+                "head_sha": report.head_sha,
+                "merge_base": report.merge_base,
+                "dirty": report.dirty,
+                "dirty_files": list(report.dirty_files),
+                "checks": [
+                    {"name": c.name, "status": c.status, "detail": c.detail}
+                    for c in report.checks
+                ],
+                "reviewable_files": [
+                    {"status": cf.status, "path": cf.path, "old_path": cf.old_path}
+                    for cf in report.reviewable_files
+                ],
+                "exempt_files": [
+                    {"status": cf.status, "path": cf.path, "old_path": cf.old_path}
+                    for cf in report.exempt_files
+                ],
+                "diff_stat": report.diff_stat,
+                "diff_bytes": report.diff_bytes,
+                "zero_change_exit": report.zero_change_exit,
+                "bundle_path": str(report.bundle_path) if report.bundle_path is not None else None,
+            }
+        )
+        return 0 if report.ok else 1
+
+    rows: list[tuple[str, str, str]] = [
+        (c.status, c.name, c.detail) for c in report.checks
+    ]
+    changes_detail = (
+        f"{len(report.reviewable_files)} reviewable, {len(report.exempt_files)} exempt, "
+        f"{report.diff_bytes} bytes"
+    )
+    if report.zero_change_exit:
+        changes_detail += " (zero-change exit)"
+    bundle_detail = (
+        str(report.bundle_path)
+        if report.bundle_path is not None
+        else "not written (pass --out <file>)"
+    )
+    rows.extend(
+        [
+            ("INFO", "branch", f"{report.branch} ({report.mode} mode)"),
+            ("INFO", "base", f"{report.base_ref} ({report.base_sha[:12]})"),
+            ("INFO", "head", report.head_sha[:12]),
+            ("INFO", "changes", changes_detail),
+            ("INFO", "bundle", bundle_detail),
+        ]
+    )
+    _print_table(rows)
+    return 0 if report.ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stewardkit",
@@ -1424,6 +1503,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output doctor diagnostics as JSON.",
     )
     p_doc.set_defaults(func=_cmd_doctor)
+
+    # sweep-prep
+    p_sp = sub.add_parser(
+        "sweep-prep",
+        help="Run pre-sweep checks and generate a frozen review handoff bundle.",
+    )
+    p_sp.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_sp.add_argument(
+        "--base",
+        default=None,
+        help="Base git ref to diff against (default: configured git.default_branch).",
+    )
+    p_sp.add_argument(
+        "--out",
+        default=None,
+        help="Write the frozen review handoff bundle Markdown to this file path.",
+    )
+    p_sp.add_argument(
+        "--skip-checks",
+        action="store_true",
+        help="Skip pre-sweep checks (disk space, repo sync, tests parity, git hygiene).",
+    )
+    p_sp.add_argument("--home", help="Override user home directory.")
+    p_sp.add_argument(
+        "--json",
+        action="store_true",
+        help="Output sweep-prep summary as JSON.",
+    )
+    p_sp.set_defaults(func=_cmd_sweep_prep)
 
     return parser
 

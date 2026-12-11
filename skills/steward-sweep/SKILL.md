@@ -1,17 +1,17 @@
 ---
 name: steward-sweep
 description: >-
-  Executes the pre-delivery review sweep: checkpoint, frozen read-only review,
-  independent triage, class fixes, fresh re-reviews, guarded PR/direct-merge
-  delivery, and cleanup. Use before delivering any branch.
+  Executes the pre-delivery review sweep: sweep-prep, checkpoint, frozen
+  read-only review and security audit, triage, class fixes, fresh re-reviews,
+  pre-release security gate, guarded delivery, and cleanup.
 ---
 
 # Workflow Review Sweep
 
 ## When to use
 
-Run diff-scoped (`<default_branch>..HEAD`) before delivering **any** branch onto `git.default_branch` (0 kept findings, 0 open owner calls), or as an opt-in **Baseline Sweep** anytime on owner request (e.g., after onboarding an existing repo, before a release, or periodically). Read `.stewardkit.toml` (+ valid user/local overrides) first.
-- **Global Mode (no `.stewardkit.toml`):** Infer default branch (`origin/HEAD` -> `main`/`master`), skip git steps in non-git folders, keep findings/nits in chat (or external dir if `projectless.state_mode = "external"`) without creating repo docs, run `stewardkit check-tests --doc-readers-only`, and stay silent when `mode = "excluded"`.
+Run diff-scoped (`<default_branch>..HEAD`) before delivering **any** branch onto `git.default_branch` (0 kept findings, 0 open owner calls), or as an opt-in **Baseline Sweep** on owner request. Read `.stewardkit.toml` (+ valid user/local overrides) first.
+- **Global Mode (no `.stewardkit.toml`):** Infer default branch (`origin/HEAD` -> `main`/`master`), skip git in non-git dirs, keep findings/nits in chat (or external dir if `projectless.state_mode = "external"`) without repo docs, run `stewardkit check-tests --doc-readers-only`, stay silent if `mode = "excluded"`.
 
 Related: `steward-orchestrate`, `steward-intent-bar`, `steward-init`.
 
@@ -25,28 +25,28 @@ Scale ceremony to `[stewardkit].profile`:
 - **`strict`:** subagent review, independent triage, fresh re-reviewers, `stewardkit check-tests`, `pull-request`.
 
 Pre-flight:
-1. Check free disk (`hygiene.disk_check_path` vs. `hygiene.min_free_disk_gb > 0`).
-2. Run `stewardkit sync --check` (Project Mode), tests (`tests.roots`/`tests.ignore_globs`), and `stewardkit check-tests` if `bar.require_tests_doc_parity = true`.
-3. **Checkpoint commit & push** (git specialist if delegating): commit with zero `git.blocked_staged_globs` staged (ordered `!` negations, last match wins; `"!.env.example"` default); push `origin` only if `git remote` lists it (never force-push).
+1. Run tests (`tests.roots`/`tests.ignore_globs`) and `stewardkit check-tests` (if `bar.require_tests_doc_parity = true`).
+2. **Checkpoint commit & push** (git specialist if delegating): commit with zero `git.blocked_staged_globs` staged (`!` negations, last match wins; `"!.env.example"` default); push `origin` only if `git remote` lists it (never force-push).
+3. Run `stewardkit sweep-prep [--base <ref>] --out <scratchpad>` on the clean tree to verify pre-sweep gates (`disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, `working_tree`, `branch_target`) and generate the frozen `(a)`/`(b)`/`(c)` handoff bundle excluding `bar.exempt_review_files`.
 
 ### 2. Frozen Diff-Scoped Read-Only Review
 
 1. **Freeze tree:** zero edits (including `docs.findings`/`docs.nits_dir`) or commits until review ends.
-2. **Scope & diff handoff:** inspect `<default_branch>..HEAD` + affected callers/readers/UI/data/config/docs (`README.md`, `docs.how_it_works`, `docs.tests`) — never whole-repo re-reads or `bar.exempt_review_files`. Every read-only reviewer brief **MUST** pass upfront: **(a)** frozen `git diff --stat` + full `git diff <default_branch>..HEAD` (inline/scratchpad), **(b)** needed greps/file lists, and **(c)** `"Do not attempt to read .git/; the complete frozen diff is provided below."` Never ask shell-less reviewers to inspect `.git/` or run git/grep.
+2. **Scope & diff handoff:** inspect `<default_branch>..HEAD` + affected callers/readers/UI/data/config/docs (`README.md`, `docs.how_it_works`, `docs.tests`) — never whole-repo re-reads or `bar.exempt_review_files`. Pass upfront (via `stewardkit sweep-prep --out <scratchpad>` or inline): **(a)** frozen `git diff --stat` + full `git diff <default_branch>..HEAD`, **(b)** needed greps/file lists, **(c)** `"Do not attempt to read .git/; the complete frozen diff is provided below."` Never ask shell-less reviewers for `.git/` or git/grep.
 3. **Read-only reviewers:** bind each to a matched installed `SKILL.md` loaded on entry & cited (`steward-orchestrate`; warn if unmatched, pause if `require_specialist_skills = true`); no edits (cite file:line). Single-agent: read-only **Reviewer** pass on committed diff (fresh session for high stakes; never fabricate delegation).
-4. **Apply The Bar:** report only items clearing the 7 Bar rules (plus real-instance proof if `bar.real_cases_only = true`); out-of-bar notes go under **`Nits (non-blocking)`**.
+4. **Security Audit:** when a diff touches security-sensitive surfaces (CI/workflows, auth/secrets/permissions, path/file I/O, shell/exec, network/API, crypto, dependencies/build scripts), include a read-only security audit pass bound to a matched security specialist `SKILL.md` (or dedicated single-agent **Security Audit** pass).
+5. **Apply The Bar:** report only 7-Bar items (+ real-instance proof if `bar.real_cases_only = true`); out-of-bar notes go under **`Nits (non-blocking)`**.
 
 ### 3. Independent Triage
 
-After review:
-1. Bind a **distinct** triager to a matched `SKILL.md` loaded on entry & cited (warn if unmatched, pause if `require_specialist_skills = true`), or run a separate single-agent **Triage** pass verifying claims against code, tests, and `docs.intent`.
+1. Bind a **distinct** triager to a matched `SKILL.md` (same load/cite/unmatched rules), or run a separate single-agent **Triage** pass checking claims against code, tests, and `docs.intent`.
 2. Classify: **Keep** (valid in-scope); **Open Follow-Up** (valid out-of-scope — log in `docs.findings` unless `light`; check in above `hygiene.max_followups_before_checkin > 0`); **Drop** (out-of-bar/false positive — keep **`Dropped`** + reason in `docs.findings`, never delete).
-3. Update `docs.findings` (Technical Writer; skip on `light` or `docs.findings = ""`; if dir, write `<docs.findings>/<branch-slug>.md`) once unfrozen.
+3. Once unfrozen, update `docs.findings` (Technical Writer; skip if `light`/`""`; if dir, write `<docs.findings>/<branch-slug>.md`).
 
 ### 4. Fix-by-Class Round
 
 If kept findings exist:
-1. **Fix all kept findings in one round** (never one-by-one); check `docs.findings` for repeats and fix the full class across the diff.
+1. **Fix all kept findings in one round** (never piecemeal); check `docs.findings` for repeats and fix the full class across the diff.
 2. **Coherence check** (`steward-orchestrate`): settle same-spot conflicts upfront; log under **"Same-spot choices"** in `docs.how_it_works`.
 3. **Failing tests first** under `tests.roots` for the class, fix it, update `docs.tests` + run `stewardkit check-tests` if parity enabled.
 4. **Never punt re-review findings** — fix same round; commit (push if `origin` exists) before re-review.
@@ -60,36 +60,27 @@ If kept findings exist:
 ### 6. Delivery & Final Cleanup
 
 Once clean with 0 open owner calls:
-1. **Findings & nits** *(skip findings if `light`/`""`)*: update `docs.findings` (`docs.timezone`/`docs.clock_format`; if dir, write `<docs.findings>/<branch-slug>.md` and delete/archive once merged), log nits in `<nits_dir>/<category>.md`, run `stewardkit nits archive` if resolved nits accumulate (optional `sync-nits.yml` syncs merged PRs), commit (push if `origin` exists).
+1. **Findings & nits** *(skip findings if `light`/`""`)*: update `docs.findings` (`docs.timezone`/`docs.clock_format`; delete/archive `<branch-slug>.md` once merged), log nits in `<nits_dir>/<category>.md`, run `stewardkit nits archive` if resolved nits accumulate (optional `sync-nits.yml`), commit (push if `origin` exists).
 2. **Deliver** (`git.delivery_mode`; git specialist if delegating):
-   - **`pull-request`** (`standard`/`strict` default): verify `git remote` (else ask to add remote or use `direct-merge`), push `<branch>`, open/update PR -> `<default_branch>` via `--body-file <scratchpad>` (no `$(...)`) noting `git.merge_strategy`, delete `wip/<branch>`. **Never merge or bypass before required CI/status checks pass.**
-   - **`direct-merge`** (`light` default or configured):
-     - `git switch <default_branch>` (if `origin` in `git remote`: `git pull --ff-only origin <default_branch>`).
-     - **`no-ff` / `ff-only`:** `git merge --<strategy> <branch> && git branch -d <branch>`
-     - **`squash`:** `git merge --squash <branch> && git commit -m "<msg>" && git branch -D <branch>` (`-d` fails after squash)
-     - **If `origin` exists:** `git push origin <default_branch> && git push origin --delete <branch>`.
-3. **Cleanup:** delete scratchpads, temp DBs, `--basetemp`, `pytest-of-*` (keep shared caches); check free disk >= `hygiene.min_free_disk_gb` (`> 0`).
+   - **`pull-request`** (`standard`/`strict` default): verify `git remote` (else ask to add remote or use `direct-merge`), push `<branch>`, open/update PR -> `<default_branch>` via `--body-file <scratchpad>` (no `$(...)`) noting `git.merge_strategy`, delete `wip/<branch>`. **Never merge/bypass before required CI/status checks pass.**
+   - **`direct-merge`** (`light`/configured): `git switch <default_branch>` (if `origin`: `git pull --ff-only origin <default_branch>`); **`no-ff`/`ff-only`:** `git merge --<strategy> <branch> && git branch -d <branch>`; **`squash`:** `git merge --squash <branch> && git commit -m "<msg>" && git branch -D <branch>`; if `origin`, `git push origin <default_branch> && git push origin --delete <branch>`.
+3. **Cleanup:** delete scratchpads, temp DBs, `--basetemp`, `pytest-of-*` (keep shared caches); verify free disk >= `hygiene.min_free_disk_gb` (`> 0`).
 
-### 7. Baseline Sweep (On-Demand Opt-In)
+### 7. Baseline Sweep & Pre-Release Security Audit Gate
 
-On-demand repo-wide or subsystem audit (runnable anytime — e.g., after onboarding an existing repo, before a release, after major refactors, or periodically) to surface Bar issues untouched by diff-scoped sweeps:
-1. **Separate branch & cost warning:** use a dedicated branch (e.g., `chore/baseline-sweep`, separate from onboarding or feature work); warn it costs much more tokens/time than diff-scoped sweeps.
-2. **Subsystem chunking & handoff:** split medium/large repos by subsystem; pass explicit file lists + greps upfront to read-only matched specialists (never `.git/` or shell).
-3. **Bar triage & fix vs. defer:** apply the 7-item Bar + `docs.intent` + distinct triage; let the owner pick immediate class fixes (failing tests first, focused PRs) vs. `Open Follow-Up` (if `docs.findings` enabled & non-`light`) / GitHub Issues; log nits in `<nits_dir>/<category>.md` (if `docs.nits_dir` enabled & non-`light`).
-4. **Re-review, delivery, & return:** route immediate code/test fixes through Steps 4–6 (fresh diff-scoped re-review until 0 kept findings + guarded delivery per `git.delivery_mode`, never merging PRs before required CI/status checks pass); defer-only 0-code/test runs exit via Step 5's zero-change rule. Resume diff-scoped sweeps on future branches.
+- **Baseline Sweep (opt-in repo/subsystem audit):** Dedicated branch (`chore/baseline-sweep`); warn on higher token/time cost; chunk medium/large repos by subsystem passing file lists + greps upfront to read-only matched specialists (no `.git/`/shell); apply 7-item Bar + `docs.intent` + distinct triage; owner picks immediate class fixes (Steps 4–6, fresh diff-scoped re-review + guarded delivery) vs. `Open Follow-Up`/Issues (defer-only exits via Step 5); nits -> `<nits_dir>/<category>.md` (non-`light`). Resume diff-scoped sweeps afterward.
+- **Pre-Release Security Audit Gate:** Before cutting any release, run a fresh independent security audit across the release diff/surfaces; fix findings and re-audit with a fresh security auditor until clean with **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix.
 
 ## Pitfalls
 
-- **Freeze/handoff/scope violations:** never edit during review; pass `(a)`/`(b)`/`(c)` upfront (never ask shell-less subagents for `.git/` or git/grep); keep normal sweeps diff-scoped.
-- **Skill-less reviewers/triagers, self-triage, piecemeal/punted fixes:** bind to matched installed `SKILL.md` loaded on entry, separate reviewer/triager, fix by class in one round, fix re-review findings immediately.
-- **Exempt-only re-reviews / stale memory:** 0-code/test rounds exit; re-reviews use fresh reviewers + written context.
-- **Early PR merge, `squash`, or unguarded `origin`:** never merge PRs before required CI/status checks pass; `squash` needs `git commit` + `git branch -D`; check `git remote` first.
-- **Wrong delivery mode or skipped cleanup:** never direct-push under `pull-request`, force-push, or stage blocked files; always clean temps.
+- **Freeze/handoff/scope:** never edit during review; pass `(a)`/`(b)`/`(c)` upfront via `stewardkit sweep-prep` or inline (never ask shell-less subagents for `.git/` or git/grep); keep normal sweeps diff-scoped.
+- **Security audits:** never skip security review on security-sensitive diffs or cut a release without a fresh post-fix audit returning all 0s (`0 Critical | 0 High | 0 Medium | 0 Low`).
+- **Binding/triage/fixes:** load & cite matched `SKILL.md`, separate reviewer/triager, fix by class in one round, fix re-review findings immediately; 0-code/test rounds exit; use fresh re-reviewers.
+- **Delivery/hygiene:** never merge PRs before required CI passes; `squash` needs `git commit` + `git branch -D`; check `git remote` first; never direct-push under `pull-request`, force-push, stage blocked files, or skip temp cleanup.
 
 ## Verification
 
-1. Final frozen review (matched `SKILL.md` loaded on entry; `(a)`/`(b)`/`(c)` handed off upfront, zero `.git/` or git/grep asks) reports **0 new kept findings** and 0 open owner calls.
-2. `stewardkit sync --check` (Project Mode), tests under `tests.roots`, and `stewardkit check-tests` (if parity enabled) pass.
-3. `docs.findings` updated/committed (unless `light` or `""`; delete/archive `<branch-slug>.md` once merged); nits in `<nits_dir>/[archive/]<category>.md`.
-4. Delivery matches `git.delivery_mode`/`git.merge_strategy` with `git remote` guards, zero force-pushes, and all required CI/status checks passing before PR merge.
-5. Temps (`--basetemp`, `pytest-of-*`, scratchpad files) deleted; free disk >= `hygiene.min_free_disk_gb` (`> 0`).
+1. Final frozen review (matched `SKILL.md`; `(a)`/`(b)`/`(c)` upfront, zero `.git/`/git/grep asks, plus security audit on security-sensitive diffs) reports **0 new kept findings** and 0 open owner calls.
+2. `stewardkit sweep-prep`, `stewardkit sync --check` (Project Mode), tests (`tests.roots`), and `stewardkit check-tests` (if parity enabled) pass.
+3. Before cutting any release, a fresh independent security audit returns **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix.
+4. `docs.findings` updated (unless `light`/`""`), nits in `<nits_dir>/[archive/]<category>.md`, delivery matches `git.delivery_mode`/`git.merge_strategy` with required CI passing, temps deleted, free disk >= `hygiene.min_free_disk_gb` (`> 0`).

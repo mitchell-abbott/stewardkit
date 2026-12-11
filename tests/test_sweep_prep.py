@@ -1,0 +1,575 @@
+"""Unit tests for `stewardkit sweep-prep`."""
+
+from __future__ import annotations
+
+from collections import namedtuple
+import json
+from pathlib import Path
+import subprocess
+import pytest
+
+from stewardkit.cli import main
+from stewardkit.config import (
+    CONFIG_FILENAME,
+    user_config_path,
+    write_user_config,
+)
+from stewardkit.installer import init_repo
+from stewardkit.sweep_prep import (
+    SweepPrepError,
+    prepare_sweep,
+)
+
+_DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
+_AMPLE_DISK = lambda _p: _DiskUsage(100 * 1024**3, 20 * 1024**3, 80 * 1024**3)
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    return proc.stdout.strip()
+
+
+def _init_git(repo: Path, *, default_branch: str = "main", commit_all: bool = True) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "init", "-b", default_branch, str(repo)],
+        check=True,
+        capture_output=True,
+    )
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "commit.gpgsign", "false")
+    if commit_all:
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", "initial")
+
+
+def _commit_all(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _setup_project_repo(
+    tmp_path: Path,
+    *,
+    default_branch: str = "main",
+    feature_branch: str = "feat/demo",
+    require_tests_doc_parity: bool = True,
+) -> tuple[Path, Path]:
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    repo = tmp_path / "repo"
+    init_repo(
+        repo,
+        default_branch=default_branch,
+        require_tests_doc_parity=require_tests_doc_parity,
+        min_free_disk_gb=0.0,
+    )
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_app.py").write_text(
+        "def test_greet():\n    assert True\n", encoding="utf-8"
+    )
+    (repo / "docs").mkdir()
+    (repo / "docs" / "tests.md").write_text(
+        "# Tests\n\n## Core\n\n### tests/test_app.py\n\n- test_greet: Verifies greet.\n",
+        encoding="utf-8",
+    )
+    (repo / "docs" / "findings.md").write_text("# Findings\n", encoding="utf-8")
+    (repo / "docs" / "nits").mkdir()
+    (repo / "docs" / "nits" / "style.md").write_text("# Style Nits\n", encoding="utf-8")
+
+    _init_git(repo, default_branch=default_branch)
+    if feature_branch != default_branch:
+        _git(repo, "checkout", "-b", feature_branch)
+    return home, repo
+
+
+def test_project_mode_happy_path_filters_exempt_files(tmp_path: Path) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "src" / "app.py").write_text(
+        "def greet() -> str:\n    return 'hello world'\n", encoding="utf-8"
+    )
+    (repo / "docs" / "findings.md").write_text("# Findings\n\n- Item 1\n", encoding="utf-8")
+    (repo / "docs" / "nits" / "style.md").write_text("# Style Nits\n\n- Nit 1\n", encoding="utf-8")
+    (repo / "docs" / "nits" / "note [1].md").write_text("# Bracketed Nit\n", encoding="utf-8")
+    _commit_all(repo, "feature change with exempt edits")
+
+    report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    assert report.ok is True
+    assert report.mode == "project"
+    assert report.branch == "feat/demo"
+    assert report.base_ref == "main"
+    assert report.merge_base == report.base_sha
+    assert report.dirty is False
+    assert report.dirty_files == []
+    assert report.zero_change_exit is False
+
+    by_name = {c.name: c.status for c in report.checks}
+    assert by_name == {
+        "disk_space": "PASS",
+        "repo_sync": "PASS",
+        "tests_parity": "PASS",
+        "git_hygiene": "PASS",
+        "working_tree": "PASS",
+        "branch_target": "PASS",
+    }
+
+    assert [cf.path for cf in report.reviewable_files] == ["src/app.py"]
+    assert all(not cf.exempt for cf in report.reviewable_files)
+    assert sorted(cf.path for cf in report.exempt_files) == [
+        "docs/findings.md",
+        "docs/nits/note [1].md",
+        "docs/nits/style.md",
+    ]
+    assert all(cf.exempt for cf in report.exempt_files)
+
+    assert "src/app.py" in report.diff_stat
+    assert "docs/findings.md" not in report.diff_stat
+    assert "docs/nits/style.md" not in report.diff_stat
+    assert "note [1].md" not in report.diff_stat
+
+    assert "hello world" in report.diff_text
+    assert "docs/findings.md" not in report.diff_text
+    assert "docs/nits/style.md" not in report.diff_text
+    assert "note [1].md" not in report.diff_text
+    assert report.diff_bytes == len(report.diff_text.encode("utf-8"))
+    assert report.diff_bytes > 0
+
+    assert "> Do not attempt to read .git/; the complete frozen diff is provided below." in report.bundle_markdown
+    assert "## Pre-Sweep Verification" in report.bundle_markdown
+    assert "```diff\n" in report.bundle_markdown
+    assert "hello world" in report.bundle_markdown
+    assert report.bundle_path is None
+
+
+def test_exempt_only_changes_trigger_zero_change_exit(tmp_path: Path) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "docs" / "findings.md").write_text("# Findings\n\nLogged.\n", encoding="utf-8")
+    (repo / "docs" / "nits" / "style.md").write_text("# Style Nits\n\nMinor.\n", encoding="utf-8")
+    _commit_all(repo, "exempt only edits")
+
+    report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    assert report.ok is True
+    assert report.zero_change_exit is True
+    assert report.reviewable_files == []
+    assert sorted(cf.path for cf in report.exempt_files) == [
+        "docs/findings.md",
+        "docs/nits/style.md",
+    ]
+    assert report.diff_stat == ""
+    assert report.diff_text == ""
+    assert report.diff_bytes == 0
+    assert "_No non-exempt changes (zero-change exit)._" in report.bundle_markdown
+
+
+def test_rename_between_exempt_and_reviewable_paths(tmp_path: Path) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    content = "\n".join(f"line {i} unique payload for rename detection" for i in range(20)) + "\n"
+    exempt_src = repo / "docs" / "nits" / "old.md"
+    exempt_a = repo / "docs" / "nits" / "a.md"
+    reviewable_src = repo / "src" / "moving.py"
+    exempt_src.write_text(content, encoding="utf-8")
+    exempt_a.write_text("exempt content a\n" * 15, encoding="utf-8")
+    reviewable_src.write_text("code content\n" * 15, encoding="utf-8")
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--ff-only", "feat/demo")
+    # Put all three files onto base branch main
+    _commit_all(repo, "seed files on main")
+    _git(repo, "branch", "-f", "feat/demo", "main")
+    _git(repo, "checkout", "feat/demo")
+
+    # 1. Exempt -> reviewable rename (MUST be reviewable!)
+    _git(repo, "mv", "docs/nits/old.md", "src/moved.py")
+    # 2. Exempt -> exempt rename (MUST be exempt!)
+    _git(repo, "mv", "docs/nits/a.md", "docs/nits/b.md")
+    # 3. Reviewable -> exempt rename (MUST be reviewable!)
+    _git(repo, "mv", "src/moving.py", "docs/nits/archived_code.md")
+    _commit_all(repo, "renames across exempt boundary")
+
+    report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    assert report.ok is True
+    assert report.zero_change_exit is False
+
+    reviewable_pairs = {(cf.old_path, cf.path) for cf in report.reviewable_files}
+    exempt_pairs = {(cf.old_path, cf.path) for cf in report.exempt_files}
+
+    assert ("docs/nits/old.md", "src/moved.py") in reviewable_pairs
+    assert ("src/moving.py", "docs/nits/archived_code.md") in reviewable_pairs
+    assert ("docs/nits/a.md", "docs/nits/b.md") in exempt_pairs
+
+    assert "src/moved.py" in report.diff_text
+    assert "docs/nits/archived_code.md" in report.diff_text
+    assert "docs/nits/b.md" not in report.diff_text
+    assert "docs/nits/a.md" not in report.diff_text
+
+
+def test_custom_base_override_and_invalid_base_rejected(tmp_path: Path) -> None:
+    home, repo = _setup_project_repo(tmp_path, feature_branch="release/next")
+    (repo / "src" / "release_only.py").write_text("X = 1\n", encoding="utf-8")
+    _commit_all(repo, "commit on release/next")
+
+    _git(repo, "checkout", "-b", "feat/on-release")
+    (repo / "src" / "feature_only.py").write_text("Y = 2\n", encoding="utf-8")
+    _commit_all(repo, "commit on feat/on-release")
+
+    report = prepare_sweep(repo, base_ref="release/next", home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert report.ok is True
+    assert report.base_ref == "release/next"
+    assert [cf.path for cf in report.reviewable_files] == ["src/feature_only.py"]
+    assert "release_only.py" not in report.diff_text
+
+    # Unknown base ref
+    with pytest.raises(SweepPrepError, match="could not be resolved"):
+        prepare_sweep(repo, base_ref="refs/heads/does-not-exist", home_dir=home)
+
+    # Leading-dash flag injection and invalid whitespace/control chars
+    for bad_ref in ("--output=evil", "-n", "", "main HEAD", "main\nHEAD", "main\x00HEAD"):
+        with pytest.raises(SweepPrepError):
+            prepare_sweep(repo, base_ref=bad_ref, home_dir=home)
+
+
+def test_global_mode_infers_branch_and_stays_zero_footprint(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    repo = tmp_path / "global_repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("VAL = 1\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_app.py").write_text(
+        "def test_val():\n    assert 1 == 1\n", encoding="utf-8"
+    )
+    _init_git(repo, default_branch="master")
+    _git(repo, "checkout", "-b", "feat/global")
+    (repo / "app.py").write_text("VAL = 2\n", encoding="utf-8")
+    _commit_all(repo, "update val")
+
+    before_entries = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*") if ".git" not in p.parts)
+    report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    after_entries = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*") if ".git" not in p.parts)
+
+    assert before_entries == after_entries
+    assert not (repo / CONFIG_FILENAME).exists()
+    assert report.ok is True
+    assert report.mode == "global"
+    assert report.base_ref == "master"
+    assert report.branch == "feat/global"
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["repo_sync"].status == "PASS"
+    assert "global mode" in by_name["repo_sync"].detail
+    assert by_name["tests_parity"].status == "PASS"
+    assert "0 doc-reader violations" in by_name["tests_parity"].detail
+    assert [cf.path for cf in report.reviewable_files] == ["app.py"]
+
+
+def test_excluded_mode_non_git_and_unborn_head_raise(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    excluded_dir = tmp_path / "excluded_repo"
+    excluded_dir.mkdir()
+    (excluded_dir / "a.txt").write_text("hi\n", encoding="utf-8")
+    _init_git(excluded_dir)
+
+    uc_path = user_config_path(home=home)
+    write_user_config(uc_path, exclude_paths=[str(excluded_dir)], min_free_disk_gb=0.0)
+
+    with pytest.raises(SweepPrepError, match="excluded"):
+        prepare_sweep(excluded_dir, home_dir=home)
+    assert main(["sweep-prep", str(excluded_dir), "--home", str(home)]) == 1
+
+    # Non-git directory
+    non_git = tmp_path / "plain_dir"
+    non_git.mkdir()
+    with pytest.raises(SweepPrepError, match="not a git repository"):
+        prepare_sweep(non_git, home_dir=home)
+    assert main(["sweep-prep", str(non_git), "--home", str(home)]) == 1
+
+    # Non-existent path
+    with pytest.raises(SweepPrepError, match="does not exist"):
+        prepare_sweep(tmp_path / "missing_dir", home_dir=home)
+
+    # Unborn HEAD (git init with zero commits)
+    unborn = tmp_path / "unborn_repo"
+    _init_git(unborn, commit_all=False)
+    with pytest.raises(SweepPrepError, match="no commits yet"):
+        prepare_sweep(unborn, home_dir=home)
+
+
+def test_failing_checks_and_skip_checks_behavior(tmp_path: Path) -> None:
+    # 1. Project Mode: drifted managed file causes repo_sync FAIL
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "AGENTS.md").write_text("# Tampered unmanaged content\n", encoding="utf-8")
+    _commit_all(repo, "drift managed file")
+
+    report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert report.ok is False
+    by_name = {c.name: c.status for c in report.checks}
+    assert by_name["repo_sync"] == "FAIL"
+    assert main(["sweep-prep", str(repo), "--home", str(home)]) == 1
+
+    # --skip-checks bypasses checks and succeeds
+    skipped = prepare_sweep(repo, home_dir=home, skip_checks=True)
+    assert skipped.ok is True
+    assert skipped.checks == []
+    assert "_Checks skipped via `--skip-checks`._" in skipped.bundle_markdown
+    assert main(["sweep-prep", str(repo), "--home", str(home), "--skip-checks"]) == 0
+
+    # 2. Global Mode: doc-reading test causes tests_parity FAIL
+    g_repo = tmp_path / "global_doc_reader"
+    g_repo.mkdir()
+    (g_repo / "tests").mkdir()
+    (g_repo / "tests" / "test_bad.py").write_text(
+        'from pathlib import Path\n\n'
+        'def test_reads_doc():\n'
+        '    text = Path("README.md").read_text(encoding="utf-8")\n'
+        '    assert text\n',
+        encoding="utf-8",
+    )
+    _init_git(g_repo)
+    _git(g_repo, "checkout", "-b", "feat/doc-reader")
+    (g_repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+    _commit_all(g_repo, "add app")
+
+    g_report = prepare_sweep(g_repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert g_report.ok is False
+    g_by_name = {c.name: c for c in g_report.checks}
+    assert g_by_name["tests_parity"].status == "FAIL"
+    assert "doc_readers=1" in g_by_name["tests_parity"].detail
+
+    # 3. Blocked staged file causes git_hygiene FAIL
+    home2, repo2 = _setup_project_repo(tmp_path / "hygiene_case")
+    (repo2 / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    _git(repo2, "add", ".env")
+    hyg_report = prepare_sweep(repo2, home_dir=home2, disk_usage_fn=_AMPLE_DISK)
+    assert hyg_report.ok is False
+    hyg_by_name = {c.name: c.status for c in hyg_report.checks}
+    assert hyg_by_name["git_hygiene"] == "FAIL"
+
+
+def test_dirty_tree_default_branch_warns_and_detached_head(tmp_path: Path) -> None:
+    home, repo = _setup_project_repo(tmp_path, feature_branch="main")
+    (repo / "src" / "app.py").write_text("def greet() -> str:\n    return 'dirty'\n", encoding="utf-8")
+    (repo / "untracked.txt").write_text("temp\n", encoding="utf-8")
+
+    report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    assert report.ok is True
+    assert report.dirty is True
+    assert sorted(report.dirty_files) == ["src/app.py", "untracked.txt"]
+    by_name = {c.name: c.status for c in report.checks}
+    assert by_name["working_tree"] == "WARN"
+    assert by_name["branch_target"] == "WARN"
+    assert "dirty (2 paths)" in report.bundle_markdown
+
+    # Staged rename in porcelain -z is parsed without leaking the extra NUL source path
+    _git(repo, "mv", "docs/nits/style.md", "docs/nits/renamed_style.md")
+    ren_report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert "docs/nits/renamed_style.md" in ren_report.dirty_files
+    assert "docs/nits/style.md" not in ren_report.dirty_files
+    _git(repo, "mv", "docs/nits/renamed_style.md", "docs/nits/style.md")
+
+    # Detached HEAD passes branch_target check
+    (repo / "untracked.txt").unlink()
+    _commit_all(repo, "commit dirty")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "--detach", head_sha)
+
+    det_report = prepare_sweep(repo, base_ref="HEAD~1", home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert det_report.ok is True
+    assert det_report.branch == "HEAD"
+    det_by_name = {c.name: c for c in det_report.checks}
+    assert det_by_name["branch_target"].status == "PASS"
+    assert "detached HEAD" in det_by_name["branch_target"].detail
+
+
+def test_out_writing_and_symlink_safety(tmp_path: Path) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "src" / "app.py").write_text("def greet() -> str:\n    return 'out'\n", encoding="utf-8")
+    _commit_all(repo, "change for out test")
+
+    # 1. External scratch path (creates missing parent dirs)
+    ext_out = tmp_path / "scratch" / "nested" / "handoff.md"
+    rep_ext = prepare_sweep(repo, out_path=ext_out, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert rep_ext.bundle_path == ext_out.resolve()
+    assert ext_out.is_file()
+    assert ext_out.read_text(encoding="utf-8") == rep_ext.bundle_markdown
+
+    # 1b. External scratch path under a symlinked parent dir (e.g., macOS /tmp -> /private/tmp)
+    real_ext_parent = tmp_path / "real_scratch"
+    real_ext_parent.mkdir()
+    symlink_ext_parent = tmp_path / "tmp_alias"
+    symlink_ext_parent.symlink_to(real_ext_parent)
+    aliased_out = symlink_ext_parent / "bundle_via_alias.md"
+    rep_alias = prepare_sweep(repo, out_path=aliased_out, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert rep_alias.bundle_path == (real_ext_parent / "bundle_via_alias.md").resolve()
+    assert (real_ext_parent / "bundle_via_alias.md").is_file()
+
+    # 2. Repo-contained path (creates missing parent dirs inside repo)
+    in_repo_out = repo / "artifacts" / "bundle.md"
+    rep_in = prepare_sweep(repo, out_path=in_repo_out, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert rep_in.bundle_path == in_repo_out.resolve()
+    assert in_repo_out.is_file()
+    assert in_repo_out.read_text(encoding="utf-8") == rep_in.bundle_markdown
+
+    # 3. Refuse existing directory target
+    existing_dir = tmp_path / "some_dir"
+    existing_dir.mkdir()
+    with pytest.raises(SweepPrepError, match="not a directory"):
+        prepare_sweep(repo, out_path=existing_dir, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    # 4. Refuse symlinked --out outside repo (both live and dangling)
+    real_target = tmp_path / "real_file.txt"
+    real_target.write_text("original", encoding="utf-8")
+    ext_symlink = tmp_path / "ext_link.md"
+    ext_symlink.symlink_to(real_target)
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(repo, out_path=ext_symlink, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert real_target.read_text(encoding="utf-8") == "original"
+
+    dangling_link = tmp_path / "dangling_link.md"
+    dangling_link.symlink_to(tmp_path / "never_existed.md")
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(repo, out_path=dangling_link, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    # 5. Refuse symlinked --out leaf inside repo
+    in_repo_link = repo / "leaf_link.md"
+    in_repo_link.symlink_to(real_target)
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(repo, out_path=in_repo_link, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    # 6. Refuse symlinked parent directory inside repo pointing outside
+    outside_dir = tmp_path / "outside_target_dir"
+    outside_dir.mkdir()
+    symlink_parent = repo / "escape_dir"
+    symlink_parent.symlink_to(outside_dir)
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(
+            repo,
+            out_path=symlink_parent / "bundle.md",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert not (outside_dir / "bundle.md").exists()
+
+
+def test_dynamic_backtick_fence_escaping(tmp_path: Path) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "src" / "snippet.py").write_text(
+        'DOC = """\n'
+        '```python\n'
+        'print("triple")\n'
+        '```\n'
+        '````text\n'
+        'quad\n'
+        '````\n'
+        '"""\n',
+        encoding="utf-8",
+    )
+    _commit_all(repo, "add fenced code snippet")
+
+    report = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    assert report.ok is True
+    # Longest backtick run in diff is 4 -> opening and closing fences must use 5 backticks
+    assert "`````diff\n" in report.bundle_markdown
+    assert "\n`````\n" in report.bundle_markdown
+
+
+def test_cli_table_json_and_monorepo_subdir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "src" / "app.py").write_text("def greet() -> str:\n    return 'cli'\n", encoding="utf-8")
+    (repo / "docs" / "findings.md").write_text("# Findings\n\n- note\n", encoding="utf-8")
+    _commit_all(repo, "cli test commit")
+
+    bundle_file = tmp_path / "out" / "bundle.md"
+
+    # Human table mode without --out
+    rc_table = main(["sweep-prep", str(repo), "--home", str(home)])
+    assert rc_table == 0
+    out_table = capsys.readouterr().out
+    assert "PASS" in out_table
+    assert "disk_space" in out_table
+    assert "1 reviewable, 1 exempt" in out_table
+    assert "pass --out <file>" in out_table
+
+    # JSON mode with --out
+    rc_json = main(
+        [
+            "sweep-prep",
+            str(repo),
+            "--home",
+            str(home),
+            "--out",
+            str(bundle_file),
+            "--json",
+        ]
+    )
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["mode"] == "project"
+    assert payload["branch"] == "feat/demo"
+    assert payload["base_ref"] == "main"
+    assert len(payload["base_sha"]) == 40
+    assert len(payload["head_sha"]) == 40
+    assert payload["merge_base"] == payload["base_sha"]
+    assert payload["dirty"] is False
+    assert payload["dirty_files"] == []
+    assert [f["path"] for f in payload["reviewable_files"]] == ["src/app.py"]
+    assert [f["path"] for f in payload["exempt_files"]] == ["docs/findings.md"]
+    assert payload["diff_bytes"] > 0
+    assert payload["zero_change_exit"] is False
+    assert payload["bundle_path"] == str(bundle_file.resolve())
+    assert "diff_text" not in payload
+    assert "bundle_markdown" not in payload
+    assert bundle_file.is_file()
+
+    # Monorepo subdirectory support (package with its own .stewardkit.toml)
+    mono = tmp_path / "mono"
+    pkg_a = mono / "packages" / "pkg_a"
+    pkg_b = mono / "packages" / "pkg_b"
+    init_repo(pkg_a, require_tests_doc_parity=False, min_free_disk_gb=0.0)
+    (pkg_a / "mod.py").write_text("A = 1\n", encoding="utf-8")
+    (pkg_a / "docs").mkdir()
+    (pkg_a / "docs" / "findings.md").write_text("# A Findings\n", encoding="utf-8")
+    pkg_b.mkdir(parents=True)
+    (pkg_b / "other.py").write_text("B = 1\n", encoding="utf-8")
+    _init_git(mono)
+    _git(mono, "checkout", "-b", "feat/mono")
+    (pkg_a / "mod.py").write_text("A = 2\n", encoding="utf-8")
+    (pkg_a / "docs" / "findings.md").write_text("# A Findings\n\n- exempt\n", encoding="utf-8")
+    (pkg_b / "other.py").write_text("B = 2\n", encoding="utf-8")
+    _commit_all(mono, "modify both packages")
+
+    rc_mono = main(["sweep-prep", str(pkg_a), "--home", str(home), "--json"])
+    assert rc_mono == 0
+    mono_payload = json.loads(capsys.readouterr().out)
+    assert mono_payload["ok"] is True
+    assert mono_payload["repo"] == str(pkg_a.resolve())
+    assert mono_payload["git_toplevel"] == str(mono.resolve())
+    assert [f["path"] for f in mono_payload["reviewable_files"]] == ["mod.py"]
+    assert [f["path"] for f in mono_payload["exempt_files"]] == ["docs/findings.md"]
+    assert "other.py" not in mono_payload["diff_stat"]
+    assert "findings.md" not in mono_payload["diff_stat"]
+
+    # Zero-change exit human table output
+    home_z, repo_z = _setup_project_repo(tmp_path / "zero_cli")
+    (repo_z / "docs" / "findings.md").write_text("# Findings\n\n- only exempt\n", encoding="utf-8")
+    _commit_all(repo_z, "exempt only")
+    rc_zero = main(["sweep-prep", str(repo_z), "--home", str(home_z)])
+    assert rc_zero == 0
+    out_zero = capsys.readouterr().out
+    assert "(zero-change exit)" in out_zero
