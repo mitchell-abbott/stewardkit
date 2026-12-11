@@ -684,7 +684,7 @@ def install_global(
     """Install (or cleanly uninstall) stewardkit globally across selected harnesses.
 
     When neither `harnesses` nor `install_all=True` is passed:
-    - On install: auto-detects installed harnesses whose root config directory exists on disk,
+    - On install: auto-detects installed harnesses whose on-disk installation markers exist,
       without creating any dot-directories if none are detected.
     - On uninstall: checks all supported harnesses for any existing stewardkit plugin,
       managed skill, or global rules file and removes only what is present.
@@ -817,7 +817,9 @@ def install_global(
     return actions
 
 
-def _plan_harnesses_backfill(root: Path) -> tuple[str, str, Path, bytes | None]:
+def _plan_harnesses_backfill(
+    root: Path,
+) -> tuple[str, str, Path, bytes | None, WorkflowConfig]:
     """Plan legacy `harnesses` backfill to `"all"` without writing to disk."""
     cfg_path = assert_contained_path(root / CONFIG_FILENAME, root, allow_symlinks=False)
     if not cfg_path.exists():
@@ -826,7 +828,7 @@ def _plan_harnesses_backfill(root: Path) -> tuple[str, str, Path, bytes | None]:
         raise ConfigError(f"config path is not a regular file: {cfg_path}")
 
     # Validate existing shared config before inspecting or rewriting raw TOML.
-    load_config(root, include_local=False, include_user=False)
+    loaded_cfg = load_config(root, include_local=False, include_user=False)
 
     raw_text = _read_utf8_file(cfg_path)
     data = tomllib.loads(raw_text)
@@ -834,23 +836,24 @@ def _plan_harnesses_backfill(root: Path) -> tuple[str, str, Path, bytes | None]:
     raw_harnesses = wk.get("harnesses") if isinstance(wk, dict) else None
 
     if raw_harnesses is None:
-        return "unchanged", 'harnesses already set to "all"', cfg_path, None
+        return "unchanged", 'harnesses omitted (defaults to "all")', cfg_path, None, loaded_cfg
     if isinstance(raw_harnesses, str) and raw_harnesses.strip().lower() == HARNESSES_ALL:
-        return "unchanged", 'harnesses already set to "all"', cfg_path, None
+        return "unchanged", 'harnesses already set to "all"', cfg_path, None, loaded_cfg
     if (
         isinstance(raw_harnesses, list)
         and raw_harnesses
         and all(isinstance(h, str) and h.strip().lower() == HARNESSES_ALL for h in raw_harnesses)
     ):
-        return "unchanged", 'harnesses already set to "all"', cfg_path, None
+        return "unchanged", 'harnesses already set to "all"', cfg_path, None, loaded_cfg
 
     if is_legacy_default_harnesses(raw_harnesses):
         updated = replace_toml_harnesses_with_all(raw_text)
         return (
             "updated",
-            'migrated legacy default harnesses list to "all"',
+            'migrated explicit default harnesses list to "all"',
             cfg_path,
             updated.encode("utf-8"),
+            loaded_cfg,
         )
 
     return (
@@ -858,6 +861,7 @@ def _plan_harnesses_backfill(root: Path) -> tuple[str, str, Path, bytes | None]:
         'custom harnesses subset preserved; set harnesses = "all" in .stewardkit.toml to opt in',
         cfg_path,
         None,
+        loaded_cfg,
     )
 
 
@@ -872,7 +876,7 @@ def backfill_harnesses_config(
     Preserves custom harness subsets without modifying `.stewardkit.toml` and refuses symlinks.
     """
     root = resolve_path_strict_cycles(Path(repo_root).expanduser())
-    status, detail, cfg_path, updated_bytes = _plan_harnesses_backfill(root)
+    status, detail, cfg_path, updated_bytes, _loaded_cfg = _plan_harnesses_backfill(root)
     if not dry_run and updated_bytes is not None:
         _atomic_write_bytes(cfg_path, updated_bytes)
     return status, detail
@@ -896,16 +900,16 @@ def sync_repo(
     bf_cfg_path: Path | None = None
     bf_bytes: bytes | None = None
     if backfill_harnesses:
-        bf_status, bf_detail, bf_cfg_path, bf_bytes = _plan_harnesses_backfill(root)
-    if cfg is not None:
+        bf_status, bf_detail, bf_cfg_path, bf_bytes, config = _plan_harnesses_backfill(root)
+        if bf_status == "updated":
+            config.harnesses = list(VALID_HARNESSES)
+    elif cfg is not None:
         config = cfg
     else:
         cfg_candidate = root / CONFIG_FILENAME
         if not (cfg_candidate.is_symlink() or cfg_candidate.exists()):
             raise ConfigError(f"config file not found: {cfg_candidate}")
         config = load_config(root, include_local=False, include_user=False)
-        if bf_status == "updated":
-            config.harnesses = list(VALID_HARNESSES)
     report = SyncReport(
         repo_root=root,
         harnesses_backfill=bf_status,
@@ -913,7 +917,9 @@ def sync_repo(
     )
     targets = repo_targets(config)
 
-    # Pre-validate containment, reject symlinks, and reject non-file targets before any read or write.
+    # Pre-validate containment, reject symlinks/non-files, and pre-read existing UTF-8 targets
+    # before mutating `.stewardkit.toml` or any managed file.
+    pre_existing: dict[str, tuple[bool, str | None]] = {}
     if root.exists():
         for target in targets:
             abs_check = assert_contained_path(root / target.rel_path, root, allow_symlinks=False)
@@ -921,6 +927,9 @@ def sync_repo(
                 raise ConfigError(
                     f"managed target path is not a regular file: {target.rel_path}"
                 )
+            existed_check = abs_check.is_file()
+            existing_text = _read_utf8_file(abs_check) if existed_check else None
+            pre_existing[target.rel_path] = (existed_check, existing_text)
 
     if not dry_run and bf_bytes is not None and bf_cfg_path is not None:
         _atomic_write_bytes(bf_cfg_path, bf_bytes)
@@ -933,8 +942,11 @@ def sync_repo(
         )
         if abs_path.exists() and not abs_path.is_file():
             raise ConfigError(f"managed target path is not a regular file: {target.rel_path}")
-        existed = abs_path.is_file()
-        existing = _read_utf8_file(abs_path) if existed else None
+        if target.rel_path in pre_existing:
+            existed, existing = pre_existing[target.rel_path]
+        else:
+            existed = abs_path.is_file()
+            existing = _read_utf8_file(abs_path) if existed else None
 
         try:
             desired = render_target_content(target, existing, config)
@@ -1139,11 +1151,17 @@ def _update_gitignore_file(root: Path, *, dry_run: bool) -> str:
     return "created"
 
 
+_GITATTRIBUTES_FORBIDDEN_CHARS: frozenset[str] = frozenset(
+    ("\r", "\n", "\x00", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+)
+_ASCII_HSPACE_SPLIT_RE = re.compile(r"[ \t]+")
+
+
 def _format_gitattributes_pattern(pattern: str) -> str:
     """Format a `.gitattributes` path pattern per `gitattributes(5)` rules."""
-    if any(ch in pattern for ch in ("\r", "\n", "\x00")):
+    if any(ch in _GITATTRIBUTES_FORBIDDEN_CHARS for ch in pattern):
         raise ConfigError(
-            f".gitattributes pattern must not contain newline or NUL characters (got {pattern!r})"
+            f".gitattributes pattern must not contain newline, line-separator, or NUL characters (got {pattern!r})"
         )
     if pattern.startswith("!"):
         # gitattributes(5) forbids unanchored leading `!` even inside double quotes.
@@ -1170,7 +1188,7 @@ def _normalize_gitattributes_pattern(pattern: str) -> str:
 
 def _parse_gitattributes_line(raw_line: str) -> tuple[str, list[str]] | None:
     """Parse one non-comment `.gitattributes` line into `(pattern, attributes)`."""
-    stripped = raw_line.strip()
+    stripped = raw_line.strip(" \t\r")
     if not stripped or stripped.startswith("#"):
         return None
     if stripped.startswith('"'):
@@ -1211,18 +1229,19 @@ def _parse_gitattributes_line(raw_line: str) -> tuple[str, list[str]] | None:
                 continue
             buf.extend(ch.encode("utf-8"))
             i += 1
-        if not closed or i >= n or not stripped[i].isspace():
+        if not closed or i >= n or stripped[i] not in {" ", "\t"}:
             return None
         try:
             decoded = buf.decode("utf-8")
         except UnicodeDecodeError:
             return None
-        attrs = stripped[i:].split()
-        if not attrs:
+        attrs_part = stripped[i:].strip(" \t")
+        if not attrs_part:
             return None
+        attrs = _ASCII_HSPACE_SPLIT_RE.split(attrs_part)
         return decoded, attrs
 
-    tokens = stripped.split()
+    tokens = _ASCII_HSPACE_SPLIT_RE.split(stripped)
     if len(tokens) < 2:
         return None
     return tokens[0], tokens[1:]
@@ -1230,8 +1249,8 @@ def _parse_gitattributes_line(raw_line: str) -> tuple[str, list[str]] | None:
 
 def _gitattributes_has_entry(text: str, pattern: str) -> bool:
     target = _normalize_gitattributes_pattern(pattern)
-    for raw_line in text.splitlines():
-        parsed = _parse_gitattributes_line(raw_line)
+    for raw_line in text.split("\n"):
+        parsed = _parse_gitattributes_line(raw_line.rstrip("\r"))
         if parsed is None:
             continue
         line_pattern, attrs = parsed
@@ -1518,6 +1537,7 @@ __all__ = [
     "MANAGED_SKILL_NAMES",
     "SyncAction",
     "SyncReport",
+    "backfill_harnesses_config",
     "find_kit_root",
     "init_repo",
     "install_global",

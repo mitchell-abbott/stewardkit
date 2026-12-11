@@ -67,7 +67,17 @@ def discover_go_tests(path: Path) -> DiscoveredFileTests:
         ):
             name = tokens[i + 1].value
             if _is_go_test_func_name(name):
-                found.append(name)
+                is_valid = True
+                if name.startswith("Example"):
+                    is_valid = (
+                        i + 4 < total
+                        and tokens[i + 3].kind == "PUNCT"
+                        and tokens[i + 3].value == ")"
+                        and tokens[i + 4].kind == "PUNCT"
+                        and tokens[i + 4].value == "{"
+                    )
+                if is_valid:
+                    found.append(name)
             i += 2
             continue
 

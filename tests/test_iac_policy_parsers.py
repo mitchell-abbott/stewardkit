@@ -127,6 +127,15 @@ run "handles \\"quoted\\" \\u0041 label" {} run "inline_second" {}
     assert bad_res.parse_error is not None
     assert "invalid JSON" in bad_res.parse_error
 
+    # Top-level non-object JSON returns empty test list cleanly without crashing
+    for idx_case, payload in enumerate(("[1, 2]", '"hello"', "null")):
+        non_obj = tmp_path / f"non_obj_{idx_case}.tftest.json"
+        non_obj.write_text(payload, encoding="utf-8")
+        non_obj_res = discover_terraform_tests(non_obj)
+        assert non_obj_res.parse_error is None
+        assert non_obj_res.dynamic_count == 0
+        assert non_obj_res.literal_tests == []
+
     # EOF termination safety on unclosed heredoc, string interpolation, and block comment
     unclosed_hcl = tmp_path / "unclosed.tofutest.hcl"
     unclosed_hcl.write_text(
@@ -377,6 +386,20 @@ tests:
   it: shared duplicate title
 suite: Service Suite
 ---
+suite: Flow Suite
+tests: [
+  {it: "renders flow double"},
+  {set: {it: "nested flow ignored", replicas: 2}, 'it': 'renders ''single'' flow'},
+  {"it":"json style flow"},
+  {it: shared duplicate title}
+]
+---
+tests:
+  - {it: "block seq flow item", asserts: [{equal: {it: "nested ignored"}}]}
+---
+tests:
+  [{it: next line flow item}]
+---
 suite: Empty Suite
 tests: []
 ...
@@ -396,6 +419,12 @@ tests: []
         "Deployment Suite > shared duplicate title",
         "zero-indented first test",
         "Service Suite > shared duplicate title",
+        "renders flow double",
+        "renders 'single' flow",
+        "json style flow",
+        "Flow Suite > shared duplicate title",
+        "block seq flow item",
+        "next line flow item",
     ]
 
     # EOF termination safety on unclosed quote, escaped-newline before doc marker, and block scalar
@@ -416,6 +445,21 @@ tests: []
     assert discover_helm_tests(unclosed).literal_tests == [
         "valid before eof",
         "recovered after marker",
+    ]
+
+    # CR-2: Compact flow mappings without space after `:` before `{` or `[`
+    compact_flow = tmp_path / "compact_flow_test.yaml"
+    compact_flow.write_text(
+        "tests:\n"
+        '  - {set:{replicas: 2}, it: "renders compact flow"}\n'
+        "---\n"
+        'tests: [{asserts:[{equal: {path: spec.replicas, value: 2}}], it: "first"}, {it: "second"}]\n',
+        encoding="utf-8",
+    )
+    assert discover_helm_tests(compact_flow).literal_tests == [
+        "renders compact flow",
+        "first",
+        "second",
     ]
 
 

@@ -755,8 +755,16 @@ def test_install_global_refuses_symlinked_global_rules_on_upsert_and_skips_on_un
     junie_rules.symlink_to(junie_other)
     junie_other.symlink_to(junie_rules)
 
-    # 1. --with-global-rules (real and dry-run) refuses live, dangling, and cyclic symlinks
-    for harness in ("claude", "codex", "junie"):
+    # Explicit Hermes SOUL.md symlink pointing to an external dotfile
+    soul_target = dotfiles / "SOUL.md"
+    soul_original = f"# External Persona\n\n{START_MARKER}\nold\n<!-- stewardkit:end -->\n"
+    soul_target.write_text(soul_original, encoding="utf-8")
+    hermes_rules = home / ".hermes" / "SOUL.md"
+    hermes_rules.parent.mkdir(parents=True)
+    hermes_rules.symlink_to(soul_target)
+
+    # 1. --with-global-rules (real and dry-run) refuses live, dangling, cyclic, and Hermes SOUL.md symlinks
+    for harness in ("claude", "codex", "junie", "hermes"):
         for dry_run in (True, False):
             with pytest.raises(ConfigError, match="refusing to modify symlinked global rules file"):
                 install_global(
@@ -773,6 +781,10 @@ def test_install_global_refuses_symlinked_global_rules_on_upsert_and_skips_on_un
     assert live_target.read_text(encoding="utf-8") == live_original
     assert codex_rules.is_symlink() and not dangling_target.exists()
     assert junie_rules.is_symlink() and _norm_readlink(os.readlink(junie_rules)) == str(junie_other)
+    assert hermes_rules.is_symlink() and _norm_readlink(os.readlink(hermes_rules)) == str(
+        soul_target
+    )
+    assert soul_target.read_text(encoding="utf-8") == soul_original
 
     # CLI --with-global-rules fails cleanly with exit code 1 on symlinked global rules
     assert (
@@ -793,11 +805,17 @@ def test_install_global_refuses_symlinked_global_rules_on_upsert_and_skips_on_un
 
     # 2. Install skills normally (without global rules), then --uninstall removes skills
     #    while cleanly skipping live, dangling, and cyclic symlinked global rules files
-    install_global(kit_root=kit, home_dir=home, harnesses=["claude", "codex", "junie"], mode="copy")
+    install_global(
+        kit_root=kit,
+        home_dir=home,
+        harnesses=["claude", "codex", "junie", "hermes"],
+        mode="copy",
+    )
     for harness, sdir in (
         ("claude", ".claude/skills"),
         ("codex", ".agents/skills"),
         ("junie", ".junie/skills"),
+        ("hermes", ".hermes/skills"),
     ):
         assert (home / sdir / MANAGED_SKILL_NAMES[0] / "SKILL.md").is_file()
 
@@ -805,12 +823,12 @@ def test_install_global_refuses_symlinked_global_rules_on_upsert_and_skips_on_un
         actions = install_global(
             kit_root=kit,
             home_dir=home,
-            harnesses=["claude", "codex", "junie"],
+            harnesses=["claude", "codex", "junie", "hermes"],
             uninstall=True,
             dry_run=dry_run,
         )
         by_target = {a.target: a for a in actions}
-        for sym_rules in (claude_rules, codex_rules, junie_rules):
+        for sym_rules in (claude_rules, codex_rules, junie_rules, hermes_rules):
             assert sym_rules in by_target
             assert by_target[sym_rules].action == "skip"
             assert by_target[sym_rules].detail == "refusing to modify symlinked global rules file"
@@ -822,7 +840,11 @@ def test_install_global_refuses_symlinked_global_rules_on_upsert_and_skips_on_un
     assert live_target.read_text(encoding="utf-8") == live_original
     assert codex_rules.is_symlink() and not dangling_target.exists()
     assert junie_rules.is_symlink() and _norm_readlink(os.readlink(junie_rules)) == str(junie_other)
-    for sdir in (".claude/skills", ".agents/skills", ".codex/skills", ".junie/skills"):
+    assert hermes_rules.is_symlink() and _norm_readlink(os.readlink(hermes_rules)) == str(
+        soul_target
+    )
+    assert soul_target.read_text(encoding="utf-8") == soul_original
+    for sdir in (".claude/skills", ".agents/skills", ".codex/skills", ".junie/skills", ".hermes/skills"):
         for skill in MANAGED_SKILL_NAMES:
             assert not (home / sdir / skill).exists()
 
