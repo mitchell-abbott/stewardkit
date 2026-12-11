@@ -118,7 +118,7 @@ def _emit_error(command: str, exc: Exception, *, as_json: bool) -> int:
     if as_json:
         _emit_json({"ok": False, "error": str(exc)})
     else:
-        print(f"FAIL  {command}  {_sanitize_surrogates(str(exc))}", file=sys.stderr)
+        print(f"FAIL  {command}  {_sanitize_terminal_text(str(exc))}", file=sys.stderr)
     return 1
 
 
@@ -443,13 +443,15 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
                 ("PASS" if ok else "FAIL", "doc_readers", summary)
             ]
             for err in parse_errors:
-                rows.append(("FAIL", "parse_error", err))
+                rows.append(("FAIL", "parse_error", _sanitize_terminal_text(err)))
             for dr in doc_readers:
                 rows.append(
                     (
                         "FAIL",
                         "doc_reader",
-                        f"{dr.file}::{dr.test_name} (line {dr.line}) reads {dr.doc_ref}",
+                        _sanitize_terminal_text(
+                            f"{dr.file}::{dr.test_name} (line {dr.line}, {dr.language}) reads {dr.doc_ref}"
+                        ),
                     )
                 )
             _print_table(rows)
@@ -514,27 +516,31 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
         ("PASS" if report.ok else "FAIL", "tests_parity", summary)
     ]
     for err in report.parse_errors:
-        rows.append(("FAIL", "parse_error", err))
+        rows.append(("FAIL", "parse_error", _sanitize_terminal_text(err)))
     for item in report.missing:
-        rows.append(("FAIL", "missing", item))
+        rows.append(("FAIL", "missing", _sanitize_terminal_text(item)))
     for item in report.extra:
-        rows.append(("FAIL", "extra", item))
+        rows.append(("FAIL", "extra", _sanitize_terminal_text(item)))
     for ws in report.wrong_section:
         rows.append(
             (
                 "FAIL",
                 "wrong_section",
-                f"{ws.name}: code={ws.actual_file}, doc={ws.documented_file} (line {ws.doc_line})",
+                _sanitize_terminal_text(
+                    f"{ws.name}: code={ws.actual_file}, doc={ws.documented_file} (line {ws.doc_line})"
+                ),
             )
         )
     for dup in report.duplicates:
-        rows.append(("FAIL", "duplicate", dup))
+        rows.append(("FAIL", "duplicate", _sanitize_terminal_text(dup)))
     for dr in report.doc_readers:
         rows.append(
             (
                 "FAIL",
                 "doc_reader",
-                f"{dr.file}::{dr.test_name} (line {dr.line}) reads {dr.doc_ref}",
+                _sanitize_terminal_text(
+                    f"{dr.file}::{dr.test_name} (line {dr.line}, {dr.language}) reads {dr.doc_ref}"
+                ),
             )
         )
     if report.discovered_count == 0 and report.unsupported_test_files:
@@ -543,9 +549,11 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
             (
                 "WARN",
                 "unsupported_lang",
-                f"0 supported tests discovered, but {len(report.unsupported_test_files)} "
-                f"unsupported test file(s) found ({sample}); check-tests currently parses "
-                f"{SUPPORTED_LANGUAGE_SUMMARY} (disable parity checks via bar.require_tests_doc_parity = false)",
+                _sanitize_terminal_text(
+                    f"0 supported tests discovered, but {len(report.unsupported_test_files)} "
+                    f"unsupported test file(s) found ({sample}); check-tests currently parses "
+                    f"{SUPPORTED_LANGUAGE_SUMMARY} (disable parity checks via bar.require_tests_doc_parity = false)"
+                ),
             )
         )
     _print_table(rows)

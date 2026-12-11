@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
+import time
 
 import pytest
 
@@ -14,7 +16,7 @@ from stewardkit.check_bar import (
     run_check_bar,
     scan_tests_doc_for_figures,
 )
-from stewardkit.cli import main
+from stewardkit.cli import _emit_error, main
 from stewardkit.config import (
     BarConfig,
     DocsConfig,
@@ -28,9 +30,11 @@ from stewardkit.config import (
 from stewardkit.test_parity import find_doc_reader_tests
 from stewardkit.test_parsers import (
     ALL_LANGUAGE_ADAPTERS,
+    DEFAULT_MAX_SCAN_BYTES,
     EXTRA_LANGUAGE_ADAPTERS,
     SUPPORTED_LANGUAGE_NAMES,
     VALID_DOC_READER_MODES,
+    read_regular_utf8_bounded,
 )
 
 
@@ -71,6 +75,7 @@ def _write_project_config(
     default_branch: str = "main",
     protected_files: list[str] | None = None,
     no_test_figures_in_docs: bool = True,
+    real_cases_only: bool = False,
     check_doc_readers: bool = True,
     docs_tests: str = "docs/tests.md",
     test_roots: list[str] | None = None,
@@ -81,6 +86,7 @@ def _write_project_config(
         bar=BarConfig(
             protected_files=list(protected_files or []),
             no_test_figures_in_docs=no_test_figures_in_docs,
+            real_cases_only=real_cases_only,
         ),
         tests=TestsConfig(
             roots=list(test_roots or ["tests"]),
@@ -993,3 +999,419 @@ def test_cli_check_bar_table_json_and_terminal_sanitization(
     err_payload = json.loads(capsys.readouterr().out)
     assert err_payload["ok"] is False
     assert "error" in err_payload
+
+
+def test_lexer_doc_reader_variable_reassignment_and_lhs_isolation(tmp_path: Path) -> None:
+    """Variable reassignments clear stale temp/doc taints, read outputs never taint temp_vars, and LHS is excluded."""
+    # 1. Go: `_, err := os.ReadFile(tmp)` must not taint `err` or `_`; subsequent repo read is caught
+    go_repo = tmp_path / "go_err_taint"
+    (go_repo / "tests").mkdir(parents=True)
+    (go_repo / "tests" / "svc_test.go").write_text(
+        "package svc\n"
+        'import ("os"; "path/filepath"; "testing")\n'
+        "func TestErrNotTainted(t *testing.T) {\n"
+        "    dir := t.TempDir()\n"
+        '    _, err := os.ReadFile(filepath.Join(dir, "README.md"))\n'
+        "    if err != nil { t.Fatal(err) }\n"
+        '    if _, err := os.ReadFile("README.md"); err != nil {}\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    go_findings = find_doc_reader_tests(go_repo)
+    assert len(go_findings) == 1
+    assert go_findings[0].line == 7
+    assert go_findings[0].doc_ref == "README.md"
+
+    # 2. JS: reassigning a doc var to a readFileSync of a neutral fixture must NOT falsely flag LHS
+    js_repo = tmp_path / "js_lhs_rebind"
+    (js_repo / "tests").mkdir(parents=True)
+    (js_repo / "tests" / "app.test.ts").write_text(
+        'import fs from "node:fs";\n'
+        'test("rebind clears doc var", () => {\n'
+        '  let file = "README.md";\n'
+        '  file = fs.readFileSync(fixturePath, "utf8");\n'
+        '  let doc = "docs/intent.md";\n'
+        '  doc = "fixture.txt";\n'
+        '  fs.readFileSync(doc, "utf8");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    assert find_doc_reader_tests(js_repo) == []
+
+    # 3. Go: reassigning a temp_var to a non-temp value clears temp_vars so repo read is caught
+    rebind_repo = tmp_path / "go_temp_rebind"
+    (rebind_repo / "tests").mkdir(parents=True)
+    (rebind_repo / "tests" / "rebind_test.go").write_text(
+        "package svc\n"
+        'import ("os"; "path/filepath"; "testing")\n'
+        "func TestTempCleared(t *testing.T) {\n"
+        "    dir := t.TempDir()\n"
+        "    dir = getRepoRoot()\n"
+        '    _, _ = os.ReadFile(filepath.Join(dir, "README.md"))\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    rebind_findings = find_doc_reader_tests(rebind_repo)
+    assert len(rebind_findings) == 1
+    assert rebind_findings[0].line == 6
+    assert rebind_findings[0].doc_ref == "README.md"
+
+    # 4. Quoted "tmpDir" in an assertion must NOT suppress a real doc read
+    quoted_tmp_repo = tmp_path / "js_quoted_tmp"
+    (quoted_tmp_repo / "tests").mkdir(parents=True)
+    (quoted_tmp_repo / "tests" / "quoted.test.ts").write_text(
+        'import fs from "node:fs";\n'
+        'test("real read with tmpDir string", () => {\n'
+        '  expect(fs.readFileSync("README.md", "utf8")).toContain("tmpDir");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    quoted_findings = find_doc_reader_tests(quoted_tmp_repo)
+    assert len(quoted_findings) == 1
+    assert quoted_findings[0].doc_ref == "README.md"
+
+
+def test_lexer_doc_reader_quote_masking_and_perl_powershell_tightening(tmp_path: Path) -> None:
+    """Quote-masked API/unquoted scanning and tightened Perl/PowerShell patterns avoid false positives."""
+    repo = tmp_path / "no_fp_repo"
+    tests_dir = repo / "tests"
+    tests_dir.mkdir(parents=True)
+
+    # JS: English prose inside quoted assertion must NOT trigger unquoted path extraction
+    (tests_dir / "assert.test.ts").write_text(
+        'import fs from "node:fs";\n'
+        'test("checks message", () => {\n'
+        '  expect(fs.readFileSync(outPath, "utf8")).toContain("See README.md for details");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    # Bats: test title containing `cat README.md` must NOT match read_api_re
+    (tests_dir / "title.bats").write_text(
+        '@test "rejects cat README.md input" {\n'
+        '  run echo "ok"\n'
+        '  [ "$status" -eq 0 ]\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    # PowerShell: `type` in test title, `$type`, `$obj.Type`, `-Type`, and hashtable key must NOT match
+    (tests_dir / "Type.Tests.ps1").write_text(
+        'Describe "Validator" {\n'
+        '  It "validates file type for README.md" {\n'
+        '    $type = "README.md"\n'
+        '    $obj.Type = "README.md"\n'
+        '    Invoke-Thing -Type "README.md"\n'
+        '    $cfg = @{ type = "README.md" }\n'
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Perl: `$path` variable and hash key `path =>` must NOT match read_api_re
+    (tests_dir / "vars.t").write_text(
+        "use strict;\n"
+        'my $path = "README.md";\n'
+        'my %cfg = ( path => "README.md" );\n',
+        encoding="utf-8",
+    )
+
+    parse_errors: list[str] = []
+    assert find_doc_reader_tests(repo, parse_errors=parse_errors) == []
+    assert parse_errors == []
+
+    # Verify genuine Perl `path(...)` and PowerShell `cat` / `gc` commands STILL fire
+    pos_repo = tmp_path / "tight_pos_repo"
+    pos_tests = pos_repo / "tests"
+    pos_tests.mkdir(parents=True)
+    (pos_tests / "real.t").write_text(
+        "use strict;\n"
+        'my $txt = path("README.md")->slurp;\n',
+        encoding="utf-8",
+    )
+    (pos_tests / "Real.Tests.ps1").write_text(
+        'Describe "Real" {\n'
+        '  It "reads via alias" {\n'
+        '    $txt = cat "docs/intent.md"\n'
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    pos_findings = find_doc_reader_tests(pos_repo)
+    by_lang = {f.language: f for f in pos_findings}
+    assert set(by_lang) == {"Perl", "PowerShell"}
+    assert by_lang["Perl"].doc_ref == "README.md"
+    assert by_lang["PowerShell"].doc_ref == "docs/intent.md"
+
+
+def test_check_bar_protected_files_untracked_dirs_merge_base_and_ignorecase(
+    tmp_path: Path,
+) -> None:
+    """`protected_files` catches untracked subdirs regardless of git config, uses merge-base, and respects core.ignorecase."""
+    home = tmp_path / "home"
+    home.mkdir()
+
+    # 1. F3: Untracked protected file inside a newly created untracked directory + status.showUntrackedFiles=no
+    untracked_repo = tmp_path / "untracked_dir_repo"
+    _init_git_repo(untracked_repo)
+    (untracked_repo / "docs").mkdir()
+    (untracked_repo / "docs" / "tests.md").write_text("# Tests\n", encoding="utf-8")
+    _write_project_config(untracked_repo, protected_files=["config/policy.toml"])
+    _git(untracked_repo, "add", ".")
+    _git(untracked_repo, "commit", "-m", "initial")
+    _git(untracked_repo, "checkout", "-b", "feat/add-untracked")
+
+    (untracked_repo / "config").mkdir()
+    (untracked_repo / "config" / "policy.toml").write_text("secret = 1\n", encoding="utf-8")
+
+    rep_untracked = run_check_bar(untracked_repo, home_dir=home)
+    assert rep_untracked.ok is False
+    assert rep_untracked.protected_violations == ["config/policy.toml"]
+
+    _git(untracked_repo, "config", "status.showUntrackedFiles", "no")
+    rep_hidden_cfg = run_check_bar(untracked_repo, home_dir=home)
+    assert rep_hidden_cfg.ok is False
+    assert rep_hidden_cfg.protected_violations == ["config/policy.toml"]
+
+    # 2. F4: Advancing base branch with an approved protected-file edit must not fail a clean diverged branch
+    mb_repo = tmp_path / "merge_base_repo"
+    _init_git_repo(mb_repo)
+    (mb_repo / "docs").mkdir()
+    (mb_repo / "docs" / "intent.md").write_text("v1\n", encoding="utf-8")
+    (mb_repo / "docs" / "tests.md").write_text("# Tests\n", encoding="utf-8")
+    (mb_repo / "src").mkdir()
+    (mb_repo / "src" / "app.py").write_text("a = 1\n", encoding="utf-8")
+    _write_project_config(mb_repo, protected_files=["docs/intent.md"])
+    _git(mb_repo, "add", ".")
+    _git(mb_repo, "commit", "-m", "base commit")
+
+    _git(mb_repo, "checkout", "-b", "feat/clean")
+    (mb_repo / "src" / "app.py").write_text("a = 2\n", encoding="utf-8")
+    _git(mb_repo, "add", "src/app.py")
+    _git(mb_repo, "commit", "-m", "feature work")
+
+    # Advance `main` with an approved protected file change
+    _git(mb_repo, "checkout", "main")
+    (mb_repo / "docs" / "intent.md").write_text("v2 approved on main\n", encoding="utf-8")
+    _git(mb_repo, "add", "docs/intent.md")
+    _git(mb_repo, "commit", "-m", "approved intent update on main")
+
+    _git(mb_repo, "checkout", "feat/clean")
+    clean_diverged = run_check_bar(mb_repo, base_ref="main", home_dir=home)
+    assert clean_diverged.ok is True
+    assert clean_diverged.protected_violations == []
+
+    # An actual protected edit on the diverged branch is still caught
+    (mb_repo / "docs" / "intent.md").write_text("unapproved branch edit\n", encoding="utf-8")
+    _git(mb_repo, "add", "docs/intent.md")
+    _git(mb_repo, "commit", "-m", "unapproved branch edit")
+    dirty_diverged = run_check_bar(mb_repo, base_ref="main", home_dir=home)
+    assert dirty_diverged.ok is False
+    assert dirty_diverged.protected_violations == ["docs/intent.md"]
+
+    # 3. F11: Case-insensitive protected matching follows `git config core.ignorecase`
+    case_repo = tmp_path / "ignorecase_repo"
+    _init_git_repo(case_repo)
+    (case_repo / "docs").mkdir()
+    (case_repo / "docs" / "tests.md").write_text("# Tests\n", encoding="utf-8")
+    _write_project_config(case_repo, protected_files=["policy/intent.md"])
+    _git(case_repo, "add", ".")
+    _git(case_repo, "commit", "-m", "init")
+    _git(case_repo, "checkout", "-b", "feat/case")
+
+    # Create uppercase POLICY/INTENT.MD when lowercase does not exist on disk
+    (case_repo / "POLICY").mkdir()
+    (case_repo / "POLICY" / "INTENT.MD").write_text("case variant\n", encoding="utf-8")
+
+    _git(case_repo, "config", "core.ignorecase", "true")
+    ci_rep = run_check_bar(case_repo, home_dir=home)
+    assert ci_rep.ok is False
+    assert ci_rep.protected_violations == ["POLICY/INTENT.MD"]
+
+    _git(case_repo, "config", "core.ignorecase", "false")
+    cs_rep = run_check_bar(case_repo, home_dir=home)
+    assert cs_rep.ok is True
+    assert cs_rep.protected_violations == []
+
+
+def test_check_bar_real_cases_only_allows_iso_dates_in_tests_doc(tmp_path: Path) -> None:
+    """`bar.real_cases_only = true` permits ISO date citations in `docs.tests` while still blocking other figures."""
+    home = tmp_path / "home"
+    home.mkdir()
+
+    repo = tmp_path / "real_cases_repo"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs" / "tests.md").write_text(
+        "### tests/test_filing.py\n\n"
+        "- `test_filing`: Covers Acme Corp incident on 2026-03-15 (source: SEC filing).\n",
+        encoding="utf-8",
+    )
+
+    # With real_cases_only = False, ISO date is blocked
+    _write_project_config(repo, real_cases_only=False)
+    strict_rep = run_check_bar(repo, home_dir=home)
+    assert strict_rep.ok is False
+    assert [v.reason for v in strict_rep.figure_violations] == ["iso_date"]
+
+    # With real_cases_only = True, ISO date is allowed
+    _write_project_config(repo, real_cases_only=True)
+    real_rep = run_check_bar(repo, home_dir=home)
+    assert real_rep.ok is True
+    assert real_rep.figure_violations == []
+
+    # Currency, percentage, and assertion figures remain blocked under real_cases_only = True
+    (repo / "docs" / "tests.md").write_text(
+        "### tests/test_filing.py\n\n"
+        "- `test_filing`: Covers 2026-03-15 filing with $142.50, 98.5%, and expects 42.\n",
+        encoding="utf-8",
+    )
+    mixed_rep = run_check_bar(repo, home_dir=home)
+    assert mixed_rep.ok is False
+    reasons = {v.reason for v in mixed_rep.figure_violations}
+    matches = {v.match for v in mixed_rep.figure_violations}
+    assert reasons == {"currency", "percentage", "assertion_figure"}
+    assert "2026-03-15" not in matches
+    assert {"$142.50", "98.5%", "expects 42"} <= matches
+
+
+def test_bar_and_doc_reader_scanners_stay_linear_on_pathological_inputs(tmp_path: Path) -> None:
+    """COBOL, SQL, and `no_test_figures_in_docs` complete in bounded linear time on adversarial inputs."""
+    # 1. COBOL `_COBOL_VALUE_RE` pathological input
+    cobol_repo = tmp_path / "cobol_perf"
+    (cobol_repo / "tests").mkdir(parents=True)
+    (cobol_repo / "tests" / "perf_test.cbl").write_text(
+        "01 " + ("A-" * 30_000) + "A\n",
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    assert find_doc_reader_tests(cobol_repo) == []
+    assert time.monotonic() - t0 < 1.0
+
+    # 2. SQL `COPY ... FROM` pathological input + positive detection check
+    sql_repo = tmp_path / "sql_perf"
+    (sql_repo / "tests").mkdir(parents=True)
+    (sql_repo / "tests" / "perf_test.sql").write_text(
+        ("COPY " * 25_000) + ";\n"
+        "COPY docs_tbl FROM 'README.md';\n",
+        encoding="utf-8",
+    )
+    t1 = time.monotonic()
+    sql_findings = find_doc_reader_tests(sql_repo)
+    assert time.monotonic() - t1 < 1.0
+    assert len(sql_findings) == 1
+    assert sql_findings[0].doc_ref == "README.md"
+
+    # 3. `no_test_figures_in_docs`: long comma-separated digits, unclosed distinct backticks, and dense figures
+    fig_repo = tmp_path / "fig_perf"
+    (fig_repo / "docs").mkdir(parents=True)
+    unclosed_ticks = " ".join("`" * k for k in range(1, 200))
+    (fig_repo / "docs" / "tests.md").write_text(
+        "### tests/test_perf.py\n"
+        "- `test_digits`: " + "1" + (",000" * 30_000) + "\n"
+        "- `test_ticks`: " + unclosed_ticks + "\n"
+        "- `test_many`: " + ("$1 " * 5_000) + "\n",
+        encoding="utf-8",
+    )
+    t2 = time.monotonic()
+    violations, errors = scan_tests_doc_for_figures(fig_repo, "docs/tests.md")
+    assert time.monotonic() - t2 < 1.0
+    assert errors == []
+    assert len(violations) == 5_000
+    assert all(v.reason == "currency" for v in violations)
+
+
+def test_cli_check_tests_sanitization_and_bounded_regular_file_reader(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`check-tests` and `_emit_error` sanitize ANSI/BiDi/surrogates, and bounded reader rejects oversized/non-regular files."""
+    # 1. F9: `_emit_error` strips ANSI, BiDi, newlines, and replaces lone surrogates on stderr
+    rc_emit = _emit_error(
+        "check-bar",
+        RuntimeError("bad \x1b[31mRED\x1b[0m \u202ebidi\u202c\nINJECT \ud800"),
+        as_json=False,
+    )
+    assert rc_emit == 1
+    err_out = capsys.readouterr().err
+    assert "\x1b" not in err_out
+    assert "\u202e" not in err_out
+    assert "\ud800" not in err_out
+    assert len(err_out.strip().splitlines()) == 1
+    assert "RED" in err_out and "INJECT" in err_out
+
+    # 2. F9: `check-tests --doc-readers-only` and full `check-tests` sanitize untrusted output and include language
+    san_repo = tmp_path / "san_check_tests"
+    (san_repo / "tests").mkdir(parents=True)
+    (san_repo / "docs").mkdir(parents=True)
+    (san_repo / "tests" / "app.test.ts").write_text(
+        'import fs from "node:fs";\n'
+        'test("reads \x1b[31mRED\x1b[0m \u202ebidi", () => {\n'
+        '  fs.readFileSync("\x1b[31m/docs/evil\u202e.md", "utf8");\n'
+        "});\n",
+        encoding="utf-8",
+    )
+    (san_repo / "docs" / "tests.md").write_text(
+        "### tests/app.test.ts\n"
+        "- `extra \x1b[31mANSI\x1b[0m \u202ebidi`: doc entry\n",
+        encoding="utf-8",
+    )
+
+    rc_dro = main(["check-tests", str(san_repo), "--doc-readers-only"])
+    assert rc_dro == 1
+    dro_out = capsys.readouterr().out
+    assert "\x1b" not in dro_out
+    assert "\u202e" not in dro_out
+    assert "JS/TS/TSX" in dro_out
+
+    rc_full = main(["check-tests", str(san_repo)])
+    assert rc_full == 1
+    full_out = capsys.readouterr().out
+    assert "\x1b" not in full_out
+    assert "\u202e" not in full_out
+    assert "JS/TS/TSX" in full_out
+
+    # 3. F10: Bounded reader rejects oversized files (direct + through find_doc_reader_tests & scan_tests_doc_for_figures)
+    oversized_repo = tmp_path / "oversized_repo"
+    (oversized_repo / "tests").mkdir(parents=True)
+    (oversized_repo / "docs").mkdir(parents=True)
+    big_bytes = b"a" * (DEFAULT_MAX_SCAN_BYTES + 1)
+    big_py = oversized_repo / "tests" / "test_big.py"
+    big_py.write_bytes(big_bytes)
+    big_ts = oversized_repo / "tests" / "big.test.ts"
+    big_ts.write_bytes(big_bytes)
+    big_doc = oversized_repo / "docs" / "tests.md"
+    big_doc.write_bytes(big_bytes)
+
+    with pytest.raises(OSError, match="exceeds maximum scan size"):
+        read_regular_utf8_bounded(big_py, max_bytes=16)
+
+    doc_parse_errors: list[str] = []
+    assert find_doc_reader_tests(oversized_repo, parse_errors=doc_parse_errors) == []
+    assert len(doc_parse_errors) == 2
+    assert all("exceeds maximum scan size" in err for err in doc_parse_errors)
+
+    fig_violations, fig_errors = scan_tests_doc_for_figures(oversized_repo, "docs/tests.md")
+    assert fig_violations == []
+    assert len(fig_errors) == 1
+    assert "exceeds maximum scan size" in fig_errors[0]
+
+    # 4. F10: Bounded reader rejects non-regular files (mocked FIFO cross-platform + real FIFO on POSIX)
+    probe_file = tmp_path / "probe.txt"
+    probe_file.write_text("ok", encoding="utf-8")
+    real_fstat = os.fstat
+
+    def _fake_fifo_fstat(fd: int) -> os.stat_result:
+        st = real_fstat(fd)
+        fifo_mode = stat.S_IFIFO | stat.S_IMODE(st.st_mode)
+        return os.stat_result((fifo_mode, *st[1:]))
+
+    monkeypatch.setattr(os, "fstat", _fake_fifo_fstat)
+    with pytest.raises(OSError, match="not a regular file"):
+        read_regular_utf8_bounded(probe_file)
+    monkeypatch.undo()
+
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "test_pipe.fifo"
+        os.mkfifo(fifo_path)
+        t_fifo = time.monotonic()
+        with pytest.raises(OSError, match="not a regular file"):
+            read_regular_utf8_bounded(fifo_path)
+        assert time.monotonic() - t_fifo < 0.5

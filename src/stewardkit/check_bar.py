@@ -11,8 +11,10 @@ Verifies three deterministic Bar invariants:
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 
@@ -37,7 +39,7 @@ from stewardkit.test_parity import (
     _collect_tests_doc_files,
     find_doc_reader_tests,
 )
-from stewardkit.test_parsers import ALL_LANGUAGE_ADAPTERS
+from stewardkit.test_parsers import ALL_LANGUAGE_ADAPTERS, read_regular_utf8_bounded
 
 
 class CheckBarError(RuntimeError):
@@ -77,27 +79,27 @@ _HEADING_RE = re.compile(r"^\s*#{1,6}(?:\s|$)")
 # Safe technical non-figure tokens stripped from prose before figure matching (linear-time only).
 _SAFE_TECH_TOKEN_RE = re.compile(
     r"(?:"
-    r"\b\d+:\d+\b"  # ratios such as 1:1
-    r"|\b(?:UTF|ISO|SHA|MD|AES|RSA|ECDSA|BASE|PKCS|IEEE|ECMA|HCL|TLS|SSL|HTTP|HTTPS|HTML|CSS|ES|IPv|OAuth|POSIX|ASCII|ANSI)[/\s#-]?\d+(?:[.-]\d+)*\b"
-    r"|\b(?:RFC|PEP|CVE|CWE|WCAG)\s+\d+(?:\.\d+)*\b"
-    r"|\b(?:Python|Windows|macOS|Linux|Node|Node\.js|Go|Rust|Java|Kotlin|Swift|PHP|Ruby|Perl|Lua|Dart|Scala|Elixir|Gleam|Zig|VB|C#|C\+\+)\s+\d+(?:\.\d+)*\+?"
-    r"|\bv\d+(?:\.\d+)*\b"
-    r"|§\d+(?:\.\d+)*"
-    r"|\b\d+(?:-level|-column|-item|-based|-bit|-way|-to-\d+|-byte|-part|-line|-step|-stage|-tier|-pass)\b"
+    r"\b\d++:\d++\b"  # ratios such as 1:1
+    r"|\b(?:UTF|ISO|SHA|MD|AES|RSA|ECDSA|BASE|PKCS|IEEE|ECMA|HCL|TLS|SSL|HTTP|HTTPS|HTML|CSS|ES|IPv|OAuth|POSIX|ASCII|ANSI)[/\s#-]?\d++(?:[.-]\d++)*+\b"
+    r"|\b(?:RFC|PEP|CVE|CWE|WCAG)\s++\d++(?:\.\d++)*+\b"
+    r"|\b(?:Python|Windows|macOS|Linux|Node|Node\.js|Go|Rust|Java|Kotlin|Swift|PHP|Ruby|Perl|Lua|Dart|Scala|Elixir|Gleam|Zig|VB|C#|C\+\+)\s++\d++(?:\.\d++)*+\+?"
+    r"|\bv\d++(?:\.\d++)*+\b"
+    r"|§\d++(?:\.\d++)*+"
+    r"|\b\d++(?:-level|-column|-item|-based|-bit|-way|-to-\d++|-byte|-part|-line|-step|-stage|-tier|-pass)\b"
     r"|\b8\.3\b"
     r")",
     re.IGNORECASE,
 )
 
-# Concrete test-figure patterns in priority order (strictly linear-time, zero nested quantifiers).
+# Concrete test-figure patterns in priority order (strictly linear-time, possessive quantifiers).
 _FIGURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "currency",
-        re.compile(r"[$€£¥]\s*\d[\d,]*(?:\.\d+)?"),
+        re.compile(r"[$€£¥]\s*+\d[\d,]*+(?:\.\d++)?+"),
     ),
     (
         "percentage",
-        re.compile(r"\b\d+(?:\.\d+)?%"),
+        re.compile(r"(?<!\d)\b\d++(?:\.\d++)?+%"),
     ),
     (
         "iso_date",
@@ -106,7 +108,7 @@ _FIGURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "quantity_with_unit",
         re.compile(
-            r"\b\d+(?:,\d{3})*(?:\.\d+)?\s*"
+            r"(?<![\d,])\b\d++(?:,\d{3})*+(?:\.\d++)?+\s*+"
             r"(?:ms|sec|secs|seconds?|minutes?|mins?|hours?|hrs?|days?"
             r"|bytes?|kb|kib|mb|mib|gb|gib"
             r"|items?|rows?|entries|files?|lines?|tests?|cases?"
@@ -118,15 +120,15 @@ _FIGURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "assertion_figure",
         re.compile(
             r"\b(?:returns?|expects?|asserts?|yields?|equals?|produces?|computes?|totals?"
-            r"|exits?(?:\s+with)?(?:\s+code)?|status(?:\s+code)?|exit\s+code"
-            r"|count\s+of|score\s+of|limit\s+of|threshold\s+of)\s+"
-            r"-?\d+(?:,\d{3})*(?:\.\d+)?\b",
+            r"|exits?(?:\s++with)?+(?:\s++code)?+|status(?:\s++code)?+|exit\s++code"
+            r"|count\s++of|score\s++of|limit\s++of|threshold\s++of)\s++"
+            r"-?\d++(?:,\d{3})*+(?:\.\d++)?+\b",
             re.IGNORECASE,
         ),
     ),
     (
         "decimal_number",
-        re.compile(r"\b\d+\.\d+\b"),
+        re.compile(r"(?<!\d)\b\d++\.\d++\b"),
     ),
 )
 
@@ -148,42 +150,57 @@ def _strip_inline_code_spans(line: str) -> str:
     """Replace CommonMark inline backtick code spans with spaces in O(len(line)) time."""
     if "`" not in line:
         return line
-    out: list[str] = []
+    runs: list[tuple[int, int, int]] = []
+    by_len: dict[int, deque[int]] = {}
     i = 0
     n = len(line)
     while i < n:
         if line[i] != "`":
-            out.append(line[i])
             i += 1
             continue
-        run_end = i
-        while run_end < n and line[run_end] == "`":
-            run_end += 1
-        tick_len = run_end - i
-        # Find matching exact-length closing backtick run on the same line
-        scan = run_end
-        closed_at: int | None = None
-        while scan < n:
-            if line[scan] != "`":
-                scan += 1
-                continue
-            close_end = scan
-            while close_end < n and line[close_end] == "`":
-                close_end += 1
-            if close_end - scan == tick_len:
-                closed_at = close_end
-                break
-            scan = close_end
-        if closed_at is not None:
+        j = i + 1
+        while j < n and line[j] == "`":
+            j += 1
+        tick_len = j - i
+        run_idx = len(runs)
+        runs.append((i, j, tick_len))
+        by_len.setdefault(tick_len, deque()).append(run_idx)
+        i = j
+
+    out: list[str] = []
+    pos = 0
+    r = 0
+    total_runs = len(runs)
+    while r < total_runs:
+        start, end, tick_len = runs[r]
+        if start < pos:
+            r += 1
+            continue
+        q = by_len[tick_len]
+        while q and q[0] <= r:
+            q.popleft()
+        if q:
+            close_r = q.popleft()
+            close_end = runs[close_r][1]
+            out.append(line[pos:start])
             out.append(" ")
-            i = closed_at
+            pos = close_end
+            r = close_r + 1
         else:
-            out.append(line[i:run_end])
-            i = run_end
+            out.append(line[pos:end])
+            pos = end
+            r += 1
+    if pos < n:
+        out.append(line[pos:])
     return "".join(out)
 
 
-def _is_path_protected(rel_path: str, protected_patterns: tuple[str, ...]) -> bool:
+def _is_path_protected(
+    rel_path: str,
+    protected_patterns: tuple[str, ...],
+    *,
+    case_insensitive: bool = False,
+) -> bool:
     """Match a git-reported POSIX relative path (preserving literal backslashes) against protected patterns."""
     norm = rel_path
     while norm.startswith("./"):
@@ -191,10 +208,30 @@ def _is_path_protected(rel_path: str, protected_patterns: tuple[str, ...]) -> bo
     norm = norm.strip("/")
     if not norm:
         return False
+    if case_insensitive:
+        norm_cmp = norm.casefold()
+        for prot in protected_patterns:
+            prot_cmp = prot.casefold()
+            if norm_cmp == prot_cmp or norm_cmp.startswith(prot_cmp + "/"):
+                return True
+        return False
     for prot in protected_patterns:
         if norm == prot or norm.startswith(prot + "/"):
             return True
     return False
+
+
+def _is_git_ignorecase(git_toplevel: Path) -> bool:
+    """Return True iff git `core.ignorecase` is enabled (defaults to `os.name == 'nt'` when unset)."""
+    proc = _run_git(git_toplevel, "config", "--bool", "--get", "core.ignorecase")
+    if proc is None or proc.returncode != 0:
+        return os.name == "nt"
+    val = _decode_utf8(proc.stdout).strip().lower()
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    return os.name == "nt"
 
 
 def _parse_diff_changed_paths_z(raw: str, repo_subpath: str) -> list[str]:
@@ -354,6 +391,13 @@ def _check_protected_files(
                 )
             advisory_note = f"base ref {effective_base!r} not found; inspected working tree only"
         else:
+            mb_proc = _run_git(git_toplevel, "merge-base", base_sha, head_sha)
+            mb_sha = (
+                _decode_utf8(mb_proc.stdout).strip()
+                if mb_proc is not None and mb_proc.returncode == 0
+                else ""
+            )
+            diff_base = mb_sha if _OID_HEX_RE.fullmatch(mb_sha) else base_sha
             diff_proc = _run_git(
                 git_toplevel,
                 "-c",
@@ -364,7 +408,7 @@ def _check_protected_files(
                 "--no-color",
                 "--name-status",
                 "-z",
-                f"{base_sha}..{head_sha}",
+                f"{diff_base}..{head_sha}",
                 "--",
                 scope,
             )
@@ -387,6 +431,7 @@ def _check_protected_files(
         "status",
         "--porcelain",
         "-z",
+        "--untracked-files=all",
         "--",
         scope,
     )
@@ -401,8 +446,11 @@ def _check_protected_files(
         _parse_porcelain_changed_paths_z(_decode_utf8(status_proc.stdout), repo_subpath)
     )
 
+    case_insensitive = _is_git_ignorecase(git_toplevel)
     violations = sorted(
-        rel for rel in changed_paths if _is_path_protected(rel, protected_patterns)
+        rel
+        for rel in changed_paths
+        if _is_path_protected(rel, protected_patterns, case_insensitive=case_insensitive)
     )
     if violations:
         sample = ", ".join(violations)
@@ -440,6 +488,8 @@ def _check_protected_files(
 def scan_tests_doc_for_figures(
     repo_root: Path,
     docs_tests_path: str | Path,
+    *,
+    allow_iso_dates: bool = False,
 ) -> tuple[list[FigureViolation], list[str]]:
     """Scan `docs.tests` (file or directory) for concrete test figures leaked into prose."""
     root = resolve_path_strict_cycles(Path(repo_root).expanduser())
@@ -462,7 +512,7 @@ def scan_tests_doc_for_figures(
     for df in _collect_tests_doc_files(contained, root):
         rel_file = df.relative_to(root).as_posix()
         try:
-            content = df.read_text(encoding="utf-8")
+            content = read_regular_utf8_bounded(df, nofollow=True)
         except (UnicodeDecodeError, OSError) as exc:
             parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
             continue
@@ -497,15 +547,17 @@ def scan_tests_doc_for_figures(
             prose = _strip_inline_code_spans(raw_line)
             prose = _SAFE_TECH_TOKEN_RE.sub(" ", prose)
 
-            occupied: list[tuple[int, int]] = []
+            occupied_mask = bytearray(len(prose))
             excerpt = raw_line.strip()[:120]
 
             for reason, pattern in _FIGURE_PATTERNS:
+                if allow_iso_dates and reason == "iso_date":
+                    continue
                 for m in pattern.finditer(prose):
                     start, end = m.span()
-                    if any(start < oe and end > os_ for os_, oe in occupied):
+                    if any(occupied_mask[start:end]):
                         continue
-                    occupied.append((start, end))
+                    occupied_mask[start:end] = b"\x01" * (end - start)
                     violations.append(
                         FigureViolation(
                             file=rel_file,
@@ -607,7 +659,11 @@ def _check_no_test_figures_gate(
             [],
         )
 
-    violations, fig_parse_errors = scan_tests_doc_for_figures(root, docs_tests)
+    violations, fig_parse_errors = scan_tests_doc_for_figures(
+        root,
+        docs_tests,
+        allow_iso_dates=cfg.bar.real_cases_only,
+    )
     parse_errors.extend(fig_parse_errors)
 
     if violations or fig_parse_errors:

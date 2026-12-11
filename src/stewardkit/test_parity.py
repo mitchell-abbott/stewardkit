@@ -53,6 +53,7 @@ from stewardkit.test_parsers import (
     discover_vbnet_tests,
     discover_zig_tests,
     looks_like_doc_ref,
+    read_regular_utf8_bounded,
 )
 
 _SKIP_DIRS = frozenset(
@@ -1205,7 +1206,7 @@ def _match_language_adapter(fpath: Path, rel_posix: str) -> LanguageAdapter | No
 
 def scan_python_file_for_doc_readers(fpath: Path, rel_file: str) -> list[DocReaderFinding]:
     """Scan one Python test file via AST for reads of repository Markdown docs."""
-    tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+    tree = ast.parse(read_regular_utf8_bounded(fpath), filename=str(fpath))
     module_doc_vars: dict[str, str] = {}
     for node in tree.body:
         if isinstance(node, ast.Assign):

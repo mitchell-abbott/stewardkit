@@ -10,7 +10,12 @@ from stewardkit.test_parsers._c_family import (
     skip_balanced,
     tokenize_c_family,
 )
-from stewardkit.test_parsers._doc_readers import DocReaderFinding, looks_like_doc_ref
+from stewardkit.test_parsers._doc_readers import (
+    DEFAULT_MAX_SCAN_BYTES,
+    DocReaderFinding,
+    looks_like_doc_ref,
+    read_regular_utf8_bounded,
+)
 from stewardkit.test_parsers.bats import discover_bats_tests, is_bats_test_file
 from stewardkit.test_parsers.cobol import discover_cobol_tests, is_cobol_test_file
 from stewardkit.test_parsers.cpp import discover_cpp_tests, is_cpp_test_file
@@ -62,6 +67,7 @@ from stewardkit.test_parsers.zig import discover_zig_tests, is_zig_test_file
 __all__ = [
     "ALL_LANGUAGE_ADAPTERS",
     "C_FAMILY_ADAPTERS",
+    "DEFAULT_MAX_SCAN_BYTES",
     "DiscoveredFileTests",
     "DocReaderFinding",
     "EXTRA_LANGUAGE_ADAPTERS",
@@ -125,6 +131,7 @@ __all__ = [
     "is_vbnet_test_file",
     "is_zig_test_file",
     "looks_like_doc_ref",
+    "read_regular_utf8_bounded",
     "skip_angle_brackets",
     "skip_balanced",
     "tokenize_c_family",
