@@ -12,9 +12,9 @@ description: >-
 ## When to use
 
 Use during planning, coding, sweeps, triage, and doc/test updates to separate findings from nits and align docs with behavior. Read `.stewardkit.toml` first (`bar`, `docs` paths, and `tests` stay locked to shared config).
-- **Automatic Global Mode (no `.stewardkit.toml`):** Treat the user's request/ticket plus existing repo README/docs as intent, skip `docs/tests.md` parity, run `stewardkit check-tests --doc-readers-only` when checking Python test suites, and record nits in chat or the external per-repo state dir rather than inside the repo.
+- **Global Mode (no `.stewardkit.toml`):** Treat the user's request/ticket + existing repo README/docs as intent, skip `docs/tests.md` parity, run `stewardkit check-bar` or `check-tests --doc-readers-only` across all 27 supported languages, and log nits in chat or external state dir (never in-repo).
 
-Related skills: `steward-init` (profiles & config), `steward-orchestrate` (orchestration & hygiene), `steward-sweep` (sweep execution).
+Related: `steward-init`, `steward-orchestrate`, `steward-sweep`.
 
 ## Procedure
 
@@ -54,8 +54,9 @@ When `bar.real_cases_only = true`:
 ### 5. Tests, Parity, & Findings Tracking
 
 - **Pin invariants in unit tests**, never Markdown checklists; never hand-validate outputs by eyeballing logs.
-- **Zero test figures in docs (`bar.no_test_figures_in_docs = true`):** keep concrete test inputs, expected counts/amounts, and computed comparisons out of `.md` files (app config defaults are not test figures).
-- **Opt-in 1:1 `docs.tests` parity (`bar.require_tests_doc_parity`):** `stewardkit check-tests` statically parses all supported languages (run `stewardkit check-tests --help`), always runs when invoked directly, and warns (`unsupported_lang`) on unsupported repos. When enabled, group `docs.tests` by behavioral category + `### <relative/path>` and update it in the same change.
+- **`stewardkit check-bar`:** enforces `bar.protected_files` (`--allow-protected` with approval), 27-language `tests.check_doc_readers`, and `bar.no_test_figures_in_docs` (Project/Global).
+- **Zero test figures in docs (`bar.no_test_figures_in_docs = true`):** keep concrete test inputs, expected counts/amounts, and computed comparisons out of `.md` files (config defaults are not test figures).
+- **Opt-in 1:1 `docs.tests` parity (`bar.require_tests_doc_parity`):** `stewardkit check-tests` parses all 27 supported languages (`--help`), always runs directly, and warns (`unsupported_lang`) on unsupported repos. When enabled, group `docs.tests` by category + `### <relative/path>` in the same change.
 - **`docs.findings`:** keep overview tables current using `docs.timezone` (`local` = local TZ, fallback `UTC`) and `docs.clock_format`, edited by a Technical Writer outside review freezes. Preserve rejected items marked **`Dropped`** with reasons; edits touching only `bar.exempt_review_files` never re-trigger sweeps.
 
 ## Pitfalls
@@ -69,5 +70,5 @@ When `bar.real_cases_only = true`:
 
 1. Every kept finding maps to one of the 7 Bar items (with entity/dates/source in `docs.tests` or test docstring/comment when `bar.real_cases_only = true`).
 2. `docs.intent` changes are propagated to `README.md`, `docs.how_it_works`, and comments in the same turn.
-3. When `bar.require_tests_doc_parity = true`, `stewardkit check-tests` reports `missing=0`, `extra=0`, `wrong_section=0`, `duplicates=0`, `doc_readers=0`, with categorized headings and zero leaked test figures.
+3. `stewardkit check-bar` passes (`protected_files`, universal 27-language `doc_readers`, `no_test_figures_in_docs`); when `bar.require_tests_doc_parity = true`, `stewardkit check-tests` also reports `0` parity/doc-reader gaps.
 4. `docs.findings` uses configured timezone/clock format, keeps `Dropped` items with reasons, and nits live under `<nits_dir>/[archive/]<category>.md`.

@@ -11,7 +11,7 @@ description: >-
 ## When to use
 
 Run diff-scoped (`<default_branch>..HEAD`) before delivering **any** branch onto `git.default_branch` (0 kept findings, 0 open owner calls), or as an opt-in **Baseline Sweep** on owner request. Read `.stewardkit.toml` (+ valid user/local overrides) first.
-- **Global Mode (no `.stewardkit.toml`):** Infer default branch (`origin/HEAD` -> `main`/`master`), skip git in non-git dirs, keep findings/nits in chat (or external dir if `projectless.state_mode = "external"`) without repo docs, run `stewardkit check-tests --doc-readers-only`, stay silent if `mode = "excluded"`.
+- **Global Mode (no `.stewardkit.toml`):** Infer default branch (`origin/HEAD` -> `main`/`master`), skip git in non-git dirs, keep findings/nits in chat (or external dir if `projectless.state_mode = "external"`) without repo docs, run `stewardkit check-bar` / `check-tests --doc-readers-only`, stay silent if `mode = "excluded"`.
 
 Related: `steward-orchestrate`, `steward-intent-bar`, `steward-init`.
 
@@ -25,7 +25,7 @@ Scale ceremony to `[stewardkit].profile`:
 - **`strict`:** subagent review, independent triage, fresh re-reviewers, `stewardkit check-tests`, `pull-request`.
 
 Pre-flight:
-1. Run tests (`tests.roots`/`tests.ignore_globs`) and `stewardkit check-tests` (if `bar.require_tests_doc_parity = true`).
+1. Run tests (`tests.roots`/`tests.ignore_globs`), `stewardkit check-bar`, and `stewardkit check-tests` (if `bar.require_tests_doc_parity = true`).
 2. **Checkpoint commit & push** (git specialist if delegating): commit with zero `git.blocked_staged_globs` staged (`!` negations, last match wins; `"!.env.example"` default); push `origin` only if `git remote` lists it (never force-push).
 3. Run `stewardkit sweep-prep [--base <ref>] --out <scratchpad>` on the clean tree to check pre-sweep gates (`disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, `working_tree`, `branch_target`) and generate the frozen `(a)`/`(c)` bundle (non-exempt diff/stat/files + `.git/` banner); supply `(b)` greps/inventories alongside it.
 
@@ -81,6 +81,6 @@ Once clean with 0 open owner calls:
 ## Verification
 
 1. Final frozen review (matched `SKILL.md`; `(a)`/`(b)`/`(c)` upfront, zero `.git/`/git/grep asks, plus security audit on security-sensitive diffs) reports **0 new kept findings** and 0 open owner calls.
-2. `stewardkit sweep-prep`, `stewardkit sync --check` (Project Mode), tests (`tests.roots`), and `stewardkit check-tests` (if parity enabled) pass.
+2. `stewardkit sweep-prep`, `check-bar`, `sync --check` (Project Mode), tests (`tests.roots`), and `check-tests` (if parity enabled) pass.
 3. Before cutting any release, a fresh independent security audit returns **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix.
 4. `docs.findings` updated (unless `light`/`""`), nits in `<nits_dir>/[archive/]<category>.md`, delivery matches `git.delivery_mode`/`git.merge_strategy` with required CI passing, temps deleted, free disk >= `hygiene.min_free_disk_gb` (`> 0`).

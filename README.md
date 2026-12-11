@@ -84,7 +84,7 @@ Install only the 4 bundled workflow skills globally (`-g` keeps skills in your u
 npx skills add mitchell-abbott/stewardkit --all -g
 ```
 
-> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the `stewardkit` CLI (`uv tool install stewardkit` or `uvx stewardkit`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `sweep-prep`, `skills`, `nits`, `user-config`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
+> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the `stewardkit` CLI (`uv tool install stewardkit` or `uvx stewardkit`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `check-bar`, `sweep-prep`, `skills`, `nits`, `user-config`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
 
 ### Claude Code Native Plugin Marketplace
 
@@ -298,7 +298,7 @@ Set up Global Mode once per machine with zero repo footprint:
 stewardkit user-config init --profile standard --timezone local --state-mode chat --exclude-path ~/scratch
 ```
 
-In Global Mode, agents respect the repository's existing rules first, infer the default branch from git (`origin/HEAD` → `main`/`master`), skip git steps in non-git folders, keep findings/nits in chat (or an external `$XDG_STATE_HOME` / `%LOCALAPPDATA%` directory when `state_mode = "external"`), and run `stewardkit check-tests --doc-readers-only` without needing `docs/tests.md`.
+In Global Mode, agents respect the repository's existing rules first, infer the default branch from git (`origin/HEAD` → `main`/`master`), skip git steps in non-git folders, keep findings/nits in chat (or an external `$XDG_STATE_HOME` / `%LOCALAPPDATA%` directory when `state_mode = "external"`), and run `stewardkit check-bar` or `stewardkit check-tests --doc-readers-only` across all 27 supported languages without needing `docs/tests.md`.
 
 ## Supported Harnesses
 
@@ -335,12 +335,13 @@ In Global Mode, agents respect the repository's existing rules first, infer the 
 
 - **New repository:** `stewardkit init --profile standard --scaffold-docs --update-gitignore`, then ask your agent to run `steward-init` and verify with `stewardkit doctor`.
 - **Existing repository:** Branch first, run `stewardkit init --update-gitignore` (existing rules outside markers stay byte-identical; pass `--antigravity-file GEMINI.md` if you already use `GEMINI.md`), then run `steward-init` to backfill `docs/intent.md` with `(Inferred — confirm)` tags.
-- **Company / OSS repo (zero repo files):** Run `stewardkit user-config init` once; inspect mode with `stewardkit config` and scan Python tests with `stewardkit check-tests --doc-readers-only`.
+- **Company / OSS repo (zero repo files):** Run `stewardkit user-config init` once; inspect mode with `stewardkit config` and scan tests across all 27 supported languages with `stewardkit check-bar` or `stewardkit check-tests --doc-readers-only`.
 - **Co-located tests & multi-language repos:** For co-located test suites (e.g., `src/**/*.test.ts`, `*_test.go`, inline `#[cfg(test)]` Rust modules, `.zig` files), set `tests.roots = ["."]` (build/vendor/VCS dirs like `node_modules`, `target`, `vendor`, `.zig-cache`, `zig-out`, `_build`, `.dart_tool`, `.gradle`, `.terraform`, `bin`, `obj`, and `dist` are skipped automatically). `check-tests` statically parses **Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, PHP, Zig, C/C++, Dart, Gleam, Elixir, Scala, Ruby, Lua, Perl, Bats, PowerShell, R, VB.NET, SQL, COBOL, Terraform/OpenTofu, OPA/Rego, and Helm**; for other languages (such as Haskell `*Test.hs`/`*Spec.hs`, Clojure `*_test.clj`/`*_test.cljs`/`*_test.cljc`, F# `*Test.fs`/`*Tests.fs`, Erlang `*_SUITE.erl`/`*_tests.erl`, Julia `runtests.jl`/`*_test.jl`, Groovy/Spock `*Test.groovy`/`*Spec.groovy`, or Solidity/Foundry `*.t.sol`), keep `bar.require_tests_doc_parity = false` (otherwise `check-tests` and `doctor` emit an advisory `unsupported_lang` warning).
 - **Multi-developer teams (avoiding doc merge conflicts):** Run `stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs` to switch workflow docs to directory layout (`docs/decisions`, `docs/architecture`, `docs/tests`—where `check-tests` scans all contained `.md` files recursively, skipping `README.md` and symlinks), set `docs.findings = ""` (PR-based review tracking) and `git.delivery_mode = "pull-request"`, and add `<nits_dir>/*.md merge=union` to `.gitattributes` so concurrent nit appends auto-merge cleanly. Teams wanting committed sweep logs without conflicts can add `--docs-findings docs/findings` to keep one `<branch-slug>.md` per active branch and delete/archive it after merge.
 - **Staging guard allowlists (`git.blocked_staged_globs`):** Supports gitignore-style `!` negation entries evaluated in order (last match wins, matching both repo-relative path and basename). By default, `"!.env.example"` follows `".env.*"` so `.env.example` templates remain committable while `.env`, `.env.local`, `.env.production`, and other secret variants stay blocked.
 - **Categorized nits maintenance (`stewardkit nits`):** Run `stewardkit nits archive` to move resolved/closed nits from `<nits_dir>/<category>.md` into `<nits_dir>/archive/<category>.md` (`stewardkit doctor` emits a non-blocking `nits_hygiene` reminder once resolved/closed nits accumulate), and `stewardkit nits sync-github` (with optional `--include-archive`, `--backfill-closed`, `--no-write`, `--dry-run`) to mirror nits one-way to GitHub Issues via `gh`.
 - **Pre-sweep gates & frozen review bundles (`stewardkit sweep-prep`):** Run `stewardkit sweep-prep --out <scratchpad>` (with optional `--base <ref>`, `--skip-checks`, or `--json`) to verify pre-sweep gates (`disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, `working_tree`, `branch_target`), filter `bar.exempt_review_files` with boundary-safe rename handling, detect exempt-only zero-change exits, and generate a self-contained Markdown handoff bundle (with the `.git/` guardrail banner and dynamic code-fence escaping) for read-only reviewers in Project or Global Mode.
+- **Automated static Bar enforcement (`stewardkit check-bar`):** Run `stewardkit check-bar` (optional `--base <ref>`, `--allow-protected`, `--home <dir>`, `--json`) to enforce `bar.protected_files` (committed, staged, and working-tree changes), universal 27-language `tests.check_doc_readers`, and `bar.no_test_figures_in_docs` in Project or Global Mode.
 - **Specialist skill discovery & matching (`stewardkit skills`):** Run `stewardkit skills list` (optional `--harness`, `--include-managed`, `--json`) to inspect user-installed specialist skills across enabled harnesses, or `stewardkit skills match <query>` (optional `--limit`, `--harness`, `--repo`, `--json`) to deterministically rank matching specialists before delegating—never copying skills into repositories.
 - **Clean uninstall:** `stewardkit uninstall-repo --remove-config` strips managed blocks from a repo (preserving user content and deleting kit-only files); `stewardkit install-global --uninstall` removes only `stewardkit` global assets without touching user skills.
 
@@ -372,7 +373,7 @@ jobs:
       - run: uvx stewardkit doctor --allow-missing-specialists --json
 ```
 
-*(All 11 CLI subcommands support `--json`; `sync`, `uninstall-repo`, `check-tests`, and `nits` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#8-stewardkit-nits-archive-sync-github).)*
+*(All 12 CLI subcommands support `--json`; `sync`, `uninstall-repo`, `check-tests`, and `nits` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#8-stewardkit-nits-archive-sync-github).)*
 
 ## Security Highlights, Documentation, & License
 
