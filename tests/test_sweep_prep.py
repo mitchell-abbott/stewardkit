@@ -670,6 +670,112 @@ def test_out_symlink_escape_traversal_and_loops(
             disk_usage_fn=_AMPLE_DISK,
         )
 
+    # 8. Live external leaf symlink with trailing x/.. is rejected without touching victim
+    victim_file = tmp_path / "victim.txt"
+    victim_file.write_text("untouched-victim", encoding="utf-8")
+    ext_file_link = tmp_path / "ext_file_link.md"
+    ext_file_link.symlink_to(victim_file)
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(
+            repo,
+            out_path=ext_file_link / "x" / "..",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert victim_file.read_text(encoding="utf-8") == "untouched-victim"
+
+    # 9. Dangling external leaf symlink with trailing x/.. is rejected without creating target
+    dangling_target = tmp_path / "never_created.md"
+    dangling_link = tmp_path / "dangling_ext_link.md"
+    dangling_link.symlink_to(dangling_target)
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(
+            repo,
+            out_path=dangling_link / "x" / "..",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert not dangling_target.exists()
+
+    # 10. External symlink to in-repo regular file with trailing x/.. is rejected
+    in_repo_file = repo / "src" / "app.py"
+    original_app_py = in_repo_file.read_text(encoding="utf-8")
+    ext_to_repo_file = tmp_path / "ext_to_repo_file.py"
+    ext_to_repo_file.symlink_to(in_repo_file)
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(
+            repo,
+            out_path=ext_to_repo_file / "x" / "..",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert in_repo_file.read_text(encoding="utf-8") == original_app_py
+
+    # 11. External file symlink with ../other.md and regular file with x/.. or ../other.md are rejected
+    other_from_link = tmp_path / "other_from_link.md"
+    with pytest.raises(SweepPrepError, match="symlink"):
+        prepare_sweep(
+            repo,
+            out_path=ext_file_link / ".." / "other_from_link.md",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert not other_from_link.exists()
+
+    with pytest.raises(SweepPrepError, match="not a directory"):
+        prepare_sweep(
+            repo,
+            out_path=victim_file / "x" / "..",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert victim_file.read_text(encoding="utf-8") == "untouched-victim"
+
+    other_from_reg = tmp_path / "other_from_reg.md"
+    with pytest.raises(SweepPrepError, match="non-directory"):
+        prepare_sweep(
+            repo,
+            out_path=victim_file / ".." / "other_from_reg.md",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+    assert not other_from_reg.exists()
+
+    # 12. Case-variant repo path on case-insensitive filesystems (macOS APFS, Windows NTFS)
+    alt_case_repo = repo.parent / repo.name.upper()
+    if alt_case_repo.exists() and os.path.samefile(repo, alt_case_repo):
+        with pytest.raises(SweepPrepError, match="symlink"):
+            prepare_sweep(
+                repo,
+                out_path=alt_case_repo / "escape_dir" / "bundle.md",
+                home_dir=home,
+                disk_usage_fn=_AMPLE_DISK,
+            )
+        assert not (outside_dir / "bundle.md").exists()
+
+        rep_case = prepare_sweep(
+            repo,
+            out_path=alt_case_repo / "artifacts" / "bundle_case.md",
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+        expected_case = (repo / "artifacts" / "bundle_case.md").resolve()
+        assert rep_case.bundle_path == expected_case
+        assert expected_case.is_file()
+
+    # 13. Windows extended-length \\?\ prefix cannot bypass in-repo symlink blocking
+    if os.name == "nt":
+        win_repo_str = str(repo.resolve()).removeprefix("\\\\?\\")
+        win_ext_escape = f"\\\\?\\{win_repo_str}\\escape_dir\\bundle.md"
+        with pytest.raises(SweepPrepError, match="symlink"):
+            prepare_sweep(
+                repo,
+                out_path=win_ext_escape,
+                home_dir=home,
+                disk_usage_fn=_AMPLE_DISK,
+            )
+        assert not (outside_dir / "bundle.md").exists()
+
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX literal backslash filenames")
 def test_posix_backslash_filenames_not_falsely_exempt(tmp_path: Path) -> None:

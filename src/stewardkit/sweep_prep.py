@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from typing import Any
 
@@ -16,6 +17,7 @@ from stewardkit.config import (
     ConfigError,
     WorkflowConfig,
     _atomic_write_text,
+    _is_symlink_loop_error,
     _strip_win_extended_prefix,
     assert_contained_path,
     load_config,
@@ -505,12 +507,30 @@ def _is_symlink_or_junction(path: Path) -> bool:
     )
 
 
+def _find_repo_ancestor(path: Path, resolved_repo: Path) -> Path | None:
+    if path.is_relative_to(resolved_repo):
+        return resolved_repo
+    for anc in (path, *path.parents):
+        try:
+            if _is_symlink_or_junction(anc):
+                continue
+            if os.path.samefile(anc, resolved_repo):
+                return anc
+        except OSError:
+            continue
+    return None
+
+
 def _split_walk_anchor(path: Path, default_base: Path) -> tuple[Path, tuple[str, ...]]:
     if path.is_absolute():
         return Path(path.anchor), path.parts[1:]
     if os.name == "nt" and (path.drive or path.root):
         if path.drive:
-            drive_cwd = resolve_path_strict_cycles(Path(os.path.abspath(path.drive)))
+            drive_cwd = Path(
+                _strip_win_extended_prefix(
+                    str(resolve_path_strict_cycles(Path(os.path.abspath(path.drive))))
+                )
+            )
             return drive_cwd, path.parts[1:]
         return Path(default_base.drive + path.root), path.parts[1:]
     return default_base, path.parts
@@ -521,14 +541,18 @@ def _write_bundle_safely(out_path: Path | str, repo_root: Path, bundle_markdown:
     if isinstance(out_path, str) and not out_path.strip():
         raise SweepPrepError("output path must be non-empty")
 
-    raw_out = Path(out_path).expanduser()
+    raw_out = Path(_strip_win_extended_prefix(str(Path(out_path).expanduser())))
     try:
-        resolved_repo = resolve_path_strict_cycles(repo_root)
+        resolved_repo = Path(
+            _strip_win_extended_prefix(str(resolve_path_strict_cycles(repo_root)))
+        )
     except (OSError, RuntimeError) as exc:
         raise SweepPrepError(f"unable to resolve repository root {repo_root}: {exc}") from exc
 
     try:
-        cwd_resolved = resolve_path_strict_cycles(Path.cwd())
+        cwd_resolved = Path(
+            _strip_win_extended_prefix(str(resolve_path_strict_cycles(Path.cwd())))
+        )
         current, initial_parts = _split_walk_anchor(raw_out, cwd_resolved)
     except (OSError, RuntimeError) as exc:
         raise SweepPrepError(f"unable to resolve output path {raw_out}: {exc}") from exc
@@ -541,8 +565,31 @@ def _write_bundle_safely(out_path: Path | str, repo_root: Path, bundle_markdown:
         if part in {"", "."}:
             continue
         if part == "..":
+            try:
+                cur_st = os.stat(current)
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                raise SweepPrepError(
+                    f"cannot traverse parent '..' from non-directory path: {current}"
+                ) from exc
+            except OSError as exc:
+                raise SweepPrepError(f"unable to inspect output path {current}: {exc}") from exc
+            if not stat.S_ISDIR(cur_st.st_mode):
+                raise SweepPrepError(
+                    f"cannot traverse parent '..' from non-directory path: {current}"
+                )
             current = current.parent
             continue
+
+        try:
+            cur_st = os.stat(current)
+        except FileNotFoundError:
+            cur_st = None
+        except NotADirectoryError as exc:
+            raise SweepPrepError(f"path component is not a directory: {current}") from exc
+        except OSError as exc:
+            raise SweepPrepError(f"unable to inspect output path {current}: {exc}") from exc
+        if cur_st is not None and not stat.S_ISDIR(cur_st.st_mode):
+            raise SweepPrepError(f"path component is not a directory: {current}")
 
         candidate = current / part
         try:
@@ -550,7 +597,7 @@ def _write_bundle_safely(out_path: Path | str, repo_root: Path, bundle_markdown:
         except OSError as exc:
             raise SweepPrepError(f"unable to inspect output path {candidate}: {exc}") from exc
 
-        inside_repo = current.is_relative_to(resolved_repo)
+        inside_repo = _find_repo_ancestor(current, resolved_repo) is not None
         is_final_leaf = not any(p not in {"", "."} for p in pending)
 
         if is_link:
@@ -560,6 +607,23 @@ def _write_bundle_safely(out_path: Path | str, repo_root: Path, bundle_markdown:
                 )
             if is_final_leaf:
                 raise SweepPrepError(f"refusing to write bundle through symlink: {candidate}")
+
+            try:
+                link_st = os.stat(candidate)
+            except OSError as exc:
+                if _is_symlink_loop_error(exc):
+                    raise SweepPrepError(
+                        f"symlink loop detected in output path: {out_path}"
+                    ) from exc
+                if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                    raise SweepPrepError(
+                        f"refusing to traverse dangling or non-directory symlink: {candidate}"
+                    ) from exc
+                raise SweepPrepError(f"unable to inspect symlink {candidate}: {exc}") from exc
+            if not stat.S_ISDIR(link_st.st_mode):
+                raise SweepPrepError(
+                    f"refusing to traverse dangling or non-directory symlink: {candidate}"
+                )
 
             symlink_hops += 1
             if symlink_hops > _MAX_SYMLINK_HOPS:
@@ -576,7 +640,10 @@ def _write_bundle_safely(out_path: Path | str, repo_root: Path, bundle_markdown:
             pending.extendleft(reversed(target_parts))
             continue
 
-        current = candidate
+        try:
+            current = Path(_strip_win_extended_prefix(str(candidate.resolve(strict=True))))
+        except (OSError, RuntimeError):
+            current = candidate
 
     try:
         if _is_symlink_or_junction(current):
@@ -592,7 +659,9 @@ def _write_bundle_safely(out_path: Path | str, repo_root: Path, bundle_markdown:
     except OSError as exc:
         raise SweepPrepError(f"unable to inspect output path {current}: {exc}") from exc
 
-    if current.is_relative_to(resolved_repo):
+    matched_repo_anc = _find_repo_ancestor(current, resolved_repo)
+    if matched_repo_anc is not None:
+        current = resolved_repo / current.relative_to(matched_repo_anc)
         try:
             current = assert_contained_path(current, resolved_repo, allow_symlinks=False)
         except ConfigError as exc:
