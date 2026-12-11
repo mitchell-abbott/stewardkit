@@ -12,6 +12,7 @@ import tomllib
 from typing import Any
 
 from stewardkit import __version__
+from stewardkit.check_bar import CheckBarError, run_check_bar
 from stewardkit.config import (
     CONFIG_FILENAME,
     DEFAULT_SPECIALIST_CATALOG,
@@ -428,6 +429,7 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
                                 "test_name": dr.test_name,
                                 "line": dr.line,
                                 "doc_ref": dr.doc_ref,
+                                "language": dr.language,
                             }
                             for dr in doc_readers
                         ],
@@ -492,6 +494,7 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
                         "test_name": dr.test_name,
                         "line": dr.line,
                         "doc_ref": dr.doc_ref,
+                        "language": dr.language,
                     }
                     for dr in report.doc_readers
                 ],
@@ -545,6 +548,91 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
                 f"{SUPPORTED_LANGUAGE_SUMMARY} (disable parity checks via bar.require_tests_doc_parity = false)",
             )
         )
+    _print_table(rows)
+    return 0 if report.ok else 1
+
+
+def _cmd_check_bar(args: argparse.Namespace) -> int:
+    try:
+        repo = find_repo_root(Path(args.repo))
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        report = run_check_bar(
+            repo_root=repo,
+            base_ref=args.base,
+            allow_protected=args.allow_protected,
+            home_dir=home_dir,
+        )
+    except (CheckBarError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("check-bar", exc, as_json=args.json)
+
+    if args.json:
+        _emit_json(
+            {
+                "ok": report.ok,
+                "mode": report.mode,
+                "repo": str(report.repo_root),
+                "base_ref": report.base_ref,
+                "allow_protected": report.allow_protected,
+                "checks": [
+                    {"name": c.name, "status": c.status, "detail": c.detail}
+                    for c in report.checks
+                ],
+                "protected_violations": list(report.protected_violations),
+                "doc_readers": [
+                    {
+                        "file": dr.file,
+                        "test_name": dr.test_name,
+                        "line": dr.line,
+                        "doc_ref": dr.doc_ref,
+                        "language": dr.language,
+                    }
+                    for dr in report.doc_readers
+                ],
+                "figure_violations": [
+                    {
+                        "file": fv.file,
+                        "line": fv.line,
+                        "match": fv.match,
+                        "reason": fv.reason,
+                        "excerpt": fv.excerpt,
+                    }
+                    for fv in report.figure_violations
+                ],
+                "parse_errors": list(report.parse_errors),
+            }
+        )
+        return 0 if report.ok else 1
+
+    rows: list[tuple[str, str, str]] = [
+        (c.status, c.name, _sanitize_terminal_text(c.detail)) for c in report.checks
+    ]
+    prot_row_status = "WARN" if report.allow_protected else "FAIL"
+    for path in report.protected_violations:
+        rows.append((prot_row_status, "protected_file", _sanitize_terminal_text(path)))
+    for dr in report.doc_readers:
+        rows.append(
+            (
+                "FAIL",
+                "doc_reader",
+                _sanitize_terminal_text(
+                    f"{dr.file}::{dr.test_name} (line {dr.line}, {dr.language}) reads {dr.doc_ref}"
+                ),
+            )
+        )
+    for fv in report.figure_violations:
+        rows.append(
+            (
+                "FAIL",
+                "figure_violation",
+                _sanitize_terminal_text(
+                    f"{fv.file}:{fv.line} [{fv.reason}] {fv.match!r} — {fv.excerpt}"
+                ),
+            )
+        )
+    for err in report.parse_errors:
+        rows.append(("FAIL", "parse_error", _sanitize_terminal_text(err)))
     _print_table(rows)
     return 0 if report.ok else 1
 
@@ -1588,12 +1676,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tests.add_argument(
         "--no-doc-reader-check",
         action="store_true",
-        help="Skip scanning Python tests for repo Markdown doc file reads.",
+        help="Skip scanning tests across supported languages for repo Markdown doc file reads.",
     )
     p_tests.add_argument(
         "--doc-readers-only",
         action="store_true",
-        help="Run only the Python doc-reader check without requiring .stewardkit.toml or docs/tests.md.",
+        help="Run only the universal doc-reader check without requiring .stewardkit.toml or docs/tests.md.",
     )
     p_tests.add_argument(
         "--json",
@@ -1601,6 +1689,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output test parity results as JSON.",
     )
     p_tests.set_defaults(func=_cmd_check_tests)
+
+    # check-bar
+    p_bar = sub.add_parser(
+        "check-bar",
+        help="Verify Bar gates: protected_files, universal doc_readers, and no_test_figures_in_docs.",
+    )
+    p_bar.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_bar.add_argument(
+        "--base",
+        default=None,
+        help="Base git ref to diff against for protected_files (default: configured git.default_branch).",
+    )
+    p_bar.add_argument(
+        "--allow-protected",
+        action="store_true",
+        help="Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.",
+    )
+    p_bar.add_argument("--home", help="Override user home directory.")
+    p_bar.add_argument(
+        "--json",
+        action="store_true",
+        help="Output check-bar results as JSON.",
+    )
+    p_bar.set_defaults(func=_cmd_check_bar)
 
     # nits
     p_nits = sub.add_parser(

@@ -18,12 +18,14 @@ from stewardkit.config import (
     resolve_path_strict_cycles,
 )
 from stewardkit.test_parsers import (
+    ALL_LANGUAGE_ADAPTERS,
     C_FAMILY_ADAPTERS,
     EXTRA_LANGUAGE_ADAPTERS,
     SUPPORTED_LANGUAGE_NAMES,
     SUPPORTED_LANGUAGE_SUMMARY,
     UNSUPPORTED_TEST_FILE_RE,
     DiscoveredFileTests,
+    DocReaderFinding,
     LanguageAdapter,
     discover_bats_tests,
     discover_cobol_tests,
@@ -50,6 +52,7 @@ from stewardkit.test_parsers import (
     discover_terraform_tests,
     discover_vbnet_tests,
     discover_zig_tests,
+    looks_like_doc_ref,
 )
 
 _SKIP_DIRS = frozenset(
@@ -135,16 +138,6 @@ class WrongSectionEntry:
     actual_file: str
     documented_file: str
     doc_line: int
-
-
-@dataclass(frozen=True)
-class DocReaderFinding:
-    """A Python test that reads a repository Markdown doc file instead of testing app behavior."""
-
-    file: str
-    test_name: str
-    line: int
-    doc_ref: str
 
 
 @dataclass
@@ -959,17 +952,7 @@ def _collect_tests_doc_files(doc_path: Path, repo_root: Path) -> list[Path]:
 
 
 def _looks_like_doc_ref(value: str) -> bool:
-    normalized = value.replace("\\", "/").strip()
-    if not normalized or "#" in normalized:
-        return False
-    base = normalized.rsplit("/", 1)[-1]
-    if base in _DOC_BASENAMES:
-        return True
-    if normalized.endswith(".md") and (
-        normalized.startswith("docs/") or "/docs/" in normalized
-    ):
-        return True
-    return False
+    return looks_like_doc_ref(value)
 
 
 def _expr_uses_tmp_anchor(node: ast.AST, tmp_vars: set[str] | frozenset[str] = _TMP_ANCHORS) -> bool:
@@ -1212,6 +1195,39 @@ def _resolve_contained_test_root(repo_root: Path, test_root: str) -> tuple[Path 
     return resolved, None
 
 
+def _match_language_adapter(fpath: Path, rel_posix: str) -> LanguageAdapter | None:
+    """Return the first registered `LanguageAdapter` matching `fpath`, or `None`."""
+    for adapter in ALL_LANGUAGE_ADAPTERS:
+        if adapter.matches_file(fpath, rel_posix):
+            return adapter
+    return None
+
+
+def scan_python_file_for_doc_readers(fpath: Path, rel_file: str) -> list[DocReaderFinding]:
+    """Scan one Python test file via AST for reads of repository Markdown docs."""
+    tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+    module_doc_vars: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            ref = _extract_doc_ref(node.value, module_doc_vars)
+            if ref:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        module_doc_vars[target.id] = ref
+
+    findings: list[DocReaderFinding] = []
+    for test_name, func_node in _iter_python_tests(tree):
+        findings.extend(
+            _scan_function_for_doc_readers(
+                rel_file,
+                test_name,
+                func_node,
+                module_doc_vars,
+            )
+        )
+    return findings
+
+
 def find_doc_reader_tests(
     repo_root: Path,
     test_roots: Sequence[str] = ("tests",),
@@ -1219,7 +1235,7 @@ def find_doc_reader_tests(
     *,
     parse_errors: list[str] | None = None,
 ) -> list[DocReaderFinding]:
-    """Flag Python tests that open/read repo Markdown docs (README, docs/*.md, GEMINI/AGENTS/CLAUDE)."""
+    """Flag tests across all supported languages that read repo Markdown docs."""
     root = resolve_path_strict_cycles(Path(repo_root).expanduser())
     findings: list[DocReaderFinding] = []
     visited_files: set[str] = set()
@@ -1236,8 +1252,6 @@ def find_doc_reader_tests(
         for dirpath, dirnames, filenames in os.walk(abs_root):
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
             for fname in sorted(filenames):
-                if not _is_python_test_file(fname):
-                    continue
                 fpath = Path(dirpath) / fname
                 rel_file = fpath.relative_to(root).as_posix()
                 if rel_file in visited_files:
@@ -1247,35 +1261,23 @@ def find_doc_reader_tests(
                     continue
                 if not _is_contained_regular_file(fpath, root):
                     continue
+                adapter = _match_language_adapter(fpath, rel_file)
+                if (
+                    adapter is None
+                    or adapter.doc_reader_mode == "non_file_io_dsl"
+                    or adapter.check_doc_readers is None
+                ):
+                    continue
                 try:
-                    tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+                    findings.extend(adapter.check_doc_readers(fpath, rel_file))
                 except SyntaxError as exc:
                     if parse_errors is not None:
-                        parse_errors.append(f"{rel_file}: Python syntax error: {exc}")
+                        parse_errors.append(f"{rel_file}: {adapter.name} syntax error: {exc}")
                     continue
                 except (UnicodeDecodeError, OSError) as exc:
                     if parse_errors is not None:
                         parse_errors.append(f"{rel_file}: unable to decode UTF-8: {exc}")
                     continue
-
-                module_doc_vars: dict[str, str] = {}
-                for node in tree.body:
-                    if isinstance(node, ast.Assign):
-                        ref = _extract_doc_ref(node.value, module_doc_vars)
-                        if ref:
-                            for target in node.targets:
-                                if isinstance(target, ast.Name):
-                                    module_doc_vars[target.id] = ref
-
-                for test_name, func_node in _iter_python_tests(tree):
-                    findings.extend(
-                        _scan_function_for_doc_readers(
-                            rel_file,
-                            test_name,
-                            func_node,
-                            module_doc_vars,
-                        )
-                    )
     return findings
 
 
