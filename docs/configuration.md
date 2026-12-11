@@ -1,6 +1,6 @@
 # Configuration & CLI Reference
 
-Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all twelve CLI subcommands.
+Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all thirteen CLI subcommands.
 
 For a quick introduction and install guide, see [README.md](../README.md). For implementation internals, see [docs/how-it-works.md](how-it-works.md).
 
@@ -227,7 +227,7 @@ Place an optional, gitignored `.stewardkit.local.toml` beside `.stewardkit.toml`
 ### Git Hygiene, CI Isolation, & Global Mode Behavior
 
 - **Git ignore hygiene:** Run `stewardkit init --update-gitignore` to idempotently add `.stewardkit.local.toml` to `.gitignore` (or add it to `.git/info/exclude` if you cannot edit `.gitignore`). `.stewardkit.local.toml` is also included in `DEFAULT_BLOCKED_STAGED_GLOBS`, so `stewardkit doctor` **fails** `git_hygiene` if it is staged or tracked in git and **warns** if it exists on disk without being gitignored.
-- **CI isolation (`include_local=False`, `include_user=False`):** `stewardkit sync`, `stewardkit uninstall-repo`, `stewardkit check-tests`, and `stewardkit nits` load shared `.stewardkit.toml` only. Even a broken or locked `.stewardkit.local.toml` cannot cause sync drift or break CI parity or nits checks.
+- **CI isolation (`include_local=False`, `include_user=False`):** `stewardkit sync`, `stewardkit uninstall-repo`, `stewardkit check-tests`, `stewardkit nits`, and `stewardkit scaffold-ci` load shared `.stewardkit.toml` only. Even a broken or locked `.stewardkit.local.toml` cannot cause sync drift or break CI parity, nits, or workflow scaffolding checks.
 - **Fail-closed validation:** Shared `.stewardkit.toml` is validated completely before `.stewardkit.local.toml` overrides are merged, so valid local overrides never mask an invalid shared config.
 - **Global Mode Layer 4:** Even in a repository without `.stewardkit.toml`, placing an untracked `.stewardkit.local.toml` (ignored via `.git/info/exclude`) applies Layer 4 overrides on top of user-level defaults.
 
@@ -384,12 +384,12 @@ stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs
 
 ## 6. Complete CLI Reference
 
-The `stewardkit` console entry point (`stewardkit --version`) exposes twelve subcommands. All twelve subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
+The `stewardkit` console entry point (`stewardkit --version`) exposes thirteen subcommands. All thirteen subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
 
 ### Upward Repository Discovery
 
 All repo-scoped commands accept an optional repo path defaulting to `.` (`[repo]` positional argument, or `--repo <dir>` on `skills match`):
-- **`config`, `sync`, `uninstall-repo`, `check-tests`, `check-bar`, `doctor`, `sweep-prep`, and `skills` (`list [repo]`, `match --repo`)** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
+- **`config`, `sync`, `uninstall-repo`, `check-tests`, `check-bar`, `scaffold-ci`, `doctor`, `sweep-prep`, and `skills` (`list [repo]`, `match --repo`)** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
 - **`init` and `nits`** always target the exact requested directory so nested packages can be initialized and maintained independently.
 
 ### 1. `stewardkit install-global`
@@ -410,7 +410,7 @@ Install or cleanly remove global plugin assets, workflow skills, and optional gl
 
 ### 2. `stewardkit init [repo]`
 
-Initialize `.stewardkit.toml`, managed harness shims, optional `.gitignore` entry, and optional starter docs. Fails closed if `.stewardkit.toml` already exists unless `--force` is passed.
+Initialize `.stewardkit.toml`, managed harness shims, optional `.gitignore`/`.gitattributes` entries, optional starter docs, and optional GitHub Actions CI workflow. Fails closed if `.stewardkit.toml` already exists unless `--force` is passed.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -440,6 +440,7 @@ Initialize `.stewardkit.toml`, managed harness shims, optional `.gitignore` entr
 | `--nits-dir <dir>` | `docs/nits` | Categorized nits directory (`""` disables). |
 | `--test-roots <dir ...>` | `tests` | Repo-relative test roots (comma- or space-separated; `"."` allowed). |
 | `--scaffold-docs` | `false` | Create missing starter docs without overwriting existing ones (`light`: intent + how-it-works; `standard`/`strict`: adds findings—using per-branch `README.md` when directory-configured—plus nits README when enabled; adds tests doc only when parity is enabled). |
+| `--scaffold-ci` | `false` | Also generate hardened, SHA-pinned `.github/workflows/stewardkit-ci.yml` (pre-validates branch name and `.github`/`.github/workflows` symlink containment before writing `.stewardkit.toml`; overwrites an existing workflow only when `--force` is also passed). |
 | `--update-gitignore` | `false` | Idempotently append `.stewardkit.local.toml` to `.gitignore` (preserves `CRLF` and POSIX mode; blocks symlinks). |
 | `--update-gitattributes` | `false` | Idempotently append `<nits_dir>/*.md merge=union` to `.gitattributes` (preserves existing custom `merge=` drivers, `CRLF`, and POSIX mode; blocks symlinks/non-files/non-UTF-8; skipped when `nits_dir = ""`). |
 | `--full` | `false` | Materialize all 8 profile-governed keys explicitly instead of minimal TOML. |
@@ -701,3 +702,31 @@ Run deterministic static Bar enforcement across Project Mode and zero-footprint 
 #### JSON Output Fields (`--json`)
 
 `ok`, `mode`, `repo`, `base_ref`, `allow_protected`, `checks` (`[{name, status, detail}]`), `protected_violations` (`[path]`), `doc_readers` (`[{file, test_name, line, doc_ref, language}]`), `figure_violations` (`[{file, line, match, reason, excerpt}]`), `parse_errors`.
+
+### 13. `stewardkit scaffold-ci [repo]`
+
+Generate hardened, SHA-pinned, least-privilege, `persist-credentials: false`, expression-injection-free GitHub Actions CI workflows for a Project Mode repository (loads shared `.stewardkit.toml` only with `include_local=False, include_user=False`). Enforces Project Mode (never writes in Global or Excluded Mode—fails closed when `.stewardkit.toml` is missing), validates the base branch against the strict ASCII allowlist `[A-Za-z0-9._/-]+`, pre-validates `.github`, `.github/workflows`, and workflow target paths against symlinks and non-directory/non-regular-file targets before any I/O, and preserves customized workflow files unless `--force` is passed.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
+| `--with-check-bar` | `false` | Include an automated `uvx stewardkit check-bar --base "origin/${BASE_BRANCH}" --json` step in `.github/workflows/stewardkit-ci.yml` (enables `fetch-depth: 0` on checkout and avoids duplicating `--doc-readers-only` when parity is disabled). |
+| `--with-sync-nits` | `false` | Also generate `.github/workflows/stewardkit-sync-nits.yml` for one-way nits-to-Issues sync on merged same-repo PRs touching `<nits_dir>/**` and base-branch `workflow_dispatch` (fails closed before writing anything if `docs.nits_dir` is disabled `""`). |
+| `--base-branch <name>` | configured `git.default_branch` | Override the base branch used in workflow triggers, concurrency guards, and `check-bar` / `workflow_dispatch` checks (validated strictly before embedding in YAML). |
+| `--force` | `false` | Overwrite existing workflow files when rendered content differs (default skips modified files cleanly without clobbering). |
+| `--dry-run` | `false` | Preview planned workflow actions (`created`, `updated`, `unchanged`, `skipped`) without writing files or creating `.github/workflows`. |
+| `--json` | `false` | Emit structured JSON output. |
+
+#### Generated Workflow Paths
+
+- **`.github/workflows/stewardkit-ci.yml`** *(always generated)*: Uses top-level `permissions: { contents: read }`, SHA-pinned `actions/checkout` (`persist-credentials: false`, plus `fetch-depth: 0` with `--with-check-bar`) and `astral-sh/setup-uv` (`enable-cache: true`), `timeout-minutes: 10`, concurrency cancellation for non-base refs, and zero `${{ }}` expression interpolation inside `run:` blocks. Runs `uvx stewardkit sync --check --json`, `uvx stewardkit doctor --allow-missing-specialists --json`, `uvx stewardkit check-tests --json` (when `bar.require_tests_doc_parity = true`) or `uvx stewardkit check-tests --doc-readers-only --json` (when parity is `false`, `tests.check_doc_readers = true`, and `--with-check-bar` is not set), plus env-bound `uvx stewardkit check-bar --base "origin/${BASE_BRANCH}" --json` when `--with-check-bar` is passed.
+- **`.github/workflows/stewardkit-sync-nits.yml`** *(when `--with-sync-nits` is passed)*: Uses `permissions: { contents: read, issues: write }`, serialized `concurrency: { group: stewardkit-sync-nits, cancel-in-progress: false }`, SHA-pinned `actions/checkout` (`persist-credentials: false`) and `astral-sh/setup-uv`, job-level `if:` restricting execution to merged same-repo PRs (`pull_request` `types: [closed]` on `<nits_dir>/**`) or base-branch `workflow_dispatch` (with `backfill_closed` and `dry_run` boolean inputs passed via `env:`), and runs `uvx stewardkit nits sync-github --repo "$GITHUB_REPOSITORY" --include-archive --no-write`.
+
+#### Exit Codes
+
+- **`0`**: Workflow scaffolding (or `--dry-run` preview) succeeded—including when existing workflows are `unchanged` or `skipped` without `--force`.
+- **`1`**: Validation, Project Mode, containment, or I/O error (`ScaffoldCIError`, `ConfigError`, `MarkerError`, missing `.stewardkit.toml`, invalid `--base-branch`, disabled `docs.nits_dir` with `--with-sync-nits`, or symlinked/invalid `.github` / `.github/workflows` / workflow paths).
+
+#### JSON Output Fields (`--json`)
+
+`ok`, `repo`, `base_branch`, `dry_run`, `force`, `actions` (`[{path, action, byte_size, detail}]`, where `action` is `"created"`, `"updated"`, `"unchanged"`, or `"skipped"`).
