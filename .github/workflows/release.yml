@@ -51,7 +51,7 @@ jobs:
             exit 1
           fi
           if [ "$HAS_APP_ID" != "true" ] || [ "$HAS_APP_KEY" != "true" ]; then
-            echo "::error::Missing required GitHub App secrets in 'release' environment: RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY (App installed on ${GITHUB_REPOSITORY} with Contents: Read and write, Pull requests: Read and write; added as Integration bypass actor on branch rulesets)."
+            echo "::error::Missing required GitHub App secrets in 'release' environment: RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY (App installed on ${GITHUB_REPOSITORY} with Contents: Read and write; added as Integration bypass actor on branch rulesets)."
             exit 1
           fi
           echo "Verified: release/next branch and RELEASE_APP_ID / RELEASE_APP_PRIVATE_KEY secrets are configured."
