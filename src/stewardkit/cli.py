@@ -48,6 +48,7 @@ from stewardkit.installer import (
 )
 from stewardkit.markers import MarkerError
 from stewardkit.nits import NitsError, archive_nits, sync_nits_github
+from stewardkit.skills import SkillsError, discover_skills, match_skills
 from stewardkit.sweep_prep import SweepPrepError, prepare_sweep
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_SUMMARY,
@@ -999,6 +1000,157 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _single_line_truncate(text: str, max_len: int = 80) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 3].rstrip() + "..."
+
+
+def _cmd_skills_list(args: argparse.Namespace) -> int:
+    try:
+        repo = find_repo_root(Path(args.repo))
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        harnesses = _flatten_csv(args.harness)
+        inventory = discover_skills(
+            repo_root=repo,
+            harnesses=harnesses,
+            home_dir=home_dir,
+            include_managed=args.include_managed,
+        )
+    except (SkillsError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("skills list", exc, as_json=args.json)
+
+    if args.json:
+        _emit_json(
+            {
+                "ok": True,
+                "count": len(inventory.skills),
+                "harnesses_scanned": list(inventory.harnesses_scanned),
+                "require_specialist_skills": inventory.require_specialist_skills,
+                "recommended_specialist_catalog": inventory.recommended_specialist_catalog,
+                "warnings": list(inventory.warnings),
+                "skills": [
+                    {
+                        "name": s.name,
+                        "dir_name": s.dir_name,
+                        "category": s.category,
+                        "description": s.description,
+                        "path": str(s.path),
+                        "harnesses": list(s.harnesses),
+                        "managed": s.managed,
+                    }
+                    for s in inventory.skills
+                ],
+            }
+        )
+        return 0
+
+    rows: list[tuple[str, str, str]] = []
+    if inventory.skills:
+        for skill in inventory.skills:
+            desc = _single_line_truncate(skill.description, 80)
+            detail = f"{desc} ({skill.path})" if desc else str(skill.path)
+            rows.append((skill.name, ",".join(skill.harnesses), detail))
+        rows.append(
+            (
+                "INFO",
+                "summary",
+                f"{len(inventory.skills)} skill(s) across "
+                f"{len(inventory.harnesses_scanned)} harness(es)",
+            )
+        )
+    else:
+        msg = (
+            f"no specialist skills found across "
+            f"{len(inventory.harnesses_scanned)} harness(es)"
+        )
+        if inventory.require_specialist_skills:
+            msg += " (require_specialist_skills = true)"
+        if inventory.recommended_specialist_catalog:
+            msg += f"; recommended catalog: {inventory.recommended_specialist_catalog}"
+        rows.append(("INFO", "skills", msg))
+
+    for warning in inventory.warnings:
+        rows.append(("WARN", "warning", warning))
+    _print_table(rows)
+    return 0
+
+
+def _cmd_skills_match(args: argparse.Namespace) -> int:
+    try:
+        query = " ".join(args.query)
+        if not query.strip():
+            raise SkillsError("query must be non-empty")
+        if args.limit < 1:
+            raise SkillsError("limit must be >= 1")
+        repo = find_repo_root(Path(args.repo))
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        harnesses = _flatten_csv(args.harness)
+        inventory = discover_skills(
+            repo_root=repo,
+            harnesses=harnesses,
+            home_dir=home_dir,
+            include_managed=False,
+        )
+        matches = match_skills(query, inventory, limit=args.limit)
+    except (SkillsError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("skills match", exc, as_json=args.json)
+
+    if args.json:
+        _emit_json(
+            {
+                "ok": True,
+                "query": query,
+                "matched": bool(matches),
+                "count": len(matches),
+                "limit": args.limit,
+                "harnesses_scanned": list(inventory.harnesses_scanned),
+                "require_specialist_skills": inventory.require_specialist_skills,
+                "recommended_specialist_catalog": inventory.recommended_specialist_catalog,
+                "warnings": list(inventory.warnings),
+                "matches": [
+                    {
+                        "rank": idx,
+                        "score": m.score,
+                        "matched_tokens": list(m.matched_tokens),
+                        "name": m.skill.name,
+                        "dir_name": m.skill.dir_name,
+                        "category": m.skill.category,
+                        "description": m.skill.description,
+                        "path": str(m.skill.path),
+                        "harnesses": list(m.skill.harnesses),
+                    }
+                    for idx, m in enumerate(matches, start=1)
+                ],
+            }
+        )
+        return 0
+
+    rows: list[tuple[str, str, str]] = []
+    if matches:
+        for idx, m in enumerate(matches, start=1):
+            desc = _single_line_truncate(m.skill.description, 80)
+            detail = f"{m.skill.path} — {desc}" if desc else str(m.skill.path)
+            rows.append((f"#{idx} ({m.score:.2f})", m.skill.name, detail))
+    else:
+        msg = f"no matching specialist skills found for query {query!r}"
+        if inventory.require_specialist_skills:
+            msg += " (require_specialist_skills = true — pause for owner approval)"
+        if inventory.recommended_specialist_catalog:
+            msg += f"; recommended catalog: {inventory.recommended_specialist_catalog}"
+        rows.append(("INFO", "unmatched", msg))
+
+    for warning in inventory.warnings:
+        rows.append(("WARN", "warning", warning))
+    _print_table(rows)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stewardkit",
@@ -1536,6 +1688,76 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output sweep-prep summary as JSON.",
     )
     p_sp.set_defaults(func=_cmd_sweep_prep)
+
+    # skills
+    p_skills = sub.add_parser(
+        "skills",
+        help="Discover installed specialist skills and match tasks deterministically.",
+    )
+    skills_sub = p_skills.add_subparsers(dest="skills_command", required=True)
+
+    p_skills_list = skills_sub.add_parser(
+        "list",
+        help="List installed specialist skills discovered across configured harnesses.",
+    )
+    p_skills_list.add_argument(
+        "repo",
+        nargs="?",
+        default=".",
+        help="Target repository directory (default: .).",
+    )
+    p_skills_list.add_argument(
+        "--harness",
+        action="append",
+        default=None,
+        help="Filter to specific harness ID(s) (repeatable or comma-separated).",
+    )
+    p_skills_list.add_argument("--home", help="Override user home directory.")
+    p_skills_list.add_argument(
+        "--include-managed",
+        action="store_true",
+        help="Include stewardkit's managed workflow skills (steward-*).",
+    )
+    p_skills_list.add_argument(
+        "--json",
+        action="store_true",
+        help="Output discovered skills as JSON.",
+    )
+    p_skills_list.set_defaults(func=_cmd_skills_list)
+
+    p_skills_match = skills_sub.add_parser(
+        "match",
+        help="Deterministically match a task or domain query against installed specialist skills.",
+    )
+    p_skills_match.add_argument(
+        "query",
+        nargs="+",
+        help="Task or domain query to match (quoted or unquoted words).",
+    )
+    p_skills_match.add_argument(
+        "--repo",
+        default=".",
+        help="Target repository directory (default: .).",
+    )
+    p_skills_match.add_argument(
+        "--limit",
+        type=int,
+        default=5,
+        help="Maximum number of ranked matches to return (default: 5).",
+    )
+    p_skills_match.add_argument(
+        "--harness",
+        action="append",
+        default=None,
+        help="Filter to specific harness ID(s) (repeatable or comma-separated).",
+    )
+    p_skills_match.add_argument("--home", help="Override user home directory.")
+    p_skills_match.add_argument(
+        "--json",
+        action="store_true",
+        help="Output ranked matches as JSON.",
+    )
+    p_skills_match.set_defaults(func=_cmd_skills_match)
 
     return parser
 

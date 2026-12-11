@@ -28,7 +28,7 @@ Check effective `profile` and `orchestration_mode` (`auto` | `subagents` | `sing
 
 #### Subagent Delegation (when active)
 
-- **Installed-skill binding (`require_specialist_skills`):** Bind every delegated task (any domain) to a matched user-installed specialist `SKILL.md` (distinct specialist for triage; never copy to repos); never stretch an unrelated skill or silently fall back to a generic subagent.
+- **Installed-skill binding (`require_specialist_skills`):** Bind every delegated task (any domain) to a matched user-installed specialist `SKILL.md` (discover via `stewardkit skills list` / `stewardkit skills match <query>`; distinct specialist for triage; never copy to repos); never stretch an unrelated skill or silently fall back to a generic subagent.
 - **Missing domain specialist:** Always warn owner (name domain; suggest `recommended_specialist_catalog` if set): pause for approval if `require_specialist_skills = true` (`strict` default); warn explicitly before any fallback if `false` (`light`/`standard`, never silent).
 - **Load-on-entry & citation:** Pass exact `SKILL.md` path in brief/prompt; require reading first and citing `Loaded skill: <name> (<path>)`. Lead verifies replies; uncited replies are incomplete.
 - **Read-only / shell-less subagent handoff:** Always pass `git diff --stat` + full `git diff <default_branch>..HEAD` (inline or scratchpad), any needed repo-wide grep/file-list outputs, and `"Do not attempt to read .git/; the complete frozen diff is provided below."` upfront; never ask a shell-less subagent to run git/grep commands or inspect `.git/`.
