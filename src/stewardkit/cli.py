@@ -60,7 +60,7 @@ from stewardkit.installer import (
 )
 from stewardkit.markers import MarkerError
 from stewardkit.nits import NitsError, add_nit, archive_nits, sync_nits_github
-from stewardkit.prescreens import PrescreenFinding
+from stewardkit.prescreens import PrescreenFinding, redact_secrets_in_text
 from stewardkit.scaffold_ci import ScaffoldCIError, scaffold_ci as run_scaffold_ci
 from stewardkit.skills import (
     DiffSkillRouting,
@@ -900,7 +900,7 @@ def _serialize_prescreen_finding(finding: PrescreenFinding) -> dict[str, Any]:
         "path": finding.path,
         "line": finding.line,
         "summary": finding.summary,
-        "snippet": finding.snippet,
+        "snippet": redact_secrets_in_text(finding.snippet),
     }
 
 
@@ -1670,12 +1670,12 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                 if b_report.test_run is not None:
                     tr = b_report.test_run
                     test_run_payload = {
-                        "command": list(tr.command),
+                        "command": [redact_secrets_in_text(arg) for arg in tr.command],
                         "exit_code": tr.exit_code,
                         "passed": tr.passed,
                         "timed_out": tr.timed_out,
                         "duration_sec": tr.duration_sec,
-                        "output_excerpt": tr.output_excerpt,
+                        "output_excerpt": redact_secrets_in_text(tr.output_excerpt),
                         "truncated": tr.truncated,
                     }
                 _emit_json(
@@ -1809,12 +1809,12 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
         if report.test_result is not None:
             tr = report.test_result
             test_payload = {
-                "command": list(tr.command),
+                "command": [redact_secrets_in_text(arg) for arg in tr.command],
                 "exit_code": tr.exit_code,
                 "passed": tr.passed,
                 "timed_out": tr.timed_out,
                 "duration_sec": tr.duration_sec,
-                "output_excerpt": tr.output_excerpt,
+                "output_excerpt": redact_secrets_in_text(tr.output_excerpt),
                 "truncated": tr.truncated,
             }
         _emit_json(
@@ -1860,7 +1860,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                     {
                         "query": r.query,
                         "source": r.source,
-                        "matches": list(r.matches),
+                        "matches": [redact_secrets_in_text(m) for m in r.matches],
                         "truncated": r.truncated,
                         "timed_out": r.timed_out,
                     }

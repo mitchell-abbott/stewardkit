@@ -681,14 +681,18 @@ def _run_delivery_prescreens(
         "--",
         scope,
     )
-    reviewable_rel: list[str] = []
-    exempt_git: list[str] = []
-    if ns_proc is not None and ns_proc.returncode == 0:
-        reviewable_rel, exempt_git = _partition_diff_paths_z(
-            _decode_utf8(ns_proc.stdout),
-            repo_subpath,
-            exempt_patterns,
+    if ns_proc is None or ns_proc.returncode != 0:
+        err_msg = (
+            _decode_utf8(ns_proc.stderr).strip()
+            if ns_proc is not None
+            else "git unavailable"
         )
+        raise DeliveryError(f"unable to list git diff paths for prescreens: {err_msg}")
+    reviewable_rel, exempt_git = _partition_diff_paths_z(
+        _decode_utf8(ns_proc.stdout),
+        repo_subpath,
+        exempt_patterns,
+    )
 
     diff_text = ""
     if reviewable_rel:
@@ -706,8 +710,14 @@ def _run_delivery_prescreens(
             diff_range,
             *pathspecs,
         )
-        if diff_proc is not None and diff_proc.returncode == 0:
-            diff_text = _decode_utf8(diff_proc.stdout)
+        if diff_proc is None or diff_proc.returncode != 0:
+            err_msg = (
+                _decode_utf8(diff_proc.stderr).strip()
+                if diff_proc is not None
+                else "git unavailable"
+            )
+            raise DeliveryError(f"unable to generate git diff for prescreens: {err_msg}")
+        diff_text = _decode_utf8(diff_proc.stdout)
 
     ps_report = run_static_prescreens(
         root,

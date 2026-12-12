@@ -804,6 +804,16 @@ def _parse_porcelain_untracked_z(raw: str, repo_subpath: str) -> list[tuple[str,
     return untracked
 
 
+def _escape_synthetic_diff_path(path: str) -> str:
+    """Escape control characters in synthetic diff headers so filenames cannot inject diff syntax."""
+    return (
+        path.replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+
+
 def _synthesize_untracked_diff(
     root: Path,
     untracked: Sequence[tuple[str, str]],
@@ -814,17 +824,19 @@ def _synthesize_untracked_diff(
     added_rel_paths: list[str] = []
     total_bytes = 0
 
-    for rel, git_path in untracked[:_MAX_UNTRACKED_DIFF_FILES]:
+    for rel, git_path in untracked:
         if _is_path_exempt(rel, exempt_patterns):
             continue
+        if len(added_rel_paths) >= _MAX_UNTRACKED_DIFF_FILES:
+            break
         added_rel_paths.append(rel)
         if total_bytes >= _MAX_UNTRACKED_TOTAL_BYTES:
             continue
         candidate = root / Path(rel)
         try:
-            if _is_symlink_or_junction(candidate):
-                continue
             contained = assert_contained_path(candidate, root, allow_symlinks=False)
+            if _is_symlink_or_junction(contained):
+                continue
             if not contained.is_file():
                 continue
             remaining = _MAX_UNTRACKED_TOTAL_BYTES - total_bytes
@@ -840,10 +852,14 @@ def _synthesize_untracked_diff(
             lines = lines[:-1]
         if not lines:
             continue
+        safe_git_path = _escape_synthetic_diff_path(git_path)
+        safe_rel_path = _escape_synthetic_diff_path(rel)
+        if exempt_patterns and _is_path_exempt(safe_rel_path, exempt_patterns):
+            safe_git_path = f"{safe_git_path}#untracked"
         header = (
-            f"diff --git a/{git_path} b/{git_path}\n"
+            f"diff --git a/{safe_git_path} b/{safe_git_path}\n"
             f"--- /dev/null\n"
-            f"+++ b/{git_path}\n"
+            f"+++ b/{safe_git_path}\n"
             f"@@ -0,0 +1,{len(lines)} @@\n"
         )
         body = "".join(f"+{ln}\n" for ln in lines)
@@ -948,14 +964,18 @@ def _collect_git_prescreen_inputs(
         "--",
         scope,
     )
-    reviewable_rel: list[str] = []
-    exempt_git: list[str] = []
-    if ns_proc is not None and ns_proc.returncode == 0:
-        reviewable_rel, exempt_git = _partition_diff_paths_z(
-            _decode_utf8(ns_proc.stdout),
-            repo_subpath,
-            exempt_patterns,
+    if ns_proc is None or ns_proc.returncode != 0:
+        err_msg = (
+            _decode_utf8(ns_proc.stderr).strip()
+            if ns_proc is not None
+            else "git unavailable"
         )
+        raise CheckBarError(f"unable to list git diff paths for prescreens: {err_msg}")
+    reviewable_rel, exempt_git = _partition_diff_paths_z(
+        _decode_utf8(ns_proc.stdout),
+        repo_subpath,
+        exempt_patterns,
+    )
 
     diff_text = ""
     if reviewable_rel:
@@ -973,8 +993,14 @@ def _collect_git_prescreen_inputs(
             *diff_target_args,
             *pathspecs,
         )
-        if diff_proc is not None and diff_proc.returncode == 0:
-            diff_text = _decode_utf8(diff_proc.stdout)
+        if diff_proc is None or diff_proc.returncode != 0:
+            err_msg = (
+                _decode_utf8(diff_proc.stderr).strip()
+                if diff_proc is not None
+                else "git unavailable"
+            )
+            raise CheckBarError(f"unable to generate git diff for prescreens: {err_msg}")
+        diff_text = _decode_utf8(diff_proc.stdout)
 
     status_proc = _run_git(
         git_toplevel,
@@ -987,21 +1013,27 @@ def _collect_git_prescreen_inputs(
         "--",
         scope,
     )
-    if status_proc is not None and status_proc.returncode == 0:
-        untracked = _parse_porcelain_untracked_z(_decode_utf8(status_proc.stdout), repo_subpath)
-        if untracked:
-            untracked_diff, untracked_rel = _synthesize_untracked_diff(
-                root, untracked, exempt_patterns
-            )
-            if untracked_diff:
-                if diff_text and not diff_text.endswith("\n"):
-                    diff_text += "\n"
-                diff_text += untracked_diff
-            seen_rel = set(reviewable_rel)
-            for rel in untracked_rel:
-                if rel not in seen_rel:
-                    seen_rel.add(rel)
-                    reviewable_rel.append(rel)
+    if status_proc is None or status_proc.returncode != 0:
+        err_msg = (
+            _decode_utf8(status_proc.stderr).strip()
+            if status_proc is not None
+            else "git unavailable"
+        )
+        raise CheckBarError(f"unable to inspect working tree status for prescreens: {err_msg}")
+    untracked = _parse_porcelain_untracked_z(_decode_utf8(status_proc.stdout), repo_subpath)
+    if untracked:
+        untracked_diff, untracked_rel = _synthesize_untracked_diff(
+            root, untracked, exempt_patterns
+        )
+        if untracked_diff:
+            if diff_text and not diff_text.endswith("\n"):
+                diff_text += "\n"
+            diff_text += untracked_diff
+        seen_rel = set(reviewable_rel)
+        for rel in untracked_rel:
+            if rel not in seen_rel:
+                seen_rel.add(rel)
+                reviewable_rel.append(rel)
 
     return diff_text, reviewable_rel, repo_subpath, exempt_patterns
 

@@ -692,6 +692,7 @@ def _collect_interaction_refs(
                     else:
                         display_line = cleaned
 
+                    display_line = redact_secrets_in_text(display_line)
                     if line_exceeded or len(display_line) > _MAX_GREP_LINE_CHARS:
                         display_line = display_line[:_MAX_GREP_LINE_CHARS] + "..."
 
@@ -942,6 +943,7 @@ def _run_opt_in_tests(
         _MAX_TEST_OUTPUT_BYTES,
         already_truncated=was_stream_truncated,
     )
+    excerpt = redact_secrets_in_text(excerpt)
     result = TestRunResult(
         command=tuple(argv),
         exit_code=exit_code,
@@ -951,7 +953,7 @@ def _run_opt_in_tests(
         output_excerpt=excerpt,
         truncated=truncated,
     )
-    cmd_label = " ".join(argv)
+    cmd_label = redact_secrets_in_text(" ".join(argv))
     if timed_out:
         detail = f"timed out after {test_timeout}s ({cmd_label})"
     elif passed:
@@ -1070,13 +1072,8 @@ def render_handoff_bundle(
     prescreen_findings: Sequence[PrescreenFinding] = (),
 ) -> str:
     """Render the self-contained Frozen Review Handoff Bundle Markdown document."""
-    has_secret_findings = any(f.category == "secret" for f in prescreen_findings)
-    safe_diff_text = redact_secrets_in_text(diff_text) if has_secret_findings else diff_text
-    safe_incremental_diff_text = (
-        redact_secrets_in_text(incremental_diff_text)
-        if has_secret_findings
-        else incremental_diff_text
-    )
+    safe_diff_text = redact_secrets_in_text(diff_text)
+    safe_incremental_diff_text = redact_secrets_in_text(incremental_diff_text)
     wt_label = "clean" if not dirty else f"dirty ({len(dirty_files)} paths)"
     lines: list[str] = [
         "# Frozen Review Handoff Bundle",
@@ -1147,13 +1144,14 @@ def render_handoff_bundle(
             lines.append("| --- | --- | --- | --- | --- | --- |")
             for pf in prescreen_findings:
                 loc = f"{pf.path}:{pf.line}" if pf.line is not None else pf.path
+                safe_snippet = redact_secrets_in_text(pf.snippet)
                 lines.append(
                     f"| {_escape_md_cell(pf.severity)} "
                     f"| {_escape_md_cell(_render_inline_code(pf.category))} "
                     f"| {_escape_md_cell(_render_inline_code(pf.rule_id))} "
                     f"| {_escape_md_cell(_render_inline_code(loc))} "
                     f"| {_escape_md_cell(pf.summary)} "
-                    f"| {_escape_md_cell(_render_inline_code(pf.snippet))} |"
+                    f"| {_escape_md_cell(_render_inline_code(safe_snippet))} |"
                 )
         else:
             lines.append("_No static pre-screen findings._")
@@ -1209,7 +1207,7 @@ def render_handoff_bundle(
         else:
             status_label = "FAIL"
             exit_label = str(test_result.exit_code)
-        cmd_str = " ".join(test_result.command)
+        cmd_str = redact_secrets_in_text(" ".join(test_result.command))
         lines.extend(
             [
                 f"- **Command:** {_render_inline_code(cmd_str)}",
@@ -1220,11 +1218,7 @@ def render_handoff_bundle(
             lines.append("- **Output:** _truncated to last 16 KiB_")
         lines.append("")
         if test_result.output_excerpt:
-            safe_test_excerpt = (
-                redact_secrets_in_text(test_result.output_excerpt)
-                if has_secret_findings
-                else test_result.output_excerpt
-            )
+            safe_test_excerpt = redact_secrets_in_text(test_result.output_excerpt)
             lines.append(_render_fenced_block(safe_test_excerpt, "text"))
         else:
             lines.append("_No command output._")
@@ -1293,9 +1287,7 @@ def render_handoff_bundle(
             )
             lines.append("")
             if ref.matches:
-                ref_body = "\n".join(ref.matches)
-                if has_secret_findings:
-                    ref_body = redact_secrets_in_text(ref_body)
+                ref_body = redact_secrets_in_text("\n".join(ref.matches))
                 lines.append(_render_fenced_block(ref_body, "text"))
             elif ref.timed_out:
                 lines.append("_Matches omitted due to grep query timeout._")
@@ -2075,7 +2067,7 @@ def render_baseline_bundle(
         else:
             status_label = "FAIL"
             exit_label = str(test_run.exit_code)
-        cmd_str = " ".join(test_run.command)
+        cmd_str = redact_secrets_in_text(" ".join(test_run.command))
         lines.extend(
             [
                 f"- **Command:** {_render_inline_code(cmd_str)}",
@@ -2086,7 +2078,7 @@ def render_baseline_bundle(
             lines.append("- **Output:** _truncated to last 16 KiB_")
         lines.append("")
         if test_run.output_excerpt:
-            lines.append(_render_fenced_block(test_run.output_excerpt, "text"))
+            lines.append(_render_fenced_block(redact_secrets_in_text(test_run.output_excerpt), "text"))
         else:
             lines.append("_No command output._")
 

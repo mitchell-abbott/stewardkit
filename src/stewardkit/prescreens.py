@@ -14,11 +14,13 @@ Provides three fast, deterministic static pre-screens integrated into `check-bar
 from __future__ import annotations
 
 import ast
+import bisect
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import io
 from pathlib import Path, PurePosixPath
 import re
+import sys
 import tokenize
 import tomllib
 
@@ -41,34 +43,53 @@ _MAX_SNIPPET_CHARS = 120
 _MAX_PERF_GUARD_WINDOW = 30
 
 # Strictly linear-time regexes (possessive quantifiers / fixed bounds; zero backtracking).
-_HUNK_RANGE_RE = re.compile(r"^@@\s++-[0-9,]++\s++\+(\d++)(?:,\d++)?\s++@@")
+_HUNK_RANGE_RE = re.compile(
+    r"^@@\s++-\d{1,12}(?:,\d{1,12})?\s++\+(\d{1,12})(?:,\d{1,12})?\s++@@"
+)
 _PY_SPEC_CLAUSE_RE = re.compile(
     r"^\s*+(>=|~=|==|>)\s*+(\d{1,2})\.(\d{1,2})"
-    r"(?:\.(\d{1,3}|\*))?+(?:[A-Za-z][A-Za-z0-9._-]{0,15}+)?+\s*+$"
+    r"(?:\.(\d{1,3}|\*))?+(?:\.?[A-Za-z][A-Za-z0-9._-]{0,15}+)?+\s*+$"
 )
 
 _PRIVATE_KEY_HEADER_RE = re.compile(
-    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----"
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----"
 )
 _PRIVATE_KEY_FOOTER_RE = re.compile(
-    r"-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----"
+    r"-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----"
 )
-_GITHUB_CLASSIC_TOKEN_RE = re.compile(r"\b((?:ghp|gho|ghu|ghs|ghr)_)([A-Za-z0-9]{36,}+)\b")
-_GITHUB_PAT_TOKEN_RE = re.compile(r"\b(github_pat_)([A-Za-z0-9_]{22,}+)\b")
-_PYPI_TOKEN_RE = re.compile(r"\b(pypi-)([A-Za-z0-9_-]{32,}+)\b")
-_AWS_ACCESS_KEY_RE = re.compile(r"\b(AKIA|ASIA)([0-9A-Z]{16})\b")
-_SLACK_TOKEN_RE = re.compile(r"\b(xox[baprs]-)([0-9A-Za-z-]{10,}+)\b")
-_STRIPE_LIVE_KEY_RE = re.compile(r"\b([sr]k_live_)([0-9A-Za-z]{20,}+)\b")
-_AI_PROVIDER_KEY_RE = re.compile(r"\b(sk-(?:ant-api\d{2}|proj)-)([A-Za-z0-9_-]{20,}+)\b")
+_GITHUB_CLASSIC_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])((?:ghp|gho|ghu|ghs|ghr)_)([A-Za-z0-9]{36,}+)(?![A-Za-z0-9])"
+)
+_GITHUB_PAT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(github_pat_)([A-Za-z0-9_]{22,}+)(?![A-Za-z0-9_-])"
+)
+_PYPI_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(pypi-)([A-Za-z0-9_-]{32,}+)(?![A-Za-z0-9_-])"
+)
+_AWS_ACCESS_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9])(AKIA|ASIA)([0-9A-Z]{16})(?![A-Za-z0-9])"
+)
+_SLACK_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(xox[baprs]-)([0-9A-Za-z-]{10,}+)(?![A-Za-z0-9_-])"
+)
+_STRIPE_LIVE_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9])([sr]k_live_)([0-9A-Za-z]{20,}+)(?![A-Za-z0-9])"
+)
+_AI_PROVIDER_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9])(sk-(?:ant-api\d{2}|proj)-)([A-Za-z0-9_-]{20,}+)(?![A-Za-z0-9_-])"
+)
 _URL_EMBEDDED_CREDS_RE = re.compile(
-    r"(https?://)([A-Za-z0-9._%+-]{1,64}+):([^/\s@\"'`<>]{8,128}+)@([A-Za-z0-9.-]{1,128}+)"
+    r"((?:https?|postgres(?:ql)?|mysql|redis(?:s)?|mongodb(?:\+srv)?|amqps?)://)"
+    r"([A-Za-z0-9._%+-]{1,64}+):([^/\s@\"'`<>]{8,512}+)@([A-Za-z0-9.-]{1,128}+)"
 )
 
 _PLACEHOLDER_MARKERS: tuple[str, ...] = (
-    "EXAMPLE",
-    "REDACTED",
     "PLACEHOLDER",
+    "REDACTED",
+    "EXAMPLE",
+    "YOUR_",
     "DUMMY",
+    "FAKE",
     "XXXX",
 )
 
@@ -98,10 +119,19 @@ _URL_PLACEHOLDER_PAIRS: frozenset[str] = frozenset(
 _URL_PLACEHOLDER_PASSWORDS: frozenset[str] = frozenset(
     {
         "password",
+        "passwd",
         "changeme",
         "your_password",
         "your-password",
+        "yourpassword",
+        "secret",
         "secret_here",
+        "secrethere",
+        "example",
+        "redacted",
+        "placeholder",
+        "dummy",
+        "fake",
     }
 )
 
@@ -268,23 +298,52 @@ def iter_diff_added_lines(
 
 
 def _is_placeholder_token_body(body: str) -> bool:
-    stripped = body.replace("-", "").replace("_", "")
-    if not stripped or len(set(stripped)) <= 1:
-        return True
     upper = body.upper()
-    return any(marker in upper for marker in _PLACEHOLDER_MARKERS)
+    stripped_upper = upper.replace("-", "").replace("_", "")
+    if not stripped_upper or len(set(stripped_upper)) <= 1:
+        return True
+    if any(upper.startswith(marker) for marker in _PLACEHOLDER_MARKERS):
+        return True
+    reduced = upper
+    for marker in _PLACEHOLDER_MARKERS:
+        reduced = reduced.replace(marker, "")
+    reduced = reduced.replace("-", "").replace("_", "")
+    if reduced != stripped_upper:
+        return len(reduced) < 12 or len(set(reduced)) < 4
+    return False
+
+
+def _is_whole_template_expr(val: str) -> bool:
+    if len(val) < 3:
+        return False
+    if val.startswith("${") and val.endswith("}") and "}" not in val[2:-1]:
+        return True
+    if val.startswith("{{") and val.endswith("}}") and len(val) >= 5 and "}}" not in val[2:-2]:
+        return True
+    if val.startswith("{") and val.endswith("}") and "{" not in val[1:-1] and "}" not in val[1:-1]:
+        return True
+    if val.startswith("<") and val.endswith(">") and ">" not in val[1:-1]:
+        return True
+    if val.startswith("%") and val.endswith("%") and "%" not in val[1:-1]:
+        return True
+    return False
 
 
 def _is_placeholder_url_creds(user: str, password: str, host: str) -> bool:
-    if any(tok in user or tok in password or tok in host for tok in ("${", "{{", "<")):
-        return True
-    if password.startswith("{") and password.endswith("}"):
+    if (
+        _is_whole_template_expr(user)
+        or _is_whole_template_expr(password)
+        or _is_whole_template_expr(host)
+    ):
         return True
     pair = f"{user.lower()}:{password.lower()}"
     if pair in _URL_PLACEHOLDER_PAIRS:
         return True
     pw_lower = password.lower()
-    if pw_lower in _URL_PLACEHOLDER_PASSWORDS or _is_placeholder_token_body(password):
+    pw_compact = pw_lower.replace("-", "").replace("_", "")
+    if not pw_compact or len(set(pw_compact)) <= 1:
+        return True
+    if pw_lower in _URL_PLACEHOLDER_PASSWORDS or pw_compact in _URL_PLACEHOLDER_PASSWORDS:
         return True
     host_clean = host.rstrip(".").lower()
     if host_clean in _URL_PLACEHOLDER_HOSTS:
@@ -380,36 +439,63 @@ def scan_diff_secrets(
     return findings
 
 
+def _redact_pem_line(raw_line: str, in_pem_body: bool) -> tuple[str, bool]:
+    """Redact PEM private key material on a single line while tracking multiline PEM state."""
+    # Reset unterminated PEM blocks ONLY on genuine diff/hunk boundaries (never on `+++ ` / `--- `).
+    if in_pem_body and (
+        raw_line.startswith("diff --git ")
+        or _HUNK_RANGE_RE.match(raw_line) is not None
+    ):
+        in_pem_body = False
+
+    out: list[str] = []
+    pos = 0
+    n = len(raw_line)
+
+    if in_pem_body:
+        fm = _PRIVATE_KEY_FOOTER_RE.search(raw_line, pos)
+        if fm is None:
+            prefix = raw_line[0] if raw_line[:1] in {"+", "-", " "} else ""
+            return f"{prefix}***REDACTED PEM KEY MATERIAL***", True
+        prefix = raw_line[0] if raw_line[:1] in {"+", "-", " "} else ""
+        pre_footer = raw_line[len(prefix) : fm.start()]
+        if pre_footer:
+            out.append(f"{prefix}***REDACTED PEM KEY MATERIAL*** {fm.group(0)}")
+        else:
+            out.append(f"{prefix}{fm.group(0)}")
+        in_pem_body = False
+        pos = fm.end()
+
+    while pos < n:
+        hm = _PRIVATE_KEY_HEADER_RE.search(raw_line, pos)
+        if hm is None:
+            out.append(raw_line[pos:])
+            break
+        out.append(raw_line[pos : hm.start()])
+        fm = _PRIVATE_KEY_FOOTER_RE.search(raw_line, hm.end())
+        if fm is not None:
+            out.append(f"{hm.group(0)} ***REDACTED PEM KEY MATERIAL*** {fm.group(0)}")
+            pos = fm.end()
+        else:
+            out.append(f"{hm.group(0)} (redacted)")
+            in_pem_body = True
+            break
+
+    return "".join(out), in_pem_body
+
+
 def redact_secrets_in_text(text: str) -> str:
     """Redact all detected non-placeholder secret tokens and PEM key bodies from `text`."""
     if not text:
         return text
 
-    # 1. Redact PEM private key blocks line-by-line (preserving diff +/- prefixes).
-    if "PRIVATE KEY-----" in text:
+    # 1. Redact PEM private key blocks line-by-line (handles single-line, multiline, and PGP blocks).
+    if "PRIVATE KEY" in text and "-----" in text:
         out_lines: list[str] = []
         in_pem_body = False
         for raw_line in text.split("\n"):
-            if _PRIVATE_KEY_HEADER_RE.search(raw_line) is not None:
-                in_pem_body = True
-                redacted_hdr = _PRIVATE_KEY_HEADER_RE.sub(
-                    lambda m: f"{m.group(0)} (redacted)", raw_line
-                )
-                out_lines.append(redacted_hdr)
-                continue
-            if in_pem_body:
-                if _PRIVATE_KEY_FOOTER_RE.search(raw_line) is not None:
-                    in_pem_body = False
-                    out_lines.append(raw_line)
-                    continue
-                if raw_line.startswith(("diff --git ", "@@ ", "--- ", "+++ ")):
-                    in_pem_body = False
-                    out_lines.append(raw_line)
-                    continue
-                prefix = raw_line[0] if raw_line[:1] in {"+", "-", " "} else ""
-                out_lines.append(f"{prefix}***REDACTED PEM KEY MATERIAL***")
-                continue
-            out_lines.append(raw_line)
+            redacted_line, in_pem_body = _redact_pem_line(raw_line, in_pem_body)
+            out_lines.append(redacted_line)
         text = "\n".join(out_lines)
 
     # 2. Redact provider tokens.
@@ -479,9 +565,9 @@ def parse_min_python_version(repo_root: Path) -> tuple[int, int] | None:
 
     pyproject = root / "pyproject.toml"
     try:
-        if _is_symlink_or_junction(pyproject):
-            return None
         contained = assert_contained_path(pyproject, root, allow_symlinks=False)
+        if _is_symlink_or_junction(contained):
+            return None
         if not contained.is_file():
             return None
         raw_text = read_regular_utf8_bounded(contained, nofollow=True)
@@ -523,7 +609,8 @@ def _slice_source_utf8(
 
 
 def _compact_snippet(text: str) -> str:
-    collapsed = " ".join(text.split())
+    redacted = redact_secrets_in_text(text)
+    collapsed = " ".join(redacted.split())
     if len(collapsed) <= _MAX_SNIPPET_CHARS:
         return collapsed
     return collapsed[: _MAX_SNIPPET_CHARS - 3].rstrip() + "..."
@@ -591,8 +678,9 @@ def _scan_pep701_violations(
                 fv_slice,
             )
 
-    # 2. Tokenize pass (Python 3.12+ FSTRING_START/END) for PEP 701 same-quote reuse.
+    # 2. Tokenize pass (Python 3.12+ FSTRING_START/MIDDLE/END) for PEP 701 same-quote reuse.
     fstring_start_tok = getattr(tokenize, "FSTRING_START", None)
+    fstring_middle_tok = getattr(tokenize, "FSTRING_MIDDLE", None)
     fstring_end_tok = getattr(tokenize, "FSTRING_END", None)
     if fstring_start_tok is not None and fstring_end_tok is not None:
         stack: list[_FStringFrame] = []
@@ -609,7 +697,7 @@ def _scan_pep701_violations(
             if ttype == fstring_start_tok:
                 delim = tstr.lstrip("rRfFbBuU")
                 for frame in stack:
-                    if frame.brace_depth >= 1 and delim.startswith(frame.quote):
+                    if frame.brace_depth >= 1 and frame.quote in delim:
                         line_src = (
                             raw_lines[line_no - 1]
                             if 1 <= line_no <= len(raw_lines)
@@ -642,10 +730,27 @@ def _scan_pep701_violations(
                     top.brace_depth -= 1
                 continue
 
+            if fstring_middle_tok is not None and ttype == fstring_middle_tok:
+                for frame in stack[:-1]:
+                    if frame.brace_depth >= 1 and frame.quote in tstr:
+                        line_src = (
+                            raw_lines[line_no - 1]
+                            if 1 <= line_no <= len(raw_lines)
+                            else tstr
+                        )
+                        _add(
+                            line_no,
+                            "pep701_fstring_same_quote",
+                            f"PEP 701 nested f-string literal reuses enclosing quote ({frame.quote}) "
+                            f"and is incompatible with Python {min_ver_str}",
+                            line_src,
+                        )
+                        break
+                continue
+
             if ttype == tokenize.STRING:
-                str_delim = tstr.lstrip("rRfFbBuU")
                 for frame in stack:
-                    if frame.brace_depth >= 1 and str_delim.startswith(frame.quote):
+                    if frame.brace_depth >= 1 and frame.quote in tstr:
                         line_src = (
                             raw_lines[line_no - 1]
                             if 1 <= line_no <= len(raw_lines)
@@ -681,6 +786,10 @@ def check_python_compat(
     if effective_min is None:
         return None, []
 
+    # Never invoke ast.parse on an older host Python than the project's target version.
+    if effective_min > sys.version_info[:2]:
+        return effective_min, []
+
     py_paths = [
         p for p in dict.fromkeys(changed_py_paths) if p and p.lower().endswith(".py")
     ]
@@ -695,9 +804,9 @@ def check_python_compat(
             break
         candidate = root / Path(rel_path)
         try:
-            if _is_symlink_or_junction(candidate):
-                continue
             contained = assert_contained_path(candidate, root, allow_symlinks=False)
+            if _is_symlink_or_junction(contained):
+                continue
             if not contained.is_file():
                 continue
             source = read_regular_utf8_bounded(contained, nofollow=True)
@@ -706,10 +815,12 @@ def check_python_compat(
 
         try:
             tree = ast.parse(source, filename=rel_path, feature_version=effective_min)
-        except SyntaxError as exc:
-            err_line = exc.lineno if isinstance(exc.lineno, int) else 1
-            err_text = exc.text.strip() if isinstance(exc.text, str) else ""
-            err_msg = exc.msg or "syntax error"
+        except (SyntaxError, ValueError) as exc:
+            raw_line = getattr(exc, "lineno", None)
+            err_line = raw_line if isinstance(raw_line, int) else 1
+            raw_text = getattr(exc, "text", None)
+            err_text = raw_text.strip() if isinstance(raw_text, str) else ""
+            err_msg = getattr(exc, "msg", None) or str(exc) or "syntax error"
             findings.append(
                 PrescreenFinding(
                     category="python_compat",
@@ -751,8 +862,15 @@ def _is_perf_excluded_path(rel_path: str) -> bool:
     return False
 
 
+def _uint_str_gt(a: str, b: str) -> bool:
+    """Compare two non-negative ASCII decimal strings (`a > b`) without calling `int()`."""
+    na = a.lstrip("0") or "0"
+    nb = b.lstrip("0") or "0"
+    return len(na) > len(nb) or (len(na) == len(nb) and na > nb)
+
+
 def _consume_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool]:
-    """Consume a regex quantifier at `pos` in O(1) time.
+    """Consume a regex quantifier at `pos` in strictly linear time (zero `int()` overflow risk).
 
     Returns `(new_pos, is_variable_repeating, is_possessive)`.
     """
@@ -780,21 +898,34 @@ def _consume_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool]:
         d1_start = j
         while j < n and pattern[j].isdigit():
             j += 1
-        if j == d1_start or j >= n:
+        if j >= n:
             return pos, False, False
-        low = int(pattern[d1_start:j])
-        if pattern[j] == "}":
-            # Exact fixed repetition `{m}` — not variable-length.
-            return j + 1, False, True
-        if pattern[j] != ",":
-            return pos, False, False
-        j += 1
-        d2_start = j
-        while j < n and pattern[j].isdigit():
+        if j == d1_start:
+            # Support upper-bound-only `{,n}` quantifiers (requires at least one digit after ',').
+            if pattern[j] != ",":
+                return pos, False, False
+            low_str = "0"
             j += 1
-        if j >= n or pattern[j] != "}":
-            return pos, False, False
-        high = int(pattern[d2_start:j]) if j > d2_start else None
+            d2_start = j
+            while j < n and pattern[j].isdigit():
+                j += 1
+            if j == d2_start or j >= n or pattern[j] != "}":
+                return pos, False, False
+            high_str: str | None = pattern[d2_start:j]
+        else:
+            low_str = pattern[d1_start:j]
+            if pattern[j] == "}":
+                # Exact fixed repetition `{m}` — not variable-length.
+                return j + 1, False, True
+            if pattern[j] != ",":
+                return pos, False, False
+            j += 1
+            d2_start = j
+            while j < n and pattern[j].isdigit():
+                j += 1
+            if j >= n or pattern[j] != "}":
+                return pos, False, False
+            high_str = pattern[d2_start:j] if j > d2_start else None
         end_pos = j + 1
         is_poss = False
         if end_pos < n and pattern[end_pos] == "+":
@@ -802,7 +933,11 @@ def _consume_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool]:
             is_poss = True
         elif end_pos < n and pattern[end_pos] == "?":
             end_pos += 1
-        is_var_rep = high is None or (high > low and high >= 2)
+        if high_str is None:
+            is_var_rep = True
+        else:
+            norm_high = high_str.lstrip("0") or "0"
+            is_var_rep = norm_high not in {"0", "1"} and _uint_str_gt(norm_high, low_str)
         return end_pos, is_var_rep, is_poss
 
     return pos, False, False
@@ -867,10 +1002,15 @@ def _has_nested_quantifier(pattern: str) -> bool:
                 elif pattern[i + 1 : i + 3] in {"?:", "?=", "?!", "?>"}:
                     i += 3
                 elif pattern[i + 1 : i + 4] == "?P<":
-                    gt = pattern.find(">", i + 4)
-                    i = (gt + 1) if gt != -1 else (i + 4)
+                    j = i + 4
+                    while j < n and (pattern[j].isalnum() or pattern[j] == "_"):
+                        j += 1
+                    i = (j + 1) if (j < n and pattern[j] == ">") else j
                 elif pattern[i + 1 : i + 3] == "?(":
-                    i += 3
+                    j = i + 3
+                    while j < n and (pattern[j].isalnum() or pattern[j] == "_"):
+                        j += 1
+                    i = (j + 1) if (j < n and pattern[j] == ")") else j
                 else:
                     # Inline flags (?i) or (?imsx:...) — advance past flag letters/colon.
                     j = i + 2
@@ -996,15 +1136,16 @@ def _extract_py_ast_perf_findings(
     *,
     max_remaining: int,
 ) -> tuple[list[PrescreenFinding], set[tuple[int, str]]]:
-    """Inspect a Python AST for nested-quantifier regex calls and hot-loop expensive calls."""
+    """Inspect a Python AST iteratively for nested-quantifier regex calls and hot-loop calls."""
     if max_remaining <= 0 or not added_lines:
         return [], set()
     try:
         tree = ast.parse(source, filename=rel_path)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return [], set()
 
     raw_lines = source.split("\n")
+    sorted_added = sorted(added_lines)
     findings: list[PrescreenFinding] = []
     ast_regex_lines: set[tuple[int, str]] = set()
     seen: set[tuple[int, str]] = set()
@@ -1013,6 +1154,10 @@ def _extract_py_ast_perf_findings(
         if 1 <= lineno <= len(raw_lines):
             return raw_lines[lineno - 1].strip()
         return ""
+
+    def _overlaps_added(start_ln: int, end_ln: int) -> bool:
+        idx = bisect.bisect_left(sorted_added, start_ln)
+        return idx < len(sorted_added) and sorted_added[idx] <= end_ln
 
     def _add(lineno: int, rule_id: str, summary: str, snippet: str) -> None:
         key = (lineno, rule_id)
@@ -1031,31 +1176,36 @@ def _extract_py_ast_perf_findings(
             )
         )
 
-    def _visit(node: ast.AST, in_loop: bool) -> None:
-        if len(findings) >= max_remaining:
-            return
+    stack: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while stack and len(findings) < max_remaining:
+        node, in_loop = stack.pop()
 
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            for child in ast.iter_child_nodes(node):
-                _visit(child, False)
-            return
+            children = list(ast.iter_child_nodes(node))
+            for child in reversed(children):
+                stack.append((child, False))
+            continue
 
         if isinstance(node, (ast.For, ast.AsyncFor)):
-            _visit(node.target, in_loop)
-            _visit(node.iter, in_loop)
-            for stmt in node.body:
-                _visit(stmt, True)
-            for stmt in node.orelse:
-                _visit(stmt, True)
-            return
+            next_items: list[tuple[ast.AST, bool]] = [
+                (node.target, in_loop),
+                (node.iter, in_loop),
+                *((stmt, True) for stmt in node.body),
+                *((stmt, in_loop) for stmt in node.orelse),
+            ]
+            for item in reversed(next_items):
+                stack.append(item)
+            continue
 
         if isinstance(node, ast.While):
-            _visit(node.test, in_loop)
-            for stmt in node.body:
-                _visit(stmt, True)
-            for stmt in node.orelse:
-                _visit(stmt, True)
-            return
+            next_items = [
+                (node.test, True),
+                *((stmt, True) for stmt in node.body),
+                *((stmt, in_loop) for stmt in node.orelse),
+            ]
+            for item in reversed(next_items):
+                stack.append(item)
+            continue
 
         if isinstance(node, ast.Call):
             lineno = getattr(node, "lineno", None)
@@ -1063,7 +1213,7 @@ def _extract_py_ast_perf_findings(
             call_overlaps_added = (
                 isinstance(lineno, int)
                 and isinstance(end_lineno, int)
-                and any(ln in added_lines for ln in range(lineno, end_lineno + 1))
+                and _overlaps_added(lineno, end_lineno)
             )
             if call_overlaps_added and isinstance(node.func, ast.Attribute):
                 attr = node.func.attr
@@ -1090,7 +1240,7 @@ def _extract_py_ast_perf_findings(
                                 pat_str,
                             )
 
-                # Check 3.3: expensive calls directly inside loop bodies
+                # Check 3.3: expensive calls directly inside loop bodies (and while conditions)
                 if in_loop and (mod_name, attr) in _HOT_LOOP_CALLS:
                     _add(
                         lineno,
@@ -1099,10 +1249,10 @@ def _extract_py_ast_perf_findings(
                         _line_text(lineno) or f"{mod_name}.{attr}(...)",
                     )
 
-        for child in ast.iter_child_nodes(node):
-            _visit(child, in_loop)
+        children = list(ast.iter_child_nodes(node))
+        for child in reversed(children):
+            stack.append((child, in_loop))
 
-    _visit(tree, False)
     return findings, ast_regex_lines
 
 
@@ -1166,9 +1316,9 @@ def scan_diff_performance(
             return findings
         candidate = root / Path(rel_path)
         try:
-            if _is_symlink_or_junction(candidate):
-                continue
             contained = assert_contained_path(candidate, root, allow_symlinks=False)
+            if _is_symlink_or_junction(contained):
+                continue
             if not contained.is_file():
                 continue
             source = read_regular_utf8_bounded(contained, nofollow=True)
@@ -1192,12 +1342,12 @@ def scan_diff_performance(
         if len(findings) >= _MAX_FINDINGS_PER_CATEGORY:
             return findings
 
-        # Precompute line numbers in this file's added lines containing bounded-read guards.
-        guard_lines = [
+        # Precompute sorted line numbers in this file's added lines containing bounded-read guards.
+        guard_lines = sorted(
             ln
             for ln, text in entries
             if any(marker in text for marker in _BOUNDED_READ_GUARD_MARKERS)
-        ]
+        )
 
         for line_no, added in entries:
             stripped = added.strip()
@@ -1221,10 +1371,12 @@ def scan_diff_performance(
                         ):
                             return findings
 
-            # 2b. Unbounded whole-file read check.
+            # 2b. Unbounded whole-file read check (O(log N) guard lookup via bisect).
             if _UNBOUNDED_READ_RE.search(added) is not None:
-                has_nearby_guard = any(
-                    abs(gl - line_no) <= _MAX_PERF_GUARD_WINDOW for gl in guard_lines
+                guard_idx = bisect.bisect_left(guard_lines, line_no - _MAX_PERF_GUARD_WINDOW)
+                has_nearby_guard = (
+                    guard_idx < len(guard_lines)
+                    and guard_lines[guard_idx] <= line_no + _MAX_PERF_GUARD_WINDOW
                 )
                 if not has_nearby_guard:
                     if not _append(
@@ -1306,11 +1458,18 @@ def run_static_prescreens(
     # 2. Python runtime compatibility check (FAIL gate).
     changed_py_paths = [p for p in non_exempt_paths if p.lower().endswith(".py")]
     min_ver, compat_findings = check_python_compat(repo_root, changed_py_paths)
+    host_ver = sys.version_info[:2]
     if min_ver is None:
         compat_check = CheckResult(
             "python_compat",
             "PASS",
             "skipped (no [project].requires-python in pyproject.toml)",
+        )
+    elif min_ver > host_ver:
+        compat_check = CheckResult(
+            "python_compat",
+            "PASS",
+            f"skipped (host Python {host_ver[0]}.{host_ver[1]} < target >={min_ver[0]}.{min_ver[1]})",
         )
     elif not changed_py_paths:
         compat_check = CheckResult(

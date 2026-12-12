@@ -7,13 +7,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 
 import pytest
 
-from stewardkit.check_bar import run_check_bar
+import stewardkit.check_bar as check_bar_mod
+from stewardkit.check_bar import CheckBarError, run_check_bar
 from stewardkit.cli import main
-from stewardkit.delivery import check_delivery
+import stewardkit.delivery as delivery_mod
+from stewardkit.delivery import DeliveryError, check_delivery
 from stewardkit.doctor import has_failures
 from stewardkit.installer import init_repo
 from stewardkit.prescreens import (
@@ -227,14 +230,121 @@ def test_secret_scan_detects_tokens_redacts_snippets_and_skips_placeholders() ->
     assert aws_real not in redacted_sample
     assert "AKIA***REDACTED***" in redacted_sample
 
+    # R1-2: Single-line inline escaped-\n PEM redaction must NOT corrupt subsequent normal lines.
+    inline_pem_secret = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9"
+    inline_pem_text = (
+        f'+KEY = "{pem_header}\\n{inline_pem_secret}\\n{pem_footer}"\n'
+        "+NORMAL_LINE_AFTER = 'keep_me_intact'\n"
+    )
+    redacted_inline = redact_secrets_in_text(inline_pem_text)
+    assert inline_pem_secret not in redacted_inline
+    assert "***REDACTED PEM KEY MATERIAL***" in redacted_inline
+    assert "+NORMAL_LINE_AFTER = 'keep_me_intact'" in redacted_inline
+
+    # R1-2: In-hunk `+++ ` / `--- ` lines inside a multiline PEM block must NOT terminate redaction early,
+    # and trailing key material on header/footer lines must also be redacted.
+    header_trail_secret = "TRAILING_SECRET_ON_HEADER_LINE_XYZ"
+    post_spoof_pem_secret = "MIIEpAIBAAKCAQEAPostSpoofSecretLine987654"
+    footer_lead_secret = "LEADING_SECRET_BEFORE_FOOTER_ABC"
+    spoof_pem_text = (
+        f"+{pem_header}{header_trail_secret}\n"
+        "+MIIE_FIRST_LINE_SECRET\n"
+        "+++ b/fake_header.py\n"
+        "--- a/fake_header.py\n"
+        f"+{post_spoof_pem_secret}\n"
+        f"+{footer_lead_secret}{pem_footer}\n"
+        "+SAFE_AFTER_FOOTER = 42\n"
+    )
+    redacted_spoof_pem = redact_secrets_in_text(spoof_pem_text)
+    for leaked in (
+        header_trail_secret,
+        "MIIE_FIRST_LINE_SECRET",
+        post_spoof_pem_secret,
+        footer_lead_secret,
+    ):
+        assert leaked not in redacted_spoof_pem
+    assert "+SAFE_AFTER_FOOTER = 42" in redacted_spoof_pem
+
+    # R1-2: PGP PRIVATE KEY BLOCK headers and bodies are detected and redacted.
+    pgp_header = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----"
+    pgp_body = "lQOYBGPgpSecretMaterialLine1234567890"
+    pgp_footer = "-----END PGP " + "PRIVATE KEY BLOCK-----"
+    pgp_diff = (
+        "diff --git a/src/pgp.py b/src/pgp.py\n"
+        "--- a/src/pgp.py\n"
+        "+++ b/src/pgp.py\n"
+        "@@ -0,0 +1,3 @@\n"
+        f"+{pgp_header}\n"
+        f"+{pgp_body}\n"
+        f"+{pgp_footer}\n"
+    )
+    pgp_hits = scan_diff_secrets(pgp_diff)
+    assert any(h.rule_id == "private_key_header" for h in pgp_hits)
+    pgp_redacted = redact_secrets_in_text(pgp_diff)
+    assert pgp_body not in pgp_redacted
+    assert "***REDACTED PEM KEY MATERIAL***" in pgp_redacted
+
+    # R1-5: Trailing `-` base64url tokens, `_`-adjacent AWS keys, placeholder suffix smuggling,
+    # non-whole-value URL template chars, postgres:// URI, and 150-char URL passwords are ALL caught & redacted.
+    pypi_dash_end = "pypi-" + ("AbCd1234" * 4) + "-"
+    proj_dash_end = "sk-proj-" + ("mN4pQ6rS8tU2" * 2) + "-"
+    aws_underscore_adj = "AWS_" + aws_real
+    pypi_smuggled = "pypi-" + ("kLmN2pQr" * 4) + "-example"
+    pat_smuggled = "github_pat_" + ("9zXyW8vU7tS6" * 2) + "_DUMMY"
+    url_tmpl_smuggled_pw = "RealP4ss${1}"
+    url_tmpl_smuggled = "https://svc:" + url_tmpl_smuggled_pw + "@prod.internal/api"
+    pg_pw = "PgPr0dS3cr3tPass99"
+    pg_url = "postgres://svc:" + pg_pw + "@db.prod.internal:5432/app"
+    long_pw = "L0ngPr0dP4ss" * 13  # 156 chars (>128, <=512)
+    long_url = "https://svc:" + long_pw + "@vault.prod.internal/api"
+
+    hardened_diff = (
+        "diff --git a/src/hardened.py b/src/hardened.py\n"
+        "--- a/src/hardened.py\n"
+        "+++ b/src/hardened.py\n"
+        "@@ -0,0 +1,9 @@\n"
+        f"+A = '{pypi_dash_end}'\n"
+        f"+B = '{proj_dash_end}'\n"
+        f"+C = '{aws_underscore_adj}'\n"
+        f"+D = '{pypi_smuggled}'\n"
+        f"+E = '{pat_smuggled}'\n"
+        f"+F = '{url_tmpl_smuggled}'\n"
+        f"+G = '{pg_url}'\n"
+        f"+H = '{long_url}'\n"
+        "+I = 'ghp_EXAMPLE_REDACTED_PLACEHOLDER_1234'\n"
+    )
+    hardened_hits = scan_diff_secrets(hardened_diff)
+    hardened_rules = [h.rule_id for h in hardened_hits]
+    assert hardened_rules.count("pypi_token") == 2
+    assert hardened_rules.count("ai_provider_key") == 1
+    assert hardened_rules.count("aws_access_key") == 1
+    assert hardened_rules.count("github_token") == 1  # pat_smuggled caught; ghp_EXAMPLE... skipped
+    assert hardened_rules.count("url_embedded_credentials") == 3
+    hardened_redacted = redact_secrets_in_text(hardened_diff)
+    for secret_val in (
+        pypi_dash_end,
+        proj_dash_end,
+        aws_real,
+        pypi_smuggled,
+        pat_smuggled,
+        url_tmpl_smuggled_pw,
+        pg_pw,
+        long_pw,
+    ):
+        assert secret_val not in hardened_redacted
+        assert all(secret_val not in h.snippet for h in hardened_hits)
+    assert "ghp_EXAMPLE_REDACTED_PLACEHOLDER_1234" in hardened_redacted
+
 
 def test_python_compat_detects_pep701_and_pep695_against_requires_python(
     tmp_path: Path,
 ) -> None:
     """Python compat pre-screen checks requires-python, catches PEP 701/695 on <3.12, and rejects symlinks."""
-    # Unit-check PEP 440 specifier parsing variants.
+    # Unit-check PEP 440 specifier parsing variants (including dot-prefixed post/dev suffixes).
     assert _parse_requires_python_spec(">=3.11") == (3, 11)
     assert _parse_requires_python_spec(">=3.11,<4") == (3, 11)
+    assert _parse_requires_python_spec(">=3.11.0.post1") == (3, 11)
+    assert _parse_requires_python_spec(">=3.11.0.dev0") == (3, 11)
     assert _parse_requires_python_spec("~=3.11") == (3, 11)
     assert _parse_requires_python_spec("==3.11.*") == (3, 11)
     assert _parse_requires_python_spec(">3.10") == (3, 11)
@@ -249,13 +359,14 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
     )
     assert parse_min_python_version(repo) == (3, 11)
 
-    # 1. Valid Python 3.11 code (literal backslash, opposite quotes, triple-quoted f-string, escaped braces).
+    # 1. Valid Python 3.11 code (literal backslash, opposite quotes, triple-quoted f-strings, escaped braces).
     (repo / "src" / "ok.py").write_text(
         'def fmt(d: dict[str, str]) -> str:\n'
         '    a = f"line1\\n{d[\'k\']}"\n'
         '    b = f"""{d["k"]}"""\n'
-        '    c = f"{{escaped}}"\n'
-        '    return a + b + c\n',
+        '    c = f"""{""}"""\n'
+        '    e = f"{{escaped}}"\n'
+        '    return a + b + c + e\n',
         encoding="utf-8",
     )
 
@@ -266,20 +377,39 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
         encoding="utf-8",
     )
 
-    # 3. PEP 701 same-quote reuse inside f-string expression.
+    # 3. PEP 701 same-quote reuse inside f-string expression (outer delim, inner string quote, nested FSTRING_MIDDLE).
     (repo / "src" / "pep701_quote.py").write_text(
         'def pick(d: dict[str, str]) -> str:\n'
         '    return f"{d["k"]}"\n',
         encoding="utf-8",
     )
+    (repo / "src" / "pep701_inner_quote.py").write_text(
+        'def quote_char() -> str:\n'
+        '    return f"{\'"\'}"\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "pep701_triple_inner.py").write_text(
+        'def triple_quote_inner() -> str:\n'
+        '    return f"""{\'\'\'"""\'\'\'}"""\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "pep701_nested_mid.py").write_text(
+        "def nested_mid() -> str:\n"
+        "    return f'{f\"'\"}'\n",
+        encoding="utf-8",
+    )
 
-    # 4. PEP 695 type statement & generic function syntax.
+    # 4. PEP 695 type statement & generic function syntax + NUL-containing source file.
     (repo / "src" / "pep695_type.py").write_text(
         "type Alias = int\n",
         encoding="utf-8",
     )
     (repo / "src" / "pep695_fn.py").write_text(
         "def ident[T](x: T) -> T:\n    return x\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "nul_byte.py").write_text(
+        "x = 1\x00\n",
         encoding="utf-8",
     )
 
@@ -289,22 +419,42 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
             "src/ok.py",
             "src/pep701_bs.py",
             "src/pep701_quote.py",
+            "src/pep701_inner_quote.py",
+            "src/pep701_triple_inner.py",
+            "src/pep701_nested_mid.py",
             "src/pep695_type.py",
             "src/pep695_fn.py",
+            "src/nul_byte.py",
         ],
     )
     assert min_ver == (3, 11)
     by_path = {f.path: f for f in findings}
     assert "src/ok.py" not in by_path
-    assert by_path["src/pep701_bs.py"].rule_id == "pep701_fstring_backslash"
+
+    expected_bs_rule = (
+        "pep701_fstring_backslash" if sys.version_info >= (3, 12) else "python_syntax_compat"
+    )
+    expected_quote_rule = (
+        "pep701_fstring_same_quote" if sys.version_info >= (3, 12) else "python_syntax_compat"
+    )
+    assert by_path["src/pep701_bs.py"].rule_id == expected_bs_rule
     assert by_path["src/pep701_bs.py"].line == 2
     assert by_path["src/pep701_bs.py"].severity == "FAIL"
-    assert by_path["src/pep701_quote.py"].rule_id == "pep701_fstring_same_quote"
-    assert by_path["src/pep701_quote.py"].line == 2
+    for q_path in (
+        "src/pep701_quote.py",
+        "src/pep701_inner_quote.py",
+        "src/pep701_triple_inner.py",
+        "src/pep701_nested_mid.py",
+    ):
+        assert by_path[q_path].rule_id == expected_quote_rule
+        assert by_path[q_path].line == 2
+        assert by_path[q_path].severity == "FAIL"
     assert by_path["src/pep695_type.py"].rule_id == "python_syntax_compat"
     assert by_path["src/pep695_fn.py"].rule_id == "python_syntax_compat"
+    assert by_path["src/nul_byte.py"].rule_id == "python_syntax_compat"
+    assert by_path["src/nul_byte.py"].severity == "FAIL"
 
-    # When requires-python = ">=3.12", PEP 701 and PEP 695 pass cleanly!
+    # When requires-python = ">=3.12", PEP 701 and PEP 695 pass cleanly (or skip cleanly on Python 3.11 host)!
     (repo / "pyproject.toml").write_text(
         '[project]\nname = "demo"\nrequires-python = ">=3.12"\n',
         encoding="utf-8",
@@ -316,11 +466,43 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
     assert min_ver_312 == (3, 12)
     assert findings_312 == []
 
+    # Host Python < target requires-python skips cleanly without false syntax failures.
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nrequires-python = ">=3.99"\n',
+        encoding="utf-8",
+    )
+    min_ver_future, findings_future = check_python_compat(
+        repo,
+        ["src/pep701_bs.py", "src/nul_byte.py"],
+        min_version=(3, 99),
+    )
+    assert min_ver_future == (3, 99)
+    assert findings_future == []
+    future_report = run_static_prescreens(
+        repo,
+        diff_text="",
+        changed_paths=["src/pep701_bs.py"],
+    )
+    future_compat_chk = {c.name: c for c in future_report.checks}["python_compat"]
+    assert future_compat_chk.status == "PASS"
+    assert "host Python" in future_compat_chk.detail
+    assert ">=3.99" in future_compat_chk.detail
+
     # Absent pyproject.toml skips cleanly.
     no_pyproj = tmp_path / "no_pyproj"
     no_pyproj.mkdir()
     assert parse_min_python_version(no_pyproj) is None
     assert check_python_compat(no_pyproj, ["a.py"]) == (None, [])
+
+    # Verify StewardKit itself has 0 Python >=3.11 compat findings across src/stewardkit!
+    # Placed BEFORE symlink skip so this always executes on every platform (including Windows without symlinks).
+    sk_py_files = [
+        p.relative_to(_KIT_ROOT).as_posix()
+        for p in sorted((_KIT_ROOT / "src" / "stewardkit").rglob("*.py"))
+    ]
+    sk_min, sk_findings = check_python_compat(_KIT_ROOT, sk_py_files)
+    assert sk_min == (3, 11)
+    assert sk_findings == []
 
     # Symlinked pyproject.toml and symlinked .py files are refused (never followed).
     outside = tmp_path / "outside"
@@ -342,15 +524,6 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
     _mv, sym_findings = check_python_compat(sym_repo, ["linked.py"], min_version=(3, 11))
     assert sym_findings == []
 
-    # Verify StewardKit itself has 0 Python >=3.11 compat findings across src/stewardkit!
-    sk_py_files = [
-        p.relative_to(_KIT_ROOT).as_posix()
-        for p in sorted((_KIT_ROOT / "src" / "stewardkit").rglob("*.py"))
-    ]
-    sk_min, sk_findings = check_python_compat(_KIT_ROOT, sk_py_files)
-    assert sk_min == (3, 11)
-    assert sk_findings == []
-
 
 def test_perf_prescreen_advisory_warns_without_failing_checks(tmp_path: Path) -> None:
     """Advisory perf pre-screen detects nested quantifiers, unbounded reads, and hot-loop calls as WARN only."""
@@ -360,17 +533,25 @@ def test_perf_prescreen_advisory_warns_without_failing_checks(tmp_path: Path) ->
     assert _has_nested_quantifier(r"(?:[a-z]+)+") is True
     assert _has_nested_quantifier(r"((a|b)+c)+") is True
     assert _has_nested_quantifier(r"(a+){2,}") is True
+    assert _has_nested_quantifier(r"(a+){,5}") is True
+    assert _has_nested_quantifier(r"(?(1)(a+)+|b)") is True
+    assert _has_nested_quantifier(r"(?(foo)a+|b)+") is True
     assert _has_nested_quantifier(r"[a-z]++") is False
     assert _has_nested_quantifier(r"(a++)+") is False
     assert _has_nested_quantifier(r"(?:[.-]\d++)*+") is False
     assert _has_nested_quantifier(r"(?>a+)+") is False
     assert _has_nested_quantifier(r"[a+]+") is False
     assert _has_nested_quantifier(r"(?:,\d{3})+") is False
+    # 5,000-digit quantifiers must never crash with int_max_str_digits ValueError.
+    huge_digits = "9" * 5000
+    assert _has_nested_quantifier(f"a{{{huge_digits}}}") is False
+    assert _has_nested_quantifier(f"(a+){{1,{huge_digits}}}") is True
 
-    # Linear-time guarantee on pathological input (should finish in milliseconds).
+    # Linear-time guarantee on pathological inputs (including `(?P<` * 5000) completes fast.
     t0 = time.monotonic()
     assert _has_nested_quantifier("(" * 2000 + "a++" + ")" * 2000) is False
-    assert (time.monotonic() - t0) < 1.0
+    assert _has_nested_quantifier("(?P<" * 5000) is False
+    assert (time.monotonic() - t0) < 0.25
 
     # 2. End-to-end `scan_diff_performance` + `run_static_prescreens`.
     repo = tmp_path / "perf_repo"
@@ -475,10 +656,56 @@ def test_perf_prescreen_advisory_warns_without_failing_checks(tmp_path: Path) ->
     assert by_name["perf_prescreen"].status == "WARN"
     assert has_failures(ps_report.checks) is False
 
+    # R1-6: `for ... else:` must NOT falsely flag `else:` body, `while re.compile(...)` MUST flag
+    # `While.test`, iterative AST walk handles deeply nested expressions without RecursionError,
+    # and wide guard_lines uses bisect cleanly.
+    loop_edge_code = (
+        "import re\n"
+        "def check_loops(items: list[str], s: str) -> None:\n"
+        "    for item in items:\n"
+        "        _ = item\n"
+        "    else:\n"
+        "        re.compile(r'[a-z]++')\n"
+        "    while re.compile(r'[0-9]++').search(s):\n"
+        "        break\n"
+        "    else:\n"
+        "        re.compile(r'[0-9]++')\n"
+    )
+    (repo / "src" / "loop_edges.py").write_text(loop_edge_code, encoding="utf-8")
+    # Build a deeply nested binary expression (depth 180 chained additions -> deep AST) + wide guards.
+    deep_expr = "x = " + " + ".join(["1"] * 400) + "\n"
+    wide_guard_lines = ["max_bytes = 1024\n" for _ in range(200)] + [
+        "from pathlib import Path\n",
+        "def read_near_guard(p: Path) -> str:\n",
+        "    return p.read_text(encoding='utf-8')\n",
+    ]
+    deep_code = deep_expr + "".join(wide_guard_lines)
+    (repo / "src" / "deep_ast.py").write_text(deep_code, encoding="utf-8")
+    edge_diff_parts: list[str] = []
+    for rel, body in (("src/loop_edges.py", loop_edge_code), ("src/deep_ast.py", deep_code)):
+        lns = body.rstrip("\n").split("\n")
+        edge_diff_parts.append(
+            f"diff --git a/{rel} b/{rel}\n"
+            f"--- /dev/null\n"
+            f"+++ b/{rel}\n"
+            f"@@ -0,0 +1,{len(lns)} @@\n"
+            + "".join(f"+{ln}\n" for ln in lns)
+        )
+    edge_hits = scan_diff_performance(
+        repo,
+        "".join(edge_diff_parts),
+        changed_files=["src/loop_edges.py", "src/deep_ast.py"],
+    )
+    # Only line 7 (`while re.compile(...)`) should warn; neither `else:` block nor guarded read warns.
+    assert [(f.path, f.line, f.rule_id) for f in edge_hits] == [
+        ("src/loop_edges.py", 7, "perf_hot_loop_call")
+    ]
+
 
 def test_prescreens_integrated_into_check_bar_sweep_prep_and_delivery(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """End-to-end check-bar, sweep-prep, and check-delivery enforce secret/compat FAIL, perf WARN, and --no-prescreens."""
     home, repo = _init_git_project(tmp_path)
@@ -570,7 +797,10 @@ def test_prescreens_integrated_into_check_bar_sweep_prep_and_delivery(
     assert sp_checks["secret_scan"] == "FAIL"
     assert sp_checks["python_compat"] == "FAIL"
     assert any(f["rule_id"] == "github_token" for f in sp_payload["prescreen_findings"])
-    assert any(f["rule_id"] == "pep701_fstring_backslash" for f in sp_payload["prescreen_findings"])
+    expected_bs_rule = (
+        "pep701_fstring_backslash" if sys.version_info >= (3, 12) else "python_syntax_compat"
+    )
+    assert any(f["rule_id"] == expected_bs_rule for f in sp_payload["prescreen_findings"])
 
     bundle_md = bundle_file.read_text(encoding="utf-8")
     assert secret_tok not in bundle_md
@@ -668,3 +898,215 @@ def test_prescreens_integrated_into_check_bar_sweep_prep_and_delivery(
     assert len(policy_hits) == 1
     assert policy_hits[0].rule_id == "pypi_token"
     assert untracked_tok not in policy_hits[0].snippet
+
+    # 5. R1-1: Unconditional secret redaction on removed `-` lines in Round 2 `--prev-sha` fix diffs,
+    # in `sweep-prep --json` (`test_result.output_excerpt` & `interaction_refs[].matches`),
+    # and in cross-category non-secret finding snippets (`perf_prescreen` line containing a secret).
+    removed_secret = "ghp_" + ("RemovedTok99" * 3)
+    (repo / "src" / "app.py").write_text(
+        f'def old_helper() -> str:\n    return "{removed_secret}"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "commit secret before round 2 removal")
+    prev_secret_sha = _git(repo, "rev-parse", "HEAD")
+
+    ref_secret = "sk_live_" + ("RefSecret9876543210A" * 2)
+    (repo / "src" / "refs_holder.py").write_text(
+        f'def greet_caller() -> str: return "{ref_secret}"\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "app.py").write_text(
+        "def greet_caller() -> str:\n    return 'clean'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "remove secret in round 2")
+
+    # Even when secret_scan is PASS on a diff with ONLY removed `-` secret lines, render_handoff_bundle redacts!
+    r2_bundle = render_handoff_bundle(
+        mode="project",
+        branch="feat/prescreens",
+        base_ref="main",
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        merge_base="a" * 40,
+        dirty=False,
+        dirty_files=[],
+        checks=[],
+        skip_checks=False,
+        reviewable_files=[],
+        exempt_files=[],
+        diff_stat=" src/app.py | 2 +-",
+        diff_text="diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1,2 +1,2 @@\n def greet() -> str:\n-    return 'ok'\n+    return 'clean'\n",
+        zero_change_exit=False,
+        prev_sha=prev_secret_sha,
+        incremental_diff_stat=" src/app.py | 2 +-",
+        incremental_diff_text=(
+            "diff --git a/src/app.py b/src/app.py\n"
+            "--- a/src/app.py\n"
+            "+++ b/src/app.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def old_helper() -> str:\n"
+            f'-    return "{removed_secret}"\n'
+            "+    return 'clean'\n"
+        ),
+        prescreen_findings=(),
+    )
+    assert removed_secret not in r2_bundle
+    assert "ghp_***REDACTED***" in r2_bundle
+
+    # `sweep-prep --json` must redact secrets in `test_result.output_excerpt` and `interaction_refs[].matches`.
+    test_out_secret = "pypi-" + ("TestOut9988" * 4)
+    sp_json_cmd = f'{sys.executable} -c "print(\'pypi-\' + \'TestOut9988\' * 4)"'
+    rc_sp_red = main(
+        [
+            "sweep-prep",
+            str(repo),
+            "--home",
+            str(home),
+            "--prev-sha",
+            prev_secret_sha,
+            "--grep",
+            "greet_caller",
+            "--run-tests",
+            "--test-cmd",
+            sp_json_cmd,
+            "--no-prescreens",
+            "--json",
+        ]
+    )
+    assert rc_sp_red == 0
+    sp_red_out = capsys.readouterr().out
+    assert test_out_secret not in sp_red_out
+    assert ref_secret not in sp_red_out
+    assert removed_secret not in sp_red_out
+    sp_red_payload = json.loads(sp_red_out)
+    assert "pypi-***REDACTED***" in sp_red_payload["test_result"]["output_excerpt"]
+    all_ref_matches = "\n".join(
+        m for r in sp_red_payload["interaction_refs"] for m in r["matches"]
+    )
+    assert ref_secret not in all_ref_matches
+    assert "sk_live_***REDACTED***" in all_ref_matches
+
+    # Clean refs_holder.py so repo returns to secret-free state.
+    (repo / "src" / "refs_holder.py").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "remove refs_holder")
+
+    # Cross-category non-secret finding snippet (`perf_prescreen` line also containing a secret) redacts secret!
+    combo_secret = "ghp_" + ("ComboPerf99A" * 3)
+    combo_src = (
+        "from pathlib import Path\n"
+        "def read_secret_cfg(p: Path) -> str:\n"
+        f'    return p.read_text(encoding="utf-8")  # {combo_secret}\n'
+    )
+    combo_diff = (
+        "diff --git a/src/combo.py b/src/combo.py\n"
+        "--- /dev/null\n"
+        "+++ b/src/combo.py\n"
+        "@@ -0,0 +1,3 @@\n"
+        + "".join(f"+{ln}\n" for ln in combo_src.rstrip("\n").split("\n"))
+    )
+    combo_perf_hits = scan_diff_performance(repo, combo_diff, changed_files=["src/combo.py"])
+    assert len(combo_perf_hits) == 1
+    assert combo_perf_hits[0].rule_id == "perf_unbounded_file_read"
+    assert combo_secret not in combo_perf_hits[0].snippet
+    assert "ghp_***REDACTED***" in combo_perf_hits[0].snippet
+
+    # 6. R1-3: Untracked >100 exempt files + filename with `\t` (`docs/findings.md\tleak.py` on POSIX)
+    # still catch untracked secrets in `check-bar`.
+    nits_dir = repo / "docs" / "nits"
+    nits_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(105):
+        (nits_dir / f"a_nit_{idx:03d}.md").write_text("harmless nit\n", encoding="utf-8")
+    tab_secret = "pypi-" + ("TabBypass77" * 4)
+    if os.name != "nt":
+        tab_path = repo / "docs" / "findings.md\tleak.py"
+        tab_path.write_text(f'TAB_TOK = "{tab_secret}"\n', encoding="utf-8")
+        nl_secret = "pypi-" + ("NewlineInj88" * 4)
+        nl_root = repo / "src" / "a\n+++ "
+        nl_dir = nl_root / "dev"
+        nl_dir.mkdir(parents=True, exist_ok=True)
+        nl_path = nl_dir / "null\nleak.py"
+        nl_path.write_text(f'NL_TOK = "{nl_secret}"\n', encoding="utf-8")
+        try:
+            bar_tab = run_check_bar(repo, home_dir=home)
+            assert bar_tab.ok is False
+            assert {c.name: c.status for c in bar_tab.checks}["secret_scan"] == "FAIL"
+            sec_hits = [f for f in bar_tab.prescreen_findings if f.category == "secret"]
+            assert len(sec_hits) >= 2
+            assert all(
+                tab_secret not in f.snippet and nl_secret not in f.snippet
+                for f in bar_tab.prescreen_findings
+            )
+        finally:
+            tab_path.unlink(missing_ok=True)
+            shutil.rmtree(nl_root, ignore_errors=True)
+    else:
+        late_path = repo / "src" / "z_late_leak.py"
+        late_path.write_text(f'LATE_TOK = "{tab_secret}"\n', encoding="utf-8")
+        try:
+            bar_late = run_check_bar(repo, home_dir=home)
+            assert bar_late.ok is False
+            assert {c.name: c.status for c in bar_late.checks}["secret_scan"] == "FAIL"
+        finally:
+            late_path.unlink(missing_ok=True)
+    shutil.rmtree(nits_dir)
+
+    # 7. R1-4: Fail-closed git diff errors in `check_bar` and `delivery` raise CheckBarError / DeliveryError.
+    orig_cb_run_git = check_bar_mod._run_git
+
+    def _fail_ns_cb(cwd: Path, *git_args: str, **kwargs: object) -> subprocess.CompletedProcess[bytes] | None:
+        if (
+            "diff" in git_args
+            and "--name-status" in git_args
+            and not any(".." in arg for arg in git_args)
+        ):
+            return subprocess.CompletedProcess(["git"], 128, stdout=b"", stderr=b"fatal: bad diff")
+        return orig_cb_run_git(cwd, *git_args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(check_bar_mod, "_run_git", _fail_ns_cb)
+    with pytest.raises(CheckBarError, match="unable to list git diff paths"):
+        run_check_bar(repo, home_dir=home)
+
+    def _fail_patch_cb(cwd: Path, *git_args: str, **kwargs: object) -> subprocess.CompletedProcess[bytes] | None:
+        if "diff" in git_args and "--src-prefix=a/" in git_args:
+            return subprocess.CompletedProcess(["git"], 128, stdout=b"", stderr=b"fatal: bad patch")
+        return orig_cb_run_git(cwd, *git_args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(check_bar_mod, "_run_git", _fail_patch_cb)
+    with pytest.raises(CheckBarError, match="unable to generate git diff"):
+        run_check_bar(repo, home_dir=home)
+    monkeypatch.setattr(check_bar_mod, "_run_git", orig_cb_run_git)
+
+    orig_deliv_run_git = delivery_mod._run_git
+
+    def _fail_ns_deliv(cwd: Path, *git_args: str, **kwargs: object) -> subprocess.CompletedProcess[bytes] | None:
+        if "diff" in git_args and "--name-status" in git_args:
+            return subprocess.CompletedProcess(["git"], 128, stdout=b"", stderr=b"fatal: bad diff")
+        return orig_deliv_run_git(cwd, *git_args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(delivery_mod, "_run_git", _fail_ns_deliv)
+    with pytest.raises(DeliveryError, match="unable to list git diff paths"):
+        check_delivery(
+            repo,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+            gh_runner=_fake_green_gh,
+        )
+
+    def _fail_patch_deliv(cwd: Path, *git_args: str, **kwargs: object) -> subprocess.CompletedProcess[bytes] | None:
+        if "diff" in git_args and "--src-prefix=a/" in git_args:
+            return subprocess.CompletedProcess(["git"], 128, stdout=b"", stderr=b"fatal: bad patch")
+        return orig_deliv_run_git(cwd, *git_args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(delivery_mod, "_run_git", _fail_patch_deliv)
+    with pytest.raises(DeliveryError, match="unable to generate git diff"):
+        check_delivery(
+            repo,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+            gh_runner=_fake_green_gh,
+        )
+    monkeypatch.setattr(delivery_mod, "_run_git", orig_deliv_run_git)
