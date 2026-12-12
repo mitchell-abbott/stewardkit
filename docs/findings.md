@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/nits-findings-and-test-stubs` | Dec 11, 2026, 11:13 PM CT | In Progress — PR 2 of v0.8.0 Deterministic Automation (Round 2 Fix Complete) | Round 3 fresh Code Re-Review + Security Re-Audit |
+| `feat/nits-findings-and-test-stubs` | Dec 11, 2026, 11:13 PM CT | Clean (Round 3: **0 Bar findings** & **`0 Critical / 0 High / 0 Medium / 0 Low`** Security Re-Audit) — opening PR targeting `release/next` | Owner review & squash-merge into `release/next`, then begin PR 3 (`feat/baseline-delivery-and-init-detect`) |
 
 ## Active Branch Steps & Kept Findings
 
@@ -15,6 +15,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Round 1 Class Fixes & Docs Sync (Dec 11, 2026, 11:47 PM CT):** Resolved all 7 findings (`R1-H1`, `R1-M1`, `R1-M2`, `R1-L1`, `R1-L2`, `CR-1`, `CR-2`) across `config.py`, `nits.py`, `findings.py`, `test_parity.py`, `cli.py`, unit tests, `docs/how-it-works.md`, `docs/tests.md`, and `docs/findings.md`.
 - **Round 2 Fresh Code Re-Review & Security Re-Audit at `e5d3c73` (Dec 11, 2026, 11:55 PM CT):** Fresh Code Re-Review returned `PASS — 0 Bar findings`; fresh Security Re-Audit returned `0 Critical | 0 High | 0 Medium | 1 Low` (`R2-L1`).
 - **Round 2 Fix & Docs Sync (Dec 11, 2026, 11:58 PM CT):** Resolved `R2-L1` in `src/stewardkit/findings.py` (`_index_archive_headers`, `_build_archive_col_map`, linear-time `_reconcile_archive_row`) with regression coverage in `tests/test_findings.py`; documented Windows reserved DOS device stem rejections for `stewardkit nits add --category` in `docs/configuration.md`; updated `docs/findings.md`.
+- **Round 3 Fresh Code Re-Review & Independent Security Re-Audit at `90991be` (Dec 12, 2026, 12:02 AM CT):** Fresh Code Re-Review returned **`PASS` (`0 Bar findings`)**; fresh independent Security Re-Audit across the full `b037e4d..90991be` diff returned **`0 Critical | 0 High | 0 Medium | 0 Low` — CLEAN**. Verified all 9 `sweep-prep` v2 gates (`pytest`: 336 passed; `check-tests`: 280/280 PASS, `doc_readers=0`; `check-bar --allow-protected`: `ok: true`, `0` concrete test figures; `sync --check`: 5/5 PASS, `CLAUDE.md` `3,495 B`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
