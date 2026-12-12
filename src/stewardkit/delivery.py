@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import fnmatch
 import json
@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import tempfile
 from typing import Any
 
 from stewardkit._git_utils import (
@@ -50,9 +51,19 @@ _GH_PR_VIEW_CMD: tuple[str, ...] = (
     "pr",
     "view",
     "--json",
-    "number,state,baseRefName,mergeStateStatus,statusCheckRollup",
+    "number,state,isDraft,baseRefName,mergeStateStatus,statusCheckRollup",
 )
 _GH_TIMEOUT_SEC = 15.0
+
+_SUPPORTS_DIR_FD: bool = (
+    os.name != "nt"
+    and hasattr(os, "O_NOFOLLOW")
+    and os.open in os.supports_dir_fd
+    and os.lstat in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+    and os.rmdir in os.supports_dir_fd
+    and os.scandir in os.supports_fd
+)
 
 _CI_FAIL_STATES: frozenset[str] = frozenset(
     {
@@ -144,11 +155,69 @@ def _compact_error_text(raw: str, *, max_len: int = 160) -> str:
     return collapsed[: max_len - 3].rstrip() + "..."
 
 
+def _resolve_gh_executable(
+    cwd: Path,
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve `gh` from PATH safely, filtering Windows CWD entries and rejecting repo-local binaries."""
+    effective_platform = os.name if platform_name is None else platform_name
+    effective_env: Mapping[str, str] = os.environ if env is None else env
+
+    raw_path: str | None = effective_env.get("PATH")
+    if raw_path is None and effective_platform == "nt":
+        for k, v in effective_env.items():
+            if k.upper() == "PATH":
+                raw_path = v
+                break
+
+    if env is not None and raw_path is None:
+        return None
+
+    filtered_path: str | None = raw_path
+    if raw_path is not None and effective_platform == "nt":
+        sep = os.pathsep
+        parts = [
+            entry
+            for entry in raw_path.split(sep)
+            if entry.strip() not in {"", ".", "./", ".\\"}
+        ]
+        if not parts:
+            return None
+        filtered_path = sep.join(parts)
+
+    found = shutil.which("gh", path=filtered_path)
+    if found is None:
+        return None
+
+    found_path = Path(found)
+    try:
+        resolved_exe = resolve_path_strict_cycles(found_path)
+        resolved_parent = resolve_path_strict_cycles(found_path.parent)
+    except (OSError, RuntimeError):
+        return None
+
+    blocked_dirs: list[Path] = []
+    for candidate_dir in (cwd, Path.cwd()):
+        try:
+            blocked_dirs.append(resolve_path_strict_cycles(candidate_dir))
+        except (OSError, RuntimeError):
+            blocked_dirs.append(candidate_dir.absolute())
+
+    for blocked in blocked_dirs:
+        if resolved_exe.is_relative_to(blocked) or resolved_parent.is_relative_to(blocked):
+            return None
+
+    return str(resolved_exe)
+
+
 def _default_gh_runner(cmd: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str] | None:
-    if shutil.which("gh") is None:
+    gh_exe = _resolve_gh_executable(cwd)
+    if gh_exe is None:
         return None
     return subprocess.run(
-        list(cmd),
+        [gh_exe, *cmd[1:]],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -170,6 +239,7 @@ def _classify_status_rollup(
 
     for item in rollup:
         if not isinstance(item, dict):
+            failing.append("(malformed status entry)")
             continue
         typename = str(item.get("__typename") or "").strip()
         is_status_context = typename == "StatusContext" or (
@@ -369,11 +439,50 @@ def _check_pr_ci_checks(
         str(raw_merge).strip() if isinstance(raw_merge, str) and raw_merge.strip() else None
     )
 
+    pr_label = f"PR #{pr_number}" if pr_number is not None else "PR"
+    if pr_state is not None and pr_state.upper() != "OPEN":
+        return (
+            CheckResult(
+                "ci_checks",
+                "FAIL",
+                f"{pr_label} is {pr_state} (not OPEN) — open a fresh PR targeting '{normalized_base}' before merging",
+            ),
+            pr_number,
+            pr_state,
+            pr_base_ref,
+            pr_merge_state,
+        )
+
+    merge_state_upper = (pr_merge_state or "").upper()
+    if payload.get("isDraft") is True or merge_state_upper == "DRAFT":
+        return (
+            CheckResult(
+                "ci_checks",
+                "FAIL",
+                f"{pr_label} is a draft — mark ready for review before merging",
+            ),
+            pr_number,
+            pr_state,
+            pr_base_ref,
+            pr_merge_state,
+        )
+
     raw_rollup = payload.get("statusCheckRollup")
+    if "statusCheckRollup" in payload and raw_rollup is not None and not isinstance(raw_rollup, list):
+        return (
+            CheckResult(
+                "ci_checks",
+                "FAIL",
+                f"{pr_label} returned malformed statusCheckRollup payload",
+            ),
+            pr_number,
+            pr_state,
+            pr_base_ref,
+            pr_merge_state,
+        )
     rollup_list = raw_rollup if isinstance(raw_rollup, list) else []
     passed, pending, failing = _classify_status_rollup(rollup_list)
 
-    pr_label = f"PR #{pr_number}" if pr_number is not None else "PR"
     if failing:
         return (
             CheckResult(
@@ -393,6 +502,42 @@ def _check_pr_ci_checks(
                 "FAIL",
                 f"{pr_label} has {len(pending)} pending check(s): {', '.join(pending)} "
                 "— wait for required checks to pass before merging",
+            ),
+            pr_number,
+            pr_state,
+            pr_base_ref,
+            pr_merge_state,
+        )
+    if merge_state_upper in {"DIRTY", "UNSTABLE", "BLOCKED"}:
+        return (
+            CheckResult(
+                "ci_checks",
+                "FAIL",
+                f"{pr_label} mergeStateStatus is {pr_merge_state}",
+            ),
+            pr_number,
+            pr_state,
+            pr_base_ref,
+            pr_merge_state,
+        )
+    if len(passed) == 0:
+        if merge_state_upper in {"UNKNOWN", "BEHIND"}:
+            return (
+                CheckResult(
+                    "ci_checks",
+                    "FAIL",
+                    f"{pr_label} has no CI/status checks reported and mergeStateStatus is {pr_merge_state}",
+                ),
+                pr_number,
+                pr_state,
+                pr_base_ref,
+                pr_merge_state,
+            )
+        return (
+            CheckResult(
+                "ci_checks",
+                "WARN",
+                f"{pr_label} has no CI/status checks reported yet — wait for checks or verify manually",
             ),
             pr_number,
             pr_state,
@@ -648,6 +793,60 @@ def _unlink_symlink_or_junction(path: Path) -> None:
             raise
 
 
+def _safe_rmtree_dir_fd(parent_fd: int, name: str) -> None:
+    """TOCTOU-safe POSIX recursive delete anchored via `dir_fd` + `O_NOFOLLOW`."""
+    open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    root_fd = os.open(name, open_flags, dir_fd=parent_fd)
+    open_fds: set[int] = {root_fd}
+    try:
+        if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
+            raise DeliveryError(f"expected directory for recursive deletion: {name}")
+
+        # Each frame: [p_fd, dir_name, dir_fd, pending_subdirs_or_none]
+        stack: list[list[Any]] = [[parent_fd, name, root_fd, None]]
+        while stack:
+            frame = stack[-1]
+            p_fd: int = frame[0]
+            cur_name: str = frame[1]
+            cur_fd: int = frame[2]
+            pending_subdirs: list[str] | None = frame[3]
+
+            if pending_subdirs is None:
+                subdirs: list[str] = []
+                with os.scandir(cur_fd) as it:
+                    child_names = sorted(e.name for e in it)
+                for child_name in child_names:
+                    child_st = os.lstat(child_name, dir_fd=cur_fd)
+                    if stat.S_ISDIR(child_st.st_mode):
+                        subdirs.append(child_name)
+                    else:
+                        # Regular files, symlinks (including symlinks to dirs), etc.: unlink link only.
+                        os.unlink(child_name, dir_fd=cur_fd)
+                subdirs.reverse()
+                frame[3] = subdirs
+                pending_subdirs = subdirs
+
+            if pending_subdirs:
+                next_name = pending_subdirs.pop()
+                sub_fd = os.open(next_name, open_flags, dir_fd=cur_fd)
+                open_fds.add(sub_fd)
+                if not stat.S_ISDIR(os.fstat(sub_fd).st_mode):
+                    raise DeliveryError(f"expected directory for recursive deletion: {next_name}")
+                stack.append([cur_fd, next_name, sub_fd, None])
+                continue
+
+            stack.pop()
+            open_fds.discard(cur_fd)
+            os.close(cur_fd)
+            os.rmdir(cur_name, dir_fd=p_fd)
+    finally:
+        for fd in list(open_fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _safe_rmtree_no_symlinks(target: Path) -> None:
     """Iteratively remove `target` bottom-up without ever descending into symlinks or junctions."""
     if _is_symlink_or_junction(target):
@@ -717,6 +916,68 @@ def _evaluate_and_clean_entry(
             detail=f"containment check failed: {exc}",
         )
 
+    if _SUPPORTS_DIR_FD:
+        open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+        try:
+            container_fd = os.open(os.fspath(container), open_flags)
+        except OSError as exc:
+            raise DeliveryError(f"unable to open cleanup directory {container}: {exc}") from exc
+        try:
+            if not stat.S_ISDIR(os.fstat(container_fd).st_mode):
+                raise DeliveryError(f"cleanup container is not a directory: {container}")
+            name = contained.name
+            try:
+                st = os.lstat(name, dir_fd=container_fd)
+            except OSError as exc:
+                return CleanupItem(
+                    path=contained,
+                    scope=scope,
+                    kind="other",
+                    action="skipped",
+                    detail=f"unable to stat entry: {exc}",
+                )
+            if stat.S_ISLNK(st.st_mode):
+                return CleanupItem(
+                    path=contained,
+                    scope=scope,
+                    kind="symlink",
+                    action="skipped",
+                    detail="symlink/junction refused",
+                )
+            if stat.S_ISDIR(st.st_mode):
+                kind = "dir"
+            elif stat.S_ISREG(st.st_mode):
+                kind = "file"
+            else:
+                return CleanupItem(
+                    path=contained,
+                    scope=scope,
+                    kind="other",
+                    action="skipped",
+                    detail="non-regular entry refused",
+                )
+            if dry_run:
+                return CleanupItem(
+                    path=contained,
+                    scope=scope,
+                    kind=kind,
+                    action="would_remove",
+                    detail="matched allowlist (dry-run)",
+                )
+            if kind == "dir":
+                _safe_rmtree_dir_fd(container_fd, name)
+            else:
+                os.unlink(name, dir_fd=container_fd)
+            return CleanupItem(
+                path=contained,
+                scope=scope,
+                kind=kind,
+                action="removed",
+                detail="removed ephemeral artifact",
+            )
+        finally:
+            os.close(container_fd)
+
     try:
         st = os.lstat(contained)
     except OSError as exc:
@@ -772,6 +1033,60 @@ def _evaluate_and_clean_entry(
     )
 
 
+def _unsafe_exact_scratch_roots() -> set[Path]:
+    """Return resolved shared temp and OS system roots that must never be cleaned directly."""
+    candidates: list[Path] = []
+    try:
+        candidates.append(Path(tempfile.gettempdir()))
+    except OSError:
+        pass
+
+    if os.name == "nt":
+        for env_var in ("WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+            val = os.environ.get(env_var)
+            if val:
+                candidates.append(Path(val))
+    else:
+        for raw_dir in (
+            "/tmp",
+            "/private/tmp",
+            "/var/tmp",
+            "/private/var/tmp",
+            "/etc",
+            "/usr",
+            "/var",
+            "/private",
+            "/bin",
+            "/sbin",
+            "/opt",
+            "/System",
+            "/Library",
+            "/Applications",
+        ):
+            candidates.append(Path(raw_dir))
+
+    resolved: set[Path] = set()
+    for cand in candidates:
+        resolved.add(cand)
+        try:
+            resolved.add(resolve_path_strict_cycles(cand))
+        except (OSError, RuntimeError):
+            pass
+    return resolved
+
+
+def _is_unsafe_scratch_root(resolved_scratch: Path, *, home: Path, root: Path) -> bool:
+    if resolved_scratch.parent == resolved_scratch:
+        return True
+    if home.is_relative_to(resolved_scratch) or root.is_relative_to(resolved_scratch):
+        return True
+    norm_scratch = os.path.normcase(str(resolved_scratch))
+    for unsafe_root in _unsafe_exact_scratch_roots():
+        if norm_scratch == os.path.normcase(str(unsafe_root)):
+            return True
+    return False
+
+
 def cleanup_artifacts(
     repo_root: Path,
     *,
@@ -802,6 +1117,10 @@ def cleanup_artifacts(
         if isinstance(scratch_dir, str) and not scratch_dir.strip():
             raise DeliveryError("scratch directory path must be non-empty")
         raw_scratch = Path(scratch_dir).expanduser()
+        if ".." in raw_scratch.parts:
+            raise DeliveryError(
+                f"refusing to clean scratch directory with parent traversal '..': {raw_scratch}"
+            )
         try:
             if _is_symlink_or_junction(raw_scratch):
                 raise DeliveryError(
@@ -822,13 +1141,7 @@ def cleanup_artifacts(
         if not resolved_scratch.is_dir():
             raise DeliveryError(f"scratch path is not a directory: {resolved_scratch}")
 
-        is_fs_root = resolved_scratch == Path(resolved_scratch.anchor)
-        if (
-            is_fs_root
-            or resolved_scratch == home
-            or resolved_scratch == root
-            or root.is_relative_to(resolved_scratch)
-        ):
+        if _is_unsafe_scratch_root(resolved_scratch, home=home, root=root):
             raise DeliveryError(
                 f"refusing to clean unsafe scratch root: {resolved_scratch}"
             )

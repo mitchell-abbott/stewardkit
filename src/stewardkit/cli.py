@@ -1603,6 +1603,8 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
             raise SweepPrepError("cannot combine --baseline with --prev-sha")
         if args.baseline and args.grep_patterns:
             raise SweepPrepError("cannot combine --baseline with --grep")
+        if args.baseline and args.no_auto_refs:
+            raise SweepPrepError("cannot combine --baseline with --no-auto-refs")
 
         repo = find_repo_root(Path(args.repo))
         home_dir = (
@@ -1618,6 +1620,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
             effective_max_bytes = args.max_bytes if args.max_bytes is not None else 100_000
             b_report = prepare_baseline_sweep(
                 repo_root=repo,
+                base_ref=args.base,
                 max_bytes=effective_max_bytes,
                 out_path=out_path,
                 skip_checks=args.skip_checks,

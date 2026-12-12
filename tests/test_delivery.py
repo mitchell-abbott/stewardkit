@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from collections import namedtuple
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
+import tempfile
 import pytest
 
 from stewardkit.cli import main
@@ -19,6 +22,7 @@ from stewardkit.delivery import (
     CleanupReport,
     DeliveryCheckReport,
     DeliveryError,
+    _resolve_gh_executable,
     check_delivery,
     cleanup_artifacts,
 )
@@ -180,6 +184,191 @@ def test_check_delivery_gates_and_gh_ci_status_rollup(
     assert ci_pend.status == "FAIL"
     assert "build-linux" in ci_pend.detail
     assert "deploy/preview" in ci_pend.detail
+
+    # 3b. CLOSED/MERGED PR, Draft PR, DIRTY/BLOCKED/UNSTABLE, malformed rollup, empty rollup
+    for closed_state in ("CLOSED", "MERGED"):
+        closed_payload = json.dumps(
+            {
+                "number": 42,
+                "state": closed_state,
+                "isDraft": False,
+                "baseRefName": "main",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": [
+                    {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                ],
+            }
+        )
+        rep_closed = check_delivery(
+            repo,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+            gh_runner=lambda _cmd, _cwd, _p=closed_payload: _fake_proc(0, stdout=_p),
+        )
+        assert rep_closed.ok is False
+        ci_closed = {c.name: c for c in rep_closed.checks}["ci_checks"]
+        assert ci_closed.status == "FAIL"
+        assert "not OPEN" in ci_closed.detail
+
+    for draft_payload_dict in (
+        {
+            "number": 42,
+            "state": "OPEN",
+            "isDraft": True,
+            "baseRefName": "main",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            ],
+        },
+        {
+            "number": 42,
+            "state": "OPEN",
+            "isDraft": False,
+            "baseRefName": "main",
+            "mergeStateStatus": "DRAFT",
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            ],
+        },
+    ):
+        dp = json.dumps(draft_payload_dict)
+        rep_draft = check_delivery(
+            repo,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+            gh_runner=lambda _cmd, _cwd, _p=dp: _fake_proc(0, stdout=_p),
+        )
+        assert rep_draft.ok is False
+        ci_draft = {c.name: c for c in rep_draft.checks}["ci_checks"]
+        assert ci_draft.status == "FAIL"
+        assert "draft" in ci_draft.detail
+
+    for bad_merge_state in ("DIRTY", "UNSTABLE", "BLOCKED"):
+        bad_merge_payload = json.dumps(
+            {
+                "number": 42,
+                "state": "OPEN",
+                "isDraft": False,
+                "baseRefName": "main",
+                "mergeStateStatus": bad_merge_state,
+                "statusCheckRollup": [
+                    {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                ],
+            }
+        )
+        rep_bm = check_delivery(
+            repo,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+            gh_runner=lambda _cmd, _cwd, _p=bad_merge_payload: _fake_proc(0, stdout=_p),
+        )
+        assert rep_bm.ok is False
+        ci_bm = {c.name: c for c in rep_bm.checks}["ci_checks"]
+        assert ci_bm.status == "FAIL"
+        assert bad_merge_state in ci_bm.detail
+
+    malformed_nonlist = json.dumps(
+        {
+            "number": 42,
+            "state": "OPEN",
+            "isDraft": False,
+            "baseRefName": "main",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": {"not": "a list"},
+        }
+    )
+    rep_ml = check_delivery(
+        repo,
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+        gh_runner=lambda _cmd, _cwd: _fake_proc(0, stdout=malformed_nonlist),
+    )
+    assert rep_ml.ok is False
+    assert {c.name: c for c in rep_ml.checks}["ci_checks"].status == "FAIL"
+
+    malformed_entry = json.dumps(
+        {
+            "number": 42,
+            "state": "OPEN",
+            "isDraft": False,
+            "baseRefName": "main",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": ["not-a-dict"],
+        }
+    )
+    rep_me = check_delivery(
+        repo,
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+        gh_runner=lambda _cmd, _cwd: _fake_proc(0, stdout=malformed_entry),
+    )
+    assert rep_me.ok is False
+    ci_me = {c.name: c for c in rep_me.checks}["ci_checks"]
+    assert ci_me.status == "FAIL"
+    assert "(malformed status entry)" in ci_me.detail
+
+    empty_clean = json.dumps(
+        {
+            "number": 42,
+            "state": "OPEN",
+            "isDraft": False,
+            "baseRefName": "main",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [],
+        }
+    )
+    rep_ec = check_delivery(
+        repo,
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+        gh_runner=lambda _cmd, _cwd: _fake_proc(0, stdout=empty_clean),
+    )
+    assert rep_ec.ok is True
+    assert {c.name: c for c in rep_ec.checks}["ci_checks"].status == "WARN"
+
+    for empty_bad_state in ("UNKNOWN", "BEHIND"):
+        empty_bad = json.dumps(
+            {
+                "number": 42,
+                "state": "OPEN",
+                "isDraft": False,
+                "baseRefName": "main",
+                "mergeStateStatus": empty_bad_state,
+                "statusCheckRollup": [],
+            }
+        )
+        rep_eb = check_delivery(
+            repo,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+            gh_runner=lambda _cmd, _cwd, _p=empty_bad: _fake_proc(0, stdout=_p),
+        )
+        assert rep_eb.ok is False
+        assert {c.name: c for c in rep_eb.checks}["ci_checks"].status == "FAIL"
+
+    # 3c. _resolve_gh_executable rejects repo-local gh binaries and filters Windows CWD PATH entries
+    fake_cwd_bin = tmp_path / "fake_repo_cwd"
+    fake_cwd_bin.mkdir()
+    local_gh = fake_cwd_bin / "gh"
+    local_gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    local_gh.chmod(local_gh.stat().st_mode | stat.S_IXUSR)
+    safe_bin = tmp_path / "safe_bin"
+    safe_bin.mkdir()
+    safe_gh = safe_bin / "gh"
+    safe_gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    safe_gh.chmod(safe_gh.stat().st_mode | stat.S_IXUSR)
+
+    assert _resolve_gh_executable(fake_cwd_bin, env={"PATH": str(fake_cwd_bin)}) is None
+    assert (
+        _resolve_gh_executable(
+            fake_cwd_bin,
+            platform_name="nt",
+            env={"PATH": os.pathsep.join(["", ".", str(safe_bin)])},
+        )
+        == str(safe_gh.resolve())
+    )
+    assert _resolve_gh_executable(fake_cwd_bin, platform_name="nt", env={"PATH": f".{os.pathsep}"}) is None
 
     # 4. Base-branch mismatch on green PR -> WARN (ok remains True)
     mismatch_payload = json.dumps(
@@ -365,10 +554,11 @@ def test_cleanup_artifacts_allowlist_dry_run_and_symlink_safety(
     (repo / "docs" / "notes.md").write_text("# Keep\n", encoding="utf-8")
     (scratch / "important_user_file.txt").write_text("do not touch\n", encoding="utf-8")
 
-    # Allowlisted ephemeral artifacts inside repo
+    # Allowlisted ephemeral artifacts inside repo (including nested dirs for POSIX dir_fd cleanup)
     pytest_cache = repo / ".pytest_cache"
-    (pytest_cache / "v" / "cache").mkdir(parents=True)
+    (pytest_cache / "v" / "cache" / "deep").mkdir(parents=True)
     (pytest_cache / "v" / "cache" / "lastfailed").write_text("{}", encoding="utf-8")
+    (pytest_cache / "v" / "cache" / "deep" / "leaf.txt").write_text("leaf\n", encoding="utf-8")
     tmp_pytest_dir = repo / "tmp_pytest_run1"
     tmp_pytest_dir.mkdir()
     (tmp_pytest_dir / "log.txt").write_text("temp\n", encoding="utf-8")
@@ -468,13 +658,33 @@ def test_cleanup_artifacts_allowlist_dry_run_and_symlink_safety(
     out_empty = capsys.readouterr().out
     assert "cleanup" in out_empty or "skipped" in out_empty
 
-    # Dangerous scratch roots MUST be refused
-    for dangerous in (repo, tmp_path, home, Path(tmp_path.anchor)):
+    # Dangerous scratch roots MUST be refused (including shared temp roots & ancestors of home)
+    for dangerous in (repo, tmp_path, home, Path(tmp_path.anchor), Path(tempfile.gettempdir())):
         with pytest.raises(DeliveryError, match="unsafe scratch root"):
             cleanup_artifacts(repo, scratch_dir=dangerous, home_dir=home)
+
+    if os.name != "nt" and Path("/tmp").is_dir():
+        with pytest.raises(DeliveryError, match="unsafe scratch root"):
+            cleanup_artifacts(repo, scratch_dir=Path("/tmp").resolve(), home_dir=home)
+
+    # Ancestor of home MUST be refused even when repo is outside that ancestor
+    users_dir = tmp_path / "users_parent"
+    nested_home = users_dir / "alice"
+    nested_home.mkdir(parents=True)
+    external_repo = tmp_path / "external_repo"
+    external_repo.mkdir()
+    with pytest.raises(DeliveryError, match="unsafe scratch root"):
+        cleanup_artifacts(external_repo, scratch_dir=users_dir, home_dir=nested_home)
+
+    # Parent traversal '..' in --scratch MUST be refused before symlink/resolve checks
+    (scratch / "sub").mkdir(exist_ok=True)
+    with pytest.raises(DeliveryError, match="parent traversal"):
+        cleanup_artifacts(repo, scratch_dir=str(scratch / "sub" / ".."), home_dir=home)
 
     if symlinks_supported:
         symlink_scratch = tmp_path / "scratch_link"
         symlink_scratch.symlink_to(scratch)
         with pytest.raises(DeliveryError, match="symlink or junction scratch"):
             cleanup_artifacts(repo, scratch_dir=symlink_scratch, home_dir=home)
+        with pytest.raises(DeliveryError, match="parent traversal"):
+            cleanup_artifacts(repo, scratch_dir=str(symlink_scratch / "sub" / ".."), home_dir=home)

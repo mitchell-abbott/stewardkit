@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path, PurePosixPath
 import shlex
 import stat
 
-from stewardkit._git_utils import _decode_utf8, _run_git
+from stewardkit._git_utils import _decode_utf8, _run_git, _validate_git_ref
 from stewardkit.config import (
     CONFIG_FILENAME,
     LOCAL_CONFIG_FILENAME,
@@ -31,6 +32,8 @@ from stewardkit.test_parsers import (
 
 _MAX_DETECT_READ_BYTES = 1_048_576
 _MAX_WALK_FILES = 5_000
+_MAX_WALK_DIRS = 2_000
+_MAX_WALK_ENTRIES = 10_000
 _MAX_WALK_DEPTH = 8
 _GIT_DETECT_TIMEOUT_SEC = 10.0
 
@@ -274,16 +277,13 @@ def _infer_test_root(rel_posix: str) -> str:
 def _collapse_test_roots(raw_roots: set[str]) -> list[str]:
     if not raw_roots:
         return []
-    if "." in raw_roots and len(raw_roots) == 1:
+    if "." in raw_roots:
         return ["."]
-    ordered = sorted(raw_roots, key=lambda r: (0 if r == "." else len(PurePosixPath(r).parts), r))
+    ordered = sorted(raw_roots, key=lambda r: (len(PurePosixPath(r).parts), r))
     kept: list[str] = []
     for cand in ordered:
-        if cand == ".":
-            kept.append(cand)
-            continue
         if any(
-            existing != "." and (cand == existing or cand.startswith(existing + "/"))
+            cand == existing or cand.startswith(existing + "/")
             for existing in kept
         ):
             continue
@@ -291,11 +291,23 @@ def _collapse_test_roots(raw_roots: set[str]) -> list[str]:
     return sorted(kept)
 
 
+def _sanitize_cli_test_roots(roots: Sequence[str]) -> list[str]:
+    """Filter control chars/commas and prefix leading-'-' paths with './' for argparse safety."""
+    safe: list[str] = []
+    for root_entry in roots:
+        if "," in root_entry or any(ord(c) < 0x20 or ord(c) == 0x7F for c in root_entry):
+            continue
+        safe.append(f"./{root_entry}" if root_entry.startswith("-") else root_entry)
+    return safe
+
+
 def _discover_tests_universal(
     root: Path,
     *,
     max_files: int = _MAX_WALK_FILES,
     max_depth: int = _MAX_WALK_DEPTH,
+    max_dirs: int = _MAX_WALK_DIRS,
+    max_entries: int = _MAX_WALK_ENTRIES,
 ) -> tuple[list[str], list[str], int, list[str], bool]:
     """Walk `root` safely (no symlinks, bounded depth/count) across all 27 language adapters."""
     detected_roots_raw: set[str] = set()
@@ -303,19 +315,40 @@ def _discover_tests_universal(
     detected_test_files = 0
     unsupported_files: list[str] = []
     inspected_files = 0
+    inspected_dirs = 0
+    inspected_entries = 0
     truncated = False
 
     queue: deque[tuple[Path, int]] = deque([(root, 0)])
     while queue and not truncated:
         cur_dir, depth = queue.popleft()
+        inspected_dirs += 1
+        if inspected_dirs > max_dirs:
+            truncated = True
+            break
+
+        raw_entries: list[os.DirEntry[str]] = []
+        hit_entry_cap = False
         try:
             with os.scandir(cur_dir) as it:
-                entries = sorted(it, key=lambda e: e.name)
+                for entry in it:
+                    raw_entries.append(entry)
+                    if inspected_entries + len(raw_entries) > max_entries:
+                        hit_entry_cap = True
+                        break
         except OSError:
             continue
+        if hit_entry_cap:
+            truncated = True
+        raw_entries.sort(key=lambda e: e.name)
 
         subdirs: list[Path] = []
-        for entry in entries:
+        for entry in raw_entries:
+            inspected_entries += 1
+            if inspected_entries > max_entries:
+                truncated = True
+                break
+
             entry_path = Path(entry.path)
             try:
                 if _is_symlink_or_junction(entry_path):
@@ -338,6 +371,9 @@ def _discover_tests_universal(
             if inspected_files > max_files:
                 truncated = True
                 break
+
+            if st.st_size > _MAX_DETECT_READ_BYTES:
+                continue
 
             rel_posix = entry_path.relative_to(root).as_posix()
             matched_adapter = None
@@ -497,8 +533,14 @@ def detect_repo_onboarding(
         if any(rf.path == "GEMINI.md" for rf in existing_rule_files)
         else "AGENTS.md"
     )
-    recommended_default_branch = default_branch
-    recommended_test_roots = list(detected_test_roots) if detected_test_roots else ["tests"]
+    try:
+        recommended_default_branch = _validate_git_ref(
+            default_branch, label="default branch", error_cls=ConfigError
+        )
+    except (ValueError, ConfigError):
+        recommended_default_branch = "main"
+    safe_cli_test_roots = _sanitize_cli_test_roots(detected_test_roots)
+    recommended_test_roots = list(safe_cli_test_roots) if safe_cli_test_roots else ["tests"]
 
     recommended_flags: list[str] = []
     if recommended_team:
@@ -507,9 +549,9 @@ def detect_repo_onboarding(
         recommended_flags.extend(["--antigravity-file", recommended_antigravity_file])
     if recommended_default_branch != "main":
         recommended_flags.extend(["--default-branch", recommended_default_branch])
-    if detected_test_roots and detected_test_roots != ["tests"]:
+    if safe_cli_test_roots and safe_cli_test_roots != ["tests"]:
         recommended_flags.append("--test-roots")
-        recommended_flags.extend(detected_test_roots)
+        recommended_flags.extend(safe_cli_test_roots)
     if not gitignore_has_local:
         recommended_flags.append("--update-gitignore")
     if not (existing_docs["intent"] and existing_docs["how_it_works"]):

@@ -377,6 +377,7 @@ def _run_pre_sweep_checks(
     allow_protected: bool = False,
     disk_usage_fn: Callable[[Path], Any] | None = None,
     baseline_mode: bool = False,
+    explicit_base_ref: str | None = None,
 ) -> list[CheckResult]:
     checks: list[CheckResult] = [
         _check_disk_space(repo_root, cfg, disk_usage_fn=disk_usage_fn),
@@ -408,11 +409,12 @@ def _run_pre_sweep_checks(
 
     checks.append(_check_git_hygiene(repo_root, cfg))
 
+    prot_base_ref = explicit_base_ref if baseline_mode else effective_base
     try:
         prot_check, _prot_violations = _check_protected_files(
             repo_root,
             cfg,
-            explicit_base_ref=None if baseline_mode else effective_base,
+            explicit_base_ref=prot_base_ref,
             allow_protected=allow_protected,
         )
     except CheckBarError as exc:
@@ -954,6 +956,26 @@ def _run_opt_in_tests(
     return result, check
 
 
+_INLINE_UNICODE_CONTROLS: frozenset[int] = frozenset(
+    {
+        0x061C,  # ARABIC LETTER MARK
+        0x200E,  # LEFT-TO-RIGHT MARK
+        0x200F,  # RIGHT-TO-LEFT MARK
+        0x2028,  # LINE SEPARATOR
+        0x2029,  # PARAGRAPH SEPARATOR
+        0x202A,  # LEFT-TO-RIGHT EMBEDDING
+        0x202B,  # RIGHT-TO-LEFT EMBEDDING
+        0x202C,  # POP DIRECTIONAL FORMATTING
+        0x202D,  # LEFT-TO-RIGHT OVERRIDE
+        0x202E,  # RIGHT-TO-LEFT OVERRIDE
+        0x2066,  # LEFT-TO-RIGHT ISOLATE
+        0x2067,  # RIGHT-TO-LEFT ISOLATE
+        0x2068,  # FIRST STRONG ISOLATE
+        0x2069,  # POP DIRECTIONAL ISOLATE
+    }
+)
+
+
 def _sanitize_inline_control_chars(value: str) -> str:
     out: list[str] = []
     for ch in value:
@@ -964,8 +986,10 @@ def _sanitize_inline_control_chars(value: str) -> str:
             out.append("\\n")
         elif ch == "\t":
             out.append("\\t")
-        elif code < 0x20 or code == 0x7F:
+        elif code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F):
             out.append(f"\\x{code:02x}")
+        elif code in _INLINE_UNICODE_CONTROLS:
+            out.append(f"\\u{code:04x}")
         else:
             out.append(ch)
     return "".join(out)
@@ -2105,6 +2129,7 @@ def render_baseline_bundle(
 def prepare_baseline_sweep(
     repo_root: Path,
     *,
+    base_ref: str | None = None,
     max_bytes: int = 100_000,
     out_path: Path | str | None = None,
     skip_checks: bool = False,
@@ -2134,14 +2159,24 @@ def prepare_baseline_sweep(
     if not root.is_dir():
         raise SweepPrepError(f"repository path is not a directory: {root}")
 
-    resolved_home = (
-        resolve_path_strict_cycles(Path(home_dir).expanduser()) if home_dir is not None else None
-    )
+    resolved_home: Path | None = None
+    if home_dir is not None:
+        try:
+            resolved_home = resolve_path_strict_cycles(Path(home_dir).expanduser())
+        except (OSError, RuntimeError) as exc:
+            raise SweepPrepError(f"unable to resolve home directory {home_dir}: {exc}") from exc
     cfg, _sources = resolve_config_with_sources(root, home_dir=resolved_home)
     if cfg.mode == "excluded":
         raise SweepPrepError(
             "directory is excluded by user config (projectless.exclude_paths)"
         )
+
+    validated_base_ref: str | None = None
+    if base_ref is not None:
+        validated_base_ref = _validate_base_ref(base_ref)
+    effective_base = (
+        validated_base_ref if validated_base_ref is not None else cfg.git.default_branch
+    )
 
     toplevel_proc = _run_git(root, "rev-parse", "--show-toplevel")
     if toplevel_proc is None or toplevel_proc.returncode != 0:
@@ -2204,12 +2239,13 @@ def prepare_baseline_sweep(
             root,
             cfg,
             branch=branch,
-            effective_base=cfg.git.default_branch,
+            effective_base=effective_base,
             dirty=dirty,
             dirty_files=dirty_files,
             allow_protected=allow_protected,
             disk_usage_fn=disk_usage_fn,
             baseline_mode=True,
+            explicit_base_ref=validated_base_ref,
         )
 
     test_run: TestRunResult | None = None

@@ -41,6 +41,7 @@ from stewardkit.sweep_prep import (
     TestRunResult,
     _escape_md_cell,
     _extract_changed_symbols,
+    _sanitize_inline_control_chars,
     _split_test_cmd,
     _truncate_tail_utf8,
     _write_bundle_safely,
@@ -2290,8 +2291,68 @@ def test_sweep_prep_baseline_chunks_excludes_exempt_and_routes_specialists(
     assert main(["sweep-prep", str(repo), "--baseline", "--grep", "verify_token", "--home", str(home)]) == 1
     assert "cannot combine --baseline with --grep" in capsys.readouterr().err
 
+    assert main(["sweep-prep", str(repo), "--baseline", "--no-auto-refs", "--home", str(home)]) == 1
+    assert "cannot combine --baseline with --no-auto-refs" in capsys.readouterr().err
+
     with pytest.raises(SweepPrepError, match="positive integer"):
         prepare_baseline_sweep(repo, max_bytes=0, home_dir=home)
+
+    # --baseline --base <ref> forwards base_ref to protected_files & rejects option-like refs
+    base_repo = tmp_path / "baseline_base_repo"
+    init_repo(
+        base_repo,
+        default_branch="main",
+        require_tests_doc_parity=False,
+        min_free_disk_gb=0.0,
+    )
+    bcfg = load_config(base_repo)
+    bcfg.bar.protected_files = ["config/policy.txt"]
+    write_config(base_repo, bcfg)
+    (base_repo / "config").mkdir()
+    (base_repo / "config" / "policy.txt").write_text("v1\n", encoding="utf-8")
+    _init_git(base_repo, default_branch="main")
+    _git(base_repo, "checkout", "-b", "release/next")
+    (base_repo / "config" / "policy.txt").write_text("v2\n", encoding="utf-8")
+    _commit_all(base_repo, "update policy on release/next")
+    _git(base_repo, "checkout", "-b", "feat/on-release")
+    (base_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _commit_all(base_repo, "add feature on release/next")
+
+    rep_default_base = prepare_baseline_sweep(
+        base_repo, home_dir=home, disk_usage_fn=_AMPLE_DISK
+    )
+    assert rep_default_base.ok is False
+    assert {c.name: c.status for c in rep_default_base.checks}["protected_files"] == "FAIL"
+
+    rep_release_base = prepare_baseline_sweep(
+        base_repo, base_ref="release/next", home_dir=home, disk_usage_fn=_AMPLE_DISK
+    )
+    assert rep_release_base.ok is True
+    assert {c.name: c.status for c in rep_release_base.checks}["protected_files"] == "PASS"
+
+    rc_base_cli = main(
+        [
+            "sweep-prep",
+            str(base_repo),
+            "--baseline",
+            "--base",
+            "release/next",
+            "--home",
+            str(home),
+            "--json",
+        ]
+    )
+    assert rc_base_cli == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    with pytest.raises(SweepPrepError, match="base ref"):
+        prepare_baseline_sweep(base_repo, base_ref="-evil", home_dir=home)
+    assert main(["sweep-prep", str(base_repo), "--baseline", "--base=-evil", "--home", str(home)]) == 1
+    capsys.readouterr()
+
+    # _sanitize_inline_control_chars escapes NEL, LS/PS, C1 controls, and BiDi overrides
+    sanitized = _sanitize_inline_control_chars("a\x85b\u2028c\u2029d\x9be\u202ef\u2066g\u061ch")
+    assert sanitized == r"a\x85b\u2028c\u2029d\x9be\u202ef\u2066g\u061ch"
 
     # Excluded mode fails closed
     excl_home = tmp_path / "excl_home"

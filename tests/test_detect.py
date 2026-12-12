@@ -10,8 +10,19 @@ import pytest
 
 from stewardkit.cli import main
 from stewardkit.config import CONFIG_FILENAME, LOCAL_CONFIG_FILENAME
-from stewardkit.detect import DetectError, RepoDetectionReport, detect_repo_onboarding
+from stewardkit.detect import (
+    DetectError,
+    RepoDetectionReport,
+    _collapse_test_roots,
+    _discover_tests_universal,
+    detect_repo_onboarding,
+)
 from stewardkit.markers import END_MARKER, START_MARKER
+from stewardkit.test_parsers import (
+    DEFAULT_MAX_SCAN_BYTES,
+    is_rust_test_file,
+    is_zig_test_file,
+)
 
 
 def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
@@ -237,3 +248,75 @@ def test_init_detect_discovers_git_harnesses_languages_and_recommends_flags(
     # Non-existent repo raises DetectError
     with pytest.raises(DetectError, match="does not exist"):
         detect_repo_onboarding(tmp_path / "does_not_exist", home_dir=home)
+
+    # CLI option injection hardening, '.' collapsing, invalid origin/HEAD fallback, walk caps, bounded parsers
+    assert _collapse_test_roots({".", "tests", "pkg/unit"}) == ["."]
+
+    inj_repo = tmp_path / "inj_repo"
+    (inj_repo / "--force").mkdir(parents=True)
+    (inj_repo / "--force" / "test_a.py").write_text("def test_a():\n    assert True\n", encoding="utf-8")
+    (inj_repo / "bad,dir").mkdir(parents=True)
+    (inj_repo / "bad,dir" / "test_b.py").write_text("def test_b():\n    assert True\n", encoding="utf-8")
+    if os.name != "nt":
+        (inj_repo / "ctrl\x07dir").mkdir(parents=True)
+        (inj_repo / "ctrl\x07dir" / "test_c.py").write_text(
+            "def test_c():\n    assert True\n", encoding="utf-8"
+        )
+    subprocess.run(["git", "init", "-b", "main", str(inj_repo)], check=True, capture_output=True)
+    _git(inj_repo, "config", "user.email", "a@example.com")
+    _git(inj_repo, "config", "user.name", "A")
+    _git(inj_repo, "config", "commit.gpgsign", "false")
+    _git(inj_repo, "add", "-A")
+    _git(inj_repo, "commit", "-m", "seed injection repo")
+    # Point origin/HEAD at an option-like ref name `-evil` -> must fall back to "main"
+    _git(inj_repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/-evil")
+
+    inj_rep = detect_repo_onboarding(inj_repo, home_dir=home)
+    assert inj_rep.recommended_default_branch == "main"
+    assert "--default-branch" not in inj_rep.recommended_flags
+    assert "./--force" in inj_rep.recommended_flags
+    assert "--force" not in inj_rep.recommended_flags
+    assert "bad,dir" not in inj_rep.recommended_flags
+    assert all("\x07" not in flag for flag in inj_rep.recommended_flags)
+
+    # Directory-count cap truncates cleanly on empty-dir floods
+    flood_repo = tmp_path / "flood_repo"
+    flood_repo.mkdir()
+    for i in range(10):
+        (flood_repo / f"empty_{i}").mkdir()
+    _roots, _langs, _cnt, _unsup, was_truncated = _discover_tests_universal(
+        flood_repo, max_dirs=5
+    )
+    assert was_truncated is True
+
+    # Rust and Zig content-sniffers use bounded O_NOFOLLOW reads (reject symlinks & oversized files)
+    parser_dir = tmp_path / "bounded_parsers"
+    parser_dir.mkdir()
+    real_rs = parser_dir / "real.rs"
+    real_rs.write_text("#[test]\nfn ok() {}\n", encoding="utf-8")
+    real_zig = parser_dir / "real.zig"
+    real_zig.write_text('test "ok" {}\n', encoding="utf-8")
+    assert is_rust_test_file(real_rs, "src/real.rs") is True
+    assert is_zig_test_file(real_zig, "src/real.zig") is True
+
+    big_rs = parser_dir / "big.rs"
+    with big_rs.open("wb") as fh:
+        fh.write(b"#[test]\nfn big() {}\n")
+        fh.truncate(DEFAULT_MAX_SCAN_BYTES + 4096)
+    big_zig = parser_dir / "big.zig"
+    with big_zig.open("wb") as fh:
+        fh.write(b'test "big" {}\n')
+        fh.truncate(DEFAULT_MAX_SCAN_BYTES + 4096)
+    assert is_rust_test_file(big_rs, "src/big.rs") is False
+    assert is_zig_test_file(big_zig, "src/big.zig") is False
+
+    try:
+        sym_rs = parser_dir / "sym.rs"
+        sym_rs.symlink_to(real_rs)
+        sym_zig = parser_dir / "sym.zig"
+        sym_zig.symlink_to(real_zig)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        assert is_rust_test_file(sym_rs, "src/sym.rs") is False
+        assert is_zig_test_file(sym_zig, "src/sym.zig") is False

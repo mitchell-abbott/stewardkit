@@ -638,13 +638,13 @@ Run pre-sweep verification gates (including folded `check-bar` `protected_files`
 | Flag | Default | Description |
 | --- | --- | --- |
 | `repo` | `.` | Target repository directory (walks upward; scopes diff and `git grep` to package subdir in monorepos). |
-| `--base <ref>` | configured `git.default_branch` | Base git ref to diff against (inferred in Global Mode; rejects empty, leading-`-`, whitespace, or control-char refs). |
-| `--baseline` | `false` | Partition tracked non-exempt files (`git ls-files --stage -z`, excluding `bar.exempt_review_files` and `tests.ignore_globs`, never excluding `.stewardkit.toml` / `.stewardkit.local.toml`, flagging git `120000` symlinks and working-tree symlinks/junctions without following them) into deterministic byte-budgeted subsystem chunks paired with per-chunk security triggers and matched specialist bindings. Mutually exclusive with `--prev-sha` and `--grep`. |
+| `--base <ref>` | configured `git.default_branch` | Base git ref to diff against (inferred in Global Mode; under `--baseline`, forwarded to folded `protected_files` validation; rejects empty, leading-`-`, whitespace, or control-char refs). |
+| `--baseline` | `false` | Partition tracked non-exempt files (`git ls-files --stage -z`, excluding `bar.exempt_review_files` and `tests.ignore_globs`, never excluding `.stewardkit.toml` / `.stewardkit.local.toml`, flagging git `120000` symlinks and working-tree symlinks/junctions without following them) into deterministic byte-budgeted subsystem chunks paired with per-chunk security triggers and matched specialist bindings. Supports `--base <ref>` (forwarded to folded `protected_files` validation); mutually exclusive with `--prev-sha`, `--grep`, and `--no-auto-refs`. |
 | `--max-bytes <int>` | `100000` | Maximum byte budget per baseline chunk (positive integer; single files exceeding `--max-bytes` are isolated with `oversized: true`). Requires `--baseline`. |
 | `--prev-sha <sha>` | none | Prior review checkpoint commit/ref; embeds an exempt-filtered `## Incremental Fix Diff` (`<prev-sha>..HEAD`) alongside the full branch diff for Round 2+ re-reviews. Mutually exclusive with `--baseline`. |
 | `--allow-protected` | `false` | Downgrade folded `protected_files` violations from `FAIL` to advisory `WARN` after explicit owner approval. |
 | `--grep <pattern>` | none | Bundle fixed-string (`git grep -F -e`) repo-wide reference hits for `<pattern>` inside `## Interaction Surface & Repo-Wide References` (repeatable; rejects empty, whitespace, NUL, and newline `\n`/`\r` patterns). Mutually exclusive with `--baseline`. |
-| `--no-auto-refs` | `false` | Disable automatic changed-symbol reference lookups (still honors explicit `--grep` patterns). |
+| `--no-auto-refs` | `false` | Disable automatic changed-symbol reference lookups (still honors explicit `--grep` patterns). Mutually exclusive with `--baseline`. |
 | `--no-skills` | `false` | Skip embedded diff-scoped specialist skill routing (`## Recommended Specialist Bindings`) in the handoff bundle and JSON output. |
 | `--run-tests` | `false` | Strictly opt-in execution of `[stewardkit.tests].command` (or `--test-cmd`) with `shell=False`, capturing up to the last `16 KiB` of output into `## Verification & Test Run` and appending a `test_suite` check. Never auto-runs without this flag. |
 | `--test-cmd <cmd>` | configured `[stewardkit.tests].command` | Explicit test command string (parsed via `shlex.split`, executed with `shell=False`) overriding `[stewardkit.tests].command`. Requires `--run-tests`. |
@@ -868,7 +868,7 @@ Run the single-call Step 6 pre-delivery verification gate across Project Mode an
 #### Exit Codes
 
 - **`0`**: All nine delivery preflight checks returned `PASS` or advisory `WARN`.
-- **`1`**: At least one check returned `FAIL` (dirty working tree, on base/default branch or detached `HEAD`, git hygiene violation, sync drift, parity/doc-reader/Bar violation, insufficient disk space, or failing/pending PR CI checks), or a fatal error occurred (`DeliveryError`, `ConfigError`, `MarkerError`, excluded/non-git/missing repo, or invalid `--base`).
+- **`1`**: At least one check returned `FAIL` (dirty working tree, on base/default branch or detached `HEAD`, git hygiene violation, sync drift, parity/doc-reader/Bar violation, insufficient disk space, or failing/pending/non-`OPEN`/draft/blocked/malformed PR CI checks), or a fatal error occurred (`DeliveryError`, `ConfigError`, `MarkerError`, excluded/non-git/missing repo, or invalid `--base`).
 
 #### Pre-Delivery Checks
 
@@ -882,7 +882,7 @@ Run the single-call Step 6 pre-delivery verification gate across Project Mode an
 | 6 | `protected_files` | Project Mode: `FAIL` if `bar.protected_files` changed unless `--allow-protected` downgrades to `WARN`. Global Mode: `PASS` (`skipped`). |
 | 7 | `no_test_figures_in_docs` | Project Mode: scans `docs.tests` for concrete test figures when enabled (`FAIL` on violations; `WARN` if doc missing). Global Mode: `PASS` (`skipped`). |
 | 8 | `disk_space` | Free space on `hygiene.disk_check_path` (or repo root) vs. `hygiene.min_free_disk_gb`. |
-| 9 | `ci_checks` | `PASS` when `--skip-ci` is set, when `git.delivery_mode != "pull-request"`, or when all `CheckRun` and `StatusContext` entries in `gh pr view --json ... statusCheckRollup` are green on the expected base branch; `FAIL` if any check is failing or pending (never merge before required checks pass); advisory `WARN` on base-branch mismatch, missing `gh` CLI, no open PR, timeout (15s), non-zero `gh` exit, or invalid JSON. |
+| 9 | `ci_checks` | Fail-closed PR CI/status verification (`gh` resolution filters empty/`.` `PATH` entries on Windows and rejects binaries inside `cwd` or the repo to block CWD binary hijacking). `PASS` when `--skip-ci` is set, when `git.delivery_mode != "pull-request"`, or when an `OPEN`, non-draft PR targeting the expected base branch has a clean merge state and at least one passing `CheckRun`/`StatusContext` with zero failing or pending entries in `gh pr view --json ... statusCheckRollup`. `FAIL` on non-`OPEN` (`CLOSED`/`MERGED`) PRs, draft PRs (`isDraft` or `mergeStateStatus = DRAFT`), malformed `statusCheckRollup` payloads or non-dict entries, failing or pending checks, `DIRTY`/`UNSTABLE`/`BLOCKED` merge states, or `0` passed checks when `mergeStateStatus` is `UNKNOWN` or `BEHIND` (never merge before required checks pass). Advisory `WARN` when `0` passed checks are reported with another merge state (never `PASS`), on base-branch mismatch, missing/blocked `gh` CLI, no open PR, timeout (15s), non-zero `gh` exit, or invalid JSON. |
 
 #### JSON Output Fields (`--json`)
 
@@ -894,7 +894,7 @@ Safely remove strictly allowlisted ephemeral pytest and StewardKit temporary art
 
 - **Repository root allowlist:** `.pytest_cache`, `pytest-of-*`, `tmp_pytest*`, `.stewardkit-tmp*`.
 - **Optional `--scratch` allowlist:** `pytest*`, `handoff_*.md`, `sk_*`, `xdg_*`, `pr*_body.md`.
-- **Safety invariants:** Non-allowlisted files are never touched. Top-level symlinks, junctions, and non-regular entries are safely refused (`action = "skipped"`). Allowlisted directories are deleted iteratively bottom-up (`_safe_rmtree_no_symlinks`), unlinking any nested symlinks/junctions without ever descending into their targets. Passing a symlink/junction `--scratch` path or an unsafe scratch root (filesystem root, user `home`, `repo_root`, or any ancestor directory of `repo_root`) fails closed with `DeliveryError`.
+- **Safety invariants:** Non-allowlisted files are never touched. Top-level symlinks, junctions, and non-regular entries are safely refused (`action = "skipped"`). On POSIX systems supporting `dir_fd`, allowlisted deletions run TOCTOU-safely via directory file descriptors (`dir_fd` + `O_NOFOLLOW` + `O_DIRECTORY` in `_safe_rmtree_dir_fd` and `os.unlink(..., dir_fd=...)`), falling back to iterative bottom-up `_safe_rmtree_no_symlinks` on platforms without `dir_fd`—unlinking nested symlinks/junctions without ever descending into their targets. Passing a `--scratch` path containing `..` parent traversal, a symlink/junction `--scratch`, or an unsafe scratch root—filesystem roots, `$HOME` and all `$HOME` ancestors, `repo_root` and all `repo_root` ancestors, exact shared OS temp roots (`/tmp`, `/private/tmp`, `/var/tmp`, `tempfile.gettempdir()`, etc., while still allowing dedicated subdirectories inside them), or top-level OS system roots (`/etc`, `/usr`, `/var`, `/private`, `/bin`, `/sbin`, `/opt`, `/System`, `/Library`, `/Applications`, and Windows `WINDIR`/`SystemRoot`/`ProgramFiles*`/`ProgramData`)—fails closed with `DeliveryError`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
