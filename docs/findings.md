@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/code-first-and-sweep-prep-v2` | Dec 11, 2026, 9:55 PM CT | Round 3 Fix Complete — Ready for Round 4 Re-Review & Re-Audit | Fresh Round 4 code re-review + security re-audit (`stewardkit sweep-prep --prev-sha`), PR targeting `release/next` |
+| `feat/code-first-and-sweep-prep-v2` | Dec 11, 2026, 9:55 PM CT | Clean (Round 4: **0 Bar findings** & **`0 Critical / 0 High / 0 Medium / 0 Low`** Security Re-Audit) — opening PR targeting `release/next` | Owner review & squash-merge into `release/next`, then begin PR 2 (`feat/nits-findings-and-test-stubs`) |
 
 ## Active Branch Steps & Kept Findings
 
@@ -14,6 +14,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Step 2 — Round 1 Frozen Code Review, Security Audit, & Class Fixes (Dec 11, 2026, 10:31 PM CT):** Completed Round 1 frozen Code Review (`6` kept Bar findings) and Security Audit (`0 Critical | 1 High | 3 Medium | 3 Low`) — `9` unique kept findings after deduplicating `3` overlaps; pinned every failure class with regression tests across `tests/test_sweep_prep.py` and `tests/test_skills.py`, resolved all `9` findings across `_git_utils.py`, `sweep_prep.py`, `skills.py`, `cli.py`, and `check_bar.py`, and updated `docs/how-it-works.md`, `docs/tests.md`, and `docs/findings.md`.
 - **Step 3 — Round 2 Fresh Code Re-Review, Security Re-Audit, & Class Fixes (Dec 11, 2026, 10:39 PM CT – Dec 11, 2026, 10:46 PM CT):** Completed Round 2 fresh Code Re-Review (`PASS — 0 Bar findings`, all `R1-1`–`R1-9` verified) and Round 2 fresh Security Re-Audit (`0 Critical | 0 High | 1 Medium | 2 Low` at `5b53486`, `Dec 11, 2026, 10:39 PM CT`); pinned all `3` findings (`R2-M1`, `R2-L1`, `R2-L2`) with regression tests in `tests/test_harnesses.py` and `tests/test_sweep_prep.py`, resolved all `3` across `config.py`, `_git_utils.py`, `sweep_prep.py`, and `cli.py` (plus propagating `specialist_routing.base_ref`), and updated `docs/configuration.md`, `docs/how-it-works.md`, `docs/tests.md`, and `docs/findings.md`.
 - **Step 4 — Round 3 Fresh Code Re-Review, Security Re-Audit, & Class Fix (Dec 11, 2026, 10:52 PM CT – Dec 11, 2026, 10:57 PM CT):** Completed Round 3 fresh Code Re-Review (`PASS — 0 Bar findings`, all `R2-M1`, `R2-L1`, `R2-L2` verified) and Round 3 fresh Security Re-Audit (`0 Critical | 0 High | 0 Medium | 1 Low` at `24b9e8b`, `Dec 11, 2026, 10:52 PM CT`); pinned `R3-L1` with regression coverage in `tests/test_sweep_prep.py` (zero new test functions), resolved `R3-L1` in `src/stewardkit/_git_utils.py`, and updated `docs/how-it-works.md` and `docs/findings.md`.
+- **Step 5 — Round 4 Fresh Code Re-Review & Independent Security Re-Audit (Dec 11, 2026, 11:02 PM CT):** Fresh Round 4 Code Re-Review returned **`PASS` (`0 Bar findings`)**; fresh Round 4 independent Security Re-Audit across the complete `af3575f..2198ce6` branch returned **`0 Critical | 0 High | 0 Medium | 0 Low` — CLEAN**. Verified all 9 `sweep-prep` v2 gates (`pytest`: 330 passed; `check-tests`: 274/274 PASS, `doc_readers=0`; `check-bar --allow-protected`: `ok: true`, `0` concrete test figures; `sync --check`: 5/5 PASS, `CLAUDE.md` `3,495 B`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
