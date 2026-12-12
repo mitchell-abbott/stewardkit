@@ -179,7 +179,7 @@ _BAR_KEYS = frozenset(
 _DOCS_KEYS = frozenset(
     {"intent", "how_it_works", "tests", "findings", "nits_dir", "timezone", "clock_format"}
 )
-_TESTS_KEYS = frozenset({"roots", "check_doc_readers", "ignore_globs"})
+_TESTS_KEYS = frozenset({"roots", "check_doc_readers", "ignore_globs", "command"})
 
 LOCAL_ALLOWED_STEWARDKIT_KEYS = frozenset(
     {"orchestration_mode", "recommended_specialist_catalog"}
@@ -944,6 +944,11 @@ class HygieneConfig:
             raise ConfigError("hygiene.allow_overnight_loops must be a boolean")
 
 
+_NON_EXEMPT_CONFIG_NAMES = frozenset(
+    {CONFIG_FILENAME.lower(), LOCAL_CONFIG_FILENAME.lower()}
+)
+
+
 @dataclass
 class BarConfig:
     """Review bar and file-protection policies (`[stewardkit.bar]`)."""
@@ -975,6 +980,13 @@ class BarConfig:
             allow_empty=True,
             rel_paths=True,
         )
+        for entry in self.exempt_review_files:
+            norm = entry.rstrip("/")
+            if PurePosixPath(norm).name.lower() in _NON_EXEMPT_CONFIG_NAMES:
+                raise ConfigError(
+                    f"bar.exempt_review_files cannot exempt '{CONFIG_FILENAME}' or "
+                    f"'{LOCAL_CONFIG_FILENAME}' (got {entry!r})"
+                )
 
 
 @dataclass
@@ -1017,13 +1029,14 @@ class DocsConfig:
 
 @dataclass
 class TestsConfig:
-    """Test discovery roots and parity options (`[stewardkit.tests]`)."""
+    """Test discovery roots, parity options, and opt-in test runner command (`[stewardkit.tests]`)."""
 
     __test__ = False
 
     roots: list[str] = field(default_factory=lambda: ["tests"])
     check_doc_readers: bool = True
     ignore_globs: list[str] = field(default_factory=list)
+    command: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         self.roots = _validate_str_list(
@@ -1040,6 +1053,16 @@ class TestsConfig:
             "tests.ignore_globs",
             allow_empty=True,
         )
+        if not isinstance(self.command, (list, tuple)):
+            raise ConfigError("tests.command must be a list of non-empty strings")
+        cleaned_cmd: list[str] = []
+        for idx, item in enumerate(self.command):
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigError(f"tests.command[{idx}] must be a non-empty string")
+            if "\x00" in item:
+                raise ConfigError(f"tests.command[{idx}] must not contain NUL bytes")
+            cleaned_cmd.append(item)
+        self.command = tuple(cleaned_cmd)
 
 
 def _is_valid_exclude_path(entry: str) -> bool:
@@ -2367,6 +2390,7 @@ def _resolve_global_config(
         "tests.roots": "default",
         "tests.check_doc_readers": "default",
         "tests.ignore_globs": "default",
+        "tests.command": "default",
         "projectless.state_mode": "user" if "state_mode" in u_proj_raw else "default",
         "projectless.exclude_paths": "user" if "exclude_paths" in u_proj_raw else "default",
     }
@@ -2700,6 +2724,7 @@ def resolve_config_with_sources(
         roots=tests_raw.get("roots", ["tests"]),
         check_doc_readers=tests_raw.get("check_doc_readers", TestsConfig.check_doc_readers),
         ignore_globs=tests_raw.get("ignore_globs", []),
+        command=tests_raw.get("command", ()),
     )
 
     shared_cfg = WorkflowConfig(
@@ -2772,6 +2797,7 @@ def resolve_config_with_sources(
         "tests.roots": "shared" if "roots" in tests_raw else "default",
         "tests.check_doc_readers": "shared" if "check_doc_readers" in tests_raw else "default",
         "tests.ignore_globs": "shared" if "ignore_globs" in tests_raw else "default",
+        "tests.command": "shared" if "command" in tests_raw else "default",
         "projectless.state_mode": "user" if "state_mode" in u_proj_raw else "default",
         "projectless.exclude_paths": "user" if "exclude_paths" in u_proj_raw else "default",
     }
@@ -2851,6 +2877,7 @@ def config_to_dict(cfg: WorkflowConfig) -> dict[str, Any]:
             "roots": list(cfg.tests.roots),
             "check_doc_readers": cfg.tests.check_doc_readers,
             "ignore_globs": list(cfg.tests.ignore_globs),
+            "command": list(cfg.tests.command),
         },
     }
 
@@ -2959,9 +2986,11 @@ def dump_config(cfg: WorkflowConfig, *, full: bool = False) -> str:
             f"roots = {_toml_str_list(cfg.tests.roots)}",
             f"check_doc_readers = {_toml_bool(cfg.tests.check_doc_readers)}",
             f"ignore_globs = {_toml_str_list(cfg.tests.ignore_globs)}",
-            "",
         ]
     )
+    if cfg.tests.command:
+        lines.append(f"command = {_toml_str_list(list(cfg.tests.command))}")
+    lines.append("")
     return "\n".join(lines)
 
 

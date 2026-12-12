@@ -9,6 +9,10 @@ This repository dogfoods `stewardkit` itself: Python `>=3.11` stdlib-only on mac
 - **Pre-release security audit:** Before cutting any release via `.github/workflows/release.yml`, a fresh independent security audit must return **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix—if any finding is identified and fixed, a fresh security auditor must re-audit cleanly to all 0s before running the release workflow.
 - **Cutting releases:** Preview queued release changes via GitHub's compare view (`compare/main...release/next`); manually opened `release/next` → `main` PRs are blocked by `check-target-branch`, and releases are cut exclusively via the **Release** workflow (`.github/workflows/release.yml`, `workflow_dispatch` on `release/next`).
 
+## Code-First Deterministic Skill Rule
+
+- Any workflow step or verification check in the `steward-*` skillset that can be executed deterministically (git/diff assembly, ledger formatting, timestamping, file chunking, static scanning, parity stubbing, repo discovery, delivery/cleanup checks) MUST be implemented in pure-stdlib `stewardkit` CLI code rather than LLM prose—for speed, lower token usage, and determinism. Reserve skill instructions for judgment, reasoning, and orchestration.
+
 <!-- stewardkit:start -->
 ## Workflow Contract (`stewardkit`)
 

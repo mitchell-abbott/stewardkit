@@ -4,14 +4,35 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
+import shlex
+import signal
 import stat
 import subprocess
+import threading
+import time
 from typing import Any
 
+from stewardkit._git_utils import (
+    _OID_HEX_RE,
+    _decode_utf8,
+    _is_path_exempt,
+    _normalize_exempt_patterns,
+    _parse_porcelain_z,
+    _run_git,
+    _to_repo_rel,
+    _validate_git_ref,
+    SecurityTrigger,
+    detect_security_surfaces,
+)
+from stewardkit.check_bar import (
+    CheckBarError,
+    _check_no_test_figures_gate,
+    _check_protected_files,
+)
 from stewardkit.config import (
     CONFIG_FILENAME,
     ConfigError,
@@ -33,12 +54,95 @@ from stewardkit.doctor import (
     _check_tests_parity,
     has_failures,
 )
+from stewardkit.skills import (
+    DiffSkillRouting,
+    discover_skills,
+    match_skills_from_paths,
+)
 from stewardkit.test_parity import find_doc_reader_tests
 
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _PIPE_ESCAPE_RE = re.compile(r"(?<!\\)(\\*+)(\|)")
-_OID_HEX_RE = re.compile(r"[0-9a-f]{40,64}")
 _MAX_SYMLINK_HOPS = 40
+_MAX_AUTO_SYMBOLS = 20
+_MAX_GREP_LINES_PER_QUERY = 25
+_MAX_GREP_LINE_CHARS = 512
+_MAX_GREP_RAW_LINE_BYTES = 4096
+_GREP_QUERY_TIMEOUT_SEC = 15.0
+_MAX_INTERACTION_REF_BYTES = 32_768
+_MAX_TEST_OUTPUT_BYTES = 16_384
+_MAX_SYMBOL_LINE_LEN = 512
+
+# Strictly linear-time regexes (possessive quantifiers, no nested repetition).
+_HUNK_HEADER_RE = re.compile(r"^@@\s++-[0-9,]++\s++\+[0-9,]++\s++@@\s*+(.*)$")
+_SYMBOL_DECL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*+(?:async\s++)?def\s++([A-Za-z_][A-Za-z0-9_]*+)\s*+\("),
+    re.compile(
+        r"^\s*+(?:export\s++)?(?:default\s++)?(?:abstract\s++)?"
+        r"(?:class|interface|struct|enum|trait)\s++([A-Za-z_][A-Za-z0-9_]*+)\b"
+    ),
+    re.compile(
+        r"^\s*+(?:export\s++)?(?:default\s++)?(?:async\s++)?function\s++([A-Za-z_][A-Za-z0-9_]*+)\s*+\("
+    ),
+    re.compile(
+        r"^\s*+(?:pub(?:\([^)]{0,64}\))?\s++)?(?:async\s++)?(?:fn|func)\s++"
+        r"(?:\([^)]{0,64}\)\s++)?([A-Za-z_][A-Za-z0-9_]*+)\s*+[\(\[<]"
+    ),
+    re.compile(r"^\s*+(?:export\s++)?(?:const|type)\s++([A-Za-z_][A-Za-z0-9_]*+)\s*+[=:]"),
+)
+
+_TRIVIAL_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "main",
+        "init",
+        "setup",
+        "teardown",
+        "data",
+        "item",
+        "items",
+        "value",
+        "values",
+        "result",
+        "results",
+        "config",
+        "error",
+        "errors",
+        "index",
+        "args",
+        "kwargs",
+        "self",
+        "true",
+        "false",
+        "none",
+        "null",
+        "test",
+        "tests",
+        "mock",
+        "path",
+        "paths",
+        "file",
+        "files",
+        "line",
+        "lines",
+        "text",
+        "name",
+        "names",
+        "type",
+        "kind",
+        "mode",
+        "opts",
+        "info",
+        "list",
+        "dict",
+        "temp",
+        "util",
+        "utils",
+        "helper",
+        "helpers",
+        "default",
+        "defaults",
+    }
+)
 
 
 class SweepPrepError(RuntimeError):
@@ -53,6 +157,32 @@ class ChangedFile:
     path: str
     old_path: str | None = None
     exempt: bool = False
+
+
+@dataclass(frozen=True)
+class InteractionRef:
+    """Repo-wide reference lookup bundled for read-only reviewers."""
+
+    query: str
+    source: str
+    matches: tuple[str, ...]
+    truncated: bool = False
+    timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class TestRunResult:
+    """Captured result of an opt-in `--run-tests` execution."""
+
+    __test__ = False
+
+    command: tuple[str, ...]
+    exit_code: int | None
+    passed: bool
+    timed_out: bool
+    duration_sec: float
+    output_excerpt: str
+    truncated: bool = False
 
 
 @dataclass
@@ -79,101 +209,20 @@ class SweepPrepReport:
     zero_change_exit: bool
     bundle_markdown: str
     bundle_path: Path | None = None
+    prev_sha: str | None = None
+    incremental_diff_stat: str = ""
+    incremental_diff_text: str = ""
+    incremental_diff_bytes: int = 0
+    security_audit_required: bool = False
+    security_triggers: list[SecurityTrigger] = field(default_factory=list)
+    interaction_refs: list[InteractionRef] = field(default_factory=list)
+    specialist_routing: DiffSkillRouting | None = None
+    test_result: TestRunResult | None = None
 
 
-def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
-    """Run a git command with raw UTF-8 bytes captured (never invokes a shell)."""
-    try:
-        return subprocess.run(
-            ["git", "-C", str(cwd), *args],
-            capture_output=True,
-            check=False,
-        )
-    except OSError:
-        return None
-
-
-def _decode_utf8(raw: bytes) -> str:
-    return raw.decode("utf-8", errors="replace")
-
-
-def _validate_base_ref(ref: str) -> str:
+def _validate_base_ref(ref: str, *, label: str = "base ref") -> str:
     """Reject empty, option-like, whitespace, or control-char git refs."""
-    if not isinstance(ref, str) or not ref:
-        raise SweepPrepError("base ref must be a non-empty git ref")
-    if ref.startswith("-"):
-        raise SweepPrepError(f"invalid base ref {ref!r}: must not start with '-'")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ref):
-        raise SweepPrepError(
-            f"invalid base ref {ref!r}: must not contain whitespace or control characters"
-        )
-    return ref
-
-
-def _to_repo_rel(git_path: str, repo_subpath: str) -> tuple[str, bool]:
-    """Convert a git-toplevel-relative POSIX path to a `repo_root`-relative POSIX path.
-
-    Returns `(rel_path, inside_repo_subpath)`.
-    """
-    norm = git_path.lstrip("/")
-    if not repo_subpath:
-        return norm, True
-    prefix = f"{repo_subpath}/"
-    if norm.startswith(prefix):
-        return norm[len(prefix) :], True
-    if norm == repo_subpath:
-        return ".", True
-    return norm, False
-
-
-def _parse_porcelain_z(raw: str, repo_subpath: str) -> list[str]:
-    """Parse `git status --porcelain -z` output into deduplicated repo-relative paths."""
-    tokens = raw.split("\0")
-    dirty: list[str] = []
-    seen: set[str] = set()
-    idx = 0
-    total = len(tokens)
-    while idx < total:
-        entry = tokens[idx]
-        idx += 1
-        if not entry or len(entry) < 4:
-            continue
-        xy = entry[:2]
-        path_str = entry[3:]
-        rel, _inside = _to_repo_rel(path_str, repo_subpath)
-        if rel and rel not in seen:
-            seen.add(rel)
-            dirty.append(rel)
-        # In porcelain v1 -z, rename/copy entries append an extra NUL-terminated source path.
-        if "R" in xy or "C" in xy:
-            if idx < total:
-                idx += 1
-    return dirty
-
-
-def _normalize_exempt_patterns(patterns: Sequence[str]) -> tuple[str, ...]:
-    out: list[str] = []
-    for raw in patterns:
-        norm = raw.replace("\\", "/")
-        while norm.startswith("./"):
-            norm = norm[2:]
-        norm = norm.strip("/")
-        if norm:
-            out.append(norm)
-    return tuple(out)
-
-
-def _is_path_exempt(rel_path: str, exempt_patterns: tuple[str, ...]) -> bool:
-    norm = rel_path
-    while norm.startswith("./"):
-        norm = norm[2:]
-    norm = norm.strip("/")
-    if not norm:
-        return False
-    for ex in exempt_patterns:
-        if norm == ex or norm.startswith(ex + "/"):
-            return True
-    return False
+    return _validate_git_ref(ref, label=label, error_cls=SweepPrepError)
 
 
 def _parse_diff_name_status_z(
@@ -286,6 +335,7 @@ def _run_pre_sweep_checks(
     effective_base: str,
     dirty: bool,
     dirty_files: list[str],
+    allow_protected: bool = False,
     disk_usage_fn: Callable[[Path], Any] | None = None,
 ) -> list[CheckResult]:
     checks: list[CheckResult] = [
@@ -318,6 +368,20 @@ def _run_pre_sweep_checks(
 
     checks.append(_check_git_hygiene(repo_root, cfg))
 
+    try:
+        prot_check, _prot_violations = _check_protected_files(
+            repo_root,
+            cfg,
+            explicit_base_ref=effective_base,
+            allow_protected=allow_protected,
+        )
+    except CheckBarError as exc:
+        raise SweepPrepError(str(exc)) from exc
+    checks.append(prot_check)
+
+    fig_check, _fig_violations = _check_no_test_figures_gate(repo_root, cfg, [])
+    checks.append(fig_check)
+
     if not dirty:
         checks.append(CheckResult("working_tree", "PASS", "working tree is clean"))
     else:
@@ -349,6 +413,493 @@ def _run_pre_sweep_checks(
         )
 
     return checks
+
+
+def _is_nontrivial_symbol(name: str) -> bool:
+    if len(name) < 4:
+        return False
+    if name.startswith("__") and name.endswith("__"):
+        return False
+    lower = name.lower()
+    if lower.startswith("test_") or name.startswith("Test"):
+        return False
+    stripped = name.lstrip("_")
+    if len(stripped) < 4:
+        return False
+    if stripped.lower() in _TRIVIAL_SYMBOLS:
+        return False
+    return True
+
+
+def _extract_symbol_from_code_line(line: str) -> str | None:
+    snippet = line[:_MAX_SYMBOL_LINE_LEN]
+    for pat in _SYMBOL_DECL_PATTERNS:
+        m = pat.match(snippet)
+        if m is not None:
+            return m.group(1)
+    return None
+
+
+def _extract_changed_symbols(
+    diff_text: str,
+    *,
+    max_symbols: int = _MAX_AUTO_SYMBOLS,
+) -> list[str]:
+    """Extract up to `max_symbols` non-trivial changed symbol names in linear time."""
+    if not diff_text or max_symbols <= 0:
+        return []
+    symbols: list[str] = []
+    seen: set[str] = set()
+
+    def _record(candidate: str | None) -> bool:
+        if candidate is None or candidate in seen or not _is_nontrivial_symbol(candidate):
+            return False
+        seen.add(candidate)
+        symbols.append(candidate)
+        return len(symbols) >= max_symbols
+
+    in_hunk = False
+    for raw_line in diff_text.split("\n"):
+        if raw_line.endswith("\r"):
+            raw_line = raw_line[:-1]
+        if raw_line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if raw_line.startswith("@@ "):
+            in_hunk = True
+            hm = _HUNK_HEADER_RE.match(raw_line[:_MAX_SYMBOL_LINE_LEN])
+            if hm is not None:
+                ctx = hm.group(1).strip()
+                if ctx and _record(_extract_symbol_from_code_line(ctx)):
+                    return symbols
+            continue
+        if not in_hunk:
+            continue
+        if raw_line.startswith("+") or raw_line.startswith("-"):
+            if _record(_extract_symbol_from_code_line(raw_line[1:])):
+                return symbols
+    return symbols
+
+
+def _read_bounded_line(stream: Any, max_bytes: int) -> tuple[bytes | None, bool]:
+    """Read one line up to `max_bytes`, discarding any remainder until LF or EOF."""
+    chunk = stream.readline(max_bytes)
+    if not chunk:
+        return None, False
+    if chunk.endswith(b"\n"):
+        return chunk, False
+    exceeded = False
+    while True:
+        extra = stream.readline(max_bytes)
+        if not extra:
+            break
+        exceeded = True
+        if extra.endswith(b"\n"):
+            break
+    return chunk, exceeded
+
+
+def _collect_interaction_refs(
+    git_toplevel: Path,
+    *,
+    head_sha: str,
+    scope: str,
+    repo_subpath: str,
+    exempt_patterns: tuple[str, ...],
+    diff_text: str,
+    grep_patterns: Sequence[str],
+    auto_refs: bool,
+) -> list[InteractionRef]:
+    """Run fixed-string `git grep` queries for explicit `--grep` patterns and changed symbols."""
+    queries: list[tuple[str, str]] = []
+    seen_queries: set[str] = set()
+
+    for raw_pat in grep_patterns:
+        if not isinstance(raw_pat, str) or not raw_pat.strip():
+            raise SweepPrepError("--grep pattern must be a non-empty string")
+        if "\x00" in raw_pat:
+            raise SweepPrepError("--grep pattern must not contain NUL bytes")
+        if "\n" in raw_pat or "\r" in raw_pat:
+            raise SweepPrepError("--grep pattern must not contain newline characters")
+        if raw_pat not in seen_queries:
+            seen_queries.add(raw_pat)
+            queries.append((raw_pat, "grep"))
+
+    if auto_refs and diff_text:
+        for sym in _extract_changed_symbols(diff_text, max_symbols=_MAX_AUTO_SYMBOLS):
+            if sym not in seen_queries:
+                seen_queries.add(sym)
+                queries.append((sym, "auto-symbol"))
+
+    if not queries:
+        return []
+
+    refs: list[InteractionRef] = []
+    remaining_bytes = _MAX_INTERACTION_REF_BYTES
+    head_prefix = f"{head_sha}:"
+    per_file_cap = str(_MAX_GREP_LINES_PER_QUERY + 1)
+
+    for pattern, source in queries:
+        if remaining_bytes <= 0:
+            if source == "auto-symbol":
+                break
+            refs.append(
+                InteractionRef(
+                    query=pattern,
+                    source=source,
+                    matches=(),
+                    truncated=True,
+                )
+            )
+            continue
+
+        cmd = [
+            "git",
+            "-C",
+            str(git_toplevel),
+            "-c",
+            "core.quotepath=false",
+            "grep",
+            "--no-textconv",
+            "-n",
+            "-I",
+            "-F",
+            "--no-color",
+            "-m",
+            per_file_cap,
+            "-e",
+            pattern,
+            head_sha,
+            "--",
+            scope,
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        except OSError:
+            if source == "grep":
+                refs.append(InteractionRef(query=pattern, source=source, matches=(), truncated=False))
+            continue
+
+        matched_lines: list[str] = []
+        truncated = False
+        stopped_early = False
+        timed_out_event = threading.Event()
+        proc_lock = threading.Lock()
+        reaped = False
+
+        def _kill_grep(p: subprocess.Popen[bytes] = proc) -> None:
+            with proc_lock:
+                if reaped:
+                    return
+                timed_out_event.set()
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
+        timer = threading.Timer(_GREP_QUERY_TIMEOUT_SEC, _kill_grep)
+        timer.daemon = True
+        timer.start()
+
+        try:
+            stdout = proc.stdout
+            if stdout is not None:
+                while True:
+                    raw_line_bytes, line_exceeded = _read_bounded_line(
+                        stdout, _MAX_GREP_RAW_LINE_BYTES
+                    )
+                    if raw_line_bytes is None:
+                        break
+                    raw_line = _decode_utf8(raw_line_bytes.rstrip(b"\r\n"))
+                    cleaned = (
+                        raw_line[len(head_prefix) :]
+                        if raw_line.startswith(head_prefix)
+                        else raw_line
+                    )
+                    if ":" in cleaned:
+                        git_path, rest = cleaned.split(":", 1)
+                        rel, inside = _to_repo_rel(git_path, repo_subpath)
+                        if not inside:
+                            continue
+                        if source == "auto-symbol" and _is_path_exempt(rel, exempt_patterns):
+                            continue
+                        display_line = f"{rel}:{rest}"
+                    else:
+                        display_line = cleaned
+
+                    if line_exceeded or len(display_line) > _MAX_GREP_LINE_CHARS:
+                        display_line = display_line[:_MAX_GREP_LINE_CHARS] + "..."
+
+                    if len(matched_lines) >= _MAX_GREP_LINES_PER_QUERY:
+                        truncated = True
+                        stopped_early = True
+                        break
+
+                    line_bytes = len(display_line.encode("utf-8")) + 1
+                    if line_bytes > remaining_bytes:
+                        remaining_bytes = 0
+                        truncated = True
+                        stopped_early = True
+                        break
+
+                    matched_lines.append(display_line)
+                    remaining_bytes -= line_bytes
+        finally:
+            timer.cancel()
+            with proc_lock:
+                reaped = True
+            timer.join(timeout=1.0)
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        timed_out = timed_out_event.is_set()
+        if timed_out:
+            truncated = True
+        elif not stopped_early and proc.returncode not in {0, 1}:
+            if source == "grep":
+                refs.append(
+                    InteractionRef(
+                        query=pattern,
+                        source=source,
+                        matches=(),
+                        truncated=False,
+                        timed_out=False,
+                    )
+                )
+            continue
+
+        if source == "grep" or matched_lines or timed_out:
+            refs.append(
+                InteractionRef(
+                    query=pattern,
+                    source=source,
+                    matches=tuple(matched_lines),
+                    truncated=truncated,
+                    timed_out=timed_out,
+                )
+            )
+
+    return refs
+
+
+def _truncate_tail_utf8(
+    data: bytes,
+    max_bytes: int,
+    *,
+    already_truncated: bool = False,
+) -> tuple[str, bool]:
+    if len(data) > max_bytes:
+        tail = data[-max_bytes:]
+        was_truncated = True
+    else:
+        tail = data
+        was_truncated = already_truncated
+    if was_truncated and tail:
+        skip = 0
+        while skip < 3 and skip < len(tail) and (tail[skip] & 0xC0) == 0x80:
+            skip += 1
+        if skip:
+            tail = tail[skip:]
+    return _decode_utf8(tail), was_truncated
+
+
+def _split_test_cmd(cmd: str, *, posix: bool | None = None) -> list[str]:
+    """Split a `--test-cmd` string into argv while preserving Windows backslash paths."""
+    if not isinstance(cmd, str) or not cmd.strip():
+        raise SweepPrepError("--test-cmd must be a non-empty command string")
+    if "\x00" in cmd:
+        raise SweepPrepError("--test-cmd must not contain NUL bytes")
+    use_posix = (os.name != "nt") if posix is None else posix
+    try:
+        raw_tokens = shlex.split(cmd, posix=use_posix)
+    except ValueError as exc:
+        raise SweepPrepError(f"invalid --test-cmd syntax: {exc}") from exc
+    if not use_posix:
+        argv: list[str] = []
+        for tok in raw_tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in {'"', "'"}:
+                tok = tok[1:-1]
+            argv.append(tok)
+    else:
+        argv = raw_tokens
+    if not argv or any(not part.strip() or "\x00" in part for part in argv):
+        raise SweepPrepError("--test-cmd must parse into non-empty arguments")
+    return argv
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate a spawned test process and its process group (best-effort)."""
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_opt_in_tests(
+    root: Path,
+    cfg: WorkflowConfig,
+    *,
+    test_cmd: str | None,
+    test_timeout: int,
+) -> tuple[TestRunResult, CheckResult]:
+    """Execute opt-in test suite command (`shell=False`) and capture bounded tail output."""
+    if test_cmd is not None:
+        argv = _split_test_cmd(test_cmd)
+    else:
+        argv = list(cfg.tests.command)
+        if not argv:
+            raise SweepPrepError(
+                "no test command configured; pass --test-cmd <cmd> or set "
+                "[stewardkit.tests].command in .stewardkit.toml"
+            )
+
+    t0 = time.monotonic()
+    timed_out = False
+    exit_code: int | None = None
+    popen_kwargs: dict[str, Any] = {
+        "cwd": root,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "shell": False,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    else:
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+    try:
+        proc = subprocess.Popen(argv, **popen_kwargs)
+    except OSError as exc:
+        raise SweepPrepError(f"unable to execute test command {argv[0]!r}: {exc}") from exc
+
+    buf_lock = threading.Lock()
+    chunks: deque[bytes] = deque()
+    buffered_bytes = 0
+    total_bytes = 0
+    stream_truncated = False
+    max_keep = _MAX_TEST_OUTPUT_BYTES + 4096
+
+    def _drain_stdout() -> None:
+        nonlocal buffered_bytes, total_bytes, stream_truncated
+        stdout = proc.stdout
+        if stdout is None:
+            return
+        try:
+            while True:
+                chunk = stdout.read(4096)
+                if not chunk:
+                    break
+                with buf_lock:
+                    total_bytes += len(chunk)
+                    if total_bytes > _MAX_TEST_OUTPUT_BYTES:
+                        stream_truncated = True
+                    chunks.append(chunk)
+                    buffered_bytes += len(chunk)
+                    while buffered_bytes > max_keep and len(chunks) > 1:
+                        dropped = chunks.popleft()
+                        buffered_bytes -= len(dropped)
+                    if buffered_bytes > max_keep and len(chunks) == 1:
+                        chunks[0] = chunks[0][-max_keep:]
+                        buffered_bytes = len(chunks[0])
+        except OSError:
+            pass
+        finally:
+            try:
+                stdout.close()
+            except OSError:
+                pass
+
+    reader = threading.Thread(target=_drain_stdout, daemon=True)
+    reader.start()
+
+    try:
+        exit_code = proc.wait(timeout=test_timeout)
+        passed = exit_code == 0
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        passed = False
+        _kill_process_tree(proc)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        if proc.poll() is None:
+            _kill_process_tree(proc)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        reader.join(timeout=2.0)
+        if proc.stdout is not None and not reader.is_alive():
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    with buf_lock:
+        combined = b"".join(chunks)
+        was_stream_truncated = stream_truncated
+
+    duration_sec = round(time.monotonic() - t0, 3)
+    excerpt, truncated = _truncate_tail_utf8(
+        combined,
+        _MAX_TEST_OUTPUT_BYTES,
+        already_truncated=was_stream_truncated,
+    )
+    result = TestRunResult(
+        command=tuple(argv),
+        exit_code=exit_code,
+        passed=passed,
+        timed_out=timed_out,
+        duration_sec=duration_sec,
+        output_excerpt=excerpt,
+        truncated=truncated,
+    )
+    cmd_label = " ".join(argv)
+    if timed_out:
+        detail = f"timed out after {test_timeout}s ({cmd_label})"
+    elif passed:
+        detail = f"passed in {duration_sec:.2f}s ({cmd_label})"
+    else:
+        detail = f"failed with exit code {exit_code} in {duration_sec:.2f}s ({cmd_label})"
+    check = CheckResult("test_suite", "PASS" if passed else "FAIL", detail)
+    return result, check
 
 
 def _sanitize_inline_control_chars(value: str) -> str:
@@ -426,6 +977,14 @@ def render_handoff_bundle(
     diff_stat: str,
     diff_text: str,
     zero_change_exit: bool,
+    prev_sha: str | None = None,
+    incremental_diff_stat: str = "",
+    incremental_diff_text: str = "",
+    security_audit_required: bool = False,
+    security_triggers: Sequence[SecurityTrigger] = (),
+    interaction_refs: Sequence[InteractionRef] = (),
+    specialist_routing: DiffSkillRouting | None = None,
+    test_result: TestRunResult | None = None,
 ) -> str:
     """Render the self-contained Frozen Review Handoff Bundle Markdown document."""
     wt_label = "clean" if not dirty else f"dirty ({len(dirty_files)} paths)"
@@ -443,16 +1002,25 @@ def render_handoff_bundle(
             if merge_base
             else "- **Merge-Base:** `none`"
         ),
-        f"- **Working Tree:** {wt_label}",
-        f"- **Zero-Change Exit:** {'yes' if zero_change_exit else 'no'}",
-        "",
-        "## Pre-Sweep Verification",
-        "",
     ]
+    if prev_sha is not None:
+        lines.append(f"- **Previous Checkpoint:** {_render_inline_code(prev_sha)}")
+    lines.extend(
+        [
+            f"- **Working Tree:** {wt_label}",
+            f"- **Zero-Change Exit:** {'yes' if zero_change_exit else 'no'}",
+            "",
+            "## Pre-Sweep Verification",
+            "",
+        ]
+    )
 
-    if skip_checks:
+    if skip_checks and not checks:
         lines.append("_Checks skipped via `--skip-checks`._")
     else:
+        if skip_checks:
+            lines.append("_Standard pre-sweep checks skipped via `--skip-checks`._")
+            lines.append("")
         lines.append("| Status | Check | Detail |")
         lines.append("| --- | --- | --- |")
         for chk in checks:
@@ -460,6 +1028,90 @@ def render_handoff_bundle(
                 f"| {_escape_md_cell(chk.status)} | {_escape_md_cell(_render_inline_code(chk.name))} "
                 f"| {_escape_md_cell(chk.detail)} |"
             )
+
+    lines.extend(["", "## Security Audit Trigger", ""])
+    if security_audit_required and security_triggers:
+        lines.append(
+            f"**Security Audit Required:** yes ({len(security_triggers)} trigger(s) detected)"
+        )
+        lines.append("")
+        lines.append("| Category | Path | Reasons |")
+        lines.append("| --- | --- | --- |")
+        for trig in security_triggers:
+            reasons_text = "; ".join(trig.reasons)
+            lines.append(
+                f"| {_escape_md_cell(_render_inline_code(trig.category))} "
+                f"| {_escape_md_cell(_render_inline_code(trig.path))} "
+                f"| {_escape_md_cell(reasons_text)} |"
+            )
+    else:
+        lines.append("**Security Audit Required:** no (no security-sensitive surfaces detected)")
+
+    if specialist_routing is not None:
+        lines.extend(["", "## Recommended Specialist Bindings", ""])
+        if specialist_routing.domains:
+            lines.append("| Domain | Matched Specialist | Path | Score |")
+            lines.append("| --- | --- | --- | --- |")
+            for dom in specialist_routing.domains:
+                if dom.matched:
+                    top = dom.matches[0]
+                    spec_cell = _escape_md_cell(_render_inline_code(top.skill.name))
+                    path_cell = _escape_md_cell(_render_inline_code(str(top.skill.path)))
+                    score_cell = f"{top.score:.2f}"
+                else:
+                    spec_cell = "_unmatched_"
+                    path_cell = "_none_"
+                    score_cell = "-"
+                lines.append(
+                    f"| {_escape_md_cell(_render_inline_code(dom.domain))} "
+                    f"| {spec_cell} | {path_cell} | {score_cell} |"
+                )
+            if specialist_routing.unmatched_domains:
+                unmatched_csv = ", ".join(
+                    _render_inline_code(d) for d in specialist_routing.unmatched_domains
+                )
+                lines.append("")
+                if specialist_routing.pause_required:
+                    pause_msg = (
+                        f"- **Pause Required:** `require_specialist_skills = true` with "
+                        f"unmatched domain(s): {unmatched_csv}."
+                    )
+                    if specialist_routing.recommended_specialist_catalog:
+                        pause_msg += (
+                            " Recommended catalog: "
+                            + _render_inline_code(specialist_routing.recommended_specialist_catalog)
+                        )
+                    lines.append(pause_msg)
+                else:
+                    lines.append(f"- **Unmatched Domains:** {unmatched_csv}")
+        else:
+            lines.append("_No reviewable domains inferred._")
+
+    if test_result is not None:
+        lines.extend(["", "## Verification & Test Run", ""])
+        if test_result.timed_out:
+            status_label = "TIMED OUT"
+            exit_label = "timeout"
+        elif test_result.passed:
+            status_label = "PASS"
+            exit_label = str(test_result.exit_code)
+        else:
+            status_label = "FAIL"
+            exit_label = str(test_result.exit_code)
+        cmd_str = " ".join(test_result.command)
+        lines.extend(
+            [
+                f"- **Command:** {_render_inline_code(cmd_str)}",
+                f"- **Status:** {_render_inline_code(status_label)} (exit `{exit_label}`, {test_result.duration_sec:.2f}s)",
+            ]
+        )
+        if test_result.truncated:
+            lines.append("- **Output:** _truncated to last 16 KiB_")
+        lines.append("")
+        if test_result.output_excerpt:
+            lines.append(_render_fenced_block(test_result.output_excerpt, "text"))
+        else:
+            lines.append("_No command output._")
 
     lines.extend(
         [
@@ -492,6 +1144,47 @@ def render_handoff_bundle(
         lines.append(_render_fenced_block(diff_stat, "text"))
     else:
         lines.append("_No non-exempt changes._")
+
+    if prev_sha is not None:
+        lines.extend(
+            [
+                "",
+                "## Incremental Fix Diff",
+                "",
+                f"- **Range:** {_render_inline_code(prev_sha)}..{_render_inline_code(head_sha)}",
+                "",
+            ]
+        )
+        if incremental_diff_stat:
+            lines.append(_render_fenced_block(incremental_diff_stat, "text"))
+            lines.append("")
+        if incremental_diff_text:
+            lines.append(_render_fenced_block(incremental_diff_text, "diff"))
+        else:
+            lines.append("_No non-exempt changes since previous checkpoint._")
+
+    if interaction_refs:
+        lines.extend(["", "## Interaction Surface & Repo-Wide References", ""])
+        for ref in interaction_refs:
+            if ref.timed_out:
+                trunc_note = " _(timed out)_"
+            elif ref.truncated:
+                trunc_note = " _(truncated)_"
+            else:
+                trunc_note = ""
+            lines.append(
+                f"### {_render_inline_code(ref.query)} ({_sanitize_inline_control_chars(ref.source)}){trunc_note}"
+            )
+            lines.append("")
+            if ref.matches:
+                lines.append(_render_fenced_block("\n".join(ref.matches), "text"))
+            elif ref.timed_out:
+                lines.append("_Matches omitted due to grep query timeout._")
+            elif ref.truncated:
+                lines.append("_Matches omitted due to 32 KiB reference cap._")
+            else:
+                lines.append("_No matches._")
+            lines.append("")
 
     lines.extend(["", "## Full Frozen Diff", ""])
     if zero_change_exit or not diff_text:
@@ -680,8 +1373,21 @@ def prepare_sweep(
     skip_checks: bool = False,
     home_dir: Path | None = None,
     disk_usage_fn: Callable[[Path], Any] | None = None,
+    prev_sha: str | None = None,
+    allow_protected: bool = False,
+    grep_patterns: Sequence[str] = (),
+    auto_refs: bool = True,
+    include_skills: bool = True,
+    run_tests: bool = False,
+    test_cmd: str | None = None,
+    test_timeout: int = 300,
 ) -> SweepPrepReport:
     """Run pre-sweep checks and build a frozen diff handoff bundle for `repo_root`."""
+    if test_cmd is not None and not run_tests:
+        raise SweepPrepError("--test-cmd requires --run-tests")
+    if isinstance(test_timeout, bool) or not isinstance(test_timeout, int) or test_timeout <= 0:
+        raise SweepPrepError("test_timeout must be a positive integer")
+
     raw_repo = Path(repo_root).expanduser()
     try:
         root = resolve_path_strict_cycles(raw_repo)
@@ -745,6 +1451,27 @@ def prepare_sweep(
             f"unexpected base commit OID for {effective_base!r}: {base_sha!r}"
         )
 
+    resolved_prev_sha: str | None = None
+    if prev_sha is not None:
+        validated_prev = _validate_base_ref(prev_sha, label="prev sha")
+        prev_proc = _run_git(
+            git_toplevel, "rev-parse", "--verify", "--quiet", f"{validated_prev}^{{commit}}"
+        )
+        if (
+            prev_proc is None
+            or prev_proc.returncode != 0
+            or not _decode_utf8(prev_proc.stdout).strip()
+        ):
+            raise SweepPrepError(
+                f"prev ref {validated_prev!r} could not be resolved to a commit"
+            )
+        prev_oid = _decode_utf8(prev_proc.stdout).strip()
+        if not _OID_HEX_RE.fullmatch(prev_oid):
+            raise SweepPrepError(
+                f"unexpected prev commit OID for {validated_prev!r}: {prev_oid!r}"
+            )
+        resolved_prev_sha = prev_oid
+
     branch_proc = _run_git(git_toplevel, "rev-parse", "--abbrev-ref", "HEAD")
     branch = (
         _decode_utf8(branch_proc.stdout).strip()
@@ -777,7 +1504,6 @@ def prepare_sweep(
 
     if skip_checks:
         checks: list[CheckResult] = []
-        ok = True
     else:
         checks = _run_pre_sweep_checks(
             root,
@@ -786,9 +1512,21 @@ def prepare_sweep(
             effective_base=effective_base,
             dirty=dirty,
             dirty_files=dirty_files,
+            allow_protected=allow_protected,
             disk_usage_fn=disk_usage_fn,
         )
-        ok = not has_failures(checks)
+
+    test_result: TestRunResult | None = None
+    if run_tests:
+        test_result, test_check = _run_opt_in_tests(
+            root,
+            cfg,
+            test_cmd=test_cmd,
+            test_timeout=test_timeout,
+        )
+        checks.append(test_check)
+
+    ok = not has_failures(checks)
 
     diff_range = f"{base_sha}..{head_sha}"
     name_status_proc = _run_git(
@@ -858,6 +1596,8 @@ def prepare_sweep(
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             diff_range,
             *pathspecs,
         )
@@ -870,6 +1610,136 @@ def prepare_sweep(
             raise SweepPrepError(f"unable to generate frozen diff: {err_msg}")
         diff_text = _decode_utf8(diff_proc.stdout)
         diff_bytes = len(diff_text.encode("utf-8"))
+
+    incremental_diff_stat = ""
+    incremental_diff_text = ""
+    incremental_diff_bytes = 0
+    if resolved_prev_sha is not None:
+        inc_range = f"{resolved_prev_sha}..{head_sha}"
+        inc_ns_proc = _run_git(
+            git_toplevel,
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--name-status",
+            "-z",
+            inc_range,
+            "--",
+            scope,
+        )
+        if inc_ns_proc is None or inc_ns_proc.returncode != 0:
+            err_msg = (
+                _decode_utf8(inc_ns_proc.stderr).strip()
+                if inc_ns_proc is not None
+                else "git unavailable"
+            )
+            raise SweepPrepError(f"unable to list incremental changed files: {err_msg}")
+        inc_reviewable, _inc_exempt, inc_exempt_git_paths = _parse_diff_name_status_z(
+            _decode_utf8(inc_ns_proc.stdout),
+            repo_subpath,
+            exempt_patterns,
+        )
+        if inc_reviewable:
+            inc_pathspecs = [
+                "--",
+                scope,
+                *(f":(exclude,literal){p}" for p in inc_exempt_git_paths),
+            ]
+            inc_stat_proc = _run_git(
+                git_toplevel,
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--stat",
+                inc_range,
+                *inc_pathspecs,
+            )
+            if inc_stat_proc is None or inc_stat_proc.returncode != 0:
+                err_msg = (
+                    _decode_utf8(inc_stat_proc.stderr).strip()
+                    if inc_stat_proc is not None
+                    else "git unavailable"
+                )
+                raise SweepPrepError(f"unable to generate incremental diff stat: {err_msg}")
+            incremental_diff_stat = _decode_utf8(inc_stat_proc.stdout).rstrip("\r\n")
+
+            inc_diff_proc = _run_git(
+                git_toplevel,
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                inc_range,
+                *inc_pathspecs,
+            )
+            if inc_diff_proc is None or inc_diff_proc.returncode != 0:
+                err_msg = (
+                    _decode_utf8(inc_diff_proc.stderr).strip()
+                    if inc_diff_proc is not None
+                    else "git unavailable"
+                )
+                raise SweepPrepError(f"unable to generate incremental diff: {err_msg}")
+            incremental_diff_text = _decode_utf8(inc_diff_proc.stdout)
+            incremental_diff_bytes = len(incremental_diff_text.encode("utf-8"))
+
+    reviewable_paths: list[str] = []
+    seen_reviewable_paths: set[str] = set()
+    for cf in reviewable_files:
+        if cf.path and cf.path not in seen_reviewable_paths:
+            seen_reviewable_paths.add(cf.path)
+            reviewable_paths.append(cf.path)
+        if (
+            cf.old_path
+            and not _is_path_exempt(cf.old_path, exempt_patterns)
+            and cf.old_path not in seen_reviewable_paths
+        ):
+            seen_reviewable_paths.add(cf.old_path)
+            reviewable_paths.append(cf.old_path)
+    security_triggers = (
+        detect_security_surfaces(reviewable_paths, diff_text, repo_subpath=repo_subpath)
+        if reviewable_files
+        else []
+    )
+    security_audit_required = bool(security_triggers)
+
+    interaction_refs = _collect_interaction_refs(
+        git_toplevel,
+        head_sha=head_sha,
+        scope=scope,
+        repo_subpath=repo_subpath,
+        exempt_patterns=exempt_patterns,
+        diff_text=diff_text,
+        grep_patterns=grep_patterns,
+        auto_refs=auto_refs,
+    )
+
+    specialist_routing: DiffSkillRouting | None = None
+    if include_skills and not zero_change_exit:
+        inventory = discover_skills(
+            repo_root=root,
+            home_dir=resolved_home,
+            include_managed=False,
+        )
+        sec_files = tuple(dict.fromkeys(t.path for t in security_triggers))
+        specialist_routing = match_skills_from_paths(
+            reviewable_paths,
+            inventory,
+            security_sensitive=security_audit_required,
+            security_files=sec_files,
+            include_code_review=True,
+            limit=3,
+            base_ref=effective_base,
+        )
 
     bundle_markdown = render_handoff_bundle(
         mode=cfg.mode,
@@ -887,6 +1757,14 @@ def prepare_sweep(
         diff_stat=diff_stat,
         diff_text=diff_text,
         zero_change_exit=zero_change_exit,
+        prev_sha=resolved_prev_sha,
+        incremental_diff_stat=incremental_diff_stat,
+        incremental_diff_text=incremental_diff_text,
+        security_audit_required=security_audit_required,
+        security_triggers=security_triggers,
+        interaction_refs=interaction_refs,
+        specialist_routing=specialist_routing,
+        test_result=test_result,
     )
 
     bundle_path: Path | None = None
@@ -914,4 +1792,13 @@ def prepare_sweep(
         zero_change_exit=zero_change_exit,
         bundle_markdown=bundle_markdown,
         bundle_path=bundle_path,
+        prev_sha=resolved_prev_sha,
+        incremental_diff_stat=incremental_diff_stat,
+        incremental_diff_text=incremental_diff_text,
+        incremental_diff_bytes=incremental_diff_bytes,
+        security_audit_required=security_audit_required,
+        security_triggers=security_triggers,
+        interaction_refs=interaction_refs,
+        specialist_routing=specialist_routing,
+        test_result=test_result,
     )

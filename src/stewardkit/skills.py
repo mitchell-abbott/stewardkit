@@ -6,10 +6,20 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import stat
 
+from stewardkit._git_utils import (
+    _OID_HEX_RE,
+    _decode_utf8,
+    _is_path_exempt,
+    _normalize_exempt_patterns,
+    _run_git,
+    _to_repo_rel,
+    _validate_git_ref,
+    detect_security_surfaces,
+)
 from stewardkit.config import (
     DEFAULT_SPECIALIST_CATALOG,
     _is_symlink_or_junction,
@@ -92,6 +102,29 @@ class SkillsInventory:
     require_specialist_skills: bool
     recommended_specialist_catalog: str
     warnings: list[str]
+
+
+@dataclass(frozen=True)
+class DomainSkillMatch:
+    """Matched specialist skills for a single inferred domain."""
+
+    domain: str
+    query: str
+    files: tuple[str, ...]
+    matched: bool
+    matches: tuple[SkillMatch, ...]
+
+
+@dataclass(frozen=True)
+class DiffSkillRouting:
+    """Aggregated diff-scoped specialist routing result."""
+
+    domains: tuple[DomainSkillMatch, ...]
+    unmatched_domains: tuple[str, ...]
+    require_specialist_skills: bool
+    recommended_specialist_catalog: str
+    pause_required: bool
+    base_ref: str | None = None
 
 
 def _has_surrogate(text: str) -> bool:
@@ -729,3 +762,613 @@ def match_skills(
         )
     )
     return matches[:limit]
+
+
+_DOMAIN_QUERIES: tuple[tuple[str, str], ...] = (
+    ("devops", "devops ci cd github actions automation"),
+    ("documentation", "technical writer documentation readme"),
+    ("testing", "test automation qa testing"),
+    ("frontend", "frontend ui web react css"),
+    ("database", "database sql schema optimization"),
+    ("mobile", "mobile ios android app"),
+    ("game-dev", "game developer shader godot unity unreal"),
+    ("prompt-engineering", "prompt engineer skill instructions"),
+    ("backend", "backend software architecture engineering"),
+)
+
+_FRONTEND_EXTS: frozenset[str] = frozenset(
+    {".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".html", ".astro"}
+)
+_MOBILE_EXTS: frozenset[str] = frozenset({".swift", ".kt", ".kts", ".dart"})
+_GAMEDEV_EXTS: frozenset[str] = frozenset(
+    {
+        ".gd",
+        ".tscn",
+        ".tres",
+        ".shader",
+        ".gdshader",
+        ".hlsl",
+        ".glsl",
+        ".unity",
+        ".uproject",
+        ".uasset",
+    }
+)
+_DOC_EXTS: frozenset[str] = frozenset({".md", ".rst", ".adoc"})
+_BACKEND_EXTS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".go",
+        ".rs",
+        ".java",
+        ".rb",
+        ".php",
+        ".cs",
+        ".c",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".zig",
+        ".ex",
+        ".exs",
+        ".gleam",
+        ".scala",
+        ".ts",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".sh",
+        ".bash",
+        ".ps1",
+        ".pl",
+        ".lua",
+        ".r",
+    }
+)
+
+
+def _classify_path_domain(rel_path: str) -> str | None:
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    if not norm:
+        return None
+
+    posix = PurePosixPath(norm)
+    parts_lower = tuple(p.lower() for p in posix.parts)
+    name = posix.name
+    lower_name = name.lower()
+    lower_norm = norm.lower()
+    suffix = posix.suffix.lower()
+
+    # 1. Tests
+    if (
+        lower_norm.startswith("tests/")
+        or lower_norm.startswith("test/")
+        or lower_name.startswith("test_")
+        or "_test." in lower_name
+        or ".spec." in lower_name
+        or ".test." in lower_name
+    ):
+        return "testing"
+
+    # 2. CI/CD / DevOps / Release scripts
+    if (
+        lower_norm.startswith(".github/workflows/")
+        or lower_norm.startswith(".github/actions/")
+        or lower_norm.startswith("scripts/")
+        or lower_name.startswith("dockerfile")
+        or lower_name.startswith("docker-compose")
+        or suffix in {".tf", ".tfvars"}
+        or lower_name in {"makefile", "justfile"}
+        or lower_name.startswith("makefile.")
+    ):
+        return "devops"
+
+    # 3. Skills / Prompts
+    if lower_norm.startswith("skills/") or lower_norm.startswith("prompts/"):
+        return "prompt-engineering"
+
+    # 4. Database / SQL
+    if (
+        suffix == ".sql"
+        or lower_norm.startswith("migrations/")
+        or "migrations" in parts_lower[:-1]
+        or lower_name == "schema.prisma"
+    ):
+        return "database"
+
+    # 5. Mobile
+    if (
+        suffix in _MOBILE_EXTS
+        or lower_norm.startswith("ios/")
+        or lower_norm.startswith("android/")
+    ):
+        return "mobile"
+
+    # 6. Game Dev
+    if suffix in _GAMEDEV_EXTS:
+        return "game-dev"
+
+    # 7. Frontend / UI
+    if suffix in _FRONTEND_EXTS:
+        return "frontend"
+
+    # 8. Documentation / Markdown
+    if lower_norm.startswith("docs/") or suffix in _DOC_EXTS:
+        return "documentation"
+
+    # 9. Backend / Core code
+    if suffix in _BACKEND_EXTS:
+        return "backend"
+
+    return None
+
+
+def infer_domains_from_paths(
+    paths: Sequence[str],
+    *,
+    security_sensitive: bool = False,
+    security_files: Sequence[str] = (),
+    include_code_review: bool = True,
+) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Deterministically map changed file paths to `(domain_label, query, matched_files)`."""
+    unique_paths: list[str] = []
+    seen_paths: set[str] = set()
+    for raw in paths:
+        if raw and raw not in seen_paths:
+            seen_paths.add(raw)
+            unique_paths.append(raw)
+
+    buckets: dict[str, list[str]] = {}
+    for rel_path in unique_paths:
+        domain = _classify_path_domain(rel_path)
+        if domain is not None:
+            buckets.setdefault(domain, []).append(rel_path)
+
+    inferred: list[tuple[str, str, tuple[str, ...]]] = []
+    for domain, query in _DOMAIN_QUERIES:
+        matched_files = buckets.get(domain)
+        if matched_files:
+            inferred.append((domain, query, tuple(matched_files)))
+
+    if include_code_review and unique_paths:
+        inferred.append(
+            ("code-review", "code reviewer review correctness", tuple(unique_paths))
+        )
+
+    if security_sensitive:
+        sec_unique: list[str] = []
+        seen_sec: set[str] = set()
+        for raw in security_files:
+            if raw and raw not in seen_sec:
+                seen_sec.add(raw)
+                sec_unique.append(raw)
+        sec_scope = tuple(sec_unique) if sec_unique else tuple(unique_paths)
+        inferred.append(
+            ("security-audit", "application security audit appsec", sec_scope)
+        )
+
+    return inferred
+
+
+def match_skills_from_paths(
+    paths: Sequence[str],
+    inventory: SkillsInventory,
+    *,
+    security_sensitive: bool = False,
+    security_files: Sequence[str] = (),
+    include_code_review: bool = True,
+    limit: int = 3,
+    base_ref: str | None = None,
+) -> DiffSkillRouting:
+    """Match installed specialist skills against domains inferred from `paths`."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise SkillsError("limit must be >= 1")
+
+    inferred = infer_domains_from_paths(
+        paths,
+        security_sensitive=security_sensitive,
+        security_files=security_files,
+        include_code_review=include_code_review,
+    )
+    domain_matches: list[DomainSkillMatch] = []
+    for domain, query, files in inferred:
+        ranked = tuple(match_skills(query, inventory, limit=limit))
+        domain_matches.append(
+            DomainSkillMatch(
+                domain=domain,
+                query=query,
+                files=files,
+                matched=bool(ranked),
+                matches=ranked,
+            )
+        )
+
+    unmatched = tuple(d.domain for d in domain_matches if not d.matched)
+    pause_required = bool(inventory.require_specialist_skills and unmatched)
+    return DiffSkillRouting(
+        domains=tuple(domain_matches),
+        unmatched_domains=unmatched,
+        require_specialist_skills=inventory.require_specialist_skills,
+        recommended_specialist_catalog=inventory.recommended_specialist_catalog,
+        pause_required=pause_required,
+        base_ref=base_ref,
+    )
+
+
+def _extract_non_exempt_diff_paths_z(
+    raw: str,
+    repo_subpath: str,
+    exempt_patterns: tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    tokens = raw.split("\0")
+    out: list[str] = []
+    seen: set[str] = set()
+    reviewable_git_paths: set[str] = set()
+    exempt_git_candidates: list[str] = []
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        status = tokens[idx]
+        idx += 1
+        if not status:
+            continue
+        if status[0] in {"R", "C"}:
+            if idx + 1 >= total:
+                break
+            old_git = tokens[idx]
+            new_git = tokens[idx + 1]
+            idx += 2
+            old_rel, old_inside = _to_repo_rel(old_git, repo_subpath)
+            new_rel, new_inside = _to_repo_rel(new_git, repo_subpath)
+            is_exempt = (
+                old_inside
+                and new_inside
+                and _is_path_exempt(old_rel, exempt_patterns)
+                and _is_path_exempt(new_rel, exempt_patterns)
+            )
+            if is_exempt:
+                exempt_git_candidates.extend((old_git, new_git))
+            else:
+                reviewable_git_paths.add(old_git)
+                reviewable_git_paths.add(new_git)
+                if new_inside and new_rel and new_rel != "." and new_rel not in seen:
+                    seen.add(new_rel)
+                    out.append(new_rel)
+                if (
+                    old_inside
+                    and old_rel
+                    and old_rel != "."
+                    and not _is_path_exempt(old_rel, exempt_patterns)
+                    and old_rel not in seen
+                ):
+                    seen.add(old_rel)
+                    out.append(old_rel)
+        else:
+            if idx >= total:
+                break
+            git_path = tokens[idx]
+            idx += 1
+            rel, inside = _to_repo_rel(git_path, repo_subpath)
+            if inside and _is_path_exempt(rel, exempt_patterns):
+                exempt_git_candidates.append(git_path)
+            else:
+                reviewable_git_paths.add(git_path)
+                if inside and rel and rel != "." and rel not in seen:
+                    seen.add(rel)
+                    out.append(rel)
+
+    exempt_git_paths: list[str] = []
+    seen_exempt: set[str] = set()
+    for p in exempt_git_candidates:
+        if p not in reviewable_git_paths and p not in seen_exempt:
+            seen_exempt.add(p)
+            exempt_git_paths.append(p)
+    return out, exempt_git_paths
+
+
+def _parse_porcelain_non_exempt_z(
+    raw: str,
+    repo_subpath: str,
+    exempt_patterns: tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    tokens = raw.split("\0")
+    out: list[str] = []
+    seen: set[str] = set()
+    reviewable_git_paths: set[str] = set()
+    exempt_git_candidates: list[str] = []
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        entry = tokens[idx]
+        idx += 1
+        if not entry or len(entry) < 4:
+            continue
+        xy = entry[:2]
+        dest_git = entry[3:]
+        src_git: str | None = None
+        if "R" in xy or "C" in xy:
+            if idx < total:
+                src_git = tokens[idx]
+                idx += 1
+        if xy == "!!":
+            continue
+        dest_rel, dest_inside = _to_repo_rel(dest_git, repo_subpath)
+        if src_git is not None:
+            src_rel, src_inside = _to_repo_rel(src_git, repo_subpath)
+            is_exempt = (
+                src_inside
+                and dest_inside
+                and _is_path_exempt(src_rel, exempt_patterns)
+                and _is_path_exempt(dest_rel, exempt_patterns)
+            )
+            if is_exempt:
+                exempt_git_candidates.extend((src_git, dest_git))
+            else:
+                reviewable_git_paths.add(src_git)
+                reviewable_git_paths.add(dest_git)
+                if dest_inside and dest_rel and dest_rel != "." and dest_rel not in seen:
+                    seen.add(dest_rel)
+                    out.append(dest_rel)
+                if (
+                    src_inside
+                    and src_rel
+                    and src_rel != "."
+                    and not _is_path_exempt(src_rel, exempt_patterns)
+                    and src_rel not in seen
+                ):
+                    seen.add(src_rel)
+                    out.append(src_rel)
+        else:
+            if dest_inside and _is_path_exempt(dest_rel, exempt_patterns):
+                exempt_git_candidates.append(dest_git)
+            else:
+                reviewable_git_paths.add(dest_git)
+                if dest_inside and dest_rel and dest_rel != "." and dest_rel not in seen:
+                    seen.add(dest_rel)
+                    out.append(dest_rel)
+
+    exempt_git_paths: list[str] = []
+    seen_exempt: set[str] = set()
+    for p in exempt_git_candidates:
+        if p not in reviewable_git_paths and p not in seen_exempt:
+            seen_exempt.add(p)
+            exempt_git_paths.append(p)
+    return out, exempt_git_paths
+
+
+def match_skills_from_diff(
+    repo_root: Path,
+    *,
+    base_ref: str | None = None,
+    harnesses: Sequence[str] | None = None,
+    home_dir: Path | None = None,
+    limit: int = 3,
+    include_working_tree: bool = True,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> tuple[list[str], DiffSkillRouting, SkillsInventory]:
+    """Resolve non-exempt git diff paths and route them to installed specialist skills."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise SkillsError("limit must be >= 1")
+
+    raw_repo = Path(repo_root).expanduser()
+    try:
+        root = resolve_path_strict_cycles(raw_repo)
+    except (OSError, RuntimeError) as exc:
+        raise SkillsError(f"unable to resolve repository directory {repo_root}: {exc}") from exc
+    try:
+        exists = root.exists()
+        is_dir = root.is_dir() if exists else False
+    except OSError as exc:
+        raise SkillsError(f"unable to inspect repository directory {repo_root}: {exc}") from exc
+    if not exists:
+        raise SkillsError(f"repository directory does not exist: {repo_root}")
+    if not is_dir:
+        raise SkillsError(f"repository path is not a directory: {root}")
+
+    resolved_home: Path | None = None
+    if home_dir is not None:
+        try:
+            resolved_home = resolve_path_strict_cycles(Path(home_dir).expanduser())
+        except (OSError, RuntimeError) as exc:
+            raise SkillsError(f"unable to resolve home directory {home_dir}: {exc}") from exc
+
+    cfg, _sources = resolve_config_with_sources(
+        root, home_dir=resolved_home, env=env, platform=platform
+    )
+    if cfg.mode == "excluded":
+        raise SkillsError("directory is excluded by user config (projectless.exclude_paths)")
+
+    toplevel_proc = _run_git(root, "rev-parse", "--show-toplevel")
+    if toplevel_proc is None or toplevel_proc.returncode != 0:
+        raise SkillsError("not a git repository")
+    toplevel_str = _decode_utf8(toplevel_proc.stdout).strip()
+    if not toplevel_str:
+        raise SkillsError("not a git repository")
+    try:
+        git_toplevel = resolve_path_strict_cycles(Path(toplevel_str))
+        rel_sub = root.relative_to(git_toplevel)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SkillsError(f"unable to resolve git worktree for {root}: {exc}") from exc
+
+    repo_subpath = "" if rel_sub == Path(".") else rel_sub.as_posix()
+    scope = f":(literal){repo_subpath}" if repo_subpath else "."
+
+    effective_base = _validate_git_ref(
+        base_ref if base_ref is not None else cfg.git.default_branch,
+        label="base ref",
+        error_cls=SkillsError,
+    )
+
+    head_proc = _run_git(git_toplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if head_proc is None or head_proc.returncode != 0 or not _decode_utf8(head_proc.stdout).strip():
+        raise SkillsError("HEAD has no commits yet")
+    head_sha = _decode_utf8(head_proc.stdout).strip()
+    if not _OID_HEX_RE.fullmatch(head_sha):
+        raise SkillsError(f"unexpected HEAD commit OID: {head_sha!r}")
+
+    base_proc = _run_git(
+        git_toplevel, "rev-parse", "--verify", "--quiet", f"{effective_base}^{{commit}}"
+    )
+    if base_proc is None or base_proc.returncode != 0 or not _decode_utf8(base_proc.stdout).strip():
+        raise SkillsError(
+            f"base ref {effective_base!r} could not be resolved; pass --base <ref>"
+        )
+    base_sha = _decode_utf8(base_proc.stdout).strip()
+    if not _OID_HEX_RE.fullmatch(base_sha):
+        raise SkillsError(
+            f"unexpected base commit OID for {effective_base!r}: {base_sha!r}"
+        )
+
+    name_status_proc = _run_git(
+        git_toplevel,
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--name-status",
+        "-z",
+        f"{base_sha}..{head_sha}",
+        "--",
+        scope,
+    )
+    if name_status_proc is None or name_status_proc.returncode != 0:
+        err_msg = (
+            _decode_utf8(name_status_proc.stderr).strip()
+            if name_status_proc is not None
+            else "git unavailable"
+        )
+        raise SkillsError(f"unable to list changed files: {err_msg}")
+
+    exempt_patterns = _normalize_exempt_patterns(cfg.bar.exempt_review_files)
+    changed_paths, exempt_git_paths = _extract_non_exempt_diff_paths_z(
+        _decode_utf8(name_status_proc.stdout),
+        repo_subpath,
+        exempt_patterns,
+    )
+
+    wt_exempt_git_paths: list[str] = []
+    if include_working_tree:
+        status_proc = _run_git(
+            git_toplevel,
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            scope,
+        )
+        if status_proc is None or status_proc.returncode != 0:
+            err_msg = (
+                _decode_utf8(status_proc.stderr).strip()
+                if status_proc is not None
+                else "git unavailable"
+            )
+            raise SkillsError(f"unable to inspect git working tree status: {err_msg}")
+        wt_paths, wt_exempt_git_paths = _parse_porcelain_non_exempt_z(
+            _decode_utf8(status_proc.stdout),
+            repo_subpath,
+            exempt_patterns,
+        )
+        seen_paths = set(changed_paths)
+        for rel in wt_paths:
+            if rel not in seen_paths:
+                seen_paths.add(rel)
+                changed_paths.append(rel)
+
+    diff_text = ""
+    if changed_paths:
+        diff_parts: list[str] = []
+        committed_pathspecs = [
+            "--",
+            scope,
+            *(f":(exclude,literal){p}" for p in exempt_git_paths),
+        ]
+        committed_diff_proc = _run_git(
+            git_toplevel,
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            f"{base_sha}..{head_sha}",
+            *committed_pathspecs,
+        )
+        if committed_diff_proc is None or committed_diff_proc.returncode != 0:
+            err_msg = (
+                _decode_utf8(committed_diff_proc.stderr).strip()
+                if committed_diff_proc is not None
+                else "git unavailable"
+            )
+            raise SkillsError(f"unable to inspect git diff: {err_msg}")
+        committed_diff = _decode_utf8(committed_diff_proc.stdout)
+        if committed_diff:
+            diff_parts.append(committed_diff)
+
+        if include_working_tree:
+            wt_pathspecs = [
+                "--",
+                scope,
+                *(f":(exclude,literal){p}" for p in wt_exempt_git_paths),
+            ]
+            wt_diff_proc = _run_git(
+                git_toplevel,
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                head_sha,
+                *wt_pathspecs,
+            )
+            if wt_diff_proc is None or wt_diff_proc.returncode != 0:
+                err_msg = (
+                    _decode_utf8(wt_diff_proc.stderr).strip()
+                    if wt_diff_proc is not None
+                    else "git unavailable"
+                )
+                raise SkillsError(f"unable to inspect working tree git diff: {err_msg}")
+            wt_diff = _decode_utf8(wt_diff_proc.stdout)
+            if wt_diff:
+                diff_parts.append(wt_diff)
+
+        diff_text = "\n".join(diff_parts)
+
+    triggers = (
+        detect_security_surfaces(changed_paths, diff_text, repo_subpath=repo_subpath)
+        if changed_paths
+        else []
+    )
+    sec_files = tuple(dict.fromkeys(t.path for t in triggers))
+
+    inventory = discover_skills(
+        repo_root=root,
+        harnesses=harnesses,
+        home_dir=resolved_home,
+        include_managed=False,
+        env=env,
+        platform=platform,
+    )
+    routing = match_skills_from_paths(
+        changed_paths,
+        inventory,
+        security_sensitive=bool(triggers),
+        security_files=sec_files,
+        include_code_review=True,
+        limit=limit,
+        base_ref=effective_base,
+    )
+    return changed_paths, routing, inventory

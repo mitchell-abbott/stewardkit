@@ -133,11 +133,12 @@ clock_format = "12h"                   # "12h" | "24h"
 roots = ["tests"]                      # Non-empty relative paths ("." allowed for co-located tests)
 check_doc_readers = true               # Flag tests across all 27 supported languages reading repo Markdown docs
 ignore_globs = []                      # Globs excluded from discovery & doc-reader scans
+# command = [".venv/bin/pytest", "-q"] # Opt-in argv array for `sweep-prep --run-tests` (default []; never auto-run)
 ```
 
 ---
 
-### Complete Key-by-Key Reference (All 33 Shared Keys)
+### Complete Key-by-Key Reference (All 34 Shared Keys)
 
 #### `[stewardkit]` (10 keys)
 
@@ -180,7 +181,7 @@ ignore_globs = []                      # Globs excluded from discovery & doc-rea
 | `no_test_figures_in_docs` | `bool` | `false` / `true` / `true` | Boolean. Keeps concrete test inputs, expected figures, and assertion outputs exclusively in unit tests. | Locked to shared | `no_test_figures_in_docs = true` |
 | `require_tests_doc_parity` | `bool` | `false` / `false` / `true` | Boolean. Enables 1:1 `docs.tests` parity enforcement in rules, `--scaffold-docs`, and `doctor` (direct `stewardkit check-tests` always runs regardless). | Locked to shared | `require_tests_doc_parity = true` |
 | `protected_files` | `list[str]` | Dynamically defaults to `[docs.intent]` (`["docs/intent.md"]`) | List of contained repo-relative paths (may be empty `[]`; rejects `..`, absolute/anchored/UNC paths, and dot-only `.` / `./`). | Locked to shared | `protected_files = ["docs/intent.md", "AGENTS.md"]` |
-| `exempt_review_files` | `list[str]` | Dynamically defaults to non-empty `[docs.findings, docs.nits_dir]` (`["docs/findings.md", "docs/nits"]`) | List of contained repo-relative paths (same path rules as `protected_files`). Auto-aligns via `init` or when omitted; update manually if already listed when editing `docs.findings` or `docs.nits_dir`. | Locked to shared | `exempt_review_files = ["docs/findings.md", "docs/nits"]` |
+| `exempt_review_files` | `list[str]` | Dynamically defaults to non-empty `[docs.findings, docs.nits_dir]` (`["docs/findings.md", "docs/nits"]`) | List of contained repo-relative paths (same path rules as `protected_files`); rejects `.stewardkit.toml` and `.stewardkit.local.toml` (case-insensitively at any depth) so policy configs cannot self-exempt. Auto-aligns via `init` or when omitted; update manually if already listed when editing `docs.findings` or `docs.nits_dir`. | Locked to shared | `exempt_review_files = ["docs/findings.md", "docs/nits"]` |
 
 #### `[stewardkit.docs]` (7 keys)
 
@@ -194,13 +195,14 @@ ignore_globs = []                      # Globs excluded from discovery & doc-rea
 | `timezone` | `str` | `"local"` (all profiles) | `"local"` (resolves via `TZ` or `/etc/localtime` zoneinfo, falling back to `"UTC"`) or any valid IANA timezone (`ZoneInfo`). | **Local & User** | `timezone = "America/Chicago"` |
 | `clock_format` | `str` | `"12h"` (all profiles) | Must be `"12h"` or `"24h"`. | **Local & User** | `clock_format = "24h"` |
 
-#### `[stewardkit.tests]` (3 keys — locked to shared)
+#### `[stewardkit.tests]` (4 keys — locked to shared)
 
 | Key | Type | Default (`light` / `standard` / `strict`) | Validation Rules | Override Scope | Example |
 | --- | --- | --- | --- | --- | --- |
 | `roots` | `list[str]` | `["tests"]` (all profiles) | **Non-empty** list of contained repo-relative paths. Unlike `docs.*`, **`"."` is explicitly allowed** so multi-language repositories with co-located test files (such as `src/**/*.test.ts`, `*_test.go`, `*.zig`, or `*.tftest.hcl`) can scan from the repo root (`.git`, `node_modules`, `.venv`, `dist`, `build`, `target`, `.terraform`, etc. are skipped automatically). | Locked to shared | `roots = ["."]` or `roots = ["tests", "frontend/src"]` |
 | `check_doc_readers` | `bool` | `true` (all profiles) | Boolean. Enables universal 27-language static scanning (Python AST + 24 file-I/O language lexers; declarative DSLs `OPA/Rego` and `Helm` declare `non_file_io_dsl`) for tests that read repository Markdown docs (`README.md`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `docs/*.md`). | Locked to shared | `check_doc_readers = true` |
 | `ignore_globs` | `list[str]` | `[]` (all profiles) | List of non-empty glob strings (Windows backslashes normalized to `/`). Excluded from both test discovery and doc-reader scanning. | Locked to shared | `ignore_globs = ["tests/fixtures/**"]` |
+| `command` | `list[str]` | `[]` (all profiles — omitted from TOML when empty) | TOML array of non-empty, NUL-free argv strings (strings, non-lists, empty/whitespace entries, non-string items, and NUL bytes raise `ConfigError`; exact order and duplicate flags preserved). Strictly opt-in: **never auto-executed** unless `--run-tests` is passed explicitly to `stewardkit sweep-prep` (executed with `shell=False`; overridable per-run via `--test-cmd`). | Locked to shared | `command = [".venv/bin/pytest", "-q"]` |
 
 ---
 
@@ -605,23 +607,31 @@ Run full environment, manifest, install, config, sync, git hygiene, test-parity,
 
 ### 10. `stewardkit sweep-prep [repo]`
 
-Run pre-sweep verification gates and generate a self-contained Frozen Review Handoff Bundle Markdown document across Project Mode and zero-footprint Global Mode (excluding `bar.exempt_review_files` via literal pathspecs with boundary-safe rename handling, detecting exempt-only zero-change exits, embedding the explicit `.git/` guardrail banner, and escaping embedded backtick fences dynamically). Fails closed in `excluded` mode, on non-git directories, on nonexistent paths, or on unborn `HEAD`.
+Run pre-sweep verification gates (including folded `check-bar` `protected_files` and `no_test_figures_in_docs`), detect security-sensitive surfaces (`security_audit_required`), bundle `(b)` interaction-surface references and embedded diff-scoped specialist routing, optionally include a Round 2+ `--prev-sha` incremental diff or opt-in `--run-tests` capture, and generate a self-contained Frozen Review Handoff Bundle Markdown document across Project Mode and zero-footprint Global Mode (excluding `bar.exempt_review_files` via literal pathspecs with boundary-safe rename handling, detecting exempt-only zero-change exits, embedding the explicit `.git/` guardrail banner, and escaping embedded backtick fences dynamically). Fails closed in `excluded` mode, on non-git directories, on nonexistent paths, or on unborn `HEAD`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `repo` | `.` | Target repository directory (walks upward; scopes diff to package subdir in monorepos). |
+| `repo` | `.` | Target repository directory (walks upward; scopes diff and `git grep` to package subdir in monorepos). |
 | `--base <ref>` | configured `git.default_branch` | Base git ref to diff against (inferred in Global Mode; rejects empty, leading-`-`, whitespace, or control-char refs). |
+| `--prev-sha <sha>` | none | Prior review checkpoint commit/ref; embeds an exempt-filtered `## Incremental Fix Diff` (`<prev-sha>..HEAD`) alongside the full branch diff for Round 2+ re-reviews. |
+| `--allow-protected` | `false` | Downgrade folded `protected_files` violations from `FAIL` to advisory `WARN` after explicit owner approval. |
+| `--grep <pattern>` | none | Bundle fixed-string (`git grep -F -e`) repo-wide reference hits for `<pattern>` inside `## Interaction Surface & Repo-Wide References` (repeatable; rejects empty, whitespace, NUL, and newline `\n`/`\r` patterns). |
+| `--no-auto-refs` | `false` | Disable automatic changed-symbol reference lookups (still honors explicit `--grep` patterns). |
+| `--no-skills` | `false` | Skip embedded diff-scoped specialist skill routing (`## Recommended Specialist Bindings`) in the handoff bundle and JSON output. |
+| `--run-tests` | `false` | Strictly opt-in execution of `[stewardkit.tests].command` (or `--test-cmd`) with `shell=False`, capturing up to the last `16 KiB` of output into `## Verification & Test Run` and appending a `test_suite` check. Never auto-runs without this flag. |
+| `--test-cmd <cmd>` | configured `[stewardkit.tests].command` | Explicit test command string (parsed via `shlex.split`, executed with `shell=False`) overriding `[stewardkit.tests].command`. Requires `--run-tests`. |
+| `--test-timeout <sec>` | `300` | Timeout in seconds for `--run-tests` execution (positive integer). |
 | `--out <file>` | none | Atomically write the rendered Frozen Review Handoff Bundle Markdown to `<file>` (rejects empty/whitespace paths, directories, symlink/junction leaves, symlink loops, and any symlink/junction traversed inside the repo; creates missing parent dirs). |
-| `--skip-checks` | `false` | Skip pre-sweep checks (`checks: []`, `ok: true` when git/config/output succeed) and annotate the bundle. |
-| `--home <dir>` | current home | Override user home directory for user-config resolution. |
-| `--json` | `false` | Emit structured JSON summary (omits raw `diff_text` and `bundle_markdown`; pass `--out <file>` to write the bundle). |
+| `--skip-checks` | `false` | Skip standard pre-sweep checks (`checks: []` unless `--run-tests` appends `test_suite`) and annotate the bundle. |
+| `--home <dir>` | current home | Override user home directory for user-config and specialist skill resolution. |
+| `--json` | `false` | Emit structured JSON summary (omits raw `diff_text`, `incremental_diff_text`, and `bundle_markdown`; pass `--out <file>` to write the bundle). |
 
 #### Exit Codes
 
-- **`0`**: All pre-sweep checks returned `PASS` or advisory `WARN` (or `--skip-checks` was passed) and bundle generation succeeded.
-- **`1`**: At least one pre-sweep check returned `FAIL`, or a fatal error occurred (`SweepPrepError`, `ConfigError`, `MarkerError`, invalid/excluded/non-git/unborn-HEAD repo, unresolvable/invalid `--base`, or unsafe/unwritable `--out`).
+- **`0`**: All executed pre-sweep checks (including folded Bar gates and opt-in `test_suite`) returned `PASS` or advisory `WARN` and bundle generation succeeded.
+- **`1`**: At least one check returned `FAIL`, or a fatal error occurred (`SweepPrepError`, `ConfigError`, `MarkerError`, invalid/excluded/non-git/unborn-HEAD repo, unresolvable/invalid `--base` or `--prev-sha`, invalid `--grep`/`--test-cmd`/`--test-timeout`, missing test command under `--run-tests`, or unsafe/unwritable `--out`).
 
-#### Pre-Sweep Checks (Skipped Under `--skip-checks`)
+#### Pre-Sweep Checks (Standard Checks Skipped Under `--skip-checks`)
 
 | # | Check | Status Semantics |
 | --- | --- | --- |
@@ -629,16 +639,19 @@ Run pre-sweep verification gates and generate a self-contained Frozen Review Han
 | 2 | `repo_sync` | Project Mode: runs `sync_repo(..., check=True)` on shared `.stewardkit.toml` (`include_local=False, include_user=False`). Global Mode: `PASS` (`skipped`). |
 | 3 | `tests_parity` | Project Mode: runs `_check_tests_parity` (1:1 parity + universal 27-language doc-reader scan) when `bar.require_tests_doc_parity = true`; when `bar.require_tests_doc_parity = false`, still runs the universal 27-language doc-reader scan (`find_doc_reader_tests`; `FAIL` on doc-reader violations or parse errors) whenever `tests.check_doc_readers = true`, skipping cleanly (`PASS`) when `tests.check_doc_readers = false`. Global Mode: runs the same universal 27-language doc-reader scan (`FAIL` on violations/parse errors; `PASS` skipped if `tests.check_doc_readers = false`). |
 | 4 | `git_hygiene` | Staged `git.blocked_staged_globs`, tracked/unignored `.stewardkit.local.toml`, and dirty default-branch checks. |
-| 5 | `working_tree` | `PASS` when working tree is clean; advisory `WARN` listing uncommitted/untracked path count (`checkpoint-commit before freezing review`). |
-| 6 | `branch_target` | `PASS` on a feature branch or detached `HEAD`; advisory `WARN` when currently on the base or `git.default_branch`. |
+| 5 | `protected_files` | Folded `check-bar` gate: Project Mode checks committed `merge-base..HEAD` and staged/working-tree changes against `bar.protected_files` (`FAIL` unless `--allow-protected` downgrades to `WARN`). Global Mode: `PASS` (`skipped`). |
+| 6 | `no_test_figures_in_docs` | Folded `check-bar` gate: Project Mode scans `docs.tests` for concrete test figures when `bar.no_test_figures_in_docs = true` (`FAIL` on violations; `WARN` if doc missing). Global Mode: `PASS` (`skipped`). |
+| 7 | `working_tree` | `PASS` when working tree is clean; advisory `WARN` listing uncommitted/untracked path count (`checkpoint-commit before freezing review`). |
+| 8 | `branch_target` | `PASS` on a feature branch or detached `HEAD`; advisory `WARN` when currently on the base or `git.default_branch`. |
+| * | `test_suite` *(when `--run-tests`)* | `PASS` when the opt-in test command exits `0`; `FAIL` on non-zero exit code or timeout (`--test-timeout`). |
 
 #### JSON Output Fields (`--json`)
 
-`ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `zero_change_exit`, `bundle_path`.
+`ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `prev_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `incremental_diff_stat`, `incremental_diff_bytes`, `security_audit_required`, `security_triggers` (`[{category, path, reasons}]`), `interaction_refs` (`[{query, source, matches, truncated, timed_out}]`), `specialist_routing` (`{domains, unmatched_domains, require_specialist_skills, recommended_specialist_catalog, pause_required}` or `null`), `test_result` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `zero_change_exit`, `bundle_path`.
 
 ### 11. `stewardkit skills {list, match}`
 
-Read-only discovery and deterministic keyword ranking of user-level specialist skills installed across enabled harnesses' flat (`<skills_dir>/<skill>/SKILL.md`) and 2-level nested (`<skills_dir>/<category>/<skill>/SKILL.md`) directories. Excludes hidden directories and managed `steward-*` skills by default, deduplicates canonical symlinked `SKILL.md` paths across harnesses, guards against non-regular and oversized files, surfaces `require_specialist_skills` and `recommended_specialist_catalog`, and never copies skills into repositories.
+Read-only discovery, deterministic keyword ranking, and diff-scoped specialist routing of user-level specialist skills installed across enabled harnesses' flat (`<skills_dir>/<skill>/SKILL.md`) and 2-level nested (`<skills_dir>/<category>/<skill>/SKILL.md`) directories. Excludes hidden directories and managed `steward-*` skills by default, deduplicates canonical symlinked `SKILL.md` paths across harnesses, guards against non-regular and oversized files, surfaces `require_specialist_skills`, `pause_required`, and `recommended_specialist_catalog`, and never copies skills into repositories.
 
 #### `stewardkit skills list [repo]`
 
@@ -652,28 +665,31 @@ List discovered user-level specialist skills across configured (or explicitly se
 | `--include-managed` | `false` | Include `stewardkit`'s managed workflow skills (`steward-*`). |
 | `--json` | `false` | Emit structured JSON inventory. |
 
-#### `stewardkit skills match <query ...>`
+#### `stewardkit skills match [<query ...> | --from-diff [--base <ref>]]`
 
-Deterministically rank installed specialist skills matching a task or domain query (always excludes managed `steward-*` skills).
+Deterministically rank installed specialist skills matching a task/domain query, or automatically infer domains from non-exempt changed files in `<base>..HEAD` plus the working tree via `--from-diff` (always excludes managed `steward-*` skills).
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `query` | *(required)* | Task or domain query (one or more quoted or unquoted words; must be non-empty). |
+| `query` | *(required unless `--from-diff`)* | Task or domain query (one or more quoted or unquoted words; omit when passing `--from-diff`). |
+| `--from-diff` | `false` | Infer domains (including `code-review` and `security-audit` when security-sensitive surfaces are detected) from non-exempt changed files in `<base>..HEAD` and the working tree, matching each domain and computing `unmatched_domains` and `pause_required`. Mutually exclusive with positional `query`. |
+| `--base <ref>` | configured `git.default_branch` | Base git ref for `--from-diff` (inferred in Global Mode; requires `--from-diff`). |
 | `--repo <dir>` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
-| `--limit <int>` | `5` | Maximum number of ranked matches to return (must be `>= 1`). |
+| `--limit <int>` | `5` (`3` with `--from-diff`) | Maximum number of ranked matches to return per query/domain (must be `>= 1`). |
 | `--harness <id>` | configured harnesses | Filter to specific harness ID(s) (repeatable or comma-separated). |
 | `--home <dir>` | current home | Override user home directory. |
-| `--json` | `false` | Emit structured JSON ranked matches. |
+| `--json` | `false` | Emit structured JSON ranked matches or diff-scoped routing payload. |
 
 #### Exit Codes
 
-- **`0`**: Discovery or matching completed cleanly—including when zero skills are installed, zero matches are found (`"matched": false`, `"count": 0`, `"matches": []` in `--json`), or non-fatal scan warnings are emitted.
-- **`1`**: Validation, configuration, or skills error (`SkillsError`, `ConfigError`, `MarkerError`, unknown/empty harness ID, nonexistent or unresolvable repo path—regular files resolve upward from their parent directory via `find_repo_root`, while direct `discover_skills(repo_root=...)` API calls require an existing directory—empty/whitespace query, or `--limit < 1`).
+- **`0`**: Discovery or matching completed cleanly—including when zero skills are installed, zero matches are found (`"matched": false`, `"count": 0`, `"matches": []` in query `--json`), zero reviewable changed files exist under `--from-diff`, or non-fatal scan warnings are emitted.
+- **`1`**: Validation, configuration, or skills error (`SkillsError`, `ConfigError`, `MarkerError`, unknown/empty harness ID, nonexistent or unresolvable repo path, combining `query` with `--from-diff`, `--base` without `--from-diff`, empty/whitespace query, invalid `--base`, excluded/non-git/unborn-HEAD repo under `--from-diff`, or `--limit < 1`).
 
 #### JSON Output Fields (`--json`)
 
 - **`skills list`**: `ok`, `count`, `harnesses_scanned`, `require_specialist_skills`, `recommended_specialist_catalog`, `warnings`, `skills` (`[{name, dir_name, category, description, path, harnesses, managed}]`).
-- **`skills match`**: `ok`, `query`, `matched`, `count`, `limit`, `harnesses_scanned`, `require_specialist_skills`, `recommended_specialist_catalog`, `warnings`, `matches` (`[{rank, score, matched_tokens, name, dir_name, category, description, path, harnesses}]`).
+- **`skills match <query>`**: `ok`, `query`, `matched`, `count`, `limit`, `harnesses_scanned`, `require_specialist_skills`, `recommended_specialist_catalog`, `warnings`, `matches` (`[{rank, score, matched_tokens, name, dir_name, category, description, path, harnesses}]`).
+- **`skills match --from-diff`**: `ok`, `mode` (`"from-diff"`), `base_ref`, `limit`, `files`, `harnesses_scanned`, `warnings`, `domains` (`[{domain, query, files, matched, matches}]`), `unmatched_domains`, `require_specialist_skills`, `recommended_specialist_catalog`, `pause_required`.
 
 ### 12. `stewardkit check-bar [repo]`
 

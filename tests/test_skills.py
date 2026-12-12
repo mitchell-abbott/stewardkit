@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import time
 import pytest
 
@@ -19,12 +20,17 @@ from stewardkit.harnesses import HARNESS_SPECS
 from stewardkit.installer import MANAGED_SKILL_NAMES, init_repo
 from stewardkit.skills import (
     _MAX_SKILL_READ_BYTES,
+    DiffSkillRouting,
     DiscoveredSkill,
+    DomainSkillMatch,
     SkillsError,
     SkillsInventory,
     _parse_frontmatter,
     discover_skills,
+    infer_domains_from_paths,
     match_skills,
+    match_skills_from_diff,
+    match_skills_from_paths,
 )
 
 
@@ -1155,3 +1161,301 @@ def test_match_skills_phrase_boundaries_and_non_empty_matched_tokens(tmp_path: P
     code_review_matches = match_skills("code review", inv)
     assert code_review_matches[0].skill.name == "agency-code-reviewer"
     assert code_review_matches[0].matched_tokens == ("code", "review")
+
+
+def test_infer_domains_and_match_skills_from_paths_security_and_pause(tmp_path: Path) -> None:
+    paths = [
+        ".github/workflows/ci.yml",
+        "scripts/release.py",
+        "Dockerfile.prod",
+        "Makefile",
+        "docs/guide.md",
+        "README.md",
+        "tests/test_app.py",
+        "src/widget.spec.ts",
+        "src/App.tsx",
+        "styles/main.scss",
+        "migrations/001_init.sql",
+        "prisma/schema.prisma",
+        "ios/AppDelegate.swift",
+        "android/MainActivity.kt",
+        "scenes/player.gd",
+        "shaders/water.gdshader",
+        "skills/custom-skill/SKILL.md",
+        "src/server.py",
+        "cmd/worker.go",
+    ]
+    inferred = infer_domains_from_paths(paths, security_sensitive=False, include_code_review=True)
+    domain_map = {dom: (query, files) for dom, query, files in inferred}
+    assert list(domain_map.keys()) == [
+        "devops",
+        "documentation",
+        "testing",
+        "frontend",
+        "database",
+        "mobile",
+        "game-dev",
+        "prompt-engineering",
+        "backend",
+        "code-review",
+    ]
+    assert domain_map["devops"][1] == (
+        ".github/workflows/ci.yml",
+        "scripts/release.py",
+        "Dockerfile.prod",
+        "Makefile",
+    )
+    assert domain_map["testing"][1] == ("tests/test_app.py", "src/widget.spec.ts")
+    assert domain_map["backend"][1] == ("src/server.py", "cmd/worker.go")
+    assert domain_map["prompt-engineering"][1] == ("skills/custom-skill/SKILL.md",)
+
+    # Security-sensitive flag adds security-audit scoped to explicit security_files (or all paths)
+    with_sec = infer_domains_from_paths(
+        ["src/app.py", ".github/workflows/ci.yml"],
+        security_sensitive=True,
+        security_files=[".github/workflows/ci.yml"],
+        include_code_review=False,
+    )
+    sec_map = {dom: files for dom, _q, files in with_sec}
+    assert "code-review" not in sec_map
+    assert sec_map["security-audit"] == (".github/workflows/ci.yml",)
+
+    with_sec_fallback = infer_domains_from_paths(
+        ["src/auth.py"],
+        security_sensitive=True,
+        include_code_review=False,
+    )
+    assert dict((d, f) for d, _q, f in with_sec_fallback)["security-audit"] == ("src/auth.py",)
+
+    # Empty paths without security_sensitive returns []
+    assert infer_domains_from_paths([]) == []
+
+    # match_skills_from_paths populates matches, unmatched_domains, and pause_required
+    def _skill(name: str, desc: str) -> DiscoveredSkill:
+        return DiscoveredSkill(
+            name=name,
+            description=desc,
+            dir_name=name,
+            category=None,
+            path=tmp_path / name / "SKILL.md",
+            harnesses=("claude",),
+            managed=False,
+        )
+
+    inv_strict = SkillsInventory(
+        skills=[
+            _skill("agency-backend-architect", "Backend software architecture engineering"),
+            _skill("agency-code-reviewer", "Code reviewer review correctness"),
+            _skill("agency-appsec-engineer", "Application security audit appsec specialist"),
+        ],
+        harnesses_scanned=("claude",),
+        require_specialist_skills=True,
+        recommended_specialist_catalog=DEFAULT_SPECIALIST_CATALOG,
+        warnings=[],
+    )
+
+    routing_strict = match_skills_from_paths(
+        ["src/server.py", "scenes/player.gd"],
+        inv_strict,
+        security_sensitive=True,
+        security_files=["src/server.py"],
+        limit=2,
+    )
+    assert isinstance(routing_strict, DiffSkillRouting)
+    by_dom = {d.domain: d for d in routing_strict.domains}
+    assert isinstance(by_dom["backend"], DomainSkillMatch)
+    assert by_dom["backend"].matched is True
+    assert by_dom["backend"].matches[0].skill.name == "agency-backend-architect"
+    assert by_dom["code-review"].matched is True
+    assert by_dom["security-audit"].matched is True
+    assert by_dom["game-dev"].matched is False
+    assert routing_strict.unmatched_domains == ("game-dev",)
+    assert routing_strict.require_specialist_skills is True
+    assert routing_strict.pause_required is True
+
+    # When require_specialist_skills is False, unmatched domains do NOT trigger pause_required
+    inv_lenient = SkillsInventory(
+        skills=inv_strict.skills,
+        harnesses_scanned=("claude",),
+        require_specialist_skills=False,
+        recommended_specialist_catalog=DEFAULT_SPECIALIST_CATALOG,
+        warnings=[],
+    )
+    routing_lenient = match_skills_from_paths(
+        ["src/server.py", "scenes/player.gd"],
+        inv_lenient,
+        security_sensitive=False,
+    )
+    assert routing_lenient.unmatched_domains == ("game-dev",)
+    assert routing_lenient.pause_required is False
+
+    with pytest.raises(SkillsError, match="limit"):
+        match_skills_from_paths(["src/server.py"], inv_lenient, limit=0)
+
+
+def test_skills_match_from_diff_cli_json_and_validation_errors(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "home"
+    sdir = home / ".claude" / "skills"
+    _write_skill(
+        sdir,
+        "backend-architect",
+        name="agency-backend-architect",
+        description="Backend software architecture engineering expert",
+    )
+    _write_skill(
+        sdir,
+        "code-reviewer",
+        name="agency-code-reviewer",
+        description="Code reviewer review correctness expert",
+    )
+    _write_skill(
+        sdir,
+        "appsec-engineer",
+        name="agency-appsec-engineer",
+        description="Application security audit appsec specialist",
+    )
+    _write_skill(
+        sdir,
+        "devops-automator",
+        name="agency-devops-automator",
+        description="Devops ci cd github actions automation engineer",
+    )
+
+    repo = tmp_path / "repo"
+    init_repo(
+        repo,
+        harnesses=["claude"],
+        require_specialist_skills=True,
+        require_tests_doc_parity=False,
+        min_free_disk_gb=0.0,
+    )
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "findings.md").write_text("# Findings\n", encoding="utf-8")
+
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "commit.gpgsign", "false"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "initial"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/routing"], check=True, capture_output=True)
+
+    # Committed changes: backend + CI workflow (security trigger) + exempt findings.md
+    (repo / "src" / "app.py").write_text("X = 2\n", encoding="utf-8")
+    (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (repo / "docs" / "findings.md").write_text("# Findings\n- exempt\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "feature changes"], check=True, capture_output=True)
+
+    # Uncommitted working tree change in an unmatched domain (game-dev)
+    (repo / "scenes").mkdir()
+    (repo / "scenes" / "level.gd").write_text("extends Node\n", encoding="utf-8")
+
+    # 1. include_working_tree=False excludes uncommitted level.gd -> all domains matched, no pause
+    paths_committed, routing_committed, _inv = match_skills_from_diff(
+        repo, home_dir=home, include_working_tree=False
+    )
+    assert sorted(paths_committed) == [".github/workflows/ci.yml", "src/app.py"]
+    assert "docs/findings.md" not in paths_committed
+    committed_domains = {d.domain: d for d in routing_committed.domains}
+    assert set(committed_domains) == {"devops", "backend", "code-review", "security-audit"}
+    assert routing_committed.unmatched_domains == ()
+    assert routing_committed.pause_required is False
+
+    # 2. CLI --from-diff --json includes working tree level.gd -> game-dev unmatched -> pause_required=True
+    rc = main(["skills", "match", "--from-diff", "--repo", str(repo), "--home", str(home), "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["mode"] == "from-diff"
+    assert payload["base_ref"] == "main"
+    assert routing_committed.base_ref == "main"
+    assert "scenes/level.gd" in payload["files"]
+    assert "docs/findings.md" not in payload["files"]
+    assert payload["unmatched_domains"] == ["game-dev"]
+    assert payload["pause_required"] is True
+    dom_names = [d["domain"] for d in payload["domains"]]
+    assert "security-audit" in dom_names
+    assert "backend" in dom_names
+
+    # 2b. Neutral file adding subprocess.run routes security-audit via hunk detection;
+    #     exempt docs/findings.md adding subprocess.run does NOT route security-audit.
+    hunk_repo = tmp_path / "hunk_repo"
+    init_repo(
+        hunk_repo,
+        harnesses=["claude"],
+        require_specialist_skills=False,
+        require_tests_doc_parity=False,
+        min_free_disk_gb=0.0,
+    )
+    (hunk_repo / "src").mkdir()
+    (hunk_repo / "src" / "runner.py").write_text("def run() -> int:\n    return 0\n", encoding="utf-8")
+    (hunk_repo / "docs").mkdir()
+    (hunk_repo / "docs" / "findings.md").write_text("# Findings\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "main", str(hunk_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "config", "commit.gpgsign", "false"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "commit", "-m", "initial"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "checkout", "-b", "feat/hunk-sec"], check=True, capture_output=True)
+
+    # First: only exempt file mentions subprocess.run -> no security-audit
+    (hunk_repo / "docs" / "findings.md").write_text(
+        "# Findings\n- subprocess.run(['id'])\n", encoding="utf-8"
+    )
+    _ex_paths, ex_routing, _ex_inv = match_skills_from_diff(hunk_repo, home_dir=home)
+    assert ex_routing.base_ref == "main"
+    assert "security-audit" not in {d.domain for d in ex_routing.domains}
+
+    # Next: neutral src/runner.py adds subprocess.run in working tree -> routes security-audit
+    (hunk_repo / "src" / "runner.py").write_text(
+        "import subprocess\n\ndef run() -> None:\n    subprocess.run(['true'])\n",
+        encoding="utf-8",
+    )
+    wt_paths, wt_routing, _wt_inv = match_skills_from_diff(
+        hunk_repo, home_dir=home, include_working_tree=True
+    )
+    assert wt_paths == ["src/runner.py"]
+    wt_doms = {d.domain: d for d in wt_routing.domains}
+    assert "security-audit" in wt_doms
+    assert wt_doms["security-audit"].files == ("src/runner.py",)
+    assert wt_doms["security-audit"].matches[0].skill.name == "agency-appsec-engineer"
+
+    # Committed hunk also routes security-audit via CLI --from-diff --json
+    subprocess.run(["git", "-C", str(hunk_repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "commit", "-m", "add subprocess in neutral file"], check=True, capture_output=True)
+    rc_hunk = main(
+        ["skills", "match", "--from-diff", "--repo", str(hunk_repo), "--home", str(home), "--json"]
+    )
+    assert rc_hunk == 0
+    hunk_payload = json.loads(capsys.readouterr().out)
+    assert hunk_payload["base_ref"] == "main"
+    assert "security-audit" in [d["domain"] for d in hunk_payload["domains"]]
+
+    # 3. CLI --from-diff human table output
+    rc_table = main(["skills", "match", "--from-diff", "--base", "main", "--repo", str(repo), "--home", str(home)])
+    assert rc_table == 0
+    out_table = capsys.readouterr().out
+    assert "MATCH" in out_table
+    assert "WARN" in out_table
+    assert "game-dev" in out_table
+    assert "pause" in out_table
+
+    # 4. CLI validation error cases
+    for bad_argv, expected_substr in (
+        (["skills", "match", "--repo", str(repo), "--home", str(home)], "--from-diff"),
+        (["skills", "match", "backend", "--from-diff", "--repo", str(repo), "--home", str(home)], "cannot combine"),
+        (["skills", "match", "backend", "--base", "main", "--repo", str(repo), "--home", str(home)], "--base requires --from-diff"),
+        (["skills", "match", "--from-diff", "--base=--evil", "--repo", str(repo), "--home", str(home)], "invalid base ref"),
+    ):
+        rc_bad = main(bad_argv)
+        assert rc_bad == 1
+        err_text = capsys.readouterr().err
+        assert expected_substr in err_text
