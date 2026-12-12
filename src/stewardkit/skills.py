@@ -796,6 +796,9 @@ _FRONTEND_EXTS: frozenset[str] = frozenset(
         ".ui",
     }
 )
+_BUNDLER_CONFIG_EXTS: frozenset[str] = frozenset(
+    {".js", ".cjs", ".mjs", ".ts", ".cts", ".mts", ".json", ".yaml", ".yml", ".toml"}
+)
 _MOBILE_EXTS: frozenset[str] = frozenset(
     {
         ".swift",
@@ -966,7 +969,10 @@ def _classify_path_domain(rel_path: str) -> str | None:
     if (
         suffix in _FRONTEND_EXTS
         or lower_name == "tauri.conf.json"
-        or "Web & App Bundlers" in companion_format_names_for_path(norm)
+        or (
+            suffix in _BUNDLER_CONFIG_EXTS
+            and "Web & App Bundlers" in companion_format_names_for_path(norm)
+        )
     ):
         return "frontend"
 

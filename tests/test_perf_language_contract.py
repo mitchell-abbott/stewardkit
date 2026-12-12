@@ -208,6 +208,9 @@ def test_perf_specs_registry_contract_covers_all_supported_languages() -> None:
         ("ui/MainWindow.qml", "frontend"),
         ("ui/MainWindow.xaml", "frontend"),
         ("webpack.config.js", "frontend"),
+        ("webpack.common.js", "frontend"),
+        ("esbuild.mjs", "frontend"),
+        ("rspack.config.ts", "frontend"),
         ("next.config.mjs", "frontend"),
         ("tailwind.config.js", "frontend"),
         ("angular.json", "frontend"),
@@ -218,6 +221,29 @@ def test_perf_specs_registry_contract_covers_all_supported_languages() -> None:
     )
     for rel, expected_dom in extra_samples:
         assert _classify_path_domain(rel) == expected_dom
+
+    for bundler_path in (
+        "webpack.config.js",
+        "webpack.common.js",
+        "esbuild.mjs",
+        "rspack.config.ts",
+        "vite.config.ts",
+        "angular.json",
+        "tsconfig.json",
+    ):
+        assert _classify_path_domain(bundler_path) == "frontend"
+        assert companion_format_names_for_path(bundler_path) == ("Web & App Bundlers",)
+
+    for non_bundler_path, expected_dom in (
+        ("docs/webpack-guide.md", "documentation"),
+        ("docs/esbuild.md", "documentation"),
+        ("src/webpack_loader.py", "backend"),
+        ("cmd/esbuild_runner.go", "backend"),
+        ("crates/rspack_core.rs", "backend"),
+    ):
+        assert _classify_path_domain(non_bundler_path) == expected_dom
+        assert companion_format_names_for_path(non_bundler_path) == ()
+    assert _classify_path_domain("docs/vite.config.md") == "documentation"
 
 
 def test_detect_performance_surfaces_covers_all_8_domains_and_isolates_languages() -> None:
