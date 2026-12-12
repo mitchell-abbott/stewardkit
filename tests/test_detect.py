@@ -175,9 +175,9 @@ def test_init_detect_discovers_git_harnesses_languages_and_recommends_flags(
     rules_by_path = {rf.path: rf for rf in report.existing_rule_files}
     assert set(rules_by_path) == {"AGENTS.md", "GEMINI.md"}
     assert rules_by_path["AGENTS.md"].has_managed_markers is True
-    assert rules_by_path["AGENTS.md"].bytes == len(agents_content.encode("utf-8"))
+    assert rules_by_path["AGENTS.md"].bytes == (repo / "AGENTS.md").stat().st_size
     assert rules_by_path["GEMINI.md"].has_managed_markers is False
-    assert rules_by_path["GEMINI.md"].bytes == len(gemini_content.encode("utf-8"))
+    assert rules_by_path["GEMINI.md"].bytes == (repo / "GEMINI.md").stat().st_size
 
     # Harnesses & skills
     assert "antigravity" in report.installed_harnesses
