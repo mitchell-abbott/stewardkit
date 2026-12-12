@@ -9,6 +9,7 @@ import re
 import subprocess
 
 _OID_HEX_RE = re.compile(r"[0-9a-f]{40,64}")
+_ACRONYM_BOUNDARY_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _ALPHA_NUM_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -268,14 +269,20 @@ def _detect_path_security_categories(rel_path: str) -> list[tuple[str, str]]:
     ):
         hits.append(("dependencies_packaging", f"dependency or packaging manifest ({name})"))
 
+    if lower_name == ".stewardkit.toml":
+        hits.append(("workflow_policy_config", "workflow policy/tests.command config"))
+
     matched_tokens: list[str] = []
     seen_tok: set[str] = set()
     for part in posix.parts:
-        split_camel = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", part).lower()
-        for tok in _ALPHA_NUM_TOKEN_RE.findall(split_camel):
-            if tok in _AUTH_CRYPTO_TOKENS and tok not in seen_tok:
-                seen_tok.add(tok)
-                matched_tokens.append(tok)
+        split_acronym = _ACRONYM_BOUNDARY_RE.sub("_", part)
+        candidates = (split_acronym, part) if split_acronym != part else (part,)
+        for cand in candidates:
+            split_camel = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", cand).lower()
+            for tok in _ALPHA_NUM_TOKEN_RE.findall(split_camel):
+                if tok in _AUTH_CRYPTO_TOKENS and tok not in seen_tok:
+                    seen_tok.add(tok)
+                    matched_tokens.append(tok)
     if matched_tokens:
         hits.append(
             (
@@ -314,9 +321,18 @@ def detect_security_surfaces(
 
     if diff_text:
         current_path = ""
-        for raw_line in diff_text.splitlines():
-            if raw_line.startswith("+++ "):
+        in_hunk = False
+        for raw_line in diff_text.split("\n"):
+            if raw_line.endswith("\r"):
+                raw_line = raw_line[:-1]
+            if raw_line.startswith("diff --git "):
+                in_hunk = False
+                current_path = ""
+                continue
+            if not in_hunk and raw_line.startswith("+++ "):
                 target = raw_line[4:]
+                if "\t" in target:
+                    target = target.split("\t", 1)[0]
                 if target == "/dev/null":
                     current_path = ""
                 else:
@@ -324,10 +340,10 @@ def detect_security_surfaces(
                     rel, inside = _to_repo_rel(git_path, repo_subpath)
                     current_path = rel if inside else git_path
                 continue
-            if raw_line.startswith("diff --git "):
-                current_path = ""
+            if raw_line.startswith("@@ "):
+                in_hunk = True
                 continue
-            if not current_path or not raw_line.startswith("+"):
+            if not in_hunk or not current_path or not raw_line.startswith("+"):
                 continue
             added = raw_line[1:]
             for category, rules in _HUNK_SECURITY_RULES:

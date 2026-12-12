@@ -1374,6 +1374,8 @@ def test_skills_match_from_diff_cli_json_and_validation_errors(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["mode"] == "from-diff"
+    assert payload["base_ref"] == "main"
+    assert routing_committed.base_ref == "main"
     assert "scenes/level.gd" in payload["files"]
     assert "docs/findings.md" not in payload["files"]
     assert payload["unmatched_domains"] == ["game-dev"]
@@ -1381,6 +1383,61 @@ def test_skills_match_from_diff_cli_json_and_validation_errors(
     dom_names = [d["domain"] for d in payload["domains"]]
     assert "security-audit" in dom_names
     assert "backend" in dom_names
+
+    # 2b. Neutral file adding subprocess.run routes security-audit via hunk detection;
+    #     exempt docs/findings.md adding subprocess.run does NOT route security-audit.
+    hunk_repo = tmp_path / "hunk_repo"
+    init_repo(
+        hunk_repo,
+        harnesses=["claude"],
+        require_specialist_skills=False,
+        require_tests_doc_parity=False,
+        min_free_disk_gb=0.0,
+    )
+    (hunk_repo / "src").mkdir()
+    (hunk_repo / "src" / "runner.py").write_text("def run() -> int:\n    return 0\n", encoding="utf-8")
+    (hunk_repo / "docs").mkdir()
+    (hunk_repo / "docs" / "findings.md").write_text("# Findings\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "main", str(hunk_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "config", "commit.gpgsign", "false"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "commit", "-m", "initial"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "checkout", "-b", "feat/hunk-sec"], check=True, capture_output=True)
+
+    # First: only exempt file mentions subprocess.run -> no security-audit
+    (hunk_repo / "docs" / "findings.md").write_text(
+        "# Findings\n- subprocess.run(['id'])\n", encoding="utf-8"
+    )
+    _ex_paths, ex_routing, _ex_inv = match_skills_from_diff(hunk_repo, home_dir=home)
+    assert ex_routing.base_ref == "main"
+    assert "security-audit" not in {d.domain for d in ex_routing.domains}
+
+    # Next: neutral src/runner.py adds subprocess.run in working tree -> routes security-audit
+    (hunk_repo / "src" / "runner.py").write_text(
+        "import subprocess\n\ndef run() -> None:\n    subprocess.run(['true'])\n",
+        encoding="utf-8",
+    )
+    wt_paths, wt_routing, _wt_inv = match_skills_from_diff(
+        hunk_repo, home_dir=home, include_working_tree=True
+    )
+    assert wt_paths == ["src/runner.py"]
+    wt_doms = {d.domain: d for d in wt_routing.domains}
+    assert "security-audit" in wt_doms
+    assert wt_doms["security-audit"].files == ("src/runner.py",)
+    assert wt_doms["security-audit"].matches[0].skill.name == "agency-appsec-engineer"
+
+    # Committed hunk also routes security-audit via CLI --from-diff --json
+    subprocess.run(["git", "-C", str(hunk_repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(hunk_repo), "commit", "-m", "add subprocess in neutral file"], check=True, capture_output=True)
+    rc_hunk = main(
+        ["skills", "match", "--from-diff", "--repo", str(hunk_repo), "--home", str(home), "--json"]
+    )
+    assert rc_hunk == 0
+    hunk_payload = json.loads(capsys.readouterr().out)
+    assert hunk_payload["base_ref"] == "main"
+    assert "security-audit" in [d["domain"] for d in hunk_payload["domains"]]
 
     # 3. CLI --from-diff human table output
     rc_table = main(["skills", "match", "--from-diff", "--base", "main", "--repo", str(repo), "--home", str(home)])

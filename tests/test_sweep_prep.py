@@ -17,6 +17,7 @@ import pytest
 import stewardkit.cli as cli_mod
 from stewardkit.cli import main
 import stewardkit.config as config_mod
+import stewardkit.sweep_prep as sweep_prep_mod
 from stewardkit.config import (
     CONFIG_FILENAME,
     TestsConfig,
@@ -35,6 +36,9 @@ from stewardkit.sweep_prep import (
     SweepPrepReport,
     TestRunResult,
     _escape_md_cell,
+    _extract_changed_symbols,
+    _split_test_cmd,
+    _truncate_tail_utf8,
     _write_bundle_safely,
     detect_security_surfaces,
     prepare_sweep,
@@ -1251,6 +1255,34 @@ def test_sweep_prep_prev_sha_incremental_diff_and_invalid_ref(
     assert main(["sweep-prep", str(repo), "--home", str(home), "--prev-sha=--evil"]) == 1
     capsys.readouterr()
 
+    # Cross-boundary rename in prev_sha..HEAD remains visible even when the old exempt path
+    # was classified as exempt-deleted in base..HEAD (inc_pathspecs uses inc_exempt_git_paths only).
+    home_cb, repo_cb = _setup_project_repo(tmp_path / "prev_sha_cross_boundary")
+    _git(repo_cb, "checkout", "main")
+    (repo_cb / "docs" / "nits").mkdir(parents=True, exist_ok=True)
+    (repo_cb / "docs" / "nits" / "staged.md").write_text(
+        "".join(f"original exempt line {i}\n" for i in range(25)),
+        encoding="utf-8",
+    )
+    _commit_all(repo_cb, "seed exempt file on main")
+    _git(repo_cb, "checkout", "-b", "feat/cross-boundary-prev")
+
+    # Commit 1 (prev_sha): completely rewrite exempt file so base..HEAD sees D + A (0% similarity)
+    promoted_body = "".join(f"PROMOTED_CODE_LINE_{i} = {i}\n" for i in range(25))
+    (repo_cb / "docs" / "nits" / "staged.md").write_text(promoted_body, encoding="utf-8")
+    prev_cb = _commit_all(repo_cb, "rewrite exempt file before move")
+
+    # Commit 2 (HEAD): rename exempt file into reviewable src/ (100% similarity in prev_cb..HEAD)
+    _git(repo_cb, "mv", "docs/nits/staged.md", "src/promoted.py")
+    _commit_all(repo_cb, "move staged file into src")
+
+    rep_cb = prepare_sweep(repo_cb, prev_sha=prev_cb, home_dir=home_cb, disk_usage_fn=_AMPLE_DISK)
+    assert rep_cb.ok is True
+    assert any(cf.path == "docs/nits/staged.md" for cf in rep_cb.exempt_files)
+    assert any(cf.path == "src/promoted.py" for cf in rep_cb.reviewable_files)
+    assert "rename from docs/nits/staged.md" in rep_cb.incremental_diff_text
+    assert "rename to src/promoted.py" in rep_cb.incremental_diff_text
+
 
 def test_sweep_prep_detect_security_surfaces_paths_hunks_and_clean(
     tmp_path: Path,
@@ -1312,6 +1344,84 @@ def test_sweep_prep_detect_security_surfaces_paths_hunks_and_clean(
     assert not any("os.system" in r for r in by_cat_path[("shell_exec", "src/runner.py")])
     assert not any(t.path == "src/monkey.py" for t in triggers)
 
+    # Hardened diff parser: in-hunk `++ /dev/null` and `++ b/decoy.py` (diff lines `+++ ...`)
+    # plus control chars (\r, \x0c, \u2028) MUST NOT suppress or spoof hunk detection.
+    spoof_diff = (
+        "diff --git a/src/victim.py b/src/victim.py\n"
+        "--- a/src/victim.py\n"
+        "+++ b/src/victim.py\t\n"
+        "@@ -1,2 +1,7 @@\n"
+        "+++ /dev/null\n"
+        "+subprocess.run(['id'])\n"
+        "+++ b/decoy.py\n"
+        "+os.system('pwn')\n"
+        "+x = 'a'\r+++ /dev/null\ros.popen('cr')\n"
+        "+y = 'b'\x0c+++ /dev/null\x0ceval('ff')\n"
+        "+z = 'c'\u2028+++ /dev/null\u2028exec('ls')\n"
+    )
+    spoof_triggers = detect_security_surfaces(["src/victim.py"], spoof_diff)
+    spoof_map = {(t.category, t.path): t.reasons for t in spoof_triggers}
+    assert ("shell_exec", "src/victim.py") in spoof_map
+    assert not any(t.path == "decoy.py" for t in spoof_triggers)
+    victim_reasons = " ".join(spoof_map[("shell_exec", "src/victim.py")])
+    for needle in ("subprocess", "os.system", "os.popen", "eval(", "exec("):
+        assert needle in victim_reasons
+
+    # .stewardkit.toml triggers workflow_policy_config; Acronym-PascalCase & OAuth2Client trigger auth_crypto_secrets
+    policy_and_acronym = detect_security_surfaces(
+        [
+            ".stewardkit.toml",
+            "src/JWTVerifier.py",
+            "src/RBACGuard.py",
+            "src/ACLPolicy.py",
+            "src/OAuth2Client.py",
+        ]
+    )
+    pa_map = {(t.category, t.path): t.reasons for t in policy_and_acronym}
+    assert ("workflow_policy_config", ".stewardkit.toml") in pa_map
+    assert ("auth_crypto_secrets", "src/JWTVerifier.py") in pa_map
+    assert ("auth_crypto_secrets", "src/RBACGuard.py") in pa_map
+    assert ("auth_crypto_secrets", "src/ACLPolicy.py") in pa_map
+    assert ("auth_crypto_secrets", "src/OAuth2Client.py") in pa_map
+
+    # End-to-end: diff.noprefix=true does not break hunk path attribution, and cross-boundary
+    # rename from security-sensitive src/ into exempt docs/nits/ still triggers security audit.
+    home_sec2, repo_sec2 = _setup_project_repo(tmp_path / "sec_hardening")
+    _git(repo_sec2, "checkout", "main")
+    (repo_sec2 / "src" / "auth_legacy.py").write_text(
+        "def verify_jwt_legacy() -> bool:\n    return True\n", encoding="utf-8"
+    )
+    _commit_all(repo_sec2, "seed auth_legacy on main")
+    _git(repo_sec2, "checkout", "-b", "feat/sec-hardening")
+    _git(repo_sec2, "config", "diff.noprefix", "true")
+    (repo_sec2 / "docs" / "nits").mkdir(parents=True, exist_ok=True)
+    _git(repo_sec2, "mv", "src/auth_legacy.py", "docs/nits/old_auth.md")
+    (repo_sec2 / "src" / "app.py").write_text(
+        "import subprocess\n\ndef greet() -> str:\n    return 'hi'\n", encoding="utf-8"
+    )
+    _commit_all(repo_sec2, "rename auth file to exempt dir and add subprocess")
+
+    sec_rep2 = prepare_sweep(repo_sec2, home_dir=home_sec2, disk_usage_fn=_AMPLE_DISK)
+    assert sec_rep2.security_audit_required is True
+    sec_pairs2 = {(t.category, t.path) for t in sec_rep2.security_triggers}
+    assert ("shell_exec", "src/app.py") in sec_pairs2
+    assert ("auth_crypto_secrets", "src/auth_legacy.py") in sec_pairs2
+
+    # Modifying .stewardkit.toml alone sets security_audit_required = True
+    home_cfg, repo_cfg = _setup_project_repo(tmp_path / "cfg_sec_trigger")
+    cfg_file = repo_cfg / CONFIG_FILENAME
+    cfg_file.write_text(
+        cfg_file.read_text(encoding="utf-8") + "\n# policy touch\n",
+        encoding="utf-8",
+    )
+    _commit_all(repo_cfg, "modify stewardkit policy config")
+    cfg_rep = prepare_sweep(repo_cfg, home_dir=home_cfg, disk_usage_fn=_AMPLE_DISK)
+    assert cfg_rep.security_audit_required is True
+    assert any(
+        t.category == "workflow_policy_config" and t.path == ".stewardkit.toml"
+        for t in cfg_rep.security_triggers
+    )
+
     # 2. End-to-end prepare_sweep + CLI with security-sensitive commit
     (repo / "src" / "auth_helper.py").write_text(
         "import subprocess\n\ndef verify_token() -> None:\n    subprocess.run(['true'])\n",
@@ -1342,6 +1452,7 @@ def test_sweep_prep_detect_security_surfaces_paths_hunks_and_clean(
 def test_sweep_prep_interaction_refs_auto_symbols_grep_and_caps(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home, repo = _setup_project_repo(tmp_path)
     (repo / "src" / "ledger.py").write_text(
@@ -1413,10 +1524,71 @@ def test_sweep_prep_interaction_refs_auto_symbols_grep_and_caps(
     payload = json.loads(capsys.readouterr().out)
     assert [r["query"] for r in payload["interaction_refs"]] == ["-e"]
 
-    # 3. Empty or NUL --grep patterns rejected
-    for bad_pat in ("", "   ", "bad\x00pat"):
+    # 3. Empty, NUL, and newline (\n, \r) --grep patterns rejected
+    for bad_pat in ("", "   ", "bad\x00pat", "bad\npat", "bad\rpat"):
         with pytest.raises(SweepPrepError, match="--grep"):
             prepare_sweep(repo, grep_patterns=[bad_pat], home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+    # 4. Long matching lines are capped at 512 chars + '...'
+    long_line = "LONG_CAP_NEEDLE = '" + ("z" * 900) + "'\n"
+    (repo / "src" / "longline.py").write_text(long_line, encoding="utf-8")
+    _commit_all(repo, "add long line for grep cap test")
+    rep_long = prepare_sweep(
+        repo,
+        grep_patterns=["LONG_CAP_NEEDLE"],
+        auto_refs=False,
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+    )
+    long_ref = rep_long.interaction_refs[0]
+    assert len(long_ref.matches) == 1
+    assert long_ref.matches[0].endswith("...")
+    assert len(long_ref.matches[0]) == 515
+
+    # 5. Byte-cap exhaustion short-circuits remaining --grep and auto-symbol queries without
+    #    spawning extra git grep subprocesses and renders the cap notice (NOT "_No matches._").
+    real_popen = subprocess.Popen
+    grep_spawns = 0
+
+    def _counting_popen(cmd: object, *args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        nonlocal grep_spawns
+        if isinstance(cmd, list) and "grep" in cmd:
+            grep_spawns += 1
+        return real_popen(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sweep_prep_mod, "_MAX_INTERACTION_REF_BYTES", 80)
+        mp.setattr(sweep_prep_mod.subprocess, "Popen", _counting_popen)
+        rep_capped = prepare_sweep(
+            repo,
+            grep_patterns=["CAP_MARKER_TOKEN", "-e", "LONG_CAP_NEEDLE"],
+            auto_refs=True,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+
+    assert grep_spawns == 1
+    capped_by_q = {r.query: r for r in rep_capped.interaction_refs}
+    assert capped_by_q["CAP_MARKER_TOKEN"].truncated is True
+    assert capped_by_q["-e"].matches == ()
+    assert capped_by_q["-e"].truncated is True
+    assert capped_by_q["LONG_CAP_NEEDLE"].matches == ()
+    assert capped_by_q["LONG_CAP_NEEDLE"].truncated is True
+    assert "compute_ledger_balance" not in capped_by_q
+    assert "_Matches omitted due to 32 KiB reference cap._" in rep_capped.bundle_markdown
+    assert "_No matches._" not in rep_capped.bundle_markdown
+
+    # 6. _extract_changed_symbols uses strict \n split + in_hunk tracking
+    tricky_diff = (
+        "diff --git a/src/a.py b/src/a.py\n"
+        "--- a/src/a.py\n"
+        "+++ b/src/a.py\n"
+        "@@ -1,1 +1,3 @@\n"
+        "+def real_symbol_name():\n"
+        "+    x = 'a'\r+def spoofed_after_cr():\n"
+        "+    y = 'b'\u2028+def spoofed_after_ls():\n"
+    )
+    assert _extract_changed_symbols(tricky_diff) == ["real_symbol_name"]
 
 
 def test_sweep_prep_embedded_specialist_routing_and_no_skills(
@@ -1559,7 +1731,7 @@ def test_sweep_prep_opt_in_run_tests_pass_fail_timeout_and_guards(
     assert rep_timeout.test_result.exit_code is None
     assert "TIMED OUT" in rep_timeout.bundle_markdown
 
-    # 5. Large output (>16 KiB) truncated to tail
+    # 5. Large output (>16 KiB) truncated to tail, including multibyte UTF-8 without leading U+FFFD
     loud_cmd = f'"{sys.executable}" -c "print(\'A\' * 20000 + \'TAIL_MARKER\')"'
     rep_loud = prepare_sweep(
         repo, run_tests=True, test_cmd=loud_cmd, home_dir=home, disk_usage_fn=_AMPLE_DISK
@@ -1568,6 +1740,80 @@ def test_sweep_prep_opt_in_run_tests_pass_fail_timeout_and_guards(
     assert rep_loud.test_result.truncated is True
     assert "TAIL_MARKER" in rep_loud.test_result.output_excerpt
     assert len(rep_loud.test_result.output_excerpt.encode("utf-8")) <= 16_384
+
+    mb_cmd = (
+        f'"{sys.executable}" -c '
+        '"import sys; sys.stdout.buffer.write((bytes([240, 159, 154, 128]) * 5000) + b\'UTF8_TAIL\')"'
+    )
+    rep_mb = prepare_sweep(
+        repo, run_tests=True, test_cmd=mb_cmd, home_dir=home, disk_usage_fn=_AMPLE_DISK
+    )
+    assert rep_mb.test_result is not None
+    assert rep_mb.test_result.truncated is True
+    assert not rep_mb.test_result.output_excerpt.startswith("\ufffd")
+    assert "UTF8_TAIL" in rep_mb.test_result.output_excerpt
+    assert len(rep_mb.test_result.output_excerpt.encode("utf-8")) <= 16_384
+
+    # Direct unit test of _truncate_tail_utf8 advancing past 1..3 leading continuation bytes
+    raw_mb = ("🚀" * 20).encode("utf-8")
+    for cut in (13, 14, 15, 16):
+        decoded, was_trunc = _truncate_tail_utf8(raw_mb, cut)
+        assert was_trunc is True
+        assert not decoded.startswith("\ufffd")
+        assert len(decoded.encode("utf-8")) <= cut
+
+    # Windows-style _split_test_cmd (posix=False) preserves backslashes and quoted spaces
+    assert _split_test_cmd(r".venv\Scripts\pytest.exe -q", posix=False) == [
+        r".venv\Scripts\pytest.exe",
+        "-q",
+    ]
+    assert _split_test_cmd(
+        r'"C:\Program Files\Python311\python.exe" -c "print(1)"',
+        posix=False,
+    ) == [
+        r"C:\Program Files\Python311\python.exe",
+        "-c",
+        "print(1)",
+    ]
+    for bad_cmd in ("", "   ", 'pytest "unterminated', "pytest\x00-q"):
+        with pytest.raises(SweepPrepError):
+            _split_test_cmd(bad_cmd, posix=False)
+
+    # Timeout cleans up spawned child/grandchild process group cleanly without hanging
+    if os.name != "nt":
+        pid_file = tmp_path / "grandchild.pid"
+        grandchild_cmd = (
+            f'"{sys.executable}" -c '
+            f'"import subprocess, sys, time; from pathlib import Path; '
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+            f'time.sleep(30)"'
+        )
+        t_start = time.monotonic()
+        rep_pg = prepare_sweep(
+            repo,
+            run_tests=True,
+            test_cmd=grandchild_cmd,
+            test_timeout=1,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+        elapsed_pg = time.monotonic() - t_start
+        assert rep_pg.test_result is not None
+        assert rep_pg.test_result.timed_out is True
+        assert elapsed_pg < 5.0
+        if pid_file.is_file():
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Give OS a brief moment to reap the killed grandchild
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(gc_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            with pytest.raises(ProcessLookupError):
+                os.kill(gc_pid, 0)
 
     # 6. Guard checks: --test-cmd without --run-tests, invalid timeout, missing configured command
     with pytest.raises(SweepPrepError, match="--test-cmd requires --run-tests"):

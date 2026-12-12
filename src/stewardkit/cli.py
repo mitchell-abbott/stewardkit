@@ -1423,7 +1423,7 @@ def _cmd_skills_match(args: argparse.Namespace) -> int:
                     {
                         "ok": True,
                         "mode": "from-diff",
-                        "base_ref": args.base,
+                        "base_ref": routing.base_ref,
                         "limit": effective_limit,
                         "files": list(changed_paths),
                         "harnesses_scanned": list(inventory.harnesses_scanned),

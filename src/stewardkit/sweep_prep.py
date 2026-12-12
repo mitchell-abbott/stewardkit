@@ -9,8 +9,10 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import stat
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -64,6 +66,9 @@ _PIPE_ESCAPE_RE = re.compile(r"(?<!\\)(\\*+)(\|)")
 _MAX_SYMLINK_HOPS = 40
 _MAX_AUTO_SYMBOLS = 20
 _MAX_GREP_LINES_PER_QUERY = 25
+_MAX_GREP_LINE_CHARS = 512
+_MAX_GREP_RAW_LINE_BYTES = 4096
+_GREP_QUERY_TIMEOUT_SEC = 15.0
 _MAX_INTERACTION_REF_BYTES = 32_768
 _MAX_TEST_OUTPUT_BYTES = 16_384
 _MAX_SYMBOL_LINE_LEN = 512
@@ -452,20 +457,45 @@ def _extract_changed_symbols(
         symbols.append(candidate)
         return len(symbols) >= max_symbols
 
-    for raw_line in diff_text.splitlines():
-        if raw_line.startswith("@@"):
+    in_hunk = False
+    for raw_line in diff_text.split("\n"):
+        if raw_line.endswith("\r"):
+            raw_line = raw_line[:-1]
+        if raw_line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if raw_line.startswith("@@ "):
+            in_hunk = True
             hm = _HUNK_HEADER_RE.match(raw_line[:_MAX_SYMBOL_LINE_LEN])
             if hm is not None:
                 ctx = hm.group(1).strip()
                 if ctx and _record(_extract_symbol_from_code_line(ctx)):
                     return symbols
             continue
-        if raw_line.startswith("+++") or raw_line.startswith("---"):
+        if not in_hunk:
             continue
         if raw_line.startswith("+") or raw_line.startswith("-"):
             if _record(_extract_symbol_from_code_line(raw_line[1:])):
                 return symbols
     return symbols
+
+
+def _read_bounded_line(stream: Any, max_bytes: int) -> tuple[bytes | None, bool]:
+    """Read one line up to `max_bytes`, discarding any remainder until LF or EOF."""
+    chunk = stream.readline(max_bytes)
+    if not chunk:
+        return None, False
+    if chunk.endswith(b"\n"):
+        return chunk, False
+    exceeded = False
+    while True:
+        extra = stream.readline(max_bytes)
+        if not extra:
+            break
+        exceeded = True
+        if extra.endswith(b"\n"):
+            break
+    return chunk, exceeded
 
 
 def _collect_interaction_refs(
@@ -488,6 +518,8 @@ def _collect_interaction_refs(
             raise SweepPrepError("--grep pattern must be a non-empty string")
         if "\x00" in raw_pat:
             raise SweepPrepError("--grep pattern must not contain NUL bytes")
+        if "\n" in raw_pat or "\r" in raw_pat:
+            raise SweepPrepError("--grep pattern must not contain newline characters")
         if raw_pat not in seen_queries:
             seen_queries.add(raw_pat)
             queries.append((raw_pat, "grep"))
@@ -504,58 +536,149 @@ def _collect_interaction_refs(
     refs: list[InteractionRef] = []
     remaining_bytes = _MAX_INTERACTION_REF_BYTES
     head_prefix = f"{head_sha}:"
+    per_file_cap = str(_MAX_GREP_LINES_PER_QUERY + 1)
 
     for pattern, source in queries:
-        if remaining_bytes <= 0 and source == "auto-symbol":
-            break
-        proc = _run_git(
-            git_toplevel,
+        if remaining_bytes <= 0:
+            if source == "auto-symbol":
+                break
+            refs.append(
+                InteractionRef(
+                    query=pattern,
+                    source=source,
+                    matches=(),
+                    truncated=True,
+                )
+            )
+            continue
+
+        cmd = [
+            "git",
+            "-C",
+            str(git_toplevel),
             "-c",
             "core.quotepath=false",
             "grep",
+            "--no-textconv",
             "-n",
             "-I",
             "-F",
             "--no-color",
+            "-m",
+            per_file_cap,
             "-e",
             pattern,
             head_sha,
             "--",
             scope,
-        )
-        if proc is None or proc.returncode not in {0, 1}:
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        except OSError:
             if source == "grep":
                 refs.append(InteractionRef(query=pattern, source=source, matches=(), truncated=False))
             continue
 
         matched_lines: list[str] = []
         truncated = False
-        if proc.returncode == 0:
-            raw_lines = _decode_utf8(proc.stdout).splitlines()
-            for raw_line in raw_lines:
-                cleaned = raw_line[len(head_prefix) :] if raw_line.startswith(head_prefix) else raw_line
-                if ":" in cleaned:
-                    git_path, rest = cleaned.split(":", 1)
-                    rel, inside = _to_repo_rel(git_path, repo_subpath)
-                    if not inside:
-                        continue
-                    if source == "auto-symbol" and _is_path_exempt(rel, exempt_patterns):
-                        continue
-                    display_line = f"{rel}:{rest}"
-                else:
-                    display_line = cleaned
+        stopped_early = False
+        timed_out = False
 
-                if len(matched_lines) >= _MAX_GREP_LINES_PER_QUERY:
-                    truncated = True
-                    break
+        def _kill_grep(p: subprocess.Popen[bytes] = proc) -> None:
+            nonlocal timed_out
+            timed_out = True
+            try:
+                p.kill()
+            except OSError:
+                pass
 
-                line_bytes = len(display_line.encode("utf-8")) + 1
-                if line_bytes > remaining_bytes:
-                    truncated = True
-                    break
+        timer = threading.Timer(_GREP_QUERY_TIMEOUT_SEC, _kill_grep)
+        timer.daemon = True
+        timer.start()
 
-                matched_lines.append(display_line)
-                remaining_bytes -= line_bytes
+        try:
+            stdout = proc.stdout
+            if stdout is not None:
+                while True:
+                    raw_line_bytes, line_exceeded = _read_bounded_line(
+                        stdout, _MAX_GREP_RAW_LINE_BYTES
+                    )
+                    if raw_line_bytes is None:
+                        break
+                    raw_line = _decode_utf8(raw_line_bytes.rstrip(b"\r\n"))
+                    cleaned = (
+                        raw_line[len(head_prefix) :]
+                        if raw_line.startswith(head_prefix)
+                        else raw_line
+                    )
+                    if ":" in cleaned:
+                        git_path, rest = cleaned.split(":", 1)
+                        rel, inside = _to_repo_rel(git_path, repo_subpath)
+                        if not inside:
+                            continue
+                        if source == "auto-symbol" and _is_path_exempt(rel, exempt_patterns):
+                            continue
+                        display_line = f"{rel}:{rest}"
+                    else:
+                        display_line = cleaned
+
+                    if line_exceeded or len(display_line) > _MAX_GREP_LINE_CHARS:
+                        display_line = display_line[:_MAX_GREP_LINE_CHARS] + "..."
+
+                    if len(matched_lines) >= _MAX_GREP_LINES_PER_QUERY:
+                        truncated = True
+                        stopped_early = True
+                        break
+
+                    line_bytes = len(display_line.encode("utf-8")) + 1
+                    if line_bytes > remaining_bytes:
+                        remaining_bytes = 0
+                        truncated = True
+                        stopped_early = True
+                        break
+
+                    matched_lines.append(display_line)
+                    remaining_bytes -= line_bytes
+        finally:
+            timer.cancel()
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        if timed_out:
+            truncated = True
+        elif not stopped_early and proc.returncode not in {0, 1}:
+            if source == "grep":
+                refs.append(InteractionRef(query=pattern, source=source, matches=(), truncated=False))
+            continue
 
         if source == "grep" or matched_lines:
             refs.append(
@@ -570,22 +693,63 @@ def _collect_interaction_refs(
     return refs
 
 
-def _truncate_tail_utf8(data: bytes, max_bytes: int) -> tuple[str, bool]:
-    if len(data) <= max_bytes:
-        return _decode_utf8(data), False
-    return _decode_utf8(data[-max_bytes:]), True
+def _truncate_tail_utf8(
+    data: bytes,
+    max_bytes: int,
+    *,
+    already_truncated: bool = False,
+) -> tuple[str, bool]:
+    if len(data) > max_bytes:
+        tail = data[-max_bytes:]
+        was_truncated = True
+    else:
+        tail = data
+        was_truncated = already_truncated
+    if was_truncated and tail:
+        skip = 0
+        while skip < 3 and skip < len(tail) and (tail[skip] & 0xC0) == 0x80:
+            skip += 1
+        if skip:
+            tail = tail[skip:]
+    return _decode_utf8(tail), was_truncated
 
 
-def _combine_output_bytes(stdout: bytes | str | None, stderr: bytes | str | None) -> bytes:
-    parts: list[bytes] = []
-    for stream in (stdout, stderr):
-        if not stream:
-            continue
-        chunk = stream.encode("utf-8", errors="replace") if isinstance(stream, str) else stream
-        if parts and not parts[-1].endswith(b"\n"):
-            parts.append(b"\n")
-        parts.append(chunk)
-    return b"".join(parts)
+def _split_test_cmd(cmd: str, *, posix: bool | None = None) -> list[str]:
+    """Split a `--test-cmd` string into argv while preserving Windows backslash paths."""
+    if not isinstance(cmd, str) or not cmd.strip():
+        raise SweepPrepError("--test-cmd must be a non-empty command string")
+    if "\x00" in cmd:
+        raise SweepPrepError("--test-cmd must not contain NUL bytes")
+    use_posix = (os.name != "nt") if posix is None else posix
+    try:
+        raw_tokens = shlex.split(cmd, posix=use_posix)
+    except ValueError as exc:
+        raise SweepPrepError(f"invalid --test-cmd syntax: {exc}") from exc
+    if not use_posix:
+        argv: list[str] = []
+        for tok in raw_tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in {'"', "'"}:
+                tok = tok[1:-1]
+            argv.append(tok)
+    else:
+        argv = raw_tokens
+    if not argv or any(not part.strip() or "\x00" in part for part in argv):
+        raise SweepPrepError("--test-cmd must parse into non-empty arguments")
+    return argv
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate a spawned test process and its process group (best-effort)."""
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _run_opt_in_tests(
@@ -595,18 +759,9 @@ def _run_opt_in_tests(
     test_cmd: str | None,
     test_timeout: int,
 ) -> tuple[TestRunResult, CheckResult]:
-    """Execute opt-in test suite command (`shell=False`) and capture bounded output."""
+    """Execute opt-in test suite command (`shell=False`) and capture bounded tail output."""
     if test_cmd is not None:
-        if not isinstance(test_cmd, str) or not test_cmd.strip():
-            raise SweepPrepError("--test-cmd must be a non-empty command string")
-        if "\x00" in test_cmd:
-            raise SweepPrepError("--test-cmd must not contain NUL bytes")
-        try:
-            argv = shlex.split(test_cmd)
-        except ValueError as exc:
-            raise SweepPrepError(f"invalid --test-cmd syntax: {exc}") from exc
-        if not argv or any(not part.strip() or "\x00" in part for part in argv):
-            raise SweepPrepError("--test-cmd must parse into non-empty arguments")
+        argv = _split_test_cmd(test_cmd)
     else:
         argv = list(cfg.tests.command)
         if not argv:
@@ -618,27 +773,97 @@ def _run_opt_in_tests(
     t0 = time.monotonic()
     timed_out = False
     exit_code: int | None = None
+    popen_kwargs: dict[str, Any] = {
+        "cwd": root,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "shell": False,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    else:
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=root,
-            capture_output=True,
-            timeout=test_timeout,
-            shell=False,
-            check=False,
-        )
-        combined = _combine_output_bytes(proc.stdout, proc.stderr)
-        exit_code = proc.returncode
-        passed = exit_code == 0
-    except subprocess.TimeoutExpired as exc:
-        combined = _combine_output_bytes(exc.stdout, exc.stderr)
-        timed_out = True
-        passed = False
+        proc = subprocess.Popen(argv, **popen_kwargs)
     except OSError as exc:
         raise SweepPrepError(f"unable to execute test command {argv[0]!r}: {exc}") from exc
 
+    buf_lock = threading.Lock()
+    chunks: deque[bytes] = deque()
+    buffered_bytes = 0
+    total_bytes = 0
+    stream_truncated = False
+    max_keep = _MAX_TEST_OUTPUT_BYTES + 4096
+
+    def _drain_stdout() -> None:
+        nonlocal buffered_bytes, total_bytes, stream_truncated
+        stdout = proc.stdout
+        if stdout is None:
+            return
+        try:
+            while True:
+                chunk = stdout.read(4096)
+                if not chunk:
+                    break
+                with buf_lock:
+                    total_bytes += len(chunk)
+                    if total_bytes > _MAX_TEST_OUTPUT_BYTES:
+                        stream_truncated = True
+                    chunks.append(chunk)
+                    buffered_bytes += len(chunk)
+                    while buffered_bytes > max_keep and len(chunks) > 1:
+                        dropped = chunks.popleft()
+                        buffered_bytes -= len(dropped)
+                    if buffered_bytes > max_keep and len(chunks) == 1:
+                        chunks[0] = chunks[0][-max_keep:]
+                        buffered_bytes = len(chunks[0])
+        except OSError:
+            pass
+        finally:
+            try:
+                stdout.close()
+            except OSError:
+                pass
+
+    reader = threading.Thread(target=_drain_stdout, daemon=True)
+    reader.start()
+
+    try:
+        exit_code = proc.wait(timeout=test_timeout)
+        passed = exit_code == 0
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        passed = False
+        _kill_process_tree(proc)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        if proc.poll() is None:
+            _kill_process_tree(proc)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        reader.join(timeout=2.0)
+        if proc.stdout is not None and not reader.is_alive():
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    with buf_lock:
+        combined = b"".join(chunks)
+        was_stream_truncated = stream_truncated
+
     duration_sec = round(time.monotonic() - t0, 3)
-    excerpt, truncated = _truncate_tail_utf8(combined, _MAX_TEST_OUTPUT_BYTES)
+    excerpt, truncated = _truncate_tail_utf8(
+        combined,
+        _MAX_TEST_OUTPUT_BYTES,
+        already_truncated=was_stream_truncated,
+    )
     result = TestRunResult(
         command=tuple(argv),
         exit_code=exit_code,
@@ -930,6 +1155,8 @@ def render_handoff_bundle(
             lines.append("")
             if ref.matches:
                 lines.append(_render_fenced_block("\n".join(ref.matches), "text"))
+            elif ref.truncated:
+                lines.append("_Matches omitted due to 32 KiB reference cap._")
             else:
                 lines.append("_No matches._")
             lines.append("")
@@ -1344,6 +1571,8 @@ def prepare_sweep(
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             diff_range,
             *pathspecs,
         )
@@ -1389,11 +1618,10 @@ def prepare_sweep(
             exempt_patterns,
         )
         if inc_reviewable:
-            combined_exempt_paths = list(dict.fromkeys([*exempt_git_paths, *inc_exempt_git_paths]))
             inc_pathspecs = [
                 "--",
                 scope,
-                *(f":(exclude,literal){p}" for p in combined_exempt_paths),
+                *(f":(exclude,literal){p}" for p in inc_exempt_git_paths),
             ]
             inc_stat_proc = _run_git(
                 git_toplevel,
@@ -1424,6 +1652,8 @@ def prepare_sweep(
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 inc_range,
                 *inc_pathspecs,
             )
@@ -1437,7 +1667,19 @@ def prepare_sweep(
             incremental_diff_text = _decode_utf8(inc_diff_proc.stdout)
             incremental_diff_bytes = len(incremental_diff_text.encode("utf-8"))
 
-    reviewable_paths = [cf.path for cf in reviewable_files]
+    reviewable_paths: list[str] = []
+    seen_reviewable_paths: set[str] = set()
+    for cf in reviewable_files:
+        if cf.path and cf.path not in seen_reviewable_paths:
+            seen_reviewable_paths.add(cf.path)
+            reviewable_paths.append(cf.path)
+        if (
+            cf.old_path
+            and not _is_path_exempt(cf.old_path, exempt_patterns)
+            and cf.old_path not in seen_reviewable_paths
+        ):
+            seen_reviewable_paths.add(cf.old_path)
+            reviewable_paths.append(cf.old_path)
     security_triggers = (
         detect_security_surfaces(reviewable_paths, diff_text, repo_subpath=repo_subpath)
         if reviewable_files

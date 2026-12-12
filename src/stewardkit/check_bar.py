@@ -33,6 +33,7 @@ from stewardkit._git_utils import (
     _normalize_exempt_patterns,
     _run_git,
     _to_repo_rel,
+    _validate_git_ref,
 )
 from stewardkit.test_parity import (
     DocReaderFinding,
@@ -135,15 +136,7 @@ _FIGURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 def _validate_bar_base_ref(ref: str) -> str:
     """Reject empty, option-like, whitespace, or control-char git refs."""
-    if not isinstance(ref, str) or not ref:
-        raise CheckBarError("base ref must be a non-empty git ref")
-    if ref.startswith("-"):
-        raise CheckBarError(f"invalid base ref {ref!r}: must not start with '-'")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ref):
-        raise CheckBarError(
-            f"invalid base ref {ref!r}: must not contain whitespace or control characters"
-        )
-    return ref
+    return _validate_git_ref(ref, label="base ref", error_cls=CheckBarError)
 
 
 def _strip_inline_code_spans(line: str) -> str:

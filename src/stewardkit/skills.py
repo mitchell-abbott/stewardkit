@@ -15,7 +15,6 @@ from stewardkit._git_utils import (
     _decode_utf8,
     _is_path_exempt,
     _normalize_exempt_patterns,
-    _parse_porcelain_z,
     _run_git,
     _to_repo_rel,
     _validate_git_ref,
@@ -125,6 +124,7 @@ class DiffSkillRouting:
     require_specialist_skills: bool
     recommended_specialist_catalog: str
     pause_required: bool
+    base_ref: str | None = None
 
 
 def _has_surrogate(text: str) -> bool:
@@ -961,6 +961,7 @@ def match_skills_from_paths(
     security_files: Sequence[str] = (),
     include_code_review: bool = True,
     limit: int = 3,
+    base_ref: str | None = None,
 ) -> DiffSkillRouting:
     """Match installed specialist skills against domains inferred from `paths`."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -993,6 +994,7 @@ def match_skills_from_paths(
         require_specialist_skills=inventory.require_specialist_skills,
         recommended_specialist_catalog=inventory.recommended_specialist_catalog,
         pause_required=pause_required,
+        base_ref=base_ref,
     )
 
 
@@ -1000,10 +1002,12 @@ def _extract_non_exempt_diff_paths_z(
     raw: str,
     repo_subpath: str,
     exempt_patterns: tuple[str, ...],
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     tokens = raw.split("\0")
     out: list[str] = []
     seen: set[str] = set()
+    reviewable_git_paths: set[str] = set()
+    exempt_git_candidates: list[str] = []
     idx = 0
     total = len(tokens)
     while idx < total:
@@ -1025,20 +1029,114 @@ def _extract_non_exempt_diff_paths_z(
                 and _is_path_exempt(old_rel, exempt_patterns)
                 and _is_path_exempt(new_rel, exempt_patterns)
             )
-            if not is_exempt and new_inside and new_rel and new_rel != "." and new_rel not in seen:
-                seen.add(new_rel)
-                out.append(new_rel)
+            if is_exempt:
+                exempt_git_candidates.extend((old_git, new_git))
+            else:
+                reviewable_git_paths.add(old_git)
+                reviewable_git_paths.add(new_git)
+                if new_inside and new_rel and new_rel != "." and new_rel not in seen:
+                    seen.add(new_rel)
+                    out.append(new_rel)
+                if (
+                    old_inside
+                    and old_rel
+                    and old_rel != "."
+                    and not _is_path_exempt(old_rel, exempt_patterns)
+                    and old_rel not in seen
+                ):
+                    seen.add(old_rel)
+                    out.append(old_rel)
         else:
             if idx >= total:
                 break
             git_path = tokens[idx]
             idx += 1
             rel, inside = _to_repo_rel(git_path, repo_subpath)
-            if inside and rel and rel != "." and not _is_path_exempt(rel, exempt_patterns):
-                if rel not in seen:
+            if inside and _is_path_exempt(rel, exempt_patterns):
+                exempt_git_candidates.append(git_path)
+            else:
+                reviewable_git_paths.add(git_path)
+                if inside and rel and rel != "." and rel not in seen:
                     seen.add(rel)
                     out.append(rel)
-    return out
+
+    exempt_git_paths: list[str] = []
+    seen_exempt: set[str] = set()
+    for p in exempt_git_candidates:
+        if p not in reviewable_git_paths and p not in seen_exempt:
+            seen_exempt.add(p)
+            exempt_git_paths.append(p)
+    return out, exempt_git_paths
+
+
+def _parse_porcelain_non_exempt_z(
+    raw: str,
+    repo_subpath: str,
+    exempt_patterns: tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    tokens = raw.split("\0")
+    out: list[str] = []
+    seen: set[str] = set()
+    reviewable_git_paths: set[str] = set()
+    exempt_git_candidates: list[str] = []
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        entry = tokens[idx]
+        idx += 1
+        if not entry or len(entry) < 4:
+            continue
+        xy = entry[:2]
+        dest_git = entry[3:]
+        src_git: str | None = None
+        if "R" in xy or "C" in xy:
+            if idx < total:
+                src_git = tokens[idx]
+                idx += 1
+        if xy == "!!":
+            continue
+        dest_rel, dest_inside = _to_repo_rel(dest_git, repo_subpath)
+        if src_git is not None:
+            src_rel, src_inside = _to_repo_rel(src_git, repo_subpath)
+            is_exempt = (
+                src_inside
+                and dest_inside
+                and _is_path_exempt(src_rel, exempt_patterns)
+                and _is_path_exempt(dest_rel, exempt_patterns)
+            )
+            if is_exempt:
+                exempt_git_candidates.extend((src_git, dest_git))
+            else:
+                reviewable_git_paths.add(src_git)
+                reviewable_git_paths.add(dest_git)
+                if dest_inside and dest_rel and dest_rel != "." and dest_rel not in seen:
+                    seen.add(dest_rel)
+                    out.append(dest_rel)
+                if (
+                    src_inside
+                    and src_rel
+                    and src_rel != "."
+                    and not _is_path_exempt(src_rel, exempt_patterns)
+                    and src_rel not in seen
+                ):
+                    seen.add(src_rel)
+                    out.append(src_rel)
+        else:
+            if dest_inside and _is_path_exempt(dest_rel, exempt_patterns):
+                exempt_git_candidates.append(dest_git)
+            else:
+                reviewable_git_paths.add(dest_git)
+                if dest_inside and dest_rel and dest_rel != "." and dest_rel not in seen:
+                    seen.add(dest_rel)
+                    out.append(dest_rel)
+
+    exempt_git_paths: list[str] = []
+    seen_exempt: set[str] = set()
+    for p in exempt_git_candidates:
+        if p not in reviewable_git_paths and p not in seen_exempt:
+            seen_exempt.add(p)
+            exempt_git_paths.append(p)
+    return out, exempt_git_paths
 
 
 def match_skills_from_diff(
@@ -1148,12 +1246,13 @@ def match_skills_from_diff(
         raise SkillsError(f"unable to list changed files: {err_msg}")
 
     exempt_patterns = _normalize_exempt_patterns(cfg.bar.exempt_review_files)
-    changed_paths = _extract_non_exempt_diff_paths_z(
+    changed_paths, exempt_git_paths = _extract_non_exempt_diff_paths_z(
         _decode_utf8(name_status_proc.stdout),
         repo_subpath,
         exempt_patterns,
     )
 
+    wt_exempt_git_paths: list[str] = []
     if include_working_tree:
         status_proc = _run_git(
             git_toplevel,
@@ -1173,14 +1272,86 @@ def match_skills_from_diff(
                 else "git unavailable"
             )
             raise SkillsError(f"unable to inspect git working tree status: {err_msg}")
+        wt_paths, wt_exempt_git_paths = _parse_porcelain_non_exempt_z(
+            _decode_utf8(status_proc.stdout),
+            repo_subpath,
+            exempt_patterns,
+        )
         seen_paths = set(changed_paths)
-        for rel in _parse_porcelain_z(_decode_utf8(status_proc.stdout), repo_subpath):
-            if rel and rel != "." and not _is_path_exempt(rel, exempt_patterns):
-                if rel not in seen_paths:
-                    seen_paths.add(rel)
-                    changed_paths.append(rel)
+        for rel in wt_paths:
+            if rel not in seen_paths:
+                seen_paths.add(rel)
+                changed_paths.append(rel)
 
-    triggers = detect_security_surfaces(changed_paths)
+    diff_text = ""
+    if changed_paths:
+        diff_parts: list[str] = []
+        committed_pathspecs = [
+            "--",
+            scope,
+            *(f":(exclude,literal){p}" for p in exempt_git_paths),
+        ]
+        committed_diff_proc = _run_git(
+            git_toplevel,
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            f"{base_sha}..{head_sha}",
+            *committed_pathspecs,
+        )
+        if committed_diff_proc is None or committed_diff_proc.returncode != 0:
+            err_msg = (
+                _decode_utf8(committed_diff_proc.stderr).strip()
+                if committed_diff_proc is not None
+                else "git unavailable"
+            )
+            raise SkillsError(f"unable to inspect git diff: {err_msg}")
+        committed_diff = _decode_utf8(committed_diff_proc.stdout)
+        if committed_diff:
+            diff_parts.append(committed_diff)
+
+        if include_working_tree:
+            wt_pathspecs = [
+                "--",
+                scope,
+                *(f":(exclude,literal){p}" for p in wt_exempt_git_paths),
+            ]
+            wt_diff_proc = _run_git(
+                git_toplevel,
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                head_sha,
+                *wt_pathspecs,
+            )
+            if wt_diff_proc is None or wt_diff_proc.returncode != 0:
+                err_msg = (
+                    _decode_utf8(wt_diff_proc.stderr).strip()
+                    if wt_diff_proc is not None
+                    else "git unavailable"
+                )
+                raise SkillsError(f"unable to inspect working tree git diff: {err_msg}")
+            wt_diff = _decode_utf8(wt_diff_proc.stdout)
+            if wt_diff:
+                diff_parts.append(wt_diff)
+
+        diff_text = "\n".join(diff_parts)
+
+    triggers = (
+        detect_security_surfaces(changed_paths, diff_text, repo_subpath=repo_subpath)
+        if changed_paths
+        else []
+    )
     sec_files = tuple(dict.fromkeys(t.path for t in triggers))
 
     inventory = discover_skills(
@@ -1198,5 +1369,6 @@ def match_skills_from_diff(
         security_files=sec_files,
         include_code_review=True,
         limit=limit,
+        base_ref=effective_base,
     )
     return changed_paths, routing, inventory
