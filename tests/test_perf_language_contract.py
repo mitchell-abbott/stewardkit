@@ -222,28 +222,58 @@ def test_perf_specs_registry_contract_covers_all_supported_languages() -> None:
     for rel, expected_dom in extra_samples:
         assert _classify_path_domain(rel) == expected_dom
 
-    for bundler_path in (
+    bundler_paths = (
         "webpack.config.js",
         "webpack.common.js",
+        "webpack.config.cts",
         "esbuild.mjs",
+        "esbuild.config.ts",
         "rspack.config.ts",
         "vite.config.ts",
+        "vite.config.mts",
+        "next.config.mjs",
+        "tailwind.config.js",
+        "babel.config.json",
         "angular.json",
         "tsconfig.json",
-    ):
+        "tsconfig.app.json",
+    )
+    bundler_triggers = {
+        (t.category, t.path) for t in detect_performance_surfaces(bundler_paths)
+    }
+    for bundler_path in bundler_paths:
         assert _classify_path_domain(bundler_path) == "frontend"
         assert companion_format_names_for_path(bundler_path) == ("Web & App Bundlers",)
+        assert ("build_bundle_config", bundler_path) in bundler_triggers
 
     for non_bundler_path, expected_dom in (
         ("docs/webpack-guide.md", "documentation"),
         ("docs/esbuild.md", "documentation"),
+        ("docs/vite.config.md", "documentation"),
+        ("docs/webpack.config.md", "documentation"),
         ("src/webpack_loader.py", "backend"),
         ("cmd/esbuild_runner.go", "backend"),
         ("crates/rspack_core.rs", "backend"),
+        ("src/webpack.config.py", "backend"),
+        ("src/vite.config_helper.py", "backend"),
+        ("src/vite.config_helper.js", "backend"),
     ):
         assert _classify_path_domain(non_bundler_path) == expected_dom
         assert companion_format_names_for_path(non_bundler_path) == ()
-    assert _classify_path_domain("docs/vite.config.md") == "documentation"
+
+    assert (
+        detect_performance_surfaces(
+            [
+                "src/webpack_loader.py",
+                "cmd/esbuild_runner.go",
+                "crates/rspack_core.rs",
+                "src/webpack.config.py",
+                "src/vite.config_helper.py",
+                "src/vite.config_helper.js",
+            ]
+        )
+        == []
+    )
 
 
 def test_detect_performance_surfaces_covers_all_8_domains_and_isolates_languages() -> None:

@@ -53,6 +53,7 @@ class LanguagePerfSpec:
     path_category: str | None
     hunk_rules: tuple[PerfHunkRule, ...]
     prescreen_rules: tuple[PerfPrescreenRule, ...]
+    glob_extensions: tuple[str, ...] = ()
 
 
 PERFORMANCE_DOMAIN_GUIDANCE: dict[str, tuple[str, str]] = {
@@ -2091,33 +2092,36 @@ EXTRA_SURFACE_PERF_SPECS: tuple[LanguagePerfSpec, ...] = (
         extensions=(),
         path_globs=(
             "webpack.config.*",
-            "webpack.*.js",
-            "webpack.*.cjs",
-            "webpack.*.mjs",
-            "webpack.*.ts",
-            "vite.config*",
-            "next.config*",
-            "nuxt.config*",
-            "astro.config*",
-            "svelte.config*",
-            "remix.config*",
-            "rollup.config*",
+            "webpack.*",
             "esbuild.config.*",
-            "esbuild.js",
-            "esbuild.cjs",
-            "esbuild.mjs",
-            "esbuild.ts",
+            "esbuild.*",
             "rspack.config.*",
-            "rspack.*.js",
-            "rspack.*.cjs",
-            "rspack.*.mjs",
-            "rspack.*.ts",
-            "postcss.config*",
-            "tailwind.config*",
+            "rspack.*",
+            "vite.config.*",
+            "next.config.*",
+            "nuxt.config.*",
+            "astro.config.*",
+            "svelte.config.*",
+            "remix.config.*",
+            "rollup.config.*",
+            "postcss.config.*",
+            "tailwind.config.*",
             "angular.json",
-            "metro.config*",
-            "babel.config*",
+            "metro.config.*",
+            "babel.config.*",
             "tsconfig*.json",
+        ),
+        glob_extensions=(
+            ".js",
+            ".cjs",
+            ".mjs",
+            ".ts",
+            ".cts",
+            ".mts",
+            ".json",
+            ".yaml",
+            ".yml",
+            ".toml",
         ),
         skills_domain="frontend",
         perf_domains=("web_core_web_vitals",),
@@ -2243,7 +2247,10 @@ def _build_lookup_tables() -> tuple[
     dict[str, tuple[PerfHunkRule, ...]],
     dict[str, tuple[PerfPrescreenRule, ...]],
     dict[str, tuple[tuple[str, str], ...]],
-    tuple[tuple[tuple[tuple[bool, tuple[str, ...]], ...], LanguagePerfSpec], ...],
+    tuple[
+        tuple[tuple[tuple[bool, tuple[str, ...]], ...], frozenset[str], LanguagePerfSpec],
+        ...,
+    ],
 ]:
     ext_hunk: dict[str, list[PerfHunkRule]] = {}
     ext_hunk_seen: dict[str, set[tuple[str, str]]] = {}
@@ -2251,7 +2258,9 @@ def _build_lookup_tables() -> tuple[
     ext_pre_seen: dict[str, set[tuple[str, str]]] = {}
     ext_path_cat: dict[str, list[tuple[str, str]]] = {}
     ext_path_seen: dict[str, set[str]] = {}
-    glob_specs: list[tuple[tuple[tuple[bool, tuple[str, ...]], ...], LanguagePerfSpec]] = []
+    glob_specs: list[
+        tuple[tuple[tuple[bool, tuple[str, ...]], ...], frozenset[str], LanguagePerfSpec]
+    ] = []
 
     for spec in ALL_PERF_SPECS:
         for raw_ext in spec.extensions:
@@ -2281,7 +2290,8 @@ def _build_lookup_tables() -> tuple[
 
         if spec.path_globs:
             compiled = tuple(_prepare_glob_matcher(g) for g in spec.path_globs)
-            glob_specs.append((compiled, spec))
+            allowed_exts = frozenset(raw_ext.lower() for raw_ext in spec.glob_extensions)
+            glob_specs.append((compiled, allowed_exts, spec))
 
     return (
         {ext: tuple(rules) for ext, rules in ext_hunk.items() if rules},
@@ -2301,10 +2311,12 @@ def _build_lookup_tables() -> tuple[
 
 def _build_companion_lookup_tables() -> tuple[
     dict[str, tuple[str, ...]],
-    tuple[tuple[tuple[tuple[bool, tuple[str, ...]], ...], str], ...],
+    tuple[tuple[tuple[tuple[bool, tuple[str, ...]], ...], frozenset[str], str], ...],
 ]:
     ext_names: dict[str, list[str]] = {}
-    glob_entries: list[tuple[tuple[tuple[bool, tuple[str, ...]], ...], str]] = []
+    glob_entries: list[
+        tuple[tuple[tuple[bool, tuple[str, ...]], ...], frozenset[str], str]
+    ] = []
     for spec in EXTRA_SURFACE_PERF_SPECS:
         for raw_ext in spec.extensions:
             ext = raw_ext.lower()
@@ -2313,7 +2325,8 @@ def _build_companion_lookup_tables() -> tuple[
                 bucket.append(spec.name)
         if spec.path_globs:
             compiled = tuple(_prepare_glob_matcher(g) for g in spec.path_globs)
-            glob_entries.append((compiled, spec.name))
+            allowed_exts = frozenset(raw_ext.lower() for raw_ext in spec.glob_extensions)
+            glob_entries.append((compiled, allowed_exts, spec.name))
     return (
         {ext: tuple(names) for ext, names in ext_names.items()},
         tuple(glob_entries),
@@ -2336,10 +2349,12 @@ def _normalize_rel_posix(rel_path: str) -> tuple[str, tuple[str, ...], str, str]
 
 
 def _matching_glob_specs(
-    path_parts: tuple[str, ...], lower_name: str
+    path_parts: tuple[str, ...], lower_name: str, ext: str
 ) -> list[LanguagePerfSpec]:
     matched: list[LanguagePerfSpec] = []
-    for compiled_globs, spec in _GLOB_SPECS:
+    for compiled_globs, allowed_exts, spec in _GLOB_SPECS:
+        if allowed_exts and ext not in allowed_exts:
+            continue
         for basename_only, glob_parts in compiled_globs:
             if basename_only:
                 if _match_segment_wildcard(lower_name, glob_parts[0]):
@@ -2361,7 +2376,7 @@ def rules_for_path(
 
     base_hunk = EXT_TO_HUNK_RULES.get(ext, ())
     base_pre = EXT_TO_PRESCREEN_RULES.get(ext, ())
-    glob_specs = _matching_glob_specs(path_parts, lower_name)
+    glob_specs = _matching_glob_specs(path_parts, lower_name, ext)
     if not glob_specs:
         return base_hunk, base_pre
 
@@ -2403,7 +2418,9 @@ def companion_format_names_for_path(rel_path: str) -> tuple[str, ...]:
 
     ext_matches = _EXT_TO_COMPANION_FORMATS.get(ext, ())
     glob_matches: list[str] = []
-    for compiled_globs, spec_name in _COMPANION_GLOB_SPECS:
+    for compiled_globs, allowed_exts, spec_name in _COMPANION_GLOB_SPECS:
+        if allowed_exts and ext not in allowed_exts:
+            continue
         for basename_only, glob_parts in compiled_globs:
             if basename_only:
                 if _match_segment_wildcard(lower_name, glob_parts[0]):
@@ -2431,7 +2448,7 @@ def path_categories_for_path(rel_path: str) -> list[tuple[str, str]]:
 
     out: list[tuple[str, str]] = list(EXT_TO_PATH_CATEGORIES.get(ext, ()))
     seen_cats = {cat for cat, _ in out}
-    for spec in _matching_glob_specs(path_parts, lower_name):
+    for spec in _matching_glob_specs(path_parts, lower_name, ext):
         if spec.path_category is not None and spec.path_category not in seen_cats:
             seen_cats.add(spec.path_category)
             out.append((spec.path_category, f"{spec.name} file ({lower_name})"))

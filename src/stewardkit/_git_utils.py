@@ -189,13 +189,6 @@ _PERF_PARSER_PIPELINE_TOKENS: frozenset[str] = frozenset(
 _PERF_UI_SHADER_EXTS: frozenset[str] = frozenset(
     {".tsx", ".jsx", ".vue", ".svelte", ".wgsl", ".glsl", ".hlsl", ".gdshader"}
 )
-_PERF_BUILD_CONFIG_PREFIXES: tuple[str, ...] = (
-    "webpack",
-    "vite.config",
-    "next.config",
-    "rollup.config",
-    "esbuild",
-)
 
 # Strictly linear-time hunk added-line performance detectors (zero ReDoS risk).
 # Matched via `_LOOP_HEADER_RE.match(line, idx)` (anchored at `idx` without copying).
@@ -567,11 +560,6 @@ def _detect_path_performance_categories(rel_path: str) -> list[tuple[str, str]]:
 
     if suffix in _PERF_UI_SHADER_EXTS:
         hits.append(("ui_shader_render", f"UI/shader render file ({suffix})"))
-
-    if lower_name.startswith(_PERF_BUILD_CONFIG_PREFIXES) or (
-        lower_name.startswith("tsconfig") and lower_name.endswith(".json")
-    ):
-        hits.append(("build_bundle_config", f"build/bundle configuration ({name})"))
 
     seen_cats = {cat for cat, _ in hits}
     for spec_cat, spec_reason in path_categories_for_path(norm):
