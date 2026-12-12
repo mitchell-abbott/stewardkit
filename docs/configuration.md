@@ -520,7 +520,7 @@ Appends a GFM-pipe-escaped, dynamically backticked, timestamped nit row to `<nit
 | Flag | Default | Description |
 | --- | --- | --- |
 | `repo` | `.` | Exact target repository directory (no upward walk). |
-| `--category <name>` | *(required)* | Nit category filename stem (lowercase `^[a-z0-9][a-z0-9_-]{0,48}$`; rejects reserved `readme`, `archive`, `nits`). |
+| `--category <name>` | *(required)* | Nit category filename stem (lowercase `^[a-z0-9][a-z0-9_-]{0,48}$`; rejects reserved `readme`, `archive`, `nits`, and Windows reserved DOS device stems `con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`). |
 | `--location <loc>` | *(required)* | File or symbol location for the nit (wrapped in dynamic backtick inline code span). |
 | `--note <text>` | *(required)* | Concise description of the out-of-bar nit (auto-appends `(<branch>, logged <timestamp>)` or `(logged <timestamp>)` unless provenance is already present). |
 | `--status <status>` | `Open` | Valid nit status (`Open`, `Resolved`/`Done`/`Fixed`/`Completed`, or `Closed`/`Wontfix`/`Dropped`). |

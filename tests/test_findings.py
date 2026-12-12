@@ -21,6 +21,8 @@ from stewardkit.config import (
 from stewardkit.findings import (
     FindingsError,
     _H2_RE,
+    _build_archive_col_map,
+    _reconcile_archive_row,
     archive_findings,
     complete_branch,
     drop_finding,
@@ -401,6 +403,40 @@ def test_findings_complete_and_archive_single_file_with_keep_recent(
     with pytest.raises(FindingsError, match="into itself"):
         archive_findings(self_repo, keep_recent=0, home_dir=home)
     assert self_file.read_text(encoding="utf-8") == before_self
+
+    # Linear-time column reconciliation (no O(R * C_src * C_dst) blowup on wide mismatched headers)
+    wide_src_headers = [f"SrcCol{i}" for i in range(500)]
+    wide_dst_headers = [f"DstCol{i}" for i in range(500)]
+    wide_rows = [[f"v{r}_{c}" for c in range(500)] for r in range(20)]
+    t_rec_start = time.monotonic()
+    col_map_info = _build_archive_col_map(wide_src_headers, wide_dst_headers)
+    assert col_map_info[1] is False
+    for wide_row in wide_rows:
+        assert (
+            _reconcile_archive_row(
+                wide_row,
+                wide_src_headers,
+                wide_dst_headers,
+                col_map_info=col_map_info,
+            )
+            == wide_row
+        )
+    # Also verify direct _reconcile_archive_row calls without precomputed map remain linear-time
+    assert _reconcile_archive_row(wide_rows[0], wide_src_headers, wide_dst_headers) == wide_rows[0]
+    rec_elapsed = time.monotonic() - t_rec_start
+    assert rec_elapsed < 0.1
+
+    # Positional overflow fallback and semantic/exact mapping invariants preserved
+    assert _reconcile_archive_row(
+        ["a", "b", "c"],
+        ["SrcX", "SrcY", "SrcZ"],
+        ["DstP", "DstQ"],
+    ) == ["a", "b; c"]
+    assert _reconcile_archive_row(
+        ["`feat/x`", "t0", "t1", "`abc1234`", "ok"],
+        ["Branch", "Started (CT)", "Completed (CT)", "Merge Commit", "Summary"],
+        ["SHA", "Started", "Branch", "Notes"],
+    ) == ["`abc1234`", "t0", "`feat/x`", "ok"]
 
 
 def test_findings_per_branch_directory_lifecycle_archive_and_delete(

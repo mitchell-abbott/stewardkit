@@ -6,13 +6,15 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/nits-findings-and-test-stubs` | Dec 11, 2026, 11:13 PM CT | In Progress — PR 2 of v0.8.0 Deterministic Automation (Round 1 Fixes Complete) | Round 2 fresh Code Review + Security Re-Audit |
+| `feat/nits-findings-and-test-stubs` | Dec 11, 2026, 11:13 PM CT | In Progress — PR 2 of v0.8.0 Deterministic Automation (Round 2 Fix Complete) | Round 3 fresh Code Re-Review + Security Re-Audit |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — `_time_utils.py`, `stewardkit nits add`, `stewardkit findings`, & `check-tests --scaffold` (Dec 11, 2026, 11:13 PM CT):** Implemented cross-platform `src/stewardkit/_time_utils.py` (`format_configured_timestamp`), `stewardkit nits add` (`--no-new-nits`, linear-time GFM pipe escaping, dynamic backtick spans, Global `chat`/`external` support), `src/stewardkit/findings.py` (`stewardkit findings {record,drop,complete,archive}` across single-file, per-branch directory, and Global `chat`/`external` modes), and `stewardkit check-tests --scaffold` (`parse_tests_doc_entries`, `group_missing_tests_by_file`, `render_missing_test_stubs`) with 6 new unit tests across `tests/test_findings.py`, `tests/test_nits.py`, and `tests/test_test_parity.py`; updated `docs/intent.md` (`1.4`, `1.9`, `1.22`), `skills/steward-intent-bar/SKILL.md`, `skills/steward-sweep/SKILL.md`, `docs/how-it-works.md`, `docs/configuration.md`, `README.md`, `docs/tests.md`, and `docs/findings.md`.
 - **Round 1 Frozen Code Review & Security Audit at `04e316d` (Dec 11, 2026, 11:37 PM CT):** Code Review returned `2` kept Bar findings (`CR-1`, `CR-2`) and Security Audit returned `0 Critical | 1 High | 2 Medium | 2 Low` (`R1-H1`, `R1-M1`, `R1-M2`, `R1-L1`, `R1-L2`).
 - **Round 1 Class Fixes & Docs Sync (Dec 11, 2026, 11:47 PM CT):** Resolved all 7 findings (`R1-H1`, `R1-M1`, `R1-M2`, `R1-L1`, `R1-L2`, `CR-1`, `CR-2`) across `config.py`, `nits.py`, `findings.py`, `test_parity.py`, `cli.py`, unit tests, `docs/how-it-works.md`, `docs/tests.md`, and `docs/findings.md`.
+- **Round 2 Fresh Code Re-Review & Security Re-Audit at `e5d3c73` (Dec 11, 2026, 11:55 PM CT):** Fresh Code Re-Review returned `PASS — 0 Bar findings`; fresh Security Re-Audit returned `0 Critical | 0 High | 0 Medium | 1 Low` (`R2-L1`).
+- **Round 2 Fix & Docs Sync (Dec 11, 2026, 11:58 PM CT):** Resolved `R2-L1` in `src/stewardkit/findings.py` (`_index_archive_headers`, `_build_archive_col_map`, linear-time `_reconcile_archive_row`) with regression coverage in `tests/test_findings.py`; documented Windows reserved DOS device stem rejections for `stewardkit nits add --category` in `docs/configuration.md`; updated `docs/findings.md`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -23,6 +25,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `R1-L2` | Security Audit (Low) | Bug / data integrity | Resolved (Round 1 Fix) | Added case-insensitive `findings-archive.md` self-overwrite fail-closed guard and `_reconcile_archive_row` column reconciliation in single-file `archive_findings`. |
 | `CR-1` | Code Review | Bug | Resolved (Round 1 Fix) | Fixed `_update_branch_status_table` to handle `Started` timestamps branch-aware (resetting on branch switches instead of reusing a prior branch's `Started` value), emitted sanitized stderr summaries when `check-tests --scaffold` exits non-zero, and aligned `--step` CLI help wording. |
 | `CR-2` | Code Review | Wrong doc | Resolved (Round 1 Fix) | Corrected `docs/how-it-works.md` from `"All cell inputs strip NUL bytes"` to `"All cell inputs reject NUL bytes"` and documented all Round 1 hardening invariants. |
+| `R2-L1` | Security Audit (Low) | Safety / algorithmic complexity | Resolved (Round 2 Fix) | Replaced per-row `O(C_src * C_dst)` header scans in `_reconcile_archive_row` (`src/stewardkit/findings.py`) with precomputed `O(C_src + C_dst)` header indexing (`_index_archive_headers`, `_build_archive_col_map`) so wide mismatched Completed Branches tables reconcile in linear time, and added regression coverage in `tests/test_findings.py`. |
 
 ## Completed Branches
 

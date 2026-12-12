@@ -57,6 +57,9 @@ _ARCHIVE_COL_GROUPS: tuple[tuple[str, ...], ...] = (
     ("merge commit", "commit", "sha"),
     ("summary", "notes"),
 )
+_ARCHIVE_GROUP_KEYWORDS: tuple[str, ...] = tuple(
+    kw for group in _ARCHIVE_COL_GROUPS for kw in group
+)
 
 
 class FindingsError(RuntimeError):
@@ -1132,44 +1135,104 @@ def complete_branch(
     )
 
 
+def _index_archive_headers(
+    norm_headers: Sequence[str],
+) -> tuple[dict[str, int], dict[int, int]]:
+    """Index lowercased headers into `(exact_map, group_idx -> first_col_idx)` in `O(C)`."""
+    exact_map: dict[str, int] = {}
+    prefix_map: dict[str, int] = {}
+    remaining_prefixes = list(_ARCHIVE_GROUP_KEYWORDS)
+    for idx, col in enumerate(norm_headers):
+        exact_map.setdefault(col, idx)
+        if remaining_prefixes:
+            still_remaining: list[str] = []
+            for kw in remaining_prefixes:
+                if col.startswith(kw):
+                    prefix_map[kw] = idx
+                else:
+                    still_remaining.append(kw)
+            remaining_prefixes = still_remaining
+
+    group_map: dict[int, int] = {}
+    for group_idx, group in enumerate(_ARCHIVE_COL_GROUPS):
+        matched_idx: int | None = None
+        for kw in group:
+            if kw in exact_map:
+                matched_idx = exact_map[kw]
+                break
+        if matched_idx is None:
+            for kw in group:
+                if kw in prefix_map:
+                    matched_idx = prefix_map[kw]
+                    break
+        if matched_idx is not None:
+            group_map[group_idx] = matched_idx
+    return exact_map, group_map
+
+
+def _build_archive_col_map(
+    src_headers: Sequence[str],
+    dst_headers: Sequence[str],
+) -> tuple[list[int | None], bool]:
+    """Precompute `(dst_idx -> src_idx | None, matched_any)` in `O(C_src + C_dst)`."""
+    src_norm = [h.strip().lower() for h in src_headers]
+    dst_norm = [h.strip().lower() for h in dst_headers]
+    dst_width = len(dst_norm)
+    if src_norm == dst_norm:
+        return list(range(dst_width)), bool(dst_width)
+
+    src_exact, src_groups = _index_archive_headers(src_norm)
+    _dst_exact, dst_groups = _index_archive_headers(dst_norm)
+
+    col_map: list[int | None] = [None] * dst_width
+    matched_any = False
+
+    # 1. Exact lowercased header name match (first occurrence in src_headers)
+    for dst_idx, d_name in enumerate(dst_norm):
+        src_idx = src_exact.get(d_name)
+        if src_idx is not None:
+            col_map[dst_idx] = src_idx
+            matched_any = True
+
+    # 2. Semantic Completed Branches column group match (e.g., `Started (CT)` <-> `Started`)
+    for group_idx, dst_idx in dst_groups.items():
+        if col_map[dst_idx] is not None:
+            continue
+        src_idx = src_groups.get(group_idx)
+        if src_idx is not None:
+            col_map[dst_idx] = src_idx
+            matched_any = True
+
+    return col_map, matched_any
+
+
 def _reconcile_archive_row(
     row: Sequence[str],
     src_headers: Sequence[str],
     dst_headers: Sequence[str],
+    *,
+    col_map_info: tuple[list[int | None], bool] | None = None,
 ) -> list[str]:
     """Reconcile a Completed Branches row to match `dst_headers` column count and order."""
     dst_width = len(dst_headers)
-    src_norm = [h.strip().lower() for h in src_headers]
-    dst_norm = [h.strip().lower() for h in dst_headers]
-    if len(row) == dst_width and src_norm == dst_norm:
-        return list(row)
+    if dst_width == 0:
+        return []
 
-    reconciled = ["\u2014"] * dst_width
-    matched_any = False
-    dst_filled: set[int] = set()
-
-    # 1. Exact lowercased header name match
-    for dst_idx, d_name in enumerate(dst_norm):
-        for src_idx, s_name in enumerate(src_norm):
-            if src_idx < len(row) and s_name == d_name:
-                reconciled[dst_idx] = row[src_idx]
-                dst_filled.add(dst_idx)
-                matched_any = True
-                break
-
-    # 2. Semantic Completed Branches column group match (e.g., `Started (CT)` <-> `Started`)
-    for group in _ARCHIVE_COL_GROUPS:
-        dst_idx = _col_index(dst_headers, group)
-        if dst_idx is None or dst_idx in dst_filled:
-            continue
-        src_idx = _col_index(src_headers, group)
-        if src_idx is not None and src_idx < len(row):
-            reconciled[dst_idx] = row[src_idx]
-            dst_filled.add(dst_idx)
-            matched_any = True
+    if col_map_info is None or len(col_map_info[0]) != dst_width:
+        col_map, matched_any = _build_archive_col_map(src_headers, dst_headers)
+    else:
+        col_map, matched_any = col_map_info
 
     if matched_any:
-        return reconciled
+        row_len = len(row)
+        reconciled = ["\u2014"] * dst_width
+        row_matched = False
+        for dst_idx, src_idx in enumerate(col_map):
+            if src_idx is not None and src_idx < row_len:
+                reconciled[dst_idx] = row[src_idx]
+                row_matched = True
+        if row_matched:
+            return reconciled
 
     # 3. Positional fallback when headers share no recognizable column names
     if len(row) <= dst_width:
@@ -1409,11 +1472,16 @@ def archive_findings(
         existing_real = [r for r in arch_table.rows if not _is_placeholder_row(r)]
         existing_rendered = {_format_md_table_row(r) for r in existing_real}
         merged_arch_rows = list(existing_real)
+        col_map_info = _build_archive_col_map(
+            comp_table.header_cells,
+            arch_table.header_cells,
+        )
         for row in to_archive:
             reconciled = _reconcile_archive_row(
                 row,
                 comp_table.header_cells,
                 arch_table.header_cells,
+                col_map_info=col_map_info,
             )
             rendered = _format_md_table_row(reconciled)
             if rendered not in existing_rendered:
