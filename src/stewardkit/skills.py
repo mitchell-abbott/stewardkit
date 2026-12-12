@@ -18,8 +18,9 @@ from stewardkit._git_utils import (
     _run_git,
     _to_repo_rel,
     _validate_git_ref,
-    detect_security_surfaces,
+    detect_audit_surfaces,
 )
+from stewardkit._perf_specs import companion_format_names_for_path
 from stewardkit.config import (
     DEFAULT_SPECIALIST_CATALOG,
     _is_symlink_or_junction,
@@ -777,9 +778,39 @@ _DOMAIN_QUERIES: tuple[tuple[str, str], ...] = (
 )
 
 _FRONTEND_EXTS: frozenset[str] = frozenset(
-    {".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".html", ".astro"}
+    {
+        ".tsx",
+        ".jsx",
+        ".vue",
+        ".svelte",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
+        ".html",
+        ".htm",
+        ".astro",
+        ".mdx",
+        ".qml",
+        ".xaml",
+        ".ui",
+    }
 )
-_MOBILE_EXTS: frozenset[str] = frozenset({".swift", ".kt", ".kts", ".dart"})
+_BUNDLER_CONFIG_EXTS: frozenset[str] = frozenset(
+    {".js", ".cjs", ".mjs", ".ts", ".cts", ".mts", ".json", ".yaml", ".yml", ".toml"}
+)
+_MOBILE_EXTS: frozenset[str] = frozenset(
+    {
+        ".swift",
+        ".kt",
+        ".kts",
+        ".dart",
+        ".m",
+        ".mm",
+        ".storyboard",
+        ".xib",
+    }
+)
 _GAMEDEV_EXTS: frozenset[str] = frozenset(
     {
         ".gd",
@@ -787,10 +818,20 @@ _GAMEDEV_EXTS: frozenset[str] = frozenset(
         ".tres",
         ".shader",
         ".gdshader",
+        ".compute",
+        ".cginc",
         ".hlsl",
         ".glsl",
+        ".wgsl",
+        ".vert",
+        ".frag",
+        ".comp",
+        ".usf",
+        ".ush",
+        ".metal",
         ".unity",
         ".uproject",
+        ".uplugin",
         ".uasset",
     }
 )
@@ -798,31 +839,51 @@ _DOC_EXTS: frozenset[str] = frozenset({".md", ".rst", ".adoc"})
 _BACKEND_EXTS: frozenset[str] = frozenset(
     {
         ".py",
+        ".pyi",
+        ".ipynb",
         ".go",
         ".rs",
         ".java",
         ".rb",
+        ".rake",
+        ".gemspec",
         ".php",
+        ".phtml",
         ".cs",
+        ".vb",
         ".c",
+        ".cc",
         ".cpp",
+        ".cxx",
         ".h",
+        ".hh",
         ".hpp",
+        ".hxx",
         ".zig",
         ".ex",
         ".exs",
         ".gleam",
         ".scala",
+        ".sc",
         ".ts",
         ".js",
         ".mjs",
         ".cjs",
         ".sh",
         ".bash",
+        ".bats",
         ".ps1",
+        ".psm1",
+        ".psd1",
         ".pl",
+        ".pm",
+        ".t",
         ".lua",
         ".r",
+        ".rmd",
+        ".cbl",
+        ".cob",
+        ".cpy",
     }
 )
 
@@ -853,16 +914,24 @@ def _classify_path_domain(rel_path: str) -> str | None:
     ):
         return "testing"
 
-    # 2. CI/CD / DevOps / Release scripts
+    # 2. CI/CD / DevOps / IaC / Policy / Helm / Release scripts
     if (
         lower_norm.startswith(".github/workflows/")
         or lower_norm.startswith(".github/actions/")
         or lower_norm.startswith("scripts/")
         or lower_name.startswith("dockerfile")
         or lower_name.startswith("docker-compose")
-        or suffix in {".tf", ".tfvars"}
-        or lower_name in {"makefile", "justfile"}
+        or suffix in {".tf", ".tfvars", ".tofu", ".rego", ".tpl"}
+        or lower_name in {"makefile", "justfile", "chart.yaml", "wrangler.toml", "serverless.yml", "serverless.yaml"}
         or lower_name.startswith("makefile.")
+        or (
+            (
+                lower_norm.startswith(("charts/", "templates/"))
+                or "charts" in parts_lower[:-1]
+                or "templates" in parts_lower[:-1]
+            )
+            and suffix in {".yaml", ".yml"}
+        )
     ):
         return "devops"
 
@@ -884,15 +953,27 @@ def _classify_path_domain(rel_path: str) -> str | None:
         suffix in _MOBILE_EXTS
         or lower_norm.startswith("ios/")
         or lower_norm.startswith("android/")
+        or (
+            suffix == ".xml"
+            and "res" in parts_lower[:-1]
+            and any(p == "layout" or p.startswith("layout-") for p in parts_lower[:-1])
+        )
     ):
         return "mobile"
 
     # 6. Game Dev
-    if suffix in _GAMEDEV_EXTS:
+    if suffix in _GAMEDEV_EXTS or lower_name == "project.godot":
         return "game-dev"
 
-    # 7. Frontend / UI
-    if suffix in _FRONTEND_EXTS:
+    # 7. Frontend / UI / Desktop UI
+    if (
+        suffix in _FRONTEND_EXTS
+        or lower_name == "tauri.conf.json"
+        or (
+            suffix in _BUNDLER_CONFIG_EXTS
+            and "Web & App Bundlers" in companion_format_names_for_path(norm)
+        )
+    ):
         return "frontend"
 
     # 8. Documentation / Markdown
@@ -911,6 +992,8 @@ def infer_domains_from_paths(
     *,
     security_sensitive: bool = False,
     security_files: Sequence[str] = (),
+    performance_sensitive: bool = False,
+    performance_files: Sequence[str] = (),
     include_code_review: bool = True,
 ) -> list[tuple[str, str, tuple[str, ...]]]:
     """Deterministically map changed file paths to `(domain_label, query, matched_files)`."""
@@ -950,6 +1033,22 @@ def infer_domains_from_paths(
             ("security-audit", "application security audit appsec", sec_scope)
         )
 
+    if performance_sensitive:
+        perf_unique: list[str] = []
+        seen_perf: set[str] = set()
+        for raw in performance_files:
+            if raw and raw not in seen_perf:
+                seen_perf.add(raw)
+                perf_unique.append(raw)
+        perf_scope = tuple(perf_unique) if perf_unique else tuple(unique_paths)
+        inferred.append(
+            (
+                "performance-audit",
+                "performance benchmarker optimization latency complexity",
+                perf_scope,
+            )
+        )
+
     return inferred
 
 
@@ -959,9 +1058,12 @@ def match_skills_from_paths(
     *,
     security_sensitive: bool = False,
     security_files: Sequence[str] = (),
+    performance_sensitive: bool = False,
+    performance_files: Sequence[str] = (),
     include_code_review: bool = True,
     limit: int = 3,
     base_ref: str | None = None,
+    _query_cache: dict[tuple[str, int], tuple[SkillMatch, ...]] | None = None,
 ) -> DiffSkillRouting:
     """Match installed specialist skills against domains inferred from `paths`."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -971,11 +1073,20 @@ def match_skills_from_paths(
         paths,
         security_sensitive=security_sensitive,
         security_files=security_files,
+        performance_sensitive=performance_sensitive,
+        performance_files=performance_files,
         include_code_review=include_code_review,
     )
     domain_matches: list[DomainSkillMatch] = []
     for domain, query, files in inferred:
-        ranked = tuple(match_skills(query, inventory, limit=limit))
+        if _query_cache is not None:
+            cache_key = (query, limit)
+            ranked = _query_cache.get(cache_key)
+            if ranked is None:
+                ranked = tuple(match_skills(query, inventory, limit=limit))
+                _query_cache[cache_key] = ranked
+        else:
+            ranked = tuple(match_skills(query, inventory, limit=limit))
         domain_matches.append(
             DomainSkillMatch(
                 domain=domain,
@@ -1284,7 +1395,7 @@ def match_skills_from_diff(
                 changed_paths.append(rel)
 
     diff_text = ""
-    if changed_paths:
+    if changed_paths and (cfg.bar.security_audit or cfg.bar.performance_audit):
         diff_parts: list[str] = []
         committed_pathspecs = [
             "--",
@@ -1347,12 +1458,18 @@ def match_skills_from_diff(
 
         diff_text = "\n".join(diff_parts)
 
-    triggers = (
-        detect_security_surfaces(changed_paths, diff_text, repo_subpath=repo_subpath)
-        if changed_paths
-        else []
-    )
+    if changed_paths and (cfg.bar.security_audit or cfg.bar.performance_audit):
+        triggers, perf_triggers = detect_audit_surfaces(
+            changed_paths,
+            diff_text,
+            repo_subpath=repo_subpath,
+            include_security=cfg.bar.security_audit,
+            include_performance=cfg.bar.performance_audit,
+        )
+    else:
+        triggers, perf_triggers = [], []
     sec_files = tuple(dict.fromkeys(t.path for t in triggers))
+    perf_files = tuple(dict.fromkeys(t.path for t in perf_triggers))
 
     inventory = discover_skills(
         repo_root=root,
@@ -1367,6 +1484,8 @@ def match_skills_from_diff(
         inventory,
         security_sensitive=bool(triggers),
         security_files=sec_files,
+        performance_sensitive=bool(perf_triggers),
+        performance_files=perf_files,
         include_code_review=True,
         limit=limit,
         base_ref=effective_base,

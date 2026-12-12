@@ -11,6 +11,7 @@ import pytest
 from stewardkit.cli import main
 from stewardkit.config import CONFIG_FILENAME, LOCAL_CONFIG_FILENAME
 from stewardkit.detect import (
+    _MAX_DETECT_READ_BYTES,
     DetectError,
     RepoDetectionReport,
     _collapse_test_roots,
@@ -187,6 +188,7 @@ def test_init_detect_discovers_git_harnesses_languages_and_recommends_flags(
     # Universal test discovery (symlinked linked_tests/test_escape.py was NOT traversed!)
     assert report.detected_test_files == 4
     assert set(report.detected_languages) == {"Python", "JS/TS/TSX", "Go", "Rust"}
+    assert report.detected_companion_formats == []
     assert set(report.detected_test_roots) == {"crates/engine/tests", "pkg", "tests", "web"}
     assert "linked_tests" not in report.detected_test_roots
     assert report.scan_truncated is False
@@ -215,6 +217,7 @@ def test_init_detect_discovers_git_harnesses_languages_and_recommends_flags(
     assert payload["detect"] is True
     assert payload["team_detected"] is True
     assert payload["detected_test_files"] == 4
+    assert payload["detected_companion_formats"] == []
     assert payload["recommended_antigravity_file"] == "GEMINI.md"
     assert _snapshot_tree(repo) == before_snap
 
@@ -223,6 +226,7 @@ def test_init_detect_discovers_git_harnesses_languages_and_recommends_flags(
     human_out = capsys.readouterr().out
     assert "recommended" in human_out
     assert "stewardkit init" in human_out
+    assert "Companion formats:" not in human_out
     assert _snapshot_tree(repo) == before_snap
 
     # When .gitignore already includes .stewardkit.local.toml, --update-gitignore is omitted
@@ -284,10 +288,68 @@ def test_init_detect_discovers_git_harnesses_languages_and_recommends_flags(
     flood_repo.mkdir()
     for i in range(10):
         (flood_repo / f"empty_{i}").mkdir()
-    _roots, _langs, _cnt, _unsup, was_truncated = _discover_tests_universal(
+    _roots, _langs, _cnt, _unsup, was_truncated, _companions = _discover_tests_universal(
         flood_repo, max_dirs=5
     )
     assert was_truncated is True
+
+    # Companion-format discovery in the single bounded walk (Godot, Web, Desktop, Container,
+    # oversized asset without reading contents) while skipping symlinks
+    comp_repo = tmp_path / "companion_repo"
+    (comp_repo / "src").mkdir(parents=True)
+    (comp_repo / "notebooks").mkdir(parents=True)
+    (comp_repo / "project.godot").write_text("[application]\nconfig/name=\"Demo\"\n", encoding="utf-8")
+    (comp_repo / "src" / "player.gd").write_text("extends Node2D\n", encoding="utf-8")
+    (comp_repo / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+    (comp_repo / "styles.css").write_text("body { margin: 0; }\n", encoding="utf-8")
+    (comp_repo / "tauri.conf.json").write_text("{}\n", encoding="utf-8")
+    (comp_repo / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
+    big_nb = comp_repo / "notebooks" / "large.ipynb"
+    with big_nb.open("wb") as fh:
+        fh.write(b"{}\n")
+        fh.truncate(_MAX_DETECT_READ_BYTES + 4096)
+
+    outside_comp = tmp_path / "outside_companion"
+    outside_comp.mkdir()
+    outside_storyboard = outside_comp / "Main.storyboard"
+    outside_storyboard.write_text("<document/>\n", encoding="utf-8")
+    outside_mobile_dir = outside_comp / "ios_ui"
+    outside_mobile_dir.mkdir()
+    (outside_mobile_dir / "Cell.xib").write_text("<document/>\n", encoding="utf-8")
+    try:
+        (comp_repo / "Main.storyboard").symlink_to(outside_storyboard)
+        (comp_repo / "linked_ios").symlink_to(outside_mobile_dir)
+    except (OSError, NotImplementedError):
+        pass
+
+    expected_companions = [
+        "Web Markup & Components",
+        "Web Stylesheets",
+        "GDScript",
+        "Game Engine & Shaders",
+        "Desktop UI",
+        "Notebooks",
+        "Containers & Serverless",
+    ]
+    comp_rep = detect_repo_onboarding(comp_repo, home_dir=home)
+    assert comp_rep.detected_companion_formats == expected_companions
+    assert "Mobile Layout & Apple UI" not in comp_rep.detected_companion_formats
+
+    rc_comp_json = main(["init", str(comp_repo), "--detect", "--home", str(home), "--json"])
+    assert rc_comp_json == 0
+    comp_payload = json.loads(capsys.readouterr().out)
+    assert comp_payload["ok"] is True
+    assert comp_payload["detected_companion_formats"] == expected_companions
+
+    rc_comp_human = main(["init", str(comp_repo), "--detect", "--home", str(home)])
+    assert rc_comp_human == 0
+    comp_human_out = capsys.readouterr().out
+    assert "Companion formats:" in comp_human_out
+    assert "GDScript" in comp_human_out
+    assert "Game Engine & Shaders" in comp_human_out
+    assert "Desktop UI" in comp_human_out
+    assert "Containers & Serverless" in comp_human_out
+    assert "Mobile Layout & Apple UI" not in comp_human_out
 
     # Rust and Zig content-sniffers use bounded O_NOFOLLOW reads (reject symlinks & oversized files)
     parser_dir = tmp_path / "bounded_parsers"

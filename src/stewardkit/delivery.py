@@ -632,6 +632,7 @@ def _run_delivery_prescreens(
     repo_subpath: str,
     effective_base: str,
     exempt_patterns: tuple[str, ...],
+    include_perf_prescreen: bool = True,
 ) -> tuple[list[CheckResult], list[PrescreenFinding]]:
     """Run static pre-screens on the committed non-exempt `merge-base..HEAD` diff."""
     head_proc = _run_git(git_toplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
@@ -725,6 +726,7 @@ def _run_delivery_prescreens(
         changed_paths=reviewable_rel,
         repo_subpath=repo_subpath,
         exempt_patterns=exempt_patterns,
+        include_perf_prescreen=include_perf_prescreen,
     )
     return ps_report.checks, ps_report.findings
 
@@ -910,6 +912,7 @@ def check_delivery(
             repo_subpath=repo_subpath,
             effective_base=effective_base,
             exempt_patterns=exempt_patterns,
+            include_perf_prescreen=cfg.bar.performance_audit,
         )
         checks.extend(ps_checks)
 

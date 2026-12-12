@@ -1459,3 +1459,148 @@ def test_skills_match_from_diff_cli_json_and_validation_errors(
         assert rc_bad == 1
         err_text = capsys.readouterr().err
         assert expected_substr in err_text
+
+
+def test_skills_match_from_diff_performance_routing_and_audit_toggles(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    sdir = home / ".claude" / "skills"
+    _write_skill(
+        sdir,
+        "backend-architect",
+        name="agency-backend-architect",
+        description="Backend software architecture engineering",
+    )
+    _write_skill(
+        sdir,
+        "code-reviewer",
+        name="agency-code-reviewer",
+        description="Code reviewer review correctness",
+    )
+    _write_skill(
+        sdir,
+        "appsec-engineer",
+        name="agency-appsec-engineer",
+        description="Application security audit appsec specialist",
+    )
+    _write_skill(
+        sdir,
+        "performance-benchmarker",
+        name="agency-performance-benchmarker",
+        description="Expert performance testing and optimization specialist",
+    )
+    _write_skill(
+        sdir,
+        "devops-automator",
+        name="agency-devops-automator",
+        description="Devops ci cd github actions automation",
+    )
+
+    repo = tmp_path / "repo"
+    init_repo(
+        repo,
+        harnesses=["claude"],
+        require_specialist_skills=False,
+        require_tests_doc_parity=False,
+        min_free_disk_gb=0.0,
+    )
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
+
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "commit.gpgsign", "false"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "initial"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/perf-and-sec"], check=True, capture_output=True)
+
+    # Touch both a security-sensitive CI file and a performance-sensitive query engine file
+    (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (repo / "src" / "query_engine.py").write_text(
+        "import re\nPAT = re.compile(r'abc')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add ci and query engine"], check=True, capture_output=True)
+
+    # 1. Both toggles enabled by default -> routes both security-audit and performance-audit
+    rc = main(["skills", "match", "--from-diff", "--repo", str(repo), "--home", str(home), "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    by_dom = {d["domain"]: d for d in payload["domains"]}
+    assert "security-audit" in by_dom
+    assert by_dom["security-audit"]["matches"][0]["name"] == "agency-appsec-engineer"
+    assert "performance-audit" in by_dom
+    assert by_dom["performance-audit"]["matches"][0]["name"] == "agency-performance-benchmarker"
+    assert by_dom["performance-audit"]["files"] == ["src/query_engine.py"]
+
+    # 2. Disabling bar.security_audit omits security-audit while retaining performance-audit
+    init_repo(
+        repo,
+        harnesses=["claude"],
+        require_specialist_skills=False,
+        require_tests_doc_parity=False,
+        security_audit=False,
+        performance_audit=True,
+        min_free_disk_gb=0.0,
+        force=True,
+    )
+    _p1, routing_no_sec, _inv1 = match_skills_from_diff(repo, home_dir=home, include_working_tree=False)
+    doms_no_sec = {d.domain for d in routing_no_sec.domains}
+    assert "security-audit" not in doms_no_sec
+    assert "performance-audit" in doms_no_sec
+
+    # 3. Disabling bar.performance_audit omits performance-audit while retaining security-audit
+    init_repo(
+        repo,
+        harnesses=["claude"],
+        require_specialist_skills=False,
+        require_tests_doc_parity=False,
+        security_audit=True,
+        performance_audit=False,
+        min_free_disk_gb=0.0,
+        force=True,
+    )
+    _p2, routing_no_perf, _inv2 = match_skills_from_diff(repo, home_dir=home, include_working_tree=False)
+    doms_no_perf = {d.domain for d in routing_no_perf.domains}
+    assert "security-audit" in doms_no_perf
+    assert "performance-audit" not in doms_no_perf
+
+    # 4. Disabling BOTH audit toggles skips full unified `git diff` subprocesses entirely
+    init_repo(
+        repo,
+        harnesses=["claude"],
+        require_specialist_skills=False,
+        require_tests_doc_parity=False,
+        security_audit=False,
+        performance_audit=False,
+        min_free_disk_gb=0.0,
+        force=True,
+    )
+    recorded_cmds: list[list[str]] = []
+    orig_subprocess_run = subprocess.run
+
+    def _spy_subprocess_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)):
+            recorded_cmds.append([str(part) for part in cmd])
+        return orig_subprocess_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _spy_subprocess_run)
+    p3, routing_none, _inv3 = match_skills_from_diff(repo, home_dir=home, include_working_tree=True)
+    monkeypatch.setattr(subprocess, "run", orig_subprocess_run)
+
+    assert "src/query_engine.py" in p3
+    doms_none = {d.domain for d in routing_none.domains}
+    assert "security-audit" not in doms_none
+    assert "performance-audit" not in doms_none
+    assert "backend" in doms_none
+    assert "code-review" in doms_none
+    full_diff_cmds = [
+        cmd for cmd in recorded_cmds if "diff" in cmd and "--name-status" not in cmd
+    ]
+    assert full_diff_cmds == []

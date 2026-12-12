@@ -2182,3 +2182,57 @@ def test_cli_init_update_gitattributes_idempotence_crlf_custom_merge_and_fail_cl
     assert main(["init", str(bin_repo), "--update-gitattributes"]) == 1
     assert "UTF-8" in capsys.readouterr().err
     assert not (bin_repo / CONFIG_FILENAME).exists()
+
+
+def test_cli_init_audit_toggles_and_detect_conflicts(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. --no-security-audit and --no-performance-audit serialize false into .stewardkit.toml
+    opt_out_repo = tmp_path / "opt_out_repo"
+    rc = main(
+        [
+            "init",
+            str(opt_out_repo),
+            "--harnesses",
+            "claude",
+            "--no-security-audit",
+            "--no-performance-audit",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    raw_toml = (opt_out_repo / CONFIG_FILENAME).read_text(encoding="utf-8")
+    assert "security_audit = false" in raw_toml
+    assert "performance_audit = false" in raw_toml
+
+    loaded = load_config(opt_out_repo, include_user=False)
+    assert loaded.bar.security_audit is False
+    assert loaded.bar.performance_audit is False
+
+    assert main(["config", str(opt_out_repo), "--json"]) == 0
+    cfg_payload = json.loads(capsys.readouterr().out)
+    assert cfg_payload["config"]["bar"]["security_audit"] is False
+    assert cfg_payload["config"]["bar"]["performance_audit"] is False
+    assert cfg_payload["sources"]["bar.security_audit"] == "shared"
+    assert cfg_payload["sources"]["bar.performance_audit"] == "shared"
+
+    # 2. Default init omits both keys from TOML and resolves both to True
+    default_repo = tmp_path / "default_repo"
+    assert main(["init", str(default_repo), "--harnesses", "claude"]) == 0
+    capsys.readouterr()
+    default_toml = (default_repo / CONFIG_FILENAME).read_text(encoding="utf-8")
+    assert "security_audit" not in default_toml
+    assert "performance_audit" not in default_toml
+    default_cfg = load_config(default_repo, include_user=False)
+    assert default_cfg.bar.security_audit is True
+    assert default_cfg.bar.performance_audit is True
+
+    # 3. --detect rejects --no-security-audit and --no-performance-audit
+    for flag in ("--no-security-audit", "--no-performance-audit"):
+        rc_bad = main(["init", str(default_repo), "--detect", flag])
+        assert rc_bad == 1
+        err_text = capsys.readouterr().err
+        assert "cannot combine --detect" in err_text
+        assert flag in err_text

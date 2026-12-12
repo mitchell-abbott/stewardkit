@@ -7,8 +7,10 @@ Provides three fast, deterministic static pre-screens integrated into `check-bar
 2. `python_compat` (FAIL gate): parses `[project].requires-python` from `pyproject.toml`
    and checks modified `.py` files with `ast.parse(..., feature_version=...)` plus
    PEP 701 f-string compatibility checks when targeting Python <3.12.
-3. `perf_prescreen` (advisory WARN in v0.8.0): linear-time nested-quantifier regex
-   scanner, unbounded whole-file read check, and AST hot-loop expensive-call check.
+3. `perf_prescreen` (advisory WARN): linear-time nested-quantifier regex scanner,
+   unbounded whole-file read check, Python AST hot-loop expensive-call and
+   `perf_async_blocking_io` checks, plus extension/path-scoped cross-stack
+   antipattern checks from `_perf_specs`.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from stewardkit._git_utils import (
     _normalize_exempt_patterns,
     _to_repo_rel,
 )
+from stewardkit._perf_specs import prescreen_rules_for_path
 from stewardkit.config import (
     ConfigError,
     _is_symlink_or_junction,
@@ -203,6 +206,24 @@ _HOT_LOOP_CALLS: frozenset[tuple[str, str]] = frozenset(
         ("subprocess", "Popen"),
         ("subprocess", "check_output"),
         ("os", "system"),
+    }
+)
+_ASYNC_BLOCKING_CALLS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("time", "sleep"),
+        ("requests", "get"),
+        ("requests", "post"),
+        ("requests", "put"),
+        ("requests", "delete"),
+        ("requests", "patch"),
+        ("requests", "head"),
+        ("requests", "options"),
+        ("requests", "request"),
+        ("urllib", "request", "urlopen"),
+        ("subprocess", "run"),
+        ("subprocess", "Popen"),
+        ("subprocess", "check_output"),
+        ("subprocess", "call"),
     }
 )
 
@@ -1145,6 +1166,20 @@ def _extract_regex_literals_from_line(line: str) -> list[str]:
     return literals
 
 
+def _dotted_call_name(func: ast.expr) -> tuple[str, ...]:
+    """Return dotted attribute chain `(root, ..., attr)` for an AST call target."""
+    parts: list[str] = []
+    cur: ast.expr = func
+    while isinstance(cur, ast.Attribute) and len(parts) < 4:
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return tuple(parts)
+    return ()
+
+
 def _extract_py_ast_perf_findings(
     source: str,
     rel_path: str,
@@ -1152,7 +1187,7 @@ def _extract_py_ast_perf_findings(
     *,
     max_remaining: int,
 ) -> tuple[list[PrescreenFinding], set[tuple[int, str]]]:
-    """Inspect a Python AST iteratively for nested-quantifier regex calls and hot-loop calls."""
+    """Inspect a Python AST iteratively for regex ReDoS, hot-loop, and async-blocking calls."""
     if max_remaining <= 0 or not added_lines:
         return [], set()
     try:
@@ -1192,22 +1227,34 @@ def _extract_py_ast_perf_findings(
             )
         )
 
-    stack: list[tuple[ast.AST, bool]] = [(tree, False)]
+    stack: list[tuple[ast.AST, bool, bool]] = [(tree, False, False)]
     while stack and len(findings) < max_remaining:
-        node, in_loop = stack.pop()
+        node, in_loop, in_async_fn = stack.pop()
 
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, ast.AsyncFunctionDef):
+            non_body: list[ast.AST] = [*node.decorator_list, node.args]
+            if node.returns is not None:
+                non_body.append(node.returns)
+            next_async: list[tuple[ast.AST, bool, bool]] = [
+                *((child, False, False) for child in non_body),
+                *((stmt, False, True) for stmt in node.body),
+            ]
+            for item in reversed(next_async):
+                stack.append(item)
+            continue
+
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.Lambda)):
             children = list(ast.iter_child_nodes(node))
             for child in reversed(children):
-                stack.append((child, False))
+                stack.append((child, False, False))
             continue
 
         if isinstance(node, (ast.For, ast.AsyncFor)):
-            next_items: list[tuple[ast.AST, bool]] = [
-                (node.target, in_loop),
-                (node.iter, in_loop),
-                *((stmt, True) for stmt in node.body),
-                *((stmt, in_loop) for stmt in node.orelse),
+            next_items: list[tuple[ast.AST, bool, bool]] = [
+                (node.target, in_loop, in_async_fn),
+                (node.iter, in_loop, in_async_fn),
+                *((stmt, True, in_async_fn) for stmt in node.body),
+                *((stmt, in_loop, in_async_fn) for stmt in node.orelse),
             ]
             for item in reversed(next_items):
                 stack.append(item)
@@ -1215,9 +1262,9 @@ def _extract_py_ast_perf_findings(
 
         if isinstance(node, ast.While):
             next_items = [
-                (node.test, True),
-                *((stmt, True) for stmt in node.body),
-                *((stmt, in_loop) for stmt in node.orelse),
+                (node.test, True, in_async_fn),
+                *((stmt, True, in_async_fn) for stmt in node.body),
+                *((stmt, in_loop, in_async_fn) for stmt in node.orelse),
             ]
             for item in reversed(next_items):
                 stack.append(item)
@@ -1232,6 +1279,7 @@ def _extract_py_ast_perf_findings(
                 and _overlaps_added(lineno, end_lineno)
             )
             if call_overlaps_added and isinstance(node.func, ast.Attribute):
+                dotted = _dotted_call_name(node.func)
                 attr = node.func.attr
                 mod_name = (
                     node.func.value.id
@@ -1265,9 +1313,19 @@ def _extract_py_ast_perf_findings(
                         _line_text(lineno) or f"{mod_name}.{attr}(...)",
                     )
 
+                # Check 3.4: synchronous blocking calls inside `async def` event-loop functions
+                if in_async_fn and dotted in _ASYNC_BLOCKING_CALLS:
+                    dotted_str = ".".join(dotted)
+                    _add(
+                        lineno,
+                        "perf_async_blocking_io",
+                        f"Synchronous blocking `{dotted_str}()` call inside `async def` stalls the event loop",
+                        _line_text(lineno) or f"{dotted_str}(...)",
+                    )
+
         children = list(ast.iter_child_nodes(node))
         for child in reversed(children):
-            stack.append((child, in_loop))
+            stack.append((child, in_loop, in_async_fn))
 
     return findings, ast_regex_lines
 
@@ -1364,10 +1422,11 @@ def scan_diff_performance(
             for ln, text in entries
             if any(marker in text for marker in _BOUNDED_READ_GUARD_MARKERS)
         )
+        lang_prescreen_rules = prescreen_rules_for_path(rel_path)
 
         for line_no, added in entries:
             stripped = added.strip()
-            if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+            if not stripped or stripped.startswith(("#", "//", "/*", "*", "-- ", "<!--")):
                 continue
 
             # 2a. Regex literal scan for non-Python files (or Python files absent on disk).
@@ -1408,6 +1467,27 @@ def scan_diff_performance(
                     ):
                         return findings
 
+            # 2c. Extension/path-scoped advisory performance rules (27 languages + UI/Game/IaC).
+            for rule in lang_prescreen_rules:
+                if rule.needle not in added:
+                    continue
+                if rule.pattern.search(added) is None:
+                    continue
+                if rule.exclude_pattern is not None and rule.exclude_pattern.search(added) is not None:
+                    continue
+                if not _append(
+                    PrescreenFinding(
+                        category="performance",
+                        rule_id=rule.rule_id,
+                        severity="WARN",
+                        path=rel_path,
+                        line=line_no,
+                        summary=rule.summary,
+                        snippet=_compact_snippet(stripped),
+                    )
+                ):
+                    return findings
+
     return findings
 
 
@@ -1418,6 +1498,7 @@ def run_static_prescreens(
     changed_paths: Sequence[str] = (),
     repo_subpath: str = "",
     exempt_patterns: Sequence[str] = (),
+    include_perf_prescreen: bool = True,
 ) -> PrescreenReport:
     """Run all three deterministic static pre-screens and build `CheckResult` summaries."""
     norm_exempt = _normalize_exempt_patterns(exempt_patterns)
@@ -1513,33 +1594,41 @@ def run_static_prescreens(
             f"Python >={min_ver[0]}.{min_ver[1]} compatible ({len(changed_py_paths)} file(s) checked)",
         )
 
-    # 3. Advisory static performance pre-screen (WARN-only in v0.8.0 — NEVER FAIL).
-    perf_findings = scan_diff_performance(
-        repo_root,
-        diff_text,
-        repo_subpath=repo_subpath,
-        changed_files=non_exempt_paths,
-        exempt_patterns=norm_exempt,
-    )
-    if perf_findings:
-        first_perf = perf_findings[0]
-        perf_loc = (
-            f"{first_perf.path}:{first_perf.line}"
-            if first_perf.line is not None
-            else first_perf.path
-        )
-        perf_check = CheckResult(
-            "perf_prescreen",
-            "WARN",
-            f"{len(perf_findings)} advisory static performance warning(s) "
-            f"(non-blocking in v0.8.0; e.g., {perf_loc} [{first_perf.rule_id}])",
-        )
-    else:
+    # 3. Advisory static performance pre-screen (WARN-only — NEVER FAIL).
+    if not include_perf_prescreen:
+        perf_findings: list[PrescreenFinding] = []
         perf_check = CheckResult(
             "perf_prescreen",
             "PASS",
-            "0 advisory static performance warnings",
+            "skipped (bar.performance_audit = false)",
         )
+    else:
+        perf_findings = scan_diff_performance(
+            repo_root,
+            diff_text,
+            repo_subpath=repo_subpath,
+            changed_files=non_exempt_paths,
+            exempt_patterns=norm_exempt,
+        )
+        if perf_findings:
+            first_perf = perf_findings[0]
+            perf_loc = (
+                f"{first_perf.path}:{first_perf.line}"
+                if first_perf.line is not None
+                else first_perf.path
+            )
+            perf_check = CheckResult(
+                "perf_prescreen",
+                "WARN",
+                f"{len(perf_findings)} advisory static performance warning(s) "
+                f"(non-blocking; e.g., {perf_loc} [{first_perf.rule_id}])",
+            )
+        else:
+            perf_check = CheckResult(
+                "perf_prescreen",
+                "PASS",
+                "0 advisory static performance warnings",
+            )
 
     all_findings = [*secret_findings, *compat_findings, *perf_findings]
     checks = [secret_check, compat_check, perf_check]
