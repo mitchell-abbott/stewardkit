@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import time
 from typing import NamedTuple
 
 import pytest
@@ -174,22 +175,46 @@ def test_perf_specs_registry_contract_covers_all_supported_languages() -> None:
         assert actual == expected_dom, f"{lang} ({rel}): expected {expected_dom!r}, got {actual!r}"
         assert LANGUAGE_PERF_SPECS[lang].skills_domain == expected_dom
 
+    extra_surface_samples: dict[str, tuple[str, str]] = {
+        "Web Markup & Components": ("web/index.htm", "frontend"),
+        "Web Stylesheets": ("styles/theme.less", "frontend"),
+        "GDScript": ("scenes/player.gd", "game-dev"),
+        "Game Engine & Shaders": ("game/project.godot", "game-dev"),
+        "Mobile Layout & Apple UI": ("android/app/src/main/res/layout/activity_main.xml", "mobile"),
+        "Desktop UI": ("src-tauri/tauri.conf.json", "frontend"),
+        "Notebooks": ("notebooks/train.ipynb", "backend"),
+        "Web & App Bundlers": ("vite.config.ts", "frontend"),
+        "Containers & Serverless": ("Dockerfile", "devops"),
+    }
+    assert set(extra_surface_samples.keys()) == {spec.name for spec in EXTRA_SURFACE_PERF_SPECS}
+    extra_specs_by_name = {spec.name: spec for spec in EXTRA_SURFACE_PERF_SPECS}
+    for spec_name, (rel, expected_dom) in extra_surface_samples.items():
+        actual = _classify_path_domain(rel)
+        assert actual == expected_dom, (
+            f"{spec_name} ({rel}): expected {expected_dom!r}, got {actual!r}"
+        )
+        assert extra_specs_by_name[spec_name].skills_domain == expected_dom
+        assert spec_name in companion_format_names_for_path(rel)
+
     extra_samples = (
-        ("web/index.htm", "frontend"),
-        ("styles/theme.less", "frontend"),
         ("styles/base.sass", "frontend"),
         ("pages/landing.mdx", "frontend"),
         ("ios/Main.storyboard", "mobile"),
         ("ios/Cell.xib", "mobile"),
         ("ios/AppDelegate.m", "mobile"),
-        ("android/app/src/main/res/layout/activity_main.xml", "mobile"),
         ("shaders/lit.metal", "game-dev"),
         ("shaders/compute.wgsl", "game-dev"),
         ("project.godot", "game-dev"),
         ("ui/MainWindow.qml", "frontend"),
         ("ui/MainWindow.xaml", "frontend"),
-        ("src-tauri/tauri.conf.json", "frontend"),
-        ("notebooks/train.ipynb", "backend"),
+        ("webpack.config.js", "frontend"),
+        ("next.config.mjs", "frontend"),
+        ("tailwind.config.js", "frontend"),
+        ("angular.json", "frontend"),
+        ("tsconfig.json", "frontend"),
+        ("deploy/charts/app/Chart.yaml", "devops"),
+        ("src/components/charts/BarChart.tsx", "frontend"),
+        ("src/charts/plot.py", "backend"),
     )
     for rel, expected_dom in extra_samples:
         assert _classify_path_domain(rel) == expected_dom
@@ -273,6 +298,30 @@ def test_detect_performance_surfaces_covers_all_8_domains_and_isolates_languages
     iso_diff = _make_added_diff(isolated_entries)
     assert detect_performance_surfaces(iso_paths, iso_diff) == []
 
+    # Helm lookup hunk rule requires Go-template first-arg syntax (no plain YAML prose FPs).
+    helm_entries = [
+        ("Chart.yaml", "description: Fast DNS lookup service\n"),
+        ("deploy/charts/app/Chart.yaml", "description: Fast DNS lookup service\n"),
+        ("charts/app/values.yaml", "note: enable cache lookup for keys\n"),
+        ("charts/app/templates/secret.yaml", 'val: {{ lookup "v1" "Secret" "default" "cfg" }}\n'),
+    ]
+    helm_triggers = detect_performance_surfaces(
+        [p for p, _ in helm_entries],
+        _make_added_diff(helm_entries),
+    )
+    helm_reasons = {t.path: " | ".join(t.reasons) for t in helm_triggers}
+    assert "lookup" not in helm_reasons.get("Chart.yaml", "")
+    assert "lookup" not in helm_reasons.get("deploy/charts/app/Chart.yaml", "")
+    assert "lookup" not in helm_reasons.get("charts/app/values.yaml", "")
+    assert "lookup" in helm_reasons.get("charts/app/templates/secret.yaml", "")
+
+    # Swift multi-space `some  View` matches the View needle soundly.
+    swift_triggers = detect_performance_surfaces(
+        ["ios/Card.swift"],
+        _make_added_diff([("ios/Card.swift", "var body: some  View { Text(\"hi\") }\n")]),
+    )
+    assert any(t.category == "mobile_ui_render" for t in swift_triggers)
+
 
 def test_perf_prescreen_covers_web_mobile_game_async_and_registry_languages(
     tmp_path: Path,
@@ -312,7 +361,9 @@ def test_perf_prescreen_covers_web_mobile_game_async_and_registry_languages(
             '<script src="/deferred.js" defer></script>\n'
             '<script type="module" src="/esm.js"></script>\n'
             '<img src="/hero.png" alt="Hero">\n'
-            '<img src="/ok.png" width="640" height="360" alt="OK">\n',
+            '<img src="/ok.png" width="640" height="360" alt="OK">\n'
+            '<script src="/js/async-utils.js"></script>\n'
+            '<img src="/unsized.png"><svg width="10" height="10"></svg>\n',
         ),
         (
             "styles/main.css",
@@ -343,11 +394,13 @@ def test_perf_prescreen_covers_web_mobile_game_async_and_registry_languages(
         ),
         ("src/SparkJob.scala", "val rows = df.collect()\nval v = Await.result(f, d)\n"),
         ("src/Worker.vb", "Dim x = t.Wait()\n"),
-        ("ops/run.ps1", "$arr += $item\n"),
+        ("ops/run.ps1", "$arr += $item\n$count += 1\n$total += 0.5 # comment\n"),
         ("analysis/fit.R", "mat <- rbind(mat, row)\n"),
         ("src/list_ops.gleam", "list.append(xs, ys)\n"),
         ("lib/store.ex", ":ets.match(:tbl, :_)\n"),
         ("policy/check.rego", "r := http.send({\"url\": \"https://x\"})\n"),
+        ("Chart.yaml", "description: Fast DNS lookup service\n"),
+        ("charts/app/values.yaml", "note: enable cache lookup for keys\n"),
         ("charts/api/templates/cm.yaml", "x: {{ lookup \"v1\" \"ConfigMap\" \"ns\" \"n\" }}\n"),
         ("Dockerfile", "COPY . .\n"),
         (
@@ -385,13 +438,41 @@ def test_perf_prescreen_covers_web_mobile_game_async_and_registry_languages(
     assert ("web/page.html", "perf_web_render_blocking", 3) not in by_path_rule
     assert ("web/page.html", "perf_web_img_dimensions", 4) in by_path_rule
     assert ("web/page.html", "perf_web_img_dimensions", 5) not in by_path_rule
+    assert ("web/page.html", "perf_web_render_blocking", 6) in by_path_rule
+    assert ("web/page.html", "perf_web_img_dimensions", 7) in by_path_rule
     assert ("styles/main.css", "perf_web_render_blocking", 1) in by_path_rule
     assert ("styles/main.css", "perf_web_layout_thrash", 2) in by_path_rule
     assert ("styles/main.css", "perf_web_layout_thrash", 3) not in by_path_rule
 
+    # PowerShell += flags non-numeric array/string appends, skips numeric increments
+    assert ("ops/run.ps1", "perf_lang_antipattern", 1) in by_path_rule
+    assert ("ops/run.ps1", "perf_lang_antipattern", 2) not in by_path_rule
+    assert ("ops/run.ps1", "perf_lang_antipattern", 3) not in by_path_rule
+
+    # Helm lookup prescreen flags Go-template lookup, skips plain YAML prose
+    assert ("Chart.yaml", "perf_lang_antipattern", 1) not in by_path_rule
+    assert ("charts/app/values.yaml", "perf_lang_antipattern", 1) not in by_path_rule
+    assert ("charts/api/templates/cm.yaml", "perf_lang_antipattern", 1) in by_path_rule
+
     # COBOL binary SEARCH ALL is NOT flagged; linear SEARCH IS flagged
     assert ("mainframe/PAYROLL.cbl", "perf_lang_antipattern", 1) in by_path_rule
     assert ("mainframe/PAYROLL.cbl", "perf_lang_antipattern", 2) not in by_path_rule
+
+    # Linear-time ReDoS regression guards for web <script> and <img> rules
+    for dos_path, dos_body, expected_count in (
+        ("web/dos_script.html", "<script " * 20_000 + "\n", 0),
+        ("web/dos_img_w.html", '<img src="a.png">' + " width=1" * 20_000 + "\n", 1),
+        ("web/dos_img_h.html", '<img src="a.png">' + " height=1" * 20_000 + "\n", 1),
+    ):
+        t0 = time.monotonic()
+        dos_findings = scan_diff_performance(
+            repo,
+            _make_added_diff([(dos_path, dos_body)]),
+            changed_files=[dos_path],
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"{dos_path} took {elapsed:.3f}s (expected strictly linear <1.0s)"
+        assert len(dos_findings) == expected_count
 
     # All required rule families fired
     expected_rules = {

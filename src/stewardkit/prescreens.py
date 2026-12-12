@@ -7,8 +7,10 @@ Provides three fast, deterministic static pre-screens integrated into `check-bar
 2. `python_compat` (FAIL gate): parses `[project].requires-python` from `pyproject.toml`
    and checks modified `.py` files with `ast.parse(..., feature_version=...)` plus
    PEP 701 f-string compatibility checks when targeting Python <3.12.
-3. `perf_prescreen` (advisory WARN in v0.8.0): linear-time nested-quantifier regex
-   scanner, unbounded whole-file read check, and AST hot-loop expensive-call check.
+3. `perf_prescreen` (advisory WARN): linear-time nested-quantifier regex scanner,
+   unbounded whole-file read check, Python AST hot-loop expensive-call and
+   `perf_async_blocking_io` checks, plus extension/path-scoped cross-stack
+   antipattern checks from `_perf_specs`.
 """
 
 from __future__ import annotations

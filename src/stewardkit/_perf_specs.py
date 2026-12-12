@@ -867,7 +867,7 @@ LANGUAGE_PERF_SPECS: dict[str, LanguagePerfSpec] = {
             _hr(
                 "mobile_ui_render",
                 "added line matches SwiftUI body View hierarchy",
-                "some View",
+                "View",
                 r"\bvar\s++body\s*+:\s*+some\s++View\b",
             ),
             _hr(
@@ -1469,6 +1469,7 @@ LANGUAGE_PERF_SPECS: dict[str, LanguagePerfSpec] = {
                 "PowerShell += on arrays copies the full array each iteration (O(N^2)); prefer List[T] or pipeline output",
                 "+=",
                 r"\$[A-Za-z_][A-Za-z0-9_]*+\s*+\+=",
+                exclude=r"\+=\s*+-?\d++(?:\.\d++)?+\s*+(?:$|#)",
             ),
         ),
     ),
@@ -1760,7 +1761,6 @@ LANGUAGE_PERF_SPECS: dict[str, LanguagePerfSpec] = {
             "**/templates/**/*.yaml",
             "**/templates/**/*.yml",
             "Chart.yaml",
-            "**/Chart.yaml",
         ),
         skills_domain="devops",
         perf_domains=("systems_memory_build",),
@@ -1770,7 +1770,7 @@ LANGUAGE_PERF_SPECS: dict[str, LanguagePerfSpec] = {
                 "iac_policy_cloud",
                 "added line matches Helm lookup() cluster API query",
                 "lookup",
-                r"\blookup\s++",
+                r"\blookup\s++[\"'\$\.\(]",
             ),
             _hr(
                 "iac_policy_cloud",
@@ -1790,7 +1790,7 @@ LANGUAGE_PERF_SPECS: dict[str, LanguagePerfSpec] = {
                 "perf_lang_antipattern",
                 "Helm lookup() queries the Kubernetes API server during template rendering; avoid inside range loops",
                 "lookup",
-                r"\blookup\s++",
+                r"\blookup\s++[\"'\$\.\(]",
             ),
         ),
     ),
@@ -1843,19 +1843,15 @@ EXTRA_SURFACE_PERF_SPECS: tuple[LanguagePerfSpec, ...] = (
                 "perf_web_render_blocking",
                 "Render-blocking <script src=...> without defer, async, or type='module' delays LCP",
                 "<script",
-                r"<script\b\s++(?:(?!src\s*+=)[^>\s]++\s++)*+src\s*+=\s*+[\"']",
-                exclude=r"\b(?:defer|async)\b|type\s*+=\s*+[\"']module[\"']",
+                r"<script\b\s++(?:(?!src\s*+=)[^<>\s]++\s++){0,32}+src\s*+=\s*+[\"']",
+                exclude=r"(?:^|(?<=\s))(?:defer|async)(?:\s*+=|\s|>|$)|\btype\s*+=\s*+[\"']module[\"']",
             ),
             _pr(
                 "perf_web_img_dimensions",
                 "<img> tag missing explicit width and height attributes risks Cumulative Layout Shift (CLS)",
                 "<img",
                 r"<img\b[^>]{0,256}+>",
-                exclude=(
-                    r"\bwidth\s*+=\s*+(?:(?!height\s*+=)[^>\s]++\s++)*+height\s*+="
-                    r"|\bheight\s*+=\s*+(?:(?!width\s*+=)[^>\s]++\s++)*+width\s*+="
-                    r"|\baspect-"
-                ),
+                exclude=r"<img\b(?=[^<>]{0,256}\bwidth\s*+=)(?=[^<>]{0,256}\bheight\s*+=)[^<>]{0,256}+>|\baspect-",
             ),
         ),
     ),
@@ -1964,7 +1960,7 @@ EXTRA_SURFACE_PERF_SPECS: tuple[LanguagePerfSpec, ...] = (
             ".uproject",
             ".uplugin",
         ),
-        path_globs=("project.godot", "**/project.godot"),
+        path_globs=("project.godot",),
         skills_domain="game-dev",
         perf_domains=("game_engine_realtime",),
         path_category="game_engine_render",
@@ -2034,7 +2030,7 @@ EXTRA_SURFACE_PERF_SPECS: tuple[LanguagePerfSpec, ...] = (
     LanguagePerfSpec(
         name="Desktop UI",
         extensions=(".qml", ".xaml", ".ui"),
-        path_globs=("tauri.conf.json", "**/tauri.conf.json"),
+        path_globs=("tauri.conf.json",),
         skills_domain="frontend",
         perf_domains=("desktop_ipc_runtime",),
         path_category="desktop_ipc_runtime",
@@ -2146,7 +2142,7 @@ EXTRA_SURFACE_PERF_SPECS: tuple[LanguagePerfSpec, ...] = (
         prescreen_rules=(
             _pr(
                 "perf_lang_antipattern",
-                "Dockerfile 'COPY . .' before dependency installation busts build layer caching",
+                "Dockerfile 'COPY . .' busts build layer caching if placed before dependency installation; verify dependency manifests and install layers precede it",
                 "COPY",
                 r"^\s*+COPY\s++\.\s++\.",
             ),

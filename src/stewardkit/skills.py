@@ -20,6 +20,7 @@ from stewardkit._git_utils import (
     _validate_git_ref,
     detect_audit_surfaces,
 )
+from stewardkit._perf_specs import companion_format_names_for_path
 from stewardkit.config import (
     DEFAULT_SPECIALIST_CATALOG,
     _is_symlink_or_junction,
@@ -920,10 +921,12 @@ def _classify_path_domain(rel_path: str) -> str | None:
         or suffix in {".tf", ".tfvars", ".tofu", ".rego", ".tpl"}
         or lower_name in {"makefile", "justfile", "chart.yaml", "wrangler.toml", "serverless.yml", "serverless.yaml"}
         or lower_name.startswith("makefile.")
-        or lower_norm.startswith("charts/")
-        or "charts" in parts_lower[:-1]
         or (
-            (lower_norm.startswith("templates/") or "templates" in parts_lower[:-1])
+            (
+                lower_norm.startswith(("charts/", "templates/"))
+                or "charts" in parts_lower[:-1]
+                or "templates" in parts_lower[:-1]
+            )
             and suffix in {".yaml", ".yml"}
         )
     ):
@@ -960,7 +963,11 @@ def _classify_path_domain(rel_path: str) -> str | None:
         return "game-dev"
 
     # 7. Frontend / UI / Desktop UI
-    if suffix in _FRONTEND_EXTS or lower_name == "tauri.conf.json":
+    if (
+        suffix in _FRONTEND_EXTS
+        or lower_name == "tauri.conf.json"
+        or "Web & App Bundlers" in companion_format_names_for_path(norm)
+    ):
         return "frontend"
 
     # 8. Documentation / Markdown
