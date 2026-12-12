@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-12
+
 ### Added
 
 - Added the **Code-First Deterministic Skill Rule (`1.21`)** across `AGENTS.md`, `docs/intent.md`, `docs/how-it-works.md`, and `README.md`, requiring deterministic workflow steps to live in pure-stdlib `stewardkit` CLI code while reserving skill prose for judgment, reasoning, and orchestration (and removed the arbitrary `<= 32 KB` combined `skills/*/SKILL.md` prose note while keeping `CLAUDE.md < 3,500 B`).
