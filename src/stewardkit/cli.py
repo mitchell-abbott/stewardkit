@@ -390,7 +390,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
                     )
                 )
             if det.scan_truncated:
-                rows.append(("WARN", "scan", "test discovery scan reached file cap (5000 files)"))
+                rows.append(
+                    (
+                        "WARN",
+                        "scan",
+                        "test discovery scan reached walk cap (5000 files / 2000 dirs / 10000 entries)",
+                    )
+                )
             _print_table(rows)
             return 0
 

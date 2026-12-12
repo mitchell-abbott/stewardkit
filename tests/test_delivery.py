@@ -347,28 +347,112 @@ def test_check_delivery_gates_and_gh_ci_status_rollup(
         assert rep_eb.ok is False
         assert {c.name: c for c in rep_eb.checks}["ci_checks"].status == "FAIL"
 
-    # 3c. _resolve_gh_executable rejects repo-local gh binaries and filters Windows CWD PATH entries
+    # 3c. _resolve_gh_executable rejects repo-local gh binaries, never lets them shadow safe PATH
+    # entries, and filters empty/CWD PATH entries across POSIX and Windows modes.
     fake_cwd_bin = tmp_path / "fake_repo_cwd"
     fake_cwd_bin.mkdir()
     local_gh = fake_cwd_bin / "gh"
     local_gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    local_gh.chmod(local_gh.stat().st_mode | stat.S_IXUSR)
+    local_gh_cmd = fake_cwd_bin / "gh.cmd"
+    local_gh_cmd.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
     safe_bin = tmp_path / "safe_bin"
     safe_bin.mkdir()
     safe_gh = safe_bin / "gh"
     safe_gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    safe_gh.chmod(safe_gh.stat().st_mode | stat.S_IXUSR)
+    safe_gh_cmd = safe_bin / "gh.cmd"
+    safe_gh_cmd.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+    if os.name != "nt":
+        local_gh.chmod(local_gh.stat().st_mode | stat.S_IXUSR)
+        local_gh_cmd.chmod(local_gh_cmd.stat().st_mode | stat.S_IXUSR)
+        safe_gh.chmod(safe_gh.stat().st_mode | stat.S_IXUSR)
+        safe_gh_cmd.chmod(safe_gh_cmd.stat().st_mode | stat.S_IXUSR)
 
+    # 1. PATH containing ONLY fake_cwd_bin -> returns None (blocks repo-local gh / gh.cmd)
     assert _resolve_gh_executable(fake_cwd_bin, env={"PATH": str(fake_cwd_bin)}) is None
     assert (
         _resolve_gh_executable(
             fake_cwd_bin,
+            platform_name="posix",
+            env={"PATH": str(fake_cwd_bin)},
+        )
+        is None
+    )
+    assert (
+        _resolve_gh_executable(
+            fake_cwd_bin,
             platform_name="nt",
-            env={"PATH": os.pathsep.join(["", ".", str(safe_bin)])},
+            env={"PATH": str(fake_cwd_bin)},
+        )
+        is None
+    )
+
+    # 2. Shadowing test (POSIX): fake_cwd_bin before safe_bin -> skips repo-local gh, finds safe_gh
+    assert (
+        _resolve_gh_executable(
+            fake_cwd_bin,
+            platform_name="posix",
+            env={"PATH": os.pathsep.join([str(fake_cwd_bin), str(safe_bin)])},
         )
         == str(safe_gh.resolve())
     )
-    assert _resolve_gh_executable(fake_cwd_bin, platform_name="nt", env={"PATH": f".{os.pathsep}"}) is None
+
+    # 3. Shadowing test (platform_name="nt"): skips "", ".", '"."', and fake_cwd_bin -> finds safe_gh_cmd
+    assert (
+        _resolve_gh_executable(
+            fake_cwd_bin,
+            platform_name="nt",
+            env={
+                "PATH": os.pathsep.join(
+                    ["", ".", '"."', str(fake_cwd_bin), str(safe_bin)]
+                )
+            },
+        )
+        == str(safe_gh_cmd.resolve())
+    )
+    assert (
+        _resolve_gh_executable(
+            fake_cwd_bin,
+            platform_name="nt",
+            env={"PATH": os.pathsep.join([".", '"."', ""])},
+        )
+        is None
+    )
+
+    # 4. Symlink inside safe_bin-like dir pointing into fake_cwd_bin -> skipped (falls through / None)
+    link_bin = tmp_path / "link_bin"
+    link_bin.mkdir()
+    try:
+        (link_bin / "gh").symlink_to(local_gh)
+        (link_bin / "gh.cmd").symlink_to(local_gh_cmd)
+        gh_symlinks_ok = True
+    except (OSError, NotImplementedError):
+        gh_symlinks_ok = False
+    if gh_symlinks_ok:
+        expected_safe = safe_gh_cmd if os.name == "nt" else safe_gh
+        assert _resolve_gh_executable(fake_cwd_bin, env={"PATH": str(link_bin)}) is None
+        assert (
+            _resolve_gh_executable(
+                fake_cwd_bin,
+                env={"PATH": os.pathsep.join([str(link_bin), str(safe_bin)])},
+            )
+            == str(expected_safe.resolve())
+        )
+        assert (
+            _resolve_gh_executable(
+                fake_cwd_bin,
+                platform_name="nt",
+                env={"PATH": str(link_bin)},
+            )
+            is None
+        )
+        assert (
+            _resolve_gh_executable(
+                fake_cwd_bin,
+                platform_name="nt",
+                env={"PATH": os.pathsep.join([str(link_bin), str(safe_bin)])},
+            )
+            == str(safe_gh_cmd.resolve())
+        )
 
     # 4. Base-branch mismatch on green PR -> WARN (ok remains True)
     mismatch_payload = json.dumps(

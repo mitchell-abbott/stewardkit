@@ -8,7 +8,6 @@ import fnmatch
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -161,7 +160,7 @@ def _resolve_gh_executable(
     platform_name: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Resolve `gh` from PATH safely, filtering Windows CWD entries and rejecting repo-local binaries."""
+    """Resolve `gh` from PATH safely, skipping CWD/empty entries and repo-local binaries."""
     effective_platform = os.name if platform_name is None else platform_name
     effective_env: Mapping[str, str] = os.environ if env is None else env
 
@@ -172,30 +171,7 @@ def _resolve_gh_executable(
                 raw_path = v
                 break
 
-    if env is not None and raw_path is None:
-        return None
-
-    filtered_path: str | None = raw_path
-    if raw_path is not None and effective_platform == "nt":
-        sep = os.pathsep
-        parts = [
-            entry
-            for entry in raw_path.split(sep)
-            if entry.strip() not in {"", ".", "./", ".\\"}
-        ]
-        if not parts:
-            return None
-        filtered_path = sep.join(parts)
-
-    found = shutil.which("gh", path=filtered_path)
-    if found is None:
-        return None
-
-    found_path = Path(found)
-    try:
-        resolved_exe = resolve_path_strict_cycles(found_path)
-        resolved_parent = resolve_path_strict_cycles(found_path.parent)
-    except (OSError, RuntimeError):
+    if not raw_path:
         return None
 
     blocked_dirs: list[Path] = []
@@ -205,11 +181,84 @@ def _resolve_gh_executable(
         except (OSError, RuntimeError):
             blocked_dirs.append(candidate_dir.absolute())
 
-    for blocked in blocked_dirs:
-        if resolved_exe.is_relative_to(blocked) or resolved_parent.is_relative_to(blocked):
-            return None
+    if os.name == "nt":
+        sep = ";"
+    elif effective_platform == "nt" and ";" in raw_path and os.pathsep not in raw_path:
+        sep = ";"
+    else:
+        sep = os.pathsep
 
-    return str(resolved_exe)
+    candidate_names: list[str]
+    if effective_platform == "nt":
+        raw_pathext: str | None = effective_env.get("PATHEXT")
+        if raw_pathext is None:
+            for k, v in effective_env.items():
+                if k.upper() == "PATHEXT":
+                    raw_pathext = v
+                    break
+        pathext_str = raw_pathext if raw_pathext is not None else ".COM;.EXE;.BAT;.CMD"
+        exts: list[str] = []
+        for raw_ext in pathext_str.split(";"):
+            ext = raw_ext.strip()
+            if not ext:
+                continue
+            if not ext.startswith("."):
+                ext = f".{ext}"
+            exts.append(ext)
+        if not exts:
+            exts = [".COM", ".EXE", ".BAT", ".CMD"]
+        seen_names: set[str] = set()
+        candidate_names = []
+        for ext in exts:
+            for variant in (f"gh{ext.lower()}", f"gh{ext}"):
+                if variant not in seen_names:
+                    seen_names.add(variant)
+                    candidate_names.append(variant)
+    else:
+        candidate_names = ["gh"]
+
+    for raw_entry in raw_path.split(sep):
+        cleaned = raw_entry.strip().strip('"').strip()
+        if cleaned in {"", ".", "./", ".\\"}:
+            continue
+
+        dir_path = Path(cleaned)
+        try:
+            resolved_dir = resolve_path_strict_cycles(dir_path)
+            resolved_dir_parent = resolve_path_strict_cycles(dir_path.parent)
+        except (OSError, RuntimeError):
+            continue
+        if any(
+            resolved_dir.is_relative_to(b) or resolved_dir_parent.is_relative_to(b)
+            for b in blocked_dirs
+        ):
+            continue
+        if not resolved_dir.is_dir():
+            continue
+
+        for name in candidate_names:
+            cand = dir_path / name
+            try:
+                st = cand.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if effective_platform != "nt" and not os.access(cand, os.F_OK | os.X_OK):
+                continue
+            try:
+                resolved_cand = resolve_path_strict_cycles(cand)
+                resolved_parent = resolve_path_strict_cycles(cand.parent)
+            except (OSError, RuntimeError):
+                continue
+            if any(
+                resolved_cand.is_relative_to(b) or resolved_parent.is_relative_to(b)
+                for b in blocked_dirs
+            ):
+                continue
+            return str(resolved_cand)
+
+    return None
 
 
 def _default_gh_runner(cmd: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str] | None:

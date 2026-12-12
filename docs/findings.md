@@ -6,12 +6,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/baseline-delivery-and-init-detect` | Dec 12, 2026, 12:11 AM CT | In Progress — PR 3 Round 1 Fixes Complete (8/8 Resolved) | Checkpoint & Round 2 Fresh Re-Review + Security Re-Audit |
+| `feat/baseline-delivery-and-init-detect` | Dec 12, 2026, 12:11 AM CT | In Progress — PR 3 Round 2 Fixes Complete (10/10 Resolved) | Checkpoint & Round 3 Fresh Re-Review + Security Re-Audit |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — `sweep-prep --baseline`, `check-delivery`, `cleanup`, & `init --detect` (Dec 12, 2026, 12:11 AM CT):** Implemented deterministic whole-repo baseline sweep chunking (`prepare_baseline_sweep`, `render_baseline_bundle`, `--baseline`, `--max-bytes`) in `src/stewardkit/sweep_prep.py`, Step 6 delivery preflight and allowlist-only symlink-safe cleanup (`src/stewardkit/delivery.py`: `check_delivery`, `cleanup_artifacts`, `_safe_rmtree_no_symlinks`), and read-only Mode B onboarding discovery (`src/stewardkit/detect.py`: `detect_repo_onboarding`, `stewardkit init --detect [--home] [--json]`) with 4 new unit tests across `tests/test_sweep_prep.py`, `tests/test_delivery.py`, and `tests/test_detect.py`; updated `docs/intent.md` (`1.4`, `1.8`, `1.15`, `1.23`), `skills/steward-sweep/SKILL.md`, `skills/steward-init/SKILL.md`, `docs/how-it-works.md`, `docs/configuration.md`, `README.md`, `docs/tests.md`, and `docs/findings.md`.
 - **Round 1 Frozen Code Review & Security Audit at `e1d4ba3` (Dec 12, 2026, 12:36 AM CT):** Independent Round 1 Frozen Code Review returned `3` kept Bar findings and Round 1 Security Audit returned `0 Critical | 2 High | 3 Medium | 2 Low` — `8` unique kept findings (`R1-1`–`R1-8`) after deduplicating `2` overlaps; resolved all 8 classes in Round 1 fixes with regression test coverage across `tests/test_sweep_prep.py`, `tests/test_delivery.py`, and `tests/test_detect.py` and updated `docs/configuration.md`, `docs/how-it-works.md`, `docs/tests.md`, and `docs/findings.md`.
+- **Round 2 Fresh Code Re-Review & Security Re-Audit at `f5f04eb` (Dec 12, 2026, 12:54 AM CT):** Independent Round 2 Fresh Code Re-Review returned `1` kept Bar finding (`R2-1`: Windows `PATHEXT` test bug in `tests/test_delivery.py`) and Round 2 Fresh Security Re-Audit returned `0 Critical | 0 High | 0 Medium | 1 Low` (`R2-L1`: repo-local `gh` shadowing via `shutil.which` `os.curdir` prepend); resolved both classes in Round 2 fixes (plus updated the `init --detect` walk-cap warning in `src/stewardkit/cli.py`), expanded regression coverage in `tests/test_delivery.py`, and updated `docs/how-it-works.md` and `docs/findings.md`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -23,6 +24,8 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `R1-6` | Keep (Security Audit) | Safety bypass | Resolved (Round 1 Fix) | Added bounded walk caps (`_MAX_WALK_DIRS`, `_MAX_WALK_ENTRIES`, `_MAX_DETECT_READ_BYTES`) in `src/stewardkit/detect.py` and switched `is_rust_test_file` (`src/stewardkit/test_parsers/rust.py`) and `is_zig_test_file` (`src/stewardkit/test_parsers/zig.py`) to `read_regular_utf8_bounded(..., nofollow=True)`. |
 | `R1-7` | Keep (Code Review) | Bug | Resolved (Round 1 Fix) | Forwarded `--baseline --base <ref>` to `prepare_baseline_sweep` and folded `protected_files` validation, rejected combining `--baseline` with `--no-auto-refs`, and wrapped `home_dir` resolution failures in `SweepPrepError` across `src/stewardkit/cli.py` and `src/stewardkit/sweep_prep.py`. |
 | `R1-8` | Keep (Security Audit) | Safety bypass | Resolved (Round 1 Fix) | Extended `_sanitize_inline_control_chars` in `src/stewardkit/sweep_prep.py` to escape C1 controls (`0x80`–`0x9F`) and Unicode BiDi / line-separator controls (`U+061C`, `U+200E`–`U+200F`, `U+2028`–`U+202E`, `U+2066`–`U+2069`). |
+| `R2-1` | Keep (Code Re-Review) | Bug | Resolved (Round 2 Fix) | Fixed Windows `PATHEXT` test bug in `tests/test_delivery.py` by creating `gh.cmd` fixtures alongside `gh` (guarding POSIX `chmod` under `os.name != "nt"`) and verifying POSIX, `platform_name="nt"`, decoy shadowing, and symlinked `gh` resolution. |
+| `R2-L1` | Keep (Security Re-Audit) | Safety bypass | Resolved (Round 2 Fix) | Replaced `shutil.which` (whose unconditional `os.curdir` prepend enabled repo-local `gh` decoy shadowing) in `_resolve_gh_executable` (`src/stewardkit/delivery.py`) with direct `PATH` iteration that strips whitespace/quotes, skips empty/`.`/`./`/`.\\` entries, probes `gh` on POSIX and `PATHEXT` variants on Windows, and continues past blocked `cwd`/repo-local entries or symlinks. |
 
 ## Completed Branches
 
