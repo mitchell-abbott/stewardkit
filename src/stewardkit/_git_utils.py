@@ -193,12 +193,19 @@ def _normalize_exempt_patterns(patterns: Sequence[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
+_NON_EXEMPT_POLICY_FILENAMES: frozenset[str] = frozenset(
+    {".stewardkit.toml", ".stewardkit.local.toml"}
+)
+
+
 def _is_path_exempt(rel_path: str, exempt_patterns: tuple[str, ...]) -> bool:
     norm = rel_path
     while norm.startswith("./"):
         norm = norm[2:]
     norm = norm.strip("/")
     if not norm:
+        return False
+    if PurePosixPath(norm).name.lower() in _NON_EXEMPT_POLICY_FILENAMES:
         return False
     for ex in exempt_patterns:
         if norm == ex or norm.startswith(ex + "/"):
@@ -294,6 +301,32 @@ def _detect_path_security_categories(rel_path: str) -> list[tuple[str, str]]:
     return hits
 
 
+def _extract_diff_header_dst_path(raw_line: str, repo_subpath: str) -> str:
+    """Extract the destination repo-relative path from a `diff --git ...` header."""
+    rest = raw_line[len("diff --git ") :]
+    if not rest:
+        return ""
+    git_path = ""
+    if len(rest) >= 5 and len(rest) % 2 == 1 and rest.startswith("a/"):
+        mid = len(rest) // 2
+        if rest[mid] == " " and rest[mid + 1 : mid + 3] == "b/" and rest[2:mid] == rest[mid + 3 :]:
+            git_path = rest[mid + 3 :]
+    if not git_path:
+        if rest.endswith('"') and ' "b/' in rest:
+            git_path = rest.rsplit(' "b/', 1)[1][:-1]
+        elif " b/" in rest:
+            git_path = rest.rsplit(" b/", 1)[1]
+        elif " " in rest:
+            candidate = rest.rsplit(" ", 1)[1]
+            if candidate.startswith('"') and candidate.endswith('"') and len(candidate) >= 2:
+                candidate = candidate[1:-1]
+            git_path = candidate[2:] if candidate.startswith("b/") else candidate
+    if not git_path:
+        return ""
+    rel, inside = _to_repo_rel(git_path, repo_subpath)
+    return rel if inside else git_path
+
+
 def detect_security_surfaces(
     paths: Sequence[str],
     diff_text: str = "",
@@ -302,8 +335,8 @@ def detect_security_surfaces(
 ) -> list[SecurityTrigger]:
     """Deterministically detect security-sensitive surfaces from paths and added diff lines.
 
-    Uses strictly linear-time pattern checks across both file paths and added (`+`)
-    hunk lines (ignoring `+++` diff headers).
+    Uses strictly linear-time pattern checks across file paths, git symlink mode
+    headers (`120000`), and added (`+`) hunk lines (ignoring `+++` diff headers).
     """
     grouped: dict[tuple[str, str], list[str]] = {}
 
@@ -321,13 +354,42 @@ def detect_security_surfaces(
 
     if diff_text:
         current_path = ""
+        header_fallback_path = ""
         in_hunk = False
+        pending_symlink_mode = False
+
+        def _flush_pending_symlink() -> None:
+            nonlocal pending_symlink_mode
+            if not pending_symlink_mode:
+                return
+            target_path = current_path or header_fallback_path
+            if target_path:
+                _add(
+                    "filesystem_symlink",
+                    target_path,
+                    "git diff introduces symlink mode 120000",
+                )
+            pending_symlink_mode = False
+
         for raw_line in diff_text.split("\n"):
             if raw_line.endswith("\r"):
                 raw_line = raw_line[:-1]
             if raw_line.startswith("diff --git "):
+                _flush_pending_symlink()
                 in_hunk = False
                 current_path = ""
+                pending_symlink_mode = False
+                header_fallback_path = _extract_diff_header_dst_path(raw_line, repo_subpath)
+                continue
+            if not in_hunk and raw_line in {"new file mode 120000", "new mode 120000"}:
+                pending_symlink_mode = True
+                continue
+            if not in_hunk and raw_line.startswith(("rename to ", "copy to ")):
+                dest = raw_line.split(" ", 2)[2]
+                if dest.startswith('"') and dest.endswith('"') and len(dest) >= 2:
+                    dest = dest[1:-1]
+                rel, inside = _to_repo_rel(dest, repo_subpath)
+                header_fallback_path = rel if inside else dest
                 continue
             if not in_hunk and raw_line.startswith("+++ "):
                 target = raw_line[4:]
@@ -339,6 +401,13 @@ def detect_security_surfaces(
                     git_path = target[2:] if target.startswith("b/") else target
                     rel, inside = _to_repo_rel(git_path, repo_subpath)
                     current_path = rel if inside else git_path
+                if pending_symlink_mode and current_path:
+                    _add(
+                        "filesystem_symlink",
+                        current_path,
+                        "git diff introduces symlink mode 120000",
+                    )
+                    pending_symlink_mode = False
                 continue
             if raw_line.startswith("@@ "):
                 in_hunk = True
@@ -350,6 +419,8 @@ def detect_security_surfaces(
                 for label, pattern in rules:
                     if pattern.search(added) is not None:
                         _add(category, current_path, f"added line matches {label}")
+
+        _flush_pending_symlink()
 
     triggers = [
         SecurityTrigger(category=cat, path=path, reasons=tuple(reasons))

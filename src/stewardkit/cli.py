@@ -1222,6 +1222,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                         "source": r.source,
                         "matches": list(r.matches),
                         "truncated": r.truncated,
+                        "timed_out": r.timed_out,
                     }
                     for r in report.interaction_refs
                 ],

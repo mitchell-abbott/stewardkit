@@ -167,6 +167,7 @@ class InteractionRef:
     source: str
     matches: tuple[str, ...]
     truncated: bool = False
+    timed_out: bool = False
 
 
 @dataclass(frozen=True)
@@ -587,15 +588,19 @@ def _collect_interaction_refs(
         matched_lines: list[str] = []
         truncated = False
         stopped_early = False
-        timed_out = False
+        timed_out_event = threading.Event()
+        proc_lock = threading.Lock()
+        reaped = False
 
         def _kill_grep(p: subprocess.Popen[bytes] = proc) -> None:
-            nonlocal timed_out
-            timed_out = True
-            try:
-                p.kill()
-            except OSError:
-                pass
+            with proc_lock:
+                if reaped:
+                    return
+                timed_out_event.set()
+                try:
+                    p.kill()
+                except OSError:
+                    pass
 
         timer = threading.Timer(_GREP_QUERY_TIMEOUT_SEC, _kill_grep)
         timer.daemon = True
@@ -646,6 +651,9 @@ def _collect_interaction_refs(
                     remaining_bytes -= line_bytes
         finally:
             timer.cancel()
+            with proc_lock:
+                reaped = True
+            timer.join(timeout=1.0)
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
@@ -673,20 +681,30 @@ def _collect_interaction_refs(
                 except subprocess.TimeoutExpired:
                     pass
 
+        timed_out = timed_out_event.is_set()
         if timed_out:
             truncated = True
         elif not stopped_early and proc.returncode not in {0, 1}:
             if source == "grep":
-                refs.append(InteractionRef(query=pattern, source=source, matches=(), truncated=False))
+                refs.append(
+                    InteractionRef(
+                        query=pattern,
+                        source=source,
+                        matches=(),
+                        truncated=False,
+                        timed_out=False,
+                    )
+                )
             continue
 
-        if source == "grep" or matched_lines:
+        if source == "grep" or matched_lines or timed_out:
             refs.append(
                 InteractionRef(
                     query=pattern,
                     source=source,
                     matches=tuple(matched_lines),
                     truncated=truncated,
+                    timed_out=timed_out,
                 )
             )
 
@@ -1148,13 +1166,20 @@ def render_handoff_bundle(
     if interaction_refs:
         lines.extend(["", "## Interaction Surface & Repo-Wide References", ""])
         for ref in interaction_refs:
-            trunc_note = " _(truncated)_" if ref.truncated else ""
+            if ref.timed_out:
+                trunc_note = " _(timed out)_"
+            elif ref.truncated:
+                trunc_note = " _(truncated)_"
+            else:
+                trunc_note = ""
             lines.append(
                 f"### {_render_inline_code(ref.query)} ({_sanitize_inline_control_chars(ref.source)}){trunc_note}"
             )
             lines.append("")
             if ref.matches:
                 lines.append(_render_fenced_block("\n".join(ref.matches), "text"))
+            elif ref.timed_out:
+                lines.append("_Matches omitted due to grep query timeout._")
             elif ref.truncated:
                 lines.append("_Matches omitted due to 32 KiB reference cap._")
             else:
@@ -1713,6 +1738,7 @@ def prepare_sweep(
             security_files=sec_files,
             include_code_review=True,
             limit=3,
+            base_ref=effective_base,
         )
 
     bundle_markdown = render_handoff_bundle(

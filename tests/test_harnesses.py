@@ -605,6 +605,34 @@ def test_nits_dir_config_validation_exempt_default_and_rules_block_budget(tmp_pa
             DocsConfig(intent=bad_dot)
         with pytest.raises(ConfigError):
             BarConfig(exempt_review_files=[bad_dot])
+    for forbidden_exempt in (
+        ".stewardkit.toml",
+        "./.stewardkit.toml",
+        ".stewardkit.toml/",
+        ".STEWARDKIT.TOML",
+        ".stewardkit.local.toml",
+        "packages/sub/.stewardkit.toml",
+        "packages/sub/.STEWARDKIT.LOCAL.TOML",
+        r"packages\sub\.stewardkit.toml",
+    ):
+        with pytest.raises(ConfigError, match="bar.exempt_review_files cannot exempt"):
+            BarConfig(exempt_review_files=[forbidden_exempt])
+    bad_exempt_dir = tmp_path / "self_exempt_cfg"
+    bad_exempt_dir.mkdir()
+    (bad_exempt_dir / CONFIG_FILENAME).write_text(
+        '[stewardkit]\n[stewardkit.bar]\nexempt_review_files = [".stewardkit.toml"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="bar.exempt_review_files cannot exempt"):
+        load_config(bad_exempt_dir, include_user=False)
+    bad_derived_dir = tmp_path / "self_exempt_derived_cfg"
+    bad_derived_dir.mkdir()
+    (bad_derived_dir / CONFIG_FILENAME).write_text(
+        '[stewardkit]\n[stewardkit.docs]\nfindings = ".stewardkit.toml"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="bar.exempt_review_files cannot exempt"):
+        load_config(bad_derived_dir, include_user=False)
     with pytest.raises(ConfigError):
         DocsConfig(nits_dir="../outside")
     with pytest.raises(ConfigError):

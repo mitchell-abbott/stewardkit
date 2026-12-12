@@ -181,7 +181,7 @@ ignore_globs = []                      # Globs excluded from discovery & doc-rea
 | `no_test_figures_in_docs` | `bool` | `false` / `true` / `true` | Boolean. Keeps concrete test inputs, expected figures, and assertion outputs exclusively in unit tests. | Locked to shared | `no_test_figures_in_docs = true` |
 | `require_tests_doc_parity` | `bool` | `false` / `false` / `true` | Boolean. Enables 1:1 `docs.tests` parity enforcement in rules, `--scaffold-docs`, and `doctor` (direct `stewardkit check-tests` always runs regardless). | Locked to shared | `require_tests_doc_parity = true` |
 | `protected_files` | `list[str]` | Dynamically defaults to `[docs.intent]` (`["docs/intent.md"]`) | List of contained repo-relative paths (may be empty `[]`; rejects `..`, absolute/anchored/UNC paths, and dot-only `.` / `./`). | Locked to shared | `protected_files = ["docs/intent.md", "AGENTS.md"]` |
-| `exempt_review_files` | `list[str]` | Dynamically defaults to non-empty `[docs.findings, docs.nits_dir]` (`["docs/findings.md", "docs/nits"]`) | List of contained repo-relative paths (same path rules as `protected_files`). Auto-aligns via `init` or when omitted; update manually if already listed when editing `docs.findings` or `docs.nits_dir`. | Locked to shared | `exempt_review_files = ["docs/findings.md", "docs/nits"]` |
+| `exempt_review_files` | `list[str]` | Dynamically defaults to non-empty `[docs.findings, docs.nits_dir]` (`["docs/findings.md", "docs/nits"]`) | List of contained repo-relative paths (same path rules as `protected_files`); rejects `.stewardkit.toml` and `.stewardkit.local.toml` (case-insensitively at any depth) so policy configs cannot self-exempt. Auto-aligns via `init` or when omitted; update manually if already listed when editing `docs.findings` or `docs.nits_dir`. | Locked to shared | `exempt_review_files = ["docs/findings.md", "docs/nits"]` |
 
 #### `[stewardkit.docs]` (7 keys)
 
@@ -615,7 +615,7 @@ Run pre-sweep verification gates (including folded `check-bar` `protected_files`
 | `--base <ref>` | configured `git.default_branch` | Base git ref to diff against (inferred in Global Mode; rejects empty, leading-`-`, whitespace, or control-char refs). |
 | `--prev-sha <sha>` | none | Prior review checkpoint commit/ref; embeds an exempt-filtered `## Incremental Fix Diff` (`<prev-sha>..HEAD`) alongside the full branch diff for Round 2+ re-reviews. |
 | `--allow-protected` | `false` | Downgrade folded `protected_files` violations from `FAIL` to advisory `WARN` after explicit owner approval. |
-| `--grep <pattern>` | none | Bundle fixed-string (`git grep -F -e`) repo-wide reference hits for `<pattern>` inside `## Interaction Surface & Repo-Wide References` (repeatable; rejects empty/whitespace/NUL patterns). |
+| `--grep <pattern>` | none | Bundle fixed-string (`git grep -F -e`) repo-wide reference hits for `<pattern>` inside `## Interaction Surface & Repo-Wide References` (repeatable; rejects empty, whitespace, NUL, and newline `\n`/`\r` patterns). |
 | `--no-auto-refs` | `false` | Disable automatic changed-symbol reference lookups (still honors explicit `--grep` patterns). |
 | `--no-skills` | `false` | Skip embedded diff-scoped specialist skill routing (`## Recommended Specialist Bindings`) in the handoff bundle and JSON output. |
 | `--run-tests` | `false` | Strictly opt-in execution of `[stewardkit.tests].command` (or `--test-cmd`) with `shell=False`, capturing up to the last `16 KiB` of output into `## Verification & Test Run` and appending a `test_suite` check. Never auto-runs without this flag. |
@@ -647,7 +647,7 @@ Run pre-sweep verification gates (including folded `check-bar` `protected_files`
 
 #### JSON Output Fields (`--json`)
 
-`ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `prev_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `incremental_diff_stat`, `incremental_diff_bytes`, `security_audit_required`, `security_triggers` (`[{category, path, reasons}]`), `interaction_refs` (`[{query, source, matches, truncated}]`), `specialist_routing` (`{domains, unmatched_domains, require_specialist_skills, recommended_specialist_catalog, pause_required}` or `null`), `test_result` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `zero_change_exit`, `bundle_path`.
+`ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `prev_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `incremental_diff_stat`, `incremental_diff_bytes`, `security_audit_required`, `security_triggers` (`[{category, path, reasons}]`), `interaction_refs` (`[{query, source, matches, truncated, timed_out}]`), `specialist_routing` (`{domains, unmatched_domains, require_specialist_skills, recommended_specialist_catalog, pause_required}` or `null`), `test_result` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `zero_change_exit`, `bundle_path`.
 
 ### 11. `stewardkit skills {list, match}`
 

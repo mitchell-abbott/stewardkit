@@ -18,8 +18,10 @@ import stewardkit.cli as cli_mod
 from stewardkit.cli import main
 import stewardkit.config as config_mod
 import stewardkit.sweep_prep as sweep_prep_mod
+from stewardkit._git_utils import _is_path_exempt
 from stewardkit.config import (
     CONFIG_FILENAME,
+    BarConfig,
     TestsConfig,
     load_config,
     user_config_path,
@@ -1422,6 +1424,112 @@ def test_sweep_prep_detect_security_surfaces_paths_hunks_and_clean(
         for t in cfg_rep.security_triggers
     )
 
+    # Defense-in-depth: _is_path_exempt NEVER exempts .stewardkit.toml or .stewardkit.local.toml,
+    # even when a parent directory (e.g. monorepo `packages`) is listed in bar.exempt_review_files.
+    assert _is_path_exempt(".stewardkit.toml", (".stewardkit.toml",)) is False
+    assert _is_path_exempt(".STEWARDKIT.TOML", (".STEWARDKIT.TOML",)) is False
+    assert _is_path_exempt(".stewardkit.local.toml", (".stewardkit.local.toml",)) is False
+    assert _is_path_exempt("packages/sub/.stewardkit.toml", ("packages",)) is False
+    assert _is_path_exempt("packages/sub/.stewardkit.local.toml", ("packages",)) is False
+    assert _is_path_exempt("packages/sub/notes.md", ("packages",)) is True
+
+    home_nested, repo_nested = _setup_project_repo(tmp_path / "nested_cfg_exempt")
+    _git(repo_nested, "checkout", "main")
+    nested_cfg = load_config(repo_nested, include_local=False, include_user=False)
+    nested_cfg.bar = BarConfig(
+        real_cases_only=nested_cfg.bar.real_cases_only,
+        no_test_figures_in_docs=nested_cfg.bar.no_test_figures_in_docs,
+        require_tests_doc_parity=nested_cfg.bar.require_tests_doc_parity,
+        protected_files=nested_cfg.bar.protected_files,
+        exempt_review_files=["docs/findings.md", "docs/nits", "packages"],
+    )
+    write_config(repo_nested, nested_cfg)
+    _commit_all(repo_nested, "exempt packages directory on main")
+    _git(repo_nested, "branch", "-f", "feat/demo", "main")
+    _git(repo_nested, "checkout", "feat/demo")
+    sub_pkg = repo_nested / "packages" / "sub"
+    sub_pkg.mkdir(parents=True)
+    (sub_pkg / "notes.md").write_text("# Exempt note\n", encoding="utf-8")
+    (sub_pkg / CONFIG_FILENAME).write_text("[stewardkit]\nprofile = 'light'\n", encoding="utf-8")
+    _commit_all(repo_nested, "add nested policy config under exempt parent dir")
+    nested_rep = prepare_sweep(repo_nested, home_dir=home_nested, disk_usage_fn=_AMPLE_DISK)
+    assert [cf.path for cf in nested_rep.exempt_files] == ["packages/sub/notes.md"]
+    assert [cf.path for cf in nested_rep.reviewable_files] == ["packages/sub/.stewardkit.toml"]
+    assert nested_rep.security_audit_required is True
+    assert any(
+        t.category == "workflow_policy_config" and t.path == "packages/sub/.stewardkit.toml"
+        for t in nested_rep.security_triggers
+    )
+
+    # Committed git symlink mode (120000): new symlink with +++ header, mode-only 100644 -> 120000
+    # without +++ header (both mid-diff and at EOF, including spaces), and repo_subpath normalization.
+    symlink_diff = (
+        "diff --git a/docs/link b/docs/link\n"
+        "new file mode 120000\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        "+++ b/docs/link\n"
+        "@@ -0,0 +1 @@\n"
+        "+../secret.txt\n"
+        "diff --git a/docs/mode_link b/docs/mode_link\n"
+        "old mode 100644\n"
+        "new mode 120000\n"
+        "diff --git a/docs/deleted_link b/docs/deleted_link\n"
+        "deleted file mode 120000\n"
+        "index 1111111..0000000\n"
+        "--- a/docs/deleted_link\n"
+        "+++ /dev/null\n"
+        "@@ -1 +0,0 @@\n"
+        "-../old.txt\n"
+        "diff --git a/docs/tail link b/docs/tail link\n"
+        "old mode 100644\n"
+        "new mode 120000\n"
+    )
+    sym_triggers = detect_security_surfaces(
+        ["docs/link", "docs/mode_link", "docs/deleted_link", "docs/tail link"],
+        symlink_diff,
+    )
+    sym_map = {(t.category, t.path): t.reasons for t in sym_triggers}
+    assert ("filesystem_symlink", "docs/link") in sym_map
+    assert ("filesystem_symlink", "docs/mode_link") in sym_map
+    assert ("filesystem_symlink", "docs/tail link") in sym_map
+    assert ("filesystem_symlink", "docs/deleted_link") not in sym_map
+    assert "120000" in " ".join(sym_map[("filesystem_symlink", "docs/mode_link")])
+
+    sub_sym_diff = (
+        "diff --git a/packages/a/docs/sub_link b/packages/a/docs/sub_link\n"
+        "old mode 100644\n"
+        "new mode 120000\n"
+    )
+    sub_sym_triggers = detect_security_surfaces(
+        ["docs/sub_link"], sub_sym_diff, repo_subpath="packages/a"
+    )
+    assert {(t.category, t.path) for t in sub_sym_triggers} == {
+        ("filesystem_symlink", "docs/sub_link")
+    }
+
+    if os.name != "nt":
+        # End-to-end git repo: new symlink (new file mode 120000) and content-identical
+        # 100644 -> 120000 mode-only transition (no +++ header).
+        home_sym, repo_sym = _setup_project_repo(tmp_path / "git_symlink_sec")
+        _git(repo_sym, "checkout", "main")
+        (repo_sym / "docs" / "sym_mode").write_bytes(b"../target.txt")
+        _commit_all(repo_sym, "seed regular file matching symlink target bytes")
+        _git(repo_sym, "branch", "-f", "feat/demo", "main")
+        _git(repo_sym, "checkout", "feat/demo")
+
+        (repo_sym / "docs" / "sym_new").symlink_to("../target.txt")
+        (repo_sym / "docs" / "sym_mode").unlink()
+        (repo_sym / "docs" / "sym_mode").symlink_to("../target.txt")
+        _commit_all(repo_sym, "add new symlink and convert regular file to symlink")
+
+        sym_rep = prepare_sweep(repo_sym, home_dir=home_sym, disk_usage_fn=_AMPLE_DISK)
+        assert sym_rep.security_audit_required is True
+        assert "new file mode 120000" in sym_rep.diff_text
+        sym_pairs = {(t.category, t.path) for t in sym_rep.security_triggers}
+        assert ("filesystem_symlink", "docs/sym_new") in sym_pairs
+        assert ("filesystem_symlink", "docs/sym_mode") in sym_pairs
+
     # 2. End-to-end prepare_sweep + CLI with security-sensitive commit
     (repo / "src" / "auth_helper.py").write_text(
         "import subprocess\n\ndef verify_token() -> None:\n    subprocess.run(['true'])\n",
@@ -1523,6 +1631,7 @@ def test_sweep_prep_interaction_refs_auto_symbols_grep_and_caps(
     assert rc_no_auto == 0
     payload = json.loads(capsys.readouterr().out)
     assert [r["query"] for r in payload["interaction_refs"]] == ["-e"]
+    assert payload["interaction_refs"][0]["timed_out"] is False
 
     # 3. Empty, NUL, and newline (\n, \r) --grep patterns rejected
     for bad_pat in ("", "   ", "bad\x00pat", "bad\npat", "bad\rpat"):
@@ -1578,6 +1687,41 @@ def test_sweep_prep_interaction_refs_auto_symbols_grep_and_caps(
     assert "_Matches omitted due to 32 KiB reference cap._" in rep_capped.bundle_markdown
     assert "_No matches._" not in rep_capped.bundle_markdown
 
+    # 5b. Grep query timeout sets timed_out=True cleanly (lock + Event + timer.join) and renders
+    #     timeout notice instead of the 32 KiB reference cap message.
+    def _sleeping_grep_popen(
+        cmd: object, *args: object, **kwargs: object
+    ) -> subprocess.Popen[bytes]:
+        if isinstance(cmd, list) and "grep" in cmd:
+            return real_popen(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        return real_popen(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sweep_prep_mod, "_GREP_QUERY_TIMEOUT_SEC", 0.15)
+        mp.setattr(sweep_prep_mod.subprocess, "Popen", _sleeping_grep_popen)
+        rep_timed = prepare_sweep(
+            repo,
+            grep_patterns=["SLOW_GREP_NEEDLE"],
+            auto_refs=False,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+
+    assert len(rep_timed.interaction_refs) == 1
+    timed_ref = rep_timed.interaction_refs[0]
+    assert timed_ref.query == "SLOW_GREP_NEEDLE"
+    assert timed_ref.matches == ()
+    assert timed_ref.timed_out is True
+    assert timed_ref.truncated is True
+    assert "### `SLOW_GREP_NEEDLE` (grep) _(timed out)_" in rep_timed.bundle_markdown
+    assert "_Matches omitted due to grep query timeout._" in rep_timed.bundle_markdown
+    assert "_Matches omitted due to 32 KiB reference cap._" not in rep_timed.bundle_markdown
+
     # 6. _extract_changed_symbols uses strict \n split + in_hunk tracking
     tricky_diff = (
         "diff --git a/src/a.py b/src/a.py\n"
@@ -1615,6 +1759,7 @@ def test_sweep_prep_embedded_specialist_routing_and_no_skills(
     rep = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
     assert rep.ok is True
     assert rep.specialist_routing is not None
+    assert rep.specialist_routing.base_ref == "main"
     doms = {d.domain: d for d in rep.specialist_routing.domains}
     assert {"backend", "code-review", "security-audit"}.issubset(doms.keys())
     assert doms["backend"].matched is True

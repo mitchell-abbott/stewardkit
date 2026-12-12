@@ -944,6 +944,11 @@ class HygieneConfig:
             raise ConfigError("hygiene.allow_overnight_loops must be a boolean")
 
 
+_NON_EXEMPT_CONFIG_NAMES = frozenset(
+    {CONFIG_FILENAME.lower(), LOCAL_CONFIG_FILENAME.lower()}
+)
+
+
 @dataclass
 class BarConfig:
     """Review bar and file-protection policies (`[stewardkit.bar]`)."""
@@ -975,6 +980,13 @@ class BarConfig:
             allow_empty=True,
             rel_paths=True,
         )
+        for entry in self.exempt_review_files:
+            norm = entry.rstrip("/")
+            if PurePosixPath(norm).name.lower() in _NON_EXEMPT_CONFIG_NAMES:
+                raise ConfigError(
+                    f"bar.exempt_review_files cannot exempt '{CONFIG_FILENAME}' or "
+                    f"'{LOCAL_CONFIG_FILENAME}' (got {entry!r})"
+                )
 
 
 @dataclass
