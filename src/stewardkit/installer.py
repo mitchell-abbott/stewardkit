@@ -1329,6 +1329,8 @@ def init_repo(
     delivery_mode: str | None = None,
     require_tests_doc_parity: bool | None = None,
     real_cases_only: bool | None = None,
+    security_audit: bool = True,
+    performance_audit: bool = True,
     default_branch: str = "main",
     merge_strategy: str = "no-ff",
     min_free_disk_gb: float = 5.0,
@@ -1413,6 +1415,8 @@ def init_repo(
                 if require_tests_doc_parity is None
                 else require_tests_doc_parity
             ),
+            security_audit=security_audit,
+            performance_audit=performance_audit,
             protected_files=[docs_cfg.intent],
             exempt_review_files=exempt_files,
         ),

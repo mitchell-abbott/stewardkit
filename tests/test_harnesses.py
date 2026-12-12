@@ -3005,3 +3005,136 @@ def test_tests_command_config_validation_serialization_and_local_lock(tmp_path: 
     )
     with pytest.raises(ConfigError):
         load_user_config_data(home_dir=home, env={}, platform="linux")
+
+
+def test_bar_audit_toggles_defaults_validation_serialization_local_lock_and_user_isolation(
+    tmp_path: Path,
+) -> None:
+    # 1. Defaults are True across all 3 profiles and present in config_to_dict
+    for prof in ("light", "standard", "strict"):
+        cfg = WorkflowConfig.for_profile(prof)
+        assert cfg.bar.security_audit is True
+        assert cfg.bar.performance_audit is True
+        as_dict = config_to_dict(cfg)
+        assert as_dict["bar"]["security_audit"] is True
+        assert as_dict["bar"]["performance_audit"] is True
+
+    # 2. Strict boolean validation rejects non-bool values in BarConfig, repo TOML, and user TOML
+    for bad_val in ("false", 0, 1, None, ["true"]):
+        with pytest.raises(ConfigError, match="bar.security_audit"):
+            BarConfig(security_audit=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ConfigError, match="bar.performance_audit"):
+            BarConfig(performance_audit=bad_val)  # type: ignore[arg-type]
+
+    for idx, bad_toml in enumerate(
+        (
+            '[stewardkit]\n[stewardkit.bar]\nsecurity_audit = "false"\n',
+            "[stewardkit]\n[stewardkit.bar]\nsecurity_audit = 0\n",
+            '[stewardkit]\n[stewardkit.bar]\nperformance_audit = "true"\n',
+            "[stewardkit]\n[stewardkit.bar]\nperformance_audit = 1\n",
+        )
+    ):
+        bad_repo = tmp_path / f"bad_audit_repo_{idx}"
+        bad_repo.mkdir()
+        (bad_repo / CONFIG_FILENAME).write_text(bad_toml, encoding="utf-8")
+        with pytest.raises(ConfigError, match="boolean"):
+            load_config(bad_repo, include_user=False)
+
+    # 3. dump_config omits defaults (True), serializes False, and emits both with full=True
+    default_dumped = dump_config(WorkflowConfig())
+    assert "security_audit" not in default_dumped
+    assert "performance_audit" not in default_dumped
+
+    full_dumped = dump_config(WorkflowConfig(), full=True)
+    assert "security_audit = true" in full_dumped
+    assert "performance_audit = true" in full_dumped
+
+    disabled_cfg = WorkflowConfig(
+        bar=BarConfig(security_audit=False, performance_audit=False)
+    )
+    disabled_dumped = dump_config(disabled_cfg)
+    assert "security_audit = false" in disabled_dumped
+    assert "performance_audit = false" in disabled_dumped
+
+    # 4. .stewardkit.local.toml cannot override bar.security_audit or bar.performance_audit
+    local_repo = tmp_path / "local_lock_repo"
+    local_repo.mkdir()
+    write_config(local_repo, WorkflowConfig())
+    for key in ("security_audit", "performance_audit"):
+        (local_repo / LOCAL_CONFIG_FILENAME).write_text(
+            f"[stewardkit.bar]\n{key} = false\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError, match="locked"):
+            load_config(local_repo, include_user=False)
+    (local_repo / LOCAL_CONFIG_FILENAME).unlink()
+
+    # 5. User config allows ONLY bar.security_audit and bar.performance_audit; rejects repo-only bar keys
+    home = tmp_path / "home"
+    uc_file = user_config_path(home=home, env={}, platform="linux")
+    uc_file.parent.mkdir(parents=True, exist_ok=True)
+    for repo_only_snippet in (
+        "[stewardkit.bar]\nreal_cases_only = true\n",
+        "[stewardkit.bar]\nno_test_figures_in_docs = false\n",
+        "[stewardkit.bar]\nrequire_tests_doc_parity = true\n",
+        '[stewardkit.bar]\nprotected_files = ["docs/intent.md"]\n',
+        '[stewardkit.bar]\nexempt_review_files = ["docs/nits"]\n',
+        '[stewardkit.bar]\nsecurity_audit = "false"\n',
+        "[stewardkit.bar]\nperformance_audit = 0\n",
+    ):
+        uc_file.write_text(repo_only_snippet, encoding="utf-8")
+        with pytest.raises(ConfigError):
+            load_user_config_data(home_dir=home, env={}, platform="linux")
+
+    write_user_config(
+        uc_file,
+        security_audit=False,
+        performance_audit=False,
+        force=True,
+    )
+    uc_data = load_user_config_data(home_dir=home, env={}, platform="linux")
+    assert uc_data is not None
+    assert uc_data.bar == {"security_audit": False, "performance_audit": False}
+    assert uc_data.to_dict()["bar"] == {"security_audit": False, "performance_audit": False}
+
+    # 6. Global Mode applies user-config bar.security_audit / bar.performance_audit with "user" provenance
+    global_dir = tmp_path / "global_repo"
+    global_dir.mkdir()
+    g_cfg, g_sources = resolve_config_with_sources(
+        global_dir, home_dir=home, env={}, platform="linux"
+    )
+    assert g_cfg.mode == "global"
+    assert g_cfg.bar.security_audit is False
+    assert g_cfg.bar.performance_audit is False
+    assert g_sources["bar.security_audit"] == "user"
+    assert g_sources["bar.performance_audit"] == "user"
+    assert "bar.security_audit" in g_cfg.user_overrides
+    assert "bar.performance_audit" in g_cfg.user_overrides
+
+    # 7. CRITICAL INVARIANT: Project Mode NEVER weakens bar.security_audit / bar.performance_audit from user config
+    proj_repo = tmp_path / "project_repo"
+    proj_repo.mkdir()
+    (proj_repo / CONFIG_FILENAME).write_text(
+        '[stewardkit]\nprofile = "standard"\n',
+        encoding="utf-8",
+    )
+    p_cfg, p_sources = resolve_config_with_sources(
+        proj_repo, home_dir=home, env={}, platform="linux"
+    )
+    assert p_cfg.mode == "project"
+    assert p_cfg.bar.security_audit is True
+    assert p_cfg.bar.performance_audit is True
+    assert p_sources["bar.security_audit"] == "default"
+    assert p_sources["bar.performance_audit"] == "default"
+    assert "bar.security_audit" not in p_cfg.user_overrides
+    assert "bar.performance_audit" not in p_cfg.user_overrides
+
+    # Explicit shared .stewardkit.toml opt-out takes effect with "shared" provenance
+    write_config(proj_repo, disabled_cfg)
+    p_dis_cfg, p_dis_sources = resolve_config_with_sources(
+        proj_repo, home_dir=home, env={}, platform="linux"
+    )
+    assert p_dis_cfg.bar.security_audit is False
+    assert p_dis_cfg.bar.performance_audit is False
+    assert p_dis_sources["bar.security_audit"] == "shared"
+    assert p_dis_sources["bar.performance_audit"] == "shared"

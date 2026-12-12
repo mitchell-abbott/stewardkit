@@ -1418,6 +1418,7 @@ def run_static_prescreens(
     changed_paths: Sequence[str] = (),
     repo_subpath: str = "",
     exempt_patterns: Sequence[str] = (),
+    include_perf_prescreen: bool = True,
 ) -> PrescreenReport:
     """Run all three deterministic static pre-screens and build `CheckResult` summaries."""
     norm_exempt = _normalize_exempt_patterns(exempt_patterns)
@@ -1513,33 +1514,41 @@ def run_static_prescreens(
             f"Python >={min_ver[0]}.{min_ver[1]} compatible ({len(changed_py_paths)} file(s) checked)",
         )
 
-    # 3. Advisory static performance pre-screen (WARN-only in v0.8.0 — NEVER FAIL).
-    perf_findings = scan_diff_performance(
-        repo_root,
-        diff_text,
-        repo_subpath=repo_subpath,
-        changed_files=non_exempt_paths,
-        exempt_patterns=norm_exempt,
-    )
-    if perf_findings:
-        first_perf = perf_findings[0]
-        perf_loc = (
-            f"{first_perf.path}:{first_perf.line}"
-            if first_perf.line is not None
-            else first_perf.path
-        )
-        perf_check = CheckResult(
-            "perf_prescreen",
-            "WARN",
-            f"{len(perf_findings)} advisory static performance warning(s) "
-            f"(non-blocking in v0.8.0; e.g., {perf_loc} [{first_perf.rule_id}])",
-        )
-    else:
+    # 3. Advisory static performance pre-screen (WARN-only — NEVER FAIL).
+    if not include_perf_prescreen:
+        perf_findings: list[PrescreenFinding] = []
         perf_check = CheckResult(
             "perf_prescreen",
             "PASS",
-            "0 advisory static performance warnings",
+            "skipped (bar.performance_audit = false)",
         )
+    else:
+        perf_findings = scan_diff_performance(
+            repo_root,
+            diff_text,
+            repo_subpath=repo_subpath,
+            changed_files=non_exempt_paths,
+            exempt_patterns=norm_exempt,
+        )
+        if perf_findings:
+            first_perf = perf_findings[0]
+            perf_loc = (
+                f"{first_perf.path}:{first_perf.line}"
+                if first_perf.line is not None
+                else first_perf.path
+            )
+            perf_check = CheckResult(
+                "perf_prescreen",
+                "WARN",
+                f"{len(perf_findings)} advisory static performance warning(s) "
+                f"(non-blocking; e.g., {perf_loc} [{first_perf.rule_id}])",
+            )
+        else:
+            perf_check = CheckResult(
+                "perf_prescreen",
+                "PASS",
+                "0 advisory static performance warnings",
+            )
 
     all_findings = [*secret_findings, *compat_findings, *perf_findings]
     checks = [secret_check, compat_check, perf_check]

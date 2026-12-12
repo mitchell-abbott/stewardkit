@@ -26,7 +26,9 @@ from stewardkit._git_utils import (
     _run_git,
     _to_repo_rel,
     _validate_git_ref,
+    PerformanceTrigger,
     SecurityTrigger,
+    detect_performance_surfaces,
     detect_security_surfaces,
 )
 from stewardkit.check_bar import (
@@ -219,8 +221,12 @@ class SweepPrepReport:
     incremental_diff_stat: str = ""
     incremental_diff_text: str = ""
     incremental_diff_bytes: int = 0
+    security_audit_enabled: bool = True
     security_audit_required: bool = False
     security_triggers: list[SecurityTrigger] = field(default_factory=list)
+    performance_audit_enabled: bool = True
+    performance_audit_required: bool = False
+    performance_triggers: list[PerformanceTrigger] = field(default_factory=list)
     interaction_refs: list[InteractionRef] = field(default_factory=list)
     specialist_routing: DiffSkillRouting | None = None
     test_result: TestRunResult | None = None
@@ -239,6 +245,8 @@ class BaselineChunk:
     security_audit_required: bool
     security_triggers: tuple[SecurityTrigger, ...]
     specialist_routing: DiffSkillRouting | None = None
+    performance_audit_required: bool = False
+    performance_triggers: tuple[PerformanceTrigger, ...] = ()
 
 
 @dataclass
@@ -263,6 +271,9 @@ class BaselineSweepReport:
     bundle_markdown: str
     bundle_path: Path | None = None
     test_run: TestRunResult | None = None
+    security_audit_enabled: bool = True
+    performance_audit_enabled: bool = True
+    performance_audit_required: bool = False
 
 
 def _validate_base_ref(ref: str, *, label: str = "base ref") -> str:
@@ -1064,8 +1075,12 @@ def render_handoff_bundle(
     prev_sha: str | None = None,
     incremental_diff_stat: str = "",
     incremental_diff_text: str = "",
+    security_audit_enabled: bool = True,
     security_audit_required: bool = False,
     security_triggers: Sequence[SecurityTrigger] = (),
+    performance_audit_enabled: bool = True,
+    performance_audit_required: bool = False,
+    performance_triggers: Sequence[PerformanceTrigger] = (),
     interaction_refs: Sequence[InteractionRef] = (),
     specialist_routing: DiffSkillRouting | None = None,
     test_result: TestRunResult | None = None,
@@ -1117,7 +1132,9 @@ def render_handoff_bundle(
             )
 
     lines.extend(["", "## Security Audit Trigger", ""])
-    if security_audit_required and security_triggers:
+    if not security_audit_enabled:
+        lines.append("**Security Audit Required:** disabled (`bar.security_audit = false`)")
+    elif security_audit_required and security_triggers:
         lines.append(
             f"**Security Audit Required:** yes ({len(security_triggers)} trigger(s) detected)"
         )
@@ -1133,6 +1150,28 @@ def render_handoff_bundle(
             )
     else:
         lines.append("**Security Audit Required:** no (no security-sensitive surfaces detected)")
+
+    lines.extend(["", "## Performance Audit Trigger", ""])
+    if not performance_audit_enabled:
+        lines.append("**Performance Audit Required:** disabled (`bar.performance_audit = false`)")
+    elif performance_audit_required and performance_triggers:
+        lines.append(
+            f"**Performance Audit Required:** yes ({len(performance_triggers)} trigger(s) detected)"
+        )
+        lines.append("")
+        lines.append("| Category | Path | Reasons |")
+        lines.append("| --- | --- | --- |")
+        for trig in performance_triggers:
+            reasons_text = "; ".join(trig.reasons)
+            lines.append(
+                f"| {_escape_md_cell(_render_inline_code(trig.category))} "
+                f"| {_escape_md_cell(_render_inline_code(trig.path))} "
+                f"| {_escape_md_cell(reasons_text)} |"
+            )
+    else:
+        lines.append(
+            "**Performance Audit Required:** no (no performance-sensitive surfaces detected)"
+        )
 
     prescreens_ran = bool(prescreen_findings) or any(
         c.name in {"secret_scan", "python_compat", "perf_prescreen"} for c in checks
@@ -1817,14 +1856,18 @@ def prepare_sweep(
         ):
             seen_reviewable_paths.add(cf.old_path)
             reviewable_paths.append(cf.old_path)
+    security_audit_enabled = cfg.bar.security_audit
+    performance_audit_enabled = cfg.bar.performance_audit
+
     security_triggers = (
         detect_security_surfaces(reviewable_paths, diff_text, repo_subpath=repo_subpath)
-        if reviewable_files
+        if security_audit_enabled and reviewable_files
         else []
     )
     security_audit_required = bool(security_triggers)
 
     prescreen_findings: list[PrescreenFinding] = []
+    perf_prescreen_findings: list[PrescreenFinding] = []
     if not skip_checks and include_prescreens and not zero_change_exit:
         prescreen_report = run_static_prescreens(
             root,
@@ -1832,10 +1875,40 @@ def prepare_sweep(
             changed_paths=[cf.path for cf in reviewable_files if cf.path],
             repo_subpath=repo_subpath,
             exempt_patterns=exempt_patterns,
+            include_perf_prescreen=performance_audit_enabled,
         )
         prescreen_findings = prescreen_report.findings
+        perf_prescreen_findings = prescreen_report.perf_findings
         checks.extend(prescreen_report.checks)
         ok = not has_failures(checks)
+
+    if performance_audit_enabled and reviewable_files:
+        surface_perf_triggers = detect_performance_surfaces(
+            reviewable_paths, diff_text, repo_subpath=repo_subpath
+        )
+        prescreen_perf_triggers: list[PerformanceTrigger] = []
+        if perf_prescreen_findings:
+            perf_by_path: dict[str, list[str]] = {}
+            for pf in perf_prescreen_findings:
+                loc = f"{pf.path}:{pf.line}" if pf.line is not None else pf.path
+                reason = f"perf_prescreen [{pf.rule_id}] at {loc}: {pf.summary}"
+                bucket = perf_by_path.setdefault(pf.path, [])
+                if reason not in bucket:
+                    bucket.append(reason)
+            for p_path, p_reasons in sorted(perf_by_path.items()):
+                prescreen_perf_triggers.append(
+                    PerformanceTrigger(
+                        category="perf_prescreen",
+                        path=p_path,
+                        reasons=tuple(p_reasons),
+                    )
+                )
+        performance_triggers = list(
+            _merge_performance_triggers(surface_perf_triggers, prescreen_perf_triggers)
+        )
+    else:
+        performance_triggers = []
+    performance_audit_required = bool(performance_triggers)
 
     interaction_refs = _collect_interaction_refs(
         git_toplevel,
@@ -1856,11 +1929,14 @@ def prepare_sweep(
             include_managed=False,
         )
         sec_files = tuple(dict.fromkeys(t.path for t in security_triggers))
+        perf_files = tuple(sorted({t.path for t in performance_triggers}))
         specialist_routing = match_skills_from_paths(
             reviewable_paths,
             inventory,
             security_sensitive=security_audit_required,
             security_files=sec_files,
+            performance_sensitive=performance_audit_required,
+            performance_files=perf_files,
             include_code_review=True,
             limit=3,
             base_ref=effective_base,
@@ -1885,8 +1961,12 @@ def prepare_sweep(
         prev_sha=resolved_prev_sha,
         incremental_diff_stat=incremental_diff_stat,
         incremental_diff_text=incremental_diff_text,
+        security_audit_enabled=security_audit_enabled,
         security_audit_required=security_audit_required,
         security_triggers=security_triggers,
+        performance_audit_enabled=performance_audit_enabled,
+        performance_audit_required=performance_audit_required,
+        performance_triggers=performance_triggers,
         interaction_refs=interaction_refs,
         specialist_routing=specialist_routing,
         test_result=test_result,
@@ -1922,8 +2002,12 @@ def prepare_sweep(
         incremental_diff_stat=incremental_diff_stat,
         incremental_diff_text=incremental_diff_text,
         incremental_diff_bytes=incremental_diff_bytes,
+        security_audit_enabled=security_audit_enabled,
         security_audit_required=security_audit_required,
         security_triggers=security_triggers,
+        performance_audit_enabled=performance_audit_enabled,
+        performance_audit_required=performance_audit_required,
+        performance_triggers=performance_triggers,
         interaction_refs=interaction_refs,
         specialist_routing=specialist_routing,
         test_result=test_result,
@@ -1985,6 +2069,23 @@ def _merge_security_triggers(
     )
 
 
+def _merge_performance_triggers(
+    base_triggers: Sequence[PerformanceTrigger],
+    extra_triggers: Sequence[PerformanceTrigger],
+) -> tuple[PerformanceTrigger, ...]:
+    """Merge and deterministically sort PerformanceTriggers by `(category, path)`."""
+    grouped: dict[tuple[str, str], list[str]] = {}
+    for trig in (*base_triggers, *extra_triggers):
+        bucket = grouped.setdefault((trig.category, trig.path), [])
+        for reason in trig.reasons:
+            if reason not in bucket:
+                bucket.append(reason)
+    return tuple(
+        PerformanceTrigger(category=cat, path=path, reasons=tuple(reasons))
+        for (cat, path), reasons in sorted(grouped.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+    )
+
+
 def _format_chunk_specialists_summary(routing: DiffSkillRouting | None) -> str:
     if routing is None:
         return "_skipped_"
@@ -2019,9 +2120,22 @@ def render_baseline_bundle(
     chunks: Sequence[BaselineChunk],
     security_audit_required: bool,
     test_run: TestRunResult | None = None,
+    security_audit_enabled: bool = True,
+    performance_audit_enabled: bool = True,
+    performance_audit_required: bool = False,
 ) -> str:
     """Render the self-contained Baseline Whole-Repo Sweep Bundle Markdown document."""
     wt_label = "clean" if not dirty else f"dirty ({len(dirty_files)} paths)"
+    sec_label = (
+        "disabled (`bar.security_audit = false`)"
+        if not security_audit_enabled
+        else ("yes" if security_audit_required else "no")
+    )
+    perf_label = (
+        "disabled (`bar.performance_audit = false`)"
+        if not performance_audit_enabled
+        else ("yes" if performance_audit_required else "no")
+    )
     lines: list[str] = [
         "# Baseline Whole-Repo Sweep Bundle",
         "",
@@ -2036,7 +2150,8 @@ def render_baseline_bundle(
         f"- **Total Included Bytes:** {total_bytes}",
         f"- **Max Bytes Per Chunk:** {max_bytes}",
         f"- **Chunks:** {len(chunks)}",
-        f"- **Security Audit Required:** {'yes' if security_audit_required else 'no'}",
+        f"- **Security Audit Required:** {sec_label}",
+        f"- **Performance Audit Required:** {perf_label}",
         "",
         "## Pre-Sweep Verification",
         "",
@@ -2055,6 +2170,21 @@ def render_baseline_bundle(
                 f"| {_escape_md_cell(chk.status)} | {_escape_md_cell(_render_inline_code(chk.name))} "
                 f"| {_escape_md_cell(chk.detail)} |"
             )
+
+    lines.extend(["", "## Performance Audit Trigger", ""])
+    if not performance_audit_enabled:
+        lines.append("**Performance Audit Required:** disabled (`bar.performance_audit = false`)")
+    elif performance_audit_required:
+        perf_chunks = [str(ch.index) for ch in chunks if ch.performance_audit_required]
+        all_perf_triggers = [trig for ch in chunks for trig in ch.performance_triggers]
+        lines.append(
+            f"**Performance Audit Required:** yes ({len(all_perf_triggers)} trigger(s) across "
+            f"chunk(s): {', '.join(perf_chunks)})"
+        )
+    else:
+        lines.append(
+            "**Performance Audit Required:** no (no performance-sensitive surfaces detected)"
+        )
 
     if test_run is not None:
         lines.extend(["", "## Verification & Test Run", ""])
@@ -2087,23 +2217,44 @@ def render_baseline_bundle(
         lines.append("_No non-exempt tracked files to review._")
     else:
         lines.append(
-            "| Chunk | Subsystem | Files | Bytes | Oversized | Security Audit | Specialists |"
+            "| Chunk | Subsystem | Files | Bytes | Oversized | Security Audit | Performance Audit | Specialists |"
         )
-        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
         for chunk in chunks:
             spec_summary = _format_chunk_specialists_summary(chunk.specialist_routing)
+            sec_cell = (
+                "disabled"
+                if not security_audit_enabled
+                else ("yes" if chunk.security_audit_required else "no")
+            )
+            perf_cell = (
+                "disabled"
+                if not performance_audit_enabled
+                else ("yes" if chunk.performance_audit_required else "no")
+            )
             lines.append(
                 f"| {chunk.index} "
                 f"| {_escape_md_cell(_render_inline_code(chunk.subsystem))} "
                 f"| {len(chunk.files)} "
                 f"| {chunk.total_bytes} "
                 f"| {'yes' if chunk.oversized else 'no'} "
-                f"| {'yes' if chunk.security_audit_required else 'no'} "
+                f"| {sec_cell} "
+                f"| {perf_cell} "
                 f"| {_escape_md_cell(spec_summary)} |"
             )
 
         for chunk in chunks:
             safe_sub = _sanitize_inline_control_chars(chunk.subsystem)
+            ch_sec_label = (
+                "disabled (`bar.security_audit = false`)"
+                if not security_audit_enabled
+                else ("yes" if chunk.security_audit_required else "no")
+            )
+            ch_perf_label = (
+                "disabled (`bar.performance_audit = false`)"
+                if not performance_audit_enabled
+                else ("yes" if chunk.performance_audit_required else "no")
+            )
             lines.extend(
                 [
                     "",
@@ -2113,7 +2264,8 @@ def render_baseline_bundle(
                     f"- **Files:** {len(chunk.files)}",
                     f"- **Total Bytes:** {chunk.total_bytes}",
                     f"- **Oversized:** {'yes' if chunk.oversized else 'no'}",
-                    f"- **Security Audit Required:** {'yes' if chunk.security_audit_required else 'no'}",
+                    f"- **Security Audit Required:** {ch_sec_label}",
+                    f"- **Performance Audit Required:** {ch_perf_label}",
                 ]
             )
             if chunk.security_triggers:
@@ -2121,6 +2273,17 @@ def render_baseline_bundle(
                 lines.append("| Category | Path | Reasons |")
                 lines.append("| --- | --- | --- |")
                 for trig in chunk.security_triggers:
+                    reasons_text = "; ".join(trig.reasons)
+                    lines.append(
+                        f"| {_escape_md_cell(_render_inline_code(trig.category))} "
+                        f"| {_escape_md_cell(_render_inline_code(trig.path))} "
+                        f"| {_escape_md_cell(reasons_text)} |"
+                    )
+            if chunk.performance_triggers:
+                lines.extend(["", "#### Performance Triggers", ""])
+                lines.append("| Category | Path | Reasons |")
+                lines.append("| --- | --- | --- |")
+                for trig in chunk.performance_triggers:
                     reasons_text = "; ".join(trig.reasons)
                     lines.append(
                         f"| {_escape_md_cell(_render_inline_code(trig.category))} "
@@ -2425,29 +2588,44 @@ def prepare_baseline_sweep(
         if cur_files:
             raw_chunks.append((subsystem, tuple(cur_files), cur_bytes, False))
 
+    security_audit_enabled = cfg.bar.security_audit
+    performance_audit_enabled = cfg.bar.performance_audit
+
     chunks: list[BaselineChunk] = []
     for idx, (subsystem, file_tuple, chunk_bytes, oversized) in enumerate(raw_chunks, start=1):
-        path_triggers = detect_security_surfaces(file_tuple)
-        extra_symlink_triggers = [
-            SecurityTrigger(
-                category="filesystem_symlink",
-                path=p,
-                reasons=tuple(symlink_triggers_by_path[p]),
-            )
-            for p in file_tuple
-            if p in symlink_triggers_by_path
-        ]
-        merged_triggers = _merge_security_triggers(path_triggers, extra_symlink_triggers)
+        if security_audit_enabled:
+            path_triggers = detect_security_surfaces(file_tuple)
+            extra_symlink_triggers = [
+                SecurityTrigger(
+                    category="filesystem_symlink",
+                    path=p,
+                    reasons=tuple(symlink_triggers_by_path[p]),
+                )
+                for p in file_tuple
+                if p in symlink_triggers_by_path
+            ]
+            merged_triggers = _merge_security_triggers(path_triggers, extra_symlink_triggers)
+        else:
+            merged_triggers = ()
         chunk_sec_required = bool(merged_triggers)
+
+        if performance_audit_enabled:
+            perf_triggers = tuple(detect_performance_surfaces(file_tuple))
+        else:
+            perf_triggers = ()
+        chunk_perf_required = bool(perf_triggers)
 
         chunk_routing: DiffSkillRouting | None = None
         if inventory is not None:
             sec_files = tuple(dict.fromkeys(t.path for t in merged_triggers))
+            perf_files = tuple(sorted({t.path for t in perf_triggers}))
             chunk_routing = match_skills_from_paths(
                 file_tuple,
                 inventory,
                 security_sensitive=chunk_sec_required,
                 security_files=sec_files,
+                performance_sensitive=chunk_perf_required,
+                performance_files=perf_files,
                 include_code_review=True,
                 limit=3,
             )
@@ -2462,10 +2640,13 @@ def prepare_baseline_sweep(
                 security_audit_required=chunk_sec_required,
                 security_triggers=merged_triggers,
                 specialist_routing=chunk_routing,
+                performance_audit_required=chunk_perf_required,
+                performance_triggers=perf_triggers,
             )
         )
 
     overall_security_required = any(c.security_audit_required for c in chunks)
+    overall_performance_required = any(c.performance_audit_required for c in chunks)
 
     bundle_markdown = render_baseline_bundle(
         mode=cfg.mode,
@@ -2482,6 +2663,9 @@ def prepare_baseline_sweep(
         chunks=chunks,
         security_audit_required=overall_security_required,
         test_run=test_run,
+        security_audit_enabled=security_audit_enabled,
+        performance_audit_enabled=performance_audit_enabled,
+        performance_audit_required=overall_performance_required,
     )
 
     bundle_path: Path | None = None
@@ -2507,4 +2691,7 @@ def prepare_baseline_sweep(
         bundle_markdown=bundle_markdown,
         bundle_path=bundle_path,
         test_run=test_run,
+        security_audit_enabled=security_audit_enabled,
+        performance_audit_enabled=performance_audit_enabled,
+        performance_audit_required=overall_performance_required,
     )

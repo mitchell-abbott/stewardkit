@@ -2,8 +2,9 @@
 name: steward-sweep
 description: >-
   Executes the pre-delivery review sweep: sweep-prep, checkpoint, frozen
-  read-only review and security audit, triage, class fixes, fresh re-reviews,
-  pre-release security gate, guarded delivery, and cleanup.
+  read-only code review, security audit, and performance audit, triage, class
+  fixes, fresh re-reviews, pre-release security gate, guarded delivery, and
+  cleanup.
 ---
 
 # Workflow Review Sweep
@@ -29,7 +30,7 @@ Pre-flight:
 2. Run **`stewardkit sweep-prep [--base <ref>] [--prev-sha <sha>] [--allow-protected] [--grep <pattern> ...] [--no-auto-refs] [--no-skills] [--no-prescreens] [--run-tests [--test-cmd "<cmd>"] [--test-timeout <sec>]] --out <scratchpad>`** as the single-call pre-sweep gate on the clean tree:
    - Runs all pre-sweep checks including folded `check-bar` gates (`disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, `protected_files`, `no_test_figures_in_docs`, `working_tree`, `branch_target`) and automatic diff-scoped static pre-screens (`secret_scan`, `python_compat`, advisory `perf_prescreen`; also enforced in `check-bar` and `check-delivery`, opt-out via `--no-prescreens` on `sweep-prep`/`check-bar`).
    - Redacts any matched secrets from rendered handoff bundles (including diffs, interaction references, and test output excerpts) and embeds a `## Static Pre-Screens` section for read-only reviewers.
-   - Auto-detects `security_audit_required` (`security_triggers`) from changed paths and added hunks.
+   - Auto-detects `security_audit_required` (`security_triggers`) and `performance_audit_required` (`performance_triggers`) from changed paths and added hunks (plus `perf_prescreen` advisory `WARN` escalation into `performance_audit_required`), honoring `[stewardkit.bar].security_audit` and `[stewardkit.bar].performance_audit`: both default `true` across all profiles, are locked out of `.stewardkit.local.toml`, and are configurable in `~/.config/stewardkit/config.toml` for Global Mode only (never weakening Project Mode). Setting `bar.security_audit = false` skips `security_audit_required` triggers and `security-audit` routing while keeping `secret_scan` active unless `--no-prescreens` is passed; setting `bar.performance_audit = false` skips `perf_prescreen`, `detect_performance_surfaces`, and `performance-audit` routing.
    - Bundles `(a)` frozen non-exempt diff/stat/files, `(b)` interaction-surface references (auto-extracted changed symbols + any explicit `--grep` queries), and `(c)` the `.git/` guardrail banner, plus embedded diff-scoped specialist `SKILL.md` recommendations (`Recommended Specialist Bindings`).
    - Pass `--prev-sha <prior-head>` on Round 2+ re-reviews to include the `## Incremental Fix Diff` alongside the full branch diff.
    - Pass `--run-tests` (opt-in only; uses `[stewardkit.tests].command` or `--test-cmd` with `shell=False`) to execute tests and embed bounded output—otherwise run the project's test suite explicitly before freezing.
@@ -40,8 +41,9 @@ Pre-flight:
 1. **Freeze tree:** zero edits (including `docs.findings`/`docs.nits_dir`) or commits until review ends.
 2. **Scope & diff handoff:** inspect `<default_branch>..HEAD` + affected callers/readers/UI/data/config/docs (`README.md`, `docs.how_it_works`, `docs.tests`) — never whole-repo re-reads or `bar.exempt_review_files`. Pass upfront: **(a)** frozen `git diff --stat` + full `git diff <default_branch>..HEAD`, **(b)** interaction-surface greps/file lists, and **(c)** `"Do not attempt to read .git/; the complete frozen diff is provided below."` (all bundled by `stewardkit sweep-prep --out <scratchpad>`; add any extra coordinator greps/file lists if needed). Never ask shell-less reviewers for `.git/` or git/grep.
 3. **Read-only reviewers:** bind each to a matched installed `SKILL.md` loaded on entry & cited (using `sweep-prep`'s `Recommended Specialist Bindings` or `stewardkit skills match --from-diff`; warn if unmatched, pause if `require_specialist_skills = true`); no edits (cite file:line). Single-agent: read-only **Reviewer** pass on committed diff (fresh session for high stakes; never fabricate delegation).
-4. **Security Audit:** whenever `sweep-prep` flags `security_audit_required = true` (or, without the CLI, when a diff touches CI/workflows, auth/secrets/permissions, path/file I/O, shell/exec, network/API, crypto, or dependencies/build scripts), include a read-only security audit pass bound to a matched security specialist `SKILL.md` (or dedicated single-agent **Security Audit** pass).
-5. **Apply The Bar:** report only 7-Bar items (+ real-instance proof if `bar.real_cases_only = true`); out-of-bar notes go under **`Nits (non-blocking)`**.
+4. **Security Audit (parallel when active):** whenever `bar.security_audit = true` and `sweep-prep` flags `security_audit_required = true` (or, without the CLI, when a diff touches CI/workflows, auth/secrets/permissions, path/file I/O, shell/exec, network/API, crypto, or dependencies/build scripts), include a read-only security audit pass bound to a matched security specialist `SKILL.md` (or dedicated single-agent **Security Audit** pass).
+5. **Performance Audit (parallel when active):** whenever `bar.performance_audit = true` and `sweep-prep` flags `performance_audit_required = true` (via `detect_performance_surfaces` or `perf_prescreen` advisory `WARN` escalation; or, without the CLI, when a diff touches queries/caches/migrations, parsers/pipelines/workers, UI/shader rendering, build/bundle config, nested loops/sorts, regex scanning, filesystem/network/subprocess I/O, serialization/compression, or concurrency/locks), run a parallel fresh read-only performance audit bound to a matched performance specialist `SKILL.md` (e.g., `agency-performance-benchmarker`, loaded on entry and cited; or a dedicated single-agent **Performance Audit** pass under `single-agent`/fallback). Report the exact severity tally `X Critical | X High | X Medium | X Low`. Apply the Bar vs. Nit boundary: genuine complexity, memory, I/O, or scaling regressions are Bar findings; micro-optimization polish goes to `docs/nits/performance.md` via `stewardkit nits add --category performance`.
+6. **Apply The Bar:** report only 7-Bar items (+ real-instance proof if `bar.real_cases_only = true`); out-of-bar notes go under **`Nits (non-blocking)`**.
 
 ### 3. Independent Triage
 
@@ -60,8 +62,8 @@ If kept findings exist:
 ### 5. Fresh Re-Review & Exit
 
 - **Zero-change exit:** 0 code/test lines changed (`bar.exempt_review_files` only) never triggers another sweep.
-- **Fresh re-reviewers:** launch a **fresh** same-specialty reviewer (or single-agent pass) with prior report, triage notes, added tests, and a regenerated `stewardkit sweep-prep --prev-sha <prior-head> --out <scratchpad>` bundle (full + incremental diff) — never prior memory.
-- **Stop:** repeat until frozen review reports **0 new kept findings** (pause on repeats, non-convergence, or `hygiene.allow_overnight_loops = false`).
+- **Fresh re-reviewers:** launch a **fresh** same-specialty reviewer (including fresh security/performance re-auditors after security/performance fixes, or single-agent passes) with prior report, triage notes, added tests, and a regenerated `stewardkit sweep-prep --prev-sha <prior-head> --out <scratchpad>` bundle (full + incremental diff) — never prior memory.
+- **Stop:** repeat until frozen review (including any active security/performance re-audits) reports **0 new kept findings** (pause on repeats, non-convergence, or `hygiene.allow_overnight_loops = false`).
 
 ### 6. Delivery & Final Cleanup
 
@@ -75,19 +77,19 @@ Once clean with 0 open owner calls:
 
 ### 7. Baseline Sweep & Pre-Release Security Audit Gate
 
-- **Baseline Sweep (opt-in repo/subsystem audit):** Dedicated branch (`chore/baseline-sweep`); warn on higher token/time cost; generate deterministic subsystem chunks and dispatch bundles via **`stewardkit sweep-prep --baseline [--max-bytes <N>] [--no-skills] [--run-tests] --out <handoff_file>`** (excluding `bar.exempt_review_files` and `tests.ignore_globs`, flagging git `120000` symlinks and security surfaces, and pairing each chunk with matched specialist `SKILL.md` bindings; fallback if CLI unavailable: partition tracked non-exempt files manually by subsystem with upfront file lists and greps) and pass each chunk's assigned files to read-only matched specialists (no `.git/`/shell); apply 7-item Bar + `docs.intent` + distinct triage; owner picks immediate class fixes (Steps 4–6, fresh diff-scoped re-review + guarded delivery) vs. `Open Follow-Up`/Issues (defer-only exits via Step 5); nits -> `<nits_dir>/<category>.md` (non-`light`). Resume diff-scoped sweeps afterward.
-- **Pre-Release Security Audit Gate:** Before cutting any release, run a fresh independent security audit across the release diff/surfaces; fix findings and re-audit with a fresh security auditor until clean with **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix.
+- **Baseline Sweep (opt-in repo/subsystem audit):** Dedicated branch (`chore/baseline-sweep`); warn on higher token/time cost; generate deterministic subsystem chunks and dispatch bundles via **`stewardkit sweep-prep --baseline [--max-bytes <N>] [--no-skills] [--run-tests] --out <handoff_file>`** (excluding `bar.exempt_review_files` and `tests.ignore_globs`, flagging git `120000` symlinks plus security and performance surfaces when enabled by `bar.security_audit` / `bar.performance_audit`, and pairing each chunk with matched specialist `SKILL.md` bindings; fallback if CLI unavailable: partition tracked non-exempt files manually by subsystem with upfront file lists and greps) and pass each chunk's assigned files to read-only matched specialists (no `.git/`/shell); apply 7-item Bar + `docs.intent` + distinct triage; owner picks immediate class fixes (Steps 4–6, fresh diff-scoped re-review + guarded delivery) vs. `Open Follow-Up`/Issues (defer-only exits via Step 5); nits -> `<nits_dir>/<category>.md` (non-`light`). Resume diff-scoped sweeps afterward.
+- **Audit Scope Distinction & Pre-Release Security Audit Gate:** **Performance Auditing** is per-PR diff-scoped in `steward-sweep` and on-demand in Baseline Sweeps (`sweep-prep --baseline`), re-auditing fixes cleanly to **0 kept performance findings** before delivery. **Security Auditing** additionally remains the mandatory **pre-release gate**: before cutting any release, run a fresh independent security audit across the release diff/surfaces, fix findings, and re-audit with a fresh security auditor until clean with **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix.
 
 ## Pitfalls
 
 - **Freeze/handoff/scope:** never edit during review; pass `(a)`/`(b)`/`(c)` via `stewardkit sweep-prep` (with `--grep` if extra queries are needed, or inline fallback) upfront (never ask shell-less subagents for `.git/` or git/grep); keep normal sweeps diff-scoped.
-- **Security audits:** never skip security review on security-sensitive diffs or cut a release without a fresh post-fix audit returning all 0s (`0 Critical | 0 High | 0 Medium | 0 Low`).
+- **Security & performance audits:** never skip security or performance audits when enabled and triggered (`bar.security_audit` / `bar.performance_audit` default `true`, locked out of `.stewardkit.local.toml`); keep micro-optimization polish in `docs/nits/performance.md` rather than Bar findings; remember `secret_scan` stays active even when `bar.security_audit = false`; and never cut a release without a fresh post-fix independent security audit returning all 0s (`0 Critical | 0 High | 0 Medium | 0 Low`).
 - **Binding/triage/fixes:** load & cite matched `SKILL.md`, separate reviewer/triager, fix by class in one round, fix re-review findings immediately; 0-code/test rounds exit; use fresh re-reviewers.
 - **Delivery/hygiene:** never merge PRs before required CI passes; `squash` needs `git commit` + `git branch -D`; check `git remote` first; never direct-push under `pull-request`, force-push, stage blocked files, or skip temp cleanup.
 
 ## Verification
 
-1. Final frozen review (matched `SKILL.md`; `(a)`/`(b)`/`(c)` upfront, zero `.git/`/git/grep asks, plus security audit on security-sensitive diffs) reports **0 new kept findings** and 0 open owner calls.
+1. Final frozen review (matched `SKILL.md`; `(a)`/`(b)`/`(c)` upfront, zero `.git/`/git/grep asks, plus security and performance audits whenever enabled and triggered, re-audited fresh after fixes) reports **0 new kept findings** and 0 open owner calls.
 2. `stewardkit sweep-prep` (covering `disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, folded `check-bar` `protected_files` & `no_test_figures_in_docs`, `working_tree`, `branch_target`, diff-scoped static pre-screens `secret_scan`/`python_compat`/`perf_prescreen`, plus optional `--run-tests`) and tests (`tests.roots`) pass.
 3. Before cutting any release, a fresh independent security audit returns **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix.
 4. `stewardkit check-delivery` passes (`docs.findings` updated unless `light`/`""`, nits in `<nits_dir>/[archive/]<category>.md`, delivery matches `git.delivery_mode`/`git.merge_strategy` with required CI passing), and `stewardkit cleanup` removes ephemeral temps with free disk >= `hygiene.min_free_disk_gb` (`> 0`).

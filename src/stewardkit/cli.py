@@ -236,6 +236,8 @@ def _find_detect_conflicts(args: argparse.Namespace) -> list[str]:
         ("--require-tests-doc-parity", args.require_tests_doc_parity is not None),
         ("--recommended-specialist-catalog", args.recommended_specialist_catalog is not None),
         ("--real-cases-only", args.real_cases_only is not None),
+        ("--no-security-audit", bool(args.no_security_audit)),
+        ("--no-performance-audit", bool(args.no_performance_audit)),
         ("--default-branch", args.default_branch is not None),
         ("--merge-strategy", args.merge_strategy is not None),
         ("--min-free-disk-gb", args.min_free_disk_gb is not None),
@@ -444,6 +446,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
             delivery_mode=args.delivery_mode,
             require_tests_doc_parity=args.require_tests_doc_parity,
             real_cases_only=args.real_cases_only,
+            security_audit=not args.no_security_audit,
+            performance_audit=not args.no_performance_audit,
             default_branch=effective_branch,
             merge_strategy=effective_merge,
             min_free_disk_gb=effective_disk_gb,
@@ -1698,7 +1702,10 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                         "total_bytes": b_report.total_bytes,
                         "max_bytes": b_report.max_bytes,
                         "chunk_count": len(b_report.chunks),
+                        "security_audit_enabled": b_report.security_audit_enabled,
                         "security_audit_required": b_report.security_audit_required,
+                        "performance_audit_enabled": b_report.performance_audit_enabled,
+                        "performance_audit_required": b_report.performance_audit_required,
                         "chunks": [
                             {
                                 "index": ch.index,
@@ -1714,6 +1721,15 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                                         "reasons": list(t.reasons),
                                     }
                                     for t in ch.security_triggers
+                                ],
+                                "performance_audit_required": ch.performance_audit_required,
+                                "performance_triggers": [
+                                    {
+                                        "category": t.category,
+                                        "path": t.path,
+                                        "reasons": list(t.reasons),
+                                    }
+                                    for t in ch.performance_triggers
                                 ],
                                 "specialist_routing": (
                                     _serialize_skill_routing(ch.specialist_routing)
@@ -1758,7 +1774,9 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
             if oversized_cnt:
                 chunk_summary += f"; {oversized_cnt} oversized"
             b_rows.append(("INFO", "chunks", chunk_summary))
-            if b_report.security_audit_required:
+            if not b_report.security_audit_enabled:
+                b_rows.append(("INFO", "security", "disabled (bar.security_audit = false)"))
+            elif b_report.security_audit_required:
                 sec_chunks = [str(ch.index) for ch in b_report.chunks if ch.security_audit_required]
                 b_rows.append(
                     (
@@ -1769,12 +1787,29 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                 )
             else:
                 b_rows.append(("INFO", "security", "no security-sensitive surfaces detected"))
+            if not b_report.performance_audit_enabled:
+                b_rows.append(("INFO", "performance", "disabled (bar.performance_audit = false)"))
+            elif b_report.performance_audit_required:
+                perf_chunks = [
+                    str(ch.index) for ch in b_report.chunks if ch.performance_audit_required
+                ]
+                b_rows.append(
+                    (
+                        "WARN",
+                        "performance",
+                        f"audit required for chunk(s): {', '.join(perf_chunks)}",
+                    )
+                )
+            else:
+                b_rows.append(("INFO", "performance", "no performance-sensitive surfaces detected"))
             for ch in b_report.chunks:
                 ch_detail = f"{ch.subsystem}: {len(ch.files)} file(s), {ch.total_bytes} bytes"
                 if ch.oversized:
                     ch_detail += " [oversized]"
                 if ch.security_audit_required:
                     ch_detail += " [security]"
+                if ch.performance_audit_required:
+                    ch_detail += " [performance]"
                 b_rows.append(("INFO", f"chunk_{ch.index}", _sanitize_terminal_text(ch_detail)))
             b_bundle_detail = (
                 str(b_report.bundle_path)
@@ -1847,6 +1882,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                 "diff_bytes": report.diff_bytes,
                 "incremental_diff_stat": report.incremental_diff_stat,
                 "incremental_diff_bytes": report.incremental_diff_bytes,
+                "security_audit_enabled": report.security_audit_enabled,
                 "security_audit_required": report.security_audit_required,
                 "security_triggers": [
                     {
@@ -1855,6 +1891,16 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                         "reasons": list(t.reasons),
                     }
                     for t in report.security_triggers
+                ],
+                "performance_audit_enabled": report.performance_audit_enabled,
+                "performance_audit_required": report.performance_audit_required,
+                "performance_triggers": [
+                    {
+                        "category": t.category,
+                        "path": t.path,
+                        "reasons": list(t.reasons),
+                    }
+                    for t in report.performance_triggers
                 ],
                 "interaction_refs": [
                     {
@@ -1911,7 +1957,9 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
             )
         )
     rows.append(("INFO", "changes", changes_detail))
-    if report.security_audit_required:
+    if not report.security_audit_enabled:
+        rows.append(("INFO", "security", "disabled (bar.security_audit = false)"))
+    elif report.security_audit_required:
         cats = list(dict.fromkeys(t.category for t in report.security_triggers))
         cats_label = ", ".join(cats)
         rows.append(
@@ -1925,6 +1973,22 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
         )
     else:
         rows.append(("INFO", "security", "no security-sensitive surfaces detected"))
+    if not report.performance_audit_enabled:
+        rows.append(("INFO", "performance", "disabled (bar.performance_audit = false)"))
+    elif report.performance_audit_required:
+        perf_cats = list(dict.fromkeys(t.category for t in report.performance_triggers))
+        perf_cats_label = ", ".join(perf_cats)
+        rows.append(
+            (
+                "WARN",
+                "performance",
+                _sanitize_terminal_text(
+                    f"audit required ({len(report.performance_triggers)} trigger(s): {perf_cats_label})"
+                ),
+            )
+        )
+    else:
+        rows.append(("INFO", "performance", "no performance-sensitive surfaces detected"))
     if report.interaction_refs:
         rows.append(
             ("INFO", "refs", f"{len(report.interaction_refs)} reference query(ies) bundled")
@@ -2439,6 +2503,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="Enable the Real Cases Only gate in .stewardkit.toml (bar.real_cases_only).",
+    )
+    p_init.add_argument(
+        "--no-security-audit",
+        action="store_true",
+        help="Disable automatic security audit triggers in .stewardkit.toml (bar.security_audit = false).",
+    )
+    p_init.add_argument(
+        "--no-performance-audit",
+        action="store_true",
+        help="Disable automatic performance audit triggers and perf_prescreen in .stewardkit.toml (bar.performance_audit = false).",
     )
     p_init.add_argument(
         "--default-branch",

@@ -1101,6 +1101,7 @@ def run_check_bar(
                 changed_paths=changed_paths,
                 repo_subpath=repo_subpath,
                 exempt_patterns=exempt_patterns,
+                include_perf_prescreen=cfg.bar.performance_audit,
             )
             checks.extend(ps_report.checks)
             prescreen_findings = ps_report.findings

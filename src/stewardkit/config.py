@@ -172,6 +172,8 @@ _BAR_KEYS = frozenset(
         "real_cases_only",
         "no_test_figures_in_docs",
         "require_tests_doc_parity",
+        "security_audit",
+        "performance_audit",
         "protected_files",
         "exempt_review_files",
     }
@@ -208,6 +210,7 @@ USER_ALLOWED_STEWARDKIT_KEYS = frozenset(
         "recommended_specialist_catalog",
         "git",
         "hygiene",
+        "bar",
         "docs",
         "projectless",
     }
@@ -221,11 +224,13 @@ USER_ALLOWED_HYGIENE_KEYS = frozenset(
         "allow_overnight_loops",
     }
 )
+USER_ALLOWED_BAR_KEYS = frozenset({"security_audit", "performance_audit"})
 USER_ALLOWED_DOCS_KEYS = frozenset({"timezone", "clock_format"})
 USER_ALLOWED_PROJECTLESS_KEYS = frozenset({"state_mode", "exclude_paths"})
 
 _USER_REPO_ONLY_STEWARDKIT_KEYS = _STEWARDKIT_KEYS - USER_ALLOWED_STEWARDKIT_KEYS
 _USER_REPO_ONLY_GIT_KEYS = _GIT_KEYS - USER_ALLOWED_GIT_KEYS
+_USER_REPO_ONLY_BAR_KEYS = _BAR_KEYS - USER_ALLOWED_BAR_KEYS
 _USER_REPO_ONLY_DOCS_KEYS = _DOCS_KEYS - USER_ALLOWED_DOCS_KEYS
 
 
@@ -967,6 +972,8 @@ class BarConfig:
     real_cases_only: bool = False
     no_test_figures_in_docs: bool = True
     require_tests_doc_parity: bool = False
+    security_audit: bool = True
+    performance_audit: bool = True
     protected_files: list[str] = field(default_factory=lambda: ["docs/intent.md"])
     exempt_review_files: list[str] = field(
         default_factory=lambda: ["docs/findings.md", "docs/nits"]
@@ -979,6 +986,10 @@ class BarConfig:
             raise ConfigError("bar.no_test_figures_in_docs must be a boolean")
         if not isinstance(self.require_tests_doc_parity, bool):
             raise ConfigError("bar.require_tests_doc_parity must be a boolean")
+        if not isinstance(self.security_audit, bool):
+            raise ConfigError("bar.security_audit must be a boolean")
+        if not isinstance(self.performance_audit, bool):
+            raise ConfigError("bar.performance_audit must be a boolean")
         self.protected_files = _validate_str_list(
             self.protected_files,
             "bar.protected_files",
@@ -1699,6 +1710,7 @@ class UserConfigData:
     wk: dict[str, Any]
     git: dict[str, Any]
     hygiene: dict[str, Any]
+    bar: dict[str, Any]
     docs: dict[str, Any]
     projectless_raw: dict[str, Any]
     projectless: ProjectlessConfig
@@ -1721,6 +1733,8 @@ class UserConfigData:
             }
         if self.hygiene:
             out["hygiene"] = dict(self.hygiene)
+        if self.bar:
+            out["bar"] = dict(self.bar)
         if self.docs:
             out["docs"] = dict(self.docs)
         if self.projectless_raw:
@@ -1879,6 +1893,7 @@ def load_user_config_data(
             wk={},
             git={},
             hygiene={},
+            bar={},
             docs={},
             projectless_raw={},
             projectless=ProjectlessConfig(),
@@ -1919,6 +1934,20 @@ def load_user_config_data(
         USER_ALLOWED_HYGIENE_KEYS,
         uc_file,
         allow_unknown=is_newer_schema,
+        warnings=warnings,
+        schema_version=schema_version,
+    )
+
+    bar_raw = wk.get("bar", {})
+    if not isinstance(bar_raw, dict):
+        raise ConfigError(f"[stewardkit.bar] in {uc_file} must be a table")
+    _check_user_table_keys(
+        bar_raw,
+        "[stewardkit.bar]",
+        USER_ALLOWED_BAR_KEYS,
+        _USER_REPO_ONLY_BAR_KEYS,
+        uc_file,
+        is_newer_schema=is_newer_schema,
         warnings=warnings,
         schema_version=schema_version,
     )
@@ -2002,6 +2031,16 @@ def load_user_config_data(
         if key in hygiene_raw:
             hygiene_valid[key] = getattr(hygiene_checked, key)
 
+    bar_checked = BarConfig(
+        security_audit=bar_raw.get("security_audit", BarConfig.security_audit),
+        performance_audit=bar_raw.get("performance_audit", BarConfig.performance_audit),
+    )
+    bar_valid: dict[str, Any] = {}
+    if "security_audit" in bar_raw:
+        bar_valid["security_audit"] = bar_checked.security_audit
+    if "performance_audit" in bar_raw:
+        bar_valid["performance_audit"] = bar_checked.performance_audit
+
     docs_checked = DocsConfig(
         timezone=docs_raw.get("timezone", DocsConfig.timezone),
         clock_format=docs_raw.get("clock_format", DocsConfig.clock_format),
@@ -2028,6 +2067,7 @@ def load_user_config_data(
         wk=wk_valid,
         git=git_valid,
         hygiene=hygiene_valid,
+        bar=bar_valid,
         docs=docs_valid,
         projectless_raw=proj_valid,
         projectless=proj_checked,
@@ -2047,6 +2087,8 @@ def dump_user_config(
     disk_check_path: str = "",
     max_followups_before_checkin: int | None = None,
     allow_overnight_loops: bool | None = None,
+    security_audit: bool | None = None,
+    performance_audit: bool | None = None,
     timezone: str = "local",
     clock_format: str = "12h",
     state_mode: str = "chat",
@@ -2092,6 +2134,14 @@ def dump_user_config(
             allow_overnight_loops
             if allow_overnight_loops is not None
             else HygieneConfig.allow_overnight_loops
+        ),
+    )
+    bar_checked = BarConfig(
+        security_audit=(
+            security_audit if security_audit is not None else BarConfig.security_audit
+        ),
+        performance_audit=(
+            performance_audit if performance_audit is not None else BarConfig.performance_audit
         ),
     )
     docs_checked = DocsConfig(timezone=timezone, clock_format=clock_format)
@@ -2145,6 +2195,13 @@ def dump_user_config(
             f"allow_overnight_loops = {_toml_bool(hygiene_checked.allow_overnight_loops)}"
         )
 
+    if security_audit is not None or performance_audit is not None:
+        lines.extend(["", "[stewardkit.bar]"])
+        if security_audit is not None:
+            lines.append(f"security_audit = {_toml_bool(bar_checked.security_audit)}")
+        if performance_audit is not None:
+            lines.append(f"performance_audit = {_toml_bool(bar_checked.performance_audit)}")
+
     lines.extend(
         [
             "",
@@ -2174,6 +2231,8 @@ def write_user_config(
     disk_check_path: str = "",
     max_followups_before_checkin: int | None = None,
     allow_overnight_loops: bool | None = None,
+    security_audit: bool | None = None,
+    performance_audit: bool | None = None,
     timezone: str = "local",
     clock_format: str = "12h",
     state_mode: str = "chat",
@@ -2193,6 +2252,8 @@ def write_user_config(
         disk_check_path=disk_check_path,
         max_followups_before_checkin=max_followups_before_checkin,
         allow_overnight_loops=allow_overnight_loops,
+        security_audit=security_audit,
+        performance_audit=performance_audit,
         timezone=timezone,
         clock_format=clock_format,
         state_mode=state_mode,
@@ -2258,6 +2319,7 @@ def _resolve_global_config(
     u_wk = user_data.wk if user_data is not None else {}
     u_git = user_data.git if user_data is not None else {}
     u_hyg = user_data.hygiene if user_data is not None else {}
+    u_bar = user_data.bar if user_data is not None else {}
     u_docs = user_data.docs if user_data is not None else {}
     u_proj_raw = user_data.projectless_raw if user_data is not None else {}
     u_proj = user_data.projectless if user_data is not None else ProjectlessConfig()
@@ -2301,6 +2363,8 @@ def _resolve_global_config(
         real_cases_only=pdef["bar.real_cases_only"],
         no_test_figures_in_docs=pdef["bar.no_test_figures_in_docs"],
         require_tests_doc_parity=pdef["bar.require_tests_doc_parity"],
+        security_audit=u_bar.get("security_audit", BarConfig.security_audit),
+        performance_audit=u_bar.get("performance_audit", BarConfig.performance_audit),
     )
     tests_cfg = TestsConfig()
 
@@ -2324,6 +2388,9 @@ def _resolve_global_config(
     ):
         if key in u_hyg:
             user_overrides.append(f"hygiene.{key}")
+    for key in ("security_audit", "performance_audit"):
+        if key in u_bar:
+            user_overrides.append(f"bar.{key}")
     for key in ("timezone", "clock_format"):
         if key in u_docs:
             user_overrides.append(f"docs.{key}")
@@ -2389,6 +2456,8 @@ def _resolve_global_config(
         "bar.real_cases_only": "profile",
         "bar.no_test_figures_in_docs": "profile",
         "bar.require_tests_doc_parity": "profile",
+        "bar.security_audit": "user" if "security_audit" in u_bar else "default",
+        "bar.performance_audit": "user" if "performance_audit" in u_bar else "default",
         "bar.protected_files": "default",
         "bar.exempt_review_files": "default",
         "docs.intent": "default",
@@ -2728,6 +2797,8 @@ def resolve_config_with_sources(
         require_tests_doc_parity=bar_raw.get(
             "require_tests_doc_parity", pdef["bar.require_tests_doc_parity"]
         ),
+        security_audit=bar_raw.get("security_audit", BarConfig.security_audit),
+        performance_audit=bar_raw.get("performance_audit", BarConfig.performance_audit),
         protected_files=bar_raw.get("protected_files", [docs_cfg.intent]),
         exempt_review_files=bar_raw.get("exempt_review_files", default_exempt),
     )
@@ -2796,6 +2867,8 @@ def resolve_config_with_sources(
         "bar.require_tests_doc_parity": (
             "shared" if "require_tests_doc_parity" in bar_raw else "profile"
         ),
+        "bar.security_audit": "shared" if "security_audit" in bar_raw else "default",
+        "bar.performance_audit": "shared" if "performance_audit" in bar_raw else "default",
         "bar.protected_files": "shared" if "protected_files" in bar_raw else "default",
         "bar.exempt_review_files": "shared" if "exempt_review_files" in bar_raw else "default",
         "docs.intent": "shared" if "intent" in docs_raw else "default",
@@ -2872,6 +2945,8 @@ def config_to_dict(cfg: WorkflowConfig) -> dict[str, Any]:
             "real_cases_only": cfg.bar.real_cases_only,
             "no_test_figures_in_docs": cfg.bar.no_test_figures_in_docs,
             "require_tests_doc_parity": cfg.bar.require_tests_doc_parity,
+            "security_audit": cfg.bar.security_audit,
+            "performance_audit": cfg.bar.performance_audit,
             "protected_files": list(cfg.bar.protected_files),
             "exempt_review_files": list(cfg.bar.exempt_review_files),
         },
@@ -2979,6 +3054,10 @@ def dump_config(cfg: WorkflowConfig, *, full: bool = False) -> str:
         lines.append(
             f"require_tests_doc_parity = {_toml_bool(cfg.bar.require_tests_doc_parity)}"
         )
+    if full or not cfg.bar.security_audit:
+        lines.append(f"security_audit = {_toml_bool(cfg.bar.security_audit)}")
+    if full or not cfg.bar.performance_audit:
+        lines.append(f"performance_audit = {_toml_bool(cfg.bar.performance_audit)}")
     lines.extend(
         [
             f"protected_files = {_toml_str_list(cfg.bar.protected_files)}",

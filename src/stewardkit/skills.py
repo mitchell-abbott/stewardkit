@@ -18,6 +18,7 @@ from stewardkit._git_utils import (
     _run_git,
     _to_repo_rel,
     _validate_git_ref,
+    detect_performance_surfaces,
     detect_security_surfaces,
 )
 from stewardkit.config import (
@@ -911,6 +912,8 @@ def infer_domains_from_paths(
     *,
     security_sensitive: bool = False,
     security_files: Sequence[str] = (),
+    performance_sensitive: bool = False,
+    performance_files: Sequence[str] = (),
     include_code_review: bool = True,
 ) -> list[tuple[str, str, tuple[str, ...]]]:
     """Deterministically map changed file paths to `(domain_label, query, matched_files)`."""
@@ -950,6 +953,22 @@ def infer_domains_from_paths(
             ("security-audit", "application security audit appsec", sec_scope)
         )
 
+    if performance_sensitive:
+        perf_unique: list[str] = []
+        seen_perf: set[str] = set()
+        for raw in performance_files:
+            if raw and raw not in seen_perf:
+                seen_perf.add(raw)
+                perf_unique.append(raw)
+        perf_scope = tuple(perf_unique) if perf_unique else tuple(unique_paths)
+        inferred.append(
+            (
+                "performance-audit",
+                "performance benchmarker optimization latency complexity",
+                perf_scope,
+            )
+        )
+
     return inferred
 
 
@@ -959,6 +978,8 @@ def match_skills_from_paths(
     *,
     security_sensitive: bool = False,
     security_files: Sequence[str] = (),
+    performance_sensitive: bool = False,
+    performance_files: Sequence[str] = (),
     include_code_review: bool = True,
     limit: int = 3,
     base_ref: str | None = None,
@@ -971,6 +992,8 @@ def match_skills_from_paths(
         paths,
         security_sensitive=security_sensitive,
         security_files=security_files,
+        performance_sensitive=performance_sensitive,
+        performance_files=performance_files,
         include_code_review=include_code_review,
     )
     domain_matches: list[DomainSkillMatch] = []
@@ -1349,10 +1372,17 @@ def match_skills_from_diff(
 
     triggers = (
         detect_security_surfaces(changed_paths, diff_text, repo_subpath=repo_subpath)
-        if changed_paths
+        if changed_paths and cfg.bar.security_audit
         else []
     )
     sec_files = tuple(dict.fromkeys(t.path for t in triggers))
+
+    perf_triggers = (
+        detect_performance_surfaces(changed_paths, diff_text, repo_subpath=repo_subpath)
+        if changed_paths and cfg.bar.performance_audit
+        else []
+    )
+    perf_files = tuple(dict.fromkeys(t.path for t in perf_triggers))
 
     inventory = discover_skills(
         repo_root=root,
@@ -1367,6 +1397,8 @@ def match_skills_from_diff(
         inventory,
         security_sensitive=bool(triggers),
         security_files=sec_files,
+        performance_sensitive=bool(perf_triggers),
+        performance_files=perf_files,
         include_code_review=True,
         limit=limit,
         base_ref=effective_base,

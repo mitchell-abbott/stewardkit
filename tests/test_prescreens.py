@@ -1216,3 +1216,113 @@ def test_prescreens_integrated_into_check_bar_sweep_prep_and_delivery(
             gh_runner=_fake_green_gh,
         )
     monkeypatch.setattr(delivery_mod, "_run_git", orig_deliv_run_git)
+
+
+def test_perf_prescreen_toggle_skips_perf_but_keeps_secret_scan_across_gates(
+    tmp_path: Path,
+) -> None:
+    home, repo = _init_git_project(tmp_path)
+    init_repo(
+        repo,
+        harnesses=["claude"],
+        require_tests_doc_parity=False,
+        security_audit=False,
+        performance_audit=False,
+        min_free_disk_gb=0.0,
+        force=True,
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "disable security and performance audit toggles")
+    _git(repo, "checkout", "-b", "feat/prescreen-toggle")
+
+    fake_secret = "ghp_" + ("ToggleSecret88Z" * 3)
+    bad_file = repo / "src" / "loader.py"
+    bad_file.write_text(
+        "from pathlib import Path\n\n"
+        f'TOKEN = "{fake_secret}"\n'
+        "def load_all(p: Path) -> str:\n"
+        '    return p.read_text(encoding="utf-8")\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "add unbounded read and secret token")
+
+    # 1. Direct run_static_prescreens(..., include_perf_prescreen=False) skips perf_prescreen
+    #    while keeping secret_scan active
+    diff_text = _git(repo, "diff", "main..HEAD")
+    ps_rep = run_static_prescreens(
+        repo,
+        diff_text=diff_text,
+        changed_paths=["src/loader.py"],
+        include_perf_prescreen=False,
+    )
+    ps_checks = {c.name: c for c in ps_rep.checks}
+    assert ps_rep.perf_findings == []
+    assert ps_checks["perf_prescreen"].status == "PASS"
+    assert ps_checks["perf_prescreen"].detail == "skipped (bar.performance_audit = false)"
+    assert ps_checks["secret_scan"].status == "FAIL"
+    assert len(ps_rep.secret_findings) == 1
+    assert fake_secret not in ps_rep.secret_findings[0].snippet
+
+    # 2. check-bar and check-delivery skip perf_prescreen when bar.performance_audit = false,
+    #    yet STILL enforce secret_scan even when bar.security_audit = false
+    def _green_gh(_cmd: object, _cwd: Path) -> subprocess.CompletedProcess[str]:
+        payload = {
+            "number": 42,
+            "state": "OPEN",
+            "isDraft": False,
+            "baseRefName": "main",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            ],
+        }
+        return subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps(payload), stderr="")
+
+    bar_rep = run_check_bar(repo, home_dir=home)
+    bar_checks = {c.name: c for c in bar_rep.checks}
+    assert bar_rep.ok is False
+    assert bar_checks["perf_prescreen"].status == "PASS"
+    assert bar_checks["perf_prescreen"].detail == "skipped (bar.performance_audit = false)"
+    assert bar_checks["secret_scan"].status == "FAIL"
+
+    deliv_rep = check_delivery(
+        repo,
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+        gh_runner=_green_gh,
+    )
+    deliv_checks = {c.name: c for c in deliv_rep.checks}
+    assert deliv_rep.ok is False
+    assert deliv_checks["perf_prescreen"].status == "PASS"
+    assert deliv_checks["perf_prescreen"].detail == "skipped (bar.performance_audit = false)"
+    assert deliv_checks["secret_scan"].status == "FAIL"
+
+    # 3. After removing the secret token (keeping unbounded read), both gates pass with perf_prescreen skipped
+    bad_file.write_text(
+        "from pathlib import Path\n\n"
+        "def load_all(p: Path) -> str:\n"
+        '    return p.read_text(encoding="utf-8")\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "remove secret token")
+
+    bar_clean = run_check_bar(repo, home_dir=home)
+    bar_clean_checks = {c.name: c for c in bar_clean.checks}
+    assert bar_clean.ok is True
+    assert bar_clean_checks["perf_prescreen"].status == "PASS"
+    assert bar_clean_checks["perf_prescreen"].detail == "skipped (bar.performance_audit = false)"
+    assert bar_clean_checks["secret_scan"].status == "PASS"
+
+    deliv_clean = check_delivery(
+        repo,
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+        gh_runner=_green_gh,
+    )
+    deliv_clean_checks = {c.name: c for c in deliv_clean.checks}
+    assert deliv_clean.ok is True
+    assert deliv_clean_checks["perf_prescreen"].status == "PASS"
+    assert deliv_clean_checks["perf_prescreen"].detail == "skipped (bar.performance_audit = false)"
+    assert deliv_clean_checks["secret_scan"].status == "PASS"

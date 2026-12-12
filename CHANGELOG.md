@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Added configurable shared audit opt-out toggles `[stewardkit.bar].security_audit` and `[stewardkit.bar].performance_audit` (both defaulting to `true` across `light`, `standard`, and `strict` profiles, omitted in minimal `.stewardkit.toml` serialization unless `false` or `--full`, exposed via `stewardkit init --no-security-audit` and `--no-performance-audit` which conflict with `--detect`, strictly locked out of `.stewardkit.local.toml`, and allowlisted in user-level `~/.config/stewardkit/config.toml` strictly for Global Mode without ever weakening Project Mode).
+- Added deterministic performance-surface detection (`detect_performance_surfaces` and `PerformanceTrigger` in `src/stewardkit/_git_utils.py`, sharing spoof-resistant LF-only `in_hunk` diff iteration with `detect_security_surfaces`): skips test and documentation paths, detects four non-test path categories (`database_query`, `parser_pipeline`, `ui_shader_render`, `build_bundle_config`), and scans added diff hunks in linear time across seven categories (`nested_loops_complexity` with per-hunk loop-indentation stack and sort-inside-loop tracking plus `itertools.product(`, `regex_scanning`, `filesystem_io`, `db_orm_query`, `network_subprocess`, `serialization_compression`, and `concurrency_locks`).
+- Integrated Performance Auditing into `stewardkit sweep-prep` (both diff-scoped and `--baseline`), `stewardkit skills match --from-diff`, and `steward-sweep`: `sweep-prep` escalates advisory `perf_prescreen` `WARN` findings (`category = "perf_prescreen"`) into `performance_audit_required = true`, renders `## Performance Audit Trigger` and per-chunk performance triggers, exposes `security_audit_enabled`, `performance_audit_enabled`, `performance_audit_required`, and `performance_triggers` in `--json` and table outputs, and routes `performance-audit` specialists (e.g., `agency-performance-benchmarker`) alongside `security-audit`.
+
+### Changed
+
+- Updated `steward-sweep`, `steward-orchestrate`, `steward-init`, `docs/intent.md`, `docs/configuration.md`, `docs/how-it-works.md`, and `README.md` to document parallel read-only Performance Auditing (`X Critical | X High | X Medium | X Low` severity tally, complexity/memory/I/O/scaling Bar findings vs. `docs/nits/performance.md` polish, fresh re-auditing to `0` kept findings before delivery, per-PR and on-demand `--baseline` scope vs. Security Auditing's mandatory pre-release all-0s gate) and the `bar.security_audit` / `bar.performance_audit` toggles.
+- Updated `run_static_prescreens` across `check-bar`, `sweep-prep`, and `check-delivery` to honor `bar.performance_audit` (skipping `perf_prescreen` cleanly as `PASS` when `false`) while keeping `secret_scan` active even when `bar.security_audit = false` (unless `--no-prescreens` is passed).
+
 ## [0.8.0] - 2026-12-12
 
 ### Added
