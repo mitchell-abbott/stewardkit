@@ -633,19 +633,20 @@ Run full environment, manifest, install, config, sync, git hygiene, test-parity,
 
 ### 10. `stewardkit sweep-prep [repo]`
 
-Run pre-sweep verification gates (including folded `check-bar` `protected_files` and `no_test_figures_in_docs`), detect security-sensitive surfaces (`security_audit_required`), bundle `(b)` interaction-surface references and embedded diff-scoped specialist routing, optionally include a Round 2+ `--prev-sha` incremental diff, opt-in `--run-tests` capture, or deterministic whole-repo baseline subsystem chunking (`--baseline [--max-bytes <N>]`), and generate a self-contained Frozen Review Handoff Bundle (or Baseline Whole-Repo Sweep Bundle) Markdown document across Project Mode and zero-footprint Global Mode (excluding `bar.exempt_review_files` via literal pathspecs with boundary-safe rename handling, detecting exempt-only zero-change exits, embedding the explicit `.git/` guardrail banner, and escaping embedded backtick fences dynamically). Fails closed in `excluded` mode, on non-git directories, on nonexistent paths, or on unborn `HEAD`.
+Run pre-sweep verification gates (including folded `check-bar` `protected_files` and `no_test_figures_in_docs` plus diff-scoped static pre-screens `secret_scan`, `python_compat`, and advisory `perf_prescreen`), detect security-sensitive surfaces (`security_audit_required`), redact any matched secrets across rendered handoff bundles while embedding a `## Static Pre-Screens` summary, bundle `(b)` interaction-surface references and embedded diff-scoped specialist routing, optionally include a Round 2+ `--prev-sha` incremental diff, opt-in `--run-tests` capture, or deterministic whole-repo baseline subsystem chunking (`--baseline [--max-bytes <N>]`), and generate a self-contained Frozen Review Handoff Bundle (or Baseline Whole-Repo Sweep Bundle) Markdown document across Project Mode and zero-footprint Global Mode (excluding `bar.exempt_review_files` via literal pathspecs with boundary-safe rename handling, detecting exempt-only zero-change exits, embedding the explicit `.git/` guardrail banner, and escaping embedded backtick fences dynamically). Fails closed in `excluded` mode, on non-git directories, on nonexistent paths, or on unborn `HEAD`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `repo` | `.` | Target repository directory (walks upward; scopes diff and `git grep` to package subdir in monorepos). |
 | `--base <ref>` | configured `git.default_branch` | Base git ref to diff against (inferred in Global Mode; under `--baseline`, forwarded to folded `protected_files` validation; rejects empty, leading-`-`, whitespace, or control-char refs). |
-| `--baseline` | `false` | Partition tracked non-exempt files (`git ls-files --stage -z`, excluding `bar.exempt_review_files` and `tests.ignore_globs`, never excluding `.stewardkit.toml` / `.stewardkit.local.toml`, flagging git `120000` symlinks and working-tree symlinks/junctions without following them) into deterministic byte-budgeted subsystem chunks paired with per-chunk security triggers and matched specialist bindings. Supports `--base <ref>` (forwarded to folded `protected_files` validation); mutually exclusive with `--prev-sha`, `--grep`, and `--no-auto-refs`. |
+| `--baseline` | `false` | Partition tracked non-exempt files (`git ls-files --stage -z`, excluding `bar.exempt_review_files` and `tests.ignore_globs`, never excluding `.stewardkit.toml` / `.stewardkit.local.toml`, flagging git `120000` symlinks and working-tree symlinks/junctions without following them) into deterministic byte-budgeted subsystem chunks paired with per-chunk security triggers and matched specialist bindings. Supports `--base <ref>` (forwarded to folded `protected_files` validation); mutually exclusive with `--prev-sha`, `--grep`, `--no-auto-refs`, and `--no-prescreens`. |
 | `--max-bytes <int>` | `100000` | Maximum byte budget per baseline chunk (positive integer; single files exceeding `--max-bytes` are isolated with `oversized: true`). Requires `--baseline`. |
 | `--prev-sha <sha>` | none | Prior review checkpoint commit/ref; embeds an exempt-filtered `## Incremental Fix Diff` (`<prev-sha>..HEAD`) alongside the full branch diff for Round 2+ re-reviews. Mutually exclusive with `--baseline`. |
 | `--allow-protected` | `false` | Downgrade folded `protected_files` violations from `FAIL` to advisory `WARN` after explicit owner approval. |
 | `--grep <pattern>` | none | Bundle fixed-string (`git grep -F -e`) repo-wide reference hits for `<pattern>` inside `## Interaction Surface & Repo-Wide References` (repeatable; rejects empty, whitespace, NUL, and newline `\n`/`\r` patterns). Mutually exclusive with `--baseline`. |
 | `--no-auto-refs` | `false` | Disable automatic changed-symbol reference lookups (still honors explicit `--grep` patterns). Mutually exclusive with `--baseline`. |
 | `--no-skills` | `false` | Skip embedded diff-scoped specialist skill routing (`## Recommended Specialist Bindings`) in the handoff bundle and JSON output. |
+| `--no-prescreens` | `false` | Skip diff-scoped static pre-screens (`secret_scan`, `python_compat`, advisory `perf_prescreen`). Mutually exclusive with `--baseline`. |
 | `--run-tests` | `false` | Strictly opt-in execution of `[stewardkit.tests].command` (or `--test-cmd`) with `shell=False`, capturing up to the last `16 KiB` of output into `## Verification & Test Run` and appending a `test_suite` check. Never auto-runs without this flag. |
 | `--test-cmd <cmd>` | configured `[stewardkit.tests].command` | Explicit test command string (parsed via `shlex.split`, executed with `shell=False`) overriding `[stewardkit.tests].command`. Requires `--run-tests`. |
 | `--test-timeout <sec>` | `300` | Timeout in seconds for `--run-tests` execution (positive integer). |
@@ -671,11 +672,14 @@ Run pre-sweep verification gates (including folded `check-bar` `protected_files`
 | 6 | `no_test_figures_in_docs` | Folded `check-bar` gate: Project Mode scans `docs.tests` for concrete test figures when `bar.no_test_figures_in_docs = true` (`FAIL` on violations; `WARN` if doc missing). Global Mode: `PASS` (`skipped`). |
 | 7 | `working_tree` | `PASS` when working tree is clean; advisory `WARN` listing uncommitted/untracked path count (`checkpoint-commit before freezing review`). |
 | 8 | `branch_target` | `PASS` on a feature branch or detached `HEAD` (and always `PASS` on any branch under `--baseline`); advisory `WARN` when currently on the base or `git.default_branch` during diff-scoped runs. |
+| 9 | `secret_scan` *(diff-scoped; skipped on zero-change exit or `--no-prescreens`)* | Static secret/credential pre-screen on non-exempt added diff lines (`FAIL` on PEM private keys, high-confidence provider tokens, or non-placeholder URL credentials with mandatory redaction in terminal, JSON, and rendered handoff bundles; zero inline ignore bypasses; `PASS` when clean). |
+| 10 | `python_compat` *(diff-scoped; skipped on zero-change exit or `--no-prescreens`)* | Parses `[project].requires-python` from `pyproject.toml` and checks changed `.py` files via `ast.parse(..., feature_version=...)` plus PEP 701 f-string backslash/same-quote checks when targeting `<3.12` (`FAIL` on syntax incompatibilities; `PASS` when compatible or skipped with no `requires-python` / no changed `.py` files). |
+| 11 | `perf_prescreen` *(diff-scoped; skipped on zero-change exit or `--no-prescreens`)* | Advisory (`WARN`-only in `v0.8.0`, never `FAIL`) static performance pre-screen on non-test/non-doc source diffs flagging nested-quantifier ReDoS regexes, unbounded whole-file reads without nearby size guards, and Python hot-loop `re.compile`/`subprocess`/`os.system` calls (`PASS` when clean). |
 | * | `test_suite` *(when `--run-tests`)* | `PASS` when the opt-in test command exits `0`; `FAIL` on non-zero exit code or timeout (`--test-timeout`). |
 
 #### JSON Output Fields (`--json`)
 
-- **Diff-scoped mode (default):** `ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `prev_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `incremental_diff_stat`, `incremental_diff_bytes`, `security_audit_required`, `security_triggers` (`[{category, path, reasons}]`), `interaction_refs` (`[{query, source, matches, truncated, timed_out}]`), `specialist_routing` (`{domains, unmatched_domains, require_specialist_skills, recommended_specialist_catalog, pause_required}` or `null`), `test_result` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `zero_change_exit`, `bundle_path`.
+- **Diff-scoped mode (default):** `ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `prev_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `incremental_diff_stat`, `incremental_diff_bytes`, `security_audit_required`, `security_triggers` (`[{category, path, reasons}]`), `interaction_refs` (`[{query, source, matches, truncated, timed_out}]`), `specialist_routing` (`{domains, unmatched_domains, require_specialist_skills, recommended_specialist_catalog, pause_required}` or `null`), `test_result` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `prescreen_findings` (`[{category, rule_id, severity, path, line, summary, snippet}]`), `zero_change_exit`, `bundle_path`.
 - **Baseline mode (`--baseline`):** `ok`, `baseline` (`true`), `mode`, `repo`, `git_toplevel`, `branch`, `head_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `total_tracked_files`, `excluded_files_count`, `total_bytes`, `max_bytes`, `chunk_count`, `security_audit_required`, `chunks` (`[{index, subsystem, files, total_bytes, oversized, security_audit_required, security_triggers, specialist_routing}]`), `test_run` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `bundle_path`.
 
 ### 11. `stewardkit skills {list, match}`
@@ -722,20 +726,21 @@ Deterministically rank installed specialist skills matching a task/domain query,
 
 ### 12. `stewardkit check-bar [repo]`
 
-Run deterministic static Bar enforcement across Project Mode and zero-footprint Global Mode, checking `bar.protected_files`, universal 27-language `tests.check_doc_readers`, and `bar.no_test_figures_in_docs`. Fails closed in `excluded` mode, on missing or non-directory repository paths, or on invalid/unresolvable explicit `--base` refs.
+Run deterministic static Bar enforcement across Project Mode and zero-footprint Global Mode, checking `bar.protected_files`, universal 27-language `tests.check_doc_readers`, `bar.no_test_figures_in_docs`, and diff-scoped static pre-screens (`secret_scan`, `python_compat`, advisory `perf_prescreen`, including bounded untracked new files in git repos). Fails closed in `excluded` mode, on missing or non-directory repository paths, or on invalid/unresolvable explicit `--base` refs.
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`; scopes `protected_files` diffs to package subdirs in monorepos). |
-| `--base <ref>` | configured `git.default_branch` | Base git ref to diff against for `protected_files` (rejects empty, leading-`-`, whitespace, control-char, or unresolvable explicit refs). |
+| `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`; scopes `protected_files` and pre-screen diffs to package subdirs in monorepos). |
+| `--base <ref>` | configured `git.default_branch` | Base git ref to diff against for `protected_files` and static pre-screens (rejects empty, leading-`-`, whitespace, control-char, or unresolvable explicit refs). |
 | `--allow-protected` | `false` | Downgrade modified `bar.protected_files` from `FAIL` to advisory `WARN` after explicit owner approval. |
+| `--no-prescreens` | `false` | Skip diff-scoped static pre-screens (`secret_scan`, `python_compat`, advisory `perf_prescreen`). |
 | `--home <dir>` | current home | Override user home directory for user-config resolution. |
 | `--json` | `false` | Emit structured JSON output. |
 
 #### Exit Codes
 
-- **`0`**: All three Bar checks returned `PASS` or advisory `WARN`.
-- **`1`**: At least one Bar check returned `FAIL`, or a fatal error occurred (`CheckBarError`, `ConfigError`, `MarkerError`, excluded/missing/non-directory repo, or invalid/unresolvable explicit `--base`).
+- **`0`**: All executed Bar and static pre-screen checks returned `PASS` or advisory `WARN`.
+- **`1`**: At least one check returned `FAIL`, or a fatal error occurred (`CheckBarError`, `ConfigError`, `MarkerError`, excluded/missing/non-directory repo, or invalid/unresolvable explicit `--base`).
 
 #### Automated Bar Checks
 
@@ -744,10 +749,13 @@ Run deterministic static Bar enforcement across Project Mode and zero-footprint 
 | 1 | `protected_files` | Project Mode only (`PASS` skipped in Global Mode or when `bar.protected_files` is empty). Inspects both committed `merge-base..HEAD` diffs (`git diff --name-status -z`, falling back to `<base>..HEAD` on disjoint histories) and staged/working-tree changes (`git status --porcelain -z --untracked-files=all`), catching renames/copies on either side, matching paths according to `git config core.ignorecase`, and preserving literal POSIX backslashes. Returns `FAIL` if any protected path changed (`WARN` with `--allow-protected`), `WARN` on non-git Project repos or unborn `HEAD`/missing default base ref (working tree still inspected), and `PASS` when clean. |
 | 2 | `doc_readers` | Runs universal 27-language doc-reader scanning (`find_doc_reader_tests`, honoring `tests.roots` and `tests.ignore_globs`) across both Project and Global modes (`PASS` when disabled via `tests.check_doc_readers = false` or zero violations; `FAIL` on doc-reader violations or parse errors). |
 | 3 | `no_test_figures_in_docs` | Project Mode only (`PASS` skipped in Global Mode or when `bar.no_test_figures_in_docs = false`). Enforces symlink containment on `docs.tests` (single file or directory, skipping `README.md` and symlinks), skips Markdown headings, fenced/inline code, and safe technical tokens (ratios like `1:1`, standards/versions like `UTF-8`/`RFC 3629`/`Python 3.11`/`v1.2`), permits ISO calendar dates (`YYYY-MM-DD`) when `bar.real_cases_only = true` (while currency, percentages, numeric quantities, assertion figures, and decimals remain flagged), and returns `FAIL` on leaked concrete test figures (`currency`, `percentage`, `iso_date`, `quantity_with_unit`, `assertion_figure`, `decimal_number`) or parse/symlink errors (`WARN` when `docs.tests` does not exist yet; `PASS` when clean). |
+| 4 | `secret_scan` *(git repos; skipped under `--no-prescreens`)* | Scans non-exempt `merge-base..HEAD`, working-tree, and bounded untracked added lines for PEM private keys, high-confidence provider tokens, and non-placeholder URL credentials with mandatory redaction (`FAIL` on matches; zero inline ignore bypasses; never exempts `.stewardkit*.toml`; `PASS` when clean). |
+| 5 | `python_compat` *(git repos; skipped under `--no-prescreens`)* | Reads `[project].requires-python` from `pyproject.toml` and verifies changed `.py` files via `ast.parse(..., feature_version=...)` plus PEP 701 f-string backslash/same-quote checks when targeting `<3.12` (`FAIL` on syntax incompatibilities; `PASS` when compatible or skipped). |
+| 6 | `perf_prescreen` *(git repos; skipped under `--no-prescreens`)* | Advisory (`WARN`-only in `v0.8.0`, never `FAIL`) static performance pre-screen on non-test/non-doc source diffs flagging nested-quantifier ReDoS regexes, unbounded whole-file reads without nearby size guards, and Python hot-loop `re.compile`/`subprocess`/`os.system` calls (`PASS` when clean). |
 
 #### JSON Output Fields (`--json`)
 
-`ok`, `mode`, `repo`, `base_ref`, `allow_protected`, `checks` (`[{name, status, detail}]`), `protected_violations` (`[path]`), `doc_readers` (`[{file, test_name, line, doc_ref, language}]`), `figure_violations` (`[{file, line, match, reason, excerpt}]`), `parse_errors`.
+`ok`, `mode`, `repo`, `base_ref`, `allow_protected`, `checks` (`[{name, status, detail}]`), `protected_violations` (`[path]`), `doc_readers` (`[{file, test_name, line, doc_ref, language}]`), `figure_violations` (`[{file, line, match, reason, excerpt}]`), `prescreen_findings` (`[{category, rule_id, severity, path, line, summary, snippet}]`), `parse_errors`.
 
 ### 13. `stewardkit scaffold-ci [repo]`
 
@@ -854,7 +862,7 @@ All four `findings` subcommands emit: `ok`, `action` (`"record"`, `"drop"`, `"co
 
 ### 15. `stewardkit check-delivery [repo]`
 
-Run the single-call Step 6 pre-delivery verification gate across Project Mode and zero-footprint Global Mode: verifies a clean working tree, feature-branch guard, git hygiene, repo sync, test parity / universal doc-reader checks, `protected_files`, `no_test_figures_in_docs`, free disk space, and (when `git.delivery_mode = "pull-request"` and `--skip-ci` is not passed) GitHub PR CI/status checks via `gh pr view`. Fails closed in `excluded` mode, on non-git directories, on missing/non-directory paths, or on invalid `--base` refs.
+Run the single-call Step 6 pre-delivery verification gate across Project Mode and zero-footprint Global Mode: verifies a clean working tree, feature-branch guard, git hygiene, repo sync, test parity / universal doc-reader checks, `protected_files`, `no_test_figures_in_docs`, diff-scoped static pre-screens (`secret_scan`, `python_compat`, advisory `perf_prescreen` on committed non-exempt `merge-base..HEAD` changes), free disk space, and (when `git.delivery_mode = "pull-request"` and `--skip-ci` is not passed) GitHub PR CI/status checks via `gh pr view`. Fails closed in `excluded` mode, on non-git directories, on missing/non-directory paths, or on invalid `--base` refs.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -867,8 +875,8 @@ Run the single-call Step 6 pre-delivery verification gate across Project Mode an
 
 #### Exit Codes
 
-- **`0`**: All nine delivery preflight checks returned `PASS` or advisory `WARN`.
-- **`1`**: At least one check returned `FAIL` (dirty working tree, on base/default branch or detached `HEAD`, git hygiene violation, sync drift, parity/doc-reader/Bar violation, insufficient disk space, or failing/pending/non-`OPEN`/draft/blocked/malformed PR CI checks), or a fatal error occurred (`DeliveryError`, `ConfigError`, `MarkerError`, excluded/non-git/missing repo, or invalid `--base`).
+- **`0`**: All executed delivery preflight and static pre-screen checks returned `PASS` or advisory `WARN`.
+- **`1`**: At least one check returned `FAIL` (dirty working tree, on base/default branch or detached `HEAD`, git hygiene violation, sync drift, parity/doc-reader/Bar violation, secret or Python compatibility pre-screen failure, insufficient disk space, or failing/pending/non-`OPEN`/draft/blocked/malformed PR CI checks), or a fatal error occurred (`DeliveryError`, `ConfigError`, `MarkerError`, excluded/non-git/missing repo, or invalid `--base`).
 
 #### Pre-Delivery Checks
 
@@ -881,12 +889,15 @@ Run the single-call Step 6 pre-delivery verification gate across Project Mode an
 | 5 | `tests_parity` | Project Mode: full `_check_tests_parity` when `bar.require_tests_doc_parity = true`, else universal 27-language doc-reader scan (`_check_doc_readers`). Global Mode: universal 27-language doc-reader scan. |
 | 6 | `protected_files` | Project Mode: `FAIL` if `bar.protected_files` changed unless `--allow-protected` downgrades to `WARN`. Global Mode: `PASS` (`skipped`). |
 | 7 | `no_test_figures_in_docs` | Project Mode: scans `docs.tests` for concrete test figures when enabled (`FAIL` on violations; `WARN` if doc missing). Global Mode: `PASS` (`skipped`). |
-| 8 | `disk_space` | Free space on `hygiene.disk_check_path` (or repo root) vs. `hygiene.min_free_disk_gb`. |
-| 9 | `ci_checks` | Fail-closed PR CI/status verification (`gh` resolution filters empty/`.` `PATH` entries on Windows and rejects binaries inside `cwd` or the repo to block CWD binary hijacking). `PASS` when `--skip-ci` is set, when `git.delivery_mode != "pull-request"`, or when an `OPEN`, non-draft PR targeting the expected base branch has a clean merge state and at least one passing `CheckRun`/`StatusContext` with zero failing or pending entries in `gh pr view --json ... statusCheckRollup`. `FAIL` on non-`OPEN` (`CLOSED`/`MERGED`) PRs, draft PRs (`isDraft` or `mergeStateStatus = DRAFT`), malformed `statusCheckRollup` payloads or non-dict entries, failing or pending checks, `DIRTY`/`UNSTABLE`/`BLOCKED` merge states, or `0` passed checks when `mergeStateStatus` is `UNKNOWN` or `BEHIND` (never merge before required checks pass). Advisory `WARN` when `0` passed checks are reported with another merge state (never `PASS`), on base-branch mismatch, missing/blocked `gh` CLI, no open PR, timeout (15s), non-zero `gh` exit, or invalid JSON. |
+| 8 | `secret_scan` *(when `HEAD` & base resolve)* | Committed non-exempt `merge-base..HEAD` diff secret/credential scan with mandatory redaction (`FAIL` on matches; zero inline ignore bypasses; `PASS` when clean). |
+| 9 | `python_compat` *(when `HEAD` & base resolve)* | Checks committed non-exempt changed `.py` files against `[project].requires-python` in `pyproject.toml` via `ast.parse(..., feature_version=...)` + PEP 701 `<3.12` checks (`FAIL` on incompatibilities; `PASS` when compatible or skipped). |
+| 10 | `perf_prescreen` *(when `HEAD` & base resolve)* | Advisory (`WARN`-only in `v0.8.0`, never `FAIL`) static performance pre-screen on committed non-test/non-doc source diffs (`PASS` when clean). |
+| 11 | `disk_space` | Free space on `hygiene.disk_check_path` (or repo root) vs. `hygiene.min_free_disk_gb`. |
+| 12 | `ci_checks` | Fail-closed PR CI/status verification (`gh` resolution filters empty/`.` `PATH` entries on Windows and rejects binaries inside `cwd` or the repo to block CWD binary hijacking). `PASS` when `--skip-ci` is set, when `git.delivery_mode != "pull-request"`, or when an `OPEN`, non-draft PR targeting the expected base branch has a clean merge state and at least one passing `CheckRun`/`StatusContext` with zero failing or pending entries in `gh pr view --json ... statusCheckRollup`. `FAIL` on non-`OPEN` (`CLOSED`/`MERGED`) PRs, draft PRs (`isDraft` or `mergeStateStatus = DRAFT`), malformed `statusCheckRollup` payloads or non-dict entries, failing or pending checks, `DIRTY`/`UNSTABLE`/`BLOCKED` merge states, or `0` passed checks when `mergeStateStatus` is `UNKNOWN` or `BEHIND` (never merge before required checks pass). Advisory `WARN` when `0` passed checks are reported with another merge state (never `PASS`), on base-branch mismatch, missing/blocked `gh` CLI, no open PR, timeout (15s), non-zero `gh` exit, or invalid JSON. |
 
 #### JSON Output Fields (`--json`)
 
-`ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `delivery_mode`, `merge_strategy`, `dirty`, `dirty_files`, `pr_number`, `pr_state`, `pr_base_ref`, `pr_merge_state`, `checks` (`[{name, status, detail}]`).
+`ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `delivery_mode`, `merge_strategy`, `dirty`, `dirty_files`, `pr_number`, `pr_state`, `pr_base_ref`, `pr_merge_state`, `checks` (`[{name, status, detail}]`), `prescreen_findings` (`[{category, rule_id, severity, path, line, summary, snippet}]`).
 
 ### 16. `stewardkit cleanup [repo]`
 

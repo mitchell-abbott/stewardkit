@@ -60,6 +60,7 @@ from stewardkit.installer import (
 )
 from stewardkit.markers import MarkerError
 from stewardkit.nits import NitsError, add_nit, archive_nits, sync_nits_github
+from stewardkit.prescreens import PrescreenFinding
 from stewardkit.scaffold_ci import ScaffoldCIError, scaffold_ci as run_scaffold_ci
 from stewardkit.skills import (
     DiffSkillRouting,
@@ -891,6 +892,18 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _serialize_prescreen_finding(finding: PrescreenFinding) -> dict[str, Any]:
+    return {
+        "category": finding.category,
+        "rule_id": finding.rule_id,
+        "severity": finding.severity,
+        "path": finding.path,
+        "line": finding.line,
+        "summary": finding.summary,
+        "snippet": finding.snippet,
+    }
+
+
 def _cmd_check_bar(args: argparse.Namespace) -> int:
     try:
         repo = find_repo_root(Path(args.repo))
@@ -901,6 +914,7 @@ def _cmd_check_bar(args: argparse.Namespace) -> int:
             repo_root=repo,
             base_ref=args.base,
             allow_protected=args.allow_protected,
+            include_prescreens=not args.no_prescreens,
             home_dir=home_dir,
         )
     except (CheckBarError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
@@ -939,6 +953,9 @@ def _cmd_check_bar(args: argparse.Namespace) -> int:
                     }
                     for fv in report.figure_violations
                 ],
+                "prescreen_findings": [
+                    _serialize_prescreen_finding(pf) for pf in report.prescreen_findings
+                ],
                 "parse_errors": list(report.parse_errors),
             }
         )
@@ -968,6 +985,15 @@ def _cmd_check_bar(args: argparse.Namespace) -> int:
                 _sanitize_terminal_text(
                     f"{fv.file}:{fv.line} [{fv.reason}] {fv.match!r} — {fv.excerpt}"
                 ),
+            )
+        )
+    for pf in report.prescreen_findings:
+        loc = f"{pf.path}:{pf.line}" if pf.line is not None else pf.path
+        rows.append(
+            (
+                pf.severity,
+                f"prescreen:{pf.category}",
+                _sanitize_terminal_text(f"{loc} [{pf.rule_id}] {pf.summary} ({pf.snippet})"),
             )
         )
     for err in report.parse_errors:
@@ -1611,6 +1637,8 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
             raise SweepPrepError("cannot combine --baseline with --grep")
         if args.baseline and args.no_auto_refs:
             raise SweepPrepError("cannot combine --baseline with --no-auto-refs")
+        if args.baseline and args.no_prescreens:
+            raise SweepPrepError("cannot combine --baseline with --no-prescreens")
 
         repo = find_repo_root(Path(args.repo))
         home_dir = (
@@ -1768,6 +1796,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
             grep_patterns=args.grep_patterns or (),
             auto_refs=not args.no_auto_refs,
             include_skills=not args.no_skills,
+            include_prescreens=not args.no_prescreens,
             run_tests=args.run_tests,
             test_cmd=args.test_cmd,
             test_timeout=args.test_timeout,
@@ -1843,6 +1872,9 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                     else None
                 ),
                 "test_result": test_payload,
+                "prescreen_findings": [
+                    _serialize_prescreen_finding(pf) for pf in report.prescreen_findings
+                ],
                 "zero_change_exit": report.zero_change_exit,
                 "bundle_path": str(report.bundle_path) if report.bundle_path is not None else None,
             }
@@ -2181,6 +2213,9 @@ def _cmd_check_delivery(args: argparse.Namespace) -> int:
                 "checks": [
                     {"name": c.name, "status": c.status, "detail": c.detail}
                     for c in report.checks
+                ],
+                "prescreen_findings": [
+                    _serialize_prescreen_finding(pf) for pf in report.prescreen_findings
                 ],
             }
         )
@@ -2758,6 +2793,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.",
     )
+    p_bar.add_argument(
+        "--no-prescreens",
+        action="store_true",
+        help="Skip static pre-screens (secret_scan, python_compat, perf_prescreen).",
+    )
     p_bar.add_argument("--home", help="Override user home directory.")
     p_bar.add_argument(
         "--json",
@@ -3066,6 +3106,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-skills",
         action="store_true",
         help="Skip embedded specialist skill routing in the handoff bundle.",
+    )
+    p_sp.add_argument(
+        "--no-prescreens",
+        action="store_true",
+        help="Skip static pre-screens (secret_scan, python_compat, perf_prescreen).",
     )
     p_sp.add_argument(
         "--run-tests",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fnmatch
 import json
 import os
@@ -14,7 +14,9 @@ import tempfile
 from typing import Any
 
 from stewardkit._git_utils import (
+    _OID_HEX_RE,
     _decode_utf8,
+    _normalize_exempt_patterns,
     _parse_porcelain_z,
     _run_git,
     _validate_git_ref,
@@ -23,6 +25,7 @@ from stewardkit.check_bar import (
     CheckBarError,
     _check_no_test_figures_gate,
     _check_protected_files,
+    _partition_diff_paths_z,
 )
 from stewardkit.config import (
     CONFIG_FILENAME,
@@ -41,6 +44,7 @@ from stewardkit.doctor import (
     _check_tests_parity,
     has_failures,
 )
+from stewardkit.prescreens import PrescreenFinding, run_static_prescreens
 from stewardkit.sweep_prep import _check_doc_readers
 
 GhRunner = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str] | None]
@@ -121,6 +125,7 @@ class DeliveryCheckReport:
     pr_state: str | None = None
     pr_base_ref: str | None = None
     pr_merge_state: str | None = None
+    prescreen_findings: list[PrescreenFinding] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -619,12 +624,108 @@ def _check_pr_ci_checks(
     )
 
 
+def _run_delivery_prescreens(
+    root: Path,
+    git_toplevel: Path,
+    *,
+    scope: str,
+    repo_subpath: str,
+    effective_base: str,
+    exempt_patterns: tuple[str, ...],
+) -> tuple[list[CheckResult], list[PrescreenFinding]]:
+    """Run static pre-screens on the committed non-exempt `merge-base..HEAD` diff."""
+    head_proc = _run_git(git_toplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    head_sha = (
+        _decode_utf8(head_proc.stdout).strip()
+        if head_proc is not None and head_proc.returncode == 0
+        else ""
+    )
+    if not head_sha or not _OID_HEX_RE.fullmatch(head_sha):
+        return [], []
+
+    base_proc = _run_git(
+        git_toplevel,
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        f"{effective_base}^{{commit}}",
+    )
+    base_sha = (
+        _decode_utf8(base_proc.stdout).strip()
+        if base_proc is not None and base_proc.returncode == 0
+        else ""
+    )
+    if not base_sha or not _OID_HEX_RE.fullmatch(base_sha):
+        return [], []
+
+    mb_proc = _run_git(git_toplevel, "merge-base", base_sha, head_sha)
+    mb_sha = (
+        _decode_utf8(mb_proc.stdout).strip()
+        if mb_proc is not None and mb_proc.returncode == 0
+        else ""
+    )
+    diff_base = mb_sha if _OID_HEX_RE.fullmatch(mb_sha) else base_sha
+    diff_range = f"{diff_base}..{head_sha}"
+
+    ns_proc = _run_git(
+        git_toplevel,
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--name-status",
+        "-z",
+        diff_range,
+        "--",
+        scope,
+    )
+    reviewable_rel: list[str] = []
+    exempt_git: list[str] = []
+    if ns_proc is not None and ns_proc.returncode == 0:
+        reviewable_rel, exempt_git = _partition_diff_paths_z(
+            _decode_utf8(ns_proc.stdout),
+            repo_subpath,
+            exempt_patterns,
+        )
+
+    diff_text = ""
+    if reviewable_rel:
+        pathspecs = ["--", scope, *(f":(exclude,literal){p}" for p in exempt_git)]
+        diff_proc = _run_git(
+            git_toplevel,
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            diff_range,
+            *pathspecs,
+        )
+        if diff_proc is not None and diff_proc.returncode == 0:
+            diff_text = _decode_utf8(diff_proc.stdout)
+
+    ps_report = run_static_prescreens(
+        root,
+        diff_text=diff_text,
+        changed_paths=reviewable_rel,
+        repo_subpath=repo_subpath,
+        exempt_patterns=exempt_patterns,
+    )
+    return ps_report.checks, ps_report.findings
+
+
 def check_delivery(
     repo_root: Path,
     *,
     base_ref: str | None = None,
     skip_ci: bool = False,
     allow_protected: bool = False,
+    include_prescreens: bool = True,
     home_dir: Path | None = None,
     disk_usage_fn: Callable[[Path], Any] | None = None,
     gh_runner: GhRunner | None = None,
@@ -789,6 +890,19 @@ def check_delivery(
     fig_check, _fig_violations = _check_no_test_figures_gate(root, cfg, [])
     checks.append(fig_check)
 
+    prescreen_findings: list[PrescreenFinding] = []
+    if include_prescreens:
+        exempt_patterns = _normalize_exempt_patterns(cfg.bar.exempt_review_files)
+        ps_checks, prescreen_findings = _run_delivery_prescreens(
+            root,
+            git_toplevel,
+            scope=scope,
+            repo_subpath=repo_subpath,
+            effective_base=effective_base,
+            exempt_patterns=exempt_patterns,
+        )
+        checks.extend(ps_checks)
+
     # 5. disk_space
     checks.append(_check_disk_space(root, cfg, disk_usage_fn=disk_usage_fn))
 
@@ -820,6 +934,7 @@ def check_delivery(
         pr_state=pr_state,
         pr_base_ref=pr_base_ref,
         pr_merge_state=pr_merge_state,
+        prescreen_findings=prescreen_findings,
     )
 
 

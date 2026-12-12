@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -22,6 +22,7 @@ from stewardkit.config import (
     ConfigError,
     WorkflowConfig,
     _is_anchored_path,
+    _is_symlink_or_junction,
     assert_contained_path,
     resolve_config_with_sources,
     resolve_path_strict_cycles,
@@ -30,11 +31,13 @@ from stewardkit.doctor import CheckResult, has_failures
 from stewardkit._git_utils import (
     _OID_HEX_RE,
     _decode_utf8,
+    _is_path_exempt,
     _normalize_exempt_patterns,
     _run_git,
     _to_repo_rel,
     _validate_git_ref,
 )
+from stewardkit.prescreens import PrescreenFinding, run_static_prescreens
 from stewardkit.test_parity import (
     DocReaderFinding,
     _collect_tests_doc_files,
@@ -72,6 +75,7 @@ class CheckBarReport:
     doc_readers: list[DocReaderFinding]
     figure_violations: list[FigureViolation]
     parse_errors: list[str]
+    prescreen_findings: list[PrescreenFinding] = field(default_factory=list)
 
 
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -706,14 +710,311 @@ def _check_no_test_figures_gate(
     )
 
 
+_MAX_UNTRACKED_DIFF_FILES = 100
+_MAX_UNTRACKED_FILE_BYTES = 256 * 1024
+_MAX_UNTRACKED_TOTAL_BYTES = 1024 * 1024
+
+
+def _partition_diff_paths_z(
+    raw: str,
+    repo_subpath: str,
+    exempt_patterns: tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    """Partition `git diff --name-status -z` into `(reviewable_rel_paths, exempt_git_paths)`."""
+    tokens = raw.split("\0")
+    reviewable_rel: list[str] = []
+    seen_rel: set[str] = set()
+    reviewable_git: set[str] = set()
+    exempt_git_candidates: list[str] = []
+
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        status = tokens[idx]
+        idx += 1
+        if not status:
+            continue
+        if status[0] in {"R", "C"}:
+            if idx + 1 >= total:
+                break
+            old_git = tokens[idx]
+            new_git = tokens[idx + 1]
+            idx += 2
+            old_rel, old_inside = _to_repo_rel(old_git, repo_subpath)
+            new_rel, new_inside = _to_repo_rel(new_git, repo_subpath)
+            is_exempt = (
+                old_inside
+                and new_inside
+                and _is_path_exempt(old_rel, exempt_patterns)
+                and _is_path_exempt(new_rel, exempt_patterns)
+            )
+            if is_exempt:
+                exempt_git_candidates.extend((old_git, new_git))
+            else:
+                reviewable_git.add(old_git)
+                reviewable_git.add(new_git)
+                if new_inside and new_rel and new_rel != "." and new_rel not in seen_rel:
+                    seen_rel.add(new_rel)
+                    reviewable_rel.append(new_rel)
+        else:
+            if idx >= total:
+                break
+            git_path = tokens[idx]
+            idx += 1
+            rel, inside = _to_repo_rel(git_path, repo_subpath)
+            is_exempt = inside and _is_path_exempt(rel, exempt_patterns)
+            if is_exempt:
+                exempt_git_candidates.append(git_path)
+            else:
+                reviewable_git.add(git_path)
+                if inside and rel and rel != "." and rel not in seen_rel:
+                    seen_rel.add(rel)
+                    reviewable_rel.append(rel)
+
+    exempt_git: list[str] = []
+    seen_ex: set[str] = set()
+    for p in exempt_git_candidates:
+        if p not in reviewable_git and p not in seen_ex:
+            seen_ex.add(p)
+            exempt_git.append(p)
+    return reviewable_rel, exempt_git
+
+
+def _parse_porcelain_untracked_z(raw: str, repo_subpath: str) -> list[tuple[str, str]]:
+    """Return `(rel_path, git_path)` pairs for untracked (`??`) files in `git status -z`."""
+    tokens = raw.split("\0")
+    untracked: list[tuple[str, str]] = []
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        entry = tokens[idx]
+        idx += 1
+        if not entry or len(entry) < 4:
+            continue
+        xy = entry[:2]
+        git_path = entry[3:]
+        if "R" in xy or "C" in xy:
+            if idx < total:
+                idx += 1
+            continue
+        if xy == "??":
+            rel, inside = _to_repo_rel(git_path, repo_subpath)
+            if inside and rel and rel != ".":
+                untracked.append((rel, git_path))
+    return untracked
+
+
+def _synthesize_untracked_diff(
+    root: Path,
+    untracked: Sequence[tuple[str, str]],
+    exempt_patterns: tuple[str, ...],
+) -> tuple[str, list[str]]:
+    """Build bounded unified-diff hunks for small regular non-symlink untracked files."""
+    chunks: list[str] = []
+    added_rel_paths: list[str] = []
+    total_bytes = 0
+
+    for rel, git_path in untracked[:_MAX_UNTRACKED_DIFF_FILES]:
+        if _is_path_exempt(rel, exempt_patterns):
+            continue
+        added_rel_paths.append(rel)
+        if total_bytes >= _MAX_UNTRACKED_TOTAL_BYTES:
+            continue
+        candidate = root / Path(rel)
+        try:
+            if _is_symlink_or_junction(candidate):
+                continue
+            contained = assert_contained_path(candidate, root, allow_symlinks=False)
+            if not contained.is_file():
+                continue
+            remaining = _MAX_UNTRACKED_TOTAL_BYTES - total_bytes
+            cap = min(_MAX_UNTRACKED_FILE_BYTES, remaining)
+            text = read_regular_utf8_bounded(contained, max_bytes=cap, nofollow=True)
+        except (ConfigError, OSError, UnicodeDecodeError):
+            continue
+        if "\x00" in text:
+            continue
+        total_bytes += len(text.encode("utf-8"))
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines = lines[:-1]
+        if not lines:
+            continue
+        header = (
+            f"diff --git a/{git_path} b/{git_path}\n"
+            f"--- /dev/null\n"
+            f"+++ b/{git_path}\n"
+            f"@@ -0,0 +1,{len(lines)} @@\n"
+        )
+        body = "".join(f"+{ln}\n" for ln in lines)
+        chunks.append(header + body)
+
+    return "".join(chunks), added_rel_paths
+
+
+def _collect_git_prescreen_inputs(
+    root: Path,
+    cfg: WorkflowConfig,
+    *,
+    explicit_base_ref: str | None,
+) -> tuple[str, list[str], str, tuple[str, ...]] | None:
+    """Collect non-exempt branch + working-tree diff and changed paths for `check-bar` prescreens."""
+    toplevel_proc = _run_git(root, "rev-parse", "--show-toplevel")
+    if toplevel_proc is None or toplevel_proc.returncode != 0:
+        return None
+    toplevel_str = _decode_utf8(toplevel_proc.stdout).strip()
+    if not toplevel_str:
+        return None
+    try:
+        git_toplevel = resolve_path_strict_cycles(Path(toplevel_str))
+        rel_sub = root.relative_to(git_toplevel)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    repo_subpath = "" if rel_sub == Path(".") else rel_sub.as_posix()
+    scope = f":(literal){repo_subpath}" if repo_subpath else "."
+    exempt_patterns = _normalize_exempt_patterns(cfg.bar.exempt_review_files)
+
+    effective_base = _validate_bar_base_ref(
+        explicit_base_ref if explicit_base_ref is not None else cfg.git.default_branch
+    )
+
+    head_proc = _run_git(git_toplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    head_sha = (
+        _decode_utf8(head_proc.stdout).strip()
+        if head_proc is not None and head_proc.returncode == 0
+        else ""
+    )
+
+    diff_target_args: list[str]
+    if not head_sha or not _OID_HEX_RE.fullmatch(head_sha):
+        if explicit_base_ref is not None:
+            base_probe = _run_git(
+                git_toplevel,
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"{effective_base}^{{commit}}",
+            )
+            if (
+                base_probe is None
+                or base_probe.returncode != 0
+                or not _OID_HEX_RE.fullmatch(_decode_utf8(base_probe.stdout).strip())
+            ):
+                raise CheckBarError(
+                    f"base ref {effective_base!r} could not be resolved; pass --base <ref>"
+                )
+        diff_target_args = ["--cached"]
+    else:
+        base_proc = _run_git(
+            git_toplevel,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{effective_base}^{{commit}}",
+        )
+        base_sha = (
+            _decode_utf8(base_proc.stdout).strip()
+            if base_proc is not None and base_proc.returncode == 0
+            else ""
+        )
+        if not base_sha or not _OID_HEX_RE.fullmatch(base_sha):
+            if explicit_base_ref is not None:
+                raise CheckBarError(
+                    f"base ref {effective_base!r} could not be resolved; pass --base <ref>"
+                )
+            diff_target_args = [head_sha]
+        else:
+            mb_proc = _run_git(git_toplevel, "merge-base", base_sha, head_sha)
+            mb_sha = (
+                _decode_utf8(mb_proc.stdout).strip()
+                if mb_proc is not None and mb_proc.returncode == 0
+                else ""
+            )
+            diff_base = mb_sha if _OID_HEX_RE.fullmatch(mb_sha) else base_sha
+            diff_target_args = [diff_base]
+
+    ns_proc = _run_git(
+        git_toplevel,
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--name-status",
+        "-z",
+        *diff_target_args,
+        "--",
+        scope,
+    )
+    reviewable_rel: list[str] = []
+    exempt_git: list[str] = []
+    if ns_proc is not None and ns_proc.returncode == 0:
+        reviewable_rel, exempt_git = _partition_diff_paths_z(
+            _decode_utf8(ns_proc.stdout),
+            repo_subpath,
+            exempt_patterns,
+        )
+
+    diff_text = ""
+    if reviewable_rel:
+        pathspecs = ["--", scope, *(f":(exclude,literal){p}" for p in exempt_git)]
+        diff_proc = _run_git(
+            git_toplevel,
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            *diff_target_args,
+            *pathspecs,
+        )
+        if diff_proc is not None and diff_proc.returncode == 0:
+            diff_text = _decode_utf8(diff_proc.stdout)
+
+    status_proc = _run_git(
+        git_toplevel,
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        "--",
+        scope,
+    )
+    if status_proc is not None and status_proc.returncode == 0:
+        untracked = _parse_porcelain_untracked_z(_decode_utf8(status_proc.stdout), repo_subpath)
+        if untracked:
+            untracked_diff, untracked_rel = _synthesize_untracked_diff(
+                root, untracked, exempt_patterns
+            )
+            if untracked_diff:
+                if diff_text and not diff_text.endswith("\n"):
+                    diff_text += "\n"
+                diff_text += untracked_diff
+            seen_rel = set(reviewable_rel)
+            for rel in untracked_rel:
+                if rel not in seen_rel:
+                    seen_rel.add(rel)
+                    reviewable_rel.append(rel)
+
+    return diff_text, reviewable_rel, repo_subpath, exempt_patterns
+
+
 def run_check_bar(
     repo_root: Path,
     *,
     base_ref: str | None = None,
     allow_protected: bool = False,
+    include_prescreens: bool = True,
     home_dir: Path | None = None,
 ) -> CheckBarReport:
-    """Run all automated Bar gates (`protected_files`, `doc_readers`, `no_test_figures_in_docs`)."""
+    """Run all automated Bar gates (`protected_files`, `doc_readers`, `no_test_figures_in_docs`, prescreens)."""
     raw_repo = Path(repo_root).expanduser()
     try:
         root = resolve_path_strict_cycles(raw_repo)
@@ -753,6 +1054,25 @@ def run_check_bar(
     fig_check, figure_violations = _check_no_test_figures_gate(root, cfg, parse_errors)
 
     checks = [prot_check, doc_check, fig_check]
+    prescreen_findings: list[PrescreenFinding] = []
+    if include_prescreens:
+        git_inputs = _collect_git_prescreen_inputs(
+            root,
+            cfg,
+            explicit_base_ref=validated_base,
+        )
+        if git_inputs is not None:
+            diff_text, changed_paths, repo_subpath, exempt_patterns = git_inputs
+            ps_report = run_static_prescreens(
+                root,
+                diff_text=diff_text,
+                changed_paths=changed_paths,
+                repo_subpath=repo_subpath,
+                exempt_patterns=exempt_patterns,
+            )
+            checks.extend(ps_report.checks)
+            prescreen_findings = ps_report.findings
+
     report_base = (
         validated_base
         if validated_base is not None
@@ -770,4 +1090,5 @@ def run_check_bar(
         doc_readers=doc_readers,
         figure_violations=figure_violations,
         parse_errors=parse_errors,
+        prescreen_findings=prescreen_findings,
     )

@@ -55,6 +55,11 @@ from stewardkit.doctor import (
     _check_tests_parity,
     has_failures,
 )
+from stewardkit.prescreens import (
+    PrescreenFinding,
+    redact_secrets_in_text,
+    run_static_prescreens,
+)
 from stewardkit.skills import (
     DiffSkillRouting,
     discover_skills,
@@ -219,6 +224,7 @@ class SweepPrepReport:
     interaction_refs: list[InteractionRef] = field(default_factory=list)
     specialist_routing: DiffSkillRouting | None = None
     test_result: TestRunResult | None = None
+    prescreen_findings: list[PrescreenFinding] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1061,8 +1067,16 @@ def render_handoff_bundle(
     interaction_refs: Sequence[InteractionRef] = (),
     specialist_routing: DiffSkillRouting | None = None,
     test_result: TestRunResult | None = None,
+    prescreen_findings: Sequence[PrescreenFinding] = (),
 ) -> str:
     """Render the self-contained Frozen Review Handoff Bundle Markdown document."""
+    has_secret_findings = any(f.category == "secret" for f in prescreen_findings)
+    safe_diff_text = redact_secrets_in_text(diff_text) if has_secret_findings else diff_text
+    safe_incremental_diff_text = (
+        redact_secrets_in_text(incremental_diff_text)
+        if has_secret_findings
+        else incremental_diff_text
+    )
     wt_label = "clean" if not dirty else f"dirty ({len(dirty_files)} paths)"
     lines: list[str] = [
         "# Frozen Review Handoff Bundle",
@@ -1122,6 +1136,27 @@ def render_handoff_bundle(
             )
     else:
         lines.append("**Security Audit Required:** no (no security-sensitive surfaces detected)")
+
+    prescreens_ran = bool(prescreen_findings) or any(
+        c.name in {"secret_scan", "python_compat", "perf_prescreen"} for c in checks
+    )
+    if prescreens_ran:
+        lines.extend(["", "## Static Pre-Screens", ""])
+        if prescreen_findings:
+            lines.append("| Severity | Category | Rule | Location | Summary | Snippet |")
+            lines.append("| --- | --- | --- | --- | --- | --- |")
+            for pf in prescreen_findings:
+                loc = f"{pf.path}:{pf.line}" if pf.line is not None else pf.path
+                lines.append(
+                    f"| {_escape_md_cell(pf.severity)} "
+                    f"| {_escape_md_cell(_render_inline_code(pf.category))} "
+                    f"| {_escape_md_cell(_render_inline_code(pf.rule_id))} "
+                    f"| {_escape_md_cell(_render_inline_code(loc))} "
+                    f"| {_escape_md_cell(pf.summary)} "
+                    f"| {_escape_md_cell(_render_inline_code(pf.snippet))} |"
+                )
+        else:
+            lines.append("_No static pre-screen findings._")
 
     if specialist_routing is not None:
         lines.extend(["", "## Recommended Specialist Bindings", ""])
@@ -1185,7 +1220,12 @@ def render_handoff_bundle(
             lines.append("- **Output:** _truncated to last 16 KiB_")
         lines.append("")
         if test_result.output_excerpt:
-            lines.append(_render_fenced_block(test_result.output_excerpt, "text"))
+            safe_test_excerpt = (
+                redact_secrets_in_text(test_result.output_excerpt)
+                if has_secret_findings
+                else test_result.output_excerpt
+            )
+            lines.append(_render_fenced_block(safe_test_excerpt, "text"))
         else:
             lines.append("_No command output._")
 
@@ -1234,8 +1274,8 @@ def render_handoff_bundle(
         if incremental_diff_stat:
             lines.append(_render_fenced_block(incremental_diff_stat, "text"))
             lines.append("")
-        if incremental_diff_text:
-            lines.append(_render_fenced_block(incremental_diff_text, "diff"))
+        if safe_incremental_diff_text:
+            lines.append(_render_fenced_block(safe_incremental_diff_text, "diff"))
         else:
             lines.append("_No non-exempt changes since previous checkpoint._")
 
@@ -1253,7 +1293,10 @@ def render_handoff_bundle(
             )
             lines.append("")
             if ref.matches:
-                lines.append(_render_fenced_block("\n".join(ref.matches), "text"))
+                ref_body = "\n".join(ref.matches)
+                if has_secret_findings:
+                    ref_body = redact_secrets_in_text(ref_body)
+                lines.append(_render_fenced_block(ref_body, "text"))
             elif ref.timed_out:
                 lines.append("_Matches omitted due to grep query timeout._")
             elif ref.truncated:
@@ -1263,10 +1306,10 @@ def render_handoff_bundle(
             lines.append("")
 
     lines.extend(["", "## Full Frozen Diff", ""])
-    if zero_change_exit or not diff_text:
+    if zero_change_exit or not safe_diff_text:
         lines.append("_No non-exempt changes (zero-change exit)._")
     else:
-        lines.append(_render_fenced_block(diff_text, "diff"))
+        lines.append(_render_fenced_block(safe_diff_text, "diff"))
 
     lines.append("")
     return "\n".join(lines)
@@ -1454,6 +1497,7 @@ def prepare_sweep(
     grep_patterns: Sequence[str] = (),
     auto_refs: bool = True,
     include_skills: bool = True,
+    include_prescreens: bool = True,
     run_tests: bool = False,
     test_cmd: str | None = None,
     test_timeout: int = 300,
@@ -1788,6 +1832,19 @@ def prepare_sweep(
     )
     security_audit_required = bool(security_triggers)
 
+    prescreen_findings: list[PrescreenFinding] = []
+    if not skip_checks and include_prescreens and not zero_change_exit:
+        prescreen_report = run_static_prescreens(
+            root,
+            diff_text=diff_text,
+            changed_paths=[cf.path for cf in reviewable_files if cf.path],
+            repo_subpath=repo_subpath,
+            exempt_patterns=exempt_patterns,
+        )
+        prescreen_findings = prescreen_report.findings
+        checks.extend(prescreen_report.checks)
+        ok = not has_failures(checks)
+
     interaction_refs = _collect_interaction_refs(
         git_toplevel,
         head_sha=head_sha,
@@ -1841,6 +1898,7 @@ def prepare_sweep(
         interaction_refs=interaction_refs,
         specialist_routing=specialist_routing,
         test_result=test_result,
+        prescreen_findings=prescreen_findings,
     )
 
     bundle_path: Path | None = None
@@ -1877,6 +1935,7 @@ def prepare_sweep(
         interaction_refs=interaction_refs,
         specialist_routing=specialist_routing,
         test_result=test_result,
+        prescreen_findings=prescreen_findings,
     )
 
 
