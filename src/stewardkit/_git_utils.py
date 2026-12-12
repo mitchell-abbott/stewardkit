@@ -132,15 +132,21 @@ class SecurityTrigger:
     reasons: tuple[str, ...]
 
 
-def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
+def _run_git(
+    cwd: Path,
+    *args: str,
+    timeout: float | None = 30.0,
+) -> subprocess.CompletedProcess[bytes] | None:
     """Run a git command with raw UTF-8 bytes captured (never invokes a shell)."""
     try:
         return subprocess.run(
             ["git", "-C", str(cwd), *args],
             capture_output=True,
             check=False,
+            shell=False,
+            timeout=timeout,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
 
 

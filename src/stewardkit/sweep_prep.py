@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import signal
@@ -17,6 +17,7 @@ import time
 from typing import Any
 
 from stewardkit._git_utils import (
+    _NON_EXEMPT_POLICY_FILENAMES,
     _OID_HEX_RE,
     _decode_utf8,
     _is_path_exempt,
@@ -59,7 +60,7 @@ from stewardkit.skills import (
     discover_skills,
     match_skills_from_paths,
 )
-from stewardkit.test_parity import find_doc_reader_tests
+from stewardkit.test_parity import _is_ignored, find_doc_reader_tests
 
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _PIPE_ESCAPE_RE = re.compile(r"(?<!\\)(\\*+)(\|)")
@@ -220,6 +221,44 @@ class SweepPrepReport:
     test_result: TestRunResult | None = None
 
 
+@dataclass(frozen=True)
+class BaselineChunk:
+    """One deterministic subsystem-grouped chunk for a baseline whole-repo sweep."""
+
+    index: int
+    subsystem: str
+    files: tuple[str, ...]
+    total_bytes: int
+    oversized: bool
+    security_audit_required: bool
+    security_triggers: tuple[SecurityTrigger, ...]
+    specialist_routing: DiffSkillRouting | None = None
+
+
+@dataclass
+class BaselineSweepReport:
+    """Structured result from `prepare_baseline_sweep`."""
+
+    ok: bool
+    mode: str
+    repo_root: Path
+    git_toplevel: Path
+    branch: str
+    head_sha: str
+    dirty: bool
+    dirty_files: list[str]
+    checks: list[CheckResult]
+    total_tracked_files: int
+    excluded_files_count: int
+    total_bytes: int
+    max_bytes: int
+    chunks: list[BaselineChunk]
+    security_audit_required: bool
+    bundle_markdown: str
+    bundle_path: Path | None = None
+    test_run: TestRunResult | None = None
+
+
 def _validate_base_ref(ref: str, *, label: str = "base ref") -> str:
     """Reject empty, option-like, whitespace, or control-char git refs."""
     return _validate_git_ref(ref, label=label, error_cls=SweepPrepError)
@@ -337,6 +376,8 @@ def _run_pre_sweep_checks(
     dirty_files: list[str],
     allow_protected: bool = False,
     disk_usage_fn: Callable[[Path], Any] | None = None,
+    baseline_mode: bool = False,
+    explicit_base_ref: str | None = None,
 ) -> list[CheckResult]:
     checks: list[CheckResult] = [
         _check_disk_space(repo_root, cfg, disk_usage_fn=disk_usage_fn),
@@ -368,11 +409,12 @@ def _run_pre_sweep_checks(
 
     checks.append(_check_git_hygiene(repo_root, cfg))
 
+    prot_base_ref = explicit_base_ref if baseline_mode else effective_base
     try:
         prot_check, _prot_violations = _check_protected_files(
             repo_root,
             cfg,
-            explicit_base_ref=effective_base,
+            explicit_base_ref=prot_base_ref,
             allow_protected=allow_protected,
         )
     except CheckBarError as exc:
@@ -393,24 +435,36 @@ def _run_pre_sweep_checks(
             )
         )
 
-    normalized_base = effective_base.removeprefix("refs/heads/")
-    if branch == normalized_base or branch == cfg.git.default_branch:
-        checks.append(
-            CheckResult(
-                "branch_target",
-                "WARN",
-                f"currently on base/default branch '{branch}' — work on a feature branch",
-            )
+    if baseline_mode:
+        baseline_branch_label = (
+            "detached HEAD" if branch == "HEAD" else f"branch '{branch}'"
         )
-    else:
-        branch_label = "detached HEAD" if branch == "HEAD" else f"feature branch '{branch}'"
         checks.append(
             CheckResult(
                 "branch_target",
                 "PASS",
-                f"{branch_label} against '{effective_base}'",
+                f"baseline sweep valid on {baseline_branch_label}",
             )
         )
+    else:
+        normalized_base = effective_base.removeprefix("refs/heads/")
+        if branch == normalized_base or branch == cfg.git.default_branch:
+            checks.append(
+                CheckResult(
+                    "branch_target",
+                    "WARN",
+                    f"currently on base/default branch '{branch}' — work on a feature branch",
+                )
+            )
+        else:
+            branch_label = "detached HEAD" if branch == "HEAD" else f"feature branch '{branch}'"
+            checks.append(
+                CheckResult(
+                    "branch_target",
+                    "PASS",
+                    f"{branch_label} against '{effective_base}'",
+                )
+            )
 
     return checks
 
@@ -902,6 +956,26 @@ def _run_opt_in_tests(
     return result, check
 
 
+_INLINE_UNICODE_CONTROLS: frozenset[int] = frozenset(
+    {
+        0x061C,  # ARABIC LETTER MARK
+        0x200E,  # LEFT-TO-RIGHT MARK
+        0x200F,  # RIGHT-TO-LEFT MARK
+        0x2028,  # LINE SEPARATOR
+        0x2029,  # PARAGRAPH SEPARATOR
+        0x202A,  # LEFT-TO-RIGHT EMBEDDING
+        0x202B,  # RIGHT-TO-LEFT EMBEDDING
+        0x202C,  # POP DIRECTIONAL FORMATTING
+        0x202D,  # LEFT-TO-RIGHT OVERRIDE
+        0x202E,  # RIGHT-TO-LEFT OVERRIDE
+        0x2066,  # LEFT-TO-RIGHT ISOLATE
+        0x2067,  # RIGHT-TO-LEFT ISOLATE
+        0x2068,  # FIRST STRONG ISOLATE
+        0x2069,  # POP DIRECTIONAL ISOLATE
+    }
+)
+
+
 def _sanitize_inline_control_chars(value: str) -> str:
     out: list[str] = []
     for ch in value:
@@ -912,8 +986,10 @@ def _sanitize_inline_control_chars(value: str) -> str:
             out.append("\\n")
         elif ch == "\t":
             out.append("\\t")
-        elif code < 0x20 or code == 0x7F:
+        elif code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F):
             out.append(f"\\x{code:02x}")
+        elif code in _INLINE_UNICODE_CONTROLS:
+            out.append(f"\\u{code:04x}")
         else:
             out.append(ch)
     return "".join(out)
@@ -1801,4 +1877,583 @@ def prepare_sweep(
         interaction_refs=interaction_refs,
         specialist_routing=specialist_routing,
         test_result=test_result,
+    )
+
+
+def _baseline_subsystem_key(rel_path: str) -> str:
+    """Compute deterministic subsystem grouping key for a repo-relative POSIX path."""
+    parts = PurePosixPath(rel_path).parts
+    if len(parts) <= 1:
+        return "(root)"
+    if parts[0] in {"src", "packages", "apps"} and len(parts) >= 3:
+        return f"{parts[0]}/{parts[1]}"
+    return parts[0]
+
+
+def _parse_ls_files_stage_z(
+    raw: str,
+    repo_subpath: str,
+) -> list[tuple[str, str]]:
+    """Parse `git ls-files --stage -z` into deduplicated `(rel_path, git_mode)` pairs."""
+    by_path: dict[str, str] = {}
+    order: list[str] = []
+    for entry in raw.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        header, git_path = entry.split("\t", 1)
+        mode = header.split(" ", 1)[0].strip()
+        if not mode or not git_path:
+            continue
+        rel, inside = _to_repo_rel(git_path, repo_subpath)
+        if not inside or not rel or rel == ".":
+            continue
+        existing_mode = by_path.get(rel)
+        if existing_mode is None:
+            by_path[rel] = mode
+            order.append(rel)
+        elif mode == "120000" and existing_mode != "120000":
+            # Prefer symlink mode if any unmerged stage is a symlink.
+            by_path[rel] = mode
+    return [(rel, by_path[rel]) for rel in order]
+
+
+def _merge_security_triggers(
+    base_triggers: Sequence[SecurityTrigger],
+    extra_triggers: Sequence[SecurityTrigger],
+) -> tuple[SecurityTrigger, ...]:
+    """Merge and deterministically sort SecurityTriggers by `(category, path)`."""
+    grouped: dict[tuple[str, str], list[str]] = {}
+    for trig in (*base_triggers, *extra_triggers):
+        bucket = grouped.setdefault((trig.category, trig.path), [])
+        for reason in trig.reasons:
+            if reason not in bucket:
+                bucket.append(reason)
+    return tuple(
+        SecurityTrigger(category=cat, path=path, reasons=tuple(reasons))
+        for (cat, path), reasons in sorted(grouped.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+    )
+
+
+def _format_chunk_specialists_summary(routing: DiffSkillRouting | None) -> str:
+    if routing is None:
+        return "_skipped_"
+    matched_names: list[str] = []
+    seen: set[str] = set()
+    for dom in routing.domains:
+        if dom.matched:
+            name = dom.matches[0].skill.name
+            if name not in seen:
+                seen.add(name)
+                matched_names.append(_render_inline_code(name))
+    if matched_names:
+        return ", ".join(matched_names)
+    if routing.unmatched_domains:
+        return "_unmatched_"
+    return "_none_"
+
+
+def render_baseline_bundle(
+    *,
+    mode: str,
+    branch: str,
+    head_sha: str,
+    dirty: bool,
+    dirty_files: Sequence[str],
+    checks: Sequence[CheckResult],
+    skip_checks: bool,
+    total_tracked_files: int,
+    excluded_files_count: int,
+    total_bytes: int,
+    max_bytes: int,
+    chunks: Sequence[BaselineChunk],
+    security_audit_required: bool,
+    test_run: TestRunResult | None = None,
+) -> str:
+    """Render the self-contained Baseline Whole-Repo Sweep Bundle Markdown document."""
+    wt_label = "clean" if not dirty else f"dirty ({len(dirty_files)} paths)"
+    lines: list[str] = [
+        "# Baseline Whole-Repo Sweep Bundle",
+        "",
+        "> Do not attempt to read .git/; review only the assigned chunk files listed below.",
+        "",
+        f"- **Mode:** {_render_inline_code(mode)}",
+        f"- **Branch:** {_render_inline_code(branch)}",
+        f"- **HEAD:** {_render_inline_code(head_sha)}",
+        f"- **Working Tree:** {wt_label}",
+        f"- **Tracked Files:** {total_tracked_files}",
+        f"- **Excluded Files:** {excluded_files_count}",
+        f"- **Total Included Bytes:** {total_bytes}",
+        f"- **Max Bytes Per Chunk:** {max_bytes}",
+        f"- **Chunks:** {len(chunks)}",
+        f"- **Security Audit Required:** {'yes' if security_audit_required else 'no'}",
+        "",
+        "## Pre-Sweep Verification",
+        "",
+    ]
+
+    if skip_checks and not checks:
+        lines.append("_Checks skipped via `--skip-checks`._")
+    else:
+        if skip_checks:
+            lines.append("_Standard pre-sweep checks skipped via `--skip-checks`._")
+            lines.append("")
+        lines.append("| Status | Check | Detail |")
+        lines.append("| --- | --- | --- |")
+        for chk in checks:
+            lines.append(
+                f"| {_escape_md_cell(chk.status)} | {_escape_md_cell(_render_inline_code(chk.name))} "
+                f"| {_escape_md_cell(chk.detail)} |"
+            )
+
+    if test_run is not None:
+        lines.extend(["", "## Verification & Test Run", ""])
+        if test_run.timed_out:
+            status_label = "TIMED OUT"
+            exit_label = "timeout"
+        elif test_run.passed:
+            status_label = "PASS"
+            exit_label = str(test_run.exit_code)
+        else:
+            status_label = "FAIL"
+            exit_label = str(test_run.exit_code)
+        cmd_str = " ".join(test_run.command)
+        lines.extend(
+            [
+                f"- **Command:** {_render_inline_code(cmd_str)}",
+                f"- **Status:** {_render_inline_code(status_label)} (exit `{exit_label}`, {test_run.duration_sec:.2f}s)",
+            ]
+        )
+        if test_run.truncated:
+            lines.append("- **Output:** _truncated to last 16 KiB_")
+        lines.append("")
+        if test_run.output_excerpt:
+            lines.append(_render_fenced_block(test_run.output_excerpt, "text"))
+        else:
+            lines.append("_No command output._")
+
+    lines.extend(["", "## Chunk Dispatch Plan", ""])
+    if not chunks:
+        lines.append("_No non-exempt tracked files to review._")
+    else:
+        lines.append(
+            "| Chunk | Subsystem | Files | Bytes | Oversized | Security Audit | Specialists |"
+        )
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for chunk in chunks:
+            spec_summary = _format_chunk_specialists_summary(chunk.specialist_routing)
+            lines.append(
+                f"| {chunk.index} "
+                f"| {_escape_md_cell(_render_inline_code(chunk.subsystem))} "
+                f"| {len(chunk.files)} "
+                f"| {chunk.total_bytes} "
+                f"| {'yes' if chunk.oversized else 'no'} "
+                f"| {'yes' if chunk.security_audit_required else 'no'} "
+                f"| {_escape_md_cell(spec_summary)} |"
+            )
+
+        for chunk in chunks:
+            safe_sub = _sanitize_inline_control_chars(chunk.subsystem)
+            lines.extend(
+                [
+                    "",
+                    f"### Chunk {chunk.index}: {_render_inline_code(safe_sub)}",
+                    "",
+                    f"- **Subsystem:** {_render_inline_code(chunk.subsystem)}",
+                    f"- **Files:** {len(chunk.files)}",
+                    f"- **Total Bytes:** {chunk.total_bytes}",
+                    f"- **Oversized:** {'yes' if chunk.oversized else 'no'}",
+                    f"- **Security Audit Required:** {'yes' if chunk.security_audit_required else 'no'}",
+                ]
+            )
+            if chunk.security_triggers:
+                lines.extend(["", "#### Security Triggers", ""])
+                lines.append("| Category | Path | Reasons |")
+                lines.append("| --- | --- | --- |")
+                for trig in chunk.security_triggers:
+                    reasons_text = "; ".join(trig.reasons)
+                    lines.append(
+                        f"| {_escape_md_cell(_render_inline_code(trig.category))} "
+                        f"| {_escape_md_cell(_render_inline_code(trig.path))} "
+                        f"| {_escape_md_cell(reasons_text)} |"
+                    )
+            if chunk.specialist_routing is not None:
+                lines.extend(["", "#### Recommended Specialist Bindings", ""])
+                if chunk.specialist_routing.domains:
+                    lines.append("| Domain | Matched Specialist | Path | Score |")
+                    lines.append("| --- | --- | --- | --- |")
+                    for dom in chunk.specialist_routing.domains:
+                        if dom.matched:
+                            top = dom.matches[0]
+                            spec_cell = _escape_md_cell(_render_inline_code(top.skill.name))
+                            path_cell = _escape_md_cell(_render_inline_code(str(top.skill.path)))
+                            score_cell = f"{top.score:.2f}"
+                        else:
+                            spec_cell = "_unmatched_"
+                            path_cell = "_none_"
+                            score_cell = "-"
+                        lines.append(
+                            f"| {_escape_md_cell(_render_inline_code(dom.domain))} "
+                            f"| {spec_cell} | {path_cell} | {score_cell} |"
+                        )
+                    if chunk.specialist_routing.unmatched_domains:
+                        unmatched_csv = ", ".join(
+                            _render_inline_code(d) for d in chunk.specialist_routing.unmatched_domains
+                        )
+                        lines.append("")
+                        if chunk.specialist_routing.pause_required:
+                            pause_msg = (
+                                f"- **Pause Required:** `require_specialist_skills = true` with "
+                                f"unmatched domain(s): {unmatched_csv}."
+                            )
+                            if chunk.specialist_routing.recommended_specialist_catalog:
+                                pause_msg += (
+                                    " Recommended catalog: "
+                                    + _render_inline_code(
+                                        chunk.specialist_routing.recommended_specialist_catalog
+                                    )
+                                )
+                            lines.append(pause_msg)
+                        else:
+                            lines.append(f"- **Unmatched Domains:** {unmatched_csv}")
+                else:
+                    lines.append("_No reviewable domains inferred._")
+
+            lines.extend(["", "#### Assigned Files", ""])
+            for rel_path in chunk.files:
+                lines.append(f"- {_render_inline_code(rel_path)}")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def prepare_baseline_sweep(
+    repo_root: Path,
+    *,
+    base_ref: str | None = None,
+    max_bytes: int = 100_000,
+    out_path: Path | str | None = None,
+    skip_checks: bool = False,
+    allow_protected: bool = False,
+    include_skills: bool = True,
+    run_tests: bool = False,
+    test_cmd: str | None = None,
+    test_timeout: int = 300,
+    home_dir: Path | None = None,
+    disk_usage_fn: Callable[[Path], Any] | None = None,
+) -> BaselineSweepReport:
+    """Deterministically partition tracked non-exempt files into subsystem baseline sweep chunks."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise SweepPrepError("max_bytes must be a positive integer")
+    if test_cmd is not None and not run_tests:
+        raise SweepPrepError("--test-cmd requires --run-tests")
+    if isinstance(test_timeout, bool) or not isinstance(test_timeout, int) or test_timeout <= 0:
+        raise SweepPrepError("test_timeout must be a positive integer")
+
+    raw_repo = Path(repo_root).expanduser()
+    try:
+        root = resolve_path_strict_cycles(raw_repo)
+    except (OSError, RuntimeError) as exc:
+        raise SweepPrepError(f"unable to resolve repository directory {repo_root}: {exc}") from exc
+    if not root.exists():
+        raise SweepPrepError(f"repository directory does not exist: {repo_root}")
+    if not root.is_dir():
+        raise SweepPrepError(f"repository path is not a directory: {root}")
+
+    resolved_home: Path | None = None
+    if home_dir is not None:
+        try:
+            resolved_home = resolve_path_strict_cycles(Path(home_dir).expanduser())
+        except (OSError, RuntimeError) as exc:
+            raise SweepPrepError(f"unable to resolve home directory {home_dir}: {exc}") from exc
+    cfg, _sources = resolve_config_with_sources(root, home_dir=resolved_home)
+    if cfg.mode == "excluded":
+        raise SweepPrepError(
+            "directory is excluded by user config (projectless.exclude_paths)"
+        )
+
+    validated_base_ref: str | None = None
+    if base_ref is not None:
+        validated_base_ref = _validate_base_ref(base_ref)
+    effective_base = (
+        validated_base_ref if validated_base_ref is not None else cfg.git.default_branch
+    )
+
+    toplevel_proc = _run_git(root, "rev-parse", "--show-toplevel")
+    if toplevel_proc is None or toplevel_proc.returncode != 0:
+        raise SweepPrepError("not a git repository")
+    toplevel_str = _decode_utf8(toplevel_proc.stdout).strip()
+    if not toplevel_str:
+        raise SweepPrepError("not a git repository")
+    try:
+        git_toplevel = resolve_path_strict_cycles(Path(toplevel_str))
+    except (OSError, RuntimeError) as exc:
+        raise SweepPrepError(f"unable to resolve git toplevel {toplevel_str}: {exc}") from exc
+
+    try:
+        rel_sub = root.relative_to(git_toplevel)
+    except ValueError as exc:
+        raise SweepPrepError(
+            f"repository path {root} is outside git worktree {git_toplevel}"
+        ) from exc
+    repo_subpath = "" if rel_sub == Path(".") else rel_sub.as_posix()
+    scope = f":(literal){repo_subpath}" if repo_subpath else "."
+
+    head_proc = _run_git(git_toplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if head_proc is None or head_proc.returncode != 0 or not _decode_utf8(head_proc.stdout).strip():
+        raise SweepPrepError("HEAD has no commits yet")
+    head_sha = _decode_utf8(head_proc.stdout).strip()
+    if not _OID_HEX_RE.fullmatch(head_sha):
+        raise SweepPrepError(f"unexpected HEAD commit OID: {head_sha!r}")
+
+    branch_proc = _run_git(git_toplevel, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = (
+        _decode_utf8(branch_proc.stdout).strip()
+        if branch_proc is not None and branch_proc.returncode == 0
+        else "HEAD"
+    ) or "HEAD"
+
+    status_proc = _run_git(
+        git_toplevel,
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain",
+        "-z",
+        "--",
+        scope,
+    )
+    if status_proc is None or status_proc.returncode != 0:
+        err_msg = (
+            _decode_utf8(status_proc.stderr).strip()
+            if status_proc is not None
+            else "git unavailable"
+        )
+        raise SweepPrepError(f"unable to inspect git working tree status: {err_msg}")
+    dirty_files = _parse_porcelain_z(_decode_utf8(status_proc.stdout), repo_subpath)
+    dirty = bool(dirty_files)
+
+    if skip_checks:
+        checks: list[CheckResult] = []
+    else:
+        checks = _run_pre_sweep_checks(
+            root,
+            cfg,
+            branch=branch,
+            effective_base=effective_base,
+            dirty=dirty,
+            dirty_files=dirty_files,
+            allow_protected=allow_protected,
+            disk_usage_fn=disk_usage_fn,
+            baseline_mode=True,
+            explicit_base_ref=validated_base_ref,
+        )
+
+    test_run: TestRunResult | None = None
+    if run_tests:
+        test_run, test_check = _run_opt_in_tests(
+            root,
+            cfg,
+            test_cmd=test_cmd,
+            test_timeout=test_timeout,
+        )
+        checks.append(test_check)
+
+    ok = not has_failures(checks)
+
+    ls_proc = _run_git(
+        git_toplevel,
+        "-c",
+        "core.quotepath=false",
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        scope,
+    )
+    if ls_proc is None or ls_proc.returncode != 0:
+        err_msg = (
+            _decode_utf8(ls_proc.stderr).strip() if ls_proc is not None else "git unavailable"
+        )
+        raise SweepPrepError(f"unable to list tracked files: {err_msg}")
+
+    tracked = _parse_ls_files_stage_z(_decode_utf8(ls_proc.stdout), repo_subpath)
+    total_tracked_files = len(tracked)
+    exempt_patterns = _normalize_exempt_patterns(cfg.bar.exempt_review_files)
+
+    excluded_files_count = 0
+    by_subsystem: dict[str, list[tuple[str, int]]] = {}
+    symlink_triggers_by_path: dict[str, list[str]] = {}
+    total_bytes = 0
+
+    for rel_path, git_mode in tracked:
+        posix_name = PurePosixPath(rel_path).name
+        is_policy_file = posix_name.lower() in _NON_EXEMPT_POLICY_FILENAMES
+        if _is_path_exempt(rel_path, exempt_patterns) or (
+            not is_policy_file and _is_ignored(rel_path, posix_name, cfg.tests.ignore_globs)
+        ):
+            excluded_files_count += 1
+            continue
+
+        if git_mode == "160000":
+            # Git submodule gitlink — skip non-regular entry safely.
+            continue
+
+        full_path = root / Path(rel_path)
+        if git_mode == "120000":
+            symlink_triggers_by_path.setdefault(rel_path, []).append(
+                "tracked git symlink (mode 120000)"
+            )
+            size = 0
+        else:
+            try:
+                contained = assert_contained_path(full_path, root, allow_symlinks=False)
+            except ConfigError:
+                symlink_triggers_by_path.setdefault(rel_path, []).append(
+                    "working tree path traverses or is a symlink/junction"
+                )
+                size = 0
+            else:
+                try:
+                    is_link = _is_symlink_or_junction(contained)
+                except OSError:
+                    continue
+                if is_link:
+                    symlink_triggers_by_path.setdefault(rel_path, []).append(
+                        "working tree path is a symlink or junction"
+                    )
+                    size = 0
+                else:
+                    try:
+                        st = os.lstat(contained)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(st.st_mode):
+                        symlink_triggers_by_path.setdefault(rel_path, []).append(
+                            "working tree path is a symlink or junction"
+                        )
+                        size = 0
+                    elif not stat.S_ISREG(st.st_mode):
+                        continue
+                    else:
+                        size = int(st.st_size)
+
+        subsystem = _baseline_subsystem_key(rel_path)
+        by_subsystem.setdefault(subsystem, []).append((rel_path, size))
+        total_bytes += size
+
+    inventory = (
+        discover_skills(
+            repo_root=root,
+            home_dir=resolved_home,
+            include_managed=False,
+        )
+        if include_skills
+        else None
+    )
+
+    raw_chunks: list[tuple[str, tuple[str, ...], int, bool]] = []
+    for subsystem in sorted(by_subsystem):
+        entries = sorted(by_subsystem[subsystem], key=lambda item: item[0])
+        cur_files: list[str] = []
+        cur_bytes = 0
+        for rel_path, size in entries:
+            if size > max_bytes:
+                if cur_files:
+                    raw_chunks.append((subsystem, tuple(cur_files), cur_bytes, False))
+                    cur_files = []
+                    cur_bytes = 0
+                raw_chunks.append((subsystem, (rel_path,), size, True))
+                continue
+            if cur_files and cur_bytes + size > max_bytes:
+                raw_chunks.append((subsystem, tuple(cur_files), cur_bytes, False))
+                cur_files = [rel_path]
+                cur_bytes = size
+            else:
+                cur_files.append(rel_path)
+                cur_bytes += size
+        if cur_files:
+            raw_chunks.append((subsystem, tuple(cur_files), cur_bytes, False))
+
+    chunks: list[BaselineChunk] = []
+    for idx, (subsystem, file_tuple, chunk_bytes, oversized) in enumerate(raw_chunks, start=1):
+        path_triggers = detect_security_surfaces(file_tuple)
+        extra_symlink_triggers = [
+            SecurityTrigger(
+                category="filesystem_symlink",
+                path=p,
+                reasons=tuple(symlink_triggers_by_path[p]),
+            )
+            for p in file_tuple
+            if p in symlink_triggers_by_path
+        ]
+        merged_triggers = _merge_security_triggers(path_triggers, extra_symlink_triggers)
+        chunk_sec_required = bool(merged_triggers)
+
+        chunk_routing: DiffSkillRouting | None = None
+        if inventory is not None:
+            sec_files = tuple(dict.fromkeys(t.path for t in merged_triggers))
+            chunk_routing = match_skills_from_paths(
+                file_tuple,
+                inventory,
+                security_sensitive=chunk_sec_required,
+                security_files=sec_files,
+                include_code_review=True,
+                limit=3,
+            )
+
+        chunks.append(
+            BaselineChunk(
+                index=idx,
+                subsystem=subsystem,
+                files=file_tuple,
+                total_bytes=chunk_bytes,
+                oversized=oversized,
+                security_audit_required=chunk_sec_required,
+                security_triggers=merged_triggers,
+                specialist_routing=chunk_routing,
+            )
+        )
+
+    overall_security_required = any(c.security_audit_required for c in chunks)
+
+    bundle_markdown = render_baseline_bundle(
+        mode=cfg.mode,
+        branch=branch,
+        head_sha=head_sha,
+        dirty=dirty,
+        dirty_files=dirty_files,
+        checks=checks,
+        skip_checks=skip_checks,
+        total_tracked_files=total_tracked_files,
+        excluded_files_count=excluded_files_count,
+        total_bytes=total_bytes,
+        max_bytes=max_bytes,
+        chunks=chunks,
+        security_audit_required=overall_security_required,
+        test_run=test_run,
+    )
+
+    bundle_path: Path | None = None
+    if out_path is not None:
+        bundle_path = _write_bundle_safely(out_path, root, bundle_markdown)
+
+    return BaselineSweepReport(
+        ok=ok,
+        mode=cfg.mode,
+        repo_root=root,
+        git_toplevel=git_toplevel,
+        branch=branch,
+        head_sha=head_sha,
+        dirty=dirty,
+        dirty_files=dirty_files,
+        checks=checks,
+        total_tracked_files=total_tracked_files,
+        excluded_files_count=excluded_files_count,
+        total_bytes=total_bytes,
+        max_bytes=max_bytes,
+        chunks=chunks,
+        security_audit_required=overall_security_required,
+        bundle_markdown=bundle_markdown,
+        bundle_path=bundle_path,
+        test_run=test_run,
     )

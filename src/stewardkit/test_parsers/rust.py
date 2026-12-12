@@ -14,6 +14,7 @@ from stewardkit.test_parsers._c_family import (
     skip_balanced,
     tokenize_c_family,
 )
+from stewardkit.test_parsers._doc_readers import read_regular_utf8_bounded
 
 _RUST_LEXER_CONFIG = LexerConfig(
     nested_block_comments=True,
@@ -47,8 +48,8 @@ def is_rust_test_file(path: Path, rel_posix: str) -> bool:
     if "tests" in parts and fname not in _RUST_NON_TEST_MOD_NAMES:
         return True
     try:
-        content = path.read_text(encoding="utf-8", errors="replace")
-    except (OSError, UnicodeDecodeError):
+        content = read_regular_utf8_bounded(path, nofollow=True)
+    except (OSError, ValueError):
         return False
     return bool(_RUST_TEST_ATTR_RE.search(content))
 

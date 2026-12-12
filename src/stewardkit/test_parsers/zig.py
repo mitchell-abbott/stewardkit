@@ -10,6 +10,7 @@ from stewardkit.test_parsers._c_family import (
     LexerConfig,
     tokenize_c_family,
 )
+from stewardkit.test_parsers._doc_readers import read_regular_utf8_bounded
 
 _ZIG_LEXER_CONFIG = LexerConfig(
     block_comments=False,
@@ -36,8 +37,8 @@ def is_zig_test_file(path: Path, rel_posix: str) -> bool:
     if any(part in _ZIG_TEST_DIR_NAMES for part in parts):
         return True
     try:
-        content = path.read_text(encoding="utf-8", errors="replace")
-    except (OSError, UnicodeDecodeError):
+        content = read_regular_utf8_bounded(path, nofollow=True)
+    except (OSError, ValueError):
         return False
     return bool(_ZIG_TEST_DECL_RE.search(content))
 
