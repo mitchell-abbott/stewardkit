@@ -17,9 +17,11 @@ from stewardkit._time_utils import format_configured_timestamp
 from stewardkit.config import (
     ConfigError,
     _atomic_write_text,
+    _is_anchored_path,
     _is_symlink_or_junction,
     _validate_rel_path,
     assert_contained_path,
+    external_state_base,
     external_state_dir,
     load_config,
     resolve_config_with_sources,
@@ -51,9 +53,24 @@ _LIFECYCLE_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 _CATEGORY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
-_RESERVED_NIT_CATEGORIES: frozenset[str] = frozenset({"readme", "archive", "nits"})
+_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+_RESERVED_NIT_CATEGORIES: frozenset[str] = (
+    frozenset({"readme", "archive", "nits"}) | _WINDOWS_RESERVED_STEMS
+)
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)(\\*+)(\|)")
-_CELL_LINE_BREAK_RE = re.compile(r"[\r\n\v\f\x85\u2028\u2029]++")
+_CELL_LINE_BREAK_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]++")
+_DISALLOWED_MD_CTRL_RE = re.compile(
+    r"[\x01-\x08\x0e-\x1b\x1f\x7f-\x84\x86-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]++"
+)
 _BACKTICK_RUN_RE = re.compile(r"`++")
 
 CommandRunner = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
@@ -287,9 +304,19 @@ def _format_md_table_row(cells: Sequence[str]) -> str:
     return "| " + " | ".join(cells) + " |"
 
 
+def _split_lf_lines(text: str) -> list[str]:
+    """Split text strictly on LF/CRLF/CR line endings (never C0/Unicode separators)."""
+    if not text:
+        return []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    return normalized.split("\n")
+
+
 def parse_nits_text(text: str, *, path: Path, rel_posix: str, category: str) -> NitsFile:
     """Parse a categorized nits Markdown document (3-column or 4-column table in any column order)."""
-    lines = [ln.rstrip("\r") for ln in text.splitlines()]
+    lines = _split_lf_lines(text)
     total = len(lines)
 
     table_start: int | None = None
@@ -659,7 +686,7 @@ def archive_nits(
 
         if not dry_run:
             if archive_changed:
-                archive_dir.mkdir(parents=True, exist_ok=True)
+                _mkdir_contained_no_symlinks(archive_dir, anchor=root, error_cls=ConfigError)
                 _atomic_write_text(arch_path, render_nits_file(archive_doc, force_issue_col=force_archive_four))
             _atomic_write_text(fpath, render_nits_file(active))
 
@@ -1205,12 +1232,13 @@ def _sanitize_md_cell_input(
     required: bool = True,
     error_cls: type[Exception] = NitsError,
 ) -> str:
-    """Validate cell text (no NUL bytes, collapse line breaks to spaces, strip)."""
+    """Validate cell text (no NUL bytes, collapse line breaks to spaces, strip control/BiDi chars)."""
     if not isinstance(value, str):
         raise error_cls(f"{field_name} must be a string")
     if "\x00" in value:
         raise error_cls(f"{field_name} must not contain NUL bytes")
-    cleaned = _CELL_LINE_BREAK_RE.sub(" ", value).strip()
+    cleaned = _CELL_LINE_BREAK_RE.sub(" ", value)
+    cleaned = _DISALLOWED_MD_CTRL_RE.sub("", cleaned).strip()
     if required and not cleaned:
         raise error_cls(f"{field_name} must be non-empty")
     return cleaned
@@ -1262,73 +1290,206 @@ def _has_logged_provenance(note: str) -> bool:
     return inner.startswith("logged ") or ", logged " in inner
 
 
-def _assert_contained_maybe_uncreated(target: Path, container: Path) -> Path:
-    """Verify `target` stays inside `container` with no symlinks/junctions, even before `container` exists."""
-    raw_container = Path(container).expanduser()
-    # Walk from deepest existing ancestor of `container` down to `container` rejecting symlinks/junctions
-    chain: list[Path] = []
-    cur = raw_container
+def _relative_parts_lexical(child: Path, bases: Sequence[Path]) -> tuple[str, ...] | None:
+    """Return lexical path parts of `child` relative to the first matching `base`, or `None`."""
+    for base in bases:
+        try:
+            return child.relative_to(base).parts
+        except ValueError:
+            continue
+    return None
+
+
+def _ensure_anchor_dir(raw_anchor: Path, *, error_cls: type[Exception]) -> Path:
+    """Ensure `raw_anchor` exists as a directory without traversing symlinks in uncreated segments."""
+    if raw_anchor.exists():
+        if not raw_anchor.is_dir():
+            raise error_cls(f"state anchor is not a directory: {raw_anchor}")
+        try:
+            return resolve_path_strict_cycles(raw_anchor)
+        except (OSError, RuntimeError) as exc:
+            raise error_cls(f"unable to resolve state anchor {raw_anchor}: {exc}") from exc
+
+    to_create: list[Path] = []
+    cur = raw_anchor
     while True:
-        if _is_symlink_or_junction(cur):
-            raise ConfigError(
-                f"refusing to traverse or modify symlink or junction: {cur}"
-            )
+        try:
+            is_link = _is_symlink_or_junction(cur)
+        except OSError as exc:
+            raise error_cls(f"unable to inspect state anchor component {cur}: {exc}") from exc
+        if is_link:
+            raise error_cls(f"refusing to traverse or modify symlink or junction: {cur}")
         if cur.exists():
             if not cur.is_dir():
-                raise ConfigError(f"state container ancestor is not a directory: {cur}")
+                raise error_cls(f"state anchor ancestor is not a directory: {cur}")
             break
+        to_create.append(cur)
         parent = cur.parent
         if parent == cur:
             break
-        chain.append(cur)
         cur = parent
-    for ancestor in reversed(chain):
-        if _is_symlink_or_junction(ancestor):
-            raise ConfigError(
-                f"refusing to traverse or modify symlink or junction: {ancestor}"
-            )
 
-    if raw_container.exists():
-        return assert_contained_path(target, raw_container, allow_symlinks=False)
+    for seg in reversed(to_create):
+        try:
+            if _is_symlink_or_junction(seg):
+                raise error_cls(f"refusing to traverse or modify symlink or junction: {seg}")
+            seg.mkdir(exist_ok=True)
+            if _is_symlink_or_junction(seg):
+                raise error_cls(f"refusing to traverse or modify symlink or junction: {seg}")
+            if not seg.is_dir():
+                raise error_cls(f"state anchor component is not a directory: {seg}")
+        except OSError as exc:
+            raise error_cls(f"unable to create state anchor directory {seg}: {exc}") from exc
 
     try:
-        container_resolved = resolve_path_strict_cycles(raw_container)
+        return resolve_path_strict_cycles(raw_anchor)
     except (OSError, RuntimeError) as exc:
-        raise ConfigError(f"unable to resolve state container {container}: {exc}") from exc
+        raise error_cls(f"unable to resolve state anchor {raw_anchor}: {exc}") from exc
+
+
+def _assert_contained_maybe_uncreated(
+    target: Path,
+    container: Path,
+    *,
+    anchor: Path | None = None,
+    error_cls: type[Exception] = NitsError,
+) -> Path:
+    """Verify `target` stays inside `container` and `anchor` with no symlinks/junctions.
+
+    Walks downward component-by-component from the resolved `anchor` through every
+    intermediate path component of `container` and `target`, checking
+    `_is_symlink_or_junction` on every component before any resolution or `mkdir`.
+    """
+    raw_anchor = Path(anchor if anchor is not None else container).expanduser()
+    try:
+        if not raw_anchor.exists() and _is_symlink_or_junction(raw_anchor):
+            raise error_cls(f"refusing to traverse or modify symlink or junction: {raw_anchor}")
+    except OSError as exc:
+        raise error_cls(f"unable to inspect state anchor {raw_anchor}: {exc}") from exc
+
+    try:
+        anchor_resolved = resolve_path_strict_cycles(raw_anchor)
+    except (OSError, RuntimeError) as exc:
+        raise error_cls(f"unable to resolve state anchor {raw_anchor}: {exc}") from exc
+    if anchor_resolved.exists() and not anchor_resolved.is_dir():
+        raise error_cls(f"state anchor is not a directory: {anchor_resolved}")
+
+    raw_container = Path(container).expanduser()
+    container_rel = _relative_parts_lexical(raw_container, (anchor_resolved, raw_anchor))
+    if container_rel is None:
+        raise error_cls(f"state container {container} escapes anchor {anchor_resolved}")
+
+    cur = anchor_resolved
+    for part in container_rel:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            cur = cur.parent
+            if not cur.is_relative_to(anchor_resolved):
+                raise error_cls(f"state container {container} escapes anchor {anchor_resolved}")
+            continue
+        cur = cur / part
+        try:
+            is_link = _is_symlink_or_junction(cur)
+        except OSError as exc:
+            raise error_cls(f"unable to inspect path component {cur}: {exc}") from exc
+        if is_link:
+            raise error_cls(f"refusing to traverse or modify symlink or junction: {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise error_cls(f"state container component is not a directory: {cur}")
+
+    walked_container = cur
 
     raw_target = Path(target).expanduser()
-    rel_parts: tuple[str, ...] | None = None
-    for base in (raw_container, container_resolved):
-        try:
-            rel_parts = raw_target.relative_to(base).parts
-            break
-        except ValueError:
-            continue
-    if rel_parts is None:
-        raise ConfigError(f"path {target} escapes state container {container_resolved}")
+    if not _is_anchored_path(target) and not _is_anchored_path(raw_target):
+        target_rel: tuple[str, ...] | None = raw_target.parts
+    else:
+        target_rel = _relative_parts_lexical(raw_target, (walked_container, raw_container))
+    if target_rel is None:
+        raise error_cls(f"path {target} escapes state container {walked_container}")
 
-    walk = container_resolved
+    target_parts = [p for p in target_rel if p not in {"", "."}]
+    cur = walked_container
+    for idx, part in enumerate(target_parts):
+        if part == "..":
+            cur = cur.parent
+            if not cur.is_relative_to(walked_container) or not cur.is_relative_to(anchor_resolved):
+                raise error_cls(f"path {target} escapes state container {walked_container}")
+            continue
+        cur = cur / part
+        try:
+            is_link = _is_symlink_or_junction(cur)
+        except OSError as exc:
+            raise error_cls(f"unable to inspect path component {cur}: {exc}") from exc
+        if is_link:
+            raise error_cls(f"refusing to traverse or modify symlink or junction: {cur}")
+        is_last = idx == len(target_parts) - 1
+        if not is_last and cur.exists() and not cur.is_dir():
+            raise error_cls(f"path component is not a directory: {cur}")
+
+    try:
+        resolved = resolve_path_strict_cycles(cur)
+    except (OSError, RuntimeError) as exc:
+        raise error_cls(f"unable to resolve path {target}: {exc}") from exc
+    if not resolved.is_relative_to(walked_container) or not resolved.is_relative_to(anchor_resolved):
+        raise error_cls(f"path {target} resolves outside state container {walked_container}")
+    return resolved
+
+
+def _mkdir_contained_no_symlinks(
+    directory: Path,
+    *,
+    anchor: Path,
+    error_cls: type[Exception] = NitsError,
+) -> Path:
+    """Create `directory` downward from `anchor` one component at a time, rejecting symlinks/junctions."""
+    raw_anchor = Path(anchor).expanduser()
+    anchor_resolved = _ensure_anchor_dir(raw_anchor, error_cls=error_cls)
+
+    raw_dir = Path(directory).expanduser()
+    if not _is_anchored_path(directory) and not _is_anchored_path(raw_dir):
+        rel_parts: tuple[str, ...] | None = raw_dir.parts
+    else:
+        rel_parts = _relative_parts_lexical(raw_dir, (anchor_resolved, raw_anchor))
+    if rel_parts is None:
+        raise error_cls(f"directory {directory} escapes anchor {anchor_resolved}")
+
+    cur = anchor_resolved
     for part in rel_parts:
         if part in {"", "."}:
             continue
         if part == "..":
-            walk = walk.parent
-            if not walk.is_relative_to(container_resolved):
-                raise ConfigError(f"path {target} escapes state container {container_resolved}")
+            cur = cur.parent
+            if not cur.is_relative_to(anchor_resolved):
+                raise error_cls(f"directory {directory} escapes anchor {anchor_resolved}")
             continue
-        walk = walk / part
-        if _is_symlink_or_junction(walk):
-            raise ConfigError(
-                f"refusing to traverse or modify symlink or junction: {walk}"
-            )
+        cur = cur / part
+        try:
+            is_link = _is_symlink_or_junction(cur)
+        except OSError as exc:
+            raise error_cls(f"unable to inspect directory component {cur}: {exc}") from exc
+        if is_link:
+            raise error_cls(f"refusing to traverse or modify symlink or junction: {cur}")
+        if not cur.exists():
+            try:
+                cur.mkdir(exist_ok=True)
+            except OSError as exc:
+                raise error_cls(f"unable to create directory {cur}: {exc}") from exc
+        try:
+            is_link_after = _is_symlink_or_junction(cur)
+        except OSError as exc:
+            raise error_cls(f"unable to inspect directory component {cur}: {exc}") from exc
+        if is_link_after:
+            raise error_cls(f"refusing to traverse or modify symlink or junction: {cur}")
+        if not cur.is_dir():
+            raise error_cls(f"path component is not a directory: {cur}")
 
     try:
-        resolved = resolve_path_strict_cycles(walk)
-    except (OSError, RuntimeError) as exc:
-        raise ConfigError(f"unable to resolve path {target}: {exc}") from exc
-    if not resolved.is_relative_to(container_resolved):
-        raise ConfigError(f"path {target} resolves outside state container {container_resolved}")
-    return resolved
+        return assert_contained_path(cur, anchor_resolved, allow_symlinks=False)
+    except ConfigError as exc:
+        if error_cls is ConfigError:
+            raise
+        raise error_cls(str(exc)) from exc
 
 
 def _format_row_for_nits_file(nits_file: NitsFile, row: NitRow, *, force_issue_col: bool) -> str:
@@ -1369,7 +1530,7 @@ def add_nit(
     if not _CATEGORY_NAME_RE.fullmatch(cat) or cat in _RESERVED_NIT_CATEGORIES:
         raise NitsError(
             f"invalid nit category {category!r}: must match ^[a-z0-9][a-z0-9_-]{{0,48}}$ "
-            "and must not be a reserved name (readme, archive, nits)"
+            "and must not be a reserved name (readme, archive, nits, or Windows device names)"
         )
 
     clean_location = _sanitize_md_cell_input(location, "location", required=True)
@@ -1403,10 +1564,8 @@ def add_nit(
     if cfg.mode == "excluded":
         raise NitsError("repository is excluded from stewardkit (projectless.exclude_paths)")
 
-    if branch is None:
-        effective_branch = _detect_current_git_branch(root)
-    else:
-        effective_branch = _sanitize_md_cell_input(branch, "branch", required=False)
+    raw_branch = _detect_current_git_branch(root) if branch is None else branch
+    effective_branch = _sanitize_md_cell_input(raw_branch, "branch", required=False)
 
     timestamp = format_configured_timestamp(cfg.docs.timezone, cfg.docs.clock_format, now=now)
     if _has_logged_provenance(clean_note):
@@ -1444,12 +1603,23 @@ def add_nit(
                 mode="global",
                 state_mode="chat",
             )
+        state_base = external_state_base(home_dir=home_dir)
         ext_root = external_state_dir(root, home=home_dir)
-        abs_dir = _assert_contained_maybe_uncreated(ext_root / "nits", ext_root)
+        abs_dir = _assert_contained_maybe_uncreated(
+            ext_root / "nits",
+            ext_root,
+            anchor=state_base,
+            error_cls=NitsError,
+        )
         if abs_dir.exists() and not abs_dir.is_dir():
             raise ConfigError(f"external nits path is not a directory: {abs_dir}")
-        target_path = _assert_contained_maybe_uncreated(abs_dir / f"{cat}.md", ext_root)
-        containment_root = ext_root
+        target_path = _assert_contained_maybe_uncreated(
+            abs_dir / f"{cat}.md",
+            ext_root,
+            anchor=state_base,
+            error_cls=NitsError,
+        )
+        containment_root = state_base
         file_label = str(target_path)
     else:
         state_mode = ""
@@ -1510,10 +1680,22 @@ def add_nit(
 
     written = False
     if not dry_run:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        verified_target = assert_contained_path(target_path, containment_root, allow_symlinks=False)
+        write_err_cls: type[Exception] = NitsError if cfg.mode == "global" else ConfigError
+        _mkdir_contained_no_symlinks(
+            target_path.parent,
+            anchor=containment_root,
+            error_cls=write_err_cls,
+        )
+        try:
+            verified_target = assert_contained_path(
+                target_path, containment_root, allow_symlinks=False
+            )
+        except ConfigError as exc:
+            if write_err_cls is ConfigError:
+                raise
+            raise write_err_cls(str(exc)) from exc
         if _is_symlink_or_junction(verified_target):
-            raise ConfigError(
+            raise write_err_cls(
                 f"refusing to write symlink or junction: {verified_target}"
             )
         _atomic_write_text(verified_target, updated_text)

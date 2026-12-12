@@ -463,6 +463,39 @@ def user_config_path(
     return home_path / ".config" / "stewardkit" / USER_CONFIG_FILENAME
 
 
+def external_state_base(
+    *,
+    home_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> Path:
+    """Return the trusted state-base directory above `stewardkit/repos/<slug>` for Global Mode.
+
+    Never creates directories on read.
+    """
+    plat, home_path, custom_home, environ = _resolve_home_env(
+        home=home_dir, env=env, platform=platform
+    )
+    if plat == "win32":
+        local_appdata = environ.get("LOCALAPPDATA", "").strip()
+        use_local = _is_truly_absolute_env_path(local_appdata)
+        if use_local and env is None and custom_home:
+            if not _is_contained_in_home(local_appdata, home_path):
+                use_local = False
+        if use_local:
+            return Path(local_appdata)
+        return home_path / "AppData" / "Local"
+
+    xdg_state = environ.get("XDG_STATE_HOME", "").strip()
+    use_xdg = bool(xdg_state) and "\x00" not in xdg_state and Path(xdg_state).is_absolute()
+    if use_xdg and env is None and custom_home:
+        if not _is_contained_in_home(xdg_state, home_path):
+            use_xdg = False
+    if use_xdg:
+        return Path(xdg_state)
+    return home_path / ".local" / "state"
+
+
 def external_state_dir(
     repo_root: Path,
     *,
@@ -474,29 +507,7 @@ def external_state_dir(
 
     Never creates directories on read.
     """
-    plat, home_path, custom_home, environ = _resolve_home_env(
-        home=home, env=env, platform=platform
-    )
-    if plat == "win32":
-        local_appdata = environ.get("LOCALAPPDATA", "").strip()
-        use_local = _is_truly_absolute_env_path(local_appdata)
-        if use_local and env is None and custom_home:
-            if not _is_contained_in_home(local_appdata, home_path):
-                use_local = False
-        if use_local:
-            base = Path(local_appdata) / "stewardkit" / "repos"
-        else:
-            base = home_path / "AppData" / "Local" / "stewardkit" / "repos"
-    else:
-        xdg_state = environ.get("XDG_STATE_HOME", "").strip()
-        use_xdg = bool(xdg_state) and "\x00" not in xdg_state and Path(xdg_state).is_absolute()
-        if use_xdg and env is None and custom_home:
-            if not _is_contained_in_home(xdg_state, home_path):
-                use_xdg = False
-        if use_xdg:
-            base = Path(xdg_state) / "stewardkit" / "repos"
-        else:
-            base = home_path / ".local" / "state" / "stewardkit" / "repos"
+    state_base = external_state_base(home_dir=home, env=env, platform=platform)
 
     try:
         resolved_repo = resolve_path_strict_cycles(Path(repo_root).expanduser())
@@ -505,7 +516,7 @@ def external_state_dir(
 
     digest = hashlib.sha256(resolved_repo.as_posix().encode("utf-8")).hexdigest()[:12]
     sanitized = re.sub(r"[^a-zA-Z0-9._-]+", "-", resolved_repo.name).strip("-") or "repo"
-    return base / f"{sanitized}-{digest}"
+    return state_base / "stewardkit" / "repos" / f"{sanitized}-{digest}"
 
 
 def _is_anchored_path(raw: str | Path) -> bool:

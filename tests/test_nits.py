@@ -18,6 +18,7 @@ from stewardkit.cli import main
 from stewardkit.config import (
     ConfigError,
     _is_symlink_or_junction as real_is_symlink_or_junction,
+    external_state_base,
     external_state_dir,
     user_config_path,
     write_user_config,
@@ -874,6 +875,7 @@ def test_doctor_nits_hygiene_warns_when_resolved_nits_exceed_threshold_and_block
 
 def test_nits_add_creates_appends_escapes_pipes_and_respects_no_new_nits(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     fixed_now = datetime(2026, 12, 12, 5, 13, 0, tzinfo=timezone.utc)
@@ -983,7 +985,23 @@ def test_nits_add_creates_appends_escapes_pipes_and_respects_no_new_nits(
     # 4. --no-new-nits blocks immediately; invalid/reserved categories, unknown status, and NUL rejected
     with pytest.raises(NitsError, match="--no-new-nits"):
         add_nit(repo, category="style", location="x", note="y", no_new_nits=True, home_dir=home)
-    for bad_cat in ("readme", "README", "archive", "nits", "../evil", "a/b", "", "-bad"):
+    for bad_cat in (
+        "readme",
+        "README",
+        "archive",
+        "nits",
+        "con",
+        "CON",
+        "nul",
+        "prn",
+        "aux",
+        "com1",
+        "lpt9",
+        "../evil",
+        "a/b",
+        "",
+        "-bad",
+    ):
         with pytest.raises(NitsError):
             add_nit(repo, category=bad_cat, location="x", note="y", home_dir=home)
     with pytest.raises(NitsError, match="status"):
@@ -1102,4 +1120,86 @@ def test_nits_add_creates_appends_escapes_pipes_and_respects_no_new_nits(
     )
     with pytest.raises(NitsError, match="excluded"):
         add_nit(global_repo, category="refactor", location="app.py", note="Nope", home_dir=excl_home)
+
+    # 8. Symlinked intermediate ancestors in Global external state (<state_base>/stewardkit or .../repos) fail closed
+    outside_ext = tmp_path / "outside_ext_nits"
+    outside_ext.mkdir()
+
+    sym_home_1 = tmp_path / "sym_ext_home_1"
+    sym_home_1.mkdir()
+    write_user_config(
+        user_config_path(home=sym_home_1),
+        state_mode="external",
+        force=True,
+    )
+    base_1 = external_state_base(home_dir=sym_home_1)
+    base_1.mkdir(parents=True)
+    (base_1 / "stewardkit").symlink_to(outside_ext)
+    with pytest.raises(NitsError, match="symlink"):
+        add_nit(
+            global_repo,
+            category="style",
+            location="app.py:1",
+            note="Must not escape via stewardkit symlink",
+            home_dir=sym_home_1,
+            now=fixed_now,
+        )
+    assert list(outside_ext.iterdir()) == []
+
+    sym_home_2 = tmp_path / "sym_ext_home_2"
+    sym_home_2.mkdir()
+    write_user_config(
+        user_config_path(home=sym_home_2),
+        state_mode="external",
+        force=True,
+    )
+    base_2 = external_state_base(home_dir=sym_home_2)
+    (base_2 / "stewardkit").mkdir(parents=True)
+    (base_2 / "stewardkit" / "repos").symlink_to(outside_ext)
+    with pytest.raises(NitsError, match="symlink"):
+        add_nit(
+            global_repo,
+            category="style",
+            location="app.py:2",
+            note="Must not escape via repos symlink",
+            home_dir=sym_home_2,
+            now=fixed_now,
+        )
+    assert list(outside_ext.iterdir()) == []
+
+    # 9. Control / Unicode line-break / BiDi chars in note, location, and auto-detected branch are sanitized
+    monkeypatch.setattr(
+        "stewardkit.nits._detect_current_git_branch",
+        lambda _root: "feat/auto\u2028branch\u202ename",
+    )
+    ctrl_res = add_nit(
+        repo,
+        category="security",
+        location="src/a\x1cb\u2029c\u202e.py",
+        note="Line1\x1cLine2\x1dLine3\x1eLine4\u2028Line5\u2029End\u202e\x07",
+        home_dir=home,
+        now=fixed_now,
+    )
+    monkeypatch.undo()
+    assert "\x1c" not in ctrl_res.rendered_row
+    assert "\x1d" not in ctrl_res.rendered_row
+    assert "\x1e" not in ctrl_res.rendered_row
+    assert "\u2028" not in ctrl_res.rendered_row
+    assert "\u2029" not in ctrl_res.rendered_row
+    assert "\u202e" not in ctrl_res.rendered_row
+    assert "\x07" not in ctrl_res.rendered_row
+    assert "feat/auto branchname" in ctrl_res.rendered_row
+    assert "\n" not in ctrl_res.rendered_row
+    sec_path = repo / "docs" / "nits" / "security.md"
+    sec_text = sec_path.read_text(encoding="utf-8")
+    parsed_sec = parse_nits_text(sec_text, path=sec_path, rel_posix="docs/nits/security.md", category="security")
+    assert len(parsed_sec.rows) == 1
+    assert "Line1 Line2 Line3 Line4 Line5 End" in parsed_sec.rows[0].note
+    # parse_nits_text splits strictly on LF/CR, never on raw \x1c/\x1e/\u2028
+    raw_table = (
+        "# Sec Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n"
+        "| `Open` | `a.py` | Keep\x1c\x1e\u2028on one line |\n"
+    )
+    parsed_raw = parse_nits_text(raw_table, path=sec_path, rel_posix="docs/nits/security.md", category="security")
+    assert len(parsed_raw.rows) == 1
 

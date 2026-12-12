@@ -6,13 +6,21 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
+import time
 
 import pytest
 
 from stewardkit.cli import main
-from stewardkit.config import ConfigError, external_state_dir, user_config_path, write_user_config
+from stewardkit.config import (
+    ConfigError,
+    external_state_base,
+    external_state_dir,
+    user_config_path,
+    write_user_config,
+)
 from stewardkit.findings import (
     FindingsError,
+    _H2_RE,
     archive_findings,
     complete_branch,
     drop_finding,
@@ -166,6 +174,47 @@ def test_findings_record_and_drop_single_file_preserves_dropped_and_escapes_gfm(
     with pytest.raises(FindingsError, match="reason"):
         drop_finding(repo, finding_id="R1-1", reason="   ", home_dir=home)
 
+    # 6. Control / Unicode line-break / BiDi chars in summary, reason, and step never split rows or inject headings
+    ctrl_rec = record_finding(
+        repo,
+        finding_id="R1-CTRL",
+        status="Open",
+        summary="Alpha\x1c## Injected\x1eBeta\u2028Gamma\u202e\x07",
+        step="Step\x1cOne\u202e\x1eCheck",
+        home_dir=home,
+        now=fixed_now,
+    )
+    assert "\x1c" not in ctrl_rec.rendered_markdown
+    assert "\x1e" not in ctrl_rec.rendered_markdown
+    assert "\u2028" not in ctrl_rec.rendered_markdown
+    assert "\u202e" not in ctrl_rec.rendered_markdown
+    assert "\x07" not in ctrl_rec.rendered_markdown
+    assert "\n" not in ctrl_rec.rendered_markdown
+
+    ctrl_drop = drop_finding(
+        repo,
+        finding_id="R1-CTRL-DROP",
+        reason="Reason\x1c## Fake\x1eEnd\u202e",
+        home_dir=home,
+        now=fixed_now,
+    )
+    assert "\x1c" not in ctrl_drop.rendered_markdown
+    assert "\x1e" not in ctrl_drop.rendered_markdown
+    assert "\u202e" not in ctrl_drop.rendered_markdown
+    ctrl_text = five_col_path.read_text(encoding="utf-8")
+    assert "\n## Injected" not in ctrl_text
+    assert "\n## Fake" not in ctrl_text
+    assert "- **Step One Check (" in ctrl_text
+
+    # 7. Linear-time _H2_RE sanity check (no O(N^2) backtracking on long whitespace runs)
+    long_h2 = "## a" + (" " * 20000) + "b"
+    t_start = time.monotonic()
+    m_h2 = _H2_RE.match(long_h2)
+    elapsed = time.monotonic() - t_start
+    assert m_h2 is not None
+    assert elapsed < 0.1
+    assert _H2_RE.match("##    ") is None
+
 
 def test_findings_complete_and_archive_single_file_with_keep_recent(
     tmp_path: Path,
@@ -283,6 +332,76 @@ def test_findings_complete_and_archive_single_file_with_keep_recent(
     archive_text_2 = (repo / "docs" / "findings-archive.md").read_text(encoding="utf-8")
     assert archive_text_2.count("`feat/second`") == 1
 
+    # Branch switch updates `Started (CT)` instead of reusing prior branch's Started timestamp
+    findings_path.write_text(
+        "# Findings & Sweep Log\n\n"
+        "## Current Branch Overview\n\n"
+        "| Branch | Started (CT) | Status | Next Gate |\n"
+        "| --- | --- | --- | --- |\n"
+        "| `feat/branch-a` | Dec 10, 2026, 12:00 CST | Active | Sweep |\n\n"
+        "## Active Branch Steps & Kept Findings\n\n"
+        "| ID | Status | Summary |\n"
+        "| --- | --- | --- |\n"
+        "| \u2014 | \u2014 | None yet |\n\n"
+        "## Completed Branches\n\n"
+        "| Branch | Started | Completed | Merge Commit | Summary |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| \u2014 | \u2014 | \u2014 | \u2014 | None yet |\n",
+        encoding="utf-8",
+    )
+    # Switching to branch-b with record --branch-status updates Started to t2
+    record_finding(
+        repo,
+        finding_id="SW-1",
+        status="Open",
+        summary="Switch test",
+        branch="feat/branch-b",
+        branch_status="In Review",
+        home_dir=home,
+        now=t2,
+    )
+    after_switch = findings_path.read_text(encoding="utf-8")
+    assert "| `feat/branch-b` | Dec 11, 2026, 12:00 CST | In Review | Sweep |" in after_switch
+
+    # Completing a different branch-c sets Started to `—` (never copies branch-b's Started!)
+    complete_branch(
+        repo,
+        branch="feat/branch-c",
+        summary="Completed branch C",
+        merge_commit="3333333",
+        home_dir=home,
+        now=t3,
+    )
+    after_comp_c = findings_path.read_text(encoding="utf-8")
+    assert "| `feat/branch-c` | \u2014 | Completed (Dec 11, 2026, 23:13 CST) | Completed branch C |" in after_comp_c
+    assert "| `feat/branch-c` | \u2014 | Dec 11, 2026, 23:13 CST | `3333333` | Completed branch C |" in after_comp_c
+
+    # Pre-existing findings-archive.md with mismatched column count reconciles cleanly
+    narrow_archive = repo / "docs" / "findings-archive.md"
+    narrow_archive.write_text(
+        "# Archived Completed Branches\n\n"
+        "| Branch | Completed | Summary |\n"
+        "| --- | --- | --- |\n"
+        "| `feat/old` | Dec 9, 2026, 10:00 CST | Prior archived row |\n",
+        encoding="utf-8",
+    )
+    arch_narrow = archive_findings(repo, keep_recent=0, home_dir=home)
+    assert arch_narrow.archived_count == 1
+    narrow_after = narrow_archive.read_text(encoding="utf-8")
+    assert "| `feat/branch-c` | Dec 11, 2026, 23:13 CST | Completed branch C |" in narrow_after
+
+    # Self-overwrite guard: docs.findings named findings-archive.md fails closed without overwriting
+    self_repo = tmp_path / "self_archive_repo"
+    self_repo.mkdir()
+    init_repo(self_repo, docs_findings="docs/findings-archive.md", scaffold_docs=False)
+    _init_git_repo(self_repo, branch="feat/self")
+    complete_branch(self_repo, branch="feat/self", summary="Keep intact", home_dir=home, now=t3)
+    self_file = self_repo / "docs" / "findings-archive.md"
+    before_self = self_file.read_text(encoding="utf-8")
+    with pytest.raises(FindingsError, match="into itself"):
+        archive_findings(self_repo, keep_recent=0, home_dir=home)
+    assert self_file.read_text(encoding="utf-8") == before_self
+
 
 def test_findings_per_branch_directory_lifecycle_archive_and_delete(
     tmp_path: Path,
@@ -399,6 +518,7 @@ def test_findings_per_branch_directory_lifecycle_archive_and_delete(
 
 def test_findings_global_modes_and_security_guards(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     fixed_now = datetime(2026, 12, 12, 5, 13, 0, tzinfo=timezone.utc)
@@ -542,3 +662,65 @@ def test_findings_global_modes_and_security_guards(
     )
     err_payload = json.loads(capsys.readouterr().out)
     assert err_payload["ok"] is False
+
+    # 6. Symlinked intermediate ancestors in Global external state (`stewardkit` or `stewardkit/repos`) fail closed
+    outside_ext = tmp_path / "outside_ext_findings"
+    outside_ext.mkdir()
+
+    sym_home_1 = tmp_path / "sym_ext_home_1"
+    sym_home_1.mkdir()
+    write_user_config(user_config_path(home=sym_home_1), state_mode="external", force=True)
+    base_1 = external_state_base(home_dir=sym_home_1)
+    base_1.mkdir(parents=True)
+    (base_1 / "stewardkit").symlink_to(outside_ext)
+    with pytest.raises(FindingsError, match="symlink"):
+        record_finding(
+            chat_repo,
+            finding_id="EXT-SYM-1",
+            status="Open",
+            summary="No escape via stewardkit symlink",
+            branch="feat/ext",
+            home_dir=sym_home_1,
+            now=fixed_now,
+        )
+    assert list(outside_ext.iterdir()) == []
+
+    sym_home_2 = tmp_path / "sym_ext_home_2"
+    sym_home_2.mkdir()
+    write_user_config(user_config_path(home=sym_home_2), state_mode="external", force=True)
+    base_2 = external_state_base(home_dir=sym_home_2)
+    (base_2 / "stewardkit").mkdir(parents=True)
+    (base_2 / "stewardkit" / "repos").symlink_to(outside_ext)
+    with pytest.raises(FindingsError, match="symlink"):
+        record_finding(
+            chat_repo,
+            finding_id="EXT-SYM-2",
+            status="Open",
+            summary="No escape via repos symlink",
+            branch="feat/ext",
+            home_dir=sym_home_2,
+            now=fixed_now,
+        )
+    assert list(outside_ext.iterdir()) == []
+
+    # 7. Windows reserved DOS device stems rejected as branch slug
+    for bad_stem in ("con", "CON", "nul", "prn", "aux", "com1", "com9", "lpt1", "lpt9"):
+        with pytest.raises(FindingsError, match="reserved"):
+            slugify_branch_name(bad_stem)
+
+    # 8. Auto-detected git branch containing Unicode line separator is sanitized
+    monkeypatch.setattr(
+        "stewardkit.findings._detect_current_git_branch",
+        lambda _root: "feat/auto\u2028branch\u202ename",
+    )
+    auto_comp = complete_branch(
+        chat_repo,
+        summary="Sanitized auto branch",
+        home_dir=home,
+        now=fixed_now,
+    )
+    monkeypatch.undo()
+    assert "\u2028" not in auto_comp.branch
+    assert "\u202e" not in auto_comp.branch
+    assert auto_comp.branch == "feat/auto branchname"
+    assert "\n" not in auto_comp.rendered_markdown

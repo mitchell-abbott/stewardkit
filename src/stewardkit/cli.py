@@ -601,9 +601,25 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
         stubs = render_missing_test_stubs(report)
         if stubs:
             print(_sanitize_multiline_terminal_text(stubs), end="")
-            return 0 if (not report.parse_errors and not report.doc_readers) else 1
+            if report.parse_errors or report.doc_readers:
+                err_summary = _sanitize_terminal_text(
+                    f"check-tests --scaffold completed with errors: "
+                    f"parse_errors={len(report.parse_errors)} doc_readers={len(report.doc_readers)}"
+                )
+                print(err_summary, file=sys.stderr)
+                return 1
+            return 0
         _print_table([("INFO", "scaffold", "no missing tests to scaffold")])
-        return 0 if report.ok else 1
+        if not report.ok:
+            err_summary = _sanitize_terminal_text(
+                f"check-tests --scaffold found non-missing parity issues: "
+                f"extra={len(report.extra)} wrong_section={len(report.wrong_section)} "
+                f"duplicates={len(report.duplicates)} doc_readers={len(report.doc_readers)} "
+                f"parse_errors={len(report.parse_errors)}"
+            )
+            print(err_summary, file=sys.stderr)
+            return 1
+        return 0
 
     summary = (
         f"discovered={report.discovered_count} documented={report.documented_count} "
@@ -2400,7 +2416,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_find_rec.add_argument(
         "--step",
         default=None,
-        help="Optional timestamped step heading to prepend in the active branch section.",
+        help="Optional timestamped step heading to insert in the active branch section.",
     )
     p_find_rec.add_argument("--dry-run", action="store_true", help="Preview without writing.")
     p_find_rec.add_argument("--home", help="Override user home directory.")

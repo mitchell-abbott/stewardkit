@@ -87,9 +87,13 @@ _SKIP_DIRS = frozenset(
 _JS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:js|mjs|cjs|ts|tsx)$")
 
 # Heading & bullet patterns for docs/tests.md
-_H12_RE = re.compile(r"^#{1,2}\s+")
-_H3_RE = re.compile(r"^###\s+(.+?)\s*$")
+_H12_RE = re.compile(r"^#{1,2}[ \t]++")
+_H3_RE = re.compile(r"^###[ \t]++(.+)$")
 _BULLET_RE = re.compile(r"^- (.+)$")
+_STUB_LINE_BREAK_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]++")
+_STUB_DISALLOWED_CTRL_RE = re.compile(
+    r"[\x00-\x08\x0e-\x1b\x1f\x7f-\x84\x86-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]++"
+)
 
 _BACKTICK_QUOTED_RE = re.compile(
     r'^`("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')`(?:\s*\([^)]*\))?\s*:'
@@ -819,17 +823,28 @@ def _unescape_quoted(text: str) -> str:
     return text.replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
 
 
+def _split_lf_lines(text: str) -> list[str]:
+    """Split text strictly on LF/CRLF/CR line endings (never C0/Unicode separators)."""
+    if not text:
+        return []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    return normalized.split("\n")
+
+
 def parse_tests_doc_entries(text: str, *, source_doc: str = "") -> list[DocTestEntry]:
     """Parse `docs/tests.md` Markdown text into per-file test entries, resetting context on `#`/`##`."""
     entries: list[DocTestEntry] = []
     current_file: str | None = None
 
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+    for line_no, raw_line in enumerate(_split_lf_lines(text), start=1):
         h3 = _H3_RE.match(raw_line)
         if h3:
             heading = h3.group(1).strip().strip("`").replace("\\", "/")
-            current_file = heading
-            continue
+            if heading:
+                current_file = heading
+                continue
         if _H12_RE.match(raw_line):
             current_file = None
             continue
@@ -1581,17 +1596,19 @@ def group_missing_tests_by_file(report: TestParityReport) -> dict[str, list[str]
     return grouped
 
 
+def _sanitize_stub_text(text: str) -> str:
+    """Collapse all line-break characters to spaces and strip disallowed C0/C1/BiDi controls."""
+    cleaned = _STUB_LINE_BREAK_RE.sub(" ", text)
+    return _STUB_DISALLOWED_CTRL_RE.sub("", cleaned)
+
+
 def _format_stub_bullet(name: str) -> str:
     if _DYNAMIC_MISSING_RE.fullmatch(name):
         return "- dynamic test registration: Describe behavior protected."
-    if _SIMPLE_STUB_IDENT_RE.fullmatch(name) and "::" not in name:
-        return f"- `{name}`: Describe behavior protected."
-    escaped = (
-        name.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\r", " ")
-        .replace("\n", " ")
-    )
+    safe_name = _sanitize_stub_text(name)
+    if _SIMPLE_STUB_IDENT_RE.fullmatch(safe_name) and "::" not in safe_name:
+        return f"- `{safe_name}`: Describe behavior protected."
+    escaped = safe_name.replace("\\", "\\\\").replace('"', '\\"')
     if "`" in escaped:
         return f'- "{escaped}": Describe behavior protected.'
     return f'- `"{escaped}"`: Describe behavior protected.'
@@ -1604,7 +1621,8 @@ def render_missing_test_stubs(report: TestParityReport) -> str:
         return ""
     blocks: list[str] = []
     for rel_file, names in missing_by_file.items():
-        lines = [f"### {rel_file}", ""]
+        safe_file = _sanitize_stub_text(rel_file).strip()
+        lines = [f"### {safe_file}", ""]
         for name in names:
             lines.append(_format_stub_bullet(name))
         blocks.append("\n".join(lines))

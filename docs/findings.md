@@ -6,15 +6,23 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/nits-findings-and-test-stubs` | Dec 11, 2026, 11:13 PM CT | In Progress — PR 2 of v0.8.0 Deterministic Automation | Checkpoint commit & Round 1 frozen Code Review + Security Audit |
+| `feat/nits-findings-and-test-stubs` | Dec 11, 2026, 11:13 PM CT | In Progress — PR 2 of v0.8.0 Deterministic Automation (Round 1 Fixes Complete) | Round 2 fresh Code Review + Security Re-Audit |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — `_time_utils.py`, `stewardkit nits add`, `stewardkit findings`, & `check-tests --scaffold` (Dec 11, 2026, 11:13 PM CT):** Implemented cross-platform `src/stewardkit/_time_utils.py` (`format_configured_timestamp`), `stewardkit nits add` (`--no-new-nits`, linear-time GFM pipe escaping, dynamic backtick spans, Global `chat`/`external` support), `src/stewardkit/findings.py` (`stewardkit findings {record,drop,complete,archive}` across single-file, per-branch directory, and Global `chat`/`external` modes), and `stewardkit check-tests --scaffold` (`parse_tests_doc_entries`, `group_missing_tests_by_file`, `render_missing_test_stubs`) with 6 new unit tests across `tests/test_findings.py`, `tests/test_nits.py`, and `tests/test_test_parity.py`; updated `docs/intent.md` (`1.4`, `1.9`, `1.22`), `skills/steward-intent-bar/SKILL.md`, `skills/steward-sweep/SKILL.md`, `docs/how-it-works.md`, `docs/configuration.md`, `README.md`, `docs/tests.md`, and `docs/findings.md`.
+- **Round 1 Frozen Code Review & Security Audit at `04e316d` (Dec 11, 2026, 11:37 PM CT):** Code Review returned `2` kept Bar findings (`CR-1`, `CR-2`) and Security Audit returned `0 Critical | 1 High | 2 Medium | 2 Low` (`R1-H1`, `R1-M1`, `R1-M2`, `R1-L1`, `R1-L2`).
+- **Round 1 Class Fixes & Docs Sync (Dec 11, 2026, 11:47 PM CT):** Resolved all 7 findings (`R1-H1`, `R1-M1`, `R1-M2`, `R1-L1`, `R1-L2`, `CR-1`, `CR-2`) across `config.py`, `nits.py`, `findings.py`, `test_parity.py`, `cli.py`, unit tests, `docs/how-it-works.md`, `docs/tests.md`, and `docs/findings.md`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `R1-H1` | Security Audit (High) | Safety bypass | Resolved (Round 1 Fix) | Anchored Global `external` mode containment at `external_state_base()` in `config.py` with downward component-by-component `_assert_contained_maybe_uncreated` and `_mkdir_contained_no_symlinks` across `nits.py` and `findings.py` to block symlinked intermediate ancestors before directory creation or file I/O. |
+| `R1-M1` | Security Audit (Medium) | Safety bypass | Resolved (Round 1 Fix) | Expanded Markdown cell and `--scaffold` stub sanitization (`_sanitize_md_cell_input`, `_sanitize_stub_text`) to collapse all line-break characters (`\r`, `\n`, `\v`, `\f`, `\x1c`–`\x1e`, `\x85`, `\u2028`, `\u2029`) and strip C0/C1/BiDi controls, sanitized auto-detected git branch names, and switched line splitting to strict LF/CR `_split_lf_lines` across `nits.py`, `findings.py`, and `test_parity.py`. |
+| `R1-M2` | Security Audit (Medium) | Bug / cross-platform safety | Resolved (Round 1 Fix) | Rejected Windows reserved DOS device stems (`con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`) for nit categories in `nits.py` and per-branch findings slugs in `findings.py`. |
+| `R1-L1` | Security Audit (Low) | Safety / ReDoS | Resolved (Round 1 Fix) | Replaced non-possessive heading regexes (`_H1_RE`, `_H2_RE` in `findings.py`; `_H12_RE`, `_H3_RE` in `test_parity.py`) with strictly linear-time possessive regexes to prevent quadratic whitespace backtracking. |
+| `R1-L2` | Security Audit (Low) | Bug / data integrity | Resolved (Round 1 Fix) | Added case-insensitive `findings-archive.md` self-overwrite fail-closed guard and `_reconcile_archive_row` column reconciliation in single-file `archive_findings`. |
+| `CR-1` | Code Review | Bug | Resolved (Round 1 Fix) | Fixed `_update_branch_status_table` to handle `Started` timestamps branch-aware (resetting on branch switches instead of reusing a prior branch's `Started` value), emitted sanitized stderr summaries when `check-tests --scaffold` exits non-zero, and aligned `--step` CLI help wording. |
+| `CR-2` | Code Review | Wrong doc | Resolved (Round 1 Fix) | Corrected `docs/how-it-works.md` from `"All cell inputs strip NUL bytes"` to `"All cell inputs reject NUL bytes"` and documented all Round 1 hardening invariants. |
 
 ## Completed Branches
 

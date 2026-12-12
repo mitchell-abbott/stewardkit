@@ -17,19 +17,23 @@ from stewardkit.config import (
     _is_symlink_or_junction,
     _validate_rel_path,
     assert_contained_path,
+    external_state_base,
     external_state_dir,
     resolve_config_with_sources,
     resolve_path_strict_cycles,
 )
 from stewardkit.nits import (
     _FENCE_OPEN_RE,
+    _WINDOWS_RESERVED_STEMS,
     _assert_contained_maybe_uncreated,
     _detect_current_git_branch,
     _escape_md_table_pipes,
     _format_md_inline_code,
     _format_md_table_row,
     _is_separator_row,
+    _mkdir_contained_no_symlinks,
     _sanitize_md_cell_input,
+    _split_lf_lines,
     _split_md_table_row,
     _unescape_md_table_pipes,
 )
@@ -39,13 +43,20 @@ from stewardkit.test_parsers import read_regular_utf8_bounded
 _MERGE_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _NON_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]++")
 _MULTI_DASH_RE = re.compile(r"-{2,}+")
-_RESERVED_BRANCH_SLUGS: frozenset[str] = frozenset({"readme", "archive"})
+_RESERVED_BRANCH_SLUGS: frozenset[str] = frozenset({"readme", "archive"}) | _WINDOWS_RESERVED_STEMS
 _DISALLOWED_RECORD_STATUSES: frozenset[str] = frozenset(
     {"delete", "deleted", "remove", "removed"}
 )
 _PLACEHOLDER_MARKERS: frozenset[str] = frozenset({"", "-", "--", "\u2014", "\u2013", "none", "none yet"})
-_H2_RE = re.compile(r"^##\s+(.+?)\s*$")
-_H1_RE = re.compile(r"^#\s+")
+_H2_RE = re.compile(r"^##[ \t]++(.+)$")
+_H1_RE = re.compile(r"^#[ \t]++")
+_ARCHIVE_COL_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("branch",),
+    ("started",),
+    ("completed", "merged"),
+    ("merge commit", "commit", "sha"),
+    ("summary", "notes"),
+)
 
 
 class FindingsError(RuntimeError):
@@ -185,7 +196,9 @@ def _find_sections(lines: Sequence[str]) -> list[_Section]:
 
         m2 = _H2_RE.match(raw_line)
         if m2 is not None:
-            starts.append((m2.group(1).strip(), idx))
+            heading = m2.group(1).strip()
+            if heading:
+                starts.append((heading, idx))
         elif idx > 0 and _H1_RE.match(raw_line) and starts:
             starts.append(("", idx))
 
@@ -316,12 +329,10 @@ def _resolve_findings_context(
     if cfg.mode == "excluded":
         raise FindingsError("repository is excluded from stewardkit (projectless.exclude_paths)")
 
-    if branch is None:
-        effective_branch = _detect_current_git_branch(root)
-    else:
-        effective_branch = _sanitize_md_cell_input(
-            branch, "branch", required=False, error_cls=FindingsError
-        )
+    raw_branch = _detect_current_git_branch(root) if branch is None else branch
+    effective_branch = _sanitize_md_cell_input(
+        raw_branch, "branch", required=False, error_cls=FindingsError
+    )
 
     if cfg.mode == "global":
         state_mode = cfg.projectless.state_mode
@@ -341,8 +352,14 @@ def _resolve_findings_context(
                 findings_dir_abs=None,
                 file_label="",
             )
+        state_base = external_state_base(home_dir=home_dir)
         ext_root = external_state_dir(root, home=home_dir)
-        target_path = _assert_contained_maybe_uncreated(ext_root / "findings.md", ext_root)
+        target_path = _assert_contained_maybe_uncreated(
+            ext_root / "findings.md",
+            ext_root,
+            anchor=state_base,
+            error_cls=FindingsError,
+        )
         if target_path.exists() and target_path.is_dir():
             raise FindingsError(f"external findings path is a directory, not a file: {target_path}")
         return _FindingsContext(
@@ -353,7 +370,7 @@ def _resolve_findings_context(
             storage_mode="single_file",
             branch=effective_branch,
             branch_slug="",
-            containment_root=ext_root,
+            containment_root=state_base,
             target_path=target_path,
             findings_dir_abs=None,
             file_label=str(target_path),
@@ -428,20 +445,35 @@ def _read_existing_or_scaffold(ctx: _FindingsContext) -> tuple[list[str], bool]:
             text = read_regular_utf8_bounded(ctx.target_path, nofollow=True)
         except (OSError, UnicodeDecodeError) as exc:
             raise FindingsError(f"unable to read findings file {ctx.file_label}: {exc}") from exc
-        return [ln.rstrip("\r") for ln in text.splitlines()], False
+        return _split_lf_lines(text), False
 
     if ctx.storage_mode == "per_branch_dir":
         scaffold = _render_per_branch_scaffold(ctx.branch, ctx.cfg.git.default_branch)
     else:
         scaffold = _render_single_file_scaffold(ctx.cfg, ctx.branch)
-    return [ln.rstrip("\r") for ln in scaffold.splitlines()], True
+    return _split_lf_lines(scaffold), True
 
 
-def _write_contained_file(target_path: Path, containment_root: Path, text: str) -> None:
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    verified = assert_contained_path(target_path, containment_root, allow_symlinks=False)
+def _write_contained_file(
+    target_path: Path,
+    containment_root: Path,
+    text: str,
+    *,
+    error_cls: type[Exception] = ConfigError,
+) -> None:
+    _mkdir_contained_no_symlinks(
+        target_path.parent,
+        anchor=containment_root,
+        error_cls=error_cls,
+    )
+    try:
+        verified = assert_contained_path(target_path, containment_root, allow_symlinks=False)
+    except ConfigError as exc:
+        if error_cls is ConfigError:
+            raise
+        raise error_cls(str(exc)) from exc
     if _is_symlink_or_junction(verified):
-        raise ConfigError(f"refusing to write symlink or junction: {verified}")
+        raise error_cls(f"refusing to write symlink or junction: {verified}")
     _atomic_write_text(verified, text)
 
 
@@ -473,6 +505,7 @@ def _update_branch_status_table(
     branch: str,
     status_text: str,
     notes_text: str | None = None,
+    started_text: str | None = None,
 ) -> tuple[list[str], str]:
     """Update the Current Branch status table in place; returns `(updated_lines, started_value)`."""
     sections = _find_sections(lines)
@@ -500,9 +533,35 @@ def _update_branch_status_table(
     row = rows[0]
 
     if started_col is not None:
+        prior_branch = _normalize_id_cell(row[branch_col]) if branch_col is not None else ""
+        is_prior_placeholder = (
+            not prior_branch
+            or prior_branch.lower() in _PLACEHOLDER_MARKERS
+            or (prior_branch.startswith("<") and prior_branch.endswith(">"))
+        )
+        same_branch = (
+            branch_col is not None
+            and bool(branch)
+            and not is_prior_placeholder
+            and prior_branch == branch
+        )
         raw_started = row[started_col].strip()
-        if raw_started and raw_started not in {"-", "--", "\u2014"}:
+        has_real_started = (
+            bool(raw_started)
+            and raw_started.lower() not in _PLACEHOLDER_MARKERS
+            and not (raw_started.startswith("<") and raw_started.endswith(">"))
+        )
+        if same_branch and has_real_started:
             started_val = raw_started
+        elif not branch and has_real_started:
+            started_val = raw_started
+        elif started_text is not None:
+            escaped_started = _escape_md_table_pipes(started_text)
+            row[started_col] = escaped_started
+            started_val = escaped_started
+        else:
+            row[started_col] = "\u2014"
+            started_val = "\u2014"
 
     if branch_col is not None and branch:
         row[branch_col] = _format_md_inline_code(_escape_md_table_pipes(branch))
@@ -658,6 +717,7 @@ def record_finding(
             storage_mode=ctx.storage_mode,
             branch=ctx.branch,
             status_text=clean_branch_status,
+            started_text=timestamp,
         )
 
     sections = _find_sections(lines)
@@ -736,7 +796,13 @@ def record_finding(
     written = False
     if not dry_run:
         assert ctx.target_path is not None
-        _write_contained_file(ctx.target_path, ctx.containment_root, updated_text)
+        write_err_cls: type[Exception] = FindingsError if ctx.mode == "global" else ConfigError
+        _write_contained_file(
+            ctx.target_path,
+            ctx.containment_root,
+            updated_text,
+            error_cls=write_err_cls,
+        )
         written = True
 
     verb = "updated" if updated_existing else "recorded"
@@ -898,7 +964,13 @@ def drop_finding(
     written = False
     if not dry_run:
         assert ctx.target_path is not None
-        _write_contained_file(ctx.target_path, ctx.containment_root, updated_text)
+        write_err_cls: type[Exception] = FindingsError if ctx.mode == "global" else ConfigError
+        _write_contained_file(
+            ctx.target_path,
+            ctx.containment_root,
+            updated_text,
+            error_cls=write_err_cls,
+        )
         written = True
 
     return FindingsActionResult(
@@ -1034,7 +1106,13 @@ def complete_branch(
     written = False
     if not dry_run:
         assert ctx.target_path is not None
-        _write_contained_file(ctx.target_path, ctx.containment_root, updated_text)
+        write_err_cls: type[Exception] = FindingsError if ctx.mode == "global" else ConfigError
+        _write_contained_file(
+            ctx.target_path,
+            ctx.containment_root,
+            updated_text,
+            error_cls=write_err_cls,
+        )
         written = True
 
     return FindingsActionResult(
@@ -1052,6 +1130,53 @@ def complete_branch(
         rendered_markdown=rendered_row,
         detail=f"completed branch {ctx.branch}",
     )
+
+
+def _reconcile_archive_row(
+    row: Sequence[str],
+    src_headers: Sequence[str],
+    dst_headers: Sequence[str],
+) -> list[str]:
+    """Reconcile a Completed Branches row to match `dst_headers` column count and order."""
+    dst_width = len(dst_headers)
+    src_norm = [h.strip().lower() for h in src_headers]
+    dst_norm = [h.strip().lower() for h in dst_headers]
+    if len(row) == dst_width and src_norm == dst_norm:
+        return list(row)
+
+    reconciled = ["\u2014"] * dst_width
+    matched_any = False
+    dst_filled: set[int] = set()
+
+    # 1. Exact lowercased header name match
+    for dst_idx, d_name in enumerate(dst_norm):
+        for src_idx, s_name in enumerate(src_norm):
+            if src_idx < len(row) and s_name == d_name:
+                reconciled[dst_idx] = row[src_idx]
+                dst_filled.add(dst_idx)
+                matched_any = True
+                break
+
+    # 2. Semantic Completed Branches column group match (e.g., `Started (CT)` <-> `Started`)
+    for group in _ARCHIVE_COL_GROUPS:
+        dst_idx = _col_index(dst_headers, group)
+        if dst_idx is None or dst_idx in dst_filled:
+            continue
+        src_idx = _col_index(src_headers, group)
+        if src_idx is not None and src_idx < len(row):
+            reconciled[dst_idx] = row[src_idx]
+            dst_filled.add(dst_idx)
+            matched_any = True
+
+    if matched_any:
+        return reconciled
+
+    # 3. Positional fallback when headers share no recognizable column names
+    if len(row) <= dst_width:
+        return [*row, *(["\u2014"] * (dst_width - len(row)))]
+    if dst_width == 1:
+        return ["; ".join(row)]
+    return [*row[: dst_width - 1], "; ".join(row[dst_width - 1 :])]
 
 
 def archive_findings(
@@ -1143,7 +1268,11 @@ def archive_findings(
         dst_rel = dst_path.relative_to(ctx.root).as_posix()
 
         if not dry_run:
-            archive_dir.mkdir(parents=True, exist_ok=True)
+            _mkdir_contained_no_symlinks(
+                archive_dir,
+                anchor=ctx.containment_root,
+                error_cls=ConfigError,
+            )
             verified_src = assert_contained_path(src_path, ctx.containment_root, allow_symlinks=False)
             verified_dst = assert_contained_path(dst_path, ctx.containment_root, allow_symlinks=False)
             if _is_symlink_or_junction(verified_src) or _is_symlink_or_junction(verified_dst):
@@ -1190,7 +1319,7 @@ def archive_findings(
     except (OSError, UnicodeDecodeError) as exc:
         raise FindingsError(f"unable to read findings file {ctx.file_label}: {exc}") from exc
 
-    lines = [ln.rstrip("\r") for ln in main_text.splitlines()]
+    lines = _split_lf_lines(main_text)
     sections = _find_sections(lines)
     comp_sec = _find_section_by_keywords(sections, ("completed branches",))
     if comp_sec is None:
@@ -1237,11 +1366,22 @@ def archive_findings(
 
     raw_archive_path = ctx.target_path.parent / "findings-archive.md"
     if ctx.mode == "global":
-        archive_path = _assert_contained_maybe_uncreated(raw_archive_path, ctx.containment_root)
+        archive_path = _assert_contained_maybe_uncreated(
+            raw_archive_path,
+            ctx.target_path.parent,
+            anchor=ctx.containment_root,
+            error_cls=FindingsError,
+        )
         archive_label = str(archive_path)
     else:
         archive_path = assert_contained_path(raw_archive_path, ctx.containment_root, allow_symlinks=False)
         archive_label = archive_path.relative_to(ctx.root).as_posix()
+
+    if archive_path == ctx.target_path or archive_path.name.lower() == ctx.target_path.name.lower():
+        raise FindingsError(
+            f"refusing to archive {ctx.file_label} into itself "
+            f"(findings file is named {ctx.target_path.name})"
+        )
 
     if _is_symlink_or_junction(archive_path):
         raise ConfigError(f"refusing to read or modify symlink or junction: {archive_path}")
@@ -1253,7 +1393,7 @@ def archive_findings(
             existing_archive_text = read_regular_utf8_bounded(archive_path, nofollow=True)
         except (OSError, UnicodeDecodeError) as exc:
             raise FindingsError(f"unable to read archive file {archive_label}: {exc}") from exc
-        arch_lines = [ln.rstrip("\r") for ln in existing_archive_text.splitlines()]
+        arch_lines = _split_lf_lines(existing_archive_text)
     else:
         arch_lines = [
             "# Archived Completed Branches",
@@ -1266,13 +1406,19 @@ def archive_findings(
 
     arch_table = _find_table_in_range(arch_lines, 0, len(arch_lines))
     if arch_table is not None:
-        existing_rendered = {_format_md_table_row(r) for r in arch_table.rows}
-        merged_arch_rows = list(arch_table.rows)
+        existing_real = [r for r in arch_table.rows if not _is_placeholder_row(r)]
+        existing_rendered = {_format_md_table_row(r) for r in existing_real}
+        merged_arch_rows = list(existing_real)
         for row in to_archive:
-            rendered = _format_md_table_row(row)
+            reconciled = _reconcile_archive_row(
+                row,
+                comp_table.header_cells,
+                arch_table.header_cells,
+            )
+            rendered = _format_md_table_row(reconciled)
             if rendered not in existing_rendered:
                 existing_rendered.add(rendered)
-                merged_arch_rows.append(row)
+                merged_arch_rows.append(reconciled)
         arch_lines = _replace_table_rows(arch_lines, arch_table, merged_arch_rows)
     else:
         existing_set = {ln.strip() for ln in arch_lines}
@@ -1293,8 +1439,19 @@ def archive_findings(
     written = False
     if not dry_run:
         # Write archive first so a mid-run failure can never lose completed branch history
-        _write_contained_file(archive_path, ctx.containment_root, updated_archive_text)
-        _write_contained_file(ctx.target_path, ctx.containment_root, updated_main_text)
+        write_err_cls = FindingsError if ctx.mode == "global" else ConfigError
+        _write_contained_file(
+            archive_path,
+            ctx.containment_root,
+            updated_archive_text,
+            error_cls=write_err_cls,
+        )
+        _write_contained_file(
+            ctx.target_path,
+            ctx.containment_root,
+            updated_main_text,
+            error_cls=write_err_cls,
+        )
         written = True
 
     return FindingsActionResult(
