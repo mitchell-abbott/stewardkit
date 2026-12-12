@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/static-prescreens` | Dec 12, 2026, 1:15 AM CT | Round 3 Fix Applied (Security Re-Audit CLEAN — `0 Critical \| 0 High \| 0 Medium \| 0 Low`; `1` kept Code Re-Review finding `R3-1` resolved) | Commit Round 3 fix and run fresh Round 4 Code Re-Review & Security Re-Audit to all 0s |
+| `feat/static-prescreens` | Dec 12, 2026, 1:15 AM CT | Clean (Round 4: **0 Bar findings** & **`0 Critical \| 0 High \| 0 Medium \| 0 Low`** Security Re-Audit) — opening PR targeting `release/next` | Owner review & squash-merge into `release/next`, then run mandatory `v0.8.0` Pre-Release Security Audit Gate & cut `v0.8.0` |
 
 ## Active Branch Steps & Kept Findings
 
@@ -14,6 +14,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Round 1 — Frozen Code Review & Security Audit at `509bcd8` (Dec 12, 2026, 1:45 AM CT):** Independent Round 1 Frozen Code Review reported `5` kept Bar findings and Round 1 Security Audit reported `0 Critical | 3 High | 2 Medium | 1 Low` (`6` findings). After deduplicating `3` overlapping items across both reports, `8` unique kept findings (`R1-1`–`R1-8`) were fixed by class with pinning assertions in `tests/test_prescreens.py` and updated documentation in `docs/how-it-works.md`, `docs/tests.md`, and `docs/findings.md` (Dec 12, 2026, 1:58 AM CT).
 - **Round 2 — Fresh Code Re-Review & Security Re-Audit at `a2b4b32` (Dec 12, 2026, 2:07 AM CT):** Fresh Round 2 Code Re-Review reported `3` kept Bar findings (`R2-1`, `R2-2`, `R2-3`) and fresh Round 2 Security Re-Audit reported `0 Critical | 0 High | 1 Medium | 1 Low` (`R2-M1`, `R2-L1`). All `5` findings were resolved by class with pinning assertions in `tests/test_prescreens.py` and updated documentation in `docs/how-it-works.md` and `docs/findings.md` (Dec 12, 2026, 2:12 AM CT).
 - **Round 3 — Fresh Code Re-Review & Security Re-Audit at `36b83d7` (Dec 12, 2026, 2:19 AM CT):** Fresh Round 3 Security Re-Audit returned **CLEAN** (`0 Critical | 0 High | 0 Medium | 0 Low`), and fresh Round 3 Code Re-Review reported `1` kept Bar finding (`R3-1`). `R3-1` was resolved by class in `src/stewardkit/prescreens.py` with pinning assertions in `tests/test_prescreens.py` and updated documentation in `docs/how-it-works.md` and `docs/findings.md` (Dec 12, 2026, 2:21 AM CT).
+- **Round 4 — Fresh Code Re-Review & Independent Security Re-Audit at `bd5df4e` (Dec 12, 2026, 2:25 AM CT):** Fresh Code Re-Review returned **`PASS` (`0 Bar findings`)**; fresh independent Security Re-Audit returned **`0 Critical | 0 High | 0 Medium | 0 Low` — PASS**. Verified all 12 `sweep-prep` gates (`pytest`: 344 passed; `check-tests`: 288/288 PASS, `doc_readers=0`; `check-bar --allow-protected`: `ok: true`, `0` concrete test figures; `secret_scan`: `PASS`; `python_compat`: `PASS`; `perf_prescreen`: `PASS`; `sync --check`: 5/5 PASS, `CLAUDE.md` `3,495 B`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
