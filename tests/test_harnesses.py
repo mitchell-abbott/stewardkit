@@ -38,6 +38,7 @@ from stewardkit.config import (
     apply_local_overrides,
     assert_contained_path,
     config_path_for,
+    config_to_dict,
     default_config_for_profile,
     detect_git_context,
     detect_local_timezone,
@@ -2896,3 +2897,83 @@ def test_replace_toml_harnesses_with_all_preserves_formatting_comments_and_crlf(
         replace_toml_harnesses_with_all('[stewardkit]\nprofile = "standard"\n')
     with pytest.raises(ConfigError):
         replace_toml_harnesses_with_all("not = [valid toml")
+
+
+def test_tests_command_config_validation_serialization_and_local_lock(tmp_path: Path) -> None:
+    # 1. Default tests.command is empty tuple; omitted in dump_config, empty list in config_to_dict
+    default_cfg = WorkflowConfig()
+    assert default_cfg.tests.command == ()
+    assert config_to_dict(default_cfg)["tests"]["command"] == []
+    dumped_default = dump_config(default_cfg)
+    assert "command =" not in dumped_default
+
+    # 2. Valid command list preserves exact order & duplicates, serializes cleanly, and round-trips
+    cmd_args = [".venv/bin/pytest", "-q", "-o", "a=1", "-o", "b=2"]
+    cfg_with_cmd = WorkflowConfig(tests=TestsConfig(command=cmd_args))  # type: ignore[arg-type]
+    assert cfg_with_cmd.tests.command == tuple(cmd_args)
+    assert config_to_dict(cfg_with_cmd)["tests"]["command"] == cmd_args
+    dumped_cmd = dump_config(cfg_with_cmd)
+    assert 'command = [".venv/bin/pytest", "-q", "-o", "a=1", "-o", "b=2"]' in dumped_cmd
+
+    repo = tmp_path / "repo"
+    write_config(repo, cfg_with_cmd)
+    loaded, sources = resolve_config_with_sources(repo, include_user=False)
+    assert loaded.tests.command == tuple(cmd_args)
+    assert sources["tests.command"] == "shared"
+
+    # Empty list in TOML normalizes to ()
+    empty_repo = tmp_path / "empty_cmd_repo"
+    empty_repo.mkdir()
+    (empty_repo / CONFIG_FILENAME).write_text(
+        "[stewardkit]\n[stewardkit.tests]\ncommand = []\n",
+        encoding="utf-8",
+    )
+    loaded_empty = load_config(empty_repo, include_user=False)
+    assert loaded_empty.tests.command == ()
+
+    # 3. Validation rejects strings, non-lists, empty/whitespace items, non-string items, and NUL bytes
+    bad_direct_values: list[object] = [
+        "pytest -q",
+        123,
+        [""],
+        ["   "],
+        ["pytest", 42],
+        ["pytest", "arg\x00evil"],
+    ]
+    for bad_val in bad_direct_values:
+        with pytest.raises(ConfigError, match="tests.command"):
+            TestsConfig(command=bad_val)  # type: ignore[arg-type]
+
+    for idx, toml_snippet in enumerate(
+        (
+            '[stewardkit]\n[stewardkit.tests]\ncommand = "pytest -q"\n',
+            '[stewardkit]\n[stewardkit.tests]\ncommand = ["pytest", ""]\n',
+            '[stewardkit]\n[stewardkit.tests]\ncommand = ["pytest", "   "]\n',
+            '[stewardkit]\n[stewardkit.tests]\ncommand = ["pytest", 1]\n',
+            '[stewardkit]\n[stewardkit.tests]\ncommand = ["pytest\\u0000bad"]\n',
+        )
+    ):
+        bad_repo = tmp_path / f"bad_cmd_{idx}"
+        bad_repo.mkdir()
+        (bad_repo / CONFIG_FILENAME).write_text(toml_snippet, encoding="utf-8")
+        with pytest.raises(ConfigError, match="tests.command"):
+            load_config(bad_repo, include_user=False)
+
+    # 4. .stewardkit.local.toml cannot override [stewardkit.tests].command (locked table)
+    (repo / LOCAL_CONFIG_FILENAME).write_text(
+        '[stewardkit.tests]\ncommand = ["echo", "override"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="locked"):
+        load_config(repo, include_user=False)
+
+    # 5. User-level config cannot set [stewardkit.tests].command (repo-only table)
+    home = tmp_path / "home"
+    uc_file = user_config_path(home=home, env={}, platform="linux")
+    uc_file.parent.mkdir(parents=True, exist_ok=True)
+    uc_file.write_text(
+        '[stewardkit.tests]\ncommand = ["pytest"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError):
+        load_user_config_data(home_dir=home, env={}, platform="linux")

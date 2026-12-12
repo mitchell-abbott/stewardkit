@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 import pytest
@@ -18,17 +19,24 @@ from stewardkit.cli import main
 import stewardkit.config as config_mod
 from stewardkit.config import (
     CONFIG_FILENAME,
+    TestsConfig,
+    load_config,
     user_config_path,
+    write_config,
     write_user_config,
 )
 from stewardkit.doctor import CheckResult
 from stewardkit.installer import init_repo
 from stewardkit.sweep_prep import (
     ChangedFile,
+    InteractionRef,
+    SecurityTrigger,
     SweepPrepError,
     SweepPrepReport,
+    TestRunResult,
     _escape_md_cell,
     _write_bundle_safely,
+    detect_security_surfaces,
     prepare_sweep,
     render_handoff_bundle,
 )
@@ -133,6 +141,8 @@ def test_project_mode_happy_path_filters_exempt_files(tmp_path: Path) -> None:
         "repo_sync": "PASS",
         "tests_parity": "PASS",
         "git_hygiene": "PASS",
+        "protected_files": "PASS",
+        "no_test_figures_in_docs": "PASS",
         "working_tree": "PASS",
         "branch_target": "PASS",
     }
@@ -1133,3 +1143,443 @@ def test_cli_empty_out_path_rejected(
 
     with pytest.raises(SweepPrepError, match="non-empty"):
         prepare_sweep(repo, out_path="", home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+
+def test_sweep_prep_folded_check_bar_protected_and_figures(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Modifying protected docs/intent.md fails protected_files; --allow-protected downgrades to WARN
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "docs" / "intent.md").write_text("# Owner Intent\nUpdated rule.\n", encoding="utf-8")
+    _commit_all(repo, "edit protected intent doc")
+
+    rep_fail = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert rep_fail.ok is False
+    by_name = {c.name: c for c in rep_fail.checks}
+    assert by_name["protected_files"].status == "FAIL"
+    assert main(["sweep-prep", str(repo), "--home", str(home)]) == 1
+    capsys.readouterr()
+
+    rep_allowed = prepare_sweep(
+        repo, allow_protected=True, home_dir=home, disk_usage_fn=_AMPLE_DISK
+    )
+    assert rep_allowed.ok is True
+    by_name_allowed = {c.name: c for c in rep_allowed.checks}
+    assert by_name_allowed["protected_files"].status == "WARN"
+    assert main(["sweep-prep", str(repo), "--home", str(home), "--allow-protected"]) == 0
+    capsys.readouterr()
+
+    # 2. Concrete test figure leaked in docs/tests.md fails no_test_figures_in_docs
+    home2, repo2 = _setup_project_repo(tmp_path / "figures_case")
+    (repo2 / "docs" / "tests.md").write_text(
+        "# Tests\n\n## Core\n\n### tests/test_app.py\n\n"
+        "- test_greet: Verifies total is $42.50 on 2026-01-15.\n",
+        encoding="utf-8",
+    )
+    _commit_all(repo2, "leak concrete figures into tests doc")
+
+    rep_fig = prepare_sweep(repo2, home_dir=home2, disk_usage_fn=_AMPLE_DISK)
+    assert rep_fig.ok is False
+    fig_by_name = {c.name: c for c in rep_fig.checks}
+    assert fig_by_name["no_test_figures_in_docs"].status == "FAIL"
+
+    # 3. Global Mode skips protected_files and no_test_figures_in_docs gracefully
+    g_repo = tmp_path / "global_bar"
+    g_repo.mkdir()
+    (g_repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+    _init_git(g_repo)
+    _git(g_repo, "checkout", "-b", "feat/global-bar")
+    (g_repo / "app.py").write_text("X = 2\n", encoding="utf-8")
+    _commit_all(g_repo, "update app")
+
+    g_rep = prepare_sweep(g_repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert g_rep.ok is True
+    g_by_name = {c.name: c for c in g_rep.checks}
+    assert g_by_name["protected_files"].status == "PASS"
+    assert "global mode" in g_by_name["protected_files"].detail
+    assert g_by_name["no_test_figures_in_docs"].status == "PASS"
+    assert "global mode" in g_by_name["no_test_figures_in_docs"].detail
+
+
+def test_sweep_prep_prev_sha_incremental_diff_and_invalid_ref(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "src" / "app.py").write_text(
+        "def greet() -> str:\n    return 'round one'\n", encoding="utf-8"
+    )
+    commit1 = _commit_all(repo, "round 1")
+
+    (repo / "src" / "app.py").write_text(
+        "def greet() -> str:\n    return 'round two fix'\n", encoding="utf-8"
+    )
+    (repo / "docs" / "findings.md").write_text("# Findings\n- round 2 exempt\n", encoding="utf-8")
+    _commit_all(repo, "round 2 fix with exempt note")
+
+    report = prepare_sweep(repo, prev_sha=commit1, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert report.ok is True
+    assert report.prev_sha == commit1
+    assert "src/app.py" in report.incremental_diff_stat
+    assert "docs/findings.md" not in report.incremental_diff_stat
+    assert "round two fix" in report.incremental_diff_text
+    assert "round 2 exempt" not in report.incremental_diff_text
+    assert report.incremental_diff_bytes == len(report.incremental_diff_text.encode("utf-8"))
+    assert report.incremental_diff_bytes > 0
+    assert "## Incremental Fix Diff" in report.bundle_markdown
+    assert f"`{commit1}`..`{report.head_sha}`" in report.bundle_markdown
+
+    # CLI --prev-sha --json and human table
+    rc_json = main(["sweep-prep", str(repo), "--home", str(home), "--prev-sha", commit1, "--json"])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["prev_sha"] == commit1
+    assert payload["incremental_diff_bytes"] == report.incremental_diff_bytes
+    assert "src/app.py" in payload["incremental_diff_stat"]
+
+    rc_tbl = main(["sweep-prep", str(repo), "--home", str(home), "--prev-sha", commit1])
+    assert rc_tbl == 0
+    tbl_out = capsys.readouterr().out
+    assert "prev_sha" in tbl_out
+    assert commit1[:12] in tbl_out
+
+    # Invalid/unresolvable --prev-sha rejected
+    for bad_prev in ("--evil", "does-not-exist-ref", "bad ref", "bad\nref", ""):
+        with pytest.raises(SweepPrepError):
+            prepare_sweep(repo, prev_sha=bad_prev, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert main(["sweep-prep", str(repo), "--home", str(home), "--prev-sha=--evil"]) == 1
+    capsys.readouterr()
+
+
+def test_sweep_prep_detect_security_surfaces_paths_hunks_and_clean(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Clean non-security diff returns security_audit_required = False
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "src" / "app.py").write_text(
+        "def greet() -> str:\n    return 'harmless message'\n", encoding="utf-8"
+    )
+    _commit_all(repo, "clean harmless change")
+
+    clean_rep = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert clean_rep.ok is True
+    assert clean_rep.security_audit_required is False
+    assert clean_rep.security_triggers == []
+    assert "**Security Audit Required:** no" in clean_rep.bundle_markdown
+
+    # Direct unit test of path & hunk triggers (ignoring +++ headers and removed - lines)
+    synthetic_diff = (
+        "diff --git a/src/runner.py b/src/runner.py\n"
+        "--- a/src/runner.py\n"
+        "+++ b/src/runner.py\n"
+        "@@ -1,3 +1,8 @@\n"
+        "-os.system('old removed line')\n"
+        "+import subprocess\n"
+        "+os.open(p, os.O_NOFOLLOW)\n"
+        "+urllib.request.urlopen(url)\n"
+        "+digest = hashlib.sha256(b'x')\n"
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "+++ b/.github/workflows/ci.yml\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+permissions:\n"
+        "+  id-token: write\n"
+    )
+    triggers = detect_security_surfaces(
+        [
+            ".github/workflows/ci.yml",
+            "scripts/release.sh",
+            "src/auth_tokens.py",
+            "pyproject.toml",
+            "src/runner.py",
+            "src/monkey.py",
+        ],
+        synthetic_diff,
+    )
+    assert all(isinstance(t, SecurityTrigger) for t in triggers)
+    by_cat_path = {(t.category, t.path): t.reasons for t in triggers}
+    assert ("ci_workflow", ".github/workflows/ci.yml") in by_cat_path
+    assert ("build_release_script", "scripts/release.sh") in by_cat_path
+    assert ("auth_crypto_secrets", "src/auth_tokens.py") in by_cat_path
+    assert ("dependencies_packaging", "pyproject.toml") in by_cat_path
+    assert ("shell_exec", "src/runner.py") in by_cat_path
+    assert ("filesystem_symlink", "src/runner.py") in by_cat_path
+    assert ("network_api", "src/runner.py") in by_cat_path
+    assert ("crypto_deserialization", "src/runner.py") in by_cat_path
+    assert ("ci_permissions_secrets", ".github/workflows/ci.yml") in by_cat_path
+    # Removed line os.system must NOT be flagged, and monkey.py must NOT trigger auth/key
+    assert not any("os.system" in r for r in by_cat_path[("shell_exec", "src/runner.py")])
+    assert not any(t.path == "src/monkey.py" for t in triggers)
+
+    # 2. End-to-end prepare_sweep + CLI with security-sensitive commit
+    (repo / "src" / "auth_helper.py").write_text(
+        "import subprocess\n\ndef verify_token() -> None:\n    subprocess.run(['true'])\n",
+        encoding="utf-8",
+    )
+    _commit_all(repo, "add auth helper using subprocess")
+
+    sec_rep = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert sec_rep.security_audit_required is True
+    sec_cats = {t.category for t in sec_rep.security_triggers}
+    assert {"auth_crypto_secrets", "shell_exec"}.issubset(sec_cats)
+    assert "## Security Audit Trigger" in sec_rep.bundle_markdown
+    assert "**Security Audit Required:** yes" in sec_rep.bundle_markdown
+
+    rc_json = main(["sweep-prep", str(repo), "--home", str(home), "--json"])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["security_audit_required"] is True
+    assert len(payload["security_triggers"]) >= 2
+
+    rc_tbl = main(["sweep-prep", str(repo), "--home", str(home)])
+    assert rc_tbl == 0
+    out_tbl = capsys.readouterr().out
+    assert "WARN" in out_tbl
+    assert "audit required" in out_tbl
+
+
+def test_sweep_prep_interaction_refs_auto_symbols_grep_and_caps(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    (repo / "src" / "ledger.py").write_text(
+        "def compute_ledger_balance(amount: int) -> int:\n"
+        "    return amount + 1\n\n"
+        "def test_helper_ignored() -> int:\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "caller.py").write_text(
+        "from src.ledger import compute_ledger_balance\n"
+        "FLAG = '-e'\n"
+        "VAL = compute_ledger_balance(10)\n",
+        encoding="utf-8",
+    )
+    # File with >30 occurrences to test per-query 25-line truncation cap
+    many_lines = "\n".join(f"CAP_MARKER_TOKEN_{i} = 'CAP_MARKER_TOKEN'" for i in range(35)) + "\n"
+    (repo / "src" / "many.py").write_text(many_lines, encoding="utf-8")
+    _commit_all(repo, "add ledger, caller, and many occurrences")
+
+    # 1. Auto-symbol extraction + explicit option-like --grep "-e" + truncation cap
+    rep = prepare_sweep(
+        repo,
+        grep_patterns=["-e", "CAP_MARKER_TOKEN", "NON_EXISTENT_NEEDLE"],
+        auto_refs=True,
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+    )
+    assert rep.ok is True
+    by_query = {r.query: r for r in rep.interaction_refs}
+    assert all(isinstance(r, InteractionRef) for r in rep.interaction_refs)
+    assert "compute_ledger_balance" in by_query
+    assert by_query["compute_ledger_balance"].source == "auto-symbol"
+    assert any("src/caller.py:" in line for line in by_query["compute_ledger_balance"].matches)
+    # test_* functions are not auto-extracted
+    assert "test_helper_ignored" not in by_query
+
+    # Option-like pattern "-e" safely matched via fixed-string -F -e
+    assert "-e" in by_query
+    assert by_query["-e"].source == "grep"
+    assert any("src/caller.py:" in line for line in by_query["-e"].matches)
+
+    # Cap at 25 lines marks truncated=True
+    assert "CAP_MARKER_TOKEN" in by_query
+    assert len(by_query["CAP_MARKER_TOKEN"].matches) == 25
+    assert by_query["CAP_MARKER_TOKEN"].truncated is True
+
+    # Explicit grep with 0 matches still recorded
+    assert "NON_EXISTENT_NEEDLE" in by_query
+    assert by_query["NON_EXISTENT_NEEDLE"].matches == ()
+
+    assert "## Interaction Surface & Repo-Wide References" in rep.bundle_markdown
+    assert "### `compute_ledger_balance` (auto-symbol)" in rep.bundle_markdown
+    assert "### `CAP_MARKER_TOKEN` (grep) _(truncated)_" in rep.bundle_markdown
+
+    # 2. --no-auto-refs disables auto-symbol lookup while honoring explicit --grep
+    rc_no_auto = main(
+        [
+            "sweep-prep",
+            str(repo),
+            "--home",
+            str(home),
+            "--no-auto-refs",
+            "--grep=-e",
+            "--json",
+        ]
+    )
+    assert rc_no_auto == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [r["query"] for r in payload["interaction_refs"]] == ["-e"]
+
+    # 3. Empty or NUL --grep patterns rejected
+    for bad_pat in ("", "   ", "bad\x00pat"):
+        with pytest.raises(SweepPrepError, match="--grep"):
+            prepare_sweep(repo, grep_patterns=[bad_pat], home_dir=home, disk_usage_fn=_AMPLE_DISK)
+
+
+def test_sweep_prep_embedded_specialist_routing_and_no_skills(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    sdir = home / ".claude" / "skills"
+    for rel, name, desc in (
+        ("backend-architect", "agency-backend-architect", "Backend software architecture engineering"),
+        ("code-reviewer", "agency-code-reviewer", "Code reviewer review correctness"),
+        ("appsec-engineer", "agency-appsec-engineer", "Application security audit appsec"),
+    ):
+        d = sdir / rel
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {desc}\n---\n# {name}\n",
+            encoding="utf-8",
+        )
+
+    (repo / "src" / "auth_service.py").write_text("TOKEN = 'v2'\n", encoding="utf-8")
+    _commit_all(repo, "add auth service")
+
+    rep = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert rep.ok is True
+    assert rep.specialist_routing is not None
+    doms = {d.domain: d for d in rep.specialist_routing.domains}
+    assert {"backend", "code-review", "security-audit"}.issubset(doms.keys())
+    assert doms["backend"].matched is True
+    assert doms["security-audit"].matched is True
+    assert "## Recommended Specialist Bindings" in rep.bundle_markdown
+    assert "`agency-appsec-engineer`" in rep.bundle_markdown
+
+    # CLI JSON & --no-skills
+    rc_json = main(["sweep-prep", str(repo), "--home", str(home), "--json"])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["specialist_routing"] is not None
+    assert payload["specialist_routing"]["unmatched_domains"] == []
+
+    rep_no_skills = prepare_sweep(
+        repo, include_skills=False, home_dir=home, disk_usage_fn=_AMPLE_DISK
+    )
+    assert rep_no_skills.specialist_routing is None
+    assert "## Recommended Specialist Bindings" not in rep_no_skills.bundle_markdown
+
+    rc_no_skills = main(["sweep-prep", str(repo), "--home", str(home), "--no-skills", "--json"])
+    assert rc_no_skills == 0
+    payload_no_skills = json.loads(capsys.readouterr().out)
+    assert payload_no_skills["specialist_routing"] is None
+
+
+def test_sweep_prep_opt_in_run_tests_pass_fail_timeout_and_guards(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, repo = _setup_project_repo(tmp_path)
+    sentinel = tmp_path / "should_not_run.txt"
+
+    # Configure [stewardkit.tests].command to write a sentinel file
+    cfg = load_config(repo, include_local=False, include_user=False)
+    cfg.tests = TestsConfig(
+        roots=cfg.tests.roots,
+        check_doc_readers=cfg.tests.check_doc_readers,
+        ignore_globs=cfg.tests.ignore_globs,
+        command=(
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(sentinel)!r}).write_text('ran'); print('OK_TESTS')",
+        ),
+    )
+    write_config(repo, cfg)
+    (repo / "src" / "app.py").write_text("def greet() -> str:\n    return 'tested'\n", encoding="utf-8")
+    _commit_all(repo, "configure test command")
+
+    # 1. Default run_tests=False NEVER executes the configured test command
+    rep_no_run = prepare_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert rep_no_run.ok is True
+    assert rep_no_run.test_result is None
+    assert not sentinel.exists()
+    assert "## Verification & Test Run" not in rep_no_run.bundle_markdown
+
+    # 2. Opt-in run_tests=True executes configured [stewardkit.tests].command and captures PASS
+    rep_pass = prepare_sweep(repo, run_tests=True, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    assert sentinel.is_file()
+    assert rep_pass.ok is True
+    assert isinstance(rep_pass.test_result, TestRunResult)
+    assert rep_pass.test_result.passed is True
+    assert rep_pass.test_result.exit_code == 0
+    assert rep_pass.test_result.timed_out is False
+    assert "OK_TESTS" in rep_pass.test_result.output_excerpt
+    by_name = {c.name: c for c in rep_pass.checks}
+    assert by_name["test_suite"].status == "PASS"
+    assert "## Verification & Test Run" in rep_pass.bundle_markdown
+
+    # 3. Failing --test-cmd marks test_suite FAIL and report.ok = False (CLI exits 1)
+    fail_cmd = f'"{sys.executable}" -c "import sys; print(\'BOOM_FAIL\'); sys.exit(2)"'
+    rep_fail = prepare_sweep(
+        repo, run_tests=True, test_cmd=fail_cmd, home_dir=home, disk_usage_fn=_AMPLE_DISK
+    )
+    assert rep_fail.ok is False
+    assert rep_fail.test_result is not None
+    assert rep_fail.test_result.passed is False
+    assert rep_fail.test_result.exit_code == 2
+    assert "BOOM_FAIL" in rep_fail.test_result.output_excerpt
+    assert {c.name: c.status for c in rep_fail.checks}["test_suite"] == "FAIL"
+
+    rc_fail_json = main(
+        [
+            "sweep-prep",
+            str(repo),
+            "--home",
+            str(home),
+            "--run-tests",
+            "--test-cmd",
+            fail_cmd,
+            "--json",
+        ]
+    )
+    assert rc_fail_json == 1
+    fail_payload = json.loads(capsys.readouterr().out)
+    assert fail_payload["ok"] is False
+    assert fail_payload["test_result"]["exit_code"] == 2
+    assert fail_payload["test_result"]["passed"] is False
+
+    # 4. Timeout handling
+    slow_cmd = f'"{sys.executable}" -c "import time; time.sleep(5)"'
+    rep_timeout = prepare_sweep(
+        repo,
+        run_tests=True,
+        test_cmd=slow_cmd,
+        test_timeout=1,
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+    )
+    assert rep_timeout.ok is False
+    assert rep_timeout.test_result is not None
+    assert rep_timeout.test_result.timed_out is True
+    assert rep_timeout.test_result.passed is False
+    assert rep_timeout.test_result.exit_code is None
+    assert "TIMED OUT" in rep_timeout.bundle_markdown
+
+    # 5. Large output (>16 KiB) truncated to tail
+    loud_cmd = f'"{sys.executable}" -c "print(\'A\' * 20000 + \'TAIL_MARKER\')"'
+    rep_loud = prepare_sweep(
+        repo, run_tests=True, test_cmd=loud_cmd, home_dir=home, disk_usage_fn=_AMPLE_DISK
+    )
+    assert rep_loud.test_result is not None
+    assert rep_loud.test_result.truncated is True
+    assert "TAIL_MARKER" in rep_loud.test_result.output_excerpt
+    assert len(rep_loud.test_result.output_excerpt.encode("utf-8")) <= 16_384
+
+    # 6. Guard checks: --test-cmd without --run-tests, invalid timeout, missing configured command
+    with pytest.raises(SweepPrepError, match="--test-cmd requires --run-tests"):
+        prepare_sweep(repo, run_tests=False, test_cmd="pytest", home_dir=home)
+    assert main(["sweep-prep", str(repo), "--home", str(home), "--test-cmd", "pytest"]) == 1
+    capsys.readouterr()
+
+    with pytest.raises(SweepPrepError, match="positive integer"):
+        prepare_sweep(repo, run_tests=True, test_timeout=0, home_dir=home)
+
+    home_nocmd, repo_nocmd = _setup_project_repo(tmp_path / "no_cmd_repo")
+    (repo_nocmd / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
+    _commit_all(repo_nocmd, "change without configured test command")
+    with pytest.raises(SweepPrepError, match="no test command configured"):
+        prepare_sweep(repo_nocmd, run_tests=True, home_dir=home_nocmd, disk_usage_fn=_AMPLE_DISK)

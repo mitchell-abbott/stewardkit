@@ -51,7 +51,13 @@ from stewardkit.installer import (
 from stewardkit.markers import MarkerError
 from stewardkit.nits import NitsError, archive_nits, sync_nits_github
 from stewardkit.scaffold_ci import ScaffoldCIError, scaffold_ci as run_scaffold_ci
-from stewardkit.skills import SkillsError, discover_skills, match_skills
+from stewardkit.skills import (
+    DiffSkillRouting,
+    SkillsError,
+    discover_skills,
+    match_skills,
+    match_skills_from_diff,
+)
 from stewardkit.sweep_prep import SweepPrepError, prepare_sweep
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_SUMMARY,
@@ -1097,6 +1103,38 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _serialize_skill_routing(routing: DiffSkillRouting) -> dict[str, Any]:
+    return {
+        "domains": [
+            {
+                "domain": d.domain,
+                "query": d.query,
+                "files": list(d.files),
+                "matched": d.matched,
+                "matches": [
+                    {
+                        "rank": idx,
+                        "score": m.score,
+                        "matched_tokens": list(m.matched_tokens),
+                        "name": m.skill.name,
+                        "dir_name": m.skill.dir_name,
+                        "category": m.skill.category,
+                        "description": m.skill.description,
+                        "path": str(m.skill.path),
+                        "harnesses": list(m.skill.harnesses),
+                    }
+                    for idx, m in enumerate(d.matches, start=1)
+                ],
+            }
+            for d in routing.domains
+        ],
+        "unmatched_domains": list(routing.unmatched_domains),
+        "require_specialist_skills": routing.require_specialist_skills,
+        "recommended_specialist_catalog": routing.recommended_specialist_catalog,
+        "pause_required": routing.pause_required,
+    }
+
+
 def _cmd_sweep_prep(args: argparse.Namespace) -> int:
     try:
         repo = find_repo_root(Path(args.repo))
@@ -1114,11 +1152,31 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
             out_path=out_path,
             skip_checks=args.skip_checks,
             home_dir=home_dir,
+            prev_sha=args.prev_sha,
+            allow_protected=args.allow_protected,
+            grep_patterns=args.grep_patterns or (),
+            auto_refs=not args.no_auto_refs,
+            include_skills=not args.no_skills,
+            run_tests=args.run_tests,
+            test_cmd=args.test_cmd,
+            test_timeout=args.test_timeout,
         )
     except (SweepPrepError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
         return _emit_error("sweep-prep", exc, as_json=args.json)
 
     if args.json:
+        test_payload: dict[str, Any] | None = None
+        if report.test_result is not None:
+            tr = report.test_result
+            test_payload = {
+                "command": list(tr.command),
+                "exit_code": tr.exit_code,
+                "passed": tr.passed,
+                "timed_out": tr.timed_out,
+                "duration_sec": tr.duration_sec,
+                "output_excerpt": tr.output_excerpt,
+                "truncated": tr.truncated,
+            }
         _emit_json(
             {
                 "ok": report.ok,
@@ -1130,6 +1188,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                 "base_sha": report.base_sha,
                 "head_sha": report.head_sha,
                 "merge_base": report.merge_base,
+                "prev_sha": report.prev_sha,
                 "dirty": report.dirty,
                 "dirty_files": list(report.dirty_files),
                 "checks": [
@@ -1146,6 +1205,32 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                 ],
                 "diff_stat": report.diff_stat,
                 "diff_bytes": report.diff_bytes,
+                "incremental_diff_stat": report.incremental_diff_stat,
+                "incremental_diff_bytes": report.incremental_diff_bytes,
+                "security_audit_required": report.security_audit_required,
+                "security_triggers": [
+                    {
+                        "category": t.category,
+                        "path": t.path,
+                        "reasons": list(t.reasons),
+                    }
+                    for t in report.security_triggers
+                ],
+                "interaction_refs": [
+                    {
+                        "query": r.query,
+                        "source": r.source,
+                        "matches": list(r.matches),
+                        "truncated": r.truncated,
+                    }
+                    for r in report.interaction_refs
+                ],
+                "specialist_routing": (
+                    _serialize_skill_routing(report.specialist_routing)
+                    if report.specialist_routing is not None
+                    else None
+                ),
+                "test_result": test_payload,
                 "zero_change_exit": report.zero_change_exit,
                 "bundle_path": str(report.bundle_path) if report.bundle_path is not None else None,
             }
@@ -1171,10 +1256,51 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
             ("INFO", "branch", f"{_sanitize_terminal_text(report.branch)} ({report.mode} mode)"),
             ("INFO", "base", f"{_sanitize_terminal_text(report.base_ref)} ({report.base_sha[:12]})"),
             ("INFO", "head", report.head_sha[:12]),
-            ("INFO", "changes", changes_detail),
-            ("INFO", "bundle", _sanitize_terminal_text(bundle_detail)),
         ]
     )
+    if report.prev_sha is not None:
+        rows.append(
+            (
+                "INFO",
+                "prev_sha",
+                f"{report.prev_sha[:12]} ({report.incremental_diff_bytes} incremental bytes)",
+            )
+        )
+    rows.append(("INFO", "changes", changes_detail))
+    if report.security_audit_required:
+        cats = list(dict.fromkeys(t.category for t in report.security_triggers))
+        cats_label = ", ".join(cats)
+        rows.append(
+            (
+                "WARN",
+                "security",
+                _sanitize_terminal_text(
+                    f"audit required ({len(report.security_triggers)} trigger(s): {cats_label})"
+                ),
+            )
+        )
+    else:
+        rows.append(("INFO", "security", "no security-sensitive surfaces detected"))
+    if report.interaction_refs:
+        rows.append(
+            ("INFO", "refs", f"{len(report.interaction_refs)} reference query(ies) bundled")
+        )
+    if report.specialist_routing is not None:
+        sr = report.specialist_routing
+        total_domains = len(sr.domains)
+        matched_domains = sum(1 for d in sr.domains if d.matched)
+        if sr.unmatched_domains or sr.pause_required:
+            unmatched_csv = ", ".join(sr.unmatched_domains)
+            detail = (
+                f"{matched_domains}/{total_domains} domain(s) matched; "
+                f"unmatched: {unmatched_csv}"
+            )
+            if sr.pause_required:
+                detail += " (pause required: require_specialist_skills = true)"
+            rows.append(("WARN", "specialists", _sanitize_terminal_text(detail)))
+        else:
+            rows.append(("INFO", "specialists", f"{matched_domains}/{total_domains} domain(s) matched"))
+    rows.append(("INFO", "bundle", _sanitize_terminal_text(bundle_detail)))
     _print_table(rows)
     return 0 if report.ok else 1
 
@@ -1263,23 +1389,93 @@ def _cmd_skills_list(args: argparse.Namespace) -> int:
 
 def _cmd_skills_match(args: argparse.Namespace) -> int:
     try:
-        query = " ".join(args.query)
-        if not query.strip():
-            raise SkillsError("query must be non-empty")
-        if args.limit < 1:
+        query = " ".join(args.query) if args.query else ""
+        has_query_args = bool(args.query)
+        has_query = bool(query.strip())
+        if args.from_diff and has_query_args:
+            raise SkillsError("cannot combine positional query with --from-diff")
+        if not args.from_diff and not has_query:
+            if has_query_args:
+                raise SkillsError("query must be non-empty")
+            raise SkillsError("provide a non-empty query or pass --from-diff")
+        if args.base is not None and not args.from_diff:
+            raise SkillsError("--base requires --from-diff")
+        effective_limit = args.limit if args.limit is not None else (3 if args.from_diff else 5)
+        if effective_limit < 1:
             raise SkillsError("limit must be >= 1")
         repo = find_repo_root(Path(args.repo))
         home_dir = (
             resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
         )
         harnesses = _flatten_csv(args.harness)
+
+        if args.from_diff:
+            changed_paths, routing, inventory = match_skills_from_diff(
+                repo,
+                base_ref=args.base,
+                harnesses=harnesses,
+                home_dir=home_dir,
+                limit=effective_limit,
+            )
+            if args.json:
+                routing_payload = _serialize_skill_routing(routing)
+                _emit_json(
+                    {
+                        "ok": True,
+                        "mode": "from-diff",
+                        "base_ref": args.base,
+                        "limit": effective_limit,
+                        "files": list(changed_paths),
+                        "harnesses_scanned": list(inventory.harnesses_scanned),
+                        "warnings": list(inventory.warnings),
+                        **routing_payload,
+                    }
+                )
+                return 0
+
+            rows: list[tuple[str, str, str]] = []
+            if not routing.domains:
+                rows.append(("INFO", "from-diff", "no reviewable changed files found"))
+            else:
+                for dom in routing.domains:
+                    dom_label = _sanitize_terminal_text(dom.domain)
+                    if dom.matched:
+                        top = dom.matches[0]
+                        detail = _sanitize_terminal_text(
+                            f"{top.skill.name} ({top.score:.2f}) — {top.skill.path}"
+                        )
+                        rows.append(("MATCH", dom_label, detail))
+                    else:
+                        rows.append(
+                            (
+                                "WARN",
+                                dom_label,
+                                _sanitize_terminal_text(f"unmatched (query: {dom.query})"),
+                            )
+                        )
+                if routing.pause_required:
+                    unmatched_csv = ", ".join(routing.unmatched_domains)
+                    pause_detail = (
+                        f"require_specialist_skills = true with unmatched domain(s): "
+                        f"{unmatched_csv}"
+                    )
+                    if routing.recommended_specialist_catalog:
+                        pause_detail += (
+                            f"; recommended catalog: {routing.recommended_specialist_catalog}"
+                        )
+                    rows.append(("WARN", "pause", _sanitize_terminal_text(pause_detail)))
+            for warning in inventory.warnings:
+                rows.append(("WARN", "warning", _sanitize_terminal_text(warning)))
+            _print_table(rows)
+            return 0
+
         inventory = discover_skills(
             repo_root=repo,
             harnesses=harnesses,
             home_dir=home_dir,
             include_managed=False,
         )
-        matches = match_skills(query, inventory, limit=args.limit)
+        matches = match_skills(query, inventory, limit=effective_limit)
     except (SkillsError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
         return _emit_error("skills match", exc, as_json=args.json)
 
@@ -1290,7 +1486,7 @@ def _cmd_skills_match(args: argparse.Namespace) -> int:
                 "query": query,
                 "matched": bool(matches),
                 "count": len(matches),
-                "limit": args.limit,
+                "limit": effective_limit,
                 "harnesses_scanned": list(inventory.harnesses_scanned),
                 "require_specialist_skills": inventory.require_specialist_skills,
                 "recommended_specialist_catalog": inventory.recommended_specialist_catalog,
@@ -1313,7 +1509,7 @@ def _cmd_skills_match(args: argparse.Namespace) -> int:
         )
         return 0
 
-    rows: list[tuple[str, str, str]] = []
+    rows = []
     if matches:
         for idx, m in enumerate(matches, start=1):
             name = _sanitize_terminal_text(m.skill.name)
@@ -1924,6 +2120,49 @@ def build_parser() -> argparse.ArgumentParser:
         help="Base git ref to diff against (default: configured git.default_branch).",
     )
     p_sp.add_argument(
+        "--prev-sha",
+        default=None,
+        help="Previous checkpoint commit ref to compute an incremental fix diff (<prev-sha>..HEAD).",
+    )
+    p_sp.add_argument(
+        "--allow-protected",
+        action="store_true",
+        help="Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.",
+    )
+    p_sp.add_argument(
+        "--grep",
+        action="append",
+        dest="grep_patterns",
+        default=None,
+        help="Bundle fixed-string repo-wide git grep results for this pattern (repeatable).",
+    )
+    p_sp.add_argument(
+        "--no-auto-refs",
+        action="store_true",
+        help="Disable automatic changed-symbol reference lookups in the handoff bundle.",
+    )
+    p_sp.add_argument(
+        "--no-skills",
+        action="store_true",
+        help="Skip embedded specialist skill routing in the handoff bundle.",
+    )
+    p_sp.add_argument(
+        "--run-tests",
+        action="store_true",
+        help="Opt-in execution of configured [stewardkit.tests].command (or --test-cmd) and capture output.",
+    )
+    p_sp.add_argument(
+        "--test-cmd",
+        default=None,
+        help="Explicit test command to run when --run-tests is set (overrides [stewardkit.tests].command).",
+    )
+    p_sp.add_argument(
+        "--test-timeout",
+        type=int,
+        default=300,
+        help="Timeout in seconds for --run-tests execution (default: 300).",
+    )
+    p_sp.add_argument(
         "--out",
         default=None,
         help="Write the frozen review handoff bundle Markdown to this file path.",
@@ -1931,7 +2170,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument(
         "--skip-checks",
         action="store_true",
-        help="Skip all pre-sweep checks (disk space, repo sync, tests parity, git hygiene, working tree, branch target).",
+        help="Skip standard pre-sweep checks (disk space, repo sync, tests parity, git hygiene, Bar gates, working tree, branch target).",
     )
     p_sp.add_argument("--home", help="Override user home directory.")
     p_sp.add_argument(
@@ -1979,12 +2218,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_skills_match = skills_sub.add_parser(
         "match",
-        help="Deterministically match a task or domain query against installed specialist skills.",
+        help="Deterministically match a task/domain query or git diff against installed specialist skills.",
     )
     p_skills_match.add_argument(
         "query",
-        nargs="+",
-        help="Task or domain query to match (quoted or unquoted words).",
+        nargs="*",
+        help="Task or domain query to match (omit when using --from-diff).",
+    )
+    p_skills_match.add_argument(
+        "--from-diff",
+        action="store_true",
+        help="Infer domains from non-exempt changed files in the current git diff and working tree.",
+    )
+    p_skills_match.add_argument(
+        "--base",
+        default=None,
+        help="Base git ref for --from-diff (default: configured git.default_branch).",
     )
     p_skills_match.add_argument(
         "--repo",
@@ -1994,8 +2243,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_skills_match.add_argument(
         "--limit",
         type=int,
-        default=5,
-        help="Maximum number of ranked matches to return (default: 5).",
+        default=None,
+        help="Maximum number of ranked matches to return per query/domain (default: 5, or 3 with --from-diff).",
     )
     p_skills_match.add_argument(
         "--harness",

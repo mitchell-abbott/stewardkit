@@ -27,7 +27,7 @@ from stewardkit.config import (
     resolve_path_strict_cycles,
 )
 from stewardkit.doctor import CheckResult, has_failures
-from stewardkit.sweep_prep import (
+from stewardkit._git_utils import (
     _OID_HEX_RE,
     _decode_utf8,
     _normalize_exempt_patterns,
