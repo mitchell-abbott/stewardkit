@@ -9,6 +9,7 @@ import re
 import subprocess
 
 _OID_HEX_RE = re.compile(r"[0-9a-f]{40,64}")
+_INDEX_SYMLINK_MODE_RE = re.compile(r"^index [0-9a-f]++\.\.[0-9a-f]++ 120000$")
 _ACRONYM_BOUNDARY_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _ALPHA_NUM_TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -381,7 +382,10 @@ def detect_security_surfaces(
                 pending_symlink_mode = False
                 header_fallback_path = _extract_diff_header_dst_path(raw_line, repo_subpath)
                 continue
-            if not in_hunk and raw_line in {"new file mode 120000", "new mode 120000"}:
+            if not in_hunk and (
+                raw_line in {"new file mode 120000", "new mode 120000"}
+                or _INDEX_SYMLINK_MODE_RE.fullmatch(raw_line) is not None
+            ):
                 pending_symlink_mode = True
                 continue
             if not in_hunk and raw_line.startswith(("rename to ", "copy to ")):

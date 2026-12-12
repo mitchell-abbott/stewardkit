@@ -1462,7 +1462,9 @@ def test_sweep_prep_detect_security_surfaces_paths_hunks_and_clean(
     )
 
     # Committed git symlink mode (120000): new symlink with +++ header, mode-only 100644 -> 120000
-    # without +++ header (both mid-diff and at EOF, including spaces), and repo_subpath normalization.
+    # without +++ header (both mid-diff and at EOF, including spaces), retargeted existing symlink
+    # (`index <old>..<new> 120000`), and repo_subpath normalization; deleted symlinks and
+    # 120000 -> 100644 conversions are ignored.
     symlink_diff = (
         "diff --git a/docs/link b/docs/link\n"
         "new file mode 120000\n"
@@ -1474,6 +1476,22 @@ def test_sweep_prep_detect_security_surfaces_paths_hunks_and_clean(
         "diff --git a/docs/mode_link b/docs/mode_link\n"
         "old mode 100644\n"
         "new mode 120000\n"
+        "diff --git a/docs/retarget_link b/docs/retarget_link\n"
+        "index 3b18e51..9daeafb 120000\n"
+        "--- a/docs/retarget_link\n"
+        "+++ b/docs/retarget_link\n"
+        "@@ -1 +1 @@\n"
+        "-../safe.txt\n"
+        "+../secret.txt\n"
+        "diff --git a/docs/sym_to_reg b/docs/sym_to_reg\n"
+        "old mode 120000\n"
+        "new mode 100644\n"
+        "index 3b18e51..9daeafb\n"
+        "--- a/docs/sym_to_reg\n"
+        "+++ b/docs/sym_to_reg\n"
+        "@@ -1 +1 @@\n"
+        "-../safe.txt\n"
+        "+plain regular text\n"
         "diff --git a/docs/deleted_link b/docs/deleted_link\n"
         "deleted file mode 120000\n"
         "index 1111111..0000000\n"
@@ -1486,15 +1504,55 @@ def test_sweep_prep_detect_security_surfaces_paths_hunks_and_clean(
         "new mode 120000\n"
     )
     sym_triggers = detect_security_surfaces(
-        ["docs/link", "docs/mode_link", "docs/deleted_link", "docs/tail link"],
+        [
+            "docs/link",
+            "docs/mode_link",
+            "docs/retarget_link",
+            "docs/sym_to_reg",
+            "docs/deleted_link",
+            "docs/tail link",
+        ],
         symlink_diff,
     )
     sym_map = {(t.category, t.path): t.reasons for t in sym_triggers}
     assert ("filesystem_symlink", "docs/link") in sym_map
     assert ("filesystem_symlink", "docs/mode_link") in sym_map
+    assert ("filesystem_symlink", "docs/retarget_link") in sym_map
     assert ("filesystem_symlink", "docs/tail link") in sym_map
+    assert ("filesystem_symlink", "docs/sym_to_reg") not in sym_map
     assert ("filesystem_symlink", "docs/deleted_link") not in sym_map
     assert "120000" in " ".join(sym_map[("filesystem_symlink", "docs/mode_link")])
+    assert "120000" in " ".join(sym_map[("filesystem_symlink", "docs/retarget_link")])
+
+    # Isolated synthetic retarget diff triggers security audit on exact path; isolated
+    # 120000 -> 100644 symlink-to-regular conversion produces zero triggers.
+    retarget_only_diff = (
+        "diff --git a/docs/existing_link b/docs/existing_link\n"
+        "index 3b18e51..9daeafb 120000\n"
+        "--- a/docs/existing_link\n"
+        "+++ b/docs/existing_link\n"
+        "@@ -1 +1 @@\n"
+        "-../old_target.txt\n"
+        "+../new_target.txt\n"
+    )
+    retarget_only_triggers = detect_security_surfaces(["docs/existing_link"], retarget_only_diff)
+    assert bool(retarget_only_triggers) is True
+    assert {(t.category, t.path) for t in retarget_only_triggers} == {
+        ("filesystem_symlink", "docs/existing_link")
+    }
+
+    sym_to_reg_only_diff = (
+        "diff --git a/docs/regularized b/docs/regularized\n"
+        "old mode 120000\n"
+        "new mode 100644\n"
+        "index 3b18e51..9daeafb\n"
+        "--- a/docs/regularized\n"
+        "+++ b/docs/regularized\n"
+        "@@ -1 +1 @@\n"
+        "-../old_target.txt\n"
+        "+regular content\n"
+    )
+    assert detect_security_surfaces(["docs/regularized"], sym_to_reg_only_diff) == []
 
     sub_sym_diff = (
         "diff --git a/packages/a/docs/sub_link b/packages/a/docs/sub_link\n"
@@ -1529,6 +1587,32 @@ def test_sweep_prep_detect_security_surfaces_paths_hunks_and_clean(
         sym_pairs = {(t.category, t.path) for t in sym_rep.security_triggers}
         assert ("filesystem_symlink", "docs/sym_new") in sym_pairs
         assert ("filesystem_symlink", "docs/sym_mode") in sym_pairs
+
+        # End-to-end git repo: retargeting an already-committed symlink (`index <old>..<new> 120000`)
+        # sets security_audit_required = True with filesystem_symlink, while converting an existing
+        # symlink to a regular file does not falsely trigger.
+        home_rt, repo_rt = _setup_project_repo(tmp_path / "git_symlink_retarget")
+        _git(repo_rt, "checkout", "main")
+        (repo_rt / "docs" / "sym_retarget").symlink_to("../safe.txt")
+        (repo_rt / "docs" / "sym_to_reg").symlink_to("../safe.txt")
+        _commit_all(repo_rt, "seed committed symlinks on main")
+        _git(repo_rt, "branch", "-f", "feat/demo", "main")
+        _git(repo_rt, "checkout", "feat/demo")
+
+        (repo_rt / "docs" / "sym_retarget").unlink()
+        (repo_rt / "docs" / "sym_retarget").symlink_to("../outside_target.txt")
+        (repo_rt / "docs" / "sym_to_reg").unlink()
+        (repo_rt / "docs" / "sym_to_reg").write_text("plain regular file\n", encoding="utf-8")
+        _commit_all(repo_rt, "retarget existing symlink and convert other symlink to regular file")
+
+        rt_rep = prepare_sweep(repo_rt, home_dir=home_rt, disk_usage_fn=_AMPLE_DISK)
+        assert rt_rep.security_audit_required is True
+        assert "new file mode 120000" not in rt_rep.diff_text
+        assert " 120000\n" in rt_rep.diff_text
+        assert "deleted file mode 120000\n" in rt_rep.diff_text
+        assert "new file mode 100644\n" in rt_rep.diff_text
+        rt_pairs = {(t.category, t.path) for t in rt_rep.security_triggers}
+        assert rt_pairs == {("filesystem_symlink", "docs/sym_retarget")}
 
     # 2. End-to-end prepare_sweep + CLI with security-sensitive commit
     (repo / "src" / "auth_helper.py").write_text(
