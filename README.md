@@ -359,7 +359,7 @@ stewardkit scaffold-ci --with-check-bar --with-sync-nits
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/mitchell-abbott/stewardkit
-    rev: v0.6.0
+    rev: v0.7.0
     hooks:
       - id: stewardkit-sync-check
       - id: stewardkit-check-tests

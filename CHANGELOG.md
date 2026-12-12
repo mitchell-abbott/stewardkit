@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
 ### Added
 
 - Added `stewardkit scaffold-ci` (`src/stewardkit/scaffold_ci.py`) and `stewardkit init --scaffold-ci` for pure-stdlib zero-trust GitHub Actions CI workflow scaffolding in Project Mode (`--with-check-bar`, `--with-sync-nits`, `--base-branch`, `--force`, `--dry-run`, `--json`): generates SHA-pinned, least-privilege, `persist-credentials: false`, expression-injection-free `.github/workflows/stewardkit-ci.yml` (and opt-in `.github/workflows/stewardkit-sync-nits.yml`), enforces Project Mode with CI-isolated shared config loading (`include_local=False, include_user=False`), validates base branches against a strict ASCII allowlist and pre-validates `.github`/`.github/workflows`/workflow symlink containment before any I/O (including before writing `.stewardkit.toml` in `init --scaffold-ci`), and preserves custom workflow edits unless `--force` is passed.
