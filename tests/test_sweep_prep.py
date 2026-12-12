@@ -156,6 +156,9 @@ def test_project_mode_happy_path_filters_exempt_files(tmp_path: Path) -> None:
         "no_test_figures_in_docs": "PASS",
         "working_tree": "PASS",
         "branch_target": "PASS",
+        "secret_scan": "PASS",
+        "python_compat": "PASS",
+        "perf_prescreen": "PASS",
     }
 
     assert [cf.path for cf in report.reviewable_files] == ["src/app.py"]
