@@ -15,6 +15,7 @@ from stewardkit._perf_specs import (
 )
 
 _OID_HEX_RE = re.compile(r"[0-9a-f]{40,64}")
+_MAX_SYMREF_HOPS = 5
 _INDEX_SYMLINK_MODE_RE = re.compile(r"^index [0-9a-f]++\.\.[0-9a-f]++ 120000$")
 _ACRONYM_BOUNDARY_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -352,6 +353,35 @@ def _validate_git_ref(
             f"invalid {label} {ref!r}: must not contain whitespace or control characters"
         )
     return ref
+
+
+def _normalize_base_branch_name(repo_root: Path, base_ref: str) -> str:
+    """Resolve `base_ref` to its bare branch name across local, remote-tracking, and symbolic refs."""
+    proc = _run_git(repo_root, "rev-parse", "--symbolic-full-name", base_ref)
+    if proc is not None and proc.returncode == 0:
+        full_name = _decode_utf8(proc.stdout).strip()
+        if full_name:
+            seen: set[str] = {full_name}
+            for _ in range(_MAX_SYMREF_HOPS):
+                if full_name.startswith("-"):
+                    break
+                sym_proc = _run_git(repo_root, "symbolic-ref", "-q", full_name)
+                if sym_proc is None or sym_proc.returncode != 0:
+                    break
+                target = _decode_utf8(sym_proc.stdout).strip()
+                if not target or target in seen:
+                    break
+                seen.add(target)
+                full_name = target
+            if full_name.startswith("refs/heads/"):
+                return full_name.removeprefix("refs/heads/")
+            if full_name.startswith("refs/remotes/"):
+                remainder = full_name.removeprefix("refs/remotes/")
+                if "/" in remainder:
+                    _remote, branch_name = remainder.split("/", 1)
+                    if branch_name:
+                        return branch_name
+    return base_ref.removeprefix("refs/heads/")
 
 
 def _to_repo_rel(git_path: str, repo_subpath: str) -> tuple[str, bool]:

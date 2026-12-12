@@ -21,6 +21,7 @@ from stewardkit._git_utils import (
     _OID_HEX_RE,
     _decode_utf8,
     _is_path_exempt,
+    _normalize_base_branch_name,
     _normalize_exempt_patterns,
     _parse_porcelain_z,
     _run_git,
@@ -471,8 +472,8 @@ def _run_pre_sweep_checks(
             )
         )
     else:
-        normalized_base = effective_base.removeprefix("refs/heads/")
-        if branch == normalized_base or branch == cfg.git.default_branch:
+        normalized_base = _normalize_base_branch_name(repo_root, effective_base)
+        if branch != "HEAD" and (branch == normalized_base or branch == cfg.git.default_branch):
             checks.append(
                 CheckResult(
                     "branch_target",

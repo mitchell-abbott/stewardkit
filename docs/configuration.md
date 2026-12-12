@@ -922,7 +922,7 @@ Safely remove strictly allowlisted ephemeral pytest and StewardKit temporary art
 | `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
 | `--scratch <dir>` | none | Optional external scratch directory to clean allowlisted ephemeral pytest/StewardKit artifacts from. |
 | `--dry-run` | `false` | Preview matched allowlisted artifacts (`action = "would_remove"`) and safely skipped symlinks without deleting anything. |
-| `--home <dir>` | current home | Override user home directory (used for unsafe scratch-root guard). |
+| `--home <dir>` | current home | Override user home directory (used for user-config `projectless.exclude_paths` resolution and the unsafe scratch-root guard). |
 | `--json` | `false` | Emit structured JSON output. |
 
 #### Exit Codes

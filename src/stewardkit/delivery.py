@@ -16,6 +16,7 @@ from typing import Any
 from stewardkit._git_utils import (
     _OID_HEX_RE,
     _decode_utf8,
+    _normalize_base_branch_name,
     _normalize_exempt_patterns,
     _parse_porcelain_z,
     _run_git,
@@ -328,22 +329,6 @@ def _classify_status_rollup(
                 failing.append(f"{name} ({conclusion_val})")
 
     return passed, pending, failing
-
-
-def _normalize_base_branch_name(repo_root: Path, base_ref: str) -> str:
-    """Resolve `base_ref` to its bare branch name across local and remote-tracking refs."""
-    proc = _run_git(repo_root, "rev-parse", "--symbolic-full-name", base_ref)
-    if proc is not None and proc.returncode == 0:
-        full_name = _decode_utf8(proc.stdout).strip()
-        if full_name.startswith("refs/heads/"):
-            return full_name.removeprefix("refs/heads/")
-        if full_name.startswith("refs/remotes/"):
-            remainder = full_name.removeprefix("refs/remotes/")
-            if "/" in remainder:
-                _remote, branch_name = remainder.split("/", 1)
-                if branch_name:
-                    return branch_name
-    return base_ref.removeprefix("refs/heads/")
 
 
 def _check_pr_ci_checks(

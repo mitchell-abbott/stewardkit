@@ -8,14 +8,17 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from typing import Any
 
 import pytest
 
+from stewardkit import nits as nits_mod
 from stewardkit.check_bar import run_check_bar
 from stewardkit.cli import main
 from stewardkit.config import (
+    ConfigError,
     external_state_base,
     external_state_dir,
     resolve_config_with_sources,
@@ -367,6 +370,146 @@ def test_config_matrix_nits_archive_and_sync_honor_excluded_and_global_modes(
         with pytest.raises(NitsError, match="symlink"):
             sync_nits_github(ext_repo, github_repo="acme/demo", home_dir=sym_home, runner=gh)
 
+        # 5. SEC-M-1: Ancestor-directory TOCTOU swap to external symlink during `gh` execution
+        #    fails closed with zero writes outside containment root (Project Mode + Global External Mode)
+        def _make_toctou_sync_runner(
+            swap_dir: Path,
+            outside_dir: Path,
+            issue_num: int,
+        ) -> Any:
+            def _runner(cmd: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+                del cwd
+                args = list(cmd)
+                if args[:3] == ["gh", "issue", "list"]:
+                    return subprocess.CompletedProcess(args, 0, "[]", "")
+                if args[:3] == ["gh", "label", "list"]:
+                    return subprocess.CompletedProcess(
+                        args,
+                        0,
+                        json.dumps([{"name": "nit"}, {"name": "nit:style"}]),
+                        "",
+                    )
+                if args[:3] == ["gh", "issue", "create"]:
+                    shutil.rmtree(swap_dir)
+                    swap_dir.symlink_to(outside_dir, target_is_directory=True)
+                    return subprocess.CompletedProcess(
+                        args,
+                        0,
+                        f"https://github.com/acme/demo/issues/{issue_num}\n",
+                        "",
+                    )
+                return subprocess.CompletedProcess(args, 1, "", f"unexpected: {args}")
+
+            return _runner
+
+        # 5a. Project Mode `sync_nits_github` TOCTOU swap on `docs/nits`
+        proj_toctou = tmp_path / "proj_toctou_sync"
+        init_repo(proj_toctou, scaffold_docs=True)
+        proj_nits_dir = proj_toctou / "docs" / "nits"
+        (proj_nits_dir / "style.md").write_text(
+            "# Style Nits\n\n"
+            "| Status | Location | Note |\n"
+            "| --- | --- | --- |\n"
+            "| `Open` | `src/a.py` | Project TOCTOU test nit. |\n",
+            encoding="utf-8",
+        )
+        outside_proj_sync = tmp_path / "outside_proj_sync"
+        outside_proj_sync.mkdir()
+        with pytest.raises(ConfigError, match="symlink"):
+            sync_nits_github(
+                proj_toctou,
+                github_repo="acme/demo",
+                home_dir=ext_home,
+                runner=_make_toctou_sync_runner(proj_nits_dir, outside_proj_sync, 301),
+            )
+        assert list(outside_proj_sync.iterdir()) == []
+
+        # 5b. Global External Mode `sync_nits_github` TOCTOU swap on `<ext_root>/nits`
+        ext_toctou_repo = tmp_path / "ext_toctou_sync_repo"
+        ext_toctou_repo.mkdir()
+        add_nit(
+            ext_toctou_repo,
+            category="style",
+            location="app.py:1",
+            note="External TOCTOU test nit",
+            status="Open",
+            home_dir=ext_home,
+            now=fixed_now,
+        )
+        ext_toctou_nits = external_state_dir(ext_toctou_repo, home=ext_home) / "nits"
+        outside_ext_sync = tmp_path / "outside_ext_sync"
+        outside_ext_sync.mkdir()
+        with pytest.raises(NitsError, match="symlink"):
+            sync_nits_github(
+                ext_toctou_repo,
+                github_repo="acme/demo",
+                home_dir=ext_home,
+                runner=_make_toctou_sync_runner(ext_toctou_nits, outside_ext_sync, 302),
+            )
+        assert list(outside_ext_sync.iterdir()) == []
+
+        # 5c. `archive_nits` ancestor symlink escape on `arch_path` write-back
+        arch_toctou_repo = tmp_path / "arch_toctou_repo"
+        init_repo(arch_toctou_repo, scaffold_docs=True)
+        arch_nits_dir = arch_toctou_repo / "docs" / "nits"
+        (arch_nits_dir / "style.md").write_text(
+            "# Style Nits\n\n"
+            "| Status | Location | Note |\n"
+            "| --- | --- | --- |\n"
+            "| `Resolved` | `src/a.py` | Archive TOCTOU arch_path test. |\n",
+            encoding="utf-8",
+        )
+        outside_arch_escape = tmp_path / "outside_arch_escape"
+        outside_arch_escape.mkdir()
+        real_render = nits_mod.render_nits_file
+        arch_swapped = False
+
+        def _swap_before_arch_write(*args: Any, **kwargs: Any) -> str:
+            nonlocal arch_swapped
+            if not arch_swapped:
+                arch_swapped = True
+                (arch_nits_dir / "archive").symlink_to(
+                    outside_arch_escape, target_is_directory=True
+                )
+            return real_render(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr("stewardkit.nits.render_nits_file", _swap_before_arch_write)
+            with pytest.raises(ConfigError, match="symlink"):
+                archive_nits(arch_toctou_repo, home_dir=ext_home)
+        assert list(outside_arch_escape.iterdir()) == []
+
+        # 5d. `archive_nits` ancestor symlink escape on `fpath` write-back
+        fpath_toctou_repo = tmp_path / "fpath_toctou_repo"
+        init_repo(fpath_toctou_repo, scaffold_docs=True)
+        fpath_nits_dir = fpath_toctou_repo / "docs" / "nits"
+        (fpath_nits_dir / "style.md").write_text(
+            "# Style Nits\n\n"
+            "| Status | Location | Note |\n"
+            "| --- | --- | --- |\n"
+            "| `Resolved` | `src/b.py` | Archive TOCTOU fpath test. |\n",
+            encoding="utf-8",
+        )
+        outside_fpath_escape = tmp_path / "outside_fpath_escape"
+        outside_fpath_escape.mkdir()
+        real_atomic_write = nits_mod._atomic_write_text
+        write_calls = 0
+
+        def _swap_before_fpath_write(path: Path, text: str) -> None:
+            nonlocal write_calls
+            write_calls += 1
+            real_atomic_write(path, text)
+            if write_calls == 1:
+                shutil.rmtree(fpath_nits_dir)
+                fpath_nits_dir.symlink_to(outside_fpath_escape, target_is_directory=True)
+
+        with monkeypatch.context() as mp:
+            mp.setattr("stewardkit.nits._atomic_write_text", _swap_before_fpath_write)
+            with pytest.raises(ConfigError, match="symlink"):
+                archive_nits(fpath_toctou_repo, home_dir=ext_home)
+        assert write_calls == 1
+        assert list(outside_fpath_escape.iterdir()) == []
+
 
 def test_config_matrix_global_mode_does_not_leak_project_exempt_or_protected_files(
     tmp_path: Path,
@@ -546,7 +689,7 @@ def test_config_matrix_delivery_fails_closed_on_unresolved_base_excluded_cleanup
     assert {c.name: c for c in rep_origin_main.checks}["ci_checks"].status == "PASS"
 
     # Being on `release/next` and passing `--base origin/release/next` or `refs/remotes/origin/release/next`
-    # MUST FAIL `branch_target` (cannot bypass base-branch protection via remote-tracking ref!)
+    # MUST FAIL `branch_target` in check_delivery and WARN `branch_target` in prepare_sweep
     _git(repo, "checkout", "release/next")
     for remote_ref in ("origin/release/next", "refs/remotes/origin/release/next"):
         rep_on_base = check_delivery(
@@ -558,3 +701,74 @@ def test_config_matrix_delivery_fails_closed_on_unresolved_base_excluded_cleanup
         )
         assert rep_on_base.ok is False
         assert {c.name: c for c in rep_on_base.checks}["branch_target"].status == "FAIL"
+
+        sweep_on_base = prepare_sweep(
+            repo,
+            base_ref=remote_ref,
+            include_skills=False,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+        assert {c.name: c for c in sweep_on_base.checks}["branch_target"].status == "WARN"
+
+    # 5. CR-2: Symbolic remote refs (`origin/HEAD` / `refs/remotes/origin/HEAD` -> `refs/remotes/origin/release/next`)
+    #    dereference cleanly in BOTH check_delivery and prepare_sweep (including safe detached HEAD handling)
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/next")
+    for sym_ref in ("origin/HEAD", "refs/remotes/origin/HEAD"):
+        # Checked out on `release/next` -> FAIL in check_delivery, WARN in prepare_sweep
+        rep_sym_on_base = check_delivery(
+            repo,
+            base_ref=sym_ref,
+            skip_ci=True,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+        assert rep_sym_on_base.ok is False
+        assert {c.name: c for c in rep_sym_on_base.checks}["branch_target"].status == "FAIL"
+
+        sweep_sym_on_base = prepare_sweep(
+            repo,
+            base_ref=sym_ref,
+            include_skills=False,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+        assert {c.name: c for c in sweep_sym_on_base.checks}["branch_target"].status == "WARN"
+
+    # On feature branch `feat/work`: `origin/HEAD` -> `release/next` matches PR baseRefName (no false ci_checks WARN)
+    _git(repo, "checkout", "feat/work")
+    for sym_ref in ("origin/HEAD", "refs/remotes/origin/HEAD"):
+        rep_sym_feat = check_delivery(
+            repo,
+            base_ref=sym_ref,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+            gh_runner=lambda _cmd, _cwd: _fake_gh_proc(0, stdout=green_release_pr),
+        )
+        assert rep_sym_feat.ok is True
+        by_name_sym = {c.name: c for c in rep_sym_feat.checks}
+        assert by_name_sym["branch_target"].status == "PASS"
+        assert by_name_sym["ci_checks"].status == "PASS"
+
+        sweep_sym_feat = prepare_sweep(
+            repo,
+            base_ref=sym_ref,
+            include_skills=False,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+        assert {c.name: c for c in sweep_sym_feat.checks}["branch_target"].status == "PASS"
+
+    # On detached HEAD: `prepare_sweep` keeps detached-HEAD `branch_target` PASS for symrefs and `HEAD`
+    _git(repo, "checkout", "--detach", "HEAD")
+    for det_ref in ("origin/HEAD", "refs/remotes/origin/HEAD", "HEAD"):
+        sweep_det = prepare_sweep(
+            repo,
+            base_ref=det_ref,
+            include_skills=False,
+            home_dir=home,
+            disk_usage_fn=_AMPLE_DISK,
+        )
+        det_chk = {c.name: c for c in sweep_det.checks}["branch_target"]
+        assert det_chk.status == "PASS"
+        assert "detached HEAD" in det_chk.detail

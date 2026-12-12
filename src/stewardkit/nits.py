@@ -800,24 +800,20 @@ def archive_nits(
 
         if not dry_run:
             if archive_changed:
-                _mkdir_contained_no_symlinks(
-                    archive_dir,
-                    anchor=target.containment_root,
+                _write_contained_nits_file(
+                    arch_path,
+                    target.containment_root,
+                    render_nits_file(archive_doc, force_issue_col=force_archive_four),
+                    create_parents=True,
                     error_cls=target.write_err_cls,
                 )
-                if _is_symlink_or_junction(arch_path):
-                    raise target.write_err_cls(
-                        f"refusing to write symlink or junction: {arch_path}"
-                    )
-                _atomic_write_text(
-                    arch_path,
-                    render_nits_file(archive_doc, force_issue_col=force_archive_four),
-                )
-            if _is_symlink_or_junction(fpath):
-                raise target.write_err_cls(
-                    f"refusing to write symlink or junction: {fpath}"
-                )
-            _atomic_write_text(fpath, render_nits_file(active))
+            _write_contained_nits_file(
+                fpath,
+                target.containment_root,
+                render_nits_file(active),
+                create_parents=False,
+                error_cls=target.write_err_cls,
+            )
 
     return result
 
@@ -1125,11 +1121,13 @@ def sync_nits_github(
     def _flush_file(nf: NitsFile) -> None:
         if no_write or dry_run:
             return
-        if _is_symlink_or_junction(nf.path):
-            raise target.write_err_cls(
-                f"refusing to write symlink or junction: {nf.path}"
-            )
-        _atomic_write_text(nf.path, render_nits_file(nf))
+        _write_contained_nits_file(
+            nf.path,
+            target.containment_root,
+            render_nits_file(nf),
+            create_parents=False,
+            error_cls=target.write_err_cls,
+        )
         if nf.rel_posix not in result.files_updated:
             result.files_updated.append(nf.rel_posix)
 
@@ -1635,6 +1633,37 @@ def _mkdir_contained_no_symlinks(
         raise error_cls(str(exc)) from exc
 
 
+def _write_contained_nits_file(
+    path: Path,
+    containment_root: Path,
+    text: str,
+    *,
+    create_parents: bool = False,
+    error_cls: type[Exception] = ConfigError,
+) -> None:
+    """Re-verify ancestor-directory and leaf containment immediately before atomic write."""
+    if create_parents:
+        try:
+            _mkdir_contained_no_symlinks(
+                path.parent,
+                anchor=containment_root,
+                error_cls=error_cls,
+            )
+        except ConfigError as exc:
+            if error_cls is ConfigError:
+                raise
+            raise error_cls(str(exc)) from exc
+    try:
+        verified = assert_contained_path(path, containment_root, allow_symlinks=False)
+    except ConfigError as exc:
+        if error_cls is ConfigError:
+            raise
+        raise error_cls(str(exc)) from exc
+    if _is_symlink_or_junction(verified):
+        raise error_cls(f"refusing to write symlink or junction: {verified}")
+    _atomic_write_text(verified, text)
+
+
 def _format_row_for_nits_file(nits_file: NitsFile, row: NitRow, *, force_issue_col: bool) -> str:
     if nits_file.issue_col is None and force_issue_col:
         return _format_md_table_row([row.status, row.issue, row.location, row.note])
@@ -1824,24 +1853,13 @@ def add_nit(
     written = False
     if not dry_run:
         write_err_cls: type[Exception] = NitsError if cfg.mode == "global" else ConfigError
-        _mkdir_contained_no_symlinks(
-            target_path.parent,
-            anchor=containment_root,
+        _write_contained_nits_file(
+            target_path,
+            containment_root,
+            updated_text,
+            create_parents=True,
             error_cls=write_err_cls,
         )
-        try:
-            verified_target = assert_contained_path(
-                target_path, containment_root, allow_symlinks=False
-            )
-        except ConfigError as exc:
-            if write_err_cls is ConfigError:
-                raise
-            raise write_err_cls(str(exc)) from exc
-        if _is_symlink_or_junction(verified_target):
-            raise write_err_cls(
-                f"refusing to write symlink or junction: {verified_target}"
-            )
-        _atomic_write_text(verified_target, updated_text)
         written = True
 
     return AddNitResult(
