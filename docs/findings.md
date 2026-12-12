@@ -6,16 +6,26 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/performance-auditing-and-audit-toggles` | Dec 12, 2026, 2:05 PM CT | In progress — ready for `v0.9.0` sweep | Checkpoint commit, run `stewardkit sweep-prep`, frozen read-only review + security/performance audits, independent triage, and PR into `release/next` |
+| `feat/performance-auditing-and-audit-toggles` | Dec 12, 2026, 2:05 PM CT | Clean sweep passed (Round 3 at `b8d5b0f`) | PR targeting `release/next` (ready for CI checks and owner merge) |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Implementation & Unit Tests (Dec 12, 2026, 2:35 PM CT):** Implemented `[stewardkit.bar].security_audit` and `[stewardkit.bar].performance_audit` toggles (defaults, strict boolean validation, minimal TOML serialization, `.stewardkit.local.toml` lock, Global-only user-config allowlist with Project Mode isolation, and `init --no-security-audit`/`--no-performance-audit` flags), `detect_performance_surfaces` / `PerformanceTrigger` in `_git_utils.py`, `perf_prescreen` toggle gating and escalation in `prescreens.py` / `check_bar.py` / `delivery.py` / `sweep_prep.py` (keeping `secret_scan` active even when `bar.security_audit = false`), `performance-audit` domain routing in `skills.py`, and corresponding unit test coverage across config, CLI init, `sweep-prep`, `skills`, and `prescreens`.
 - **Step 2 — Skills, Documentation, Changelog, & Test Parity (Dec 12, 2026, 2:44 PM CT):** Updated `skills/steward-sweep/SKILL.md`, `skills/steward-orchestrate/SKILL.md`, `skills/steward-init/SKILL.md`, `docs/intent.md`, `docs/configuration.md`, `docs/how-it-works.md`, `README.md`, `CHANGELOG.md`, `docs/tests.md`, and `docs/findings.md` for `v0.9.0`, and archived completed `chore/v080-changelog` (`927ed95`, PR #145) and `release/v0.8.0` (`ba4f643`).
+- **Step 3 — Sweep Rounds 1–3 (Dec 12, 2026, 2:55 PM – 3:21 PM CT):**
+  - **Round 1 (`668cf7f`):** Parallel read-only Code Review (`agency-code-reviewer`: `CR-1`, `CR-2`), Security Audit (`agency-application-security-engineer`: `0 Critical | 0 High | 0 Medium | 0 Low` — PASS), and dogfooded Performance Audit (`agency-performance-benchmarker`: `PERF-1`–`PERF-4`). Fixed all 6 findings by class with regression tests and synced `docs/how-it-works.md` at `c28a8c2`.
+  - **Round 2 (`c28a8c2`):** Fresh parallel re-audits confirmed all 6 Round 1 fixes resolved (Security Audit `0 Critical | 0 High | 0 Medium | 0 Low` — PASS; Performance Audit `0 Critical | 0 High | 0 Medium | 0 Low` — PASS; Code Review caught 1 finding `R2-CR-1`: case-insensitive bare `SELECT `/`JOIN ` noisy alerts). Restored case-sensitive uppercase `SELECT`/`JOIN` with literal prechecks, tightened `str` rule typing, added negative prose/Go/HTML regression test, and synced `docs/how-it-works.md` at `b8d5b0f`.
+  - **Round 3 (`b8d5b0f`):** Fresh parallel re-audits returned triple-clean PASS: Code Review `PASS — 0 Bar findings`, Security Audit `0 Critical | 0 High | 0 Medium | 0 Low` (`PASS`), and Performance Audit `0 Critical | 0 High | 0 Medium | 0 Low` (`PASS`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `CR-1` | Keep | Wrong docs | Fixed (`c28a8c2`) | Added symmetric `## Security Audit Trigger` section in `render_baseline_bundle` matching `docs/how-it-works.md` and pinned with regression tests. |
+| `CR-2` | Keep | Noisy/wrong alerts | Fixed (`c28a8c2`) | Emitted in-hunk `"context"` records in `_iter_diff_records` and popped `loop_indent_stack` on dedented non-comment context lines without pushing context loops. |
+| `PERF-1` | Keep | Bug (redundant I/O) | Fixed (`c28a8c2`) | Skipped unified `git diff` subprocesses in `match_skills_from_diff` when both `bar.security_audit` and `bar.performance_audit` are `false`. |
+| `PERF-2` | Keep | Bug (quadratic scaling) | Fixed (`c28a8c2`) | Memoized `match_skills` across chunks in `prepare_baseline_sweep` via `_query_cache`. |
+| `PERF-3` | Keep | Bug (hot-path alloc/rescans) | Fixed (`c28a8c2`) | Added once-per-file skip-path caching, zero-copy `_scan_leading_indent`, already-matched bucket skips, and literal-substring prechecks in `_git_utils.py`. |
+| `PERF-4` | Keep | Bug (duplicate diff passes) | Fixed (`c28a8c2`) | Switched `_iter_diff_records` to streaming LF scanning (`find("\n", pos)`) and unified single-pass `detect_audit_surfaces` across `sweep_prep.py` and `skills.py`. |
+| `R2-CR-1` | Keep | Noisy/wrong alerts | Fixed (`b8d5b0f`) | Restored case-sensitive uppercase `SELECT`/`JOIN` performance trigger rules with literal prechecks and added negative prose/Go/HTML regression tests. |
 
 ## Completed Branches
 
