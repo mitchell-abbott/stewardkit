@@ -61,7 +61,7 @@ _GITHUB_CLASSIC_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])((?:ghp|gho|ghu|ghs|ghr)_)([A-Za-z0-9]{36,}+)(?![A-Za-z0-9])"
 )
 _GITHUB_PAT_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9])(github_pat_)([A-Za-z0-9_]{22,}+)(?![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9])(github_pat_)([A-Za-z0-9_]{22,}+)(?![A-Za-z0-9_])"
 )
 _PYPI_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])(pypi-)([A-Za-z0-9_-]{32,}+)(?![A-Za-z0-9_-])"
@@ -70,7 +70,7 @@ _AWS_ACCESS_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9])(AKIA|ASIA)([0-9A-Z]{16})(?![A-Za-z0-9])"
 )
 _SLACK_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9])(xox[baprs]-)([0-9A-Za-z-]{10,}+)(?![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9])(xox[baprs]-)([0-9A-Za-z-]{10,}+)(?![A-Za-z0-9-])"
 )
 _STRIPE_LIVE_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9])([sr]k_live_)([0-9A-Za-z]{20,}+)(?![A-Za-z0-9])"
@@ -82,6 +82,7 @@ _URL_EMBEDDED_CREDS_RE = re.compile(
     r"((?:https?|postgres(?:ql)?|mysql|redis(?:s)?|mongodb(?:\+srv)?|amqps?)://)"
     r"([A-Za-z0-9._%+-]{1,64}+):([^/\s@\"'`<>]{8,512}+)@([A-Za-z0-9.-]{1,128}+)"
 )
+_TEMPLATE_VAR_BODY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}+$")
 
 _PLACEHOLDER_MARKERS: tuple[str, ...] = (
     "PLACEHOLDER",
@@ -316,25 +317,24 @@ def _is_placeholder_token_body(body: str) -> bool:
 def _is_whole_template_expr(val: str) -> bool:
     if len(val) < 3:
         return False
-    if val.startswith("${") and val.endswith("}") and "}" not in val[2:-1]:
-        return True
-    if val.startswith("{{") and val.endswith("}}") and len(val) >= 5 and "}}" not in val[2:-2]:
-        return True
-    if val.startswith("{") and val.endswith("}") and "{" not in val[1:-1] and "}" not in val[1:-1]:
-        return True
-    if val.startswith("<") and val.endswith(">") and ">" not in val[1:-1]:
-        return True
-    if val.startswith("%") and val.endswith("%") and "%" not in val[1:-1]:
-        return True
-    return False
+    inner: str | None = None
+    if val.startswith("${") and val.endswith("}"):
+        inner = val[2:-1]
+    elif val.startswith("{{") and val.endswith("}}") and len(val) >= 5:
+        inner = val[2:-2].strip()
+    elif val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1]
+    elif val.startswith("<") and val.endswith(">"):
+        inner = val[1:-1]
+    elif val.startswith("%") and val.endswith("%"):
+        inner = val[1:-1]
+    if inner is None:
+        return False
+    return _TEMPLATE_VAR_BODY_RE.fullmatch(inner) is not None
 
 
 def _is_placeholder_url_creds(user: str, password: str, host: str) -> bool:
-    if (
-        _is_whole_template_expr(user)
-        or _is_whole_template_expr(password)
-        or _is_whole_template_expr(host)
-    ):
+    if _is_whole_template_expr(password) or _is_whole_template_expr(host):
         return True
     pair = f"{user.lower()}:{password.lower()}"
     if pair in _URL_PLACEHOLDER_PAIRS:
@@ -731,6 +731,9 @@ def _scan_pep701_violations(
                 continue
 
             if fstring_middle_tok is not None and ttype == fstring_middle_tok:
+                # Only outer frames (`stack[:-1]`): an unescaped innermost quote in a format
+                # spec terminates the f-string (SyntaxError in 3.12+ too), whereas an escaped
+                # `\"` in format_spec is valid in Python 3.11.
                 for frame in stack[:-1]:
                     if frame.brace_depth >= 1 and frame.quote in tstr:
                         line_src = (
@@ -896,7 +899,7 @@ def _consume_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool]:
     if ch == "{":
         j = pos + 1
         d1_start = j
-        while j < n and pattern[j].isdigit():
+        while j < n and "0" <= pattern[j] <= "9":
             j += 1
         if j >= n:
             return pos, False, False
@@ -907,7 +910,7 @@ def _consume_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool]:
             low_str = "0"
             j += 1
             d2_start = j
-            while j < n and pattern[j].isdigit():
+            while j < n and "0" <= pattern[j] <= "9":
                 j += 1
             if j == d2_start or j >= n or pattern[j] != "}":
                 return pos, False, False
@@ -921,7 +924,7 @@ def _consume_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool]:
                 return pos, False, False
             j += 1
             d2_start = j
-            while j < n and pattern[j].isdigit():
+            while j < n and "0" <= pattern[j] <= "9":
                 j += 1
             if j >= n or pattern[j] != "}":
                 return pos, False, False

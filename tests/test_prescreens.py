@@ -43,6 +43,7 @@ def _git(repo: Path, *args: str) -> str:
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
         shell=False,
     )
@@ -335,6 +336,49 @@ def test_secret_scan_detects_tokens_redacts_snippets_and_skips_placeholders() ->
         assert all(secret_val not in h.snippet for h in hardened_hits)
     assert "ghp_EXAMPLE_REDACTED_PLACEHOLDER_1234" in hardened_redacted
 
+    # R2-MEDIUM-1 & R2-LOW-1: Templated username never suppresses hardcoded password, punctuated
+    # `%...%`/`{...}` passwords are NOT treated as template vars, and trailing `-prod`/`_backup`
+    # suffixes on GitHub PAT / Slack tokens are still detected and redacted.
+    tmpl_user_pw = "R2Pr0dS3cr3tPass88"
+    tmpl_user_url = "postgres://%DB_USER%:" + tmpl_user_pw + "@db.prod.company.com:5432/app"
+    pct_punct_pw = "%MyPr0dP4ss!99%"
+    pct_punct_url = "postgres://svc:" + pct_punct_pw + "@db.prod.company.com/app"
+    brace_punct_pw = "{MyPr0dP4ss!99}"
+    brace_punct_url = "https://svc:" + brace_punct_pw + "@api.prod.company.com/v1"
+    gh_pat_dash_sfx = "github_pat_" + ("7aBcDeFgHiJk" * 2) + "-prod"
+    slack_under_sfx = "xoxb-" + "9876543210-zyxwvut98765" + "_backup"
+
+    r2_diff = (
+        "diff --git a/src/r2_secrets.py b/src/r2_secrets.py\n"
+        "--- a/src/r2_secrets.py\n"
+        "+++ b/src/r2_secrets.py\n"
+        "@@ -0,0 +1,7 @@\n"
+        f"+U1 = '{tmpl_user_url}'\n"
+        f"+U2 = '{pct_punct_url}'\n"
+        f"+U3 = '{brace_punct_url}'\n"
+        "+U_SAFE1 = 'postgres://svc:${DB_PASSWORD}@db.prod.company.com/app'\n"
+        "+U_SAFE2 = 'postgres://svc:%DB_PASS%@db.prod.company.com/app'\n"
+        f"+T1 = '{gh_pat_dash_sfx}'\n"
+        f"+T2 = '{slack_under_sfx}'\n"
+    )
+    r2_hits = scan_diff_secrets(r2_diff)
+    r2_rules = [h.rule_id for h in r2_hits]
+    assert r2_rules.count("url_embedded_credentials") == 3
+    assert r2_rules.count("github_token") == 1
+    assert r2_rules.count("slack_token") == 1
+    r2_redacted = redact_secrets_in_text(r2_diff)
+    for leaked_val in (
+        tmpl_user_pw,
+        pct_punct_pw,
+        brace_punct_pw,
+        "7aBcDeFgHiJk" * 2,
+        "9876543210-zyxwvut98765",
+    ):
+        assert leaked_val not in r2_redacted
+        assert all(leaked_val not in h.snippet for h in r2_hits)
+    assert "postgres://svc:${DB_PASSWORD}@db.prod.company.com/app" in r2_redacted
+    assert "postgres://svc:%DB_PASS%@db.prod.company.com/app" in r2_redacted
+
 
 def test_python_compat_detects_pep701_and_pep695_against_requires_python(
     tmp_path: Path,
@@ -359,14 +403,15 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
     )
     assert parse_min_python_version(repo) == (3, 11)
 
-    # 1. Valid Python 3.11 code (literal backslash, opposite quotes, triple-quoted f-strings, escaped braces).
+    # 1. Valid Python 3.11 code (literal backslash, opposite quotes, triple-quoted f-strings, escaped braces, format spec).
     (repo / "src" / "ok.py").write_text(
-        'def fmt(d: dict[str, str]) -> str:\n'
+        'def fmt(d: dict[str, str], x: str) -> str:\n'
         '    a = f"line1\\n{d[\'k\']}"\n'
         '    b = f"""{d["k"]}"""\n'
         '    c = f"""{""}"""\n'
         '    e = f"{{escaped}}"\n'
-        '    return a + b + c + e\n',
+        '    g = f\'{x:">10}\'\n'
+        '    return a + b + c + e + g\n',
         encoding="utf-8",
     )
 
@@ -398,6 +443,21 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
         "    return f'{f\"'\"}'\n",
         encoding="utf-8",
     )
+    (repo / "src" / "pep701_fmt_spec.py").write_text(
+        'def fmt_spec(x: str) -> str:\n'
+        '    return f"{x:{f\'"\'}>10}"\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "pep701_fmt_spec_str.py").write_text(
+        'def fmt_spec_str(x: str) -> str:\n'
+        '    return f"{x:{""}>10}"\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "invalid_fmt_quote.py").write_text(
+        'def bad_fmt(x: str) -> str:\n'
+        '    return f"{x:">10}"\n',
+        encoding="utf-8",
+    )
 
     # 4. PEP 695 type statement & generic function syntax + NUL-containing source file.
     (repo / "src" / "pep695_type.py").write_text(
@@ -422,6 +482,9 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
             "src/pep701_inner_quote.py",
             "src/pep701_triple_inner.py",
             "src/pep701_nested_mid.py",
+            "src/pep701_fmt_spec.py",
+            "src/pep701_fmt_spec_str.py",
+            "src/invalid_fmt_quote.py",
             "src/pep695_type.py",
             "src/pep695_fn.py",
             "src/nul_byte.py",
@@ -445,10 +508,14 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
         "src/pep701_inner_quote.py",
         "src/pep701_triple_inner.py",
         "src/pep701_nested_mid.py",
+        "src/pep701_fmt_spec.py",
+        "src/pep701_fmt_spec_str.py",
     ):
         assert by_path[q_path].rule_id == expected_quote_rule
         assert by_path[q_path].line == 2
         assert by_path[q_path].severity == "FAIL"
+    assert by_path["src/invalid_fmt_quote.py"].rule_id == "python_syntax_compat"
+    assert by_path["src/invalid_fmt_quote.py"].severity == "FAIL"
     assert by_path["src/pep695_type.py"].rule_id == "python_syntax_compat"
     assert by_path["src/pep695_fn.py"].rule_id == "python_syntax_compat"
     assert by_path["src/nul_byte.py"].rule_id == "python_syntax_compat"
@@ -534,6 +601,7 @@ def test_perf_prescreen_advisory_warns_without_failing_checks(tmp_path: Path) ->
     assert _has_nested_quantifier(r"((a|b)+c)+") is True
     assert _has_nested_quantifier(r"(a+){2,}") is True
     assert _has_nested_quantifier(r"(a+){,5}") is True
+    assert _has_nested_quantifier("(a+){1,\u00b2}") is False
     assert _has_nested_quantifier(r"(?(1)(a+)+|b)") is True
     assert _has_nested_quantifier(r"(?(foo)a+|b)+") is True
     assert _has_nested_quantifier(r"[a-z]++") is False
@@ -958,7 +1026,7 @@ def test_prescreens_integrated_into_check_bar_sweep_prep_and_delivery(
 
     # `sweep-prep --json` must redact secrets in `test_result.output_excerpt` and `interaction_refs[].matches`.
     test_out_secret = "pypi-" + ("TestOut9988" * 4)
-    sp_json_cmd = f'{sys.executable} -c "print(\'pypi-\' + \'TestOut9988\' * 4)"'
+    sp_json_cmd = f'"{sys.executable}" -c "print(\'pypi-\' + \'TestOut9988\' * 4)"'
     rc_sp_red = main(
         [
             "sweep-prep",
