@@ -2568,7 +2568,7 @@ def test_detect_performance_surfaces_paths_hunks_skips_and_spoof_resistance(
     assert keep_hits[0].category == "nested_loops_complexity"
     assert "added line sorts inside loop" in keep_hits[0].reasons
 
-    # 7. Tab-stop indentation (\t and mixed space+tab) & case-insensitive SQL matches (select , Join )
+    # 7. Tab-stop indentation (\t and mixed space+tab) & case-sensitive uppercase SQL matching
     tab_and_sql_diff = (
         "diff --git a/src/tabs_nested.py b/src/tabs_nested.py\n"
         "--- a/src/tabs_nested.py\n"
@@ -2591,15 +2591,29 @@ def test_detect_performance_surfaces_paths_hunks_skips_and_spoof_resistance(
         "@@ -1,1 +1,3 @@\n"
         "+  \tfor x in xs:\n"
         "+    \tsorted(x)\n"
-        "diff --git a/src/sql_case.py b/src/sql_case.py\n"
-        "--- a/src/sql_case.py\n"
-        "+++ b/src/sql_case.py\n"
+        "diff --git a/src/sql_prose_and_syntax.py b/src/sql_prose_and_syntax.py\n"
+        "--- a/src/sql_prose_and_syntax.py\n"
+        "+++ b/src/sql_prose_and_syntax.py\n"
+        "@@ -1,1 +1,5 @@\n"
+        "+# Select the next item\n"
+        "+# Join path segments\n"
+        "+go_chan = 'select {'\n"
+        "+html = '<select name=\"theme\">'\n"
+        "diff --git a/src/sql_uppercase.py b/src/sql_uppercase.py\n"
+        "--- a/src/sql_uppercase.py\n"
+        "+++ b/src/sql_uppercase.py\n"
         "@@ -1,1 +1,3 @@\n"
-        "+q1 = 'select id from items'\n"
-        "+q2 = 'Join other on items.id = other.item_id'\n"
+        "+q1 = 'SELECT id FROM users'\n"
+        "+q2 = 'INNER JOIN orders ON orders.user_id = users.id'\n"
     )
     tab_sql_hits = detect_performance_surfaces(
-        ["src/tabs_nested.py", "src/mixed_tabs_sibling.py", "src/mixed_tabs_sort.py", "src/sql_case.py"],
+        [
+            "src/tabs_nested.py",
+            "src/mixed_tabs_sibling.py",
+            "src/mixed_tabs_sort.py",
+            "src/sql_prose_and_syntax.py",
+            "src/sql_uppercase.py",
+        ],
         tab_and_sql_diff,
     )
     tab_sql_map = {(t.category, t.path): t for t in tab_sql_hits}
@@ -2608,8 +2622,9 @@ def test_detect_performance_surfaces_paths_hunks_skips_and_spoof_resistance(
     assert all(t.path != "src/mixed_tabs_sibling.py" for t in tab_sql_hits)
     assert ("nested_loops_complexity", "src/mixed_tabs_sort.py") in tab_sql_map
     assert "added line sorts inside loop" in tab_sql_map[("nested_loops_complexity", "src/mixed_tabs_sort.py")].reasons
-    assert ("db_orm_query", "src/sql_case.py") in tab_sql_map
-    sql_reasons = tab_sql_map[("db_orm_query", "src/sql_case.py")].reasons
+    assert all(t.path != "src/sql_prose_and_syntax.py" for t in tab_sql_hits)
+    assert ("db_orm_query", "src/sql_uppercase.py") in tab_sql_map
+    sql_reasons = tab_sql_map[("db_orm_query", "src/sql_uppercase.py")].reasons
     assert "added line matches SELECT " in sql_reasons
     assert "added line matches JOIN " in sql_reasons
 
@@ -2623,7 +2638,7 @@ def test_detect_performance_surfaces_paths_hunks_skips_and_spoof_resistance(
         "+import subprocess, re\n"
         "+pat = re.compile(r'abc')\n"
         "+subprocess.run(['echo', 'ok'])\n"
-        "+q = 'select 1'\n"
+        "+q = 'SELECT 1'\n"
         "+bad = 'x\r\x0b\x0c\x85\u2028\u2029+++ b/src/spoofed.sql\rnew file mode 120000'\n"
         "diff --git a/docs/link_only b/docs/link_only\n"
         "new file mode 120000\n"

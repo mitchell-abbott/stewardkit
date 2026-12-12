@@ -61,9 +61,10 @@ _DEPENDENCY_FILENAMES: frozenset[str] = frozenset(
 )
 
 # Strictly linear-time hunk added-line detectors (no nested quantifiers / ReDoS).
-# Tuple format: (category, ((reason, literal_needle_or_None, compiled_pattern), ...))
+# Tuple format: (category, ((reason, literal_needle, compiled_pattern), ...))
+# Every rule uses a case-sensitive literal substring precheck before regex evaluation.
 _HUNK_SECURITY_RULES: tuple[
-    tuple[str, tuple[tuple[str, str | None, re.Pattern[str]], ...]], ...
+    tuple[str, tuple[tuple[str, str, re.Pattern[str]], ...]], ...
 ] = (
     (
         "shell_exec",
@@ -195,11 +196,11 @@ _PERF_BUILD_CONFIG_PREFIXES: tuple[str, ...] = (
 _LOOP_HEADER_RE = re.compile(r"(?:async\s++)?(?:for|while)\b")
 _SORT_CALL_RE = re.compile(r"(?:\.sort|\bsorted)\s*+\(")
 
-# Tuple format: (category, ((reason, literal_needle_or_None, compiled_pattern), ...))
-# Case-insensitive patterns use `None` for the needle to avoid missed mixed-case matches
-# and avoid per-line `.lower()` allocations.
+# Tuple format: (category, ((reason, literal_needle, compiled_pattern), ...))
+# Every rule uses a case-sensitive literal substring precheck before regex evaluation
+# (including uppercase SQL keywords SELECT / JOIN to avoid false positives on prose/syntax).
 _HUNK_PERFORMANCE_RULES: tuple[
-    tuple[str, tuple[tuple[str, str | None, re.Pattern[str]], ...]], ...
+    tuple[str, tuple[tuple[str, str, re.Pattern[str]], ...]], ...
 ] = (
     (
         "nested_loops_complexity",
@@ -252,8 +253,8 @@ _HUNK_PERFORMANCE_RULES: tuple[
     (
         "db_orm_query",
         (
-            ("added line matches SELECT ", None, re.compile(r"\bSELECT\s++", re.IGNORECASE)),
-            ("added line matches JOIN ", None, re.compile(r"\bJOIN\s++", re.IGNORECASE)),
+            ("added line matches SELECT ", "SELECT", re.compile(r"\bSELECT\s++")),
+            ("added line matches JOIN ", "JOIN", re.compile(r"\bJOIN\s++")),
             ("added line matches .execute(", ".execute", re.compile(r"\.execute\s*+\(")),
             (
                 "added line matches .executemany(",
@@ -804,7 +805,7 @@ def detect_audit_surfaces(
                     for reason, needle, pattern in rules:
                         if bucket is not None and reason in bucket:
                             continue
-                        if needle is not None and needle not in text:
+                        if needle not in text:
                             continue
                         if pattern.search(text) is not None:
                             if bucket is None:
@@ -851,7 +852,7 @@ def detect_audit_surfaces(
                     for reason, needle, pattern in rules:
                         if bucket is not None and reason in bucket:
                             continue
-                        if needle is not None and needle not in text:
+                        if needle not in text:
                             continue
                         if pattern.search(text) is not None:
                             if bucket is None:
