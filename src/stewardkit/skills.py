@@ -18,8 +18,7 @@ from stewardkit._git_utils import (
     _run_git,
     _to_repo_rel,
     _validate_git_ref,
-    detect_performance_surfaces,
-    detect_security_surfaces,
+    detect_audit_surfaces,
 )
 from stewardkit.config import (
     DEFAULT_SPECIALIST_CATALOG,
@@ -983,6 +982,7 @@ def match_skills_from_paths(
     include_code_review: bool = True,
     limit: int = 3,
     base_ref: str | None = None,
+    _query_cache: dict[tuple[str, int], tuple[SkillMatch, ...]] | None = None,
 ) -> DiffSkillRouting:
     """Match installed specialist skills against domains inferred from `paths`."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -998,7 +998,14 @@ def match_skills_from_paths(
     )
     domain_matches: list[DomainSkillMatch] = []
     for domain, query, files in inferred:
-        ranked = tuple(match_skills(query, inventory, limit=limit))
+        if _query_cache is not None:
+            cache_key = (query, limit)
+            ranked = _query_cache.get(cache_key)
+            if ranked is None:
+                ranked = tuple(match_skills(query, inventory, limit=limit))
+                _query_cache[cache_key] = ranked
+        else:
+            ranked = tuple(match_skills(query, inventory, limit=limit))
         domain_matches.append(
             DomainSkillMatch(
                 domain=domain,
@@ -1307,7 +1314,7 @@ def match_skills_from_diff(
                 changed_paths.append(rel)
 
     diff_text = ""
-    if changed_paths:
+    if changed_paths and (cfg.bar.security_audit or cfg.bar.performance_audit):
         diff_parts: list[str] = []
         committed_pathspecs = [
             "--",
@@ -1370,18 +1377,17 @@ def match_skills_from_diff(
 
         diff_text = "\n".join(diff_parts)
 
-    triggers = (
-        detect_security_surfaces(changed_paths, diff_text, repo_subpath=repo_subpath)
-        if changed_paths and cfg.bar.security_audit
-        else []
-    )
+    if changed_paths and (cfg.bar.security_audit or cfg.bar.performance_audit):
+        triggers, perf_triggers = detect_audit_surfaces(
+            changed_paths,
+            diff_text,
+            repo_subpath=repo_subpath,
+            include_security=cfg.bar.security_audit,
+            include_performance=cfg.bar.performance_audit,
+        )
+    else:
+        triggers, perf_triggers = [], []
     sec_files = tuple(dict.fromkeys(t.path for t in triggers))
-
-    perf_triggers = (
-        detect_performance_surfaces(changed_paths, diff_text, repo_subpath=repo_subpath)
-        if changed_paths and cfg.bar.performance_audit
-        else []
-    )
     perf_files = tuple(dict.fromkeys(t.path for t in perf_triggers))
 
     inventory = discover_skills(

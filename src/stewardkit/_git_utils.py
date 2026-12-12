@@ -61,63 +61,74 @@ _DEPENDENCY_FILENAMES: frozenset[str] = frozenset(
 )
 
 # Strictly linear-time hunk added-line detectors (no nested quantifiers / ReDoS).
-_HUNK_SECURITY_RULES: tuple[tuple[str, tuple[tuple[str, re.Pattern[str]], ...]], ...] = (
+# Tuple format: (category, ((reason, literal_needle_or_None, compiled_pattern), ...))
+_HUNK_SECURITY_RULES: tuple[
+    tuple[str, tuple[tuple[str, str | None, re.Pattern[str]], ...]], ...
+] = (
     (
         "shell_exec",
         (
-            ("subprocess", re.compile(r"\bsubprocess\b")),
-            ("os.system", re.compile(r"\bos\.system\b")),
-            ("os.popen", re.compile(r"\bos\.popen\b")),
-            ("shell=True", re.compile(r"\bshell\s*+=\s*+True\b")),
-            ("eval(", re.compile(r"\beval\s*+\(")),
-            ("exec(", re.compile(r"\bexec\s*+\(")),
-            ("shutil.which", re.compile(r"\bshutil\.which\b")),
+            ("added line matches subprocess", "subprocess", re.compile(r"\bsubprocess\b")),
+            ("added line matches os.system", "os.system", re.compile(r"\bos\.system\b")),
+            ("added line matches os.popen", "os.popen", re.compile(r"\bos\.popen\b")),
+            ("added line matches shell=True", "shell", re.compile(r"\bshell\s*+=\s*+True\b")),
+            ("added line matches eval(", "eval", re.compile(r"\beval\s*+\(")),
+            ("added line matches exec(", "exec", re.compile(r"\bexec\s*+\(")),
+            ("added line matches shutil.which", "shutil.which", re.compile(r"\bshutil\.which\b")),
         ),
     ),
     (
         "filesystem_symlink",
         (
-            ("O_NOFOLLOW", re.compile(r"\bO_NOFOLLOW\b")),
-            ("symlink", re.compile(r"\bsymlink(?:_to)?\b")),
-            ("isjunction", re.compile(r"\bisjunction\b")),
-            ("assert_contained_path", re.compile(r"\bassert_contained_path\b")),
-            ("chmod", re.compile(r"\bchmod\b")),
-            ("chown", re.compile(r"\bchown\b")),
-            ("os.open", re.compile(r"\bos\.open\b")),
-            ("tempfile", re.compile(r"\btempfile\b")),
+            ("added line matches O_NOFOLLOW", "O_NOFOLLOW", re.compile(r"\bO_NOFOLLOW\b")),
+            ("added line matches symlink", "symlink", re.compile(r"\bsymlink(?:_to)?\b")),
+            ("added line matches isjunction", "isjunction", re.compile(r"\bisjunction\b")),
+            (
+                "added line matches assert_contained_path",
+                "assert_contained_path",
+                re.compile(r"\bassert_contained_path\b"),
+            ),
+            ("added line matches chmod", "chmod", re.compile(r"\bchmod\b")),
+            ("added line matches chown", "chown", re.compile(r"\bchown\b")),
+            ("added line matches os.open", "os.open", re.compile(r"\bos\.open\b")),
+            ("added line matches tempfile", "tempfile", re.compile(r"\btempfile\b")),
         ),
     ),
     (
         "network_api",
         (
-            ("urllib", re.compile(r"\burllib\b")),
-            ("http.client", re.compile(r"\bhttp\.client\b")),
-            ("requests.", re.compile(r"\brequests\.")),
-            ("httpx.", re.compile(r"\bhttpx\.")),
-            ("aiohttp", re.compile(r"\baiohttp\b")),
-            ("fetch(", re.compile(r"\bfetch\s*+\(")),
-            ("gh api", re.compile(r"\bgh\s++api\b")),
+            ("added line matches urllib", "urllib", re.compile(r"\burllib\b")),
+            ("added line matches http.client", "http.client", re.compile(r"\bhttp\.client\b")),
+            ("added line matches requests.", "requests.", re.compile(r"\brequests\.")),
+            ("added line matches httpx.", "httpx.", re.compile(r"\bhttpx\.")),
+            ("added line matches aiohttp", "aiohttp", re.compile(r"\baiohttp\b")),
+            ("added line matches fetch(", "fetch", re.compile(r"\bfetch\s*+\(")),
+            ("added line matches gh api", "api", re.compile(r"\bgh\s++api\b")),
         ),
     ),
     (
         "ci_permissions_secrets",
         (
-            ("create-github-app-token", re.compile(r"create-github-app-token")),
-            ("permissions:", re.compile(r"\bpermissions\s*+:")),
-            ("secrets.", re.compile(r"\bsecrets\.")),
-            ("GITHUB_TOKEN", re.compile(r"\bGITHUB_TOKEN\b")),
-            ("id-token:", re.compile(r"\bid-token\s*+:")),
+            (
+                "added line matches create-github-app-token",
+                "create-github-app-token",
+                re.compile(r"create-github-app-token"),
+            ),
+            ("added line matches permissions:", "permissions", re.compile(r"\bpermissions\s*+:")),
+            ("added line matches secrets.", "secrets.", re.compile(r"\bsecrets\.")),
+            ("added line matches GITHUB_TOKEN", "GITHUB_TOKEN", re.compile(r"\bGITHUB_TOKEN\b")),
+            ("added line matches id-token:", "id-token", re.compile(r"\bid-token\s*+:")),
         ),
     ),
     (
         "crypto_deserialization",
         (
-            ("pickle", re.compile(r"\bpickle\b")),
-            ("yaml.load", re.compile(r"\byaml\.load\b")),
-            ("hashlib", re.compile(r"\bhashlib\b")),
-            ("hmac", re.compile(r"\bhmac\b")),
-            ("ssl.", re.compile(r"\bssl\.")),
-            ("jwt", re.compile(r"\bjwt\b")),
+            ("added line matches pickle", "pickle", re.compile(r"\bpickle\b")),
+            ("added line matches yaml.load", "yaml.load", re.compile(r"\byaml\.load\b")),
+            ("added line matches hashlib", "hashlib", re.compile(r"\bhashlib\b")),
+            ("added line matches hmac", "hmac", re.compile(r"\bhmac\b")),
+            ("added line matches ssl.", "ssl.", re.compile(r"\bssl\.")),
+            ("added line matches jwt", "jwt", re.compile(r"\bjwt\b")),
         ),
     ),
 )
@@ -180,84 +191,124 @@ _PERF_BUILD_CONFIG_PREFIXES: tuple[str, ...] = (
 )
 
 # Strictly linear-time hunk added-line performance detectors (zero ReDoS risk).
-_LOOP_HEADER_RE = re.compile(r"^(?:async\s++)?(?:for|while)\b")
+# Matched via `_LOOP_HEADER_RE.match(line, idx)` (anchored at `idx` without copying).
+_LOOP_HEADER_RE = re.compile(r"(?:async\s++)?(?:for|while)\b")
 _SORT_CALL_RE = re.compile(r"(?:\.sort|\bsorted)\s*+\(")
 
-_HUNK_PERFORMANCE_RULES: tuple[tuple[str, tuple[tuple[str, re.Pattern[str]], ...]], ...] = (
+# Tuple format: (category, ((reason, literal_needle_or_None, compiled_pattern), ...))
+# Case-insensitive patterns use `None` for the needle to avoid missed mixed-case matches
+# and avoid per-line `.lower()` allocations.
+_HUNK_PERFORMANCE_RULES: tuple[
+    tuple[str, tuple[tuple[str, str | None, re.Pattern[str]], ...]], ...
+] = (
     (
         "nested_loops_complexity",
-        (("itertools.product(", re.compile(r"\bitertools\.product\s*+\(")),),
+        (
+            (
+                "added line matches itertools.product(",
+                "itertools.product",
+                re.compile(r"\bitertools\.product\s*+\("),
+            ),
+        ),
     ),
     (
         "regex_scanning",
         (
-            ("re.compile(", re.compile(r"\bre\.compile\s*+\(")),
-            ("re.search(", re.compile(r"\bre\.search\s*+\(")),
-            ("re.match(", re.compile(r"\bre\.match\s*+\(")),
-            ("re.findall(", re.compile(r"\bre\.findall\s*+\(")),
-            ("re.finditer(", re.compile(r"\bre\.finditer\s*+\(")),
-            ("re.sub(", re.compile(r"\bre\.sub\s*+\(")),
-            ("Regex::new(", re.compile(r"\bRegex::new\s*+\(")),
-            ("regexp.MustCompile(", re.compile(r"\bregexp\.MustCompile\s*+\(")),
+            ("added line matches re.compile(", "re.compile", re.compile(r"\bre\.compile\s*+\(")),
+            ("added line matches re.search(", "re.search", re.compile(r"\bre\.search\s*+\(")),
+            ("added line matches re.match(", "re.match", re.compile(r"\bre\.match\s*+\(")),
+            ("added line matches re.findall(", "re.findall", re.compile(r"\bre\.findall\s*+\(")),
+            ("added line matches re.finditer(", "re.finditer", re.compile(r"\bre\.finditer\s*+\(")),
+            ("added line matches re.sub(", "re.sub", re.compile(r"\bre\.sub\s*+\(")),
+            ("added line matches Regex::new(", "Regex::new", re.compile(r"\bRegex::new\s*+\(")),
+            (
+                "added line matches regexp.MustCompile(",
+                "regexp.MustCompile",
+                re.compile(r"\bregexp\.MustCompile\s*+\("),
+            ),
         ),
     ),
     (
         "filesystem_io",
         (
-            ("os.walk", re.compile(r"\bos\.walk\s*+\(")),
-            ("rglob", re.compile(r"\brglob\s*+\(")),
-            ("glob", re.compile(r"\.glob\s*+\(")),
-            ("os.scandir", re.compile(r"\bos\.scandir\s*+\(")),
-            ("read_text", re.compile(r"\.read_text\s*+\(")),
-            ("read_bytes", re.compile(r"\.read_bytes\s*+\(")),
-            ("fs.readFileSync", re.compile(r"\bfs\.readFileSync\s*+\(")),
-            ("os.ReadFile", re.compile(r"\bos\.ReadFile\s*+\(")),
+            ("added line matches os.walk", "os.walk", re.compile(r"\bos\.walk\s*+\(")),
+            ("added line matches rglob", "rglob", re.compile(r"\brglob\s*+\(")),
+            ("added line matches glob", ".glob", re.compile(r"\.glob\s*+\(")),
+            ("added line matches os.scandir", "os.scandir", re.compile(r"\bos\.scandir\s*+\(")),
+            ("added line matches read_text", ".read_text", re.compile(r"\.read_text\s*+\(")),
+            ("added line matches read_bytes", ".read_bytes", re.compile(r"\.read_bytes\s*+\(")),
+            (
+                "added line matches fs.readFileSync",
+                "fs.readFileSync",
+                re.compile(r"\bfs\.readFileSync\s*+\("),
+            ),
+            (
+                "added line matches os.ReadFile",
+                "os.ReadFile",
+                re.compile(r"\bos\.ReadFile\s*+\("),
+            ),
         ),
     ),
     (
         "db_orm_query",
         (
-            ("SELECT ", re.compile(r"\bSELECT\s++")),
-            ("JOIN ", re.compile(r"\bJOIN\s++")),
-            (".execute(", re.compile(r"\.execute\s*+\(")),
-            (".executemany(", re.compile(r"\.executemany\s*+\(")),
-            (".fetchall(", re.compile(r"\.fetchall\s*+\(")),
-            (".objects.", re.compile(r"\.objects\.")),
-            (".query(", re.compile(r"\.query\s*+\(")),
+            ("added line matches SELECT ", None, re.compile(r"\bSELECT\s++", re.IGNORECASE)),
+            ("added line matches JOIN ", None, re.compile(r"\bJOIN\s++", re.IGNORECASE)),
+            ("added line matches .execute(", ".execute", re.compile(r"\.execute\s*+\(")),
+            (
+                "added line matches .executemany(",
+                ".executemany",
+                re.compile(r"\.executemany\s*+\("),
+            ),
+            ("added line matches .fetchall(", ".fetchall", re.compile(r"\.fetchall\s*+\(")),
+            ("added line matches .objects.", ".objects.", re.compile(r"\.objects\.")),
+            ("added line matches .query(", ".query", re.compile(r"\.query\s*+\(")),
         ),
     ),
     (
         "network_subprocess",
         (
-            ("subprocess.run(", re.compile(r"\bsubprocess\.run\s*+\(")),
-            ("subprocess.Popen(", re.compile(r"\bsubprocess\.Popen\s*+\(")),
-            ("requests.", re.compile(r"\brequests\.")),
-            ("httpx.", re.compile(r"\bhttpx\.")),
-            ("urllib.", re.compile(r"\burllib\.")),
-            ("fetch(", re.compile(r"\bfetch\s*+\(")),
+            (
+                "added line matches subprocess.run(",
+                "subprocess.run",
+                re.compile(r"\bsubprocess\.run\s*+\("),
+            ),
+            (
+                "added line matches subprocess.Popen(",
+                "subprocess.Popen",
+                re.compile(r"\bsubprocess\.Popen\s*+\("),
+            ),
+            ("added line matches requests.", "requests.", re.compile(r"\brequests\.")),
+            ("added line matches httpx.", "httpx.", re.compile(r"\bhttpx\.")),
+            ("added line matches urllib.", "urllib.", re.compile(r"\burllib\.")),
+            ("added line matches fetch(", "fetch", re.compile(r"\bfetch\s*+\(")),
         ),
     ),
     (
         "serialization_compression",
         (
-            ("json.loads(", re.compile(r"\bjson\.loads\s*+\(")),
-            ("json.dumps(", re.compile(r"\bjson\.dumps\s*+\(")),
-            ("csv.reader(", re.compile(r"\bcsv\.reader\s*+\(")),
-            ("gzip.", re.compile(r"\bgzip\.")),
-            ("zlib.", re.compile(r"\bzlib\.")),
-            ("tarfile.", re.compile(r"\btarfile\.")),
-            ("zipfile.", re.compile(r"\bzipfile\.")),
+            ("added line matches json.loads(", "json.loads", re.compile(r"\bjson\.loads\s*+\(")),
+            ("added line matches json.dumps(", "json.dumps", re.compile(r"\bjson\.dumps\s*+\(")),
+            ("added line matches csv.reader(", "csv.reader", re.compile(r"\bcsv\.reader\s*+\(")),
+            ("added line matches gzip.", "gzip.", re.compile(r"\bgzip\.")),
+            ("added line matches zlib.", "zlib.", re.compile(r"\bzlib\.")),
+            ("added line matches tarfile.", "tarfile.", re.compile(r"\btarfile\.")),
+            ("added line matches zipfile.", "zipfile.", re.compile(r"\bzipfile\.")),
         ),
     ),
     (
         "concurrency_locks",
         (
-            ("threading.", re.compile(r"\bthreading\.")),
-            ("asyncio.", re.compile(r"\basyncio\.")),
-            ("multiprocessing.", re.compile(r"\bmultiprocessing\.")),
-            ("Lock(", re.compile(r"\bLock\s*+\(")),
-            ("RLock(", re.compile(r"\bRLock\s*+\(")),
-            ("Semaphore(", re.compile(r"\bSemaphore\s*+\(")),
+            ("added line matches threading.", "threading.", re.compile(r"\bthreading\.")),
+            ("added line matches asyncio.", "asyncio.", re.compile(r"\basyncio\.")),
+            (
+                "added line matches multiprocessing.",
+                "multiprocessing.",
+                re.compile(r"\bmultiprocessing\."),
+            ),
+            ("added line matches Lock(", "Lock", re.compile(r"\bLock\s*+\(")),
+            ("added line matches RLock(", "RLock", re.compile(r"\bRLock\s*+\(")),
+            ("added line matches Semaphore(", "Semaphore", re.compile(r"\bSemaphore\s*+\(")),
         ),
     ),
 )
@@ -445,39 +496,41 @@ def _detect_path_security_categories(rel_path: str) -> list[tuple[str, str]]:
     return hits
 
 
+def _is_perf_skipped_parts(parts_lower: tuple[str, ...], lower_name: str) -> bool:
+    if not parts_lower:
+        return True
+    if any(part in _PERF_SKIPPED_DIRS for part in parts_lower[:-1]):
+        return True
+    if lower_name.endswith((".md", ".markdown", ".rst")):
+        return True
+    if lower_name.startswith("test_"):
+        return True
+    if "_test." in lower_name or ".test." in lower_name or ".spec." in lower_name:
+        return True
+    return False
+
+
 def _is_perf_skipped_path(rel_path: str) -> bool:
     """Return True for test or documentation paths excluded from performance audit triggers."""
     norm = _normalize_match_path(rel_path)
     if not norm:
         return True
     posix = PurePosixPath(norm.lower())
-    parts = posix.parts
-    if not parts:
-        return True
-    if any(part in _PERF_SKIPPED_DIRS for part in parts[:-1]):
-        return True
-    name = posix.name
-    if name.endswith((".md", ".markdown", ".rst")):
-        return True
-    if name.startswith("test_"):
-        return True
-    if "_test." in name or ".test." in name or ".spec." in name:
-        return True
-    return False
+    return _is_perf_skipped_parts(posix.parts, posix.name)
 
 
 def _detect_path_performance_categories(rel_path: str) -> list[tuple[str, str]]:
     """Inspect a single non-test/non-doc repo-relative path for performance-sensitive categories."""
-    if _is_perf_skipped_path(rel_path):
-        return []
     norm = _normalize_match_path(rel_path)
     if not norm:
         return []
     posix = PurePosixPath(norm)
+    parts_lower = tuple(p.lower() for p in posix.parts)
     name = posix.name
     lower_name = name.lower()
+    if _is_perf_skipped_parts(parts_lower, lower_name):
+        return []
     lower_norm = norm.lower()
-    parts_lower = tuple(p.lower() for p in posix.parts)
     suffix = posix.suffix.lower()
 
     hits: list[tuple[str, str]] = []
@@ -530,6 +583,26 @@ def _parse_diff_plus_path(raw_line: str, repo_subpath: str) -> str:
     return rel if inside else git_path
 
 
+def _scan_leading_indent(line: str) -> tuple[int, int]:
+    """Return `(visual_indent, first_non_ws_idx)` using 4-column tab stops without allocating."""
+    indent = 0
+    idx = 0
+    n = len(line)
+    while idx < n:
+        ch = line[idx]
+        if ch == " ":
+            indent += 1
+            idx += 1
+        elif ch == "\t":
+            indent = ((indent // 4) + 1) * 4
+            idx += 1
+        else:
+            break
+    while idx < n and line[idx].isspace():
+        idx += 1
+    return indent, idx
+
+
 def _iter_diff_records(
     diff_text: str,
     *,
@@ -537,9 +610,9 @@ def _iter_diff_records(
 ) -> Iterator[tuple[str, str, int, str]]:
     """Yield hardened `(kind, path, hunk_index, text)` records from unified diff text.
 
-    Splits strictly on LF (`"\\n"`, stripping at most one trailing `"\\r"`), never
-    calling `.splitlines()`, and tracks explicit `in_hunk` state so lines inside a
-    hunk cannot spoof `+++ ` or symlink-mode headers.
+    Streams strictly on LF (`"\\n"`, stripping at most one trailing `"\\r"`), never
+    calling `.splitlines()` or allocating a full-line list, and tracks explicit
+    `in_hunk` state so lines inside a hunk cannot spoof `+++ ` or symlink-mode headers.
     """
     if not diff_text:
         return
@@ -550,9 +623,22 @@ def _iter_diff_records(
     hunk_index = 0
     pending_symlink_mode = False
 
-    for raw_line in diff_text.split("\n"):
-        if raw_line.endswith("\r"):
-            raw_line = raw_line[:-1]
+    pos = 0
+    total_len = len(diff_text)
+    while pos <= total_len:
+        nl = diff_text.find("\n", pos)
+        if nl == -1:
+            end = total_len
+            next_pos = total_len + 1
+        else:
+            end = nl
+            next_pos = nl + 1
+        if end > pos and diff_text[end - 1] == "\r":
+            raw_line = diff_text[pos : end - 1]
+        else:
+            raw_line = diff_text[pos:end]
+        pos = next_pos
+
         if raw_line.startswith("diff --git "):
             if pending_symlink_mode:
                 target_path = current_path or header_fallback_path
@@ -586,9 +672,12 @@ def _iter_diff_records(
             in_hunk = True
             hunk_index += 1
             continue
-        if not in_hunk or not current_path or not raw_line.startswith("+"):
+        if not in_hunk or not current_path:
             continue
-        yield ("added", current_path, hunk_index, raw_line[1:])
+        if raw_line.startswith("+"):
+            yield ("added", current_path, hunk_index, raw_line[1:])
+        elif raw_line.startswith(" "):
+            yield ("context", current_path, hunk_index, raw_line[1:])
 
     if pending_symlink_mode:
         target_path = current_path or header_fallback_path
@@ -635,6 +724,163 @@ def _extract_diff_header_dst_path(raw_line: str, repo_subpath: str) -> str:
     return rel if inside else git_path
 
 
+def detect_audit_surfaces(
+    paths: Sequence[str],
+    diff_text: str = "",
+    *,
+    repo_subpath: str = "",
+    include_security: bool = True,
+    include_performance: bool = True,
+) -> tuple[list[SecurityTrigger], list[PerformanceTrigger]]:
+    """Deterministically detect security and/or performance surfaces in a single diff pass."""
+    if not include_security and not include_performance:
+        return [], []
+
+    sec_grouped: dict[tuple[str, str], list[str]] = {}
+    perf_grouped: dict[tuple[str, str], list[str]] = {}
+
+    def _add_sec(category: str, path: str, reason: str) -> None:
+        bucket = sec_grouped.setdefault((category, path), [])
+        if reason not in bucket:
+            bucket.append(reason)
+
+    def _add_perf(category: str, path: str, reason: str) -> None:
+        bucket = perf_grouped.setdefault((category, path), [])
+        if reason not in bucket:
+            bucket.append(reason)
+
+    for rel_path in paths:
+        if not rel_path:
+            continue
+        if include_security:
+            for category, reason in _detect_path_security_categories(rel_path):
+                _add_sec(category, rel_path, reason)
+        if include_performance:
+            for category, reason in _detect_path_performance_categories(rel_path):
+                _add_perf(category, rel_path, reason)
+
+    if diff_text:
+        last_perf_path: str | None = None
+        skip_perf_path = False
+        last_hunk_key: tuple[str, int] | None = None
+        loop_indent_stack: list[int] = []
+        sort_in_loop_reason = "added line sorts inside loop"
+
+        for kind, current_path, hunk_idx, text in _iter_diff_records(
+            diff_text, repo_subpath=repo_subpath
+        ):
+            if kind == "symlink":
+                if include_security:
+                    _add_sec(
+                        "filesystem_symlink",
+                        current_path,
+                        "git diff introduces symlink mode 120000",
+                    )
+                continue
+
+            if kind == "context":
+                if include_performance:
+                    if current_path != last_perf_path:
+                        last_perf_path = current_path
+                        skip_perf_path = _is_perf_skipped_path(current_path)
+                    if not skip_perf_path and loop_indent_stack:
+                        hunk_key = (current_path, hunk_idx)
+                        if hunk_key != last_hunk_key:
+                            last_hunk_key = hunk_key
+                            loop_indent_stack.clear()
+                        else:
+                            indent, idx = _scan_leading_indent(text)
+                            if idx < len(text) and not text.startswith(("#", "//", "/*", "*"), idx):
+                                while loop_indent_stack and indent <= loop_indent_stack[-1]:
+                                    loop_indent_stack.pop()
+                continue
+
+            if kind != "added":
+                continue
+
+            if include_security:
+                for category, rules in _HUNK_SECURITY_RULES:
+                    bucket = sec_grouped.get((category, current_path))
+                    for reason, needle, pattern in rules:
+                        if bucket is not None and reason in bucket:
+                            continue
+                        if needle is not None and needle not in text:
+                            continue
+                        if pattern.search(text) is not None:
+                            if bucket is None:
+                                bucket = sec_grouped.setdefault((category, current_path), [])
+                            bucket.append(reason)
+
+            if include_performance:
+                if current_path != last_perf_path:
+                    last_perf_path = current_path
+                    skip_perf_path = _is_perf_skipped_path(current_path)
+                if skip_perf_path:
+                    continue
+
+                hunk_key = (current_path, hunk_idx)
+                if hunk_key != last_hunk_key:
+                    last_hunk_key = hunk_key
+                    loop_indent_stack.clear()
+
+                indent, idx = _scan_leading_indent(text)
+                if idx < len(text) and not text.startswith(("#", "//", "/*", "*"), idx):
+                    while loop_indent_stack and indent <= loop_indent_stack[-1]:
+                        loop_indent_stack.pop()
+                    if _LOOP_HEADER_RE.match(text, idx) is not None:
+                        if loop_indent_stack:
+                            _add_perf(
+                                "nested_loops_complexity",
+                                current_path,
+                                "added nested loop inside hunk",
+                            )
+                        loop_indent_stack.append(indent)
+                    elif loop_indent_stack and "sort" in text:
+                        bucket = perf_grouped.get(("nested_loops_complexity", current_path))
+                        if (
+                            bucket is None or sort_in_loop_reason not in bucket
+                        ) and _SORT_CALL_RE.search(text, idx) is not None:
+                            _add_perf(
+                                "nested_loops_complexity",
+                                current_path,
+                                sort_in_loop_reason,
+                            )
+
+                for category, rules in _HUNK_PERFORMANCE_RULES:
+                    bucket = perf_grouped.get((category, current_path))
+                    for reason, needle, pattern in rules:
+                        if bucket is not None and reason in bucket:
+                            continue
+                        if needle is not None and needle not in text:
+                            continue
+                        if pattern.search(text) is not None:
+                            if bucket is None:
+                                bucket = perf_grouped.setdefault((category, current_path), [])
+                            bucket.append(reason)
+
+    sec_triggers = (
+        [
+            SecurityTrigger(category=cat, path=path, reasons=tuple(reasons))
+            for (cat, path), reasons in sorted(
+                sec_grouped.items(), key=lambda kv: (kv[0][0], kv[0][1])
+            )
+        ]
+        if include_security
+        else []
+    )
+    perf_triggers = (
+        [
+            PerformanceTrigger(category=cat, path=path, reasons=tuple(reasons))
+            for (cat, path), reasons in sorted(
+                perf_grouped.items(), key=lambda kv: (kv[0][0], kv[0][1])
+            )
+        ]
+        if include_performance
+        else []
+    )
+    return sec_triggers, perf_triggers
+
+
 def detect_security_surfaces(
     paths: Sequence[str],
     diff_text: str = "",
@@ -646,41 +892,14 @@ def detect_security_surfaces(
     Uses strictly linear-time pattern checks across file paths, git symlink mode
     headers (`120000`), and added (`+`) hunk lines (ignoring `+++` diff headers).
     """
-    grouped: dict[tuple[str, str], list[str]] = {}
-
-    def _add(category: str, path: str, reason: str) -> None:
-        key = (category, path)
-        bucket = grouped.setdefault(key, [])
-        if reason not in bucket:
-            bucket.append(reason)
-
-    for rel_path in paths:
-        if not rel_path:
-            continue
-        for category, reason in _detect_path_security_categories(rel_path):
-            _add(category, rel_path, reason)
-
-    if diff_text:
-        for kind, current_path, _hunk_idx, added in _iter_diff_records(
-            diff_text, repo_subpath=repo_subpath
-        ):
-            if kind == "symlink":
-                _add(
-                    "filesystem_symlink",
-                    current_path,
-                    "git diff introduces symlink mode 120000",
-                )
-                continue
-            for category, rules in _HUNK_SECURITY_RULES:
-                for label, pattern in rules:
-                    if pattern.search(added) is not None:
-                        _add(category, current_path, f"added line matches {label}")
-
-    triggers = [
-        SecurityTrigger(category=cat, path=path, reasons=tuple(reasons))
-        for (cat, path), reasons in sorted(grouped.items(), key=lambda kv: (kv[0][0], kv[0][1]))
-    ]
-    return triggers
+    sec_triggers, _ = detect_audit_surfaces(
+        paths,
+        diff_text,
+        repo_subpath=repo_subpath,
+        include_security=True,
+        include_performance=False,
+    )
+    return sec_triggers
 
 
 def detect_performance_surfaces(
@@ -694,61 +913,11 @@ def detect_performance_surfaces(
     Skips test and documentation paths and uses strictly linear-time pattern checks
     across file paths and added (`+`) hunk lines (with per-hunk loop indentation tracking).
     """
-    grouped: dict[tuple[str, str], list[str]] = {}
-
-    def _add(category: str, path: str, reason: str) -> None:
-        key = (category, path)
-        bucket = grouped.setdefault(key, [])
-        if reason not in bucket:
-            bucket.append(reason)
-
-    for rel_path in paths:
-        if not rel_path:
-            continue
-        for category, reason in _detect_path_performance_categories(rel_path):
-            _add(category, rel_path, reason)
-
-    if diff_text:
-        last_hunk_key: tuple[str, int] | None = None
-        loop_indent_stack: list[int] = []
-
-        for current_path, hunk_idx, added in _iter_diff_added_lines(
-            diff_text, repo_subpath=repo_subpath
-        ):
-            if _is_perf_skipped_path(current_path):
-                continue
-            hunk_key = (current_path, hunk_idx)
-            if hunk_key != last_hunk_key:
-                last_hunk_key = hunk_key
-                loop_indent_stack.clear()
-
-            stripped = added.strip()
-            if stripped and not stripped.startswith(("#", "//", "/*", "*")):
-                expanded = added.expandtabs(4)
-                indent = len(expanded) - len(expanded.lstrip(" "))
-                while loop_indent_stack and indent <= loop_indent_stack[-1]:
-                    loop_indent_stack.pop()
-                if _LOOP_HEADER_RE.match(stripped) is not None:
-                    if loop_indent_stack:
-                        _add(
-                            "nested_loops_complexity",
-                            current_path,
-                            "added nested loop inside hunk",
-                        )
-                    loop_indent_stack.append(indent)
-                elif loop_indent_stack and _SORT_CALL_RE.search(added) is not None:
-                    _add(
-                        "nested_loops_complexity",
-                        current_path,
-                        "added line sorts inside loop",
-                    )
-
-            for category, rules in _HUNK_PERFORMANCE_RULES:
-                for label, pattern in rules:
-                    if pattern.search(added) is not None:
-                        _add(category, current_path, f"added line matches {label}")
-
-    return [
-        PerformanceTrigger(category=cat, path=path, reasons=tuple(reasons))
-        for (cat, path), reasons in sorted(grouped.items(), key=lambda kv: (kv[0][0], kv[0][1]))
-    ]
+    _, perf_triggers = detect_audit_surfaces(
+        paths,
+        diff_text,
+        repo_subpath=repo_subpath,
+        include_security=False,
+        include_performance=True,
+    )
+    return perf_triggers

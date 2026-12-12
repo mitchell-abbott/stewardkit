@@ -1464,6 +1464,7 @@ def test_skills_match_from_diff_cli_json_and_validation_errors(
 def test_skills_match_from_diff_performance_routing_and_audit_toggles(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home = tmp_path / "home"
     sdir = home / ".claude" / "skills"
@@ -1569,3 +1570,37 @@ def test_skills_match_from_diff_performance_routing_and_audit_toggles(
     doms_no_perf = {d.domain for d in routing_no_perf.domains}
     assert "security-audit" in doms_no_perf
     assert "performance-audit" not in doms_no_perf
+
+    # 4. Disabling BOTH audit toggles skips full unified `git diff` subprocesses entirely
+    init_repo(
+        repo,
+        harnesses=["claude"],
+        require_specialist_skills=False,
+        require_tests_doc_parity=False,
+        security_audit=False,
+        performance_audit=False,
+        min_free_disk_gb=0.0,
+        force=True,
+    )
+    recorded_cmds: list[list[str]] = []
+    orig_subprocess_run = subprocess.run
+
+    def _spy_subprocess_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)):
+            recorded_cmds.append([str(part) for part in cmd])
+        return orig_subprocess_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _spy_subprocess_run)
+    p3, routing_none, _inv3 = match_skills_from_diff(repo, home_dir=home, include_working_tree=True)
+    monkeypatch.setattr(subprocess, "run", orig_subprocess_run)
+
+    assert "src/query_engine.py" in p3
+    doms_none = {d.domain for d in routing_none.domains}
+    assert "security-audit" not in doms_none
+    assert "performance-audit" not in doms_none
+    assert "backend" in doms_none
+    assert "code-review" in doms_none
+    full_diff_cmds = [
+        cmd for cmd in recorded_cmds if "diff" in cmd and "--name-status" not in cmd
+    ]
+    assert full_diff_cmds == []

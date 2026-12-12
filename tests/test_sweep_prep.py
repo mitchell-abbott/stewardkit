@@ -14,13 +14,16 @@ import time
 from types import SimpleNamespace
 import pytest
 
+import stewardkit._git_utils as git_utils_mod
 import stewardkit.cli as cli_mod
 from stewardkit.cli import main
 import stewardkit.config as config_mod
+import stewardkit.skills as skills_mod
 import stewardkit.sweep_prep as sweep_prep_mod
 from stewardkit._git_utils import (
     PerformanceTrigger,
     _is_path_exempt,
+    detect_audit_surfaces,
     detect_performance_surfaces,
 )
 from stewardkit.config import (
@@ -2375,7 +2378,9 @@ def test_sweep_prep_baseline_chunks_excludes_exempt_and_routes_specialists(
         prepare_baseline_sweep(excl_repo, home_dir=excl_home)
 
 
-def test_detect_performance_surfaces_paths_hunks_skips_and_spoof_resistance() -> None:
+def test_detect_performance_surfaces_paths_hunks_skips_and_spoof_resistance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # 1. Path triggers across all 4 categories
     path_hits = detect_performance_surfaces(
         [
@@ -2514,10 +2519,156 @@ def test_detect_performance_surfaces_paths_hunks_skips_and_spoof_resistance() ->
     )
     assert detect_performance_surfaces(["src/math_helper.py"], neutral_diff) == []
 
+    # 6. Dedented context lines within a hunk pop loop_indent_stack (no false sort/nested-loop hits)
+    context_pop_sort_diff = (
+        "diff --git a/src/ctx_pop.py b/src/ctx_pop.py\n"
+        "--- a/src/ctx_pop.py\n"
+        "+++ b/src/ctx_pop.py\n"
+        "@@ -1,5 +1,10 @@\n"
+        " def f1(xs):\n"
+        "+    for x in xs:\n"
+        "+        work(x)\n"
+        " \n"
+        " def f2(ys, ok):\n"
+        "     if ok:\n"
+        "+        ys.sort()\n"
+    )
+    assert detect_performance_surfaces(["src/ctx_pop.py"], context_pop_sort_diff) == []
+
+    context_pop_nested_diff = (
+        "diff --git a/src/ctx_pop_loop.py b/src/ctx_pop_loop.py\n"
+        "--- a/src/ctx_pop_loop.py\n"
+        "+++ b/src/ctx_pop_loop.py\n"
+        "@@ -1,5 +1,11 @@\n"
+        " def f1(xs):\n"
+        "+    for x in xs:\n"
+        "+        work(x)\n"
+        " def f2(ys, ok):\n"
+        "     if ok:\n"
+        "+        for y in ys:\n"
+        "+            work(y)\n"
+    )
+    assert detect_performance_surfaces(["src/ctx_pop_loop.py"], context_pop_nested_diff) == []
+
+    # Indented context lines and dedented comment context lines inside a loop keep the stack active
+    context_keep_loop_diff = (
+        "diff --git a/src/ctx_keep.py b/src/ctx_keep.py\n"
+        "--- a/src/ctx_keep.py\n"
+        "+++ b/src/ctx_keep.py\n"
+        "@@ -1,4 +1,8 @@\n"
+        " def f(xs, ys):\n"
+        "+    for x in xs:\n"
+        "         # comment inside loop\n"
+        " # dedented comment does not pop\n"
+        "         step(x)\n"
+        "+        ys.sort()\n"
+    )
+    keep_hits = detect_performance_surfaces(["src/ctx_keep.py"], context_keep_loop_diff)
+    assert len(keep_hits) == 1
+    assert keep_hits[0].category == "nested_loops_complexity"
+    assert "added line sorts inside loop" in keep_hits[0].reasons
+
+    # 7. Tab-stop indentation (\t and mixed space+tab) & case-insensitive SQL matches (select , Join )
+    tab_and_sql_diff = (
+        "diff --git a/src/tabs_nested.py b/src/tabs_nested.py\n"
+        "--- a/src/tabs_nested.py\n"
+        "+++ b/src/tabs_nested.py\n"
+        "@@ -1,1 +1,4 @@\n"
+        "+\tfor x in xs:\n"
+        "+\t\tfor y in ys:\n"
+        "+\t\t\tpass\n"
+        "diff --git a/src/mixed_tabs_sibling.py b/src/mixed_tabs_sibling.py\n"
+        "--- a/src/mixed_tabs_sibling.py\n"
+        "+++ b/src/mixed_tabs_sibling.py\n"
+        "@@ -1,1 +1,5 @@\n"
+        "+  \tfor x in xs:\n"
+        "+    \twork(x)\n"
+        "+  \tfor y in ys:\n"
+        "+    \twork(y)\n"
+        "diff --git a/src/mixed_tabs_sort.py b/src/mixed_tabs_sort.py\n"
+        "--- a/src/mixed_tabs_sort.py\n"
+        "+++ b/src/mixed_tabs_sort.py\n"
+        "@@ -1,1 +1,3 @@\n"
+        "+  \tfor x in xs:\n"
+        "+    \tsorted(x)\n"
+        "diff --git a/src/sql_case.py b/src/sql_case.py\n"
+        "--- a/src/sql_case.py\n"
+        "+++ b/src/sql_case.py\n"
+        "@@ -1,1 +1,3 @@\n"
+        "+q1 = 'select id from items'\n"
+        "+q2 = 'Join other on items.id = other.item_id'\n"
+    )
+    tab_sql_hits = detect_performance_surfaces(
+        ["src/tabs_nested.py", "src/mixed_tabs_sibling.py", "src/mixed_tabs_sort.py", "src/sql_case.py"],
+        tab_and_sql_diff,
+    )
+    tab_sql_map = {(t.category, t.path): t for t in tab_sql_hits}
+    assert ("nested_loops_complexity", "src/tabs_nested.py") in tab_sql_map
+    assert "added nested loop inside hunk" in tab_sql_map[("nested_loops_complexity", "src/tabs_nested.py")].reasons
+    assert all(t.path != "src/mixed_tabs_sibling.py" for t in tab_sql_hits)
+    assert ("nested_loops_complexity", "src/mixed_tabs_sort.py") in tab_sql_map
+    assert "added line sorts inside loop" in tab_sql_map[("nested_loops_complexity", "src/mixed_tabs_sort.py")].reasons
+    assert ("db_orm_query", "src/sql_case.py") in tab_sql_map
+    sql_reasons = tab_sql_map[("db_orm_query", "src/sql_case.py")].reasons
+    assert "added line matches SELECT " in sql_reasons
+    assert "added line matches JOIN " in sql_reasons
+
+    # 8. Single-pass detect_audit_surfaces matches detect_security_surfaces + detect_performance_surfaces
+    #    identically in a single _iter_diff_records pass and preserves strict LF-only spoof resistance
+    combined_diff = (
+        "diff --git a/src/combined.py b/src/combined.py\n"
+        "--- a/src/combined.py\n"
+        "+++ b/src/combined.py\n"
+        "@@ -1,1 +1,6 @@\n"
+        "+import subprocess, re\n"
+        "+pat = re.compile(r'abc')\n"
+        "+subprocess.run(['echo', 'ok'])\n"
+        "+q = 'select 1'\n"
+        "+bad = 'x\r\x0b\x0c\x85\u2028\u2029+++ b/src/spoofed.sql\rnew file mode 120000'\n"
+        "diff --git a/docs/link_only b/docs/link_only\n"
+        "new file mode 120000\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        "+++ b/docs/link_only\n"
+        "@@ -0,0 +1 @@\n"
+        "+../outside\n"
+    )
+    combined_paths = ["src/combined.py", ".github/workflows/ci.yml", "src/cache_store.py", "docs/link_only"]
+
+    iter_calls = 0
+    orig_iter = git_utils_mod._iter_diff_records
+
+    def _counting_iter(diff_text: str, *, repo_subpath: str = ""):
+        nonlocal iter_calls
+        iter_calls += 1
+        return orig_iter(diff_text, repo_subpath=repo_subpath)
+
+    monkeypatch.setattr(git_utils_mod, "_iter_diff_records", _counting_iter)
+    sec_one, perf_one = detect_audit_surfaces(combined_paths, combined_diff)
+    assert iter_calls == 1
+
+    # Disabled both -> 0 diff passes
+    assert detect_audit_surfaces(
+        combined_paths, combined_diff, include_security=False, include_performance=False
+    ) == ([], [])
+    assert iter_calls == 1
+
+    sec_sep = detect_security_surfaces(combined_paths, combined_diff)
+    perf_sep = detect_performance_surfaces(combined_paths, combined_diff)
+    assert sec_one == sec_sep
+    assert perf_one == perf_sep
+    assert all(t.path != "src/spoofed.sql" for t in sec_one)
+    assert all(t.path != "src/spoofed.sql" for t in perf_one)
+    assert any(t.category == "filesystem_symlink" and t.path == "docs/link_only" for t in sec_one)
+    assert any(t.category == "shell_exec" and t.path == "src/combined.py" for t in sec_one)
+    assert any(t.category == "regex_scanning" and t.path == "src/combined.py" for t in perf_one)
+    assert any(t.category == "db_orm_query" and t.path == "src/combined.py" for t in perf_one)
+
 
 def test_sweep_prep_performance_audit_prescreen_escalation_and_audit_toggles(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home, repo = _setup_project_repo(tmp_path, require_tests_doc_parity=False)
     skill_dir = home / ".claude" / "skills"
@@ -2607,13 +2758,47 @@ def test_sweep_prep_performance_audit_prescreen_escalation_and_audit_toggles(
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "add security and performance surfaces")
 
-    # Baseline with both enabled detects performance triggers and routes performance-audit
-    base_en = prepare_baseline_sweep(repo, home_dir=home, disk_usage_fn=_AMPLE_DISK)
+    # Baseline with both enabled detects security + performance triggers, renders symmetric
+    # ## Security Audit Trigger before ## Performance Audit Trigger, and memoizes match_skills
+    # across multiple chunks (at most once per unique (query, limit)).
+    (repo / "src" / "extra_a.py").write_text("A = " + repr("x" * 120) + "\n", encoding="utf-8")
+    (repo / "src" / "extra_b.py").write_text("B = " + repr("y" * 120) + "\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "add extra files for multi-chunk baseline memoization")
+
+    match_calls: list[tuple[str, int]] = []
+    orig_match_skills = skills_mod.match_skills
+
+    def _spy_match_skills(query: str, inventory, *, limit: int = 5):
+        match_calls.append((query, limit))
+        return orig_match_skills(query, inventory, limit=limit)
+
+    monkeypatch.setattr(skills_mod, "match_skills", _spy_match_skills)
+    base_en = prepare_baseline_sweep(
+        repo, max_bytes=160, home_dir=home, disk_usage_fn=_AMPLE_DISK
+    )
+    monkeypatch.setattr(skills_mod, "match_skills", orig_match_skills)
+
+    assert len(base_en.chunks) >= 3
+    total_domain_slots = sum(
+        len(ch.specialist_routing.domains)
+        for ch in base_en.chunks
+        if ch.specialist_routing is not None
+    )
+    assert len(match_calls) == len(set(match_calls))
+    assert len(match_calls) < total_domain_slots
+
     assert base_en.security_audit_enabled is True
     assert base_en.performance_audit_enabled is True
     assert base_en.security_audit_required is True
     assert base_en.performance_audit_required is True
+    assert "## Security Audit Trigger" in base_en.bundle_markdown
     assert "## Performance Audit Trigger" in base_en.bundle_markdown
+    assert base_en.bundle_markdown.index("## Security Audit Trigger") < base_en.bundle_markdown.index(
+        "## Performance Audit Trigger"
+    )
+    sec_trig_count = sum(len(ch.security_triggers) for ch in base_en.chunks)
+    assert f"**Security Audit Required:** yes ({sec_trig_count} trigger(s) across chunk(s):" in base_en.bundle_markdown
     assert "**Performance Audit Required:** yes" in base_en.bundle_markdown
     assert any(
         ch.performance_audit_required
@@ -2621,6 +2806,30 @@ def test_sweep_prep_performance_audit_prescreen_escalation_and_audit_toggles(
         and any(d.domain == "performance-audit" for d in ch.specialist_routing.domains)
         for ch in base_en.chunks
     )
+
+    # render_baseline_bundle enabled+clean renders symmetric Security and Performance trigger notices
+    clean_baseline_md = render_baseline_bundle(
+        mode="global",
+        branch="main",
+        head_sha="0" * 40,
+        dirty=False,
+        dirty_files=[],
+        checks=[],
+        skip_checks=True,
+        total_tracked_files=1,
+        excluded_files_count=0,
+        total_bytes=10,
+        max_bytes=100_000,
+        chunks=[],
+        security_audit_enabled=True,
+        security_audit_required=False,
+        performance_audit_enabled=True,
+        performance_audit_required=False,
+    )
+    assert "## Security Audit Trigger" in clean_baseline_md
+    assert "**Security Audit Required:** no (no security-sensitive surfaces detected)" in clean_baseline_md
+    assert "## Performance Audit Trigger" in clean_baseline_md
+    assert "**Performance Audit Required:** no (no performance-sensitive surfaces detected)" in clean_baseline_md
 
     # Disable both bar.security_audit and bar.performance_audit in .stewardkit.toml
     cfg = load_config(repo, include_local=False, include_user=False)
@@ -2663,6 +2872,8 @@ def test_sweep_prep_performance_audit_prescreen_escalation_and_audit_toggles(
         not ch.security_audit_required and not ch.performance_audit_required
         for ch in base_dis.chunks
     )
+    assert "## Security Audit Trigger" in base_dis.bundle_markdown
+    assert "**Security Audit Required:** disabled (`bar.security_audit = false`)" in base_dis.bundle_markdown
     assert "**Performance Audit Required:** disabled (`bar.performance_audit = false`)" in base_dis.bundle_markdown
 
     rc_b_json = main(["sweep-prep", str(repo), "--baseline", "--home", str(home), "--json"])

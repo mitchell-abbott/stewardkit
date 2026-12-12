@@ -28,6 +28,7 @@ from stewardkit._git_utils import (
     _validate_git_ref,
     PerformanceTrigger,
     SecurityTrigger,
+    detect_audit_surfaces,
     detect_performance_surfaces,
     detect_security_surfaces,
 )
@@ -64,6 +65,7 @@ from stewardkit.prescreens import (
 )
 from stewardkit.skills import (
     DiffSkillRouting,
+    SkillMatch,
     discover_skills,
     match_skills_from_paths,
 )
@@ -1859,11 +1861,16 @@ def prepare_sweep(
     security_audit_enabled = cfg.bar.security_audit
     performance_audit_enabled = cfg.bar.performance_audit
 
-    security_triggers = (
-        detect_security_surfaces(reviewable_paths, diff_text, repo_subpath=repo_subpath)
-        if security_audit_enabled and reviewable_files
-        else []
-    )
+    if reviewable_files and (security_audit_enabled or performance_audit_enabled):
+        security_triggers, surface_perf_triggers = detect_audit_surfaces(
+            reviewable_paths,
+            diff_text,
+            repo_subpath=repo_subpath,
+            include_security=security_audit_enabled,
+            include_performance=performance_audit_enabled,
+        )
+    else:
+        security_triggers, surface_perf_triggers = [], []
     security_audit_required = bool(security_triggers)
 
     prescreen_findings: list[PrescreenFinding] = []
@@ -1883,9 +1890,6 @@ def prepare_sweep(
         ok = not has_failures(checks)
 
     if performance_audit_enabled and reviewable_files:
-        surface_perf_triggers = detect_performance_surfaces(
-            reviewable_paths, diff_text, repo_subpath=repo_subpath
-        )
         prescreen_perf_triggers: list[PerformanceTrigger] = []
         if perf_prescreen_findings:
             perf_by_path: dict[str, list[str]] = {}
@@ -2171,14 +2175,29 @@ def render_baseline_bundle(
                 f"| {_escape_md_cell(chk.detail)} |"
             )
 
+    lines.extend(["", "## Security Audit Trigger", ""])
+    if not security_audit_enabled:
+        lines.append("**Security Audit Required:** disabled (`bar.security_audit = false`)")
+    elif security_audit_required:
+        sec_chunks = [str(ch.index) for ch in chunks if ch.security_audit_required]
+        sec_trigger_count = sum(len(ch.security_triggers) for ch in chunks)
+        lines.append(
+            f"**Security Audit Required:** yes ({sec_trigger_count} trigger(s) across "
+            f"chunk(s): {', '.join(sec_chunks)})"
+        )
+    else:
+        lines.append(
+            "**Security Audit Required:** no (no security-sensitive surfaces detected)"
+        )
+
     lines.extend(["", "## Performance Audit Trigger", ""])
     if not performance_audit_enabled:
         lines.append("**Performance Audit Required:** disabled (`bar.performance_audit = false`)")
     elif performance_audit_required:
         perf_chunks = [str(ch.index) for ch in chunks if ch.performance_audit_required]
-        all_perf_triggers = [trig for ch in chunks for trig in ch.performance_triggers]
+        perf_trigger_count = sum(len(ch.performance_triggers) for ch in chunks)
         lines.append(
-            f"**Performance Audit Required:** yes ({len(all_perf_triggers)} trigger(s) across "
+            f"**Performance Audit Required:** yes ({perf_trigger_count} trigger(s) across "
             f"chunk(s): {', '.join(perf_chunks)})"
         )
     else:
@@ -2592,9 +2611,18 @@ def prepare_baseline_sweep(
     performance_audit_enabled = cfg.bar.performance_audit
 
     chunks: list[BaselineChunk] = []
+    query_cache: dict[tuple[str, int], tuple[SkillMatch, ...]] = {}
     for idx, (subsystem, file_tuple, chunk_bytes, oversized) in enumerate(raw_chunks, start=1):
+        if security_audit_enabled or performance_audit_enabled:
+            path_triggers, perf_triggers_list = detect_audit_surfaces(
+                file_tuple,
+                include_security=security_audit_enabled,
+                include_performance=performance_audit_enabled,
+            )
+        else:
+            path_triggers, perf_triggers_list = [], []
+
         if security_audit_enabled:
-            path_triggers = detect_security_surfaces(file_tuple)
             extra_symlink_triggers = [
                 SecurityTrigger(
                     category="filesystem_symlink",
@@ -2609,10 +2637,7 @@ def prepare_baseline_sweep(
             merged_triggers = ()
         chunk_sec_required = bool(merged_triggers)
 
-        if performance_audit_enabled:
-            perf_triggers = tuple(detect_performance_surfaces(file_tuple))
-        else:
-            perf_triggers = ()
+        perf_triggers = tuple(perf_triggers_list) if performance_audit_enabled else ()
         chunk_perf_required = bool(perf_triggers)
 
         chunk_routing: DiffSkillRouting | None = None
@@ -2628,6 +2653,7 @@ def prepare_baseline_sweep(
                 performance_files=perf_files,
                 include_code_review=True,
                 limit=3,
+                _query_cache=query_cache,
             )
 
         chunks.append(
