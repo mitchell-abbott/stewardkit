@@ -1,6 +1,6 @@
 # Configuration & CLI Reference
 
-Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all thirteen CLI subcommands.
+Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all fourteen CLI subcommands.
 
 For a quick introduction and install guide, see [README.md](../README.md). For implementation internals, see [docs/how-it-works.md](how-it-works.md).
 
@@ -229,7 +229,7 @@ Place an optional, gitignored `.stewardkit.local.toml` beside `.stewardkit.toml`
 ### Git Hygiene, CI Isolation, & Global Mode Behavior
 
 - **Git ignore hygiene:** Run `stewardkit init --update-gitignore` to idempotently add `.stewardkit.local.toml` to `.gitignore` (or add it to `.git/info/exclude` if you cannot edit `.gitignore`). `.stewardkit.local.toml` is also included in `DEFAULT_BLOCKED_STAGED_GLOBS`, so `stewardkit doctor` **fails** `git_hygiene` if it is staged or tracked in git and **warns** if it exists on disk without being gitignored.
-- **CI isolation (`include_local=False`, `include_user=False`):** `stewardkit sync`, `stewardkit uninstall-repo`, `stewardkit check-tests`, `stewardkit nits`, and `stewardkit scaffold-ci` load shared `.stewardkit.toml` only. Even a broken or locked `.stewardkit.local.toml` cannot cause sync drift or break CI parity, nits, or workflow scaffolding checks.
+- **CI isolation (`include_local=False`, `include_user=False`):** `stewardkit sync`, `stewardkit uninstall-repo`, `stewardkit check-tests`, `stewardkit nits archive`, `stewardkit nits sync-github`, and `stewardkit scaffold-ci` load shared `.stewardkit.toml` only. Even a broken or locked `.stewardkit.local.toml` cannot cause sync drift or break CI parity, nits archiving/sync, or workflow scaffolding checks. (`stewardkit nits add` and `stewardkit findings` resolve effective config so personal `docs.timezone`, `docs.clock_format`, and Global Mode `state_mode` preferences apply.)
 - **Fail-closed validation:** Shared `.stewardkit.toml` is validated completely before `.stewardkit.local.toml` overrides are merged, so valid local overrides never mask an invalid shared config.
 - **Global Mode Layer 4:** Even in a repository without `.stewardkit.toml`, placing an untracked `.stewardkit.local.toml` (ignored via `.git/info/exclude`) applies Layer 4 overrides on top of user-level defaults.
 
@@ -360,7 +360,7 @@ Out-of-bar notes (wording polish, style, speculative coverage edges, optional re
 - **Categorized files only:** Log nits in separate per-category files under `<nits_dir>/<category>.md` (for example `style.md`, `wording.md`, `coverage.md`, `refactor.md`, `dx.md`)—**never** one giant `nits.md`.
 - **Statuses & schedule:** Mark entries `Open`, `Done`, or `Wontfix`; address them strictly on the owner's schedule.
 - **Sweep exemption & disabling:** `docs.nits_dir` is included in default `bar.exempt_review_files`. Set `docs.nits_dir = ""` (or pass `--nits-dir ""` to `init`) to disable it completely. If your `.stewardkit.toml` explicitly lists `bar.exempt_review_files` and you manually rename or disable `docs.nits_dir`, update `bar.exempt_review_files` to match.
-- **Archiving & GitHub Issues sync:** Use [`stewardkit nits archive` / `sync-github`](#8-stewardkit-nits-archive-sync-github) to move resolved/closed entries into `<nits_dir>/archive/<category>.md` or mirror nits one-way to GitHub Issues (with optional `#NN` links in an `Issue` column).
+- **Logging, archiving, & GitHub Issues sync:** Use [`stewardkit nits {add, archive, sync-github}`](#8-stewardkit-nits-add-archive-sync-github) to deterministically append GFM-escaped, timestamped nits (`nits add`, with `--no-new-nits` during nit-clearing sweeps), move resolved/closed entries into `<nits_dir>/archive/<category>.md` (`nits archive`), or mirror nits one-way to GitHub Issues (`nits sync-github`, with optional `#NN` links in an `Issue` column).
 
 ### `bar.require_tests_doc_parity` & Directory-or-File Docs
 
@@ -387,13 +387,13 @@ stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs
 
 ## 6. Complete CLI Reference
 
-The `stewardkit` console entry point (`stewardkit --version`) exposes thirteen subcommands. All thirteen subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
+The `stewardkit` console entry point (`stewardkit --version`) exposes fourteen subcommands. All fourteen subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
 
 ### Upward Repository Discovery
 
 All repo-scoped commands accept an optional repo path defaulting to `.` (`[repo]` positional argument, or `--repo <dir>` on `skills match`):
 - **`config`, `sync`, `uninstall-repo`, `check-tests`, `check-bar`, `scaffold-ci`, `doctor`, `sweep-prep`, and `skills` (`list [repo]`, `match --repo`)** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
-- **`init` and `nits`** always target the exact requested directory so nested packages can be initialized and maintained independently.
+- **`init`, `nits`, and `findings`** always target the exact requested directory so nested packages can be initialized and maintained independently.
 
 ### 1. `stewardkit install-global`
 
@@ -505,12 +505,32 @@ Run static test-doc parity and universal 27-language doc-reader checks across al
 | `--test-roots <dir ...>` | config or `tests` | Override repo-relative test roots (comma- or space-separated). |
 | `--ignore-globs <glob ...>` | config or `[]` | Override excluded glob patterns (comma- or space-separated). |
 | `--no-doc-reader-check` | `false` | Skip universal 27-language scanning of tests for repo Markdown doc reads. Mutually exclusive with `--doc-readers-only`. |
-| `--doc-readers-only` | `false` | Run only the universal 27-language doc-reader scan without requiring `.stewardkit.toml` or `docs/tests.md` (ideal for Global Mode). Mutually exclusive with `--no-doc-reader-check`. |
-| `--json` | `false` | Emit structured JSON output (`doc_readers` entries include `language`). |
+| `--doc-readers-only` | `false` | Run only the universal 27-language doc-reader scan without requiring `.stewardkit.toml` or `docs/tests.md` (ideal for Global Mode). Mutually exclusive with `--no-doc-reader-check` and `--scaffold`. |
+| `--scaffold` | `false` | Emit ready-to-paste `docs/tests.md` Markdown stubs (`### <file>` + bullet entries) for missing tests in exact source-file order with zero concrete test figures. Prints raw Markdown to stdout (or `INFO` when no tests are missing) and adds `scaffold_markdown` and `missing_by_file` under `--json`; exits `0` when stubs are generated with zero `parse_errors` and `doc_readers`. Mutually exclusive with `--doc-readers-only`. |
+| `--json` | `false` | Emit structured JSON output (`doc_readers` entries include `language`; `--scaffold` adds `scaffold_markdown` and `missing_by_file`). |
 
-### 8. `stewardkit nits {archive, sync-github}`
+### 8. `stewardkit nits {add, archive, sync-github}`
 
-Archive resolved/closed categorized nits out of active `<nits_dir>/<category>.md` files or synchronize them one-way to GitHub Issues via `gh` (isolated from user and local configs; refuses symlinks and escaping paths via `assert_contained_path`).
+Deterministically log categorized nits (`add`), archive resolved/closed nits out of active `<nits_dir>/<category>.md` files (`archive`), or synchronize them one-way to GitHub Issues via `gh` (`sync-github`). All subcommands refuse symlinks/junctions and escaping paths via containment checks; `archive` and `sync-github` load shared `.stewardkit.toml` only (`include_local=False`, `include_user=False`), while `add` resolves effective config (`docs.timezone`, `docs.clock_format`, and Global `state_mode`).
+
+#### `stewardkit nits add [repo]`
+
+Appends a GFM-pipe-escaped, dynamically backticked, timestamped nit row to `<nits_dir>/<category>.md` in Project Mode (creating a 4-column table if the category file is absent, or preserving an existing 3-column table unless `--issue` triggers a 4-column upgrade), returns a rendered Markdown row with zero disk writes in Global Mode (`chat`), or writes to `<external_state_dir>/nits/<category>.md` in Global Mode (`external`). Fails closed in `excluded` mode or when `--no-new-nits` is active.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Exact target repository directory (no upward walk). |
+| `--category <name>` | *(required)* | Nit category filename stem (lowercase `^[a-z0-9][a-z0-9_-]{0,48}$`; rejects reserved `readme`, `archive`, `nits`). |
+| `--location <loc>` | *(required)* | File or symbol location for the nit (wrapped in dynamic backtick inline code span). |
+| `--note <text>` | *(required)* | Concise description of the out-of-bar nit (auto-appends `(<branch>, logged <timestamp>)` or `(logged <timestamp>)` unless provenance is already present). |
+| `--status <status>` | `Open` | Valid nit status (`Open`, `Resolved`/`Done`/`Fixed`/`Completed`, or `Closed`/`Wontfix`/`Dropped`). |
+| `--issue <ref>` | `""` | Optional GitHub issue link or `#NN` reference (upgrades an existing 3-column table to 4 columns when supplied). |
+| `--branch <name>` | auto-detected git branch | Branch name override for the logged provenance suffix. |
+| `--nits-dir <dir>` | `[stewardkit.docs].nits_dir` | Relative nits directory override in Project Mode (rejected in Global Mode to preserve zero repo footprint). |
+| `--no-new-nits` | `false` | Fail closed when adding new nits is forbidden (e.g., during a nit-clearing pass). |
+| `--dry-run` | `false` | Preview without writing files. |
+| `--home <dir>` | current home | Override user home directory for user-config/state resolution. |
+| `--json` | `false` | Emit structured JSON output (`ok`, `category`, `file`, `status`, `issue`, `location`, `note`, `timestamp`, `rendered_row`, `created_file`, `written`, `dry_run`, `mode`, `state_mode`). |
 
 #### `stewardkit nits archive [repo]`
 
@@ -747,3 +767,78 @@ Generate hardened, SHA-pinned, least-privilege, `persist-credentials: false`, ex
 #### JSON Output Fields (`--json`)
 
 `ok`, `repo`, `base_branch`, `dry_run`, `force`, `actions` (`[{path, action, byte_size, detail}]`, where `action` is `"created"`, `"updated"`, `"unchanged"`, or `"skipped"`).
+
+### 14. `stewardkit findings {record, drop, complete, archive}`
+
+Deterministically manage findings ledger entries across Project single-file (`docs/findings.md`), Project per-branch directory (`docs/findings/<branch-slug>.md`), and zero-footprint Global Mode (`chat` / `external`). Resolves effective configuration for `docs.timezone`, `docs.clock_format`, and Global `state_mode`; fails closed in `excluded` mode or when `docs.findings = ""` in Project Mode; enforces non-deletion of `Dropped` rows with mandatory reasons, linear-time GFM pipe escaping, dynamic backtick spans, symlink/junction containment, `O_NOFOLLOW` bounded reads, and atomic writes.
+
+#### `stewardkit findings record [repo]`
+
+Record a new finding row or update an existing finding ID in place (auto-scaffolding the target file if absent and preserving 3- or 5-column layouts). Rejects deletion statuses (`delete`, `deleted`, `remove`, `removed`).
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Exact target repository directory (no upward walk). |
+| `--id <id>` | *(required)* | Unique finding ID. |
+| `--status <status>` | *(required)* | Finding status (never deletes rows). |
+| `--summary <text>` | *(required)* | Concise finding summary. |
+| `--triage <value>` | `""` | Optional triage column value (e.g., `Keep`). |
+| `--bar <value>` | `""` | Optional Bar category column value. |
+| `--branch <name>` | auto-detected git branch | Branch name override (required in per-branch directory mode if not on a branch). |
+| `--branch-status <text>` | none | Optional status text to update in the Current Branch table. |
+| `--step <heading>` | none | Optional timestamped step bullet heading to insert in the active branch section. |
+| `--dry-run` | `false` | Preview without writing files. |
+| `--home <dir>` | current home | Override user home directory. |
+| `--json` | `false` | Emit structured JSON output. |
+
+#### `stewardkit findings drop [repo]`
+
+Mark an existing finding `Dropped` in place—or append a new `Dropped` row—with a mandatory non-empty reason and configured timestamp (never deletes rows).
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Exact target repository directory (no upward walk). |
+| `--id <id>` | *(required)* | Finding ID to mark `Dropped`. |
+| `--reason <text>` | *(required)* | Mandatory non-empty reason for dropping the finding. |
+| `--summary <text>` | `""` | Optional summary override. |
+| `--branch <name>` | auto-detected git branch | Branch name override. |
+| `--dry-run` | `false` | Preview without writing files. |
+| `--home <dir>` | current home | Override user home directory. |
+| `--json` | `false` | Emit structured JSON output. |
+
+#### `stewardkit findings complete [repo]`
+
+Stamp branch completion with the configured timestamp, optional merge commit SHA, and summary—updating the Current Branch status table and (in single-file mode) prepending a row to `## Completed Branches` without touching `Dropped` rows.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Exact target repository directory (no upward walk). |
+| `--summary <text>` | *(required)* | Completion summary for the branch. |
+| `--branch <name>` | auto-detected git branch | Branch name override (required if not on a branch). |
+| `--merge-commit <sha>` | `""` | Optional hexadecimal merge commit SHA (7–64 hex characters). |
+| `--dry-run` | `false` | Preview without writing files. |
+| `--home <dir>` | current home | Override user home directory. |
+| `--json` | `false` | Emit structured JSON output. |
+
+#### `stewardkit findings archive [repo]`
+
+In single-file mode, moves completed branch rows older than `--keep-recent` into sibling `findings-archive.md` (writing archive first, deduplicating exact lines, preserving `Dropped` rows, and rejecting `--delete`). In per-branch directory mode, atomically moves `<docs.findings>/<branch-slug>.md` to `<docs.findings>/archive/<branch-slug>.md` (or deletes it when `--delete` is passed; never targets `README.md`). No-op with zero writes in Global Mode (`chat`).
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Exact target repository directory (no upward walk). |
+| `--branch <name>` | auto-detected git branch | Branch name for per-branch findings directory mode. |
+| `--delete` | `false` | Delete a per-branch findings file instead of moving to `archive/` (rejected in single-file mode). |
+| `--keep-recent <int>` | `0` | Number of newest `Completed Branches` rows to retain in single-file mode (`>= 0`). |
+| `--dry-run` | `false` | Preview without writing files. |
+| `--home <dir>` | current home | Override user home directory. |
+| `--json` | `false` | Emit structured JSON output. |
+
+#### Exit Codes
+
+- **`0`**: Action (or `--dry-run` / Global `chat` preview) succeeded cleanly.
+- **`1`**: Validation, configuration, storage, containment, or I/O error (`FindingsError`, `ConfigError`, `excluded` mode, disabled `docs.findings = ""`, disallowed deletion status, empty `--reason`, invalid `--merge-commit`, `--delete` in single-file mode, negative `--keep-recent`, reserved branch slug, or symlink/junction target).
+
+#### JSON Output Fields (`--json`)
+
+All four `findings` subcommands emit: `ok`, `action` (`"record"`, `"drop"`, `"complete"`, or `"archive"`), `mode`, `state_mode`, `storage_mode` (`"single_file"`, `"per_branch_dir"`, or `"chat"`), `file`, `archive_file`, `branch`, `finding_id`, `status`, `timestamp`, `created_file`, `updated_existing`, `archived_count`, `deleted`, `written`, `dry_run`, `rendered_markdown`, `detail`.

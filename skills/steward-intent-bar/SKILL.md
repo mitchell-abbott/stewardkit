@@ -38,7 +38,7 @@ An issue is a finding **only** if it matches one of these 7 items:
 ### 3. Categorized Out-of-Bar Nits (`docs.nits_dir`)
 
 Wording, style, speculative coverage, minor refactors, and DX polish are **not** findings and never fixed unasked.
-- When `docs.nits_dir` is set (non-`light`), log in **`<nits_dir>/<category>.md`** (one `.md` per category: `style`, `wording`, `coverage`, `refactor`, `dx` — never one `nits.md`), with optional `Issue` column and statuses `Open`/`Resolved`/`Done`/`Closed (by design)`/`Wontfix`.
+- **Primary CLI path:** When `docs.nits_dir` is set (non-`light`) or in Global Mode, log nits deterministically via **`stewardkit nits add --category <cat> --location <loc> --note "<note>"`** (handles configured timestamps, GFM pipe/backtick escaping, auto-header creation, and Global `chat`/`external` zero-footprint routing; pass **`--no-new-nits`** during a nit-clearing sweep so adding new nits fails closed). *(Fallback if CLI is unavailable: append manually to `<nits_dir>/<category>.md`, one `.md` per category—`style`, `wording`, `coverage`, `refactor`, `dx`, never one `nits.md`—with statuses `Open`/`Resolved`/`Done`/`Closed (by design)`/`Wontfix`.)*
 - Exempt via `bar.exempt_review_files`, never block merges, cleaned on owner schedule; archive resolved/closed rows with `stewardkit nits archive` (`<nits_dir>/archive/<category>.md`) and optionally sync to GitHub Issues with `stewardkit nits sync-github`.
 
 ### 4. Optional Real Cases Only Gate (`bar.real_cases_only`)
@@ -56,8 +56,8 @@ When `bar.real_cases_only = true`:
 - **Pin invariants in unit tests**, never Markdown checklists; never hand-validate outputs by eyeballing logs.
 - **`stewardkit check-bar`:** enforces `bar.protected_files` (`--allow-protected` with approval), 27-language `tests.check_doc_readers`, and `bar.no_test_figures_in_docs` (Project/Global).
 - **Zero test figures in docs (`bar.no_test_figures_in_docs = true`):** keep concrete test inputs, expected counts/amounts, and computed comparisons out of `.md` files (config defaults are not test figures).
-- **Opt-in 1:1 `docs.tests` parity (`bar.require_tests_doc_parity`):** `stewardkit check-tests` parses all 27 supported languages (`--help`), always runs directly, and warns (`unsupported_lang`) on unsupported repos. When enabled, group `docs.tests` by category + `### <relative/path>` in the same change.
-- **`docs.findings`:** keep overview tables current using `docs.timezone` (`local` = local TZ, fallback `UTC`) and `docs.clock_format`, edited by a Technical Writer outside review freezes. Preserve rejected items marked **`Dropped`** with reasons; edits touching only `bar.exempt_review_files` never re-trigger sweeps.
+- **Opt-in 1:1 `docs.tests` parity (`bar.require_tests_doc_parity`):** `stewardkit check-tests` parses all 27 supported languages (`--help`), always runs directly, and warns (`unsupported_lang`) on unsupported repos. When enabled, run **`stewardkit check-tests --scaffold`** to emit copy-paste-ready `### <relative/path>` Markdown stubs in exact source-file order (zero concrete test figures), replace each placeholder with a concise behavioral description in the same change, and verify with `stewardkit check-tests` *(fallback if CLI is unavailable: maintain `### <relative/path>` sections manually by category)*.
+- **`docs.findings`:** Update via **`stewardkit findings {record,drop,complete,archive}`** outside review freezes (enforces configured `docs.timezone`/`docs.clock_format` timestamps, GFM escaping, non-deletion of `Dropped` rows with mandatory `--reason`, single-file vs. per-branch `<branch-slug>.md` storage, and Global `chat`/`external` zero-footprint routing; fallback if CLI is unavailable: have a Technical Writer edit `docs.findings` manually preserving `Dropped` rows + reasons). Edits touching only `bar.exempt_review_files` never re-trigger sweeps.
 
 ## Pitfalls
 

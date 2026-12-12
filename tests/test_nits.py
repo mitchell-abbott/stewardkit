@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import namedtuple
 from collections.abc import Sequence
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -12,8 +13,15 @@ from typing import Any
 
 import pytest
 
+from stewardkit._time_utils import format_configured_timestamp
 from stewardkit.cli import main
-from stewardkit.config import ConfigError, _is_symlink_or_junction as real_is_symlink_or_junction
+from stewardkit.config import (
+    ConfigError,
+    _is_symlink_or_junction as real_is_symlink_or_junction,
+    external_state_dir,
+    user_config_path,
+    write_user_config,
+)
 from stewardkit.doctor import NITS_ARCHIVE_WARN_THRESHOLD, has_failures, run_doctor
 from stewardkit.installer import init_repo, install_global
 from stewardkit.nits import (
@@ -21,6 +29,7 @@ from stewardkit.nits import (
     _build_issue_body,
     _build_issue_title,
     _default_runner,
+    add_nit,
     archive_nits,
     classify_nit_status,
     compute_nit_fingerprint,
@@ -861,3 +870,236 @@ def test_doctor_nits_hygiene_warns_when_resolved_nits_exceed_threshold_and_block
     hyg_sym = next(r for r in res_sym if r.name == "nits_hygiene")
     assert hyg_sym.status == "FAIL"
     assert "symlink" in hyg_sym.detail
+
+
+def test_nits_add_creates_appends_escapes_pipes_and_respects_no_new_nits(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fixed_now = datetime(2026, 12, 12, 5, 13, 0, tzinfo=timezone.utc)
+
+    # 1. Cross-platform deterministic timestamp formatting (12h, 24h, midnight, fallback)
+    assert format_configured_timestamp("America/Chicago", "12h", now=fixed_now) == (
+        "Dec 11, 2026, 11:13 PM CST"
+    )
+    assert format_configured_timestamp("America/Chicago", "24h", now=fixed_now) == (
+        "Dec 11, 2026, 23:13 CST"
+    )
+    naive_midnight = datetime(2026, 1, 5, 0, 7, 0)
+    assert format_configured_timestamp("UTC", "12h", now=naive_midnight) == (
+        "Jan 5, 2026, 12:07 AM UTC"
+    )
+    assert format_configured_timestamp("Invalid/No_Such_Zone", "24h", now=naive_midnight) == (
+        "Jan 5, 2026, 00:07 UTC"
+    )
+
+    # 2. Project Mode: auto-creates 4-col file, escapes GFM pipes, collapses newlines, fences backticks
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "proj"
+    repo.mkdir()
+    init_repo(repo, timezone="America/Chicago", clock_format="12h", scaffold_docs=False)
+    _init_git_repo(repo, branch="feat/nits-add-demo")
+
+    # Dry-run creates nothing on disk
+    dry = add_nit(
+        repo,
+        category="Style",
+        location="src/a`b|c.py:10",
+        note="Replace a|b\r\nwith c\\|d and e\\\\|f",
+        dry_run=True,
+        home_dir=home,
+        now=fixed_now,
+    )
+    assert dry.dry_run is True
+    assert dry.written is False
+    assert dry.created_file is True
+    assert dry.category == "style"
+    assert dry.timestamp == "Dec 11, 2026, 11:13 PM CST"
+    assert not (repo / "docs" / "nits" / "style.md").exists()
+
+    # Actual write creates clean 4-column category file and parses back with exact 1 row
+    created = add_nit(
+        repo,
+        category="Style",
+        location="src/a`b|c.py:10",
+        note="Replace a|b\r\nwith c\\|d and e\\\\|f",
+        home_dir=home,
+        now=fixed_now,
+    )
+    assert created.created_file is True
+    assert created.written is True
+    assert created.file == "docs/nits/style.md"
+    assert created.mode == "project"
+    style_path = repo / "docs" / "nits" / "style.md"
+    style_text = style_path.read_text(encoding="utf-8")
+    assert "# Style Nits" in style_text
+    assert "| Status | Issue | Location | Note |" in style_text
+    assert "``src/a`b\\|c.py:10``" in created.rendered_row
+    assert "Replace a\\|b with c\\|d and e\\\\\\|f (feat/nits-add-demo, logged Dec 11, 2026, 11:13 PM CST)" in created.rendered_row
+    parsed_style = parse_nits_text(style_text, path=style_path, rel_posix="docs/nits/style.md", category="style")
+    assert len(parsed_style.rows) == 1
+    assert parsed_style.rows[0].status_bucket == "open"
+
+    # 3. Appending to existing 3-column table preserves 3-col layout (and upgrades to 4-col when issue is given)
+    dx_path = repo / "docs" / "nits" / "dx.md"
+    dx_path.write_text(
+        "# DX Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n"
+        "| `Open` | `src/cli.py` | Existing item. |\n\nFooter note.\n",
+        encoding="utf-8",
+    )
+    appended_3col = add_nit(
+        repo,
+        category="dx",
+        location="`backticked`",
+        note="Already has provenance (feat/x, logged Dec 11, 2026, 10:00 PM CST).",
+        home_dir=home,
+        now=fixed_now,
+    )
+    assert appended_3col.created_file is False
+    dx_text_1 = dx_path.read_text(encoding="utf-8")
+    assert "| Status | Location | Note |" in dx_text_1
+    assert "Footer note." in dx_text_1
+    assert "`` `backticked` ``" in dx_text_1
+    # Provenance suffix not duplicated when already present
+    assert dx_text_1.count("logged ") == 1
+
+    appended_4col = add_nit(
+        repo,
+        category="dx",
+        location="src/cli.py:99",
+        note="Track via issue",
+        issue="#77",
+        home_dir=home,
+        now=fixed_now,
+    )
+    assert appended_4col.issue == "#77"
+    dx_text_2 = dx_path.read_text(encoding="utf-8")
+    assert "| Status | Issue | Location | Note |" in dx_text_2
+    parsed_dx = parse_nits_text(dx_text_2, path=dx_path, rel_posix="docs/nits/dx.md", category="dx")
+    assert len(parsed_dx.rows) == 3
+    assert parsed_dx.rows[2].issue_number == 77
+
+    # 4. --no-new-nits blocks immediately; invalid/reserved categories, unknown status, and NUL rejected
+    with pytest.raises(NitsError, match="--no-new-nits"):
+        add_nit(repo, category="style", location="x", note="y", no_new_nits=True, home_dir=home)
+    for bad_cat in ("readme", "README", "archive", "nits", "../evil", "a/b", "", "-bad"):
+        with pytest.raises(NitsError):
+            add_nit(repo, category=bad_cat, location="x", note="y", home_dir=home)
+    with pytest.raises(NitsError, match="status"):
+        add_nit(repo, category="style", location="x", note="y", status="In Progress", home_dir=home)
+    with pytest.raises(NitsError, match="NUL"):
+        add_nit(repo, category="style", location="x\x00y", note="z", home_dir=home)
+
+    # 5. CLI `stewardkit nits add` JSON + human + --no-new-nits exit code 1
+    assert (
+        main(
+            [
+                "nits",
+                "add",
+                str(repo),
+                "--category",
+                "wording",
+                "--location",
+                "src/a.py",
+                "--note",
+                "Clarify flag help",
+                "--home",
+                str(home),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["ok"] is True
+    assert cli_payload["written"] is True
+    assert cli_payload["file"] == "docs/nits/wording.md"
+
+    assert (
+        main(
+            [
+                "nits",
+                "add",
+                str(repo),
+                "--category",
+                "wording",
+                "--location",
+                "src/a.py",
+                "--note",
+                "Blocked",
+                "--no-new-nits",
+                "--home",
+                str(home),
+                "--json",
+            ]
+        )
+        == 1
+    )
+    blocked_payload = json.loads(capsys.readouterr().out)
+    assert blocked_payload["ok"] is False
+
+    # 6. Symlink rejection on target file
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Outside\n", encoding="utf-8")
+    sym_cat = repo / "docs" / "nits" / "coverage.md"
+    sym_cat.symlink_to(outside)
+    with pytest.raises(ConfigError, match="symlink"):
+        add_nit(repo, category="coverage", location="src/x.py", note="No escape", home_dir=home)
+
+    # 7. Global Mode: chat (zero writes), external (writes only in external_state_dir), and excluded (error)
+    global_repo = tmp_path / "unconfigured_repo"
+    global_repo.mkdir()
+    chat_res = add_nit(
+        global_repo,
+        category="refactor",
+        location="app.py:4",
+        note="Split helper",
+        branch="feat/global",
+        home_dir=home,
+        now=fixed_now,
+    )
+    assert chat_res.mode == "global"
+    assert chat_res.state_mode == "chat"
+    assert chat_res.written is False
+    assert chat_res.file == ""
+    assert "Split helper (feat/global, logged " in chat_res.rendered_row
+    assert list(global_repo.iterdir()) == []
+
+    # Global external mode
+    ext_home = tmp_path / "ext_home"
+    ext_home.mkdir()
+    write_user_config(
+        user_config_path(home=ext_home),
+        state_mode="external",
+        timezone="UTC",
+        clock_format="24h",
+        force=True,
+    )
+    ext_res = add_nit(
+        global_repo,
+        category="refactor",
+        location="app.py:4",
+        note="External nit",
+        home_dir=ext_home,
+        now=fixed_now,
+    )
+    assert ext_res.mode == "global"
+    assert ext_res.state_mode == "external"
+    assert ext_res.written is True
+    expected_ext = external_state_dir(global_repo, home=ext_home) / "nits" / "refactor.md"
+    assert Path(ext_res.file) == expected_ext
+    assert expected_ext.is_file()
+    assert list(global_repo.iterdir()) == []
+
+    # Global excluded mode
+    excl_home = tmp_path / "excl_home"
+    excl_home.mkdir()
+    write_user_config(
+        user_config_path(home=excl_home),
+        exclude_paths=[str(global_repo)],
+        force=True,
+    )
+    with pytest.raises(NitsError, match="excluded"):
+        add_nit(global_repo, category="refactor", location="app.py", note="Nope", home_dir=excl_home)
+

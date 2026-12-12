@@ -1,9 +1,10 @@
-"""Pure-stdlib categorized nits archiving and one-way GitHub Issues synchronization."""
+"""Pure-stdlib categorized nits logging, archiving, and one-way GitHub Issues synchronization."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -11,15 +12,20 @@ import re
 import subprocess
 from typing import Any
 
+from stewardkit._git_utils import _decode_utf8, _run_git
+from stewardkit._time_utils import format_configured_timestamp
 from stewardkit.config import (
     ConfigError,
     _atomic_write_text,
     _is_symlink_or_junction,
     _validate_rel_path,
     assert_contained_path,
+    external_state_dir,
     load_config,
+    resolve_config_with_sources,
     resolve_path_strict_cycles,
 )
+from stewardkit.test_parsers import read_regular_utf8_bounded
 
 NIT_MARKER_RE = re.compile(r"<!--\s*stewardkit-nit:\s*([0-9a-fA-F]{16})\s*-->")
 _GH_ISSUE_LIST_LIMIT = 1000
@@ -44,6 +50,11 @@ _LIFECYCLE_VERB_RE = re.compile(
     r"^(?:resolved|closed|done|fixed|completed|wontfix|won't\s+fix|dropped|verified)(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
+_CATEGORY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
+_RESERVED_NIT_CATEGORIES: frozenset[str] = frozenset({"readme", "archive", "nits"})
+_UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)(\\*+)(\|)")
+_CELL_LINE_BREAK_RE = re.compile(r"[\r\n\v\f\x85\u2028\u2029]++")
+_BACKTICK_RUN_RE = re.compile(r"`++")
 
 CommandRunner = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
 
@@ -83,6 +94,25 @@ class NitsFile:
     location_col: int
     note_col: int
     rows: list[NitRow] = field(default_factory=list)
+
+
+@dataclass
+class AddNitResult:
+    """Structured result returned by `add_nit`."""
+
+    category: str
+    file: str
+    status: str
+    issue: str
+    location: str
+    note: str
+    timestamp: str
+    rendered_row: str
+    created_file: bool
+    written: bool
+    dry_run: bool
+    mode: str
+    state_mode: str
 
 
 @dataclass
@@ -1166,3 +1196,341 @@ def sync_nits_github(
             _flush_file(nf)
 
     return result
+
+
+def _sanitize_md_cell_input(
+    value: str,
+    field_name: str,
+    *,
+    required: bool = True,
+    error_cls: type[Exception] = NitsError,
+) -> str:
+    """Validate cell text (no NUL bytes, collapse line breaks to spaces, strip)."""
+    if not isinstance(value, str):
+        raise error_cls(f"{field_name} must be a string")
+    if "\x00" in value:
+        raise error_cls(f"{field_name} must not contain NUL bytes")
+    cleaned = _CELL_LINE_BREAK_RE.sub(" ", value).strip()
+    if required and not cleaned:
+        raise error_cls(f"{field_name} must be non-empty")
+    return cleaned
+
+
+def _escape_md_table_pipes(text: str) -> str:
+    """Escape unescaped GFM table pipes (`|` -> `\\|`) in strictly linear time."""
+    return _UNESCAPED_PIPE_RE.sub(
+        lambda m: m.group(1) + ("|" if len(m.group(1)) % 2 == 1 else "\\|"),
+        text,
+    )
+
+
+def _format_md_inline_code(text: str) -> str:
+    """Wrap `text` in a GFM-safe inline code span using dynamic backtick fences."""
+    max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(text)), default=0)
+    fence = "`" * (max_run + 1)
+    needs_pad = (
+        text.startswith("`")
+        or text.endswith("`")
+        or (len(text) >= 2 and text.startswith(" ") and text.endswith(" ") and bool(text.strip()))
+    )
+    if needs_pad:
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
+
+
+def _detect_current_git_branch(repo_root: Path) -> str:
+    """Return current git branch name, or `""` for non-git dirs or detached HEAD."""
+    proc = _run_git(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+    if proc is None or proc.returncode != 0:
+        return ""
+    branch = _decode_utf8(proc.stdout).strip()
+    if not branch or branch == "HEAD":
+        return ""
+    return branch
+
+
+def _has_logged_provenance(note: str) -> bool:
+    """Return True if `note` already ends with a `(..., logged ...)` or `(logged ...)` suffix."""
+    cur = note.strip()
+    base = cur[:-1].rstrip() if cur.endswith(".") else cur
+    if not base.endswith(")"):
+        return False
+    open_idx = _find_matching_open_paren(base, len(base) - 1)
+    if open_idx is None:
+        return False
+    inner = base[open_idx + 1 : -1].strip().lower()
+    return inner.startswith("logged ") or ", logged " in inner
+
+
+def _assert_contained_maybe_uncreated(target: Path, container: Path) -> Path:
+    """Verify `target` stays inside `container` with no symlinks/junctions, even before `container` exists."""
+    raw_container = Path(container).expanduser()
+    # Walk from deepest existing ancestor of `container` down to `container` rejecting symlinks/junctions
+    chain: list[Path] = []
+    cur = raw_container
+    while True:
+        if _is_symlink_or_junction(cur):
+            raise ConfigError(
+                f"refusing to traverse or modify symlink or junction: {cur}"
+            )
+        if cur.exists():
+            if not cur.is_dir():
+                raise ConfigError(f"state container ancestor is not a directory: {cur}")
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        chain.append(cur)
+        cur = parent
+    for ancestor in reversed(chain):
+        if _is_symlink_or_junction(ancestor):
+            raise ConfigError(
+                f"refusing to traverse or modify symlink or junction: {ancestor}"
+            )
+
+    if raw_container.exists():
+        return assert_contained_path(target, raw_container, allow_symlinks=False)
+
+    try:
+        container_resolved = resolve_path_strict_cycles(raw_container)
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError(f"unable to resolve state container {container}: {exc}") from exc
+
+    raw_target = Path(target).expanduser()
+    rel_parts: tuple[str, ...] | None = None
+    for base in (raw_container, container_resolved):
+        try:
+            rel_parts = raw_target.relative_to(base).parts
+            break
+        except ValueError:
+            continue
+    if rel_parts is None:
+        raise ConfigError(f"path {target} escapes state container {container_resolved}")
+
+    walk = container_resolved
+    for part in rel_parts:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            walk = walk.parent
+            if not walk.is_relative_to(container_resolved):
+                raise ConfigError(f"path {target} escapes state container {container_resolved}")
+            continue
+        walk = walk / part
+        if _is_symlink_or_junction(walk):
+            raise ConfigError(
+                f"refusing to traverse or modify symlink or junction: {walk}"
+            )
+
+    try:
+        resolved = resolve_path_strict_cycles(walk)
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError(f"unable to resolve path {target}: {exc}") from exc
+    if not resolved.is_relative_to(container_resolved):
+        raise ConfigError(f"path {target} resolves outside state container {container_resolved}")
+    return resolved
+
+
+def _format_row_for_nits_file(nits_file: NitsFile, row: NitRow, *, force_issue_col: bool) -> str:
+    if nits_file.issue_col is None and force_issue_col:
+        return _format_md_table_row([row.status, row.issue, row.location, row.note])
+    width = len(nits_file.header_cells)
+    cells = [""] * width
+    cells[nits_file.status_col] = row.status
+    if nits_file.issue_col is not None:
+        cells[nits_file.issue_col] = row.issue
+    cells[nits_file.location_col] = row.location
+    cells[nits_file.note_col] = row.note
+    return _format_md_table_row(cells)
+
+
+def add_nit(
+    repo_root: Path,
+    *,
+    category: str,
+    location: str,
+    note: str,
+    status: str = "Open",
+    issue: str = "",
+    branch: str | None = None,
+    nits_dir: str | None = None,
+    no_new_nits: bool = False,
+    dry_run: bool = False,
+    home_dir: Path | None = None,
+    now: datetime | None = None,
+) -> AddNitResult:
+    """Deterministically append a GFM-escaped, timestamped nit entry to `<nits_dir>/<category>.md`."""
+    if no_new_nits:
+        raise NitsError("adding new nits is blocked (--no-new-nits is active)")
+
+    if not isinstance(category, str) or "\x00" in category:
+        raise NitsError("category must be a non-empty string without NUL bytes")
+    cat = category.strip().lower()
+    if not _CATEGORY_NAME_RE.fullmatch(cat) or cat in _RESERVED_NIT_CATEGORIES:
+        raise NitsError(
+            f"invalid nit category {category!r}: must match ^[a-z0-9][a-z0-9_-]{{0,48}}$ "
+            "and must not be a reserved name (readme, archive, nits)"
+        )
+
+    clean_location = _sanitize_md_cell_input(location, "location", required=True)
+    clean_note = _sanitize_md_cell_input(note, "note", required=True)
+    raw_status = _sanitize_md_cell_input(status, "status", required=True)
+    if (
+        len(raw_status) >= 2
+        and raw_status.startswith("`")
+        and raw_status.endswith("`")
+        and "`" not in raw_status[1:-1]
+    ):
+        clean_status = raw_status[1:-1].strip()
+    else:
+        clean_status = raw_status
+    if not clean_status or classify_nit_status(clean_status) == "unknown":
+        raise NitsError(
+            f"invalid nit status {status!r}: expected Open, Resolved/Done, or Closed/Wontfix"
+        )
+    clean_issue = _sanitize_md_cell_input(issue, "issue", required=False)
+
+    try:
+        root = resolve_path_strict_cycles(Path(repo_root).expanduser())
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError(f"unable to resolve repository directory {repo_root}: {exc}") from exc
+    if not root.exists():
+        raise ConfigError(f"repository directory does not exist: {repo_root}")
+    if not root.is_dir():
+        raise ConfigError(f"repository path is not a directory: {root}")
+
+    cfg, _sources = resolve_config_with_sources(root, home_dir=home_dir)
+    if cfg.mode == "excluded":
+        raise NitsError("repository is excluded from stewardkit (projectless.exclude_paths)")
+
+    if branch is None:
+        effective_branch = _detect_current_git_branch(root)
+    else:
+        effective_branch = _sanitize_md_cell_input(branch, "branch", required=False)
+
+    timestamp = format_configured_timestamp(cfg.docs.timezone, cfg.docs.clock_format, now=now)
+    if _has_logged_provenance(clean_note):
+        full_note = clean_note
+    elif effective_branch:
+        full_note = f"{clean_note} ({effective_branch}, logged {timestamp})"
+    else:
+        full_note = f"{clean_note} (logged {timestamp})"
+
+    status_cell = _format_md_inline_code(_escape_md_table_pipes(clean_status))
+    issue_cell = _escape_md_table_pipes(clean_issue) if clean_issue else ""
+    location_cell = _format_md_inline_code(_escape_md_table_pipes(clean_location))
+    note_cell = _escape_md_table_pipes(full_note)
+
+    if cfg.mode == "global":
+        if nits_dir is not None:
+            raise NitsError(
+                "--nits-dir cannot be used in Global Mode; files are never written inside the repository"
+            )
+        state_mode = cfg.projectless.state_mode
+        if state_mode == "chat":
+            rendered_row = _format_md_table_row([status_cell, issue_cell, location_cell, note_cell])
+            return AddNitResult(
+                category=cat,
+                file="",
+                status=clean_status,
+                issue=clean_issue,
+                location=clean_location,
+                note=full_note,
+                timestamp=timestamp,
+                rendered_row=rendered_row,
+                created_file=False,
+                written=False,
+                dry_run=dry_run,
+                mode="global",
+                state_mode="chat",
+            )
+        ext_root = external_state_dir(root, home=home_dir)
+        abs_dir = _assert_contained_maybe_uncreated(ext_root / "nits", ext_root)
+        if abs_dir.exists() and not abs_dir.is_dir():
+            raise ConfigError(f"external nits path is not a directory: {abs_dir}")
+        target_path = _assert_contained_maybe_uncreated(abs_dir / f"{cat}.md", ext_root)
+        containment_root = ext_root
+        file_label = str(target_path)
+    else:
+        state_mode = ""
+        effective_nits_dir = nits_dir if nits_dir is not None else cfg.docs.nits_dir
+        if not effective_nits_dir:
+            raise NitsError(
+                "docs.nits_dir is disabled in .stewardkit.toml; pass --nits-dir to specify a directory"
+            )
+        rel_dir = _validate_rel_path(
+            effective_nits_dir,
+            "nits_dir" if nits_dir is not None else "docs.nits_dir",
+        )
+        abs_dir = assert_contained_path(root / rel_dir, root, allow_symlinks=False)
+        if abs_dir.exists() and not abs_dir.is_dir():
+            raise ConfigError(f"nits_dir path is not a directory: {rel_dir}")
+        target_path = assert_contained_path(abs_dir / f"{cat}.md", root, allow_symlinks=False)
+        containment_root = root
+        file_label = target_path.relative_to(root).as_posix()
+
+    if _is_symlink_or_junction(target_path):
+        raise ConfigError(
+            f"refusing to read or modify symlink or junction: {target_path}"
+        )
+
+    if target_path.exists():
+        try:
+            existing_text = read_regular_utf8_bounded(target_path, nofollow=True)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise NitsError(f"unable to read existing nits file {file_label}: {exc}") from exc
+        parsed = parse_nits_text(existing_text, path=target_path, rel_posix=file_label, category=cat)
+        if not parsed.has_table:
+            raise NitsError(f"existing nits file has no valid nits table: {file_label}")
+        new_row = NitRow(
+            status=status_cell,
+            location=location_cell,
+            note=note_cell,
+            issue=issue_cell,
+            issue_number=extract_issue_number(issue_cell),
+            status_bucket=classify_nit_status(clean_status),
+            fingerprint=compute_nit_fingerprint(cat, location_cell, note_cell),
+        )
+        parsed.rows.append(new_row)
+        upgrade_four = (parsed.issue_col is None) and bool(issue_cell)
+        rendered_row = _format_row_for_nits_file(parsed, new_row, force_issue_col=upgrade_four)
+        updated_text = render_nits_file(parsed, force_issue_col=upgrade_four)
+        created_file = False
+    else:
+        title = _category_title(cat)
+        rendered_row = _format_md_table_row([status_cell, issue_cell, location_cell, note_cell])
+        updated_text = (
+            f"# {title} Nits\n\n"
+            f"Out-of-bar items in the `{cat}` category (sweep-exempt; addressed strictly on the owner's schedule).\n\n"
+            "| Status | Issue | Location | Note |\n"
+            "| --- | --- | --- | --- |\n"
+            f"{rendered_row}\n"
+        )
+        created_file = True
+
+    written = False
+    if not dry_run:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        verified_target = assert_contained_path(target_path, containment_root, allow_symlinks=False)
+        if _is_symlink_or_junction(verified_target):
+            raise ConfigError(
+                f"refusing to write symlink or junction: {verified_target}"
+            )
+        _atomic_write_text(verified_target, updated_text)
+        written = True
+
+    return AddNitResult(
+        category=cat,
+        file=file_label,
+        status=clean_status,
+        issue=clean_issue,
+        location=clean_location,
+        note=full_note,
+        timestamp=timestamp,
+        rendered_row=rendered_row,
+        created_file=created_file,
+        written=written,
+        dry_run=dry_run,
+        mode=cfg.mode,
+        state_mode=state_mode,
+    )
