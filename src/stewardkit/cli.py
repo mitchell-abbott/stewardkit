@@ -39,6 +39,8 @@ from stewardkit.config import (
     user_config_path,
     write_user_config,
 )
+from stewardkit.delivery import DeliveryError, check_delivery, cleanup_artifacts
+from stewardkit.detect import DetectError, detect_repo_onboarding
 from stewardkit.doctor import has_failures, run_doctor
 from stewardkit.findings import (
     FindingsActionResult,
@@ -66,7 +68,7 @@ from stewardkit.skills import (
     match_skills,
     match_skills_from_diff,
 )
-from stewardkit.sweep_prep import SweepPrepError, prepare_sweep
+from stewardkit.sweep_prep import SweepPrepError, prepare_baseline_sweep, prepare_sweep
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_SUMMARY,
     check_tests_parity,
@@ -219,28 +221,228 @@ def _cmd_install_global(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_detect_conflicts(args: argparse.Namespace) -> list[str]:
+    checks: tuple[tuple[str, bool], ...] = (
+        ("--harnesses", args.harnesses is not None),
+        ("--antigravity-file", args.antigravity_file is not None),
+        ("--junie-legacy-guidelines", bool(args.junie_legacy_guidelines)),
+        ("--copilot-apply-to", args.copilot_apply_to is not None),
+        ("--profile", args.profile is not None),
+        ("--team", bool(args.team)),
+        ("--orchestration-mode", args.orchestration_mode is not None),
+        ("--require-specialist-skills", args.require_specialist_skills is not None),
+        ("--delivery-mode", args.delivery_mode is not None),
+        ("--require-tests-doc-parity", args.require_tests_doc_parity is not None),
+        ("--recommended-specialist-catalog", args.recommended_specialist_catalog is not None),
+        ("--real-cases-only", args.real_cases_only is not None),
+        ("--default-branch", args.default_branch is not None),
+        ("--merge-strategy", args.merge_strategy is not None),
+        ("--min-free-disk-gb", args.min_free_disk_gb is not None),
+        ("--disk-check-path", args.disk_check_path is not None),
+        ("--timezone", args.timezone is not None),
+        ("--clock-format", args.clock_format is not None),
+        ("--nits-dir", args.nits_dir is not None),
+        ("--docs-intent", args.docs_intent is not None),
+        ("--docs-how-it-works", args.docs_how_it_works is not None),
+        ("--docs-tests", args.docs_tests is not None),
+        ("--docs-findings", args.docs_findings is not None),
+        ("--test-roots", args.test_roots is not None),
+        ("--scaffold-docs", bool(args.scaffold_docs)),
+        ("--scaffold-ci", bool(args.scaffold_ci)),
+        ("--force", bool(args.force)),
+        ("--full", bool(args.full)),
+        ("--update-gitignore", bool(args.update_gitignore)),
+        ("--update-gitattributes", bool(args.update_gitattributes)),
+        ("--dry-run", bool(args.dry_run)),
+    )
+    return [flag for flag, present in checks if present]
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     try:
         repo = resolve_path_strict_cycles(Path(args.repo).expanduser())
+        if args.detect:
+            conflicts = _find_detect_conflicts(args)
+            if conflicts:
+                raise ValueError(
+                    f"cannot combine --detect with mutating flag(s): {', '.join(conflicts)}"
+                )
+            home_dir = (
+                resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+            )
+            det = detect_repo_onboarding(repo, home_dir=home_dir)
+            if args.json:
+                _emit_json(
+                    {
+                        "ok": True,
+                        "detect": True,
+                        "repo": str(det.repo_root),
+                        "is_git_repo": det.is_git_repo,
+                        "default_branch": det.default_branch,
+                        "commit_count": det.commit_count,
+                        "author_count": det.author_count,
+                        "has_codeowners": det.has_codeowners,
+                        "has_workflows": det.has_workflows,
+                        "has_gitattributes": det.has_gitattributes,
+                        "team_detected": det.team_detected,
+                        "has_stewardkit_config": det.has_stewardkit_config,
+                        "has_local_config": det.has_local_config,
+                        "existing_rule_files": [
+                            {
+                                "path": rf.path,
+                                "bytes": rf.bytes,
+                                "has_managed_markers": rf.has_managed_markers,
+                            }
+                            for rf in det.existing_rule_files
+                        ],
+                        "has_readme": det.has_readme,
+                        "existing_docs": dict(det.existing_docs),
+                        "gitignore_has_local_config": det.gitignore_has_local_config,
+                        "installed_harnesses": list(det.installed_harnesses),
+                        "specialist_skill_count": det.specialist_skill_count,
+                        "detected_test_roots": list(det.detected_test_roots),
+                        "detected_languages": list(det.detected_languages),
+                        "detected_test_files": det.detected_test_files,
+                        "unsupported_test_files": list(det.unsupported_test_files),
+                        "scan_truncated": det.scan_truncated,
+                        "recommended_profile": det.recommended_profile,
+                        "recommended_team": det.recommended_team,
+                        "recommended_antigravity_file": det.recommended_antigravity_file,
+                        "recommended_default_branch": det.recommended_default_branch,
+                        "recommended_test_roots": list(det.recommended_test_roots),
+                        "recommended_flags": list(det.recommended_flags),
+                        "recommended_command": det.recommended_command,
+                    }
+                )
+                return 0
+
+            git_detail = (
+                f"branch={det.default_branch}, commits={det.commit_count}, "
+                f"authors={det.author_count}, team={'yes' if det.team_detected else 'no'}"
+                if det.is_git_repo
+                else "not a git repo"
+            )
+            rules_detail = (
+                ", ".join(
+                    f"{rf.path} ({rf.bytes}B{'*' if rf.has_managed_markers else ''})"
+                    for rf in det.existing_rule_files
+                )
+                if det.existing_rule_files
+                else "(none)"
+            )
+            present_docs = [k for k, v in det.existing_docs.items() if v]
+            docs_detail = ", ".join(present_docs) if present_docs else "(none)"
+            harnesses_detail = (
+                ", ".join(det.installed_harnesses) if det.installed_harnesses else "(none)"
+            )
+            langs_detail = (
+                ", ".join(det.detected_languages) if det.detected_languages else "(none)"
+            )
+            roots_detail = (
+                ", ".join(det.detected_test_roots) if det.detected_test_roots else "(none)"
+            )
+            rows: list[tuple[str, str, str]] = [
+                ("INFO", "repo", _sanitize_terminal_text(str(det.repo_root))),
+                ("INFO", "git", _sanitize_terminal_text(git_detail)),
+                (
+                    "INFO",
+                    "config",
+                    f"stewardkit={'yes' if det.has_stewardkit_config else 'no'}, "
+                    f"local={'yes' if det.has_local_config else 'no'}, "
+                    f"gitignore_local={'yes' if det.gitignore_has_local_config else 'no'}",
+                ),
+                ("INFO", "rules", _sanitize_terminal_text(rules_detail)),
+                (
+                    "INFO",
+                    "docs",
+                    _sanitize_terminal_text(
+                        f"readme={'yes' if det.has_readme else 'no'}, existing={docs_detail}"
+                    ),
+                ),
+                (
+                    "INFO",
+                    "harnesses",
+                    _sanitize_terminal_text(
+                        f"{harnesses_detail} (specialist_skills={det.specialist_skill_count})"
+                    ),
+                ),
+                (
+                    "INFO",
+                    "tests",
+                    _sanitize_terminal_text(
+                        f"files={det.detected_test_files}, roots={roots_detail}, languages={langs_detail}"
+                    ),
+                ),
+                (
+                    "INFO",
+                    "recommended",
+                    _sanitize_terminal_text(det.recommended_command),
+                ),
+            ]
+            if det.unsupported_test_files:
+                rows.append(
+                    (
+                        "WARN",
+                        "unsupported_tests",
+                        _sanitize_terminal_text(
+                            f"{len(det.unsupported_test_files)} unsupported test file(s)"
+                        ),
+                    )
+                )
+            if det.scan_truncated:
+                rows.append(("WARN", "scan", "test discovery scan reached file cap (5000 files)"))
+            _print_table(rows)
+            return 0
+
+        if args.home is not None:
+            raise ValueError("--home requires --detect")
+
+        effective_profile = args.profile if args.profile is not None else "standard"
+        effective_antigravity = (
+            args.antigravity_file if args.antigravity_file is not None else "AGENTS.md"
+        )
+        effective_copilot = (
+            args.copilot_apply_to if args.copilot_apply_to is not None else "**"
+        )
+        effective_catalog = (
+            args.recommended_specialist_catalog
+            if args.recommended_specialist_catalog is not None
+            else DEFAULT_SPECIALIST_CATALOG
+        )
+        effective_branch = (
+            args.default_branch if args.default_branch is not None else "main"
+        )
+        effective_merge = (
+            args.merge_strategy if args.merge_strategy is not None else "no-ff"
+        )
+        effective_disk_gb = (
+            args.min_free_disk_gb if args.min_free_disk_gb is not None else 5.0
+        )
+        effective_disk_path = (
+            args.disk_check_path if args.disk_check_path is not None else ""
+        )
+        effective_tz = args.timezone if args.timezone is not None else "local"
+        effective_clock = args.clock_format if args.clock_format is not None else "12h"
+
         report = init_repo(
             repo_root=repo,
             harnesses=_flatten_csv(args.harnesses),
-            antigravity_file=args.antigravity_file,
+            antigravity_file=effective_antigravity,
             junie_legacy_guidelines=args.junie_legacy_guidelines,
-            copilot_apply_to=args.copilot_apply_to,
-            recommended_specialist_catalog=args.recommended_specialist_catalog,
-            profile=args.profile,
+            copilot_apply_to=effective_copilot,
+            recommended_specialist_catalog=effective_catalog,
+            profile=effective_profile,
             orchestration_mode=args.orchestration_mode,
             require_specialist_skills=args.require_specialist_skills,
             delivery_mode=args.delivery_mode,
             require_tests_doc_parity=args.require_tests_doc_parity,
             real_cases_only=args.real_cases_only,
-            default_branch=args.default_branch,
-            merge_strategy=args.merge_strategy,
-            min_free_disk_gb=args.min_free_disk_gb,
-            disk_check_path=args.disk_check_path,
-            timezone=args.timezone,
-            clock_format=args.clock_format,
+            default_branch=effective_branch,
+            merge_strategy=effective_merge,
+            min_free_disk_gb=effective_disk_gb,
+            disk_check_path=effective_disk_path,
+            timezone=effective_tz,
+            clock_format=effective_clock,
             nits_dir=args.nits_dir,
             test_roots=_flatten_csv(args.test_roots),
             scaffold_docs=args.scaffold_docs,
@@ -256,7 +458,15 @@ def _cmd_init(args: argparse.Namespace) -> int:
             docs_findings=args.docs_findings,
             scaffold_ci=args.scaffold_ci,
         )
-    except (ScaffoldCIError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
+    except (
+        DetectError,
+        ScaffoldCIError,
+        ConfigError,
+        MarkerError,
+        ValueError,
+        OSError,
+        RuntimeError,
+    ) as exc:
         return _emit_error("init", exc, as_json=args.json)
 
     if args.json:
@@ -264,7 +474,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             {
                 "ok": report.ok,
                 "repo": str(repo),
-                "profile": args.profile,
+                "profile": effective_profile,
                 "config": str(repo / CONFIG_FILENAME),
                 "dry_run": bool(args.dry_run),
                 "scaffolded": list(report.scaffolded),
@@ -1387,6 +1597,13 @@ def _serialize_skill_routing(routing: DiffSkillRouting) -> dict[str, Any]:
 
 def _cmd_sweep_prep(args: argparse.Namespace) -> int:
     try:
+        if args.max_bytes is not None and not args.baseline:
+            raise SweepPrepError("--max-bytes requires --baseline")
+        if args.baseline and args.prev_sha is not None:
+            raise SweepPrepError("cannot combine --baseline with --prev-sha")
+        if args.baseline and args.grep_patterns:
+            raise SweepPrepError("cannot combine --baseline with --grep")
+
         repo = find_repo_root(Path(args.repo))
         home_dir = (
             resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
@@ -1396,6 +1613,141 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
             if not args.out.strip():
                 raise SweepPrepError("output path must be non-empty")
             out_path = Path(args.out)
+
+        if args.baseline:
+            effective_max_bytes = args.max_bytes if args.max_bytes is not None else 100_000
+            b_report = prepare_baseline_sweep(
+                repo_root=repo,
+                max_bytes=effective_max_bytes,
+                out_path=out_path,
+                skip_checks=args.skip_checks,
+                allow_protected=args.allow_protected,
+                include_skills=not args.no_skills,
+                run_tests=args.run_tests,
+                test_cmd=args.test_cmd,
+                test_timeout=args.test_timeout,
+                home_dir=home_dir,
+            )
+            if args.json:
+                test_run_payload: dict[str, Any] | None = None
+                if b_report.test_run is not None:
+                    tr = b_report.test_run
+                    test_run_payload = {
+                        "command": list(tr.command),
+                        "exit_code": tr.exit_code,
+                        "passed": tr.passed,
+                        "timed_out": tr.timed_out,
+                        "duration_sec": tr.duration_sec,
+                        "output_excerpt": tr.output_excerpt,
+                        "truncated": tr.truncated,
+                    }
+                _emit_json(
+                    {
+                        "ok": b_report.ok,
+                        "baseline": True,
+                        "mode": b_report.mode,
+                        "repo": str(b_report.repo_root),
+                        "git_toplevel": str(b_report.git_toplevel),
+                        "branch": b_report.branch,
+                        "head_sha": b_report.head_sha,
+                        "dirty": b_report.dirty,
+                        "dirty_files": list(b_report.dirty_files),
+                        "checks": [
+                            {"name": c.name, "status": c.status, "detail": c.detail}
+                            for c in b_report.checks
+                        ],
+                        "total_tracked_files": b_report.total_tracked_files,
+                        "excluded_files_count": b_report.excluded_files_count,
+                        "total_bytes": b_report.total_bytes,
+                        "max_bytes": b_report.max_bytes,
+                        "chunk_count": len(b_report.chunks),
+                        "security_audit_required": b_report.security_audit_required,
+                        "chunks": [
+                            {
+                                "index": ch.index,
+                                "subsystem": ch.subsystem,
+                                "files": list(ch.files),
+                                "total_bytes": ch.total_bytes,
+                                "oversized": ch.oversized,
+                                "security_audit_required": ch.security_audit_required,
+                                "security_triggers": [
+                                    {
+                                        "category": t.category,
+                                        "path": t.path,
+                                        "reasons": list(t.reasons),
+                                    }
+                                    for t in ch.security_triggers
+                                ],
+                                "specialist_routing": (
+                                    _serialize_skill_routing(ch.specialist_routing)
+                                    if ch.specialist_routing is not None
+                                    else None
+                                ),
+                            }
+                            for ch in b_report.chunks
+                        ],
+                        "test_run": test_run_payload,
+                        "bundle_path": (
+                            str(b_report.bundle_path)
+                            if b_report.bundle_path is not None
+                            else None
+                        ),
+                    }
+                )
+                return 0 if b_report.ok else 1
+
+            b_rows: list[tuple[str, str, str]] = [
+                (c.status, c.name, _sanitize_terminal_text(c.detail)) for c in b_report.checks
+            ]
+            b_rows.extend(
+                [
+                    (
+                        "INFO",
+                        "branch",
+                        f"{_sanitize_terminal_text(b_report.branch)} ({b_report.mode} mode, baseline)",
+                    ),
+                    ("INFO", "head", b_report.head_sha[:12]),
+                    (
+                        "INFO",
+                        "tracked",
+                        f"{b_report.total_tracked_files} tracked, "
+                        f"{b_report.excluded_files_count} excluded, "
+                        f"{b_report.total_bytes} bytes",
+                    ),
+                ]
+            )
+            oversized_cnt = sum(1 for ch in b_report.chunks if ch.oversized)
+            chunk_summary = f"{len(b_report.chunks)} chunk(s) (max {b_report.max_bytes} bytes)"
+            if oversized_cnt:
+                chunk_summary += f"; {oversized_cnt} oversized"
+            b_rows.append(("INFO", "chunks", chunk_summary))
+            if b_report.security_audit_required:
+                sec_chunks = [str(ch.index) for ch in b_report.chunks if ch.security_audit_required]
+                b_rows.append(
+                    (
+                        "WARN",
+                        "security",
+                        f"audit required for chunk(s): {', '.join(sec_chunks)}",
+                    )
+                )
+            else:
+                b_rows.append(("INFO", "security", "no security-sensitive surfaces detected"))
+            for ch in b_report.chunks:
+                ch_detail = f"{ch.subsystem}: {len(ch.files)} file(s), {ch.total_bytes} bytes"
+                if ch.oversized:
+                    ch_detail += " [oversized]"
+                if ch.security_audit_required:
+                    ch_detail += " [security]"
+                b_rows.append(("INFO", f"chunk_{ch.index}", _sanitize_terminal_text(ch_detail)))
+            b_bundle_detail = (
+                str(b_report.bundle_path)
+                if b_report.bundle_path is not None
+                else "not written (pass --out <file>)"
+            )
+            b_rows.append(("INFO", "bundle", _sanitize_terminal_text(b_bundle_detail)))
+            _print_table(b_rows)
+            return 0 if b_report.ok else 1
+
         report = prepare_sweep(
             repo_root=repo,
             base_ref=args.base,
@@ -1784,6 +2136,133 @@ def _cmd_skills_match(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_delivery(args: argparse.Namespace) -> int:
+    try:
+        repo = find_repo_root(Path(args.repo))
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        report = check_delivery(
+            repo_root=repo,
+            base_ref=args.base,
+            skip_ci=args.skip_ci,
+            allow_protected=args.allow_protected,
+            home_dir=home_dir,
+        )
+    except (DeliveryError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("check-delivery", exc, as_json=args.json)
+
+    if args.json:
+        _emit_json(
+            {
+                "ok": report.ok,
+                "mode": report.mode,
+                "repo": str(report.repo_root),
+                "git_toplevel": str(report.git_toplevel),
+                "branch": report.branch,
+                "base_ref": report.base_ref,
+                "delivery_mode": report.delivery_mode,
+                "merge_strategy": report.merge_strategy,
+                "dirty": report.dirty,
+                "dirty_files": list(report.dirty_files),
+                "pr_number": report.pr_number,
+                "pr_state": report.pr_state,
+                "pr_base_ref": report.pr_base_ref,
+                "pr_merge_state": report.pr_merge_state,
+                "checks": [
+                    {"name": c.name, "status": c.status, "detail": c.detail}
+                    for c in report.checks
+                ],
+            }
+        )
+        return 0 if report.ok else 1
+
+    rows: list[tuple[str, str, str]] = [
+        (c.status, c.name, _sanitize_terminal_text(c.detail)) for c in report.checks
+    ]
+    rows.extend(
+        [
+            ("INFO", "branch", f"{_sanitize_terminal_text(report.branch)} ({report.mode} mode)"),
+            (
+                "INFO",
+                "delivery",
+                _sanitize_terminal_text(
+                    f"mode={report.delivery_mode}, strategy={report.merge_strategy}, base={report.base_ref}"
+                ),
+            ),
+        ]
+    )
+    _print_table(rows)
+    return 0 if report.ok else 1
+
+
+def _cmd_cleanup(args: argparse.Namespace) -> int:
+    try:
+        repo = find_repo_root(Path(args.repo))
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        report = cleanup_artifacts(
+            repo_root=repo,
+            scratch_dir=args.scratch,
+            dry_run=args.dry_run,
+            home_dir=home_dir,
+        )
+    except (DeliveryError, ConfigError, MarkerError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("cleanup", exc, as_json=args.json)
+
+    if args.json:
+        _emit_json(
+            {
+                "ok": report.ok,
+                "repo": str(report.repo_root),
+                "scratch_dir": str(report.scratch_dir) if report.scratch_dir is not None else None,
+                "dry_run": report.dry_run,
+                "removed_count": report.removed_count,
+                "skipped_count": report.skipped_count,
+                "items": [
+                    {
+                        "path": str(item.path),
+                        "scope": item.scope,
+                        "kind": item.kind,
+                        "action": item.action,
+                        "detail": item.detail,
+                    }
+                    for item in report.items
+                ],
+            }
+        )
+        return 0 if report.ok else 1
+
+    rows: list[tuple[str, str, str]] = []
+    for item in report.items:
+        status = "SKIP" if item.action == "skipped" else "PASS"
+        detail = f"{item.action} ({item.kind})"
+        if item.detail:
+            detail += f": {item.detail}"
+        rows.append(
+            (
+                status,
+                f"{item.scope}:{_sanitize_terminal_text(item.path.name)}",
+                _sanitize_terminal_text(f"{item.path} — {detail}"),
+            )
+        )
+    if not rows:
+        prefix = "[dry-run] " if report.dry_run else ""
+        rows.append(("INFO", "cleanup", f"{prefix}no matching ephemeral artifacts found"))
+    else:
+        prefix = "[dry-run] " if report.dry_run else ""
+        rows.append(
+            (
+                "INFO",
+                "summary",
+                f"{prefix}matched={len(report.items)}, removed={report.removed_count}, skipped={report.skipped_count}",
+            )
+        )
+    _print_table(rows)
+    return 0 if report.ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stewardkit",
@@ -1854,7 +2333,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--antigravity-file",
         choices=("AGENTS.md", "GEMINI.md"),
-        default="AGENTS.md",
+        default=None,
         help="Antigravity repo rule file (default: AGENTS.md).",
     )
     p_init.add_argument(
@@ -1864,13 +2343,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init.add_argument(
         "--copilot-apply-to",
-        default="**",
+        default=None,
         help="applyTo glob for .github/instructions/stewardkit.instructions.md (default: **).",
     )
     p_init.add_argument(
         "--profile",
         choices=VALID_PROFILES,
-        default="standard",
+        default=None,
         help="Workflow profile preset (light, standard, strict; default: standard).",
     )
     p_init.add_argument(
@@ -1908,7 +2387,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init.add_argument(
         "--recommended-specialist-catalog",
-        default=DEFAULT_SPECIALIST_CATALOG,
+        default=None,
         help="Optional recommended specialist skills catalog URL (empty string disables).",
     )
     p_init.add_argument(
@@ -1919,35 +2398,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init.add_argument(
         "--default-branch",
-        default="main",
+        default=None,
         help="Default repository branch name (default: main).",
     )
     p_init.add_argument(
         "--merge-strategy",
         choices=VALID_MERGE_STRATEGIES,
-        default="no-ff",
+        default=None,
         help="Preferred merge strategy after a clean sweep (default: no-ff).",
     )
     p_init.add_argument(
         "--min-free-disk-gb",
         type=float,
-        default=5.0,
+        default=None,
         help="Minimum free disk space in GB (0 disables check; default: 5.0).",
     )
     p_init.add_argument(
         "--disk-check-path",
-        default="",
+        default=None,
         help="Optional explicit filesystem path to check for free disk space.",
     )
     p_init.add_argument(
         "--timezone",
-        default="local",
+        default=None,
         help="Timezone for user-facing docs/reports ('local' or IANA name; default: local).",
     )
     p_init.add_argument(
         "--clock-format",
         choices=VALID_CLOCK_FORMATS,
-        default="12h",
+        default=None,
         help="Clock format for user-facing timestamps (default: 12h).",
     )
     p_init.add_argument(
@@ -2018,6 +2497,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Idempotently add '<nits_dir>/*.md merge=union' to .gitattributes (skipped when nits_dir is disabled).",
     )
     p_init.add_argument("--dry-run", action="store_true", help="Preview without writing.")
+    p_init.add_argument(
+        "--detect",
+        action="store_true",
+        help="Inspect an existing repository read-only and print recommended init flags (writes nothing).",
+    )
+    p_init.add_argument(
+        "--home",
+        default=None,
+        help="Override user home directory (used with --detect).",
+    )
     p_init.add_argument(
         "--json",
         action="store_true",
@@ -2532,6 +3021,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Base git ref to diff against (default: configured git.default_branch).",
     )
     p_sp.add_argument(
+        "--baseline",
+        action="store_true",
+        help="Partition tracked non-exempt files into deterministic subsystem chunks for a baseline whole-repo sweep.",
+    )
+    p_sp.add_argument(
+        "--max-bytes",
+        type=int,
+        default=None,
+        help="Maximum byte budget per baseline chunk (requires --baseline; default: 100000).",
+    )
+    p_sp.add_argument(
         "--prev-sha",
         default=None,
         help="Previous checkpoint commit ref to compute an incremental fix diff (<prev-sha>..HEAD).",
@@ -2671,6 +3171,59 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output ranked matches as JSON.",
     )
     p_skills_match.set_defaults(func=_cmd_skills_match)
+
+    # check-delivery
+    p_cd = sub.add_parser(
+        "check-delivery",
+        help="Run deterministic pre-delivery gates (working tree, branch, hygiene, Bar, disk, PR CI checks).",
+    )
+    p_cd.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_cd.add_argument(
+        "--base",
+        default=None,
+        help="Base git ref to validate against (default: configured git.default_branch).",
+    )
+    p_cd.add_argument(
+        "--skip-ci",
+        action="store_true",
+        help="Skip querying GitHub PR CI/status checks via `gh pr view`.",
+    )
+    p_cd.add_argument(
+        "--allow-protected",
+        action="store_true",
+        help="Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.",
+    )
+    p_cd.add_argument("--home", help="Override user home directory.")
+    p_cd.add_argument(
+        "--json",
+        action="store_true",
+        help="Output check-delivery results as JSON.",
+    )
+    p_cd.set_defaults(func=_cmd_check_delivery)
+
+    # cleanup
+    p_clean = sub.add_parser(
+        "cleanup",
+        help="Safely remove allowlisted ephemeral pytest/stewardkit temp artifacts without following symlinks.",
+    )
+    p_clean.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_clean.add_argument(
+        "--scratch",
+        default=None,
+        help="Optional external scratch directory to clean allowlisted pytest/stewardkit artifacts from.",
+    )
+    p_clean.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview matched artifacts without deleting anything.",
+    )
+    p_clean.add_argument("--home", help="Override user home directory.")
+    p_clean.add_argument(
+        "--json",
+        action="store_true",
+        help="Output cleanup results as JSON.",
+    )
+    p_clean.set_defaults(func=_cmd_cleanup)
 
     return parser
 

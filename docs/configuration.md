@@ -1,6 +1,6 @@
 # Configuration & CLI Reference
 
-Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all fourteen CLI subcommands.
+Complete reference for `stewardkit` configuration files (`.stewardkit.toml`, `.stewardkit.local.toml`, and user-level `config.toml`), 4-layer precedence across Project, Global, and Excluded modes, opt-in gates, and all sixteen CLI subcommands.
 
 For a quick introduction and install guide, see [README.md](../README.md). For implementation internals, see [docs/how-it-works.md](how-it-works.md).
 
@@ -387,12 +387,12 @@ stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs
 
 ## 6. Complete CLI Reference
 
-The `stewardkit` console entry point (`stewardkit --version`) exposes fourteen subcommands. All fourteen subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
+The `stewardkit` console entry point (`stewardkit --version`) exposes sixteen subcommands. All sixteen subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
 
 ### Upward Repository Discovery
 
 All repo-scoped commands accept an optional repo path defaulting to `.` (`[repo]` positional argument, or `--repo <dir>` on `skills match`):
-- **`config`, `sync`, `uninstall-repo`, `check-tests`, `check-bar`, `scaffold-ci`, `doctor`, `sweep-prep`, and `skills` (`list [repo]`, `match --repo`)** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
+- **`config`, `sync`, `uninstall-repo`, `check-tests`, `check-bar`, `scaffold-ci`, `doctor`, `sweep-prep`, `skills` (`list [repo]`, `match --repo`), `check-delivery`, and `cleanup`** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
 - **`init`, `nits`, and `findings`** always target the exact requested directory so nested packages can be initialized and maintained independently.
 
 ### 1. `stewardkit install-global`
@@ -449,7 +449,13 @@ Initialize `.stewardkit.toml`, managed harness shims, optional `.gitignore`/`.gi
 | `--full` | `false` | Materialize all 8 profile-governed keys explicitly instead of minimal TOML. |
 | `--force` | `false` | Overwrite an existing `.stewardkit.toml`. |
 | `--dry-run` | `false` | Preview actions without writing. |
+| `--detect` | `false` | Purely read-only Mode B onboarding discovery: inspects git context (default branch, commits, authors, `CODEOWNERS`, workflows, `.gitattributes`), existing config/rule files (with byte sizes and managed-marker status via `O_NOFOLLOW`), docs, `.gitignore`, installed harnesses & specialist count, and universal 27-language test roots/languages, emitting `recommended_flags` and `recommended_command` with zero writes. Mutually exclusive with all mutating `init` flags (including `--dry-run`). |
+| `--home <dir>` | current home | Override user home directory for harness and specialist skill discovery (requires `--detect`). |
 | `--json` | `false` | Emit structured JSON output. |
+
+#### Read-Only Discovery JSON Output Fields (`init --detect --json`)
+
+`ok`, `detect` (`true`), `repo`, `is_git_repo`, `default_branch`, `commit_count`, `author_count`, `has_codeowners`, `has_workflows`, `has_gitattributes`, `team_detected`, `has_stewardkit_config`, `has_local_config`, `existing_rule_files` (`[{path, bytes, has_managed_markers}]`), `has_readme`, `existing_docs` (`{intent, how_it_works, tests, findings, nits_dir}`), `gitignore_has_local_config`, `installed_harnesses`, `specialist_skill_count`, `detected_test_roots`, `detected_languages`, `detected_test_files`, `unsupported_test_files`, `scan_truncated`, `recommended_profile`, `recommended_team`, `recommended_antigravity_file`, `recommended_default_branch`, `recommended_test_roots`, `recommended_flags`, `recommended_command`.
 
 ### 3. `stewardkit config [repo]`
 
@@ -627,15 +633,17 @@ Run full environment, manifest, install, config, sync, git hygiene, test-parity,
 
 ### 10. `stewardkit sweep-prep [repo]`
 
-Run pre-sweep verification gates (including folded `check-bar` `protected_files` and `no_test_figures_in_docs`), detect security-sensitive surfaces (`security_audit_required`), bundle `(b)` interaction-surface references and embedded diff-scoped specialist routing, optionally include a Round 2+ `--prev-sha` incremental diff or opt-in `--run-tests` capture, and generate a self-contained Frozen Review Handoff Bundle Markdown document across Project Mode and zero-footprint Global Mode (excluding `bar.exempt_review_files` via literal pathspecs with boundary-safe rename handling, detecting exempt-only zero-change exits, embedding the explicit `.git/` guardrail banner, and escaping embedded backtick fences dynamically). Fails closed in `excluded` mode, on non-git directories, on nonexistent paths, or on unborn `HEAD`.
+Run pre-sweep verification gates (including folded `check-bar` `protected_files` and `no_test_figures_in_docs`), detect security-sensitive surfaces (`security_audit_required`), bundle `(b)` interaction-surface references and embedded diff-scoped specialist routing, optionally include a Round 2+ `--prev-sha` incremental diff, opt-in `--run-tests` capture, or deterministic whole-repo baseline subsystem chunking (`--baseline [--max-bytes <N>]`), and generate a self-contained Frozen Review Handoff Bundle (or Baseline Whole-Repo Sweep Bundle) Markdown document across Project Mode and zero-footprint Global Mode (excluding `bar.exempt_review_files` via literal pathspecs with boundary-safe rename handling, detecting exempt-only zero-change exits, embedding the explicit `.git/` guardrail banner, and escaping embedded backtick fences dynamically). Fails closed in `excluded` mode, on non-git directories, on nonexistent paths, or on unborn `HEAD`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `repo` | `.` | Target repository directory (walks upward; scopes diff and `git grep` to package subdir in monorepos). |
 | `--base <ref>` | configured `git.default_branch` | Base git ref to diff against (inferred in Global Mode; rejects empty, leading-`-`, whitespace, or control-char refs). |
-| `--prev-sha <sha>` | none | Prior review checkpoint commit/ref; embeds an exempt-filtered `## Incremental Fix Diff` (`<prev-sha>..HEAD`) alongside the full branch diff for Round 2+ re-reviews. |
+| `--baseline` | `false` | Partition tracked non-exempt files (`git ls-files --stage -z`, excluding `bar.exempt_review_files` and `tests.ignore_globs`, never excluding `.stewardkit.toml` / `.stewardkit.local.toml`, flagging git `120000` symlinks and working-tree symlinks/junctions without following them) into deterministic byte-budgeted subsystem chunks paired with per-chunk security triggers and matched specialist bindings. Mutually exclusive with `--prev-sha` and `--grep`. |
+| `--max-bytes <int>` | `100000` | Maximum byte budget per baseline chunk (positive integer; single files exceeding `--max-bytes` are isolated with `oversized: true`). Requires `--baseline`. |
+| `--prev-sha <sha>` | none | Prior review checkpoint commit/ref; embeds an exempt-filtered `## Incremental Fix Diff` (`<prev-sha>..HEAD`) alongside the full branch diff for Round 2+ re-reviews. Mutually exclusive with `--baseline`. |
 | `--allow-protected` | `false` | Downgrade folded `protected_files` violations from `FAIL` to advisory `WARN` after explicit owner approval. |
-| `--grep <pattern>` | none | Bundle fixed-string (`git grep -F -e`) repo-wide reference hits for `<pattern>` inside `## Interaction Surface & Repo-Wide References` (repeatable; rejects empty, whitespace, NUL, and newline `\n`/`\r` patterns). |
+| `--grep <pattern>` | none | Bundle fixed-string (`git grep -F -e`) repo-wide reference hits for `<pattern>` inside `## Interaction Surface & Repo-Wide References` (repeatable; rejects empty, whitespace, NUL, and newline `\n`/`\r` patterns). Mutually exclusive with `--baseline`. |
 | `--no-auto-refs` | `false` | Disable automatic changed-symbol reference lookups (still honors explicit `--grep` patterns). |
 | `--no-skills` | `false` | Skip embedded diff-scoped specialist skill routing (`## Recommended Specialist Bindings`) in the handoff bundle and JSON output. |
 | `--run-tests` | `false` | Strictly opt-in execution of `[stewardkit.tests].command` (or `--test-cmd`) with `shell=False`, capturing up to the last `16 KiB` of output into `## Verification & Test Run` and appending a `test_suite` check. Never auto-runs without this flag. |
@@ -662,12 +670,13 @@ Run pre-sweep verification gates (including folded `check-bar` `protected_files`
 | 5 | `protected_files` | Folded `check-bar` gate: Project Mode checks committed `merge-base..HEAD` and staged/working-tree changes against `bar.protected_files` (`FAIL` unless `--allow-protected` downgrades to `WARN`). Global Mode: `PASS` (`skipped`). |
 | 6 | `no_test_figures_in_docs` | Folded `check-bar` gate: Project Mode scans `docs.tests` for concrete test figures when `bar.no_test_figures_in_docs = true` (`FAIL` on violations; `WARN` if doc missing). Global Mode: `PASS` (`skipped`). |
 | 7 | `working_tree` | `PASS` when working tree is clean; advisory `WARN` listing uncommitted/untracked path count (`checkpoint-commit before freezing review`). |
-| 8 | `branch_target` | `PASS` on a feature branch or detached `HEAD`; advisory `WARN` when currently on the base or `git.default_branch`. |
+| 8 | `branch_target` | `PASS` on a feature branch or detached `HEAD` (and always `PASS` on any branch under `--baseline`); advisory `WARN` when currently on the base or `git.default_branch` during diff-scoped runs. |
 | * | `test_suite` *(when `--run-tests`)* | `PASS` when the opt-in test command exits `0`; `FAIL` on non-zero exit code or timeout (`--test-timeout`). |
 
 #### JSON Output Fields (`--json`)
 
-`ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `prev_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `incremental_diff_stat`, `incremental_diff_bytes`, `security_audit_required`, `security_triggers` (`[{category, path, reasons}]`), `interaction_refs` (`[{query, source, matches, truncated, timed_out}]`), `specialist_routing` (`{domains, unmatched_domains, require_specialist_skills, recommended_specialist_catalog, pause_required}` or `null`), `test_result` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `zero_change_exit`, `bundle_path`.
+- **Diff-scoped mode (default):** `ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `prev_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `incremental_diff_stat`, `incremental_diff_bytes`, `security_audit_required`, `security_triggers` (`[{category, path, reasons}]`), `interaction_refs` (`[{query, source, matches, truncated, timed_out}]`), `specialist_routing` (`{domains, unmatched_domains, require_specialist_skills, recommended_specialist_catalog, pause_required}` or `null`), `test_result` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `zero_change_exit`, `bundle_path`.
+- **Baseline mode (`--baseline`):** `ok`, `baseline` (`true`), `mode`, `repo`, `git_toplevel`, `branch`, `head_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `total_tracked_files`, `excluded_files_count`, `total_bytes`, `max_bytes`, `chunk_count`, `security_audit_required`, `chunks` (`[{index, subsystem, files, total_bytes, oversized, security_audit_required, security_triggers, specialist_routing}]`), `test_run` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `bundle_path`.
 
 ### 11. `stewardkit skills {list, match}`
 
@@ -842,3 +851,64 @@ In single-file mode, moves completed branch rows older than `--keep-recent` into
 #### JSON Output Fields (`--json`)
 
 All four `findings` subcommands emit: `ok`, `action` (`"record"`, `"drop"`, `"complete"`, or `"archive"`), `mode`, `state_mode`, `storage_mode` (`"single_file"`, `"per_branch_dir"`, or `"chat"`), `file`, `archive_file`, `branch`, `finding_id`, `status`, `timestamp`, `created_file`, `updated_existing`, `archived_count`, `deleted`, `written`, `dry_run`, `rendered_markdown`, `detail`.
+
+### 15. `stewardkit check-delivery [repo]`
+
+Run the single-call Step 6 pre-delivery verification gate across Project Mode and zero-footprint Global Mode: verifies a clean working tree, feature-branch guard, git hygiene, repo sync, test parity / universal doc-reader checks, `protected_files`, `no_test_figures_in_docs`, free disk space, and (when `git.delivery_mode = "pull-request"` and `--skip-ci` is not passed) GitHub PR CI/status checks via `gh pr view`. Fails closed in `excluded` mode, on non-git directories, on missing/non-directory paths, or on invalid `--base` refs.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
+| `--base <ref>` | configured `git.default_branch` | Base git ref to validate against (inferred in Global Mode; rejects empty, leading-`-`, whitespace, or control-char refs). |
+| `--skip-ci` | `false` | Skip querying GitHub PR CI/status checks via `gh pr view` (`ci_checks` returns `PASS`). |
+| `--allow-protected` | `false` | Downgrade modified `bar.protected_files` from `FAIL` to advisory `WARN` after explicit owner approval. |
+| `--home <dir>` | current home | Override user home directory for user-config resolution. |
+| `--json` | `false` | Emit structured JSON output. |
+
+#### Exit Codes
+
+- **`0`**: All nine delivery preflight checks returned `PASS` or advisory `WARN`.
+- **`1`**: At least one check returned `FAIL` (dirty working tree, on base/default branch or detached `HEAD`, git hygiene violation, sync drift, parity/doc-reader/Bar violation, insufficient disk space, or failing/pending PR CI checks), or a fatal error occurred (`DeliveryError`, `ConfigError`, `MarkerError`, excluded/non-git/missing repo, or invalid `--base`).
+
+#### Pre-Delivery Checks
+
+| # | Check | Status Semantics |
+| --- | --- | --- |
+| 1 | `working_tree` | `PASS` when working tree is clean; `FAIL` if any uncommitted or untracked paths exist in scope. |
+| 2 | `branch_target` | `PASS` on a feature branch; `FAIL` on detached `HEAD` or when currently on the base/`git.default_branch`. |
+| 3 | `git_hygiene` | Staged `git.blocked_staged_globs`, tracked/unignored `.stewardkit.local.toml`, and default-branch dirty checks. |
+| 4 | `repo_sync` | Project Mode: `sync_repo(..., check=True)` on shared `.stewardkit.toml` (`include_local=False, include_user=False`). Global Mode: `PASS` (`skipped`). |
+| 5 | `tests_parity` | Project Mode: full `_check_tests_parity` when `bar.require_tests_doc_parity = true`, else universal 27-language doc-reader scan (`_check_doc_readers`). Global Mode: universal 27-language doc-reader scan. |
+| 6 | `protected_files` | Project Mode: `FAIL` if `bar.protected_files` changed unless `--allow-protected` downgrades to `WARN`. Global Mode: `PASS` (`skipped`). |
+| 7 | `no_test_figures_in_docs` | Project Mode: scans `docs.tests` for concrete test figures when enabled (`FAIL` on violations; `WARN` if doc missing). Global Mode: `PASS` (`skipped`). |
+| 8 | `disk_space` | Free space on `hygiene.disk_check_path` (or repo root) vs. `hygiene.min_free_disk_gb`. |
+| 9 | `ci_checks` | `PASS` when `--skip-ci` is set, when `git.delivery_mode != "pull-request"`, or when all `CheckRun` and `StatusContext` entries in `gh pr view --json ... statusCheckRollup` are green on the expected base branch; `FAIL` if any check is failing or pending (never merge before required checks pass); advisory `WARN` on base-branch mismatch, missing `gh` CLI, no open PR, timeout (15s), non-zero `gh` exit, or invalid JSON. |
+
+#### JSON Output Fields (`--json`)
+
+`ok`, `mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `delivery_mode`, `merge_strategy`, `dirty`, `dirty_files`, `pr_number`, `pr_state`, `pr_base_ref`, `pr_merge_state`, `checks` (`[{name, status, detail}]`).
+
+### 16. `stewardkit cleanup [repo]`
+
+Safely remove strictly allowlisted ephemeral pytest and StewardKit temporary artifacts from the repository root and an optional external `--scratch` directory without ever following symlinks or Windows NTFS junctions.
+
+- **Repository root allowlist:** `.pytest_cache`, `pytest-of-*`, `tmp_pytest*`, `.stewardkit-tmp*`.
+- **Optional `--scratch` allowlist:** `pytest*`, `handoff_*.md`, `sk_*`, `xdg_*`, `pr*_body.md`.
+- **Safety invariants:** Non-allowlisted files are never touched. Top-level symlinks, junctions, and non-regular entries are safely refused (`action = "skipped"`). Allowlisted directories are deleted iteratively bottom-up (`_safe_rmtree_no_symlinks`), unlinking any nested symlinks/junctions without ever descending into their targets. Passing a symlink/junction `--scratch` path or an unsafe scratch root (filesystem root, user `home`, `repo_root`, or any ancestor directory of `repo_root`) fails closed with `DeliveryError`.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
+| `--scratch <dir>` | none | Optional external scratch directory to clean allowlisted ephemeral pytest/StewardKit artifacts from. |
+| `--dry-run` | `false` | Preview matched allowlisted artifacts (`action = "would_remove"`) and safely skipped symlinks without deleting anything. |
+| `--home <dir>` | current home | Override user home directory (used for unsafe scratch-root guard). |
+| `--json` | `false` | Emit structured JSON output. |
+
+#### Exit Codes
+
+- **`0`**: Cleanup (or `--dry-run` preview) completed cleanly, including when zero matching artifacts were found or symlink entries were safely skipped.
+- **`1`**: Validation or safety error (`DeliveryError`, `ConfigError`, missing/non-directory repo or `--scratch`, empty `--scratch`, symlink/junction `--scratch`, or unsafe `--scratch` root).
+
+#### JSON Output Fields (`--json`)
+
+`ok`, `repo`, `scratch_dir`, `dry_run`, `removed_count`, `skipped_count`, `items` (`[{path, scope, kind, action, detail}]`, where `scope` is `"repo"` or `"scratch"`, `kind` is `"dir"`, `"file"`, `"symlink"`, or `"other"`, and `action` is `"removed"`, `"would_remove"`, or `"skipped"`).

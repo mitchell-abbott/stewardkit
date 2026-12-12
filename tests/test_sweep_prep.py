@@ -31,6 +31,8 @@ from stewardkit.config import (
 from stewardkit.doctor import CheckResult
 from stewardkit.installer import init_repo
 from stewardkit.sweep_prep import (
+    BaselineChunk,
+    BaselineSweepReport,
     ChangedFile,
     InteractionRef,
     SecurityTrigger,
@@ -43,7 +45,9 @@ from stewardkit.sweep_prep import (
     _truncate_tail_utf8,
     _write_bundle_safely,
     detect_security_surfaces,
+    prepare_baseline_sweep,
     prepare_sweep,
+    render_baseline_bundle,
     render_handoff_bundle,
 )
 
@@ -2058,3 +2062,246 @@ def test_sweep_prep_opt_in_run_tests_pass_fail_timeout_and_guards(
     _commit_all(repo_nocmd, "change without configured test command")
     with pytest.raises(SweepPrepError, match="no test command configured"):
         prepare_sweep(repo_nocmd, run_tests=True, home_dir=home_nocmd, disk_usage_fn=_AMPLE_DISK)
+
+
+def test_sweep_prep_baseline_chunks_excludes_exempt_and_routes_specialists(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "home"
+    skills_root = home / ".gemini" / "config" / "skills"
+    for slug, name, desc in (
+        (
+            "engineering-backend-architect",
+            "agency-backend-architect",
+            "Backend architecture python services and API design",
+        ),
+        (
+            "engineering-code-reviewer",
+            "agency-code-reviewer",
+            "Code reviewer for review correctness and maintainability",
+        ),
+        (
+            "security-appsec-engineer",
+            "agency-application-security-engineer",
+            "Application security audit appsec threat modeling",
+        ),
+        (
+            "engineering-frontend-developer",
+            "agency-frontend-developer",
+            "Frontend UI TypeScript React web component engineering",
+        ),
+    ):
+        sdir = skills_root / slug
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {desc}\n---\n# {name}\n",
+            encoding="utf-8",
+        )
+
+    repo = tmp_path / "repo"
+    init_repo(
+        repo,
+        default_branch="main",
+        require_tests_doc_parity=False,
+        min_free_disk_gb=0.0,
+    )
+    cfg = load_config(repo)
+    cfg.bar.exempt_review_files = [
+        "docs/findings.md",
+        "docs/nits",
+    ]
+    cfg.tests.ignore_globs = ["tests/fixtures/*", ".stewardkit.toml"]
+    write_config(repo, cfg)
+
+    # Multi-subsystem files with controlled byte sizes
+    (repo / "README.md").write_text("# Demo Repo\n", encoding="utf-8")
+    (repo / "src" / "core").mkdir(parents=True)
+    (repo / "src" / "core" / "a.py").write_text("a = '" + "x" * 100 + "'\n", encoding="utf-8")
+    (repo / "src" / "core" / "b.py").write_text("b = '" + "y" * 100 + "'\n", encoding="utf-8")
+    (repo / "src" / "core" / "big.py").write_text("big = '" + "z" * 400 + "'\n", encoding="utf-8")
+    (repo / "packages" / "web").mkdir(parents=True)
+    (repo / "packages" / "web" / "index.ts").write_text(
+        "export const ui = 'ok';\n", encoding="utf-8"
+    )
+    (repo / "apps" / "api").mkdir(parents=True)
+    (repo / "apps" / "api" / "auth.py").write_text(
+        "def verify_token(tok: str) -> bool:\n    return bool(tok)\n", encoding="utf-8"
+    )
+    (repo / "tests" / "fixtures").mkdir(parents=True)
+    (repo / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (repo / "tests" / "fixtures" / "ignored_data.py").write_text("DATA = 1\n", encoding="utf-8")
+    (repo / "docs" / "nits").mkdir(parents=True)
+    (repo / "docs" / "findings.md").write_text("# Findings\n", encoding="utf-8")
+    (repo / "docs" / "nits" / "style.md").write_text("# Nits\n", encoding="utf-8")
+
+    # Committed symlink (mode 120000) pointing outside repo with large target file
+    outside_big = tmp_path / "outside_huge.txt"
+    outside_big.write_text("SECRET" * 500, encoding="utf-8")
+    symlink_created = False
+    try:
+        (repo / "src" / "core" / "link_outside.txt").symlink_to(outside_big)
+        symlink_created = True
+    except (OSError, NotImplementedError):
+        symlink_created = False
+
+    # Stay on default branch 'main' — baseline mode must PASS branch_target!
+    _init_git(repo, default_branch="main")
+
+    out_bundle = tmp_path / "baseline_bundle.md"
+    ok_cmd = f'"{sys.executable}" -c "print(\'BASELINE_TEST_OK\')"'
+    report = prepare_baseline_sweep(
+        repo,
+        max_bytes=250,
+        out_path=out_bundle,
+        include_skills=True,
+        run_tests=True,
+        test_cmd=ok_cmd,
+        home_dir=home,
+        disk_usage_fn=_AMPLE_DISK,
+    )
+
+    assert isinstance(report, BaselineSweepReport)
+    assert report.ok is True
+    assert report.mode == "project"
+    assert report.branch == "main"
+    assert report.max_bytes == 250
+    assert report.bundle_path == out_bundle.resolve()
+    assert out_bundle.is_file()
+    assert report.test_run is not None
+    assert report.test_run.passed is True
+    assert "BASELINE_TEST_OK" in report.test_run.output_excerpt
+
+    # branch_target is PASS even on default_branch 'main'
+    checks_by_name = {c.name: c.status for c in report.checks}
+    assert checks_by_name["branch_target"] == "PASS"
+    assert checks_by_name["test_suite"] == "PASS"
+
+    # Excluded files: docs/findings.md, docs/nits/style.md, tests/fixtures/ignored_data.py
+    assert report.excluded_files_count == 3
+    all_chunk_files = [f for ch in report.chunks for f in ch.files]
+    assert "docs/findings.md" not in all_chunk_files
+    assert "docs/nits/style.md" not in all_chunk_files
+    assert "tests/fixtures/ignored_data.py" not in all_chunk_files
+    # .stewardkit.toml is NEVER exempt or ignored
+    assert ".stewardkit.toml" in all_chunk_files
+
+    # Subsystem grouping and greedy chunking
+    subsystems = [ch.subsystem for ch in report.chunks]
+    assert subsystems == sorted(subsystems)
+    assert "(root)" in subsystems
+    assert "apps/api" in subsystems
+    assert "packages/web" in subsystems
+    assert "src/core" in subsystems
+    assert "tests" in subsystems
+
+    # Oversized single file (src/core/big.py > 250 bytes) gets its own oversized chunk
+    src_core_chunks = [ch for ch in report.chunks if ch.subsystem == "src/core"]
+    oversized_src_core = [ch for ch in src_core_chunks if ch.oversized]
+    assert len(oversized_src_core) == 1
+    assert oversized_src_core[0].files == ("src/core/big.py",)
+    assert oversized_src_core[0].total_bytes > 250
+    non_oversized_src_core = [ch for ch in src_core_chunks if not ch.oversized]
+    assert len(non_oversized_src_core) >= 1
+    assert all(ch.total_bytes <= 250 for ch in non_oversized_src_core)
+
+    # Non-oversized chunks strictly respect max_bytes
+    for ch in report.chunks:
+        assert isinstance(ch, BaselineChunk)
+        if not ch.oversized:
+            assert ch.total_bytes <= 250
+
+    # Security triggers & specialist routing per chunk
+    assert report.security_audit_required is True
+    api_chunks = [ch for ch in report.chunks if ch.subsystem == "apps/api"]
+    assert len(api_chunks) == 1
+    assert api_chunks[0].security_audit_required is True
+    assert any(t.category == "auth_crypto_secrets" for t in api_chunks[0].security_triggers)
+    assert api_chunks[0].specialist_routing is not None
+    api_domains = {d.domain: d for d in api_chunks[0].specialist_routing.domains}
+    assert "security-audit" in api_domains
+    assert api_domains["security-audit"].matched is True
+    assert api_domains["security-audit"].matches[0].skill.name == "agency-application-security-engineer"
+
+    # Committed symlink 120000 was NOT followed (size 0) and triggered filesystem_symlink
+    if symlink_created:
+        link_chunks = [ch for ch in report.chunks if "src/core/link_outside.txt" in ch.files]
+        assert len(link_chunks) == 1
+        assert link_chunks[0].oversized is False
+        assert link_chunks[0].security_audit_required is True
+        assert any(
+            t.category == "filesystem_symlink" and t.path == "src/core/link_outside.txt"
+            for t in link_chunks[0].security_triggers
+        )
+
+    # Bundle Markdown rendering checks
+    bundle_text = out_bundle.read_text(encoding="utf-8")
+    assert "# Baseline Whole-Repo Sweep Bundle" in bundle_text
+    assert "Do not attempt to read .git/" in bundle_text
+    assert "## Chunk Dispatch Plan" in bundle_text
+    assert "## Verification & Test Run" in bundle_text
+    assert "BASELINE_TEST_OK" in bundle_text
+    assert "agency-application-security-engineer" in bundle_text
+
+    # CLI --baseline --json and human table output
+    rc_json = main(
+        [
+            "sweep-prep",
+            str(repo),
+            "--baseline",
+            "--max-bytes",
+            "250",
+            "--home",
+            str(home),
+            "--json",
+        ]
+    )
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["baseline"] is True
+    assert payload["excluded_files_count"] == 3
+    assert payload["chunk_count"] == len(report.chunks)
+    assert payload["security_audit_required"] is True
+
+    rc_human = main(
+        [
+            "sweep-prep",
+            str(repo),
+            "--baseline",
+            "--max-bytes",
+            "250",
+            "--home",
+            str(home),
+        ]
+    )
+    assert rc_human == 0
+    human_out = capsys.readouterr().out
+    assert "baseline" in human_out
+    assert "chunk_1" in human_out
+
+    # Invalid flag combinations and max_bytes validation
+    assert main(["sweep-prep", str(repo), "--max-bytes", "500", "--home", str(home)]) == 1
+    assert "--max-bytes requires --baseline" in capsys.readouterr().err
+
+    assert main(["sweep-prep", str(repo), "--baseline", "--prev-sha", "HEAD", "--home", str(home)]) == 1
+    assert "cannot combine --baseline with --prev-sha" in capsys.readouterr().err
+
+    assert main(["sweep-prep", str(repo), "--baseline", "--grep", "verify_token", "--home", str(home)]) == 1
+    assert "cannot combine --baseline with --grep" in capsys.readouterr().err
+
+    with pytest.raises(SweepPrepError, match="positive integer"):
+        prepare_baseline_sweep(repo, max_bytes=0, home_dir=home)
+
+    # Excluded mode fails closed
+    excl_home = tmp_path / "excl_home"
+    excl_repo = tmp_path / "excl_repo"
+    excl_repo.mkdir()
+    (excl_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _init_git(excl_repo)
+    write_user_config(
+        user_config_path(home=excl_home),
+        exclude_paths=[str(excl_repo)],
+    )
+    with pytest.raises(SweepPrepError, match="excluded"):
+        prepare_baseline_sweep(excl_repo, home_dir=excl_home)
