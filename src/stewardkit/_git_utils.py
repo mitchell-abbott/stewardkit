@@ -8,6 +8,12 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 
+from stewardkit._perf_specs import (
+    PerfHunkRule,
+    hunk_rules_for_path,
+    path_categories_for_path,
+)
+
 _OID_HEX_RE = re.compile(r"[0-9a-f]{40,64}")
 _INDEX_SYMLINK_MODE_RE = re.compile(r"^index [0-9a-f]++\.\.[0-9a-f]++ 120000$")
 _ACRONYM_BOUNDARY_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
@@ -567,6 +573,12 @@ def _detect_path_performance_categories(rel_path: str) -> list[tuple[str, str]]:
     ):
         hits.append(("build_bundle_config", f"build/bundle configuration ({name})"))
 
+    seen_cats = {cat for cat, _ in hits}
+    for spec_cat, spec_reason in path_categories_for_path(norm):
+        if spec_cat not in seen_cats:
+            seen_cats.add(spec_cat)
+            hits.append((spec_cat, spec_reason))
+
     return hits
 
 
@@ -763,6 +775,7 @@ def detect_audit_surfaces(
     if diff_text:
         last_perf_path: str | None = None
         skip_perf_path = False
+        active_lang_perf_rules: tuple[PerfHunkRule, ...] = ()
         last_hunk_key: tuple[str, int] | None = None
         loop_indent_stack: list[int] = []
         sort_in_loop_reason = "added line sorts inside loop"
@@ -784,6 +797,9 @@ def detect_audit_surfaces(
                     if current_path != last_perf_path:
                         last_perf_path = current_path
                         skip_perf_path = _is_perf_skipped_path(current_path)
+                        active_lang_perf_rules = (
+                            () if skip_perf_path else hunk_rules_for_path(current_path)
+                        )
                     if not skip_perf_path and loop_indent_stack:
                         hunk_key = (current_path, hunk_idx)
                         if hunk_key != last_hunk_key:
@@ -816,6 +832,9 @@ def detect_audit_surfaces(
                 if current_path != last_perf_path:
                     last_perf_path = current_path
                     skip_perf_path = _is_perf_skipped_path(current_path)
+                    active_lang_perf_rules = (
+                        () if skip_perf_path else hunk_rules_for_path(current_path)
+                    )
                 if skip_perf_path:
                     continue
 
@@ -858,6 +877,17 @@ def detect_audit_surfaces(
                             if bucket is None:
                                 bucket = perf_grouped.setdefault((category, current_path), [])
                             bucket.append(reason)
+
+                for rule in active_lang_perf_rules:
+                    bucket = perf_grouped.get((rule.category, current_path))
+                    if bucket is not None and rule.reason in bucket:
+                        continue
+                    if rule.needle not in text:
+                        continue
+                    if rule.pattern.search(text) is not None:
+                        if bucket is None:
+                            bucket = perf_grouped.setdefault((rule.category, current_path), [])
+                        bucket.append(rule.reason)
 
     sec_triggers = (
         [

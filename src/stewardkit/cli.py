@@ -305,6 +305,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
                         "specialist_skill_count": det.specialist_skill_count,
                         "detected_test_roots": list(det.detected_test_roots),
                         "detected_languages": list(det.detected_languages),
+                        "detected_companion_formats": list(det.detected_companion_formats),
                         "detected_test_files": det.detected_test_files,
                         "unsupported_test_files": list(det.unsupported_test_files),
                         "scan_truncated": det.scan_truncated,
@@ -376,12 +377,23 @@ def _cmd_init(args: argparse.Namespace) -> int:
                         f"files={det.detected_test_files}, roots={roots_detail}, languages={langs_detail}"
                     ),
                 ),
+            ]
+            if det.detected_companion_formats:
+                companions_detail = ", ".join(det.detected_companion_formats)
+                rows.append(
+                    (
+                        "INFO",
+                        "companion",
+                        _sanitize_terminal_text(f"Companion formats: {companions_detail}"),
+                    )
+                )
+            rows.append(
                 (
                     "INFO",
                     "recommended",
                     _sanitize_terminal_text(det.recommended_command),
-                ),
-            ]
+                )
+            )
             if det.unsupported_test_files:
                 rows.append(
                     (
@@ -1706,6 +1718,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                         "security_audit_required": b_report.security_audit_required,
                         "performance_audit_enabled": b_report.performance_audit_enabled,
                         "performance_audit_required": b_report.performance_audit_required,
+                        "performance_domains": list(b_report.performance_domains),
                         "chunks": [
                             {
                                 "index": ch.index,
@@ -1894,6 +1907,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                 ],
                 "performance_audit_enabled": report.performance_audit_enabled,
                 "performance_audit_required": report.performance_audit_required,
+                "performance_domains": list(report.performance_domains),
                 "performance_triggers": [
                     {
                         "category": t.category,

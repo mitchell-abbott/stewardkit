@@ -777,9 +777,36 @@ _DOMAIN_QUERIES: tuple[tuple[str, str], ...] = (
 )
 
 _FRONTEND_EXTS: frozenset[str] = frozenset(
-    {".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".html", ".astro"}
+    {
+        ".tsx",
+        ".jsx",
+        ".vue",
+        ".svelte",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
+        ".html",
+        ".htm",
+        ".astro",
+        ".mdx",
+        ".qml",
+        ".xaml",
+        ".ui",
+    }
 )
-_MOBILE_EXTS: frozenset[str] = frozenset({".swift", ".kt", ".kts", ".dart"})
+_MOBILE_EXTS: frozenset[str] = frozenset(
+    {
+        ".swift",
+        ".kt",
+        ".kts",
+        ".dart",
+        ".m",
+        ".mm",
+        ".storyboard",
+        ".xib",
+    }
+)
 _GAMEDEV_EXTS: frozenset[str] = frozenset(
     {
         ".gd",
@@ -787,10 +814,20 @@ _GAMEDEV_EXTS: frozenset[str] = frozenset(
         ".tres",
         ".shader",
         ".gdshader",
+        ".compute",
+        ".cginc",
         ".hlsl",
         ".glsl",
+        ".wgsl",
+        ".vert",
+        ".frag",
+        ".comp",
+        ".usf",
+        ".ush",
+        ".metal",
         ".unity",
         ".uproject",
+        ".uplugin",
         ".uasset",
     }
 )
@@ -798,31 +835,51 @@ _DOC_EXTS: frozenset[str] = frozenset({".md", ".rst", ".adoc"})
 _BACKEND_EXTS: frozenset[str] = frozenset(
     {
         ".py",
+        ".pyi",
+        ".ipynb",
         ".go",
         ".rs",
         ".java",
         ".rb",
+        ".rake",
+        ".gemspec",
         ".php",
+        ".phtml",
         ".cs",
+        ".vb",
         ".c",
+        ".cc",
         ".cpp",
+        ".cxx",
         ".h",
+        ".hh",
         ".hpp",
+        ".hxx",
         ".zig",
         ".ex",
         ".exs",
         ".gleam",
         ".scala",
+        ".sc",
         ".ts",
         ".js",
         ".mjs",
         ".cjs",
         ".sh",
         ".bash",
+        ".bats",
         ".ps1",
+        ".psm1",
+        ".psd1",
         ".pl",
+        ".pm",
+        ".t",
         ".lua",
         ".r",
+        ".rmd",
+        ".cbl",
+        ".cob",
+        ".cpy",
     }
 )
 
@@ -853,16 +910,22 @@ def _classify_path_domain(rel_path: str) -> str | None:
     ):
         return "testing"
 
-    # 2. CI/CD / DevOps / Release scripts
+    # 2. CI/CD / DevOps / IaC / Policy / Helm / Release scripts
     if (
         lower_norm.startswith(".github/workflows/")
         or lower_norm.startswith(".github/actions/")
         or lower_norm.startswith("scripts/")
         or lower_name.startswith("dockerfile")
         or lower_name.startswith("docker-compose")
-        or suffix in {".tf", ".tfvars"}
-        or lower_name in {"makefile", "justfile"}
+        or suffix in {".tf", ".tfvars", ".tofu", ".rego", ".tpl"}
+        or lower_name in {"makefile", "justfile", "chart.yaml", "wrangler.toml", "serverless.yml", "serverless.yaml"}
         or lower_name.startswith("makefile.")
+        or lower_norm.startswith("charts/")
+        or "charts" in parts_lower[:-1]
+        or (
+            (lower_norm.startswith("templates/") or "templates" in parts_lower[:-1])
+            and suffix in {".yaml", ".yml"}
+        )
     ):
         return "devops"
 
@@ -884,15 +947,20 @@ def _classify_path_domain(rel_path: str) -> str | None:
         suffix in _MOBILE_EXTS
         or lower_norm.startswith("ios/")
         or lower_norm.startswith("android/")
+        or (
+            suffix == ".xml"
+            and "res" in parts_lower[:-1]
+            and any(p == "layout" or p.startswith("layout-") for p in parts_lower[:-1])
+        )
     ):
         return "mobile"
 
     # 6. Game Dev
-    if suffix in _GAMEDEV_EXTS:
+    if suffix in _GAMEDEV_EXTS or lower_name == "project.godot":
         return "game-dev"
 
-    # 7. Frontend / UI
-    if suffix in _FRONTEND_EXTS:
+    # 7. Frontend / UI / Desktop UI
+    if suffix in _FRONTEND_EXTS or lower_name == "tauri.conf.json":
         return "frontend"
 
     # 8. Documentation / Markdown

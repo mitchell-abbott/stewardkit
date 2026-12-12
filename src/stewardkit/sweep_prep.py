@@ -32,6 +32,7 @@ from stewardkit._git_utils import (
     detect_performance_surfaces,
     detect_security_surfaces,
 )
+from stewardkit._perf_specs import resolve_perf_focus_domains
 from stewardkit.check_bar import (
     CheckBarError,
     _check_no_test_figures_gate,
@@ -229,6 +230,7 @@ class SweepPrepReport:
     performance_audit_enabled: bool = True
     performance_audit_required: bool = False
     performance_triggers: list[PerformanceTrigger] = field(default_factory=list)
+    performance_domains: list[str] = field(default_factory=list)
     interaction_refs: list[InteractionRef] = field(default_factory=list)
     specialist_routing: DiffSkillRouting | None = None
     test_result: TestRunResult | None = None
@@ -276,6 +278,7 @@ class BaselineSweepReport:
     security_audit_enabled: bool = True
     performance_audit_enabled: bool = True
     performance_audit_required: bool = False
+    performance_domains: list[str] = field(default_factory=list)
 
 
 def _validate_base_ref(ref: str, *, label: str = "base ref") -> str:
@@ -1160,6 +1163,11 @@ def render_handoff_bundle(
         lines.append(
             f"**Performance Audit Required:** yes ({len(performance_triggers)} trigger(s) detected)"
         )
+        focus_domains = resolve_perf_focus_domains(performance_triggers)
+        if focus_domains:
+            lines.extend(["", "**Audit Focus Areas:**", ""])
+            for _dom_key, label, guidance in focus_domains:
+                lines.append(f"- **{label}:** {guidance}")
         lines.append("")
         lines.append("| Category | Path | Reasons |")
         lines.append("| --- | --- | --- |")
@@ -1913,6 +1921,11 @@ def prepare_sweep(
     else:
         performance_triggers = []
     performance_audit_required = bool(performance_triggers)
+    performance_domains = (
+        [dom_key for dom_key, _label, _guidance in resolve_perf_focus_domains(performance_triggers)]
+        if performance_audit_required
+        else []
+    )
 
     interaction_refs = _collect_interaction_refs(
         git_toplevel,
@@ -2012,6 +2025,7 @@ def prepare_sweep(
         performance_audit_enabled=performance_audit_enabled,
         performance_audit_required=performance_audit_required,
         performance_triggers=performance_triggers,
+        performance_domains=performance_domains,
         interaction_refs=interaction_refs,
         specialist_routing=specialist_routing,
         test_result=test_result,
@@ -2200,6 +2214,12 @@ def render_baseline_bundle(
             f"**Performance Audit Required:** yes ({perf_trigger_count} trigger(s) across "
             f"chunk(s): {', '.join(perf_chunks)})"
         )
+        all_perf_triggers = [trig for ch in chunks for trig in ch.performance_triggers]
+        focus_domains = resolve_perf_focus_domains(all_perf_triggers)
+        if focus_domains:
+            lines.extend(["", "**Audit Focus Areas:**", ""])
+            for _dom_key, label, guidance in focus_domains:
+                lines.append(f"- **{label}:** {guidance}")
     else:
         lines.append(
             "**Performance Audit Required:** no (no performance-sensitive surfaces detected)"
@@ -2673,6 +2693,19 @@ def prepare_baseline_sweep(
 
     overall_security_required = any(c.security_audit_required for c in chunks)
     overall_performance_required = any(c.performance_audit_required for c in chunks)
+    all_baseline_perf_triggers = [
+        trig for c in chunks for trig in c.performance_triggers
+    ]
+    baseline_performance_domains = (
+        [
+            dom_key
+            for dom_key, _label, _guidance in resolve_perf_focus_domains(
+                all_baseline_perf_triggers
+            )
+        ]
+        if overall_performance_required
+        else []
+    )
 
     bundle_markdown = render_baseline_bundle(
         mode=cfg.mode,
@@ -2720,4 +2753,5 @@ def prepare_baseline_sweep(
         security_audit_enabled=security_audit_enabled,
         performance_audit_enabled=performance_audit_enabled,
         performance_audit_required=overall_performance_required,
+        performance_domains=baseline_performance_domains,
     )

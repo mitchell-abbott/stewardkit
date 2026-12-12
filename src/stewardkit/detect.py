@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path, PurePosixPath
 import shlex
 import stat
 
 from stewardkit._git_utils import _decode_utf8, _run_git, _validate_git_ref
+from stewardkit._perf_specs import (
+    COMPANION_FORMAT_NAMES,
+    companion_format_names_for_path,
+)
 from stewardkit.config import (
     CONFIG_FILENAME,
     LOCAL_CONFIG_FILENAME,
@@ -125,6 +129,7 @@ class RepoDetectionReport:
     recommended_test_roots: list[str]
     recommended_flags: list[str]
     recommended_command: str
+    detected_companion_formats: list[str] = field(default_factory=list)
 
 
 def _path_exists_no_follow(path: Path) -> bool:
@@ -308,10 +313,11 @@ def _discover_tests_universal(
     max_depth: int = _MAX_WALK_DEPTH,
     max_dirs: int = _MAX_WALK_DIRS,
     max_entries: int = _MAX_WALK_ENTRIES,
-) -> tuple[list[str], list[str], int, list[str], bool]:
-    """Walk `root` safely (no symlinks, bounded depth/count) across all 27 language adapters."""
+) -> tuple[list[str], list[str], int, list[str], bool, list[str]]:
+    """Walk `root` safely (no symlinks, bounded depth/count) for 27 test adapters and companion formats."""
     detected_roots_raw: set[str] = set()
     detected_lang_names: set[str] = set()
+    detected_companion_names: set[str] = set()
     detected_test_files = 0
     unsupported_files: list[str] = []
     inspected_files = 0
@@ -372,10 +378,14 @@ def _discover_tests_universal(
                 truncated = True
                 break
 
+            rel_posix = entry_path.relative_to(root).as_posix()
+            companion_matches = companion_format_names_for_path(rel_posix)
+            if companion_matches:
+                detected_companion_names.update(companion_matches)
+
             if st.st_size > _MAX_DETECT_READ_BYTES:
                 continue
 
-            rel_posix = entry_path.relative_to(root).as_posix()
             matched_adapter = None
             for adapter in ALL_LANGUAGE_ADAPTERS:
                 try:
@@ -399,12 +409,16 @@ def _discover_tests_universal(
     canonical_languages = [
         adapter.name for adapter in ALL_LANGUAGE_ADAPTERS if adapter.name in detected_lang_names
     ]
+    canonical_companion_formats = [
+        name for name in COMPANION_FORMAT_NAMES if name in detected_companion_names
+    ]
     return (
         _collapse_test_roots(detected_roots_raw),
         canonical_languages,
         detected_test_files,
         sorted(unsupported_files),
         truncated,
+        canonical_companion_formats,
     )
 
 
@@ -516,13 +530,14 @@ def detect_repo_onboarding(
         )
     specialist_skill_count = len(inventory.skills)
 
-    # 5. Universal 27-language test discovery
+    # 5. Universal 27-language test & companion-format discovery
     (
         detected_test_roots,
         detected_languages,
         detected_test_files,
         unsupported_test_files,
         scan_truncated,
+        detected_companion_formats,
     ) = _discover_tests_universal(root)
 
     # 6. Deterministic recommendations
@@ -593,4 +608,5 @@ def detect_repo_onboarding(
         recommended_test_roots=recommended_test_roots,
         recommended_flags=recommended_flags,
         recommended_command=recommended_command,
+        detected_companion_formats=detected_companion_formats,
     )
