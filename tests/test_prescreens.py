@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ from stewardkit.installer import init_repo
 from stewardkit.prescreens import (
     _has_nested_quantifier,
     _parse_requires_python_spec,
+    _scan_pep701_violations,
     check_python_compat,
     iter_diff_added_lines,
     parse_min_python_version,
@@ -382,6 +384,7 @@ def test_secret_scan_detects_tokens_redacts_snippets_and_skips_placeholders() ->
 
 def test_python_compat_detects_pep701_and_pep695_against_requires_python(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Python compat pre-screen checks requires-python, catches PEP 701/695 on <3.12, and rejects symlinks."""
     # Unit-check PEP 440 specifier parsing variants (including dot-prefixed post/dev suffixes).
@@ -403,7 +406,7 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
     )
     assert parse_min_python_version(repo) == (3, 11)
 
-    # 1. Valid Python 3.11 code (literal backslash, opposite quotes, triple-quoted f-strings, escaped braces, format spec).
+    # 1. Valid Python 3.11 code (literal backslash, opposite quotes, triple-quoted f-strings, escaped braces, format spec escapes).
     (repo / "src" / "ok.py").write_text(
         'def fmt(d: dict[str, str], x: str) -> str:\n'
         '    a = f"line1\\n{d[\'k\']}"\n'
@@ -411,14 +414,21 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
         '    c = f"""{""}"""\n'
         '    e = f"{{escaped}}"\n'
         '    g = f\'{x:">10}\'\n'
-        '    return a + b + c + e + g\n',
+        '    h = f"{x:\\">10}"\n'
+        '    i = f"{x:\\n>10}"\n'
+        '    return a + b + c + e + g + h + i\n',
         encoding="utf-8",
     )
 
-    # 2. PEP 701 backslash inside f-string expression (with multibyte UTF-8 prefix).
+    # 2. PEP 701 backslash inside f-string expression (with multibyte UTF-8 prefix & nested format_spec expression).
     (repo / "src" / "pep701_bs.py").write_text(
         'def join_lines(xs: list[str]) -> str:\n'
         '    return "é " + f"{\'\\n\'.join(xs)}"\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "pep701_fmt_spec_bs.py").write_text(
+        'def fmt_spec_bs(x: str) -> str:\n'
+        '    return f"{x:{\'\\n\'}>10}"\n',
         encoding="utf-8",
     )
 
@@ -478,6 +488,7 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
         [
             "src/ok.py",
             "src/pep701_bs.py",
+            "src/pep701_fmt_spec_bs.py",
             "src/pep701_quote.py",
             "src/pep701_inner_quote.py",
             "src/pep701_triple_inner.py",
@@ -503,6 +514,9 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
     assert by_path["src/pep701_bs.py"].rule_id == expected_bs_rule
     assert by_path["src/pep701_bs.py"].line == 2
     assert by_path["src/pep701_bs.py"].severity == "FAIL"
+    assert by_path["src/pep701_fmt_spec_bs.py"].rule_id == expected_bs_rule
+    assert by_path["src/pep701_fmt_spec_bs.py"].line == 2
+    assert by_path["src/pep701_fmt_spec_bs.py"].severity == "FAIL"
     for q_path in (
         "src/pep701_quote.py",
         "src/pep701_inner_quote.py",
@@ -520,6 +534,30 @@ def test_python_compat_detects_pep701_and_pep695_against_requires_python(
     assert by_path["src/pep695_fn.py"].rule_id == "python_syntax_compat"
     assert by_path["src/nul_byte.py"].rule_id == "python_syntax_compat"
     assert by_path["src/nul_byte.py"].severity == "FAIL"
+
+    # Simulated Python 3.11 host: `_scan_pep701_violations` returns [] (3.11 ast.parse enforces PEP 701 natively)
+    # and `check_python_compat` never falsely flags valid 3.11 literal escapes in `src/ok.py`.
+    ok_src = (repo / "src" / "ok.py").read_text(encoding="utf-8")
+    ok_tree = ast.parse(ok_src, filename="src/ok.py", feature_version=(3, 11))
+    bs_src = (repo / "src" / "pep701_bs.py").read_text(encoding="utf-8")
+    try:
+        bs_tree: ast.AST | None = ast.parse(
+            bs_src, filename="src/pep701_bs.py", feature_version=(3, 11)
+        )
+    except SyntaxError:
+        bs_tree = None
+    if bs_tree is not None and sys.version_info >= (3, 12):
+        assert _scan_pep701_violations(bs_src, bs_tree, "src/pep701_bs.py", (3, 11)) != []
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "version_info", (3, 11, 9, "final", 0))
+        assert _scan_pep701_violations(ok_src, ok_tree, "src/ok.py", (3, 11)) == []
+        if bs_tree is not None:
+            assert _scan_pep701_violations(bs_src, bs_tree, "src/pep701_bs.py", (3, 11)) == []
+        min_ver_311_host, findings_311_host = check_python_compat(
+            repo, ["src/ok.py"], min_version=(3, 11)
+        )
+        assert min_ver_311_host == (3, 11)
+        assert findings_311_host == []
 
     # When requires-python = ">=3.12", PEP 701 and PEP 695 pass cleanly (or skip cleanly on Python 3.11 host)!
     (repo / "pyproject.toml").write_text(

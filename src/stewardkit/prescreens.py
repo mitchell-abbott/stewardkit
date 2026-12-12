@@ -629,6 +629,9 @@ def _scan_pep701_violations(
     min_version: tuple[int, int],
 ) -> list[PrescreenFinding]:
     """Detect Python 3.12+ PEP 701 f-string backslashes and same-quote reuse on Python <3.12."""
+    if sys.version_info < (3, 12):
+        return []
+
     findings: list[PrescreenFinding] = []
     seen_keys: set[tuple[int, str]] = set()
     min_ver_str = f"{min_version[0]}.{min_version[1]}"
@@ -663,12 +666,22 @@ def _scan_pep701_violations(
             or node.end_col_offset is None
         ):
             continue
+        end_line = node.end_lineno
+        end_col = node.end_col_offset
+        fmt_spec = node.format_spec
+        if (
+            fmt_spec is not None
+            and fmt_spec.lineno is not None
+            and fmt_spec.col_offset is not None
+        ):
+            end_line = fmt_spec.lineno
+            end_col = fmt_spec.col_offset
         fv_slice = _slice_source_utf8(
             line_bytes,
             node.lineno,
             node.col_offset,
-            node.end_lineno,
-            node.end_col_offset,
+            end_line,
+            end_col,
         )
         if "\\" in fv_slice:
             _add(
@@ -837,7 +850,7 @@ def check_python_compat(
             )
             continue
 
-        if effective_min < (3, 12):
+        if effective_min < (3, 12) and sys.version_info >= (3, 12):
             pep701_hits = _scan_pep701_violations(source, tree, rel_path, effective_min)
             for hit in pep701_hits:
                 findings.append(hit)
