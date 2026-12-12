@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import time
 import pytest
 
+from stewardkit.check_bar import run_check_bar
 from stewardkit.cli import main
 from stewardkit.config import WorkflowConfig, write_config
 from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_SUMMARY,
+    TestParityReport,
+    _H3_RE,
     check_tests_parity,
     discover_js_tests,
     discover_python_tests,
     find_doc_reader_tests,
     find_unsupported_language_test_files,
+    group_missing_tests_by_file,
+    parse_tests_doc_entries,
+    render_missing_test_stubs,
 )
 
 
@@ -1074,6 +1081,161 @@ def test_js_tokenizer_handles_strings_and_comments_with_braces_inside_template_i
         "after template with brace in string",
         "second test after template",
     ]
+
+
+def test_check_tests_scaffold_preserves_source_order_and_round_trips_parity(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "ui").mkdir(parents=True)
+    (repo / "docs").mkdir(parents=True)
+
+    # Deliberately non-alphabetical source order in Python + descriptive/quoted/backtick/dynamic JS tests
+    (repo / "tests" / "test_order.py").write_text(
+        "def test_zeta():\n"
+        "    assert True\n\n"
+        "def test_alpha():\n"
+        "    assert True\n\n"
+        "class TestFlow:\n"
+        "    def test_middle(self):\n"
+        "        assert True\n",
+        encoding="utf-8",
+    )
+    (repo / "ui" / "panel.test.ts").write_text(
+        'test("renders: title with \\"quotes\\" and $9.99", () => {});\n'
+        "it(\"handles user's input cleanly\", () => {});\n"
+        "it('formats `inline` code spans', () => {});\n"
+        "for (const row of ROWS) { test(row.name, () => {}); }\n",
+        encoding="utf-8",
+    )
+    # Pre-document only test_alpha so scaffold emits only missing tests in exact source order
+    tests_doc = repo / "docs" / "tests.md"
+    tests_doc.write_text(
+        "# Tests\n\n"
+        "## 1 Core\n\n"
+        "### tests/test_order.py\n\n"
+        "- `test_alpha`: Already documented.\n",
+        encoding="utf-8",
+    )
+    cfg = WorkflowConfig()
+    cfg.tests.roots = ["tests", "ui"]
+    cfg.bar.require_tests_doc_parity = True
+    cfg.bar.no_test_figures_in_docs = True
+    write_config(repo, cfg)
+
+    report = check_tests_parity(repo, docs_tests_path="docs/tests.md", test_roots=["tests", "ui"])
+    assert not report.ok
+    assert report.discovered_by_file["tests/test_order.py"] == [
+        "test_zeta",
+        "test_alpha",
+        "TestFlow.test_middle",
+    ]
+
+    grouped = group_missing_tests_by_file(report)
+    assert list(grouped.keys()) == ["tests/test_order.py", "ui/panel.test.ts"]
+    assert grouped["tests/test_order.py"] == ["test_zeta", "TestFlow.test_middle"]
+    assert grouped["ui/panel.test.ts"] == [
+        'renders: title with "quotes" and $9.99',
+        "handles user's input cleanly",
+        "formats `inline` code spans",
+        "<dynamic test registration>",
+    ]
+
+    stubs = render_missing_test_stubs(report)
+    assert stubs.index("`test_zeta`") < stubs.index("`TestFlow.test_middle`")
+    assert stubs.index("### tests/test_order.py") < stubs.index("### ui/panel.test.ts")
+
+    # Parse stubs directly through parse_tests_doc_entries
+    parsed_stubs = parse_tests_doc_entries(stubs)
+    assert [(e.file, e.name, e.is_descriptive) for e in parsed_stubs] == [
+        ("tests/test_order.py", "test_zeta", False),
+        ("tests/test_order.py", "TestFlow.test_middle", False),
+        ("ui/panel.test.ts", 'renders: title with "quotes" and $9.99', False),
+        ("ui/panel.test.ts", "handles user's input cleanly", False),
+        ("ui/panel.test.ts", "formats `inline` code spans", False),
+        ("ui/panel.test.ts", "dynamic test registration", True),
+    ]
+
+    # CLI --scaffold human mode prints ready-to-paste Markdown directly to stdout and exits 0
+    assert main(["check-tests", str(repo), "--scaffold"]) == 0
+    cli_stubs = capsys.readouterr().out
+    assert cli_stubs == stubs
+
+    # CLI --scaffold --json includes scaffold_markdown and missing_by_file
+    assert main(["check-tests", str(repo), "--scaffold", "--json"]) == 0
+    cli_json = json.loads(capsys.readouterr().out)
+    assert cli_json["ok"] is False
+    assert cli_json["scaffold_markdown"] == stubs
+    assert cli_json["missing_by_file"] == grouped
+
+    # Conflicting flags --scaffold --doc-readers-only fail closed
+    assert main(["check-tests", str(repo), "--scaffold", "--doc-readers-only", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # Round-trip: paste stubs into docs/tests.md -> 0 missing, 0 extra, 0 figure violations
+    tests_doc.write_text(
+        tests_doc.read_text(encoding="utf-8") + "\n" + stubs,
+        encoding="utf-8",
+    )
+    after = check_tests_parity(repo, docs_tests_path="docs/tests.md", test_roots=["tests", "ui"])
+    assert after.ok
+    assert after.missing == []
+    assert after.extra == []
+    assert render_missing_test_stubs(after) == ""
+
+    # Verify 0 concrete figure violations via check-bar
+    bar_home = tmp_path / "bar_home"
+    bar_home.mkdir()
+    bar_report = run_check_bar(repo, home_dir=bar_home)
+    assert bar_report.figure_violations == []
+
+    # When 0 tests are missing, CLI --scaffold prints INFO line and exits 0
+    assert main(["check-tests", str(repo), "--scaffold"]) == 0
+    no_missing_out = capsys.readouterr().out.strip()
+    assert no_missing_out == "INFO  scaffold  no missing tests to scaffold"
+
+    # Control / Unicode line-break / BiDi chars in test name or file path never inject `### ` headings
+    injected_report = TestParityReport(
+        missing=[
+            "tests/bad\x1c\u2028path\u202e.py::handles\x1c### injected\x1e\u2028\u202ecase",
+        ],
+        discovered_by_file={
+            "tests/bad\x1c\u2028path\u202e.py": ["handles\x1c### injected\x1e\u2028\u202ecase"],
+        },
+    )
+    sanitized_stubs = render_missing_test_stubs(injected_report)
+    assert "\x1c" not in sanitized_stubs
+    assert "\x1e" not in sanitized_stubs
+    assert "\u2028" not in sanitized_stubs
+    assert "\u202e" not in sanitized_stubs
+    assert "\n### injected" not in sanitized_stubs
+    assert sanitized_stubs.startswith("### tests/bad path.py\n\n- `\"handles ### injected case\"`:")
+
+    # parse_tests_doc_entries splits strictly on LF/CR (never on \x1c/\x1e/\u2028)
+    raw_doc = "### tests/test_order.py\n\n- `test_one`: ok\x1c### tests/evil.py\x1e- `test_fake`: bad\n"
+    parsed_raw_doc = parse_tests_doc_entries(raw_doc)
+    assert [(e.file, e.name) for e in parsed_raw_doc] == [("tests/test_order.py", "test_one")]
+
+    # Linear-time _H3_RE sanity check (no O(N^2) backtracking on long whitespace runs)
+    long_h3 = "### a" + (" " * 20000) + "b"
+    t_start = time.monotonic()
+    m_h3 = _H3_RE.match(long_h3)
+    elapsed = time.monotonic() - t_start
+    assert m_h3 is not None
+    assert elapsed < 0.1
+
+    # Human --scaffold exiting 1 on non-missing parity issues prints sanitized error summary to stderr
+    tests_doc.write_text(
+        tests_doc.read_text(encoding="utf-8") + "\n### tests/test_order.py\n\n- `test_ghost`: Extra entry.\n",
+        encoding="utf-8",
+    )
+    assert main(["check-tests", str(repo), "--scaffold"]) == 1
+    captured_err = capsys.readouterr()
+    assert "no missing tests to scaffold" in captured_err.out
+    assert "extra=1" in captured_err.err
+
 
 
 

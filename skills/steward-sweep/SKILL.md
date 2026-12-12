@@ -45,15 +45,15 @@ Pre-flight:
 ### 3. Independent Triage
 
 1. Bind a **distinct** triager to a matched `SKILL.md` (same load/cite/unmatched rules), or run a separate single-agent **Triage** pass checking claims against code, tests, and `docs.intent`.
-2. Classify: **Keep** (valid in-scope); **Open Follow-Up** (valid out-of-scope — log in `docs.findings` unless `light`/`""`; check in above `hygiene.max_followups_before_checkin > 0`); **Drop** (out-of-bar/false positive — keep **`Dropped`** + reason in `docs.findings` if enabled, never delete).
-3. Once unfrozen, update `docs.findings` (Technical Writer; skip if `light`/`""`; if dir, write `<docs.findings>/<branch-slug>.md`).
+2. Classify: **Keep** (valid in-scope); **Open Follow-Up** (valid out-of-scope — log in `docs.findings` unless `light`/`""`; check in above `hygiene.max_followups_before_checkin > 0`); **Drop** (out-of-bar/false positive — keep **`Dropped`** + reason via `stewardkit findings drop`, never delete).
+3. Once unfrozen, update `docs.findings` via **`stewardkit findings record`** / **`stewardkit findings drop`** (skip if `light`/`""`; automatically routes single-file `docs/findings.md`, per-branch `<docs.findings>/<branch-slug>.md`, or Global `chat`/`external`; fallback if CLI is unavailable: Technical Writer edits manually). Log non-blocking nits via **`stewardkit nits add`** (pass **`--no-new-nits`** during a nit-clearing sweep so adding new nits fails closed).
 
 ### 4. Fix-by-Class Round
 
 If kept findings exist:
 1. **Fix all kept findings in one round** (never piecemeal); check `docs.findings` for repeats and fix the full class across the diff.
 2. **Coherence check** (`steward-orchestrate`): settle same-spot conflicts upfront; log under **"Same-spot choices"** in `docs.how_it_works`.
-3. **Failing tests first** under `tests.roots` for the class, fix it, update `docs.tests` + run `stewardkit check-tests` if parity enabled.
+3. **Failing tests first** under `tests.roots` for the class, fix it, run **`stewardkit check-tests --scaffold`** to stub new tests into `docs.tests` (replace placeholders with figure-free behavioral descriptions) and verify with `stewardkit check-tests` if parity enabled.
 4. **Never punt re-review findings** — fix same round; commit (push if `origin` exists) before re-review.
 
 ### 5. Fresh Re-Review & Exit
@@ -65,7 +65,7 @@ If kept findings exist:
 ### 6. Delivery & Final Cleanup
 
 Once clean with 0 open owner calls:
-1. **Findings & nits** *(skip findings if `light`/`""`)*: update `docs.findings` (`docs.timezone`/`docs.clock_format`; delete/archive `<branch-slug>.md` once merged), log nits in `<nits_dir>/<category>.md`, run `stewardkit nits archive` if resolved nits accumulate (optional `sync-nits.yml`), commit (push if `origin` exists).
+1. **Findings & nits** *(skip findings if `light`/`""`)*: stamp completion via **`stewardkit findings complete --summary "<summary>" [--merge-commit <sha>]`** (and archive completed history or archive/delete merged `<branch-slug>.md` via **`stewardkit findings archive [--keep-recent <n> | --delete]`**; fallback if CLI unavailable: update `docs.findings` manually with `docs.timezone`/`docs.clock_format`), log any remaining nits via **`stewardkit nits add`** (passing **`--no-new-nits`** during a nit-clearing sweep), run `stewardkit nits archive` if resolved nits accumulate (optional `sync-nits.yml`), commit (push if `origin` exists).
 2. **Deliver** (`git.delivery_mode`; git specialist if delegating):
    - **`pull-request`** (`standard`/`strict` default): verify `git remote` (else ask to add remote or use `direct-merge`), push `<branch>`, open/update PR -> `<default_branch>` via `--body-file <scratchpad>` (no `$(...)`) noting `git.merge_strategy`, delete `wip/<branch>`. **Never merge/bypass before required CI/status checks pass.**
    - **`direct-merge`** (`light`/configured): `git switch <default_branch>` (if `origin`: `git pull --ff-only origin <default_branch>`); **`no-ff`/`ff-only`:** `git merge --<strategy> <branch> && git branch -d <branch>`; **`squash`:** `git merge --squash <branch> && git commit -m "<msg>" && git branch -D <branch>`; if `origin`, `git push origin <default_branch> && git push origin --delete <branch>`.

@@ -40,6 +40,14 @@ from stewardkit.config import (
     write_user_config,
 )
 from stewardkit.doctor import has_failures, run_doctor
+from stewardkit.findings import (
+    FindingsActionResult,
+    FindingsError,
+    archive_findings,
+    complete_branch,
+    drop_finding,
+    record_finding,
+)
 from stewardkit.harnesses import HARNESS_SPECS, resolve_harness_paths
 from stewardkit.installer import (
     find_kit_root,
@@ -49,7 +57,7 @@ from stewardkit.installer import (
     uninstall_repo,
 )
 from stewardkit.markers import MarkerError
-from stewardkit.nits import NitsError, archive_nits, sync_nits_github
+from stewardkit.nits import NitsError, add_nit, archive_nits, sync_nits_github
 from stewardkit.scaffold_ci import ScaffoldCIError, scaffold_ci as run_scaffold_ci
 from stewardkit.skills import (
     DiffSkillRouting,
@@ -63,6 +71,8 @@ from stewardkit.test_parity import (
     SUPPORTED_LANGUAGE_SUMMARY,
     check_tests_parity,
     find_doc_reader_tests,
+    group_missing_tests_by_file,
+    render_missing_test_stubs,
 )
 
 
@@ -115,6 +125,19 @@ def _sanitize_terminal_text(text: str) -> str:
     cleaned = _LINE_BREAK_CTRL_RE.sub(" ", cleaned)
     cleaned = _DISALLOWED_TERMINAL_CTRL_RE.sub("", cleaned)
     return " ".join(cleaned.split())
+
+
+def _sanitize_multiline_terminal_text(text: str) -> str:
+    """Strip ANSI escapes, surrogates, and control chars while preserving LF newlines."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    cleaned_lines: list[str] = []
+    for line in lines:
+        c = _ANSI_ESCAPE_RE.sub("", line)
+        c = _sanitize_surrogates(c)
+        c = _LINE_BREAK_CTRL_RE.sub(" ", c)
+        c = _DISALLOWED_TERMINAL_CTRL_RE.sub("", c)
+        cleaned_lines.append(c)
+    return "\n".join(cleaned_lines)
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
@@ -443,6 +466,8 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
     try:
         if args.doc_readers_only and args.no_doc_reader_check:
             raise ValueError("cannot combine --doc-readers-only with --no-doc-reader-check")
+        if args.scaffold and args.doc_readers_only:
+            raise ValueError("cannot combine --scaffold with --doc-readers-only")
         repo = find_repo_root(Path(args.repo))
         docs_tests = args.tests_doc
         test_roots = _flatten_csv(args.test_roots)
@@ -529,40 +554,72 @@ def _cmd_check_tests(args: argparse.Namespace) -> int:
         return _emit_error("check-tests", exc, as_json=args.json)
 
     if args.json:
-        _emit_json(
-            {
-                "ok": report.ok,
-                "repo": str(repo),
-                "tests_doc": docs_tests,
-                "discovered": report.discovered_count,
-                "documented": report.documented_count,
-                "missing": list(report.missing),
-                "extra": list(report.extra),
-                "wrong_section": [
-                    {
-                        "name": ws.name,
-                        "actual_file": ws.actual_file,
-                        "documented_file": ws.documented_file,
-                        "doc_line": ws.doc_line,
-                    }
-                    for ws in report.wrong_section
-                ],
-                "duplicates": list(report.duplicates),
-                "doc_readers": [
-                    {
-                        "file": dr.file,
-                        "test_name": dr.test_name,
-                        "line": dr.line,
-                        "doc_ref": dr.doc_ref,
-                        "language": dr.language,
-                    }
-                    for dr in report.doc_readers
-                ],
-                "parse_errors": list(report.parse_errors),
-                "unsupported_test_files": list(report.unsupported_test_files),
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": report.ok,
+            "repo": str(repo),
+            "tests_doc": docs_tests,
+            "discovered": report.discovered_count,
+            "documented": report.documented_count,
+            "missing": list(report.missing),
+            "extra": list(report.extra),
+            "wrong_section": [
+                {
+                    "name": ws.name,
+                    "actual_file": ws.actual_file,
+                    "documented_file": ws.documented_file,
+                    "doc_line": ws.doc_line,
+                }
+                for ws in report.wrong_section
+            ],
+            "duplicates": list(report.duplicates),
+            "doc_readers": [
+                {
+                    "file": dr.file,
+                    "test_name": dr.test_name,
+                    "line": dr.line,
+                    "doc_ref": dr.doc_ref,
+                    "language": dr.language,
+                }
+                for dr in report.doc_readers
+            ],
+            "parse_errors": list(report.parse_errors),
+            "unsupported_test_files": list(report.unsupported_test_files),
+        }
+        if args.scaffold:
+            stubs = render_missing_test_stubs(report)
+            missing_by_file = group_missing_tests_by_file(report)
+            payload["scaffold_markdown"] = stubs
+            payload["missing_by_file"] = missing_by_file
+            _emit_json(payload)
+            if stubs:
+                return 0 if (not report.parse_errors and not report.doc_readers) else 1
+            return 0 if report.ok else 1
+        _emit_json(payload)
         return 0 if report.ok else 1
+
+    if args.scaffold:
+        stubs = render_missing_test_stubs(report)
+        if stubs:
+            print(_sanitize_multiline_terminal_text(stubs), end="")
+            if report.parse_errors or report.doc_readers:
+                err_summary = _sanitize_terminal_text(
+                    f"check-tests --scaffold completed with errors: "
+                    f"parse_errors={len(report.parse_errors)} doc_readers={len(report.doc_readers)}"
+                )
+                print(err_summary, file=sys.stderr)
+                return 1
+            return 0
+        _print_table([("INFO", "scaffold", "no missing tests to scaffold")])
+        if not report.ok:
+            err_summary = _sanitize_terminal_text(
+                f"check-tests --scaffold found non-missing parity issues: "
+                f"extra={len(report.extra)} wrong_section={len(report.wrong_section)} "
+                f"duplicates={len(report.duplicates)} doc_readers={len(report.doc_readers)} "
+                f"parse_errors={len(report.parse_errors)}"
+            )
+            print(err_summary, file=sys.stderr)
+            return 1
+        return 0
 
     summary = (
         f"discovered={report.discovered_count} documented={report.documented_count} "
@@ -701,6 +758,199 @@ def _cmd_check_bar(args: argparse.Namespace) -> int:
         rows.append(("FAIL", "parse_error", _sanitize_terminal_text(err)))
     _print_table(rows)
     return 0 if report.ok else 1
+
+
+def _cmd_nits_add(args: argparse.Namespace) -> int:
+    try:
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        res = add_nit(
+            Path(args.repo),
+            category=args.category,
+            location=args.location,
+            note=args.note,
+            status=args.status,
+            issue=args.issue,
+            branch=args.branch,
+            nits_dir=args.nits_dir,
+            no_new_nits=args.no_new_nits,
+            dry_run=args.dry_run,
+            home_dir=home_dir,
+        )
+    except (ConfigError, NitsError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("nits add", exc, as_json=args.json)
+
+    if args.json:
+        _emit_json(
+            {
+                "ok": True,
+                "category": res.category,
+                "file": res.file,
+                "status": res.status,
+                "issue": res.issue,
+                "location": res.location,
+                "note": res.note,
+                "timestamp": res.timestamp,
+                "rendered_row": res.rendered_row,
+                "created_file": res.created_file,
+                "written": res.written,
+                "dry_run": res.dry_run,
+                "mode": res.mode,
+                "state_mode": res.state_mode,
+            }
+        )
+        return 0
+
+    if res.mode == "global" and res.state_mode == "chat":
+        _print_table(
+            [
+                (
+                    "INFO",
+                    f"nits/{res.category}",
+                    _sanitize_terminal_text(
+                        f"global chat mode (not written) row={res.rendered_row}"
+                    ),
+                )
+            ]
+        )
+        return 0
+
+    prefix = "DRY-RUN" if res.dry_run else "PASS"
+    verb = "created" if res.created_file else "appended"
+    _print_table(
+        [
+            (
+                prefix,
+                _sanitize_terminal_text(res.file),
+                _sanitize_terminal_text(
+                    f"{verb} category={res.category} status={res.status} timestamp={res.timestamp}"
+                ),
+            )
+        ]
+    )
+    return 0
+
+
+def _emit_findings_result(command: str, res: FindingsActionResult, *, as_json: bool) -> int:
+    if as_json:
+        _emit_json(
+            {
+                "ok": True,
+                "action": res.action,
+                "mode": res.mode,
+                "state_mode": res.state_mode,
+                "storage_mode": res.storage_mode,
+                "file": res.file,
+                "archive_file": res.archive_file,
+                "branch": res.branch,
+                "finding_id": res.finding_id,
+                "status": res.status,
+                "timestamp": res.timestamp,
+                "created_file": res.created_file,
+                "updated_existing": res.updated_existing,
+                "archived_count": res.archived_count,
+                "deleted": res.deleted,
+                "written": res.written,
+                "dry_run": res.dry_run,
+                "rendered_markdown": res.rendered_markdown,
+                "detail": res.detail,
+            }
+        )
+        return 0
+
+    if res.storage_mode == "chat":
+        rows: list[tuple[str, str, str]] = [
+            ("INFO", command, _sanitize_terminal_text(res.detail or "global chat mode (not written)"))
+        ]
+        _print_table(rows)
+        if res.rendered_markdown:
+            print(_sanitize_multiline_terminal_text(res.rendered_markdown))
+        return 0
+
+    prefix = "DRY-RUN" if res.dry_run else "PASS"
+    label = _sanitize_terminal_text(res.file or command)
+    detail = _sanitize_terminal_text(res.detail)
+    _print_table([(prefix, label, detail)])
+    return 0
+
+
+def _cmd_findings_record(args: argparse.Namespace) -> int:
+    try:
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        res = record_finding(
+            Path(args.repo),
+            finding_id=args.finding_id,
+            status=args.status,
+            summary=args.summary,
+            triage=args.triage,
+            bar=args.bar,
+            branch=args.branch,
+            branch_status=args.branch_status,
+            step=args.step,
+            dry_run=args.dry_run,
+            home_dir=home_dir,
+        )
+    except (ConfigError, FindingsError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("findings record", exc, as_json=args.json)
+    return _emit_findings_result("findings_record", res, as_json=args.json)
+
+
+def _cmd_findings_drop(args: argparse.Namespace) -> int:
+    try:
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        res = drop_finding(
+            Path(args.repo),
+            finding_id=args.finding_id,
+            reason=args.reason,
+            summary=args.summary,
+            branch=args.branch,
+            dry_run=args.dry_run,
+            home_dir=home_dir,
+        )
+    except (ConfigError, FindingsError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("findings drop", exc, as_json=args.json)
+    return _emit_findings_result("findings_drop", res, as_json=args.json)
+
+
+def _cmd_findings_complete(args: argparse.Namespace) -> int:
+    try:
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        res = complete_branch(
+            Path(args.repo),
+            summary=args.summary,
+            branch=args.branch,
+            merge_commit=args.merge_commit,
+            dry_run=args.dry_run,
+            home_dir=home_dir,
+        )
+    except (ConfigError, FindingsError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("findings complete", exc, as_json=args.json)
+    return _emit_findings_result("findings_complete", res, as_json=args.json)
+
+
+def _cmd_findings_archive(args: argparse.Namespace) -> int:
+    try:
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
+        res = archive_findings(
+            Path(args.repo),
+            branch=args.branch,
+            delete=args.delete,
+            keep_recent=args.keep_recent,
+            dry_run=args.dry_run,
+            home_dir=home_dir,
+        )
+    except (ConfigError, FindingsError, ValueError, OSError, RuntimeError) as exc:
+        return _emit_error("findings archive", exc, as_json=args.json)
+    return _emit_findings_result("findings_archive", res, as_json=args.json)
 
 
 def _cmd_nits_archive(args: argparse.Namespace) -> int:
@@ -1983,6 +2233,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run only the universal doc-reader check without requiring .stewardkit.toml or docs/tests.md.",
     )
     p_tests.add_argument(
+        "--scaffold",
+        action="store_true",
+        help="Emit ready-to-paste docs/tests.md Markdown stubs for missing tests in source order.",
+    )
+    p_tests.add_argument(
         "--json",
         action="store_true",
         help="Output test parity results as JSON.",
@@ -2016,9 +2271,63 @@ def build_parser() -> argparse.ArgumentParser:
     # nits
     p_nits = sub.add_parser(
         "nits",
-        help="Archive resolved/closed categorized nits or sync them one-way to GitHub Issues.",
+        help="Log, archive, or one-way sync categorized nits to GitHub Issues.",
     )
     nits_sub = p_nits.add_subparsers(dest="nits_command", required=True)
+
+    p_nits_add = nits_sub.add_parser(
+        "add",
+        help="Deterministically append a GFM-escaped, timestamped nit to <nits_dir>/<category>.md.",
+    )
+    p_nits_add.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_nits_add.add_argument(
+        "--category",
+        required=True,
+        help="Nit category filename stem (e.g., style, wording, coverage, refactor, dx).",
+    )
+    p_nits_add.add_argument(
+        "--location",
+        required=True,
+        help="File or symbol location for the nit.",
+    )
+    p_nits_add.add_argument(
+        "--note",
+        required=True,
+        help="Concise description of the out-of-bar nit.",
+    )
+    p_nits_add.add_argument(
+        "--status",
+        default="Open",
+        help="Nit status (default: Open).",
+    )
+    p_nits_add.add_argument(
+        "--issue",
+        default="",
+        help="Optional GitHub issue link or #NN reference.",
+    )
+    p_nits_add.add_argument(
+        "--branch",
+        default=None,
+        help="Branch name for provenance suffix (default: auto-detected current git branch).",
+    )
+    p_nits_add.add_argument(
+        "--nits-dir",
+        default=None,
+        help="Relative nits directory override in Project Mode (default: [stewardkit.docs].nits_dir).",
+    )
+    p_nits_add.add_argument(
+        "--no-new-nits",
+        action="store_true",
+        help="Fail closed when adding new nits is forbidden (e.g., during a nit-clearing pass).",
+    )
+    p_nits_add.add_argument("--dry-run", action="store_true", help="Preview without writing.")
+    p_nits_add.add_argument("--home", help="Override user home directory.")
+    p_nits_add.add_argument(
+        "--json",
+        action="store_true",
+        help="Output nit add result as JSON.",
+    )
+    p_nits_add.set_defaults(func=_cmd_nits_add)
 
     p_nits_arch = nits_sub.add_parser(
         "archive",
@@ -2076,6 +2385,108 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output GitHub sync results as JSON.",
     )
     p_nits_gh.set_defaults(func=_cmd_nits_sync_github)
+
+    # findings
+    p_find = sub.add_parser(
+        "findings",
+        help="Deterministically record, drop, complete, or archive findings ledger entries.",
+    )
+    find_sub = p_find.add_subparsers(dest="findings_command", required=True)
+
+    p_find_rec = find_sub.add_parser(
+        "record",
+        help="Record or update a finding row in the configured findings ledger.",
+    )
+    p_find_rec.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_find_rec.add_argument("--id", dest="finding_id", required=True, help="Unique finding ID.")
+    p_find_rec.add_argument("--status", required=True, help="Finding status (never deletes rows).")
+    p_find_rec.add_argument("--summary", required=True, help="Concise finding summary.")
+    p_find_rec.add_argument("--triage", default="", help="Optional triage column value (e.g., Keep).")
+    p_find_rec.add_argument("--bar", default="", help="Optional Bar category column value.")
+    p_find_rec.add_argument(
+        "--branch",
+        default=None,
+        help="Branch name override (default: auto-detected current git branch).",
+    )
+    p_find_rec.add_argument(
+        "--branch-status",
+        default=None,
+        help="Optional status text to update in the Current Branch table.",
+    )
+    p_find_rec.add_argument(
+        "--step",
+        default=None,
+        help="Optional timestamped step heading to insert in the active branch section.",
+    )
+    p_find_rec.add_argument("--dry-run", action="store_true", help="Preview without writing.")
+    p_find_rec.add_argument("--home", help="Override user home directory.")
+    p_find_rec.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_find_rec.set_defaults(func=_cmd_findings_record)
+
+    p_find_drop = find_sub.add_parser(
+        "drop",
+        help="Mark a finding Dropped with a mandatory reason and timestamp (never deletes rows).",
+    )
+    p_find_drop.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_find_drop.add_argument("--id", dest="finding_id", required=True, help="Finding ID to mark Dropped.")
+    p_find_drop.add_argument("--reason", required=True, help="Mandatory reason for dropping the finding.")
+    p_find_drop.add_argument("--summary", default="", help="Optional summary override.")
+    p_find_drop.add_argument(
+        "--branch",
+        default=None,
+        help="Branch name override (default: auto-detected current git branch).",
+    )
+    p_find_drop.add_argument("--dry-run", action="store_true", help="Preview without writing.")
+    p_find_drop.add_argument("--home", help="Override user home directory.")
+    p_find_drop.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_find_drop.set_defaults(func=_cmd_findings_drop)
+
+    p_find_comp = find_sub.add_parser(
+        "complete",
+        help="Stamp branch completion with timestamp, optional merge commit SHA, and summary.",
+    )
+    p_find_comp.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_find_comp.add_argument("--summary", required=True, help="Completion summary for the branch.")
+    p_find_comp.add_argument(
+        "--branch",
+        default=None,
+        help="Branch name override (default: auto-detected current git branch).",
+    )
+    p_find_comp.add_argument(
+        "--merge-commit",
+        default="",
+        help="Optional hexadecimal merge commit SHA (7-64 hex chars).",
+    )
+    p_find_comp.add_argument("--dry-run", action="store_true", help="Preview without writing.")
+    p_find_comp.add_argument("--home", help="Override user home directory.")
+    p_find_comp.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_find_comp.set_defaults(func=_cmd_findings_complete)
+
+    p_find_arch = find_sub.add_parser(
+        "archive",
+        help="Archive completed branch history (single-file) or archive/delete a per-branch findings file.",
+    )
+    p_find_arch.add_argument("repo", nargs="?", default=".", help="Target repository directory.")
+    p_find_arch.add_argument(
+        "--branch",
+        default=None,
+        help="Branch name for per-branch findings directory mode (default: current git branch).",
+    )
+    p_find_arch.add_argument(
+        "--delete",
+        action="store_true",
+        help="Delete a per-branch findings file instead of moving to archive/ (rejected in single-file mode).",
+    )
+    p_find_arch.add_argument(
+        "--keep-recent",
+        type=int,
+        default=0,
+        help="Number of newest Completed Branches rows to retain in single-file mode (default: 0).",
+    )
+    p_find_arch.add_argument("--dry-run", action="store_true", help="Preview without writing.")
+    p_find_arch.add_argument("--home", help="Override user home directory.")
+    p_find_arch.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_find_arch.set_defaults(func=_cmd_findings_archive)
 
     # doctor
     p_doc = sub.add_parser(
