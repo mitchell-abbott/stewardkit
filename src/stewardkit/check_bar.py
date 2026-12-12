@@ -676,6 +676,15 @@ def _check_no_test_figures_gate(
         return CheckResult("no_test_figures_in_docs", "FAIL", str(exc)), []
 
     if not (contained.is_file() or contained.is_dir()):
+        if not cfg.bar.require_tests_doc_parity:
+            return (
+                CheckResult(
+                    "no_test_figures_in_docs",
+                    "PASS",
+                    f"skipped ({docs_tests} not present; bar.require_tests_doc_parity = false)",
+                ),
+                [],
+            )
         return (
             CheckResult("no_test_figures_in_docs", "WARN", f"{docs_tests} not found"),
             [],

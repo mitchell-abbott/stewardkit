@@ -432,7 +432,7 @@ def parse_nits_text(text: str, *, path: Path, rel_posix: str, category: str) -> 
 def parse_nits_file(path: Path, *, repo_root: Path) -> NitsFile:
     """Read and parse a contained nits Markdown file."""
     rel_posix = path.relative_to(repo_root).as_posix()
-    text = path.read_text(encoding="utf-8")
+    text = read_regular_utf8_bounded(path, nofollow=True)
     return parse_nits_text(text, path=path, rel_posix=rel_posix, category=path.stem)
 
 
@@ -568,26 +568,128 @@ def _category_title(category: str) -> str:
     return category.replace("-", " ").replace("_", " ").title()
 
 
+@dataclass(frozen=True)
+class _NitsTarget:
+    """Resolved nits storage target and containment roots for Project or Global External Mode."""
+
+    repo_root: Path
+    containment_root: Path
+    label_root: Path
+    nits_dir_label: str
+    abs_dir: Path
+    ext_root: Path | None
+    write_err_cls: type[Exception]
+
+
+def _resolve_nits_target_for_command(
+    repo_root: Path,
+    *,
+    nits_dir: str | None = None,
+    home_dir: Path | None = None,
+) -> _NitsTarget:
+    """Resolve effective config mode (`project`, `global`, `excluded`) and safe nits storage target."""
+    try:
+        root = resolve_path_strict_cycles(Path(repo_root).expanduser())
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError(f"unable to resolve repository directory {repo_root}: {exc}") from exc
+    if not root.exists():
+        raise ConfigError(f"repository directory does not exist: {repo_root}")
+    if not root.is_dir():
+        raise ConfigError(f"repository path is not a directory: {root}")
+
+    cfg, _sources = resolve_config_with_sources(root, home_dir=home_dir)
+    if cfg.mode == "excluded":
+        raise NitsError("directory is excluded by user config (projectless.exclude_paths)")
+
+    if cfg.mode == "global":
+        if nits_dir is not None:
+            raise NitsError("--nits-dir cannot be used in Global Mode (zero-footprint)")
+        if cfg.projectless.state_mode == "chat":
+            raise NitsError(
+                "Global Mode state_mode = 'chat' keeps nits in chat only (zero-footprint); "
+                "set projectless.state_mode = 'external' or initialize .stewardkit.toml to archive/sync nits"
+            )
+        state_base = external_state_base(home_dir=home_dir)
+        ext_root = external_state_dir(root, home=home_dir)
+        abs_dir = _assert_contained_maybe_uncreated(
+            ext_root / "nits",
+            ext_root,
+            anchor=state_base,
+            error_cls=NitsError,
+        )
+        if abs_dir.exists() and not abs_dir.is_dir():
+            raise ConfigError(f"external nits path is not a directory: {abs_dir}")
+        return _NitsTarget(
+            repo_root=root,
+            containment_root=state_base,
+            label_root=abs_dir.parent,
+            nits_dir_label=str(abs_dir),
+            abs_dir=abs_dir,
+            ext_root=ext_root,
+            write_err_cls=NitsError,
+        )
+
+    if nits_dir is not None:
+        rel_dir = _validate_rel_path(nits_dir, "nits_dir")
+    else:
+        if not cfg.docs.nits_dir:
+            raise ConfigError(
+                "docs.nits_dir is disabled in .stewardkit.toml; pass --nits-dir to specify a directory"
+            )
+        rel_dir = _validate_rel_path(cfg.docs.nits_dir, "docs.nits_dir")
+
+    abs_dir = assert_contained_path(root / rel_dir, root, allow_symlinks=False)
+    if abs_dir.exists() and not abs_dir.is_dir():
+        raise ConfigError(f"nits_dir path is not a directory: {rel_dir}")
+    return _NitsTarget(
+        repo_root=root,
+        containment_root=root,
+        label_root=root,
+        nits_dir_label=rel_dir,
+        abs_dir=abs_dir,
+        ext_root=None,
+        write_err_cls=ConfigError,
+    )
+
+
 def archive_nits(
     repo_root: Path,
     *,
     nits_dir: str | None = None,
     dry_run: bool = False,
+    home_dir: Path | None = None,
 ) -> ArchiveResult:
     """Move resolved/closed rows from `<nits_dir>/<cat>.md` into `<nits_dir>/archive/<cat>.md`."""
-    root, rel_dir, abs_dir = _resolve_repo_and_nits_dir(repo_root, nits_dir=nits_dir)
-    result = ArchiveResult(nits_dir=rel_dir, dry_run=dry_run)
+    target = _resolve_nits_target_for_command(
+        repo_root,
+        nits_dir=nits_dir,
+        home_dir=home_dir,
+    )
+    abs_dir = target.abs_dir
+    result = ArchiveResult(nits_dir=target.nits_dir_label, dry_run=dry_run)
     if not abs_dir.exists():
         return result
 
-    active_paths = discover_nits_files(root, abs_dir, include_archive=False)
+    active_paths = discover_nits_files(target.containment_root, abs_dir, include_archive=False)
     archive_raw = abs_dir / "archive"
-    archive_dir = assert_contained_path(archive_raw, root, allow_symlinks=False)
+    if target.ext_root is not None:
+        archive_dir = _assert_contained_maybe_uncreated(
+            archive_raw,
+            target.ext_root,
+            anchor=target.containment_root,
+            error_cls=NitsError,
+        )
+    else:
+        archive_dir = assert_contained_path(
+            archive_raw,
+            target.containment_root,
+            allow_symlinks=False,
+        )
     if archive_dir.exists() and not archive_dir.is_dir():
-        raise ConfigError(f"nits archive path is not a directory: {rel_dir}/archive")
+        raise ConfigError(f"nits archive path is not a directory: {target.nits_dir_label}/archive")
 
     for fpath in active_paths:
-        active = parse_nits_file(fpath, repo_root=root)
+        active = parse_nits_file(fpath, repo_root=target.label_root)
         kept: list[NitRow] = []
         to_archive: list[NitRow] = []
         for row in active.rows:
@@ -601,12 +703,24 @@ def archive_nits(
         if not to_archive:
             continue
 
-        arch_path = assert_contained_path(archive_dir / fpath.name, root, allow_symlinks=False)
-        arch_rel = arch_path.relative_to(root).as_posix()
+        if target.ext_root is not None:
+            arch_path = _assert_contained_maybe_uncreated(
+                archive_dir / fpath.name,
+                target.ext_root,
+                anchor=target.containment_root,
+                error_cls=NitsError,
+            )
+        else:
+            arch_path = assert_contained_path(
+                archive_dir / fpath.name,
+                target.containment_root,
+                allow_symlinks=False,
+            )
+        arch_rel = arch_path.relative_to(target.label_root).as_posix()
         if arch_path.exists():
             if not arch_path.is_file():
                 raise ConfigError(f"archive target is not a file: {arch_rel}")
-            archive_doc = parse_nits_file(arch_path, repo_root=root)
+            archive_doc = parse_nits_file(arch_path, repo_root=target.label_root)
             if not archive_doc.has_table:
                 raise ConfigError(f"existing archive file has no valid nits table: {arch_rel}")
         else:
@@ -686,8 +800,23 @@ def archive_nits(
 
         if not dry_run:
             if archive_changed:
-                _mkdir_contained_no_symlinks(archive_dir, anchor=root, error_cls=ConfigError)
-                _atomic_write_text(arch_path, render_nits_file(archive_doc, force_issue_col=force_archive_four))
+                _mkdir_contained_no_symlinks(
+                    archive_dir,
+                    anchor=target.containment_root,
+                    error_cls=target.write_err_cls,
+                )
+                if _is_symlink_or_junction(arch_path):
+                    raise target.write_err_cls(
+                        f"refusing to write symlink or junction: {arch_path}"
+                    )
+                _atomic_write_text(
+                    arch_path,
+                    render_nits_file(archive_doc, force_issue_col=force_archive_four),
+                )
+            if _is_symlink_or_junction(fpath):
+                raise target.write_err_cls(
+                    f"refusing to write symlink or junction: {fpath}"
+                )
             _atomic_write_text(fpath, render_nits_file(active))
 
     return result
@@ -830,21 +959,31 @@ def sync_nits_github(
     no_write: bool = False,
     dry_run: bool = False,
     runner: CommandRunner | None = None,
+    home_dir: Path | None = None,
 ) -> SyncGithubResult:
     """One-way sync categorized nits Markdown tables to GitHub Issues via `gh`."""
-    root, rel_dir, abs_dir = _resolve_repo_and_nits_dir(repo_root, nits_dir=nits_dir)
+    target = _resolve_nits_target_for_command(
+        repo_root,
+        nits_dir=nits_dir,
+        home_dir=home_dir,
+    )
+    root = target.repo_root
     run = runner or _default_runner
     owner_repo = resolve_github_repo(root, github_repo=github_repo, runner=run)
 
     result = SyncGithubResult(
         github_repo=owner_repo,
-        nits_dir=rel_dir,
+        nits_dir=target.nits_dir_label,
         dry_run=dry_run,
         no_write=no_write,
     )
 
-    paths = discover_nits_files(root, abs_dir, include_archive=include_archive)
-    parsed_files = [parse_nits_file(p, repo_root=root) for p in paths]
+    paths = discover_nits_files(
+        target.containment_root,
+        target.abs_dir,
+        include_archive=include_archive,
+    )
+    parsed_files = [parse_nits_file(p, repo_root=target.label_root) for p in paths]
     if not any(nf.rows for nf in parsed_files):
         return result
 
@@ -986,6 +1125,10 @@ def sync_nits_github(
     def _flush_file(nf: NitsFile) -> None:
         if no_write or dry_run:
             return
+        if _is_symlink_or_junction(nf.path):
+            raise target.write_err_cls(
+                f"refusing to write symlink or junction: {nf.path}"
+            )
         _atomic_write_text(nf.path, render_nits_file(nf))
         if nf.rel_posix not in result.files_updated:
             result.files_updated.append(nf.rel_posix)

@@ -235,6 +235,7 @@ class SweepPrepReport:
     specialist_routing: DiffSkillRouting | None = None
     test_result: TestRunResult | None = None
     prescreen_findings: list[PrescreenFinding] = field(default_factory=list)
+    orchestration_mode: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -279,6 +280,7 @@ class BaselineSweepReport:
     performance_audit_enabled: bool = True
     performance_audit_required: bool = False
     performance_domains: list[str] = field(default_factory=list)
+    orchestration_mode: str = "auto"
 
 
 def _validate_base_ref(ref: str, *, label: str = "base ref") -> str:
@@ -1060,6 +1062,60 @@ def _format_changed_file_bullet(cf: ChangedFile) -> str:
     return f"- {status_code} {_render_inline_code(cf.path)}"
 
 
+def _render_specialist_bindings_lines(sr: DiffSkillRouting) -> list[str]:
+    """Render specialist bindings table and mode-aware pause/advisory lines."""
+    out: list[str] = []
+    if sr.orchestration_mode == "single-agent":
+        out.append(
+            "_Advisory only (`orchestration_mode = single-agent`): subagent delegation "
+            "is inactive; specialist binding and pause checks are not required._"
+        )
+        out.append("")
+    if sr.domains:
+        out.append("| Domain | Matched Specialist | Path | Score |")
+        out.append("| --- | --- | --- | --- |")
+        for dom in sr.domains:
+            if dom.matched:
+                top = dom.matches[0]
+                spec_cell = _escape_md_cell(_render_inline_code(top.skill.name))
+                path_cell = _escape_md_cell(_render_inline_code(str(top.skill.path)))
+                score_cell = f"{top.score:.2f}"
+            else:
+                spec_cell = "_unmatched_"
+                path_cell = "_none_"
+                score_cell = "-"
+            out.append(
+                f"| {_escape_md_cell(_render_inline_code(dom.domain))} "
+                f"| {spec_cell} | {path_cell} | {score_cell} |"
+            )
+        if sr.unmatched_domains:
+            unmatched_csv = ", ".join(_render_inline_code(d) for d in sr.unmatched_domains)
+            out.append("")
+            if sr.pause_required and sr.orchestration_mode != "single-agent":
+                if sr.orchestration_mode == "auto":
+                    pause_msg = (
+                        f"- **Pause Required (when delegating):** `require_specialist_skills = true` "
+                        f"with unmatched domain(s): {unmatched_csv} "
+                        "(not required under Phased Single-Agent Fallback if harness lacks subagents)."
+                    )
+                else:
+                    pause_msg = (
+                        f"- **Pause Required:** `require_specialist_skills = true` with "
+                        f"unmatched domain(s): {unmatched_csv}."
+                    )
+                if sr.recommended_specialist_catalog:
+                    pause_msg += (
+                        " Recommended catalog: "
+                        + _render_inline_code(sr.recommended_specialist_catalog)
+                    )
+                out.append(pause_msg)
+            else:
+                out.append(f"- **Unmatched Domains:** {unmatched_csv}")
+    else:
+        out.append("_No reviewable domains inferred._")
+    return out
+
+
 def render_handoff_bundle(
     *,
     mode: str,
@@ -1090,6 +1146,7 @@ def render_handoff_bundle(
     specialist_routing: DiffSkillRouting | None = None,
     test_result: TestRunResult | None = None,
     prescreen_findings: Sequence[PrescreenFinding] = (),
+    orchestration_mode: str = "auto",
 ) -> str:
     """Render the self-contained Frozen Review Handoff Bundle Markdown document."""
     safe_diff_text = redact_secrets_in_text(diff_text)
@@ -1101,6 +1158,7 @@ def render_handoff_bundle(
         "> Do not attempt to read .git/; the complete frozen diff is provided below.",
         "",
         f"- **Mode:** {_render_inline_code(mode)}",
+        f"- **Orchestration Mode:** {_render_inline_code(orchestration_mode)}",
         f"- **Branch:** {_render_inline_code(branch)}",
         f"- **Base:** {_render_inline_code(base_ref)} at {_render_inline_code(base_sha)}",
         f"- **HEAD:** {_render_inline_code(head_sha)}",
@@ -1207,43 +1265,7 @@ def render_handoff_bundle(
 
     if specialist_routing is not None:
         lines.extend(["", "## Recommended Specialist Bindings", ""])
-        if specialist_routing.domains:
-            lines.append("| Domain | Matched Specialist | Path | Score |")
-            lines.append("| --- | --- | --- | --- |")
-            for dom in specialist_routing.domains:
-                if dom.matched:
-                    top = dom.matches[0]
-                    spec_cell = _escape_md_cell(_render_inline_code(top.skill.name))
-                    path_cell = _escape_md_cell(_render_inline_code(str(top.skill.path)))
-                    score_cell = f"{top.score:.2f}"
-                else:
-                    spec_cell = "_unmatched_"
-                    path_cell = "_none_"
-                    score_cell = "-"
-                lines.append(
-                    f"| {_escape_md_cell(_render_inline_code(dom.domain))} "
-                    f"| {spec_cell} | {path_cell} | {score_cell} |"
-                )
-            if specialist_routing.unmatched_domains:
-                unmatched_csv = ", ".join(
-                    _render_inline_code(d) for d in specialist_routing.unmatched_domains
-                )
-                lines.append("")
-                if specialist_routing.pause_required:
-                    pause_msg = (
-                        f"- **Pause Required:** `require_specialist_skills = true` with "
-                        f"unmatched domain(s): {unmatched_csv}."
-                    )
-                    if specialist_routing.recommended_specialist_catalog:
-                        pause_msg += (
-                            " Recommended catalog: "
-                            + _render_inline_code(specialist_routing.recommended_specialist_catalog)
-                        )
-                    lines.append(pause_msg)
-                else:
-                    lines.append(f"- **Unmatched Domains:** {unmatched_csv}")
-        else:
-            lines.append("_No reviewable domains inferred._")
+        lines.extend(_render_specialist_bindings_lines(specialist_routing))
 
     if test_result is not None:
         lines.extend(["", "## Verification & Test Run", ""])
@@ -1955,6 +1977,8 @@ def prepare_sweep(
             performance_sensitive=performance_audit_required,
             performance_files=perf_files,
             include_code_review=True,
+            include_git_workflow=(cfg.orchestration_mode != "single-agent"),
+            include_triage=(cfg.orchestration_mode != "single-agent" and cfg.profile != "light"),
             limit=3,
             base_ref=effective_base,
         )
@@ -1988,6 +2012,7 @@ def prepare_sweep(
         specialist_routing=specialist_routing,
         test_result=test_result,
         prescreen_findings=prescreen_findings,
+        orchestration_mode=cfg.orchestration_mode,
     )
 
     bundle_path: Path | None = None
@@ -2030,6 +2055,7 @@ def prepare_sweep(
         specialist_routing=specialist_routing,
         test_result=test_result,
         prescreen_findings=prescreen_findings,
+        orchestration_mode=cfg.orchestration_mode,
     )
 
 
@@ -2141,6 +2167,7 @@ def render_baseline_bundle(
     security_audit_enabled: bool = True,
     performance_audit_enabled: bool = True,
     performance_audit_required: bool = False,
+    orchestration_mode: str = "auto",
 ) -> str:
     """Render the self-contained Baseline Whole-Repo Sweep Bundle Markdown document."""
     wt_label = "clean" if not dirty else f"dirty ({len(dirty_files)} paths)"
@@ -2160,6 +2187,7 @@ def render_baseline_bundle(
         "> Do not attempt to read .git/; review only the assigned chunk files listed below.",
         "",
         f"- **Mode:** {_render_inline_code(mode)}",
+        f"- **Orchestration Mode:** {_render_inline_code(orchestration_mode)}",
         f"- **Branch:** {_render_inline_code(branch)}",
         f"- **HEAD:** {_render_inline_code(head_sha)}",
         f"- **Working Tree:** {wt_label}",
@@ -2331,45 +2359,7 @@ def render_baseline_bundle(
                     )
             if chunk.specialist_routing is not None:
                 lines.extend(["", "#### Recommended Specialist Bindings", ""])
-                if chunk.specialist_routing.domains:
-                    lines.append("| Domain | Matched Specialist | Path | Score |")
-                    lines.append("| --- | --- | --- | --- |")
-                    for dom in chunk.specialist_routing.domains:
-                        if dom.matched:
-                            top = dom.matches[0]
-                            spec_cell = _escape_md_cell(_render_inline_code(top.skill.name))
-                            path_cell = _escape_md_cell(_render_inline_code(str(top.skill.path)))
-                            score_cell = f"{top.score:.2f}"
-                        else:
-                            spec_cell = "_unmatched_"
-                            path_cell = "_none_"
-                            score_cell = "-"
-                        lines.append(
-                            f"| {_escape_md_cell(_render_inline_code(dom.domain))} "
-                            f"| {spec_cell} | {path_cell} | {score_cell} |"
-                        )
-                    if chunk.specialist_routing.unmatched_domains:
-                        unmatched_csv = ", ".join(
-                            _render_inline_code(d) for d in chunk.specialist_routing.unmatched_domains
-                        )
-                        lines.append("")
-                        if chunk.specialist_routing.pause_required:
-                            pause_msg = (
-                                f"- **Pause Required:** `require_specialist_skills = true` with "
-                                f"unmatched domain(s): {unmatched_csv}."
-                            )
-                            if chunk.specialist_routing.recommended_specialist_catalog:
-                                pause_msg += (
-                                    " Recommended catalog: "
-                                    + _render_inline_code(
-                                        chunk.specialist_routing.recommended_specialist_catalog
-                                    )
-                                )
-                            lines.append(pause_msg)
-                        else:
-                            lines.append(f"- **Unmatched Domains:** {unmatched_csv}")
-                else:
-                    lines.append("_No reviewable domains inferred._")
+                lines.extend(_render_specialist_bindings_lines(chunk.specialist_routing))
 
             lines.extend(["", "#### Assigned Files", ""])
             for rel_path in chunk.files:
@@ -2672,6 +2662,8 @@ def prepare_baseline_sweep(
                 performance_sensitive=chunk_perf_required,
                 performance_files=perf_files,
                 include_code_review=True,
+                include_git_workflow=False,
+                include_triage=False,
                 limit=3,
                 _query_cache=query_cache,
             )
@@ -2725,6 +2717,7 @@ def prepare_baseline_sweep(
         security_audit_enabled=security_audit_enabled,
         performance_audit_enabled=performance_audit_enabled,
         performance_audit_required=overall_performance_required,
+        orchestration_mode=cfg.orchestration_mode,
     )
 
     bundle_path: Path | None = None
@@ -2754,4 +2747,5 @@ def prepare_baseline_sweep(
         performance_audit_enabled=performance_audit_enabled,
         performance_audit_required=overall_performance_required,
         performance_domains=baseline_performance_domains,
+        orchestration_mode=cfg.orchestration_mode,
     )
