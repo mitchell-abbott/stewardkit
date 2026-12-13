@@ -47,6 +47,12 @@ var (
 		`((?:https?|postgres(?:ql)?|mysql|redis(?:s)?|mongodb(?:\+srv)?|amqps?)://)` +
 			`([A-Za-z0-9._%+-]{1,64}):([^/\s@"'` + "`" + `<>]{8,512})@([A-Za-z0-9.-]{1,128})`,
 	)
+	// urlUserinfoSubprocessRE strips any URL userinfo (including short <8-char passwords,
+	// user-only tokens, email-style usernames like alice@corp.com:pass, and passwords
+	// containing '@') from subprocess error output using linear-time RE2 matching.
+	urlUserinfoSubprocessRE = regexp.MustCompile(
+		`([A-Za-z][A-Za-z0-9+.-]{0,31}://)([^\s/?#"'` + "`" + `<>]+)@([A-Za-z0-9.\[\]-])`,
+	)
 	templateVarBodyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`)
 )
 
@@ -553,6 +559,21 @@ func redactPEMLineWithCutoff(rawLine string, inPEMBody bool, lineCutoff int) (st
 func RedactSecretsInText(text string) string {
 	out, _ := redactSecretsInTextWithCutoff(text, -1)
 	return out
+}
+
+// SanitizeSubprocessErrorText strips URL userinfo credentials (including short
+// passwords, user-only tokens, email-style usernames, and passwords containing '@')
+// and redacts all detected secrets (tokens, PEM private key blocks, etc.) from
+// subprocess error output in strictly linear O(N) time.
+func SanitizeSubprocessErrorText(text string) string {
+	if text == "" {
+		return ""
+	}
+	cleaned := text
+	if strings.Contains(cleaned, "://") && strings.Contains(cleaned, "@") {
+		cleaned = urlUserinfoSubprocessRE.ReplaceAllString(cleaned, "${1}***REDACTED***@${3}")
+	}
+	return RedactSecretsInText(cleaned)
 }
 
 // redactSecretsInTextWithCutoff redacts secrets in text and, when cutoff >= 0, tracks the

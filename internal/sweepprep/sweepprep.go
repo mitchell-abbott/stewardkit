@@ -333,7 +333,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 func redactTestRunResult(tr *TestRunResult) *TestRunResult {
 	cmd := make([]string, len(tr.Command))
 	for i, arg := range tr.Command {
-		cmd[i] = prescreens.RedactSecretsInText(arg)
+		cmd[i] = prescreens.SanitizeSubprocessErrorText(arg)
 	}
 	var ec *int
 	if tr.ExitCode != nil {
@@ -346,7 +346,7 @@ func redactTestRunResult(tr *TestRunResult) *TestRunResult {
 		Passed:        tr.Passed,
 		TimedOut:      tr.TimedOut,
 		DurationSec:   tr.DurationSec,
-		OutputExcerpt: prescreens.RedactSecretsInText(tr.OutputExcerpt),
+		OutputExcerpt: prescreens.SanitizeSubprocessErrorText(tr.OutputExcerpt),
 		Truncated:     tr.Truncated,
 	}
 }
@@ -410,11 +410,11 @@ func validateBaseRef(ref, label string) (string, error) {
 
 func gitErrDetail(res gitutil.RunResult, err error) string {
 	if s := strings.TrimSpace(res.Stderr); s != "" {
-		return s
+		return prescreens.SanitizeSubprocessErrorText(s)
 	}
 	if res.ExitCode == -1 {
 		if errors.Is(err, gitutil.ErrOutputTooLarge) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return err.Error()
+			return prescreens.SanitizeSubprocessErrorText(err.Error())
 		}
 		return "git unavailable"
 	}
@@ -1088,25 +1088,32 @@ func collectInteractionRefs(
 	return refs, nil
 }
 
-func truncateTailUTF8(data []byte, maxBytes int, alreadyTruncated bool) (string, bool) {
-	var tail []byte
-	wasTruncated := alreadyTruncated
-	if len(data) > maxBytes {
-		tail = data[len(data)-maxBytes:]
-		wasTruncated = true
-	} else {
-		tail = data
-	}
-	if wasTruncated && len(tail) > 0 {
+func sanitizeAndTruncateTailUTF8(data []byte, maxBytes int, alreadyTruncated bool, headDropped bool) (string, bool) {
+	wasTruncated := alreadyTruncated || len(data) > maxBytes
+	if headDropped && len(data) > 0 {
 		skip := 0
-		for skip < 3 && skip < len(tail) && (tail[skip]&0xC0) == 0x80 {
+		for skip < 3 && skip < len(data) && (data[skip]&0xC0) == 0x80 {
+			skip++
+		}
+		if skip > 0 {
+			data = data[skip:]
+		}
+	}
+	decoded := decodeUTF8Replace(data)
+	redacted := prescreens.SanitizeSubprocessErrorText(decoded)
+	if len(redacted) > maxBytes {
+		tail := redacted[len(redacted)-maxBytes:]
+		skip := 0
+		for skip < 3 && skip < len(tail) && !utf8.RuneStart(tail[skip]) {
 			skip++
 		}
 		if skip > 0 {
 			tail = tail[skip:]
 		}
+		redacted = tail
+		wasTruncated = true
 	}
-	return decodeUTF8Replace(tail), wasTruncated
+	return redacted, wasTruncated
 }
 
 // splitTestCmd splits a `--test-cmd` string into argv without invoking a shell,
@@ -1216,6 +1223,7 @@ type tailBuffer struct {
 	bufferedBytes   int
 	totalBytes      int
 	streamTruncated bool
+	minKeep         int
 	maxKeep         int
 }
 
@@ -1233,26 +1241,32 @@ func (tb *tailBuffer) writeChunk(p []byte) {
 	}
 	tb.chunks = append(tb.chunks, cp)
 	tb.bufferedBytes += len(cp)
-	for tb.bufferedBytes > tb.maxKeep && len(tb.chunks) > 1 {
+	minKeep := tb.minKeep
+	if minKeep <= 0 {
+		minKeep = tb.maxKeep
+	}
+	for len(tb.chunks) > 1 && tb.bufferedBytes > tb.maxKeep && tb.bufferedBytes-len(tb.chunks[0]) >= minKeep {
 		dropped := tb.chunks[0]
 		tb.chunks = tb.chunks[1:]
 		tb.bufferedBytes -= len(dropped)
 	}
-	if tb.bufferedBytes > tb.maxKeep && len(tb.chunks) == 1 {
-		only := tb.chunks[0]
-		tb.chunks[0] = only[len(only)-tb.maxKeep:]
-		tb.bufferedBytes = len(tb.chunks[0])
+	if tb.bufferedBytes > tb.maxKeep && len(tb.chunks) > 0 {
+		excess := tb.bufferedBytes - tb.maxKeep
+		if excess < len(tb.chunks[0]) {
+			tb.chunks[0] = tb.chunks[0][excess:]
+			tb.bufferedBytes -= excess
+		}
 	}
 }
 
-func (tb *tailBuffer) snapshot() ([]byte, bool) {
+func (tb *tailBuffer) snapshot() ([]byte, bool, bool) {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 	out := make([]byte, 0, tb.bufferedBytes)
 	for _, c := range tb.chunks {
 		out = append(out, c...)
 	}
-	return out, tb.streamTruncated
+	return out, tb.streamTruncated, tb.totalBytes > tb.bufferedBytes
 }
 
 func runOptInTests(
@@ -1288,7 +1302,7 @@ func runOptInTests(
 	pr, pw, pipeErr := os.Pipe()
 	if pipeErr != nil {
 		return nil, checks.CheckResult{}, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to execute test command %s: %v", checkbar.PythonReprString(argv[0]), pipeErr),
+			Msg: fmt.Sprintf("unable to execute test command %s: %s", checkbar.PythonReprString(prescreens.SanitizeSubprocessErrorText(argv[0])), prescreens.SanitizeSubprocessErrorText(pipeErr.Error())),
 			Err: pipeErr,
 		}
 	}
@@ -1299,14 +1313,20 @@ func runOptInTests(
 		_ = pr.Close()
 		_ = pw.Close()
 		return nil, checks.CheckResult{}, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to execute test command %s: %v", checkbar.PythonReprString(argv[0]), err),
+			Msg: fmt.Sprintf("unable to execute test command %s: %s", checkbar.PythonReprString(prescreens.SanitizeSubprocessErrorText(argv[0])), prescreens.SanitizeSubprocessErrorText(err.Error())),
 			Err: err,
 		}
 	}
 	// Close write end in parent so EOF fires when child (and its descendants) exit.
 	_ = pw.Close()
 
-	tb := &tailBuffer{maxKeep: maxTestOutputBytes + 4096}
+	// Keep at least 4 KiB of lookback ahead of the 16 KiB tail boundary (bounded
+	// at 24 KiB) so secrets straddling the 16 KiB boundary are fully visible to
+	// SanitizeSubprocessErrorText before tail-truncation.
+	tb := &tailBuffer{
+		minKeep: maxTestOutputBytes + 4096,
+		maxKeep: maxTestOutputBytes + 8192,
+	}
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
@@ -1378,10 +1398,9 @@ func runOptInTests(
 		_ = pr.Close()
 	}
 
-	combined, wasStreamTrunc := tb.snapshot()
+	combined, wasStreamTrunc, headDropped := tb.snapshot()
 	durationSec := math.Round(time.Since(t0).Seconds()*1000) / 1000
-	excerpt, truncated := truncateTailUTF8(combined, maxTestOutputBytes, wasStreamTrunc)
-	excerpt = prescreens.RedactSecretsInText(excerpt)
+	excerpt, truncated := sanitizeAndTruncateTailUTF8(combined, maxTestOutputBytes, wasStreamTrunc, headDropped)
 
 	res := &TestRunResult{
 		Command:       argv,
@@ -1393,7 +1412,7 @@ func runOptInTests(
 		Truncated:     truncated,
 	}
 
-	cmdLabel := prescreens.RedactSecretsInText(strings.Join(argv, " "))
+	cmdLabel := prescreens.SanitizeSubprocessErrorText(strings.Join(argv, " "))
 	var detail string
 	switch {
 	case timedOut:

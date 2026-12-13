@@ -575,7 +575,7 @@ func renderTestRunSection(tr *TestRunResult) []string {
 			exitLabel = "None"
 		}
 	}
-	cmdStr := prescreens.RedactSecretsInText(strings.Join(tr.Command, " "))
+	cmdStr := prescreens.SanitizeSubprocessErrorText(strings.Join(tr.Command, " "))
 	lines := []string{
 		fmt.Sprintf("- **Command:** %s", renderInlineCode(cmdStr)),
 		fmt.Sprintf("- **Status:** %s (exit `%s`, %.2fs)", renderInlineCode(statusLabel), exitLabel, tr.DurationSec),
@@ -585,7 +585,7 @@ func renderTestRunSection(tr *TestRunResult) []string {
 	}
 	lines = append(lines, "")
 	if tr.OutputExcerpt != "" {
-		safeExcerpt := prescreens.RedactSecretsInText(tr.OutputExcerpt)
+		safeExcerpt := prescreens.SanitizeSubprocessErrorText(tr.OutputExcerpt)
 		lines = append(lines, renderFencedBlock(safeExcerpt, "text"))
 	} else {
 		lines = append(lines, "_No command output._")

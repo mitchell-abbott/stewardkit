@@ -1070,11 +1070,11 @@ func parsePorcelainChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) 
 
 func gitErrDetail(res gitutil.RunResult, err error) string {
 	if s := strings.TrimSpace(res.Stderr); s != "" {
-		return s
+		return prescreens.SanitizeSubprocessErrorText(s)
 	}
 	if res.ExitCode == -1 {
 		if errors.Is(err, gitutil.ErrOutputTooLarge) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return err.Error()
+			return prescreens.SanitizeSubprocessErrorText(err.Error())
 		}
 		return "git unavailable"
 	}

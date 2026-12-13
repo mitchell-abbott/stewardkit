@@ -1478,7 +1478,10 @@ func TestCheckDelivery_RedactsSecretsAndURLUserinfoInErrors(t *testing.T) {
 		t.Fatalf("compactErrorText leaked partial token prefix across truncation boundary: %q", compacted)
 	}
 
-	// 4. gitErrDetail redacts PATs and URL userinfo (including short password and user-only token)
+	// 4. gitErrDetail redacts PATs and URL userinfo (including short password, user-only token,
+	//    email-style username, and '@'-in-password URLs).
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
 	gitMsg := gitErrDetail(gitutil.RunResult{
 		ExitCode: 128,
 		Stderr: "fatal: could not read from https://user:" + shortPass + "@github.com/o/r.git " +
@@ -1492,6 +1495,41 @@ func TestCheckDelivery_RedactsSecretsAndURLUserinfoInErrors(t *testing.T) {
 	if !strings.Contains(gitMsg, "https://***REDACTED***@github.com/o/r.git") ||
 		!strings.Contains(gitMsg, "https://***REDACTED***@internal.git/repo.git") {
 		t.Fatalf("expected URL userinfo stripped in gitErrDetail, got %q", gitMsg)
+	}
+
+	// 5. Email-style username and '@'-in-password URLs are redacted in both gh errors and gitErrDetail
+	repAt, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner: staticGhRunner(1, "",
+			"fatal: auth failed for https://alice@corp.com:"+emailPass+"@github.com/org/repo.git "+
+				"and https://user:"+atPass+"@github.com/org/repo.git"),
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery @-userinfo err: %v", err)
+	}
+	ciAt := checksByName(repAt.Checks)["ci_checks"]
+	for _, secret := range []string{"alice@corp.com", emailPass, atPass, "user:p@"} {
+		if strings.Contains(ciAt.Detail, secret) {
+			t.Fatalf("ci_checks.Detail leaked @-userinfo secret %q: %q", secret, ciAt.Detail)
+		}
+	}
+	if strings.Count(ciAt.Detail, "https://***REDACTED***@github.com/org/repo.git") != 2 {
+		t.Fatalf("expected both @-userinfo URLs redacted in ci_checks.Detail, got %q", ciAt.Detail)
+	}
+
+	gitAtMsg := gitErrDetail(gitutil.RunResult{
+		ExitCode: 128,
+		Stderr: "fatal: unable to access https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " +
+			"or https://user:" + atPass + "@github.com/org/repo.git",
+	}, errors.New("exit status 128"))
+	for _, secret := range []string{"alice@corp.com", emailPass, atPass, "user:p@"} {
+		if strings.Contains(gitAtMsg, secret) {
+			t.Fatalf("gitErrDetail leaked @-userinfo secret %q: %q", secret, gitAtMsg)
+		}
+	}
+	if strings.Count(gitAtMsg, "https://***REDACTED***@github.com/org/repo.git") != 2 {
+		t.Fatalf("expected both @-userinfo URLs redacted in gitErrDetail, got %q", gitAtMsg)
 	}
 }
 

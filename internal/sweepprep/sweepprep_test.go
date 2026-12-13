@@ -13,6 +13,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -1247,5 +1248,198 @@ func TestBaselineCrossChunkSkillMatchCacheParity(t *testing.T) {
 	}
 	if len(cache) == 0 {
 		t.Errorf("expected cross-chunk skill match cache to be populated")
+	}
+}
+
+// TestSweepPrepHelperEmitBoundarySecrets is an inert helper re-executed by
+// TestRunOptInTestsRedactsSecretsAcross16KiBTailBoundary via os.Args[0] to emit
+// deterministic >16 KiB output with secrets straddling the 16 KiB tail boundary.
+func TestSweepPrepHelperEmitBoundarySecrets(t *testing.T) {
+	mode := os.Getenv("STEWARDKIT_TEST_EMIT_BOUNDARY_MODE")
+	if mode == "" {
+		return
+	}
+	pat := "ghp_" + strings.Repeat("Z9y8X7w6V5", 4)
+	pemHdr := "-----BEGIN " + "PRIVATE KEY-----"
+	pemFtr := "-----END " + "PRIVATE KEY-----"
+	pemSecretLine := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC" + "SecretKeyBody99"
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
+
+	var payload string
+	switch mode {
+	case "pat":
+		// Place the PAT so its prefix ("ghp_" + first 8 chars) falls BEFORE the
+		// 16 KiB tail boundary and its trailing 32 chars fall AFTER the boundary.
+		prefix := strings.Repeat("A", 8192) + "\ntoken="
+		suffix := strings.Repeat("B", maxTestOutputBytes-32)
+		payload = prefix + pat + "\n" + suffix
+	case "pem":
+		// Place the PEM header + early body lines BEFORE the 16 KiB tail boundary
+		// and remaining body lines + footer AFTER the boundary.
+		prefix := strings.Repeat("P", 6000) + "\n"
+		pemBlock := pemHdr + "\n" +
+			strings.Repeat(pemSecretLine+"\n", 10) +
+			pemFtr + "\n"
+		suffix := strings.Repeat("Q", maxTestOutputBytes-256)
+		payload = prefix + pemBlock + suffix
+	case "url":
+		// Place email-username and '@'-in-password URLs straddling the 16 KiB tail boundary.
+		prefix := strings.Repeat("U", 8192) + "\nremote="
+		urls := "https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " +
+			"https://user:" + atPass + "@github.com/org/repo.git\n"
+		suffix := strings.Repeat("V", maxTestOutputBytes-len(urls)+20)
+		payload = prefix + urls + suffix
+	}
+	_, _ = os.Stdout.WriteString(payload)
+}
+
+func TestRunOptInTestsRedactsSecretsAcross16KiBTailBoundary(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	home, repo := initProjectRepo(t, t.TempDir(), nil)
+	writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'boundary'\n")
+
+	cfg, err := config.Load(context.Background(), repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	cfg.Tests.Command = []string{exe, "-test.run=^TestSweepPrepHelperEmitBoundarySecrets$"}
+	if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "configure boundary secret test command")
+
+	pat := "ghp_" + strings.Repeat("Z9y8X7w6V5", 4)
+	pemSecretFragment := "SecretKeyBody99"
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
+
+	cases := []struct {
+		mode        string
+		wantPresent string
+		wantAbsent  []string
+	}{
+		{
+			mode:        "pat",
+			wantPresent: "ghp_***REDACTED***",
+			wantAbsent:  []string{pat, "Z9y8X7w6V5"},
+		},
+		{
+			mode:        "pem",
+			wantPresent: "***REDACTED PEM KEY MATERIAL***",
+			wantAbsent:  []string{pemSecretFragment, "MIIEvQIBADAN"},
+		},
+		{
+			mode:        "url",
+			wantPresent: "***REDACTED***@github.com/org/repo.git",
+			wantAbsent:  []string{"alice@corp.com", emailPass, atPass, "user:p@"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Setenv("STEWARDKIT_TEST_EMIT_BOUNDARY_MODE", tc.mode)
+			rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+				HomeDir:     home,
+				DiskUsageFn: ampleDisk,
+				RunTests:    true,
+			})
+			if err != nil {
+				t.Fatalf("PrepareSweep(%s) failed: %v", tc.mode, err)
+			}
+			if rep.TestResult == nil {
+				t.Fatalf("expected non-nil TestResult")
+			}
+			if !rep.TestResult.Truncated {
+				t.Fatalf("expected TestResult.Truncated=true for >16 KiB output")
+			}
+			if len(rep.TestResult.OutputExcerpt) > maxTestOutputBytes {
+				t.Fatalf("OutputExcerpt exceeded %d bytes: got %d", maxTestOutputBytes, len(rep.TestResult.OutputExcerpt))
+			}
+			if !strings.Contains(rep.TestResult.OutputExcerpt, tc.wantPresent) {
+				t.Errorf("OutputExcerpt missing expected redaction marker %q in mode %s", tc.wantPresent, tc.mode)
+			}
+
+			jsonBytes, err := json.Marshal(rep.ToJSONPayload())
+			if err != nil {
+				t.Fatalf("json.Marshal(ToJSONPayload): %v", err)
+			}
+			jsonStr := string(jsonBytes)
+
+			for _, secret := range tc.wantAbsent {
+				if strings.Contains(rep.TestResult.OutputExcerpt, secret) {
+					t.Errorf("OutputExcerpt leaked secret fragment %q in mode %s", secret, tc.mode)
+				}
+				if strings.Contains(rep.BundleMarkdown, secret) {
+					t.Errorf("BundleMarkdown leaked secret fragment %q in mode %s", secret, tc.mode)
+				}
+				if strings.Contains(jsonStr, secret) {
+					t.Errorf("ToJSONPayload JSON leaked secret fragment %q in mode %s", secret, tc.mode)
+				}
+			}
+		})
+	}
+
+	// Verify clean <= 16 KiB output stays byte-identical with truncated=false and
+	// tailBuffer retains >= 4 KiB lookback even on 4096+1 chunk boundary drops.
+	clean := []byte("all 12 tests passed\n")
+	gotClean, gotTrunc := sanitizeAndTruncateTailUTF8(clean, maxTestOutputBytes, false, false)
+	if gotTrunc || gotClean != string(clean) {
+		t.Fatalf("clean output altered: got=%q trunc=%v", gotClean, gotTrunc)
+	}
+
+	tb := &tailBuffer{
+		minKeep: maxTestOutputBytes + 4096,
+		maxKeep: maxTestOutputBytes + 8192,
+	}
+	for i := 0; i < 6; i++ {
+		tb.writeChunk([]byte(strings.Repeat("x", 4096)))
+	}
+	tb.writeChunk([]byte("z"))
+	snap, streamTrunc, headDropped := tb.snapshot()
+	if !streamTrunc || !headDropped {
+		t.Fatalf("expected streamTrunc=true and headDropped=true, got %v/%v", streamTrunc, headDropped)
+	}
+	if len(snap) < maxTestOutputBytes+4096 || len(snap) > maxTestOutputBytes+8192 {
+		t.Fatalf("tailBuffer snapshot len=%d outside [%d, %d]", len(snap), maxTestOutputBytes+4096, maxTestOutputBytes+8192)
+	}
+}
+
+func TestSweepPrepGitErrDetailRedactsSecretsAndURLUserinfo(t *testing.T) {
+	pat := "ghp_" + strings.Repeat("K1l2M3n4P5", 4)
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
+	shortPass := "pw12"
+
+	stderrMsg := gitErrDetail(gitutil.RunResult{
+		ExitCode: 128,
+		Stderr: "fatal: unable to access https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " +
+			"or https://user:" + atPass + "@github.com/org/repo.git " +
+			"or https://u:" + shortPass + "@gitlab.com/a/b.git with " + pat,
+	}, errors.New("exit status 128"))
+
+	for _, secret := range []string{"alice@corp.com", emailPass, atPass, shortPass, pat} {
+		if strings.Contains(stderrMsg, secret) {
+			t.Fatalf("sweepprep.gitErrDetail leaked secret %q: %q", secret, stderrMsg)
+		}
+	}
+	if strings.Count(stderrMsg, "https://***REDACTED***@github.com/org/repo.git") != 2 ||
+		!strings.Contains(stderrMsg, "https://***REDACTED***@gitlab.com/a/b.git") ||
+		!strings.Contains(stderrMsg, "ghp_***REDACTED***") {
+		t.Fatalf("unexpected redacted sweepprep.gitErrDetail output: %q", stderrMsg)
+	}
+
+	errMsg := gitErrDetail(gitutil.RunResult{ExitCode: -1}, errors.Join(
+		context.DeadlineExceeded,
+		errors.New("https://alice@corp.com:"+emailPass+"@github.com/org/repo.git "+pat),
+	))
+	for _, secret := range []string{"alice@corp.com", emailPass, pat} {
+		if strings.Contains(errMsg, secret) {
+			t.Fatalf("sweepprep.gitErrDetail err branch leaked secret %q: %q", secret, errMsg)
+		}
 	}
 }

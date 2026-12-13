@@ -1568,7 +1568,7 @@ func TestSyncNitsGitHubRedactsRemoteURLCredentialsAndCommandSecrets(t *testing.T
 	if strings.Contains(err.Error(), "user:pw") || strings.Contains(err.Error(), "pw@") {
 		t.Fatalf("short password leaked in ResolveGitHubRepo error: %s", err.Error())
 	}
-	if !strings.Contains(err.Error(), "https://<redacted>@gitlab.com/a/b.git") {
+	if !strings.Contains(err.Error(), "https://***REDACTED***@gitlab.com/a/b.git") {
 		t.Fatalf("expected redacted remote URL in error, got: %s", err.Error())
 	}
 
@@ -1584,7 +1584,7 @@ func TestSyncNitsGitHubRedactsRemoteURLCredentialsAndCommandSecrets(t *testing.T
 	if strings.Contains(err.Error(), patToken) || strings.Contains(err.Error(), "oauth2:") {
 		t.Fatalf("PAT or username leaked in ResolveGitHubRepo error: %s", err.Error())
 	}
-	if !strings.Contains(err.Error(), "https://<redacted>@ghe.corp.com/a/b.git") {
+	if !strings.Contains(err.Error(), "https://***REDACTED***@ghe.corp.com/a/b.git") {
 		t.Fatalf("expected redacted GHE remote URL in error, got: %s", err.Error())
 	}
 
@@ -1633,7 +1633,7 @@ func TestSyncNitsGitHubRedactsRemoteURLCredentialsAndCommandSecrets(t *testing.T
 			t.Fatalf("secret %q leaked in SyncNitsGitHub error: %s", secret, err.Error())
 		}
 	}
-	if !strings.Contains(err.Error(), "https://<redacted>@ghe.corp.com/a/b.git") {
+	if !strings.Contains(err.Error(), "https://***REDACTED***@ghe.corp.com/a/b.git") {
 		t.Fatalf("expected redacted URL in gh error, got: %s", err.Error())
 	}
 
@@ -1652,8 +1652,50 @@ func TestSyncNitsGitHubRedactsRemoteURLCredentialsAndCommandSecrets(t *testing.T
 	if strings.Contains(err.Error(), patToken) || strings.Contains(err.Error(), "alice:s3cr") {
 		t.Fatalf("secret leaked from custom runner error: %s", err.Error())
 	}
-	if !strings.Contains(err.Error(), "https://<redacted>@ghe.corp.com/a/b.git") {
+	if !strings.Contains(err.Error(), "https://***REDACTED***@ghe.corp.com/a/b.git") {
 		t.Fatalf("expected redacted URL in custom runner error, got: %s", err.Error())
+	}
+
+	// 6. Email-style username and '@'-in-password URLs are redacted in ResolveGitHubRepo and SyncNitsGitHub errors.
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
+	emailURLRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{Stdout: "https://alice@corp.com:" + emailPass + "@ghe.corp.com/a/b.git\n", ExitCode: 0}, nil
+	}
+	_, err = ResolveGitHubRepo(ctx, tmp, nil, emailURLRunner)
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError for email-username remote, got %v", err)
+	}
+	for _, secret := range []string{"alice@corp.com", emailPass} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("email-username credential %q leaked in ResolveGitHubRepo error: %s", secret, err.Error())
+		}
+	}
+	if !strings.Contains(err.Error(), "https://***REDACTED***@ghe.corp.com/a/b.git") {
+		t.Fatalf("expected redacted email-username remote URL in error, got: %s", err.Error())
+	}
+
+	atPassRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{
+			Stderr:   "fatal: auth failed for https://user:" + atPass + "@ghe.corp.com/a/b.git with " + patToken,
+			ExitCode: 1,
+		}, nil
+	}
+	_, err = SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+		GitHubRepo: strPtr("acme/demo"),
+		Runner:     atPassRunner,
+		HomeDir:    home,
+	})
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError for @-in-password gh error, got %v", err)
+	}
+	for _, secret := range []string{atPass, "user:p@", patToken} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("secret %q leaked in @-in-password gh error: %s", secret, err.Error())
+		}
+	}
+	if !strings.Contains(err.Error(), "https://***REDACTED***@ghe.corp.com/a/b.git") {
+		t.Fatalf("expected redacted @-in-password URL in gh error, got: %s", err.Error())
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 )
@@ -1382,4 +1383,33 @@ func contains(items []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func TestSkillsGitErrDetailRedactsSecretsAndURLUserinfo(t *testing.T) {
+	pat := "ghp_" + strings.Repeat("Q1w2E3r4T5", 4)
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
+
+	stderrMsg := skillsGitErrDetail(gitutil.RunResult{
+		ExitCode: 128,
+		Stderr: "fatal: unable to access https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " +
+			"or https://user:" + atPass + "@github.com/org/repo.git with " + pat,
+	}, errors.New("exit status 128"))
+
+	for _, secret := range []string{"alice@corp.com", emailPass, atPass, pat} {
+		if strings.Contains(stderrMsg, secret) {
+			t.Fatalf("skillsGitErrDetail leaked secret %q: %q", secret, stderrMsg)
+		}
+	}
+	if strings.Count(stderrMsg, "https://***REDACTED***@github.com/org/repo.git") != 2 ||
+		!strings.Contains(stderrMsg, "ghp_***REDACTED***") {
+		t.Fatalf("unexpected skillsGitErrDetail output: %q", stderrMsg)
+	}
+
+	errMsg := skillsGitErrDetail(gitutil.RunResult{}, errors.New("fatal https://user:"+atPass+"@github.com/org/repo.git "+pat))
+	for _, secret := range []string{atPass, pat} {
+		if strings.Contains(errMsg, secret) {
+			t.Fatalf("skillsGitErrDetail err branch leaked secret %q: %q", secret, errMsg)
+		}
+	}
 }

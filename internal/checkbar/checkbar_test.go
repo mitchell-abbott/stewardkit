@@ -17,6 +17,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
@@ -2354,5 +2355,40 @@ func TestRunCheckBar_DanglingAndCyclicHomeDir(t *testing.T) {
 	}
 	if !errors.Is(loopErr, fsutil.ErrSymlinkLoop) {
 		t.Errorf("expected ErrSymlinkLoop wrapped in error, got: %v", loopErr)
+	}
+}
+
+func TestCheckBarGitErrDetailRedactsSecretsAndURLUserinfo(t *testing.T) {
+	pat := "ghp_" + strings.Repeat("M9n8B7v6C5", 4)
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
+	shortPass := "pw12"
+
+	got := gitErrDetail(gitutil.RunResult{
+		ExitCode: 128,
+		Stderr: "fatal: failed for https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " +
+			"and https://user:" + atPass + "@github.com/org/repo.git " +
+			"and https://u:" + shortPass + "@gitlab.com/a/b.git token=" + pat,
+	}, errors.New("exit status 128"))
+
+	for _, secret := range []string{"alice@corp.com", emailPass, atPass, shortPass, pat} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("checkbar.gitErrDetail leaked secret %q: %q", secret, got)
+		}
+	}
+	if strings.Count(got, "https://***REDACTED***@github.com/org/repo.git") != 2 ||
+		!strings.Contains(got, "https://***REDACTED***@gitlab.com/a/b.git") ||
+		!strings.Contains(got, "ghp_***REDACTED***") {
+		t.Fatalf("unexpected checkbar.gitErrDetail output: %q", got)
+	}
+
+	errGot := gitErrDetail(gitutil.RunResult{ExitCode: -1}, errors.Join(
+		gitutil.ErrOutputTooLarge,
+		errors.New("https://user:"+atPass+"@github.com/org/repo.git "+pat),
+	))
+	for _, secret := range []string{atPass, pat} {
+		if strings.Contains(errGot, secret) {
+			t.Fatalf("checkbar.gitErrDetail err branch leaked secret %q: %q", secret, errGot)
+		}
 	}
 }

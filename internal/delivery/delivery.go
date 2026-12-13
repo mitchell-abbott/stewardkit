@@ -51,10 +51,6 @@ var (
 
 	oidHexRE = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
 
-	// urlUserinfoRE strips URL userinfo (scheme://user:pass@host or scheme://token@host)
-	// from subprocess error excerpts using linear-time RE2 matching.
-	urlUserinfoRE = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{0,31}://)([^\s/?#@"'` + "`" + `<>]+)@([A-Za-z0-9.\[\]-])`)
-
 	errGhOutputTooLarge = errors.New("gh command output exceeds maximum allowed size")
 
 	ciFailStates = map[string]bool{
@@ -298,19 +294,8 @@ func cloneStringPtr(p *string) *string {
 	return &v
 }
 
-func sanitizeSubprocessErrorText(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	redacted := prescreens.RedactSecretsInText(raw)
-	if strings.Contains(redacted, "://") && strings.Contains(redacted, "@") {
-		redacted = urlUserinfoRE.ReplaceAllString(redacted, "${1}***REDACTED***@${3}")
-	}
-	return redacted
-}
-
 func compactErrorText(raw string, maxLen int) string {
-	sanitized := sanitizeSubprocessErrorText(raw)
+	sanitized := prescreens.SanitizeSubprocessErrorText(raw)
 	collapsed := strings.Join(strings.Fields(sanitized), " ")
 	runes := []rune(collapsed)
 	if len(runes) <= maxLen {
@@ -809,11 +794,11 @@ func validateDeliveryGitRef(ref, label string) (string, error) {
 
 func gitErrDetail(res gitutil.RunResult, err error) string {
 	if s := strings.TrimSpace(res.Stderr); s != "" {
-		return sanitizeSubprocessErrorText(s)
+		return prescreens.SanitizeSubprocessErrorText(s)
 	}
 	if res.ExitCode == -1 {
 		if errors.Is(err, gitutil.ErrOutputTooLarge) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return sanitizeSubprocessErrorText(err.Error())
+			return prescreens.SanitizeSubprocessErrorText(err.Error())
 		}
 		return "git unavailable"
 	}
