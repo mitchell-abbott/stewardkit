@@ -56,7 +56,7 @@ If kept findings exist:
 1. **Fix all kept findings in one round** (never piecemeal); check `docs.findings` for repeats and fix the full class across the diff.
 2. **Coherence check** (`steward-orchestrate`): settle same-spot conflicts upfront; log under **"Same-spot choices"** in `docs.how_it_works`.
 3. **Failing tests first** under `tests.roots` for the class, fix it, run **`stewardkit check-tests --scaffold`** to stub new tests into `docs.tests` (figure-free descriptions), and verify with `stewardkit check-tests` if parity is enabled.
-4. **Pre-Commit Fix-Verification Triage (Round 2+):** Before committing Round 2+ fixes (when `profile != light`), run a read-only Fix-Verification Triage pass (distinct `triage` specialist such as `agency-reality-checker`, or separate Triage hat under `single-agent`) checking the fix across all sibling callers and detectors to confirm full-class resolution and zero regressions before triggering another full sweep.
+4. **Pre-Commit Fix-Verification Triage (Round 2+):** Before committing Round 2+ fixes (when `profile != light`), run a read-only Fix-Verification Triage pass (distinct `triage` specialist such as `agency-reality-checker`, or separate Triage hat under `single-agent`) checking the fix across all sibling callers/detectors and verifying prior rounds' fixed findings in `docs.findings` to ensure nothing resurfaced, confirming full-class resolution and zero regressions before triggering another full sweep.
 5. **Never punt re-review findings** — fix same round; commit & push (delegate to git specialist when subagents are active; inline under single-agent/fallback) before re-review.
 
 ### 5. Fresh Re-Review & Exit
