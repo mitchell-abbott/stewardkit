@@ -199,3 +199,67 @@ jobs:
               shutil.rmtree(tmp_root, ignore_errors=True)
               shutil.rmtree(dist_dir, ignore_errors=True)
           "
+
+  go-test:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go.mod / go.sum tidiness
+        run: go mod verify
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Go unit tests (Unix with -race)
+        if: runner.os != 'Windows'
+        run: go test -race ./...
+
+      - name: Run Go unit tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test ./...
+
+      - name: Build static binary and smoke-check (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/stewardkit" ./cmd/stewardkit
+          version_out="$("${RUNNER_TEMP}/stewardkit" --version)"
+          printf '%s\n' "${version_out}"
+          printf '%s\n' "${version_out}" | grep -Eq '^stewardkit [^[:space:]]+$'
+          mkdir -p "${RUNNER_TEMP}/home"
+          "${RUNNER_TEMP}/stewardkit" config --home "${RUNNER_TEMP}/home" --json
+
+      - name: Build static binary and smoke-check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -o "$env:RUNNER_TEMP\stewardkit.exe" ./cmd/stewardkit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $versionOut = (& "$env:RUNNER_TEMP\stewardkit.exe" --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output $versionOut
+          if ($versionOut -notmatch '^stewardkit \S+$') {
+            Write-Error "Unexpected --version output: $versionOut"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\home" | Out-Null
+          & "$env:RUNNER_TEMP\stewardkit.exe" config --home "$env:RUNNER_TEMP\home" --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
