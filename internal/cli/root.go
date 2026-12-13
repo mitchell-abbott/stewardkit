@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -91,10 +92,166 @@ func (a *App) NewRootCommand() *cobra.Command {
 	return root
 }
 
+// multiValueFlagsBySubcommand lists CLI flags that mirror Python argparse's
+// nargs="+" semantics (accepting 1+ consecutive space-separated values in
+// addition to CSV and repeated-flag forms).
+var multiValueFlagsBySubcommand = map[string]map[string]bool{
+	"init": {
+		"--harnesses":  true,
+		"--test-roots": true,
+	},
+	"install-global": {
+		"--harnesses": true,
+	},
+}
+
+func isOptionToken(tok string) bool {
+	return strings.HasPrefix(tok, "-") && tok != "-"
+}
+
+// normalizeMultiValueFlags rewrites argparse nargs="+" flags (e.g.
+// `--test-roots e2e tests`) into repeated `--flag val` pairs for pflag while
+// preserving `--flag=val`, CSV values, repeated flags, single-value flags whose
+// argument looks like a flag name, and the `--` end-of-flags separator.
+// Matches argparse's greedy nargs="+" behavior and fails closed when a
+// multi-value flag is given zero arguments.
+func normalizeMultiValueFlags(root *cobra.Command, args []string) ([]string, error) {
+	subIdx := -1
+	subName := ""
+	for i := 0; i < len(args); {
+		tok := args[i]
+		if !isOptionToken(tok) {
+			subIdx = i
+			subName = tok
+			break
+		}
+		if tok == "--" {
+			return args, nil
+		}
+		if tok == "-h" || tok == "--help" || tok == "-v" || tok == "--version" {
+			return args[:i+1], nil
+		}
+		if strings.HasPrefix(tok, "--help=") || strings.HasPrefix(tok, "-h=") ||
+			strings.HasPrefix(tok, "--version=") || strings.HasPrefix(tok, "-v=") {
+			_, val, _ := strings.Cut(tok, "=")
+			if b, err := strconv.ParseBool(val); err == nil && !b {
+				return args, nil
+			}
+			return args[:i+1], nil
+		}
+		if strings.HasPrefix(tok, "--") {
+			name, _, hasEq := strings.Cut(strings.TrimPrefix(tok, "--"), "=")
+			f := root.PersistentFlags().Lookup(name)
+			if f == nil {
+				f = root.Flags().Lookup(name)
+			}
+			if f == nil {
+				return args, nil
+			}
+			if f.NoOptDefVal == "" && !hasEq {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		// Short flag(s): e.g. -x, -x=val, -xval, or bundled -ab.
+		rest := strings.TrimPrefix(tok, "-")
+		consumesNext := false
+		for k := 0; k < len(rest); k++ {
+			ch := rest[k : k+1]
+			if ch == "h" || ch == "v" {
+				if k+1 < len(rest) && rest[k+1] == '=' {
+					if b, err := strconv.ParseBool(rest[k+2:]); err == nil && !b {
+						return args, nil
+					}
+				}
+				return args[:i+1], nil
+			}
+			f := root.PersistentFlags().ShorthandLookup(ch)
+			if f == nil {
+				f = root.Flags().ShorthandLookup(ch)
+			}
+			if f == nil {
+				return args, nil
+			}
+			if f.NoOptDefVal == "" {
+				if k == len(rest)-1 {
+					consumesNext = true
+				}
+				break
+			}
+			if k+1 < len(rest) && rest[k+1] == '=' {
+				break
+			}
+		}
+		if consumesNext {
+			i += 2
+		} else {
+			i++
+		}
+	}
+	if subIdx < 0 {
+		return args, nil
+	}
+	multiFlags := multiValueFlagsBySubcommand[subName]
+	if len(multiFlags) == 0 {
+		return args, nil
+	}
+
+	var subCmd *cobra.Command
+	for _, c := range root.Commands() {
+		if c.Name() == subName {
+			subCmd = c
+			break
+		}
+	}
+
+	out := make([]string, 0, len(args)+4)
+	out = append(out, args[:subIdx+1]...)
+
+	for i := subIdx + 1; i < len(args); {
+		tok := args[i]
+		if tok == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if multiFlags[tok] {
+			j := i + 1
+			for j < len(args) && !isOptionToken(args[j]) {
+				j++
+			}
+			if j == i+1 {
+				return nil, fmt.Errorf("flag %s requires at least one argument", tok)
+			}
+			for k := i + 1; k < j; k++ {
+				out = append(out, tok, args[k])
+			}
+			i = j
+			continue
+		}
+		if subCmd != nil && strings.HasPrefix(tok, "--") && !strings.Contains(tok, "=") {
+			if f := subCmd.Flags().Lookup(strings.TrimPrefix(tok, "--")); f != nil && f.Value.Type() != "bool" && i+1 < len(args) {
+				out = append(out, tok, args[i+1])
+				i += 2
+				continue
+			}
+		}
+		out = append(out, tok)
+		i++
+	}
+	return out, nil
+}
+
 // Execute parses args and executes the matched command, returning the process exit code.
 func (a *App) Execute(args []string) int {
 	cmd := a.NewRootCommand()
-	cmd.SetArgs(args)
+	normArgs, err := normalizeMultiValueFlags(cmd, args)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "Error: %s\n", sanitizeTerminalText(err.Error()))
+		return 2
+	}
+	cmd.SetArgs(normArgs)
 
 	if err := cmd.Execute(); err != nil {
 		var ee *exitError

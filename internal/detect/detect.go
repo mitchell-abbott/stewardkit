@@ -18,6 +18,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/markers"
 )
 
 const (
@@ -334,7 +335,7 @@ func inspectRuleFiles(root string) []ExistingRuleFile {
 		}
 		hasMarkers := false
 		if text, readErr := fsutil.ReadRegularUTF8InRoot(root, rel, MaxDetectReadBytes); readErr == nil {
-			hasMarkers = scanHasManagedMarkers(text)
+			hasMarkers = markers.HasMarkers(text)
 		}
 		found = append(found, ExistingRuleFile{
 			Path:              rel,
@@ -817,7 +818,14 @@ func DetectRepoOnboarding(ctx context.Context, repoRoot string, opts Options) (*
 	if opts.DetectHarnesses != nil {
 		installedHarnesses = opts.DetectHarnesses(resolveOpts)
 	} else {
-		installedHarnesses = defaultDetectInstalledHarnesses(resolveOpts)
+		var hErr error
+		installedHarnesses, hErr = defaultDetectInstalledHarnesses(resolveOpts)
+		if hErr != nil {
+			return nil, &DetectError{
+				Msg: fmt.Sprintf("unable to detect installed harnesses: %v", hErr),
+				Err: hErr,
+			}
+		}
 	}
 	if installedHarnesses == nil {
 		installedHarnesses = []string{}
@@ -827,7 +835,14 @@ func DetectRepoOnboarding(ctx context.Context, repoRoot string, opts Options) (*
 	if opts.CountSpecialistSkills != nil {
 		specialistSkillCount = opts.CountSpecialistSkills(ctx, root, resolveOpts)
 	} else {
-		specialistSkillCount = defaultCountSpecialistSkills(ctx, root, resolveOpts)
+		var sErr error
+		specialistSkillCount, sErr = defaultCountSpecialistSkills(ctx, root, resolveOpts)
+		if sErr != nil {
+			return nil, &DetectError{
+				Msg: fmt.Sprintf("unable to count specialist skills: %v", sErr),
+				Err: sErr,
+			}
+		}
 	}
 
 	// 5. Universal 27-language test & 9-companion-format discovery

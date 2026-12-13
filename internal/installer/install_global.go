@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 
 	stewardkit "github.com/mitchell-abbott/stewardkit"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
@@ -23,6 +24,15 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/markers"
 	"github.com/mitchell-abbott/stewardkit/internal/templates"
+)
+
+const (
+	// MaxSnapshotDepth bounds directory nesting when snapshotting a kit subtree from disk.
+	MaxSnapshotDepth = 16
+	// MaxSnapshotFiles bounds the total number of files read when snapshotting a kit subtree from disk.
+	MaxSnapshotFiles = 256
+	// MaxSnapshotTotalBytes bounds the aggregate byte size of a disk subtree snapshot (32 MiB).
+	MaxSnapshotTotalBytes int64 = 32 << 20
 )
 
 // InstallGlobalOptions configures InstallGlobal behavior.
@@ -68,7 +78,14 @@ func removePathNoFollow(target string) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return os.Remove(target)
 	}
-	if isLink, _ := fsutil.IsSymlinkOrJunction(target); isLink {
+	isLink, err := fsutil.IsSymlinkOrJunction(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if isLink {
 		return os.Remove(target)
 	}
 	return os.RemoveAll(target)
@@ -97,7 +114,10 @@ func swapStagedIntoTarget(staged, target string, allowDirectReplace bool) (retEr
 	}()
 
 	if info, lerr := os.Lstat(target); lerr == nil {
-		isLink, _ := fsutil.IsSymlinkOrJunction(target)
+		isLink, serr := fsutil.IsSymlinkOrJunction(target)
+		if serr != nil {
+			return serr
+		}
 		if allowDirectReplace && (isLink || !info.IsDir()) {
 			if err := os.Rename(stagedPending, target); err == nil {
 				stagedPending = ""
@@ -281,12 +301,61 @@ func snapshotEmbeddedSubtree(kitFS fs.FS, subRoot string, allowlist []string) (m
 }
 
 // snapshotDiskSubtree reads all regular files strictly inside srcRoot (rejecting
-// symlinks/junctions and escaping paths!) into a normalized POSIX-relative-path -> bytes map.
+// symlinks/junctions and escaping paths!) into a normalized POSIX-relative-path -> bytes map,
+// enforcing MaxSnapshotDepth, MaxSnapshotFiles, and MaxSnapshotTotalBytes bounds.
 func snapshotDiskSubtree(srcRoot string, allowlist []string) (map[string][]byte, error) {
 	snap := make(map[string][]byte)
+	fileCount := 0
+	var totalBytes int64
 
-	var walkContained func(relDir string) error
-	walkContained = func(relDir string) error {
+	recordFile := func(relPath string) error {
+		if fileCount >= MaxSnapshotFiles {
+			return fmt.Errorf("snapshot of %s exceeds maximum file count (%d)", srcRoot, MaxSnapshotFiles)
+		}
+		f, oerr := fsutil.OpenInRoot(srcRoot, relPath)
+		if oerr != nil {
+			return oerr
+		}
+		defer f.Close()
+
+		info, serr := f.Stat()
+		if serr != nil {
+			return serr
+		}
+		if info.Size() > MaxManagedFileBytes {
+			return &fsutil.FileTooLargeError{Path: relPath, MaxBytes: MaxManagedFileBytes}
+		}
+		remaining := MaxSnapshotTotalBytes - totalBytes
+		if info.Size() > remaining {
+			return fmt.Errorf("snapshot of %s exceeds maximum total size (%d bytes)", srcRoot, MaxSnapshotTotalBytes)
+		}
+
+		readLimit := MaxManagedFileBytes
+		if remaining < readLimit {
+			readLimit = remaining
+		}
+		data, rerr := readAllBoundedFile(f, relPath, readLimit)
+		if rerr != nil {
+			var tooLarge *fsutil.FileTooLargeError
+			if errors.As(rerr, &tooLarge) && readLimit < MaxManagedFileBytes {
+				return fmt.Errorf("snapshot of %s exceeds maximum total size (%d bytes)", srcRoot, MaxSnapshotTotalBytes)
+			}
+			return rerr
+		}
+		if int64(len(data)) > remaining {
+			return fmt.Errorf("snapshot of %s exceeds maximum total size (%d bytes)", srcRoot, MaxSnapshotTotalBytes)
+		}
+		fileCount++
+		totalBytes += int64(len(data))
+		snap[relPath] = data
+		return nil
+	}
+
+	var walkContained func(relDir string, depth int) error
+	walkContained = func(relDir string, depth int) error {
+		if depth > MaxSnapshotDepth {
+			return fmt.Errorf("snapshot of %s exceeds maximum directory depth (%d)", srcRoot, MaxSnapshotDepth)
+		}
 		dirPath, err := fsutil.EnsureContained(srcRoot, relDir)
 		if err != nil {
 			return err
@@ -316,7 +385,7 @@ func snapshotDiskSubtree(srcRoot string, allowlist []string) (map[string][]byte,
 				return lerr
 			}
 			if info.IsDir() {
-				if err := walkContained(childRel); err != nil {
+				if err := walkContained(childRel, depth+1); err != nil {
 					return err
 				}
 				continue
@@ -324,22 +393,15 @@ func snapshotDiskSubtree(srcRoot string, allowlist []string) (map[string][]byte,
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, childPath)
 			}
-			f, oerr := fsutil.OpenInRoot(srcRoot, childRel)
-			if oerr != nil {
-				return oerr
+			if err := recordFile(childRel); err != nil {
+				return err
 			}
-			data, rerr := readAllBoundedFile(f, childRel, MaxManagedFileBytes)
-			_ = f.Close()
-			if rerr != nil {
-				return rerr
-			}
-			snap[childRel] = data
 		}
 		return nil
 	}
 
 	if allowlist == nil {
-		if err := walkContained("."); err != nil {
+		if err := walkContained(".", 0); err != nil {
 			return nil, err
 		}
 		return snap, nil
@@ -368,16 +430,9 @@ func snapshotDiskSubtree(srcRoot string, allowlist []string) (map[string][]byte,
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, absPath)
 		}
-		f, oerr := fsutil.OpenInRoot(srcRoot, relFile)
-		if oerr != nil {
-			return nil, oerr
+		if err := recordFile(relFile); err != nil {
+			return nil, err
 		}
-		data, rerr := readAllBoundedFile(f, relFile, MaxManagedFileBytes)
-		_ = f.Close()
-		if rerr != nil {
-			return nil, rerr
-		}
-		snap[relFile] = data
 	}
 	for _, relDir := range antigravityPluginDirs {
 		if !allowSet[relDir] {
@@ -395,7 +450,7 @@ func snapshotDiskSubtree(srcRoot string, allowlist []string) (map[string][]byte,
 			return nil, lerr
 		}
 		if info.IsDir() {
-			if err := walkContained(relDir); err != nil {
+			if err := walkContained(relDir, 1); err != nil {
 				return nil, err
 			}
 		}
@@ -433,6 +488,9 @@ func readAllBoundedFile(f *os.File, displayPath string, maxBytes int64) ([]byte,
 
 // targetMatchesSnapshot reports whether resolvedTarget is an existing non-symlink
 // directory whose non-ignored files match expected byte-for-byte with zero symlinks inside.
+//
+// Uses a bounded, streaming fail-fast walk via os.OpenRoot so extra, oversized, or
+// mismatched files are rejected immediately without buffering the target tree in memory.
 func targetMatchesSnapshot(resolvedTarget string, expected map[string][]byte) bool {
 	isLink, err := fsutil.IsSymlinkOrJunction(resolvedTarget)
 	if err != nil || isLink {
@@ -442,20 +500,105 @@ func targetMatchesSnapshot(resolvedTarget string, expected map[string][]byte) bo
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	actual, err := snapshotDiskSubtree(resolvedTarget, nil)
+
+	rootHandle, err := os.OpenRoot(resolvedTarget)
 	if err != nil {
 		return false
 	}
-	if len(actual) != len(expected) {
-		return false
-	}
-	for k, want := range expected {
-		got, ok := actual[k]
-		if !ok || !bytes.Equal(got, want) {
-			return false
+	defer rootHandle.Close()
+
+	expectedDirs := make(map[string]bool)
+	for rel := range expected {
+		dir := path.Dir(rel)
+		for dir != "." && dir != "" && dir != "/" {
+			expectedDirs[dir] = true
+			dir = path.Dir(dir)
 		}
 	}
-	return true
+
+	maxWalkEntries := len(expected)*4 + 1024
+	seenEntries := 0
+	matchedCount := 0
+
+	var walk func(relDir string, depth int) bool
+	walk = func(relDir string, depth int) bool {
+		if depth > MaxSnapshotDepth {
+			return false
+		}
+		dirFile, err := rootHandle.Open(relDir)
+		if err != nil {
+			return false
+		}
+		defer dirFile.Close()
+
+		for {
+			entries, rerr := dirFile.ReadDir(64)
+			for _, entry := range entries {
+				seenEntries++
+				if seenEntries > maxWalkEntries {
+					return false
+				}
+				name := entry.Name()
+				if shouldIgnoreCopyName(name) {
+					continue
+				}
+				childRel := name
+				if relDir != "." && relDir != "" {
+					childRel = relDir + "/" + name
+				}
+				fullChild := filepath.Join(resolvedTarget, filepath.FromSlash(childRel))
+				childLink, lerr := fsutil.IsSymlinkOrJunction(fullChild)
+				if lerr != nil || childLink {
+					return false
+				}
+				cinfo, serr := rootHandle.Lstat(childRel)
+				if serr != nil || cinfo.Mode()&os.ModeSymlink != 0 {
+					return false
+				}
+				if cinfo.IsDir() {
+					if !expectedDirs[childRel] {
+						return false
+					}
+					if !walk(childRel, depth+1) {
+						return false
+					}
+					continue
+				}
+				if !cinfo.Mode().IsRegular() {
+					return false
+				}
+				want, ok := expected[childRel]
+				if !ok {
+					return false
+				}
+				if cinfo.Size() != int64(len(want)) {
+					return false
+				}
+				f, oerr := fsutil.OpenInRoot(resolvedTarget, childRel)
+				if oerr != nil {
+					return false
+				}
+				got, readErr := io.ReadAll(io.LimitReader(f, int64(len(want))+1))
+				_ = f.Close()
+				if readErr != nil || !bytes.Equal(got, want) {
+					return false
+				}
+				matchedCount++
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				return false
+			}
+		}
+		return true
+	}
+
+	if !walk(".", 0) {
+		return false
+	}
+	return matchedCount == len(expected)
 }
 
 func writeSnapshotToDir(stagedDir string, files map[string][]byte) error {
@@ -549,19 +692,24 @@ func installDiskDirEntry(
 		return InstallAction{}, err
 	}
 
-	isTargetLink, _ := fsutil.IsSymlinkOrJunction(resolvedTarget)
+	isTargetLink, err := fsutil.IsSymlinkOrJunction(resolvedTarget)
+	if err != nil {
+		return InstallAction{}, err
+	}
 	if !isTargetLink {
-		if targetResolved, rerr := fsutil.ResolvePathStrictCycles(resolvedTarget); rerr == nil {
-			if equalCleanPath(targetResolved, resolvedSrc) ||
-				fsutil.IsWithinRoot(resolvedSrc, targetResolved) ||
-				fsutil.IsWithinRoot(targetResolved, resolvedSrc) {
-				return InstallAction{}, fmt.Errorf(
-					"refusing to install %s onto overlapping path %s; "+
-						"move the checkout out of the target directory first",
-					resolvedSrc,
-					target,
-				)
-			}
+		targetResolved, rerr := fsutil.ResolvePathStrictCycles(resolvedTarget)
+		if rerr != nil {
+			return InstallAction{}, rerr
+		}
+		if equalCleanPath(targetResolved, resolvedSrc) ||
+			fsutil.IsWithinRoot(resolvedSrc, targetResolved) ||
+			fsutil.IsWithinRoot(targetResolved, resolvedSrc) {
+			return InstallAction{}, fmt.Errorf(
+				"refusing to install %s onto overlapping path %s; "+
+					"move the checkout out of the target directory first",
+				resolvedSrc,
+				target,
+			)
 		}
 	}
 
@@ -815,28 +963,32 @@ func pathIsExistingDir(p string) bool {
 	return err == nil && info.IsDir()
 }
 
-func pathIsRegularOrSymlink(p string) bool {
+func pathIsRegularOrSymlink(p string) (bool, error) {
+	isLink, err := fsutil.IsSymlinkOrJunction(p)
+	if err != nil {
+		return false, err
+	}
+	if isLink {
+		return true, nil
+	}
 	info, err := os.Lstat(p)
 	if err != nil {
-		return false
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
+		}
+		return false, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return true
-	}
-	if isLink, _ := fsutil.IsSymlinkOrJunction(p); isLink {
-		return true
-	}
-	return info.Mode().IsRegular()
+	return info.Mode().IsRegular(), nil
 }
 
 func harnessHasInstalledArtifacts(
 	spec harnesses.Spec,
 	paths harnesses.ResolvedPaths,
 	managedNames []string,
-) bool {
+) (bool, error) {
 	if spec.GlobalKind == harnesses.GlobalKindPlugin {
 		if pathExistsAny(paths.GlobalDir) {
-			return true
+			return true, nil
 		}
 	} else {
 		skillRoots := []string{paths.GlobalDir}
@@ -846,15 +998,21 @@ func harnessHasInstalledArtifacts(
 		for _, sroot := range skillRoots {
 			for _, skillName := range managedNames {
 				if pathExistsAny(filepath.Join(sroot, skillName)) {
-					return true
+					return true, nil
 				}
 			}
 		}
 	}
-	if paths.GlobalRulesPath != "" && pathIsRegularOrSymlink(paths.GlobalRulesPath) {
-		return true
+	if paths.GlobalRulesPath != "" {
+		hasRules, err := pathIsRegularOrSymlink(paths.GlobalRulesPath)
+		if err != nil {
+			return false, err
+		}
+		if hasRules {
+			return true, nil
+		}
 	}
-	return false
+	return false, nil
 }
 
 // InstallGlobal installs (or cleanly uninstalls) StewardKit globally across selected harnesses.
@@ -933,20 +1091,33 @@ func InstallGlobal(_ context.Context, opts InstallGlobalOptions) ([]InstallActio
 			}
 		}
 		if explicitKitRoot != "" {
-			if expanded, err := config.ExpandUser(explicitKitRoot); err == nil {
-				if resolvedKit, rerr := fsutil.ResolveDirStrictCycles(expanded); rerr == nil {
-					if diskSkills, derr := discoverDiskKitSkills(resolvedKit); derr == nil {
-						for _, name := range diskSkills {
-							managedSet[name] = true
-						}
-					}
-				}
+			expanded, err := config.ExpandUser(explicitKitRoot)
+			if err != nil {
+				return nil, err
+			}
+			resolvedKit, err := fsutil.ResolveDirStrictCycles(expanded)
+			if err != nil {
+				return nil, err
+			}
+			if !IsKitRoot(resolvedKit) {
+				return nil, fmt.Errorf(
+					"%w: kit_root %s is not a valid stewardkit root (expected plugin.json, .claude-plugin/plugin.json, rules/AGENTS.md, and skills/ directory)",
+					fs.ErrNotExist,
+					resolvedKit,
+				)
+			}
+			diskSkills, err := discoverDiskKitSkills(resolvedKit)
+			if err != nil {
+				return nil, err
+			}
+			for _, name := range diskSkills {
+				managedSet[name] = true
 			}
 		} else {
 			if agSpec, ok := harnesses.Lookup("antigravity"); ok {
 				if agPaths, perr := harnesses.ResolveSpecPaths(agSpec, resolveOpts); perr == nil {
 					if pathIsExistingDir(agPaths.GlobalDir) {
-						if resolvedPlugin, rerr := fsutil.ResolveDirStrictCycles(agPaths.GlobalDir); rerr == nil {
+						if resolvedPlugin, rerr := fsutil.ResolveDirStrictCycles(agPaths.GlobalDir); rerr == nil && IsKitRoot(resolvedPlugin) {
 							if installedSkills, derr := discoverDiskKitSkills(resolvedPlugin); derr == nil {
 								for _, name := range installedSkills {
 									managedSet[name] = true
@@ -983,7 +1154,11 @@ func InstallGlobal(_ context.Context, opts InstallGlobalOptions) ([]InstallActio
 				if perr != nil {
 					return nil, perr
 				}
-				if harnessHasInstalledArtifacts(spec, paths, managedNames) {
+				hasArtifacts, herr := harnessHasInstalledArtifacts(spec, paths, managedNames)
+				if herr != nil {
+					return nil, herr
+				}
+				if hasArtifacts {
 					selected = append(selected, h)
 				}
 			}
@@ -1028,12 +1203,18 @@ func InstallGlobal(_ context.Context, opts InstallGlobalOptions) ([]InstallActio
 					}
 				}
 			}
-			if paths.GlobalRulesPath != "" && pathIsRegularOrSymlink(paths.GlobalRulesPath) {
-				act, err := uninstallGlobalRuleFile(h, paths.GlobalRulesPath, opts.DryRun)
-				if err != nil {
-					return nil, err
+			if paths.GlobalRulesPath != "" {
+				hasRules, rerr := pathIsRegularOrSymlink(paths.GlobalRulesPath)
+				if rerr != nil {
+					return nil, rerr
 				}
-				actions = append(actions, act)
+				if hasRules {
+					act, err := uninstallGlobalRuleFile(h, paths.GlobalRulesPath, opts.DryRun)
+					if err != nil {
+						return nil, err
+					}
+					actions = append(actions, act)
+				}
 			}
 		}
 		return actions, nil

@@ -6,15 +6,26 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/go-v1-harnesses-and-init` | Dec 12, 2026, 9:54 PM CT | In progress (implementing harnesses, markers, templates, detect, scaffold-ci, installer, and CLI) | Round 1 frozen Code Review + Security Audit + Performance Audit (targeting `go-migration`) |
+| `feat/go-v1-harnesses-and-init` | Dec 12, 2026, 9:54 PM CT | Round 2 class fixes in progress (pre-commit fix-verification triage next) | Pre-commit fix-verification triage → Round 2 fresh Code + Security + Performance re-audits (targeting `go-migration`) |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Go `v1.0.0` Harnesses, Markers, Templates, Detect, Scaffold-CI, Installer, & CLI Parity (Dec 12, 2026, 10:04 PM CT):** Branched `feat/go-v1-harnesses-and-init` off `go-migration` (`a675f86`) and implemented PR 2 Stage 1 (`internal/harnesses`, `internal/markers`, `internal/templates`, `internal/detect`, `internal/scaffoldci`) and Stage 2 (`internal/installer` and the `init`, `sync`, `install-global`, and `scaffold-ci` CLI commands with Go-vs-Python golden parity).
+- **Round 1 — Frozen Parallel Code Review, Security Audit, Performance Audit, & Independent Triage (`4d0bdcd`, Dec 12, 2026, 10:28 PM CT):** Parallel read-only Code Review (`CR-1`–`CR-3`), Security Audit (`SEC-1`–`SEC-4`: `0 Critical | 0 High | 2 Medium | 2 Low`), and Performance Audit (`PERF-1`–`PERF-4`: `0 Critical | 0 High | 1 Medium | 3 Low`) → Independent Triage (`agency-reality-checker`: `10 Keep | 0 Open Follow-Up | 1 Drop [PERF-3 logged to docs/nits/performance.md]`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None |
+| `CR-1` | Keep | Bug | Fixing (Round 2) | Add `argparse` `nargs="+"`-compatible multi-token arg normalization for `install-global --harnesses`, `init --harnesses`, and `init --test-roots` so space-separated multi-value flags (including `init --detect`'s own `recommended_command`) parse identically to Python v0.9.0. |
+| `CR-2` | Keep | Bug | Fixing (Round 2) | Gate truncated-prefix recovery in `detect.readSkillTextBounded` strictly on `fsutil.ErrFileTooLarge` and validate trimmed trailing bytes with RFC 3629 `isTruncatedUTF8Tail` so corrupted non-UTF-8 `SKILL.md` files are rejected instead of counted. |
+| `CR-3` | Keep | Bug | Fixing (Round 2) | Reject empty/invalid `--mode` values (such as `--mode ""`) fail-closed in `stewardkit install-global` before invoking `InstallGlobal`. |
+| `SEC-1` | Keep | Safety bypass (Medium) | Fixing (Round 2) | Require `installer.IsKitRoot(...)` validation for `--kit-root`/`STEWARDKIT_ROOT` (failing closed if invalid) and the Antigravity plugin fallback dir during `install-global --uninstall` so non-kit directories can never trigger deletion of unrelated user skills. |
+| `SEC-2` | Keep | Safety bypass / Bug (Medium) | Fixing (Round 2) | Remove duplicated marker scanning and 19-harness path resolution from `internal/detect/harnesses_skills.go`, delegating directly to `internal/markers` (`markers.HasMarkers`) and `internal/harnesses` (`AllSpecs`, `Lookup`, `ResolveSpecPaths`, `DetectGlobalHarnesses`) for consistent strict `ResolveDirStrictCycles` containment. |
+| `SEC-3` | Keep | Safety bypass (Low) | Fixing (Round 2) | Propagate `fsutil.IsSymlinkOrJunction` and `ResolvePathStrictCycles` errors fail-closed instead of swallowing them with `_` across `internal/installer/install_global.go` and `internal/scaffoldci/scaffoldci.go`. |
+| `SEC-4` | Keep | Safety bypass (Low) | Fixing (Round 2) | Remove untrusted `os.Getwd()` fallback from `installer.FindKitRoot` so `install-global --mode symlink` on standalone Go binaries cannot symlink a spoofed kit inside CWD. |
+| `PERF-1` | Keep | Bug / Performance (Medium) | Fixing (Round 2) | Bound depth, file count, and cumulative bytes in `installer.snapshotDiskSubtree` and rewrite `targetMatchesSnapshot` as a fail-fast streaming walk that short-circuits on unexpected paths, size mismatches, or byte differences without buffering the full target tree. |
+| `PERF-2` | Keep | Performance (Low) | Fixing (Round 2) | Eliminate quadratic string concatenation on `SKILL.md` frontmatter continuation lines in `internal/detect/harnesses_skills.go` via a slice/builder accumulator. |
+| `PERF-4` | Keep | Performance (Low) | Fixing (Round 2) | Check for `.stewardkit.toml` via `os.Lstat` before calling `config.Load` in `defaultCountSpecialistSkills` (skipping redundant `git` subprocesses on uninitialized repos and bounding `config.Load` with `GitDetectTimeout` + `DisableLocal/DisableUser` when present). |
+| `PERF-3` | Dropped | Out-of-bar nit | Dropped | Bounded micro-optimization (`CollapseTestRoots` inner-loop `existing + "/"` allocation matching Python `detect.py`); logged to `docs/nits/performance.md`. |
 
 ## Completed Branches
 

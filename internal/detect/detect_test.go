@@ -1,9 +1,11 @@
 package detect
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/markers"
 )
 
 func mustWriteFile(t *testing.T, p, content string) {
@@ -114,7 +117,7 @@ func TestDetectRepoOnboardingFullPolyglot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	agentsContent := "# Team Rules\n\n" + startMarker + "\nmanaged\n" + endMarker + "\n"
+	agentsContent := "# Team Rules\n\n" + markers.StartMarker + "\nmanaged\n" + markers.EndMarker + "\n"
 	geminiContent := "# Gemini Project Instructions\n"
 	mustWriteFile(t, filepath.Join(repo, "AGENTS.md"), agentsContent)
 	mustWriteFile(t, filepath.Join(repo, "GEMINI.md"), geminiContent)
@@ -584,7 +587,7 @@ func TestDetectCLIOptionInjectionAndEdgeCases(t *testing.T) {
 		mustWriteFile(t, filepath.Join(injRepo, "ctrl\x07dir", "test_c.py"), "def test_c(): pass\n")
 	}
 	// Managed markers inside fenced code block must NOT set HasManagedMarkers=true
-	mustWriteFile(t, filepath.Join(injRepo, "AGENTS.md"), "```markdown\n"+startMarker+"\n"+endMarker+"\n```\n")
+	mustWriteFile(t, filepath.Join(injRepo, "AGENTS.md"), "```markdown\n"+markers.StartMarker+"\n"+markers.EndMarker+"\n```\n")
 	// CODEOWNERS sets team_detected=true even with 1 author
 	mustWriteFile(t, filepath.Join(injRepo, ".github", "CODEOWNERS"), "* @alice\n")
 	// Existing directory-mode docs
@@ -693,5 +696,361 @@ func TestDetectHarnessesAndSkillsIsolation(t *testing.T) {
 	}
 	if rep.SpecialistSkillCount != 1 {
 		t.Fatalf("expected canonical deduplicated SpecialistSkillCount=1, got %d", rep.SpecialistSkillCount)
+	}
+}
+
+func TestDetectDelegatesHarnessContainmentDirLinkDotDot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink containment test requires POSIX symlinks")
+	}
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	outside := filepath.Join(tmp, "outside")
+	outsideSub := filepath.Join(outside, "sub")
+	repo := filepath.Join(tmp, "repo")
+	for _, d := range []string{home, outsideSub, repo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Put an opencode installation and skill OUTSIDE home.
+	mustWriteFile(
+		t,
+		filepath.Join(outside, "opencode", "skills", "escaped-skill", "SKILL.md"),
+		"---\nname: escaped-skill\ndescription: Outside skill\n---\n# Escaped\n",
+	)
+
+	// 1. Symlink dir_link inside home pointing to outside/sub.
+	// Raw path "<home>/dir_link/.." traverses dir_link -> outside/sub -> .. -> outside (escapes home!).
+	dirLink := filepath.Join(home, "dir_link")
+	if err := os.Symlink(outsideSub, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	rawEscapeXDG := dirLink + string(os.PathSeparator) + ".."
+
+	t.Setenv("XDG_CONFIG_HOME", rawEscapeXDG)
+	repEscape, err := DetectRepoOnboarding(context.Background(), repo, Options{
+		HomeDir:  home,
+		Platform: "linux",
+	})
+	if err != nil {
+		t.Fatalf("DetectRepoOnboarding(escape ambient XDG) failed: %v", err)
+	}
+	if slices.Contains(repEscape.InstalledHarnesses, "opencode") {
+		t.Fatalf("ambient XDG_CONFIG_HOME=dir_link/.. escaped home and detected opencode: %v", repEscape.InstalledHarnesses)
+	}
+	if repEscape.SpecialistSkillCount != 0 {
+		t.Fatalf("ambient XDG_CONFIG_HOME=dir_link/.. escaped home and counted %d skills, want 0", repEscape.SpecialistSkillCount)
+	}
+
+	// 2. Dangling symlink inside home: "<home>/dangling_link/.." must fail closed under
+	// internal/harnesses's ResolveDirStrictCycles rather than collapsing to <home> and
+	// falsely detecting <home>/opencode.
+	mustWriteFile(
+		t,
+		filepath.Join(home, "opencode", "skills", "dangling-trap", "SKILL.md"),
+		"---\nname: dangling-trap\ndescription: Should not be reached via dangling_link/..\n---\n# Trap\n",
+	)
+	danglingLink := filepath.Join(home, "dangling_link")
+	if err := os.Symlink(filepath.Join(home, "nonexistent_target"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+	rawDanglingXDG := danglingLink + string(os.PathSeparator) + ".."
+
+	t.Setenv("XDG_CONFIG_HOME", rawDanglingXDG)
+	repDangling, err := DetectRepoOnboarding(context.Background(), repo, Options{
+		HomeDir:  home,
+		Platform: "linux",
+	})
+	if err != nil {
+		t.Fatalf("DetectRepoOnboarding(dangling ambient XDG) failed: %v", err)
+	}
+	if slices.Contains(repDangling.InstalledHarnesses, "opencode") {
+		t.Fatalf("dangling_link/.. must fail closed and ignore ambient XDG_CONFIG_HOME: %v", repDangling.InstalledHarnesses)
+	}
+	if repDangling.SpecialistSkillCount != 0 {
+		t.Fatalf("dangling_link/.. must not count skills from <home>/opencode, got %d", repDangling.SpecialistSkillCount)
+	}
+
+	// 3. Explicit Env map preserves raw dir_link/.. segments (never lexically collapsing to <home>/opencode),
+	// so OS resolution lands on <outside>/opencode rather than <home>/opencode.
+	if err := os.RemoveAll(filepath.Join(home, "opencode")); err != nil {
+		t.Fatal(err)
+	}
+	repExplicit, err := DetectRepoOnboarding(context.Background(), repo, Options{
+		HomeDir:  home,
+		Env:      map[string]string{"XDG_CONFIG_HOME": rawEscapeXDG},
+		Platform: "linux",
+	})
+	if err != nil {
+		t.Fatalf("DetectRepoOnboarding(explicit Env dir_link/..) failed: %v", err)
+	}
+	if !slices.Contains(repExplicit.InstalledHarnesses, "opencode") {
+		t.Fatalf("explicit Env dir_link/.. should preserve raw segments and resolve outside/opencode, got %v", repExplicit.InstalledHarnesses)
+	}
+	if repExplicit.SpecialistSkillCount != 1 {
+		t.Fatalf("explicit Env dir_link/.. SpecialistSkillCount = %d, want 1", repExplicit.SpecialistSkillCount)
+	}
+
+	// 4. Error propagation: cyclic HomeDir fails closed instead of falling back to filepath.Clean.
+	cycA := filepath.Join(tmp, "cyc_a")
+	cycB := filepath.Join(tmp, "cyc_b")
+	if err := os.Symlink(cycB, cycA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cycA, cycB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defaultDetectInstalledHarnesses(config.ResolveOptions{HomeDir: cycA}); err == nil {
+		t.Fatal("defaultDetectInstalledHarnesses must propagate cyclic HomeDir error")
+	}
+	if _, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: cycA}); err == nil {
+		t.Fatal("defaultCountSpecialistSkills must propagate cyclic HomeDir error")
+	}
+}
+
+func TestReadSkillTextBoundedUTF8AndTruncation(t *testing.T) {
+	// 1. Exhaustive RFC 3629 checks for isTruncatedUTF8Tail.
+	validTails := [][]byte{
+		{0xC2},             // 1/2 of 2-byte
+		{0xDF},             // 1/2 of 2-byte
+		{0xE0},             // 1/3 of 3-byte
+		{0xE0, 0xA0},       // 2/3 of 3-byte (min non-overlong)
+		{0xE2, 0x82},       // 2/3 of € (0xE2 0x82 0xAC)
+		{0xED},             // 1/3 of U+D000..U+D7FF
+		{0xED, 0x9F},       // 2/3 of U+D7FF (max pre-surrogate)
+		{0xEF, 0xBF},       // 2/3 of 3-byte
+		{0xF0},             // 1/4 of 4-byte
+		{0xF0, 0x90},       // 2/4 of 4-byte (min non-overlong)
+		{0xF0, 0x9F, 0x9A}, // 3/4 of 🚀 (0xF0 0x9F 0x9A 0x80)
+		{0xF4, 0x8F, 0xBF}, // 3/4 of U+10FFFF
+	}
+	for _, tail := range validTails {
+		if !isTruncatedUTF8Tail(tail) {
+			t.Errorf("isTruncatedUTF8Tail(% X) = false, want true", tail)
+		}
+	}
+
+	invalidTails := [][]byte{
+		{},
+		{0xF0, 0x9F, 0x9A, 0x80}, // > 3 bytes (complete)
+		{0x41},                   // ASCII
+		{0x80},                   // lone continuation
+		{0xBF},                   // lone continuation
+		{0xC0},                   // overlong 2-byte lead
+		{0xC1},                   // overlong 2-byte lead
+		{0xC3, 0xA9},             // complete 2-byte (n >= expected)
+		{0xE0, 0x80},             // overlong 3-byte
+		{0xE0, 0x9F},             // overlong 3-byte
+		{0xED, 0xA0},             // UTF-16 surrogate start
+		{0xED, 0xBF},             // UTF-16 surrogate end
+		{0xE2, 0x82, 0xAC},       // complete 3-byte (n >= expected)
+		{0xE2, 0xFF},             // invalid continuation byte
+		{0xF0, 0x80},             // overlong 4-byte
+		{0xF0, 0x8F},             // overlong 4-byte
+		{0xF4, 0x90},             // > U+10FFFF
+		{0xF5},                   // invalid 4-byte lead
+		{0xFF},                   // invalid byte
+	}
+	for _, tail := range invalidTails {
+		if isTruncatedUTF8Tail(tail) {
+			t.Errorf("isTruncatedUTF8Tail(% X) = true, want false", tail)
+		}
+	}
+
+	// 2. End-to-end specialist skill counting across short corrupted, oversized corrupted,
+	// and oversized boundary-split valid multi-byte UTF-8 files.
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeSkillBytes := func(home, skillDir string, raw []byte) {
+		t.Helper()
+		p := filepath.Join(home, ".claude", "skills", skillDir, "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	header := []byte("---\nname: test-skill\ndescription: UTF-8 boundary test\n---\n")
+
+	// 2a. Short corrupted SKILL.md ending in 0xFF MUST be rejected.
+	homeShortFF := filepath.Join(tmp, "home_short_ff")
+	writeSkillBytes(homeShortFF, "bad-ff", append(append([]byte{}, header...), 'o', 'k', 0xFF))
+	if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeShortFF, Env: map[string]string{}}); err != nil || cnt != 0 {
+		t.Fatalf("short 0xFF skill: got (%d, %v), want (0, nil)", cnt, err)
+	}
+
+	// 2b. Short SKILL.md ending in incomplete valid lead byte 0xC3 (non-truncated!) MUST be rejected.
+	homeShortLead := filepath.Join(tmp, "home_short_lead")
+	writeSkillBytes(homeShortLead, "bad-lead", append(append([]byte{}, header...), 'o', 'k', 0xC3))
+	if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeShortLead, Env: map[string]string{}}); err != nil || cnt != 0 {
+		t.Fatalf("short incomplete lead 0xC3 skill: got (%d, %v), want (0, nil)", cnt, err)
+	}
+
+	// 2c. Exact 64 KiB file ending in 0xC3 (not truncated by reader) MUST be rejected.
+	homeExact64K := filepath.Join(tmp, "home_exact_64k")
+	exactBuf := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), maxSkillReadBytes-len(header)-1)...)
+	exactBuf = append(exactBuf, 0xC3)
+	if len(exactBuf) != maxSkillReadBytes {
+		t.Fatalf("expected len=%d, got %d", maxSkillReadBytes, len(exactBuf))
+	}
+	writeSkillBytes(homeExact64K, "exact-bad", exactBuf)
+	if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeExact64K, Env: map[string]string{}}); err != nil || cnt != 0 {
+		t.Fatalf("exact 64 KiB incomplete 0xC3 skill: got (%d, %v), want (0, nil)", cnt, err)
+	}
+
+	// 2d. Oversized (> 64 KiB) SKILL.md ending at 64 KiB with invalid 0xFF MUST be rejected.
+	homeBigFF := filepath.Join(tmp, "home_big_ff")
+	bigFF := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), maxSkillReadBytes-len(header)-1)...)
+	bigFF = append(bigFF, 0xFF, 'z', 'z')
+	writeSkillBytes(homeBigFF, "big-ff", bigFF)
+	if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeBigFF, Env: map[string]string{}}); err != nil || cnt != 0 {
+		t.Fatalf("oversized 0xFF at 64 KiB boundary: got (%d, %v), want (0, nil)", cnt, err)
+	}
+
+	// 2e. Oversized (> 64 KiB) SKILL.md ending at 64 KiB with UTF-16 surrogate bytes (0xED 0xA0) MUST be rejected.
+	homeBigSurr := filepath.Join(tmp, "home_big_surr")
+	bigSurr := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), maxSkillReadBytes-len(header)-2)...)
+	bigSurr = append(bigSurr, 0xED, 0xA0, 0x80, 'z')
+	writeSkillBytes(homeBigSurr, "big-surr", bigSurr)
+	if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeBigSurr, Env: map[string]string{}}); err != nil || cnt != 0 {
+		t.Fatalf("oversized surrogate at 64 KiB boundary: got (%d, %v), want (0, nil)", cnt, err)
+	}
+
+	// 2f. Oversized (> 64 KiB) SKILL.md whose 64 KiB cut splits a valid 2-byte rune 'é' (0xC3 0xA9) IS accepted.
+	homeBigEAcute := filepath.Join(tmp, "home_big_eacute")
+	bigEAcute := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), maxSkillReadBytes-len(header)-1)...)
+	bigEAcute = append(bigEAcute, []byte("é trailing")...)
+	writeSkillBytes(homeBigEAcute, "big-eacute", bigEAcute)
+	if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeBigEAcute, Env: map[string]string{}}); err != nil || cnt != 1 {
+		t.Fatalf("oversized split 'é' at 64 KiB boundary: got (%d, %v), want (1, nil)", cnt, err)
+	}
+
+	// 2g. Oversized (> 64 KiB) SKILL.md whose 64 KiB cut splits a valid 4-byte rune '🚀' after 1, 2, or 3 bytes IS accepted.
+	for _, splitOffset := range []int{1, 2, 3} {
+		homeBigRocket := filepath.Join(tmp, fmt.Sprintf("home_big_rocket_%d", splitOffset))
+		bigRocket := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), maxSkillReadBytes-len(header)-splitOffset)...)
+		bigRocket = append(bigRocket, []byte("🚀 trailing")...)
+		writeSkillBytes(homeBigRocket, fmt.Sprintf("big-rocket-%d", splitOffset), bigRocket)
+		if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeBigRocket, Env: map[string]string{}}); err != nil || cnt != 1 {
+			t.Fatalf("oversized split '🚀' (offset=%d) at 64 KiB boundary: got (%d, %v), want (1, nil)", splitOffset, cnt, err)
+		}
+	}
+}
+
+func TestParseSkillFrontmatterLargeContinuations(t *testing.T) {
+	const numCont = 1500
+	var sb strings.Builder
+	sb.WriteString("---\n")
+	sb.WriteString("name: perf-skill\n")
+	sb.WriteString("description: token_0\n")
+	wantTokens := make([]string, 0, numCont+1)
+	wantTokens = append(wantTokens, "token_0")
+	for i := 1; i <= numCont; i++ {
+		tok := fmt.Sprintf("token_%d", i)
+		sb.WriteString("  " + tok + "\n")
+		wantTokens = append(wantTokens, tok)
+	}
+	sb.WriteString("empty_cont:\n")
+	sb.WriteString("  first\n")
+	sb.WriteString("  second\n")
+	sb.WriteString("quoted_only: \"  keep spaces  \"\n")
+	sb.WriteString("tail_key: final\n")
+	sb.WriteString("---\n# Body\n")
+
+	fm := parseSkillFrontmatter(sb.String())
+	if fm == nil {
+		t.Fatal("parseSkillFrontmatter returned nil")
+	}
+	if fm["name"] != "perf-skill" {
+		t.Fatalf("name = %q, want perf-skill", fm["name"])
+	}
+	wantDesc := strings.Join(wantTokens, " ")
+	if fm["description"] != wantDesc {
+		t.Fatalf("description len=%d mismatch (want len=%d)", len(fm["description"]), len(wantDesc))
+	}
+	if fm["empty_cont"] != "first second" {
+		t.Fatalf("empty_cont = %q, want %q", fm["empty_cont"], "first second")
+	}
+	if fm["quoted_only"] != "  keep spaces  " {
+		t.Fatalf("quoted_only = %q, want %q", fm["quoted_only"], "  keep spaces  ")
+	}
+	if fm["tail_key"] != "final" {
+		t.Fatalf("tail_key = %q, want final", fm["tail_key"])
+	}
+}
+
+func TestDefaultCountSpecialistSkillsConfigGate(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+
+	// Install one specialist skill under claude and one under gemini.
+	mustWriteFile(
+		t,
+		filepath.Join(home, ".claude", "skills", "claude-specialist", "SKILL.md"),
+		"---\nname: claude-specialist\ndescription: Claude skill\n---\n# Claude\n",
+	)
+	mustWriteFile(
+		t,
+		filepath.Join(home, ".gemini", "skills", "gemini-specialist", "SKILL.md"),
+		"---\nname: gemini-specialist\ndescription: Gemini skill\n---\n# Gemini\n",
+	)
+
+	opts := config.ResolveOptions{HomeDir: home, Env: map[string]string{}, Platform: "linux"}
+
+	// 1. Uninitialized repo (no .stewardkit.toml): skips config.Load and scans all harnesses -> 2 skills.
+	uninitRepo := filepath.Join(tmp, "uninit_repo")
+	if err := os.MkdirAll(uninitRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cntUninit, err := defaultCountSpecialistSkills(context.Background(), uninitRepo, opts)
+	if err != nil {
+		t.Fatalf("defaultCountSpecialistSkills(uninit) failed: %v", err)
+	}
+	if cntUninit != 2 {
+		t.Fatalf("uninit repo skill count = %d, want 2", cntUninit)
+	}
+
+	// 2. Initialized repo with .stewardkit.toml restricting harnesses = ["claude"] -> only 1 skill.
+	// Also write an invalid .stewardkit.local.toml to verify DisableLocal: true ignores local overrides.
+	initRepo := filepath.Join(tmp, "init_repo")
+	cfg, err := config.DefaultConfigForProfile("standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Harnesses = []string{"claude"}
+	if err := os.MkdirAll(initRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.WriteConfig(initRepo, cfg, false); err != nil {
+		t.Fatalf("WriteConfig failed: %v", err)
+	}
+	mustWriteFile(t, filepath.Join(initRepo, config.LocalConfigFilename), "this is = [invalid toml\n")
+
+	cntRestricted, err := defaultCountSpecialistSkills(context.Background(), initRepo, opts)
+	if err != nil {
+		t.Fatalf("defaultCountSpecialistSkills(restricted) failed: %v", err)
+	}
+	if cntRestricted != 1 {
+		t.Fatalf("restricted repo skill count = %d, want 1", cntRestricted)
+	}
+
+	// 3. Corrupt .stewardkit.toml safely falls back to scanning all harnesses -> 2 skills.
+	corruptRepo := filepath.Join(tmp, "corrupt_repo")
+	mustWriteFile(t, filepath.Join(corruptRepo, config.ConfigFilename), "not valid = [toml\n")
+	cntCorrupt, err := defaultCountSpecialistSkills(context.Background(), corruptRepo, opts)
+	if err != nil {
+		t.Fatalf("defaultCountSpecialistSkills(corrupt) failed: %v", err)
+	}
+	if cntCorrupt != 2 {
+		t.Fatalf("corrupt repo fallback skill count = %d, want 2", cntCorrupt)
 	}
 }

@@ -40,6 +40,9 @@ func (a *App) newInstallGlobalCommand() *cobra.Command {
 			if installAll && flags.Changed("harnesses") {
 				return a.emitError("install-global", fmt.Errorf("cannot combine --all with --harnesses"), asJSON)
 			}
+			if mode != "auto" && mode != "symlink" && mode != "copy" {
+				return a.emitError("install-global", fmt.Errorf("mode must be 'auto', 'symlink', or 'copy' (got %q)", mode), asJSON)
+			}
 
 			var harnessesList []string
 			if flags.Changed("harnesses") {

@@ -3,6 +3,7 @@ package detect
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,90 +13,16 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 )
 
-const (
-	startMarker       = "<!-- stewardkit:start -->"
-	endMarker         = "<!-- stewardkit:end -->"
-	maxSkillReadBytes = 65_536
-)
+const maxSkillReadBytes = 65_536
 
 var managedSkillNames = map[string]bool{
 	"steward-init":        true,
 	"steward-orchestrate": true,
 	"steward-sweep":       true,
 	"steward-intent-bar":  true,
-}
-
-// --- Managed marker scanner (exact 1:1 port of markers._scan_markers) ---
-
-func parseFenceOpen(lineBody string) (byte, int, bool) {
-	stripped := strings.TrimLeft(lineBody, " ")
-	if len(lineBody)-len(stripped) > 3 || stripped == "" {
-		return 0, 0, false
-	}
-	ch := stripped[0]
-	if ch != '`' && ch != '~' {
-		return 0, 0, false
-	}
-	run := 0
-	for run < len(stripped) && stripped[run] == ch {
-		run++
-	}
-	if run < 3 {
-		return 0, 0, false
-	}
-	info := stripped[run:]
-	if ch == '`' && strings.IndexByte(info, '`') >= 0 {
-		return 0, 0, false
-	}
-	return ch, run, true
-}
-
-func isFenceClose(lineBody string, fenceChar byte, fenceLen int) bool {
-	stripped := strings.TrimLeft(lineBody, " ")
-	if len(lineBody)-len(stripped) > 3 || stripped == "" || stripped[0] != fenceChar {
-		return false
-	}
-	run := 0
-	for run < len(stripped) && stripped[run] == fenceChar {
-		run++
-	}
-	if run < fenceLen {
-		return false
-	}
-	return strings.Trim(stripped[run:], " \t") == ""
-}
-
-// scanHasManagedMarkers mirrors `bool(starts and ends)` from `markers._scan_markers(text)`,
-// ignoring markers inside CommonMark fenced code blocks.
-func scanHasManagedMarkers(text string) bool {
-	var hasStart, hasEnd bool
-	var inFence bool
-	var fenceChar byte
-	var fenceLen int
-
-	for _, lineBody := range splitLinesNoEOL(text) {
-		if inFence {
-			if isFenceClose(lineBody, fenceChar, fenceLen) {
-				inFence = false
-			}
-			continue
-		}
-		if fc, fl, ok := parseFenceOpen(lineBody); ok {
-			inFence = true
-			fenceChar = fc
-			fenceLen = fl
-			continue
-		}
-		trimmed := strings.Trim(lineBody, " \t")
-		if trimmed == startMarker {
-			hasStart = true
-		} else if trimmed == endMarker {
-			hasEnd = true
-		}
-	}
-	return hasStart && hasEnd
 }
 
 func splitLinesNoEOL(s string) []string {
@@ -122,296 +49,55 @@ func splitLinesNoEOL(s string) []string {
 	return lines
 }
 
-// --- Harness detection (exact 1:1 port of harnesses.py) ---
-
-type harnessSpec struct {
-	id                  string
-	globalDirRel        string
-	globalAltDirRel     string
-	specialistSkillsRel string
-}
-
-// orderedHarnessSpecs matches Python HARNESS_SPECS canonical order.
-var orderedHarnessSpecs = []harnessSpec{
-	{id: "antigravity", globalDirRel: ".gemini/config/plugins/stewardkit", specialistSkillsRel: ".gemini/config/skills"},
-	{id: "claude", globalDirRel: ".claude/skills"},
-	{id: "codex", globalDirRel: ".agents/skills", globalAltDirRel: ".codex/skills"},
-	{id: "copilot", globalDirRel: ".copilot/skills"},
-	{id: "junie", globalDirRel: ".junie/skills"},
-	{id: "opencode", globalDirRel: ".config/opencode/skills"},
-	{id: "pi", globalDirRel: ".pi/agent/skills"},
-	{id: "qwen", globalDirRel: ".qwen/skills"},
-	{id: "deepseek", globalDirRel: ".dsh/skills"},
-	{id: "goose", globalDirRel: ".config/goose/skills"},
-	{id: "hermes", globalDirRel: ".hermes/skills"},
-	{id: "cursor", globalDirRel: ".cursor/skills"},
-	{id: "windsurf", globalDirRel: ".codeium/windsurf/skills", globalAltDirRel: ".windsurf/skills"},
-	{id: "gemini", globalDirRel: ".gemini/skills"},
-	{id: "cline", globalDirRel: ".cline/skills"},
-	{id: "roo", globalDirRel: ".roo/skills"},
-	{id: "amp", globalDirRel: ".config/amp/skills"},
-	{id: "kiro", globalDirRel: ".kiro/skills"},
-	{id: "factory", globalDirRel: ".factory/skills"},
-}
-
-var harnessSpecByID = func() map[string]harnessSpec {
-	m := make(map[string]harnessSpec, len(orderedHarnessSpecs))
-	for _, s := range orderedHarnessSpecs {
-		m[s.id] = s
-	}
-	return m
-}()
-
-type resolvedHarnessDirs struct {
-	globalDir           string
-	globalAltDir        string
-	specialistSkillDirs []string
-}
-
-func isWindowsPlat(plat string) bool {
-	return plat == "windows" || plat == "win32"
-}
-
-func isASCIIAlphaByte(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-}
-
-func isTrulyAbsoluteEnvPath(val string) bool {
-	if val == "" || strings.ContainsRune(val, 0) {
-		return false
-	}
-	if strings.HasPrefix(val, "/") {
-		return true
-	}
-	if len(val) >= 3 && isASCIIAlphaByte(val[0]) && val[1] == ':' && (val[2] == '\\' || val[2] == '/') {
-		return true
-	}
-	if strings.HasPrefix(val, `\\`) {
-		rest := val[2:]
-		if rest == "" || rest[0] == '\\' || rest[0] == '/' {
-			return false
-		}
-		parts := strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' })
-		return len(parts) >= 2 && parts[0] != "" && parts[1] != ""
-	}
-	return false
-}
-
-func isEnvPathContainedInHome(raw, homeResolved string) bool {
-	expanded, err := config.ExpandUser(raw)
-	if err != nil {
-		return false
-	}
-	resolved, err := fsutil.ResolvePathStrictCycles(expanded)
-	if err != nil {
-		return false
-	}
-	return fsutil.IsWithinRoot(homeResolved, resolved)
-}
-
-func equalResolvedDir(a, b string) bool {
-	ca := filepath.Clean(a)
-	cb := filepath.Clean(b)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(ca, cb)
-	}
-	return ca == cb
-}
-
-func resolveHomeContext(opts config.ResolveOptions) (plat, homePath string, customHome bool, lookupEnv func(string) string) {
-	plat = opts.Platform
-	if plat == "" {
-		plat = runtime.GOOS
-	}
-
-	var realHome string
-	if rawHome, err := os.UserHomeDir(); err == nil && rawHome != "" {
-		if resolved, rErr := fsutil.ResolveDirStrictCycles(rawHome); rErr == nil {
-			realHome = resolved
-		} else {
-			realHome = filepath.Clean(rawHome)
-		}
-	}
-
-	if opts.HomeDir != "" {
-		expanded, err := config.ExpandUser(opts.HomeDir)
-		if err == nil {
-			if resolved, rErr := fsutil.ResolveDirStrictCycles(expanded); rErr == nil {
-				homePath = resolved
-			} else {
-				homePath = filepath.Clean(expanded)
-			}
-		} else {
-			homePath = filepath.Clean(opts.HomeDir)
-		}
-		customHome = realHome == "" || !equalResolvedDir(homePath, realHome)
-	} else {
-		homePath = realHome
-		customHome = false
-	}
-
-	if opts.Env != nil {
-		lookupEnv = func(k string) string { return opts.Env[k] }
-	} else {
-		lookupEnv = os.Getenv
-	}
-	return plat, homePath, customHome, lookupEnv
-}
-
-func resolveHarnessDirs(spec harnessSpec, opts config.ResolveOptions) resolvedHarnessDirs {
-	plat, homePath, customHome, lookupEnv := resolveHomeContext(opts)
-
-	if spec.id == "opencode" || spec.id == "goose" || spec.id == "amp" {
-		var base string
-		if isWindowsPlat(plat) {
-			appdata := strings.TrimSpace(lookupEnv("APPDATA"))
-			useApp := isTrulyAbsoluteEnvPath(appdata)
-			if useApp && opts.Env == nil && customHome && !isEnvPathContainedInHome(appdata, homePath) {
-				useApp = false
-			}
-			if useApp {
-				if spec.id == "goose" {
-					base = filepath.Join(appdata, "Block", "goose", "config")
-				} else {
-					base = filepath.Join(appdata, spec.id)
-				}
-			} else {
-				base = filepath.Join(homePath, ".config", spec.id)
-			}
-		} else {
-			xdg := strings.TrimSpace(lookupEnv("XDG_CONFIG_HOME"))
-			useXDG := xdg != "" && !strings.ContainsRune(xdg, 0) && filepath.IsAbs(xdg)
-			if useXDG && opts.Env == nil && customHome && !isEnvPathContainedInHome(xdg, homePath) {
-				useXDG = false
-			}
-			if useXDG {
-				base = filepath.Join(xdg, spec.id)
-			} else {
-				base = filepath.Join(homePath, ".config", spec.id)
-			}
-		}
-		gdir := filepath.Join(base, "skills")
-		return resolvedHarnessDirs{
-			globalDir:           gdir,
-			specialistSkillDirs: []string{gdir},
-		}
-	}
-
-	if spec.id == "hermes" {
-		hermesHome := strings.TrimSpace(lookupEnv("HERMES_HOME"))
-		var useHermes bool
-		if isWindowsPlat(plat) {
-			useHermes = isTrulyAbsoluteEnvPath(hermesHome)
-		} else {
-			useHermes = hermesHome != "" && !strings.ContainsRune(hermesHome, 0) && filepath.IsAbs(hermesHome)
-		}
-		if useHermes && opts.Env == nil && customHome && !isEnvPathContainedInHome(hermesHome, homePath) {
-			useHermes = false
-		}
-		var base string
-		if useHermes {
-			base = hermesHome
-		} else {
-			base = filepath.Join(homePath, ".hermes")
-		}
-		gdir := filepath.Join(base, "skills")
-		return resolvedHarnessDirs{
-			globalDir:           gdir,
-			specialistSkillDirs: []string{gdir},
-		}
-	}
-
-	gdir := filepath.Join(homePath, filepath.FromSlash(spec.globalDirRel))
-	var altDir string
-	if spec.globalAltDirRel != "" {
-		altDir = filepath.Join(homePath, filepath.FromSlash(spec.globalAltDirRel))
-	}
-	var specDirs []string
-	if spec.specialistSkillsRel != "" {
-		specDirs = []string{filepath.Join(homePath, filepath.FromSlash(spec.specialistSkillsRel))}
-	} else if altDir != "" {
-		specDirs = []string{gdir, altDir}
-	} else {
-		specDirs = []string{gdir}
-	}
-	return resolvedHarnessDirs{
-		globalDir:           gdir,
-		globalAltDir:        altDir,
-		specialistSkillDirs: specDirs,
-	}
-}
-
 func dirExistsSafe(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && info.IsDir()
 }
 
-func fileExistsSafe(p string) bool {
-	info, err := os.Stat(p)
-	return err == nil && info.Mode().IsRegular()
+func defaultDetectInstalledHarnesses(opts config.ResolveOptions) ([]string, error) {
+	return harnesses.DetectGlobalHarnesses(opts)
 }
 
-func isHarnessInstalled(spec harnessSpec, dirs resolvedHarnessDirs) bool {
-	if spec.id == "gemini" {
-		geminiRoot := filepath.Dir(dirs.globalDir)
-		return dirExistsSafe(filepath.Join(geminiRoot, "skills")) ||
-			dirExistsSafe(filepath.Join(geminiRoot, "extensions")) ||
-			fileExistsSafe(filepath.Join(geminiRoot, "settings.json")) ||
-			fileExistsSafe(filepath.Join(geminiRoot, "GEMINI.md"))
+// defaultCountSpecialistSkills mirrors `skills.discover_skills(include_managed=False)`.
+// When `.stewardkit.toml` does not exist in repoRoot, it skips `config.Load` completely
+// (avoiding redundant git subprocess probes on uninitialized repos) and scans all canonical
+// harnesses. When `.stewardkit.toml` exists, it loads project config only (DisableLocal &
+// DisableUser, bounded by GitDetectTimeout) and falls back to all harnesses on config error.
+func defaultCountSpecialistSkills(ctx context.Context, repoRoot string, opts config.ResolveOptions) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if spec.id == "antigravity" {
-		// globalDir is <home>/.gemini/config/plugins/stewardkit -> parents[2] is <home>/.gemini
-		geminiRoot := filepath.Dir(filepath.Dir(filepath.Dir(dirs.globalDir)))
-		return dirExistsSafe(filepath.Join(geminiRoot, "config")) ||
-			dirExistsSafe(filepath.Join(geminiRoot, "antigravity"))
-	}
-	if spec.id == "pi" {
-		// globalDir is <home>/.pi/agent/skills -> parents[1] is <home>/.pi
-		return dirExistsSafe(filepath.Dir(filepath.Dir(dirs.globalDir)))
-	}
-	if dirs.globalAltDir != "" {
-		return dirExistsSafe(filepath.Dir(dirs.globalAltDir)) ||
-			dirExistsSafe(filepath.Dir(dirs.globalDir))
-	}
-	return dirExistsSafe(filepath.Dir(dirs.globalDir))
-}
 
-func defaultDetectInstalledHarnesses(opts config.ResolveOptions) []string {
-	detected := []string{}
-	for _, spec := range orderedHarnessSpecs {
-		dirs := resolveHarnessDirs(spec, opts)
-		if isHarnessInstalled(spec, dirs) {
-			detected = append(detected, spec.id)
-		}
-	}
-	return detected
-}
-
-// --- Specialist skill counting (exact 1:1 port of skills.discover_skills(include_managed=False)) ---
-
-func defaultCountSpecialistSkills(ctx context.Context, repoRoot string, opts config.ResolveOptions) int {
-	// Match detect.py lines 519-531: try with repo_root config harnesses; on ConfigError, fall back to all harnesses.
+	allSpecs := harnesses.AllSpecs()
 	var harnessesToScan []string
-	loadOpts := config.LoadOptions{
-		HomeDir:  opts.HomeDir,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-	}
-	if cfg, err := config.Load(ctx, repoRoot, loadOpts); err == nil && cfg != nil && len(cfg.Harnesses) > 0 {
-		allowed := make(map[string]bool, len(cfg.Harnesses))
-		for _, h := range cfg.Harnesses {
-			allowed[h] = true
-		}
-		for _, spec := range orderedHarnessSpecs {
-			if allowed[spec.id] {
-				harnessesToScan = append(harnessesToScan, spec.id)
+
+	cfgPath := filepath.Join(repoRoot, config.ConfigFilename)
+	if _, lstatErr := os.Lstat(cfgPath); lstatErr == nil {
+		loadCtx, cancel := context.WithTimeout(ctx, GitDetectTimeout)
+		cfg, err := config.Load(loadCtx, repoRoot, config.LoadOptions{
+			DisableLocal: true,
+			DisableUser:  true,
+			HomeDir:      opts.HomeDir,
+			Env:          opts.Env,
+			Platform:     opts.Platform,
+		})
+		cancel()
+		if err == nil && cfg != nil && len(cfg.Harnesses) > 0 {
+			allowed := make(map[string]bool, len(cfg.Harnesses))
+			for _, h := range cfg.Harnesses {
+				allowed[h] = true
+			}
+			for _, spec := range allSpecs {
+				if allowed[spec.ID] {
+					harnessesToScan = append(harnessesToScan, spec.ID)
+				}
 			}
 		}
 	}
 	if len(harnessesToScan) == 0 {
-		harnessesToScan = make([]string, len(orderedHarnessSpecs))
-		for i, spec := range orderedHarnessSpecs {
-			harnessesToScan[i] = spec.id
+		harnessesToScan = make([]string, len(allSpecs))
+		for i, spec := range allSpecs {
+			harnessesToScan[i] = spec.ID
 		}
 	}
 
@@ -474,12 +160,15 @@ func defaultCountSpecialistSkills(ctx context.Context, repoRoot string, opts con
 	}
 
 	for _, hid := range harnessesToScan {
-		spec, ok := harnessSpecByID[hid]
+		spec, ok := harnesses.Lookup(hid)
 		if !ok {
 			continue
 		}
-		dirs := resolveHarnessDirs(spec, opts)
-		for _, sdir := range dirs.specialistSkillDirs {
+		dirs, err := harnesses.ResolveSpecPaths(spec, opts)
+		if err != nil {
+			return 0, err
+		}
+		for _, sdir := range dirs.SpecialistSkillDirs {
 			isLink, err := fsutil.IsSymlinkOrJunction(sdir)
 			if err != nil {
 				continue
@@ -495,7 +184,11 @@ func defaultCountSpecialistSkills(ctx context.Context, repoRoot string, opts con
 			if !dirExistsSafe(sdir) {
 				continue
 			}
-			children, err := os.ReadDir(sdir)
+			resolvedSdir, err := fsutil.ResolveDirStrictCycles(sdir)
+			if err != nil {
+				continue
+			}
+			children, err := os.ReadDir(resolvedSdir)
 			if err != nil {
 				continue
 			}
@@ -505,7 +198,7 @@ func defaultCountSpecialistSkills(ctx context.Context, repoRoot string, opts con
 				if strings.HasPrefix(cname, ".") || managedSkillNames[cname] {
 					continue
 				}
-				childPath := filepath.Join(sdir, cname)
+				childPath := filepath.Join(resolvedSdir, cname)
 				if !validateDirEntry(childPath) {
 					continue
 				}
@@ -535,20 +228,60 @@ func defaultCountSpecialistSkills(ctx context.Context, repoRoot string, opts con
 		}
 	}
 
-	return len(seenCanonical)
+	return len(seenCanonical), nil
 }
 
-// readSkillTextBounded reads up to maxSkillReadBytes from a canonical regular file
-// without blocking on FIFOs, matching skills._read_skill_text_bounded (truncating
-// cleanly if a multi-byte UTF-8 sequence is split at the 64 KiB boundary).
-func readSkillTextBounded(canonical string) (string, bool) {
-	// canonical has already been resolved by ResolvePathStrictCycles; read via fsutil
-	// bounded non-blocking helper first if within limit, or read prefix if larger.
-	if text, err := fsutil.ReadRegularUTF8Bounded(canonical, maxSkillReadBytes); err == nil {
-		return text, true
+// isTruncatedUTF8Tail reports whether tail (1..3 bytes) is a valid incomplete
+// leading RFC 3629 UTF-8 byte sequence (1:1 parity with skills._is_truncated_utf8_tail).
+func isTruncatedUTF8Tail(tail []byte) bool {
+	n := len(tail)
+	if n < 1 || n > 3 {
+		return false
 	}
-	// If the skill file is larger than maxSkillReadBytes, read the first maxSkillReadBytes
-	// safely (only after verifying regular file via fsutil.OpenInRoot on parent dir).
+	lead := tail[0]
+	var expected int
+	switch {
+	case lead >= 0xC2 && lead <= 0xDF:
+		expected = 2
+	case lead >= 0xE0 && lead <= 0xEF:
+		expected = 3
+	case lead >= 0xF0 && lead <= 0xF4:
+		expected = 4
+	default:
+		return false
+	}
+	if n >= expected {
+		return false
+	}
+	for _, b := range tail[1:] {
+		if b < 0x80 || b > 0xBF {
+			return false
+		}
+	}
+	if n >= 2 {
+		b1 := tail[1]
+		if lead == 0xE0 && b1 < 0xA0 {
+			return false
+		}
+		if lead == 0xED && b1 > 0x9F {
+			return false
+		}
+		if lead == 0xF0 && b1 < 0x90 {
+			return false
+		}
+		if lead == 0xF4 && b1 > 0x8F {
+			return false
+		}
+	}
+	return true
+}
+
+// readSkillTextBounded opens a canonical regular file non-blocking in a single open
+// via fsutil.OpenInRoot and reads at most maxSkillReadBytes+1 bytes. Only when the
+// file exceeds maxSkillReadBytes (genuine boundary truncation) may a trailing 1..3
+// byte incomplete RFC 3629 UTF-8 sequence be trimmed; short or corrupted UTF-8 files
+// are strictly rejected.
+func readSkillTextBounded(canonical string) (string, bool) {
 	parent := filepath.Dir(canonical)
 	base := filepath.Base(canonical)
 	f, err := fsutil.OpenInRoot(parent, base)
@@ -557,23 +290,27 @@ func readSkillTextBounded(canonical string) (string, bool) {
 	}
 	defer f.Close()
 
-	buf := make([]byte, maxSkillReadBytes)
-	total := 0
-	for total < len(buf) {
-		n, rErr := f.Read(buf[total:])
-		total += n
-		if rErr != nil {
-			break
-		}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSkillReadBytes+1))
+	if err != nil {
+		return "", false
 	}
-	data := buf[:total]
+
+	truncated := len(raw) > maxSkillReadBytes
+	data := raw
+	if truncated {
+		data = raw[:maxSkillReadBytes]
+	}
 	if utf8.Valid(data) {
 		return string(data), true
 	}
-	// Trim up to 3 trailing incomplete UTF-8 bytes if split at boundary.
-	for trim := 1; trim <= 3 && trim < len(data); trim++ {
-		if utf8.Valid(data[:len(data)-trim]) {
-			return string(data[:len(data)-trim]), true
+	if !truncated {
+		return "", false
+	}
+	for trim := 1; trim <= 3 && trim <= len(data); trim++ {
+		prefix := data[:len(data)-trim]
+		tail := data[len(data)-trim:]
+		if isTruncatedUTF8Tail(tail) && utf8.Valid(prefix) {
+			return string(prefix), true
 		}
 	}
 	return "", false
@@ -598,6 +335,7 @@ func parseSkillFrontmatter(text string) map[string]string {
 	data := make(map[string]string)
 	var currentKey, blockStyle string
 	var blockLines []string
+	var contParts []string
 
 	flushBlock := func() {
 		if currentKey != "" && blockStyle != "" {
@@ -605,6 +343,13 @@ func parseSkillFrontmatter(text string) map[string]string {
 		}
 		blockStyle = ""
 		blockLines = nil
+	}
+
+	flushCont := func() {
+		if currentKey != "" && len(contParts) > 0 {
+			data[currentKey] = strings.TrimSpace(strings.Join(contParts, " "))
+		}
+		contParts = nil
 	}
 
 	for _, raw := range lines[1:endIdx] {
@@ -621,13 +366,13 @@ func parseSkillFrontmatter(text string) map[string]string {
 			continue
 		}
 		if isIndented && currentKey != "" {
-			if data[currentKey] != "" {
-				data[currentKey] = strings.TrimSpace(data[currentKey] + " " + trimmed)
-			} else {
-				data[currentKey] = trimmed
+			if len(contParts) == 0 && data[currentKey] != "" {
+				contParts = append(contParts, data[currentKey])
 			}
+			contParts = append(contParts, trimmed)
 			continue
 		}
+		flushCont()
 		colonIdx := strings.IndexByte(raw, ':')
 		if colonIdx < 0 {
 			return nil
@@ -655,6 +400,7 @@ func parseSkillFrontmatter(text string) map[string]string {
 		currentKey = key
 	}
 	flushBlock()
+	flushCont()
 	return data
 }
 

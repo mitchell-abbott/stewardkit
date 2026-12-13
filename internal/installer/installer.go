@@ -212,7 +212,6 @@ func IsKitRoot(candidate string) bool {
 //  1. Explicit STEWARDKIT_ROOT env var (if lookupEnv returns non-empty)
 //  2. Explicit start directory and its ancestors
 //  3. Current executable directory and its ancestors
-//  4. Current working directory (only if itself a valid kit root)
 func FindKitRoot(start string, lookupEnv func(string) string) (string, error) {
 	if lookupEnv == nil {
 		lookupEnv = os.Getenv
@@ -260,11 +259,6 @@ func FindKitRoot(start string, lookupEnv func(string) string) (string, error) {
 			_ = addCandidate(filepath.Dir(resolvedExe), true)
 		} else {
 			_ = addCandidate(filepath.Dir(exe), true)
-		}
-	}
-	if cwd, err := os.Getwd(); err == nil && cwd != "" {
-		if resolvedCwd, rerr := fsutil.ResolveDirStrictCycles(cwd); rerr == nil {
-			candidates = append(candidates, resolvedCwd)
 		}
 	}
 

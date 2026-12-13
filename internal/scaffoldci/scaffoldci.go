@@ -40,6 +40,7 @@ const (
 var (
 	workflowBranchRE    = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 	nitsDirForbiddenSet = "*?+![]${}\"'"
+	isSymlinkOrJunction = fsutil.IsSymlinkOrJunction
 )
 
 // ScaffoldCIError is returned when workflow scaffolding inputs, mode, or containment checks fail.
@@ -197,7 +198,11 @@ func ValidateScaffoldCIPaths(repoRoot string, relPaths []string) ([]string, erro
 		return nil, wrapScaffoldError(err, "%v", err)
 	}
 	if info, lErr := os.Lstat(githubDir); lErr == nil {
-		if isLink, _ := fsutil.IsSymlinkOrJunction(githubDir); isLink {
+		isLink, linkErr := isSymlinkOrJunction(githubDir)
+		if linkErr != nil && !errors.Is(linkErr, os.ErrNotExist) {
+			return nil, wrapScaffoldError(linkErr, "unable to inspect .github: %v", linkErr)
+		}
+		if isLink {
 			return nil, newScaffoldError("refusing to traverse symlink or junction: %s", githubDir)
 		}
 		if !info.IsDir() {
@@ -212,7 +217,11 @@ func ValidateScaffoldCIPaths(repoRoot string, relPaths []string) ([]string, erro
 		return nil, wrapScaffoldError(err, "%v", err)
 	}
 	if info, lErr := os.Lstat(workflowsDir); lErr == nil {
-		if isLink, _ := fsutil.IsSymlinkOrJunction(workflowsDir); isLink {
+		isLink, linkErr := isSymlinkOrJunction(workflowsDir)
+		if linkErr != nil && !errors.Is(linkErr, os.ErrNotExist) {
+			return nil, wrapScaffoldError(linkErr, "unable to inspect .github/workflows: %v", linkErr)
+		}
+		if isLink {
 			return nil, newScaffoldError("refusing to traverse symlink or junction: %s", workflowsDir)
 		}
 		if !info.IsDir() {
@@ -229,7 +238,11 @@ func ValidateScaffoldCIPaths(repoRoot string, relPaths []string) ([]string, erro
 			return nil, wrapScaffoldError(err, "%v", err)
 		}
 		if info, lErr := os.Lstat(target); lErr == nil {
-			if isLink, _ := fsutil.IsSymlinkOrJunction(target); isLink {
+			isLink, linkErr := isSymlinkOrJunction(target)
+			if linkErr != nil && !errors.Is(linkErr, os.ErrNotExist) {
+				return nil, wrapScaffoldError(linkErr, "unable to inspect workflow target %s: %v", rel, linkErr)
+			}
+			if isLink {
 				return nil, newScaffoldError("refusing to modify symlink or junction: %s", rel)
 			}
 			if !info.Mode().IsRegular() {

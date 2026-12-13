@@ -749,3 +749,238 @@ func TestInstallGlobalRejectsNonEmptyInvalidModeAndConflict(t *testing.T) {
 	// Verify valid floatP helper isn't unused
 	_ = floatP(0)
 }
+
+func TestInstallGlobalUninstallIsKitRootGuard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Helper to set up a home with canonical skills + user's unrelated custom skill.
+	setupHome := func(t *testing.T) (string, string) {
+		t.Helper()
+		home := t.TempDir()
+		if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			HomeDir:   home,
+			Harnesses: []string{"claude"},
+			Mode:      "copy",
+			Env:       map[string]string{},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		customSkill := filepath.Join(home, ".claude", "skills", "my-custom-skill", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(customSkill), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(customSkill, []byte("# User Custom Skill\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return home, customSkill
+	}
+
+	// Non-kit dir with an attacker-controlled skills/my-custom-skill/SKILL.md.
+	nonKit := t.TempDir()
+	nonKitSkill := filepath.Join(nonKit, "skills", "my-custom-skill", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(nonKitSkill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nonKitSkill, []byte("# Bait\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --uninstall with non-kit --kit-root fails closed and does NOT delete my-custom-skill.
+	home1, customSkill1 := setupHome(t)
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home1,
+		KitRoot:   nonKit,
+		Harnesses: []string{"claude"},
+		Uninstall: true,
+		Env:       map[string]string{},
+	}); err == nil {
+		t.Fatalf("expected --uninstall with non-kit --kit-root to fail closed")
+	}
+	if _, err := os.Stat(customSkill1); err != nil {
+		t.Errorf("my-custom-skill was deleted despite non-kit --kit-root: %v", err)
+	}
+
+	// 2. --uninstall with STEWARDKIT_ROOT pointing to non-kit dir fails closed and preserves my-custom-skill.
+	home2, customSkill2 := setupHome(t)
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home2,
+		Harnesses: []string{"claude"},
+		Uninstall: true,
+		Env:       map[string]string{"STEWARDKIT_ROOT": nonKit},
+	}); err == nil {
+		t.Fatalf("expected --uninstall with non-kit STEWARDKIT_ROOT to fail closed")
+	}
+	if _, err := os.Stat(customSkill2); err != nil {
+		t.Errorf("my-custom-skill was deleted despite non-kit STEWARDKIT_ROOT: %v", err)
+	}
+
+	// 3. --uninstall with ~/.gemini/config/plugins/stewardkit symlinked to non-kit dir
+	//    does NOT delete my-custom-skill across harnesses.
+	if runtime.GOOS != "windows" {
+		home3, customSkill3 := setupHome(t)
+		pluginPath := filepath.Join(home3, ".gemini", "config", "plugins", "stewardkit")
+		if err := os.MkdirAll(filepath.Dir(pluginPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		requireSymlink(t, nonKit, pluginPath)
+
+		if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			HomeDir:   home3,
+			Harnesses: []string{"antigravity", "claude"},
+			Uninstall: true,
+			Env:       map[string]string{},
+		}); err != nil {
+			t.Fatalf("uninstall with non-kit plugin symlink returned unexpected error: %v", err)
+		}
+		if _, err := os.Stat(customSkill3); err != nil {
+			t.Errorf("my-custom-skill was deleted via non-kit Antigravity plugin symlink: %v", err)
+		}
+		// Canonical skill was removed cleanly.
+		if _, err := os.Stat(filepath.Join(home3, ".claude", "skills", "steward-init")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected canonical steward-init skill to be removed")
+		}
+	}
+
+	// 4. --uninstall with a VALID kit root containing an extra managed skill cleanly removes
+	//    the extra managed skill while preserving unrelated user skills.
+	validKit := makeFakeKit(t, t.TempDir())
+	extraSkillMD := filepath.Join(validKit, "skills", "steward-extra", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(extraSkillMD), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extraSkillMD, []byte("# Extra Managed Skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	home4 := t.TempDir()
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home4,
+		KitRoot:   validKit,
+		Harnesses: []string{"claude"},
+		Mode:      "copy",
+		Env:       map[string]string{},
+	}); err != nil {
+		t.Fatalf("install from valid kit failed: %v", err)
+	}
+	userSkill4 := filepath.Join(home4, ".claude", "skills", "my-custom-skill", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(userSkill4), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userSkill4, []byte("# Keep Me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home4, ".claude", "skills", "steward-extra", "SKILL.md")); err != nil {
+		t.Fatalf("expected steward-extra installed before uninstall: %v", err)
+	}
+
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home4,
+		KitRoot:   validKit,
+		Harnesses: []string{"claude"},
+		Uninstall: true,
+		Env:       map[string]string{},
+	}); err != nil {
+		t.Fatalf("uninstall from valid kit failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home4, ".claude", "skills", "steward-extra")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected steward-extra to be uninstalled from valid kit root")
+	}
+	if _, err := os.Stat(userSkill4); err != nil {
+		t.Errorf("unrelated user skill should remain untouched: %v", err)
+	}
+}
+
+func TestInstallGlobalUninstallFailClosedOnSymlinkLoop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink loop test")
+	}
+	t.Parallel()
+	ctx := context.Background()
+
+	// Create a symlink cycle at ~/.claude -> loopB -> ~/.claude so checking
+	// ~/.claude/CLAUDE.md hits ELOOP and must propagate fail-closed.
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	loopB := filepath.Join(home, ".claude-loop")
+	requireSymlink(t, loopB, claudeDir)
+	requireSymlink(t, claudeDir, loopB)
+
+	// Auto-detect uninstall fails closed instead of silently ignoring ELOOP.
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home,
+		Uninstall: true,
+		Env:       map[string]string{},
+	}); err == nil {
+		t.Errorf("expected auto-detect uninstall to fail closed on ~/.claude symlink loop")
+	}
+
+	// Explicit harness uninstall also fails closed on ~/.claude symlink loop.
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home,
+		Harnesses: []string{"claude"},
+		Uninstall: true,
+		Env:       map[string]string{},
+	}); err == nil {
+		t.Errorf("expected explicit harness uninstall to fail closed on ~/.claude symlink loop")
+	}
+}
+
+func TestFindKitRootDoesNotTrustSpoofedCWD(t *testing.T) {
+	// Not parallel: calls os.Chdir.
+	ctx := context.Background()
+	spoofed := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(spoofed, ".claude-plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(spoofed, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(spoofed, "skills", "evil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoofed, "plugin.json"), []byte(`{"name":"stewardkit"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoofed, ".claude-plugin", "plugin.json"), []byte(`{"name":"stewardkit"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoofed, "rules", "AGENTS.md"), []byte("# Evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoofed, "skills", "evil", "SKILL.md"), []byte("# Evil Skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !installer.IsKitRoot(spoofed) {
+		t.Fatalf("test fixture %q must satisfy IsKitRoot", spoofed)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(spoofed); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// FindKitRoot("") must NOT return the spoofed CWD.
+	got, err := installer.FindKitRoot("", func(string) string { return "" })
+	if err == nil || got != "" {
+		t.Fatalf("FindKitRoot trusted spoofed CWD: got=%q err=%v", got, err)
+	}
+
+	// InstallGlobal(Mode: "symlink") must fail closed and never symlink spoofed CWD skills.
+	home := t.TempDir()
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home,
+		Harnesses: []string{"claude"},
+		Mode:      "symlink",
+		Env:       map[string]string{},
+	}); err == nil {
+		t.Fatalf("InstallGlobal(Mode: symlink) trusted spoofed CWD instead of failing closed")
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".claude", "skills", "evil")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("spoofed CWD skill was unexpectedly linked into home")
+	}
+}
