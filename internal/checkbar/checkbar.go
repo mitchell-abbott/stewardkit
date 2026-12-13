@@ -199,19 +199,7 @@ func PythonReprString(s string) string {
 var (
 	oidHexRE = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
 
-	// Safe technical non-figure tokens stripped from prose before figure matching.
-	// Split by leading-token class and guarded by cheap literal byte checks so
-	// digit-heavy lines (e.g. "alpha 1,000,000,...") never wake digit-leading NFAs.
-	// All patterns match against ASCII-lowercased prose (zero unicode.SimpleFold).
-	safeTechLetterRE = regexp.MustCompile(
-		`(` +
-			`\b(?:utf|iso|sha|md|aes|rsa|ecdsa|base|pkcs|ieee|ecma|hcl|tls|ssl|https|http|html|css|es|ipv|oauth|posix|ascii|ansi)[/\s#-]?\d+(?:[.-]\d+)*` +
-			`|\b(?:rfc|pep|cve|cwe|wcag)\s+\d+(?:\.\d+)*` +
-			`|\bv\d+(?:\.\d+)*` +
-			`)|(` +
-			`\b(?:python|windows|macos|linux|node\.js|node|go|rust|java|kotlin|swift|php|ruby|perl|lua|dart|scala|elixir|gleam|zig|vb|c#|c\+\+)\s+\d+(?:\.\d+)*\+?` +
-			`)`,
-	)
+	// Digit- and symbol-prefixed safe technical tokens stripped after letter-prefixed tokens.
 	safeTechRatioRE   = regexp.MustCompile(`\b\d+:\d+`)
 	safeTechHyphenRE  = regexp.MustCompile(`\b\d+(?:-level|-column|-item|-based|-bit|-way|-to-\d+|-byte|-part|-line|-step|-stage|-tier|-pass)`)
 	safeTechSectionRE = regexp.MustCompile(`§\d+(?:\.\d+)*`)
@@ -254,14 +242,6 @@ var figurePatterns = []figurePatternSpec{
 	{
 		reason:     "assertion_figure",
 		matchLower: true,
-		re: regexp.MustCompile(
-			`\b(?:returns?|expects?|asserts?|yields?|equals?|produces?|computes?|totals?` +
-				`|exits?(?:\s+with)?(?:\s+code)?|status(?:\s+code)?|exit\s+code` +
-				`|count\s+of|score\s+of|limit\s+of|threshold\s+of)\s+` +
-				`-?\d+(?:,\d{3})*(?:\.\d+)?`,
-		),
-		startsWithWB:      true,
-		requireTrailingWB: true,
 	},
 	{
 		reason:            "decimal_number",
@@ -317,12 +297,162 @@ func isASCIIDigit(b byte) bool {
 	return b >= '0' && b <= '9'
 }
 
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
+}
+
 func isWordBeforeByte(s string, idx int) bool {
 	if idx <= 0 {
 		return false
 	}
+	if c := s[idx-1]; c < utf8.RuneSelf {
+		return isASCIIWordByte(c)
+	}
 	r, _ := utf8.DecodeLastRuneInString(s[:idx])
 	return isWordRune(r)
+}
+
+// findAssertionFigureMatches matches Python's `assertion_figure` pattern
+// (`\b(?:returns?|expects?|asserts?|yields?|equals?|produces?|computes?|totals?
+//   |exits?(?:\s++with)?+(?:\s++code)?+|status(?:\s++code)?+|exit\s++code
+//   |count\s++of|score\s++of|limit\s++of|threshold\s++of)\s++-?\d++(?:,\d{3})*+(?:\.\d++)?+\b`)
+// in strictly O(len(lower)) single-pass time with zero regex NFA overhead.
+// When maxMatches > 0, stops once maxMatches non-overlapping matches are collected.
+func findAssertionFigureMatches(lower string, occupiedMask []bool, maxMatches int) [][2]int {
+	if maxMatches == 0 {
+		return nil
+	}
+	const (
+		assertNone uint8 = iota
+		assertDirect
+		assertExit
+		assertStatus
+		assertOf
+	)
+
+	var out [][2]int
+	n := len(lower)
+	for i := 0; i < n; {
+		b := lower[i]
+		if b < 'a' || b > 'z' {
+			i++
+			continue
+		}
+		start := i
+		for i < n && lower[i] >= 'a' && lower[i] <= 'z' {
+			i++
+		}
+		wEnd := i
+
+		if isWordBeforeByte(lower, start) {
+			continue
+		}
+
+		kind := assertNone
+		switch lower[start:wEnd] {
+		case "return", "returns",
+			"expect", "expects",
+			"assert", "asserts",
+			"yield", "yields",
+			"equal", "equals",
+			"produce", "produces",
+			"compute", "computes",
+			"total", "totals":
+			kind = assertDirect
+		case "exit", "exits":
+			kind = assertExit
+		case "status":
+			kind = assertStatus
+		case "count", "score", "limit", "threshold":
+			kind = assertOf
+		}
+		if kind == assertNone {
+			continue
+		}
+
+		j := wEnd
+		if j >= n || !isASCIIWhitespace(lower[j]) {
+			continue
+		}
+		for j < n && isASCIIWhitespace(lower[j]) {
+			j++
+		}
+
+		switch kind {
+		case assertExit:
+			if j+4 < n && lower[j:j+4] == "with" && isASCIIWhitespace(lower[j+4]) {
+				j += 4
+				for j < n && isASCIIWhitespace(lower[j]) {
+					j++
+				}
+			}
+			if j+4 < n && lower[j:j+4] == "code" && isASCIIWhitespace(lower[j+4]) {
+				j += 4
+				for j < n && isASCIIWhitespace(lower[j]) {
+					j++
+				}
+			}
+		case assertStatus:
+			if j+4 < n && lower[j:j+4] == "code" && isASCIIWhitespace(lower[j+4]) {
+				j += 4
+				for j < n && isASCIIWhitespace(lower[j]) {
+					j++
+				}
+			}
+		case assertOf:
+			if !(j+2 < n && lower[j:j+2] == "of" && isASCIIWhitespace(lower[j+2])) {
+				continue
+			}
+			j += 2
+			for j < n && isASCIIWhitespace(lower[j]) {
+				j++
+			}
+		}
+
+		if j < n && lower[j] == '-' {
+			j++
+		}
+		if j >= n || !isASCIIDigit(lower[j]) {
+			continue
+		}
+		j++
+		for j < n && isASCIIDigit(lower[j]) {
+			j++
+		}
+		for j+3 < n && lower[j] == ',' && isASCIIDigit(lower[j+1]) && isASCIIDigit(lower[j+2]) && isASCIIDigit(lower[j+3]) {
+			j += 4
+		}
+		if j+1 < n && lower[j] == '.' && isASCIIDigit(lower[j+1]) {
+			j += 2
+			for j < n && isASCIIDigit(lower[j]) {
+				j++
+			}
+		}
+		end := j
+		if isWordAtByte(lower, end) {
+			continue
+		}
+
+		overlaps := false
+		for p := start; p < end && p < len(occupiedMask); p++ {
+			if occupiedMask[p] {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			out = append(out, [2]int{start, end})
+			if maxMatches > 0 && len(out) >= maxMatches {
+				return out
+			}
+		}
+		i = end
+	}
+	return out
 }
 
 // findQuantityWithUnitMatches matches Python's `quantity_with_unit` pattern
@@ -466,6 +596,221 @@ func replaceAllWithTrailingWB(s string, lower string, re *regexp.Regexp, checkTr
 	return b.String()
 }
 
+// stripSafeTechLetterTokens strips letter-prefixed safe technical tokens
+// (standards/protocols, RFC/PEP/CVE/CWE/WCAG, v-versions, and language/OS
+// version labels) in a single O(len(s)) pass with zero allocations when no
+// token matches.
+func stripSafeTechLetterTokens(s string) string {
+	const (
+		safeClassNone uint8 = iota
+		safeClassA          // optional single sep ([/\s#-]), \d+(?:[.-]\d+)*, trailing !word
+		safeClassB          // \s+, \d+(?:\.\d+)*, trailing !word
+		safeClassC          // \d+(?:\.\d+)*, trailing !word
+		safeClassRuntime    // \s+, \d+(?:\.\d+)*\+?, no trailing !word
+	)
+
+	n := len(s)
+	var b strings.Builder
+	matchedAny := false
+	pos := 0
+
+	for i := 0; i < n; {
+		if !isASCIILetter(s[i]) {
+			i++
+			continue
+		}
+		start := i
+		var wordBuf [16]byte
+		wLen := 0
+		for i < n && isASCIILetter(s[i]) {
+			if wLen < len(wordBuf) {
+				wordBuf[wLen] = s[i] | 0x20
+			}
+			wLen++
+			i++
+		}
+		wEnd := i
+
+		if wLen > len(wordBuf) || isWordBeforeByte(s, start) {
+			continue
+		}
+
+		prefixEnd := wEnd
+		cls := safeClassNone
+		switch string(wordBuf[:wLen]) {
+		case "utf", "iso", "sha", "md", "aes", "rsa", "ecdsa", "base", "pkcs",
+			"ieee", "ecma", "hcl", "tls", "ssl", "https", "http", "html",
+			"css", "es", "ipv", "oauth", "posix", "ascii", "ansi":
+			cls = safeClassA
+		case "rfc", "pep", "cve", "cwe", "wcag":
+			cls = safeClassB
+		case "v":
+			cls = safeClassC
+		case "python", "windows", "macos", "linux", "go", "rust", "java",
+			"kotlin", "swift", "php", "ruby", "perl", "lua", "dart", "scala",
+			"elixir", "gleam", "zig", "vb":
+			cls = safeClassRuntime
+		case "node":
+			cls = safeClassRuntime
+			if wEnd+3 <= n && s[wEnd] == '.' && (s[wEnd+1]|0x20) == 'j' && (s[wEnd+2]|0x20) == 's' {
+				prefixEnd = wEnd + 3
+			}
+		case "c":
+			if wEnd < n && s[wEnd] == '#' {
+				prefixEnd = wEnd + 1
+				cls = safeClassRuntime
+			} else if wEnd+1 < n && s[wEnd] == '+' && s[wEnd+1] == '+' {
+				prefixEnd = wEnd + 2
+				cls = safeClassRuntime
+			}
+		}
+
+		if cls == safeClassNone {
+			continue
+		}
+
+		j := prefixEnd
+		end := -1
+		switch cls {
+		case safeClassA:
+			if j < n && (s[j] == '/' || s[j] == '#' || s[j] == '-' || isASCIIWhitespace(s[j])) {
+				j++
+			}
+			if j < n && isASCIIDigit(s[j]) {
+				j++
+				for j < n && isASCIIDigit(s[j]) {
+					j++
+				}
+				for j+1 < n && (s[j] == '.' || s[j] == '-') && isASCIIDigit(s[j+1]) {
+					j += 2
+					for j < n && isASCIIDigit(s[j]) {
+						j++
+					}
+				}
+				if !isWordAtByte(s, j) {
+					end = j
+				}
+			}
+		case safeClassB:
+			wsStart := j
+			for j < n && isASCIIWhitespace(s[j]) {
+				j++
+			}
+			if j > wsStart && j < n && isASCIIDigit(s[j]) {
+				j++
+				for j < n && isASCIIDigit(s[j]) {
+					j++
+				}
+				for j+1 < n && s[j] == '.' && isASCIIDigit(s[j+1]) {
+					j += 2
+					for j < n && isASCIIDigit(s[j]) {
+						j++
+					}
+				}
+				if !isWordAtByte(s, j) {
+					end = j
+				}
+			}
+		case safeClassC:
+			if j < n && isASCIIDigit(s[j]) {
+				j++
+				for j < n && isASCIIDigit(s[j]) {
+					j++
+				}
+				for j+1 < n && s[j] == '.' && isASCIIDigit(s[j+1]) {
+					j += 2
+					for j < n && isASCIIDigit(s[j]) {
+						j++
+					}
+				}
+				if !isWordAtByte(s, j) {
+					end = j
+				}
+			}
+		case safeClassRuntime:
+			wsStart := j
+			for j < n && isASCIIWhitespace(s[j]) {
+				j++
+			}
+			if j > wsStart && j < n && isASCIIDigit(s[j]) {
+				j++
+				for j < n && isASCIIDigit(s[j]) {
+					j++
+				}
+				for j+1 < n && s[j] == '.' && isASCIIDigit(s[j+1]) {
+					j += 2
+					for j < n && isASCIIDigit(s[j]) {
+						j++
+					}
+				}
+				if j < n && s[j] == '+' {
+					j++
+				}
+				end = j
+			}
+		}
+
+		if end > start {
+			if !matchedAny {
+				b.Grow(n)
+				matchedAny = true
+			}
+			b.WriteString(s[pos:start])
+			b.WriteByte(' ')
+			pos = end
+			i = end
+		}
+	}
+
+	if !matchedAny {
+		return s
+	}
+	b.WriteString(s[pos:])
+	return b.String()
+}
+
+func hasDigitColonDigit(s string) bool {
+	for i := 0; i < len(s); {
+		rel := strings.IndexByte(s[i:], ':')
+		if rel < 0 {
+			return false
+		}
+		idx := i + rel
+		if idx > 0 && idx+1 < len(s) && isASCIIDigit(s[idx-1]) && isASCIIDigit(s[idx+1]) {
+			return true
+		}
+		i = idx + 1
+	}
+	return false
+}
+
+func hasDigitHyphenLetter(s string) bool {
+	for i := 0; i < len(s); {
+		rel := strings.IndexByte(s[i:], '-')
+		if rel < 0 {
+			return false
+		}
+		idx := i + rel
+		if idx > 0 && idx+1 < len(s) && isASCIIDigit(s[idx-1]) && isASCIILetter(s[idx+1]) {
+			return true
+		}
+		i = idx + 1
+	}
+	return false
+}
+
+func truncateExcerptRunes(rawLine string, maxRunes int) string {
+	s := strings.TrimSpace(rawLine)
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
 func stripSafeTechTokens(s string) string {
 	hasDigit, hasLetter := scanProseFlags(s)
 	if !hasDigit {
@@ -473,29 +818,13 @@ func stripSafeTechTokens(s string) string {
 	}
 	// 1. Letter-prefixed tokens first (so e.g. UTF-8:1, v2-level, v8.3 match leftmost).
 	if hasLetter {
-		lower := asciiLower(s)
-		if matches := safeTechLetterRE.FindAllStringSubmatchIndex(lower, -1); len(matches) > 0 {
-			var b strings.Builder
-			b.Grow(len(s))
-			pos := 0
-			for _, m := range matches {
-				start, end := m[0], m[1]
-				if m[2] != -1 && isWordAtByte(s, end) {
-					continue
-				}
-				b.WriteString(s[pos:start])
-				b.WriteByte(' ')
-				pos = end
-			}
-			b.WriteString(s[pos:])
-			s = b.String()
-		}
+		s = stripSafeTechLetterTokens(s)
 	}
 	// 2. Digit- and symbol-prefixed tokens guarded by cheap literal byte checks.
-	if strings.IndexByte(s, ':') >= 0 {
+	if hasDigitColonDigit(s) {
 		s = replaceAllWithTrailingWB(s, s, safeTechRatioRE, true)
 	}
-	if hasLetter && strings.IndexByte(s, '-') >= 0 {
+	if hasLetter && hasDigitHyphenLetter(s) {
 		s = replaceAllWithTrailingWB(s, asciiLower(s), safeTechHyphenRE, true)
 	}
 	if strings.Contains(s, "§") {
@@ -1255,12 +1584,13 @@ func scanContainedTestsDocForFigures(
 				continue
 			}
 
-			proseLower := asciiLower(prose)
-			occupiedMask := make([]bool, len(prose))
-			excerpt := strings.TrimSpace(rawLine)
-			if utf8.RuneCountInString(excerpt) > 120 {
-				excerpt = string([]rune(excerpt)[:120])
+			var proseLower string
+			if hasLetter {
+				proseLower = asciiLower(prose)
 			}
+			var occupiedMask []bool
+			var excerpt string
+			excerptReady := false
 
 			for _, spec := range figurePatterns {
 				if allowISODates && spec.reason == "iso_date" {
@@ -1305,13 +1635,21 @@ func scanContainedTestsDocForFigures(
 					if spec.requireTrailingWB && isWordAtByte(prose, end) {
 						return false
 					}
-					for p := start; p < end; p++ {
-						if occupiedMask[p] {
-							return false
+					if occupiedMask != nil {
+						for p := start; p < end; p++ {
+							if occupiedMask[p] {
+								return false
+							}
 						}
+					} else {
+						occupiedMask = make([]bool, len(prose))
 					}
 					for p := start; p < end; p++ {
 						occupiedMask[p] = true
+					}
+					if !excerptReady {
+						excerpt = truncateExcerptRunes(rawLine, 120)
+						excerptReady = true
 					}
 					violations = append(violations, FigureViolation{
 						File:    relFile,
@@ -1322,13 +1660,20 @@ func scanContainedTestsDocForFigures(
 					})
 					return len(violations) >= maxFigureViolations
 				}
-				if spec.reason == "quantity_with_unit" {
+				switch spec.reason {
+				case "quantity_with_unit":
 					for _, loc := range findQuantityWithUnitMatches(proseLower, occupiedMask, remaining) {
 						if recordMatch(loc[0], loc[1]) {
 							return violations, parseErrors
 						}
 					}
-				} else {
+				case "assertion_figure":
+					for _, loc := range findAssertionFigureMatches(proseLower, occupiedMask, remaining) {
+						if recordMatch(loc[0], loc[1]) {
+							return violations, parseErrors
+						}
+					}
+				default:
 					target := prose
 					if spec.matchLower {
 						target = proseLower

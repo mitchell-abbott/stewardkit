@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -1810,5 +1811,339 @@ func TestCheckBarR3_1CommittedHeadSecretMaskedByStagedChanges(t *testing.T) {
 		if gotCS := parsePorcelainHeadDivergentZ(monoRaw, "Packages/PkgA", exempt, false); len(gotCS) != 0 {
 			t.Errorf("parsePorcelainHeadDivergentZ(ci=false) = %+v, want empty", gotCS)
 		}
+	})
+}
+
+func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stripSafeTechLetterTokens_parity_and_all_classes", func(t *testing.T) {
+		// Reference regex matching the pre-scanner RE2 implementation for 100% differential parity.
+		refRE := regexp.MustCompile(
+			`(` +
+				`\b(?:utf|iso|sha|md|aes|rsa|ecdsa|base|pkcs|ieee|ecma|hcl|tls|ssl|https|http|html|css|es|ipv|oauth|posix|ascii|ansi)[/\s#-]?\d+(?:[.-]\d+)*` +
+				`|\b(?:rfc|pep|cve|cwe|wcag)\s+\d+(?:\.\d+)*` +
+				`|\bv\d+(?:\.\d+)*` +
+				`)|(` +
+				`\b(?:python|windows|macos|linux|node\.js|node|go|rust|java|kotlin|swift|php|ruby|perl|lua|dart|scala|elixir|gleam|zig|vb|c#|c\+\+)\s+\d+(?:\.\d+)*\+?` +
+				`)`,
+		)
+		refStrip := func(s string) string {
+			lower := asciiLower(s)
+			matches := refRE.FindAllStringSubmatchIndex(lower, -1)
+			if len(matches) == 0 {
+				return s
+			}
+			var b strings.Builder
+			b.Grow(len(s))
+			pos := 0
+			for _, m := range matches {
+				start, end := m[0], m[1]
+				if m[2] != -1 && isWordAtByte(s, end) {
+					continue
+				}
+				b.WriteString(s[pos:start])
+				b.WriteByte(' ')
+				pos = end
+			}
+			b.WriteString(s[pos:])
+			return b.String()
+		}
+
+		// Every Class A, Class B, Class C, and Group 2 prefix + boundary / edge cases.
+		cases := []struct {
+			input       string
+			wantChanged bool
+		}{
+			// All 24 Class A prefixes across all separator forms (none, /, -, #, space, tab) and multi-segment versions
+			{"UTF-8", true},
+			{"utf8", true},
+			{"ISO-8601", true},
+			{"SHA-256", true},
+			{"MD5", true},
+			{"AES 256", true},
+			{"RSA-4096", true},
+			{"ECDSA 256", true},
+			{"base64", true},
+			{"PKCS#7", true},
+			{"IEEE 754", true},
+			{"ECMA-262", true},
+			{"HCL2", true},
+			{"TLS 1.3", true},
+			{"SSL/3.0", true},
+			{"HTTPS/2", true},
+			{"HTTP/1.1", true},
+			{"HTML5", true},
+			{"CSS3", true},
+			{"ES2020", true},
+			{"IPv6", true},
+			{"OAuth 2.0", true},
+			{"POSIX 1003.1-2017", true},
+			{"ASCII 7", true},
+			{"ANSI\t16", true},
+			{"utf-8.1-2.3", true},
+			{"UTF-8:1", true},
+			{"utf-8-", true},
+			{"(sha-256), [tls1.3]", true},
+			{"utf-v1", true},
+			{"utf-8-v1", true},
+
+			// All 5 Class B prefixes
+			{"RFC 9110", true},
+			{"PEP 639", true},
+			{"CVE 2026.1", true},
+			{"CWE 79", true},
+			{"WCAG  2.1", true},
+			{"rfc\t3629-1", true},
+
+			// Class C prefix
+			{"v1", true},
+			{"v1.2.3", true},
+			{"V2.0", true},
+			{"v2-level", true},
+			{"v1.2.", true},
+			{"v8.3", true},
+
+			// All 23 Group 2 runtime/language prefixes (including node.js, c#, c++ and optional +)
+			{"Python 3.11", true},
+			{"Python 3.11+", true},
+			{"Windows 11", true},
+			{"macOS 15.1", true},
+			{"Linux 6.8+", true},
+			{"Node.js 20", true},
+			{"NODE.JS 22.1+", true},
+			{"Node 20", true},
+			{"Go 1.24", true},
+			{"Rust 1.82+", true},
+			{"Java 21", true},
+			{"Kotlin 2.0", true},
+			{"Swift 6.0", true},
+			{"PHP 8.3", true},
+			{"Ruby 3.3", true},
+			{"Perl 5.38", true},
+			{"Lua 5.4", true},
+			{"Dart 3.5", true},
+			{"Scala 3.4", true},
+			{"Elixir 1.17", true},
+			{"Gleam 1.5", true},
+			{"Zig 0.13", true},
+			{"VB 16.9", true},
+			{"C# 12", true},
+			{"C++ 20+", true},
+			{"c#  12.0+", true},
+			{"c++\t23", true},
+			// Group 2 has NO trailing word-boundary check (matches Python \+? behavior)
+			{"Python 3.11a", true},
+			{"Python 3.11+extra", true},
+			{"Python 3.", true},
+			{"foo.node.js 20", true},
+
+			// Rejections: trailing word-boundary on Group 1, leading word-boundary, double/missing separators
+			{"v2a", false},
+			{"utf8x", false},
+			{"utf-8a", false},
+			{"utf-8v1", false},
+			{"rfc 9110a", false},
+			{"rfc9110", false},
+			{"utf  8", false},
+			{"http//2", false},
+			{"httpss 2", false},
+			{"node.js20", false},
+			{"node.jsa 20", false},
+			{"c#12", false},
+			{"c++20", false},
+			{"c 20", false},
+			{"python3.11", false},
+			{"foo_utf-8", false},
+			{"123v1", false},
+			{"_v1", false},
+			{"a_python 3.11", false},
+			{"foo_node.js 20", false},
+			{"foo_c# 12", false},
+			{"alpha 1,000,000 beta", false},
+			{"1 ms 2 ms 3 ms", false},
+			{"supercalifragilisticexpialidocious 42", false},
+		}
+
+		for _, tc := range cases {
+			got := stripSafeTechLetterTokens(tc.input)
+			want := refStrip(tc.input)
+			if got != want {
+				t.Errorf("stripSafeTechLetterTokens(%q) = %q, want %q (refRE parity mismatch)", tc.input, got, want)
+			}
+			if (got != tc.input) != tc.wantChanged {
+				t.Errorf("stripSafeTechLetterTokens(%q) changed=%v, want %v (got %q)", tc.input, got != tc.input, tc.wantChanged, got)
+			}
+		}
+
+		// Unicode word-boundary rejections (matching Python \b)
+		for _, uniReject := range []string{"éutf-8", "v1.2é", "épython 3.11"} {
+			if got := stripSafeTechLetterTokens(uniReject); got != uniReject {
+				t.Errorf("stripSafeTechLetterTokens(%q) = %q, want unchanged (Unicode word boundary)", uniReject, got)
+			}
+		}
+
+		// Multi-token line parity
+		multi := "Checks UTF-8, SHA-256, RFC 9110, v1.2.3, Node.js 20, C# 12, C++ 20+, and Python 3.11+ cleanly."
+		if got, want := stripSafeTechLetterTokens(multi), refStrip(multi); got != want {
+			t.Errorf("multi-token mismatch:\n got: %q\nwant: %q", got, want)
+		}
+	})
+
+	t.Run("findAssertionFigureMatches_parity_and_all_triggers", func(t *testing.T) {
+		refRE := regexp.MustCompile(
+			`\b(?:returns?|expects?|asserts?|yields?|equals?|produces?|computes?|totals?` +
+				`|exits?(?:\s+with)?(?:\s+code)?|status(?:\s+code)?|exit\s+code` +
+				`|count\s+of|score\s+of|limit\s+of|threshold\s+of)\s+` +
+				`-?\d+(?:,\d{3})*(?:\.\d+)?`,
+		)
+		refFind := func(s string) []string {
+			lower := asciiLower(s)
+			locs := refRE.FindAllStringIndex(lower, -1)
+			var out []string
+			for _, loc := range locs {
+				if isWordAtByte(s, loc[1]) {
+					continue
+				}
+				out = append(out, s[loc[0]:loc[1]])
+			}
+			return out
+		}
+
+		cases := []struct {
+			input string
+			want  []string
+		}{
+			// All 8 singular/plural direct verbs
+			{"return 1 and returns 2", []string{"return 1", "returns 2"}},
+			{"expect 3 and expects 4", []string{"expect 3", "expects 4"}},
+			{"assert 5 and asserts 6", []string{"assert 5", "asserts 6"}},
+			{"yield 7 and yields 8", []string{"yield 7", "yields 8"}},
+			{"equal 9 and equals 10", []string{"equal 9", "equals 10"}},
+			{"produce 11 and produces 12", []string{"produce 11", "produces 12"}},
+			{"compute 13 and computes 14", []string{"compute 13", "computes 14"}},
+			{"total 15 and totals 16", []string{"total 15", "totals 16"}},
+
+			// All exit/exits combinations
+			{"exit 0", []string{"exit 0"}},
+			{"exits 1", []string{"exits 1"}},
+			{"exit with 2", []string{"exit with 2"}},
+			{"exits with 3", []string{"exits with 3"}},
+			{"exit code 4", []string{"exit code 4"}},
+			{"exits code 5", []string{"exits code 5"}},
+			{"exit with code 6", []string{"exit with code 6"}},
+			{"exits with code 7", []string{"exits with code 7"}},
+			{"exits  with\tcode  127", []string{"exits  with\tcode  127"}},
+
+			// All status combinations
+			{"status 200", []string{"status 200"}},
+			{"status code 404", []string{"status code 404"}},
+			{"Status  Code\t503", []string{"Status  Code\t503"}},
+
+			// All four "... of" triggers
+			{"count of 10", []string{"count of 10"}},
+			{"score of 99.5", []string{"score of 99.5"}},
+			{"limit of 1,000", []string{"limit of 1,000"}},
+			{"threshold of -0.25", []string{"threshold of -0.25"}},
+
+			// Number formats (negative, commas, decimals, trailing punctuation)
+			{"Returns -42,000.5.", []string{"Returns -42,000.5"}},
+			{"returns 1,000,000", []string{"returns 1,000,000"}},
+			{"returns 1.", []string{"returns 1"}},
+			{"returns 1,23", []string{"returns 1"}},
+			{"returns 1,2345", nil},
+
+			// Partial-overlap recovery (must advance only past head word on miss!)
+			{"exit status 200", []string{"status 200"}},
+			{"exit with status 200", []string{"status 200"}},
+			{"exit with code returns 5", []string{"returns 5"}},
+			{"status code expects -7", []string{"expects -7"}},
+			{"count of returns 5", []string{"returns 5"}},
+			{"exit with exit 1", []string{"exit 1"}},
+
+			// Rejections: trailing/leading word boundaries & invalid phrase shapes
+			{"returns 10ms", nil},
+			{"returns 1abc", nil},
+			{"returns 1.2a", nil},
+			{"returns 1returns 2", nil},
+			{"foo_returns 5", nil},
+			{"1returns 5", nil},
+			{"count off 10", nil},
+			{"exit withcode 1", nil},
+			{"exit code code 1", nil},
+			{"exit with with 1", nil},
+			{"status codes 200", nil},
+			{"returns --5", nil},
+			{"returns - 5", nil},
+			{"returns -", nil},
+			{"exit code", nil},
+			{"count of", nil},
+			{"returns5", nil},
+			{"returns_5", nil},
+		}
+
+		for _, tc := range cases {
+			lower := asciiLower(tc.input)
+			locs := findAssertionFigureMatches(lower, nil, -1)
+			var got []string
+			for _, loc := range locs {
+				got = append(got, tc.input[loc[0]:loc[1]])
+			}
+			wantRef := refFind(tc.input)
+			if strings.Join(got, "|") != strings.Join(wantRef, "|") {
+				t.Errorf("findAssertionFigureMatches(%q) = %v, want refRE %v", tc.input, got, wantRef)
+			}
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Errorf("findAssertionFigureMatches(%q) = %v, want %v", tc.input, got, tc.want)
+			}
+		}
+
+		// Unicode boundary rejections (matching Python \b)
+		for _, uniReject := range []string{"éreturns 5", "returns 5é"} {
+			if locs := findAssertionFigureMatches(asciiLower(uniReject), nil, -1); len(locs) != 0 {
+				t.Errorf("findAssertionFigureMatches(%q) = %v, want empty", uniReject, locs)
+			}
+		}
+
+		// End-to-end ScanTestsDocForFigures check: quantity_with_unit takes precedence over assertion_figure,
+		// original casing preserved, and dense 15,000 assertion_figure tokens bounded to maxFigureViolations quickly.
+		repo := t.TempDir()
+		writeFileTest(t, repo, "docs/tests.md",
+			"### tests/test_assert.py\n"+
+				"- `test_precedence`: Returns 10ms and Status Code 200 and exit status 404.\n"+
+				"- `test_safe_tech`: Supports Node.js 20, C# 12, C++ 20+, RFC 9110, UTF-8, SHA-256, IPv6, v1.2.3, Python 3.11+.\n",
+		)
+		viols, errs := ScanTestsDocForFigures(repo, "docs/tests.md", false)
+		if len(errs) != 0 {
+			t.Fatalf("unexpected parse errors: %v", errs)
+		}
+		if len(viols) != 3 {
+			t.Fatalf("got %d violations %+v, want 3 (10ms, Status Code 200, status 404)", len(viols), viols)
+		}
+		if viols[0].Reason != "quantity_with_unit" || viols[0].Match != "10ms" {
+			t.Errorf("viols[0] = %+v, want quantity_with_unit 10ms", viols[0])
+		}
+		if viols[1].Reason != "assertion_figure" || viols[1].Match != "Status Code 200" {
+			t.Errorf("viols[1] = %+v, want assertion_figure Status Code 200", viols[1])
+		}
+		if viols[2].Reason != "assertion_figure" || viols[2].Match != "status 404" {
+			t.Errorf("viols[2] = %+v, want assertion_figure status 404", viols[2])
+		}
+
+		denseRepo := t.TempDir()
+		writeFileTest(t, denseRepo, "docs/tests.md",
+			"### tests/test_dense_assert.py\n"+
+				"- `test_dense_assert`: "+strings.Repeat("returns 1 ", 15_000)+"\n",
+		)
+		t0 := time.Now()
+		denseViols, denseErrs := ScanTestsDocForFigures(denseRepo, "docs/tests.md", false)
+		denseElapsed := time.Since(t0)
+		if len(denseErrs) != 0 || len(denseViols) != maxFigureViolations {
+			t.Fatalf("dense assertion_figure: got %d violations, errs=%v (want %d)", len(denseViols), denseErrs, maxFigureViolations)
+		}
+		if denseElapsed > 2*time.Second {
+			t.Errorf("dense 15,000 assertion_figure scan took %v (expected < 2s)", denseElapsed)
+		}
+		t.Logf("dense_assertion 15,000 scan: %v", denseElapsed)
 	})
 }
