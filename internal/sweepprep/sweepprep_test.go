@@ -614,9 +614,16 @@ func TestPrepareSweepGlobalAndExcludedModes(t *testing.T) {
 	// 3. Excluded mode returns SweepPrepError
 	exclDir := filepath.Join(base, "excluded_repo")
 	_ = os.MkdirAll(exclDir, 0o755)
-	ucPath := filepath.Join(home, ".config", "stewardkit", "config.toml")
-	exclNorm := filepath.ToSlash(exclDir)
-	writeFile(t, ucPath, "[stewardkit.projectless]\nexclude_paths = [\""+exclNorm+"\"]\n")
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("UserConfigPath failed: %v", err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.ExcludePaths = []string{exclDir}
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatalf("WriteUserConfig failed: %v", err)
+	}
 	_, err = PrepareSweep(context.Background(), exclDir, SweepOptions{
 		HomeDir:     home,
 		DiskUsageFn: ampleDisk,
