@@ -1,0 +1,1265 @@
+package delivery
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
+)
+
+func ampleDisk(_ string) (float64, error) {
+	return 80.0, nil
+}
+
+func boolPtr(b bool) *bool {
+	return &b
+}
+
+func floatPtr(f float64) *float64 {
+	return &f
+}
+
+func runGitTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmdArgs := append([]string{"-C", dir}, args...)
+	cmd := exec.Command("git", cmdArgs...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initGitTestRepo(t *testing.T, repo, defaultBranch string) {
+	t.Helper()
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	cmd := exec.Command("git", "init", "-b", defaultBranch, repo)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+	runGitTest(t, repo, "config", "user.email", "test@example.com")
+	runGitTest(t, repo, "config", "user.name", "Test User")
+	runGitTest(t, repo, "config", "commit.gpgsign", "false")
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "initial")
+}
+
+func writeTestFile(t *testing.T, p, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatalf("mkdir parent of %s: %v", p, err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", p, err)
+	}
+}
+
+func setupDeliveryRepo(t *testing.T, deliveryMode, featureBranch string) (home, repo string) {
+	t.Helper()
+	tmp := t.TempDir()
+	home = filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	repo = filepath.Join(tmp, "repo")
+	if _, err := installer.InitRepo(context.Background(), repo, installer.InitOptions{
+		DefaultBranch:         String("main"),
+		DeliveryMode:          String(deliveryMode),
+		RequireTestsDocParity: boolPtr(false),
+		MinFreeDiskGB:         floatPtr(0.0),
+	}); err != nil {
+		t.Fatalf("InitRepo failed: %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo, "src", "app.py"), "def run() -> int:\n    return 1\n")
+	writeTestFile(t, filepath.Join(repo, "tests", "test_app.py"), "def test_run():\n    assert True\n")
+	initGitTestRepo(t, repo, "main")
+
+	if featureBranch != "main" {
+		runGitTest(t, repo, "checkout", "-b", featureBranch)
+		writeTestFile(t, filepath.Join(repo, "src", "app.py"), "def run() -> int:\n    return 2\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "feature commit")
+	}
+	return home, repo
+}
+
+func checksByName(list []checks.CheckResult) map[string]checks.CheckResult {
+	out := make(map[string]checks.CheckResult, len(list))
+	for _, c := range list {
+		out[c.Name] = c
+	}
+	return out
+}
+
+func staticGhRunner(exitCode int, stdout, stderr string) GhRunner {
+	return func(_ context.Context, _ []string, _ string) (*GhResult, error) {
+		return &GhResult{
+			ExitCode: exitCode,
+			Stdout:   stdout,
+			Stderr:   stderr,
+		}, nil
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return string(b)
+}
+
+func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
+	ctx := context.Background()
+	home, repo := setupDeliveryRepo(t, "pull-request", "feat/ship")
+
+	// 1. Clean feature branch + green CheckRun & StatusContext -> PASS + exact check order & JSON schema
+	greenPayload := mustJSON(t, map[string]any{
+		"number":           42,
+		"state":            "OPEN",
+		"isDraft":          false,
+		"baseRefName":      "main",
+		"mergeStateStatus": "CLEAN",
+		"statusCheckRollup": []map[string]any{
+			{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
+			{"__typename": "StatusContext", "context": "ci/lint", "state": "SUCCESS"},
+		},
+	})
+	repGreen, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    staticGhRunner(0, greenPayload, ""),
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery green failed: %v", err)
+	}
+	if !repGreen.OK {
+		t.Fatalf("expected OK=true, got false; checks=%+v", repGreen.Checks)
+	}
+	if repGreen.PRNumber == nil || *repGreen.PRNumber != 42 {
+		t.Fatalf("expected PRNumber=42, got %v", repGreen.PRNumber)
+	}
+	if repGreen.PRState == nil || *repGreen.PRState != "OPEN" {
+		t.Fatalf("expected PRState=OPEN, got %v", repGreen.PRState)
+	}
+	if repGreen.PRBaseRef == nil || *repGreen.PRBaseRef != "main" {
+		t.Fatalf("expected PRBaseRef=main, got %v", repGreen.PRBaseRef)
+	}
+	if repGreen.PRMergeState == nil || *repGreen.PRMergeState != "CLEAN" {
+		t.Fatalf("expected PRMergeState=CLEAN, got %v", repGreen.PRMergeState)
+	}
+
+	gotNames := make([]string, 0, len(repGreen.Checks))
+	for _, c := range repGreen.Checks {
+		gotNames = append(gotNames, c.Name)
+	}
+	wantOrder := []string{
+		"working_tree",
+		"branch_target",
+		"git_hygiene",
+		"repo_sync",
+		"tests_parity",
+		"protected_files",
+		"no_test_figures_in_docs",
+		"secret_scan",
+		"python_compat",
+		"perf_prescreen",
+		"disk_space",
+		"ci_checks",
+	}
+	if !slices.Equal(gotNames, wantOrder) {
+		t.Fatalf("check order mismatch:\ngot:  %v\nwant: %v", gotNames, wantOrder)
+	}
+	byName := checksByName(repGreen.Checks)
+	if byName["ci_checks"].Status != checks.StatusPass || !strings.Contains(byName["ci_checks"].Detail, "2 passed") {
+		t.Fatalf("unexpected ci_checks: %+v", byName["ci_checks"])
+	}
+
+	// Verify canonical JSON payload keys and non-nil empty arrays
+	rawJSON, err := json.Marshal(repGreen.ToJSONPayload())
+	if err != nil {
+		t.Fatalf("marshal ToJSONPayload: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	for _, key := range []string{
+		"ok", "mode", "repo", "git_toplevel", "branch", "base_ref",
+		"delivery_mode", "merge_strategy", "dirty", "dirty_files",
+		"pr_number", "pr_state", "pr_base_ref", "pr_merge_state",
+		"checks", "prescreen_findings",
+	} {
+		if _, exists := decoded[key]; !exists {
+			t.Errorf("JSON payload missing key %q", key)
+		}
+	}
+	if arr, ok := decoded["dirty_files"].([]any); !ok || len(arr) != 0 {
+		t.Errorf("expected dirty_files=[], got %#v", decoded["dirty_files"])
+	}
+	if arr, ok := decoded["prescreen_findings"].([]any); !ok || len(arr) != 0 {
+		t.Errorf("expected prescreen_findings=[], got %#v", decoded["prescreen_findings"])
+	}
+
+	// 2. Failing CheckRun & failing StatusContext -> FAIL
+	failPayload := mustJSON(t, map[string]any{
+		"number":           42,
+		"state":            "OPEN",
+		"baseRefName":      "main",
+		"mergeStateStatus": "UNSTABLE",
+		"statusCheckRollup": []map[string]any{
+			{"__typename": "CheckRun", "name": "unit-tests", "status": "COMPLETED", "conclusion": "FAILURE"},
+			{"__typename": "StatusContext", "context": "security/scan", "state": "ERROR"},
+		},
+	})
+	repFail, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    staticGhRunner(0, failPayload, ""),
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery fail CI err: %v", err)
+	}
+	if repFail.OK {
+		t.Fatalf("expected OK=false on failing CI")
+	}
+	ciFail := checksByName(repFail.Checks)["ci_checks"]
+	if ciFail.Status != checks.StatusFail || !strings.Contains(ciFail.Detail, "unit-tests") || !strings.Contains(ciFail.Detail, "security/scan") {
+		t.Fatalf("unexpected failing ci_checks: %+v", ciFail)
+	}
+
+	// 3. Pending CheckRun & StatusContext -> FAIL
+	pendingPayload := mustJSON(t, map[string]any{
+		"number":           42,
+		"state":            "OPEN",
+		"baseRefName":      "main",
+		"mergeStateStatus": "BLOCKED",
+		"statusCheckRollup": []map[string]any{
+			{"__typename": "CheckRun", "name": "build-linux", "status": "IN_PROGRESS", "conclusion": nil},
+			{"__typename": "StatusContext", "context": "deploy/preview", "state": "PENDING"},
+		},
+	})
+	repPending, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    staticGhRunner(0, pendingPayload, ""),
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery pending CI err: %v", err)
+	}
+	if repPending.OK {
+		t.Fatalf("expected OK=false on pending CI")
+	}
+	ciPend := checksByName(repPending.Checks)["ci_checks"]
+	if ciPend.Status != checks.StatusFail || !strings.Contains(ciPend.Detail, "build-linux") || !strings.Contains(ciPend.Detail, "deploy/preview") {
+		t.Fatalf("unexpected pending ci_checks: %+v", ciPend)
+	}
+
+	// 4. CLOSED & MERGED PRs -> FAIL
+	for _, st := range []string{"CLOSED", "MERGED"} {
+		payload := mustJSON(t, map[string]any{
+			"number":           42,
+			"state":            st,
+			"isDraft":          false,
+			"baseRefName":      "main",
+			"mergeStateStatus": "CLEAN",
+			"statusCheckRollup": []map[string]any{
+				{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
+			},
+		})
+		rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+			GhRunner:    staticGhRunner(0, payload, ""),
+		})
+		if err != nil {
+			t.Fatalf("state=%s err: %v", st, err)
+		}
+		if rep.OK {
+			t.Fatalf("expected OK=false for state=%s", st)
+		}
+		ci := checksByName(rep.Checks)["ci_checks"]
+		if ci.Status != checks.StatusFail || !strings.Contains(ci.Detail, "not OPEN") {
+			t.Fatalf("state=%s unexpected ci_checks: %+v", st, ci)
+		}
+	}
+
+	// 5. Draft PRs (isDraft=true or mergeStateStatus=DRAFT) -> FAIL
+	for _, draftCase := range []map[string]any{
+		{
+			"number": 42, "state": "OPEN", "isDraft": true, "baseRefName": "main", "mergeStateStatus": "CLEAN",
+			"statusCheckRollup": []map[string]any{{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}},
+		},
+		{
+			"number": 42, "state": "OPEN", "isDraft": false, "baseRefName": "main", "mergeStateStatus": "DRAFT",
+			"statusCheckRollup": []map[string]any{{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}},
+		},
+	} {
+		rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+			GhRunner:    staticGhRunner(0, mustJSON(t, draftCase), ""),
+		})
+		if err != nil {
+			t.Fatalf("draft err: %v", err)
+		}
+		if rep.OK {
+			t.Fatalf("expected OK=false for draft PR")
+		}
+		ci := checksByName(rep.Checks)["ci_checks"]
+		if ci.Status != checks.StatusFail || !strings.Contains(ci.Detail, "draft") {
+			t.Fatalf("unexpected draft ci_checks: %+v", ci)
+		}
+	}
+
+	// 6. Bad mergeStateStatus (DIRTY, UNSTABLE, BLOCKED) -> FAIL even with passing check
+	for _, badState := range []string{"DIRTY", "UNSTABLE", "BLOCKED"} {
+		payload := mustJSON(t, map[string]any{
+			"number": 42, "state": "OPEN", "isDraft": false, "baseRefName": "main", "mergeStateStatus": badState,
+			"statusCheckRollup": []map[string]any{{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}},
+		})
+		rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+			GhRunner:    staticGhRunner(0, payload, ""),
+		})
+		if err != nil {
+			t.Fatalf("mergeState=%s err: %v", badState, err)
+		}
+		if rep.OK {
+			t.Fatalf("expected OK=false for mergeStateStatus=%s", badState)
+		}
+		ci := checksByName(rep.Checks)["ci_checks"]
+		if ci.Status != checks.StatusFail || !strings.Contains(ci.Detail, badState) {
+			t.Fatalf("unexpected mergeState=%s ci_checks: %+v", badState, ci)
+		}
+	}
+
+	// 7. Malformed statusCheckRollup (non-list and non-object entry) -> FAIL
+	malformedNonList := mustJSON(t, map[string]any{
+		"number": 42, "state": "OPEN", "baseRefName": "main", "mergeStateStatus": "CLEAN",
+		"statusCheckRollup": map[string]any{"not": "a list"},
+	})
+	repML, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    staticGhRunner(0, malformedNonList, ""),
+	})
+	if err != nil || repML.OK || checksByName(repML.Checks)["ci_checks"].Status != checks.StatusFail {
+		t.Fatalf("expected FAIL on non-list statusCheckRollup; err=%v rep=%+v", err, repML)
+	}
+
+	malformedEntry := mustJSON(t, map[string]any{
+		"number": 42, "state": "OPEN", "baseRefName": "main", "mergeStateStatus": "CLEAN",
+		"statusCheckRollup": []any{"not-a-dict"},
+	})
+	repME, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    staticGhRunner(0, malformedEntry, ""),
+	})
+	if err != nil || repME.OK {
+		t.Fatalf("expected FAIL on malformed rollup entry; err=%v", err)
+	}
+	if !strings.Contains(checksByName(repME.Checks)["ci_checks"].Detail, "(malformed status entry)") {
+		t.Fatalf("unexpected malformed entry detail: %+v", checksByName(repME.Checks)["ci_checks"])
+	}
+
+	// 8. Empty rollup: CLEAN -> WARN (OK=true); UNKNOWN/BEHIND -> FAIL (OK=false)
+	emptyClean := mustJSON(t, map[string]any{
+		"number": 42, "state": "OPEN", "baseRefName": "main", "mergeStateStatus": "CLEAN",
+		"statusCheckRollup": []any{},
+	})
+	repEC, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    staticGhRunner(0, emptyClean, ""),
+	})
+	if err != nil || !repEC.OK || checksByName(repEC.Checks)["ci_checks"].Status != checks.StatusWarn {
+		t.Fatalf("expected WARN+OK on empty CLEAN rollup; err=%v ci=%+v", err, checksByName(repEC.Checks)["ci_checks"])
+	}
+
+	for _, badEmpty := range []string{"UNKNOWN", "BEHIND"} {
+		payload := mustJSON(t, map[string]any{
+			"number": 42, "state": "OPEN", "baseRefName": "main", "mergeStateStatus": badEmpty,
+			"statusCheckRollup": []any{},
+		})
+		rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+			GhRunner:    staticGhRunner(0, payload, ""),
+		})
+		if err != nil || rep.OK || checksByName(rep.Checks)["ci_checks"].Status != checks.StatusFail {
+			t.Fatalf("expected FAIL on empty %s rollup; err=%v ci=%+v", badEmpty, err, checksByName(rep.Checks)["ci_checks"])
+		}
+	}
+
+	// 9. Base branch mismatch -> WARN (OK=true)
+	mismatchPayload := mustJSON(t, map[string]any{
+		"number": 42, "state": "OPEN", "baseRefName": "release/next", "mergeStateStatus": "CLEAN",
+		"statusCheckRollup": []map[string]any{{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}},
+	})
+	repMis, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    staticGhRunner(0, mismatchPayload, ""),
+	})
+	if err != nil || !repMis.OK {
+		t.Fatalf("expected OK=true on base mismatch; err=%v", err)
+	}
+	ciMis := checksByName(repMis.Checks)["ci_checks"]
+	if ciMis.Status != checks.StatusWarn || !strings.Contains(ciMis.Detail, "release/next") {
+		t.Fatalf("unexpected base mismatch ci_checks: %+v", ciMis)
+	}
+
+	// 10. Missing gh, exec.ErrNotFound, no open PR, invalid JSON, timeout -> WARN (OK=true)
+	warnCases := []struct {
+		name   string
+		runner GhRunner
+		substr string
+	}{
+		{
+			name:   "nil result (missing gh)",
+			runner: func(_ context.Context, _ []string, _ string) (*GhResult, error) { return nil, nil },
+			substr: "gh CLI not installed",
+		},
+		{
+			name:   "exec.ErrNotFound",
+			runner: func(_ context.Context, _ []string, _ string) (*GhResult, error) { return nil, exec.ErrNotFound },
+			substr: "gh CLI not installed",
+		},
+		{
+			name:   "no open PR",
+			runner: staticGhRunner(1, "", "no pull requests found for branch"),
+			substr: "no open PR found",
+		},
+		{
+			name:   "empty stdout exit 0",
+			runner: staticGhRunner(0, "   ", ""),
+			substr: "no open PR found",
+		},
+		{
+			name:   "gh non-zero other error",
+			runner: staticGhRunner(1, "", "HTTP 401: Bad credentials"),
+			substr: "gh pr view failed (exit 1)",
+		},
+		{
+			name:   "invalid JSON",
+			runner: staticGhRunner(0, "{not valid json", ""),
+			substr: "invalid JSON",
+		},
+		{
+			name:   "non-object JSON",
+			runner: staticGhRunner(0, "[1, 2, 3]", ""),
+			substr: "unexpected JSON payload",
+		},
+		{
+			name:   "timeout",
+			runner: func(_ context.Context, _ []string, _ string) (*GhResult, error) { return nil, context.DeadlineExceeded },
+			substr: "timed out after 15s",
+		},
+	}
+	for _, tc := range warnCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
+				HomeDir:     home,
+				DiskUsageFn: ampleDisk,
+				GhRunner:    tc.runner,
+			})
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if !rep.OK {
+				t.Fatalf("expected OK=true for %s", tc.name)
+			}
+			ci := checksByName(rep.Checks)["ci_checks"]
+			if ci.Status != checks.StatusWarn || !strings.Contains(ci.Detail, tc.substr) {
+				t.Fatalf("expected WARN containing %q, got %+v", tc.substr, ci)
+			}
+		})
+	}
+
+	// 11. --skip-ci -> PASS without calling ghRunner
+	called := false
+	shouldNotRun := func(_ context.Context, _ []string, _ string) (*GhResult, error) {
+		called = true
+		return &GhResult{ExitCode: 0, Stdout: greenPayload}, nil
+	}
+	repSkip, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    shouldNotRun,
+	})
+	if err != nil || !repSkip.OK || called {
+		t.Fatalf("expected skip-ci PASS without calling gh; err=%v ok=%v called=%v", err, repSkip.OK, called)
+	}
+	if !strings.Contains(checksByName(repSkip.Checks)["ci_checks"].Detail, "skipped via --skip-ci") {
+		t.Fatalf("unexpected skip-ci detail: %+v", checksByName(repSkip.Checks)["ci_checks"])
+	}
+
+	// 12. Dirty working tree -> FAIL working_tree
+	untracked := filepath.Join(repo, "untracked.tmp")
+	writeTestFile(t, untracked, "dirty\n")
+	repDirty, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil || repDirty.OK || !repDirty.Dirty || len(repDirty.DirtyFiles) != 1 {
+		t.Fatalf("expected dirty failure; err=%v rep=%+v", err, repDirty)
+	}
+	if checksByName(repDirty.Checks)["working_tree"].Status != checks.StatusFail {
+		t.Fatalf("expected working_tree FAIL, got %+v", checksByName(repDirty.Checks)["working_tree"])
+	}
+	_ = os.Remove(untracked)
+
+	// 13. Blocked staged glob (.env) -> FAIL git_hygiene
+	envFile := filepath.Join(repo, ".env")
+	writeTestFile(t, envFile, "SECRET=1\n")
+	runGitTest(t, repo, "add", ".env")
+	repBlocked, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil || repBlocked.OK || checksByName(repBlocked.Checks)["git_hygiene"].Status != checks.StatusFail {
+		t.Fatalf("expected git_hygiene FAIL for staged .env; err=%v ci=%+v", err, checksByName(repBlocked.Checks)["git_hygiene"])
+	}
+	runGitTest(t, repo, "reset", "HEAD", "--", ".env")
+	_ = os.Remove(envFile)
+
+	// 14. Default branch and detached HEAD -> FAIL branch_target
+	runGitTest(t, repo, "checkout", "main")
+	repMain, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil || repMain.OK || checksByName(repMain.Checks)["branch_target"].Status != checks.StatusFail {
+		t.Fatalf("expected branch_target FAIL on main; err=%v", err)
+	}
+
+	headSHA := runGitTest(t, repo, "rev-parse", "HEAD")
+	runGitTest(t, repo, "checkout", "--detach", headSHA)
+	repDetached, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil || repDetached.OK {
+		t.Fatalf("expected FAIL on detached HEAD; err=%v", err)
+	}
+	bt := checksByName(repDetached.Checks)["branch_target"]
+	if bt.Status != checks.StatusFail || !strings.Contains(bt.Detail, "detached HEAD") {
+		t.Fatalf("unexpected detached branch_target: %+v", bt)
+	}
+	runGitTest(t, repo, "checkout", "feat/ship")
+
+	// 15. direct-merge skips CI check cleanly without invoking gh
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	cfg.Git.DeliveryMode = "direct-merge"
+	if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+		t.Fatalf("config.WriteConfig: %v", err)
+	}
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "switch to direct-merge")
+
+	repDirect, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    shouldNotRun,
+	})
+	if err != nil || !repDirect.OK || called {
+		t.Fatalf("expected direct-merge PASS without gh; err=%v ok=%v called=%v", err, repDirect.OK, called)
+	}
+	if !strings.Contains(checksByName(repDirect.Checks)["ci_checks"].Detail, "direct-merge") {
+		t.Fatalf("unexpected direct-merge ci_checks: %+v", checksByName(repDirect.Checks)["ci_checks"])
+	}
+
+	// 16. Invalid base refs -> DeliveryError
+	for _, badBase := range []string{"", "--evil", "bad ref", "does-not-exist-ref"} {
+		_, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			BaseRef:     String(badBase),
+			SkipCI:      true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		var dErr *DeliveryError
+		if !errors.As(err, &dErr) {
+			t.Fatalf("expected DeliveryError for bad base %q, got %T (%v)", badBase, err, err)
+		}
+	}
+}
+
+func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+
+	// 1. Global Mode works cleanly
+	gRepo := filepath.Join(tmp, "global_repo")
+	writeTestFile(t, filepath.Join(gRepo, "app.py"), "x = 1\n")
+	initGitTestRepo(t, gRepo, "main")
+	runGitTest(t, gRepo, "checkout", "-b", "feat/global")
+	writeTestFile(t, filepath.Join(gRepo, "app.py"), "x = 2\n")
+	runGitTest(t, gRepo, "add", "-A")
+	runGitTest(t, gRepo, "commit", "-m", "global change")
+
+	repGlobal, err := CheckDelivery(ctx, gRepo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil || !repGlobal.OK || repGlobal.Mode != config.ModeGlobal {
+		t.Fatalf("expected global mode PASS; err=%v rep=%+v", err, repGlobal)
+	}
+	gByName := checksByName(repGlobal.Checks)
+	if !strings.Contains(gByName["repo_sync"].Detail, "global mode") {
+		t.Errorf("expected global mode repo_sync skip, got %+v", gByName["repo_sync"])
+	}
+	if !strings.Contains(gByName["protected_files"].Detail, "global mode") {
+		t.Errorf("expected global mode protected_files skip, got %+v", gByName["protected_files"])
+	}
+	if !strings.Contains(gByName["no_test_figures_in_docs"].Detail, "global mode") {
+		t.Errorf("expected global mode no_test_figures_in_docs skip, got %+v", gByName["no_test_figures_in_docs"])
+	}
+
+	// 2. Excluded Mode -> DeliveryError
+	exclHome := filepath.Join(tmp, "excl_home")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatalf("mkdir exclHome: %v", err)
+	}
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatalf("UserConfigPath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(ucPath), 0o755); err != nil {
+		t.Fatalf("mkdir ucPath parent: %v", err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.ExcludePaths = []string{gRepo}
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatalf("WriteUserConfig: %v", err)
+	}
+	_, err = CheckDelivery(ctx, gRepo, DeliveryOptions{SkipCI: true, HomeDir: exclHome})
+	var dErr *DeliveryError
+	if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "excluded") {
+		t.Fatalf("expected excluded DeliveryError, got %v", err)
+	}
+
+	// 3. Non-git directory -> DeliveryError
+	nonGit := filepath.Join(tmp, "not_git")
+	if err := os.MkdirAll(nonGit, 0o755); err != nil {
+		t.Fatalf("mkdir nonGit: %v", err)
+	}
+	_, err = CheckDelivery(ctx, nonGit, DeliveryOptions{SkipCI: true, HomeDir: home})
+	if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "not a git repository") {
+		t.Fatalf("expected not a git repository DeliveryError, got %v", err)
+	}
+
+	// 4. Protected files, secret scan failure + redaction, NoPrescreens, disk space failure
+	home2, repo2 := setupDeliveryRepo(t, "direct-merge", "feat/bar-checks")
+	cfg2, err := config.Load(ctx, repo2, config.LoadOptions{HomeDir: home2})
+	if err != nil {
+		t.Fatalf("config.Load repo2: %v", err)
+	}
+	cfg2.Bar.ProtectedFiles = []string{"src/app.py"}
+	cfg2.Hygiene.MinFreeDiskGB = 10.0
+	if _, err := config.WriteConfig(repo2, cfg2, false); err != nil {
+		t.Fatalf("WriteConfig repo2: %v", err)
+	}
+	// Construct a synthetic secret token at runtime so no literal token exists in test source.
+	fakeToken := "ghp_" + strings.Repeat("A1b2C3d4E5", 4)
+	writeTestFile(t, filepath.Join(repo2, "src", "leak.py"), "TOKEN = \""+fakeToken+"\"\n")
+	runGitTest(t, repo2, "add", "-A")
+	runGitTest(t, repo2, "commit", "-m", "add protected change and synthetic token")
+
+	// Without AllowProtected, with low disk, with prescreens -> protected_files, secret_scan, disk_space FAIL
+	repFailAll, err := CheckDelivery(ctx, repo2, DeliveryOptions{
+		SkipCI:  true,
+		HomeDir: home2,
+		DiskUsageFn: func(_ string) (float64, error) {
+			return 1.5, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery repo2 err: %v", err)
+	}
+	if repFailAll.OK {
+		t.Fatalf("expected OK=false")
+	}
+	bn := checksByName(repFailAll.Checks)
+	if bn["protected_files"].Status != checks.StatusFail {
+		t.Errorf("expected protected_files FAIL, got %+v", bn["protected_files"])
+	}
+	if bn["secret_scan"].Status != checks.StatusFail {
+		t.Errorf("expected secret_scan FAIL, got %+v", bn["secret_scan"])
+	}
+	if bn["disk_space"].Status != checks.StatusFail {
+		t.Errorf("expected disk_space FAIL, got %+v", bn["disk_space"])
+	}
+	if len(repFailAll.PrescreenFindings) == 0 {
+		t.Errorf("expected non-empty PrescreenFindings")
+	}
+	// Verify ToJSONPayload & ToDict NEVER echo the raw secret token
+	payloadBytes, err := json.Marshal(repFailAll.ToJSONPayload())
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	if strings.Contains(string(payloadBytes), fakeToken) {
+		t.Fatalf("ToJSONPayload leaked raw secret token!")
+	}
+	dictBytes, err := json.Marshal(repFailAll.ToDict())
+	if err != nil {
+		t.Fatalf("marshal ToDict: %v", err)
+	}
+	if strings.Contains(string(dictBytes), fakeToken) {
+		t.Fatalf("ToDict leaked raw secret token!")
+	}
+
+	// With AllowProtected + NoPrescreens + ampleDisk -> PASS (protected_files WARN, no prescreen checks)
+	repAllowed, err := CheckDelivery(ctx, repo2, DeliveryOptions{
+		SkipCI:         true,
+		AllowProtected: true,
+		NoPrescreens:   true,
+		HomeDir:        home2,
+		DiskUsageFn:    ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery AllowProtected err: %v", err)
+	}
+	if !repAllowed.OK {
+		t.Fatalf("expected OK=true with AllowProtected+NoPrescreens; checks=%+v", repAllowed.Checks)
+	}
+	bn2 := checksByName(repAllowed.Checks)
+	if bn2["protected_files"].Status != checks.StatusWarn {
+		t.Errorf("expected protected_files WARN, got %+v", bn2["protected_files"])
+	}
+	if _, exists := bn2["secret_scan"]; exists {
+		t.Errorf("expected secret_scan omitted when NoPrescreens=true")
+	}
+}
+
+func TestResolveGhExecutable_Security(t *testing.T) {
+	tmp := t.TempDir()
+	fakeCwdBin := filepath.Join(tmp, "fake_repo_cwd")
+	safeBin := filepath.Join(tmp, "safe_bin")
+	if err := os.MkdirAll(fakeCwdBin, 0o755); err != nil {
+		t.Fatalf("mkdir fakeCwdBin: %v", err)
+	}
+	if err := os.MkdirAll(safeBin, 0o755); err != nil {
+		t.Fatalf("mkdir safeBin: %v", err)
+	}
+
+	localGh := filepath.Join(fakeCwdBin, "gh")
+	localGhCmd := filepath.Join(fakeCwdBin, "gh.cmd")
+	safeGh := filepath.Join(safeBin, "gh")
+	safeGhCmd := filepath.Join(safeBin, "gh.cmd")
+
+	writeTestFile(t, localGh, "#!/bin/sh\nexit 0\n")
+	writeTestFile(t, localGhCmd, "@echo off\r\nexit /b 0\r\n")
+	writeTestFile(t, safeGh, "#!/bin/sh\nexit 0\n")
+	writeTestFile(t, safeGhCmd, "@echo off\r\nexit /b 0\r\n")
+	if runtime.GOOS != "windows" {
+		for _, p := range []string{localGh, localGhCmd, safeGh, safeGhCmd} {
+			if err := os.Chmod(p, 0o755); err != nil {
+				t.Fatalf("chmod %s: %v", p, err)
+			}
+		}
+	}
+
+	resolvedSafeGh, err := fsutil.ResolvePathStrictCycles(safeGh)
+	if err != nil {
+		t.Fatalf("resolve safeGh: %v", err)
+	}
+	resolvedSafeGhCmd, err := fsutil.ResolvePathStrictCycles(safeGhCmd)
+	if err != nil {
+		t.Fatalf("resolve safeGhCmd: %v", err)
+	}
+
+	// 1. PATH containing ONLY fakeCwdBin -> "" (blocks repo-local binaries)
+	if got := ResolveGhExecutable(fakeCwdBin, "", map[string]string{"PATH": fakeCwdBin}); got != "" {
+		t.Fatalf("expected empty for repo-local PATH, got %q", got)
+	}
+	if got := ResolveGhExecutable(fakeCwdBin, "posix", map[string]string{"PATH": fakeCwdBin}); got != "" {
+		t.Fatalf("expected empty for repo-local POSIX PATH, got %q", got)
+	}
+	if got := ResolveGhExecutable(fakeCwdBin, "nt", map[string]string{"PATH": fakeCwdBin}); got != "" {
+		t.Fatalf("expected empty for repo-local NT PATH, got %q", got)
+	}
+
+	// 2. Shadowing (POSIX): fakeCwdBin before safeBin -> finds safeGh
+	sep := string(os.PathListSeparator)
+	if runtime.GOOS != "windows" {
+		got := ResolveGhExecutable(fakeCwdBin, "posix", map[string]string{
+			"PATH": strings.Join([]string{fakeCwdBin, safeBin}, sep),
+		})
+		if got != resolvedSafeGh {
+			t.Fatalf("POSIX shadowing: got %q, want %q", got, resolvedSafeGh)
+		}
+	}
+
+	// 3. Shadowing (NT): skips "", ".", '"."', fakeCwdBin -> finds safeGhCmd
+	gotNT := ResolveGhExecutable(fakeCwdBin, "nt", map[string]string{
+		"PATH": strings.Join([]string{"", ".", `"."`, fakeCwdBin, safeBin}, sep),
+	})
+	if gotNT != resolvedSafeGhCmd {
+		t.Fatalf("NT shadowing: got %q, want %q", gotNT, resolvedSafeGhCmd)
+	}
+	if got := ResolveGhExecutable(fakeCwdBin, "nt", map[string]string{
+		"PATH": strings.Join([]string{".", `"."`, ""}, sep),
+	}); got != "" {
+		t.Fatalf("expected empty for dot-only NT PATH, got %q", got)
+	}
+
+	// 4. Symlink inside link_bin targeting repo-local binary -> skipped
+	linkBin := filepath.Join(tmp, "link_bin")
+	if err := os.MkdirAll(linkBin, 0o755); err != nil {
+		t.Fatalf("mkdir linkBin: %v", err)
+	}
+	err1 := os.Symlink(localGh, filepath.Join(linkBin, "gh"))
+	err2 := os.Symlink(localGhCmd, filepath.Join(linkBin, "gh.cmd"))
+	if err1 == nil && err2 == nil {
+		expectedSafe := resolvedSafeGh
+		if runtime.GOOS == "windows" {
+			expectedSafe = resolvedSafeGhCmd
+		}
+		if got := ResolveGhExecutable(fakeCwdBin, "", map[string]string{"PATH": linkBin}); got != "" {
+			t.Fatalf("expected symlink-to-repo gh refused, got %q", got)
+		}
+		if got := ResolveGhExecutable(fakeCwdBin, "", map[string]string{
+			"PATH": strings.Join([]string{linkBin, safeBin}, sep),
+		}); got != expectedSafe {
+			t.Fatalf("symlink fallthrough: got %q, want %q", got, expectedSafe)
+		}
+		if got := ResolveGhExecutable(fakeCwdBin, "nt", map[string]string{"PATH": linkBin}); got != "" {
+			t.Fatalf("expected NT symlink-to-repo gh.cmd refused, got %q", got)
+		}
+		if got := ResolveGhExecutable(fakeCwdBin, "nt", map[string]string{
+			"PATH": strings.Join([]string{linkBin, safeBin}, sep),
+		}); got != resolvedSafeGhCmd {
+			t.Fatalf("NT symlink fallthrough: got %q, want %q", got, resolvedSafeGhCmd)
+		}
+	}
+}
+
+func TestRunCleanup_AllowlistDryRunAndSymlinkSafety(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	scratch := filepath.Join(tmp, "scratch")
+	for _, d := range []string{home, repo, scratch} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// Protected non-allowlisted user files in repo and scratch (MUST NEVER be deleted)
+	writeTestFile(t, filepath.Join(repo, "src", "main.py"), "print('keep')\n")
+	writeTestFile(t, filepath.Join(repo, "docs", "notes.md"), "# Keep\n")
+	writeTestFile(t, filepath.Join(scratch, "important_user_file.txt"), "do not touch\n")
+
+	// Allowlisted ephemeral artifacts inside repo (including deeply nested dirs)
+	pytestCache := filepath.Join(repo, ".pytest_cache")
+	writeTestFile(t, filepath.Join(pytestCache, "v", "cache", "lastfailed"), "{}")
+	writeTestFile(t, filepath.Join(pytestCache, "v", "cache", "deep", "leaf.txt"), "leaf\n")
+	tmpPytestDir := filepath.Join(repo, "tmp_pytest_run1")
+	writeTestFile(t, filepath.Join(tmpPytestDir, "log.txt"), "temp\n")
+	skTmpFile := filepath.Join(repo, ".stewardkit-tmp-123")
+	writeTestFile(t, skTmpFile, "temp\n")
+
+	// Allowlisted ephemeral artifacts inside scratch
+	writeTestFile(t, filepath.Join(scratch, "pytest_run1", "out.txt"), "x\n")
+	writeTestFile(t, filepath.Join(scratch, "handoff_pr3.md"), "# bundle\n")
+	writeTestFile(t, filepath.Join(scratch, "sk_xdg_dir", "cfg"), "y\n")
+	if err := os.MkdirAll(filepath.Join(scratch, "xdg_temp"), 0o755); err != nil {
+		t.Fatalf("mkdir xdg_temp: %v", err)
+	}
+	writeTestFile(t, filepath.Join(scratch, "pr3_body.md"), "# PR body\n")
+
+	// External target that MUST survive all symlink fixtures completely intact
+	outsideTarget := filepath.Join(tmp, "outside_precious")
+	preciousFile := filepath.Join(outsideTarget, "precious.txt")
+	writeTestFile(t, preciousFile, "MUST SURVIVE\n")
+
+	symlinksOK := true
+	if err := os.Symlink(outsideTarget, filepath.Join(repo, "pytest-of-symlink")); err != nil {
+		symlinksOK = false
+	}
+	if symlinksOK {
+		if err := os.Symlink(outsideTarget, filepath.Join(scratch, "sk_symlink_escape")); err != nil {
+			symlinksOK = false
+		}
+	}
+	if symlinksOK {
+		if err := os.Symlink(outsideTarget, filepath.Join(tmpPytestDir, "nested_link")); err != nil {
+			symlinksOK = false
+		}
+	}
+
+	// 1. Dry-run: matches allowlist, deletes NOTHING
+	dryReport, err := RunCleanup(ctx, repo, CleanupOptions{
+		ScratchDir: String(scratch),
+		DryRun:     true,
+		HomeDir:    home,
+	})
+	if err != nil {
+		t.Fatalf("RunCleanup dry-run failed: %v", err)
+	}
+	if !dryReport.OK || !dryReport.DryRun || dryReport.RemovedCount != 0 {
+		t.Fatalf("unexpected dry-run report: %+v", dryReport)
+	}
+	if _, err := os.Stat(pytestCache); err != nil {
+		t.Fatalf("dry-run deleted .pytest_cache")
+	}
+	if _, err := os.Stat(filepath.Join(scratch, "handoff_pr3.md")); err != nil {
+		t.Fatalf("dry-run deleted handoff_pr3.md")
+	}
+	wouldRemove := make(map[string]bool)
+	skipped := make(map[string]bool)
+	for _, it := range dryReport.Items {
+		switch it.Action {
+		case "would_remove":
+			wouldRemove[filepath.Base(it.Path)] = true
+		case "skipped":
+			skipped[filepath.Base(it.Path)] = true
+		}
+	}
+	for _, expected := range []string{".pytest_cache", "tmp_pytest_run1", ".stewardkit-tmp-123", "handoff_pr3.md", "pr3_body.md"} {
+		if !wouldRemove[expected] {
+			t.Errorf("dry-run missing would_remove for %s", expected)
+		}
+	}
+	if symlinksOK {
+		if !skipped["pytest-of-symlink"] || !skipped["sk_symlink_escape"] {
+			t.Errorf("dry-run did not skip top-level symlinks; skipped=%v", skipped)
+		}
+		if dryReport.SkippedCount != 2 {
+			t.Errorf("expected SkippedCount=2, got %d", dryReport.SkippedCount)
+		}
+	}
+
+	// 2. Live cleanup
+	liveReport, err := RunCleanup(ctx, repo, CleanupOptions{
+		ScratchDir: String(scratch),
+		DryRun:     false,
+		HomeDir:    home,
+	})
+	if err != nil {
+		t.Fatalf("RunCleanup live failed: %v", err)
+	}
+	if !liveReport.OK || liveReport.DryRun || liveReport.RemovedCount != 8 {
+		t.Fatalf("expected RemovedCount=8; got %+v", liveReport)
+	}
+
+	// Verify JSON payload structure
+	rawJSON, err := json.Marshal(liveReport.ToJSONPayload())
+	if err != nil {
+		t.Fatalf("marshal cleanup payload: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal cleanup payload: %v", err)
+	}
+	for _, k := range []string{"ok", "repo", "scratch_dir", "dry_run", "removed_count", "skipped_count", "items"} {
+		if _, ok := decoded[k]; !ok {
+			t.Errorf("cleanup JSON missing key %q", k)
+		}
+	}
+
+	// All 8 allowlisted artifacts are gone
+	for _, gone := range []string{
+		pytestCache,
+		tmpPytestDir,
+		skTmpFile,
+		filepath.Join(scratch, "pytest_run1"),
+		filepath.Join(scratch, "handoff_pr3.md"),
+		filepath.Join(scratch, "sk_xdg_dir"),
+		filepath.Join(scratch, "xdg_temp"),
+		filepath.Join(scratch, "pr3_body.md"),
+	} {
+		if _, err := os.Lstat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected %s to be removed, stat err=%v", gone, err)
+		}
+	}
+
+	// Non-allowlisted files MUST remain untouched
+	for _, keep := range []string{
+		filepath.Join(repo, "src", "main.py"),
+		filepath.Join(repo, "docs", "notes.md"),
+		filepath.Join(scratch, "important_user_file.txt"),
+	} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Errorf("non-allowlisted file %s was damaged: %v", keep, err)
+		}
+	}
+
+	// Top-level symlinks were refused (still exist) and outsideTarget is 100% intact!
+	if symlinksOK {
+		if isLink, _ := fsutil.IsSymlinkOrJunction(filepath.Join(repo, "pytest-of-symlink")); !isLink {
+			t.Errorf("top-level repo symlink should have been refused and left untouched")
+		}
+		if isLink, _ := fsutil.IsSymlinkOrJunction(filepath.Join(scratch, "sk_symlink_escape")); !isLink {
+			t.Errorf("top-level scratch symlink should have been refused and left untouched")
+		}
+		data, err := os.ReadFile(preciousFile)
+		if err != nil || string(data) != "MUST SURVIVE\n" {
+			t.Fatalf("external symlink target was harmed! err=%v data=%q", err, string(data))
+		}
+	}
+
+	// 3. Dangerous scratch roots MUST be refused
+	rootAnchor := filepath.VolumeName(tmp) + string(os.PathSeparator)
+	dangerousRoots := []string{repo, tmp, home, rootAnchor, os.TempDir()}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
+			if resolvedTmp, err := fsutil.ResolvePathStrictCycles("/tmp"); err == nil {
+				dangerousRoots = append(dangerousRoots, resolvedTmp)
+			}
+		}
+	}
+	for _, dangerous := range dangerousRoots {
+		_, err := RunCleanup(ctx, repo, CleanupOptions{
+			ScratchDir: String(dangerous),
+			HomeDir:    home,
+		})
+		var dErr *DeliveryError
+		if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "unsafe scratch root") {
+			t.Fatalf("expected unsafe scratch root DeliveryError for %q, got %v", dangerous, err)
+		}
+	}
+
+	// Ancestor of home MUST be refused even when repo is outside that ancestor
+	usersDir := filepath.Join(tmp, "users_parent")
+	nestedHome := filepath.Join(usersDir, "alice")
+	externalRepo := filepath.Join(tmp, "external_repo")
+	if err := os.MkdirAll(nestedHome, 0o755); err != nil {
+		t.Fatalf("mkdir nestedHome: %v", err)
+	}
+	if err := os.MkdirAll(externalRepo, 0o755); err != nil {
+		t.Fatalf("mkdir externalRepo: %v", err)
+	}
+	_, err = RunCleanup(ctx, externalRepo, CleanupOptions{
+		ScratchDir: String(usersDir),
+		HomeDir:    nestedHome,
+	})
+	var dErr *DeliveryError
+	if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "unsafe scratch root") {
+		t.Fatalf("expected unsafe scratch root for ancestor of home, got %v", err)
+	}
+
+	// 4. Parent traversal '..' in --scratch MUST be refused before symlink/resolve checks
+	if err := os.MkdirAll(filepath.Join(scratch, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir scratch/sub: %v", err)
+	}
+	_, err = RunCleanup(ctx, repo, CleanupOptions{
+		ScratchDir: String(scratch + string(os.PathSeparator) + "sub" + string(os.PathSeparator) + ".."),
+		HomeDir:    home,
+	})
+	if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "parent traversal") {
+		t.Fatalf("expected parent traversal DeliveryError, got %v", err)
+	}
+
+	// 5. Symlink scratch directory MUST be refused
+	if symlinksOK {
+		symlinkScratch := filepath.Join(tmp, "scratch_link")
+		if err := os.Symlink(scratch, symlinkScratch); err != nil {
+			t.Fatalf("symlink scratch: %v", err)
+		}
+		_, err = RunCleanup(ctx, repo, CleanupOptions{
+			ScratchDir: String(symlinkScratch),
+			HomeDir:    home,
+		})
+		if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "symlink or junction scratch") {
+			t.Fatalf("expected symlink scratch DeliveryError, got %v", err)
+		}
+		_, err = RunCleanup(ctx, repo, CleanupOptions{
+			ScratchDir: String(symlinkScratch + string(os.PathSeparator) + "sub" + string(os.PathSeparator) + ".."),
+			HomeDir:    home,
+		})
+		if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "parent traversal") {
+			t.Fatalf("expected parent traversal DeliveryError before symlink check, got %v", err)
+		}
+	}
+
+	// 6. Empty scratch path and Excluded Mode MUST be refused
+	_, err = RunCleanup(ctx, repo, CleanupOptions{
+		ScratchDir: String("   "),
+		HomeDir:    home,
+	})
+	if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "non-empty") {
+		t.Fatalf("expected non-empty scratch DeliveryError, got %v", err)
+	}
+
+	exclHome := filepath.Join(tmp, "cleanup_excl_home")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatalf("mkdir exclHome: %v", err)
+	}
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatalf("UserConfigPath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(ucPath), 0o755); err != nil {
+		t.Fatalf("mkdir ucPath parent: %v", err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.ExcludePaths = []string{repo}
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatalf("WriteUserConfig: %v", err)
+	}
+	_, err = RunCleanup(ctx, repo, CleanupOptions{HomeDir: exclHome})
+	if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "excluded") {
+		t.Fatalf("expected excluded DeliveryError on cleanup, got %v", err)
+	}
+
+	// 7. Cleanup without ScratchDir serializes scratch_dir as null
+	noScratchRep, err := RunCleanup(ctx, externalRepo, CleanupOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCleanup without scratch failed: %v", err)
+	}
+	if noScratchRep.ScratchDir != nil || len(noScratchRep.Items) != 0 {
+		t.Fatalf("expected empty report with nil ScratchDir, got %+v", noScratchRep)
+	}
+	b, err := json.Marshal(noScratchRep.ToJSONPayload())
+	if err != nil {
+		t.Fatalf("marshal no-scratch payload: %v", err)
+	}
+	if !strings.Contains(string(b), `"scratch_dir":null`) || !strings.Contains(string(b), `"items":[]`) {
+		t.Fatalf("unexpected no-scratch JSON: %s", string(b))
+	}
+}
+
+func TestCheckDelivery_SubdirectoryFiguresParityAndUnbornHead(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+
+	// 1. Unborn HEAD -> DeliveryError
+	unbornRepo := filepath.Join(tmp, "unborn")
+	if err := os.MkdirAll(unbornRepo, 0o755); err != nil {
+		t.Fatalf("mkdir unborn: %v", err)
+	}
+	cmd := exec.Command("git", "init", "-b", "main", unbornRepo)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init unborn: %v\n%s", err, string(out))
+	}
+	_, err := CheckDelivery(ctx, unbornRepo, DeliveryOptions{SkipCI: true, HomeDir: home})
+	var dErr *DeliveryError
+	if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "unborn HEAD") {
+		t.Fatalf("expected unborn HEAD DeliveryError, got %v", err)
+	}
+
+	// 2. no_test_figures_in_docs + require_tests_doc_parity
+	home2, repo2 := setupDeliveryRepo(t, "direct-merge", "feat/figures-and-parity")
+	cfg2, err := config.Load(ctx, repo2, config.LoadOptions{HomeDir: home2})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	cfg2.Bar.RequireTestsDocParity = true
+	cfg2.Bar.NoTestFiguresInDocs = true
+	if _, err := config.WriteConfig(repo2, cfg2, false); err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+	writeTestFile(t, filepath.Join(repo2, "docs", "tests.md"),
+		"# Tests\n\n### tests/test_app.py\n\n- `test_run`: verifies payout of $123.45 succeeds.\n")
+	runGitTest(t, repo2, "add", "-A")
+	runGitTest(t, repo2, "commit", "-m", "add tests.md with leaked figure")
+
+	repFig, err := CheckDelivery(ctx, repo2, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home2,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery figures err: %v", err)
+	}
+	if repFig.OK {
+		t.Fatalf("expected OK=false due to concrete figure in docs/tests.md")
+	}
+	bn := checksByName(repFig.Checks)
+	if bn["tests_parity"].Status != checks.StatusPass {
+		t.Errorf("expected tests_parity PASS, got %+v", bn["tests_parity"])
+	}
+	if bn["no_test_figures_in_docs"].Status != checks.StatusFail {
+		t.Errorf("expected no_test_figures_in_docs FAIL, got %+v", bn["no_test_figures_in_docs"])
+	}
+
+	// Fix figure -> PASS
+	writeTestFile(t, filepath.Join(repo2, "docs", "tests.md"),
+		"# Tests\n\n### tests/test_app.py\n\n- `test_run`: verifies application run behavior.\n")
+	runGitTest(t, repo2, "add", "-A")
+	runGitTest(t, repo2, "commit", "-m", "remove concrete figure from tests.md")
+
+	repClean, err := CheckDelivery(ctx, repo2, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home2,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil || !repClean.OK {
+		t.Fatalf("expected clean PASS after removing figure; err=%v checks=%+v", err, repClean.Checks)
+	}
+
+	// 3. Monorepo subdirectory scoping (repo_subpath != "")
+	mono := filepath.Join(tmp, "monorepo")
+	pkgA := filepath.Join(mono, "packages", "pkg-a")
+	pkgB := filepath.Join(mono, "packages", "pkg-b")
+	writeTestFile(t, filepath.Join(pkgA, "app.py"), "x = 1\n")
+	writeTestFile(t, filepath.Join(pkgB, "other.py"), "y = 1\n")
+	initGitTestRepo(t, mono, "main")
+	runGitTest(t, mono, "checkout", "-b", "feat/pkg-a")
+	writeTestFile(t, filepath.Join(pkgA, "app.py"), "x = 2\n")
+	runGitTest(t, mono, "add", "-A")
+	runGitTest(t, mono, "commit", "-m", "update pkg-a")
+
+	// Dirty file in sibling pkg-b MUST NOT fail working_tree for pkg-a
+	writeTestFile(t, filepath.Join(pkgB, "scratch.tmp"), "dirty sibling\n")
+	repSub, err := CheckDelivery(ctx, pkgA, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil || !repSub.OK {
+		t.Fatalf("expected clean delivery in pkg-a despite dirty pkg-b; err=%v checks=%+v", err, repSub.Checks)
+	}
+	if repSub.Dirty {
+		t.Errorf("expected Dirty=false for pkg-a, got dirty_files=%v", repSub.DirtyFiles)
+	}
+
+	// Dirty file inside pkg-a MUST be detected as pkg-a-relative path
+	writeTestFile(t, filepath.Join(pkgA, "local.tmp"), "dirty\n")
+	repSubDirty, err := CheckDelivery(ctx, pkgA, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil || repSubDirty.OK || !repSubDirty.Dirty || !slices.Equal(repSubDirty.DirtyFiles, []string{"local.tmp"}) {
+		t.Fatalf("expected DirtyFiles=[local.tmp]; err=%v rep=%+v", err, repSubDirty)
+	}
+}
