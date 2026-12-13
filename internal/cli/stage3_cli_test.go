@@ -366,79 +366,37 @@ func populatePolyglot27FixtureRepo(t *testing.T, repo string, withConfig bool) {
 	)
 }
 
-func TestStage3GoVsPythonGoldenParity(t *testing.T) {
-	repoRoot := findRepoRootForParity(t)
-	pyBin := filepath.Join(repoRoot, ".venv", "bin", "stewardkit")
-	if _, err := os.Stat(pyBin); err != nil {
-		t.Skipf("skipping Stage 3 Go-vs-Python golden parity test: %s not found", pyBin)
+func TestStage3Polyglot27AndDogfoodCheckTests(t *testing.T) {
+	t.Parallel()
+	repoRoot := findRepoRoot(t)
+
+	// 1. Real stewardkit repository: --doc-readers-only passes with 0 doc readers and 0 parse errors
+	code, dogOut, dogErr := runCLI(t, nil, "check-tests", repoRoot, "--doc-readers-only", "--json")
+	if code != 0 {
+		t.Fatalf("[dogfood --doc-readers-only] failed (code=%d): out=%s err=%s", code, dogOut, dogErr)
+	}
+	var dogPayload map[string]any
+	if err := json.Unmarshal([]byte(dogOut), &dogPayload); err != nil {
+		t.Fatalf("invalid dogfood JSON: %v\n%s", err, dogOut)
+	}
+	if dogPayload["ok"] != true {
+		t.Errorf("dogfood --doc-readers-only ok = %v, want true", dogPayload["ok"])
+	}
+	if got := len(dogPayload["doc_readers"].([]any)); got != 0 {
+		t.Errorf("dogfood doc_readers = %d, want 0 (%v)", got, dogPayload["doc_readers"])
+	}
+	if got := len(dogPayload["parse_errors"].([]any)); got != 0 {
+		t.Errorf("dogfood parse_errors = %d, want 0 (%v)", got, dogPayload["parse_errors"])
 	}
 
-	// Isolate XDG/APPDATA env vars in a dedicated temp dir for both Go and Python.
-	xdgDir := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", xdgDir)
-	t.Setenv("XDG_STATE_HOME", xdgDir)
-	pyEnv := append(sanitizedEnvWithoutXDG(t), "XDG_CONFIG_HOME="+xdgDir, "XDG_STATE_HOME="+xdgDir)
+	// 2. Polyglot 27-language fixture repo (Project Mode): default, --doc-readers-only, --scaffold
+	polyRepo := t.TempDir()
+	populatePolyglot27FixtureRepo(t, polyRepo, true)
 
-	// -------------------------------------------------------------------------
-	// 1. Real stewardkit repository (308+ Python tests): exact JSON & human parity!
-	// -------------------------------------------------------------------------
-	goCode, goOut, goErr := runCLI(t, nil, "check-tests", repoRoot, "--json")
-	pyCode, pyOut, pyErr := runPythonCLI(t, pyBin, pyEnv, "check-tests", repoRoot, "--json")
-	if goCode != pyCode {
-		t.Fatalf("[dogfood check-tests --json] exit mismatch: Go=%d (%s %s) Py=%d (%s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
+	code, goOut, goErr := runCLI(t, nil, "check-tests", polyRepo, "--json")
+	if code != 1 {
+		t.Fatalf("[polyglot27 check-tests --json] expected exit 1, got %d (out=%s err=%s)", code, goOut, goErr)
 	}
-	assertJSONParity(t, "dogfood repo check-tests --json", goOut, pyOut)
-
-	// Verify real repo discovered >= 300 tests!
-	var dogfoodPayload map[string]any
-	if err := json.Unmarshal([]byte(goOut), &dogfoodPayload); err != nil {
-		t.Fatal(err)
-	}
-	if disc, _ := dogfoodPayload["discovered"].(float64); disc < 300 {
-		t.Errorf("expected real stewardkit repo to discover >= 300 tests, got %v", disc)
-	}
-
-	// Human output exact parity on real stewardkit repo
-	goCode, goHuman, goErr := runCLI(t, nil, "check-tests", repoRoot)
-	pyCode, pyHuman, pyErr := runPythonCLI(t, pyBin, pyEnv, "check-tests", repoRoot)
-	if goCode != pyCode || goHuman != pyHuman || goErr != pyErr {
-		t.Errorf("[dogfood check-tests human] mismatch!\nGo=(%d, %q, %q)\nPy=(%d, %q, %q)", goCode, goHuman, goErr, pyCode, pyHuman, pyErr)
-	}
-
-	// --doc-readers-only --json on real stewardkit repo
-	goCode, goOut, goErr = runCLI(t, nil, "check-tests", repoRoot, "--doc-readers-only", "--json")
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv, "check-tests", repoRoot, "--doc-readers-only", "--json")
-	if goCode != pyCode {
-		t.Fatalf("[dogfood --doc-readers-only] exit mismatch: Go=%d (%s) Py=%d (%s)", goCode, goErr, pyCode, pyErr)
-	}
-	assertJSONParity(t, "dogfood repo check-tests --doc-readers-only --json", goOut, pyOut)
-
-	// -------------------------------------------------------------------------
-	// 2. Polyglot 27-language fixture repo: default, --doc-readers-only, --scaffold
-	// -------------------------------------------------------------------------
-	polyGo := t.TempDir()
-	polyPy := t.TempDir()
-	populatePolyglot27FixtureRepo(t, polyGo, true)
-	populatePolyglot27FixtureRepo(t, polyPy, true)
-
-	realPolyGo, _ := filepath.EvalSymlinks(polyGo)
-	realPolyPy, _ := filepath.EvalSymlinks(polyPy)
-
-	// 2a. Default check-tests --json
-	goCode, goOut, goErr = runCLI(t, nil, "check-tests", polyGo, "--json")
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv, "check-tests", polyPy, "--json")
-	if goCode != pyCode {
-		t.Fatalf("[polyglot27 check-tests --json] exit mismatch: Go=%d (%s) Py=%d (%s)", goCode, goErr, pyCode, pyErr)
-	}
-	assertJSONParity(
-		t,
-		"polyglot27 check-tests --json",
-		normalizeJSONPaths(goOut, realPolyGo, "<REPO>"),
-		normalizeJSONPaths(pyOut, realPolyPy, "<REPO>"),
-	)
-
-	// Sanity-assert every single one of the 27 languages discovered its test(s)
-	// and all intentional parity categories were exercised (no silent 0-test fixtures).
 	var polyPayload map[string]any
 	if err := json.Unmarshal([]byte(goOut), &polyPayload); err != nil {
 		t.Fatal(err)
@@ -468,86 +426,50 @@ func TestStage3GoVsPythonGoldenParity(t *testing.T) {
 		t.Errorf("polyglot27 parse_errors len = %d, want 0 (%v)", got, polyPayload["parse_errors"])
 	}
 
-	// 2b. Default check-tests human output
-	goCode, goHuman, goErr = runCLI(t, nil, "check-tests", polyGo)
-	pyCode, pyHuman, pyErr = runPythonCLI(t, pyBin, pyEnv, "check-tests", polyPy)
-	if goCode != pyCode || goHuman != pyHuman || goErr != pyErr {
-		t.Errorf("[polyglot27 check-tests human] mismatch!\n--- Go (%d) ---\n%s\nerr=%q\n--- Py (%d) ---\n%s\nerr=%q",
-			goCode, goHuman, goErr, pyCode, pyHuman, pyErr)
+	code, humanOut, _ := runCLI(t, nil, "check-tests", polyRepo)
+	if code != 1 || !strings.Contains(humanOut, "FAIL") || !strings.Contains(humanOut, "missing=5") {
+		t.Errorf("[polyglot27 human] unexpected: code=%d out=%q", code, humanOut)
 	}
 
-	// 2c. --doc-readers-only --json + human
-	goCode, goOut, goErr = runCLI(t, nil, "check-tests", polyGo, "--doc-readers-only", "--json")
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv, "check-tests", polyPy, "--doc-readers-only", "--json")
-	if goCode != pyCode {
-		t.Fatalf("[polyglot27 --doc-readers-only --json] exit mismatch: Go=%d (%s) Py=%d (%s)", goCode, goErr, pyCode, pyErr)
+	code, drOut, _ := runCLI(t, nil, "check-tests", polyRepo, "--doc-readers-only", "--json")
+	if code != 1 {
+		t.Fatalf("[polyglot27 --doc-readers-only] expected exit 1, got %d (%s)", code, drOut)
 	}
-	assertJSONParity(
-		t,
-		"polyglot27 check-tests --doc-readers-only --json",
-		normalizeJSONPaths(goOut, realPolyGo, "<REPO>"),
-		normalizeJSONPaths(pyOut, realPolyPy, "<REPO>"),
-	)
-
-	goCode, goHuman, goErr = runCLI(t, nil, "check-tests", polyGo, "--doc-readers-only")
-	pyCode, pyHuman, pyErr = runPythonCLI(t, pyBin, pyEnv, "check-tests", polyPy, "--doc-readers-only")
-	if goCode != pyCode || goHuman != pyHuman || goErr != pyErr {
-		t.Errorf("[polyglot27 --doc-readers-only human] mismatch!\n--- Go (%d) ---\n%s\n--- Py (%d) ---\n%s",
-			goCode, goHuman, pyCode, pyHuman)
+	var drPayload map[string]any
+	if err := json.Unmarshal([]byte(drOut), &drPayload); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(drPayload["doc_readers"].([]any)); got != 4 {
+		t.Errorf("polyglot27 --doc-readers-only len = %d, want 4", got)
 	}
 
-	// 2d. --scaffold --json + human on twin temp copies (assert JSON parity, stdout/stderr parity, AND byte-for-byte identical repo files!)
-	goCode, goOut, goErr = runCLI(t, nil, "check-tests", polyGo, "--scaffold", "--json")
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv, "check-tests", polyPy, "--scaffold", "--json")
-	if goCode != pyCode {
-		t.Fatalf("[polyglot27 --scaffold --json] exit mismatch: Go=%d (%s) Py=%d (%s)", goCode, goErr, pyCode, pyErr)
+	code, scOut, scErr := runCLI(t, nil, "check-tests", polyRepo, "--scaffold", "--json")
+	if code != 1 {
+		// extra/wrong_section/duplicates/doc_readers still present -> exit 1
+		t.Fatalf("[polyglot27 --scaffold --json] expected exit 1 (non-missing issues present), got %d (out=%s err=%s)", code, scOut, scErr)
 	}
-	assertJSONParity(
-		t,
-		"polyglot27 check-tests --scaffold --json",
-		normalizeJSONPaths(goOut, realPolyGo, "<REPO>"),
-		normalizeJSONPaths(pyOut, realPolyPy, "<REPO>"),
-	)
-	assertFileTreesEqual(t, "polyglot27 after --scaffold --json", polyGo, polyPy)
-
-	goCode, goHuman, goErr = runCLI(t, nil, "check-tests", polyGo, "--scaffold")
-	pyCode, pyHuman, pyErr = runPythonCLI(t, pyBin, pyEnv, "check-tests", polyPy, "--scaffold")
-	if goCode != pyCode || goHuman != pyHuman || goErr != pyErr {
-		t.Errorf("[polyglot27 --scaffold human] mismatch!\n--- Go (%d) ---\n%s\nerr=%q\n--- Py (%d) ---\n%s\nerr=%q",
-			goCode, goHuman, goErr, pyCode, pyHuman, pyErr)
+	var scPayload map[string]any
+	if err := json.Unmarshal([]byte(scOut), &scPayload); err != nil {
+		t.Fatal(err)
+	}
+	if md, _ := scPayload["scaffold_markdown"].(string); !strings.Contains(md, "test_py_missing") || !strings.Contains(md, "TestGoMissing") {
+		t.Errorf("polyglot27 scaffold_markdown missing expected stubs: %q", md)
 	}
 
-	// -------------------------------------------------------------------------
-	// 3. Global Mode (repo WITHOUT .stewardkit.toml): --doc-readers-only & default
-	// -------------------------------------------------------------------------
-	globalGo := t.TempDir()
-	globalPy := t.TempDir()
-	populatePolyglot27FixtureRepo(t, globalGo, false)
-	populatePolyglot27FixtureRepo(t, globalPy, false)
-	realGlobalGo, _ := filepath.EvalSymlinks(globalGo)
-	realGlobalPy, _ := filepath.EvalSymlinks(globalPy)
+	// 3. Global Mode (repo without .stewardkit.toml)
+	globalRepo := t.TempDir()
+	populatePolyglot27FixtureRepo(t, globalRepo, false)
 
-	goCode, goOut, goErr = runCLI(t, nil, "check-tests", globalGo, "--doc-readers-only", "--json")
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv, "check-tests", globalPy, "--doc-readers-only", "--json")
-	if goCode != pyCode {
-		t.Fatalf("[global --doc-readers-only] exit mismatch: Go=%d (%s) Py=%d (%s)", goCode, goErr, pyCode, pyErr)
+	code, gDrOut, _ := runCLI(t, nil, "check-tests", globalRepo, "--doc-readers-only", "--json")
+	if code != 1 {
+		t.Fatalf("[global --doc-readers-only] expected exit 1, got %d (%s)", code, gDrOut)
 	}
-	assertJSONParity(
-		t,
-		"global mode check-tests --doc-readers-only --json",
-		normalizeJSONPaths(goOut, realGlobalGo, "<REPO>"),
-		normalizeJSONPaths(pyOut, realGlobalPy, "<REPO>"),
-	)
-
-	goCode, goOut, goErr = runCLI(t, nil, "check-tests", globalGo, "--json")
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv, "check-tests", globalPy, "--json")
-	if goCode != pyCode {
-		t.Fatalf("[global check-tests --json] exit mismatch: Go=%d (%s) Py=%d (%s)", goCode, goErr, pyCode, pyErr)
+	var gDrPayload map[string]any
+	if err := json.Unmarshal([]byte(gDrOut), &gDrPayload); err != nil {
+		t.Fatal(err)
 	}
-	assertJSONParity(
-		t,
-		"global mode check-tests --json",
-		normalizeJSONPaths(goOut, realGlobalGo, "<REPO>"),
-		normalizeJSONPaths(pyOut, realGlobalPy, "<REPO>"),
-	)
+	// Without ignore_globs from .stewardkit.toml, tests/ignored/test_skip.py is also scanned -> 5 doc readers.
+	if got := len(gDrPayload["doc_readers"].([]any)); got != 5 {
+		t.Errorf("global mode doc_readers len = %d, want 5 (%v)", got, gDrPayload["doc_readers"])
+	}
 }

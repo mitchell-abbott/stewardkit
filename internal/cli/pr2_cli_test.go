@@ -45,37 +45,29 @@ func collectFileTree(t *testing.T, root string) map[string][]byte {
 	return tree
 }
 
-func assertFileTreesEqual(t *testing.T, label, goDir, pyDir string) {
+func assertFileTreesEqual(t *testing.T, label, dirA, dirB string) {
 	t.Helper()
-	goTree := collectFileTree(t, goDir)
-	pyTree := collectFileTree(t, pyDir)
+	treeA := collectFileTree(t, dirA)
+	treeB := collectFileTree(t, dirB)
 
-	var goKeys, pyKeys []string
-	for k := range goTree {
-		goKeys = append(goKeys, k)
+	var keysA, keysB []string
+	for k := range treeA {
+		keysA = append(keysA, k)
 	}
-	for k := range pyTree {
-		pyKeys = append(pyKeys, k)
+	for k := range treeB {
+		keysB = append(keysB, k)
 	}
-	sort.Strings(goKeys)
-	sort.Strings(pyKeys)
+	sort.Strings(keysA)
+	sort.Strings(keysB)
 
-	if !reflect.DeepEqual(goKeys, pyKeys) {
-		t.Fatalf("[%s] file list mismatch!\nGo:     %v\nPython: %v", label, goKeys, pyKeys)
+	if !reflect.DeepEqual(keysA, keysB) {
+		t.Fatalf("[%s] file list mismatch!\nA: %v\nB: %v", label, keysA, keysB)
 	}
-	for _, k := range goKeys {
-		if !bytes.Equal(goTree[k], pyTree[k]) {
-			t.Errorf("[%s] file %q byte mismatch!\n--- Go ---\n%s\n--- Python ---\n%s", label, k, string(goTree[k]), string(pyTree[k]))
+	for _, k := range keysA {
+		if !bytes.Equal(treeA[k], treeB[k]) {
+			t.Errorf("[%s] file %q byte mismatch!\n--- A ---\n%s\n--- B ---\n%s", label, k, string(treeA[k]), string(treeB[k]))
 		}
 	}
-}
-
-func normalizeJSONPaths(raw string, from, to string) string {
-	// Normalize both raw and JSON-escaped backslash paths (for Windows parity).
-	out := strings.ReplaceAll(raw, from, to)
-	escapedFrom := strings.ReplaceAll(from, `\`, `\\`)
-	escapedTo := strings.ReplaceAll(to, `\`, `\\`)
-	return strings.ReplaceAll(out, escapedFrom, escapedTo)
 }
 
 func TestPR2CLICommandsHumanJSONErrorsAndSanitization(t *testing.T) {
@@ -217,34 +209,24 @@ func TestPR2CLICommandsHumanJSONErrorsAndSanitization(t *testing.T) {
 	}
 }
 
-func TestPR2GoVsPythonGoldenParity(t *testing.T) {
-	repoRoot := findRepoRootForParity(t)
-	pyBin := filepath.Join(repoRoot, ".venv", "bin", "stewardkit")
-	if _, err := os.Stat(pyBin); err != nil {
-		t.Skipf("skipping PR 2 Go-vs-Python golden parity test: %s not found", pyBin)
-	}
+func TestPR2DogfoodAndEmbeddedKitAssets(t *testing.T) {
+	t.Parallel()
+	repoRoot := findRepoRoot(t)
 
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("XDG_STATE_HOME", "")
-	t.Setenv("HERMES_HOME", "")
-	t.Setenv("STEWARDKIT_ROOT", "")
-	pyEnv := sanitizedEnvWithoutXDG(t)
-
-	// -------------------------------------------------------------------------
-	// 1. `sync --check --json` on real dogfooded stewardkit repo AND drifted repo
-	// -------------------------------------------------------------------------
-	goCode, goOut, goErr := runCLI(t, nil, "sync", repoRoot, "--check", "--json")
-	pyCode, pyOut, pyErr := runPythonCLI(t, pyBin, pyEnv, "sync", repoRoot, "--check", "--json")
-	if goCode != pyCode {
-		t.Fatalf("[sync --check dogfood] exit code mismatch: Go=%d (%s %s) Python=%d (%s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
+	// 1. `sync --check --json` on real dogfooded stewardkit repo and drifted synthetic repo
+	code, out, errOut := runCLI(t, nil, "sync", repoRoot, "--check", "--json")
+	if code != 0 {
+		t.Fatalf("[sync --check dogfood] failed (code=%d): stdout=%s stderr=%s", code, out, errOut)
 	}
-	assertJSONParity(t, "sync --check --json (dogfood repo)", goOut, pyOut)
+	var syncPayload map[string]any
+	if err := json.Unmarshal([]byte(out), &syncPayload); err != nil {
+		t.Fatalf("invalid sync JSON: %v\n%s", err, out)
+	}
+	if syncPayload["ok"] != true {
+		t.Errorf("dogfood sync --check ok = %v, want true", syncPayload["ok"])
+	}
 
 	driftedRepo := t.TempDir()
-	if _, err := os.Stat(driftedRepo); err != nil {
-		t.Fatal(err)
-	}
-	// Initialize cleanly with Go first, then drift AGENTS.md and remove CLAUDE.md
 	initCode, _, initErr := runCLI(t, nil, "init", driftedRepo, "--harnesses", "antigravity,claude,copilot", "--json")
 	if initCode != 0 {
 		t.Fatalf("failed setting up driftedRepo: %s", initErr)
@@ -255,16 +237,29 @@ func TestPR2GoVsPythonGoldenParity(t *testing.T) {
 	if err := os.Remove(filepath.Join(driftedRepo, "CLAUDE.md")); err != nil {
 		t.Fatal(err)
 	}
-	goCode, goOut, _ = runCLI(t, nil, "sync", driftedRepo, "--check", "--json")
-	pyCode, pyOut, _ = runPythonCLI(t, pyBin, pyEnv, "sync", driftedRepo, "--check", "--json")
-	if goCode != 1 || pyCode != 1 {
-		t.Fatalf("[sync --check drifted] expected both exit 1, got Go=%d Python=%d", goCode, pyCode)
+	code, out, _ = runCLI(t, nil, "sync", driftedRepo, "--check", "--json")
+	if code != 1 {
+		t.Fatalf("[sync --check drifted] expected exit 1, got %d (%s)", code, out)
 	}
-	assertJSONParity(t, "sync --check --json (drifted synthetic repo)", goOut, pyOut)
+	if err := json.Unmarshal([]byte(out), &syncPayload); err != nil || syncPayload["ok"] != false {
+		t.Fatalf("expected ok=false drift payload, got %s", out)
+	}
 
-	// -------------------------------------------------------------------------
+	// `config --json` on drifted repo surfaces live sync_drift & warnings
+	cleanHome := t.TempDir()
+	code, cfgOut, cfgErr := runCLI(t, nil, "config", driftedRepo, "--home", cleanHome, "--json")
+	if code != 0 {
+		t.Fatalf("[config drifted] failed (code=%d): %s %s", code, cfgOut, cfgErr)
+	}
+	var cfgPayload map[string]any
+	if err := json.Unmarshal([]byte(cfgOut), &cfgPayload); err != nil {
+		t.Fatal(err)
+	}
+	if drift, ok := cfgPayload["sync_drift"].([]any); !ok || len(drift) == 0 {
+		t.Errorf("expected non-empty sync_drift on drifted repo, got %v", cfgPayload["sync_drift"])
+	}
+
 	// 2. `init --detect --json` on a synthetic polyglot repo
-	// -------------------------------------------------------------------------
 	polyRepo := t.TempDir()
 	detectHome := t.TempDir()
 	for _, f := range []struct {
@@ -288,233 +283,47 @@ func TestPR2GoVsPythonGoldenParity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Put one installed harness marker in detectHome
 	if err := os.MkdirAll(filepath.Join(detectHome, ".claude", "skills"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	goCode, goOut, goErr = runCLI(t, nil, "init", polyRepo, "--detect", "--home", detectHome, "--json")
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv, "init", polyRepo, "--detect", "--home", detectHome, "--json")
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("[init --detect] failed: Go=(%d %s %s) Py=(%d %s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
+	code, detOut, detErr := runCLI(t, nil, "init", polyRepo, "--detect", "--home", detectHome, "--json")
+	if code != 0 {
+		t.Fatalf("[init --detect] failed (code=%d): %s %s", code, detOut, detErr)
 	}
-	assertJSONParity(t, "init --detect --json (polyglot repo)", goOut, pyOut)
-
-	// -------------------------------------------------------------------------
-	// 3. `init --profile standard --team --update-gitattributes --scaffold-ci --json`
-	// -------------------------------------------------------------------------
-	initGoDir := t.TempDir()
-	initPyDir := t.TempDir()
-	goCode, goOut, goErr = runCLI(t, nil,
-		"init", initGoDir,
-		"--profile", "standard",
-		"--team",
-		"--scaffold-docs",
-		"--update-gitignore",
-		"--update-gitattributes",
-		"--scaffold-ci",
-		"--json",
-	)
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv,
-		"init", initPyDir,
-		"--profile", "standard",
-		"--team",
-		"--scaffold-docs",
-		"--update-gitignore",
-		"--update-gitattributes",
-		"--scaffold-ci",
-		"--json",
-	)
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("[init --team] failed: Go=(%d %s %s) Py=(%d %s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
-	}
-	// Resolve real paths for normalization (e.g. /var -> /private/var on macOS)
-	realInitGo, _ := filepath.EvalSymlinks(initGoDir)
-	realInitPy, _ := filepath.EvalSymlinks(initPyDir)
-	assertJSONParity(
-		t,
-		"init --profile standard --team --update-gitattributes --scaffold-ci --json",
-		normalizeJSONPaths(goOut, realInitGo, "<REPO>"),
-		normalizeJSONPaths(pyOut, realInitPy, "<REPO>"),
-	)
-	assertFileTreesEqual(t, "init --team generated file tree", initGoDir, initPyDir)
-
-	// -------------------------------------------------------------------------
-	// 4. `scaffold-ci --json` (default + --with-check-bar --with-sync-nits --force)
-	// -------------------------------------------------------------------------
-	sciGoDir := t.TempDir()
-	sciPyDir := t.TempDir()
-	cfgTOML := "[stewardkit]\nprofile = \"strict\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.docs]\nnits_dir = \"docs/nits\"\n"
-	for _, d := range []string{sciGoDir, sciPyDir} {
-		if err := os.WriteFile(filepath.Join(d, config.ConfigFilename), []byte(cfgTOML), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	goCode, goOut, goErr = runCLI(t, nil, "scaffold-ci", sciGoDir, "--with-check-bar", "--with-sync-nits", "--json")
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv, "scaffold-ci", sciPyDir, "--with-check-bar", "--with-sync-nits", "--json")
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("[scaffold-ci] failed: Go=(%d %s %s) Py=(%d %s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
-	}
-	realSciGo, _ := filepath.EvalSymlinks(sciGoDir)
-	realSciPy, _ := filepath.EvalSymlinks(sciPyDir)
-	assertJSONParity(
-		t,
-		"scaffold-ci --json",
-		normalizeJSONPaths(goOut, realSciGo, "<REPO>"),
-		normalizeJSONPaths(pyOut, realSciPy, "<REPO>"),
-	)
-	assertFileTreesEqual(t, "scaffold-ci workflow files", sciGoDir, sciPyDir)
-
-	// -------------------------------------------------------------------------
-	// 5. `install-global --mode copy --harnesses antigravity,claude,copilot --home <tmp> --json`
-	// -------------------------------------------------------------------------
-	igGoDiskHome := t.TempDir()
-	igGoEmbHome := t.TempDir()
-	igPyHome := t.TempDir()
-
-	// 5a. With explicit --kit-root <repoRoot>: 100% exact JSON AND byte-for-byte file-tree parity!
-	goCode, goDiskOut, goErr := runCLI(t, nil,
-		"install-global", "--mode", "copy",
-		"--kit-root", repoRoot,
-		"--harnesses", "antigravity,claude,copilot",
-		"--home", igGoDiskHome,
-		"--json",
-	)
-	pyCode, pyIGOut, pyErr := runPythonCLI(t, pyBin, pyEnv,
-		"install-global", "--mode", "copy",
-		"--kit-root", repoRoot,
-		"--harnesses", "antigravity,claude,copilot",
-		"--home", igPyHome,
-		"--json",
-	)
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("[install-global disk] failed: Go=(%d %s %s) Py=(%d %s %s)", goCode, goDiskOut, goErr, pyCode, pyIGOut, pyErr)
-	}
-	realIGGoDisk, _ := filepath.EvalSymlinks(igGoDiskHome)
-	realIGPy, _ := filepath.EvalSymlinks(igPyHome)
-	assertJSONParity(
-		t,
-		"install-global --mode copy --kit-root --json",
-		normalizeJSONPaths(goDiskOut, realIGGoDisk, "<HOME>"),
-		normalizeJSONPaths(pyIGOut, realIGPy, "<HOME>"),
-	)
-	assertFileTreesEqual(t, "install-global --mode copy (--kit-root) file tree", igGoDiskHome, igPyHome)
-
-	// 5b. Without --kit-root (Go embedded stewardkit.KitAssets!): exact byte-for-byte file-tree parity
-	//     and exact harness/action/path JSON parity!
-	goCode, goEmbOut, goErr := runCLI(t, nil,
-		"install-global", "--mode", "copy",
-		"--harnesses", "antigravity,claude,copilot",
-		"--home", igGoEmbHome,
-		"--json",
-	)
-	if goCode != 0 {
-		t.Fatalf("[install-global embedded] failed: Go=(%d %s %s)", goCode, goEmbOut, goErr)
-	}
-	assertFileTreesEqual(t, "install-global --mode copy (embedded KitAssets) file tree", igGoEmbHome, igPyHome)
-
-	// Verify embedded JSON envelope matches Python on ok, mode, dry_run, uninstall, harness, action, path
-	var goEmbJSON, pyIGJSON map[string]any
-	if err := json.Unmarshal([]byte(normalizeJSONPaths(goEmbOut, func() string { p, _ := filepath.EvalSymlinks(igGoEmbHome); return p }(), "<HOME>")), &goEmbJSON); err != nil {
+	var detPayload map[string]any
+	if err := json.Unmarshal([]byte(detOut), &detPayload); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(normalizeJSONPaths(pyIGOut, realIGPy, "<HOME>")), &pyIGJSON); err != nil {
-		t.Fatal(err)
+	if detPayload["ok"] != true {
+		t.Errorf("init --detect ok = %v, want true", detPayload["ok"])
 	}
-	for _, acts := range [][]any{goEmbJSON["actions"].([]any), pyIGJSON["actions"].([]any)} {
-		for _, item := range acts {
-			delete(item.(map[string]any), "detail")
-		}
-	}
-	if !reflect.DeepEqual(goEmbJSON, pyIGJSON) {
-		t.Errorf("[install-global embedded] JSON structure mismatch:\nGo: %v\nPy: %v", goEmbJSON, pyIGJSON)
+	if recCmd, _ := detPayload["recommended_command"].(string); !strings.HasPrefix(recCmd, "stewardkit init") {
+		t.Errorf("unexpected recommended_command: %q", recCmd)
 	}
 
-	// -------------------------------------------------------------------------
-	// 6. `config --json` on a drifted repo (live sync_drift & warnings exact parity!)
-	// -------------------------------------------------------------------------
-	cleanHome := t.TempDir()
-	goCode, goOut, goErr = runCLI(t, nil, "config", driftedRepo, "--home", cleanHome, "--json")
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv, "config", driftedRepo, "--home", cleanHome, "--json")
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("[config drifted] failed: Go=(%d %s %s) Py=(%d %s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
-	}
-	assertJSONParity(t, "config --json (drifted repo with live sync_drift)", goOut, pyOut)
-
-	// -------------------------------------------------------------------------
-	// 7. Multi-value space-separated argparse nargs="+" parity (CR-1)
-	// -------------------------------------------------------------------------
-	mvGoRepo := t.TempDir()
-	mvPyRepo := t.TempDir()
-	goCode, goOut, goErr = runCLI(t, nil,
-		"init", mvGoRepo,
-		"--harnesses", "claude", "codex",
-		"--test-roots", "e2e", "tests", "unit",
-		"--json",
-	)
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv,
-		"init", mvPyRepo,
-		"--harnesses", "claude", "codex",
-		"--test-roots", "e2e", "tests", "unit",
-		"--json",
-	)
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("[init multi-value] failed: Go=(%d %s %s) Py=(%d %s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
-	}
-	realMVGo, _ := filepath.EvalSymlinks(mvGoRepo)
-	realMVPy, _ := filepath.EvalSymlinks(mvPyRepo)
-	assertJSONParity(
-		t,
-		"init --harnesses claude codex --test-roots e2e tests unit --json",
-		normalizeJSONPaths(goOut, realMVGo, "<REPO>"),
-		normalizeJSONPaths(pyOut, realMVPy, "<REPO>"),
-	)
-	assertFileTreesEqual(t, "init multi-value file tree", mvGoRepo, mvPyRepo)
-
-	// `--` end-of-flags separator after multi-value flag preserves positional [repo]
-	ddGoRepo := t.TempDir()
-	ddPyRepo := t.TempDir()
-	goCode, goOut, goErr = runCLI(t, nil,
-		"init", "--test-roots", "e2e", "tests", "--", ddGoRepo,
-	)
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv,
-		"init", "--test-roots", "e2e", "tests", "--", ddPyRepo,
-	)
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("[init --test-roots -- repo] failed: Go=(%d %s %s) Py=(%d %s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
-	}
-	assertFileTreesEqual(t, "init --test-roots -- repo file tree", ddGoRepo, ddPyRepo)
-
-	// install-global --harnesses antigravity claude (space-separated)
-	igMVGoHome := t.TempDir()
-	igMVPyHome := t.TempDir()
-	goCode, goOut, goErr = runCLI(t, nil,
-		"install-global",
-		"--harnesses", "antigravity", "claude",
-		"--mode", "copy",
+	// 3. `install-global --mode copy`: embedded KitAssets matches --kit-root <repoRoot> byte-for-byte
+	igDiskHome := t.TempDir()
+	igEmbHome := t.TempDir()
+	code, diskOut, diskErr := runCLI(t, nil,
+		"install-global", "--mode", "copy",
 		"--kit-root", repoRoot,
-		"--home", igMVGoHome,
+		"--harnesses", "antigravity,claude,copilot",
+		"--home", igDiskHome,
 		"--json",
 	)
-	pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv,
-		"install-global",
-		"--harnesses", "antigravity", "claude",
-		"--mode", "copy",
-		"--kit-root", repoRoot,
-		"--home", igMVPyHome,
-		"--json",
-	)
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("[install-global multi-value] failed: Go=(%d %s %s) Py=(%d %s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
+	if code != 0 {
+		t.Fatalf("[install-global disk] failed (code=%d): %s %s", code, diskOut, diskErr)
 	}
-	realIGMVGo, _ := filepath.EvalSymlinks(igMVGoHome)
-	realIGMVPy, _ := filepath.EvalSymlinks(igMVPyHome)
-	assertJSONParity(
-		t,
-		"install-global --harnesses antigravity claude --mode copy --json",
-		normalizeJSONPaths(goOut, realIGMVGo, "<HOME>"),
-		normalizeJSONPaths(pyOut, realIGMVPy, "<HOME>"),
+	code, embOut, embErr := runCLI(t, nil,
+		"install-global", "--mode", "copy",
+		"--harnesses", "antigravity,claude,copilot",
+		"--home", igEmbHome,
+		"--json",
 	)
-	assertFileTreesEqual(t, "install-global multi-value file tree", igMVGoHome, igMVPyHome)
+	if code != 0 {
+		t.Fatalf("[install-global embedded] failed (code=%d): %s %s", code, embOut, embErr)
+	}
+	assertFileTreesEqual(t, "install-global --mode copy (embedded KitAssets vs --kit-root)", igEmbHome, igDiskHome)
 }
 
 func TestMultiValueNargsPlusFlagsAndDetectRecommendedCommand(t *testing.T) {

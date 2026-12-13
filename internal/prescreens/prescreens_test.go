@@ -2,7 +2,6 @@ package prescreens
 
 import (
 	"encoding/json"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -564,32 +563,71 @@ func TestPythonCompatDetectsPEP701AndPEP695AgainstRequiresPython(t *testing.T) {
 		t.Fatalf("expected (nil, []) without pyproject.toml, got (%v, %+v)", mv, fnd)
 	}
 
-	// Dogfood: verify StewardKit's own Python sources under src/stewardkit have 0 false positives!
-	kitRoot, err := filepath.Abs(filepath.Join("..", ".."))
-	if err == nil {
-		srcDir := filepath.Join(kitRoot, "src", "stewardkit")
-		if info, statErr := os.Stat(srcDir); statErr == nil && info.IsDir() {
-			var pyFiles []string
-			_ = filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, wErr error) error {
-				if wErr != nil || d.IsDir() {
-					return nil
-				}
-				if strings.HasSuffix(d.Name(), ".py") {
-					rel, rErr := filepath.Rel(kitRoot, p)
-					if rErr == nil {
-						pyFiles = append(pyFiles, filepath.ToSlash(rel))
-					}
-				}
-				return nil
-			})
-			skMin, skFindings := CheckPythonCompat(kitRoot, pyFiles, nil)
-			if skMin == nil || *skMin != (PythonVersion{3, 11}) {
-				t.Fatalf("stewardkit min version = %v, want 3.11", skMin)
-			}
-			if len(skFindings) != 0 {
-				t.Fatalf("stewardkit src/stewardkit produced unexpected compat findings: %+v", skFindings)
-			}
-		}
+	// Self-contained Python 3.11+ modern syntax fixture: verify 0 false positives
+	// across type annotations, match/case, tomllib, ExceptionGroup/except*, and f-strings.
+	modernRepo := filepath.Join(t.TempDir(), "py311_modern_fixture")
+	writeTestFile(t, filepath.Join(modernRepo, "pyproject.toml"),
+		"[project]\nname = \"py311-fixture\"\nrequires-python = \">=3.11\"\n",
+	)
+	writeTestFile(t, filepath.Join(modernRepo, "pkg", "config_loader.py"),
+		"from __future__ import annotations\n"+
+			"from dataclasses import dataclass\n"+
+			"from pathlib import Path\n"+
+			"import tomllib\n"+
+			"from typing import Self\n\n"+
+			"@dataclass(slots=True, frozen=True)\n"+
+			"class Settings:\n"+
+			"    mode: str\n"+
+			"    retries: int | None = None\n\n"+
+			"    @classmethod\n"+
+			"    def from_file(cls, path: Path) -> Self:\n"+
+			"        raw = tomllib.loads(path.read_text(encoding=\"utf-8\"))\n"+
+			"        mode = str(raw.get(\"mode\", \"standard\"))\n"+
+			"        retries = raw.get(\"retries\")\n"+
+			"        return cls(mode=mode, retries=retries if isinstance(retries, int) else None)\n\n"+
+			"    def describe(self) -> str:\n"+
+			"        match self.mode:\n"+
+			"            case \"strict\" | \"standard\" as profile:\n"+
+			"                label = f\"profile={profile!r} retries={self.retries or 0:d}\"\n"+
+			"            case _:\n"+
+			"                label = f\"custom:{self.mode}\"\n"+
+			"        return label\n",
+	)
+	writeTestFile(t, filepath.Join(modernRepo, "pkg", "runner.py"),
+		"from __future__ import annotations\n"+
+			"from collections.abc import Iterable\n\n"+
+			"def format_report(items: Iterable[tuple[str, int]]) -> str:\n"+
+			"    lines: list[str] = []\n"+
+			"    for name, count in items:\n"+
+			"        prefix = 'item'\n"+
+			"        lines.append(f\"{prefix} {name}: {count} ({count / 100:.1%})\")\n"+
+			"    sep = \"\\n\"\n"+
+			"    return sep.join(lines)\n\n"+
+			"def run_batch(tasks: list[str]) -> list[str]:\n"+
+			"    results: list[str] = []\n"+
+			"    try:\n"+
+			"        for task in tasks:\n"+
+			"            match task.split(':', 1):\n"+
+			"                case ['ok', payload]:\n"+
+			"                    results.append(f\"done:{payload}\")\n"+
+			"                case ['err', msg]:\n"+
+			"                    raise ValueError(msg)\n"+
+			"                case other:\n"+
+			"                    results.append(f\"skip:{len(other)}\")\n"+
+			"    except* ValueError as eg:\n"+
+			"        results.append(f\"errors={len(eg.exceptions)}\")\n"+
+			"    return results\n",
+	)
+	modMin, modFindings := CheckPythonCompat(
+		modernRepo,
+		[]string{"pkg/config_loader.py", "pkg/runner.py"},
+		nil,
+	)
+	if modMin == nil || *modMin != (PythonVersion{3, 11}) {
+		t.Fatalf("modern py311 fixture min version = %v, want 3.11", modMin)
+	}
+	if len(modFindings) != 0 {
+		t.Fatalf("modern py311 fixture produced unexpected compat findings: %+v", modFindings)
 	}
 }
 

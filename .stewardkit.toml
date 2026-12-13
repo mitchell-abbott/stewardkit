@@ -41,6 +41,6 @@ timezone = "local"
 clock_format = "12h"
 
 [stewardkit.tests]
-roots = ["tests"]
+roots = ["."]
 check_doc_readers = true
 ignore_globs = []
