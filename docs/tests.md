@@ -46,7 +46,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestVersionFlag`: Verifies that `--version` prints the formatted `stewardkit` version string and exits cleanly.
 - `TestCompletionSubcommands`: Verifies shell completion generation across all supported shells (`bash`, `zsh`, `fish`, `powershell`).
 - `TestConfigCommandModesAndHooks`: Verifies `stewardkit config` output, source provenance, and JSON serialization across Project, Global, and Excluded modes.
-- `TestUserConfigSubcommands`: Verifies `user-config path`, `user-config show`, `user-config init`, and `user-config validate` subcommands in human and JSON output modes.
+- `TestUserConfigSubcommands`: Verifies `user-config path`, `user-config show`, and `user-config init` subcommands in human and JSON output modes.
 - `TestUserConfigInitRejectsEmptyFlags`: Verifies that `user-config init` fails closed when empty flag values are passed for constrained options.
 - `TestCLITerminalSanitizationAndUTF8TableAlignment`: Verifies that CLI human output strips terminal escape sequences and aligns UTF-8 table columns cleanly.
 - `TestDogfoodRepoConfigJSON`: Verifies that `stewardkit config --json` succeeds against the repository's own `.stewardkit.toml` and reports valid schema fields.
@@ -70,14 +70,14 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### internal/cli/pr2_cli_test.go
 
-- `TestPR2CLICommandsHumanJSONErrorsAndSanitization`: Verifies `init`, `sync`, `detect`, `install-global`, `uninstall-global`, and `scaffold-ci` CLI human/JSON output, error codes, and terminal sanitization.
+- `TestPR2CLICommandsHumanJSONErrorsAndSanitization`: Verifies `init`, `init --detect`, `sync`, `install-global`, `install-global --uninstall`, and `scaffold-ci` CLI human/JSON output, error codes, and terminal sanitization.
 - `TestPR2DogfoodAndEmbeddedKitAssets`: Verifies dogfooding commands against the repository using the embedded kit assets.
-- `TestMultiValueNargsPlusFlagsAndDetectRecommendedCommand`: Verifies multi-value CLI flags and `detect` recommended-command output generation.
+- `TestMultiValueNargsPlusFlagsAndDetectRecommendedCommand`: Verifies multi-value CLI flags and `init --detect` recommended-command output generation.
 - `TestInstallGlobalRejectsEmptyAndInvalidMode`: Verifies that `install-global` rejects empty and unsupported `--mode` flag values with a clean usage error.
 
 ### internal/cli/stage3_cli_test.go
 
-- `TestStage3CheckTestsCLIBehaviorAndEdgeCases`: Verifies `check-tests` CLI flags (`--json`, `--scaffold`, `--check-doc-readers`), exit codes, and error handling across edge cases.
+- `TestStage3CheckTestsCLIBehaviorAndEdgeCases`: Verifies `check-tests` CLI flags (`--json`, `--scaffold`, `--doc-readers-only`, `--no-doc-reader-check`), exit codes, and error handling across edge cases.
 - `TestStage3Polyglot27AndDogfoodCheckTests`: Verifies `check-tests` end-to-end across every supported test language and against the repository's own test suite.
 
 ### internal/cli/stage4_cli_test.go
@@ -89,9 +89,9 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 - `TestStage5All16SubcommandsRegistered`: Verifies that every expected top-level CLI subcommand is registered on the root command with help output.
 - `TestStage5UninstallRepoCLI`: Verifies `uninstall-repo` CLI human/JSON output, dry-run mode, managed-block removal, and config removal options.
-- `TestStage5SkillsCLI`: Verifies `skills list`, `skills match`, and `skills match-diff` CLI flags, JSON output, and error handling.
-- `TestStage5NitsAndFindingsCLI`: Verifies `nits` (`add`, `list`, `count`, `archive`, `sync-github`) and `findings` (`record`, `drop`, `complete`, `archive`) CLI workflows in human and JSON modes.
-- `TestStage5DoctorSweepPrepDeliveryCleanupCLI`: Verifies `doctor`, `sweep-prep`, `delivery`, and `cleanup` CLI end-to-end execution, flags, and JSON schemas.
+- `TestStage5SkillsCLI`: Verifies `skills list`, `skills match`, and `skills match --from-diff` CLI flags, JSON output, and error handling.
+- `TestStage5NitsAndFindingsCLI`: Verifies `nits` (`add`, `archive`, `sync-github`) and `findings` (`record`, `drop`, `complete`, `archive`) CLI workflows in human and JSON modes.
+- `TestStage5DoctorSweepPrepDeliveryCleanupCLI`: Verifies `doctor`, `sweep-prep`, `check-delivery`, and `cleanup` CLI end-to-end execution, flags, and JSON schemas.
 - `TestStage5DoctorModesAndRuntimeCheck`: Verifies `doctor` CLI checks across Project, Global, and Excluded modes including runtime health reporting.
 - `TestStage5DoctorKitRootValidationAndCycles`: Verifies that `doctor` fails closed on invalid `--kit-root` values and cyclic symlink paths.
 
@@ -291,6 +291,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestScaffoldCIProjectModeSymlinksNonRegularAndOversized`: Verifies fail-closed rejection of symlinked, non-regular, and oversized workflow files in Project Mode.
 - `TestRenderWorkflowsDeterministicGoBinaryContract`: Verifies that rendered CI workflows invoke the standalone Go `stewardkit` binary deterministically with no legacy runtime references.
 - `TestValidateScaffoldCIPathsPropagatesSymlinkCheckErrors`: Verifies that path validation propagates symlink and filesystem errors rather than swallowing them.
+- `TestInstallStepTarMemberCheckNoSigpipeAndRejectsDuplicates`: Verifies that the rendered workflow install step enforces HTTPS redirects and timeouts, avoids SIGPIPE-prone early-exit pipes on multi-member archives under `bash -euo pipefail`, accepts single `stewardkit` or `./stewardkit` members, and fails closed on duplicate or missing binary entries.
 
 ### internal/scaffoldci/scaffoldci_unix_test.go
 
@@ -528,3 +529,4 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestRenderAllChecksumsHomebrewAndWingetMultiArch`: Verifies deterministic rendering of SHA-256 checksums, Homebrew formula, and WinGet multi-architecture manifests from release archives.
 - `TestMissingExtraEmptyAndSymlinkArchivesRejected`: Verifies fail-closed rejection of missing, unexpected extra, empty, and symlinked release archive inputs.
 - `TestInvalidSemVerAndRepoInjectionRejected`: Verifies fail-closed rejection of invalid SemVer strings and unsafe repository-slug injection characters.
+- `TestSymlinkedWingetDirWithTrailingSeparatorRejected`: Verifies that `trimTrailingSeparators` preserves bare POSIX, Windows drive, and UNC roots while stripping trailing separators, and that symlinked `--winget-dir` targets with trailing path separators fail closed without writing any files.

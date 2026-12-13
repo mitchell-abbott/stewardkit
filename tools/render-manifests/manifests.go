@@ -398,6 +398,69 @@ type RenderResult struct {
 	Outputs  RenderOutputs     `json:"outputs"`
 }
 
+func isPathSep(b byte) bool {
+	return b == '/' || b == '\\'
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// trimTrailingSeparators strips trailing '/' and '\' path separators from raw
+// while preserving bare roots ("/", "C:\", "//server/share/", "\\server\share\").
+func trimTrailingSeparators(raw string) string {
+	if raw == "" {
+		return ""
+	}
+
+	// Preserve Windows drive root (e.g. "C:\", "C:/", "C:\\\").
+	if len(raw) >= 3 && isASCIIAlpha(raw[0]) && raw[1] == ':' && isPathSep(raw[2]) {
+		end := len(raw)
+		for end > 3 && isPathSep(raw[end-1]) {
+			end--
+		}
+		return raw[:end]
+	}
+
+	// Preserve UNC share root (e.g. "\\server\share\", "\\server\share\\").
+	// Only match leading backslashes so POSIX paths like "//tmp/link/" still
+	// have their trailing slash stripped before Lstat.
+	if strings.HasPrefix(raw, `\\`) {
+		i := 2
+		for i < len(raw) && isPathSep(raw[i]) {
+			i++
+		}
+		hostStart := i
+		for i < len(raw) && !isPathSep(raw[i]) {
+			i++
+		}
+		hostEnd := i
+		for i < len(raw) && isPathSep(raw[i]) {
+			i++
+		}
+		shareStart := i
+		for i < len(raw) && !isPathSep(raw[i]) {
+			i++
+		}
+		shareEnd := i
+		if hostEnd > hostStart && shareEnd > shareStart && shareEnd < len(raw) && isPathSep(raw[shareEnd]) {
+			minLen := shareEnd + 1
+			end := len(raw)
+			for end > minLen && isPathSep(raw[end-1]) {
+				end--
+			}
+			return raw[:end]
+		}
+	}
+
+	// Preserve bare root ("/" or "\").
+	end := len(raw)
+	for end > 1 && isPathSep(raw[end-1]) {
+		end--
+	}
+	return raw[:end]
+}
+
 // RenderAll validates all 6 archives, computes digests, and atomically writes all requested manifests.
 func RenderAll(opts RenderOptions) (RenderResult, error) {
 	if opts.Repo == "" {
@@ -459,27 +522,28 @@ func RenderAll(opts RenderOptions) (RenderResult, error) {
 		if strings.ContainsRune(opts.WingetDir, 0) {
 			return RenderResult{}, fmt.Errorf("invalid --winget-dir: %q", opts.WingetDir)
 		}
-		if info, lstatErr := os.Lstat(opts.WingetDir); lstatErr == nil {
-			isLink, linkErr := fsutil.IsSymlinkOrJunction(opts.WingetDir)
+		wingetDir := trimTrailingSeparators(opts.WingetDir)
+		if info, lstatErr := os.Lstat(wingetDir); lstatErr == nil {
+			isLink, linkErr := fsutil.IsSymlinkOrJunction(wingetDir)
 			if linkErr != nil {
-				return RenderResult{}, fmt.Errorf("inspect --winget-dir %q: %w", opts.WingetDir, linkErr)
+				return RenderResult{}, fmt.Errorf("inspect --winget-dir %q: %w", wingetDir, linkErr)
 			}
 			if isLink {
-				return RenderResult{}, fmt.Errorf("refusing symlinked --winget-dir: %q", opts.WingetDir)
+				return RenderResult{}, fmt.Errorf("refusing symlinked --winget-dir: %q", wingetDir)
 			}
 			if !info.IsDir() {
-				return RenderResult{}, fmt.Errorf("--winget-dir is not a directory: %q", opts.WingetDir)
+				return RenderResult{}, fmt.Errorf("--winget-dir is not a directory: %q", wingetDir)
 			}
 		} else if errors.Is(lstatErr, os.ErrNotExist) {
-			parent := fsutil.RawParentDir(opts.WingetDir)
+			parent := fsutil.RawParentDir(wingetDir)
 			if _, err := fsutil.ResolveDirStrictCycles(parent); err != nil {
 				return RenderResult{}, fmt.Errorf("invalid --winget-dir parent %q: %w", parent, err)
 			}
-			if err := os.MkdirAll(opts.WingetDir, 0o755); err != nil {
-				return RenderResult{}, fmt.Errorf("create --winget-dir %q: %w", opts.WingetDir, err)
+			if err := os.MkdirAll(wingetDir, 0o755); err != nil {
+				return RenderResult{}, fmt.Errorf("create --winget-dir %q: %w", wingetDir, err)
 			}
 		} else {
-			return RenderResult{}, fmt.Errorf("inspect --winget-dir %q: %w", opts.WingetDir, lstatErr)
+			return RenderResult{}, fmt.Errorf("inspect --winget-dir %q: %w", wingetDir, lstatErr)
 		}
 
 		wingetFiles := []struct {
@@ -492,10 +556,10 @@ func RenderAll(opts RenderOptions) (RenderResult, error) {
 		}
 		writtenPaths := make([]string, 0, len(wingetFiles))
 		for _, wf := range wingetFiles {
-			if err := fsutil.WriteFileAtomicInRoot(opts.WingetDir, wf.name, []byte(wf.content), 0o644); err != nil {
+			if err := fsutil.WriteFileAtomicInRoot(wingetDir, wf.name, []byte(wf.content), 0o644); err != nil {
 				return RenderResult{}, fmt.Errorf("write winget manifest %s: %w", wf.name, err)
 			}
-			writtenPaths = append(writtenPaths, filepath.Join(opts.WingetDir, wf.name))
+			writtenPaths = append(writtenPaths, filepath.Join(wingetDir, wf.name))
 		}
 		outputs.WingetFiles = writtenPaths
 	}

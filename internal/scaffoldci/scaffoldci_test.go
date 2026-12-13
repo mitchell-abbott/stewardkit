@@ -1,16 +1,20 @@
 package scaffoldci
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -114,15 +118,30 @@ func assertWorkflowHardened(t *testing.T, wf string) {
 		t.Errorf("workflow contains forbidden legacy Python/uv token %q", m)
 	}
 	for _, want := range []string{
-		"curl -fsSL --proto '=https' --tlsv1.2",
+		"curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2",
+		"curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2",
+		"--connect-timeout 15",
+		"--max-time 30",
+		"--max-time 120",
+		"--retry 3 --retry-delay 2",
 		"https://api.github.com/repos/${REPO}/releases/latest",
+		"https://github.com/${REPO}/releases/latest",
 		`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`,
 		"checksums.txt",
 		"sha256sum",
+		"--no-same-owner --no-same-permissions",
 		StewardKitRunnerBin,
 	} {
 		if !strings.Contains(wf, want) {
 			t.Errorf("hardened Go-binary workflow missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"| head",
+		"print; exit",
+	} {
+		if strings.Contains(wf, forbidden) {
+			t.Errorf("hardened workflow contains SIGPIPE-prone early-exit pipe %q", forbidden)
 		}
 	}
 
@@ -973,5 +992,158 @@ func TestValidateScaffoldCIPathsPropagatesSymlinkCheckErrors(t *testing.T) {
 	}
 	if _, err := ValidateScaffoldCIPaths(wfFileRepo, []string{CIWorkflowRel}); !errors.As(err, &scErr) || !strings.Contains(err.Error(), ".github/workflows exists and is not a directory") {
 		t.Fatalf("expected non-dir .github/workflows ScaffoldCIError, got %v", err)
+	}
+}
+
+func writeTestTarGz(t *testing.T, archivePath string, members []string) {
+	t.Helper()
+	f, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatalf("create %s: %v", archivePath, err)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+
+	for _, name := range members {
+		body := []byte("payload:" + name + "\n")
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(body)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("tar write %s: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close archive file: %v", err)
+	}
+}
+
+func TestInstallStepTarMemberCheckNoSigpipeAndRejectsDuplicates(t *testing.T) {
+	stepLines := renderInstallStewardKitStep()
+	stepText := strings.Join(stepLines, "\n")
+
+	// Verify all hardening flags and absence of early-exit pipes on the rendered install step.
+	for _, want := range []string{
+		"--proto-redir '=https'",
+		"--connect-timeout 15",
+		"--max-time 30",
+		"--max-time 120",
+		"--retry 3 --retry-delay 2",
+		"curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2",
+		"https://github.com/${REPO}/releases/latest",
+		"tar --no-same-owner --no-same-permissions -xzf",
+	} {
+		if !strings.Contains(stepText, want) {
+			t.Errorf("install step missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"| head", "print; exit"} {
+		if strings.Contains(stepText, forbidden) {
+			t.Errorf("install step must not contain %q", forbidden)
+		}
+	}
+
+	// Every curl command in the rendered step must enforce --proto-redir '=https'.
+	curlCount := 0
+	for _, line := range stepLines {
+		trimmed := strings.TrimSpace(line)
+		if strings.Contains(trimmed, "curl -") {
+			curlCount++
+			if !strings.Contains(trimmed, "--proto-redir '=https'") {
+				t.Errorf("curl invocation missing --proto-redir '=https': %s", trimmed)
+			}
+		}
+	}
+	if curlCount != 4 {
+		t.Fatalf("expected 4 curl invocations in install step, found %d", curlCount)
+	}
+
+	// Extract the exact rendered BIN_MEMBER inspection block from renderInstallStewardKitStep.
+	var binCheckLines []string
+	capturing := false
+	for _, line := range stepLines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, `BIN_MEMBER="`) {
+			capturing = true
+		}
+		if capturing {
+			binCheckLines = append(binCheckLines, trimmed)
+			if trimmed == "fi" {
+				break
+			}
+		}
+	}
+	if len(binCheckLines) < 4 {
+		t.Fatalf("failed to extract BIN_MEMBER check from renderInstallStewardKitStep: %v", binCheckLines)
+	}
+	binCheckSnippet := strings.Join(binCheckLines, "\n")
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	bashBin, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("bash unavailable: %v", err)
+	}
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skipf("tar unavailable: %v", err)
+	}
+
+	tmp := t.TempDir()
+
+	// Build a multi-member archive where stewardkit is first before LICENSE, README.md,
+	// and hundreds of additional entries so an early-exit awk/head would trigger SIGPIPE-141.
+	manyMembers := make([]string, 0, 260)
+	manyMembers = append(manyMembers, "stewardkit", "LICENSE", "README.md")
+	for i := 0; i < 250; i++ {
+		manyMembers = append(manyMembers, fmt.Sprintf("extra/padding_directory_name/member_%03d_long_filename.txt", i))
+	}
+	validArchive := "valid.tar.gz"
+	writeTestTarGz(t, filepath.Join(tmp, validArchive), manyMembers)
+
+	dotSlashArchive := "dotslash.tar.gz"
+	writeTestTarGz(t, filepath.Join(tmp, dotSlashArchive), []string{"./stewardkit", "./LICENSE", "./README.md"})
+
+	dupMixedArchive := "dup_mixed.tar.gz"
+	writeTestTarGz(t, filepath.Join(tmp, dupMixedArchive), []string{"stewardkit", "LICENSE", "./stewardkit", "README.md"})
+
+	dupExactArchive := "dup_exact.tar.gz"
+	writeTestTarGz(t, filepath.Join(tmp, dupExactArchive), []string{"stewardkit", "stewardkit", "LICENSE"})
+
+	missingArchive := "missing.tar.gz"
+	writeTestTarGz(t, filepath.Join(tmp, missingArchive), []string{"LICENSE", "README.md"})
+
+	runCheck := func(archiveName string) (string, error) {
+		script := fmt.Sprintf("set -euo pipefail\nSTAGE_DIR=%q\nARCHIVE=%q\n%s\nprintf '%%s' \"${BIN_MEMBER}\"\n", tmp, archiveName, binCheckSnippet)
+		cmd := exec.Command(bashBin, "-c", script)
+		out, runErr := cmd.CombinedOutput()
+		return string(out), runErr
+	}
+
+	if got, err := runCheck(validArchive); err != nil || got != "stewardkit" {
+		t.Fatalf("valid multi-member archive failed under bash -euo pipefail: got=%q err=%v", got, err)
+	}
+	if got, err := runCheck(dotSlashArchive); err != nil || got != "./stewardkit" {
+		t.Fatalf("./stewardkit archive failed under bash -euo pipefail: got=%q err=%v", got, err)
+	}
+	if got, err := runCheck(dupMixedArchive); err == nil {
+		t.Fatalf("expected duplicate (stewardkit + ./stewardkit) archive to fail closed, succeeded with %q", got)
+	}
+	if got, err := runCheck(dupExactArchive); err == nil {
+		t.Fatalf("expected duplicate (stewardkit + stewardkit) archive to fail closed, succeeded with %q", got)
+	}
+	if got, err := runCheck(missingArchive); err == nil {
+		t.Fatalf("expected archive missing stewardkit to fail closed, succeeded with %q", got)
 	}
 }

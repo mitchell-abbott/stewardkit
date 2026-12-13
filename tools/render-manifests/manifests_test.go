@@ -315,3 +315,77 @@ func TestInvalidSemVerAndRepoInjectionRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestSymlinkedWingetDirWithTrailingSeparatorRejected(t *testing.T) {
+	// Verify trimTrailingSeparators preserves bare POSIX, Windows drive, and UNC roots
+	// while stripping trailing separators from regular/symlink directory paths.
+	trimCases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"/", "/"},
+		{"///", "/"},
+		{"/tmp/winget-link/", "/tmp/winget-link"},
+		{"/tmp/winget-link///", "/tmp/winget-link"},
+		{"//tmp/winget-link/", "//tmp/winget-link"},
+		{"winget/1.0.0/", "winget/1.0.0"},
+		{`C:\`, `C:\`},
+		{`C:\\\`, `C:\`},
+		{`C:/`, `C:/`},
+		{`C:\winget\1.0.0\`, `C:\winget\1.0.0`},
+		{`\\server\share\`, `\\server\share\`},
+		{`\\server\share\\\`, `\\server\share\`},
+		{`\\server\share\winget\`, `\\server\share\winget`},
+	}
+	for _, tc := range trimCases {
+		if got := trimTrailingSeparators(tc.in); got != tc.want {
+			t.Errorf("trimTrailingSeparators(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	distDir, _ := makeFixtureDist(t, "1.0.0")
+	realTarget := filepath.Join(t.TempDir(), "real-winget-target")
+	if err := os.MkdirAll(realTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(t.TempDir(), "winget-link")
+	if err := os.Symlink(realTarget, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, candidate := range []string{
+		linkDir + string(os.PathSeparator),
+		linkDir + string(os.PathSeparator) + string(os.PathSeparator),
+	} {
+		var outL, errL bytes.Buffer
+		rc := run([]string{
+			"--version", "1.0.0",
+			"--dist-dir", distDir,
+			"--winget-dir", candidate,
+			"--json",
+		}, &outL, &errL)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 for symlinked --winget-dir %q, got %d (stdout=%s stderr=%s)", candidate, rc, outL.String(), errL.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(outL.Bytes(), &payload); err != nil || payload["ok"] != false {
+			t.Fatalf("expected ok=false JSON for %q, got %q", candidate, outL.String())
+		}
+		errMsg, _ := payload["error"].(string)
+		if !strings.Contains(strings.ToLower(errMsg), "symlink") {
+			t.Errorf("expected symlink rejection message for %q, got %q", candidate, errMsg)
+		}
+		entries, err := os.ReadDir(realTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected zero files written to symlink target %q, found %d", realTarget, len(entries))
+		}
+	}
+}

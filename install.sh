@@ -153,12 +153,14 @@ detect_downloader() {
 http_get_text() {
   _url="$1"
   if [ "$DOWNLOADER" = "curl" ]; then
-    curl -fsSL --proto '=https' --tlsv1.2 \
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \
       -H "Accept: application/vnd.github+json" \
       -H "User-Agent: stewardkit-installer" \
       "$_url"
   else
-    wget -qO- --https-only \
+    wget -qO- --https-only --secure-protocol=TLSv1_2 \
+      --timeout=30 --tries=3 --waitretry=2 \
       --header="Accept: application/vnd.github+json" \
       --header="User-Agent: stewardkit-installer" \
       "$_url"
@@ -168,12 +170,15 @@ http_get_text() {
 http_download_file() {
   _url="$1"
   _dest="$2"
+  _max_time="${3:-120}"
   if [ "$DOWNLOADER" = "curl" ]; then
-    curl -fsSL --proto '=https' --tlsv1.2 \
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      --connect-timeout 15 --max-time "$_max_time" --retry 3 --retry-delay 2 \
       -H "User-Agent: stewardkit-installer" \
       -o "$_dest" "$_url"
   else
-    wget -q --https-only \
+    wget -q --https-only --secure-protocol=TLSv1_2 \
+      --timeout=30 --tries=3 --waitretry=2 \
       --header="User-Agent: stewardkit-installer" \
       -O "$_dest" "$_url"
   fi
@@ -190,7 +195,10 @@ resolve_latest_tag() {
 
   if [ -z "$_resolved" ] && [ "$DOWNLOADER" = "curl" ]; then
     _latest_url="https://github.com/${REPO}/releases/latest"
-    _effective="$(curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: stewardkit-installer" -o /dev/null -w '%{url_effective}' "$_latest_url" 2>/dev/null || true)"
+    _effective="$(curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \
+      -H "User-Agent: stewardkit-installer" \
+      -o /dev/null -w '%{url_effective}' "$_latest_url" 2>/dev/null || true)"
     _prefix="https://github.com/${REPO}/releases/tag/"
     case "$_effective" in
       "${_prefix}"*)
@@ -309,14 +317,14 @@ main() {
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stewardkit-install.XXXXXX")"
 
   printf 'Downloading stewardkit %s (%s/%s)...\n' "$TAG" "$OS" "$OS_ARCH"
-  http_download_file "$ARCHIVE_URL" "${TMP_DIR}/${ARCHIVE}" || die "failed to download ${ARCHIVE_URL}"
-  http_download_file "$CHECKSUMS_URL" "${TMP_DIR}/checksums.txt" || die "failed to download ${CHECKSUMS_URL}"
+  http_download_file "$ARCHIVE_URL" "${TMP_DIR}/${ARCHIVE}" 120 || die "failed to download ${ARCHIVE_URL}"
+  http_download_file "$CHECKSUMS_URL" "${TMP_DIR}/checksums.txt" 30 || die "failed to download ${CHECKSUMS_URL}"
 
   verify_checksum "${TMP_DIR}/${ARCHIVE}" "$ARCHIVE" "${TMP_DIR}/checksums.txt"
   printf 'SHA-256 verified: %s\n' "$ARCHIVE"
 
-  BIN_MEMBER="$(tar -tzf "${TMP_DIR}/${ARCHIVE}" | awk '$0 == "stewardkit" || $0 == "./stewardkit" { print; exit }')"
-  [ -n "$BIN_MEMBER" ] || die "archive ${ARCHIVE} does not contain a top-level stewardkit binary"
+  BIN_MEMBER="$(tar -tzf "${TMP_DIR}/${ARCHIVE}" | awk '$0 == "stewardkit" || $0 == "./stewardkit" { count++; match_path = $0 } END { if (count == 1) print match_path }')"
+  [ -n "$BIN_MEMBER" ] || die "archive ${ARCHIVE} must contain a unique top-level stewardkit binary"
 
   mkdir -p "${TMP_DIR}/extract"
   tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}/extract" "$BIN_MEMBER"

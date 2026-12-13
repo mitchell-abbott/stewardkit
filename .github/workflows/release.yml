@@ -325,9 +325,8 @@ jobs:
           set -euo pipefail
           MANIFESTS_ROOT="${RUNNER_TEMP}/manifests"
           RELEASE_DIST_STAGE="${RUNNER_TEMP}/release-dist"
-          RELEASE_MANIFESTS_STAGE="${RUNNER_TEMP}/release-manifests"
-          rm -rf "$MANIFESTS_ROOT" "$RELEASE_DIST_STAGE" "$RELEASE_MANIFESTS_STAGE"
-          mkdir -p "${MANIFESTS_ROOT}/Formula" "${MANIFESTS_ROOT}/winget" "$RELEASE_DIST_STAGE" "${RELEASE_MANIFESTS_STAGE}/Formula"
+          rm -rf "$MANIFESTS_ROOT" "$RELEASE_DIST_STAGE"
+          mkdir -p "${MANIFESTS_ROOT}/Formula" "${MANIFESTS_ROOT}/winget" "$RELEASE_DIST_STAGE"
 
           go run ./tools/render-manifests \
             --version="$NEW_VERSION" \
@@ -348,13 +347,15 @@ jobs:
             exit 1
           fi
 
-          shopt -s nullglob
-          winget_files=("${MANIFESTS_ROOT}/winget/"*.yaml)
-          shopt -u nullglob
-          if [ "${#winget_files[@]}" -eq 0 ]; then
-            echo "::error::No Winget manifest YAML files were rendered."
-            exit 1
-          fi
+          for winget_file in \
+            mitchell-abbott.stewardkit.yaml \
+            mitchell-abbott.stewardkit.installer.yaml \
+            mitchell-abbott.stewardkit.locale.en-US.yaml; do
+            if [ ! -s "${MANIFESTS_ROOT}/winget/${winget_file}" ]; then
+              echo "::error::Rendered Winget manifest is missing or empty: ${winget_file}"
+              exit 1
+            fi
+          done
 
           for archive in \
             "stewardkit_${NEW_VERSION}_darwin_arm64.tar.gz" \
@@ -366,10 +367,6 @@ jobs:
             cp "dist/${archive}" "${RELEASE_DIST_STAGE}/${archive}"
           done
           cp dist/checksums.txt "${RELEASE_DIST_STAGE}/checksums.txt"
-          cp "${winget_files[@]}" "${RELEASE_DIST_STAGE}/"
-
-          cp "${MANIFESTS_ROOT}/Formula/stewardkit.rb" "${RELEASE_MANIFESTS_STAGE}/Formula/stewardkit.rb"
-          cp dist/checksums.txt "${RELEASE_MANIFESTS_STAGE}/checksums.txt"
 
           CHECKSUMS_SHA256="$(sha256sum dist/checksums.txt | awk '{print $1}')"
           echo "checksums_sha256=${CHECKSUMS_SHA256}" >> "$GITHUB_OUTPUT"
@@ -443,15 +440,6 @@ jobs:
           include-hidden-files: false
           if-no-files-found: error
 
-      - name: Upload release-manifests artifact
-        if: ${{ !inputs.dry_run }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-manifests
-          path: ${{ runner.temp }}/release-manifests/
-          include-hidden-files: false
-          if-no-files-found: error
-
       - name: Write dry-run summary
         if: ${{ inputs.dry_run }}
         shell: bash
@@ -487,7 +475,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      release_sha: ${{ steps.commit_push.outputs.release_sha }}
+      release_sha: ${{ steps.check_promoted.outputs.already_promoted == 'true' && steps.check_promoted.outputs.release_sha || steps.commit_push.outputs.release_sha }}
     steps:
       - name: Checkout repository at dispatch SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -641,26 +629,15 @@ jobs:
 
           echo "Verified zero-trust local regeneration parity across all 7 managed bump files for v${VERSION}."
 
-      - name: Mint GitHub App token
-        id: app_token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.RELEASE_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-
-      - name: Commit bump, promote main, and push release/next, main, and tag
-        id: commit_push
+      - name: Check retry idempotency (tag already promoted on origin/main)
+        id: check_promoted
         shell: bash
         env:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
           DISPATCH_SHA: ${{ github.sha }}
-          APP_TOKEN: ${{ steps.app_token.outputs.token }}
         run: |
           set -euo pipefail
-          git fetch origin main release/next --tags
+          git fetch origin main --tags
 
           EXISTING_TAG_SHA="$(git ls-remote --tags origin "refs/tags/v${VERSION}" | awk 'NR==1 {print $1}')"
           if [ -n "$EXISTING_TAG_SHA" ]; then
@@ -680,9 +657,44 @@ jobs:
               echo "::error::Existing tag v${VERSION} has internal/version/version.go version '${TAG_VER}', expected '${VERSION}'."
               exit 1
             fi
-            echo "Verified: v${VERSION} (${TAG_COMMIT_SHA}) is already promoted on origin/main; skipping commit/push."
+            echo "Verified: v${VERSION} (${TAG_COMMIT_SHA}) is already promoted on origin/main; skipping token mint and push."
+            echo "already_promoted=true" >> "$GITHUB_OUTPUT"
             echo "release_sha=${TAG_COMMIT_SHA}" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          echo "already_promoted=false" >> "$GITHUB_OUTPUT"
+
+      - name: Mint GitHub App token
+        id: app_token
+        if: ${{ steps.check_promoted.outputs.already_promoted != 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RELEASE_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - name: Commit bump, promote main, and push release/next, main, and tag
+        id: commit_push
+        if: ${{ steps.check_promoted.outputs.already_promoted != 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APP_TOKEN" ]; then
+            echo "::error::Missing minted release GitHub App token."
+            exit 1
+          fi
+
+          git fetch origin main release/next --tags
+
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v${VERSION}")" ]; then
+            echo "::error::Tag v${VERSION} appeared on origin concurrently during release; aborting push."
+            exit 1
           fi
 
           git config user.name "github-actions[bot]"
@@ -795,32 +807,89 @@ jobs:
           name: release-dist
           path: dist/
 
-      - name: Verify release-dist integrity and checksums
+      - name: Verify release-dist integrity, checksums, and re-render Winget manifests
         shell: bash
         env:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
           EXPECTED_CHECKSUMS_SHA256: ${{ needs.prepare-and-build.outputs.checksums_sha256 }}
         run: |
           set -euo pipefail
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Invalid SemVer version: ${VERSION}"
+            exit 1
+          fi
           if ! [[ "$EXPECTED_CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
             echo "::error::Invalid expected checksums.txt SHA-256: ${EXPECTED_CHECKSUMS_SHA256}"
             exit 1
           fi
 
-          if find dist -type l | grep -q .; then
+          if [ -n "$(find dist -type l -print -quit)" ]; then
             echo "::error::Symlink rejected inside downloaded release-dist artifact."
             exit 1
           fi
-          if find dist -mindepth 2 -maxdepth 2 | grep -q .; then
+          if [ -n "$(find dist -mindepth 2 -print -quit)" ]; then
             echo "::error::Unexpected nested paths inside downloaded release-dist artifact."
             exit 1
           fi
+
+          expected_files=(
+            "stewardkit_${VERSION}_darwin_arm64.tar.gz"
+            "stewardkit_${VERSION}_darwin_amd64.tar.gz"
+            "stewardkit_${VERSION}_linux_amd64.tar.gz"
+            "stewardkit_${VERSION}_linux_arm64.tar.gz"
+            "stewardkit_${VERSION}_windows_amd64.zip"
+            "stewardkit_${VERSION}_windows_arm64.zip"
+            "checksums.txt"
+          )
+
+          entry_count=0
+          while IFS= read -r -d '' entry; do
+            entry_count=$((entry_count + 1))
+            base="${entry#dist/}"
+            if [ -L "$entry" ] || [ ! -f "$entry" ]; then
+              echo "::error::Non-regular or symlink entry rejected in release-dist: ${base}"
+              exit 1
+            fi
+            matched="false"
+            for expected in "${expected_files[@]}"; do
+              if [ "$base" = "$expected" ]; then
+                matched="true"
+                break
+              fi
+            done
+            if [ "$matched" != "true" ]; then
+              echo "::error::Unexpected file in release-dist: ${base}"
+              exit 1
+            fi
+          done < <(find dist -mindepth 1 -maxdepth 1 -print0)
+
+          if [ "$entry_count" -ne "${#expected_files[@]}" ]; then
+            echo "::error::Expected exactly ${#expected_files[@]} files in release-dist, found ${entry_count}."
+            exit 1
+          fi
+
+          for expected in "${expected_files[@]}"; do
+            if [ -L "dist/${expected}" ] || [ ! -f "dist/${expected}" ]; then
+              echo "::error::Missing or invalid expected file in release-dist: dist/${expected}"
+              exit 1
+            fi
+          done
 
           ACTUAL_CHECKSUMS_SHA256="$(sha256sum dist/checksums.txt | awk '{print $1}')"
           if [ "$ACTUAL_CHECKSUMS_SHA256" != "$EXPECTED_CHECKSUMS_SHA256" ]; then
             echo "::error::checksums.txt SHA-256 mismatch: expected ${EXPECTED_CHECKSUMS_SHA256}, got ${ACTUAL_CHECKSUMS_SHA256}."
             exit 1
           fi
+
+          (
+            cd dist
+            sha256sum -c checksums.txt
+          )
+
+          ARCHIVES_DIR="${RUNNER_TEMP}/release-archives"
+          RENDER_DIR="${RUNNER_TEMP}/rendered"
+          rm -rf "$ARCHIVES_DIR" "$RENDER_DIR"
+          mkdir -p "$ARCHIVES_DIR" "${RENDER_DIR}/winget"
 
           for archive in \
             "stewardkit_${VERSION}_darwin_arm64.tar.gz" \
@@ -829,45 +898,30 @@ jobs:
             "stewardkit_${VERSION}_linux_arm64.tar.gz" \
             "stewardkit_${VERSION}_windows_amd64.zip" \
             "stewardkit_${VERSION}_windows_arm64.zip"; do
-            if [ ! -f "dist/${archive}" ]; then
-              echo "::error::Missing expected release archive: dist/${archive}"
+            cp "dist/${archive}" "${ARCHIVES_DIR}/${archive}"
+          done
+
+          go run ./tools/render-manifests \
+            --version="$VERSION" \
+            --repo="$GITHUB_REPOSITORY" \
+            --dist-dir="$ARCHIVES_DIR" \
+            --checksums-out="${RENDER_DIR}/checksums.txt" \
+            --winget-dir="${RENDER_DIR}/winget" \
+            --json
+
+          diff -u dist/checksums.txt "${RENDER_DIR}/checksums.txt"
+
+          for winget_file in \
+            mitchell-abbott.stewardkit.yaml \
+            mitchell-abbott.stewardkit.installer.yaml \
+            mitchell-abbott.stewardkit.locale.en-US.yaml; do
+            if [ -L "${RENDER_DIR}/winget/${winget_file}" ] || [ ! -s "${RENDER_DIR}/winget/${winget_file}" ]; then
+              echo "::error::Locally re-rendered Winget manifest is missing or empty: ${winget_file}"
               exit 1
             fi
           done
 
-          (
-            cd dist
-            sha256sum -c checksums.txt
-          )
-
-          shopt -s nullglob
-          winget_files=(dist/mitchell-abbott.stewardkit*.yaml)
-          shopt -u nullglob
-          if [ "${#winget_files[@]}" -eq 0 ]; then
-            echo "::error::Missing Winget manifest YAML files (mitchell-abbott.stewardkit*.yaml) in release-dist."
-            exit 1
-          fi
-
-          for entry in dist/*; do
-            base="$(basename "$entry")"
-            case "$base" in
-              "stewardkit_${VERSION}_darwin_arm64.tar.gz"|\
-              "stewardkit_${VERSION}_darwin_amd64.tar.gz"|\
-              "stewardkit_${VERSION}_linux_amd64.tar.gz"|\
-              "stewardkit_${VERSION}_linux_arm64.tar.gz"|\
-              "stewardkit_${VERSION}_windows_amd64.zip"|\
-              "stewardkit_${VERSION}_windows_arm64.zip"|\
-              checksums.txt|\
-              mitchell-abbott.stewardkit*.yaml)
-                ;;
-              *)
-                echo "::error::Unexpected file in release-dist: ${base}"
-                exit 1
-                ;;
-            esac
-          done
-
-          echo "Verified all 6 release archives, checksums.txt, and ${#winget_files[@]} Winget manifest(s)."
+          echo "Verified all 6 release archives, checksums.txt parity, and 3 locally re-rendered Winget manifests."
 
       - name: Attest SLSA build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -888,10 +942,7 @@ jobs:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          winget_files=(dist/mitchell-abbott.stewardkit*.yaml)
-          shopt -u nullglob
-
+          WINGET_DIR="${RUNNER_TEMP}/rendered/winget"
           assets=(
             "dist/stewardkit_${VERSION}_darwin_arm64.tar.gz"
             "dist/stewardkit_${VERSION}_darwin_amd64.tar.gz"
@@ -900,7 +951,9 @@ jobs:
             "dist/stewardkit_${VERSION}_windows_amd64.zip"
             "dist/stewardkit_${VERSION}_windows_arm64.zip"
             "dist/checksums.txt"
-            "${winget_files[@]}"
+            "${WINGET_DIR}/mitchell-abbott.stewardkit.yaml"
+            "${WINGET_DIR}/mitchell-abbott.stewardkit.installer.yaml"
+            "${WINGET_DIR}/mitchell-abbott.stewardkit.locale.en-US.yaml"
           )
 
           if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -964,11 +1017,67 @@ jobs:
             exit 1
           fi
 
-          DIST_DIR="${RUNNER_TEMP}/release-dist"
-          if find "$DIST_DIR" -type l | grep -q .; then
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Invalid SemVer version: ${VERSION}"
+            exit 1
+          fi
+          if ! [[ "$EXPECTED_CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid expected checksums.txt SHA-256: ${EXPECTED_CHECKSUMS_SHA256}"
+            exit 1
+          fi
+
+          DIST_DIR="${RUNNER_TEMP%/}/release-dist"
+          if [ -n "$(find "$DIST_DIR" -type l -print -quit)" ]; then
             echo "::error::Symlink rejected inside downloaded release-dist artifact."
             exit 1
           fi
+          if [ -n "$(find "$DIST_DIR" -mindepth 2 -print -quit)" ]; then
+            echo "::error::Unexpected nested paths inside downloaded release-dist artifact."
+            exit 1
+          fi
+
+          expected_files=(
+            "stewardkit_${VERSION}_darwin_arm64.tar.gz"
+            "stewardkit_${VERSION}_darwin_amd64.tar.gz"
+            "stewardkit_${VERSION}_linux_amd64.tar.gz"
+            "stewardkit_${VERSION}_linux_arm64.tar.gz"
+            "stewardkit_${VERSION}_windows_amd64.zip"
+            "stewardkit_${VERSION}_windows_arm64.zip"
+            "checksums.txt"
+          )
+
+          entry_count=0
+          while IFS= read -r -d '' entry; do
+            entry_count=$((entry_count + 1))
+            base="${entry#"${DIST_DIR}/"}"
+            if [ -L "$entry" ] || [ ! -f "$entry" ]; then
+              echo "::error::Non-regular or symlink entry rejected in release-dist: ${base}"
+              exit 1
+            fi
+            matched="false"
+            for expected in "${expected_files[@]}"; do
+              if [ "$base" = "$expected" ]; then
+                matched="true"
+                break
+              fi
+            done
+            if [ "$matched" != "true" ]; then
+              echo "::error::Unexpected file in release-dist: ${base}"
+              exit 1
+            fi
+          done < <(find "$DIST_DIR" -mindepth 1 -maxdepth 1 -print0)
+
+          if [ "$entry_count" -ne "${#expected_files[@]}" ]; then
+            echo "::error::Expected exactly ${#expected_files[@]} files in release-dist, found ${entry_count}."
+            exit 1
+          fi
+
+          for expected in "${expected_files[@]}"; do
+            if [ -L "${DIST_DIR}/${expected}" ] || [ ! -f "${DIST_DIR}/${expected}" ]; then
+              echo "::error::Missing or invalid expected file in release-dist: ${DIST_DIR}/${expected}"
+              exit 1
+            fi
+          done
 
           ACTUAL_CHECKSUMS_SHA256="$(sha256sum "${DIST_DIR}/checksums.txt" | awk '{print $1}')"
           if [ "$ACTUAL_CHECKSUMS_SHA256" != "$EXPECTED_CHECKSUMS_SHA256" ]; then
@@ -980,19 +1089,29 @@ jobs:
             sha256sum -c checksums.txt
           )
 
+          ARCHIVES_DIR="${RUNNER_TEMP}/release-archives"
           RENDER_DIR="${RUNNER_TEMP}/rendered"
-          rm -rf "$RENDER_DIR"
-          mkdir -p "${RENDER_DIR}/Formula" "${RENDER_DIR}/winget"
+          rm -rf "$ARCHIVES_DIR" "$RENDER_DIR"
+          mkdir -p "$ARCHIVES_DIR" "${RENDER_DIR}/Formula"
+
+          for archive in \
+            "stewardkit_${VERSION}_darwin_arm64.tar.gz" \
+            "stewardkit_${VERSION}_darwin_amd64.tar.gz" \
+            "stewardkit_${VERSION}_linux_amd64.tar.gz" \
+            "stewardkit_${VERSION}_linux_arm64.tar.gz" \
+            "stewardkit_${VERSION}_windows_amd64.zip" \
+            "stewardkit_${VERSION}_windows_arm64.zip"; do
+            cp "${DIST_DIR}/${archive}" "${ARCHIVES_DIR}/${archive}"
+          done
 
           (
             cd stewardkit-src
             go run ./tools/render-manifests \
               --version="$VERSION" \
               --repo="$GITHUB_REPOSITORY" \
-              --dist-dir="$DIST_DIR" \
+              --dist-dir="$ARCHIVES_DIR" \
               --checksums-out="${RENDER_DIR}/checksums.txt" \
               --homebrew-out="${RENDER_DIR}/Formula/stewardkit.rb" \
-              --winget-dir="${RENDER_DIR}/winget" \
               --json
           )
 

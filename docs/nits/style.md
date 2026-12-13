@@ -4,3 +4,4 @@ Optional formatting, naming, and stylistic cleanups outside **The Bar** (sweep-e
 
 | Status | Issue | Location | Note |
 | --- | --- | --- | --- |
+| `Open` |  | `install.sh:309` | Strip trailing slash via `${TMPDIR%/}` in `mktemp -d` to avoid double slashes on macOS temp paths (Stage 6 R1 Code nit). (feat/go-v1-cutover-and-distribution, logged Dec 13, 2026, 3:19 PM CST) |
