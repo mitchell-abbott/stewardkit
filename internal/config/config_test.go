@@ -1,0 +1,1729 @@
+package config_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+)
+
+func strPtr(s string) *string { return &s }
+func boolPtr(b bool) *bool    { return &b }
+func intPtr(i int) *int       { return &i }
+
+func TestDefaultConfigForProfiles(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		profile           string
+		orch              string
+		reqSpec           bool
+		delivery          string
+		parity            bool
+		noTestFigs        bool
+		maxFollowups      int
+		allowOvernight    bool
+		securityAudit     bool
+		performanceAudit  bool
+	}{
+		{"light", "auto", false, "direct-merge", false, false, 0, false, true, true},
+		{"standard", "auto", false, "pull-request", false, true, 2, false, true, true},
+		{"strict", "subagents", true, "pull-request", true, true, 2, false, true, true},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.profile, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := config.DefaultConfigForProfile(tc.profile)
+			if err != nil {
+				t.Fatalf("DefaultConfigForProfile(%q) failed: %v", tc.profile, err)
+			}
+			if cfg.OrchestrationMode != tc.orch {
+				t.Errorf("OrchestrationMode = %q, want %q", cfg.OrchestrationMode, tc.orch)
+			}
+			if cfg.RequireSpecialistSkills != tc.reqSpec {
+				t.Errorf("RequireSpecialistSkills = %v, want %v", cfg.RequireSpecialistSkills, tc.reqSpec)
+			}
+			if cfg.Git.DeliveryMode != tc.delivery {
+				t.Errorf("Git.DeliveryMode = %q, want %q", cfg.Git.DeliveryMode, tc.delivery)
+			}
+			if cfg.Bar.RequireTestsDocParity != tc.parity {
+				t.Errorf("Bar.RequireTestsDocParity = %v, want %v", cfg.Bar.RequireTestsDocParity, tc.parity)
+			}
+			if cfg.Bar.NoTestFiguresInDocs != tc.noTestFigs {
+				t.Errorf("Bar.NoTestFiguresInDocs = %v, want %v", cfg.Bar.NoTestFiguresInDocs, tc.noTestFigs)
+			}
+			if cfg.Hygiene.MaxFollowupsBeforeCheckin != tc.maxFollowups {
+				t.Errorf("MaxFollowupsBeforeCheckin = %d, want %d", cfg.Hygiene.MaxFollowupsBeforeCheckin, tc.maxFollowups)
+			}
+			if cfg.Hygiene.AllowOvernightLoops != tc.allowOvernight {
+				t.Errorf("AllowOvernightLoops = %v, want %v", cfg.Hygiene.AllowOvernightLoops, tc.allowOvernight)
+			}
+			if cfg.Bar.SecurityAudit != tc.securityAudit {
+				t.Errorf("Bar.SecurityAudit = %v, want %v", cfg.Bar.SecurityAudit, tc.securityAudit)
+			}
+			if cfg.Bar.PerformanceAudit != tc.performanceAudit {
+				t.Errorf("Bar.PerformanceAudit = %v, want %v", cfg.Bar.PerformanceAudit, tc.performanceAudit)
+			}
+		})
+	}
+
+	if _, err := config.DefaultConfigForProfile("unknown"); err == nil {
+		t.Fatal("expected error for unknown profile")
+	}
+}
+
+func TestProjectModeExplicitFalsyAndDerivedDefaults(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := t.TempDir()
+	home := t.TempDir()
+
+	tomlContent := `
+[stewardkit]
+profile = "strict"
+harnesses = ["claude", "codex"]
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+
+[stewardkit.bar]
+security_audit = false
+performance_audit = false
+protected_files = []
+
+[stewardkit.docs]
+intent = "docs/decisions"
+findings = ""
+nits_dir = ""
+
+[stewardkit.tests]
+roots = ["."]
+check_doc_readers = false
+command = ["go", "test", "./..."]
+`
+	if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(tomlContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := config.ResolveWithSources(ctx, repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ResolveWithSources failed: %v", err)
+	}
+	cfg := res.Config
+	if cfg.Mode != config.ModeProject {
+		t.Fatalf("Mode = %q, want %q", cfg.Mode, config.ModeProject)
+	}
+	if cfg.Hygiene.MinFreeDiskGB != 0 {
+		t.Errorf("MinFreeDiskGB = %v, want 0", cfg.Hygiene.MinFreeDiskGB)
+	}
+	if res.Sources["hygiene.min_free_disk_gb"] != "shared" {
+		t.Errorf("source(min_free_disk_gb) = %q, want shared", res.Sources["hygiene.min_free_disk_gb"])
+	}
+	if cfg.Bar.SecurityAudit || cfg.Bar.PerformanceAudit {
+		t.Errorf("expected explicit false for security/performance audit, got sec=%v perf=%v", cfg.Bar.SecurityAudit, cfg.Bar.PerformanceAudit)
+	}
+	if len(cfg.Bar.ProtectedFiles) != 0 {
+		t.Errorf("expected explicit empty protected_files, got %v", cfg.Bar.ProtectedFiles)
+	}
+	if res.Sources["bar.protected_files"] != "shared" {
+		t.Errorf("source(bar.protected_files) = %q, want shared", res.Sources["bar.protected_files"])
+	}
+	// When docs.findings and docs.nits_dir are both "", default exempt_review_files is empty.
+	if len(cfg.Bar.ExemptReviewFiles) != 0 {
+		t.Errorf("expected derived empty exempt_review_files, got %v", cfg.Bar.ExemptReviewFiles)
+	}
+	if res.Sources["bar.exempt_review_files"] != "default" {
+		t.Errorf("source(bar.exempt_review_files) = %q, want default", res.Sources["bar.exempt_review_files"])
+	}
+	if cfg.Docs.Findings != "" || cfg.Docs.NitsDir != "" {
+		t.Errorf("expected empty findings/nits_dir, got %q / %q", cfg.Docs.Findings, cfg.Docs.NitsDir)
+	}
+	if !slices.Equal(cfg.Tests.Roots, []string{"."}) {
+		t.Errorf("Tests.Roots = %v, want [\".\"]", cfg.Tests.Roots)
+	}
+	if cfg.Tests.CheckDocReaders {
+		t.Errorf("Tests.CheckDocReaders = true, want false")
+	}
+	if !slices.Equal(cfg.Tests.Command, []string{"go", "test", "./..."}) {
+		t.Errorf("Tests.Command = %v", cfg.Tests.Command)
+	}
+}
+
+func TestLocalOverrideAllowlistAndLockout(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("all 7 allowlisted keys accepted", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		home := t.TempDir()
+
+		if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"strict\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		localTOML := `
+[stewardkit]
+orchestration_mode = "single-agent"
+recommended_specialist_catalog = ""
+
+[stewardkit.docs]
+timezone = "UTC"
+clock_format = "24h"
+
+[stewardkit.hygiene]
+min_free_disk_gb = 12
+disk_check_path = "/tmp"
+allow_overnight_loops = true
+`
+		if err := os.WriteFile(filepath.Join(repo, config.LocalConfigFilename), []byte(localTOML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := config.ResolveWithSources(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ResolveWithSources failed: %v", err)
+		}
+		cfg := res.Config
+		wantApplied := []string{
+			"orchestration_mode",
+			"recommended_specialist_catalog",
+			"docs.timezone",
+			"docs.clock_format",
+			"hygiene.min_free_disk_gb",
+			"hygiene.disk_check_path",
+			"hygiene.allow_overnight_loops",
+		}
+		if !slices.Equal(cfg.LocalOverrides, wantApplied) {
+			t.Fatalf("LocalOverrides = %v, want %v", cfg.LocalOverrides, wantApplied)
+		}
+		for _, key := range wantApplied {
+			if res.Sources[key] != "local" {
+				t.Errorf("Sources[%q] = %q, want local", key, res.Sources[key])
+			}
+		}
+		if cfg.OrchestrationMode != "single-agent" || cfg.RecommendedSpecialistCatalog != "" {
+			t.Errorf("unexpected stewardkit local overrides: %q / %q", cfg.OrchestrationMode, cfg.RecommendedSpecialistCatalog)
+		}
+		if cfg.Docs.Timezone != "UTC" || cfg.Docs.ClockFormat != "24h" {
+			t.Errorf("unexpected docs local overrides: %q / %q", cfg.Docs.Timezone, cfg.Docs.ClockFormat)
+		}
+		if cfg.Hygiene.MinFreeDiskGB != 12.0 || cfg.Hygiene.DiskCheckPath != "/tmp" || !cfg.Hygiene.AllowOvernightLoops {
+			t.Errorf("unexpected hygiene local overrides: %+v", cfg.Hygiene)
+		}
+	})
+
+	lockedCases := []struct {
+		name      string
+		localTOML string
+		wantErr   string
+	}{
+		{
+			name:      "rejects bar.security_audit",
+			localTOML: "[stewardkit.bar]\nsecurity_audit = false\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects bar.performance_audit",
+			localTOML: "[stewardkit.bar]\nperformance_audit = false\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects require_specialist_skills",
+			localTOML: "[stewardkit]\nrequire_specialist_skills = false\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects profile",
+			localTOML: "[stewardkit]\nprofile = \"light\"\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects git table",
+			localTOML: "[stewardkit.git]\ndelivery_mode = \"direct-merge\"\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects tests table",
+			localTOML: "[stewardkit.tests]\ncheck_doc_readers = false\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects docs.intent",
+			localTOML: "[stewardkit.docs]\nintent = \"README.md\"\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects hygiene.max_followups_before_checkin",
+			localTOML: "[stewardkit.hygiene]\nmax_followups_before_checkin = 99\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects unknown key",
+			localTOML: "[stewardkit]\nbogus_key = true\n",
+			wantErr:   "unknown [stewardkit] key",
+		},
+	}
+
+	for _, tc := range lockedCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"strict\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, config.LocalConfigFilename), []byte(tc.localTOML), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("expected *ConfigError, got %T: %v", err, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestGlobalAndExcludedModesAndUserConfigPrecedence(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home := t.TempDir()
+	excludedDir := filepath.Join(home, "scratch-excl")
+	globalRepo := filepath.Join(home, "work", "global-repo")
+	projectRepo := filepath.Join(home, "work", "project-repo")
+	for _, d := range []string{excludedDir, globalRepo, projectRepo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := config.DefaultUserConfigInitOptions()
+	opts.Profile = "light"
+	opts.OrchestrationMode = strPtr("single-agent")
+	opts.RequireSpecialistSkills = boolPtr(true)
+	opts.DeliveryMode = strPtr("pull-request")
+	opts.SecurityAudit = boolPtr(false)
+	opts.PerformanceAudit = boolPtr(false)
+	opts.Timezone = "America/New_York"
+	opts.ClockFormat = "24h"
+	opts.MinFreeDiskGB = 8.5
+	opts.StateMode = "external"
+	opts.ExcludePaths = []string{"~/scratch-excl"}
+	if _, err := config.WriteUserConfig(ucPath, opts); err != nil {
+		t.Fatalf("WriteUserConfig failed: %v", err)
+	}
+
+	// 1. Global Mode: receives full user config overrides + empty protected/exempt files (CFG-4).
+	gRes, err := config.ResolveWithSources(ctx, globalRepo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("Global mode load failed: %v", err)
+	}
+	gCfg := gRes.Config
+	if gCfg.Mode != config.ModeGlobal {
+		t.Fatalf("Mode = %q, want global", gCfg.Mode)
+	}
+	if gCfg.Profile != "light" || gCfg.OrchestrationMode != "single-agent" || !gCfg.RequireSpecialistSkills {
+		t.Errorf("unexpected global config: profile=%q orch=%q req=%v", gCfg.Profile, gCfg.OrchestrationMode, gCfg.RequireSpecialistSkills)
+	}
+	if gCfg.Bar.SecurityAudit || gCfg.Bar.PerformanceAudit {
+		t.Errorf("expected Global Mode bar.security_audit/performance_audit from user config = false")
+	}
+	if len(gCfg.Bar.ProtectedFiles) != 0 || len(gCfg.Bar.ExemptReviewFiles) != 0 {
+		t.Errorf("CFG-4 violation: Global Mode BarConfig must default ProtectedFiles/ExemptReviewFiles to [], got %v / %v",
+			gCfg.Bar.ProtectedFiles, gCfg.Bar.ExemptReviewFiles)
+	}
+	if gCfg.Projectless.StateMode != "external" {
+		t.Errorf("StateMode = %q, want external", gCfg.Projectless.StateMode)
+	}
+
+	// 2. Excluded Mode: directory under projectless.exclude_paths.
+	eRes, err := config.ResolveWithSources(ctx, excludedDir, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("Excluded mode load failed: %v", err)
+	}
+	if eRes.Config.Mode != config.ModeExcluded {
+		t.Fatalf("Mode = %q, want excluded", eRes.Config.Mode)
+	}
+
+	// 3. Project Mode: user config NEVER weakens profile, require_specialist_skills, bar.security_audit, bar.performance_audit,
+	//    and only fills the 7 allowlisted keys where omitted in shared .stewardkit.toml.
+	projectTOML := `
+[stewardkit]
+profile = "strict"
+`
+	if err := os.WriteFile(filepath.Join(projectRepo, config.ConfigFilename), []byte(projectTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pRes, err := config.ResolveWithSources(ctx, projectRepo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("Project mode load failed: %v", err)
+	}
+	pCfg := pRes.Config
+	if pCfg.Mode != config.ModeProject {
+		t.Fatalf("Mode = %q, want project", pCfg.Mode)
+	}
+	if pCfg.Profile != "strict" {
+		t.Errorf("Profile = %q, want strict (user config must not weaken Project Mode)", pCfg.Profile)
+	}
+	if !pCfg.Bar.SecurityAudit || !pCfg.Bar.PerformanceAudit {
+		t.Errorf("user config must not disable bar.security_audit or bar.performance_audit in Project Mode")
+	}
+	// 7 allowlisted keys omitted in shared fall back to user config:
+	if pCfg.OrchestrationMode != "single-agent" || pRes.Sources["orchestration_mode"] != "user" {
+		t.Errorf("orchestration_mode = %q (%q), want single-agent (user)", pCfg.OrchestrationMode, pRes.Sources["orchestration_mode"])
+	}
+	if pCfg.Docs.Timezone != "America/New_York" || pCfg.Docs.ClockFormat != "24h" {
+		t.Errorf("docs user fallback failed: tz=%q cf=%q", pCfg.Docs.Timezone, pCfg.Docs.ClockFormat)
+	}
+	if pCfg.Hygiene.MinFreeDiskGB != 8.5 || pRes.Sources["hygiene.min_free_disk_gb"] != "user" {
+		t.Errorf("min_free_disk_gb = %v (%q), want 8.5 (user)", pCfg.Hygiene.MinFreeDiskGB, pRes.Sources["hygiene.min_free_disk_gb"])
+	}
+	// Local override supersedes user override and removes key from UserOverrides.
+	localTOML := "[stewardkit.docs]\ntimezone = \"UTC\"\n"
+	if err := os.WriteFile(filepath.Join(projectRepo, config.LocalConfigFilename), []byte(localTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pRes2, err := config.ResolveWithSources(ctx, projectRepo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("Project+Local load failed: %v", err)
+	}
+	if pRes2.Config.Docs.Timezone != "UTC" || pRes2.Sources["docs.timezone"] != "local" {
+		t.Errorf("local override did not beat user config: tz=%q src=%q", pRes2.Config.Docs.Timezone, pRes2.Sources["docs.timezone"])
+	}
+	if slices.Contains(pRes2.Config.UserOverrides, "docs.timezone") {
+		t.Errorf("docs.timezone should be removed from UserOverrides when overridden locally: %v", pRes2.Config.UserOverrides)
+	}
+}
+
+func TestValidationRejectsBadTypesUnknownKeysAndSymlinks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	badTOMLs := []struct {
+		name string
+		body string
+	}{
+		{"unknown top-level key", "extra = 1\n[stewardkit]\nprofile = \"standard\"\n"},
+		{"unknown stewardkit key", "[stewardkit]\nunknown_key = true\n"},
+		{"unknown bar key", "[stewardkit]\n[stewardkit.bar]\nfoo = 1\n"},
+		{"min_free_disk_gb bool", "[stewardkit]\n[stewardkit.hygiene]\nmin_free_disk_gb = true\n"},
+		{"min_free_disk_gb string", "[stewardkit]\n[stewardkit.hygiene]\nmin_free_disk_gb = \"5\"\n"},
+		{"min_free_disk_gb negative", "[stewardkit]\n[stewardkit.hygiene]\nmin_free_disk_gb = -1\n"},
+		{"min_free_disk_gb nan", "[stewardkit]\n[stewardkit.hygiene]\nmin_free_disk_gb = nan\n"},
+		{"min_free_disk_gb inf", "[stewardkit]\n[stewardkit.hygiene]\nmin_free_disk_gb = inf\n"},
+		{"exempt config file", "[stewardkit]\n[stewardkit.bar]\nexempt_review_files = [\".stewardkit.toml\"]\n"},
+		{"exempt local config file", "[stewardkit]\n[stewardkit.bar]\nexempt_review_files = [\".stewardkit.local.toml\"]\n"},
+		{"docs path traversal", "[stewardkit]\n[stewardkit.docs]\nintent = \"../secret.md\"\n"},
+		{"docs absolute path", "[stewardkit]\n[stewardkit.docs]\nintent = \"/etc/passwd\"\n"},
+		{"invalid timezone", "[stewardkit]\n[stewardkit.docs]\ntimezone = \"Mars/Olympus\"\n"},
+		{"mixed all harnesses", "[stewardkit]\nharnesses = [\"all\", \"claude\"]\n"},
+		{"schema_version zero", "[stewardkit]\nschema_version = 0\n"},
+	}
+
+	for _, tc := range badTOMLs {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home}); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	t.Run("forward compat newer schema_version warns instead of failing", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		home := t.TempDir()
+		body := "future_root = 1\n[stewardkit]\nschema_version = 2\nfuture_key = \"ok\"\n"
+		if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("expected newer schema_version to succeed with warnings, got %v", err)
+		}
+		if len(cfg.ConfigWarnings) < 3 {
+			t.Errorf("expected at least 3 forward-compat warnings, got %v", cfg.ConfigWarnings)
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("symlinked .stewardkit.toml and .stewardkit.local.toml rejected", func(t *testing.T) {
+			t.Parallel()
+			outside := t.TempDir()
+			realCfg := filepath.Join(outside, "real.toml")
+			if err := os.WriteFile(realCfg, []byte("[stewardkit]\nprofile = \"standard\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			repo1 := t.TempDir()
+			home := t.TempDir()
+			if err := os.Symlink(realCfg, filepath.Join(repo1, config.ConfigFilename)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.Load(ctx, repo1, config.LoadOptions{HomeDir: home}); err == nil {
+				t.Fatal("expected symlinked .stewardkit.toml to be rejected")
+			}
+
+			repo2 := t.TempDir()
+			if err := os.WriteFile(filepath.Join(repo2, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"standard\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			realLocal := filepath.Join(outside, "local.toml")
+			if err := os.WriteFile(realLocal, []byte("[stewardkit]\norchestration_mode = \"single-agent\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realLocal, filepath.Join(repo2, config.LocalConfigFilename)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.Load(ctx, repo2, config.LoadOptions{HomeDir: home}); err == nil {
+				t.Fatal("expected symlinked .stewardkit.local.toml to be rejected")
+			}
+		})
+
+		t.Run("symlinked user config allowed on load but refused on write", func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			dotfiles := t.TempDir()
+			realUC := filepath.Join(dotfiles, "config.toml")
+			if err := os.WriteFile(realUC, []byte("[stewardkit]\nprofile = \"strict\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(ucPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realUC, ucPath); err != nil {
+				t.Fatal(err)
+			}
+			uc, err := config.LoadUserConfig(config.ResolveOptions{HomeDir: home})
+			if err != nil || uc == nil {
+				t.Fatalf("expected symlinked user config to load cleanly, got uc=%v err=%v", uc, err)
+			}
+			if uc.WK["profile"] != "strict" {
+				t.Errorf("profile = %v, want strict", uc.WK["profile"])
+			}
+			opts := config.DefaultUserConfigInitOptions()
+			opts.Force = true
+			if _, err := config.WriteUserConfig(ucPath, opts); err == nil {
+				t.Fatal("expected WriteUserConfig to refuse overwriting symlinked user config even with Force=true")
+			}
+		})
+	}
+}
+
+func TestUserConfigRejectsRepoOnlyKeys(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(ucPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ucPath, []byte("[stewardkit]\nharnesses = [\"claude\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = config.LoadUserConfig(config.ResolveOptions{HomeDir: home})
+	if err == nil || !strings.Contains(err.Error(), "repo-only") {
+		t.Fatalf("expected repo-only error, got %v", err)
+	}
+}
+
+func TestPathsCrossOSAndFindRepoRoot(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+
+	// POSIX XDG_CONFIG_HOME
+	xdgDir := filepath.Join(home, "custom-xdg")
+	p, err := config.UserConfigPath(config.ResolveOptions{
+		HomeDir:  home,
+		Env:      map[string]string{"XDG_CONFIG_HOME": xdgDir},
+		Platform: "linux",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(xdgDir, "stewardkit", config.UserConfigFilename); p != want {
+		t.Errorf("POSIX XDG path = %q, want %q", p, want)
+	}
+
+	// Windows APPDATA valid vs drive-relative rejected
+	wp, err := config.UserConfigPath(config.ResolveOptions{
+		HomeDir:  home,
+		Env:      map[string]string{"APPDATA": `C:\Users\dev\AppData\Roaming`},
+		Platform: "windows",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(filepath.ToSlash(wp), "stewardkit/config.toml") || !strings.Contains(wp, `C:\Users\dev`) {
+		t.Errorf("unexpected Windows APPDATA path: %q", wp)
+	}
+
+	wpRel, err := config.UserConfigPath(config.ResolveOptions{
+		HomeDir:  home,
+		Env:      map[string]string{"APPDATA": `C:relative`},
+		Platform: "windows",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(filepath.ToSlash(wpRel), "AppData/Roaming/stewardkit/config.toml") {
+		t.Errorf("expected fallback when APPDATA is drive-relative, got %q", wpRel)
+	}
+
+	// FindRepoRoot stops at .git and finds ancestor .stewardkit.toml
+	outer := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outer, config.ConfigFilename), []byte("[stewardkit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(outer, "a", "b")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	found, err := config.FindRepoRoot(nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outerReal, _ := filepath.EvalSymlinks(outer)
+	if found != outerReal {
+		t.Errorf("FindRepoRoot(nested) = %q, want %q", found, outerReal)
+	}
+
+	// Inner git repo without .stewardkit.toml must NOT escape to outer .stewardkit.toml
+	innerGit := filepath.Join(outer, "inner-git")
+	if err := os.MkdirAll(filepath.Join(innerGit, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	innerSub := filepath.Join(innerGit, "pkg")
+	if err := os.MkdirAll(innerSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	foundInner, err := config.FindRepoRoot(innerSub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	innerSubReal, _ := filepath.EvalSymlinks(innerSub)
+	if foundInner != innerSubReal {
+		t.Errorf("FindRepoRoot(innerSub) = %q, want %q (must stop at .git boundary)", foundInner, innerSubReal)
+	}
+}
+
+func TestSerializationRoundTrip(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	for _, full := range []bool{false, true} {
+		repo := t.TempDir()
+		home := t.TempDir()
+		orig, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig.RecommendedSpecialistCatalog = "https://example.com/a<b>&\"c\"\\d"
+		orig.Tests.Command = []string{"go", "test", "-race", "./..."}
+		orig.Bar.SecurityAudit = false
+
+		written, err := config.WriteConfig(repo, orig, full)
+		if err != nil {
+			t.Fatalf("WriteConfig(full=%v) failed: %v", full, err)
+		}
+		loaded, err := config.Load(ctx, written, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("Load after WriteConfig(full=%v) failed: %v", full, err)
+		}
+		if loaded.Profile != orig.Profile ||
+			loaded.RecommendedSpecialistCatalog != orig.RecommendedSpecialistCatalog ||
+			loaded.Bar.SecurityAudit != orig.Bar.SecurityAudit ||
+			!slices.Equal(loaded.Tests.Command, orig.Tests.Command) {
+			t.Errorf("round-trip mismatch (full=%v): got %+v", full, loaded)
+		}
+	}
+
+	// User config round-trip
+	home := t.TempDir()
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := config.DefaultUserConfigInitOptions()
+	opts.Profile = "strict"
+	opts.OrchestrationMode = strPtr("subagents")
+	opts.RequireSpecialistSkills = boolPtr(true)
+	opts.RecommendedSpecialistCatalog = strPtr("https://example.com/catalog")
+	opts.DeliveryMode = strPtr("pull-request")
+	opts.BlockedStagedGlobs = []string{".env", "*.secret"}
+	opts.HasBlockedStagedGlobs = true
+	opts.MinFreeDiskGB = 10.5
+	opts.DiskCheckPath = "/var/tmp"
+	opts.MaxFollowupsBeforeCheckin = intPtr(3)
+	opts.AllowOvernightLoops = boolPtr(true)
+	opts.SecurityAudit = boolPtr(true)
+	opts.PerformanceAudit = boolPtr(false)
+	opts.Timezone = "Europe/London"
+	opts.ClockFormat = "24h"
+	opts.StateMode = "external"
+	opts.ExcludePaths = []string{"~/tmp", "/opt/scratch"}
+
+	if _, err := config.WriteUserConfig(ucPath, opts); err != nil {
+		t.Fatalf("WriteUserConfig failed: %v", err)
+	}
+	// Without Force, second write fails closed.
+	if _, err := config.WriteUserConfig(ucPath, opts); err == nil {
+		t.Fatal("expected second WriteUserConfig without Force to fail")
+	}
+	uc, err := config.LoadUserConfig(config.ResolveOptions{HomeDir: home})
+	if err != nil || uc == nil {
+		t.Fatalf("LoadUserConfig failed: uc=%v err=%v", uc, err)
+	}
+	if uc.WK["profile"] != "strict" || uc.Docs["timezone"] != "Europe/London" || uc.Bar["performance_audit"] != false {
+		t.Errorf("user config round-trip mismatch: %+v", uc.ToMap())
+	}
+	if !slices.Equal(uc.Projectless.ExcludePaths, []string{"~/tmp", "/opt/scratch"}) {
+		t.Errorf("ExcludePaths = %v", uc.Projectless.ExcludePaths)
+	}
+}
+
+func TestExpandUserAndIsPathExcludedPreserveDotDotCycles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink cycle test requires POSIX symlinks")
+	}
+	home := t.TempDir()
+	realDir := filepath.Join(home, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	loopA := filepath.Join(home, "loop_a")
+	loopB := filepath.Join(home, "loop_b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", home)
+	expanded, err := config.ExpandUser("~/loop_a/../real")
+	if err != nil {
+		t.Fatalf("ExpandUser failed: %v", err)
+	}
+	if !strings.Contains(expanded, "loop_a") || !strings.Contains(expanded, "..") {
+		t.Fatalf("ExpandUser collapsed '..' prematurely: got %q", expanded)
+	}
+	if _, err := fsutil.ResolvePathStrictCycles(expanded); !errors.Is(err, fsutil.ErrSymlinkLoop) {
+		t.Fatalf("ResolvePathStrictCycles(%q) err = %v, want ErrSymlinkLoop", expanded, err)
+	}
+
+	// Both target and exclude entry containing ~/loop_a/../real must fail closed (not excluded).
+	if config.IsPathExcluded("~/loop_a/../real", []string{"~/real"}, home) {
+		t.Fatal("IsPathExcluded matched cyclic ~/loop_a/../real target against ~/real")
+	}
+	if config.IsPathExcluded(realDir, []string{"~/loop_a/../real"}, home) {
+		t.Fatal("IsPathExcluded matched realDir against cyclic ~/loop_a/../real exclude entry")
+	}
+	// Sanity check: non-cyclic ~/real still matches.
+	if !config.IsPathExcluded("~/real", []string{"~/real"}, home) {
+		t.Fatal("expected non-cyclic ~/real to match ~/real")
+	}
+}
+
+func TestDumpUserConfigRejectsEmptyAndInvalidFields(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		mutate func(*config.UserConfigInitOptions)
+	}{
+		{"empty profile", func(o *config.UserConfigInitOptions) { o.Profile = "" }},
+		{"empty timezone", func(o *config.UserConfigInitOptions) { o.Timezone = "" }},
+		{"empty clock_format", func(o *config.UserConfigInitOptions) { o.ClockFormat = "" }},
+		{"empty state_mode", func(o *config.UserConfigInitOptions) { o.StateMode = "" }},
+		{"zero schema_version", func(o *config.UserConfigInitOptions) { o.SchemaVersion = 0 }},
+		{"negative schema_version", func(o *config.UserConfigInitOptions) { o.SchemaVersion = -1 }},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			opts := config.DefaultUserConfigInitOptions()
+			tc.mutate(&opts)
+			_, err := config.DumpUserConfig(opts)
+			if err == nil {
+				t.Fatalf("DumpUserConfig(%s): expected error, got nil", tc.name)
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("DumpUserConfig(%s): expected *ConfigError, got %T: %v", tc.name, err, err)
+			}
+		})
+	}
+}
+
+func TestWriteUserConfigSymlinkedParentsAndLeafRejection(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink parent test requires POSIX symlinks")
+	}
+
+	t.Run("succeeds through dotfiles-symlinked .config with uncreated stewardkit child", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		dotfilesCfg := filepath.Join(t.TempDir(), "dotfiles-config")
+		if err := os.MkdirAll(dotfilesCfg, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dotfilesCfg, filepath.Join(home, ".config")); err != nil {
+			t.Fatal(err)
+		}
+
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := config.DefaultUserConfigInitOptions()
+		opts.Profile = "strict"
+		written, err := config.WriteUserConfig(ucPath, opts)
+		if err != nil {
+			t.Fatalf("WriteUserConfig through symlinked ~/.config failed: %v", err)
+		}
+		if written != ucPath {
+			t.Errorf("written = %q, want %q", written, ucPath)
+		}
+		uc, err := config.LoadUserConfig(config.ResolveOptions{HomeDir: home})
+		if err != nil || uc == nil || uc.WK["profile"] != "strict" {
+			t.Fatalf("LoadUserConfig after dotfiles write failed: uc=%v err=%v", uc, err)
+		}
+	})
+
+	t.Run("succeeds with XDG_CONFIG_HOME under symlinked parent dir", func(t *testing.T) {
+		t.Parallel()
+		realParent := t.TempDir()
+		linkParent := filepath.Join(t.TempDir(), "xdg-link")
+		if err := os.Symlink(realParent, linkParent); err != nil {
+			t.Fatal(err)
+		}
+		xdgDir := filepath.Join(linkParent, "new-xdg")
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{
+			HomeDir:  t.TempDir(),
+			Env:      map[string]string{"XDG_CONFIG_HOME": xdgDir},
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := config.DefaultUserConfigInitOptions()
+		if _, err := config.WriteUserConfig(ucPath, opts); err != nil {
+			t.Fatalf("WriteUserConfig with symlinked XDG parent failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(realParent, "new-xdg", "stewardkit", config.UserConfigFilename)); err != nil {
+			t.Fatalf("expected config.toml under real XDG target: %v", err)
+		}
+	})
+
+	t.Run("fails closed on cyclic and broken symlink parents", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		loopA := filepath.Join(home, "loop_a")
+		loopB := filepath.Join(home, "loop_b")
+		if err := os.Symlink(loopB, loopA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(loopA, loopB); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(loopA, filepath.Join(home, ".config")); err != nil {
+			t.Fatal(err)
+		}
+
+		opts := config.DefaultUserConfigInitOptions()
+		cyclicTarget := filepath.Join(home, ".config", "stewardkit", config.UserConfigFilename)
+		if _, err := config.WriteUserConfig(cyclicTarget, opts); err == nil {
+			t.Fatal("expected WriteUserConfig to fail on cyclic symlink parent")
+		}
+
+		dotDotCyclic := filepath.Join(home, "loop_a") + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "real" + string(os.PathSeparator) + config.UserConfigFilename
+		if _, err := config.WriteUserConfig(dotDotCyclic, opts); err == nil {
+			t.Fatal("expected WriteUserConfig to fail on loop_a/../real cyclic parent")
+		}
+
+		brokenHome := t.TempDir()
+		if err := os.Symlink(filepath.Join(brokenHome, "does-not-exist"), filepath.Join(brokenHome, ".config")); err != nil {
+			t.Fatal(err)
+		}
+		brokenTarget := filepath.Join(brokenHome, ".config", "stewardkit", config.UserConfigFilename)
+		if _, err := config.WriteUserConfig(brokenTarget, opts); err == nil {
+			t.Fatal("expected WriteUserConfig to fail on broken symlink parent")
+		}
+	})
+}
+
+func TestWriteConfigRejectsSymlinksAndDirectories(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects directory target", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, config.ConfigFilename), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err = config.WriteConfig(repo, cfg, false)
+		if err == nil {
+			t.Fatal("expected WriteConfig to fail when .stewardkit.toml is a directory")
+		}
+		var cfgErr *config.ConfigError
+		if !errors.As(err, &cfgErr) {
+			t.Fatalf("expected *ConfigError, got %T: %v", err, err)
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("rejects symlinked and dangling .stewardkit.toml", func(t *testing.T) {
+			t.Parallel()
+			cfg, err := config.DefaultConfigForProfile("standard")
+			if err != nil {
+				t.Fatal(err)
+			}
+			outside := filepath.Join(t.TempDir(), "outside.toml")
+			if err := os.WriteFile(outside, []byte("original"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			repo1 := t.TempDir()
+			if err := os.Symlink(outside, filepath.Join(repo1, config.ConfigFilename)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.WriteConfig(repo1, cfg, false); err == nil {
+				t.Fatal("expected WriteConfig to fail on symlinked .stewardkit.toml")
+			}
+			got, _ := os.ReadFile(outside)
+			if string(got) != "original" {
+				t.Fatalf("outside file was modified through symlink: %q", string(got))
+			}
+
+			repo2 := t.TempDir()
+			if err := os.Symlink(filepath.Join(t.TempDir(), "missing.toml"), filepath.Join(repo2, config.ConfigFilename)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.WriteConfig(repo2, cfg, false); err == nil {
+				t.Fatal("expected WriteConfig to fail on dangling symlink .stewardkit.toml")
+			}
+		})
+	}
+}
+
+func TestAtomicInRootReadRejectsDanglingSymlinksAndDirectories(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("directory local config fails closed", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"standard\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, config.LocalConfigFilename), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err == nil {
+			t.Fatal("expected directory .stewardkit.local.toml to fail closed")
+		}
+		var cfgErr *config.ConfigError
+		if !errors.As(err, &cfgErr) {
+			t.Fatalf("expected *ConfigError, got %T: %v", err, err)
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("dangling symlink config does not fall back to global mode", func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			home := t.TempDir()
+			if err := os.Symlink(filepath.Join(t.TempDir(), "missing.toml"), filepath.Join(repo, config.ConfigFilename)); err != nil {
+				t.Fatal(err)
+			}
+			_, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+			if err == nil {
+				t.Fatal("expected dangling symlink .stewardkit.toml to fail closed instead of falling back to global mode")
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("expected *ConfigError, got %T: %v", err, err)
+			}
+		})
+
+		t.Run("dangling symlink local config fails closed", func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"standard\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(t.TempDir(), "missing.local.toml"), filepath.Join(repo, config.LocalConfigFilename)); err != nil {
+				t.Fatal(err)
+			}
+			_, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+			if err == nil {
+				t.Fatal("expected dangling symlink .stewardkit.local.toml to fail closed")
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("expected *ConfigError, got %T: %v", err, err)
+			}
+		})
+	}
+}
+
+func TestGitDefaultBranchRejectsOptionsWhitespaceAndControlChars(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	badBranches := []struct {
+		name   string
+		branch string
+	}{
+		{"option flag", "--output=/tmp/pwn"},
+		{"short flag", "-u"},
+		{"nul byte", "main\x00"},
+		{"ansi escape", "\x1b[31mmain"},
+		{"newline", "main\n"},
+		{"carriage return", "main\r"},
+		{"c1 control", "\u009b31mmain"},
+		{"del char", "main\x7f"},
+		{"ascii space", "main branch"},
+		{"unicode nbsp", "main\u00a0branch"},
+	}
+
+	for _, tc := range badBranches {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := config.DefaultGitConfig()
+			g.DefaultBranch = tc.branch
+			err := g.Validate()
+			if err == nil {
+				t.Fatalf("GitConfig.Validate(%q): expected error, got nil", tc.branch)
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("GitConfig.Validate(%q): expected *ConfigError, got %T: %v", tc.branch, err, err)
+			}
+
+			// Also verify loading via .stewardkit.toml fails closed with *ConfigError.
+			repo := t.TempDir()
+			home := t.TempDir()
+			escaped := strings.NewReplacer(
+				`\`, `\\`,
+				`"`, `\"`,
+				"\x00", `\u0000`,
+				"\x1b", `\u001b`,
+				"\n", `\n`,
+				"\r", `\r`,
+				"\x7f", `\u007f`,
+			).Replace(tc.branch)
+			body := "[stewardkit]\n[stewardkit.git]\ndefault_branch = \"" + escaped + "\"\n"
+			if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, loadErr := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+			if loadErr == nil {
+				t.Fatalf("config.Load(default_branch=%q): expected error, got nil", tc.branch)
+			}
+			if !errors.As(loadErr, &cfgErr) {
+				t.Fatalf("config.Load(default_branch=%q): expected *ConfigError, got %T: %v", tc.branch, loadErr, loadErr)
+			}
+		})
+	}
+}
+
+func TestRawParentDirPreservesDriveRootAndDotDot(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`C:\file.toml`, `C:\`},
+		{`C:/file.toml`, `C:/`},
+		{`C:\dir\file.toml`, `C:\dir`},
+		{`C:file.toml`, `C:`},
+		{`1:/foo`, `1:`},
+		{`/file.toml`, `/`},
+		{`file.toml`, `.`},
+		{`/tmp/dir_link/../.stewardkit.toml`, `/tmp/dir_link/..`},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.in, func(t *testing.T) {
+			t.Parallel()
+			if got := config.RawParentDir(tc.in); got != tc.want {
+				t.Errorf("RawParentDir(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSymlinkDotDotResolutionAndCyclicValidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink traversal tests require POSIX symlinks")
+	}
+	ctx := context.Background()
+
+	t.Run("Load dir_link/.. resolves symlink target parent instead of lexical collapse", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := t.TempDir()
+		otherDir := filepath.Join(tmp, "other")
+		nestedDir := filepath.Join(otherDir, "nested")
+		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirLink := filepath.Join(tmp, "dir_link")
+		if err := os.Symlink(nestedDir, dirLink); err != nil {
+			t.Fatal(err)
+		}
+
+		// Decoy config in <tmp> (what lexical filepath.Abs/Clean would wrongly read).
+		if err := os.WriteFile(filepath.Join(tmp, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, config.LocalConfigFilename), []byte("[stewardkit]\norchestration_mode = \"single-agent\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Real config in <tmp>/other (what dir_link/.. actually resolves to).
+		if err := os.WriteFile(filepath.Join(otherDir, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"strict\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherDir, config.LocalConfigFilename), []byte("[stewardkit]\norchestration_mode = \"auto\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		dotDotRepo := dirLink + string(os.PathSeparator) + ".."
+		cfg, err := config.Load(ctx, dotDotRepo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load(%q) failed: %v", dotDotRepo, err)
+		}
+		if cfg.Profile != "strict" {
+			t.Errorf("Profile = %q, want strict (from <tmp>/other/.stewardkit.toml, not <tmp>)", cfg.Profile)
+		}
+		if cfg.OrchestrationMode != "auto" {
+			t.Errorf("OrchestrationMode = %q, want auto (from <tmp>/other/.stewardkit.local.toml)", cfg.OrchestrationMode)
+		}
+
+		// Explicit .stewardkit.toml path via dir_link/../.stewardkit.toml must also resolve <tmp>/other.
+		dotDotCfg := dotDotRepo + string(os.PathSeparator) + config.ConfigFilename
+		cfgExplicit, err := config.Load(ctx, dotDotCfg, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load(%q) failed: %v", dotDotCfg, err)
+		}
+		if cfgExplicit.Profile != "strict" || cfgExplicit.OrchestrationMode != "auto" {
+			t.Errorf("explicit load got profile=%q orch=%q, want strict / auto", cfgExplicit.Profile, cfgExplicit.OrchestrationMode)
+		}
+
+		// FindRepoRoot on dir_link/../.stewardkit.toml must resolve canonical <tmp>/other, not <tmp>.
+		otherReal, err := filepath.EvalSymlinks(otherDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundRoot, err := config.FindRepoRoot(dotDotCfg)
+		if err != nil {
+			t.Fatalf("FindRepoRoot(%q) failed: %v", dotDotCfg, err)
+		}
+		if foundRoot != otherReal {
+			t.Errorf("FindRepoRoot(%q) = %q, want %q", dotDotCfg, foundRoot, otherReal)
+		}
+	})
+
+	t.Run("dir_link/.. preserves leaf symlink and dangling config fail-closed guarantees", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := t.TempDir()
+		otherDir := filepath.Join(tmp, "other")
+		nestedDir := filepath.Join(otherDir, "nested")
+		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirLink := filepath.Join(tmp, "dir_link")
+		if err := os.Symlink(nestedDir, dirLink); err != nil {
+			t.Fatal(err)
+		}
+
+		// Valid decoy config in <tmp>, dangling symlink leaf in <tmp>/other.
+		if err := os.WriteFile(filepath.Join(tmp, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(tmp, "missing.toml"), filepath.Join(otherDir, config.ConfigFilename)); err != nil {
+			t.Fatal(err)
+		}
+
+		dotDotRepo := dirLink + string(os.PathSeparator) + ".."
+		if _, err := config.Load(ctx, dotDotRepo, config.LoadOptions{HomeDir: home}); err == nil {
+			t.Fatal("expected dangling .stewardkit.toml under dir_link/.. to fail closed instead of falling back to Global Mode")
+		}
+		dotDotCfg := dotDotRepo + string(os.PathSeparator) + config.ConfigFilename
+		if _, err := config.Load(ctx, dotDotCfg, config.LoadOptions{HomeDir: home}); err == nil {
+			t.Fatal("expected explicit dangling .stewardkit.toml under dir_link/.. to fail closed")
+		}
+
+		// Replace dangling leaf with a symlink to a valid outside file: must STILL be rejected.
+		if err := os.Remove(filepath.Join(otherDir, config.ConfigFilename)); err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(t.TempDir(), "outside.toml")
+		if err := os.WriteFile(outside, []byte("[stewardkit]\nprofile = \"strict\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(otherDir, config.ConfigFilename)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Load(ctx, dotDotCfg, config.LoadOptions{HomeDir: home}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected ErrSymlinkOrJunction for symlinked leaf via dir_link/.., got %v", err)
+		}
+	})
+
+	t.Run("ValidateLocalConfig and Load fail closed on cyclic loop_a/../real paths", func(t *testing.T) {
+		home := t.TempDir()
+		realDir := filepath.Join(home, "real")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realDir, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"standard\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realDir, config.LocalConfigFilename), []byte("[stewardkit]\norchestration_mode = \"single-agent\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		loopA := filepath.Join(home, "loop_a")
+		loopB := filepath.Join(home, "loop_b")
+		if err := os.Symlink(loopB, loopA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(loopA, loopB); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("HOME", home)
+
+		for _, cyclicRepo := range []string{
+			"~/loop_a/../real",
+			loopA + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "real",
+		} {
+			_, err := config.ValidateLocalConfig(cyclicRepo)
+			if err == nil {
+				t.Fatalf("ValidateLocalConfig(%q): expected error, got nil", cyclicRepo)
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("ValidateLocalConfig(%q): expected *ConfigError, got %T: %v", cyclicRepo, err, err)
+			}
+			if !errors.Is(err, fsutil.ErrSymlinkLoop) {
+				t.Errorf("ValidateLocalConfig(%q): err = %v, want wrapped ErrSymlinkLoop", cyclicRepo, err)
+			}
+		}
+
+		cyclicCfg := loopA + string(os.PathSeparator) + ".." + string(os.PathSeparator) + config.ConfigFilename
+		if _, err := config.Load(ctx, cyclicCfg, config.LoadOptions{HomeDir: home}); !errors.Is(err, fsutil.ErrSymlinkLoop) {
+			t.Fatalf("config.Load(%q): err = %v, want wrapped ErrSymlinkLoop", cyclicCfg, err)
+		}
+	})
+}
+
+func TestWriteConfigSymlinkDotDotCyclesAndDangling(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink traversal tests require POSIX symlinks")
+	}
+
+	cfg, err := config.DefaultConfigForProfile("strict")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("dir_link/.. and dir_link/../new_repo write to resolved symlink target parent", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		otherDir := filepath.Join(tmp, "other")
+		nestedDir := filepath.Join(otherDir, "nested")
+		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirLink := filepath.Join(tmp, "dir_link")
+		if err := os.Symlink(nestedDir, dirLink); err != nil {
+			t.Fatal(err)
+		}
+
+		otherReal, err := filepath.EvalSymlinks(otherDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dotDotRoot := dirLink + string(os.PathSeparator) + ".."
+		written, err := config.WriteConfig(dotDotRoot, cfg, false)
+		if err != nil {
+			t.Fatalf("WriteConfig(%q) failed: %v", dotDotRoot, err)
+		}
+		wantWritten := filepath.Join(otherReal, config.ConfigFilename)
+		if written != wantWritten {
+			t.Errorf("WriteConfig(%q) returned %q, want %q", dotDotRoot, written, wantWritten)
+		}
+		if _, err := os.Stat(wantWritten); err != nil {
+			t.Errorf("expected config at %q: %v", wantWritten, err)
+		}
+		if _, err := os.Lstat(filepath.Join(tmp, config.ConfigFilename)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("WriteConfig(%q) wrongly wrote decoy at <tmp>/.stewardkit.toml (err=%v)", dotDotRoot, err)
+		}
+
+		newRepoRoot := dotDotRoot + string(os.PathSeparator) + "new_repo"
+		writtenNew, err := config.WriteConfig(newRepoRoot, cfg, false)
+		if err != nil {
+			t.Fatalf("WriteConfig(%q) failed: %v", newRepoRoot, err)
+		}
+		wantNew := filepath.Join(otherReal, "new_repo", config.ConfigFilename)
+		if writtenNew != wantNew {
+			t.Errorf("WriteConfig(%q) returned %q, want %q", newRepoRoot, writtenNew, wantNew)
+		}
+		if _, err := os.Stat(wantNew); err != nil {
+			t.Errorf("expected config at %q: %v", wantNew, err)
+		}
+		if _, err := os.Lstat(filepath.Join(tmp, "new_repo")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("WriteConfig(%q) wrongly created <tmp>/new_repo (err=%v)", newRepoRoot, err)
+		}
+	})
+
+	t.Run("loop_a/../real fails closed with ErrSymlinkLoop", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		realDir := filepath.Join(tmp, "real")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		loopA := filepath.Join(tmp, "loop_a")
+		loopB := filepath.Join(tmp, "loop_b")
+		if err := os.Symlink(loopB, loopA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(loopA, loopB); err != nil {
+			t.Fatal(err)
+		}
+
+		cyclicRoot := loopA + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "real"
+		_, err := config.WriteConfig(cyclicRoot, cfg, false)
+		if err == nil {
+			t.Fatalf("WriteConfig(%q): expected error, got nil", cyclicRoot)
+		}
+		var cfgErr *config.ConfigError
+		if !errors.As(err, &cfgErr) {
+			t.Fatalf("WriteConfig(%q): expected *ConfigError, got %T: %v", cyclicRoot, err, err)
+		}
+		if !errors.Is(err, fsutil.ErrSymlinkLoop) {
+			t.Errorf("WriteConfig(%q): err = %v, want wrapped ErrSymlinkLoop", cyclicRoot, err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(realDir, config.ConfigFilename)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("WriteConfig(%q) unexpectedly wrote to realDir", cyclicRoot)
+		}
+	})
+
+	t.Run("dangling_link/sub and dangling_link/.. fail closed without materializing target", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		missingTarget := filepath.Join(tmp, "missing_target")
+		danglingLink := filepath.Join(tmp, "dangling_link")
+		if err := os.Symlink(missingTarget, danglingLink); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, badRoot := range []string{
+			danglingLink + string(os.PathSeparator) + "sub",
+			danglingLink + string(os.PathSeparator) + "..",
+		} {
+			_, err := config.WriteConfig(badRoot, cfg, false)
+			if err == nil {
+				t.Fatalf("WriteConfig(%q): expected error, got nil", badRoot)
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("WriteConfig(%q): expected *ConfigError, got %T: %v", badRoot, err, err)
+			}
+		}
+
+		if _, statErr := os.Lstat(missingTarget); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("dangling target %q was materialized (err=%v)", missingTarget, statErr)
+		}
+		if _, statErr := os.Lstat(filepath.Join(tmp, config.ConfigFilename)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("WriteConfig wrongly wrote to <tmp>/.stewardkit.toml (err=%v)", statErr)
+		}
+	})
+}
+
+func TestUserConfigAndExternalStateEnvDotDotSymlinks(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink traversal tests require POSIX symlinks")
+	}
+
+	tmp := t.TempDir()
+	home := t.TempDir()
+	repo := t.TempDir()
+
+	otherDir := filepath.Join(tmp, "other")
+	nestedDir := filepath.Join(otherDir, "nested")
+	realDir := filepath.Join(tmp, "real")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dirLink := filepath.Join(tmp, "dir_link")
+	if err := os.Symlink(nestedDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	loopA := filepath.Join(tmp, "loop_a")
+	loopB := filepath.Join(tmp, "loop_b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	missingTarget := filepath.Join(tmp, "missing_target")
+	danglingLink := filepath.Join(tmp, "dangling_link")
+	if err := os.Symlink(missingTarget, danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	sep := string(os.PathSeparator)
+	xdgLoop := loopA + sep + ".." + sep + "real"
+	xdgDirDotDot := dirLink + sep + ".."
+	xdgDanglingDotDot := danglingLink + sep + ".."
+
+	// 1. UserConfigPath & ExternalStateDir preserve raw ".." segments from env vars.
+	for _, rawEnv := range []string{xdgLoop, xdgDirDotDot, xdgDanglingDotDot} {
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{
+			HomeDir:  home,
+			Env:      map[string]string{"XDG_CONFIG_HOME": rawEnv},
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("UserConfigPath(%q) failed: %v", rawEnv, err)
+		}
+		if !strings.HasPrefix(ucPath, rawEnv+sep) {
+			t.Errorf("UserConfigPath collapsed raw env %q -> %q", rawEnv, ucPath)
+		}
+
+		extDir, err := config.ExternalStateDir(repo, config.ResolveOptions{
+			HomeDir:  home,
+			Env:      map[string]string{"XDG_STATE_HOME": rawEnv},
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("ExternalStateDir(%q) failed: %v", rawEnv, err)
+		}
+		if !strings.HasPrefix(extDir, rawEnv+sep) {
+			t.Errorf("ExternalStateDir collapsed raw env %q -> %q", rawEnv, extDir)
+		}
+	}
+
+	// Windows APPDATA raw segment preservation check.
+	winAppData := `C:\Users\dev\dir_link\..`
+	winPath, err := config.UserConfigPath(config.ResolveOptions{
+		HomeDir:  home,
+		Env:      map[string]string{"APPDATA": winAppData},
+		Platform: "windows",
+	})
+	if err != nil {
+		t.Fatalf("UserConfigPath(windows APPDATA) failed: %v", err)
+	}
+	if !strings.Contains(winPath, `dir_link\..`) {
+		t.Errorf("UserConfigPath collapsed Windows APPDATA %q -> %q", winAppData, winPath)
+	}
+
+	// Place a decoy user config in <tmp>/stewardkit/config.toml (what lexical collapse would wrongly hit).
+	decoyPath := filepath.Join(tmp, "stewardkit", config.UserConfigFilename)
+	if err := os.MkdirAll(filepath.Dir(decoyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(decoyPath, []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. LoadUserConfig with XDG_CONFIG_HOME=dir_link/.. ignores decoy when real target is absent.
+	optsDirDotDot := config.ResolveOptions{
+		HomeDir:  home,
+		Env:      map[string]string{"XDG_CONFIG_HOME": xdgDirDotDot},
+		Platform: "linux",
+	}
+	ucAbsent, err := config.LoadUserConfig(optsDirDotDot)
+	if err != nil || ucAbsent != nil {
+		t.Fatalf("LoadUserConfig(dir_link/.. absent) = (%v, %v), want (nil, nil) without reading decoy", ucAbsent, err)
+	}
+
+	// 3. WriteUserConfig through dir_link/.. writes to <tmp>/other/stewardkit/config.toml and honors Force=false.
+	ucTarget, err := config.UserConfigPath(optsDirDotDot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initOpts := config.DefaultUserConfigInitOptions()
+	initOpts.Profile = "strict"
+	written, err := config.WriteUserConfig(ucTarget, initOpts)
+	if err != nil {
+		t.Fatalf("WriteUserConfig(%q) failed: %v", ucTarget, err)
+	}
+	if written != ucTarget {
+		t.Errorf("WriteUserConfig returned %q, want %q", written, ucTarget)
+	}
+	realConfigPath := filepath.Join(otherDir, "stewardkit", config.UserConfigFilename)
+	if _, err := os.Stat(realConfigPath); err != nil {
+		t.Fatalf("expected user config at %q: %v", realConfigPath, err)
+	}
+	// Second write without Force must fail closed!
+	if _, err := config.WriteUserConfig(ucTarget, initOpts); err == nil {
+		t.Fatal("expected second WriteUserConfig(dir_link/..) with Force=false to fail closed")
+	}
+	// LoadUserConfig now reads "strict" from <tmp>/other, NOT "light" from decoy <tmp>.
+	ucLoaded, err := config.LoadUserConfig(optsDirDotDot)
+	if err != nil || ucLoaded == nil {
+		t.Fatalf("LoadUserConfig(dir_link/.. present) failed: uc=%v err=%v", ucLoaded, err)
+	}
+	if ucLoaded.WK["profile"] != "strict" {
+		t.Errorf("LoadUserConfig profile = %v, want strict", ucLoaded.WK["profile"])
+	}
+	// Verify decoy was never overwritten.
+	decoyBytes, err := os.ReadFile(decoyPath)
+	if err != nil || !strings.Contains(string(decoyBytes), `profile = "light"`) {
+		t.Errorf("decoy file was unexpectedly modified: %q (err=%v)", string(decoyBytes), err)
+	}
+
+	// 4. LoadUserConfig and WriteUserConfig fail closed on loop_a/../real and dangling_link/..
+	optsLoop := config.ResolveOptions{
+		HomeDir:  home,
+		Env:      map[string]string{"XDG_CONFIG_HOME": xdgLoop},
+		Platform: "linux",
+	}
+	if _, err := config.LoadUserConfig(optsLoop); !errors.Is(err, fsutil.ErrSymlinkLoop) {
+		t.Fatalf("LoadUserConfig(loop_a/../real) err = %v, want wrapped ErrSymlinkLoop", err)
+	}
+	loopUCPath, _ := config.UserConfigPath(optsLoop)
+	if _, err := config.WriteUserConfig(loopUCPath, initOpts); !errors.Is(err, fsutil.ErrSymlinkLoop) {
+		t.Fatalf("WriteUserConfig(loop_a/../real) err = %v, want wrapped ErrSymlinkLoop", err)
+	}
+
+	optsDangling := config.ResolveOptions{
+		HomeDir:  home,
+		Env:      map[string]string{"XDG_CONFIG_HOME": xdgDanglingDotDot},
+		Platform: "linux",
+	}
+	if _, err := config.LoadUserConfig(optsDangling); err == nil {
+		t.Fatal("LoadUserConfig(dangling_link/..): expected error, got nil")
+	}
+	danglingUCPath, _ := config.UserConfigPath(optsDangling)
+	if _, err := config.WriteUserConfig(danglingUCPath, initOpts); err == nil {
+		t.Fatal("WriteUserConfig(dangling_link/..): expected error, got nil")
+	}
+	if _, statErr := os.Lstat(missingTarget); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("dangling target %q was materialized by WriteUserConfig (err=%v)", missingTarget, statErr)
+	}
+}
+
+func TestLoadValidateLocalAndDetectGitFailClosedOnDanglingDotDot(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink traversal tests require POSIX symlinks")
+	}
+	ctx := context.Background()
+
+	tmp := t.TempDir()
+	home := t.TempDir()
+	// Place valid decoy configs in <tmp> so any lexical collapse of dangling_link/..
+	// or nonexistent/.. would silently load them instead of failing closed.
+	if err := os.WriteFile(filepath.Join(tmp, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, config.LocalConfigFilename), []byte("[stewardkit]\norchestration_mode = \"single-agent\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	danglingLink := filepath.Join(tmp, "dangling_link")
+	if err := os.Symlink(filepath.Join(tmp, "missing_target"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+	loopA := filepath.Join(tmp, "loop_a")
+	loopB := filepath.Join(tmp, "loop_b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+
+	sep := string(os.PathSeparator)
+	danglingDotDot := danglingLink + sep + ".."
+	nonexistentDotDot := filepath.Join(tmp, "nonexistent") + sep + ".."
+
+	for _, badDir := range []string{danglingDotDot, nonexistentDotDot} {
+		if _, err := config.Load(ctx, badDir, config.LoadOptions{HomeDir: home}); err == nil {
+			t.Fatalf("config.Load(%q): expected fail-closed error, got nil", badDir)
+		}
+		badCfg := badDir + sep + config.ConfigFilename
+		if _, err := config.Load(ctx, badCfg, config.LoadOptions{HomeDir: home}); err == nil {
+			t.Fatalf("config.Load(%q): expected fail-closed error, got nil", badCfg)
+		}
+		if _, err := config.ValidateLocalConfig(badDir); err == nil {
+			t.Fatalf("config.ValidateLocalConfig(%q): expected fail-closed error, got nil", badDir)
+		}
+		if isGit, branch := config.DetectGitContext(ctx, badDir); isGit || branch != "main" {
+			t.Errorf("DetectGitContext(%q) = (%v, %q), want (false, \"main\")", badDir, isGit, branch)
+		}
+	}
+
+	if isGit, branch := config.DetectGitContext(ctx, loopA+sep+".."+sep+"real"); isGit || branch != "main" {
+		t.Errorf("DetectGitContext(cyclic) = (%v, %q), want (false, \"main\")", isGit, branch)
+	}
+}
+
+func TestFindRepoRootExternalStateExcludeHomeAndUserConfigTargetDotDotFailClosed(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink traversal tests require POSIX symlinks")
+	}
+	ctx := context.Background()
+
+	tmp := t.TempDir()
+	home := t.TempDir()
+	repo := t.TempDir()
+
+	// Decoy repo config in <tmp> and decoy user config under <tmp>/.config/stewardkit/config.toml.
+	if err := os.WriteFile(filepath.Join(tmp, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	decoyHomeUC, err := config.UserConfigPath(config.ResolveOptions{HomeDir: tmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(decoyHomeUC), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(decoyHomeUC, []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	danglingLink := filepath.Join(tmp, "dangling_link")
+	if err := os.Symlink(filepath.Join(tmp, "missing_target"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	sep := string(os.PathSeparator)
+	danglingDotDot := danglingLink + sep + ".."
+	nonexistentDotDot := filepath.Join(tmp, "nonexistent") + sep + ".."
+
+	// 1. FindRepoRoot fails closed on dangling_link/.. and nonexistent/..
+	for _, badPath := range []string{danglingDotDot, nonexistentDotDot} {
+		if got, err := config.FindRepoRoot(badPath); err == nil {
+			t.Fatalf("FindRepoRoot(%q) = %q, want fail-closed error", badPath, got)
+		}
+	}
+
+	// 2. ExternalStateDir fails closed on dangling_link/.. and nonexistent/..
+	for _, badRepo := range []string{danglingDotDot, nonexistentDotDot} {
+		got, err := config.ExternalStateDir(badRepo, config.ResolveOptions{HomeDir: home})
+		if err == nil {
+			t.Fatalf("ExternalStateDir(%q) = %q, want fail-closed error", badRepo, got)
+		}
+		var cfgErr *config.ConfigError
+		if !errors.As(err, &cfgErr) {
+			t.Fatalf("ExternalStateDir(%q): expected *ConfigError, got %T: %v", badRepo, err, err)
+		}
+	}
+
+	// 3. IsPathExcluded with exclude_paths = ["~/nonexistent/.."] or ["<tmp>/dangling_link/.."]
+	//    must NOT silently exclude ~ or <tmp>.
+	if config.IsPathExcluded(home, []string{"~/nonexistent/.."}, home) {
+		t.Fatal("IsPathExcluded wrongly excluded home via ~/nonexistent/..")
+	}
+	if config.IsPathExcluded(tmp, []string{danglingDotDot}, home) {
+		t.Fatal("IsPathExcluded wrongly excluded <tmp> via <tmp>/dangling_link/..")
+	}
+	if config.IsPathExcluded(tmp, []string{nonexistentDotDot}, home) {
+		t.Fatal("IsPathExcluded wrongly excluded <tmp> via <tmp>/nonexistent/..")
+	}
+
+	// 4. config.Load with HomeDir = dangling_link/.. or nonexistent/.. fails closed.
+	for _, badHome := range []string{danglingDotDot, nonexistentDotDot} {
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: badHome})
+		if err == nil {
+			t.Fatalf("config.Load(HomeDir=%q) succeeded with %+v, want fail-closed error", badHome, cfg)
+		}
+		var cfgErr *config.ConfigError
+		if !errors.As(err, &cfgErr) {
+			t.Fatalf("config.Load(HomeDir=%q): expected *ConfigError, got %T: %v", badHome, err, err)
+		}
+	}
+
+	// 5. LoadUserConfig with config.toml -> <tmp>/missing/../decoy.toml fails closed
+	//    instead of lexically collapsing missing/.. and reading decoy.toml.
+	decoyFile := filepath.Join(tmp, "decoy.toml")
+	if err := os.WriteFile(decoyFile, []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ucHome := t.TempDir()
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: ucHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(ucPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	danglingTarget := filepath.Join(tmp, "missing") + sep + ".." + sep + "decoy.toml"
+	if err := os.Symlink(danglingTarget, ucPath); err != nil {
+		t.Fatal(err)
+	}
+	uc, err := config.LoadUserConfig(config.ResolveOptions{HomeDir: ucHome})
+	if err == nil {
+		t.Fatalf("LoadUserConfig(symlink -> %q) succeeded with %+v, want fail-closed error", danglingTarget, uc)
+	}
+	var cfgErr *config.ConfigError
+	if !errors.As(err, &cfgErr) {
+		t.Fatalf("LoadUserConfig(dangling dotdot target): expected *ConfigError, got %T: %v", err, err)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("LoadUserConfig(dangling dotdot target): err = %v, want wrapped os.ErrNotExist", err)
+	}
+}

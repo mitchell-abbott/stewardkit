@@ -16,3 +16,6 @@ Thumbs.db
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+/stewardkit
+/stewardkit.exe
+coverage.out

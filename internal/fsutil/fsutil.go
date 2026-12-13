@@ -1,0 +1,1133 @@
+// Package fsutil provides cross-platform, security-hardened filesystem helpers:
+// symlink/NTFS-junction detection, os.Root-backed containment enforcement,
+// bounded non-blocking regular-file UTF-8 reads, atomic file writes, and disk space checks.
+package fsutil
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"unicode/utf8"
+)
+
+const maxSymlinkHops = 40
+
+// Sentinel errors returned by fsutil helpers.
+var (
+	ErrInvalidPath       = errors.New("invalid filesystem path")
+	ErrSymlinkOrJunction = errors.New("refusing to traverse or modify symlink or junction")
+	ErrPathEscapesRoot   = errors.New("path escapes root directory")
+	ErrNotRegularFile    = errors.New("not a regular file")
+	ErrFileTooLarge      = errors.New("file exceeds maximum allowed size")
+	ErrInvalidUTF8       = errors.New("file is not valid UTF-8")
+	ErrSymlinkLoop       = errors.New("symlink loop detected")
+)
+
+// FileTooLargeError is returned when a file exceeds the configured byte limit.
+type FileTooLargeError struct {
+	Path     string
+	MaxBytes int64
+}
+
+func (e *FileTooLargeError) Error() string {
+	return fmt.Sprintf("%s: %s (limit %d bytes)", ErrFileTooLarge.Error(), e.Path, e.MaxBytes)
+}
+
+func (e *FileTooLargeError) Unwrap() error {
+	return ErrFileTooLarge
+}
+
+func validateRawPath(rawPath string) error {
+	if rawPath == "" {
+		return fmt.Errorf("%w: empty path", ErrInvalidPath)
+	}
+	if strings.ContainsRune(rawPath, 0) {
+		return fmt.Errorf("%w: path contains NUL byte", ErrInvalidPath)
+	}
+	return nil
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// IsAnchoredPath reports whether raw is absolute, rooted, drive-relative, or UNC
+// on POSIX or Windows.
+func IsAnchoredPath(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`) {
+		return true
+	}
+	if filepath.IsAbs(raw) || filepath.VolumeName(raw) != "" {
+		return true
+	}
+	// Detect Windows drive letters (e.g. "C:foo" or "C:\foo") even on POSIX hosts.
+	if len(raw) >= 2 && raw[1] == ':' && isASCIIAlpha(raw[0]) {
+		return true
+	}
+	return false
+}
+
+func splitRawSegments(p string) []string {
+	var parts []string
+	start := 0
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' || p[i] == '\\' {
+			if i > start {
+				parts = append(parts, p[start:i])
+			}
+			start = i + 1
+		}
+	}
+	if start < len(p) {
+		parts = append(parts, p[start:])
+	}
+	return parts
+}
+
+func splitAnchorAndParts(p string) (string, []string) {
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	hasRoot := false
+	if len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
+		hasRoot = true
+		for len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
+			rest = rest[1:]
+		}
+	}
+	var anchor string
+	if vol != "" {
+		if hasRoot {
+			anchor = vol + string(os.PathSeparator)
+		} else {
+			anchor = vol
+		}
+	} else if hasRoot {
+		anchor = string(os.PathSeparator)
+	}
+	return anchor, splitRawSegments(rest)
+}
+
+func equalPathPart(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func normalizePathKey(p string) string {
+	clean := filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func equalCleanPath(a, b string) bool {
+	return normalizePathKey(a) == normalizePathKey(b)
+}
+
+func stripWinExtendedPrefixAlways(p string) string {
+	if strings.HasPrefix(p, `\\?\UNC\`) || strings.HasPrefix(p, `\\?\unc\`) {
+		return `\\` + p[8:]
+	}
+	if strings.HasPrefix(p, `\\?\`) && len(p) >= 6 && p[5] == ':' {
+		return p[4:]
+	}
+	return p
+}
+
+func stripWinExtendedPrefix(target string) string {
+	if runtime.GOOS != "windows" {
+		return target
+	}
+	return stripWinExtendedPrefixAlways(target)
+}
+
+func winVolumeNameNormalized(p string) (vol, rest string) {
+	if len(p) >= 2 && p[1] == ':' && p[0] >= 'a' && p[0] <= 'z' {
+		return p[:2], p[2:]
+	}
+	if strings.HasPrefix(p, "//") {
+		trimmed := p[2:]
+		firstSlash := strings.IndexByte(trimmed, '/')
+		if firstSlash > 0 {
+			afterHost := trimmed[firstSlash+1:]
+			secondSlash := strings.IndexByte(afterHost, '/')
+			if secondSlash > 0 {
+				end := 2 + firstSlash + 1 + secondSlash
+				return p[:end], p[end:]
+			}
+			if len(afterHost) > 0 {
+				return p, ""
+			}
+		}
+	}
+	return "", p
+}
+
+func isWithinRootForOS(root, target, goos string) bool {
+	if root == "" || target == "" {
+		return false
+	}
+	if goos == "windows" {
+		rNorm := strings.ToLower(strings.ReplaceAll(stripWinExtendedPrefixAlways(root), `\`, "/"))
+		tNorm := strings.ToLower(strings.ReplaceAll(stripWinExtendedPrefixAlways(target), `\`, "/"))
+
+		rVol, rRest := winVolumeNameNormalized(rNorm)
+		tVol, tRest := winVolumeNameNormalized(tNorm)
+		if rVol != tVol {
+			return false
+		}
+		if rRest == "" {
+			if strings.HasPrefix(rVol, "//") {
+				rRest = "/"
+			} else {
+				rRest = "."
+			}
+		}
+		if tRest == "" {
+			if strings.HasPrefix(tVol, "//") {
+				tRest = "/"
+			} else {
+				tRest = "."
+			}
+		}
+		rRooted := strings.HasPrefix(rRest, "/")
+		tRooted := strings.HasPrefix(tRest, "/")
+		if rRooted != tRooted {
+			return false
+		}
+
+		cr := path.Clean(rRest)
+		ct := path.Clean(tRest)
+		if cr == ct {
+			return true
+		}
+		if cr == "/" {
+			return strings.HasPrefix(ct, "/")
+		}
+		if cr == "." {
+			return ct != ".." && !strings.HasPrefix(ct, "../") && !strings.HasPrefix(ct, "/")
+		}
+		return strings.HasPrefix(ct, cr+"/")
+	}
+
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return false
+	}
+	return !filepath.IsAbs(rel)
+}
+
+// IsWithinRoot reports whether target is equal to or lexically contained within
+// root. On Windows, path comparisons fold ASCII case and normalize separators.
+func IsWithinRoot(root, target string) bool {
+	return isWithinRootForOS(root, target, runtime.GOOS)
+}
+
+func hasDotDotSegment(p string) bool {
+	for _, seg := range splitRawSegments(p) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func splitAnchorForWalk(raw, defaultBase string) (string, []string) {
+	if filepath.IsAbs(raw) {
+		return splitAnchorAndParts(raw)
+	}
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(raw)
+		rest := raw[len(vol):]
+		hasRoot := len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\')
+		if vol != "" {
+			driveCwd, err := filepath.Abs(vol)
+			if err != nil {
+				driveCwd = vol + string(os.PathSeparator)
+			} else if resolved, evalErr := filepath.EvalSymlinks(driveCwd); evalErr == nil {
+				driveCwd = filepath.Clean(resolved)
+			} else {
+				driveCwd = filepath.Clean(driveCwd)
+			}
+			return driveCwd, splitRawSegments(rest)
+		}
+		if hasRoot {
+			baseVol := filepath.VolumeName(defaultBase)
+			for len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
+				rest = rest[1:]
+			}
+			return baseVol + string(os.PathSeparator), splitRawSegments(rest)
+		}
+	}
+	return defaultBase, splitRawSegments(raw)
+}
+
+// ResolvePathStrictCycles canonicalizes targetPath while reliably returning
+// ErrSymlinkLoop on direct, mutual, relative, or trailing-segment symlink cycles
+// (even when the leaf does not exist or when ".." follows a symlink).
+func ResolvePathStrictCycles(targetPath string) (string, error) {
+	return resolvePathStrictCycles(targetPath, false)
+}
+
+// ResolveDirStrictCycles canonicalizes a directory path while failing closed on
+// symlink cycles, dangling symlink ancestors, non-directory ancestors, and
+// non-existent intermediate segments traversed before "..", preserving raw ".."
+// segments before symlink traversal.
+func ResolveDirStrictCycles(path string) (string, error) {
+	return resolvePathStrictCycles(path, true)
+}
+
+func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (string, error) {
+	if err := validateRawPath(targetPath); err != nil {
+		return "", err
+	}
+
+	if !hasDotDotSegment(targetPath) {
+		absPath, err := filepath.Abs(targetPath)
+		if err != nil {
+			return "", err
+		}
+		resolved, evalErr := filepath.EvalSymlinks(absPath)
+		if evalErr == nil {
+			if failOnDanglingSymlink {
+				info, statErr := os.Stat(resolved)
+				if statErr != nil {
+					if isSymlinkLoopErr(statErr) {
+						return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+					}
+					return "", statErr
+				}
+				if !info.IsDir() {
+					return "", fmt.Errorf("parent path is not a directory: %s", resolved)
+				}
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if isSymlinkLoopErr(evalErr) {
+			return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+		}
+	}
+
+	seen := make(map[string]*string)
+	hops := 0
+
+	var walk func(base string, parts []string) (string, error)
+	walk = func(base string, parts []string) (string, error) {
+		current := base
+		for _, part := range parts {
+			if part == "" || part == "." {
+				continue
+			}
+			if part == ".." {
+				if failOnDanglingSymlink {
+					info, statErr := os.Stat(current)
+					if statErr != nil {
+						if isSymlinkLoopErr(statErr) {
+							return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+						}
+						return "", fmt.Errorf("resolve parent %s: %w", current, statErr)
+					}
+					if !info.IsDir() {
+						return "", fmt.Errorf("parent path is not a directory: %s", current)
+					}
+				}
+				current = filepath.Dir(current)
+				continue
+			}
+			cand := filepath.Join(current, part)
+			info, statErr := os.Lstat(cand)
+			if statErr != nil {
+				if isSymlinkLoopErr(statErr) {
+					return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+				}
+				if failOnDanglingSymlink && !errors.Is(statErr, os.ErrNotExist) {
+					return "", fmt.Errorf("inspect %s: %w", cand, statErr)
+				}
+				current = cand
+				continue
+			}
+			if !isInfoSymlinkOrJunction(info) {
+				if failOnDanglingSymlink && !info.IsDir() {
+					return "", fmt.Errorf("parent path is not a directory: %s", cand)
+				}
+				current = cand
+				continue
+			}
+
+			key := normalizePathKey(cand)
+			if cached, exists := seen[key]; exists {
+				if cached == nil {
+					return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+				}
+				current = *cached
+				continue
+			}
+
+			hops++
+			if hops > maxSymlinkHops {
+				return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %s", ErrSymlinkLoop, targetPath)
+			}
+
+			seen[key] = nil
+			linkTarget, readErr := os.Readlink(cand)
+			if readErr != nil {
+				if isSymlinkLoopErr(readErr) {
+					return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+				}
+				if failOnDanglingSymlink {
+					candInfo, candErr := os.Stat(cand)
+					if candErr != nil {
+						return "", fmt.Errorf("symlink ancestor %s cannot be resolved: %w", cand, candErr)
+					}
+					if !candInfo.IsDir() {
+						return "", fmt.Errorf("parent path is not a directory: %s", cand)
+					}
+				}
+				resolvedCand := cand
+				seen[key] = &resolvedCand
+				current = cand
+				continue
+			}
+
+			linkTarget = stripWinExtendedPrefix(linkTarget)
+			nextBase, nextParts := splitAnchorForWalk(linkTarget, current)
+
+			resolvedTarget, walkErr := walk(nextBase, nextParts)
+			if walkErr != nil {
+				return "", walkErr
+			}
+			if failOnDanglingSymlink {
+				candInfo, candErr := os.Stat(cand)
+				if candErr != nil {
+					if isSymlinkLoopErr(candErr) {
+						return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+					}
+					return "", fmt.Errorf("symlink ancestor %s cannot be resolved: %w", cand, candErr)
+				}
+				if !candInfo.IsDir() {
+					return "", fmt.Errorf("parent path is not a directory: %s", cand)
+				}
+				targetInfo, targetErr := os.Stat(resolvedTarget)
+				if targetErr != nil {
+					if isSymlinkLoopErr(targetErr) {
+						return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+					}
+					return "", fmt.Errorf("symlink ancestor %s cannot be resolved: %w", cand, targetErr)
+				}
+				if !targetInfo.IsDir() {
+					return "", fmt.Errorf("parent path is not a directory: %s", resolvedTarget)
+				}
+			}
+			seen[key] = &resolvedTarget
+			current = resolvedTarget
+		}
+		return current, nil
+	}
+
+	var startBase string
+	var startParts []string
+	if filepath.IsAbs(targetPath) {
+		startBase, startParts = splitAnchorAndParts(targetPath)
+	} else {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		if resolvedCwd, evalErr := filepath.EvalSymlinks(cwd); evalErr == nil {
+			cwd = filepath.Clean(resolvedCwd)
+		} else {
+			cwd = filepath.Clean(cwd)
+		}
+		startBase, startParts = splitAnchorForWalk(targetPath, cwd)
+	}
+
+	resolved, err := walk(startBase, startParts)
+	if err != nil {
+		return "", err
+	}
+	return canonicalizeExistingPrefix(resolved), nil
+}
+
+// canonicalizeExistingPrefix expands OS-level path aliases (such as Windows 8.3
+// short names like RUNNER~1 -> runneradmin and filename casing) on the longest
+// existing prefix of p while preserving any trailing non-existent components.
+// Must only be called after walk() has resolved symlinks and validated cycles
+// and dangling/non-directory ancestors.
+func canonicalizeExistingPrefix(p string) string {
+	clean := filepath.Clean(p)
+	if real, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(real)
+	}
+	cur := clean
+	var tail []string
+	for {
+		dir := filepath.Dir(cur)
+		if dir == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = dir
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, filepath.Clean(real))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
+}
+
+func extractRelPartsAgainstBase(rawTarget, base string) ([]string, bool) {
+	baseAnchor, baseParts := splitAnchorAndParts(filepath.Clean(base))
+	targetAnchor, targetParts := splitAnchorAndParts(rawTarget)
+	if !equalPathPart(baseAnchor, targetAnchor) {
+		return nil, false
+	}
+	if len(targetParts) < len(baseParts) {
+		return nil, false
+	}
+	for i := range baseParts {
+		if !equalPathPart(targetParts[i], baseParts[i]) {
+			return nil, false
+		}
+	}
+	return targetParts[len(baseParts):], true
+}
+
+func resolveContainedRelParts(root, rootAbs, rootResolved, target string) ([]string, error) {
+	if !IsAnchoredPath(target) {
+		relParts := splitRawSegments(target)
+		if !IsAnchoredPath(root) {
+			rootParts := filterNonDot(splitRawSegments(root))
+			pathParts := filterNonDot(relParts)
+			if len(rootParts) > 0 && len(pathParts) >= len(rootParts) {
+				match := true
+				for i := range rootParts {
+					if !equalPathPart(pathParts[i], rootParts[i]) {
+						match = false
+						break
+					}
+				}
+				if match {
+					relParts = pathParts[len(rootParts):]
+				}
+			}
+		}
+		return relParts, nil
+	}
+
+	if !filepath.IsAbs(target) {
+		return nil, fmt.Errorf("%w: %s (root %s)", ErrPathEscapesRoot, target, rootResolved)
+	}
+
+	if rel, ok := extractRelPartsAgainstBase(target, rootResolved); ok {
+		return rel, nil
+	}
+	if rootAbs != "" {
+		if rel, ok := extractRelPartsAgainstBase(target, rootAbs); ok {
+			return rel, nil
+		}
+	}
+
+	// Fallback: inspect ancestors of target (before any ".." segment) to match
+	// canonical rootResolved when an OS-level prefix alias (e.g. macOS /var -> /private/var)
+	// sits above root.
+	targetAnchor, targetParts := splitAnchorAndParts(target)
+	limit := len(targetParts)
+	for i, part := range targetParts {
+		if part == ".." {
+			limit = i
+			break
+		}
+	}
+	for k := limit; k >= 0; k-- {
+		prefix := targetAnchor
+		if k > 0 {
+			prefix = filepath.Join(append([]string{targetAnchor}, targetParts[:k]...)...)
+		}
+		isLink, err := IsSymlinkOrJunction(prefix)
+		if err != nil || isLink {
+			continue
+		}
+		resolvedPrefix, err := filepath.EvalSymlinks(prefix)
+		if err == nil && equalCleanPath(resolvedPrefix, rootResolved) {
+			return targetParts[k:], nil
+		}
+	}
+
+	return nil, fmt.Errorf("%w: %s (root %s)", ErrPathEscapesRoot, target, rootResolved)
+}
+
+func filterNonDot(parts []string) []string {
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" && p != "." {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func prepareRootAndRelParts(root, target string) (string, []string, error) {
+	if err := validateRawPath(root); err != nil {
+		return "", nil, fmt.Errorf("invalid root: %w", err)
+	}
+	if err := validateRawPath(target); err != nil {
+		return "", nil, fmt.Errorf("invalid target: %w", err)
+	}
+
+	rootResolved, err := resolvePathStrictCycles(root, true)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve root %s: %w", root, err)
+	}
+	rootResolved = filepath.Clean(rootResolved)
+
+	rootInfo, err := os.Stat(rootResolved)
+	if err != nil {
+		return "", nil, fmt.Errorf("stat root %s: %w", rootResolved, err)
+	}
+	if !rootInfo.IsDir() {
+		return "", nil, fmt.Errorf("root path is not a directory: %s", rootResolved)
+	}
+
+	var rootAbs string
+	if !hasDotDotSegment(root) {
+		var absErr error
+		rootAbs, absErr = filepath.Abs(root)
+		if absErr != nil {
+			return "", nil, fmt.Errorf("resolve root %s: %w", root, absErr)
+		}
+	}
+
+	relParts, err := resolveContainedRelParts(root, rootAbs, rootResolved, target)
+	if err != nil {
+		return "", nil, err
+	}
+	return rootResolved, relParts, nil
+}
+
+// EnsureContained verifies that target stays strictly inside root and that no
+// existing intermediate component or leaf inside root is a symlink or NTFS junction.
+//
+// Uses Go 1.24 os.Root for TOCTOU-hardened per-component inspection and supports
+// non-existent target files (e.g. before creating a new file inside root).
+// Returns the canonical resolved target path inside canonical root.
+func EnsureContained(root, target string) (string, error) {
+	rootResolved, relParts, err := prepareRootAndRelParts(root, target)
+	if err != nil {
+		return "", err
+	}
+
+	rootHandle, err := os.OpenRoot(rootResolved)
+	if err != nil {
+		return "", fmt.Errorf("open root %s: %w", rootResolved, err)
+	}
+	defer rootHandle.Close()
+
+	stack := make([]string, 0, len(relParts))
+	for _, part := range relParts {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			if len(stack) == 0 {
+				return "", fmt.Errorf("%w: %s (root %s)", ErrPathEscapesRoot, target, rootResolved)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, part)
+		relSlash := strings.Join(stack, "/")
+		fullComponent := filepath.Join(rootResolved, filepath.FromSlash(relSlash))
+
+		info, lstatErr := rootHandle.Lstat(relSlash)
+		if lstatErr != nil {
+			if errors.Is(lstatErr, os.ErrNotExist) || isNotDirErr(lstatErr) {
+				continue
+			}
+			return "", fmt.Errorf("inspect path component %s: %w", fullComponent, lstatErr)
+		}
+		if isInfoSymlinkOrJunction(info) {
+			return "", fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullComponent)
+		}
+	}
+
+	candidate := rootResolved
+	if len(stack) > 0 {
+		candidate = filepath.Join(rootResolved, filepath.FromSlash(strings.Join(stack, "/")))
+	}
+	resolved, err := ResolvePathStrictCycles(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve target %s: %w", target, err)
+	}
+	if !IsWithinRoot(rootResolved, resolved) {
+		return "", fmt.Errorf("%w: %s resolves outside %s", ErrPathEscapesRoot, target, rootResolved)
+	}
+	return resolved, nil
+}
+
+// OpenInRoot atomically opens a regular file strictly inside root without
+// following any internal or external symlinks/junctions and without blocking on
+// FIFOs or special device files.
+func OpenInRoot(root, relPath string) (*os.File, error) {
+	rootResolved, relParts, err := prepareRootAndRelParts(root, relPath)
+	if err != nil {
+		return nil, err
+	}
+	f, _, err := openRegularInRoot(rootResolved, relParts)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func readRegularUTF8FromFile(f *os.File, info os.FileInfo, displayPath string, maxBytes int64) (string, error) {
+	if info.Size() > maxBytes {
+		return "", &FileTooLargeError{Path: displayPath, MaxBytes: maxBytes}
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(data)) > maxBytes {
+		return "", &FileTooLargeError{Path: displayPath, MaxBytes: maxBytes}
+	}
+	if !utf8.Valid(data) {
+		return "", fmt.Errorf("%w: %s", ErrInvalidUTF8, displayPath)
+	}
+	return string(data), nil
+}
+
+// ReadRegularUTF8Bounded opens path non-blocking without following symlinks or
+// junctions, verifies via fstat that it is a regular file, reads at most maxBytes
+// bytes, validates strict UTF-8, and returns the decoded text.
+func ReadRegularUTF8Bounded(targetPath string, maxBytes int64) (string, error) {
+	if err := validateRawPath(targetPath); err != nil {
+		return "", err
+	}
+	if maxBytes < 0 {
+		return "", fmt.Errorf("maxBytes must be non-negative (got %d)", maxBytes)
+	}
+
+	f, info, err := openRegularReadOnly(targetPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	return readRegularUTF8FromFile(f, info, targetPath, maxBytes)
+}
+
+// ReadRegularUTF8InRoot atomically opens a regular file inside root without
+// following symlinks/junctions or blocking on FIFOs, reads at most maxBytes
+// bytes, and validates strict UTF-8 in one TOCTOU-hardened operation.
+func ReadRegularUTF8InRoot(root, relPath string, maxBytes int64) (string, error) {
+	if maxBytes < 0 {
+		return "", fmt.Errorf("maxBytes must be non-negative (got %d)", maxBytes)
+	}
+	rootResolved, relParts, err := prepareRootAndRelParts(root, relPath)
+	if err != nil {
+		return "", err
+	}
+	f, info, err := openRegularInRoot(rootResolved, relParts)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	return readRegularUTF8FromFile(f, info, relPath, maxBytes)
+}
+
+// RawParentDir returns the parent directory of raw without lexically collapsing
+// ".." segments, preserving POSIX roots ("/"), Windows drive roots ("C:\"), and
+// Windows drive-relative prefixes ("C:file.toml" -> "C:").
+func RawParentDir(raw string) string {
+	idx := strings.LastIndexAny(raw, `/\`)
+	if idx < 0 {
+		if len(raw) >= 2 && isASCIIAlpha(raw[0]) && raw[1] == ':' {
+			return raw[:2]
+		}
+		return "."
+	}
+	if idx == 0 {
+		return raw[:1]
+	}
+	if idx == 2 && len(raw) >= 3 && isASCIIAlpha(raw[0]) && raw[1] == ':' {
+		return raw[:3]
+	}
+	return raw[:idx]
+}
+
+func rawBaseName(raw string) string {
+	idx := strings.LastIndexAny(raw, `/\`)
+	if idx < 0 {
+		if len(raw) >= 2 && isASCIIAlpha(raw[0]) && raw[1] == ':' {
+			return raw[2:]
+		}
+		return raw
+	}
+	return raw[idx+1:]
+}
+
+// WriteFileAtomic atomically writes data to targetPath via a sibling temporary
+// file, setting permissions on the open descriptor before syncing and renaming.
+//
+// Designed for unrooted user-space writes (e.g. ~/.config/stewardkit/config.toml):
+// permits valid OS-level symlink ancestors (/tmp, /var on macOS) and legitimate
+// dotfiles-symlinked parent directories while still failing closed on broken or
+// cyclic symlink ancestors, non-directory ancestors, symlink/junction leaf
+// targets, and non-regular existing targets.
+//
+// For repository-scoped writes that must reject all symlinks/junctions inside
+// a root boundary, use WriteFileAtomicInRoot.
+func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
+	if err := validateRawPath(targetPath); err != nil {
+		return err
+	}
+	if strings.HasSuffix(targetPath, "/") || (runtime.GOOS == "windows" && strings.HasSuffix(targetPath, `\`)) {
+		return fmt.Errorf("%w: %s", ErrInvalidPath, targetPath)
+	}
+	if vol := filepath.VolumeName(targetPath); vol != "" && strings.TrimRight(targetPath[len(vol):], `/\`) == "" {
+		return fmt.Errorf("%w: %s", ErrInvalidPath, targetPath)
+	}
+	rawParent := RawParentDir(targetPath)
+	base := rawBaseName(targetPath)
+	if base == "" || base == "." || base == ".." || base == string(os.PathSeparator) {
+		return fmt.Errorf("%w: %s", ErrInvalidPath, targetPath)
+	}
+
+	// Resolve raw parent (before Clean would collapse "..") while failing closed
+	// on cyclic, dangling, or non-directory symlink ancestors.
+	resolvedParent, err := ResolveDirStrictCycles(rawParent)
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(resolvedParent, 0o755); err != nil {
+		return err
+	}
+	dirInfo, err := os.Stat(resolvedParent)
+	if err != nil {
+		return err
+	}
+	if !dirInfo.IsDir() {
+		return fmt.Errorf("parent path is not a directory: %s", resolvedParent)
+	}
+
+	resolvedTarget := filepath.Join(resolvedParent, base)
+
+	targetPerm := perm.Perm()
+	existingInfo, statErr := os.Lstat(resolvedTarget)
+	switch {
+	case statErr == nil:
+		if isInfoSymlinkOrJunction(existingInfo) {
+			return fmt.Errorf("%w: %s", ErrSymlinkOrJunction, resolvedTarget)
+		}
+		if !existingInfo.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s", ErrNotRegularFile, resolvedTarget)
+		}
+		if targetPerm == 0 {
+			targetPerm = existingInfo.Mode().Perm()
+		}
+	case errors.Is(statErr, os.ErrNotExist):
+		if targetPerm == 0 {
+			targetPerm = 0o644
+		}
+	default:
+		return statErr
+	}
+
+	tmp, err := os.CreateTemp(resolvedParent, "."+base+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(targetPerm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	// Narrow TOCTOU window: re-check target is not a symlink/junction right before rename.
+	isTargetLink, err := IsSymlinkOrJunction(resolvedTarget)
+	if err != nil {
+		return err
+	}
+	if isTargetLink {
+		return fmt.Errorf("%w: %s", ErrSymlinkOrJunction, resolvedTarget)
+	}
+
+	if err := os.Rename(tmpName, resolvedTarget); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
+}
+
+func randomTempSuffix() (string, error) {
+	var buf [12]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+// WriteFileAtomicInRoot atomically writes data to relPath strictly inside root
+// using Go 1.24 os.Root containment.
+//
+// Canonicalizes root first (so OS-level symlink ancestors above root, such as
+// macOS /tmp and /var, work cleanly), then rejects any intermediate or leaf
+// symlink/junction inside root, creates missing intermediate directories one
+// segment at a time via os.Root.Mkdir, creates a unique sibling temp file via
+// os.Root.OpenFile(O_WRONLY|O_CREATE|O_EXCL, 0o600), sets permissions on the
+// open descriptor before Sync/Close, re-verifies parent/leaf inside root, and
+// atomically renames into place.
+func WriteFileAtomicInRoot(root, relPath string, data []byte, perm os.FileMode) error {
+	if strings.HasSuffix(relPath, "/") || (runtime.GOOS == "windows" && strings.HasSuffix(relPath, `\`)) {
+		return fmt.Errorf("%w: %s", ErrInvalidPath, relPath)
+	}
+
+	rootResolved, relParts, err := prepareRootAndRelParts(root, relPath)
+	if err != nil {
+		return err
+	}
+
+	rootHandle, err := os.OpenRoot(rootResolved)
+	if err != nil {
+		return fmt.Errorf("open root %s: %w", rootResolved, err)
+	}
+	defer rootHandle.Close()
+
+	// Pass 1: walk every segment (including any popped by "..") to reject
+	// root escapes and any existing symlink/junction traversed along relParts.
+	stack := make([]string, 0, len(relParts))
+	lastNonDot := ""
+	for _, part := range relParts {
+		if part == "" || part == "." {
+			continue
+		}
+		lastNonDot = part
+		if part == ".." {
+			if len(stack) == 0 {
+				return fmt.Errorf("%w: %s (root %s)", ErrPathEscapesRoot, relPath, rootResolved)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, part)
+		relSlash := strings.Join(stack, "/")
+		fullComp := filepath.Join(rootResolved, filepath.FromSlash(relSlash))
+
+		info, lstatErr := rootHandle.Lstat(relSlash)
+		if lstatErr != nil {
+			if errors.Is(lstatErr, os.ErrNotExist) || isNotDirErr(lstatErr) {
+				continue
+			}
+			return fmt.Errorf("inspect path component %s: %w", fullComp, lstatErr)
+		}
+		if isInfoSymlinkOrJunction(info) {
+			return fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullComp)
+		}
+	}
+
+	if len(stack) == 0 || lastNonDot == ".." {
+		return fmt.Errorf("%w: %s", ErrInvalidPath, relPath)
+	}
+
+	// Pass 2: verify and create intermediate parent directories inside rootHandle
+	// one segment at a time, strictly rejecting symlinks/junctions.
+	for i := 0; i < len(stack)-1; i++ {
+		segSlash := strings.Join(stack[:i+1], "/")
+		fullSeg := filepath.Join(rootResolved, filepath.FromSlash(segSlash))
+
+		info, lstatErr := rootHandle.Lstat(segSlash)
+		switch {
+		case lstatErr == nil:
+			if isInfoSymlinkOrJunction(info) {
+				return fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullSeg)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("parent path is not a directory: %s", fullSeg)
+			}
+		case errors.Is(lstatErr, os.ErrNotExist):
+			mkdirErr := rootHandle.Mkdir(segSlash, 0o755)
+			if mkdirErr != nil {
+				if errors.Is(mkdirErr, os.ErrExist) {
+					reInfo, reErr := rootHandle.Lstat(segSlash)
+					if reErr != nil {
+						return reErr
+					}
+					if isInfoSymlinkOrJunction(reInfo) {
+						return fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullSeg)
+					}
+					if !reInfo.IsDir() {
+						return fmt.Errorf("parent path is not a directory: %s", fullSeg)
+					}
+				} else {
+					return mkdirErr
+				}
+			}
+		default:
+			return lstatErr
+		}
+	}
+
+	// Pass 3: inspect leaf target inside rootHandle.
+	leafRel := strings.Join(stack, "/")
+	fullTarget := filepath.Join(rootResolved, filepath.FromSlash(leafRel))
+	if !IsWithinRoot(rootResolved, fullTarget) {
+		return fmt.Errorf("%w: %s resolves outside %s", ErrPathEscapesRoot, relPath, rootResolved)
+	}
+
+	targetPerm := perm.Perm()
+	existingInfo, statErr := rootHandle.Lstat(leafRel)
+	switch {
+	case statErr == nil:
+		if isInfoSymlinkOrJunction(existingInfo) {
+			return fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullTarget)
+		}
+		if !existingInfo.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s", ErrNotRegularFile, fullTarget)
+		}
+		if targetPerm == 0 {
+			targetPerm = existingInfo.Mode().Perm()
+		}
+	case errors.Is(statErr, os.ErrNotExist):
+		if targetPerm == 0 {
+			targetPerm = 0o644
+		}
+	default:
+		return statErr
+	}
+
+	// Pass 4: create unique sibling temp file strictly inside rootHandle.
+	parentRel := strings.Join(stack[:len(stack)-1], "/")
+	base := stack[len(stack)-1]
+	var (
+		tmp    *os.File
+		tmpRel string
+	)
+	const maxTmpAttempts = 16
+	for attempt := 0; attempt < maxTmpAttempts; attempt++ {
+		suffix, randErr := randomTempSuffix()
+		if randErr != nil {
+			return fmt.Errorf("generate temp filename: %w", randErr)
+		}
+		tmpBase := fmt.Sprintf(".%s.%s.tmp", base, suffix)
+		if parentRel == "" {
+			tmpRel = tmpBase
+		} else {
+			tmpRel = parentRel + "/" + tmpBase
+		}
+		f, openErr := rootHandle.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if openErr == nil {
+			tmp = f
+			break
+		}
+		if errors.Is(openErr, os.ErrExist) {
+			continue
+		}
+		return openErr
+	}
+	if tmp == nil {
+		return fmt.Errorf("failed to create unique temporary file for %s", fullTarget)
+	}
+
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = rootHandle.Remove(tmpRel)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(targetPerm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	// Pass 5: narrow TOCTOU re-check of parent segments and leaf inside rootHandle
+	// immediately before atomic rename.
+	for i := 0; i < len(stack)-1; i++ {
+		segSlash := strings.Join(stack[:i+1], "/")
+		fullSeg := filepath.Join(rootResolved, filepath.FromSlash(segSlash))
+		info, reErr := rootHandle.Lstat(segSlash)
+		if reErr != nil {
+			return reErr
+		}
+		if isInfoSymlinkOrJunction(info) {
+			return fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullSeg)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("parent path is not a directory: %s", fullSeg)
+		}
+	}
+	reLeafInfo, reLeafErr := rootHandle.Lstat(leafRel)
+	switch {
+	case reLeafErr == nil:
+		if isInfoSymlinkOrJunction(reLeafInfo) {
+			return fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullTarget)
+		}
+		if !reLeafInfo.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s", ErrNotRegularFile, fullTarget)
+		}
+	case errors.Is(reLeafErr, os.ErrNotExist):
+		// OK: leaf does not exist yet.
+	default:
+		return reLeafErr
+	}
+
+	fullTmp := filepath.Join(rootResolved, filepath.FromSlash(tmpRel))
+	if err := os.Rename(fullTmp, fullTarget); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
+}
