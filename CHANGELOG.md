@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-13
+
 ### Added
 
 - Added configurable shared audit opt-out toggles `[stewardkit.bar].security_audit` and `[stewardkit.bar].performance_audit` (both defaulting to `true` across `light`, `standard`, and `strict` profiles, omitted in minimal `.stewardkit.toml` serialization unless `false` or `--full`, exposed via `stewardkit init --no-security-audit` and `--no-performance-audit` which conflict with `--detect`, strictly locked out of `.stewardkit.local.toml`, and allowlisted in user-level `~/.config/stewardkit/config.toml` strictly for Global Mode without ever weakening Project Mode).
