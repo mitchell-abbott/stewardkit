@@ -281,6 +281,22 @@ def _read_pyproject_info(repo_root: Path) -> tuple[str, SemVer, str, str]:
     return project_name, parse_semver(raw_version), lf_text, eol
 
 
+def _split_lf_lines(lf_text: str) -> list[str]:
+    """Split LF-normalized text strictly on '\\n', preserving '\\n' suffixes.
+
+    Unlike ``str.splitlines(keepends=True)``, Unicode line breaks (such as
+    ``\\x85``, ``\\u2028``, ``\\u2029``) and bare ``\\r`` do not split lines,
+    and ``"".join(_split_lf_lines(s)) == s`` always holds.
+    """
+    if not lf_text:
+        return []
+    parts = lf_text.split("\n")
+    lines = [f"{part}\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
 def _update_multiline_quote_state(line: str, quote_state: str | None) -> str | None:
     """Track TOML triple-quoted string delimiters across lines."""
     idx = 0
@@ -291,9 +307,15 @@ def _update_multiline_quote_state(line: str, quote_state: str | None) -> str | N
             if quote_state == '"""' and line[idx] == "\\":
                 idx += 2
                 continue
-            if line.startswith(quote_state, idx):
-                quote_state = None
-                idx += 3
+            q = quote_state[0]
+            if line[idx] == q:
+                run_end = idx
+                while run_end < length and line[run_end] == q:
+                    run_end += 1
+                run_len = run_end - idx
+                if 3 <= run_len <= 5:
+                    quote_state = None
+                idx = run_end
                 continue
             idx += 1
             continue
@@ -328,7 +350,7 @@ def _update_multiline_quote_state(line: str, quote_state: str | None) -> str | N
 
 def _plan_pyproject_edit(lf_text: str, old_ver: SemVer, new_ver: SemVer) -> str:
     """Surgically update `version = "<old>"` strictly inside the `[project]` section."""
-    lines = lf_text.splitlines(keepends=True)
+    lines = _split_lf_lines(lf_text)
     current_section: str | None = None
     multiline_quote: str | None = None
     matches = 0
@@ -512,6 +534,20 @@ def _plan_security_edit(lf_text: str, old_ver: SemVer, new_ver: SemVer) -> str:
     return updated
 
 
+def _trim_changelog_body(raw_body: str) -> str:
+    """Strip leading and trailing blank lines while preserving leading indentation."""
+    lines = _split_lf_lines(raw_body)
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    end = len(lines)
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    if start == end:
+        return ""
+    return "".join(lines[start:end]).rstrip("\n")
+
+
 def _plan_changelog_edit(
     lf_text: str,
     new_ver: SemVer,
@@ -539,7 +575,7 @@ def _plan_changelog_edit(
     next_sec = CHANGELOG_ANY_SECTION_RE.search(lf_text, pos=body_start)
     body_end = next_sec.start() if next_sec is not None else len(lf_text)
     raw_body = lf_text[body_start:body_end]
-    trimmed_body = raw_body.strip()
+    trimmed_body = _trim_changelog_body(raw_body)
 
     if not trimmed_body and not allow_empty:
         raise BumpError(
@@ -591,7 +627,7 @@ def extract_release_notes(repo_root: Path, version_str: str) -> str:
 
     next_sec = CHANGELOG_ANY_SECTION_RE.search(lf_text, pos=body_start)
     body_end = next_sec.start() if next_sec is not None else len(lf_text)
-    notes = lf_text[body_start:body_end].strip()
+    notes = _trim_changelog_body(lf_text[body_start:body_end])
     if not notes:
         raise BumpError(f"Release section `## [{target_ver}]` in {CHANGELOG_REL} is empty")
     return notes
@@ -1161,11 +1197,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_cli_flags(args: argparse.Namespace) -> None:
+    """Reject bump-only flags when paired with --check or --extract-notes."""
+    active_mode: str | None = None
+    if args.check:
+        active_mode = "--check"
+    elif args.extract_notes is not None:
+        active_mode = "--extract-notes"
+
+    if active_mode is None:
+        return
+
+    disallowed: list[str] = []
+    if args.date is not None:
+        disallowed.append("--date")
+    if args.no_lock:
+        disallowed.append("--no-lock")
+    if args.allow_empty_changelog:
+        disallowed.append("--allow-empty-changelog")
+    if args.dry_run:
+        disallowed.append("--dry-run")
+
+    if disallowed:
+        flags_str = ", ".join(disallowed)
+        verb = "are" if len(disallowed) > 1 else "is"
+        raise BumpError(
+            f"Bump-only flag(s) {flags_str} {verb} not allowed with {active_mode}"
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
     try:
+        _validate_cli_flags(args)
         try:
             repo_root = Path(args.repo).resolve(strict=True)
         except (OSError, RuntimeError) as exc:

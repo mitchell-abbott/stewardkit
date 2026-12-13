@@ -984,3 +984,262 @@ def test_symlinked_files_and_parent_dirs_rejected_across_all_modes(
     assert "error" in cyclic_payload
 
 
+def test_bump_only_flags_rejected_with_check_and_extract_notes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_fixture_repo(tmp_path, version="0.6.0")
+
+    modes: list[tuple[str, list[str]]] = [
+        ("--check", ["--check"]),
+        ("--extract-notes", ["--extract-notes", "0.6.0"]),
+    ]
+    bump_only_cases: list[tuple[str, list[str]]] = [
+        ("--date", ["--date", "2026-12-10"]),
+        ("--no-lock", ["--no-lock"]),
+        ("--allow-empty-changelog", ["--allow-empty-changelog"]),
+        ("--dry-run", ["--dry-run"]),
+    ]
+
+    for mode_label, mode_args in modes:
+        for flag_name, flag_args in bump_only_cases:
+            # Text stderr mode
+            rc_text = bump_mod.main(["--repo", str(repo), *mode_args, *flag_args])
+            assert rc_text == 1
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert flag_name in captured.err
+            assert mode_label in captured.err
+
+            # JSON stdout mode
+            rc_json = bump_mod.main(["--repo", str(repo), *mode_args, *flag_args, "--json"])
+            assert rc_json == 1
+            captured_json = capsys.readouterr()
+            assert captured_json.err == ""
+            payload = json.loads(captured_json.out)
+            assert payload["ok"] is False
+            assert flag_name in payload["error"]
+            assert mode_label in payload["error"]
+
+        # Combined bump-only flags report all offending flags together
+        rc_multi = bump_mod.main(
+            [
+                "--repo",
+                str(repo),
+                *mode_args,
+                "--date",
+                "2026-12-10",
+                "--no-lock",
+                "--allow-empty-changelog",
+                "--dry-run",
+                "--json",
+            ]
+        )
+        assert rc_multi == 1
+        multi_payload = json.loads(capsys.readouterr().out)
+        assert multi_payload["ok"] is False
+        assert mode_label in multi_payload["error"]
+        for expected_flag in ("--date", "--no-lock", "--allow-empty-changelog", "--dry-run"):
+            assert expected_flag in multi_payload["error"]
+
+
+def test_pyproject_strict_lf_splitting_preserves_unicode_line_breaks(tmp_path: Path) -> None:
+    # Direct _split_lf_lines invariants: split strictly on '\n' and round-trip cleanly
+    assert bump_mod._split_lf_lines("") == []
+    assert bump_mod._split_lf_lines("\n") == ["\n"]
+    assert bump_mod._split_lf_lines("a\nb") == ["a\n", "b"]
+    sample = "first\u2028still-first\x85still-first\u2029still-first\rstill-first\nsecond\n"
+    split_lines = bump_mod._split_lf_lines(sample)
+    assert split_lines == [
+        "first\u2028still-first\x85still-first\u2029still-first\rstill-first\n",
+        "second\n",
+    ]
+    assert "".join(split_lines) == sample
+
+    # Valid TOML strings containing Unicode line separators (\u2028, \u2029, \x85)
+    # around triple-quote substrings must NOT split lines and corrupt quote state.
+    repo = _make_fixture_repo(tmp_path, version="0.6.0")
+    desc_val = "line1\u2028'''\u2028line2\x85line3\u2029end"
+    alt_val = 'alpha\u2028"""\u2029beta'
+    pyproject_content = (
+        "[project]\n"
+        'name = "stewardkit"\n'
+        f'description = "{desc_val}"\n'
+        f"keywords = ['{alt_val}']\n"
+        'version = "0.6.0"\n'
+    )
+    (repo / "pyproject.toml").write_text(pyproject_content, encoding="utf-8")
+
+    rc = bump_mod.main(
+        ["--repo", str(repo), "--bump", "patch", "--date", "2026-12-10", "--no-lock"]
+    )
+    assert rc == 0
+    updated = (repo / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'description = "{desc_val}"\n' in updated
+    assert f"keywords = ['{alt_val}']\n" in updated
+    assert '\nversion = "0.6.1"\n' in updated
+    assert bump_mod.main(["--repo", str(repo), "--check"]) == 0
+
+
+def test_pyproject_multiline_four_and_five_quote_closers(tmp_path: Path) -> None:
+    # Direct _update_multiline_quote_state coverage for 3/4/5-quote closers, escapes, and >5 runs
+    assert bump_mod._update_multiline_quote_state('a = """hello"""" # close" \'\'\'', None) is None
+    assert bump_mod._update_multiline_quote_state('a = """hello""""" # close" \'\'\'', None) is None
+    assert bump_mod._update_multiline_quote_state('a = ["""hello"""", """world"""]', None) is None
+    assert bump_mod._update_multiline_quote_state('a = ["""hello""""", """world"""]', None) is None
+    assert bump_mod._update_multiline_quote_state("a = ['''hello'''', '''world''']", None) is None
+    assert bump_mod._update_multiline_quote_state("a = ['''hello''''', '''world''']", None) is None
+    # Empty / quote-only multiline strings (6, 7, 8 quotes total)
+    assert bump_mod._update_multiline_quote_state('a = """"""', None) is None
+    assert bump_mod._update_multiline_quote_state('a = """""""', None) is None
+    assert bump_mod._update_multiline_quote_state('a = """"""""', None) is None
+    # Escaped quotes before closing triple-quotes inside basic multiline strings
+    assert bump_mod._update_multiline_quote_state('a = """foo\\"""" # close" \'\'\'', None) is None
+    assert bump_mod._update_multiline_quote_state('a = """foo\\""""" # close" \'\'\'', None) is None
+    assert bump_mod._update_multiline_quote_state('a = """foo\\\\""""', None) is None
+    assert bump_mod._update_multiline_quote_state('a = """foo\\"""', None) == '"""'
+    # Backslash is literal inside '''...''' multiline literal strings
+    assert bump_mod._update_multiline_quote_state("a = '''foo\\'''' # close' \"\"\"", None) is None
+    # Run > 5 inside already-open quote_state terminates cleanly without closing or looping
+    assert bump_mod._update_multiline_quote_state('""""""', '"""') == '"""'
+    assert bump_mod._update_multiline_quote_state("''''''", "'''") == "'''"
+
+    # End-to-end pyproject.toml bump across 4-quote, 5-quote, literal, and escaped closers
+    repo = _make_fixture_repo(tmp_path, version="0.6.0")
+    (repo / "pyproject.toml").write_text(
+        (
+            "[project]\n"
+            'name = "stewardkit"\n'
+            'description = """hello"""" # trailing " comment \'\'\'\n'
+            'readme_alt = """\n'
+            'version = "0.6.0"\n'
+            '"""" # second " comment \'\'\'\n'
+            'five_basic = """ends with two""""" # comment " \'\'\'\n'
+            'escaped_basic = """quoted \\"""" # comment " \'\'\'\n'
+            "four_literal = '''ends with one'''' # comment ' \"\"\"\n"
+            "five_literal = '''ends with two''''' # comment ' \"\"\"\n"
+            'inline_pair = ["""left"""", """right"""]\n'
+            'version = "0.6.0"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    rc = bump_mod.main(
+        ["--repo", str(repo), "--bump", "patch", "--date", "2026-12-10", "--no-lock"]
+    )
+    assert rc == 0
+    updated = (repo / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'readme_alt = """\nversion = "0.6.0"\n""""' in updated
+    assert '\nversion = "0.6.1"\n' in updated
+    assert bump_mod.main(["--repo", str(repo), "--check"]) == 0
+
+
+def test_changelog_preserves_leading_indentation_and_rejects_whitespace_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Indented code block on the first line is preserved by both bump and --extract-notes
+    indented_notes = (
+        "    stewardkit doctor --json\n"
+        "    stewardkit check-tests\n"
+        "\n"
+        "- Regular follow-up bullet.\n"
+    )
+    repo_code = _make_fixture_repo(
+        tmp_path / "indented_code", version="0.6.0", unreleased_notes=indented_notes
+    )
+    # Add leading/trailing blank lines with spaces to verify they are trimmed without eating indent
+    changelog_code = repo_code / "CHANGELOG.md"
+    changelog_code.write_text(
+        changelog_code.read_text(encoding="utf-8").replace(
+            "## [Unreleased]\n\n",
+            "## [Unreleased]\n   \n\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+    assert (
+        bump_mod.main(
+            ["--repo", str(repo_code), "--bump", "patch", "--date", "2026-12-10", "--no-lock"]
+        )
+        == 0
+    )
+    _ = capsys.readouterr()
+
+    expected_body = (
+        "    stewardkit doctor --json\n"
+        "    stewardkit check-tests\n"
+        "\n"
+        "- Regular follow-up bullet."
+    )
+    updated_changelog = changelog_code.read_text(encoding="utf-8")
+    assert (
+        f"## [Unreleased]\n\n## [0.6.1] - 2026-12-10\n\n{expected_body}\n\n## [0.6.0] - 2026-12-09"
+        in updated_changelog
+    )
+
+    assert bump_mod.extract_release_notes(repo_code, "0.6.1") == expected_body
+    rc_extract = bump_mod.main(["--repo", str(repo_code), "--extract-notes", "0.6.1", "--json"])
+    assert rc_extract == 0
+    extract_payload = json.loads(capsys.readouterr().out)
+    assert extract_payload["ok"] is True
+    assert extract_payload["notes"] == expected_body
+
+    # 2. Leading 2-space nested bullet / tab indentation also preserved
+    nested_notes = "  - Nested bullet\n\t- Tab-indented detail\n"
+    repo_nested = _make_fixture_repo(
+        tmp_path / "indented_nested", version="0.6.0", unreleased_notes=nested_notes
+    )
+    assert (
+        bump_mod.main(
+            ["--repo", str(repo_nested), "--bump", "patch", "--date", "2026-12-10", "--no-lock"]
+        )
+        == 0
+    )
+    _ = capsys.readouterr()
+    assert bump_mod.extract_release_notes(repo_nested, "0.6.1") == nested_notes.rstrip("\n")
+
+    # 3. Whitespace-only Unreleased body rejected unless --allow-empty-changelog is set
+    repo_ws = _make_fixture_repo(
+        tmp_path / "whitespace_only", version="0.6.0", unreleased_notes="   \n\t\n   \n"
+    )
+    before_pyproject = (repo_ws / "pyproject.toml").read_bytes()
+    rc_ws_fail = bump_mod.main(
+        ["--repo", str(repo_ws), "--bump", "patch", "--date", "2026-12-10", "--no-lock", "--json"]
+    )
+    assert rc_ws_fail == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert (repo_ws / "pyproject.toml").read_bytes() == before_pyproject
+
+    # With --allow-empty-changelog, whitespace-only body yields a clean empty release section
+    rc_ws_ok = bump_mod.main(
+        [
+            "--repo",
+            str(repo_ws),
+            "--bump",
+            "patch",
+            "--date",
+            "2026-12-10",
+            "--no-lock",
+            "--allow-empty-changelog",
+            "--json",
+        ]
+    )
+    assert rc_ws_ok == 0
+    assert json.loads(capsys.readouterr().out)["new_version"] == "0.6.1"
+    ws_changelog = (repo_ws / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [Unreleased]\n\n## [0.6.1] - 2026-12-10\n\n## [0.6.0] - 2026-12-09" in ws_changelog
+
+    # 4. Whitespace-only released section still rejected by extract_release_notes
+    (repo_ws / "CHANGELOG.md").write_text(
+        ws_changelog.replace(
+            "## [0.6.1] - 2026-12-10\n\n## [0.6.0]",
+            "## [0.6.1] - 2026-12-10\n   \n\t\n## [0.6.0]",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(bump_mod.BumpError, match="empty"):
+        bump_mod.extract_release_notes(repo_ws, "0.6.1")
+
+
+
