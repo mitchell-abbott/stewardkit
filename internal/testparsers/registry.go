@@ -12,7 +12,7 @@ func checkPythonDocReadersSource(source, relFile string) ([]DocReaderFinding, er
 	if parseErr != "" {
 		return nil, fmt.Errorf("Python syntax error: %s", parseErr)
 	}
-	return pyScanParsedForDocReaders(stmts, relFile), nil
+	return pyScanParsedForDocReaders(stmts, relFile)
 }
 
 func makeLexerDocReaderSourceChecker(langName string) func(source, relFile string) ([]DocReaderFinding, error) {

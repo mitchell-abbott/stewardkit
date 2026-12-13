@@ -1152,12 +1152,19 @@ func DiscoverHelmTestsSource(source string) DiscoveredFileTests {
 		titleCounts[entry.title]++
 	}
 
+	budget := NewTestOutputBudget()
 	literals := make([]string, 0, len(rawEntries))
 	for _, entry := range rawEntries {
 		suite := docSuites[entry.docIdx]
 		if titleCounts[entry.title] > 1 && suite != "" {
+			if !budget.ReserveQualified(len(suite), 3, len(entry.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			literals = append(literals, suite+" > "+entry.title)
 		} else {
+			if !budget.Reserve(len(entry.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			literals = append(literals, entry.title)
 		}
 	}

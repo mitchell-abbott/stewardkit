@@ -476,20 +476,23 @@ func DiscoverRTestsSource(source string) DiscoveredFileTests {
 		titleCounts[entry.title]++
 	}
 
+	budget := NewTestOutputBudget()
 	var scopePrefix map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, entry := range rawLiterals {
 		if titleCounts[entry.title] > 1 && entry.scope != nil {
+			if !budget.ReserveQualified(entry.scope.JoinedLen(3), 3, len(entry.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			if scopePrefix == nil {
 				scopePrefix = make(map[*ScopeNode]string)
 			}
-			prefix, ok := scopePrefix[entry.scope]
-			if !ok {
-				prefix = entry.scope.Join(" > ")
-				scopePrefix[entry.scope] = prefix
-			}
+			prefix := entry.scope.JoinCached(" > ", scopePrefix)
 			literals = append(literals, prefix+" > "+entry.title)
 		} else {
+			if !budget.Reserve(len(entry.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			literals = append(literals, entry.title)
 		}
 	}

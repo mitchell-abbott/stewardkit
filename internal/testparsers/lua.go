@@ -445,20 +445,23 @@ func DiscoverLuaTestsSource(source string) DiscoveredFileTests {
 	for _, item := range rawLiterals {
 		titleCounts[item.title]++
 	}
+	budget := NewTestOutputBudget()
 	var joinedSuites map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
 		if titleCounts[item.title] > 1 && item.suite != nil {
+			if !budget.ReserveQualified(item.suite.JoinedLen(3), 3, len(item.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			if joinedSuites == nil {
 				joinedSuites = make(map[*ScopeNode]string)
 			}
-			prefix, ok := joinedSuites[item.suite]
-			if !ok {
-				prefix = item.suite.Join(" > ")
-				joinedSuites[item.suite] = prefix
-			}
+			prefix := item.suite.JoinCached(" > ", joinedSuites)
 			literals = append(literals, prefix+" > "+item.title)
 		} else {
+			if !budget.Reserve(len(item.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			literals = append(literals, item.title)
 		}
 	}

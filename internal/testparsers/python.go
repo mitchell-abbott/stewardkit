@@ -1,6 +1,7 @@
 package testparsers
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -34,7 +35,10 @@ const (
 	pyTokPunct
 )
 
-const pyMaxParseDepth = 256
+const (
+	pyMaxParseDepth   = 256
+	pyMaxFStringDepth = 32
+)
 
 type pyFStringExpr struct {
 	source string
@@ -270,6 +274,10 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 	}}
 	j := contentStart
 	newlines := 0
+	fstringDepth := 0
+	if isFString {
+		fstringDepth = 1
+	}
 	var fExprs []pyFStringExpr
 
 	for j < n && len(stack) > 0 {
@@ -338,6 +346,9 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 					if len(stack) == 1 {
 						return j + 3, s[frame.contentStart:j], newlines, fExprs, ""
 					}
+					if frame.isFString {
+						fstringDepth--
+					}
 					stack = stack[:len(stack)-1]
 					j += 3
 					continue
@@ -351,6 +362,9 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 			if c == frame.quote {
 				if len(stack) == 1 {
 					return j + 1, s[frame.contentStart:j], newlines, fExprs, ""
+				}
+				if frame.isFString {
+					fstringDepth--
 				}
 				stack = stack[:len(stack)-1]
 				j++
@@ -454,6 +468,12 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 		if pLen, subRaw, _, subF, ok := pyMatchStringPrefix(s, j); ok {
 			if len(stack) >= pyMaxParseDepth*2 {
 				return j, "", newlines, nil, "maximum nesting depth exceeded"
+			}
+			if subF {
+				fstringDepth++
+				if fstringDepth > pyMaxFStringDepth {
+					return j, "", newlines, nil, "maximum f-string nesting depth exceeded"
+				}
 			}
 			qStart := j + pLen
 			subQuote := s[qStart]
@@ -575,15 +595,17 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 }
 
 func pyLex(source string) ([]pyToken, string) {
-	return pyLexWithStartLine(source, 1)
+	return pyLexWithStartLine(source, 1, false)
 }
 
-func pyLexWithStartLine(source string, startLine int) ([]pyToken, string) {
-	source = normalizeTestSource(source)
+func pyLexWithStartLine(source string, startLine int, implicitParens bool) ([]pyToken, string) {
+	if !implicitParens {
+		source = normalizeTestSource(source)
+	}
 	n := len(source)
 	var tokens []pyToken
 	line := startLine
-	atLineStart := true
+	atLineStart := !implicitParens
 	var delimStack []byte
 	indentStack := []int{0}
 
@@ -599,7 +621,7 @@ func pyLexWithStartLine(source string, startLine int) ([]pyToken, string) {
 
 	i := 0
 	for i < n {
-		if atLineStart && len(delimStack) == 0 {
+		if atLineStart && !implicitParens && len(delimStack) == 0 {
 			col := 0
 			for i < n {
 				if source[i] == ' ' {
@@ -677,7 +699,7 @@ func pyLexWithStartLine(source string, startLine int) ([]pyToken, string) {
 			return nil, fmt.Sprintf("line %d: unexpected character after line continuation character", line)
 		}
 		if ch == '\n' {
-			if len(delimStack) == 0 {
+			if !implicitParens && len(delimStack) == 0 {
 				emitNewlineIfNeeded(line)
 				atLineStart = true
 			}
@@ -802,10 +824,12 @@ func pyLexWithStartLine(source string, startLine int) ([]pyToken, string) {
 		return nil, fmt.Sprintf("line %d: unclosed '%c'", line, delimStack[len(delimStack)-1])
 	}
 
-	emitNewlineIfNeeded(line)
-	for len(indentStack) > 1 {
-		indentStack = indentStack[:len(indentStack)-1]
-		tokens = append(tokens, pyToken{kind: pyTokDedent, line: line})
+	if !implicitParens {
+		emitNewlineIfNeeded(line)
+		for len(indentStack) > 1 {
+			indentStack = indentStack[:len(indentStack)-1]
+			tokens = append(tokens, pyToken{kind: pyTokDedent, line: line})
+		}
 	}
 	tokens = append(tokens, pyToken{kind: pyTokEOF, line: line})
 	return tokens, ""
@@ -869,11 +893,13 @@ type pyStmt struct {
 }
 
 type pyParser struct {
-	tokens      []pyToken
-	pos         int
-	err         string
-	depth       int
-	inMatchBody bool
+	tokens                []pyToken
+	pos                   int
+	err                   string
+	depth                 int
+	fstringDepth          int
+	fstringRelexRemaining *int
+	inMatchBody           bool
 }
 
 func (p *pyParser) enterDepth(line int) bool {
@@ -2425,6 +2451,12 @@ func (p *pyParser) parsePrimary() *pyExpr {
 	return nil
 }
 
+func pyIsFatalSubParseErr(msg string) bool {
+	return strings.Contains(msg, "maximum nesting depth exceeded") ||
+		strings.Contains(msg, "maximum f-string nesting depth exceeded") ||
+		strings.Contains(msg, "f-string complexity limit exceeded")
+}
+
 func (p *pyParser) parseFStringNode(line int, fExprs []pyFStringExpr) *pyExpr {
 	if len(fExprs) == 0 {
 		return &pyExpr{kind: pyExprOther, line: line}
@@ -2433,26 +2465,55 @@ func (p *pyParser) parseFStringNode(line int, fExprs []pyFStringExpr) *pyExpr {
 		p.fail(line, "maximum nesting depth exceeded")
 		return &pyExpr{kind: pyExprOther, line: line}
 	}
+	if p.fstringDepth+1 > pyMaxFStringDepth {
+		p.fail(line, "maximum f-string nesting depth exceeded")
+		return &pyExpr{kind: pyExprOther, line: line}
+	}
 	var children []*pyExpr
 	for _, fe := range fExprs {
 		if strings.TrimSpace(fe.source) == "" {
 			continue
 		}
+		if p.fstringRelexRemaining != nil {
+			if *p.fstringRelexRemaining < len(fe.source) {
+				p.fail(fe.line, "f-string complexity limit exceeded")
+				return &pyExpr{kind: pyExprOther, line: line, args: children}
+			}
+			*p.fstringRelexRemaining -= len(fe.source)
+		}
 		// F-string `{...}` expressions are implicitly parenthesized in Python;
-		// wrapping with `(\n)` suppresses indentation/newline tokens while preserving
-		// exact line numbers and allowing trailing `# comments` before `}`.
-		wrapped := "(" + fe.source + "\n)"
-		subTokens, lexErr := pyLexWithStartLine(wrapped, fe.line)
+		// zero-copy sub-lexing with implicitParens=true suppresses indentation
+		// and newline tokens while preserving exact line numbers and allowing
+		// trailing `# comments` before `}`.
+		subTokens, lexErr := pyLexWithStartLine(fe.source, fe.line, true)
 		if lexErr != "" {
 			if p.err == "" {
 				p.err = lexErr
 			}
 			return &pyExpr{kind: pyExprOther, line: line, args: children}
 		}
-		subParser := &pyParser{tokens: subTokens, depth: p.depth + 1}
-		expr := subParser.parseSingleExpr()
+		subParser := &pyParser{
+			tokens:                subTokens,
+			depth:                 p.depth + 1,
+			fstringDepth:          p.fstringDepth + 1,
+			fstringRelexRemaining: p.fstringRelexRemaining,
+		}
+		var expr *pyExpr
+		if subParser.isIdent("yield") {
+			yieldTok := subParser.advance()
+			subParser.matchIdent("from")
+			var subs []*pyExpr
+			if subParser.peek().kind != pyTokEOF {
+				if e := subParser.parseTupleOrExpr(true); e != nil {
+					subs = append(subs, e)
+				}
+			}
+			expr = &pyExpr{kind: pyExprOther, line: yieldTok.line, args: subs}
+		} else {
+			expr = subParser.parseTupleOrExpr(true)
+		}
 		if subParser.err != "" {
-			if strings.Contains(subParser.err, "maximum nesting depth exceeded") {
+			if pyIsFatalSubParseErr(subParser.err) {
 				if p.err == "" {
 					p.err = subParser.err
 				}
@@ -2476,7 +2537,18 @@ func pyParseSource(source string) ([]*pyStmt, string) {
 	if lexErr != "" {
 		return nil, lexErr
 	}
-	parser := &pyParser{tokens: tokens}
+	const maxRelexBudget = int(MaxParserReadBytes)
+	relexBudget := maxRelexBudget
+	if len(source) < maxRelexBudget/4 {
+		relexBudget = len(source) * 4
+		if relexBudget < 64<<10 {
+			relexBudget = 64 << 10
+		}
+	}
+	parser := &pyParser{
+		tokens:                tokens,
+		fstringRelexRemaining: &relexBudget,
+	}
 	stmts := parser.parseModule()
 	if parser.err != "" {
 		return nil, parser.err
@@ -2543,17 +2615,19 @@ type pyDiscoveredTest struct {
 	node *pyStmt
 }
 
-func pyIterTests(stmts []*pyStmt) []pyDiscoveredTest {
+func pyIterTests(stmts []*pyStmt) ([]pyDiscoveredTest, bool) {
 	var found []pyDiscoveredTest
 	knownTestCaseNames := make(map[string]bool, len(pyTestCaseBaseNames)+4)
 	for k := range pyTestCaseBaseNames {
 		knownTestCaseNames[k] = true
 	}
+	prefixCache := make(map[*ScopeNode]string)
+	budget := NewTestOutputBudget()
 
 	type walkFrame struct {
-		body   []*pyStmt
-		idx    int
-		prefix []string
+		body  []*pyStmt
+		idx   int
+		scope *ScopeNode
 	}
 	stack := []walkFrame{{body: stmts}}
 	for len(stack) > 0 {
@@ -2570,12 +2644,17 @@ func pyIterTests(stmts []*pyStmt) []pyDiscoveredTest {
 		switch stmt.kind {
 		case pyStmtFuncDef:
 			if strings.HasPrefix(stmt.name, "test_") {
-				qual := stmt.name
-				if len(frame.prefix) > 0 {
-					parts := make([]string, 0, len(frame.prefix)+1)
-					parts = append(parts, frame.prefix...)
-					parts = append(parts, stmt.name)
-					qual = strings.Join(parts, ".")
+				var qual string
+				if frame.scope != nil {
+					if !budget.ReserveQualified(frame.scope.JoinedLen(1), 1, len(stmt.name)) {
+						return nil, false
+					}
+					qual = frame.scope.JoinCached(".", prefixCache) + "." + stmt.name
+				} else {
+					if !budget.Reserve(len(stmt.name)) {
+						return nil, false
+					}
+					qual = stmt.name
 				}
 				found = append(found, pyDiscoveredTest{name: qual, node: stmt})
 			}
@@ -2588,14 +2667,14 @@ func pyIterTests(stmts []*pyStmt) []pyDiscoveredTest {
 				continue
 			}
 			if strings.HasPrefix(stmt.name, "Test") || isTC {
-				nextPrefix := make([]string, 0, len(frame.prefix)+1)
-				nextPrefix = append(nextPrefix, frame.prefix...)
-				nextPrefix = append(nextPrefix, stmt.name)
-				stack = append(stack, walkFrame{body: stmt.body, prefix: nextPrefix})
+				stack = append(stack, walkFrame{
+					body:  stmt.body,
+					scope: PushScope(frame.scope, stmt.name),
+				})
 			}
 		}
 	}
-	return found
+	return found, true
 }
 
 // DiscoverPythonTests extracts top-level test_* functions and Test* /
@@ -2618,7 +2697,10 @@ func DiscoverPythonTestsSource(source string) DiscoveredFileTests {
 			ParseError:   "Python syntax error: " + parseErr,
 		}
 	}
-	discovered := pyIterTests(stmts)
+	discovered, ok := pyIterTests(stmts)
+	if !ok {
+		return ExceededOutputBudgetResult()
+	}
 	names := make([]string, 0, len(discovered))
 	for _, item := range discovered {
 		names = append(names, item.name)
@@ -2729,43 +2811,144 @@ func pyWalkStmt(stmt *pyStmt, visitStmt func(*pyStmt), visitExpr func(*pyExpr)) 
 	}
 }
 
-func pyExprUsesTmpAnchor(expr *pyExpr, tmpVars map[string]bool) bool {
-	if expr == nil {
+func pyNodeIsDirectTmpAnchor(sub *pyExpr, tmpVars map[string]bool) bool {
+	if sub == nil {
 		return false
 	}
-	stack := []*pyExpr{expr}
-	for len(stack) > 0 {
-		sub := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if sub == nil {
-			continue
-		}
-		if sub.kind == pyExprName && tmpVars[sub.strVal] {
+	if sub.kind == pyExprName && tmpVars[sub.strVal] {
+		return true
+	}
+	if sub.kind == pyExprCall && sub.left != nil {
+		if (sub.left.kind == pyExprName || sub.left.kind == pyExprAttr) && pyTmpCallNames[sub.left.strVal] {
 			return true
-		}
-		if sub.kind == pyExprCall && sub.left != nil {
-			if (sub.left.kind == pyExprName || sub.left.kind == pyExprAttr) && pyTmpCallNames[sub.left.strVal] {
-				return true
-			}
-		}
-		for i := len(sub.kwargs) - 1; i >= 0; i-- {
-			if sub.kwargs[i].val != nil {
-				stack = append(stack, sub.kwargs[i].val)
-			}
-		}
-		for i := len(sub.args) - 1; i >= 0; i-- {
-			if sub.args[i] != nil {
-				stack = append(stack, sub.args[i])
-			}
-		}
-		if sub.right != nil {
-			stack = append(stack, sub.right)
-		}
-		if sub.left != nil {
-			stack = append(stack, sub.left)
 		}
 	}
 	return false
+}
+
+func pyExprUsesTmpAnchor(expr *pyExpr, tmpVars map[string]bool) bool {
+	return pyExprUsesTmpAnchorCached(expr, tmpVars, nil)
+}
+
+// pyExprUsesTmpAnchorCached reports whether root or any descendant references a
+// tmp_path/tmpdir/pytest fixture variable or TemporaryDirectory/mkdtemp call.
+// When cache is non-nil (for an immutable tmpVars map), it runs an iterative
+// 2-phase post-order traversal that memoizes every visited *pyExpr bottom-up so
+// repeated queries across chained postfix calls visit each AST node at most once.
+func pyExprUsesTmpAnchorCached(root *pyExpr, tmpVars map[string]bool, cache map[*pyExpr]bool) bool {
+	if root == nil {
+		return false
+	}
+	if cache == nil {
+		stack := []*pyExpr{root}
+		for len(stack) > 0 {
+			sub := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if sub == nil {
+				continue
+			}
+			if pyNodeIsDirectTmpAnchor(sub, tmpVars) {
+				return true
+			}
+			for i := len(sub.kwargs) - 1; i >= 0; i-- {
+				if sub.kwargs[i].val != nil {
+					stack = append(stack, sub.kwargs[i].val)
+				}
+			}
+			for i := len(sub.args) - 1; i >= 0; i-- {
+				if sub.args[i] != nil {
+					stack = append(stack, sub.args[i])
+				}
+			}
+			if sub.right != nil {
+				stack = append(stack, sub.right)
+			}
+			if sub.left != nil {
+				stack = append(stack, sub.left)
+			}
+		}
+		return false
+	}
+
+	if res, ok := cache[root]; ok {
+		return res
+	}
+
+	type frame struct {
+		node     *pyExpr
+		expanded bool
+	}
+	stack := []frame{{node: root}}
+	for len(stack) > 0 {
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		sub := top.node
+		if sub == nil {
+			continue
+		}
+		if _, ok := cache[sub]; ok {
+			continue
+		}
+		if !top.expanded {
+			if pyNodeIsDirectTmpAnchor(sub, tmpVars) {
+				cache[sub] = true
+				continue
+			}
+			stack = append(stack, frame{node: sub, expanded: true})
+			for i := len(sub.kwargs) - 1; i >= 0; i-- {
+				if child := sub.kwargs[i].val; child != nil {
+					if _, ok := cache[child]; !ok {
+						stack = append(stack, frame{node: child})
+					}
+				}
+			}
+			for i := len(sub.args) - 1; i >= 0; i-- {
+				if child := sub.args[i]; child != nil {
+					if _, ok := cache[child]; !ok {
+						stack = append(stack, frame{node: child})
+					}
+				}
+			}
+			if sub.right != nil {
+				if _, ok := cache[sub.right]; !ok {
+					stack = append(stack, frame{node: sub.right})
+				}
+			}
+			if sub.left != nil {
+				if _, ok := cache[sub.left]; !ok {
+					stack = append(stack, frame{node: sub.left})
+				}
+			}
+			continue
+		}
+
+		usesTmp := false
+		if sub.left != nil && cache[sub.left] {
+			usesTmp = true
+		}
+		if !usesTmp && sub.right != nil && cache[sub.right] {
+			usesTmp = true
+		}
+		if !usesTmp {
+			for _, arg := range sub.args {
+				if arg != nil && cache[arg] {
+					usesTmp = true
+					break
+				}
+			}
+		}
+		if !usesTmp {
+			for _, kw := range sub.kwargs {
+				if kw.val != nil && cache[kw.val] {
+					usesTmp = true
+					break
+				}
+			}
+		}
+		cache[sub] = usesTmp
+	}
+
+	return cache[root]
 }
 
 func pyExtractTargetNames(target *pyExpr) []string {
@@ -2992,11 +3175,15 @@ func pyExtractDocRefAndDep(expr *pyExpr) (directRef, depVar string) {
 	return pyExtractDocRefNoTmpCheck(expr, nil), ""
 }
 
-func pyExtractDocRef(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool) string {
-	if expr == nil || pyExprUsesTmpAnchor(expr, tmpVars) {
+func pyExtractDocRefCached(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool, tmpCache map[*pyExpr]bool) string {
+	if expr == nil || pyExprUsesTmpAnchorCached(expr, tmpVars, tmpCache) {
 		return ""
 	}
 	return pyExtractDocRefNoTmpCheck(expr, docVars)
+}
+
+func pyExtractDocRef(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool) string {
+	return pyExtractDocRefCached(expr, docVars, tmpVars, nil)
 }
 
 func pyGetOpenTargetArg(call *pyExpr) *pyExpr {
@@ -3168,6 +3355,9 @@ func pyScanFunctionForDocReaders(
 
 	var findings []DocReaderFinding
 	seenLines := make(map[int]bool)
+	// tmpVars is completely immutable after propagation above, so memoize
+	// pyExprUsesTmpAnchor bottom-up across the entire call-scanning pass.
+	tmpAnchorCache := make(map[*pyExpr]bool)
 
 	pyWalkStmt(funcNode, nil, func(e *pyExpr) {
 		if e.kind != pyExprCall || e.left == nil {
@@ -3177,17 +3367,17 @@ func pyScanFunctionForDocReaders(
 		// open(<doc_ref>, ...) / open(file=<doc_ref>, ...)
 		if e.left.kind == pyExprName && pyOpenCalls[e.left.strVal] {
 			if targetArg := pyGetOpenTargetArg(e); targetArg != nil {
-				docRef = pyExtractDocRef(targetArg, docVars, tmpVars)
+				docRef = pyExtractDocRefCached(targetArg, docVars, tmpVars, tmpAnchorCache)
 			}
 		} else if e.left.kind == pyExprAttr && e.left.strVal == "open" &&
 			e.left.left != nil && e.left.left.kind == pyExprName &&
 			(e.left.left.strVal == "io" || e.left.left.strVal == "codecs") {
 			if targetArg := pyGetOpenTargetArg(e); targetArg != nil {
-				docRef = pyExtractDocRef(targetArg, docVars, tmpVars)
+				docRef = pyExtractDocRefCached(targetArg, docVars, tmpVars, tmpAnchorCache)
 			}
 		} else if e.left.kind == pyExprAttr && pyReadMethods[e.left.strVal] {
 			// <doc_ref>.read_text() / .read_bytes() / .open()
-			docRef = pyExtractDocRef(e.left.left, docVars, tmpVars)
+			docRef = pyExtractDocRefCached(e.left.left, docVars, tmpVars, tmpAnchorCache)
 		}
 
 		if docRef != "" && !seenLines[e.line] {
@@ -3207,9 +3397,10 @@ func pyScanFunctionForDocReaders(
 
 func pyScanParsedWithTests(stmts []*pyStmt, discovered []pyDiscoveredTest, relFile string) []DocReaderFinding {
 	moduleDocVars := make(map[string]string)
+	moduleTmpCache := make(map[*pyExpr]bool)
 	for _, stmt := range stmts {
 		if stmt.kind == pyStmtAssign {
-			ref := pyExtractDocRef(stmt.value, moduleDocVars, pyTmpAnchors)
+			ref := pyExtractDocRefCached(stmt.value, moduleDocVars, pyTmpAnchors, moduleTmpCache)
 			if ref != "" {
 				for _, t := range stmt.targets {
 					if t != nil && t.kind == pyExprName {
@@ -3227,8 +3418,12 @@ func pyScanParsedWithTests(stmts []*pyStmt, discovered []pyDiscoveredTest, relFi
 	return findings
 }
 
-func pyScanParsedForDocReaders(stmts []*pyStmt, relFile string) []DocReaderFinding {
-	return pyScanParsedWithTests(stmts, pyIterTests(stmts), relFile)
+func pyScanParsedForDocReaders(stmts []*pyStmt, relFile string) ([]DocReaderFinding, error) {
+	discovered, ok := pyIterTests(stmts)
+	if !ok {
+		return nil, errors.New(DiscoveredOutputBudgetError)
+	}
+	return pyScanParsedWithTests(stmts, discovered, relFile), nil
 }
 
 // DiscoverAndScanPythonSource parses Python source text ONCE and runs both
@@ -3244,7 +3439,10 @@ func DiscoverAndScanPythonSource(source, relFile string) (DiscoveredFileTests, [
 			ParseError:   msg,
 		}, []DocReaderFinding{}, fmt.Errorf("%s", msg)
 	}
-	discovered := pyIterTests(stmts)
+	discovered, ok := pyIterTests(stmts)
+	if !ok {
+		return ExceededOutputBudgetResult(), []DocReaderFinding{}, nil
+	}
 	names := make([]string, 0, len(discovered))
 	for _, item := range discovered {
 		names = append(names, item.name)
@@ -3264,15 +3462,20 @@ func ScanPythonFileForDocReaders(path, relFile string) ([]DocReaderFinding, erro
 	if parseErr != "" {
 		return nil, fmt.Errorf("Python syntax error: %s", parseErr)
 	}
-	return pyScanParsedForDocReaders(stmts, relFile), nil
+	return pyScanParsedForDocReaders(stmts, relFile)
 }
 
 // ScanPythonSourceForDocReaders scans Python source text for reads of
-// repository Markdown docs. Returns an empty slice if source has syntax errors.
+// repository Markdown docs. Returns an empty slice if source has syntax errors
+// or exceeds the discovered test output budget.
 func ScanPythonSourceForDocReaders(source, relFile string) []DocReaderFinding {
 	stmts, parseErr := pyParseSource(source)
 	if parseErr != "" {
 		return []DocReaderFinding{}
 	}
-	return pyScanParsedForDocReaders(stmts, relFile)
+	findings, err := pyScanParsedForDocReaders(stmts, relFile)
+	if err != nil {
+		return []DocReaderFinding{}
+	}
+	return findings
 }

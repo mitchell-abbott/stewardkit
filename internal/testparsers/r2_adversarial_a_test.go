@@ -404,3 +404,221 @@ func TestR2ZigPathOnlyAndContentParity(t *testing.T) {
 		})
 	}
 }
+
+func TestR2AdversarialVBNetSingleLineBracketAndHashLinearTime(t *testing.T) {
+	const trailingTest = "\nClass Suite\n<Fact>\nPublic Sub RealTest()\nEnd Sub\nEnd Class\n"
+	const maxDuration = 200 * time.Millisecond
+
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"matched_brackets", strings.Repeat("[a]", 100000) + trailingTest},
+		{"unmatched_brackets", strings.Repeat("[", 100000) + trailingTest},
+		{"matched_hashes", "a" + strings.Repeat("#1#", 100000) + trailingTest},
+		{"unmatched_hashes_even", "a" + strings.Repeat("#", 100000) + trailingTest},
+		{"unmatched_hashes_odd", "a" + strings.Repeat("#", 100001) + trailingTest},
+		{"interpolated_matched_brackets", `Dim s = $"{` + strings.Repeat("[a]", 100000) + `}"` + trailingTest},
+		{"interpolated_matched_hashes", `Dim s = $"{` + strings.Repeat("#1#", 100000) + `}"` + trailingTest},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			res := DiscoverVBNetTestsSource(tc.src)
+			elapsed := time.Since(start)
+			if elapsed > maxDuration {
+				t.Fatalf("VB.NET %s took %v (limit %v)", tc.name, elapsed, maxDuration)
+			}
+			if res.ParseError != "" {
+				t.Fatalf("VB.NET %s unexpected ParseError: %q", tc.name, res.ParseError)
+			}
+			if len(res.LiteralTests) != 1 || res.LiteralTests[0] != "Suite.RealTest" {
+				t.Fatalf("VB.NET %s expected [Suite.RealTest], got %+v", tc.name, res.LiteralTests)
+			}
+		})
+	}
+}
+
+func TestR2AdversarialClassModuleOutputBudget(t *testing.T) {
+	hugeName := strings.Repeat("A", 1<<20) // 1 MiB identifier/suite name
+	const testCount = 50                   // ~50 MiB > 40 MiB MaxDiscoveredTestBytes
+
+	buildHugeBody := func(prefix, perTest, suffix string) string {
+		var b strings.Builder
+		b.Grow(len(prefix) + testCount*len(perTest) + len(suffix))
+		b.WriteString(prefix)
+		for i := 0; i < testCount; i++ {
+			b.WriteString(perTest)
+		}
+		b.WriteString(suffix)
+		return b.String()
+	}
+
+	buildDeepRust := func() string {
+		const depth = 5000
+		const tests = 3000 // ~15 KB prefix * 3000 = ~45 MB > 40 MiB budget
+		var b strings.Builder
+		b.Grow(depth*8 + tests*16)
+		for i := 0; i < depth; i++ {
+			b.WriteString("mod aa{")
+		}
+		for i := 0; i < tests; i++ {
+			b.WriteString("#[test]fn t(){}")
+		}
+		for i := 0; i < depth; i++ {
+			b.WriteByte('}')
+		}
+		return b.String()
+	}
+
+	buildDeepJava := func() string {
+		const depth = 5000
+		const tests = 3000
+		var b strings.Builder
+		b.Grow(depth*10 + tests*18)
+		for i := 0; i < depth; i++ {
+			b.WriteString("class AA{")
+		}
+		for i := 0; i < tests; i++ {
+			b.WriteString("@Test void t(){}")
+		}
+		for i := 0; i < depth; i++ {
+			b.WriteByte('}')
+		}
+		return b.String()
+	}
+
+	buildDeepKotlin := func() string {
+		const depth = 5000
+		const tests = 3000
+		var b strings.Builder
+		b.Grow(depth*10 + tests*17)
+		for i := 0; i < depth; i++ {
+			b.WriteString("class AA{")
+		}
+		for i := 0; i < tests; i++ {
+			b.WriteString("@Test fun t(){}")
+		}
+		for i := 0; i < depth; i++ {
+			b.WriteByte('}')
+		}
+		return b.String()
+	}
+
+	cases := []struct {
+		name     string
+		discover func(string) DiscoveredFileTests
+		src      string
+	}{
+		{
+			name:     "rust_deep_nested_mods",
+			discover: DiscoverRustTestsSource,
+			src:      buildDeepRust(),
+		},
+		{
+			name:     "rust_huge_mod_name",
+			discover: DiscoverRustTestsSource,
+			src:      buildHugeBody("mod "+hugeName+" {\n", "#[test] fn t() {}\n", "}\n"),
+		},
+		{
+			name:     "java_deep_nested_classes",
+			discover: DiscoverJavaTestsSource,
+			src:      buildDeepJava(),
+		},
+		{
+			name:     "java_huge_class_name",
+			discover: DiscoverJavaTestsSource,
+			src:      buildHugeBody("class "+hugeName+" {\n", "@Test void t() {}\n", "}\n"),
+		},
+		{
+			name:     "kotlin_deep_nested_classes",
+			discover: DiscoverKotlinTestsSource,
+			src:      buildDeepKotlin(),
+		},
+		{
+			name:     "kotlin_huge_class_name",
+			discover: DiscoverKotlinTestsSource,
+			src:      buildHugeBody("class "+hugeName+" {\n", "@Test fun t() {}\n", "}\n"),
+		},
+		{
+			name:     "csharp_huge_class_name",
+			discover: DiscoverCSharpTestsSource,
+			src:      buildHugeBody("class "+hugeName+" {\n", "[Fact] public void T() {}\n", "}\n"),
+		},
+		{
+			name:     "swift_testing_huge_struct_name",
+			discover: DiscoverSwiftTestsSource,
+			src:      buildHugeBody("struct "+hugeName+" {\n", "@Test func t() {}\n", "}\n"),
+		},
+		{
+			name:     "swift_xctest_huge_class_name",
+			discover: DiscoverSwiftTestsSource,
+			src:      buildHugeBody("class "+hugeName+": XCTestCase {\n", "func testA() {}\n", "}\n"),
+		},
+		{
+			name:     "php_phpunit_huge_class_name",
+			discover: DiscoverPHPTestsSource,
+			src:      buildHugeBody("<?php class "+hugeName+" {\n", "public function testA() {}\n", "}\n"),
+		},
+		{
+			name:     "vbnet_huge_class_name",
+			discover: DiscoverVBNetTestsSource,
+			src:      buildHugeBody("Class "+hugeName+"\n", "<Fact>\nPublic Sub T()\nEnd Sub\n", "End Class\n"),
+		},
+		{
+			name:     "scala_junit_huge_class_name",
+			discover: DiscoverScalaTestsSource,
+			src:      buildHugeBody("class "+hugeName+" {\n", "@Test def t(): Unit = {}\n", "}\n"),
+		},
+		{
+			name:     "scala_suite_huge_describe_name",
+			discover: DiscoverScalaTestsSource,
+			src:      buildHugeBody(`describe("`+hugeName+`") {`+"\n", `test("dup") {}`+"\n", "}\n"),
+		},
+		{
+			name:     "python_huge_class_name",
+			discover: DiscoverPythonTestsSource,
+			src:      buildHugeBody("class Test"+hugeName+":\n", "    def test_a(self): pass\n", ""),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			res := tc.discover(tc.src)
+			elapsed := time.Since(start)
+			if elapsed > r2MaxAdversarialDuration {
+				t.Fatalf("%s took too long: %v", tc.name, elapsed)
+			}
+			if res.ParseError != DiscoveredOutputBudgetError {
+				t.Fatalf("%s ParseError = %q, want %q", tc.name, res.ParseError, DiscoveredOutputBudgetError)
+			}
+			if len(res.LiteralTests) != 0 {
+				t.Fatalf("%s expected 0 LiteralTests on budget overflow, got %d", tc.name, len(res.LiteralTests))
+			}
+		})
+	}
+
+	t.Run("python_discover_and_scan_huge_class_name", func(t *testing.T) {
+		src := buildHugeBody("class Test"+hugeName+":\n", "    def test_a(self): pass\n", "")
+		start := time.Now()
+		res, findings, err := DiscoverAndScanPythonSource(src, "tests/test_huge.py")
+		elapsed := time.Since(start)
+		if elapsed > r2MaxAdversarialDuration {
+			t.Fatalf("DiscoverAndScanPythonSource took too long: %v", elapsed)
+		}
+		if err != nil {
+			t.Fatalf("DiscoverAndScanPythonSource unexpected error: %v", err)
+		}
+		if res.ParseError != DiscoveredOutputBudgetError {
+			t.Fatalf("DiscoverAndScanPythonSource ParseError = %q, want %q", res.ParseError, DiscoveredOutputBudgetError)
+		}
+		if len(res.LiteralTests) != 0 {
+			t.Fatalf("DiscoverAndScanPythonSource expected 0 LiteralTests, got %d", len(res.LiteralTests))
+		}
+		if len(findings) != 0 {
+			t.Fatalf("DiscoverAndScanPythonSource expected 0 findings, got %d", len(findings))
+		}
+	})
+}

@@ -3,7 +3,6 @@ package testparsers
 import (
 	"path/filepath"
 	"regexp"
-	"strings"
 )
 
 var (
@@ -260,21 +259,25 @@ func javaScanMethodAfterTestAnnotation(tokens []Token, startIdx int, dt *DelimTa
 	return "", false, pos
 }
 
-type jvmTypeEntry struct {
-	depth int
-	name  string
-}
-
-func jvmJoinQualified(stack []jvmTypeEntry, leaf string) string {
-	if len(stack) == 0 {
-		return leaf
+func jvmAppendQualified(
+	found *[]string,
+	scope *ScopeNode,
+	leaf string,
+	prefixCache map[*ScopeNode]string,
+	budget *TestOutputBudget,
+) bool {
+	if scope != nil {
+		if !budget.ReserveQualified(scope.JoinedLen(1), 1, len(leaf)) {
+			return false
+		}
+		*found = append(*found, scope.JoinCached(".", prefixCache)+"."+leaf)
+		return true
 	}
-	parts := make([]string, 0, len(stack)+1)
-	for _, entry := range stack {
-		parts = append(parts, entry.name)
+	if !budget.Reserve(len(leaf)) {
+		return false
 	}
-	parts = append(parts, leaf)
-	return strings.Join(parts, ".")
+	*found = append(*found, leaf)
+	return true
 }
 
 // DiscoverJavaTests extracts JUnit 4/5 and TestNG annotated test methods from
@@ -295,7 +298,10 @@ func DiscoverJavaTestsSource(source string) DiscoveredFileTests {
 	dt := PrecomputeDelims(tokens)
 
 	braceDepth := 0
-	var typeStack []jvmTypeEntry
+	var typeDepths []int
+	var typeScope *ScopeNode
+	prefixCache := make(map[*ScopeNode]string)
+	budget := NewTestOutputBudget()
 	typeOpenBraces := make(map[int]string)
 	found := []string{}
 
@@ -307,15 +313,19 @@ func DiscoverJavaTestsSource(source string) DiscoveredFileTests {
 			braceDepth++
 			if tname, ok := typeOpenBraces[i]; ok {
 				delete(typeOpenBraces, i)
-				typeStack = append(typeStack, jvmTypeEntry{depth: braceDepth, name: tname})
+				typeDepths = append(typeDepths, braceDepth)
+				typeScope = PushScope(typeScope, tname)
 			}
 			i++
 			continue
 		}
 
 		if tk.Kind == TokPunct && tk.Value == "}" {
-			if len(typeStack) > 0 && typeStack[len(typeStack)-1].depth == braceDepth {
-				typeStack = typeStack[:len(typeStack)-1]
+			if len(typeDepths) > 0 && typeDepths[len(typeDepths)-1] == braceDepth {
+				typeDepths = typeDepths[:len(typeDepths)-1]
+				if typeScope != nil {
+					typeScope = typeScope.Parent
+				}
 			}
 			if braceDepth > 0 {
 				braceDepth--
@@ -343,7 +353,9 @@ func DiscoverJavaTestsSource(source string) DiscoveredFileTests {
 			if ok && jvmTestAnnotations[simpleName] {
 				methodName, foundMethod, nextPos := javaScanMethodAfterTestAnnotation(tokens, afterAnnot, dt)
 				if foundMethod {
-					found = append(found, jvmJoinQualified(typeStack, methodName))
+					if !jvmAppendQualified(&found, typeScope, methodName, prefixCache, &budget) {
+						return ExceededOutputBudgetResult()
+					}
 					i = nextPos
 					continue
 				}
@@ -380,7 +392,10 @@ func DiscoverKotlinTestsSource(source string) DiscoveredFileTests {
 	dt := PrecomputeDelims(tokens)
 
 	braceDepth := 0
-	var typeStack []jvmTypeEntry
+	var typeDepths []int
+	var typeScope *ScopeNode
+	prefixCache := make(map[*ScopeNode]string)
+	budget := NewTestOutputBudget()
 	typeOpenBraces := make(map[int]string)
 	hasTestAttr := false
 	attrBraceDepth := -1
@@ -394,7 +409,8 @@ func DiscoverKotlinTestsSource(source string) DiscoveredFileTests {
 			braceDepth++
 			if tname, ok := typeOpenBraces[i]; ok {
 				delete(typeOpenBraces, i)
-				typeStack = append(typeStack, jvmTypeEntry{depth: braceDepth, name: tname})
+				typeDepths = append(typeDepths, braceDepth)
+				typeScope = PushScope(typeScope, tname)
 			}
 			hasTestAttr = false
 			i++
@@ -402,8 +418,11 @@ func DiscoverKotlinTestsSource(source string) DiscoveredFileTests {
 		}
 
 		if tk.Kind == TokPunct && tk.Value == "}" {
-			if len(typeStack) > 0 && typeStack[len(typeStack)-1].depth == braceDepth {
-				typeStack = typeStack[:len(typeStack)-1]
+			if len(typeDepths) > 0 && typeDepths[len(typeDepths)-1] == braceDepth {
+				typeDepths = typeDepths[:len(typeDepths)-1]
+				if typeScope != nil {
+					typeScope = typeScope.Parent
+				}
 			}
 			if braceDepth > 0 {
 				braceDepth--
@@ -450,7 +469,9 @@ func DiscoverKotlinTestsSource(source string) DiscoveredFileTests {
 				fnName := tokens[scan].Value
 				if scan+1 < total && tokens[scan+1].Kind == TokPunct && tokens[scan+1].Value == "(" {
 					if hasTestAttr && attrBraceDepth == braceDepth {
-						found = append(found, jvmJoinQualified(typeStack, fnName))
+						if !jvmAppendQualified(&found, typeScope, fnName, prefixCache, &budget) {
+							return ExceededOutputBudgetResult()
+						}
 					}
 					hasTestAttr = false
 					i = scan + 2

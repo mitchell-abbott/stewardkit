@@ -3,7 +3,6 @@ package testparsers
 import (
 	"path/filepath"
 	"regexp"
-	"strings"
 )
 
 var (
@@ -68,14 +67,10 @@ var (
 	}
 )
 
-type scalaTypeEntry struct {
-	depth int
-	name  string
-}
-
 type scalaRawLiteral struct {
-	scope *ScopeNode
-	title string
+	scope      *ScopeNode
+	title      string
+	preCharged bool
 }
 
 func scalaLexerConfig() *LexerConfig {
@@ -297,7 +292,10 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 	}
 
 	braceDepth := 0
-	var typeStack []scalaTypeEntry
+	var typeDepths []int
+	var typeScope *ScopeNode
+	typePrefixCache := make(map[*ScopeNode]string)
+	budget := NewTestOutputBudget()
 	typeOpenBraces := make(map[int]string)
 	hasJUnitTest := false
 	junitDepth := -1
@@ -313,7 +311,8 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 			braceDepth++
 			if tname, ok := typeOpenBraces[i]; ok {
 				delete(typeOpenBraces, i)
-				typeStack = append(typeStack, scalaTypeEntry{depth: braceDepth, name: tname})
+				typeDepths = append(typeDepths, braceDepth)
+				typeScope = PushScope(typeScope, tname)
 			}
 			hasJUnitTest = false
 			i++
@@ -321,8 +320,11 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 		}
 
 		if tk.Kind == TokPunct && tk.Value == "}" {
-			if len(typeStack) > 0 && typeStack[len(typeStack)-1].depth == braceDepth {
-				typeStack = typeStack[:len(typeStack)-1]
+			if len(typeDepths) > 0 && typeDepths[len(typeDepths)-1] == braceDepth {
+				typeDepths = typeDepths[:len(typeDepths)-1]
+				if typeScope != nil {
+					typeScope = typeScope.Parent
+				}
 			}
 			if braceDepth > 0 {
 				braceDepth--
@@ -363,15 +365,22 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 			if i+1 < total && (tokens[i+1].Kind == TokIdent || tokens[i+1].Kind == TokBacktickIdent) {
 				if hasJUnitTest && junitDepth == braceDepth {
 					fnName := tokens[i+1].Value
-					if len(typeStack) > 0 {
-						parts := make([]string, 0, len(typeStack)+1)
-						for _, te := range typeStack {
-							parts = append(parts, te.name)
+					if typeScope != nil {
+						if !budget.ReserveQualified(typeScope.JoinedLen(1), 1, len(fnName)) {
+							return ExceededOutputBudgetResult()
 						}
-						parts = append(parts, fnName)
-						rawLiterals = append(rawLiterals, scalaRawLiteral{title: strings.Join(parts, ".")})
+						rawLiterals = append(rawLiterals, scalaRawLiteral{
+							title:      typeScope.JoinCached(".", typePrefixCache) + "." + fnName,
+							preCharged: true,
+						})
 					} else {
-						rawLiterals = append(rawLiterals, scalaRawLiteral{title: fnName})
+						if !budget.Reserve(len(fnName)) {
+							return ExceededOutputBudgetResult()
+						}
+						rawLiterals = append(rawLiterals, scalaRawLiteral{
+							title:      fnName,
+							preCharged: true,
+						})
 					}
 				}
 			}
@@ -481,16 +490,18 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
 		if titleCounts[item.title] > 1 && item.scope != nil {
+			if !budget.ReserveQualified(item.scope.JoinedLen(3), 3, len(item.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			if scopePrefix == nil {
 				scopePrefix = make(map[*ScopeNode]string)
 			}
-			prefix, ok := scopePrefix[item.scope]
-			if !ok {
-				prefix = item.scope.Join(" > ")
-				scopePrefix[item.scope] = prefix
-			}
+			prefix := item.scope.JoinCached(" > ", scopePrefix)
 			literals = append(literals, prefix+" > "+item.title)
 		} else {
+			if !item.preCharged && !budget.Reserve(len(item.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			literals = append(literals, item.title)
 		}
 	}

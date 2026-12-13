@@ -154,37 +154,38 @@ type vbScanFrame struct {
 	inFormatSpec bool
 }
 
+func vbFindCloseOnLine(source string, openPos int, closeByte byte, noCloseUntil *int) (int, bool) {
+	if openPos < *noCloseUntil {
+		return -1, false
+	}
+	n := len(source)
+	for j := openPos + 1; j < n; j++ {
+		c := source[j]
+		if c == closeByte {
+			return j, true
+		}
+		if c == '\n' {
+			if j > *noCloseUntil {
+				*noCloseUntil = j
+			}
+			return -1, false
+		}
+	}
+	if n > *noCloseUntil {
+		*noCloseUntil = n
+	}
+	return -1, false
+}
+
 func vbFindCloseBracketOnLine(source string, openPos int, noCloseBracketUntil *int) (int, bool) {
-	if openPos < *noCloseBracketUntil {
-		return 0, false
-	}
-	n := len(source)
-	lineEnd := n
-	if relNL := strings.IndexByte(source[openPos+1:], '\n'); relNL != -1 {
-		lineEnd = openPos + 1 + relNL
-	}
-	if relBr := strings.IndexByte(source[openPos+1:lineEnd], ']'); relBr != -1 {
-		return openPos + 1 + relBr, true
-	}
-	if lineEnd > *noCloseBracketUntil {
-		*noCloseBracketUntil = lineEnd
-	}
-	return 0, false
+	return vbFindCloseOnLine(source, openPos, ']', noCloseBracketUntil)
 }
 
-func vbFindCloseHashOnLine(source string, openPos int) (int, bool) {
-	n := len(source)
-	lineEnd := n
-	if relNL := strings.IndexByte(source[openPos+1:], '\n'); relNL != -1 {
-		lineEnd = openPos + 1 + relNL
-	}
-	if relDt := strings.IndexByte(source[openPos+1:lineEnd], '#'); relDt != -1 {
-		return openPos + 1 + relDt, true
-	}
-	return 0, false
+func vbFindCloseHashOnLine(source string, openPos int, noCloseHashUntil *int) (int, bool) {
+	return vbFindCloseOnLine(source, openPos, '#', noCloseHashUntil)
 }
 
-func vbScanInterpolatedString(source string, start int, noCloseBracketUntil *int) (int, string, int) {
+func vbScanInterpolatedString(source string, start int, noCloseBracketUntil, noCloseHashUntil *int) (int, string, int) {
 	n := len(source)
 	j := start + 2
 	newlines := 0
@@ -285,7 +286,7 @@ func vbScanInterpolatedString(source string, start int, noCloseBracketUntil *int
 			}
 		}
 		if c == '#' {
-			if endDt, ok := vbFindCloseHashOnLine(source, j); ok {
+			if endDt, ok := vbFindCloseHashOnLine(source, j, noCloseHashUntil); ok {
 				j = endDt + 1
 				continue
 			}
@@ -368,6 +369,7 @@ func vbTokenize(source string) []Token {
 	line := 1
 	onlyIndentOnLine := true
 	noCloseBracketUntil := -1
+	noCloseHashUntil := -1
 
 	for i < n {
 		ch := source[i]
@@ -424,7 +426,7 @@ func vbTokenize(source string) []Token {
 				continue
 			}
 			onlyIndentOnLine = false
-			if endDt, ok := vbFindCloseHashOnLine(source, i); ok {
+			if endDt, ok := vbFindCloseHashOnLine(source, i, &noCloseHashUntil); ok {
 				tokens = append(tokens, Token{Kind: vbTokDate, Value: source[i : endDt+1], Line: line})
 				i = endDt + 1
 				continue
@@ -438,7 +440,7 @@ func vbTokenize(source string) []Token {
 
 		// Interpolated string `$"..."`
 		if ch == '$' && i+1 < n && source[i+1] == '"' {
-			endPos, rawBody, added := vbScanInterpolatedString(source, i, &noCloseBracketUntil)
+			endPos, rawBody, added := vbScanInterpolatedString(source, i, &noCloseBracketUntil, &noCloseHashUntil)
 			tokens = append(tokens, Token{Kind: TokTemplateDynamic, Value: rawBody, Line: line})
 			line += added
 			i = endPos
@@ -708,7 +710,9 @@ func DiscoverVBNetTestsSource(source string) DiscoveredFileTests {
 	total := len(tokens)
 	dt := PrecomputeDelims(tokens)
 
-	var typeStack []string
+	var typeScope *ScopeNode
+	prefixCache := make(map[*ScopeNode]string)
+	budget := NewTestOutputBudget()
 	interfaceDepth := 0
 	methodDepth := 0
 	hasTestAttr := false
@@ -733,8 +737,8 @@ func DiscoverVBNetTestsSource(source string) DiscoveredFileTests {
 			tokens[i+1].Kind == TokIdent {
 			nxtLow := strings.ToLower(tokens[i+1].Value)
 			if vbTypeKeywords[nxtLow] {
-				if len(typeStack) > 0 {
-					typeStack = typeStack[:len(typeStack)-1]
+				if typeScope != nil {
+					typeScope = typeScope.Parent
 				}
 				hasTestAttr = false
 				clear(pendingModifiers)
@@ -829,7 +833,7 @@ func DiscoverVBNetTestsSource(source string) DiscoveredFileTests {
 			(i == 0 || !(tokens[i-1].Kind == TokIdent && strings.EqualFold(tokens[i-1].Value, "as"))) &&
 			i+1 < total &&
 			(tokens[i+1].Kind == TokIdent || tokens[i+1].Kind == vbTokBracketIdent) {
-			typeStack = append(typeStack, tokens[i+1].Value)
+			typeScope = PushScope(typeScope, tokens[i+1].Value)
 			hasTestAttr = false
 			clear(pendingModifiers)
 			i += 2
@@ -867,14 +871,17 @@ func DiscoverVBNetTestsSource(source string) DiscoveredFileTests {
 					}
 				}
 				if (low == "sub" || low == "function") && hasTestAttr && !noBody {
-					qual := memberName
-					if len(typeStack) > 0 {
-						parts := make([]string, 0, len(typeStack)+1)
-						parts = append(parts, typeStack...)
-						parts = append(parts, memberName)
-						qual = strings.Join(parts, ".")
+					if typeScope != nil {
+						if !budget.ReserveQualified(typeScope.JoinedLen(1), 1, len(memberName)) {
+							return ExceededOutputBudgetResult()
+						}
+						found = append(found, typeScope.JoinCached(".", prefixCache)+"."+memberName)
+					} else {
+						if !budget.Reserve(len(memberName)) {
+							return ExceededOutputBudgetResult()
+						}
+						found = append(found, memberName)
 					}
-					found = append(found, qual)
 				}
 				if !noBody && (low == "sub" || low == "function" || low == "operator") {
 					methodDepth++

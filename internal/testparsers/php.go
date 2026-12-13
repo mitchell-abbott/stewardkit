@@ -197,11 +197,6 @@ func phpReadFirstCallArg(tokens []Token, openParenIdx int, dt *DelimTable) ([]To
 	return argTokens, term, scan
 }
 
-type phpClassEntry struct {
-	depth int
-	name  string
-}
-
 // DiscoverPHPTests extracts PHPUnit test methods (#[Test], @test, test*) and
 // Pest test(...)/it(...) calls from the PHP test file at path.
 func DiscoverPHPTests(path string) (DiscoveredFileTests, error) {
@@ -221,7 +216,10 @@ func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 	var bracketOpens []int
 
 	braceDepth := 0
-	var classStack []phpClassEntry
+	var classDepths []int
+	var classScope *ScopeNode
+	prefixCache := make(map[*ScopeNode]string)
+	budget := NewTestOutputBudget()
 	classOpenBraces := make(map[int]string)
 	namedFnDepths := make(map[int]bool)
 	namedFnOpenBraces := make(map[int]bool)
@@ -243,7 +241,8 @@ func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 			braceDepth++
 			if cname, ok := classOpenBraces[i]; ok {
 				delete(classOpenBraces, i)
-				classStack = append(classStack, phpClassEntry{depth: braceDepth, name: cname})
+				classDepths = append(classDepths, braceDepth)
+				classScope = PushScope(classScope, cname)
 			}
 			if namedFnOpenBraces[i] {
 				delete(namedFnOpenBraces, i)
@@ -257,8 +256,11 @@ func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 		}
 
 		if tk.Kind == TokPunct && tk.Value == "}" {
-			if len(classStack) > 0 && classStack[len(classStack)-1].depth == braceDepth {
-				classStack = classStack[:len(classStack)-1]
+			if len(classDepths) > 0 && classDepths[len(classDepths)-1] == braceDepth {
+				classDepths = classDepths[:len(classDepths)-1]
+				if classScope != nil {
+					classScope = classScope.Parent
+				}
 			}
 			delete(namedFnDepths, braceDepth)
 			if braceDepth > 0 {
@@ -325,19 +327,24 @@ func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 				tokens[nameIdx].Kind == TokIdent &&
 				tokens[nameIdx+1].Kind == TokPunct && tokens[nameIdx+1].Value == "(" {
 				methodName := tokens[nameIdx].Value
-				inClassBody := len(classStack) > 0 && classStack[len(classStack)-1].depth == braceDepth
+				inClassBody := len(classDepths) > 0 && classDepths[len(classDepths)-1] == braceDepth
 				if inClassBody {
 					isAccessible := visibility != "private" && visibility != "protected"
 					markedByAttr := hasTestAttr && attrBraceDepth == braceDepth
 					markedByDoc := hasTestDocblock && docblockBraceDepth == braceDepth
 					markedByName := strings.HasPrefix(methodName, "test")
 					if isAccessible && (markedByAttr || markedByDoc || markedByName) {
-						parts := make([]string, 0, len(classStack)+1)
-						for _, entry := range classStack {
-							parts = append(parts, entry.name)
+						if classScope != nil {
+							if !budget.ReserveQualified(classScope.JoinedLen(1), 1, len(methodName)) {
+								return ExceededOutputBudgetResult()
+							}
+							found = append(found, classScope.JoinCached(".", prefixCache)+"."+methodName)
+						} else {
+							if !budget.Reserve(len(methodName)) {
+								return ExceededOutputBudgetResult()
+							}
+							found = append(found, methodName)
 						}
-						parts = append(parts, methodName)
-						found = append(found, strings.Join(parts, "."))
 					}
 				} else {
 					if fnBrace, ok := phpFindBodyBrace(tokens, nameIdx+1, dt); ok {
@@ -374,7 +381,7 @@ func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 		}
 
 		// Pest PHP: `test("name", ...)` / `it("name", ...)` outside classes and named helper functions
-		if len(classStack) == 0 && len(namedFnDepths) == 0 &&
+		if len(classDepths) == 0 && len(namedFnDepths) == 0 &&
 			tk.Kind == TokIdent && (tk.Value == "test" || tk.Value == "it") &&
 			i+1 < total &&
 			tokens[i+1].Kind == TokPunct && tokens[i+1].Value == "(" {
@@ -396,6 +403,9 @@ func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 						tokens[endArgIdx+2].Kind == TokPunct && tokens[endArgIdx+2].Value == ">"
 					if term == "," || isChained {
 						if len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) {
+							if !budget.Reserve(len(argTokens[0].Value)) {
+								return ExceededOutputBudgetResult()
+							}
 							found = append(found, argTokens[0].Value)
 						} else {
 							dynamicCount++

@@ -770,6 +770,96 @@ func TestR1_9IgnoreGlobsSubtreePruningAndNonPruningEdgeCases(t *testing.T) {
 	}
 }
 
+func TestR2_5ConsecutiveSlashGlobsNeverOverPrune(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+
+	writeFile(t, repo, "tests/test_a.py", "def test_a():\n    assert True\n")
+	writeFile(t, repo, "tests/sub/test_b.py", "def test_b():\n    assert True\n")
+	writeFile(t, repo, "tests/a/sub/test_c.py", "def test_c():\n    assert True\n")
+	writeFile(t, repo, "tests/fixtures/test_ignored.py", "def test_ignored():\n    assert True\n")
+	writeFile(t, repo, "docs/tests.md",
+		"# Tests\n\n"+
+			"### tests/test_a.py\n\n- `test_a`: Top-level test.\n\n"+
+			"### tests/sub/test_b.py\n\n- `test_b`: Subdirectory test.\n\n"+
+			"### tests/a/sub/test_c.py\n\n- `test_c`: Nested a/sub test.\n\n"+
+			"### tests/fixtures/test_ignored.py\n\n- `test_ignored`: Fixture test.\n",
+	)
+
+	// Consecutive-slash globs split into empty segments in posixPathMatch and
+	// never ignore normalized relative file paths, so shouldPruneIgnoredDir
+	// MUST NOT prune tests/, tests/sub/, or tests/a/.
+	for _, glob := range []string{"tests//**", "tests///**", "a/**//**", "tests/sub///**"} {
+		rep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+			IgnoreGlobs: []string{glob},
+		})
+		if err != nil {
+			t.Fatalf("CheckTestsParity(%q) failed: %v", glob, err)
+		}
+		if !rep.OK() || rep.DiscoveredCount != 4 {
+			t.Errorf("consecutive-slash glob %q falsely pruned tests: ok=%v disc=%d missing=%v extra=%v",
+				glob, rep.OK(), rep.DiscoveredCount, rep.Missing, rep.Extra)
+		}
+	}
+
+	// Mixing a consecutive-slash glob with a valid ignore glob must still honor
+	// the valid ignore glob without over-pruning other directories.
+	writeFile(t, repo, "docs/tests_no_fixtures.md",
+		"# Tests\n\n"+
+			"### tests/test_a.py\n\n- `test_a`: Top-level test.\n\n"+
+			"### tests/sub/test_b.py\n\n- `test_b`: Subdirectory test.\n\n"+
+			"### tests/a/sub/test_c.py\n\n- `test_c`: Nested a/sub test.\n",
+	)
+	mixedRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+		DocsTestsPath: "docs/tests_no_fixtures.md",
+		IgnoreGlobs:   []string{"tests//**", "tests/fixtures/**"},
+	})
+	if err != nil {
+		t.Fatalf("CheckTestsParity(mixed) failed: %v", err)
+	}
+	if !mixedRep.OK() || mixedRep.DiscoveredCount != 3 {
+		t.Errorf("mixed consecutive-slash + valid glob failed: ok=%v disc=%d missing=%v extra=%v",
+			mixedRep.OK(), mixedRep.DiscoveredCount, mixedRep.Missing, mixedRep.Extra)
+	}
+}
+
+func TestR3PythonDocReaderBudgetOverflowFailsClosed(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+
+	hugeName := strings.Repeat("A", 1<<20) // 1 MiB class name
+	const testCount = 50                   // ~50 MiB > 40 MiB MaxDiscoveredTestBytes
+
+	var b strings.Builder
+	b.Grow(len(hugeName) + testCount*40 + 128)
+	b.WriteString("from pathlib import Path\n")
+	b.WriteString("class Test")
+	b.WriteString(hugeName)
+	b.WriteString(":\n")
+	b.WriteString("    def test_doc_reader(self):\n")
+	b.WriteString(`        _ = Path("README.md").read_text()` + "\n")
+	for i := 0; i < testCount; i++ {
+		b.WriteString("    def test_m(self): pass\n")
+	}
+
+	const relFile = "tests/test_budget_doc_reader.py"
+	writeFile(t, repo, relFile, b.String())
+
+	findings, parseErrs, err := testparity.FindDocReaderTests(repo, testparity.FindDocReadersOptions{
+		CollectParseErrors: true,
+	})
+	if err != nil {
+		t.Fatalf("FindDocReaderTests failed: %v", err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 findings on budget overflow, got %+v", findings)
+	}
+	wantErr := relFile + ": " + testparsers.DiscoveredOutputBudgetError
+	if len(parseErrs) != 1 || parseErrs[0] != wantErr {
+		t.Fatalf("FindDocReaderTests parseErrs = %q, want [%q]", parseErrs, wantErr)
+	}
+}
+
 func anyContains(items []string, needle string) bool {
 	for _, s := range items {
 		if strings.Contains(s, needle) {

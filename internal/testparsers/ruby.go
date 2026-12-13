@@ -169,9 +169,49 @@ type rbRegexVisit struct {
 }
 
 type rbDescribeNode struct {
-	parent *rbDescribeNode
-	name   string
-	seq    int
+	parent         *rbDescribeNode
+	name           string
+	seq            int
+	depth          int
+	totalNameBytes int
+}
+
+func rbPushDescribe(parent *rbDescribeNode, name string, seq int) *rbDescribeNode {
+	if parent == nil {
+		return &rbDescribeNode{
+			name:           name,
+			seq:            seq,
+			depth:          1,
+			totalNameBytes: len(name),
+		}
+	}
+	return &rbDescribeNode{
+		parent:         parent,
+		name:           name,
+		seq:            seq,
+		depth:          parent.depth + 1,
+		totalNameBytes: parent.totalNameBytes + len(name),
+	}
+}
+
+func rbDescribeJoinedLen(endDesc, braceDesc *rbDescribeNode, sepLen int) int {
+	depth := 0
+	totalBytes := 0
+	if endDesc != nil {
+		depth += endDesc.depth
+		totalBytes += endDesc.totalNameBytes
+	}
+	if braceDesc != nil {
+		depth += braceDesc.depth
+		totalBytes += braceDesc.totalNameBytes
+	}
+	if depth == 0 {
+		return 0
+	}
+	if sepLen <= 0 || depth <= 1 {
+		return totalBytes
+	}
+	return totalBytes + (depth-1)*sepLen
 }
 
 type rbEndScopeFrame struct {
@@ -185,10 +225,11 @@ type rbDescKey struct {
 }
 
 type rbRawLiteral struct {
-	endDesc   *rbDescribeNode
-	braceDesc *rbDescribeNode
-	clsScope  *ScopeNode
-	title     string
+	endDesc        *rbDescribeNode
+	braceDesc      *rbDescribeNode
+	clsScope       *ScopeNode
+	title          string
+	budgetReserved bool
 }
 
 func rbJoinDescribeScope(endDesc, braceDesc *rbDescribeNode) string {
@@ -196,10 +237,7 @@ func rbJoinDescribeScope(endDesc, braceDesc *rbDescribeNode) string {
 		return ""
 	}
 	if braceDesc == nil {
-		depth := 0
-		for cur := endDesc; cur != nil; cur = cur.parent {
-			depth++
-		}
+		depth := endDesc.depth
 		parts := make([]string, depth)
 		for cur := endDesc; cur != nil; cur = cur.parent {
 			depth--
@@ -208,10 +246,7 @@ func rbJoinDescribeScope(endDesc, braceDesc *rbDescribeNode) string {
 		return strings.Join(parts, " > ")
 	}
 	if endDesc == nil {
-		depth := 0
-		for cur := braceDesc; cur != nil; cur = cur.parent {
-			depth++
-		}
+		depth := braceDesc.depth
 		parts := make([]string, depth)
 		for cur := braceDesc; cur != nil; cur = cur.parent {
 			depth--
@@ -219,11 +254,11 @@ func rbJoinDescribeScope(endDesc, braceDesc *rbDescribeNode) string {
 		}
 		return strings.Join(parts, " > ")
 	}
-	var endNodes []*rbDescribeNode
+	endNodes := make([]*rbDescribeNode, 0, endDesc.depth)
 	for cur := endDesc; cur != nil; cur = cur.parent {
 		endNodes = append(endNodes, cur)
 	}
-	var braceNodes []*rbDescribeNode
+	braceNodes := make([]*rbDescribeNode, 0, braceDesc.depth)
 	for cur := braceDesc; cur != nil; cur = cur.parent {
 		braceNodes = append(braceNodes, cur)
 	}
@@ -1516,6 +1551,7 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 	inLoopHeader := false
 	loopHeaderLine := -1
 
+	budget := NewTestOutputBudget()
 	var rawLiterals []rbRawLiteral
 	dynamicCount := 0
 
@@ -1533,11 +1569,7 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 			if suiteName, ok := describeBlockIndices[i]; ok {
 				delete(describeBlockIndices, i)
 				nextDescSeq++
-				currentBraceDescribe = &rbDescribeNode{
-					parent: currentBraceDescribe,
-					name:   suiteName,
-					seq:    nextDescSeq,
-				}
+				currentBraceDescribe = rbPushDescribe(currentBraceDescribe, suiteName, nextDescSeq)
 			}
 			i++
 			continue
@@ -1579,11 +1611,7 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 			if suiteName, ok := describeBlockIndices[i]; ok {
 				delete(describeBlockIndices, i)
 				nextDescSeq++
-				currentEndDescribe = &rbDescribeNode{
-					parent: currentEndDescribe,
-					name:   suiteName,
-					seq:    nextDescSeq,
-				}
+				currentEndDescribe = rbPushDescribe(currentEndDescribe, suiteName, nextDescSeq)
 			}
 			i++
 			continue
@@ -1634,18 +1662,27 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 			if i+1 < total && tokens[i+1].Kind == TokIdent {
 				isSingleton := i+2 < total && tokens[i+2].Kind == TokPunct && tokens[i+2].Value == "."
 				if !isSingleton && strings.HasPrefix(tokens[i+1].Value, "test_") {
+					methodName := tokens[i+1].Value
 					if currentClass != nil {
+						if !budget.ReserveQualified(currentClass.JoinedLen(1), 1, len(methodName)) {
+							return ExceededOutputBudgetResult()
+						}
 						if classDotCache == nil {
 							classDotCache = make(map[*ScopeNode]string)
 						}
-						prefix, ok := classDotCache[currentClass]
-						if !ok {
-							prefix = currentClass.Join(".")
-							classDotCache[currentClass] = prefix
-						}
-						rawLiterals = append(rawLiterals, rbRawLiteral{title: prefix + "." + tokens[i+1].Value})
+						prefix := currentClass.JoinCached(".", classDotCache)
+						rawLiterals = append(rawLiterals, rbRawLiteral{
+							title:          prefix + "." + methodName,
+							budgetReserved: true,
+						})
 					} else {
-						rawLiterals = append(rawLiterals, rbRawLiteral{title: tokens[i+1].Value})
+						if !budget.Reserve(len(methodName)) {
+							return ExceededOutputBudgetResult()
+						}
+						rawLiterals = append(rawLiterals, rbRawLiteral{
+							title:          methodName,
+							budgetReserved: true,
+						})
 					}
 				}
 				i += 2
@@ -1819,6 +1856,9 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 	for _, item := range rawLiterals {
 		if titleCounts[item.title] > 1 {
 			if item.endDesc != nil || item.braceDesc != nil {
+				if !budget.ReserveQualified(rbDescribeJoinedLen(item.endDesc, item.braceDesc, 3), 3, len(item.title)) {
+					return ExceededOutputBudgetResult()
+				}
 				if descJoinCache == nil {
 					descJoinCache = make(map[rbDescKey]string)
 				}
@@ -1832,17 +1872,19 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 				continue
 			}
 			if item.clsScope != nil {
+				if !budget.ReserveQualified(item.clsScope.JoinedLen(3), 3, len(item.title)) {
+					return ExceededOutputBudgetResult()
+				}
 				if clsJoinCache == nil {
 					clsJoinCache = make(map[*ScopeNode]string)
 				}
-				prefix, ok := clsJoinCache[item.clsScope]
-				if !ok {
-					prefix = item.clsScope.Join(" > ")
-					clsJoinCache[item.clsScope] = prefix
-				}
+				prefix := item.clsScope.JoinCached(" > ", clsJoinCache)
 				literals = append(literals, prefix+" > "+item.title)
 				continue
 			}
+		}
+		if !item.budgetReserved && !budget.Reserve(len(item.title)) {
+			return ExceededOutputBudgetResult()
 		}
 		literals = append(literals, item.title)
 	}

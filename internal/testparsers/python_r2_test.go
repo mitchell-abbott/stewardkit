@@ -1,6 +1,8 @@
 package testparsers
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -537,6 +539,219 @@ func TestPyR2_R1_8_DiscoverAndScanPythonSource(t *testing.T) {
 		}
 		if disc.ParseError == "" || !strings.Contains(err.Error(), "Python syntax error:") {
 			t.Fatalf("expected Python syntax error in both disc and err: disc=%+v err=%v", disc, err)
+		}
+	})
+}
+
+func TestPyR2_R2_2_ChainedPostfixLinearTime(t *testing.T) {
+	t.Run("chained_open_50000_no_tmp", func(t *testing.T) {
+		src := "def test_chain():\n    x" + strings.Repeat(".open()", 50000) + "\n"
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_chain_open.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("50,000 chained .open() calls took too long: %v", elapsed)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("chained_open_50000_with_tmp", func(t *testing.T) {
+		src := "def test_chain(tmp_path):\n    x = tmp_path\n    x" + strings.Repeat(".open()", 50000) + "\n"
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_chain_open_tmp.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("50,000 chained .open() calls with tmp_path took too long: %v", elapsed)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("chained_read_text_50000_doc_ref", func(t *testing.T) {
+		src := "from pathlib import Path\ndef test_chain():\n    x = Path(\"README.md\")\n    x" + strings.Repeat(".read_text()", 50000) + "\n"
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_chain_read.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("50,000 chained .read_text() calls took too long: %v", elapsed)
+		}
+		if len(findings) != 1 || findings[0].Line != 4 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected 1 finding on line 4 README.md, got %+v", findings)
+		}
+	})
+
+	t.Run("chained_read_text_50000_with_tmp", func(t *testing.T) {
+		src := "def test_chain(tmp_path):\n    x = tmp_path / \"README.md\"\n    x" + strings.Repeat(".read_text()", 50000) + "\n"
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_chain_read_tmp.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("50,000 chained .read_text() calls with tmp_path took too long: %v", elapsed)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings for tmp_path chain, got %+v", findings)
+		}
+	})
+}
+
+func TestPyR2_R2_3_NestedFStringBoundedRelex(t *testing.T) {
+	t.Run("nested_126_fstrings_2mib_payload", func(t *testing.T) {
+		payload := "'" + strings.Repeat("a", 2<<20) + "'"
+		src := "x = " + strings.Repeat(`f"{`, 126) + payload + strings.Repeat(`}"`, 126) + "\n"
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_fstring_126.py")
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("126 nested f-strings wrapping 2 MiB payload took too long: %v", elapsed)
+		}
+		if err == nil || disc.ParseError == "" {
+			t.Fatalf("expected parse error for 126 nested f-strings, got err=%v disc=%+v", err, disc)
+		}
+		if !strings.Contains(disc.ParseError, "maximum f-string nesting depth exceeded") &&
+			!strings.Contains(disc.ParseError, "f-string complexity limit exceeded") {
+			t.Fatalf("unexpected error message: %q", disc.ParseError)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("nested_30_fstrings_1mib_payload", func(t *testing.T) {
+		payload := "'" + strings.Repeat("b", 1<<20) + "'"
+		src := "x = " + strings.Repeat(`f"{`, 30) + payload + strings.Repeat(`}"`, 30) + "\n"
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_fstring_30.py")
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("30 nested f-strings wrapping 1 MiB payload took too long: %v", elapsed)
+		}
+		if err == nil || disc.ParseError == "" {
+			t.Fatalf("expected complexity limit parse error for 30 nested f-strings wrapping 1 MiB, got err=%v disc=%+v", err, disc)
+		}
+		if !strings.Contains(disc.ParseError, "f-string complexity limit exceeded") {
+			t.Fatalf("expected f-string complexity limit exceeded error, got: %q", disc.ParseError)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("nested_33_fstrings_tiny_payload_depth_cap", func(t *testing.T) {
+		src := "x = " + strings.Repeat(`f"{`, 33) + "1" + strings.Repeat(`}"`, 33) + "\n"
+		res := DiscoverPythonTestsSource(src)
+		if res.ParseError == "" || !strings.Contains(res.ParseError, "maximum f-string nesting depth exceeded") {
+			t.Fatalf("expected maximum f-string nesting depth exceeded, got: %q", res.ParseError)
+		}
+	})
+
+	t.Run("valid_nested_2_to_4_levels_detect_doc_readers", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_valid_nested():",
+			`    a = f"{f'{Path("README.md").read_text()}'}"`,
+			`    b = f"{f"{f'{open("AGENTS.md").read()}'}"}"`,
+			`    c = f"{f"{f'{f"{Path('docs/intent.md').read_text()}"}'}"}"`,
+			`    d = f"{1, Path('docs/tests.md').read_text()}"`,
+			"    assert a and b and c and d",
+		}, "\n")
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_nested_ok.py")
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error for valid nested f-strings: err=%v parse=%s", err, disc.ParseError)
+		}
+		if !reflect.DeepEqual(disc.LiteralTests, []string{"test_valid_nested"}) {
+			t.Fatalf("expected [test_valid_nested], got %+v", disc.LiteralTests)
+		}
+		if len(findings) != 4 {
+			t.Fatalf("expected 4 findings, got %d: %+v", len(findings), findings)
+		}
+		want := []struct {
+			line int
+			ref  string
+		}{
+			{3, "README.md"},
+			{4, "AGENTS.md"},
+			{5, "docs/intent.md"},
+			{6, "docs/tests.md"},
+		}
+		for i, w := range want {
+			if findings[i].Line != w.line || findings[i].DocRef != w.ref {
+				t.Errorf("finding[%d] = (line %d, %q), want (line %d, %q)", i, findings[i].Line, findings[i].DocRef, w.line, w.ref)
+			}
+		}
+	})
+}
+
+func TestPyR3_DocReaderBudgetOverflowFailsClosed(t *testing.T) {
+	hugeName := strings.Repeat("A", 1<<20) // 1 MiB class name
+	const testCount = 50                   // ~50 MiB > 40 MiB MaxDiscoveredTestBytes
+
+	var b strings.Builder
+	b.Grow(len(hugeName) + testCount*40 + 128)
+	b.WriteString("from pathlib import Path\n")
+	b.WriteString("class Test")
+	b.WriteString(hugeName)
+	b.WriteString(":\n")
+	b.WriteString("    def test_doc_reader(self):\n")
+	b.WriteString(`        _ = Path("README.md").read_text()` + "\n")
+	for i := 0; i < testCount; i++ {
+		b.WriteString("    def test_m(self): pass\n")
+	}
+	src := b.String()
+	const relFile = "tests/test_budget_doc_reader.py"
+
+	t.Run("ScanPythonFileForDocReaders", func(t *testing.T) {
+		tmpPath := filepath.Join(t.TempDir(), "test_budget_doc_reader.py")
+		if err := os.WriteFile(tmpPath, []byte(src), 0o644); err != nil {
+			t.Fatalf("write temp python file: %v", err)
+		}
+		findings, err := ScanPythonFileForDocReaders(tmpPath, relFile)
+		if err == nil {
+			t.Fatalf("expected error on output budget overflow, got nil (findings=%+v)", findings)
+		}
+		if err.Error() != DiscoveredOutputBudgetError {
+			t.Fatalf("ScanPythonFileForDocReaders error = %q, want %q", err.Error(), DiscoveredOutputBudgetError)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings on budget overflow, got %d", len(findings))
+		}
+	})
+
+	t.Run("AllLanguageAdapters_0_CheckDocReadersSource", func(t *testing.T) {
+		adapter := AllLanguageAdapters[0]
+		if adapter.Name != "Python" {
+			t.Fatalf("AllLanguageAdapters[0].Name = %q, want %q", adapter.Name, "Python")
+		}
+		findings, err := adapter.CheckDocReadersSource(src, relFile)
+		if err == nil {
+			t.Fatalf("expected error on output budget overflow, got nil (findings=%+v)", findings)
+		}
+		if err.Error() != DiscoveredOutputBudgetError {
+			t.Fatalf("CheckDocReadersSource error = %q, want %q", err.Error(), DiscoveredOutputBudgetError)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings on budget overflow, got %d", len(findings))
+		}
+	})
+
+	t.Run("ScanPythonSourceForDocReaders_convenience_empty_slice", func(t *testing.T) {
+		findings := ScanPythonSourceForDocReaders(src, relFile)
+		if findings == nil || len(findings) != 0 {
+			t.Fatalf("expected empty non-nil findings slice on budget overflow, got %#v", findings)
 		}
 	})
 }

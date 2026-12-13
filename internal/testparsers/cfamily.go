@@ -532,13 +532,43 @@ func scanEscapedQuote(source string, start int, quote byte) (int, string, int) {
 	return n, source[start+1 : n], newlines
 }
 
-// cfLexerState caches failed homogeneous delimiter-run boundaries so adversarial
-// runs such as ####... (Swift) or $$$$... (C#) are scanned in O(N) total time.
+// cfLexerState caches failed delimiter-run and backtick EOL boundaries so
+// adversarial inputs such as ####... (Swift), $$$$... (C#), or single-line
+// Kotlin/Scala backtick runs are scanned in O(N) total time.
 type cfLexerState struct {
 	failedSwiftHashStart    int
 	failedSwiftHashEnd      int
 	failedCSharpDollarStart int
 	failedCSharpDollarEnd   int
+	noCloseBacktickUntil    int
+}
+
+// cfFindCloseBacktickOnLine scans forward from openPos+1 on the same line to
+// locate the closing '`' of a Kotlin/Scala backtick identifier in linear time.
+// If no closing '`' exists before '\n' or EOF, it records the scanned boundary
+// in st.noCloseBacktickUntil so subsequent checks before that boundary return
+// immediately in O(1).
+func cfFindCloseBacktickOnLine(source string, openPos int, st *cfLexerState) (int, bool) {
+	if st != nil && openPos < st.noCloseBacktickUntil {
+		return -1, false
+	}
+	n := len(source)
+	for j := openPos + 1; j < n; j++ {
+		c := source[j]
+		if c == '`' {
+			return j, true
+		}
+		if c == '\n' {
+			if st != nil {
+				st.noCloseBacktickUntil = j
+			}
+			return -1, false
+		}
+	}
+	if st != nil {
+		st.noCloseBacktickUntil = n
+	}
+	return -1, false
 }
 
 type cfScanFrameKind uint8
@@ -836,12 +866,8 @@ func cfTryEnterNestedString(
 	}
 
 	if cfg.BacktickIdentifiers && ch == '`' {
-		lineEnd := n
-		if relNL := strings.IndexByte(source[start+1:], '\n'); relNL != -1 {
-			lineEnd = start + 1 + relNL
-		}
-		if relEnd := strings.IndexByte(source[start+1:lineEnd], '`'); relEnd != -1 {
-			return start + 1 + relEnd + 1, 0, cfScanFrame{}, false, true
+		if closePos, ok := cfFindCloseBacktickOnLine(source, start, st); ok {
+			return closePos + 1, 0, cfScanFrame{}, false, true
 		}
 	}
 
@@ -2046,14 +2072,9 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 
 		// Kotlin / Scala backtick identifier `ident with spaces`
 		if cfg.BacktickIdentifiers && ch == '`' {
-			lineEnd := n
-			if relNL := strings.IndexByte(source[i+1:], '\n'); relNL != -1 {
-				lineEnd = i + 1 + relNL
-			}
-			if relEnd := strings.IndexByte(source[i+1:lineEnd], '`'); relEnd != -1 {
-				end := i + 1 + relEnd
-				tokens = append(tokens, Token{Kind: TokBacktickIdent, Value: source[i+1 : end], Line: line})
-				i = end + 1
+			if closePos, ok := cfFindCloseBacktickOnLine(source, i, st); ok {
+				tokens = append(tokens, Token{Kind: TokBacktickIdent, Value: source[i+1 : closePos], Line: line})
+				i = closePos + 1
 				continue
 			}
 			tokens = append(tokens, Token{Kind: TokPunct, Value: "`", Line: line})

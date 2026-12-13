@@ -237,11 +237,18 @@ func DiscoverCOBOLTestsSource(source string) DiscoveredFileTests {
 		titleCounts[entry.title]++
 	}
 
+	budget := NewTestOutputBudget()
 	literals := make([]string, 0, len(rawLiterals))
 	for _, entry := range rawLiterals {
 		if titleCounts[entry.title] > 1 && entry.suite != "" {
+			if !budget.ReserveQualified(len(entry.suite), 3, len(entry.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			literals = append(literals, entry.suite+" > "+entry.title)
 		} else {
+			if !budget.Reserve(len(entry.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			literals = append(literals, entry.title)
 		}
 	}

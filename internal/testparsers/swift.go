@@ -319,7 +319,7 @@ func swiftFuncReturnsVoid(tokens []Token, afterParams int, parenMatch map[int]in
 
 type swiftTypeEntry struct {
 	depth    int
-	name     string
+	scope    *ScopeNode
 	isXCTest bool
 	nodeID   int
 }
@@ -354,6 +354,8 @@ func DiscoverSwiftTestsSource(source string) DiscoveredFileTests {
 
 	braceDepth := 0
 	var typeStack []swiftTypeEntry
+	prefixCache := make(map[*ScopeNode]string)
+	budget := NewTestOutputBudget()
 	typeOpenBraces := make(map[int]swiftOpenBraceEntry)
 	knownXCTestClasses := map[string]bool{"XCTestCase": true}
 	// O(1)-per-node prefix trie for qualified nested XCTestCase class lookup (root = 0)
@@ -373,9 +375,13 @@ func DiscoverSwiftTestsSource(source string) DiscoveredFileTests {
 			braceDepth++
 			if entry, ok := typeOpenBraces[i]; ok {
 				delete(typeOpenBraces, i)
+				var parentScope *ScopeNode
+				if len(typeStack) > 0 {
+					parentScope = typeStack[len(typeStack)-1].scope
+				}
 				typeStack = append(typeStack, swiftTypeEntry{
 					depth:    braceDepth,
-					name:     entry.name,
+					scope:    PushScope(parentScope, entry.name),
 					isXCTest: entry.isXCTest,
 					nodeID:   entry.nodeID,
 				})
@@ -546,13 +552,15 @@ func DiscoverSwiftTestsSource(source string) DiscoveredFileTests {
 						!isStatic
 					if isSwiftTesting || isXCTest {
 						if len(typeStack) > 0 {
-							parts := make([]string, 0, len(typeStack)+1)
-							for _, entry := range typeStack {
-								parts = append(parts, entry.name)
+							scope := typeStack[len(typeStack)-1].scope
+							if !budget.ReserveQualified(scope.JoinedLen(1), 1, len(funcName)) {
+								return ExceededOutputBudgetResult()
 							}
-							parts = append(parts, funcName)
-							found = append(found, strings.Join(parts, "."))
+							found = append(found, scope.JoinCached(".", prefixCache)+"."+funcName)
 						} else {
+							if !budget.Reserve(len(funcName)) {
+								return ExceededOutputBudgetResult()
+							}
 							found = append(found, funcName)
 						}
 					}

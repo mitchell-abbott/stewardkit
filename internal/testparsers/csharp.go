@@ -347,11 +347,6 @@ func csScanMethodAfterTestAttr(tokens []Token, startIdx int, dt *DelimTable) (st
 	return "", false, pos
 }
 
-type csTypeEntry struct {
-	depth int
-	name  string
-}
-
 // DiscoverCSharpTests extracts xUnit, NUnit, and MSTest attributed test methods
 // from the C# test file at path.
 func DiscoverCSharpTests(path string) (DiscoveredFileTests, error) {
@@ -370,7 +365,10 @@ func DiscoverCSharpTestsSource(source string) DiscoveredFileTests {
 	dt := PrecomputeDelims(tokens)
 
 	braceDepth := 0
-	var typeStack []csTypeEntry
+	var typeDepths []int
+	var typeScope *ScopeNode
+	prefixCache := make(map[*ScopeNode]string)
+	budget := NewTestOutputBudget()
 	typeOpenBraces := make(map[int]string)
 	afterAttrList := false
 	found := []string{}
@@ -383,7 +381,8 @@ func DiscoverCSharpTestsSource(source string) DiscoveredFileTests {
 			braceDepth++
 			if tname, ok := typeOpenBraces[i]; ok {
 				delete(typeOpenBraces, i)
-				typeStack = append(typeStack, csTypeEntry{depth: braceDepth, name: tname})
+				typeDepths = append(typeDepths, braceDepth)
+				typeScope = PushScope(typeScope, tname)
 			}
 			afterAttrList = false
 			i++
@@ -391,8 +390,11 @@ func DiscoverCSharpTestsSource(source string) DiscoveredFileTests {
 		}
 
 		if tk.Kind == TokPunct && tk.Value == "}" {
-			if len(typeStack) > 0 && typeStack[len(typeStack)-1].depth == braceDepth {
-				typeStack = typeStack[:len(typeStack)-1]
+			if len(typeDepths) > 0 && typeDepths[len(typeDepths)-1] == braceDepth {
+				typeDepths = typeDepths[:len(typeDepths)-1]
+				if typeScope != nil {
+					typeScope = typeScope.Parent
+				}
 			}
 			if braceDepth > 0 {
 				braceDepth--
@@ -404,7 +406,7 @@ func DiscoverCSharpTestsSource(source string) DiscoveredFileTests {
 
 		// Track `class` / `record [class|struct]` / `struct` declarations
 		if tk.Kind == TokIdent && csTypeKeywords[tk.Value] &&
-			(len(typeStack) == 0 || typeStack[len(typeStack)-1].depth == braceDepth) &&
+			(len(typeDepths) == 0 || typeDepths[len(typeDepths)-1] == braceDepth) &&
 			csIsTypeDeclContext(tokens, i) {
 			nameIdx := i + 1
 			if tk.Value == "record" &&
@@ -429,7 +431,7 @@ func DiscoverCSharpTestsSource(source string) DiscoveredFileTests {
 		// Attribute list `[...]` (only at member/top-level depth, never array indexing `arr[i]`)
 		if tk.Kind == TokPunct && tk.Value == "[" {
 			if afterAttr, ok := dt.SkipBalanced(tokens, i, "["); ok {
-				atMemberDepth := len(typeStack) == 0 || typeStack[len(typeStack)-1].depth == braceDepth
+				atMemberDepth := len(typeDepths) == 0 || typeDepths[len(typeDepths)-1] == braceDepth
 				prevIsIndexing := !afterAttrList && i > 0 &&
 					(tokens[i-1].Kind == TokIdent ||
 						(tokens[i-1].Kind == TokPunct && (tokens[i-1].Value == ")" || tokens[i-1].Value == "]")))
@@ -437,14 +439,15 @@ func DiscoverCSharpTestsSource(source string) DiscoveredFileTests {
 					if csAttributeListHasTestAttr(tokens, i, afterAttr, dt) {
 						methodName, foundMethod, nextPos := csScanMethodAfterTestAttr(tokens, afterAttr, dt)
 						if foundMethod {
-							if len(typeStack) > 0 {
-								parts := make([]string, 0, len(typeStack)+1)
-								for _, entry := range typeStack {
-									parts = append(parts, entry.name)
+							if typeScope != nil {
+								if !budget.ReserveQualified(typeScope.JoinedLen(1), 1, len(methodName)) {
+									return ExceededOutputBudgetResult()
 								}
-								parts = append(parts, methodName)
-								found = append(found, strings.Join(parts, "."))
+								found = append(found, typeScope.JoinCached(".", prefixCache)+"."+methodName)
 							} else {
+								if !budget.Reserve(len(methodName)) {
+									return ExceededOutputBudgetResult()
+								}
 								found = append(found, methodName)
 							}
 							afterAttrList = false

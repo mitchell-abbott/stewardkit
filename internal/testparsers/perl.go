@@ -118,8 +118,9 @@ type plBraceEntry struct {
 }
 
 type plRawLiteral struct {
-	suite *ScopeNode
-	title string
+	suite          *ScopeNode
+	title          string
+	budgetReserved bool
 }
 
 // IsPerlTestFile reports whether path is a Perl test file (*.t).
@@ -990,6 +991,7 @@ func DiscoverPerlTestsSource(source string) DiscoveredFileTests {
 	subtestOpenBraces := make(map[int]string)
 	packageOpenBraces := make(map[int]string)
 	currentPackage := ""
+	budget := NewTestOutputBudget()
 	var rawLiterals []plRawLiteral
 	dynamicCount := 0
 	var enclosingScope []int
@@ -1120,11 +1122,23 @@ func DiscoverPerlTestsSource(source string) DiscoveredFileTests {
 					scan++
 				}
 				if isTestSub && !isLifecycle {
-					qual := subName
 					if currentPackage != "" {
-						qual = currentPackage + "." + subName
+						if !budget.ReserveQualified(len(currentPackage), 1, len(subName)) {
+							return ExceededOutputBudgetResult()
+						}
+						rawLiterals = append(rawLiterals, plRawLiteral{
+							title:          currentPackage + "." + subName,
+							budgetReserved: true,
+						})
+					} else {
+						if !budget.Reserve(len(subName)) {
+							return ExceededOutputBudgetResult()
+						}
+						rawLiterals = append(rawLiterals, plRawLiteral{
+							title:          subName,
+							budgetReserved: true,
+						})
 					}
-					rawLiterals = append(rawLiterals, plRawLiteral{title: qual})
 				}
 				i = scan
 				continue
@@ -1260,16 +1274,18 @@ func DiscoverPerlTestsSource(source string) DiscoveredFileTests {
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
 		if titleCounts[item.title] > 1 && item.suite != nil {
+			if !budget.ReserveQualified(item.suite.JoinedLen(3), 3, len(item.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			if joinedSuites == nil {
 				joinedSuites = make(map[*ScopeNode]string)
 			}
-			prefix, ok := joinedSuites[item.suite]
-			if !ok {
-				prefix = item.suite.Join(" > ")
-				joinedSuites[item.suite] = prefix
-			}
+			prefix := item.suite.JoinCached(" > ", joinedSuites)
 			literals = append(literals, prefix+" > "+item.title)
 		} else {
+			if !item.budgetReserved && !budget.Reserve(len(item.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			literals = append(literals, item.title)
 		}
 	}

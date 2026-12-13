@@ -873,20 +873,23 @@ func DiscoverPowerShellTestsSource(source string) DiscoveredFileTests {
 		titleCounts[entry.title]++
 	}
 
+	budget := NewTestOutputBudget()
 	var joinedSuites map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, entry := range rawLiterals {
 		if titleCounts[entry.title] > 1 && entry.suite != nil {
+			if !budget.ReserveQualified(entry.suite.JoinedLen(3), 3, len(entry.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			if joinedSuites == nil {
 				joinedSuites = make(map[*ScopeNode]string)
 			}
-			prefix, ok := joinedSuites[entry.suite]
-			if !ok {
-				prefix = entry.suite.Join(" > ")
-				joinedSuites[entry.suite] = prefix
-			}
+			prefix := entry.suite.JoinCached(" > ", joinedSuites)
 			literals = append(literals, prefix+" > "+entry.title)
 		} else {
+			if !budget.Reserve(len(entry.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			literals = append(literals, entry.title)
 		}
 	}

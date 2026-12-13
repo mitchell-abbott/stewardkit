@@ -476,6 +476,14 @@ func shouldPruneIgnoredDir(relDirPosix string, ignoreGlobs []string) bool {
 		if pattern == "" || strings.HasPrefix(pattern, "/") {
 			continue
 		}
+		trimmed := strings.TrimRight(pattern, "/")
+		// Consecutive slashes in a pattern (e.g. "tests//**", "tests///**",
+		// "a/**//**") split into empty segments in posixPathMatch and require
+		// literal "//" in fnmatchMatch, which never match normalized relative
+		// paths — never prune directories on such globs.
+		if trimmed == "" || strings.Contains(trimmed, "//") {
+			continue
+		}
 		// 1. fnmatchMatch with a trailing '*' matches normDir -> also matches
 		//    normDir + "/" + anyDescendant because fnmatch '*' crosses '/'.
 		if strings.HasSuffix(pattern, "*") && fnmatchMatch(normDir, pattern) {
@@ -501,7 +509,6 @@ func shouldPruneIgnoredDir(relDirPosix string, ignoreGlobs []string) bool {
 		// 4. PurePosixPath.match with trailing "/**" (ignoring trailing slashes,
 		//    matching posixPathMatch) matches normDir + "/" + anyDescendant
 		//    whenever prefix matches normDir via posixPathMatch.
-		trimmed := strings.TrimRight(pattern, "/")
 		if trimmed == "**" {
 			return true
 		}
@@ -509,6 +516,9 @@ func shouldPruneIgnoredDir(relDirPosix string, ignoreGlobs []string) bool {
 			prefix := trimmed
 			for strings.HasSuffix(prefix, "/**") {
 				prefix = strings.TrimSuffix(prefix, "/**")
+			}
+			if strings.HasSuffix(prefix, "/") {
+				continue
 			}
 			if prefix == "" || prefix == "**" {
 				return true
@@ -793,7 +803,7 @@ func formatParserError(relFile, langName string, err error) string {
 		return fmt.Sprintf("%s: unable to decode UTF-8: %v", relFile, err)
 	}
 	msg := err.Error()
-	if strings.HasPrefix(msg, langName+" syntax error:") {
+	if msg == testparsers.DiscoveredOutputBudgetError || strings.HasPrefix(msg, langName+" syntax error:") {
 		return fmt.Sprintf("%s: %s", relFile, msg)
 	}
 	return fmt.Sprintf("%s: unable to read file: %v", relFile, err)

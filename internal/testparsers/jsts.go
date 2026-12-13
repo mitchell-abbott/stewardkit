@@ -813,20 +813,23 @@ func DiscoverJSTestsSource(source string) DiscoveredFileTests {
 		titleCounts[item.title]++
 	}
 
+	budget := NewTestOutputBudget()
 	var scopePrefix map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
 		if titleCounts[item.title] > 1 && item.scope != nil {
+			if !budget.ReserveQualified(item.scope.JoinedLen(3), 3, len(item.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			if scopePrefix == nil {
 				scopePrefix = make(map[*ScopeNode]string)
 			}
-			prefix, ok := scopePrefix[item.scope]
-			if !ok {
-				prefix = item.scope.Join(" > ")
-				scopePrefix[item.scope] = prefix
-			}
+			prefix := item.scope.JoinCached(" > ", scopePrefix)
 			literals = append(literals, prefix+" > "+item.title)
 		} else {
+			if !budget.Reserve(len(item.title)) {
+				return ExceededOutputBudgetResult()
+			}
 			literals = append(literals, item.title)
 		}
 	}

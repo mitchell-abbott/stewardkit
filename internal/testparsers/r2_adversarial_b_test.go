@@ -400,3 +400,188 @@ func TestR2AdversarialGroupB_VBNetAndSQLLinearTime(t *testing.T) {
 		}
 	})
 }
+
+func assertBudgetExceeded(t *testing.T, res DiscoveredFileTests) {
+	t.Helper()
+	if res.ParseError != DiscoveredOutputBudgetError {
+		t.Fatalf("expected ParseError=%q, got %q (literals=%d)", DiscoveredOutputBudgetError, res.ParseError, len(res.LiteralTests))
+	}
+	if len(res.LiteralTests) != 0 {
+		t.Fatalf("expected 0 literals on budget error, got %d", len(res.LiteralTests))
+	}
+}
+
+func TestR2AdversarialGroupB_OutputBudgetDeepNestedSuites(t *testing.T) {
+	const depth = 5000
+	const dups = 2500
+
+	t.Run("jsts_5k_nested_2500_dup", func(t *testing.T) {
+		src := strings.Repeat(`describe("a", () => {`+"\n", depth) +
+			strings.Repeat(`it("t", () => {});`+"\n", dups) +
+			strings.Repeat("});\n", depth)
+		assertBudgetExceeded(t, DiscoverJSTestsSource(src))
+	})
+
+	t.Run("dart_5k_nested_2500_dup", func(t *testing.T) {
+		src := strings.Repeat(`group("a", () {`+"\n", depth) +
+			strings.Repeat(`test("t", () {});`+"\n", dups) +
+			strings.Repeat("});\n", depth)
+		assertBudgetExceeded(t, DiscoverDartTestsSource(src))
+	})
+
+	t.Run("r_lang_5k_nested_2500_dup", func(t *testing.T) {
+		src := strings.Repeat(`describe("a", {`+"\n", depth) +
+			strings.Repeat(`it("t", {})`+"\n", dups) +
+			strings.Repeat("})\n", depth)
+		assertBudgetExceeded(t, DiscoverRTestsSource(src))
+	})
+
+	t.Run("elixir_5k_nested_2500_dup", func(t *testing.T) {
+		src := strings.Repeat("describe \"a\" do\n", depth) +
+			strings.Repeat("test \"t\" do :ok end\n", dups) +
+			strings.Repeat("end\n", depth)
+		assertBudgetExceeded(t, DiscoverElixirTestsSource(src))
+	})
+
+	t.Run("powershell_5k_nested_2500_dup", func(t *testing.T) {
+		src := strings.Repeat("Describe 'a' {\n", depth) +
+			strings.Repeat("It 't' { $true }\n", dups) +
+			strings.Repeat("}\n", depth)
+		assertBudgetExceeded(t, DiscoverPowerShellTestsSource(src))
+	})
+
+	t.Run("lua_5k_nested_2500_dup", func(t *testing.T) {
+		src := strings.Repeat("describe('a', function()\n", depth) +
+			strings.Repeat("it('t', function() end)\n", dups) +
+			strings.Repeat("end)\n", depth)
+		assertBudgetExceeded(t, DiscoverLuaTestsSource(src))
+	})
+
+	t.Run("perl_subtest_5k_nested_2500_dup", func(t *testing.T) {
+		src := strings.Repeat("subtest 'a' => sub {\n", depth) +
+			strings.Repeat("subtest 't' => sub { ok(1); };\n", dups) +
+			strings.Repeat("};\n", depth)
+		assertBudgetExceeded(t, DiscoverPerlTestsSource(src))
+	})
+
+	t.Run("ruby_rspec_do_5k_nested_2500_dup", func(t *testing.T) {
+		src := strings.Repeat("describe 'a' do\n", depth) +
+			strings.Repeat("it 't' do end\n", dups) +
+			strings.Repeat("end\n", depth)
+		assertBudgetExceeded(t, DiscoverRubyTestsSource(src))
+	})
+
+	t.Run("ruby_rspec_interleaved_do_brace_5k_nested_2500_dup", func(t *testing.T) {
+		src := strings.Repeat("describe 'a' do\ncontext 'b' {\n", depth/2) +
+			strings.Repeat("it 't' do end\n", dups) +
+			strings.Repeat("}\nend\n", depth/2)
+		assertBudgetExceeded(t, DiscoverRubyTestsSource(src))
+	})
+
+	t.Run("ruby_minitest_5k_nested_classes_5k_methods", func(t *testing.T) {
+		src := strings.Repeat("class A\n", depth) +
+			strings.Repeat("def test_t; end\n", 5000) +
+			strings.Repeat("end\n", depth)
+		assertBudgetExceeded(t, DiscoverRubyTestsSource(src))
+	})
+
+	t.Run("ruby_rails_test_5k_nested_classes_2500_dup", func(t *testing.T) {
+		src := strings.Repeat("class A\n", depth) +
+			strings.Repeat("test 't' do end\n", dups) +
+			strings.Repeat("end\n", depth)
+		assertBudgetExceeded(t, DiscoverRubyTestsSource(src))
+	})
+
+	t.Run("ruby_describe_joined_len_exact_parity", func(t *testing.T) {
+		var endDesc *rbDescribeNode
+		var braceDesc *rbDescribeNode
+		if got := rbDescribeJoinedLen(nil, nil, 3); got != 0 {
+			t.Fatalf("empty joined len = %d, want 0", got)
+		}
+		endDesc = rbPushDescribe(endDesc, "Outer", 1)
+		if got, want := rbDescribeJoinedLen(endDesc, nil, 3), len(rbJoinDescribeScope(endDesc, nil)); got != want {
+			t.Fatalf("end-only len = %d, want %d", got, want)
+		}
+		braceDesc = rbPushDescribe(braceDesc, "Mid", 2)
+		if got, want := rbDescribeJoinedLen(nil, braceDesc, 3), len(rbJoinDescribeScope(nil, braceDesc)); got != want {
+			t.Fatalf("brace-only len = %d, want %d", got, want)
+		}
+		endDesc = rbPushDescribe(endDesc, "Inner", 3)
+		braceDesc = rbPushDescribe(braceDesc, "Leaf", 4)
+		if got, want := rbDescribeJoinedLen(endDesc, braceDesc, 3), len(rbJoinDescribeScope(endDesc, braceDesc)); got != want {
+			t.Fatalf("interleaved len = %d, want %d", got, want)
+		}
+	})
+}
+
+func TestR2AdversarialGroupB_OutputBudgetLargeSuiteTitle(t *testing.T) {
+	bigSuite := strings.Repeat("s", 1024*1024) // 1 MiB
+	const dups = 50
+
+	t.Run("jsts_1mib_suite_50_dup", func(t *testing.T) {
+		src := "describe(\"" + bigSuite + "\", () => {\n" +
+			strings.Repeat("it(\"dup\", () => {});\n", dups) +
+			"});\n"
+		assertBudgetExceeded(t, DiscoverJSTestsSource(src))
+	})
+
+	t.Run("ruby_rspec_1mib_suite_50_dup", func(t *testing.T) {
+		src := "describe '" + bigSuite + "' do\n" +
+			strings.Repeat("it 'dup' do end\n", dups) +
+			"end\n"
+		assertBudgetExceeded(t, DiscoverRubyTestsSource(src))
+	})
+
+	t.Run("ruby_shared_minitest_and_rspec_budget", func(t *testing.T) {
+		bigClass := "C" + strings.Repeat("a", 1024*1024)
+		var over strings.Builder
+		over.WriteString("class " + bigClass + "\n")
+		for i := 0; i < 25; i++ {
+			fmt.Fprintf(&over, "  def test_m%d; end\n", i)
+		}
+		over.WriteString("end\n")
+		over.WriteString("describe '" + bigSuite + "' do\n")
+		over.WriteString(strings.Repeat("  it 'dup' do end\n", 20))
+		over.WriteString("end\n")
+		assertBudgetExceeded(t, DiscoverRubyTestsSource(over.String()))
+
+		var under strings.Builder
+		under.WriteString("class " + bigClass + "\n")
+		for i := 0; i < 5; i++ {
+			fmt.Fprintf(&under, "  def test_m%d; end\n", i)
+		}
+		under.WriteString("end\n")
+		under.WriteString("describe '" + bigSuite + "' do\n")
+		under.WriteString(strings.Repeat("  it 'dup' do end\n", 5))
+		under.WriteString("end\n")
+		res := DiscoverRubyTestsSource(under.String())
+		if res.ParseError != "" {
+			t.Fatalf("expected under-budget Ruby file to succeed, got ParseError=%q", res.ParseError)
+		}
+		if len(res.LiteralTests) != 10 {
+			t.Fatalf("expected 10 tests under budget, got %d", len(res.LiteralTests))
+		}
+	})
+
+	t.Run("perl_test_class_1mib_package_50_subs", func(t *testing.T) {
+		bigPkg := "P" + strings.Repeat("a", 1024*1024)
+		var sb strings.Builder
+		sb.WriteString("package " + bigPkg + ";\n")
+		for i := 0; i < dups; i++ {
+			fmt.Fprintf(&sb, "sub test_%d : Test { ok(1); }\n", i)
+		}
+		assertBudgetExceeded(t, DiscoverPerlTestsSource(sb.String()))
+	})
+
+	t.Run("cobol_1mib_suite_50_dup", func(t *testing.T) {
+		src := "TESTSUITE '" + bigSuite + "'\n" +
+			strings.Repeat("TESTCASE 'dup'\n", dups)
+		assertBudgetExceeded(t, DiscoverCOBOLTestsSource(src))
+	})
+
+	t.Run("helm_1mib_suite_50_dup", func(t *testing.T) {
+		src := "suite: " + bigSuite + "\ntests:\n" +
+			strings.Repeat("  - it: dup\n", dups)
+		assertBudgetExceeded(t, DiscoverHelmTestsSource(src))
+	})
+}

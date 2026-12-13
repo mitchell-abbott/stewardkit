@@ -129,11 +129,6 @@ func rustIsTestAttribute(tokens []Token, lbracketIdx, closeAfter int) bool {
 	return rustExactMacroNames[last]
 }
 
-type rustModEntry struct {
-	depth int
-	name  string
-}
-
 // DiscoverRustTests extracts Rust test functions decorated with test attributes,
 // qualified by enclosing inline mod blocks.
 func DiscoverRustTests(path string) (DiscoveredFileTests, error) {
@@ -151,7 +146,10 @@ func DiscoverRustTestsSource(source string) DiscoveredFileTests {
 	dt := PrecomputeDelims(tokens)
 
 	braceDepth := 0
-	var modStack []rustModEntry
+	var modDepths []int
+	var modScope *ScopeNode
+	prefixCache := make(map[*ScopeNode]string)
+	budget := NewTestOutputBudget()
 	pendingModName := ""
 	hasPendingMod := false
 	hasTestAttr := false
@@ -195,7 +193,8 @@ func DiscoverRustTestsSource(source string) DiscoveredFileTests {
 		if tk.Kind == TokPunct && tk.Value == "{" {
 			braceDepth++
 			if hasPendingMod {
-				modStack = append(modStack, rustModEntry{depth: braceDepth, name: pendingModName})
+				modDepths = append(modDepths, braceDepth)
+				modScope = PushScope(modScope, pendingModName)
 				pendingModName = ""
 				hasPendingMod = false
 			}
@@ -205,8 +204,11 @@ func DiscoverRustTestsSource(source string) DiscoveredFileTests {
 		}
 
 		if tk.Kind == TokPunct && tk.Value == "}" {
-			if len(modStack) > 0 && modStack[len(modStack)-1].depth == braceDepth {
-				modStack = modStack[:len(modStack)-1]
+			if len(modDepths) > 0 && modDepths[len(modDepths)-1] == braceDepth {
+				modDepths = modDepths[:len(modDepths)-1]
+				if modScope != nil {
+					modScope = modScope.Parent
+				}
 			}
 			if braceDepth > 0 {
 				braceDepth--
@@ -244,14 +246,15 @@ func DiscoverRustTestsSource(source string) DiscoveredFileTests {
 				}
 				if scan < total && tokens[scan].Kind == TokPunct && tokens[scan].Value == "(" {
 					if hasTestAttr && attrBraceDepth == braceDepth {
-						if len(modStack) > 0 {
-							parts := make([]string, 0, len(modStack)+1)
-							for _, m := range modStack {
-								parts = append(parts, m.name)
+						if modScope != nil {
+							if !budget.ReserveQualified(modScope.JoinedLen(1), 1, len(fnName)) {
+								return ExceededOutputBudgetResult()
 							}
-							parts = append(parts, fnName)
-							found = append(found, strings.Join(parts, "."))
+							found = append(found, modScope.JoinCached(".", prefixCache)+"."+fnName)
 						} else {
+							if !budget.Reserve(len(fnName)) {
+								return ExceededOutputBudgetResult()
+							}
 							found = append(found, fnName)
 						}
 					}

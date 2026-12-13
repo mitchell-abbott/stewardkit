@@ -2,6 +2,7 @@ package testparsers
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -185,6 +186,150 @@ func TestSharedR2ScopeNode(t *testing.T) {
 	}
 	if len(cur.Path()) != 10000 {
 		t.Fatalf("deep ScopeNode.Path() len = %d, want 10000", len(cur.Path()))
+	}
+	if cur.Depth != 10000 || cur.TotalNameBytes != 10000 {
+		t.Errorf("deep ScopeNode metadata = (Depth:%d, TotalNameBytes:%d), want (10000, 10000)", cur.Depth, cur.TotalNameBytes)
+	}
+	if got := cur.JoinedLen(3); got != 10000+9999*3 {
+		t.Errorf("deep ScopeNode.JoinedLen(3) = %d, want %d", got, 10000+9999*3)
+	}
+}
+
+func TestSharedR2ScopeNodeJoinedLenAndCache(t *testing.T) {
+	var nilScope *ScopeNode
+	if got := nilScope.JoinedLen(2); got != 0 {
+		t.Errorf("nil ScopeNode.JoinedLen(2) = %d, want 0", got)
+	}
+	cache := make(map[*ScopeNode]string)
+	if got := nilScope.JoinCached("::", cache); got != "" {
+		t.Errorf("nil ScopeNode.JoinCached = %q, want empty", got)
+	}
+	if len(cache) != 0 {
+		t.Errorf("nil ScopeNode.JoinCached mutated cache: %v", cache)
+	}
+
+	root := PushScope(nil, "Outer")
+	mid := PushScope(root, "Middle")
+	leaf := PushScope(mid, "Leaf")
+
+	for _, sep := range []string{"", ".", "::", " > "} {
+		for _, node := range []*ScopeNode{root, mid, leaf} {
+			want := node.Join(sep)
+			if got := node.JoinedLen(len(sep)); got != len(want) {
+				t.Errorf("JoinedLen(%d) for %q = %d, want %d", len(sep), want, got, len(want))
+			}
+		}
+	}
+	if got := leaf.JoinedLen(-5); got != leaf.TotalNameBytes {
+		t.Errorf("JoinedLen(-5) = %d, want %d", got, leaf.TotalNameBytes)
+	}
+
+	// Empty-name scopes: JoinedLen still counts separators between empty segments.
+	emptyRoot := PushScope(nil, "")
+	emptyChild := PushScope(emptyRoot, "")
+	if got := emptyRoot.JoinedLen(2); got != 0 {
+		t.Errorf("emptyRoot.JoinedLen(2) = %d, want 0", got)
+	}
+	if got := emptyChild.JoinedLen(2); got != 2 {
+		t.Errorf("emptyChild.JoinedLen(2) = %d, want 2", got)
+	}
+
+	// JoinCached with nil cache must not panic.
+	if got := leaf.JoinCached(" > ", nil); got != "Outer > Middle > Leaf" {
+		t.Errorf("JoinCached(nil cache) = %q, want %q", got, "Outer > Middle > Leaf")
+	}
+
+	// JoinCached populates and reuses cache entries (including empty string).
+	if got := leaf.JoinCached(" > ", cache); got != "Outer > Middle > Leaf" {
+		t.Errorf("JoinCached first call = %q", got)
+	}
+	if cache[leaf] != "Outer > Middle > Leaf" {
+		t.Errorf("cache[leaf] = %q, want %q", cache[leaf], "Outer > Middle > Leaf")
+	}
+	// Mutate cache entry to prove subsequent JoinCached returns cached value without recomputing.
+	cache[leaf] = "cached-sentinel"
+	if got := leaf.JoinCached(" > ", cache); got != "cached-sentinel" {
+		t.Errorf("JoinCached cached call = %q, want cached-sentinel", got)
+	}
+	if got := emptyRoot.JoinCached("::", cache); got != "" {
+		t.Errorf("emptyRoot.JoinCached = %q, want empty", got)
+	}
+	if _, ok := cache[emptyRoot]; !ok {
+		t.Errorf("emptyRoot should be stored in cache")
+	}
+}
+
+func TestSharedR2TestOutputBudget(t *testing.T) {
+	b := NewTestOutputBudget()
+	if b.Used != 0 || b.Limit != int(MaxDiscoveredTestBytes) {
+		t.Fatalf("NewTestOutputBudget() = %+v, want Used=0 Limit=%d", b, MaxDiscoveredTestBytes)
+	}
+	if MaxDiscoveredTestBytes != 4*MaxParserReadBytes {
+		t.Errorf("MaxDiscoveredTestBytes = %d, want %d", MaxDiscoveredTestBytes, 4*MaxParserReadBytes)
+	}
+
+	small := TestOutputBudget{Limit: 100}
+	if !small.Reserve(0) || small.Used != 0 {
+		t.Errorf("Reserve(0) failed or mutated Used: %+v", small)
+	}
+	if small.Reserve(-1) || small.Used != 0 {
+		t.Errorf("Reserve(-1) should fail without mutating Used: %+v", small)
+	}
+	if !small.Reserve(60) || small.Used != 60 {
+		t.Errorf("Reserve(60) = %+v, want Used=60", small)
+	}
+	if small.Reserve(41) || small.Used != 60 {
+		t.Errorf("Reserve(41) should fail without mutating Used: %+v", small)
+	}
+	if small.Reserve(math.MaxInt) || small.Used != 60 {
+		t.Errorf("Reserve(MaxInt) should fail without mutating Used: %+v", small)
+	}
+	if !small.Reserve(40) || small.Used != 100 {
+		t.Errorf("Reserve(40) exact limit fit failed: %+v", small)
+	}
+	if small.Reserve(1) || small.Used != 100 {
+		t.Errorf("Reserve(1) at full budget should fail: %+v", small)
+	}
+
+	// ReserveQualified overflow safety and atomic failure rollback.
+	qb := TestOutputBudget{Limit: 50}
+	if !qb.ReserveQualified(10, 3, 7) || qb.Used != 20 {
+		t.Errorf("ReserveQualified(10,3,7) = %+v, want Used=20", qb)
+	}
+	for _, tc := range []struct {
+		name             string
+		p, s, n          int
+	}{
+		{"negative_prefix", -1, 2, 3},
+		{"negative_sep", 1, -2, 3},
+		{"negative_name", 1, 2, -3},
+		{"overflow_prefix", math.MaxInt, 3, 5},
+		{"overflow_sep", 5, math.MaxInt, 5},
+		{"overflow_name", 5, 3, math.MaxInt},
+		{"exceed_on_prefix", 31, 0, 0},
+		{"exceed_on_sep", 25, 6, 0},
+		{"exceed_on_name", 20, 5, 6},
+	} {
+		if qb.ReserveQualified(tc.p, tc.s, tc.n) {
+			t.Errorf("%s: expected ReserveQualified to fail", tc.name)
+		}
+		if qb.Used != 20 {
+			t.Errorf("%s: Used mutated to %d, want 20", tc.name, qb.Used)
+		}
+	}
+	if !qb.ReserveQualified(20, 3, 7) || qb.Used != 50 {
+		t.Errorf("ReserveQualified exact fit failed: %+v", qb)
+	}
+
+	res := ExceededOutputBudgetResult()
+	if res.LiteralTests == nil || len(res.LiteralTests) != 0 {
+		t.Errorf("ExceededOutputBudgetResult().LiteralTests = %#v, want non-nil empty slice", res.LiteralTests)
+	}
+	if res.DynamicCount != 0 {
+		t.Errorf("ExceededOutputBudgetResult().DynamicCount = %d, want 0", res.DynamicCount)
+	}
+	if res.ParseError != DiscoveredOutputBudgetError {
+		t.Errorf("ExceededOutputBudgetResult().ParseError = %q, want %q", res.ParseError, DiscoveredOutputBudgetError)
 	}
 }
 
@@ -556,6 +701,134 @@ func TestSharedR2CFamilyLinearTimeAndNoStackOverflow(t *testing.T) {
 			}
 			if len(toks) != 2 || toks[1].Value != "after" {
 				t.Errorf("%s expected [string, after], got len=%d last=%+v", tc.name, len(toks), toks[len(toks)-1])
+			}
+		})
+	}
+}
+
+func TestSharedR2CFamilyBacktickIdentifiersLinearTime(t *testing.T) {
+	const budget = 5 * time.Second
+	const count = 100000
+
+	kotlinCfg := func() LexerConfig {
+		c := DefaultLexerConfig()
+		c.BacktickIdentifiers = true
+		c.KotlinInterpolatedStrings = true
+		return c
+	}
+	scalaCfg := func() LexerConfig {
+		c := DefaultLexerConfig()
+		c.BacktickIdentifiers = true
+		c.ScalaStrings = true
+		return c
+	}
+
+	// Semantic parity: matched backtick, unmatched backtick terminating at EOL,
+	// then matched backtick on the following line.
+	t.Run("mixed_matched_and_unmatched_lines", func(t *testing.T) {
+		cfg := kotlinCfg()
+		src := "`ok one` `unterminated\n`next two`"
+		toks := TokenizeCFamily(src, &cfg)
+		want := []Token{
+			{Kind: TokBacktickIdent, Value: "ok one", Line: 1},
+			{Kind: TokPunct, Value: "`", Line: 1},
+			{Kind: TokIdent, Value: "unterminated", Line: 1},
+			{Kind: TokBacktickIdent, Value: "next two", Line: 2},
+		}
+		if !reflect.DeepEqual(toks, want) {
+			t.Errorf("mixed backtick tokens = %+v, want %+v", toks, want)
+		}
+	})
+
+	// 1. 100,000 matched `a` pairs on a single line (top-level).
+	t.Run("top_level_100k_matched_pairs", func(t *testing.T) {
+		cfg := kotlinCfg()
+		src := strings.Repeat("`a`", count) + " tail"
+		start := time.Now()
+		toks := TokenizeCFamily(src, &cfg)
+		if elapsed := time.Since(start); elapsed > budget {
+			t.Fatalf("100k matched backtick pairs took %v (> %v)", elapsed, budget)
+		}
+		if len(toks) != count+1 || toks[0].Kind != TokBacktickIdent || toks[0].Value != "a" || toks[count].Value != "tail" {
+			t.Errorf("unexpected tokens: len=%d first=%+v last=%+v", len(toks), toks[0], toks[len(toks)-1])
+		}
+	})
+
+	// 2. 100,000 backticks (even & odd trailing unmatched) + 100,000 unmatched lines (top-level).
+	t.Run("top_level_100k_unmatched_backticks", func(t *testing.T) {
+		cfg := scalaCfg()
+
+		srcEven := strings.Repeat("`", count) + " tail"
+		start := time.Now()
+		toksEven := TokenizeCFamily(srcEven, &cfg)
+		if elapsed := time.Since(start); elapsed > budget {
+			t.Fatalf("100k contiguous backticks took %v (> %v)", elapsed, budget)
+		}
+		if len(toksEven) != count/2+1 || toksEven[len(toksEven)-1].Value != "tail" {
+			t.Errorf("even backticks len=%d last=%+v", len(toksEven), toksEven[len(toksEven)-1])
+		}
+
+		srcOdd := strings.Repeat("`", count+1) + " tail"
+		start = time.Now()
+		toksOdd := TokenizeCFamily(srcOdd, &cfg)
+		if elapsed := time.Since(start); elapsed > budget {
+			t.Fatalf("100k+1 contiguous backticks took %v (> %v)", elapsed, budget)
+		}
+		if len(toksOdd) != count/2+2 || toksOdd[count/2].Kind != TokPunct || toksOdd[count/2].Value != "`" || toksOdd[len(toksOdd)-1].Value != "tail" {
+			t.Errorf("odd backticks len=%d penult=%+v last=%+v", len(toksOdd), toksOdd[len(toksOdd)-2], toksOdd[len(toksOdd)-1])
+		}
+
+		srcUnmatchedLines := strings.Repeat("`x\n", count) + "tail"
+		start = time.Now()
+		toksLines := TokenizeCFamily(srcUnmatchedLines, &cfg)
+		if elapsed := time.Since(start); elapsed > budget {
+			t.Fatalf("100k unmatched backtick lines took %v (> %v)", elapsed, budget)
+		}
+		if len(toksLines) != 2*count+1 || toksLines[0].Kind != TokPunct || toksLines[len(toksLines)-1].Value != "tail" {
+			t.Errorf("unmatched lines len=%d first=%+v last=%+v", len(toksLines), toksLines[0], toksLines[len(toksLines)-1])
+		}
+	})
+
+	// 3. Inside nested interpolations: 100,000 matched `a` pairs AND 100,000 unmatched backticks.
+	for _, lang := range []struct {
+		name   string
+		cfg    LexerConfig
+		prefix string
+	}{
+		{name: "kotlin_interp", cfg: kotlinCfg(), prefix: `"${`},
+		{name: "scala_interp", cfg: scalaCfg(), prefix: `s"${`},
+	} {
+		t.Run(lang.name+"_100k_matched_pairs", func(t *testing.T) {
+			src := lang.prefix + strings.Repeat("`a` ", count) + `}" after`
+			start := time.Now()
+			toks := TokenizeCFamily(src, &lang.cfg)
+			if elapsed := time.Since(start); elapsed > budget {
+				t.Fatalf("%s 100k matched pairs took %v (> %v)", lang.name, elapsed, budget)
+			}
+			if len(toks) != 2 || toks[1].Value != "after" {
+				t.Errorf("%s matched pairs got len=%d last=%+v", lang.name, len(toks), toks[len(toks)-1])
+			}
+		})
+
+		t.Run(lang.name+"_100k_unmatched_backticks", func(t *testing.T) {
+			srcOdd := lang.prefix + strings.Repeat("`", count+1) + `}" after`
+			start := time.Now()
+			toksOdd := TokenizeCFamily(srcOdd, &lang.cfg)
+			if elapsed := time.Since(start); elapsed > budget {
+				t.Fatalf("%s 100k+1 backticks took %v (> %v)", lang.name, elapsed, budget)
+			}
+			if len(toksOdd) != 2 || toksOdd[1].Value != "after" {
+				t.Errorf("%s odd backticks got len=%d last=%+v", lang.name, len(toksOdd), toksOdd[len(toksOdd)-1])
+			}
+
+			srcLines := lang.prefix + strings.Repeat("`x\n", count) + `}" after`
+			start = time.Now()
+			toksLines := TokenizeCFamily(srcLines, &lang.cfg)
+			if elapsed := time.Since(start); elapsed > budget {
+				t.Fatalf("%s 100k unmatched backtick lines took %v (> %v)", lang.name, elapsed, budget)
+			}
+			if len(toksLines) != 2 || toksLines[1].Value != "after" {
+				t.Errorf("%s unmatched lines got len=%d last=%+v", lang.name, len(toksLines), toksLines[len(toksLines)-1])
 			}
 		})
 	}
