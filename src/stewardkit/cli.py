@@ -1213,10 +1213,14 @@ def _cmd_findings_archive(args: argparse.Namespace) -> int:
 
 def _cmd_nits_archive(args: argparse.Namespace) -> int:
     try:
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
         res = archive_nits(
             Path(args.repo),
             nits_dir=args.nits_dir,
             dry_run=args.dry_run,
+            home_dir=home_dir,
         )
     except (ConfigError, NitsError, ValueError, OSError, RuntimeError) as exc:
         return _emit_error("nits archive", exc, as_json=args.json)
@@ -1242,18 +1246,29 @@ def _cmd_nits_archive(args: argparse.Namespace) -> int:
         (
             prefix,
             "nits_archive",
-            f"archived={res.archived_count} deduplicated={res.deduplicated_count} "
-            f"open_remaining={res.open_remaining} nits_dir={res.nits_dir}",
+            _sanitize_terminal_text(
+                f"archived={res.archived_count} deduplicated={res.deduplicated_count} "
+                f"open_remaining={res.open_remaining} nits_dir={res.nits_dir}"
+            ),
         )
     ]
     for cat, count in sorted(res.by_category.items()):
-        rows.append((prefix, f"archive/{cat}.md", f"moved {count} resolved/closed row(s)"))
+        rows.append(
+            (
+                prefix,
+                _sanitize_terminal_text(f"archive/{cat}.md"),
+                f"moved {count} resolved/closed row(s)",
+            )
+        )
     _print_table(rows)
     return 0
 
 
 def _cmd_nits_sync_github(args: argparse.Namespace) -> int:
     try:
+        home_dir = (
+            resolve_path_strict_cycles(Path(args.home).expanduser()) if args.home else None
+        )
         res = sync_nits_github(
             Path(args.repo),
             github_repo=args.github_repo,
@@ -1262,6 +1277,7 @@ def _cmd_nits_sync_github(args: argparse.Namespace) -> int:
             backfill_closed=args.backfill_closed,
             no_write=args.no_write,
             dry_run=args.dry_run,
+            home_dir=home_dir,
         )
     except (ConfigError, NitsError, ValueError, OSError, RuntimeError) as exc:
         return _emit_error("nits sync-github", exc, as_json=args.json)
@@ -1291,20 +1307,22 @@ def _cmd_nits_sync_github(args: argparse.Namespace) -> int:
         (
             prefix,
             "nits_sync_github",
-            f"repo={res.github_repo} created={len(res.created)} linked={len(res.linked)} "
-            f"closed={len(res.closed)} unchanged={res.unchanged} "
-            f"skipped_unlinked_closed={res.skipped_unlinked_closed} "
-            f"mismatches={len(res.state_mismatches)}",
+            _sanitize_terminal_text(
+                f"repo={res.github_repo} created={len(res.created)} linked={len(res.linked)} "
+                f"closed={len(res.closed)} unchanged={res.unchanged} "
+                f"skipped_unlinked_closed={res.skipped_unlinked_closed} "
+                f"mismatches={len(res.state_mismatches)}"
+            ),
         )
     ]
     for item in res.created:
-        rows.append((prefix, "created", item))
+        rows.append((prefix, "created", _sanitize_terminal_text(item)))
     for item in res.linked:
-        rows.append((prefix, "linked", item))
+        rows.append((prefix, "linked", _sanitize_terminal_text(item)))
     for item in res.closed:
-        rows.append((prefix, "closed", item))
+        rows.append((prefix, "closed", _sanitize_terminal_text(item)))
     for msg in res.state_mismatches:
-        rows.append(("WARN", "state_mismatch", msg))
+        rows.append(("WARN", "state_mismatch", _sanitize_terminal_text(msg)))
     _print_table(rows)
     return 0
 
@@ -1640,6 +1658,7 @@ def _serialize_skill_routing(routing: DiffSkillRouting) -> dict[str, Any]:
         "require_specialist_skills": routing.require_specialist_skills,
         "recommended_specialist_catalog": routing.recommended_specialist_catalog,
         "pause_required": routing.pause_required,
+        "orchestration_mode": routing.orchestration_mode,
     }
 
 
@@ -1699,6 +1718,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
                         "ok": b_report.ok,
                         "baseline": True,
                         "mode": b_report.mode,
+                        "orchestration_mode": b_report.orchestration_mode,
                         "repo": str(b_report.repo_root),
                         "git_toplevel": str(b_report.git_toplevel),
                         "branch": b_report.branch,
@@ -1869,6 +1889,7 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
             {
                 "ok": report.ok,
                 "mode": report.mode,
+                "orchestration_mode": report.orchestration_mode,
                 "repo": str(report.repo_root),
                 "git_toplevel": str(report.git_toplevel),
                 "branch": report.branch,
@@ -2011,14 +2032,28 @@ def _cmd_sweep_prep(args: argparse.Namespace) -> int:
         sr = report.specialist_routing
         total_domains = len(sr.domains)
         matched_domains = sum(1 for d in sr.domains if d.matched)
-        if sr.unmatched_domains or sr.pause_required:
+        if sr.orchestration_mode == "single-agent":
+            detail = (
+                f"{matched_domains}/{total_domains} domain(s) matched "
+                "(advisory in single-agent mode; specialist skills not required)"
+            )
+            if sr.unmatched_domains:
+                detail += f"; unmatched: {', '.join(sr.unmatched_domains)}"
+            rows.append(("INFO", "specialists", _sanitize_terminal_text(detail)))
+        elif sr.unmatched_domains or sr.pause_required:
             unmatched_csv = ", ".join(sr.unmatched_domains)
             detail = (
                 f"{matched_domains}/{total_domains} domain(s) matched; "
                 f"unmatched: {unmatched_csv}"
             )
             if sr.pause_required:
-                detail += " (pause required: require_specialist_skills = true)"
+                if sr.orchestration_mode == "auto":
+                    detail += (
+                        " (pause required when delegating: require_specialist_skills = true; "
+                        "not required under Phased Single-Agent Fallback)"
+                    )
+                else:
+                    detail += " (pause required: require_specialist_skills = true)"
             rows.append(("WARN", "specialists", _sanitize_terminal_text(detail)))
         else:
             rows.append(("INFO", "specialists", f"{matched_domains}/{total_domains} domain(s) matched"))
@@ -2056,6 +2091,7 @@ def _cmd_skills_list(args: argparse.Namespace) -> int:
                 "ok": True,
                 "count": len(inventory.skills),
                 "harnesses_scanned": list(inventory.harnesses_scanned),
+                "orchestration_mode": inventory.orchestration_mode,
                 "require_specialist_skills": inventory.require_specialist_skills,
                 "recommended_specialist_catalog": inventory.recommended_specialist_catalog,
                 "warnings": list(inventory.warnings),
@@ -2096,8 +2132,16 @@ def _cmd_skills_list(args: argparse.Namespace) -> int:
             f"no specialist skills found across "
             f"{len(inventory.harnesses_scanned)} harness(es)"
         )
-        if inventory.require_specialist_skills:
-            msg += " (require_specialist_skills = true)"
+        if inventory.orchestration_mode == "single-agent":
+            msg += " (advisory in single-agent mode; specialist skills not required)"
+        elif inventory.require_specialist_skills:
+            if inventory.orchestration_mode == "auto":
+                msg += (
+                    " (require_specialist_skills = true when delegating; "
+                    "not required under Phased Single-Agent Fallback)"
+                )
+            else:
+                msg += " (require_specialist_skills = true)"
         catalog = _sanitize_terminal_text(inventory.recommended_specialist_catalog)
         if catalog:
             msg += f"; recommended catalog: {catalog}"
@@ -2159,6 +2203,15 @@ def _cmd_skills_match(args: argparse.Namespace) -> int:
             if not routing.domains:
                 rows.append(("INFO", "from-diff", "no reviewable changed files found"))
             else:
+                is_single_agent = routing.orchestration_mode == "single-agent"
+                if is_single_agent:
+                    rows.append(
+                        (
+                            "INFO",
+                            "specialists",
+                            "advisory in single-agent mode; specialist skills not required",
+                        )
+                    )
                 for dom in routing.domains:
                     dom_label = _sanitize_terminal_text(dom.domain)
                     if dom.matched:
@@ -2170,17 +2223,24 @@ def _cmd_skills_match(args: argparse.Namespace) -> int:
                     else:
                         rows.append(
                             (
-                                "WARN",
+                                "INFO" if is_single_agent else "WARN",
                                 dom_label,
                                 _sanitize_terminal_text(f"unmatched (query: {dom.query})"),
                             )
                         )
-                if routing.pause_required:
+                if routing.pause_required and not is_single_agent:
                     unmatched_csv = ", ".join(routing.unmatched_domains)
-                    pause_detail = (
-                        f"require_specialist_skills = true with unmatched domain(s): "
-                        f"{unmatched_csv}"
-                    )
+                    if routing.orchestration_mode == "auto":
+                        pause_detail = (
+                            f"require_specialist_skills = true when delegating "
+                            f"(not required under Phased Single-Agent Fallback) with "
+                            f"unmatched domain(s): {unmatched_csv}"
+                        )
+                    else:
+                        pause_detail = (
+                            f"require_specialist_skills = true with unmatched domain(s): "
+                            f"{unmatched_csv}"
+                        )
                     if routing.recommended_specialist_catalog:
                         pause_detail += (
                             f"; recommended catalog: {routing.recommended_specialist_catalog}"
@@ -2210,6 +2270,7 @@ def _cmd_skills_match(args: argparse.Namespace) -> int:
                 "count": len(matches),
                 "limit": effective_limit,
                 "harnesses_scanned": list(inventory.harnesses_scanned),
+                "orchestration_mode": inventory.orchestration_mode,
                 "require_specialist_skills": inventory.require_specialist_skills,
                 "recommended_specialist_catalog": inventory.recommended_specialist_catalog,
                 "warnings": list(inventory.warnings),
@@ -2242,8 +2303,16 @@ def _cmd_skills_match(args: argparse.Namespace) -> int:
     else:
         safe_query = _sanitize_terminal_text(query)
         msg = f"no matching specialist skills found for query {safe_query!r}"
-        if inventory.require_specialist_skills:
-            msg += " (require_specialist_skills = true — pause for owner approval)"
+        if inventory.orchestration_mode == "single-agent":
+            msg += " (advisory in single-agent mode; specialist skills not required)"
+        elif inventory.require_specialist_skills:
+            if inventory.orchestration_mode == "auto":
+                msg += (
+                    " (require_specialist_skills = true — pause for owner approval "
+                    "when delegating; not required under Phased Single-Agent Fallback)"
+                )
+            else:
+                msg += " (require_specialist_skills = true — pause for owner approval)"
         catalog = _sanitize_terminal_text(inventory.recommended_specialist_catalog)
         if catalog:
             msg += f"; recommended catalog: {catalog}"
@@ -2963,9 +3032,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_nits_arch.add_argument(
         "--nits-dir",
         default=None,
-        help="Relative nits directory override (default: [stewardkit.docs].nits_dir).",
+        help="Relative nits directory override in Project Mode (default: [stewardkit.docs].nits_dir).",
     )
     p_nits_arch.add_argument("--dry-run", action="store_true", help="Preview without writing.")
+    p_nits_arch.add_argument("--home", help="Override user home directory.")
     p_nits_arch.add_argument(
         "--json",
         action="store_true",
@@ -2987,7 +3057,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_nits_gh.add_argument(
         "--nits-dir",
         default=None,
-        help="Relative nits directory override (default: [stewardkit.docs].nits_dir).",
+        help="Relative nits directory override in Project Mode (default: [stewardkit.docs].nits_dir).",
     )
     p_nits_gh.add_argument(
         "--include-archive",
@@ -3005,6 +3075,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not write `#NN` issue links back to Markdown files.",
     )
     p_nits_gh.add_argument("--dry-run", action="store_true", help="Preview without calling mutating `gh` commands or writing files.")
+    p_nits_gh.add_argument("--home", help="Override user home directory.")
     p_nits_gh.add_argument(
         "--json",
         action="store_true",

@@ -103,6 +103,7 @@ class SkillsInventory:
     require_specialist_skills: bool
     recommended_specialist_catalog: str
     warnings: list[str]
+    orchestration_mode: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,7 @@ class DiffSkillRouting:
     recommended_specialist_catalog: str
     pause_required: bool
     base_ref: str | None = None
+    orchestration_mode: str = "auto"
 
 
 def _has_surrogate(text: str) -> bool:
@@ -374,6 +376,7 @@ def discover_skills(
     """Discover installed specialist skills across configured coding harnesses."""
     require_specialist_skills = False
     recommended_specialist_catalog = DEFAULT_SPECIALIST_CATALOG
+    orchestration_mode = "auto"
     cfg_harnesses: Sequence[str] | None = None
 
     if repo_root is not None:
@@ -403,6 +406,7 @@ def discover_skills(
         )
         require_specialist_skills = cfg.require_specialist_skills
         recommended_specialist_catalog = cfg.recommended_specialist_catalog
+        orchestration_mode = cfg.orchestration_mode
         cfg_harnesses = cfg.harnesses
 
     if harnesses is not None:
@@ -612,6 +616,7 @@ def discover_skills(
         require_specialist_skills=require_specialist_skills,
         recommended_specialist_catalog=recommended_specialist_catalog,
         warnings=warnings,
+        orchestration_mode=orchestration_mode,
     )
 
 
@@ -995,6 +1000,8 @@ def infer_domains_from_paths(
     performance_sensitive: bool = False,
     performance_files: Sequence[str] = (),
     include_code_review: bool = True,
+    include_git_workflow: bool = False,
+    include_triage: bool = False,
 ) -> list[tuple[str, str, tuple[str, ...]]]:
     """Deterministically map changed file paths to `(domain_label, query, matched_files)`."""
     unique_paths: list[str] = []
@@ -1049,6 +1056,16 @@ def infer_domains_from_paths(
             )
         )
 
+    if include_git_workflow and unique_paths:
+        inferred.append(
+            ("git-workflow", "git workflow branching commits", tuple(unique_paths))
+        )
+
+    if include_triage and unique_paths:
+        inferred.append(
+            ("triage", "reality checker evidence verification qa", tuple(unique_paths))
+        )
+
     return inferred
 
 
@@ -1061,6 +1078,8 @@ def match_skills_from_paths(
     performance_sensitive: bool = False,
     performance_files: Sequence[str] = (),
     include_code_review: bool = True,
+    include_git_workflow: bool = False,
+    include_triage: bool = False,
     limit: int = 3,
     base_ref: str | None = None,
     _query_cache: dict[tuple[str, int], tuple[SkillMatch, ...]] | None = None,
@@ -1076,6 +1095,8 @@ def match_skills_from_paths(
         performance_sensitive=performance_sensitive,
         performance_files=performance_files,
         include_code_review=include_code_review,
+        include_git_workflow=include_git_workflow,
+        include_triage=include_triage,
     )
     domain_matches: list[DomainSkillMatch] = []
     for domain, query, files in inferred:
@@ -1098,7 +1119,11 @@ def match_skills_from_paths(
         )
 
     unmatched = tuple(d.domain for d in domain_matches if not d.matched)
-    pause_required = bool(inventory.require_specialist_skills and unmatched)
+    pause_required = bool(
+        inventory.require_specialist_skills
+        and inventory.orchestration_mode != "single-agent"
+        and unmatched
+    )
     return DiffSkillRouting(
         domains=tuple(domain_matches),
         unmatched_domains=unmatched,
@@ -1106,6 +1131,7 @@ def match_skills_from_paths(
         recommended_specialist_catalog=inventory.recommended_specialist_catalog,
         pause_required=pause_required,
         base_ref=base_ref,
+        orchestration_mode=inventory.orchestration_mode,
     )
 
 
@@ -1487,6 +1513,8 @@ def match_skills_from_diff(
         performance_sensitive=bool(perf_triggers),
         performance_files=perf_files,
         include_code_review=True,
+        include_git_workflow=(cfg.orchestration_mode != "single-agent"),
+        include_triage=(cfg.orchestration_mode != "single-agent" and cfg.profile != "light"),
         limit=limit,
         base_ref=effective_base,
     )

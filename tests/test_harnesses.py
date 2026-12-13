@@ -311,6 +311,12 @@ def test_rendered_rules_block_stays_compact_and_points_generically_to_config() -
     base_block = render_rules_block(base_cfg)
     assert len(upsert_managed_block(None, base_block).encode("utf-8")) < 3500
     assert len(base_block.encode("utf-8")) < ANTIGRAVITY_MAX_RULE_BYTES
+    assert "**Hard Bans (all turns, incl. post-compaction):**" in base_block
+    assert "lead NEVER edits repo files" in base_block
+    assert "NEVER push any post-sweep code/test edit without a fresh re-sweep" in base_block
+    assert "ALWAYS run independent triage" in base_block
+    assert "pre-commit fix-verification triage" in base_block
+    assert "Re-read `steward-orchestrate` + `steward-sweep` after compaction" in base_block
     assert "**Specialists (" in base_block
     assert "steward-init" in base_block
     assert "stewardkit check-tests" in base_block

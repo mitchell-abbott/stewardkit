@@ -79,6 +79,7 @@ def _write_project_config(
     default_branch: str = "main",
     protected_files: list[str] | None = None,
     no_test_figures_in_docs: bool = True,
+    require_tests_doc_parity: bool = False,
     real_cases_only: bool = False,
     check_doc_readers: bool = True,
     docs_tests: str = "docs/tests.md",
@@ -90,6 +91,7 @@ def _write_project_config(
         bar=BarConfig(
             protected_files=list(protected_files or []),
             no_test_figures_in_docs=no_test_figures_in_docs,
+            require_tests_doc_parity=require_tests_doc_parity,
             real_cases_only=real_cases_only,
         ),
         tests=TestsConfig(
@@ -934,13 +936,28 @@ def test_check_bar_global_mode_excluded_mode_and_disabled_gates(tmp_path: Path) 
     assert dis_rep.ok is True
     assert all(c.status == "PASS" for c in dis_rep.checks)
 
-    # Missing docs.tests with no_test_figures_in_docs=True emits WARN (ok=True)
+    # Missing docs.tests with require_tests_doc_parity=False skips cleanly (PASS);
+    # with require_tests_doc_parity=True it emits WARN (ok=True)
     (proj / "docs" / "tests.md").unlink()
     _write_project_config(
         proj,
         protected_files=[],
         check_doc_readers=False,
         no_test_figures_in_docs=True,
+        require_tests_doc_parity=False,
+    )
+    skip_rep = run_check_bar(proj, home_dir=home)
+    assert skip_rep.ok is True
+    skip_by_name = {c.name: c for c in skip_rep.checks}
+    assert skip_by_name["no_test_figures_in_docs"].status == "PASS"
+    assert "require_tests_doc_parity = false" in skip_by_name["no_test_figures_in_docs"].detail
+
+    _write_project_config(
+        proj,
+        protected_files=[],
+        check_doc_readers=False,
+        no_test_figures_in_docs=True,
+        require_tests_doc_parity=True,
     )
     warn_rep = run_check_bar(proj, home_dir=home)
     assert warn_rep.ok is True

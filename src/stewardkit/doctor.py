@@ -834,6 +834,8 @@ def _check_specialists(
     """Check user-level specialist skills; fails when `require_specialist_skills = true` and none exist."""
     if cfg.mode == "excluded":
         return CheckResult("specialists", "PASS", "skipped (excluded by user config)")
+    if cfg.orchestration_mode == "single-agent":
+        return CheckResult("specialists", "PASS", "skipped (orchestration_mode = single-agent)")
 
     managed = _managed_skill_names(kit_root)
     found_by_harness: dict[str, set[str]] = {}
@@ -870,6 +872,10 @@ def _check_specialists(
                 "WARN",
                 f"{detail} [allowed via --allow-missing-specialists]",
             )
+        detail += (
+            "; set orchestration_mode = 'single-agent' in .stewardkit.local.toml "
+            "on non-subagent harnesses, or pass --allow-missing-specialists in headless CI"
+        )
         return CheckResult("specialists", "FAIL", detail)
 
     if cfg.recommended_specialist_catalog:

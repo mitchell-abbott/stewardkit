@@ -1844,6 +1844,8 @@ def test_sweep_prep_embedded_specialist_routing_and_no_skills(
         ("backend-architect", "agency-backend-architect", "Backend software architecture engineering"),
         ("code-reviewer", "agency-code-reviewer", "Code reviewer review correctness"),
         ("appsec-engineer", "agency-appsec-engineer", "Application security audit appsec"),
+        ("git-workflow-master", "agency-git-workflow-master", "Git workflow branching commits"),
+        ("reality-checker", "agency-reality-checker", "Reality checker evidence verification qa"),
     ):
         d = sdir / rel
         d.mkdir(parents=True, exist_ok=True)
@@ -1860,9 +1862,13 @@ def test_sweep_prep_embedded_specialist_routing_and_no_skills(
     assert rep.specialist_routing is not None
     assert rep.specialist_routing.base_ref == "main"
     doms = {d.domain: d for d in rep.specialist_routing.domains}
-    assert {"backend", "code-review", "security-audit"}.issubset(doms.keys())
+    assert {"backend", "code-review", "security-audit", "git-workflow", "triage"}.issubset(
+        doms.keys()
+    )
     assert doms["backend"].matched is True
     assert doms["security-audit"].matched is True
+    assert doms["git-workflow"].matched is True
+    assert doms["triage"].matched is True
     assert "## Recommended Specialist Bindings" in rep.bundle_markdown
     assert "`agency-appsec-engineer`" in rep.bundle_markdown
 

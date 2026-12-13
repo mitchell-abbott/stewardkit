@@ -16,6 +16,7 @@ from typing import Any
 from stewardkit._git_utils import (
     _OID_HEX_RE,
     _decode_utf8,
+    _normalize_base_branch_name,
     _normalize_exempt_patterns,
     _parse_porcelain_z,
     _run_git,
@@ -335,6 +336,7 @@ def _check_pr_ci_checks(
     *,
     branch: str,
     effective_base: str,
+    normalized_base: str | None = None,
     delivery_mode: str,
     skip_ci: bool,
     gh_runner: GhRunner | None,
@@ -409,7 +411,11 @@ def _check_pr_ci_checks(
 
     stdout_text = proc.stdout or ""
     stderr_text = proc.stderr or ""
-    normalized_base = effective_base.removeprefix("refs/heads/")
+    resolved_base = (
+        normalized_base
+        if normalized_base is not None
+        else _normalize_base_branch_name(root, effective_base)
+    )
 
     if proc.returncode != 0:
         combined = f"{stderr_text}\n{stdout_text}".strip()
@@ -418,7 +424,7 @@ def _check_pr_ci_checks(
                 CheckResult(
                     "ci_checks",
                     "WARN",
-                    f"no open PR found for branch '{branch}' — open PR targeting '{normalized_base}' before merging",
+                    f"no open PR found for branch '{branch}' — open PR targeting '{resolved_base}' before merging",
                 ),
                 None,
                 None,
@@ -442,7 +448,7 @@ def _check_pr_ci_checks(
             CheckResult(
                 "ci_checks",
                 "WARN",
-                f"no open PR found for branch '{branch}' — open PR targeting '{normalized_base}' before merging",
+                f"no open PR found for branch '{branch}' — open PR targeting '{resolved_base}' before merging",
             ),
             None,
             None,
@@ -499,7 +505,7 @@ def _check_pr_ci_checks(
             CheckResult(
                 "ci_checks",
                 "FAIL",
-                f"{pr_label} is {pr_state} (not OPEN) — open a fresh PR targeting '{normalized_base}' before merging",
+                f"{pr_label} is {pr_state} (not OPEN) — open a fresh PR targeting '{resolved_base}' before merging",
             ),
             pr_number,
             pr_state,
@@ -598,12 +604,12 @@ def _check_pr_ci_checks(
             pr_base_ref,
             pr_merge_state,
         )
-    if pr_base_ref and pr_base_ref != normalized_base:
+    if pr_base_ref and pr_base_ref != resolved_base:
         return (
             CheckResult(
                 "ci_checks",
                 "WARN",
-                f"{pr_label} targets base branch '{pr_base_ref}' instead of '{normalized_base}' "
+                f"{pr_label} targets base branch '{pr_base_ref}' instead of '{resolved_base}' "
                 f"({len(passed)} check(s) passed)",
             ),
             pr_number,
@@ -630,35 +636,12 @@ def _run_delivery_prescreens(
     *,
     scope: str,
     repo_subpath: str,
-    effective_base: str,
+    base_sha: str,
+    head_sha: str,
     exempt_patterns: tuple[str, ...],
     include_perf_prescreen: bool = True,
 ) -> tuple[list[CheckResult], list[PrescreenFinding]]:
     """Run static pre-screens on the committed non-exempt `merge-base..HEAD` diff."""
-    head_proc = _run_git(git_toplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    head_sha = (
-        _decode_utf8(head_proc.stdout).strip()
-        if head_proc is not None and head_proc.returncode == 0
-        else ""
-    )
-    if not head_sha or not _OID_HEX_RE.fullmatch(head_sha):
-        return [], []
-
-    base_proc = _run_git(
-        git_toplevel,
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        f"{effective_base}^{{commit}}",
-    )
-    base_sha = (
-        _decode_utf8(base_proc.stdout).strip()
-        if base_proc is not None and base_proc.returncode == 0
-        else ""
-    )
-    if not base_sha or not _OID_HEX_RE.fullmatch(base_sha):
-        return [], []
-
     mb_proc = _run_git(git_toplevel, "merge-base", base_sha, head_sha)
     mb_sha = (
         _decode_utf8(mb_proc.stdout).strip()
@@ -792,6 +775,38 @@ def check_delivery(
         error_cls=DeliveryError,
     )
 
+    head_proc = _run_git(git_toplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if (
+        head_proc is None
+        or head_proc.returncode != 0
+        or not _decode_utf8(head_proc.stdout).strip()
+    ):
+        raise DeliveryError("repository has no commits yet (unborn HEAD)")
+    head_sha = _decode_utf8(head_proc.stdout).strip()
+    if not _OID_HEX_RE.fullmatch(head_sha):
+        raise DeliveryError(f"unexpected HEAD commit OID: {head_sha!r}")
+
+    base_proc = _run_git(
+        git_toplevel,
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        f"{effective_base}^{{commit}}",
+    )
+    if (
+        base_proc is None
+        or base_proc.returncode != 0
+        or not _decode_utf8(base_proc.stdout).strip()
+    ):
+        raise DeliveryError(
+            f"base ref {effective_base!r} could not be resolved; pass --base <ref>"
+        )
+    base_sha = _decode_utf8(base_proc.stdout).strip()
+    if not _OID_HEX_RE.fullmatch(base_sha):
+        raise DeliveryError(
+            f"unexpected base commit OID for {effective_base!r}: {base_sha!r}"
+        )
+
     branch_proc = _run_git(git_toplevel, "rev-parse", "--abbrev-ref", "HEAD")
     branch = (
         _decode_utf8(branch_proc.stdout).strip()
@@ -834,7 +849,7 @@ def check_delivery(
         )
 
     # 2. branch_target (FAIL if on base/default branch or detached HEAD)
-    normalized_base = effective_base.removeprefix("refs/heads/")
+    normalized_base = _normalize_base_branch_name(git_toplevel, effective_base)
     if branch == "HEAD":
         checks.append(
             CheckResult(
@@ -910,7 +925,8 @@ def check_delivery(
             git_toplevel,
             scope=scope,
             repo_subpath=repo_subpath,
-            effective_base=effective_base,
+            base_sha=base_sha,
+            head_sha=head_sha,
             exempt_patterns=exempt_patterns,
             include_perf_prescreen=cfg.bar.performance_audit,
         )
@@ -924,6 +940,7 @@ def check_delivery(
         root,
         branch=branch,
         effective_base=effective_base,
+        normalized_base=normalized_base,
         delivery_mode=cfg.git.delivery_mode,
         skip_ci=skip_ci,
         gh_runner=gh_runner,
@@ -1282,9 +1299,24 @@ def cleanup_artifacts(
     if not root.is_dir():
         raise DeliveryError(f"repository path is not a directory: {root}")
 
+    resolved_home: Path | None = None
+    if home_dir is not None:
+        try:
+            resolved_home = resolve_path_strict_cycles(Path(home_dir).expanduser())
+        except (OSError, RuntimeError) as exc:
+            raise DeliveryError(f"unable to resolve home directory {home_dir}: {exc}") from exc
+
+    cfg, _sources = resolve_config_with_sources(root, home_dir=resolved_home)
+    if cfg.mode == "excluded":
+        raise DeliveryError(
+            "directory is excluded by user config (projectless.exclude_paths)"
+        )
+
     try:
-        home = resolve_path_strict_cycles(
-            Path(home_dir).expanduser() if home_dir is not None else Path.home()
+        home = (
+            resolved_home
+            if resolved_home is not None
+            else resolve_path_strict_cycles(Path.home())
         )
     except (OSError, RuntimeError) as exc:
         raise DeliveryError(f"unable to resolve home directory: {exc}") from exc

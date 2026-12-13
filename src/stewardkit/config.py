@@ -2365,6 +2365,8 @@ def _resolve_global_config(
         require_tests_doc_parity=pdef["bar.require_tests_doc_parity"],
         security_audit=u_bar.get("security_audit", BarConfig.security_audit),
         performance_audit=u_bar.get("performance_audit", BarConfig.performance_audit),
+        protected_files=[],
+        exempt_review_files=[],
     )
     tests_cfg = TestsConfig()
 

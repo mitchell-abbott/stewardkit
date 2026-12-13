@@ -1230,6 +1230,20 @@ def test_infer_domains_and_match_skills_from_paths_security_and_pause(tmp_path: 
     # Empty paths without security_sensitive returns []
     assert infer_domains_from_paths([]) == []
 
+    # include_git_workflow and include_triage emit dedicated routing domains
+    with_workflow_triage = infer_domains_from_paths(
+        ["src/server.py"],
+        include_code_review=True,
+        include_git_workflow=True,
+        include_triage=True,
+    )
+    wt_map = {dom: (q, files) for dom, q, files in with_workflow_triage}
+    assert "git-workflow" in wt_map
+    assert wt_map["git-workflow"] == ("git workflow branching commits", ("src/server.py",))
+    assert "triage" in wt_map
+    assert wt_map["triage"] == ("reality checker evidence verification qa", ("src/server.py",))
+    assert infer_domains_from_paths([], include_git_workflow=True, include_triage=True) == []
+
     # match_skills_from_paths populates matches, unmatched_domains, and pause_required
     def _skill(name: str, desc: str) -> DiscoveredSkill:
         return DiscoveredSkill(
@@ -1323,6 +1337,18 @@ def test_skills_match_from_diff_cli_json_and_validation_errors(
         name="agency-devops-automator",
         description="Devops ci cd github actions automation engineer",
     )
+    _write_skill(
+        sdir,
+        "git-workflow-master",
+        name="agency-git-workflow-master",
+        description="Expert in git workflow branching commits and pull requests",
+    )
+    _write_skill(
+        sdir,
+        "reality-checker",
+        name="agency-reality-checker",
+        description="Evidence verification qa reality checker specialist",
+    )
 
     repo = tmp_path / "repo"
     init_repo(
@@ -1364,7 +1390,16 @@ def test_skills_match_from_diff_cli_json_and_validation_errors(
     assert sorted(paths_committed) == [".github/workflows/ci.yml", "src/app.py"]
     assert "docs/findings.md" not in paths_committed
     committed_domains = {d.domain: d for d in routing_committed.domains}
-    assert set(committed_domains) == {"devops", "backend", "code-review", "security-audit"}
+    assert set(committed_domains) == {
+        "devops",
+        "backend",
+        "code-review",
+        "security-audit",
+        "git-workflow",
+        "triage",
+    }
+    assert committed_domains["git-workflow"].matches[0].skill.name == "agency-git-workflow-master"
+    assert committed_domains["triage"].matches[0].skill.name == "agency-reality-checker"
     assert routing_committed.unmatched_domains == ()
     assert routing_committed.pause_required is False
 
