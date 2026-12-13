@@ -3,6 +3,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/version"
 )
 
@@ -29,11 +31,14 @@ type App struct {
 	SyncDriftChecker SyncDriftChecker
 }
 
-// NewApp constructs an App bound to stdout and stderr.
+// NewApp constructs an App bound to stdout and stderr with live sync-drift checking enabled.
 func NewApp(stdout, stderr io.Writer) *App {
 	return &App{
 		Stdout: stdout,
 		Stderr: stderr,
+		SyncDriftChecker: func(repoRoot string, cfg *config.Config) ([]string, []string) {
+			return installer.CheckSyncDrift(context.Background(), repoRoot, cfg)
+		},
 	}
 }
 
@@ -76,8 +81,12 @@ func (a *App) NewRootCommand() *cobra.Command {
 	root.InitDefaultCompletionCmd()
 
 	root.AddCommand(
+		a.newInstallGlobalCommand(),
+		a.newInitCommand(),
 		a.newConfigCommand(),
 		a.newUserConfigCommand(),
+		a.newScaffoldCICommand(),
+		a.newSyncCommand(),
 	)
 	return root
 }
@@ -195,6 +204,18 @@ func formatJSONStringList(vals []string) string {
 		parts[i] = strings.TrimSuffix(buf.String(), "\n")
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func flattenCSV(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, item := range values {
+		for _, part := range strings.Split(item, ",") {
+			if cleaned := strings.TrimSpace(part); cleaned != "" {
+				out = append(out, cleaned)
+			}
+		}
+	}
+	return out
 }
 
 func formatConfigValue(v any) string {

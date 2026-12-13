@@ -1,0 +1,615 @@
+// Package scaffoldci implements the hardened GitHub Actions CI workflow scaffolder
+// (`stewardkit scaffold-ci`), generating SHA-pinned, least-privilege,
+// `persist-credentials: false`, expression-injection-free workflow files with
+// byte-for-byte v0.9.0 parity.
+package scaffoldci
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+)
+
+const (
+	// PinnedCheckoutAction is the SHA-pinned actions/checkout reference.
+	PinnedCheckoutAction = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+	// PinnedSetupUVAction is the SHA-pinned astral-sh/setup-uv reference.
+	PinnedSetupUVAction = "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2"
+
+	// CIWorkflowRel is the repo-relative path of the StewardKit CI checks workflow.
+	CIWorkflowRel = ".github/workflows/stewardkit-ci.yml"
+	// SyncNitsWorkflowRel is the repo-relative path of the one-way nits-to-Issues sync workflow.
+	SyncNitsWorkflowRel = ".github/workflows/stewardkit-sync-nits.yml"
+
+	// MaxWorkflowReadBytes bounds reads of existing workflow files (1 MiB).
+	MaxWorkflowReadBytes int64 = 1024 * 1024
+)
+
+var (
+	workflowBranchRE    = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+	nitsDirForbiddenSet = "*?+![]${}\"'"
+)
+
+// ScaffoldCIError is returned when workflow scaffolding inputs, mode, or containment checks fail.
+type ScaffoldCIError struct {
+	Msg string
+	Err error
+}
+
+func (e *ScaffoldCIError) Error() string {
+	return e.Msg
+}
+
+func (e *ScaffoldCIError) Unwrap() error {
+	return e.Err
+}
+
+func newScaffoldError(format string, args ...any) error {
+	return &ScaffoldCIError{Msg: fmt.Sprintf(format, args...)}
+}
+
+func wrapScaffoldError(err error, format string, args ...any) error {
+	return &ScaffoldCIError{Msg: fmt.Sprintf(format, args...), Err: err}
+}
+
+// Action describes one workflow file action taken (or planned under dry-run) by ScaffoldCI.
+type Action struct {
+	RelPath  string `json:"path"`
+	Status   string `json:"action"` // "created", "updated", "unchanged", "skipped"
+	ByteSize int    `json:"byte_size"`
+	Detail   string `json:"detail"`
+}
+
+// Report is the structured result returned by ScaffoldCI and serialized directly
+// for `stewardkit scaffold-ci --json`.
+type Report struct {
+	OK         bool     `json:"ok"`
+	RepoRoot   string   `json:"repo"`
+	BaseBranch string   `json:"base_branch"`
+	DryRun     bool     `json:"dry_run"`
+	Force      bool     `json:"force"`
+	Actions    []Action `json:"actions"`
+}
+
+// Options configures ScaffoldCI behavior.
+type Options struct {
+	WithCheckBar bool
+	WithSyncNits bool
+	// BaseBranch overrides cfg.Git.DefaultBranch when non-nil.
+	// Passing a pointer to "" fails validation rather than falling back.
+	BaseBranch *string
+	Force      bool
+	DryRun     bool
+	// Config supplies a pre-loaded or constructed Project Mode Config (e.g. from `init --scaffold-ci`).
+	// When nil, ScaffoldCI loads `.stewardkit.toml` from repoRoot without local or user layers.
+	Config *config.Config
+}
+
+func jsonString(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+// ValidateWorkflowBranch strictly validates a git branch name before embedding it
+// in GitHub Actions YAML.
+//
+// Rejects empty/whitespace strings, leading `-`, `..`, leading/trailing `/` or `.`,
+// `//`, `.lock` suffixes, dot-prefixed path components, and any character outside
+// ASCII `[A-Za-z0-9._/-]` so branch names can never inject YAML syntax, quotes,
+// GitHub Actions expressions, or shell metacharacters.
+func ValidateWorkflowBranch(branch string) (string, error) {
+	if branch == "" {
+		return "", newScaffoldError("workflow base branch must be a non-empty string")
+	}
+	if !workflowBranchRE.MatchString(branch) {
+		return "", newScaffoldError(
+			"invalid workflow base branch %q: only [A-Za-z0-9._/-] characters are allowed",
+			branch,
+		)
+	}
+	if err := gitutil.ValidateGitRef(branch); err != nil {
+		return "", wrapScaffoldError(err, "invalid workflow base branch %q", branch)
+	}
+	if strings.HasPrefix(branch, "-") ||
+		strings.Contains(branch, "..") ||
+		strings.HasPrefix(branch, "/") ||
+		strings.HasPrefix(branch, ".") ||
+		strings.HasSuffix(branch, "/") ||
+		strings.HasSuffix(branch, ".") ||
+		strings.Contains(branch, "//") ||
+		strings.HasSuffix(branch, ".lock") {
+		return "", newScaffoldError("invalid workflow base branch %q", branch)
+	}
+	for _, seg := range strings.Split(branch, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return "", newScaffoldError("invalid workflow base branch %q", branch)
+		}
+	}
+	return branch, nil
+}
+
+// ValidateNitsDirForWorkflow strictly validates cfg.Docs.NitsDir before embedding it
+// in a GitHub Actions `paths:` filter, rejecting empty/disabled values, control chars,
+// Unicode line separators, anchored paths, traversal segments, colons, glob/expression
+// wildcards, and quotes.
+func ValidateNitsDirForWorkflow(cfg *config.Config) (string, error) {
+	if cfg == nil {
+		return "", newScaffoldError(`cannot scaffold sync-nits workflow when docs.nits_dir is disabled ("")`)
+	}
+	raw := cfg.Docs.NitsDir
+	if strings.TrimSpace(raw) == "" {
+		return "", newScaffoldError(`cannot scaffold sync-nits workflow when docs.nits_dir is disabled ("")`)
+	}
+	if !utf8.ValidString(raw) {
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+	}
+	for _, r := range raw {
+		if r < 0x20 || (r >= 0x7F && r <= 0x9F) || r == '\u2028' || r == '\u2029' {
+			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+		}
+	}
+	stripped := strings.TrimSpace(raw)
+	if fsutil.IsAnchoredPath(stripped) {
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+	}
+	normalized := strings.ReplaceAll(stripped, `\`, "/")
+	if strings.Contains(normalized, "//") {
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+	}
+	normalized = strings.TrimRight(normalized, "/")
+	if normalized == "" {
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+	}
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == "" ||
+			seg == "." ||
+			seg == ".." ||
+			strings.ContainsRune(seg, ':') ||
+			strings.ContainsAny(seg, nitsDirForbiddenSet) {
+			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+		}
+	}
+	return normalized, nil
+}
+
+// ValidateScaffoldCIPaths pre-validates `.github`, `.github/workflows`, and every
+// workflow target path inside repoRoot fail-closed. Rejects symlinks/junctions at
+// any component and rejects non-directory parent components or non-regular-file
+// workflow targets.
+func ValidateScaffoldCIPaths(repoRoot string, relPaths []string) ([]string, error) {
+	githubDir, err := fsutil.EnsureContained(repoRoot, ".github")
+	if err != nil {
+		return nil, wrapScaffoldError(err, "%v", err)
+	}
+	if info, lErr := os.Lstat(githubDir); lErr == nil {
+		if isLink, _ := fsutil.IsSymlinkOrJunction(githubDir); isLink {
+			return nil, newScaffoldError("refusing to traverse symlink or junction: %s", githubDir)
+		}
+		if !info.IsDir() {
+			return nil, newScaffoldError(".github exists and is not a directory: %s", githubDir)
+		}
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return nil, wrapScaffoldError(lErr, "unable to inspect .github: %v", lErr)
+	}
+
+	workflowsDir, err := fsutil.EnsureContained(repoRoot, filepath.Join(".github", "workflows"))
+	if err != nil {
+		return nil, wrapScaffoldError(err, "%v", err)
+	}
+	if info, lErr := os.Lstat(workflowsDir); lErr == nil {
+		if isLink, _ := fsutil.IsSymlinkOrJunction(workflowsDir); isLink {
+			return nil, newScaffoldError("refusing to traverse symlink or junction: %s", workflowsDir)
+		}
+		if !info.IsDir() {
+			return nil, newScaffoldError(".github/workflows exists and is not a directory: %s", workflowsDir)
+		}
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return nil, wrapScaffoldError(lErr, "unable to inspect .github/workflows: %v", lErr)
+	}
+
+	resolved := make([]string, 0, len(relPaths))
+	for _, rel := range relPaths {
+		target, err := fsutil.EnsureContained(repoRoot, rel)
+		if err != nil {
+			return nil, wrapScaffoldError(err, "%v", err)
+		}
+		if info, lErr := os.Lstat(target); lErr == nil {
+			if isLink, _ := fsutil.IsSymlinkOrJunction(target); isLink {
+				return nil, newScaffoldError("refusing to modify symlink or junction: %s", rel)
+			}
+			if !info.Mode().IsRegular() {
+				return nil, newScaffoldError("workflow target path is not a regular file: %s", rel)
+			}
+		} else if !errors.Is(lErr, os.ErrNotExist) {
+			return nil, wrapScaffoldError(lErr, "unable to inspect workflow target %s: %v", rel, lErr)
+		}
+		resolved = append(resolved, target)
+	}
+	return resolved, nil
+}
+
+// RenderCIWorkflow renders `.github/workflows/stewardkit-ci.yml` byte-for-byte
+// identically to StewardKit v0.9.0.
+func RenderCIWorkflow(cfg *config.Config, baseBranch string, withCheckBar bool) (string, error) {
+	if cfg == nil {
+		return "", newScaffoldError("config must not be nil")
+	}
+	branch, err := ValidateWorkflowBranch(baseBranch)
+	if err != nil {
+		return "", err
+	}
+	branchJSON := jsonString(branch)
+
+	lines := []string{
+		"name: StewardKit Checks",
+		"",
+		"on:",
+		"  push:",
+		"    branches: [" + branchJSON + "]",
+		"  pull_request:",
+		"    branches: [" + branchJSON + "]",
+		"  workflow_dispatch:",
+		"",
+		"permissions:",
+		"  contents: read",
+		"",
+		"concurrency:",
+		"  group: stewardkit-ci-${{ github.event.pull_request.number || github.ref }}",
+		fmt.Sprintf("  cancel-in-progress: ${{ github.ref != 'refs/heads/%s' }}", branch),
+		"",
+		"jobs:",
+		"  stewardkit:",
+		"    runs-on: ubuntu-latest",
+		"    timeout-minutes: 10",
+		"    steps:",
+		"      - name: Checkout repository",
+		"        uses: " + PinnedCheckoutAction,
+		"        with:",
+	}
+	if withCheckBar {
+		lines = append(lines, "          fetch-depth: 0")
+	}
+	lines = append(lines,
+		"          persist-credentials: false",
+		"",
+		"      - name: Set up uv",
+		"        uses: "+PinnedSetupUVAction,
+		"        with:",
+		"          enable-cache: true",
+		"",
+		"      - name: Check managed harness sync",
+		"        run: uvx stewardkit sync --check --json",
+		"",
+		"      - name: Run doctor diagnostics",
+		"        run: uvx stewardkit doctor --allow-missing-specialists --json",
+	)
+
+	if cfg.Bar.RequireTestsDocParity {
+		lines = append(lines,
+			"",
+			"      - name: Check test-doc parity",
+			"        run: uvx stewardkit check-tests --json",
+		)
+	} else if cfg.Tests.CheckDocReaders && !withCheckBar {
+		lines = append(lines,
+			"",
+			"      - name: Check doc-reading tests",
+			"        run: uvx stewardkit check-tests --doc-readers-only --json",
+		)
+	}
+
+	if withCheckBar {
+		lines = append(lines,
+			"",
+			"      - name: Check automated Bar gates",
+			"        shell: bash",
+			"        env:",
+			"          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}",
+			"          DEFAULT_BASE_REF: "+branchJSON,
+			"        run: |",
+			"          set -euo pipefail",
+			`          BASE_BRANCH="${PR_BASE_REF:-$DEFAULT_BASE_REF}"`,
+			`          uvx stewardkit check-bar --base "origin/${BASE_BRANCH}" --json`,
+		)
+	}
+
+	return strings.Join(lines, "\n") + "\n", nil
+}
+
+// RenderSyncNitsWorkflow renders `.github/workflows/stewardkit-sync-nits.yml`
+// byte-for-byte identically to StewardKit v0.9.0.
+func RenderSyncNitsWorkflow(cfg *config.Config, baseBranch string) (string, error) {
+	if cfg == nil {
+		return "", newScaffoldError("config must not be nil")
+	}
+	branch, err := ValidateWorkflowBranch(baseBranch)
+	if err != nil {
+		return "", err
+	}
+	nitsDir, err := ValidateNitsDirForWorkflow(cfg)
+	if err != nil {
+		return "", err
+	}
+	branchJSON := jsonString(branch)
+	nitsGlobJSON := jsonString(nitsDir + "/**")
+
+	lines := []string{
+		"name: Sync Nits to Issues",
+		"",
+		"on:",
+		"  pull_request:",
+		"    types: [closed]",
+		"    branches: [" + branchJSON + "]",
+		"    paths: [" + nitsGlobJSON + "]",
+		"  workflow_dispatch:",
+		"    inputs:",
+		"      backfill_closed:",
+		`        description: "Backfill GitHub issues for archived/closed nits"`,
+		"        required: false",
+		"        type: boolean",
+		"        default: false",
+		"      dry_run:",
+		`        description: "Preview sync actions without creating or updating GitHub issues"`,
+		"        required: false",
+		"        type: boolean",
+		"        default: false",
+		"",
+		"permissions:",
+		"  contents: read",
+		"  issues: write",
+		"",
+		"concurrency:",
+		"  group: stewardkit-sync-nits",
+		"  cancel-in-progress: false",
+		"",
+		"jobs:",
+		"  sync-nits:",
+		"    # Merged fork PRs receive a read-only GITHUB_TOKEN on pull_request; sync them via workflow_dispatch.",
+		"    if: >-",
+		fmt.Sprintf("      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/%s') ||", branch),
+		"      (github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository)",
+		"    runs-on: ubuntu-latest",
+		"    timeout-minutes: 10",
+		"    steps:",
+		"      - name: Checkout repository",
+		"        uses: " + PinnedCheckoutAction,
+		"        with:",
+		"          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}",
+		"          persist-credentials: false",
+		"",
+		"      - name: Set up uv",
+		"        uses: " + PinnedSetupUVAction,
+		"        with:",
+		"          enable-cache: false",
+		"",
+		"      - name: Sync nits to GitHub Issues",
+		"        shell: bash",
+		"        env:",
+		"          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+		"          INPUT_BACKFILL_CLOSED: ${{ inputs.backfill_closed }}",
+		"          INPUT_DRY_RUN: ${{ inputs.dry_run }}",
+		"        run: |",
+		"          set -euo pipefail",
+		`          args=(nits sync-github --repo "$GITHUB_REPOSITORY" --include-archive --no-write)`,
+		`          if [ "${INPUT_BACKFILL_CLOSED:-false}" = "true" ]; then`,
+		"            args+=(--backfill-closed)",
+		"          fi",
+		`          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then`,
+		"            args+=(--dry-run)",
+		"          fi",
+		`          uvx stewardkit "${args[@]}"`,
+	}
+
+	return strings.Join(lines, "\n") + "\n", nil
+}
+
+// readRegularBytesInRoot opens relPath strictly inside root without following
+// symlinks/junctions or blocking on FIFOs, reading at most maxBytes.
+// Returns (nil, false, nil) if the file or its parent directory does not exist.
+func readRegularBytesInRoot(root, relPath string, maxBytes int64) ([]byte, bool, error) {
+	f, err := fsutil.OpenInRoot(root, relPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, relPath)
+	}
+	if info.Size() > maxBytes {
+		return nil, false, &fsutil.FileTooLargeError{Path: relPath, MaxBytes: maxBytes}
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, false, &fsutil.FileTooLargeError{Path: relPath, MaxBytes: maxBytes}
+	}
+	return data, true, nil
+}
+
+// ScaffoldCI generates hardened GitHub Actions workflow files for a Project Mode repository.
+func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	expanded, err := config.ExpandUser(repoRoot)
+	if err != nil {
+		return nil, wrapScaffoldError(err, "unable to resolve repository root %s: %v", repoRoot, err)
+	}
+	root, err := fsutil.ResolveDirStrictCycles(expanded)
+	if err != nil {
+		return nil, wrapScaffoldError(err, "unable to resolve repository root %s: %v", repoRoot, err)
+	}
+
+	rootExists := false
+	if info, statErr := os.Stat(root); statErr == nil {
+		if !info.IsDir() {
+			return nil, newScaffoldError("repository path is not a directory: %s", root)
+		}
+		rootExists = true
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, wrapScaffoldError(statErr, "unable to inspect repository root %s: %v", root, statErr)
+	} else if opts.Config == nil || !opts.DryRun {
+		return nil, newScaffoldError("repository directory does not exist: %s", root)
+	}
+
+	var cfg *config.Config
+	if opts.Config == nil {
+		cfgCandidate := filepath.Join(root, config.ConfigFilename)
+		if _, lErr := os.Lstat(cfgCandidate); errors.Is(lErr, os.ErrNotExist) {
+			return nil, newScaffoldError(
+				"missing %s; scaffold-ci requires Project Mode — run `stewardkit init` first",
+				config.ConfigFilename,
+			)
+		}
+		loaded, loadErr := config.Load(ctx, root, config.LoadOptions{
+			DisableLocal: true,
+			DisableUser:  true,
+		})
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		cfg = loaded
+	} else {
+		cfg = opts.Config
+	}
+
+	if cfg.Mode != config.ModeProject {
+		return nil, newScaffoldError(
+			"scaffold-ci requires Project Mode (got mode=%q); run `stewardkit init` first",
+			cfg.Mode,
+		)
+	}
+
+	rawBranch := cfg.Git.DefaultBranch
+	if opts.BaseBranch != nil {
+		rawBranch = *opts.BaseBranch
+	}
+	effectiveBranch, err := ValidateWorkflowBranch(rawBranch)
+	if err != nil {
+		return nil, err
+	}
+
+	type plannedWorkflow struct {
+		relPath string
+		content string
+	}
+
+	ciContent, err := RenderCIWorkflow(cfg, effectiveBranch, opts.WithCheckBar)
+	if err != nil {
+		return nil, err
+	}
+	planned := []plannedWorkflow{{relPath: CIWorkflowRel, content: ciContent}}
+
+	if opts.WithSyncNits {
+		nitsContent, err := RenderSyncNitsWorkflow(cfg, effectiveBranch)
+		if err != nil {
+			return nil, err
+		}
+		planned = append(planned, plannedWorkflow{relPath: SyncNitsWorkflowRel, content: nitsContent})
+	}
+
+	if rootExists {
+		relPaths := make([]string, len(planned))
+		for i, item := range planned {
+			relPaths[i] = item.relPath
+		}
+		if _, err := ValidateScaffoldCIPaths(root, relPaths); err != nil {
+			return nil, err
+		}
+	}
+
+	actions := make([]Action, 0, len(planned))
+	var writes []plannedWorkflow
+
+	for _, item := range planned {
+		desiredBytes := []byte(item.content)
+		var existingBytes []byte
+		exists := false
+		if rootExists {
+			var readErr error
+			existingBytes, exists, readErr = readRegularBytesInRoot(root, item.relPath, MaxWorkflowReadBytes)
+			if readErr != nil {
+				return nil, wrapScaffoldError(readErr, "unable to read existing workflow %s: %v", item.relPath, readErr)
+			}
+		}
+
+		if exists {
+			normalizedExisting := bytes.ReplaceAll(existingBytes, []byte("\r\n"), []byte("\n"))
+			if bytes.Equal(normalizedExisting, desiredBytes) {
+				actions = append(actions, Action{
+					RelPath:  item.relPath,
+					Status:   "unchanged",
+					ByteSize: len(desiredBytes),
+					Detail:   "up to date",
+				})
+			} else if !opts.Force {
+				actions = append(actions, Action{
+					RelPath:  item.relPath,
+					Status:   "skipped",
+					ByteSize: len(existingBytes),
+					Detail:   "exists (pass --force to overwrite)",
+				})
+			} else {
+				actions = append(actions, Action{
+					RelPath:  item.relPath,
+					Status:   "updated",
+					ByteSize: len(desiredBytes),
+					Detail:   "overwritten via --force",
+				})
+				writes = append(writes, item)
+			}
+		} else {
+			actions = append(actions, Action{
+				RelPath:  item.relPath,
+				Status:   "created",
+				ByteSize: len(desiredBytes),
+				Detail:   "generated",
+			})
+			writes = append(writes, item)
+		}
+	}
+
+	if !opts.DryRun {
+		for _, item := range writes {
+			if err := fsutil.WriteFileAtomicInRoot(root, item.relPath, []byte(item.content), 0o644); err != nil {
+				return nil, wrapScaffoldError(err, "unable to write workflow %s: %v", item.relPath, err)
+			}
+		}
+	}
+
+	return &Report{
+		OK:         true,
+		RepoRoot:   root,
+		BaseBranch: effectiveBranch,
+		DryRun:     opts.DryRun,
+		Force:      opts.Force,
+		Actions:    actions,
+	}, nil
+}
