@@ -1492,3 +1492,323 @@ func TestCheckBarSharedGitContextEdgeCases(t *testing.T) {
 		t.Errorf("missing default branch secret_scan should FAIL on uncommitted secret")
 	}
 }
+
+func TestCheckBarR3_1CommittedHeadSecretMaskedByStagedChanges(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fakeGH := "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+	setupBranchRepo := func(t *testing.T, name string) (repo, home string) {
+		t.Helper()
+		tmp := t.TempDir()
+		home = filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo = filepath.Join(tmp, name)
+		initGitRepoTest(t, repo, "main")
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+		writeFileTest(t, repo, "src/app.py", "x = 1\n")
+		writeProjectConfigTest(t, repo, defaultProjectConfigOpts())
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+		runGitTest(t, repo, "checkout", "-b", "feat/"+name)
+		return repo, home
+	}
+
+	assertSecretFail := func(t *testing.T, label string, rep *CheckBarReport, wantPath string) int {
+		t.Helper()
+		if rep.OK {
+			t.Fatalf("%s bypassed check-bar: checks=%+v", label, rep.Checks)
+		}
+		sec := findCheck(t, rep.Checks, "secret_scan")
+		if sec.Status != checks.StatusFail {
+			t.Fatalf("%s secret_scan = %+v, want FAIL", label, sec)
+		}
+		if strings.Contains(sec.Detail, fakeGH) {
+			t.Errorf("%s secret_scan leaked raw secret in detail", label)
+		}
+		found := false
+		secretCount := 0
+		for _, f := range rep.PrescreenFindings {
+			if strings.Contains(f.Snippet, fakeGH) {
+				t.Errorf("%s finding leaked raw secret in snippet", label)
+			}
+			if f.Category == "secret" {
+				secretCount++
+				if f.Path == wantPath {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s expected secret finding for %s, got %+v", label, wantPath, rep.PrescreenFindings)
+		}
+		return secretCount
+	}
+
+	// 1. Committed secret + staged revert ("M ") -> secret_scan FAIL
+	t.Run("committed_secret_staged_revert_M", func(t *testing.T) {
+		repo, home := setupBranchRepo(t, "staged-revert")
+		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		runGitTest(t, repo, "commit", "-m", "commit secret")
+		writeFileTest(t, repo, "src/app.py", "x = 1\n")
+		runGitTest(t, repo, "add", "src/app.py")
+
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		assertSecretFail(t, "staged revert (M )", rep, "src/app.py")
+	})
+
+	// 2. Committed new secret file + staged git rm ("D ") -> secret_scan FAIL
+	t.Run("committed_new_secret_staged_rm_D", func(t *testing.T) {
+		repo, home := setupBranchRepo(t, "staged-rm")
+		writeFileTest(t, repo, "src/head_secret.py", "TOKEN = \""+fakeGH+"\"\n")
+		runGitTest(t, repo, "add", "src/head_secret.py")
+		runGitTest(t, repo, "commit", "-m", "commit new secret file")
+		runGitTest(t, repo, "rm", "src/head_secret.py")
+
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		assertSecretFail(t, "staged rm (D )", rep, "src/head_secret.py")
+	})
+
+	// 3a. Committed new-in-HEAD secret + staged git mv to exempt path docs/nits/moved.md ("R ") -> secret_scan FAIL
+	t.Run("committed_new_secret_staged_mv_to_exempt_R", func(t *testing.T) {
+		repo, home := setupBranchRepo(t, "staged-mv-new-exempt")
+		writeFileTest(t, repo, "src/head_secret.py", "TOKEN = \""+fakeGH+"\"\n")
+		runGitTest(t, repo, "add", "src/head_secret.py")
+		runGitTest(t, repo, "commit", "-m", "commit new secret file")
+		if err := os.MkdirAll(filepath.Join(repo, "docs", "nits"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repo, "mv", "src/head_secret.py", "docs/nits/moved.md")
+
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		assertSecretFail(t, "staged mv new-in-HEAD to exempt (R )", rep, "src/head_secret.py")
+	})
+
+	// 3b. Committed modified-from-base secret + staged git mv to exempt path docs/nits/moved.md ("R ") -> secret_scan FAIL
+	t.Run("committed_modified_secret_staged_mv_to_exempt_R", func(t *testing.T) {
+		repo, home := setupBranchRepo(t, "staged-mv-mod-exempt")
+		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		runGitTest(t, repo, "commit", "-m", "commit modified secret")
+		if err := os.MkdirAll(filepath.Join(repo, "docs", "nits"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repo, "mv", "src/app.py", "docs/nits/moved.md")
+
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		assertSecretFail(t, "staged mv modified-from-base to exempt (R )", rep, "src/app.py")
+	})
+
+	// 4. Committed secret overwritten by staged git mv -f src/clean.py src/head_secret.py ("R " via destGit) -> secret_scan FAIL
+	t.Run("committed_secret_overwritten_by_staged_mv_destGit_R", func(t *testing.T) {
+		repo, home := setupBranchRepo(t, "staged-mv-overwrite")
+		writeFileTest(t, repo, "src/clean.py", "clean = True\n")
+		writeFileTest(t, repo, "src/head_secret.py", "TOKEN = \""+fakeGH+"\"\n")
+		runGitTest(t, repo, "add", "src/clean.py", "src/head_secret.py")
+		runGitTest(t, repo, "commit", "-m", "commit clean and secret files")
+		runGitTest(t, repo, "mv", "-f", "src/clean.py", "src/head_secret.py")
+
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		assertSecretFail(t, "staged mv -f overwrite (R via destGit)", rep, "src/head_secret.py")
+	})
+
+	// 5a. Committed secret + staged clean revert + unstaged edit ("MM") -> secret_scan FAIL
+	t.Run("committed_secret_staged_revert_unstaged_edit_MM", func(t *testing.T) {
+		repo, home := setupBranchRepo(t, "staged-revert-mm")
+		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		runGitTest(t, repo, "commit", "-m", "commit secret")
+		writeFileTest(t, repo, "src/app.py", "x = 1\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		writeFileTest(t, repo, "src/app.py", "x = 2\n")
+
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		assertSecretFail(t, "staged revert + unstaged edit (MM)", rep, "src/app.py")
+	})
+
+	// 5b. Committed secret + staged clean revert + unstaged delete ("MD") -> secret_scan FAIL
+	t.Run("committed_secret_staged_revert_unstaged_delete_MD", func(t *testing.T) {
+		repo, home := setupBranchRepo(t, "staged-revert-md")
+		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		runGitTest(t, repo, "commit", "-m", "commit secret")
+		writeFileTest(t, repo, "src/app.py", "x = 1\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		if err := os.Remove(filepath.Join(repo, "src", "app.py")); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		assertSecretFail(t, "staged revert + unstaged delete (MD)", rep, "src/app.py")
+	})
+
+	// 6. Committed secret + staged typechange to symlink ("T ") -> secret_scan FAIL
+	t.Run("committed_secret_staged_typechange_symlink_T", func(t *testing.T) {
+		repo, home := setupBranchRepo(t, "staged-typechange")
+		writeFileTest(t, repo, "src/target.py", "ok = True\n")
+		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+		runGitTest(t, repo, "add", "src/target.py", "src/app.py")
+		runGitTest(t, repo, "commit", "-m", "commit secret")
+
+		appPath := filepath.Join(repo, "src", "app.py")
+		if err := os.Remove(appPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("target.py", appPath); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("os.Symlink unavailable on Windows without privileges: %v", err)
+			}
+			t.Fatalf("os.Symlink failed: %v", err)
+		}
+		runGitTest(t, repo, "add", "src/app.py")
+
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		assertSecretFail(t, "staged typechange to symlink (T )", rep, "src/app.py")
+	})
+
+	// 7. Unstaged delete + untracked exempt copy (" D" + "?? docs/nits/moved.md") -> secret_scan FAIL
+	t.Run("unstaged_delete_plus_untracked_exempt_copy", func(t *testing.T) {
+		repo, home := setupBranchRepo(t, "unstaged-del-exempt-copy")
+		secretContent := "TOKEN = \"" + fakeGH + "\"\n"
+		writeFileTest(t, repo, "src/head_secret.py", secretContent)
+		runGitTest(t, repo, "add", "src/head_secret.py")
+		runGitTest(t, repo, "commit", "-m", "commit secret file")
+
+		writeFileTest(t, repo, "docs/nits/moved.md", secretContent)
+		if err := os.Remove(filepath.Join(repo, "src", "head_secret.py")); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		assertSecretFail(t, "unstaged delete + untracked exempt copy ( D + ??)", rep, "src/head_secret.py")
+	})
+
+	// 8. Committed secret + non-masking staged edit ("M " appending clean line) -> secret_scan FAIL with EXACT count == 1
+	t.Run("committed_secret_non_masking_staged_edit_no_double_count", func(t *testing.T) {
+		repo, home := setupBranchRepo(t, "staged-non-masking")
+		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		runGitTest(t, repo, "commit", "-m", "commit secret")
+		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\ny = 2\n")
+		runGitTest(t, repo, "add", "src/app.py")
+
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		count := assertSecretFail(t, "non-masking staged edit (M )", rep, "src/app.py")
+		if count != 1 {
+			t.Fatalf("non-masking staged edit reported %d secret findings, want exactly 1 (zero double-counting): %+v", count, rep.PrescreenFindings)
+		}
+	})
+
+	// 9. Unit test for parsePorcelainHeadDivergentZ
+	t.Run("parsePorcelainHeadDivergentZ_unit", func(t *testing.T) {
+		exempt := prescreens.NormalizeExemptPatterns([]string{"docs/findings.md", "docs/nits"})
+
+		// R/C both-side extraction, A /AM/AD/AT skipping, unmerged AU/AA inclusion,
+		// unstaged/untracked/ignored skipping, exempt filtering, and deduplication.
+		raw := strings.Join([]string{
+			"R  docs/nits/moved.md", "src/from_exempt_dest.py",
+			"R  src/overwrite_dest.py", "src/clean_src.py",
+			"C  src/copy_dest.py", "src/copy_src.py",
+			"A  src/staged_add.py",
+			"AM src/staged_add_mod.py",
+			"AD src/staged_add_del.py",
+			"AT src/staged_add_type.py",
+			"AU src/unmerged_au.py",
+			"AA src/unmerged_aa.py",
+			"UU src/unmerged_uu.py",
+			"M  src/mod.py",
+			"MM src/mod.py", // duplicate gitPath -> deduplicated
+			"D  src/del.py",
+			"T  src/typechange.py",
+			"M  docs/findings.md",
+			"M  docs/nits/note.md",
+			" M src/unstaged_only.py",
+			" D src/unstaged_del.py",
+			"?? src/untracked.py",
+			"!! src/ignored.py",
+		}, "\x00") + "\x00"
+
+		got := parsePorcelainHeadDivergentZ(raw, "", exempt, false)
+		want := []porcelainPathEntry{
+			{gitPath: "src/from_exempt_dest.py", rel: "src/from_exempt_dest.py"},
+			{gitPath: "src/overwrite_dest.py", rel: "src/overwrite_dest.py"},
+			{gitPath: "src/clean_src.py", rel: "src/clean_src.py"},
+			{gitPath: "src/copy_dest.py", rel: "src/copy_dest.py"},
+			{gitPath: "src/copy_src.py", rel: "src/copy_src.py"},
+			{gitPath: "src/unmerged_au.py", rel: "src/unmerged_au.py"},
+			{gitPath: "src/unmerged_aa.py", rel: "src/unmerged_aa.py"},
+			{gitPath: "src/unmerged_uu.py", rel: "src/unmerged_uu.py"},
+			{gitPath: "src/mod.py", rel: "src/mod.py"},
+			{gitPath: "src/del.py", rel: "src/del.py"},
+			{gitPath: "src/typechange.py", rel: "src/typechange.py"},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("parsePorcelainHeadDivergentZ len = %d (%+v), want %d (%+v)", len(got), got, len(want), want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("parsePorcelainHeadDivergentZ[%d] = %+v, want %+v", i, got[i], want[i])
+			}
+		}
+
+		// Monorepo core.ignorecase subpath folding + exempt filtering
+		monoRaw := strings.Join([]string{
+			"R  packages/pkga/docs/nits/moved.md", "packages/pkga/src/secret.py",
+			"AU packages/pkga/src/conflict.py",
+			"A  packages/pkga/src/new_add.py",
+			"M  packages/pkgb/src/outside.py",
+		}, "\x00") + "\x00"
+
+		gotCI := parsePorcelainHeadDivergentZ(monoRaw, "Packages/PkgA", exempt, true)
+		wantCI := []porcelainPathEntry{
+			{gitPath: "packages/pkga/src/secret.py", rel: "src/secret.py"},
+			{gitPath: "packages/pkga/src/conflict.py", rel: "src/conflict.py"},
+		}
+		if len(gotCI) != len(wantCI) {
+			t.Fatalf("parsePorcelainHeadDivergentZ(ci=true) = %+v, want %+v", gotCI, wantCI)
+		}
+		for i := range wantCI {
+			if gotCI[i] != wantCI[i] {
+				t.Errorf("parsePorcelainHeadDivergentZ(ci=true)[%d] = %+v, want %+v", i, gotCI[i], wantCI[i])
+			}
+		}
+
+		// Case-sensitive mode rejects mismatched subpath casing
+		if gotCS := parsePorcelainHeadDivergentZ(monoRaw, "Packages/PkgA", exempt, false); len(gotCS) != 0 {
+			t.Errorf("parsePorcelainHeadDivergentZ(ci=false) = %+v, want empty", gotCS)
+		}
+	})
+}

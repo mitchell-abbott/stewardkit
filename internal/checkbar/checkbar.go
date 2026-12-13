@@ -1693,6 +1693,65 @@ func parsePorcelainDivergentZ(
 	return divergent
 }
 
+// parsePorcelainHeadDivergentZ extracts non-exempt paths where the index (X)
+// diverges from HEAD (x != ' ', excluding untracked "??", ignored "!!", and
+// non-unmerged staged adds "A "/"AM"/"AD"/"AT" which do not exist in HEAD).
+// For renames and copies ("R"/"C"), both destination and source paths are
+// considered so staged renames to exempt paths or overwrites of committed files
+// still surface committed diffBase..HEAD content.
+func parsePorcelainHeadDivergentZ(
+	raw, repoSubpath string,
+	exemptPatterns []string,
+	caseInsensitive bool,
+) []porcelainPathEntry {
+	tokens := strings.Split(raw, "\x00")
+	var headDivergent []porcelainPathEntry
+	seenGit := make(map[string]bool)
+	idx := 0
+	total := len(tokens)
+	for idx < total {
+		entry := tokens[idx]
+		idx++
+		if len(entry) < 4 {
+			continue
+		}
+		xy := entry[:2]
+		destGit := entry[3:]
+		srcGit := ""
+		hasSrc := false
+		if strings.ContainsAny(xy, "RC") && idx < total {
+			srcGit = tokens[idx]
+			idx++
+			hasSrc = true
+		}
+		x, y := xy[0], xy[1]
+		if x == ' ' || x == '?' || x == '!' {
+			continue
+		}
+		if x == 'A' && y != 'U' && y != 'A' {
+			continue
+		}
+		candidates := []string{destGit}
+		if hasSrc && srcGit != "" {
+			candidates = append(candidates, srcGit)
+		}
+		for _, gitPath := range candidates {
+			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+			if !inside || rel == "" || rel == "." {
+				continue
+			}
+			if prescreens.IsPathExempt(rel, exemptPatterns) {
+				continue
+			}
+			if !seenGit[gitPath] {
+				seenGit[gitPath] = true
+				headDivergent = append(headDivergent, porcelainPathEntry{rel: rel, gitPath: gitPath})
+			}
+		}
+	}
+	return headDivergent
+}
+
 func escapeSyntheticDiffPath(p string) string {
 	p = strings.ReplaceAll(p, `\`, `\\`)
 	p = strings.ReplaceAll(p, "\n", `\n`)
@@ -1890,6 +1949,45 @@ func collectGitPrescreenInputs(
 				diffText += "\n"
 			}
 			diffText += divRes.Stdout
+		}
+	}
+
+	// Close HEAD vs. index divergence blind spots for staged entries where x != ' '
+	// (excluding non-unmerged staged adds) so committed secrets in diffBase..HEAD
+	// cannot be masked by staged reverts, deletions, renames to exempt paths,
+	// overwrites, or typechanges. Intentionally do NOT append headDivergent to
+	// reviewableRel so working-tree file counts for python_compat remain exact.
+	if gctx.headSHA != "" && gctx.diffBase != "" && gctx.diffBase != gctx.headSHA {
+		headDivergent := parsePorcelainHeadDivergentZ(gctx.porcelainRaw, gctx.repoSubpath, exemptPatterns, gctx.caseInsensitive)
+		if len(headDivergent) > 0 {
+			headArgs := []string{
+				"-c", "core.quotepath=false",
+				"diff",
+				"--no-ext-diff",
+				"--no-textconv",
+				"--no-color",
+				"--src-prefix=a/",
+				"--dst-prefix=b/",
+				"--unified=3",
+				gctx.diffBase + ".." + gctx.headSHA,
+				"--",
+			}
+			for _, item := range headDivergent {
+				headArgs = append(headArgs, ":(literal)"+item.gitPath)
+			}
+			headRes, headErr := gitutil.RunGit(ctx, gctx.gitToplevel, headArgs...)
+			if headErr != nil {
+				return nil, &CheckBarError{
+					Msg: fmt.Sprintf("unable to compute git HEAD diff: %s", gitErrDetail(headRes, headErr)),
+					Err: headErr,
+				}
+			}
+			if headRes.Stdout != "" {
+				if diffText != "" && !strings.HasSuffix(diffText, "\n") {
+					diffText += "\n"
+				}
+				diffText += headRes.Stdout
+			}
 		}
 	}
 
