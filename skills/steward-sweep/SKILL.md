@@ -27,7 +27,7 @@ Scale ceremony to `[stewardkit].profile`:
 
 Pre-flight:
 1. **Checkpoint commit & push** (delegate to git specialist when subagents are active; run inline under single-agent/fallback — never run inline under subagents without a stated rare exception): commit with zero `git.blocked_staged_globs` staged (ordered `!` negations, `"!.env.example"` default); push `origin` only if `git remote` lists it (never force-push).
-2. Run **`stewardkit sweep-prep --out <scratchpad>`** on the clean tree (see `stewardkit sweep-prep --help` and `docs/configuration.md` for optional flags like `--base`, `--prev-sha`, `--allow-protected`, `--grep`, `--run-tests`, `--no-prescreens`, `--json`):
+2. Run **`stewardkit sweep-prep --out <scratchpad>`** on the clean tree (see `stewardkit sweep-prep --help` and `docs/configuration.md` for optional flags like `--base`, `--prev-sha`, `--pre-commit`, `--allow-protected`, `--grep`, `--run-tests`, `--no-prescreens`, `--json`):
    - Runs all pre-sweep checks (folded `check-bar` gates + diff-scoped static pre-screens `secret_scan`, `python_compat`, advisory `perf_prescreen`), redacts matched secrets across rendered bundles, and embeds `## Static Pre-Screens`.
    - Auto-detects `security_audit_required` and `performance_audit_required` (including `perf_prescreen` advisory `WARN` escalation), honoring `[stewardkit.bar].security_audit` and `[stewardkit.bar].performance_audit` (both default `true`, locked out of `.stewardkit.local.toml`, Global-only in user config; `bar.security_audit = false` still keeps `secret_scan` active unless `--no-prescreens` is passed).
    - Bundles `(a)` frozen non-exempt diff/stat/files, `(b)` interaction-surface references, `(c)` the `.git/` guardrail banner, and mode-aware `Recommended Specialist Bindings`.
@@ -47,7 +47,7 @@ Pre-flight:
 
 *(Skipped in `light` profile.)*
 1. When delegating, bind a **distinct** `triage` specialist to a matched `SKILL.md` (same load/cite/unmatched rules); under `single-agent`/fallback, run a separate **Triage** hat checking every claim against code, tests, and `docs.intent`.
-2. Classify: **Keep** (valid in-scope); **Open Follow-Up** (valid out-of-scope — log in `docs.findings` unless `light`/`""`; check in above `hygiene.max_followups_before_checkin > 0`); **Drop** (out-of-bar/false positive — keep **`Dropped`** + reason via `stewardkit findings drop`, never delete).
+2. Classify: **Keep** (valid in-scope); **Open Follow-Up** (valid out-of-scope — log in `docs.findings` unless `light`/`""`; verify open/follow-up counts deterministically via **`stewardkit findings list`** and check in above `hygiene.max_followups_before_checkin > 0`); **Drop** (out-of-bar/false positive — keep **`Dropped`** + reason via `stewardkit findings drop`, never delete).
 3. Once unfrozen, update `docs.findings` via **`stewardkit findings record`** / **`stewardkit findings drop`** (skip if `light`/`""`; delegate to Technical Writer if CLI unavailable) and log non-blocking nits via **`stewardkit nits add`** (pass `--no-new-nits` during a nit-clearing sweep).
 
 ### 4. Fix-by-Class Round
@@ -56,7 +56,7 @@ If kept findings exist:
 1. **Fix all kept findings in one round** (never piecemeal); check `docs.findings` for repeats and fix the full class across the diff.
 2. **Coherence check** (`steward-orchestrate`): settle same-spot conflicts upfront; log under **"Same-spot choices"** in `docs.how_it_works`.
 3. **Failing tests first** under `tests.roots` for the class, fix it, run **`stewardkit check-tests --scaffold`** to stub new tests into `docs.tests` (figure-free descriptions), and verify with `stewardkit check-tests` if parity is enabled.
-4. **Pre-Commit Fix-Verification Triage (Round 2+):** Before committing Round 2+ fixes (when `profile != light`), run a read-only Fix-Verification Triage pass (distinct `triage` specialist such as `agency-reality-checker`, or separate Triage hat under `single-agent`) checking the fix across all sibling callers/detectors and verifying prior rounds' fixed findings in `docs.findings` to ensure nothing resurfaced, confirming full-class resolution and zero regressions before triggering another full sweep.
+4. **Pre-Commit Fix-Verification Triage (Round 2+):** Before committing Round 2+ fixes (when `profile != light`), run **`stewardkit sweep-prep --pre-commit --out <scratchpad>`** first to deterministically bundle the secret-redacted uncommitted diff, folded Bar/pre-screens, auto-extracted prior findings regression checklist (`## Prior Findings Regression Checklist`), interaction refs, `.git/` guardrail banner, and `triage` specialist binding *(fallback if CLI unavailable: inspect `git diff` + `docs.findings` manually)*. Then run a read-only Fix-Verification Triage pass (distinct `triage` specialist such as `agency-reality-checker`, or separate Triage hat under `single-agent`) against that bundle, checking the fix across all sibling callers/detectors and verifying prior rounds' fixed findings in `docs.findings` to ensure nothing resurfaced, confirming full-class resolution and zero regressions before triggering another full sweep.
 5. **Never punt re-review findings** — fix same round; commit & push (delegate to git specialist when subagents are active; inline under single-agent/fallback) before re-review.
 
 ### 5. Fresh Re-Review & Exit

@@ -862,3 +862,209 @@ func TestOrchestrationModeLocalAndUserOverridesOnStrictRepo(t *testing.T) {
 		t.Errorf("global sweep-prep mismatch: mode=%q orch=%q sr=%+v", gSP.Mode, gSP.OrchestrationMode, gSP.SpecialistRouting)
 	}
 }
+
+func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := makeTempDirResolved(t)
+	kit := omcMakeKit(t, tmp)
+
+	// Home with 0 third-party specialist skills (only managed stewardkit skills).
+	emptyHome := filepath.Join(tmp, "empty_home")
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		KitRoot:    kit,
+		HomeDir:    emptyHome,
+		Mode:       omcInstallMode(),
+		InstallAll: true,
+	}); err != nil {
+		t.Fatalf("InstallGlobal(emptyHome) failed: %v", err)
+	}
+
+	// Home with installed third-party specialists (including triage, git-workflow, code-review, backend).
+	skilledHome := filepath.Join(tmp, "skilled_home")
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		KitRoot:    kit,
+		HomeDir:    skilledHome,
+		Mode:       omcInstallMode(),
+		InstallAll: true,
+	}); err != nil {
+		t.Fatalf("InstallGlobal(skilledHome) failed: %v", err)
+	}
+	writeFixtureFile(t, skilledHome, ".claude/skills/agency-reality-checker/SKILL.md",
+		"---\nname: agency-reality-checker\ndescription: Reality checker evidence verification QA specialist for independent triage.\n---\n# Reality Checker\n",
+	)
+	writeFixtureFile(t, skilledHome, ".claude/skills/agency-git-workflow-master/SKILL.md",
+		"---\nname: agency-git-workflow-master\ndescription: Expert in git workflow branching commits rebasing and PR delivery.\n---\n# Git Workflow Master\n",
+	)
+	writeFixtureFile(t, skilledHome, ".claude/skills/agency-code-reviewer/SKILL.md",
+		"---\nname: agency-code-reviewer\ndescription: Expert code reviewer for correctness maintainability security and performance reviews.\n---\n# Code Reviewer\n",
+	)
+	writeFixtureFile(t, skilledHome, ".claude/skills/agency-backend-architect/SKILL.md",
+		"---\nname: agency-backend-architect\ndescription: Senior backend architect for Python and Go services APIs and databases.\n---\n# Backend Architect\n",
+	)
+
+	for _, mode := range []string{"subagents", "auto", "single-agent"} {
+		mode := mode
+		repo := filepath.Join(tmp, "precommit_repo_"+strings.ReplaceAll(mode, "-", "_"))
+		if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+			Profile:                 omcStrPtr("strict"),
+			OrchestrationMode:       omcStrPtr(mode),
+			Harnesses:               []string{"claude"},
+			RequireSpecialistSkills: omcBoolPtr(true),
+			RequireTestsDocParity:   omcBoolPtr(false),
+			MinFreeDiskGB:           omcFloatPtr(0.0),
+		}); err != nil {
+			t.Fatalf("InitRepo(%s) failed: %v", mode, err)
+		}
+		omcInitGitWithFeatureCommit(t, repo, "feat/precommit-"+mode)
+		// Create uncommitted working-tree fix for --pre-commit bundling.
+		writeFixtureFile(t, repo, "src/service.py", "VALUE = 3\n")
+
+		// A. Without installed specialist skills (require_specialist_skills = true):
+		//    subagents & auto require pause and prioritize triage; single-agent never pauses and renders Single-Agent Triage Hat.
+		repEmpty, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+			PreCommit:   true,
+			HomeDir:     emptyHome,
+			DiskUsageFn: omcAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("[%s] PrepareSweep(pre-commit, emptyHome) failed: %v", mode, err)
+		}
+		if !repEmpty.OK || !repEmpty.PreCommit || repEmpty.OrchestrationMode != mode || repEmpty.SpecialistRouting == nil {
+			t.Fatalf("[%s] unexpected pre-commit report: ok=%v preCommit=%v orch=%q sr=%+v",
+				mode, repEmpty.OK, repEmpty.PreCommit, repEmpty.OrchestrationMode, repEmpty.SpecialistRouting)
+		}
+		domsEmpty := omcDomainSet(repEmpty.SpecialistRouting.Domains)
+		switch mode {
+		case "single-agent":
+			if repEmpty.SpecialistRouting.PauseRequired || domsEmpty["triage"] || domsEmpty["git-workflow"] {
+				t.Errorf("[%s] single-agent pre-commit must not pause or emit triage/git-workflow: %+v", mode, repEmpty.SpecialistRouting)
+			}
+			if !strings.Contains(repEmpty.BundleMarkdown, "Single-Agent Triage Hat") ||
+				!strings.Contains(repEmpty.BundleMarkdown, "_Advisory only (`orchestration_mode = single-agent`):") ||
+				strings.Contains(repEmpty.BundleMarkdown, "**Pause Required") {
+				t.Errorf("[%s] single-agent pre-commit bundle missing Single-Agent Triage Hat or leaked Pause Required", mode)
+			}
+		case "auto":
+			if !repEmpty.SpecialistRouting.PauseRequired || !domsEmpty["triage"] || !domsEmpty["git-workflow"] {
+				t.Errorf("[%s] auto pre-commit expected pause_required + triage + git-workflow: %+v", mode, repEmpty.SpecialistRouting)
+			}
+			if len(repEmpty.SpecialistRouting.Domains) == 0 || repEmpty.SpecialistRouting.Domains[0].Domain != "triage" {
+				t.Errorf("[%s] expected triage prioritized first, got %+v", mode, repEmpty.SpecialistRouting.Domains)
+			}
+			if !strings.Contains(repEmpty.BundleMarkdown, "**Pause Required (when delegating):**") ||
+				!strings.Contains(repEmpty.BundleMarkdown, "Phased Single-Agent Fallback") ||
+				strings.Contains(repEmpty.BundleMarkdown, "Single-Agent Triage Hat") {
+				t.Errorf("[%s] unexpected auto pre-commit bundle markdown", mode)
+			}
+		default: // subagents
+			if !repEmpty.SpecialistRouting.PauseRequired || !domsEmpty["triage"] || !domsEmpty["git-workflow"] {
+				t.Errorf("[%s] subagents pre-commit expected pause_required + triage + git-workflow: %+v", mode, repEmpty.SpecialistRouting)
+			}
+			if len(repEmpty.SpecialistRouting.Domains) == 0 || repEmpty.SpecialistRouting.Domains[0].Domain != "triage" {
+				t.Errorf("[%s] expected triage prioritized first, got %+v", mode, repEmpty.SpecialistRouting.Domains)
+			}
+			if !strings.Contains(repEmpty.BundleMarkdown, "**Pause Required:**") ||
+				strings.Contains(repEmpty.BundleMarkdown, "**Pause Required (when delegating):**") ||
+				strings.Contains(repEmpty.BundleMarkdown, "Single-Agent Triage Hat") {
+				t.Errorf("[%s] unexpected subagents pre-commit bundle markdown", mode)
+			}
+		}
+
+		// CLI JSON & human verification without third-party skills.
+		bundleFile := filepath.Join(tmp, "bundle_"+strings.ReplaceAll(mode, "-", "_")+".md")
+		code, emptyJSONOut, errOut := runCLI(t, nil,
+			"sweep-prep", repo,
+			"--pre-commit",
+			"--out", bundleFile,
+			"--home", emptyHome,
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("[%s] CLI sweep-prep --pre-commit --json failed (%d): %s %s", mode, code, emptyJSONOut, errOut)
+		}
+		var emptyJSON map[string]any
+		if err := json.Unmarshal([]byte(emptyJSONOut), &emptyJSON); err != nil {
+			t.Fatalf("[%s] invalid pre-commit JSON: %v", mode, err)
+		}
+		srEmpty := emptyJSON["specialist_routing"].(map[string]any)
+		if emptyJSON["pre_commit"] != true ||
+			emptyJSON["orchestration_mode"] != mode ||
+			srEmpty["orchestration_mode"] != mode ||
+			srEmpty["pause_required"] != (mode != "single-agent") {
+			t.Errorf("[%s] CLI pre-commit JSON mismatch: pre_commit=%v orch=%v sr=%v",
+				mode, emptyJSON["pre_commit"], emptyJSON["orchestration_mode"], srEmpty)
+		}
+		if mode == "single-agent" {
+			rawBundle, err := os.ReadFile(bundleFile)
+			if err != nil || !strings.Contains(string(rawBundle), "Single-Agent Triage Hat") {
+				t.Errorf("[%s] CLI written bundle missing Single-Agent Triage Hat (err=%v)", mode, err)
+			}
+		}
+
+		code, emptyHuman, errOut := runCLI(t, nil, "sweep-prep", repo, "--pre-commit", "--home", emptyHome)
+		if code != 0 {
+			t.Fatalf("[%s] CLI sweep-prep --pre-commit human failed (%d): %s %s", mode, code, emptyHuman, errOut)
+		}
+		if !strings.Contains(emptyHuman, "pre-commit") {
+			t.Errorf("[%s] CLI human output missing pre-commit indicator:\n%s", mode, emptyHuman)
+		}
+		switch mode {
+		case "single-agent":
+			if !strings.Contains(emptyHuman, "advisory in single-agent mode; specialist skills not required") ||
+				strings.Contains(emptyHuman, "WARN  specialists") {
+				t.Errorf("[%s] unexpected single-agent pre-commit human:\n%s", mode, emptyHuman)
+			}
+		case "auto":
+			if !strings.Contains(emptyHuman, "pause required when delegating") ||
+				!strings.Contains(emptyHuman, "Phased Single-Agent Fallback") {
+				t.Errorf("[%s] unexpected auto pre-commit human:\n%s", mode, emptyHuman)
+			}
+		default:
+			if !strings.Contains(emptyHuman, "(pause required: require_specialist_skills = true)") ||
+				strings.Contains(emptyHuman, "Phased Single-Agent Fallback") {
+				t.Errorf("[%s] unexpected subagents pre-commit human:\n%s", mode, emptyHuman)
+			}
+		}
+
+		// B. With installed specialist skills: subagents & auto bind `triage` specialist cleanly (pause_required=false).
+		code, skilledJSONOut, errOut := runCLI(t, nil,
+			"sweep-prep", repo,
+			"--pre-commit",
+			"--home", skilledHome,
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("[%s] CLI sweep-prep --pre-commit (skilledHome) failed (%d): %s %s", mode, code, skilledJSONOut, errOut)
+		}
+		var skilledJSON map[string]any
+		if err := json.Unmarshal([]byte(skilledJSONOut), &skilledJSON); err != nil {
+			t.Fatalf("[%s] invalid skilled pre-commit JSON: %v", mode, err)
+		}
+		srSkilled := skilledJSON["specialist_routing"].(map[string]any)
+		if srSkilled["pause_required"] != false {
+			t.Errorf("[%s] expected pause_required=false when specialists installed, got %v", mode, srSkilled)
+		}
+		domainsList := srSkilled["domains"].([]any)
+		if mode == "single-agent" {
+			for _, rawDom := range domainsList {
+				dom := rawDom.(map[string]any)
+				if dom["domain"] == "triage" || dom["domain"] == "git-workflow" {
+					t.Errorf("[%s] single-agent must not emit %v domain even when skills installed", mode, dom["domain"])
+				}
+			}
+		} else {
+			if len(domainsList) == 0 {
+				t.Fatalf("[%s] expected non-empty domains with skilledHome", mode)
+			}
+			firstDom := domainsList[0].(map[string]any)
+			if firstDom["domain"] != "triage" || firstDom["matched"] != true {
+				t.Errorf("[%s] expected domains[0] to be matched triage specialist, got %v", mode, firstDom)
+			}
+			matches := firstDom["matches"].([]any)
+			if len(matches) == 0 || matches[0].(map[string]any)["name"] != "agency-reality-checker" {
+				t.Errorf("[%s] expected triage specialist bound to agency-reality-checker, got %v", mode, matches)
+			}
+		}
+	}
+}

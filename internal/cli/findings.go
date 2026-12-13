@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -28,6 +29,26 @@ type findingsJSONPayload struct {
 	DryRun           bool   `json:"dry_run"`
 	RenderedMarkdown string `json:"rendered_markdown"`
 	Detail           string `json:"detail"`
+}
+
+type findingsListJSONPayload struct {
+	OK                        bool                   `json:"ok"`
+	Mode                      string                 `json:"mode"`
+	StateMode                 string                 `json:"state_mode"`
+	StorageMode               string                 `json:"storage_mode"`
+	File                      string                 `json:"file"`
+	Branch                    string                 `json:"branch"`
+	Exists                    bool                   `json:"exists"`
+	StatusFilter              string                 `json:"status_filter"`
+	TotalCount                int                    `json:"total_count"`
+	OpenCount                 int                    `json:"open_count"`
+	ClosedCount               int                    `json:"closed_count"`
+	DroppedCount              int                    `json:"dropped_count"`
+	OpenFollowupCount         int                    `json:"open_followup_count"`
+	MaxFollowupsBeforeCheckin int                    `json:"max_followups_before_checkin"`
+	FollowupCheckinRequired   bool                   `json:"followup_checkin_required"`
+	MissingDropReasons        []string               `json:"missing_drop_reasons"`
+	Items                     []findings.FindingItem `json:"items"`
 }
 
 func (a *App) emitFindingsResult(command string, res *findings.FindingsActionResult, asJSON bool) error {
@@ -86,10 +107,10 @@ func (a *App) emitFindingsResult(command string, res *findings.FindingsActionRes
 func (a *App) newFindingsCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "findings",
-		Short: "Deterministically record, drop, complete, or archive findings ledger entries.",
+		Short: "Deterministically list, record, drop, complete, or archive findings ledger entries.",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return fmt.Errorf("missing subcommand for findings (available: record, drop, complete, archive)")
+			return fmt.Errorf("missing subcommand for findings (available: record, drop, complete, archive, list)")
 		},
 	}
 
@@ -98,6 +119,7 @@ func (a *App) newFindingsCommand() *cobra.Command {
 		a.newFindingsDropCommand(),
 		a.newFindingsCompleteCommand(),
 		a.newFindingsArchiveCommand(),
+		a.newFindingsListCommand(),
 	)
 	return cmd
 }
@@ -338,5 +360,157 @@ func (a *App) newFindingsArchiveCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output result as JSON.")
+	return cmd
+}
+
+func (a *App) newFindingsListCommand() *cobra.Command {
+	var (
+		status   string
+		branch   string
+		homeFlag string
+		asJSON   bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "list [repo]",
+		Short: "List, filter, and summarize active findings ledger entries with follow-up and drop-reason gates.",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			repoArg := "."
+			if len(args) == 1 {
+				repoArg = args[0]
+			}
+
+			homeDir, err := resolveHomeFlag(homeFlag)
+			if err != nil {
+				return a.emitError("findings list", err, asJSON)
+			}
+
+			opts := findings.ListOptions{
+				StatusFilter: status,
+				HomeDir:      homeDir,
+			}
+			if cmd.Flags().Changed("branch") {
+				b := branch
+				opts.Branch = &b
+			}
+
+			res, err := findings.ListFindings(cmd.Context(), repoArg, opts)
+			if err != nil {
+				return a.emitError("findings list", err, asJSON)
+			}
+
+			if asJSON {
+				items := res.Items
+				if items == nil {
+					items = []findings.FindingItem{}
+				}
+				payload := findingsListJSONPayload{
+					OK:                        true,
+					Mode:                      res.Mode,
+					StateMode:                 res.StateMode,
+					StorageMode:               res.StorageMode,
+					File:                      res.File,
+					Branch:                    res.Branch,
+					Exists:                    res.Exists,
+					StatusFilter:              res.StatusFilter,
+					TotalCount:                res.TotalCount,
+					OpenCount:                 res.OpenCount,
+					ClosedCount:               res.ClosedCount,
+					DroppedCount:              res.DroppedCount,
+					OpenFollowupCount:         res.OpenFollowupCount,
+					MaxFollowupsBeforeCheckin: res.MaxFollowupsBeforeCheckin,
+					FollowupCheckinRequired:   res.FollowupCheckinRequired,
+					MissingDropReasons:        nonNilStrings(res.MissingDropReasons),
+					Items:                     items,
+				}
+				if err := emitJSON(a.Stdout, payload); err != nil {
+					return a.emitError("findings list", err, false)
+				}
+				return nil
+			}
+
+			rows := make([][3]string, 0, len(res.Items)+3)
+			switch res.StorageMode {
+			case "excluded":
+				rows = append(rows, [3]string{"INFO", "findings_list", "excluded mode (projectless.exclude_paths matched)"})
+			case "chat":
+				rows = append(rows, [3]string{"INFO", "findings_list", "global chat mode (no ledger file on disk)"})
+			case "disabled":
+				rows = append(rows, [3]string{"INFO", "findings_list", "findings ledger disabled (docs.findings is empty)"})
+			default:
+				summaryParts := []string{
+					fmt.Sprintf("total=%d", res.TotalCount),
+					fmt.Sprintf("open=%d", res.OpenCount),
+					fmt.Sprintf("closed=%d", res.ClosedCount),
+					fmt.Sprintf("dropped=%d", res.DroppedCount),
+					fmt.Sprintf("followup=%d", res.OpenFollowupCount),
+					fmt.Sprintf("filter=%s", sanitizeTerminalText(res.StatusFilter)),
+				}
+				if res.File != "" {
+					summaryParts = append(summaryParts, "file="+sanitizeTerminalText(res.File))
+				}
+				if res.Branch != "" {
+					summaryParts = append(summaryParts, "branch="+sanitizeTerminalText(res.Branch))
+				}
+				if !res.Exists {
+					summaryParts = append(summaryParts, "exists=false")
+				}
+				rows = append(rows, [3]string{"INFO", "findings_list", strings.Join(summaryParts, " ")})
+			}
+
+			if res.FollowupCheckinRequired {
+				rows = append(rows, [3]string{
+					"WARN",
+					"followup_checkin",
+					fmt.Sprintf(
+						"open_followup_count=%d exceeds max_followups_before_checkin=%d (owner check-in required)",
+						res.OpenFollowupCount,
+						res.MaxFollowupsBeforeCheckin,
+					),
+				})
+			}
+			if len(res.MissingDropReasons) > 0 {
+				cleanIDs := make([]string, len(res.MissingDropReasons))
+				for i, id := range res.MissingDropReasons {
+					cleanIDs[i] = sanitizeTerminalText(id)
+				}
+				rows = append(rows, [3]string{
+					"WARN",
+					"missing_drop_reasons",
+					fmt.Sprintf("dropped findings missing reason: %s", strings.Join(cleanIDs, ", ")),
+				})
+			}
+
+			for _, item := range res.Items {
+				detailParts := make([]string, 0, 4)
+				if st := sanitizeTerminalText(item.Status); st != "" {
+					detailParts = append(detailParts, "status="+st)
+				}
+				if tr := sanitizeTerminalText(item.Triage); tr != "" {
+					detailParts = append(detailParts, "triage="+tr)
+				}
+				if br := sanitizeTerminalText(item.Bar); br != "" {
+					detailParts = append(detailParts, "bar="+br)
+				}
+				if sm := sanitizeTerminalText(item.Summary); sm != "" {
+					detailParts = append(detailParts, sm)
+				}
+				rows = append(rows, [3]string{
+					strings.ToUpper(sanitizeTerminalText(item.Category)),
+					sanitizeTerminalText(item.ID),
+					strings.Join(detailParts, " | "),
+				})
+			}
+
+			printTable(a.Stdout, rows)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&status, "status", "all", "Filter findings by status category (all, open, closed, dropped, followup).")
+	cmd.Flags().StringVar(&branch, "branch", "", "Branch name override for per-branch findings directory mode (default: auto-detected current git branch).")
+	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output findings list as JSON.")
 	return cmd
 }

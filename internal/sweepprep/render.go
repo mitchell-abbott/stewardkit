@@ -492,8 +492,9 @@ func RenderHandoffBundle(in HandoffRenderInput) string {
 	}
 
 	lines = append(lines, "", "## Diff Stat", "")
-	if in.DiffStat != "" {
-		lines = append(lines, renderFencedBlock(in.DiffStat, "text"))
+	safeDiffStat := prescreens.RedactSecretsInText(in.DiffStat)
+	if safeDiffStat != "" {
+		lines = append(lines, renderFencedBlock(safeDiffStat, "text"))
 	} else {
 		lines = append(lines, "_No non-exempt changes._")
 	}
@@ -506,8 +507,9 @@ func RenderHandoffBundle(in HandoffRenderInput) string {
 			fmt.Sprintf("- **Range:** %s..%s", renderInlineCode(*in.PrevSHA), renderInlineCode(in.HeadSHA)),
 			"",
 		)
-		if in.IncrementalDiffStat != "" {
-			lines = append(lines, renderFencedBlock(in.IncrementalDiffStat, "text"), "")
+		safeIncStat := prescreens.RedactSecretsInText(in.IncrementalDiffStat)
+		if safeIncStat != "" {
+			lines = append(lines, renderFencedBlock(safeIncStat, "text"), "")
 		}
 		if safeIncrementalDiffText != "" {
 			lines = append(lines, renderFencedBlock(safeIncrementalDiffText, "diff"))
@@ -832,6 +834,402 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 			for _, relPath := range chunk.Files {
 				lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(relPath)))
 			}
+		}
+	}
+
+	lines = append(lines, "")
+	return strings.Join(lines, "\n")
+}
+
+// PreCommitRenderInput holds all inputs for RenderPreCommitBundle.
+type PreCommitRenderInput struct {
+	Mode                     string
+	Profile                  string
+	Branch                   string
+	BaseRef                  string
+	BaseSHA                  string
+	HeadSHA                  string
+	MergeBase                *string
+	Dirty                    bool
+	DirtyFiles               []string
+	Checks                   []checks.CheckResult
+	SkipChecks               bool
+	ReviewableFiles          []ChangedFile
+	ExemptFiles              []ChangedFile
+	BlockedFiles             []string
+	DiffStat                 string
+	DiffText                 string
+	ZeroChangeExit           bool
+	SecurityAuditEnabled     bool
+	SecurityAuditRequired    bool
+	SecurityTriggers         []skills.SecurityTrigger
+	PerformanceAuditEnabled  bool
+	PerformanceAuditRequired bool
+	PerformanceTriggers      []skills.PerformanceTrigger
+	InteractionRefs          []InteractionRef
+	SpecialistRouting        *skills.DiffSkillRouting
+	TestResult               *TestRunResult
+	PrescreenFindings        []prescreens.PrescreenFinding
+	OrchestrationMode        string
+	PriorFindings            *PreCommitPriorFindings
+	PriorFindingsError       string
+}
+
+func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string) []string {
+	var out []string
+	if errNote != "" {
+		safeErr := prescreens.SanitizeSubprocessErrorText(errNote)
+		out = append(out, fmt.Sprintf("> **Warning:** Unable to read active findings ledger: %s", sanitizeInlineControlChars(safeErr)))
+		return out
+	}
+	if pf == nil {
+		out = append(out, "_Prior findings summary unavailable._")
+		return out
+	}
+
+	storageLabel := pf.StorageMode
+	if storageLabel == "" {
+		storageLabel = "none"
+	}
+	out = append(out, fmt.Sprintf("- **Storage Mode:** %s", renderInlineCode(storageLabel)))
+	if pf.File != "" {
+		out = append(out, fmt.Sprintf("- **Ledger File:** %s", renderInlineCode(pf.File)))
+	}
+	out = append(out, fmt.Sprintf(
+		"- **Counts:** %d open | %d follow-up | %d closed | %d dropped",
+		pf.OpenCount,
+		pf.OpenFollowupCount,
+		pf.ClosedCount,
+		pf.DroppedCount,
+	))
+
+	if pf.FollowupCheckinRequired {
+		out = append(out, fmt.Sprintf(
+			"- **Follow-Up Check-In Required:** %d open follow-up(s) exceed `hygiene.max_followups_before_checkin` — pause and check in with owner.",
+			pf.OpenFollowupCount,
+		))
+	}
+	if len(pf.MissingDropReasons) > 0 {
+		idParts := make([]string, len(pf.MissingDropReasons))
+		for i, id := range pf.MissingDropReasons {
+			idParts[i] = renderInlineCode(id)
+		}
+		out = append(out, fmt.Sprintf(
+			"- **Missing Drop Reasons:** Dropped finding(s) missing required drop reason: %s",
+			strings.Join(idParts, ", "),
+		))
+	}
+
+	out = append(out, "")
+	if len(pf.Items) == 0 {
+		if !pf.Exists {
+			out = append(out, fmt.Sprintf("_No prior findings ledger present (storage mode: %s)._", renderInlineCode(storageLabel)))
+		} else {
+			out = append(out, "_No prior active findings recorded in ledger._")
+		}
+		return out
+	}
+
+	out = append(out,
+		"Verify uncommitted fixes close open items and introduce zero regressions against previously closed/open/follow-up findings:",
+		"",
+		"| ID | Category | Triage | Status | Summary |",
+		"| --- | --- | --- | --- | --- |",
+	)
+	for _, item := range pf.Items {
+		safeSummary := prescreens.RedactSecretsInText(item.Summary)
+		triageCell := item.Triage
+		if triageCell == "" {
+			triageCell = "-"
+		} else {
+			triageCell = renderInlineCode(triageCell)
+		}
+		out = append(out, fmt.Sprintf(
+			"| %s | %s | %s | %s | %s |",
+			escapeMDCell(renderInlineCode(item.ID)),
+			escapeMDCell(renderInlineCode(item.Category)),
+			escapeMDCell(triageCell),
+			escapeMDCell(renderInlineCode(item.Status)),
+			escapeMDCell(safeSummary),
+		))
+	}
+	return out
+}
+
+// RenderPreCommitBundle renders the self-contained Pre-Commit Fix-Verification
+// Handoff Bundle Markdown document (`stewardkit sweep-prep --pre-commit`),
+// unconditionally redacting matched secrets across diffs, stats, grep hits,
+// prescreen snippets, prior findings summaries, and test output.
+func RenderPreCommitBundle(in PreCommitRenderInput) string {
+	orchMode := in.OrchestrationMode
+	if orchMode == "" {
+		orchMode = "auto"
+	}
+	safeDiffStat := prescreens.RedactSecretsInText(in.DiffStat)
+	safeDiffText := prescreens.RedactSecretsInText(in.DiffText)
+
+	wtLabel := "clean"
+	if in.Dirty {
+		wtLabel = fmt.Sprintf("dirty (%d paths)", len(in.DirtyFiles))
+	}
+	baseSHALabel := in.BaseSHA
+	if baseSHALabel == "" {
+		baseSHALabel = "(unborn)"
+	}
+	headSHALabel := in.HeadSHA
+	if headSHALabel == "" {
+		headSHALabel = "(unborn)"
+	}
+	mergeBaseLine := "- **Merge-Base:** `none`"
+	if in.MergeBase != nil && *in.MergeBase != "" {
+		mergeBaseLine = fmt.Sprintf("- **Merge-Base:** %s", renderInlineCode(*in.MergeBase))
+	}
+	zeroLabel := "no"
+	if in.ZeroChangeExit {
+		zeroLabel = "yes"
+	}
+
+	lines := []string{
+		"# Pre-Commit Fix-Verification Handoff Bundle",
+		"",
+		"> Do not attempt to read .git/; the complete uncommitted pre-commit diff and prior findings checklist are provided below.",
+		"",
+		fmt.Sprintf("- **Mode:** %s", renderInlineCode(in.Mode)),
+	}
+	if in.Profile != "" {
+		lines = append(lines, fmt.Sprintf("- **Profile:** %s", renderInlineCode(in.Profile)))
+	}
+	lines = append(lines,
+		fmt.Sprintf("- **Orchestration Mode:** %s", renderInlineCode(orchMode)),
+		"- **Pre-Commit Mode:** yes",
+		fmt.Sprintf("- **Branch:** %s", renderInlineCode(in.Branch)),
+		fmt.Sprintf("- **Base:** %s at %s", renderInlineCode(in.BaseRef), renderInlineCode(baseSHALabel)),
+		fmt.Sprintf("- **HEAD:** %s", renderInlineCode(headSHALabel)),
+		mergeBaseLine,
+		fmt.Sprintf("- **Working Tree:** %s", wtLabel),
+		fmt.Sprintf("- **Zero-Change Exit:** %s", zeroLabel),
+		"",
+		"## Pre-Sweep Verification",
+		"",
+	)
+
+	if in.SkipChecks && len(in.Checks) == 0 {
+		lines = append(lines, "_Checks skipped via `--skip-checks`._")
+	} else {
+		if in.SkipChecks {
+			lines = append(lines, "_Standard pre-sweep checks skipped via `--skip-checks`._", "")
+		}
+		lines = append(lines,
+			"| Status | Check | Detail |",
+			"| --- | --- | --- |",
+		)
+		for _, chk := range in.Checks {
+			lines = append(lines, fmt.Sprintf(
+				"| %s | %s | %s |",
+				escapeMDCell(chk.Status),
+				escapeMDCell(renderInlineCode(chk.Name)),
+				escapeMDCell(prescreens.RedactSecretsInText(chk.Detail)),
+			))
+		}
+	}
+
+	lines = append(lines, "", "## Prior Findings Regression Checklist", "")
+	lines = append(lines, renderPriorFindingsSection(in.PriorFindings, in.PriorFindingsError)...)
+
+	lines = append(lines, "", "## Security Audit Trigger", "")
+	if !in.SecurityAuditEnabled {
+		lines = append(lines, "**Security Audit Required:** disabled (`bar.security_audit = false`)")
+	} else if in.SecurityAuditRequired && len(in.SecurityTriggers) > 0 {
+		lines = append(lines,
+			fmt.Sprintf("**Security Audit Required:** yes (%d trigger(s) detected)", len(in.SecurityTriggers)),
+			"",
+			"| Category | Path | Reasons |",
+			"| --- | --- | --- |",
+		)
+		for _, trig := range in.SecurityTriggers {
+			reasonsText := strings.Join(trig.Reasons, "; ")
+			lines = append(lines, fmt.Sprintf(
+				"| %s | %s | %s |",
+				escapeMDCell(renderInlineCode(trig.Category)),
+				escapeMDCell(renderInlineCode(trig.Path)),
+				escapeMDCell(reasonsText),
+			))
+		}
+	} else {
+		lines = append(lines, "**Security Audit Required:** no (no security-sensitive surfaces detected)")
+	}
+
+	lines = append(lines, "", "## Performance Audit Trigger", "")
+	if !in.PerformanceAuditEnabled {
+		lines = append(lines, "**Performance Audit Required:** disabled (`bar.performance_audit = false`)")
+	} else if in.PerformanceAuditRequired && len(in.PerformanceTriggers) > 0 {
+		lines = append(lines,
+			fmt.Sprintf("**Performance Audit Required:** yes (%d trigger(s) detected)", len(in.PerformanceTriggers)),
+		)
+		focusDomains := perfspecs.ResolvePerfFocusDomains(toPerfTriggerInputs(in.PerformanceTriggers))
+		if len(focusDomains) > 0 {
+			lines = append(lines, "", "**Audit Focus Areas:**", "")
+			for _, fd := range focusDomains {
+				lines = append(lines, fmt.Sprintf("- **%s:** %s", fd[1], fd[2]))
+			}
+		}
+		lines = append(lines,
+			"",
+			"| Category | Path | Reasons |",
+			"| --- | --- | --- |",
+		)
+		for _, trig := range in.PerformanceTriggers {
+			reasonsText := strings.Join(trig.Reasons, "; ")
+			lines = append(lines, fmt.Sprintf(
+				"| %s | %s | %s |",
+				escapeMDCell(renderInlineCode(trig.Category)),
+				escapeMDCell(renderInlineCode(trig.Path)),
+				escapeMDCell(reasonsText),
+			))
+		}
+	} else {
+		lines = append(lines, "**Performance Audit Required:** no (no performance-sensitive surfaces detected)")
+	}
+
+	prescreensRan := len(in.PrescreenFindings) > 0
+	if !prescreensRan {
+		for _, c := range in.Checks {
+			if c.Name == "secret_scan" || c.Name == "python_compat" || c.Name == "perf_prescreen" {
+				prescreensRan = true
+				break
+			}
+		}
+	}
+	if prescreensRan {
+		lines = append(lines, "", "## Static Pre-Screens", "")
+		if len(in.PrescreenFindings) > 0 {
+			lines = append(lines,
+				"| Severity | Category | Rule | Location | Summary | Snippet |",
+				"| --- | --- | --- | --- | --- | --- |",
+			)
+			for _, pf := range in.PrescreenFindings {
+				loc := pf.Path
+				if pf.Line != nil {
+					loc = fmt.Sprintf("%s:%d", pf.Path, *pf.Line)
+				}
+				safeSnippet := prescreens.RedactSecretsInText(pf.Snippet)
+				lines = append(lines, fmt.Sprintf(
+					"| %s | %s | %s | %s | %s | %s |",
+					escapeMDCell(pf.Severity),
+					escapeMDCell(renderInlineCode(pf.Category)),
+					escapeMDCell(renderInlineCode(pf.RuleID)),
+					escapeMDCell(renderInlineCode(loc)),
+					escapeMDCell(pf.Summary),
+					escapeMDCell(renderInlineCode(safeSnippet)),
+				))
+			}
+		} else {
+			lines = append(lines, "_No static pre-screen findings._")
+		}
+	}
+
+	if in.SpecialistRouting != nil || orchMode == "single-agent" {
+		lines = append(lines, "", "## Recommended Specialist Bindings", "")
+		if orchMode == "single-agent" {
+			lines = append(lines,
+				"- **Single-Agent Triage Hat:** `orchestration_mode = single-agent` — perform pre-commit fix-verification triage sequentially against the Prior Findings Regression Checklist without subagent delegation.",
+				"",
+			)
+		} else if in.Profile == "light" {
+			lines = append(lines,
+				"_Light profile (`profile = light`): independent triage is skipped by policy; specialist bindings below remain available for review._",
+				"",
+			)
+		}
+		if in.SpecialistRouting != nil {
+			lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
+		}
+	}
+
+	if in.TestResult != nil {
+		lines = append(lines, "", "## Verification & Test Run", "")
+		lines = append(lines, renderTestRunSection(in.TestResult)...)
+	}
+
+	lines = append(lines,
+		"",
+		"## Changed Files",
+		"",
+		fmt.Sprintf("### Reviewable Files (%d)", len(in.ReviewableFiles)),
+		"",
+	)
+	if len(in.ReviewableFiles) > 0 {
+		for _, cf := range in.ReviewableFiles {
+			lines = append(lines, formatChangedFileBullet(cf))
+		}
+	} else {
+		lines = append(lines, "_None._")
+	}
+
+	lines = append(lines,
+		"",
+		fmt.Sprintf("### Exempt Files (%d)", len(in.ExemptFiles)),
+		"",
+	)
+	if len(in.ExemptFiles) > 0 {
+		for _, cf := range in.ExemptFiles {
+			lines = append(lines, formatChangedFileBullet(cf))
+		}
+	} else {
+		lines = append(lines, "_None._")
+	}
+
+	if len(in.BlockedFiles) > 0 {
+		lines = append(lines,
+			"",
+			fmt.Sprintf("### Blocked Files Excluded (%d)", len(in.BlockedFiles)),
+			"",
+			"_Files matching `git.blocked_staged_globs` are omitted from the diff to prevent secret leakage._",
+			"",
+		)
+		for _, p := range in.BlockedFiles {
+			lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(p)))
+		}
+	}
+
+	lines = append(lines, "", "## Uncommitted Pre-Commit Diff", "")
+	if in.ZeroChangeExit || (safeDiffStat == "" && safeDiffText == "") {
+		lines = append(lines, "_No non-exempt uncommitted changes (zero-change exit)._")
+	} else {
+		if safeDiffStat != "" {
+			lines = append(lines, "### Diff Stat", "", renderFencedBlock(safeDiffStat, "text"), "")
+		}
+		if safeDiffText != "" {
+			lines = append(lines, "### Diff", "", renderFencedBlock(safeDiffText, "diff"))
+		} else {
+			lines = append(lines, "_No non-exempt diff content._")
+		}
+	}
+
+	if len(in.InteractionRefs) > 0 {
+		lines = append(lines, "", "## Interaction Surface & Repo-Wide References", "")
+		for _, ref := range in.InteractionRefs {
+			truncNote := ""
+			if ref.TimedOut {
+				truncNote = " _(timed out)_"
+			} else if ref.Truncated {
+				truncNote = " _(truncated)_"
+			}
+			lines = append(lines,
+				fmt.Sprintf("### %s (%s)%s", renderInlineCode(ref.Query), sanitizeInlineControlChars(ref.Source), truncNote),
+				"",
+			)
+			if len(ref.Matches) > 0 {
+				refBody := prescreens.RedactSecretsInText(strings.Join(ref.Matches, "\n"))
+				lines = append(lines, renderFencedBlock(refBody, "text"))
+			} else if ref.TimedOut {
+				lines = append(lines, "_Matches omitted due to grep query timeout._")
+			} else if ref.Truncated {
+				lines = append(lines, "_Matches omitted due to 32 KiB reference cap._")
+			} else {
+				lines = append(lines, "_No matches._")
+			}
+			lines = append(lines, "")
 		}
 	}
 

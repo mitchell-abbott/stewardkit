@@ -1734,3 +1734,521 @@ func TestStripTrailingLifecycleClausesLinearPerformanceAndCurlyApostrophe(t *tes
 		}
 	}
 }
+
+func TestListNitsProjectModeFilteringCountsArchiveAndEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ValidateCategory and IsResolvedStatus unit checks.
+	if cat, err := ValidateCategory("  Performance_1  "); err != nil || cat != "performance_1" {
+		t.Fatalf("ValidateCategory valid = (%q, %v), want (performance_1, nil)", cat, err)
+	}
+	for _, badCat := range []string{"", "   ", "readme", "README", "archive", "nits", "con", "lpt9", "../evil", "a/b", "bad cat", "a\x00b"} {
+		var ne *NitsError
+		if _, err := ValidateCategory(badCat); !errors.As(err, &ne) {
+			t.Fatalf("ValidateCategory(%q): expected NitsError, got %v", badCat, err)
+		}
+	}
+	for _, openRaw := range []string{"`Open`", "open", "`In Progress`", "Deferred", ""} {
+		if IsResolvedStatus(openRaw) {
+			t.Fatalf("IsResolvedStatus(%q) = true, want false", openRaw)
+		}
+	}
+	for _, resRaw := range []string{"`Resolved`", "Done: PR #4", "Fixed (PR #9)", "completed", "`Closed (by design)`", "Wontfix", "Won\u2019t fix", "Dropped"} {
+		if !IsResolvedStatus(resRaw) {
+			t.Fatalf("IsResolvedStatus(%q) = false, want true", resRaw)
+		}
+	}
+
+	// 2. Project Mode with multiple categories, README.md, non-.md file, subdir, prose-only .md, and archive/.
+	repo := filepath.Join(tmp, "proj_list")
+	nitsDir := filepath.Join(repo, "docs", "nits")
+	archDir := filepath.Join(nitsDir, "archive")
+	if err := os.MkdirAll(archDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(nitsDir, "nested_subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+	if err := os.WriteFile(filepath.Join(nitsDir, "README.md"), []byte(
+		"# Nits Index\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `ignored.go` | README must be skipped. |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nitsDir, "notes.txt"), []byte(
+		"| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `ignored.txt` | Non-md must be skipped. |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nitsDir, "prose.md"), []byte("# Just Notes\n\nNo table here.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nitsDir, "dx.md"), []byte(
+		"# DX Nits\n\n| Status | Issue | Location | Note |\n| --- | --- | --- | --- |\n"+
+			"| `Open` | #12 | `cmd/cli.go:42` | Improve help text for `a \\| b`. |\n"+
+			"| `Done` | #15 | `cmd/root.go:10` | Completed flag alias. |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nitsDir, "performance.md"), []byte(
+		"# Performance Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n"+
+			"| `Open` | ``src/a`b\\|c.go:9`` | Avoid extra alloc. |\n"+
+			"| `Closed (by design)` | `src/cache.go:5` | Intentional bound. |\n"+
+			"| `In Progress` | `src/pool.go:1` | Tracking benchmark. |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(archDir, "performance.md"), []byte(
+		"# Archived Performance Nits\n\n| Status | Issue | Location | Note |\n| --- | --- | --- | --- |\n"+
+			"| `Resolved` | #99 | `src/old.go:3` | Archived perf win. |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(archDir, "style.md"), []byte(
+		"# Archived Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n"+
+			"| `Wontfix` | `src/fmt.go:2` | Archived style nit. |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2a. Default (all, includeArchive=false) scans active files sorted by filename, skipping README/non-.md/subdirs.
+	allRes, err := ListNits(ctx, repo, ListNitsOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListNits all: %v", err)
+	}
+	if allRes.Mode != config.ModeProject || allRes.StateMode != "" || !allRes.Exists || allRes.NitsDir != "docs/nits" {
+		t.Fatalf("unexpected metadata: %+v", allRes)
+	}
+	if allRes.StatusFilter != "all" || allRes.CategoryFilter != "" || allRes.IncludeArchive {
+		t.Fatalf("unexpected filter echo: %+v", allRes)
+	}
+	if allRes.TotalCount != 5 || allRes.OpenCount != 3 || allRes.ResolvedCount != 2 || allRes.ArchivedCount != 0 {
+		t.Fatalf("unexpected counts: total=%d open=%d resolved=%d archived=%d",
+			allRes.TotalCount, allRes.OpenCount, allRes.ResolvedCount, allRes.ArchivedCount)
+	}
+	if len(allRes.Items) != 5 {
+		t.Fatalf("len(Items) = %d, want 5", len(allRes.Items))
+	}
+	if allRes.ByCategory["dx"] != (CategoryCount{Open: 1, Resolved: 1, Total: 2}) {
+		t.Fatalf("ByCategory[dx] = %+v", allRes.ByCategory["dx"])
+	}
+	if allRes.ByCategory["performance"] != (CategoryCount{Open: 2, Resolved: 1, Total: 3}) {
+		t.Fatalf("ByCategory[performance] = %+v", allRes.ByCategory["performance"])
+	}
+	if _, hasProse := allRes.ByCategory["prose"]; hasProse {
+		t.Fatalf("prose-only file should not appear in ByCategory: %+v", allRes.ByCategory)
+	}
+	// Verify sorted order (dx before performance) and exact item field decoding.
+	first := allRes.Items[0]
+	if first.Category != "dx" || first.File != "docs/nits/dx.md" || first.Archived ||
+		first.Status != "Open" || first.IsResolved || first.Issue != "#12" ||
+		first.Location != "cmd/cli.go:42" || first.Note != "Improve help text for `a | b`." {
+		t.Fatalf("unexpected first item: %+v", first)
+	}
+	third := allRes.Items[2]
+	if third.Category != "performance" || third.File != "docs/nits/performance.md" ||
+		third.Location != "src/a`b|c.go:9" || third.IsResolved {
+		t.Fatalf("unexpected third item (escaped pipe + backtick): %+v", third)
+	}
+
+	// 2b. StatusFilter = "OPEN" (case-insensitive) filters Items but preserves total/resolved/by_category counts.
+	openRes, err := ListNits(ctx, repo, ListNitsOptions{StatusFilter: " OPEN ", HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListNits open: %v", err)
+	}
+	if openRes.StatusFilter != "open" || len(openRes.Items) != 3 ||
+		openRes.TotalCount != 5 || openRes.OpenCount != 3 || openRes.ResolvedCount != 2 {
+		t.Fatalf("unexpected open result: %+v", openRes)
+	}
+	for _, it := range openRes.Items {
+		if it.IsResolved {
+			t.Fatalf("open filter returned resolved item: %+v", it)
+		}
+	}
+
+	// 2c. StatusFilter = "Resolved" (case-insensitive).
+	resolvedRes, err := ListNits(ctx, repo, ListNitsOptions{StatusFilter: "Resolved", HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListNits resolved: %v", err)
+	}
+	if resolvedRes.StatusFilter != "resolved" || len(resolvedRes.Items) != 2 ||
+		resolvedRes.TotalCount != 5 || resolvedRes.OpenCount != 3 || resolvedRes.ResolvedCount != 2 {
+		t.Fatalf("unexpected resolved result: %+v", resolvedRes)
+	}
+	for _, it := range resolvedRes.Items {
+		if !it.IsResolved {
+			t.Fatalf("resolved filter returned open item: %+v", it)
+		}
+	}
+
+	// 2d. Invalid StatusFilter rejected with *NitsError.
+	var ne *NitsError
+	for _, badStatus := range []string{"closed", "unknown", "bogus"} {
+		if _, err := ListNits(ctx, repo, ListNitsOptions{StatusFilter: badStatus, HomeDir: home}); !errors.As(err, &ne) {
+			t.Fatalf("StatusFilter=%q: expected NitsError, got %v", badStatus, err)
+		}
+	}
+
+	// 2e. Category filter (valid, unmatched category, and invalid category).
+	catRes, err := ListNits(ctx, repo, ListNitsOptions{Category: "Performance", HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListNits category=Performance: %v", err)
+	}
+	if catRes.CategoryFilter != "performance" || catRes.TotalCount != 3 || catRes.OpenCount != 2 ||
+		catRes.ResolvedCount != 1 || len(catRes.Items) != 3 || len(catRes.ByCategory) != 1 {
+		t.Fatalf("unexpected category result: %+v", catRes)
+	}
+	unmatchedRes, err := ListNits(ctx, repo, ListNitsOptions{Category: "coverage", HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListNits unmatched category: %v", err)
+	}
+	if !unmatchedRes.Exists || unmatchedRes.TotalCount != 0 || unmatchedRes.Items == nil || len(unmatchedRes.Items) != 0 {
+		t.Fatalf("unexpected unmatched category result: %+v", unmatchedRes)
+	}
+	for _, badCat := range []string{"readme", "archive", "../evil", "con", "   "} {
+		if _, err := ListNits(ctx, repo, ListNitsOptions{Category: badCat, HomeDir: home}); !errors.As(err, &ne) {
+			t.Fatalf("Category=%q: expected NitsError, got %v", badCat, err)
+		}
+	}
+
+	// 2f. IncludeArchive = true scans archive/*.md with Archived=true and updates counts & ByCategory.
+	withArch, err := ListNits(ctx, repo, ListNitsOptions{IncludeArchive: true, HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListNits includeArchive: %v", err)
+	}
+	if withArch.TotalCount != 7 || withArch.OpenCount != 3 || withArch.ResolvedCount != 4 || withArch.ArchivedCount != 2 {
+		t.Fatalf("unexpected includeArchive counts: %+v", withArch)
+	}
+	if withArch.ByCategory["performance"] != (CategoryCount{Open: 2, Resolved: 2, Total: 4}) {
+		t.Fatalf("ByCategory[performance] with archive = %+v", withArch.ByCategory["performance"])
+	}
+	if withArch.ByCategory["style"] != (CategoryCount{Open: 0, Resolved: 1, Total: 1}) {
+		t.Fatalf("ByCategory[style] with archive = %+v", withArch.ByCategory["style"])
+	}
+	archPerf := withArch.Items[5]
+	if !archPerf.Archived || archPerf.Category != "performance" || archPerf.File != "docs/nits/archive/performance.md" ||
+		archPerf.Issue != "#99" || !archPerf.IsResolved {
+		t.Fatalf("unexpected archived item: %+v", archPerf)
+	}
+
+	// Category + IncludeArchive + StatusFilter="resolved" combined.
+	catArch, err := ListNits(ctx, repo, ListNitsOptions{
+		Category:       "performance",
+		IncludeArchive: true,
+		StatusFilter:   "resolved",
+		HomeDir:        home,
+	})
+	if err != nil {
+		t.Fatalf("ListNits category+archive+resolved: %v", err)
+	}
+	if catArch.TotalCount != 4 || catArch.OpenCount != 2 || catArch.ResolvedCount != 2 ||
+		catArch.ArchivedCount != 1 || len(catArch.Items) != 2 {
+		t.Fatalf("unexpected combined filter result: %+v", catArch)
+	}
+
+	// 3. Project Mode with empty docs.nits_dir returns disabled/empty cleanly (Exists=false).
+	disabledRepo := filepath.Join(tmp, "disabled_nits")
+	if err := os.MkdirAll(disabledRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgDisabled, err := config.DefaultConfigForProfile("light")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgDisabled.Docs.NitsDir = ""
+	if _, err := config.WriteConfig(disabledRepo, cfgDisabled, false); err != nil {
+		t.Fatal(err)
+	}
+	disRes, err := ListNits(ctx, disabledRepo, ListNitsOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListNits disabled docs.nits_dir: %v", err)
+	}
+	if disRes.Mode != config.ModeProject || disRes.Exists || disRes.NitsDir != "" ||
+		disRes.TotalCount != 0 || disRes.Items == nil || disRes.ByCategory == nil {
+		t.Fatalf("unexpected disabled nits_dir result: %+v", disRes)
+	}
+	rawJSON, err := json.Marshal(disRes)
+	if err != nil {
+		t.Fatalf("json.Marshal(disRes): %v", err)
+	}
+	if !strings.Contains(string(rawJSON), `"items":[]`) || !strings.Contains(string(rawJSON), `"by_category":{}`) {
+		t.Fatalf("empty slices/maps should serialize as [] / {}, got: %s", string(rawJSON))
+	}
+
+	// 4. Project Mode with missing nits_dir on disk returns Exists=false and zero counts (not an error).
+	missingRepo := filepath.Join(tmp, "missing_nits")
+	if err := os.MkdirAll(missingRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectConfig(t, missingRepo, "UTC", "24h", "docs/nits")
+	missRes, err := ListNits(ctx, missingRepo, ListNitsOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListNits missing nits_dir: %v", err)
+	}
+	if missRes.Mode != config.ModeProject || missRes.Exists || missRes.NitsDir != "docs/nits" ||
+		missRes.TotalCount != 0 || missRes.Items == nil || len(missRes.Items) != 0 {
+		t.Fatalf("unexpected missing nits_dir result: %+v", missRes)
+	}
+}
+
+func TestListNitsGlobalModesExcludedOverrideAndSymlinkRefusal(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	// 1. Excluded Mode: returns Mode="excluded", StateMode="excluded", zero counts, never touches repo.
+	exclRepo := filepath.Join(tmp, "excl_repo")
+	if err := os.MkdirAll(filepath.Join(exclRepo, "docs", "nits"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(exclRepo, "docs", "nits", "style.md"), []byte(
+		"# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `a.go` | Should not be read. |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exclHome := filepath.Join(tmp, "excl_home")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclOpts := config.DefaultUserConfigInitOptions()
+	exclOpts.ExcludePaths = []string{exclRepo}
+	exclOpts.Force = true
+	if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
+		t.Fatal(err)
+	}
+	exclRes, err := ListNits(ctx, exclRepo, ListNitsOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatalf("ListNits excluded: %v", err)
+	}
+	if exclRes.Mode != config.ModeExcluded || exclRes.StateMode != "excluded" || exclRes.Exists ||
+		exclRes.TotalCount != 0 || exclRes.Items == nil || len(exclRes.Items) != 0 {
+		t.Fatalf("unexpected excluded result: %+v", exclRes)
+	}
+
+	// 2. Global + chat Mode (NitsDir == nil): zero-footprint, ignores repo files, returns empty slices.
+	chatHome := filepath.Join(tmp, "chat_home")
+	if err := os.MkdirAll(chatHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chatRepo := filepath.Join(tmp, "chat_repo")
+	if err := os.MkdirAll(filepath.Join(chatRepo, "docs", "nits"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chatRepo, "docs", "nits", "style.md"), []byte(
+		"# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `chat.go` | Repo nit. |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chatRes, err := ListNits(ctx, chatRepo, ListNitsOptions{HomeDir: chatHome})
+	if err != nil {
+		t.Fatalf("ListNits global chat: %v", err)
+	}
+	if chatRes.Mode != config.ModeGlobal || chatRes.StateMode != "chat" || chatRes.Exists ||
+		chatRes.TotalCount != 0 || chatRes.Items == nil || len(chatRes.Items) != 0 {
+		t.Fatalf("unexpected global chat result: %+v", chatRes)
+	}
+
+	// Explicit NitsDir override in Global Mode reads the requested repo-relative dir safely.
+	chatOverrideRes, err := ListNits(ctx, chatRepo, ListNitsOptions{
+		NitsDir: strPtr("docs/nits"),
+		HomeDir: chatHome,
+	})
+	if err != nil {
+		t.Fatalf("ListNits global chat explicit NitsDir: %v", err)
+	}
+	if chatOverrideRes.Mode != config.ModeGlobal || chatOverrideRes.StateMode != "chat" ||
+		!chatOverrideRes.Exists || chatOverrideRes.TotalCount != 1 || chatOverrideRes.Items[0].File != "docs/nits/style.md" {
+		t.Fatalf("unexpected global override result: %+v", chatOverrideRes)
+	}
+
+	// 3. Global + external Mode: missing external dir => Exists=false; populated => reads external active & archive.
+	extHome := filepath.Join(tmp, "ext_home")
+	if err := os.MkdirAll(extHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extOpts := config.DefaultUserConfigInitOptions()
+	extOpts.StateMode = "external"
+	extOpts.Force = true
+	if _, err := config.WriteUserConfig(extUCPath, extOpts); err != nil {
+		t.Fatal(err)
+	}
+	extRepo := filepath.Join(tmp, "ext_repo")
+	if err := os.MkdirAll(extRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	missingExtRes, err := ListNits(ctx, extRepo, ListNitsOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatalf("ListNits global external missing: %v", err)
+	}
+	if missingExtRes.Mode != config.ModeGlobal || missingExtRes.StateMode != "external" ||
+		missingExtRes.Exists || missingExtRes.TotalCount != 0 || missingExtRes.Items == nil {
+		t.Fatalf("unexpected missing external result: %+v", missingExtRes)
+	}
+
+	if _, err := AddNit(ctx, extRepo, AddNitOptions{
+		Category: "refactor",
+		Location: "svc.go:10",
+		Note:     "Keep open external nit",
+		Status:   strPtr("Open"),
+		HomeDir:  extHome,
+		Now:      &fixedNow,
+	}); err != nil {
+		t.Fatalf("AddNit external open: %v", err)
+	}
+	if _, err := AddNit(ctx, extRepo, AddNitOptions{
+		Category: "refactor",
+		Location: "svc.go:20",
+		Note:     "Resolved external nit",
+		Status:   strPtr("Resolved"),
+		HomeDir:  extHome,
+		Now:      &fixedNow,
+	}); err != nil {
+		t.Fatalf("AddNit external resolved: %v", err)
+	}
+	if _, err := ArchiveNits(ctx, extRepo, ArchiveOptions{HomeDir: extHome}); err != nil {
+		t.Fatalf("ArchiveNits external: %v", err)
+	}
+
+	extActiveOnly, err := ListNits(ctx, extRepo, ListNitsOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatalf("ListNits global external active: %v", err)
+	}
+	if extActiveOnly.Mode != config.ModeGlobal || extActiveOnly.StateMode != "external" || !extActiveOnly.Exists ||
+		extActiveOnly.TotalCount != 1 || extActiveOnly.OpenCount != 1 || extActiveOnly.ArchivedCount != 0 {
+		t.Fatalf("unexpected external active result: %+v", extActiveOnly)
+	}
+	extWithArch, err := ListNits(ctx, extRepo, ListNitsOptions{IncludeArchive: true, HomeDir: extHome})
+	if err != nil {
+		t.Fatalf("ListNits global external with archive: %v", err)
+	}
+	if extWithArch.TotalCount != 2 || extWithArch.OpenCount != 1 || extWithArch.ResolvedCount != 1 || extWithArch.ArchivedCount != 1 {
+		t.Fatalf("unexpected external archive result: %+v", extWithArch)
+	}
+	if entries, _ := os.ReadDir(extRepo); len(entries) != 0 {
+		t.Fatalf("global external ListNits touched repo directory: %v", entries)
+	}
+
+	// 4. Project Mode explicit NitsDir override (even when docs.nits_dir == "") and escaping override rejection.
+	ovrRepo := filepath.Join(tmp, "ovr_repo")
+	if err := os.MkdirAll(filepath.Join(ovrRepo, "custom", "nits"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgOvr, err := config.DefaultConfigForProfile("light")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgOvr.Docs.NitsDir = ""
+	if _, err := config.WriteConfig(ovrRepo, cfgOvr, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ovrRepo, "custom", "nits", "dx.md"), []byte(
+		"# DX Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `cli.go` | Override nit. |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ovrRes, err := ListNits(ctx, ovrRepo, ListNitsOptions{NitsDir: strPtr("custom/nits"), HomeDir: chatHome})
+	if err != nil {
+		t.Fatalf("ListNits explicit override: %v", err)
+	}
+	if !ovrRes.Exists || ovrRes.NitsDir != "custom/nits" || ovrRes.TotalCount != 1 || ovrRes.Items[0].File != "custom/nits/dx.md" {
+		t.Fatalf("unexpected explicit override result: %+v", ovrRes)
+	}
+	var cfgErr *config.ConfigError
+	if _, err := ListNits(ctx, ovrRepo, ListNitsOptions{NitsDir: strPtr("../outside"), HomeDir: chatHome}); !errors.As(err, &cfgErr) {
+		t.Fatalf("expected ConfigError for escaping NitsDir, got %v", err)
+	}
+
+	// 5. Symlink refusal: symlinked nits dir, symlinked file, symlinked archive dir, symlinked archive file,
+	//    and symlinked external state ancestor.
+	outsideDir := filepath.Join(tmp, "outside_dir")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "secret.md")
+	if err := os.WriteFile(outsideFile, []byte("# Secret\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `x.go` | Secret. |\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5a. Symlinked nits directory.
+	symDirRepo := filepath.Join(tmp, "sym_dir_repo")
+	if err := os.MkdirAll(filepath.Join(symDirRepo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectConfig(t, symDirRepo, "UTC", "24h", "docs/nits")
+	createSymlinkOrSkip(t, outsideDir, filepath.Join(symDirRepo, "docs", "nits"))
+	if _, err := ListNits(ctx, symDirRepo, ListNitsOptions{HomeDir: chatHome}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected symlink refusal for symlinked nits dir, got %v", err)
+	}
+
+	// 5b. Symlinked category file.
+	symFileRepo := filepath.Join(tmp, "sym_file_repo")
+	if err := os.MkdirAll(filepath.Join(symFileRepo, "docs", "nits"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectConfig(t, symFileRepo, "UTC", "24h", "docs/nits")
+	createSymlinkOrSkip(t, outsideFile, filepath.Join(symFileRepo, "docs", "nits", "evil.md"))
+	if _, err := ListNits(ctx, symFileRepo, ListNitsOptions{HomeDir: chatHome}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected symlink refusal for symlinked category file, got %v", err)
+	}
+
+	// 5c. Symlinked archive directory (when IncludeArchive == true).
+	symArchRepo := filepath.Join(tmp, "sym_arch_list_repo")
+	if err := os.MkdirAll(filepath.Join(symArchRepo, "docs", "nits"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectConfig(t, symArchRepo, "UTC", "24h", "docs/nits")
+	createSymlinkOrSkip(t, outsideDir, filepath.Join(symArchRepo, "docs", "nits", "archive"))
+	if _, err := ListNits(ctx, symArchRepo, ListNitsOptions{IncludeArchive: true, HomeDir: chatHome}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected symlink refusal for symlinked archive dir, got %v", err)
+	}
+
+	// 5d. Symlinked archive file (when IncludeArchive == true).
+	symArchFileRepo := filepath.Join(tmp, "sym_arch_file_repo")
+	if err := os.MkdirAll(filepath.Join(symArchFileRepo, "docs", "nits", "archive"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectConfig(t, symArchFileRepo, "UTC", "24h", "docs/nits")
+	createSymlinkOrSkip(t, outsideFile, filepath.Join(symArchFileRepo, "docs", "nits", "archive", "evil.md"))
+	if _, err := ListNits(ctx, symArchFileRepo, ListNitsOptions{IncludeArchive: true, HomeDir: chatHome}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected symlink refusal for symlinked archive file, got %v", err)
+	}
+
+	// 5e. Symlinked external state ancestor in Global external mode.
+	symExtHome := filepath.Join(tmp, "sym_ext_list_home")
+	if err := os.MkdirAll(symExtHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symUC, err := config.UserConfigPath(config.ResolveOptions{HomeDir: symExtHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.WriteUserConfig(symUC, extOpts); err != nil {
+		t.Fatal(err)
+	}
+	symBase, err := config.ExternalStateBase(config.ResolveOptions{HomeDir: symExtHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(symBase, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, outsideDir, filepath.Join(symBase, "stewardkit"))
+	if _, err := ListNits(ctx, extRepo, ListNitsOptions{HomeDir: symExtHome}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected symlink refusal for symlinked external state dir, got %v", err)
+	}
+}

@@ -28,6 +28,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
@@ -141,6 +142,21 @@ type TestRunResult struct {
 	Truncated     bool     `json:"truncated"`
 }
 
+// PreCommitPriorFindings summarizes the active findings ledger for pre-commit
+// fix-verification triage (`stewardkit sweep-prep --pre-commit`).
+type PreCommitPriorFindings struct {
+	Exists                  bool                   `json:"exists"`
+	StorageMode             string                 `json:"storage_mode"`
+	File                    string                 `json:"file,omitempty"`
+	OpenCount               int                    `json:"open_count"`
+	ClosedCount             int                    `json:"closed_count"`
+	OpenFollowupCount       int                    `json:"open_followup_count"`
+	DroppedCount            int                    `json:"dropped_count"`
+	FollowupCheckinRequired bool                   `json:"followup_checkin_required"`
+	MissingDropReasons      []string               `json:"missing_drop_reasons"`
+	Items                   []findings.FindingItem `json:"items"`
+}
+
 // SweepOptions configures PrepareSweep.
 // Nil AutoRefs, IncludeSkills, and IncludePrescreens default to true.
 // Nil TestTimeout defaults to 300 seconds.
@@ -160,6 +176,7 @@ type SweepOptions struct {
 	RunTests          bool
 	TestCmd           *string
 	TestTimeout       *int
+	PreCommit         bool
 }
 
 // SweepPrepReport is the structured result returned by PrepareSweep.
@@ -201,6 +218,8 @@ type SweepPrepReport struct {
 	TestResult               *TestRunResult
 	PrescreenFindings        []prescreens.PrescreenFinding
 	OrchestrationMode        string
+	PreCommit                bool
+	PriorFindings            *PreCommitPriorFindings
 }
 
 // SweepPrepJSONPayload is the exact snake_case JSON schema emitted by `stewardkit sweep-prep --json`.
@@ -238,6 +257,8 @@ type SweepPrepJSONPayload struct {
 	PrescreenFindings        []prescreens.PrescreenFinding `json:"prescreen_findings"`
 	ZeroChangeExit           bool                          `json:"zero_change_exit"`
 	BundlePath               *string                       `json:"bundle_path"`
+	PreCommit                bool                          `json:"pre_commit,omitempty"`
+	PriorFindings            *PreCommitPriorFindings       `json:"prior_findings,omitempty"`
 }
 
 // ToJSONPayload returns the exact JSON payload matching Python `stewardkit sweep-prep --json`,
@@ -293,6 +314,11 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		psOut[i] = pf
 	}
 
+	var priorOut *PreCommitPriorFindings
+	if r.PriorFindings != nil {
+		priorOut = cloneAndRedactPriorFindings(r.PriorFindings)
+	}
+
 	return SweepPrepJSONPayload{
 		OK:                       r.OK,
 		Mode:                     r.Mode,
@@ -310,9 +336,9 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		Checks:                   checksOut,
 		ReviewableFiles:          revOut,
 		ExemptFiles:              exOut,
-		DiffStat:                 r.DiffStat,
+		DiffStat:                 prescreens.RedactSecretsInText(r.DiffStat),
 		DiffBytes:                r.DiffBytes,
-		IncrementalDiffStat:      r.IncrementalDiffStat,
+		IncrementalDiffStat:      prescreens.RedactSecretsInText(r.IncrementalDiffStat),
 		IncrementalDiffBytes:     r.IncrementalDiffBytes,
 		SecurityAuditEnabled:     r.SecurityAuditEnabled,
 		SecurityAuditRequired:    r.SecurityAuditRequired,
@@ -327,6 +353,31 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		PrescreenFindings:        psOut,
 		ZeroChangeExit:           r.ZeroChangeExit,
 		BundlePath:               cloneStrPtr(r.BundlePath),
+		PreCommit:                r.PreCommit,
+		PriorFindings:            priorOut,
+	}
+}
+
+func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFindings {
+	if src == nil {
+		return nil
+	}
+	items := make([]findings.FindingItem, len(src.Items))
+	for i, item := range src.Items {
+		item.Summary = prescreens.RedactSecretsInText(item.Summary)
+		items[i] = item
+	}
+	return &PreCommitPriorFindings{
+		Exists:                  src.Exists,
+		StorageMode:             src.StorageMode,
+		File:                    src.File,
+		OpenCount:               src.OpenCount,
+		ClosedCount:             src.ClosedCount,
+		OpenFollowupCount:       src.OpenFollowupCount,
+		DroppedCount:            src.DroppedCount,
+		FollowupCheckinRequired: src.FollowupCheckinRequired,
+		MissingDropReasons:      nonNilStrings(src.MissingDropReasons),
+		Items:                   items,
 	}
 }
 
@@ -894,6 +945,34 @@ func collectInteractionRefs(
 	grepPatterns []string,
 	autoRefs bool,
 ) ([]InteractionRef, error) {
+	return collectInteractionRefsWithFilter(
+		ctx,
+		gitToplevel,
+		headSHA,
+		scope,
+		repoSubpath,
+		exemptPatterns,
+		nil,
+		caseInsensitive,
+		diffText,
+		grepPatterns,
+		autoRefs,
+	)
+}
+
+func collectInteractionRefsWithFilter(
+	ctx context.Context,
+	gitToplevel string,
+	treeRef string,
+	scope string,
+	repoSubpath string,
+	exemptPatterns []string,
+	blockedGlobs []string,
+	caseInsensitive bool,
+	diffText string,
+	grepPatterns []string,
+	autoRefs bool,
+) ([]InteractionRef, error) {
 	type querySpec struct {
 		pattern string
 		source  string
@@ -932,7 +1011,10 @@ func collectInteractionRefs(
 
 	refs := make([]InteractionRef, 0)
 	remainingBytes := maxInteractionRefBytes
-	headPrefix := headSHA + ":"
+	headPrefix := ""
+	if treeRef != "" {
+		headPrefix = treeRef + ":"
+	}
 	perFileCap := fmt.Sprintf("%d", maxGrepLinesPerQuery+1)
 
 	for _, q := range queries {
@@ -951,9 +1033,7 @@ func collectInteractionRefs(
 		}
 
 		qCtx, cancel := context.WithTimeout(ctx, grepQueryTimeout)
-		cmd := exec.CommandContext(
-			qCtx,
-			"git",
+		grepArgs := []string{
 			"-C", gitToplevel,
 			"-c", "core.quotepath=false",
 			"grep",
@@ -964,10 +1044,12 @@ func collectInteractionRefs(
 			"--no-color",
 			"-m", perFileCap,
 			"-e", q.pattern,
-			headSHA,
-			"--",
-			scope,
-		)
+		}
+		if treeRef != "" {
+			grepArgs = append(grepArgs, treeRef)
+		}
+		grepArgs = append(grepArgs, "--", scope)
+		cmd := exec.CommandContext(qCtx, "git", grepArgs...)
 		cmd.Env = cleanGitEnv()
 		cmd.WaitDelay = gitutil.DefaultWaitDelay
 		cmd.Stderr = io.Discard
@@ -1000,7 +1082,7 @@ func collectInteractionRefs(
 			}
 			rawLine := decodeUTF8Replace(bytes.TrimRight(rawLineBytes, "\r\n"))
 			cleaned := rawLine
-			if strings.HasPrefix(cleaned, headPrefix) {
+			if headPrefix != "" && strings.HasPrefix(cleaned, headPrefix) {
 				cleaned = cleaned[len(headPrefix):]
 			}
 
@@ -1010,6 +1092,9 @@ func collectInteractionRefs(
 				rest := cleaned[idx+1:]
 				rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
 				if !inside {
+					continue
+				}
+				if len(blockedGlobs) > 0 && isPathBlocked(rel, gitPath, blockedGlobs) {
 					continue
 				}
 				if q.source == "auto-symbol" && prescreens.IsPathExempt(rel, exemptPatterns) {
@@ -1771,6 +1856,9 @@ func writeBundleSafely(outPath, repoRoot, bundleMarkdown string) (string, error)
 func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*SweepPrepReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if opts.PreCommit {
+		return preparePreCommitSweep(ctx, repoRoot, opts)
 	}
 	if opts.TestCmd != nil && !opts.RunTests {
 		return nil, &SweepPrepError{Msg: "--test-cmd requires --run-tests"}
