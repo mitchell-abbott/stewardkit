@@ -25,12 +25,12 @@ jobs:
       - name: Verify release GitHub App secrets
         shell: bash
         env:
-          HAS_APP_ID: ${{ secrets.RELEASE_APP_ID != '' }}
+          HAS_CLIENT_ID: ${{ secrets.RELEASE_CLIENT_ID != '' }}
           HAS_APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
-          if [ "$HAS_APP_ID" != "true" ] || [ "$HAS_APP_KEY" != "true" ]; then
-            echo "::error::Missing required GitHub App secrets in 'release' environment: RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY (App installed on ${GITHUB_REPOSITORY} with Contents: Read and write; added as Integration bypass actor on branch rulesets)."
+          if [ "$HAS_CLIENT_ID" != "true" ] || [ "$HAS_APP_KEY" != "true" ]; then
+            echo "::error::Missing required GitHub App secrets in 'release' environment: RELEASE_CLIENT_ID and RELEASE_APP_PRIVATE_KEY (App installed on ${GITHUB_REPOSITORY} with Contents: Read and write; added as Integration bypass actor on branch rulesets)."
             exit 1
           fi
 
@@ -40,21 +40,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Mint GitHub App token
-        id: app_token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          app-id: ${{ secrets.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-
-      - name: Rebase release/next onto main
+      - name: Prepare rebase of release/next onto main
+        id: prepare_rebase
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APP_TOKEN: ${{ steps.app_token.outputs.token }}
         run: |
           set -euo pipefail
 
@@ -79,6 +69,7 @@ jobs:
 
           if ! git ls-remote --exit-code --heads origin "refs/heads/release/next" >/dev/null 2>&1; then
             echo "Branch release/next does not exist on origin yet; skipping rebase."
+            echo "needs_push=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -87,11 +78,13 @@ jobs:
           if git merge-base --is-ancestor origin/main origin/release/next; then
             echo "release/next is already up to date with main."
             close_conflict_issues "Resolved: \`release/next\` is now up to date with \`main\`."
+            echo "needs_push=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/release/next" ]; then
             echo "Push to release/next is still behind origin/main; skipping unsolicited rebase (rebases run on push to main or workflow_dispatch)."
+            echo "needs_push=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -101,20 +94,11 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           if git rebase origin/main; then
-            if [ -z "$APP_TOKEN" ]; then
-              echo "::error::Missing minted GitHub App token for pushing release/next."
-              exit 1
-            fi
-            AUTH_B64="$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 | tr -d '\n')"
-            echo "::add-mask::${AUTH_B64}"
-            GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
-              git push --force-with-lease="refs/heads/release/next:${OLD_LEASE}" origin HEAD:refs/heads/release/next
-            unset AUTH_B64
-            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            close_conflict_issues "Resolved: \`release/next\` was rebased cleanly onto \`main\` in ${RUN_URL}."
-            echo "Successfully rebased release/next onto main."
+            REBASED_SHA="$(git rev-parse HEAD)"
+            echo "Rebase succeeded locally (${OLD_LEASE} -> ${REBASED_SHA})."
+            echo "needs_push=true" >> "$GITHUB_OUTPUT"
+            echo "old_lease=${OLD_LEASE}" >> "$GITHUB_OUTPUT"
+            echo "rebased_sha=${REBASED_SHA}" >> "$GITHUB_OUTPUT"
           else
             git rebase --abort || true
 
@@ -168,3 +152,69 @@ jobs:
             echo "::error::Automatic rebase of release/next onto main hit a conflict. See the release-sync-conflict issue for manual rebase steps."
             exit 1
           fi
+
+      - name: Mint GitHub App token
+        id: app_token
+        if: ${{ steps.prepare_rebase.outputs.needs_push == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RELEASE_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - name: Push rebased release/next and close conflict issues
+        if: ${{ steps.prepare_rebase.outputs.needs_push == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          OLD_LEASE: ${{ steps.prepare_rebase.outputs.old_lease }}
+          EXPECTED_REBASED_SHA: ${{ steps.prepare_rebase.outputs.rebased_sha }}
+        run: |
+          set -euo pipefail
+
+          close_conflict_issues() {
+            local reason="$1"
+            local open_issues
+            open_issues="$(gh issue list \
+              --repo "$GITHUB_REPOSITORY" \
+              --label release-sync-conflict \
+              --state open \
+              --json number \
+              --jq '.[].number')"
+            if [ -n "$open_issues" ]; then
+              while IFS= read -r issue_num; do
+                [ -n "$issue_num" ] || continue
+                gh issue close "$issue_num" --repo "$GITHUB_REPOSITORY" --comment "$reason"
+              done <<< "$open_issues"
+            fi
+          }
+
+          if [ -z "$APP_TOKEN" ]; then
+            echo "::error::Missing minted GitHub App token for pushing release/next."
+            exit 1
+          fi
+          if [ -z "$OLD_LEASE" ] || [ -z "$EXPECTED_REBASED_SHA" ]; then
+            echo "::error::Missing rebase metadata from prepare_rebase step."
+            exit 1
+          fi
+
+          ACTUAL_HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "$ACTUAL_HEAD_SHA" != "$EXPECTED_REBASED_SHA" ]; then
+            echo "::error::Local HEAD (${ACTUAL_HEAD_SHA}) does not match expected rebased SHA (${EXPECTED_REBASED_SHA})."
+            exit 1
+          fi
+
+          AUTH_B64="$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git push --force-with-lease="refs/heads/release/next:${OLD_LEASE}" origin HEAD:refs/heads/release/next
+          unset AUTH_B64
+
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          close_conflict_issues "Resolved: \`release/next\` was rebased cleanly onto \`main\` in ${RUN_URL}."
+          echo "Successfully rebased release/next onto main."
