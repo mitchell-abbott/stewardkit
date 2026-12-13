@@ -89,6 +89,7 @@ func (a *App) NewRootCommand() *cobra.Command {
 		a.newScaffoldCICommand(),
 		a.newSyncCommand(),
 		a.newCheckTestsCommand(),
+		a.newCheckBarCommand(),
 	)
 	return root
 }

@@ -1,0 +1,1468 @@
+package prescreens
+
+import (
+	"fmt"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
+	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
+)
+
+const maxPyScopeDepth = 256
+
+var (
+	unboundedReadRE = regexp.MustCompile(
+		`(?:\.read_text\s*\(|\.read_bytes\s*\(|\bfs\.readFileSync\s*\(|\bos\.ReadFile\s*\(|\bioutil\.ReadFile\s*\()`,
+	)
+	regexCallStartRE = regexp.MustCompile(
+		`(?:\bre\.(?:compile|search|match|fullmatch|sub|findall|finditer)|\bRegex::new|\bregexp\.MustCompile)\s*\(\s*`,
+	)
+)
+
+var boundedReadGuardMarkers = []string{
+	"max_bytes",
+	"st_size",
+	"read_regular_utf8_bounded",
+	"MAX_",
+	"limit",
+	"max_size",
+	"DEFAULT_MAX_SCAN_BYTES",
+}
+
+var pyRegexFuncs = map[string]bool{
+	"compile":   true,
+	"search":    true,
+	"match":     true,
+	"fullmatch": true,
+	"sub":       true,
+	"findall":   true,
+	"finditer":  true,
+}
+
+var hotLoopCalls = map[[2]string]bool{
+	{"re", "compile"}:              true,
+	{"subprocess", "run"}:          true,
+	{"subprocess", "Popen"}:        true,
+	{"subprocess", "check_output"}: true,
+	{"os", "system"}:               true,
+}
+
+var asyncBlockingCalls = map[string]bool{
+	"time.sleep":              true,
+	"requests.get":            true,
+	"requests.post":           true,
+	"requests.put":            true,
+	"requests.delete":         true,
+	"requests.patch":          true,
+	"requests.head":           true,
+	"requests.options":        true,
+	"requests.request":        true,
+	"urllib.request.urlopen":  true,
+	"subprocess.run":          true,
+	"subprocess.Popen":        true,
+	"subprocess.check_output": true,
+	"subprocess.call":         true,
+}
+
+var perfExcludedDirs = map[string]bool{
+	"tests":     true,
+	"test":      true,
+	"__tests__": true,
+	"docs":      true,
+	"doc":       true,
+}
+
+var perfExcludedExts = []string{".md", ".markdown", ".rst", ".txt"}
+
+var commentLinePrefixes = []string{"#", "//", "/*", "*", "-- ", "<!--"}
+
+// posixStem mirrors Python's PurePosixPath.stem (strips final suffix when valid).
+func posixStem(name string) string {
+	trimmed := strings.TrimLeft(name, ".")
+	if trimmed == "" || strings.HasSuffix(name, ".") {
+		return name
+	}
+	dotIdx := strings.LastIndexByte(trimmed, '.')
+	if dotIdx < 0 {
+		return name
+	}
+	leadDots := len(name) - len(trimmed)
+	return name[:leadDots+dotIdx]
+}
+
+// isPerfExcludedPath mirrors Python `_is_perf_excluded_path`.
+func isPerfExcludedPath(relPath string) bool {
+	norm := strings.TrimLeft(strings.ReplaceAll(relPath, `\`, "/"), "./")
+	if norm == "" {
+		return true
+	}
+	cleaned := path.Clean(strings.ToLower(norm))
+	if cleaned == "." || cleaned == "" {
+		return true
+	}
+	parts := strings.Split(cleaned, "/")
+	for _, dirPart := range parts[:len(parts)-1] {
+		if perfExcludedDirs[dirPart] {
+			return true
+		}
+	}
+	name := parts[len(parts)-1]
+	for _, ext := range perfExcludedExts {
+		if strings.HasSuffix(name, ext) {
+			return true
+		}
+	}
+	if strings.HasPrefix(name, "test_") {
+		return true
+	}
+	stem := posixStem(name)
+	if strings.HasSuffix(stem, "_test") || strings.HasSuffix(stem, ".test") || strings.HasSuffix(stem, ".spec") {
+		return true
+	}
+	return false
+}
+
+// uintStrGt compares two non-negative ASCII decimal strings (a > b) without integer overflow.
+func uintStrGt(a, b string) bool {
+	na := strings.TrimLeft(a, "0")
+	if na == "" {
+		na = "0"
+	}
+	nb := strings.TrimLeft(b, "0")
+	if nb == "" {
+		nb = "0"
+	}
+	return len(na) > len(nb) || (len(na) == len(nb) && na > nb)
+}
+
+// consumeRegexQuantifier consumes a regex quantifier at pos in strictly linear time
+// (zero integer overflow risk on arbitrarily long digit strings).
+// Returns (newPos, isVariableRepeating, isPossessive).
+func consumeRegexQuantifier(pattern string, pos int) (int, bool, bool) {
+	n := len(pattern)
+	if pos >= n {
+		return pos, false, false
+	}
+
+	ch := pattern[pos]
+	if ch == '*' || ch == '+' {
+		nxt := pos + 1
+		if nxt < n && pattern[nxt] == '+' {
+			return nxt + 1, true, true
+		}
+		if nxt < n && pattern[nxt] == '?' {
+			return nxt + 1, true, false
+		}
+		return nxt, true, false
+	}
+
+	if ch == '?' {
+		nxt := pos + 1
+		if nxt < n && (pattern[nxt] == '+' || pattern[nxt] == '?') {
+			nxt++
+		}
+		return nxt, false, true
+	}
+
+	if ch == '{' {
+		j := pos + 1
+		d1Start := j
+		for j < n && pattern[j] >= '0' && pattern[j] <= '9' {
+			j++
+		}
+		if j >= n {
+			return pos, false, false
+		}
+		var lowStr string
+		var highStr string
+		hasHigh := false
+		if j == d1Start {
+			// Support upper-bound-only `{,n}` quantifiers (requires at least one digit after ',').
+			if pattern[j] != ',' {
+				return pos, false, false
+			}
+			lowStr = "0"
+			j++
+			d2Start := j
+			for j < n && pattern[j] >= '0' && pattern[j] <= '9' {
+				j++
+			}
+			if j == d2Start || j >= n || pattern[j] != '}' {
+				return pos, false, false
+			}
+			highStr = pattern[d2Start:j]
+			hasHigh = true
+		} else {
+			lowStr = pattern[d1Start:j]
+			if pattern[j] == '}' {
+				// Exact fixed repetition `{m}` — not variable-length.
+				return j + 1, false, true
+			}
+			if pattern[j] != ',' {
+				return pos, false, false
+			}
+			j++
+			d2Start := j
+			for j < n && pattern[j] >= '0' && pattern[j] <= '9' {
+				j++
+			}
+			if j >= n || pattern[j] != '}' {
+				return pos, false, false
+			}
+			if j > d2Start {
+				highStr = pattern[d2Start:j]
+				hasHigh = true
+			}
+		}
+
+		endPos := j + 1
+		isPoss := false
+		if endPos < n && pattern[endPos] == '+' {
+			endPos++
+			isPoss = true
+		} else if endPos < n && pattern[endPos] == '?' {
+			endPos++
+		}
+
+		isVarRep := true
+		if hasHigh {
+			normHigh := strings.TrimLeft(highStr, "0")
+			if normHigh == "" {
+				normHigh = "0"
+			}
+			isVarRep = normHigh != "0" && normHigh != "1" && uintStrGt(normHigh, lowStr)
+		}
+		return endPos, isVarRep, isPoss
+	}
+
+	return pos, false, false
+}
+
+type regexGroupFrame struct {
+	hasBacktrackableQuant bool
+	isAtomic              bool
+}
+
+func isRegexGroupNameChar(s string, i int) (bool, int) {
+	b := s[i]
+	if b < utf8.RuneSelf {
+		return isASCIIAlnum(b) || b == '_', 1
+	}
+	r, sz := utf8.DecodeRuneInString(s[i:])
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_', sz
+}
+
+// HasNestedQuantifier detects nested variable quantifiers (ReDoS risk) in strictly
+// O(len(pattern)) time using a single-pass character/bracket/group-depth scanner
+// with an explicit heap slice stack (zero recursion, zero regexes).
+func HasNestedQuantifier(pattern string) bool {
+	n := len(pattern)
+	i := 0
+	inCharClass := false
+	groupStack := make([]regexGroupFrame, 0, 16)
+
+	for i < n {
+		ch := pattern[i]
+
+		if inCharClass {
+			if ch == '\\' {
+				i += 2
+			} else if ch == ']' {
+				inCharClass = false
+				i++
+			} else {
+				i++
+			}
+			continue
+		}
+
+		if ch == '\\' {
+			i += 2
+			continue
+		}
+
+		if ch == '[' {
+			inCharClass = true
+			i++
+			if i < n && pattern[i] == '^' {
+				i++
+			}
+			if i < n && pattern[i] == ']' {
+				i++
+			}
+			continue
+		}
+
+		if ch == '(' {
+			if i+1 < n && pattern[i+1] == '?' {
+				rest := pattern[i+1:]
+				if strings.HasPrefix(rest, "?#") {
+					// Comment group (?#...) — skip until unescaped ')'.
+					i += 3
+					for i < n {
+						if pattern[i] == '\\' {
+							i += 2
+						} else if pattern[i] == ')' {
+							i++
+							break
+						} else {
+							i++
+						}
+					}
+					continue
+				}
+				isAtomic := strings.HasPrefix(rest, "?>")
+				switch {
+				case strings.HasPrefix(rest, "?<=") || strings.HasPrefix(rest, "?<!"):
+					i += 4
+				case strings.HasPrefix(rest, "?:") || strings.HasPrefix(rest, "?=") ||
+					strings.HasPrefix(rest, "?!") || strings.HasPrefix(rest, "?>"):
+					i += 3
+				case strings.HasPrefix(rest, "?P<"):
+					j := i + 4
+					for j < n {
+						ok, sz := isRegexGroupNameChar(pattern, j)
+						if !ok {
+							break
+						}
+						j += sz
+					}
+					if j < n && pattern[j] == '>' {
+						i = j + 1
+					} else {
+						i = j
+					}
+				case strings.HasPrefix(rest, "?("):
+					j := i + 3
+					for j < n {
+						ok, sz := isRegexGroupNameChar(pattern, j)
+						if !ok {
+							break
+						}
+						j += sz
+					}
+					if j < n && pattern[j] == ')' {
+						i = j + 1
+					} else {
+						i = j
+					}
+				default:
+					// Inline flags (?i) or (?imsx:...) — advance past flag letters/colon.
+					j := i + 2
+					for j < n && strings.IndexByte("aiLmsux-", pattern[j]) >= 0 {
+						j++
+					}
+					if j < n && pattern[j] == ':' {
+						i = j + 1
+					} else {
+						i = j
+					}
+				}
+				groupStack = append(groupStack, regexGroupFrame{isAtomic: isAtomic})
+			} else {
+				groupStack = append(groupStack, regexGroupFrame{})
+				i++
+			}
+			continue
+		}
+
+		if ch == ')' {
+			if len(groupStack) > 0 {
+				top := groupStack[len(groupStack)-1]
+				groupStack = groupStack[:len(groupStack)-1]
+				newI, isRep, isPoss := consumeRegexQuantifier(pattern, i+1)
+				if isRep {
+					if top.hasBacktrackableQuant && !top.isAtomic {
+						return true
+					}
+					if len(groupStack) > 0 && !isPoss {
+						groupStack[len(groupStack)-1].hasBacktrackableQuant = true
+					}
+					i = newI
+					continue
+				}
+				if len(groupStack) > 0 && top.hasBacktrackableQuant && !top.isAtomic {
+					groupStack[len(groupStack)-1].hasBacktrackableQuant = true
+				}
+				if newI > i+1 {
+					i = newI
+				} else {
+					i++
+				}
+				continue
+			}
+			i++
+			continue
+		}
+
+		if ch == '*' || ch == '+' || ch == '{' {
+			newI, isRep, isPoss := consumeRegexQuantifier(pattern, i)
+			if newI > i {
+				if isRep && !isPoss && len(groupStack) > 0 {
+					groupStack[len(groupStack)-1].hasBacktrackableQuant = true
+				}
+				i = newI
+				continue
+			}
+		}
+
+		i++
+	}
+
+	return false
+}
+
+// extractQuotedLiteralAt linearly extracts a string literal starting at pos (handles raw/prefix quotes).
+func extractQuotedLiteralAt(line string, pos int) (string, bool) {
+	n := len(line)
+	i := pos
+	isRaw := false
+	for i < n && strings.IndexByte("rRuUbB", line[i]) >= 0 {
+		if line[i] == 'r' || line[i] == 'R' {
+			isRaw = true
+		}
+		i++
+	}
+	if i >= n {
+		return "", false
+	}
+	quote := line[i]
+	if quote != '"' && quote != '\'' && quote != '`' {
+		return "", false
+	}
+
+	// Handle triple-quoted Python literals on a single line.
+	if (quote == '"' || quote == '\'') && i+2 < n && line[i+1] == quote && line[i+2] == quote {
+		delim := line[i : i+3]
+		start := i + 3
+		j := start
+		for j < n {
+			if line[j] == '\\' {
+				j += 2
+				continue
+			}
+			if strings.HasPrefix(line[j:], delim) {
+				return line[start:j], true
+			}
+			j++
+		}
+		return "", false
+	}
+
+	j := i + 1
+	var out strings.Builder
+	for j < n {
+		ch := line[j]
+		if quote == '`' {
+			if ch == '`' {
+				return out.String(), true
+			}
+			out.WriteByte(ch)
+			j++
+			continue
+		}
+		if ch == '\\' {
+			if j+1 < n {
+				nxt := line[j+1]
+				if isRaw {
+					out.WriteByte(ch)
+					out.WriteByte(nxt)
+				} else if nxt == '\\' || nxt == '"' || nxt == '\'' {
+					out.WriteByte(nxt)
+				} else {
+					out.WriteByte(ch)
+					out.WriteByte(nxt)
+				}
+				j += 2
+				continue
+			}
+			return "", false
+		}
+		if ch == quote {
+			return out.String(), true
+		}
+		out.WriteByte(ch)
+		j++
+	}
+	return "", false
+}
+
+// extractRegexLiteralsFromLine extracts regex string literals passed to regex compilation/matching APIs in O(len(line)).
+func extractRegexLiteralsFromLine(line string) []string {
+	matches := regexCallStartRE.FindAllStringIndex(line, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	literals := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if lit, ok := extractQuotedLiteralAt(line, m[1]); ok && lit != "" {
+			literals = append(literals, lit)
+		}
+	}
+	return literals
+}
+
+// --- Pure-Go Python Scope & Call Performance Analyzer ---
+
+type pyPerfTokKind uint8
+
+const (
+	ptNewline pyPerfTokKind = iota
+	ptIdent
+	ptString // plain or raw non-bytes non-fstring string literal
+	ptLParen
+	ptRParen
+	ptLBrack
+	ptRBrack
+	ptLBrace
+	ptRBrace
+	ptDot
+	ptColon
+	ptComma
+	ptSemi
+	ptAt
+	ptOther
+)
+
+type pyPerfTok struct {
+	kind    pyPerfTokKind
+	text    string
+	strVal  string
+	line    int
+	endLine int
+	indent  int // physical line indentation column (expanded tabs) for first token on line
+}
+
+func decodePyStringBody(raw string, isRaw bool) string {
+	if isRaw || !strings.ContainsRune(raw, '\\') {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	n := len(raw)
+	for i := 0; i < n; {
+		if raw[i] != '\\' || i+1 >= n {
+			b.WriteByte(raw[i])
+			i++
+			continue
+		}
+		nxt := raw[i+1]
+		switch nxt {
+		case '\\', '\'', '"':
+			b.WriteByte(nxt)
+			i += 2
+		case 'n':
+			b.WriteByte('\n')
+			i += 2
+		case 't':
+			b.WriteByte('\t')
+			i += 2
+		case 'r':
+			b.WriteByte('\r')
+			i += 2
+		case '\n':
+			// Escaped line continuation inside string literal.
+			i += 2
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(nxt)
+			i += 2
+		}
+	}
+	return b.String()
+}
+
+// tokenizePyPerf tokenizes Python source in a single strictly O(N) pass with
+// implicit line joining across (), [], {} and tab-expanded indentation tracking.
+func tokenizePyPerf(source string) []pyPerfTok {
+	n := len(source)
+	tokens := make([]pyPerfTok, 0, 128)
+	pos := 0
+	line := 1
+	parenDepth := 0
+	atLineStart := true
+	lineIndent := 0
+	lineHasToken := false
+
+	for pos < n {
+		ch := source[pos]
+
+		// Measure physical line indentation.
+		if atLineStart {
+			col := 0
+			for pos < n {
+				if source[pos] == ' ' {
+					col++
+					pos++
+				} else if source[pos] == '\t' {
+					col = ((col / 8) + 1) * 8
+					pos++
+				} else {
+					break
+				}
+			}
+			atLineStart = false
+			if parenDepth == 0 {
+				lineIndent = col
+			}
+			if pos >= n {
+				break
+			}
+			ch = source[pos]
+		}
+
+		// Whitespace
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\f' {
+			pos++
+			continue
+		}
+
+		// Explicit line continuation
+		if ch == '\\' && pos+1 < n && source[pos+1] == '\n' {
+			line++
+			pos += 2
+			continue
+		}
+
+		// Comment
+		if ch == '#' {
+			for pos < n && source[pos] != '\n' {
+				pos++
+			}
+			continue
+		}
+
+		// Newline
+		if ch == '\n' {
+			if parenDepth == 0 && lineHasToken {
+				tokens = append(tokens, pyPerfTok{kind: ptNewline, line: line, endLine: line})
+				lineHasToken = false
+			}
+			line++
+			pos++
+			atLineStart = true
+			continue
+		}
+
+		// String / bytes / f-string literal
+		if pfxLen, isRaw, isBytes, isFStr, delim, ok := matchPyStringStart(source, pos); ok {
+			startLine := line
+			bodyStart := pos + pfxLen + len(delim)
+			pos = bodyStart
+			isTriple := len(delim) == 3
+			closed := false
+			bodyEnd := pos
+			for pos < n {
+				if source[pos] == '\\' {
+					if pos+1 < n {
+						if source[pos+1] == '\n' {
+							line++
+						}
+						pos += 2
+						continue
+					}
+					pos++
+					break
+				}
+				if strings.HasPrefix(source[pos:], delim) {
+					bodyEnd = pos
+					pos += len(delim)
+					closed = true
+					break
+				}
+				if source[pos] == '\n' {
+					if !isTriple {
+						break
+					}
+					line++
+				}
+				pos++
+			}
+			if !closed {
+				bodyEnd = pos
+			}
+			if !isBytes && !isFStr && closed {
+				tokens = append(tokens, pyPerfTok{
+					kind:    ptString,
+					strVal:  decodePyStringBody(source[bodyStart:bodyEnd], isRaw),
+					line:    startLine,
+					endLine: line,
+					indent:  lineIndent,
+				})
+			} else {
+				tokens = append(tokens, pyPerfTok{
+					kind:    ptOther,
+					line:    startLine,
+					endLine: line,
+					indent:  lineIndent,
+				})
+			}
+			lineHasToken = true
+			continue
+		}
+
+		// Identifiers & keywords
+		if ok, _ := isPyIdentStart(source, pos); ok {
+			ident, nextPos := scanPyIdent(source, pos)
+			tokens = append(tokens, pyPerfTok{
+				kind:    ptIdent,
+				text:    ident,
+				line:    line,
+				endLine: line,
+				indent:  lineIndent,
+			})
+			lineHasToken = true
+			pos = nextPos
+			continue
+		}
+
+		// Punctuation
+		switch ch {
+		case '(':
+			parenDepth++
+			tokens = append(tokens, pyPerfTok{kind: ptLParen, line: line, endLine: line, indent: lineIndent})
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			tokens = append(tokens, pyPerfTok{kind: ptRParen, line: line, endLine: line, indent: lineIndent})
+		case '[':
+			parenDepth++
+			tokens = append(tokens, pyPerfTok{kind: ptLBrack, line: line, endLine: line, indent: lineIndent})
+		case ']':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			tokens = append(tokens, pyPerfTok{kind: ptRBrack, line: line, endLine: line, indent: lineIndent})
+		case '{':
+			parenDepth++
+			tokens = append(tokens, pyPerfTok{kind: ptLBrace, line: line, endLine: line, indent: lineIndent})
+		case '}':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			tokens = append(tokens, pyPerfTok{kind: ptRBrace, line: line, endLine: line, indent: lineIndent})
+		case '.':
+			tokens = append(tokens, pyPerfTok{kind: ptDot, line: line, endLine: line, indent: lineIndent})
+		case ':':
+			if pos+1 < n && source[pos+1] == '=' {
+				tokens = append(tokens, pyPerfTok{kind: ptOther, line: line, endLine: line, indent: lineIndent})
+				pos += 2
+				lineHasToken = true
+				continue
+			}
+			tokens = append(tokens, pyPerfTok{kind: ptColon, line: line, endLine: line, indent: lineIndent})
+		case ',':
+			tokens = append(tokens, pyPerfTok{kind: ptComma, line: line, endLine: line, indent: lineIndent})
+		case ';':
+			tokens = append(tokens, pyPerfTok{kind: ptSemi, line: line, endLine: line, indent: lineIndent})
+		case '@':
+			tokens = append(tokens, pyPerfTok{kind: ptAt, line: line, endLine: line, indent: lineIndent})
+		default:
+			tokens = append(tokens, pyPerfTok{kind: ptOther, line: line, endLine: line, indent: lineIndent})
+		}
+		lineHasToken = true
+		pos++
+	}
+
+	if lineHasToken {
+		tokens = append(tokens, pyPerfTok{kind: ptNewline, line: line, endLine: line})
+	}
+	return tokens
+}
+
+// buildMatchingBrackets precomputes matching closing token indices for `(`, `[`, `{`
+// in a single O(N) stack pass.
+func buildMatchingBrackets(tokens []pyPerfTok) []int {
+	match := make([]int, len(tokens))
+	for i := range match {
+		match[i] = -1
+	}
+	openStack := make([]int, 0, 32)
+	for i, tok := range tokens {
+		switch tok.kind {
+		case ptLParen, ptLBrack, ptLBrace:
+			openStack = append(openStack, i)
+		case ptRParen, ptRBrack, ptRBrace:
+			if len(openStack) > 0 {
+				openIdx := openStack[len(openStack)-1]
+				openStack = openStack[:len(openStack)-1]
+				match[openIdx] = i
+			}
+		}
+	}
+	return match
+}
+
+type pyStmtSpan struct {
+	start  int
+	end    int // exclusive
+	indent int
+}
+
+// splitPyStatements slices tokens into logical statements separated by ptNewline or top-level ptSemi.
+func splitPyStatements(tokens []pyPerfTok) []pyStmtSpan {
+	stmts := make([]pyStmtSpan, 0, 64)
+	n := len(tokens)
+	i := 0
+	for i < n {
+		if tokens[i].kind == ptNewline || tokens[i].kind == ptSemi {
+			i++
+			continue
+		}
+		start := i
+		indent := tokens[i].indent
+		depth := 0
+		for i < n {
+			k := tokens[i].kind
+			if k == ptLParen || k == ptLBrack || k == ptLBrace {
+				depth++
+			} else if k == ptRParen || k == ptRBrack || k == ptRBrace {
+				if depth > 0 {
+					depth--
+				}
+			} else if depth == 0 && (k == ptNewline || k == ptSemi) {
+				break
+			}
+			i++
+		}
+		if i > start {
+			stmts = append(stmts, pyStmtSpan{start: start, end: i, indent: indent})
+		}
+		if i < n {
+			i++
+		}
+	}
+	return stmts
+}
+
+// findHeaderColon finds the statement-level `:` separating a compound header from its suite.
+// Ignores `:` inside parentheses/brackets/braces and `lambda ... :`.
+func findHeaderColon(tokens []pyPerfTok, start, end int) int {
+	depth := 0
+	inLambda := false
+	for i := start; i < end; i++ {
+		switch tokens[i].kind {
+		case ptLParen, ptLBrack, ptLBrace:
+			depth++
+		case ptRParen, ptRBrack, ptRBrace:
+			if depth > 0 {
+				depth--
+			}
+		case ptIdent:
+			if depth == 0 && tokens[i].text == "lambda" {
+				inLambda = true
+			}
+		case ptColon:
+			if depth == 0 {
+				if inLambda {
+					inLambda = false
+					continue
+				}
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+type pyScopeFrame struct {
+	indent     int
+	inLoop     bool
+	inAsyncFn  bool
+	outerLoop  bool
+	outerAsync bool
+}
+
+func overlapsAddedLines(sortedAdded []int, startLn, endLn int) bool {
+	idx := sort.SearchInts(sortedAdded, startLn)
+	return idx < len(sortedAdded) && sortedAdded[idx] <= endLn
+}
+
+// extractPyASTPerfFindings analyzes Python source in 100% pure Go (strictly linear O(N),
+// bounded scope depth <= 256, zero recursion) for:
+//   - perf_nested_quantifier_regex (`re.<func>(<string_literal>, ...)`)
+//   - perf_hot_loop_call (`re.compile`, `subprocess.run`/`Popen`/`check_output`, `os.system` in loop bodies / while tests)
+//   - perf_async_blocking_io (blocking I/O/sleep/subprocess calls inside `async def` bodies)
+func extractPyASTPerfFindings(
+	source, relPath string,
+	addedLines map[int]bool,
+	maxRemaining int,
+) []PrescreenFinding {
+	if maxRemaining <= 0 || len(addedLines) == 0 || strings.ContainsRune(source, 0) {
+		return nil
+	}
+
+	rawLines := strings.Split(source, "\n")
+	sortedAdded := make([]int, 0, len(addedLines))
+	for ln := range addedLines {
+		sortedAdded = append(sortedAdded, ln)
+	}
+	sort.Ints(sortedAdded)
+
+	tokens := tokenizePyPerf(source)
+	if len(tokens) == 0 {
+		return nil
+	}
+	matchClose := buildMatchingBrackets(tokens)
+	stmts := splitPyStatements(tokens)
+
+	findings := make([]PrescreenFinding, 0)
+	type seenKey struct {
+		line   int
+		ruleID string
+	}
+	seen := make(map[seenKey]bool)
+
+	lineText := func(lineno int) string {
+		if lineno >= 1 && lineno <= len(rawLines) {
+			return strings.TrimSpace(rawLines[lineno-1])
+		}
+		return ""
+	}
+	addFinding := func(lineno int, ruleID, summary, snippet string) {
+		key := seenKey{line: lineno, ruleID: ruleID}
+		if seen[key] || len(findings) >= maxRemaining {
+			return
+		}
+		seen[key] = true
+		findings = append(findings, PrescreenFinding{
+			Category: CategoryPerformance,
+			RuleID:   ruleID,
+			Severity: SeverityWarn,
+			Path:     relPath,
+			Line:     intPtr(lineno),
+			Summary:  summary,
+			Snippet:  compactSnippet(snippet),
+		})
+	}
+
+	// scanRange inspects a contiguous token range for Python AST-equivalent call patterns.
+	scanRange := func(start, end int, inLoop, inAsyncFn bool) {
+		if start >= end || len(findings) >= maxRemaining {
+			return
+		}
+		// Track active lambda overrides by enclosing bracket depth so calls inside
+		// `lambda ...: ...` reset (inLoop, inAsyncFn) to (false, false).
+		parenDepth := 0
+		lambdaResetDepth := -1 // -1 when not inside a lambda
+
+		for i := start; i < end && len(findings) < maxRemaining; i++ {
+			tok := tokens[i]
+			switch tok.kind {
+			case ptLParen, ptLBrack, ptLBrace:
+				parenDepth++
+				continue
+			case ptRParen, ptRBrack, ptRBrace:
+				if lambdaResetDepth >= 0 && parenDepth == lambdaResetDepth {
+					lambdaResetDepth = -1
+				}
+				if parenDepth > 0 {
+					parenDepth--
+				}
+				continue
+			case ptComma:
+				if lambdaResetDepth >= 0 && parenDepth == lambdaResetDepth {
+					lambdaResetDepth = -1
+				}
+				continue
+			case ptIdent:
+				if tok.text == "lambda" {
+					if lambdaResetDepth < 0 {
+						lambdaResetDepth = parenDepth
+					}
+					continue
+				}
+			default:
+				continue
+			}
+
+			// Candidate dotted call `<ident> ( '.' <ident> ){1,3} '('` (must not be preceded by '.').
+			if i > start && tokens[i-1].kind == ptDot {
+				continue
+			}
+			var parts [4]string
+			partCount := 1
+			parts[0] = tok.text
+			j := i + 1
+			for j+1 < end && tokens[j].kind == ptDot && tokens[j+1].kind == ptIdent && partCount < 4 {
+				parts[partCount] = tokens[j+1].text
+				partCount++
+				j += 2
+			}
+			if partCount < 2 || j >= end || tokens[j].kind != ptLParen {
+				continue
+			}
+
+			openParenIdx := j
+			callStartLine := tok.line
+			callEndLine := tokens[openParenIdx].endLine
+			closeIdx := matchClose[openParenIdx]
+			if closeIdx > openParenIdx {
+				callEndLine = tokens[closeIdx].endLine
+			}
+			if !overlapsAddedLines(sortedAdded, callStartLine, callEndLine) {
+				continue
+			}
+
+			effLoop := inLoop && lambdaResetDepth < 0
+			effAsync := inAsyncFn && lambdaResetDepth < 0
+
+			// Check 3.1: nested-quantifier regex literal in `re.<func>(<str_const>, ...)`
+			if partCount == 2 && parts[0] == "re" && pyRegexFuncs[parts[1]] {
+				argIdx := openParenIdx + 1
+				limit := end
+				if closeIdx > openParenIdx {
+					limit = closeIdx
+				}
+				if argIdx < limit && tokens[argIdx].kind == ptString {
+					argLine := tokens[argIdx].line
+					var patBuilder strings.Builder
+					k := argIdx
+					for k < limit && tokens[k].kind == ptString {
+						patBuilder.WriteString(tokens[k].strVal)
+						k++
+					}
+					if k == limit || tokens[k].kind == ptComma || tokens[k].kind == ptRParen {
+						patStr := patBuilder.String()
+						if HasNestedQuantifier(patStr) {
+							addFinding(
+								argLine,
+								"perf_nested_quantifier_regex",
+								"Nested variable quantifier in regex may cause catastrophic backtracking (ReDoS)",
+								patStr,
+							)
+						}
+					}
+				}
+			}
+
+			// Check 3.3: expensive calls directly inside loop bodies (and while conditions)
+			if effLoop && partCount == 2 && hotLoopCalls[[2]string{parts[0], parts[1]}] {
+				snip := lineText(callStartLine)
+				if snip == "" {
+					snip = fmt.Sprintf("%s.%s(...)", parts[0], parts[1])
+				}
+				addFinding(
+					callStartLine,
+					"perf_hot_loop_call",
+					fmt.Sprintf("Expensive `%s.%s()` call inside loop body", parts[0], parts[1]),
+					snip,
+				)
+			}
+
+			// Check 3.4: synchronous blocking calls inside `async def` event-loop functions
+			if effAsync {
+				dottedStr := strings.Join(parts[:partCount], ".")
+				if asyncBlockingCalls[dottedStr] {
+					snip := lineText(callStartLine)
+					if snip == "" {
+						snip = dottedStr + "(...)"
+					}
+					addFinding(
+						callStartLine,
+						"perf_async_blocking_io",
+						fmt.Sprintf("Synchronous blocking `%s()` call inside `async def` stalls the event loop", dottedStr),
+						snip,
+					)
+				}
+			}
+		}
+	}
+
+	scopeStack := make([]pyScopeFrame, 0, 16)
+	currentScope := func() (bool, bool) {
+		if len(scopeStack) == 0 {
+			return false, false
+		}
+		top := scopeStack[len(scopeStack)-1]
+		return top.inLoop, top.inAsyncFn
+	}
+	pushScope := func(frame pyScopeFrame) {
+		if len(scopeStack) < maxPyScopeDepth {
+			scopeStack = append(scopeStack, frame)
+		}
+	}
+
+	for sIdx, stmt := range stmts {
+		if len(findings) >= maxRemaining {
+			break
+		}
+		first := tokens[stmt.start]
+		firstIdent := ""
+		if first.kind == ptIdent {
+			firstIdent = first.text
+		}
+
+		// Handle `else:` / `elif ...:` inheriting the matching compound statement's outer scope
+		// (so `for ...: ... else:` and `while ...: ... else:` do NOT inherit `inLoop = true`).
+		if firstIdent == "else" || firstIdent == "elif" {
+			for len(scopeStack) > 0 && scopeStack[len(scopeStack)-1].indent > stmt.indent {
+				scopeStack = scopeStack[:len(scopeStack)-1]
+			}
+			outerLoop, outerAsync := currentScope()
+			if len(scopeStack) > 0 && scopeStack[len(scopeStack)-1].indent == stmt.indent {
+				matched := scopeStack[len(scopeStack)-1]
+				outerLoop = matched.outerLoop
+				outerAsync = matched.outerAsync
+				scopeStack = scopeStack[:len(scopeStack)-1]
+			}
+			colonIdx := findHeaderColon(tokens, stmt.start, stmt.end)
+			if colonIdx >= 0 {
+				scanRange(stmt.start, colonIdx, outerLoop, outerAsync)
+				if colonIdx+1 < stmt.end {
+					scanRange(colonIdx+1, stmt.end, outerLoop, outerAsync)
+				} else {
+					pushScope(pyScopeFrame{
+						indent:     stmt.indent,
+						inLoop:     outerLoop,
+						inAsyncFn:  outerAsync,
+						outerLoop:  outerLoop,
+						outerAsync: outerAsync,
+					})
+				}
+			} else {
+				scanRange(stmt.start, stmt.end, outerLoop, outerAsync)
+			}
+			continue
+		}
+
+		// Pop any frames at or deeper than current indentation.
+		for len(scopeStack) > 0 && scopeStack[len(scopeStack)-1].indent >= stmt.indent {
+			scopeStack = scopeStack[:len(scopeStack)-1]
+		}
+		curLoop, curAsync := currentScope()
+
+		// Decorators attached to `def`/`async def`/`class` run outside the loop/async context in Python AST.
+		if first.kind == ptAt {
+			nextIdx := sIdx + 1
+			for nextIdx < len(stmts) && stmts[nextIdx].indent == stmt.indent && tokens[stmts[nextIdx].start].kind == ptAt {
+				nextIdx++
+			}
+			decLoop, decAsync := curLoop, curAsync
+			if nextIdx < len(stmts) && stmts[nextIdx].indent == stmt.indent {
+				nt := tokens[stmts[nextIdx].start]
+				if nt.kind == ptIdent && (nt.text == "def" || nt.text == "class" || nt.text == "async") {
+					decLoop, decAsync = false, false
+				}
+			}
+			scanRange(stmt.start, stmt.end, decLoop, decAsync)
+			continue
+		}
+
+		secondIdent := ""
+		if stmt.start+1 < stmt.end && tokens[stmt.start+1].kind == ptIdent {
+			secondIdent = tokens[stmt.start+1].text
+		}
+
+		colonIdx := findHeaderColon(tokens, stmt.start, stmt.end)
+
+		switch {
+		case firstIdent == "async" && secondIdent == "def" && colonIdx >= 0:
+			// `async def`: args/returns get (false, false); body gets (false, true).
+			scanRange(stmt.start, colonIdx, false, false)
+			if colonIdx+1 < stmt.end {
+				scanRange(colonIdx+1, stmt.end, false, true)
+			} else {
+				pushScope(pyScopeFrame{
+					indent:     stmt.indent,
+					inLoop:     false,
+					inAsyncFn:  true,
+					outerLoop:  curLoop,
+					outerAsync: curAsync,
+				})
+			}
+
+		case (firstIdent == "def" || firstIdent == "class") && colonIdx >= 0:
+			// `def` / `class`: header and body both reset (false, false).
+			scanRange(stmt.start, colonIdx, false, false)
+			if colonIdx+1 < stmt.end {
+				scanRange(colonIdx+1, stmt.end, false, false)
+			} else {
+				pushScope(pyScopeFrame{
+					indent:     stmt.indent,
+					inLoop:     false,
+					inAsyncFn:  false,
+					outerLoop:  curLoop,
+					outerAsync: curAsync,
+				})
+			}
+
+		case (firstIdent == "for" || (firstIdent == "async" && secondIdent == "for")) && colonIdx >= 0:
+			// `for` / `async for`: target and iter stay in outer loop state; body enters loop.
+			scanRange(stmt.start, colonIdx, curLoop, curAsync)
+			if colonIdx+1 < stmt.end {
+				scanRange(colonIdx+1, stmt.end, true, curAsync)
+			} else {
+				pushScope(pyScopeFrame{
+					indent:     stmt.indent,
+					inLoop:     true,
+					inAsyncFn:  curAsync,
+					outerLoop:  curLoop,
+					outerAsync: curAsync,
+				})
+			}
+
+		case firstIdent == "while" && colonIdx >= 0:
+			// `while`: condition `test` AND body both run in loop!
+			scanRange(stmt.start, colonIdx, true, curAsync)
+			if colonIdx+1 < stmt.end {
+				scanRange(colonIdx+1, stmt.end, true, curAsync)
+			} else {
+				pushScope(pyScopeFrame{
+					indent:     stmt.indent,
+					inLoop:     true,
+					inAsyncFn:  curAsync,
+					outerLoop:  curLoop,
+					outerAsync: curAsync,
+				})
+			}
+
+		case colonIdx >= 0 && isOtherCompoundHeader(firstIdent, secondIdent):
+			scanRange(stmt.start, colonIdx, curLoop, curAsync)
+			if colonIdx+1 < stmt.end {
+				scanRange(colonIdx+1, stmt.end, curLoop, curAsync)
+			} else {
+				pushScope(pyScopeFrame{
+					indent:     stmt.indent,
+					inLoop:     curLoop,
+					inAsyncFn:  curAsync,
+					outerLoop:  curLoop,
+					outerAsync: curAsync,
+				})
+			}
+
+		default:
+			scanRange(stmt.start, stmt.end, curLoop, curAsync)
+		}
+	}
+
+	return findings
+}
+
+func isOtherCompoundHeader(first, second string) bool {
+	switch first {
+	case "if", "try", "except", "finally", "with", "match", "case":
+		return true
+	case "async":
+		return second == "with"
+	}
+	return false
+}
+
+func isCommentLine(stripped string) bool {
+	for _, pfx := range commentLinePrefixes {
+		if strings.HasPrefix(stripped, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBoundedReadGuardMarker(line string) bool {
+	for _, marker := range boundedReadGuardMarkers {
+		if strings.Contains(line, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// ScanDiffPerformance runs advisory (WARN-only, never FAIL) static performance pre-screens
+// on added diff lines:
+//   - Pure-Go Python scope/call analyzer (nested-quantifier regex, hot-loop calls, async blocking I/O)
+//   - Non-Python (or absent-on-disk Python) nested-quantifier regex literal check
+//   - Unbounded whole-file read check with O(log N) binary-search guard window (±30 lines)
+//   - Extension/path-scoped rules across all 27 languages + 9 companion formats via internal/perfspecs
+//
+// Always returns a non-nil slice.
+func ScanDiffPerformance(
+	repoRoot, diffText, repoSubpath string,
+	changedFiles, exemptPatterns []string,
+) []PrescreenFinding {
+	findings := []PrescreenFinding{}
+	if diffText == "" {
+		return findings
+	}
+
+	normExempt := normalizeExemptPatterns(exemptPatterns)
+
+	type dedupKey struct {
+		path   string
+		line   int
+		hasLn  bool
+		ruleID string
+	}
+	seenKeys := make(map[dedupKey]bool)
+
+	appendFinding := func(f PrescreenFinding) bool {
+		k := dedupKey{path: f.Path, ruleID: f.RuleID}
+		if f.Line != nil {
+			k.line = *f.Line
+			k.hasLn = true
+		}
+		if seenKeys[k] {
+			return len(findings) < maxFindingsPerCategory
+		}
+		seenKeys[k] = true
+		findings = append(findings, f)
+		return len(findings) < maxFindingsPerCategory
+	}
+
+	// Group added lines by eligible file path while preserving deterministic first-seen order.
+	type lineEntry struct {
+		line int
+		text string
+	}
+	addedOrder := make([]string, 0, 16)
+	addedByFile := make(map[string][]lineEntry)
+	WalkDiffAddedLines(diffText, repoSubpath, func(entry DiffAddedLine) bool {
+		if len(normExempt) > 0 && isPathExempt(entry.Path, normExempt) {
+			return true
+		}
+		if isPerfExcludedPath(entry.Path) {
+			return true
+		}
+		if _, exists := addedByFile[entry.Path]; !exists {
+			addedOrder = append(addedOrder, entry.Path)
+		}
+		addedByFile[entry.Path] = append(addedByFile[entry.Path], lineEntry{
+			line: entry.Line,
+			text: entry.Text,
+		})
+		return true
+	})
+
+	// 1. Pure-Go Python AST-equivalent checks on existing regular .py files inside repoRoot.
+	astParsedPyFiles := make(map[string]bool)
+	pySeen := make(map[string]bool)
+	pyCandidates := make([]string, 0)
+	for _, p := range addedOrder {
+		if strings.HasSuffix(strings.ToLower(p), ".py") && !pySeen[p] {
+			pySeen[p] = true
+			pyCandidates = append(pyCandidates, p)
+		}
+	}
+	for _, p := range changedFiles {
+		if strings.HasSuffix(strings.ToLower(p), ".py") && !pySeen[p] {
+			if _, inDiff := addedByFile[p]; inDiff {
+				pySeen[p] = true
+				pyCandidates = append(pyCandidates, p)
+			}
+		}
+	}
+
+	for _, relPath := range pyCandidates {
+		if len(findings) >= maxFindingsPerCategory {
+			return findings
+		}
+		source, err := testparsers.ReadTestFileInRoot(repoRoot, relPath)
+		if err != nil {
+			continue
+		}
+		entries := addedByFile[relPath]
+		addedLineSet := make(map[int]bool, len(entries))
+		for _, e := range entries {
+			addedLineSet[e.line] = true
+		}
+		astHits := extractPyASTPerfFindings(
+			source,
+			relPath,
+			addedLineSet,
+			maxFindingsPerCategory-len(findings),
+		)
+		astParsedPyFiles[relPath] = true
+		for _, hit := range astHits {
+			if !appendFinding(hit) {
+				return findings
+			}
+		}
+	}
+
+	// 2. Diff-line linear checks: non-AST nested-quantifier regex + unbounded reads + perfspecs rules.
+	for _, relPath := range addedOrder {
+		if len(findings) >= maxFindingsPerCategory {
+			return findings
+		}
+		entries := addedByFile[relPath]
+
+		guardLines := make([]int, 0)
+		for _, e := range entries {
+			if hasBoundedReadGuardMarker(e.text) {
+				guardLines = append(guardLines, e.line)
+			}
+		}
+		sort.Ints(guardLines)
+		langPrescreenRules := perfspecs.PrescreenRulesForPath(relPath)
+
+		for _, e := range entries {
+			stripped := strings.TrimSpace(e.text)
+			if stripped == "" || isCommentLine(stripped) {
+				continue
+			}
+
+			// 2a. Regex literal scan for non-Python files (or Python files absent on disk).
+			if !astParsedPyFiles[relPath] {
+				for _, lit := range extractRegexLiteralsFromLine(e.text) {
+					if HasNestedQuantifier(lit) {
+						if !appendFinding(PrescreenFinding{
+							Category: CategoryPerformance,
+							RuleID:   "perf_nested_quantifier_regex",
+							Severity: SeverityWarn,
+							Path:     relPath,
+							Line:     intPtr(e.line),
+							Summary:  "Nested variable quantifier in regex may cause catastrophic backtracking (ReDoS)",
+							Snippet:  compactSnippet(lit),
+						}) {
+							return findings
+						}
+					}
+				}
+			}
+
+			// 2b. Unbounded whole-file read check (O(log N) guard lookup via sort.SearchInts).
+			if unboundedReadRE.MatchString(e.text) {
+				guardIdx := sort.SearchInts(guardLines, e.line-maxPerfGuardWindow)
+				hasNearbyGuard := guardIdx < len(guardLines) && guardLines[guardIdx] <= e.line+maxPerfGuardWindow
+				if !hasNearbyGuard {
+					if !appendFinding(PrescreenFinding{
+						Category: CategoryPerformance,
+						RuleID:   "perf_unbounded_file_read",
+						Severity: SeverityWarn,
+						Path:     relPath,
+						Line:     intPtr(e.line),
+						Summary:  "Unbounded whole-file read without an apparent size guard",
+						Snippet:  compactSnippet(stripped),
+					}) {
+						return findings
+					}
+				}
+			}
+
+			// 2c. Extension/path-scoped advisory performance rules (27 languages + 9 companion formats).
+			for _, rule := range langPrescreenRules {
+				if !rule.Matches(e.text) {
+					continue
+				}
+				if !appendFinding(PrescreenFinding{
+					Category: CategoryPerformance,
+					RuleID:   rule.RuleID,
+					Severity: SeverityWarn,
+					Path:     relPath,
+					Line:     intPtr(e.line),
+					Summary:  rule.Summary,
+					Snippet:  compactSnippet(stripped),
+				}) {
+					return findings
+				}
+			}
+		}
+	}
+
+	return findings
+}

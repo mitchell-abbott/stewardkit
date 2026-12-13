@@ -1,0 +1,902 @@
+package checkbar
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
+)
+
+func runGitTest(t *testing.T, cwd string, args ...string) string {
+	t.Helper()
+	cmdArgs := append([]string{"-C", cwd}, args...)
+	cmd := exec.Command("git", cmdArgs...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test User",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test User",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, cwd, err, string(out))
+	}
+	return string(out)
+}
+
+func initGitRepoTest(t *testing.T, dir, defaultBranch string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, dir, "init", "-b", defaultBranch)
+	runGitTest(t, dir, "config", "user.name", "Test User")
+	runGitTest(t, dir, "config", "user.email", "test@example.com")
+}
+
+func writeFileTest(t *testing.T, root, rel, body string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type projectConfigOpts struct {
+	defaultBranch         string
+	protectedFiles        []string
+	exemptReviewFiles     []string
+	noTestFiguresInDocs   bool
+	requireTestsDocParity bool
+	realCasesOnly         bool
+	performanceAudit      bool
+	checkDocReaders       bool
+	docsTests             string
+	testRoots             []string
+}
+
+func defaultProjectConfigOpts() projectConfigOpts {
+	return projectConfigOpts{
+		defaultBranch:         "main",
+		protectedFiles:        []string{},
+		exemptReviewFiles:     []string{"docs/findings.md", "docs/nits"},
+		noTestFiguresInDocs:   true,
+		requireTestsDocParity: false,
+		realCasesOnly:         false,
+		performanceAudit:      true,
+		checkDocReaders:       true,
+		docsTests:             "docs/tests.md",
+		testRoots:             []string{"tests"},
+	}
+}
+
+func writeProjectConfigTest(t *testing.T, repo string, o projectConfigOpts) {
+	t.Helper()
+	cfg, err := config.DefaultConfigForProfile("standard")
+	if err != nil {
+		t.Fatalf("DefaultConfigForProfile failed: %v", err)
+	}
+	cfg.Git.DefaultBranch = o.defaultBranch
+	cfg.Docs.Tests = o.docsTests
+	cfg.Bar.ProtectedFiles = o.protectedFiles
+	if cfg.Bar.ProtectedFiles == nil {
+		cfg.Bar.ProtectedFiles = []string{}
+	}
+	cfg.Bar.ExemptReviewFiles = o.exemptReviewFiles
+	if cfg.Bar.ExemptReviewFiles == nil {
+		cfg.Bar.ExemptReviewFiles = []string{}
+	}
+	cfg.Bar.NoTestFiguresInDocs = o.noTestFiguresInDocs
+	cfg.Bar.RequireTestsDocParity = o.requireTestsDocParity
+	cfg.Bar.RealCasesOnly = o.realCasesOnly
+	cfg.Bar.PerformanceAudit = o.performanceAudit
+	cfg.Tests.Roots = o.testRoots
+	if len(cfg.Tests.Roots) == 0 {
+		cfg.Tests.Roots = []string{"tests"}
+	}
+	cfg.Tests.CheckDocReaders = o.checkDocReaders
+	if _, err := config.WriteConfig(repo, cfg, true); err != nil {
+		t.Fatalf("WriteConfig failed: %v", err)
+	}
+}
+
+func findCheck(t *testing.T, list []checks.CheckResult, name string) checks.CheckResult {
+	t.Helper()
+	for _, c := range list {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("check %q not found in %+v", name, list)
+	return checks.CheckResult{}
+}
+
+func TestCheckBarProtectedFilesCommittedStagedRenameAndAllowOverride(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Committed diff + --allow-protected override
+	repo := filepath.Join(tmp, "repo")
+	initGitRepoTest(t, repo, "main")
+	writeFileTest(t, repo, "config/policy.toml", "v = 1\n")
+	writeFileTest(t, repo, "src/app.py", "x = 1\n")
+	writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+	cfgOpts := defaultProjectConfigOpts()
+	cfgOpts.protectedFiles = []string{"config/policy.toml"}
+	writeProjectConfigTest(t, repo, cfgOpts)
+	runGitTest(t, repo, "add", ".")
+	runGitTest(t, repo, "commit", "-m", "initial")
+
+	runGitTest(t, repo, "checkout", "-b", "feat/change")
+
+	// Clean branch passes
+	cleanRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("clean RunCheckBar failed: %v", err)
+	}
+	if !cleanRep.OK || len(cleanRep.ProtectedViolations) != 0 {
+		t.Fatalf("expected clean PASS, got ok=%v violations=%v", cleanRep.OK, cleanRep.ProtectedViolations)
+	}
+
+	// Invalid base refs rejected cleanly with CheckBarError
+	for _, badBase := range []string{"", "-n", "--all", "main branch", "main\nHEAD", "nonexistent-ref"} {
+		_, err := RunCheckBar(ctx, repo, Options{BaseRef: String(badBase), HomeDir: home})
+		var cbe *CheckBarError
+		if !errors.As(err, &cbe) {
+			t.Errorf("base ref %q: expected CheckBarError, got %T (%v)", badBase, err, err)
+		}
+	}
+
+	// Unstaged edit to protected file fails
+	writeFileTest(t, repo, "config/policy.toml", "v = 2\n")
+	wtRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("wt RunCheckBar failed: %v", err)
+	}
+	if wtRep.OK || len(wtRep.ProtectedViolations) != 1 || wtRep.ProtectedViolations[0] != "config/policy.toml" {
+		t.Fatalf("expected unstaged protected FAIL, got ok=%v violations=%v", wtRep.OK, wtRep.ProtectedViolations)
+	}
+	if wtRep.Checks[0].Status != checks.StatusFail {
+		t.Errorf("checks[0].Status = %q, want FAIL", wtRep.Checks[0].Status)
+	}
+
+	// Committed edit fails by default, downgrades to WARN with AllowProtected=true
+	runGitTest(t, repo, "add", "config/policy.toml")
+	runGitTest(t, repo, "commit", "-m", "edit protected")
+	commitRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("commit RunCheckBar failed: %v", err)
+	}
+	if commitRep.OK || len(commitRep.ProtectedViolations) != 1 || commitRep.ProtectedViolations[0] != "config/policy.toml" {
+		t.Fatalf("expected committed protected FAIL, got ok=%v violations=%v", commitRep.OK, commitRep.ProtectedViolations)
+	}
+
+	allowedRep, err := RunCheckBar(ctx, repo, Options{AllowProtected: true, HomeDir: home})
+	if err != nil {
+		t.Fatalf("allowed RunCheckBar failed: %v", err)
+	}
+	if !allowedRep.OK || len(allowedRep.ProtectedViolations) != 1 || allowedRep.Checks[0].Status != checks.StatusWarn {
+		t.Fatalf("expected allowed WARN ok=true, got ok=%v status=%q violations=%v", allowedRep.OK, allowedRep.Checks[0].Status, allowedRep.ProtectedViolations)
+	}
+
+	// 2. Staged rename AND committed rename away from protected path are both caught
+	renameRepo := filepath.Join(tmp, "rename_repo")
+	initGitRepoTest(t, renameRepo, "main")
+	writeFileTest(t, renameRepo, "config/policy.toml", "rule = 1\n")
+	writeFileTest(t, renameRepo, "docs/tests.md", "# Tests\n")
+	writeProjectConfigTest(t, renameRepo, cfgOpts)
+	runGitTest(t, renameRepo, "add", ".")
+	runGitTest(t, renameRepo, "commit", "-m", "init")
+	runGitTest(t, renameRepo, "checkout", "-b", "feat/rename")
+
+	runGitTest(t, renameRepo, "mv", "config/policy.toml", "moved_policy.toml")
+	stagedRenameRep, err := RunCheckBar(ctx, renameRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("staged rename failed: %v", err)
+	}
+	if stagedRenameRep.OK || len(stagedRenameRep.ProtectedViolations) != 1 || stagedRenameRep.ProtectedViolations[0] != "config/policy.toml" {
+		t.Fatalf("staged rename not caught: ok=%v violations=%v", stagedRenameRep.OK, stagedRenameRep.ProtectedViolations)
+	}
+
+	runGitTest(t, renameRepo, "commit", "-m", "rename protected")
+	committedRenameRep, err := RunCheckBar(ctx, renameRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("committed rename failed: %v", err)
+	}
+	if committedRenameRep.OK || len(committedRenameRep.ProtectedViolations) != 1 || committedRenameRep.ProtectedViolations[0] != "config/policy.toml" {
+		t.Fatalf("committed rename not caught: ok=%v violations=%v", committedRenameRep.OK, committedRenameRep.ProtectedViolations)
+	}
+
+	// 3. Monorepo subdir scoping + POSIX literal backslash safety
+	mono := filepath.Join(tmp, "mono")
+	initGitRepoTest(t, mono, "main")
+	pkgA := filepath.Join(mono, "packages", "pkg_a")
+	pkgB := filepath.Join(mono, "packages", "pkg_b")
+	for _, pkg := range []string{pkgA, pkgB} {
+		writeFileTest(t, pkg, "config/policy.toml", "ok = true\n")
+		writeFileTest(t, pkg, "docs/tests.md", "# Tests\n")
+		writeProjectConfigTest(t, pkg, cfgOpts)
+	}
+	runGitTest(t, mono, "add", ".")
+	runGitTest(t, mono, "commit", "-m", "init mono")
+	runGitTest(t, mono, "checkout", "-b", "feat/pkg-b")
+
+	writeFileTest(t, pkgB, "config/policy.toml", "ok = false\n")
+	if runtime.GOOS != "windows" {
+		// Literal backslash filename inside pkg_a must NOT falsely match config/policy.toml
+		if err := os.WriteFile(filepath.Join(pkgA, `config\policy.toml`), []byte("literal backslash\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pkgARep, err := RunCheckBar(ctx, pkgA, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("pkgA RunCheckBar failed: %v", err)
+	}
+	if !pkgARep.OK || len(pkgARep.ProtectedViolations) != 0 {
+		t.Errorf("pkgA should PASS, got ok=%v violations=%v", pkgARep.OK, pkgARep.ProtectedViolations)
+	}
+
+	pkgBRep, err := RunCheckBar(ctx, pkgB, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("pkgB RunCheckBar failed: %v", err)
+	}
+	if pkgBRep.OK || len(pkgBRep.ProtectedViolations) != 1 || pkgBRep.ProtectedViolations[0] != "config/policy.toml" {
+		t.Errorf("pkgB should FAIL on config/policy.toml, got ok=%v violations=%v", pkgBRep.OK, pkgBRep.ProtectedViolations)
+	}
+}
+
+func TestCheckBarProtectedFilesUntrackedDirsMergeBaseIgnorecaseAndAdvisories(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Untracked protected file inside a newly created untracked dir + status.showUntrackedFiles=no
+	untrackedRepo := filepath.Join(tmp, "untracked_dir_repo")
+	initGitRepoTest(t, untrackedRepo, "main")
+	writeFileTest(t, untrackedRepo, "docs/tests.md", "# Tests\n")
+	cfgOpts := defaultProjectConfigOpts()
+	cfgOpts.protectedFiles = []string{"config/policy.toml"}
+	writeProjectConfigTest(t, untrackedRepo, cfgOpts)
+	runGitTest(t, untrackedRepo, "add", ".")
+	runGitTest(t, untrackedRepo, "commit", "-m", "initial")
+	runGitTest(t, untrackedRepo, "checkout", "-b", "feat/add-untracked")
+
+	writeFileTest(t, untrackedRepo, "config/policy.toml", "secret = 1\n")
+
+	repUntracked, err := RunCheckBar(ctx, untrackedRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repUntracked.OK || len(repUntracked.ProtectedViolations) != 1 || repUntracked.ProtectedViolations[0] != "config/policy.toml" {
+		t.Fatalf("untracked protected file missed: ok=%v violations=%v", repUntracked.OK, repUntracked.ProtectedViolations)
+	}
+
+	runGitTest(t, untrackedRepo, "config", "status.showUntrackedFiles", "no")
+	repHidden, err := RunCheckBar(ctx, untrackedRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repHidden.OK || len(repHidden.ProtectedViolations) != 1 || repHidden.ProtectedViolations[0] != "config/policy.toml" {
+		t.Fatalf("untracked protected file missed with showUntrackedFiles=no: ok=%v violations=%v", repHidden.OK, repHidden.ProtectedViolations)
+	}
+
+	// 2. Diverged branch merge-base
+	mbRepo := filepath.Join(tmp, "merge_base_repo")
+	initGitRepoTest(t, mbRepo, "main")
+	writeFileTest(t, mbRepo, "docs/intent.md", "v1\n")
+	writeFileTest(t, mbRepo, "docs/tests.md", "# Tests\n")
+	writeFileTest(t, mbRepo, "src/app.py", "a = 1\n")
+	mbOpts := defaultProjectConfigOpts()
+	mbOpts.protectedFiles = []string{"docs/intent.md"}
+	writeProjectConfigTest(t, mbRepo, mbOpts)
+	runGitTest(t, mbRepo, "add", ".")
+	runGitTest(t, mbRepo, "commit", "-m", "base commit")
+
+	runGitTest(t, mbRepo, "checkout", "-b", "feat/clean")
+	writeFileTest(t, mbRepo, "src/app.py", "a = 2\n")
+	runGitTest(t, mbRepo, "add", "src/app.py")
+	runGitTest(t, mbRepo, "commit", "-m", "feature work")
+
+	runGitTest(t, mbRepo, "checkout", "main")
+	writeFileTest(t, mbRepo, "docs/intent.md", "v2 approved on main\n")
+	runGitTest(t, mbRepo, "add", "docs/intent.md")
+	runGitTest(t, mbRepo, "commit", "-m", "approved intent update on main")
+
+	runGitTest(t, mbRepo, "checkout", "feat/clean")
+	cleanDiverged, err := RunCheckBar(ctx, mbRepo, Options{BaseRef: String("main"), HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cleanDiverged.OK || len(cleanDiverged.ProtectedViolations) != 0 {
+		t.Fatalf("clean diverged branch falsely failed: ok=%v violations=%v", cleanDiverged.OK, cleanDiverged.ProtectedViolations)
+	}
+
+	writeFileTest(t, mbRepo, "docs/intent.md", "unapproved branch edit\n")
+	runGitTest(t, mbRepo, "add", "docs/intent.md")
+	runGitTest(t, mbRepo, "commit", "-m", "unapproved branch edit")
+	dirtyDiverged, err := RunCheckBar(ctx, mbRepo, Options{BaseRef: String("main"), HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirtyDiverged.OK || len(dirtyDiverged.ProtectedViolations) != 1 || dirtyDiverged.ProtectedViolations[0] != "docs/intent.md" {
+		t.Fatalf("dirty diverged branch missed: ok=%v violations=%v", dirtyDiverged.OK, dirtyDiverged.ProtectedViolations)
+	}
+
+	// 3. core.ignorecase=true vs false
+	caseRepo := filepath.Join(tmp, "ignorecase_repo")
+	initGitRepoTest(t, caseRepo, "main")
+	writeFileTest(t, caseRepo, "docs/tests.md", "# Tests\n")
+	caseOpts := defaultProjectConfigOpts()
+	caseOpts.protectedFiles = []string{"policy/intent.md"}
+	writeProjectConfigTest(t, caseRepo, caseOpts)
+	runGitTest(t, caseRepo, "add", ".")
+	runGitTest(t, caseRepo, "commit", "-m", "init")
+	runGitTest(t, caseRepo, "checkout", "-b", "feat/case")
+
+	writeFileTest(t, caseRepo, "POLICY/INTENT.MD", "case variant\n")
+
+	runGitTest(t, caseRepo, "config", "core.ignorecase", "true")
+	ciRep, err := RunCheckBar(ctx, caseRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ciRep.OK || len(ciRep.ProtectedViolations) != 1 || ciRep.ProtectedViolations[0] != "POLICY/INTENT.MD" {
+		t.Fatalf("core.ignorecase=true missed violation: ok=%v violations=%v", ciRep.OK, ciRep.ProtectedViolations)
+	}
+
+	runGitTest(t, caseRepo, "config", "core.ignorecase", "false")
+	csRep, err := RunCheckBar(ctx, caseRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !csRep.OK || len(csRep.ProtectedViolations) != 0 {
+		t.Fatalf("core.ignorecase=false falsely flagged: ok=%v violations=%v", csRep.OK, csRep.ProtectedViolations)
+	}
+
+	// 4. Unborn HEAD emits advisory WARN (ok=true when no protected file touched)
+	unbornRepo := filepath.Join(tmp, "unborn_repo")
+	initGitRepoTest(t, unbornRepo, "main")
+	writeFileTest(t, unbornRepo, "docs/tests.md", "# Tests\n")
+	writeProjectConfigTest(t, unbornRepo, cfgOpts)
+	unbornRep, err := RunCheckBar(ctx, unbornRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !unbornRep.OK {
+		t.Fatalf("unborn HEAD expected ok=true, got checks=%+v", unbornRep.Checks)
+	}
+	protCheck := findCheck(t, unbornRep.Checks, "protected_files")
+	if protCheck.Status != checks.StatusWarn || !strings.Contains(protCheck.Detail, "HEAD has no commits yet") {
+		t.Errorf("unborn HEAD protected_files = %+v, want WARN advisory", protCheck)
+	}
+}
+
+func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "fig_repo")
+
+	// Clean technical prose with safe tokens, headings, inline code, and fenced code
+	writeFileTest(t, repo, "docs/clean_tests.md",
+		"# Tests 2026-03-15\n\n"+
+			"### tests/test_2026_03_15.py\n\n"+
+			"- `test_discover_skills_64kib_multibyte_utf8_truncation_safety`: Verifies 1:1 parity, "+
+			"UTF-8, UTF-16, SHA-256, RFC 3629, PEP 639, HCL2, Python 3.11, Windows 3.12+, v1.2, "+
+			"2-level nesting, 3-column tables, 8.3 filenames, and ``nested `$99.00` span``.\n"+
+			"- `test_possessive_boundaries`: Tokens like returns 1.2a, 12.34a, and 1,23 items are not figures.\n\n"+
+			"```python\n"+
+			"assert total == 142.50  # 2026-03-15, 250 ms, 98.5%\n"+
+			"```\n\n"+
+			"~~~\n"+
+			"returns 42\n"+
+			"~~~\n",
+	)
+	cleanViolations, cleanErrors := ScanTestsDocForFigures(repo, "docs/clean_tests.md", false)
+	if len(cleanErrors) != 0 || len(cleanViolations) != 0 {
+		t.Fatalf("clean doc had unexpected results: violations=%+v errors=%v", cleanViolations, cleanErrors)
+	}
+
+	// Directory-mode docs/tests/ with leaked figures + ignored README.md index
+	writeFileTest(t, repo, "docs/tests/README.md",
+		"Index mentioning $999.99 and 2026-03-15 should be skipped.\n",
+	)
+	writeFileTest(t, repo, "docs/tests/billing.md",
+		"### tests/test_billing.py\n\n"+
+			"- `test_invoice`: Checks subtotal $142.50 with 98.5% accuracy on 2026-03-15.\n"+
+			"- `test_perf`: Completes within 250 ms across 17 items and 65,536 bytes.\n"+
+			"- `test_calc`: Parser expects 42 and returns 3.14 on ratio 0.75.\n",
+	)
+	violations, errs := ScanTestsDocForFigures(repo, "docs/tests", false)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected parse errors: %v", errs)
+	}
+	reasons := make(map[string]bool)
+	matches := make(map[string]bool)
+	for _, v := range violations {
+		reasons[v.Reason] = true
+		matches[v.Match] = true
+		if v.File != "docs/tests/billing.md" {
+			t.Errorf("unexpected violation file %q", v.File)
+		}
+	}
+	for _, wantReason := range []string{"currency", "percentage", "iso_date", "quantity_with_unit", "assertion_figure", "decimal_number"} {
+		if !reasons[wantReason] {
+			t.Errorf("missing expected reason %q (got %v)", wantReason, reasons)
+		}
+	}
+	for _, wantMatch := range []string{"$142.50", "98.5%", "2026-03-15", "250 ms", "17 items", "65,536 bytes", "expects 42", "returns 3.14", "0.75"} {
+		if !matches[wantMatch] {
+			t.Errorf("missing expected match %q (got %v)", wantMatch, matches)
+		}
+	}
+	if matches["142.50"] {
+		t.Errorf("$142.50 double-fired as decimal_number 142.50")
+	}
+
+	// Symlinked docs.tests directory AND symlinked docs/tests.md file rejected fail-closed
+	extDir := filepath.Join(tmp, "external_docs")
+	writeFileTest(t, extDir, "leak.md", "- `test_x`: returns 42\n")
+	linkDir := filepath.Join(repo, "docs", "symlinked_tests")
+	if err := os.Symlink(extDir, linkDir); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on Windows: %v", err)
+		}
+		t.Fatal(err)
+	}
+	symViolations, symErrs := ScanTestsDocForFigures(repo, "docs/symlinked_tests", false)
+	if len(symViolations) != 0 || len(symErrs) != 1 {
+		t.Errorf("symlinked dir expected 0 violations and 1 error, got violations=%v errs=%v", symViolations, symErrs)
+	}
+
+	linkFile := filepath.Join(repo, "docs", "symlinked_tests.md")
+	if err := os.Symlink(filepath.Join(extDir, "leak.md"), linkFile); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on Windows: %v", err)
+		}
+		t.Fatal(err)
+	}
+	symFileViolations, symFileErrs := ScanTestsDocForFigures(repo, "docs/symlinked_tests.md", false)
+	if len(symFileViolations) != 0 || len(symFileErrs) != 1 {
+		t.Errorf("symlinked file expected 0 violations and 1 error, got violations=%v errs=%v", symFileViolations, symFileErrs)
+	}
+}
+
+func TestCheckBarRealCasesOnlyAllowsISODatesInTestsDoc(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := filepath.Join(tmp, "real_cases_repo")
+	writeFileTest(t, repo, "docs/tests.md",
+		"### tests/test_filing.py\n\n"+
+			"- `test_filing`: Covers Acme Corp incident on 2026-03-15 (source: SEC filing).\n",
+	)
+
+	// real_cases_only = false blocks ISO date
+	strictOpts := defaultProjectConfigOpts()
+	strictOpts.realCasesOnly = false
+	writeProjectConfigTest(t, repo, strictOpts)
+	strictRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strictRep.OK || len(strictRep.FigureViolations) != 1 || strictRep.FigureViolations[0].Reason != "iso_date" {
+		t.Fatalf("expected iso_date failure, got ok=%v violations=%+v", strictRep.OK, strictRep.FigureViolations)
+	}
+
+	// real_cases_only = true allows ISO date
+	realOpts := defaultProjectConfigOpts()
+	realOpts.realCasesOnly = true
+	writeProjectConfigTest(t, repo, realOpts)
+	realRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !realRep.OK || len(realRep.FigureViolations) != 0 {
+		t.Fatalf("expected PASS with real_cases_only=true, got ok=%v violations=%+v", realRep.OK, realRep.FigureViolations)
+	}
+
+	// Currency, percentage, assertion remain blocked
+	writeFileTest(t, repo, "docs/tests.md",
+		"### tests/test_filing.py\n\n"+
+			"- `test_filing`: Covers 2026-03-15 filing with $142.50, 98.5%, and expects 42.\n",
+	)
+	mixedRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mixedRep.OK {
+		t.Fatalf("expected mixed figures to fail")
+	}
+	reasons := make(map[string]bool)
+	matches := make(map[string]bool)
+	for _, v := range mixedRep.FigureViolations {
+		reasons[v.Reason] = true
+		matches[v.Match] = true
+	}
+	if matches["2026-03-15"] {
+		t.Errorf("2026-03-15 should not be flagged under real_cases_only=true")
+	}
+	for _, want := range []string{"currency", "percentage", "assertion_figure"} {
+		if !reasons[want] {
+			t.Errorf("missing expected reason %q (got %v)", want, reasons)
+		}
+	}
+}
+
+func TestCheckBarGlobalModeExcludedModeAndDisabledGates(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Global Mode runs universal doc_readers and stays zero-footprint
+	globalRepo := filepath.Join(tmp, "global_repo")
+	writeFileTest(t, globalRepo, "tests/svc_test.go",
+		"package svc\n"+
+			`import ("os"; "testing")`+"\n"+
+			`func TestDoc(t *testing.T) { _, _ = os.ReadFile("README.md") }`+"\n",
+	)
+	gRep, err := RunCheckBar(ctx, globalRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gRep.Mode != config.ModeGlobal || gRep.OK || gRep.BaseRef != nil {
+		t.Fatalf("unexpected global report: mode=%q ok=%v base_ref=%v", gRep.Mode, gRep.OK, gRep.BaseRef)
+	}
+	if findCheck(t, gRep.Checks, "protected_files").Status != checks.StatusPass {
+		t.Errorf("global protected_files should PASS")
+	}
+	if findCheck(t, gRep.Checks, "no_test_figures_in_docs").Status != checks.StatusPass {
+		t.Errorf("global no_test_figures_in_docs should PASS")
+	}
+	if findCheck(t, gRep.Checks, "doc_readers").Status != checks.StatusFail {
+		t.Errorf("global doc_readers should FAIL")
+	}
+	if len(gRep.DocReaders) != 1 || gRep.DocReaders[0].Language != "Go" {
+		t.Errorf("unexpected doc_readers: %+v", gRep.DocReaders)
+	}
+	if _, err := os.Stat(filepath.Join(globalRepo, config.ConfigFilename)); !os.IsNotExist(err) {
+		t.Errorf("global mode created .stewardkit.toml")
+	}
+
+	// 2. Excluded Mode returns CheckBarError
+	exclRepo := filepath.Join(tmp, "excluded_repo")
+	if err := os.MkdirAll(exclRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.ExcludePaths = []string{exclRepo}
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatal(err)
+	}
+	_, err = RunCheckBar(ctx, exclRepo, Options{HomeDir: home})
+	var cbe *CheckBarError
+	if !errors.As(err, &cbe) || !strings.Contains(err.Error(), "excluded") {
+		t.Fatalf("expected excluded CheckBarError, got %T (%v)", err, err)
+	}
+
+	// 3. Disabled config toggles pass even when doc-reader / figures exist
+	proj := filepath.Join(tmp, "disabled_proj")
+	writeFileTest(t, proj, "tests/test_doc.py",
+		"from pathlib import Path\ndef test_x():\n    Path(\"README.md\").read_text()\n",
+	)
+	writeFileTest(t, proj, "docs/tests.md", "- `test_x`: expects 999\n")
+	disOpts := defaultProjectConfigOpts()
+	disOpts.checkDocReaders = false
+	disOpts.noTestFiguresInDocs = false
+	writeProjectConfigTest(t, proj, disOpts)
+
+	disRep, err := RunCheckBar(ctx, proj, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !disRep.OK {
+		t.Fatalf("expected disabled gates to PASS, got %+v", disRep.Checks)
+	}
+	for _, c := range disRep.Checks {
+		if c.Status != checks.StatusPass {
+			t.Errorf("expected PASS for %s, got %+v", c.Name, c)
+		}
+	}
+
+	// Missing docs.tests with require_tests_doc_parity=false -> PASS; true -> WARN
+	if err := os.Remove(filepath.Join(proj, "docs", "tests.md")); err != nil {
+		t.Fatal(err)
+	}
+	skipOpts := defaultProjectConfigOpts()
+	skipOpts.checkDocReaders = false
+	skipOpts.noTestFiguresInDocs = true
+	skipOpts.requireTestsDocParity = false
+	writeProjectConfigTest(t, proj, skipOpts)
+	skipRep, err := RunCheckBar(ctx, proj, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !skipRep.OK {
+		t.Fatalf("expected skip ok=true")
+	}
+	figSkip := findCheck(t, skipRep.Checks, "no_test_figures_in_docs")
+	if figSkip.Status != checks.StatusPass || !strings.Contains(figSkip.Detail, "require_tests_doc_parity = false") {
+		t.Errorf("unexpected skip check: %+v", figSkip)
+	}
+
+	warnOpts := skipOpts
+	warnOpts.requireTestsDocParity = true
+	writeProjectConfigTest(t, proj, warnOpts)
+	warnRep, err := RunCheckBar(ctx, proj, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !warnRep.OK || findCheck(t, warnRep.Checks, "no_test_figures_in_docs").Status != checks.StatusWarn {
+		t.Errorf("expected WARN when docs.tests missing and parity=true, got %+v", warnRep.Checks)
+	}
+}
+
+func TestCheckBarPrescreensAndUntrackedAdversarial(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := filepath.Join(tmp, "ps_repo")
+	initGitRepoTest(t, repo, "main")
+	writeFileTest(t, repo, "pyproject.toml", "[project]\nname = \"demo\"\nrequires-python = \">=3.11\"\n")
+	writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+	writeFileTest(t, repo, "src/app.py", "def ok():\n    return 1\n")
+	writeProjectConfigTest(t, repo, defaultProjectConfigOpts())
+	runGitTest(t, repo, "add", ".")
+	runGitTest(t, repo, "commit", "-m", "initial")
+	runGitTest(t, repo, "checkout", "-b", "feat/prescreens")
+
+	// Construct fake secret via concatenation so repo self-scan never flags the test file.
+	fakeGH := "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	writeFileTest(t, repo, "src/secret.py", "TOKEN = \""+fakeGH+"\"\n")
+	// PEP 701 nested same-quote f-string invalid on Python 3.11
+	writeFileTest(t, repo, "src/pep701.py", "def render(d):\n    return f\"{d[\"key\"]}\"\n")
+	// Untracked perf hotspot (nested quantifier regex)
+	writeFileTest(t, repo, "src/untracked_perf.py", "import re\nBAD = re.compile(r\"(a+)+\")\n")
+	// Binary untracked file with NUL byte + secret-like text (must be skipped!)
+	writeFileTest(t, repo, "src/blob.bin", "\x00"+fakeGH+"\n")
+	// Oversized untracked file (> 256 KiB) with secret at start (must be skipped by bounded read!)
+	oversized := "TOKEN = \"" + fakeGH + "\"\n" + strings.Repeat("x", maxUntrackedFileBytes+64)
+	writeFileTest(t, repo, "src/huge_untracked.py", oversized)
+
+	// Symlinked untracked file pointing outside repo with secret (must be rejected fail-closed!)
+	outsideSecret := filepath.Join(tmp, "outside_secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("SECRET = \""+fakeGH+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkCreated := false
+	if err := os.Symlink(outsideSecret, filepath.Join(repo, "src", "sym_secret.py")); err == nil {
+		symlinkCreated = true
+	}
+
+	// Stage secret.py & pep701.py; leave untracked_perf.py, blob.bin, huge_untracked.py, sym_secret.py untracked
+	runGitTest(t, repo, "add", "src/secret.py", "src/pep701.py")
+
+	rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar failed: %v", err)
+	}
+	if rep.OK {
+		t.Fatalf("expected prescreen failure, got ok=true checks=%+v", rep.Checks)
+	}
+
+	secCheck := findCheck(t, rep.Checks, "secret_scan")
+	if secCheck.Status != checks.StatusFail {
+		t.Errorf("secret_scan status = %q, want FAIL", secCheck.Status)
+	}
+	if strings.Contains(secCheck.Detail, fakeGH) {
+		t.Errorf("secret_scan leaked raw token in detail: %s", secCheck.Detail)
+	}
+
+	compatCheck := findCheck(t, rep.Checks, "python_compat")
+	if compatCheck.Status != checks.StatusFail {
+		t.Errorf("python_compat status = %q, want FAIL (detail=%s)", compatCheck.Status, compatCheck.Detail)
+	}
+
+	perfCheck := findCheck(t, rep.Checks, "perf_prescreen")
+	if perfCheck.Status != checks.StatusWarn {
+		t.Errorf("perf_prescreen status = %q, want WARN (detail=%s)", perfCheck.Status, perfCheck.Detail)
+	}
+
+	// Verify symlink, binary, and oversized untracked files were NEVER scanned for secrets
+	for _, f := range rep.PrescreenFindings {
+		if strings.Contains(f.Snippet, fakeGH) {
+			t.Errorf("finding leaked raw secret in snippet: %+v", f)
+		}
+		if f.Path == "src/blob.bin" || f.Path == "src/huge_untracked.py" || (symlinkCreated && f.Path == "src/sym_secret.py") {
+			t.Errorf("adversarial untracked file %q should have been skipped, got finding: %+v", f.Path, f)
+		}
+	}
+
+	// --no-prescreens omits all prescreen checks and passes (since protected/doc_readers/figures are clean)
+	noPsRep, err := RunCheckBar(ctx, repo, Options{IncludePrescreens: Bool(false), HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !noPsRep.OK || len(noPsRep.Checks) != 3 || len(noPsRep.PrescreenFindings) != 0 {
+		t.Errorf("--no-prescreens expected 3 clean checks, got ok=%v checks=%+v findings=%+v", noPsRep.OK, noPsRep.Checks, noPsRep.PrescreenFindings)
+	}
+
+	// bar.performance_audit = false skips perf_prescreen
+	noPerfOpts := defaultProjectConfigOpts()
+	noPerfOpts.performanceAudit = false
+	writeProjectConfigTest(t, repo, noPerfOpts)
+	noPerfRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noPerfCheck := findCheck(t, noPerfRep.Checks, "perf_prescreen")
+	if noPerfCheck.Status != checks.StatusPass || !strings.Contains(noPerfCheck.Detail, "bar.performance_audit = false") {
+		t.Errorf("expected skipped perf_prescreen, got %+v", noPerfCheck)
+	}
+}
+
+func TestCheckBarLinearPerformanceAndAdversarialInputs(t *testing.T) {
+	t.Parallel()
+
+	// 1. 100k unmatched backticks in stripInlineCodeSpans must stay strictly linear O(N)
+	t0 := time.Now()
+	ticks100k := strings.Repeat("`a", 50_000)
+	// Odd number of single ticks + alternating distinct lengths
+	unmatched := "`" + strings.Repeat("`` ", 33_333)
+	_ = stripInlineCodeSpans(ticks100k)
+	_ = stripInlineCodeSpans(unmatched)
+	// 100k distinct-ish unmatched single backticks interleaved with increasing runs
+	var distinctTicks strings.Builder
+	for k := 1; k <= 400; k++ {
+		distinctTicks.WriteString(strings.Repeat("`", k))
+		distinctTicks.WriteByte(' ')
+	}
+	gotDistinct := stripInlineCodeSpans(distinctTicks.String())
+	if gotDistinct != distinctTicks.String() {
+		t.Errorf("unmatched distinct backtick runs should be preserved verbatim")
+	}
+	if elapsed := time.Since(t0); elapsed > 500*time.Millisecond {
+		t.Errorf("stripInlineCodeSpans took %v on adversarial backticks (expected < 500ms)", elapsed)
+	}
+
+	// 2. Long comma-separated digits, unclosed distinct backticks, and 5,000 dense figures
+	figRepo := t.TempDir()
+	var unclosedParts []string
+	for k := 1; k < 200; k++ {
+		unclosedParts = append(unclosedParts, strings.Repeat("`", k))
+	}
+	writeFileTest(t, figRepo, "docs/tests.md",
+		"### tests/test_perf.py\n"+
+			"- `test_digits`: 1"+strings.Repeat(",000", 30_000)+"\n"+
+			"- `test_digits_with_letters`: alpha 1"+strings.Repeat(",000", 30_000)+" beta\n"+
+			"- `test_ticks`: "+strings.Join(unclosedParts, " ")+"\n"+
+			"- `test_many`: "+strings.Repeat("$1 ", 5_000)+"\n",
+	)
+	t1 := time.Now()
+	violations, errs := ScanTestsDocForFigures(figRepo, "docs/tests.md", false)
+	if elapsed := time.Since(t1); elapsed > 2*time.Second {
+		t.Errorf("ScanTestsDocForFigures took %v on pathological doc (expected < 2s)", elapsed)
+	}
+	if len(errs) != 0 || len(violations) != 5_000 {
+		t.Fatalf("expected 5000 violations and 0 errors, got %d violations and %v errors", len(violations), errs)
+	}
+
+	// 3. Large 40,000-backtick fence opener stays strictly linear
+	fenceRepo := t.TempDir()
+	writeFileTest(t, fenceRepo, "docs/tests.md",
+		strings.Repeat("`", 40_000)+"\n"+strings.Repeat("x\n", 10_000),
+	)
+	t2 := time.Now()
+	fenceViolations, fenceErrs := ScanTestsDocForFigures(fenceRepo, "docs/tests.md", false)
+	if elapsed := time.Since(t2); elapsed > 2*time.Second {
+		t.Errorf("large fence scan took %v (expected < 2s)", elapsed)
+	}
+	if len(fenceViolations) != 0 || len(fenceErrs) != 0 {
+		t.Errorf("unexpected fence results: violations=%d errs=%v", len(fenceViolations), fenceErrs)
+	}
+
+	// 4. Oversized docs/tests.md (> MaxParserReadBytes) rejected cleanly
+	oversizedRepo := t.TempDir()
+	bigPath := filepath.Join(oversizedRepo, "docs", "tests.md")
+	if err := os.MkdirAll(filepath.Dir(bigPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bigBuf := bytes.Repeat([]byte{'a'}, int(testparsers.MaxParserReadBytes)+1)
+	if err := os.WriteFile(bigPath, bigBuf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overViolations, overErrs := ScanTestsDocForFigures(oversizedRepo, "docs/tests.md", false)
+	if len(overViolations) != 0 || len(overErrs) != 1 || !strings.Contains(overErrs[0], "exceeds maximum allowed size") {
+		t.Errorf("oversized docs/tests.md expected 1 size error, got violations=%d errs=%v", len(overViolations), overErrs)
+	}
+}
+
+func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "clean_global")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []any{rep, rep.ToDict()} {
+		data, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		for _, sliceKey := range []string{
+			"checks",
+			"protected_violations",
+			"doc_readers",
+			"figure_violations",
+			"prescreen_findings",
+			"parse_errors",
+		} {
+			val, ok := m[sliceKey]
+			if !ok {
+				t.Errorf("missing key %q in JSON", sliceKey)
+				continue
+			}
+			if _, isSlice := val.([]any); !isSlice {
+				t.Errorf("key %q serialized as %T (%v), want [] (never null)", sliceKey, val, val)
+			}
+		}
+		if m["base_ref"] != nil {
+			t.Errorf("global mode base_ref = %v, want null", m["base_ref"])
+		}
+	}
+}
