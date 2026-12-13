@@ -756,6 +756,204 @@ func TestPyR3_DocReaderBudgetOverflowFailsClosed(t *testing.T) {
 	})
 }
 
+func TestPyR4_R3_1_ChainedAssignmentAndManyFuncsLinearTime(t *testing.T) {
+	t.Run("chained_20000_targets_and_20000_list_elems_linear", func(t *testing.T) {
+		var sb strings.Builder
+		sb.Grow(20000*4 + 20000*3 + 64)
+		sb.WriteString("def test_chained_big():\n    ")
+		for i := 0; i < 20000; i++ {
+			sb.WriteString("a = ")
+		}
+		sb.WriteString("[")
+		for i := 0; i < 20000; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteByte('x')
+		}
+		sb.WriteString("]\n")
+
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(sb.String(), "tests/test_chained_big.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("20,000-target chained assignment with 20,000-elem RHS took too long: %v", elapsed)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("chained_doc_ref_and_tuple_unpack_parity", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_chained_parity(tmp_path):",
+			`    a = b = Path("README.md")`,
+			"    _ = b.read_text()",
+			`    (c, d) = (e, f) = (Path("AGENTS.md"), tmp_path / "docs/intent.md")`,
+			"    _ = c.read_text()",
+			"    _ = d.read_text()",
+			"    _ = e.read_text()",
+			"    _ = f.read_text()",
+		}, "\n")
+
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_chained_parity.py")
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		want := []struct {
+			line int
+			ref  string
+		}{
+			{4, "README.md"},
+			{6, "AGENTS.md"},
+			{8, "AGENTS.md"},
+		}
+		if len(findings) != len(want) {
+			t.Fatalf("expected %d findings, got %d: %+v", len(want), len(findings), findings)
+		}
+		for i, w := range want {
+			if findings[i].Line != w.line || findings[i].DocRef != w.ref {
+				t.Errorf("finding[%d] = (line %d, %q), want (line %d, %q)", i, findings[i].Line, findings[i].DocRef, w.line, w.ref)
+			}
+		}
+	})
+
+	t.Run("5000_module_doc_vars_and_2000_test_funcs_linear", func(t *testing.T) {
+		const numModVars = 5000
+		const numFuncs = 2000
+		var sb strings.Builder
+		sb.Grow(numModVars*32 + numFuncs*32 + 256)
+		sb.WriteString("from pathlib import Path\n")
+		for i := 0; i < numModVars; i++ {
+			sb.WriteString("M")
+			sb.WriteString(itoa(i))
+			sb.WriteString(" = Path(\"README.md\")\n")
+		}
+		for i := 0; i < numFuncs-1; i++ {
+			sb.WriteString("def test_")
+			sb.WriteString(itoa(i))
+			sb.WriteString("():\n    pass\n")
+		}
+		// Final function tests direct module read, aliased module read, and tmp_path shadow.
+		// Line numbers:
+		// 1: from pathlib import Path
+		// 2..5001: M0..M4999 (5000 lines)
+		// 5002..8999: test_0..test_1998 (1999 * 2 = 3998 lines)
+		// 9000: def test_1999(tmp_path):
+		// 9001:     _ = M0.read_text()
+		// 9002:     alias = M1
+		// 9003:     _ = alias.read_text()
+		// 9004:     M2 = tmp_path / "README.md"
+		// 9005:     _ = M2.read_text()
+		sb.WriteString("def test_1999(tmp_path):\n")
+		sb.WriteString("    _ = M0.read_text()\n")
+		sb.WriteString("    alias = M1\n")
+		sb.WriteString("    _ = alias.read_text()\n")
+		sb.WriteString("    M2 = tmp_path / \"README.md\"\n")
+		sb.WriteString("    _ = M2.read_text()\n")
+
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(sb.String(), "tests/test_many_mod_vars.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("5,000 module doc vars x 2,000 test funcs took too long: %v", elapsed)
+		}
+		if len(disc.LiteralTests) != numFuncs {
+			t.Fatalf("expected %d discovered tests, got %d", numFuncs, len(disc.LiteralTests))
+		}
+		const baseLine = 1 + numModVars + (numFuncs-1)*2
+		want := []struct {
+			line int
+			ref  string
+		}{
+			{baseLine + 2, "README.md"},
+			{baseLine + 4, "README.md"},
+		}
+		if len(findings) != len(want) {
+			t.Fatalf("expected %d findings, got %d: %+v", len(want), len(findings), findings)
+		}
+		for i, w := range want {
+			if findings[i].Line != w.line || findings[i].DocRef != w.ref || findings[i].TestName != "test_1999" {
+				t.Errorf("finding[%d] = %+v, want (test_1999, line %d, %q)", i, findings[i], w.line, w.ref)
+			}
+		}
+	})
+}
+
+func TestPyR4_R3_2_NamedUnicodeEscapeLinearTime(t *testing.T) {
+	t.Run("fstring_body_100k_unclosed_named_unicode_escapes", func(t *testing.T) {
+		src := `x = f"` + strings.Repeat(`\N{{`, 100000) + "\"\n"
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_named_unicode_body.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("100k unclosed \\N{{ in f-string body took too long: %v", elapsed)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("format_spec_unclosed_named_unicode_escapes_linear", func(t *testing.T) {
+		// Repeatedly enter inFormatSpec via `\N{a:` without any closing `}` on a long single line.
+		src := `x = f"{v:` + strings.Repeat(`\N{a:`, 150) + strings.Repeat("x", 200000) + "\"\n"
+		start := time.Now()
+		res := DiscoverPythonTestsSource(src)
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("format-spec unclosed \\N{ scan on long line took too long: %v", elapsed)
+		}
+		if res.ParseError == "" {
+			t.Fatal("expected ParseError for unterminated format-spec f-string")
+		}
+	})
+
+	t.Run("valid_named_unicode_escapes_in_body_and_format_spec", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_unicode_ok():",
+			`    a = f"\N{SNOWMAN}\N{LATIN SMALL LETTER A}{Path('README.md').read_text()}"`,
+			`    b = f"{Path('AGENTS.md').read_text():\N{SNOWMAN}>10}"`,
+			`    c = f"""\N{{ \N{{`,
+			`\N{SNOWMAN}{Path('docs/intent.md').read_text()}"""`,
+			"    assert a and b and c",
+		}, "\n")
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_unicode_ok.py")
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if !reflect.DeepEqual(disc.LiteralTests, []string{"test_unicode_ok"}) {
+			t.Fatalf("expected [test_unicode_ok], got %+v", disc.LiteralTests)
+		}
+		want := []struct {
+			line int
+			ref  string
+		}{
+			{3, "README.md"},
+			{4, "AGENTS.md"},
+			{6, "docs/intent.md"},
+		}
+		if len(findings) != len(want) {
+			t.Fatalf("expected %d findings, got %d: %+v", len(want), len(findings), findings)
+		}
+		for i, w := range want {
+			if findings[i].Line != w.line || findings[i].DocRef != w.ref {
+				t.Errorf("finding[%d] = (line %d, %q), want (line %d, %q)", i, findings[i].Line, findings[i].DocRef, w.line, w.ref)
+			}
+		}
+	})
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

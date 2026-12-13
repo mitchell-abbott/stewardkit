@@ -279,6 +279,7 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 		fstringDepth = 1
 	}
 	var fExprs []pyFStringExpr
+	noCloseBraceUntil := -1
 
 	for j < n && len(stack) > 0 {
 		frame := &stack[len(stack)-1]
@@ -288,6 +289,10 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 			if c == '\\' {
 				// Named Unicode escape `\N{...}` in non-raw f-string does not open an expression.
 				if frame.isFString && !frame.isRaw && j+2 < n && s[j+1] == 'N' && s[j+2] == '{' {
+					if j < noCloseBraceUntil {
+						j += 2
+						continue
+					}
 					end := j + 3
 					for end < n && s[end] != '}' && s[end] != '\n' {
 						end++
@@ -295,6 +300,7 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 					if end < n && s[end] == '}' {
 						j = end + 1
 					} else {
+						noCloseBraceUntil = end
 						j += 2
 					}
 					continue
@@ -382,6 +388,10 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 			c := s[j]
 			if c == '\\' {
 				if !frame.parentIsRaw && j+2 < n && s[j+1] == 'N' && s[j+2] == '{' {
+					if j < noCloseBraceUntil {
+						j += 2
+						continue
+					}
 					end := j + 3
 					for end < n && s[end] != '}' && s[end] != '\n' {
 						end++
@@ -389,6 +399,7 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 					if end < n && s[end] == '}' {
 						j = end + 1
 					} else {
+						noCloseBraceUntil = end
 						j += 2
 					}
 					continue
@@ -2982,11 +2993,30 @@ func pyExtractTargetNames(target *pyExpr) []string {
 }
 
 type pyAssignment struct {
-	names []string
-	val   *pyExpr
+	names   []string
+	nameSet map[string]struct{}
+	val     *pyExpr
 }
 
-func pyCollectTargetAssignments(target, value *pyExpr, out *[]pyAssignment) {
+func (a *pyAssignment) addName(name string) {
+	if len(a.names) == 0 {
+		a.names = append(a.names, name)
+		return
+	}
+	if a.nameSet == nil {
+		if a.names[0] == name {
+			return
+		}
+		a.nameSet = map[string]struct{}{a.names[0]: {}}
+	}
+	if _, exists := a.nameSet[name]; exists {
+		return
+	}
+	a.nameSet[name] = struct{}{}
+	a.names = append(a.names, name)
+}
+
+func pyCollectTargetAssignments(target, value *pyExpr, out *[]pyAssignment, valToIdx map[*pyExpr]int) {
 	if target == nil || value == nil {
 		return
 	}
@@ -3018,7 +3048,16 @@ func pyCollectTargetAssignments(target, value *pyExpr, out *[]pyAssignment) {
 		}
 		names := pyExtractTargetNames(cur.t)
 		if len(names) > 0 {
-			*out = append(*out, pyAssignment{names: names, val: cur.v})
+			idx, exists := valToIdx[cur.v]
+			if !exists {
+				idx = len(*out)
+				valToIdx[cur.v] = idx
+				*out = append(*out, pyAssignment{val: cur.v})
+			}
+			a := &(*out)[idx]
+			for _, name := range names {
+				a.addName(name)
+			}
 		}
 	}
 }
@@ -3083,7 +3122,7 @@ func pyPathLiteralParts(expr *pyExpr) []string {
 	return parts
 }
 
-func pyExtractLeafDocRef(expr *pyExpr, docVars map[string]string) string {
+func pyExtractLeafDocRef(expr *pyExpr, localDocVars, moduleDocVars map[string]string, tmpVars map[string]bool) string {
 	if expr == nil {
 		return ""
 	}
@@ -3094,8 +3133,13 @@ func pyExtractLeafDocRef(expr *pyExpr, docVars map[string]string) string {
 		}
 		return ""
 	case pyExprName:
-		if docVars != nil {
-			return docVars[expr.strVal]
+		if localDocVars != nil {
+			if ref, ok := localDocVars[expr.strVal]; ok {
+				return ref
+			}
+		}
+		if moduleDocVars != nil && !tmpVars[expr.strVal] {
+			return moduleDocVars[expr.strVal]
 		}
 		return ""
 	case pyExprCall:
@@ -3126,12 +3170,12 @@ func pyExtractLeafDocRef(expr *pyExpr, docVars map[string]string) string {
 
 // pyExtractDocRefNoTmpCheck iteratively extracts a doc ref from expr assuming
 // the caller has already verified expr does not reference any tmp anchor.
-func pyExtractDocRefNoTmpCheck(expr *pyExpr, docVars map[string]string) string {
+func pyExtractDocRefNoTmpCheck(expr *pyExpr, localDocVars, moduleDocVars map[string]string, tmpVars map[string]bool) string {
 	if expr == nil {
 		return ""
 	}
 	if expr.kind != pyExprDiv {
-		return pyExtractLeafDocRef(expr, docVars)
+		return pyExtractLeafDocRef(expr, localDocVars, moduleDocVars, tmpVars)
 	}
 	var chain []*pyExpr
 	cur := expr
@@ -3139,7 +3183,7 @@ func pyExtractDocRefNoTmpCheck(expr *pyExpr, docVars map[string]string) string {
 		chain = append(chain, cur)
 		cur = cur.right
 	}
-	if ref := pyExtractLeafDocRef(cur, docVars); ref != "" {
+	if ref := pyExtractLeafDocRef(cur, localDocVars, moduleDocVars, tmpVars); ref != "" {
 		return ref
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
@@ -3172,14 +3216,18 @@ func pyExtractDocRefAndDep(expr *pyExpr) (directRef, depVar string) {
 	if cur != nil && cur.kind == pyExprName {
 		return "", cur.strVal
 	}
-	return pyExtractDocRefNoTmpCheck(expr, nil), ""
+	return pyExtractDocRefNoTmpCheck(expr, nil, nil, nil), ""
 }
 
-func pyExtractDocRefCached(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool, tmpCache map[*pyExpr]bool) string {
+func pyExtractDocRefLayeredCached(expr *pyExpr, localDocVars, moduleDocVars map[string]string, tmpVars map[string]bool, tmpCache map[*pyExpr]bool) string {
 	if expr == nil || pyExprUsesTmpAnchorCached(expr, tmpVars, tmpCache) {
 		return ""
 	}
-	return pyExtractDocRefNoTmpCheck(expr, docVars)
+	return pyExtractDocRefNoTmpCheck(expr, localDocVars, moduleDocVars, tmpVars)
+}
+
+func pyExtractDocRefCached(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool, tmpCache map[*pyExpr]bool) string {
+	return pyExtractDocRefLayeredCached(expr, docVars, nil, tmpVars, tmpCache)
 }
 
 func pyExtractDocRef(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool) string {
@@ -3213,20 +3261,21 @@ func pyScanFunctionForDocReaders(
 	}
 
 	var assignments []pyAssignment
+	valToIdx := make(map[*pyExpr]int)
 	pyWalkStmt(funcNode, func(s *pyStmt) {
 		switch s.kind {
 		case pyStmtAssign:
 			for _, t := range s.targets {
-				pyCollectTargetAssignments(t, s.value, &assignments)
+				pyCollectTargetAssignments(t, s.value, &assignments, valToIdx)
 			}
 		case pyStmtAnnAssign:
 			if len(s.targets) == 1 && s.value != nil {
-				pyCollectTargetAssignments(s.targets[0], s.value, &assignments)
+				pyCollectTargetAssignments(s.targets[0], s.value, &assignments, valToIdx)
 			}
 		case pyStmtWith:
 			for _, item := range s.withItems {
 				if item.optVars != nil {
-					pyCollectTargetAssignments(item.optVars, item.ctxExpr, &assignments)
+					pyCollectTargetAssignments(item.optVars, item.ctxExpr, &assignments, valToIdx)
 				}
 			}
 		}
@@ -3244,11 +3293,23 @@ func pyScanFunctionForDocReaders(
 		}
 		directTmp := false
 		var referenced []string
+		var seenDep map[string]struct{}
 		pyWalkExpr(a.val, func(sub *pyExpr) bool {
 			if sub.kind == pyExprName {
 				if tmpVars[sub.strVal] {
 					directTmp = true
-				} else {
+				} else if len(referenced) == 0 {
+					referenced = append(referenced, sub.strVal)
+				} else if seenDep == nil {
+					if referenced[0] != sub.strVal {
+						seenDep = map[string]struct{}{
+							referenced[0]: {},
+							sub.strVal:    {},
+						}
+						referenced = append(referenced, sub.strVal)
+					}
+				} else if _, dup := seenDep[sub.strVal]; !dup {
+					seenDep[sub.strVal] = struct{}{}
 					referenced = append(referenced, sub.strVal)
 				}
 			} else if sub.kind == pyExprCall && sub.left != nil {
@@ -3289,17 +3350,11 @@ func pyScanFunctionForDocReaders(
 		}
 	}
 
-	docVars := make(map[string]string, len(moduleDocVars))
-	for k, v := range moduleDocVars {
-		if !tmpVars[k] {
-			docVars[k] = v
-		}
-	}
-
-	// Strictly monotonic O(A + E) worklist propagation for docVars:
-	// localSet allows a local assignment to override a moduleDocVars binding once
-	// while guaranteeing convergence without oscillation on reassignment.
-	localSet := make(map[string]bool)
+	// Strictly monotonic O(A + E) worklist propagation for docVars without
+	// cloning moduleDocVars per function: localDocVars stores local/propagated
+	// bindings (overriding moduleDocVars once without oscillation), and
+	// read-call resolution falls back to moduleDocVars for non-tmp names.
+	localDocVars := make(map[string]string)
 	docDeps := make(map[string][]int)
 	var docQueue []string
 
@@ -3310,10 +3365,11 @@ func pyScanFunctionForDocReaders(
 		directRef, depVar := pyExtractDocRefAndDep(a.val)
 		if directRef != "" {
 			for _, name := range a.names {
-				if !tmpVars[name] && !localSet[name] {
-					docVars[name] = directRef
-					localSet[name] = true
-					docQueue = append(docQueue, name)
+				if !tmpVars[name] {
+					if _, set := localDocVars[name]; !set {
+						localDocVars[name] = directRef
+						docQueue = append(docQueue, name)
+					}
 				}
 			}
 		} else if depVar != "" && !tmpVars[depVar] {
@@ -3324,16 +3380,20 @@ func pyScanFunctionForDocReaders(
 	propagateDocQueue := func(queue []string) {
 		for head := 0; head < len(queue); head++ {
 			src := queue[head]
-			ref := docVars[src]
+			ref, ok := localDocVars[src]
+			if !ok && !tmpVars[src] {
+				ref = moduleDocVars[src]
+			}
 			if ref == "" {
 				continue
 			}
 			for _, idx := range docDeps[src] {
 				for _, name := range assignments[idx].names {
-					if !tmpVars[name] && !localSet[name] {
-						docVars[name] = ref
-						localSet[name] = true
-						queue = append(queue, name)
+					if !tmpVars[name] {
+						if _, set := localDocVars[name]; !set {
+							localDocVars[name] = ref
+							queue = append(queue, name)
+						}
 					}
 				}
 			}
@@ -3343,11 +3403,13 @@ func pyScanFunctionForDocReaders(
 	// Phase 1: propagate local bindings first (so local chains override moduleDocVars).
 	propagateDocQueue(docQueue)
 
-	// Phase 2: propagate remaining un-overridden moduleDocVars seeds in deterministic order.
+	// Phase 2: propagate only moduleDocVars keys actually referenced by docDeps in this function.
 	var modQueue []string
-	for k := range docVars {
-		if !localSet[k] {
-			modQueue = append(modQueue, k)
+	for k := range docDeps {
+		if _, isLocal := localDocVars[k]; !isLocal && !tmpVars[k] {
+			if ref, isMod := moduleDocVars[k]; isMod && ref != "" {
+				modQueue = append(modQueue, k)
+			}
 		}
 	}
 	slices.Sort(modQueue)
@@ -3367,17 +3429,17 @@ func pyScanFunctionForDocReaders(
 		// open(<doc_ref>, ...) / open(file=<doc_ref>, ...)
 		if e.left.kind == pyExprName && pyOpenCalls[e.left.strVal] {
 			if targetArg := pyGetOpenTargetArg(e); targetArg != nil {
-				docRef = pyExtractDocRefCached(targetArg, docVars, tmpVars, tmpAnchorCache)
+				docRef = pyExtractDocRefLayeredCached(targetArg, localDocVars, moduleDocVars, tmpVars, tmpAnchorCache)
 			}
 		} else if e.left.kind == pyExprAttr && e.left.strVal == "open" &&
 			e.left.left != nil && e.left.left.kind == pyExprName &&
 			(e.left.left.strVal == "io" || e.left.left.strVal == "codecs") {
 			if targetArg := pyGetOpenTargetArg(e); targetArg != nil {
-				docRef = pyExtractDocRefCached(targetArg, docVars, tmpVars, tmpAnchorCache)
+				docRef = pyExtractDocRefLayeredCached(targetArg, localDocVars, moduleDocVars, tmpVars, tmpAnchorCache)
 			}
 		} else if e.left.kind == pyExprAttr && pyReadMethods[e.left.strVal] {
 			// <doc_ref>.read_text() / .read_bytes() / .open()
-			docRef = pyExtractDocRefCached(e.left.left, docVars, tmpVars, tmpAnchorCache)
+			docRef = pyExtractDocRefLayeredCached(e.left.left, localDocVars, moduleDocVars, tmpVars, tmpAnchorCache)
 		}
 
 		if docRef != "" && !seenLines[e.line] {
