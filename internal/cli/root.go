@@ -9,6 +9,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -125,6 +126,13 @@ func sanitizeTerminalText(text string) string {
 	return strings.Join(strings.Fields(cleaned), " ")
 }
 
+func sanitizeTerminalPath(p string) string {
+	cleaned := ansiEscapeRE.ReplaceAllString(p, "")
+	cleaned = lineBreakCtrlRE.ReplaceAllString(cleaned, " ")
+	cleaned = disallowedCtrlRE.ReplaceAllString(cleaned, "")
+	return cleaned
+}
+
 func emitJSON(w io.Writer, payload any) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -153,17 +161,24 @@ func printTable(w io.Writer, rows [][3]string) {
 	if len(rows) == 0 {
 		return
 	}
+	sanitized := make([][3]string, len(rows))
 	col1, col2 := 0, 0
-	for _, r := range rows {
-		if len(r[0]) > col1 {
-			col1 = len(r[0])
+	for i, r := range rows {
+		s0 := sanitizeTerminalText(r[0])
+		s1 := sanitizeTerminalText(r[1])
+		s2 := sanitizeTerminalText(r[2])
+		sanitized[i] = [3]string{s0, s1, s2}
+		if n := utf8.RuneCountInString(s0); n > col1 {
+			col1 = n
 		}
-		if len(r[1]) > col2 {
-			col2 = len(r[1])
+		if n := utf8.RuneCountInString(s1); n > col2 {
+			col2 = n
 		}
 	}
-	for _, r := range rows {
-		fmt.Fprintf(w, "%-*s  %-*s  %s\n", col1, r[0], col2, r[1], r[2])
+	for _, r := range sanitized {
+		pad1 := strings.Repeat(" ", col1-utf8.RuneCountInString(r[0]))
+		pad2 := strings.Repeat(" ", col2-utf8.RuneCountInString(r[1]))
+		fmt.Fprintf(w, "%s%s  %s%s  %s\n", r[0], pad1, r[1], pad2, r[2])
 	}
 }
 

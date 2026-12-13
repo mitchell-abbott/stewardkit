@@ -181,7 +181,7 @@ func (a *App) newUserConfigPathCommand() *cobra.Command {
 				}
 				return nil
 			}
-			fmt.Fprintln(a.Stdout, target)
+			fmt.Fprintln(a.Stdout, sanitizeTerminalPath(target))
 			return nil
 		},
 	}

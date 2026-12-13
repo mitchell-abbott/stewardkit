@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
@@ -306,6 +307,170 @@ func TestUserConfigSubcommands(t *testing.T) {
 	code, showHuman, _ := runCLI(t, nil, "user-config", "show", "--home", home)
 	if code != 0 || !strings.Contains(showHuman, "KEY") || !strings.Contains(showHuman, "projectless.exclude_paths") {
 		t.Errorf("unexpected show human output: code=%d out=%q", code, showHuman)
+	}
+}
+
+func TestUserConfigInitRejectsEmptyFlags(t *testing.T) {
+	t.Parallel()
+
+	emptyFlags := []string{
+		"--profile",
+		"--timezone",
+		"--clock-format",
+		"--state-mode",
+	}
+	for _, flag := range emptyFlags {
+		flag := flag
+		t.Run(flag, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+
+			code, out, _ := runCLI(t, nil, "user-config", "init", "--home", home, flag, "", "--json")
+			if code != 1 {
+				t.Fatalf("user-config init %s \"\" --json: exit code = %d, want 1 (out=%q)", flag, code, out)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(out), &payload); err != nil || payload["ok"] != false {
+				t.Errorf("expected ok=false JSON error for %s \"\", got %q", flag, out)
+			}
+
+			code, _, errOut := runCLI(t, nil, "user-config", "init", "--home", home, flag, "")
+			if code != 1 || !strings.HasPrefix(errOut, "FAIL  user-config  ") {
+				t.Errorf("user-config init %s \"\" human: code=%d stderr=%q", flag, code, errOut)
+			}
+		})
+	}
+}
+
+func TestCLITerminalSanitizationAndUTF8TableAlignment(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	home := t.TempDir()
+
+	// Inject ANSI CSI, OSC (BEL-terminated), C1 CSI, CR, bidi override, and multi-byte UTF-8
+	// into .stewardkit.toml values and an unknown key (emitted as warning under schema_version = 2).
+	evilCatalog := "café \x1b[31mRED\x1b[0m \x1b]52;c;YWJj\x07 \u009b2J\r\u202eevil"
+	evilDiskPath := "/tmp/\x1b[32mgreen\x1b[0m/\u202ebox"
+	evilUnknownKey := "future_\x1b[33mwarn\x1b[0m_\x1b]0;title\x07_\u009bK_\r_\u202ekey"
+
+	tomlEscape := func(s string) string {
+		return strings.NewReplacer(
+			`\`, `\\`,
+			`"`, `\"`,
+			"\x1b", `\u001b`,
+			"\x07", `\u0007`,
+			"\r", `\r`,
+		).Replace(s)
+	}
+
+	cfgTOML := "[stewardkit]\n" +
+		"schema_version = 2\n" +
+		"recommended_specialist_catalog = \"" + tomlEscape(evilCatalog) + "\"\n" +
+		"\"" + tomlEscape(evilUnknownKey) + "\" = \"ok\"\n\n" +
+		"[stewardkit.hygiene]\n" +
+		"disk_check_path = \"" + tomlEscape(evilDiskPath) + "\"\n"
+
+	if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(cfgTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	assertNoTerminalControls := func(t *testing.T, label, s string) {
+		t.Helper()
+		for _, forbidden := range []string{"\x1b", "\x07", "\u009b", "\r", "\u202e"} {
+			if strings.Contains(s, forbidden) {
+				t.Errorf("%s leaked forbidden sequence %q in output:\n%q", label, forbidden, s)
+			}
+		}
+	}
+
+	// 1. `config` human output strips all escapes/control/bidi and aligns columns by rune count.
+	code, humanOut, errOut := runCLI(t, nil, "config", repo, "--home", home)
+	if code != 0 {
+		t.Fatalf("config human failed (code=%d): %s", code, errOut)
+	}
+	assertNoTerminalControls(t, "config human", humanOut)
+	if !strings.Contains(humanOut, "café") {
+		t.Errorf("expected sanitized UTF-8 value 'café' in human output:\n%s", humanOut)
+	}
+
+	// Verify UTF-8 column alignment: every row's SOURCE column must start at the exact same rune index.
+	lines := strings.Split(strings.TrimRight(humanOut, "\n"), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected multi-row table, got %q", humanOut)
+	}
+	headerRunes := []rune(lines[0])
+	sourceColRune := -1
+	for i := len(headerRunes) - len("SOURCE"); i >= 0; i-- {
+		if string(headerRunes[i:i+len("SOURCE")]) == "SOURCE" {
+			sourceColRune = i
+			break
+		}
+	}
+	if sourceColRune <= 0 {
+		t.Fatalf("could not find SOURCE column in header %q", lines[0])
+	}
+	for _, line := range lines[1:] {
+		if utf8.RuneCountInString(line) <= sourceColRune {
+			t.Errorf("table row shorter than SOURCE column offset %d: %q", sourceColRune, line)
+			continue
+		}
+		runes := []rune(line)
+		if runes[sourceColRune-1] != ' ' || runes[sourceColRune-2] != ' ' || runes[sourceColRune] == ' ' {
+			t.Errorf("misaligned SOURCE column at rune %d in row %q", sourceColRune, line)
+		}
+	}
+
+	// 2. `config --json` preserves raw structured values and warnings verbatim.
+	code, jsonOut, errOut := runCLI(t, nil, "config", repo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("config --json failed (code=%d): %s", code, errOut)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &payload); err != nil {
+		t.Fatalf("invalid config --json output: %v\n%s", err, jsonOut)
+	}
+	cfgObj := payload["config"].(map[string]any)
+	if cfgObj["recommended_specialist_catalog"] != evilCatalog {
+		t.Errorf("JSON recommended_specialist_catalog = %q, want raw %q", cfgObj["recommended_specialist_catalog"], evilCatalog)
+	}
+	hygObj := cfgObj["hygiene"].(map[string]any)
+	if hygObj["disk_check_path"] != evilDiskPath {
+		t.Errorf("JSON hygiene.disk_check_path = %q, want raw %q", hygObj["disk_check_path"], evilDiskPath)
+	}
+	rawWarnings := payload["warnings"].([]any)
+	foundRawWarn := false
+	for _, w := range rawWarnings {
+		if s, ok := w.(string); ok && strings.Contains(s, evilUnknownKey) {
+			foundRawWarn = true
+		}
+	}
+	if !foundRawWarn {
+		t.Errorf("expected raw unknown-key warning containing %q in JSON warnings: %v", evilUnknownKey, rawWarnings)
+	}
+
+	// 3. `user-config path` sanitizes human output (preserving ordinary spaces) while keeping --json raw.
+	evilHome := filepath.Join(t.TempDir(), "my dir \x1b[31mred\x1b[0m\x1b]52;c;YWJj\x07\u009b2J\r\u202eend")
+	code, pathHuman, errOut := runCLI(t, nil, "user-config", "path", "--home", evilHome)
+	if code != 0 {
+		t.Fatalf("user-config path human failed (code=%d): %s", code, errOut)
+	}
+	assertNoTerminalControls(t, "user-config path human", pathHuman)
+	if !strings.Contains(pathHuman, "my dir ") {
+		t.Errorf("user-config path human did not preserve ordinary space in path: %q", pathHuman)
+	}
+
+	code, pathJSON, errOut := runCLI(t, nil, "user-config", "path", "--home", evilHome, "--json")
+	if code != 0 {
+		t.Fatalf("user-config path --json failed (code=%d): %s", code, errOut)
+	}
+	var pathPayload map[string]any
+	if err := json.Unmarshal([]byte(pathJSON), &pathPayload); err != nil {
+		t.Fatalf("invalid user-config path --json: %v\n%s", err, pathJSON)
+	}
+	gotRawPath, _ := pathPayload["path"].(string)
+	if !strings.Contains(gotRawPath, "\x1b[31m") || !strings.Contains(gotRawPath, "\u202e") {
+		t.Errorf("user-config path --json did not preserve raw path: %q", gotRawPath)
 	}
 }
 

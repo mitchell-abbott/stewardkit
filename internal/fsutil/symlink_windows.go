@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 )
@@ -63,20 +64,67 @@ func isSymlinkLoopErr(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "too many links")
 }
 
-// openRegularReadOnly verifies path is not a symlink/junction, opens it read-only,
-// and confirms via handle stat that it is a regular file.
+// openRegularReadOnly verifies path via Lstat before opening (preventing named
+// pipe or console device opens), opens with FILE_FLAG_OPEN_REPARSE_POINT so
+// symlinks/junctions are never followed, and validates handle attributes and
+// FILE_TYPE_DISK on the opened handle.
 func openRegularReadOnly(path string) (*os.File, os.FileInfo, error) {
-	isLink, err := IsSymlinkOrJunction(path)
+	linfo, err := os.Lstat(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	if isLink {
+	if isInfoSymlinkOrJunction(linfo) {
 		return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, path)
 	}
-	f, err := os.Open(path)
+	if !linfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+	}
+
+	pathPtr, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, nil, err
 	}
+
+	shareMode := uint32(syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE | syscall.FILE_SHARE_DELETE)
+	attrs := uint32(syscall.FILE_ATTRIBUTE_NORMAL | syscall.FILE_FLAG_OPEN_REPARSE_POINT)
+	h, err := syscall.CreateFile(
+		pathPtr,
+		syscall.GENERIC_READ,
+		shareMode,
+		nil,
+		syscall.OPEN_EXISTING,
+		attrs,
+		0,
+	)
+	if err != nil {
+		return nil, nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+
+	var byHandle syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &byHandle); err != nil {
+		_ = syscall.CloseHandle(h)
+		return nil, nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if byHandle.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = syscall.CloseHandle(h)
+		return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, path)
+	}
+	if byHandle.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = syscall.CloseHandle(h)
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+	}
+
+	fileType, err := syscall.GetFileType(h)
+	if err != nil {
+		_ = syscall.CloseHandle(h)
+		return nil, nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if fileType != syscall.FILE_TYPE_DISK {
+		_ = syscall.CloseHandle(h)
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+	}
+
+	f := os.NewFile(uintptr(h), path)
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
@@ -85,6 +133,89 @@ func openRegularReadOnly(path string) (*os.File, os.FileInfo, error) {
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
 		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+	}
+	if !os.SameFile(linfo, info) {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, path)
+	}
+	return f, info, nil
+}
+
+// openRegularInRoot walks relParts inside os.OpenRoot(rootResolved) rejecting
+// escapes and any symlink/junction component, then opens the verified leaf via
+// openRegularReadOnly and confirms handle identity with os.SameFile.
+func openRegularInRoot(rootResolved string, relParts []string) (*os.File, os.FileInfo, error) {
+	filtered := make([]string, 0, len(relParts))
+	for _, part := range relParts {
+		if part == "" || part == "." {
+			continue
+		}
+		filtered = append(filtered, part)
+	}
+	if len(filtered) == 0 {
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, rootResolved)
+	}
+
+	rootHandle, err := os.OpenRoot(rootResolved)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rootHandle.Close()
+
+	stack := make([]string, 0, len(filtered))
+	var leafLinfo os.FileInfo
+	for i, part := range filtered {
+		isLast := i == len(filtered)-1
+		if part == ".." {
+			if len(stack) == 0 {
+				return nil, nil, fmt.Errorf("%w: %s", ErrPathEscapesRoot, rootResolved)
+			}
+			stack = stack[:len(stack)-1]
+			if isLast {
+				return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, rootResolved)
+			}
+			continue
+		}
+
+		stack = append(stack, part)
+		relSlash := strings.Join(stack, "/")
+		compPath := filepath.Join(rootResolved, filepath.FromSlash(relSlash))
+
+		info, lstatErr := rootHandle.Lstat(relSlash)
+		if lstatErr != nil {
+			return nil, nil, lstatErr
+		}
+		if isInfoSymlinkOrJunction(info) {
+			return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, compPath)
+		}
+		if !isLast {
+			if !info.IsDir() {
+				return nil, nil, &os.PathError{Op: "open", Path: compPath, Err: winErrorPathNotFound}
+			}
+		} else {
+			if !info.Mode().IsRegular() {
+				return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, compPath)
+			}
+			leafLinfo = info
+		}
+	}
+
+	if len(stack) == 0 {
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, rootResolved)
+	}
+
+	fullPath := filepath.Join(rootResolved, filepath.FromSlash(strings.Join(stack, "/")))
+	if !IsWithinRoot(rootResolved, fullPath) {
+		return nil, nil, fmt.Errorf("%w: %s resolves outside %s", ErrPathEscapesRoot, fullPath, rootResolved)
+	}
+
+	f, info, err := openRegularReadOnly(fullPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if leafLinfo != nil && !os.SameFile(leafLinfo, info) {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullPath)
 	}
 	return f, info, nil
 }

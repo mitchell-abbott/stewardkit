@@ -84,9 +84,11 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 	if cfg == nil {
 		return "", newConfigError("config must not be nil")
 	}
-	if err := cfg.Validate(); err != nil {
+	copyCfg := *cfg
+	if err := copyCfg.Validate(); err != nil {
 		return "", err
 	}
+	cfg = &copyCfg
 	pdef := ProfileDefaults[cfg.Profile]
 
 	lines := []string{
@@ -180,7 +182,7 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-// WriteConfig atomically writes .stewardkit.toml inside repoRoot (rejecting symlinks)
+// WriteConfig atomically writes .stewardkit.toml inside repoRoot (rejecting in-root symlinks/junctions)
 // and returns the written path.
 func WriteConfig(repoRoot string, cfg *Config, full bool) (string, error) {
 	content, err := DumpConfig(cfg, full)
@@ -189,6 +191,9 @@ func WriteConfig(repoRoot string, cfg *Config, full bool) (string, error) {
 	}
 	rawRoot, err := ExpandUser(repoRoot)
 	if err != nil {
+		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
+	}
+	if _, err := fsutil.ResolvePathStrictCycles(rawRoot); err != nil {
 		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
 	}
 	if err := os.MkdirAll(rawRoot, 0o755); err != nil {
@@ -202,14 +207,11 @@ func WriteConfig(repoRoot string, cfg *Config, full bool) (string, error) {
 	if err != nil {
 		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
 	}
-	target, err := fsutil.EnsureContained(root, filepath.Join(root, ConfigFilename))
-	if err != nil {
-		return "", wrapConfigError(err, "%v", err)
-	}
-	if info, statErr := os.Stat(target); statErr == nil && info.IsDir() {
-		return "", newConfigError("config path must be a regular file, not a directory: %s", target)
-	}
-	if err := fsutil.WriteFileAtomic(target, []byte(normalizeLF(content)), 0); err != nil {
+	target := filepath.Join(root, ConfigFilename)
+	if err := fsutil.WriteFileAtomicInRoot(root, ConfigFilename, []byte(normalizeLF(content)), 0); err != nil {
+		if errors.Is(err, fsutil.ErrNotRegularFile) {
+			return "", wrapConfigError(err, "config path must be a regular file, not a directory: %s", target)
+		}
 		return "", wrapConfigError(err, "unable to write config %s: %v", target, err)
 	}
 	return target, nil
@@ -257,17 +259,11 @@ func DefaultUserConfigInitOptions() UserConfigInitOptions {
 // DumpUserConfig validates and serializes user-level defaults to canonical commented TOML.
 func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 	sv := opts.SchemaVersion
-	if sv == 0 {
-		sv = CurrentSchemaVersion
-	}
 	if sv < 1 {
 		return "", newConfigError("schema_version must be an integer >= 1 (got %d)", sv)
 	}
-	profile := opts.Profile
-	if profile == "" {
-		profile = "standard"
-	}
-	if _, err := validateProfileValue(profile); err != nil {
+	profile, err := validateProfileValue(opts.Profile)
+	if err != nil {
 		return "", err
 	}
 
@@ -323,27 +319,15 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		return "", err
 	}
 
-	tz := opts.Timezone
-	if tz == "" {
-		tz = "local"
-	}
-	cf := opts.ClockFormat
-	if cf == "" {
-		cf = "12h"
-	}
 	docsChecked := DefaultDocsConfig()
-	docsChecked.Timezone = tz
-	docsChecked.ClockFormat = cf
+	docsChecked.Timezone = opts.Timezone
+	docsChecked.ClockFormat = opts.ClockFormat
 	if err := docsChecked.Validate(); err != nil {
 		return "", err
 	}
 
-	sm := opts.StateMode
-	if sm == "" {
-		sm = "chat"
-	}
 	projChecked := ProjectlessConfig{
-		StateMode:    sm,
+		StateMode:    opts.StateMode,
 		ExcludePaths: nonNilStrings(opts.ExcludePaths),
 	}
 	if err := projChecked.Validate(); err != nil {

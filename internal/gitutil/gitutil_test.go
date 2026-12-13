@@ -1,13 +1,16 @@
 package gitutil
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func initTestRepo(t *testing.T, defaultBranch string) string {
@@ -198,6 +201,153 @@ func TestGitRepoHelpersEndToEnd(t *testing.T) {
 	if strings.Contains(diffFiltered, "docs/findings.md") || strings.Contains(diffFiltered, "docs/nits/style.md") {
 		t.Fatalf("Diff(filtered) failed to exclude exempt paths: %q", diffFiltered)
 	}
+
+	// DiffToWriter streams identical output to Diff and respects excludePaths
+	var streamed bytes.Buffer
+	if err := DiffToWriter(ctx, dir, "main", &streamed, "docs/findings.md", "docs/nits"); err != nil {
+		t.Fatalf("DiffToWriter(filtered) failed: %v", err)
+	}
+	if streamed.String() != diffFiltered {
+		t.Fatalf("DiffToWriter output mismatch:\ngot:\n%s\nwant:\n%s", streamed.String(), diffFiltered)
+	}
+	if err := DiffToWriter(ctx, dir, "--bad-ref", &streamed); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("DiffToWriter(invalid ref) err = %v, want ErrInvalidRef", err)
+	}
+	if err := DiffToWriter(ctx, dir, "main", nil); err == nil {
+		t.Fatal("DiffToWriter(nil writer) unexpectedly succeeded")
+	}
+}
+
+func TestRunGitWithLimitsOutputTooLarge(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := initTestRepo(t, "main")
+	payload := strings.Repeat("0123456789abcdef", 512) // 8 KiB
+	if err := os.WriteFile(filepath.Join(dir, "big.txt"), []byte(payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "add", "big.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "commit", "-m", "add big file"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stdout overflow -> ErrOutputTooLarge
+	res, err := RunGitWithLimits(ctx, dir, 64, DefaultMaxStderrBytes, "show", "HEAD:big.txt")
+	if !errors.Is(err, ErrOutputTooLarge) {
+		t.Fatalf("RunGitWithLimits(stdout overflow) err = %v, want ErrOutputTooLarge", err)
+	}
+	if int64(len(res.Stdout)) > 64 {
+		t.Fatalf("RunGitWithLimits buffered %d stdout bytes, limit was 64", len(res.Stdout))
+	}
+
+	// Stderr overflow -> ErrOutputTooLarge
+	res, err = RunGitWithLimits(ctx, dir, DefaultMaxStdoutBytes, 8, "rev-parse", "--verify", "definitely-missing-ref-xyz")
+	if !errors.Is(err, ErrOutputTooLarge) {
+		t.Fatalf("RunGitWithLimits(stderr overflow) err = %v, want ErrOutputTooLarge", err)
+	}
+	if int64(len(res.Stderr)) > 8 {
+		t.Fatalf("RunGitWithLimits buffered %d stderr bytes, limit was 8", len(res.Stderr))
+	}
+
+	// Negative limits rejected
+	if _, err := RunGitWithLimits(ctx, dir, -1, 1024, "status"); err == nil {
+		t.Fatal("RunGitWithLimits(maxStdout=-1) unexpectedly succeeded")
+	}
+	if _, err := RunGitWithLimits(ctx, dir, 1024, -1, "status"); err == nil {
+		t.Fatal("RunGitWithLimits(maxStderr=-1) unexpectedly succeeded")
+	}
+}
+
+func TestInferDefaultBranchIgnoresInvalidOriginHead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := initTestRepo(t, "master")
+
+	// Craft a malicious option-like symbolic ref target in .git/refs/remotes/origin/HEAD
+	originHeadFile := filepath.Join(dir, ".git", "refs", "remotes", "origin", "HEAD")
+	if err := os.MkdirAll(filepath.Dir(originHeadFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(originHeadFile, []byte("ref: refs/remotes/origin/-evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := InferDefaultBranch(ctx, dir)
+	if err != nil {
+		t.Fatalf("InferDefaultBranch(invalid origin/HEAD) failed: %v", err)
+	}
+	if got != "master" {
+		t.Fatalf("InferDefaultBranch(invalid origin/HEAD) = %q, want fallback %q", got, "master")
+	}
+
+	t.Run("c1 control char in origin/HEAD falls back cleanly", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			localBranch string
+			want        string
+		}{
+			{name: "local main", localBranch: "main", want: "main"},
+			{name: "local master", localBranch: "master", want: "master"},
+			{name: "default main fallback", localBranch: "develop", want: "main"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				c1Dir := initTestRepo(t, tc.localBranch)
+
+				originHeadFile := filepath.Join(c1Dir, ".git", "refs", "remotes", "origin", "HEAD")
+				if err := os.MkdirAll(filepath.Dir(originHeadFile), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(originHeadFile, []byte("ref: refs/remotes/origin/\u009b31mmain\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				got, err := InferDefaultBranch(ctx, c1Dir)
+				if err != nil {
+					t.Fatalf("InferDefaultBranch(C1 control origin/HEAD) failed: %v", err)
+				}
+				if got != tc.want {
+					t.Fatalf("InferDefaultBranch(C1 control origin/HEAD) = %q, want fallback %q", got, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestRunGitTimeoutAndWaitDelay(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell sleep helper test")
+	}
+	t.Parallel()
+
+	dir := initTestRepo(t, "main")
+
+	// Context timeout aborts a long-running child promptly
+	timeoutCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := RunGit(timeoutCtx, dir, "-c", "alias.slow=!sleep 10", "slow")
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunGit(timeout) err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("RunGit(timeout) took %v, expected prompt abort", elapsed)
+	}
+
+	// Pipe-inheriting background descendant cannot hang past DefaultWaitDelay
+	start = time.Now()
+	_, _ = RunGit(context.Background(), dir, "-c", "alias.bgpipe=!sh -c 'sleep 20 &'", "bgpipe")
+	elapsed = time.Since(start)
+	if elapsed > 6*time.Second {
+		t.Fatalf("RunGit(pipe-inheriting background child) hung for %v (WaitDelay should bound it to ~%v)", elapsed, DefaultWaitDelay)
+	}
 }
 
 func TestInferDefaultBranchMasterFallback(t *testing.T) {
@@ -221,6 +371,7 @@ func TestValidateGitRefRejectsOptionInjection(t *testing.T) {
 		"main branch",
 		"main\nHEAD",
 		"main\x00",
+		"\u009b31mmain",
 	}
 	for _, ref := range badRefs {
 		if err := ValidateGitRef(ref); !errors.Is(err, ErrInvalidRef) {
@@ -368,6 +519,36 @@ func TestBlockedStagedGlobEdgeCases(t *testing.T) {
 			patterns: []string{strings.Repeat("*a", 30) + "b"},
 			want:     false,
 		},
+		{
+			name:     "leading closing bracket in char class is literal",
+			path:     "file].txt",
+			patterns: []string{"file[]a].txt"},
+			want:     true,
+		},
+		{
+			name:     "negated leading closing bracket in char class",
+			path:     "file].txt",
+			patterns: []string{"file[!]a].txt"},
+			want:     false,
+		},
+		{
+			name:     "unclosed bracket treated as literal",
+			path:     "file[abc.txt",
+			patterns: []string{"file[abc.txt"},
+			want:     true,
+		},
+		{
+			name:     "unclosed bracket with star stress mismatch",
+			path:     strings.Repeat("[", 300) + "y",
+			patterns: []string{"*" + strings.Repeat("[", 300) + "x"},
+			want:     false,
+		},
+		{
+			name:     "unclosed bracket with star stress match",
+			path:     "prefix" + strings.Repeat("[", 300) + "x",
+			patterns: []string{"*" + strings.Repeat("[", 300) + "x"},
+			want:     true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -377,5 +558,25 @@ func TestBlockedStagedGlobEdgeCases(t *testing.T) {
 				t.Fatalf("MatchesBlockedStagedGlob(%q, %v) = %v, want %v", tc.path, tc.patterns, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBlockedStagedGlobUnclosedBracketStressLinear(t *testing.T) {
+	t.Parallel()
+
+	pat := "*" + strings.Repeat("[", 400) + "z"
+	paths := make([]string, 0, 20)
+	for range 20 {
+		paths = append(paths, "dir/"+strings.Repeat("[", 400)+"y")
+	}
+
+	start := time.Now()
+	got := MatchBlockedStagedGlobs(paths, []string{pat})
+	elapsed := time.Since(start)
+	if len(got) != 0 {
+		t.Fatalf("MatchBlockedStagedGlobs(unclosed bracket stress) = %v, want empty", got)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("MatchBlockedStagedGlobs(unclosed bracket stress) took %v, expected < 250ms", elapsed)
 	}
 }

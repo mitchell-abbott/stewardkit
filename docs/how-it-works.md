@@ -381,7 +381,7 @@ Contributors can place an optional, gitignored `.stewardkit.local.toml` beside `
 
 ## 8 Same-Spot Choices
 
-No conflicting same-spot fixes have occurred yet. Any future resolution where two fixes touch the same code or config region will be documented here.
+- **`WriteFileAtomic` vs. `WriteFileAtomicInRoot` (`internal/fsutil/fsutil.go`, `CR-3` + `FS-2`, Dec 12, 2026):** Unrooted user-space writes (`WriteUserConfig`) use `WriteFileAtomic`, which permits legitimate OS-level (`/tmp`, `/var`) and user dotfiles (`~/.config`) parent symlinks while failing closed on broken or cyclic ancestors, symlink/junction target leaves, and post-close `chmod` TOCTOU (`tmp.Chmod` before `Sync()`/`Close()`). Root-contained repository and state writes (`WriteConfig` and upcoming PR 2+ writers) use `WriteFileAtomicInRoot`, which opens `os.OpenRoot` on the canonical root and walks/creates every intermediate directory strictly inside that root to reject all in-root ancestor symlinks and junctions (also applying `tmp.Chmod` before `Sync()`/`Close()`). Both test sets pass.
 
 ## Post-v1.0.0 (Go Era) Enhancement Roadmap
 

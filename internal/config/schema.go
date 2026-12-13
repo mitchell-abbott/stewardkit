@@ -9,6 +9,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
@@ -288,14 +289,17 @@ func DefaultGitConfig() GitConfig {
 
 // Validate normalizes and validates GitConfig in place.
 func (g *GitConfig) Validate() error {
+	for _, r := range g.DefaultBranch {
+		if unicode.IsControl(r) {
+			return newConfigError("git.default_branch must not contain control characters (got %q)", g.DefaultBranch)
+		}
+	}
 	branch, err := validateNonEmptyStr(g.DefaultBranch, "git.default_branch")
 	if err != nil {
 		return err
 	}
-	for _, r := range branch {
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
-			return newConfigError("git.default_branch must not contain whitespace (got %q)", branch)
-		}
+	if err := gitutil.ValidateGitRef(branch); err != nil {
+		return wrapConfigError(err, "git.default_branch: %v", err)
 	}
 	g.DefaultBranch = branch
 

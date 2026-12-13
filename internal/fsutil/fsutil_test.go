@@ -44,6 +44,125 @@ func TestIsSymlinkOrJunction(t *testing.T) {
 	}
 }
 
+func TestIsWithinRootForOS(t *testing.T) {
+	t.Parallel()
+
+	winCases := []struct {
+		name   string
+		root   string
+		target string
+		want   bool
+	}{
+		{
+			name:   "windows case-folded drive and folder match",
+			root:   `C:\Users\Alice\Private`,
+			target: `c:\users\alice\private\sub`,
+			want:   true,
+		},
+		{
+			name:   "windows exact match differing case and trailing slash",
+			root:   `C:\Users\Alice\Private`,
+			target: `c:\users\alice\PRIVATE\`,
+			want:   true,
+		},
+		{
+			name:   "windows sibling prefix is not contained",
+			root:   `C:\Users\Alice\Private`,
+			target: `C:\Users\Alice\Private2`,
+			want:   false,
+		},
+		{
+			name:   "windows different drives",
+			root:   `C:\Users\Alice\Private`,
+			target: `D:\Users\Alice\Private\sub`,
+			want:   false,
+		},
+		{
+			name:   "windows dotdot escapes root",
+			root:   `C:\Users\Alice\Private`,
+			target: `c:\users\alice\private\..\other`,
+			want:   false,
+		},
+		{
+			name:   "windows mixed slashes inside drive root",
+			root:   `C:\`,
+			target: `c:/Users/Alice/file.txt`,
+			want:   true,
+		},
+		{
+			name:   "windows UNC case-folded match",
+			root:   `\\Server\Share\Private`,
+			target: `\\server\share\private\nested\doc.md`,
+			want:   true,
+		},
+		{
+			name:   "windows UNC different share rejected",
+			root:   `\\Server\Share\Private`,
+			target: `\\server\other\private\nested`,
+			want:   false,
+		},
+		{
+			name:   "windows extended prefix match",
+			root:   `\\?\C:\Users\Alice\Private`,
+			target: `c:\users\alice\private\sub`,
+			want:   true,
+		},
+		{
+			name:   "windows UNC root without trailing slash contains child",
+			root:   `\\Server\Share`,
+			target: `\\server\share\sub`,
+			want:   true,
+		},
+		{
+			name:   "windows UNC root with trailing slash matches bare share",
+			root:   `\\Server\Share\`,
+			target: `\\server\share`,
+			want:   true,
+		},
+		{
+			name:   "windows drive-relative root contains drive-relative child",
+			root:   "C:",
+			target: "C:sub",
+			want:   true,
+		},
+		{
+			name:   "windows drive-relative root does not contain rooted path",
+			root:   "C:",
+			target: `C:\sub`,
+			want:   false,
+		},
+		{
+			name:   "windows rooted vs drive-relative mismatch",
+			root:   `C:\Users\Alice`,
+			target: `C:Users\Alice\sub`,
+			want:   false,
+		},
+		{
+			name:   "empty root rejected",
+			root:   "",
+			target: `C:\Users\Alice`,
+			want:   false,
+		},
+	}
+
+	for _, tc := range winCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isWithinRootForOS(tc.root, tc.target, "windows"); got != tc.want {
+				t.Fatalf("isWithinRootForOS(%q, %q, \"windows\") = %v, want %v", tc.root, tc.target, got, tc.want)
+			}
+		})
+	}
+
+	tmp := t.TempDir()
+	if !IsWithinRoot(tmp, filepath.Join(tmp, "a", "b")) {
+		t.Fatalf("IsWithinRoot(%q, child) = false, want true", tmp)
+	}
+	if IsWithinRoot(tmp, filepath.Join(tmp, "..", "outside")) {
+		t.Fatalf("IsWithinRoot(%q, outside) = true, want false", tmp)
+	}
+}
+
 func TestEnsureContained(t *testing.T) {
 	t.Parallel()
 
@@ -143,6 +262,11 @@ func TestResolvePathStrictCycles(t *testing.T) {
 	t.Parallel()
 
 	tmp := t.TempDir()
+	tmpResolved, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	loopA := filepath.Join(tmp, "loop_a")
 	loopB := filepath.Join(tmp, "loop_b")
 	if err := os.Symlink(loopB, loopA); err != nil {
@@ -157,6 +281,33 @@ func TestResolvePathStrictCycles(t *testing.T) {
 	}
 	if _, err := ResolvePathStrictCycles(filepath.Join(loopA, "trailing", "file.txt")); !errors.Is(err, ErrSymlinkLoop) {
 		t.Fatalf("ResolvePathStrictCycles(loopA/trailing/file.txt) err = %v, want ErrSymlinkLoop", err)
+	}
+
+	// CR-1 regression: raw ".." after cyclic symlink must NOT be lexically collapsed
+	// before symlink traversal.
+	rawLoopDotDot := loopA + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "other"
+	if _, err := ResolvePathStrictCycles(rawLoopDotDot); !errors.Is(err, ErrSymlinkLoop) {
+		t.Fatalf("ResolvePathStrictCycles(%q) err = %v, want ErrSymlinkLoop", rawLoopDotDot, err)
+	}
+
+	// CR-1 regression: raw ".." after directory symlink must traverse the symlink
+	// target BEFORE applying "..", resolving to <tmp>/other/missing (NOT <tmp>/missing).
+	otherNested := filepath.Join(tmp, "other", "nested")
+	if err := os.MkdirAll(otherNested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(tmp, "dir_link")
+	if err := os.Symlink(otherNested, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	rawDirLinkDotDot := dirLink + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "missing"
+	got, err := ResolvePathStrictCycles(rawDirLinkDotDot)
+	if err != nil {
+		t.Fatalf("ResolvePathStrictCycles(%q) failed: %v", rawDirLinkDotDot, err)
+	}
+	want := filepath.Join(tmpResolved, "other", "missing")
+	if got != want {
+		t.Fatalf("ResolvePathStrictCycles(%q) = %q, want %q", rawDirLinkDotDot, got, want)
 	}
 }
 
@@ -220,12 +371,21 @@ func TestReadRegularUTF8Bounded(t *testing.T) {
 func TestReadRegularUTF8InRootAndOpenInRoot(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "repo")
+	outside := filepath.Join(tmp, "outside")
 	file := filepath.Join(root, "sub", "note.txt")
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(file, []byte("inside root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -242,6 +402,85 @@ func TestReadRegularUTF8InRootAndOpenInRoot(t *testing.T) {
 		t.Fatalf("OpenInRoot failed: %v", err)
 	}
 	_ = f.Close()
+
+	// Directory rejected as non-regular file in OpenInRoot & ReadRegularUTF8InRoot
+	if f, err := OpenInRoot(root, "sub"); !errors.Is(err, ErrNotRegularFile) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("OpenInRoot(dir) err = %v, want ErrNotRegularFile", err)
+	}
+	if _, err := ReadRegularUTF8InRoot(root, "sub", 1024); !errors.Is(err, ErrNotRegularFile) {
+		t.Fatalf("ReadRegularUTF8InRoot(dir) err = %v, want ErrNotRegularFile", err)
+	}
+
+	// Missing file returns os.ErrNotExist
+	if f, err := OpenInRoot(root, "sub/missing.txt"); !errors.Is(err, os.ErrNotExist) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("OpenInRoot(missing) err = %v, want os.ErrNotExist", err)
+	}
+
+	// Escape via .. rejected
+	if f, err := OpenInRoot(root, "../outside/secret.txt"); !errors.Is(err, ErrPathEscapesRoot) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("OpenInRoot(escape) err = %v, want ErrPathEscapesRoot", err)
+	}
+
+	// Symlink intermediate directory (both internal and external) & leaf symlinks rejected
+	internalDirLink := filepath.Join(root, "int_dir_link")
+	if err := os.Symlink(filepath.Join(root, "sub"), internalDirLink); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	externalDirLink := filepath.Join(root, "ext_dir_link")
+	if err := os.Symlink(outside, externalDirLink); err != nil {
+		t.Fatal(err)
+	}
+	internalFileLink := filepath.Join(root, "int_file_link.txt")
+	if err := os.Symlink(file, internalFileLink); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rel := range []string{
+		"int_dir_link/note.txt",
+		"int_dir_link/../sub/note.txt",
+		"ext_dir_link/secret.txt",
+		"int_file_link.txt",
+	} {
+		if f, err := OpenInRoot(root, rel); !errors.Is(err, ErrSymlinkOrJunction) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Fatalf("OpenInRoot(%q) err = %v, want ErrSymlinkOrJunction", rel, err)
+		}
+		if _, err := ReadRegularUTF8InRoot(root, rel, 1024); !errors.Is(err, ErrSymlinkOrJunction) {
+			t.Fatalf("ReadRegularUTF8InRoot(%q) err = %v, want ErrSymlinkOrJunction", rel, err)
+		}
+	}
+}
+
+func TestRawParentDir(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: `C:\file.toml`, want: `C:\`},
+		{raw: `C:/file.toml`, want: `C:/`},
+		{raw: `/file.toml`, want: `/`},
+		{raw: `file.toml`, want: `.`},
+		{raw: `C:\dir\file.toml`, want: `C:\dir`},
+		{raw: `\\Server\Share\file.toml`, want: `\\Server\Share`},
+	}
+	for _, tc := range cases {
+		if got := rawParentDir(tc.raw); got != tc.want {
+			t.Errorf("rawParentDir(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
 }
 
 func TestWriteFileAtomic(t *testing.T) {
@@ -311,35 +550,216 @@ func TestWriteFileAtomic(t *testing.T) {
 		}
 	}
 
-	// Symlink target rejected
+	// Symlink target leaf MUST still be rejected
 	outside := filepath.Join(tmp, "outside.txt")
 	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	linkTarget := filepath.Join(tmp, "sym_target.txt")
-	if err := os.Symlink(outside, linkTarget); err == nil {
-		if err := WriteFileAtomic(linkTarget, []byte("pwn"), 0o644); !errors.Is(err, ErrSymlinkOrJunction) {
-			t.Fatalf("WriteFileAtomic(symlink target) err = %v, want ErrSymlinkOrJunction", err)
+	if err := os.Symlink(outside, linkTarget); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	if err := WriteFileAtomic(linkTarget, []byte("pwn"), 0o644); !errors.Is(err, ErrSymlinkOrJunction) {
+		t.Fatalf("WriteFileAtomic(symlink target) err = %v, want ErrSymlinkOrJunction", err)
+	}
+	orig, _ := os.ReadFile(outside)
+	if string(orig) != "keep" {
+		t.Fatalf("outside file was modified through symlink: %q", string(orig))
+	}
+
+	// CR-3: Unrooted WriteFileAtomic MUST succeed through a valid symlinked parent
+	// directory (simulating macOS /tmp -> private/tmp and dotfiles ~/.config -> ~/dotfiles/.config).
+	realParent := filepath.Join(tmp, "dotfiles_config")
+	if err := os.MkdirAll(realParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symParent := filepath.Join(tmp, "sym_parent")
+	if err := os.Symlink(realParent, symParent); err != nil {
+		t.Fatal(err)
+	}
+	viaSymParent := filepath.Join(symParent, "new_sub", "config.toml")
+	if err := WriteFileAtomic(viaSymParent, []byte("ok = true\n"), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomic(through valid symlink parent) failed: %v", err)
+	}
+	written, err := os.ReadFile(filepath.Join(realParent, "new_sub", "config.toml"))
+	if err != nil || string(written) != "ok = true\n" {
+		t.Fatalf("file written through symlink parent = (%q, %v), want (%q, nil)", string(written), err, "ok = true\n")
+	}
+
+	// Cyclic symlink parent MUST fail closed with ErrSymlinkLoop
+	loopA := filepath.Join(tmp, "loop_a")
+	loopB := filepath.Join(tmp, "loop_b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(loopA, "sub", "file.txt"), []byte("x"), 0o644); !errors.Is(err, ErrSymlinkLoop) {
+		t.Fatalf("WriteFileAtomic(cyclic symlink parent) err = %v, want ErrSymlinkLoop", err)
+	}
+	rawLoopParent := loopA + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "file.txt"
+	if err := WriteFileAtomic(rawLoopParent, []byte("x"), 0o644); !errors.Is(err, ErrSymlinkLoop) {
+		t.Fatalf("WriteFileAtomic(%q) err = %v, want ErrSymlinkLoop", rawLoopParent, err)
+	}
+
+	// CR-1 regression: WriteFileAtomic("<tmp>/dir_link/../out.txt") must traverse
+	// dir_link -> <tmp>/other/nested BEFORE applying "..", writing to <tmp>/other/out.txt
+	// (NOT <tmp>/out.txt), and still reject a symlink leaf at <tmp>/other/sym_leaf.
+	otherNested := filepath.Join(tmp, "other", "nested")
+	if err := os.MkdirAll(otherNested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(tmp, "dir_link")
+	if err := os.Symlink(otherNested, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	viaDirLinkDotDot := dirLink + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "out.txt"
+	if err := WriteFileAtomic(viaDirLinkDotDot, []byte("from-symlink-dotdot\n"), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomic(%q) failed: %v", viaDirLinkDotDot, err)
+	}
+	gotOther, err := os.ReadFile(filepath.Join(tmp, "other", "out.txt"))
+	if err != nil || string(gotOther) != "from-symlink-dotdot\n" {
+		t.Fatalf("read <tmp>/other/out.txt = (%q, %v), want (%q, nil)", string(gotOther), err, "from-symlink-dotdot\n")
+	}
+	if _, err := os.Lstat(filepath.Join(tmp, "out.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected file created at <tmp>/out.txt (lexical '..' collapse bug): err=%v", err)
+	}
+
+	otherSymLeaf := filepath.Join(tmp, "other", "sym_leaf")
+	if err := os.Symlink(outside, otherSymLeaf); err != nil {
+		t.Fatal(err)
+	}
+	viaDirLinkDotDotSym := dirLink + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "sym_leaf"
+	if err := WriteFileAtomic(viaDirLinkDotDotSym, []byte("pwn"), 0o644); !errors.Is(err, ErrSymlinkOrJunction) {
+		t.Fatalf("WriteFileAtomic(%q) err = %v, want ErrSymlinkOrJunction", viaDirLinkDotDotSym, err)
+	}
+	origAfterDotDot, _ := os.ReadFile(outside)
+	if string(origAfterDotDot) != "keep" {
+		t.Fatalf("outside file modified through symlink leaf after dotdot: %q", string(origAfterDotDot))
+	}
+
+	// Dangling symlink parent MUST fail closed without creating the dangling target
+	danglingTarget := filepath.Join(tmp, "nonexistent_dir")
+	danglingParent := filepath.Join(tmp, "dangling_parent")
+	if err := os.Symlink(danglingTarget, danglingParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(danglingParent, "file.txt"), []byte("x"), 0o644); err == nil {
+		t.Fatal("WriteFileAtomic(dangling symlink parent) unexpectedly succeeded")
+	}
+	if _, err := os.Lstat(danglingTarget); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("WriteFileAtomic(dangling symlink parent) created dangling target %q: err=%v", danglingTarget, err)
+	}
+	rawDanglingDotDot := danglingParent + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "should_not_exist.txt"
+	if err := WriteFileAtomic(rawDanglingDotDot, []byte("x"), 0o644); err == nil {
+		t.Fatalf("WriteFileAtomic(%q) unexpectedly succeeded", rawDanglingDotDot)
+	}
+	if _, err := os.Lstat(filepath.Join(tmp, "should_not_exist.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("WriteFileAtomic(%q) created file past dangling symlink: err=%v", rawDanglingDotDot, err)
+	}
+}
+
+func TestWriteFileAtomicInRoot(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	realRoot := filepath.Join(tmp, "real_repo")
+	outside := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(realRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(outside, "existing_sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an OS-level symlink ancestor ABOVE root (like macOS /tmp -> /private/tmp)
+	rootAlias := filepath.Join(tmp, "os_alias_repo")
+	if err := os.Symlink(realRoot, rootAlias); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+
+	// Succeeds on real nested subdirs inside root even when root itself is reached
+	// through an OS-level symlink ancestor
+	if err := WriteFileAtomicInRoot(rootAlias, "docs/nested/out.md", []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomicInRoot(real subdirs via root alias) failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(realRoot, "docs", "nested", "out.md"))
+	if err != nil || string(got) != "hello\n" {
+		t.Fatalf("read after WriteFileAtomicInRoot = (%q, %v), want (%q, nil)", string(got), err, "hello\n")
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(realRoot, "docs", "nested", "out.md"))
+		if err != nil {
+			t.Fatal(err)
 		}
-		orig, _ := os.ReadFile(outside)
-		if string(orig) != "keep" {
-			t.Fatalf("outside file was modified through symlink: %q", string(orig))
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("mode after WriteFileAtomicInRoot create = %o, want 0600", info.Mode().Perm())
 		}
 	}
 
-	// Symlink parent directory rejected
-	outsideDir := filepath.Join(tmp, "outside_dir")
-	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+	// Overwrite with perm=0 preserves existing mode (0600)
+	if err := WriteFileAtomicInRoot(rootAlias, "docs/nested/out.md", []byte("v2\n"), 0); err != nil {
+		t.Fatalf("WriteFileAtomicInRoot(preserve mode) failed: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(realRoot, "docs", "nested", "out.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("mode after preserve update = %o, want 0600", info.Mode().Perm())
+		}
+	}
+
+	// Ensure no leftover temp files exist
+	entries, err := os.ReadDir(filepath.Join(realRoot, "docs", "nested"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	linkDir := filepath.Join(tmp, "sym_parent")
-	if err := os.Symlink(outsideDir, linkDir); err == nil {
-		if err := WriteFileAtomic(filepath.Join(linkDir, "new.txt"), []byte("pwn"), 0o644); !errors.Is(err, ErrSymlinkOrJunction) {
-			t.Fatalf("WriteFileAtomic(symlink parent) err = %v, want ErrSymlinkOrJunction", err)
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("leftover temp file found in root: %s", entry.Name())
 		}
-		if err := WriteFileAtomic(filepath.Join(linkDir, "sub", "new.txt"), []byte("pwn"), 0o644); !errors.Is(err, ErrSymlinkOrJunction) {
-			t.Fatalf("WriteFileAtomic(nested under symlink parent) err = %v, want ErrSymlinkOrJunction", err)
+	}
+
+	// FS-2: Strictly reject symlinks INSIDE root (existing_sub, new_sub, leaf, and dotdot)
+	symParent := filepath.Join(realRoot, "sym_parent")
+	if err := os.Symlink(outside, symParent); err != nil {
+		t.Fatal(err)
+	}
+	symLeaf := filepath.Join(realRoot, "sym_leaf")
+	if err := os.Symlink(outsideFile, symLeaf); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rel := range []string{
+		"sym_parent/existing_sub/file.txt",
+		"sym_parent/new_sub/file.txt",
+		"sym_parent/../real.txt",
+		"sym_leaf",
+	} {
+		if err := WriteFileAtomicInRoot(rootAlias, rel, []byte("pwn"), 0o644); !errors.Is(err, ErrSymlinkOrJunction) {
+			t.Fatalf("WriteFileAtomicInRoot(%q) err = %v, want ErrSymlinkOrJunction", rel, err)
 		}
+	}
+
+	// Confirm outside file untouched and no dir created inside outside
+	orig, _ := os.ReadFile(outsideFile)
+	if string(orig) != "keep" {
+		t.Fatalf("outside file modified through root symlink: %q", string(orig))
+	}
+	if _, err := os.Stat(filepath.Join(outside, "new_sub")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected directory created outside root via symlink: err=%v", err)
+	}
+
+	// Root escape via .. rejected
+	if err := WriteFileAtomicInRoot(rootAlias, "../outside/escaped.txt", []byte("pwn"), 0o644); !errors.Is(err, ErrPathEscapesRoot) {
+		t.Fatalf("WriteFileAtomicInRoot(escape) err = %v, want ErrPathEscapesRoot", err)
 	}
 }
 

@@ -641,14 +641,6 @@ func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
 	}, nil
 }
 
-func localConfigPresent(localFile string) bool {
-	_, err := os.Lstat(localFile)
-	if err == nil {
-		return true
-	}
-	return !errors.Is(err, os.ErrNotExist)
-}
-
 func loadLocalOverrideTables(localFile string) (
 	wkOv map[string]any,
 	docsOv map[string]any,
@@ -660,33 +652,35 @@ func loadLocalOverrideTables(localFile string) (
 	if err != nil {
 		return nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config path %s: %v", localFile, err)
 	}
-	rawParent := filepath.Dir(rawLocal)
-	if _, statErr := os.Lstat(rawParent); errors.Is(statErr, os.ErrNotExist) {
-		return map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
-	}
-	parentAbs, err := filepath.Abs(rawParent)
+	rawParent := rawParentDir(rawLocal)
+	parentResolved, err := fsutil.ResolvePathStrictCycles(rawParent)
 	if err != nil {
-		return nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config directory %s: %v", rawParent, err)
+		return nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config directory %s: %v", rawLocal, err)
 	}
-	parentResolved, err := filepath.EvalSymlinks(parentAbs)
-	if err != nil {
-		return nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config directory %s: %v", rawParent, err)
+	parentInfo, statErr := os.Stat(parentResolved)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			if _, lerr := os.Lstat(rawParent); lerr == nil {
+				return nil, nil, nil, nil, wrapConfigError(statErr, "unable to resolve local config directory %s: %v", rawParent, statErr)
+			}
+			return map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
+		}
+		return nil, nil, nil, nil, wrapConfigError(statErr, "unable to resolve local config directory %s: %v", rawParent, statErr)
+	}
+	if !parentInfo.IsDir() {
+		return nil, nil, nil, nil, newConfigError("local config directory is not a directory: %s", rawParent)
 	}
 
-	candidate := filepath.Join(parentResolved, filepath.Base(rawLocal))
-	if !localConfigPresent(candidate) {
-		return map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
-	}
-
-	validated, err := fsutil.EnsureContained(parentResolved, candidate)
+	rawText, err := fsutil.ReadRegularUTF8InRoot(parentResolved, filepath.Base(rawLocal), MaxConfigBytes)
 	if err != nil {
-		return nil, nil, nil, nil, wrapConfigError(err, "%v", err)
-	}
-
-	rawText, err := fsutil.ReadRegularUTF8Bounded(validated, MaxConfigBytes)
-	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
+		}
 		if errors.Is(err, fsutil.ErrNotRegularFile) {
 			return nil, nil, nil, nil, newConfigError("local config path must be a regular file: %s", localFile)
+		}
+		if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrPathEscapesRoot) {
+			return nil, nil, nil, nil, wrapConfigError(err, "%v", err)
 		}
 		return nil, nil, nil, nil, wrapConfigError(err, "unable to read %s: %v", localFile, err)
 	}
@@ -1151,38 +1145,43 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	}
 
 	var cfgFile string
+	var rawText string
 	if isExplicitTOMLPath(rawIn) {
 		rawCfg := ConfigPathFor(rawIn)
-		rawParent := filepath.Dir(rawCfg)
-		if _, statErr := os.Lstat(rawParent); !errors.Is(statErr, os.ErrNotExist) {
-			parentAbs, absErr := filepath.Abs(rawParent)
-			if absErr != nil {
-				return nil, wrapConfigError(absErr, "unable to resolve repository root %s: %v", rawParent, absErr)
-			}
-			parentResolved, evalErr := filepath.EvalSymlinks(parentAbs)
-			if evalErr != nil {
-				return nil, wrapConfigError(evalErr, "unable to resolve repository root %s: %v", rawParent, evalErr)
-			}
-			validated, contErr := fsutil.EnsureContained(parentResolved, filepath.Join(parentResolved, filepath.Base(rawCfg)))
-			if contErr != nil {
-				return nil, wrapConfigError(contErr, "%v", contErr)
-			}
-			cfgFile = validated
-		} else {
-			cfgFile = rawCfg
+		rawParent := rawParentDir(rawCfg)
+		parentResolved, cycleErr := fsutil.ResolvePathStrictCycles(rawParent)
+		if cycleErr != nil {
+			return nil, wrapConfigError(cycleErr, "unable to resolve repository root %s: %v", rawCfg, cycleErr)
 		}
-		info, statErr := os.Stat(cfgFile)
-		if statErr != nil || !info.Mode().IsRegular() {
-			return nil, newConfigError("config file not found: %s", cfgFile)
+		parentInfo, statErr := os.Stat(parentResolved)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				if _, lerr := os.Lstat(rawParent); lerr == nil {
+					return nil, wrapConfigError(statErr, "unable to resolve repository root %s: %v", rawParent, statErr)
+				}
+				return nil, newConfigError("config file not found: %s", rawCfg)
+			}
+			return nil, wrapConfigError(statErr, "unable to resolve repository root %s: %v", rawParent, statErr)
+		}
+		if !parentInfo.IsDir() {
+			return nil, wrapConfigError(os.ErrInvalid, "unable to resolve repository root %s: not a directory", rawParent)
+		}
+		relName := filepath.Base(rawCfg)
+		cfgFile = filepath.Join(parentResolved, relName)
+		rawText, err = fsutil.ReadRegularUTF8InRoot(parentResolved, relName, MaxConfigBytes)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, fsutil.ErrNotRegularFile) {
+				return nil, newConfigError("config file not found: %s", cfgFile)
+			}
+			if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrPathEscapesRoot) {
+				return nil, wrapConfigError(err, "%v", err)
+			}
+			return nil, wrapConfigError(err, "unable to read %s: %v", cfgFile, err)
 		}
 	} else {
-		inAbs, absErr := filepath.Abs(rawIn)
-		if absErr != nil {
-			return nil, wrapConfigError(absErr, "unable to resolve repository directory %s: %v", pathOrRepo, absErr)
-		}
-		repoDir, evalErr := filepath.EvalSymlinks(inAbs)
-		if evalErr != nil {
-			return nil, wrapConfigError(evalErr, "unable to resolve repository directory %s: %v", pathOrRepo, evalErr)
+		repoDir, cycleErr := fsutil.ResolvePathStrictCycles(rawIn)
+		if cycleErr != nil {
+			return nil, wrapConfigError(cycleErr, "unable to resolve repository directory %s: %v", pathOrRepo, cycleErr)
 		}
 		repoInfo, statErr := os.Stat(repoDir)
 		if statErr != nil {
@@ -1192,27 +1191,20 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 			return nil, newConfigError("repository path is not a directory: %s", pathOrRepo)
 		}
 
-		cfgCandidate := filepath.Join(repoDir, ConfigFilename)
-		_, lerr := os.Lstat(cfgCandidate)
-		hasShared := lerr == nil || !errors.Is(lerr, os.ErrNotExist)
-		if !hasShared {
-			return resolveGlobalConfig(ctx, repoDir, opts)
+		cfgFile = filepath.Join(repoDir, ConfigFilename)
+		rawText, err = fsutil.ReadRegularUTF8InRoot(repoDir, ConfigFilename, MaxConfigBytes)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return resolveGlobalConfig(ctx, repoDir, opts)
+			}
+			if errors.Is(err, fsutil.ErrNotRegularFile) {
+				return nil, newConfigError("config file not found: %s", cfgFile)
+			}
+			if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrPathEscapesRoot) {
+				return nil, wrapConfigError(err, "%v", err)
+			}
+			return nil, wrapConfigError(err, "unable to read %s: %v", cfgFile, err)
 		}
-
-		validated, contErr := fsutil.EnsureContained(repoDir, cfgCandidate)
-		if contErr != nil {
-			return nil, wrapConfigError(contErr, "%v", contErr)
-		}
-		info, statErr := os.Stat(validated)
-		if statErr != nil || !info.Mode().IsRegular() {
-			return nil, newConfigError("config file not found: %s", validated)
-		}
-		cfgFile = validated
-	}
-
-	rawText, err := fsutil.ReadRegularUTF8Bounded(cfgFile, MaxConfigBytes)
-	if err != nil {
-		return nil, wrapConfigError(err, "unable to read %s: %v", cfgFile, err)
 	}
 	data, err := decodeTOMLMap(rawText, cfgFile)
 	if err != nil {

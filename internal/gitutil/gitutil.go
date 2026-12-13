@@ -1,5 +1,5 @@
-// Package gitutil provides bounded-timeout, shell-free git execution helpers
-// and segment-aware blocked-staged-glob matching for StewardKit.
+// Package gitutil provides bounded-timeout, bounded-memory, shell-free git
+// execution helpers and segment-aware blocked-staged-glob matching for StewardKit.
 package gitutil
 
 import (
@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -19,6 +21,16 @@ const (
 	// context without a deadline.
 	DefaultTimeout = 30 * time.Second
 
+	// DefaultWaitDelay bounds how long exec.Cmd waits for child-inherited I/O
+	// pipes to close after context cancellation or process exit.
+	DefaultWaitDelay = 2 * time.Second
+
+	// DefaultMaxStdoutBytes caps buffered git stdout in RunGit (64 MiB).
+	DefaultMaxStdoutBytes int64 = 64 * 1024 * 1024
+
+	// DefaultMaxStderrBytes caps buffered git stderr in RunGit and DiffToWriter (4 MiB).
+	DefaultMaxStderrBytes int64 = 4 * 1024 * 1024
+
 	maxSymrefHops = 5
 )
 
@@ -27,6 +39,8 @@ var (
 	ErrInvalidRef = errors.New("invalid git ref")
 	// ErrNotGitRepo indicates the target directory is not inside a git work tree.
 	ErrNotGitRepo = errors.New("not a git repository")
+	// ErrOutputTooLarge indicates a git subprocess exceeded its configured stdout or stderr byte limit.
+	ErrOutputTooLarge = errors.New("git command output exceeds maximum allowed size")
 )
 
 // RunResult captures the raw output and exit status of a git command.
@@ -34,6 +48,50 @@ type RunResult struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
+}
+
+type limitedBuffer struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	limit    int64
+	exceeded bool
+	onExceed func()
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	if b.exceeded {
+		b.mu.Unlock()
+		return 0, ErrOutputTooLarge
+	}
+	remaining := b.limit - int64(b.buf.Len())
+	if int64(len(p)) > remaining {
+		if remaining > 0 {
+			_, _ = b.buf.Write(p[:remaining])
+		}
+		b.exceeded = true
+		onExceed := b.onExceed
+		b.mu.Unlock()
+		if onExceed != nil {
+			onExceed()
+		}
+		return 0, ErrOutputTooLarge
+	}
+	n, err := b.buf.Write(p)
+	b.mu.Unlock()
+	return n, err
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *limitedBuffer) Exceeded() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.exceeded
 }
 
 // ValidateGitRef rejects empty, option-like ('-'), whitespace, or control-character refs.
@@ -45,7 +103,7 @@ func ValidateGitRef(ref string) error {
 		return fmt.Errorf("%w: %q must not start with '-'", ErrInvalidRef, ref)
 	}
 	for _, r := range ref {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return fmt.Errorf("%w: %q must not contain whitespace or control characters", ErrInvalidRef, ref)
 		}
 	}
@@ -64,34 +122,58 @@ func cleanGitEnv() []string {
 	return append(env, "GIT_TERMINAL_PROMPT=0")
 }
 
-// RunGit runs git in dir with direct argument passing (never invokes a shell),
-// GIT_TERMINAL_PROMPT=0, and a default timeout of DefaultTimeout if ctx has no deadline.
-func RunGit(ctx context.Context, dir string, args ...string) (RunResult, error) {
+// RunGitWithLimits runs git in dir with direct argument passing (never invokes
+// a shell), GIT_TERMINAL_PROMPT=0, a default timeout of DefaultTimeout if ctx
+// has no deadline, cmd.WaitDelay = DefaultWaitDelay, and strict stdout/stderr
+// byte limits. If output exceeds maxStdout or maxStderr, the child process is
+// immediately cancelled and ErrOutputTooLarge is returned.
+func RunGitWithLimits(ctx context.Context, dir string, maxStdout, maxStderr int64, args ...string) (RunResult, error) {
+	if maxStdout < 0 {
+		return RunResult{ExitCode: -1}, fmt.Errorf("maxStdout must be non-negative (got %d)", maxStdout)
+	}
+	if maxStderr < 0 {
+		return RunResult{ExitCode: -1}, fmt.Errorf("maxStderr must be non-negative (got %d)", maxStderr)
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
-		defer cancel()
+		var timeoutCancel context.CancelFunc
+		ctx, timeoutCancel = context.WithTimeout(ctx, DefaultTimeout)
+		defer timeoutCancel()
 	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 
 	gitArgs := make([]string, 0, len(args)+2)
 	gitArgs = append(gitArgs, "-C", dir)
 	gitArgs = append(gitArgs, args...)
 
-	cmd := exec.CommandContext(ctx, "git", gitArgs...)
+	cmd := exec.CommandContext(runCtx, "git", gitArgs...)
 	cmd.Env = cleanGitEnv()
+	cmd.WaitDelay = DefaultWaitDelay
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedBuffer{limit: maxStdout, onExceed: cancelRun}
+	stderr := &limitedBuffer{limit: maxStderr, onExceed: cancelRun}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	err := cmd.Run()
 	res := RunResult{
 		Stdout: stdout.String(),
 		Stderr: stderr.String(),
 	}
+
+	if stdout.Exceeded() {
+		res.ExitCode = -1
+		return res, fmt.Errorf("git stdout exceeded %d bytes: %w", maxStdout, ErrOutputTooLarge)
+	}
+	if stderr.Exceeded() {
+		res.ExitCode = -1
+		return res, fmt.Errorf("git stderr exceeded %d bytes: %w", maxStderr, ErrOutputTooLarge)
+	}
+
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -105,6 +187,13 @@ func RunGit(ctx context.Context, dir string, args ...string) (RunResult, error) 
 		return res, err
 	}
 	return res, nil
+}
+
+// RunGit runs git in dir with direct argument passing (never invokes a shell),
+// GIT_TERMINAL_PROMPT=0, DefaultTimeout if ctx has no deadline,
+// DefaultWaitDelay, and DefaultMaxStdoutBytes / DefaultMaxStderrBytes output caps.
+func RunGit(ctx context.Context, dir string, args ...string) (RunResult, error) {
+	return RunGitWithLimits(ctx, dir, DefaultMaxStdoutBytes, DefaultMaxStderrBytes, args...)
 }
 
 // RepoRoot returns the git work-tree top-level directory for dir.
@@ -130,7 +219,8 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 }
 
 // InferDefaultBranch infers the default branch name for dir using the standard
-// StewardKit precedence: refs/remotes/origin/HEAD -> local main -> local master -> "main".
+// StewardKit precedence: refs/remotes/origin/HEAD (validated via ValidateGitRef)
+// -> local main -> local master -> "main".
 func InferDefaultBranch(ctx context.Context, dir string) (string, error) {
 	inside, err := RunGit(ctx, dir, "rev-parse", "--is-inside-work-tree")
 	if err != nil || !strings.EqualFold(strings.TrimSpace(inside.Stdout), "true") {
@@ -141,7 +231,7 @@ func InferDefaultBranch(ctx context.Context, dir string) (string, error) {
 	if err == nil {
 		refName := strings.TrimSpace(originHead.Stdout)
 		refName = strings.TrimPrefix(refName, "origin/")
-		if refName != "" {
+		if refName != "" && ValidateGitRef(refName) == nil {
 			return refName, nil
 		}
 	}
@@ -176,7 +266,7 @@ func NormalizeBaseBranchName(ctx context.Context, dir, baseRef string) (string, 
 					break
 				}
 				target := strings.TrimSpace(symRes.Stdout)
-				if target == "" || seen[target] {
+				if target == "" || ValidateGitRef(target) != nil || seen[target] {
 					break
 				}
 				seen[target] = true
@@ -301,12 +391,7 @@ func normalizeExcludePath(p string) string {
 	return strings.Trim(norm, "/")
 }
 
-// Diff returns the unified diff for baseRef..HEAD, optionally excluding literal
-// repo-relative file or directory paths via git `:(exclude,literal)` pathspecs.
-func Diff(ctx context.Context, dir, baseRef string, excludePaths ...string) (string, error) {
-	if err := ValidateGitRef(baseRef); err != nil {
-		return "", err
-	}
+func buildDiffArgs(baseRef string, excludePaths []string) []string {
 	diffRange := baseRef + "..HEAD"
 	args := []string{
 		"-c", "core.quotepath=false",
@@ -327,11 +412,71 @@ func Diff(ctx context.Context, dir, baseRef string, excludePaths ...string) (str
 		}
 		args = append(args, ":(exclude,literal)"+norm)
 	}
+	return args
+}
+
+// Diff returns the unified diff for baseRef..HEAD, optionally excluding literal
+// repo-relative file or directory paths via git `:(exclude,literal)` pathspecs.
+func Diff(ctx context.Context, dir, baseRef string, excludePaths ...string) (string, error) {
+	if err := ValidateGitRef(baseRef); err != nil {
+		return "", err
+	}
+	diffRange := baseRef + "..HEAD"
+	args := buildDiffArgs(baseRef, excludePaths)
 	res, err := RunGit(ctx, dir, args...)
 	if err != nil {
 		return "", fmt.Errorf("generate diff for %s: %w (%s)", diffRange, err, strings.TrimSpace(res.Stderr))
 	}
 	return res.Stdout, nil
+}
+
+// DiffToWriter streams the unified diff for baseRef..HEAD directly to w without
+// buffering the full diff in memory, while enforcing DefaultTimeout (if ctx has
+// no deadline), DefaultWaitDelay, ValidateGitRef(baseRef), and bounded stderr.
+func DiffToWriter(ctx context.Context, dir, baseRef string, w io.Writer, excludePaths ...string) error {
+	if w == nil {
+		return errors.New("DiffToWriter: output writer must not be nil")
+	}
+	if err := ValidateGitRef(baseRef); err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var timeoutCancel context.CancelFunc
+		ctx, timeoutCancel = context.WithTimeout(ctx, DefaultTimeout)
+		defer timeoutCancel()
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	diffRange := baseRef + "..HEAD"
+	diffArgs := buildDiffArgs(baseRef, excludePaths)
+	gitArgs := make([]string, 0, len(diffArgs)+2)
+	gitArgs = append(gitArgs, "-C", dir)
+	gitArgs = append(gitArgs, diffArgs...)
+
+	cmd := exec.CommandContext(runCtx, "git", gitArgs...)
+	cmd.Env = cleanGitEnv()
+	cmd.WaitDelay = DefaultWaitDelay
+	cmd.Stdout = w
+
+	stderr := &limitedBuffer{limit: DefaultMaxStderrBytes, onExceed: cancelRun}
+	cmd.Stderr = stderr
+
+	err := cmd.Run()
+	if stderr.Exceeded() {
+		return fmt.Errorf("generate diff for %s: git stderr exceeded %d bytes: %w", diffRange, DefaultMaxStderrBytes, ErrOutputTooLarge)
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("generate diff for %s: git command aborted: %w", diffRange, ctxErr)
+		}
+		return fmt.Errorf("generate diff for %s: %w (%s)", diffRange, err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // IsWorkingTreeClean reports whether dir has no staged, unstaged, or untracked changes.
