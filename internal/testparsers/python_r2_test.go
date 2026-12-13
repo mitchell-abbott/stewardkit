@@ -952,6 +952,39 @@ func TestPyR4_R3_2_NamedUnicodeEscapeLinearTime(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("multiple_short_fstrings_on_single_line_linear", func(t *testing.T) {
+		src := "x = " + strings.Repeat("f\"\\N{{\" ", 100000) + "\n"
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_multi_short_fstrings.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("100k short f-strings with unclosed \\N{{ on a single line took too long: %v", elapsed)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("multiple_short_fstrings_line1_does_not_suppress_line2_doc_reader", func(t *testing.T) {
+		src := strings.Join([]string{
+			`x = f"\N{{" f"\N{{" f"\N{{"`,
+			`def test_x(): _ = f"\N{SNOWMAN}{Path('README.md').read_text()}"`,
+		}, "\n")
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_multi_short_line2.py")
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if !reflect.DeepEqual(disc.LiteralTests, []string{"test_x"}) {
+			t.Fatalf("expected [test_x], got %+v", disc.LiteralTests)
+		}
+		if len(findings) != 1 || findings[0].Line != 2 || findings[0].DocRef != "README.md" || findings[0].TestName != "test_x" {
+			t.Fatalf("expected 1 finding (test_x, line 2, README.md), got %+v", findings)
+		}
+	})
 }
 
 func itoa(n int) string {

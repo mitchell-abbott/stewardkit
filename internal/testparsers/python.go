@@ -249,13 +249,35 @@ type pyScanFrame struct {
 	inLambdaHeader bool
 }
 
+// pyScanNamedUnicodeEscape advances past a \N{...} escape in a non-raw f-string
+// starting at the backslash index j (where s[j:j+3] == `\N{`). When no '}'
+// appears before '\n' or EOF, it records the line boundary in *noCloseBraceUntil
+// (scoped to pyLexWithStartLine) so subsequent \N{ scans on the same line—even
+// across separate f-string literals—skip in O(1).
+func pyScanNamedUnicodeEscape(s string, j int, noCloseBraceUntil *int) int {
+	if noCloseBraceUntil != nil && j < *noCloseBraceUntil {
+		return j + 2
+	}
+	end := j + 3
+	for end < len(s) && s[end] != '}' && s[end] != '\n' {
+		end++
+	}
+	if end < len(s) && s[end] == '}' {
+		return end + 1
+	}
+	if noCloseBraceUntil != nil {
+		*noCloseBraceUntil = end
+	}
+	return j + 2
+}
+
 // pyScanStringLiteral scans a single- or triple-quoted Python string starting at
 // quoteStart (the index of the opening `'` or `"`) using an explicit heap stack
 // (zero call-stack recursion). For f-strings, it is format-spec-aware (PEP 498 /
 // PEP 701) and extracts top-level `{...}` expression substrings (including nested
 // format-spec `{...}` expressions) with their starting line numbers.
 // Returns (endPos, rawBody, newlines, fExprs, errMsg).
-func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString bool) (int, string, int, []pyFStringExpr, string) {
+func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString bool, noCloseBraceUntil *int) (int, string, int, []pyFStringExpr, string) {
 	n := len(s)
 	quote := s[quoteStart]
 	triple := quoteStart+2 < n && s[quoteStart+1] == quote && s[quoteStart+2] == quote
@@ -279,7 +301,6 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 		fstringDepth = 1
 	}
 	var fExprs []pyFStringExpr
-	noCloseBraceUntil := -1
 
 	for j < n && len(stack) > 0 {
 		frame := &stack[len(stack)-1]
@@ -289,20 +310,7 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 			if c == '\\' {
 				// Named Unicode escape `\N{...}` in non-raw f-string does not open an expression.
 				if frame.isFString && !frame.isRaw && j+2 < n && s[j+1] == 'N' && s[j+2] == '{' {
-					if j < noCloseBraceUntil {
-						j += 2
-						continue
-					}
-					end := j + 3
-					for end < n && s[end] != '}' && s[end] != '\n' {
-						end++
-					}
-					if end < n && s[end] == '}' {
-						j = end + 1
-					} else {
-						noCloseBraceUntil = end
-						j += 2
-					}
+					j = pyScanNamedUnicodeEscape(s, j, noCloseBraceUntil)
 					continue
 				}
 				if j+1 < n {
@@ -388,20 +396,7 @@ func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString b
 			c := s[j]
 			if c == '\\' {
 				if !frame.parentIsRaw && j+2 < n && s[j+1] == 'N' && s[j+2] == '{' {
-					if j < noCloseBraceUntil {
-						j += 2
-						continue
-					}
-					end := j + 3
-					for end < n && s[end] != '}' && s[end] != '\n' {
-						end++
-					}
-					if end < n && s[end] == '}' {
-						j = end + 1
-					} else {
-						noCloseBraceUntil = end
-						j += 2
-					}
+					j = pyScanNamedUnicodeEscape(s, j, noCloseBraceUntil)
 					continue
 				}
 				if j+1 < n {
@@ -630,6 +625,7 @@ func pyLexWithStartLine(source string, startLine int, implicitParens bool) ([]py
 		}
 	}
 
+	noCloseBraceUntil := -1
 	i := 0
 	for i < n {
 		if atLineStart && !implicitParens && len(delimStack) == 0 {
@@ -722,7 +718,7 @@ func pyLexWithStartLine(source string, startLine int, implicitParens bool) ([]py
 		// String literal (with optional prefix)
 		if pLen, isRaw, isBytes, isFString, ok := pyMatchStringPrefix(source, i); ok {
 			strStartLine := line
-			endPos, rawBody, nl, fExprs, errMsg := pyScanStringLiteral(source, i+pLen, strStartLine, isRaw, isFString)
+			endPos, rawBody, nl, fExprs, errMsg := pyScanStringLiteral(source, i+pLen, strStartLine, isRaw, isFString, &noCloseBraceUntil)
 			if errMsg != "" {
 				return nil, fmt.Sprintf("line %d: %s", strStartLine, errMsg)
 			}
