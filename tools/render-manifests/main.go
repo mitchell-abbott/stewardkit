@@ -1,5 +1,5 @@
 // Command render-manifests verifies built Go release archives and renders
-// deterministic checksums.txt, Homebrew Ruby formula, and Winget 1.6.0 manifests.
+// deterministic checksums.txt and Homebrew Ruby formula.
 package main
 
 import "os"

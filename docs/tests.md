@@ -526,7 +526,6 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### tools/render-manifests/manifests_test.go
 
-- `TestRenderAllChecksumsHomebrewAndWingetMultiArch`: Verifies deterministic rendering of SHA-256 checksums, Homebrew formula, and WinGet multi-architecture manifests from release archives.
-- `TestMissingExtraEmptyAndSymlinkArchivesRejected`: Verifies fail-closed rejection of missing, unexpected extra, empty, and symlinked release archive inputs.
-- `TestInvalidSemVerAndRepoInjectionRejected`: Verifies fail-closed rejection of invalid SemVer strings and unsafe repository-slug injection characters.
-- `TestSymlinkedWingetDirWithTrailingSeparatorRejected`: Verifies that `trimTrailingSeparators` preserves bare POSIX, Windows drive, and UNC roots while stripping trailing separators, and that symlinked `--winget-dir` targets with trailing path separators fail closed without writing any files.
+- `TestRenderChecksumsAndHomebrewFormula`: Verifies deterministic rendering of SHA-256 checksums across all release archive targets and the optional prebuilt binary Homebrew formula.
+- `TestMissingExtraEmptyAndSymlinkArchivesRejected`: Verifies fail-closed rejection when release archives are missing, extra, empty, or symlinked.
+- `TestInvalidSemVerAndRepoInjectionRejected`: Verifies rejection of malformed SemVer versions, unsafe GitHub repository slugs, and symlinked checksum or Homebrew output targets.

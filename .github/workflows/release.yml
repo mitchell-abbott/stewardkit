@@ -316,7 +316,7 @@ jobs:
           )
           echo "Verified all 6 static release archives and linux/amd64 outside-repo smoke test."
 
-      - name: Render checksums, Homebrew formula, and Winget manifests
+      - name: Render checksums and Homebrew formula
         id: render_manifests
         shell: bash
         env:
@@ -326,7 +326,7 @@ jobs:
           MANIFESTS_ROOT="${RUNNER_TEMP}/manifests"
           RELEASE_DIST_STAGE="${RUNNER_TEMP}/release-dist"
           rm -rf "$MANIFESTS_ROOT" "$RELEASE_DIST_STAGE"
-          mkdir -p "${MANIFESTS_ROOT}/Formula" "${MANIFESTS_ROOT}/winget" "$RELEASE_DIST_STAGE"
+          mkdir -p "${MANIFESTS_ROOT}/Formula" "$RELEASE_DIST_STAGE"
 
           go run ./tools/render-manifests \
             --version="$NEW_VERSION" \
@@ -334,7 +334,6 @@ jobs:
             --dist-dir=dist \
             --checksums-out=dist/checksums.txt \
             --homebrew-out="${MANIFESTS_ROOT}/Formula/stewardkit.rb" \
-            --winget-dir="${MANIFESTS_ROOT}/winget" \
             --json
 
           (
@@ -346,16 +345,6 @@ jobs:
             echo "::error::Rendered Homebrew formula is missing or empty."
             exit 1
           fi
-
-          for winget_file in \
-            mitchell-abbott.stewardkit.yaml \
-            mitchell-abbott.stewardkit.installer.yaml \
-            mitchell-abbott.stewardkit.locale.en-US.yaml; do
-            if [ ! -s "${MANIFESTS_ROOT}/winget/${winget_file}" ]; then
-              echo "::error::Rendered Winget manifest is missing or empty: ${winget_file}"
-              exit 1
-            fi
-          done
 
           for archive in \
             "stewardkit_${NEW_VERSION}_darwin_arm64.tar.gz" \
@@ -807,7 +796,7 @@ jobs:
           name: release-dist
           path: dist/
 
-      - name: Verify release-dist integrity, checksums, and re-render Winget manifests
+      - name: Verify release-dist integrity and checksums
         shell: bash
         env:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
@@ -889,7 +878,7 @@ jobs:
           ARCHIVES_DIR="${RUNNER_TEMP}/release-archives"
           RENDER_DIR="${RUNNER_TEMP}/rendered"
           rm -rf "$ARCHIVES_DIR" "$RENDER_DIR"
-          mkdir -p "$ARCHIVES_DIR" "${RENDER_DIR}/winget"
+          mkdir -p "$ARCHIVES_DIR" "$RENDER_DIR"
 
           for archive in \
             "stewardkit_${VERSION}_darwin_arm64.tar.gz" \
@@ -906,22 +895,11 @@ jobs:
             --repo="$GITHUB_REPOSITORY" \
             --dist-dir="$ARCHIVES_DIR" \
             --checksums-out="${RENDER_DIR}/checksums.txt" \
-            --winget-dir="${RENDER_DIR}/winget" \
             --json
 
           diff -u dist/checksums.txt "${RENDER_DIR}/checksums.txt"
 
-          for winget_file in \
-            mitchell-abbott.stewardkit.yaml \
-            mitchell-abbott.stewardkit.installer.yaml \
-            mitchell-abbott.stewardkit.locale.en-US.yaml; do
-            if [ -L "${RENDER_DIR}/winget/${winget_file}" ] || [ ! -s "${RENDER_DIR}/winget/${winget_file}" ]; then
-              echo "::error::Locally re-rendered Winget manifest is missing or empty: ${winget_file}"
-              exit 1
-            fi
-          done
-
-          echo "Verified all 6 release archives, checksums.txt parity, and 3 locally re-rendered Winget manifests."
+          echo "Verified all 6 release archives and checksums.txt parity."
 
       - name: Attest SLSA build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -942,7 +920,6 @@ jobs:
           VERSION: ${{ needs.prepare-and-build.outputs.version }}
         run: |
           set -euo pipefail
-          WINGET_DIR="${RUNNER_TEMP}/rendered/winget"
           assets=(
             "dist/stewardkit_${VERSION}_darwin_arm64.tar.gz"
             "dist/stewardkit_${VERSION}_darwin_amd64.tar.gz"
@@ -951,9 +928,6 @@ jobs:
             "dist/stewardkit_${VERSION}_windows_amd64.zip"
             "dist/stewardkit_${VERSION}_windows_arm64.zip"
             "dist/checksums.txt"
-            "${WINGET_DIR}/mitchell-abbott.stewardkit.yaml"
-            "${WINGET_DIR}/mitchell-abbott.stewardkit.installer.yaml"
-            "${WINGET_DIR}/mitchell-abbott.stewardkit.locale.en-US.yaml"
           )
 
           if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

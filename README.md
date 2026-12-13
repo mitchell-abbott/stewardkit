@@ -22,8 +22,7 @@ Teams mix AI coding harnesses (`Antigravity`, `Claude Code`, `Codex`, `Copilot`,
 curl -fsSL https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.sh | sh
 
 # Windows (x64 & ARM64 — PowerShell):
-# winget install mitchell-abbott.stewardkit
-# or: irm https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.ps1 | iex
+# irm https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.ps1 | iex
 
 # 2. Register workflow skills globally for auto-detected harnesses (or pass --all)
 stewardkit install-global
@@ -49,15 +48,13 @@ curl -fsSL https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/ins
 
 *(Installs into `~/.local/bin` by default; override with `STEWARDKIT_INSTALL_DIR` or `--install-dir`, and pin a release with `STEWARDKIT_VERSION=vX.Y.Z` or `--version`.)*
 
-**Windows (`x64` & `ARM64` / Snapdragon X — multi-arch):**
+**Windows (`x64` & `ARM64` / Snapdragon X — SHA-256 verified):**
 
 ```powershell
-# With Winget (recommended on Windows)
-winget install mitchell-abbott.stewardkit
-
-# Or with the SHA-256-verified PowerShell installer
 irm https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.ps1 | iex
 ```
+
+*(Installs into `%LOCALAPPDATA%\Programs\stewardkit\bin` and updates User `PATH` by default; override with `STEWARDKIT_INSTALL_DIR` or `-InstallDir`, and pin a release with `STEWARDKIT_VERSION=vX.Y.Z` or `-Version`.)*
 
 **Cross-Platform Developer Tools (`go` / `mise`):**
 
@@ -103,7 +100,7 @@ Install only the 4 bundled workflow skills globally (`-g` keeps skills in your u
 npx skills add mitchell-abbott/stewardkit --all -g
 ```
 
-> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the static `stewardkit` binary (`install.sh`, `winget`, `install.ps1`, `go install`, or `mise`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `check-bar`, `scaffold-ci`, `sweep-prep`, `skills`, `nits`, `findings`, `check-delivery`, `cleanup`, `user-config`, `completion`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
+> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the static `stewardkit` binary (`install.sh`, `install.ps1`, `go install`, or `mise`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `check-bar`, `scaffold-ci`, `sweep-prep`, `skills`, `nits`, `findings`, `check-delivery`, `cleanup`, `user-config`, `completion`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
 
 ### Claude Code Native Plugin Marketplace
 
@@ -125,7 +122,7 @@ Copy and paste these version-agnostic prompts into your AI coding agent to insta
 ```text
 Install `stewardkit` globally on this machine and configure my AI coding harnesses:
 
-1. Detect my OS/architecture and install the static `stewardkit` Go binary using the default zero-tap channel (macOS/Linux: `curl -fsSL https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.sh | sh`; Windows x64/ARM64: `winget install mitchell-abbott.stewardkit` or `irm https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.ps1 | iex`; or `go install github.com/mitchell-abbott/stewardkit/cmd/stewardkit@latest`, `mise use -g github:mitchell-abbott/stewardkit`, or optional `brew install mitchell-abbott/tap/stewardkit`).
+1. Detect my OS/architecture and install the static `stewardkit` Go binary using the default zero-tap channel (macOS/Linux: `curl -fsSL https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.sh | sh`; Windows x64/ARM64: `irm https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.ps1 | iex`; or `go install github.com/mitchell-abbott/stewardkit/cmd/stewardkit@latest`, `mise use -g github:mitchell-abbott/stewardkit`, or optional `brew install mitchell-abbott/tap/stewardkit`).
 2. Verify `stewardkit --version`.
 3. Run `stewardkit install-global` to register the global plugin, `rules/AGENTS.md`, and bundled `steward-*` skills for all detected harnesses (never copying specialist skills into project repos).
 4. Ask whether I also want zero-footprint Global Mode defaults configured via `stewardkit user-config init` (profile, timezone, `state_mode`, `exclude_paths`, and a personal `--min-free-disk-gb` such as `20`–`50` GB—noting the shared `5.0 GB` default is kept low for CI runners), and run it if I confirm.
@@ -162,7 +159,7 @@ Run an opt-in Baseline Sweep on this repository using `steward-sweep` and `docs.
 ```text
 Upgrade my local `stewardkit` installation to the latest version and refresh global harness assets:
 
-1. Detect how `stewardkit` is installed on this machine (`install.sh` / `~/.local/bin`, `winget`, `install.ps1`, `go install`, `mise`, or optional Homebrew tap) and upgrade whichever install(s) exist to the latest static Go release binary.
+1. Detect how `stewardkit` is installed on this machine (`install.sh` / `~/.local/bin`, `install.ps1`, `go install`, `mise`, or optional Homebrew tap) and upgrade whichever install(s) exist to the latest static Go release binary.
 2. Verify `stewardkit --version` reflects the new release.
 3. Run `stewardkit install-global` to refresh the global plugin, `rules/AGENTS.md`, and bundled `steward-*` skills for all detected harnesses—including any newly supported harnesses now detected on this machine (without touching unrelated user skills or config).
 4. Report the upgraded version, refreshed harnesses, and any warnings.

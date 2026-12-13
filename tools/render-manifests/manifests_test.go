@@ -31,13 +31,12 @@ func makeFixtureDist(t *testing.T, version string) (distDir string, wantDigests 
 	return distDir, wantDigests
 }
 
-func TestRenderAllChecksumsHomebrewAndWingetMultiArch(t *testing.T) {
+func TestRenderChecksumsAndHomebrewFormula(t *testing.T) {
 	const ver = "1.0.0"
 	distDir, wantDigests := makeFixtureDist(t, ver)
 	outRoot := t.TempDir()
 	checksumsPath := filepath.Join(outRoot, "checksums.txt")
 	homebrewPath := filepath.Join(outRoot, "Formula", "stewardkit.rb")
-	wingetDir := filepath.Join(outRoot, "winget", "1.0.0")
 
 	var stdout, stderr bytes.Buffer
 	rc := run([]string{
@@ -46,7 +45,6 @@ func TestRenderAllChecksumsHomebrewAndWingetMultiArch(t *testing.T) {
 		"--dist-dir", distDir,
 		"--checksums-out", checksumsPath,
 		"--homebrew-out", homebrewPath,
-		"--winget-dir", wingetDir,
 		"--json",
 	}, &stdout, &stderr)
 	if rc != 0 {
@@ -60,6 +58,9 @@ func TestRenderAllChecksumsHomebrewAndWingetMultiArch(t *testing.T) {
 	if !res.OK || res.Version != ver || res.Repo != defaultRepo {
 		t.Fatalf("unexpected JSON summary: %+v", res)
 	}
+	if res.Outputs.Checksums != checksumsPath || res.Outputs.Homebrew != homebrewPath {
+		t.Fatalf("unexpected JSON outputs: %+v", res.Outputs)
+	}
 	if len(res.Archives) != 6 {
 		t.Fatalf("expected 6 archives, got %d", len(res.Archives))
 	}
@@ -69,7 +70,7 @@ func TestRenderAllChecksumsHomebrewAndWingetMultiArch(t *testing.T) {
 		}
 	}
 
-	// 1. Verify checksums.txt format and sorted order.
+	// 1. Verify checksums.txt format and sorted order (all 6 archives including windows/amd64 + windows/arm64).
 	csBytes, err := os.ReadFile(checksumsPath)
 	if err != nil {
 		t.Fatal(err)
@@ -83,6 +84,14 @@ func TestRenderAllChecksumsHomebrewAndWingetMultiArch(t *testing.T) {
 		wantLine := fmt.Sprintf("%s  %s", wantDigests[name], name)
 		if csLines[i] != wantLine {
 			t.Errorf("checksums line %d = %q, want %q", i, csLines[i], wantLine)
+		}
+	}
+	for _, winArchive := range []string{
+		"stewardkit_1.0.0_windows_amd64.zip",
+		"stewardkit_1.0.0_windows_arm64.zip",
+	} {
+		if !strings.Contains(string(csBytes), fmt.Sprintf("%s  %s", wantDigests[winArchive], winArchive)) {
+			t.Errorf("checksums.txt missing Windows archive %s", winArchive)
 		}
 	}
 
@@ -118,70 +127,6 @@ func TestRenderAllChecksumsHomebrewAndWingetMultiArch(t *testing.T) {
 	} {
 		if !strings.Contains(hb, needle) {
 			t.Errorf("Homebrew formula missing %q:\n%s", needle, hb)
-		}
-	}
-
-	// 3. Verify Winget 1.6.0 multi-arch (x64 + arm64) manifest set.
-	verBytes, err := os.ReadFile(filepath.Join(wingetDir, wingetVersionFilename))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, needle := range []string{
-		"PackageIdentifier: mitchell-abbott.stewardkit",
-		"PackageVersion: 1.0.0",
-		"DefaultLocale: en-US",
-		"ManifestType: version",
-		"ManifestVersion: 1.6.0",
-	} {
-		if !strings.Contains(string(verBytes), needle) {
-			t.Errorf("version manifest missing %q:\n%s", needle, string(verBytes))
-		}
-	}
-
-	instBytes, err := os.ReadFile(filepath.Join(wingetDir, wingetInstallerFilename))
-	if err != nil {
-		t.Fatal(err)
-	}
-	inst := string(instBytes)
-	wantAmdUpper := strings.ToUpper(wantDigests["stewardkit_1.0.0_windows_amd64.zip"])
-	wantArmUpper := strings.ToUpper(wantDigests["stewardkit_1.0.0_windows_arm64.zip"])
-	for _, needle := range []string{
-		"PackageIdentifier: mitchell-abbott.stewardkit",
-		"PackageVersion: 1.0.0",
-		"InstallerType: zip",
-		"NestedInstallerType: portable",
-		"RelativeFilePath: stewardkit.exe",
-		"PortableCommandAlias: stewardkit",
-		"Architecture: x64",
-		"https://github.com/mitchell-abbott/stewardkit/releases/download/v1.0.0/stewardkit_1.0.0_windows_amd64.zip",
-		"InstallerSha256: " + wantAmdUpper,
-		"Architecture: arm64",
-		"https://github.com/mitchell-abbott/stewardkit/releases/download/v1.0.0/stewardkit_1.0.0_windows_arm64.zip",
-		"InstallerSha256: " + wantArmUpper,
-		"ManifestType: installer",
-		"ManifestVersion: 1.6.0",
-	} {
-		if !strings.Contains(inst, needle) {
-			t.Errorf("installer manifest missing %q:\n%s", needle, inst)
-		}
-	}
-
-	locBytes, err := os.ReadFile(filepath.Join(wingetDir, wingetLocaleFilename))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, needle := range []string{
-		"PackageIdentifier: mitchell-abbott.stewardkit",
-		"PackageVersion: 1.0.0",
-		"PackageLocale: en-US",
-		"License: MIT",
-		"Moniker: stewardkit",
-		"ManifestType: defaultLocale",
-		"ManifestVersion: 1.6.0",
-		"https://github.com/mitchell-abbott/stewardkit/releases/tag/v1.0.0",
-	} {
-		if !strings.Contains(string(locBytes), needle) {
-			t.Errorf("locale manifest missing %q:\n%s", needle, string(locBytes))
 		}
 	}
 }
@@ -245,7 +190,7 @@ func TestInvalidSemVerAndRepoInjectionRejected(t *testing.T) {
 		"1.0",
 		"1.0.0-rc1",
 		"1.0.0\"; system('id'); \"",
-		"1.0.0\nInstallerUrl: evil",
+		"1.0.0\nurl \"https://evil.example\"",
 	}
 	for _, bv := range badVersions {
 		var out, errBuf bytes.Buffer
@@ -299,93 +244,37 @@ func TestInvalidSemVerAndRepoInjectionRejected(t *testing.T) {
 		t.Errorf("unexpected verify-only stdout: %q", outV.String())
 	}
 
-	// Symlinked --winget-dir rejected on Unix.
+	// Symlinked --checksums-out and --homebrew-out leaf targets rejected on Unix.
 	if runtime.GOOS != "windows" {
-		realTarget := filepath.Join(t.TempDir(), "real-winget")
-		if err := os.MkdirAll(realTarget, 0o755); err != nil {
+		outside := filepath.Join(t.TempDir(), "outside.txt")
+		if err := os.WriteFile(outside, []byte("original"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		linkDir := filepath.Join(t.TempDir(), "winget-link")
-		if err := os.Symlink(realTarget, linkDir); err != nil {
+
+		csLink := filepath.Join(t.TempDir(), "checksums-link.txt")
+		if err := os.Symlink(outside, csLink); err != nil {
 			t.Fatal(err)
 		}
-		var outL, errL bytes.Buffer
-		if rc := run([]string{"--version", "1.0.0", "--dist-dir", distDir, "--winget-dir", linkDir, "--json"}, &outL, &errL); rc != 1 {
-			t.Errorf("expected rc=1 for symlinked --winget-dir, got %d (%s)", rc, outL.String())
+		var outCS, errCS bytes.Buffer
+		if rc := run([]string{"--version", "1.0.0", "--dist-dir", distDir, "--checksums-out", csLink, "--json"}, &outCS, &errCS); rc != 1 {
+			t.Errorf("expected rc=1 for symlinked --checksums-out, got %d (%s)", rc, outCS.String())
 		}
-	}
-}
 
-func TestSymlinkedWingetDirWithTrailingSeparatorRejected(t *testing.T) {
-	// Verify trimTrailingSeparators preserves bare POSIX, Windows drive, and UNC roots
-	// while stripping trailing separators from regular/symlink directory paths.
-	trimCases := []struct {
-		in   string
-		want string
-	}{
-		{"", ""},
-		{"/", "/"},
-		{"///", "/"},
-		{"/tmp/winget-link/", "/tmp/winget-link"},
-		{"/tmp/winget-link///", "/tmp/winget-link"},
-		{"//tmp/winget-link/", "//tmp/winget-link"},
-		{"winget/1.0.0/", "winget/1.0.0"},
-		{`C:\`, `C:\`},
-		{`C:\\\`, `C:\`},
-		{`C:/`, `C:/`},
-		{`C:\winget\1.0.0\`, `C:\winget\1.0.0`},
-		{`\\server\share\`, `\\server\share\`},
-		{`\\server\share\\\`, `\\server\share\`},
-		{`\\server\share\winget\`, `\\server\share\winget`},
-	}
-	for _, tc := range trimCases {
-		if got := trimTrailingSeparators(tc.in); got != tc.want {
-			t.Errorf("trimTrailingSeparators(%q) = %q, want %q", tc.in, got, tc.want)
+		hbLink := filepath.Join(t.TempDir(), "stewardkit-link.rb")
+		if err := os.Symlink(outside, hbLink); err != nil {
+			t.Fatal(err)
 		}
-	}
+		var outHB, errHB bytes.Buffer
+		if rc := run([]string{"--version", "1.0.0", "--dist-dir", distDir, "--homebrew-out", hbLink, "--json"}, &outHB, &errHB); rc != 1 {
+			t.Errorf("expected rc=1 for symlinked --homebrew-out, got %d (%s)", rc, outHB.String())
+		}
 
-	if runtime.GOOS == "windows" {
-		return
-	}
-
-	distDir, _ := makeFixtureDist(t, "1.0.0")
-	realTarget := filepath.Join(t.TempDir(), "real-winget-target")
-	if err := os.MkdirAll(realTarget, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	linkDir := filepath.Join(t.TempDir(), "winget-link")
-	if err := os.Symlink(realTarget, linkDir); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, candidate := range []string{
-		linkDir + string(os.PathSeparator),
-		linkDir + string(os.PathSeparator) + string(os.PathSeparator),
-	} {
-		var outL, errL bytes.Buffer
-		rc := run([]string{
-			"--version", "1.0.0",
-			"--dist-dir", distDir,
-			"--winget-dir", candidate,
-			"--json",
-		}, &outL, &errL)
-		if rc != 1 {
-			t.Fatalf("expected rc=1 for symlinked --winget-dir %q, got %d (stdout=%s stderr=%s)", candidate, rc, outL.String(), errL.String())
-		}
-		var payload map[string]any
-		if err := json.Unmarshal(outL.Bytes(), &payload); err != nil || payload["ok"] != false {
-			t.Fatalf("expected ok=false JSON for %q, got %q", candidate, outL.String())
-		}
-		errMsg, _ := payload["error"].(string)
-		if !strings.Contains(strings.ToLower(errMsg), "symlink") {
-			t.Errorf("expected symlink rejection message for %q, got %q", candidate, errMsg)
-		}
-		entries, err := os.ReadDir(realTarget)
+		gotOutside, err := os.ReadFile(outside)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(entries) != 0 {
-			t.Fatalf("expected zero files written to symlink target %q, found %d", realTarget, len(entries))
+		if string(gotOutside) != "original" {
+			t.Errorf("expected symlink target to remain untouched, got %q", string(gotOutside))
 		}
 	}
 }
