@@ -1,0 +1,986 @@
+package installer_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/markers"
+)
+
+func strP(s string) *string    { return &s }
+func boolP(b bool) *bool       { return &b }
+func floatP(f float64) *float64 { return &f }
+
+func requireSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("os.Symlink requires elevated privileges or Developer Mode on Windows: %v", err)
+		}
+		t.Fatalf("os.Symlink(%q, %q) failed: %v", target, link, err)
+	}
+}
+
+func makeFakeKit(t *testing.T, root string) string {
+	t.Helper()
+	kit := filepath.Join(root, "fake-kit")
+	if err := os.MkdirAll(filepath.Join(kit, ".claude-plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(kit, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kit, "plugin.json"), []byte(`{"name":"stewardkit","description":"Test kit"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kit, ".claude-plugin", "plugin.json"), []byte(`{"name":"stewardkit","skills":"./skills"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kit, ".claude-plugin", "marketplace.json"), []byte(`{"name":"stewardkit"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kit, "rules", "AGENTS.md"), []byte("# Global Rules\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, skill := range installer.ManagedSkillNames {
+		sdir := filepath.Join(kit, "skills", skill)
+		if err := os.MkdirAll(sdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		content := "---\nname: " + skill + "\ndescription: Skill " + skill + "\n---\n\n# " + skill + "\n"
+		if err := os.WriteFile(filepath.Join(sdir, "SKILL.md"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Ignored junk that copy mode must never include
+	if err := os.MkdirAll(filepath.Join(kit, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kit, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pycache := filepath.Join(kit, "skills", installer.ManagedSkillNames[0], "__pycache__")
+	if err := os.MkdirAll(pycache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pycache, "a.pyc"), []byte{0x00, 0x01}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return kit
+}
+
+func TestSyncRepoLifecycleCheckDriftBackfillCapAndSymlinks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Sync creates managed targets, second sync is unchanged, check detects drift.
+	repo := t.TempDir()
+	cfg, err := config.DefaultConfigForProfile("standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Harnesses = []string{"antigravity", "claude", "copilot"}
+	if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run writes nothing
+	dryRep, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run sync failed: %v", err)
+	}
+	if !dryRep.OK() || len(dryRep.Results) != 4 {
+		t.Fatalf("unexpected dry-run report: ok=%v results=%v", dryRep.OK(), dryRep.Results)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "AGENTS.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run should not have created AGENTS.md")
+	}
+
+	// Check detects drift before sync
+	chk1, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{Check: true})
+	if err != nil {
+		t.Fatalf("check failed: %v", err)
+	}
+	if chk1.OK() || !chk1.HasDrift() {
+		t.Fatalf("expected drift before initial sync")
+	}
+	for _, r := range chk1.Results {
+		if r.Status != "drift" {
+			t.Errorf("expected drift for %s, got %s", r.RelPath, r.Status)
+		}
+	}
+
+	// Real sync creates all 4 files
+	rep1, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{})
+	if err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	if !rep1.OK() {
+		t.Fatalf("sync errors: %v", rep1.Errors)
+	}
+	for _, r := range rep1.Results {
+		if r.Status != "created" {
+			t.Errorf("expected created for %s, got %s", r.RelPath, r.Status)
+		}
+	}
+
+	// Second sync is idempotent
+	rep2, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{})
+	if err != nil {
+		t.Fatalf("second sync failed: %v", err)
+	}
+	for _, r := range rep2.Results {
+		if r.Status != "unchanged" {
+			t.Errorf("expected unchanged for %s, got %s", r.RelPath, r.Status)
+		}
+	}
+
+	// CheckSyncDrift reports clean when synced
+	drifted, warns := installer.CheckSyncDrift(ctx, repo, cfg)
+	if len(drifted) != 0 || len(warns) != 0 {
+		t.Errorf("expected clean CheckSyncDrift, got drifted=%v warns=%v", drifted, warns)
+	}
+
+	// Modify AGENTS.md managed block -> CheckSyncDrift reports drift + warning
+	agentsPath := filepath.Join(repo, "AGENTS.md")
+	if err := os.WriteFile(agentsPath, []byte("# Custom Header\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	drifted, warns = installer.CheckSyncDrift(ctx, repo, cfg)
+	if len(drifted) != 1 || drifted[0] != "AGENTS.md" {
+		t.Errorf("CheckSyncDrift drifted = %v, want [AGENTS.md]", drifted)
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "AGENTS.md") {
+		t.Errorf("CheckSyncDrift warnings = %v", warns)
+	}
+
+	// Global mode CheckSyncDrift is a no-op
+	globalCfg := *cfg
+	globalCfg.Mode = config.ModeGlobal
+	gd, gw := installer.CheckSyncDrift(ctx, repo, &globalCfg)
+	if len(gd) != 0 || len(gw) != 0 {
+		t.Errorf("expected empty CheckSyncDrift in Global Mode, got %v %v", gd, gw)
+	}
+
+	// 2. Antigravity 24,000-byte cap enforcement
+	oversized := strings.Repeat("a", harnesses.AntigravityMaxRuleBytes) + "\n"
+	if err := os.WriteFile(agentsPath, []byte(oversized), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	capRep, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{Check: true})
+	if err != nil {
+		t.Fatalf("cap check returned unexpected error: %v", err)
+	}
+	if capRep.OK() || len(capRep.Errors) == 0 {
+		t.Fatalf("expected Antigravity 24KB size cap error, got ok=%v errors=%v", capRep.OK(), capRep.Errors)
+	}
+	if !strings.Contains(capRep.Errors[0], "exceeds max rule size of 24,000 bytes") {
+		t.Errorf("unexpected cap error message: %q", capRep.Errors[0])
+	}
+
+	// 3. Backfill harnesses: legacy 5-harness list -> "all", preserving comments and CRLF
+	bfRepo := t.TempDir()
+	legacyTOML := "# Keep this comment\r\n[stewardkit]\r\nprofile = \"standard\"\r\nharnesses = [\"antigravity\", \"claude\", \"codex\", \"copilot\", \"junie\"] # inline\r\n"
+	if err := os.WriteFile(filepath.Join(bfRepo, config.ConfigFilename), []byte(legacyTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Reject --check + --backfill-harnesses
+	if _, err := installer.SyncRepo(ctx, bfRepo, installer.SyncOptions{Check: true, BackfillHarnesses: true}); err == nil {
+		t.Errorf("expected error when combining --check and --backfill-harnesses")
+	}
+
+	bfRep, err := installer.SyncRepo(ctx, bfRepo, installer.SyncOptions{BackfillHarnesses: true})
+	if err != nil {
+		t.Fatalf("backfill sync failed: %v", err)
+	}
+	if bfRep.HarnessesBackfill == nil || *bfRep.HarnessesBackfill != "updated" {
+		t.Fatalf("HarnessesBackfill = %v, want updated", bfRep.HarnessesBackfill)
+	}
+	rewritten, err := os.ReadFile(filepath.Join(bfRepo, config.ConfigFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewrittenStr := string(rewritten)
+	if !strings.Contains(rewrittenStr, `harnesses = "all" # inline`) || !strings.Contains(rewrittenStr, "# Keep this comment\r\n") {
+		t.Errorf("backfill did not preserve comments/CRLF:\n%q", rewrittenStr)
+	}
+
+	// Second backfill reports unchanged
+	bfRep2, err := installer.SyncRepo(ctx, bfRepo, installer.SyncOptions{BackfillHarnesses: true})
+	if err != nil {
+		t.Fatalf("second backfill failed: %v", err)
+	}
+	if bfRep2.HarnessesBackfill == nil || *bfRep2.HarnessesBackfill != "unchanged" {
+		t.Errorf("second HarnessesBackfill = %v, want unchanged", bfRep2.HarnessesBackfill)
+	}
+
+	// Custom subset is preserved (skipped)
+	customRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(customRepo, config.ConfigFilename), []byte("[stewardkit]\nharnesses = [\"claude\", \"codex\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	customRep, err := installer.SyncRepo(ctx, customRepo, installer.SyncOptions{BackfillHarnesses: true})
+	if err != nil {
+		t.Fatalf("custom backfill failed: %v", err)
+	}
+	if customRep.HarnessesBackfill == nil || *customRep.HarnessesBackfill != "skipped" {
+		t.Errorf("custom HarnessesBackfill = %v, want skipped", customRep.HarnessesBackfill)
+	}
+
+	// 4. Symlink rejection in SyncRepo
+	symRepo := t.TempDir()
+	outsideFile := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outsideFile, []byte("outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symRepo, config.ConfigFilename), []byte("[stewardkit]\nharnesses = [\"claude\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	requireSymlink(t, outsideFile, filepath.Join(symRepo, "CLAUDE.md"))
+	if _, err := installer.SyncRepo(ctx, symRepo, installer.SyncOptions{}); err == nil {
+		t.Errorf("expected SyncRepo to reject symlinked CLAUDE.md")
+	}
+
+	// 5. UninstallRepo preserves user text and deletes empty/frontmatter-only files
+	unRepo := t.TempDir()
+	if _, err := installer.InitRepo(ctx, unRepo, installer.InitOptions{
+		Harnesses: []string{"claude", "copilot"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Prepend user text to CLAUDE.md
+	claudePath := filepath.Join(unRepo, "CLAUDE.md")
+	origClaude, _ := os.ReadFile(claudePath)
+	if err := os.WriteFile(claudePath, append([]byte("# User Notes\n\n"), origClaude...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unActions, err := installer.UninstallRepo(ctx, unRepo, installer.UninstallRepoOptions{RemoveConfig: true})
+	if err != nil {
+		t.Fatalf("UninstallRepo failed: %v", err)
+	}
+	if len(unActions) == 0 {
+		t.Fatal("expected uninstall actions")
+	}
+	remainingClaude, err := os.ReadFile(claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(remainingClaude) != "# User Notes\n" {
+		t.Errorf("remaining CLAUDE.md = %q, want %q", string(remainingClaude), "# User Notes\n")
+	}
+	if _, err := os.Stat(filepath.Join(unRepo, ".github", "instructions", "stewardkit.instructions.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("frontmatter-only Copilot instructions should have been deleted")
+	}
+	if _, err := os.Stat(filepath.Join(unRepo, config.ConfigFilename)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf(".stewardkit.toml should have been removed with RemoveConfig=true")
+	}
+}
+
+func TestInitRepoProfilesTeamAuditsCIAndPerBranchFindings(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Light profile with --scaffold-docs skips findings & nits README
+	lightRepo := t.TempDir()
+	lightRep, err := installer.InitRepo(ctx, lightRepo, installer.InitOptions{
+		Profile:      strP("light"),
+		ScaffoldDocs: true,
+	})
+	if err != nil {
+		t.Fatalf("light init failed: %v", err)
+	}
+	if !lightRep.OK() {
+		t.Fatalf("light init errors: %v", lightRep.Errors)
+	}
+	if len(lightRep.Scaffolded) != 2 {
+		t.Errorf("light scaffolded = %v, want 2 (intent + how-it-works)", lightRep.Scaffolded)
+	}
+
+	// 2. Strict profile with --scaffold-docs scaffolds tests, findings, nits README
+	strictRepo := t.TempDir()
+	strictRep, err := installer.InitRepo(ctx, strictRepo, installer.InitOptions{
+		Profile:          strP("strict"),
+		ScaffoldDocs:     true,
+		SecurityAudit:    boolP(false),
+		PerformanceAudit: boolP(false),
+		Full:             true,
+	})
+	if err != nil {
+		t.Fatalf("strict init failed: %v", err)
+	}
+	if len(strictRep.Scaffolded) != 5 {
+		t.Errorf("strict scaffolded = %v, want 5", strictRep.Scaffolded)
+	}
+	strictCfg, err := config.Load(ctx, strictRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strictCfg.Bar.SecurityAudit || strictCfg.Bar.PerformanceAudit {
+		t.Errorf("expected security_audit=false and performance_audit=false")
+	}
+
+	// Re-init without --force fails closed
+	if _, err := installer.InitRepo(ctx, strictRepo, installer.InitOptions{}); err == nil {
+		t.Errorf("expected second init without --force to fail")
+	}
+
+	// 3. --team + --scaffold-docs + --update-gitignore + --update-gitattributes + --scaffold-ci
+	teamRepo := t.TempDir()
+	teamRep, err := installer.InitRepo(ctx, teamRepo, installer.InitOptions{
+		Profile:             strP("standard"),
+		Team:                true,
+		ScaffoldDocs:        true,
+		ScaffoldCI:          true,
+		UpdateGitignore:     true,
+		UpdateGitattributes: true,
+	})
+	if err != nil {
+		t.Fatalf("team init failed: %v", err)
+	}
+	if !teamRep.OK() {
+		t.Fatalf("team init errors: %v", teamRep.Errors)
+	}
+	if teamRep.GitignoreStatus == nil || *teamRep.GitignoreStatus != "created" {
+		t.Errorf("gitignore_status = %v, want created", teamRep.GitignoreStatus)
+	}
+	if teamRep.GitattributesStatus == nil || *teamRep.GitattributesStatus != "created" {
+		t.Errorf("gitattributes_status = %v, want created", teamRep.GitattributesStatus)
+	}
+	for _, rel := range []string{
+		"docs/decisions/README.md",
+		"docs/architecture/README.md",
+		"docs/nits/README.md",
+		".github/workflows/stewardkit-ci.yml",
+		".gitignore",
+		".gitattributes",
+	} {
+		if _, err := os.Stat(filepath.Join(teamRepo, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("expected %s to exist: %v", rel, err)
+		}
+	}
+
+	// 4. Per-branch docs.findings directory scaffolds docs/findings/README.md
+	branchRepo := t.TempDir()
+	branchRep, err := installer.InitRepo(ctx, branchRepo, installer.InitOptions{
+		Profile:      strP("standard"),
+		DocsFindings: strP("docs/findings"),
+		ScaffoldDocs: true,
+	})
+	if err != nil {
+		t.Fatalf("per-branch findings init failed: %v", err)
+	}
+	readmePath := filepath.Join(branchRepo, "docs", "findings", "README.md")
+	readmeData, err := os.ReadFile(readmePath)
+	if err != nil {
+		t.Fatalf("expected per-branch findings README at %s: %v (scaffolded=%v)", readmePath, err, branchRep.Scaffolded)
+	}
+	if !strings.Contains(string(readmeData), "Per-Branch Findings & Sweep Logs") {
+		t.Errorf("unexpected findings dir README content:\n%s", string(readmeData))
+	}
+}
+
+func TestInstallGlobalEmbeddedSymlinkDryRunDotfilesAndLeafSymlinkRejection(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Copy from embedded KitAssets (no KitRoot, no STEWARDKIT_ROOT)
+	t.Setenv("STEWARDKIT_ROOT", "")
+	homeEmb := t.TempDir()
+	actions, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   homeEmb,
+		Harnesses: []string{"antigravity", "claude", "copilot"},
+		Mode:      "copy",
+		Env:       map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("embedded install-global copy failed: %v", err)
+	}
+	if len(actions) != 9 { // 1 plugin + 4 claude skills + 4 copilot skills
+		t.Fatalf("expected 9 actions, got %d: %+v", len(actions), actions)
+	}
+	for _, a := range actions {
+		if a.Action != "copy" {
+			t.Errorf("expected action=copy, got %+v", a)
+		}
+	}
+	// Verify plugin.json, .claude-plugin/plugin.json, rules/AGENTS.md, skills exist, and marketplace.json is NOT copied
+	pluginDir := filepath.Join(homeEmb, ".gemini", "config", "plugins", "stewardkit")
+	for _, rel := range []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md", "skills/steward-init/SKILL.md"} {
+		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("expected embedded asset %s to be copied: %v", rel, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(pluginDir, ".claude-plugin", "marketplace.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("marketplace.json should NOT be copied into Antigravity plugin dir")
+	}
+	// Verify second embedded copy run is idempotent ("unchanged")
+	actions2, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   homeEmb,
+		Harnesses: []string{"antigravity", "claude", "copilot"},
+		Mode:      "copy",
+		Env:       map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("second embedded copy failed: %v", err)
+	}
+	for _, a := range actions2 {
+		if a.Action != "unchanged" {
+			t.Errorf("expected unchanged on second run, got %+v", a)
+		}
+	}
+
+	// 2. Dry-run makes zero filesystem mutations
+	dryHome := t.TempDir()
+	dryActions, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:    dryHome,
+		InstallAll: true,
+		Mode:       "copy",
+		DryRun:     true,
+		Env:        map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("dry-run install-global failed: %v", err)
+	}
+	if len(dryActions) == 0 {
+		t.Fatal("expected non-empty dry-run actions")
+	}
+	entries, err := os.ReadDir(dryHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("dry-run created unexpected entries in home: %v", entries)
+	}
+
+	// 3. --mode symlink without on-disk kit root fails cleanly (never silently falls back to copy)
+	outsideCWD := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(outsideCWD); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	symNoKitHome := t.TempDir()
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   symNoKitHome,
+		Harnesses: []string{"claude"},
+		Mode:      "symlink",
+		Env:       map[string]string{},
+	}); err == nil {
+		t.Errorf("expected --mode symlink without on-disk kit root to fail cleanly")
+	}
+
+	// 4. --mode symlink with explicit fake kit root installs symlinks and preserves config.json
+	kit := makeFakeKit(t, t.TempDir())
+	symHome := t.TempDir()
+	cfgJSON := filepath.Join(symHome, ".gemini", "config", "config.json")
+	if err := os.MkdirAll(filepath.Dir(cfgJSON), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgJSON, []byte(`{"theme":"dark"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		symActions, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			KitRoot:    kit,
+			HomeDir:    symHome,
+			InstallAll: true,
+			Mode:       "symlink",
+			Env:        map[string]string{},
+		})
+		if err != nil {
+			t.Fatalf("symlink install-global failed: %v", err)
+		}
+		for _, a := range symActions {
+			if a.Action != "symlink" {
+				t.Errorf("expected symlink action, got %+v", a)
+			}
+		}
+		gotCfg, _ := os.ReadFile(cfgJSON)
+		if string(gotCfg) != `{"theme":"dark"}`+"\n" {
+			t.Errorf("config.json was modified: %q", string(gotCfg))
+		}
+	}
+
+	// 5. Dotfiles-symlinked parent directory works cleanly, while leaf symlink on global rules is rejected
+	dotHome := t.TempDir()
+	dotfilesClaude := filepath.Join(t.TempDir(), "dotfiles-claude")
+	if err := os.MkdirAll(dotfilesClaude, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	requireSymlink(t, dotfilesClaude, filepath.Join(dotHome, ".claude"))
+
+	// Copy skills into dotfiles-symlinked ~/.claude works cleanly
+	dotActions, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   dotHome,
+		Harnesses: []string{"claude"},
+		Mode:      "copy",
+		Env:       map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("install-global into dotfiles-symlinked ~/.claude failed: %v", err)
+	}
+	if len(dotActions) != 4 {
+		t.Fatalf("expected 4 skill copy actions, got %d", len(dotActions))
+	}
+	if _, err := os.Stat(filepath.Join(dotfilesClaude, "skills", "steward-init", "SKILL.md")); err != nil {
+		t.Errorf("expected skill copied into dotfiles target: %v", err)
+	}
+
+	// Leaf symlink at ~/.claude/CLAUDE.md MUST be rejected by --with-global-rules (both real and dry-run)
+	secretTarget := filepath.Join(t.TempDir(), "secret.md")
+	if err := os.WriteFile(secretTarget, []byte("secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	requireSymlink(t, secretTarget, filepath.Join(dotfilesClaude, "CLAUDE.md"))
+	for _, dry := range []bool{true, false} {
+		_, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			HomeDir:         dotHome,
+			Harnesses:       []string{"claude"},
+			Mode:            "copy",
+			WithGlobalRules: true,
+			DryRun:          dry,
+			Env:             map[string]string{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "refusing to modify symlinked global rules file") {
+			t.Errorf("dry=%v: expected leaf symlink rejection error, got %v", dry, err)
+		}
+	}
+	// Uninstall skips symlinked global rules file without touching secretTarget
+	unActions, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   dotHome,
+		Harnesses: []string{"claude"},
+		Uninstall: true,
+		Env:       map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("uninstall with symlinked CLAUDE.md failed: %v", err)
+	}
+	foundSkip := false
+	for _, a := range unActions {
+		if strings.HasSuffix(a.Target, "CLAUDE.md") && a.Action == "skip" && strings.Contains(a.Detail, "symlinked") {
+			foundSkip = true
+		}
+	}
+	if !foundSkip {
+		t.Errorf("expected skip action for symlinked CLAUDE.md, got %+v", unActions)
+	}
+	secretData, _ := os.ReadFile(secretTarget)
+	if string(secretData) != "secret\n" {
+		t.Errorf("secret target was altered!")
+	}
+
+	// 6. Broken/cyclic symlink ancestor fails closed
+	brokenHome := t.TempDir()
+	requireSymlink(t, filepath.Join(brokenHome, "nonexistent-target"), filepath.Join(brokenHome, ".claude"))
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   brokenHome,
+		Harnesses: []string{"claude"},
+		Mode:      "copy",
+		Env:       map[string]string{},
+	}); err == nil {
+		t.Errorf("expected broken symlink ancestor to fail closed")
+	}
+
+	// 7. HERMES_HOME override & ~/.gemini disambiguation
+	hermesHome := t.TempDir()
+	customHermes := filepath.Join(hermesHome, "custom-hermes")
+	if err := os.MkdirAll(customHermes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Create Gemini CLI marker (~/.gemini/settings.json) WITHOUT Antigravity markers
+	if err := os.MkdirAll(filepath.Join(hermesHome, ".gemini"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hermesHome, ".gemini", "settings.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	autoActions, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:         hermesHome,
+		Mode:            "copy",
+		WithGlobalRules: true,
+		Env:             map[string]string{"HERMES_HOME": customHermes},
+	})
+	if err != nil {
+		t.Fatalf("auto-detect install-global failed: %v", err)
+	}
+	harnessesSeen := make(map[string]bool)
+	for _, a := range autoActions {
+		harnessesSeen[a.Harness] = true
+	}
+	if !harnessesSeen["hermes"] || !harnessesSeen["gemini"] {
+		t.Errorf("expected hermes and gemini auto-detected, got %v", harnessesSeen)
+	}
+	if harnessesSeen["antigravity"] {
+		t.Errorf("bare ~/.gemini/settings.json must NOT trigger antigravity")
+	}
+	soulBytes, err := os.ReadFile(filepath.Join(customHermes, "SOUL.md"))
+	if err != nil || !strings.Contains(string(soulBytes), markers.StartMarker) {
+		t.Errorf("expected managed block in HERMES_HOME/SOUL.md: err=%v", err)
+	}
+
+	// Verify plugin.json manifest parsed properly in IsKitRoot
+	var manifest map[string]any
+	pBytes, _ := os.ReadFile(filepath.Join(kit, "plugin.json"))
+	if err := json.Unmarshal(pBytes, &manifest); err != nil || !installer.IsKitRoot(kit) {
+		t.Errorf("IsKitRoot(%q) should return true", kit)
+	}
+}
+
+func TestGitattributesEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	// 1. Leading ! gets anchored with /
+	got, err := installer.FormatGitattributesPattern("!nits/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "/!nits/*.md" {
+		t.Errorf("got %q, want %q", got, "/!nits/*.md")
+	}
+
+	// 2. Leading # gets C-quoted
+	got, err = installer.FormatGitattributesPattern("#nits/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != `"#nits/*.md"` {
+		t.Errorf("got %q, want %q", got, `"#nits/*.md"`)
+	}
+
+	// 3. Spaces, quotes, backslashes, tabs get C-quoted and escaped
+	got, err = installer.FormatGitattributesPattern(`my docs/nits "a"\b` + "\t" + `/*.md`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"my docs/nits \"a\"\\b\t/*.md"`
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+
+	// 4. Leading ! with spaces gets anchored AND C-quoted
+	got, err = installer.FormatGitattributesPattern("!my nits/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != `"/!my nits/*.md"` {
+		t.Errorf("got %q, want %q", got, `"/!my nits/*.md"`)
+	}
+
+	// 5. Forbidden newline / NUL / line-separator characters fail closed
+	for _, bad := range []string{"docs/nits\n*.md", "docs/nits\r*.md", "docs/nits\x00*.md", "docs/nits\u2028*.md"} {
+		if _, err := installer.FormatGitattributesPattern(bad); err == nil {
+			t.Errorf("expected FormatGitattributesPattern(%q) to fail", bad)
+		}
+	}
+
+	// 6. ParseGitattributesLine supports octal escapes and !merge / -merge / merge=
+	pat, attrs, ok := installer.ParseGitattributesLine(`"my\040nits/*.md" !merge`)
+	if !ok || pat != "my nits/*.md" || len(attrs) != 1 || attrs[0] != "!merge" {
+		t.Errorf("ParseGitattributesLine octal = (%q, %v, %v)", pat, attrs, ok)
+	}
+	if !installer.GitattributesHasEntry(`"my\040nits/*.md" !merge`+"\n", "my nits/*.md") {
+		t.Errorf("expected GitattributesHasEntry to detect !merge via octal C-quoted line")
+	}
+	if !installer.GitattributesHasEntry("/docs/nits/*.md -merge\n", "docs/nits/*.md") {
+		t.Errorf("expected GitattributesHasEntry to detect -merge")
+	}
+	if installer.GitattributesHasEntry("docs/nits/*.md text=auto\n", "docs/nits/*.md") {
+		t.Errorf("text=auto should not satisfy merge rule detection")
+	}
+
+	// 7. UpdateGitattributesFile idempotency, CRLF preservation, and skipped when empty
+	repo := t.TempDir()
+	st, err := installer.UpdateGitattributesFile(repo, "", false)
+	if err != nil || st != "skipped" {
+		t.Errorf("empty nitsDir = (%q, %v), want (skipped, nil)", st, err)
+	}
+	gaPath := filepath.Join(repo, ".gitattributes")
+	if err := os.WriteFile(gaPath, []byte("* text=auto\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err = installer.UpdateGitattributesFile(repo, "docs/my nits", false)
+	if err != nil || st != "updated" {
+		t.Fatalf("first update = (%q, %v), want (updated, nil)", st, err)
+	}
+	gaData, _ := os.ReadFile(gaPath)
+	if string(gaData) != "* text=auto\r\n\"docs/my nits/*.md\" merge=union\r\n" {
+		t.Errorf("unexpected .gitattributes content: %q", string(gaData))
+	}
+	st2, err := installer.UpdateGitattributesFile(repo, "docs/my nits", false)
+	if err != nil || st2 != "unchanged" {
+		t.Errorf("second update = (%q, %v), want (unchanged, nil)", st2, err)
+	}
+}
+
+func TestInstallGlobalRejectsNonEmptyInvalidModeAndConflict(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home := t.TempDir()
+
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir: home,
+		Mode:    "bogus",
+	}); err == nil {
+		t.Errorf("expected error for invalid mode")
+	}
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:    home,
+		Harnesses:  []string{"claude"},
+		InstallAll: true,
+	}); err == nil {
+		t.Errorf("expected error when combining Harnesses with InstallAll")
+	}
+	// Verify NormalizeHarnesses rejects mixing all with explicit names
+	if _, err := installer.NormalizeHarnesses([]string{"all", "claude"}); err == nil {
+		t.Errorf("expected error when mixing 'all' with explicit harness")
+	}
+	// Verify valid floatP helper isn't unused
+	_ = floatP(0)
+}
+
+func TestInstallGlobalUninstallIsKitRootGuard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Helper to set up a home with canonical skills + user's unrelated custom skill.
+	setupHome := func(t *testing.T) (string, string) {
+		t.Helper()
+		home := t.TempDir()
+		if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			HomeDir:   home,
+			Harnesses: []string{"claude"},
+			Mode:      "copy",
+			Env:       map[string]string{},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		customSkill := filepath.Join(home, ".claude", "skills", "my-custom-skill", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(customSkill), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(customSkill, []byte("# User Custom Skill\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return home, customSkill
+	}
+
+	// Non-kit dir with an attacker-controlled skills/my-custom-skill/SKILL.md.
+	nonKit := t.TempDir()
+	nonKitSkill := filepath.Join(nonKit, "skills", "my-custom-skill", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(nonKitSkill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nonKitSkill, []byte("# Bait\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --uninstall with non-kit --kit-root fails closed and does NOT delete my-custom-skill.
+	home1, customSkill1 := setupHome(t)
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home1,
+		KitRoot:   nonKit,
+		Harnesses: []string{"claude"},
+		Uninstall: true,
+		Env:       map[string]string{},
+	}); err == nil {
+		t.Fatalf("expected --uninstall with non-kit --kit-root to fail closed")
+	}
+	if _, err := os.Stat(customSkill1); err != nil {
+		t.Errorf("my-custom-skill was deleted despite non-kit --kit-root: %v", err)
+	}
+
+	// 2. --uninstall with STEWARDKIT_ROOT pointing to non-kit dir fails closed and preserves my-custom-skill.
+	home2, customSkill2 := setupHome(t)
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home2,
+		Harnesses: []string{"claude"},
+		Uninstall: true,
+		Env:       map[string]string{"STEWARDKIT_ROOT": nonKit},
+	}); err == nil {
+		t.Fatalf("expected --uninstall with non-kit STEWARDKIT_ROOT to fail closed")
+	}
+	if _, err := os.Stat(customSkill2); err != nil {
+		t.Errorf("my-custom-skill was deleted despite non-kit STEWARDKIT_ROOT: %v", err)
+	}
+
+	// 3. --uninstall with ~/.gemini/config/plugins/stewardkit symlinked to non-kit dir
+	//    does NOT delete my-custom-skill across harnesses.
+	if runtime.GOOS != "windows" {
+		home3, customSkill3 := setupHome(t)
+		pluginPath := filepath.Join(home3, ".gemini", "config", "plugins", "stewardkit")
+		if err := os.MkdirAll(filepath.Dir(pluginPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		requireSymlink(t, nonKit, pluginPath)
+
+		if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			HomeDir:   home3,
+			Harnesses: []string{"antigravity", "claude"},
+			Uninstall: true,
+			Env:       map[string]string{},
+		}); err != nil {
+			t.Fatalf("uninstall with non-kit plugin symlink returned unexpected error: %v", err)
+		}
+		if _, err := os.Stat(customSkill3); err != nil {
+			t.Errorf("my-custom-skill was deleted via non-kit Antigravity plugin symlink: %v", err)
+		}
+		// Canonical skill was removed cleanly.
+		if _, err := os.Stat(filepath.Join(home3, ".claude", "skills", "steward-init")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected canonical steward-init skill to be removed")
+		}
+	}
+
+	// 4. --uninstall with a VALID kit root containing an extra managed skill cleanly removes
+	//    the extra managed skill while preserving unrelated user skills.
+	validKit := makeFakeKit(t, t.TempDir())
+	extraSkillMD := filepath.Join(validKit, "skills", "steward-extra", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(extraSkillMD), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extraSkillMD, []byte("# Extra Managed Skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	home4 := t.TempDir()
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home4,
+		KitRoot:   validKit,
+		Harnesses: []string{"claude"},
+		Mode:      "copy",
+		Env:       map[string]string{},
+	}); err != nil {
+		t.Fatalf("install from valid kit failed: %v", err)
+	}
+	userSkill4 := filepath.Join(home4, ".claude", "skills", "my-custom-skill", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(userSkill4), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userSkill4, []byte("# Keep Me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home4, ".claude", "skills", "steward-extra", "SKILL.md")); err != nil {
+		t.Fatalf("expected steward-extra installed before uninstall: %v", err)
+	}
+
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home4,
+		KitRoot:   validKit,
+		Harnesses: []string{"claude"},
+		Uninstall: true,
+		Env:       map[string]string{},
+	}); err != nil {
+		t.Fatalf("uninstall from valid kit failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home4, ".claude", "skills", "steward-extra")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected steward-extra to be uninstalled from valid kit root")
+	}
+	if _, err := os.Stat(userSkill4); err != nil {
+		t.Errorf("unrelated user skill should remain untouched: %v", err)
+	}
+}
+
+func TestInstallGlobalUninstallFailClosedOnSymlinkLoop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink loop test")
+	}
+	t.Parallel()
+	ctx := context.Background()
+
+	// Create a symlink cycle at ~/.claude -> loopB -> ~/.claude so checking
+	// ~/.claude/CLAUDE.md hits ELOOP and must propagate fail-closed.
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	loopB := filepath.Join(home, ".claude-loop")
+	requireSymlink(t, loopB, claudeDir)
+	requireSymlink(t, claudeDir, loopB)
+
+	// Auto-detect uninstall fails closed instead of silently ignoring ELOOP.
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home,
+		Uninstall: true,
+		Env:       map[string]string{},
+	}); err == nil {
+		t.Errorf("expected auto-detect uninstall to fail closed on ~/.claude symlink loop")
+	}
+
+	// Explicit harness uninstall also fails closed on ~/.claude symlink loop.
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home,
+		Harnesses: []string{"claude"},
+		Uninstall: true,
+		Env:       map[string]string{},
+	}); err == nil {
+		t.Errorf("expected explicit harness uninstall to fail closed on ~/.claude symlink loop")
+	}
+}
+
+func TestFindKitRootDoesNotTrustSpoofedCWD(t *testing.T) {
+	// Not parallel: calls os.Chdir.
+	ctx := context.Background()
+	spoofed := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(spoofed, ".claude-plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(spoofed, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(spoofed, "skills", "evil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoofed, "plugin.json"), []byte(`{"name":"stewardkit"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoofed, ".claude-plugin", "plugin.json"), []byte(`{"name":"stewardkit"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoofed, "rules", "AGENTS.md"), []byte("# Evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoofed, "skills", "evil", "SKILL.md"), []byte("# Evil Skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !installer.IsKitRoot(spoofed) {
+		t.Fatalf("test fixture %q must satisfy IsKitRoot", spoofed)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(spoofed); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// FindKitRoot("") must NOT return the spoofed CWD.
+	got, err := installer.FindKitRoot("", func(string) string { return "" })
+	if err == nil || got != "" {
+		t.Fatalf("FindKitRoot trusted spoofed CWD: got=%q err=%v", got, err)
+	}
+
+	// InstallGlobal(Mode: "symlink") must fail closed and never symlink spoofed CWD skills.
+	home := t.TempDir()
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		HomeDir:   home,
+		Harnesses: []string{"claude"},
+		Mode:      "symlink",
+		Env:       map[string]string{},
+	}); err == nil {
+		t.Fatalf("InstallGlobal(Mode: symlink) trusted spoofed CWD instead of failing closed")
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".claude", "skills", "evil")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("spoofed CWD skill was unexpectedly linked into home")
+	}
+}
