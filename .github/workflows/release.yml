@@ -1015,7 +1015,7 @@ jobs:
           fi
 
           TAP_OWNER="${TAP_REPO%%/*}"
-          PR_NUMBER="$(gh api "repos/${TAP_REPO}/pulls?state=open&base=main&head=${TAP_OWNER}:${BRANCH}&per_page=1" --jq '.[0].number // empty')"
+          PR_NUMBER="$(timeout 30 gh api "repos/${TAP_REPO}/pulls?state=open&base=main&head=${TAP_OWNER}:${BRANCH}&per_page=1" --jq '.[0].number // empty')"
 
           if [ -z "$PR_NUMBER" ]; then
             PR_BODY=$(cat <<EOF
@@ -1031,14 +1031,14 @@ jobs:
               --head "$BRANCH" \
               --title "stewardkit ${VERSION}" \
               --body "$PR_BODY")"
-            PR_NUMBER="$(gh pr view "$PR_URL" --repo "$TAP_REPO" --json number --jq '.number')"
+            PR_NUMBER="$(timeout 30 gh pr view "$PR_URL" --repo "$TAP_REPO" --json number --jq '.number')"
           fi
 
           echo "Homebrew tap PR: ${TAP_REPO}#${PR_NUMBER} (expecting head SHA ${EXPECTED_HEAD_SHA})"
 
           HEAD_SHA=""
           for _attempt in $(seq 1 12); do
-            HEAD_SHA="$(gh api "repos/${TAP_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha // empty')"
+            HEAD_SHA="$(timeout 30 gh api "repos/${TAP_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha // empty')"
             if [ "$HEAD_SHA" = "$EXPECTED_HEAD_SHA" ]; then
               echo "Confirmed PR head SHA matches pushed commit: ${HEAD_SHA}"
               break
@@ -1062,6 +1062,11 @@ jobs:
           import sys
           import time
 
+
+          class WaitTimeoutError(Exception):
+              pass
+
+
           tap_repo = os.environ["TAP_REPO"]
           pr_number = os.environ["PR_NUMBER"]
           head_sha = os.environ["HEAD_SHA"]
@@ -1075,6 +1080,8 @@ jobs:
               r"gateway timeout|internal server error)",
               re.IGNORECASE,
           )
+          start_time = time.monotonic()
+          deadline = start_time + 600.0
 
 
           def is_transient_gh_error(stderr: str) -> bool:
@@ -1088,11 +1095,41 @@ jobs:
           def gh_api_json(endpoint: str) -> dict:
               max_attempts = 3
               for try_idx in range(1, max_attempts + 1):
-                  proc = subprocess.run(
-                      ["gh", "api", endpoint],
-                      capture_output=True,
-                      text=True,
-                  )
+                  remaining = deadline - time.monotonic()
+                  if remaining < 1.0:
+                      raise WaitTimeoutError()
+                  try:
+                      proc = subprocess.run(
+                          ["gh", "api", endpoint],
+                          capture_output=True,
+                          text=True,
+                          timeout=min(30.0, remaining),
+                      )
+                  except subprocess.TimeoutExpired as exc:
+                      remaining = deadline - time.monotonic()
+                      if remaining <= 0:
+                          print(
+                              f"::warning::gh api {endpoint} timed out after {exc.timeout:.1f}s "
+                              f"(attempt {try_idx}/{max_attempts}); 600s wait deadline reached.",
+                              file=sys.stderr,
+                          )
+                          raise WaitTimeoutError() from exc
+                      if try_idx < max_attempts:
+                          backoff = min(2 * try_idx, remaining)
+                          print(
+                              f"::warning::gh api {endpoint} timed out after {exc.timeout:.1f}s "
+                              f"(attempt {try_idx}/{max_attempts}, retrying in {backoff:.1f}s).",
+                              file=sys.stderr,
+                          )
+                          time.sleep(backoff)
+                          continue
+                      print(
+                          f"::error::gh api {endpoint} timed out after {exc.timeout:.1f}s "
+                          f"on final attempt ({try_idx}/{max_attempts}).",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+
                   if proc.returncode == 0:
                       try:
                           parsed = json.loads(proc.stdout)
@@ -1112,10 +1149,13 @@ jobs:
 
                   stderr = proc.stderr.strip()
                   if try_idx < max_attempts and is_transient_gh_error(stderr):
-                      backoff = 2 * try_idx
+                      remaining = deadline - time.monotonic()
+                      if remaining <= 0:
+                          raise WaitTimeoutError()
+                      backoff = min(2 * try_idx, remaining)
                       print(
                           f"Transient error from gh api {endpoint} (attempt {try_idx}/{max_attempts}, "
-                          f"retrying in {backoff}s): {stderr}",
+                          f"retrying in {backoff:.1f}s): {stderr}",
                           file=sys.stderr,
                       )
                       time.sleep(backoff)
@@ -1153,18 +1193,25 @@ jobs:
                   if len(batch) < 100 or (total_runs > 0 and len(workflow_runs) >= total_runs):
                       break
               else:
-                  if total_runs > len(workflow_runs):
-                      print(
-                          f"::warning::Reached {max_pages}-page cap ({len(workflow_runs)}/{total_runs} workflow runs) "
-                          f"for {tap_repo}#{pr_number}.",
-                          file=sys.stderr,
-                      )
+                  print(
+                      f"::error::Reached {max_pages}-page cap ({len(workflow_runs)}/{total_runs or 'unknown'} workflow runs) "
+                      f"for {tap_repo}#{pr_number}; refusing to merge on incomplete check results.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
               return workflow_runs
 
 
           last_failed_runs: list[dict] = []
-          for attempt in range(1, 61):
-              workflow_runs = fetch_workflow_runs()
+          attempt = 0
+          while True:
+              if deadline - time.monotonic() <= 0:
+                  break
+              attempt += 1
+              try:
+                  workflow_runs = fetch_workflow_runs()
+              except WaitTimeoutError:
+                  break
               pending_runs = [r for r in workflow_runs if r.get("status") != "completed"]
               failed_runs = [
                   r for r in workflow_runs
@@ -1172,19 +1219,31 @@ jobs:
               ]
               last_failed_runs = failed_runs
 
-              status_data = gh_api_json(status_endpoint)
+              try:
+                  status_data = gh_api_json(status_endpoint)
+              except WaitTimeoutError:
+                  break
               total_count = int(status_data.get("total_count", 0) or 0)
+              raw_statuses = status_data.get("statuses")
+              if raw_statuses is not None and not isinstance(raw_statuses, list):
+                  print(
+                      f"::error::Unexpected statuses payload from {status_endpoint}: {type(raw_statuses).__name__}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              statuses = raw_statuses or []
               combined_state = status_data.get("state", "")
+              has_statuses = total_count > 0 or bool(statuses)
               status_pending = False
 
-              if total_count > 0:
+              if has_statuses or combined_state in {"failure", "error"}:
                   if combined_state in {"failure", "error"}:
                       print(
                           f"::error::Commit status check failed for {tap_repo}#{pr_number} ({head_sha[:12]}): state={combined_state}",
                           file=sys.stderr,
                       )
-                      for item in status_data.get("statuses", []):
-                          if item.get("state") in {"failure", "error"}:
+                      for item in statuses:
+                          if isinstance(item, dict) and item.get("state") in {"failure", "error"}:
                               print(
                                   f"  - context={item.get('context')} state={item.get('state')} target_url={item.get('target_url')}",
                                   file=sys.stderr,
@@ -1214,17 +1273,20 @@ jobs:
               if not pending_runs and not status_pending:
                   print(
                       f"REST checks passed for {tap_repo}#{pr_number} ({head_sha[:12]}): "
-                      f"{len(workflow_runs)} workflow run(s), {total_count} commit status(es)."
+                      f"{len(workflow_runs)} workflow run(s), {max(total_count, len(statuses))} commit status(es)."
                   )
                   sys.exit(0)
 
+              elapsed = int(time.monotonic() - start_time)
               print(
-                  f"Attempt {attempt}/60: waiting for checks on {tap_repo}#{pr_number} "
+                  f"Attempt {attempt} ({elapsed}s/600s): waiting for checks on {tap_repo}#{pr_number} "
                   f"({len(pending_runs)} pending, {len(failed_runs)} failed workflow run(s), "
-                  f"commit status={combined_state if total_count else 'none'})..."
+                  f"commit status={combined_state if has_statuses else 'none'})..."
               )
-              if attempt < 60:
-                  time.sleep(10)
+              remaining = deadline - time.monotonic()
+              if remaining <= 0:
+                  break
+              time.sleep(min(10.0, remaining))
 
           print(
               f"::error::Timed out after 600s waiting for workflow runs / commit statuses on {tap_repo}#{pr_number} ({head_sha}).",
@@ -1251,7 +1313,7 @@ jobs:
           MERGED="false"
           PR_STATE=""
           for _attempt in $(seq 1 60); do
-            STATUS_LINE="$(gh api "repos/${TAP_REPO}/pulls/${PR_NUMBER}" --jq '[(.merged // false), (.state // "")] | @tsv')"
+            STATUS_LINE="$(timeout 30 gh api "repos/${TAP_REPO}/pulls/${PR_NUMBER}" --jq '[(.merged // false), (.state // "")] | @tsv')"
             IFS=$'\t' read -r MERGED PR_STATE <<< "$STATUS_LINE"
             if [ "$MERGED" = "true" ]; then
               echo "Confirmed ${TAP_REPO}#${PR_NUMBER} is MERGED."
@@ -1269,7 +1331,7 @@ jobs:
             exit 1
           fi
 
-          gh api -X DELETE "repos/${TAP_REPO}/git/refs/heads/${BRANCH}" >/dev/null 2>&1 || true
+          timeout 30 gh api -X DELETE "repos/${TAP_REPO}/git/refs/heads/${BRANCH}" >/dev/null 2>&1 || true
 
   promote-main-and-tag:
     needs: [prepare-and-build, commit-bump, publish-pypi, update-homebrew]

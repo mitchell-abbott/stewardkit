@@ -6,15 +6,17 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/clear-maintenance-nits` | Dec 12, 2026, 6:40 PM CT | In progress (ready for Round 1 frozen sweep) | Round 1 frozen Code Review + Security Audit (targeting `main`) |
+| `chore/clear-maintenance-nits` | Dec 12, 2026, 6:40 PM CT | Round 2 class fixes in progress (pre-commit fix-verification triage next) | Pre-commit fix-verification triage → Round 2 fresh Security + Performance re-audits (targeting `main`) |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Clear Maintenance Nits, `client-id` App Migration, Regression Tests, & Docs Sync (Dec 12, 2026, 6:48 PM CT):** Cleared all five maintenance nits across `scripts/bump_version.py` (rejecting bump-only flags with `--check`/`--extract-notes`, strict `\n` splitting via `_split_lf_lines`, TOML 1.0 four/five-quote multiline closers, and indentation-preserving `_trim_changelog_body`), `.github/workflows/sync-release.yml` (migrating `RELEASE_APP_ID` → `RELEASE_CLIENT_ID` with `client-id:` and deferring write-token minting until `prepare_rebase` confirms `needs_push == 'true'`), and `.github/workflows/release.yml` (migrating `RELEASE_APP_ID`/`HOMEBREW_TAP_APP_ID` → `RELEASE_CLIENT_ID`/`HOMEBREW_TAP_CLIENT_ID` with `client-id:`, `.rstrip('\r\n')` + EOL-equality checks on `uv.lock`, deferring `update-homebrew` write-token minting until `prepare_formula` confirms an update is needed, single-quoted Python heredoc REST waiter with `?per_page=100` statuses, paginated `actions/runs`, transient 5xx/network retries, failed-run progress/timeout diagnostics, null-safe `--jq` filters, and post-`.merged == true` branch deletion); added regression tests in `tests/test_bump_version.py`, archived all five resolved nits into `docs/nits/archive/`, and synced `CONTRIBUTING.md`, `docs/how-it-works.md`, `docs/tests.md`, and `docs/findings.md`.
+- **Round 1 Frozen Review Sweep (`f4b750d`, Dec 12, 2026, 6:58 PM CT):** Parallel read-only Code Review (`PASS — 0 Bar findings`), Security Audit (`SEC-1` [Low]: `0 Critical | 0 High | 0 Medium | 1 Low`), and Performance Audit (`PERF-1` [Medium]: `0 Critical | 0 High | 1 Medium | 0 Low`) → Independent Triage (`agency-reality-checker`: `2 Keep | 0 Open Follow-Up | 0 Drop`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | No findings logged yet (awaiting Round 1 frozen sweep). |
+| `PERF-1` | Keep | Bug (Performance) | Fixing (Round 2) | Enforce a 600s monotonic wall-clock deadline with bounded per-call `gh api` timeouts in the `update-homebrew` REST waiter (retrying transient 5xx, network, and timeout errors within the remaining budget, bounding sibling read-only/cleanup `gh api` calls with 30s timeouts, logging pending and failed workflow run counts in progress updates, and always printing failed runs on 600s timeout diagnostics). |
+| `SEC-1` | Keep | Safety bypass | Fixing (Round 2) | Fail closed in the `update-homebrew` REST waiter if the 20-page `actions/runs` pagination cap is exceeded (refusing to merge on incomplete check results) and validate the commit-status payload fail-closed (`statuses` type check and `failure`/`error` handling even when `total_count` is omitted or `0`). |
 
 ## Completed Branches
 
