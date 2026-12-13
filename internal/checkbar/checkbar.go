@@ -1646,9 +1646,11 @@ func parsePorcelainUntrackedZ(raw, repoSubpath string, caseInsensitive bool) []p
 	return untracked
 }
 
-// parsePorcelainDivergentZ extracts non-exempt paths where the staged index (X)
-// and working tree (Y) diverge (e.g., AD, MM, MD, AM, RM, RD), so staged or
-// unstaged secrets cannot hide behind index/working-tree divergence.
+// parsePorcelainDivergentZ extracts non-exempt tracked paths where the working
+// tree (Y) diverges from the index (y != ' ', including " M", " D", " T",
+// unborn " A", "AD", "MM", "MD", "AM", "RM", "RD"), while skipping untracked
+// ("??"), ignored ("!!"), and non-divergent staged entries (y == ' ', e.g.,
+// "A ", "M ") so normal staged files are never double-diffed.
 func parsePorcelainDivergentZ(
 	raw, repoSubpath string,
 	exemptPatterns []string,
@@ -1673,7 +1675,7 @@ func parsePorcelainDivergentZ(
 			}
 		}
 		x, y := xy[0], xy[1]
-		if x == ' ' || x == '?' || x == '!' || y == ' ' {
+		if x == '?' || x == '!' || y == ' ' {
 			continue
 		}
 		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
@@ -1849,8 +1851,10 @@ func collectGitPrescreenInputs(
 		seenRel[r] = true
 	}
 
-	// Close staged-index vs. working-tree divergence blind spots (e.g. AD, MM, unborn AM)
-	// strictly scoped to divergent paths so normal A /M  files are never double-diffed.
+	// Close index vs. working-tree divergence blind spots for any tracked entry
+	// where y != ' ' (including " M", " D", " T", unborn " A", "AD", "MM", "AM"),
+	// strictly scoped to divergent paths so normal staged "A "/"M " files (y == ' ')
+	// are never double-diffed.
 	divergent := parsePorcelainDivergentZ(gctx.porcelainRaw, gctx.repoSubpath, exemptPatterns, gctx.caseInsensitive)
 	if len(divergent) > 0 {
 		divArgs := []string{
