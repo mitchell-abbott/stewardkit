@@ -36,8 +36,6 @@ jobs:
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,16 +43,11 @@ jobs:
           ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          enable-cache: true
-
-      - name: Install Python 3.12
-        run: uv python install 3.12
-
-      - name: Sync dependencies
-        run: uv sync --frozen --no-dev
+          go-version-file: go.mod
+          cache: true
 
       - name: Sync nits to GitHub Issues
         shell: bash
@@ -71,4 +64,4 @@ jobs:
           if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
             args+=(--dry-run)
           fi
-          uv run --no-sync stewardkit "${args[@]}"
+          go run ./cmd/stewardkit "${args[@]}"

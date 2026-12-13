@@ -149,89 +149,12 @@ func TestStage4CheckBarCLIBehaviorAndSanitization(t *testing.T) {
 	}
 }
 
-func assertCheckBarParity(
-	t *testing.T,
-	label string,
-	pyBin string,
-	pyEnv []string,
-	goArgs []string,
-	pyArgs []string,
-	realGoRepo string,
-	realPyRepo string,
-	wantCode int,
-) {
-	t.Helper()
-
-	// JSON parity
-	goJSONArgs := append(append([]string{}, goArgs...), "--json")
-	pyJSONArgs := append(append([]string{}, pyArgs...), "--json")
-	goCode, goOut, goErr := runCLI(t, nil, goJSONArgs...)
-	pyCode, pyOut, pyErr := runPythonCLI(t, pyBin, pyEnv, pyJSONArgs...)
-	if goCode != wantCode || pyCode != wantCode {
-		t.Fatalf("[%s --json] exit codes: Go=%d Py=%d want=%d\nGo out=%s err=%s\nPy out=%s err=%s",
-			label, goCode, pyCode, wantCode, goOut, goErr, pyOut, pyErr)
-	}
-	normGo := goOut
-	normPy := pyOut
-	if realGoRepo != "" && realPyRepo != "" {
-		normGo = normalizeJSONPaths(goOut, realGoRepo, "<REPO>")
-		normPy = normalizeJSONPaths(pyOut, realPyRepo, "<REPO>")
-	}
-	assertJSONParity(t, label+" --json", normGo, normPy)
-
-	// Human parity
-	goCode, goHuman, goErr := runCLI(t, nil, goArgs...)
-	pyCode, pyHuman, pyErr := runPythonCLI(t, pyBin, pyEnv, pyArgs...)
-	if goCode != wantCode || pyCode != wantCode {
-		t.Fatalf("[%s human] exit codes: Go=%d Py=%d want=%d\nGo out=%s err=%s\nPy out=%s err=%s",
-			label, goCode, pyCode, wantCode, goHuman, goErr, pyHuman, pyErr)
-	}
-	if realGoRepo != "" && realPyRepo != "" {
-		goHuman = strings.ReplaceAll(goHuman, realGoRepo, "<REPO>")
-		pyHuman = strings.ReplaceAll(pyHuman, realPyRepo, "<REPO>")
-		goErr = strings.ReplaceAll(goErr, realGoRepo, "<REPO>")
-		pyErr = strings.ReplaceAll(pyErr, realPyRepo, "<REPO>")
-	}
-	if goHuman != pyHuman || goErr != pyErr {
-		t.Errorf("[%s human] mismatch!\n--- Go stdout ---\n%s--- Py stdout ---\n%s--- Go stderr ---\n%q\n--- Py stderr ---\n%q",
-			label, goHuman, pyHuman, goErr, pyErr)
-	}
-}
-
-func TestStage4GoVsPythonGoldenParity(t *testing.T) {
-	repoRoot := findRepoRootForParity(t)
-	pyBin := filepath.Join(repoRoot, ".venv", "bin", "stewardkit")
-	if _, err := os.Stat(pyBin); err != nil {
-		t.Skipf("skipping Stage 4 Go-vs-Python golden parity test: %s not found", pyBin)
-	}
-
-	// Isolate XDG_CONFIG_HOME & XDG_STATE_HOME in a dedicated temp dir for both Go and Python.
-	xdgDir := t.TempDir()
+func TestStage4RichCheckBarGatesAndModes(t *testing.T) {
+	t.Parallel()
 	cleanHome := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", xdgDir)
-	t.Setenv("XDG_STATE_HOME", xdgDir)
-	pyEnv := append(sanitizedEnvWithoutXDG(t), "XDG_CONFIG_HOME="+xdgDir, "XDG_STATE_HOME="+xdgDir)
 
 	// -------------------------------------------------------------------------
-	// 1. Real stewardkit repository (`--base go-migration`): exact exit, JSON, AND human parity!
-	// -------------------------------------------------------------------------
-	goCode, goOut, goErr := runCLI(t, nil, "check-bar", repoRoot, "--base", "go-migration", "--home", cleanHome, "--json")
-	pyCode, pyOut, pyErr := runPythonCLI(t, pyBin, pyEnv, "check-bar", repoRoot, "--base", "go-migration", "--home", cleanHome, "--json")
-	if goCode != pyCode {
-		t.Fatalf("[dogfood check-bar --base go-migration --json] exit mismatch: Go=%d (%s %s) Py=%d (%s %s)",
-			goCode, goOut, goErr, pyCode, pyOut, pyErr)
-	}
-	assertJSONParity(t, "dogfood repo check-bar --base go-migration --json", goOut, pyOut)
-
-	goCode, goHuman, goErr := runCLI(t, nil, "check-bar", repoRoot, "--base", "go-migration", "--home", cleanHome)
-	pyCode, pyHuman, pyErr := runPythonCLI(t, pyBin, pyEnv, "check-bar", repoRoot, "--base", "go-migration", "--home", cleanHome)
-	if goCode != pyCode || goHuman != pyHuman || goErr != pyErr {
-		t.Errorf("[dogfood check-bar --base go-migration human] mismatch!\nGo=(%d, %q, %q)\nPy=(%d, %q, %q)",
-			goCode, goHuman, goErr, pyCode, pyHuman, pyErr)
-	}
-
-	// -------------------------------------------------------------------------
-	// 2. Rich Git Fixture Repo (Project Mode): EVERY gate & flag
+	// 1. Rich Git Fixture Repo (Project Mode): EVERY gate & flag
 	// -------------------------------------------------------------------------
 	fixtureRepo := filepath.Join(t.TempDir(), "rich_project")
 	realFixtureRepo, _ := filepath.EvalSymlinks(filepath.Dir(fixtureRepo))
@@ -257,30 +180,28 @@ func TestStage4GoVsPythonGoldenParity(t *testing.T) {
 	runGitFixture(t, fixtureRepo, "commit", "-m", "initial commit")
 	runGitFixture(t, fixtureRepo, "checkout", "-b", "feat/rich-check-bar")
 
-	// 2a. Clean feature branch (PASS, exit 0)
-	assertCheckBarParity(
-		t, "rich clean branch", pyBin, pyEnv,
-		[]string{"check-bar", fixtureRepo, "--home", cleanHome},
-		[]string{"check-bar", fixtureRepo, "--home", cleanHome},
-		"", "", 0,
-	)
+	// 1a. Clean feature branch (PASS, exit 0)
+	code, out, errOut := runCLI(t, nil, "check-bar", fixtureRepo, "--home", cleanHome, "--json")
+	if code != 0 {
+		t.Fatalf("clean branch check-bar failed (code=%d): out=%s err=%s", code, out, errOut)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil || payload["ok"] != true {
+		t.Fatalf("expected ok=true clean branch payload, got %s", out)
+	}
 
-	// 2b. Protected file edited: FAIL (exit 1) vs --allow-protected PASS (exit 0)
+	// 1b. Protected file edited: FAIL (exit 1) vs --allow-protected PASS (exit 0)
 	writeFixtureFile(t, fixtureRepo, "config/policy.toml", "rule = 2\n")
-	assertCheckBarParity(
-		t, "rich protected file FAIL", pyBin, pyEnv,
-		[]string{"check-bar", fixtureRepo, "--home", cleanHome},
-		[]string{"check-bar", fixtureRepo, "--home", cleanHome},
-		"", "", 1,
-	)
-	assertCheckBarParity(
-		t, "rich protected file --allow-protected PASS", pyBin, pyEnv,
-		[]string{"check-bar", fixtureRepo, "--allow-protected", "--home", cleanHome},
-		[]string{"check-bar", fixtureRepo, "--allow-protected", "--home", cleanHome},
-		"", "", 0,
-	)
+	code, out, _ = runCLI(t, nil, "check-bar", fixtureRepo, "--home", cleanHome, "--json")
+	if code != 1 {
+		t.Fatalf("protected file edit expected exit 1, got %d (%s)", code, out)
+	}
+	code, out, errOut = runCLI(t, nil, "check-bar", fixtureRepo, "--allow-protected", "--home", cleanHome, "--json")
+	if code != 0 {
+		t.Fatalf("--allow-protected expected exit 0, got %d (out=%s err=%s)", code, out, errOut)
+	}
 
-	// 2c. Doc-reader violations (Python + JS + Go)
+	// 1c. Doc-reader violations (Python + JS + Go)
 	writeFixtureFile(t, fixtureRepo, "tests/test_py_reader.py",
 		"from pathlib import Path\ndef test_reads_readme():\n    assert Path('README.md').read_text()\n",
 	)
@@ -291,60 +212,99 @@ func TestStage4GoVsPythonGoldenParity(t *testing.T) {
 		"package svc\nimport (\"os\"; \"testing\")\nfunc TestReadsDoc(t *testing.T) { _, _ = os.ReadFile(\"AGENTS.md\") }\n",
 	)
 
-	// 2d. Concrete test figure in docs/tests.md (backtick-escaped ignored, bare figure flagged)
+	// 1d. Concrete test figure in docs/tests.md (backtick-escaped ignored, bare figure flagged)
 	writeFixtureFile(t, fixtureRepo, "docs/tests.md",
 		"# Tests\n\n### tests/test_app.py\n\n"+
 			"- `test_add`: Ignores `$99.00` in backticks, but flags $142.50 and expects 42 on 2026-03-15.\n",
 	)
 
-	// 2e. Secret token + PEM private key in diff (constructed via concatenation)
+	// 1e. Secret token + PEM private key in diff (constructed via concatenation)
 	fakeToken := "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	fakePEM := "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END " + "RSA PRIVATE KEY-----\n"
 	writeFixtureFile(t, fixtureRepo, "src/secrets_sample.py",
 		"API_KEY = \""+fakeToken+"\"\nKEY_PEM = \"\"\"\n"+fakePEM+"\"\"\"\n",
 	)
 
-	// 2f. PEP 701 f-string violation with requires-python = ">=3.11"
+	// 1f. PEP 701 f-string violation with requires-python = ">=3.11"
 	writeFixtureFile(t, fixtureRepo, "src/compat_bad.py",
 		"def fmt(d):\n    return f\"{d[\"k\"]}\"\n",
 	)
 
-	// Commit protected + doc-readers + secrets + pep701; leave untracked perf file for synthetic diff!
+	// Commit protected + doc-readers + secrets + pep701; leave untracked perf file for synthetic diff
 	runGitFixture(t, fixtureRepo, "add", ".")
 	runGitFixture(t, fixtureRepo, "commit", "-m", "trigger all bar gates and prescreens")
 
-	// 2g. Advisory perf_prescreen warning on untracked file (synthetic diff!)
+	// 1g. Advisory perf_prescreen warning on untracked file (synthetic diff)
 	writeFixtureFile(t, fixtureRepo, "src/untracked_hot.py",
 		"import re\nREDOS = re.compile(r\"(a+)+\")\n",
 	)
 
 	// Full run with every gate + secret_scan + python_compat + untracked perf_prescreen firing
-	assertCheckBarParity(
-		t, "rich all gates + prescreens firing", pyBin, pyEnv,
-		[]string{"check-bar", fixtureRepo, "--home", cleanHome},
-		[]string{"check-bar", fixtureRepo, "--home", cleanHome},
-		"", "", 1,
-	)
-
-	// Verify secret redaction in both JSON and human output
-	_, fullJSON, _ := runCLI(t, nil, "check-bar", fixtureRepo, "--home", cleanHome, "--json")
+	code, fullJSON, _ := runCLI(t, nil, "check-bar", fixtureRepo, "--home", cleanHome, "--json")
+	if code != 1 {
+		t.Fatalf("all gates firing expected exit 1, got %d (%s)", code, fullJSON)
+	}
 	if strings.Contains(fullJSON, fakeToken) {
 		t.Errorf("check-bar --json leaked raw secret token!")
 	}
+	var fullPayload map[string]any
+	if err := json.Unmarshal([]byte(fullJSON), &fullPayload); err != nil {
+		t.Fatalf("invalid full check-bar JSON: %v\n%s", err, fullJSON)
+	}
+	if fullPayload["ok"] != false {
+		t.Errorf("expected ok=false when gates fail")
+	}
+	for _, listKey := range []string{"protected_violations", "doc_readers", "figure_violations", "prescreen_findings"} {
+		if items, ok := fullPayload[listKey].([]any); !ok || len(items) == 0 {
+			t.Errorf("expected non-empty %s in full check-bar JSON, got %v", listKey, fullPayload[listKey])
+		}
+	}
+	seenChecks := make(map[string]bool)
+	for _, raw := range fullPayload["checks"].([]any) {
+		if m, ok := raw.(map[string]any); ok {
+			if name, ok := m["name"].(string); ok {
+				seenChecks[name] = true
+			}
+		}
+	}
+	for _, wantCheck := range []string{"secret_scan", "python_compat", "perf_prescreen"} {
+		if !seenChecks[wantCheck] {
+			t.Errorf("expected %q in full check-bar checks, got %v", wantCheck, seenChecks)
+		}
+	}
 
-	// 2h. --no-prescreens toggle (still fails on protected/doc_readers/figures, but omits prescreen checks)
-	assertCheckBarParity(
-		t, "rich --no-prescreens", pyBin, pyEnv,
-		[]string{"check-bar", fixtureRepo, "--no-prescreens", "--home", cleanHome},
-		[]string{"check-bar", fixtureRepo, "--no-prescreens", "--home", cleanHome},
-		"", "", 1,
-	)
+	// Verify human output also redacts secret token
+	code, fullHuman, _ := runCLI(t, nil, "check-bar", fixtureRepo, "--home", cleanHome)
+	if code != 1 {
+		t.Fatalf("all gates human expected exit 1, got %d", code)
+	}
+	if strings.Contains(fullHuman, fakeToken) {
+		t.Errorf("check-bar human output leaked raw secret token!")
+	}
+
+	// 1h. --no-prescreens toggle omits prescreen checks while still failing Bar gates
+	code, noPreJSON, _ := runCLI(t, nil, "check-bar", fixtureRepo, "--no-prescreens", "--home", cleanHome, "--json")
+	if code != 1 {
+		t.Fatalf("--no-prescreens expected exit 1, got %d (%s)", code, noPreJSON)
+	}
+	var noPrePayload map[string]any
+	if err := json.Unmarshal([]byte(noPreJSON), &noPrePayload); err != nil {
+		t.Fatal(err)
+	}
+	if items, ok := noPrePayload["prescreen_findings"].([]any); ok && len(items) != 0 {
+		t.Errorf("--no-prescreens should omit prescreen_findings, got %v", items)
+	}
+	for _, raw := range noPrePayload["checks"].([]any) {
+		if m, ok := raw.(map[string]any); ok {
+			if name, _ := m["name"].(string); name == "secret_scan" || name == "python_compat" || name == "perf_prescreen" {
+				t.Errorf("--no-prescreens should omit check %q", name)
+			}
+		}
+	}
 
 	// -------------------------------------------------------------------------
-	// 3. Global Mode (git repo without .stewardkit.toml), Non-Git Directory, and Excluded Mode
+	// 2. Global Mode (git repo without .stewardkit.toml), Non-Git Directory, and Excluded Mode
 	// -------------------------------------------------------------------------
-
-	// 3a. Global Mode (git repo without .stewardkit.toml)
 	globalGitRepo := filepath.Join(t.TempDir(), "global_git")
 	initGitFixture(t, globalGitRepo, "main")
 	writeFixtureFile(t, globalGitRepo, "src/app.py", "def ok():\n    return 1\n")
@@ -356,24 +316,24 @@ func TestStage4GoVsPythonGoldenParity(t *testing.T) {
 	runGitFixture(t, globalGitRepo, "checkout", "-b", "feat/global")
 	writeFixtureFile(t, globalGitRepo, "src/untracked_perf.py", "import re\nPAT = re.compile(r\"(a+)+\")\n")
 
-	assertCheckBarParity(
-		t, "global mode git repo", pyBin, pyEnv,
-		[]string{"check-bar", globalGitRepo, "--home", cleanHome},
-		[]string{"check-bar", globalGitRepo, "--home", cleanHome},
-		"", "", 1,
-	)
+	code, gGitOut, _ := runCLI(t, nil, "check-bar", globalGitRepo, "--home", cleanHome, "--json")
+	if code != 1 {
+		t.Fatalf("global mode git repo with doc_reader expected exit 1, got %d (%s)", code, gGitOut)
+	}
+	var gGitPayload map[string]any
+	if err := json.Unmarshal([]byte(gGitOut), &gGitPayload); err != nil || gGitPayload["mode"] != "global" {
+		t.Errorf("unexpected global git payload: %s", gGitOut)
+	}
 
-	// 3b. Non-Git Directory (Global Mode, no git)
+	// 2b. Non-Git Directory (Global Mode, no git)
 	nonGitDir := filepath.Join(t.TempDir(), "plain_nongit")
 	writeFixtureFile(t, nonGitDir, "tests/test_clean.py", "def test_ok():\n    assert True\n")
-	assertCheckBarParity(
-		t, "non-git directory global mode", pyBin, pyEnv,
-		[]string{"check-bar", nonGitDir, "--home", cleanHome},
-		[]string{"check-bar", nonGitDir, "--home", cleanHome},
-		"", "", 0,
-	)
+	code, ngOut, ngErr := runCLI(t, nil, "check-bar", nonGitDir, "--home", cleanHome, "--json")
+	if code != 0 {
+		t.Fatalf("non-git global mode expected exit 0, got %d (out=%s err=%s)", code, ngOut, ngErr)
+	}
 
-	// 3c. Excluded Mode (fails closed with exit 1 and identical JSON error)
+	// 2c. Excluded Mode fails closed with exit 1
 	exclHome := t.TempDir()
 	exclDir := filepath.Join(t.TempDir(), "excluded_proj")
 	if err := os.MkdirAll(exclDir, 0o755); err != nil {
@@ -383,10 +343,8 @@ func TestStage4GoVsPythonGoldenParity(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("user-config init for excluded test failed: %d %s %s", code, initOut, initErr)
 	}
-	assertCheckBarParity(
-		t, "excluded mode", pyBin, pyEnv,
-		[]string{"check-bar", exclDir, "--home", exclHome},
-		[]string{"check-bar", exclDir, "--home", exclHome},
-		"", "", 1,
-	)
+	code, exclOut, _ := runCLI(t, nil, "check-bar", exclDir, "--home", exclHome, "--json")
+	if code != 1 || !strings.Contains(exclOut, `"ok": false`) {
+		t.Errorf("excluded mode check-bar expected exit 1 ok=false JSON, got code=%d out=%q", code, exclOut)
+	}
 }

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -594,408 +593,79 @@ func TestStage5DoctorSweepPrepDeliveryCleanupCLI(t *testing.T) {
 	}
 }
 
-var (
-	utcTimestampRE = regexp.MustCompile(`\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC`)
-	diskGBDetailRE = regexp.MustCompile(`\d+\.\d+ GB free`)
-)
+func TestStage5DoctorModesAndRuntimeCheck(t *testing.T) {
+	t.Parallel()
+	repoRoot := findRepoRoot(t)
+	docHome := makeTempDirResolved(t)
+	setupSkillsHome(t, docHome)
 
-func normalizeTimestamps(s string) string {
-	return utcTimestampRE.ReplaceAllString(s, "<TS>")
-}
+	code, out, errOut := runCLI(t, nil, "install-global", "--kit-root", repoRoot, "--home", docHome, "--harnesses", "claude", "--json")
+	if code != 0 {
+		t.Fatalf("install-global for doctor test failed: %d %s %s", code, out, errOut)
+	}
 
-func normalizeDoctorJSON(t *testing.T, raw string, repoPath string) string {
-	t.Helper()
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-		t.Fatalf("invalid doctor JSON: %v\n%s", err, raw)
+	assertDoctorMode := func(label, targetRepo, homeDir string, wantCode int) map[string]any {
+		t.Helper()
+		code, out, errOut := runCLI(t, nil, "doctor", targetRepo, "--kit-root", repoRoot, "--home", homeDir, "--min-free-disk-gb", "0", "--json")
+		if code != wantCode {
+			t.Fatalf("[%s] exit=%d, want %d (out=%s err=%s)", label, code, wantCode, out, errOut)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("[%s] invalid JSON: %v\n%s", label, err, out)
+		}
+		if len(payload) != 3 {
+			t.Errorf("[%s] expected 3 top-level keys (ok, repo, checks), got %d: %v", label, len(payload), payload)
+		}
+		checksRaw, ok := payload["checks"].([]any)
+		if !ok || len(checksRaw) == 0 {
+			t.Fatalf("[%s] expected non-empty checks array, got %v", label, payload["checks"])
+		}
+		foundRuntime := false
+		for _, item := range checksRaw {
+			m, _ := item.(map[string]any)
+			if m["name"] == "runtime" && m["status"] == "PASS" {
+				foundRuntime = true
+			}
+			if m["name"] == "python_version" {
+				t.Errorf("[%s] unexpected obsolete python_version check in Go binary doctor output", label)
+			}
+		}
+		if !foundRuntime {
+			t.Errorf("[%s] missing PASS runtime check in %s", label, out)
+		}
+		return payload
 	}
-	if r, ok := payload["repo"].(string); ok && repoPath != "" {
-		payload["repo"] = strings.ReplaceAll(r, repoPath, "<REPO>")
+
+	// Project Mode
+	projRepo := filepath.Join(makeTempDirResolved(t), "doc_proj")
+	setupProjectGitRepo(t, projRepo)
+	projPayload := assertDoctorMode("doctor project", projRepo, docHome, 0)
+	if projPayload["ok"] != true {
+		t.Errorf("doctor project ok = %v, want true", projPayload["ok"])
 	}
-	checksRaw, _ := payload["checks"].([]any)
-	normalizedChecks := make([]any, 0, len(checksRaw))
-	for _, item := range checksRaw {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		name, _ := m["name"].(string)
-		detail, _ := m["detail"].(string)
-		if repoPath != "" {
-			detail = strings.ReplaceAll(detail, repoPath, "<REPO>")
-		}
-		// Normalize only the host runtime check ("python_version" in Python v0.9.0 vs "runtime" in Go v1.0.0)
-		// and fluctuating live free-GB float decimals if disk check runs.
-		if name == "python_version" || name == "runtime" {
-			m["name"] = "runtime"
-			detail = "<HOST_RUNTIME>"
-		}
-		if name == "disk_space" {
-			detail = diskGBDetailRE.ReplaceAllString(detail, "<N.NN> GB free")
-		}
-		m["detail"] = detail
-		normalizedChecks = append(normalizedChecks, m)
+
+	// Global Mode
+	globalDir := makeTempDirResolved(t)
+	globalPayload := assertDoctorMode("doctor global", globalDir, docHome, 0)
+	if globalPayload["ok"] != true {
+		t.Errorf("doctor global ok = %v, want true", globalPayload["ok"])
 	}
-	payload["checks"] = normalizedChecks
-	out, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
+
+	// Excluded Mode
+	exclHome := makeTempDirResolved(t)
+	exclDir := filepath.Join(makeTempDirResolved(t), "doc_excl")
+	if err := os.MkdirAll(exclDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return string(out)
-}
-
-func TestStage5GoVsPythonGoldenParity(t *testing.T) {
-	repoRoot := findRepoRootForParity(t)
-	pyBin := filepath.Join(repoRoot, ".venv", "bin", "stewardkit")
-	if _, err := os.Stat(pyBin); err != nil {
-		t.Skipf("skipping Stage 5 Go-vs-Python golden parity test: %s not found", pyBin)
+	code, out, errOut = runCLI(t, nil, "user-config", "init", "--home", exclHome, "--exclude-path", exclDir, "--json")
+	if code != 0 {
+		t.Fatalf("user-config init for excluded doctor failed: %d %s %s", code, out, errOut)
 	}
-
-	xdgDir := makeTempDirResolved(t)
-	cleanHome := makeTempDirResolved(t)
-	setupSkillsHome(t, cleanHome)
-	t.Setenv("XDG_CONFIG_HOME", xdgDir)
-	t.Setenv("XDG_STATE_HOME", xdgDir)
-	pyEnv := append(sanitizedEnvWithoutXDG(t), "XDG_CONFIG_HOME="+xdgDir, "XDG_STATE_HOME="+xdgDir)
-
-	compareJSON := func(label string, goArgs, pyArgs []string, goRepo, pyRepo string, wantCode int, normTS bool) {
-		t.Helper()
-		goCode, goOut, goErr := runCLI(t, nil, goArgs...)
-		pyCode, pyOut, pyErr := runPythonCLI(t, pyBin, pyEnv, pyArgs...)
-		if goCode != wantCode || pyCode != wantCode {
-			t.Fatalf("[%s] exit codes: Go=%d Py=%d want=%d\nGo out=%s err=%s\nPy out=%s err=%s",
-				label, goCode, pyCode, wantCode, goOut, goErr, pyOut, pyErr)
-		}
-		normGo, normPy := goOut, pyOut
-		if goRepo != "" && pyRepo != "" {
-			normGo = normalizeJSONPaths(normGo, goRepo, "<REPO>")
-			normPy = normalizeJSONPaths(normPy, pyRepo, "<REPO>")
-		}
-		if normTS {
-			normGo = normalizeTimestamps(normGo)
-			normPy = normalizeTimestamps(normPy)
-		}
-		assertJSONParity(t, label, normGo, normPy)
+	exclPayload := assertDoctorMode("doctor excluded", exclDir, exclHome, 0)
+	if exclPayload["ok"] != true {
+		t.Errorf("doctor excluded ok = %v, want true", exclPayload["ok"])
 	}
-
-	compareHuman := func(label string, goArgs, pyArgs []string, goRepo, pyRepo string, wantCode int, normTS bool) {
-		t.Helper()
-		goCode, goOut, goErr := runCLI(t, nil, goArgs...)
-		pyCode, pyOut, pyErr := runPythonCLI(t, pyBin, pyEnv, pyArgs...)
-		if goCode != wantCode || pyCode != wantCode {
-			t.Fatalf("[%s human] exit codes: Go=%d Py=%d want=%d\nGo out=%s err=%s\nPy out=%s err=%s",
-				label, goCode, pyCode, wantCode, goOut, goErr, pyOut, pyErr)
-		}
-		normGo, normPy := goOut, pyOut
-		if goRepo != "" && pyRepo != "" {
-			normGo = strings.ReplaceAll(normGo, goRepo, "<REPO>")
-			normPy = strings.ReplaceAll(normPy, pyRepo, "<REPO>")
-			goErr = strings.ReplaceAll(goErr, goRepo, "<REPO>")
-			pyErr = strings.ReplaceAll(pyErr, pyRepo, "<REPO>")
-		}
-		if normTS {
-			normGo = normalizeTimestamps(normGo)
-			normPy = normalizeTimestamps(normPy)
-		}
-		if normGo != normPy || goErr != pyErr {
-			t.Errorf("[%s human] mismatch!\n--- Go stdout ---\n%s--- Py stdout ---\n%s--- Go stderr ---\n%q\n--- Py stderr ---\n%q",
-				label, normGo, normPy, goErr, pyErr)
-		}
-	}
-
-	// -------------------------------------------------------------------------
-	// 1. uninstall-repo (--dry-run --json & --remove-config --json)
-	// -------------------------------------------------------------------------
-	t.Run("uninstall-repo", func(t *testing.T) {
-		goRepo := filepath.Join(makeTempDirResolved(t), "uninst")
-		pyRepo := filepath.Join(makeTempDirResolved(t), "uninst")
-		setupProjectGitRepo(t, goRepo)
-		setupProjectGitRepo(t, pyRepo)
-
-		compareHuman("uninstall-repo --dry-run",
-			[]string{"uninstall-repo", goRepo, "--dry-run"},
-			[]string{"uninstall-repo", pyRepo, "--dry-run"},
-			goRepo, pyRepo, 0, false,
-		)
-		compareJSON("uninstall-repo --dry-run --json",
-			[]string{"uninstall-repo", goRepo, "--dry-run", "--json"},
-			[]string{"uninstall-repo", pyRepo, "--dry-run", "--json"},
-			goRepo, pyRepo, 0, false,
-		)
-		compareJSON("uninstall-repo --remove-config --json",
-			[]string{"uninstall-repo", goRepo, "--remove-config", "--json"},
-			[]string{"uninstall-repo", pyRepo, "--remove-config", "--json"},
-			goRepo, pyRepo, 0, false,
-		)
-	})
-
-	// -------------------------------------------------------------------------
-	// 2. skills (list, match query, match --from-diff)
-	// -------------------------------------------------------------------------
-	t.Run("skills", func(t *testing.T) {
-		repo := filepath.Join(makeTempDirResolved(t), "skills_parity")
-		setupProjectGitRepo(t, repo)
-		writeFixtureFile(t, repo, "src/auth.py", "def verify_jwt(token: str) -> bool:\n    return len(token) > 0\n")
-		runGitFixture(t, repo, "add", "src/auth.py")
-		runGitFixture(t, repo, "commit", "-m", "add auth")
-
-		compareHuman("skills list",
-			[]string{"skills", "list", repo, "--home", cleanHome},
-			[]string{"skills", "list", repo, "--home", cleanHome},
-			"", "", 0, false,
-		)
-		compareJSON("skills list --json",
-			[]string{"skills", "list", repo, "--home", cleanHome, "--json"},
-			[]string{"skills", "list", repo, "--home", cleanHome, "--json"},
-			"", "", 0, false,
-		)
-		compareJSON("skills list --include-managed --json",
-			[]string{"skills", "list", repo, "--home", cleanHome, "--include-managed", "--json"},
-			[]string{"skills", "list", repo, "--home", cleanHome, "--include-managed", "--json"},
-			"", "", 0, false,
-		)
-		compareHuman("skills match query",
-			[]string{"skills", "match", "backend", "api", "sql", "--repo", repo, "--home", cleanHome},
-			[]string{"skills", "match", "backend", "api", "sql", "--repo", repo, "--home", cleanHome},
-			"", "", 0, false,
-		)
-		compareJSON("skills match query --json",
-			[]string{"skills", "match", "backend", "api", "sql", "--repo", repo, "--home", cleanHome, "--json"},
-			[]string{"skills", "match", "backend", "api", "sql", "--repo", repo, "--home", cleanHome, "--json"},
-			"", "", 0, false,
-		)
-		compareHuman("skills match --from-diff",
-			[]string{"skills", "match", "--from-diff", "--base", "main", "--repo", repo, "--home", cleanHome},
-			[]string{"skills", "match", "--from-diff", "--base", "main", "--repo", repo, "--home", cleanHome},
-			"", "", 0, false,
-		)
-		compareJSON("skills match --from-diff --json",
-			[]string{"skills", "match", "--from-diff", "--base", "main", "--repo", repo, "--home", cleanHome, "--json"},
-			[]string{"skills", "match", "--from-diff", "--base", "main", "--repo", repo, "--home", cleanHome, "--json"},
-			"", "", 0, false,
-		)
-	})
-
-	// -------------------------------------------------------------------------
-	// 3. nits (add, archive --dry-run, archive)
-	// -------------------------------------------------------------------------
-	t.Run("nits", func(t *testing.T) {
-		goRepo := filepath.Join(makeTempDirResolved(t), "nits")
-		pyRepo := filepath.Join(makeTempDirResolved(t), "nits")
-		setupProjectGitRepo(t, goRepo)
-		setupProjectGitRepo(t, pyRepo)
-
-		compareJSON("nits add open --json",
-			[]string{"nits", "add", goRepo, "--category", "style", "--location", "src/app.py:1", "--note", "Keep open nit", "--status", "Open", "--home", cleanHome, "--json"},
-			[]string{"nits", "add", pyRepo, "--category", "style", "--location", "src/app.py:1", "--note", "Keep open nit", "--status", "Open", "--home", cleanHome, "--json"},
-			goRepo, pyRepo, 0, true,
-		)
-		compareJSON("nits add resolved --json",
-			[]string{"nits", "add", goRepo, "--category", "style", "--location", "src/app.py:2", "--note", "Done nit", "--status", "Resolved", "--home", cleanHome, "--json"},
-			[]string{"nits", "add", pyRepo, "--category", "style", "--location", "src/app.py:2", "--note", "Done nit", "--status", "Resolved", "--home", cleanHome, "--json"},
-			goRepo, pyRepo, 0, true,
-		)
-		compareJSON("nits archive --dry-run --json",
-			[]string{"nits", "archive", goRepo, "--dry-run", "--home", cleanHome, "--json"},
-			[]string{"nits", "archive", pyRepo, "--dry-run", "--home", cleanHome, "--json"},
-			goRepo, pyRepo, 0, false,
-		)
-		compareJSON("nits archive --json",
-			[]string{"nits", "archive", goRepo, "--home", cleanHome, "--json"},
-			[]string{"nits", "archive", pyRepo, "--home", cleanHome, "--json"},
-			goRepo, pyRepo, 0, false,
-		)
-	})
-
-	// -------------------------------------------------------------------------
-	// 4. findings (record, drop, complete, archive --dry-run, archive)
-	// -------------------------------------------------------------------------
-	t.Run("findings", func(t *testing.T) {
-		goRepo := filepath.Join(makeTempDirResolved(t), "findings")
-		pyRepo := filepath.Join(makeTempDirResolved(t), "findings")
-		setupProjectGitRepo(t, goRepo)
-		setupProjectGitRepo(t, pyRepo)
-
-		compareJSON("findings record --json",
-			[]string{"findings", "record", goRepo, "--id", "F-1", "--status", "Fixed", "--summary", "Fixed parser bug", "--triage", "Keep", "--bar", "Bug", "--step", "Round 1", "--home", cleanHome, "--json"},
-			[]string{"findings", "record", pyRepo, "--id", "F-1", "--status", "Fixed", "--summary", "Fixed parser bug", "--triage", "Keep", "--bar", "Bug", "--step", "Round 1", "--home", cleanHome, "--json"},
-			goRepo, pyRepo, 0, true,
-		)
-		compareJSON("findings drop --json",
-			[]string{"findings", "drop", goRepo, "--id", "F-2", "--reason", "Hypothetical edge case", "--summary", "Not real", "--home", cleanHome, "--json"},
-			[]string{"findings", "drop", pyRepo, "--id", "F-2", "--reason", "Hypothetical edge case", "--summary", "Not real", "--home", cleanHome, "--json"},
-			goRepo, pyRepo, 0, true,
-		)
-		compareJSON("findings complete --json",
-			[]string{"findings", "complete", goRepo, "--summary", "Clean sweep", "--merge-commit", "deadbeef", "--home", cleanHome, "--json"},
-			[]string{"findings", "complete", pyRepo, "--summary", "Clean sweep", "--merge-commit", "deadbeef", "--home", cleanHome, "--json"},
-			goRepo, pyRepo, 0, true,
-		)
-		compareJSON("findings archive --dry-run --json",
-			[]string{"findings", "archive", goRepo, "--dry-run", "--home", cleanHome, "--json"},
-			[]string{"findings", "archive", pyRepo, "--dry-run", "--home", cleanHome, "--json"},
-			goRepo, pyRepo, 0, true,
-		)
-	})
-
-	// -------------------------------------------------------------------------
-	// 5. doctor (Project + Global + Excluded modes)
-	// -------------------------------------------------------------------------
-	t.Run("doctor", func(t *testing.T) {
-		// Install global into isolated home so global_install check is identical & passing.
-		docHome := makeTempDirResolved(t)
-		setupSkillsHome(t, docHome)
-		code, out, errOut := runCLI(t, nil, "install-global", "--kit-root", repoRoot, "--home", docHome, "--harnesses", "claude", "--json")
-		if code != 0 {
-			t.Fatalf("install-global for doctor parity failed: %d %s %s", code, out, errOut)
-		}
-
-		checkDoctorMode := func(label, targetRepo, homeDir string) {
-			t.Helper()
-			goCode, goOut, goErr := runCLI(t, nil, "doctor", targetRepo, "--kit-root", repoRoot, "--home", homeDir, "--min-free-disk-gb", "0", "--json")
-			pyCode, pyOut, pyErr := runPythonCLI(t, pyBin, pyEnv, "doctor", targetRepo, "--kit-root", repoRoot, "--home", homeDir, "--min-free-disk-gb", "0", "--json")
-			if goCode != pyCode {
-				t.Fatalf("[%s] exit mismatch: Go=%d (%s %s) Py=%d (%s %s)", label, goCode, goOut, goErr, pyCode, pyOut, pyErr)
-			}
-			normGo := normalizeDoctorJSON(t, goOut, targetRepo)
-			normPy := normalizeDoctorJSON(t, pyOut, targetRepo)
-			assertJSONParity(t, label, normGo, normPy)
-		}
-
-		// Project Mode
-		projRepo := filepath.Join(makeTempDirResolved(t), "doc_proj")
-		setupProjectGitRepo(t, projRepo)
-		checkDoctorMode("doctor project --json", projRepo, docHome)
-
-		// Global Mode
-		globalDir := makeTempDirResolved(t)
-		checkDoctorMode("doctor global --json", globalDir, docHome)
-
-		// Excluded Mode
-		exclHome := makeTempDirResolved(t)
-		exclDir := filepath.Join(makeTempDirResolved(t), "doc_excl")
-		if err := os.MkdirAll(exclDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		code, out, errOut = runCLI(t, nil, "user-config", "init", "--home", exclHome, "--exclude-path", exclDir, "--json")
-		if code != 0 {
-			t.Fatalf("user-config init for excluded doctor failed: %d %s %s", code, out, errOut)
-		}
-		checkDoctorMode("doctor excluded --json", exclDir, exclHome)
-	})
-
-	// -------------------------------------------------------------------------
-	// 6. sweep-prep (diff mode + baseline mode + rendered Markdown bundles!)
-	// -------------------------------------------------------------------------
-	t.Run("sweep-prep", func(t *testing.T) {
-		repo := filepath.Join(makeTempDirResolved(t), "sweep_parity")
-		setupProjectGitRepo(t, repo)
-		writeFixtureFile(t, repo, "src/auth.py", "def verify_session(token: str) -> bool:\n    return token.startswith('ok_')\n")
-		runGitFixture(t, repo, "add", "src/auth.py")
-		runGitFixture(t, repo, "commit", "-m", "add auth session check")
-
-		outDir := makeTempDirResolved(t)
-		goBundle := filepath.Join(outDir, "go-handoff.md")
-		pyBundle := filepath.Join(outDir, "py-handoff.md")
-
-		goCode, goOut, goErr := runCLI(t, nil, "sweep-prep", repo, "--base", "main", "--grep", "verify_session", "--out", goBundle, "--home", cleanHome, "--json")
-		pyCode, pyOut, pyErr := runPythonCLI(t, pyBin, pyEnv, "sweep-prep", repo, "--base", "main", "--grep", "verify_session", "--out", pyBundle, "--home", cleanHome, "--json")
-		if goCode != 0 || pyCode != 0 {
-			t.Fatalf("sweep-prep --json exit codes: Go=%d (%s %s) Py=%d (%s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
-		}
-		assertJSONParity(t, "sweep-prep --json",
-			normalizeJSONPaths(goOut, goBundle, "<BUNDLE>"),
-			normalizeJSONPaths(pyOut, pyBundle, "<BUNDLE>"),
-		)
-
-		goMD, err := os.ReadFile(goBundle)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pyMD, err := os.ReadFile(pyBundle)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if string(goMD) != string(pyMD) {
-			t.Errorf("sweep-prep rendered handoff bundle Markdown differs between Go and Python!\n--- Go ---\n%s\n--- Py ---\n%s", string(goMD), string(pyMD))
-		}
-
-		// Baseline mode + rendered Markdown bundle!
-		goBaseBundle := filepath.Join(outDir, "go-baseline.md")
-		pyBaseBundle := filepath.Join(outDir, "py-baseline.md")
-
-		goCode, goOut, goErr = runCLI(t, nil, "sweep-prep", repo, "--baseline", "--max-bytes", "50000", "--out", goBaseBundle, "--home", cleanHome, "--json")
-		pyCode, pyOut, pyErr = runPythonCLI(t, pyBin, pyEnv, "sweep-prep", repo, "--baseline", "--max-bytes", "50000", "--out", pyBaseBundle, "--home", cleanHome, "--json")
-		if goCode != 0 || pyCode != 0 {
-			t.Fatalf("sweep-prep --baseline --json exit codes: Go=%d (%s %s) Py=%d (%s %s)", goCode, goOut, goErr, pyCode, pyOut, pyErr)
-		}
-		assertJSONParity(t, "sweep-prep --baseline --json",
-			normalizeJSONPaths(goOut, goBaseBundle, "<BUNDLE>"),
-			normalizeJSONPaths(pyOut, pyBaseBundle, "<BUNDLE>"),
-		)
-
-		goBaseMD, err := os.ReadFile(goBaseBundle)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pyBaseMD, err := os.ReadFile(pyBaseBundle)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if string(goBaseMD) != string(pyBaseMD) {
-			t.Errorf("sweep-prep --baseline rendered Markdown differs between Go and Python!\n--- Go ---\n%s\n--- Py ---\n%s", string(goBaseMD), string(pyBaseMD))
-		}
-	})
-
-	// -------------------------------------------------------------------------
-	// 7. check-delivery (--skip-ci --json)
-	// -------------------------------------------------------------------------
-	t.Run("check-delivery", func(t *testing.T) {
-		repo := filepath.Join(makeTempDirResolved(t), "delivery_parity")
-		setupProjectGitRepo(t, repo)
-		writeFixtureFile(t, repo, "src/app.py", "def add(a: int, b: int) -> int:\n    return a + b + 0\n")
-		runGitFixture(t, repo, "add", "src/app.py")
-		runGitFixture(t, repo, "commit", "-m", "clean change")
-
-		compareHuman("check-delivery --skip-ci",
-			[]string{"check-delivery", repo, "--skip-ci", "--home", cleanHome},
-			[]string{"check-delivery", repo, "--skip-ci", "--home", cleanHome},
-			"", "", 0, false,
-		)
-		compareJSON("check-delivery --skip-ci --json",
-			[]string{"check-delivery", repo, "--skip-ci", "--home", cleanHome, "--json"},
-			[]string{"check-delivery", repo, "--skip-ci", "--home", cleanHome, "--json"},
-			"", "", 0, false,
-		)
-	})
-
-	// -------------------------------------------------------------------------
-	// 8. cleanup (--dry-run --json & --json)
-	// -------------------------------------------------------------------------
-	t.Run("cleanup", func(t *testing.T) {
-		goRepo := filepath.Join(makeTempDirResolved(t), "clean")
-		pyRepo := filepath.Join(makeTempDirResolved(t), "clean")
-		setupProjectGitRepo(t, goRepo)
-		setupProjectGitRepo(t, pyRepo)
-		writeFixtureFile(t, goRepo, ".pytest_cache/v/cache/lastfailed", "{}\n")
-		writeFixtureFile(t, pyRepo, ".pytest_cache/v/cache/lastfailed", "{}\n")
-
-		compareHuman("cleanup --dry-run",
-			[]string{"cleanup", goRepo, "--dry-run", "--home", cleanHome},
-			[]string{"cleanup", pyRepo, "--dry-run", "--home", cleanHome},
-			goRepo, pyRepo, 0, false,
-		)
-		compareJSON("cleanup --dry-run --json",
-			[]string{"cleanup", goRepo, "--dry-run", "--home", cleanHome, "--json"},
-			[]string{"cleanup", pyRepo, "--dry-run", "--home", cleanHome, "--json"},
-			goRepo, pyRepo, 0, false,
-		)
-		compareJSON("cleanup --json",
-			[]string{"cleanup", goRepo, "--home", cleanHome, "--json"},
-			[]string{"cleanup", pyRepo, "--home", cleanHome, "--json"},
-			goRepo, pyRepo, 0, false,
-		)
-	})
 }
 
 func TestStage5DoctorKitRootValidationAndCycles(t *testing.T) {

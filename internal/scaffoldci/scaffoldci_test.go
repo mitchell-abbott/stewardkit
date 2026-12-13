@@ -1,16 +1,20 @@
 package scaffoldci
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -18,7 +22,10 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 )
 
-var pinnedSHAUsesRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}(?:\s+#.*)?$`)
+var (
+	pinnedSHAUsesRE    = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}(?:\s+#.*)?$`)
+	forbiddenLegacyRE  = regexp.MustCompile(`(?i)\b(uv|uvx|setup-uv|python|python3|pip|pip3)\b`)
+)
 
 func mustWriteProjectConfig(t *testing.T, repoRoot string, cfg *config.Config) {
 	t.Helper()
@@ -96,8 +103,8 @@ func extractRunBlocks(wf string) []runBlock {
 func assertWorkflowHardened(t *testing.T, wf string) {
 	t.Helper()
 	usesVals := extractUsesValues(wf)
-	if len(usesVals) < 2 {
-		t.Fatalf("expected >= 2 uses: entries, got %v", usesVals)
+	if len(usesVals) < 1 {
+		t.Fatalf("expected >= 1 uses: entries, got %v", usesVals)
 	}
 	for _, u := range usesVals {
 		if !pinnedSHAUsesRE.MatchString(u) {
@@ -106,6 +113,36 @@ func assertWorkflowHardened(t *testing.T, wf string) {
 	}
 	if !strings.Contains(wf, "persist-credentials: false") {
 		t.Error("missing persist-credentials: false")
+	}
+	if m := forbiddenLegacyRE.FindString(wf); m != "" {
+		t.Errorf("workflow contains forbidden legacy Python/uv token %q", m)
+	}
+	for _, want := range []string{
+		"curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2",
+		"curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2",
+		"--connect-timeout 15",
+		"--max-time 30",
+		"--max-time 120",
+		"--retry 3 --retry-delay 2",
+		"https://api.github.com/repos/${REPO}/releases/latest",
+		"https://github.com/${REPO}/releases/latest",
+		`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`,
+		"checksums.txt",
+		"sha256sum",
+		"--no-same-owner --no-same-permissions",
+		StewardKitRunnerBin,
+	} {
+		if !strings.Contains(wf, want) {
+			t.Errorf("hardened Go-binary workflow missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"| head",
+		"print; exit",
+	} {
+		if strings.Contains(wf, forbidden) {
+			t.Errorf("hardened workflow contains SIGPIPE-prone early-exit pipe %q", forbidden)
+		}
 	}
 
 	blocks := extractRunBlocks(wf)
@@ -164,7 +201,7 @@ func TestScaffoldCIDefaultWorkflowSecurityAndExactStructure(t *testing.T) {
 	strictText := string(strictBytes)
 	assertWorkflowHardened(t, strictText)
 
-	wantStrict := strings.Join([]string{
+	wantStrictLines := []string{
 		"name: StewardKit Checks",
 		"",
 		"on:",
@@ -191,20 +228,26 @@ func TestScaffoldCIDefaultWorkflowSecurityAndExactStructure(t *testing.T) {
 		"        with:",
 		"          persist-credentials: false",
 		"",
-		"      - name: Set up uv",
-		"        uses: " + PinnedSetupUVAction,
-		"        with:",
-		"          enable-cache: true",
+	}
+	wantStrictLines = append(wantStrictLines, renderInstallStewardKitStep()...)
+	wantStrictLines = append(wantStrictLines,
 		"",
 		"      - name: Check managed harness sync",
-		"        run: uvx stewardkit sync --check --json",
+		"        shell: bash",
+		"        run: |",
+		"          "+StewardKitRunnerBin+" sync --check --json",
 		"",
 		"      - name: Run doctor diagnostics",
-		"        run: uvx stewardkit doctor --allow-missing-specialists --json",
+		"        shell: bash",
+		"        run: |",
+		"          "+StewardKitRunnerBin+" doctor --allow-missing-specialists --json",
 		"",
 		"      - name: Check test-doc parity",
-		"        run: uvx stewardkit check-tests --json",
-	}, "\n") + "\n"
+		"        shell: bash",
+		"        run: |",
+		"          "+StewardKitRunnerBin+" check-tests --json",
+	)
+	wantStrict := strings.Join(wantStrictLines, "\n") + "\n"
 
 	if strictText != wantStrict {
 		t.Fatalf("strict CI workflow mismatch:\ngot:\n%s\nwant:\n%s", strictText, wantStrict)
@@ -232,10 +275,10 @@ func TestScaffoldCIDefaultWorkflowSecurityAndExactStructure(t *testing.T) {
 	}
 	stdText := string(stdBytes)
 	assertWorkflowHardened(t, stdText)
-	if !strings.Contains(stdText, "uvx stewardkit check-tests --doc-readers-only --json") {
+	if !strings.Contains(stdText, StewardKitRunnerBin+" check-tests --doc-readers-only --json") {
 		t.Fatalf("expected --doc-readers-only step in standard workflow:\n%s", stdText)
 	}
-	if strings.Contains(stdText, "run: uvx stewardkit check-tests --json") {
+	if strings.Contains(stdText, StewardKitRunnerBin+" check-tests --json") {
 		t.Fatalf("unexpected full check-tests step in standard workflow:\n%s", stdText)
 	}
 }
@@ -278,8 +321,7 @@ func TestScaffoldCIWithCheckBarAndSyncNits(t *testing.T) {
 		"PR_BASE_REF: ${{ github.event.pull_request.base.ref }}",
 		`DEFAULT_BASE_REF: "release/v2"`,
 		`BASE_BRANCH="${PR_BASE_REF:-$DEFAULT_BASE_REF}"`,
-		`uvx stewardkit check-bar --base "origin/${BASE_BRANCH}" --json`,
-		"enable-cache: true",
+		StewardKitRunnerBin + ` check-bar --base "origin/${BASE_BRANCH}" --json`,
 	} {
 		if !strings.Contains(ciText, want) {
 			t.Errorf("CI workflow missing %q", want)
@@ -296,7 +338,7 @@ func TestScaffoldCIWithCheckBarAndSyncNits(t *testing.T) {
 	nitsText := string(nitsBytes)
 	assertWorkflowHardened(t, nitsText)
 
-	wantNits := strings.Join([]string{
+	wantNitsLines := []string{
 		"name: Sync Nits to Issues",
 		"",
 		"on:",
@@ -340,10 +382,9 @@ func TestScaffoldCIWithCheckBarAndSyncNits(t *testing.T) {
 		"          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}",
 		"          persist-credentials: false",
 		"",
-		"      - name: Set up uv",
-		"        uses: " + PinnedSetupUVAction,
-		"        with:",
-		"          enable-cache: false",
+	}
+	wantNitsLines = append(wantNitsLines, renderInstallStewardKitStep()...)
+	wantNitsLines = append(wantNitsLines,
 		"",
 		"      - name: Sync nits to GitHub Issues",
 		"        shell: bash",
@@ -360,8 +401,9 @@ func TestScaffoldCIWithCheckBarAndSyncNits(t *testing.T) {
 		`          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then`,
 		"            args+=(--dry-run)",
 		"          fi",
-		`          uvx stewardkit "${args[@]}"`,
-	}, "\n") + "\n"
+		`          `+StewardKitRunnerBin+` "${args[@]}"`,
+	)
+	wantNits := strings.Join(wantNitsLines, "\n") + "\n"
 
 	if nitsText != wantNits {
 		t.Fatalf("sync-nits workflow mismatch:\ngot:\n%s\nwant:\n%s", nitsText, wantNits)
@@ -783,20 +825,22 @@ func TestScaffoldCIProjectModeSymlinksNonRegularAndOversized(t *testing.T) {
 	}
 }
 
-func TestRenderWorkflowsByteForByteSHA256Parity(t *testing.T) {
+func TestRenderWorkflowsDeterministicGoBinaryContract(t *testing.T) {
 	ciCases := []struct {
-		profile      string
-		parity       bool
-		docReaders   bool
-		withCheckBar bool
-		branch       string
-		wantLen      int
-		wantSHA256   string
+		profile         string
+		parity          bool
+		docReaders      bool
+		withCheckBar    bool
+		branch          string
+		wantFullTests   bool
+		wantDocReaders  bool
+		wantCheckBarCmd bool
 	}{
-		{"strict", true, true, false, "release/next", 1010, "384172da5a05a1e48cd3ee5c0b612e030776e700504db44dbad0b63de841bbda"},
-		{"standard", false, true, false, "main", 1007, "bcf4f0f0969338ec8cc76b07510682ef82d65fdca10130640598f695aacbf6a8"},
-		{"standard", false, true, true, "release/v2", 1299, "e706167fd736b5b6dfdc6d32864ea073feee2d522f6b6eaaeeb2936982f2c116"},
-		{"strict", true, true, true, "main", 1359, "f39f7740849b2769f81f1fb380ac29c3c6b777ae396a5d4b65c44e6ce1327f8f"},
+		{"strict", true, true, false, "release/next", true, false, false},
+		{"standard", false, true, false, "main", false, true, false},
+		{"standard", false, true, true, "release/v2", false, false, true},
+		{"strict", true, true, true, "main", true, false, true},
+		{"light", false, false, false, "main", false, false, false},
 	}
 	for _, tc := range ciCases {
 		cfg, err := config.DefaultConfigForProfile(tc.profile)
@@ -805,15 +849,32 @@ func TestRenderWorkflowsByteForByteSHA256Parity(t *testing.T) {
 		}
 		cfg.Bar.RequireTestsDocParity = tc.parity
 		cfg.Tests.CheckDocReaders = tc.docReaders
-		got, err := RenderCIWorkflow(cfg, tc.branch, tc.withCheckBar)
+		first, err := RenderCIWorkflow(cfg, tc.branch, tc.withCheckBar)
 		if err != nil {
 			t.Fatalf("RenderCIWorkflow(%+v) failed: %v", tc, err)
 		}
-		sum := sha256.Sum256([]byte(got))
-		gotHex := hex.EncodeToString(sum[:])
-		if len(got) != tc.wantLen || gotHex != tc.wantSHA256 {
-			t.Errorf("CI(%s,bar=%v,%s) mismatch: len=%d sha256=%s, want len=%d sha256=%s",
-				tc.profile, tc.withCheckBar, tc.branch, len(got), gotHex, tc.wantLen, tc.wantSHA256)
+		second, err := RenderCIWorkflow(cfg, tc.branch, tc.withCheckBar)
+		if err != nil {
+			t.Fatalf("RenderCIWorkflow second render(%+v) failed: %v", tc, err)
+		}
+		sum1 := sha256.Sum256([]byte(first))
+		sum2 := sha256.Sum256([]byte(second))
+		if hex.EncodeToString(sum1[:]) != hex.EncodeToString(sum2[:]) {
+			t.Errorf("CI(%s,bar=%v,%s) is non-deterministic", tc.profile, tc.withCheckBar, tc.branch)
+		}
+		assertWorkflowHardened(t, first)
+
+		hasFullTests := strings.Contains(first, StewardKitRunnerBin+" check-tests --json")
+		hasDocReaders := strings.Contains(first, StewardKitRunnerBin+" check-tests --doc-readers-only --json")
+		hasCheckBar := strings.Contains(first, StewardKitRunnerBin+` check-bar --base "origin/${BASE_BRANCH}" --json`)
+		if hasFullTests != tc.wantFullTests {
+			t.Errorf("CI(%+v) hasFullTests=%v, want %v", tc, hasFullTests, tc.wantFullTests)
+		}
+		if hasDocReaders != tc.wantDocReaders {
+			t.Errorf("CI(%+v) hasDocReaders=%v, want %v", tc, hasDocReaders, tc.wantDocReaders)
+		}
+		if hasCheckBar != tc.wantCheckBarCmd {
+			t.Errorf("CI(%+v) hasCheckBar=%v, want %v", tc, hasCheckBar, tc.wantCheckBarCmd)
 		}
 	}
 
@@ -822,14 +883,20 @@ func TestRenderWorkflowsByteForByteSHA256Parity(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Docs.NitsDir = "custom/nits-log"
-	gotNits, err := RenderSyncNitsWorkflow(cfg, "release/v2")
+	nits1, err := RenderSyncNitsWorkflow(cfg, "release/v2")
 	if err != nil {
 		t.Fatalf("RenderSyncNitsWorkflow failed: %v", err)
 	}
-	nitsSum := sha256.Sum256([]byte(gotNits))
-	if len(gotNits) != 2047 || hex.EncodeToString(nitsSum[:]) != "25fbd8ef8c3c16313ce7ca52968d889705d24cf591669dbfe566867514904020" {
-		t.Fatalf("NITS mismatch: len=%d sha256=%s", len(gotNits), hex.EncodeToString(nitsSum[:]))
+	nits2, err := RenderSyncNitsWorkflow(cfg, "release/v2")
+	if err != nil {
+		t.Fatalf("RenderSyncNitsWorkflow second render failed: %v", err)
 	}
+	nitsSum1 := sha256.Sum256([]byte(nits1))
+	nitsSum2 := sha256.Sum256([]byte(nits2))
+	if hex.EncodeToString(nitsSum1[:]) != hex.EncodeToString(nitsSum2[:]) {
+		t.Fatalf("RenderSyncNitsWorkflow is non-deterministic")
+	}
+	assertWorkflowHardened(t, nits1)
 }
 
 func TestValidateScaffoldCIPathsPropagatesSymlinkCheckErrors(t *testing.T) {
@@ -925,5 +992,158 @@ func TestValidateScaffoldCIPathsPropagatesSymlinkCheckErrors(t *testing.T) {
 	}
 	if _, err := ValidateScaffoldCIPaths(wfFileRepo, []string{CIWorkflowRel}); !errors.As(err, &scErr) || !strings.Contains(err.Error(), ".github/workflows exists and is not a directory") {
 		t.Fatalf("expected non-dir .github/workflows ScaffoldCIError, got %v", err)
+	}
+}
+
+func writeTestTarGz(t *testing.T, archivePath string, members []string) {
+	t.Helper()
+	f, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatalf("create %s: %v", archivePath, err)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+
+	for _, name := range members {
+		body := []byte("payload:" + name + "\n")
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(body)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("tar write %s: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close archive file: %v", err)
+	}
+}
+
+func TestInstallStepTarMemberCheckNoSigpipeAndRejectsDuplicates(t *testing.T) {
+	stepLines := renderInstallStewardKitStep()
+	stepText := strings.Join(stepLines, "\n")
+
+	// Verify all hardening flags and absence of early-exit pipes on the rendered install step.
+	for _, want := range []string{
+		"--proto-redir '=https'",
+		"--connect-timeout 15",
+		"--max-time 30",
+		"--max-time 120",
+		"--retry 3 --retry-delay 2",
+		"curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2",
+		"https://github.com/${REPO}/releases/latest",
+		"tar --no-same-owner --no-same-permissions -xzf",
+	} {
+		if !strings.Contains(stepText, want) {
+			t.Errorf("install step missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"| head", "print; exit"} {
+		if strings.Contains(stepText, forbidden) {
+			t.Errorf("install step must not contain %q", forbidden)
+		}
+	}
+
+	// Every curl command in the rendered step must enforce --proto-redir '=https'.
+	curlCount := 0
+	for _, line := range stepLines {
+		trimmed := strings.TrimSpace(line)
+		if strings.Contains(trimmed, "curl -") {
+			curlCount++
+			if !strings.Contains(trimmed, "--proto-redir '=https'") {
+				t.Errorf("curl invocation missing --proto-redir '=https': %s", trimmed)
+			}
+		}
+	}
+	if curlCount != 4 {
+		t.Fatalf("expected 4 curl invocations in install step, found %d", curlCount)
+	}
+
+	// Extract the exact rendered BIN_MEMBER inspection block from renderInstallStewardKitStep.
+	var binCheckLines []string
+	capturing := false
+	for _, line := range stepLines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, `BIN_MEMBER="`) {
+			capturing = true
+		}
+		if capturing {
+			binCheckLines = append(binCheckLines, trimmed)
+			if trimmed == "fi" {
+				break
+			}
+		}
+	}
+	if len(binCheckLines) < 4 {
+		t.Fatalf("failed to extract BIN_MEMBER check from renderInstallStewardKitStep: %v", binCheckLines)
+	}
+	binCheckSnippet := strings.Join(binCheckLines, "\n")
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	bashBin, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("bash unavailable: %v", err)
+	}
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skipf("tar unavailable: %v", err)
+	}
+
+	tmp := t.TempDir()
+
+	// Build a multi-member archive where stewardkit is first before LICENSE, README.md,
+	// and hundreds of additional entries so an early-exit awk/head would trigger SIGPIPE-141.
+	manyMembers := make([]string, 0, 260)
+	manyMembers = append(manyMembers, "stewardkit", "LICENSE", "README.md")
+	for i := 0; i < 250; i++ {
+		manyMembers = append(manyMembers, fmt.Sprintf("extra/padding_directory_name/member_%03d_long_filename.txt", i))
+	}
+	validArchive := "valid.tar.gz"
+	writeTestTarGz(t, filepath.Join(tmp, validArchive), manyMembers)
+
+	dotSlashArchive := "dotslash.tar.gz"
+	writeTestTarGz(t, filepath.Join(tmp, dotSlashArchive), []string{"./stewardkit", "./LICENSE", "./README.md"})
+
+	dupMixedArchive := "dup_mixed.tar.gz"
+	writeTestTarGz(t, filepath.Join(tmp, dupMixedArchive), []string{"stewardkit", "LICENSE", "./stewardkit", "README.md"})
+
+	dupExactArchive := "dup_exact.tar.gz"
+	writeTestTarGz(t, filepath.Join(tmp, dupExactArchive), []string{"stewardkit", "stewardkit", "LICENSE"})
+
+	missingArchive := "missing.tar.gz"
+	writeTestTarGz(t, filepath.Join(tmp, missingArchive), []string{"LICENSE", "README.md"})
+
+	runCheck := func(archiveName string) (string, error) {
+		script := fmt.Sprintf("set -euo pipefail\nSTAGE_DIR=%q\nARCHIVE=%q\n%s\nprintf '%%s' \"${BIN_MEMBER}\"\n", tmp, archiveName, binCheckSnippet)
+		cmd := exec.Command(bashBin, "-c", script)
+		out, runErr := cmd.CombinedOutput()
+		return string(out), runErr
+	}
+
+	if got, err := runCheck(validArchive); err != nil || got != "stewardkit" {
+		t.Fatalf("valid multi-member archive failed under bash -euo pipefail: got=%q err=%v", got, err)
+	}
+	if got, err := runCheck(dotSlashArchive); err != nil || got != "./stewardkit" {
+		t.Fatalf("./stewardkit archive failed under bash -euo pipefail: got=%q err=%v", got, err)
+	}
+	if got, err := runCheck(dupMixedArchive); err == nil {
+		t.Fatalf("expected duplicate (stewardkit + ./stewardkit) archive to fail closed, succeeded with %q", got)
+	}
+	if got, err := runCheck(dupExactArchive); err == nil {
+		t.Fatalf("expected duplicate (stewardkit + stewardkit) archive to fail closed, succeeded with %q", got)
+	}
+	if got, err := runCheck(missingArchive); err == nil {
+		t.Fatalf("expected archive missing stewardkit to fail closed, succeeded with %q", got)
 	}
 }

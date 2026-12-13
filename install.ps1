@@ -1,0 +1,733 @@
+<#
+.SYNOPSIS
+    StewardKit zero-tap Windows installer (amd64 and arm64).
+
+.DESCRIPTION
+    Downloads the StewardKit Windows release archive and checksums.txt over
+    TLS 1.2+, verifies the SHA-256 digest fail-closed, extracts stewardkit.exe,
+    installs it atomically into InstallDir, and optionally updates User PATH.
+
+.PARAMETER Version
+    Release version to install (e.g. v1.0.0 or 1.0.0). Defaults to latest
+    (or $env:STEWARDKIT_VERSION if set).
+
+.PARAMETER InstallDir
+    Destination directory for stewardkit.exe. Defaults to
+    "$env:LOCALAPPDATA\Programs\stewardkit\bin" (or $env:STEWARDKIT_INSTALL_DIR).
+
+.PARAMETER Repo
+    GitHub repository in owner/name format. Defaults to "mitchell-abbott/stewardkit".
+
+.PARAMETER NoPathUpdate
+    Skip adding InstallDir to the User PATH environment variable.
+
+.PARAMETER DryRun
+    Resolve platform, version, and URLs without downloading or modifying disk.
+#>
+[CmdletBinding()]
+param(
+    [string]$Version = "",
+    [string]$InstallDir = "",
+    [string]$Repo = "mitchell-abbott/stewardkit",
+    [switch]$NoPathUpdate,
+    [switch]$DryRun
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# Enforce TLS 1.2+ strictly on Windows PowerShell 5.1 (never OR with legacy protocols).
+$tlsProtocol = [Net.SecurityProtocolType]::Tls12
+if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
+    $tlsProtocol = $tlsProtocol -bor [Net.SecurityProtocolType]::Tls13
+}
+[Net.ServicePointManager]::SecurityProtocol = $tlsProtocol
+
+$RepoPattern = '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+$SemVerPattern = '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+$Sha256Pattern = '^[0-9a-f]{64}$'
+
+function Assert-ValidRepo {
+    param([Parameter(Mandatory = $true)][string]$Value)
+    if ($Value -cnotmatch $RepoPattern) {
+        throw "Invalid -Repo value '$Value'. Expected owner/name using [A-Za-z0-9._-]."
+    }
+    $parts = $Value.Split('/')
+    if ($parts.Length -ne 2 -or $parts[0] -eq '.' -or $parts[0] -eq '..' -or $parts[1] -eq '.' -or $parts[1] -eq '..') {
+        throw "Invalid -Repo value '$Value'. Repository segments cannot be '.' or '..'."
+    }
+}
+
+function Assert-ValidSemVer {
+    param([Parameter(Mandatory = $true)][string]$Value)
+    if ($Value -cnotmatch $SemVerPattern) {
+        throw "Invalid release version '$Value'. Expected SemVer vX.Y.Z or X.Y.Z."
+    }
+}
+
+function Assert-HttpsUri {
+    param([Parameter(Mandatory = $true)][string]$Url)
+    $parsed = $null
+    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$parsed)) {
+        throw "Invalid URL '$Url'."
+    }
+    if ($parsed.Scheme -cne 'https') {
+        throw "Refusing non-HTTPS URL '$($parsed.AbsoluteUri)'."
+    }
+    return $parsed
+}
+
+function Resolve-HttpsRedirectUri {
+    param(
+        [Parameter(Mandatory = $true)][System.Uri]$BaseUri,
+        [Parameter(Mandatory = $false)]$LocationHeader
+    )
+    if ($null -eq $LocationHeader) {
+        return @{ Outcome = 'Fatal'; Error = "HTTP redirect missing Location header from '$($BaseUri.AbsoluteUri)'." }
+    }
+    $locStr = if ($LocationHeader -is [System.Uri]) {
+        $LocationHeader.OriginalString
+    } else {
+        [string]$LocationHeader
+    }
+    if ([string]::IsNullOrWhiteSpace($locStr)) {
+        return @{ Outcome = 'Fatal'; Error = "HTTP redirect contained an empty Location header from '$($BaseUri.AbsoluteUri)'." }
+    }
+    $nextUri = $null
+    if (-not [System.Uri]::TryCreate($BaseUri, $locStr, [ref]$nextUri)) {
+        return @{ Outcome = 'Fatal'; Error = "HTTP redirect contained an invalid Location '$locStr' from '$($BaseUri.AbsoluteUri)'." }
+    }
+    if ($nextUri.Scheme -cne 'https') {
+        return @{ Outcome = 'Fatal'; Error = "Refusing non-HTTPS redirect from '$($BaseUri.AbsoluteUri)' to '$($nextUri.AbsoluteUri)'." }
+    }
+    return @{ Outcome = 'OK'; Uri = $nextUri }
+}
+
+function Get-UnwrappedException {
+    param([Parameter(Mandatory = $true)][System.Exception]$Exception)
+    $cur = $Exception
+    $depth = 0
+    while ($null -ne $cur.InnerException -and $depth -lt 16 -and (
+        $cur -is [System.Management.Automation.MethodInvocationException] -or
+        $cur -is [System.Reflection.TargetInvocationException] -or
+        $cur -is [System.AggregateException]
+    )) {
+        $cur = $cur.InnerException
+        $depth++
+    }
+    return $cur
+}
+
+function Test-TransientHttpException {
+    param([Parameter(Mandatory = $true)][System.Exception]$Exception)
+    $queue = New-Object 'System.Collections.Generic.Queue[System.Exception]'
+    $queue.Enqueue($Exception)
+    $visited = 0
+    while ($queue.Count -gt 0 -and $visited -lt 32) {
+        $cur = $queue.Dequeue()
+        $visited++
+        if ($null -eq $cur) {
+            continue
+        }
+        $typeName = $cur.GetType().FullName
+        if ($typeName -eq 'System.Net.Http.HttpRequestException' -or
+            $typeName -eq 'System.Threading.Tasks.TaskCanceledException' -or
+            $typeName -eq 'System.OperationCanceledException' -or
+            $typeName -eq 'System.TimeoutException' -or
+            ($cur -is [System.Net.WebException]) -or
+            ($cur -is [System.IO.IOException])) {
+            return $true
+        }
+        if ($cur -is [System.AggregateException] -and $null -ne $cur.InnerExceptions) {
+            foreach ($inner in $cur.InnerExceptions) {
+                if ($null -ne $inner) {
+                    $queue.Enqueue($inner)
+                }
+            }
+        }
+        if ($null -ne $cur.InnerException) {
+            $queue.Enqueue($cur.InnerException)
+        }
+    }
+    return $false
+}
+
+function Invoke-HttpsRequestOnce {
+    param(
+        [Parameter(Mandatory = $true)][System.Uri]$InitialUri,
+        [hashtable]$Headers = @{},
+        [string]$OutFile = "",
+        [int]$TimeoutSec = 30,
+        [int]$MaxRedirects = 5
+    )
+
+    $currentUri = $InitialUri
+
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $handler = $null
+        $client = $null
+        $cts = $null
+        try {
+            $handler = New-Object System.Net.Http.HttpClientHandler
+            $handler.AllowAutoRedirect = $false
+            $sslProtocols = [System.Security.Authentication.SslProtocols]::Tls12
+            if ([Enum]::IsDefined([System.Security.Authentication.SslProtocols], 'Tls13')) {
+                $sslProtocols = $sslProtocols -bor [System.Security.Authentication.SslProtocols]::Tls13
+            }
+            $handler.SslProtocols = $sslProtocols
+
+            $client = New-Object System.Net.Http.HttpClient($handler)
+            $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+            $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($TimeoutSec))
+
+            $httpGetMethod = New-Object System.Net.Http.HttpMethod('GET')
+            $headersReadOption = [Enum]::Parse(('System.Net.Http.HttpCompletionOption' -as [type]), 'ResponseHeadersRead')
+
+            for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
+                $request = $null
+                $response = $null
+                try {
+                    $request = New-Object System.Net.Http.HttpRequestMessage($httpGetMethod, $currentUri)
+                    foreach ($kv in $Headers.GetEnumerator()) {
+                        [void]$request.Headers.TryAddWithoutValidation([string]$kv.Key, [string]$kv.Value)
+                    }
+
+                    $response = $client.SendAsync(
+                        $request,
+                        $headersReadOption,
+                        $cts.Token
+                    ).GetAwaiter().GetResult()
+                    $statusCode = [int]$response.StatusCode
+
+                    if ($statusCode -eq 301 -or $statusCode -eq 302 -or $statusCode -eq 303 -or $statusCode -eq 307 -or $statusCode -eq 308) {
+                        $resolved = Resolve-HttpsRedirectUri -BaseUri $currentUri -LocationHeader $response.Headers.Location
+                        if ($resolved.Outcome -ne 'OK') {
+                            return $resolved
+                        }
+                        if ($hop -ge $MaxRedirects) {
+                            return @{ Outcome = 'Fatal'; Error = "Exceeded maximum redirect limit ($MaxRedirects) for '$($InitialUri.AbsoluteUri)'." }
+                        }
+                        $currentUri = $resolved.Uri
+                        continue
+                    }
+
+                    if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                        if (-not [string]::IsNullOrEmpty($OutFile)) {
+                            $inStream = $null
+                            $outStream = $null
+                            try {
+                                $inStream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                                $outStream = [System.IO.File]::Open(
+                                    $OutFile,
+                                    [System.IO.FileMode]::Create,
+                                    [System.IO.FileAccess]::Write,
+                                    [System.IO.FileShare]::None
+                                )
+                                $inStream.CopyToAsync($outStream, 81920, $cts.Token).GetAwaiter().GetResult()
+                                $outStream.Flush()
+                            } finally {
+                                if ($null -ne $outStream) { $outStream.Dispose() }
+                                if ($null -ne $inStream) { $inStream.Dispose() }
+                            }
+                            return @{ Outcome = 'OK'; Text = '' }
+                        }
+                        $inStream = $null
+                        $memStream = $null
+                        try {
+                            $inStream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                            $memStream = New-Object System.IO.MemoryStream
+                            $inStream.CopyToAsync($memStream, 81920, $cts.Token).GetAwaiter().GetResult()
+                            $memStream.Position = 0
+                            $reader = $null
+                            try {
+                                $reader = New-Object System.IO.StreamReader($memStream, [System.Text.Encoding]::UTF8, $true)
+                                $text = $reader.ReadToEnd()
+                                return @{ Outcome = 'OK'; Text = $text }
+                            } finally {
+                                if ($null -ne $reader) { $reader.Dispose() }
+                            }
+                        } finally {
+                            if ($null -ne $memStream) { $memStream.Dispose() }
+                            if ($null -ne $inStream) { $inStream.Dispose() }
+                        }
+                    }
+
+                    if ($statusCode -ge 500 -and $statusCode -le 599) {
+                        return @{ Outcome = 'Retry'; Error = "HTTP $statusCode from '$($currentUri.AbsoluteUri)'." }
+                    }
+                    return @{ Outcome = 'Fatal'; Error = "HTTP $statusCode from '$($currentUri.AbsoluteUri)'." }
+                } catch {
+                    if (Test-TransientHttpException -Exception $_.Exception) {
+                        $unwrapped = Get-UnwrappedException -Exception $_.Exception
+                        return @{ Outcome = 'Retry'; Error = "Network error requesting '$($currentUri.AbsoluteUri)': $($unwrapped.Message)" }
+                    }
+                    throw
+                } finally {
+                    if ($null -ne $response) { $response.Dispose() }
+                    if ($null -ne $request) { $request.Dispose() }
+                }
+            }
+        } finally {
+            if ($null -ne $cts) { $cts.Dispose() }
+            if ($null -ne $client) { $client.Dispose() }
+            if ($null -ne $handler) { $handler.Dispose() }
+        }
+        return @{ Outcome = 'Fatal'; Error = "Exceeded maximum redirect limit ($MaxRedirects) for '$($InitialUri.AbsoluteUri)'." }
+    }
+
+    # Windows PowerShell 5.1 (.NET Framework HttpWebRequest with explicit TLS 1.2+ and manual HTTPS redirects).
+    for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
+        $resp = $null
+        try {
+            $req = [System.Net.HttpWebRequest]([System.Net.WebRequest]::Create($currentUri))
+            $req.Method = 'GET'
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = $TimeoutSec * 1000
+            $req.ReadWriteTimeout = $TimeoutSec * 1000
+            foreach ($kv in $Headers.GetEnumerator()) {
+                $hdrName = [string]$kv.Key
+                $hdrValue = [string]$kv.Value
+                if ($hdrName -ieq 'User-Agent') {
+                    $req.UserAgent = $hdrValue
+                } elseif ($hdrName -ieq 'Accept') {
+                    $req.Accept = $hdrValue
+                } else {
+                    [void]$req.Headers.Add($hdrName, $hdrValue)
+                }
+            }
+
+            try {
+                $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+            } catch [System.Net.WebException] {
+                $webEx = Get-UnwrappedException -Exception $_.Exception
+                if ($webEx -is [System.Net.WebException] -and $null -ne $webEx.Response -and $webEx.Response -is [System.Net.HttpWebResponse]) {
+                    $resp = [System.Net.HttpWebResponse]$webEx.Response
+                } else {
+                    return @{ Outcome = 'Retry'; Error = "Network error requesting '$($currentUri.AbsoluteUri)': $($webEx.Message)" }
+                }
+            }
+
+            $statusCode = [int]$resp.StatusCode
+            if ($statusCode -eq 301 -or $statusCode -eq 302 -or $statusCode -eq 303 -or $statusCode -eq 307 -or $statusCode -eq 308) {
+                $resolved = Resolve-HttpsRedirectUri -BaseUri $currentUri -LocationHeader $resp.Headers['Location']
+                if ($resolved.Outcome -ne 'OK') {
+                    return $resolved
+                }
+                if ($hop -ge $MaxRedirects) {
+                    return @{ Outcome = 'Fatal'; Error = "Exceeded maximum redirect limit ($MaxRedirects) for '$($InitialUri.AbsoluteUri)'." }
+                }
+                $currentUri = $resolved.Uri
+                continue
+            }
+
+            if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                $respStream = $null
+                try {
+                    $respStream = $resp.GetResponseStream()
+                    if (-not [string]::IsNullOrEmpty($OutFile)) {
+                        $outStream = $null
+                        try {
+                            $outStream = [System.IO.File]::Open(
+                                $OutFile,
+                                [System.IO.FileMode]::Create,
+                                [System.IO.FileAccess]::Write,
+                                [System.IO.FileShare]::None
+                            )
+                            $respStream.CopyTo($outStream)
+                            $outStream.Flush()
+                        } finally {
+                            if ($null -ne $outStream) { $outStream.Dispose() }
+                        }
+                        return @{ Outcome = 'OK'; Text = '' }
+                    }
+                    $reader = $null
+                    try {
+                        $reader = New-Object System.IO.StreamReader($respStream, [System.Text.Encoding]::UTF8)
+                        $text = $reader.ReadToEnd()
+                        return @{ Outcome = 'OK'; Text = $text }
+                    } finally {
+                        if ($null -ne $reader) { $reader.Dispose() }
+                    }
+                } finally {
+                    if ($null -ne $respStream) { $respStream.Dispose() }
+                }
+            }
+
+            if ($statusCode -ge 500 -and $statusCode -le 599) {
+                return @{ Outcome = 'Retry'; Error = "HTTP $statusCode from '$($currentUri.AbsoluteUri)'." }
+            }
+            return @{ Outcome = 'Fatal'; Error = "HTTP $statusCode from '$($currentUri.AbsoluteUri)'." }
+        } catch [System.IO.IOException], [System.Net.WebException], [System.TimeoutException] {
+            $unwrapped = Get-UnwrappedException -Exception $_.Exception
+            return @{ Outcome = 'Retry'; Error = "Network error requesting '$($currentUri.AbsoluteUri)': $($unwrapped.Message)" }
+        } finally {
+            if ($null -ne $resp) { $resp.Dispose() }
+        }
+    }
+
+    return @{ Outcome = 'Fatal'; Error = "Exceeded maximum redirect limit ($MaxRedirects) for '$($InitialUri.AbsoluteUri)'." }
+}
+
+function Invoke-HttpsRequest {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [hashtable]$Headers = @{},
+        [string]$OutFile = "",
+        [int]$TimeoutSec = 30,
+        [int]$MaxAttempts = 3,
+        [int]$RetryDelaySec = 2
+    )
+
+    $initialUri = Assert-HttpsUri -Url $Uri
+    $lastError = "Request to '$Uri' failed."
+
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $result = Invoke-HttpsRequestOnce -InitialUri $initialUri -Headers $Headers -OutFile $OutFile -TimeoutSec $TimeoutSec
+        if ($result.Outcome -ceq 'OK') {
+            return $result.Text
+        }
+
+        if (-not [string]::IsNullOrEmpty($OutFile) -and (Test-Path -LiteralPath $OutFile)) {
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        }
+
+        $lastError = $result.Error
+        if ($result.Outcome -ceq 'Fatal' -or $attempt -ge $MaxAttempts) {
+            throw $lastError
+        }
+        Start-Sleep -Seconds $RetryDelaySec
+    }
+
+    throw $lastError
+}
+
+function Invoke-HttpsGetText {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [hashtable]$Headers = @{},
+        [int]$TimeoutSec = 30,
+        [int]$MaxAttempts = 3,
+        [int]$RetryDelaySec = 2
+    )
+    return Invoke-HttpsRequest -Uri $Uri -Headers $Headers -TimeoutSec $TimeoutSec -MaxAttempts $MaxAttempts -RetryDelaySec $RetryDelaySec
+}
+
+function Invoke-HttpsDownloadFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [hashtable]$Headers = @{},
+        [int]$TimeoutSec = 120,
+        [int]$MaxAttempts = 3,
+        [int]$RetryDelaySec = 2
+    )
+    [void](Invoke-HttpsRequest -Uri $Uri -Headers $Headers -OutFile $OutFile -TimeoutSec $TimeoutSec -MaxAttempts $MaxAttempts -RetryDelaySec $RetryDelaySec)
+}
+
+function Expand-StewardKitBinary {
+    param(
+        [Parameter(Mandatory = $true)][string]$ArchivePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = $null
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+        $matchedEntries = New-Object 'System.Collections.Generic.List[System.IO.Compression.ZipArchiveEntry]'
+
+        foreach ($entry in $zip.Entries) {
+            $fullName = $entry.FullName
+            if ([string]::IsNullOrEmpty($fullName) -or $fullName.IndexOf([char]0) -ge 0) {
+                throw "Archive contains an entry with an invalid empty or NUL path; refusing to extract."
+            }
+            if ($fullName.Contains('..') -or $fullName.StartsWith('/') -or $fullName.StartsWith('\') -or $fullName.Contains(':')) {
+                throw "Archive contains unsafe entry path '$fullName'; refusing to extract."
+            }
+
+            $isDir = $fullName.EndsWith('/') -or $fullName.EndsWith('\') -or [string]::IsNullOrEmpty($entry.Name)
+            if ($fullName -ceq 'stewardkit.exe') {
+                if ($isDir -or $entry.Length -le 0) {
+                    throw "Archive entry 'stewardkit.exe' is a directory or empty; refusing to install."
+                }
+                [void]$matchedEntries.Add($entry)
+            }
+        }
+
+        if ($matchedEntries.Count -ne 1) {
+            throw "Expected exactly 1 top-level 'stewardkit.exe' entry in archive, found $($matchedEntries.Count)."
+        }
+
+        $targetEntry = $matchedEntries[0]
+        $inStream = $null
+        $outStream = $null
+        try {
+            $inStream = $targetEntry.Open()
+            $outStream = [System.IO.File]::Open(
+                $DestinationPath,
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None
+            )
+            $inStream.CopyTo($outStream)
+            $outStream.Flush()
+        } finally {
+            if ($null -ne $outStream) { $outStream.Dispose() }
+            if ($null -ne $inStream) { $inStream.Dispose() }
+        }
+    } finally {
+        if ($null -ne $zip) { $zip.Dispose() }
+    }
+}
+
+function Get-WindowsArch {
+    $osArch = $null
+    try {
+        $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    } catch {
+        $osArch = $null
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($osArch)) {
+        switch ($osArch.ToUpperInvariant()) {
+            'ARM64' { return 'arm64' }
+            'X64'   { return 'amd64' }
+        }
+    }
+
+    $procArch = $env:PROCESSOR_ARCHITEW6432
+    if ([string]::IsNullOrWhiteSpace($procArch)) {
+        $procArch = $env:PROCESSOR_ARCHITECTURE
+    }
+    if (-not [string]::IsNullOrWhiteSpace($procArch)) {
+        switch ($procArch.ToUpperInvariant()) {
+            'ARM64' { return 'arm64' }
+            'AMD64' { return 'amd64' }
+        }
+    }
+
+    throw "Unsupported Windows architecture (OSArchitecture='$osArch', PROCESSOR_ARCHITECTURE='$procArch'). Supported: amd64, arm64."
+}
+
+function Resolve-LatestTag {
+    param([Parameter(Mandatory = $true)][string]$Repository)
+    $apiUrl = "https://api.github.com/repos/$Repository/releases/latest"
+    $headers = @{
+        'Accept'     = 'application/vnd.github+json'
+        'User-Agent' = 'stewardkit-installer'
+    }
+    $body = Invoke-HttpsGetText -Uri $apiUrl -Headers $headers -TimeoutSec 30
+    $release = $body | ConvertFrom-Json
+    if ($null -eq $release) {
+        throw "Failed to resolve latest release tag from $apiUrl."
+    }
+    $tagProp = $release.PSObject.Properties['tag_name']
+    if ($null -eq $tagProp -or [string]::IsNullOrWhiteSpace([string]$tagProp.Value)) {
+        throw "Failed to resolve latest release tag from $apiUrl."
+    }
+    return [string]$tagProp.Value
+}
+
+function Get-ExpectedChecksum {
+    param(
+        [Parameter(Mandatory = $true)][string]$ChecksumsPath,
+        [Parameter(Mandatory = $true)][string]$ArchiveName
+    )
+    $matchesFound = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($rawLine in (Get-Content -LiteralPath $ChecksumsPath -Encoding UTF8)) {
+        $line = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($line)) {
+            continue
+        }
+        $tokens = $line -split '\s+', 2
+        if ($tokens.Length -ne 2) {
+            continue
+        }
+        $digest = $tokens[0].Trim()
+        $fileName = $tokens[1].Trim()
+        if ($fileName.StartsWith('*')) {
+            $fileName = $fileName.Substring(1)
+        }
+        if ([string]::Equals($fileName, $ArchiveName, [StringComparison]::Ordinal)) {
+            [void]$matchesFound.Add($digest)
+        }
+    }
+
+    if ($matchesFound.Count -ne 1) {
+        throw "Expected exactly 1 SHA-256 entry for '$ArchiveName' in checksums.txt, found $($matchesFound.Count)."
+    }
+
+    $expected = $matchesFound[0].ToLowerInvariant()
+    if ($expected -cnotmatch $Sha256Pattern) {
+        throw "Invalid SHA-256 digest format in checksums.txt for '$ArchiveName'."
+    }
+    return $expected
+}
+
+function Add-ToUserPath {
+    param([Parameter(Mandatory = $true)][string]$Dir)
+    $normalizedTarget = $Dir.Trim().TrimEnd('\')
+    $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $entries = @()
+    if (-not [string]::IsNullOrEmpty($currentUserPath)) {
+        $entries = $currentUserPath.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    }
+
+    $alreadyPresent = $false
+    foreach ($entry in $entries) {
+        if ([string]::Equals($entry.Trim().TrimEnd('\'), $normalizedTarget, [StringComparison]::OrdinalIgnoreCase)) {
+            $alreadyPresent = $true
+            break
+        }
+    }
+
+    if (-not $alreadyPresent) {
+        $newUserPath = if ([string]::IsNullOrEmpty($currentUserPath)) {
+            $Dir
+        } else {
+            "$currentUserPath;$Dir"
+        }
+        [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+        Write-Host "Added '$Dir' to User PATH (restart your terminal for new shells)."
+    }
+
+    $procEntries = @()
+    if (-not [string]::IsNullOrEmpty($env:PATH)) {
+        $procEntries = $env:PATH.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    }
+    $inCurrentSession = $false
+    foreach ($entry in $procEntries) {
+        if ([string]::Equals($entry.Trim().TrimEnd('\'), $normalizedTarget, [StringComparison]::OrdinalIgnoreCase)) {
+            $inCurrentSession = $true
+            break
+        }
+    }
+    if (-not $inCurrentSession) {
+        $env:PATH = if ([string]::IsNullOrEmpty($env:PATH)) { $Dir } else { "$Dir;$env:PATH" }
+    }
+}
+
+$prevProgress = $ProgressPreference
+$tmpDir = $null
+$stagePath = $null
+
+try {
+    $ProgressPreference = 'SilentlyContinue'
+
+    Assert-ValidRepo -Value $Repo
+
+    if ([string]::IsNullOrWhiteSpace($Version) -and -not [string]::IsNullOrWhiteSpace($env:STEWARDKIT_VERSION)) {
+        $Version = $env:STEWARDKIT_VERSION
+    }
+    if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+        if (-not [string]::IsNullOrWhiteSpace($env:STEWARDKIT_INSTALL_DIR)) {
+            $InstallDir = $env:STEWARDKIT_INSTALL_DIR
+        } else {
+            if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+                throw "LOCALAPPDATA is unset; specify -InstallDir."
+            }
+            $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\stewardkit\bin"
+        }
+    }
+
+    $Arch = Get-WindowsArch
+
+    $rawTag = if ([string]::IsNullOrWhiteSpace($Version) -or $Version.Equals('latest', [StringComparison]::OrdinalIgnoreCase)) {
+        Resolve-LatestTag -Repository $Repo
+    } else {
+        $Version.Trim()
+    }
+
+    Assert-ValidSemVer -Value $rawTag
+
+    $Ver = if ($rawTag.StartsWith('v', [StringComparison]::Ordinal)) { $rawTag.Substring(1) } else { $rawTag }
+    $Tag = "v$Ver"
+    $Archive = "stewardkit_${Ver}_windows_${Arch}.zip"
+    $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
+    $ArchiveUrl = "$BaseUrl/$Archive"
+    $ChecksumsUrl = "$BaseUrl/checksums.txt"
+    $DestPath = Join-Path $InstallDir "stewardkit.exe"
+
+    if ($DryRun) {
+        Write-Host "dry-run: stewardkit installer plan"
+        Write-Host "  repo:        $Repo"
+        Write-Host "  platform:    windows/$Arch"
+        Write-Host "  version:     $Tag"
+        Write-Host "  archive:     $ArchiveUrl"
+        Write-Host "  checksums:   $ChecksumsUrl"
+        Write-Host "  install_dir: $InstallDir"
+        Write-Host "  target:      $DestPath"
+        return
+    }
+
+    $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("stewardkit-install-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+
+    $archivePath = Join-Path $tmpDir $Archive
+    $checksumsPath = Join-Path $tmpDir "checksums.txt"
+    $extractDir = Join-Path $tmpDir "extract"
+
+    $dlHeaders = @{ 'User-Agent' = 'stewardkit-installer' }
+    Write-Host "Downloading stewardkit $Tag (windows/$Arch)..."
+    Invoke-HttpsDownloadFile -Uri $ArchiveUrl -OutFile $archivePath -Headers $dlHeaders -TimeoutSec 120
+    Invoke-HttpsDownloadFile -Uri $ChecksumsUrl -OutFile $checksumsPath -Headers $dlHeaders -TimeoutSec 30
+
+    $expectedSha = Get-ExpectedChecksum -ChecksumsPath $checksumsPath -ArchiveName $Archive
+    $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if (-not [string]::Equals($actualSha, $expectedSha, [StringComparison]::Ordinal)) {
+        throw "SHA-256 verification failed for '$Archive' (expected $expectedSha, got $actualSha)."
+    }
+    Write-Host "SHA-256 verified: $Archive"
+
+    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+    $extractedBin = Join-Path $extractDir "stewardkit.exe"
+    Expand-StewardKitBinary -ArchivePath $archivePath -DestinationPath $extractedBin
+
+    if (-not (Test-Path -LiteralPath $extractedBin)) {
+        throw "Archive '$Archive' did not contain top-level stewardkit.exe."
+    }
+    $binItem = Get-Item -LiteralPath $extractedBin -Force
+    if ($binItem.PSIsContainer) {
+        throw "Extracted stewardkit.exe is a directory; refusing to install."
+    }
+    if (($binItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Extracted stewardkit.exe is a symlink or reparse point; refusing to install."
+    }
+
+    if (-not (Test-Path -LiteralPath $InstallDir)) {
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    }
+    $installDirItem = Get-Item -LiteralPath $InstallDir -Force
+    if (-not $installDirItem.PSIsContainer) {
+        throw "InstallDir '$InstallDir' exists and is not a directory."
+    }
+    if (Test-Path -LiteralPath $DestPath) {
+        $existingDest = Get-Item -LiteralPath $DestPath -Force
+        if ($existingDest.PSIsContainer) {
+            throw "Destination path '$DestPath' is a directory; refusing to overwrite."
+        }
+    }
+
+    $stagePath = Join-Path $InstallDir (".stewardkit.exe.tmp." + [Guid]::NewGuid().ToString("N"))
+    Copy-Item -LiteralPath $extractedBin -Destination $stagePath -Force
+    Move-Item -LiteralPath $stagePath -Destination $DestPath -Force
+    $stagePath = $null
+
+    if (-not $NoPathUpdate) {
+        Add-ToUserPath -Dir $InstallDir
+    }
+
+    $installedVersion = & $DestPath --version
+    if ($LASTEXITCODE -ne 0) {
+        throw "Installed binary failed verification ('$DestPath --version' exited with $LASTEXITCODE)."
+    }
+    Write-Host "Installed $installedVersion to $DestPath"
+} finally {
+    $ProgressPreference = $prevProgress
+    if ($stagePath -and (Test-Path -LiteralPath $stagePath)) {
+        Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue
+    }
+    if ($tmpDir -and (Test-Path -LiteralPath $tmpDir)) {
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

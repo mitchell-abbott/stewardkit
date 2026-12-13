@@ -1,7 +1,7 @@
 // Package scaffoldci implements the hardened GitHub Actions CI workflow scaffolder
 // (`stewardkit scaffold-ci`), generating SHA-pinned, least-privilege,
-// `persist-credentials: false`, expression-injection-free workflow files with
-// byte-for-byte v0.9.0 parity.
+// `persist-credentials: false`, expression-injection-free workflow files that
+// install and execute the SHA-256-verified static StewardKit Go binary.
 package scaffoldci
 
 import (
@@ -25,8 +25,10 @@ import (
 const (
 	// PinnedCheckoutAction is the SHA-pinned actions/checkout reference.
 	PinnedCheckoutAction = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
-	// PinnedSetupUVAction is the SHA-pinned astral-sh/setup-uv reference.
-	PinnedSetupUVAction = "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2"
+	// StewardKitReleaseRepo is the GitHub repository hosting static StewardKit release binaries.
+	StewardKitReleaseRepo = "mitchell-abbott/stewardkit"
+	// StewardKitRunnerBin is the runner-temporary path where scaffolded workflows install stewardkit.
+	StewardKitRunnerBin = `"${RUNNER_TEMP}/stewardkit-bin/stewardkit"`
 
 	// CIWorkflowRel is the repo-relative path of the StewardKit CI checks workflow.
 	CIWorkflowRel = ".github/workflows/stewardkit-ci.yml"
@@ -256,8 +258,81 @@ func ValidateScaffoldCIPaths(repoRoot string, relPaths []string) ([]string, erro
 	return resolved, nil
 }
 
-// RenderCIWorkflow renders `.github/workflows/stewardkit-ci.yml` byte-for-byte
-// identically to StewardKit v0.9.0.
+func renderInstallStewardKitStep() []string {
+	return []string{
+		"      - name: Install stewardkit binary",
+		"        shell: bash",
+		"        run: |",
+		"          set -euo pipefail",
+		`          REPO="` + StewardKitReleaseRepo + `"`,
+		`          TAG="${STEWARDKIT_VERSION:-}"`,
+		`          if [ -z "${TAG}" ]; then`,
+		`            API_BODY="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \`,
+		`              --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \`,
+		`              -H "Accept: application/vnd.github+json" \`,
+		`              -H "User-Agent: stewardkit-ci" \`,
+		`              "https://api.github.com/repos/${REPO}/releases/latest" || true)"`,
+		`            if [ -n "${API_BODY}" ]; then`,
+		`              TAG="$(printf '%s\n' "${API_BODY}" | jq -er '.tag_name // empty' 2>/dev/null || true)"`,
+		"            fi",
+		`            if [ -z "${TAG}" ]; then`,
+		`              LATEST_URL="$(curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2 \`,
+		`                --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \`,
+		`                -H "User-Agent: stewardkit-ci" \`,
+		`                -o /dev/null -w '%{url_effective}' \`,
+		`                "https://github.com/${REPO}/releases/latest" || true)"`,
+		`              TAG_PREFIX="https://github.com/${REPO}/releases/tag/"`,
+		`              if [[ "${LATEST_URL}" == "${TAG_PREFIX}"* ]]; then`,
+		`                TAG="${LATEST_URL#"${TAG_PREFIX}"}"`,
+		"              fi",
+		"            fi",
+		"          fi",
+		`          if [[ ! "${TAG}" =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then`,
+		`            echo "Invalid stewardkit release tag: ${TAG}" >&2`,
+		"            exit 1",
+		"          fi",
+		`          VER="${TAG#v}"`,
+		`          TAG="v${VER}"`,
+		`          ARCHIVE="stewardkit_${VER}_linux_amd64.tar.gz"`,
+		`          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"`,
+		`          STAGE_DIR="$(mktemp -d "${RUNNER_TEMP}/stewardkit-stage.XXXXXX")"`,
+		`          trap 'rm -rf "${STAGE_DIR}"' EXIT`,
+		`          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \`,
+		`            --connect-timeout 15 --max-time 120 --retry 3 --retry-delay 2 \`,
+		`            -H "User-Agent: stewardkit-ci" \`,
+		`            -o "${STAGE_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"`,
+		`          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \`,
+		`            --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \`,
+		`            -H "User-Agent: stewardkit-ci" \`,
+		`            -o "${STAGE_DIR}/checksums.txt" "${BASE_URL}/checksums.txt"`,
+		`          EXPECTED_SHA="$(awk -v target="${ARCHIVE}" '{ gsub(/\r$/, "", $0); if (NF == 2) { f = $2; sub(/^\*/, "", f); if (f == target) { print tolower($1); found++ } } } END { if (found != 1) exit 1 }' "${STAGE_DIR}/checksums.txt")"`,
+		`          if [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-f]{64}$ ]]; then`,
+		`            echo "Invalid or missing SHA-256 entry for ${ARCHIVE}" >&2`,
+		"            exit 1",
+		"          fi",
+		`          ACTUAL_SHA="$(sha256sum "${STAGE_DIR}/${ARCHIVE}" | awk '{print tolower($1)}')"`,
+		`          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then`,
+		`            echo "SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2`,
+		"            exit 1",
+		"          fi",
+		`          BIN_MEMBER="$(tar -tzf "${STAGE_DIR}/${ARCHIVE}" | awk '$0 == "stewardkit" || $0 == "./stewardkit" { count++; match_path = $0 } END { if (count == 1) print match_path }')"`,
+		`          if [ -z "${BIN_MEMBER}" ]; then`,
+		`            echo "Archive ${ARCHIVE} must contain a unique top-level stewardkit binary" >&2`,
+		"            exit 1",
+		"          fi",
+		`          mkdir -p "${STAGE_DIR}/extract" "${RUNNER_TEMP}/stewardkit-bin"`,
+		`          tar --no-same-owner --no-same-permissions -xzf "${STAGE_DIR}/${ARCHIVE}" -C "${STAGE_DIR}/extract" "${BIN_MEMBER}"`,
+		`          if [ ! -f "${STAGE_DIR}/extract/stewardkit" ] || [ -L "${STAGE_DIR}/extract/stewardkit" ]; then`,
+		`            echo "Extracted stewardkit is not a regular file" >&2`,
+		"            exit 1",
+		"          fi",
+		`          chmod 0755 "${STAGE_DIR}/extract/stewardkit"`,
+		`          mv -f "${STAGE_DIR}/extract/stewardkit" ` + StewardKitRunnerBin,
+	}
+}
+
+// RenderCIWorkflow renders `.github/workflows/stewardkit-ci.yml` using the
+// SHA-256-verified static StewardKit Go binary.
 func RenderCIWorkflow(cfg *config.Config, baseBranch string, withCheckBar bool) (string, error) {
 	if cfg == nil {
 		return "", newScaffoldError("config must not be nil")
@@ -300,29 +375,36 @@ func RenderCIWorkflow(cfg *config.Config, baseBranch string, withCheckBar bool) 
 	lines = append(lines,
 		"          persist-credentials: false",
 		"",
-		"      - name: Set up uv",
-		"        uses: "+PinnedSetupUVAction,
-		"        with:",
-		"          enable-cache: true",
+	)
+	lines = append(lines, renderInstallStewardKitStep()...)
+	lines = append(lines,
 		"",
 		"      - name: Check managed harness sync",
-		"        run: uvx stewardkit sync --check --json",
+		"        shell: bash",
+		"        run: |",
+		"          "+StewardKitRunnerBin+" sync --check --json",
 		"",
 		"      - name: Run doctor diagnostics",
-		"        run: uvx stewardkit doctor --allow-missing-specialists --json",
+		"        shell: bash",
+		"        run: |",
+		"          "+StewardKitRunnerBin+" doctor --allow-missing-specialists --json",
 	)
 
 	if cfg.Bar.RequireTestsDocParity {
 		lines = append(lines,
 			"",
 			"      - name: Check test-doc parity",
-			"        run: uvx stewardkit check-tests --json",
+			"        shell: bash",
+			"        run: |",
+			"          "+StewardKitRunnerBin+" check-tests --json",
 		)
 	} else if cfg.Tests.CheckDocReaders && !withCheckBar {
 		lines = append(lines,
 			"",
 			"      - name: Check doc-reading tests",
-			"        run: uvx stewardkit check-tests --doc-readers-only --json",
+			"        shell: bash",
+			"        run: |",
+			"          "+StewardKitRunnerBin+" check-tests --doc-readers-only --json",
 		)
 	}
 
@@ -337,7 +419,7 @@ func RenderCIWorkflow(cfg *config.Config, baseBranch string, withCheckBar bool) 
 			"        run: |",
 			"          set -euo pipefail",
 			`          BASE_BRANCH="${PR_BASE_REF:-$DEFAULT_BASE_REF}"`,
-			`          uvx stewardkit check-bar --base "origin/${BASE_BRANCH}" --json`,
+			`          `+StewardKitRunnerBin+` check-bar --base "origin/${BASE_BRANCH}" --json`,
 		)
 	}
 
@@ -345,7 +427,7 @@ func RenderCIWorkflow(cfg *config.Config, baseBranch string, withCheckBar bool) 
 }
 
 // RenderSyncNitsWorkflow renders `.github/workflows/stewardkit-sync-nits.yml`
-// byte-for-byte identically to StewardKit v0.9.0.
+// using the SHA-256-verified static StewardKit Go binary.
 func RenderSyncNitsWorkflow(cfg *config.Config, baseBranch string) (string, error) {
 	if cfg == nil {
 		return "", newScaffoldError("config must not be nil")
@@ -405,10 +487,9 @@ func RenderSyncNitsWorkflow(cfg *config.Config, baseBranch string) (string, erro
 		"          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}",
 		"          persist-credentials: false",
 		"",
-		"      - name: Set up uv",
-		"        uses: " + PinnedSetupUVAction,
-		"        with:",
-		"          enable-cache: false",
+	}
+	lines = append(lines, renderInstallStewardKitStep()...)
+	lines = append(lines,
 		"",
 		"      - name: Sync nits to GitHub Issues",
 		"        shell: bash",
@@ -425,8 +506,8 @@ func RenderSyncNitsWorkflow(cfg *config.Config, baseBranch string) (string, erro
 		`          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then`,
 		"            args+=(--dry-run)",
 		"          fi",
-		`          uvx stewardkit "${args[@]}"`,
-	}
+		`          `+StewardKitRunnerBin+` "${args[@]}"`,
+	)
 
 	return strings.Join(lines, "\n") + "\n", nil
 }

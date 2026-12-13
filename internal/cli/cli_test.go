@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -485,7 +483,7 @@ func TestCLITerminalSanitizationAndUTF8TableAlignment(t *testing.T) {
 	}
 }
 
-func findRepoRootForParity(t *testing.T) string {
+func findRepoRoot(t *testing.T) string {
 	t.Helper()
 	wd, err := os.Getwd()
 	if err != nil {
@@ -504,223 +502,26 @@ func findRepoRootForParity(t *testing.T) string {
 	}
 }
 
-func runPythonCLI(t *testing.T, pyBin string, env []string, args ...string) (int, string, string) {
-	t.Helper()
-	cmd := exec.Command(pyBin, args...)
-	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	code := 0
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			code = exitErr.ExitCode()
-		} else {
-			t.Fatalf("failed executing %s %v: %v", pyBin, args, err)
-		}
-	}
-	return code, stdout.String(), stderr.String()
-}
-
-func sanitizedEnvWithoutXDG(t *testing.T) []string {
-	t.Helper()
-	var out []string
-	for _, kv := range os.Environ() {
-		key, _, _ := strings.Cut(kv, "=")
-		switch key {
-		case "XDG_CONFIG_HOME", "XDG_STATE_HOME", "APPDATA", "LOCALAPPDATA":
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
-}
-
-func assertJSONParity(t *testing.T, label, goJSON, pyJSON string) {
-	t.Helper()
-	var goVal, pyVal any
-	if err := json.Unmarshal([]byte(goJSON), &goVal); err != nil {
-		t.Fatalf("[%s] invalid Go JSON: %v\n%s", label, err, goJSON)
-	}
-	if err := json.Unmarshal([]byte(pyJSON), &pyVal); err != nil {
-		t.Fatalf("[%s] invalid Python JSON: %v\n%s", label, err, pyJSON)
-	}
-	if !reflect.DeepEqual(goVal, pyVal) {
-		t.Errorf("[%s] JSON parity mismatch!\n--- Go ---\n%s\n--- Python ---\n%s", label, goJSON, pyJSON)
-	}
-}
-
-func TestGoVsPythonGoldenParity(t *testing.T) {
-	repoRoot := findRepoRootForParity(t)
-	pyBin := filepath.Join(repoRoot, ".venv", "bin", "stewardkit")
-	if _, err := os.Stat(pyBin); err != nil {
-		t.Skipf("skipping Go-vs-Python golden parity test: %s not found", pyBin)
-	}
-
-	// Isolate XDG/APPDATA env vars for both Go and Python subprocesses.
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("XDG_STATE_HOME", "")
-	pyEnv := sanitizedEnvWithoutXDG(t)
-
-	// 1. --version exact stdout parity
-	goCode, goVer, _ := runCLI(t, nil, "--version")
-	pyCode, pyVer, _ := runPythonCLI(t, pyBin, pyEnv, "--version")
-	if goCode != pyCode || goVer != pyVer {
-		t.Errorf("--version mismatch: Go=(%d, %q) Python=(%d, %q)", goCode, goVer, pyCode, pyVer)
-	}
-
-	// Shared sandbox fixtures
-	homeGo := t.TempDir()
-	homePy := t.TempDir()
-	globalDir := t.TempDir()
-	excludedDir := t.TempDir()
-	projectDir := t.TempDir()
-
-	// 2. user-config path & show (before init)
-	goCode, goOut, _ := runCLI(t, nil, "user-config", "path", "--home", homeGo, "--json")
-	pyCode, pyOut, _ := runPythonCLI(t, pyBin, pyEnv, "user-config", "path", "--home", homeGo, "--json")
-	if goCode != pyCode {
-		t.Fatalf("user-config path absent exit mismatch: Go=%d Python=%d", goCode, pyCode)
-	}
-	assertJSONParity(t, "user-config path (absent)", goOut, pyOut)
-
-	goCode, goOut, _ = runCLI(t, nil, "user-config", "show", "--home", homeGo, "--json")
-	pyCode, pyOut, _ = runPythonCLI(t, pyBin, pyEnv, "user-config", "show", "--home", homeGo, "--json")
-	if goCode != pyCode {
-		t.Fatalf("user-config show absent exit mismatch: Go=%d Python=%d", goCode, pyCode)
-	}
-	assertJSONParity(t, "user-config show (absent)", goOut, pyOut)
-
-	// 3. user-config init via Go in homeGo, via Python in homePy -> compare generated TOML & show JSON!
-	initArgs := func(h string) []string {
-		return []string{
-			"user-config", "init",
-			"--home", h,
-			"--profile", "light",
-			"--orchestration-mode", "single-agent",
-			"--require-specialist-skills",
-			"--delivery-mode", "direct-merge",
-			"--timezone", "America/New_York",
-			"--clock-format", "24h",
-			"--min-free-disk-gb", "7.5",
-			"--state-mode", "external",
-			"--exclude-path", excludedDir,
-			"--exclude-path", "~/ignored-scratch",
-			"--json",
-		}
-	}
-	goCode, goInitOut, goErr := runCLI(t, nil, initArgs(homeGo)...)
-	pyCode, pyInitOut, pyErr := runPythonCLI(t, pyBin, pyEnv, initArgs(homePy)...)
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("user-config init failed: Go=(%d %s %s) Py=(%d %s %s)", goCode, goInitOut, goErr, pyCode, pyInitOut, pyErr)
-	}
-
-	// Verify TOML files emitted by Go and Python are byte-for-byte identical!
-	goTOMLPath, _ := config.UserConfigPath(config.ResolveOptions{HomeDir: homeGo})
-	pyTOMLPath, _ := config.UserConfigPath(config.ResolveOptions{HomeDir: homePy})
-	goTOML, err := os.ReadFile(goTOMLPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pyTOML, err := os.ReadFile(pyTOMLPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(goTOML) != string(pyTOML) {
-		t.Errorf("user-config init TOML mismatch!\n--- Go ---\n%s\n--- Python ---\n%s", string(goTOML), string(pyTOML))
-	}
-
-	// Verify user-config show & path JSON parity on the SAME homeGo directory
-	goCode, goOut, _ = runCLI(t, nil, "user-config", "path", "--home", homeGo, "--json")
-	pyCode, pyOut, _ = runPythonCLI(t, pyBin, pyEnv, "user-config", "path", "--home", homeGo, "--json")
-	if goCode != pyCode {
-		t.Fatalf("user-config path present exit mismatch: Go=%d Python=%d", goCode, pyCode)
-	}
-	assertJSONParity(t, "user-config path (present)", goOut, pyOut)
-
-	goCode, goOut, _ = runCLI(t, nil, "user-config", "show", "--home", homeGo, "--json")
-	pyCode, pyOut, _ = runPythonCLI(t, pyBin, pyEnv, "user-config", "show", "--home", homeGo, "--json")
-	if goCode != pyCode {
-		t.Fatalf("user-config show present exit mismatch: Go=%d Python=%d", goCode, pyCode)
-	}
-	assertJSONParity(t, "user-config show (present)", goOut, pyOut)
-
-	// 4. Global Mode config --json parity (with external state dir)
-	goCode, goOut, _ = runCLI(t, nil, "config", globalDir, "--home", homeGo, "--json")
-	pyCode, pyOut, _ = runPythonCLI(t, pyBin, pyEnv, "config", globalDir, "--home", homeGo, "--json")
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("global mode config exit mismatch: Go=%d Python=%d", goCode, pyCode)
-	}
-	assertJSONParity(t, "config Global Mode", goOut, pyOut)
-
-	// 5. Excluded Mode config --json parity
-	goCode, goOut, _ = runCLI(t, nil, "config", excludedDir, "--home", homeGo, "--json")
-	pyCode, pyOut, _ = runPythonCLI(t, pyBin, pyEnv, "config", excludedDir, "--home", homeGo, "--json")
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("excluded mode config exit mismatch: Go=%d Python=%d", goCode, pyCode)
-	}
-	assertJSONParity(t, "config Excluded Mode", goOut, pyOut)
-
-	// 6. Project Mode config --json parity (shared + user fallback + local override)
-	projTOML := `
-[stewardkit]
-profile = "strict"
-harnesses = ["claude", "codex"]
-
-[stewardkit.git]
-default_branch = "develop"
-merge_strategy = "squash"
-
-[stewardkit.docs]
-intent = "docs/decisions"
-findings = ""
-`
-	localTOML := `
-[stewardkit.docs]
-timezone = "UTC"
-
-[stewardkit.hygiene]
-allow_overnight_loops = true
-`
-	if err := os.WriteFile(filepath.Join(projectDir, config.ConfigFilename), []byte(projTOML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projectDir, config.LocalConfigFilename), []byte(localTOML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	goCode, goOut, _ = runCLI(t, nil, "config", projectDir, "--home", homeGo, "--json")
-	pyCode, pyOut, _ = runPythonCLI(t, pyBin, pyEnv, "config", projectDir, "--home", homeGo, "--json")
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("project mode config exit mismatch: Go=%d Python=%d\nGo=%s\nPy=%s", goCode, pyCode, goOut, pyOut)
-	}
-	// Note: projectDir has no synced harness files yet, so Python's sync_drift may report missing
-	// files if harnesses exist; in Python `sync_repo(check=True)` checks configured harnesses.
-	// Normalize sync_drift/warnings only when comparing synthetic repo without harness files,
-	// and assert exact parity on the real dogfooded stewardkit repo right below!
-	var goProj, pyProj map[string]any
-	if err := json.Unmarshal([]byte(goOut), &goProj); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal([]byte(pyOut), &pyProj); err != nil {
-		t.Fatal(err)
-	}
-	delete(goProj, "sync_drift")
-	delete(pyProj, "sync_drift")
-	delete(goProj, "warnings")
-	delete(pyProj, "warnings")
-	if !reflect.DeepEqual(goProj, pyProj) {
-		t.Errorf("[config Project Mode] JSON parity mismatch!\n--- Go ---\n%s\n--- Python ---\n%s", goOut, pyOut)
-	}
-
-	// 7. Full exact parity (including sync_drift and warnings!) on the real stewardkit repository
+func TestDogfoodRepoConfigJSON(t *testing.T) {
+	t.Parallel()
+	repoRoot := findRepoRoot(t)
 	cleanHome := t.TempDir()
-	goCode, goOut, _ = runCLI(t, nil, "config", repoRoot, "--home", cleanHome, "--json")
-	pyCode, pyOut, _ = runPythonCLI(t, pyBin, pyEnv, "config", repoRoot, "--home", cleanHome, "--json")
-	if goCode != 0 || pyCode != 0 {
-		t.Fatalf("dogfood repo config exit mismatch: Go=%d Python=%d", goCode, pyCode)
+
+	code, out, errOut := runCLI(t, nil, "config", repoRoot, "--home", cleanHome, "--json")
+	if code != 0 {
+		t.Fatalf("dogfood repo config --json failed (code=%d): stdout=%s stderr=%s", code, out, errOut)
 	}
-	assertJSONParity(t, "config Project Mode (dogfood repo)", goOut, pyOut)
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("invalid dogfood config JSON: %v\n%s", err, out)
+	}
+	if payload["mode"] != "project" {
+		t.Errorf("dogfood mode = %v, want project", payload["mode"])
+	}
+	cfgObj, ok := payload["config"].(map[string]any)
+	if !ok || cfgObj["profile"] != "strict" {
+		t.Errorf("unexpected dogfood config profile: %v", payload["config"])
+	}
 }
 
 func TestUserConfigCLIWithXDGDirLinkDotDotAndDangling(t *testing.T) {
