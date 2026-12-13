@@ -15,6 +15,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
@@ -898,5 +899,446 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 		if m["base_ref"] != nil {
 			t.Errorf("global mode base_ref = %v, want null", m["base_ref"])
 		}
+	}
+}
+
+func TestCheckBarDivergentIndexWorkingTreeSecretScan(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeGH := "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+	// 1. Committed repo AD (stage secret, delete working copy) -> secret_scan FAIL
+	adRepo := filepath.Join(tmp, "ad_repo")
+	initGitRepoTest(t, adRepo, "main")
+	writeFileTest(t, adRepo, "docs/tests.md", "# Tests\n")
+	writeFileTest(t, adRepo, "src/app.py", "x = 1\n")
+	writeProjectConfigTest(t, adRepo, defaultProjectConfigOpts())
+	runGitTest(t, adRepo, "add", ".")
+	runGitTest(t, adRepo, "commit", "-m", "initial")
+	runGitTest(t, adRepo, "checkout", "-b", "feat/ad")
+
+	writeFileTest(t, adRepo, "src/ad_secret.py", "TOKEN = \""+fakeGH+"\"\n")
+	runGitTest(t, adRepo, "add", "src/ad_secret.py")
+	if err := os.Remove(filepath.Join(adRepo, "src", "ad_secret.py")); err != nil {
+		t.Fatal(err)
+	}
+
+	adRep, err := RunCheckBar(ctx, adRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("AD RunCheckBar failed: %v", err)
+	}
+	if adRep.OK {
+		t.Fatalf("AD staged secret bypassed check-bar: checks=%+v", adRep.Checks)
+	}
+	adSec := findCheck(t, adRep.Checks, "secret_scan")
+	if adSec.Status != checks.StatusFail {
+		t.Fatalf("AD secret_scan = %+v, want FAIL", adSec)
+	}
+	if strings.Contains(adSec.Detail, fakeGH) {
+		t.Errorf("AD secret_scan leaked raw token in detail")
+	}
+	foundAD := false
+	for _, f := range adRep.PrescreenFindings {
+		if f.Category == "secret" && f.Path == "src/ad_secret.py" {
+			foundAD = true
+		}
+		if strings.Contains(f.Snippet, fakeGH) {
+			t.Errorf("AD finding leaked raw secret in snippet")
+		}
+	}
+	if !foundAD {
+		t.Errorf("expected secret finding for src/ad_secret.py, got %+v", adRep.PrescreenFindings)
+	}
+
+	// 2. Committed repo MM (stage secret, overwrite working copy clean) -> secret_scan FAIL
+	mmRepo := filepath.Join(tmp, "mm_repo")
+	initGitRepoTest(t, mmRepo, "main")
+	writeFileTest(t, mmRepo, "docs/tests.md", "# Tests\n")
+	writeFileTest(t, mmRepo, "src/app.py", "x = 1\n")
+	writeProjectConfigTest(t, mmRepo, defaultProjectConfigOpts())
+	runGitTest(t, mmRepo, "add", ".")
+	runGitTest(t, mmRepo, "commit", "-m", "initial")
+	runGitTest(t, mmRepo, "checkout", "-b", "feat/mm")
+
+	writeFileTest(t, mmRepo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+	runGitTest(t, mmRepo, "add", "src/app.py")
+	writeFileTest(t, mmRepo, "src/app.py", "x = 1\n")
+
+	mmRep, err := RunCheckBar(ctx, mmRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("MM RunCheckBar failed: %v", err)
+	}
+	if mmRep.OK {
+		t.Fatalf("MM staged secret bypassed check-bar: checks=%+v", mmRep.Checks)
+	}
+	mmSec := findCheck(t, mmRep.Checks, "secret_scan")
+	if mmSec.Status != checks.StatusFail {
+		t.Fatalf("MM secret_scan = %+v, want FAIL", mmSec)
+	}
+	foundMM := false
+	for _, f := range mmRep.PrescreenFindings {
+		if f.Category == "secret" && f.Path == "src/app.py" {
+			foundMM = true
+		}
+	}
+	if !foundMM {
+		t.Errorf("expected secret finding for src/app.py, got %+v", mmRep.PrescreenFindings)
+	}
+
+	// 3. Unborn repo AM (stage clean file, add secret in working copy) -> secret_scan FAIL
+	amRepo := filepath.Join(tmp, "unborn_am_repo")
+	initGitRepoTest(t, amRepo, "main")
+	writeFileTest(t, amRepo, "docs/tests.md", "# Tests\n")
+	writeFileTest(t, amRepo, "src/app.py", "x = 1\n")
+	writeProjectConfigTest(t, amRepo, defaultProjectConfigOpts())
+	runGitTest(t, amRepo, "add", "src/app.py")
+	writeFileTest(t, amRepo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+
+	amRep, err := RunCheckBar(ctx, amRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("unborn AM RunCheckBar failed: %v", err)
+	}
+	if amRep.OK {
+		t.Fatalf("unborn AM working-tree secret bypassed check-bar: checks=%+v", amRep.Checks)
+	}
+	amSec := findCheck(t, amRep.Checks, "secret_scan")
+	if amSec.Status != checks.StatusFail {
+		t.Fatalf("unborn AM secret_scan = %+v, want FAIL", amSec)
+	}
+	foundAM := false
+	for _, f := range amRep.PrescreenFindings {
+		if f.Category == "secret" && f.Path == "src/app.py" {
+			foundAM = true
+		}
+	}
+	if !foundAM {
+		t.Errorf("expected secret finding for unborn AM src/app.py, got %+v", amRep.PrescreenFindings)
+	}
+
+	// 4. Normal staged A  file with 1 secret -> reports EXACTLY 1 finding (no double-counting!)
+	normalRepo := filepath.Join(tmp, "normal_a_repo")
+	initGitRepoTest(t, normalRepo, "main")
+	writeFileTest(t, normalRepo, "docs/tests.md", "# Tests\n")
+	writeFileTest(t, normalRepo, "src/app.py", "x = 1\n")
+	writeProjectConfigTest(t, normalRepo, defaultProjectConfigOpts())
+	runGitTest(t, normalRepo, "add", ".")
+	runGitTest(t, normalRepo, "commit", "-m", "initial")
+	runGitTest(t, normalRepo, "checkout", "-b", "feat/normal-a")
+
+	writeFileTest(t, normalRepo, "src/staged_secret.py", "TOKEN = \""+fakeGH+"\"\n")
+	runGitTest(t, normalRepo, "add", "src/staged_secret.py")
+
+	normRep, err := RunCheckBar(ctx, normalRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("normal A RunCheckBar failed: %v", err)
+	}
+	if normRep.OK {
+		t.Fatalf("normal staged A secret should fail")
+	}
+	secretCount := 0
+	for _, f := range normRep.PrescreenFindings {
+		if f.Category == "secret" {
+			secretCount++
+		}
+	}
+	if secretCount != 1 {
+		t.Fatalf("normal staged A file reported %d secret findings, want exactly 1 (no double-counting): %+v", secretCount, normRep.PrescreenFindings)
+	}
+}
+
+func TestCheckBarCaseInsensitiveMonorepoSubpath(t *testing.T) {
+	t.Parallel()
+
+	// 1. Direct prescreens.ToRepoRel case-insensitive vs case-sensitive matching (including Unicode case-folding byte-length differences)
+	relIntent, insideIntent := prescreens.ToRepoRel("packages/pkga/docs/intent.md", "Packages/PkgA", true)
+	if !insideIntent || relIntent != "docs/intent.md" {
+		t.Fatalf("ToRepoRel(ci=true) intent = (%q, %v), want (\"docs/intent.md\", true)", relIntent, insideIntent)
+	}
+	relSecret, insideSecret := prescreens.ToRepoRel("packages/pkga/src/secret.py", "Packages/PkgA", true)
+	if !insideSecret || relSecret != "src/secret.py" {
+		t.Fatalf("ToRepoRel(ci=true) secret = (%q, %v), want (\"src/secret.py\", true)", relSecret, insideSecret)
+	}
+	relExact, insideExact := prescreens.ToRepoRel("packages/pkga", "Packages/PkgA", true)
+	if !insideExact || relExact != "." {
+		t.Fatalf("ToRepoRel(ci=true) exact = (%q, %v), want (\".\", true)", relExact, insideExact)
+	}
+	if _, insideSibling := prescreens.ToRepoRel("packages/pkga_other/docs/intent.md", "Packages/PkgA", true); insideSibling {
+		t.Errorf("ToRepoRel(ci=true) falsely matched sibling prefix packages/pkga_other")
+	}
+	if _, insideCS := prescreens.ToRepoRel("packages/pkga/docs/intent.md", "Packages/PkgA", false); insideCS {
+		t.Errorf("ToRepoRel(ci=false) should not match mismatched casing")
+	}
+
+	// Unicode case-folding byte-length differences (U+212A Kelvin sign 3B <-> 'k' 1B; U+017F long s 2B <-> 's' 1B)
+	relKelvin, insideKelvin := prescreens.ToRepoRel("k/docs/intent.md", "\u212a", true)
+	if !insideKelvin || relKelvin != "docs/intent.md" {
+		t.Fatalf("ToRepoRel(ci=true, U+212A) = (%q, %v), want (\"docs/intent.md\", true)", relKelvin, insideKelvin)
+	}
+	if _, insideKelvinCS := prescreens.ToRepoRel("k/docs/intent.md", "\u212a", false); insideKelvinCS {
+		t.Errorf("ToRepoRel(ci=false, U+212A) should not match")
+	}
+	relKelvinExact, insideKelvinExact := prescreens.ToRepoRel("k", "\u212a", true)
+	if !insideKelvinExact || relKelvinExact != "." {
+		t.Fatalf("ToRepoRel(ci=true, U+212A exact) = (%q, %v), want (\".\", true)", relKelvinExact, insideKelvinExact)
+	}
+	if _, insideKelvinSib := prescreens.ToRepoRel("k_other/docs/intent.md", "\u212a", true); insideKelvinSib {
+		t.Errorf("ToRepoRel(ci=true, U+212A) falsely matched sibling prefix k_other")
+	}
+
+	relLongS, insideLongS := prescreens.ToRepoRel("s/docs/intent.md", "\u017f", true)
+	if !insideLongS || relLongS != "docs/intent.md" {
+		t.Fatalf("ToRepoRel(ci=true, U+017F) = (%q, %v), want (\"docs/intent.md\", true)", relLongS, insideLongS)
+	}
+	if _, insideLongSCS := prescreens.ToRepoRel("s/docs/intent.md", "\u017f", false); insideLongSCS {
+		t.Errorf("ToRepoRel(ci=false, U+017F) should not match")
+	}
+	relLongSExact, insideLongSExact := prescreens.ToRepoRel("s", "\u017f", true)
+	if !insideLongSExact || relLongSExact != "." {
+		t.Fatalf("ToRepoRel(ci=true, U+017F exact) = (%q, %v), want (\".\", true)", relLongSExact, insideLongSExact)
+	}
+	uniDiffZ := "M\x00k/docs/intent.md\x00"
+	uniChanged := parseDiffChangedPathsZ(uniDiffZ, "\u212a", true)
+	if len(uniChanged) != 1 || uniChanged[0] != "docs/intent.md" {
+		t.Fatalf("parseDiffChangedPathsZ(ci=true, U+212A) = %v, want [docs/intent.md]", uniChanged)
+	}
+
+	// 2. All git -z parsers honor caseInsensitive repoSubpath
+	diffZ := "M\x00packages/pkga/docs/intent.md\x00A\x00packages/pkga/src/secret.py\x00M\x00packages/pkgb/other.py\x00"
+	changed := parseDiffChangedPathsZ(diffZ, "Packages/PkgA", true)
+	if len(changed) != 2 || changed[0] != "docs/intent.md" || changed[1] != "src/secret.py" {
+		t.Fatalf("parseDiffChangedPathsZ(ci=true) = %v, want [docs/intent.md src/secret.py]", changed)
+	}
+
+	reviewable, exempt := partitionDiffPathsZ(diffZ, "Packages/PkgA", []string{"docs/findings.md"}, true)
+	if len(reviewable) != 2 || reviewable[0] != "docs/intent.md" || reviewable[1] != "src/secret.py" || len(exempt) != 0 {
+		t.Fatalf("partitionDiffPathsZ(ci=true) = (%v, %v)", reviewable, exempt)
+	}
+
+	porcelainZ := "M  packages/pkga/docs/intent.md\x00AD packages/pkga/src/secret.py\x00?? packages/pkga/src/new.py\x00"
+	porcChanged := parsePorcelainChangedPathsZ(porcelainZ, "Packages/PkgA", true)
+	if len(porcChanged) != 3 || porcChanged[0] != "docs/intent.md" || porcChanged[1] != "src/secret.py" || porcChanged[2] != "src/new.py" {
+		t.Fatalf("parsePorcelainChangedPathsZ(ci=true) = %v", porcChanged)
+	}
+
+	untracked := parsePorcelainUntrackedZ(porcelainZ, "Packages/PkgA", true)
+	if len(untracked) != 1 || untracked[0].rel != "src/new.py" {
+		t.Fatalf("parsePorcelainUntrackedZ(ci=true) = %+v", untracked)
+	}
+
+	divergent := parsePorcelainDivergentZ(porcelainZ, "Packages/PkgA", nil, true)
+	if len(divergent) != 1 || divergent[0].rel != "src/secret.py" {
+		t.Fatalf("parsePorcelainDivergentZ(ci=true) = %+v", divergent)
+	}
+}
+
+func TestCheckBarFigureViolationsBounded(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 15,000 dense "$1 " currency tokens bounded to maxFigureViolations (10,000)
+	repo := filepath.Join(tmp, "dense_currency_repo")
+	writeFileTest(t, repo, "docs/tests.md",
+		"### tests/test_dense.py\n"+
+			"- `test_dense`: "+strings.Repeat("$1 ", 15_000)+"\n",
+	)
+	cfgOpts := defaultProjectConfigOpts()
+	cfgOpts.checkDocReaders = false
+	writeProjectConfigTest(t, repo, cfgOpts)
+
+	t0 := time.Now()
+	rep, err := RunCheckBar(ctx, repo, Options{IncludePrescreens: Bool(false), HomeDir: home})
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("RunCheckBar failed: %v", err)
+	}
+	if rep.OK {
+		t.Fatalf("expected OK=false on dense figure doc")
+	}
+	if len(rep.FigureViolations) != maxFigureViolations {
+		t.Fatalf("len(FigureViolations) = %d, want %d", len(rep.FigureViolations), maxFigureViolations)
+	}
+	if findCheck(t, rep.Checks, "no_test_figures_in_docs").Status != checks.StatusFail {
+		t.Errorf("expected no_test_figures_in_docs FAIL")
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("dense 15,000 currency figure scan took %v (expected < 2s)", elapsed)
+	}
+
+	// 2. 15,000 dense "1 ms " quantity_with_unit tokens also bounded cleanly
+	qtyRepo := filepath.Join(tmp, "dense_qty_repo")
+	writeFileTest(t, qtyRepo, "docs/tests.md",
+		"### tests/test_qty.py\n"+
+			"- `test_qty`: "+strings.Repeat("1 ms ", 15_000)+"\n",
+	)
+	t1 := time.Now()
+	qtyViolations, qtyErrs := ScanTestsDocForFigures(qtyRepo, "docs/tests.md", false)
+	qtyElapsed := time.Since(t1)
+	if len(qtyErrs) != 0 {
+		t.Fatalf("unexpected parse errors: %v", qtyErrs)
+	}
+	if len(qtyViolations) != maxFigureViolations {
+		t.Fatalf("len(qtyViolations) = %d, want %d", len(qtyViolations), maxFigureViolations)
+	}
+	if qtyElapsed > 2*time.Second {
+		t.Errorf("dense 15,000 quantity figure scan took %v (expected < 2s)", qtyElapsed)
+	}
+
+	// 3. 15,000 dense "1% " (percentage) and 15,000 dense "1.5 " (decimal_number) tokens
+	// streamed incrementally without FindAllStringIndex(-1) over-allocation.
+	for _, tc := range []struct {
+		name   string
+		token  string
+		reason string
+	}{
+		{"dense_percentage", "1% ", "percentage"},
+		{"dense_decimal", "1.5 ", "decimal_number"},
+	} {
+		tcRepo := filepath.Join(tmp, tc.name+"_repo")
+		writeFileTest(t, tcRepo, "docs/tests.md",
+			"### tests/test_"+tc.name+".py\n"+
+				"- `test_"+tc.name+"`: "+strings.Repeat(tc.token, 15_000)+"\n",
+		)
+		writeProjectConfigTest(t, tcRepo, cfgOpts)
+
+		tStart := time.Now()
+		tcRep, tcErr := RunCheckBar(ctx, tcRepo, Options{IncludePrescreens: Bool(false), HomeDir: home})
+		tcElapsed := time.Since(tStart)
+		if tcErr != nil {
+			t.Fatalf("%s RunCheckBar failed: %v", tc.name, tcErr)
+		}
+		if tcRep.OK {
+			t.Fatalf("%s expected OK=false", tc.name)
+		}
+		if len(tcRep.FigureViolations) != maxFigureViolations {
+			t.Fatalf("%s len(FigureViolations) = %d, want %d", tc.name, len(tcRep.FigureViolations), maxFigureViolations)
+		}
+		if tcRep.FigureViolations[0].Reason != tc.reason {
+			t.Fatalf("%s first violation reason = %q, want %q", tc.name, tcRep.FigureViolations[0].Reason, tc.reason)
+		}
+		if findCheck(t, tcRep.Checks, "no_test_figures_in_docs").Status != checks.StatusFail {
+			t.Errorf("%s expected no_test_figures_in_docs FAIL", tc.name)
+		}
+		if tcElapsed > 2*time.Second {
+			t.Errorf("%s dense 15,000 scan took %v (expected < 2s)", tc.name, tcElapsed)
+		}
+		t.Logf("%s dense 15,000 scan: %v", tc.name, tcElapsed)
+	}
+
+	// 4. Incremental streaming preserves exact \b word-boundary semantics across slice offsets.
+	wbRepo := filepath.Join(tmp, "wb_stream_repo")
+	writeFileTest(t, wbRepo, "docs/tests.md",
+		"### tests/test_wb.py\n"+
+			"- `test_wb`: returns 1returns 2 and 2024-01-012024-02-02 and 10%20%\n",
+	)
+	wbViolations, wbErrs := ScanTestsDocForFigures(wbRepo, "docs/tests.md", false)
+	if len(wbErrs) != 0 {
+		t.Fatalf("unexpected wb parse errors: %v", wbErrs)
+	}
+	if len(wbViolations) != 2 || wbViolations[0].Match != "10%" || wbViolations[1].Match != "20%" {
+		t.Fatalf("streaming word-boundary mismatch: got %+v, want [10%%, 20%%] only", wbViolations)
+	}
+}
+
+func TestCheckBarSharedGitContextEdgeCases(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-git project repo with protected_files -> protected_files WARN, no prescreens appended, ok=true
+	nonGit := filepath.Join(tmp, "non_git_proj")
+	writeFileTest(t, nonGit, "docs/tests.md", "# Tests\n")
+	nonGitOpts := defaultProjectConfigOpts()
+	nonGitOpts.protectedFiles = []string{"config/policy.toml"}
+	writeProjectConfigTest(t, nonGit, nonGitOpts)
+
+	nonGitRep, err := RunCheckBar(ctx, nonGit, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("non-git RunCheckBar failed: %v", err)
+	}
+	if !nonGitRep.OK {
+		t.Fatalf("non-git repo expected ok=true, got checks=%+v", nonGitRep.Checks)
+	}
+	if len(nonGitRep.Checks) != 3 {
+		t.Errorf("non-git repo expected 3 checks (no prescreens), got %d: %+v", len(nonGitRep.Checks), nonGitRep.Checks)
+	}
+	nonGitProt := findCheck(t, nonGitRep.Checks, "protected_files")
+	if nonGitProt.Status != checks.StatusWarn || !strings.Contains(nonGitProt.Detail, "not a git repository") {
+		t.Errorf("non-git protected_files = %+v, want WARN not a git repository", nonGitProt)
+	}
+
+	// 2. Detached HEAD -> shared gitCheckContext resolves diffBase cleanly for both gates
+	detRepo := filepath.Join(tmp, "detached_repo")
+	initGitRepoTest(t, detRepo, "main")
+	writeFileTest(t, detRepo, "config/policy.toml", "v = 1\n")
+	writeFileTest(t, detRepo, "docs/tests.md", "# Tests\n")
+	writeFileTest(t, detRepo, "src/app.py", "x = 1\n")
+	detOpts := defaultProjectConfigOpts()
+	detOpts.protectedFiles = []string{"config/policy.toml"}
+	writeProjectConfigTest(t, detRepo, detOpts)
+	runGitTest(t, detRepo, "add", ".")
+	runGitTest(t, detRepo, "commit", "-m", "initial")
+	runGitTest(t, detRepo, "checkout", "--detach", "HEAD")
+
+	fakeGH := "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	writeFileTest(t, detRepo, "config/policy.toml", "v = 2\n")
+	writeFileTest(t, detRepo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+	runGitTest(t, detRepo, "add", ".")
+	runGitTest(t, detRepo, "commit", "-m", "detached edits")
+
+	detRep, err := RunCheckBar(ctx, detRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("detached HEAD RunCheckBar failed: %v", err)
+	}
+	if detRep.OK {
+		t.Fatalf("detached HEAD expected FAIL")
+	}
+	if findCheck(t, detRep.Checks, "protected_files").Status != checks.StatusFail {
+		t.Errorf("detached HEAD protected_files should FAIL")
+	}
+	if findCheck(t, detRep.Checks, "secret_scan").Status != checks.StatusFail {
+		t.Errorf("detached HEAD secret_scan should FAIL")
+	}
+
+	// 3. Missing default branch (no --base) -> protected_files advisory WARN, prescreens still scan uncommitted diff
+	missingBaseRepo := filepath.Join(tmp, "missing_base_repo")
+	initGitRepoTest(t, missingBaseRepo, "develop")
+	writeFileTest(t, missingBaseRepo, "config/policy.toml", "v = 1\n")
+	writeFileTest(t, missingBaseRepo, "docs/tests.md", "# Tests\n")
+	writeFileTest(t, missingBaseRepo, "src/app.py", "x = 1\n")
+	mbOpts := defaultProjectConfigOpts()
+	mbOpts.defaultBranch = "main"
+	mbOpts.protectedFiles = []string{"config/policy.toml"}
+	writeProjectConfigTest(t, missingBaseRepo, mbOpts)
+	runGitTest(t, missingBaseRepo, "add", ".")
+	runGitTest(t, missingBaseRepo, "commit", "-m", "initial on develop")
+
+	writeFileTest(t, missingBaseRepo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+	mbRep, err := RunCheckBar(ctx, missingBaseRepo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("missing default branch RunCheckBar failed: %v", err)
+	}
+	if mbRep.OK {
+		t.Fatalf("missing default branch uncommitted secret should fail")
+	}
+	mbProt := findCheck(t, mbRep.Checks, "protected_files")
+	if mbProt.Status != checks.StatusWarn || !strings.Contains(mbProt.Detail, "not found") {
+		t.Errorf("missing default branch protected_files = %+v, want WARN advisory", mbProt)
+	}
+	if findCheck(t, mbRep.Checks, "secret_scan").Status != checks.StatusFail {
+		t.Errorf("missing default branch secret_scan should FAIL on uncommitted secret")
 	}
 }

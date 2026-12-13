@@ -3,6 +3,7 @@ package prescreens
 import (
 	"path"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -25,6 +26,10 @@ type DiffAddedLine struct {
 // spoof file headers or blind scanning, decodes git C-quoted paths (including octal
 // UTF-8 byte escapes), and skips /dev/null and binary diff sections.
 func WalkDiffAddedLines(diffText, repoSubpath string, fn func(DiffAddedLine) bool) {
+	walkDiffAddedLines(diffText, repoSubpath, false, fn)
+}
+
+func walkDiffAddedLines(diffText, repoSubpath string, caseInsensitiveSubpath bool, fn func(DiffAddedLine) bool) {
 	if diffText == "" {
 		return
 	}
@@ -68,7 +73,7 @@ func WalkDiffAddedLines(diffText, repoSubpath string, fn func(DiffAddedLine) boo
 				currentPath = ""
 			} else {
 				gitPath := strings.TrimPrefix(target, "b/")
-				rel, inside := toRepoRel(gitPath, repoSubpath)
+				rel, inside := ToRepoRel(gitPath, repoSubpath, caseInsensitiveSubpath)
 				if inside && rel != "" && rel != "." {
 					currentPath = rel
 				} else {
@@ -210,66 +215,142 @@ func decodeGitCQuotedPath(raw string) (string, bool) {
 	return "", false
 }
 
-// toRepoRel converts a git-toplevel-relative POSIX path to a repo_root-relative POSIX path.
+// ToRepoRel converts a git-toplevel-relative POSIX path to a repo_root-relative POSIX path.
+// When caseInsensitive is true, repoSubpath prefix matching uses Unicode case-folding
+// (strings.EqualFold) on full slash-delimited path segments (UTF-8 byte-length safe).
 // Mirrors Python `stewardkit._git_utils._to_repo_rel`.
-func toRepoRel(gitPath, repoSubpath string) (string, bool) {
+func ToRepoRel(gitPath, repoSubpath string, caseInsensitive bool) (string, bool) {
 	norm := strings.TrimLeft(gitPath, "/")
 	if repoSubpath == "" {
 		return norm, true
 	}
-	prefix := repoSubpath + "/"
-	if strings.HasPrefix(norm, prefix) {
-		return norm[len(prefix):], true
+	sub := strings.Trim(strings.ReplaceAll(repoSubpath, `\`, "/"), "/")
+	if sub == "" {
+		return norm, true
 	}
-	if norm == repoSubpath {
+	if !caseInsensitive {
+		prefix := sub + "/"
+		if strings.HasPrefix(norm, prefix) {
+			return norm[len(prefix):], true
+		}
+		if norm == sub {
+			return ".", true
+		}
+		return norm, false
+	}
+
+	slashIdx := -1
+	searchFrom := 0
+	for rem := strings.Count(sub, "/") + 1; rem > 0; rem-- {
+		rel := strings.IndexByte(norm[searchFrom:], '/')
+		if rel < 0 {
+			slashIdx = -1
+			break
+		}
+		slashIdx = searchFrom + rel
+		searchFrom = slashIdx + 1
+	}
+	if slashIdx >= 0 {
+		if strings.EqualFold(norm[:slashIdx], sub) {
+			return norm[slashIdx+1:], true
+		}
+		return norm, false
+	}
+	if strings.EqualFold(norm, sub) {
 		return ".", true
 	}
 	return norm, false
 }
 
-// normalizeExemptPatterns normalizes exempt file/directory prefixes to clean POSIX form.
+// NormalizeExemptPatterns normalizes exempt file/directory prefixes to clean POSIX form,
+// dropping empty, dot, or parent-traversing patterns fail-closed.
 // Mirrors Python `stewardkit._git_utils._normalize_exempt_patterns`.
-func normalizeExemptPatterns(patterns []string) []string {
+func NormalizeExemptPatterns(patterns []string) []string {
 	if len(patterns) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(patterns))
 	for _, raw := range patterns {
 		norm := strings.ReplaceAll(raw, `\`, "/")
+		norm = strings.TrimLeft(norm, "/")
+		if norm == "" {
+			continue
+		}
+		norm = path.Clean(norm)
 		for strings.HasPrefix(norm, "./") {
 			norm = norm[2:]
 		}
 		norm = strings.Trim(norm, "/")
-		if norm != "" {
-			out = append(out, norm)
+		if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+			continue
 		}
+		out = append(out, norm)
 	}
 	return out
 }
 
-// isPathExempt reports whether relPath matches any normalized exempt pattern.
-// Policy files (`.stewardkit.toml`, `.stewardkit.local.toml`) are NEVER exempt.
-// Mirrors Python `stewardkit._git_utils._is_path_exempt`.
-func isPathExempt(relPath string, exemptPatterns []string) bool {
-	if len(exemptPatterns) == 0 {
+// IsPathExempt reports whether relPath matches any normalized exempt pattern.
+// On Windows backslashes are folded to forward slashes before cleaning; on POSIX
+// literal backslashes are preserved for exempt prefix matching so `docs\nits\file`
+// is never falsely exempted. Paths that clean to empty, `.`, `..`, or `../...` fail
+// closed (return false), and policy files (`.stewardkit.toml`, `.stewardkit.local.toml`)
+// are NEVER exempt regardless of directory separator (`/` or `\`).
+func IsPathExempt(relPath string, normExempt []string) bool {
+	return isPathExemptWithOS(relPath, normExempt, runtime.GOOS == "windows")
+}
+
+func isPathExemptWithOS(relPath string, normExempt []string, foldBackslash bool) bool {
+	if len(normExempt) == 0 || relPath == "" {
 		return false
 	}
 	norm := relPath
+	if foldBackslash {
+		norm = strings.ReplaceAll(norm, `\`, "/")
+	}
+	norm = strings.TrimLeft(norm, "/")
+	if norm == "" {
+		return false
+	}
+	norm = path.Clean(norm)
 	for strings.HasPrefix(norm, "./") {
 		norm = norm[2:]
 	}
 	norm = strings.Trim(norm, "/")
-	if norm == "" {
+	if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
 		return false
 	}
-	baseLower := strings.ToLower(path.Base(norm))
+
+	// Policy-file guard: extract basename across BOTH '/' and '\' on every OS so
+	// `docs/nits/sub\.stewardkit.toml` is never exempted anywhere.
+	base := norm
+	if idx := strings.LastIndexAny(norm, `/\`); idx >= 0 {
+		base = norm[idx+1:]
+	}
+	baseLower := strings.ToLower(base)
 	if baseLower == ".stewardkit.toml" || baseLower == ".stewardkit.local.toml" {
 		return false
 	}
-	for _, ex := range exemptPatterns {
+
+	for _, ex := range normExempt {
+		if ex == "" {
+			continue
+		}
 		if norm == ex || strings.HasPrefix(norm, ex+"/") {
 			return true
 		}
 	}
 	return false
+}
+
+// normalizeLineEndings lazily converts CRLF ("\r\n") and lone CR ("\r") to LF ("\n").
+// Zero allocations when source contains no '\r'.
+func normalizeLineEndings(source string) string {
+	if strings.IndexByte(source, '\r') < 0 {
+		return source
+	}
+	source = strings.ReplaceAll(source, "\r\n", "\n")
+	if strings.IndexByte(source, '\r') >= 0 {
+		source = strings.ReplaceAll(source, "\r", "\n")
+	}
+	return source
 }

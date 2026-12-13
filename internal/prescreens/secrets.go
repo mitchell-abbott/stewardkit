@@ -288,15 +288,54 @@ func (r tokenSecretRule) rightBoundaryOK(text string, bodyEnd int) bool {
 // Zero-trust: never honors inline allow/ignore comments and never echoes raw secret
 // token values in findings or snippets. Always returns a non-nil slice.
 func ScanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string) []PrescreenFinding {
+	return scanDiffSecrets(diffText, repoSubpath, exemptPatterns, false)
+}
+
+func scanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string, caseInsensitiveSubpath bool) []PrescreenFinding {
 	findings := []PrescreenFinding{}
 	if diffText == "" {
 		return findings
 	}
 
-	normExempt := normalizeExemptPatterns(exemptPatterns)
+	normExempt := NormalizeExemptPatterns(exemptPatterns)
 
-	WalkDiffAddedLines(diffText, repoSubpath, func(entry DiffAddedLine) bool {
-		if len(normExempt) > 0 && isPathExempt(entry.Path, normExempt) {
+	type secretDedupKey struct {
+		path    string
+		line    int
+		ruleID  string
+		snippet string
+	}
+	seen := make(map[secretDedupKey]bool)
+	appendFinding := func(f PrescreenFinding) bool {
+		ln := 0
+		if f.Line != nil {
+			ln = *f.Line
+		}
+		k := secretDedupKey{
+			path:    f.Path,
+			line:    ln,
+			ruleID:  f.RuleID,
+			snippet: f.Snippet,
+		}
+		if seen[k] {
+			return len(findings) < maxFindingsPerCategory
+		}
+		seen[k] = true
+		findings = append(findings, f)
+		return len(findings) < maxFindingsPerCategory
+	}
+
+	lastPath := ""
+	lastExempt := false
+	hasLast := false
+
+	walkDiffAddedLines(diffText, repoSubpath, caseInsensitiveSubpath, func(entry DiffAddedLine) bool {
+		if !hasLast || entry.Path != lastPath {
+			lastPath = entry.Path
+			lastExempt = len(normExempt) > 0 && IsPathExempt(entry.Path, normExempt)
+			hasLast = true
+		}
+		if lastExempt {
 			return true
 		}
 
@@ -305,7 +344,7 @@ func ScanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string) []Pr
 		// 1. Private key headers ALWAYS flag (never placeholder-exempt).
 		if strings.Contains(added, "PRIVATE KEY") {
 			if pkMatch := privateKeyHeaderRE.FindString(added); pkMatch != "" {
-				findings = append(findings, PrescreenFinding{
+				if !appendFinding(PrescreenFinding{
 					Category: CategorySecret,
 					RuleID:   "private_key_header",
 					Severity: SeverityFail,
@@ -313,8 +352,7 @@ func ScanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string) []Pr
 					Line:     intPtr(entry.Line),
 					Summary:  "Private key PEM header detected in added line",
 					Snippet:  pkMatch + " (redacted)",
-				})
-				if len(findings) >= maxFindingsPerCategory {
+				}) {
 					return false
 				}
 			}
@@ -340,7 +378,7 @@ func ScanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string) []Pr
 				if isPlaceholderTokenBody(body) {
 					continue
 				}
-				findings = append(findings, PrescreenFinding{
+				if !appendFinding(PrescreenFinding{
 					Category: CategorySecret,
 					RuleID:   rule.ruleID,
 					Severity: SeverityFail,
@@ -348,8 +386,7 @@ func ScanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string) []Pr
 					Line:     intPtr(entry.Line),
 					Summary:  rule.summary,
 					Snippet:  prefix + "***REDACTED***",
-				})
-				if len(findings) >= maxFindingsPerCategory {
+				}) {
 					return false
 				}
 			}
@@ -362,7 +399,7 @@ func ScanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string) []Pr
 				if isPlaceholderURLCreds(user, password, host) {
 					continue
 				}
-				findings = append(findings, PrescreenFinding{
+				if !appendFinding(PrescreenFinding{
 					Category: CategorySecret,
 					RuleID:   "url_embedded_credentials",
 					Severity: SeverityFail,
@@ -370,8 +407,7 @@ func ScanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string) []Pr
 					Line:     intPtr(entry.Line),
 					Summary:  "Potential credentials embedded in URL detected in added line",
 					Snippet:  scheme + "***REDACTED***@" + host,
-				})
-				if len(findings) >= maxFindingsPerCategory {
+				}) {
 					return false
 				}
 			}
@@ -396,21 +432,54 @@ func diffLinePrefix(rawLine string) string {
 // redactPEMLine redacts PEM private key material on a single line while tracking multiline PEM state.
 // Resets unterminated PEM blocks ONLY on genuine diff/hunk boundaries (never on `+++ ` / `--- `).
 func redactPEMLine(rawLine string, inPEMBody bool) (string, bool) {
+	out, nextInPEM, _ := redactPEMLineWithCutoff(rawLine, inPEMBody, -1)
+	return out, nextInPEM
+}
+
+// redactPEMLineWithCutoff redacts PEM private key material on a single line and, when
+// lineCutoff >= 0, maps that rawLine byte cutoff into the corresponding byte offset in the
+// returned redacted line (mapping any cutoff inside a redacted PEM span to the end of the
+// redacted replacement so markers are never split and trailing unredacted bytes after the
+// cutoff are never included).
+func redactPEMLineWithCutoff(rawLine string, inPEMBody bool, lineCutoff int) (string, bool, int) {
+	track := lineCutoff >= 0
 	if inPEMBody && (strings.HasPrefix(rawLine, "diff --git ") || hunkRangeRE.MatchString(rawLine)) {
 		inPEMBody = false
+	}
+	if !inPEMBody && !strings.Contains(rawLine, "PRIVATE KEY") {
+		if track {
+			return rawLine, false, lineCutoff
+		}
+		return rawLine, false, -1
 	}
 
 	var out strings.Builder
 	pos := 0
 	n := len(rawLine)
+	mappedCutoff := 0
+	cutoffDone := !track
 
 	if inPEMBody {
 		fm := privateKeyFooterRE.FindStringIndex(rawLine[pos:])
 		prefix := diffLinePrefix(rawLine)
 		if fm == nil {
-			return prefix + "***REDACTED PEM KEY MATERIAL***", true
+			red := prefix + "***REDACTED PEM KEY MATERIAL***"
+			if track {
+				if lineCutoff == 0 {
+					return red, true, 0
+				}
+				return red, true, len(red)
+			}
+			return red, true, -1
 		}
 		fStart, fEnd := pos+fm[0], pos+fm[1]
+		if fStart < len(prefix) {
+			prefix = ""
+		}
+		if !cutoffDone && lineCutoff <= len(prefix) {
+			mappedCutoff = lineCutoff
+			cutoffDone = true
+		}
 		preFooter := rawLine[len(prefix):fStart]
 		if preFooter != "" {
 			out.WriteString(prefix)
@@ -420,6 +489,10 @@ func redactPEMLine(rawLine string, inPEMBody bool) (string, bool) {
 			out.WriteString(prefix)
 			out.WriteString(rawLine[fStart:fEnd])
 		}
+		if !cutoffDone && lineCutoff <= fEnd {
+			mappedCutoff = out.Len()
+			cutoffDone = true
+		}
 		inPEMBody = false
 		pos = fEnd
 	}
@@ -427,10 +500,24 @@ func redactPEMLine(rawLine string, inPEMBody bool) (string, bool) {
 	for pos < n {
 		hm := privateKeyHeaderRE.FindStringIndex(rawLine[pos:])
 		if hm == nil {
+			if pos == 0 {
+				if track {
+					return rawLine, false, lineCutoff
+				}
+				return rawLine, false, -1
+			}
+			if !cutoffDone {
+				mappedCutoff = out.Len() + (lineCutoff - pos)
+				cutoffDone = true
+			}
 			out.WriteString(rawLine[pos:])
 			break
 		}
 		hStart, hEnd := pos+hm[0], pos+hm[1]
+		if !cutoffDone && lineCutoff <= hStart {
+			mappedCutoff = out.Len() + (lineCutoff - pos)
+			cutoffDone = true
+		}
 		out.WriteString(rawLine[pos:hStart])
 		fm := privateKeyFooterRE.FindStringIndex(rawLine[hEnd:])
 		if fm != nil {
@@ -438,23 +525,50 @@ func redactPEMLine(rawLine string, inPEMBody bool) (string, bool) {
 			out.WriteString(rawLine[hStart:hEnd])
 			out.WriteString(" ***REDACTED PEM KEY MATERIAL*** ")
 			out.WriteString(rawLine[fStart:fEnd])
+			if !cutoffDone && lineCutoff <= fEnd {
+				mappedCutoff = out.Len()
+				cutoffDone = true
+			}
 			pos = fEnd
 		} else {
 			out.WriteString(rawLine[hStart:hEnd])
 			out.WriteString(" (redacted)")
+			if !cutoffDone {
+				mappedCutoff = out.Len()
+				cutoffDone = true
+			}
 			inPEMBody = true
 			break
 		}
 	}
 
-	return out.String(), inPEMBody
+	if !cutoffDone {
+		mappedCutoff = out.Len()
+	}
+	return out.String(), inPEMBody, mappedCutoff
 }
 
 // RedactSecretsInText redacts all detected non-placeholder secret tokens, URL credentials,
 // and PEM private key blocks from text in strictly linear O(N) time.
 func RedactSecretsInText(text string) string {
+	out, _ := redactSecretsInTextWithCutoff(text, -1)
+	return out
+}
+
+// redactSecretsInTextWithCutoff redacts secrets in text and, when cutoff >= 0, tracks the
+// exact byte position in the redacted output corresponding to byte offset `cutoff` in the
+// input. Any cutoff falling inside a redacted secret maps to the end of its replacement
+// marker so markers are never split and unredacted bytes beyond the cutoff are excluded.
+func redactSecretsInTextWithCutoff(text string, cutoff int) (string, int) {
 	if text == "" {
-		return text
+		if cutoff > 0 {
+			return text, 0
+		}
+		return text, cutoff
+	}
+	track := cutoff >= 0
+	if track && cutoff > len(text) {
+		cutoff = len(text)
 	}
 
 	// 1. Redact PEM private key blocks line-by-line (handles single-line, multiline, and PGP blocks).
@@ -462,10 +576,31 @@ func RedactSecretsInText(text string) string {
 		lines := strings.Split(text, "\n")
 		outLines := make([]string, len(lines))
 		inPEMBody := false
+		rawStart := 0
+		outPos := 0
+		mappedCutoff := 0
+		cutoffDone := !track
 		for i, rawLine := range lines {
-			outLines[i], inPEMBody = redactPEMLine(rawLine, inPEMBody)
+			rawEnd := rawStart + len(rawLine)
+			if !cutoffDone && cutoff <= rawEnd {
+				var outLineCutoff int
+				outLines[i], inPEMBody, outLineCutoff = redactPEMLineWithCutoff(rawLine, inPEMBody, cutoff-rawStart)
+				mappedCutoff = outPos + outLineCutoff
+				cutoffDone = true
+			} else {
+				outLines[i], inPEMBody = redactPEMLine(rawLine, inPEMBody)
+			}
+			outPos += len(outLines[i]) + 1
+			rawStart = rawEnd + 1
 		}
 		text = strings.Join(outLines, "\n")
+		if track {
+			if !cutoffDone {
+				cutoff = len(text)
+			} else {
+				cutoff = mappedCutoff
+			}
+		}
 	}
 
 	// 2. Redact provider tokens.
@@ -481,6 +616,8 @@ func RedactSecretsInText(text string) string {
 		b.Grow(len(text))
 		lastPos := 0
 		changed := false
+		mappedCutoff := 0
+		cutoffDone := !track
 		for _, m := range matches {
 			pfxStart, pfxEnd := m[2], m[3]
 			bodyStart, bodyEnd := m[4], m[5]
@@ -495,15 +632,30 @@ func RedactSecretsInText(text string) string {
 			if isPlaceholderTokenBody(body) {
 				continue
 			}
+			if !cutoffDone && cutoff <= pfxStart {
+				mappedCutoff = b.Len() + (cutoff - lastPos)
+				cutoffDone = true
+			}
 			b.WriteString(text[lastPos:pfxStart])
 			b.WriteString(prefix)
 			b.WriteString("***REDACTED***")
+			if !cutoffDone && cutoff <= bodyEnd {
+				mappedCutoff = b.Len()
+				cutoffDone = true
+			}
 			lastPos = bodyEnd
 			changed = true
 		}
 		if changed {
+			if !cutoffDone {
+				mappedCutoff = b.Len() + (cutoff - lastPos)
+				cutoffDone = true
+			}
 			b.WriteString(text[lastPos:])
 			text = b.String()
+			if track {
+				cutoff = mappedCutoff
+			}
 		}
 	}
 
@@ -515,6 +667,8 @@ func RedactSecretsInText(text string) string {
 			b.Grow(len(text))
 			lastPos := 0
 			changed := false
+			mappedCutoff := 0
+			cutoffDone := !track
 			for _, m := range matches {
 				fullStart, fullEnd := m[0], m[1]
 				scheme := text[m[2]:m[3]]
@@ -524,31 +678,188 @@ func RedactSecretsInText(text string) string {
 				if isPlaceholderURLCreds(user, password, host) {
 					continue
 				}
+				if !cutoffDone && cutoff <= fullStart {
+					mappedCutoff = b.Len() + (cutoff - lastPos)
+					cutoffDone = true
+				}
 				b.WriteString(text[lastPos:fullStart])
 				b.WriteString(scheme)
 				b.WriteString("***REDACTED***@")
 				b.WriteString(host)
+				if !cutoffDone && cutoff <= fullEnd {
+					mappedCutoff = b.Len()
+					cutoffDone = true
+				}
 				lastPos = fullEnd
 				changed = true
 			}
 			if changed {
+				if !cutoffDone {
+					mappedCutoff = b.Len() + (cutoff - lastPos)
+					cutoffDone = true
+				}
 				b.WriteString(text[lastPos:])
 				text = b.String()
+				if track {
+					cutoff = mappedCutoff
+				}
 			}
 		}
 	}
 
-	return text
+	return text, cutoff
 }
 
-// compactSnippet redacts secrets, collapses whitespace, and truncates to maxSnippetChars.
+const (
+	maxCompactSnippetWorkBytes = 8192
+	// Longest secret rule match (urlEmbeddedCredsRE: scheme 14 + user 64 + ':' 1 + pass 512 + '@' 1 + host 128 = 720 B)
+	// fits strictly inside 768 B, so any secret starting before len(work)-768 has full lookahead during redaction.
+	compactSnippetTailGuardBytes = 768
+)
+
+// compactSnippet redacts secrets, collapses whitespace, and truncates to maxSnippetChars
+// in O(1) bounded memory/time regardless of input size (never allocates strings.Fields or
+// full-string []rune slices over unbounded inputs).
 func compactSnippet(text string) string {
-	redacted := RedactSecretsInText(text)
-	collapsed := strings.Join(strings.Fields(redacted), " ")
-	if utf8.RuneCountInString(collapsed) <= maxSnippetChars {
-		return collapsed
+	if text == "" {
+		return ""
 	}
-	runes := []rune(collapsed)
-	prefix := strings.TrimRightFunc(string(runes[:maxSnippetChars-3]), unicode.IsSpace)
+
+	// Phase 1: skip leading whitespace and stream-collapse horizontal whitespace
+	// (preserving '\n' so multiline PEM redaction still triggers) into a bounded <=8 KiB buffer.
+	i := 0
+	n := len(text)
+	for i < n {
+		r, sz := utf8.DecodeRuneInString(text[i:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		i += sz
+	}
+	if i >= n {
+		return ""
+	}
+
+	workCap := n - i
+	if workCap > maxCompactSnippetWorkBytes {
+		workCap = maxCompactSnippetWorkBytes
+	}
+	var work strings.Builder
+	work.Grow(workCap)
+
+	pendingSpace := false
+	lastWasNewline := false
+	for i < n {
+		r, sz := utf8.DecodeRuneInString(text[i:])
+		if r == '\n' {
+			pendingSpace = false
+			if !lastWasNewline {
+				if work.Len()+1 > maxCompactSnippetWorkBytes {
+					break
+				}
+				work.WriteByte('\n')
+				lastWasNewline = true
+			}
+			i += sz
+			continue
+		}
+		if unicode.IsSpace(r) {
+			pendingSpace = true
+			i += sz
+			continue
+		}
+		need := sz
+		if pendingSpace && work.Len() > 0 && !lastWasNewline {
+			need++
+		}
+		if work.Len()+need > maxCompactSnippetWorkBytes {
+			break
+		}
+		if pendingSpace && work.Len() > 0 && !lastWasNewline {
+			work.WriteByte(' ')
+		}
+		pendingSpace = false
+		lastWasNewline = false
+		work.WriteString(text[i : i+sz])
+		i += sz
+	}
+	workTruncated := i < n
+
+	// Phase 2: redact secrets on the bounded working buffer (<=8 KiB).
+	// When Phase 1 truncated the input, drop the mapped trailing guard window (768 B of
+	// pre-redaction work bytes) so a secret split across the 8 KiB cutoff can never leak
+	// unredacted bytes into the snippet if an earlier huge token/PEM shrank the buffer.
+	workStr := work.String()
+	var redacted string
+	if workTruncated {
+		rawCutoff := len(workStr) - compactSnippetTailGuardBytes
+		if rawCutoff < 0 {
+			rawCutoff = 0
+		}
+		var safeEnd int
+		redacted, safeEnd = redactSecretsInTextWithCutoff(workStr, rawCutoff)
+		if safeEnd < 0 {
+			safeEnd = 0
+		}
+		if safeEnd > len(redacted) {
+			safeEnd = len(redacted)
+		}
+		for safeEnd > 0 && safeEnd < len(redacted) && !utf8.RuneStart(redacted[safeEnd]) {
+			safeEnd--
+		}
+		redacted = redacted[:safeEnd]
+	} else {
+		redacted = RedactSecretsInText(workStr)
+	}
+
+	// Phase 3: stream-collapse all whitespace (including '\n') and stop once maxSnippetChars
+	// runes are exceeded, preserving exact prior truncation semantics.
+	var out strings.Builder
+	outCap := len(redacted)
+	if outCap > maxSnippetChars*4 {
+		outCap = maxSnippetChars * 4
+	}
+	out.Grow(outCap)
+
+	runeCount := 0
+	prefixEndByte := 0
+	pendingOutSpace := false
+	exceeded := workTruncated
+	prefixLimit := maxSnippetChars - 3
+
+	for _, r := range redacted {
+		if unicode.IsSpace(r) {
+			if runeCount > 0 {
+				pendingOutSpace = true
+			}
+			continue
+		}
+		if pendingOutSpace {
+			if runeCount >= maxSnippetChars {
+				exceeded = true
+				break
+			}
+			out.WriteByte(' ')
+			runeCount++
+			if runeCount <= prefixLimit {
+				prefixEndByte = out.Len()
+			}
+			pendingOutSpace = false
+		}
+		if runeCount >= maxSnippetChars {
+			exceeded = true
+			break
+		}
+		out.WriteRune(r)
+		runeCount++
+		if runeCount <= prefixLimit {
+			prefixEndByte = out.Len()
+		}
+	}
+
+	if !exceeded {
+		return out.String()
+	}
+	prefix := strings.TrimRightFunc(out.String()[:prefixEndByte], unicode.IsSpace)
 	return prefix + "..."
 }

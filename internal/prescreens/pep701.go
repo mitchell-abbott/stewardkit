@@ -167,6 +167,7 @@ type fstrLexFrame struct {
 	nestedBrace       int
 	parenDepth        int
 	inLambda          bool
+	startLine         int
 	exprStartLine     int
 	exprStartPos      int
 	exprHasBackslash  bool
@@ -380,6 +381,7 @@ func looksLikePEP695GenericDef(s string, pos int) bool {
 //   - PEP 695 `type Alias = ...`, `def f[T](...)`, `class C[T]:` when minVersion < 3.12
 //   - PEP 654 `except*` when minVersion < 3.11
 func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []PrescreenFinding {
+	source = normalizeLineEndings(source)
 	findings := []PrescreenFinding{}
 	minVerStr := minVersion.String()
 
@@ -504,6 +506,7 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 					isRaw:             top.isRaw,
 					outerActiveQuotes: top.outerActiveQuotes,
 					activeQuotes:      newActive,
+					startLine:         lineNo,
 					exprStartLine:     lineNo,
 					exprStartPos:      pos,
 					parentFExprIdx:    len(stack),
@@ -590,6 +593,7 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 					isRaw:             top.isRaw,
 					outerActiveQuotes: top.outerActiveQuotes,
 					activeQuotes:      top.activeQuotes,
+					startLine:         lineNo,
 					exprStartLine:     lineNo,
 					exprStartPos:      pos,
 					parentFExprIdx:    len(stack),
@@ -712,6 +716,7 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 					isTriple:          len(delim) == 3,
 					isRaw:             isRaw,
 					outerActiveQuotes: outerMask,
+					startLine:         lineNo,
 					parentFExprIdx:    parentFExprIdx,
 				})
 				pos += pfxLen + len(delim)
@@ -963,6 +968,31 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 		pos++
 	}
 
+	// Emit syntax error for any f-string / expression / format-spec frame still open at EOF.
+	if pos >= n && len(stack) > 0 && len(findings) < maxFindingsPerCategory {
+		top := stack[len(stack)-1]
+		errLine := top.startLine
+		if errLine <= 0 {
+			errLine = lineNo
+		}
+		switch top.kind {
+		case frameFString:
+			addFinding(
+				errLine,
+				"python_syntax_compat",
+				fmt.Sprintf("Incompatible with Python >=%s: unterminated f-string literal", minVerStr),
+				lineAt(errLine),
+			)
+		case frameFExpr, frameFormatSpec:
+			addFinding(
+				errLine,
+				"python_syntax_compat",
+				fmt.Sprintf("Incompatible with Python >=%s: f-string: expecting '}'", minVerStr),
+				lineAt(errLine),
+			)
+		}
+	}
+
 	return findings
 }
 
@@ -973,6 +1003,15 @@ func CheckPythonCompat(
 	repoRoot string,
 	changedPyPaths []string,
 	minVersion *PythonVersion,
+) (*PythonVersion, []PrescreenFinding) {
+	return checkPythonCompat(repoRoot, changedPyPaths, minVersion, nil)
+}
+
+func checkPythonCompat(
+	repoRoot string,
+	changedPyPaths []string,
+	minVersion *PythonVersion,
+	cache *pySourceCache,
 ) (*PythonVersion, []PrescreenFinding) {
 	findings := []PrescreenFinding{}
 
@@ -1002,7 +1041,7 @@ func CheckPythonCompat(
 		if len(findings) >= maxFindingsPerCategory {
 			break
 		}
-		source, err := testparsers.ReadTestFileInRoot(repoRoot, relPath)
+		source, err := readPySource(repoRoot, relPath, cache)
 		if err != nil {
 			continue
 		}

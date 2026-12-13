@@ -10,10 +10,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
-	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
-const maxPyScopeDepth = 256
+const (
+	maxPyScopeDepth    = 256
+	maxPyPerfFStrDepth = 128
+)
 
 var (
 	unboundedReadRE = regexp.MustCompile(
@@ -577,8 +579,21 @@ func decodePyStringBody(raw string, isRaw bool) string {
 	return b.String()
 }
 
+type pyPerfFStrFrame struct {
+	kind        fstrFrameKind
+	quote       string
+	isTriple    bool
+	isRaw       bool
+	parenDepth  int
+	nestedBrace int
+	lambdaDepth int
+}
+
 // tokenizePyPerf tokenizes Python source in a single strictly O(N) pass with
-// implicit line joining across (), [], {} and tab-expanded indentation tracking.
+// implicit line joining across (), [], {}, tab-expanded indentation tracking,
+// and an iterative explicit heap-stack f-string frame machine (zero recursion,
+// bounded depth <= maxPyPerfFStrDepth) supporting Python 3.12+ PEP 701 nested
+// quotes, format specs, and calls inside f-string expressions.
 func tokenizePyPerf(source string) []pyPerfTok {
 	n := len(source)
 	tokens := make([]pyPerfTok, 0, 128)
@@ -588,12 +603,167 @@ func tokenizePyPerf(source string) []pyPerfTok {
 	atLineStart := true
 	lineIndent := 0
 	lineHasToken := false
+	fstack := make([]pyPerfFStrFrame, 0, 8)
+	noCloseBraceUntil := -1
 
 	for pos < n {
+		// Branch A: inside f-string literal body.
+		if len(fstack) > 0 && fstack[len(fstack)-1].kind == frameFString {
+			top := &fstack[len(fstack)-1]
+			if strings.HasPrefix(source[pos:], top.quote) {
+				pos += len(top.quote)
+				fstack = fstack[:len(fstack)-1]
+				continue
+			}
+			ch := source[pos]
+			if ch == '\n' {
+				if !top.isTriple {
+					// Unterminated single-line f-string: unwind this frame and let outer context handle '\n'.
+					fstack = fstack[:len(fstack)-1]
+					continue
+				}
+				line++
+				pos++
+				continue
+			}
+			if ch == '\\' {
+				// Skip Python named unicode escapes `\N{...}` in non-raw f-strings in strictly O(N) time.
+				if !top.isRaw && pos+2 < n && source[pos+1] == 'N' && source[pos+2] == '{' {
+					if pos+3 >= noCloseBraceUntil {
+						k := pos + 3
+						for k < n && source[k] != '}' && source[k] != '\n' && source[k] != '\\' && source[k] != '{' && source[k] != top.quote[0] {
+							k++
+						}
+						if k < n && source[k] == '}' {
+							pos = k + 1
+							continue
+						}
+						noCloseBraceUntil = k
+					}
+				}
+				if pos+1 < n {
+					if source[pos+1] == '{' || source[pos+1] == '}' {
+						pos++
+						continue
+					}
+					if source[pos+1] == '\n' {
+						line++
+					}
+					pos += 2
+				} else {
+					pos++
+				}
+				continue
+			}
+			if ch == '{' {
+				if pos+1 < n && source[pos+1] == '{' {
+					pos += 2
+					continue
+				}
+				if len(fstack) >= maxPyPerfFStrDepth {
+					break
+				}
+				fstack = append(fstack, pyPerfFStrFrame{
+					kind:     frameFExpr,
+					quote:    top.quote,
+					isTriple: top.isTriple,
+					isRaw:    top.isRaw,
+				})
+				tokens = append(tokens, pyPerfTok{kind: ptLBrace, line: line, endLine: line, indent: lineIndent})
+				lineHasToken = true
+				pos++
+				continue
+			}
+			if ch == '}' {
+				if pos+1 < n && source[pos+1] == '}' {
+					pos += 2
+					continue
+				}
+				pos++
+				continue
+			}
+			pos++
+			continue
+		}
+
+		// Branch B: inside f-string format_spec (`#` and quotes are literal; nested `{...}` re-enters expression mode).
+		if len(fstack) > 0 && fstack[len(fstack)-1].kind == frameFormatSpec {
+			top := &fstack[len(fstack)-1]
+			if strings.HasPrefix(source[pos:], top.quote) {
+				fstack = fstack[:len(fstack)-1]
+				tokens = append(tokens, pyPerfTok{kind: ptRBrace, line: line, endLine: line, indent: lineIndent})
+				continue
+			}
+			ch := source[pos]
+			if ch == '\n' {
+				if !top.isTriple {
+					fstack = fstack[:len(fstack)-1]
+					tokens = append(tokens, pyPerfTok{kind: ptRBrace, line: line, endLine: line, indent: lineIndent})
+					continue
+				}
+				line++
+				pos++
+				continue
+			}
+			if ch == '\\' {
+				if !top.isRaw && pos+2 < n && source[pos+1] == 'N' && source[pos+2] == '{' {
+					if pos+3 >= noCloseBraceUntil {
+						k := pos + 3
+						for k < n && source[k] != '}' && source[k] != '\n' && source[k] != '\\' && source[k] != '{' && source[k] != top.quote[0] {
+							k++
+						}
+						if k < n && source[k] == '}' {
+							pos = k + 1
+							continue
+						}
+						noCloseBraceUntil = k
+					}
+				}
+				if pos+1 < n {
+					if source[pos+1] == '{' || source[pos+1] == '}' {
+						pos++
+						continue
+					}
+					if source[pos+1] == '\n' {
+						line++
+					}
+					pos += 2
+				} else {
+					pos++
+				}
+				continue
+			}
+			if ch == '{' {
+				if len(fstack) >= maxPyPerfFStrDepth {
+					break
+				}
+				fstack = append(fstack, pyPerfFStrFrame{
+					kind:     frameFExpr,
+					quote:    top.quote,
+					isTriple: top.isTriple,
+					isRaw:    top.isRaw,
+				})
+				tokens = append(tokens, pyPerfTok{kind: ptLBrace, line: line, endLine: line, indent: lineIndent})
+				lineHasToken = true
+				pos++
+				continue
+			}
+			if ch == '}' {
+				fstack = fstack[:len(fstack)-1]
+				tokens = append(tokens, pyPerfTok{kind: ptRBrace, line: line, endLine: line, indent: lineIndent})
+				pos++
+				continue
+			}
+			pos++
+			continue
+		}
+
+		// Branch C: normal Python code (top-level or inside frameFExpr).
+		inFExpr := len(fstack) > 0
 		ch := source[pos]
 
-		// Measure physical line indentation.
-		if atLineStart {
+		// Measure physical line indentation (only at top-level outside f-strings).
+		if !inFExpr && atLineStart {
 			col := 0
 			for pos < n {
 				if source[pos] == ' ' {
@@ -639,18 +809,41 @@ func tokenizePyPerf(source string) []pyPerfTok {
 
 		// Newline
 		if ch == '\n' {
-			if parenDepth == 0 && lineHasToken {
-				tokens = append(tokens, pyPerfTok{kind: ptNewline, line: line, endLine: line})
-				lineHasToken = false
+			if !inFExpr {
+				if parenDepth == 0 && lineHasToken {
+					tokens = append(tokens, pyPerfTok{kind: ptNewline, line: line, endLine: line})
+					lineHasToken = false
+				}
+				atLineStart = true
 			}
 			line++
 			pos++
-			atLineStart = true
 			continue
 		}
 
 		// String / bytes / f-string literal
 		if pfxLen, isRaw, isBytes, isFStr, delim, ok := matchPyStringStart(source, pos); ok {
+			if isFStr {
+				if len(fstack) >= maxPyPerfFStrDepth {
+					break
+				}
+				tokens = append(tokens, pyPerfTok{
+					kind:    ptOther,
+					line:    line,
+					endLine: line,
+					indent:  lineIndent,
+				})
+				lineHasToken = true
+				fstack = append(fstack, pyPerfFStrFrame{
+					kind:     frameFString,
+					quote:    delim,
+					isTriple: len(delim) == 3,
+					isRaw:    isRaw,
+				})
+				pos += pfxLen + len(delim)
+				continue
+			}
+
 			startLine := line
 			bodyStart := pos + pfxLen + len(delim)
 			pos = bodyStart
@@ -686,7 +879,7 @@ func tokenizePyPerf(source string) []pyPerfTok {
 			if !closed {
 				bodyEnd = pos
 			}
-			if !isBytes && !isFStr && closed {
+			if !isBytes && closed {
 				tokens = append(tokens, pyPerfTok{
 					kind:    ptString,
 					strVal:  decodePyStringBody(source[bodyStart:bodyEnd], isRaw),
@@ -709,6 +902,12 @@ func tokenizePyPerf(source string) []pyPerfTok {
 		// Identifiers & keywords
 		if ok, _ := isPyIdentStart(source, pos); ok {
 			ident, nextPos := scanPyIdent(source, pos)
+			if inFExpr && ident == "lambda" {
+				top := &fstack[len(fstack)-1]
+				if top.parenDepth == 0 && top.nestedBrace == 0 {
+					top.lambdaDepth++
+				}
+			}
 			tokens = append(tokens, pyPerfTok{
 				kind:    ptIdent,
 				text:    ident,
@@ -721,7 +920,73 @@ func tokenizePyPerf(source string) []pyPerfTok {
 			continue
 		}
 
-		// Punctuation
+		// Punctuation inside frameFExpr
+		if inFExpr {
+			top := &fstack[len(fstack)-1]
+			switch ch {
+			case '(':
+				top.parenDepth++
+				tokens = append(tokens, pyPerfTok{kind: ptLParen, line: line, endLine: line, indent: lineIndent})
+			case ')':
+				if top.parenDepth > 0 {
+					top.parenDepth--
+				}
+				tokens = append(tokens, pyPerfTok{kind: ptRParen, line: line, endLine: line, indent: lineIndent})
+			case '[':
+				top.parenDepth++
+				tokens = append(tokens, pyPerfTok{kind: ptLBrack, line: line, endLine: line, indent: lineIndent})
+			case ']':
+				if top.parenDepth > 0 {
+					top.parenDepth--
+				}
+				tokens = append(tokens, pyPerfTok{kind: ptRBrack, line: line, endLine: line, indent: lineIndent})
+			case '{':
+				top.nestedBrace++
+				tokens = append(tokens, pyPerfTok{kind: ptLBrace, line: line, endLine: line, indent: lineIndent})
+			case '}':
+				if top.nestedBrace > 0 {
+					top.nestedBrace--
+					tokens = append(tokens, pyPerfTok{kind: ptRBrace, line: line, endLine: line, indent: lineIndent})
+				} else {
+					fstack = fstack[:len(fstack)-1]
+					tokens = append(tokens, pyPerfTok{kind: ptRBrace, line: line, endLine: line, indent: lineIndent})
+				}
+			case ':':
+				if pos+1 < n && source[pos+1] == '=' {
+					tokens = append(tokens, pyPerfTok{kind: ptOther, line: line, endLine: line, indent: lineIndent})
+					pos += 2
+					lineHasToken = true
+					continue
+				}
+				if top.parenDepth == 0 && top.nestedBrace == 0 {
+					if top.lambdaDepth > 0 {
+						top.lambdaDepth--
+						tokens = append(tokens, pyPerfTok{kind: ptColon, line: line, endLine: line, indent: lineIndent})
+					} else {
+						top.kind = frameFormatSpec
+						pos++
+						continue
+					}
+				} else {
+					tokens = append(tokens, pyPerfTok{kind: ptColon, line: line, endLine: line, indent: lineIndent})
+				}
+			case '.':
+				tokens = append(tokens, pyPerfTok{kind: ptDot, line: line, endLine: line, indent: lineIndent})
+			case ',':
+				tokens = append(tokens, pyPerfTok{kind: ptComma, line: line, endLine: line, indent: lineIndent})
+			case ';':
+				tokens = append(tokens, pyPerfTok{kind: ptSemi, line: line, endLine: line, indent: lineIndent})
+			case '@':
+				tokens = append(tokens, pyPerfTok{kind: ptAt, line: line, endLine: line, indent: lineIndent})
+			default:
+				tokens = append(tokens, pyPerfTok{kind: ptOther, line: line, endLine: line, indent: lineIndent})
+			}
+			lineHasToken = true
+			pos++
+			continue
+		}
+
+		// Top-level punctuation
 		switch ch {
 		case '(':
 			parenDepth++
@@ -768,6 +1033,15 @@ func tokenizePyPerf(source string) []pyPerfTok {
 		}
 		lineHasToken = true
 		pos++
+	}
+
+	// Close any synthetic f-string expression braces left open at EOF or depth cap.
+	for len(fstack) > 0 {
+		top := fstack[len(fstack)-1]
+		fstack = fstack[:len(fstack)-1]
+		if top.kind == frameFExpr || top.kind == frameFormatSpec {
+			tokens = append(tokens, pyPerfTok{kind: ptRBrace, line: line, endLine: line, indent: lineIndent})
+		}
 	}
 
 	if lineHasToken {
@@ -897,6 +1171,7 @@ func extractPyASTPerfFindings(
 	if maxRemaining <= 0 || len(addedLines) == 0 || strings.ContainsRune(source, 0) {
 		return nil
 	}
+	source = normalizeLineEndings(source)
 
 	rawLines := strings.Split(source, "\n")
 	sortedAdded := make([]int, 0, len(addedLines))
@@ -947,10 +1222,16 @@ func extractPyASTPerfFindings(
 		if start >= end || len(findings) >= maxRemaining {
 			return
 		}
-		// Track active lambda overrides by enclosing bracket depth so calls inside
-		// `lambda ...: ...` reset (inLoop, inAsyncFn) to (false, false).
+		// Track active lambda overrides with an explicit stack of {depth, seenColon}
+		// so parameter commas (`lambda a, b: ...`) never prematurely exit the lambda,
+		// while body-terminating commas (`call(lambda a, b: a + b, re.compile(...))`)
+		// and closing brackets restore outer (inLoop, inAsyncFn) state.
+		type lambdaFrame struct {
+			depth     int
+			seenColon bool
+		}
 		parenDepth := 0
-		lambdaResetDepth := -1 // -1 when not inside a lambda
+		var lambdaStack []lambdaFrame
 
 		for i := start; i < end && len(findings) < maxRemaining; i++ {
 			tok := tokens[i]
@@ -959,23 +1240,34 @@ func extractPyASTPerfFindings(
 				parenDepth++
 				continue
 			case ptRParen, ptRBrack, ptRBrace:
-				if lambdaResetDepth >= 0 && parenDepth == lambdaResetDepth {
-					lambdaResetDepth = -1
-				}
 				if parenDepth > 0 {
 					parenDepth--
 				}
+				for len(lambdaStack) > 0 && lambdaStack[len(lambdaStack)-1].depth > parenDepth {
+					lambdaStack = lambdaStack[:len(lambdaStack)-1]
+				}
+				continue
+			case ptColon:
+				if len(lambdaStack) > 0 {
+					top := &lambdaStack[len(lambdaStack)-1]
+					if top.depth == parenDepth && !top.seenColon {
+						top.seenColon = true
+					}
+				}
 				continue
 			case ptComma:
-				if lambdaResetDepth >= 0 && parenDepth == lambdaResetDepth {
-					lambdaResetDepth = -1
+				for len(lambdaStack) > 0 {
+					top := lambdaStack[len(lambdaStack)-1]
+					if top.depth == parenDepth && top.seenColon {
+						lambdaStack = lambdaStack[:len(lambdaStack)-1]
+					} else {
+						break
+					}
 				}
 				continue
 			case ptIdent:
 				if tok.text == "lambda" {
-					if lambdaResetDepth < 0 {
-						lambdaResetDepth = parenDepth
-					}
+					lambdaStack = append(lambdaStack, lambdaFrame{depth: parenDepth, seenColon: false})
 					continue
 				}
 			default:
@@ -1010,8 +1302,8 @@ func extractPyASTPerfFindings(
 				continue
 			}
 
-			effLoop := inLoop && lambdaResetDepth < 0
-			effAsync := inAsyncFn && lambdaResetDepth < 0
+			effLoop := inLoop && len(lambdaStack) == 0
+			effAsync := inAsyncFn && len(lambdaStack) == 0
 
 			// Check 3.1: nested-quantifier regex literal in `re.<func>(<str_const>, ...)`
 			if partCount == 2 && parts[0] == "re" && pyRegexFuncs[parts[1]] {
@@ -1089,6 +1381,10 @@ func extractPyASTPerfFindings(
 		}
 	}
 
+	decRunEnd := -1
+	decRunIndent := -1
+	decRunResets := false
+
 	for sIdx, stmt := range stmts {
 		if len(findings) >= maxRemaining {
 			break
@@ -1139,17 +1435,26 @@ func extractPyASTPerfFindings(
 		curLoop, curAsync := currentScope()
 
 		// Decorators attached to `def`/`async def`/`class` run outside the loop/async context in Python AST.
+		// Cache active contiguous decorator runs so each `@` statement is visited O(1) times (strictly O(S)).
 		if first.kind == ptAt {
-			nextIdx := sIdx + 1
-			for nextIdx < len(stmts) && stmts[nextIdx].indent == stmt.indent && tokens[stmts[nextIdx].start].kind == ptAt {
-				nextIdx++
+			if sIdx >= decRunEnd || stmt.indent != decRunIndent {
+				nextIdx := sIdx + 1
+				for nextIdx < len(stmts) && stmts[nextIdx].indent == stmt.indent && tokens[stmts[nextIdx].start].kind == ptAt {
+					nextIdx++
+				}
+				decRunEnd = nextIdx
+				decRunIndent = stmt.indent
+				decRunResets = false
+				if nextIdx < len(stmts) && stmts[nextIdx].indent == stmt.indent {
+					nt := tokens[stmts[nextIdx].start]
+					if nt.kind == ptIdent && (nt.text == "def" || nt.text == "class" || nt.text == "async") {
+						decRunResets = true
+					}
+				}
 			}
 			decLoop, decAsync := curLoop, curAsync
-			if nextIdx < len(stmts) && stmts[nextIdx].indent == stmt.indent {
-				nt := tokens[stmts[nextIdx].start]
-				if nt.kind == ptIdent && (nt.text == "def" || nt.text == "class" || nt.text == "async") {
-					decLoop, decAsync = false, false
-				}
+			if decRunResets {
+				decLoop, decAsync = false, false
 			}
 			scanRange(stmt.start, stmt.end, decLoop, decAsync)
 			continue
@@ -1285,12 +1590,21 @@ func ScanDiffPerformance(
 	repoRoot, diffText, repoSubpath string,
 	changedFiles, exemptPatterns []string,
 ) []PrescreenFinding {
+	return scanDiffPerformance(repoRoot, diffText, repoSubpath, changedFiles, exemptPatterns, false, nil)
+}
+
+func scanDiffPerformance(
+	repoRoot, diffText, repoSubpath string,
+	changedFiles, exemptPatterns []string,
+	caseInsensitiveSubpath bool,
+	cache *pySourceCache,
+) []PrescreenFinding {
 	findings := []PrescreenFinding{}
 	if diffText == "" {
 		return findings
 	}
 
-	normExempt := normalizeExemptPatterns(exemptPatterns)
+	normExempt := NormalizeExemptPatterns(exemptPatterns)
 
 	type dedupKey struct {
 		path   string
@@ -1319,15 +1633,31 @@ func ScanDiffPerformance(
 		line int
 		text string
 	}
+	type addedLineDedupKey struct {
+		path string
+		line int
+		text string
+	}
 	addedOrder := make([]string, 0, 16)
 	addedByFile := make(map[string][]lineEntry)
-	WalkDiffAddedLines(diffText, repoSubpath, func(entry DiffAddedLine) bool {
-		if len(normExempt) > 0 && isPathExempt(entry.Path, normExempt) {
+	seenAddedLines := make(map[addedLineDedupKey]bool)
+	lastPath := ""
+	lastSkip := false
+	hasLast := false
+	walkDiffAddedLines(diffText, repoSubpath, caseInsensitiveSubpath, func(entry DiffAddedLine) bool {
+		if !hasLast || entry.Path != lastPath {
+			lastPath = entry.Path
+			lastSkip = (len(normExempt) > 0 && IsPathExempt(entry.Path, normExempt)) || isPerfExcludedPath(entry.Path)
+			hasLast = true
+		}
+		if lastSkip {
 			return true
 		}
-		if isPerfExcludedPath(entry.Path) {
+		ak := addedLineDedupKey{path: entry.Path, line: entry.Line, text: entry.Text}
+		if seenAddedLines[ak] {
 			return true
 		}
+		seenAddedLines[ak] = true
 		if _, exists := addedByFile[entry.Path]; !exists {
 			addedOrder = append(addedOrder, entry.Path)
 		}
@@ -1361,7 +1691,7 @@ func ScanDiffPerformance(
 		if len(findings) >= maxFindingsPerCategory {
 			return findings
 		}
-		source, err := testparsers.ReadTestFileInRoot(repoRoot, relPath)
+		source, err := readPySource(repoRoot, relPath, cache)
 		if err != nil {
 			continue
 		}
