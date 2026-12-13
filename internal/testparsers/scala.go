@@ -1,0 +1,492 @@
+package testparsers
+
+import (
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var (
+	scalaTestFileRE = regexp.MustCompile(`(?:Spec|Tests?|Suite)\.scala$`)
+
+	scalaTypeKeywords = map[string]bool{
+		"class":  true,
+		"object": true,
+		"trait":  true,
+	}
+	scalaDeclPrevIdents = map[string]bool{
+		"def":     true,
+		"val":     true,
+		"var":     true,
+		"class":   true,
+		"object":  true,
+		"trait":   true,
+		"case":    true,
+		"type":    true,
+		"import":  true,
+		"package": true,
+	}
+	scalaJUnitAnnotations = map[string]bool{
+		"Test":              true,
+		"ParameterizedTest": true,
+		"RepeatedTest":      true,
+		"TestFactory":       true,
+		"TestTemplate":      true,
+	}
+	scalaDefModifiers = map[string]bool{
+		"override":  true,
+		"final":     true,
+		"private":   true,
+		"protected": true,
+		"implicit":  true,
+		"inline":    true,
+		"lazy":      true,
+		"sealed":    true,
+		"abstract":  true,
+	}
+	scalaMUnitNameModifiers = map[string]bool{
+		"only":   true,
+		"ignore": true,
+		"flaky":  true,
+		"fail":   true,
+		"tag":    true,
+	}
+	scalaFlatSpecVerbs = map[string]bool{
+		"should": true,
+		"must":   true,
+		"can":    true,
+	}
+	scalaTypeBodyStopIdents = map[string]bool{
+		"class":   true,
+		"object":  true,
+		"trait":   true,
+		"def":     true,
+		"val":     true,
+		"var":     true,
+		"package": true,
+		"import":  true,
+	}
+)
+
+type scalaTypeEntry struct {
+	depth int
+	name  string
+}
+
+type scalaRawLiteral struct {
+	suites []string
+	title  string
+}
+
+func scalaLexerConfig() *LexerConfig {
+	cfg := DefaultLexerConfig()
+	cfg.NestedBlockComments = true
+	cfg.SingleQuoteStrings = false
+	cfg.RustCharAndLifetimes = true
+	cfg.BacktickIdentifiers = true
+	cfg.TripleQuoteStrings = true
+	cfg.TripleQuoteRaw = true
+	cfg.ScalaStrings = true
+	return &cfg
+}
+
+// IsScalaTestFile reports whether path matches Scala test file naming conventions.
+func IsScalaTestFile(path, relPosix string) bool {
+	_ = relPosix
+	return scalaTestFileRE.MatchString(filepath.Base(path))
+}
+
+func scalaIsMemberOrDecl(tokens []Token, idx int) bool {
+	if idx == 0 {
+		return false
+	}
+	prev := tokens[idx-1]
+	if prev.Kind == TokPunct && prev.Value == "." {
+		return true
+	}
+	if prev.Kind == TokIdent && scalaDeclPrevIdents[prev.Value] {
+		return true
+	}
+	return false
+}
+
+func scalaReadFirstArg(tokens []Token, openParenIdx int) ([]Token, string, int) {
+	var argTokens []Token
+	depth := 0
+	scan := openParenIdx + 1
+	total := len(tokens)
+	term := ""
+	for scan < total {
+		tk := tokens[scan]
+		if tk.Kind == TokPunct && (tk.Value == "(" || tk.Value == "[" || tk.Value == "{") {
+			depth++
+			argTokens = append(argTokens, tk)
+		} else if tk.Kind == TokPunct && (tk.Value == ")" || tk.Value == "]" || tk.Value == "}") {
+			if depth == 0 && tk.Value == ")" {
+				term = ")"
+				break
+			}
+			if depth > 0 {
+				depth--
+			}
+			argTokens = append(argTokens, tk)
+		} else if tk.Kind == TokPunct && tk.Value == "," && depth == 0 {
+			term = ","
+			break
+		} else {
+			argTokens = append(argTokens, tk)
+		}
+		scan++
+	}
+	return argTokens, term, scan
+}
+
+func scalaExtractTestNameArg(argTokens []Token) (string, bool) {
+	if len(argTokens) == 0 {
+		return "", false
+	}
+	if len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) {
+		return argTokens[0].Value, true
+	}
+	if len(argTokens) >= 3 &&
+		(argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) &&
+		argTokens[1].Kind == TokPunct &&
+		argTokens[1].Value == "." &&
+		argTokens[2].Kind == TokIdent &&
+		scalaMUnitNameModifiers[argTokens[2].Value] {
+		return argTokens[0].Value, true
+	}
+	return "", false
+}
+
+func scalaComputeSuiteScopes(tokens []Token) [][]string {
+	total := len(tokens)
+	enters := make(map[int][]string)
+	exits := make(map[int]int)
+
+	idx := 0
+	for idx < total {
+		tk := tokens[idx]
+		if tk.Kind == TokIdent &&
+			(tk.Value == "describe" || tk.Value == "suite") &&
+			!scalaIsMemberOrDecl(tokens, idx) &&
+			idx+1 < total &&
+			tokens[idx+1].Kind == TokPunct &&
+			tokens[idx+1].Value == "(" {
+			callIdx := idx + 1
+			argTokens, _, _ := scalaReadFirstArg(tokens, callIdx)
+			suiteTitle, hasSuite := scalaExtractTestNameArg(argTokens)
+			afterCall, hasAfterCall := SkipBalanced(tokens, callIdx, "(", ")")
+			if hasSuite && hasAfterCall && afterCall < total {
+				bodyTk := tokens[afterCall]
+				if bodyTk.Kind == TokPunct && (bodyTk.Value == "{" || bodyTk.Value == "(") {
+					closeCh := ")"
+					if bodyTk.Value == "{" {
+						closeCh = "}"
+					}
+					if afterBody, ok := SkipBalanced(tokens, afterCall, bodyTk.Value, closeCh); ok {
+						enters[afterCall] = append(enters[afterCall], suiteTitle)
+						exits[afterBody-1]++
+					}
+				}
+			}
+			idx = callIdx + 1
+			continue
+		}
+		idx++
+	}
+
+	scopeAt := make([][]string, total)
+	var active []string
+	for pos := 0; pos < total; pos++ {
+		if titles, ok := enters[pos]; ok {
+			active = append(active, titles...)
+		}
+		if len(active) > 0 {
+			cp := make([]string, len(active))
+			copy(cp, active)
+			scopeAt[pos] = cp
+		}
+		if popCount := exits[pos]; popCount > 0 {
+			if popCount >= len(active) {
+				active = active[:0]
+			} else {
+				active = active[:len(active)-popCount]
+			}
+		}
+	}
+	return scopeAt
+}
+
+func scalaConsumeAnnotation(tokens []Token, atIdx int) (string, bool, int) {
+	total := len(tokens)
+	pos := atIdx + 1
+	if pos >= total || tokens[pos].Kind != TokIdent {
+		return "", false, atIdx + 1
+	}
+
+	lastSeg := tokens[pos].Value
+	pos++
+	for pos+1 < total &&
+		tokens[pos].Kind == TokPunct &&
+		tokens[pos].Value == "." &&
+		tokens[pos+1].Kind == TokIdent {
+		lastSeg = tokens[pos+1].Value
+		pos += 2
+	}
+
+	if pos < total && tokens[pos].Kind == TokPunct && tokens[pos].Value == "(" {
+		if afterArgs, ok := SkipBalanced(tokens, pos, "(", ")"); ok {
+			pos = afterArgs
+		}
+	}
+	return lastSeg, true, pos
+}
+
+func scalaFindTypeBodyBrace(tokens []Token, startIdx int) (int, bool) {
+	total := len(tokens)
+	pos := startIdx
+	for pos < total {
+		tk := tokens[pos]
+		if tk.Kind == TokPunct {
+			switch tk.Value {
+			case "{":
+				return pos, true
+			case ";", "}", "=":
+				return 0, false
+			case "(":
+				after, ok := SkipBalanced(tokens, pos, "(", ")")
+				if !ok {
+					return 0, false
+				}
+				pos = after
+				continue
+			case "[":
+				after, ok := SkipBalanced(tokens, pos, "[", "]")
+				if !ok {
+					return 0, false
+				}
+				pos = after
+				continue
+			case "@":
+				if pos > startIdx && tokens[pos-1].Kind == TokPunct && tokens[pos-1].Value == ")" {
+					return 0, false
+				}
+				_, _, pos = scalaConsumeAnnotation(tokens, pos)
+				continue
+			}
+		} else if tk.Kind == TokIdent && scalaTypeBodyStopIdents[tk.Value] {
+			return 0, false
+		}
+		pos++
+	}
+	return 0, false
+}
+
+// DiscoverScalaTests extracts MUnit, ScalaTest (FunSuite/FunSpec/FlatSpec), ZIO Test, and JUnit Scala tests.
+func DiscoverScalaTests(path string) (DiscoveredFileTests, error) {
+	source, err := ReadTestFileUTF8(path)
+	if err != nil {
+		return DiscoveredFileTests{}, err
+	}
+	return DiscoverScalaTestsSource(source), nil
+}
+
+// DiscoverScalaTestsSource extracts Scala tests from Scala source text.
+func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
+	source = normalizeTestSource(source)
+	tokens := TokenizeCFamily(source, scalaLexerConfig())
+	total := len(tokens)
+
+	suiteScopeAt := scalaComputeSuiteScopes(tokens)
+
+	braceDepth := 0
+	var typeStack []scalaTypeEntry
+	typeOpenBraces := make(map[int]string)
+	hasJUnitTest := false
+	junitDepth := -1
+
+	var rawLiterals []scalaRawLiteral
+	dynamicCount := 0
+
+	i := 0
+	for i < total {
+		tk := tokens[i]
+
+		if tk.Kind == TokPunct && tk.Value == "{" {
+			braceDepth++
+			if tname, ok := typeOpenBraces[i]; ok {
+				delete(typeOpenBraces, i)
+				typeStack = append(typeStack, scalaTypeEntry{depth: braceDepth, name: tname})
+			}
+			hasJUnitTest = false
+			i++
+			continue
+		}
+
+		if tk.Kind == TokPunct && tk.Value == "}" {
+			if len(typeStack) > 0 && typeStack[len(typeStack)-1].depth == braceDepth {
+				typeStack = typeStack[:len(typeStack)-1]
+			}
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			hasJUnitTest = false
+			i++
+			continue
+		}
+
+		// JUnit annotation `@Test` / `@org.junit...Test`
+		if tk.Kind == TokPunct && tk.Value == "@" {
+			simpleName, ok, afterAnnot := scalaConsumeAnnotation(tokens, i)
+			if ok && scalaJUnitAnnotations[simpleName] {
+				hasJUnitTest = true
+				junitDepth = braceDepth
+			}
+			i = afterAnnot
+			continue
+		}
+
+		// Type declaration `class` / `object` / `trait`
+		if tk.Kind == TokIdent &&
+			scalaTypeKeywords[tk.Value] &&
+			(i == 0 || !(tokens[i-1].Kind == TokPunct && tokens[i-1].Value == ".")) &&
+			i+1 < total &&
+			(tokens[i+1].Kind == TokIdent || tokens[i+1].Kind == TokBacktickIdent) {
+			hasJUnitTest = false
+			tname := tokens[i+1].Value
+			if openBrace, ok := scalaFindTypeBodyBrace(tokens, i+2); ok {
+				typeOpenBraces[openBrace] = tname
+			}
+			i += 2
+			continue
+		}
+
+		// JUnit-annotated `def <name>`
+		if tk.Kind == TokIdent && tk.Value == "def" {
+			if i+1 < total && (tokens[i+1].Kind == TokIdent || tokens[i+1].Kind == TokBacktickIdent) {
+				if hasJUnitTest && junitDepth == braceDepth {
+					fnName := tokens[i+1].Value
+					if len(typeStack) > 0 {
+						parts := make([]string, 0, len(typeStack)+1)
+						for _, te := range typeStack {
+							parts = append(parts, te.name)
+						}
+						parts = append(parts, fnName)
+						rawLiterals = append(rawLiterals, scalaRawLiteral{title: strings.Join(parts, ".")})
+					} else {
+						rawLiterals = append(rawLiterals, scalaRawLiteral{title: fnName})
+					}
+				}
+			}
+			hasJUnitTest = false
+			if i+1 < total {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+
+		if hasJUnitTest && junitDepth == braceDepth {
+			if tk.Kind == TokIdent && scalaDefModifiers[tk.Value] {
+				i++
+				continue
+			}
+			hasJUnitTest = false
+		}
+
+		// ScalaTest FlatSpec: `(it | they | "subject") (should | must | can) "desc" in`
+		if i+3 < total &&
+			((tk.Kind == TokIdent && (tk.Value == "it" || tk.Value == "they") && !scalaIsMemberOrDecl(tokens, i)) ||
+				tk.Kind == TokString || tk.Kind == TokRawString) &&
+			tokens[i+1].Kind == TokIdent &&
+			scalaFlatSpecVerbs[tokens[i+1].Value] &&
+			(tokens[i+2].Kind == TokString || tokens[i+2].Kind == TokRawString || tokens[i+2].Kind == TokTemplateDynamic) &&
+			tokens[i+3].Kind == TokIdent &&
+			tokens[i+3].Value == "in" {
+			descTk := tokens[i+2]
+			if descTk.Kind == TokString || descTk.Kind == TokRawString {
+				rawLiterals = append(rawLiterals, scalaRawLiteral{
+					suites: suiteScopeAt[i],
+					title:  descTk.Value,
+				})
+			} else {
+				dynamicCount++
+			}
+			i += 4
+			continue
+		}
+
+		// MUnit / ScalaTest FunSuite / FunSpec / ZIO Test: `test(...)`, `property(...)`, `it(...)`, `ignore(...)`
+		if tk.Kind == TokIdent &&
+			(tk.Value == "test" || tk.Value == "property" || tk.Value == "it" || tk.Value == "ignore") &&
+			!scalaIsMemberOrDecl(tokens, i) &&
+			i+1 < total &&
+			tokens[i+1].Kind == TokPunct &&
+			tokens[i+1].Value == "(" {
+			callIdx := i + 1
+			argTokens, _, _ := scalaReadFirstArg(tokens, callIdx)
+			afterCall, hasAfterCall := SkipBalanced(tokens, callIdx, "(", ")")
+			hasValidContinuation := false
+			if hasAfterCall && afterCall < total && tokens[afterCall].Kind == TokPunct {
+				cont := tokens[afterCall].Value
+				switch cont {
+				case "{", "(":
+					hasValidContinuation = true
+				case ":":
+					// Scala 3 indentation block (`test("name"):`), not `::` list cons.
+					hasValidContinuation = !(afterCall+1 < total &&
+						tokens[afterCall+1].Kind == TokPunct &&
+						tokens[afterCall+1].Value == ":")
+				case "=":
+					if tk.Value == "property" {
+						// ScalaCheck `property("name") = forAll { ... }`, not `==` or `=>`.
+						hasValidContinuation = !(afterCall+1 < total &&
+							tokens[afterCall+1].Kind == TokPunct &&
+							(tokens[afterCall+1].Value == "=" || tokens[afterCall+1].Value == ">"))
+					}
+				}
+			}
+			if len(argTokens) > 0 && hasValidContinuation {
+				if literalName, ok := scalaExtractTestNameArg(argTokens); ok {
+					rawLiterals = append(rawLiterals, scalaRawLiteral{
+						suites: suiteScopeAt[i],
+						title:  literalName,
+					})
+				} else {
+					dynamicCount++
+				}
+			}
+			if hasAfterCall {
+				i = afterCall
+			} else {
+				i = callIdx + 1
+			}
+			continue
+		}
+
+		i++
+	}
+
+	titleCounts := make(map[string]int, len(rawLiterals))
+	for _, item := range rawLiterals {
+		titleCounts[item.title]++
+	}
+	literals := make([]string, 0, len(rawLiterals))
+	for _, item := range rawLiterals {
+		if titleCounts[item.title] > 1 && len(item.suites) > 0 {
+			parts := make([]string, 0, len(item.suites)+1)
+			parts = append(parts, item.suites...)
+			parts = append(parts, item.title)
+			literals = append(literals, strings.Join(parts, " > "))
+		} else {
+			literals = append(literals, item.title)
+		}
+	}
+
+	return DiscoveredFileTests{
+		LiteralTests: literals,
+		DynamicCount: dynamicCount,
+	}
+}

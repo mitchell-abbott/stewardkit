@@ -1,0 +1,405 @@
+package testparsers
+
+import (
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var (
+	phpTestFileRE     = regexp.MustCompile(`Tests?\.php$`)
+	phpDocblockTestRE = regexp.MustCompile(`(?m)(?:^|[\s*])@test(?:\s|$)`)
+
+	phpVisibilityModifiers = map[string]bool{
+		"public":    true,
+		"protected": true,
+		"private":   true,
+	}
+	phpOtherModifiers = map[string]bool{
+		"static":   true,
+		"final":    true,
+		"abstract": true,
+	}
+	phpPestSkipPrevIdents = map[string]bool{
+		"function":   true,
+		"class":      true,
+		"new":        true,
+		"extends":    true,
+		"implements": true,
+	}
+	phpAnonClassContinuations = map[string]bool{
+		"extends":    true,
+		"implements": true,
+	}
+)
+
+func phpLexerConfig() *LexerConfig {
+	cfg := DefaultLexerConfig()
+	cfg.HashLineComments = true
+	cfg.EmitDocblocks = true
+	cfg.PHPHeredoc = true
+	cfg.AllowDollarIdent = true
+	cfg.PHPInterpolatedStrings = true
+	cfg.PHPSingleQuoteEscapes = true
+	return &cfg
+}
+
+// IsPHPTestFile reports whether path matches PHP test file naming conventions (*Test.php, *Tests.php).
+func IsPHPTestFile(path, relPosix string) bool {
+	_ = relPosix
+	return phpTestFileRE.MatchString(filepath.Base(path))
+}
+
+func phpAttributeHasTest(tokens []Token, lbracketIdx, closeAfter int) bool {
+	pos := lbracketIdx + 1
+	end := closeAfter - 1 // index of `]`
+	for pos < end {
+		// Optional leading `\`
+		if tokens[pos].Kind == TokPunct && tokens[pos].Value == `\` {
+			pos++
+		}
+		if pos >= end || tokens[pos].Kind != TokIdent {
+			return false
+		}
+
+		lastSeg := tokens[pos].Value
+		pos++
+		for pos+1 < end &&
+			tokens[pos].Kind == TokPunct && tokens[pos].Value == `\` &&
+			tokens[pos+1].Kind == TokIdent {
+			lastSeg = tokens[pos+1].Value
+			pos += 2
+		}
+
+		if pos < end && tokens[pos].Kind == TokPunct && tokens[pos].Value == "(" {
+			afterArgs, ok := SkipBalanced(tokens, pos, "(", ")")
+			if !ok || afterArgs > end {
+				return false
+			}
+			pos = afterArgs
+		}
+
+		if strings.EqualFold(lastSeg, "test") {
+			return true
+		}
+
+		if pos < end && tokens[pos].Kind == TokPunct && tokens[pos].Value == "," {
+			pos++
+			continue
+		}
+		break
+	}
+	return false
+}
+
+func phpIsPrecededByNew(tokens []Token, classIdx int) bool {
+	pos := classIdx - 1
+	for pos >= 0 {
+		tk := tokens[pos]
+		if tk.Kind == TokIdent && strings.EqualFold(tk.Value, "readonly") {
+			pos--
+			continue
+		}
+		if tk.Kind == TokPunct && tk.Value == "]" {
+			depth := 1
+			scan := pos - 1
+			for scan >= 0 && depth > 0 {
+				if tokens[scan].Kind == TokPunct {
+					if tokens[scan].Value == "]" {
+						depth++
+					} else if tokens[scan].Value == "[" {
+						depth--
+					}
+				}
+				scan--
+			}
+			if depth == 0 && scan >= 0 && tokens[scan].Kind == TokPunct && tokens[scan].Value == "#" {
+				pos = scan - 1
+				continue
+			}
+			return false
+		}
+		return tk.Kind == TokIdent && strings.EqualFold(tk.Value, "new")
+	}
+	return false
+}
+
+func phpFindBodyBrace(tokens []Token, startIdx int) (int, bool) {
+	total := len(tokens)
+	pos := startIdx
+	for pos < total {
+		tk := tokens[pos]
+		if tk.Kind == TokPunct {
+			switch tk.Value {
+			case "{":
+				return pos, true
+			case ";", "}":
+				return 0, false
+			case "(":
+				after, ok := SkipBalanced(tokens, pos, "(", ")")
+				if !ok {
+					return 0, false
+				}
+				pos = after
+				continue
+			}
+		}
+		pos++
+	}
+	return 0, false
+}
+
+func phpReadFirstCallArg(tokens []Token, openParenIdx int) ([]Token, string, int) {
+	var argTokens []Token
+	depth := 0
+	scan := openParenIdx + 1
+	total := len(tokens)
+	term := ""
+	for scan < total {
+		tk := tokens[scan]
+		if tk.Kind == TokPunct && (tk.Value == "(" || tk.Value == "[" || tk.Value == "{") {
+			depth++
+			argTokens = append(argTokens, tk)
+		} else if tk.Kind == TokPunct && (tk.Value == ")" || tk.Value == "]" || tk.Value == "}") {
+			if depth == 0 && tk.Value == ")" {
+				term = ")"
+				break
+			}
+			if depth > 0 {
+				depth--
+			}
+			argTokens = append(argTokens, tk)
+		} else if tk.Kind == TokPunct && tk.Value == "," && depth == 0 {
+			term = ","
+			break
+		} else {
+			argTokens = append(argTokens, tk)
+		}
+		scan++
+	}
+	return argTokens, term, scan
+}
+
+type phpClassEntry struct {
+	depth int
+	name  string
+}
+
+// DiscoverPHPTests extracts PHPUnit test methods (#[Test], @test, test*) and
+// Pest test(...)/it(...) calls from the PHP test file at path.
+func DiscoverPHPTests(path string) (DiscoveredFileTests, error) {
+	source, err := ReadTestFileUTF8(path)
+	if err != nil {
+		return DiscoveredFileTests{}, err
+	}
+	return DiscoverPHPTestsSource(source), nil
+}
+
+// DiscoverPHPTestsSource extracts PHPUnit test methods and Pest calls from PHP
+// source text.
+func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
+	tokens := TokenizeCFamily(source, phpLexerConfig())
+	total := len(tokens)
+
+	braceDepth := 0
+	var classStack []phpClassEntry
+	classOpenBraces := make(map[int]string)
+	namedFnDepths := make(map[int]bool)
+	namedFnOpenBraces := make(map[int]bool)
+
+	hasTestAttr := false
+	attrBraceDepth := -1
+	hasTestDocblock := false
+	docblockBraceDepth := -1
+	visibility := ""
+
+	found := []string{}
+	dynamicCount := 0
+
+	i := 0
+	for i < total {
+		tk := tokens[i]
+
+		if tk.Kind == TokPunct && tk.Value == "{" {
+			braceDepth++
+			if cname, ok := classOpenBraces[i]; ok {
+				delete(classOpenBraces, i)
+				classStack = append(classStack, phpClassEntry{depth: braceDepth, name: cname})
+			}
+			if namedFnOpenBraces[i] {
+				delete(namedFnOpenBraces, i)
+				namedFnDepths[braceDepth] = true
+			}
+			hasTestAttr = false
+			hasTestDocblock = false
+			visibility = ""
+			i++
+			continue
+		}
+
+		if tk.Kind == TokPunct && tk.Value == "}" {
+			if len(classStack) > 0 && classStack[len(classStack)-1].depth == braceDepth {
+				classStack = classStack[:len(classStack)-1]
+			}
+			delete(namedFnDepths, braceDepth)
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			hasTestAttr = false
+			hasTestDocblock = false
+			visibility = ""
+			i++
+			continue
+		}
+
+		// PHPUnit `/** ... @test ... */` docblock
+		if tk.Kind == TokDocblock {
+			if phpDocblockTestRE.MatchString(tk.Value) {
+				hasTestDocblock = true
+				docblockBraceDepth = braceDepth
+			}
+			i++
+			continue
+		}
+
+		// PHP 8 attribute `#[...]`
+		if tk.Kind == TokPunct && tk.Value == "#" &&
+			i+1 < total &&
+			tokens[i+1].Kind == TokPunct && tokens[i+1].Value == "[" {
+			if afterAttr, ok := SkipBalanced(tokens, i+1, "[", "]"); ok {
+				if phpAttributeHasTest(tokens, i+1, afterAttr) {
+					hasTestAttr = true
+					attrBraceDepth = braceDepth
+				}
+				i = afterAttr
+				continue
+			}
+			i += 2
+			continue
+		}
+
+		// Class declaration (ignoring `Foo::class` and anonymous `new [#[...]] [readonly] class`)
+		if tk.Kind == TokIdent && strings.EqualFold(tk.Value, "class") &&
+			(i == 0 || !(tokens[i-1].Kind == TokPunct && tokens[i-1].Value == ":")) &&
+			!phpIsPrecededByNew(tokens, i) &&
+			i+1 < total &&
+			tokens[i+1].Kind == TokIdent &&
+			!phpAnonClassContinuations[strings.ToLower(tokens[i+1].Value)] {
+			cname := tokens[i+1].Value
+			if openBrace, ok := phpFindBodyBrace(tokens, i+2); ok {
+				classOpenBraces[openBrace] = cname
+			}
+			hasTestAttr = false
+			hasTestDocblock = false
+			visibility = ""
+			i += 2
+			continue
+		}
+
+		// Function / method declaration
+		if tk.Kind == TokIdent && tk.Value == "function" {
+			nameIdx := i + 1
+			if nameIdx < total && tokens[nameIdx].Kind == TokPunct && tokens[nameIdx].Value == "&" {
+				nameIdx++
+			}
+			if nameIdx+1 < total &&
+				tokens[nameIdx].Kind == TokIdent &&
+				tokens[nameIdx+1].Kind == TokPunct && tokens[nameIdx+1].Value == "(" {
+				methodName := tokens[nameIdx].Value
+				inClassBody := len(classStack) > 0 && classStack[len(classStack)-1].depth == braceDepth
+				if inClassBody {
+					isAccessible := visibility != "private" && visibility != "protected"
+					markedByAttr := hasTestAttr && attrBraceDepth == braceDepth
+					markedByDoc := hasTestDocblock && docblockBraceDepth == braceDepth
+					markedByName := strings.HasPrefix(methodName, "test")
+					if isAccessible && (markedByAttr || markedByDoc || markedByName) {
+						parts := make([]string, 0, len(classStack)+1)
+						for _, entry := range classStack {
+							parts = append(parts, entry.name)
+						}
+						parts = append(parts, methodName)
+						found = append(found, strings.Join(parts, "."))
+					}
+				} else {
+					if fnBrace, ok := phpFindBodyBrace(tokens, nameIdx+1); ok {
+						namedFnOpenBraces[fnBrace] = true
+					}
+				}
+				hasTestAttr = false
+				hasTestDocblock = false
+				visibility = ""
+				if afterParams, ok := SkipBalanced(tokens, nameIdx+1, "(", ")"); ok {
+					i = afterParams
+				} else {
+					i = nameIdx + 2
+				}
+				continue
+			}
+			// Anonymous closure `function (...)`
+			hasTestAttr = false
+			hasTestDocblock = false
+			visibility = ""
+			i++
+			continue
+		}
+
+		// Visibility / method modifiers
+		if tk.Kind == TokIdent && phpVisibilityModifiers[tk.Value] {
+			visibility = tk.Value
+			i++
+			continue
+		}
+		if tk.Kind == TokIdent && phpOtherModifiers[tk.Value] {
+			i++
+			continue
+		}
+
+		// Pest PHP: `test("name", ...)` / `it("name", ...)` outside classes and named helper functions
+		if len(classStack) == 0 && len(namedFnDepths) == 0 &&
+			tk.Kind == TokIdent && (tk.Value == "test" || tk.Value == "it") &&
+			i+1 < total &&
+			tokens[i+1].Kind == TokPunct && tokens[i+1].Value == "(" {
+			isMemberOrDecl := false
+			if i > 0 {
+				prev := tokens[i-1]
+				if prev.Kind == TokPunct && (prev.Value == ">" || prev.Value == ":") {
+					isMemberOrDecl = true
+				} else if prev.Kind == TokIdent && phpPestSkipPrevIdents[prev.Value] {
+					isMemberOrDecl = true
+				}
+			}
+			if !isMemberOrDecl {
+				argTokens, term, endArgIdx := phpReadFirstCallArg(tokens, i+1)
+				if len(argTokens) > 0 {
+					isChained := term == ")" &&
+						endArgIdx+2 < total &&
+						tokens[endArgIdx+1].Kind == TokPunct && tokens[endArgIdx+1].Value == "-" &&
+						tokens[endArgIdx+2].Kind == TokPunct && tokens[endArgIdx+2].Value == ">"
+					if term == "," || isChained {
+						if len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) {
+							found = append(found, argTokens[0].Value)
+						} else {
+							dynamicCount++
+						}
+					}
+				}
+				hasTestAttr = false
+				hasTestDocblock = false
+				visibility = ""
+				i += 2
+				continue
+			}
+		}
+
+		// Any other token resets pending PHPUnit attributes/docblocks/modifiers
+		hasTestAttr = false
+		hasTestDocblock = false
+		visibility = ""
+		i++
+	}
+
+	return DiscoveredFileTests{
+		LiteralTests: found,
+		DynamicCount: dynamicCount,
+	}
+}

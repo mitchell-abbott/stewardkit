@@ -88,6 +88,7 @@ func (a *App) NewRootCommand() *cobra.Command {
 		a.newUserConfigCommand(),
 		a.newScaffoldCICommand(),
 		a.newSyncCommand(),
+		a.newCheckTestsCommand(),
 	)
 	return root
 }
@@ -102,6 +103,10 @@ var multiValueFlagsBySubcommand = map[string]map[string]bool{
 	},
 	"install-global": {
 		"--harnesses": true,
+	},
+	"check-tests": {
+		"--test-roots":   true,
+		"--ignore-globs": true,
 	},
 }
 
@@ -297,6 +302,18 @@ func sanitizeTerminalPath(p string) string {
 	cleaned = lineBreakCtrlRE.ReplaceAllString(cleaned, " ")
 	cleaned = disallowedCtrlRE.ReplaceAllString(cleaned, "")
 	return cleaned
+}
+
+func sanitizeMultilineTerminalText(text string) string {
+	norm := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(norm, "\n")
+	for i, line := range lines {
+		c := ansiEscapeRE.ReplaceAllString(line, "")
+		c = lineBreakCtrlRE.ReplaceAllString(c, " ")
+		c = disallowedCtrlRE.ReplaceAllString(c, "")
+		lines[i] = c
+	}
+	return strings.Join(lines, "\n")
 }
 
 func emitJSON(w io.Writer, payload any) error {
