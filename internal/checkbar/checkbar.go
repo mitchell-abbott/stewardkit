@@ -1070,11 +1070,11 @@ func parsePorcelainChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) 
 
 func gitErrDetail(res gitutil.RunResult, err error) string {
 	if s := strings.TrimSpace(res.Stderr); s != "" {
-		return s
+		return prescreens.SanitizeSubprocessErrorText(s)
 	}
 	if res.ExitCode == -1 {
 		if errors.Is(err, gitutil.ErrOutputTooLarge) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return err.Error()
+			return prescreens.SanitizeSubprocessErrorText(err.Error())
 		}
 		return "git unavailable"
 	}
@@ -2362,16 +2362,10 @@ func collectGitPrescreenInputs(
 	}, nil
 }
 
-// RunCheckBar executes all automated Bar gates (protected_files, doc_readers,
-// no_test_figures_in_docs, and optional static pre-screens) for repoRoot.
-func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarReport, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
+func resolveRepoRoot(repoRoot string) (string, error) {
 	expandedRepo, err := config.ExpandUser(repoRoot)
 	if err != nil {
-		return nil, &CheckBarError{
+		return "", &CheckBarError{
 			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
 			Err: err,
 		}
@@ -2379,12 +2373,12 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	root, err := fsutil.ResolveDirStrictCycles(expandedRepo)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, &CheckBarError{
+			return "", &CheckBarError{
 				Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot),
 				Err: err,
 			}
 		}
-		return nil, &CheckBarError{
+		return "", &CheckBarError{
 			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
 			Err: err,
 		}
@@ -2392,20 +2386,103 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	info, err := os.Stat(root)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, &CheckBarError{
+			return "", &CheckBarError{
 				Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot),
 				Err: err,
 			}
 		}
-		return nil, &CheckBarError{
+		return "", &CheckBarError{
 			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
 			Err: err,
 		}
 	}
 	if !info.IsDir() {
-		return nil, &CheckBarError{
+		return "", &CheckBarError{
 			Msg: fmt.Sprintf("repository path is not a directory: %s", root),
 		}
+	}
+	return root, nil
+}
+
+// CheckProtectedFilesGate evaluates the protected_files Bar gate using an
+// already-loaded Config without re-loading config, running 27-language
+// doc_readers, or spawning redundant prescreen git commands.
+func CheckProtectedFilesGate(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	allowProtected bool,
+	baseRef *string,
+) (checks.CheckResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
+	}
+	resolvedRoot, err := resolveRepoRoot(root)
+	if err != nil {
+		return checks.CheckResult{}, err
+	}
+	var validatedBase *string
+	if baseRef != nil {
+		b, berr := validateBarBaseRef(*baseRef)
+		if berr != nil {
+			return checks.CheckResult{}, berr
+		}
+		validatedBase = &b
+	}
+	gitCache := &gitContextCache{
+		ctx:             ctx,
+		root:            resolvedRoot,
+		cfg:             cfg,
+		explicitBaseRef: validatedBase,
+	}
+	res, _, err := checkProtectedFiles(ctx, resolvedRoot, cfg, allowProtected, gitCache)
+	if err != nil {
+		return checks.CheckResult{}, err
+	}
+	return res, nil
+}
+
+// CheckNoTestFiguresGate evaluates the no_test_figures_in_docs Bar gate using an
+// already-loaded Config without re-loading config or spawning git commands.
+func CheckNoTestFiguresGate(root string, cfg *config.Config) checks.CheckResult {
+	if cfg == nil {
+		return checks.CheckResult{
+			Name:   "no_test_figures_in_docs",
+			Status: checks.StatusFail,
+			Detail: "config must not be nil",
+		}
+	}
+	if cfg.Mode != config.ModeProject || !cfg.Bar.NoTestFiguresInDocs {
+		var parseErrors []string
+		res, _ := checkNoTestFiguresGate(root, cfg, &parseErrors)
+		return res
+	}
+	resolvedRoot, err := resolveRepoRoot(root)
+	if err != nil {
+		return checks.CheckResult{
+			Name:   "no_test_figures_in_docs",
+			Status: checks.StatusFail,
+			Detail: err.Error(),
+		}
+	}
+	var parseErrors []string
+	res, _ := checkNoTestFiguresGate(resolvedRoot, cfg, &parseErrors)
+	return res
+}
+
+// RunCheckBar executes all automated Bar gates (protected_files, doc_readers,
+// no_test_figures_in_docs, and optional static pre-screens) for repoRoot.
+func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	root, err := resolveRepoRoot(repoRoot)
+	if err != nil {
+		return nil, err
 	}
 
 	var resolvedHome string

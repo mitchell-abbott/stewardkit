@@ -1,0 +1,1729 @@
+package cli_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/delivery"
+	"github.com/mitchell-abbott/stewardkit/internal/doctor"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/nits"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
+)
+
+func cmAmpleDisk(_ string) (float64, error) {
+	return 80.0, nil
+}
+
+func cmInitGitRepo(t *testing.T, repo, defaultBranch string, commit bool) {
+	t.Helper()
+	initGitFixture(t, repo, defaultBranch)
+	runGitFixture(t, repo, "config", "commit.gpgsign", "false")
+	if commit {
+		runGitFixture(t, repo, "add", "-A")
+		runGitFixture(t, repo, "commit", "-m", "initial commit")
+	}
+}
+
+func cmFindCheck(t *testing.T, list []checks.CheckResult, name string) checks.CheckResult {
+	t.Helper()
+	for _, c := range list {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("check %q not found in %+v", name, list)
+	return checks.CheckResult{}
+}
+
+func cmFakeGHResult(exitCode int, stdout, stderr string) (*delivery.GhResult, error) {
+	return &delivery.GhResult{
+		ExitCode: exitCode,
+		Stdout:   stdout,
+		Stderr:   stderr,
+	}, nil
+}
+
+func cmIndexOf(args []string, flag string) int {
+	for i, a := range args {
+		if a == flag {
+			return i
+		}
+	}
+	return -1
+}
+
+type cmFakeNitsGH struct {
+	createdBodies []string
+	issues        []map[string]any
+}
+
+func (f *cmFakeNitsGH) run(_ context.Context, args []string, _ string) (nits.CommandResult, error) {
+	if len(args) >= 3 && args[0] == "gh" && args[1] == "issue" && args[2] == "list" {
+		raw, _ := json.Marshal(f.issues)
+		if f.issues == nil {
+			raw = []byte("[]")
+		}
+		return nits.CommandResult{ExitCode: 0, Stdout: string(raw)}, nil
+	}
+	if len(args) >= 3 && args[0] == "gh" && args[1] == "label" && args[2] == "list" {
+		return nits.CommandResult{
+			ExitCode: 0,
+			Stdout:   `[{"name":"nit"},{"name":"nit:style"}]`,
+		}, nil
+	}
+	if len(args) >= 3 && args[0] == "gh" && args[1] == "issue" && args[2] == "create" {
+		bodyIdx := cmIndexOf(args, "--body")
+		titleIdx := cmIndexOf(args, "--title")
+		body := args[bodyIdx+1]
+		title := args[titleIdx+1]
+		f.createdBodies = append(f.createdBodies, body)
+		num := 200 + len(f.issues)
+		f.issues = append(f.issues, map[string]any{
+			"number":      num,
+			"state":       "OPEN",
+			"stateReason": nil,
+			"title":       title,
+			"body":        body,
+		})
+		return nits.CommandResult{
+			ExitCode: 0,
+			Stdout:   fmt.Sprintf("https://github.com/acme/demo/issues/%d\n", num),
+		}, nil
+	}
+	return nits.CommandResult{ExitCode: 1, Stderr: fmt.Sprintf("unexpected: %v", args)}, nil
+}
+
+func cmDirEntries(t *testing.T, dir string) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", dir, err)
+	}
+	return entries
+}
+
+// TestConfigMatrixStandardProfileAbsentTestsDocSkipsFiguresWarn pins CFG-1:
+// absent docs.tests skips cleanly when parity is off, warns when parity is on,
+// and still scans & fails when present.
+func TestConfigMatrixStandardProfileAbsentTestsDocSkipsFiguresWarn(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default standard profile (require_tests_doc_parity = false) without docs/tests.md -> PASS (no perpetual WARN)
+	stdRepo := filepath.Join(tmpDir, "std_repo")
+	if _, err := installer.InitRepo(ctx, stdRepo, installer.InitOptions{
+		Profile:       omcStrPtr("standard"),
+		ScaffoldDocs:  true,
+		MinFreeDiskGB: omcFloatPtr(0.0),
+	}); err != nil {
+		t.Fatalf("InitRepo(standard) failed: %v", err)
+	}
+	writeFixtureFile(t, stdRepo, "src/app.py", "def run() -> int:\n    return 1\n")
+	cmInitGitRepo(t, stdRepo, "main", true)
+	runGitFixture(t, stdRepo, "checkout", "-b", "feat/std-check")
+	writeFixtureFile(t, stdRepo, "src/app.py", "def run() -> int:\n    return 2\n")
+	runGitFixture(t, stdRepo, "add", "-A")
+	runGitFixture(t, stdRepo, "commit", "-m", "feature edit")
+
+	if _, err := os.Stat(filepath.Join(stdRepo, "docs", "tests.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected docs/tests.md to be absent under standard profile, err=%v", err)
+	}
+
+	barStd, err := checkbar.RunCheckBar(ctx, stdRepo, checkbar.Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar(std) failed: %v", err)
+	}
+	if !barStd.OK {
+		t.Errorf("barStd.OK = false, checks=%+v", barStd.Checks)
+	}
+	figStd := cmFindCheck(t, barStd.Checks, "no_test_figures_in_docs")
+	if figStd.Status != checks.StatusPass || !strings.Contains(figStd.Detail, "bar.require_tests_doc_parity = false") {
+		t.Errorf("figStd = %+v, want PASS mentioning bar.require_tests_doc_parity = false", figStd)
+	}
+
+	delivStd, err := delivery.CheckDelivery(ctx, stdRepo, delivery.DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(std) failed: %v", err)
+	}
+	if !delivStd.OK {
+		t.Errorf("delivStd.OK = false, checks=%+v", delivStd.Checks)
+	}
+	delivFigStd := cmFindCheck(t, delivStd.Checks, "no_test_figures_in_docs")
+	if delivFigStd.Status != checks.StatusPass || !strings.Contains(delivFigStd.Detail, "bar.require_tests_doc_parity = false") {
+		t.Errorf("delivFigStd = %+v, want PASS mentioning bar.require_tests_doc_parity = false", delivFigStd)
+	}
+
+	// 2. If docs/tests.md DOES exist under parity-off standard profile, figures are still scanned and caught
+	writeFixtureFile(t, stdRepo, "docs/tests.md", "# Tests\n\n### tests/test_app.py\n- `test_app`: expects 42\n")
+	barPresent, err := checkbar.RunCheckBar(ctx, stdRepo, checkbar.Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar(present) failed: %v", err)
+	}
+	if barPresent.OK {
+		t.Errorf("barPresent.OK = true, want false when docs/tests.md contains concrete figure")
+	}
+	figPresent := cmFindCheck(t, barPresent.Checks, "no_test_figures_in_docs")
+	if figPresent.Status != checks.StatusFail {
+		t.Errorf("figPresent = %+v, want FAIL", figPresent)
+	}
+
+	// 3. Strict profile (require_tests_doc_parity = true) with absent docs/tests.md still emits WARN
+	strictRepo := filepath.Join(tmpDir, "strict_repo")
+	if _, err := installer.InitRepo(ctx, strictRepo, installer.InitOptions{
+		Profile:       omcStrPtr("strict"),
+		ScaffoldDocs:  false,
+		MinFreeDiskGB: omcFloatPtr(0.0),
+	}); err != nil {
+		t.Fatalf("InitRepo(strict) failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(strictRepo, "docs", "tests.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected docs/tests.md absent in strictRepo, err=%v", err)
+	}
+	barStrict, err := checkbar.RunCheckBar(ctx, strictRepo, checkbar.Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar(strict) failed: %v", err)
+	}
+	if !barStrict.OK {
+		t.Errorf("barStrict.OK = false, want true (WARN only): %+v", barStrict.Checks)
+	}
+	figStrict := cmFindCheck(t, barStrict.Checks, "no_test_figures_in_docs")
+	if figStrict.Status != checks.StatusWarn || !strings.Contains(figStrict.Detail, "not found") {
+		t.Errorf("figStrict = %+v, want WARN mentioning not found", figStrict)
+	}
+}
+
+// TestConfigMatrixNitsArchiveAndSyncHonorExcludedAndGlobalModes pins CFG-2 and SEC-M-1:
+// nits archive and nits sync-github honor Excluded, Global chat, Global external modes,
+// symlink rejection, and ancestor-directory TOCTOU swaps.
+func TestConfigMatrixNitsArchiveAndSyncHonorExcludedAndGlobalModes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	// 1. Excluded Mode fails closed for both ArchiveNits and SyncNitsGitHub (API + CLI)
+	exclHome := filepath.Join(tmpDir, "excl_home")
+	exclRepo := filepath.Join(tmpDir, "excl_repo")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(exclRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclOpts := config.DefaultUserConfigInitOptions()
+	exclOpts.ExcludePaths = []string{exclRepo}
+	exclOpts.Force = true
+	if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := nits.ArchiveNits(ctx, exclRepo, nits.ArchiveOptions{HomeDir: exclHome}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "excluded") {
+		t.Errorf("ArchiveNits(excluded) err=%v, want error containing 'excluded'", err)
+	}
+	if _, err := nits.SyncNitsGitHub(ctx, exclRepo, nits.SyncGitHubOptions{
+		GitHubRepo: omcStrPtr("acme/demo"),
+		HomeDir:    exclHome,
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "excluded") {
+		t.Errorf("SyncNitsGitHub(excluded) err=%v, want error containing 'excluded'", err)
+	}
+
+	code, out, _ := runCLI(t, nil, "nits", "archive", exclRepo, "--home", exclHome, "--json")
+	if code != 1 || !strings.Contains(strings.ToLower(out), "excluded") {
+		t.Errorf("CLI nits archive(excluded): code=%d out=%q", code, out)
+	}
+	code, out, _ = runCLI(t, nil, "nits", "sync-github", exclRepo, "--repo", "acme/demo", "--home", exclHome, "--json")
+	if code != 1 || !strings.Contains(strings.ToLower(out), "excluded") {
+		t.Errorf("CLI nits sync-github(excluded): code=%d out=%q", code, out)
+	}
+
+	// 2. Global Mode state_mode = "chat": zero repo writes, refuses --nits-dir and archive/sync
+	chatHome := filepath.Join(tmpDir, "chat_home")
+	if err := os.MkdirAll(chatHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chatUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: chatHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatOpts := config.DefaultUserConfigInitOptions()
+	chatOpts.StateMode = "chat"
+	chatOpts.Force = true
+	if _, err := config.WriteUserConfig(chatUCPath, chatOpts); err != nil {
+		t.Fatal(err)
+	}
+
+	chatRepo := filepath.Join(tmpDir, "chat_repo")
+	originalContent := "# Style Nits\n\n" +
+		"| Status | Location | Note |\n" +
+		"| --- | --- | --- |\n" +
+		"| `Resolved` | `src/a.py` | Third-party repo file must stay untouched. |\n"
+	writeFixtureFile(t, chatRepo, "docs/nits/style.md", originalContent)
+
+	if _, err := nits.ArchiveNits(ctx, chatRepo, nits.ArchiveOptions{
+		NitsDir: omcStrPtr("docs/nits"),
+		HomeDir: chatHome,
+	}); err == nil || !strings.Contains(err.Error(), "--nits-dir cannot be used in Global Mode") {
+		t.Errorf("ArchiveNits(chat + --nits-dir) err=%v", err)
+	}
+	if _, err := nits.SyncNitsGitHub(ctx, chatRepo, nits.SyncGitHubOptions{
+		GitHubRepo: omcStrPtr("acme/demo"),
+		NitsDir:    omcStrPtr("docs/nits"),
+		HomeDir:    chatHome,
+	}); err == nil || !strings.Contains(err.Error(), "--nits-dir cannot be used in Global Mode") {
+		t.Errorf("SyncNitsGitHub(chat + --nits-dir) err=%v", err)
+	}
+	if _, err := nits.ArchiveNits(ctx, chatRepo, nits.ArchiveOptions{HomeDir: chatHome}); err == nil || !strings.Contains(err.Error(), "state_mode = 'chat'") {
+		t.Errorf("ArchiveNits(chat) err=%v", err)
+	}
+	if _, err := nits.SyncNitsGitHub(ctx, chatRepo, nits.SyncGitHubOptions{
+		GitHubRepo: omcStrPtr("acme/demo"),
+		HomeDir:    chatHome,
+	}); err == nil || !strings.Contains(err.Error(), "state_mode = 'chat'") {
+		t.Errorf("SyncNitsGitHub(chat) err=%v", err)
+	}
+
+	gotUntouched, err := os.ReadFile(filepath.Join(tmpDir, "chat_repo", "docs", "nits", "style.md"))
+	if err != nil || string(gotUntouched) != originalContent {
+		t.Errorf("chat mode modified repo file: err=%v content=%q", err, string(gotUntouched))
+	}
+	if _, err := os.Stat(filepath.Join(chatRepo, "docs", "nits", "archive")); !os.IsNotExist(err) {
+		t.Errorf("chat mode created archive dir in repo: err=%v", err)
+	}
+
+	// 3. Global Mode state_mode = "external": operates exclusively inside ExternalStateDir
+	extHome := filepath.Join(tmpDir, "ext_home")
+	if err := os.MkdirAll(extHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extOpts := config.DefaultUserConfigInitOptions()
+	extOpts.StateMode = "external"
+	extOpts.Timezone = "UTC"
+	extOpts.ClockFormat = "24h"
+	extOpts.Force = true
+	if _, err := config.WriteUserConfig(extUCPath, extOpts); err != nil {
+		t.Fatal(err)
+	}
+
+	extRepo := filepath.Join(tmpDir, "ext_repo")
+	if err := os.MkdirAll(extRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit --nits-dir is still rejected in Global External Mode
+	if _, err := nits.ArchiveNits(ctx, extRepo, nits.ArchiveOptions{
+		NitsDir: omcStrPtr("docs/nits"),
+		HomeDir: extHome,
+	}); err == nil || !strings.Contains(err.Error(), "--nits-dir cannot be used in Global Mode") {
+		t.Errorf("ArchiveNits(external + --nits-dir) err=%v", err)
+	}
+	if _, err := nits.SyncNitsGitHub(ctx, extRepo, nits.SyncGitHubOptions{
+		GitHubRepo: omcStrPtr("acme/demo"),
+		NitsDir:    omcStrPtr("docs/nits"),
+		HomeDir:    extHome,
+	}); err == nil || !strings.Contains(err.Error(), "--nits-dir cannot be used in Global Mode") {
+		t.Errorf("SyncNitsGitHub(external + --nits-dir) err=%v", err)
+	}
+
+	// Empty external dir archives cleanly as a no-op with zero repo footprint
+	emptyArch, err := nits.ArchiveNits(ctx, extRepo, nits.ArchiveOptions{HomeDir: extHome})
+	if err != nil || emptyArch.ArchivedCount != 0 || len(cmDirEntries(t, extRepo)) != 0 {
+		t.Fatalf("empty external archive failed: res=%+v err=%v", emptyArch, err)
+	}
+
+	// Populate external nits via AddNit (1 open + 1 resolved)
+	if _, err := nits.AddNit(ctx, extRepo, nits.AddNitOptions{
+		Category: "style",
+		Location: "app.py:10",
+		Note:     "Keep open external nit",
+		Status:   omcStrPtr("Open"),
+		HomeDir:  extHome,
+		Now:      &fixedNow,
+	}); err != nil {
+		t.Fatalf("AddNit(open) failed: %v", err)
+	}
+	if _, err := nits.AddNit(ctx, extRepo, nits.AddNitOptions{
+		Category: "style",
+		Location: "app.py:20",
+		Note:     "Archive resolved external nit",
+		Status:   omcStrPtr("Resolved"),
+		HomeDir:  extHome,
+		Now:      &fixedNow,
+	}); err != nil {
+		t.Fatalf("AddNit(resolved) failed: %v", err)
+	}
+	if len(cmDirEntries(t, extRepo)) != 0 {
+		t.Errorf("AddNit wrote into extRepo: %+v", cmDirEntries(t, extRepo))
+	}
+
+	// Archive via CLI --home --json moves resolved row to external archive without touching repo
+	code, archOut, errOut := runCLI(t, nil, "nits", "archive", extRepo, "--home", extHome, "--json")
+	if code != 0 {
+		t.Fatalf("CLI nits archive(external) failed (%d): %s %s", code, archOut, errOut)
+	}
+	var archPayload struct {
+		OK                  bool     `json:"ok"`
+		ArchivedCount       int      `json:"archived_count"`
+		OpenRemaining       int      `json:"open_remaining"`
+		ArchiveFilesUpdated []string `json:"archive_files_updated"`
+	}
+	if err := json.Unmarshal([]byte(archOut), &archPayload); err != nil {
+		t.Fatalf("invalid archive JSON: %v\n%s", err, archOut)
+	}
+	if !archPayload.OK || archPayload.ArchivedCount != 1 || archPayload.OpenRemaining != 1 ||
+		!slices.Equal(archPayload.ArchiveFilesUpdated, []string{"nits/archive/style.md"}) {
+		t.Errorf("unexpected archive payload: %+v", archPayload)
+	}
+
+	extStateDir, err := config.ExternalStateDir(extRepo, config.ResolveOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extNitsRoot := filepath.Join(extStateDir, "nits")
+	extActivePath := filepath.Join(extNitsRoot, "style.md")
+	extArchivedPath := filepath.Join(extNitsRoot, "archive", "style.md")
+
+	activeBytes, err := os.ReadFile(extActivePath)
+	if err != nil {
+		t.Fatalf("read external active nits: %v", err)
+	}
+	archivedBytes, err := os.ReadFile(extArchivedPath)
+	if err != nil {
+		t.Fatalf("read external archived nits: %v", err)
+	}
+	if !strings.Contains(string(activeBytes), "Keep open external nit") ||
+		strings.Contains(string(activeBytes), "Archive resolved external nit") ||
+		!strings.Contains(string(archivedBytes), "Archive resolved external nit") {
+		t.Errorf("unexpected external active/archived contents:\nactive=%s\narchived=%s", activeBytes, archivedBytes)
+	}
+	if len(cmDirEntries(t, extRepo)) != 0 {
+		t.Errorf("archive touched extRepo: %+v", cmDirEntries(t, extRepo))
+	}
+
+	// Sync external nits to GitHub via fake GhRunner
+	gh := &cmFakeNitsGH{}
+	syncRes, err := nits.SyncNitsGitHub(ctx, extRepo, nits.SyncGitHubOptions{
+		GitHubRepo: omcStrPtr("acme/demo"),
+		HomeDir:    extHome,
+		Runner:     gh.run,
+	})
+	if err != nil {
+		t.Fatalf("SyncNitsGitHub(external) failed: %v", err)
+	}
+	if len(syncRes.Created) != 1 || !slices.Equal(syncRes.FilesUpdated, []string{"nits/style.md"}) {
+		t.Errorf("unexpected external sync result: %+v", syncRes)
+	}
+	activeAfterSync, err := os.ReadFile(extActivePath)
+	if err != nil || !strings.Contains(string(activeAfterSync), "#200") {
+		t.Errorf("expected #200 in external active nits, err=%v content=%s", err, string(activeAfterSync))
+	}
+	if len(cmDirEntries(t, extRepo)) != 0 {
+		t.Errorf("sync touched extRepo: %+v", cmDirEntries(t, extRepo))
+	}
+
+	// 4 & 5. Symlink containment + SEC-M-1 ancestor-directory TOCTOU swaps (Unix/symlink-capable platforms)
+	if runtime.GOOS == "windows" {
+		return
+	}
+	outsideTarget := filepath.Join(tmpDir, "outside_ext_target")
+	if err := os.MkdirAll(outsideTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symHome := filepath.Join(tmpDir, "sym_ext_home")
+	if err := os.MkdirAll(symHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: symHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	symOpts := config.DefaultUserConfigInitOptions()
+	symOpts.StateMode = "external"
+	symOpts.Force = true
+	if _, err := config.WriteUserConfig(symUCPath, symOpts); err != nil {
+		t.Fatal(err)
+	}
+	symBase, err := config.ExternalStateBase(config.ResolveOptions{HomeDir: symHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(symBase, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideTarget, filepath.Join(symBase, "stewardkit")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	if _, err := nits.ArchiveNits(ctx, extRepo, nits.ArchiveOptions{HomeDir: symHome}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Errorf("ArchiveNits(symlinked external ancestor) err=%v, want symlink error", err)
+	}
+	if _, err := nits.SyncNitsGitHub(ctx, extRepo, nits.SyncGitHubOptions{
+		GitHubRepo: omcStrPtr("acme/demo"),
+		HomeDir:    symHome,
+		Runner:     gh.run,
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Errorf("SyncNitsGitHub(symlinked external ancestor) err=%v, want symlink error", err)
+	}
+
+	makeTOCTOURunner := func(swapDir, outsideDir string, issueNum int) nits.GhRunner {
+		return func(_ context.Context, args []string, _ string) (nits.CommandResult, error) {
+			if len(args) >= 3 && args[0] == "gh" && args[1] == "issue" && args[2] == "list" {
+				return nits.CommandResult{ExitCode: 0, Stdout: "[]"}, nil
+			}
+			if len(args) >= 3 && args[0] == "gh" && args[1] == "label" && args[2] == "list" {
+				return nits.CommandResult{ExitCode: 0, Stdout: `[{"name":"nit"},{"name":"nit:style"}]`}, nil
+			}
+			if len(args) >= 3 && args[0] == "gh" && args[1] == "issue" && args[2] == "create" {
+				if err := os.RemoveAll(swapDir); err != nil {
+					return nits.CommandResult{ExitCode: 1, Stderr: err.Error()}, nil
+				}
+				if err := os.Symlink(outsideDir, swapDir); err != nil {
+					return nits.CommandResult{ExitCode: 1, Stderr: err.Error()}, nil
+				}
+				return nits.CommandResult{
+					ExitCode: 0,
+					Stdout:   fmt.Sprintf("https://github.com/acme/demo/issues/%d\n", issueNum),
+				}, nil
+			}
+			return nits.CommandResult{ExitCode: 1, Stderr: fmt.Sprintf("unexpected: %v", args)}, nil
+		}
+	}
+
+	// 5a. Project Mode SyncNitsGitHub TOCTOU swap on docs/nits
+	projTOCTOU := filepath.Join(tmpDir, "proj_toctou_sync")
+	if _, err := installer.InitRepo(ctx, projTOCTOU, installer.InitOptions{ScaffoldDocs: true}); err != nil {
+		t.Fatal(err)
+	}
+	projNitsDir := filepath.Join(projTOCTOU, "docs", "nits")
+	writeFixtureFile(t, projTOCTOU, "docs/nits/style.md",
+		"# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `src/a.py` | Project TOCTOU test nit. |\n",
+	)
+	outsideProjSync := filepath.Join(tmpDir, "outside_proj_sync")
+	if err := os.MkdirAll(outsideProjSync, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nits.SyncNitsGitHub(ctx, projTOCTOU, nits.SyncGitHubOptions{
+		GitHubRepo: omcStrPtr("acme/demo"),
+		HomeDir:    extHome,
+		Runner:     makeTOCTOURunner(projNitsDir, outsideProjSync, 301),
+	}); err == nil {
+		t.Errorf("Project Mode SyncNitsGitHub expected symlink/containment error after TOCTOU swap, got nil")
+	}
+	if len(cmDirEntries(t, outsideProjSync)) != 0 {
+		t.Errorf("Project Mode TOCTOU leaked files outside containment root: %+v", cmDirEntries(t, outsideProjSync))
+	}
+
+	// 5b. Global External Mode SyncNitsGitHub TOCTOU swap on <ext_root>/nits
+	extTOCTOURepo := filepath.Join(tmpDir, "ext_toctou_sync_repo")
+	if err := os.MkdirAll(extTOCTOURepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nits.AddNit(ctx, extTOCTOURepo, nits.AddNitOptions{
+		Category: "style",
+		Location: "app.py:1",
+		Note:     "External TOCTOU test nit",
+		Status:   omcStrPtr("Open"),
+		HomeDir:  extHome,
+		Now:      &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	extTOCTOUState, err := config.ExternalStateDir(extTOCTOURepo, config.ResolveOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extTOCTOUNits := filepath.Join(extTOCTOUState, "nits")
+	outsideExtSync := filepath.Join(tmpDir, "outside_ext_sync")
+	if err := os.MkdirAll(outsideExtSync, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nits.SyncNitsGitHub(ctx, extTOCTOURepo, nits.SyncGitHubOptions{
+		GitHubRepo: omcStrPtr("acme/demo"),
+		HomeDir:    extHome,
+		Runner:     makeTOCTOURunner(extTOCTOUNits, outsideExtSync, 302),
+	}); err == nil {
+		t.Errorf("External Mode SyncNitsGitHub expected symlink/containment error after TOCTOU swap, got nil")
+	}
+	if len(cmDirEntries(t, outsideExtSync)) != 0 {
+		t.Errorf("External Mode TOCTOU leaked files outside containment root: %+v", cmDirEntries(t, outsideExtSync))
+	}
+
+	// 5c. ArchiveNits symlinked archive directory fails closed with zero external writes
+	archSymRepo := filepath.Join(tmpDir, "arch_sym_repo")
+	if _, err := installer.InitRepo(ctx, archSymRepo, installer.InitOptions{ScaffoldDocs: true}); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, archSymRepo, "docs/nits/style.md",
+		"# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Resolved` | `src/a.py` | Archive symlink test. |\n",
+	)
+	outsideArchEscape := filepath.Join(tmpDir, "outside_arch_escape")
+	if err := os.MkdirAll(outsideArchEscape, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideArchEscape, filepath.Join(archSymRepo, "docs", "nits", "archive")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nits.ArchiveNits(ctx, archSymRepo, nits.ArchiveOptions{HomeDir: extHome}); err == nil {
+		t.Errorf("ArchiveNits with symlinked archive dir expected error, got nil")
+	}
+	if len(cmDirEntries(t, outsideArchEscape)) != 0 {
+		t.Errorf("ArchiveNits wrote outside containment root: %+v", cmDirEntries(t, outsideArchEscape))
+	}
+}
+
+// TestConfigMatrixGlobalModeDoesNotLeakProjectExemptOrProtectedFiles pins CFG-4:
+// Global Mode clears bar.protected_files and bar.exempt_review_files so third-party
+// repo files are never hidden from sweep-prep, baseline, or check-bar prescreens.
+func TestConfigMatrixGlobalModeDoesNotLeakProjectExemptOrProtectedFiles(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := filepath.Join(tmpDir, "third_party_repo")
+	writeFixtureFile(t, repo, "pyproject.toml", "[project]\nname = \"third-party\"\nrequires-python = \">=3.11\"\n")
+	writeFixtureFile(t, repo, "src/app.py", "x = 1\n")
+	writeFixtureFile(t, repo, "docs/findings.md", "# Audit notes\n")
+	writeFixtureFile(t, repo, "docs/nits/helper.py", "def ok() -> int:\n    return 1\n")
+	cmInitGitRepo(t, repo, "main", true)
+
+	resolved, err := config.ResolveWithSources(ctx, repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ResolveWithSources failed: %v", err)
+	}
+	if resolved.Config.Mode != config.ModeGlobal ||
+		len(resolved.Config.Bar.ProtectedFiles) != 0 ||
+		len(resolved.Config.Bar.ExemptReviewFiles) != 0 {
+		t.Fatalf("Global Mode leaked project protected/exempt lists: mode=%q prot=%v exempt=%v",
+			resolved.Config.Mode, resolved.Config.Bar.ProtectedFiles, resolved.Config.Bar.ExemptReviewFiles)
+	}
+
+	runGitFixture(t, repo, "checkout", "-b", "feat/third-party")
+	writeFixtureFile(t, repo, "docs/findings.md", "# Audit notes\nUpdated.\n")
+	pep701Source := "def bad() -> str:\n    return f\"{'a' + '\\n'}\"\n"
+	writeFixtureFile(t, repo, "docs/nits/helper.py", pep701Source)
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "edit docs findings and nits helper")
+
+	// 1. sweep-prep must NOT exempt docs/findings.md or docs/nits/helper.py in Global Mode
+	sweepRep, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+		BaseRef:       sweepprep.String("main"),
+		SkipChecks:    true,
+		IncludeSkills: sweepprep.Bool(false),
+		HomeDir:       home,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(global) failed: %v", err)
+	}
+	if sweepRep.Mode != config.ModeGlobal || len(sweepRep.ExemptFiles) != 0 {
+		t.Errorf("Global sweep-prep unexpected mode=%q exempt=%+v", sweepRep.Mode, sweepRep.ExemptFiles)
+	}
+	reviewable := make(map[string]bool, len(sweepRep.ReviewableFiles))
+	for _, cf := range sweepRep.ReviewableFiles {
+		reviewable[cf.Path] = true
+	}
+	if !reviewable["docs/findings.md"] || !reviewable["docs/nits/helper.py"] {
+		t.Errorf("Global sweep-prep hid third-party files: reviewable=%+v", reviewable)
+	}
+
+	// 2. baseline sweep must NOT exclude docs/findings.md or docs/nits/helper.py in Global Mode
+	baseRep, err := sweepprep.PrepareBaselineSweep(ctx, repo, sweepprep.BaselineOptions{
+		BaseRef:       sweepprep.String("main"),
+		SkipChecks:    true,
+		IncludeSkills: sweepprep.Bool(false),
+		HomeDir:       home,
+	})
+	if err != nil {
+		t.Fatalf("PrepareBaselineSweep(global) failed: %v", err)
+	}
+	chunkFiles := make(map[string]bool)
+	for _, ch := range baseRep.Chunks {
+		for _, f := range ch.Files {
+			chunkFiles[f] = true
+		}
+	}
+	if !chunkFiles["docs/findings.md"] || !chunkFiles["docs/nits/helper.py"] {
+		t.Errorf("Global baseline hid third-party files: chunkFiles=%+v", chunkFiles)
+	}
+
+	// 3. check-bar prescreens must scan docs/nits/helper.py rather than exempting it
+	barRep, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{
+		BaseRef: checkbar.String("main"),
+		HomeDir: home,
+	})
+	if err != nil {
+		t.Fatalf("RunCheckBar(global) failed: %v", err)
+	}
+	if barRep.OK {
+		t.Errorf("barRep.OK = true, want false due to PEP 701 in docs/nits/helper.py")
+	}
+	compatChk := cmFindCheck(t, barRep.Checks, "python_compat")
+	if compatChk.Status != checks.StatusFail {
+		t.Errorf("python_compat = %+v, want FAIL", compatChk)
+	}
+	foundHelper := false
+	for _, f := range barRep.PrescreenFindings {
+		if f.Path == "docs/nits/helper.py" {
+			foundHelper = true
+			break
+		}
+	}
+	if !foundHelper {
+		t.Errorf("expected docs/nits/helper.py in PrescreenFindings, got %+v", barRep.PrescreenFindings)
+	}
+}
+
+// TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs pins CFG-3, CFG-5, CFG-6, and CR-2.
+func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CFG-3a: unborn HEAD fails closed with DeliveryError
+	unborn := filepath.Join(tmpDir, "unborn_repo")
+	cmInitGitRepo(t, unborn, "main", false)
+	_, err := delivery.CheckDelivery(ctx, unborn, delivery.DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: cmAmpleDisk,
+	})
+	var delivErr *delivery.DeliveryError
+	if !errors.As(err, &delivErr) || !strings.Contains(err.Error(), "unborn HEAD") {
+		t.Errorf("unborn HEAD err=%v, want *DeliveryError mentioning 'unborn HEAD'", err)
+	}
+
+	// 2. CFG-3b: unresolvable --base fails closed with DeliveryError instead of silently skipping prescreens
+	repo := filepath.Join(tmpDir, "delivery_repo")
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		DefaultBranch:         omcStrPtr("main"),
+		RequireTestsDocParity: omcBoolPtr(false),
+		MinFreeDiskGB:         omcFloatPtr(0.0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, repo, "src/app.py", "x = 1\n")
+	cmInitGitRepo(t, repo, "main", true)
+	runGitFixture(t, repo, "checkout", "-b", "feat/work")
+	writeFixtureFile(t, repo, "src/app.py", "x = 2\n")
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "work commit")
+
+	_, err = delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+		BaseRef:     delivery.String("nonexistent/base-branch"),
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: cmAmpleDisk,
+	})
+	delivErr = nil
+	if !errors.As(err, &delivErr) || !strings.Contains(err.Error(), "could not be resolved") {
+		t.Errorf("unresolvable --base err=%v, want *DeliveryError mentioning 'could not be resolved'", err)
+	}
+
+	// 3. CFG-5: RunCleanup fails closed on excluded directories without deleting any files
+	exclHome := filepath.Join(tmpDir, "excl_home")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclDir := filepath.Join(tmpDir, "excluded_cleanup_repo")
+	writeFixtureFile(t, exclDir, ".pytest_cache/keep.txt", "must not be deleted\n")
+	if err := os.MkdirAll(filepath.Join(exclDir, "tmp_pytest_run"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclOpts := config.DefaultUserConfigInitOptions()
+	exclOpts.ExcludePaths = []string{exclDir}
+	exclOpts.Force = true
+	if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = delivery.RunCleanup(ctx, exclDir, delivery.CleanupOptions{HomeDir: exclHome})
+	delivErr = nil
+	if !errors.As(err, &delivErr) || !strings.Contains(strings.ToLower(err.Error()), "excluded") {
+		t.Errorf("RunCleanup(excluded) err=%v, want *DeliveryError mentioning excluded", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(exclDir, ".pytest_cache", "keep.txt")); statErr != nil {
+		t.Errorf("excluded cleanup deleted marker file: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(exclDir, "tmp_pytest_run")); statErr != nil {
+		t.Errorf("excluded cleanup deleted tmp_pytest_run: %v", statErr)
+	}
+
+	// 4. CFG-6: remote-tracking base refs normalize cleanly in BOTH branch_target and ci_checks
+	originBare := filepath.Join(tmpDir, "origin.git")
+	if err := os.MkdirAll(originBare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitFixture(t, originBare, "init", "--bare")
+	runGitFixture(t, repo, "remote", "add", "origin", originBare)
+	runGitFixture(t, repo, "push", "-u", "origin", "main")
+	runGitFixture(t, repo, "checkout", "-b", "release/next", "main")
+	runGitFixture(t, repo, "push", "-u", "origin", "release/next")
+	runGitFixture(t, repo, "checkout", "feat/work")
+	runGitFixture(t, repo, "fetch", "origin")
+
+	greenReleasePR := `{
+  "number": 88,
+  "state": "OPEN",
+  "baseRefName": "release/next",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [
+    {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}
+  ]
+}`
+	for _, remoteRef := range []string{"origin/release/next", "refs/remotes/origin/release/next"} {
+		repOK, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+			BaseRef:     delivery.String(remoteRef),
+			HomeDir:     home,
+			DiskUsageFn: cmAmpleDisk,
+			GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
+				return cmFakeGHResult(0, greenReleasePR, "")
+			},
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(%s) failed: %v", remoteRef, err)
+		}
+		if !repOK.OK ||
+			cmFindCheck(t, repOK.Checks, "branch_target").Status != checks.StatusPass ||
+			cmFindCheck(t, repOK.Checks, "ci_checks").Status != checks.StatusPass {
+			t.Errorf("CheckDelivery(%s) expected PASS, got ok=%v checks=%+v", remoteRef, repOK.OK, repOK.Checks)
+		}
+	}
+
+	greenMainPR := `{
+  "number": 89,
+  "state": "OPEN",
+  "baseRefName": "main",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [
+    {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}
+  ]
+}`
+	repOriginMain, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+		BaseRef:     delivery.String("origin/main"),
+		HomeDir:     home,
+		DiskUsageFn: cmAmpleDisk,
+		GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
+			return cmFakeGHResult(0, greenMainPR, "")
+		},
+	})
+	if err != nil || !repOriginMain.OK || cmFindCheck(t, repOriginMain.Checks, "ci_checks").Status != checks.StatusPass {
+		t.Errorf("CheckDelivery(origin/main) failed: err=%v rep=%+v", err, repOriginMain)
+	}
+
+	// Being on release/next with --base origin/release/next or refs/remotes/origin/release/next
+	// MUST FAIL branch_target in CheckDelivery and WARN branch_target in PrepareSweep.
+	runGitFixture(t, repo, "checkout", "release/next")
+	for _, remoteRef := range []string{"origin/release/next", "refs/remotes/origin/release/next"} {
+		repOnBase, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+			BaseRef:     delivery.String(remoteRef),
+			SkipCI:      true,
+			HomeDir:     home,
+			DiskUsageFn: cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(on base %s) failed: %v", remoteRef, err)
+		}
+		if repOnBase.OK || cmFindCheck(t, repOnBase.Checks, "branch_target").Status != checks.StatusFail {
+			t.Errorf("CheckDelivery(on base %s) expected branch_target FAIL, got %+v", remoteRef, repOnBase.Checks)
+		}
+
+		sweepOnBase, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+			BaseRef:       sweepprep.String(remoteRef),
+			IncludeSkills: sweepprep.Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(on base %s) failed: %v", remoteRef, err)
+		}
+		if cmFindCheck(t, sweepOnBase.Checks, "branch_target").Status != checks.StatusWarn {
+			t.Errorf("PrepareSweep(on base %s) expected branch_target WARN, got %+v", remoteRef, sweepOnBase.Checks)
+		}
+	}
+
+	// 5. CR-2: Symbolic remote refs (origin/HEAD, refs/remotes/origin/HEAD -> refs/remotes/origin/release/next)
+	runGitFixture(t, repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/next")
+	for _, symRef := range []string{"origin/HEAD", "refs/remotes/origin/HEAD"} {
+		repSymOnBase, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+			BaseRef:     delivery.String(symRef),
+			SkipCI:      true,
+			HomeDir:     home,
+			DiskUsageFn: cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(sym on base %s) failed: %v", symRef, err)
+		}
+		if repSymOnBase.OK || cmFindCheck(t, repSymOnBase.Checks, "branch_target").Status != checks.StatusFail {
+			t.Errorf("CheckDelivery(sym on base %s) expected FAIL: %+v", symRef, repSymOnBase.Checks)
+		}
+
+		sweepSymOnBase, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+			BaseRef:       sweepprep.String(symRef),
+			IncludeSkills: sweepprep.Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(sym on base %s) failed: %v", symRef, err)
+		}
+		if cmFindCheck(t, sweepSymOnBase.Checks, "branch_target").Status != checks.StatusWarn {
+			t.Errorf("PrepareSweep(sym on base %s) expected WARN: %+v", symRef, sweepSymOnBase.Checks)
+		}
+	}
+
+	// On feature branch feat/work: origin/HEAD -> release/next matches PR baseRefName
+	runGitFixture(t, repo, "checkout", "feat/work")
+	for _, symRef := range []string{"origin/HEAD", "refs/remotes/origin/HEAD"} {
+		repSymFeat, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+			BaseRef:     delivery.String(symRef),
+			HomeDir:     home,
+			DiskUsageFn: cmAmpleDisk,
+			GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
+				return cmFakeGHResult(0, greenReleasePR, "")
+			},
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(sym feat %s) failed: %v", symRef, err)
+		}
+		if !repSymFeat.OK ||
+			cmFindCheck(t, repSymFeat.Checks, "branch_target").Status != checks.StatusPass ||
+			cmFindCheck(t, repSymFeat.Checks, "ci_checks").Status != checks.StatusPass {
+			t.Errorf("CheckDelivery(sym feat %s) expected PASS: %+v", symRef, repSymFeat.Checks)
+		}
+
+		sweepSymFeat, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+			BaseRef:       sweepprep.String(symRef),
+			IncludeSkills: sweepprep.Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(sym feat %s) failed: %v", symRef, err)
+		}
+		if cmFindCheck(t, sweepSymFeat.Checks, "branch_target").Status != checks.StatusPass {
+			t.Errorf("PrepareSweep(sym feat %s) expected branch_target PASS: %+v", symRef, sweepSymFeat.Checks)
+		}
+	}
+
+	// On detached HEAD: PrepareSweep keeps detached-HEAD branch_target PASS for symrefs and HEAD
+	runGitFixture(t, repo, "checkout", "--detach", "HEAD")
+	for _, detRef := range []string{"origin/HEAD", "refs/remotes/origin/HEAD", "HEAD"} {
+		sweepDet, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+			BaseRef:       sweepprep.String(detRef),
+			IncludeSkills: sweepprep.Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(detached %s) failed: %v", detRef, err)
+		}
+		detChk := cmFindCheck(t, sweepDet.Checks, "branch_target")
+		if detChk.Status != checks.StatusPass || !strings.Contains(detChk.Detail, "detached HEAD") {
+			t.Errorf("PrepareSweep(detached %s) branch_target = %+v, want PASS with 'detached HEAD'", detRef, detChk)
+		}
+	}
+}
+
+// TestConfigMatrixProfilesBarAndAuditToggles verifies profile = light/standard/strict
+// and bar.* matrix axes (security_audit, performance_audit, protected_files,
+// exempt_review_files, require_tests_doc_parity, no_test_figures_in_docs, real_cases_only).
+func TestConfigMatrixProfilesBarAndAuditToggles(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Profile preset defaults across light, standard, strict
+	type wantProfile struct {
+		orch         string
+		reqSpec      bool
+		deliveryMode string
+		parity       bool
+		noFigures    bool
+		maxFollowups int
+	}
+	wantByProfile := map[string]wantProfile{
+		"light":    {"auto", false, "direct-merge", false, false, 0},
+		"standard": {"auto", false, "pull-request", false, true, 2},
+		"strict":   {"subagents", true, "pull-request", true, true, 2},
+	}
+	for _, prof := range []string{"light", "standard", "strict"} {
+		want := wantByProfile[prof]
+		pRepo := filepath.Join(tmpDir, "prof_"+prof)
+		writeFixtureFile(t, pRepo, config.ConfigFilename, fmt.Sprintf("[stewardkit]\nprofile = %q\n", prof))
+		cfg, err := config.Load(ctx, pRepo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load(%s) failed: %v", prof, err)
+		}
+		if cfg.OrchestrationMode != want.orch ||
+			cfg.RequireSpecialistSkills != want.reqSpec ||
+			cfg.Git.DeliveryMode != want.deliveryMode ||
+			cfg.Bar.RequireTestsDocParity != want.parity ||
+			cfg.Bar.NoTestFiguresInDocs != want.noFigures ||
+			cfg.Hygiene.MaxFollowupsBeforeCheckin != want.maxFollowups {
+			t.Errorf("profile %q defaults mismatch: got %+v, want %+v", prof, cfg, want)
+		}
+	}
+
+	// 2. bar.security_audit & bar.performance_audit true vs false in sweep-prep & baseline
+	for _, enabled := range []bool{true, false} {
+		label := "audit_on"
+		if !enabled {
+			label = "audit_off"
+		}
+		aRepo := filepath.Join(tmpDir, label)
+		if _, err := installer.InitRepo(ctx, aRepo, installer.InitOptions{
+			Profile:               omcStrPtr("standard"),
+			Harnesses:             []string{"claude"},
+			SecurityAudit:         omcBoolPtr(enabled),
+			PerformanceAudit:      omcBoolPtr(enabled),
+			RequireTestsDocParity: omcBoolPtr(false),
+			MinFreeDiskGB:         omcFloatPtr(0.0),
+		}); err != nil {
+			t.Fatalf("InitRepo(%s) failed: %v", label, err)
+		}
+		writeFixtureFile(t, aRepo, "src/auth.py", "def verify(token: str) -> bool:\n    return bool(token)\n")
+		writeFixtureFile(t, aRepo, "src/db_query.py", "def load_rows(ids):\n    return [cursor.execute('SELECT * FROM items WHERE id=?', (i,)) for i in ids]\n")
+		cmInitGitRepo(t, aRepo, "main", true)
+		runGitFixture(t, aRepo, "checkout", "-b", "feat/"+label)
+		writeFixtureFile(t, aRepo, "src/auth.py", "def verify(token: str, secret: str) -> bool:\n    return token == secret\n")
+		writeFixtureFile(t, aRepo, "src/db_query.py", "def load_rows(ids):\n    out = []\n    for i in ids:\n        out.append(cursor.execute('SELECT * FROM items WHERE id=?', (i,)))\n    return out\n")
+		runGitFixture(t, aRepo, "add", "-A")
+		runGitFixture(t, aRepo, "commit", "-m", "touch auth and db loop")
+
+		sp, err := sweepprep.PrepareSweep(ctx, aRepo, sweepprep.SweepOptions{
+			IncludeSkills: sweepprep.Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(%s) failed: %v", label, err)
+		}
+		if sp.SecurityAuditEnabled != enabled || sp.PerformanceAuditEnabled != enabled {
+			t.Errorf("[%s] sweep-prep audit enabled=(%v,%v), want (%v,%v)",
+				label, sp.SecurityAuditEnabled, sp.PerformanceAuditEnabled, enabled, enabled)
+		}
+		if enabled {
+			if !sp.SecurityAuditRequired {
+				t.Errorf("[%s] expected SecurityAuditRequired=true on src/auth.py", label)
+			}
+		} else {
+			if sp.SecurityAuditRequired || sp.PerformanceAuditRequired {
+				t.Errorf("[%s] disabled audit must not require audit: sec=%v perf=%v",
+					label, sp.SecurityAuditRequired, sp.PerformanceAuditRequired)
+			}
+			code, humanOut, _ := runCLI(t, nil, "sweep-prep", aRepo, "--no-skills", "--home", home)
+			if code != 0 ||
+				!strings.Contains(humanOut, "disabled (bar.security_audit = false)") ||
+				!strings.Contains(humanOut, "disabled (bar.performance_audit = false)") {
+				t.Errorf("[%s] human output missing disabled audit notices:\n%s", label, humanOut)
+			}
+		}
+
+		base, err := sweepprep.PrepareBaselineSweep(ctx, aRepo, sweepprep.BaselineOptions{
+			IncludeSkills: sweepprep.Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(%s) failed: %v", label, err)
+		}
+		if base.SecurityAuditEnabled != enabled || base.PerformanceAuditEnabled != enabled {
+			t.Errorf("[%s] baseline audit enabled=(%v,%v), want (%v,%v)",
+				label, base.SecurityAuditEnabled, base.PerformanceAuditEnabled, enabled, enabled)
+		}
+		if !enabled && (base.SecurityAuditRequired || base.PerformanceAuditRequired) {
+			t.Errorf("[%s] baseline disabled audit must not require audit", label)
+		}
+	}
+
+	// 3. bar.protected_files + --allow-protected + bar.exempt_review_files + bar.no_test_figures_in_docs = false + bar.real_cases_only = true
+	barRepo := filepath.Join(tmpDir, "bar_matrix_repo")
+	writeFixtureFile(t, barRepo, config.ConfigFilename, `[stewardkit]
+profile = "standard"
+harnesses = ["claude"]
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0.0
+
+[stewardkit.bar]
+real_cases_only = true
+no_test_figures_in_docs = false
+require_tests_doc_parity = false
+protected_files = ["policy/lock.txt"]
+exempt_review_files = ["docs/findings.md", "docs/nits", "generated/notes.md"]
+`)
+	writeFixtureFile(t, barRepo, "policy/lock.txt", "v1\n")
+	writeFixtureFile(t, barRepo, "generated/notes.md", "auto v1\n")
+	writeFixtureFile(t, barRepo, "src/code.py", "X = 1\n")
+	writeFixtureFile(t, barRepo, "docs/tests.md", "# Tests\n\n### tests/test_x.py\n- `test_x`: expects 999\n")
+	cmInitGitRepo(t, barRepo, "main", true)
+	runGitFixture(t, barRepo, "checkout", "-b", "feat/bar-matrix")
+	writeFixtureFile(t, barRepo, "policy/lock.txt", "v2\n")
+	writeFixtureFile(t, barRepo, "generated/notes.md", "auto v2\n")
+	writeFixtureFile(t, barRepo, "src/code.py", "X = 2\n")
+	runGitFixture(t, barRepo, "add", "-A")
+	runGitFixture(t, barRepo, "commit", "-m", "modify protected and exempt")
+
+	barCfg, err := config.Load(ctx, barRepo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load(barRepo) failed: %v", err)
+	}
+	if !barCfg.Bar.RealCasesOnly || barCfg.Bar.NoTestFiguresInDocs {
+		t.Errorf("bar flags mismatch: real_cases_only=%v no_test_figures=%v",
+			barCfg.Bar.RealCasesOnly, barCfg.Bar.NoTestFiguresInDocs)
+	}
+
+	// check-bar FAILS protected_files, PASSES no_test_figures_in_docs (disabled)
+	cbFail, err := checkbar.RunCheckBar(ctx, barRepo, checkbar.Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar(barRepo) failed: %v", err)
+	}
+	if cbFail.OK ||
+		cmFindCheck(t, cbFail.Checks, "protected_files").Status != checks.StatusFail ||
+		cmFindCheck(t, cbFail.Checks, "no_test_figures_in_docs").Status != checks.StatusPass {
+		t.Errorf("unexpected check-bar fail result: ok=%v checks=%+v", cbFail.OK, cbFail.Checks)
+	}
+
+	// --allow-protected downgrades protected_files FAIL -> WARN (ok=true)
+	cbAllow, err := checkbar.RunCheckBar(ctx, barRepo, checkbar.Options{
+		AllowProtected: true,
+		HomeDir:        home,
+	})
+	if err != nil {
+		t.Fatalf("RunCheckBar(allowProtected) failed: %v", err)
+	}
+	if !cbAllow.OK || cmFindCheck(t, cbAllow.Checks, "protected_files").Status != checks.StatusWarn {
+		t.Errorf("unexpected check-bar allowProtected result: ok=%v checks=%+v", cbAllow.OK, cbAllow.Checks)
+	}
+
+	// custom exempt_review_files moves generated/notes.md to ExemptFiles in sweep-prep and excludes it from baseline
+	spExempt, err := sweepprep.PrepareSweep(ctx, barRepo, sweepprep.SweepOptions{
+		AllowProtected: true,
+		SkipChecks:     true,
+		IncludeSkills:  sweepprep.Bool(false),
+		HomeDir:        home,
+		DiskUsageFn:    cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(exempt) failed: %v", err)
+	}
+	exemptSet := make(map[string]bool)
+	for _, ef := range spExempt.ExemptFiles {
+		exemptSet[ef.Path] = true
+	}
+	if !exemptSet["generated/notes.md"] {
+		t.Errorf("expected generated/notes.md in ExemptFiles, got %+v", spExempt.ExemptFiles)
+	}
+	baseExempt, err := sweepprep.PrepareBaselineSweep(ctx, barRepo, sweepprep.BaselineOptions{
+		AllowProtected: true,
+		SkipChecks:     true,
+		IncludeSkills:  sweepprep.Bool(false),
+		HomeDir:        home,
+		DiskUsageFn:    cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareBaselineSweep(exempt) failed: %v", err)
+	}
+	for _, ch := range baseExempt.Chunks {
+		if slices.Contains(ch.Files, "generated/notes.md") {
+			t.Errorf("baseline chunk %d should have excluded exempt file generated/notes.md", ch.Index)
+		}
+	}
+
+	// Attempting to exempt .stewardkit.toml fails closed with ConfigError
+	badExemptRepo := filepath.Join(tmpDir, "bad_exempt_repo")
+	writeFixtureFile(t, badExemptRepo, config.ConfigFilename,
+		"[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.bar]\nexempt_review_files = [\".stewardkit.toml\"]\n",
+	)
+	if _, err := config.Load(ctx, badExemptRepo, config.LoadOptions{HomeDir: home}); err == nil {
+		t.Errorf("exempting .stewardkit.toml should fail closed")
+	}
+}
+
+// TestConfigMatrixDocsGitHygieneAndTestsAxes verifies docs.*, git.*, hygiene.*, and tests.*
+// across custom, boundary, and disabled values.
+func TestConfigMatrixDocsGitHygieneAndTestsAxes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fixedNow := time.Date(2026, 12, 12, 17, 13, 0, 0, time.UTC)
+
+	// 1. docs.findings: single-file vs per-branch directory vs disabled ("")
+	//    docs.nits_dir: custom vs disabled ("")
+	//    docs.timezone & docs.clock_format: UTC 24h vs America/New_York 12h
+	singleRepo := filepath.Join(tmpDir, "docs_single")
+	writeFixtureFile(t, singleRepo, config.ConfigFilename, `[stewardkit]
+profile = "standard"
+
+[stewardkit.docs]
+intent = "specs/intent.md"
+how_it_works = "specs/arch.md"
+tests = "specs/tests.md"
+findings = "specs/findings.md"
+nits_dir = "notes/nits"
+timezone = "UTC"
+clock_format = "24h"
+`)
+	resSingleF, err := findings.RecordFinding(ctx, singleRepo, findings.RecordOptions{
+		FindingID: "F-1",
+		Status:    "Open",
+		Summary:   "Single file finding",
+		Triage:    "Kept",
+		Bar:       "Bug",
+		Branch:    omcStrPtr("feat/docs-single"),
+		Step:      "Recorded single-file finding",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("RecordFinding(single) failed: %v", err)
+	}
+	if resSingleF.File != "specs/findings.md" || !strings.Contains(resSingleF.Timestamp, "Dec 12, 2026, 17:13 UTC") {
+		t.Errorf("single-file finding mismatch: file=%q ts=%q", resSingleF.File, resSingleF.Timestamp)
+	}
+	nitSingle, err := nits.AddNit(ctx, singleRepo, nits.AddNitOptions{
+		Category: "style",
+		Location: "src/a.go:1",
+		Note:     "Custom nits dir UTC 24h",
+		Branch:   omcStrPtr("feat/docs-single"),
+		HomeDir:  home,
+		Now:      &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("AddNit(custom dir) failed: %v", err)
+	}
+	if nitSingle.File != "notes/nits/style.md" || !strings.Contains(nitSingle.Timestamp, "Dec 12, 2026, 17:13 UTC") {
+		t.Errorf("custom nits mismatch: file=%q ts=%q", nitSingle.File, nitSingle.Timestamp)
+	}
+
+	// Per-branch directory findings + America/New_York 12h clock
+	dirRepo := filepath.Join(tmpDir, "docs_dir_est")
+	writeFixtureFile(t, dirRepo, config.ConfigFilename, `[stewardkit]
+profile = "standard"
+
+[stewardkit.docs]
+findings = "docs/findings"
+nits_dir = "docs/nits"
+timezone = "America/New_York"
+clock_format = "12h"
+`)
+	resDirF, err := findings.RecordFinding(ctx, dirRepo, findings.RecordOptions{
+		FindingID: "F-2",
+		Status:    "Open",
+		Summary:   "Per-branch dir finding",
+		Triage:    "Kept",
+		Bar:       "Bug",
+		Branch:    omcStrPtr("feat/per-branch"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("RecordFinding(dir) failed: %v", err)
+	}
+	if !strings.HasPrefix(resDirF.File, "docs/findings/") || !strings.HasSuffix(resDirF.File, ".md") {
+		t.Errorf("per-branch finding file = %q, want docs/findings/<slug>.md", resDirF.File)
+	}
+	if !strings.Contains(resDirF.Timestamp, "12:13 PM EST") {
+		t.Errorf("America/New_York 12h timestamp = %q, want '12:13 PM EST'", resDirF.Timestamp)
+	}
+
+	// Disabled docs.findings = "" and docs.nits_dir = "" fail closed cleanly
+	disDocsRepo := filepath.Join(tmpDir, "docs_disabled")
+	writeFixtureFile(t, disDocsRepo, config.ConfigFilename, `[stewardkit]
+profile = "light"
+
+[stewardkit.docs]
+findings = ""
+nits_dir = ""
+`)
+	if _, err := findings.RecordFinding(ctx, disDocsRepo, findings.RecordOptions{
+		FindingID: "F-3",
+		Status:    "Open",
+		Summary:   "Should fail",
+		Branch:    omcStrPtr("feat/dis"),
+		HomeDir:   home,
+	}); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Errorf("RecordFinding(disabled) err=%v, want disabled error", err)
+	}
+	if _, err := nits.AddNit(ctx, disDocsRepo, nits.AddNitOptions{
+		Category: "style",
+		Location: "a.go:1",
+		Note:     "Should fail",
+		Branch:   omcStrPtr("feat/dis"),
+		HomeDir:  home,
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "disabled") {
+		t.Errorf("AddNit(disabled) err=%v, want disabled error", err)
+	}
+
+	// 2. git.* axis: custom default_branch, delivery_mode (direct-merge vs pull-request),
+	//    merge_strategy (squash/no-ff/ff-only), blocked_staged_globs with ordered '!' negations
+	gitRepo := filepath.Join(tmpDir, "git_matrix")
+	writeFixtureFile(t, gitRepo, config.ConfigFilename, `[stewardkit]
+profile = "standard"
+harnesses = ["claude"]
+
+[stewardkit.git]
+default_branch = "develop"
+delivery_mode = "direct-merge"
+merge_strategy = "squash"
+blocked_staged_globs = [".env", ".env.*", "!.env.example", "*.secret", "!public.secret", "public.secret"]
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0.0
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+`)
+	if _, err := installer.SyncRepo(ctx, gitRepo, installer.SyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo(gitRepo) failed: %v", err)
+	}
+	writeFixtureFile(t, gitRepo, "src/app.py", "V = 1\n")
+	cmInitGitRepo(t, gitRepo, "develop", true)
+	runGitFixture(t, gitRepo, "checkout", "-b", "feat/git-matrix")
+	writeFixtureFile(t, gitRepo, "src/app.py", "V = 2\n")
+	runGitFixture(t, gitRepo, "add", "-A")
+	runGitFixture(t, gitRepo, "commit", "-m", "work on develop")
+
+	// direct-merge skips gh PR CI query completely (ghRunner must never be invoked)
+	ghCalled := false
+	delivDM, err := delivery.CheckDelivery(ctx, gitRepo, delivery.DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: cmAmpleDisk,
+		GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
+			ghCalled = true
+			return cmFakeGHResult(1, "", "should not be called")
+		},
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(direct-merge) failed: %v", err)
+	}
+	if !delivDM.OK || ghCalled || delivDM.DeliveryMode != "direct-merge" || delivDM.MergeStrategy != "squash" || delivDM.BaseRef != "develop" {
+		t.Errorf("direct-merge delivery mismatch: ok=%v ghCalled=%v mode=%q strat=%q base=%q checks=%+v",
+			delivDM.OK, ghCalled, delivDM.DeliveryMode, delivDM.MergeStrategy, delivDM.BaseRef, delivDM.Checks)
+	}
+
+	// Validate all 3 merge strategies (squash, no-ff, ff-only)
+	for _, strat := range []string{"squash", "no-ff", "ff-only"} {
+		sRepo := filepath.Join(tmpDir, "strat_"+strat)
+		writeFixtureFile(t, sRepo, config.ConfigFilename,
+			fmt.Sprintf("[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.git]\nmerge_strategy = %q\n", strat),
+		)
+		sCfg, err := config.Load(ctx, sRepo, config.LoadOptions{HomeDir: home})
+		if err != nil || sCfg.Git.MergeStrategy != strat {
+			t.Errorf("merge_strategy %q load failed: cfg=%+v err=%v", strat, sCfg, err)
+		}
+	}
+
+	// blocked_staged_globs ordered '!' negation (last-match-wins):
+	// .env.example is re-allowed by "!.env.example" -> PASS
+	writeFixtureFile(t, gitRepo, ".env.example", "KEY=sample\n")
+	runGitFixture(t, gitRepo, "add", ".env.example")
+	gitCfg, err := config.Load(ctx, gitRepo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chk := doctor.CheckGitHygiene(ctx, gitRepo, gitCfg); chk.Status != checks.StatusPass {
+		t.Errorf("staging negated .env.example should PASS git_hygiene, got %+v", chk)
+	}
+
+	// public.secret was negated then re-blocked -> last-match-wins FAIL
+	writeFixtureFile(t, gitRepo, "public.secret", "secret\n")
+	runGitFixture(t, gitRepo, "add", "public.secret")
+	if chk := doctor.CheckGitHygiene(ctx, gitRepo, gitCfg); chk.Status != checks.StatusFail || !strings.Contains(chk.Detail, "public.secret") {
+		t.Errorf("staging re-blocked public.secret should FAIL git_hygiene, got %+v", chk)
+	}
+	runGitFixture(t, gitRepo, "reset", "HEAD", "public.secret", ".env.example")
+	_ = os.Remove(filepath.Join(gitRepo, "public.secret"))
+	_ = os.Remove(filepath.Join(gitRepo, ".env.example"))
+
+	// 3. hygiene.* axis: min_free_disk_gb, disk_check_path, allow_overnight_loops, max_followups_before_checkin
+	customDiskPath := filepath.Join(tmpDir, "disk_mount")
+	if err := os.MkdirAll(customDiskPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hygRepo := filepath.Join(tmpDir, "hyg_repo")
+	writeFixtureFile(t, hygRepo, config.ConfigFilename, fmt.Sprintf(`[stewardkit]
+profile = "standard"
+
+[stewardkit.hygiene]
+min_free_disk_gb = 10.0
+disk_check_path = %q
+max_followups_before_checkin = 5
+allow_overnight_loops = true
+`, customDiskPath))
+	hygCfg, err := config.Load(ctx, hygRepo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load(hygRepo) failed: %v", err)
+	}
+	if hygCfg.Hygiene.MaxFollowupsBeforeCheckin != 5 || !hygCfg.Hygiene.AllowOvernightLoops {
+		t.Errorf("hygiene values mismatch: %+v", hygCfg.Hygiene)
+	}
+	// Security guard: external host disk_check_path in shared .stewardkit.toml is ignored with WARN
+	var sharedCheckedPath string
+	sharedExtDiskChk := doctor.CheckDiskSpaceWithOptions(hygRepo, hygCfg, nil, func(p string) (float64, error) {
+		sharedCheckedPath = p
+		return 2.5, nil
+	})
+	if sharedExtDiskChk.Status != checks.StatusWarn ||
+		!strings.Contains(sharedExtDiskChk.Detail, "ignoring external hygiene.disk_check_path") ||
+		sharedCheckedPath != "" {
+		t.Errorf("shared external disk_check_path = %+v checkedPath=%q, want WARN without probing external path",
+			sharedExtDiskChk, sharedCheckedPath)
+	}
+
+	// Setting external host disk_check_path in .stewardkit.local.toml IS trusted and probed -> FAIL on low disk
+	writeFixtureFile(t, hygRepo, config.LocalConfigFilename, fmt.Sprintf("[stewardkit.hygiene]\ndisk_check_path = %q\n", customDiskPath))
+	hygLocalCfg, err := config.Load(ctx, hygRepo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load(hygRepo+local) failed: %v", err)
+	}
+	var checkedPath string
+	lowDiskChk := doctor.CheckDiskSpaceWithOptions(hygRepo, hygLocalCfg, nil, func(p string) (float64, error) {
+		checkedPath = p
+		return 2.5, nil
+	})
+	if lowDiskChk.Status != checks.StatusFail || checkedPath != customDiskPath {
+		t.Errorf("local low disk check = %+v checkedPath=%q, want FAIL on %q", lowDiskChk, checkedPath, customDiskPath)
+	}
+	zeroThreshold := 0.0
+	disabledDiskChk := doctor.CheckDiskSpaceWithOptions(hygRepo, hygLocalCfg, &zeroThreshold, func(string) (float64, error) {
+		return 0.1, nil
+	})
+	if disabledDiskChk.Status != checks.StatusPass {
+		t.Errorf("min_free_disk_gb=0 should disable disk check (PASS), got %+v", disabledDiskChk)
+	}
+
+	// Negative max_followups_before_checkin fails closed with ConfigError
+	badHygRepo := filepath.Join(tmpDir, "bad_hyg_repo")
+	writeFixtureFile(t, badHygRepo, config.ConfigFilename,
+		"[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.hygiene]\nmax_followups_before_checkin = -1\n",
+	)
+	if _, err := config.Load(ctx, badHygRepo, config.LoadOptions{HomeDir: home}); err == nil {
+		t.Errorf("negative max_followups_before_checkin should fail closed")
+	}
+
+	// 4. tests.* axis: custom roots, ignore_globs, check_doc_readers = false, command
+	testsRepo := filepath.Join(tmpDir, "tests_matrix")
+	writeFixtureFile(t, testsRepo, config.ConfigFilename, `[stewardkit]
+profile = "standard"
+
+[stewardkit.docs]
+tests = "specs/tests.md"
+
+[stewardkit.bar]
+require_tests_doc_parity = true
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0.0
+
+[stewardkit.tests]
+roots = ["spec"]
+ignore_globs = ["*ignored*"]
+check_doc_readers = true
+command = ["go", "version"]
+`)
+	writeFixtureFile(t, testsRepo, "spec/test_good.py", "def test_ok():\n    assert 1 + 1 == 2\n")
+	writeFixtureFile(t, testsRepo, "spec/test_ignored_reader.py", "from pathlib import Path\ndef test_reads():\n    assert Path('README.md').read_text()\n")
+	writeFixtureFile(t, testsRepo, "specs/tests.md", "# Tests\n\n### spec/test_good.py\n\n- `test_ok`: Checks addition.\n")
+	cmInitGitRepo(t, testsRepo, "main", true)
+	runGitFixture(t, testsRepo, "checkout", "-b", "feat/tests-matrix")
+	writeFixtureFile(t, testsRepo, "spec/test_good.py", "def test_ok():\n    assert 2 + 2 == 4\n")
+	runGitFixture(t, testsRepo, "add", "-A")
+	runGitFixture(t, testsRepo, "commit", "-m", "update spec")
+
+	// check-tests honors custom roots, custom docs.tests, and ignore_globs
+	code, ctOut, ctErr := runCLI(t, nil, "check-tests", testsRepo, "--json")
+	if code != 0 {
+		t.Fatalf("check-tests(custom roots/ignore) failed (%d): %s %s", code, ctOut, ctErr)
+	}
+	// sweep-prep --run-tests executes configured tests.command
+	spTests, err := sweepprep.PrepareSweep(ctx, testsRepo, sweepprep.SweepOptions{
+		IncludeSkills: sweepprep.Bool(false),
+		RunTests:      true,
+		HomeDir:       home,
+		DiskUsageFn:   cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(runTests) failed: %v", err)
+	}
+	if spTests.TestResult == nil || !spTests.TestResult.Passed || !strings.Contains(spTests.TestResult.OutputExcerpt, "go version") {
+		t.Errorf("tests.command execution mismatch: %+v", spTests.TestResult)
+	}
+
+	// check_doc_readers = false disables doc-reader scanning in check-bar & doctor
+	noDRRepo := filepath.Join(tmpDir, "no_doc_readers_repo")
+	writeFixtureFile(t, noDRRepo, config.ConfigFilename, `[stewardkit]
+profile = "standard"
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+protected_files = []
+
+[stewardkit.tests]
+roots = ["tests"]
+check_doc_readers = false
+`)
+	writeFixtureFile(t, noDRRepo, "tests/test_doc_read.py", "from pathlib import Path\ndef test_reads():\n    assert Path('README.md').read_text()\n")
+	cbNoDR, err := checkbar.RunCheckBar(ctx, noDRRepo, checkbar.Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar(check_doc_readers=false) failed: %v", err)
+	}
+	if !cbNoDR.OK || cmFindCheck(t, cbNoDR.Checks, "doc_readers").Status != checks.StatusPass {
+		t.Errorf("check_doc_readers=false should PASS doc_readers: %+v", cbNoDR.Checks)
+	}
+	noDRCfg, err := config.Load(ctx, noDRRepo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chk := doctor.CheckDocReaders(ctx, noDRRepo, noDRCfg); chk.Status != checks.StatusPass {
+		t.Errorf("doctor.CheckDocReaders(false) = %+v, want PASS", chk)
+	}
+}
+
+// TestConfigMatrixLocalAllowlistUserPrecedenceAndGlobalAuditToggles verifies the
+// 7-key .stewardkit.local.toml allowlist, locked-key rejection (including bar.security_audit
+// and bar.performance_audit), user-config precedence, Global-only audit toggles, and
+// projectless.state_mode / exclude_paths / Global profile selection.
+func TestConfigMatrixLocalAllowlistUserPrecedenceAndGlobalAuditToggles(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. All 7 allowlisted keys succeed in .stewardkit.local.toml and report source="local"
+	allowRepo := filepath.Join(tmpDir, "local_allow_repo")
+	writeFixtureFile(t, allowRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"strict\"\n")
+	writeFixtureFile(t, allowRepo, config.LocalConfigFilename, `[stewardkit]
+orchestration_mode = "single-agent"
+recommended_specialist_catalog = "https://example.invalid/catalog"
+
+[stewardkit.docs]
+timezone = "UTC"
+clock_format = "24h"
+
+[stewardkit.hygiene]
+min_free_disk_gb = 1.5
+disk_check_path = "."
+allow_overnight_loops = true
+`)
+	resAllow, err := config.ResolveWithSources(ctx, allowRepo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ResolveWithSources(7-key local) failed: %v", err)
+	}
+	if resAllow.Config.OrchestrationMode != "single-agent" ||
+		resAllow.Config.RecommendedSpecialistCatalog != "https://example.invalid/catalog" ||
+		resAllow.Config.Docs.Timezone != "UTC" ||
+		resAllow.Config.Docs.ClockFormat != "24h" ||
+		resAllow.Config.Hygiene.MinFreeDiskGB != 1.5 ||
+		resAllow.Config.Hygiene.DiskCheckPath != "." ||
+		!resAllow.Config.Hygiene.AllowOvernightLoops {
+		t.Errorf("7-key local override values mismatch: %+v", resAllow.Config)
+	}
+	for _, key := range []string{
+		"orchestration_mode",
+		"recommended_specialist_catalog",
+		"docs.timezone",
+		"docs.clock_format",
+		"hygiene.min_free_disk_gb",
+		"hygiene.disk_check_path",
+		"hygiene.allow_overnight_loops",
+	} {
+		if resAllow.Sources[key] != "local" {
+			t.Errorf("source[%q] = %q, want 'local'", key, resAllow.Sources[key])
+		}
+	}
+
+	// 2. Locked keys in .stewardkit.local.toml fail closed with ConfigError
+	lockedLocalCases := []struct {
+		name string
+		toml string
+	}{
+		{"bar.security_audit", "[stewardkit.bar]\nsecurity_audit = false\n"},
+		{"bar.performance_audit", "[stewardkit.bar]\nperformance_audit = false\n"},
+		{"bar.protected_files", "[stewardkit.bar]\nprotected_files = []\n"},
+		{"profile", "[stewardkit]\nprofile = \"light\"\n"},
+		{"require_specialist_skills", "[stewardkit]\nrequire_specialist_skills = false\n"},
+		{"git.delivery_mode", "[stewardkit.git]\ndelivery_mode = \"direct-merge\"\n"},
+		{"hygiene.max_followups", "[stewardkit.hygiene]\nmax_followups_before_checkin = 99\n"},
+		{"docs.findings", "[stewardkit.docs]\nfindings = \"\"\n"},
+		{"tests.check_doc_readers", "[stewardkit.tests]\ncheck_doc_readers = false\n"},
+	}
+	for _, tc := range lockedLocalCases {
+		lRepo := filepath.Join(tmpDir, "locked_"+strings.ReplaceAll(tc.name, ".", "_"))
+		writeFixtureFile(t, lRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"strict\"\n")
+		writeFixtureFile(t, lRepo, config.LocalConfigFilename, tc.toml)
+		_, err := config.Load(ctx, lRepo, config.LoadOptions{HomeDir: home})
+		var cfgErr *config.ConfigError
+		if !errors.As(err, &cfgErr) {
+			t.Errorf("locked local key %s: expected *ConfigError, got %v", tc.name, err)
+		}
+	}
+
+	// 3. User-config (~/.config/stewardkit/config.toml) precedence + Global-only audit toggle rules
+	ucHome := filepath.Join(tmpDir, "uc_precedence_home")
+	if err := os.MkdirAll(ucHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: ucHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.Profile = "light"
+	ucOpts.OrchestrationMode = omcStrPtr("single-agent")
+	ucOpts.SecurityAudit = omcBoolPtr(false)
+	ucOpts.PerformanceAudit = omcBoolPtr(false)
+	ucOpts.Timezone = "UTC"
+	ucOpts.ClockFormat = "24h"
+	ucOpts.StateMode = "external"
+	excludedRepo := filepath.Join(tmpDir, "uc_excluded")
+	if err := os.MkdirAll(excludedRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ucOpts.ExcludePaths = []string{excludedRepo}
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatalf("WriteUserConfig failed: %v", err)
+	}
+
+	// 3a. Global Mode honors user-config profile, Global-only audit toggles, state_mode, and timezone/clock
+	globalRepo := filepath.Join(tmpDir, "uc_global_repo")
+	writeFixtureFile(t, globalRepo, "src/auth.py", "def verify(tok):\n    return bool(tok)\n")
+	cmInitGitRepo(t, globalRepo, "main", true)
+	runGitFixture(t, globalRepo, "checkout", "-b", "feat/global-audit")
+	writeFixtureFile(t, globalRepo, "src/auth.py", "def verify(tok, key):\n    return tok == key\n")
+	runGitFixture(t, globalRepo, "add", "-A")
+	runGitFixture(t, globalRepo, "commit", "-m", "edit auth")
+
+	resGlobal, err := config.ResolveWithSources(ctx, globalRepo, config.LoadOptions{HomeDir: ucHome})
+	if err != nil {
+		t.Fatalf("ResolveWithSources(global) failed: %v", err)
+	}
+	if resGlobal.Config.Mode != config.ModeGlobal ||
+		resGlobal.Config.Profile != "light" ||
+		resGlobal.Config.Bar.SecurityAudit ||
+		resGlobal.Config.Bar.PerformanceAudit ||
+		resGlobal.Config.Projectless.StateMode != "external" {
+		t.Errorf("Global Mode did not apply user-config audit/profile/state_mode: %+v", resGlobal.Config)
+	}
+
+	// Verify sweep-prep in Global Mode respects user-config bar.security_audit = false & performance_audit = false
+	spGlobal, err := sweepprep.PrepareSweep(ctx, globalRepo, sweepprep.SweepOptions{
+		IncludeSkills: sweepprep.Bool(false),
+		HomeDir:       ucHome,
+		DiskUsageFn:   cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(global audit off) failed: %v", err)
+	}
+	if spGlobal.SecurityAuditEnabled || spGlobal.PerformanceAuditEnabled || spGlobal.SecurityAuditRequired {
+		t.Errorf("Global Mode sweep-prep should honor user-config audit=false: secEn=%v perfEn=%v secReq=%v",
+			spGlobal.SecurityAuditEnabled, spGlobal.PerformanceAuditEnabled, spGlobal.SecurityAuditRequired)
+	}
+
+	// 3b. Project Mode IGNORES user-config bar.security_audit & bar.performance_audit (Global-only!)
+	//     and still inherits allowlisted fallback keys (e.g. docs.timezone, docs.clock_format) when omitted from .stewardkit.toml.
+	projRepo := filepath.Join(tmpDir, "uc_proj_repo")
+	writeFixtureFile(t, projRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"standard\"\n")
+	resProj, err := config.ResolveWithSources(ctx, projRepo, config.LoadOptions{HomeDir: ucHome})
+	if err != nil {
+		t.Fatalf("ResolveWithSources(project) failed: %v", err)
+	}
+	if resProj.Config.Mode != config.ModeProject ||
+		!resProj.Config.Bar.SecurityAudit ||
+		!resProj.Config.Bar.PerformanceAudit {
+		t.Errorf("Project Mode must IGNORE user-config Global-only audit toggles: sec=%v perf=%v",
+			resProj.Config.Bar.SecurityAudit, resProj.Config.Bar.PerformanceAudit)
+	}
+	if resProj.Config.Docs.Timezone != "UTC" || resProj.Sources["docs.timezone"] != "user" ||
+		resProj.Config.Docs.ClockFormat != "24h" || resProj.Sources["docs.clock_format"] != "user" {
+		t.Errorf("Project Mode expected allowlisted user fallback for timezone/clock_format: cfg=%+v sources=%+v",
+			resProj.Config.Docs, resProj.Sources)
+	}
+
+	// Precedence: .stewardkit.local.toml overrides .stewardkit.toml which overrides user config
+	writeFixtureFile(t, projRepo, config.ConfigFilename,
+		"[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.docs]\ntimezone = \"America/Chicago\"\nclock_format = \"12h\"\n",
+	)
+	resRepoBeatsUser, err := config.ResolveWithSources(ctx, projRepo, config.LoadOptions{HomeDir: ucHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resRepoBeatsUser.Config.Docs.Timezone != "America/Chicago" || resRepoBeatsUser.Sources["docs.timezone"] != "shared" {
+		t.Errorf("repo should beat user config: tz=%q src=%q",
+			resRepoBeatsUser.Config.Docs.Timezone, resRepoBeatsUser.Sources["docs.timezone"])
+	}
+
+	writeFixtureFile(t, projRepo, config.LocalConfigFilename,
+		"[stewardkit.docs]\ntimezone = \"America/New_York\"\n",
+	)
+	resLocalBeatsRepo, err := config.ResolveWithSources(ctx, projRepo, config.LoadOptions{HomeDir: ucHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resLocalBeatsRepo.Config.Docs.Timezone != "America/New_York" || resLocalBeatsRepo.Sources["docs.timezone"] != "local" {
+		t.Errorf("local should beat repo config: tz=%q src=%q",
+			resLocalBeatsRepo.Config.Docs.Timezone, resLocalBeatsRepo.Sources["docs.timezone"])
+	}
+
+	// 3c. Excluded path resolves as ModeExcluded
+	resExcl, err := config.ResolveWithSources(ctx, excludedRepo, config.LoadOptions{HomeDir: ucHome})
+	if err != nil {
+		t.Fatalf("ResolveWithSources(excluded) failed: %v", err)
+	}
+	if resExcl.Config.Mode != config.ModeExcluded {
+		t.Errorf("excluded repo mode = %q, want 'excluded'", resExcl.Config.Mode)
+	}
+}

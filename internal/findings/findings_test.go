@@ -1,0 +1,1569 @@
+package findings
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
+)
+
+func strPtr(s string) *string { return &s }
+
+func initGitRepo(t *testing.T, repo, branch string) {
+	t.Helper()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	run("init", "-b", "main")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(repo, ".gitkeep"), []byte(""), 0o644); err != nil {
+		t.Fatalf("write .gitkeep: %v", err)
+	}
+	run("add", ".")
+	run("commit", "-m", "init")
+	if branch != "" && branch != "main" {
+		run("checkout", "-b", branch)
+	}
+}
+
+func createSymlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks require elevated privileges on Windows: %v", err)
+		}
+		t.Fatalf("os.Symlink(%q, %q): %v", target, link, err)
+	}
+}
+
+func readFileText(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", p, err)
+	}
+	return string(b)
+}
+
+func writeUserConfigForTest(t *testing.T, home string, configure func(*config.UserConfigInitOptions)) {
+	t.Helper()
+	userPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("UserConfigPath: %v", err)
+	}
+	opts := config.DefaultUserConfigInitOptions()
+	opts.Force = true
+	if configure != nil {
+		configure(&opts)
+	}
+	if _, err := config.WriteUserConfig(userPath, opts); err != nil {
+		t.Fatalf("WriteUserConfig: %v", err)
+	}
+}
+
+func TestFindingsRecordAndDropSingleFilePreservesDroppedAndEscapesGFM(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		Timezone:     strPtr("America/Chicago"),
+		ClockFormat:  strPtr("12h"),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatalf("InitRepo: %v", err)
+	}
+	initGitRepo(t, repo, "feat/ledger-cli")
+
+	// 1. Auto-scaffolds docs/findings.md, replaces placeholder row, escapes pipes/backticks/newlines.
+	rec1, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID:    "F1|a`b",
+		Status:       "Open",
+		Summary:      "Handle a|b\r\nand c\\|d safely",
+		BranchStatus: "In Review (Round 1)",
+		Step:         "Round 1 Review",
+		HomeDir:      home,
+		Now:          &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("RecordFinding 1: %v", err)
+	}
+	if !rec1.CreatedFile || rec1.UpdatedExisting || !rec1.Written || rec1.File != "docs/findings.md" {
+		t.Fatalf("unexpected rec1: %+v", rec1)
+	}
+
+	findingsPath := filepath.Join(repo, "docs", "findings.md")
+	text1 := readFileText(t, findingsPath)
+	if strings.Contains(text1, "| \u2014 | \u2014 | None yet |") {
+		t.Fatalf("placeholder row not removed:\n%s", text1)
+	}
+	for _, want := range []string{
+		"``F1\\|a`b``",
+		"Handle a\\|b and c\\|d safely",
+		"In Review (Round 1)",
+		"- **Round 1 Review (Dec 11, 2026, 11:13 PM CST):** Handle a|b and c\\|d safely",
+	} {
+		if !strings.Contains(text1, want) {
+			t.Fatalf("expected %q in:\n%s", want, text1)
+		}
+	}
+
+	// 2. Updating existing finding ID edits row in place rather than duplicating it.
+	rec1Update, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "F1|a`b",
+		Status:    "Resolved (Round 1 Fix)",
+		Summary:   "Fixed pipe|handling across parser",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("RecordFinding update: %v", err)
+	}
+	if !rec1Update.UpdatedExisting {
+		t.Fatalf("expected UpdatedExisting=true")
+	}
+	text2 := readFileText(t, findingsPath)
+	if got := strings.Count(text2, "``F1\\|a`b``"); got != 1 {
+		t.Fatalf("expected 1 occurrence of ID, got %d:\n%s", got, text2)
+	}
+	if !strings.Contains(text2, "Resolved (Round 1 Fix)") {
+		t.Fatalf("expected updated status in:\n%s", text2)
+	}
+
+	// 3. Dropping an existing finding and a new finding preserves both rows with reasons & timestamps.
+	rec2, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "F2",
+		Status:    "Open",
+		Summary:   "Hypothetical edge case",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil || rec2.UpdatedExisting {
+		t.Fatalf("RecordFinding F2: err=%v updated=%v", err, rec2 != nil && rec2.UpdatedExisting)
+	}
+
+	droppedExisting, err := DropFinding(ctx, repo, DropOptions{
+		FindingID: "F2",
+		Reason:    "Outside Bar | no real instance",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("DropFinding F2: %v", err)
+	}
+	if !droppedExisting.UpdatedExisting || droppedExisting.Status != "Dropped" {
+		t.Fatalf("unexpected droppedExisting: %+v", droppedExisting)
+	}
+
+	droppedNew, err := DropFinding(ctx, repo, DropOptions{
+		FindingID: "F3",
+		Reason:    "Style-only nit moved to nits/",
+		Summary:   "Naming polish",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("DropFinding F3: %v", err)
+	}
+	if droppedNew.UpdatedExisting || droppedNew.Status != "Dropped" {
+		t.Fatalf("unexpected droppedNew: %+v", droppedNew)
+	}
+
+	text3 := readFileText(t, findingsPath)
+	wantF2 := "`F2` | Dropped | Hypothetical edge case \u2014 Dropped: Outside Bar \\| no real instance (Dec 11, 2026, 11:13 PM CST)"
+	wantF3 := "`F3` | Dropped | Naming polish \u2014 Dropped: Style-only nit moved to nits/ (Dec 11, 2026, 11:13 PM CST)"
+	if !strings.Contains(text3, wantF2) {
+		t.Fatalf("missing F2 drop row %q in:\n%s", wantF2, text3)
+	}
+	if !strings.Contains(text3, wantF3) {
+		t.Fatalf("missing F3 drop row %q in:\n%s", wantF3, text3)
+	}
+
+	// 4. 5-column table layout (`| ID | Triage | Bar | Status | Summary |`) is preserved cleanly.
+	fiveColContent := "# Findings & Sweep Log\n\n" +
+		"## Current Branch Overview\n\n" +
+		"| Branch | Started (CT) | Status | Next Gate |\n" +
+		"| --- | --- | --- | --- |\n" +
+		"| `feat/ledger-cli` | Dec 11, 2026, 9:00 PM CST | Active | Review |\n\n" +
+		"## Active Branch Steps & Kept Findings\n\n" +
+		"| ID | Triage | Bar | Status | Summary |\n" +
+		"| --- | --- | --- | --- | --- |\n" +
+		"| \u2014 | \u2014 | \u2014 | \u2014 | None yet |\n"
+	if err := os.WriteFile(findingsPath, []byte(fiveColContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fiveRec, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "R1-1",
+		Status:    "Resolved",
+		Triage:    "Keep",
+		Bar:       "Bug",
+		Summary:   "Pinned bug fix",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("RecordFinding 5-col: %v", err)
+	}
+	if !strings.Contains(readFileText(t, findingsPath), "| `R1-1` | Keep | Bug | Resolved | Pinned bug fix |") {
+		t.Fatalf("5-col row missing; rendered=%q", fiveRec.RenderedMarkdown)
+	}
+
+	// Updating R1-1 without specifying triage/bar preserves existing triage & bar columns.
+	if _, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "R1-1",
+		Status:    "Verified",
+		Summary:   "Re-verified fix",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatalf("RecordFinding 5-col update: %v", err)
+	}
+	if !strings.Contains(readFileText(t, findingsPath), "| `R1-1` | Keep | Bug | Verified | Re-verified fix |") {
+		t.Fatalf("5-col triage/bar not preserved:\n%s", readFileText(t, findingsPath))
+	}
+
+	// 5. Refuses deletion statuses (including backtick-wrapped) and empty drop reason.
+	for _, badStatus := range []string{"delete", "DELETED", "remove", "`removed`"} {
+		_, err := RecordFinding(ctx, repo, RecordOptions{
+			FindingID: "R1-1",
+			Status:    badStatus,
+			Summary:   "nope",
+			HomeDir:   home,
+		})
+		var fe *FindingsError
+		if !errors.As(err, &fe) || !strings.Contains(err.Error(), "never deleted") {
+			t.Fatalf("expected FindingsError(never deleted) for status %q, got %v", badStatus, err)
+		}
+	}
+	_, err = DropFinding(ctx, repo, DropOptions{
+		FindingID: "R1-1",
+		Reason:    "   ",
+		HomeDir:   home,
+	})
+	var fe *FindingsError
+	if !errors.As(err, &fe) || !strings.Contains(err.Error(), "reason") {
+		t.Fatalf("expected FindingsError(reason), got %v", err)
+	}
+
+	// 6. Control / Unicode line-break / BiDi chars in summary, reason, and step never split rows or inject headings.
+	ctrlRec, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "R1-CTRL",
+		Status:    "Open",
+		Summary:   "Alpha\x1c## Injected\x1eBeta\u2028Gamma\u202e\x07",
+		Step:      "Step\x1cOne\u202e\x1eCheck",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("ctrl RecordFinding: %v", err)
+	}
+	for _, bad := range []string{"\x1c", "\x1e", "\u2028", "\u202e", "\x07", "\n"} {
+		if strings.Contains(ctrlRec.RenderedMarkdown, bad) {
+			t.Fatalf("control char %q leaked into rendered_markdown: %q", bad, ctrlRec.RenderedMarkdown)
+		}
+	}
+
+	ctrlDrop, err := DropFinding(ctx, repo, DropOptions{
+		FindingID: "R1-CTRL-DROP",
+		Reason:    "Reason\x1c## Fake\x1eEnd\u202e",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("ctrl DropFinding: %v", err)
+	}
+	for _, bad := range []string{"\x1c", "\x1e", "\u202e"} {
+		if strings.Contains(ctrlDrop.RenderedMarkdown, bad) {
+			t.Fatalf("control char %q leaked into drop rendered_markdown: %q", bad, ctrlDrop.RenderedMarkdown)
+		}
+	}
+	ctrlText := readFileText(t, findingsPath)
+	if strings.Contains(ctrlText, "\n## Injected") || strings.Contains(ctrlText, "\n## Fake") {
+		t.Fatalf("injected heading found in:\n%s", ctrlText)
+	}
+	if !strings.Contains(ctrlText, "- **Step One Check (") {
+		t.Fatalf("sanitized step missing in:\n%s", ctrlText)
+	}
+
+	// 7. Linear-time h2RE sanity check (zero ReDoS on long whitespace runs).
+	longH2 := "## a" + strings.Repeat(" ", 20_000) + "b"
+	start := time.Now()
+	m := h2RE.FindStringSubmatch(longH2)
+	elapsed := time.Since(start)
+	if len(m) != 2 {
+		t.Fatalf("h2RE did not match longH2")
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("h2RE took %v (expected < 3s)", elapsed)
+	}
+	if h2RE.MatchString("##    ") {
+		t.Fatalf("h2RE must not match whitespace-only heading")
+	}
+}
+
+func TestFindingsCompleteAndArchiveSingleFileWithKeepRecent(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		Timezone:     strPtr("America/Chicago"),
+		ClockFormat:  strPtr("24h"),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatalf("InitRepo: %v", err)
+	}
+	initGitRepo(t, repo, "feat/alpha")
+
+	t1 := time.Date(2026, 12, 10, 18, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 11, 18, 0, 0, 0, time.UTC)
+	t3 := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	// Record a dropped finding first to verify completion & archiving NEVER delete Dropped rows.
+	if _, err := DropFinding(ctx, repo, DropOptions{
+		FindingID: "D-1",
+		Reason:    "Intentional design choice",
+		HomeDir:   home,
+		Now:       &t1,
+	}); err != nil {
+		t.Fatalf("DropFinding D-1: %v", err)
+	}
+
+	comp1, err := CompleteBranch(ctx, repo, CompleteOptions{
+		Branch:      strPtr("feat/first"),
+		MergeCommit: "1111111",
+		Summary:     "First branch | pipe",
+		HomeDir:     home,
+		Now:         &t1,
+	})
+	if err != nil {
+		t.Fatalf("CompleteBranch 1: %v", err)
+	}
+	if !comp1.Written || comp1.Timestamp != "Dec 10, 2026, 12:00 CST" {
+		t.Fatalf("unexpected comp1: %+v", comp1)
+	}
+
+	comp2, err := CompleteBranch(ctx, repo, CompleteOptions{
+		Branch:      strPtr("feat/second"),
+		MergeCommit: "2222222",
+		Summary:     "Second branch",
+		HomeDir:     home,
+		Now:         &t2,
+	})
+	if err != nil || !comp2.Written {
+		t.Fatalf("CompleteBranch 2: err=%v res=%+v", err, comp2)
+	}
+
+	comp3, err := CompleteBranch(ctx, repo, CompleteOptions{
+		Branch:      strPtr("feat/third"),
+		MergeCommit: "abcdef1234",
+		Summary:     "Third branch",
+		HomeDir:     home,
+		Now:         &t3,
+	})
+	if err != nil || !comp3.Written {
+		t.Fatalf("CompleteBranch 3: err=%v res=%+v", err, comp3)
+	}
+
+	findingsPath := filepath.Join(repo, "docs", "findings.md")
+	beforeArch := readFileText(t, findingsPath)
+	if !strings.Contains(beforeArch, "## Completed Branches") || !strings.Contains(beforeArch, "Completed (Dec 11, 2026, 23:13 CST)") {
+		t.Fatalf("missing Completed Branches content:\n%s", beforeArch)
+	}
+	// Newest completed branch is prepended first.
+	i3 := strings.Index(beforeArch, "`feat/third`")
+	i2 := strings.Index(beforeArch, "`feat/second`")
+	i1 := strings.Index(beforeArch, "`feat/first`")
+	if !(i3 >= 0 && i3 < i2 && i2 < i1) {
+		t.Fatalf("unexpected order in Completed Branches: i3=%d i2=%d i1=%d", i3, i2, i1)
+	}
+
+	// Dry-run archive with KeepRecent=1 touches nothing.
+	dryArch, err := ArchiveFindings(ctx, repo, ArchiveOptions{
+		KeepRecent: 1,
+		DryRun:     true,
+		HomeDir:    home,
+	})
+	if err != nil {
+		t.Fatalf("dry ArchiveFindings: %v", err)
+	}
+	if dryArch.ArchivedCount != 2 || dryArch.Written {
+		t.Fatalf("unexpected dryArch: %+v", dryArch)
+	}
+	archivePath := filepath.Join(repo, "docs", "findings-archive.md")
+	if _, err := os.Stat(archivePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run should not create archive file")
+	}
+
+	// Real archive with KeepRecent=1 moves the 2 older rows to docs/findings-archive.md.
+	archRes, err := ArchiveFindings(ctx, repo, ArchiveOptions{
+		KeepRecent: 1,
+		HomeDir:    home,
+	})
+	if err != nil {
+		t.Fatalf("ArchiveFindings: %v", err)
+	}
+	if archRes.ArchivedCount != 2 || archRes.ArchiveFile != "docs/findings-archive.md" || !archRes.Written {
+		t.Fatalf("unexpected archRes: %+v", archRes)
+	}
+
+	mainAfter := readFileText(t, findingsPath)
+	archiveText := readFileText(t, archivePath)
+	if !strings.Contains(mainAfter, "`feat/third`") || strings.Contains(mainAfter, "`feat/second`") || strings.Contains(mainAfter, "`feat/first`") {
+		t.Fatalf("unexpected mainAfter:\n%s", mainAfter)
+	}
+	if !strings.Contains(mainAfter, "`D-1`") || !strings.Contains(mainAfter, "Dropped") {
+		t.Fatalf("Dropped finding removed from mainAfter:\n%s", mainAfter)
+	}
+	if !strings.Contains(archiveText, "`feat/second`") || !strings.Contains(archiveText, "`feat/first`") || !strings.Contains(archiveText, "First branch \\| pipe") {
+		t.Fatalf("unexpected archiveText:\n%s", archiveText)
+	}
+
+	// Re-completing same row and archiving again deduplicates exact lines in archive.
+	if _, err := CompleteBranch(ctx, repo, CompleteOptions{
+		Branch:      strPtr("feat/second"),
+		MergeCommit: "2222222",
+		Summary:     "Second branch",
+		HomeDir:     home,
+		Now:         &t2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ArchiveFindings(ctx, repo, ArchiveOptions{KeepRecent: 0, HomeDir: home}); err != nil {
+		t.Fatal(err)
+	}
+	archiveText2 := readFileText(t, archivePath)
+	if got := strings.Count(archiveText2, "`feat/second`"); got != 1 {
+		t.Fatalf("expected deduplicated archive count 1, got %d:\n%s", got, archiveText2)
+	}
+
+	// Branch switch updates `Started (CT)` instead of reusing prior branch's Started timestamp.
+	switchFixture := "# Findings & Sweep Log\n\n" +
+		"## Current Branch Overview\n\n" +
+		"| Branch | Started (CT) | Status | Next Gate |\n" +
+		"| --- | --- | --- | --- |\n" +
+		"| `feat/branch-a` | Dec 10, 2026, 12:00 CST | Active | Sweep |\n\n" +
+		"## Active Branch Steps & Kept Findings\n\n" +
+		"| ID | Status | Summary |\n" +
+		"| --- | --- | --- |\n" +
+		"| \u2014 | \u2014 | None yet |\n\n" +
+		"## Completed Branches\n\n" +
+		"| Branch | Started | Completed | Merge Commit | Summary |\n" +
+		"| --- | --- | --- | --- | --- |\n" +
+		"| \u2014 | \u2014 | \u2014 | \u2014 | None yet |\n"
+	if err := os.WriteFile(findingsPath, []byte(switchFixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID:    "SW-1",
+		Status:       "Open",
+		Summary:      "Switch test",
+		Branch:       strPtr("feat/branch-b"),
+		BranchStatus: "In Review",
+		HomeDir:      home,
+		Now:          &t2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterSwitch := readFileText(t, findingsPath)
+	if !strings.Contains(afterSwitch, "| `feat/branch-b` | Dec 11, 2026, 12:00 CST | In Review | Sweep |") {
+		t.Fatalf("branch switch did not update Started:\n%s", afterSwitch)
+	}
+
+	// Completing a different branch-c sets Started to `—` (never copies branch-b's Started).
+	if _, err := CompleteBranch(ctx, repo, CompleteOptions{
+		Branch:      strPtr("feat/branch-c"),
+		Summary:     "Completed branch C",
+		MergeCommit: "3333333",
+		HomeDir:     home,
+		Now:         &t3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterCompC := readFileText(t, findingsPath)
+	if !strings.Contains(afterCompC, "| `feat/branch-c` | \u2014 | Completed (Dec 11, 2026, 23:13 CST) | Completed branch C |") {
+		t.Fatalf("branch-c overview row wrong:\n%s", afterCompC)
+	}
+	if !strings.Contains(afterCompC, "| `feat/branch-c` | \u2014 | Dec 11, 2026, 23:13 CST | `3333333` | Completed branch C |") {
+		t.Fatalf("branch-c completed row wrong:\n%s", afterCompC)
+	}
+
+	// Pre-existing findings-archive.md with mismatched column count reconciles cleanly.
+	narrowArchive := "# Archived Completed Branches\n\n" +
+		"| Branch | Completed | Summary |\n" +
+		"| --- | --- | --- |\n" +
+		"| `feat/old` | Dec 9, 2026, 10:00 CST | Prior archived row |\n"
+	if err := os.WriteFile(archivePath, []byte(narrowArchive), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archNarrow, err := ArchiveFindings(ctx, repo, ArchiveOptions{KeepRecent: 0, HomeDir: home})
+	if err != nil || archNarrow.ArchivedCount != 1 {
+		t.Fatalf("archNarrow failed: err=%v res=%+v", err, archNarrow)
+	}
+	if !strings.Contains(readFileText(t, archivePath), "| `feat/branch-c` | Dec 11, 2026, 23:13 CST | Completed branch C |") {
+		t.Fatalf("reconciled narrow row missing:\n%s", readFileText(t, archivePath))
+	}
+
+	// Self-overwrite guard: docs.findings named findings-archive.md fails closed without overwriting.
+	selfRepo := filepath.Join(tmp, "self_archive_repo")
+	if err := os.MkdirAll(selfRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, selfRepo, installer.InitOptions{
+		DocsFindings: strPtr("docs/findings-archive.md"),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, selfRepo, "feat/self")
+	if _, err := CompleteBranch(ctx, selfRepo, CompleteOptions{
+		Branch:  strPtr("feat/self"),
+		Summary: "Keep intact",
+		HomeDir: home,
+		Now:     &t3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	selfFile := filepath.Join(selfRepo, "docs", "findings-archive.md")
+	beforeSelf := readFileText(t, selfFile)
+	_, err = ArchiveFindings(ctx, selfRepo, ArchiveOptions{KeepRecent: 0, HomeDir: home})
+	var fe *FindingsError
+	if !errors.As(err, &fe) || !strings.Contains(err.Error(), "into itself") {
+		t.Fatalf("expected FindingsError(into itself), got %v", err)
+	}
+	if readFileText(t, selfFile) != beforeSelf {
+		t.Fatalf("self-archive modified file on error")
+	}
+
+	// Linear-time column reconciliation (no O(R * C_src * C_dst) blowup on wide mismatched headers).
+	wideSrc := make([]string, 500)
+	wideDst := make([]string, 500)
+	for i := 0; i < 500; i++ {
+		wideSrc[i] = fmt.Sprintf("SrcCol%d", i)
+		wideDst[i] = fmt.Sprintf("DstCol%d", i)
+	}
+	wideRows := make([][]string, 20)
+	for r := 0; r < 20; r++ {
+		row := make([]string, 500)
+		for c := 0; c < 500; c++ {
+			row[c] = fmt.Sprintf("v%d_%d", r, c)
+		}
+		wideRows[r] = row
+	}
+	tStart := time.Now()
+	colMapInfo := buildArchiveColMap(wideSrc, wideDst)
+	if colMapInfo.matchedAny {
+		t.Fatalf("expected matchedAny=false for disjoint headers")
+	}
+	for _, wr := range wideRows {
+		got := reconcileArchiveRow(wr, wideSrc, wideDst, &colMapInfo)
+		if !reflect.DeepEqual(got, wr) {
+			t.Fatalf("wide positional reconcile mismatch")
+		}
+	}
+	if !reflect.DeepEqual(reconcileArchiveRow(wideRows[0], wideSrc, wideDst, nil), wideRows[0]) {
+		t.Fatalf("direct reconcileArchiveRow mismatch")
+	}
+	if elapsed := time.Since(tStart); elapsed > 5*time.Second {
+		t.Fatalf("wide reconciliation took %v (expected < 5s)", elapsed)
+	}
+
+	// Positional overflow fallback and semantic/exact mapping invariants preserved.
+	if got := reconcileArchiveRow([]string{"a", "b", "c"}, []string{"SrcX", "SrcY", "SrcZ"}, []string{"DstP", "DstQ"}, nil); !reflect.DeepEqual(got, []string{"a", "b; c"}) {
+		t.Fatalf("positional overflow got %v", got)
+	}
+	if got := reconcileArchiveRow(
+		[]string{"`feat/x`", "t0", "t1", "`abc1234`", "ok"},
+		[]string{"Branch", "Started (CT)", "Completed (CT)", "Merge Commit", "Summary"},
+		[]string{"SHA", "Started", "Branch", "Notes"},
+		nil,
+	); !reflect.DeepEqual(got, []string{"`abc1234`", "t0", "`feat/x`", "ok"}) {
+		t.Fatalf("semantic mapping got %v", got)
+	}
+}
+
+func TestFindingsPerBranchDirectoryLifecycleArchiveAndDelete(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "team_repo")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Trailing slash on docs.findings ("docs/findings/") must work identically to "docs/findings".
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		DocsFindings: strPtr("docs/findings/"),
+		Timezone:     strPtr("UTC"),
+		ClockFormat:  strPtr("24h"),
+		ScaffoldDocs: true,
+	}); err != nil {
+		t.Fatalf("InitRepo: %v", err)
+	}
+	initGitRepo(t, repo, "feat/billing/retries_v2")
+
+	slug, err := SlugifyBranchName("feat/billing/retries_v2")
+	if err != nil || slug != "feat-billing-retries_v2" {
+		t.Fatalf("SlugifyBranchName got %q, %v", slug, err)
+	}
+	for _, bad := range []string{"README", "archive", "   ", "///", strings.Repeat("a", 121)} {
+		if _, err := SlugifyBranchName(bad); err == nil {
+			t.Fatalf("expected SlugifyBranchName(%q) to fail", bad)
+		}
+	}
+
+	// 1. Record & drop in per-branch file.
+	rec, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "B1",
+		Status:    "Open",
+		Summary:   "Retry backoff off by one",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("RecordFinding per-branch: %v", err)
+	}
+	if rec.StorageMode != "per_branch_dir" || rec.File != "docs/findings/feat-billing-retries_v2.md" {
+		t.Fatalf("unexpected per-branch rec: %+v", rec)
+	}
+	branchFile := filepath.Join(repo, "docs", "findings", "feat-billing-retries_v2.md")
+	if _, err := os.Stat(branchFile); err != nil {
+		t.Fatalf("expected branch file to exist: %v", err)
+	}
+
+	drp, err := DropFinding(ctx, repo, DropOptions{
+		FindingID: "B2",
+		Reason:    "Covered by unit test",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil || drp.File != rec.File {
+		t.Fatalf("DropFinding per-branch: err=%v drp=%+v", err, drp)
+	}
+	text := readFileText(t, branchFile)
+	if !strings.Contains(text, "## Dropped Findings") ||
+		!strings.Contains(text, "`B2` | Dropped | Covered by unit test (Dec 12, 2026, 05:13 UTC)") {
+		t.Fatalf("unexpected per-branch drop text:\n%s", text)
+	}
+
+	// 2. Complete branch updates top status table without removing Dropped Findings.
+	comp, err := CompleteBranch(ctx, repo, CompleteOptions{
+		Summary:     "All checks green",
+		MergeCommit: "deadbeef",
+		HomeDir:     home,
+		Now:         &fixedNow,
+	})
+	if err != nil || comp.StorageMode != "per_branch_dir" {
+		t.Fatalf("CompleteBranch per-branch: err=%v comp=%+v", err, comp)
+	}
+	textAfterComp := readFileText(t, branchFile)
+	for _, want := range []string{"Completed (Dec 12, 2026, 05:13 UTC)", "`deadbeef`", "`B2`"} {
+		if !strings.Contains(textAfterComp, want) {
+			t.Fatalf("expected %q in:\n%s", want, textAfterComp)
+		}
+	}
+
+	// 3. Archive moves file atomically into docs/findings/archive/<slug>.md.
+	arch, err := ArchiveFindings(ctx, repo, ArchiveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ArchiveFindings per-branch: %v", err)
+	}
+	if arch.ArchivedCount != 1 || arch.Deleted || arch.ArchiveFile != "docs/findings/archive/feat-billing-retries_v2.md" {
+		t.Fatalf("unexpected arch: %+v", arch)
+	}
+	if _, err := os.Stat(branchFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected source branch file to be moved")
+	}
+	archivedPath := filepath.Join(repo, "docs", "findings", "archive", "feat-billing-retries_v2.md")
+	if _, err := os.Stat(archivedPath); err != nil {
+		t.Fatalf("expected archived file to exist: %v", err)
+	}
+
+	// 4. Explicit Delete honors DryRun first, then deletes branch file.
+	if _, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "B3",
+		Status:    "Resolved",
+		Summary:   "Second branch item",
+		Branch:    strPtr("chore/cleanup"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cleanupFile := filepath.Join(repo, "docs", "findings", "chore-cleanup.md")
+	if _, err := os.Stat(cleanupFile); err != nil {
+		t.Fatal(err)
+	}
+
+	dryDel, err := ArchiveFindings(ctx, repo, ArchiveOptions{
+		Branch:  strPtr("chore/cleanup"),
+		Delete:  true,
+		DryRun:  true,
+		HomeDir: home,
+	})
+	if err != nil || !dryDel.Deleted || dryDel.Written {
+		t.Fatalf("unexpected dryDel: err=%v res=%+v", err, dryDel)
+	}
+	if _, err := os.Stat(cleanupFile); err != nil {
+		t.Fatalf("dry-run delete should not remove file")
+	}
+
+	realDel, err := ArchiveFindings(ctx, repo, ArchiveOptions{
+		Branch:  strPtr("chore/cleanup"),
+		Delete:  true,
+		HomeDir: home,
+	})
+	if err != nil || !realDel.Deleted || !realDel.Written {
+		t.Fatalf("unexpected realDel: err=%v res=%+v", err, realDel)
+	}
+	if _, err := os.Stat(cleanupFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected cleanup file to be deleted")
+	}
+	// README.md is never touched or targetable.
+	if _, err := os.Stat(filepath.Join(repo, "docs", "findings", "README.md")); err != nil {
+		t.Fatalf("expected README.md to remain intact: %v", err)
+	}
+}
+
+func TestFindingsGlobalModesLightProfileDisabledAndSecurityGuards(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Global Mode (chat): zero files written inside repo; returns rendered Markdown.
+	chatRepo := filepath.Join(tmp, "global_chat_repo")
+	if err := os.MkdirAll(chatRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chatRec, err := RecordFinding(ctx, chatRepo, RecordOptions{
+		FindingID:    "G1",
+		Status:       "Open",
+		Summary:      "Chat-only finding",
+		Triage:       "Keep",
+		Bar:          "Bug",
+		Branch:       strPtr("feat/chat"),
+		BranchStatus: "In Review",
+		Step:         "Round 1",
+		HomeDir:      home,
+		Now:          &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("chat RecordFinding: %v", err)
+	}
+	if chatRec.Mode != "global" || chatRec.StateMode != "chat" || chatRec.StorageMode != "chat" || chatRec.Written || chatRec.File != "" {
+		t.Fatalf("unexpected chatRec: %+v", chatRec)
+	}
+	if !strings.Contains(chatRec.RenderedMarkdown, "`G1`") || !strings.Contains(chatRec.RenderedMarkdown, "Branch status: In Review") {
+		t.Fatalf("unexpected chat rendered markdown: %q", chatRec.RenderedMarkdown)
+	}
+	entries, _ := os.ReadDir(chatRepo)
+	if len(entries) != 0 {
+		t.Fatalf("chat mode wrote files to repo: %v", entries)
+	}
+
+	chatDrop, err := DropFinding(ctx, chatRepo, DropOptions{
+		FindingID: "G2",
+		Reason:    "Out of bar",
+		Branch:    strPtr("feat/chat"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil || chatDrop.Written || !strings.Contains(chatDrop.RenderedMarkdown, "Dropped") {
+		t.Fatalf("unexpected chatDrop: err=%v res=%+v", err, chatDrop)
+	}
+
+	chatComp, err := CompleteBranch(ctx, chatRepo, CompleteOptions{
+		Summary:     "Done in chat",
+		Branch:      strPtr("feat/chat"),
+		MergeCommit: "1234567",
+		HomeDir:     home,
+		Now:         &fixedNow,
+	})
+	if err != nil || chatComp.Written || !strings.Contains(chatComp.RenderedMarkdown, "`1234567`") {
+		t.Fatalf("unexpected chatComp: err=%v res=%+v", err, chatComp)
+	}
+
+	chatArch, err := ArchiveFindings(ctx, chatRepo, ArchiveOptions{HomeDir: home})
+	if err != nil || chatArch.Written {
+		t.Fatalf("unexpected chatArch: err=%v res=%+v", err, chatArch)
+	}
+	entries, _ = os.ReadDir(chatRepo)
+	if len(entries) != 0 {
+		t.Fatalf("chat mode left files in repo: %v", entries)
+	}
+
+	// 2. Global Mode (external): writes strictly inside ExternalStateDir(repo)/findings.md and findings-archive.md.
+	extHome := filepath.Join(tmp, "ext_home")
+	if err := os.MkdirAll(extHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUserConfigForTest(t, extHome, func(o *config.UserConfigInitOptions) {
+		o.StateMode = "external"
+		o.Timezone = "UTC"
+		o.ClockFormat = "24h"
+	})
+	extRec, err := RecordFinding(ctx, chatRepo, RecordOptions{
+		FindingID: "E1",
+		Status:    "Open",
+		Summary:   "External finding",
+		Branch:    strPtr("feat/ext"),
+		HomeDir:   extHome,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("external RecordFinding: %v", err)
+	}
+	if extRec.Mode != "global" || extRec.StateMode != "external" || !extRec.Written {
+		t.Fatalf("unexpected extRec: %+v", extRec)
+	}
+	extDir, err := config.ExternalStateDir(chatRepo, config.ResolveOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedExtFile := filepath.Join(extDir, "findings.md")
+	if !equalCleanPath(extRec.File, expectedExtFile) {
+		t.Fatalf("extRec.File=%q, want %q", extRec.File, expectedExtFile)
+	}
+	if _, err := os.Stat(expectedExtFile); err != nil {
+		t.Fatalf("expected external findings.md to exist: %v", err)
+	}
+	if _, err := CompleteBranch(ctx, chatRepo, CompleteOptions{
+		Summary:     "External done",
+		Branch:      strPtr("feat/ext"),
+		MergeCommit: "abcdef0",
+		HomeDir:     extHome,
+		Now:         &fixedNow,
+	}); err != nil {
+		t.Fatalf("external CompleteBranch: %v", err)
+	}
+	extArch, err := ArchiveFindings(ctx, chatRepo, ArchiveOptions{KeepRecent: 0, HomeDir: extHome})
+	if err != nil || extArch.ArchivedCount != 1 || !extArch.Written {
+		t.Fatalf("external ArchiveFindings failed: err=%v res=%+v", err, extArch)
+	}
+	if _, err := os.Stat(filepath.Join(extDir, "findings-archive.md")); err != nil {
+		t.Fatalf("expected external findings-archive.md to exist: %v", err)
+	}
+	entries, _ = os.ReadDir(chatRepo)
+	if len(entries) != 0 {
+		t.Fatalf("external mode touched repo dir: %v", entries)
+	}
+
+	// 3. Excluded mode fails closed with FindingsError.
+	exclHome := filepath.Join(tmp, "excl_home")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUserConfigForTest(t, exclHome, func(o *config.UserConfigInitOptions) {
+		o.ExcludePaths = []string{chatRepo}
+	})
+	_, err = RecordFinding(ctx, chatRepo, RecordOptions{
+		FindingID: "X1",
+		Status:    "Open",
+		Summary:   "No",
+		HomeDir:   exclHome,
+	})
+	var fe *FindingsError
+	if !errors.As(err, &fe) || !strings.Contains(err.Error(), "excluded") {
+		t.Fatalf("expected excluded FindingsError, got %v", err)
+	}
+
+	// 4. Light profile with docs.findings enabled works, while disabled docs.findings = "" fails closed.
+	lightRepo := filepath.Join(tmp, "light_repo")
+	if err := os.MkdirAll(lightRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, lightRepo, installer.InitOptions{
+		Profile:      strPtr("light"),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lightRec, err := RecordFinding(ctx, lightRepo, RecordOptions{
+		FindingID: "L1",
+		Status:    "Open",
+		Summary:   "Light profile record",
+		Branch:    strPtr("feat/light"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil || !lightRec.Written {
+		t.Fatalf("light profile record failed: err=%v res=%+v", err, lightRec)
+	}
+
+	disabledRepo := filepath.Join(tmp, "disabled_repo")
+	if err := os.MkdirAll(disabledRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, disabledRepo, installer.InitOptions{
+		Profile:      strPtr("light"),
+		DocsFindings: strPtr(""),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = RecordFinding(ctx, disabledRepo, RecordOptions{
+		FindingID: "X1",
+		Status:    "Open",
+		Summary:   "No",
+		HomeDir:   home,
+	})
+	if !errors.As(err, &fe) || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("expected disabled FindingsError, got %v", err)
+	}
+
+	// 5. Security guards: invalid merge-commit SHA, --delete in single-file mode, negative --keep-recent.
+	secRepo := filepath.Join(tmp, "sec_repo")
+	if err := os.MkdirAll(secRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, secRepo, installer.InitOptions{ScaffoldDocs: true}); err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, secRepo, "feat/sec")
+
+	for _, badSHA := range []string{"abc123", "zzzzzzz", "deadbeef;rm -rf /", strings.Repeat("a", 65)} {
+		_, err := CompleteBranch(ctx, secRepo, CompleteOptions{
+			Summary:     "Done",
+			MergeCommit: badSHA,
+			HomeDir:     home,
+		})
+		if !errors.As(err, &fe) || !strings.Contains(err.Error(), "merge commit SHA") {
+			t.Fatalf("expected merge commit SHA FindingsError for %q, got %v", badSHA, err)
+		}
+	}
+
+	_, err = ArchiveFindings(ctx, secRepo, ArchiveOptions{Delete: true, HomeDir: home})
+	if !errors.As(err, &fe) || !strings.Contains(err.Error(), "--delete is not allowed") {
+		t.Fatalf("expected --delete FindingsError, got %v", err)
+	}
+
+	_, err = ArchiveFindings(ctx, secRepo, ArchiveOptions{KeepRecent: -1, HomeDir: home})
+	if !errors.As(err, &fe) || !strings.Contains(err.Error(), "--keep-recent") {
+		t.Fatalf("expected --keep-recent FindingsError, got %v", err)
+	}
+
+	// 6. Windows reserved DOS device stems rejected as branch slug.
+	for _, badStem := range []string{"con", "CON", "nul", "prn", "aux", "com1", "com9", "lpt1", "lpt9"} {
+		_, err := SlugifyBranchName(badStem)
+		if !errors.As(err, &fe) || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("expected reserved FindingsError for %q, got %v", badStem, err)
+		}
+	}
+
+	// 7. Auto-detected git branch containing Unicode line separator is sanitized.
+	origHook := detectGitBranchHook
+	detectGitBranchHook = func(_ context.Context, _ string) string {
+		return "feat/auto\u2028branch\u202ename"
+	}
+	defer func() { detectGitBranchHook = origHook }()
+
+	autoComp, err := CompleteBranch(ctx, chatRepo, CompleteOptions{
+		Summary: "Sanitized auto branch",
+		HomeDir: home,
+		Now:     &fixedNow,
+	})
+	detectGitBranchHook = origHook
+	if err != nil {
+		t.Fatalf("autoComp failed: %v", err)
+	}
+	if autoComp.Branch != "feat/auto branchname" || strings.Contains(autoComp.RenderedMarkdown, "\n") {
+		t.Fatalf("auto branch not sanitized cleanly: branch=%q md=%q", autoComp.Branch, autoComp.RenderedMarkdown)
+	}
+}
+
+func TestFindingsSymlinkAndJunctionGuards(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Simulated junction rejection (works on all OSes including Windows without admin).
+	juncRepo := filepath.Join(tmp, "junc_repo")
+	if err := os.MkdirAll(juncRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, juncRepo, installer.InitOptions{ScaffoldDocs: true}); err != nil {
+		t.Fatal(err)
+	}
+	juncFindings, err := fsutil.ResolvePathStrictCycles(filepath.Join(juncRepo, "docs", "findings.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLinkFn := isSymlinkOrJunction
+	isSymlinkOrJunction = func(p string) (bool, error) {
+		if equalCleanPath(p, juncFindings) {
+			return true, nil
+		}
+		return origLinkFn(p)
+	}
+	_, err = RecordFinding(ctx, juncRepo, RecordOptions{
+		FindingID: "J1",
+		Status:    "Open",
+		Summary:   "Blocked junction",
+		Branch:    strPtr("feat/junc"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	isSymlinkOrJunction = origLinkFn
+	var ce *config.ConfigError
+	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected ConfigError wrapping ErrSymlinkOrJunction, got %v", err)
+	}
+
+	// 2. Real symlink target in Project Mode rejected with ConfigError.
+	secRepo := filepath.Join(tmp, "sec_repo")
+	if err := os.MkdirAll(secRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, secRepo, installer.InitOptions{ScaffoldDocs: true}); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(tmp, "outside_findings.md")
+	if err := os.WriteFile(outside, []byte("# Outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	findingsFile := filepath.Join(secRepo, "docs", "findings.md")
+	if err := os.Remove(findingsFile); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, outside, findingsFile)
+
+	_, err = RecordFinding(ctx, secRepo, RecordOptions{
+		FindingID: "S1",
+		Status:    "Open",
+		Summary:   "No escape",
+		Branch:    strPtr("feat/sym"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if !errors.As(err, &ce) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected ConfigError(symlink), got %v", err)
+	}
+
+	// 3. Symlinked intermediate ancestors in Global external state (`stewardkit` and `stewardkit/repos`) fail closed.
+	chatRepo := filepath.Join(tmp, "global_repo")
+	outsideExt := filepath.Join(tmp, "outside_ext_findings")
+	if err := os.MkdirAll(chatRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideExt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	symHome1 := filepath.Join(tmp, "sym_ext_home_1")
+	if err := os.MkdirAll(symHome1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUserConfigForTest(t, symHome1, func(o *config.UserConfigInitOptions) {
+		o.StateMode = "external"
+	})
+	base1, err := config.ExternalStateBase(config.ResolveOptions{HomeDir: symHome1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(base1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, outsideExt, filepath.Join(base1, "stewardkit"))
+
+	_, err = RecordFinding(ctx, chatRepo, RecordOptions{
+		FindingID: "EXT-SYM-1",
+		Status:    "Open",
+		Summary:   "No escape via stewardkit symlink",
+		Branch:    strPtr("feat/ext"),
+		HomeDir:   symHome1,
+		Now:       &fixedNow,
+	})
+	var fe *FindingsError
+	if !errors.As(err, &fe) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected FindingsError(symlink) for stewardkit symlink, got %v", err)
+	}
+	if entries, _ := os.ReadDir(outsideExt); len(entries) != 0 {
+		t.Fatalf("symlink escape wrote outside: %v", entries)
+	}
+
+	symHome2 := filepath.Join(tmp, "sym_ext_home_2")
+	if err := os.MkdirAll(symHome2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUserConfigForTest(t, symHome2, func(o *config.UserConfigInitOptions) {
+		o.StateMode = "external"
+	})
+	base2, err := config.ExternalStateBase(config.ResolveOptions{HomeDir: symHome2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base2, "stewardkit"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, outsideExt, filepath.Join(base2, "stewardkit", "repos"))
+
+	_, err = RecordFinding(ctx, chatRepo, RecordOptions{
+		FindingID: "EXT-SYM-2",
+		Status:    "Open",
+		Summary:   "No escape via repos symlink",
+		Branch:    strPtr("feat/ext"),
+		HomeDir:   symHome2,
+		Now:       &fixedNow,
+	})
+	if !errors.As(err, &fe) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected FindingsError(symlink) for repos symlink, got %v", err)
+	}
+	if entries, _ := os.ReadDir(outsideExt); len(entries) != 0 {
+		t.Fatalf("symlink escape via repos wrote outside: %v", entries)
+	}
+}
+
+func TestFindingsFencedCodeTablesAndJSONContract(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "fence_repo")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		Timezone:     strPtr("UTC"),
+		ClockFormat:  strPtr("24h"),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// File containing fenced-code fake sections and fake tables before real sections/tables.
+	fencedDoc := "# Findings & Sweep Log\n\n" +
+		"```markdown\n" +
+		"## Kept Findings\n\n" +
+		"| ID | Status | Summary |\n" +
+		"| --- | --- | --- |\n" +
+		"| `FAKE-1` | Open | Inside backtick fence |\n" +
+		"```\n\n" +
+		"## Current Branch\n\n" +
+		"| Branch | Status | Notes |\n" +
+		"| --- | --- | --- |\n" +
+		"| `feat/fences` | Active | Checking fences |\n\n" +
+		"## Kept Findings\n\n" +
+		"~~~markdown\n" +
+		"| ID | Status | Summary |\n" +
+		"| --- | --- | --- |\n" +
+		"| `FAKE-2` | Open | Inside tilde fence |\n" +
+		"~~~\n\n" +
+		"| ID | Status | Summary |\n" +
+		"| --- | --- | --- |\n" +
+		"| \u2014 | \u2014 | None yet |\n"
+
+	findingsPath := filepath.Join(repo, "docs", "findings.md")
+	if err := os.MkdirAll(filepath.Dir(findingsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(findingsPath, []byte(fencedDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "REAL-1",
+		Status:    "Open",
+		Summary:   "Real finding outside fences",
+		Branch:    strPtr("feat/fences"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("RecordFinding with fences: %v", err)
+	}
+
+	after := readFileText(t, findingsPath)
+	if !strings.Contains(after, "| `FAKE-1` | Open | Inside backtick fence |") {
+		t.Fatalf("fenced backtick example altered:\n%s", after)
+	}
+	if !strings.Contains(after, "| `FAKE-2` | Open | Inside tilde fence |") {
+		t.Fatalf("fenced tilde example altered:\n%s", after)
+	}
+	if !strings.Contains(after, "| `REAL-1` | Open | Real finding outside fences |") {
+		t.Fatalf("real finding not inserted into real table:\n%s", after)
+	}
+	if strings.Contains(after, "| \u2014 | \u2014 | None yet |") {
+		t.Fatalf("placeholder row in real table was not replaced:\n%s", after)
+	}
+
+	// Verify exact 18-key JSON payload parity with Python v0.9.0.
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	wantKeys := []string{
+		"action",
+		"mode",
+		"state_mode",
+		"storage_mode",
+		"file",
+		"archive_file",
+		"branch",
+		"finding_id",
+		"status",
+		"timestamp",
+		"created_file",
+		"updated_existing",
+		"archived_count",
+		"deleted",
+		"written",
+		"dry_run",
+		"rendered_markdown",
+		"detail",
+	}
+	if len(decoded) != len(wantKeys) {
+		t.Fatalf("JSON key count = %d, want %d; decoded=%v", len(decoded), len(wantKeys), decoded)
+	}
+	for _, k := range wantKeys {
+		if _, ok := decoded[k]; !ok {
+			t.Fatalf("missing JSON key %q in %v", k, decoded)
+		}
+	}
+}
+
+func TestFindingsNoOpAndMissingSectionEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "edge_repo")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		Timezone:     strPtr("UTC"),
+		ClockFormat:  strPtr("24h"),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Archive on non-existent findings file is a clean no-op.
+	noFileArch, err := ArchiveFindings(ctx, repo, ArchiveOptions{HomeDir: home})
+	if err != nil || noFileArch.ArchivedCount != 0 || noFileArch.Written || noFileArch.Detail != "findings file does not exist" {
+		t.Fatalf("unexpected noFileArch: err=%v res=%+v", err, noFileArch)
+	}
+
+	// 2. CompleteBranch without git branch and without --branch fails closed.
+	_, err = CompleteBranch(ctx, repo, CompleteOptions{
+		Summary: "Missing branch",
+		HomeDir: home,
+		Now:     &fixedNow,
+	})
+	var fe *FindingsError
+	if !errors.As(err, &fe) || !strings.Contains(err.Error(), "pass --branch explicitly") {
+		t.Fatalf("expected missing branch FindingsError, got %v", err)
+	}
+
+	// 3. Minimal file with no sections: RecordFinding appends `## Kept Findings`,
+	// DropFinding appends `## Dropped Findings`, ArchiveFindings reports no Completed Branches.
+	findingsPath := filepath.Join(repo, "docs", "findings.md")
+	if err := os.MkdirAll(filepath.Dir(findingsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(findingsPath, []byte("# Minimal Log\n\nJust prose.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noSecArch, err := ArchiveFindings(ctx, repo, ArchiveOptions{HomeDir: home})
+	if err != nil || noSecArch.ArchivedCount != 0 || noSecArch.Detail != "no Completed Branches section to archive" {
+		t.Fatalf("unexpected noSecArch: err=%v res=%+v", err, noSecArch)
+	}
+
+	if _, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "M1",
+		Status:    "Open",
+		Summary:   "Appended section item",
+		Triage:    "Keep",
+		Bar:       "Bug",
+		Branch:    strPtr("feat/min"),
+		Step:      "Round 1",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatalf("RecordFinding minimal: %v", err)
+	}
+	if _, err := DropFinding(ctx, repo, DropOptions{
+		FindingID: "M2",
+		Reason:    "Not in Bar",
+		Branch:    strPtr("feat/min"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatalf("DropFinding minimal: %v", err)
+	}
+	minText := readFileText(t, findingsPath)
+	for _, want := range []string{"## Kept Findings", "| `M1` | Keep | Bug | Open | Appended section item |", "- **Round 1 (", "`M2`"} {
+		if !strings.Contains(minText, want) {
+			t.Fatalf("expected %q in minimal doc:\n%s", want, minText)
+		}
+	}
+
+	// 4. KeepRecent larger than row count is a clean no-op (never panics).
+	if _, err := CompleteBranch(ctx, repo, CompleteOptions{
+		Summary: "One completed row",
+		Branch:  strPtr("feat/min"),
+		HomeDir: home,
+		Now:     &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keepBigArch, err := ArchiveFindings(ctx, repo, ArchiveOptions{KeepRecent: 5, HomeDir: home})
+	if err != nil || keepBigArch.ArchivedCount != 0 || keepBigArch.Written {
+		t.Fatalf("unexpected keepBigArch: err=%v res=%+v", err, keepBigArch)
+	}
+
+	// 5. Dry-run RecordFinding and DropFinding never modify file on disk.
+	beforeDry := readFileText(t, findingsPath)
+	dryRec, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "DRY-1",
+		Status:    "Open",
+		Summary:   "Should not persist",
+		Branch:    strPtr("feat/min"),
+		DryRun:    true,
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil || dryRec.Written || !dryRec.DryRun {
+		t.Fatalf("unexpected dryRec: err=%v res=%+v", err, dryRec)
+	}
+	dryDrop, err := DropFinding(ctx, repo, DropOptions{
+		FindingID: "DRY-2",
+		Reason:    "Should not persist",
+		Branch:    strPtr("feat/min"),
+		DryRun:    true,
+		HomeDir:   home,
+		Now:       &fixedNow,
+	})
+	if err != nil || dryDrop.Written || !dryDrop.DryRun {
+		t.Fatalf("unexpected dryDrop: err=%v res=%+v", err, dryDrop)
+	}
+	if readFileText(t, findingsPath) != beforeDry {
+		t.Fatalf("dry-run modified findings file")
+	}
+
+	// 6. Per-branch dir archive on missing branch file fails closed.
+	teamRepo := filepath.Join(tmp, "missing_branch_team_repo")
+	if err := os.MkdirAll(teamRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, teamRepo, installer.InitOptions{
+		DocsFindings: strPtr("docs/findings"),
+		ScaffoldDocs: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ArchiveFindings(ctx, teamRepo, ArchiveOptions{
+		Branch:  strPtr("feat/nonexistent"),
+		HomeDir: home,
+	})
+	if !errors.As(err, &fe) || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected missing branch file FindingsError, got %v", err)
+	}
+}
+
+func TestFindingsPerBranchArchiveRefusesSymlinkArchiveDirAndSource(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "per_branch_sym_repo")
+	outsideArchive := filepath.Join(tmp, "outside_archive")
+	outsideSrc := filepath.Join(tmp, "outside_src.md")
+	outsideDst := filepath.Join(tmp, "outside_dst.md")
+	for _, dir := range []string{home, repo, outsideArchive} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const outsideSrcContent = "# Outside Source\n\nMust never be archived or deleted.\n"
+	const outsideDstContent = "# Outside Target\n\nMust never be overwritten.\n"
+	if err := os.WriteFile(outsideSrc, []byte(outsideSrcContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideDst, []byte(outsideDstContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		DocsFindings: strPtr("docs/findings"),
+		Timezone:     strPtr("UTC"),
+		ClockFormat:  strPtr("24h"),
+		ScaffoldDocs: true,
+	}); err != nil {
+		t.Fatalf("InitRepo: %v", err)
+	}
+
+	// Create a valid per-branch findings file.
+	if _, err := RecordFinding(ctx, repo, RecordOptions{
+		FindingID: "PB-1",
+		Status:    "Resolved",
+		Summary:   "Contained per-branch finding",
+		Branch:    strPtr("feat/sym-archive"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatalf("RecordFinding: %v", err)
+	}
+	branchFile := filepath.Join(repo, "docs", "findings", "feat-sym-archive.md")
+	origBranchContent := readFileText(t, branchFile)
+
+	// 1. Refuse symlinked archive/ directory without leaking writes outside containmentRoot.
+	archiveDir := filepath.Join(repo, "docs", "findings", "archive")
+	createSymlinkOrSkip(t, outsideArchive, archiveDir)
+
+	var ce *config.ConfigError
+	_, err := ArchiveFindings(ctx, repo, ArchiveOptions{
+		Branch:  strPtr("feat/sym-archive"),
+		HomeDir: home,
+	})
+	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected ConfigError(ErrSymlinkOrJunction) for symlinked archive/, got %v", err)
+	}
+	if entries, readErr := os.ReadDir(outsideArchive); readErr != nil || len(entries) != 0 {
+		t.Fatalf("symlinked archive/ leaked writes outside containmentRoot: err=%v entries=%v", readErr, entries)
+	}
+	if got := readFileText(t, branchFile); got != origBranchContent {
+		t.Fatalf("source branch file modified or removed on symlinked archive/ error")
+	}
+
+	// Replace symlinked archive/ with a real directory for subsequent checks.
+	if err := os.Remove(archiveDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Refuse symlinked destination file inside archive/ without leaking writes outside containmentRoot.
+	symDst := filepath.Join(archiveDir, "feat-sym-archive.md")
+	createSymlinkOrSkip(t, outsideDst, symDst)
+	_, err = ArchiveFindings(ctx, repo, ArchiveOptions{
+		Branch:  strPtr("feat/sym-archive"),
+		HomeDir: home,
+	})
+	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected ConfigError(ErrSymlinkOrJunction) for symlinked archive dst, got %v", err)
+	}
+	if got := readFileText(t, outsideDst); got != outsideDstContent {
+		t.Fatalf("symlinked archive dst overwrote file outside containmentRoot: %q", got)
+	}
+	if got := readFileText(t, branchFile); got != origBranchContent {
+		t.Fatalf("source branch file modified on symlinked archive dst error")
+	}
+	if err := os.Remove(symDst); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Refuse symlinked source file for both archive and delete without leaking writes or removing target.
+	symSrc := filepath.Join(repo, "docs", "findings", "feat-sym-src.md")
+	createSymlinkOrSkip(t, outsideSrc, symSrc)
+
+	_, err = ArchiveFindings(ctx, repo, ArchiveOptions{
+		Branch:  strPtr("feat/sym-src"),
+		HomeDir: home,
+	})
+	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected ConfigError(ErrSymlinkOrJunction) for symlinked source archive, got %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(archiveDir, "feat-sym-src.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("symlinked source should not create archived file, statErr=%v", statErr)
+	}
+	if got := readFileText(t, outsideSrc); got != outsideSrcContent {
+		t.Fatalf("outside source file altered: %q", got)
+	}
+
+	_, err = ArchiveFindings(ctx, repo, ArchiveOptions{
+		Branch:  strPtr("feat/sym-src"),
+		Delete:  true,
+		HomeDir: home,
+	})
+	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected ConfigError(ErrSymlinkOrJunction) for symlinked source delete, got %v", err)
+	}
+	if _, statErr := os.Lstat(symSrc); statErr != nil {
+		t.Fatalf("symlinked source should not have been removed: %v", statErr)
+	}
+	if err := removeContainedFile(symSrc, repo); !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected removeContainedFile to refuse symlink with ErrSymlinkOrJunction, got %v", err)
+	}
+
+	// 4. Positive control: valid contained per-branch archive copies content atomically and removes source.
+	arch, err := ArchiveFindings(ctx, repo, ArchiveOptions{
+		Branch:  strPtr("feat/sym-archive"),
+		HomeDir: home,
+	})
+	if err != nil {
+		t.Fatalf("ArchiveFindings positive control: %v", err)
+	}
+	if arch.ArchivedCount != 1 || !arch.Written || arch.ArchiveFile != "docs/findings/archive/feat-sym-archive.md" {
+		t.Fatalf("unexpected arch result: %+v", arch)
+	}
+	if _, statErr := os.Lstat(branchFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected source branch file to be removed after archive, statErr=%v", statErr)
+	}
+	if got := readFileText(t, filepath.Join(archiveDir, "feat-sym-archive.md")); got != origBranchContent {
+		t.Fatalf("archived content mismatch:\ngot:\n%s\nwant:\n%s", got, origBranchContent)
+	}
+}

@@ -1502,3 +1502,91 @@ func TestRound2PrescreensRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestSanitizeSubprocessErrorText(t *testing.T) {
+	classicPAT := "ghp_" + strings.Repeat("A1b2C3d4E5", 4)
+	fgPAT := "github_pat_" + strings.Repeat("Xy98Zw76Vu", 3)
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
+	shortPass := "pw12"
+	soloTok := "soloTok88"
+	pemHdr := "-----BEGIN " + "PRIVATE KEY-----"
+	pemFtr := "-----END " + "PRIVATE KEY-----"
+	pemBody := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"
+
+	cases := []struct {
+		name         string
+		in           string
+		wantContains []string
+		wantAbsent   []string
+		wantExact    string
+	}{
+		{
+			name:      "empty_string",
+			in:        "",
+			wantExact: "",
+		},
+		{
+			name:      "clean_https_url_untouched",
+			in:        "fatal: repository 'https://github.com/org/repo.git' not found",
+			wantExact: "fatal: repository 'https://github.com/org/repo.git' not found",
+		},
+		{
+			name:      "clean_url_with_path_at_and_separate_email_untouched",
+			in:        "see https://github.com/org/@scope/pkg or contact admin@corp.example",
+			wantExact: "see https://github.com/org/@scope/pkg or contact admin@corp.example",
+		},
+		{
+			name:         "email_username_url",
+			in:           "fatal: unable to access https://alice@corp.com:" + emailPass + "@github.com/org/repo.git",
+			wantContains: []string{"https://***REDACTED***@github.com/org/repo.git"},
+			wantAbsent:   []string{"alice@corp.com", emailPass},
+		},
+		{
+			name:         "at_in_password_url",
+			in:           "fatal: auth failed for https://user:" + atPass + "@github.com/org/repo.git",
+			wantContains: []string{"https://***REDACTED***@github.com/org/repo.git"},
+			wantAbsent:   []string{atPass, "user:p@"},
+		},
+		{
+			name:         "short_password_url",
+			in:           "remote: https://user:" + shortPass + "@gitlab.com/a/b.git denied",
+			wantContains: []string{"https://***REDACTED***@gitlab.com/a/b.git"},
+			wantAbsent:   []string{shortPass, "user:"},
+		},
+		{
+			name:         "user_only_token_and_ipv6_host",
+			in:           "failed https://" + soloTok + "@[::1]:8443/repo.git",
+			wantContains: []string{"https://***REDACTED***@[::1]:8443/repo.git"},
+			wantAbsent:   []string{soloTok},
+		},
+		{
+			name:         "runtime_pats_and_pem_block",
+			in:           "err " + classicPAT + " " + fgPAT + "\n" + pemHdr + "\n" + pemBody + "\n" + pemFtr,
+			wantContains: []string{"ghp_***REDACTED***", "github_pat_***REDACTED***", "***REDACTED PEM KEY MATERIAL***"},
+			wantAbsent:   []string{classicPAT, fgPAT, pemBody},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeSubprocessErrorText(tc.in)
+			if tc.wantExact != "" || tc.in == "" {
+				if got != tc.wantExact {
+					t.Fatalf("SanitizeSubprocessErrorText(%q) = %q, want %q", tc.in, got, tc.wantExact)
+				}
+				return
+			}
+			for _, want := range tc.wantContains {
+				if !strings.Contains(got, want) {
+					t.Errorf("expected %q to contain %q", got, want)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(got, absent) {
+					t.Errorf("secret %q leaked in %q", absent, got)
+				}
+			}
+		})
+	}
+}

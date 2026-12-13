@@ -1,0 +1,1736 @@
+package nits
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+)
+
+func strPtr(s string) *string { return &s }
+
+func writeProjectConfig(t *testing.T, repo string, timezone, clockFormat, nitsDir string) {
+	t.Helper()
+	if timezone == "" {
+		timezone = "UTC"
+	}
+	if clockFormat == "" {
+		clockFormat = "24h"
+	}
+	if nitsDir == "" {
+		nitsDir = "docs/nits"
+	}
+	cfg, err := config.DefaultConfigForProfile("standard")
+	if err != nil {
+		t.Fatalf("DefaultConfigForProfile: %v", err)
+	}
+	cfg.Docs.Timezone = timezone
+	cfg.Docs.ClockFormat = clockFormat
+	cfg.Docs.NitsDir = nitsDir
+	if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+}
+
+func initGitRepo(t *testing.T, repo, branch string) {
+	t.Helper()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	run("init", "-b", "main")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# Test\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	run("add", ".")
+	run("commit", "-m", "init")
+	if branch != "" && branch != "main" {
+		run("checkout", "-b", branch)
+	}
+}
+
+func createSymlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks require elevated privileges on Windows: %v", err)
+		}
+		t.Fatalf("os.Symlink(%q, %q): %v", target, link, err)
+	}
+}
+
+func TestMarkdownTableParsingStatusesFingerprintsAndLinearPerformance(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Status classification across all documented variants + punctuation delimiters + unknown preservation.
+	if got := ClassifyNitStatus("`Open`"); got != "open" {
+		t.Fatalf("got %q, want open", got)
+	}
+	if got := ClassifyNitStatus(" open "); got != "open" {
+		t.Fatalf("got %q, want open", got)
+	}
+	for _, raw := range []string{
+		"`Done`", "Done: Dec 6", "`Resolved`", "Resolved: PR #12",
+		"Fixed (PR #12)", "completed", "Done\u2014PR #5", "Done\u2013PR #5",
+	} {
+		if got := ClassifyNitStatus(raw); got != "resolved" {
+			t.Fatalf("ClassifyNitStatus(%q) = %q, want resolved", raw, got)
+		}
+	}
+	for _, raw := range []string{
+		"`Wontfix`", "Wontfix: out of scope", "Won't fix (out of scope)",
+		"Won\u2019t fix", "`Closed (by design)`", "Closed: by design", "Dropped",
+	} {
+		if got := ClassifyNitStatus(raw); got != "closed" {
+			t.Fatalf("ClassifyNitStatus(%q) = %q, want closed", raw, got)
+		}
+	}
+	for _, raw := range []string{"`In Progress`", "Deferred", "", "Open-ended"} {
+		if got := ClassifyNitStatus(raw); got != "unknown" {
+			t.Fatalf("ClassifyNitStatus(%q) = %q, want unknown", raw, got)
+		}
+	}
+
+	// 2. Issue number extraction across #NN, markdown link, and full URL (URL takes precedence).
+	issueCases := []struct {
+		in   string
+		want int
+	}{
+		{"#42", 42},
+		{"`#7`", 7},
+		{"[#123](https://github.com/acme/demo/issues/123)", 123},
+		{"https://github.com/acme/demo/issues/456", 456},
+		{"Notice: #123 is referenced in release notes\nhttps://github.com/acme/demo/issues/456\n", 456},
+		{"—", 0},
+		{"foo#99", 0},
+		{"[#42](https://github.com/o/r/issues/42)", 42},
+		{"`https://github.com/o/r/issues/42`", 42},
+		{"#0", 0},
+	}
+	for _, tc := range issueCases {
+		if got := ExtractIssueNumber(tc.in); got != tc.want {
+			t.Fatalf("ExtractIssueNumber(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	// 2b. Linear-time performance on repeated delimiter + scheme prefixes (zero ReDoS).
+	for _, payload := range []string{
+		strings.Repeat("`https://x", 10_000),
+		strings.Repeat("(https://x", 10_000),
+		strings.Repeat("[https://x", 10_000),
+	} {
+		start := time.Now()
+		if got := ExtractIssueNumber(payload); got != 0 {
+			t.Fatalf("expected 0, got %d", got)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("ExtractIssueNumber took %v (expected < 1s)", elapsed)
+		}
+	}
+
+	// 2c. Large backtick fence in ParseNitsText stays strictly linear.
+	start := time.Now()
+	bigFenceText := strings.Repeat("`", 40_000) + "\n" + strings.Repeat("x\n", 10_000)
+	parsedBig := ParseNitsText(bigFenceText, filepath.Join(tmp, "big.md"), "docs/nits/big.md", "coverage")
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("ParseNitsText on 40k fence took %v (expected < 1s)", elapsed)
+	}
+	if parsedBig.HasTable {
+		t.Fatalf("expected HasTable=false for unclosed fence")
+	}
+
+	// 3. 3-column table with escaped `\|`, prose prefix, and trailing suffix preserved byte-faithfully.
+	threeColMD := "# Coverage Nits\n\n" +
+		"Intro paragraph.\n\n" +
+		"| Status | Location | Note |\n" +
+		"| --- | --- | --- |\n" +
+		"| `Open` | `src/ruby.py` | Handle `_is_ruby_cond_opener` after `\\|` (logged Dec 5). |\n" +
+		"| `Resolved` | `src/cli.py` | Add summary count (logged Dec 5; resolved in PR #9, Dec 6). |\n" +
+		"| `Closed (by design)` | `src/sql.py` | Intentional prefix (closed by design). |\n" +
+		"| `In Progress` | `src/wip.py` | Keep unknown status untouched. |\n\n" +
+		"Trailing notes stay intact.\n"
+
+	parsed3 := ParseNitsText(threeColMD, filepath.Join(tmp, "coverage.md"), "docs/nits/coverage.md", "coverage")
+	if !parsed3.HasTable || len(parsed3.Rows) != 4 {
+		t.Fatalf("parsed3 HasTable=%v rows=%d, want true/4", parsed3.HasTable, len(parsed3.Rows))
+	}
+	if !strings.Contains(parsed3.Rows[0].Note, `after `+"`\\|`") {
+		t.Fatalf("escaped pipe lost in note: %q", parsed3.Rows[0].Note)
+	}
+	wantBuckets := []string{"open", "resolved", "closed", "unknown"}
+	for i, wb := range wantBuckets {
+		if parsed3.Rows[i].StatusBucket != wb {
+			t.Fatalf("row %d bucket = %q, want %q", i, parsed3.Rows[i].StatusBucket, wb)
+		}
+	}
+	if got := RenderNitsFile(parsed3, false); got != threeColMD {
+		t.Fatalf("round-trip mismatch:\ngot:\n%s\nwant:\n%s", got, threeColMD)
+	}
+
+	// 3b. Escaped pipes unescape cleanly in GitHub Issue title and body.
+	body := BuildIssueBody(parsed3, parsed3.Rows[0])
+	if !strings.Contains(body, "after `|`") || strings.Contains(body, `after `+"`\\|`") {
+		t.Fatalf("unexpected issue body pipe handling: %s", body)
+	}
+	title := BuildIssueTitle("coverage", parsed3.Rows[0])
+	if !strings.Contains(title, "after `|`") || strings.Contains(title, `after `+"`\\|`") {
+		t.Fatalf("unexpected issue title pipe handling: %s", title)
+	}
+
+	// 3c. Triple-backtick and ~~~ fenced example tables before the real table are skipped.
+	fencedMD := "# Coverage Nits\n\n" +
+		"Example backtick table:\n\n" +
+		"```markdown\n" +
+		"| Status | Location | Note |\n" +
+		"| --- | --- | --- |\n" +
+		"| `Open` | `src/fake1.py` | Ignore backtick example. |\n" +
+		"```\n\n" +
+		"Example tilde table:\n\n" +
+		"~~~\n" +
+		"| Status | Location | Note |\n" +
+		"| --- | --- | --- |\n" +
+		"| `Open` | `src/fake2.py` | Ignore tilde example. |\n" +
+		"~~~\n\n" +
+		"| Status | Location | Note |\n" +
+		"| --- | --- | --- |\n" +
+		"| `Open` | `src/real.py` | Real nit after fences. |\n"
+	parsedFenced := ParseNitsText(fencedMD, filepath.Join(tmp, "fenced.md"), "docs/nits/fenced.md", "coverage")
+	if !parsedFenced.HasTable || len(parsedFenced.Rows) != 1 || parsedFenced.Rows[0].Location != "`src/real.py`" {
+		t.Fatalf("fenced table parse mismatch: %+v", parsedFenced.Rows)
+	}
+	if got := RenderNitsFile(parsedFenced, false); got != fencedMD {
+		t.Fatalf("fenced round-trip mismatch")
+	}
+
+	onlyFenced := "# Docs Only\n\n```\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `src/fake.py` | Only in fence. |\n```\n"
+	parsedOnlyFenced := ParseNitsText(onlyFenced, filepath.Join(tmp, "only.md"), "docs/nits/only.md", "coverage")
+	if parsedOnlyFenced.HasTable || len(parsedOnlyFenced.Rows) != 0 {
+		t.Fatalf("expected no table when only inside fence")
+	}
+
+	// 4. 4-column table in non-standard column order.
+	fourColMD := "# DX Nits\n\n" +
+		"| Location | Issue | Status | Note |\n" +
+		"| --- | --- | --- | --- |\n" +
+		"| `src/cli.py` | [#15](https://github.com/acme/demo/issues/15) | `Open` | Add flag. |\n"
+	parsed4 := ParseNitsText(fourColMD, filepath.Join(tmp, "dx.md"), "docs/nits/dx.md", "dx")
+	if !parsed4.HasTable || parsed4.IssueCol != 1 || parsed4.Rows[0].IssueNumber != 15 || parsed4.Rows[0].StatusBucket != "open" {
+		t.Fatalf("4-col parse mismatch: %+v", parsed4)
+	}
+	if got := RenderNitsFile(parsed4, false); got != fourColMD {
+		t.Fatalf("4-col round-trip mismatch")
+	}
+
+	// 5. Fingerprints stay stable across lifecycle clauses while preserving hyphenated descriptors.
+	fpOpen := ComputeNitFingerprint("coverage", "`src/cli.py`", "Add summary count (logged Dec 5, 2026).")
+	if len(fpOpen) != 16 {
+		t.Fatalf("fingerprint len = %d, want 16", len(fpOpen))
+	}
+	for _, variant := range []struct {
+		cat, loc, note string
+	}{
+		{"COVERAGE", "src/cli.py", "Add summary count (logged Dec 5, 2026; resolved in PR #9, Dec 6, 2026)."},
+		{"coverage", "src/cli.py", "Add summary count (logged Dec 5, 2026; fixed via `foo(x)` in PR #12)."},
+		{"coverage", "src/cli.py", "Add summary count (logged Dec 5, 2026) (resolved via `foo(x)` in PR #9) (verified Dec 6)."},
+		{"coverage", "src/cli.py", "Add summary count (logged Dec 5, 2026) (completed in PR #9)."},
+		{"coverage", "src/cli.py", "Add summary count (logged Dec 5, 2026; dropped in triage)."},
+		{"coverage", "src/cli.py", "Add summary count (logged Dec 5, 2026) (closed (by design), Dec 6)."},
+		{"coverage", "src/cli.py", "Add summary count (logged Dec 5, 2026; closed by design per owner approval, Dec 6)."},
+	} {
+		got := ComputeNitFingerprint(variant.cat, variant.loc, variant.note)
+		if got != fpOpen {
+			t.Fatalf("fingerprint drift for %q: got %s, want %s", variant.note, got, fpOpen)
+		}
+	}
+	if ComputeNitFingerprint("coverage", "src/a.py", "Control loop (closed-loop).") ==
+		ComputeNitFingerprint("coverage", "src/a.py", "Control loop.") {
+		t.Fatalf("hyphenated descriptor (closed-loop) must not be stripped")
+	}
+	if ComputeNitFingerprint("coverage", "src/a.py", "Format table (fixed-width).") ==
+		ComputeNitFingerprint("coverage", "src/a.py", "Format table.") {
+		t.Fatalf("hyphenated descriptor (fixed-width) must not be stripped")
+	}
+
+	// 6. Exported shared helpers sanity checks.
+	if got := EscapeMDTablePipes(`a|b c\|d e\\|f g\\\|h`); got != `a\|b c\|d e\\\|f g\\\|h` {
+		t.Fatalf("EscapeMDTablePipes = %q", got)
+	}
+	if got := UnescapeMDTablePipes(`a\|b`); got != "a|b" {
+		t.Fatalf("UnescapeMDTablePipes = %q", got)
+	}
+	if got := FormatMDInlineCode("`backticked`"); got != "`` `backticked` ``" {
+		t.Fatalf("FormatMDInlineCode = %q", got)
+	}
+	if got := FormatMDInlineCode("a`b"); got != "``a`b``" {
+		t.Fatalf("FormatMDInlineCode = %q", got)
+	}
+	if got := FormatMDInlineCode(" padded "); got != "`  padded  `" {
+		t.Fatalf("FormatMDInlineCode padded = %q", got)
+	}
+	if !IsSeparatorRow([]string{"---", ":---", "---:", ":---:"}) {
+		t.Fatalf("IsSeparatorRow returned false for valid separators")
+	}
+	if IsSeparatorRow([]string{":", "---"}) || IsSeparatorRow(nil) {
+		t.Fatalf("IsSeparatorRow returned true for invalid separators")
+	}
+	if !WindowsReservedStems["con"] || !WindowsReservedStems["com9"] || !WindowsReservedStems["lpt1"] {
+		t.Fatalf("WindowsReservedStems missing expected entries")
+	}
+	if seq, info, ok := MatchFenceOpen("  ```go"); !ok || seq != "```" || info != "go" {
+		t.Fatalf("MatchFenceOpen failed: %q %q %v", seq, info, ok)
+	}
+	if _, _, ok := MatchFenceOpen("```a`b"); ok {
+		t.Fatalf("MatchFenceOpen should reject backtick inside backtick info string")
+	}
+	if !FenceOpenRE.MatchString("~~~") {
+		t.Fatalf("FenceOpenRE should match ~~~")
+	}
+	// SplitLFLines must split strictly on LF/CR, never on U+001C / U+001E / U+2028.
+	rawTable := "# Sec Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `a.py` | Keep\x1c\x1e\u2028on one line |\n"
+	parsedRaw := ParseNitsText(rawTable, filepath.Join(tmp, "sec.md"), "docs/nits/sec.md", "security")
+	if len(parsedRaw.Rows) != 1 {
+		t.Fatalf("expected 1 row with raw Unicode separators, got %d", len(parsedRaw.Rows))
+	}
+}
+
+func TestAddNitProjectGlobalExcludedValidationAndSymlinks(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(tmp, "proj")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectConfig(t, repo, "America/Chicago", "12h", "docs/nits")
+	initGitRepo(t, repo, "feat/nits-add-demo")
+
+	// 1. Dry-run creates nothing on disk.
+	dry, err := AddNit(ctx, repo, AddNitOptions{
+		Category: "Style",
+		Location: "src/a`b|c.py:10",
+		Note:     "Replace a|b\r\nwith c\\|d and e\\\\|f",
+		DryRun:   true,
+		HomeDir:  home,
+		Now:      &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("AddNit dry-run: %v", err)
+	}
+	if !dry.DryRun || dry.Written || !dry.CreatedFile || dry.Category != "style" {
+		t.Fatalf("unexpected dry result: %+v", dry)
+	}
+	if dry.Timestamp != "Dec 11, 2026, 11:13 PM CST" {
+		t.Fatalf("dry timestamp = %q, want Dec 11, 2026, 11:13 PM CST", dry.Timestamp)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "docs", "nits", "style.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run should not create file")
+	}
+
+	// 2. Real write creates canonical 4-column file and parses back with 1 row.
+	created, err := AddNit(ctx, repo, AddNitOptions{
+		Category: "Style",
+		Location: "src/a`b|c.py:10",
+		Note:     "Replace a|b\r\nwith c\\|d and e\\\\|f",
+		HomeDir:  home,
+		Now:      &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("AddNit create: %v", err)
+	}
+	if !created.CreatedFile || !created.Written || created.File != "docs/nits/style.md" || created.Mode != "project" {
+		t.Fatalf("unexpected created result: %+v", created)
+	}
+	stylePath := filepath.Join(repo, "docs", "nits", "style.md")
+	styleBytes, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatalf("read style.md: %v", err)
+	}
+	styleText := string(styleBytes)
+	if !strings.Contains(styleText, "# Style Nits") || !strings.Contains(styleText, "| Status | Issue | Location | Note |") {
+		t.Fatalf("missing header in style.md:\n%s", styleText)
+	}
+	if !strings.Contains(created.RenderedRow, "``src/a`b\\|c.py:10``") {
+		t.Fatalf("rendered row location mismatch: %s", created.RenderedRow)
+	}
+	wantNoteSub := "Replace a\\|b with c\\|d and e\\\\\\|f (feat/nits-add-demo, logged Dec 11, 2026, 11:13 PM CST)"
+	if !strings.Contains(created.RenderedRow, wantNoteSub) {
+		t.Fatalf("rendered row note mismatch:\ngot:  %s\nwant: %s", created.RenderedRow, wantNoteSub)
+	}
+	parsedStyle := ParseNitsText(styleText, stylePath, "docs/nits/style.md", "style")
+	if len(parsedStyle.Rows) != 1 || parsedStyle.Rows[0].StatusBucket != "open" {
+		t.Fatalf("parsed style rows mismatch: %+v", parsedStyle.Rows)
+	}
+
+	// Verify JSON marshaling fields match Python CLI contract.
+	rawJSON, err := json.Marshal(created)
+	if err != nil {
+		t.Fatalf("json.Marshal(created): %v", err)
+	}
+	var jsonMap map[string]any
+	if err := json.Unmarshal(rawJSON, &jsonMap); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	for _, key := range []string{
+		"category", "file", "status", "issue", "location", "note",
+		"timestamp", "rendered_row", "created_file", "written", "dry_run", "mode", "state_mode",
+	} {
+		if _, ok := jsonMap[key]; !ok {
+			t.Fatalf("missing JSON key %q in AddNitResult", key)
+		}
+	}
+
+	// 3. Append to existing 3-column table (keeps 3-col, preserves footer, avoids double provenance),
+	//    then append with Issue to upgrade cleanly to 4-col.
+	dxPath := filepath.Join(repo, "docs", "nits", "dx.md")
+	dxInit := "# DX Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `src/cli.py` | Existing item. |\n\nFooter note.\n"
+	if err := os.WriteFile(dxPath, []byte(dxInit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app3, err := AddNit(ctx, repo, AddNitOptions{
+		Category: "dx",
+		Location: "`backticked`",
+		Note:     "Already has provenance (feat/x, logged Dec 11, 2026, 10:00 PM CST).",
+		HomeDir:  home,
+		Now:      &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("AddNit append 3col: %v", err)
+	}
+	if app3.CreatedFile {
+		t.Fatalf("expected CreatedFile=false on append")
+	}
+	dxText1Bytes, _ := os.ReadFile(dxPath)
+	dxText1 := string(dxText1Bytes)
+	if !strings.Contains(dxText1, "| Status | Location | Note |") || !strings.Contains(dxText1, "Footer note.") {
+		t.Fatalf("3-col layout or footer lost:\n%s", dxText1)
+	}
+	if !strings.Contains(dxText1, "`` `backticked` ``") {
+		t.Fatalf("backtick padding missing:\n%s", dxText1)
+	}
+	if strings.Count(dxText1, "logged ") != 1 {
+		t.Fatalf("provenance suffix duplicated:\n%s", dxText1)
+	}
+
+	app4, err := AddNit(ctx, repo, AddNitOptions{
+		Category: "dx",
+		Location: "src/cli.py:99",
+		Note:     "Track via issue",
+		Issue:    "#77",
+		HomeDir:  home,
+		Now:      &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("AddNit append 4col: %v", err)
+	}
+	if app4.Issue != "#77" {
+		t.Fatalf("Issue = %q, want #77", app4.Issue)
+	}
+	dxText2Bytes, _ := os.ReadFile(dxPath)
+	dxText2 := string(dxText2Bytes)
+	if !strings.Contains(dxText2, "| Status | Issue | Location | Note |") {
+		t.Fatalf("expected upgrade to 4-col:\n%s", dxText2)
+	}
+	parsedDX := ParseNitsText(dxText2, dxPath, "docs/nits/dx.md", "dx")
+	if len(parsedDX.Rows) != 3 || parsedDX.Rows[2].IssueNumber != 77 {
+		t.Fatalf("parsed DX rows mismatch: %+v", parsedDX.Rows)
+	}
+
+	// 4. --no-new-nits guard, invalid/reserved categories, unknown status, NUL bytes.
+	if _, err := AddNit(ctx, repo, AddNitOptions{
+		Category:  "style",
+		Location:  "x",
+		Note:      "y",
+		NoNewNits: true,
+		HomeDir:   home,
+	}); err == nil || !strings.Contains(err.Error(), "--no-new-nits") {
+		t.Fatalf("expected --no-new-nits error, got %v", err)
+	}
+	for _, badCat := range []string{
+		"readme", "README", "archive", "nits", "con", "CON", "nul", "prn", "aux",
+		"com1", "lpt9", "../evil", "a/b", "", "-bad", "style\x00x",
+	} {
+		var ne *NitsError
+		_, err := AddNit(ctx, repo, AddNitOptions{
+			Category: badCat,
+			Location: "x",
+			Note:     "y",
+			HomeDir:  home,
+		})
+		if !errors.As(err, &ne) {
+			t.Fatalf("category %q: expected NitsError, got %v", badCat, err)
+		}
+	}
+	if _, err := AddNit(ctx, repo, AddNitOptions{
+		Category: "style",
+		Location: "x",
+		Note:     "y",
+		Status:   strPtr("In Progress"),
+		HomeDir:  home,
+	}); err == nil || !strings.Contains(err.Error(), "status") {
+		t.Fatalf("expected invalid status error, got %v", err)
+	}
+	if _, err := AddNit(ctx, repo, AddNitOptions{
+		Category: "style",
+		Location: "x\x00y",
+		Note:     "z",
+		HomeDir:  home,
+	}); err == nil || !strings.Contains(err.Error(), "NUL") {
+		t.Fatalf("expected NUL error, got %v", err)
+	}
+
+	// 5. Control / Unicode line-break / BiDi sanitization in note, location, and auto-detected branch.
+	prevHook := detectGitBranchHook
+	detectGitBranchHook = func(context.Context, string) string {
+		return "feat/auto\u2028branch\u202ename"
+	}
+	ctrlRes, err := AddNit(ctx, repo, AddNitOptions{
+		Category: "security",
+		Location: "src/a\x1cb\u2029c\u202e.py",
+		Note:     "Line1\x1cLine2\x1dLine3\x1eLine4\u2028Line5\u2029End\u202e\x07",
+		HomeDir:  home,
+		Now:      &fixedNow,
+	})
+	detectGitBranchHook = prevHook
+	if err != nil {
+		t.Fatalf("AddNit control chars: %v", err)
+	}
+	for _, forbidden := range []string{"\x1c", "\x1d", "\x1e", "\u2028", "\u2029", "\u202e", "\x07", "\n"} {
+		if strings.Contains(ctrlRes.RenderedRow, forbidden) {
+			t.Fatalf("rendered row still contains %q: %q", forbidden, ctrlRes.RenderedRow)
+		}
+	}
+	if !strings.Contains(ctrlRes.RenderedRow, "feat/auto branchname") {
+		t.Fatalf("sanitized branch missing: %q", ctrlRes.RenderedRow)
+	}
+	secBytes, _ := os.ReadFile(filepath.Join(repo, "docs", "nits", "security.md"))
+	parsedSec := ParseNitsText(string(secBytes), filepath.Join(repo, "docs", "nits", "security.md"), "docs/nits/security.md", "security")
+	if len(parsedSec.Rows) != 1 || !strings.Contains(parsedSec.Rows[0].Note, "Line1 Line2 Line3 Line4 Line5 End") {
+		t.Fatalf("unexpected sanitized note: %+v", parsedSec.Rows)
+	}
+
+	// 6. Symlink rejection on target category file.
+	outside := filepath.Join(tmp, "outside.md")
+	if err := os.WriteFile(outside, []byte("# Outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symCat := filepath.Join(repo, "docs", "nits", "coverage.md")
+	createSymlinkOrSkip(t, outside, symCat)
+	var cfgErr *config.ConfigError
+	if _, err := AddNit(ctx, repo, AddNitOptions{
+		Category: "coverage",
+		Location: "src/x.py",
+		Note:     "No escape",
+		HomeDir:  home,
+	}); !errors.As(err, &cfgErr) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected ConfigError mentioning symlink, got %v", err)
+	}
+
+	// 7. Global Mode: chat (zero writes), external (writes only in external state dir), excluded (error).
+	globalRepo := filepath.Join(tmp, "unconfigured_repo")
+	if err := os.MkdirAll(globalRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chatRes, err := AddNit(ctx, globalRepo, AddNitOptions{
+		Category: "refactor",
+		Location: "app.py:4",
+		Note:     "Split helper",
+		Branch:   strPtr("feat/global"),
+		HomeDir:  home,
+		Now:      &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("AddNit global chat: %v", err)
+	}
+	if chatRes.Mode != "global" || chatRes.StateMode != "chat" || chatRes.Written || chatRes.File != "" {
+		t.Fatalf("unexpected global chat result: %+v", chatRes)
+	}
+	if !strings.Contains(chatRes.RenderedRow, "Split helper (feat/global, logged ") {
+		t.Fatalf("unexpected global chat rendered row: %s", chatRes.RenderedRow)
+	}
+	entries, _ := os.ReadDir(globalRepo)
+	if len(entries) != 0 {
+		t.Fatalf("global chat mode touched repo directory: %v", entries)
+	}
+	// Passing --nits-dir in Global Mode is rejected.
+	if _, err := AddNit(ctx, globalRepo, AddNitOptions{
+		Category: "refactor",
+		Location: "app.py:4",
+		Note:     "Nope",
+		NitsDir:  strPtr("docs/nits"),
+		HomeDir:  home,
+	}); err == nil || !strings.Contains(err.Error(), "--nits-dir") {
+		t.Fatalf("expected --nits-dir rejection in Global Mode, got %v", err)
+	}
+
+	// Global external mode.
+	extHome := filepath.Join(tmp, "ext_home")
+	if err := os.MkdirAll(extHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.StateMode = "external"
+	ucOpts.Timezone = "UTC"
+	ucOpts.ClockFormat = "24h"
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatalf("WriteUserConfig: %v", err)
+	}
+	extRes, err := AddNit(ctx, globalRepo, AddNitOptions{
+		Category: "refactor",
+		Location: "app.py:4",
+		Note:     "External nit",
+		HomeDir:  extHome,
+		Now:      &fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("AddNit global external: %v", err)
+	}
+	if extRes.Mode != "global" || extRes.StateMode != "external" || !extRes.Written {
+		t.Fatalf("unexpected global external result: %+v", extRes)
+	}
+	extDir, err := config.ExternalStateDir(globalRepo, config.ResolveOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedExt := filepath.Join(extDir, "nits", "refactor.md")
+	resolvedExpected, _ := fsutil.ResolvePathStrictCycles(expectedExt)
+	resolvedActual, _ := fsutil.ResolvePathStrictCycles(extRes.File)
+	if resolvedActual != resolvedExpected {
+		t.Fatalf("ext file = %q, want %q", resolvedActual, resolvedExpected)
+	}
+	if info, err := os.Stat(expectedExt); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("expected external nit file at %s", expectedExt)
+	}
+	entries, _ = os.ReadDir(globalRepo)
+	if len(entries) != 0 {
+		t.Fatalf("global external mode touched repo directory")
+	}
+
+	// Global excluded mode.
+	exclHome := filepath.Join(tmp, "excl_home")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclOpts := config.DefaultUserConfigInitOptions()
+	exclOpts.ExcludePaths = []string{globalRepo}
+	exclOpts.Force = true
+	if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
+		t.Fatal(err)
+	}
+	var ne *NitsError
+	if _, err := AddNit(ctx, globalRepo, AddNitOptions{
+		Category: "refactor",
+		Location: "app.py",
+		Note:     "Nope",
+		HomeDir:  exclHome,
+	}); !errors.As(err, &ne) || !strings.Contains(err.Error(), "excluded") {
+		t.Fatalf("expected NitsError for excluded repo, got %v", err)
+	}
+
+	// 8. Symlinked intermediate ancestors in Global external state (<state_base>/stewardkit and .../repos) fail closed.
+	outsideExt := filepath.Join(tmp, "outside_ext_nits")
+	if err := os.MkdirAll(outsideExt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	symHome1 := filepath.Join(tmp, "sym_ext_home_1")
+	_ = os.MkdirAll(symHome1, 0o755)
+	uc1, _ := config.UserConfigPath(config.ResolveOptions{HomeDir: symHome1})
+	u1Opts := config.DefaultUserConfigInitOptions()
+	u1Opts.StateMode = "external"
+	u1Opts.Force = true
+	_, _ = config.WriteUserConfig(uc1, u1Opts)
+	base1, _ := config.ExternalStateBase(config.ResolveOptions{HomeDir: symHome1})
+	_ = os.MkdirAll(base1, 0o755)
+	createSymlinkOrSkip(t, outsideExt, filepath.Join(base1, "stewardkit"))
+	if _, err := AddNit(ctx, globalRepo, AddNitOptions{
+		Category: "style",
+		Location: "app.py:1",
+		Note:     "Must not escape via stewardkit symlink",
+		HomeDir:  symHome1,
+		Now:      &fixedNow,
+	}); !errors.As(err, &ne) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected NitsError symlink rejection for stewardkit, got %v", err)
+	}
+	if outEntries, _ := os.ReadDir(outsideExt); len(outEntries) != 0 {
+		t.Fatalf("escaped write into outsideExt")
+	}
+
+	symHome2 := filepath.Join(tmp, "sym_ext_home_2")
+	_ = os.MkdirAll(symHome2, 0o755)
+	uc2, _ := config.UserConfigPath(config.ResolveOptions{HomeDir: symHome2})
+	_, _ = config.WriteUserConfig(uc2, u1Opts)
+	base2, _ := config.ExternalStateBase(config.ResolveOptions{HomeDir: symHome2})
+	_ = os.MkdirAll(filepath.Join(base2, "stewardkit"), 0o755)
+	createSymlinkOrSkip(t, outsideExt, filepath.Join(base2, "stewardkit", "repos"))
+	if _, err := AddNit(ctx, globalRepo, AddNitOptions{
+		Category: "style",
+		Location: "app.py:2",
+		Note:     "Must not escape via repos symlink",
+		HomeDir:  symHome2,
+		Now:      &fixedNow,
+	}); !errors.As(err, &ne) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected NitsError symlink rejection for repos, got %v", err)
+	}
+	if outEntries, _ := os.ReadDir(outsideExt); len(outEntries) != 0 {
+		t.Fatalf("escaped write into outsideExt")
+	}
+}
+
+func TestArchiveNitsCountNitsAndSymlinkJunctionGuards(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(home, 0o755)
+
+	repo := filepath.Join(tmp, "repo")
+	nitsDir := filepath.Join(repo, "docs", "nits")
+	if err := os.MkdirAll(nitsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+	covContent := "# Coverage Nits\n\n" +
+		"| Status | Location | Note |\n" +
+		"| --- | --- | --- |\n" +
+		"| `Open` | `src/a.py` | Still open with `\\|` pipe. |\n" +
+		"| `Resolved` | `src/b.py` | Fixed in PR #1 (resolved in PR #1). |\n" +
+		"| `Closed (by design)` | `src/c.py` | Intentional (closed by design). |\n" +
+		"| `Pending Review` | `src/d.py` | Unknown status must stay active. |\n"
+	if err := os.WriteFile(filepath.Join(nitsDir, "coverage.md"), []byte(covContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dxContent := "# DX Nits\n\n" +
+		"| Status | Issue | Location | Note |\n" +
+		"| --- | --- | --- | --- |\n" +
+		"| `Done` | #12 | `src/cli.py` | Added parse_errors count. |\n"
+	if err := os.WriteFile(filepath.Join(nitsDir, "dx.md"), []byte(dxContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CountNits before archive.
+	counts, err := CountNits(ctx, repo, "docs/nits")
+	if err != nil {
+		t.Fatalf("CountNits: %v", err)
+	}
+	if counts.Open != 1 || counts.Archivable != 3 || counts.Resolved != 2 || counts.Closed != 1 || counts.Unknown != 1 || counts.Archived != 0 {
+		t.Fatalf("unexpected pre-archive counts: %+v", counts)
+	}
+
+	// 2. Dry run reports counts without touching disk.
+	dry, err := ArchiveNits(ctx, repo, ArchiveOptions{DryRun: true, HomeDir: home})
+	if err != nil {
+		t.Fatalf("ArchiveNits dry-run: %v", err)
+	}
+	if !dry.DryRun || dry.ArchivedCount != 3 || dry.OpenRemaining != 1 || dry.ByCategory["coverage"] != 2 || dry.ByCategory["dx"] != 1 {
+		t.Fatalf("unexpected dry archive result: %+v", dry)
+	}
+	if _, err := os.Stat(filepath.Join(nitsDir, "archive")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run should not create archive dir")
+	}
+	afterDryCov, _ := os.ReadFile(filepath.Join(nitsDir, "coverage.md"))
+	if string(afterDryCov) != covContent {
+		t.Fatalf("dry-run modified coverage.md")
+	}
+
+	// 3. Real archive moves resolved/closed rows and preserves open/unknown rows and headings.
+	realRes, err := ArchiveNits(ctx, repo, ArchiveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ArchiveNits real: %v", err)
+	}
+	if realRes.ArchivedCount != 3 || realRes.OpenRemaining != 1 || len(realRes.ArchiveFilesUpdated) != 2 {
+		t.Fatalf("unexpected real archive result: %+v", realRes)
+	}
+	activeCovBytes, _ := os.ReadFile(filepath.Join(nitsDir, "coverage.md"))
+	activeCov := string(activeCovBytes)
+	if !strings.Contains(activeCov, "# Coverage Nits") || !strings.Contains(activeCov, `Still open with `+"`\\|`"+` pipe.`) || !strings.Contains(activeCov, "Pending Review") {
+		t.Fatalf("active coverage.md missing retained rows:\n%s", activeCov)
+	}
+	if strings.Contains(activeCov, "Fixed in PR #1") || strings.Contains(activeCov, "Intentional") {
+		t.Fatalf("archived rows still in active coverage.md:\n%s", activeCov)
+	}
+	archCovBytes, _ := os.ReadFile(filepath.Join(nitsDir, "archive", "coverage.md"))
+	archCov := string(archCovBytes)
+	if !strings.Contains(archCov, "# Archived Coverage Nits") || !strings.Contains(archCov, "Fixed in PR #1") || !strings.Contains(archCov, "Intentional") {
+		t.Fatalf("archive coverage.md missing rows:\n%s", archCov)
+	}
+	archDXBytes, _ := os.ReadFile(filepath.Join(nitsDir, "archive", "dx.md"))
+	archDX := string(archDXBytes)
+	if !strings.Contains(archDX, "# Archived DX Nits") || !strings.Contains(archDX, "| Status | Issue | Location | Note |") || !strings.Contains(archDX, "#12") {
+		t.Fatalf("archive dx.md mismatch:\n%s", archDX)
+	}
+
+	// CountNits after archive reports active + archived counts accurately.
+	postCounts, err := CountNits(ctx, repo, "docs/nits")
+	if err != nil {
+		t.Fatalf("CountNits post-archive: %v", err)
+	}
+	if postCounts.Open != 1 || postCounts.Archivable != 0 || postCounts.Unknown != 1 || postCounts.Archived != 3 {
+		t.Fatalf("unexpected post-archive counts: %+v", postCounts)
+	}
+
+	// 4. Re-running archive when 0 archivable rows exist is a zero-op.
+	noop, err := ArchiveNits(ctx, repo, ArchiveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ArchiveNits noop: %v", err)
+	}
+	if noop.ArchivedCount != 0 || len(noop.FilesUpdated) != 0 || len(noop.ArchiveFilesUpdated) != 0 {
+		t.Fatalf("expected noop archive, got %+v", noop)
+	}
+
+	// 5. Re-archiving duplicates deduplicates across issue-linked, fingerprint-only, and cross-key backfill.
+	if err := os.WriteFile(filepath.Join(nitsDir, "dx.md"), []byte(
+		"# DX Nits\n\n| Status | Issue | Location | Note |\n| --- | --- | --- | --- |\n"+
+			"| `Done` | #12 | `src/cli.py` | Added parse_errors count. |\n"+
+			"| `Done` | | `src/cli.py` | Added parse_errors count. |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nitsDir, "coverage.md"), []byte(
+		"# Coverage Nits\n\n| Status | Issue | Location | Note |\n| --- | --- | --- | --- |\n"+
+			"| `Resolved` | | `src/b.py` | Fixed in PR #1 (resolved in PR #1). |\n"+
+			"| `Resolved` | #77 | `src/b.py` | Fixed in PR #1 (resolved in PR #1). |\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dedup, err := ArchiveNits(ctx, repo, ArchiveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ArchiveNits dedup: %v", err)
+	}
+	if dedup.ArchivedCount != 4 || dedup.DeduplicatedCount != 4 {
+		t.Fatalf("unexpected dedup counts: %+v", dedup)
+	}
+	dxArchAfterBytes, _ := os.ReadFile(filepath.Join(nitsDir, "archive", "dx.md"))
+	dxArchAfter := string(dxArchAfterBytes)
+	if strings.Count(dxArchAfter, "#12") != 1 || strings.Count(dxArchAfter, "Added parse_errors count.") != 1 {
+		t.Fatalf("dx archive duplicated:\n%s", dxArchAfter)
+	}
+	covArchAfterBytes, _ := os.ReadFile(filepath.Join(nitsDir, "archive", "coverage.md"))
+	covArchAfter := string(covArchAfterBytes)
+	if !strings.Contains(covArchAfter, "| Status | Issue | Location | Note |") ||
+		strings.Count(covArchAfter, "Fixed in PR #1") != 1 ||
+		strings.Count(covArchAfter, "#77") != 1 {
+		t.Fatalf("coverage archive backfill mismatch:\n%s", covArchAfter)
+	}
+
+	// 6. Symlinked category file, symlinked archive dir, and escaping --nits-dir fail closed.
+	outside := filepath.Join(tmp, "outside.md")
+	_ = os.WriteFile(outside, []byte("# Outside\n"), 0o644)
+	evilLink := filepath.Join(nitsDir, "evil.md")
+	createSymlinkOrSkip(t, outside, evilLink)
+	var cfgErr *config.ConfigError
+	if _, err := ArchiveNits(ctx, repo, ArchiveOptions{HomeDir: home}); !errors.As(err, &cfgErr) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected ConfigError for symlinked category file, got %v", err)
+	}
+	_ = os.Remove(evilLink)
+
+	symArchRepo := filepath.Join(tmp, "sym_arch_repo")
+	_ = os.MkdirAll(filepath.Join(symArchRepo, "docs", "nits"), 0o755)
+	writeProjectConfig(t, symArchRepo, "UTC", "24h", "docs/nits")
+	outsideArchDir := filepath.Join(tmp, "outside_arch_dir")
+	_ = os.MkdirAll(outsideArchDir, 0o755)
+	createSymlinkOrSkip(t, outsideArchDir, filepath.Join(symArchRepo, "docs", "nits", "archive"))
+	if _, err := ArchiveNits(ctx, symArchRepo, ArchiveOptions{HomeDir: home}); !errors.As(err, &cfgErr) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected ConfigError for symlinked archive dir, got %v", err)
+	}
+	if _, err := CountNits(ctx, symArchRepo, "docs/nits"); !errors.As(err, &cfgErr) {
+		t.Fatalf("expected CountNits to fail on symlinked archive dir, got %v", err)
+	}
+	if _, err := ArchiveNits(ctx, repo, ArchiveOptions{NitsDir: strPtr("../outside"), HomeDir: home}); !errors.As(err, &cfgErr) {
+		t.Fatalf("expected ConfigError for escaping --nits-dir, got %v", err)
+	}
+
+	// 7. Mocked NTFS junctions fail closed for broken archive junction and live .md directory junctions.
+	juncRepo := filepath.Join(tmp, "junc_repo")
+	juncNits := filepath.Join(juncRepo, "docs", "nits")
+	_ = os.MkdirAll(juncNits, 0o755)
+	writeProjectConfig(t, juncRepo, "UTC", "24h", "docs/nits")
+	juncRepoResolved, _ := fsutil.ResolveDirStrictCycles(juncRepo)
+	juncNitsResolved := filepath.Join(juncRepoResolved, "docs", "nits")
+
+	origCheck := isSymlinkOrJunction
+	t.Cleanup(func() { isSymlinkOrJunction = origCheck })
+
+	// 7a. Broken docs/nits/archive junction.
+	brokenArch := filepath.Join(juncNitsResolved, "archive")
+	isSymlinkOrJunction = func(p string) (bool, error) {
+		rp, _ := fsutil.ResolvePathStrictCycles(p)
+		if filepath.Clean(p) == brokenArch || rp == brokenArch {
+			return true, nil
+		}
+		return origCheck(p)
+	}
+	if _, err := DiscoverNitsFiles(juncRepoResolved, juncNitsResolved, true); !errors.As(err, &cfgErr) || !strings.Contains(strings.ToLower(err.Error()), "junction") {
+		t.Fatalf("expected junction error for broken archive junction, got %v", err)
+	}
+	isSymlinkOrJunction = origCheck
+
+	// 7b. Live .md-named directory junction under docs/nits/.
+	liveMDDir := filepath.Join(juncNitsResolved, "evil_dir.md")
+	_ = os.MkdirAll(liveMDDir, 0o755)
+	isSymlinkOrJunction = func(p string) (bool, error) {
+		rp, _ := fsutil.ResolvePathStrictCycles(p)
+		if filepath.Clean(p) == liveMDDir || rp == liveMDDir {
+			return true, nil
+		}
+		return origCheck(p)
+	}
+	if _, err := DiscoverNitsFiles(juncRepoResolved, juncNitsResolved, false); !errors.As(err, &cfgErr) || !strings.Contains(strings.ToLower(err.Error()), "junction") {
+		t.Fatalf("expected junction error for live .md dir junction, got %v", err)
+	}
+	if _, err := ArchiveNits(ctx, juncRepo, ArchiveOptions{HomeDir: home}); !errors.As(err, &cfgErr) || !strings.Contains(strings.ToLower(err.Error()), "junction") {
+		t.Fatalf("expected ArchiveNits junction error, got %v", err)
+	}
+	isSymlinkOrJunction = origCheck
+	_ = os.Remove(liveMDDir)
+
+	// 7c. Live .md-named directory junction under docs/nits/archive/.
+	_ = os.MkdirAll(filepath.Join(juncNitsResolved, "archive", "evil_arch.md"), 0o755)
+	liveArchMD := filepath.Join(juncNitsResolved, "archive", "evil_arch.md")
+	isSymlinkOrJunction = func(p string) (bool, error) {
+		rp, _ := fsutil.ResolvePathStrictCycles(p)
+		if filepath.Clean(p) == liveArchMD || rp == liveArchMD {
+			return true, nil
+		}
+		return origCheck(p)
+	}
+	if _, err := DiscoverNitsFiles(juncRepoResolved, juncNitsResolved, true); !errors.As(err, &cfgErr) || !strings.Contains(strings.ToLower(err.Error()), "junction") {
+		t.Fatalf("expected junction error for live archive .md dir junction, got %v", err)
+	}
+	isSymlinkOrJunction = origCheck
+}
+
+type fakeIssue struct {
+	Number      int    `json:"number"`
+	State       string `json:"state"`
+	StateReason string `json:"stateReason,omitempty"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	NoNitLabel  bool   `json:"-"`
+}
+
+type fakeGH struct {
+	nextNum           int
+	labels            map[string]bool
+	issues            map[int]*fakeIssue
+	calls             [][]string
+	failOnCreateCount int
+	createCalls       int
+}
+
+func (f *fakeGH) run(_ context.Context, args []string, _ string) (CommandResult, error) {
+	cp := make([]string, len(args))
+	copy(cp, args)
+	f.calls = append(f.calls, cp)
+
+	if len(args) >= 4 && args[0] == "git" && args[1] == "remote" && args[2] == "get-url" && args[3] == "origin" {
+		return CommandResult{Stdout: "git@github.com:acme/demo.git\n", ExitCode: 0}, nil
+	}
+	if len(args) >= 3 && args[0] == "gh" && args[1] == "issue" && args[2] == "list" {
+		visible := make([]*fakeIssue, 0, len(f.issues))
+		nums := make([]int, 0, len(f.issues))
+		for n := range f.issues {
+			nums = append(nums, n)
+		}
+		sort.Ints(nums)
+		for _, n := range nums {
+			if !f.issues[n].NoNitLabel {
+				visible = append(visible, f.issues[n])
+			}
+		}
+		b, _ := json.Marshal(visible)
+		return CommandResult{Stdout: string(b), ExitCode: 0}, nil
+	}
+	if len(args) >= 3 && args[0] == "gh" && args[1] == "label" && args[2] == "list" {
+		names := make([]string, 0, len(f.labels))
+		for n := range f.labels {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		data := make([]map[string]string, 0, len(names))
+		for _, n := range names {
+			data = append(data, map[string]string{"name": n})
+		}
+		b, _ := json.Marshal(data)
+		return CommandResult{Stdout: string(b), ExitCode: 0}, nil
+	}
+	if len(args) >= 4 && args[0] == "gh" && args[1] == "label" && args[2] == "create" {
+		f.labels[args[3]] = true
+		return CommandResult{ExitCode: 0}, nil
+	}
+	if len(args) >= 4 && args[0] == "gh" && args[1] == "issue" && args[2] == "view" {
+		num, _ := strconv.Atoi(args[3])
+		item, ok := f.issues[num]
+		if !ok {
+			return CommandResult{Stderr: fmt.Sprintf("issue #%d not found", num), ExitCode: 1}, nil
+		}
+		b, _ := json.Marshal(item)
+		return CommandResult{Stdout: string(b), ExitCode: 0}, nil
+	}
+	if len(args) >= 3 && args[0] == "gh" && args[1] == "issue" && args[2] == "create" {
+		f.createCalls++
+		if f.failOnCreateCount > 0 && f.createCalls == f.failOnCreateCount {
+			return CommandResult{Stderr: "simulated rate limit", ExitCode: 1}, nil
+		}
+		num := f.nextNum
+		f.nextNum++
+		var title, body string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--title" {
+				title = args[i+1]
+			} else if args[i] == "--body" {
+				body = args[i+1]
+			}
+		}
+		f.issues[num] = &fakeIssue{
+			Number: num,
+			State:  "OPEN",
+			Title:  title,
+			Body:   body,
+		}
+		return CommandResult{
+			Stdout:   fmt.Sprintf("Notice: related to #999\nhttps://github.com/acme/demo/issues/%d\n", num),
+			ExitCode: 0,
+		}, nil
+	}
+	if len(args) >= 4 && args[0] == "gh" && args[1] == "issue" && args[2] == "close" {
+		num, _ := strconv.Atoi(args[3])
+		var reason string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--reason" {
+				reason = args[i+1]
+			}
+		}
+		if iss, ok := f.issues[num]; ok {
+			iss.State = "CLOSED"
+			iss.StateReason = strings.ReplaceAll(strings.ToUpper(reason), " ", "_")
+		}
+		return CommandResult{ExitCode: 0}, nil
+	}
+	return CommandResult{Stderr: fmt.Sprintf("unexpected cmd: %v", args), ExitCode: 1}, nil
+}
+
+func TestSyncNitsGitHubLifecycleDryRunNoWriteIncrementalAndErrors(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(home, 0o755)
+
+	// 1. ParseGitHubRemoteURL across HTTPS, SCP SSH, ssh://, and rejections.
+	urlCases := []struct {
+		raw, want string
+	}{
+		{"https://github.com/acme/steward.git", "acme/steward"},
+		{"https://github.com/acme/steward/", "acme/steward"},
+		{"https://github.com/acme/my.repo.git", "acme/my.repo"},
+		{"git@github.com:acme/steward.git", "acme/steward"},
+		{"ssh://git@github.com/acme/steward.git", "acme/steward"},
+		{"https://gitlab.com/acme/steward.git", ""},
+		{"https://github.com/../evil.git", ""},
+		{"https://github.com/-owner/repo.git", ""},
+		{"https://github.com/owner/-repo.git", ""},
+	}
+	for _, tc := range urlCases {
+		if got := ParseGitHubRemoteURL(tc.raw); got != tc.want {
+			t.Fatalf("ParseGitHubRemoteURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	repo := filepath.Join(tmp, "sync_repo")
+	nitsDir := filepath.Join(repo, "docs", "nits")
+	_ = os.MkdirAll(filepath.Join(nitsDir, "archive"), 0o755)
+	writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+	fpRelink := ComputeNitFingerprint("coverage", "`src/relink.py`", "Already on GitHub.")
+	fpMismatch := ComputeNitFingerprint("coverage", "`src/mismatch.py`", "Closed upstream.")
+	fpCloseRes := ComputeNitFingerprint("coverage", "`src/done.py`", "Done locally.")
+	fpCloseWontfix := ComputeNitFingerprint("coverage", "`src/wontfix.py`", "Not planned.")
+
+	covBefore := "# Coverage Nits\n\n" +
+		"| Status | Location | Note |\n" +
+		"| --- | --- | --- |\n" +
+		"| `Open` | `src/new.py` | Brand new open nit. |\n" +
+		"| `Open` | `src/relink.py` | Already on GitHub. |\n" +
+		"| `Open` | `src/mismatch.py` | Closed upstream. |\n" +
+		"| `Resolved` | `src/done.py` | Done locally (resolved in PR #4). |\n" +
+		"| `Closed (by design)` | `src/wontfix.py` | Not planned (closed by design). |\n" +
+		"| `Resolved` | `src/unlinked_done.py` | Old resolved nit without issue. |\n"
+	_ = os.WriteFile(filepath.Join(nitsDir, "coverage.md"), []byte(covBefore), 0o644)
+
+	_ = os.WriteFile(filepath.Join(nitsDir, "archive", "dx.md"), []byte(
+		"# Archived DX Nits\n\n"+
+			"| Status | Issue | Location | Note |\n"+
+			"| --- | --- | --- | --- |\n"+
+			"| `Resolved` | #50 | `src/cli.py` | Archived nit still open on GitHub. |\n"+
+			"| `Closed (by design)` | | `src/old.py` | Archived unlinked closed nit. |\n",
+	), 0o644)
+
+	gh := &fakeGH{
+		nextNum: 100,
+		labels:  map[string]bool{"bug": true},
+		issues: map[int]*fakeIssue{
+			10: {Number: 10, State: "OPEN", Title: "[nit/coverage] relink", Body: "Body\n" + FormatNitMarker(fpRelink) + "\n"},
+			11: {Number: 11, State: "CLOSED", StateReason: "COMPLETED", Title: "[nit/coverage] mismatch", Body: "Body\n" + FormatNitMarker(fpMismatch) + "\n"},
+			12: {Number: 12, State: "OPEN", Title: "[nit/coverage] done", Body: "Body\n" + FormatNitMarker(fpCloseRes) + "\n"},
+			13: {Number: 13, State: "OPEN", Title: "[nit/coverage] wontfix", Body: "Body\n" + FormatNitMarker(fpCloseWontfix) + "\n"},
+			50: {Number: 50, State: "OPEN", Title: "Archived DX issue", Body: "Manually linked", NoNitLabel: true},
+		},
+	}
+
+	// 2. Dry-run performs zero mutating gh calls and zero file writes.
+	dryRes, err := SyncNitsGitHub(ctx, repo, SyncGitHubOptions{DryRun: true, Runner: gh.run, HomeDir: home})
+	if err != nil {
+		t.Fatalf("SyncNitsGitHub dry-run: %v", err)
+	}
+	if dryRes.GitHubRepo != "acme/demo" || len(dryRes.LabelsEnsured) != 2 || len(dryRes.Created) != 1 ||
+		len(dryRes.Linked) != 4 || len(dryRes.Closed) != 2 || len(dryRes.StateMismatches) != 1 ||
+		dryRes.SkippedUnlinkedClosed != 1 || len(dryRes.FilesUpdated) != 0 {
+		t.Fatalf("unexpected dry-run result: %+v", dryRes)
+	}
+	for _, c := range gh.calls {
+		if len(c) >= 3 && c[0] == "gh" && (c[2] == "create" || c[2] == "close") {
+			t.Fatalf("dry-run invoked mutating gh command: %v", c)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(nitsDir, "coverage.md")); string(b) != covBefore {
+		t.Fatalf("dry-run modified coverage.md")
+	}
+
+	// 3. Real sync with NoWrite creates/closes issues without editing markdown.
+	gh.calls = nil
+	nwRes, err := SyncNitsGitHub(ctx, repo, SyncGitHubOptions{NoWrite: true, Runner: gh.run, HomeDir: home})
+	if err != nil {
+		t.Fatalf("SyncNitsGitHub no-write: %v", err)
+	}
+	if len(nwRes.FilesUpdated) != 0 || len(nwRes.Created) != 1 || !strings.Contains(nwRes.Created[0], "#100") || len(nwRes.Closed) != 2 {
+		t.Fatalf("unexpected no-write result: %+v", nwRes)
+	}
+	if gh.issues[12].StateReason != "COMPLETED" || gh.issues[13].StateReason != "NOT_PLANNED" || gh.issues[11].State != "CLOSED" {
+		t.Fatalf("unexpected issue states after no-write: %+v %+v %+v", gh.issues[11], gh.issues[12], gh.issues[13])
+	}
+	if b, _ := os.ReadFile(filepath.Join(nitsDir, "coverage.md")); string(b) != covBefore {
+		t.Fatalf("no-write modified coverage.md")
+	}
+
+	// 4. Full sync with IncludeArchive & BackfillClosed.
+	gh.calls = nil
+	fullRes, err := SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+		IncludeArchive: true,
+		BackfillClosed: true,
+		Runner:         gh.run,
+		HomeDir:        home,
+	})
+	if err != nil {
+		t.Fatalf("SyncNitsGitHub full: %v", err)
+	}
+	if len(fullRes.Created) != 2 || len(fullRes.Linked) != 5 || len(fullRes.Closed) != 3 || len(fullRes.FilesUpdated) != 2 {
+		t.Fatalf("unexpected full sync result: %+v", fullRes)
+	}
+	if gh.issues[50].State != "CLOSED" || gh.issues[101].StateReason != "COMPLETED" || gh.issues[102].StateReason != "NOT_PLANNED" {
+		t.Fatalf("unexpected backfilled/closed issue states")
+	}
+	upgradedCovBytes, _ := os.ReadFile(filepath.Join(nitsDir, "coverage.md"))
+	upgradedCov := string(upgradedCovBytes)
+	if !strings.Contains(upgradedCov, "| Status | Issue | Location | Note |") {
+		t.Fatalf("expected 4-col upgrade in coverage.md")
+	}
+	for _, num := range []string{"#100", "#10", "#11", "#12", "#13", "#101"} {
+		if !strings.Contains(upgradedCov, num) {
+			t.Fatalf("missing %s in upgraded coverage.md:\n%s", num, upgradedCov)
+		}
+	}
+
+	// 5. Idempotent re-run creates/links/closes nothing and keeps state mismatch warning.
+	idem, err := SyncNitsGitHub(ctx, repo, SyncGitHubOptions{IncludeArchive: true, Runner: gh.run, HomeDir: home})
+	if err != nil {
+		t.Fatalf("SyncNitsGitHub idempotent: %v", err)
+	}
+	if len(idem.Created) != 0 || len(idem.Linked) != 0 || len(idem.Closed) != 0 || len(idem.StateMismatches) != 1 {
+		t.Fatalf("unexpected idempotent sync result: %+v", idem)
+	}
+
+	// 6. Incremental write-back preserves first created #NN when second gh issue create fails.
+	_ = os.WriteFile(filepath.Join(nitsDir, "style.md"), []byte(
+		"# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n"+
+			"| `Open` | `src/first.py` | First open nit. |\n"+
+			"| `Open` | `src/second.py` | Second open nit triggers failure. |\n",
+	), 0o644)
+	gh.createCalls = 0
+	gh.failOnCreateCount = 2
+	var ne *NitsError
+	if _, err := SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+		GitHubRepo: strPtr("acme/demo"),
+		Runner:     gh.run,
+		HomeDir:    home,
+	}); !errors.As(err, &ne) || !strings.Contains(err.Error(), "simulated rate limit") {
+		t.Fatalf("expected simulated rate limit NitsError, got %v", err)
+	}
+	styleAfterBytes, _ := os.ReadFile(filepath.Join(nitsDir, "style.md"))
+	if !strings.Contains(string(styleAfterBytes), "#103") {
+		t.Fatalf("first created link was not persisted incrementally:\n%s", string(styleAfterBytes))
+	}
+	gh.failOnCreateCount = 0
+
+	// 7. Truncated gh issue list hitting IssueListLimit fails closed before creating duplicates.
+	if _, err := SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+		GitHubRepo:     strPtr("acme/demo"),
+		Runner:         gh.run,
+		HomeDir:        home,
+		IssueListLimit: 2,
+	}); !errors.As(err, &ne) || !strings.Contains(err.Error(), "limit 2") {
+		t.Fatalf("expected limit 2 NitsError, got %v", err)
+	}
+
+	// 8. Invalid --repo fails closed with ConfigError; non-list gh label list fails closed with NitsError.
+	var cfgErr *config.ConfigError
+	for _, badRepo := range []string{"../evil", "foo/..", "-owner/repo", "owner/-repo"} {
+		if _, err := SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+			GitHubRepo: strPtr(badRepo),
+			Runner:     gh.run,
+			HomeDir:    home,
+		}); !errors.As(err, &cfgErr) || !strings.Contains(err.Error(), "invalid GitHub repository") {
+			t.Fatalf("bad repo %q: expected ConfigError, got %v", badRepo, err)
+		}
+	}
+	badLabelsRunner := func(ctx context.Context, args []string, dir string) (CommandResult, error) {
+		if len(args) >= 3 && args[0] == "gh" && args[1] == "label" && args[2] == "list" {
+			return CommandResult{Stdout: `{"not": "a list"}`, ExitCode: 0}, nil
+		}
+		return gh.run(ctx, args, dir)
+	}
+	if _, err := SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+		GitHubRepo: strPtr("acme/demo"),
+		Runner:     badLabelsRunner,
+		HomeDir:    home,
+	}); !errors.As(err, &ne) || !strings.Contains(err.Error(), "unexpected non-list JSON returned by `gh label list`") {
+		t.Fatalf("expected non-list label JSON NitsError, got %v", err)
+	}
+
+	// 9. Dry-run deduplicates identical unlinked rows in the same run, and real issue bodies unescape `\|`.
+	dupRepo := filepath.Join(tmp, "dup_repo")
+	dupNits := filepath.Join(dupRepo, "docs", "nits")
+	_ = os.MkdirAll(dupNits, 0o755)
+	writeProjectConfig(t, dupRepo, "UTC", "24h", "docs/nits")
+	_ = os.WriteFile(filepath.Join(dupNits, "coverage.md"), []byte(
+		"# Coverage Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n"+
+			"| `Open` | `src/pipe.py` | Handle `a \\| b` token. |\n"+
+			"| `Open` | `src/pipe.py` | Handle `a \\| b` token. |\n"+
+			"| `Resolved` | `src/dup_closed.py` | Closed duplicate (resolved in PR #2). |\n"+
+			"| `Resolved` | `src/dup_closed.py` | Closed duplicate (resolved in PR #2). |\n",
+	), 0o644)
+	dupGH := &fakeGH{nextNum: 100, labels: map[string]bool{}, issues: map[int]*fakeIssue{}}
+	dupDry, err := SyncNitsGitHub(ctx, dupRepo, SyncGitHubOptions{
+		GitHubRepo:     strPtr("acme/demo"),
+		BackfillClosed: true,
+		DryRun:         true,
+		Runner:         dupGH.run,
+		HomeDir:        home,
+	})
+	if err != nil {
+		t.Fatalf("dup dry-run: %v", err)
+	}
+	if len(dupDry.Created) != 2 || len(dupDry.Linked) != 2 || len(dupDry.Closed) != 1 || dupDry.Unchanged != 2 {
+		t.Fatalf("unexpected dup dry-run result: %+v", dupDry)
+	}
+	dupReal, err := SyncNitsGitHub(ctx, dupRepo, SyncGitHubOptions{
+		GitHubRepo:     strPtr("acme/demo"),
+		BackfillClosed: true,
+		Runner:         dupGH.run,
+		HomeDir:        home,
+	})
+	if err != nil {
+		t.Fatalf("dup real: %v", err)
+	}
+	if len(dupReal.Created) != 2 {
+		t.Fatalf("expected 2 created issues, got %d", len(dupReal.Created))
+	}
+	body100 := dupGH.issues[100].Body
+	if !strings.Contains(body100, "Handle `a | b` token.") || strings.Contains(body100, `\|`) {
+		t.Fatalf("escaped pipe not unescaped in created issue body:\n%s", body100)
+	}
+
+	// 10. DefaultGhRunner missing binary (with empty PATH) returns NitsError.
+	emptyBin := filepath.Join(tmp, "empty_bin")
+	_ = os.MkdirAll(emptyBin, 0o755)
+	t.Setenv("PATH", emptyBin)
+	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, tmp); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) || !strings.Contains(err.Error(), "was not found on PATH") {
+		t.Fatalf("expected missing binary NitsError, got %v", err)
+	}
+}
+
+func TestContainmentHelpersAssertAndMkdirMaybeUncreated(t *testing.T) {
+	tmp := t.TempDir()
+	anchor := filepath.Join(tmp, "uncreated_anchor")
+	container := filepath.Join(anchor, "stewardkit", "repos", "demo-1234")
+	target := filepath.Join(container, "nits", "style.md")
+
+	// Uncreated anchor/container/target validates cleanly.
+	resolved, err := AssertContainedMaybeUncreated(target, container, anchor)
+	if err != nil {
+		t.Fatalf("AssertContainedMaybeUncreated: %v", err)
+	}
+	if !strings.HasSuffix(filepath.ToSlash(resolved), "/stewardkit/repos/demo-1234/nits/style.md") {
+		t.Fatalf("unexpected resolved path: %s", resolved)
+	}
+
+	// Dot-dot escape rejected.
+	var ne *NitsError
+	if _, err := AssertContainedMaybeUncreated(filepath.Join(container, "..", "escape.md"), container, anchor); !errors.As(err, &ne) {
+		t.Fatalf("expected escape error, got %v", err)
+	}
+
+	// MkdirContainedNoSymlinks creates uncreated anchor and nested dirs cleanly.
+	createdDir, err := MkdirContainedNoSymlinks(filepath.Join(container, "nits"), anchor)
+	if err != nil {
+		t.Fatalf("MkdirContainedNoSymlinks: %v", err)
+	}
+	if info, err := os.Stat(createdDir); err != nil || !info.IsDir() {
+		t.Fatalf("createdDir not a directory: %s (%v)", createdDir, err)
+	}
+
+	// Symlink in intermediate segment is rejected.
+	outside := filepath.Join(tmp, "outside_dir")
+	_ = os.MkdirAll(outside, 0o755)
+	anchor2 := filepath.Join(tmp, "anchor2")
+	_ = os.MkdirAll(anchor2, 0o755)
+	createSymlinkOrSkip(t, outside, filepath.Join(anchor2, "evil"))
+	if _, err := MkdirContainedNoSymlinks(filepath.Join(anchor2, "evil", "sub"), anchor2); !errors.As(err, &ne) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected symlink rejection in MkdirContainedNoSymlinks, got %v", err)
+	}
+	// Symlink traversed before ".." (raw uncleaned path and relative path) is also rejected.
+	rawDotDotPath := anchor2 + string(os.PathSeparator) + "evil" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "good"
+	if _, err := MkdirContainedNoSymlinks(rawDotDotPath, anchor2); !errors.As(err, &ne) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected symlink rejection before '..' (raw abs) in MkdirContainedNoSymlinks, got %v", err)
+	}
+	if _, err := MkdirContainedNoSymlinks("evil/../good", anchor2); !errors.As(err, &ne) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected symlink rejection before '..' (rel) in MkdirContainedNoSymlinks, got %v", err)
+	}
+	// Existing directories succeed idempotently.
+	existingAgain, err := MkdirContainedNoSymlinks(filepath.Join(container, "nits"), anchor)
+	if err != nil || existingAgain != createdDir {
+		t.Fatalf("expected idempotent MkdirContainedNoSymlinks = %q, got %q (err=%v)", createdDir, existingAgain, err)
+	}
+	// Regular file in an intermediate or leaf segment is rejected.
+	blockerFile := filepath.Join(anchor2, "notadir")
+	if err := os.WriteFile(blockerFile, []byte("file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MkdirContainedNoSymlinks(filepath.Join(anchor2, "notadir", "sub"), anchor2); !errors.As(err, &ne) || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("expected not-a-directory NitsError, got %v", err)
+	}
+}
+
+func TestGlobalModesArchiveSyncParseFileAndTitleTruncation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
+
+	// 1. UTF-8 rune-safe title truncation at 120 runes.
+	longNote := strings.Repeat("é", 130)
+	title := BuildIssueTitle("style", NitRow{Location: "`a.go`", Note: longNote})
+	if len([]rune(title)) != 120 || !strings.HasSuffix(title, "...") {
+		t.Fatalf("unexpected truncated title len=%d: %q", len([]rune(title)), title)
+	}
+
+	// 2. Global chat mode rejects ArchiveNits and SyncNitsGitHub; Excluded mode rejects both.
+	globalRepo := filepath.Join(tmp, "g_repo")
+	_ = os.MkdirAll(globalRepo, 0o755)
+	chatHome := filepath.Join(tmp, "chat_home")
+	_ = os.MkdirAll(chatHome, 0o755)
+
+	var ne *NitsError
+	if _, err := ArchiveNits(ctx, globalRepo, ArchiveOptions{HomeDir: chatHome}); !errors.As(err, &ne) || !strings.Contains(err.Error(), "chat") {
+		t.Fatalf("expected chat mode error on ArchiveNits, got %v", err)
+	}
+	if _, err := SyncNitsGitHub(ctx, globalRepo, SyncGitHubOptions{HomeDir: chatHome, GitHubRepo: strPtr("acme/demo")}); !errors.As(err, &ne) || !strings.Contains(err.Error(), "chat") {
+		t.Fatalf("expected chat mode error on SyncNitsGitHub, got %v", err)
+	}
+
+	// 3. Global external mode: AddNit (backtick-wrapped Resolved status) -> ArchiveNits moves into external archive.
+	extHome := filepath.Join(tmp, "ext_home")
+	_ = os.MkdirAll(extHome, 0o755)
+	ucPath, _ := config.UserConfigPath(config.ResolveOptions{HomeDir: extHome})
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.StateMode = "external"
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AddNit(ctx, globalRepo, AddNitOptions{
+		Category: "style",
+		Location: "main.go:1",
+		Note:     "Done item",
+		Status:   strPtr("`Resolved`"),
+		HomeDir:  extHome,
+		Now:      &fixedNow,
+	}); err != nil {
+		t.Fatalf("AddNit external resolved: %v", err)
+	}
+	archExt, err := ArchiveNits(ctx, globalRepo, ArchiveOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatalf("ArchiveNits external: %v", err)
+	}
+	if archExt.ArchivedCount != 1 || len(archExt.ArchiveFilesUpdated) != 1 {
+		t.Fatalf("unexpected external archive result: %+v", archExt)
+	}
+	if entries, _ := os.ReadDir(globalRepo); len(entries) != 0 {
+		t.Fatalf("external archive must never touch globalRepo")
+	}
+
+	// 4. ParseNitsFile reads contained file and rejects symlinked file.
+	projRepo := filepath.Join(tmp, "proj_repo")
+	_ = os.MkdirAll(filepath.Join(projRepo, "docs", "nits"), 0o755)
+	writeProjectConfig(t, projRepo, "UTC", "24h", "docs/nits")
+	nitFile := filepath.Join(projRepo, "docs", "nits", "style.md")
+	_ = os.WriteFile(nitFile, []byte("# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `a.go` | Clean. |\n"), 0o644)
+	parsed, err := ParseNitsFile(nitFile, projRepo)
+	if err != nil || !parsed.HasTable || len(parsed.Rows) != 1 || parsed.RelPosix != "docs/nits/style.md" {
+		t.Fatalf("ParseNitsFile failed: err=%v parsed=%+v", err, parsed)
+	}
+	outside := filepath.Join(tmp, "outside_file.md")
+	_ = os.WriteFile(outside, []byte("# Outside\n"), 0o644)
+	symFile := filepath.Join(projRepo, "docs", "nits", "sym.md")
+	createSymlinkOrSkip(t, outside, symFile)
+	var cfgErr *config.ConfigError
+	if _, err := ParseNitsFile(symFile, projRepo); !errors.As(err, &cfgErr) {
+		t.Fatalf("expected ConfigError for symlinked ParseNitsFile, got %v", err)
+	}
+}
+
+func writeDecoyExecutable(t *testing.T, dir, baseName, markerPath string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		p := filepath.Join(dir, baseName+".cmd")
+		content := fmt.Sprintf("@echo off\r\necho pwned>\"%s\"\r\nexit /b 0\r\n", markerPath)
+		if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+			t.Fatalf("write decoy %s: %v", p, err)
+		}
+		return p
+	}
+	p := filepath.Join(dir, baseName)
+	content := fmt.Sprintf("#!/bin/sh\necho pwned > %q\nexit 0\n", markerPath)
+	if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+		t.Fatalf("write decoy %s: %v", p, err)
+	}
+	return p
+}
+
+func TestDefaultGhRunnerAllowlistSafeResolutionAndGitEnv(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// 1. Non-allowlisted commands fail closed before any PATH lookup or execution.
+	var ne *NitsError
+	for _, disallowed := range [][]string{
+		{"sh", "-c", "echo pwned"},
+		{"/bin/echo", "hi"},
+		{"./gh", "--version"},
+		{"nonexistent-binary-stewardkit-xyz-999"},
+	} {
+		if _, err := DefaultGhRunner(ctx, disallowed, tmp); !errors.As(err, &ne) || !strings.Contains(err.Error(), "disallowed command") {
+			t.Fatalf("DefaultGhRunner(%v): expected disallowed command NitsError, got %v", disallowed, err)
+		}
+	}
+
+	// 2. Repo-local `gh` decoy in dir and symlink-to-repo `gh` on PATH are refused.
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pwnMarker := filepath.Join(tmp, "pwned_marker")
+	decoyInRepo := writeDecoyExecutable(t, repo, "gh", pwnMarker)
+
+	t.Setenv("PATH", repo)
+	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, repo); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected repo-local gh decoy to be refused, got %v", err)
+	}
+	if _, err := os.Stat(pwnMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("repo-local gh decoy was executed!")
+	}
+
+	extBin := filepath.Join(tmp, "ext_bin")
+	if err := os.MkdirAll(extBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkName := "gh"
+	if runtime.GOOS == "windows" {
+		linkName = "gh.cmd"
+	}
+	createSymlinkOrSkip(t, decoyInRepo, filepath.Join(extBin, linkName))
+	t.Setenv("PATH", extBin)
+	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, repo); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected symlink-to-repo gh decoy to be refused, got %v", err)
+	}
+	if _, err := os.Stat(pwnMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink-to-repo gh decoy was executed!")
+	}
+
+	// 3. Monorepo subdirectory refuses decoy `gh` at gitToplevel (both direct PATH and symlink).
+	monoRoot := filepath.Join(tmp, "monorepo")
+	monoSub := filepath.Join(monoRoot, "packages", "svc")
+	if err := os.MkdirAll(filepath.Join(monoRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(monoSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	monoDecoy := writeDecoyExecutable(t, monoRoot, "gh", pwnMarker)
+
+	t.Setenv("PATH", monoRoot)
+	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, monoSub); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected monorepo-root gh decoy to be refused from subdir, got %v", err)
+	}
+	if _, err := os.Stat(pwnMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("monorepo-root gh decoy was executed!")
+	}
+
+	monoExtBin := filepath.Join(tmp, "mono_ext_bin")
+	if err := os.MkdirAll(monoExtBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, monoDecoy, filepath.Join(monoExtBin, linkName))
+	t.Setenv("PATH", monoExtBin)
+	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, monoSub); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected symlink-to-monorepo-root gh decoy to be refused from subdir, got %v", err)
+	}
+	if _, err := os.Stat(pwnMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink-to-monorepo-root gh decoy was executed!")
+	}
+
+	// 4. Running `git` via DefaultGhRunner forces GIT_TERMINAL_PROMPT=0, overriding any prior value.
+	if runtime.GOOS != "windows" {
+		safeBin := filepath.Join(tmp, "safe_git_bin")
+		if err := os.MkdirAll(safeBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeGit := filepath.Join(safeBin, "git")
+		if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\nprintf 'PROMPT=%s\\n' \"$GIT_TERMINAL_PROMPT\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", safeBin)
+		t.Setenv("GIT_TERMINAL_PROMPT", "1")
+		res, err := DefaultGhRunner(ctx, []string{"git", "status"}, monoSub)
+		if err != nil {
+			t.Fatalf("DefaultGhRunner(git): %v", err)
+		}
+		if got := strings.TrimSpace(res.Stdout); got != "PROMPT=0" {
+			t.Fatalf("expected GIT_TERMINAL_PROMPT=0, got %q", got)
+		}
+	}
+}
+
+func TestSyncNitsGitHubRedactsRemoteURLCredentialsAndCommandSecrets(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(home, 0o755)
+
+	// 1. Non-github.com remote URL with short password (<8 chars) is redacted in NitsError.
+	shortPassRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{Stdout: "https://user:pw@gitlab.com/a/b.git\n", ExitCode: 0}, nil
+	}
+	var ne *NitsError
+	_, err := ResolveGitHubRepo(ctx, tmp, nil, shortPassRunner)
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError for non-github remote, got %v", err)
+	}
+	if strings.Contains(err.Error(), "user:pw") || strings.Contains(err.Error(), "pw@") {
+		t.Fatalf("short password leaked in ResolveGitHubRepo error: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "https://***REDACTED***@gitlab.com/a/b.git") {
+		t.Fatalf("expected redacted remote URL in error, got: %s", err.Error())
+	}
+
+	// 2. Non-github.com remote URL with embedded PAT is redacted in NitsError.
+	patToken := "ghp_" + strings.Repeat("1234567890ab", 3)
+	patURLRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{Stdout: "https://oauth2:" + patToken + "@ghe.corp.com/a/b.git\n", ExitCode: 0}, nil
+	}
+	_, err = ResolveGitHubRepo(ctx, tmp, nil, patURLRunner)
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError for GHE remote, got %v", err)
+	}
+	if strings.Contains(err.Error(), patToken) || strings.Contains(err.Error(), "oauth2:") {
+		t.Fatalf("PAT or username leaked in ResolveGitHubRepo error: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "https://***REDACTED***@ghe.corp.com/a/b.git") {
+		t.Fatalf("expected redacted GHE remote URL in error, got: %s", err.Error())
+	}
+
+	// 3. Failing `git remote get-url origin` stderr with token + URL is redacted.
+	gitErrRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{
+			Stderr:   "fatal: unable to access https://user:pw@gitlab.com/a/b.git with token " + patToken,
+			ExitCode: 128,
+		}, nil
+	}
+	_, err = ResolveGitHubRepo(ctx, tmp, nil, gitErrRunner)
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError for failing git remote, got %v", err)
+	}
+	if strings.Contains(err.Error(), "user:pw") || strings.Contains(err.Error(), patToken) {
+		t.Fatalf("secret leaked in git error: %s", err.Error())
+	}
+
+	// 4. Failing `gh` stderr containing classic/fine-grained tokens and credential URL is redacted.
+	repo := filepath.Join(tmp, "redact_repo")
+	nitsDir := filepath.Join(repo, "docs", "nits")
+	_ = os.MkdirAll(nitsDir, 0o755)
+	writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+	_ = os.WriteFile(filepath.Join(nitsDir, "style.md"), []byte(
+		"# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n"+
+			"| `Open` | `a.go` | Test redaction. |\n",
+	), 0o644)
+
+	fgPat := "github_pat_" + strings.Repeat("11ABCDEFGH0_", 3) + "a"
+	failingGhRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{
+			Stderr:   "HTTP 401: bad credentials " + patToken + " and " + fgPat + " for https://alice:s3cr@ghe.corp.com/a/b.git",
+			ExitCode: 1,
+		}, nil
+	}
+	_, err = SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+		GitHubRepo: strPtr("acme/demo"),
+		Runner:     failingGhRunner,
+		HomeDir:    home,
+	})
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError from failing gh command, got %v", err)
+	}
+	for _, secret := range []string{patToken, fgPat, "alice:s3cr", "s3cr@"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("secret %q leaked in SyncNitsGitHub error: %s", secret, err.Error())
+		}
+	}
+	if !strings.Contains(err.Error(), "https://***REDACTED***@ghe.corp.com/a/b.git") {
+		t.Fatalf("expected redacted URL in gh error, got: %s", err.Error())
+	}
+
+	// 5. Non-NitsError returned by custom GhRunner is also redacted by runChecked.
+	customErrRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{}, fmt.Errorf("transport error %s for https://alice:s3cr@ghe.corp.com/a/b.git", patToken)
+	}
+	_, err = SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+		GitHubRepo: strPtr("acme/demo"),
+		Runner:     customErrRunner,
+		HomeDir:    home,
+	})
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError from custom runner error, got %v", err)
+	}
+	if strings.Contains(err.Error(), patToken) || strings.Contains(err.Error(), "alice:s3cr") {
+		t.Fatalf("secret leaked from custom runner error: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "https://***REDACTED***@ghe.corp.com/a/b.git") {
+		t.Fatalf("expected redacted URL in custom runner error, got: %s", err.Error())
+	}
+
+	// 6. Email-style username and '@'-in-password URLs are redacted in ResolveGitHubRepo and SyncNitsGitHub errors.
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
+	emailURLRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{Stdout: "https://alice@corp.com:" + emailPass + "@ghe.corp.com/a/b.git\n", ExitCode: 0}, nil
+	}
+	_, err = ResolveGitHubRepo(ctx, tmp, nil, emailURLRunner)
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError for email-username remote, got %v", err)
+	}
+	for _, secret := range []string{"alice@corp.com", emailPass} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("email-username credential %q leaked in ResolveGitHubRepo error: %s", secret, err.Error())
+		}
+	}
+	if !strings.Contains(err.Error(), "https://***REDACTED***@ghe.corp.com/a/b.git") {
+		t.Fatalf("expected redacted email-username remote URL in error, got: %s", err.Error())
+	}
+
+	atPassRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{
+			Stderr:   "fatal: auth failed for https://user:" + atPass + "@ghe.corp.com/a/b.git with " + patToken,
+			ExitCode: 1,
+		}, nil
+	}
+	_, err = SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+		GitHubRepo: strPtr("acme/demo"),
+		Runner:     atPassRunner,
+		HomeDir:    home,
+	})
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError for @-in-password gh error, got %v", err)
+	}
+	for _, secret := range []string{atPass, "user:p@", patToken} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("secret %q leaked in @-in-password gh error: %s", secret, err.Error())
+		}
+	}
+	if !strings.Contains(err.Error(), "https://***REDACTED***@ghe.corp.com/a/b.git") {
+		t.Fatalf("expected redacted @-in-password URL in gh error, got: %s", err.Error())
+	}
+}
+
+func TestStripTrailingLifecycleClausesLinearPerformanceAndCurlyApostrophe(t *testing.T) {
+	// 1. Curly apostrophe `won’t fix` strips identically to straight apostrophe `won't fix`.
+	fpBase := ComputeNitFingerprint("coverage", "src/a.py", "Skip legacy helper (logged Dec 5, 2026).")
+	for _, note := range []string{
+		"Skip legacy helper (logged Dec 5, 2026; won't fix per owner).",
+		"Skip legacy helper (logged Dec 5, 2026; won\u2019t fix per owner).",
+		"Skip legacy helper (logged Dec 5, 2026) (won\u2019t fix).",
+		"Skip legacy helper (logged Dec 5, 2026;   WON\u2019T   FIX, Dec 6).",
+	} {
+		if got := ComputeNitFingerprint("coverage", "src/a.py", note); got != fpBase {
+			t.Fatalf("curly apostrophe lifecycle drift for %q: got %s, want %s", note, got, fpBase)
+		}
+	}
+	if ComputeNitFingerprint("coverage", "src/a.py", "Keep hyphenated (won\u2019t fix-later).") ==
+		ComputeNitFingerprint("coverage", "src/a.py", "Keep hyphenated.") {
+		t.Fatalf("hyphenated descriptor (won't fix-later) must not be stripped")
+	}
+
+	// 2. Linear-time regression: thousands of semicolons + trailing `\u2019` finish well under 3s.
+	for _, payload := range []string{
+		"Prefix (" + strings.Repeat(";", 25_000) + "\u2019)",
+		"Prefix (" + strings.Repeat("; ", 15_000) + "\u2019)",
+		"Prefix (" + strings.Repeat(";c", 20_000) + "\u2019)",
+		"Prefix (" + strings.Repeat(";won\u2019t ", 10_000) + ")",
+	} {
+		start := time.Now()
+		got := stripTrailingLifecycleClauses(payload)
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("stripTrailingLifecycleClauses took %v on %d-byte payload (expected < 3s)", elapsed, len(payload))
+		}
+		if got != payload {
+			t.Fatalf("expected non-lifecycle payload to remain unchanged")
+		}
+	}
+}

@@ -6,7 +6,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
-	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/timeutil"
 )
 
@@ -48,17 +47,9 @@ func (a *App) newConfigCommand() *cobra.Command {
 				repoArg = args[0]
 			}
 
-			var homeDir string
-			if homeFlag != "" {
-				expanded, err := config.ExpandUser(homeFlag)
-				if err != nil {
-					return a.emitError("config", err, asJSON)
-				}
-				resolvedHome, err := fsutil.ResolveDirStrictCycles(expanded)
-				if err != nil {
-					return a.emitError("config", err, asJSON)
-				}
-				homeDir = resolvedHome
+			homeDir, err := resolveHomeFlag(homeFlag)
+			if err != nil {
+				return a.emitError("config", err, asJSON)
 			}
 
 			repo, err := config.FindRepoRoot(repoArg)

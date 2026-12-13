@@ -1,0 +1,1415 @@
+package skills
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
+)
+
+func writeSkillFixture(t *testing.T, root, relDir, name, description, rawContent string) string {
+	t.Helper()
+	skillDir := filepath.Join(root, filepath.FromSlash(relDir))
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", skillDir, err)
+	}
+	skillMD := filepath.Join(skillDir, "SKILL.md")
+	content := rawContent
+	if content == "" {
+		var lines []string
+		lines = append(lines, "---")
+		if name != "" {
+			lines = append(lines, "name: "+name)
+		}
+		if description != "" {
+			lines = append(lines, "description: "+description)
+		}
+		heading := name
+		if heading == "" {
+			heading = filepath.Base(skillDir)
+		}
+		lines = append(lines, "---", "", "# "+heading, "")
+		content = strings.Join(lines, "\n")
+	}
+	if err := os.WriteFile(skillMD, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", skillMD, err)
+	}
+	return skillMD
+}
+
+func runGitCmd(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+}
+
+func initGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	cmd := exec.Command("git", "init", "-b", "main", dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+	runGitCmd(t, dir, "config", "user.email", "t@example.invalid")
+	runGitCmd(t, dir, "config", "user.name", "Test User")
+	runGitCmd(t, dir, "config", "commit.gpgsign", "false")
+}
+
+func TestParseFrontmatterVariantsAndEdgeCases(t *testing.T) {
+	// Folded with BOM + CRLF
+	folded := ParseFrontmatter("\ufeff---\r\nname: folded-skill\r\ndescription: >-\r\n  First folded line\r\n  second folded line.\r\n\r\n  Second paragraph.\r\ntags:\r\n  - security\r\n  - audit\r\n---\r\n# Body\r\n")
+	if folded == nil {
+		t.Fatal("expected valid folded frontmatter")
+	}
+	if folded["name"] != "folded-skill" {
+		t.Fatalf("name = %q, want folded-skill", folded["name"])
+	}
+	if folded["description"] != "First folded line second folded line.\nSecond paragraph." {
+		t.Fatalf("description = %q", folded["description"])
+	}
+
+	// Literal block with indented '  ---' divider inside scalar (must not close frontmatter)
+	lit := ParseFrontmatter("---\nname: divider\ndescription: |\n  above\n  ---\n  below\n---\n# Body\n")
+	if lit == nil || lit["name"] != "divider" || lit["description"] != "above\n---\nbelow" {
+		t.Fatalf("unexpected literal parse: %#v", lit)
+	}
+
+	// Lone CR line endings
+	crOnly := ParseFrontmatter("---\rname: cr-skill\rdescription: Handles CR\r---\r# Body")
+	if crOnly == nil || crOnly["name"] != "cr-skill" || crOnly["description"] != "Handles CR" {
+		t.Fatalf("unexpected CR-only parse: %#v", crOnly)
+	}
+
+	// Plain indented continuation & comments
+	cont := ParseFrontmatter("---\n# comment\nname: cont-skill\ndescription: First part\n  second part\n---\n")
+	if cont == nil || cont["description"] != "First part second part" {
+		t.Fatalf("unexpected continuation parse: %#v", cont)
+	}
+
+	// Single quotes, escaped '', double quotes, multi-quote preservation
+	quotes := ParseFrontmatter("---\nname: 'single-quoted'\nsgl: 'Architect''s toolkit'\ndbl: \"Handles \\\"quoted\\\" & single's values\"\nmulti_dbl: \"foo\" and \"bar\"\nmulti_sgl: 'foo' and 'bar'\n---\n")
+	if quotes == nil {
+		t.Fatal("expected valid quotes frontmatter")
+	}
+	if quotes["sgl"] != "Architect's toolkit" {
+		t.Fatalf("sgl = %q", quotes["sgl"])
+	}
+	if quotes["dbl"] != `Handles "quoted" & single's values` {
+		t.Fatalf("dbl = %q", quotes["dbl"])
+	}
+	if quotes["multi_dbl"] != `"foo" and "bar"` {
+		t.Fatalf("multi_dbl = %q", quotes["multi_dbl"])
+	}
+	if quotes["multi_sgl"] != `'foo' and 'bar'` {
+		t.Fatalf("multi_sgl = %q", quotes["multi_sgl"])
+	}
+
+	// Unpaired UTF-16 surrogates preserved raw vs valid surrogate pair decoded to emoji
+	surr := ParseFrontmatter("---\nname: \"surrogate-\\uD800-skill\"\ndesc_low: \"Contains lone \\uDFFF surrogate\"\ndesc_pair: \"Valid surrogate pair \\uD83D\\uDE80 launch\"\ndesc_esc: \"\\\\uD800 literal\"\n---\n")
+	if surr == nil {
+		t.Fatal("expected valid surrogate frontmatter")
+	}
+	if surr["name"] != `surrogate-\uD800-skill` {
+		t.Fatalf("name = %q, want raw unpaired high surrogate", surr["name"])
+	}
+	if surr["desc_low"] != `Contains lone \uDFFF surrogate` {
+		t.Fatalf("desc_low = %q, want raw unpaired low surrogate", surr["desc_low"])
+	}
+	if surr["desc_pair"] != "Valid surrogate pair 🚀 launch" {
+		t.Fatalf("desc_pair = %q, want decoded emoji", surr["desc_pair"])
+	}
+	if surr["desc_esc"] != `\uD800 literal` {
+		t.Fatalf("desc_esc = %q, want decoded escaped backslash", surr["desc_esc"])
+	}
+
+	// Valid empty frontmatter returns non-nil empty map
+	emptyFM := ParseFrontmatter("---\n---\n# Body\n")
+	if emptyFM == nil || len(emptyFM) != 0 {
+		t.Fatalf("emptyFM = %#v, want non-nil empty map", emptyFM)
+	}
+
+	// Missing, unclosed, malformed return nil
+	for _, bad := range []string{
+		"",
+		"# No frontmatter\n",
+		"---\nname: unclosed\n",
+		"---\nnot a key value line\n---\n",
+		"---\n: empty key\n---\n",
+	} {
+		if got := ParseFrontmatter(bad); got != nil {
+			t.Fatalf("ParseFrontmatter(%q) = %#v, want nil", bad, got)
+		}
+	}
+}
+
+func TestDiscoverSkillsFlatNestedHermesAltDirAndManagedFiltering(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	agDir := filepath.Join(home, ".gemini", "config", "skills")
+	claudeDir := filepath.Join(home, ".claude", "skills")
+	hermesDir := filepath.Join(home, ".hermes", "skills")
+	codexAltDir := filepath.Join(home, ".codex", "skills")
+	windsurfAltDir := filepath.Join(home, ".windsurf", "skills")
+
+	writeSkillFixture(t, agDir, "backend-architect", "agency-backend-architect", "Designs resilient backend systems", "")
+	writeSkillFixture(t, claudeDir, "security/appsec-engineer", "agency-appsec-engineer", "Performs application security reviews", "")
+	writeSkillFixture(t, hermesDir, "devops/k8s-helper", "hermes-k8s-helper", "Manages Kubernetes clusters", "")
+	writeSkillFixture(t, codexAltDir, "codex-alt-skill", "codex-alt-skill", "Codex alt dir skill", "")
+	writeSkillFixture(t, windsurfAltDir, "windsurf-alt-skill", "windsurf-alt-skill", "Windsurf alt dir skill", "")
+
+	// Hidden directories and plain files must be skipped silently
+	writeSkillFixture(t, agDir, ".hidden-skill", "hidden-skill", "Should be ignored", "")
+	writeSkillFixture(t, claudeDir, ".hidden-cat/visible-sub", "hidden-cat-skill", "Should be ignored", "")
+	if err := os.WriteFile(filepath.Join(agDir, "README.txt"), []byte("not a skill"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Managed skills (by dir_name and by frontmatter name)
+	writeSkillFixture(t, claudeDir, installer.ManagedSkillNames[0], installer.ManagedSkillNames[0], "Managed onboarding", "")
+	writeSkillFixture(t, agDir, "custom-wrapper", installer.ManagedSkillNames[1], "Managed orchestration wrapper", "")
+
+	inv, err := DiscoverSkills(context.Background(), DiscoverOptions{
+		HomeDir:        home,
+		IncludeManaged: false,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverSkills failed: %v", err)
+	}
+	if !reflect.DeepEqual(inv.HarnessesScanned, harnesses.CanonicalIDs()) {
+		t.Fatalf("HarnessesScanned = %v, want all 19 canonical harnesses", inv.HarnessesScanned)
+	}
+	if len(inv.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", inv.Warnings)
+	}
+	if inv.RequireSpecialistSkills {
+		t.Fatal("expected RequireSpecialistSkills == false")
+	}
+	if inv.RecommendedSpecialistCatalog != config.DefaultSpecialistCatalog {
+		t.Fatalf("catalog = %q", inv.RecommendedSpecialistCatalog)
+	}
+
+	var gotNames []string
+	byName := make(map[string]DiscoveredSkill)
+	for _, s := range inv.Skills {
+		gotNames = append(gotNames, s.Name)
+		byName[s.Name] = s
+	}
+	wantNames := []string{
+		"agency-appsec-engineer",
+		"agency-backend-architect",
+		"codex-alt-skill",
+		"hermes-k8s-helper",
+		"windsurf-alt-skill",
+	}
+	if !reflect.DeepEqual(gotNames, wantNames) {
+		t.Fatalf("discovered names = %v, want %v", gotNames, wantNames)
+	}
+	if byName["agency-appsec-engineer"].Category == nil || *byName["agency-appsec-engineer"].Category != "security" {
+		t.Fatalf("expected category=security, got %v", byName["agency-appsec-engineer"].Category)
+	}
+	if byName["hermes-k8s-helper"].Category == nil || *byName["hermes-k8s-helper"].Category != "devops" {
+		t.Fatalf("expected hermes category=devops, got %v", byName["hermes-k8s-helper"].Category)
+	}
+	if !reflect.DeepEqual(byName["hermes-k8s-helper"].Harnesses, []string{"hermes"}) {
+		t.Fatalf("hermes harnesses = %v", byName["hermes-k8s-helper"].Harnesses)
+	}
+	if byName["agency-backend-architect"].Category != nil {
+		t.Fatalf("expected nil category for flat skill, got %v", *byName["agency-backend-architect"].Category)
+	}
+
+	// IncludeManaged: true returns managed skills flagged Managed=true
+	invAll, err := DiscoverSkills(context.Background(), DiscoverOptions{
+		HomeDir:        home,
+		IncludeManaged: true,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverSkills(IncludeManaged) failed: %v", err)
+	}
+	managedFound := 0
+	for _, s := range invAll.Skills {
+		if s.Name == installer.ManagedSkillNames[0] || s.Name == installer.ManagedSkillNames[1] {
+			if !s.Managed {
+				t.Fatalf("expected %s to have Managed=true", s.Name)
+			}
+			managedFound++
+		}
+	}
+	if managedFound != 2 {
+		t.Fatalf("expected 2 managed skills, found %d", managedFound)
+	}
+}
+
+func TestDiscoverSkillsCanonicalSymlinkDedupAndResilience(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+
+	sharedCatalog := filepath.Join(tmp, "shared-catalog")
+	canonicalRaw := writeSkillFixture(t, sharedCatalog, "security-auditor", "agency-security-auditor", "Audits security posture", "")
+	canonicalMD, err := filepath.EvalSymlinks(canonicalRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedSource := filepath.Dir(canonicalRaw)
+
+	linkTargets := []string{
+		filepath.Join(home, ".claude", "skills", "security-auditor"),
+		filepath.Join(home, ".gemini", "config", "skills", "security-auditor"),
+		filepath.Join(home, ".agents", "skills", "security-auditor"),
+		filepath.Join(home, ".codeium", "windsurf", "skills", "security-auditor"),
+		filepath.Join(home, ".windsurf", "skills", "security-auditor"),
+	}
+	for _, link := range linkTargets {
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(sharedSource, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	inv, err := DiscoverSkills(context.Background(), DiscoverOptions{
+		Harnesses: []string{"windsurf", "codex", "claude", "antigravity", "claude"},
+		HomeDir:   home,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverSkills failed: %v", err)
+	}
+	wantScanned := []string{"antigravity", "claude", "codex", "windsurf"}
+	if !reflect.DeepEqual(inv.HarnessesScanned, wantScanned) {
+		t.Fatalf("HarnessesScanned = %v, want %v", inv.HarnessesScanned, wantScanned)
+	}
+	if len(inv.Skills) != 1 {
+		t.Fatalf("expected 1 deduplicated skill, got %d", len(inv.Skills))
+	}
+	if inv.Skills[0].Path != canonicalMD {
+		t.Fatalf("path = %q, want %q", inv.Skills[0].Path, canonicalMD)
+	}
+	if !reflect.DeepEqual(inv.Skills[0].Harnesses, wantScanned) {
+		t.Fatalf("harnesses = %v, want %v", inv.Skills[0].Harnesses, wantScanned)
+	}
+
+	// Broken symlinks, cyclic symlinks, invalid UTF-8, short incomplete UTF-8, malformed frontmatter
+	sdir := filepath.Join(home, ".claude", "skills")
+	if err := os.Symlink(filepath.Join(tmp, "does-not-exist"), filepath.Join(sdir, "broken-dir")); err != nil {
+		t.Fatal(err)
+	}
+	loopA := filepath.Join(sdir, "loop-a")
+	loopB := filepath.Join(sdir, "loop-b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	brokenMDDir := filepath.Join(sdir, "broken-md-skill")
+	if err := os.MkdirAll(brokenMDDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(tmp, "missing.md"), filepath.Join(brokenMDDir, "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	badUTF8Dir := filepath.Join(sdir, "bad-utf8")
+	if err := os.MkdirAll(badUTF8Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badUTF8Dir, "SKILL.md"), []byte("---\nname: bad\n---\n\xff\xfe\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	shortUTF8Dir := filepath.Join(sdir, "short-incomplete-utf8")
+	if err := os.MkdirAll(shortUTF8Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shortUTF8Dir, "SKILL.md"), []byte("---\nname: short\n---\n\xe2\x82"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeSkillFixture(t, sdir, "missing-fm-skill", "", "", "# No frontmatter\n")
+
+	inv2, err := DiscoverSkills(context.Background(), DiscoverOptions{
+		Harnesses: []string{"claude"},
+		HomeDir:   home,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverSkills resilient scan failed: %v", err)
+	}
+	if len(inv2.Skills) != 2 {
+		t.Fatalf("expected 2 surviving skills (security-auditor + missing-fm-skill fallback), got %v", inv2.Skills)
+	}
+	joined := strings.Join(inv2.Warnings, "\n")
+	for _, wantSubstr := range []string{"broken-dir", "loop-a", "broken-md-skill", "bad-utf8", "short-incomplete-utf8", "frontmatter"} {
+		if !strings.Contains(joined, wantSubstr) {
+			t.Errorf("expected warning mentioning %q; got:\n%s", wantSubstr, joined)
+		}
+	}
+}
+
+func TestDiscoverSkills64KiBMultibyteUTF8TruncationSafety(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	sdir := filepath.Join(home, ".claude", "skills")
+
+	// 1. 3-byte UTF-8 '€' straddling 65,536
+	header3 := []byte("---\nname: large-euro\ndescription: Handles euro currency\n---\n")
+	pad3 := make([]byte, (MaxSkillReadBytes-1)-len(header3))
+	for i := range pad3 {
+		pad3[i] = 'a'
+	}
+	if err := os.MkdirAll(filepath.Join(sdir, "large-euro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sdir, "large-euro", "SKILL.md"), append(append(header3, pad3...), []byte("€tail")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 4-byte UTF-8 '🚀' straddling 65,536
+	header4 := []byte("---\nname: large-rocket\ndescription: Launches rockets\n---\n")
+	pad4 := make([]byte, (MaxSkillReadBytes-2)-len(header4))
+	for i := range pad4 {
+		pad4[i] = 'b'
+	}
+	if err := os.MkdirAll(filepath.Join(sdir, "large-rocket"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sdir, "large-rocket", "SKILL.md"), append(append(header4, pad4...), []byte("🚀more")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Invalid 0xFF at byte 65,535 must still warn invalid UTF-8
+	headerBad := []byte("---\nname: large-corrupt\ndescription: Bad tail byte\n---\n")
+	padBad := make([]byte, (MaxSkillReadBytes-1)-len(headerBad))
+	for i := range padBad {
+		padBad[i] = 'c'
+	}
+	if err := os.MkdirAll(filepath.Join(sdir, "large-corrupt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sdir, "large-corrupt", "SKILL.md"), append(append(headerBad, padBad...), []byte("\xfftrailing")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	inv, err := DiscoverSkills(context.Background(), DiscoverOptions{
+		Harnesses: []string{"claude"},
+		HomeDir:   home,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverSkills failed: %v", err)
+	}
+	if len(inv.Skills) != 2 || inv.Skills[0].Name != "large-euro" || inv.Skills[1].Name != "large-rocket" {
+		t.Fatalf("unexpected skills: %+v", inv.Skills)
+	}
+	if len(inv.Warnings) != 1 || !strings.Contains(inv.Warnings[0], "large-corrupt") || !strings.Contains(inv.Warnings[0], "invalid UTF-8") {
+		t.Fatalf("unexpected warnings: %v", inv.Warnings)
+	}
+}
+
+func TestMatchSkillsRankingPrefixBoundariesStopwordsAndDeterminism(t *testing.T) {
+	makeSkill := func(name, desc, category string) DiscoveredSkill {
+		var cat *string
+		if category != "" {
+			c := category
+			cat = &c
+		}
+		return DiscoveredSkill{
+			Name:        name,
+			DirName:     name,
+			Category:    cat,
+			Description: desc,
+			Path:        "/skills/" + name + "/SKILL.md",
+			Harnesses:   []string{"claude"},
+		}
+	}
+
+	inv := &SkillsInventory{
+		Skills: []DiscoveredSkill{
+			makeSkill("agency-api-tester", "Expert API testing and contract validation specialist", "testing"),
+			makeSkill("agency-backend-architect", "Senior backend architecture specialist with security best practices", "engineering"),
+			makeSkill("agency-code-reviewer", "Expert code review specialist focusing on correctness and maintainability", "engineering"),
+			makeSkill("agency-cpp-specialist", "Systems developer proficient in C++, C#, CI/CD pipelines, and Node.js", "engineering"),
+			makeSkill("agency-rapid-prototyper", "Builds fast MVP prototypes and quick proof-of-concept demos", "engineering"),
+			makeSkill("agency-security-auditor", "Security compliance auditor performing threat modeling and audit checks", "security"),
+			makeSkill("agency-security-ops", "Cloud security operations engineer", "operations"),
+			makeSkill("alpha-tied", "Specialized widget handler for the platform", ""),
+			makeSkill("beta-tied", "Specialized widget handler for the platform", ""),
+			makeSkill("greenhouse-keeper", "Manages the apiculture greenhouse and tends the goblin fern", ""),
+		},
+		HarnessesScanned:             []string{"claude"},
+		RecommendedSpecialistCatalog: config.DefaultSpecialistCatalog,
+		OrchestrationMode:            "auto",
+	}
+
+	// 1. Multi-word coverage bonus
+	auditMatches, err := MatchSkills("security audit", inv, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(auditMatches) < 2 || auditMatches[0].Skill.Name != "agency-security-auditor" {
+		t.Fatalf("unexpected audit matches: %+v", auditMatches)
+	}
+	if !reflect.DeepEqual(auditMatches[0].MatchedTokens, []string{"security", "audit"}) {
+		t.Fatalf("matched_tokens = %v", auditMatches[0].MatchedTokens)
+	}
+	if auditMatches[0].Score <= auditMatches[1].Score {
+		t.Fatalf("expected top score > second score: %v <= %v", auditMatches[0].Score, auditMatches[1].Score)
+	}
+
+	// 2. Prefix/stem matching
+	revMatches, err := MatchSkills("review", inv, 3)
+	if err != nil || len(revMatches) == 0 || revMatches[0].Skill.Name != "agency-code-reviewer" {
+		t.Fatalf("review matches = %+v, err=%v", revMatches, err)
+	}
+	archMatches, err := MatchSkills("architecture", inv, 3)
+	if err != nil || len(archMatches) == 0 || archMatches[0].Skill.Name != "agency-backend-architect" {
+		t.Fatalf("arch matches = %+v, err=%v", archMatches, err)
+	}
+
+	// 3. Short phrase boundary guard: 'api' matches api-tester, NOT rapid-prototyper or apiculture
+	apiMatches, err := MatchSkills("the api", inv, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(apiMatches) != 1 || apiMatches[0].Skill.Name != "agency-api-tester" {
+		t.Fatalf("api matches = %+v, want only agency-api-tester", apiMatches)
+	}
+	goMatches, err := MatchSkills("the go", inv, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(goMatches) != 0 {
+		t.Fatalf("expected 0 matches for 'the go' against 'goblin', got %+v", goMatches)
+	}
+
+	// 4. Special symbols and compounds
+	for _, q := range []string{"c++", "c#", "ci/cd", "node.js"} {
+		m, err := MatchSkills(q, inv, 3)
+		if err != nil || len(m) == 0 || m[0].Skill.Name != "agency-cpp-specialist" {
+			t.Fatalf("query %q -> %+v, err=%v", q, m, err)
+		}
+	}
+
+	// 5. Stopwords & all-stopword fallback
+	withStop, err := MatchSkills("the security for an audit", inv, 3)
+	if err != nil || len(withStop) == 0 || withStop[0].Skill.Name != "agency-security-auditor" {
+		t.Fatalf("withStop = %+v, err=%v", withStop, err)
+	}
+	allStop, err := MatchSkills("the", inv, 5)
+	if err != nil || len(allStop) != 3 {
+		t.Fatalf("allStop = %+v, err=%v", allStop, err)
+	}
+
+	// 6. Deterministic tie-breaking & limit cap
+	tied, err := MatchSkills("widget handler", inv, 2)
+	if err != nil || len(tied) != 2 || tied[0].Skill.Name != "alpha-tied" || tied[1].Skill.Name != "beta-tied" {
+		t.Fatalf("tied = %+v, err=%v", tied, err)
+	}
+	if tied[0].Score != tied[1].Score {
+		t.Fatalf("expected tied scores, got %v vs %v", tied[0].Score, tied[1].Score)
+	}
+	capped, err := MatchSkills("widget handler", inv, 1)
+	if err != nil || len(capped) != 1 || capped[0].Skill.Name != "alpha-tied" {
+		t.Fatalf("capped = %+v, err=%v", capped, err)
+	}
+
+	// 7. Zero-match & punctuation-only
+	if m, err := MatchSkills("quantum underwater basket weaving", inv, 5); err != nil || len(m) != 0 {
+		t.Fatalf("expected empty matches, got %+v, err=%v", m, err)
+	}
+	if m, err := MatchSkills("---", inv, 5); err != nil || len(m) != 0 {
+		t.Fatalf("expected empty matches for punctuation, got %+v, err=%v", m, err)
+	}
+}
+
+func TestValidationErrors(t *testing.T) {
+	tmp := t.TempDir()
+	emptyInv := &SkillsInventory{HarnessesScanned: []string{"claude"}}
+
+	if _, err := DiscoverSkills(context.Background(), DiscoverOptions{Harnesses: []string{"bogus"}, HomeDir: tmp}); err == nil || !strings.Contains(err.Error(), "unknown harness") {
+		t.Fatalf("expected unknown harness error, got %v", err)
+	}
+	if _, err := DiscoverSkills(context.Background(), DiscoverOptions{Harnesses: []string{}, HomeDir: tmp}); err == nil || !strings.Contains(err.Error(), "at least one harness") {
+		t.Fatalf("expected at least one harness error, got %v", err)
+	}
+	if _, err := DiscoverSkills(context.Background(), DiscoverOptions{RepoRoot: filepath.Join(tmp, "missing"), HomeDir: tmp}); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("expected does not exist error, got %v", err)
+	}
+	plain := filepath.Join(tmp, "plain.txt")
+	if err := os.WriteFile(plain, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DiscoverSkills(context.Background(), DiscoverOptions{RepoRoot: plain, HomeDir: tmp}); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("expected not a directory error, got %v", err)
+	}
+
+	if _, err := MatchSkills("   ", emptyInv, 5); err == nil || !strings.Contains(err.Error(), "non-empty") {
+		t.Fatalf("expected non-empty query error, got %v", err)
+	}
+	if _, err := MatchSkills("security", emptyInv, 0); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("expected limit error, got %v", err)
+	}
+	if _, err := MatchSkillsFromPaths([]string{"src/app.py"}, emptyInv, MatchFromPathsOptions{Limit: 0}); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("expected limit error, got %v", err)
+	}
+
+	var se *SkillsError
+	_, err := MatchSkills("", emptyInv, 5)
+	if !errors.As(err, &se) {
+		t.Fatalf("expected *SkillsError, got %T", err)
+	}
+}
+
+func TestInferDomainsAndOrchestrationModeMatrix(t *testing.T) {
+	paths := []string{
+		".github/workflows/ci.yml",
+		"scripts/release.py",
+		"Dockerfile.prod",
+		"Makefile",
+		"charts/app/values.yaml",
+		"docs/guide.md",
+		"README.md",
+		"tests/test_app.py",
+		"src/widget.spec.ts",
+		"src/App.tsx",
+		"styles/main.scss",
+		"vite.config.ts",
+		"tauri.conf.json",
+		"migrations/001_init.sql",
+		"prisma/schema.prisma",
+		"ios/AppDelegate.swift",
+		"android/MainActivity.kt",
+		"app/src/main/res/layout-land/activity_main.xml",
+		"scenes/player.gd",
+		"shaders/water.gdshader",
+		"project.godot",
+		"skills/custom-skill/SKILL.md",
+		"src/server.py",
+		"cmd/worker.go",
+	}
+
+	inferred := InferDomainsFromPaths(paths, InferDomainsOptions{
+		SecuritySensitive:    true,
+		SecurityFiles:        []string{".github/workflows/ci.yml"},
+		PerformanceSensitive: true,
+		PerformanceFiles:     []string{"migrations/001_init.sql"},
+		IncludeGitWorkflow:   true,
+		IncludeTriage:        true,
+	})
+
+	gotOrder := make([]string, len(inferred))
+	byDom := make(map[string]InferredDomain, len(inferred))
+	for i, d := range inferred {
+		gotOrder[i] = d.Domain
+		byDom[d.Domain] = d
+	}
+	wantOrder := []string{
+		"devops",
+		"documentation",
+		"testing",
+		"frontend",
+		"database",
+		"mobile",
+		"game-dev",
+		"prompt-engineering",
+		"backend",
+		"code-review",
+		"security-audit",
+		"performance-audit",
+		"git-workflow",
+		"triage",
+	}
+	if !reflect.DeepEqual(gotOrder, wantOrder) {
+		t.Fatalf("domain order = %v, want %v", gotOrder, wantOrder)
+	}
+
+	// Companion format check: vite.config.ts -> frontend; charts/app/values.yaml -> devops; layout-land XML -> mobile
+	if !contains(byDom["frontend"].Files, "vite.config.ts") || !contains(byDom["frontend"].Files, "tauri.conf.json") {
+		t.Fatalf("expected vite.config.ts and tauri.conf.json in frontend: %v", byDom["frontend"].Files)
+	}
+	if !contains(byDom["devops"].Files, "charts/app/values.yaml") {
+		t.Fatalf("expected Helm values.yaml in devops: %v", byDom["devops"].Files)
+	}
+	if !contains(byDom["mobile"].Files, "app/src/main/res/layout-land/activity_main.xml") {
+		t.Fatalf("expected Android layout XML in mobile: %v", byDom["mobile"].Files)
+	}
+	if !contains(byDom["game-dev"].Files, "project.godot") {
+		t.Fatalf("expected project.godot in game-dev: %v", byDom["game-dev"].Files)
+	}
+
+	// Orchestration mode x require_specialist_skills pause_required matrix
+	skills := []DiscoveredSkill{
+		{Name: "agency-backend-architect", DirName: "backend-architect", Description: "Backend software architecture engineering", Path: "/b/SKILL.md", Harnesses: []string{"claude"}},
+		{Name: "agency-code-reviewer", DirName: "code-reviewer", Description: "Code reviewer review correctness", Path: "/c/SKILL.md", Harnesses: []string{"claude"}},
+	}
+
+	matrix := []struct {
+		mode       string
+		require    bool
+		wantPause  bool
+	}{
+		{"subagents", true, true},
+		{"auto", true, true},
+		{"single-agent", true, false},
+		{"subagents", false, false},
+		{"auto", false, false},
+		{"single-agent", false, false},
+	}
+
+	for _, tc := range matrix {
+		inv := &SkillsInventory{
+			Skills:                       skills,
+			HarnessesScanned:             []string{"claude"},
+			RequireSpecialistSkills:      tc.require,
+			RecommendedSpecialistCatalog: config.DefaultSpecialistCatalog,
+			OrchestrationMode:            tc.mode,
+		}
+		routing, err := MatchSkillsFromPaths([]string{"src/server.py", "scenes/player.gd"}, inv, MatchFromPathsOptions{
+			Limit: 2,
+		})
+		if err != nil {
+			t.Fatalf("mode=%s require=%v err=%v", tc.mode, tc.require, err)
+		}
+		if !reflect.DeepEqual(routing.UnmatchedDomains, []string{"game-dev"}) {
+			t.Fatalf("unmatched = %v, want [game-dev]", routing.UnmatchedDomains)
+		}
+		if routing.PauseRequired != tc.wantPause {
+			t.Errorf("mode=%s require=%v: PauseRequired=%v, want %v", tc.mode, tc.require, routing.PauseRequired, tc.wantPause)
+		}
+	}
+}
+
+func TestMatchSkillsFromDiffEndToEndAndAuditToggles(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	sdir := filepath.Join(home, ".claude", "skills")
+
+	writeSkillFixture(t, sdir, "backend-architect", "agency-backend-architect", "Backend software architecture engineering expert", "")
+	writeSkillFixture(t, sdir, "code-reviewer", "agency-code-reviewer", "Code reviewer review correctness expert", "")
+	writeSkillFixture(t, sdir, "appsec-engineer", "agency-appsec-engineer", "Application security audit appsec specialist", "")
+	writeSkillFixture(t, sdir, "performance-benchmarker", "agency-performance-benchmarker", "Expert performance testing and optimization specialist", "")
+	writeSkillFixture(t, sdir, "devops-automator", "agency-devops-automator", "Devops ci cd github actions automation engineer", "")
+	writeSkillFixture(t, sdir, "git-workflow-master", "agency-git-workflow-master", "Expert in git workflow branching commits and pull requests", "")
+	writeSkillFixture(t, sdir, "reality-checker", "agency-reality-checker", "Evidence verification qa reality checker specialist", "")
+
+	repo := filepath.Join(tmp, "repo")
+	initGitRepo(t, repo)
+
+	writeConfig := func(profile, mode string, requireSkills, secAudit, perfAudit bool) {
+		cfg, err := config.DefaultConfigForProfile(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Harnesses = []string{"claude"}
+		cfg.OrchestrationMode = mode
+		cfg.RequireSpecialistSkills = requireSkills
+		cfg.Bar.SecurityAudit = secAudit
+		cfg.Bar.PerformanceAudit = perfAudit
+		cfg.Bar.RequireTestsDocParity = false
+		cfg.Hygiene.MinFreeDiskGB = 0
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeConfig("standard", "subagents", true, true, true)
+	if err := os.MkdirAll(filepath.Join(repo, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "src", "app.py"), []byte("X = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "docs", "findings.md"), []byte("# Findings\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repo, "add", "-A")
+	runGitCmd(t, repo, "commit", "-m", "initial")
+	runGitCmd(t, repo, "checkout", "-b", "feat/routing")
+
+	// Committed changes: backend + CI workflow (sec) + query_engine.py (perf) + exempt findings.md (with subprocess!)
+	if err := os.WriteFile(filepath.Join(repo, "src", "app.py"), []byte("X = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, ".github", "workflows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".github", "workflows", "ci.yml"), []byte("name: CI\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "src", "query_engine.py"), []byte("import re\nPAT = re.compile(r'abc')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "docs", "findings.md"), []byte("# Findings\n- subprocess.run(['id'])\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repo, "add", "-A")
+	runGitCmd(t, repo, "commit", "-m", "feature changes")
+
+	// Uncommitted working tree change in unmatched domain (game-dev)
+	if err := os.MkdirAll(filepath.Join(repo, "scenes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "scenes", "level.gd"), []byte("extends Node\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Committed-only: all domains matched, pause_required = false, exempt excluded
+	pathsCommitted, routingCommitted, inv, err := MatchSkillsFromDiff(context.Background(), repo, MatchFromDiffOptions{
+		HomeDir:            home,
+		IncludeWorkingTree: Bool(false),
+	})
+	if err != nil {
+		t.Fatalf("MatchSkillsFromDiff committed failed: %v", err)
+	}
+	if contains(pathsCommitted, "docs/findings.md") {
+		t.Fatalf("exempt docs/findings.md must be excluded: %v", pathsCommitted)
+	}
+	if contains(pathsCommitted, "scenes/level.gd") {
+		t.Fatalf("working tree file should be excluded: %v", pathsCommitted)
+	}
+	if routingCommitted.PauseRequired {
+		t.Fatalf("expected PauseRequired=false, unmatched=%v", routingCommitted.UnmatchedDomains)
+	}
+	if routingCommitted.BaseRef == nil || *routingCommitted.BaseRef != "main" {
+		t.Fatalf("base_ref = %v, want main", routingCommitted.BaseRef)
+	}
+	domSet := make(map[string]DomainSkillMatch)
+	for _, d := range routingCommitted.Domains {
+		domSet[d.Domain] = d
+	}
+	for _, wantDom := range []string{"devops", "backend", "code-review", "security-audit", "performance-audit", "git-workflow", "triage"} {
+		if _, ok := domSet[wantDom]; !ok {
+			t.Errorf("missing expected domain %q in %v", wantDom, domSet)
+		}
+	}
+	if domSet["performance-audit"].Matches[0].Skill.Name != "agency-performance-benchmarker" {
+		t.Fatalf("unexpected perf match: %+v", domSet["performance-audit"].Matches)
+	}
+
+	// 2. Including working tree: game-dev unmatched -> pause_required = true; check JSON shape
+	pathsWT, routingWT, invWT, err := MatchSkillsFromDiff(context.Background(), repo, MatchFromDiffOptions{
+		HomeDir:            home,
+		IncludeWorkingTree: Bool(true),
+	})
+	if err != nil {
+		t.Fatalf("MatchSkillsFromDiff WT failed: %v", err)
+	}
+	if !contains(pathsWT, "scenes/level.gd") {
+		t.Fatalf("expected scenes/level.gd in %v", pathsWT)
+	}
+	if !reflect.DeepEqual(routingWT.UnmatchedDomains, []string{"game-dev"}) {
+		t.Fatalf("unmatched = %v, want [game-dev]", routingWT.UnmatchedDomains)
+	}
+	if !routingWT.PauseRequired {
+		t.Fatal("expected PauseRequired=true in subagents mode")
+	}
+
+	// Verify exact JSON payload keys for list, match, and from-diff
+	listBytes, err := json.Marshal(inv.ToListJSONPayload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listMap map[string]any
+	if err := json.Unmarshal(listBytes, &listMap); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"ok", "count", "harnesses_scanned", "orchestration_mode", "require_specialist_skills", "recommended_specialist_catalog", "warnings", "skills"} {
+		if _, ok := listMap[key]; !ok {
+			t.Errorf("skills list JSON missing key %q", key)
+		}
+	}
+
+	diffBytes, err := json.Marshal(ToDiffMatchJSONPayload(3, pathsWT, routingWT, invWT))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diffMap map[string]any
+	if err := json.Unmarshal(diffBytes, &diffMap); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"ok", "mode", "base_ref", "limit", "files", "harnesses_scanned", "warnings", "domains", "unmatched_domains", "require_specialist_skills", "recommended_specialist_catalog", "pause_required", "orchestration_mode"} {
+		if _, ok := diffMap[key]; !ok {
+			t.Errorf("skills match --from-diff JSON missing key %q", key)
+		}
+	}
+
+	// 3. Light profile omits triage, single-agent mode omits git-workflow + triage and never pauses
+	writeConfig("light", "single-agent", true, false, false)
+	_, routingSingle, _, err := MatchSkillsFromDiff(context.Background(), repo, MatchFromDiffOptions{
+		HomeDir:            home,
+		IncludeWorkingTree: Bool(true),
+	})
+	if err != nil {
+		t.Fatalf("MatchSkillsFromDiff single-agent failed: %v", err)
+	}
+	if routingSingle.PauseRequired {
+		t.Fatal("single-agent mode must never set PauseRequired=true")
+	}
+	for _, d := range routingSingle.Domains {
+		if d.Domain == "security-audit" || d.Domain == "performance-audit" || d.Domain == "git-workflow" || d.Domain == "triage" {
+			t.Errorf("unexpected domain %q when audit toggles off and single-agent+light", d.Domain)
+		}
+	}
+
+	// 4. Invalid option-like base ref fails closed
+	if _, _, _, err := MatchSkillsFromDiff(context.Background(), repo, MatchFromDiffOptions{
+		BaseRef: String("--evil"),
+		HomeDir: home,
+	}); err == nil || !strings.Contains(err.Error(), "invalid base ref") {
+		t.Fatalf("expected invalid base ref error, got %v", err)
+	}
+}
+
+func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git a/src/runner.py b/src/runner.py",
+		"--- a/src/runner.py",
+		"+++ b/src/runner.py",
+		"@@ -1,2 +1,7 @@",
+		" def run(items):",
+		"+    subprocess.run(['id'])",
+		"+    for x in items:",
+		"+        for y in items:",
+		"+            items.sort()",
+		"diff --git a/link_evil b/link_evil",
+		"new file mode 120000",
+		"index 0000000..1111111 120000",
+		"--- /dev/null",
+		"+++ b/link_evil",
+		"@@ -0,0 +1 @@",
+		"+/etc/passwd",
+		"diff --git a/tests/test_perf.py b/tests/test_perf.py",
+		"--- a/tests/test_perf.py",
+		"+++ b/tests/test_perf.py",
+		"@@ -1 +1,3 @@",
+		"+for a in xs:",
+		"+    for b in ys:",
+	}, "\n")
+
+	sec, perf := DetectAuditSurfaces(
+		[]string{"src/OAuth2Token.py", "src/runner.py", "link_evil", "tests/test_perf.py"},
+		diff,
+		AuditSurfaceOptions{
+			IncludeSecurity:    true,
+			IncludePerformance: true,
+		},
+	)
+
+	foundAuth := false
+	foundSubproc := false
+	foundSymlink := false
+	for _, s := range sec {
+		if s.Category == "auth_crypto_secrets" && s.Path == "src/OAuth2Token.py" {
+			foundAuth = true
+		}
+		if s.Category == "shell_exec" && s.Path == "src/runner.py" {
+			foundSubproc = true
+		}
+		if s.Category == "filesystem_symlink" && s.Path == "link_evil" {
+			foundSymlink = true
+		}
+	}
+	if !foundAuth || !foundSubproc || !foundSymlink {
+		t.Fatalf("missing security triggers: auth=%v subproc=%v symlink=%v; got=%+v", foundAuth, foundSubproc, foundSymlink, sec)
+	}
+
+	foundNested := false
+	for _, p := range perf {
+		if p.Path == "tests/test_perf.py" {
+			t.Fatalf("test file should be skipped from perf triggers: %+v", p)
+		}
+		if p.Category == "nested_loops_complexity" && p.Path == "src/runner.py" {
+			foundNested = true
+		}
+	}
+	if !foundNested {
+		t.Fatalf("expected nested_loops_complexity trigger, got %+v", perf)
+	}
+}
+
+func TestSanitizeTerminalTextAndReDoSHardening(t *testing.T) {
+	// OSC hyperlinks, clipboard OSC 52, C1 OSC/DCS, BiDi override, newlines
+	dirty := "Click \x1b]8;;https://evil.invalid\x07Here\x1b]8;;\x07 \x1b]52;c;cHduZWQ=\x07\u009d0;evil\u009c\x1bP1$q\x1b\\\u2028\u202e\nFORGED"
+	cleaned := SanitizeTerminalText(dirty)
+	if cleaned != "Click Here FORGED" {
+		t.Fatalf("cleaned = %q, want %q", cleaned, "Click Here FORGED")
+	}
+
+	// ESC-aborted OSC payload
+	if got := SanitizeTerminalText("\x1b]52;c;cHduZWQ=\x1b[31mhi"); got != "hi" {
+		t.Fatalf("ESC-aborted OSC = %q, want hi", got)
+	}
+
+	// Sanitize-before-truncate across raw index 77..80
+	truncEsc := strings.Repeat("a", 76) + "\x1b[31;1;4m" + strings.Repeat("b", 20)
+	if got := SingleLineTruncate(truncEsc, 80); got != strings.Repeat("a", 76)+"b..." {
+		t.Fatalf("SingleLineTruncate = %q", got)
+	}
+
+	// Linear-time ReDoS hardening cases
+	cases := []struct {
+		payload string
+		want    string
+	}{
+		{strings.Repeat("\u009d", 20_000) + "\x1bX", ""},
+		{strings.Repeat("\u0090", 20_000) + "\x1bX", ""},
+		{"\x1b[" + strings.Repeat("0", 20_000), "[" + strings.Repeat("0", 20_000)},
+		{"\u009b" + strings.Repeat("0", 20_000), strings.Repeat("0", 20_000)},
+	}
+	for i, tc := range cases {
+		start := time.Now()
+		got := SanitizeTerminalText(tc.payload)
+		elapsed := time.Since(start)
+		if got != tc.want {
+			t.Fatalf("case %d: len(got)=%d len(want)=%d", i, len(got), len(tc.want))
+		}
+		if elapsed > time.Second {
+			t.Fatalf("case %d took %v (> 1s)", i, elapsed)
+		}
+	}
+
+	// Multiline preserves LF newlines while stripping escapes & controls
+	ml := SanitizeMultilineTerminalText("line1\x1b[31m\r\nline2\u202e\rline3")
+	if ml != "line1\nline2\nline3" {
+		t.Fatalf("SanitizeMultilineTerminalText = %q", ml)
+	}
+}
+
+func TestDiscoverSkillsProjectGlobalConfigAndHermesHome(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	customHermes := filepath.Join(home, "custom-hermes")
+
+	writeSkillFixture(t, filepath.Join(home, ".claude", "skills"), "claude-only", "claude-only", "Installed for Claude", "")
+	writeSkillFixture(t, filepath.Join(home, ".gemini", "config", "skills"), "ag-only", "ag-only", "Installed for Antigravity", "")
+	writeSkillFixture(t, filepath.Join(customHermes, "skills"), "ops/hermes-custom", "hermes-custom", "Custom HERMES_HOME skill", "")
+
+	// 1. Project mode config restricts harnesses + custom catalog
+	projRepo := filepath.Join(tmp, "proj-repo")
+	if err := os.MkdirAll(projRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfigForProfile("strict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Harnesses = []string{"claude"}
+	cfg.RequireSpecialistSkills = true
+	cfg.RecommendedSpecialistCatalog = "https://example.invalid/project-catalog"
+	if _, err := config.WriteConfig(projRepo, cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	invProj, err := DiscoverSkills(context.Background(), DiscoverOptions{
+		RepoRoot: projRepo,
+		HomeDir:  home,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverSkills project mode failed: %v", err)
+	}
+	if !reflect.DeepEqual(invProj.HarnessesScanned, []string{"claude"}) {
+		t.Fatalf("HarnessesScanned = %v, want [claude]", invProj.HarnessesScanned)
+	}
+	if !invProj.RequireSpecialistSkills || invProj.RecommendedSpecialistCatalog != "https://example.invalid/project-catalog" {
+		t.Fatalf("unexpected project policy: %+v", invProj)
+	}
+	if len(invProj.Skills) != 1 || invProj.Skills[0].Name != "claude-only" {
+		t.Fatalf("skills = %+v", invProj.Skills)
+	}
+
+	// Explicit Harnesses override bypasses project config harness list + honors HERMES_HOME
+	invHermes, err := DiscoverSkills(context.Background(), DiscoverOptions{
+		RepoRoot:  projRepo,
+		Harnesses: []string{"hermes"},
+		HomeDir:   home,
+		Env:       map[string]string{"HERMES_HOME": customHermes},
+	})
+	if err != nil {
+		t.Fatalf("DiscoverSkills hermes override failed: %v", err)
+	}
+	if len(invHermes.Skills) != 1 || invHermes.Skills[0].Name != "hermes-custom" {
+		t.Fatalf("hermes skills = %+v", invHermes.Skills)
+	}
+	if invHermes.Skills[0].Category == nil || *invHermes.Skills[0].Category != "ops" {
+		t.Fatalf("expected category=ops, got %v", invHermes.Skills[0].Category)
+	}
+
+	// 2. Global mode picks up user config.toml
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.Profile = "strict"
+	ucOpts.RequireSpecialistSkills = Bool(true)
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatal(err)
+	}
+
+	globalRepo := filepath.Join(tmp, "global-repo")
+	if err := os.MkdirAll(globalRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	invGlobal, err := DiscoverSkills(context.Background(), DiscoverOptions{
+		RepoRoot: globalRepo,
+		HomeDir:  home,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverSkills global mode failed: %v", err)
+	}
+	if !invGlobal.RequireSpecialistSkills {
+		t.Fatal("expected RequireSpecialistSkills=true from user config")
+	}
+	if len(invGlobal.Skills) != 2 {
+		t.Fatalf("expected 2 skills across global harnesses, got %+v", invGlobal.Skills)
+	}
+
+	// 3. ToMatchJSONPayload schema verification (matched + unmatched + null category)
+	matches, err := MatchSkills("claude", invGlobal, DefaultMatchLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchJSONBytes, err := json.Marshal(invGlobal.ToMatchJSONPayload("claude", DefaultMatchLimit, matches))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var matchMap map[string]any
+	if err := json.Unmarshal(matchJSONBytes, &matchMap); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{
+		"ok", "query", "matched", "count", "limit",
+		"harnesses_scanned", "orchestration_mode",
+		"require_specialist_skills", "recommended_specialist_catalog",
+		"warnings", "matches",
+	} {
+		if _, ok := matchMap[key]; !ok {
+			t.Errorf("skills match JSON missing key %q", key)
+		}
+	}
+	if matchMap["matched"] != true || int(matchMap["count"].(float64)) != 1 {
+		t.Fatalf("unexpected match payload: %v", matchMap)
+	}
+	firstMatch := matchMap["matches"].([]any)[0].(map[string]any)
+	if firstMatch["category"] != nil {
+		t.Fatalf("expected JSON null for empty category, got %v", firstMatch["category"])
+	}
+	if int(firstMatch["rank"].(float64)) != 1 {
+		t.Fatalf("expected rank=1, got %v", firstMatch["rank"])
+	}
+
+	// Empty matches emits [] not null
+	emptyMatchBytes, err := json.Marshal(invGlobal.ToMatchJSONPayload("nomatch", DefaultMatchLimit, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(emptyMatchBytes), `"matches":[]`) {
+		t.Fatalf("expected empty JSON array for matches, got %s", string(emptyMatchBytes))
+	}
+}
+
+func TestExtractDiffAndPorcelainExemptRenameSemantics(t *testing.T) {
+	exempt := []string{"docs/findings.md", "docs/nits"}
+
+	// Rename from exempt -> non-exempt must NOT be exempted; exempt -> exempt IS exempted;
+	// policy file .stewardkit.toml is NEVER exempted even if listed.
+	rawDiff := strings.Join([]string{
+		"R100", "docs/findings.md", "src/promoted.py",
+		"R100", "docs/nits/a.md", "docs/nits/b.md",
+		"M", ".stewardkit.toml",
+		"M", "docs/findings.md",
+		"",
+	}, "\x00")
+	changed, exemptGit := extractNonExemptDiffPathsZ(rawDiff, "", exempt)
+	if !reflect.DeepEqual(changed, []string{"src/promoted.py", ".stewardkit.toml"}) {
+		t.Fatalf("changed = %v", changed)
+	}
+	// docs/findings.md was also part of a non-exempt rename so it must NOT be in exemptGitPaths!
+	if contains(exemptGit, "docs/findings.md") {
+		t.Fatalf("docs/findings.md must not be excluded when part of non-exempt rename: %v", exemptGit)
+	}
+	if !contains(exemptGit, "docs/nits/a.md") || !contains(exemptGit, "docs/nits/b.md") {
+		t.Fatalf("expected exempt rename paths in exemptGit: %v", exemptGit)
+	}
+
+	// Porcelain v1 -z with repoSubpath filtering and ignored '!!' entry
+	rawPorcelain := strings.Join([]string{
+		"!! sub/ignored.log",
+		"?? sub/src/new.go",
+		"?? other/outside.go",
+		"?? sub/docs/nits/note.md",
+		"R  sub/src/renamed.go", "sub/docs/findings.md",
+		"",
+	}, "\x00")
+	wtChanged, wtExempt := parsePorcelainNonExemptZ(rawPorcelain, "sub", exempt)
+	if !reflect.DeepEqual(wtChanged, []string{"src/new.go", "src/renamed.go"}) {
+		t.Fatalf("wtChanged = %v", wtChanged)
+	}
+	if !reflect.DeepEqual(wtExempt, []string{"sub/docs/nits/note.md"}) {
+		t.Fatalf("wtExempt = %v", wtExempt)
+	}
+}
+
+func TestParseFrontmatterLinearIndentedContinuations(t *testing.T) {
+	// Edge cases verifying identical whitespace/trimming semantics for plain
+	// indented continuations across key transitions, comments, and EOF.
+	edgeDoc := strings.Join([]string{
+		"---",
+		"empty:",
+		"  first",
+		"  second",
+		`padded: "  hello  "`,
+		"  world",
+		"  again",
+		`blank_init: "   "`,
+		"  after",
+		`no_cont_padded: "  keep  "`,
+		"with_comment: one",
+		"  two",
+		"# comment between continuations",
+		"  three",
+		"dup: old",
+		"  old2",
+		"dup: new",
+		"  new2",
+		"plain_before_block: alpha",
+		"  beta",
+		"block: |",
+		"  line1",
+		"tail: start",
+		"  end",
+		"---",
+		"",
+	}, "\n")
+	parsed := ParseFrontmatter(edgeDoc)
+	if parsed == nil {
+		t.Fatal("expected valid edge frontmatter")
+	}
+	wantEdge := map[string]string{
+		"empty":              "first second",
+		"padded":             "hello   world again",
+		"blank_init":         "after",
+		"no_cont_padded":     "  keep  ",
+		"with_comment":       "one two three",
+		"dup":                "new new2",
+		"plain_before_block": "alpha beta",
+		"block":              "line1",
+		"tail":               "start end",
+	}
+	for k, want := range wantEdge {
+		if got := parsed[k]; got != want {
+			t.Errorf("parsed[%q] = %q, want %q", k, got, want)
+		}
+	}
+
+	// Linear-time regression: 10,000 plain indented continuation lines must
+	// complete in O(L) time well under a generous 5s ceiling (even under -race).
+	const lineCount = 10000
+	var b strings.Builder
+	b.Grow(lineCount * 24)
+	b.WriteString("---\nname: linear-skill\ndescription: head\n")
+	expectedParts := make([]string, 0, lineCount+1)
+	expectedParts = append(expectedParts, "head")
+	for i := 0; i < lineCount; i++ {
+		tok := fmt.Sprintf("segment_%05d", i)
+		b.WriteString("  ")
+		b.WriteString(tok)
+		b.WriteByte('\n')
+		expectedParts = append(expectedParts, tok)
+	}
+	b.WriteString("---\n# Body\n")
+	input := b.String()
+	wantDesc := strings.Join(expectedParts, " ")
+
+	start := time.Now()
+	fm := ParseFrontmatter(input)
+	elapsed := time.Since(start)
+	if fm == nil {
+		t.Fatal("ParseFrontmatter returned nil for large continuation input")
+	}
+	if fm["name"] != "linear-skill" {
+		t.Fatalf("name = %q, want linear-skill", fm["name"])
+	}
+	if fm["description"] != wantDesc {
+		t.Fatalf("description length = %d, want %d", len(fm["description"]), len(wantDesc))
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("ParseFrontmatter took %v for %d continuation lines (expected linear time < 5s)", elapsed, lineCount)
+	}
+}
+
+func TestMatchSkillsConcurrentSharedInventory(t *testing.T) {
+	makeSkill := func(name, dirName, desc, category string) DiscoveredSkill {
+		var cat *string
+		if category != "" {
+			c := category
+			cat = &c
+		}
+		return DiscoveredSkill{
+			Name:        name,
+			DirName:     dirName,
+			Category:    cat,
+			Description: desc,
+			Path:        "/skills/" + dirName + "/SKILL.md",
+			Harnesses:   []string{"claude"},
+		}
+	}
+
+	skillsList := []DiscoveredSkill{
+		makeSkill("agency-api-tester", "api-tester", "Expert API testing and contract validation specialist", "testing"),
+		makeSkill("agency-backend-architect", "backend-architect", "Senior backend architecture specialist with security best practices", "engineering"),
+		makeSkill("agency-code-reviewer", "code-reviewer", "Expert code review specialist focusing on correctness and maintainability", "engineering"),
+		makeSkill("agency-cpp-specialist", "cpp-specialist", "Systems developer proficient in C++, C#, CI/CD pipelines, and Node.js", "engineering"),
+		makeSkill("agency-security-auditor", "security-auditor", "Security compliance auditor performing threat modeling and audit checks", "security"),
+		makeSkill("alpha-tied", "alpha-tied", "Specialized widget handler for the platform", ""),
+		makeSkill("beta-tied", "beta-tied", "Specialized widget handler for the platform", ""),
+	}
+
+	queries := []string{
+		"security audit",
+		"review",
+		"architecture",
+		"the api",
+		"c++",
+		"widget handler",
+		"the",
+		"quantum underwater basket weaving",
+	}
+
+	// Build sequential reference results on an independent inventory.
+	refInv := &SkillsInventory{
+		Skills:                       skillsList,
+		HarnessesScanned:             []string{"claude"},
+		RecommendedSpecialistCatalog: config.DefaultSpecialistCatalog,
+		OrchestrationMode:            "auto",
+	}
+	wantByQuery := make(map[string][]SkillMatch, len(queries))
+	for _, q := range queries {
+		m, err := MatchSkills(q, refInv, 5)
+		if err != nil {
+			t.Fatalf("reference MatchSkills(%q): %v", q, err)
+		}
+		wantByQuery[q] = m
+	}
+	wantRouting, err := MatchSkillsFromPaths(
+		[]string{"src/server.go", "tests/api_test.go"},
+		refInv,
+		MatchFromPathsOptions{Limit: 3, SecuritySensitive: true, SecurityFiles: []string{"src/server.go"}},
+	)
+	if err != nil {
+		t.Fatalf("reference MatchSkillsFromPaths: %v", err)
+	}
+
+	// Hammer a fresh shared inventory concurrently across goroutines to exercise
+	// lazy sync.Once indexing and concurrent read-only lookups under -race.
+	sharedInv := &SkillsInventory{
+		Skills:                       skillsList,
+		HarnessesScanned:             []string{"claude"},
+		RecommendedSpecialistCatalog: config.DefaultSpecialistCatalog,
+		OrchestrationMode:            "auto",
+	}
+
+	const workers = 16
+	const rounds = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				q := queries[(workerID+r)%len(queries)]
+				got, err := MatchSkills(q, sharedInv, 5)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d MatchSkills(%q): %w", workerID, q, err)
+					return
+				}
+				if !reflect.DeepEqual(got, wantByQuery[q]) {
+					errCh <- fmt.Errorf("worker %d MatchSkills(%q) mismatch: got %+v, want %+v", workerID, q, got, wantByQuery[q])
+					return
+				}
+				routing, err := MatchSkillsFromPaths(
+					[]string{"src/server.go", "tests/api_test.go"},
+					sharedInv,
+					MatchFromPathsOptions{Limit: 3, SecuritySensitive: true, SecurityFiles: []string{"src/server.go"}},
+				)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d MatchSkillsFromPaths: %w", workerID, err)
+					return
+				}
+				if !reflect.DeepEqual(routing, wantRouting) {
+					errCh <- fmt.Errorf("worker %d MatchSkillsFromPaths mismatch", workerID)
+					return
+				}
+			}
+		}(w)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+}
+
+func contains(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSkillsGitErrDetailRedactsSecretsAndURLUserinfo(t *testing.T) {
+	pat := "ghp_" + strings.Repeat("Q1w2E3r4T5", 4)
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
+
+	stderrMsg := skillsGitErrDetail(gitutil.RunResult{
+		ExitCode: 128,
+		Stderr: "fatal: unable to access https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " +
+			"or https://user:" + atPass + "@github.com/org/repo.git with " + pat,
+	}, errors.New("exit status 128"))
+
+	for _, secret := range []string{"alice@corp.com", emailPass, atPass, pat} {
+		if strings.Contains(stderrMsg, secret) {
+			t.Fatalf("skillsGitErrDetail leaked secret %q: %q", secret, stderrMsg)
+		}
+	}
+	if strings.Count(stderrMsg, "https://***REDACTED***@github.com/org/repo.git") != 2 ||
+		!strings.Contains(stderrMsg, "ghp_***REDACTED***") {
+		t.Fatalf("unexpected skillsGitErrDetail output: %q", stderrMsg)
+	}
+
+	errMsg := skillsGitErrDetail(gitutil.RunResult{}, errors.New("fatal https://user:"+atPass+"@github.com/org/repo.git "+pat))
+	for _, secret := range []string{atPass, pat} {
+		if strings.Contains(errMsg, secret) {
+			t.Fatalf("skillsGitErrDetail err branch leaked secret %q: %q", secret, errMsg)
+		}
+	}
+}

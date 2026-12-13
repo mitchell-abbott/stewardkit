@@ -30,6 +30,9 @@ func (a *App) newUserConfigCommand() *cobra.Command {
 	return cmd
 }
 
+// resolveHomeFlag resolves an explicit --home directory while preserving
+// Stage 1/4 fail-closed protection against lexical ".." collapse over dangling
+// symlinks or nonexistent ancestors (and symlink cycles).
 func resolveHomeFlag(homeFlag string) (string, error) {
 	if homeFlag == "" {
 		return "", nil
@@ -39,6 +42,21 @@ func resolveHomeFlag(homeFlag string) (string, error) {
 		return "", err
 	}
 	return fsutil.ResolveDirStrictCycles(expanded)
+}
+
+// resolvePathFlag resolves an arbitrary path flag (such as --kit-root) via
+// ExpandUser + ResolvePathStrictCycles so regular files and broken symlinks
+// reach downstream validation (e.g., doctor's kit_manifests FAIL check) while
+// symlink cycles still fail closed.
+func resolvePathFlag(pathFlag string) (string, error) {
+	if pathFlag == "" {
+		return "", nil
+	}
+	expanded, err := config.ExpandUser(pathFlag)
+	if err != nil {
+		return "", err
+	}
+	return fsutil.ResolvePathStrictCycles(expanded)
 }
 
 func resolveUserConfigTarget(target string) (string, error) {

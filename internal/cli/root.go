@@ -88,8 +88,16 @@ func (a *App) NewRootCommand() *cobra.Command {
 		a.newUserConfigCommand(),
 		a.newScaffoldCICommand(),
 		a.newSyncCommand(),
+		a.newUninstallRepoCommand(),
 		a.newCheckTestsCommand(),
 		a.newCheckBarCommand(),
+		a.newNitsCommand(),
+		a.newFindingsCommand(),
+		a.newDoctorCommand(),
+		a.newSweepPrepCommand(),
+		a.newSkillsCommand(),
+		a.newCheckDeliveryCommand(),
+		a.newCleanupCommand(),
 	)
 	return root
 }

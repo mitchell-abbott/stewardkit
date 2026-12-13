@@ -8,7 +8,6 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
-	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
@@ -46,17 +45,9 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 				repoArg = args[0]
 			}
 
-			var homeDir string
-			if homeFlag != "" {
-				expanded, err := config.ExpandUser(homeFlag)
-				if err != nil {
-					return a.emitError("check-bar", err, asJSON)
-				}
-				resolvedHome, err := fsutil.ResolveDirStrictCycles(expanded)
-				if err != nil {
-					return a.emitError("check-bar", err, asJSON)
-				}
-				homeDir = resolvedHome
+			homeDir, err := resolveHomeFlag(homeFlag)
+			if err != nil {
+				return a.emitError("check-bar", err, asJSON)
 			}
 
 			repo, err := config.FindRepoRoot(repoArg)
