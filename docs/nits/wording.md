@@ -6,3 +6,4 @@ Optional prose, comments, and phrasing polish outside **The Bar** (sweep-exempt;
 | --- | --- | --- | --- |
 | `Open` |  | `docs/configuration.md:41` | Reconcile the `doctor` check-count phrasing between the command overview and diagnostics table heading (Stage 6 R1 Code nit). (feat/go-v1-cutover-and-distribution, logged Dec 13, 2026, 3:19 PM CST) |
 | `Open` |  | `docs/intent.md:20` | Align boolean casing on `pause_required` with lowercase TOML/JSON style on next owner-approved intent edit (Stage 6 R1 Code nit). (feat/go-v1-cutover-and-distribution, logged Dec 13, 2026, 3:19 PM CST) |
+| `Open` |  | `docs/how-it-works.md:381` | Reorder the `commit-bump` summary bullet clauses to mirror exact workflow step chronology (Stage 6 R2 Code nit). (feat/go-v1-cutover-and-distribution, logged Dec 13, 2026, 3:40 PM CST) |

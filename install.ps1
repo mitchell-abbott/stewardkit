@@ -166,6 +166,7 @@ function Invoke-HttpsRequestOnce {
     if ($PSVersionTable.PSVersion.Major -ge 7) {
         $handler = $null
         $client = $null
+        $cts = $null
         try {
             $handler = New-Object System.Net.Http.HttpClientHandler
             $handler.AllowAutoRedirect = $false
@@ -176,7 +177,8 @@ function Invoke-HttpsRequestOnce {
             $handler.SslProtocols = $sslProtocols
 
             $client = New-Object System.Net.Http.HttpClient($handler)
-            $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+            $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+            $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($TimeoutSec))
 
             $httpGetMethod = New-Object System.Net.Http.HttpMethod('GET')
             $headersReadOption = [Enum]::Parse(('System.Net.Http.HttpCompletionOption' -as [type]), 'ResponseHeadersRead')
@@ -192,7 +194,8 @@ function Invoke-HttpsRequestOnce {
 
                     $response = $client.SendAsync(
                         $request,
-                        $headersReadOption
+                        $headersReadOption,
+                        $cts.Token
                     ).GetAwaiter().GetResult()
                     $statusCode = [int]$response.StatusCode
 
@@ -220,7 +223,7 @@ function Invoke-HttpsRequestOnce {
                                     [System.IO.FileAccess]::Write,
                                     [System.IO.FileShare]::None
                                 )
-                                $inStream.CopyTo($outStream)
+                                $inStream.CopyToAsync($outStream, 81920, $cts.Token).GetAwaiter().GetResult()
                                 $outStream.Flush()
                             } finally {
                                 if ($null -ne $outStream) { $outStream.Dispose() }
@@ -228,8 +231,25 @@ function Invoke-HttpsRequestOnce {
                             }
                             return @{ Outcome = 'OK'; Text = '' }
                         }
-                        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-                        return @{ Outcome = 'OK'; Text = $text }
+                        $inStream = $null
+                        $memStream = $null
+                        try {
+                            $inStream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                            $memStream = New-Object System.IO.MemoryStream
+                            $inStream.CopyToAsync($memStream, 81920, $cts.Token).GetAwaiter().GetResult()
+                            $memStream.Position = 0
+                            $reader = $null
+                            try {
+                                $reader = New-Object System.IO.StreamReader($memStream, [System.Text.Encoding]::UTF8, $true)
+                                $text = $reader.ReadToEnd()
+                                return @{ Outcome = 'OK'; Text = $text }
+                            } finally {
+                                if ($null -ne $reader) { $reader.Dispose() }
+                            }
+                        } finally {
+                            if ($null -ne $memStream) { $memStream.Dispose() }
+                            if ($null -ne $inStream) { $inStream.Dispose() }
+                        }
                     }
 
                     if ($statusCode -ge 500 -and $statusCode -le 599) {
@@ -248,6 +268,7 @@ function Invoke-HttpsRequestOnce {
                 }
             }
         } finally {
+            if ($null -ne $cts) { $cts.Dispose() }
             if ($null -ne $client) { $client.Dispose() }
             if ($null -ne $handler) { $handler.Dispose() }
         }
