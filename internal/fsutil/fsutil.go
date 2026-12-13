@@ -54,6 +54,10 @@ func validateRawPath(rawPath string) error {
 	return nil
 }
 
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
 // IsAnchoredPath reports whether raw is absolute, rooted, drive-relative, or UNC
 // on POSIX or Windows.
 func IsAnchoredPath(raw string) bool {
@@ -67,7 +71,7 @@ func IsAnchoredPath(raw string) bool {
 		return true
 	}
 	// Detect Windows drive letters (e.g. "C:foo" or "C:\foo") even on POSIX hosts.
-	if len(raw) >= 2 && raw[1] == ':' && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) {
+	if len(raw) >= 2 && raw[1] == ':' && isASCIIAlpha(raw[0]) {
 		return true
 	}
 	return false
@@ -283,6 +287,14 @@ func ResolvePathStrictCycles(targetPath string) (string, error) {
 	return resolvePathStrictCycles(targetPath, false)
 }
 
+// ResolveDirStrictCycles canonicalizes a directory path while failing closed on
+// symlink cycles, dangling symlink ancestors, non-directory ancestors, and
+// non-existent intermediate segments traversed before "..", preserving raw ".."
+// segments before symlink traversal.
+func ResolveDirStrictCycles(path string) (string, error) {
+	return resolvePathStrictCycles(path, true)
+}
+
 func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (string, error) {
 	if err := validateRawPath(targetPath); err != nil {
 		return "", err
@@ -295,6 +307,18 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 		}
 		resolved, evalErr := filepath.EvalSymlinks(absPath)
 		if evalErr == nil {
+			if failOnDanglingSymlink {
+				info, statErr := os.Stat(resolved)
+				if statErr != nil {
+					if isSymlinkLoopErr(statErr) {
+						return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+					}
+					return "", statErr
+				}
+				if !info.IsDir() {
+					return "", fmt.Errorf("parent path is not a directory: %s", resolved)
+				}
+			}
 			return filepath.Clean(resolved), nil
 		}
 		if isSymlinkLoopErr(evalErr) {
@@ -313,6 +337,18 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 				continue
 			}
 			if part == ".." {
+				if failOnDanglingSymlink {
+					info, statErr := os.Stat(current)
+					if statErr != nil {
+						if isSymlinkLoopErr(statErr) {
+							return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+						}
+						return "", fmt.Errorf("resolve parent %s: %w", current, statErr)
+					}
+					if !info.IsDir() {
+						return "", fmt.Errorf("parent path is not a directory: %s", current)
+					}
+				}
 				current = filepath.Dir(current)
 				continue
 			}
@@ -321,6 +357,9 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 			if statErr != nil {
 				if isSymlinkLoopErr(statErr) {
 					return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+				}
+				if failOnDanglingSymlink && !errors.Is(statErr, os.ErrNotExist) {
+					return "", fmt.Errorf("inspect %s: %w", cand, statErr)
 				}
 				current = cand
 				continue
@@ -473,8 +512,10 @@ func resolveContainedRelParts(root, rootAbs, rootResolved, target string) ([]str
 	if rel, ok := extractRelPartsAgainstBase(target, rootResolved); ok {
 		return rel, nil
 	}
-	if rel, ok := extractRelPartsAgainstBase(target, rootAbs); ok {
-		return rel, nil
+	if rootAbs != "" {
+		if rel, ok := extractRelPartsAgainstBase(target, rootAbs); ok {
+			return rel, nil
+		}
 	}
 
 	// Fallback: inspect ancestors of target (before any ".." segment) to match
@@ -524,11 +565,7 @@ func prepareRootAndRelParts(root, target string) (string, []string, error) {
 		return "", nil, fmt.Errorf("invalid target: %w", err)
 	}
 
-	rootAbs, err := filepath.Abs(root)
-	if err != nil {
-		return "", nil, fmt.Errorf("resolve root %s: %w", root, err)
-	}
-	rootResolved, err := filepath.EvalSymlinks(rootAbs)
+	rootResolved, err := resolvePathStrictCycles(root, true)
 	if err != nil {
 		return "", nil, fmt.Errorf("resolve root %s: %w", root, err)
 	}
@@ -540,6 +577,15 @@ func prepareRootAndRelParts(root, target string) (string, []string, error) {
 	}
 	if !rootInfo.IsDir() {
 		return "", nil, fmt.Errorf("root path is not a directory: %s", rootResolved)
+	}
+
+	var rootAbs string
+	if !hasDotDotSegment(root) {
+		var absErr error
+		rootAbs, absErr = filepath.Abs(root)
+		if absErr != nil {
+			return "", nil, fmt.Errorf("resolve root %s: %w", root, absErr)
+		}
 	}
 
 	relParts, err := resolveContainedRelParts(root, rootAbs, rootResolved, target)
@@ -682,10 +728,13 @@ func ReadRegularUTF8InRoot(root, relPath string, maxBytes int64) (string, error)
 	return readRegularUTF8FromFile(f, info, relPath, maxBytes)
 }
 
-func rawParentDir(raw string) string {
+// RawParentDir returns the parent directory of raw without lexically collapsing
+// ".." segments, preserving POSIX roots ("/"), Windows drive roots ("C:\"), and
+// Windows drive-relative prefixes ("C:file.toml" -> "C:").
+func RawParentDir(raw string) string {
 	idx := strings.LastIndexAny(raw, `/\`)
 	if idx < 0 {
-		if runtime.GOOS == "windows" && len(raw) >= 2 && raw[1] == ':' {
+		if len(raw) >= 2 && isASCIIAlpha(raw[0]) && raw[1] == ':' {
 			return raw[:2]
 		}
 		return "."
@@ -693,7 +742,7 @@ func rawParentDir(raw string) string {
 	if idx == 0 {
 		return raw[:1]
 	}
-	if idx == 2 && len(raw) >= 3 && raw[1] == ':' && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) {
+	if idx == 2 && len(raw) >= 3 && isASCIIAlpha(raw[0]) && raw[1] == ':' {
 		return raw[:3]
 	}
 	return raw[:idx]
@@ -702,7 +751,7 @@ func rawParentDir(raw string) string {
 func rawBaseName(raw string) string {
 	idx := strings.LastIndexAny(raw, `/\`)
 	if idx < 0 {
-		if runtime.GOOS == "windows" && len(raw) >= 2 && raw[1] == ':' {
+		if len(raw) >= 2 && isASCIIAlpha(raw[0]) && raw[1] == ':' {
 			return raw[2:]
 		}
 		return raw
@@ -731,7 +780,7 @@ func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	if vol := filepath.VolumeName(targetPath); vol != "" && strings.TrimRight(targetPath[len(vol):], `/\`) == "" {
 		return fmt.Errorf("%w: %s", ErrInvalidPath, targetPath)
 	}
-	rawParent := rawParentDir(targetPath)
+	rawParent := RawParentDir(targetPath)
 	base := rawBaseName(targetPath)
 	if base == "" || base == "." || base == ".." || base == string(os.PathSeparator) {
 		return fmt.Errorf("%w: %s", ErrInvalidPath, targetPath)
@@ -739,7 +788,7 @@ func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
 
 	// Resolve raw parent (before Clean would collapse "..") while failing closed
 	// on cyclic, dangling, or non-directory symlink ancestors.
-	resolvedParent, err := resolvePathStrictCycles(rawParent, true)
+	resolvedParent, err := ResolveDirStrictCycles(rawParent)
 	if err != nil {
 		return err
 	}

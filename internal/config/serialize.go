@@ -193,22 +193,22 @@ func WriteConfig(repoRoot string, cfg *Config, full bool) (string, error) {
 	if err != nil {
 		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
 	}
-	if _, err := fsutil.ResolvePathStrictCycles(rawRoot); err != nil {
+	resolvedRoot, err := fsutil.ResolveDirStrictCycles(rawRoot)
+	if err != nil {
 		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
 	}
-	if err := os.MkdirAll(rawRoot, 0o755); err != nil {
+	if err := os.MkdirAll(resolvedRoot, 0o755); err != nil {
 		return "", wrapConfigError(err, "unable to create repository root %s: %v", repoRoot, err)
 	}
-	absRoot, err := filepath.Abs(rawRoot)
+	info, err := os.Stat(resolvedRoot)
 	if err != nil {
 		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
 	}
-	root, err := filepath.EvalSymlinks(absRoot)
-	if err != nil {
-		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
+	if !info.IsDir() {
+		return "", newConfigError("repository root is not a directory: %s", repoRoot)
 	}
-	target := filepath.Join(root, ConfigFilename)
-	if err := fsutil.WriteFileAtomicInRoot(root, ConfigFilename, []byte(normalizeLF(content)), 0); err != nil {
+	target := filepath.Join(resolvedRoot, ConfigFilename)
+	if err := fsutil.WriteFileAtomicInRoot(resolvedRoot, ConfigFilename, []byte(normalizeLF(content)), 0); err != nil {
 		if errors.Is(err, fsutil.ErrNotRegularFile) {
 			return "", wrapConfigError(err, "config path must be a regular file, not a directory: %s", target)
 		}
@@ -414,7 +414,13 @@ func WriteUserConfig(path string, opts UserConfigInitOptions) (string, error) {
 		return "", wrapConfigError(err, "unable to inspect user config path %s: %v", path, err)
 	}
 
-	isLink, err := fsutil.IsSymlinkOrJunction(target)
+	resolvedParent, err := fsutil.ResolveDirStrictCycles(fsutil.RawParentDir(target))
+	if err != nil {
+		return "", wrapConfigError(err, "unable to inspect user config path %s: %v", target, err)
+	}
+	resolvedTarget := filepath.Join(resolvedParent, filepath.Base(target))
+
+	isLink, err := fsutil.IsSymlinkOrJunction(resolvedTarget)
 	if err != nil {
 		return "", wrapConfigError(err, "unable to inspect user config path %s: %v", target, err)
 	}
@@ -422,7 +428,7 @@ func WriteUserConfig(path string, opts UserConfigInitOptions) (string, error) {
 		return "", newConfigError("refusing to overwrite symlinked user config: %s", target)
 	}
 
-	info, statErr := os.Stat(target)
+	info, statErr := os.Stat(resolvedTarget)
 	if statErr == nil {
 		if info.IsDir() {
 			return "", newConfigError("user config path must be a regular file, not a directory: %s", target)

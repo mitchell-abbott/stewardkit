@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -710,4 +711,214 @@ allow_overnight_loops = true
 		t.Fatalf("dogfood repo config exit mismatch: Go=%d Python=%d", goCode, pyCode)
 	}
 	assertJSONParity(t, "config Project Mode (dogfood repo)", goOut, pyOut)
+}
+
+func TestUserConfigCLIWithXDGDirLinkDotDotAndDangling(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink traversal tests require POSIX symlinks")
+	}
+
+	tmp := t.TempDir()
+	otherDir := filepath.Join(tmp, "other")
+	nestedDir := filepath.Join(otherDir, "nested")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(tmp, "dir_link")
+	if err := os.Symlink(nestedDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Decoy user config at <tmp>/stewardkit/config.toml (what lexical collapse would wrongly inspect).
+	decoyPath := filepath.Join(tmp, "stewardkit", config.UserConfigFilename)
+	if err := os.MkdirAll(filepath.Dir(decoyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(decoyPath, []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	xdgDirDotDot := dirLink + string(os.PathSeparator) + ".."
+	t.Setenv("XDG_CONFIG_HOME", xdgDirDotDot)
+
+	// 1. user-config path must report exists=false (not seeing decoy) and preserve raw dir_link/.. path.
+	code, out, errOut := runCLI(t, nil, "user-config", "path", "--home", tmp, "--json")
+	if code != 0 {
+		t.Fatalf("user-config path failed (code=%d): %s %s", code, out, errOut)
+	}
+	var pathResp map[string]any
+	if err := json.Unmarshal([]byte(out), &pathResp); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out)
+	}
+	if pathResp["ok"] != true || pathResp["exists"] != false {
+		t.Errorf("user-config path (absent real, present decoy) = %v, want ok=true exists=false", pathResp)
+	}
+	gotPath, _ := pathResp["path"].(string)
+	if !strings.Contains(gotPath, "dir_link"+string(os.PathSeparator)+"..") {
+		t.Errorf("user-config path collapsed raw dir_link/..: %q", gotPath)
+	}
+
+	// 2. user-config init creates <tmp>/other/stewardkit/config.toml with action=created.
+	code, out, errOut = runCLI(t, nil, "user-config", "init", "--home", tmp, "--profile", "strict", "--json")
+	if code != 0 {
+		t.Fatalf("user-config init failed (code=%d): %s %s", code, out, errOut)
+	}
+	var initResp map[string]any
+	if err := json.Unmarshal([]byte(out), &initResp); err != nil {
+		t.Fatal(err)
+	}
+	if initResp["ok"] != true || initResp["action"] != "created" {
+		t.Errorf("unexpected init response: %v", initResp)
+	}
+	realConfigPath := filepath.Join(otherDir, "stewardkit", config.UserConfigFilename)
+	if _, err := os.Stat(realConfigPath); err != nil {
+		t.Fatalf("expected user config written to %q: %v", realConfigPath, err)
+	}
+
+	// 3. user-config path now reports exists=true.
+	code, out, errOut = runCLI(t, nil, "user-config", "path", "--home", tmp, "--json")
+	if code != 0 {
+		t.Fatalf("user-config path (present) failed: %s %s", out, errOut)
+	}
+	if err := json.Unmarshal([]byte(out), &pathResp); err != nil {
+		t.Fatal(err)
+	}
+	if pathResp["exists"] != true {
+		t.Errorf("user-config path (present) exists = %v, want true", pathResp["exists"])
+	}
+
+	// 4. Second user-config init without --force fails closed.
+	code, out, _ = runCLI(t, nil, "user-config", "init", "--home", tmp, "--json")
+	if code != 1 {
+		t.Fatalf("expected second user-config init without --force to fail with code 1, got %d (%s)", code, out)
+	}
+
+	// 5. Second user-config init with --force succeeds with action=overwritten.
+	code, out, errOut = runCLI(t, nil, "user-config", "init", "--home", tmp, "--force", "--json")
+	if code != 0 {
+		t.Fatalf("user-config init --force failed: %s %s", out, errOut)
+	}
+	if err := json.Unmarshal([]byte(out), &initResp); err != nil {
+		t.Fatal(err)
+	}
+	if initResp["action"] != "overwritten" {
+		t.Errorf("init --force action = %v, want overwritten", initResp["action"])
+	}
+
+	// 6. Broken/dangling XDG_CONFIG_HOME: `path` gracefully reports exists=false while `init` fails closed.
+	missingTarget := filepath.Join(tmp, "missing_target")
+	danglingLink := filepath.Join(tmp, "dangling_link")
+	if err := os.Symlink(missingTarget, danglingLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", danglingLink+string(os.PathSeparator)+"..")
+
+	code, out, errOut = runCLI(t, nil, "user-config", "path", "--json")
+	if code != 0 {
+		t.Fatalf("user-config path with dangling XDG failed: %s %s", out, errOut)
+	}
+	if err := json.Unmarshal([]byte(out), &pathResp); err != nil {
+		t.Fatal(err)
+	}
+	if pathResp["ok"] != true || pathResp["exists"] != false {
+		t.Errorf("user-config path (dangling) = %v, want ok=true exists=false", pathResp)
+	}
+
+	code, out, _ = runCLI(t, nil, "user-config", "init", "--json")
+	if code != 1 {
+		t.Fatalf("expected user-config init with dangling XDG to fail closed, got code=%d out=%s", code, out)
+	}
+	if _, err := os.Lstat(missingTarget); !os.IsNotExist(err) {
+		t.Errorf("dangling target %q was materialized by user-config init (err=%v)", missingTarget, err)
+	}
+}
+
+func TestConfigAndUserConfigCLIFailClosedOnDanglingAndNonexistentDotDot(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink traversal tests require POSIX symlinks")
+	}
+
+	tmp := t.TempDir()
+	home := t.TempDir()
+	repo := t.TempDir()
+
+	// Decoy repo config in <tmp>/.stewardkit.toml.
+	if err := os.WriteFile(filepath.Join(tmp, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Decoy user config under <tmp> so any lexical collapse of --home <tmp>/dangling_link/..
+	// would wrongly read or overwrite <tmp>/.config/stewardkit/config.toml.
+	decoyHomeUC, err := config.UserConfigPath(config.ResolveOptions{HomeDir: tmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(decoyHomeUC), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	decoyContent := "[stewardkit]\nprofile = \"light\"\n"
+	if err := os.WriteFile(decoyHomeUC, []byte(decoyContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	missingTarget := filepath.Join(tmp, "missing_target")
+	danglingLink := filepath.Join(tmp, "dangling_link")
+	if err := os.Symlink(missingTarget, danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	sep := string(os.PathSeparator)
+	danglingDotDot := danglingLink + sep + ".."
+	nonexistentDotDot := filepath.Join(tmp, "nonexistent") + sep + ".."
+
+	// 1. `stewardkit config <tmp>/dangling_link/..` and `<tmp>/nonexistent/..` fail closed (exit 1)
+	//    and do NOT load decoy <tmp>/.stewardkit.toml.
+	for _, badRepo := range []string{danglingDotDot, nonexistentDotDot} {
+		code, out, errOut := runCLI(t, nil, "config", badRepo, "--home", home, "--json")
+		if code != 1 {
+			t.Fatalf("config %q --json: exit code = %d, want 1 (stdout=%q stderr=%q)", badRepo, code, out, errOut)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(out), &payload); err != nil || payload["ok"] != false {
+			t.Errorf("config %q --json: expected ok=false JSON error, got %q", badRepo, out)
+		}
+
+		code, _, errOut = runCLI(t, nil, "config", badRepo, "--home", home)
+		if code != 1 || !strings.HasPrefix(errOut, "FAIL  config  ") {
+			t.Errorf("config %q human: expected exit 1 FAIL line, got code=%d stderr=%q", badRepo, code, errOut)
+		}
+	}
+
+	// 2. `--home <tmp>/dangling_link/..` and `--home <tmp>/nonexistent/..` fail closed across
+	//    `config`, `user-config show`, `user-config init`, and `user-config path`.
+	for _, badHome := range []string{danglingDotDot, nonexistentDotDot} {
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"config", []string{"config", repo, "--home", badHome, "--json"}},
+			{"user-config show", []string{"user-config", "show", "--home", badHome, "--json"}},
+			{"user-config init", []string{"user-config", "init", "--home", badHome, "--force", "--json"}},
+			{"user-config path", []string{"user-config", "path", "--home", badHome, "--json"}},
+		} {
+			code, out, errOut := runCLI(t, nil, tc.args...)
+			if code != 1 {
+				t.Fatalf("%s (--home %q): exit code = %d, want 1 (stdout=%q stderr=%q)", tc.name, badHome, code, out, errOut)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(out), &payload); err != nil || payload["ok"] != false {
+				t.Errorf("%s (--home %q): expected ok=false JSON error, got %q", tc.name, badHome, out)
+			}
+		}
+	}
+
+	// Verify decoy user config was untouched and dangling target was never materialized.
+	gotDecoy, err := os.ReadFile(decoyHomeUC)
+	if err != nil || string(gotDecoy) != decoyContent {
+		t.Errorf("decoy user config was unexpectedly modified: %q (err=%v)", string(gotDecoy), err)
+	}
+	if _, err := os.Lstat(missingTarget); !os.IsNotExist(err) {
+		t.Errorf("dangling target %q was materialized (err=%v)", missingTarget, err)
+	}
 }

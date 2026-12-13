@@ -69,23 +69,14 @@ func joinPreservingRawSegments(base string, parts []string) string {
 }
 
 // RawParentDir returns the parent directory of raw without lexically collapsing
-// ".." segments, preserving Windows drive roots such as `C:\`.
+// ".." segments, preserving POSIX roots ("/"), Windows drive roots ("C:\"), and
+// Windows drive-relative prefixes ("C:file.toml" -> "C:").
 func RawParentDir(raw string) string {
-	return rawParentDir(raw)
+	return fsutil.RawParentDir(raw)
 }
 
 func rawParentDir(raw string) string {
-	idx := strings.LastIndexAny(raw, `/\`)
-	if idx < 0 {
-		return "."
-	}
-	if idx == 0 {
-		return raw[:1]
-	}
-	if idx == 2 && len(raw) >= 3 && raw[1] == ':' {
-		return raw[:3]
-	}
-	return raw[:idx]
+	return fsutil.RawParentDir(raw)
 }
 
 func splitPathSeparators(s string) []string {
@@ -184,7 +175,7 @@ func resolveHomeEnv(opts ResolveOptions) (plat string, homePath string, customHo
 	}
 	var realHome string
 	if rawRealHome != "" {
-		realHome, err = fsutil.ResolvePathStrictCycles(rawRealHome)
+		realHome, err = fsutil.ResolveDirStrictCycles(rawRealHome)
 		if err != nil {
 			if opts.HomeDir == "" {
 				return "", "", false, nil, wrapConfigError(err, "unable to resolve user home directory %s: %v", rawRealHome, err)
@@ -198,7 +189,7 @@ func resolveHomeEnv(opts ResolveOptions) (plat string, homePath string, customHo
 		if expErr != nil {
 			return "", "", false, nil, wrapConfigError(expErr, "unable to expand home directory %s: %v", opts.HomeDir, expErr)
 		}
-		homePath, err = fsutil.ResolvePathStrictCycles(expanded)
+		homePath, err = fsutil.ResolveDirStrictCycles(expanded)
 		if err != nil {
 			return "", "", false, nil, wrapConfigError(err, "unable to resolve home directory %s: %v", opts.HomeDir, err)
 		}
@@ -236,7 +227,7 @@ func UserConfigPath(opts ResolveOptions) (string, error) {
 			useAppData = false
 		}
 		if useAppData {
-			return filepath.Join(appdata, "stewardkit", UserConfigFilename), nil
+			return joinPreservingRawSegments(appdata, []string{"stewardkit", UserConfigFilename}), nil
 		}
 		return filepath.Join(homePath, "AppData", "Roaming", "stewardkit", UserConfigFilename), nil
 	}
@@ -247,7 +238,7 @@ func UserConfigPath(opts ResolveOptions) (string, error) {
 		useXDG = false
 	}
 	if useXDG {
-		return filepath.Join(xdg, "stewardkit", UserConfigFilename), nil
+		return joinPreservingRawSegments(xdg, []string{"stewardkit", UserConfigFilename}), nil
 	}
 	return filepath.Join(homePath, ".config", "stewardkit", UserConfigFilename), nil
 }
@@ -293,7 +284,7 @@ func ExternalStateDir(repoRoot string, opts ResolveOptions) (string, error) {
 	if err != nil {
 		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
 	}
-	resolvedRepo, err := fsutil.ResolvePathStrictCycles(expanded)
+	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expanded)
 	if err != nil {
 		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
 	}
@@ -308,7 +299,7 @@ func ExternalStateDir(repoRoot string, opts ResolveOptions) (string, error) {
 	if sanitized == "" {
 		sanitized = "repo"
 	}
-	return filepath.Join(stateBase, "stewardkit", "repos", sanitized+"-"+digest), nil
+	return joinPreservingRawSegments(stateBase, []string{"stewardkit", "repos", sanitized + "-" + digest}), nil
 }
 
 func expandExcludeEntry(entry, homeDir string) (string, bool) {
@@ -385,7 +376,7 @@ func IsPathExcluded(target string, excludePaths []string, homeDir string) bool {
 		if !ok {
 			continue
 		}
-		exclResolved, err := fsutil.ResolvePathStrictCycles(expandedExcl)
+		exclResolved, err := fsutil.ResolveDirStrictCycles(expandedExcl)
 		if err != nil {
 			continue
 		}
@@ -413,33 +404,33 @@ func FindRepoRoot(start string) (string, error) {
 	case lerr == nil && linfo.Mode()&os.ModeSymlink != 0:
 		base := filepath.Base(raw)
 		if base == ConfigFilename || base == LocalConfigFilename {
-			return fsutil.ResolvePathStrictCycles(rawParentDir(raw))
+			return fsutil.ResolveDirStrictCycles(rawParentDir(raw))
 		}
 		sinfo, serr := os.Stat(raw)
 		if serr != nil {
-			// Dangling symlink: return resolved path immediately.
-			return fsutil.ResolvePathStrictCycles(raw)
+			// Dangling symlink: fail closed via directory-strict resolution.
+			return fsutil.ResolveDirStrictCycles(raw)
 		}
 		if sinfo.IsDir() {
-			startDir, err = fsutil.ResolvePathStrictCycles(raw)
+			startDir, err = fsutil.ResolveDirStrictCycles(raw)
 		} else {
-			startDir, err = fsutil.ResolvePathStrictCycles(rawParentDir(raw))
+			startDir, err = fsutil.ResolveDirStrictCycles(rawParentDir(raw))
 		}
 		if err != nil {
 			return "", err
 		}
 	case lerr != nil:
 		if errors.Is(lerr, os.ErrNotExist) {
-			return fsutil.ResolvePathStrictCycles(raw)
+			return fsutil.ResolveDirStrictCycles(raw)
 		}
 		return "", wrapConfigError(lerr, "unable to inspect path %s: %v", start, lerr)
 	case !linfo.IsDir():
-		startDir, err = fsutil.ResolvePathStrictCycles(rawParentDir(raw))
+		startDir, err = fsutil.ResolveDirStrictCycles(rawParentDir(raw))
 		if err != nil {
 			return "", err
 		}
 	default:
-		startDir, err = fsutil.ResolvePathStrictCycles(raw)
+		startDir, err = fsutil.ResolveDirStrictCycles(raw)
 		if err != nil {
 			return "", err
 		}
@@ -518,11 +509,15 @@ func DetectGitContext(ctx context.Context, repoRoot string) (bool, string) {
 	if err != nil {
 		return false, "main"
 	}
-	info, err := os.Stat(expanded)
+	resolved, err := fsutil.ResolveDirStrictCycles(expanded)
+	if err != nil {
+		return false, "main"
+	}
+	info, err := os.Stat(resolved)
 	if err != nil || !info.IsDir() {
 		return false, "main"
 	}
-	branch, err := gitutil.InferDefaultBranch(ctx, expanded)
+	branch, err := gitutil.InferDefaultBranch(ctx, resolved)
 	if err != nil {
 		return false, "main"
 	}

@@ -54,7 +54,7 @@ func (a *App) newConfigCommand() *cobra.Command {
 				if err != nil {
 					return a.emitError("config", err, asJSON)
 				}
-				resolvedHome, err := fsutil.ResolvePathStrictCycles(expanded)
+				resolvedHome, err := fsutil.ResolveDirStrictCycles(expanded)
 				if err != nil {
 					return a.emitError("config", err, asJSON)
 				}

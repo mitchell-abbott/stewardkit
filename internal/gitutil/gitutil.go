@@ -215,7 +215,11 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("determine current branch: %w (%s)", err, strings.TrimSpace(res.Stderr))
 	}
-	return strings.TrimSpace(res.Stdout), nil
+	branch := strings.TrimSpace(res.Stdout)
+	if err := ValidateGitRef(branch); err != nil {
+		return "", fmt.Errorf("determine current branch: %w", err)
+	}
+	return branch, nil
 }
 
 // InferDefaultBranch infers the default branch name for dir using the standard
@@ -252,38 +256,87 @@ func NormalizeBaseBranchName(ctx context.Context, dir, baseRef string) (string, 
 		return "", err
 	}
 
+	fullName := ""
 	res, err := RunGit(ctx, dir, "rev-parse", "--symbolic-full-name", baseRef)
 	if err == nil {
-		fullName := strings.TrimSpace(res.Stdout)
-		if fullName != "" {
-			seen := map[string]bool{fullName: true}
-			for range maxSymrefHops {
-				if strings.HasPrefix(fullName, "-") {
+		fullName = strings.TrimSpace(res.Stdout)
+	} else {
+		// Handle dangling symbolic refs (e.g. origin/HEAD -> refs/remotes/origin/-evil)
+		// where rev-parse --symbolic-full-name fails but symbolic-ref -q resolves the target.
+		candidates := []string{baseRef}
+		if !strings.HasPrefix(baseRef, "refs/") {
+			candidates = append(candidates, "refs/remotes/"+baseRef, "refs/heads/"+baseRef)
+		}
+		for _, cand := range candidates {
+			symRes, symErr := RunGit(ctx, dir, "symbolic-ref", "-q", cand)
+			if symErr == nil {
+				if target := strings.TrimSpace(symRes.Stdout); target != "" {
+					fullName = target
 					break
-				}
-				symRes, symErr := RunGit(ctx, dir, "symbolic-ref", "-q", fullName)
-				if symErr != nil {
-					break
-				}
-				target := strings.TrimSpace(symRes.Stdout)
-				if target == "" || ValidateGitRef(target) != nil || seen[target] {
-					break
-				}
-				seen[target] = true
-				fullName = target
-			}
-			if branch, ok := strings.CutPrefix(fullName, "refs/heads/"); ok {
-				return branch, nil
-			}
-			if remainder, ok := strings.CutPrefix(fullName, "refs/remotes/"); ok {
-				if _, branchName, hasSlash := strings.Cut(remainder, "/"); hasSlash && branchName != "" {
-					return branchName, nil
 				}
 			}
 		}
 	}
 
-	return strings.TrimPrefix(baseRef, "refs/heads/"), nil
+	if fullName != "" {
+		if err := ValidateGitRef(fullName); err != nil {
+			return "", err
+		}
+		seen := map[string]bool{fullName: true}
+		for range maxSymrefHops {
+			symRes, symErr := RunGit(ctx, dir, "symbolic-ref", "-q", fullName)
+			if symErr != nil {
+				break
+			}
+			target := strings.TrimSpace(symRes.Stdout)
+			if target == "" {
+				break
+			}
+			if err := ValidateGitRef(target); err != nil {
+				return "", err
+			}
+			if seen[target] {
+				break
+			}
+			seen[target] = true
+			fullName = target
+		}
+		if branch, ok := strings.CutPrefix(fullName, "refs/heads/"); ok {
+			if err := ValidateGitRef(branch); err != nil {
+				return "", err
+			}
+			return branch, nil
+		}
+		if remainder, ok := strings.CutPrefix(fullName, "refs/remotes/"); ok {
+			if remote, branchName, hasSlash := strings.Cut(remainder, "/"); hasSlash {
+				if err := ValidateGitRef(remote); err != nil {
+					return "", err
+				}
+				if err := ValidateGitRef(branchName); err != nil {
+					return "", err
+				}
+				return branchName, nil
+			}
+		}
+	}
+
+	if remainder, ok := strings.CutPrefix(baseRef, "refs/remotes/"); ok {
+		if remote, branchName, hasSlash := strings.Cut(remainder, "/"); hasSlash {
+			if err := ValidateGitRef(remote); err != nil {
+				return "", err
+			}
+			if err := ValidateGitRef(branchName); err != nil {
+				return "", err
+			}
+			return branchName, nil
+		}
+	}
+
+	fallback := strings.TrimPrefix(baseRef, "refs/heads/")
+	if err := ValidateGitRef(fallback); err != nil {
+		return "", err
+	}
+	return fallback, nil
 }
 
 // HeadSHA returns the full commit OID of HEAD.

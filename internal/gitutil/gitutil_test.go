@@ -384,6 +384,181 @@ func TestValidateGitRefRejectsOptionInjection(t *testing.T) {
 	}
 }
 
+func TestNormalizeBaseBranchNameRejectsInvalidRefs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("non-existent crafted refs fail closed", func(t *testing.T) {
+		t.Parallel()
+		dir := initTestRepo(t, "main")
+
+		for _, badRef := range []string{
+			"refs/heads/-evil",
+			"refs/heads/",
+			"refs/remotes/origin/-evil",
+			"refs/remotes/origin/",
+		} {
+			if got, err := NormalizeBaseBranchName(ctx, dir, badRef); !errors.Is(err, ErrInvalidRef) {
+				t.Errorf("NormalizeBaseBranchName(%q) = (%q, %v), want ErrInvalidRef", badRef, got, err)
+			}
+		}
+	})
+
+	t.Run("existing option-like local and remote refs fail closed", func(t *testing.T) {
+		t.Parallel()
+		dir := initTestRepo(t, "main")
+		sha, err := HeadSHA(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		evilLocal := filepath.Join(dir, ".git", "refs", "heads", "-evil")
+		if err := os.WriteFile(evilLocal, []byte(sha+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		evilRemote := filepath.Join(dir, ".git", "refs", "remotes", "origin", "-evil")
+		if err := os.MkdirAll(filepath.Dir(evilRemote), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(evilRemote, []byte(sha+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		originHead := filepath.Join(dir, ".git", "refs", "remotes", "origin", "HEAD")
+		if err := os.WriteFile(originHead, []byte("ref: refs/remotes/origin/-evil\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, badRef := range []string{
+			"refs/heads/-evil",
+			"refs/remotes/origin/-evil",
+			"origin/HEAD",
+			"refs/remotes/origin/HEAD",
+		} {
+			if got, err := NormalizeBaseBranchName(ctx, dir, badRef); !errors.Is(err, ErrInvalidRef) {
+				t.Errorf("NormalizeBaseBranchName(%q) = (%q, %v), want ErrInvalidRef", badRef, got, err)
+			}
+		}
+	})
+
+	t.Run("dangling origin/HEAD pointing to -evil fails closed", func(t *testing.T) {
+		t.Parallel()
+		dir := initTestRepo(t, "main")
+		originHead := filepath.Join(dir, ".git", "refs", "remotes", "origin", "HEAD")
+		if err := os.MkdirAll(filepath.Dir(originHead), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(originHead, []byte("ref: refs/remotes/origin/-evil\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, badRef := range []string{"origin/HEAD", "refs/remotes/origin/HEAD"} {
+			if got, err := NormalizeBaseBranchName(ctx, dir, badRef); !errors.Is(err, ErrInvalidRef) {
+				t.Errorf("NormalizeBaseBranchName(%q) = (%q, %v), want ErrInvalidRef", badRef, got, err)
+			}
+		}
+	})
+
+	t.Run("c1 control-char symref targets fail closed", func(t *testing.T) {
+		t.Parallel()
+		dir := initTestRepo(t, "main")
+		sha, err := HeadSHA(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		remoteDir := filepath.Join(dir, ".git", "refs", "remotes", "origin")
+		if err := os.MkdirAll(remoteDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c1Branch := "\u009b31mmain"
+		if err := os.WriteFile(filepath.Join(remoteDir, c1Branch), []byte(sha+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Direct symref to C1 control-char target
+		if err := os.WriteFile(filepath.Join(remoteDir, "HEAD"), []byte("ref: refs/remotes/origin/"+c1Branch+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := NormalizeBaseBranchName(ctx, dir, "origin/HEAD"); !errors.Is(err, ErrInvalidRef) {
+			t.Errorf("NormalizeBaseBranchName(origin/HEAD -> C1) = (%q, %v), want ErrInvalidRef", got, err)
+		}
+
+		// Two-hop symref chain where hop 2 resolves to C1 control-char target
+		if err := os.WriteFile(filepath.Join(remoteDir, "alias"), []byte("ref: refs/remotes/origin/"+c1Branch+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remoteDir, "HEAD"), []byte("ref: refs/remotes/origin/alias\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := NormalizeBaseBranchName(ctx, dir, "origin/HEAD"); !errors.Is(err, ErrInvalidRef) {
+			t.Errorf("NormalizeBaseBranchName(origin/HEAD -> alias -> C1) = (%q, %v), want ErrInvalidRef", got, err)
+		}
+	})
+}
+
+func TestCurrentBranchValidation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Normal branch passes
+	dir := initTestRepo(t, "main")
+	branch, err := CurrentBranch(ctx, dir)
+	if err != nil || branch != "main" {
+		t.Fatalf("CurrentBranch(main) = (%q, %v), want (main, nil)", branch, err)
+	}
+
+	// Detached HEAD passes and returns "HEAD"
+	sha, err := HeadSHA(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "checkout", "--detach", sha); err != nil {
+		t.Fatal(err)
+	}
+	branch, err = CurrentBranch(ctx, dir)
+	if err != nil || branch != "HEAD" {
+		t.Fatalf("CurrentBranch(detached) = (%q, %v), want (HEAD, nil)", branch, err)
+	}
+
+	// Crafted .git/HEAD pointing to refs/heads/-evil fails closed with ErrInvalidRef
+	t.Run("option-like branch name fails closed", func(t *testing.T) {
+		t.Parallel()
+		evilDir := initTestRepo(t, "main")
+		headSHA, err := HeadSHA(ctx, evilDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(evilDir, ".git", "refs", "heads", "-evil"), []byte(headSHA+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(evilDir, ".git", "HEAD"), []byte("ref: refs/heads/-evil\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := CurrentBranch(ctx, evilDir); !errors.Is(err, ErrInvalidRef) {
+			t.Fatalf("CurrentBranch(-evil) = (%q, %v), want ErrInvalidRef", got, err)
+		}
+	})
+
+	// Crafted .git/HEAD pointing to C1 control-char branch fails closed with ErrInvalidRef
+	t.Run("c1 control-char branch name fails closed", func(t *testing.T) {
+		t.Parallel()
+		c1Dir := initTestRepo(t, "main")
+		headSHA, err := HeadSHA(ctx, c1Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1Branch := "\u009b31mmain"
+		if err := os.WriteFile(filepath.Join(c1Dir, ".git", "refs", "heads", c1Branch), []byte(headSHA+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(c1Dir, ".git", "HEAD"), []byte("ref: refs/heads/"+c1Branch+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := CurrentBranch(ctx, c1Dir); !errors.Is(err, ErrInvalidRef) {
+			t.Fatalf("CurrentBranch(C1) = (%q, %v), want ErrInvalidRef", got, err)
+		}
+	})
+}
+
 func TestMatchBlockedStagedGlobs(t *testing.T) {
 	t.Parallel()
 

@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -37,7 +38,15 @@ func resolveHomeFlag(homeFlag string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fsutil.ResolvePathStrictCycles(expanded)
+	return fsutil.ResolveDirStrictCycles(expanded)
+}
+
+func resolveUserConfigTarget(target string) (string, error) {
+	resolvedParent, err := fsutil.ResolveDirStrictCycles(fsutil.RawParentDir(target))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolvedParent, filepath.Base(target)), nil
 }
 
 func (a *App) newUserConfigInitCommand() *cobra.Command {
@@ -77,8 +86,12 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 			}
 
 			existed := false
-			if linfo, lerr := os.Lstat(target); lerr == nil && linfo.Mode()&os.ModeSymlink == 0 {
-				existed = true
+			if resolvedTarget, rerr := resolveUserConfigTarget(target); rerr == nil {
+				if isLink, lerr := fsutil.IsSymlinkOrJunction(resolvedTarget); lerr == nil && !isLink {
+					if _, serr := os.Lstat(resolvedTarget); serr == nil {
+						existed = true
+					}
+				}
 			}
 
 			opts := config.DefaultUserConfigInitOptions()
@@ -168,8 +181,12 @@ func (a *App) newUserConfigPathCommand() *cobra.Command {
 			if err != nil {
 				return a.emitError("user-config", err, asJSON)
 			}
-			_, lerr := os.Lstat(target)
-			exists := lerr == nil
+			exists := false
+			if resolvedTarget, rerr := resolveUserConfigTarget(target); rerr == nil {
+				if _, lerr := os.Lstat(resolvedTarget); lerr == nil {
+					exists = true
+				}
+			}
 
 			if asJSON {
 				if err := emitJSON(a.Stdout, map[string]any{

@@ -238,14 +238,32 @@ func parseHarnessesRaw(raw any) ([]string, error) {
 	}
 }
 
-func inspectUserConfigPath(ucFile string) (bool, error) {
-	if _, err := os.Lstat(ucFile); err == nil {
-		return true, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, wrapConfigError(err, "unable to inspect user config path %s: %v", ucFile, err)
+func inspectUserConfigPath(ucFile string) (bool, string, error) {
+	rawParent := fsutil.RawParentDir(ucFile)
+	resolvedParent, resolveErr := fsutil.ResolveDirStrictCycles(rawParent)
+	if resolveErr != nil {
+		// Sandboxed macOS environments (Seatbelt) can return EPERM when inspecting
+		// a protected ancestor like ~/.config above an absent stewardkit/ dir.
+		// Preserve graceful absence only when ucFile and rawParent are absent and
+		// the failure is a permission error rather than a broken/cyclic symlink.
+		if errors.Is(resolveErr, os.ErrPermission) && !errors.Is(resolveErr, fsutil.ErrSymlinkLoop) {
+			if _, lerr := os.Lstat(ucFile); errors.Is(lerr, os.ErrNotExist) {
+				if _, perr := os.Lstat(rawParent); errors.Is(perr, os.ErrNotExist) {
+					return false, "", nil
+				}
+			}
+		}
+		return false, "", wrapConfigError(resolveErr, "unable to inspect user config parent directory %s: %v", rawParent, resolveErr)
 	}
 
-	immediateParent := filepath.Dir(ucFile)
+	resolvedFile := filepath.Join(resolvedParent, filepath.Base(ucFile))
+	if _, err := os.Lstat(resolvedFile); err == nil {
+		return true, resolvedFile, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, "", wrapConfigError(err, "unable to inspect user config path %s: %v", ucFile, err)
+	}
+
+	immediateParent := resolvedParent
 	cur := immediateParent
 	for {
 		linfo, lerr := os.Lstat(cur)
@@ -253,7 +271,7 @@ func inspectUserConfigPath(ucFile string) (bool, error) {
 			if errors.Is(lerr, os.ErrNotExist) {
 				parent := filepath.Dir(cur)
 				if parent == cur {
-					return false, nil
+					return false, "", nil
 				}
 				cur = parent
 				continue
@@ -261,9 +279,9 @@ func inspectUserConfigPath(ucFile string) (bool, error) {
 			// Sandboxed macOS environments (Seatbelt) can return EPERM when walking
 			// above an absent stewardkit/ dir onto a protected ancestor like ~/.config.
 			if cur != immediateParent && errors.Is(lerr, os.ErrPermission) {
-				return false, nil
+				return false, "", nil
 			}
-			return false, wrapConfigError(lerr, "unable to inspect user config parent directory %s: %v", cur, lerr)
+			return false, "", wrapConfigError(lerr, "unable to inspect user config parent directory %s: %v", cur, lerr)
 		}
 
 		sinfo, serr := os.Stat(cur)
@@ -272,12 +290,12 @@ func inspectUserConfigPath(ucFile string) (bool, error) {
 			if linfo.Mode()&os.ModeSymlink != 0 {
 				kind = "broken symlink"
 			}
-			return false, wrapConfigError(serr, "user config parent directory %s is a %s: %v", cur, kind, serr)
+			return false, "", wrapConfigError(serr, "user config parent directory %s is a %s: %v", cur, kind, serr)
 		}
 		if !sinfo.IsDir() {
-			return false, newConfigError("user config parent directory %s is not a directory", cur)
+			return false, "", newConfigError("user config parent directory %s is not a directory", cur)
 		}
-		return false, nil
+		return false, "", nil
 	}
 }
 
@@ -289,7 +307,7 @@ func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	exists, err := inspectUserConfigPath(ucFile)
+	exists, resolvedFile, err := inspectUserConfigPath(ucFile)
 	if err != nil {
 		return nil, err
 	}
@@ -297,10 +315,10 @@ func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
 		return nil, nil
 	}
 
-	if _, err := fsutil.ResolvePathStrictCycles(ucFile); err != nil {
+	if _, err := fsutil.ResolvePathStrictCycles(resolvedFile); err != nil {
 		return nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
 	}
-	resolved, err := filepath.EvalSymlinks(ucFile)
+	resolved, err := filepath.EvalSymlinks(resolvedFile)
 	if err != nil {
 		return nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
 	}
@@ -653,7 +671,7 @@ func loadLocalOverrideTables(localFile string) (
 		return nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config path %s: %v", localFile, err)
 	}
 	rawParent := rawParentDir(rawLocal)
-	parentResolved, err := fsutil.ResolvePathStrictCycles(rawParent)
+	parentResolved, err := fsutil.ResolveDirStrictCycles(rawParent)
 	if err != nil {
 		return nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config directory %s: %v", rawLocal, err)
 	}
@@ -1149,7 +1167,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if isExplicitTOMLPath(rawIn) {
 		rawCfg := ConfigPathFor(rawIn)
 		rawParent := rawParentDir(rawCfg)
-		parentResolved, cycleErr := fsutil.ResolvePathStrictCycles(rawParent)
+		parentResolved, cycleErr := fsutil.ResolveDirStrictCycles(rawParent)
 		if cycleErr != nil {
 			return nil, wrapConfigError(cycleErr, "unable to resolve repository root %s: %v", rawCfg, cycleErr)
 		}
@@ -1179,7 +1197,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 			return nil, wrapConfigError(err, "unable to read %s: %v", cfgFile, err)
 		}
 	} else {
-		repoDir, cycleErr := fsutil.ResolvePathStrictCycles(rawIn)
+		repoDir, cycleErr := fsutil.ResolveDirStrictCycles(rawIn)
 		if cycleErr != nil {
 			return nil, wrapConfigError(cycleErr, "unable to resolve repository directory %s: %v", pathOrRepo, cycleErr)
 		}

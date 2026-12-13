@@ -471,15 +471,267 @@ func TestRawParentDir(t *testing.T) {
 	}{
 		{raw: `C:\file.toml`, want: `C:\`},
 		{raw: `C:/file.toml`, want: `C:/`},
+		{raw: `C:file.toml`, want: `C:`},
+		{raw: `c:file.toml`, want: `c:`},
+		{raw: `1:/foo`, want: `1:`},
+		{raw: `1:file.toml`, want: `.`},
 		{raw: `/file.toml`, want: `/`},
 		{raw: `file.toml`, want: `.`},
 		{raw: `C:\dir\file.toml`, want: `C:\dir`},
 		{raw: `\\Server\Share\file.toml`, want: `\\Server\Share`},
+		{raw: `/tmp/dir_link/../.stewardkit.toml`, want: `/tmp/dir_link/..`},
 	}
 	for _, tc := range cases {
-		if got := rawParentDir(tc.raw); got != tc.want {
-			t.Errorf("rawParentDir(%q) = %q, want %q", tc.raw, got, tc.want)
+		if got := RawParentDir(tc.raw); got != tc.want {
+			t.Errorf("RawParentDir(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
+	}
+}
+
+func TestResolveDirStrictCycles(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	tmpResolved, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	otherNested := filepath.Join(tmp, "other", "nested")
+	if err := os.MkdirAll(otherNested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	regularFile := filepath.Join(tmp, "plain.txt")
+	if err := os.WriteFile(regularFile, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-directory fails closed
+	if _, err := ResolveDirStrictCycles(regularFile); err == nil {
+		t.Fatal("ResolveDirStrictCycles(regularFile) unexpectedly succeeded")
+	}
+
+	// Non-existent intermediate before ".." fails closed with os.ErrNotExist
+	nonexistentDotDot := filepath.Join(tmp, "nonexistent") + string(os.PathSeparator) + ".."
+	if _, err := ResolveDirStrictCycles(nonexistentDotDot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ResolveDirStrictCycles(%q) err = %v, want os.ErrNotExist", nonexistentDotDot, err)
+	}
+
+	dirLink := filepath.Join(tmp, "dir_link")
+	if err := os.Symlink(otherNested, dirLink); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+
+	// Raw ".." after symlink traverses symlink target before popping parent
+	rawDirLinkDotDot := dirLink + string(os.PathSeparator) + ".."
+	got, err := ResolveDirStrictCycles(rawDirLinkDotDot)
+	if err != nil {
+		t.Fatalf("ResolveDirStrictCycles(%q) failed: %v", rawDirLinkDotDot, err)
+	}
+	want := filepath.Join(tmpResolved, "other")
+	if got != want {
+		t.Fatalf("ResolveDirStrictCycles(%q) = %q, want %q", rawDirLinkDotDot, got, want)
+	}
+
+	// Cyclic symlink before ".." fails closed with ErrSymlinkLoop
+	loopA := filepath.Join(tmp, "loop_a")
+	loopB := filepath.Join(tmp, "loop_b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	rawLoopDotDot := loopA + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "real"
+	if _, err := ResolveDirStrictCycles(rawLoopDotDot); !errors.Is(err, ErrSymlinkLoop) {
+		t.Fatalf("ResolveDirStrictCycles(%q) err = %v, want ErrSymlinkLoop", rawLoopDotDot, err)
+	}
+
+	// Dangling symlink fails closed (both direct and before "..")
+	dangling := filepath.Join(tmp, "dangling_link")
+	if err := os.Symlink(filepath.Join(tmp, "missing_target"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveDirStrictCycles(dangling); err == nil {
+		t.Fatalf("ResolveDirStrictCycles(%q) unexpectedly succeeded", dangling)
+	}
+	rawDanglingDotDot := dangling + string(os.PathSeparator) + ".."
+	if _, err := ResolveDirStrictCycles(rawDanglingDotDot); err == nil {
+		t.Fatalf("ResolveDirStrictCycles(%q) unexpectedly succeeded", rawDanglingDotDot)
+	}
+}
+
+func TestRootSymlinkDotDotContainment(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	tmpResolved, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	otherDir := filepath.Join(tmp, "other")
+	otherNested := filepath.Join(otherDir, "nested")
+	if err := os.MkdirAll(otherNested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realDir := filepath.Join(tmp, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	decoySecret := filepath.Join(tmp, "secret.txt")
+	if err := os.WriteFile(decoySecret, []byte("top-secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	otherFile := filepath.Join(otherDir, "file.txt")
+	if err := os.WriteFile(otherFile, []byte("inside-other\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dirLink := filepath.Join(tmp, "dir_link")
+	if err := os.Symlink(otherNested, dirLink); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+
+	// root = "<tmp>/dir_link/.." resolves canonically to <tmpResolved>/other (NOT <tmp>).
+	rootViaSymlinkDotDot := dirLink + string(os.PathSeparator) + ".."
+
+	// 1. Decoy <tmp>/secret.txt MUST be rejected with ErrPathEscapesRoot across all rooted helpers.
+	if _, err := EnsureContained(rootViaSymlinkDotDot, decoySecret); !errors.Is(err, ErrPathEscapesRoot) {
+		t.Fatalf("EnsureContained(dir_link/.., decoySecret) err = %v, want ErrPathEscapesRoot", err)
+	}
+	if f, err := OpenInRoot(rootViaSymlinkDotDot, decoySecret); !errors.Is(err, ErrPathEscapesRoot) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("OpenInRoot(dir_link/.., decoySecret) err = %v, want ErrPathEscapesRoot", err)
+	}
+	if _, err := ReadRegularUTF8InRoot(rootViaSymlinkDotDot, decoySecret, 1024); !errors.Is(err, ErrPathEscapesRoot) {
+		t.Fatalf("ReadRegularUTF8InRoot(dir_link/.., decoySecret) err = %v, want ErrPathEscapesRoot", err)
+	}
+	if err := WriteFileAtomicInRoot(rootViaSymlinkDotDot, decoySecret, []byte("pwn\n"), 0o600); !errors.Is(err, ErrPathEscapesRoot) {
+		t.Fatalf("WriteFileAtomicInRoot(dir_link/.., decoySecret) err = %v, want ErrPathEscapesRoot", err)
+	}
+	if got, _ := os.ReadFile(decoySecret); string(got) != "top-secret\n" {
+		t.Fatalf("decoySecret was modified: %q", string(got))
+	}
+
+	// 2. Relative "secret.txt" (which only exists in <tmp>, NOT <tmp>/other) MUST resolve
+	//    into <tmpResolved>/other, fail ErrNotExist on reads, and write into <tmp>/other/.
+	gotContained, err := EnsureContained(rootViaSymlinkDotDot, "secret.txt")
+	if err != nil {
+		t.Fatalf("EnsureContained(dir_link/.., rel secret.txt) failed: %v", err)
+	}
+	if want := filepath.Join(tmpResolved, "other", "secret.txt"); gotContained != want {
+		t.Fatalf("EnsureContained(dir_link/.., rel secret.txt) = %q, want %q", gotContained, want)
+	}
+	if f, err := OpenInRoot(rootViaSymlinkDotDot, "secret.txt"); !errors.Is(err, os.ErrNotExist) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("OpenInRoot(dir_link/.., rel secret.txt) err = %v, want os.ErrNotExist", err)
+	}
+	if _, err := ReadRegularUTF8InRoot(rootViaSymlinkDotDot, "secret.txt", 1024); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadRegularUTF8InRoot(dir_link/.., rel secret.txt) err = %v, want os.ErrNotExist", err)
+	}
+	if err := WriteFileAtomicInRoot(rootViaSymlinkDotDot, "rel_written.txt", []byte("in-other\n"), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomicInRoot(dir_link/.., rel_written.txt) failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(otherDir, "rel_written.txt")); err != nil || string(got) != "in-other\n" {
+		t.Fatalf("read <tmp>/other/rel_written.txt = (%q, %v), want (%q, nil)", string(got), err, "in-other\n")
+	}
+	if _, err := os.Lstat(filepath.Join(tmp, "rel_written.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected file created at <tmp>/rel_written.txt: err=%v", err)
+	}
+
+	// 3. Legitimate <tmp>/other/file.txt MUST succeed across all rooted helpers.
+	gotContained, err = EnsureContained(rootViaSymlinkDotDot, otherFile)
+	if err != nil {
+		t.Fatalf("EnsureContained(dir_link/.., otherFile) failed: %v", err)
+	}
+	if want := filepath.Join(tmpResolved, "other", "file.txt"); gotContained != want {
+		t.Fatalf("EnsureContained(dir_link/.., otherFile) = %q, want %q", gotContained, want)
+	}
+	f, err := OpenInRoot(rootViaSymlinkDotDot, otherFile)
+	if err != nil {
+		t.Fatalf("OpenInRoot(dir_link/.., otherFile) failed: %v", err)
+	}
+	_ = f.Close()
+	text, err := ReadRegularUTF8InRoot(rootViaSymlinkDotDot, otherFile, 1024)
+	if err != nil || text != "inside-other\n" {
+		t.Fatalf("ReadRegularUTF8InRoot(dir_link/.., otherFile) = (%q, %v), want (%q, nil)", text, err, "inside-other\n")
+	}
+	otherWriteAbs := filepath.Join(otherDir, "abs_written.txt")
+	if err := WriteFileAtomicInRoot(rootViaSymlinkDotDot, otherWriteAbs, []byte("abs-ok\n"), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomicInRoot(dir_link/.., otherWriteAbs) failed: %v", err)
+	}
+	if got, err := os.ReadFile(otherWriteAbs); err != nil || string(got) != "abs-ok\n" {
+		t.Fatalf("read otherWriteAbs = (%q, %v), want (%q, nil)", string(got), err, "abs-ok\n")
+	}
+
+	// 4. Cyclic root "<tmp>/loop_a/../real" MUST fail closed with ErrSymlinkLoop.
+	loopA := filepath.Join(tmp, "loop_a")
+	loopB := filepath.Join(tmp, "loop_b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	cyclicRoot := loopA + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "real"
+	if _, err := EnsureContained(cyclicRoot, "file.txt"); !errors.Is(err, ErrSymlinkLoop) {
+		t.Fatalf("EnsureContained(cyclicRoot) err = %v, want ErrSymlinkLoop", err)
+	}
+	if f, err := OpenInRoot(cyclicRoot, "file.txt"); !errors.Is(err, ErrSymlinkLoop) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("OpenInRoot(cyclicRoot) err = %v, want ErrSymlinkLoop", err)
+	}
+	if _, err := ReadRegularUTF8InRoot(cyclicRoot, "file.txt", 1024); !errors.Is(err, ErrSymlinkLoop) {
+		t.Fatalf("ReadRegularUTF8InRoot(cyclicRoot) err = %v, want ErrSymlinkLoop", err)
+	}
+	if err := WriteFileAtomicInRoot(cyclicRoot, "file.txt", []byte("x"), 0o600); !errors.Is(err, ErrSymlinkLoop) {
+		t.Fatalf("WriteFileAtomicInRoot(cyclicRoot) err = %v, want ErrSymlinkLoop", err)
+	}
+
+	// 5. Dangling symlink root "<tmp>/dangling_link/.." MUST fail closed.
+	danglingLink := filepath.Join(tmp, "dangling_link")
+	if err := os.Symlink(filepath.Join(tmp, "missing_dir"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+	danglingRoot := danglingLink + string(os.PathSeparator) + ".."
+	if _, err := EnsureContained(danglingRoot, "secret.txt"); err == nil {
+		t.Fatal("EnsureContained(danglingRoot) unexpectedly succeeded")
+	}
+	if f, err := OpenInRoot(danglingRoot, "secret.txt"); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenInRoot(danglingRoot) unexpectedly succeeded")
+	}
+	if _, err := ReadRegularUTF8InRoot(danglingRoot, "secret.txt", 1024); err == nil {
+		t.Fatal("ReadRegularUTF8InRoot(danglingRoot) unexpectedly succeeded")
+	}
+	if err := WriteFileAtomicInRoot(danglingRoot, "out.txt", []byte("x"), 0o600); err == nil {
+		t.Fatal("WriteFileAtomicInRoot(danglingRoot) unexpectedly succeeded")
+	}
+
+	// 6. Non-existent intermediate before ".." in root ("<tmp>/nonexistent/..") MUST fail closed with os.ErrNotExist.
+	nonexistentRoot := filepath.Join(tmp, "nonexistent") + string(os.PathSeparator) + ".."
+	if _, err := EnsureContained(nonexistentRoot, "secret.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("EnsureContained(nonexistentRoot) err = %v, want os.ErrNotExist", err)
+	}
+	if f, err := OpenInRoot(nonexistentRoot, "secret.txt"); !errors.Is(err, os.ErrNotExist) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("OpenInRoot(nonexistentRoot) err = %v, want os.ErrNotExist", err)
+	}
+	if _, err := ReadRegularUTF8InRoot(nonexistentRoot, "secret.txt", 1024); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadRegularUTF8InRoot(nonexistentRoot) err = %v, want os.ErrNotExist", err)
+	}
+	if err := WriteFileAtomicInRoot(nonexistentRoot, "out.txt", []byte("x"), 0o600); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("WriteFileAtomicInRoot(nonexistentRoot) err = %v, want os.ErrNotExist", err)
 	}
 }
 
