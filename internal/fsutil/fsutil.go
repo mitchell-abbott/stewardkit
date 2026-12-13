@@ -463,7 +463,37 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 	if err != nil {
 		return "", err
 	}
-	return filepath.Clean(resolved), nil
+	return canonicalizeExistingPrefix(resolved), nil
+}
+
+// canonicalizeExistingPrefix expands OS-level path aliases (such as Windows 8.3
+// short names like RUNNER~1 -> runneradmin and filename casing) on the longest
+// existing prefix of p while preserving any trailing non-existent components.
+// Must only be called after walk() has resolved symlinks and validated cycles
+// and dangling/non-directory ancestors.
+func canonicalizeExistingPrefix(p string) string {
+	clean := filepath.Clean(p)
+	if real, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(real)
+	}
+	cur := clean
+	var tail []string
+	for {
+		dir := filepath.Dir(cur)
+		if dir == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = dir
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, filepath.Clean(real))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
 }
 
 func extractRelPartsAgainstBase(rawTarget, base string) ([]string, bool) {

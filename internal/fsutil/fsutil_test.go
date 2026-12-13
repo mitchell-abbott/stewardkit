@@ -311,6 +311,61 @@ func TestResolvePathStrictCycles(t *testing.T) {
 	}
 }
 
+func TestCanonicalizeExistingPrefix(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	tmpResolved, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpResolved = filepath.Clean(tmpResolved)
+
+	existingDir := filepath.Join(tmp, "existing")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingFile := filepath.Join(existingDir, "plain.txt")
+	if err := os.WriteFile(existingFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Existing directory and file canonicalize fully.
+	if got, want := canonicalizeExistingPrefix(existingDir), filepath.Join(tmpResolved, "existing"); got != want {
+		t.Fatalf("canonicalizeExistingPrefix(existingDir) = %q, want %q", got, want)
+	}
+	if got, want := canonicalizeExistingPrefix(existingFile), filepath.Join(tmpResolved, "existing", "plain.txt"); got != want {
+		t.Fatalf("canonicalizeExistingPrefix(existingFile) = %q, want %q", got, want)
+	}
+
+	// Single and multi-segment non-existent tails preserve trailing names verbatim.
+	if got, want := canonicalizeExistingPrefix(filepath.Join(existingDir, "missing")), filepath.Join(tmpResolved, "existing", "missing"); got != want {
+		t.Fatalf("canonicalizeExistingPrefix(single missing) = %q, want %q", got, want)
+	}
+	if got, want := canonicalizeExistingPrefix(filepath.Join(existingDir, "a", "b", "c.txt")), filepath.Join(tmpResolved, "existing", "a", "b", "c.txt"); got != want {
+		t.Fatalf("canonicalizeExistingPrefix(multi missing) = %q, want %q", got, want)
+	}
+
+	// Trailing segment after a regular file canonicalizes the file prefix and preserves the tail.
+	if got, want := canonicalizeExistingPrefix(filepath.Join(existingFile, "child")), filepath.Join(tmpResolved, "existing", "plain.txt", "child"); got != want {
+		t.Fatalf("canonicalizeExistingPrefix(file/child) = %q, want %q", got, want)
+	}
+
+	// Symlink ancestor with non-existent trailing segments resolves the existing prefix.
+	dirLink := filepath.Join(tmp, "dir_link")
+	if err := os.Symlink(existingDir, dirLink); err == nil {
+		if got, want := canonicalizeExistingPrefix(filepath.Join(dirLink, "sub", "missing.txt")), filepath.Join(tmpResolved, "existing", "sub", "missing.txt"); got != want {
+			t.Fatalf("canonicalizeExistingPrefix(dirLink/sub/missing.txt) = %q, want %q", got, want)
+		}
+	}
+
+	// Volume/root path terminates cleanly.
+	volRoot := filepath.VolumeName(tmpResolved) + string(os.PathSeparator)
+	if got := canonicalizeExistingPrefix(volRoot); got == "" {
+		t.Fatalf("canonicalizeExistingPrefix(%q) returned empty string", volRoot)
+	}
+}
+
 func TestReadRegularUTF8Bounded(t *testing.T) {
 	t.Parallel()
 

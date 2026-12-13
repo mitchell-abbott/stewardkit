@@ -451,7 +451,15 @@ func TestCLITerminalSanitizationAndUTF8TableAlignment(t *testing.T) {
 	}
 
 	// 3. `user-config path` sanitizes human output (preserving ordinary spaces) while keeping --json raw.
-	evilHome := filepath.Join(t.TempDir(), "my dir \x1b[31mred\x1b[0m\x1b]52;c;YWJj\x07\u009b2J\r\u202eend")
+	// NTFS forbids ASCII control chars 0x00-0x1F (\x1b, \x07, \r) in path names, so use
+	// C1 CSI + BiDi override on Windows while testing the full escape set on POSIX.
+	evilHomeName := "my dir \x1b[31mred\x1b[0m\x1b]52;c;YWJj\x07\u009b2J\r\u202eend"
+	wantRawTokens := []string{"\x1b[31m", "\u202e"}
+	if runtime.GOOS == "windows" {
+		evilHomeName = "my dir \u009b2J\u202eend"
+		wantRawTokens = []string{"\u009b2J", "\u202e"}
+	}
+	evilHome := filepath.Join(t.TempDir(), evilHomeName)
 	code, pathHuman, errOut := runCLI(t, nil, "user-config", "path", "--home", evilHome)
 	if code != 0 {
 		t.Fatalf("user-config path human failed (code=%d): %s", code, errOut)
@@ -470,8 +478,10 @@ func TestCLITerminalSanitizationAndUTF8TableAlignment(t *testing.T) {
 		t.Fatalf("invalid user-config path --json: %v\n%s", err, pathJSON)
 	}
 	gotRawPath, _ := pathPayload["path"].(string)
-	if !strings.Contains(gotRawPath, "\x1b[31m") || !strings.Contains(gotRawPath, "\u202e") {
-		t.Errorf("user-config path --json did not preserve raw path: %q", gotRawPath)
+	for _, tok := range wantRawTokens {
+		if !strings.Contains(gotRawPath, tok) {
+			t.Errorf("user-config path --json did not preserve raw token %q in path: %q", tok, gotRawPath)
+		}
 	}
 }
 
