@@ -51,6 +51,10 @@ var (
 
 	oidHexRE = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
 
+	// urlUserinfoRE strips URL userinfo (scheme://user:pass@host or scheme://token@host)
+	// from subprocess error excerpts using linear-time RE2 matching.
+	urlUserinfoRE = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{0,31}://)([^\s/?#@"'` + "`" + `<>]+)@([A-Za-z0-9.\[\]-])`)
+
 	errGhOutputTooLarge = errors.New("gh command output exceeds maximum allowed size")
 
 	ciFailStates = map[string]bool{
@@ -294,8 +298,20 @@ func cloneStringPtr(p *string) *string {
 	return &v
 }
 
+func sanitizeSubprocessErrorText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	redacted := prescreens.RedactSecretsInText(raw)
+	if strings.Contains(redacted, "://") && strings.Contains(redacted, "@") {
+		redacted = urlUserinfoRE.ReplaceAllString(redacted, "${1}***REDACTED***@${3}")
+	}
+	return redacted
+}
+
 func compactErrorText(raw string, maxLen int) string {
-	collapsed := strings.Join(strings.Fields(raw), " ")
+	sanitized := sanitizeSubprocessErrorText(raw)
+	collapsed := strings.Join(strings.Fields(sanitized), " ")
 	runes := []rune(collapsed)
 	if len(runes) <= maxLen {
 		return collapsed
@@ -351,180 +367,23 @@ func (b *limitedBuffer) Exceeded() bool {
 	return b.exceeded
 }
 
-func currentEnvMap() map[string]string {
-	raw := os.Environ()
-	out := make(map[string]string, len(raw))
-	for _, entry := range raw {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			out[k] = v
-		}
-	}
-	return out
-}
-
 // ResolveGhExecutable safely resolves the `gh` executable from PATH, skipping
-// empty/CWD entries and refusing repo-local binaries or symlinks targeting cwd
-// or the current working directory. Returns "" if no safe `gh` binary is found.
+// empty/CWD/relative entries and refusing repo-local binaries or symlinks
+// targeting cwd or the current working directory. Returns "" if no safe `gh`
+// binary is found.
 func ResolveGhExecutable(cwd, platformName string, env map[string]string) string {
-	effectivePlatform := platformName
-	if effectivePlatform == "" {
-		if runtime.GOOS == "windows" {
-			effectivePlatform = "nt"
-		} else {
-			effectivePlatform = "posix"
-		}
-	} else if strings.EqualFold(effectivePlatform, "windows") {
-		effectivePlatform = "nt"
-	}
-
-	effectiveEnv := env
-	if effectiveEnv == nil {
-		effectiveEnv = currentEnvMap()
-	}
-
-	rawPath, hasPath := effectiveEnv["PATH"]
-	if !hasPath && effectivePlatform == "nt" {
-		for k, v := range effectiveEnv {
-			if strings.EqualFold(k, "PATH") {
-				rawPath = v
-				hasPath = true
-				break
-			}
-		}
-	}
-	if !hasPath || rawPath == "" {
-		return ""
-	}
-
-	var blockedDirs []string
-	var candidates []string
-	if cwd != "" {
-		candidates = append(candidates, cwd)
-	}
-	if wd, err := os.Getwd(); err == nil && wd != "" {
-		candidates = append(candidates, wd)
-	}
-	for _, candDir := range candidates {
-		if resolved, err := fsutil.ResolvePathStrictCycles(candDir); err == nil {
-			blockedDirs = append(blockedDirs, resolved)
-		} else if abs, absErr := filepath.Abs(candDir); absErr == nil {
-			blockedDirs = append(blockedDirs, abs)
-		}
-	}
-
-	sep := string(os.PathListSeparator)
-	if runtime.GOOS == "windows" {
-		sep = ";"
-	} else if effectivePlatform == "nt" && strings.Contains(rawPath, ";") && !strings.Contains(rawPath, sep) {
-		sep = ";"
-	}
-
-	var candidateNames []string
-	if effectivePlatform == "nt" {
-		rawPathext, hasPathext := effectiveEnv["PATHEXT"]
-		if !hasPathext {
-			for k, v := range effectiveEnv {
-				if strings.EqualFold(k, "PATHEXT") {
-					rawPathext = v
-					hasPathext = true
-					break
-				}
-			}
-		}
-		pathextStr := ".COM;.EXE;.BAT;.CMD"
-		if hasPathext {
-			pathextStr = rawPathext
-		}
-		var exts []string
-		for _, rawExt := range strings.Split(pathextStr, ";") {
-			ext := strings.TrimSpace(rawExt)
-			if ext == "" {
-				continue
-			}
-			if !strings.HasPrefix(ext, ".") {
-				ext = "." + ext
-			}
-			exts = append(exts, ext)
-		}
-		if len(exts) == 0 {
-			exts = []string{".COM", ".EXE", ".BAT", ".CMD"}
-		}
-		seenNames := make(map[string]bool, len(exts)*2)
-		for _, ext := range exts {
-			for _, variant := range []string{"gh" + strings.ToLower(ext), "gh" + ext} {
-				if !seenNames[variant] {
-					seenNames[variant] = true
-					candidateNames = append(candidateNames, variant)
-				}
-			}
-		}
-	} else {
-		candidateNames = []string{"gh"}
-	}
-
-	isBlocked := func(target string) bool {
-		for _, b := range blockedDirs {
-			if fsutil.IsWithinRoot(b, target) {
-				return true
-			}
-		}
-		return false
-	}
-
-	for _, rawEntry := range strings.Split(rawPath, sep) {
-		cleaned := strings.TrimSpace(strings.Trim(strings.TrimSpace(rawEntry), `"`))
-		if cleaned == "" || cleaned == "." || cleaned == "./" || cleaned == `.\` {
-			continue
-		}
-
-		resolvedDir, err := fsutil.ResolvePathStrictCycles(cleaned)
-		if err != nil {
-			continue
-		}
-		resolvedDirParent, err := fsutil.ResolvePathStrictCycles(filepath.Dir(cleaned))
-		if err != nil {
-			continue
-		}
-		if isBlocked(resolvedDir) || isBlocked(resolvedDirParent) {
-			continue
-		}
-		dirInfo, statErr := os.Stat(resolvedDir)
-		if statErr != nil || !dirInfo.IsDir() {
-			continue
-		}
-
-		for _, name := range candidateNames {
-			cand := filepath.Join(cleaned, name)
-			st, stErr := os.Stat(cand)
-			if stErr != nil || !st.Mode().IsRegular() {
-				continue
-			}
-			if effectivePlatform != "nt" && st.Mode().Perm()&0o111 == 0 {
-				continue
-			}
-			resolvedCand, rcErr := fsutil.ResolvePathStrictCycles(cand)
-			if rcErr != nil {
-				continue
-			}
-			resolvedParent, rpErr := fsutil.ResolvePathStrictCycles(filepath.Dir(cand))
-			if rpErr != nil {
-				continue
-			}
-			if isBlocked(resolvedCand) || isBlocked(resolvedParent) {
-				continue
-			}
-			return resolvedCand
-		}
-	}
-
-	return ""
+	return fsutil.ResolveSafeExecutable("gh", cwd, nil, platformName, env)
 }
 
-// DefaultGhRunner resolves `gh` safely via ResolveGhExecutable and executes it
-// with direct argument passing (never invoking a shell), GhTimeout when ctx has
-// no deadline, WaitDelay, and bounded stdout/stderr buffers.
-func DefaultGhRunner(ctx context.Context, cmdArgs []string, cwd string) (*GhResult, error) {
-	ghExe := ResolveGhExecutable(cwd, "", nil)
+// ResolveGhExecutableWithBlocked safely resolves the `gh` executable from PATH
+// while also refusing binaries or symlink targets under extraBlockedDirs
+// (such as a monorepo's git toplevel). Returns "" if no safe `gh` binary is found.
+func ResolveGhExecutableWithBlocked(cwd string, extraBlockedDirs []string, platformName string, env map[string]string) string {
+	return fsutil.ResolveSafeExecutable("gh", cwd, extraBlockedDirs, platformName, env)
+}
+
+func runGhWithBlocked(ctx context.Context, cmdArgs []string, cwd string, extraBlockedDirs []string) (*GhResult, error) {
+	ghExe := ResolveGhExecutableWithBlocked(cwd, extraBlockedDirs, "", nil)
 	if ghExe == "" {
 		return nil, nil
 	}
@@ -580,6 +439,19 @@ func DefaultGhRunner(ctx context.Context, cmdArgs []string, cwd string) (*GhResu
 		Stdout:   stdout.String(),
 		Stderr:   stderr.String(),
 	}, nil
+}
+
+// DefaultGhRunner resolves `gh` safely via ResolveGhExecutable and executes it
+// with direct argument passing (never invoking a shell), GhTimeout when ctx has
+// no deadline, WaitDelay, and bounded stdout/stderr buffers.
+func DefaultGhRunner(ctx context.Context, cmdArgs []string, cwd string) (*GhResult, error) {
+	return runGhWithBlocked(ctx, cmdArgs, cwd, nil)
+}
+
+func defaultGhRunnerWithBlocked(extraBlockedDirs []string) GhRunner {
+	return func(ctx context.Context, cmdArgs []string, cwd string) (*GhResult, error) {
+		return runGhWithBlocked(ctx, cmdArgs, cwd, extraBlockedDirs)
+	}
 }
 
 func jsonAnyToString(v any) string {
@@ -700,6 +572,7 @@ func parseJSONNonEmptyString(raw any) *string {
 func checkPRCIChecks(
 	ctx context.Context,
 	root string,
+	gitToplevel string,
 	branch string,
 	effectiveBase string,
 	normalizedBase string,
@@ -724,7 +597,11 @@ func checkPRCIChecks(
 
 	runner := ghRunner
 	if runner == nil {
-		runner = DefaultGhRunner
+		var extraBlocked []string
+		if gitToplevel != "" {
+			extraBlocked = []string{gitToplevel}
+		}
+		runner = defaultGhRunnerWithBlocked(extraBlocked)
 	}
 
 	cmdCopy := make([]string, len(ghPRViewCmd))
@@ -932,11 +809,11 @@ func validateDeliveryGitRef(ref, label string) (string, error) {
 
 func gitErrDetail(res gitutil.RunResult, err error) string {
 	if s := strings.TrimSpace(res.Stderr); s != "" {
-		return s
+		return sanitizeSubprocessErrorText(s)
 	}
 	if res.ExitCode == -1 {
 		if errors.Is(err, gitutil.ErrOutputTooLarge) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return err.Error()
+			return sanitizeSubprocessErrorText(err.Error())
 		}
 		return "git unavailable"
 	}
@@ -987,9 +864,18 @@ func parsePorcelainZ(raw, repoSubpath string, caseInsensitive bool) []string {
 	return dirty
 }
 
-func parseDiffChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []string {
+type diffNameStatusEntry struct {
+	isRenameOrCopy bool
+	oldGit         string
+	gitPath        string
+}
+
+func parseDiffNameStatusZ(raw string) []diffNameStatusEntry {
+	if raw == "" {
+		return nil
+	}
 	tokens := strings.Split(raw, "\x00")
-	var out []string
+	var entries []diffNameStatusEntry
 	idx := 0
 	total := len(tokens)
 	for idx < total {
@@ -1002,22 +888,37 @@ func parseDiffChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []str
 			if idx+1 >= total {
 				break
 			}
-			oldGit := tokens[idx]
-			newGit := tokens[idx+1]
+			entries = append(entries, diffNameStatusEntry{
+				isRenameOrCopy: true,
+				oldGit:         tokens[idx],
+				gitPath:        tokens[idx+1],
+			})
 			idx += 2
-			for _, candidate := range [2]string{oldGit, newGit} {
+		} else {
+			if idx >= total {
+				break
+			}
+			entries = append(entries, diffNameStatusEntry{
+				gitPath: tokens[idx],
+			})
+			idx++
+		}
+	}
+	return entries
+}
+
+func changedPathsFromDiffEntries(entries []diffNameStatusEntry, repoSubpath string, caseInsensitive bool) []string {
+	var out []string
+	for _, ent := range entries {
+		if ent.isRenameOrCopy {
+			for _, candidate := range [2]string{ent.oldGit, ent.gitPath} {
 				rel, inside := prescreens.ToRepoRel(candidate, repoSubpath, caseInsensitive)
 				if inside && rel != "" && rel != "." {
 					out = append(out, rel)
 				}
 			}
 		} else {
-			if idx >= total {
-				break
-			}
-			gitPath := tokens[idx]
-			idx++
-			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+			rel, inside := prescreens.ToRepoRel(ent.gitPath, repoSubpath, caseInsensitive)
 			if inside && rel != "" && rel != "." {
 				out = append(out, rel)
 			}
@@ -1095,54 +996,35 @@ func isPathProtected(relPath string, protectedPatterns []string, caseInsensitive
 	return false
 }
 
-func partitionDiffPathsZ(raw, repoSubpath string, exemptPatterns []string, caseInsensitive bool) (reviewableRel, exemptGit []string) {
-	tokens := strings.Split(raw, "\x00")
+func partitionDiffEntries(entries []diffNameStatusEntry, repoSubpath string, exemptPatterns []string, caseInsensitive bool) (reviewableRel, exemptGit []string) {
 	seenRel := make(map[string]bool)
 	reviewableGit := make(map[string]bool)
 	var exemptGitCandidates []string
 
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		status := tokens[idx]
-		idx++
-		if status == "" {
-			continue
-		}
-		if status[0] == 'R' || status[0] == 'C' {
-			if idx+1 >= total {
-				break
-			}
-			oldGit := tokens[idx]
-			newGit := tokens[idx+1]
-			idx += 2
-			oldRel, oldInside := prescreens.ToRepoRel(oldGit, repoSubpath, caseInsensitive)
-			newRel, newInside := prescreens.ToRepoRel(newGit, repoSubpath, caseInsensitive)
+	for _, ent := range entries {
+		if ent.isRenameOrCopy {
+			oldRel, oldInside := prescreens.ToRepoRel(ent.oldGit, repoSubpath, caseInsensitive)
+			newRel, newInside := prescreens.ToRepoRel(ent.gitPath, repoSubpath, caseInsensitive)
 			exempt := oldInside && newInside &&
 				prescreens.IsPathExempt(oldRel, exemptPatterns) &&
 				prescreens.IsPathExempt(newRel, exemptPatterns)
 			if exempt {
-				exemptGitCandidates = append(exemptGitCandidates, oldGit, newGit)
+				exemptGitCandidates = append(exemptGitCandidates, ent.oldGit, ent.gitPath)
 			} else {
-				reviewableGit[oldGit] = true
-				reviewableGit[newGit] = true
+				reviewableGit[ent.oldGit] = true
+				reviewableGit[ent.gitPath] = true
 				if newInside && newRel != "" && newRel != "." && !seenRel[newRel] {
 					seenRel[newRel] = true
 					reviewableRel = append(reviewableRel, newRel)
 				}
 			}
 		} else {
-			if idx >= total {
-				break
-			}
-			gitPath := tokens[idx]
-			idx++
-			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+			rel, inside := prescreens.ToRepoRel(ent.gitPath, repoSubpath, caseInsensitive)
 			exempt := inside && prescreens.IsPathExempt(rel, exemptPatterns)
 			if exempt {
-				exemptGitCandidates = append(exemptGitCandidates, gitPath)
+				exemptGitCandidates = append(exemptGitCandidates, ent.gitPath)
 			} else {
-				reviewableGit[gitPath] = true
+				reviewableGit[ent.gitPath] = true
 				if inside && rel != "" && rel != "." && !seenRel[rel] {
 					seenRel[rel] = true
 					reviewableRel = append(reviewableRel, rel)
@@ -1168,8 +1050,8 @@ func checkDeliveryProtectedFiles(
 	repoSubpath string,
 	scope string,
 	effectiveBase string,
-	diffBase string,
-	headSHA string,
+	hasWorktreeChanges bool,
+	loadDiffEntries func(errPrefix string) ([]diffNameStatusEntry, error),
 	caseInsensitive bool,
 	allowProtected bool,
 ) (checks.CheckResult, error) {
@@ -1191,51 +1073,38 @@ func checkDeliveryProtectedFiles(
 
 	changedPaths := make(map[string]bool)
 
-	// 1. Committed diff merge-base..HEAD
-	diffRes, diffErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"diff",
-		"--no-ext-diff",
-		"--no-textconv",
-		"--no-color",
-		"--name-status",
-		"-z",
-		diffBase+".."+headSHA,
-		"--",
-		scope,
-	)
+	// 1. Committed diff merge-base..HEAD (shared with runDeliveryPrescreens)
+	diffEntries, diffErr := loadDiffEntries(fmt.Sprintf("unable to inspect git diff against %s", checkbar.PythonReprString(effectiveBase)))
 	if diffErr != nil {
-		return checks.CheckResult{}, &DeliveryError{
-			Msg: fmt.Sprintf("unable to inspect git diff against %s: %s", checkbar.PythonReprString(effectiveBase), gitErrDetail(diffRes, diffErr)),
-			Err: diffErr,
-		}
+		return checks.CheckResult{}, diffErr
 	}
-	for _, rel := range parseDiffChangedPathsZ(diffRes.Stdout, repoSubpath, caseInsensitive) {
+	for _, rel := range changedPathsFromDiffEntries(diffEntries, repoSubpath, caseInsensitive) {
 		changedPaths[rel] = true
 	}
 
-	// 2. Staged index and working tree (including all untracked files inside dirs)
-	statusRes, statusErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"status",
-		"--porcelain",
-		"-z",
-		"--untracked-files=all",
-		"--",
-		scope,
-	)
-	if statusErr != nil {
-		return checks.CheckResult{}, &DeliveryError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", gitErrDetail(statusRes, statusErr)),
-			Err: statusErr,
+	// 2. Staged index and working tree (including all untracked files inside dirs).
+	// Skip when the working tree status check already proved there are zero dirty/untracked paths.
+	if hasWorktreeChanges {
+		statusRes, statusErr := gitutil.RunGit(
+			ctx,
+			gitToplevel,
+			"-c", "core.quotepath=false",
+			"status",
+			"--porcelain",
+			"-z",
+			"--untracked-files=all",
+			"--",
+			scope,
+		)
+		if statusErr != nil {
+			return checks.CheckResult{}, &DeliveryError{
+				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", gitErrDetail(statusRes, statusErr)),
+				Err: statusErr,
+			}
 		}
-	}
-	for _, rel := range parsePorcelainChangedPathsZ(statusRes.Stdout, repoSubpath, caseInsensitive) {
-		changedPaths[rel] = true
+		for _, rel := range parsePorcelainChangedPathsZ(statusRes.Stdout, repoSubpath, caseInsensitive) {
+			changedPaths[rel] = true
+		}
 	}
 
 	var violations []string
@@ -1391,32 +1260,17 @@ func runDeliveryPrescreens(
 	repoSubpath string,
 	diffBase string,
 	headSHA string,
+	loadDiffEntries func(errPrefix string) ([]diffNameStatusEntry, error),
 	exemptPatterns []string,
 	caseInsensitive bool,
 	includePerfPrescreen bool,
 ) ([]checks.CheckResult, []prescreens.PrescreenFinding, error) {
 	diffRange := diffBase + ".." + headSHA
-	nsRes, nsErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"diff",
-		"--no-ext-diff",
-		"--no-textconv",
-		"--no-color",
-		"--name-status",
-		"-z",
-		diffRange,
-		"--",
-		scope,
-	)
+	diffEntries, nsErr := loadDiffEntries("unable to list git diff paths for prescreens")
 	if nsErr != nil {
-		return nil, nil, &DeliveryError{
-			Msg: fmt.Sprintf("unable to list git diff paths for prescreens: %s", gitErrDetail(nsRes, nsErr)),
-			Err: nsErr,
-		}
+		return nil, nil, nsErr
 	}
-	reviewableRel, exemptGit := partitionDiffPathsZ(nsRes.Stdout, repoSubpath, exemptPatterns, caseInsensitive)
+	reviewableRel, exemptGit := partitionDiffEntries(diffEntries, repoSubpath, exemptPatterns, caseInsensitive)
 
 	diffText := ""
 	if len(reviewableRel) > 0 {
@@ -1622,6 +1476,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		"status",
 		"--porcelain",
 		"-z",
+		"--untracked-files=normal",
 		"--",
 		scope,
 	)
@@ -1633,6 +1488,40 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	}
 	dirtyFiles := parsePorcelainZ(statusRes.Stdout, repoSubpath, caseInsensitive)
 	dirty := len(dirtyFiles) > 0
+	hasWorktreeChanges := dirty || statusRes.Stdout != ""
+
+	var (
+		diffEntries       []diffNameStatusEntry
+		diffEntriesLoaded bool
+	)
+	loadDiffEntries := func(errPrefix string) ([]diffNameStatusEntry, error) {
+		if diffEntriesLoaded {
+			return diffEntries, nil
+		}
+		nsRes, nsErr := gitutil.RunGit(
+			ctx,
+			gitToplevel,
+			"-c", "core.quotepath=false",
+			"diff",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-color",
+			"--name-status",
+			"-z",
+			diffBase+".."+headSHA,
+			"--",
+			scope,
+		)
+		if nsErr != nil {
+			return nil, &DeliveryError{
+				Msg: fmt.Sprintf("%s: %s", errPrefix, gitErrDetail(nsRes, nsErr)),
+				Err: nsErr,
+			}
+		}
+		diffEntries = parseDiffNameStatusZ(nsRes.Stdout)
+		diffEntriesLoaded = true
+		return diffEntries, nil
+	}
 
 	checkList := make([]checks.CheckResult, 0, 12)
 
@@ -1714,8 +1603,8 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		repoSubpath,
 		scope,
 		effectiveBase,
-		diffBase,
-		headSHA,
+		hasWorktreeChanges,
+		loadDiffEntries,
 		caseInsensitive,
 		opts.AllowProtected,
 	)
@@ -1737,6 +1626,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 			repoSubpath,
 			diffBase,
 			headSHA,
+			loadDiffEntries,
 			exemptPatterns,
 			caseInsensitive,
 			cfg.Bar.PerformanceAudit,
@@ -1757,6 +1647,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	ciCheck, prNumber, prState, prBaseRef, prMergeState := checkPRCIChecks(
 		ctx,
 		root,
+		gitToplevel,
 		branch,
 		effectiveBase,
 		normalizedBase,

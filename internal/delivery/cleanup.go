@@ -254,25 +254,16 @@ func safeRemoveDirInRoot(containerRoot *os.Root, name string, expectedLinfo os.F
 		}
 	}
 
-	openRoots := []*os.Root{rootSub}
-	closeAllOpen := func() {
-		for i := len(openRoots) - 1; i >= 0; i-- {
-			if openRoots[i] != nil {
-				_ = openRoots[i].Close()
-			}
-		}
-		openRoots = nil
-	}
-	defer closeAllOpen()
-
 	rootStat, statErr := rootSub.Stat(".")
 	if statErr != nil {
+		_ = rootSub.Close()
 		return &DeliveryError{
 			Msg: fmt.Sprintf("unable to stat directory for removal %s: %v", name, statErr),
 			Err: statErr,
 		}
 	}
 	if !rootStat.IsDir() || !os.SameFile(expectedLinfo, rootStat) {
+		_ = rootSub.Close()
 		return &DeliveryError{
 			Msg: fmt.Sprintf("refusing to delete symlink or swapped directory: %s", name),
 		}
@@ -283,6 +274,14 @@ func safeRemoveDirInRoot(containerRoot *os.Root, name string, expectedLinfo os.F
 		dirName:    name,
 		curRoot:    rootSub,
 	}}
+	defer func() {
+		for i := len(stack) - 1; i >= 0; i-- {
+			if stack[i] != nil && stack[i].curRoot != nil {
+				_ = stack[i].curRoot.Close()
+				stack[i].curRoot = nil
+			}
+		}
+	}()
 
 	for len(stack) > 0 {
 		frame := stack[len(stack)-1]
@@ -367,16 +366,17 @@ func safeRemoveDirInRoot(containerRoot *os.Root, name string, expectedLinfo os.F
 					Err: openErr,
 				}
 			}
-			openRoots = append(openRoots, subRoot)
 
 			subInfo, serr := subRoot.Stat(".")
 			if serr != nil {
+				_ = subRoot.Close()
 				return &DeliveryError{
 					Msg: fmt.Sprintf("unable to stat subdirectory %s: %v", next.name, serr),
 					Err: serr,
 				}
 			}
 			if !subInfo.IsDir() || !os.SameFile(next.linfo, subInfo) {
+				_ = subRoot.Close()
 				return &DeliveryError{
 					Msg: fmt.Sprintf("refusing to delete symlink or swapped directory: %s", next.name),
 				}
@@ -389,14 +389,9 @@ func safeRemoveDirInRoot(containerRoot *os.Root, name string, expectedLinfo os.F
 			continue
 		}
 
+		stack[len(stack)-1] = nil
 		stack = stack[:len(stack)-1]
 		// Close curRoot handle BEFORE removing the directory (required on Windows).
-		for i := len(openRoots) - 1; i >= 0; i-- {
-			if openRoots[i] == frame.curRoot {
-				openRoots[i] = nil
-				break
-			}
-		}
 		if cerr := frame.curRoot.Close(); cerr != nil {
 			return &DeliveryError{
 				Msg: fmt.Sprintf("unable to close directory handle %s: %v", frame.dirName, cerr),

@@ -1109,3 +1109,143 @@ func TestPrepareBaselineSweepTrackedSymlinkTrigger(t *testing.T) {
 		t.Errorf("expected filesystem_symlink trigger for src/link_app.py")
 	}
 }
+
+func TestWriteBundleSafelyRejectsTrailingPathSeparator(t *testing.T) {
+	home, repo := initProjectRepo(t, t.TempDir(), nil)
+	outBase := filepath.Join(t.TempDir(), "nonexistent_dir")
+	candidates := []string{outBase + "/"}
+	if runtime.GOOS == "windows" {
+		candidates = append(candidates, outBase+`\`)
+	}
+	for _, outPath := range candidates {
+		_, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+			OutPath:     String(outPath),
+		})
+		if err == nil {
+			t.Fatalf("PrepareSweep(--out %q) unexpectedly succeeded", outPath)
+		}
+		var spErr *SweepPrepError
+		if !errors.As(err, &spErr) {
+			t.Errorf("PrepareSweep(--out %q) expected *SweepPrepError, got %T: %v", outPath, err, err)
+		}
+		if _, statErr := os.Lstat(outBase); !os.IsNotExist(statErr) {
+			t.Errorf("PrepareSweep(--out %q) unexpectedly materialized %s (err=%v)", outPath, outBase, statErr)
+		}
+	}
+}
+
+func TestPosixPathMatchRollingDPParity(t *testing.T) {
+	cases := []struct {
+		normRel string
+		pattern string
+		want    bool
+	}{
+		// Basic wildcards (*, ?, bracket classes) and suffix anchoring
+		{"src/foo/bar.py", "*.py", true},
+		{"src/foo/bar.py", "bar.py", true},
+		{"src/foo/bar.py", "foo/bar.py", true},
+		{"src/foo/bar.py", "foo/b?r.py", true},
+		{"src/foo/bar.py", "foo/b[a-c]r.py", true},
+		{"src/foo/bar.py", "foo/b[!a-c]r.py", false},
+		{"src/foo/bar.py", "other/bar.py", false},
+		{"bar.py", "foo/bar.py", false},
+
+		// Anchored leading slash & empty patterns fail to match relative paths
+		{"src/foo/bar.py", "", false},
+		{"src/foo/bar.py", "/", false},
+		{"src/foo/bar.py", "/src/foo/bar.py", false},
+		{"src/foo/bar.py", "/src/**/bar.py", false},
+
+		// Trailing slashes trimmed
+		{"src/foo/bar.py", "foo/bar.py/", true},
+		{"src/foo/bar.py", "src/**/bar.py/", true},
+
+		// ** matching zero, one, and many segments (leading, middle, trailing, multiple)
+		{"a/b", "**", true},
+		{"a/b", "**/**", true},
+		{"foo", "**/foo", true},
+		{"a/b/foo", "**/foo", true},
+		{"bar/foo", "foo/**", true},
+		{"bar/foo/baz/qux", "foo/**", true},
+		{"x/a/b", "a/**/b", true},
+		{"x/a/y/z/b", "a/**/b", true},
+		{"a/b/c", "a/**/b", false},
+		{"p/a/q/b/r/c", "a/**/b/**/c", true},
+		{"p/a/b/c", "a/**/b/**/c", true},
+		{"p/a/q/b/r/d", "a/**/b/**/c", false},
+		{"tests/fixtures/deep/sub/test_x.py", "**/fixtures/**/*.py", true},
+		{"tests/fixtures/test_x.py", "**/fixtures/**/*.py", true},
+		{"tests/other/test_x.py", "**/fixtures/**/*.py", false},
+		{"a/b/c.txt", "a/**/c.?", false},
+		{"a/b/c.x", "a/**/c.?", true},
+	}
+
+	for _, tc := range cases {
+		if got := posixPathMatch(tc.normRel, tc.pattern); got != tc.want {
+			t.Errorf("posixPathMatch(%q, %q) = %v, want %v", tc.normRel, tc.pattern, got, tc.want)
+		}
+		compiled := compileIgnoreGlobs([]string{tc.pattern})
+		gotCompiled := compiled[0].matchPosixSegs(splitPathSegRunes(tc.normRel))
+		if gotCompiled != tc.want {
+			t.Errorf("compiled matchPosixSegs(%q, %q) = %v, want %v", tc.normRel, tc.pattern, gotCompiled, tc.want)
+		}
+	}
+}
+
+func TestBaselineCrossChunkSkillMatchCacheParity(t *testing.T) {
+	home := t.TempDir()
+	skillDir := filepath.Join(home, ".claude", "skills", "backend-arch")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(skillDir, "SKILL.md"), "---\nname: agency-backend-architect\ndescription: Backend software architecture engineering and code reviewer\n---\n# Backend\n")
+
+	inv, err := skills.DiscoverSkills(context.Background(), skills.DiscoverOptions{
+		HomeDir:        home,
+		IncludeManaged: false,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverSkills: %v", err)
+	}
+
+	cache := make(map[skillMatchCacheKey][]skills.SkillMatch)
+	chunkSets := [][]string{
+		{"src/alpha.py", "src/alpha_helper.py"},
+		{"src/beta.go", "src/beta_helper.go"},
+		{"docs/guide.md", "src/gamma.py"},
+	}
+	for i, files := range chunkSets {
+		opts := skills.MatchFromPathsOptions{
+			SecuritySensitive:    i == 0,
+			SecurityFiles:        []string{"src/alpha.py"},
+			PerformanceSensitive: i == 1,
+			PerformanceFiles:     []string{"src/beta.go"},
+			IncludeCodeReview:    skills.Bool(true),
+			Limit:                3,
+		}
+		want, err := skills.MatchSkillsFromPaths(files, inv, opts)
+		if err != nil {
+			t.Fatalf("MatchSkillsFromPaths chunk %d: %v", i, err)
+		}
+		got, err := matchChunkSkillsCached(files, inv, opts, cache)
+		if err != nil {
+			t.Fatalf("matchChunkSkillsCached chunk %d: %v", i, err)
+		}
+		if len(got.Domains) != len(want.Domains) || len(got.UnmatchedDomains) != len(want.UnmatchedDomains) || got.PauseRequired != want.PauseRequired {
+			t.Fatalf("chunk %d routing mismatch:\ngot:  %+v\nwant: %+v", i, got, want)
+		}
+		for d := range want.Domains {
+			if got.Domains[d].Domain != want.Domains[d].Domain ||
+				got.Domains[d].Query != want.Domains[d].Query ||
+				got.Domains[d].Matched != want.Domains[d].Matched ||
+				len(got.Domains[d].Matches) != len(want.Domains[d].Matches) {
+				t.Errorf("chunk %d domain %d mismatch: got=%+v want=%+v", i, d, got.Domains[d], want.Domains[d])
+			}
+		}
+	}
+	if len(cache) == 0 {
+		t.Errorf("expected cross-chunk skill match cache to be populated")
+	}
+}

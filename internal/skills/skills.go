@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -112,6 +113,8 @@ type SkillMatch struct {
 }
 
 // SkillsInventory is the aggregated inventory returned by DiscoverSkills.
+// Its Skills slice is treated as immutable after the first MatchSkills call,
+// which lazily builds a concurrency-safe search index via sync.Once.
 type SkillsInventory struct {
 	Skills                       []DiscoveredSkill
 	HarnessesScanned             []string
@@ -119,6 +122,72 @@ type SkillsInventory struct {
 	RecommendedSpecialistCatalog string
 	Warnings                     []string
 	OrchestrationMode            string
+
+	indexOnce sync.Once
+	index     []indexedSkill
+}
+
+type indexedSkill struct {
+	skill       DiscoveredSkill
+	nameDirSet  map[string]bool
+	nameDirLong []string
+	categorySet map[string]bool
+	descSet     map[string]bool
+	descLong    []string
+	normName    string
+	normDir     string
+	normDesc    string
+}
+
+func (inv *SkillsInventory) ensureIndex() []indexedSkill {
+	inv.indexOnce.Do(func() {
+		idx := make([]indexedSkill, len(inv.Skills))
+		for i, skill := range inv.Skills {
+			nameTokens := tokenize(skill.Name)
+			dirTokens := tokenize(skill.DirName)
+			nameDirSet := make(map[string]bool, len(nameTokens)+len(dirTokens))
+			for _, t := range nameTokens {
+				nameDirSet[t] = true
+			}
+			for _, t := range dirTokens {
+				nameDirSet[t] = true
+			}
+
+			var nameDirLong []string
+			for t := range nameDirSet {
+				if len(t) >= 4 {
+					nameDirLong = append(nameDirLong, t)
+				}
+			}
+
+			var categorySet map[string]bool
+			if skill.Category != nil && *skill.Category != "" {
+				categorySet = toTokenSet(tokenize(*skill.Category))
+			}
+
+			descSet := toTokenSet(tokenize(skill.Description))
+			var descLong []string
+			for t := range descSet {
+				if len(t) >= 4 {
+					descLong = append(descLong, t)
+				}
+			}
+
+			idx[i] = indexedSkill{
+				skill:       skill,
+				nameDirSet:  nameDirSet,
+				nameDirLong: nameDirLong,
+				categorySet: categorySet,
+				descSet:     descSet,
+				descLong:    descLong,
+				normName:    normalizePhrase(skill.Name),
+				normDir:     normalizePhrase(skill.DirName),
+				normDesc:    normalizePhrase(skill.Description),
+			}
+		}
+		inv.index = idx
+	})
+	return inv.index
 }
 
 // DomainSkillMatch represents matched specialist skills for a single inferred domain.
@@ -530,6 +599,8 @@ func ParseFrontmatter(text string) map[string]string {
 	hasCurrentKey := false
 	blockStyle := ""
 	var blockLines []string
+	var contParts []string
+	hasCont := false
 
 	flushBlock := func() {
 		if hasCurrentKey && blockStyle != "" {
@@ -537,6 +608,17 @@ func ParseFrontmatter(text string) map[string]string {
 		}
 		blockStyle = ""
 		blockLines = nil
+	}
+
+	flushPlain := func() {
+		if !hasCont {
+			return
+		}
+		if hasCurrentKey {
+			data[currentKey] = strings.TrimSpace(strings.Join(contParts, " "))
+		}
+		contParts = nil
+		hasCont = false
 	}
 
 	for _, raw := range lines[1:endIdx] {
@@ -554,13 +636,17 @@ func ParseFrontmatter(text string) map[string]string {
 			continue
 		}
 		if isIndented && hasCurrentKey {
-			if data[currentKey] != "" {
-				data[currentKey] = strings.TrimSpace(data[currentKey] + " " + trimmed)
-			} else {
-				data[currentKey] = trimmed
+			if !hasCont {
+				hasCont = true
+				if cur := data[currentKey]; cur != "" {
+					contParts = append(contParts, cur)
+				}
 			}
+			contParts = append(contParts, trimmed)
 			continue
 		}
+
+		flushPlain()
 
 		colonIdx := strings.IndexByte(raw, ':')
 		if colonIdx < 0 {
@@ -595,6 +681,7 @@ func ParseFrontmatter(text string) map[string]string {
 	}
 
 	flushBlock()
+	flushPlain()
 	return data
 }
 
@@ -1203,12 +1290,12 @@ func (pm phraseMatcher) matches(target string) bool {
 	return false
 }
 
-func hasPrefixMatch(tok string, candidates map[string]bool) bool {
+func hasPrefixMatch(tok string, candidates []string) bool {
 	if len(tok) < 4 {
 		return false
 	}
-	for cand := range candidates {
-		if len(cand) >= 4 && (strings.HasPrefix(cand, tok) || strings.HasPrefix(tok, cand)) {
+	for _, cand := range candidates {
+		if strings.HasPrefix(cand, tok) || strings.HasPrefix(tok, cand) {
 			return true
 		}
 	}
@@ -1257,43 +1344,30 @@ func MatchSkills(query string, inventory *SkillsInventory, limit int) ([]SkillMa
 	normQuery := normalizePhrase(query)
 	pm := preparePhraseMatcher(normQuery)
 
+	indexed := inventory.ensureIndex()
 	matches := make([]SkillMatch, 0)
 	totalQueryTokens := float64(len(queryTokens))
 
-	for _, skill := range inventory.Skills {
-		nameTokens := tokenize(skill.Name)
-		dirTokens := tokenize(skill.DirName)
-		nameDirSet := make(map[string]bool, len(nameTokens)+len(dirTokens))
-		for _, t := range nameTokens {
-			nameDirSet[t] = true
-		}
-		for _, t := range dirTokens {
-			nameDirSet[t] = true
-		}
-
-		var categorySet map[string]bool
-		if skill.Category != nil && *skill.Category != "" {
-			categorySet = toTokenSet(tokenize(*skill.Category))
-		}
-		descSet := toTokenSet(tokenize(skill.Description))
+	for i := range indexed {
+		entry := &indexed[i]
 
 		rawScore := 0.0
 		matched := make([]string, 0, len(queryTokens))
 		for _, tok := range queryTokens {
 			tokScore := 0.0
-			if nameDirSet[tok] {
+			if entry.nameDirSet[tok] {
 				tokScore += 6.0
-			} else if hasPrefixMatch(tok, nameDirSet) {
+			} else if hasPrefixMatch(tok, entry.nameDirLong) {
 				tokScore += 4.0
 			}
 
-			if categorySet != nil && categorySet[tok] {
+			if entry.categorySet[tok] {
 				tokScore += 4.0
 			}
 
-			if descSet != nil && descSet[tok] {
+			if entry.descSet[tok] {
 				tokScore += 3.0
-			} else if descSet != nil && hasPrefixMatch(tok, descSet) {
+			} else if hasPrefixMatch(tok, entry.descLong) {
 				tokScore += 1.5
 			}
 
@@ -1308,12 +1382,9 @@ func MatchSkills(query string, inventory *SkillsInventory, limit int) ([]SkillMa
 		}
 
 		if pm.valid {
-			normName := normalizePhrase(skill.Name)
-			normDir := normalizePhrase(skill.DirName)
-			normDesc := normalizePhrase(skill.Description)
-			if pm.matches(normName) || pm.matches(normDir) {
+			if pm.matches(entry.normName) || pm.matches(entry.normDir) {
 				rawScore += 20.0
-			} else if pm.matches(normDesc) {
+			} else if pm.matches(entry.normDesc) {
 				rawScore += 10.0
 			}
 		}
@@ -1329,7 +1400,7 @@ func MatchSkills(query string, inventory *SkillsInventory, limit int) ([]SkillMa
 		}
 
 		matches = append(matches, SkillMatch{
-			Skill:         skill,
+			Skill:         entry.skill,
 			Score:         score,
 			MatchedTokens: matched,
 		})

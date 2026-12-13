@@ -798,7 +798,7 @@ func removeContainedFile(targetPath, containmentRoot string) error {
 	if err != nil {
 		return wrapFindingsError(err, "unable to remove findings file %s: %v", verified, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	if isInfoSymlinkOrJunction(info) {
 		return wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to delete symlink or junction: %s", verified)
 	}
 	if !info.Mode().IsRegular() {
@@ -1841,7 +1841,8 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 		} else if statErr != nil {
 			return nil, wrapFindingsError(statErr, "unable to read branch findings file %s: %v", fctx.fileLabel, statErr)
 		}
-		if _, err := readRegularFileContained(srcPath, fctx.containmentRoot, fctx.fileLabel, false); err != nil {
+		srcText, err := readRegularFileContained(srcPath, fctx.containmentRoot, fctx.fileLabel, false)
+		if err != nil {
 			return nil, err
 		}
 
@@ -1887,30 +1888,14 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 		dstRel := relToPosix(fctx.root, dstPath)
 
 		if !opts.DryRun {
-			if _, err := nits.MkdirContainedNoSymlinks(archiveDir, fctx.containmentRoot); err != nil {
-				return nil, wrapWriteErr(err, false)
-			}
-			verifiedSrc, err := assertContainedNoSymlinks(srcPath, fctx.containmentRoot)
-			if err != nil {
-				return nil, err
-			}
-			verifiedDst, err := assertContainedNoSymlinks(dstPath, fctx.containmentRoot)
-			if err != nil {
-				return nil, err
-			}
-			srcLink2, err := isSymlinkOrJunction(verifiedSrc)
-			if err != nil {
-				return nil, wrapConfigError(err, "unable to inspect path %s: %v", verifiedSrc, err)
-			}
-			dstLink2, err := isSymlinkOrJunction(verifiedDst)
-			if err != nil {
-				return nil, wrapConfigError(err, "unable to inspect path %s: %v", verifiedDst, err)
-			}
-			if srcLink2 || dstLink2 {
-				return nil, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to move across symlink or junction")
-			}
-			if err := os.Rename(verifiedSrc, verifiedDst); err != nil {
+			if err := fsutil.WriteFileAtomicInRoot(fctx.containmentRoot, dstPath, []byte(srcText), 0o644); err != nil {
+				if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrPathEscapesRoot) || errors.Is(err, fsutil.ErrNotRegularFile) {
+					return nil, wrapWriteErr(err, false)
+				}
 				return nil, wrapFindingsError(err, "unable to archive %s -> %s: %v", fctx.fileLabel, dstRel, err)
+			}
+			if err := removeContainedFile(srcPath, fctx.containmentRoot); err != nil {
+				return nil, err
 			}
 		}
 

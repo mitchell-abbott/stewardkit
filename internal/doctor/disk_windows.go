@@ -47,9 +47,11 @@ func freeDiskGB(path string) (float64, error) {
 }
 
 // readRegularBytesNoFollow verifies targetPath is not a symlink or junction,
-// opens it read-only, verifies via fstat that it is a regular file, and reads
-// either up to maxBytes (returning FileTooLargeError if exceeded when
-// rejectOversize is true) or a bounded prefix of at most maxBytes bytes.
+// opens it read-only via CreateFile with FILE_FLAG_OPEN_REPARSE_POINT so
+// reparse points are never followed, validates handle attributes, FILE_TYPE_DISK,
+// regular-file mode, and handle identity via os.SameFile, and reads either up
+// to maxBytes (returning FileTooLargeError if exceeded when rejectOversize is
+// true) or a bounded prefix of at most maxBytes bytes.
 func readRegularBytesNoFollow(targetPath string, maxBytes int64, rejectOversize bool) ([]byte, error) {
 	if targetPath == "" || strings.ContainsRune(targetPath, 0) {
 		return nil, fmt.Errorf("%w: %q", fsutil.ErrInvalidPath, targetPath)
@@ -69,10 +71,51 @@ func readRegularBytesNoFollow(targetPath string, maxBytes int64, rejectOversize 
 		return nil, fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, targetPath)
 	}
 
-	f, err := os.Open(targetPath)
+	pathPtr, err := syscall.UTF16PtrFromString(targetPath)
 	if err != nil {
 		return nil, err
 	}
+
+	shareMode := uint32(syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE | syscall.FILE_SHARE_DELETE)
+	attrs := uint32(syscall.FILE_ATTRIBUTE_NORMAL | syscall.FILE_FLAG_OPEN_REPARSE_POINT)
+	h, err := syscall.CreateFile(
+		pathPtr,
+		syscall.GENERIC_READ,
+		shareMode,
+		nil,
+		syscall.OPEN_EXISTING,
+		attrs,
+		0,
+	)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: targetPath, Err: err}
+	}
+
+	var byHandle syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &byHandle); err != nil {
+		_ = syscall.CloseHandle(h)
+		return nil, &os.PathError{Op: "stat", Path: targetPath, Err: err}
+	}
+	if byHandle.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = syscall.CloseHandle(h)
+		return nil, fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, targetPath)
+	}
+	if byHandle.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = syscall.CloseHandle(h)
+		return nil, fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, targetPath)
+	}
+
+	fileType, err := syscall.GetFileType(h)
+	if err != nil {
+		_ = syscall.CloseHandle(h)
+		return nil, &os.PathError{Op: "stat", Path: targetPath, Err: err}
+	}
+	if fileType != syscall.FILE_TYPE_DISK {
+		_ = syscall.CloseHandle(h)
+		return nil, fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, targetPath)
+	}
+
+	f := os.NewFile(uintptr(h), targetPath)
 	defer f.Close()
 
 	info, err := f.Stat()
@@ -81,6 +124,9 @@ func readRegularBytesNoFollow(targetPath string, maxBytes int64, rejectOversize 
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, targetPath)
+	}
+	if !os.SameFile(linfo, info) {
+		return nil, fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, targetPath)
 	}
 	if rejectOversize && info.Size() > maxBytes {
 		return nil, &fsutil.FileTooLargeError{Path: targetPath, MaxBytes: maxBytes}

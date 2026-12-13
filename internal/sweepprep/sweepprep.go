@@ -624,7 +624,6 @@ func runPreSweepChecks(
 	ctx context.Context,
 	repoRoot string,
 	cfg *config.Config,
-	resolvedHome string,
 	branch string,
 	effectiveBase string,
 	dirty bool,
@@ -669,12 +668,7 @@ func runPreSweepChecks(
 		b := effectiveBase
 		protBaseRef = &b
 	}
-	cbReport, err := checkbar.RunCheckBar(ctx, repoRoot, checkbar.Options{
-		BaseRef:           protBaseRef,
-		AllowProtected:    allowProtected,
-		IncludePrescreens: checkbar.Bool(false),
-		HomeDir:           resolvedHome,
-	})
+	protCheck, err := checkbar.CheckProtectedFilesGate(ctx, repoRoot, cfg, allowProtected, protBaseRef)
 	if err != nil {
 		var cbErr *checkbar.CheckBarError
 		if errors.As(err, &cbErr) {
@@ -682,24 +676,8 @@ func runPreSweepChecks(
 		}
 		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
 	}
-	var protCheck, figCheck *checks.CheckResult
-	for i := range cbReport.Checks {
-		c := cbReport.Checks[i]
-		switch c.Name {
-		case "protected_files":
-			cCopy := c
-			protCheck = &cCopy
-		case "no_test_figures_in_docs":
-			cCopy := c
-			figCheck = &cCopy
-		}
-	}
-	if protCheck != nil {
-		results = append(results, *protCheck)
-	}
-	if figCheck != nil {
-		results = append(results, *figCheck)
-	}
+	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
+	results = append(results, protCheck, figCheck)
 
 	if !dirty {
 		results = append(results, checks.CheckResult{
@@ -1556,6 +1534,10 @@ func writeBundleSafely(outPath, repoRoot, bundleMarkdown string) (string, error)
 		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to resolve output path %s: %v", outPath, err), Err: err}
 	}
 	rawOut := stripWinExtendedPrefix(expandedOut)
+	if strings.HasSuffix(outPath, "/") || strings.HasSuffix(rawOut, "/") ||
+		(runtime.GOOS == "windows" && (strings.HasSuffix(outPath, `\`) || strings.HasSuffix(rawOut, `\`))) {
+		return "", &SweepPrepError{Msg: fmt.Sprintf("output path must not end with a path separator: %s", outPath)}
+	}
 
 	resolvedRepo, err := fsutil.ResolvePathStrictCycles(repoRoot)
 	if err != nil {
@@ -1942,7 +1924,6 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 			ctx,
 			root,
 			cfg,
-			resolvedHome,
 			branch,
 			effectiveBase,
 			dirty,

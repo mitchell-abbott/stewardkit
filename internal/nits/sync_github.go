@@ -6,13 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 const (
@@ -37,6 +42,7 @@ var (
 	githubNameRE  = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	githubHTTPSRE = regexp.MustCompile(`(?i)^https?://(?:[^/@]+@)?github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?$`)
 	githubSSHRE   = regexp.MustCompile(`(?i)^(?:ssh://)?git@github\.com(?::\d+)?[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$`)
+	urlUserinfoRE = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^/\s?#"'` + "`" + `<>]+)@`)
 )
 
 // CommandResult captures stdout, stderr, and exit code from an external CLI command (`gh` or `git`).
@@ -123,12 +129,108 @@ func (b *limitedOutputBuffer) Exceeded() bool {
 	return b.exceeded
 }
 
-// DefaultGhRunner executes args directly via os/exec without a shell, enforcing
-// DefaultCommandTimeout, DefaultCommandWaitDelay, and bounded stdout/stderr buffers.
+func cleanGitEnv() []string {
+	raw := os.Environ()
+	env := make([]string, 0, len(raw)+1)
+	for _, entry := range raw {
+		if key, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(key, "GIT_TERMINAL_PROMPT") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env, "GIT_TERMINAL_PROMPT=0")
+}
+
+// gitExtraBlockedDirs locates the nearest enclosing git worktree root for dir
+// without spawning an untrusted git subprocess, so ResolveSafeExecutable blocks
+// repo-root decoys even when invoked from a nested monorepo subdirectory.
+func gitExtraBlockedDirs(dir string) []string {
+	start := dir
+	if start == "" {
+		if wd, err := os.Getwd(); err == nil {
+			start = wd
+		}
+	}
+	if start == "" {
+		return nil
+	}
+
+	var extra []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if !seen[clean] {
+			seen[clean] = true
+			extra = append(extra, clean)
+		}
+	}
+	walkForGitRoot := func(base string) {
+		cur := filepath.Clean(base)
+		for {
+			if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
+				add(cur)
+				return
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return
+			}
+			cur = parent
+		}
+	}
+
+	if resolved, err := fsutil.ResolvePathStrictCycles(start); err == nil {
+		walkForGitRoot(resolved)
+	}
+	if abs, err := filepath.Abs(start); err == nil {
+		walkForGitRoot(abs)
+	}
+	if wt := strings.TrimSpace(os.Getenv("GIT_WORK_TREE")); wt != "" {
+		add(wt)
+	}
+	return extra
+}
+
+// sanitizeCommandOutput strips URL userinfo credentials (including short passwords
+// under 8 chars) and redacts known secret tokens before embedding command output
+// or remote URLs into user-facing errors.
+func sanitizeCommandOutput(text string) string {
+	if text == "" {
+		return ""
+	}
+	cleaned := text
+	if strings.Contains(cleaned, "://") && strings.Contains(cleaned, "@") {
+		cleaned = urlUserinfoRE.ReplaceAllString(cleaned, "${1}<redacted>@")
+	}
+	return prescreens.RedactSecretsInText(cleaned)
+}
+
+// DefaultGhRunner executes allowlisted `gh` or `git` commands directly via os/exec
+// without a shell, resolving the executable safely outside repo/CWD/git-toplevel
+// directories and enforcing DefaultCommandTimeout, DefaultCommandWaitDelay,
+// GIT_TERMINAL_PROMPT=0 for git, and bounded stdout/stderr buffers.
 func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandResult, error) {
 	if len(args) == 0 {
 		return CommandResult{ExitCode: -1}, newNitsError("empty command")
 	}
+	exe := args[0]
+	if exe != "gh" && exe != "git" {
+		return CommandResult{ExitCode: -1}, newNitsError("disallowed command %q (only `gh` and `git` are permitted)", exe)
+	}
+
+	extraBlocked := gitExtraBlockedDirs(dir)
+	resolvedExe := fsutil.ResolveSafeExecutable(exe, dir, extraBlocked, "", nil)
+	if resolvedExe == "" {
+		hint := ""
+		if exe == "gh" {
+			hint = "; install https://cli.github.com/ and run `gh auth login`"
+		}
+		return CommandResult{ExitCode: -1}, wrapNitsError(exec.ErrNotFound, "required CLI `%s` was not found on PATH%s", exe, hint)
+	}
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -140,9 +242,12 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	cmd := exec.CommandContext(runCtx, args[0], args[1:]...)
+	cmd := exec.CommandContext(runCtx, resolvedExe, args[1:]...)
 	cmd.Dir = dir
 	cmd.WaitDelay = DefaultCommandWaitDelay
+	if exe == "git" {
+		cmd.Env = cleanGitEnv()
+	}
 
 	stdout := &limitedOutputBuffer{limit: DefaultMaxCommandStdoutBytes, onExceed: cancelRun}
 	stderr := &limitedOutputBuffer{limit: DefaultMaxCommandStderrBytes, onExceed: cancelRun}
@@ -157,16 +262,15 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 
 	if stdout.Exceeded() {
 		res.ExitCode = -1
-		return res, newNitsError("command stdout exceeded %d bytes (%s)", DefaultMaxCommandStdoutBytes, args[0])
+		return res, newNitsError("command stdout exceeded %d bytes (%s)", DefaultMaxCommandStdoutBytes, exe)
 	}
 	if stderr.Exceeded() {
 		res.ExitCode = -1
-		return res, newNitsError("command stderr exceeded %d bytes (%s)", DefaultMaxCommandStderrBytes, args[0])
+		return res, newNitsError("command stderr exceeded %d bytes (%s)", DefaultMaxCommandStderrBytes, exe)
 	}
 
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			exe := args[0]
 			hint := ""
 			if exe == "gh" {
 				hint = "; install https://cli.github.com/ and run `gh auth login`"
@@ -177,12 +281,12 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 		if errors.As(err, &exitErr) {
 			res.ExitCode = exitErr.ExitCode()
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return res, wrapNitsError(ctxErr, "command aborted (%s): %v", args[0], ctxErr)
+				return res, wrapNitsError(ctxErr, "command aborted (%s): %v", exe, ctxErr)
 			}
 			return res, nil
 		}
 		res.ExitCode = -1
-		return res, wrapNitsError(err, "failed to run `%s`: %v", args[0], err)
+		return res, wrapNitsError(err, "failed to run `%s`: %v", exe, err)
 	}
 	return res, nil
 }
@@ -194,7 +298,7 @@ func runChecked(ctx context.Context, runner GhRunner, args []string, dir string)
 		if errors.As(err, &ne) {
 			return "", err
 		}
-		return "", wrapNitsError(err, "%v", err)
+		return "", wrapNitsError(err, "%s", sanitizeCommandOutput(err.Error()))
 	}
 	if res.ExitCode != 0 {
 		errText := strings.TrimSpace(res.Stderr)
@@ -208,7 +312,7 @@ func runChecked(ctx context.Context, runner GhRunner, args []string, dir string)
 		if prefixLen > 4 {
 			prefixLen = 4
 		}
-		return "", newNitsError("command failed (%s): %s", strings.Join(args[:prefixLen], " "), errText)
+		return "", newNitsError("command failed (%s): %s", strings.Join(args[:prefixLen], " "), sanitizeCommandOutput(errText))
 	}
 	return res.Stdout, nil
 }
@@ -270,7 +374,7 @@ func ResolveGitHubRepo(ctx context.Context, repoRoot string, githubRepo *string,
 		if errors.As(err, &ne) {
 			return "", err
 		}
-		return "", wrapNitsError(err, "unable to detect GitHub repo from `git remote get-url origin`: %v; pass --repo OWNER/REPO explicitly", err)
+		return "", wrapNitsError(err, "unable to detect GitHub repo from `git remote get-url origin`: %s; pass --repo OWNER/REPO explicitly", sanitizeCommandOutput(err.Error()))
 	}
 	if res.ExitCode != 0 {
 		errText := strings.TrimSpace(res.Stderr)
@@ -282,14 +386,14 @@ func ResolveGitHubRepo(ctx context.Context, repoRoot string, githubRepo *string,
 		}
 		return "", newNitsError(
 			"unable to detect GitHub repo from `git remote get-url origin`: %s; pass --repo OWNER/REPO explicitly",
-			errText,
+			sanitizeCommandOutput(errText),
 		)
 	}
 	parsed := ParseGitHubRemoteURL(res.Stdout)
 	if parsed == "" {
 		return "", newNitsError(
 			"origin remote URL is not a recognized GitHub repository (%q); pass --repo OWNER/REPO explicitly",
-			strings.TrimSpace(res.Stdout),
+			sanitizeCommandOutput(strings.TrimSpace(res.Stdout)),
 		)
 	}
 	return parsed, nil
@@ -760,7 +864,7 @@ func SyncNitsGitHub(ctx context.Context, repoRoot string, opts SyncGitHubOptions
 				}
 				createdNum := ExtractIssueNumber(out)
 				if createdNum == 0 {
-					return nil, newNitsError("unable to parse issue number from `gh issue create` output: %q", strings.TrimSpace(out))
+					return nil, newNitsError("unable to parse issue number from `gh issue create` output: %q", sanitizeCommandOutput(strings.TrimSpace(out)))
 				}
 				numCopy := createdNum
 				createdObj := &ghIssue{
@@ -823,7 +927,7 @@ func SyncNitsGitHub(ctx context.Context, repoRoot string, opts SyncGitHubOptions
 				}
 				createdNum := ExtractIssueNumber(out)
 				if createdNum == 0 {
-					return nil, newNitsError("unable to parse issue number from `gh issue create` output: %q", strings.TrimSpace(out))
+					return nil, newNitsError("unable to parse issue number from `gh issue create` output: %q", sanitizeCommandOutput(strings.TrimSpace(out)))
 				}
 				numCopy := createdNum
 				createdObj := &ghIssue{

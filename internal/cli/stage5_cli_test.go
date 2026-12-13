@@ -548,14 +548,18 @@ func TestStage5DoctorSweepPrepDeliveryCleanupCLI(t *testing.T) {
 		}
 	}
 
-	// 4. check-delivery clean (PASS) vs dirty working tree (FAIL)
+	// 4. check-delivery clean (PASS) vs dirty working tree (FAIL) + unknown --no-prescreens rejected
 	code, cdJSON, errOut := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
 	if code != 0 || !strings.Contains(cdJSON, `"ok": true`) {
 		t.Fatalf("check-delivery clean failed: code=%d out=%s err=%s", code, cdJSON, errOut)
 	}
-	code, cdHuman, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--no-prescreens", "--home", home)
+	code, cdHuman, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home)
 	if code != 0 || !strings.Contains(cdHuman, "delivery") {
 		t.Errorf("unexpected check-delivery human: code=%d out=%q", code, cdHuman)
+	}
+	code, _, noPreErr := runCLI(t, nil, "check-delivery", repo, "--no-prescreens")
+	if code != 2 || !strings.Contains(noPreErr, "unknown flag: --no-prescreens") {
+		t.Errorf("check-delivery --no-prescreens expected exit 2 unknown flag, got code=%d stderr=%q", code, noPreErr)
 	}
 
 	// 5. cleanup dry-run and real removal + scratch dir + symlink skipped
@@ -992,4 +996,107 @@ func TestStage5GoVsPythonGoldenParity(t *testing.T) {
 			goRepo, pyRepo, 0, false,
 		)
 	})
+}
+
+func TestStage5DoctorKitRootValidationAndCycles(t *testing.T) {
+	t.Parallel()
+	home := makeTempDirResolved(t)
+	setupSkillsHome(t, home)
+	repo := filepath.Join(makeTempDirResolved(t), "doctor_kit_repo")
+	setupProjectGitRepo(t, repo)
+
+	tmp := makeTempDirResolved(t)
+
+	assertKitManifestsFail := func(t *testing.T, label, kitRoot string) {
+		t.Helper()
+		code, out, errOut := runCLI(
+			t,
+			nil,
+			"doctor", repo,
+			"--kit-root", kitRoot,
+			"--home", home,
+			"--min-free-gb", "0",
+			"--allow-missing-specialists",
+			"--json",
+		)
+		if code != 1 {
+			t.Fatalf("%s: expected exit code 1, got %d (out=%s err=%s)", label, code, out, errOut)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("%s: invalid JSON output: %v\n%s", label, err, out)
+		}
+		if _, hasErr := payload["error"]; hasErr {
+			t.Fatalf("%s: expected structured doctor report (not fatal error envelope), got %s", label, out)
+		}
+		if payload["ok"] != false {
+			t.Errorf("%s: expected ok=false, got %v", label, payload["ok"])
+		}
+		checksRaw, ok := payload["checks"].([]any)
+		if !ok || len(checksRaw) == 0 {
+			t.Fatalf("%s: expected non-empty checks array, got %v", label, payload["checks"])
+		}
+		foundFail := false
+		for _, item := range checksRaw {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if m["name"] == "kit_manifests" && m["status"] == "FAIL" {
+				foundFail = true
+				break
+			}
+		}
+		if !foundFail {
+			t.Errorf("%s: expected kit_manifests FAIL inside checks, got %s", label, out)
+		}
+	}
+
+	// 1. Regular file passed to --kit-root emits kit_manifests FAIL inside checks.
+	regularFile := filepath.Join(tmp, "not_a_dir.txt")
+	if err := os.WriteFile(regularFile, []byte("plain file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	assertKitManifestsFail(t, "regular-file --kit-root", regularFile)
+
+	if runtime.GOOS != "windows" {
+		// 2. Broken symlink passed to --kit-root emits kit_manifests FAIL inside checks.
+		brokenLink := filepath.Join(tmp, "broken_kit_link")
+		if err := os.Symlink(filepath.Join(tmp, "missing_kit_target"), brokenLink); err != nil {
+			t.Fatal(err)
+		}
+		assertKitManifestsFail(t, "broken-symlink --kit-root", brokenLink)
+
+		// 3. Symlink loop passed to --kit-root still fails closed with fatal error envelope.
+		loopA := filepath.Join(tmp, "kit_loop_a")
+		loopB := filepath.Join(tmp, "kit_loop_b")
+		if err := os.Symlink(loopB, loopA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(loopA, loopB); err != nil {
+			t.Fatal(err)
+		}
+		code, loopOut, errOut := runCLI(
+			t,
+			nil,
+			"doctor", repo,
+			"--kit-root", loopA,
+			"--home", home,
+			"--min-free-gb", "0",
+			"--json",
+		)
+		if code != 1 {
+			t.Fatalf("symlink-loop --kit-root: expected exit 1, got %d (out=%s err=%s)", code, loopOut, errOut)
+		}
+		var loopPayload map[string]any
+		if err := json.Unmarshal([]byte(loopOut), &loopPayload); err != nil {
+			t.Fatalf("symlink-loop --kit-root: invalid JSON: %v\n%s", err, loopOut)
+		}
+		if loopPayload["ok"] != false || loopPayload["error"] == nil {
+			t.Errorf("symlink-loop --kit-root: expected fatal ok=false error envelope, got %s", loopOut)
+		}
+		if _, hasChecks := loopPayload["checks"]; hasChecks {
+			t.Errorf("symlink-loop --kit-root: should abort before checks, got %s", loopOut)
+		}
+	}
 }

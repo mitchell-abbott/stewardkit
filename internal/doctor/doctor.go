@@ -905,8 +905,6 @@ func CheckGitHygiene(ctx context.Context, repoRoot string, cfg *config.Config) c
 	if branchErr == nil {
 		branch = strings.TrimSpace(branchRes.Stdout)
 	}
-	statusRes, statusErr := gitutil.RunGit(ctx, repoRoot, "status", "--porcelain")
-	dirty := statusErr == nil && strings.TrimSpace(statusRes.Stdout) != ""
 
 	var warnings []string
 	localFile := filepath.Join(repoRoot, config.LocalConfigFilename)
@@ -920,11 +918,14 @@ func CheckGitHygiene(ctx context.Context, repoRoot string, cfg *config.Config) c
 			))
 		}
 	}
-	if branch == cfg.Git.DefaultBranch && dirty {
-		warnings = append(warnings, fmt.Sprintf(
-			"working tree is dirty on '%s' — create a feature branch before coding",
-			branch,
-		))
+	if branch == cfg.Git.DefaultBranch {
+		statusRes, statusErr := gitutil.RunGit(ctx, repoRoot, "status", "--porcelain")
+		if statusErr == nil && strings.TrimSpace(statusRes.Stdout) != "" {
+			warnings = append(warnings, fmt.Sprintf(
+				"working tree is dirty on '%s' — create a feature branch before coding",
+				branch,
+			))
+		}
 	}
 	if len(warnings) > 0 {
 		return checks.CheckResult{
@@ -1714,11 +1715,8 @@ func pathExistsSafe(p string) bool {
 }
 
 func isBrokenSymlink(p string) bool {
-	linfo, lerr := os.Lstat(p)
-	if lerr != nil {
-		return false
-	}
-	if linfo.Mode()&os.ModeSymlink == 0 {
+	isLink, err := fsutil.IsSymlinkOrJunction(p)
+	if err != nil || !isLink {
 		return false
 	}
 	_, serr := os.Stat(p)

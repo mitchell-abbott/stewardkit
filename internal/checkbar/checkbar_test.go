@@ -16,6 +16,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
@@ -2146,4 +2147,212 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 		}
 		t.Logf("dense_assertion 15,000 scan: %v", denseElapsed)
 	})
+}
+
+func TestCheckProtectedFilesGate(t *testing.T) {
+	ctx := context.Background()
+	repo := filepath.Join(t.TempDir(), "repo")
+	initGitRepoTest(t, repo, "main")
+
+	writeFileTest(t, repo, "SECURITY.md", "# Security\n")
+	writeFileTest(t, repo, "app.py", "print('v1')\n")
+	runGitTest(t, repo, "add", ".")
+	runGitTest(t, repo, "commit", "-m", "initial")
+
+	runGitTest(t, repo, "checkout", "-b", "feat/work")
+
+	cfg, err := config.DefaultConfigForProfile("standard")
+	if err != nil {
+		t.Fatalf("DefaultConfigForProfile: %v", err)
+	}
+	cfg.Mode = config.ModeProject
+	cfg.Git.DefaultBranch = "main"
+	cfg.Bar.ProtectedFiles = []string{"SECURITY.md"}
+
+	// Clean branch -> PASS
+	res, err := CheckProtectedFilesGate(ctx, repo, cfg, false, String("main"))
+	if err != nil {
+		t.Fatalf("clean CheckProtectedFilesGate: %v", err)
+	}
+	if res.Name != "protected_files" || res.Status != checks.StatusPass {
+		t.Errorf("clean gate = %+v, want pass", res)
+	}
+
+	// Modify protected file on branch -> FAIL when allowProtected=false, WARN when true
+	writeFileTest(t, repo, "SECURITY.md", "# Security edited\n")
+	runGitTest(t, repo, "add", "SECURITY.md")
+	runGitTest(t, repo, "commit", "-m", "touch protected")
+
+	failRes, err := CheckProtectedFilesGate(ctx, repo, cfg, false, String("main"))
+	if err != nil {
+		t.Fatalf("modified CheckProtectedFilesGate: %v", err)
+	}
+	if failRes.Status != checks.StatusFail || !strings.Contains(failRes.Detail, "SECURITY.md") {
+		t.Errorf("modified gate = %+v, want fail mentioning SECURITY.md", failRes)
+	}
+
+	warnRes, err := CheckProtectedFilesGate(ctx, repo, cfg, true, String("main"))
+	if err != nil {
+		t.Fatalf("allowProtected CheckProtectedFilesGate: %v", err)
+	}
+	if warnRes.Status != checks.StatusWarn || !strings.Contains(warnRes.Detail, "SECURITY.md") {
+		t.Errorf("allowProtected gate = %+v, want warn mentioning SECURITY.md", warnRes)
+	}
+
+	// Invalid option-like baseRef fails closed with CheckBarError
+	if _, err := CheckProtectedFilesGate(ctx, repo, cfg, false, String("--upload-pack=evil")); err == nil {
+		t.Errorf("expected error for option-like baseRef")
+	} else {
+		var cbErr *CheckBarError
+		if !errors.As(err, &cbErr) {
+			t.Errorf("expected *CheckBarError, got %T: %v", err, err)
+		}
+	}
+
+	// Global mode -> skipped PASS
+	globalCfg, _ := config.DefaultConfigForProfile("standard")
+	globalCfg.Mode = config.ModeGlobal
+	globalCfg.Bar.ProtectedFiles = []string{"SECURITY.md"}
+	gRes, err := CheckProtectedFilesGate(ctx, repo, globalCfg, false, nil)
+	if err != nil {
+		t.Fatalf("global CheckProtectedFilesGate: %v", err)
+	}
+	if gRes.Status != checks.StatusPass || !strings.Contains(gRes.Detail, "global mode") {
+		t.Errorf("global gate = %+v, want pass (global mode)", gRes)
+	}
+
+	// Nil config -> error
+	if _, err := CheckProtectedFilesGate(ctx, repo, nil, false, nil); err == nil {
+		t.Errorf("expected error for nil config")
+	}
+}
+
+func TestCheckNoTestFiguresGate(t *testing.T) {
+	repo := t.TempDir()
+	cfg, err := config.DefaultConfigForProfile("standard")
+	if err != nil {
+		t.Fatalf("DefaultConfigForProfile: %v", err)
+	}
+	cfg.Mode = config.ModeProject
+	cfg.Docs.Tests = "docs/tests.md"
+	cfg.Bar.NoTestFiguresInDocs = true
+	cfg.Bar.RequireTestsDocParity = false
+
+	// Missing docs/tests.md with parity=false -> PASS skipped
+	res := CheckNoTestFiguresGate(repo, cfg)
+	if res.Name != "no_test_figures_in_docs" || res.Status != checks.StatusPass {
+		t.Errorf("missing doc (parity=false) = %+v, want pass", res)
+	}
+
+	// Missing docs/tests.md with parity=true -> WARN
+	cfg.Bar.RequireTestsDocParity = true
+	res = CheckNoTestFiguresGate(repo, cfg)
+	if res.Status != checks.StatusWarn {
+		t.Errorf("missing doc (parity=true) = %+v, want warn", res)
+	}
+
+	// Clean docs/tests.md -> PASS (exercises uncanonicalized TempDir on macOS /var -> /private/var)
+	writeFileTest(t, repo, "docs/tests.md", "### tests/test_core.py\n- `test_ok`: verifies normal behavior.\n")
+	res = CheckNoTestFiguresGate(repo, cfg)
+	if res.Status != checks.StatusPass {
+		t.Errorf("clean docs/tests.md = %+v, want pass", res)
+	}
+
+	// Leaked concrete test figure -> FAIL
+	writeFileTest(t, repo, "docs/tests.md", "### tests/test_core.py\n- `test_price`: returns $42.50 in 150ms.\n")
+	res = CheckNoTestFiguresGate(repo, cfg)
+	if res.Status != checks.StatusFail || !strings.Contains(res.Detail, "$42.50") {
+		t.Errorf("leaked figure = %+v, want fail mentioning $42.50", res)
+	}
+
+	// Disabled by config -> PASS
+	cfg.Bar.NoTestFiguresInDocs = false
+	res = CheckNoTestFiguresGate(repo, cfg)
+	if res.Status != checks.StatusPass || !strings.Contains(res.Detail, "disabled") {
+		t.Errorf("disabled gate = %+v, want pass disabled", res)
+	}
+
+	// Global mode -> PASS skipped
+	cfg.Mode = config.ModeGlobal
+	cfg.Bar.NoTestFiguresInDocs = true
+	res = CheckNoTestFiguresGate(repo, cfg)
+	if res.Status != checks.StatusPass || !strings.Contains(res.Detail, "global mode") {
+		t.Errorf("global gate = %+v, want pass global mode", res)
+	}
+
+	// Nil config -> FAIL
+	res = CheckNoTestFiguresGate(repo, nil)
+	if res.Status != checks.StatusFail {
+		t.Errorf("nil config = %+v, want fail", res)
+	}
+}
+
+func TestRunCheckBar_DanglingAndCyclicHomeDir(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	opts := defaultProjectConfigOpts()
+	opts.checkDocReaders = false
+	writeProjectConfigTest(t, repo, opts)
+	writeFileTest(t, repo, "docs/tests.md", "### tests/test_ok.py\n- `test_ok`: clean description.\n")
+
+	// 1. Dangling-symlink HomeDir (both direct and raw dangling/..) must fail closed
+	//    with *CheckBarError via fsutil.ResolveDirStrictCycles so <tmp>/dangling/..
+	//    is never lexically collapsed to <tmp>.
+	danglingHome := filepath.Join(tmp, "dangling_home")
+	missingTarget := filepath.Join(tmp, "does_not_exist_home")
+	if err := os.Symlink(missingTarget, danglingHome); err != nil {
+		t.Skipf("symlinks unavailable on this host: %v", err)
+	}
+
+	danglingDotDot := danglingHome + string(os.PathSeparator) + ".."
+	for _, tc := range []struct {
+		name string
+		home string
+	}{
+		{"dangling_direct", danglingHome},
+		{"dangling_dotdot", danglingDotDot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := RunCheckBar(ctx, repo, Options{
+				IncludePrescreens: Bool(false),
+				HomeDir:           tc.home,
+			})
+			if err == nil {
+				t.Fatalf("expected error for %s HomeDir (%q), got nil", tc.name, tc.home)
+			}
+			var cbErr *CheckBarError
+			if !errors.As(err, &cbErr) {
+				t.Errorf("expected *CheckBarError for %s HomeDir, got %T: %v", tc.name, err, err)
+			}
+		})
+	}
+
+	// 2. Cyclic-symlink HomeDir must still fail closed with CheckBarError wrapping ErrSymlinkLoop.
+	loopA := filepath.Join(tmp, "loop_a")
+	loopB := filepath.Join(tmp, "loop_b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatalf("symlink loopA: %v", err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatalf("symlink loopB: %v", err)
+	}
+
+	_, loopErr := RunCheckBar(ctx, repo, Options{
+		IncludePrescreens: Bool(false),
+		HomeDir:           loopA,
+	})
+	if loopErr == nil {
+		t.Fatalf("expected error for cyclic-symlink HomeDir, got nil")
+	}
+	var cbErr *CheckBarError
+	if !errors.As(loopErr, &cbErr) {
+		t.Errorf("expected *CheckBarError for cyclic HomeDir, got %T: %v", loopErr, loopErr)
+	}
+	if !errors.Is(loopErr, fsutil.ErrSymlinkLoop) {
+		t.Errorf("expected ErrSymlinkLoop wrapped in error, got: %v", loopErr)
+	}
 }

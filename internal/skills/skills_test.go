@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1167,6 +1169,209 @@ func TestExtractDiffAndPorcelainExemptRenameSemantics(t *testing.T) {
 	}
 	if !reflect.DeepEqual(wtExempt, []string{"sub/docs/nits/note.md"}) {
 		t.Fatalf("wtExempt = %v", wtExempt)
+	}
+}
+
+func TestParseFrontmatterLinearIndentedContinuations(t *testing.T) {
+	// Edge cases verifying identical whitespace/trimming semantics for plain
+	// indented continuations across key transitions, comments, and EOF.
+	edgeDoc := strings.Join([]string{
+		"---",
+		"empty:",
+		"  first",
+		"  second",
+		`padded: "  hello  "`,
+		"  world",
+		"  again",
+		`blank_init: "   "`,
+		"  after",
+		`no_cont_padded: "  keep  "`,
+		"with_comment: one",
+		"  two",
+		"# comment between continuations",
+		"  three",
+		"dup: old",
+		"  old2",
+		"dup: new",
+		"  new2",
+		"plain_before_block: alpha",
+		"  beta",
+		"block: |",
+		"  line1",
+		"tail: start",
+		"  end",
+		"---",
+		"",
+	}, "\n")
+	parsed := ParseFrontmatter(edgeDoc)
+	if parsed == nil {
+		t.Fatal("expected valid edge frontmatter")
+	}
+	wantEdge := map[string]string{
+		"empty":              "first second",
+		"padded":             "hello   world again",
+		"blank_init":         "after",
+		"no_cont_padded":     "  keep  ",
+		"with_comment":       "one two three",
+		"dup":                "new new2",
+		"plain_before_block": "alpha beta",
+		"block":              "line1",
+		"tail":               "start end",
+	}
+	for k, want := range wantEdge {
+		if got := parsed[k]; got != want {
+			t.Errorf("parsed[%q] = %q, want %q", k, got, want)
+		}
+	}
+
+	// Linear-time regression: 10,000 plain indented continuation lines must
+	// complete in O(L) time well under a generous 5s ceiling (even under -race).
+	const lineCount = 10000
+	var b strings.Builder
+	b.Grow(lineCount * 24)
+	b.WriteString("---\nname: linear-skill\ndescription: head\n")
+	expectedParts := make([]string, 0, lineCount+1)
+	expectedParts = append(expectedParts, "head")
+	for i := 0; i < lineCount; i++ {
+		tok := fmt.Sprintf("segment_%05d", i)
+		b.WriteString("  ")
+		b.WriteString(tok)
+		b.WriteByte('\n')
+		expectedParts = append(expectedParts, tok)
+	}
+	b.WriteString("---\n# Body\n")
+	input := b.String()
+	wantDesc := strings.Join(expectedParts, " ")
+
+	start := time.Now()
+	fm := ParseFrontmatter(input)
+	elapsed := time.Since(start)
+	if fm == nil {
+		t.Fatal("ParseFrontmatter returned nil for large continuation input")
+	}
+	if fm["name"] != "linear-skill" {
+		t.Fatalf("name = %q, want linear-skill", fm["name"])
+	}
+	if fm["description"] != wantDesc {
+		t.Fatalf("description length = %d, want %d", len(fm["description"]), len(wantDesc))
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("ParseFrontmatter took %v for %d continuation lines (expected linear time < 5s)", elapsed, lineCount)
+	}
+}
+
+func TestMatchSkillsConcurrentSharedInventory(t *testing.T) {
+	makeSkill := func(name, dirName, desc, category string) DiscoveredSkill {
+		var cat *string
+		if category != "" {
+			c := category
+			cat = &c
+		}
+		return DiscoveredSkill{
+			Name:        name,
+			DirName:     dirName,
+			Category:    cat,
+			Description: desc,
+			Path:        "/skills/" + dirName + "/SKILL.md",
+			Harnesses:   []string{"claude"},
+		}
+	}
+
+	skillsList := []DiscoveredSkill{
+		makeSkill("agency-api-tester", "api-tester", "Expert API testing and contract validation specialist", "testing"),
+		makeSkill("agency-backend-architect", "backend-architect", "Senior backend architecture specialist with security best practices", "engineering"),
+		makeSkill("agency-code-reviewer", "code-reviewer", "Expert code review specialist focusing on correctness and maintainability", "engineering"),
+		makeSkill("agency-cpp-specialist", "cpp-specialist", "Systems developer proficient in C++, C#, CI/CD pipelines, and Node.js", "engineering"),
+		makeSkill("agency-security-auditor", "security-auditor", "Security compliance auditor performing threat modeling and audit checks", "security"),
+		makeSkill("alpha-tied", "alpha-tied", "Specialized widget handler for the platform", ""),
+		makeSkill("beta-tied", "beta-tied", "Specialized widget handler for the platform", ""),
+	}
+
+	queries := []string{
+		"security audit",
+		"review",
+		"architecture",
+		"the api",
+		"c++",
+		"widget handler",
+		"the",
+		"quantum underwater basket weaving",
+	}
+
+	// Build sequential reference results on an independent inventory.
+	refInv := &SkillsInventory{
+		Skills:                       skillsList,
+		HarnessesScanned:             []string{"claude"},
+		RecommendedSpecialistCatalog: config.DefaultSpecialistCatalog,
+		OrchestrationMode:            "auto",
+	}
+	wantByQuery := make(map[string][]SkillMatch, len(queries))
+	for _, q := range queries {
+		m, err := MatchSkills(q, refInv, 5)
+		if err != nil {
+			t.Fatalf("reference MatchSkills(%q): %v", q, err)
+		}
+		wantByQuery[q] = m
+	}
+	wantRouting, err := MatchSkillsFromPaths(
+		[]string{"src/server.go", "tests/api_test.go"},
+		refInv,
+		MatchFromPathsOptions{Limit: 3, SecuritySensitive: true, SecurityFiles: []string{"src/server.go"}},
+	)
+	if err != nil {
+		t.Fatalf("reference MatchSkillsFromPaths: %v", err)
+	}
+
+	// Hammer a fresh shared inventory concurrently across goroutines to exercise
+	// lazy sync.Once indexing and concurrent read-only lookups under -race.
+	sharedInv := &SkillsInventory{
+		Skills:                       skillsList,
+		HarnessesScanned:             []string{"claude"},
+		RecommendedSpecialistCatalog: config.DefaultSpecialistCatalog,
+		OrchestrationMode:            "auto",
+	}
+
+	const workers = 16
+	const rounds = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				q := queries[(workerID+r)%len(queries)]
+				got, err := MatchSkills(q, sharedInv, 5)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d MatchSkills(%q): %w", workerID, q, err)
+					return
+				}
+				if !reflect.DeepEqual(got, wantByQuery[q]) {
+					errCh <- fmt.Errorf("worker %d MatchSkills(%q) mismatch: got %+v, want %+v", workerID, q, got, wantByQuery[q])
+					return
+				}
+				routing, err := MatchSkillsFromPaths(
+					[]string{"src/server.go", "tests/api_test.go"},
+					sharedInv,
+					MatchFromPathsOptions{Limit: 3, SecuritySensitive: true, SecurityFiles: []string{"src/server.go"}},
+				)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d MatchSkillsFromPaths: %w", workerID, err)
+					return
+				}
+				if !reflect.DeepEqual(routing, wantRouting) {
+					errCh <- fmt.Errorf("worker %d MatchSkillsFromPaths mismatch", workerID)
+					return
+				}
+			}
+		}(w)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
 	}
 }
 

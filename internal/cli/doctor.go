@@ -42,7 +42,7 @@ func (a *App) newDoctorCommand() *cobra.Command {
 			if err != nil {
 				return a.emitError("doctor", err, asJSON)
 			}
-			kitRoot, err := resolveHomeFlag(kitRootFlag)
+			kitRoot, err := resolvePathFlag(kitRootFlag)
 			if err != nil {
 				return a.emitError("doctor", err, asJSON)
 			}

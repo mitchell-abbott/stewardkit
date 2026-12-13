@@ -751,8 +751,12 @@ func TestCheckGitHygieneBlockedGlobsNegationAndMonorepo(t *testing.T) {
 		t.Errorf("expected dirty main WARN, got %+v", resWarn)
 	}
 
-	// 2. Staging .env.example passes, staging .env fails, git rm .env passes
+	// 2. Dirty working tree on a feature branch still passes (status scan gated to default branch);
+	// staging .env.example passes, staging .env fails, git rm .env passes.
 	runGitCmd(t, repo, "checkout", "feat/demo")
+	if res := CheckGitHygiene(context.Background(), repo, cfg); res.Status != checks.StatusPass {
+		t.Errorf("expected dirty feature branch PASS, got %+v", res)
+	}
 	_ = os.Remove(filepath.Join(repo, "dirty.txt"))
 	mustWriteFile(t, filepath.Join(repo, ".env.example"), "API_URL=https://example.com\n")
 	runGitCmd(t, repo, "add", "-f", ".env.example")

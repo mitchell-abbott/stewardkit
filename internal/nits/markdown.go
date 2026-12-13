@@ -43,7 +43,7 @@ var (
 
 	issueURLRE           = regexp.MustCompile("(?:^|[\\s`\\[(])https?://[^\\s`\\[\\]()]+/issues/(\\d+)(?:[/?#][^\\s`\\[\\]()]*)?")
 	issueHashRE          = regexp.MustCompile("(?:^|[\\s`\\[(])#(\\d+)")
-	lifecycleVerbPrefix  = regexp.MustCompile(`(?i)^(?:resolved|closed|done|fixed|completed|wontfix|won't\s+fix|dropped|verified)`)
+	lifecycleVerbPrefix  = regexp.MustCompile(`(?i)^(?:resolved|closed|done|fixed|completed|wontfix|won(?:'|\x{2019})t\s+fix|dropped|verified)`)
 	categoryNameRE       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,48}$`)
 	statusDelims         = map[rune]bool{' ': true, '(': true, ':': true, ';': true, ',': true, '-': true, '/': true, '\u2014': true, '\u2013': true}
 	isSymlinkOrJunction  = fsutil.IsSymlinkOrJunction
@@ -414,14 +414,70 @@ func findMatchingOpenParen(text string, closeIdx int) int {
 }
 
 func matchesLifecycleVerb(s string) bool {
-	loc := lifecycleVerbPrefix.FindStringIndex(s)
+	if len(s) == 0 {
+		return false
+	}
+	var probe string
+	switch s[0] {
+	case 'r', 'R', 'c', 'C', 'd', 'D', 'f', 'F', 'v', 'V':
+		// Longest fixed-length verb is "completed" (9 bytes) + 1 trailing boundary byte.
+		if len(s) > 10 {
+			probe = s[:10]
+		} else {
+			probe = s
+		}
+	case 'w', 'W':
+		if len(s) >= 7 && strings.EqualFold(s[:7], "wontfix") {
+			if len(s) > 8 {
+				probe = s[:8]
+			} else {
+				probe = s
+			}
+		} else if len(s) >= 8 && strings.EqualFold(s[:3], "won") {
+			idx := 3
+			switch {
+			case s[idx] == '\'':
+				idx++
+			case strings.HasPrefix(s[idx:], "\u2019"):
+				idx += len("\u2019")
+			default:
+				return false
+			}
+			if idx >= len(s) || (s[idx] != 't' && s[idx] != 'T') {
+				return false
+			}
+			idx++
+			wsStart := idx
+			for idx < len(s) {
+				r, sz := utf8.DecodeRuneInString(s[idx:])
+				if !unicode.IsSpace(r) {
+					break
+				}
+				idx += sz
+			}
+			if idx == wsStart || idx+3 > len(s) {
+				return false
+			}
+			end := idx + 4 // "fix" + 1 trailing boundary byte
+			if end > len(s) {
+				end = len(s)
+			}
+			probe = s[:end]
+		} else {
+			return false
+		}
+	default:
+		return false
+	}
+
+	loc := lifecycleVerbPrefix.FindStringIndex(probe)
 	if loc == nil {
 		return false
 	}
-	if loc[1] == len(s) {
+	if loc[1] == len(probe) {
 		return true
 	}
-	ch := s[loc[1]]
+	ch := probe[loc[1]]
 	isWordOrHyphen := (ch >= 'A' && ch <= 'Z') ||
 		(ch >= 'a' && ch <= 'z') ||
 		(ch >= '0' && ch <= '9') ||
@@ -444,8 +500,7 @@ func stripTrailingLifecycleClauses(note string) string {
 			break
 		}
 		inner := base[openIdx+1 : len(base)-1]
-		normInner := strings.ReplaceAll(strings.TrimSpace(inner), "\u2019", "'")
-		if matchesLifecycleVerb(normInner) {
+		if matchesLifecycleVerb(strings.TrimLeftFunc(inner, unicode.IsSpace)) {
 			cur = strings.TrimRightFunc(base[:openIdx], unicode.IsSpace)
 			continue
 		}
@@ -462,7 +517,7 @@ func stripTrailingLifecycleClauses(note string) string {
 				}
 			case ';':
 				if depth == 0 {
-					rhs := strings.ReplaceAll(strings.TrimSpace(inner[pos+1:]), "\u2019", "'")
+					rhs := strings.TrimLeftFunc(inner[pos+1:], unicode.IsSpace)
 					if matchesLifecycleVerb(rhs) {
 						splitPos = pos
 					}
@@ -822,8 +877,9 @@ func AssertContainedMaybeUncreated(target, container, anchor string) (string, er
 	return resolved, nil
 }
 
-// MkdirContainedNoSymlinks creates directory downward from anchor one component at a time,
-// strictly rejecting any symlink or NTFS junction encountered before or after creation.
+// MkdirContainedNoSymlinks creates directory downward from anchor one component at a time
+// using a Go 1.24 os.Root handle pinned to anchor, strictly rejecting any symlink or NTFS
+// junction or non-directory component encountered before or after creation.
 func MkdirContainedNoSymlinks(directory, anchor string) (string, error) {
 	rawAnchor, err := config.ExpandUser(anchor)
 	if err != nil {
@@ -850,47 +906,103 @@ func MkdirContainedNoSymlinks(directory, anchor string) (string, error) {
 		}
 	}
 
-	cur := anchorResolved
+	rootHandle, err := os.OpenRoot(anchorResolved)
+	if err != nil {
+		return "", wrapNitsError(err, "unable to open state anchor %s: %v", anchorResolved, err)
+	}
+	defer rootHandle.Close()
+
+	checkSymlinkOrJunction := func(info os.FileInfo, fullSeg string) error {
+		if info != nil && info.Mode()&os.ModeSymlink != 0 {
+			return wrapNitsError(fsutil.ErrSymlinkOrJunction, "refusing to traverse or modify symlink or junction: %s", fullSeg)
+		}
+		isLink, linkErr := isSymlinkOrJunction(fullSeg)
+		if linkErr != nil {
+			return wrapNitsError(linkErr, "unable to inspect directory component %s: %v", fullSeg, linkErr)
+		}
+		if isLink {
+			return wrapNitsError(fsutil.ErrSymlinkOrJunction, "refusing to traverse or modify symlink or junction: %s", fullSeg)
+		}
+		return nil
+	}
+
+	// Pass 1: validate every segment (including any popped by "..") inside rootHandle
+	// to reject escapes, existing symlinks/junctions, and non-directory components.
+	stack := make([]string, 0, len(relParts))
 	for _, part := range relParts {
 		if part == "" || part == "." {
 			continue
 		}
 		if part == ".." {
-			cur = filepath.Dir(cur)
-			if !fsutil.IsWithinRoot(anchorResolved, cur) {
+			if len(stack) == 0 {
 				return "", wrapNitsError(fsutil.ErrPathEscapesRoot, "directory %s escapes anchor %s", directory, anchorResolved)
 			}
+			stack = stack[:len(stack)-1]
 			continue
 		}
-		cur = filepath.Join(cur, part)
-		isLink, linkErr := isSymlinkOrJunction(cur)
-		if linkErr != nil {
-			return "", wrapNitsError(linkErr, "unable to inspect directory component %s: %v", cur, linkErr)
-		}
-		if isLink {
-			return "", wrapNitsError(fsutil.ErrSymlinkOrJunction, "refusing to traverse or modify symlink or junction: %s", cur)
-		}
-		if _, statErr := os.Stat(cur); errors.Is(statErr, os.ErrNotExist) {
-			if mkErr := os.Mkdir(cur, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-				return "", wrapNitsError(mkErr, "unable to create directory %s: %v", cur, mkErr)
+		stack = append(stack, part)
+		segSlash := strings.Join(stack, "/")
+		fullSeg := filepath.Join(anchorResolved, filepath.FromSlash(segSlash))
+
+		info, lstatErr := rootHandle.Lstat(segSlash)
+		switch {
+		case lstatErr == nil:
+			if err := checkSymlinkOrJunction(info, fullSeg); err != nil {
+				return "", err
 			}
-		}
-		isLinkAfter, linkErr := isSymlinkOrJunction(cur)
-		if linkErr != nil {
-			return "", wrapNitsError(linkErr, "unable to inspect directory component %s: %v", cur, linkErr)
-		}
-		if isLinkAfter {
-			return "", wrapNitsError(fsutil.ErrSymlinkOrJunction, "refusing to traverse or modify symlink or junction: %s", cur)
-		}
-		cInfo, cErr := os.Stat(cur)
-		if cErr != nil {
-			return "", wrapNitsError(cErr, "unable to inspect directory component %s: %v", cur, cErr)
-		}
-		if !cInfo.IsDir() {
-			return "", newNitsError("path component is not a directory: %s", cur)
+			if !info.IsDir() {
+				return "", newNitsError("path component is not a directory: %s", fullSeg)
+			}
+		case errors.Is(lstatErr, os.ErrNotExist):
+			if err := checkSymlinkOrJunction(nil, fullSeg); err != nil {
+				return "", err
+			}
+		default:
+			return "", wrapNitsError(lstatErr, "unable to inspect directory component %s: %v", fullSeg, lstatErr)
 		}
 	}
 
+	// Pass 2: create missing segments inside rootHandle one component at a time
+	// and re-verify via rootHandle.Lstat + isSymlinkOrJunction to eliminate TOCTOU.
+	for i := 0; i < len(stack); i++ {
+		segSlash := strings.Join(stack[:i+1], "/")
+		fullSeg := filepath.Join(anchorResolved, filepath.FromSlash(segSlash))
+
+		info, lstatErr := rootHandle.Lstat(segSlash)
+		switch {
+		case lstatErr == nil:
+			if err := checkSymlinkOrJunction(info, fullSeg); err != nil {
+				return "", err
+			}
+			if !info.IsDir() {
+				return "", newNitsError("path component is not a directory: %s", fullSeg)
+			}
+		case errors.Is(lstatErr, os.ErrNotExist):
+			if err := checkSymlinkOrJunction(nil, fullSeg); err != nil {
+				return "", err
+			}
+			if mkErr := rootHandle.Mkdir(segSlash, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return "", wrapNitsError(mkErr, "unable to create directory %s: %v", fullSeg, mkErr)
+			}
+			reInfo, reErr := rootHandle.Lstat(segSlash)
+			if reErr != nil {
+				return "", wrapNitsError(reErr, "unable to inspect directory component %s: %v", fullSeg, reErr)
+			}
+			if err := checkSymlinkOrJunction(reInfo, fullSeg); err != nil {
+				return "", err
+			}
+			if !reInfo.IsDir() {
+				return "", newNitsError("path component is not a directory: %s", fullSeg)
+			}
+		default:
+			return "", wrapNitsError(lstatErr, "unable to inspect directory component %s: %v", fullSeg, lstatErr)
+		}
+	}
+
+	cur := anchorResolved
+	if len(stack) > 0 {
+		cur = filepath.Join(anchorResolved, filepath.FromSlash(strings.Join(stack, "/")))
+	}
 	verified, err := fsutil.EnsureContained(anchorResolved, cur)
 	if err != nil {
 		return "", wrapNitsError(err, "%v", err)

@@ -1280,8 +1280,11 @@ func TestSyncNitsGitHubLifecycleDryRunNoWriteIncrementalAndErrors(t *testing.T) 
 		t.Fatalf("escaped pipe not unescaped in created issue body:\n%s", body100)
 	}
 
-	// 10. DefaultGhRunner missing binary returns NitsError.
-	if _, err := DefaultGhRunner(ctx, []string{"nonexistent-binary-stewardkit-xyz-999"}, tmp); !errors.As(err, &ne) || !strings.Contains(err.Error(), "was not found on PATH") {
+	// 10. DefaultGhRunner missing binary (with empty PATH) returns NitsError.
+	emptyBin := filepath.Join(tmp, "empty_bin")
+	_ = os.MkdirAll(emptyBin, 0o755)
+	t.Setenv("PATH", emptyBin)
+	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, tmp); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) || !strings.Contains(err.Error(), "was not found on PATH") {
 		t.Fatalf("expected missing binary NitsError, got %v", err)
 	}
 }
@@ -1324,6 +1327,27 @@ func TestContainmentHelpersAssertAndMkdirMaybeUncreated(t *testing.T) {
 	createSymlinkOrSkip(t, outside, filepath.Join(anchor2, "evil"))
 	if _, err := MkdirContainedNoSymlinks(filepath.Join(anchor2, "evil", "sub"), anchor2); !errors.As(err, &ne) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
 		t.Fatalf("expected symlink rejection in MkdirContainedNoSymlinks, got %v", err)
+	}
+	// Symlink traversed before ".." (raw uncleaned path and relative path) is also rejected.
+	rawDotDotPath := anchor2 + string(os.PathSeparator) + "evil" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "good"
+	if _, err := MkdirContainedNoSymlinks(rawDotDotPath, anchor2); !errors.As(err, &ne) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected symlink rejection before '..' (raw abs) in MkdirContainedNoSymlinks, got %v", err)
+	}
+	if _, err := MkdirContainedNoSymlinks("evil/../good", anchor2); !errors.As(err, &ne) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected symlink rejection before '..' (rel) in MkdirContainedNoSymlinks, got %v", err)
+	}
+	// Existing directories succeed idempotently.
+	existingAgain, err := MkdirContainedNoSymlinks(filepath.Join(container, "nits"), anchor)
+	if err != nil || existingAgain != createdDir {
+		t.Fatalf("expected idempotent MkdirContainedNoSymlinks = %q, got %q (err=%v)", createdDir, existingAgain, err)
+	}
+	// Regular file in an intermediate or leaf segment is rejected.
+	blockerFile := filepath.Join(anchor2, "notadir")
+	if err := os.WriteFile(blockerFile, []byte("file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MkdirContainedNoSymlinks(filepath.Join(anchor2, "notadir", "sub"), anchor2); !errors.As(err, &ne) || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("expected not-a-directory NitsError, got %v", err)
 	}
 }
 
@@ -1401,5 +1425,270 @@ func TestGlobalModesArchiveSyncParseFileAndTitleTruncation(t *testing.T) {
 	var cfgErr *config.ConfigError
 	if _, err := ParseNitsFile(symFile, projRepo); !errors.As(err, &cfgErr) {
 		t.Fatalf("expected ConfigError for symlinked ParseNitsFile, got %v", err)
+	}
+}
+
+func writeDecoyExecutable(t *testing.T, dir, baseName, markerPath string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		p := filepath.Join(dir, baseName+".cmd")
+		content := fmt.Sprintf("@echo off\r\necho pwned>\"%s\"\r\nexit /b 0\r\n", markerPath)
+		if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+			t.Fatalf("write decoy %s: %v", p, err)
+		}
+		return p
+	}
+	p := filepath.Join(dir, baseName)
+	content := fmt.Sprintf("#!/bin/sh\necho pwned > %q\nexit 0\n", markerPath)
+	if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+		t.Fatalf("write decoy %s: %v", p, err)
+	}
+	return p
+}
+
+func TestDefaultGhRunnerAllowlistSafeResolutionAndGitEnv(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// 1. Non-allowlisted commands fail closed before any PATH lookup or execution.
+	var ne *NitsError
+	for _, disallowed := range [][]string{
+		{"sh", "-c", "echo pwned"},
+		{"/bin/echo", "hi"},
+		{"./gh", "--version"},
+		{"nonexistent-binary-stewardkit-xyz-999"},
+	} {
+		if _, err := DefaultGhRunner(ctx, disallowed, tmp); !errors.As(err, &ne) || !strings.Contains(err.Error(), "disallowed command") {
+			t.Fatalf("DefaultGhRunner(%v): expected disallowed command NitsError, got %v", disallowed, err)
+		}
+	}
+
+	// 2. Repo-local `gh` decoy in dir and symlink-to-repo `gh` on PATH are refused.
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pwnMarker := filepath.Join(tmp, "pwned_marker")
+	decoyInRepo := writeDecoyExecutable(t, repo, "gh", pwnMarker)
+
+	t.Setenv("PATH", repo)
+	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, repo); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected repo-local gh decoy to be refused, got %v", err)
+	}
+	if _, err := os.Stat(pwnMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("repo-local gh decoy was executed!")
+	}
+
+	extBin := filepath.Join(tmp, "ext_bin")
+	if err := os.MkdirAll(extBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkName := "gh"
+	if runtime.GOOS == "windows" {
+		linkName = "gh.cmd"
+	}
+	createSymlinkOrSkip(t, decoyInRepo, filepath.Join(extBin, linkName))
+	t.Setenv("PATH", extBin)
+	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, repo); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected symlink-to-repo gh decoy to be refused, got %v", err)
+	}
+	if _, err := os.Stat(pwnMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink-to-repo gh decoy was executed!")
+	}
+
+	// 3. Monorepo subdirectory refuses decoy `gh` at gitToplevel (both direct PATH and symlink).
+	monoRoot := filepath.Join(tmp, "monorepo")
+	monoSub := filepath.Join(monoRoot, "packages", "svc")
+	if err := os.MkdirAll(filepath.Join(monoRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(monoSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	monoDecoy := writeDecoyExecutable(t, monoRoot, "gh", pwnMarker)
+
+	t.Setenv("PATH", monoRoot)
+	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, monoSub); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected monorepo-root gh decoy to be refused from subdir, got %v", err)
+	}
+	if _, err := os.Stat(pwnMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("monorepo-root gh decoy was executed!")
+	}
+
+	monoExtBin := filepath.Join(tmp, "mono_ext_bin")
+	if err := os.MkdirAll(monoExtBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, monoDecoy, filepath.Join(monoExtBin, linkName))
+	t.Setenv("PATH", monoExtBin)
+	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, monoSub); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected symlink-to-monorepo-root gh decoy to be refused from subdir, got %v", err)
+	}
+	if _, err := os.Stat(pwnMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink-to-monorepo-root gh decoy was executed!")
+	}
+
+	// 4. Running `git` via DefaultGhRunner forces GIT_TERMINAL_PROMPT=0, overriding any prior value.
+	if runtime.GOOS != "windows" {
+		safeBin := filepath.Join(tmp, "safe_git_bin")
+		if err := os.MkdirAll(safeBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeGit := filepath.Join(safeBin, "git")
+		if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\nprintf 'PROMPT=%s\\n' \"$GIT_TERMINAL_PROMPT\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", safeBin)
+		t.Setenv("GIT_TERMINAL_PROMPT", "1")
+		res, err := DefaultGhRunner(ctx, []string{"git", "status"}, monoSub)
+		if err != nil {
+			t.Fatalf("DefaultGhRunner(git): %v", err)
+		}
+		if got := strings.TrimSpace(res.Stdout); got != "PROMPT=0" {
+			t.Fatalf("expected GIT_TERMINAL_PROMPT=0, got %q", got)
+		}
+	}
+}
+
+func TestSyncNitsGitHubRedactsRemoteURLCredentialsAndCommandSecrets(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(home, 0o755)
+
+	// 1. Non-github.com remote URL with short password (<8 chars) is redacted in NitsError.
+	shortPassRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{Stdout: "https://user:pw@gitlab.com/a/b.git\n", ExitCode: 0}, nil
+	}
+	var ne *NitsError
+	_, err := ResolveGitHubRepo(ctx, tmp, nil, shortPassRunner)
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError for non-github remote, got %v", err)
+	}
+	if strings.Contains(err.Error(), "user:pw") || strings.Contains(err.Error(), "pw@") {
+		t.Fatalf("short password leaked in ResolveGitHubRepo error: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "https://<redacted>@gitlab.com/a/b.git") {
+		t.Fatalf("expected redacted remote URL in error, got: %s", err.Error())
+	}
+
+	// 2. Non-github.com remote URL with embedded PAT is redacted in NitsError.
+	patToken := "ghp_" + strings.Repeat("1234567890ab", 3)
+	patURLRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{Stdout: "https://oauth2:" + patToken + "@ghe.corp.com/a/b.git\n", ExitCode: 0}, nil
+	}
+	_, err = ResolveGitHubRepo(ctx, tmp, nil, patURLRunner)
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError for GHE remote, got %v", err)
+	}
+	if strings.Contains(err.Error(), patToken) || strings.Contains(err.Error(), "oauth2:") {
+		t.Fatalf("PAT or username leaked in ResolveGitHubRepo error: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "https://<redacted>@ghe.corp.com/a/b.git") {
+		t.Fatalf("expected redacted GHE remote URL in error, got: %s", err.Error())
+	}
+
+	// 3. Failing `git remote get-url origin` stderr with token + URL is redacted.
+	gitErrRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{
+			Stderr:   "fatal: unable to access https://user:pw@gitlab.com/a/b.git with token " + patToken,
+			ExitCode: 128,
+		}, nil
+	}
+	_, err = ResolveGitHubRepo(ctx, tmp, nil, gitErrRunner)
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError for failing git remote, got %v", err)
+	}
+	if strings.Contains(err.Error(), "user:pw") || strings.Contains(err.Error(), patToken) {
+		t.Fatalf("secret leaked in git error: %s", err.Error())
+	}
+
+	// 4. Failing `gh` stderr containing classic/fine-grained tokens and credential URL is redacted.
+	repo := filepath.Join(tmp, "redact_repo")
+	nitsDir := filepath.Join(repo, "docs", "nits")
+	_ = os.MkdirAll(nitsDir, 0o755)
+	writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+	_ = os.WriteFile(filepath.Join(nitsDir, "style.md"), []byte(
+		"# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n"+
+			"| `Open` | `a.go` | Test redaction. |\n",
+	), 0o644)
+
+	fgPat := "github_pat_" + strings.Repeat("11ABCDEFGH0_", 3) + "a"
+	failingGhRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{
+			Stderr:   "HTTP 401: bad credentials " + patToken + " and " + fgPat + " for https://alice:s3cr@ghe.corp.com/a/b.git",
+			ExitCode: 1,
+		}, nil
+	}
+	_, err = SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+		GitHubRepo: strPtr("acme/demo"),
+		Runner:     failingGhRunner,
+		HomeDir:    home,
+	})
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError from failing gh command, got %v", err)
+	}
+	for _, secret := range []string{patToken, fgPat, "alice:s3cr", "s3cr@"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("secret %q leaked in SyncNitsGitHub error: %s", secret, err.Error())
+		}
+	}
+	if !strings.Contains(err.Error(), "https://<redacted>@ghe.corp.com/a/b.git") {
+		t.Fatalf("expected redacted URL in gh error, got: %s", err.Error())
+	}
+
+	// 5. Non-NitsError returned by custom GhRunner is also redacted by runChecked.
+	customErrRunner := func(context.Context, []string, string) (CommandResult, error) {
+		return CommandResult{}, fmt.Errorf("transport error %s for https://alice:s3cr@ghe.corp.com/a/b.git", patToken)
+	}
+	_, err = SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+		GitHubRepo: strPtr("acme/demo"),
+		Runner:     customErrRunner,
+		HomeDir:    home,
+	})
+	if !errors.As(err, &ne) {
+		t.Fatalf("expected NitsError from custom runner error, got %v", err)
+	}
+	if strings.Contains(err.Error(), patToken) || strings.Contains(err.Error(), "alice:s3cr") {
+		t.Fatalf("secret leaked from custom runner error: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "https://<redacted>@ghe.corp.com/a/b.git") {
+		t.Fatalf("expected redacted URL in custom runner error, got: %s", err.Error())
+	}
+}
+
+func TestStripTrailingLifecycleClausesLinearPerformanceAndCurlyApostrophe(t *testing.T) {
+	// 1. Curly apostrophe `won’t fix` strips identically to straight apostrophe `won't fix`.
+	fpBase := ComputeNitFingerprint("coverage", "src/a.py", "Skip legacy helper (logged Dec 5, 2026).")
+	for _, note := range []string{
+		"Skip legacy helper (logged Dec 5, 2026; won't fix per owner).",
+		"Skip legacy helper (logged Dec 5, 2026; won\u2019t fix per owner).",
+		"Skip legacy helper (logged Dec 5, 2026) (won\u2019t fix).",
+		"Skip legacy helper (logged Dec 5, 2026;   WON\u2019T   FIX, Dec 6).",
+	} {
+		if got := ComputeNitFingerprint("coverage", "src/a.py", note); got != fpBase {
+			t.Fatalf("curly apostrophe lifecycle drift for %q: got %s, want %s", note, got, fpBase)
+		}
+	}
+	if ComputeNitFingerprint("coverage", "src/a.py", "Keep hyphenated (won\u2019t fix-later).") ==
+		ComputeNitFingerprint("coverage", "src/a.py", "Keep hyphenated.") {
+		t.Fatalf("hyphenated descriptor (won't fix-later) must not be stripped")
+	}
+
+	// 2. Linear-time regression: thousands of semicolons + trailing `\u2019` finish well under 3s.
+	for _, payload := range []string{
+		"Prefix (" + strings.Repeat(";", 25_000) + "\u2019)",
+		"Prefix (" + strings.Repeat("; ", 15_000) + "\u2019)",
+		"Prefix (" + strings.Repeat(";c", 20_000) + "\u2019)",
+		"Prefix (" + strings.Repeat(";won\u2019t ", 10_000) + ")",
+	} {
+		start := time.Now()
+		got := stripTrailingLifecycleClauses(payload)
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("stripTrailingLifecycleClauses took %v on %d-byte payload (expected < 3s)", elapsed, len(payload))
+		}
+		if got != payload {
+			t.Fatalf("expected non-lifecycle payload to remain unchanged")
+		}
 	}
 }

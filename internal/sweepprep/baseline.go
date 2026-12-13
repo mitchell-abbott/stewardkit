@@ -424,84 +424,236 @@ func matchBracketClass(ch rune, pat []rune, start int) (bool, int, bool) {
 	return hit, j + 1, true
 }
 
-func posixPathMatch(normRel, pattern string) bool {
-	if pattern == "" {
-		return false
-	}
-	pattern = strings.TrimRight(pattern, "/")
-	if pattern == "" || strings.HasPrefix(pattern, "/") {
-		return false
-	}
-	pathSegs := strings.Split(normRel, "/")
-	patSegs := strings.Split(pattern, "/")
+type compiledIgnoreGlob struct {
+	fullPatRunes  []rune
+	posixValid    bool
+	hasDoubleStar bool
+	patSegRunes   [][]rune
+	isDoubleStar  []bool
+}
 
+func compilePosixGlob(pattern string) compiledIgnoreGlob {
+	compiled := compiledIgnoreGlob{
+		fullPatRunes: []rune(pattern),
+	}
+	if pattern == "" {
+		return compiled
+	}
+	trimmed := strings.TrimRight(pattern, "/")
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+		return compiled
+	}
+	rawSegs := strings.Split(trimmed, "/")
+	patSegRunes := make([][]rune, len(rawSegs))
+	isDoubleStar := make([]bool, len(rawSegs))
 	hasDoubleStar := false
-	for _, s := range patSegs {
-		if s == "**" {
+	for i, seg := range rawSegs {
+		patSegRunes[i] = []rune(seg)
+		if seg == "**" {
+			isDoubleStar[i] = true
 			hasDoubleStar = true
-			break
 		}
 	}
-	if !hasDoubleStar {
-		if len(patSegs) > len(pathSegs) {
+	compiled.posixValid = true
+	compiled.hasDoubleStar = hasDoubleStar
+	compiled.patSegRunes = patSegRunes
+	compiled.isDoubleStar = isDoubleStar
+	return compiled
+}
+
+func compileIgnoreGlobs(ignoreGlobs []string) []compiledIgnoreGlob {
+	if len(ignoreGlobs) == 0 {
+		return nil
+	}
+	out := make([]compiledIgnoreGlob, len(ignoreGlobs))
+	for i, rawPattern := range ignoreGlobs {
+		pattern := strings.ReplaceAll(rawPattern, `\`, "/")
+		out[i] = compilePosixGlob(pattern)
+	}
+	return out
+}
+
+func splitPathSegRunes(normRel string) [][]rune {
+	segs := strings.Split(normRel, "/")
+	out := make([][]rune, len(segs))
+	for i, s := range segs {
+		out[i] = []rune(s)
+	}
+	return out
+}
+
+func (g *compiledIgnoreGlob) matchPosixSegs(pathSegs [][]rune) bool {
+	if !g.posixValid {
+		return false
+	}
+	pn := len(pathSegs)
+	qn := len(g.patSegRunes)
+	if !g.hasDoubleStar {
+		if qn > pn {
 			return false
 		}
-		offset := len(pathSegs) - len(patSegs)
-		for i := range patSegs {
-			if !fnmatchCase([]rune(pathSegs[offset+i]), []rune(patSegs[i])) {
+		offset := pn - qn
+		for i := range g.patSegRunes {
+			if !fnmatchCase(pathSegs[offset+i], g.patSegRunes[i]) {
 				return false
 			}
 		}
 		return true
 	}
 
-	pn := len(pathSegs)
-	qn := len(patSegs)
-	for start := 0; start <= pn; start++ {
-		dp := make([][]bool, pn-start+1)
-		for i := range dp {
-			dp[i] = make([]bool, qn+1)
+	// Single-pass O(P*Q) time / O(Q) space rolling DP for suffix matching:
+	// prev[j] is true iff patSegs[0..j-1] matches some suffix pathSegs[start..i-1]
+	// for 0 <= start <= i. Keeping prev[0] = curr[0] = true allows a match to
+	// start at any segment boundary in 0..pn.
+	buf := make([]bool, 2*(qn+1))
+	prev := buf[:qn+1]
+	curr := buf[qn+1:]
+	prev[0] = true
+	for j := 1; j <= qn; j++ {
+		if g.isDoubleStar[j-1] {
+			prev[j] = prev[j-1]
 		}
-		dp[0][0] = true
+	}
+	for i := 1; i <= pn; i++ {
+		curr[0] = true
+		pathSeg := pathSegs[i-1]
 		for j := 1; j <= qn; j++ {
-			if patSegs[j-1] == "**" {
-				dp[0][j] = dp[0][j-1]
+			if g.isDoubleStar[j-1] {
+				curr[j] = curr[j-1] || prev[j]
+			} else if prev[j-1] && fnmatchCase(pathSeg, g.patSegRunes[j-1]) {
+				curr[j] = true
+			} else {
+				curr[j] = false
 			}
 		}
-		for i := 1; i <= pn-start; i++ {
-			for j := 1; j <= qn; j++ {
-				if patSegs[j-1] == "**" {
-					dp[i][j] = dp[i][j-1] || dp[i-1][j]
-				} else if dp[i-1][j-1] && fnmatchCase([]rune(pathSegs[start+i-1]), []rune(patSegs[j-1])) {
-					dp[i][j] = true
-				}
-			}
-		}
-		if dp[pn-start][qn] {
+		prev, curr = curr, prev
+	}
+	return prev[qn]
+}
+
+func posixPathMatch(normRel, pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+	compiled := compilePosixGlob(pattern)
+	if !compiled.posixValid {
+		return false
+	}
+	return compiled.matchPosixSegs(splitPathSegRunes(normRel))
+}
+
+func isIgnoredByCompiledGlobs(relFile, fname string, compiled []compiledIgnoreGlob) bool {
+	if len(compiled) == 0 {
+		return false
+	}
+	normRel := strings.ReplaceAll(relFile, `\`, "/")
+	nameRunes := []rune(normRel)
+	fnameRunes := []rune(fname)
+	var pathSegs [][]rune
+	for i := range compiled {
+		g := &compiled[i]
+		if fnmatchCase(nameRunes, g.fullPatRunes) || fnmatchCase(fnameRunes, g.fullPatRunes) {
 			return true
+		}
+		if g.posixValid {
+			if pathSegs == nil {
+				pathSegs = splitPathSegRunes(normRel)
+			}
+			if g.matchPosixSegs(pathSegs) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 func isIgnoredByGlobs(relFile, fname string, ignoreGlobs []string) bool {
-	if len(ignoreGlobs) == 0 {
-		return false
+	return isIgnoredByCompiledGlobs(relFile, fname, compileIgnoreGlobs(ignoreGlobs))
+}
+
+type skillMatchCacheKey struct {
+	query string
+	limit int
+}
+
+func matchChunkSkillsCached(
+	paths []string,
+	inventory *skills.SkillsInventory,
+	opts skills.MatchFromPathsOptions,
+	cache map[skillMatchCacheKey][]skills.SkillMatch,
+) (skills.DiffSkillRouting, error) {
+	if opts.Limit < 1 {
+		return skills.DiffSkillRouting{}, &skills.SkillsError{Msg: "limit must be >= 1"}
 	}
-	normRel := strings.ReplaceAll(relFile, `\`, "/")
-	nameRunes := []rune(normRel)
-	fnameRunes := []rune(fname)
-	for _, rawPattern := range ignoreGlobs {
-		pattern := strings.ReplaceAll(rawPattern, `\`, "/")
-		patRunes := []rune(pattern)
-		if fnmatchCase(nameRunes, patRunes) || fnmatchCase(fnameRunes, patRunes) {
-			return true
+	inferred := skills.InferDomainsFromPaths(paths, skills.InferDomainsOptions{
+		SecuritySensitive:    opts.SecuritySensitive,
+		SecurityFiles:        opts.SecurityFiles,
+		PerformanceSensitive: opts.PerformanceSensitive,
+		PerformanceFiles:     opts.PerformanceFiles,
+		IncludeCodeReview:    opts.IncludeCodeReview,
+		IncludeGitWorkflow:   opts.IncludeGitWorkflow,
+		IncludeTriage:        opts.IncludeTriage,
+	})
+
+	domainMatches := make([]skills.DomainSkillMatch, 0, len(inferred))
+	unmatched := make([]string, 0)
+
+	for _, dom := range inferred {
+		key := skillMatchCacheKey{query: dom.Query, limit: opts.Limit}
+		ranked, cached := cache[key]
+		if !cached {
+			var err error
+			ranked, err = skills.MatchSkills(dom.Query, inventory, opts.Limit)
+			if err != nil {
+				return skills.DiffSkillRouting{}, err
+			}
+			cache[key] = ranked
 		}
-		if posixPathMatch(normRel, pattern) {
-			return true
+		matched := len(ranked) > 0
+		if !matched {
+			unmatched = append(unmatched, dom.Domain)
+		}
+		files := dom.Files
+		if files == nil {
+			files = []string{}
+		}
+		matches := make([]skills.SkillMatch, len(ranked))
+		copy(matches, ranked)
+		domainMatches = append(domainMatches, skills.DomainSkillMatch{
+			Domain:  dom.Domain,
+			Query:   dom.Query,
+			Files:   files,
+			Matched: matched,
+			Matches: matches,
+		})
+	}
+
+	requireSkills := false
+	catalog := config.DefaultSpecialistCatalog
+	mode := "auto"
+	if inventory != nil {
+		requireSkills = inventory.RequireSpecialistSkills
+		catalog = inventory.RecommendedSpecialistCatalog
+		if inventory.OrchestrationMode != "" {
+			mode = inventory.OrchestrationMode
 		}
 	}
-	return false
+
+	var baseRef *string
+	if opts.BaseRef != nil {
+		b := *opts.BaseRef
+		baseRef = &b
+	}
+
+	return skills.DiffSkillRouting{
+		Domains:                      domainMatches,
+		UnmatchedDomains:             unmatched,
+		RequireSpecialistSkills:      requireSkills,
+		RecommendedSpecialistCatalog: catalog,
+		PauseRequired:                requireSkills && mode != "single-agent" && len(unmatched) > 0,
+		BaseRef:                      baseRef,
+		OrchestrationMode:            mode,
+	}, nil
 }
 
 // PrepareBaselineSweep deterministically partitions tracked non-exempt files
@@ -645,7 +797,6 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 			ctx,
 			root,
 			cfg,
-			resolvedHome,
 			branch,
 			effectiveBase,
 			dirty,
@@ -692,6 +843,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	tracked := parseLsFilesStageZ(lsRes.Stdout, repoSubpath, caseInsensitive)
 	totalTrackedFiles := len(tracked)
 	exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
+	compiledIgnoreGlobs := compileIgnoreGlobs(cfg.Tests.IgnoreGlobs)
 
 	type fileWithSize struct {
 		relPath string
@@ -707,7 +859,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		gitMode := item.gitMode
 		posixName := path.Base(relPath)
 		isPolicyFile := nonExemptPolicyFilenames[strings.ToLower(posixName)]
-		if prescreens.IsPathExempt(relPath, exemptPatterns) || (!isPolicyFile && isIgnoredByGlobs(relPath, posixName, cfg.Tests.IgnoreGlobs)) {
+		if prescreens.IsPathExempt(relPath, exemptPatterns) || (!isPolicyFile && isIgnoredByCompiledGlobs(relPath, posixName, compiledIgnoreGlobs)) {
 			excludedFilesCount++
 			continue
 		}
@@ -837,6 +989,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	performanceAuditEnabled := cfg.Bar.PerformanceAudit
 
 	chunks := make([]BaselineChunk, 0, len(rawChunks))
+	skillMatchCache := make(map[skillMatchCacheKey][]skills.SkillMatch)
 	for idx, rc := range rawChunks {
 		var pathTriggers []skills.SecurityTrigger
 		var perfTriggers []skills.PerformanceTrigger
@@ -872,7 +1025,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		if inventory != nil {
 			secFiles := uniqueSecurityTriggerPaths(mergedTriggers)
 			perfFiles := sortedUniquePerfTriggerPaths(perfTriggers)
-			routing, merr := skills.MatchSkillsFromPaths(rc.files, inventory, skills.MatchFromPathsOptions{
+			routing, merr := matchChunkSkillsCached(rc.files, inventory, skills.MatchFromPathsOptions{
 				SecuritySensitive:    chunkSecRequired,
 				SecurityFiles:        secFiles,
 				PerformanceSensitive: chunkPerfRequired,
@@ -881,7 +1034,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 				IncludeGitWorkflow:   false,
 				IncludeTriage:        false,
 				Limit:                3,
-			})
+			}, skillMatchCache)
 			if merr != nil {
 				return nil, merr
 			}

@@ -15,7 +15,6 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 		baseFlag       string
 		skipCI         bool
 		allowProtected bool
-		noPrescreens   bool
 		homeFlag       string
 		asJSON         bool
 	)
@@ -42,7 +41,6 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 			opts := delivery.DeliveryOptions{
 				SkipCI:         skipCI,
 				AllowProtected: allowProtected,
-				NoPrescreens:   noPrescreens,
 				HomeDir:        homeDir,
 			}
 			if cmd.Flags().Changed("base") {
@@ -83,7 +81,6 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to validate against (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&skipCI, "skip-ci", false, "Skip querying GitHub PR CI/status checks via `gh pr view`.")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
-	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen).")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output check-delivery results as JSON.")
 	return cmd

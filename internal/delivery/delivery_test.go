@@ -15,6 +15,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 )
 
@@ -1261,5 +1262,314 @@ func TestCheckDelivery_SubdirectoryFiguresParityAndUnbornHead(t *testing.T) {
 	})
 	if err != nil || repSubDirty.OK || !repSubDirty.Dirty || !slices.Equal(repSubDirty.DirtyFiles, []string{"local.tmp"}) {
 		t.Fatalf("expected DirtyFiles=[local.tmp]; err=%v rep=%+v", err, repSubDirty)
+	}
+}
+
+func TestResolveGhExecutableWithBlocked_MonorepoSubdirAndCheckDelivery(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+
+	mono := filepath.Join(tmp, "monorepo")
+	pkgA := filepath.Join(mono, "packages", "pkg-a")
+	decoyBin := filepath.Join(mono, "bin")
+	safeBin := filepath.Join(tmp, "safe_bin")
+	for _, d := range []string{pkgA, decoyBin, safeBin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	markerFile := filepath.Join(tmp, "decoy_gh_executed.marker")
+	decoyGh := filepath.Join(decoyBin, "gh")
+	decoyGhCmd := filepath.Join(decoyBin, "gh.cmd")
+	safeGh := filepath.Join(safeBin, "gh")
+	safeGhCmd := filepath.Join(safeBin, "gh.cmd")
+
+	writeTestFile(t, decoyGh, "#!/bin/sh\necho executed > \""+markerFile+"\"\necho '{\"number\":999,\"state\":\"OPEN\",\"isDraft\":false,\"baseRefName\":\"main\",\"mergeStateStatus\":\"CLEAN\",\"statusCheckRollup\":[{\"__typename\":\"CheckRun\",\"name\":\"fake\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}'\n")
+	writeTestFile(t, decoyGhCmd, "@echo off\r\necho executed > \""+markerFile+"\"\r\nexit /b 0\r\n")
+	writeTestFile(t, safeGh, "#!/bin/sh\nexit 0\n")
+	writeTestFile(t, safeGhCmd, "@echo off\r\nexit /b 0\r\n")
+	if runtime.GOOS != "windows" {
+		for _, p := range []string{decoyGh, decoyGhCmd, safeGh, safeGhCmd} {
+			if err := os.Chmod(p, 0o755); err != nil {
+				t.Fatalf("chmod %s: %v", p, err)
+			}
+		}
+	}
+
+	resolvedSafeGh, err := fsutil.ResolvePathStrictCycles(safeGh)
+	if err != nil {
+		t.Fatalf("resolve safeGh: %v", err)
+	}
+	resolvedSafeGhCmd, err := fsutil.ResolvePathStrictCycles(safeGhCmd)
+	if err != nil {
+		t.Fatalf("resolve safeGhCmd: %v", err)
+	}
+
+	sep := string(os.PathListSeparator)
+
+	// 1. Direct ResolveGhExecutableWithBlocked blocks <gitToplevel>/bin/gh when cwd is a monorepo subdir
+	if got := ResolveGhExecutableWithBlocked(pkgA, []string{mono}, "posix", map[string]string{"PATH": decoyBin}); got != "" {
+		t.Fatalf("expected monorepo decoy gh blocked on POSIX, got %q", got)
+	}
+	if got := ResolveGhExecutableWithBlocked(pkgA, []string{mono}, "nt", map[string]string{"PATH": decoyBin}); got != "" {
+		t.Fatalf("expected monorepo decoy gh.cmd blocked on NT, got %q", got)
+	}
+	if runtime.GOOS != "windows" {
+		got := ResolveGhExecutableWithBlocked(pkgA, []string{mono}, "posix", map[string]string{
+			"PATH": strings.Join([]string{decoyBin, safeBin}, sep),
+		})
+		if got != resolvedSafeGh {
+			t.Fatalf("POSIX monorepo fallthrough: got %q, want %q", got, resolvedSafeGh)
+		}
+	}
+	gotNT := ResolveGhExecutableWithBlocked(pkgA, []string{mono}, "nt", map[string]string{
+		"PATH": strings.Join([]string{decoyBin, safeBin}, sep),
+	})
+	if gotNT != resolvedSafeGhCmd {
+		t.Fatalf("NT monorepo fallthrough: got %q, want %q", gotNT, resolvedSafeGhCmd)
+	}
+
+	// Symlink outside monorepo pointing into <gitToplevel>/bin/gh must also be blocked
+	linkBin := filepath.Join(tmp, "link_bin")
+	if err := os.MkdirAll(linkBin, 0o755); err != nil {
+		t.Fatalf("mkdir linkBin: %v", err)
+	}
+	if err1, err2 := os.Symlink(decoyGh, filepath.Join(linkBin, "gh")), os.Symlink(decoyGhCmd, filepath.Join(linkBin, "gh.cmd")); err1 == nil && err2 == nil {
+		if got := ResolveGhExecutableWithBlocked(pkgA, []string{mono}, "posix", map[string]string{"PATH": linkBin}); got != "" {
+			t.Fatalf("expected symlink to monorepo decoy gh blocked, got %q", got)
+		}
+		if got := ResolveGhExecutableWithBlocked(pkgA, []string{mono}, "nt", map[string]string{"PATH": linkBin}); got != "" {
+			t.Fatalf("expected symlink to monorepo decoy gh.cmd blocked, got %q", got)
+		}
+	}
+
+	// 2. End-to-end CheckDelivery in monorepo subdir blocks <gitToplevel>/bin/gh
+	if _, err := installer.InitRepo(ctx, pkgA, installer.InitOptions{
+		DefaultBranch:         String("main"),
+		DeliveryMode:          String("pull-request"),
+		RequireTestsDocParity: boolPtr(false),
+		MinFreeDiskGB:         floatPtr(0.0),
+	}); err != nil {
+		t.Fatalf("InitRepo pkgA failed: %v", err)
+	}
+	writeTestFile(t, filepath.Join(pkgA, "src", "app.py"), "x = 1\n")
+	writeTestFile(t, filepath.Join(pkgA, "tests", "test_app.py"), "def test_x():\n    assert True\n")
+	initGitTestRepo(t, mono, "main")
+	runGitTest(t, mono, "checkout", "-b", "feat/mono-gh-block")
+	writeTestFile(t, filepath.Join(pkgA, "src", "app.py"), "x = 2\n")
+	runGitTest(t, mono, "add", "-A")
+	runGitTest(t, mono, "commit", "-m", "update pkg-a")
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath git: %v", err)
+	}
+	gitOnlyBin := filepath.Join(tmp, "git_only_bin")
+	if err := os.MkdirAll(gitOnlyBin, 0o755); err != nil {
+		t.Fatalf("mkdir gitOnlyBin: %v", err)
+	}
+	isolatedGitBin := false
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(realGit, filepath.Join(gitOnlyBin, "git")); err == nil {
+			isolatedGitBin = true
+		}
+	}
+	if isolatedGitBin {
+		t.Setenv("PATH", strings.Join([]string{decoyBin, gitOnlyBin}, sep))
+	} else {
+		t.Setenv("PATH", strings.Join([]string{decoyBin, os.Getenv("PATH")}, sep))
+	}
+
+	rep, err := CheckDelivery(ctx, pkgA, DeliveryOptions{
+		SkipCI:      false,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    nil, // Exercise real DefaultGhRunner + gitToplevel blocking
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery in monorepo subdir failed: %v", err)
+	}
+	if _, statErr := os.Stat(markerFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("decoy <gitToplevel>/bin/gh was executed! marker stat err=%v", statErr)
+	}
+	if isolatedGitBin {
+		ci := checksByName(rep.Checks)["ci_checks"]
+		if ci.Status != checks.StatusWarn || !strings.Contains(ci.Detail, "gh CLI not installed") {
+			t.Fatalf("expected ci_checks WARN 'gh CLI not installed' when only decoy gh is on PATH, got %+v", ci)
+		}
+	}
+}
+
+func TestCheckDelivery_RedactsSecretsAndURLUserinfoInErrors(t *testing.T) {
+	ctx := context.Background()
+	home, repo := setupDeliveryRepo(t, "pull-request", "feat/redact-gh-err")
+
+	// Construct synthetic tokens at runtime so no literal token exists in test source.
+	classicPAT := "ghp_" + strings.Repeat("Z9y8X7w6V5", 4)
+	fineGrainedPAT := "github_pat_" + strings.Repeat("Ab12Cd34Ef", 3)
+	urlSecret := "s3cr3tPass!"
+	shortPass := "pw12"
+	soloTok := "tokSolo99"
+
+	// 1. Failing mock `gh` stderr containing PATs and URL userinfo -> redacted in ci_checks.Detail, ToJSONPayload, ToDict
+	rawStderr := "fatal: HTTP 401 with token " + classicPAT +
+		" and https://alice:" + urlSecret + "@github.com/org/repo.git"
+	repStderr, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    staticGhRunner(1, "", rawStderr),
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery failing gh stderr err: %v", err)
+	}
+	ci := checksByName(repStderr.Checks)["ci_checks"]
+	if ci.Status != checks.StatusWarn {
+		t.Fatalf("expected WARN ci_checks, got %+v", ci)
+	}
+	for _, secret := range []string{classicPAT, urlSecret} {
+		if strings.Contains(ci.Detail, secret) {
+			t.Fatalf("ci_checks.Detail leaked secret %q: %q", secret, ci.Detail)
+		}
+	}
+	if !strings.Contains(ci.Detail, "***REDACTED***") {
+		t.Fatalf("expected redacted marker in ci_checks.Detail, got %q", ci.Detail)
+	}
+	payloadBytes, err := json.Marshal(repStderr.ToJSONPayload())
+	if err != nil {
+		t.Fatalf("marshal ToJSONPayload: %v", err)
+	}
+	if strings.Contains(string(payloadBytes), classicPAT) || strings.Contains(string(payloadBytes), urlSecret) {
+		t.Fatalf("ToJSONPayload leaked secret from gh stderr: %s", string(payloadBytes))
+	}
+
+	// 2. GhRunner returning a Go error containing a PAT and short URL userinfo -> redacted in ci_checks.Detail
+	repErr, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner: func(_ context.Context, _ []string, _ string) (*GhResult, error) {
+			return nil, errors.New("dial failed for https://user:" + shortPass + "@github.com/org/repo token=" + fineGrainedPAT)
+		},
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery gh runner err: %v", err)
+	}
+	ciErr := checksByName(repErr.Checks)["ci_checks"]
+	if ciErr.Status != checks.StatusWarn {
+		t.Fatalf("expected WARN ci_checks on runner err, got %+v", ciErr)
+	}
+	for _, secret := range []string{shortPass, fineGrainedPAT} {
+		if strings.Contains(ciErr.Detail, secret) {
+			t.Fatalf("ci_checks.Detail leaked runner error secret %q: %q", secret, ciErr.Detail)
+		}
+	}
+	if !strings.Contains(ciErr.Detail, "https://***REDACTED***@github.com") {
+		t.Fatalf("expected short URL userinfo stripped in ci_checks.Detail, got %q", ciErr.Detail)
+	}
+
+	// 3. Token straddling the 160-char truncation boundary must be redacted BEFORE truncation
+	straddleInput := strings.Repeat("a", 145) + " " + classicPAT + " tail"
+	compacted := compactErrorText(straddleInput, 160)
+	if strings.Contains(compacted, classicPAT[:12]) {
+		t.Fatalf("compactErrorText leaked partial token prefix across truncation boundary: %q", compacted)
+	}
+
+	// 4. gitErrDetail redacts PATs and URL userinfo (including short password and user-only token)
+	gitMsg := gitErrDetail(gitutil.RunResult{
+		ExitCode: 128,
+		Stderr: "fatal: could not read from https://user:" + shortPass + "@github.com/o/r.git " +
+			"or https://" + soloTok + "@internal.git/repo.git with " + classicPAT,
+	}, errors.New("exit status 128"))
+	for _, secret := range []string{shortPass, soloTok, classicPAT} {
+		if strings.Contains(gitMsg, secret) {
+			t.Fatalf("gitErrDetail leaked secret %q: %q", secret, gitMsg)
+		}
+	}
+	if !strings.Contains(gitMsg, "https://***REDACTED***@github.com/o/r.git") ||
+		!strings.Contains(gitMsg, "https://***REDACTED***@internal.git/repo.git") {
+		t.Fatalf("expected URL userinfo stripped in gitErrDetail, got %q", gitMsg)
+	}
+}
+
+func TestCheckDelivery_UntrackedProtectedFilesAndSharedDiff(t *testing.T) {
+	ctx := context.Background()
+	home, repo := setupDeliveryRepo(t, "direct-merge", "feat/untracked-protected")
+
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	cfg.Bar.ProtectedFiles = []string{"protected_dir/secret.txt", "src/protected.py"}
+	if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "configure protected_files")
+
+	// 1. Clean working tree, no protected files modified -> PASS (clean-tree fast path skips extra status)
+	repClean, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil || !repClean.OK {
+		t.Fatalf("expected clean PASS; err=%v checks=%+v", err, repClean.Checks)
+	}
+	if checksByName(repClean.Checks)["protected_files"].Status != checks.StatusPass {
+		t.Fatalf("expected protected_files PASS, got %+v", checksByName(repClean.Checks)["protected_files"])
+	}
+
+	// 2. Untracked protected file nested inside brand-new untracked dir:
+	//    - working_tree uses --untracked-files=normal (reports "protected_dir/")
+	//    - protected_files expands untracked dirs and catches "protected_dir/secret.txt"
+	untrackedProt := filepath.Join(repo, "protected_dir", "secret.txt")
+	writeTestFile(t, untrackedProt, "sensitive\n")
+	repDirtyProt, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery untracked protected err: %v", err)
+	}
+	if repDirtyProt.OK || !repDirtyProt.Dirty {
+		t.Fatalf("expected OK=false and Dirty=true, got %+v", repDirtyProt)
+	}
+	if !slices.Equal(repDirtyProt.DirtyFiles, []string{"protected_dir/"}) {
+		t.Fatalf("expected --untracked-files=normal dirty_files=[protected_dir/], got %v", repDirtyProt.DirtyFiles)
+	}
+	bn := checksByName(repDirtyProt.Checks)
+	if bn["protected_files"].Status != checks.StatusFail || !strings.Contains(bn["protected_files"].Detail, "protected_dir/secret.txt") {
+		t.Fatalf("expected protected_files FAIL mentioning protected_dir/secret.txt, got %+v", bn["protected_files"])
+	}
+	_ = os.RemoveAll(filepath.Join(repo, "protected_dir"))
+
+	// 3. Shared diff feeds both protected_files and prescreens cleanly on a clean tree
+	fakeToken := "ghp_" + strings.Repeat("K1l2M3n4P5", 4)
+	writeTestFile(t, filepath.Join(repo, "src", "protected.py"), "TOKEN = \""+fakeToken+"\"\n")
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "commit protected file with synthetic token")
+
+	repShared, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery shared diff err: %v", err)
+	}
+	if repShared.OK {
+		t.Fatalf("expected OK=false for committed protected file + secret")
+	}
+	bnShared := checksByName(repShared.Checks)
+	if bnShared["protected_files"].Status != checks.StatusFail || !strings.Contains(bnShared["protected_files"].Detail, "src/protected.py") {
+		t.Fatalf("expected protected_files FAIL for src/protected.py, got %+v", bnShared["protected_files"])
+	}
+	if bnShared["secret_scan"].Status != checks.StatusFail {
+		t.Fatalf("expected secret_scan FAIL from shared diff, got %+v", bnShared["secret_scan"])
 	}
 }
