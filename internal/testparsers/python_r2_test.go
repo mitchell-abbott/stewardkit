@@ -987,6 +987,177 @@ func TestPyR4_R3_2_NamedUnicodeEscapeLinearTime(t *testing.T) {
 	})
 }
 
+func TestPyR6_R5_1_NoConditionalBacktrackingLinearTime(t *testing.T) {
+	t.Run("nested_subscript_unclosed_ternary_d40_and_d120", func(t *testing.T) {
+		for _, depth := range []int{40, 120} {
+			src := "def test_sub():\n    x = " + strings.Repeat("a[1 if ", depth) + "1" + strings.Repeat("]", depth) + "\n"
+			start := time.Now()
+			disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_nested_cond.py")
+			elapsed := time.Since(start)
+			if err != nil || disc.ParseError != "" {
+				t.Fatalf("depth=%d unexpected error: err=%v parse=%s", depth, err, disc.ParseError)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("depth=%d nested subscript conditional took too long: %v", depth, elapsed)
+			}
+			if !reflect.DeepEqual(disc.LiteralTests, []string{"test_sub"}) {
+				t.Fatalf("depth=%d expected [test_sub], got %+v", depth, disc.LiteralTests)
+			}
+			if len(findings) != 0 {
+				t.Fatalf("depth=%d expected 0 findings, got %+v", depth, findings)
+			}
+		}
+	})
+
+	t.Run("pep695_type_param_skipBalancedExpr_d60", func(t *testing.T) {
+		const depth = 60
+		src := "def f[1 if " + strings.Repeat("a[1 if ", depth) + "1" + strings.Repeat("]", depth) + "](): pass\n"
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_pep695_cond.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("skipBalancedExpr d=60 took too long: %v", elapsed)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("pep634_case_guard_nested_subscript_d60", func(t *testing.T) {
+		const depth = 60
+		src := "def test_case_dos():\n    match x:\n        case 1 if " +
+			strings.Repeat("a[1 if ", depth) + "1" + strings.Repeat("]", depth) + ": pass\n"
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_case_dos.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("case guard d=60 took too long: %v", elapsed)
+		}
+		if !reflect.DeepEqual(disc.LiteralTests, []string{"test_case_dos"}) {
+			t.Fatalf("expected [test_case_dos], got %+v", disc.LiteralTests)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("chained_and_lambda_ternary_parity", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_ternaries():",
+			`    v1 = a if c1 else b if c2 else Path("README.md").read_text()`,
+			`    v2 = a if c else lambda y: Path("AGENTS.md").read_text()`,
+			"    assert v1 and v2",
+		}, "\n")
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_ternaries.py")
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		want := []struct {
+			line int
+			ref  string
+		}{
+			{3, "README.md"},
+			{4, "AGENTS.md"},
+		}
+		if len(findings) != len(want) {
+			t.Fatalf("expected %d findings, got %d: %+v", len(want), len(findings), findings)
+		}
+		for i, w := range want {
+			if findings[i].Line != w.line || findings[i].DocRef != w.ref {
+				t.Errorf("finding[%d] = (line %d, %q), want (line %d, %q)", i, findings[i].Line, findings[i].DocRef, w.line, w.ref)
+			}
+		}
+	})
+
+	t.Run("comprehensions_multi_if_and_ternary_elements_parity", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_comps(xs):",
+			`    l = [a if c else b for x in xs if cond1 if Path("README.md").read_text()]`,
+			`    d = {k: (v1 if c else v2) for k in xs if cond1 if Path("AGENTS.md").read_text()}`,
+			`    s = {a if c else b for x in xs if cond1 if Path("docs/intent.md").read_text()}`,
+			`    g = (a if c else b for x in xs if cond1 if Path("docs/tests.md").read_text())`,
+			`    r = any(a if c else b for x in xs if cond1 if Path("docs/how-it-works.md").read_text())`,
+			"    assert l or d or s or g or r",
+		}, "\n")
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_comps.py")
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		want := []struct {
+			line int
+			ref  string
+		}{
+			{3, "README.md"},
+			{4, "AGENTS.md"},
+			{5, "docs/intent.md"},
+			{6, "docs/tests.md"},
+			{7, "docs/how-it-works.md"},
+		}
+		if len(findings) != len(want) {
+			t.Fatalf("expected %d findings, got %d: %+v", len(want), len(findings), findings)
+		}
+		for i, w := range want {
+			if findings[i].Line != w.line || findings[i].DocRef != w.ref {
+				t.Errorf("finding[%d] = (line %d, %q), want (line %d, %q)", i, findings[i].Line, findings[i].DocRef, w.line, w.ref)
+			}
+		}
+	})
+
+	t.Run("pep634_match_case_guards_parity", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_case_guards(val):",
+			"    match val:",
+			`        case x if Path("README.md").read_text():`,
+			"            pass",
+			`        case x if a if b else Path("AGENTS.md").read_text():`,
+			"            pass",
+			`        case x if (m := Path("docs/intent.md").read_text()):`,
+			"            pass",
+			`        case x if m := Path("docs/tests.md").read_text():`,
+			"            pass",
+			`        case x if (lambda y: Path("docs/how-it-works.md").read_text()):`,
+			"            pass",
+			`        case x if lambda y: Path("docs/guide.md").read_text():`,
+			"            pass",
+		}, "\n")
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_case_guards.py")
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if !reflect.DeepEqual(disc.LiteralTests, []string{"test_case_guards"}) {
+			t.Fatalf("expected [test_case_guards], got %+v", disc.LiteralTests)
+		}
+		want := []struct {
+			line int
+			ref  string
+		}{
+			{4, "README.md"},
+			{6, "AGENTS.md"},
+			{8, "docs/intent.md"},
+			{10, "docs/tests.md"},
+			{12, "docs/how-it-works.md"},
+			{14, "docs/guide.md"},
+		}
+		if len(findings) != len(want) {
+			t.Fatalf("expected %d findings, got %d: %+v", len(want), len(findings), findings)
+		}
+		for i, w := range want {
+			if findings[i].Line != w.line || findings[i].DocRef != w.ref {
+				t.Errorf("finding[%d] = (line %d, %q), want (line %d, %q)", i, findings[i].Line, findings[i].DocRef, w.line, w.ref)
+			}
+		}
+	})
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

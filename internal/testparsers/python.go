@@ -1482,9 +1482,28 @@ func (p *pyParser) parseWithStmt(isAsync bool) *pyStmt {
 func (p *pyParser) parseGenericCompoundStmt() *pyStmt {
 	kwTok := p.advance() // consume keyword
 	var headerExprs []*pyExpr
+	inCaseGuard := false
 	// Consume header tokens/expressions up to top-level `:`
 	for !p.isPunct(":") && p.peek().kind != pyTokNewline && p.peek().kind != pyTokEOF && p.err == "" {
 		if kwTok.value == "except" && p.matchPunct("*") {
+			continue
+		}
+		if kwTok.value == "case" && !inCaseGuard {
+			if p.matchIdent("if") {
+				inCaseGuard = true
+				continue
+			}
+			before := p.pos
+			if expr := p.parseOr(); expr != nil {
+				headerExprs = append(headerExprs, expr)
+			}
+			if p.matchIdent("as") || p.matchPunct(",") {
+				continue
+			}
+			if p.pos == before {
+				// Guard against non-progress on pattern syntax (e.g. `case ...:`)
+				p.advance()
+			}
 			continue
 		}
 		before := p.pos
@@ -1848,23 +1867,17 @@ func (p *pyParser) parseConditional() *pyExpr {
 	if !p.isIdent("if") {
 		return expr
 	}
-	// Inline ternary `a if cond else b` (iterative across chained `else ... if ... else ...`;
-	// do NOT consume `if` in comprehensions where `else` doesn't follow).
-	var subs []*pyExpr
+	// Inline ternary `a if cond else b` (iterative across chained `else ... if ... else ...`,
+	// strictly forward-only with zero backtracking; comprehension `if` filters are parsed by
+	// parseCompClauses via parseOr, and PEP 634 `case` guards are split in parseGenericCompoundStmt).
+	subs := []*pyExpr{expr}
 	for p.isIdent("if") && p.err == "" {
-		saved := p.pos
 		p.advance()
-		cond := p.parseOr()
-		if !p.matchIdent("else") {
-			// Not a ternary (likely a comprehension `if` clause); rewind!
-			p.pos = saved
-			break
-		}
-		if subs == nil {
-			subs = []*pyExpr{expr}
-		}
-		if cond != nil {
+		if cond := p.parseOr(); cond != nil {
 			subs = append(subs, cond)
+		}
+		if !p.matchIdent("else") {
+			break
 		}
 		if p.isIdent("lambda") {
 			if lam := p.parseSingleExpr(); lam != nil {
@@ -1877,10 +1890,7 @@ func (p *pyParser) parseConditional() *pyExpr {
 			subs = append(subs, elseExpr)
 		}
 	}
-	if subs != nil {
-		return &pyExpr{kind: pyExprOther, line: expr.line, args: subs}
-	}
-	return expr
+	return &pyExpr{kind: pyExprOther, line: expr.line, args: subs}
 }
 
 func (p *pyParser) parseOr() *pyExpr {
