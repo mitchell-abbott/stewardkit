@@ -105,129 +105,237 @@ func batsIsCommentBoundary(source string, pos, floor int) bool {
 	return unicode.IsSpace(r)
 }
 
-func batsScanArithGroup(source string, start int) (int, int) {
+const (
+	batsFrameArith = iota
+	batsFrameDollar
+	batsFrameDQuote
+)
+
+type batsScanFrame struct {
+	kind    int
+	openCh  byte
+	closeCh byte
+	depth   int
+	floor   int
+}
+
+func batsScanNested(source string, start int, initial batsScanFrame) (endPos int, rawEnd int, isDynamic bool, newlines int) {
 	n := len(source)
 	j := start
-	depth := 2
-	newlines := 0
-	for j < n && depth > 0 {
-		c := source[j]
-		if c == '\n' {
-			newlines++
+	rawEnd = n
+	stack := []batsScanFrame{initial}
+
+	for j < n && len(stack) > 0 {
+		topIdx := len(stack) - 1
+		switch stack[topIdx].kind {
+		case batsFrameArith:
+			c := source[j]
+			if c == '\n' {
+				newlines++
+				j++
+				continue
+			}
+			if c == '\\' {
+				if j+1 < n && source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				continue
+			}
+			if c == '$' && j+1 < n && source[j+1] == '\'' {
+				var added int
+				j, _, added = batsScanANSICQuote(source, j)
+				newlines += added
+				continue
+			}
+			if c == '\'' {
+				var added int
+				j, _, added = batsScanSingleQuote(source, j)
+				newlines += added
+				continue
+			}
+			if c == '"' {
+				stack = append(stack, batsScanFrame{kind: batsFrameDQuote})
+				j++
+				continue
+			}
+			if c == '(' {
+				stack[topIdx].depth++
+				j++
+				continue
+			}
+			if c == ')' {
+				stack[topIdx].depth--
+				j++
+				if stack[topIdx].depth == 0 {
+					stack = stack[:topIdx]
+				}
+				continue
+			}
 			j++
-			continue
-		}
-		if c == '\\' {
-			if j+1 < n && source[j+1] == '\n' {
+
+		case batsFrameDollar:
+			c := source[j]
+			if c == '\n' {
+				newlines++
+				j++
+				continue
+			}
+			if c == '\\' {
+				if j+1 < n && source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				continue
+			}
+			if stack[topIdx].openCh == '(' && c == '#' && batsIsCommentBoundary(source, j, stack[topIdx].floor) {
+				rel := strings.IndexByte(source[j+1:], '\n')
+				if rel == -1 {
+					return n, rawEnd, isDynamic, newlines
+				}
+				newlines++
+				j = j + 1 + rel + 1
+				continue
+			}
+			if c == '$' && j+1 < n && source[j+1] == '\'' {
+				var added int
+				j, _, added = batsScanANSICQuote(source, j)
+				newlines += added
+				continue
+			}
+			if c == '$' && j+1 < n && (source[j+1] == '(' || source[j+1] == '{') {
+				nestedOpen := source[j+1]
+				nestedClose := byte(')')
+				if nestedOpen == '{' {
+					nestedClose = '}'
+				}
+				stack = append(stack, batsScanFrame{
+					kind:    batsFrameDollar,
+					openCh:  nestedOpen,
+					closeCh: nestedClose,
+					depth:   1,
+					floor:   j + 2,
+				})
+				j += 2
+				continue
+			}
+			if c == '\'' {
+				var added int
+				j, _, added = batsScanSingleQuote(source, j)
+				newlines += added
+				continue
+			}
+			if c == '"' {
+				stack = append(stack, batsScanFrame{kind: batsFrameDQuote})
+				j++
+				continue
+			}
+			if c == stack[topIdx].openCh {
+				stack[topIdx].depth++
+				j++
+				continue
+			}
+			if c == stack[topIdx].closeCh {
+				stack[topIdx].depth--
+				j++
+				if stack[topIdx].depth == 0 {
+					stack = stack[:topIdx]
+				}
+				continue
+			}
+			j++
+
+		case batsFrameDQuote:
+			isOuter := topIdx == 0
+			c := source[j]
+			if c == '\\' {
+				if j+1 < n && source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				continue
+			}
+			if c == '"' {
+				if isOuter {
+					rawEnd = j
+				}
+				j++
+				stack = stack[:topIdx]
+				continue
+			}
+			if c == '`' {
+				if isOuter {
+					isDynamic = true
+				}
+				j++
+				continue
+			}
+			if c == '$' && j+1 < n {
+				nxt := source[j+1]
+				if nxt == '(' {
+					if isOuter {
+						isDynamic = true
+					}
+					stack = append(stack, batsScanFrame{
+						kind:    batsFrameDollar,
+						openCh:  '(',
+						closeCh: ')',
+						depth:   1,
+						floor:   j + 2,
+					})
+					j += 2
+					continue
+				}
+				if nxt == '{' {
+					if isOuter {
+						isDynamic = true
+					}
+					stack = append(stack, batsScanFrame{
+						kind:    batsFrameDollar,
+						openCh:  '{',
+						closeCh: '}',
+						depth:   1,
+						floor:   j + 2,
+					})
+					j += 2
+					continue
+				}
+				alnum, sz := runeAtAlnum(source, j+1)
+				if alnum || nxt == '_' || nxt == '*' || nxt == '@' || nxt == '#' || nxt == '?' || nxt == '!' || nxt == '$' || nxt == '-' {
+					if isOuter {
+						isDynamic = true
+					}
+					j += 1 + sz
+					continue
+				}
+			}
+			if c == '\n' {
 				newlines++
 			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if c == '$' && j+1 < n && source[j+1] == '\'' {
-			var added int
-			j, _, added = batsScanANSICQuote(source, j)
-			newlines += added
-			continue
-		}
-		if c == '\'' {
-			var added int
-			j, _, added = batsScanSingleQuote(source, j)
-			newlines += added
-			continue
-		}
-		if c == '"' {
-			var added int
-			j, _, _, added = batsScanDoubleQuote(source, j)
-			newlines += added
-			continue
-		}
-		if c == '(' {
-			depth++
 			j++
-			continue
 		}
-		if c == ')' {
-			depth--
-			j++
-			continue
-		}
-		j++
 	}
-	return j, newlines
+
+	return j, rawEnd, isDynamic, newlines
+}
+
+func batsScanArithGroup(source string, start int) (int, int) {
+	endPos, _, _, newlines := batsScanNested(source, start, batsScanFrame{
+		kind:  batsFrameArith,
+		depth: 2,
+	})
+	return endPos, newlines
 }
 
 func batsScanDollarGroup(source string, start int, openCh, closeCh byte) (int, int) {
-	n := len(source)
-	j := start
-	depth := 1
-	newlines := 0
-
-	for j < n && depth > 0 {
-		c := source[j]
-		if c == '\n' {
-			newlines++
-			j++
-			continue
-		}
-		if c == '\\' {
-			if j+1 < n && source[j+1] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if openCh == '(' && c == '#' && batsIsCommentBoundary(source, j, start) {
-			rel := strings.IndexByte(source[j+1:], '\n')
-			if rel == -1 {
-				return n, newlines
-			}
-			newlines++
-			j = j + 1 + rel + 1
-			continue
-		}
-		if c == '$' && j+1 < n && source[j+1] == '\'' {
-			var added int
-			j, _, added = batsScanANSICQuote(source, j)
-			newlines += added
-			continue
-		}
-		if c == '$' && j+1 < n && (source[j+1] == '(' || source[j+1] == '{') {
-			nestedOpen := source[j+1]
-			nestedClose := byte(')')
-			if nestedOpen == '{' {
-				nestedClose = '}'
-			}
-			var added int
-			j, added = batsScanDollarGroup(source, j+2, nestedOpen, nestedClose)
-			newlines += added
-			continue
-		}
-		if c == '\'' {
-			var added int
-			j, _, added = batsScanSingleQuote(source, j)
-			newlines += added
-			continue
-		}
-		if c == '"' {
-			var added int
-			j, _, _, added = batsScanDoubleQuote(source, j)
-			newlines += added
-			continue
-		}
-		if c == openCh {
-			depth++
-			j++
-			continue
-		}
-		if c == closeCh {
-			depth--
-			j++
-			continue
-		}
-		j++
-	}
-	return j, newlines
+	endPos, _, _, newlines := batsScanNested(source, start, batsScanFrame{
+		kind:    batsFrameDollar,
+		openCh:  openCh,
+		closeCh: closeCh,
+		depth:   1,
+		floor:   start,
+	})
+	return endPos, newlines
 }
 
 func batsDecodeDoubleString(raw string) string {
@@ -254,66 +362,14 @@ func batsDecodeDoubleString(raw string) string {
 }
 
 func batsScanDoubleQuote(source string, start int) (int, string, string, int) {
-	n := len(source)
-	j := start + 1
-	newlines := 0
-	isDynamic := false
-
-	for j < n {
-		c := source[j]
-		if c == '\\' {
-			if j+1 < n && source[j+1] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if c == '"' {
-			raw := source[start+1 : j]
-			if isDynamic {
-				return j + 1, TokTemplateDynamic, raw, newlines
-			}
-			return j + 1, TokString, batsDecodeDoubleString(raw), newlines
-		}
-		if c == '`' {
-			isDynamic = true
-			j++
-			continue
-		}
-		if c == '$' && j+1 < n {
-			nxt := source[j+1]
-			if nxt == '(' {
-				isDynamic = true
-				var added int
-				j, added = batsScanDollarGroup(source, j+2, '(', ')')
-				newlines += added
-				continue
-			}
-			if nxt == '{' {
-				isDynamic = true
-				var added int
-				j, added = batsScanDollarGroup(source, j+2, '{', '}')
-				newlines += added
-				continue
-			}
-			alnum, sz := runeAtAlnum(source, j+1)
-			if alnum || nxt == '_' || nxt == '*' || nxt == '@' || nxt == '#' || nxt == '?' || nxt == '!' || nxt == '$' || nxt == '-' {
-				isDynamic = true
-				j += 1 + sz
-				continue
-			}
-		}
-		if c == '\n' {
-			newlines++
-		}
-		j++
-	}
-
-	raw := source[start+1 : n]
+	endPos, rawEnd, isDynamic, newlines := batsScanNested(source, start+1, batsScanFrame{
+		kind: batsFrameDQuote,
+	})
+	raw := source[start+1 : rawEnd]
 	if isDynamic {
-		return n, TokTemplateDynamic, raw, newlines
+		return endPos, TokTemplateDynamic, raw, newlines
 	}
-	return n, TokString, batsDecodeDoubleString(raw), newlines
+	return endPos, TokString, batsDecodeDoubleString(raw), newlines
 }
 
 func batsTryHeredocOpener(source string, start int) (int, string, bool, bool) {

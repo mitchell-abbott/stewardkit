@@ -33,14 +33,9 @@ var psSwitchParams = map[string]bool{
 	"pending": true,
 }
 
-type psScopeSlot struct {
-	hasSuite bool
-	name     string
-}
-
 type psRawLiteral struct {
-	suites []string
-	title  string
+	suite *ScopeNode
+	title string
 }
 
 // IsPowerShellTestFile reports whether path matches PowerShell Pester naming
@@ -129,13 +124,71 @@ func psScanSingleQuote(source string, start int) (int, string, int) {
 	return n, out.String(), newlines
 }
 
-func psScanSubexpr(source string, start int) (int, int) {
-	n := len(source)
-	j := start
-	depth := 1
-	newlines := 0
+type psScanFrame struct {
+	isSubexpr bool
+	depth     int
+}
 
-	for j < n && depth > 0 {
+func psScanDoubleQuote(source string, start int) (int, string, string, int) {
+	n := len(source)
+	j := start + 1
+	newlines := 0
+	isDynamic := false
+	rawEnd := n
+
+	stack := []psScanFrame{{isSubexpr: false}}
+
+	for j < n && len(stack) > 0 {
+		topIdx := len(stack) - 1
+		if !stack[topIdx].isSubexpr {
+			isOuter := topIdx == 0
+			c := source[j]
+			if c == '`' {
+				if j+1 < n && source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				continue
+			}
+			if c == '"' {
+				if j+1 < n && source[j+1] == '"' {
+					j += 2
+					continue
+				}
+				if isOuter {
+					rawEnd = j
+				}
+				j++
+				stack = stack[:topIdx]
+				continue
+			}
+			if c == '$' && j+1 < n {
+				nxt := source[j+1]
+				if nxt == '(' {
+					if isOuter {
+						isDynamic = true
+					}
+					stack = append(stack, psScanFrame{isSubexpr: true, depth: 1})
+					j += 2
+					continue
+				}
+				alpha, _ := runeAtAlpha(source, j+1)
+				if alpha || nxt == '_' || nxt == '{' {
+					if isOuter {
+						isDynamic = true
+					}
+					j++
+					continue
+				}
+			}
+			if c == '\n' {
+				newlines++
+			}
+			j++
+			continue
+		}
+
+		// Inside subexpression `$(...)`
 		c := source[j]
 		if c == '\n' {
 			newlines++
@@ -146,7 +199,8 @@ func psScanSubexpr(source string, start int) (int, int) {
 			rel := strings.Index(source[j+2:], "#>")
 			if rel == -1 {
 				newlines += strings.Count(source[j:], "\n")
-				return n, newlines
+				j = n
+				break
 			}
 			end := j + 2 + rel
 			newlines += strings.Count(source[j:end+2], "\n")
@@ -156,7 +210,8 @@ func psScanSubexpr(source string, start int) (int, int) {
 		if c == '#' {
 			rel := strings.IndexByte(source[j+1:], '\n')
 			if rel == -1 {
-				return n, newlines
+				j = n
+				break
 			}
 			newlines++
 			j = j + 1 + rel + 1
@@ -169,80 +224,31 @@ func psScanSubexpr(source string, start int) (int, int) {
 			continue
 		}
 		if c == '"' {
-			var added int
-			j, _, _, added = psScanDoubleQuote(source, j)
-			newlines += added
+			stack = append(stack, psScanFrame{isSubexpr: false})
+			j++
 			continue
 		}
 		if c == '(' {
-			depth++
+			stack[topIdx].depth++
 			j++
 			continue
 		}
 		if c == ')' {
-			depth--
+			stack[topIdx].depth--
 			j++
+			if stack[topIdx].depth == 0 {
+				stack = stack[:topIdx]
+			}
 			continue
 		}
 		j++
 	}
 
-	return j, newlines
-}
-
-func psScanDoubleQuote(source string, start int) (int, string, string, int) {
-	n := len(source)
-	j := start + 1
-	newlines := 0
-	isDynamic := false
-
-	for j < n {
-		c := source[j]
-		if c == '`' {
-			if j+1 < n && source[j+1] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if c == '"' {
-			if j+1 < n && source[j+1] == '"' {
-				j += 2
-				continue
-			}
-			raw := source[start+1 : j]
-			if isDynamic {
-				return j + 1, TokTemplateDynamic, raw, newlines
-			}
-			return j + 1, TokString, psDecodeDouble(raw), newlines
-		}
-		if c == '$' && j+1 < n {
-			nxt := source[j+1]
-			if nxt == '(' {
-				isDynamic = true
-				var added int
-				j, added = psScanSubexpr(source, j+2)
-				newlines += added
-				continue
-			}
-			alpha, _ := runeAtAlpha(source, j+1)
-			if alpha || nxt == '_' || nxt == '{' {
-				isDynamic = true
-				j++
-				continue
-			}
-		}
-		if c == '\n' {
-			newlines++
-		}
-		j++
-	}
-
-	raw := source[start+1 : n]
+	raw := source[start+1 : rawEnd]
 	if isDynamic {
-		return n, TokTemplateDynamic, raw, newlines
+		return j, TokTemplateDynamic, raw, newlines
 	}
-	return n, TokString, psDecodeDouble(raw), newlines
+	return j, TokString, psDecodeDouble(raw), newlines
 }
 
 func psTryHereString(source string, start int) (int, string, string, int, bool) {
@@ -512,7 +518,7 @@ func psIsMemberOrDecl(tokens []Token, idx int) bool {
 	return false
 }
 
-func psConsumeValueExpr(tokens []Token, pos, stmtLine int) ([]Token, int) {
+func psConsumeValueExpr(tokens []Token, pos, stmtLine int, dt *DelimTable) ([]Token, int) {
 	total := len(tokens)
 	if pos >= total {
 		return nil, pos
@@ -524,11 +530,7 @@ func psConsumeValueExpr(tokens []Token, pos, stmtLine int) ([]Token, int) {
 	if tk.Kind == TokPunct && tk.Value == "@" && pos+1 < total && tokens[pos+1].Kind == TokPunct {
 		nxt := tokens[pos+1].Value
 		if nxt == "(" || nxt == "{" {
-			closeCh := ")"
-			if nxt == "{" {
-				closeCh = "}"
-			}
-			if after, ok := SkipBalanced(tokens, pos+1, nxt, closeCh); ok {
+			if after, ok := dt.SkipBalanced(tokens, pos+1, nxt); ok {
 				end = after
 			} else {
 				end = pos + 2
@@ -537,13 +539,13 @@ func psConsumeValueExpr(tokens []Token, pos, stmtLine int) ([]Token, int) {
 			end = pos + 1
 		}
 	} else if tk.Kind == TokPunct && tk.Value == "(" {
-		if after, ok := SkipBalanced(tokens, pos, "(", ")"); ok {
+		if after, ok := dt.SkipBalanced(tokens, pos, "("); ok {
 			end = after
 		} else {
 			end = pos + 1
 		}
 	} else if tk.Kind == TokPunct && tk.Value == "[" {
-		if after, ok := SkipBalanced(tokens, pos, "[", "]"); ok {
+		if after, ok := dt.SkipBalanced(tokens, pos, "["); ok {
 			end = after
 		} else {
 			end = pos + 1
@@ -567,7 +569,7 @@ func psConsumeValueExpr(tokens []Token, pos, stmtLine int) ([]Token, int) {
 			end += 2
 			exprLine = tokens[end-1].Line
 			if end < total && tokens[end].Line == exprLine && tokens[end].Kind == TokPunct && tokens[end].Value == "(" {
-				if afterCall, ok := SkipBalanced(tokens, end, "(", ")"); ok {
+				if afterCall, ok := dt.SkipBalanced(tokens, end, "("); ok {
 					end = afterCall
 					exprLine = tokens[end-1].Line
 				}
@@ -583,7 +585,7 @@ func psConsumeValueExpr(tokens []Token, pos, stmtLine int) ([]Token, int) {
 			end += 3
 			exprLine = tokens[end-1].Line
 			if end < total && tokens[end].Line == exprLine && tokens[end].Kind == TokPunct && tokens[end].Value == "(" {
-				if afterCall, ok := SkipBalanced(tokens, end, "(", ")"); ok {
+				if afterCall, ok := dt.SkipBalanced(tokens, end, "("); ok {
 					end = afterCall
 					exprLine = tokens[end-1].Line
 				}
@@ -591,7 +593,7 @@ func psConsumeValueExpr(tokens []Token, pos, stmtLine int) ([]Token, int) {
 			continue
 		}
 		if cur.Kind == TokPunct && cur.Value == "[" {
-			if afterIdx, ok := SkipBalanced(tokens, end, "[", "]"); ok {
+			if afterIdx, ok := dt.SkipBalanced(tokens, end, "["); ok {
 				end = afterIdx
 				exprLine = tokens[end-1].Line
 				continue
@@ -600,12 +602,10 @@ func psConsumeValueExpr(tokens []Token, pos, stmtLine int) ([]Token, int) {
 		break
 	}
 
-	out := make([]Token, end-start)
-	copy(out, tokens[start:end])
-	return out, end
+	return tokens[start:end], end
 }
 
-func psParsePesterHeader(tokens []Token, startIdx, stmtLine int) ([]Token, int, bool, bool, int) {
+func psParsePesterHeader(tokens []Token, startIdx, stmtLine int, dt *DelimTable) ([]Token, int, bool, bool, int) {
 	total := len(tokens)
 	pos := startIdx
 	var nameTokens []Token
@@ -650,7 +650,7 @@ func psParsePesterHeader(tokens []Token, startIdx, stmtLine int) ([]Token, int, 
 			if psSwitchParams[pname] {
 				hasPendingOrSkip = true
 				if hasColon {
-					_, pos = psConsumeValueExpr(tokens, pos, lastLine)
+					_, pos = psConsumeValueExpr(tokens, pos, lastLine, dt)
 					if pos > 0 {
 						lastLine = tokens[pos-1].Line
 					}
@@ -663,7 +663,7 @@ func psParsePesterHeader(tokens []Token, startIdx, stmtLine int) ([]Token, int, 
 					openBraceIdx = pos
 					hasOpenBrace = true
 					// Look ahead past `{ ... }` in case `-Name` / `-Skip` / `-Pending` trails the block
-					if afterBlock, ok := SkipBalanced(tokens, pos, "{", "}"); ok && len(explicitNameTokens) == 0 && len(nameTokens) == 0 {
+					if afterBlock, ok := dt.SkipBalanced(tokens, pos, "{"); ok && len(explicitNameTokens) == 0 && len(nameTokens) == 0 {
 						scan := afterBlock
 						trailLine := tokens[afterBlock-1].Line
 						for scan < total {
@@ -688,7 +688,7 @@ func psParsePesterHeader(tokens []Token, startIdx, stmtLine int) ([]Token, int, 
 								if psSwitchParams[tp] {
 									hasPendingOrSkip = true
 									if tcolon {
-										_, scan = psConsumeValueExpr(tokens, scan, trailLine)
+										_, scan = psConsumeValueExpr(tokens, scan, trailLine, dt)
 										if scan > 0 {
 											trailLine = tokens[scan-1].Line
 										}
@@ -697,20 +697,20 @@ func psParsePesterHeader(tokens []Token, startIdx, stmtLine int) ([]Token, int, 
 								}
 								if tp == "name" {
 									var valToks []Token
-									valToks, scan = psConsumeValueExpr(tokens, scan, trailLine)
+									valToks, scan = psConsumeValueExpr(tokens, scan, trailLine, dt)
 									if len(valToks) > 0 {
 										explicitNameTokens = valToks
 										trailLine = tokens[scan-1].Line
 									}
 									continue
 								}
-								_, scan = psConsumeValueExpr(tokens, scan, trailLine)
+								_, scan = psConsumeValueExpr(tokens, scan, trailLine, dt)
 								if scan > 0 {
 									trailLine = tokens[scan-1].Line
 								}
 								for scan < total && tokens[scan].Kind == TokPunct && tokens[scan].Value == "," {
 									scan++
-									_, scan = psConsumeValueExpr(tokens, scan, trailLine)
+									_, scan = psConsumeValueExpr(tokens, scan, trailLine, dt)
 									if scan > 0 {
 										trailLine = tokens[scan-1].Line
 									}
@@ -718,7 +718,7 @@ func psParsePesterHeader(tokens []Token, startIdx, stmtLine int) ([]Token, int, 
 								continue
 							}
 							var valToks []Token
-							valToks, scan = psConsumeValueExpr(tokens, scan, trailLine)
+							valToks, scan = psConsumeValueExpr(tokens, scan, trailLine, dt)
 							if len(valToks) == 0 {
 								scan++
 								continue
@@ -731,7 +731,7 @@ func psParsePesterHeader(tokens []Token, startIdx, stmtLine int) ([]Token, int, 
 					}
 					break
 				}
-				_, pos = psConsumeValueExpr(tokens, pos, lastLine)
+				_, pos = psConsumeValueExpr(tokens, pos, lastLine, dt)
 				if pos > 0 {
 					lastLine = tokens[pos-1].Line
 				}
@@ -740,7 +740,7 @@ func psParsePesterHeader(tokens []Token, startIdx, stmtLine int) ([]Token, int, 
 
 			if pname == "name" {
 				var valToks []Token
-				valToks, pos = psConsumeValueExpr(tokens, pos, lastLine)
+				valToks, pos = psConsumeValueExpr(tokens, pos, lastLine, dt)
 				if len(valToks) > 0 {
 					explicitNameTokens = valToks
 					lastLine = tokens[pos-1].Line
@@ -749,13 +749,13 @@ func psParsePesterHeader(tokens []Token, startIdx, stmtLine int) ([]Token, int, 
 			}
 
 			// Value-taking parameter (`-Tag`, `-ForEach`, `-TestCases`, `-Because`, etc.)
-			_, pos = psConsumeValueExpr(tokens, pos, lastLine)
+			_, pos = psConsumeValueExpr(tokens, pos, lastLine, dt)
 			if pos > 0 {
 				lastLine = tokens[pos-1].Line
 			}
 			for pos < total && tokens[pos].Kind == TokPunct && tokens[pos].Value == "," {
 				pos++
-				_, pos = psConsumeValueExpr(tokens, pos, lastLine)
+				_, pos = psConsumeValueExpr(tokens, pos, lastLine, dt)
 				if pos > 0 {
 					lastLine = tokens[pos-1].Line
 				}
@@ -765,7 +765,7 @@ func psParsePesterHeader(tokens []Token, startIdx, stmtLine int) ([]Token, int, 
 
 		// Positional argument
 		var valToks []Token
-		valToks, pos = psConsumeValueExpr(tokens, pos, lastLine)
+		valToks, pos = psConsumeValueExpr(tokens, pos, lastLine, dt)
 		if len(valToks) == 0 {
 			pos++
 			continue
@@ -793,8 +793,10 @@ func DiscoverPowerShellTestsSource(source string) DiscoveredFileTests {
 	source = normalizeTestSource(source)
 	tokens := psTokenize(source)
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
-	var braceStack []psScopeSlot
+	var braceStack []*ScopeNode
+	var currentSuite *ScopeNode
 	suiteOpenBraces := make(map[int]string)
 	var rawLiterals []psRawLiteral
 	dynamicCount := 0
@@ -804,11 +806,10 @@ func DiscoverPowerShellTestsSource(source string) DiscoveredFileTests {
 		tk := tokens[i]
 
 		if tk.Kind == TokPunct && tk.Value == "{" {
+			braceStack = append(braceStack, currentSuite)
 			if suiteName, ok := suiteOpenBraces[i]; ok {
 				delete(suiteOpenBraces, i)
-				braceStack = append(braceStack, psScopeSlot{hasSuite: true, name: suiteName})
-			} else {
-				braceStack = append(braceStack, psScopeSlot{})
+				currentSuite = PushScope(currentSuite, suiteName)
 			}
 			i++
 			continue
@@ -816,6 +817,7 @@ func DiscoverPowerShellTestsSource(source string) DiscoveredFileTests {
 
 		if tk.Kind == TokPunct && tk.Value == "}" {
 			if len(braceStack) > 0 {
+				currentSuite = braceStack[len(braceStack)-1]
 				braceStack = braceStack[:len(braceStack)-1]
 			}
 			i++
@@ -828,7 +830,7 @@ func DiscoverPowerShellTestsSource(source string) DiscoveredFileTests {
 			!(i+1 < total && tokens[i+1].Kind == TokPunct && tokens[i+1].Value == "=") {
 			lower := strings.ToLower(tk.Value)
 			if psPesterSuites[lower] {
-				nameToks, openBrace, hasOpenBrace, _, resumeIdx := psParsePesterHeader(tokens, i+1, tk.Line)
+				nameToks, openBrace, hasOpenBrace, _, resumeIdx := psParsePesterHeader(tokens, i+1, tk.Line, dt)
 				if hasOpenBrace &&
 					len(nameToks) == 1 &&
 					(nameToks[0].Kind == TokString || nameToks[0].Kind == TokRawString) {
@@ -843,18 +845,12 @@ func DiscoverPowerShellTestsSource(source string) DiscoveredFileTests {
 			}
 
 			if lower == "it" {
-				nameToks, _, hasOpenBrace, hasPendingOrSkip, resumeIdx := psParsePesterHeader(tokens, i+1, tk.Line)
+				nameToks, _, hasOpenBrace, hasPendingOrSkip, resumeIdx := psParsePesterHeader(tokens, i+1, tk.Line, dt)
 				if len(nameToks) > 0 && (hasOpenBrace || hasPendingOrSkip) {
-					var scope []string
-					for _, slot := range braceStack {
-						if slot.hasSuite {
-							scope = append(scope, slot.name)
-						}
-					}
 					if len(nameToks) == 1 && (nameToks[0].Kind == TokString || nameToks[0].Kind == TokRawString) {
 						rawLiterals = append(rawLiterals, psRawLiteral{
-							suites: scope,
-							title:  nameToks[0].Value,
+							suite: currentSuite,
+							title: nameToks[0].Value,
 						})
 					} else {
 						dynamicCount++
@@ -877,13 +873,19 @@ func DiscoverPowerShellTestsSource(source string) DiscoveredFileTests {
 		titleCounts[entry.title]++
 	}
 
+	var joinedSuites map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, entry := range rawLiterals {
-		if titleCounts[entry.title] > 1 && len(entry.suites) > 0 {
-			parts := make([]string, 0, len(entry.suites)+1)
-			parts = append(parts, entry.suites...)
-			parts = append(parts, entry.title)
-			literals = append(literals, strings.Join(parts, " > "))
+		if titleCounts[entry.title] > 1 && entry.suite != nil {
+			if joinedSuites == nil {
+				joinedSuites = make(map[*ScopeNode]string)
+			}
+			prefix, ok := joinedSuites[entry.suite]
+			if !ok {
+				prefix = entry.suite.Join(" > ")
+				joinedSuites[entry.suite] = prefix
+			}
+			literals = append(literals, prefix+" > "+entry.title)
 		} else {
 			literals = append(literals, entry.title)
 		}

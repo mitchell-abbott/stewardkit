@@ -28,14 +28,9 @@ var dartDeclPrevIdents = map[string]bool{
 	"set":       true,
 }
 
-type dartBraceEntry struct {
-	title   string
-	isGroup bool
-}
-
 type dartRawLiteral struct {
-	suites []string
-	title  string
+	scope *ScopeNode
+	title string
 }
 
 func dartLexerConfig() *LexerConfig {
@@ -52,32 +47,30 @@ func IsDartTestFile(path, relPosix string) bool {
 	return strings.HasSuffix(filepath.Base(path), "_test.dart")
 }
 
-func dartReadFirstArg(tokens []Token, openParenIdx int) ([]Token, string, int) {
+func dartReadFirstArg(tokens []Token, openParenIdx int, dt *DelimTable) ([]Token, string, int) {
 	var argTokens []Token
-	depth := 0
 	scan := openParenIdx + 1
 	total := len(tokens)
 	term := ""
 	for scan < total {
 		tk := tokens[scan]
-		if tk.Kind == TokPunct && (tk.Value == "(" || tk.Value == "[" || tk.Value == "{") {
-			depth++
-			argTokens = append(argTokens, tk)
-		} else if tk.Kind == TokPunct && (tk.Value == ")" || tk.Value == "]" || tk.Value == "}") {
-			if depth == 0 && tk.Value == ")" {
-				term = ")"
-				break
+		if tk.Kind == TokPunct {
+			switch tk.Value {
+			case "(", "[", "{":
+				argTokens = append(argTokens, tk)
+				closeIdx := dt.Match(scan)
+				if closeIdx < 0 {
+					return argTokens, "", total
+				}
+				scan = closeIdx + 1
+				continue
+			case ")":
+				return argTokens, ")", scan
+			case ",":
+				return argTokens, ",", scan
 			}
-			if depth > 0 {
-				depth--
-			}
-			argTokens = append(argTokens, tk)
-		} else if tk.Kind == TokPunct && tk.Value == "," && depth == 0 {
-			term = ","
-			break
-		} else {
-			argTokens = append(argTokens, tk)
 		}
+		argTokens = append(argTokens, tk)
 		scan++
 	}
 	return argTokens, term, scan
@@ -111,7 +104,7 @@ func dartIsMemberOrDecl(tokens []Token, idx int) bool {
 	return false
 }
 
-func dartFindGroupBodyBraces(tokens []Token) map[int]string {
+func dartFindGroupBodyBraces(tokens []Token, dt *DelimTable) map[int]string {
 	braces := make(map[int]string)
 	total := len(tokens)
 	idx := 0
@@ -129,7 +122,7 @@ func dartFindGroupBodyBraces(tokens []Token) map[int]string {
 		}
 
 		callIdx := idx + 1
-		argTokens, term, commaIdx := dartReadFirstArg(tokens, callIdx)
+		argTokens, term, commaIdx := dartReadFirstArg(tokens, callIdx, dt)
 		var suiteTitle string
 		hasSuite := false
 		if term == "," {
@@ -137,49 +130,41 @@ func dartFindGroupBodyBraces(tokens []Token) map[int]string {
 		}
 		if hasSuite {
 			limit := total
-			if closeCall, ok := SkipBalanced(tokens, callIdx, "(", ")"); ok {
+			if closeCall, ok := dt.SkipBalanced(tokens, callIdx, "("); ok {
 				limit = closeCall - 1
 			}
 			scan := commaIdx + 1
-			parenDepth := 0
-			bracketDepth := 0
 			for scan < limit {
 				stk := tokens[scan]
 				if stk.Kind == TokPunct {
 					switch stk.Value {
-					case "(":
-						parenDepth++
-					case ")":
-						if parenDepth > 0 {
-							parenDepth--
-						}
-					case "[":
-						bracketDepth++
-					case "]":
-						if bracketDepth > 0 {
-							bracketDepth--
-						}
-					case "{":
-						if parenDepth == 0 && bracketDepth == 0 {
-							isCallback := false
-							if scan > 0 {
-								prev := tokens[scan-1]
-								isCallback = (prev.Kind == TokPunct && (prev.Value == ")" || prev.Value == "*")) ||
-									(prev.Kind == TokIdent && (prev.Value == "async" || prev.Value == "sync"))
-							}
-							if isCallback {
-								braces[scan] = suiteTitle
-								scan = limit
-								continue
-							}
-							afterMap, ok := SkipBalanced(tokens, scan, "{", "}")
-							if !ok {
-								scan = limit
-								continue
-							}
-							scan = afterMap
+					case "(", "[":
+						after, ok := dt.SkipBalanced(tokens, scan, stk.Value)
+						if !ok {
+							scan = limit
 							continue
 						}
+						scan = after
+						continue
+					case "{":
+						isCallback := false
+						if scan > 0 {
+							prev := tokens[scan-1]
+							isCallback = (prev.Kind == TokPunct && (prev.Value == ")" || prev.Value == "*")) ||
+								(prev.Kind == TokIdent && (prev.Value == "async" || prev.Value == "sync"))
+						}
+						if isCallback {
+							braces[scan] = suiteTitle
+							scan = limit
+							continue
+						}
+						afterMap, ok := dt.SkipBalanced(tokens, scan, "{")
+						if !ok {
+							scan = limit
+							continue
+						}
+						scan = afterMap
+						continue
 					}
 				}
 				scan++
@@ -205,33 +190,34 @@ func DiscoverDartTestsSource(source string) DiscoveredFileTests {
 	source = normalizeTestSource(source)
 	tokens := TokenizeCFamily(source, dartLexerConfig())
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
-	// Pass 1: enclosing `group(...)` scope stack for every token position.
-	groupBraces := dartFindGroupBodyBraces(tokens)
-	var braceStack []dartBraceEntry
-	scopeAtToken := make([][]string, total)
-	for i, tk := range tokens {
-		var curScope []string
-		for _, entry := range braceStack {
-			if entry.isGroup {
-				curScope = append(curScope, entry.title)
+	groupBraces := dartFindGroupBodyBraces(tokens, dt)
+
+	var braceStack []*ScopeNode
+	var curScope *ScopeNode
+	bracePos := 0
+	advanceScope := func(target int) {
+		for bracePos < target {
+			tk := tokens[bracePos]
+			if tk.Kind == TokPunct {
+				if tk.Value == "{" {
+					braceStack = append(braceStack, curScope)
+					if title, ok := groupBraces[bracePos]; ok {
+						curScope = PushScope(curScope, title)
+					}
+				} else if tk.Value == "}" {
+					if len(braceStack) > 0 {
+						curScope = braceStack[len(braceStack)-1]
+						braceStack = braceStack[:len(braceStack)-1]
+					}
+				}
 			}
-		}
-		scopeAtToken[i] = curScope
-		if tk.Kind == TokPunct && tk.Value == "{" {
-			if title, ok := groupBraces[i]; ok {
-				braceStack = append(braceStack, dartBraceEntry{title: title, isGroup: true})
-			} else {
-				braceStack = append(braceStack, dartBraceEntry{})
-			}
-		} else if tk.Kind == TokPunct && tk.Value == "}" {
-			if len(braceStack) > 0 {
-				braceStack = braceStack[:len(braceStack)-1]
-			}
+			bracePos++
 		}
 	}
 
-	// Pass 2: collect `test(...)` and `testWidgets(...)` calls.
+	// Collect `test(...)` and `testWidgets(...)` calls in a single O(N) pass.
 	var rawLiterals []dartRawLiteral
 	dynamicCount := 0
 
@@ -249,12 +235,15 @@ func DiscoverDartTestsSource(source string) DiscoveredFileTests {
 		}
 
 		callIdx := idx + 1
-		argTokens, term, _ := dartReadFirstArg(tokens, callIdx)
+		argTokens, term, _ := dartReadFirstArg(tokens, callIdx, dt)
 		if term == "," && len(argTokens) > 0 {
 			if literalName, ok := dartStaticStringLiteral(argTokens); ok {
+				if len(groupBraces) > 0 {
+					advanceScope(idx)
+				}
 				rawLiterals = append(rawLiterals, dartRawLiteral{
-					suites: scopeAtToken[idx],
-					title:  literalName,
+					scope: curScope,
+					title: literalName,
 				})
 			} else {
 				dynamicCount++
@@ -268,13 +257,19 @@ func DiscoverDartTestsSource(source string) DiscoveredFileTests {
 	for _, item := range rawLiterals {
 		titleCounts[item.title]++
 	}
+	var scopePrefix map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
-		if titleCounts[item.title] > 1 && len(item.suites) > 0 {
-			parts := make([]string, 0, len(item.suites)+1)
-			parts = append(parts, item.suites...)
-			parts = append(parts, item.title)
-			literals = append(literals, strings.Join(parts, " > "))
+		if titleCounts[item.title] > 1 && item.scope != nil {
+			if scopePrefix == nil {
+				scopePrefix = make(map[*ScopeNode]string)
+			}
+			prefix, ok := scopePrefix[item.scope]
+			if !ok {
+				prefix = item.scope.Join(" > ")
+				scopePrefix[item.scope] = prefix
+			}
+			literals = append(literals, prefix+" > "+item.title)
 		} else {
 			literals = append(literals, item.title)
 		}

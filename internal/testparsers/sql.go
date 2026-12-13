@@ -123,17 +123,17 @@ func sqlScanQuotedIdent(source string, start int, closeCh byte) (int, string, in
 	return n, out.String(), newlines
 }
 
-func sqlTryScanBracketIdent(source string, start int) (int, string, bool) {
+func sqlTryScanBracketIdent(source string, start int) (int, string, int, bool) {
 	n := len(source)
 	j := start + 1
 	if j >= n || source[j] == ']' {
-		return 0, "", false
+		return 0, "", -1, false
 	}
 	var out strings.Builder
 	for j < n {
 		c := source[j]
 		if c == '\n' {
-			return 0, "", false
+			return 0, "", j, false
 		}
 		if c == ']' {
 			if j+1 < n && source[j+1] == ']' {
@@ -141,12 +141,12 @@ func sqlTryScanBracketIdent(source string, start int) (int, string, bool) {
 				j += 2
 				continue
 			}
-			return j + 1, out.String(), true
+			return j + 1, out.String(), -1, true
 		}
 		out.WriteByte(c)
 		j++
 	}
-	return 0, "", false
+	return 0, "", n, false
 }
 
 func sqlPrevIsSubscriptBase(source string, pos int) bool {
@@ -166,6 +166,7 @@ func sqlTokenize(source string) []Token {
 	n := len(source)
 	line := 1
 	pgBracketDepth := 0
+	noCloseBracketUntil := -1
 
 	for i < n {
 		ch := source[i]
@@ -258,10 +259,16 @@ func sqlTokenize(source string) []Token {
 				i++
 				continue
 			}
-			if endPos, ident, ok := sqlTryScanBracketIdent(source, i); ok {
-				tokens = append(tokens, Token{Kind: sqlTokQuotedIdent, Value: ident, Line: line})
-				i = endPos
-				continue
+			if i >= noCloseBracketUntil {
+				endPos, ident, failPos, ok := sqlTryScanBracketIdent(source, i)
+				if ok {
+					tokens = append(tokens, Token{Kind: sqlTokQuotedIdent, Value: ident, Line: line})
+					i = endPos
+					continue
+				}
+				if failPos > noCloseBracketUntil {
+					noCloseBracketUntil = failPos
+				}
 			}
 			tokens = append(tokens, Token{Kind: TokPunct, Value: "[", Line: line})
 			i++

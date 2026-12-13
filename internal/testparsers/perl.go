@@ -107,15 +107,19 @@ type plPendingHeredoc struct {
 	isInterp    bool
 }
 
+type plRegexVisit struct {
+	pos int
+	bit byte
+}
+
 type plBraceEntry struct {
-	title    string
-	hasTitle bool
-	savedPkg string
+	prevSuite *ScopeNode
+	savedPkg  string
 }
 
 type plRawLiteral struct {
-	suites []string
-	title  string
+	suite *ScopeNode
+	title string
 }
 
 // IsPerlTestFile reports whether path is a Perl test file (*.t).
@@ -495,6 +499,7 @@ func plConsumeHeredocs(source string, start int, pending *[]plPendingHeredoc, to
 func plTokenize(source string) []Token {
 	var tokens []Token
 	var pendingHeredocs []plPendingHeredoc
+	var failedRegexStates []byte
 	i := 0
 	n := len(source)
 	line := 1
@@ -677,7 +682,16 @@ func plTokenize(source string) []Token {
 			j := i + 1
 			inClass := false
 			closed := false
+			var visited []plRegexVisit
 			for j < n {
+				var bit byte = 1
+				if inClass {
+					bit = 2
+				}
+				if failedRegexStates != nil && (failedRegexStates[j]&bit) != 0 {
+					break
+				}
+				visited = append(visited, plRegexVisit{pos: j, bit: bit})
 				c := source[j]
 				if c == '\\' {
 					j = nextRuneEnd(source, j+1)
@@ -707,6 +721,14 @@ func plTokenize(source string) []Token {
 				tokens = append(tokens, Token{Kind: plTokRegex, Value: source[i:j], Line: line})
 				i = j
 				continue
+			}
+			if len(visited) > 0 {
+				if failedRegexStates == nil {
+					failedRegexStates = make([]byte, n)
+				}
+				for _, v := range visited {
+					failedRegexStates[v.pos] |= v.bit
+				}
 			}
 		}
 
@@ -860,51 +882,77 @@ func plIsMemberOrSubDecl(tokens []Token, idx int) bool {
 	return false
 }
 
-func plFindSubtestBodyBrace(tokens []Token, startIdx, limit int) (int, bool) {
+func plComputeEnclosingScopes(tokens []Token, dt *DelimTable) []int {
+	total := len(tokens)
+	scopes := make([]int, total)
+	type scopeFrame struct {
+		openIdx  int
+		closeIdx int
+	}
+	var stack []scopeFrame
+	for idx := 0; idx < total; idx++ {
+		for len(stack) > 0 && idx >= stack[len(stack)-1].closeIdx {
+			stack = stack[:len(stack)-1]
+		}
+		if len(stack) > 0 {
+			scopes[idx] = stack[len(stack)-1].openIdx
+		} else {
+			scopes[idx] = -1
+		}
+		tk := tokens[idx]
+		if tk.Kind == TokPunct && (tk.Value == "(" || tk.Value == "[" || tk.Value == "{") {
+			if after, ok := dt.SkipBalanced(tokens, idx, tk.Value); ok && after > idx+1 {
+				closeIdx := after - 1
+				if len(stack) == 0 || closeIdx < stack[len(stack)-1].closeIdx {
+					stack = append(stack, scopeFrame{openIdx: idx, closeIdx: closeIdx})
+				}
+			}
+		}
+	}
+	return scopes
+}
+
+func plFindSubtestBodyBrace(tokens []Token, startIdx, limit int, dt *DelimTable) (int, bool, int) {
 	pos := startIdx
-	depth := 0
 	for pos < limit {
 		tk := tokens[pos]
 		if tk.Kind == TokPunct {
 			switch tk.Value {
 			case "(", "[", "{":
-				depth++
-			case ")", "]", "}":
-				if depth == 0 && tk.Value == "}" {
-					return 0, false
+				after, ok := dt.SkipBalanced(tokens, pos, tk.Value)
+				if !ok || after > limit {
+					return 0, false, pos
 				}
-				if depth > 0 {
-					depth--
-				}
-			case ";":
-				if depth == 0 {
-					return 0, false
-				}
+				pos = after
+				continue
+			case "}", ";", ")", "]":
+				return 0, false, pos
 			}
-		} else if depth == 0 && tk.Kind == TokIdent && tk.Value == "sub" {
+		} else if tk.Kind == TokIdent && tk.Value == "sub" {
 			scan := pos + 1
 			for scan < limit {
 				stk := tokens[scan]
 				if stk.Kind == TokPunct && stk.Value == "{" {
-					return scan, true
+					return scan, true, scan
 				}
-				if stk.Kind == TokPunct && (stk.Value == ";" || stk.Value == "}") {
-					return 0, false
+				if stk.Kind == TokPunct && (stk.Value == ";" || stk.Value == "}" || stk.Value == ")" || stk.Value == "]") {
+					return 0, false, scan
 				}
 				if stk.Kind == TokPunct && stk.Value == "(" {
-					after, ok := SkipBalanced(tokens, scan, "(", ")")
-					if !ok {
-						return 0, false
+					after, ok := dt.SkipBalanced(tokens, scan, "(")
+					if !ok || after > limit {
+						return 0, false, scan
 					}
 					scan = after
 					continue
 				}
 				scan++
 			}
+			return 0, false, scan
 		}
 		pos++
 	}
-	return 0, false
+	return 0, false, pos
 }
 
 func plIsAllDigits(s string) bool {
@@ -935,28 +983,32 @@ func DiscoverPerlTestsSource(source string) DiscoveredFileTests {
 	source = normalizeTestSource(source)
 	tokens := plTokenize(source)
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
 	var braceStack []plBraceEntry
+	var currentSuite *ScopeNode
 	subtestOpenBraces := make(map[int]string)
 	packageOpenBraces := make(map[int]string)
 	currentPackage := ""
 	var rawLiterals []plRawLiteral
 	dynamicCount := 0
+	var enclosingScope []int
+	var noSubtestSepUntil map[int]int
+	var noSubtestBodyUntil map[int]int
 
 	i := 0
 	for i < total {
 		tk := tokens[i]
 
 		if tk.Kind == TokPunct && tk.Value == "{" {
-			title, hasTitle := subtestOpenBraces[i]
-			if hasTitle {
-				delete(subtestOpenBraces, i)
-			}
 			braceStack = append(braceStack, plBraceEntry{
-				title:    title,
-				hasTitle: hasTitle,
-				savedPkg: currentPackage,
+				prevSuite: currentSuite,
+				savedPkg:  currentPackage,
 			})
+			if title, hasTitle := subtestOpenBraces[i]; hasTitle {
+				delete(subtestOpenBraces, i)
+				currentSuite = PushScope(currentSuite, title)
+			}
 			if pkg, ok := packageOpenBraces[i]; ok {
 				delete(packageOpenBraces, i)
 				currentPackage = pkg
@@ -969,6 +1021,7 @@ func DiscoverPerlTestsSource(source string) DiscoveredFileTests {
 			if len(braceStack) > 0 {
 				top := braceStack[len(braceStack)-1]
 				braceStack = braceStack[:len(braceStack)-1]
+				currentSuite = top.prevSuite
 				currentPackage = top.savedPkg
 			}
 			i++
@@ -1029,7 +1082,7 @@ func DiscoverPerlTestsSource(source string) DiscoveredFileTests {
 			scan := i + 2
 			// Optional prototype `(...)` before `:`
 			if scan < total && tokens[scan].Kind == TokPunct && tokens[scan].Value == "(" {
-				if afterProto, ok := SkipBalanced(tokens, scan, "(", ")"); ok {
+				if afterProto, ok := dt.SkipBalanced(tokens, scan, "("); ok {
 					scan = afterProto
 				}
 			}
@@ -1045,7 +1098,7 @@ func DiscoverPerlTestsSource(source string) DiscoveredFileTests {
 					if stk.Kind == TokIdent && (stk.Value == "Test" || stk.Value == "Tests") {
 						isTestSub = true
 						if scan+1 < total && tokens[scan+1].Kind == TokPunct && tokens[scan+1].Value == "(" {
-							afterAttr, ok := SkipBalanced(tokens, scan+1, "(", ")")
+							afterAttr, ok := dt.SkipBalanced(tokens, scan+1, "(")
 							endAttr := total
 							if ok {
 								endAttr = afterAttr - 1
@@ -1084,68 +1137,102 @@ func DiscoverPerlTestsSource(source string) DiscoveredFileTests {
 			plIsStmtStart(tokens, i) &&
 			!plIsMemberOrSubDecl(tokens, i) &&
 			i+1 < total {
-			var scope []string
-			for _, entry := range braceStack {
-				if entry.hasTitle {
-					scope = append(scope, entry.title)
-				}
-			}
 			isParen := tokens[i+1].Kind == TokPunct && tokens[i+1].Value == "("
 			limit := total
 			argStart := i + 1
 			if isParen {
-				if afterCall, ok := SkipBalanced(tokens, i+1, "(", ")"); ok {
+				if afterCall, ok := dt.SkipBalanced(tokens, i+1, "("); ok {
 					limit = afterCall - 1
 				}
 				argStart = i + 2
 			}
 
 			// Read first arg tokens up to `,` or `=>`
-			var argTokens []Token
+			argCount := 0
+			var firstArg Token
 			pos := argStart
-			depth := 0
 			foundSep := false
 			isFatComma := false
-			for pos < limit {
-				ptk := tokens[pos]
-				if depth == 0 && ptk.Kind == TokPunct && ptk.Value == "," {
-					foundSep = true
+			skipSepScan := !isParen && noSubtestSepUntil != nil && argStart < noSubtestSepUntil[enclosingScope[argStart]]
+			if !skipSepScan {
+				for pos < limit {
+					ptk := tokens[pos]
+					if ptk.Kind == TokPunct && ptk.Value == "," {
+						foundSep = true
+						pos++
+						break
+					}
+					if ptk.Kind == TokPunct &&
+						ptk.Value == "=" &&
+						pos+1 < limit &&
+						tokens[pos+1].Kind == TokPunct &&
+						tokens[pos+1].Value == ">" {
+						foundSep = true
+						isFatComma = true
+						pos += 2
+						break
+					}
+					if ptk.Kind == TokPunct && (ptk.Value == ";" || ptk.Value == "}" || ptk.Value == ")" || ptk.Value == "]") {
+						break
+					}
+					if ptk.Kind == TokPunct && (ptk.Value == "(" || ptk.Value == "[" || ptk.Value == "{") {
+						after, ok := dt.SkipBalanced(tokens, pos, ptk.Value)
+						if !ok || after > limit {
+							break
+						}
+						if argCount == 0 {
+							firstArg = ptk
+						}
+						argCount += after - pos
+						pos = after
+						continue
+					}
+					if argCount == 0 {
+						firstArg = ptk
+					}
+					argCount++
 					pos++
-					break
 				}
-				if depth == 0 &&
-					ptk.Kind == TokPunct &&
-					ptk.Value == "=" &&
-					pos+1 < limit &&
-					tokens[pos+1].Kind == TokPunct &&
-					tokens[pos+1].Value == ">" {
-					foundSep = true
-					isFatComma = true
-					pos += 2
-					break
-				}
-				if depth == 0 && ptk.Kind == TokPunct && (ptk.Value == ";" || ptk.Value == "}") {
-					break
-				}
-				if ptk.Kind == TokPunct && (ptk.Value == "(" || ptk.Value == "[" || ptk.Value == "{") {
-					depth++
-				} else if ptk.Kind == TokPunct && (ptk.Value == ")" || ptk.Value == "]" || ptk.Value == "}") {
-					if depth > 0 {
-						depth--
+				if !isParen && !foundSep {
+					if enclosingScope == nil {
+						enclosingScope = plComputeEnclosingScopes(tokens, dt)
+					}
+					if noSubtestSepUntil == nil {
+						noSubtestSepUntil = make(map[int]int)
+					}
+					scope := enclosingScope[argStart]
+					if pos > noSubtestSepUntil[scope] {
+						noSubtestSepUntil[scope] = pos
 					}
 				}
-				argTokens = append(argTokens, ptk)
-				pos++
 			}
 
-			if foundSep && len(argTokens) > 0 {
-				bodyBrace, hasBodyBrace := plFindSubtestBodyBrace(tokens, pos, limit)
-				if len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString ||
-					(isFatComma && argTokens[0].Kind == TokIdent)) {
-					title := argTokens[0].Value
+			if foundSep && argCount > 0 {
+				bodyBrace := 0
+				hasBodyBrace := false
+				bodyEnd := pos
+				skipBodyScan := !isParen && noSubtestBodyUntil != nil && pos < total && pos < noSubtestBodyUntil[enclosingScope[pos]]
+				if !skipBodyScan {
+					bodyBrace, hasBodyBrace, bodyEnd = plFindSubtestBodyBrace(tokens, pos, limit, dt)
+					if !isParen && !hasBodyBrace && pos < total {
+						if enclosingScope == nil {
+							enclosingScope = plComputeEnclosingScopes(tokens, dt)
+						}
+						if noSubtestBodyUntil == nil {
+							noSubtestBodyUntil = make(map[int]int)
+						}
+						scope := enclosingScope[pos]
+						if bodyEnd > noSubtestBodyUntil[scope] {
+							noSubtestBodyUntil[scope] = bodyEnd
+						}
+					}
+				}
+				if argCount == 1 && (firstArg.Kind == TokString || firstArg.Kind == TokRawString ||
+					(isFatComma && firstArg.Kind == TokIdent)) {
+					title := firstArg.Value
 					rawLiterals = append(rawLiterals, plRawLiteral{
-						suites: scope,
-						title:  title,
+						suite: currentSuite,
+						title: title,
 					})
 					if hasBodyBrace {
 						subtestOpenBraces[bodyBrace] = title
@@ -1169,13 +1256,19 @@ func DiscoverPerlTestsSource(source string) DiscoveredFileTests {
 	for _, item := range rawLiterals {
 		titleCounts[item.title]++
 	}
+	var joinedSuites map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
-		if titleCounts[item.title] > 1 && len(item.suites) > 0 {
-			parts := make([]string, 0, len(item.suites)+1)
-			parts = append(parts, item.suites...)
-			parts = append(parts, item.title)
-			literals = append(literals, strings.Join(parts, " > "))
+		if titleCounts[item.title] > 1 && item.suite != nil {
+			if joinedSuites == nil {
+				joinedSuites = make(map[*ScopeNode]string)
+			}
+			prefix, ok := joinedSuites[item.suite]
+			if !ok {
+				prefix = item.suite.Join(" > ")
+				joinedSuites[item.suite] = prefix
+			}
+			literals = append(literals, prefix+" > "+item.title)
 		} else {
 			literals = append(literals, item.title)
 		}

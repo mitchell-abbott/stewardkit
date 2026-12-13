@@ -9,18 +9,20 @@ import (
 )
 
 const (
-	jsTokIdent           = "IDENT"
-	jsTokNumber          = "NUMBER"
-	jsTokString          = "STRING"
-	jsTokTemplateStatic  = "TEMPLATE_STATIC"
-	jsTokTemplateDynamic = "TEMPLATE_DYNAMIC"
-	jsTokRegex           = "REGEX"
-	jsTokPunct           = "PUNCT"
+	jsTokTemplateStatic = "TEMPLATE_STATIC"
+	jsTokRegex          = "REGEX"
 )
 
-type jsToken struct {
-	kind  string
-	value string
+type jsRegexVisit struct {
+	pos int
+	bit byte
+}
+
+type jsTSAngleFrame struct {
+	openIdx      int
+	parenDepth   int
+	bracketDepth int
+	braceDepth   int
 }
 
 var (
@@ -180,6 +182,7 @@ func jsScanTemplateLiteral(source string, startIdx int) (int, bool) {
 	j := startIdx + 1
 	dynamic := false
 	braceDepth := 0
+	var stack []int
 	for j < n {
 		c := source[j]
 		if braceDepth == 0 {
@@ -188,13 +191,21 @@ func jsScanTemplateLiteral(source string, startIdx int) (int, bool) {
 				continue
 			}
 			if c == '$' && j+1 < n && source[j+1] == '{' {
-				dynamic = true
+				if len(stack) == 0 {
+					dynamic = true
+				}
 				braceDepth = 1
 				j += 2
 				continue
 			}
 			if c == '`' {
-				return j, dynamic
+				if len(stack) == 0 {
+					return j, dynamic
+				}
+				braceDepth = stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				j++
+				continue
 			}
 			j++
 			continue
@@ -237,12 +248,9 @@ func jsScanTemplateLiteral(source string, startIdx int) (int, bool) {
 			continue
 		}
 		if c == '`' {
-			nestedEnd, _ := jsScanTemplateLiteral(source, j)
-			if nestedEnd < n {
-				j = nestedEnd + 1
-			} else {
-				j = n
-			}
+			stack = append(stack, braceDepth)
+			braceDepth = 0
+			j++
 			continue
 		}
 		if c == '{' {
@@ -255,24 +263,27 @@ func jsScanTemplateLiteral(source string, startIdx int) (int, bool) {
 	return n, dynamic
 }
 
-func jsCanStartRegex(tokens []jsToken) bool {
+func jsCanStartRegex(tokens []Token) bool {
 	if len(tokens) == 0 {
 		return true
 	}
 	last := tokens[len(tokens)-1]
-	if last.kind == jsTokIdent {
-		return jsRegexPrecedingKeywords[last.value]
+	if last.Kind == TokIdent {
+		return jsRegexPrecedingKeywords[last.Value]
 	}
-	if last.kind == jsTokPunct {
-		return last.value != ")" && last.value != "]"
+	if last.Kind == TokPunct {
+		return last.Value != ")" && last.Value != "]"
 	}
 	return false
 }
 
-func jsTokenize(source string) []jsToken {
-	var tokens []jsToken
+func jsTokenize(source string) []Token {
+	var tokens []Token
 	i := 0
 	n := len(source)
+	// Lazy 2-state memoization for failed speculative regex scans:
+	// bit 1 = failed with inClass=false, bit 2 = failed with inClass=true
+	var failedRegexStates []byte
 
 	for i < n {
 		if sp, sz := jsIsSpace(source, i); sp {
@@ -306,8 +317,8 @@ func jsTokenize(source string) []jsToken {
 		// JSX self-closing `/>` or closing `</` is never a regex literal
 		if ch == '/' &&
 			((i+1 < n && source[i+1] == '>') ||
-				(len(tokens) > 0 && tokens[len(tokens)-1] == jsToken{kind: jsTokPunct, value: "<"})) {
-			tokens = append(tokens, jsToken{kind: jsTokPunct, value: "/"})
+				(len(tokens) > 0 && tokens[len(tokens)-1].Kind == TokPunct && tokens[len(tokens)-1].Value == "<")) {
+			tokens = append(tokens, Token{Kind: TokPunct, Value: "/"})
 			i++
 			continue
 		}
@@ -317,7 +328,16 @@ func jsTokenize(source string) []jsToken {
 			j := i + 1
 			inClass := false
 			closed := false
+			var visited []jsRegexVisit
 			for j < n {
+				var bit byte = 1
+				if inClass {
+					bit = 2
+				}
+				if failedRegexStates != nil && (failedRegexStates[j]&bit) != 0 {
+					break
+				}
+				visited = append(visited, jsRegexVisit{pos: j, bit: bit})
 				c := source[j]
 				if c == '\\' {
 					j = jsNextRuneEnd(source, j+1)
@@ -344,9 +364,17 @@ func jsTokenize(source string) []jsToken {
 				j++
 			}
 			if closed {
-				tokens = append(tokens, jsToken{kind: jsTokRegex, value: source[i:j]})
+				tokens = append(tokens, Token{Kind: jsTokRegex, Value: source[i:j]})
 				i = j
 				continue
+			}
+			if len(visited) > 0 {
+				if failedRegexStates == nil {
+					failedRegexStates = make([]byte, n)
+				}
+				for _, v := range visited {
+					failedRegexStates[v.pos] |= v.bit
+				}
 			}
 		}
 
@@ -366,7 +394,7 @@ func jsTokenize(source string) []jsToken {
 				j++
 			}
 			content := jsDecodeString(source[i+1 : j])
-			tokens = append(tokens, jsToken{kind: jsTokString, value: content})
+			tokens = append(tokens, Token{Kind: TokString, Value: content})
 			if j < n {
 				i = j + 1
 			} else {
@@ -380,9 +408,9 @@ func jsTokenize(source string) []jsToken {
 			j, dynamic := jsScanTemplateLiteral(source, i)
 			rawInner := source[i+1 : j]
 			if dynamic {
-				tokens = append(tokens, jsToken{kind: jsTokTemplateDynamic, value: rawInner})
+				tokens = append(tokens, Token{Kind: TokTemplateDynamic, Value: rawInner})
 			} else {
-				tokens = append(tokens, jsToken{kind: jsTokTemplateStatic, value: jsDecodeString(rawInner)})
+				tokens = append(tokens, Token{Kind: jsTokTemplateStatic, Value: jsDecodeString(rawInner)})
 			}
 			if j < n {
 				i = j + 1
@@ -407,7 +435,7 @@ func jsTokenize(source string) []jsToken {
 				}
 				j += step
 			}
-			tokens = append(tokens, jsToken{kind: jsTokIdent, value: source[i:j]})
+			tokens = append(tokens, Token{Kind: TokIdent, Value: source[i:j]})
 			i = j
 			continue
 		}
@@ -426,106 +454,103 @@ func jsTokenize(source string) []jsToken {
 				}
 				j += step
 			}
-			tokens = append(tokens, jsToken{kind: jsTokNumber, value: source[i:j]})
+			tokens = append(tokens, Token{Kind: TokNumber, Value: source[i:j]})
 			i = j
 			continue
 		}
 
 		nextI := jsNextRuneEnd(source, i)
-		tokens = append(tokens, jsToken{kind: jsTokPunct, value: source[i:nextI]})
+		tokens = append(tokens, Token{Kind: TokPunct, Value: source[i:nextI]})
 		i = nextI
 	}
 
 	return tokens
 }
 
-func jsSkipBalancedGroup(tokens []jsToken, openIdx int, openChar, closeChar string) (int, bool) {
-	depth := 0
-	total := len(tokens)
-	for pos := openIdx; pos < total; pos++ {
-		tk := tokens[pos]
-		if tk.kind == jsTokPunct && tk.value == openChar {
-			depth++
-		} else if tk.kind == jsTokPunct && tk.value == closeChar {
-			depth--
-			if depth == 0 {
-				return pos + 1, true
-			}
-		}
+func jsPrecomputeTSAngles(tokens []Token) []int {
+	n := len(tokens)
+	matches := make([]int, n)
+	for i := range matches {
+		matches[i] = -1
 	}
-	return 0, false
-}
-
-func jsSkipTSTypeArgs(tokens []jsToken, openIdx int) (int, bool) {
-	total := len(tokens)
-	if openIdx >= total || tokens[openIdx] != (jsToken{kind: jsTokPunct, value: "<"}) {
-		return 0, false
-	}
-	angleDepth := 0
+	var stack []jsTSAngleFrame
 	parenDepth := 0
 	bracketDepth := 0
 	braceDepth := 0
-	for pos := openIdx; pos < total; pos++ {
-		tk := tokens[pos]
-		if tk.kind == jsTokPunct {
-			switch tk.value {
-			case "(":
-				parenDepth++
-			case ")":
-				if parenDepth == 0 {
-					return 0, false
-				}
+	for idx, tk := range tokens {
+		if tk.Kind != TokPunct {
+			continue
+		}
+		switch tk.Value {
+		case "(":
+			parenDepth++
+		case ")":
+			for len(stack) > 0 && stack[len(stack)-1].parenDepth >= parenDepth {
+				stack = stack[:len(stack)-1]
+			}
+			if parenDepth > 0 {
 				parenDepth--
-			case "[":
-				bracketDepth++
-			case "]":
-				if bracketDepth == 0 {
-					return 0, false
-				}
+			}
+		case "[":
+			bracketDepth++
+		case "]":
+			for len(stack) > 0 && stack[len(stack)-1].bracketDepth >= bracketDepth {
+				stack = stack[:len(stack)-1]
+			}
+			if bracketDepth > 0 {
 				bracketDepth--
-			case "{":
-				braceDepth++
-			case "}":
-				if braceDepth == 0 {
-					return 0, false
-				}
+			}
+		case "{":
+			braceDepth++
+		case "}":
+			for len(stack) > 0 && stack[len(stack)-1].braceDepth >= braceDepth {
+				stack = stack[:len(stack)-1]
+			}
+			if braceDepth > 0 {
 				braceDepth--
-			case ";":
-				if braceDepth == 0 {
-					return 0, false
-				}
-			case "<":
-				angleDepth++
-			case ">":
-				if pos > openIdx && tokens[pos-1] == (jsToken{kind: jsTokPunct, value: "="}) {
-					continue
-				}
-				angleDepth--
-				if angleDepth == 0 {
-					if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
-						return pos + 1, true
-					}
-					return 0, false
+			}
+		case ";":
+			for len(stack) > 0 && stack[len(stack)-1].braceDepth == braceDepth {
+				stack = stack[:len(stack)-1]
+			}
+		case "<":
+			stack = append(stack, jsTSAngleFrame{
+				openIdx:      idx,
+				parenDepth:   parenDepth,
+				bracketDepth: bracketDepth,
+				braceDepth:   braceDepth,
+			})
+		case ">":
+			if idx > 0 && tokens[idx-1].Kind == TokPunct && tokens[idx-1].Value == "=" {
+				continue
+			}
+			if len(stack) > 0 {
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if parenDepth == top.parenDepth && bracketDepth == top.bracketDepth && braceDepth == top.braceDepth {
+					matches[top.openIdx] = idx
 				}
 			}
 		}
 	}
-	return 0, false
+	return matches
 }
 
 func jsConsumeModifiers(
-	tokens []jsToken,
+	tokens []Token,
 	startIdx int,
 	simpleMods map[string]bool,
 	curriedMods map[string]bool,
+	dt *DelimTable,
+	tsAngles *[]int,
 ) (int, map[string]bool, bool) {
 	pos := startIdx
 	total := len(tokens)
 	seen := make(map[string]bool)
 	for pos+1 < total &&
-		tokens[pos] == (jsToken{kind: jsTokPunct, value: "."}) &&
-		tokens[pos+1].kind == jsTokIdent {
-		mod := tokens[pos+1].value
+		tokens[pos].Kind == TokPunct && tokens[pos].Value == "." &&
+		tokens[pos+1].Kind == TokIdent {
+		mod := tokens[pos+1].Value
 		if simpleMods[mod] {
 			seen[mod] = true
 			pos += 2
@@ -534,22 +559,25 @@ func jsConsumeModifiers(
 		if curriedMods[mod] {
 			seen[mod] = true
 			pos += 2
-			if pos < total && tokens[pos] == (jsToken{kind: jsTokPunct, value: "<"}) {
-				afterTypes, ok := jsSkipTSTypeArgs(tokens, pos)
-				if !ok {
+			if pos < total && tokens[pos].Kind == TokPunct && tokens[pos].Value == "<" {
+				if *tsAngles == nil {
+					*tsAngles = jsPrecomputeTSAngles(tokens)
+				}
+				closeAngle := (*tsAngles)[pos]
+				if closeAngle < 0 {
 					return 0, nil, false
 				}
-				pos = afterTypes
+				pos = closeAngle + 1
 			}
-			if pos < total && tokens[pos] == (jsToken{kind: jsTokPunct, value: "("}) {
-				after, ok := jsSkipBalancedGroup(tokens, pos, "(", ")")
+			if pos < total && tokens[pos].Kind == TokPunct && tokens[pos].Value == "(" {
+				after, ok := dt.SkipBalanced(tokens, pos, "(")
 				if !ok {
 					return 0, nil, false
 				}
 				pos = after
 				continue
 			}
-			if pos < total && (tokens[pos].kind == jsTokTemplateStatic || tokens[pos].kind == jsTokTemplateDynamic) {
+			if pos < total && (tokens[pos].Kind == jsTokTemplateStatic || tokens[pos].Kind == TokTemplateDynamic) {
 				pos++
 				continue
 			}
@@ -560,58 +588,61 @@ func jsConsumeModifiers(
 	return pos, seen, true
 }
 
-func jsReadFirstCallArg(tokens []jsToken, openParenIdx int) ([]jsToken, string, int) {
-	var argTokens []jsToken
-	depth := 0
+func jsReadFirstCallArg(tokens []Token, openParenIdx int, dt *DelimTable) (firstTok Token, argLen int, term string, termIdx int) {
 	scan := openParenIdx + 1
 	total := len(tokens)
-	term := ""
 	for scan < total {
 		tk := tokens[scan]
-		if tk.kind == jsTokPunct && (tk.value == "(" || tk.value == "[" || tk.value == "{") {
-			depth++
-			argTokens = append(argTokens, tk)
-		} else if tk.kind == jsTokPunct && (tk.value == ")" || tk.value == "]" || tk.value == "}") {
-			if depth == 0 && tk.value == ")" {
-				term = ")"
-				break
+		if tk.Kind == TokPunct {
+			switch tk.Value {
+			case "(", "[", "{":
+				if argLen == 0 {
+					firstTok = tk
+				}
+				argLen++
+				closeIdx := dt.Match(scan)
+				if closeIdx < 0 {
+					// Unclosed nested delimiter: cannot reach a depth-0 ',' or ')' before EOF.
+					return firstTok, argLen, "", total
+				}
+				scan = closeIdx + 1
+				continue
+			case ")":
+				return firstTok, argLen, ")", scan
+			case ",":
+				return firstTok, argLen, ",", scan
 			}
-			if depth > 0 {
-				depth--
-			}
-			argTokens = append(argTokens, tk)
-		} else if tk.kind == jsTokPunct && tk.value == "," && depth == 0 {
-			term = ","
-			break
-		} else {
-			argTokens = append(argTokens, tk)
 		}
+		if argLen == 0 {
+			firstTok = tk
+		}
+		argLen++
 		scan++
 	}
-	return argTokens, term, scan
+	return firstTok, argLen, "", scan
 }
 
-func jsFindDescribeBodyBraces(tokens []jsToken) map[int]string {
+func jsFindDescribeBodyBraces(tokens []Token, dt *DelimTable, tsAngles *[]int) map[int]string {
 	braces := make(map[int]string)
 	total := len(tokens)
 	idx := 0
 	for idx < total {
 		tk := tokens[idx]
 		isDescribe := false
-		if tk.kind == jsTokIdent && tk.value == "describe" {
+		if tk.Kind == TokIdent && tk.Value == "describe" {
 			if idx == 0 {
 				isDescribe = true
 			} else {
 				prev := tokens[idx-1]
-				if prev.kind == jsTokPunct && prev.value == "." {
+				if prev.Kind == TokPunct && prev.Value == "." {
 					// Allow Playwright's `test.describe(...)` / `it.describe(...)`
 					if idx >= 2 &&
-						tokens[idx-2].kind == jsTokIdent &&
-						(tokens[idx-2].value == "test" || tokens[idx-2].value == "it") &&
-						(idx < 3 || tokens[idx-3] != (jsToken{kind: jsTokPunct, value: "."})) {
+						tokens[idx-2].Kind == TokIdent &&
+						(tokens[idx-2].Value == "test" || tokens[idx-2].Value == "it") &&
+						(idx < 3 || !(tokens[idx-3].Kind == TokPunct && tokens[idx-3].Value == ".")) {
 						isDescribe = true
 					}
-				} else if !(prev.kind == jsTokIdent && jsDeclKeywords[prev.value]) {
+				} else if !(prev.Kind == TokIdent && jsDeclKeywords[prev.Value]) {
 					isDescribe = true
 				}
 			}
@@ -622,53 +653,52 @@ func jsFindDescribeBodyBraces(tokens []jsToken) map[int]string {
 			continue
 		}
 
-		callIdx, _, ok := jsConsumeModifiers(tokens, idx+1, jsDescribeSimpleModifiers, jsDescribeCurriedModifiers)
-		if !ok || callIdx >= total || tokens[callIdx] != (jsToken{kind: jsTokPunct, value: "("}) {
+		callIdx, _, ok := jsConsumeModifiers(tokens, idx+1, jsDescribeSimpleModifiers, jsDescribeCurriedModifiers, dt, tsAngles)
+		if !ok || callIdx >= total || tokens[callIdx].Kind != TokPunct || tokens[callIdx].Value != "(" {
 			idx++
 			continue
 		}
 
-		argTokens, term, commaIdx := jsReadFirstCallArg(tokens, callIdx)
-		if term == "," && len(argTokens) == 1 &&
-			(argTokens[0].kind == jsTokString || argTokens[0].kind == jsTokTemplateStatic) {
-			suiteTitle := argTokens[0].value
+		firstTok, argLen, term, commaIdx := jsReadFirstCallArg(tokens, callIdx, dt)
+		if term == "," && argLen == 1 &&
+			(firstTok.Kind == TokString || firstTok.Kind == jsTokTemplateStatic) {
+			suiteTitle := firstTok.Value
 			limit := total
-			if closeCall, okClose := jsSkipBalancedGroup(tokens, callIdx, "(", ")"); okClose {
+			if closeCall, okClose := dt.SkipBalanced(tokens, callIdx, "("); okClose {
 				limit = closeCall - 1
 			}
 			scan := commaIdx + 1
-			parenDepth := 0
-			bracketDepth := 0
 			for scan < limit {
 				stk := tokens[scan]
-				if stk == (jsToken{kind: jsTokPunct, value: "("}) {
-					parenDepth++
-				} else if stk == (jsToken{kind: jsTokPunct, value: ")"}) {
-					if parenDepth > 0 {
-						parenDepth--
+				if stk.Kind == TokPunct {
+					switch stk.Value {
+					case "(", "[":
+						after, okBal := dt.SkipBalanced(tokens, scan, stk.Value)
+						if !okBal {
+							scan = limit
+							continue
+						}
+						scan = after
+						continue
+					case "{":
+						prevIsArrow := scan >= 2 &&
+							tokens[scan-2].Kind == TokPunct && tokens[scan-2].Value == "=" &&
+							tokens[scan-1].Kind == TokPunct && tokens[scan-1].Value == ">"
+						prevIsFnClose := scan >= 1 && tokens[scan-1].Kind == TokPunct && tokens[scan-1].Value == ")"
+						if prevIsArrow || prevIsFnClose {
+							braces[scan] = suiteTitle
+							scan = limit
+							continue
+						}
+						// Skip non-callback object literal (e.g., Vitest options `{ timeout: 5000 }`)
+						afterObj, okObj := dt.SkipBalanced(tokens, scan, "{")
+						if !okObj {
+							scan = limit
+							continue
+						}
+						scan = afterObj
+						continue
 					}
-				} else if stk == (jsToken{kind: jsTokPunct, value: "["}) {
-					bracketDepth++
-				} else if stk == (jsToken{kind: jsTokPunct, value: "]"}) {
-					if bracketDepth > 0 {
-						bracketDepth--
-					}
-				} else if stk == (jsToken{kind: jsTokPunct, value: "{"}) && parenDepth == 0 && bracketDepth == 0 {
-					prevIsArrow := scan >= 2 &&
-						tokens[scan-2] == (jsToken{kind: jsTokPunct, value: "="}) &&
-						tokens[scan-1] == (jsToken{kind: jsTokPunct, value: ">"})
-					prevIsFnClose := scan >= 1 && tokens[scan-1] == (jsToken{kind: jsTokPunct, value: ")"})
-					if prevIsArrow || prevIsFnClose {
-						braces[scan] = suiteTitle
-						break
-					}
-					// Skip non-callback object literal (e.g., Vitest options `{ timeout: 5000 }`)
-					afterObj, okObj := jsSkipBalancedGroup(tokens, scan, "{", "}")
-					if !okObj {
-						break
-					}
-					scan = afterObj
-					continue
 				}
 				scan++
 			}
@@ -680,13 +710,8 @@ func jsFindDescribeBodyBraces(tokens []jsToken) map[int]string {
 }
 
 type jsRawLiteral struct {
-	suites []string
-	title  string
-}
-
-type jsBraceEntry struct {
-	hasSuite bool
-	suite    string
+	scope *ScopeNode
+	title string
 }
 
 // DiscoverJSTests extracts literal and dynamic test(...) / it(...) registrations
@@ -704,40 +729,42 @@ func DiscoverJSTests(path string) (DiscoveredFileTests, error) {
 func DiscoverJSTestsSource(source string) DiscoveredFileTests {
 	tokens := jsTokenize(source)
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
+	var tsAngles []int
 
-	// Pass 1: track enclosing `describe(...)` suite scopes for every token position
-	describeBraces := jsFindDescribeBodyBraces(tokens)
-	var braceStack []jsBraceEntry
-	scopeAtToken := make([][]string, total)
-	for i, tk := range tokens {
-		var suites []string
-		for _, entry := range braceStack {
-			if entry.hasSuite {
-				suites = append(suites, entry.suite)
+	describeBraces := jsFindDescribeBodyBraces(tokens, dt, &tsAngles)
+
+	var braceStack []*ScopeNode
+	var curScope *ScopeNode
+	bracePos := 0
+	advanceScope := func(target int) {
+		for bracePos < target {
+			tk := tokens[bracePos]
+			if tk.Kind == TokPunct {
+				if tk.Value == "{" {
+					braceStack = append(braceStack, curScope)
+					if title, ok := describeBraces[bracePos]; ok {
+						curScope = PushScope(curScope, title)
+					}
+				} else if tk.Value == "}" {
+					if len(braceStack) > 0 {
+						curScope = braceStack[len(braceStack)-1]
+						braceStack = braceStack[:len(braceStack)-1]
+					}
+				}
 			}
-		}
-		scopeAtToken[i] = suites
-		if tk == (jsToken{kind: jsTokPunct, value: "{"}) {
-			if title, ok := describeBraces[i]; ok {
-				braceStack = append(braceStack, jsBraceEntry{hasSuite: true, suite: title})
-			} else {
-				braceStack = append(braceStack, jsBraceEntry{})
-			}
-		} else if tk == (jsToken{kind: jsTokPunct, value: "}"}) {
-			if len(braceStack) > 0 {
-				braceStack = braceStack[:len(braceStack)-1]
-			}
+			bracePos++
 		}
 	}
 
-	// Pass 2: collect test/it registrations with modern modifiers
+	// Collect test/it registrations with modern modifiers in a single O(N) pass.
 	var rawLiterals []jsRawLiteral
 	dynamicCount := 0
 
 	idx := 0
 	for idx < total {
 		tk := tokens[idx]
-		if tk.kind != jsTokIdent || (tk.value != "test" && tk.value != "it") {
+		if tk.Kind != TokIdent || (tk.Value != "test" && tk.Value != "it") {
 			idx++
 			continue
 		}
@@ -745,29 +772,32 @@ func DiscoverJSTestsSource(source string) DiscoveredFileTests {
 		// Skip property access (`regex.test(...)`, `obj.it(...)`) and declarations
 		if idx > 0 {
 			prev := tokens[idx-1]
-			if prev.kind == jsTokPunct && prev.value == "." {
+			if prev.Kind == TokPunct && prev.Value == "." {
 				idx++
 				continue
 			}
-			if prev.kind == jsTokIdent && jsDeclKeywords[prev.value] {
+			if prev.Kind == TokIdent && jsDeclKeywords[prev.Value] {
 				idx++
 				continue
 			}
 		}
 
-		callIdx, modifiers, ok := jsConsumeModifiers(tokens, idx+1, jsSimpleModifiers, jsCurriedModifiers)
-		if !ok || callIdx >= total || tokens[callIdx] != (jsToken{kind: jsTokPunct, value: "("}) {
+		callIdx, modifiers, ok := jsConsumeModifiers(tokens, idx+1, jsSimpleModifiers, jsCurriedModifiers, dt, &tsAngles)
+		if !ok || callIdx >= total || tokens[callIdx].Kind != TokPunct || tokens[callIdx].Value != "(" {
 			idx++
 			continue
 		}
 
-		argTokens, term, _ := jsReadFirstCallArg(tokens, callIdx)
-		if len(argTokens) > 0 {
-			if len(argTokens) == 1 && (argTokens[0].kind == jsTokString || argTokens[0].kind == jsTokTemplateStatic) {
+		firstTok, argLen, term, _ := jsReadFirstCallArg(tokens, callIdx, dt)
+		if argLen > 0 {
+			if argLen == 1 && (firstTok.Kind == TokString || firstTok.Kind == jsTokTemplateStatic) {
 				if term == "," || (modifiers["todo"] && term == ")") {
+					if len(describeBraces) > 0 {
+						advanceScope(idx)
+					}
 					rawLiterals = append(rawLiterals, jsRawLiteral{
-						suites: scopeAtToken[idx],
-						title:  argTokens[0].value,
+						scope: curScope,
+						title: firstTok.Value,
 					})
 				}
 			} else if term == "," {
@@ -783,13 +813,19 @@ func DiscoverJSTestsSource(source string) DiscoveredFileTests {
 		titleCounts[item.title]++
 	}
 
+	var scopePrefix map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
-		if titleCounts[item.title] > 1 && len(item.suites) > 0 {
-			parts := make([]string, 0, len(item.suites)+1)
-			parts = append(parts, item.suites...)
-			parts = append(parts, item.title)
-			literals = append(literals, strings.Join(parts, " > "))
+		if titleCounts[item.title] > 1 && item.scope != nil {
+			if scopePrefix == nil {
+				scopePrefix = make(map[*ScopeNode]string)
+			}
+			prefix, ok := scopePrefix[item.scope]
+			if !ok {
+				prefix = item.scope.Join(" > ")
+				scopePrefix[item.scope] = prefix
+			}
+			literals = append(literals, prefix+" > "+item.title)
 		} else {
 			literals = append(literals, item.title)
 		}

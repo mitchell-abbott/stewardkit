@@ -42,30 +42,48 @@ func rustLexerConfig() *LexerConfig {
 	return &cfg
 }
 
-// IsRustTestFile classifies a contained regular .rs file as a Rust test file by
-// filename, tests/ parent directory, or Rust test attributes.
-func IsRustTestFile(path, relPosix string) bool {
+// IsRustTestPathOnly classifies a .rs file by filename or tests/ parent directory
+// without reading file contents. It returns (false, false) for non-.rs files,
+// (true, false) when the path alone identifies a Rust test file, and (false, true)
+// when content sniffing via IsRustTestContent is required.
+func IsRustTestPathOnly(path, relPosix string) (matched bool, needsContent bool) {
 	fname := filepath.Base(path)
 	if !strings.HasSuffix(fname, ".rs") {
-		return false
+		return false, false
 	}
 	if rustTestFilenameRE.MatchString(fname) {
-		return true
+		return true, false
 	}
 	normRel := strings.ReplaceAll(relPosix, `\`, "/")
 	rawParts := strings.Split(normRel, "/")
 	if len(rawParts) > 1 && !rustNonTestMods[fname] {
 		for _, part := range rawParts[:len(rawParts)-1] {
 			if part == "tests" {
-				return true
+				return true, false
 			}
 		}
+	}
+	return false, true
+}
+
+// IsRustTestContent reports whether already-read Rust source text contains Rust
+// test attributes.
+func IsRustTestContent(source string) bool {
+	return rustTestAttrRE.MatchString(source)
+}
+
+// IsRustTestFile classifies a contained regular .rs file as a Rust test file by
+// filename, tests/ parent directory, or Rust test attributes.
+func IsRustTestFile(path, relPosix string) bool {
+	matched, needsContent := IsRustTestPathOnly(path, relPosix)
+	if matched || !needsContent {
+		return matched
 	}
 	content, err := ReadTestFileUTF8(path)
 	if err != nil {
 		return false
 	}
-	return rustTestAttrRE.MatchString(content)
+	return IsRustTestContent(content)
 }
 
 func rustIsTestAttribute(tokens []Token, lbracketIdx, closeAfter int) bool {
@@ -130,6 +148,7 @@ func DiscoverRustTests(path string) (DiscoveredFileTests, error) {
 func DiscoverRustTestsSource(source string) DiscoveredFileTests {
 	tokens := TokenizeCFamily(source, rustLexerConfig())
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
 	braceDepth := 0
 	var modStack []rustModEntry
@@ -148,7 +167,7 @@ func DiscoverRustTestsSource(source string) DiscoveredFileTests {
 			i+2 < total &&
 			tokens[i+1].Kind == TokPunct && tokens[i+1].Value == "!" &&
 			tokens[i+2].Kind == TokPunct && tokens[i+2].Value == "[" {
-			if after, ok := SkipBalanced(tokens, i+2, "[", "]"); ok {
+			if after, ok := dt.SkipBalanced(tokens, i+2, "["); ok {
 				i = after
 			} else {
 				i += 3
@@ -160,7 +179,7 @@ func DiscoverRustTestsSource(source string) DiscoveredFileTests {
 		if tk.Kind == TokPunct && tk.Value == "#" &&
 			i+1 < total &&
 			tokens[i+1].Kind == TokPunct && tokens[i+1].Value == "[" {
-			if after, ok := SkipBalanced(tokens, i+1, "[", "]"); ok {
+			if after, ok := dt.SkipBalanced(tokens, i+1, "["); ok {
 				if rustIsTestAttribute(tokens, i+1, after) {
 					hasTestAttr = true
 					attrBraceDepth = braceDepth
@@ -219,7 +238,7 @@ func DiscoverRustTestsSource(source string) DiscoveredFileTests {
 				fnName := tokens[i+1].Value
 				scan := i + 2
 				if scan < total && tokens[scan].Kind == TokPunct && tokens[scan].Value == "<" {
-					if afterGen, ok := SkipAngleBrackets(tokens, scan); ok {
+					if afterGen, ok := SkipAngleWithTable(tokens, scan, dt); ok {
 						scan = afterGen
 					}
 				}
@@ -250,7 +269,7 @@ func DiscoverRustTestsSource(source string) DiscoveredFileTests {
 		if hasTestAttr && attrBraceDepth == braceDepth {
 			if tk.Kind == TokIdent && tk.Value == "pub" {
 				if i+1 < total && tokens[i+1].Kind == TokPunct && tokens[i+1].Value == "(" {
-					if afterVis, ok := SkipBalanced(tokens, i+1, "(", ")"); ok {
+					if afterVis, ok := dt.SkipBalanced(tokens, i+1, "("); ok {
 						i = afterVis
 						continue
 					}

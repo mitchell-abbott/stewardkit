@@ -100,7 +100,7 @@ func IsKotlinTestFile(path, relPosix string) bool {
 	return kotlinTestFileRE.MatchString(filepath.Base(path))
 }
 
-func jvmConsumeAnnotation(tokens []Token, atIdx int, allowUseSiteTarget bool) (string, bool, int) {
+func jvmConsumeAnnotation(tokens []Token, atIdx int, allowUseSiteTarget bool, dt *DelimTable) (string, bool, int) {
 	total := len(tokens)
 	pos := atIdx + 1
 	if pos >= total || tokens[pos].Kind != TokIdent {
@@ -125,7 +125,7 @@ func jvmConsumeAnnotation(tokens []Token, atIdx int, allowUseSiteTarget bool) (s
 	}
 
 	if pos < total && tokens[pos].Kind == TokPunct && tokens[pos].Value == "(" {
-		if afterArgs, ok := SkipBalanced(tokens, pos, "(", ")"); ok {
+		if afterArgs, ok := dt.SkipBalanced(tokens, pos, "("); ok {
 			pos = afterArgs
 		}
 	}
@@ -133,7 +133,10 @@ func jvmConsumeAnnotation(tokens []Token, atIdx int, allowUseSiteTarget bool) (s
 	return lastSeg, true, pos
 }
 
-func jvmFindTypeBodyBrace(tokens []Token, startIdx int) (int, bool) {
+func jvmFindTypeBodyBrace(tokens []Token, startIdx int, dt *DelimTable) (int, bool) {
+	if startIdx > dt.LastOpenBrace() {
+		return 0, false
+	}
 	total := len(tokens)
 	pos := startIdx
 	for pos < total {
@@ -145,14 +148,14 @@ func jvmFindTypeBodyBrace(tokens []Token, startIdx int) (int, bool) {
 			case ";", "}", "=":
 				return 0, false
 			case "(":
-				after, ok := SkipBalanced(tokens, pos, "(", ")")
+				after, ok := dt.SkipBalanced(tokens, pos, "(")
 				if !ok {
 					return 0, false
 				}
 				pos = after
 				continue
 			case "<":
-				after, ok := SkipAngleBrackets(tokens, pos)
+				after, ok := SkipAngleWithTable(tokens, pos, dt)
 				if !ok {
 					return 0, false
 				}
@@ -162,7 +165,7 @@ func jvmFindTypeBodyBrace(tokens []Token, startIdx int) (int, bool) {
 				if pos > startIdx && tokens[pos-1].Kind == TokPunct && tokens[pos-1].Value == ")" {
 					return 0, false
 				}
-				_, _, nextPos := jvmConsumeAnnotation(tokens, pos, true)
+				_, _, nextPos := jvmConsumeAnnotation(tokens, pos, true, dt)
 				pos = nextPos
 				continue
 			}
@@ -174,7 +177,7 @@ func jvmFindTypeBodyBrace(tokens []Token, startIdx int) (int, bool) {
 	return 0, false
 }
 
-func javaScanMethodAfterTestAnnotation(tokens []Token, startIdx int) (string, bool, int) {
+func javaScanMethodAfterTestAnnotation(tokens []Token, startIdx int, dt *DelimTable) (string, bool, int) {
 	total := len(tokens)
 	pos := startIdx
 
@@ -182,7 +185,7 @@ func javaScanMethodAfterTestAnnotation(tokens []Token, startIdx int) (string, bo
 	for pos < total {
 		tk := tokens[pos]
 		if tk.Kind == TokPunct && tk.Value == "@" {
-			_, _, pos = jvmConsumeAnnotation(tokens, pos, false)
+			_, _, pos = jvmConsumeAnnotation(tokens, pos, false, dt)
 			continue
 		}
 		if tk.Kind == TokIdent && javaMethodModifiers[tk.Value] {
@@ -194,7 +197,7 @@ func javaScanMethodAfterTestAnnotation(tokens []Token, startIdx int) (string, bo
 
 	// 2. Optional leading method type parameters `<T extends ...>`
 	if pos < total && tokens[pos].Kind == TokPunct && tokens[pos].Value == "<" {
-		if afterGen, ok := SkipAngleBrackets(tokens, pos); ok {
+		if afterGen, ok := SkipAngleWithTable(tokens, pos, dt); ok {
 			pos = afterGen
 		}
 	}
@@ -209,7 +212,7 @@ func javaScanMethodAfterTestAnnotation(tokens []Token, startIdx int) (string, bo
 			switch tk.Value {
 			case "(":
 				if hasLastIdent && identCount >= 2 {
-					if afterParams, ok := SkipBalanced(tokens, pos, "(", ")"); ok {
+					if afterParams, ok := dt.SkipBalanced(tokens, pos, "("); ok {
 						return lastIdent, true, afterParams
 					}
 					return lastIdent, true, pos + 1
@@ -218,21 +221,21 @@ func javaScanMethodAfterTestAnnotation(tokens []Token, startIdx int) (string, bo
 			case "{", "}", ";", "=":
 				return "", false, pos
 			case "<":
-				afterGen, ok := SkipAngleBrackets(tokens, pos)
+				afterGen, ok := SkipAngleWithTable(tokens, pos, dt)
 				if !ok {
 					return "", false, pos + 1
 				}
 				pos = afterGen
 				continue
 			case "[":
-				afterArr, ok := SkipBalanced(tokens, pos, "[", "]")
+				afterArr, ok := dt.SkipBalanced(tokens, pos, "[")
 				if !ok {
 					return "", false, pos + 1
 				}
 				pos = afterArr
 				continue
 			case "@":
-				_, _, pos = jvmConsumeAnnotation(tokens, pos, false)
+				_, _, pos = jvmConsumeAnnotation(tokens, pos, false, dt)
 				continue
 			case ".":
 				pos++
@@ -289,6 +292,7 @@ func DiscoverJavaTests(path string) (DiscoveredFileTests, error) {
 func DiscoverJavaTestsSource(source string) DiscoveredFileTests {
 	tokens := TokenizeCFamily(source, javaLexerConfig())
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
 	braceDepth := 0
 	var typeStack []jvmTypeEntry
@@ -326,7 +330,7 @@ func DiscoverJavaTestsSource(source string) DiscoveredFileTests {
 			i+1 < total &&
 			tokens[i+1].Kind == TokIdent {
 			tname := tokens[i+1].Value
-			if openBrace, ok := jvmFindTypeBodyBrace(tokens, i+2); ok {
+			if openBrace, ok := jvmFindTypeBodyBrace(tokens, i+2, dt); ok {
 				typeOpenBraces[openBrace] = tname
 			}
 			i += 2
@@ -335,10 +339,15 @@ func DiscoverJavaTestsSource(source string) DiscoveredFileTests {
 
 		// Annotation `@...`
 		if tk.Kind == TokPunct && tk.Value == "@" {
-			simpleName, ok, afterAnnot := jvmConsumeAnnotation(tokens, i, false)
+			simpleName, ok, afterAnnot := jvmConsumeAnnotation(tokens, i, false, dt)
 			if ok && jvmTestAnnotations[simpleName] {
-				if methodName, foundMethod, nextPos := javaScanMethodAfterTestAnnotation(tokens, afterAnnot); foundMethod {
+				methodName, foundMethod, nextPos := javaScanMethodAfterTestAnnotation(tokens, afterAnnot, dt)
+				if foundMethod {
 					found = append(found, jvmJoinQualified(typeStack, methodName))
+					i = nextPos
+					continue
+				}
+				if nextPos > afterAnnot {
 					i = nextPos
 					continue
 				}
@@ -368,6 +377,7 @@ func DiscoverKotlinTests(path string) (DiscoveredFileTests, error) {
 func DiscoverKotlinTestsSource(source string) DiscoveredFileTests {
 	tokens := TokenizeCFamily(source, ktLexerConfig())
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
 	braceDepth := 0
 	var typeStack []jvmTypeEntry
@@ -410,7 +420,7 @@ func DiscoverKotlinTestsSource(source string) DiscoveredFileTests {
 			(tokens[i+1].Kind == TokIdent || tokens[i+1].Kind == TokBacktickIdent) {
 			hasTestAttr = false
 			tname := tokens[i+1].Value
-			if openBrace, ok := jvmFindTypeBodyBrace(tokens, i+2); ok {
+			if openBrace, ok := jvmFindTypeBodyBrace(tokens, i+2, dt); ok {
 				typeOpenBraces[openBrace] = tname
 			}
 			i += 2
@@ -419,7 +429,7 @@ func DiscoverKotlinTestsSource(source string) DiscoveredFileTests {
 
 		// Annotation `@...`
 		if tk.Kind == TokPunct && tk.Value == "@" {
-			simpleName, ok, afterAnnot := jvmConsumeAnnotation(tokens, i, true)
+			simpleName, ok, afterAnnot := jvmConsumeAnnotation(tokens, i, true, dt)
 			if ok && jvmTestAnnotations[simpleName] {
 				hasTestAttr = true
 				attrBraceDepth = braceDepth
@@ -432,7 +442,7 @@ func DiscoverKotlinTestsSource(source string) DiscoveredFileTests {
 		if tk.Kind == TokIdent && tk.Value == "fun" {
 			scan := i + 1
 			if scan < total && tokens[scan].Kind == TokPunct && tokens[scan].Value == "<" {
-				if afterGen, ok := SkipAngleBrackets(tokens, scan); ok {
+				if afterGen, ok := SkipAngleWithTable(tokens, scan, dt); ok {
 					scan = afterGen
 				}
 			}

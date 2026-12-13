@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -67,6 +68,8 @@ func TestRegistryCanonicalAdaptersAndContracts(t *testing.T) {
 
 	seen := make(map[string]bool, len(testparsers.AllLanguageAdapters))
 	astCount, lexerCount, dslCount := 0, 0, 0
+	sourceDocReaderCount := 0
+	pathOnlyCount := 0
 	for _, adapter := range testparsers.AllLanguageAdapters {
 		if seen[adapter.Name] {
 			t.Errorf("duplicate adapter name %q", adapter.Name)
@@ -78,8 +81,25 @@ func TestRegistryCanonicalAdaptersAndContracts(t *testing.T) {
 		if adapter.Discover == nil {
 			t.Errorf("adapter %q has nil Discover", adapter.Name)
 		}
+		if adapter.DiscoverSource == nil {
+			t.Errorf("adapter %q has nil DiscoverSource", adapter.Name)
+		}
 		if !testparsers.ValidDocReaderModes[adapter.DocReaderMode] {
 			t.Errorf("adapter %q has invalid DocReaderMode %q", adapter.Name, adapter.DocReaderMode)
+		}
+
+		if adapter.Name == "Rust" || adapter.Name == "Zig" {
+			pathOnlyCount++
+			if adapter.MatchesPathOnly == nil {
+				t.Errorf("adapter %q has nil MatchesPathOnly", adapter.Name)
+			}
+			if adapter.MatchesContent == nil {
+				t.Errorf("adapter %q has nil MatchesContent", adapter.Name)
+			}
+		} else {
+			if adapter.MatchesPathOnly != nil || adapter.MatchesContent != nil {
+				t.Errorf("adapter %q unexpectedly defines MatchesPathOnly/MatchesContent", adapter.Name)
+			}
 		}
 
 		switch adapter.DocReaderMode {
@@ -91,15 +111,37 @@ func TestRegistryCanonicalAdaptersAndContracts(t *testing.T) {
 			if adapter.CheckDocReaders == nil {
 				t.Errorf("adapter %q (ast) has nil CheckDocReaders", adapter.Name)
 			}
+			if adapter.CheckDocReadersSource == nil {
+				t.Errorf("adapter %q (ast) has nil CheckDocReadersSource", adapter.Name)
+			} else {
+				sourceDocReaderCount++
+			}
+			if adapter.DiscoverAndCheckDocReadersSource == nil {
+				t.Errorf("adapter %q (ast) has nil DiscoverAndCheckDocReadersSource", adapter.Name)
+			}
 		case testparsers.DocReaderModeLexer:
 			lexerCount++
 			if adapter.CheckDocReaders == nil {
 				t.Errorf("adapter %q (lexer) has nil CheckDocReaders", adapter.Name)
 			}
+			if adapter.CheckDocReadersSource == nil {
+				t.Errorf("adapter %q (lexer) has nil CheckDocReadersSource", adapter.Name)
+			} else {
+				sourceDocReaderCount++
+			}
+			if adapter.DiscoverAndCheckDocReadersSource != nil {
+				t.Errorf("adapter %q (lexer) unexpectedly defines DiscoverAndCheckDocReadersSource", adapter.Name)
+			}
 		case testparsers.DocReaderModeNonFileIODSL:
 			dslCount++
 			if adapter.CheckDocReaders != nil {
 				t.Errorf("adapter %q (non_file_io_dsl) should have nil CheckDocReaders", adapter.Name)
+			}
+			if adapter.CheckDocReadersSource != nil {
+				t.Errorf("adapter %q (non_file_io_dsl) should have nil CheckDocReadersSource", adapter.Name)
+			}
+			if adapter.DiscoverAndCheckDocReadersSource != nil {
+				t.Errorf("adapter %q (non_file_io_dsl) should have nil DiscoverAndCheckDocReadersSource", adapter.Name)
 			}
 			if strings.TrimSpace(adapter.DocReaderNote) == "" {
 				t.Errorf("adapter %q (non_file_io_dsl) must have non-empty DocReaderNote", adapter.Name)
@@ -109,6 +151,12 @@ func TestRegistryCanonicalAdaptersAndContracts(t *testing.T) {
 
 	if astCount != 1 || lexerCount != 24 || dslCount != 2 {
 		t.Errorf("doc_reader_mode counts: ast=%d lexer=%d non_file_io_dsl=%d, want 1/24/2", astCount, lexerCount, dslCount)
+	}
+	if sourceDocReaderCount != 25 {
+		t.Errorf("CheckDocReadersSource count = %d, want 25", sourceDocReaderCount)
+	}
+	if pathOnlyCount != 2 {
+		t.Errorf("MatchesPathOnly/MatchesContent count = %d, want 2 (Rust, Zig)", pathOnlyCount)
 	}
 }
 
@@ -221,5 +269,106 @@ func TestRegistryAdapterForFileAll27Languages(t *testing.T) {
 	}
 	if adapter, ok := testparsers.AdapterForFile(plain, "README.md"); ok || adapter != nil {
 		t.Errorf("AdapterForFile(README.md) = (%v, %v), want (nil, false)", adapter, ok)
+	}
+}
+
+func TestRegistryMatchAdapterInRootAndSourceHooks(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	outside := t.TempDir()
+
+	write := func(base, rel string, data []byte) string {
+		t.Helper()
+		full := filepath.Join(base, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return full
+	}
+
+	// Path-only matched files return hasSource=false (zero disk reads during matching).
+	pyPath := write(tmp, "tests/test_py.py", []byte("def test_ok():\n    assert True\n"))
+	adapter, src, hasSource, err := testparsers.MatchAdapterInRoot(tmp, pyPath, "tests/test_py.py")
+	if err != nil || adapter == nil || adapter.Name != "Python" || hasSource || src != "" {
+		t.Fatalf("MatchAdapterInRoot(tests/test_py.py) = (%v, %q, %v, %v), want Python/no-source", adapter, src, hasSource, err)
+	}
+
+	rustInTests := write(tmp, "tests/math.rs", []byte("#[test]\nfn adds() {}\n"))
+	adapter, src, hasSource, err = testparsers.MatchAdapterInRoot(tmp, rustInTests, "tests/math.rs")
+	if err != nil || adapter == nil || adapter.Name != "Rust" || hasSource || src != "" {
+		t.Fatalf("MatchAdapterInRoot(tests/math.rs) = (%v, %q, %v, %v), want Rust/no-source", adapter, src, hasSource, err)
+	}
+
+	// Content-probed Rust & Zig files outside tests/ read once via os.Root and return source.
+	rustSrcText := "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[test]\nfn adds() {}\n"
+	rustLib := write(tmp, "src/lib.rs", []byte("\xef\xbb\xbf"+strings.ReplaceAll(rustSrcText, "\n", "\r\n")))
+	adapter, src, hasSource, err = testparsers.MatchAdapterInRoot(tmp, rustLib, "src/lib.rs")
+	if err != nil || adapter == nil || adapter.Name != "Rust" || !hasSource || src != rustSrcText {
+		t.Fatalf("MatchAdapterInRoot(src/lib.rs) = (%v, %q, %v, %v), want Rust + normalized source", adapter, src, hasSource, err)
+	}
+
+	zigSrcText := "const std = @import(\"std\");\ntest \"adds\" {}\n"
+	zigLib := write(tmp, "src/math.zig", []byte(zigSrcText))
+	adapter, src, hasSource, err = testparsers.MatchAdapterInRoot(tmp, zigLib, "src/math.zig")
+	if err != nil || adapter == nil || adapter.Name != "Zig" || !hasSource || src != zigSrcText {
+		t.Fatalf("MatchAdapterInRoot(src/math.zig) = (%v, %q, %v, %v), want Zig + source", adapter, src, hasSource, err)
+	}
+
+	// Non-test .rs and .zig files outside tests/ do not match.
+	rustPlain := write(tmp, "src/plain.rs", []byte("pub fn plain() {}\n"))
+	if a, _, _, err := testparsers.MatchAdapterInRoot(tmp, rustPlain, "src/plain.rs"); err != nil || a != nil {
+		t.Errorf("MatchAdapterInRoot(src/plain.rs) = (%v, %v), want (nil, nil)", a, err)
+	}
+	zigPlain := write(tmp, "src/plain.zig", []byte("pub fn plain() void {}\n"))
+	if a, _, _, err := testparsers.MatchAdapterInRoot(tmp, zigPlain, "src/plain.zig"); err != nil || a != nil {
+		t.Errorf("MatchAdapterInRoot(src/plain.zig) = (%v, %v), want (nil, nil)", a, err)
+	}
+
+	// Non-UTF-8 .rs outside tests/ fails closed cleanly as non-matching (matching IsRustTestFile).
+	rustBadUTF8 := write(tmp, "src/bad.rs", []byte{0xff, 0xfe, '#', '[', 't', 'e', 's', 't', ']'})
+	if a, _, _, err := testparsers.MatchAdapterInRoot(tmp, rustBadUTF8, "src/bad.rs"); err != nil || a != nil {
+		t.Errorf("MatchAdapterInRoot(src/bad.rs) = (%v, %v), want (nil, nil)", a, err)
+	}
+
+	// Symlinked .rs outside tests/ rejected by os.Root fail-closed.
+	if runtime.GOOS != "windows" {
+		outsideRS := write(outside, "leak.rs", []byte("#[test]\nfn leaked() {}\n"))
+		linkRS := filepath.Join(tmp, "src", "link.rs")
+		if err := os.Symlink(outsideRS, linkRS); err != nil {
+			t.Fatal(err)
+		}
+		if a, _, _, err := testparsers.MatchAdapterInRoot(tmp, linkRS, "src/link.rs"); err != nil || a != nil {
+			t.Errorf("MatchAdapterInRoot(symlink src/link.rs) = (%v, %v), want (nil, nil)", a, err)
+		}
+	}
+
+	// Python CheckDocReadersSource matches ScanPythonFileForDocReaders 1:1 on syntax errors.
+	pyAdapter := &testparsers.AllLanguageAdapters[0]
+	if _, err := pyAdapter.CheckDocReadersSource("def test_bad(:\n    pass\n", "tests/test_bad.py"); err == nil || !strings.Contains(err.Error(), "Python syntax error:") {
+		t.Errorf("Python CheckDocReadersSource syntax error = %v, want Python syntax error", err)
+	}
+	findings, err := pyAdapter.CheckDocReadersSource("from pathlib import Path\ndef test_reads():\n    Path('README.md').read_text()\n", "tests/test_doc.py")
+	if err != nil || len(findings) != 1 || findings[0].TestName != "test_reads" {
+		t.Errorf("Python CheckDocReadersSource findings = (%+v, %v), want 1 finding", findings, err)
+	}
+
+	// Terraform DiscoverTestsSourceWithPath preserves .json extension dispatch on malformed JSON.
+	var tfAdapter *testparsers.LanguageAdapter
+	for i := range testparsers.AllLanguageAdapters {
+		if testparsers.AllLanguageAdapters[i].Name == "Terraform/OpenTofu" {
+			tfAdapter = &testparsers.AllLanguageAdapters[i]
+			break
+		}
+	}
+	if tfAdapter == nil {
+		t.Fatal("Terraform/OpenTofu adapter not found")
+	}
+	badJSON := testparsers.DiscoverTestsSourceWithPath(tfAdapter, "not valid json", "tests/bad.tftest.json")
+	if !strings.Contains(badJSON.ParseError, "invalid JSON") {
+		t.Errorf("DiscoverTestsSourceWithPath(.tftest.json invalid) ParseError = %q, want invalid JSON", badJSON.ParseError)
 	}
 }

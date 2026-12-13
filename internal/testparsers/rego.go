@@ -102,13 +102,59 @@ func regoScanRawString(source string, start int) (int, string, int) {
 	return end + 1, body, strings.Count(body, "\n")
 }
 
-func regoScanInterpExpr(source string, start int) (int, int) {
+type regoScanFrame struct {
+	isExpr bool
+	delim  byte
+	raw    bool
+	depth  int
+}
+
+func regoScanTemplateString(source string, start int, raw bool) (int, int) {
 	n := len(source)
-	j := start
-	depth := 1
+	delim := byte('"')
+	if raw {
+		delim = '`'
+	}
+	j := start + 2
 	newlines := 0
 
-	for j < n && depth > 0 {
+	stack := []regoScanFrame{{isExpr: false, delim: delim, raw: raw}}
+
+	for j < n && len(stack) > 0 {
+		topIdx := len(stack) - 1
+		if !stack[topIdx].isExpr {
+			frame := stack[topIdx]
+			c := source[j]
+			if frame.raw {
+				if c == '\\' && j+1 < n && source[j+1] == '{' {
+					j += 2
+					continue
+				}
+			} else if c == '\\' && j+1 < n {
+				if source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				continue
+			}
+			if c == frame.delim {
+				j++
+				stack = stack[:topIdx]
+				continue
+			}
+			if c == '{' {
+				stack = append(stack, regoScanFrame{isExpr: true, depth: 1})
+				j++
+				continue
+			}
+			if c == '\n' {
+				newlines++
+			}
+			j++
+			continue
+		}
+
+		// Inside `{...}` interpolation expression
 		c := source[j]
 		if c == '\n' {
 			newlines++
@@ -125,9 +171,13 @@ func regoScanInterpExpr(source string, start int) (int, int) {
 			continue
 		}
 		if c == '$' && j+1 < n && (source[j+1] == '"' || source[j+1] == '`') {
-			var added int
-			j, added = regoScanTemplateString(source, j, source[j+1] == '`')
-			newlines += added
+			nestedDelim := source[j+1]
+			stack = append(stack, regoScanFrame{
+				isExpr: false,
+				delim:  nestedDelim,
+				raw:    nestedDelim == '`',
+			})
+			j += 2
 			continue
 		}
 		if c == '"' {
@@ -143,60 +193,22 @@ func regoScanInterpExpr(source string, start int) (int, int) {
 			continue
 		}
 		if c == '{' {
-			depth++
+			stack[topIdx].depth++
 			j++
 			continue
 		}
 		if c == '}' {
-			depth--
+			stack[topIdx].depth--
 			j++
+			if stack[topIdx].depth == 0 {
+				stack = stack[:topIdx]
+			}
 			continue
 		}
 		j++
 	}
 
 	return j, newlines
-}
-
-func regoScanTemplateString(source string, start int, raw bool) (int, int) {
-	n := len(source)
-	delim := byte('"')
-	if raw {
-		delim = '`'
-	}
-	j := start + 2
-	newlines := 0
-
-	for j < n {
-		c := source[j]
-		if raw {
-			if c == '\\' && j+1 < n && source[j+1] == '{' {
-				j += 2
-				continue
-			}
-		} else if c == '\\' && j+1 < n {
-			if source[j+1] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if c == delim {
-			return j + 1, newlines
-		}
-		if c == '{' {
-			var added int
-			j, added = regoScanInterpExpr(source, j+1)
-			newlines += added
-			continue
-		}
-		if c == '\n' {
-			newlines++
-		}
-		j++
-	}
-
-	return n, newlines
 }
 
 func regoTokenize(source string) []Token {

@@ -47,12 +47,63 @@ type DocReaderFinding struct {
 // LanguageAdapter defines the static test-file matcher, parser, and doc-reader
 // contract for one supported language.
 type LanguageAdapter struct {
-	Name            string
-	MatchesFile     func(path, relPosix string) bool
-	Discover        func(path string) (DiscoveredFileTests, error)
-	DocReaderMode   string
-	CheckDocReaders func(path, relFile string) ([]DocReaderFinding, error)
-	DocReaderNote   string
+	Name                             string
+	MatchesFile                      func(path, relPosix string) bool
+	MatchesPathOnly                  func(path, relPosix string) (matched bool, needsContent bool)
+	MatchesContent                   func(source string) bool
+	Discover                         func(path string) (DiscoveredFileTests, error)
+	DiscoverSource                   func(source string) DiscoveredFileTests
+	DocReaderMode                    string
+	CheckDocReaders                  func(path, relFile string) ([]DocReaderFinding, error)
+	CheckDocReadersSource            func(source, relFile string) ([]DocReaderFinding, error)
+	DiscoverAndCheckDocReadersSource func(source, relFile string) (DiscoveredFileTests, []DocReaderFinding, error)
+	DocReaderNote                    string
+}
+
+// ScopeNode is an immutable parent-linked scope chain node that records nested
+// suite/class/module scopes in O(1) time per push and materializes the full
+// scope path only on demand (for example, when disambiguating duplicate test titles).
+type ScopeNode struct {
+	Parent *ScopeNode
+	Name   string
+}
+
+// PushScope returns a new ScopeNode chained onto parent with the given name in O(1) time.
+func PushScope(parent *ScopeNode, name string) *ScopeNode {
+	return &ScopeNode{
+		Parent: parent,
+		Name:   name,
+	}
+}
+
+// Path materializes the root-to-leaf scope names on demand.
+// Returns nil when s is nil.
+func (s *ScopeNode) Path() []string {
+	depth := 0
+	for cur := s; cur != nil; cur = cur.Parent {
+		depth++
+	}
+	if depth == 0 {
+		return nil
+	}
+	parts := make([]string, depth)
+	for cur := s; cur != nil; cur = cur.Parent {
+		depth--
+		parts[depth] = cur.Name
+	}
+	return parts
+}
+
+// Join materializes the root-to-leaf scope names joined by sep on demand.
+// Returns "" when s is nil.
+func (s *ScopeNode) Join(sep string) string {
+	if s == nil {
+		return ""
+	}
+	if s.Parent == nil {
+		return s.Name
+	}
+	return strings.Join(s.Path(), sep)
 }
 
 // ReadTestFileUTF8 reads a regular UTF-8 test file up to MaxParserReadBytes
@@ -67,6 +118,26 @@ func ReadTestFileUTF8(path string) (string, error) {
 // and normalizes CRLF/CR line endings to LF.
 func ReadTestFileUTF8Bounded(path string, maxBytes int64) (string, error) {
 	raw, err := fsutil.ReadRegularUTF8Bounded(path, maxBytes)
+	if err != nil {
+		return "", err
+	}
+	return normalizeTestSource(raw), nil
+}
+
+// ReadTestFileInRoot reads a regular UTF-8 test file strictly inside root up to
+// MaxParserReadBytes using os.Root containment (rejecting symlinks, junctions,
+// and root-escaping paths), strips an optional leading UTF-8 BOM, and normalizes
+// CRLF/CR line endings to LF.
+func ReadTestFileInRoot(root, relPath string) (string, error) {
+	return ReadTestFileInRootBounded(root, relPath, MaxParserReadBytes)
+}
+
+// ReadTestFileInRootBounded reads a regular UTF-8 test file strictly inside root
+// up to maxBytes using os.Root containment (rejecting symlinks, junctions, and
+// root-escaping paths), strips an optional leading UTF-8 BOM, and normalizes
+// CRLF/CR line endings to LF.
+func ReadTestFileInRootBounded(root, relPath string, maxBytes int64) (string, error) {
+	raw, err := fsutil.ReadRegularUTF8InRoot(root, relPath, maxBytes)
 	if err != nil {
 		return "", err
 	}

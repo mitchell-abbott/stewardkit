@@ -74,8 +74,8 @@ type scalaTypeEntry struct {
 }
 
 type scalaRawLiteral struct {
-	suites []string
-	title  string
+	scope *ScopeNode
+	title string
 }
 
 func scalaLexerConfig() *LexerConfig {
@@ -110,32 +110,30 @@ func scalaIsMemberOrDecl(tokens []Token, idx int) bool {
 	return false
 }
 
-func scalaReadFirstArg(tokens []Token, openParenIdx int) ([]Token, string, int) {
+func scalaReadFirstArg(tokens []Token, openParenIdx int, dt *DelimTable) ([]Token, string, int) {
 	var argTokens []Token
-	depth := 0
 	scan := openParenIdx + 1
 	total := len(tokens)
 	term := ""
 	for scan < total {
 		tk := tokens[scan]
-		if tk.Kind == TokPunct && (tk.Value == "(" || tk.Value == "[" || tk.Value == "{") {
-			depth++
-			argTokens = append(argTokens, tk)
-		} else if tk.Kind == TokPunct && (tk.Value == ")" || tk.Value == "]" || tk.Value == "}") {
-			if depth == 0 && tk.Value == ")" {
-				term = ")"
-				break
+		if tk.Kind == TokPunct {
+			switch tk.Value {
+			case "(", "[", "{":
+				argTokens = append(argTokens, tk)
+				closeIdx := dt.Match(scan)
+				if closeIdx < 0 {
+					return argTokens, "", total
+				}
+				scan = closeIdx + 1
+				continue
+			case ")":
+				return argTokens, ")", scan
+			case ",":
+				return argTokens, ",", scan
 			}
-			if depth > 0 {
-				depth--
-			}
-			argTokens = append(argTokens, tk)
-		} else if tk.Kind == TokPunct && tk.Value == "," && depth == 0 {
-			term = ","
-			break
-		} else {
-			argTokens = append(argTokens, tk)
 		}
+		argTokens = append(argTokens, tk)
 		scan++
 	}
 	return argTokens, term, scan
@@ -159,7 +157,7 @@ func scalaExtractTestNameArg(argTokens []Token) (string, bool) {
 	return "", false
 }
 
-func scalaComputeSuiteScopes(tokens []Token) [][]string {
+func scalaFindSuiteScopeEvents(tokens []Token, dt *DelimTable) (map[int][]string, map[int]int) {
 	total := len(tokens)
 	enters := make(map[int][]string)
 	exits := make(map[int]int)
@@ -174,17 +172,13 @@ func scalaComputeSuiteScopes(tokens []Token) [][]string {
 			tokens[idx+1].Kind == TokPunct &&
 			tokens[idx+1].Value == "(" {
 			callIdx := idx + 1
-			argTokens, _, _ := scalaReadFirstArg(tokens, callIdx)
-			suiteTitle, hasSuite := scalaExtractTestNameArg(argTokens)
-			afterCall, hasAfterCall := SkipBalanced(tokens, callIdx, "(", ")")
-			if hasSuite && hasAfterCall && afterCall < total {
+			afterCall, hasAfterCall := dt.SkipBalanced(tokens, callIdx, "(")
+			if hasAfterCall && afterCall < total {
+				argTokens, _, _ := scalaReadFirstArg(tokens, callIdx, dt)
+				suiteTitle, hasSuite := scalaExtractTestNameArg(argTokens)
 				bodyTk := tokens[afterCall]
-				if bodyTk.Kind == TokPunct && (bodyTk.Value == "{" || bodyTk.Value == "(") {
-					closeCh := ")"
-					if bodyTk.Value == "{" {
-						closeCh = "}"
-					}
-					if afterBody, ok := SkipBalanced(tokens, afterCall, bodyTk.Value, closeCh); ok {
+				if hasSuite && bodyTk.Kind == TokPunct && (bodyTk.Value == "{" || bodyTk.Value == "(") {
+					if afterBody, ok := dt.SkipBalanced(tokens, afterCall, bodyTk.Value); ok {
 						enters[afterCall] = append(enters[afterCall], suiteTitle)
 						exits[afterBody-1]++
 					}
@@ -196,29 +190,10 @@ func scalaComputeSuiteScopes(tokens []Token) [][]string {
 		idx++
 	}
 
-	scopeAt := make([][]string, total)
-	var active []string
-	for pos := 0; pos < total; pos++ {
-		if titles, ok := enters[pos]; ok {
-			active = append(active, titles...)
-		}
-		if len(active) > 0 {
-			cp := make([]string, len(active))
-			copy(cp, active)
-			scopeAt[pos] = cp
-		}
-		if popCount := exits[pos]; popCount > 0 {
-			if popCount >= len(active) {
-				active = active[:0]
-			} else {
-				active = active[:len(active)-popCount]
-			}
-		}
-	}
-	return scopeAt
+	return enters, exits
 }
 
-func scalaConsumeAnnotation(tokens []Token, atIdx int) (string, bool, int) {
+func scalaConsumeAnnotation(tokens []Token, atIdx int, dt *DelimTable) (string, bool, int) {
 	total := len(tokens)
 	pos := atIdx + 1
 	if pos >= total || tokens[pos].Kind != TokIdent {
@@ -236,14 +211,17 @@ func scalaConsumeAnnotation(tokens []Token, atIdx int) (string, bool, int) {
 	}
 
 	if pos < total && tokens[pos].Kind == TokPunct && tokens[pos].Value == "(" {
-		if afterArgs, ok := SkipBalanced(tokens, pos, "(", ")"); ok {
+		if afterArgs, ok := dt.SkipBalanced(tokens, pos, "("); ok {
 			pos = afterArgs
 		}
 	}
 	return lastSeg, true, pos
 }
 
-func scalaFindTypeBodyBrace(tokens []Token, startIdx int) (int, bool) {
+func scalaFindTypeBodyBrace(tokens []Token, startIdx int, dt *DelimTable) (int, bool) {
+	if startIdx > dt.LastOpenBrace() {
+		return 0, false
+	}
 	total := len(tokens)
 	pos := startIdx
 	for pos < total {
@@ -255,14 +233,14 @@ func scalaFindTypeBodyBrace(tokens []Token, startIdx int) (int, bool) {
 			case ";", "}", "=":
 				return 0, false
 			case "(":
-				after, ok := SkipBalanced(tokens, pos, "(", ")")
+				after, ok := dt.SkipBalanced(tokens, pos, "(")
 				if !ok {
 					return 0, false
 				}
 				pos = after
 				continue
 			case "[":
-				after, ok := SkipBalanced(tokens, pos, "[", "]")
+				after, ok := dt.SkipBalanced(tokens, pos, "[")
 				if !ok {
 					return 0, false
 				}
@@ -272,7 +250,7 @@ func scalaFindTypeBodyBrace(tokens []Token, startIdx int) (int, bool) {
 				if pos > startIdx && tokens[pos-1].Kind == TokPunct && tokens[pos-1].Value == ")" {
 					return 0, false
 				}
-				_, _, pos = scalaConsumeAnnotation(tokens, pos)
+				_, _, pos = scalaConsumeAnnotation(tokens, pos, dt)
 				continue
 			}
 		} else if tk.Kind == TokIdent && scalaTypeBodyStopIdents[tk.Value] {
@@ -297,8 +275,26 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 	source = normalizeTestSource(source)
 	tokens := TokenizeCFamily(source, scalaLexerConfig())
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
-	suiteScopeAt := scalaComputeSuiteScopes(tokens)
+	suiteEnters, suiteExits := scalaFindSuiteScopeEvents(tokens, dt)
+	var curSuiteScope *ScopeNode
+	scopePos := 0
+	advanceSuiteScope := func(target int) {
+		for scopePos < target {
+			if titles, ok := suiteEnters[scopePos]; ok {
+				for _, title := range titles {
+					curSuiteScope = PushScope(curSuiteScope, title)
+				}
+			}
+			if popCount := suiteExits[scopePos]; popCount > 0 {
+				for k := 0; k < popCount && curSuiteScope != nil; k++ {
+					curSuiteScope = curSuiteScope.Parent
+				}
+			}
+			scopePos++
+		}
+	}
 
 	braceDepth := 0
 	var typeStack []scalaTypeEntry
@@ -338,7 +334,7 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 
 		// JUnit annotation `@Test` / `@org.junit...Test`
 		if tk.Kind == TokPunct && tk.Value == "@" {
-			simpleName, ok, afterAnnot := scalaConsumeAnnotation(tokens, i)
+			simpleName, ok, afterAnnot := scalaConsumeAnnotation(tokens, i, dt)
 			if ok && scalaJUnitAnnotations[simpleName] {
 				hasJUnitTest = true
 				junitDepth = braceDepth
@@ -355,7 +351,7 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 			(tokens[i+1].Kind == TokIdent || tokens[i+1].Kind == TokBacktickIdent) {
 			hasJUnitTest = false
 			tname := tokens[i+1].Value
-			if openBrace, ok := scalaFindTypeBodyBrace(tokens, i+2); ok {
+			if openBrace, ok := scalaFindTypeBodyBrace(tokens, i+2, dt); ok {
 				typeOpenBraces[openBrace] = tname
 			}
 			i += 2
@@ -407,9 +403,12 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 			tokens[i+3].Value == "in" {
 			descTk := tokens[i+2]
 			if descTk.Kind == TokString || descTk.Kind == TokRawString {
+				if len(suiteEnters) > 0 {
+					advanceSuiteScope(i)
+				}
 				rawLiterals = append(rawLiterals, scalaRawLiteral{
-					suites: suiteScopeAt[i],
-					title:  descTk.Value,
+					scope: curSuiteScope,
+					title: descTk.Value,
 				})
 			} else {
 				dynamicCount++
@@ -426,8 +425,7 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 			tokens[i+1].Kind == TokPunct &&
 			tokens[i+1].Value == "(" {
 			callIdx := i + 1
-			argTokens, _, _ := scalaReadFirstArg(tokens, callIdx)
-			afterCall, hasAfterCall := SkipBalanced(tokens, callIdx, "(", ")")
+			afterCall, hasAfterCall := dt.SkipBalanced(tokens, callIdx, "(")
 			hasValidContinuation := false
 			if hasAfterCall && afterCall < total && tokens[afterCall].Kind == TokPunct {
 				cont := tokens[afterCall].Value
@@ -448,14 +446,20 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 					}
 				}
 			}
-			if len(argTokens) > 0 && hasValidContinuation {
-				if literalName, ok := scalaExtractTestNameArg(argTokens); ok {
-					rawLiterals = append(rawLiterals, scalaRawLiteral{
-						suites: suiteScopeAt[i],
-						title:  literalName,
-					})
-				} else {
-					dynamicCount++
+			if hasValidContinuation {
+				argTokens, _, _ := scalaReadFirstArg(tokens, callIdx, dt)
+				if len(argTokens) > 0 {
+					if literalName, ok := scalaExtractTestNameArg(argTokens); ok {
+						if len(suiteEnters) > 0 {
+							advanceSuiteScope(i)
+						}
+						rawLiterals = append(rawLiterals, scalaRawLiteral{
+							scope: curSuiteScope,
+							title: literalName,
+						})
+					} else {
+						dynamicCount++
+					}
 				}
 			}
 			if hasAfterCall {
@@ -473,13 +477,19 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 	for _, item := range rawLiterals {
 		titleCounts[item.title]++
 	}
+	var scopePrefix map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
-		if titleCounts[item.title] > 1 && len(item.suites) > 0 {
-			parts := make([]string, 0, len(item.suites)+1)
-			parts = append(parts, item.suites...)
-			parts = append(parts, item.title)
-			literals = append(literals, strings.Join(parts, " > "))
+		if titleCounts[item.title] > 1 && item.scope != nil {
+			if scopePrefix == nil {
+				scopePrefix = make(map[*ScopeNode]string)
+			}
+			prefix, ok := scopePrefix[item.scope]
+			if !ok {
+				prefix = item.scope.Join(" > ")
+				scopePrefix[item.scope] = prefix
+			}
+			literals = append(literals, prefix+" > "+item.title)
 		} else {
 			literals = append(literals, item.title)
 		}

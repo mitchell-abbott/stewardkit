@@ -89,7 +89,7 @@ func csIsTestAttrName(name string) bool {
 	return false
 }
 
-func csAttributeListHasTestAttr(tokens []Token, lbracketIdx, closeAfter int) bool {
+func csAttributeListHasTestAttr(tokens []Token, lbracketIdx, closeAfter int, dt *DelimTable) bool {
 	pos := lbracketIdx + 1
 	end := closeAfter - 1 // index of `]`
 	if pos >= end {
@@ -130,7 +130,7 @@ func csAttributeListHasTestAttr(tokens []Token, lbracketIdx, closeAfter int) boo
 
 		// Optional generic attribute args `<...>`
 		if pos < end && tokens[pos].Kind == TokPunct && tokens[pos].Value == "<" {
-			afterGen, ok := SkipAngleBrackets(tokens, pos)
+			afterGen, ok := SkipAngleWithTable(tokens, pos, dt)
 			if !ok || afterGen > end {
 				return false
 			}
@@ -139,7 +139,7 @@ func csAttributeListHasTestAttr(tokens []Token, lbracketIdx, closeAfter int) boo
 
 		// Optional constructor/named args `(...)`
 		if pos < end && tokens[pos].Kind == TokPunct && tokens[pos].Value == "(" {
-			afterArgs, ok := SkipBalanced(tokens, pos, "(", ")")
+			afterArgs, ok := dt.SkipBalanced(tokens, pos, "(")
 			if !ok || afterArgs > end {
 				return false
 			}
@@ -174,7 +174,10 @@ func csIsTypeDeclContext(tokens []Token, idx int) bool {
 	return false
 }
 
-func csFindTypeBodyBrace(tokens []Token, startIdx int) (int, bool) {
+func csFindTypeBodyBrace(tokens []Token, startIdx int, dt *DelimTable) (int, bool) {
+	if startIdx > dt.LastOpenBrace() {
+		return 0, false
+	}
 	total := len(tokens)
 	pos := startIdx
 	for pos < total {
@@ -186,27 +189,33 @@ func csFindTypeBodyBrace(tokens []Token, startIdx int) (int, bool) {
 			case ";", "}", "=", ")", "]":
 				return 0, false
 			case "(":
-				after, ok := SkipBalanced(tokens, pos, "(", ")")
+				after, ok := dt.SkipBalanced(tokens, pos, "(")
 				if !ok {
 					return 0, false
 				}
 				pos = after
 				continue
 			case "<":
-				after, ok := SkipAngleBrackets(tokens, pos)
+				after, ok := SkipAngleWithTable(tokens, pos, dt)
 				if !ok {
 					return 0, false
 				}
 				pos = after
 				continue
 			}
+		} else if tk.Kind == TokIdent &&
+			(csTypeKeywords[tk.Value] || tk.Value == "interface" || tk.Value == "enum" || tk.Value == "namespace") &&
+			pos > startIdx &&
+			tokens[pos-1].Kind == TokIdent &&
+			csTypeModifiers[tokens[pos-1].Value] {
+			return 0, false
 		}
 		pos++
 	}
 	return 0, false
 }
 
-func csScanMethodAfterTestAttr(tokens []Token, startIdx int) (string, bool, int) {
+func csScanMethodAfterTestAttr(tokens []Token, startIdx int, dt *DelimTable) (string, bool, int) {
 	total := len(tokens)
 	pos := startIdx
 
@@ -214,7 +223,7 @@ func csScanMethodAfterTestAttr(tokens []Token, startIdx int) (string, bool, int)
 	for pos < total {
 		tk := tokens[pos]
 		if tk.Kind == TokPunct && tk.Value == "[" {
-			afterAttr, ok := SkipBalanced(tokens, pos, "[", "]")
+			afterAttr, ok := dt.SkipBalanced(tokens, pos, "[")
 			if !ok {
 				return "", false, pos + 1
 			}
@@ -240,7 +249,7 @@ func csScanMethodAfterTestAttr(tokens []Token, startIdx int) (string, bool, int)
 			case "(":
 				// Handle C# tuple return types `(int a, string b)[?][[]...] MethodName(...)`
 				if !sawReturnType && !hasLastIdent {
-					if afterTuple, ok := SkipBalanced(tokens, pos, "(", ")"); ok {
+					if afterTuple, ok := dt.SkipBalanced(tokens, pos, "("); ok {
 						scan := afterTuple
 						for scan < total && tokens[scan].Kind == TokPunct {
 							if tokens[scan].Value == "?" {
@@ -248,7 +257,7 @@ func csScanMethodAfterTestAttr(tokens []Token, startIdx int) (string, bool, int)
 								continue
 							}
 							if tokens[scan].Value == "[" {
-								afterArr, okArr := SkipBalanced(tokens, scan, "[", "]")
+								afterArr, okArr := dt.SkipBalanced(tokens, scan, "[")
 								if !okArr {
 									return "", false, pos + 1
 								}
@@ -267,7 +276,7 @@ func csScanMethodAfterTestAttr(tokens []Token, startIdx int) (string, bool, int)
 					return "", false, pos
 				}
 				if hasLastIdent && sawReturnType && !afterDotOrColon {
-					if afterParams, ok := SkipBalanced(tokens, pos, "(", ")"); ok {
+					if afterParams, ok := dt.SkipBalanced(tokens, pos, "("); ok {
 						return lastIdent, true, afterParams
 					}
 					return lastIdent, true, pos + 1
@@ -276,14 +285,14 @@ func csScanMethodAfterTestAttr(tokens []Token, startIdx int) (string, bool, int)
 			case "{", "}", ";", "=":
 				return "", false, pos
 			case "<":
-				afterGen, ok := SkipAngleBrackets(tokens, pos)
+				afterGen, ok := SkipAngleWithTable(tokens, pos, dt)
 				if !ok {
 					return "", false, pos + 1
 				}
 				if afterGen < total &&
 					tokens[afterGen].Kind == TokPunct && tokens[afterGen].Value == "(" &&
 					hasLastIdent && sawReturnType {
-					if afterParams, okP := SkipBalanced(tokens, afterGen, "(", ")"); okP {
+					if afterParams, okP := dt.SkipBalanced(tokens, afterGen, "("); okP {
 						return lastIdent, true, afterParams
 					}
 					return lastIdent, true, afterGen + 1
@@ -292,7 +301,7 @@ func csScanMethodAfterTestAttr(tokens []Token, startIdx int) (string, bool, int)
 				pos = afterGen
 				continue
 			case "[":
-				afterArr, ok := SkipBalanced(tokens, pos, "[", "]")
+				afterArr, ok := dt.SkipBalanced(tokens, pos, "[")
 				if !ok {
 					return "", false, pos + 1
 				}
@@ -358,6 +367,7 @@ func DiscoverCSharpTests(path string) (DiscoveredFileTests, error) {
 func DiscoverCSharpTestsSource(source string) DiscoveredFileTests {
 	tokens := TokenizeCFamily(source, csLexerConfig())
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
 	braceDepth := 0
 	var typeStack []csTypeEntry
@@ -407,7 +417,7 @@ func DiscoverCSharpTestsSource(source string) DiscoveredFileTests {
 				tokens[nameIdx].Kind == TokIdent &&
 				!csNonTypeNames[tokens[nameIdx].Value] {
 				tname := tokens[nameIdx].Value
-				if openBrace, ok := csFindTypeBodyBrace(tokens, nameIdx+1); ok {
+				if openBrace, ok := csFindTypeBodyBrace(tokens, nameIdx+1, dt); ok {
 					typeOpenBraces[openBrace] = tname
 				}
 				afterAttrList = false
@@ -418,14 +428,15 @@ func DiscoverCSharpTestsSource(source string) DiscoveredFileTests {
 
 		// Attribute list `[...]` (only at member/top-level depth, never array indexing `arr[i]`)
 		if tk.Kind == TokPunct && tk.Value == "[" {
-			if afterAttr, ok := SkipBalanced(tokens, i, "[", "]"); ok {
+			if afterAttr, ok := dt.SkipBalanced(tokens, i, "["); ok {
 				atMemberDepth := len(typeStack) == 0 || typeStack[len(typeStack)-1].depth == braceDepth
 				prevIsIndexing := !afterAttrList && i > 0 &&
 					(tokens[i-1].Kind == TokIdent ||
 						(tokens[i-1].Kind == TokPunct && (tokens[i-1].Value == ")" || tokens[i-1].Value == "]")))
 				if atMemberDepth && !prevIsIndexing {
-					if csAttributeListHasTestAttr(tokens, i, afterAttr) {
-						if methodName, foundMethod, nextPos := csScanMethodAfterTestAttr(tokens, afterAttr); foundMethod {
+					if csAttributeListHasTestAttr(tokens, i, afterAttr, dt) {
+						methodName, foundMethod, nextPos := csScanMethodAfterTestAttr(tokens, afterAttr, dt)
+						if foundMethod {
 							if len(typeStack) > 0 {
 								parts := make([]string, 0, len(typeStack)+1)
 								for _, entry := range typeStack {
@@ -436,6 +447,11 @@ func DiscoverCSharpTestsSource(source string) DiscoveredFileTests {
 							} else {
 								found = append(found, methodName)
 							}
+							afterAttrList = false
+							i = nextPos
+							continue
+						}
+						if nextPos > afterAttr {
 							afterAttrList = false
 							i = nextPos
 							continue

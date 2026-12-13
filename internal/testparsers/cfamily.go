@@ -320,16 +320,31 @@ func tryRustRawString(source string, start int) (endPos int, body string, newlin
 	}
 
 	hashes := p - hashStart
-	closing := `"` + strings.Repeat("#", hashes)
 	bodyStart := p + 1
-	rel := strings.Index(source[bodyStart:], closing)
-	if rel == -1 {
-		body = source[bodyStart:]
-		return n, body, strings.Count(body, "\n"), true
+	j := bodyStart
+	for j < n {
+		rel := strings.IndexByte(source[j:], '"')
+		if rel == -1 {
+			body = source[bodyStart:]
+			return n, body, strings.Count(body, "\n"), true
+		}
+		qPos := j + rel
+		if hashes == 0 {
+			body = source[bodyStart:qPos]
+			return qPos + 1, body, strings.Count(body, "\n"), true
+		}
+		k := qPos + 1
+		for k < n && source[k] == '#' {
+			k++
+		}
+		if k-(qPos+1) >= hashes {
+			body = source[bodyStart:qPos]
+			return qPos + 1 + hashes, body, strings.Count(body, "\n"), true
+		}
+		j = k
 	}
-	end := bodyStart + rel
-	body = source[bodyStart:end]
-	return end + len(closing), body, strings.Count(body, "\n"), true
+	body = source[bodyStart:]
+	return n, body, strings.Count(body, "\n"), true
 }
 
 func tryPHPHeredoc(source string, start int) (endPos int, body string, newlines int, isNowdoc bool, ok bool) {
@@ -517,350 +532,136 @@ func scanEscapedQuote(source string, start int, quote byte) (int, string, int) {
 	return n, source[start+1 : n], newlines
 }
 
-func scanSwiftExtendedString(source string, start int, cfg LexerConfig) (int, string, int, bool) {
+// cfLexerState caches failed homogeneous delimiter-run boundaries so adversarial
+// runs such as ####... (Swift) or $$$$... (C#) are scanned in O(N) total time.
+type cfLexerState struct {
+	failedSwiftHashStart    int
+	failedSwiftHashEnd      int
+	failedCSharpDollarStart int
+	failedCSharpDollarEnd   int
+}
+
+type cfScanFrameKind uint8
+
+const (
+	cfFrameInterp cfScanFrameKind = iota
+	cfFrameSwiftExtended
+	cfFrameCSharpRaw
+	cfFrameCSharpVerbatim
+	cfFrameCSharpInterp
+	cfFrameTripleQuote
+	cfFrameDoubleQuote
+	cfFrameDart
+	cfFrameScala
+)
+
+type cfScanFrame struct {
+	kind           cfScanFrameKind
+	openDelim      byte // cfFrameInterp
+	closeDelim     byte // cfFrameInterp
+	depth          int  // cfFrameInterp
+	hashes         int  // cfFrameSwiftExtended
+	qCount         int  // cfFrameCSharpRaw
+	dollarCount    int  // cfFrameCSharpRaw
+	quote          byte // cfFrameDart
+	isTriple       bool // cfFrameSwiftExtended, cfFrameDart, cfFrameScala
+	isRaw          bool // cfFrameTripleQuote, cfFrameScala
+	isInterpolated bool // cfFrameCSharpVerbatim
+	bodyStart      int
+	hasPHPInterp   bool // cfFrameDoubleQuote
+	isDynamic      bool // cfFrameDart, cfFrameScala
+}
+
+func cfMatchSwiftExtendedHeader(source string, start int, st *cfLexerState) (bodyStart, hashes int, isTriple, ok bool) {
+	if st != nil && start >= st.failedSwiftHashStart && start < st.failedSwiftHashEnd {
+		return 0, 0, false, false
+	}
 	n := len(source)
 	p := start
 	for p < n && source[p] == '#' {
 		p++
 	}
-	hashes := p - start
+	hashes = p - start
 	if hashes == 0 || p >= n || source[p] != '"' {
-		return 0, "", 0, false
+		if st != nil && p > start {
+			st.failedSwiftHashStart = start
+			st.failedSwiftHashEnd = p
+		}
+		return 0, 0, false, false
 	}
-
-	escPrefix := `\` + strings.Repeat("#", hashes)
-	interpPrefix := escPrefix + "("
-	if strings.HasPrefix(source[p:], `"""`) {
-		closing := `"""` + strings.Repeat("#", hashes)
-		j := p + 3
-		newlines := 0
-		for j < n {
-			if cfg.SwiftInterpolatedStrings && strings.HasPrefix(source[j:], interpPrefix) {
-				var added int
-				j, added = scanInterpolationExpr(source, j+len(interpPrefix), '(', ')', cfg, 1)
-				newlines += added
-				continue
-			}
-			if strings.HasPrefix(source[j:], escPrefix) {
-				if j+len(escPrefix) < n && source[j+len(escPrefix)] == '\n' {
-					newlines++
-				}
-				j = nextRuneEnd(source, j+len(escPrefix))
-				continue
-			}
-			if strings.HasPrefix(source[j:], closing) {
-				return j + len(closing), source[p+3 : j], newlines, true
-			}
-			if source[j] == '\n' {
-				newlines++
-			}
-			j++
-		}
-		return n, source[p+3:], newlines, true
+	if p+2 < n && source[p+1] == '"' && source[p+2] == '"' {
+		return p + 3, hashes, true, true
 	}
-
-	closing := `"` + strings.Repeat("#", hashes)
-	j := p + 1
-	newlines := 0
-	for j < n {
-		if cfg.SwiftInterpolatedStrings && strings.HasPrefix(source[j:], interpPrefix) {
-			var added int
-			j, added = scanInterpolationExpr(source, j+len(interpPrefix), '(', ')', cfg, 1)
-			newlines += added
-			continue
-		}
-		if strings.HasPrefix(source[j:], escPrefix) {
-			if j+len(escPrefix) < n && source[j+len(escPrefix)] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+len(escPrefix))
-			continue
-		}
-		if strings.HasPrefix(source[j:], closing) {
-			return j + len(closing), source[p+1 : j], newlines, true
-		}
-		if source[j] == '\n' {
-			return j + 1, source[p+1 : j], newlines + 1, true
-		}
-		j++
-	}
-	return n, source[p+1:], newlines, true
+	return p + 1, hashes, false, true
 }
 
-func scanCSharpRawString(source string, start int, cfg LexerConfig) (int, string, int, bool) {
+func cfMatchCSharpRawHeader(source string, start int, st *cfLexerState) (bodyStart, dollarCount, qCount int, ok bool) {
 	n := len(source)
+	if start >= n {
+		return 0, 0, 0, false
+	}
+	if st != nil && source[start] == '$' && start >= st.failedCSharpDollarStart && start < st.failedCSharpDollarEnd {
+		return 0, 0, 0, false
+	}
 	p := start
 	for p < n && source[p] == '$' {
 		p++
 	}
-	dollarCount := p - start
-	qStart := p
+	dollarEnd := p
+	dollarCount = dollarEnd - start
 	for p < n && source[p] == '"' {
 		p++
 	}
-	qCount := p - qStart
+	qCount = p - dollarEnd
 	if qCount < 3 {
-		return 0, "", 0, false
+		if st != nil && dollarEnd > start {
+			st.failedCSharpDollarStart = start
+			st.failedCSharpDollarEnd = dollarEnd
+		}
+		return 0, 0, 0, false
 	}
+	return p, dollarCount, qCount, true
+}
 
-	closing := strings.Repeat(`"`, qCount)
-	if dollarCount == 0 || !cfg.CSharpInterpolatedStrings {
-		rel := strings.Index(source[p:], closing)
+func cfScanCSharpRawNonInterp(source string, bodyStart, qCount int) (int, string, int) {
+	n := len(source)
+	j := bodyStart
+	for j < n {
+		rel := strings.IndexByte(source[j:], '"')
 		if rel == -1 {
-			body := source[p:]
-			return n, body, strings.Count(body, "\n"), true
+			body := source[bodyStart:]
+			return n, body, strings.Count(body, "\n")
 		}
-		end := p + rel
-		body := source[p:end]
-		return end + qCount, body, strings.Count(body, "\n"), true
+		qPos := j + rel
+		runEnd := qPos
+		for runEnd < n && source[runEnd] == '"' {
+			runEnd++
+		}
+		if runEnd-qPos >= qCount {
+			body := source[bodyStart:qPos]
+			return qPos + qCount, body, strings.Count(body, "\n")
+		}
+		j = runEnd
 	}
-
-	j := p
-	newlines := 0
-	for j < n {
-		if strings.HasPrefix(source[j:], closing) {
-			return j + qCount, source[p:j], newlines, true
-		}
-		if source[j] == '{' {
-			braceEnd := j
-			for braceEnd < n && source[braceEnd] == '{' {
-				braceEnd++
-			}
-			runLen := braceEnd - j
-			if runLen >= dollarCount {
-				var added int
-				j, added = scanInterpolationExpr(source, braceEnd, '{', '}', cfg, dollarCount)
-				newlines += added
-				continue
-			}
-			j = braceEnd
-			continue
-		}
-		if source[j] == '\n' {
-			newlines++
-		}
-		j++
-	}
-	return n, source[p:], newlines, true
+	body := source[bodyStart:]
+	return n, body, strings.Count(body, "\n")
 }
 
-func scanCSharpVerbatimString(source string, start int, cfg LexerConfig) (int, string, int, bool) {
-	var quotePos int
-	isInterpolated := false
+func cfMatchCSharpVerbatimHeader(source string, start int, cfg LexerConfig) (bodyStart int, isInterpolated, ok bool) {
 	if strings.HasPrefix(source[start:], `@"`) {
-		quotePos = start + 1
-	} else if strings.HasPrefix(source[start:], `$@"`) || strings.HasPrefix(source[start:], `@$"`) {
-		quotePos = start + 2
-		isInterpolated = cfg.CSharpInterpolatedStrings
-	} else {
-		return 0, "", 0, false
+		return start + 2, false, true
 	}
-
-	n := len(source)
-	j := quotePos + 1
-	newlines := 0
-	var out strings.Builder
-	for j < n {
-		c := source[j]
-		if c == '"' {
-			if j+1 < n && source[j+1] == '"' {
-				out.WriteByte('"')
-				j += 2
-				continue
-			}
-			return j + 1, out.String(), newlines, true
-		}
-		if isInterpolated && c == '{' {
-			if j+1 < n && source[j+1] == '{' {
-				out.WriteString("{{")
-				j += 2
-				continue
-			}
-			exprEnd, added := scanInterpolationExpr(source, j+1, '{', '}', cfg, 1)
-			out.WriteString(source[j:exprEnd])
-			newlines += added
-			j = exprEnd
-			continue
-		}
-		if isInterpolated && c == '}' && j+1 < n && source[j+1] == '}' {
-			out.WriteString("}}")
-			j += 2
-			continue
-		}
-		if c == '\n' {
-			newlines++
-		}
-		out.WriteByte(c)
-		j++
+	if strings.HasPrefix(source[start:], `$@"`) || strings.HasPrefix(source[start:], `@$"`) {
+		return start + 3, cfg.CSharpInterpolatedStrings, true
 	}
-	return n, out.String(), newlines, true
+	return 0, false, false
 }
 
-func scanCSharpInterpolatedString(source string, start int, cfg LexerConfig) (int, string, int, bool) {
+func cfMatchCSharpInterpHeader(source string, start int) (int, bool) {
 	if !strings.HasPrefix(source[start:], `$"`) || strings.HasPrefix(source[start:], `$"""`) {
-		return 0, "", 0, false
+		return 0, false
 	}
-	n := len(source)
-	j := start + 2
-	newlines := 0
-	for j < n {
-		c := source[j]
-		if c == '\\' {
-			if j+1 < n && source[j+1] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if c == '"' {
-			return j + 1, source[start+2 : j], newlines, true
-		}
-		if c == '{' {
-			if j+1 < n && source[j+1] == '{' {
-				j += 2
-				continue
-			}
-			var added int
-			j, added = scanInterpolationExpr(source, j+1, '{', '}', cfg, 1)
-			newlines += added
-			continue
-		}
-		if c == '}' && j+1 < n && source[j+1] == '}' {
-			j += 2
-			continue
-		}
-		if c == '\n' {
-			newlines++
-		}
-		j++
-	}
-	return n, source[start+2:], newlines, true
-}
-
-func scanTripleQuoteString(source string, start int, cfg LexerConfig) (int, string, int, bool) {
-	if !strings.HasPrefix(source[start:], `"""`) {
-		return 0, "", 0, false
-	}
-	n := len(source)
-	j := start + 3
-	newlines := 0
-
-	if cfg.TripleQuoteRaw {
-		for j < n {
-			if cfg.KotlinInterpolatedStrings && strings.HasPrefix(source[j:], "${") {
-				var added int
-				j, added = scanInterpolationExpr(source, j+2, '{', '}', cfg, 1)
-				newlines += added
-				continue
-			}
-			if strings.HasPrefix(source[j:], `"""`) {
-				runEnd := j + 3
-				for runEnd < n && source[runEnd] == '"' {
-					runEnd++
-				}
-				return runEnd, source[start+3 : runEnd-3], newlines, true
-			}
-			if source[j] == '\n' {
-				newlines++
-			}
-			j++
-		}
-		return n, source[start+3:], newlines, true
-	}
-
-	for j < n {
-		c := source[j]
-		if cfg.SwiftInterpolatedStrings && c == '\\' && j+1 < n && source[j+1] == '(' {
-			var added int
-			j, added = scanInterpolationExpr(source, j+2, '(', ')', cfg, 1)
-			newlines += added
-			continue
-		}
-		if c == '\\' {
-			if j+1 < n && source[j+1] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if strings.HasPrefix(source[j:], `"""`) {
-			return j + 3, source[start+3 : j], newlines, true
-		}
-		if c == '\n' {
-			newlines++
-		}
-		j++
-	}
-	return n, source[start+3:], newlines, true
-}
-
-func scanDoubleQuotedString(source string, start int, cfg LexerConfig) (int, string, int, bool) {
-	if !(cfg.KotlinInterpolatedStrings || cfg.SwiftInterpolatedStrings || cfg.PHPInterpolatedStrings) {
-		endPos, rawBody, nlCount := scanEscapedQuote(source, start, '"')
-		isPHPDyn := cfg.PHPHeredoc && hasPHPInterpolation(rawBody)
-		return endPos, rawBody, nlCount, isPHPDyn
-	}
-
-	n := len(source)
-	j := start + 1
-	newlines := 0
-	hasPHPInterp := false
-
-	for j < n {
-		c := source[j]
-		if cfg.SwiftInterpolatedStrings && c == '\\' && j+1 < n && source[j+1] == '(' {
-			var added int
-			j, added = scanInterpolationExpr(source, j+2, '(', ')', cfg, 1)
-			newlines += added
-			continue
-		}
-		if c == '\\' {
-			if j+1 < n && source[j+1] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if c == '"' {
-			return j + 1, source[start+1 : j], newlines, hasPHPInterp
-		}
-		if cfg.KotlinInterpolatedStrings && c == '$' && j+1 < n && source[j+1] == '{' {
-			var added int
-			j, added = scanInterpolationExpr(source, j+2, '{', '}', cfg, 1)
-			newlines += added
-			continue
-		}
-		if cfg.PHPInterpolatedStrings {
-			if c == '{' && j+1 < n && source[j+1] == '$' {
-				hasPHPInterp = true
-				var added int
-				j, added = scanInterpolationExpr(source, j+1, '{', '}', cfg, 1)
-				newlines += added
-				continue
-			}
-			if c == '$' && j+1 < n && source[j+1] == '{' {
-				hasPHPInterp = true
-				var added int
-				j, added = scanInterpolationExpr(source, j+2, '{', '}', cfg, 1)
-				newlines += added
-				continue
-			}
-			if c == '$' && j+1 < n {
-				alpha, _ := runeAtAlpha(source, j+1)
-				if alpha || source[j+1] == '_' {
-					hasPHPInterp = true
-					j++
-					continue
-				}
-			}
-		}
-		if c == '\n' {
-			newlines++
-		}
-		j++
-	}
-
-	return n, source[start+1 : n], newlines, hasPHPInterp
+	return start + 2, true
 }
 
 func tryCPPRawString(source string, start int) (int, string, int, bool) {
@@ -902,124 +703,73 @@ func tryCPPRawString(source string, start int) (int, string, int, bool) {
 	return end + len(closing), body, strings.Count(body, "\n"), true
 }
 
-func scanDartString(source string, start int, cfg LexerConfig) (endPos int, tokKind, val string, newlines int, ok bool) {
+func cfScanDartRawString(source string, start int) (int, string, int, bool) {
 	n := len(source)
-	ch := source[start]
-
-	// Raw strings: r'''...''', r"""...""", r'...', r"..."
-	if ch == 'r' && start+1 < n && (source[start+1] == '\'' || source[start+1] == '"') {
-		q := source[start+1]
-		triple := strings.Repeat(string(q), 3)
-		if strings.HasPrefix(source[start+1:], triple) {
-			bodyStart := start + 4
-			rel := strings.Index(source[bodyStart:], triple)
-			if rel == -1 {
-				body := source[bodyStart:]
-				return n, TokRawString, body, strings.Count(body, "\n"), true
-			}
-			runEnd := bodyStart + rel + 3
-			for runEnd < n && source[runEnd] == q {
-				runEnd++
-			}
-			body := source[bodyStart : runEnd-3]
-			return runEnd, TokRawString, body, strings.Count(body, "\n"), true
-		}
-		bodyStart := start + 2
-		j := bodyStart
-		for j < n && source[j] != q && source[j] != '\n' {
-			j++
-		}
-		if j < n && source[j] == q {
-			return j + 1, TokRawString, source[bodyStart:j], 0, true
-		}
-		if j < n && source[j] == '\n' {
-			return j + 1, TokRawString, source[bodyStart:j], 1, true
-		}
-		return n, TokRawString, source[bodyStart:n], 0, true
+	if start+1 >= n || source[start] != 'r' {
+		return 0, "", 0, false
 	}
-
-	if ch != '\'' && ch != '"' {
-		return 0, "", "", 0, false
+	q := source[start+1]
+	if q != '\'' && q != '"' {
+		return 0, "", 0, false
 	}
-
-	q := ch
-	triple := strings.Repeat(string(q), 3)
-	isTriple := strings.HasPrefix(source[start:], triple)
-	bodyStart := start + 1
-	if isTriple {
-		bodyStart = start + 3
+	triple := `'''`
+	if q == '"' {
+		triple = `"""`
 	}
+	if strings.HasPrefix(source[start+1:], triple) {
+		bodyStart := start + 4
+		rel := strings.Index(source[bodyStart:], triple)
+		if rel == -1 {
+			body := source[bodyStart:]
+			return n, body, strings.Count(body, "\n"), true
+		}
+		runEnd := bodyStart + rel + 3
+		for runEnd < n && source[runEnd] == q {
+			runEnd++
+		}
+		body := source[bodyStart : runEnd-3]
+		return runEnd, body, strings.Count(body, "\n"), true
+	}
+	bodyStart := start + 2
 	j := bodyStart
-	newlines = 0
-	isDynamic := false
-
-	for j < n {
-		c := source[j]
-		if c == '\\' {
-			if j+1 < n && source[j+1] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if isTriple && strings.HasPrefix(source[j:], triple) {
-			runEnd := j + 3
-			for runEnd < n && source[runEnd] == q {
-				runEnd++
-			}
-			rawBody := source[bodyStart : runEnd-3]
-			if isDynamic {
-				return runEnd, TokTemplateDynamic, rawBody, newlines, true
-			}
-			return runEnd, TokString, DecodeCString(rawBody), newlines, true
-		}
-		if !isTriple && c == q {
-			rawBody := source[bodyStart:j]
-			if isDynamic {
-				return j + 1, TokTemplateDynamic, rawBody, newlines, true
-			}
-			return j + 1, TokString, DecodeCString(rawBody), newlines, true
-		}
-		if c == '$' && j+1 < n {
-			nxt := source[j+1]
-			if nxt == '{' {
-				isDynamic = true
-				var added int
-				j, added = scanInterpolationExpr(source, j+2, '{', '}', cfg, 1)
-				newlines += added
-				continue
-			}
-			alpha, _ := runeAtAlpha(source, j+1)
-			if alpha || nxt == '_' {
-				isDynamic = true
-				j++
-				continue
-			}
-		}
-		if c == '\n' {
-			newlines++
-		}
+	for j < n && source[j] != q && source[j] != '\n' {
 		j++
 	}
-
-	rawBody := source[bodyStart:n]
-	if isDynamic {
-		return n, TokTemplateDynamic, rawBody, newlines, true
+	if j < n && source[j] == q {
+		return j + 1, source[bodyStart:j], 0, true
 	}
-	return n, TokString, DecodeCString(rawBody), newlines, true
+	if j < n && source[j] == '\n' {
+		return j + 1, source[bodyStart:j], 1, true
+	}
+	return n, source[bodyStart:n], 0, true
 }
 
-func scanScalaInterpolatedString(source string, start int, cfg LexerConfig) (endPos int, tokKind, val string, newlines int, ok bool) {
+func cfMatchDartInterpHeader(source string, start int) (bodyStart int, quote byte, isTriple, ok bool) {
 	n := len(source)
 	if start >= n {
-		return 0, "", "", 0, false
+		return 0, 0, false, false
+	}
+	q := source[start]
+	if q != '\'' && q != '"' {
+		return 0, 0, false, false
+	}
+	if start+2 < n && source[start+1] == q && source[start+2] == q {
+		return start + 3, q, true, true
+	}
+	return start + 1, q, false, true
+}
+
+func cfMatchScalaInterpHeader(source string, start int) (bodyStart int, isTriple, isRaw, ok bool) {
+	n := len(source)
+	if start >= n {
+		return 0, false, false, false
 	}
 	alpha, sz := runeAtAlpha(source, start)
 	if !alpha && source[start] != '_' {
-		return 0, "", "", 0, false
+		return 0, false, false, false
 	}
 	if prevIsIdentChar(source, start) {
-		return 0, "", "", 0, false
+		return 0, false, false, false
 	}
 	p := start + sz
 	for p < n {
@@ -1034,261 +784,848 @@ func scanScalaInterpolatedString(source string, start int, cfg LexerConfig) (end
 		p += step
 	}
 	if p >= n || source[p] != '"' {
-		return 0, "", "", 0, false
+		return 0, false, false, false
 	}
 	ident := source[start:p]
 	if scalaControlKeywords[ident] {
-		return 0, "", "", 0, false
+		return 0, false, false, false
 	}
-
-	isRaw := ident == "raw"
-	quotePos := p
-	isTriple := strings.HasPrefix(source[quotePos:], `"""`)
-	bodyStart := quotePos + 1
-	if isTriple {
-		bodyStart = quotePos + 3
+	isRaw = ident == "raw"
+	if p+2 < n && source[p+1] == '"' && source[p+2] == '"' {
+		return p + 3, true, isRaw, true
 	}
-	j := bodyStart
-	newlines = 0
-	isDynamic := false
-
-	for j < n {
-		c := source[j]
-		if !isTriple && c == '\\' {
-			if j+1 < n && source[j+1] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if isTriple && strings.HasPrefix(source[j:], `"""`) {
-			runEnd := j + 3
-			for runEnd < n && source[runEnd] == '"' {
-				runEnd++
-			}
-			rawBody := source[bodyStart : runEnd-3]
-			if isDynamic {
-				return runEnd, TokTemplateDynamic, rawBody, newlines, true
-			}
-			return runEnd, TokRawString, rawBody, newlines, true
-		}
-		if !isTriple && c == '"' {
-			rawBody := source[bodyStart:j]
-			if isDynamic {
-				return j + 1, TokTemplateDynamic, rawBody, newlines, true
-			}
-			if isRaw {
-				return j + 1, TokString, rawBody, newlines, true
-			}
-			return j + 1, TokString, DecodeCString(rawBody), newlines, true
-		}
-		if c == '$' && j+1 < n {
-			nxt := source[j+1]
-			if nxt == '$' {
-				j += 2
-				continue
-			}
-			if nxt == '{' {
-				isDynamic = true
-				var added int
-				j, added = scanInterpolationExpr(source, j+2, '{', '}', cfg, 1)
-				newlines += added
-				continue
-			}
-			a, _ := runeAtAlpha(source, j+1)
-			if a || nxt == '_' {
-				isDynamic = true
-				j++
-				continue
-			}
-		}
-		if c == '\n' {
-			newlines++
-		}
-		j++
-	}
-
-	rawBody := source[bodyStart:n]
-	if isDynamic {
-		return n, TokTemplateDynamic, rawBody, newlines, true
-	}
-	if isTriple {
-		return n, TokRawString, rawBody, newlines, true
-	}
-	if isRaw {
-		return n, TokString, rawBody, newlines, true
-	}
-	return n, TokString, DecodeCString(rawBody), newlines, true
+	return p + 1, false, isRaw, true
 }
 
-func tryScanNestedString(source string, start int, cfg LexerConfig) (int, int, bool) {
+func cfTryEnterNestedString(
+	source string,
+	start int,
+	cfg LexerConfig,
+	st *cfLexerState,
+) (nextPos, addedNL int, frame cfScanFrame, push, handled bool) {
+	n := len(source)
 	ch := source[start]
 
 	if cfg.DartStrings && (ch == 'r' || ch == '\'' || ch == '"') {
-		if endPos, _, _, nlCount, ok := scanDartString(source, start, cfg); ok {
-			return endPos, nlCount, true
+		if ch == 'r' {
+			if endPos, _, nlCount, ok := cfScanDartRawString(source, start); ok {
+				return endPos, nlCount, cfScanFrame{}, false, true
+			}
+		} else if bodyStart, q, isTriple, ok := cfMatchDartInterpHeader(source, start); ok {
+			return bodyStart, 0, cfScanFrame{
+				kind:      cfFrameDart,
+				quote:     q,
+				isTriple:  isTriple,
+				bodyStart: bodyStart,
+			}, true, true
 		}
 	}
 
 	if cfg.ScalaStrings {
 		alpha, _ := runeAtAlpha(source, start)
 		if alpha || ch == '_' {
-			if endPos, _, _, nlCount, ok := scanScalaInterpolatedString(source, start, cfg); ok {
-				return endPos, nlCount, true
+			if bodyStart, isTriple, isRaw, ok := cfMatchScalaInterpHeader(source, start); ok {
+				return bodyStart, 0, cfScanFrame{
+					kind:      cfFrameScala,
+					isTriple:  isTriple,
+					isRaw:     isRaw,
+					bodyStart: bodyStart,
+				}, true, true
 			}
 		}
 	}
 
 	if cfg.BacktickIdentifiers && ch == '`' {
-		relEnd := strings.IndexByte(source[start+1:], '`')
-		relNL := strings.IndexByte(source[start+1:], '\n')
-		if relEnd != -1 && (relNL == -1 || relEnd < relNL) {
-			return start + 1 + relEnd + 1, 0, true
+		lineEnd := n
+		if relNL := strings.IndexByte(source[start+1:], '\n'); relNL != -1 {
+			lineEnd = start + 1 + relNL
+		}
+		if relEnd := strings.IndexByte(source[start+1:lineEnd], '`'); relEnd != -1 {
+			return start + 1 + relEnd + 1, 0, cfScanFrame{}, false, true
 		}
 	}
 
 	if cfg.SwiftExtendedStrings && ch == '#' {
-		if endPos, _, nlCount, ok := scanSwiftExtendedString(source, start, cfg); ok {
-			return endPos, nlCount, true
+		if bodyStart, hashes, isTriple, ok := cfMatchSwiftExtendedHeader(source, start, st); ok {
+			return bodyStart, 0, cfScanFrame{
+				kind:      cfFrameSwiftExtended,
+				hashes:    hashes,
+				isTriple:  isTriple,
+				bodyStart: bodyStart,
+			}, true, true
 		}
 	}
 
 	if cfg.CSharpRawStrings && (ch == '"' || ch == '$') {
-		if endPos, _, nlCount, ok := scanCSharpRawString(source, start, cfg); ok {
-			return endPos, nlCount, true
+		if bodyStart, dollarCount, qCount, ok := cfMatchCSharpRawHeader(source, start, st); ok {
+			if dollarCount == 0 || !cfg.CSharpInterpolatedStrings {
+				endPos, _, nlCount := cfScanCSharpRawNonInterp(source, bodyStart, qCount)
+				return endPos, nlCount, cfScanFrame{}, false, true
+			}
+			return bodyStart, 0, cfScanFrame{
+				kind:        cfFrameCSharpRaw,
+				qCount:      qCount,
+				dollarCount: dollarCount,
+				bodyStart:   bodyStart,
+			}, true, true
 		}
 	}
 
 	if cfg.CSharpVerbatimStrings && (ch == '@' || ch == '$') {
-		if endPos, _, nlCount, ok := scanCSharpVerbatimString(source, start, cfg); ok {
-			return endPos, nlCount, true
+		if bodyStart, isInterp, ok := cfMatchCSharpVerbatimHeader(source, start, cfg); ok {
+			return bodyStart, 0, cfScanFrame{
+				kind:           cfFrameCSharpVerbatim,
+				isInterpolated: isInterp,
+				bodyStart:      bodyStart,
+			}, true, true
 		}
 	}
 
 	if cfg.CSharpInterpolatedStrings && ch == '$' {
-		if endPos, _, nlCount, ok := scanCSharpInterpolatedString(source, start, cfg); ok {
-			return endPos, nlCount, true
+		if bodyStart, ok := cfMatchCSharpInterpHeader(source, start); ok {
+			return bodyStart, 0, cfScanFrame{
+				kind:      cfFrameCSharpInterp,
+				bodyStart: bodyStart,
+			}, true, true
 		}
 	}
 
-	if cfg.TripleQuoteStrings && ch == '"' && strings.HasPrefix(source[start:], `"""`) {
-		if endPos, _, nlCount, ok := scanTripleQuoteString(source, start, cfg); ok {
-			return endPos, nlCount, true
-		}
+	if cfg.TripleQuoteStrings && ch == '"' && start+2 < n && source[start+1] == '"' && source[start+2] == '"' {
+		return start + 3, 0, cfScanFrame{
+			kind:      cfFrameTripleQuote,
+			isRaw:     cfg.TripleQuoteRaw,
+			bodyStart: start + 3,
+		}, true, true
 	}
 
 	if cfg.RustCharAndLifetimes && ch == '\'' {
 		if charEnd, ok := MatchRustCharLiteral(source, start); ok {
-			return charEnd, 0, true
+			return charEnd, 0, cfScanFrame{}, false, true
 		}
 	}
 
 	if ch == '"' {
-		endPos, _, nlCount, _ := scanDoubleQuotedString(source, start, cfg)
-		return endPos, nlCount, true
+		if !(cfg.KotlinInterpolatedStrings || cfg.SwiftInterpolatedStrings || cfg.PHPInterpolatedStrings) {
+			endPos, _, nlCount := scanEscapedQuote(source, start, '"')
+			return endPos, nlCount, cfScanFrame{}, false, true
+		}
+		return start + 1, 0, cfScanFrame{
+			kind:      cfFrameDoubleQuote,
+			bodyStart: start + 1,
+		}, true, true
 	}
 
 	if cfg.SingleQuoteStrings && ch == '\'' {
 		if cfg.PHPSingleQuoteEscapes {
 			endPos, _, nlCount := scanPHPSingleQuote(source, start)
-			return endPos, nlCount, true
+			return endPos, nlCount, cfScanFrame{}, false, true
 		}
 		endPos, _, nlCount := scanEscapedQuote(source, start, '\'')
-		return endPos, nlCount, true
+		return endPos, nlCount, cfScanFrame{}, false, true
 	}
 
-	return 0, 0, false
+	return 0, 0, cfScanFrame{}, false, false
 }
 
-func scanInterpolationExpr(source string, start int, openDelim, closeDelim byte, cfg LexerConfig, initialDepth int) (int, int) {
+// cfRunStringStack iteratively scans any C-family string literal and arbitrarily
+// nested interpolation expressions using an explicit heap stack in strictly O(N)
+// time and O(1) call-stack depth.
+func cfRunStringStack(
+	source string,
+	startPos int,
+	root cfScanFrame,
+	cfg LexerConfig,
+	st *cfLexerState,
+) (endPos, bodyEnd, newlines int, outRoot cfScanFrame, verbatimVal string) {
 	n := len(source)
-	j := start
-	depth := initialDepth
-	newlines := 0
+	j := startPos
+	stack := make([]cfScanFrame, 1, 8)
+	stack[0] = root
+	outerBodyEnd := n
+	outerVerbatim := root.kind == cfFrameCSharpVerbatim
+	outerVerbatimInterpStart := -1
+	var verbatimOut strings.Builder
 
-	for j < n && depth > 0 {
-		c := source[j]
-		if c == '\n' {
-			newlines++
-			j++
-			continue
+	pop := func(closedBodyEnd int) {
+		if len(stack) == 1 {
+			outerBodyEnd = closedBodyEnd
+			outRoot = stack[0]
+			stack = stack[:0]
+			return
 		}
+		stack = stack[:len(stack)-1]
+		if outerVerbatim && len(stack) == 1 && outerVerbatimInterpStart >= 0 {
+			verbatimOut.WriteString(source[outerVerbatimInterpStart:j])
+			outerVerbatimInterpStart = -1
+		}
+	}
 
-		// Line comment // ...
-		if c == '/' && j+1 < n && source[j+1] == '/' {
-			relNL := strings.IndexByte(source[j+2:], '\n')
-			if relNL == -1 {
-				return n, newlines
+	for j < n && len(stack) > 0 {
+		top := len(stack) - 1
+		f := &stack[top]
+
+		switch f.kind {
+		case cfFrameInterp:
+			c := source[j]
+			if c == '\n' {
+				newlines++
+				j++
+				continue
 			}
-			newlines++
-			j = j + 2 + relNL + 1
-			continue
-		}
 
-		// Block comment /* ... */
-		if cfg.BlockComments && c == '/' && j+1 < n && source[j+1] == '*' {
-			if cfg.NestedBlockComments {
-				cdepth := 1
-				j += 2
-				for j < n && cdepth > 0 {
-					if source[j] == '/' && j+1 < n && source[j+1] == '*' {
-						cdepth++
-						j += 2
-					} else if source[j] == '*' && j+1 < n && source[j+1] == '/' {
-						cdepth--
-						j += 2
-					} else {
-						if source[j] == '\n' {
-							newlines++
+			// Line comment // ...
+			if c == '/' && j+1 < n && source[j+1] == '/' {
+				relNL := strings.IndexByte(source[j+2:], '\n')
+				if relNL == -1 {
+					j = n
+					continue
+				}
+				newlines++
+				j = j + 2 + relNL + 1
+				continue
+			}
+
+			// Block comment /* ... */
+			if cfg.BlockComments && c == '/' && j+1 < n && source[j+1] == '*' {
+				if cfg.NestedBlockComments {
+					cdepth := 1
+					j += 2
+					for j < n && cdepth > 0 {
+						if source[j] == '/' && j+1 < n && source[j+1] == '*' {
+							cdepth++
+							j += 2
+						} else if source[j] == '*' && j+1 < n && source[j+1] == '/' {
+							cdepth--
+							j += 2
+						} else {
+							if source[j] == '\n' {
+								newlines++
+							}
+							j++
 						}
-						j++
 					}
+					continue
+				}
+				relEnd := strings.Index(source[j+2:], "*/")
+				if relEnd == -1 {
+					newlines += strings.Count(source[j:], "\n")
+					j = n
+					continue
+				}
+				end := j + 2 + relEnd
+				newlines += strings.Count(source[j:end+2], "\n")
+				j = end + 2
+				continue
+			}
+
+			// PHP # line comment (preserving #[)
+			if cfg.HashLineComments && c == '#' && !(j+1 < n && source[j+1] == '[') {
+				relNL := strings.IndexByte(source[j+1:], '\n')
+				if relNL == -1 {
+					j = n
+					continue
+				}
+				newlines++
+				j = j + 1 + relNL + 1
+				continue
+			}
+
+			if nextPos, addedNL, nextFrame, shouldPush, handled := cfTryEnterNestedString(source, j, cfg, st); handled {
+				j = nextPos
+				newlines += addedNL
+				if shouldPush {
+					stack = append(stack, nextFrame)
 				}
 				continue
 			}
-			relEnd := strings.Index(source[j+2:], "*/")
-			if relEnd == -1 {
-				newlines += strings.Count(source[j:], "\n")
-				return n, newlines
+
+			if c == f.openDelim {
+				f.depth++
+				j++
+				continue
 			}
-			end := j + 2 + relEnd
-			newlines += strings.Count(source[j:end+2], "\n")
-			j = end + 2
-			continue
-		}
-
-		// PHP # line comment (preserving #[)
-		if cfg.HashLineComments && c == '#' && !(j+1 < n && source[j+1] == '[') {
-			relNL := strings.IndexByte(source[j+1:], '\n')
-			if relNL == -1 {
-				return n, newlines
+			if c == f.closeDelim {
+				f.depth--
+				j++
+				if f.depth == 0 {
+					pop(0)
+				}
+				continue
 			}
-			newlines++
-			j = j + 1 + relNL + 1
-			continue
-		}
-
-		if nextPos, addedNL, ok := tryScanNestedString(source, j, cfg); ok {
-			j = nextPos
-			newlines += addedNL
-			continue
-		}
-
-		if c == openDelim {
-			depth++
 			j++
-			continue
-		}
-		if c == closeDelim {
-			depth--
-			j++
-			continue
-		}
 
-		j++
+		case cfFrameSwiftExtended:
+			c := source[j]
+			if c == '\\' {
+				k := j + 1
+				for k < n && source[k] == '#' {
+					k++
+				}
+				runLen := k - (j + 1)
+				if cfg.SwiftInterpolatedStrings && runLen == f.hashes && k < n && source[k] == '(' {
+					j = k + 1
+					stack = append(stack, cfScanFrame{
+						kind:       cfFrameInterp,
+						openDelim:  '(',
+						closeDelim: ')',
+						depth:      1,
+					})
+					continue
+				}
+				if runLen >= f.hashes {
+					escPos := j + 1 + f.hashes
+					if escPos < n && source[escPos] == '\n' {
+						newlines++
+					}
+					j = nextRuneEnd(source, escPos)
+					continue
+				}
+				j = k
+				continue
+			}
+			if c == '"' {
+				if f.isTriple {
+					qEnd := j
+					for qEnd < n && source[qEnd] == '"' {
+						qEnd++
+					}
+					if qEnd-j >= 3 {
+						k := qEnd
+						for k < n && source[k] == '#' {
+							k++
+						}
+						if k-qEnd >= f.hashes {
+							j = qEnd + f.hashes
+							pop(qEnd - 3)
+							continue
+						}
+						j = k
+						continue
+					}
+					j = qEnd
+					continue
+				}
+				k := j + 1
+				for k < n && source[k] == '#' {
+					k++
+				}
+				if k-(j+1) >= f.hashes {
+					closeBodyEnd := j
+					j = j + 1 + f.hashes
+					pop(closeBodyEnd)
+					continue
+				}
+				j = k
+				continue
+			}
+			if c == '\n' {
+				newlines++
+				if !f.isTriple {
+					closeBodyEnd := j
+					j++
+					pop(closeBodyEnd)
+					continue
+				}
+			}
+			j++
+
+		case cfFrameCSharpRaw:
+			c := source[j]
+			if c == '"' {
+				runEnd := j
+				for runEnd < n && source[runEnd] == '"' {
+					runEnd++
+				}
+				if runEnd-j >= f.qCount {
+					closeBodyEnd := j
+					j += f.qCount
+					pop(closeBodyEnd)
+					continue
+				}
+				j = runEnd
+				continue
+			}
+			if c == '{' {
+				braceEnd := j
+				for braceEnd < n && source[braceEnd] == '{' {
+					braceEnd++
+				}
+				if braceEnd-j >= f.dollarCount {
+					dCount := f.dollarCount
+					j = braceEnd
+					stack = append(stack, cfScanFrame{
+						kind:       cfFrameInterp,
+						openDelim:  '{',
+						closeDelim: '}',
+						depth:      dCount,
+					})
+					continue
+				}
+				j = braceEnd
+				continue
+			}
+			if c == '\n' {
+				newlines++
+			}
+			j++
+
+		case cfFrameCSharpVerbatim:
+			c := source[j]
+			collect := outerVerbatim && top == 0
+			if c == '"' {
+				if j+1 < n && source[j+1] == '"' {
+					if collect {
+						verbatimOut.WriteByte('"')
+					}
+					j += 2
+					continue
+				}
+				closeBodyEnd := j
+				j++
+				pop(closeBodyEnd)
+				continue
+			}
+			if f.isInterpolated && c == '{' {
+				if j+1 < n && source[j+1] == '{' {
+					if collect {
+						verbatimOut.WriteString("{{")
+					}
+					j += 2
+					continue
+				}
+				if collect {
+					outerVerbatimInterpStart = j
+				}
+				j++
+				stack = append(stack, cfScanFrame{
+					kind:       cfFrameInterp,
+					openDelim:  '{',
+					closeDelim: '}',
+					depth:      1,
+				})
+				continue
+			}
+			if f.isInterpolated && c == '}' && j+1 < n && source[j+1] == '}' {
+				if collect {
+					verbatimOut.WriteString("}}")
+				}
+				j += 2
+				continue
+			}
+			if c == '\n' {
+				newlines++
+			}
+			if collect {
+				verbatimOut.WriteByte(c)
+			}
+			j++
+
+		case cfFrameCSharpInterp:
+			c := source[j]
+			if c == '\\' {
+				if j+1 < n && source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				continue
+			}
+			if c == '"' {
+				closeBodyEnd := j
+				j++
+				pop(closeBodyEnd)
+				continue
+			}
+			if c == '{' {
+				if j+1 < n && source[j+1] == '{' {
+					j += 2
+					continue
+				}
+				j++
+				stack = append(stack, cfScanFrame{
+					kind:       cfFrameInterp,
+					openDelim:  '{',
+					closeDelim: '}',
+					depth:      1,
+				})
+				continue
+			}
+			if c == '}' && j+1 < n && source[j+1] == '}' {
+				j += 2
+				continue
+			}
+			if c == '\n' {
+				newlines++
+			}
+			j++
+
+		case cfFrameTripleQuote:
+			c := source[j]
+			if f.isRaw {
+				if cfg.KotlinInterpolatedStrings && c == '$' && j+1 < n && source[j+1] == '{' {
+					j += 2
+					stack = append(stack, cfScanFrame{
+						kind:       cfFrameInterp,
+						openDelim:  '{',
+						closeDelim: '}',
+						depth:      1,
+					})
+					continue
+				}
+				if c == '"' && j+2 < n && source[j+1] == '"' && source[j+2] == '"' {
+					runEnd := j + 3
+					for runEnd < n && source[runEnd] == '"' {
+						runEnd++
+					}
+					j = runEnd
+					pop(runEnd - 3)
+					continue
+				}
+				if c == '\n' {
+					newlines++
+				}
+				j++
+				continue
+			}
+			if cfg.SwiftInterpolatedStrings && c == '\\' && j+1 < n && source[j+1] == '(' {
+				j += 2
+				stack = append(stack, cfScanFrame{
+					kind:       cfFrameInterp,
+					openDelim:  '(',
+					closeDelim: ')',
+					depth:      1,
+				})
+				continue
+			}
+			if c == '\\' {
+				if j+1 < n && source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				continue
+			}
+			if c == '"' && j+2 < n && source[j+1] == '"' && source[j+2] == '"' {
+				closeBodyEnd := j
+				j += 3
+				pop(closeBodyEnd)
+				continue
+			}
+			if c == '\n' {
+				newlines++
+			}
+			j++
+
+		case cfFrameDoubleQuote:
+			c := source[j]
+			if cfg.SwiftInterpolatedStrings && c == '\\' && j+1 < n && source[j+1] == '(' {
+				j += 2
+				stack = append(stack, cfScanFrame{
+					kind:       cfFrameInterp,
+					openDelim:  '(',
+					closeDelim: ')',
+					depth:      1,
+				})
+				continue
+			}
+			if c == '\\' {
+				if j+1 < n && source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				continue
+			}
+			if c == '"' {
+				closeBodyEnd := j
+				j++
+				pop(closeBodyEnd)
+				continue
+			}
+			if cfg.KotlinInterpolatedStrings && c == '$' && j+1 < n && source[j+1] == '{' {
+				j += 2
+				stack = append(stack, cfScanFrame{
+					kind:       cfFrameInterp,
+					openDelim:  '{',
+					closeDelim: '}',
+					depth:      1,
+				})
+				continue
+			}
+			if cfg.PHPInterpolatedStrings {
+				if c == '{' && j+1 < n && source[j+1] == '$' {
+					f.hasPHPInterp = true
+					j++
+					stack = append(stack, cfScanFrame{
+						kind:       cfFrameInterp,
+						openDelim:  '{',
+						closeDelim: '}',
+						depth:      1,
+					})
+					continue
+				}
+				if c == '$' && j+1 < n && source[j+1] == '{' {
+					f.hasPHPInterp = true
+					j += 2
+					stack = append(stack, cfScanFrame{
+						kind:       cfFrameInterp,
+						openDelim:  '{',
+						closeDelim: '}',
+						depth:      1,
+					})
+					continue
+				}
+				if c == '$' && j+1 < n {
+					alpha, _ := runeAtAlpha(source, j+1)
+					if alpha || source[j+1] == '_' {
+						f.hasPHPInterp = true
+						j++
+						continue
+					}
+				}
+			}
+			if c == '\n' {
+				newlines++
+			}
+			j++
+
+		case cfFrameDart:
+			c := source[j]
+			if c == '\\' {
+				if j+1 < n && source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				continue
+			}
+			if f.isTriple && c == f.quote && j+2 < n && source[j+1] == f.quote && source[j+2] == f.quote {
+				runEnd := j + 3
+				for runEnd < n && source[runEnd] == f.quote {
+					runEnd++
+				}
+				j = runEnd
+				pop(runEnd - 3)
+				continue
+			}
+			if !f.isTriple && c == f.quote {
+				closeBodyEnd := j
+				j++
+				pop(closeBodyEnd)
+				continue
+			}
+			if c == '$' && j+1 < n {
+				nxt := source[j+1]
+				if nxt == '{' {
+					f.isDynamic = true
+					j += 2
+					stack = append(stack, cfScanFrame{
+						kind:       cfFrameInterp,
+						openDelim:  '{',
+						closeDelim: '}',
+						depth:      1,
+					})
+					continue
+				}
+				alpha, _ := runeAtAlpha(source, j+1)
+				if alpha || nxt == '_' {
+					f.isDynamic = true
+					j++
+					continue
+				}
+			}
+			if c == '\n' {
+				newlines++
+			}
+			j++
+
+		case cfFrameScala:
+			c := source[j]
+			if !f.isTriple && c == '\\' {
+				if j+1 < n && source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				continue
+			}
+			if f.isTriple && c == '"' && j+2 < n && source[j+1] == '"' && source[j+2] == '"' {
+				runEnd := j + 3
+				for runEnd < n && source[runEnd] == '"' {
+					runEnd++
+				}
+				j = runEnd
+				pop(runEnd - 3)
+				continue
+			}
+			if !f.isTriple && c == '"' {
+				closeBodyEnd := j
+				j++
+				pop(closeBodyEnd)
+				continue
+			}
+			if c == '$' && j+1 < n {
+				nxt := source[j+1]
+				if nxt == '$' {
+					j += 2
+					continue
+				}
+				if nxt == '{' {
+					f.isDynamic = true
+					j += 2
+					stack = append(stack, cfScanFrame{
+						kind:       cfFrameInterp,
+						openDelim:  '{',
+						closeDelim: '}',
+						depth:      1,
+					})
+					continue
+				}
+				a, _ := runeAtAlpha(source, j+1)
+				if a || nxt == '_' {
+					f.isDynamic = true
+					j++
+					continue
+				}
+			}
+			if c == '\n' {
+				newlines++
+			}
+			j++
+		}
 	}
 
-	return j, newlines
+	if len(stack) > 0 {
+		outRoot = stack[0]
+		if outerVerbatim && outerVerbatimInterpStart >= 0 {
+			verbatimOut.WriteString(source[outerVerbatimInterpStart:n])
+		}
+	}
+	return j, outerBodyEnd, newlines, outRoot, verbatimOut.String()
+}
+
+func scanSwiftExtendedString(source string, start int, cfg LexerConfig, st *cfLexerState) (int, string, int, bool) {
+	bodyStart, hashes, isTriple, ok := cfMatchSwiftExtendedHeader(source, start, st)
+	if !ok {
+		return 0, "", 0, false
+	}
+	endPos, bodyEnd, newlines, _, _ := cfRunStringStack(source, bodyStart, cfScanFrame{
+		kind:      cfFrameSwiftExtended,
+		hashes:    hashes,
+		isTriple:  isTriple,
+		bodyStart: bodyStart,
+	}, cfg, st)
+	return endPos, source[bodyStart:bodyEnd], newlines, true
+}
+
+func scanCSharpRawString(source string, start int, cfg LexerConfig, st *cfLexerState) (int, string, int, bool) {
+	bodyStart, dollarCount, qCount, ok := cfMatchCSharpRawHeader(source, start, st)
+	if !ok {
+		return 0, "", 0, false
+	}
+	if dollarCount == 0 || !cfg.CSharpInterpolatedStrings {
+		endPos, body, newlines := cfScanCSharpRawNonInterp(source, bodyStart, qCount)
+		return endPos, body, newlines, true
+	}
+	endPos, bodyEnd, newlines, _, _ := cfRunStringStack(source, bodyStart, cfScanFrame{
+		kind:        cfFrameCSharpRaw,
+		qCount:      qCount,
+		dollarCount: dollarCount,
+		bodyStart:   bodyStart,
+	}, cfg, st)
+	return endPos, source[bodyStart:bodyEnd], newlines, true
+}
+
+func scanCSharpVerbatimString(source string, start int, cfg LexerConfig, st *cfLexerState) (int, string, int, bool) {
+	bodyStart, isInterp, ok := cfMatchCSharpVerbatimHeader(source, start, cfg)
+	if !ok {
+		return 0, "", 0, false
+	}
+	endPos, _, newlines, _, val := cfRunStringStack(source, bodyStart, cfScanFrame{
+		kind:           cfFrameCSharpVerbatim,
+		isInterpolated: isInterp,
+		bodyStart:      bodyStart,
+	}, cfg, st)
+	return endPos, val, newlines, true
+}
+
+func scanCSharpInterpolatedString(source string, start int, cfg LexerConfig, st *cfLexerState) (int, string, int, bool) {
+	bodyStart, ok := cfMatchCSharpInterpHeader(source, start)
+	if !ok {
+		return 0, "", 0, false
+	}
+	endPos, bodyEnd, newlines, _, _ := cfRunStringStack(source, bodyStart, cfScanFrame{
+		kind:      cfFrameCSharpInterp,
+		bodyStart: bodyStart,
+	}, cfg, st)
+	return endPos, source[bodyStart:bodyEnd], newlines, true
+}
+
+func scanTripleQuoteString(source string, start int, cfg LexerConfig, st *cfLexerState) (int, string, int, bool) {
+	if !strings.HasPrefix(source[start:], `"""`) {
+		return 0, "", 0, false
+	}
+	bodyStart := start + 3
+	endPos, bodyEnd, newlines, _, _ := cfRunStringStack(source, bodyStart, cfScanFrame{
+		kind:      cfFrameTripleQuote,
+		isRaw:     cfg.TripleQuoteRaw,
+		bodyStart: bodyStart,
+	}, cfg, st)
+	return endPos, source[bodyStart:bodyEnd], newlines, true
+}
+
+func scanDoubleQuotedString(source string, start int, cfg LexerConfig, st *cfLexerState) (int, string, int, bool) {
+	if !(cfg.KotlinInterpolatedStrings || cfg.SwiftInterpolatedStrings || cfg.PHPInterpolatedStrings) {
+		endPos, rawBody, nlCount := scanEscapedQuote(source, start, '"')
+		isPHPDyn := cfg.PHPHeredoc && hasPHPInterpolation(rawBody)
+		return endPos, rawBody, nlCount, isPHPDyn
+	}
+	bodyStart := start + 1
+	endPos, bodyEnd, newlines, rootOut, _ := cfRunStringStack(source, bodyStart, cfScanFrame{
+		kind:      cfFrameDoubleQuote,
+		bodyStart: bodyStart,
+	}, cfg, st)
+	return endPos, source[bodyStart:bodyEnd], newlines, rootOut.hasPHPInterp
+}
+
+func scanDartString(source string, start int, cfg LexerConfig, st *cfLexerState) (endPos int, tokKind, val string, newlines int, ok bool) {
+	if end, body, nlCount, matched := cfScanDartRawString(source, start); matched {
+		return end, TokRawString, body, nlCount, true
+	}
+	bodyStart, q, isTriple, matched := cfMatchDartInterpHeader(source, start)
+	if !matched {
+		return 0, "", "", 0, false
+	}
+	endPos, bodyEnd, newlines, rootOut, _ := cfRunStringStack(source, bodyStart, cfScanFrame{
+		kind:      cfFrameDart,
+		quote:     q,
+		isTriple:  isTriple,
+		bodyStart: bodyStart,
+	}, cfg, st)
+	rawBody := source[bodyStart:bodyEnd]
+	if rootOut.isDynamic {
+		return endPos, TokTemplateDynamic, rawBody, newlines, true
+	}
+	return endPos, TokString, DecodeCString(rawBody), newlines, true
+}
+
+func scanScalaInterpolatedString(source string, start int, cfg LexerConfig, st *cfLexerState) (endPos int, tokKind, val string, newlines int, ok bool) {
+	bodyStart, isTriple, isRaw, matched := cfMatchScalaInterpHeader(source, start)
+	if !matched {
+		return 0, "", "", 0, false
+	}
+	endPos, bodyEnd, newlines, rootOut, _ := cfRunStringStack(source, bodyStart, cfScanFrame{
+		kind:      cfFrameScala,
+		isTriple:  isTriple,
+		isRaw:     isRaw,
+		bodyStart: bodyStart,
+	}, cfg, st)
+	rawBody := source[bodyStart:bodyEnd]
+	if rootOut.isDynamic {
+		return endPos, TokTemplateDynamic, rawBody, newlines, true
+	}
+	if isTriple {
+		return endPos, TokRawString, rawBody, newlines, true
+	}
+	if isRaw {
+		return endPos, TokString, rawBody, newlines, true
+	}
+	return endPos, TokString, DecodeCString(rawBody), newlines, true
 }
 
 // TokenizeCFamily tokenizes C-family source code while stripping comments and
@@ -1304,18 +1641,35 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 	i := 0
 	n := len(source)
 	line := 1
+	onlyIndent := true
+	prevWasToken := false
+	st := &cfLexerState{}
 
 	for i < n {
+		if prevWasToken {
+			if i > 0 && source[i-1] == '\n' {
+				onlyIndent = true
+			} else {
+				onlyIndent = false
+			}
+			prevWasToken = false
+		}
+
 		ch := source[i]
 
 		// Whitespace
 		if sp, sz := runeAtSpace(source, i); sp {
 			if ch == '\n' {
 				line++
+				onlyIndent = true
+			} else if ch != ' ' && ch != '\t' {
+				onlyIndent = false
 			}
 			i += sz
 			continue
 		}
+
+		prevWasToken = true
 
 		// Line comment // ...
 		if ch == '/' && i+1 < n && source[i+1] == '/' {
@@ -1374,14 +1728,6 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 
 		// C/C++ #error/#warning (with \ continuations) and C# line-leading #... preprocessor directives
 		if cfg.CPreprocessorDiagnostics && ch == '#' {
-			lineStart := strings.LastIndexByte(source[:i], '\n') + 1
-			onlyIndent := true
-			for k := lineStart; k < i; k++ {
-				if source[k] != ' ' && source[k] != '\t' {
-					onlyIndent = false
-					break
-				}
-			}
 			if onlyIndent {
 				if !cfg.CPPRawStrings {
 					relNL := strings.IndexByte(source[i+1:], '\n')
@@ -1450,7 +1796,7 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 
 		// Swift extended string delimiters: #"..."#, #"""..."""#, ##"..."##
 		if cfg.SwiftExtendedStrings && ch == '#' {
-			if endPos, body, nlCount, ok := scanSwiftExtendedString(source, i, cfg); ok {
+			if endPos, body, nlCount, ok := scanSwiftExtendedString(source, i, cfg, st); ok {
 				tokens = append(tokens, Token{Kind: TokRawString, Value: body, Line: line})
 				line += nlCount
 				i = endPos
@@ -1474,7 +1820,7 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 
 		// C# raw string literals: """...""", """"..."""", $"""...""", $$"""..."""
 		if cfg.CSharpRawStrings && (ch == '"' || ch == '$') {
-			if endPos, body, nlCount, ok := scanCSharpRawString(source, i, cfg); ok {
+			if endPos, body, nlCount, ok := scanCSharpRawString(source, i, cfg, st); ok {
 				tokens = append(tokens, Token{Kind: TokRawString, Value: body, Line: line})
 				line += nlCount
 				i = endPos
@@ -1484,7 +1830,7 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 
 		// C# verbatim strings: @"...", $@"...", @$"..." and verbatim identifiers @class, @event
 		if cfg.CSharpVerbatimStrings && (ch == '@' || ch == '$') {
-			if endPos, body, nlCount, ok := scanCSharpVerbatimString(source, i, cfg); ok {
+			if endPos, body, nlCount, ok := scanCSharpVerbatimString(source, i, cfg, st); ok {
 				tokens = append(tokens, Token{Kind: TokRawString, Value: body, Line: line})
 				line += nlCount
 				i = endPos
@@ -1514,7 +1860,7 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 
 		// C# interpolated string $"..."
 		if cfg.CSharpInterpolatedStrings && ch == '$' {
-			if endPos, body, nlCount, ok := scanCSharpInterpolatedString(source, i, cfg); ok {
+			if endPos, body, nlCount, ok := scanCSharpInterpolatedString(source, i, cfg, st); ok {
 				tokens = append(tokens, Token{Kind: TokString, Value: DecodeCString(body), Line: line})
 				line += nlCount
 				i = endPos
@@ -1562,7 +1908,7 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 
 		// Dart raw/triple/single/double strings with ${...} / $ident interpolation
 		if cfg.DartStrings && (ch == 'r' || ch == '\'' || ch == '"') {
-			if endPos, tokKind, val, nlCount, ok := scanDartString(source, i, cfg); ok {
+			if endPos, tokKind, val, nlCount, ok := scanDartString(source, i, cfg, st); ok {
 				tokens = append(tokens, Token{Kind: tokKind, Value: val, Line: line})
 				line += nlCount
 				i = endPos
@@ -1574,7 +1920,7 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 		if cfg.ScalaStrings {
 			alpha, _ := runeAtAlpha(source, i)
 			if alpha || ch == '_' {
-				if endPos, tokKind, val, nlCount, ok := scanScalaInterpolatedString(source, i, cfg); ok {
+				if endPos, tokKind, val, nlCount, ok := scanScalaInterpolatedString(source, i, cfg, st); ok {
 					tokens = append(tokens, Token{Kind: tokKind, Value: val, Line: line})
 					line += nlCount
 					i = endPos
@@ -1585,7 +1931,7 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 
 		// Java / Kotlin / Swift / Scala """...""" multiline strings
 		if cfg.TripleQuoteStrings && ch == '"' && strings.HasPrefix(source[i:], `"""`) {
-			if endPos, body, nlCount, ok := scanTripleQuoteString(source, i, cfg); ok {
+			if endPos, body, nlCount, ok := scanTripleQuoteString(source, i, cfg, st); ok {
 				tokens = append(tokens, Token{Kind: TokRawString, Value: body, Line: line})
 				line += nlCount
 				i = endPos
@@ -1652,7 +1998,7 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 
 		// Standard double-quoted string "..." (with optional Kotlin/Swift/PHP interpolation)
 		if ch == '"' {
-			endPos, rawBody, nlCount, isPHPDyn := scanDoubleQuotedString(source, i, cfg)
+			endPos, rawBody, nlCount, isPHPDyn := scanDoubleQuotedString(source, i, cfg, st)
 			if isPHPDyn {
 				tokens = append(tokens, Token{Kind: TokTemplateDynamic, Value: rawBody, Line: line})
 			} else {
@@ -1700,9 +2046,11 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 
 		// Kotlin / Scala backtick identifier `ident with spaces`
 		if cfg.BacktickIdentifiers && ch == '`' {
-			relEnd := strings.IndexByte(source[i+1:], '`')
-			relNL := strings.IndexByte(source[i+1:], '\n')
-			if relEnd != -1 && (relNL == -1 || relEnd < relNL) {
+			lineEnd := n
+			if relNL := strings.IndexByte(source[i+1:], '\n'); relNL != -1 {
+				lineEnd = i + 1 + relNL
+			}
+			if relEnd := strings.IndexByte(source[i+1:lineEnd], '`'); relEnd != -1 {
 				end := i + 1 + relEnd
 				tokens = append(tokens, Token{Kind: TokBacktickIdent, Value: source[i+1 : end], Line: line})
 				i = end + 1
@@ -1765,6 +2113,211 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 	}
 
 	return tokens
+}
+
+type angleDelimFrame struct {
+	openIdx      int
+	parenDepth   int
+	bracketDepth int
+}
+
+// DelimTable stores O(1) precomputed matching delimiter positions for a token
+// slice. Construct once via PrecomputeDelims in a single O(len(tokens)) pass.
+type DelimTable struct {
+	n             int
+	match         []int // for '(', '[', '{': index of matching close token, or -1
+	angleMatch    []int // lazily allocated for '<': index of matching '>' token, or -1
+	lastOpenBrace int   // index of the last '{' token, or -1
+}
+
+// PrecomputeDelims computes matching closing-token indices for (), [], {}, and
+// balanced <...> generics in a single O(len(tokens)) stack pass with flat slice
+// storage (zero map overhead).
+func PrecomputeDelims(tokens []Token) *DelimTable {
+	n := len(tokens)
+	dt := &DelimTable{
+		n:             n,
+		lastOpenBrace: -1,
+	}
+	if n == 0 {
+		return dt
+	}
+
+	dt.match = make([]int, n)
+	for k := range dt.match {
+		dt.match[k] = -1
+	}
+
+	var parenStack []int
+	var bracketStack []int
+	var braceStack []int
+	var angleStack []angleDelimFrame
+	parenDepth := 0
+	bracketDepth := 0
+
+	for idx, tk := range tokens {
+		if tk.Kind != TokPunct {
+			continue
+		}
+		switch tk.Value {
+		case "{":
+			dt.lastOpenBrace = idx
+			braceStack = append(braceStack, idx)
+			angleStack = angleStack[:0]
+		case "}":
+			if len(braceStack) > 0 {
+				top := braceStack[len(braceStack)-1]
+				braceStack = braceStack[:len(braceStack)-1]
+				dt.match[top] = idx
+			}
+			angleStack = angleStack[:0]
+		case ";":
+			angleStack = angleStack[:0]
+		case "(":
+			parenStack = append(parenStack, idx)
+			parenDepth++
+		case ")":
+			if len(parenStack) > 0 {
+				top := parenStack[len(parenStack)-1]
+				parenStack = parenStack[:len(parenStack)-1]
+				dt.match[top] = idx
+			}
+			for len(angleStack) > 0 && angleStack[len(angleStack)-1].parenDepth >= parenDepth {
+				angleStack = angleStack[:len(angleStack)-1]
+			}
+			parenDepth--
+		case "[":
+			bracketStack = append(bracketStack, idx)
+			bracketDepth++
+		case "]":
+			if len(bracketStack) > 0 {
+				top := bracketStack[len(bracketStack)-1]
+				bracketStack = bracketStack[:len(bracketStack)-1]
+				dt.match[top] = idx
+			}
+			for len(angleStack) > 0 && angleStack[len(angleStack)-1].bracketDepth >= bracketDepth {
+				angleStack = angleStack[:len(angleStack)-1]
+			}
+			bracketDepth--
+		case "<":
+			angleStack = append(angleStack, angleDelimFrame{
+				openIdx:      idx,
+				parenDepth:   parenDepth,
+				bracketDepth: bracketDepth,
+			})
+		case ">":
+			if idx > 0 && tokens[idx-1].Kind == TokPunct && (tokens[idx-1].Value == "=" || tokens[idx-1].Value == "-") {
+				continue
+			}
+			if len(angleStack) > 0 {
+				top := angleStack[len(angleStack)-1]
+				angleStack = angleStack[:len(angleStack)-1]
+				if parenDepth == top.parenDepth && bracketDepth == top.bracketDepth {
+					if dt.angleMatch == nil {
+						dt.angleMatch = make([]int, n)
+						for k := range dt.angleMatch {
+							dt.angleMatch[k] = -1
+						}
+					}
+					dt.angleMatch[top.openIdx] = idx
+				}
+			}
+		}
+	}
+
+	return dt
+}
+
+// Match returns the token index of the matching closing delimiter for the open
+// delimiter ('(', '[', or '{') at openIdx, or -1 if unmatched or out of range.
+func (dt *DelimTable) Match(openIdx int) int {
+	if dt == nil || openIdx < 0 || openIdx >= len(dt.match) {
+		return -1
+	}
+	return dt.match[openIdx]
+}
+
+// MatchAngle returns the token index of the matching '>' for '<' at openIdx
+// (respecting nested parentheses/brackets and ignoring '=>' / '->'), or -1 if
+// unmatched, interrupted by '{', '}', ';', or out of range.
+func (dt *DelimTable) MatchAngle(openIdx int) int {
+	if dt == nil || openIdx < 0 || openIdx >= len(dt.angleMatch) {
+		return -1
+	}
+	return dt.angleMatch[openIdx]
+}
+
+// LastOpenBrace returns the token index of the last '{' in the token slice, or -1.
+func (dt *DelimTable) LastOpenBrace() int {
+	if dt == nil {
+		return -1
+	}
+	return dt.lastOpenBrace
+}
+
+// SkipBalanced returns the token index immediately after the matching closing
+// delimiter for openCh ('(', '[', or '{') at openIdx in O(1) time, or (0, false)
+// if openIdx does not hold openCh or is unclosed.
+func (dt *DelimTable) SkipBalanced(tokens []Token, openIdx int, openCh string) (int, bool) {
+	if openIdx < 0 || openIdx >= len(tokens) || tokens[openIdx].Kind != TokPunct || tokens[openIdx].Value != openCh {
+		return 0, false
+	}
+	if closeIdx := dt.Match(openIdx); closeIdx >= 0 {
+		return closeIdx + 1, true
+	}
+	return 0, false
+}
+
+// SkipAngle returns the token index immediately after balanced <...> generics
+// starting at openIdx in O(1) time, or (0, false) if unbalanced or interrupted.
+func (dt *DelimTable) SkipAngle(tokens []Token, openIdx int) (int, bool) {
+	if openIdx < 0 || openIdx >= len(tokens) || tokens[openIdx].Kind != TokPunct || tokens[openIdx].Value != "<" {
+		return 0, false
+	}
+	if closeIdx := dt.MatchAngle(openIdx); closeIdx >= 0 {
+		return closeIdx + 1, true
+	}
+	return 0, false
+}
+
+// SkipBalancedWithTable returns dt.Match(idx)+1 if idx is a matched open
+// delimiter ('(', '[', or '{'), or len(tokens) if unmatched, in O(1) time.
+// If dt is nil, it falls back to SkipBalanced.
+func SkipBalancedWithTable(tokens []Token, idx int, dt *DelimTable) int {
+	if dt != nil {
+		if closeIdx := dt.Match(idx); closeIdx >= 0 {
+			return closeIdx + 1
+		}
+		return len(tokens)
+	}
+	if idx < 0 || idx >= len(tokens) || tokens[idx].Kind != TokPunct {
+		return len(tokens)
+	}
+	var closeCh string
+	switch tokens[idx].Value {
+	case "(":
+		closeCh = ")"
+	case "[":
+		closeCh = "]"
+	case "{":
+		closeCh = "}"
+	default:
+		return len(tokens)
+	}
+	if after, ok := SkipBalanced(tokens, idx, tokens[idx].Value, closeCh); ok {
+		return after
+	}
+	return len(tokens)
+}
+
+// SkipAngleWithTable returns the token index immediately after balanced <...>
+// generics starting at idx in O(1) time when dt is non-nil, falling back to
+// SkipAngleBrackets if dt is nil.
+func SkipAngleWithTable(tokens []Token, idx int, dt *DelimTable) (int, bool) {
+	if dt != nil {
+		return dt.SkipAngle(tokens, idx)
+	}
+	return SkipAngleBrackets(tokens, idx)
 }
 
 // SkipBalanced returns the token index immediately after the matching closeCh

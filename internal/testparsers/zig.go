@@ -23,29 +23,48 @@ func zigLexerConfig() *LexerConfig {
 	return &cfg
 }
 
-// IsZigTestFile classifies a contained regular .zig file as a Zig test file by
-// filename, parent directory segment (tests/test), or top-level/container test blocks.
-func IsZigTestFile(path, relPosix string) bool {
+// IsZigTestPathOnly classifies a .zig file by filename or parent directory
+// segment (tests/test) without reading file contents. It returns (false, false)
+// for non-.zig files, (true, false) when the path alone identifies a Zig test
+// file, and (false, true) when content sniffing via IsZigTestContent is required.
+func IsZigTestPathOnly(path, relPosix string) (matched bool, needsContent bool) {
 	fname := filepath.Base(path)
 	if !strings.HasSuffix(fname, ".zig") {
-		return false
+		return false, false
 	}
 	if zigTestFilenameRE.MatchString(fname) {
-		return true
+		return true, false
 	}
-	parts := strings.Split(strings.TrimSuffix(relPosix, "/"), "/")
+	normRel := strings.ReplaceAll(relPosix, `\`, "/")
+	parts := strings.Split(strings.TrimSuffix(normRel, "/"), "/")
 	if len(parts) > 1 {
 		for _, part := range parts[:len(parts)-1] {
 			if zigTestDirNames[part] {
-				return true
+				return true, false
 			}
 		}
+	}
+	return false, true
+}
+
+// IsZigTestContent reports whether already-read Zig source text contains
+// top-level or container test blocks.
+func IsZigTestContent(source string) bool {
+	return zigTestDeclRE.MatchString(source)
+}
+
+// IsZigTestFile classifies a contained regular .zig file as a Zig test file by
+// filename, parent directory segment (tests/test), or top-level/container test blocks.
+func IsZigTestFile(path, relPosix string) bool {
+	matched, needsContent := IsZigTestPathOnly(path, relPosix)
+	if matched || !needsContent {
+		return matched
 	}
 	content, err := ReadTestFileUTF8(path)
 	if err != nil {
 		return false
 	}
-	return zigTestDeclRE.MatchString(content)
+	return IsZigTestContent(content)
 }
 
 // DiscoverZigTests extracts Zig named, identifier, and anonymous test blocks at statement boundaries.

@@ -3,6 +3,7 @@ package testparsers
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -33,10 +34,18 @@ const (
 	pyTokPunct
 )
 
+const pyMaxParseDepth = 256
+
+type pyFStringExpr struct {
+	source string
+	line   int
+}
+
 type pyToken struct {
-	kind  int
-	value string
-	line  int
+	kind   int
+	value  string
+	line   int
+	fExprs []pyFStringExpr
 }
 
 func pyIsAlpha(s string, i int) (bool, int) {
@@ -209,15 +218,224 @@ func pyDecodeStringEscapes(raw string) string {
 	return out.String()
 }
 
-// pyScanFStringExpr scans inside a `{ ... }` expression within a Python f-string,
-// starting immediately after `{`. Returns the index immediately after the matching `}`,
-// newlines encountered, and any syntax error.
-func pyScanFStringExpr(s string, start int) (int, int, string) {
+const (
+	pyScanFrameString = iota
+	pyScanFrameFExpr
+)
+
+type pyScanFrame struct {
+	kind int
+	// String frame fields
+	quote        byte
+	triple       bool
+	isRaw        bool
+	isFString    bool
+	contentStart int
+	// F-expression frame fields
+	parentQuote    byte
+	parentTriple   bool
+	parentIsRaw    bool
+	collect        bool
+	exprStart      int
+	exprEnd        int
+	exprLine       int
+	exprRecorded   bool
+	delimDepth     int
+	inFormatSpec   bool
+	inLambdaHeader bool
+}
+
+// pyScanStringLiteral scans a single- or triple-quoted Python string starting at
+// quoteStart (the index of the opening `'` or `"`) using an explicit heap stack
+// (zero call-stack recursion). For f-strings, it is format-spec-aware (PEP 498 /
+// PEP 701) and extracts top-level `{...}` expression substrings (including nested
+// format-spec `{...}` expressions) with their starting line numbers.
+// Returns (endPos, rawBody, newlines, fExprs, errMsg).
+func pyScanStringLiteral(s string, quoteStart, startLine int, isRaw, isFString bool) (int, string, int, []pyFStringExpr, string) {
 	n := len(s)
-	j := start
-	depth := 1
+	quote := s[quoteStart]
+	triple := quoteStart+2 < n && s[quoteStart+1] == quote && s[quoteStart+2] == quote
+	contentStart := quoteStart + 1
+	if triple {
+		contentStart = quoteStart + 3
+	}
+
+	stack := []pyScanFrame{{
+		kind:         pyScanFrameString,
+		quote:        quote,
+		triple:       triple,
+		isRaw:        isRaw,
+		isFString:    isFString,
+		contentStart: contentStart,
+	}}
+	j := contentStart
 	newlines := 0
-	for j < n && depth > 0 {
+	var fExprs []pyFStringExpr
+
+	for j < n && len(stack) > 0 {
+		frame := &stack[len(stack)-1]
+
+		if frame.kind == pyScanFrameString {
+			c := s[j]
+			if c == '\\' {
+				// Named Unicode escape `\N{...}` in non-raw f-string does not open an expression.
+				if frame.isFString && !frame.isRaw && j+2 < n && s[j+1] == 'N' && s[j+2] == '{' {
+					end := j + 3
+					for end < n && s[end] != '}' && s[end] != '\n' {
+						end++
+					}
+					if end < n && s[end] == '}' {
+						j = end + 1
+					} else {
+						j += 2
+					}
+					continue
+				}
+				if j+1 < n {
+					// `\{` and `\}` do not escape `{` / `}` in Python f-strings.
+					if frame.isFString && (s[j+1] == '{' || s[j+1] == '}') {
+						j++
+						continue
+					}
+					if s[j+1] == '\n' {
+						newlines++
+					}
+					j = pyNextRuneEnd(s, j+1)
+					continue
+				}
+				j++
+				continue
+			}
+			if frame.isFString && c == '{' {
+				if j+1 < n && s[j+1] == '{' {
+					j += 2
+					continue
+				}
+				if len(stack) >= pyMaxParseDepth*2 {
+					return j, "", newlines, nil, "maximum nesting depth exceeded"
+				}
+				pQuote, pTriple, pRaw := frame.quote, frame.triple, frame.isRaw
+				collect := len(stack) == 1
+				stack = append(stack, pyScanFrame{
+					kind:         pyScanFrameFExpr,
+					parentQuote:  pQuote,
+					parentTriple: pTriple,
+					parentIsRaw:  pRaw,
+					collect:      collect,
+					exprStart:    j + 1,
+					exprEnd:      -1,
+					exprLine:     startLine + newlines,
+				})
+				j++
+				continue
+			}
+			if frame.isFString && c == '}' && j+1 < n && s[j+1] == '}' {
+				j += 2
+				continue
+			}
+			if frame.triple {
+				if c == frame.quote && j+2 < n && s[j+1] == frame.quote && s[j+2] == frame.quote {
+					if len(stack) == 1 {
+						return j + 3, s[frame.contentStart:j], newlines, fExprs, ""
+					}
+					stack = stack[:len(stack)-1]
+					j += 3
+					continue
+				}
+				if c == '\n' {
+					newlines++
+				}
+				j++
+				continue
+			}
+			if c == frame.quote {
+				if len(stack) == 1 {
+					return j + 1, s[frame.contentStart:j], newlines, fExprs, ""
+				}
+				stack = stack[:len(stack)-1]
+				j++
+				continue
+			}
+			if c == '\n' {
+				return j, "", newlines, nil, "unterminated string literal"
+			}
+			j++
+			continue
+		}
+
+		// pyScanFrameFExpr: either format-spec mode or expression mode.
+		if frame.inFormatSpec {
+			c := s[j]
+			if c == '\\' {
+				if !frame.parentIsRaw && j+2 < n && s[j+1] == 'N' && s[j+2] == '{' {
+					end := j + 3
+					for end < n && s[end] != '}' && s[end] != '\n' {
+						end++
+					}
+					if end < n && s[end] == '}' {
+						j = end + 1
+					} else {
+						j += 2
+					}
+					continue
+				}
+				if j+1 < n {
+					if s[j+1] == '{' || s[j+1] == '}' {
+						j++
+						continue
+					}
+					if s[j+1] == '\n' {
+						newlines++
+					}
+					j = pyNextRuneEnd(s, j+1)
+					continue
+				}
+				j++
+				continue
+			}
+			if c == '{' {
+				if len(stack) >= pyMaxParseDepth*2 {
+					return j, "", newlines, nil, "maximum nesting depth exceeded"
+				}
+				pQuote, pTriple, pRaw, collect := frame.parentQuote, frame.parentTriple, frame.parentIsRaw, frame.collect
+				stack = append(stack, pyScanFrame{
+					kind:         pyScanFrameFExpr,
+					parentQuote:  pQuote,
+					parentTriple: pTriple,
+					parentIsRaw:  pRaw,
+					collect:      collect,
+					exprStart:    j + 1,
+					exprEnd:      -1,
+					exprLine:     startLine + newlines,
+				})
+				j++
+				continue
+			}
+			if c == '}' {
+				stack = stack[:len(stack)-1]
+				j++
+				continue
+			}
+			if c == '\n' {
+				if !frame.parentTriple {
+					return j, "", newlines, nil, "unterminated string literal"
+				}
+				newlines++
+				j++
+				continue
+			}
+			if frame.parentTriple {
+				if c == frame.parentQuote && j+2 < n && s[j+1] == c && s[j+2] == c {
+					return j, "", newlines, nil, "unterminated f-string expression"
+				}
+			} else if c == frame.parentQuote {
+				return j, "", newlines, nil, "unterminated f-string expression"
+			}
+			j++
+			continue
+		}
+
+		// Expression mode inside `{ ... }`.
 		ch := s[j]
 		if ch == '\n' {
 			newlines++
@@ -227,123 +445,144 @@ func pyScanFStringExpr(s string, start int) (int, int, string) {
 		if ch == '#' {
 			relNL := strings.IndexByte(s[j+1:], '\n')
 			if relNL == -1 {
-				return n, newlines, "unterminated f-string expression"
+				return n, "", newlines, nil, "unterminated f-string expression"
 			}
 			newlines++
 			j = j + 1 + relNL + 1
 			continue
 		}
-		if pLen, isRaw, _, isF, ok := pyMatchStringPrefix(s, j); ok {
-			endPos, _, nl, errMsg := pyScanStringLiteral(s, j+pLen, isRaw, isF)
-			if errMsg != "" {
-				return endPos, newlines + nl, errMsg
+		if pLen, subRaw, _, subF, ok := pyMatchStringPrefix(s, j); ok {
+			if len(stack) >= pyMaxParseDepth*2 {
+				return j, "", newlines, nil, "maximum nesting depth exceeded"
 			}
-			newlines += nl
-			j = endPos
+			qStart := j + pLen
+			subQuote := s[qStart]
+			subTriple := qStart+2 < n && s[qStart+1] == subQuote && s[qStart+2] == subQuote
+			subContent := qStart + 1
+			if subTriple {
+				subContent = qStart + 3
+			}
+			stack = append(stack, pyScanFrame{
+				kind:         pyScanFrameString,
+				quote:        subQuote,
+				triple:       subTriple,
+				isRaw:        subRaw,
+				isFString:    subF,
+				contentStart: subContent,
+			})
+			j = subContent
 			continue
 		}
-		if ch == '{' {
-			depth++
+		alpha, alphaSz := pyIsAlpha(s, j)
+		if alpha || ch == '_' {
+			end := j + alphaSz
+			for end < n {
+				if s[end] == '_' {
+					end++
+					continue
+				}
+				alnum, step := pyIsAlnum(s, end)
+				if !alnum {
+					break
+				}
+				end += step
+			}
+			if frame.delimDepth == 0 && s[j:end] == "lambda" {
+				frame.inLambdaHeader = true
+			}
+			j = end
+			continue
+		}
+		if ch == '(' || ch == '[' || ch == '{' {
+			frame.delimDepth++
+			j++
+			continue
+		}
+		if ch == ')' || ch == ']' {
+			if frame.delimDepth > 0 {
+				frame.delimDepth--
+			}
 			j++
 			continue
 		}
 		if ch == '}' {
-			depth--
+			if frame.delimDepth > 0 {
+				frame.delimDepth--
+				j++
+				continue
+			}
+			if frame.exprEnd < 0 {
+				frame.exprEnd = j
+			}
+			if frame.collect && !frame.exprRecorded && frame.exprEnd >= frame.exprStart {
+				fExprs = append(fExprs, pyFStringExpr{
+					source: s[frame.exprStart:frame.exprEnd],
+					line:   frame.exprLine,
+				})
+			}
+			stack = stack[:len(stack)-1]
 			j++
 			continue
 		}
-		j++
-	}
-	if depth != 0 {
-		return n, newlines, "unterminated f-string expression"
-	}
-	return j, newlines, ""
-}
-
-// pyScanStringLiteral scans a single- or triple-quoted Python string starting at
-// quoteStart (the index of the opening `'` or `"`). Returns (endPos, rawBody, newlines, errMsg).
-func pyScanStringLiteral(s string, quoteStart int, isRaw, isFString bool) (int, string, int, string) {
-	n := len(s)
-	quote := s[quoteStart]
-	triple := quoteStart+2 < n && s[quoteStart+1] == quote && s[quoteStart+2] == quote
-
-	if triple {
-		j := quoteStart + 3
-		newlines := 0
-		for j < n {
-			c := s[j]
-			if c == '\\' {
-				if j+1 < n && s[j+1] == '\n' {
-					newlines++
+		// Keep 2-char operators intact so `:=`, `==`, `!=`, `<=`, `>=` do not trigger
+		// format-spec `:`, debug `=`, or conversion `!`.
+		if (ch == ':' || ch == '=' || ch == '!' || ch == '<' || ch == '>') && j+1 < n && s[j+1] == '=' {
+			j += 2
+			continue
+		}
+		if frame.delimDepth == 0 {
+			if ch == '=' || ch == '!' {
+				if frame.exprEnd < 0 {
+					frame.exprEnd = j
 				}
-				j = pyNextRuneEnd(s, j+1)
+				j++
 				continue
 			}
-			if isFString && c == '{' {
-				if j+1 < n && s[j+1] == '{' {
-					j += 2
+			if ch == ':' {
+				if frame.inLambdaHeader {
+					frame.inLambdaHeader = false
+					j++
 					continue
 				}
-				nextPos, nl, errMsg := pyScanFStringExpr(s, j+1)
-				if errMsg != "" {
-					return nextPos, "", newlines + nl, errMsg
+				if frame.exprEnd < 0 {
+					frame.exprEnd = j
 				}
-				newlines += nl
-				j = nextPos
+				if frame.collect && !frame.exprRecorded && frame.exprEnd >= frame.exprStart {
+					fExprs = append(fExprs, pyFStringExpr{
+						source: s[frame.exprStart:frame.exprEnd],
+						line:   frame.exprLine,
+					})
+					frame.exprRecorded = true
+				}
+				frame.inFormatSpec = true
+				j++
 				continue
 			}
-			if c == quote && j+2 < n && s[j+1] == quote && s[j+2] == quote {
-				return j + 3, s[quoteStart+3 : j], newlines, ""
-			}
-			if c == '\n' {
-				newlines++
-			}
-			j++
-		}
-		return n, "", newlines, "unterminated triple-quoted string literal"
-	}
-
-	j := quoteStart + 1
-	newlines := 0
-	for j < n {
-		c := s[j]
-		if c == '\\' {
-			if j+1 < n && s[j+1] == '\n' {
-				newlines++
-			}
-			j = pyNextRuneEnd(s, j+1)
-			continue
-		}
-		if isFString && c == '{' {
-			if j+1 < n && s[j+1] == '{' {
-				j += 2
-				continue
-			}
-			nextPos, nl, errMsg := pyScanFStringExpr(s, j+1)
-			if errMsg != "" {
-				return nextPos, "", newlines + nl, errMsg
-			}
-			newlines += nl
-			j = nextPos
-			continue
-		}
-		if c == quote {
-			return j + 1, s[quoteStart+1 : j], newlines, ""
-		}
-		if c == '\n' {
-			return j, "", newlines, "unterminated string literal"
 		}
 		j++
 	}
-	_ = isRaw
-	return n, "", newlines, "unterminated string literal"
+
+	if len(stack) > 0 {
+		top := stack[len(stack)-1]
+		if top.kind == pyScanFrameFExpr {
+			return n, "", newlines, nil, "unterminated f-string expression"
+		}
+		if top.triple {
+			return n, "", newlines, nil, "unterminated triple-quoted string literal"
+		}
+	}
+	return n, "", newlines, nil, "unterminated string literal"
 }
 
 func pyLex(source string) ([]pyToken, string) {
+	return pyLexWithStartLine(source, 1)
+}
+
+func pyLexWithStartLine(source string, startLine int) ([]pyToken, string) {
 	source = normalizeTestSource(source)
 	n := len(source)
 	var tokens []pyToken
-	line := 1
+	line := startLine
 	atLineStart := true
 	var delimStack []byte
 	indentStack := []int{0}
@@ -449,23 +688,23 @@ func pyLex(source string) ([]pyToken, string) {
 
 		// String literal (with optional prefix)
 		if pLen, isRaw, isBytes, isFString, ok := pyMatchStringPrefix(source, i); ok {
-			startLine := line
-			endPos, rawBody, nl, errMsg := pyScanStringLiteral(source, i+pLen, isRaw, isFString)
+			strStartLine := line
+			endPos, rawBody, nl, fExprs, errMsg := pyScanStringLiteral(source, i+pLen, strStartLine, isRaw, isFString)
 			if errMsg != "" {
-				return nil, fmt.Sprintf("line %d: %s", startLine, errMsg)
+				return nil, fmt.Sprintf("line %d: %s", strStartLine, errMsg)
 			}
 			line += nl
 			switch {
 			case isBytes:
-				tokens = append(tokens, pyToken{kind: pyTokBytes, value: rawBody, line: startLine})
+				tokens = append(tokens, pyToken{kind: pyTokBytes, value: rawBody, line: strStartLine})
 			case isFString:
-				tokens = append(tokens, pyToken{kind: pyTokFString, value: rawBody, line: startLine})
+				tokens = append(tokens, pyToken{kind: pyTokFString, value: rawBody, line: strStartLine, fExprs: fExprs})
 			default:
 				val := rawBody
 				if !isRaw {
 					val = pyDecodeStringEscapes(rawBody)
 				}
-				tokens = append(tokens, pyToken{kind: pyTokString, value: val, line: startLine})
+				tokens = append(tokens, pyToken{kind: pyTokString, value: val, line: strStartLine})
 			}
 			i = endPos
 			continue
@@ -630,9 +869,29 @@ type pyStmt struct {
 }
 
 type pyParser struct {
-	tokens []pyToken
-	pos    int
-	err    string
+	tokens      []pyToken
+	pos         int
+	err         string
+	depth       int
+	inMatchBody bool
+}
+
+func (p *pyParser) enterDepth(line int) bool {
+	if p.err != "" {
+		return false
+	}
+	p.depth++
+	if p.depth > pyMaxParseDepth {
+		p.fail(line, "maximum nesting depth exceeded")
+		return false
+	}
+	return true
+}
+
+func (p *pyParser) leaveDepth() {
+	if p.depth > 0 {
+		p.depth--
+	}
 }
 
 func (p *pyParser) peek() pyToken {
@@ -712,6 +971,10 @@ func (p *pyParser) parseStmt() []*pyStmt {
 		return nil
 	}
 	tk := p.peek()
+	if !p.enterDepth(tk.line) {
+		return nil
+	}
+	defer p.leaveDepth()
 
 	// Decorated def / async def / class
 	if p.isPunct("@") {
@@ -768,7 +1031,7 @@ func (p *pyParser) parseStmt() []*pyStmt {
 		case "if", "elif", "else", "for", "while", "try", "except", "finally":
 			return []*pyStmt{p.parseGenericCompoundStmt()}
 		case "match", "case":
-			if p.lineHasTopLevelColon() {
+			if p.isMatchOrCaseCompoundHeader(tk.value) {
 				return []*pyStmt{p.parseGenericCompoundStmt()}
 			}
 		}
@@ -777,12 +1040,76 @@ func (p *pyParser) parseStmt() []*pyStmt {
 	return p.parseSimpleStmtLine()
 }
 
-func (p *pyParser) lineHasTopLevelColon() bool {
+// isAnnAssignTargetRange reports whether tokens[start:end] form a valid Python
+// annotated-assignment target starting with an identifier and ending with
+// `.attr` or `[subscript]` (e.g. `match.x`, `case[0]`, `case.a[0]`).
+func (p *pyParser) isAnnAssignTargetRange(start, end int) bool {
+	if start >= end || p.tokens[start].kind != pyTokIdent {
+		return false
+	}
+	if end == start+1 {
+		return true
+	}
+	i := start + 1
+	lastSuffix := byte(0) // '.' or '[' or '('
+	for i < end {
+		tk := p.tokens[i]
+		if tk.kind != pyTokPunct {
+			return false
+		}
+		switch tk.value {
+		case ".":
+			if i+1 >= end || p.tokens[i+1].kind != pyTokIdent {
+				return false
+			}
+			i += 2
+			lastSuffix = '.'
+		case "[", "(":
+			openCh := tk.value
+			closeCh := "]"
+			if openCh == "(" {
+				closeCh = ")"
+			}
+			depth := 1
+			i++
+			for i < end && depth > 0 {
+				if p.tokens[i].kind == pyTokPunct {
+					if p.tokens[i].value == openCh {
+						depth++
+					} else if p.tokens[i].value == closeCh {
+						depth--
+					}
+				}
+				i++
+			}
+			if depth != 0 {
+				return false
+			}
+			lastSuffix = openCh[0]
+		default:
+			return false
+		}
+	}
+	return lastSuffix == '.' || lastSuffix == '['
+}
+
+func (p *pyParser) isMatchOrCaseCompoundHeader(kw string) bool {
+	nxt := p.peekAt(1)
+	if nxt.kind == pyTokNewline || nxt.kind == pyTokEOF {
+		return false
+	}
+	if nxt.kind == pyTokPunct {
+		if nxt.value == ":" || nxt.value == "=" || nxt.value == "." || nxt.value == "," || nxt.value == ";" || pyAugAssignOps[nxt.value] {
+			return false
+		}
+	}
+
 	depth := 0
-	for i := p.pos; i < len(p.tokens); i++ {
+	colonIdx := -1
+	for i := p.pos + 1; i < len(p.tokens); i++ {
 		tk := p.tokens[i]
 		if tk.kind == pyTokNewline || tk.kind == pyTokEOF {
-			return false
+			break
 		}
 		if tk.kind == pyTokPunct {
 			switch tk.value {
@@ -794,18 +1121,47 @@ func (p *pyParser) lineHasTopLevelColon() bool {
 				}
 			case ":":
 				if depth == 0 {
-					// Must be followed by NEWLINE or inline statement, not `:=` or type annotation followed by `=`
-					// Check if it's the last colon before newline (soft-keyword match/case header)
-					return true
+					colonIdx = i
 				}
 			case "=":
 				if depth == 0 {
 					return false
 				}
+			default:
+				if depth == 0 && pyAugAssignOps[tk.value] {
+					return false
+				}
+			}
+			if colonIdx >= 0 {
+				break
 			}
 		}
 	}
-	return false
+	if colonIdx < 0 {
+		return false
+	}
+
+	afterColon := pyToken{kind: pyTokEOF}
+	if colonIdx+1 < len(p.tokens) {
+		afterColon = p.tokens[colonIdx+1]
+	}
+
+	// PEP 634: `match <subject>:` always terminates its header with `:` followed by NEWLINE.
+	if kw == "match" {
+		return afterColon.kind == pyTokNewline
+	}
+
+	// `case <pattern>:` followed by NEWLINE can never be an annotated assignment.
+	if afterColon.kind == pyTokNewline {
+		return true
+	}
+	// Inside a `match` suite, inline `case <pattern>: <stmt>` is a case clause.
+	if p.inMatchBody {
+		return true
+	}
+	// Outside a `match` suite, `case[0]: int = 1` / `case[0]: int` is an AnnAssign,
+	// whereas `case 1: x = 2` / `case _: x = 2` is not a valid AnnAssign target.
+	return !p.isAnnAssignTargetRange(p.pos, colonIdx)
 }
 
 func (p *pyParser) parseFuncDef(isAsync bool) *pyStmt {
@@ -914,7 +1270,10 @@ func (p *pyParser) parseFuncDef(isAsync bool) *pyStmt {
 		return &pyStmt{kind: pyStmtFuncDef, line: defTok.line, name: nameTok.value}
 	}
 
+	prevInMatch := p.inMatchBody
+	p.inMatchBody = false
 	body := p.parseSuite()
+	p.inMatchBody = prevInMatch
 	return &pyStmt{
 		kind:   pyStmtFuncDef,
 		line:   defTok.line,
@@ -979,7 +1338,10 @@ func (p *pyParser) parseClassDef() *pyStmt {
 		return &pyStmt{kind: pyStmtClassDef, line: clsTok.line, name: nameTok.value}
 	}
 
+	prevInMatch := p.inMatchBody
+	p.inMatchBody = false
 	body := p.parseSuite()
+	p.inMatchBody = prevInMatch
 	return &pyStmt{
 		kind:  pyStmtClassDef,
 		line:  clsTok.line,
@@ -1072,7 +1434,10 @@ func (p *pyParser) parseWithStmt(isAsync bool) *pyStmt {
 		return &pyStmt{kind: pyStmtWith, line: withTok.line}
 	}
 
+	prevInMatch := p.inMatchBody
+	p.inMatchBody = false
 	body := p.parseSuite()
+	p.inMatchBody = prevInMatch
 	return &pyStmt{
 		kind:      pyStmtWith,
 		line:      withTok.line,
@@ -1106,7 +1471,10 @@ func (p *pyParser) parseGenericCompoundStmt() *pyStmt {
 		p.fail(p.peek().line, fmt.Sprintf("expected ':' after '%s'", kwTok.value))
 		return &pyStmt{kind: pyStmtBlock, line: kwTok.line, exprs: headerExprs}
 	}
+	prevInMatch := p.inMatchBody
+	p.inMatchBody = kwTok.value == "match"
 	body := p.parseSuite()
+	p.inMatchBody = prevInMatch
 	return &pyStmt{
 		kind:  pyStmtBlock,
 		line:  kwTok.line,
@@ -1328,9 +1696,13 @@ func (p *pyParser) skipBalancedExpr(openCh, closeCh string) *pyExpr {
 		return nil
 	}
 	line := p.peek().line
+	if !p.enterDepth(line) {
+		return nil
+	}
+	defer p.leaveDepth()
 	var subs []*pyExpr
 	depth := 1
-	for depth > 0 && p.peek().kind != pyTokEOF {
+	for depth > 0 && p.peek().kind != pyTokEOF && p.err == "" {
 		if p.isPunct(openCh) {
 			depth++
 			p.advance()
@@ -1387,8 +1759,12 @@ func (p *pyParser) parseSingleExprAllowStar(allowStarred bool) *pyExpr {
 	// Lambda expression: `lambda ...: expr`
 	if p.isIdent("lambda") {
 		lamTok := p.advance()
+		if !p.enterDepth(lamTok.line) {
+			return nil
+		}
+		defer p.leaveDepth()
 		var subs []*pyExpr
-		for !p.isPunct(":") && p.peek().kind != pyTokEOF && p.peek().kind != pyTokNewline {
+		for !p.isPunct(":") && p.peek().kind != pyTokEOF && p.peek().kind != pyTokNewline && p.err == "" {
 			if p.matchPunct("=") {
 				if defVal := p.parseSingleExpr(); defVal != nil {
 					subs = append(subs, defVal)
@@ -1417,6 +1793,10 @@ func (p *pyParser) parseSingleExprAllowStar(allowStarred bool) *pyExpr {
 	}
 	// Walrus operator `name := expr`
 	if p.matchPunct(":=") {
+		if !p.enterDepth(expr.line) {
+			return nil
+		}
+		defer p.leaveDepth()
 		rhs := p.parseSingleExpr()
 		subs := []*pyExpr{expr}
 		if rhs != nil {
@@ -1432,24 +1812,40 @@ func (p *pyParser) parseConditional() *pyExpr {
 	if expr == nil {
 		return nil
 	}
-	// Inline ternary `a if cond else b` (do NOT consume `if` in comprehensions where `else` doesn't follow)
-	if p.isIdent("if") {
+	if !p.isIdent("if") {
+		return expr
+	}
+	// Inline ternary `a if cond else b` (iterative across chained `else ... if ... else ...`;
+	// do NOT consume `if` in comprehensions where `else` doesn't follow).
+	var subs []*pyExpr
+	for p.isIdent("if") && p.err == "" {
 		saved := p.pos
 		p.advance()
 		cond := p.parseOr()
-		if p.matchIdent("else") {
-			elseExpr := p.parseSingleExpr()
-			subs := []*pyExpr{expr}
-			if cond != nil {
-				subs = append(subs, cond)
-			}
-			if elseExpr != nil {
-				subs = append(subs, elseExpr)
-			}
-			return &pyExpr{kind: pyExprOther, line: expr.line, args: subs}
+		if !p.matchIdent("else") {
+			// Not a ternary (likely a comprehension `if` clause); rewind!
+			p.pos = saved
+			break
 		}
-		// Not a ternary (likely a comprehension `if` clause); rewind!
-		p.pos = saved
+		if subs == nil {
+			subs = []*pyExpr{expr}
+		}
+		if cond != nil {
+			subs = append(subs, cond)
+		}
+		if p.isIdent("lambda") {
+			if lam := p.parseSingleExpr(); lam != nil {
+				subs = append(subs, lam)
+			}
+			break
+		}
+		elseExpr := p.parseOr()
+		if elseExpr != nil {
+			subs = append(subs, elseExpr)
+		}
+	}
+	if subs != nil {
+		return &pyExpr{kind: pyExprOther, line: expr.line, args: subs}
 	}
 	return expr
 }
@@ -1487,16 +1883,24 @@ func (p *pyParser) parseAnd() *pyExpr {
 }
 
 func (p *pyParser) parseNot() *pyExpr {
-	if p.isIdent("not") {
+	firstLine := 0
+	count := 0
+	for p.isIdent("not") && p.err == "" {
 		tok := p.advance()
-		inner := p.parseNot()
-		var subs []*pyExpr
-		if inner != nil {
-			subs = append(subs, inner)
+		if count == 0 {
+			firstLine = tok.line
 		}
-		return &pyExpr{kind: pyExprOther, line: tok.line, args: subs}
+		count++
 	}
-	return p.parseComparison()
+	inner := p.parseComparison()
+	if count == 0 {
+		return inner
+	}
+	var subs []*pyExpr
+	if inner != nil {
+		subs = []*pyExpr{inner}
+	}
+	return &pyExpr{kind: pyExprOther, line: firstLine, args: subs}
 }
 
 func (p *pyParser) parseComparison() *pyExpr {
@@ -1657,26 +2061,30 @@ func (p *pyParser) parseMul() *pyExpr {
 }
 
 func (p *pyParser) parseUnary() *pyExpr {
-	tk := p.peek()
-	if tk.kind == pyTokPunct && (tk.value == "+" || tk.value == "-" || tk.value == "~") {
-		p.advance()
-		inner := p.parseUnary()
-		var subs []*pyExpr
-		if inner != nil {
-			subs = append(subs, inner)
+	firstLine := 0
+	count := 0
+	for p.err == "" {
+		tk := p.peek()
+		if (tk.kind == pyTokPunct && (tk.value == "+" || tk.value == "-" || tk.value == "~")) ||
+			(tk.kind == pyTokIdent && tk.value == "await") {
+			p.advance()
+			if count == 0 {
+				firstLine = tk.line
+			}
+			count++
+			continue
 		}
-		return &pyExpr{kind: pyExprOther, line: tk.line, args: subs}
+		break
 	}
-	if tk.kind == pyTokIdent && tk.value == "await" {
-		p.advance()
-		inner := p.parseUnary()
-		var subs []*pyExpr
-		if inner != nil {
-			subs = append(subs, inner)
-		}
-		return &pyExpr{kind: pyExprOther, line: tk.line, args: subs}
+	inner := p.parsePower()
+	if count == 0 {
+		return inner
 	}
-	return p.parsePower()
+	var subs []*pyExpr
+	if inner != nil {
+		subs = []*pyExpr{inner}
+	}
+	return &pyExpr{kind: pyExprOther, line: firstLine, args: subs}
 }
 
 func (p *pyParser) parsePower() *pyExpr {
@@ -1684,15 +2092,27 @@ func (p *pyParser) parsePower() *pyExpr {
 	if left == nil {
 		return nil
 	}
-	if p.matchPunct("**") {
-		right := p.parseUnary()
-		subs := []*pyExpr{left}
+	if !p.isPunct("**") {
+		return left
+	}
+	subs := []*pyExpr{left}
+	for p.matchPunct("**") && p.err == "" {
+		// Consume right-hand unary ops iteratively so `2 ** -2 ** -2 ...` never recurses.
+		for p.err == "" {
+			tk := p.peek()
+			if (tk.kind == pyTokPunct && (tk.value == "+" || tk.value == "-" || tk.value == "~")) ||
+				(tk.kind == pyTokIdent && tk.value == "await") {
+				p.advance()
+				continue
+			}
+			break
+		}
+		right := p.parsePostfix()
 		if right != nil {
 			subs = append(subs, right)
 		}
-		return &pyExpr{kind: pyExprOther, line: left.line, args: subs}
 	}
-	return left
+	return &pyExpr{kind: pyExprOther, line: left.line, args: subs}
 }
 
 func (p *pyParser) parsePostfix() *pyExpr {
@@ -1711,7 +2131,10 @@ func (p *pyParser) parsePostfix() *pyExpr {
 			break
 		}
 		if p.isPunct("(") {
-			p.advance()
+			openTok := p.advance()
+			if !p.enterDepth(openTok.line) {
+				return expr
+			}
 			var args []*pyExpr
 			var kwargs []pyKwArg
 			for !p.isPunct(")") && p.peek().kind != pyTokEOF && p.err == "" {
@@ -1746,11 +2169,15 @@ func (p *pyParser) parsePostfix() *pyExpr {
 				}
 			}
 			p.matchPunct(")")
+			p.leaveDepth()
 			expr = &pyExpr{kind: pyExprCall, line: expr.line, left: expr, args: args, kwargs: kwargs}
 			continue
 		}
 		if p.isPunct("[") {
-			p.advance()
+			openTok := p.advance()
+			if !p.enterDepth(openTok.line) {
+				return expr
+			}
 			subs := []*pyExpr{expr}
 			for !p.isPunct("]") && p.peek().kind != pyTokEOF && p.err == "" {
 				if p.matchPunct(":") || p.matchPunct(",") {
@@ -1765,6 +2192,7 @@ func (p *pyParser) parsePostfix() *pyExpr {
 				}
 			}
 			p.matchPunct("]")
+			p.leaveDepth()
 			expr = &pyExpr{kind: pyExprOther, line: expr.line, args: subs}
 			continue
 		}
@@ -1821,20 +2249,23 @@ func (p *pyParser) parsePrimary() *pyExpr {
 	case pyTokString:
 		p.advance()
 		// Python implicit adjacent string literal concatenation (`"a" "b"` -> `"ab"`).
-		// If concatenated with an f-string, result is no longer a plain Constant(str).
+		// If concatenated with an f-string, result is no longer a plain Constant(str),
+		// and we still parse all interpolated f-string expressions as child AST nodes.
 		var sb strings.Builder
 		sb.WriteString(tk.value)
 		mixedFString := false
+		var fExprs []pyFStringExpr
 		for p.peek().kind == pyTokString || p.peek().kind == pyTokFString {
 			nxt := p.advance()
 			if nxt.kind == pyTokFString {
 				mixedFString = true
+				fExprs = append(fExprs, nxt.fExprs...)
 			} else {
 				sb.WriteString(nxt.value)
 			}
 		}
 		if mixedFString {
-			return &pyExpr{kind: pyExprOther, line: tk.line}
+			return p.parseFStringNode(tk.line, fExprs)
 		}
 		return &pyExpr{kind: pyExprString, line: tk.line, strVal: sb.String()}
 
@@ -1847,10 +2278,15 @@ func (p *pyParser) parsePrimary() *pyExpr {
 
 	case pyTokFString:
 		p.advance()
+		var fExprs []pyFStringExpr
+		fExprs = append(fExprs, tk.fExprs...)
 		for p.peek().kind == pyTokString || p.peek().kind == pyTokFString {
-			p.advance()
+			nxt := p.advance()
+			if nxt.kind == pyTokFString {
+				fExprs = append(fExprs, nxt.fExprs...)
+			}
 		}
-		return &pyExpr{kind: pyExprOther, line: tk.line}
+		return p.parseFStringNode(tk.line, fExprs)
 
 	case pyTokNumber:
 		p.advance()
@@ -1863,6 +2299,10 @@ func (p *pyParser) parsePrimary() *pyExpr {
 			return &pyExpr{kind: pyExprOther, line: tk.line}
 		case "(":
 			p.advance()
+			if !p.enterDepth(tk.line) {
+				return nil
+			}
+			defer p.leaveDepth()
 			if p.matchPunct(")") {
 				return &pyExpr{kind: pyExprSeq, line: tk.line}
 			}
@@ -1896,7 +2336,7 @@ func (p *pyParser) parsePrimary() *pyExpr {
 				return first
 			}
 			elts := []*pyExpr{first}
-			for p.matchPunct(",") {
+			for p.matchPunct(",") && p.err == "" {
 				if p.isPunct(")") {
 					break
 				}
@@ -1911,6 +2351,10 @@ func (p *pyParser) parsePrimary() *pyExpr {
 
 		case "[":
 			p.advance()
+			if !p.enterDepth(tk.line) {
+				return nil
+			}
+			defer p.leaveDepth()
 			if p.matchPunct("]") {
 				return &pyExpr{kind: pyExprSeq, line: tk.line}
 			}
@@ -1926,7 +2370,7 @@ func (p *pyParser) parsePrimary() *pyExpr {
 				return &pyExpr{kind: pyExprOther, line: tk.line, args: subs}
 			}
 			elts := []*pyExpr{first}
-			for p.matchPunct(",") {
+			for p.matchPunct(",") && p.err == "" {
 				if p.isPunct("]") {
 					break
 				}
@@ -1941,6 +2385,10 @@ func (p *pyParser) parsePrimary() *pyExpr {
 
 		case "{":
 			p.advance()
+			if !p.enterDepth(tk.line) {
+				return nil
+			}
+			defer p.leaveDepth()
 			var subs []*pyExpr
 			for !p.isPunct("}") && p.peek().kind != pyTokEOF && p.err == "" {
 				if p.matchPunct("**") {
@@ -1975,6 +2423,52 @@ func (p *pyParser) parsePrimary() *pyExpr {
 		}
 	}
 	return nil
+}
+
+func (p *pyParser) parseFStringNode(line int, fExprs []pyFStringExpr) *pyExpr {
+	if len(fExprs) == 0 {
+		return &pyExpr{kind: pyExprOther, line: line}
+	}
+	if p.depth+1 > pyMaxParseDepth {
+		p.fail(line, "maximum nesting depth exceeded")
+		return &pyExpr{kind: pyExprOther, line: line}
+	}
+	var children []*pyExpr
+	for _, fe := range fExprs {
+		if strings.TrimSpace(fe.source) == "" {
+			continue
+		}
+		// F-string `{...}` expressions are implicitly parenthesized in Python;
+		// wrapping with `(\n)` suppresses indentation/newline tokens while preserving
+		// exact line numbers and allowing trailing `# comments` before `}`.
+		wrapped := "(" + fe.source + "\n)"
+		subTokens, lexErr := pyLexWithStartLine(wrapped, fe.line)
+		if lexErr != "" {
+			if p.err == "" {
+				p.err = lexErr
+			}
+			return &pyExpr{kind: pyExprOther, line: line, args: children}
+		}
+		subParser := &pyParser{tokens: subTokens, depth: p.depth + 1}
+		expr := subParser.parseSingleExpr()
+		if subParser.err != "" {
+			if strings.Contains(subParser.err, "maximum nesting depth exceeded") {
+				if p.err == "" {
+					p.err = subParser.err
+				}
+				return &pyExpr{kind: pyExprOther, line: line, args: children}
+			}
+			// Gracefully tolerate non-depth sub-parse hiccups without breaking valid Python.
+			if expr != nil {
+				children = append(children, expr)
+			}
+			continue
+		}
+		if expr != nil {
+			children = append(children, expr)
+		}
+	}
+	return &pyExpr{kind: pyExprOther, line: line, args: children}
 }
 
 func pyParseSource(source string) ([]*pyStmt, string) {
@@ -2056,40 +2550,51 @@ func pyIterTests(stmts []*pyStmt) []pyDiscoveredTest {
 		knownTestCaseNames[k] = true
 	}
 
-	var walkBody func(body []*pyStmt, classPrefix []string)
-	walkBody = func(body []*pyStmt, classPrefix []string) {
-		for _, stmt := range body {
-			switch stmt.kind {
-			case pyStmtFuncDef:
-				if strings.HasPrefix(stmt.name, "test_") {
-					qual := stmt.name
-					if len(classPrefix) > 0 {
-						parts := make([]string, 0, len(classPrefix)+1)
-						parts = append(parts, classPrefix...)
-						parts = append(parts, stmt.name)
-						qual = strings.Join(parts, ".")
-					}
-					found = append(found, pyDiscoveredTest{name: qual, node: stmt})
+	type walkFrame struct {
+		body   []*pyStmt
+		idx    int
+		prefix []string
+	}
+	stack := []walkFrame{{body: stmts}}
+	for len(stack) > 0 {
+		frame := &stack[len(stack)-1]
+		if frame.idx >= len(frame.body) {
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stmt := frame.body[frame.idx]
+		frame.idx++
+		if stmt == nil {
+			continue
+		}
+		switch stmt.kind {
+		case pyStmtFuncDef:
+			if strings.HasPrefix(stmt.name, "test_") {
+				qual := stmt.name
+				if len(frame.prefix) > 0 {
+					parts := make([]string, 0, len(frame.prefix)+1)
+					parts = append(parts, frame.prefix...)
+					parts = append(parts, stmt.name)
+					qual = strings.Join(parts, ".")
 				}
-			case pyStmtClassDef:
-				isTC := pyIsTestCaseSubclass(stmt, knownTestCaseNames)
-				if isTC {
-					knownTestCaseNames[stmt.name] = true
-				}
-				if pyClassOptedOutOfTests(stmt) {
-					continue
-				}
-				if strings.HasPrefix(stmt.name, "Test") || isTC {
-					nextPrefix := make([]string, 0, len(classPrefix)+1)
-					nextPrefix = append(nextPrefix, classPrefix...)
-					nextPrefix = append(nextPrefix, stmt.name)
-					walkBody(stmt.body, nextPrefix)
-				}
+				found = append(found, pyDiscoveredTest{name: qual, node: stmt})
+			}
+		case pyStmtClassDef:
+			isTC := pyIsTestCaseSubclass(stmt, knownTestCaseNames)
+			if isTC {
+				knownTestCaseNames[stmt.name] = true
+			}
+			if pyClassOptedOutOfTests(stmt) {
+				continue
+			}
+			if strings.HasPrefix(stmt.name, "Test") || isTC {
+				nextPrefix := make([]string, 0, len(frame.prefix)+1)
+				nextPrefix = append(nextPrefix, frame.prefix...)
+				nextPrefix = append(nextPrefix, stmt.name)
+				stack = append(stack, walkFrame{body: stmt.body, prefix: nextPrefix})
 			}
 		}
 	}
-
-	walkBody(stmts, nil)
 	return found
 }
 
@@ -2149,16 +2654,32 @@ func pyWalkExpr(expr *pyExpr, visit func(*pyExpr) bool) {
 	if expr == nil {
 		return
 	}
-	if !visit(expr) {
-		return
-	}
-	pyWalkExpr(expr.left, visit)
-	pyWalkExpr(expr.right, visit)
-	for _, arg := range expr.args {
-		pyWalkExpr(arg, visit)
-	}
-	for _, kw := range expr.kwargs {
-		pyWalkExpr(kw.val, visit)
+	stack := []*pyExpr{expr}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == nil {
+			continue
+		}
+		if !visit(cur) {
+			continue
+		}
+		for i := len(cur.kwargs) - 1; i >= 0; i-- {
+			if cur.kwargs[i].val != nil {
+				stack = append(stack, cur.kwargs[i].val)
+			}
+		}
+		for i := len(cur.args) - 1; i >= 0; i-- {
+			if cur.args[i] != nil {
+				stack = append(stack, cur.args[i])
+			}
+		}
+		if cur.right != nil {
+			stack = append(stack, cur.right)
+		}
+		if cur.left != nil {
+			stack = append(stack, cur.left)
+		}
 	}
 }
 
@@ -2166,86 +2687,115 @@ func pyWalkStmt(stmt *pyStmt, visitStmt func(*pyStmt), visitExpr func(*pyExpr)) 
 	if stmt == nil {
 		return
 	}
-	if visitStmt != nil {
-		visitStmt(stmt)
-	}
+	var walkAll func(*pyExpr)
 	if visitExpr != nil {
-		for _, t := range stmt.targets {
-			pyWalkExpr(t, func(e *pyExpr) bool {
-				visitExpr(e)
-				return true
-			})
-		}
-		if stmt.value != nil {
-			pyWalkExpr(stmt.value, func(e *pyExpr) bool {
-				visitExpr(e)
-				return true
-			})
-		}
-		for _, item := range stmt.withItems {
-			pyWalkExpr(item.ctxExpr, func(e *pyExpr) bool {
-				visitExpr(e)
-				return true
-			})
-			pyWalkExpr(item.optVars, func(e *pyExpr) bool {
-				visitExpr(e)
-				return true
-			})
-		}
-		for _, e := range stmt.exprs {
+		walkAll = func(e *pyExpr) {
 			pyWalkExpr(e, func(sub *pyExpr) bool {
 				visitExpr(sub)
 				return true
 			})
 		}
 	}
-	for _, child := range stmt.body {
-		pyWalkStmt(child, visitStmt, visitExpr)
+	stack := []*pyStmt{stmt}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == nil {
+			continue
+		}
+		if visitStmt != nil {
+			visitStmt(cur)
+		}
+		if walkAll != nil {
+			for _, t := range cur.targets {
+				walkAll(t)
+			}
+			if cur.value != nil {
+				walkAll(cur.value)
+			}
+			for _, item := range cur.withItems {
+				walkAll(item.ctxExpr)
+				walkAll(item.optVars)
+			}
+			for _, e := range cur.exprs {
+				walkAll(e)
+			}
+		}
+		for i := len(cur.body) - 1; i >= 0; i-- {
+			if cur.body[i] != nil {
+				stack = append(stack, cur.body[i])
+			}
+		}
 	}
 }
 
 func pyExprUsesTmpAnchor(expr *pyExpr, tmpVars map[string]bool) bool {
-	found := false
-	pyWalkExpr(expr, func(sub *pyExpr) bool {
-		if found {
-			return false
+	if expr == nil {
+		return false
+	}
+	stack := []*pyExpr{expr}
+	for len(stack) > 0 {
+		sub := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if sub == nil {
+			continue
 		}
 		if sub.kind == pyExprName && tmpVars[sub.strVal] {
-			found = true
-			return false
+			return true
 		}
 		if sub.kind == pyExprCall && sub.left != nil {
-			if sub.left.kind == pyExprName && pyTmpCallNames[sub.left.strVal] {
-				found = true
-				return false
-			}
-			if sub.left.kind == pyExprAttr && pyTmpCallNames[sub.left.strVal] {
-				found = true
-				return false
+			if (sub.left.kind == pyExprName || sub.left.kind == pyExprAttr) && pyTmpCallNames[sub.left.strVal] {
+				return true
 			}
 		}
-		return true
-	})
-	return found
+		for i := len(sub.kwargs) - 1; i >= 0; i-- {
+			if sub.kwargs[i].val != nil {
+				stack = append(stack, sub.kwargs[i].val)
+			}
+		}
+		for i := len(sub.args) - 1; i >= 0; i-- {
+			if sub.args[i] != nil {
+				stack = append(stack, sub.args[i])
+			}
+		}
+		if sub.right != nil {
+			stack = append(stack, sub.right)
+		}
+		if sub.left != nil {
+			stack = append(stack, sub.left)
+		}
+	}
+	return false
 }
 
 func pyExtractTargetNames(target *pyExpr) []string {
 	if target == nil {
 		return nil
 	}
-	switch target.kind {
-	case pyExprName:
-		return []string{target.strVal}
-	case pyExprSeq:
-		var names []string
-		for _, elt := range target.args {
-			names = append(names, pyExtractTargetNames(elt)...)
+	var names []string
+	stack := []*pyExpr{target}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == nil {
+			continue
 		}
-		return names
-	case pyExprStarred:
-		return pyExtractTargetNames(target.left)
+		switch cur.kind {
+		case pyExprName:
+			names = append(names, cur.strVal)
+		case pyExprSeq:
+			for i := len(cur.args) - 1; i >= 0; i-- {
+				if cur.args[i] != nil {
+					stack = append(stack, cur.args[i])
+				}
+			}
+		case pyExprStarred:
+			if cur.left != nil {
+				stack = append(stack, cur.left)
+			}
+		}
 	}
-	return nil
+	return names
 }
 
 type pyAssignment struct {
@@ -2257,24 +2807,36 @@ func pyCollectTargetAssignments(target, value *pyExpr, out *[]pyAssignment) {
 	if target == nil || value == nil {
 		return
 	}
-	if target.kind == pyExprSeq && value.kind == pyExprSeq && len(target.args) == len(value.args) {
-		hasStarred := false
-		for _, e := range target.args {
-			if e != nil && e.kind == pyExprStarred {
-				hasStarred = true
-				break
-			}
-		}
-		if !hasStarred {
-			for i := range target.args {
-				pyCollectTargetAssignments(target.args[i], value.args[i], out)
-			}
-			return
-		}
+	type pair struct {
+		t *pyExpr
+		v *pyExpr
 	}
-	names := pyExtractTargetNames(target)
-	if len(names) > 0 {
-		*out = append(*out, pyAssignment{names: names, val: value})
+	stack := []pair{{t: target, v: value}}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur.t == nil || cur.v == nil {
+			continue
+		}
+		if cur.t.kind == pyExprSeq && cur.v.kind == pyExprSeq && len(cur.t.args) == len(cur.v.args) {
+			hasStarred := false
+			for _, e := range cur.t.args {
+				if e != nil && e.kind == pyExprStarred {
+					hasStarred = true
+					break
+				}
+			}
+			if !hasStarred {
+				for i := len(cur.t.args) - 1; i >= 0; i-- {
+					stack = append(stack, pair{t: cur.t.args[i], v: cur.v.args[i]})
+				}
+				continue
+			}
+		}
+		names := pyExtractTargetNames(cur.t)
+		if len(names) > 0 {
+			*out = append(*out, pyAssignment{names: names, val: cur.v})
+		}
 	}
 }
 
@@ -2307,34 +2869,39 @@ func pyPathLiteralParts(expr *pyExpr) []string {
 	if expr == nil {
 		return nil
 	}
-	switch expr.kind {
-	case pyExprString:
-		return []string{expr.strVal}
-	case pyExprDiv:
-		left := pyPathLiteralParts(expr.left)
-		right := pyPathLiteralParts(expr.right)
-		return append(left, right...)
-	case pyExprCall:
-		if pyIsPathCtor(expr.left) || pyIsOSPathJoin(expr.left) {
-			var parts []string
-			for _, arg := range expr.args {
-				if arg == nil {
-					continue
-				}
-				if arg.kind == pyExprString {
-					parts = append(parts, arg.strVal)
-				} else if sub := pyPathLiteralParts(arg); len(sub) > 0 {
-					parts = append(parts, sub...)
+	var parts []string
+	stack := []*pyExpr{expr}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == nil {
+			continue
+		}
+		switch cur.kind {
+		case pyExprString:
+			parts = append(parts, cur.strVal)
+		case pyExprDiv:
+			if cur.right != nil {
+				stack = append(stack, cur.right)
+			}
+			if cur.left != nil {
+				stack = append(stack, cur.left)
+			}
+		case pyExprCall:
+			if pyIsPathCtor(cur.left) || pyIsOSPathJoin(cur.left) {
+				for i := len(cur.args) - 1; i >= 0; i-- {
+					if cur.args[i] != nil {
+						stack = append(stack, cur.args[i])
+					}
 				}
 			}
-			return parts
 		}
 	}
-	return nil
+	return parts
 }
 
-func pyExtractDocRef(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool) string {
-	if expr == nil || pyExprUsesTmpAnchor(expr, tmpVars) {
+func pyExtractLeafDocRef(expr *pyExpr, docVars map[string]string) string {
+	if expr == nil {
 		return ""
 	}
 	switch expr.kind {
@@ -2344,20 +2911,8 @@ func pyExtractDocRef(expr *pyExpr, docVars map[string]string, tmpVars map[string
 		}
 		return ""
 	case pyExprName:
-		return docVars[expr.strVal]
-	case pyExprDiv:
-		if right := pyExtractDocRef(expr.right, docVars, tmpVars); right != "" {
-			return right
-		}
-		if expr.right != nil && expr.right.kind == pyExprString {
-			leftParts := pyPathLiteralParts(expr.left)
-			combined := expr.right.strVal
-			if len(leftParts) > 0 {
-				combined = strings.Join(append(leftParts, expr.right.strVal), "/")
-			}
-			if LooksLikeDocRef(combined) {
-				return combined
-			}
+		if docVars != nil {
+			return docVars[expr.strVal]
 		}
 		return ""
 	case pyExprCall:
@@ -2371,9 +2926,6 @@ func pyExtractDocRef(expr *pyExpr, docVars map[string]string, tmpVars map[string
 			}
 		}
 		if expr.left != nil && expr.left.kind == pyExprAttr && expr.left.strVal == "joinpath" {
-			if pyExprUsesTmpAnchor(expr.left.left, tmpVars) {
-				return ""
-			}
 			parts := pyPathLiteralParts(expr.left.left)
 			for _, arg := range expr.args {
 				if arg != nil && arg.kind == pyExprString {
@@ -2387,6 +2939,64 @@ func pyExtractDocRef(expr *pyExpr, docVars map[string]string, tmpVars map[string
 		}
 	}
 	return ""
+}
+
+// pyExtractDocRefNoTmpCheck iteratively extracts a doc ref from expr assuming
+// the caller has already verified expr does not reference any tmp anchor.
+func pyExtractDocRefNoTmpCheck(expr *pyExpr, docVars map[string]string) string {
+	if expr == nil {
+		return ""
+	}
+	if expr.kind != pyExprDiv {
+		return pyExtractLeafDocRef(expr, docVars)
+	}
+	var chain []*pyExpr
+	cur := expr
+	for cur != nil && cur.kind == pyExprDiv {
+		chain = append(chain, cur)
+		cur = cur.right
+	}
+	if ref := pyExtractLeafDocRef(cur, docVars); ref != "" {
+		return ref
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		d := chain[i]
+		if d.right != nil && d.right.kind == pyExprString {
+			leftParts := pyPathLiteralParts(d.left)
+			combined := d.right.strVal
+			if len(leftParts) > 0 {
+				combined = strings.Join(append(leftParts, d.right.strVal), "/")
+			}
+			if LooksLikeDocRef(combined) {
+				return combined
+			}
+		}
+	}
+	return ""
+}
+
+// pyExtractDocRefAndDep returns either a direct literal doc ref or the single
+// variable name on which expr depends for doc-ref resolution (assuming expr is
+// already known not to reference any tmp anchor).
+func pyExtractDocRefAndDep(expr *pyExpr) (directRef, depVar string) {
+	if expr == nil {
+		return "", ""
+	}
+	cur := expr
+	for cur != nil && cur.kind == pyExprDiv {
+		cur = cur.right
+	}
+	if cur != nil && cur.kind == pyExprName {
+		return "", cur.strVal
+	}
+	return pyExtractDocRefNoTmpCheck(expr, nil), ""
+}
+
+func pyExtractDocRef(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool) string {
+	if expr == nil || pyExprUsesTmpAnchor(expr, tmpVars) {
+		return ""
+	}
+	return pyExtractDocRefNoTmpCheck(expr, docVars)
 }
 
 func pyGetOpenTargetArg(call *pyExpr) *pyExpr {
@@ -2435,17 +3045,58 @@ func pyScanFunctionForDocReaders(
 		}
 	}, nil)
 
-	// Fixed-point propagate variables derived from tmp_path / tmpdir / pytest fixtures
-	changed := true
-	for changed {
-		changed = false
-		for _, a := range assignments {
-			if pyExprUsesTmpAnchor(a.val, tmpVars) {
-				for _, name := range a.names {
-					if !tmpVars[name] {
-						tmpVars[name] = true
-						changed = true
-					}
+	// Strictly monotonic O(A + E) worklist propagation for variables derived from
+	// tmp_path / tmpdir / pytest fixtures.
+	taintedAssign := make([]bool, len(assignments))
+	tmpDeps := make(map[string][]int)
+	var tmpQueue []string
+
+	for idx, a := range assignments {
+		if a.val == nil {
+			continue
+		}
+		directTmp := false
+		var referenced []string
+		pyWalkExpr(a.val, func(sub *pyExpr) bool {
+			if sub.kind == pyExprName {
+				if tmpVars[sub.strVal] {
+					directTmp = true
+				} else {
+					referenced = append(referenced, sub.strVal)
+				}
+			} else if sub.kind == pyExprCall && sub.left != nil {
+				if (sub.left.kind == pyExprName || sub.left.kind == pyExprAttr) && pyTmpCallNames[sub.left.strVal] {
+					directTmp = true
+				}
+			}
+			return !directTmp
+		})
+		if directTmp {
+			taintedAssign[idx] = true
+			for _, name := range a.names {
+				if !tmpVars[name] {
+					tmpVars[name] = true
+					tmpQueue = append(tmpQueue, name)
+				}
+			}
+			continue
+		}
+		for _, dep := range referenced {
+			tmpDeps[dep] = append(tmpDeps[dep], idx)
+		}
+	}
+
+	for head := 0; head < len(tmpQueue); head++ {
+		src := tmpQueue[head]
+		for _, idx := range tmpDeps[src] {
+			if taintedAssign[idx] {
+				continue
+			}
+			taintedAssign[idx] = true
+			for _, name := range assignments[idx].names {
+				if !tmpVars[name] {
+					tmpVars[name] = true
+					tmpQueue = append(tmpQueue, name)
 				}
 			}
 		}
@@ -2458,21 +3109,62 @@ func pyScanFunctionForDocReaders(
 		}
 	}
 
-	changed = true
-	for changed {
-		changed = false
-		for _, a := range assignments {
-			ref := pyExtractDocRef(a.val, docVars, tmpVars)
-			if ref != "" {
-				for _, name := range a.names {
-					if !tmpVars[name] && docVars[name] != ref {
+	// Strictly monotonic O(A + E) worklist propagation for docVars:
+	// localSet allows a local assignment to override a moduleDocVars binding once
+	// while guaranteeing convergence without oscillation on reassignment.
+	localSet := make(map[string]bool)
+	docDeps := make(map[string][]int)
+	var docQueue []string
+
+	for idx, a := range assignments {
+		if taintedAssign[idx] || a.val == nil {
+			continue
+		}
+		directRef, depVar := pyExtractDocRefAndDep(a.val)
+		if directRef != "" {
+			for _, name := range a.names {
+				if !tmpVars[name] && !localSet[name] {
+					docVars[name] = directRef
+					localSet[name] = true
+					docQueue = append(docQueue, name)
+				}
+			}
+		} else if depVar != "" && !tmpVars[depVar] {
+			docDeps[depVar] = append(docDeps[depVar], idx)
+		}
+	}
+
+	propagateDocQueue := func(queue []string) {
+		for head := 0; head < len(queue); head++ {
+			src := queue[head]
+			ref := docVars[src]
+			if ref == "" {
+				continue
+			}
+			for _, idx := range docDeps[src] {
+				for _, name := range assignments[idx].names {
+					if !tmpVars[name] && !localSet[name] {
 						docVars[name] = ref
-						changed = true
+						localSet[name] = true
+						queue = append(queue, name)
 					}
 				}
 			}
 		}
 	}
+
+	// Phase 1: propagate local bindings first (so local chains override moduleDocVars).
+	propagateDocQueue(docQueue)
+
+	// Phase 2: propagate remaining un-overridden moduleDocVars seeds in deterministic order.
+	var modQueue []string
+	for k := range docVars {
+		if !localSet[k] {
+			modQueue = append(modQueue, k)
+		}
+	}
+	slices.Sort(modQueue)
+	propagateDocQueue(modQueue)
 
 	var findings []DocReaderFinding
 	seenLines := make(map[int]bool)
@@ -2513,7 +3205,7 @@ func pyScanFunctionForDocReaders(
 	return findings
 }
 
-func pyScanParsedForDocReaders(stmts []*pyStmt, relFile string) []DocReaderFinding {
+func pyScanParsedWithTests(stmts []*pyStmt, discovered []pyDiscoveredTest, relFile string) []DocReaderFinding {
 	moduleDocVars := make(map[string]string)
 	for _, stmt := range stmts {
 		if stmt.kind == pyStmtAssign {
@@ -2529,10 +3221,36 @@ func pyScanParsedForDocReaders(stmts []*pyStmt, relFile string) []DocReaderFindi
 	}
 
 	findings := []DocReaderFinding{}
-	for _, item := range pyIterTests(stmts) {
+	for _, item := range discovered {
 		findings = append(findings, pyScanFunctionForDocReaders(relFile, item.name, item.node, moduleDocVars)...)
 	}
 	return findings
+}
+
+func pyScanParsedForDocReaders(stmts []*pyStmt, relFile string) []DocReaderFinding {
+	return pyScanParsedWithTests(stmts, pyIterTests(stmts), relFile)
+}
+
+// DiscoverAndScanPythonSource parses Python source text ONCE and runs both
+// static test discovery and AST-based doc-reader scanning on the same AST.
+// On syntax error, it returns DiscoveredFileTests with ParseError populated,
+// an empty findings slice, and a non-nil error matching ScanPythonFileForDocReaders.
+func DiscoverAndScanPythonSource(source, relFile string) (DiscoveredFileTests, []DocReaderFinding, error) {
+	stmts, parseErr := pyParseSource(source)
+	if parseErr != "" {
+		msg := "Python syntax error: " + parseErr
+		return DiscoveredFileTests{
+			LiteralTests: []string{},
+			ParseError:   msg,
+		}, []DocReaderFinding{}, fmt.Errorf("%s", msg)
+	}
+	discovered := pyIterTests(stmts)
+	names := make([]string, 0, len(discovered))
+	for _, item := range discovered {
+		names = append(names, item.name)
+	}
+	findings := pyScanParsedWithTests(stmts, discovered, relFile)
+	return DiscoveredFileTests{LiteralTests: names}, findings, nil
 }
 
 // ScanPythonFileForDocReaders scans a Python test file for reads of repository

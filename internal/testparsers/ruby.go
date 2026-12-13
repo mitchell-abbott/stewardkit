@@ -168,16 +168,86 @@ type rbRegexVisit struct {
 	bit byte
 }
 
-type rbScopeEntry struct {
-	closeKind string // "end" | "}"
-	role      string // "class" | "describe" | "other"
-	name      string
-	hasName   bool
+type rbDescribeNode struct {
+	parent *rbDescribeNode
+	name   string
+	seq    int
+}
+
+type rbEndScopeFrame struct {
+	prevDescribe *rbDescribeNode
+	prevClass    *ScopeNode
+}
+
+type rbDescKey struct {
+	endDesc   *rbDescribeNode
+	braceDesc *rbDescribeNode
 }
 
 type rbRawLiteral struct {
-	suites []string
-	title  string
+	endDesc   *rbDescribeNode
+	braceDesc *rbDescribeNode
+	clsScope  *ScopeNode
+	title     string
+}
+
+func rbJoinDescribeScope(endDesc, braceDesc *rbDescribeNode) string {
+	if endDesc == nil && braceDesc == nil {
+		return ""
+	}
+	if braceDesc == nil {
+		depth := 0
+		for cur := endDesc; cur != nil; cur = cur.parent {
+			depth++
+		}
+		parts := make([]string, depth)
+		for cur := endDesc; cur != nil; cur = cur.parent {
+			depth--
+			parts[depth] = cur.name
+		}
+		return strings.Join(parts, " > ")
+	}
+	if endDesc == nil {
+		depth := 0
+		for cur := braceDesc; cur != nil; cur = cur.parent {
+			depth++
+		}
+		parts := make([]string, depth)
+		for cur := braceDesc; cur != nil; cur = cur.parent {
+			depth--
+			parts[depth] = cur.name
+		}
+		return strings.Join(parts, " > ")
+	}
+	var endNodes []*rbDescribeNode
+	for cur := endDesc; cur != nil; cur = cur.parent {
+		endNodes = append(endNodes, cur)
+	}
+	var braceNodes []*rbDescribeNode
+	for cur := braceDesc; cur != nil; cur = cur.parent {
+		braceNodes = append(braceNodes, cur)
+	}
+	parts := make([]string, 0, len(endNodes)+len(braceNodes))
+	ei := len(endNodes) - 1
+	bi := len(braceNodes) - 1
+	for ei >= 0 && bi >= 0 {
+		if endNodes[ei].seq < braceNodes[bi].seq {
+			parts = append(parts, endNodes[ei].name)
+			ei--
+		} else {
+			parts = append(parts, braceNodes[bi].name)
+			bi--
+		}
+	}
+	for ei >= 0 {
+		parts = append(parts, endNodes[ei].name)
+		ei--
+	}
+	for bi >= 0 {
+		parts = append(parts, braceNodes[bi].name)
+		bi--
+	}
+	return strings.Join(parts, " > ")
 }
 
 // IsRubyTestFile reports whether path matches Ruby test file conventions (*_spec.rb, *_test.rb, test_*.rb).
@@ -1199,7 +1269,7 @@ func rbIsCondOpener(tokens []Token, idx int) bool {
 	return false
 }
 
-func rbIsEndlessDef(tokens []Token, defIdx int) bool {
+func rbIsEndlessDef(tokens []Token, defIdx int, dt *DelimTable) bool {
 	total := len(tokens)
 	lineNo := tokens[defIdx].Line
 	pos := defIdx + 1
@@ -1250,7 +1320,7 @@ func rbIsEndlessDef(tokens []Token, defIdx int) bool {
 	}
 
 	if pos < total && tokens[pos].Line == lineNo && tokens[pos].Kind == TokPunct && tokens[pos].Value == "(" {
-		after, ok := SkipBalanced(tokens, pos, "(", ")")
+		after, ok := dt.SkipBalanced(tokens, pos, "(")
 		if !ok {
 			return false
 		}
@@ -1287,7 +1357,7 @@ func rbIsHashBrace(tokens []Token, braceIdx int) bool {
 	return false
 }
 
-func rbExtractCallFirstArg(tokens []Token, startIdx, stmtLine int) (argTokens []Token, isValid bool, resumeIdx int, blockIdx int, hasBlock bool) {
+func rbExtractCallFirstArg(tokens []Token, startIdx, stmtLine int, dt *DelimTable) (argTokens []Token, isValid bool, resumeIdx int, blockIdx int, hasBlock bool) {
 	total := len(tokens)
 	if startIdx >= total {
 		return nil, false, startIdx, 0, false
@@ -1297,31 +1367,29 @@ func rbExtractCallFirstArg(tokens []Token, startIdx, stmtLine int) (argTokens []
 
 	// Parenthesized call `it("name", ...) do` / `it("name") { ... }`
 	if tokens[scan].Kind == TokPunct && tokens[scan].Value == "(" {
-		depth := 0
+		afterCall, ok := dt.SkipBalanced(tokens, scan, "(")
+		if !ok {
+			return nil, false, scan + 1, 0, false
+		}
+		closeIdx := afterCall - 1
 		pos := scan + 1
-		for pos < total {
+		for pos < closeIdx {
 			tk := tokens[pos]
 			if tk.Kind == TokPunct && (tk.Value == "(" || tk.Value == "[" || tk.Value == "{") {
-				depth++
-				argTokens = append(argTokens, tk)
-			} else if tk.Kind == TokPunct && (tk.Value == ")" || tk.Value == "]" || tk.Value == "}") {
-				if depth == 0 && tk.Value == ")" {
+				after, matched := dt.SkipBalanced(tokens, pos, tk.Value)
+				if !matched || after > closeIdx {
+					argTokens = append(argTokens, tk)
 					break
 				}
-				if depth > 0 {
-					depth--
-				}
-				argTokens = append(argTokens, tk)
-			} else if tk.Kind == TokPunct && tk.Value == "," && depth == 0 {
-				break
-			} else {
-				argTokens = append(argTokens, tk)
+				argTokens = append(argTokens, tk, tokens[after-1])
+				pos = after
+				continue
 			}
+			if tk.Kind == TokPunct && tk.Value == "," {
+				break
+			}
+			argTokens = append(argTokens, tk)
 			pos++
-		}
-		afterCall, ok := SkipBalanced(tokens, scan, "(", ")")
-		if !ok {
-			return argTokens, false, scan + 1, 0, false
 		}
 		if afterCall < total &&
 			((tokens[afterCall].Kind == TokIdent && tokens[afterCall].Value == "do") ||
@@ -1343,27 +1411,26 @@ func rbExtractCallFirstArg(tokens []Token, startIdx, stmtLine int) (argTokens []
 		return nil, false, scan, 0, false
 	}
 
-	depth := 0
 	pos := scan
 	curLine := stmtLine
 	collectingFirst := true
 
 	for pos < total {
 		tk := tokens[pos]
-		if depth == 0 && tk.Line > curLine {
+		if tk.Line > curLine {
 			break
 		}
-		if depth == 0 && tk.Kind == TokIdent && tk.Value == "do" {
+		if tk.Kind == TokIdent && tk.Value == "do" {
 			return argTokens, true, pos, pos, true
 		}
-		if depth == 0 && tk.Kind == TokPunct && tk.Value == "{" {
+		if tk.Kind == TokPunct && tk.Value == "{" {
 			if rbIsHashBrace(tokens, pos) {
-				afterHash, ok := SkipBalanced(tokens, pos, "{", "}")
+				afterHash, ok := dt.SkipBalanced(tokens, pos, "{")
 				if !ok {
 					return argTokens, false, pos + 1, 0, false
 				}
 				if collectingFirst {
-					argTokens = append(argTokens, tokens[pos:afterHash]...)
+					argTokens = append(argTokens, tk, tokens[afterHash-1])
 				}
 				pos = afterHash
 				curLine = tokens[pos-1].Line
@@ -1371,13 +1438,13 @@ func rbExtractCallFirstArg(tokens []Token, startIdx, stmtLine int) (argTokens []
 			}
 			return argTokens, true, pos, pos, true
 		}
-		if depth == 0 && tk.Kind == TokPunct && (tk.Value == ";" || tk.Value == "}") {
+		if tk.Kind == TokPunct && (tk.Value == ";" || tk.Value == "}") {
 			break
 		}
-		if depth == 0 && tk.Kind == TokIdent && tk.Value == "end" {
+		if tk.Kind == TokIdent && tk.Value == "end" {
 			break
 		}
-		if depth == 0 && tk.Kind == TokPunct && tk.Value == "," {
+		if tk.Kind == TokPunct && tk.Value == "," {
 			collectingFirst = false
 			pos++
 			// Trailing comma continues onto the next line in Ruby
@@ -1387,11 +1454,20 @@ func rbExtractCallFirstArg(tokens []Token, startIdx, stmtLine int) (argTokens []
 			continue
 		}
 		if tk.Kind == TokPunct && (tk.Value == "(" || tk.Value == "[") {
-			depth++
-		} else if tk.Kind == TokPunct && (tk.Value == ")" || tk.Value == "]") {
-			if depth > 0 {
-				depth--
+			afterGroup, ok := dt.SkipBalanced(tokens, pos, tk.Value)
+			if !ok {
+				if collectingFirst {
+					argTokens = append(argTokens, tk)
+				}
+				pos = total
+				break
 			}
+			if collectingFirst {
+				argTokens = append(argTokens, tk, tokens[afterGroup-1])
+			}
+			pos = afterGroup
+			curLine = tokens[pos-1].Line
+			continue
 		}
 		if collectingFirst {
 			argTokens = append(argTokens, tk)
@@ -1424,34 +1500,24 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 	source = normalizeTestSource(source)
 	tokens := rbTokenize(source)
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
-	var scopeStack []rbScopeEntry
+	// Separate O(1) LIFO stacks for `end`-terminated and `}`-terminated scopes so
+	// unmatched `}` / `end` never scan or shift across the other stack.
+	var endStack []rbEndScopeFrame
+	var braceStack []*rbDescribeNode
+	var currentEndDescribe *rbDescribeNode
+	var currentBraceDescribe *rbDescribeNode
+	var currentClass *ScopeNode
+	nextDescSeq := 0
+	var classDotCache map[*ScopeNode]string
+
 	describeBlockIndices := make(map[int]string)
 	inLoopHeader := false
 	loopHeaderLine := -1
 
 	var rawLiterals []rbRawLiteral
 	dynamicCount := 0
-
-	currentDescribeScope := func() []string {
-		var scope []string
-		for _, entry := range scopeStack {
-			if entry.role == "describe" && entry.hasName {
-				scope = append(scope, entry.name)
-			}
-		}
-		return scope
-	}
-
-	currentClassScope := func() []string {
-		var scope []string
-		for _, entry := range scopeStack {
-			if entry.role == "class" && entry.hasName {
-				scope = append(scope, entry.name)
-			}
-		}
-		return scope
-	}
 
 	i := 0
 	for i < total {
@@ -1463,39 +1529,36 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 
 		// Brace blocks `{ ... }`
 		if tk.Kind == TokPunct && tk.Value == "{" {
+			braceStack = append(braceStack, currentBraceDescribe)
 			if suiteName, ok := describeBlockIndices[i]; ok {
 				delete(describeBlockIndices, i)
-				scopeStack = append(scopeStack, rbScopeEntry{
-					closeKind: "}",
-					role:      "describe",
-					name:      suiteName,
-					hasName:   true,
-				})
-			} else {
-				scopeStack = append(scopeStack, rbScopeEntry{closeKind: "}", role: "other"})
+				nextDescSeq++
+				currentBraceDescribe = &rbDescribeNode{
+					parent: currentBraceDescribe,
+					name:   suiteName,
+					seq:    nextDescSeq,
+				}
 			}
 			i++
 			continue
 		}
 
 		if tk.Kind == TokPunct && tk.Value == "}" {
-			for k := len(scopeStack) - 1; k >= 0; k-- {
-				if scopeStack[k].closeKind == "}" {
-					scopeStack = append(scopeStack[:k], scopeStack[k+1:]...)
-					break
-				}
+			if len(braceStack) > 0 {
+				currentBraceDescribe = braceStack[len(braceStack)-1]
+				braceStack = braceStack[:len(braceStack)-1]
 			}
 			i++
 			continue
 		}
 
-		// `end` closes the innermost `"end"` scope
+		// `end` closes the innermost `"end"` scope in O(1)
 		if tk.Kind == TokIdent && tk.Value == "end" && !rbIsMemberAccess(tokens, i) {
-			for k := len(scopeStack) - 1; k >= 0; k-- {
-				if scopeStack[k].closeKind == "end" {
-					scopeStack = append(scopeStack[:k], scopeStack[k+1:]...)
-					break
-				}
+			if len(endStack) > 0 {
+				top := endStack[len(endStack)-1]
+				endStack = endStack[:len(endStack)-1]
+				currentEndDescribe = top.prevDescribe
+				currentClass = top.prevClass
 			}
 			inLoopHeader = false
 			i++
@@ -1509,16 +1572,18 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 				i++
 				continue
 			}
+			endStack = append(endStack, rbEndScopeFrame{
+				prevDescribe: currentEndDescribe,
+				prevClass:    currentClass,
+			})
 			if suiteName, ok := describeBlockIndices[i]; ok {
 				delete(describeBlockIndices, i)
-				scopeStack = append(scopeStack, rbScopeEntry{
-					closeKind: "end",
-					role:      "describe",
-					name:      suiteName,
-					hasName:   true,
-				})
-			} else {
-				scopeStack = append(scopeStack, rbScopeEntry{closeKind: "end", role: "other"})
+				nextDescSeq++
+				currentEndDescribe = &rbDescribeNode{
+					parent: currentEndDescribe,
+					name:   suiteName,
+					seq:    nextDescSeq,
+				}
 			}
 			i++
 			continue
@@ -1526,12 +1591,15 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 
 		// `class <Name>` / `class << self`
 		if tk.Kind == TokIdent && tk.Value == "class" && !rbIsMemberAccess(tokens, i) {
+			endStack = append(endStack, rbEndScopeFrame{
+				prevDescribe: currentEndDescribe,
+				prevClass:    currentClass,
+			})
 			if i+2 < total &&
 				tokens[i+1].Kind == TokPunct &&
 				tokens[i+1].Value == "<" &&
 				tokens[i+2].Kind == TokPunct &&
 				tokens[i+2].Value == "<" {
-				scopeStack = append(scopeStack, rbScopeEntry{closeKind: "end", role: "other"})
 				i += 3
 				continue
 			}
@@ -1547,34 +1615,35 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 					parts = append(parts, tokens[pos+2].Value)
 					pos += 3
 				}
-				scopeStack = append(scopeStack, rbScopeEntry{
-					closeKind: "end",
-					role:      "class",
-					name:      strings.Join(parts, "."),
-					hasName:   true,
-				})
+				currentClass = PushScope(currentClass, strings.Join(parts, "."))
 				i = pos
 				continue
 			}
-			scopeStack = append(scopeStack, rbScopeEntry{closeKind: "end", role: "other"})
 			i++
 			continue
 		}
 
 		// `def <name>` (Minitest `def test_*`)
 		if tk.Kind == TokIdent && tk.Value == "def" && !rbIsMemberAccess(tokens, i) {
-			if !rbIsEndlessDef(tokens, i) {
-				scopeStack = append(scopeStack, rbScopeEntry{closeKind: "end", role: "other"})
+			if !rbIsEndlessDef(tokens, i, dt) {
+				endStack = append(endStack, rbEndScopeFrame{
+					prevDescribe: currentEndDescribe,
+					prevClass:    currentClass,
+				})
 			}
 			if i+1 < total && tokens[i+1].Kind == TokIdent {
 				isSingleton := i+2 < total && tokens[i+2].Kind == TokPunct && tokens[i+2].Value == "."
 				if !isSingleton && strings.HasPrefix(tokens[i+1].Value, "test_") {
-					clsScope := currentClassScope()
-					if len(clsScope) > 0 {
-						parts := make([]string, 0, len(clsScope)+1)
-						parts = append(parts, clsScope...)
-						parts = append(parts, tokens[i+1].Value)
-						rawLiterals = append(rawLiterals, rbRawLiteral{title: strings.Join(parts, ".")})
+					if currentClass != nil {
+						if classDotCache == nil {
+							classDotCache = make(map[*ScopeNode]string)
+						}
+						prefix, ok := classDotCache[currentClass]
+						if !ok {
+							prefix = currentClass.Join(".")
+							classDotCache[currentClass] = prefix
+						}
+						rawLiterals = append(rawLiterals, rbRawLiteral{title: prefix + "." + tokens[i+1].Value})
 					} else {
 						rawLiterals = append(rawLiterals, rbRawLiteral{title: tokens[i+1].Value})
 					}
@@ -1590,7 +1659,10 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 		if tk.Kind == TokIdent &&
 			(tk.Value == "module" || tk.Value == "begin" || tk.Value == "case") &&
 			!rbIsMemberAccess(tokens, i) {
-			scopeStack = append(scopeStack, rbScopeEntry{closeKind: "end", role: "other"})
+			endStack = append(endStack, rbEndScopeFrame{
+				prevDescribe: currentEndDescribe,
+				prevClass:    currentClass,
+			})
 			i++
 			continue
 		}
@@ -1600,7 +1672,10 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 			rbCondBlockOpeners[tk.Value] &&
 			!rbIsMemberAccess(tokens, i) &&
 			rbIsCondOpener(tokens, i) {
-			scopeStack = append(scopeStack, rbScopeEntry{closeKind: "end", role: "other"})
+			endStack = append(endStack, rbEndScopeFrame{
+				prevDescribe: currentEndDescribe,
+				prevClass:    currentClass,
+			})
 			if rbLoopHeaderKeywords[tk.Value] {
 				inLoopHeader = true
 				loopHeaderLine = tk.Line
@@ -1626,7 +1701,7 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 			if isRSpecDescribe {
 				argStart = i + 3
 			}
-			argTokens, ok, resumeIdx, blockIdx, hasBlock := rbExtractCallFirstArg(tokens, argStart, tk.Line)
+			argTokens, ok, resumeIdx, blockIdx, hasBlock := rbExtractCallFirstArg(tokens, argStart, tk.Line, dt)
 			if ok && hasBlock && len(argTokens) > 0 {
 				if len(argTokens) == 1 &&
 					(argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString || argTokens[0].Kind == TokIdent) {
@@ -1660,13 +1735,13 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 			rbRSpecExamples[tk.Value] &&
 			!rbIsMemberAccess(tokens, i) &&
 			rbIsStmtStart(tokens, i) {
-			argTokens, ok, resumeIdx, _, hasBlock := rbExtractCallFirstArg(tokens, i+1, tk.Line)
+			argTokens, ok, resumeIdx, _, hasBlock := rbExtractCallFirstArg(tokens, i+1, tk.Line, dt)
 			if ok && len(argTokens) > 0 {
-				scope := currentDescribeScope()
 				if len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) {
 					rawLiterals = append(rawLiterals, rbRawLiteral{
-						suites: scope,
-						title:  argTokens[0].Value,
+						endDesc:   currentEndDescribe,
+						braceDesc: currentBraceDescribe,
+						title:     argTokens[0].Value,
 					})
 				} else if hasBlock {
 					dynamicCount++
@@ -1686,17 +1761,17 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 			!rbIsMemberAccess(tokens, i) &&
 			rbIsStmtStart(tokens, i) &&
 			i+1 < total {
-			argTokens, ok, resumeIdx, _, hasBlock := rbExtractCallFirstArg(tokens, i+1, tk.Line)
+			argTokens, ok, resumeIdx, _, hasBlock := rbExtractCallFirstArg(tokens, i+1, tk.Line, dt)
 			if ok && hasBlock && len(argTokens) > 0 {
-				scope := currentDescribeScope()
-				if len(scope) == 0 {
-					scope = currentClassScope()
-				}
 				if len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) {
-					rawLiterals = append(rawLiterals, rbRawLiteral{
-						suites: scope,
-						title:  argTokens[0].Value,
-					})
+					item := rbRawLiteral{title: argTokens[0].Value}
+					if currentEndDescribe != nil || currentBraceDescribe != nil {
+						item.endDesc = currentEndDescribe
+						item.braceDesc = currentBraceDescribe
+					} else {
+						item.clsScope = currentClass
+					}
+					rawLiterals = append(rawLiterals, item)
 				} else {
 					dynamicCount++
 				}
@@ -1714,12 +1789,13 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 			tk.Value == "control" &&
 			!rbIsMemberAccess(tokens, i) &&
 			rbIsStmtStart(tokens, i) {
-			argTokens, ok, resumeIdx, blockIdx, hasBlock := rbExtractCallFirstArg(tokens, i+1, tk.Line)
+			argTokens, ok, resumeIdx, blockIdx, hasBlock := rbExtractCallFirstArg(tokens, i+1, tk.Line, dt)
 			hasDo := hasBlock && tokens[blockIdx].Kind == TokIdent && tokens[blockIdx].Value == "do"
 			if ok && hasDo && len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) {
 				rawLiterals = append(rawLiterals, rbRawLiteral{
-					suites: currentDescribeScope(),
-					title:  argTokens[0].Value,
+					endDesc:   currentEndDescribe,
+					braceDesc: currentBraceDescribe,
+					title:     argTokens[0].Value,
 				})
 			}
 			if resumeIdx > i {
@@ -1737,16 +1813,38 @@ func DiscoverRubyTestsSource(source string) DiscoveredFileTests {
 	for _, item := range rawLiterals {
 		titleCounts[item.title]++
 	}
+	var descJoinCache map[rbDescKey]string
+	var clsJoinCache map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
-		if titleCounts[item.title] > 1 && len(item.suites) > 0 {
-			parts := make([]string, 0, len(item.suites)+1)
-			parts = append(parts, item.suites...)
-			parts = append(parts, item.title)
-			literals = append(literals, strings.Join(parts, " > "))
-		} else {
-			literals = append(literals, item.title)
+		if titleCounts[item.title] > 1 {
+			if item.endDesc != nil || item.braceDesc != nil {
+				if descJoinCache == nil {
+					descJoinCache = make(map[rbDescKey]string)
+				}
+				key := rbDescKey{endDesc: item.endDesc, braceDesc: item.braceDesc}
+				prefix, ok := descJoinCache[key]
+				if !ok {
+					prefix = rbJoinDescribeScope(item.endDesc, item.braceDesc)
+					descJoinCache[key] = prefix
+				}
+				literals = append(literals, prefix+" > "+item.title)
+				continue
+			}
+			if item.clsScope != nil {
+				if clsJoinCache == nil {
+					clsJoinCache = make(map[*ScopeNode]string)
+				}
+				prefix, ok := clsJoinCache[item.clsScope]
+				if !ok {
+					prefix = item.clsScope.Join(" > ")
+					clsJoinCache[item.clsScope] = prefix
+				}
+				literals = append(literals, prefix+" > "+item.title)
+				continue
+			}
 		}
+		literals = append(literals, item.title)
 	}
 
 	return DiscoveredFileTests{

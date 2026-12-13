@@ -210,9 +210,15 @@ func resolveContainedTestRoot(repoRoot, testRoot string) (string, string) {
 }
 
 // walkDirPreOrder walks startDir in exact Python os.walk pre-order:
-// sorted files in the current directory first, then recursing into sorted
-// non-skipped, non-symlink/junction subdirectories.
-func walkDirPreOrder(startDir string, visitFile func(fpath, fname string)) {
+// sorted regular files in the current directory first, then recursing into
+// sorted non-skipped, non-pruned, non-symlink/junction subdirectories.
+//
+// Symlinks (files and directories) and non-regular entries are skipped via
+// entry.Type() without redundant per-file Lstat syscalls. Non-skipped,
+// non-pruned directories additionally check fsutil.IsSymlinkOrJunction (failing
+// closed on error) to catch Windows NTFS directory junctions that report
+// ModeDir without ModeSymlink.
+func walkDirPreOrder(startDir string, shouldPruneDir func(dirPath string) bool, visitFile func(fpath, fname string)) {
 	var walk func(dir string)
 	walk = func(dir string) {
 		entries, err := os.ReadDir(dir)
@@ -223,25 +229,29 @@ func walkDirPreOrder(startDir string, visitFile func(fpath, fname string)) {
 		var dirs []string
 		for _, entry := range entries {
 			name := entry.Name()
-			full := filepath.Join(dir, name)
-			isLink, lerr := fsutil.IsSymlinkOrJunction(full)
-			if lerr != nil {
-				// Fail closed on inspection errors.
+			typ := entry.Type()
+			if typ&os.ModeSymlink != 0 {
+				// Skip symlink files and symlink directories without extra Lstat.
 				continue
 			}
-			if isLink {
-				// Never descend into symlink/junction directories; pass symlinked files
-				// through visitFile where isContainedRegularFile skips them cleanly.
-				if !entry.IsDir() {
-					files = append(files, name)
+			if typ.IsDir() {
+				if skipDirs[name] {
+					continue
 				}
+				full := filepath.Join(dir, name)
+				if shouldPruneDir != nil && shouldPruneDir(full) {
+					continue
+				}
+				// Catch Windows NTFS junctions (which report ModeDir without
+				// ModeSymlink) and fail closed on inspection errors.
+				isLink, lerr := fsutil.IsSymlinkOrJunction(full)
+				if lerr != nil || isLink {
+					continue
+				}
+				dirs = append(dirs, name)
 				continue
 			}
-			if entry.IsDir() {
-				if !skipDirs[name] {
-					dirs = append(dirs, name)
-				}
-			} else {
+			if typ.IsRegular() {
 				files = append(files, name)
 			}
 		}
@@ -446,6 +456,84 @@ func isIgnored(relFile, fname string, ignoreGlobs []string) bool {
 	return false
 }
 
+// shouldPruneIgnoredDir reports whether an ignore glob unambiguously matches
+// EVERY possible descendant file inside relDirPosix (at any depth), allowing
+// directory traversal to skip the entire subtree safely.
+//
+// File-only patterns (e.g. "tests/fixtures/*.py", "*.snap", "tests/fixtures/foo.py")
+// and single-level relative patterns (e.g. "fixtures/*" against "tests/fixtures")
+// never prune the directory so non-ignored sibling or nested files are still visited.
+func shouldPruneIgnoredDir(relDirPosix string, ignoreGlobs []string) bool {
+	if len(ignoreGlobs) == 0 || relDirPosix == "" || relDirPosix == "." {
+		return false
+	}
+	normDir := strings.Trim(strings.ReplaceAll(relDirPosix, `\`, "/"), "/")
+	if normDir == "" {
+		return false
+	}
+	for _, rawPattern := range ignoreGlobs {
+		pattern := strings.ReplaceAll(rawPattern, `\`, "/")
+		if pattern == "" || strings.HasPrefix(pattern, "/") {
+			continue
+		}
+		// 1. fnmatchMatch with a trailing '*' matches normDir -> also matches
+		//    normDir + "/" + anyDescendant because fnmatch '*' crosses '/'.
+		if strings.HasSuffix(pattern, "*") && fnmatchMatch(normDir, pattern) {
+			return true
+		}
+		// 2. Pattern ending in "/*" matches normDir + "/" + anyDescendant via
+		//    fnmatchMatch whenever its prefix matches normDir.
+		if strings.HasSuffix(pattern, "/*") {
+			prefix := strings.TrimSuffix(pattern, "/*")
+			if prefix != "" && fnmatchMatch(normDir, prefix) {
+				return true
+			}
+		}
+		// 3. Pattern ending in a single "/**" (no trailing slash) matches
+		//    normDir + "/" + anyDescendant via fnmatchMatch whenever its prefix
+		//    matches normDir.
+		if strings.HasSuffix(pattern, "/**") {
+			prefix := strings.TrimSuffix(pattern, "/**")
+			if prefix != "" && fnmatchMatch(normDir, prefix) {
+				return true
+			}
+		}
+		// 4. PurePosixPath.match with trailing "/**" (ignoring trailing slashes,
+		//    matching posixPathMatch) matches normDir + "/" + anyDescendant
+		//    whenever prefix matches normDir via posixPathMatch.
+		trimmed := strings.TrimRight(pattern, "/")
+		if trimmed == "**" {
+			return true
+		}
+		if strings.HasSuffix(trimmed, "/**") {
+			prefix := trimmed
+			for strings.HasSuffix(prefix, "/**") {
+				prefix = strings.TrimSuffix(prefix, "/**")
+			}
+			if prefix == "" || prefix == "**" {
+				return true
+			}
+			if posixPathMatch(normDir, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func makeDirPruner(root string, ignoreGlobs []string) func(string) bool {
+	if len(ignoreGlobs) == 0 {
+		return nil
+	}
+	return func(dirPath string) bool {
+		relDir, err := relPosixPath(root, dirPath)
+		if err != nil {
+			return false
+		}
+		return shouldPruneIgnoredDir(relDir, ignoreGlobs)
+	}
+}
+
 func unescapeQuoted(text string) string {
 	text = strings.ReplaceAll(text, `\"`, `"`)
 	text = strings.ReplaceAll(text, `\'`, `'`)
@@ -594,13 +682,9 @@ func collectTestsDocFiles(docPath, repoRoot string) []string {
 		path string
 	}
 	var collected []docFile
-	walkDirPreOrder(docPath, func(fpath, fname string) {
+	walkDirPreOrder(docPath, nil, func(fpath, fname string) {
 		lower := strings.ToLower(fname)
 		if !strings.HasSuffix(lower, ".md") || lower == "readme.md" {
-			return
-		}
-		isLink, lerr := fsutil.IsSymlinkOrJunction(fpath)
-		if lerr != nil || isLink {
 			return
 		}
 		if !isContainedRegularFile(fpath, repoRoot) {
@@ -645,6 +729,7 @@ func FindDocReaderTests(repoRoot string, opts FindDocReadersOptions) ([]testpars
 	findings := []testparsers.DocReaderFinding{}
 	parseErrors := []string{}
 	visited := make(map[string]bool)
+	pruneDir := makeDirPruner(root, opts.IgnoreGlobs)
 
 	for _, testRoot := range defaultTestRoots(opts.TestRoots) {
 		absRoot, errMsg := resolveContainedTestRoot(root, testRoot)
@@ -659,8 +744,11 @@ func FindDocReaderTests(repoRoot string, opts FindDocReadersOptions) ([]testpars
 		if serr != nil || !info.IsDir() {
 			continue
 		}
+		if pruneDir != nil && pruneDir(absRoot) {
+			continue
+		}
 
-		walkDirPreOrder(absRoot, func(fpath, fname string) {
+		walkDirPreOrder(absRoot, pruneDir, func(fpath, fname string) {
 			relFile, rerr := relPosixPath(root, fpath)
 			if rerr != nil {
 				return
@@ -672,14 +760,21 @@ func FindDocReaderTests(repoRoot string, opts FindDocReadersOptions) ([]testpars
 			if isIgnored(relFile, fname, opts.IgnoreGlobs) {
 				return
 			}
-			if !isContainedRegularFile(fpath, root) {
+			adapter, source, hasSource, merr := testparsers.MatchAdapterInRoot(root, fpath, relFile)
+			if merr != nil || adapter == nil || adapter.DocReaderMode == testparsers.DocReaderModeNonFileIODSL || adapter.CheckDocReadersSource == nil {
 				return
 			}
-			adapter, ok := testparsers.AdapterForFile(fpath, relFile)
-			if !ok || adapter == nil || adapter.DocReaderMode == testparsers.DocReaderModeNonFileIODSL || adapter.CheckDocReaders == nil {
-				return
+			if !hasSource {
+				var readErr error
+				source, readErr = testparsers.ReadTestFileInRoot(root, relFile)
+				if readErr != nil {
+					if opts.CollectParseErrors {
+						parseErrors = append(parseErrors, formatParserError(relFile, adapter.Name, readErr))
+					}
+					return
+				}
 			}
-			fileFindings, ferr := adapter.CheckDocReaders(fpath, relFile)
+			fileFindings, ferr := adapter.CheckDocReadersSource(source, relFile)
 			if ferr != nil {
 				if opts.CollectParseErrors {
 					parseErrors = append(parseErrors, formatParserError(relFile, adapter.Name, ferr))
@@ -718,6 +813,7 @@ func FindUnsupportedLanguageTestFiles(repoRoot string, testRoots, ignoreGlobs []
 
 	found := []string{}
 	visited := make(map[string]bool)
+	pruneDir := makeDirPruner(root, ignoreGlobs)
 
 	for _, testRoot := range defaultTestRoots(testRoots) {
 		absRoot, errMsg := resolveContainedTestRoot(root, testRoot)
@@ -728,8 +824,11 @@ func FindUnsupportedLanguageTestFiles(repoRoot string, testRoots, ignoreGlobs []
 		if serr != nil || !info.IsDir() {
 			continue
 		}
+		if pruneDir != nil && pruneDir(absRoot) {
+			continue
+		}
 
-		walkDirPreOrder(absRoot, func(fpath, fname string) {
+		walkDirPreOrder(absRoot, pruneDir, func(fpath, fname string) {
 			if testparsers.IsPythonTestFile(fpath, "") || testparsers.IsJSTestFile(fpath, "") {
 				return
 			}
@@ -744,13 +843,10 @@ func FindUnsupportedLanguageTestFiles(repoRoot string, testRoots, ignoreGlobs []
 			if isIgnored(relFile, fname, ignoreGlobs) {
 				return
 			}
-			if !isContainedRegularFile(fpath, root) {
-				return
-			}
 			if !testparsers.UnsupportedTestFileRe.MatchString(fname) {
 				return
 			}
-			if _, matched := testparsers.AdapterForFile(fpath, relFile); matched {
+			if adapter, _, _, merr := testparsers.MatchAdapterInRoot(root, fpath, relFile); merr != nil || adapter != nil {
 				return
 			}
 			found = append(found, relFile)
@@ -824,8 +920,8 @@ func CheckTestsParity(repoRoot string, opts CheckOptions) (*TestParityReport, er
 		}
 	}
 
-	// 1. Validate test_roots and discover tests across all contained test_roots.
-	var validTestRoots []string
+	// 1. Validate test_roots and discover tests (plus doc-reader findings when
+	// enabled) in a single os.Root-backed pass across all contained test_roots.
 	var resolvedRoots []string
 	for _, testRoot := range defaultTestRoots(opts.TestRoots) {
 		absRoot, errMsg := resolveContainedTestRoot(root, testRoot)
@@ -833,7 +929,6 @@ func CheckTestsParity(repoRoot string, opts CheckOptions) (*TestParityReport, er
 			report.ParseErrors = append(report.ParseErrors, errMsg)
 			continue
 		}
-		validTestRoots = append(validTestRoots, testRoot)
 		resolvedRoots = append(resolvedRoots, absRoot)
 	}
 
@@ -841,13 +936,17 @@ func CheckTestsParity(repoRoot string, opts CheckOptions) (*TestParityReport, er
 	dynamicCountsByFile := make(map[string]int)
 	var unsupportedFiles []string
 	visitedFiles := make(map[string]bool)
+	pruneDir := makeDirPruner(root, opts.IgnoreGlobs)
 
 	for _, absRoot := range resolvedRoots {
 		info, serr := os.Stat(absRoot)
 		if serr != nil || !info.IsDir() {
 			continue
 		}
-		walkDirPreOrder(absRoot, func(fpath, fname string) {
+		if pruneDir != nil && pruneDir(absRoot) {
+			continue
+		}
+		walkDirPreOrder(absRoot, pruneDir, func(fpath, fname string) {
 			relFile, rerr := relPosixPath(root, fpath)
 			if rerr != nil {
 				return
@@ -859,15 +958,41 @@ func CheckTestsParity(repoRoot string, opts CheckOptions) (*TestParityReport, er
 			if isIgnored(relFile, fname, opts.IgnoreGlobs) {
 				return
 			}
-			if !isContainedRegularFile(fpath, root) {
+
+			adapter, source, hasSource, merr := testparsers.MatchAdapterInRoot(root, fpath, relFile)
+			if merr != nil {
 				return
 			}
+			if adapter != nil {
+				if !hasSource {
+					var readErr error
+					source, readErr = testparsers.ReadTestFileInRoot(root, relFile)
+					if readErr != nil {
+						report.ParseErrors = append(report.ParseErrors, formatParserError(relFile, adapter.Name, readErr))
+						return
+					}
+				}
 
-			if adapter, ok := testparsers.AdapterForFile(fpath, relFile); ok && adapter != nil {
-				discovered, derr := adapter.Discover(fpath)
-				if derr != nil {
-					report.ParseErrors = append(report.ParseErrors, formatParserError(relFile, adapter.Name, derr))
-					return
+				var discovered testparsers.DiscoveredFileTests
+				var docFindings []testparsers.DocReaderFinding
+				if !opts.SkipDocReaders && adapter.DiscoverAndCheckDocReadersSource != nil {
+					var derr error
+					discovered, docFindings, derr = adapter.DiscoverAndCheckDocReadersSource(source, relFile)
+					if derr != nil && discovered.ParseError == "" {
+						report.ParseErrors = append(report.ParseErrors, formatParserError(relFile, adapter.Name, derr))
+						return
+					}
+				} else {
+					discovered = testparsers.DiscoverTestsSourceWithPath(adapter, source, relFile)
+					if !opts.SkipDocReaders && adapter.DocReaderMode != testparsers.DocReaderModeNonFileIODSL && adapter.CheckDocReadersSource != nil {
+						if found, ferr := adapter.CheckDocReadersSource(source, relFile); ferr == nil {
+							docFindings = found
+						}
+					}
+				}
+
+				if len(docFindings) > 0 {
+					report.DocReaders = append(report.DocReaders, docFindings...)
 				}
 				if discovered.ParseError != "" {
 					report.ParseErrors = append(report.ParseErrors, fmt.Sprintf("%s: %s", relFile, discovered.ParseError))
@@ -1054,17 +1179,6 @@ func CheckTestsParity(repoRoot string, opts CheckOptions) (*TestParityReport, er
 	for _, d := range unmatchedDoc {
 		if !matchedDocKeys[d] {
 			report.Extra = append(report.Extra, fmt.Sprintf("%s::%s (line %d)", d.file, d.name, d.line))
-		}
-	}
-
-	if !opts.SkipDocReaders && len(validTestRoots) > 0 {
-		findings, _, ferr := FindDocReaderTests(root, FindDocReadersOptions{
-			TestRoots:          validTestRoots,
-			IgnoreGlobs:        opts.IgnoreGlobs,
-			CollectParseErrors: false,
-		})
-		if ferr == nil {
-			report.DocReaders = findings
 		}
 	}
 

@@ -50,7 +50,7 @@ func IsPHPTestFile(path, relPosix string) bool {
 	return phpTestFileRE.MatchString(filepath.Base(path))
 }
 
-func phpAttributeHasTest(tokens []Token, lbracketIdx, closeAfter int) bool {
+func phpAttributeHasTest(tokens []Token, lbracketIdx, closeAfter int, dt *DelimTable) bool {
 	pos := lbracketIdx + 1
 	end := closeAfter - 1 // index of `]`
 	for pos < end {
@@ -72,7 +72,7 @@ func phpAttributeHasTest(tokens []Token, lbracketIdx, closeAfter int) bool {
 		}
 
 		if pos < end && tokens[pos].Kind == TokPunct && tokens[pos].Value == "(" {
-			afterArgs, ok := SkipBalanced(tokens, pos, "(", ")")
+			afterArgs, ok := dt.SkipBalanced(tokens, pos, "(")
 			if !ok || afterArgs > end {
 				return false
 			}
@@ -92,7 +92,29 @@ func phpAttributeHasTest(tokens []Token, lbracketIdx, closeAfter int) bool {
 	return false
 }
 
-func phpIsPrecededByNew(tokens []Token, classIdx int) bool {
+func phpComputeBracketOpens(tokens []Token) []int {
+	n := len(tokens)
+	opens := make([]int, n)
+	for i := range opens {
+		opens[i] = -1
+	}
+	var stack []int
+	for i, tk := range tokens {
+		if tk.Kind != TokPunct {
+			continue
+		}
+		if tk.Value == "[" {
+			stack = append(stack, i)
+		} else if tk.Value == "]" && len(stack) > 0 {
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			opens[i] = top
+		}
+	}
+	return opens
+}
+
+func phpIsPrecededByNew(tokens []Token, classIdx int, bracketOpens *[]int) bool {
 	pos := classIdx - 1
 	for pos >= 0 {
 		tk := tokens[pos]
@@ -101,20 +123,12 @@ func phpIsPrecededByNew(tokens []Token, classIdx int) bool {
 			continue
 		}
 		if tk.Kind == TokPunct && tk.Value == "]" {
-			depth := 1
-			scan := pos - 1
-			for scan >= 0 && depth > 0 {
-				if tokens[scan].Kind == TokPunct {
-					if tokens[scan].Value == "]" {
-						depth++
-					} else if tokens[scan].Value == "[" {
-						depth--
-					}
-				}
-				scan--
+			if *bracketOpens == nil {
+				*bracketOpens = phpComputeBracketOpens(tokens)
 			}
-			if depth == 0 && scan >= 0 && tokens[scan].Kind == TokPunct && tokens[scan].Value == "#" {
-				pos = scan - 1
+			openIdx := (*bracketOpens)[pos]
+			if openIdx > 0 && tokens[openIdx-1].Kind == TokPunct && tokens[openIdx-1].Value == "#" {
+				pos = openIdx - 2
 				continue
 			}
 			return false
@@ -124,7 +138,10 @@ func phpIsPrecededByNew(tokens []Token, classIdx int) bool {
 	return false
 }
 
-func phpFindBodyBrace(tokens []Token, startIdx int) (int, bool) {
+func phpFindBodyBrace(tokens []Token, startIdx int, dt *DelimTable) (int, bool) {
+	if startIdx > dt.LastOpenBrace() {
+		return 0, false
+	}
 	total := len(tokens)
 	pos := startIdx
 	for pos < total {
@@ -136,45 +153,45 @@ func phpFindBodyBrace(tokens []Token, startIdx int) (int, bool) {
 			case ";", "}":
 				return 0, false
 			case "(":
-				after, ok := SkipBalanced(tokens, pos, "(", ")")
+				after, ok := dt.SkipBalanced(tokens, pos, "(")
 				if !ok {
 					return 0, false
 				}
 				pos = after
 				continue
 			}
+		} else if tk.Kind == TokIdent && (strings.EqualFold(tk.Value, "class") || strings.EqualFold(tk.Value, "function")) {
+			return 0, false
 		}
 		pos++
 	}
 	return 0, false
 }
 
-func phpReadFirstCallArg(tokens []Token, openParenIdx int) ([]Token, string, int) {
+func phpReadFirstCallArg(tokens []Token, openParenIdx int, dt *DelimTable) ([]Token, string, int) {
 	var argTokens []Token
-	depth := 0
 	scan := openParenIdx + 1
 	total := len(tokens)
 	term := ""
 	for scan < total {
 		tk := tokens[scan]
-		if tk.Kind == TokPunct && (tk.Value == "(" || tk.Value == "[" || tk.Value == "{") {
-			depth++
-			argTokens = append(argTokens, tk)
-		} else if tk.Kind == TokPunct && (tk.Value == ")" || tk.Value == "]" || tk.Value == "}") {
-			if depth == 0 && tk.Value == ")" {
-				term = ")"
-				break
+		if tk.Kind == TokPunct {
+			switch tk.Value {
+			case "(", "[", "{":
+				argTokens = append(argTokens, tk)
+				closeIdx := dt.Match(scan)
+				if closeIdx < 0 {
+					return argTokens, "", total
+				}
+				scan = closeIdx + 1
+				continue
+			case ")":
+				return argTokens, ")", scan
+			case ",":
+				return argTokens, ",", scan
 			}
-			if depth > 0 {
-				depth--
-			}
-			argTokens = append(argTokens, tk)
-		} else if tk.Kind == TokPunct && tk.Value == "," && depth == 0 {
-			term = ","
-			break
-		} else {
-			argTokens = append(argTokens, tk)
 		}
+		argTokens = append(argTokens, tk)
 		scan++
 	}
 	return argTokens, term, scan
@@ -200,6 +217,8 @@ func DiscoverPHPTests(path string) (DiscoveredFileTests, error) {
 func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 	tokens := TokenizeCFamily(source, phpLexerConfig())
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
+	var bracketOpens []int
 
 	braceDepth := 0
 	var classStack []phpClassEntry
@@ -266,8 +285,8 @@ func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 		if tk.Kind == TokPunct && tk.Value == "#" &&
 			i+1 < total &&
 			tokens[i+1].Kind == TokPunct && tokens[i+1].Value == "[" {
-			if afterAttr, ok := SkipBalanced(tokens, i+1, "[", "]"); ok {
-				if phpAttributeHasTest(tokens, i+1, afterAttr) {
+			if afterAttr, ok := dt.SkipBalanced(tokens, i+1, "["); ok {
+				if phpAttributeHasTest(tokens, i+1, afterAttr, dt) {
 					hasTestAttr = true
 					attrBraceDepth = braceDepth
 				}
@@ -281,12 +300,12 @@ func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 		// Class declaration (ignoring `Foo::class` and anonymous `new [#[...]] [readonly] class`)
 		if tk.Kind == TokIdent && strings.EqualFold(tk.Value, "class") &&
 			(i == 0 || !(tokens[i-1].Kind == TokPunct && tokens[i-1].Value == ":")) &&
-			!phpIsPrecededByNew(tokens, i) &&
+			!phpIsPrecededByNew(tokens, i, &bracketOpens) &&
 			i+1 < total &&
 			tokens[i+1].Kind == TokIdent &&
 			!phpAnonClassContinuations[strings.ToLower(tokens[i+1].Value)] {
 			cname := tokens[i+1].Value
-			if openBrace, ok := phpFindBodyBrace(tokens, i+2); ok {
+			if openBrace, ok := phpFindBodyBrace(tokens, i+2, dt); ok {
 				classOpenBraces[openBrace] = cname
 			}
 			hasTestAttr = false
@@ -321,14 +340,14 @@ func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 						found = append(found, strings.Join(parts, "."))
 					}
 				} else {
-					if fnBrace, ok := phpFindBodyBrace(tokens, nameIdx+1); ok {
+					if fnBrace, ok := phpFindBodyBrace(tokens, nameIdx+1, dt); ok {
 						namedFnOpenBraces[fnBrace] = true
 					}
 				}
 				hasTestAttr = false
 				hasTestDocblock = false
 				visibility = ""
-				if afterParams, ok := SkipBalanced(tokens, nameIdx+1, "(", ")"); ok {
+				if afterParams, ok := dt.SkipBalanced(tokens, nameIdx+1, "("); ok {
 					i = afterParams
 				} else {
 					i = nameIdx + 2
@@ -369,7 +388,7 @@ func DiscoverPHPTestsSource(source string) DiscoveredFileTests {
 				}
 			}
 			if !isMemberOrDecl {
-				argTokens, term, endArgIdx := phpReadFirstCallArg(tokens, i+1)
+				argTokens, term, endArgIdx := phpReadFirstCallArg(tokens, i+1, dt)
 				if len(argTokens) > 0 {
 					isChained := term == ")" &&
 						endArgIdx+2 < total &&

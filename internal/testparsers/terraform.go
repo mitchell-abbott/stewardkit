@@ -100,13 +100,106 @@ func tfTryScanHCLHeredoc(source string, start int) (int, int, bool) {
 	return n, newlines, true
 }
 
-func tfScanHCLTemplateExpr(source string, start int) (int, int) {
-	n := len(source)
-	j := start
-	depth := 1
-	newlines := 0
+type tfScanFrame struct {
+	isExpr bool
+	depth  int
+}
 
-	for j < n && depth > 0 {
+func tfScanHCLString(source string, start int) (int, string, bool, int) {
+	n := len(source)
+	j := start + 1
+	newlines := 0
+	isDynamic := false
+	var out strings.Builder
+
+	stack := []tfScanFrame{{isExpr: false}}
+
+	for j < n && len(stack) > 0 {
+		topIdx := len(stack) - 1
+		if !stack[topIdx].isExpr {
+			capture := topIdx == 0
+			c := source[j]
+			if c == '"' {
+				j++
+				stack = stack[:topIdx]
+				continue
+			}
+			if c == '\\' {
+				if j+1 >= n {
+					return n, out.String(), isDynamic, newlines
+				}
+				nxt := source[j+1]
+				if repl, ok := tfHCLSimpleEscapes[nxt]; ok {
+					if capture {
+						out.WriteByte(repl)
+					}
+					j += 2
+					continue
+				}
+				if nxt == 'u' {
+					if r, nextJ, ok := tfDecodeUnicodeEscape(source, j+2, 4); ok {
+						if capture {
+							out.WriteRune(r)
+						}
+						j = nextJ
+						continue
+					}
+				}
+				if nxt == 'U' {
+					if r, nextJ, ok := tfDecodeUnicodeEscape(source, j+2, 8); ok {
+						if capture {
+							out.WriteRune(r)
+						}
+						j = nextJ
+						continue
+					}
+				}
+				if nxt == '\n' {
+					newlines++
+				}
+				if nxt < utf8.RuneSelf {
+					if capture {
+						out.WriteByte(nxt)
+					}
+					j += 2
+				} else {
+					r, sz := utf8.DecodeRuneInString(source[j+1:])
+					if capture {
+						out.WriteRune(r)
+					}
+					j += 1 + sz
+				}
+				continue
+			}
+			// Escaped template sequences `$${` -> `${` and `%%{` -> `%{`
+			if (c == '$' || c == '%') && j+2 < n && source[j+1] == c && source[j+2] == '{' {
+				if capture {
+					out.WriteByte(c)
+					out.WriteByte('{')
+				}
+				j += 3
+				continue
+			}
+			// Template interpolation `${...}` or directive `%{...}`
+			if (c == '$' || c == '%') && j+1 < n && source[j+1] == '{' {
+				if capture {
+					isDynamic = true
+				}
+				stack = append(stack, tfScanFrame{isExpr: true, depth: 1})
+				j += 2
+				continue
+			}
+			if c == '\n' {
+				newlines++
+			}
+			if capture {
+				out.WriteByte(c)
+			}
+			j++
+			continue
+		}
+
+		// Inside template interpolation/directive expression `${...}` / `%{...}`
 		c := source[j]
 		if c == '\n' {
 			newlines++
@@ -116,7 +209,7 @@ func tfScanHCLTemplateExpr(source string, start int) (int, int) {
 		if c == '#' {
 			rel := strings.IndexByte(source[j+1:], '\n')
 			if rel == -1 {
-				return n, newlines
+				return n, out.String(), isDynamic, newlines
 			}
 			newlines++
 			j = j + 1 + rel + 1
@@ -125,7 +218,7 @@ func tfScanHCLTemplateExpr(source string, start int) (int, int) {
 		if c == '/' && j+1 < n && source[j+1] == '/' {
 			rel := strings.IndexByte(source[j+2:], '\n')
 			if rel == -1 {
-				return n, newlines
+				return n, out.String(), isDynamic, newlines
 			}
 			newlines++
 			j = j + 2 + rel + 1
@@ -135,7 +228,7 @@ func tfScanHCLTemplateExpr(source string, start int) (int, int) {
 			rel := strings.Index(source[j+2:], "*/")
 			if rel == -1 {
 				newlines += strings.Count(source[j+2:], "\n")
-				return n, newlines
+				return n, out.String(), isDynamic, newlines
 			}
 			end := j + 2 + rel
 			newlines += strings.Count(source[j+2:end], "\n")
@@ -143,9 +236,8 @@ func tfScanHCLTemplateExpr(source string, start int) (int, int) {
 			continue
 		}
 		if c == '"' {
-			var added int
-			j, _, _, added = tfScanHCLString(source, j)
-			newlines += added
+			stack = append(stack, tfScanFrame{isExpr: false})
+			j++
 			continue
 		}
 		if c == '<' && j+1 < n && source[j+1] == '<' {
@@ -156,93 +248,22 @@ func tfScanHCLTemplateExpr(source string, start int) (int, int) {
 			}
 		}
 		if c == '{' {
-			depth++
+			stack[topIdx].depth++
 			j++
 			continue
 		}
 		if c == '}' {
-			depth--
+			stack[topIdx].depth--
 			j++
+			if stack[topIdx].depth == 0 {
+				stack = stack[:topIdx]
+			}
 			continue
 		}
 		j++
 	}
 
-	return j, newlines
-}
-
-func tfScanHCLString(source string, start int) (int, string, bool, int) {
-	n := len(source)
-	j := start + 1
-	newlines := 0
-	isDynamic := false
-	var out strings.Builder
-
-	for j < n {
-		c := source[j]
-		if c == '"' {
-			return j + 1, out.String(), isDynamic, newlines
-		}
-		if c == '\\' {
-			if j+1 >= n {
-				return n, out.String(), isDynamic, newlines
-			}
-			nxt := source[j+1]
-			if repl, ok := tfHCLSimpleEscapes[nxt]; ok {
-				out.WriteByte(repl)
-				j += 2
-				continue
-			}
-			if nxt == 'u' {
-				if r, nextJ, ok := tfDecodeUnicodeEscape(source, j+2, 4); ok {
-					out.WriteRune(r)
-					j = nextJ
-					continue
-				}
-			}
-			if nxt == 'U' {
-				if r, nextJ, ok := tfDecodeUnicodeEscape(source, j+2, 8); ok {
-					out.WriteRune(r)
-					j = nextJ
-					continue
-				}
-			}
-			if nxt == '\n' {
-				newlines++
-			}
-			if nxt < utf8.RuneSelf {
-				out.WriteByte(nxt)
-				j += 2
-			} else {
-				r, sz := utf8.DecodeRuneInString(source[j+1:])
-				out.WriteRune(r)
-				j += 1 + sz
-			}
-			continue
-		}
-		// Escaped template sequences `$${` -> `${` and `%%{` -> `%{`
-		if (c == '$' || c == '%') && j+2 < n && source[j+1] == c && source[j+2] == '{' {
-			out.WriteByte(c)
-			out.WriteByte('{')
-			j += 3
-			continue
-		}
-		// Template interpolation `${...}` or directive `%{...}`
-		if (c == '$' || c == '%') && j+1 < n && source[j+1] == '{' {
-			isDynamic = true
-			var added int
-			j, added = tfScanHCLTemplateExpr(source, j+2)
-			newlines += added
-			continue
-		}
-		if c == '\n' {
-			newlines++
-		}
-		out.WriteByte(c)
-		j++
-	}
-
-	return n, out.String(), isDynamic, newlines
+	return j, out.String(), isDynamic, newlines
 }
 
 func tfTokenizeHCL(source string) []Token {

@@ -11,14 +11,9 @@ var (
 	luaTopTestNameRE = regexp.MustCompile(`^test(?:_|[A-Z])`)
 )
 
-type luaBlockEntry struct {
-	title   string
-	isSuite bool
-}
-
 type luaRawLiteral struct {
-	suites []string
-	title  string
+	suite *ScopeNode
+	title string
 }
 
 // IsLuaTestFile reports whether path matches Lua test file conventions (*_spec.lua, *_test.lua, test_*.lua).
@@ -183,35 +178,36 @@ func luaTokenize(source string) []Token {
 	return tokens
 }
 
-func luaReadFirstArg(tokens []Token, openParenIdx int) ([]Token, string) {
-	var argTokens []Token
-	depth := 0
+func luaReadFirstArg(tokens []Token, openParenIdx int, dt *DelimTable) (argCount int, firstTok Token, term string, termIdx int) {
 	scan := openParenIdx + 1
 	total := len(tokens)
-	term := ""
 	for scan < total {
 		tk := tokens[scan]
 		if tk.Kind == TokPunct && (tk.Value == "(" || tk.Value == "[" || tk.Value == "{") {
-			depth++
-			argTokens = append(argTokens, tk)
-		} else if tk.Kind == TokPunct && (tk.Value == ")" || tk.Value == "]" || tk.Value == "}") {
-			if depth == 0 && tk.Value == ")" {
-				term = ")"
-				break
+			after, ok := dt.SkipBalanced(tokens, scan, tk.Value)
+			if !ok {
+				return argCount, firstTok, "", total
 			}
-			if depth > 0 {
-				depth--
+			if argCount == 0 {
+				firstTok = tk
 			}
-			argTokens = append(argTokens, tk)
-		} else if tk.Kind == TokPunct && tk.Value == "," && depth == 0 {
-			term = ","
-			break
-		} else {
-			argTokens = append(argTokens, tk)
+			argCount += after - scan
+			scan = after
+			continue
 		}
+		if tk.Kind == TokPunct && tk.Value == ")" {
+			return argCount, firstTok, ")", scan
+		}
+		if tk.Kind == TokPunct && tk.Value == "," {
+			return argCount, firstTok, ",", scan
+		}
+		if argCount == 0 {
+			firstTok = tk
+		}
+		argCount++
 		scan++
 	}
-	return argTokens, term
+	return argCount, firstTok, "", total
 }
 
 func luaIsMemberAccess(tokens []Token, idx int) bool {
@@ -261,9 +257,12 @@ func DiscoverLuaTestsSource(source string) DiscoveredFileTests {
 	source = normalizeTestSource(source)
 	tokens := luaTokenize(source)
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
 	// Track `end`-terminated Lua blocks: `function`, `if`, `do` (covers `for..do`, `while..do`, bare `do`).
-	var blockStack []luaBlockEntry
+	// Each entry saves the enclosing suite ScopeNode so push/pop and suite lookup are O(1).
+	var blockStack []*ScopeNode
+	var currentSuite *ScopeNode
 	braceDepth := 0
 	describeFnIndices := make(map[int]string)
 	var rawLiterals []luaRawLiteral
@@ -288,6 +287,7 @@ func DiscoverLuaTestsSource(source string) DiscoveredFileTests {
 		// `end` pops innermost `end`-terminated block.
 		if tk.Kind == TokIdent && tk.Value == "end" && !luaIsMemberAccess(tokens, i) {
 			if len(blockStack) > 0 {
+				currentSuite = blockStack[len(blockStack)-1]
 				blockStack = blockStack[:len(blockStack)-1]
 			}
 			i++
@@ -296,18 +296,17 @@ func DiscoverLuaTestsSource(source string) DiscoveredFileTests {
 
 		// `if` and `do` open an `end`-terminated block.
 		if tk.Kind == TokIdent && (tk.Value == "if" || tk.Value == "do") && !luaIsMemberAccess(tokens, i) {
-			blockStack = append(blockStack, luaBlockEntry{})
+			blockStack = append(blockStack, currentSuite)
 			i++
 			continue
 		}
 
 		// `function` opens an `end`-terminated block + checks LuaUnit non-local declarations.
 		if tk.Kind == TokIdent && tk.Value == "function" && !luaIsMemberAccess(tokens, i) {
+			blockStack = append(blockStack, currentSuite)
 			if suiteName, ok := describeFnIndices[i]; ok {
 				delete(describeFnIndices, i)
-				blockStack = append(blockStack, luaBlockEntry{title: suiteName, isSuite: true})
-			} else {
-				blockStack = append(blockStack, luaBlockEntry{})
+				currentSuite = PushScope(currentSuite, suiteName)
 			}
 			isLocal := i > 0 && tokens[i-1].Kind == TokIdent && tokens[i-1].Value == "local"
 			if !isLocal && len(blockStack) == 1 {
@@ -385,27 +384,25 @@ func DiscoverLuaTestsSource(source string) DiscoveredFileTests {
 			i+1 < total &&
 			tokens[i+1].Kind == TokPunct &&
 			tokens[i+1].Value == "(" {
-			argTokens, term := luaReadFirstArg(tokens, i+1)
-			if term == "," && len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) {
-				suiteTitle := argTokens[0].Value
+			argCount, firstTok, term, commaIdx := luaReadFirstArg(tokens, i+1, dt)
+			if term == "," && argCount == 1 && (firstTok.Kind == TokString || firstTok.Kind == TokRawString) {
+				suiteTitle := firstTok.Value
 				limit := total
-				if afterCall, ok := SkipBalanced(tokens, i+1, "(", ")"); ok {
+				if afterCall, ok := dt.SkipBalanced(tokens, i+1, "("); ok {
 					limit = afterCall - 1
 				}
-				scan := i + 2
-				depth := 0
-				sawComma := false
+				scan := commaIdx + 1
 				for scan < limit {
 					stk := tokens[scan]
 					if stk.Kind == TokPunct && (stk.Value == "(" || stk.Value == "[" || stk.Value == "{") {
-						depth++
-					} else if stk.Kind == TokPunct && (stk.Value == ")" || stk.Value == "]" || stk.Value == "}") {
-						if depth > 0 {
-							depth--
+						after, ok := dt.SkipBalanced(tokens, scan, stk.Value)
+						if !ok || after > limit {
+							break
 						}
-					} else if stk.Kind == TokPunct && stk.Value == "," && depth == 0 {
-						sawComma = true
-					} else if sawComma && depth == 0 && stk.Kind == TokIdent && stk.Value == "function" {
+						scan = after
+						continue
+					}
+					if stk.Kind == TokIdent && stk.Value == "function" {
 						describeFnIndices[scan] = suiteTitle
 						break
 					}
@@ -425,19 +422,13 @@ func DiscoverLuaTestsSource(source string) DiscoveredFileTests {
 			i+1 < total &&
 			tokens[i+1].Kind == TokPunct &&
 			tokens[i+1].Value == "(" {
-			argTokens, term := luaReadFirstArg(tokens, i+1)
+			argCount, firstTok, term, _ := luaReadFirstArg(tokens, i+1, dt)
 			validTerm := term == "," || (tk.Value == "pending" && term == ")")
-			if validTerm && len(argTokens) > 0 {
-				var scope []string
-				for _, entry := range blockStack {
-					if entry.isSuite {
-						scope = append(scope, entry.title)
-					}
-				}
-				if len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) {
+			if validTerm && argCount > 0 {
+				if argCount == 1 && (firstTok.Kind == TokString || firstTok.Kind == TokRawString) {
 					rawLiterals = append(rawLiterals, luaRawLiteral{
-						suites: scope,
-						title:  argTokens[0].Value,
+						suite: currentSuite,
+						title: firstTok.Value,
 					})
 				} else {
 					dynamicCount++
@@ -454,13 +445,19 @@ func DiscoverLuaTestsSource(source string) DiscoveredFileTests {
 	for _, item := range rawLiterals {
 		titleCounts[item.title]++
 	}
+	var joinedSuites map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
-		if titleCounts[item.title] > 1 && len(item.suites) > 0 {
-			parts := make([]string, 0, len(item.suites)+1)
-			parts = append(parts, item.suites...)
-			parts = append(parts, item.title)
-			literals = append(literals, strings.Join(parts, " > "))
+		if titleCounts[item.title] > 1 && item.suite != nil {
+			if joinedSuites == nil {
+				joinedSuites = make(map[*ScopeNode]string)
+			}
+			prefix, ok := joinedSuites[item.suite]
+			if !ok {
+				prefix = item.suite.Join(" > ")
+				joinedSuites[item.suite] = prefix
+			}
+			literals = append(literals, prefix+" > "+item.title)
 		} else {
 			literals = append(literals, item.title)
 		}

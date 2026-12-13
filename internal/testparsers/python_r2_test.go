@@ -1,0 +1,556 @@
+package testparsers
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPyR2_R1_1_ReassignmentAndLongChain(t *testing.T) {
+	t.Run("reassignment_terminates_and_flags", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_reassigned():",
+			`    p = Path("README.md")`,
+			"    _ = p.read_text()",
+			`    p = Path("AGENTS.md")`,
+			"    _ = p.read_text()",
+		}, "\n")
+
+		done := make(chan []DocReaderFinding, 1)
+		go func() {
+			done <- ScanPythonSourceForDocReaders(src, "tests/test_reassign.py")
+		}()
+
+		select {
+		case findings := <-done:
+			if len(findings) != 2 {
+				t.Fatalf("expected 2 findings, got %d: %+v", len(findings), findings)
+			}
+			if findings[0].Line != 4 || findings[1].Line != 6 {
+				t.Fatalf("expected findings on lines 4 and 6, got %+v", findings)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ScanPythonSourceForDocReaders hung on variable reassignment (R1-1)")
+		}
+	})
+
+	t.Run("module_doc_var_local_override", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			`DOC = Path("README.md")`,
+			"def test_override():",
+			`    DOC = Path("AGENTS.md")`,
+			"    _ = DOC.read_text()",
+		}, "\n")
+
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_override.py")
+		if len(findings) != 1 {
+			t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
+		}
+		if findings[0].Line != 5 || findings[0].DocRef != "AGENTS.md" {
+			t.Fatalf("expected line 5 AGENTS.md, got %+v", findings[0])
+		}
+	})
+
+	t.Run("module_doc_var_alias_without_override", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			`DOC = Path("README.md")`,
+			"def test_alias():",
+			"    x = DOC",
+			"    y = x",
+			"    _ = y.read_text()",
+		}, "\n")
+
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_alias.py")
+		if len(findings) != 1 {
+			t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
+		}
+		if findings[0].Line != 6 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected line 6 README.md, got %+v", findings[0])
+		}
+	})
+
+	t.Run("reversed_1000_doc_var_chain", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("from pathlib import Path\n")
+		sb.WriteString("def test_chain():\n")
+		const chainLen = 1000
+		for i := 0; i < chainLen; i++ {
+			sb.WriteString("    v")
+			sb.WriteString(itoa(i))
+			sb.WriteString(" = v")
+			sb.WriteString(itoa(i + 1))
+			sb.WriteString("\n")
+		}
+		sb.WriteString("    v1000 = Path(\"README.md\")\n")
+		sb.WriteString("    _ = v0.read_text()\n")
+
+		start := time.Now()
+		findings := ScanPythonSourceForDocReaders(sb.String(), "tests/test_chain.py")
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("reversed 1000-step doc chain took too long: %v", elapsed)
+		}
+		if len(findings) != 1 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected 1 README.md finding, got %+v", findings)
+		}
+	})
+
+	t.Run("reversed_1000_tmp_var_chain", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("def test_tmp_chain(tmp_path):\n")
+		const chainLen = 1000
+		for i := 0; i < chainLen; i++ {
+			sb.WriteString("    v")
+			sb.WriteString(itoa(i))
+			sb.WriteString(" = v")
+			sb.WriteString(itoa(i + 1))
+			sb.WriteString("\n")
+		}
+		sb.WriteString("    v1000 = tmp_path / \"README.md\"\n")
+		sb.WriteString("    _ = v0.read_text()\n")
+
+		start := time.Now()
+		findings := ScanPythonSourceForDocReaders(sb.String(), "tests/test_tmp_chain.py")
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("reversed 1000-step tmp chain took too long: %v", elapsed)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings for tmp_path chain, got %+v", findings)
+		}
+	})
+
+	t.Run("cyclic_assignments_terminate", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			`a = Path("README.md")`,
+			"def test_cycle():",
+			"    a = b",
+			"    b = a",
+			"    _ = b.read_text()",
+		}, "\n")
+
+		done := make(chan []DocReaderFinding, 1)
+		go func() {
+			done <- ScanPythonSourceForDocReaders(src, "tests/test_cycle.py")
+		}()
+
+		select {
+		case findings := <-done:
+			if len(findings) != 1 || findings[0].DocRef != "README.md" {
+				t.Fatalf("expected 1 README.md finding, got %+v", findings)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ScanPythonSourceForDocReaders hung on cyclic assignment")
+		}
+	})
+}
+
+func TestPyR2_R1_2_FStringFormatSpecs(t *testing.T) {
+	cases := []struct {
+		name string
+		expr string
+	}{
+		{"hex_alt_form", `f"{255:#x}"`},
+		{"hash_fill_align", `f"{title:#^20}"`},
+		{"single_quote_fill_in_double", `f"{42:'<5}"`},
+		{"double_quote_fill_in_single", `f'{42:"<5}'`},
+		{"nested_width_spec", `f"{val:{width}}"`},
+		{"nested_width_with_hex", `f"{val:{width:#x}}"`},
+		{"debug_equals_with_hex", `f"{x=:#x}"`},
+		{"debug_equals_conv_and_spec", `f"{x=!r:#^10}"`},
+		{"conversion_and_spec", `f"{x!s:>10}"`},
+		{"not_equal_with_conv", `f"{x != 1!r}"`},
+		{"lambda_in_fstring_with_spec", `f"{(lambda x: x)(1):#x}"`},
+		{"dict_single_quote_with_spec", `f"{d['key']:#x}"`},
+		{"py312_nested_same_quote_with_spec", `f"{d["key"]:#x}"`},
+		{"triple_quoted_fstring", "f\"\"\"{title:#^20}\n{42:\"<5}\n\"\"\""},
+		{"raw_fstring_with_spec", `rf"{title:#^20}\n"`},
+		{"raw_fstring_escaped_brace_prefix", `rf"\{val:#x}"`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "def test_fmt():\n    s = " + tc.expr + "\n    assert s\n"
+			res := DiscoverPythonTestsSource(src)
+			if res.ParseError != "" {
+				t.Fatalf("unexpected ParseError for %s (%s): %s", tc.name, tc.expr, res.ParseError)
+			}
+			if !reflect.DeepEqual(res.LiteralTests, []string{"test_fmt"}) {
+				t.Fatalf("expected [test_fmt], got %+v", res.LiteralTests)
+			}
+		})
+	}
+}
+
+func TestPyR2_R1_3_FStringDocReaderAST(t *testing.T) {
+	t.Run("fstring_path_read_text", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_fstring_path():",
+			`    msg = f"{Path('README.md').read_text()}"`,
+			"    assert msg",
+		}, "\n")
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_f.py")
+		if len(findings) != 1 || findings[0].Line != 3 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected 1 finding at line 3 for README.md, got %+v", findings)
+		}
+	})
+
+	t.Run("fstring_open_read", func(t *testing.T) {
+		src := strings.Join([]string{
+			"def test_fstring_open():",
+			`    msg = f"{open('README.md').read()}"`,
+			"    assert msg",
+		}, "\n")
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_f.py")
+		if len(findings) != 1 || findings[0].Line != 2 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected 1 finding at line 2 for README.md, got %+v", findings)
+		}
+	})
+
+	t.Run("fstring_format_spec_expr", func(t *testing.T) {
+		src := strings.Join([]string{
+			"def test_fstring_spec_open():",
+			`    msg = f"{x:{open('README.md').read()}}"`,
+			"    assert msg",
+		}, "\n")
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_f.py")
+		if len(findings) != 1 || findings[0].Line != 2 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected 1 finding at line 2 for README.md, got %+v", findings)
+		}
+	})
+
+	t.Run("implicit_concat_with_fstring", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_concat():",
+			`    msg = "hi " f"{Path('README.md').read_text()}"`,
+			"    assert msg",
+		}, "\n")
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_f.py")
+		if len(findings) != 1 || findings[0].Line != 3 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected 1 finding at line 3 for README.md, got %+v", findings)
+		}
+	})
+
+	t.Run("nested_fstring_doc_read", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_nested_f():",
+			`    msg = f"{f'{Path("README.md").read_text()}'}"`,
+			"    assert msg",
+		}, "\n")
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_f.py")
+		if len(findings) != 1 || findings[0].Line != 3 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected 1 finding at line 3 for README.md, got %+v", findings)
+		}
+	})
+
+	t.Run("kwarg_open_and_lambda_in_fstring", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_kwarg_and_lambda_f():",
+			`    a = f"{open(file='README.md').read()!r}"`,
+			`    b = f"{(lambda x: Path('AGENTS.md').read_text())(1):#x}"`,
+			"    assert a and b",
+		}, "\n")
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_f.py")
+		if len(findings) != 2 {
+			t.Fatalf("expected 2 findings, got %+v", findings)
+		}
+		if findings[0].Line != 3 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected line 3 README.md, got %+v", findings[0])
+		}
+		if findings[1].Line != 4 || findings[1].DocRef != "AGENTS.md" {
+			t.Fatalf("expected line 4 AGENTS.md, got %+v", findings[1])
+		}
+	})
+
+	t.Run("multiline_fstring_exact_line", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_multiline_f():",
+			`    msg = f"""{`,
+			`        Path('README.md').read_text()`,
+			`    }"""`,
+			"    assert msg",
+		}, "\n")
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_f.py")
+		if len(findings) != 1 || findings[0].Line != 4 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected 1 finding at line 4 for README.md, got %+v", findings)
+		}
+	})
+
+	t.Run("debug_equals_and_conversion_fstring", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_debug_f():",
+			`    a = f"{Path('README.md').read_text()=}"`,
+			`    b = f"{Path('AGENTS.md').read_text()!r}"`,
+			"    assert a and b",
+		}, "\n")
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_f.py")
+		if len(findings) != 2 {
+			t.Fatalf("expected 2 findings, got %+v", findings)
+		}
+		if findings[0].Line != 3 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected line 3 README.md, got %+v", findings[0])
+		}
+		if findings[1].Line != 4 || findings[1].DocRef != "AGENTS.md" {
+			t.Fatalf("expected line 4 AGENTS.md, got %+v", findings[1])
+		}
+	})
+
+	t.Run("tmp_path_negative_case", func(t *testing.T) {
+		src := strings.Join([]string{
+			"def test_tmp_f(tmp_path):",
+			`    msg = f"{(tmp_path / 'README.md').read_text()}"`,
+			"    assert msg",
+		}, "\n")
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_f.py")
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings for tmp_path inside f-string, got %+v", findings)
+		}
+	})
+}
+
+func TestPyR2_R1_4_MatchCaseSoftKeywords(t *testing.T) {
+	t.Run("case_ann_assign_flagged", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_case_var():",
+			`    case: Path = Path("README.md")`,
+			"    _ = case.read_text()",
+		}, "\n")
+		disc := DiscoverPythonTestsSource(src)
+		if disc.ParseError != "" {
+			t.Fatalf("unexpected ParseError: %s", disc.ParseError)
+		}
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_soft.py")
+		if len(findings) != 1 || findings[0].Line != 4 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected 1 finding at line 4 README.md, got %+v", findings)
+		}
+	})
+
+	t.Run("match_ann_assign_tmp_not_flagged", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_match_var(tmp_path):",
+			`    match: Path = tmp_path / "README.md"`,
+			"    _ = match.read_text()",
+		}, "\n")
+		disc := DiscoverPythonTestsSource(src)
+		if disc.ParseError != "" {
+			t.Fatalf("unexpected ParseError: %s", disc.ParseError)
+		}
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_soft.py")
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings for tmp_path match variable, got %+v", findings)
+		}
+	})
+
+	t.Run("ann_assign_variants_and_compound_match_case", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			"def test_soft_variants():",
+			"    case: str",
+			"    match: int = 1",
+			"    match.x: int = 1",
+			"    case[0]: int = 1",
+			"    match (a, b):",
+			"        case 1: x = 2",
+			"        case [a, b]: x = 3",
+			"        case _:",
+			`            _ = Path("README.md").read_text()`,
+			"    match [a, b]:",
+			"        case [1, 2]:",
+			"            pass",
+		}, "\n")
+		disc := DiscoverPythonTestsSource(src)
+		if disc.ParseError != "" {
+			t.Fatalf("unexpected ParseError: %s", disc.ParseError)
+		}
+		if !reflect.DeepEqual(disc.LiteralTests, []string{"test_soft_variants"}) {
+			t.Fatalf("expected [test_soft_variants], got %+v", disc.LiteralTests)
+		}
+		findings := ScanPythonSourceForDocReaders(src, "tests/test_soft.py")
+		if len(findings) != 1 || findings[0].Line != 11 || findings[0].DocRef != "README.md" {
+			t.Fatalf("expected 1 finding at line 11 README.md, got %+v", findings)
+		}
+	})
+}
+
+func TestPyR2_R1_5_NoUnboundedRecursion(t *testing.T) {
+	t.Run("deep_parens_50000", func(t *testing.T) {
+		src := "x = " + strings.Repeat("(", 50000) + "1" + strings.Repeat(")", 50000) + "\n"
+		res := DiscoverPythonTestsSource(src)
+		if res.ParseError == "" {
+			t.Fatal("expected ParseError for 50,000 nested parens")
+		}
+		if !strings.Contains(res.ParseError, "maximum nesting depth exceeded") {
+			t.Fatalf("expected maximum nesting depth exceeded error, got: %s", res.ParseError)
+		}
+	})
+
+	t.Run("deep_unterminated_fstrings_50000", func(t *testing.T) {
+		src := "x = " + strings.Repeat(`f"{`, 50000) + "\n"
+		res := DiscoverPythonTestsSource(src)
+		if res.ParseError == "" {
+			t.Fatal("expected ParseError for 50,000 nested unterminated f-strings")
+		}
+	})
+
+	t.Run("deep_terminated_fstrings_50000", func(t *testing.T) {
+		src := "x = " + strings.Repeat(`f"{`, 50000) + "1" + strings.Repeat(`}"`, 50000) + "\n"
+		start := time.Now()
+		res := DiscoverPythonTestsSource(src)
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("50,000 nested terminated f-strings took too long: %v", time.Since(start))
+		}
+		if res.ParseError == "" {
+			t.Fatal("expected ParseError for 50,000 nested terminated f-strings")
+		}
+	})
+
+	t.Run("chained_attrs_50000", func(t *testing.T) {
+		src := "def test_attrs():\n    x = a" + strings.Repeat(".b", 50000) + "\n"
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_attrs.py")
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error for 50,000 chained attrs: err=%v parse=%s", err, disc.ParseError)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("chained_path_divs_50000", func(t *testing.T) {
+		src := "def test_divs():\n    p = " + strings.Repeat(`"a"/`, 50000) + `"README.md"` + "\n    _ = p.read_text()\n"
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_divs.py")
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error for 50,000 chained divs: err=%v parse=%s", err, disc.ParseError)
+		}
+		if len(findings) != 1 || findings[0].Line != 3 {
+			t.Fatalf("expected 1 finding on line 3, got %+v", findings)
+		}
+	})
+
+	t.Run("chained_not_and_unary_10000", func(t *testing.T) {
+		src := "def test_unary():\n" +
+			"    a = " + strings.Repeat("not ", 10000) + "True\n" +
+			"    b = " + strings.Repeat("+", 10000) + "1\n" +
+			"    c = 2" + strings.Repeat("**2", 10000) + "\n" +
+			"    assert a or b or c\n"
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_unary.py")
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error for 10,000 unary/not/power ops: err=%v parse=%s", err, disc.ParseError)
+		}
+		if !reflect.DeepEqual(disc.LiteralTests, []string{"test_unary"}) {
+			t.Fatalf("expected [test_unary], got %+v", disc.LiteralTests)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected 0 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("deep_if_nesting_300", func(t *testing.T) {
+		var sb strings.Builder
+		for i := 0; i < 300; i++ {
+			sb.WriteString(strings.Repeat(" ", i))
+			sb.WriteString("if True:\n")
+		}
+		sb.WriteString(strings.Repeat(" ", 300))
+		sb.WriteString("pass\n")
+		res := DiscoverPythonTestsSource(sb.String())
+		if res.ParseError == "" || !strings.Contains(res.ParseError, "maximum nesting depth exceeded") {
+			t.Fatalf("expected maximum nesting depth exceeded error, got: %q", res.ParseError)
+		}
+	})
+}
+
+func TestPyR2_R1_8_DiscoverAndScanPythonSource(t *testing.T) {
+	t.Run("valid_file_parity", func(t *testing.T) {
+		src := strings.Join([]string{
+			"import unittest",
+			"def test_top():",
+			"    assert 1 == 1",
+			"class TestSuite(unittest.TestCase):",
+			"    def test_method(self):",
+			"        self.assertTrue(True)",
+		}, "\n")
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_ok.py")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		wantDisc := DiscoverPythonTestsSource(src)
+		wantFindings := ScanPythonSourceForDocReaders(src, "tests/test_ok.py")
+		if !reflect.DeepEqual(disc, wantDisc) {
+			t.Fatalf("disc mismatch: got %+v want %+v", disc, wantDisc)
+		}
+		if !reflect.DeepEqual(findings, wantFindings) {
+			t.Fatalf("findings mismatch: got %+v want %+v", findings, wantFindings)
+		}
+	})
+
+	t.Run("doc_reader_file_parity", func(t *testing.T) {
+		src := strings.Join([]string{
+			"from pathlib import Path",
+			`DOC = Path("README.md")`,
+			"def test_reads():",
+			"    _ = DOC.read_text()",
+			`    _ = f"{open('AGENTS.md').read()}"`,
+		}, "\n")
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_doc.py")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		wantDisc := DiscoverPythonTestsSource(src)
+		wantFindings := ScanPythonSourceForDocReaders(src, "tests/test_doc.py")
+		if !reflect.DeepEqual(disc, wantDisc) {
+			t.Fatalf("disc mismatch: got %+v want %+v", disc, wantDisc)
+		}
+		if !reflect.DeepEqual(findings, wantFindings) {
+			t.Fatalf("findings mismatch: got %+v want %+v", findings, wantFindings)
+		}
+		if len(findings) != 2 {
+			t.Fatalf("expected 2 findings, got %+v", findings)
+		}
+	})
+
+	t.Run("syntax_error_parity", func(t *testing.T) {
+		src := "def test_broken(:\n    pass\n"
+		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_bad.py")
+		if err == nil {
+			t.Fatal("expected non-nil error on syntax error")
+		}
+		wantDisc := DiscoverPythonTestsSource(src)
+		wantFindings := ScanPythonSourceForDocReaders(src, "tests/test_bad.py")
+		if !reflect.DeepEqual(disc, wantDisc) {
+			t.Fatalf("disc mismatch: got %+v want %+v", disc, wantDisc)
+		}
+		if !reflect.DeepEqual(findings, wantFindings) {
+			t.Fatalf("findings mismatch: got %+v want %+v", findings, wantFindings)
+		}
+		if disc.ParseError == "" || !strings.Contains(err.Error(), "Python syntax error:") {
+			t.Fatalf("expected Python syntax error in both disc and err: disc=%+v err=%v", disc, err)
+		}
+	})
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}

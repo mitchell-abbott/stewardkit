@@ -42,14 +42,29 @@ var (
 	}
 )
 
-type exBlockEntry struct {
-	title      string
-	isDescribe bool
+type exRawLiteral struct {
+	suite *ScopeNode
+	title string
 }
 
-type exRawLiteral struct {
-	suites []string
-	title  string
+const (
+	exFrameQuoted = iota
+	exFrameSigilHeredoc
+	exFrameSigil
+	exFrameInterp
+)
+
+type exScanFrame struct {
+	kind       int
+	quote      byte
+	isTriple   bool
+	triple     string
+	openDelim  byte
+	closeDelim byte
+	isUpper    bool
+	isPaired   bool
+	depth      int
+	bodyStart  int
 }
 
 // IsElixirTestFile reports whether path is an Elixir ExUnit test file (*_test.exs).
@@ -58,156 +73,15 @@ func IsElixirTestFile(path, relPosix string) bool {
 	return strings.HasSuffix(filepath.Base(path), "_test.exs")
 }
 
-func exScanInterpExpr(source string, start int) (int, int) {
-	n := len(source)
-	j := start
-	depth := 1
-	newlines := 0
-
-	for j < n && depth > 0 {
-		c := source[j]
-		if c == '\n' {
-			newlines++
-			j++
-			continue
-		}
-		if c == '#' {
-			relNL := strings.IndexByte(source[j+1:], '\n')
-			if relNL == -1 {
-				return n, newlines
-			}
-			newlines++
-			j = j + 1 + relNL + 1
-			continue
-		}
-		if c == '~' {
-			if endPos, _, _, added, ok := exScanSigil(source, j); ok {
-				j = endPos
-				newlines += added
-				continue
-			}
-		}
-		if c == '"' || c == '\'' {
-			endPos, _, _, added := exScanQuoted(source, j, c)
-			j = endPos
-			newlines += added
-			continue
-		}
-		if c == '?' && j+1 < n {
-			isSp, _ := runeAtSpace(source, j+1)
-			if !isSp && !prevIsIdentChar(source, j) {
-				if source[j+1] == '\\' && j+2 < n {
-					j = nextRuneEnd(source, j+2)
-				} else {
-					j = nextRuneEnd(source, j+1)
-				}
-				continue
-			}
-		}
-		if c == '{' {
-			depth++
-			j++
-			continue
-		}
-		if c == '}' {
-			depth--
-			j++
-			continue
-		}
-		j = nextRuneEnd(source, j)
-	}
-
-	return j, newlines
-}
-
-func exIsHeredocClose(source string, pos int) bool {
-	lineStart := strings.LastIndexByte(source[:pos], '\n') + 1
-	for k := lineStart; k < pos; k++ {
-		if source[k] != ' ' && source[k] != '\t' {
-			return false
-		}
-	}
-	return true
-}
-
-func exScanQuoted(source string, start int, quote byte) (int, string, string, int) {
-	n := len(source)
-	triple := `"""`
-	if quote == '\'' {
-		triple = `'''`
-	}
-	isTriple := strings.HasPrefix(source[start:], triple)
-	bodyStart := start + 1
-	if isTriple {
-		bodyStart = start + 3
-	}
-	j := bodyStart
-	newlines := 0
-	isDynamic := false
-
-	for j < n {
-		c := source[j]
-		if c == '\\' {
-			if j+1 < n && source[j+1] == '\n' {
-				newlines++
-			}
-			j = nextRuneEnd(source, j+1)
-			continue
-		}
-		if isTriple && strings.HasPrefix(source[j:], triple) && exIsHeredocClose(source, j) {
-			rawBody := source[bodyStart:j]
-			if isDynamic {
-				return j + 3, TokTemplateDynamic, rawBody, newlines
-			}
-			return j + 3, TokRawString, rawBody, newlines
-		}
-		if !isTriple && c == quote {
-			rawBody := source[bodyStart:j]
-			if isDynamic {
-				return j + 1, TokTemplateDynamic, rawBody, newlines
-			}
-			tokKind := TokString
-			if quote != '"' {
-				tokKind = exTokCharlist
-			}
-			return j + 1, tokKind, DecodeCString(rawBody), newlines
-		}
-		if c == '#' && j+1 < n && source[j+1] == '{' {
-			isDynamic = true
-			var added int
-			j, added = exScanInterpExpr(source, j+2)
-			newlines += added
-			continue
-		}
-		if c == '\n' {
-			newlines++
-		}
-		j++
-	}
-
-	rawBody := source[bodyStart:n]
-	if isDynamic {
-		return n, TokTemplateDynamic, rawBody, newlines
-	}
-	if isTriple {
-		return n, TokRawString, rawBody, newlines
-	}
-	tokKind := TokString
-	if quote != '"' {
-		tokKind = exTokCharlist
-	}
-	return n, tokKind, DecodeCString(rawBody), newlines
-}
-
-func exScanSigil(source string, start int) (int, string, string, int, bool) {
+func exParseSigilHeader(source string, start int) (exScanFrame, bool) {
 	n := len(source)
 	if start+2 >= n || source[start] != '~' {
-		return 0, "", "", 0, false
+		return exScanFrame{}, false
 	}
 	p := start + 1
 	firstR, firstSz := utf8.DecodeRuneInString(source[p:])
 	if !unicode.IsLetter(firstR) {
-		return 0, "", "", 0, false
+		return exScanFrame{}, false
 	}
 	isUpper := unicode.IsUpper(firstR)
 	if isUpper {
@@ -223,16 +97,13 @@ func exScanSigil(source string, start int) (int, string, string, int, bool) {
 	}
 
 	if p >= n {
-		return 0, "", "", 0, false
+		return exScanFrame{}, false
 	}
 	openDelim := source[p]
 	closeDelim, ok := exSigilCloseDelims[openDelim]
 	if !ok {
-		return 0, "", "", 0, false
+		return exScanFrame{}, false
 	}
-
-	newlines := 0
-	isDynamic := false
 
 	// Heredoc sigils: `~s"""..."""` / `~S"""..."""` / `~s'''...'''` / `~S'''...'''`
 	if openDelim == '"' || openDelim == '\'' {
@@ -241,89 +112,129 @@ func exScanSigil(source string, start int) (int, string, string, int, bool) {
 			triple = `'''`
 		}
 		if strings.HasPrefix(source[p:], triple) {
-			bodyStart := p + 3
-			j := bodyStart
-			for j < n {
-				if !isUpper && source[j] == '\\' {
-					if j+1 < n && source[j+1] == '\n' {
-						newlines++
-					}
-					j = nextRuneEnd(source, j+1)
-					continue
-				}
-				if strings.HasPrefix(source[j:], triple) && exIsHeredocClose(source, j) {
-					body := source[bodyStart:j]
-					j += 3
-					for j < n {
-						alpha, sz := runeAtAlpha(source, j)
-						if !alpha {
-							break
-						}
-						j += sz
-					}
-					kind := TokRawString
-					if isDynamic {
-						kind = TokTemplateDynamic
-					}
-					return j, kind, body, newlines, true
-				}
-				if !isUpper && source[j] == '#' && j+1 < n && source[j+1] == '{' {
-					isDynamic = true
-					var added int
-					j, added = exScanInterpExpr(source, j+2)
-					newlines += added
-					continue
-				}
-				if source[j] == '\n' {
-					newlines++
-				}
-				j++
-			}
-			kind := TokRawString
-			if isDynamic {
-				kind = TokTemplateDynamic
-			}
-			return n, kind, source[bodyStart:], newlines, true
+			return exScanFrame{
+				kind:      exFrameSigilHeredoc,
+				triple:    triple,
+				isUpper:   isUpper,
+				bodyStart: p + 3,
+			}, true
 		}
 	}
 
-	isPaired := exPairedSigilDelims[openDelim]
-	bodyStart := p + 1
-	j := bodyStart
-	depth := 1
+	return exScanFrame{
+		kind:       exFrameSigil,
+		openDelim:  openDelim,
+		closeDelim: closeDelim,
+		isUpper:    isUpper,
+		isPaired:   exPairedSigilDelims[openDelim],
+		depth:      1,
+		bodyStart:  p + 1,
+	}, true
+}
 
-	for j < n {
-		c := source[j]
-		if c == '\\' {
-			if !isUpper {
+func exMakeQuotedFrame(source string, start int, quote byte) exScanFrame {
+	triple := `"""`
+	if quote == '\'' {
+		triple = `'''`
+	}
+	isTriple := strings.HasPrefix(source[start:], triple)
+	bodyStart := start + 1
+	if isTriple {
+		bodyStart = start + 3
+	}
+	return exScanFrame{
+		kind:      exFrameQuoted,
+		quote:     quote,
+		isTriple:  isTriple,
+		triple:    triple,
+		bodyStart: bodyStart,
+	}
+}
+
+func exScanNested(source string, initial exScanFrame) (int, string, string, int) {
+	n := len(source)
+	j := initial.bodyStart
+	newlines := 0
+	isDynamic := false
+	onlyIndentOnLine := false
+
+	stack := []exScanFrame{initial}
+
+	for j < n && len(stack) > 0 {
+		topIdx := len(stack) - 1
+		switch stack[topIdx].kind {
+		case exFrameQuoted:
+			frame := stack[topIdx]
+			c := source[j]
+			if c == '\\' {
 				if j+1 < n && source[j+1] == '\n' {
 					newlines++
 				}
 				j = nextRuneEnd(source, j+1)
+				onlyIndentOnLine = j > 0 && source[j-1] == '\n'
 				continue
 			}
-			if j+1 < n && (source[j+1] == '\\' || source[j+1] == closeDelim || (isPaired && source[j+1] == openDelim)) {
-				j += 2
+			if frame.isTriple && onlyIndentOnLine && strings.HasPrefix(source[j:], frame.triple) {
+				if topIdx == 0 {
+					rawBody := source[frame.bodyStart:j]
+					if isDynamic {
+						return j + 3, TokTemplateDynamic, rawBody, newlines
+					}
+					return j + 3, TokRawString, rawBody, newlines
+				}
+				j += 3
+				onlyIndentOnLine = false
+				stack = stack[:topIdx]
 				continue
 			}
-		}
-		if !isUpper && c == '#' && j+1 < n && source[j+1] == '{' {
-			isDynamic = true
-			var added int
-			j, added = exScanInterpExpr(source, j+2)
-			newlines += added
-			continue
-		}
-		if isPaired && c == openDelim {
-			depth++
-			j++
-			continue
-		}
-		if c == closeDelim {
-			depth--
-			if depth == 0 {
-				body := source[bodyStart:j]
+			if !frame.isTriple && c == frame.quote {
+				if topIdx == 0 {
+					rawBody := source[frame.bodyStart:j]
+					if isDynamic {
+						return j + 1, TokTemplateDynamic, rawBody, newlines
+					}
+					tokKind := TokString
+					if frame.quote != '"' {
+						tokKind = exTokCharlist
+					}
+					return j + 1, tokKind, DecodeCString(rawBody), newlines
+				}
 				j++
+				onlyIndentOnLine = false
+				stack = stack[:topIdx]
+				continue
+			}
+			if c == '#' && j+1 < n && source[j+1] == '{' {
+				if topIdx == 0 {
+					isDynamic = true
+				}
+				stack = append(stack, exScanFrame{kind: exFrameInterp, depth: 1})
+				j += 2
+				onlyIndentOnLine = false
+				continue
+			}
+			if c == '\n' {
+				newlines++
+				onlyIndentOnLine = true
+			} else if c != ' ' && c != '\t' {
+				onlyIndentOnLine = false
+			}
+			j++
+
+		case exFrameSigilHeredoc:
+			frame := stack[topIdx]
+			c := source[j]
+			if !frame.isUpper && c == '\\' {
+				if j+1 < n && source[j+1] == '\n' {
+					newlines++
+				}
+				j = nextRuneEnd(source, j+1)
+				onlyIndentOnLine = j > 0 && source[j-1] == '\n'
+				continue
+			}
+			if onlyIndentOnLine && strings.HasPrefix(source[j:], frame.triple) {
+				bodyEnd := j
+				j += 3
 				for j < n {
 					alpha, sz := runeAtAlpha(source, j)
 					if !alpha {
@@ -331,26 +242,200 @@ func exScanSigil(source string, start int) (int, string, string, int, bool) {
 					}
 					j += sz
 				}
-				kind := TokRawString
-				if isDynamic {
-					kind = TokTemplateDynamic
+				if topIdx == 0 {
+					kind := TokRawString
+					if isDynamic {
+						kind = TokTemplateDynamic
+					}
+					return j, kind, source[frame.bodyStart:bodyEnd], newlines
 				}
-				return j, kind, body, newlines, true
+				onlyIndentOnLine = false
+				stack = stack[:topIdx]
+				continue
+			}
+			if !frame.isUpper && c == '#' && j+1 < n && source[j+1] == '{' {
+				if topIdx == 0 {
+					isDynamic = true
+				}
+				stack = append(stack, exScanFrame{kind: exFrameInterp, depth: 1})
+				j += 2
+				onlyIndentOnLine = false
+				continue
+			}
+			if c == '\n' {
+				newlines++
+				onlyIndentOnLine = true
+			} else if c != ' ' && c != '\t' {
+				onlyIndentOnLine = false
 			}
 			j++
-			continue
+
+		case exFrameSigil:
+			frame := &stack[topIdx]
+			c := source[j]
+			if c == '\\' {
+				if !frame.isUpper {
+					if j+1 < n && source[j+1] == '\n' {
+						newlines++
+					}
+					j = nextRuneEnd(source, j+1)
+					onlyIndentOnLine = j > 0 && source[j-1] == '\n'
+					continue
+				}
+				if j+1 < n && (source[j+1] == '\\' || source[j+1] == frame.closeDelim || (frame.isPaired && source[j+1] == frame.openDelim)) {
+					j += 2
+					onlyIndentOnLine = false
+					continue
+				}
+			}
+			if !frame.isUpper && c == '#' && j+1 < n && source[j+1] == '{' {
+				if topIdx == 0 {
+					isDynamic = true
+				}
+				stack = append(stack, exScanFrame{kind: exFrameInterp, depth: 1})
+				j += 2
+				onlyIndentOnLine = false
+				continue
+			}
+			if frame.isPaired && c == frame.openDelim {
+				frame.depth++
+				j++
+				onlyIndentOnLine = false
+				continue
+			}
+			if c == frame.closeDelim {
+				frame.depth--
+				if frame.depth == 0 {
+					bodyEnd := j
+					bodyStart := frame.bodyStart
+					j++
+					for j < n {
+						alpha, sz := runeAtAlpha(source, j)
+						if !alpha {
+							break
+						}
+						j += sz
+					}
+					if topIdx == 0 {
+						kind := TokRawString
+						if isDynamic {
+							kind = TokTemplateDynamic
+						}
+						return j, kind, source[bodyStart:bodyEnd], newlines
+					}
+					onlyIndentOnLine = false
+					stack = stack[:topIdx]
+					continue
+				}
+				j++
+				onlyIndentOnLine = false
+				continue
+			}
+			if c == '\n' {
+				newlines++
+				onlyIndentOnLine = true
+			} else if c != ' ' && c != '\t' {
+				onlyIndentOnLine = false
+			}
+			j++
+
+		case exFrameInterp:
+			c := source[j]
+			if c == '\n' {
+				newlines++
+				onlyIndentOnLine = true
+				j++
+				continue
+			}
+			if c == '#' {
+				relNL := strings.IndexByte(source[j+1:], '\n')
+				if relNL == -1 {
+					j = n
+					break
+				}
+				newlines++
+				j = j + 1 + relNL + 1
+				onlyIndentOnLine = true
+				continue
+			}
+			if c == '~' {
+				if sigFrame, ok := exParseSigilHeader(source, j); ok {
+					stack = append(stack, sigFrame)
+					j = sigFrame.bodyStart
+					onlyIndentOnLine = false
+					continue
+				}
+			}
+			if c == '"' || c == '\'' {
+				qFrame := exMakeQuotedFrame(source, j, c)
+				stack = append(stack, qFrame)
+				j = qFrame.bodyStart
+				onlyIndentOnLine = false
+				continue
+			}
+			if c == '?' && j+1 < n {
+				isSp, _ := runeAtSpace(source, j+1)
+				if !isSp && !prevIsIdentChar(source, j) {
+					if source[j+1] == '\\' && j+2 < n {
+						j = nextRuneEnd(source, j+2)
+					} else {
+						j = nextRuneEnd(source, j+1)
+					}
+					onlyIndentOnLine = j > 0 && source[j-1] == '\n'
+					continue
+				}
+			}
+			if c == '{' {
+				stack[topIdx].depth++
+				j++
+				onlyIndentOnLine = false
+				continue
+			}
+			if c == '}' {
+				stack[topIdx].depth--
+				j++
+				onlyIndentOnLine = false
+				if stack[topIdx].depth == 0 {
+					stack = stack[:topIdx]
+				}
+				continue
+			}
+			if c != ' ' && c != '\t' {
+				onlyIndentOnLine = false
+			}
+			j = nextRuneEnd(source, j)
 		}
-		if c == '\n' {
-			newlines++
-		}
-		j++
 	}
 
-	kind := TokRawString
+	// Unclosed outer literal reached EOF
+	rawBody := source[initial.bodyStart:n]
 	if isDynamic {
-		kind = TokTemplateDynamic
+		return n, TokTemplateDynamic, rawBody, newlines
 	}
-	return n, kind, source[bodyStart:], newlines, true
+	if initial.kind == exFrameQuoted {
+		if initial.isTriple {
+			return n, TokRawString, rawBody, newlines
+		}
+		tokKind := TokString
+		if initial.quote != '"' {
+			tokKind = exTokCharlist
+		}
+		return n, tokKind, DecodeCString(rawBody), newlines
+	}
+	return n, TokRawString, rawBody, newlines
+}
+
+func exScanQuoted(source string, start int, quote byte) (int, string, string, int) {
+	return exScanNested(source, exMakeQuotedFrame(source, start, quote))
+}
+
+func exScanSigil(source string, start int) (int, string, string, int, bool) {
+	frame, ok := exParseSigilHeader(source, start)
+	if !ok {
+		return 0, "", "", 0, false
+	}
+	endPos, kind, body, newlines := exScanNested(source, frame)
+	return endPos, kind, body, newlines, true
 }
 
 func exTokenize(source string) []Token {
@@ -511,35 +596,37 @@ func exTokenize(source string) []Token {
 	return tokens
 }
 
-func exReadFirstParenArg(tokens []Token, openParenIdx int) ([]Token, string) {
-	var argTokens []Token
-	depth := 0
+func exReadFirstParenArg(tokens []Token, openParenIdx int, dt *DelimTable) (argCount int, firstTok Token, term string) {
 	scan := openParenIdx + 1
 	total := len(tokens)
-	term := ""
 	for scan < total {
 		tk := tokens[scan]
 		if tk.Kind == TokPunct && (tk.Value == "(" || tk.Value == "[" || tk.Value == "{") {
-			depth++
-			argTokens = append(argTokens, tk)
-		} else if tk.Kind == TokPunct && (tk.Value == ")" || tk.Value == "]" || tk.Value == "}") {
-			if depth == 0 && tk.Value == ")" {
-				term = ")"
-				break
+			if argCount == 0 {
+				firstTok = tk
 			}
-			if depth > 0 {
-				depth--
+			after, ok := dt.SkipBalanced(tokens, scan, tk.Value)
+			if !ok {
+				argCount++
+				return argCount, firstTok, ""
 			}
-			argTokens = append(argTokens, tk)
-		} else if tk.Kind == TokPunct && tk.Value == "," && depth == 0 {
-			term = ","
-			break
-		} else {
-			argTokens = append(argTokens, tk)
+			argCount += after - scan
+			scan = after
+			continue
 		}
+		if tk.Kind == TokPunct && tk.Value == ")" {
+			return argCount, firstTok, ")"
+		}
+		if tk.Kind == TokPunct && tk.Value == "," {
+			return argCount, firstTok, ","
+		}
+		if argCount == 0 {
+			firstTok = tk
+		}
+		argCount++
 		scan++
 	}
-	return argTokens, term
+	return argCount, firstTok, ""
 }
 
 func exIsMemberOrDecl(tokens []Token, idx int) bool {
@@ -597,10 +684,15 @@ func DiscoverElixirTestsSource(source string) DiscoveredFileTests {
 	source = normalizeTestSource(source)
 	tokens := exTokenize(source)
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
-	var blockStack []exBlockEntry
+	var blockStack []*ScopeNode
+	var currentSuite *ScopeNode
 	pendingDescribe := ""
 	hasPendingDescribe := false
+	cachedTestLine := -1
+	cachedTestStop := -1
+	cachedTestIsDo := false
 	var rawLiterals []exRawLiteral
 	dynamicCount := 0
 
@@ -616,10 +708,10 @@ func DiscoverElixirTestsSource(source string) DiscoveredFileTests {
 		}
 
 		if tk.Kind == TokIdent && tk.Value == "do" && !exIsMemberOrDecl(tokens, i) {
-			blockStack = append(blockStack, exBlockEntry{
-				title:      pendingDescribe,
-				isDescribe: hasPendingDescribe,
-			})
+			blockStack = append(blockStack, currentSuite)
+			if hasPendingDescribe {
+				currentSuite = PushScope(currentSuite, pendingDescribe)
+			}
 			pendingDescribe = ""
 			hasPendingDescribe = false
 			i++
@@ -627,13 +719,14 @@ func DiscoverElixirTestsSource(source string) DiscoveredFileTests {
 		}
 
 		if tk.Kind == TokIdent && tk.Value == "fn" && !exIsMemberOrDecl(tokens, i) {
-			blockStack = append(blockStack, exBlockEntry{})
+			blockStack = append(blockStack, currentSuite)
 			i++
 			continue
 		}
 
 		if tk.Kind == TokIdent && tk.Value == "end" && !exIsMemberOrDecl(tokens, i) {
 			if len(blockStack) > 0 {
+				currentSuite = blockStack[len(blockStack)-1]
 				blockStack = blockStack[:len(blockStack)-1]
 			}
 			pendingDescribe = ""
@@ -656,13 +749,13 @@ func DiscoverElixirTestsSource(source string) DiscoveredFileTests {
 				continue
 			}
 			if nxt.Kind == TokPunct && nxt.Value == "(" {
-				argTokens, _ := exReadFirstParenArg(tokens, i+1)
-				if afterCall, ok := SkipBalanced(tokens, i+1, "(", ")"); ok &&
+				if afterCall, ok := dt.SkipBalanced(tokens, i+1, "("); ok &&
 					afterCall < total &&
 					tokens[afterCall].Kind == TokIdent &&
 					tokens[afterCall].Value == "do" {
-					if len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) {
-						pendingDescribe = argTokens[0].Value
+					argCount, firstTok, _ := exReadFirstParenArg(tokens, i+1, dt)
+					if argCount == 1 && (firstTok.Kind == TokString || firstTok.Kind == TokRawString) {
+						pendingDescribe = firstTok.Value
 						hasPendingDescribe = true
 					}
 					i = afterCall
@@ -679,23 +772,17 @@ func DiscoverElixirTestsSource(source string) DiscoveredFileTests {
 			!exIsMemberOrDecl(tokens, i) &&
 			exIsStmtStart(tokens, i) &&
 			i+1 < total {
-			var currentScope []string
-			for _, entry := range blockStack {
-				if entry.isDescribe {
-					currentScope = append(currentScope, entry.title)
-				}
-			}
 			nxt := tokens[i+1]
 
 			// Parenthesized `test("name", ...)`
 			if nxt.Kind == TokPunct && nxt.Value == "(" {
-				argTokens, _ := exReadFirstParenArg(tokens, i+1)
-				afterCall, ok := SkipBalanced(tokens, i+1, "(", ")")
-				if len(argTokens) > 0 {
-					if len(argTokens) == 1 && (argTokens[0].Kind == TokString || argTokens[0].Kind == TokRawString) {
+				argCount, firstTok, _ := exReadFirstParenArg(tokens, i+1, dt)
+				afterCall, ok := dt.SkipBalanced(tokens, i+1, "(")
+				if argCount > 0 {
+					if argCount == 1 && (firstTok.Kind == TokString || firstTok.Kind == TokRawString) {
 						rawLiterals = append(rawLiterals, exRawLiteral{
-							suites: currentScope,
-							title:  argTokens[0].Value,
+							suite: currentSuite,
+							title: firstTok.Value,
 						})
 					} else {
 						dynamicCount++
@@ -720,8 +807,8 @@ func DiscoverElixirTestsSource(source string) DiscoveredFileTests {
 					dynamicCount++
 				} else {
 					rawLiterals = append(rawLiterals, exRawLiteral{
-						suites: currentScope,
-						title:  nxt.Value,
+						suite: currentSuite,
+						title: nxt.Value,
 					})
 				}
 				i += 2
@@ -737,19 +824,29 @@ func DiscoverElixirTestsSource(source string) DiscoveredFileTests {
 
 			// Unparenthesized variable/expr `test name do` or `test name, ctx do` (skip `test = 1`)
 			if nxt.Kind == TokIdent && nxt.Value != "do" && nxt.Value != "end" {
-				scan := i + 2
-				for scan < total && tokens[scan].Line == tk.Line {
-					stk := tokens[scan]
-					if stk.Kind == TokPunct && stk.Value == "=" {
-						break
+				if tk.Line != cachedTestLine || i+2 > cachedTestStop {
+					scan := i + 2
+					isDo := false
+					for scan < total && tokens[scan].Line == tk.Line {
+						stk := tokens[scan]
+						if stk.Kind == TokPunct && stk.Value == "=" {
+							isDo = false
+							break
+						}
+						if (stk.Kind == TokIdent && stk.Value == "do") ||
+							(stk.Kind == TokPunct && stk.Value == ",") ||
+							(stk.Kind == exTokKWKey && stk.Value == "do") {
+							isDo = true
+							break
+						}
+						scan++
 					}
-					if (stk.Kind == TokIdent && stk.Value == "do") ||
-						(stk.Kind == TokPunct && stk.Value == ",") ||
-						(stk.Kind == exTokKWKey && stk.Value == "do") {
-						dynamicCount++
-						break
-					}
-					scan++
+					cachedTestLine = tk.Line
+					cachedTestStop = scan
+					cachedTestIsDo = isDo
+				}
+				if cachedTestIsDo {
+					dynamicCount++
 				}
 				i += 2
 				continue
@@ -763,13 +860,19 @@ func DiscoverElixirTestsSource(source string) DiscoveredFileTests {
 	for _, item := range rawLiterals {
 		titleCounts[item.title]++
 	}
+	var joinedSuites map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, item := range rawLiterals {
-		if titleCounts[item.title] > 1 && len(item.suites) > 0 {
-			parts := make([]string, 0, len(item.suites)+1)
-			parts = append(parts, item.suites...)
-			parts = append(parts, item.title)
-			literals = append(literals, strings.Join(parts, " > "))
+		if titleCounts[item.title] > 1 && item.suite != nil {
+			if joinedSuites == nil {
+				joinedSuites = make(map[*ScopeNode]string)
+			}
+			prefix, ok := joinedSuites[item.suite]
+			if !ok {
+				prefix = item.suite.Join(" > ")
+				joinedSuites[item.suite] = prefix
+			}
+			literals = append(literals, prefix+" > "+item.title)
 		} else {
 			literals = append(literals, item.title)
 		}

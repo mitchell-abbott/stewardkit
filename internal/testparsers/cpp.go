@@ -41,11 +41,10 @@ func IsCppTestFile(path, relPosix string) bool {
 	return cppTestFileRE.MatchString(filepath.Base(path))
 }
 
-func cppReadCallArgs(tokens []Token, openParenIdx int) ([][]Token, int) {
+func cppReadCallArgs(tokens []Token, openParenIdx int, dt *DelimTable) ([][]Token, int) {
 	total := len(tokens)
 	var args [][]Token
-	var cur []Token
-	depth := 0
+	curStart := openParenIdx + 1
 	pos := openParenIdx + 1
 
 	for pos < total {
@@ -53,46 +52,33 @@ func cppReadCallArgs(tokens []Token, openParenIdx int) ([][]Token, int) {
 		if tk.Kind == TokPunct {
 			switch tk.Value {
 			case "(", "[", "{":
-				depth++
-				cur = append(cur, tk)
+				closeIdx := dt.Match(pos)
+				if closeIdx < 0 {
+					pos = total
+					continue
+				}
+				pos = closeIdx + 1
+				continue
 			case "<":
-				if depth == 0 {
-					if afterAng, ok := SkipAngleBrackets(tokens, pos); ok {
-						cur = append(cur, tokens[pos:afterAng]...)
-						pos = afterAng
-						continue
-					}
+				if afterAng, ok := SkipAngleWithTable(tokens, pos, dt); ok {
+					pos = afterAng
+					continue
 				}
-				cur = append(cur, tk)
-			case ")", "]", "}":
-				if depth == 0 && tk.Value == ")" {
-					if len(cur) > 0 || len(args) > 0 {
-						args = append(args, cur)
-					}
-					return args, pos + 1
+			case ")":
+				if pos > curStart || len(args) > 0 {
+					args = append(args, tokens[curStart:pos])
 				}
-				if depth > 0 {
-					depth--
-				}
-				cur = append(cur, tk)
+				return args, pos + 1
 			case ",":
-				if depth == 0 {
-					args = append(args, cur)
-					cur = nil
-				} else {
-					cur = append(cur, tk)
-				}
-			default:
-				cur = append(cur, tk)
+				args = append(args, tokens[curStart:pos])
+				curStart = pos + 1
 			}
-		} else {
-			cur = append(cur, tk)
 		}
 		pos++
 	}
 
-	if len(cur) > 0 {
-		args = append(args, cur)
+	if pos > curStart {
+		args = append(args, tokens[curStart:pos])
 	}
 	return args, total
 }
@@ -126,6 +112,7 @@ func DiscoverCppTestsSource(source string) DiscoveredFileTests {
 	sourceLines := strings.Split(source, "\n")
 	tokens := TokenizeCFamily(source, cppLexerConfig())
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
 	literalTests := []string{}
 	dynamicCount := 0
@@ -159,7 +146,7 @@ func DiscoverCppTestsSource(source string) DiscoveredFileTests {
 			(i == 0 || !(tokens[i-1].Kind == TokPunct && (tokens[i-1].Value == "." || tokens[i-1].Value == ">" || tokens[i-1].Value == ":"))) {
 			macro := tk.Value
 			if cppGTestMacros[macro] {
-				args, nextIdx := cppReadCallArgs(tokens, i+1)
+				args, nextIdx := cppReadCallArgs(tokens, i+1, dt)
 				if len(args) >= 2 &&
 					len(args[0]) == 1 &&
 					args[0][0].Kind == TokIdent &&
@@ -172,7 +159,7 @@ func DiscoverCppTestsSource(source string) DiscoveredFileTests {
 			}
 
 			if cppCatchFirstArgMacros[macro] || cppCatchSecondArgMacros[macro] {
-				args, nextIdx := cppReadCallArgs(tokens, i+1)
+				args, nextIdx := cppReadCallArgs(tokens, i+1, dt)
 				argIndex := 0
 				if cppCatchSecondArgMacros[macro] {
 					argIndex = 1
@@ -189,7 +176,7 @@ func DiscoverCppTestsSource(source string) DiscoveredFileTests {
 			}
 
 			if macro == "static_assert" {
-				if after, ok := SkipBalanced(tokens, i+1, "(", ")"); ok {
+				if after, ok := dt.SkipBalanced(tokens, i+1, "("); ok {
 					i = after
 				} else {
 					i += 2

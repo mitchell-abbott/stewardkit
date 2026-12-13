@@ -147,27 +147,104 @@ func vbScanDoubleQuote(source string, start int) (int, string, int) {
 	return n, out.String(), newlines
 }
 
-func vbScanInterpExpr(source string, start int) (int, int) {
-	n := len(source)
-	j := start
-	depth := 1
-	parenDepth := 0
-	inFormatSpec := false
-	newlines := 0
+type vbScanFrame struct {
+	isExpr       bool
+	depth        int
+	parenDepth   int
+	inFormatSpec bool
+}
 
-	for j < n && depth > 0 {
+func vbFindCloseBracketOnLine(source string, openPos int, noCloseBracketUntil *int) (int, bool) {
+	if openPos < *noCloseBracketUntil {
+		return 0, false
+	}
+	n := len(source)
+	lineEnd := n
+	if relNL := strings.IndexByte(source[openPos+1:], '\n'); relNL != -1 {
+		lineEnd = openPos + 1 + relNL
+	}
+	if relBr := strings.IndexByte(source[openPos+1:lineEnd], ']'); relBr != -1 {
+		return openPos + 1 + relBr, true
+	}
+	if lineEnd > *noCloseBracketUntil {
+		*noCloseBracketUntil = lineEnd
+	}
+	return 0, false
+}
+
+func vbFindCloseHashOnLine(source string, openPos int) (int, bool) {
+	n := len(source)
+	lineEnd := n
+	if relNL := strings.IndexByte(source[openPos+1:], '\n'); relNL != -1 {
+		lineEnd = openPos + 1 + relNL
+	}
+	if relDt := strings.IndexByte(source[openPos+1:lineEnd], '#'); relDt != -1 {
+		return openPos + 1 + relDt, true
+	}
+	return 0, false
+}
+
+func vbScanInterpolatedString(source string, start int, noCloseBracketUntil *int) (int, string, int) {
+	n := len(source)
+	j := start + 2
+	newlines := 0
+	rawEnd := n
+
+	stack := []vbScanFrame{{isExpr: false}}
+
+	for j < n && len(stack) > 0 {
+		topIdx := len(stack) - 1
+		if !stack[topIdx].isExpr {
+			c := source[j]
+			if c == '"' {
+				if j+1 < n && source[j+1] == '"' {
+					j += 2
+					continue
+				}
+				if topIdx == 0 {
+					rawEnd = j
+				}
+				j++
+				stack = stack[:topIdx]
+				continue
+			}
+			if c == '{' {
+				if j+1 < n && source[j+1] == '{' {
+					j += 2
+					continue
+				}
+				stack = append(stack, vbScanFrame{isExpr: true, depth: 1})
+				j++
+				continue
+			}
+			if c == '}' && j+1 < n && source[j+1] == '}' {
+				j += 2
+				continue
+			}
+			if c == '\n' {
+				newlines++
+			}
+			j++
+			continue
+		}
+
+		// Inside `{...}` interpolation expression
+		frame := &stack[topIdx]
 		c := source[j]
-		if inFormatSpec {
+		if frame.inFormatSpec {
 			if c == '}' {
-				return j + 1, newlines
+				j++
+				stack = stack[:topIdx]
+				continue
 			}
 			if c == '"' {
 				if j+1 < n && source[j+1] == '"' {
 					j += 2
 					continue
 				}
-				// Unclosed format spec hits enclosing string terminator; stop without consuming `"`
-				return j, newlines
+				// Unclosed format spec hits enclosing string terminator; pop without consuming `"`
+				stack = stack[:topIdx]
+				continue
 			}
 			if c == '\n' {
 				newlines++
@@ -184,16 +261,15 @@ func vbScanInterpExpr(source string, start int) (int, int) {
 		if c == '\'' {
 			rel := strings.IndexByte(source[j+1:], '\n')
 			if rel == -1 {
-				return n, newlines
+				return n, source[start+2:], newlines
 			}
 			newlines++
 			j = j + 1 + rel + 1
 			continue
 		}
 		if c == '$' && j+1 < n && source[j+1] == '"' {
-			var added int
-			j, _, added = vbScanInterpolatedString(source, j)
-			newlines += added
+			stack = append(stack, vbScanFrame{isExpr: false})
+			j += 2
 			continue
 		}
 		if c == '"' {
@@ -203,87 +279,51 @@ func vbScanInterpExpr(source string, start int) (int, int) {
 			continue
 		}
 		if c == '[' {
-			relBr := strings.IndexByte(source[j+1:], ']')
-			relNL := strings.IndexByte(source[j+1:], '\n')
-			if relBr != -1 && (relNL == -1 || relBr < relNL) {
-				j = j + 1 + relBr + 1
+			if endBr, ok := vbFindCloseBracketOnLine(source, j, noCloseBracketUntil); ok {
+				j = endBr + 1
 				continue
 			}
 		}
 		if c == '#' {
-			relDt := strings.IndexByte(source[j+1:], '#')
-			relNL := strings.IndexByte(source[j+1:], '\n')
-			if relDt != -1 && (relNL == -1 || relDt < relNL) {
-				j = j + 1 + relDt + 1
+			if endDt, ok := vbFindCloseHashOnLine(source, j); ok {
+				j = endDt + 1
 				continue
 			}
 		}
 		if c == '(' {
-			parenDepth++
+			frame.parenDepth++
 			j++
 			continue
 		}
 		if c == ')' {
-			if parenDepth > 0 {
-				parenDepth--
+			if frame.parenDepth > 0 {
+				frame.parenDepth--
 			}
 			j++
 			continue
 		}
-		if depth == 1 && parenDepth == 0 && c == ':' && (j+1 >= n || source[j+1] != '=') {
-			inFormatSpec = true
+		if frame.depth == 1 && frame.parenDepth == 0 && c == ':' && (j+1 >= n || source[j+1] != '=') {
+			frame.inFormatSpec = true
 			j++
 			continue
 		}
 		if c == '{' {
-			depth++
+			frame.depth++
 			j++
 			continue
 		}
 		if c == '}' {
-			depth--
+			frame.depth--
 			j++
+			if frame.depth == 0 {
+				stack = stack[:topIdx]
+			}
 			continue
 		}
 		j++
 	}
 
-	return j, newlines
-}
-
-func vbScanInterpolatedString(source string, start int) (int, string, int) {
-	n := len(source)
-	j := start + 2
-	newlines := 0
-	for j < n {
-		c := source[j]
-		if c == '"' {
-			if j+1 < n && source[j+1] == '"' {
-				j += 2
-				continue
-			}
-			return j + 1, source[start+2 : j], newlines
-		}
-		if c == '{' {
-			if j+1 < n && source[j+1] == '{' {
-				j += 2
-				continue
-			}
-			var added int
-			j, added = vbScanInterpExpr(source, j+1)
-			newlines += added
-			continue
-		}
-		if c == '}' && j+1 < n && source[j+1] == '}' {
-			j += 2
-			continue
-		}
-		if c == '\n' {
-			newlines++
-		}
-		j++
-	}
-	return n, source[start+2:], newlines
+	return j, source[start+2 : rawEnd], newlines
 }
 
 func vbIsLineContinuation(source string, underscorePos int) (int, bool) {
@@ -301,12 +341,9 @@ func vbIsLineContinuation(source string, underscorePos int) (int, bool) {
 	return 0, false
 }
 
-func vbIsPreprocLine(source string, hashPos int) bool {
-	lineStart := strings.LastIndexByte(source[:hashPos], '\n') + 1
-	for k := lineStart; k < hashPos; k++ {
-		if source[k] != ' ' && source[k] != '\t' {
-			return false
-		}
+func vbIsPreprocDirective(source string, hashPos int, onlyIndentOnLine bool) bool {
+	if !onlyIndentOnLine {
+		return false
 	}
 	n := len(source)
 	p := hashPos + 1
@@ -329,6 +366,8 @@ func vbTokenize(source string) []Token {
 	i := 0
 	n := len(source)
 	line := 1
+	onlyIndentOnLine := true
+	noCloseBracketUntil := -1
 
 	for i < n {
 		ch := source[i]
@@ -337,10 +376,17 @@ func vbTokenize(source string) []Token {
 			tokens = append(tokens, Token{Kind: vbTokNewline, Value: "\n", Line: line})
 			line++
 			i++
+			onlyIndentOnLine = true
 			continue
 		}
 
-		if ch == ' ' || ch == '\t' || ch == '\r' {
+		if ch == ' ' || ch == '\t' {
+			i++
+			continue
+		}
+
+		if ch == '\r' {
+			onlyIndentOnLine = false
 			i++
 			continue
 		}
@@ -350,12 +396,14 @@ func vbTokenize(source string) []Token {
 			if afterCont, ok := vbIsLineContinuation(source, i); ok {
 				line++
 				i = afterCont
+				onlyIndentOnLine = true
 				continue
 			}
 		}
 
 		// Single-quote comment `'` / `'''` (leave `\n` so logical newline is emitted)
 		if ch == '\'' {
+			onlyIndentOnLine = false
 			rel := strings.IndexByte(source[i+1:], '\n')
 			if rel == -1 {
 				break
@@ -366,7 +414,8 @@ func vbTokenize(source string) []Token {
 
 		// Preprocessor directive vs date literal `#1/1/2026#`
 		if ch == '#' {
-			if vbIsPreprocLine(source, i) {
+			if vbIsPreprocDirective(source, i, onlyIndentOnLine) {
+				onlyIndentOnLine = false
 				rel := strings.IndexByte(source[i+1:], '\n')
 				if rel == -1 {
 					break
@@ -374,10 +423,8 @@ func vbTokenize(source string) []Token {
 				i = i + 1 + rel
 				continue
 			}
-			relDt := strings.IndexByte(source[i+1:], '#')
-			relNL := strings.IndexByte(source[i+1:], '\n')
-			if relDt != -1 && (relNL == -1 || relDt < relNL) {
-				endDt := i + 1 + relDt
+			onlyIndentOnLine = false
+			if endDt, ok := vbFindCloseHashOnLine(source, i); ok {
 				tokens = append(tokens, Token{Kind: vbTokDate, Value: source[i : endDt+1], Line: line})
 				i = endDt + 1
 				continue
@@ -387,9 +434,11 @@ func vbTokenize(source string) []Token {
 			continue
 		}
 
+		onlyIndentOnLine = false
+
 		// Interpolated string `$"..."`
 		if ch == '$' && i+1 < n && source[i+1] == '"' {
-			endPos, rawBody, added := vbScanInterpolatedString(source, i)
+			endPos, rawBody, added := vbScanInterpolatedString(source, i, &noCloseBracketUntil)
 			tokens = append(tokens, Token{Kind: TokTemplateDynamic, Value: rawBody, Line: line})
 			line += added
 			i = endPos
@@ -407,10 +456,7 @@ func vbTokenize(source string) []Token {
 
 		// Bracket-escaped identifier `[End]`, `[Class]`, `[Sub]`
 		if ch == '[' {
-			relBr := strings.IndexByte(source[i+1:], ']')
-			relNL := strings.IndexByte(source[i+1:], '\n')
-			if relBr != -1 && (relNL == -1 || relBr < relNL) {
-				endBr := i + 1 + relBr
+			if endBr, ok := vbFindCloseBracketOnLine(source, i, &noCloseBracketUntil); ok {
 				tokens = append(tokens, Token{Kind: vbTokBracketIdent, Value: source[i+1 : endBr], Line: line})
 				i = endBr + 1
 				continue
@@ -501,16 +547,15 @@ func vbIsTestAttrName(name string) bool {
 	return false
 }
 
-func vbSkipAttrBlock(tokens []Token, openIdx int) (int, bool) {
+func vbSkipAttrBlock(tokens []Token, openIdx int, dt *DelimTable) (int, bool) {
 	total := len(tokens)
 	if openIdx >= total || tokens[openIdx].Kind != TokPunct || tokens[openIdx].Value != "<" {
 		return 0, false
 	}
 	pos := openIdx + 1
-	parenDepth := 0
 	for pos < total {
 		tk := tokens[pos]
-		if tk.Kind == vbTokNewline && parenDepth == 0 {
+		if tk.Kind == vbTokNewline {
 			pBack := pos - 1
 			for pBack > openIdx && tokens[pBack].Kind == vbTokNewline {
 				pBack--
@@ -535,20 +580,18 @@ func vbSkipAttrBlock(tokens []Token, openIdx int) (int, bool) {
 		if tk.Kind == TokPunct {
 			switch tk.Value {
 			case "(":
-				parenDepth++
+				afterParen, ok := dt.SkipBalanced(tokens, pos, "(")
+				if !ok {
+					return 0, false
+				}
+				pos = afterParen
+				continue
 			case ")":
-				if parenDepth == 0 {
-					return 0, false
-				}
-				parenDepth--
+				return 0, false
 			case ">":
-				if parenDepth == 0 {
-					return pos + 1, true
-				}
+				return pos + 1, true
 			case "<":
-				if parenDepth == 0 {
-					return 0, false
-				}
+				return 0, false
 			}
 		}
 		pos++
@@ -627,8 +670,8 @@ func vbAttrBlockHasTestAttr(tokens []Token, openIdx, closeAfter int) bool {
 	return false
 }
 
-func vbIsMultilineLambda(tokens []Token, openParenIdx int) bool {
-	afterParams, ok := SkipBalanced(tokens, openParenIdx, "(", ")")
+func vbIsMultilineLambda(tokens []Token, openParenIdx int, dt *DelimTable) bool {
+	afterParams, ok := dt.SkipBalanced(tokens, openParenIdx, "(")
 	if !ok {
 		return false
 	}
@@ -638,7 +681,7 @@ func vbIsMultilineLambda(tokens []Token, openParenIdx int) bool {
 		pos++
 		for pos < total && tokens[pos].Kind != vbTokNewline {
 			if tokens[pos].Kind == TokPunct && tokens[pos].Value == "(" {
-				afterOf, okOf := SkipBalanced(tokens, pos, "(", ")")
+				afterOf, okOf := dt.SkipBalanced(tokens, pos, "(")
 				if !okOf {
 					return false
 				}
@@ -663,6 +706,7 @@ func DiscoverVBNetTestsSource(source string) DiscoveredFileTests {
 	source = normalizeTestSource(source)
 	tokens := vbTokenize(source)
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
 	var typeStack []string
 	interfaceDepth := 0
@@ -739,7 +783,7 @@ func DiscoverVBNetTestsSource(source string) DiscoveredFileTests {
 				i+1 < total &&
 				tokens[i+1].Kind == TokPunct &&
 				tokens[i+1].Value == "(" {
-				if vbIsMultilineLambda(tokens, i+1) {
+				if vbIsMultilineLambda(tokens, i+1, dt) {
 					methodDepth++
 				}
 				i += 2
@@ -755,7 +799,7 @@ func DiscoverVBNetTestsSource(source string) DiscoveredFileTests {
 				tokens[i-1].Kind == vbTokNewline ||
 				(tokens[i-1].Kind == TokPunct && (tokens[i-1].Value == ":" || tokens[i-1].Value == ">"))
 			if prevAllowsAttr {
-				if afterAttr, ok := vbSkipAttrBlock(tokens, i); ok {
+				if afterAttr, ok := vbSkipAttrBlock(tokens, i, dt); ok {
 					if vbAttrBlockHasTestAttr(tokens, i, afterAttr) {
 						hasTestAttr = true
 					}
@@ -799,7 +843,7 @@ func DiscoverVBNetTestsSource(source string) DiscoveredFileTests {
 			low := strings.ToLower(tk.Value)
 			// Anonymous lambda `Sub(...)` / `Function(...)` in a field initializer
 			if i+1 < total && tokens[i+1].Kind == TokPunct && tokens[i+1].Value == "(" {
-				if (low == "sub" || low == "function") && vbIsMultilineLambda(tokens, i+1) {
+				if (low == "sub" || low == "function") && vbIsMultilineLambda(tokens, i+1, dt) {
 					methodDepth++
 				}
 				hasTestAttr = false

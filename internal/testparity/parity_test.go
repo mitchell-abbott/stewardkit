@@ -523,6 +523,253 @@ func TestScaffoldPreservesSourceOrderRoundTripsAndSanitizesControls(t *testing.T
 	}
 }
 
+func TestR1_8SinglePassRootContainmentPythonSyntaxRustZigParity(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	outside := filepath.Join(base, "outside")
+
+	// 1. Valid Python test + doc-reader finding
+	writeFile(t, repo, "tests/test_py_ok.py",
+		"from pathlib import Path\n\n"+
+			"def test_py_good():\n    assert True\n\n"+
+			"def test_py_reads_doc():\n    assert Path('README.md').read_text()\n",
+	)
+	// 2. Python file with syntax error (must yield 1 parse error, 0 doc-reader findings)
+	writeFile(t, repo, "tests/test_py_bad.py", "def test_broken(:\n    pass\n")
+
+	// 3. Rust file outside tests/ (probed via os.Root, source reused for discovery + doc-readers)
+	writeFile(t, repo, "src/lib.rs",
+		"pub fn add(a: i32, b: i32) -> i32 { a + b }\n"+
+			"#[test]\n"+
+			"fn rust_adds() {\n"+
+			"    let _ = std::fs::read_to_string(\"README.md\");\n"+
+			"}\n",
+	)
+	writeFile(t, repo, "src/plain.rs", "pub fn helper() {}\n")
+
+	// 4. Zig file outside tests/ (probed via os.Root) + plain Zig file
+	writeFile(t, repo, "src/math.zig",
+		"const std = @import(\"std\");\n"+
+			"test \"zig adds\" {}\n",
+	)
+	writeFile(t, repo, "src/helper.zig", "pub fn noop() void {}\n")
+
+	// 5. Intermediate symlink directory inside tests/ pointing outside root -> must fail closed
+	writeFile(t, outside, "test_secret.py",
+		"from pathlib import Path\n"+
+			"def test_leaked():\n    Path('README.md').read_text()\n",
+	)
+	requireSymlink(t, outside, filepath.Join(repo, "tests", "symdir"))
+
+	// Document all expected discovered tests
+	writeFile(t, repo, "docs/tests.md",
+		"# Tests\n\n"+
+			"### tests/test_py_ok.py\n\n"+
+			"- `test_py_good`: Good python test.\n"+
+			"- `test_py_reads_doc`: Reads README.\n\n"+
+			"### src/lib.rs\n\n"+
+			"- `rust_adds`: Rust inline test.\n\n"+
+			"### src/math.zig\n\n"+
+			"- \"zig adds\": Zig inline test.\n",
+	)
+
+	rep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+		DocsTestsPath: "docs/tests.md",
+		TestRoots:     []string{"tests", "src"},
+	})
+	if err != nil {
+		t.Fatalf("CheckTestsParity failed: %v", err)
+	}
+	if rep.OK() {
+		t.Fatal("expected !OK due to syntax error and doc-reader findings")
+	}
+	if rep.DiscoveredCount != 4 {
+		t.Errorf("DiscoveredCount = %d, want 4 (discovered=%+v)", rep.DiscoveredCount, rep.DiscoveredByFile)
+	}
+	if len(rep.Missing) != 0 || len(rep.Extra) != 0 || len(rep.WrongSection) != 0 {
+		t.Errorf("unexpected parity diff: missing=%v extra=%v wrong=%v", rep.Missing, rep.Extra, rep.WrongSection)
+	}
+	if len(rep.ParseErrors) != 1 || !strings.Contains(rep.ParseErrors[0], "tests/test_py_bad.py: Python syntax error:") {
+		t.Errorf("ParseErrors = %v, want single Python syntax error for test_py_bad.py", rep.ParseErrors)
+	}
+	if len(rep.DocReaders) != 2 {
+		t.Fatalf("DocReaders len = %d, want 2 (%+v)", len(rep.DocReaders), rep.DocReaders)
+	}
+	if rep.DocReaders[0].File != "tests/test_py_ok.py" || rep.DocReaders[0].TestName != "test_py_reads_doc" {
+		t.Errorf("DocReaders[0] = %+v, want tests/test_py_ok.py::test_py_reads_doc", rep.DocReaders[0])
+	}
+	if rep.DocReaders[1].File != "src/lib.rs" || rep.DocReaders[1].Language != "Rust" {
+		t.Errorf("DocReaders[1] = %+v, want src/lib.rs (Rust)", rep.DocReaders[1])
+	}
+
+	// SkipDocReaders=true skips doc-reader findings while keeping discovery & syntax error identical
+	skipRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+		DocsTestsPath:  "docs/tests.md",
+		TestRoots:      []string{"tests", "src"},
+		SkipDocReaders: true,
+	})
+	if err != nil {
+		t.Fatalf("CheckTestsParity(SkipDocReaders) failed: %v", err)
+	}
+	if len(skipRep.DocReaders) != 0 || skipRep.DiscoveredCount != 4 || len(skipRep.ParseErrors) != 1 {
+		t.Errorf("SkipDocReaders report mismatch: dr=%v disc=%d errs=%v", skipRep.DocReaders, skipRep.DiscoveredCount, skipRep.ParseErrors)
+	}
+
+	// Standalone FindDocReaderTests matches single-pass findings and reports parse errors when requested
+	standalone, parseErrs, err := testparity.FindDocReaderTests(repo, testparity.FindDocReadersOptions{
+		TestRoots:          []string{"tests", "src"},
+		CollectParseErrors: true,
+	})
+	if err != nil {
+		t.Fatalf("FindDocReaderTests failed: %v", err)
+	}
+	if !reflect.DeepEqual(standalone, rep.DocReaders) {
+		t.Errorf("FindDocReaderTests = %+v, want %+v", standalone, rep.DocReaders)
+	}
+	if len(parseErrs) != 1 || !strings.Contains(parseErrs[0], "tests/test_py_bad.py: Python syntax error:") {
+		t.Errorf("FindDocReaderTests parseErrs = %v, want single Python syntax error", parseErrs)
+	}
+}
+
+func TestR1_9IgnoreGlobsSubtreePruningAndNonPruningEdgeCases(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+
+	writeFile(t, repo, "tests/test_root.py", "def test_root_ok():\n    assert True\n")
+	writeFile(t, repo, "tests/fixtures/test_ignored_py.py",
+		"from pathlib import Path\ndef test_fix_py():\n    Path('README.md').read_text()\n",
+	)
+	writeFile(t, repo, "tests/fixtures/widget.test.ts", "test('fixture ts', () => {});\n")
+	writeFile(t, repo, "tests/fixtures/sub/keep_test.go", "package sub\nfunc TestKeepGo(t *testing.T) {}\n")
+	writeFile(t, repo, "tests/deep/generated/test_gen.py",
+		"from pathlib import Path\ndef test_gen_bad(:\n    Path('README.md').read_text()\n",
+	)
+	writeFile(t, repo, "tests/deep/generated/BadTest.hs", "module BadTest where\n")
+
+	// On non-Windows non-root environments, make a poisoned unreadable dir inside
+	// tests/fixtures and tests/deep/generated to prove pruned subtrees are never entered.
+	poisonFixtures := filepath.Join(repo, "tests", "fixtures", "poison_unreadable")
+	poisonGenerated := filepath.Join(repo, "tests", "deep", "generated", "poison_unreadable")
+	if err := os.MkdirAll(poisonFixtures, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(poisonGenerated, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Chmod(poisonFixtures, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(poisonGenerated, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(poisonFixtures, 0o755)
+			_ = os.Chmod(poisonGenerated, 0o755)
+		})
+	}
+
+	writeFile(t, repo, "docs/tests.md", "# Tests\n\n### tests/test_root.py\n\n- `test_root_ok`: Root test.\n")
+
+	// 1. Positive subtree pruning: tests/fixtures/** and **/generated/** prune entire subtrees
+	// (including malformed Python & unsupported Haskell files inside them).
+	prunedRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+		IgnoreGlobs: []string{"tests/fixtures/**", "**/generated/**"},
+	})
+	if err != nil {
+		t.Fatalf("CheckTestsParity(pruned) failed: %v", err)
+	}
+	if !prunedRep.OK() || prunedRep.DiscoveredCount != 1 || len(prunedRep.DocReaders) != 0 || len(prunedRep.UnsupportedTestFiles) != 0 {
+		t.Errorf("pruned parity failed: ok=%v disc=%d dr=%v unsup=%v errs=%v",
+			prunedRep.OK(), prunedRep.DiscoveredCount, prunedRep.DocReaders, prunedRep.UnsupportedTestFiles, prunedRep.ParseErrors)
+	}
+
+	// Trailing /* (POSIX and Windows backslash) also prunes nested descendants cleanly.
+	starRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+		IgnoreGlobs: []string{`tests\fixtures\*`, "**/generated/**"},
+	})
+	if err != nil {
+		t.Fatalf("CheckTestsParity(star pruned) failed: %v", err)
+	}
+	if !starRep.OK() || starRep.DiscoveredCount != 1 {
+		t.Errorf("star pruned parity failed: ok=%v disc=%d missing=%v errs=%v",
+			starRep.OK(), starRep.DiscoveredCount, starRep.Missing, starRep.ParseErrors)
+	}
+
+	// 2. Negative pruning test: file-only globs (tests/fixtures/*.py, *_skip.py)
+	// MUST NOT prune tests/fixtures/ — sibling .ts and nested _test.go must still be discovered!
+	writeFile(t, repo, "docs/tests_partial.md",
+		"# Tests\n\n"+
+			"### tests/test_root.py\n\n- `test_root_ok`: Root.\n\n"+
+			"### tests/fixtures/widget.test.ts\n\n- \"fixture ts\": Fixture TS.\n\n"+
+			"### tests/fixtures/sub/keep_test.go\n\n- `TestKeepGo`: Nested Go.\n",
+	)
+	partialRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+		DocsTestsPath: "docs/tests_partial.md",
+		IgnoreGlobs:   []string{"tests/fixtures/*.py", "*_skip.py", "**/generated/**"},
+	})
+	if err != nil {
+		t.Fatalf("CheckTestsParity(file-only glob) failed: %v", err)
+	}
+	if !partialRep.OK() || partialRep.DiscoveredCount != 3 || len(partialRep.DocReaders) != 0 {
+		t.Errorf("file-only glob unexpectedly pruned sibling/nested tests: ok=%v disc=%d missing=%v extra=%v dr=%v errs=%v",
+			partialRep.OK(), partialRep.DiscoveredCount, partialRep.Missing, partialRep.Extra, partialRep.DocReaders, partialRep.ParseErrors)
+	}
+
+	// 3. Relative single-level glob "fixtures/*" ignores tests/fixtures/widget.test.ts
+	// and tests/fixtures/test_ignored_py.py, but MUST NOT prune tests/fixtures/
+	// because tests/fixtures/sub/keep_test.go is NOT ignored by "fixtures/*".
+	writeFile(t, repo, "docs/tests_relstar.md",
+		"# Tests\n\n"+
+			"### tests/test_root.py\n\n- `test_root_ok`: Root.\n\n"+
+			"### tests/fixtures/sub/keep_test.go\n\n- `TestKeepGo`: Nested Go.\n",
+	)
+	relStarRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+		DocsTestsPath: "docs/tests_relstar.md",
+		IgnoreGlobs:   []string{"fixtures/*", "**/generated/**"},
+	})
+	if err != nil {
+		t.Fatalf("CheckTestsParity(fixtures/*) failed: %v", err)
+	}
+	if !relStarRep.OK() || relStarRep.DiscoveredCount != 2 {
+		t.Errorf("fixtures/* prematurely pruned tests/fixtures/sub: ok=%v disc=%d missing=%v extra=%v errs=%v",
+			relStarRep.OK(), relStarRep.DiscoveredCount, relStarRep.Missing, relStarRep.Extra, relStarRep.ParseErrors)
+	}
+
+	// 4. Leading-slash glob "/**" never matches relative paths and MUST NOT prune any dir.
+	leadSlashRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+		DocsTestsPath: "docs/tests_partial.md",
+		IgnoreGlobs:   []string{"/**", "tests/fixtures/*.py", "**/generated/**"},
+	})
+	if err != nil {
+		t.Fatalf("CheckTestsParity(/**) failed: %v", err)
+	}
+	if !leadSlashRep.OK() || leadSlashRep.DiscoveredCount != 3 {
+		t.Errorf("leading-slash /** erroneously pruned dirs: ok=%v disc=%d missing=%v extra=%v",
+			leadSlashRep.OK(), leadSlashRep.DiscoveredCount, leadSlashRep.Missing, leadSlashRep.Extra)
+	}
+
+	// 5. Trailing-slash and repeated-** fnmatch-style globs ("tests*fixtures/**/",
+	// "tests*fixtures/**/**") do NOT ignore tests/sub/fixtures/test_a.py via
+	// isIgnored, so shouldPruneIgnoredDir MUST NOT prune tests/sub/fixtures.
+	subRepo := t.TempDir()
+	writeFile(t, subRepo, "tests/sub/fixtures/test_a.py", "def test_a():\n    assert True\n")
+	writeFile(t, subRepo, "docs/tests.md", "# Tests\n\n### tests/sub/fixtures/test_a.py\n\n- `test_a`: Sub fixture test.\n")
+	for _, glob := range []string{"tests*fixtures/**/", "tests*fixtures/**/**"} {
+		rep, err := testparity.CheckTestsParity(subRepo, testparity.CheckOptions{
+			IgnoreGlobs: []string{glob},
+		})
+		if err != nil {
+			t.Fatalf("CheckTestsParity(%q) failed: %v", glob, err)
+		}
+		if !rep.OK() || rep.DiscoveredCount != 1 {
+			t.Errorf("glob %q falsely pruned tests/sub/fixtures: ok=%v disc=%d missing=%v extra=%v",
+				glob, rep.OK(), rep.DiscoveredCount, rep.Missing, rep.Extra)
+		}
+	}
+}
+
 func anyContains(items []string, needle string) bool {
 	for _, s := range items {
 		if strings.Contains(s, needle) {

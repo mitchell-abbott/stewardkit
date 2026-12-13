@@ -17,13 +17,13 @@ var rlangRawClosers = map[byte]byte{
 type rlangCallArg struct {
 	kwName   string
 	hasKw    bool
-	valToks  []Token
 	valStart int
+	valEnd   int
 }
 
 type rlangRawLiteral struct {
-	suites []string
-	title  string
+	scope *ScopeNode
+	title string
 }
 
 // IsRTestFile reports whether path matches R testthat naming
@@ -235,16 +235,14 @@ func rlangIsValidTestthatCall(tokens []Token, idx int) bool {
 	return true
 }
 
-func rlangSplitCallArgs(tokens []Token, openParenIdx int) ([]rlangCallArg, int) {
+func rlangSplitCallArgs(tokens []Token, openParenIdx int, dt *DelimTable) ([]rlangCallArg, int) {
 	total := len(tokens)
 	type rawArg struct {
-		toks  []Token
 		start int
+		end   int
 	}
 	var rawArgs []rawArg
-	var cur []Token
 	curStart := openParenIdx + 1
-	depth := 0
 	pos := openParenIdx + 1
 	closed := false
 
@@ -253,61 +251,52 @@ func rlangSplitCallArgs(tokens []Token, openParenIdx int) ([]rlangCallArg, int) 
 		if tk.Kind == TokPunct {
 			switch tk.Value {
 			case "(", "[", "{":
-				depth++
-				cur = append(cur, tk)
-			case ")", "]", "}":
-				if depth == 0 && tk.Value == ")" {
-					if len(cur) > 0 || len(rawArgs) > 0 {
-						rawArgs = append(rawArgs, rawArg{toks: cur, start: curStart})
-					}
-					pos++
-					closed = true
-				} else {
-					if depth > 0 {
-						depth--
-					}
-					cur = append(cur, tk)
+				closeIdx := dt.Match(pos)
+				if closeIdx < 0 {
+					// Unclosed nested delimiter: remainder of input belongs to this argument.
+					pos = total
+					continue
 				}
+				pos = closeIdx + 1
+				continue
+			case ")":
+				if pos > curStart || len(rawArgs) > 0 {
+					rawArgs = append(rawArgs, rawArg{start: curStart, end: pos})
+				}
+				pos++
+				closed = true
 			case ",":
-				if depth == 0 {
-					rawArgs = append(rawArgs, rawArg{toks: cur, start: curStart})
-					cur = nil
-					curStart = pos + 1
-				} else {
-					cur = append(cur, tk)
-				}
-			default:
-				cur = append(cur, tk)
+				rawArgs = append(rawArgs, rawArg{start: curStart, end: pos})
+				curStart = pos + 1
 			}
-		} else {
-			cur = append(cur, tk)
 		}
 		if closed {
 			break
 		}
 		pos++
 	}
-	if !closed && len(cur) > 0 {
-		rawArgs = append(rawArgs, rawArg{toks: cur, start: curStart})
+	if !closed && pos > curStart {
+		rawArgs = append(rawArgs, rawArg{start: curStart, end: pos})
 	}
 
 	parsed := make([]rlangCallArg, 0, len(rawArgs))
 	for _, ra := range rawArgs {
-		if len(ra.toks) >= 2 &&
-			ra.toks[0].Kind == TokIdent &&
-			ra.toks[1].Kind == TokPunct &&
-			ra.toks[1].Value == "=" &&
-			!(len(ra.toks) >= 3 && ra.toks[2].Kind == TokPunct && ra.toks[2].Value == "=") {
+		argToks := tokens[ra.start:ra.end]
+		if len(argToks) >= 2 &&
+			argToks[0].Kind == TokIdent &&
+			argToks[1].Kind == TokPunct &&
+			argToks[1].Value == "=" &&
+			!(len(argToks) >= 3 && argToks[2].Kind == TokPunct && argToks[2].Value == "=") {
 			parsed = append(parsed, rlangCallArg{
-				kwName:   ra.toks[0].Value,
+				kwName:   argToks[0].Value,
 				hasKw:    true,
-				valToks:  ra.toks[2:],
 				valStart: ra.start + 2,
+				valEnd:   ra.end,
 			})
 		} else {
 			parsed = append(parsed, rlangCallArg{
-				valToks:  ra.toks,
 				valStart: ra.start,
+				valEnd:   ra.end,
 			})
 		}
 	}
@@ -324,26 +313,26 @@ func rlangMatchesDescKw(name string, hasKw bool, kwName string) bool {
 	return strings.HasPrefix(kwName, name) && !strings.HasPrefix("code", name)
 }
 
-func rlangExtractDescArg(args []rlangCallArg, kwName string) []Token {
+func rlangExtractDescArg(tokens []Token, args []rlangCallArg, kwName string) []Token {
 	for _, a := range args {
 		if a.hasKw && a.kwName == kwName {
-			return a.valToks
+			return tokens[a.valStart:a.valEnd]
 		}
 	}
 	for _, a := range args {
 		if rlangMatchesDescKw(a.kwName, a.hasKw, kwName) {
-			return a.valToks
+			return tokens[a.valStart:a.valEnd]
 		}
 	}
 	for _, a := range args {
 		if !a.hasKw {
-			return a.valToks
+			return tokens[a.valStart:a.valEnd]
 		}
 	}
 	return nil
 }
 
-func rlangFindDescribeBodyBraces(tokens []Token) map[int]string {
+func rlangFindDescribeBodyBraces(tokens []Token, dt *DelimTable) map[int]string {
 	braces := make(map[int]string)
 	total := len(tokens)
 	idx := 0
@@ -361,20 +350,22 @@ func rlangFindDescribeBodyBraces(tokens []Token) map[int]string {
 		}
 
 		callIdx := idx + 1
-		args, _ := rlangSplitCallArgs(tokens, callIdx)
-		descToks := rlangExtractDescArg(args, "description")
+		args, _ := rlangSplitCallArgs(tokens, callIdx, dt)
+		descToks := rlangExtractDescArg(tokens, args, "description")
 		if len(descToks) == 1 && (descToks[0].Kind == TokString || descToks[0].Kind == TokRawString) {
 			suiteTitle := descToks[0].Value
 			codeStart := -1
 			for _, a := range args {
-				if a.hasKw && a.kwName == "code" && len(a.valToks) > 0 && a.valToks[0].Kind == TokPunct && a.valToks[0].Value == "{" {
+				if a.hasKw && a.kwName == "code" && a.valEnd > a.valStart &&
+					tokens[a.valStart].Kind == TokPunct && tokens[a.valStart].Value == "{" {
 					codeStart = a.valStart
 					break
 				}
 			}
 			if codeStart == -1 {
 				for _, a := range args {
-					if !a.hasKw && len(a.valToks) > 0 && a.valToks[0].Kind == TokPunct && a.valToks[0].Value == "{" {
+					if !a.hasKw && a.valEnd > a.valStart &&
+						tokens[a.valStart].Kind == TokPunct && tokens[a.valStart].Value == "{" {
 						codeStart = a.valStart
 						break
 					}
@@ -396,37 +387,34 @@ func DiscoverRTestsSource(source string) DiscoveredFileTests {
 	source = normalizeTestSource(source)
 	tokens := rlangTokenize(source)
 	total := len(tokens)
+	dt := PrecomputeDelims(tokens)
 
-	// Pass 1: enclosing `describe(...)` scopes per token position
-	describeBraces := rlangFindDescribeBodyBraces(tokens)
-	type scopeEntry struct {
-		hasSuite bool
-		name     string
-	}
-	var braceStack []scopeEntry
-	scopeAtToken := make([][]string, total)
-	for i, tk := range tokens {
-		var scope []string
-		for _, s := range braceStack {
-			if s.hasSuite {
-				scope = append(scope, s.name)
+	describeBraces := rlangFindDescribeBodyBraces(tokens, dt)
+
+	var braceStack []*ScopeNode
+	var curScope *ScopeNode
+	bracePos := 0
+	advanceScope := func(target int) {
+		for bracePos < target {
+			tk := tokens[bracePos]
+			if tk.Kind == TokPunct {
+				if tk.Value == "{" {
+					braceStack = append(braceStack, curScope)
+					if suite, ok := describeBraces[bracePos]; ok {
+						curScope = PushScope(curScope, suite)
+					}
+				} else if tk.Value == "}" {
+					if len(braceStack) > 0 {
+						curScope = braceStack[len(braceStack)-1]
+						braceStack = braceStack[:len(braceStack)-1]
+					}
+				}
 			}
-		}
-		scopeAtToken[i] = scope
-		if tk.Kind == TokPunct && tk.Value == "{" {
-			if suite, ok := describeBraces[i]; ok {
-				braceStack = append(braceStack, scopeEntry{hasSuite: true, name: suite})
-			} else {
-				braceStack = append(braceStack, scopeEntry{})
-			}
-		} else if tk.Kind == TokPunct && tk.Value == "}" {
-			if len(braceStack) > 0 {
-				braceStack = braceStack[:len(braceStack)-1]
-			}
+			bracePos++
 		}
 	}
 
-	// Pass 2: collect `test_that(...)` and `it(...)` registrations
+	// Collect `test_that(...)` and `it(...)` registrations in a single O(N) pass.
 	var rawLiterals []rlangRawLiteral
 	dynamicCount := 0
 
@@ -444,13 +432,16 @@ func DiscoverRTestsSource(source string) DiscoveredFileTests {
 		}
 
 		callIdx := idx + 1
-		args, _ := rlangSplitCallArgs(tokens, callIdx)
+		args, _ := rlangSplitCallArgs(tokens, callIdx, dt)
 		kwName := "description"
 		if tk.Value == "test_that" {
 			kwName = "desc"
 		}
-		descToks := rlangExtractDescArg(args, kwName)
-		scope := scopeAtToken[idx]
+		descToks := rlangExtractDescArg(tokens, args, kwName)
+		if len(describeBraces) > 0 {
+			advanceScope(idx)
+		}
+		scope := curScope
 
 		hasDescKw := false
 		for _, a := range args {
@@ -462,15 +453,15 @@ func DiscoverRTestsSource(source string) DiscoveredFileTests {
 		hasEnoughArgs := len(args) >= 2 ||
 			hasDescKw ||
 			(tk.Value == "it" &&
-				len(scope) > 0 &&
+				scope != nil &&
 				len(descToks) == 1 &&
 				(descToks[0].Kind == TokString || descToks[0].Kind == TokRawString))
 
 		if hasEnoughArgs && len(descToks) > 0 {
 			if len(descToks) == 1 && (descToks[0].Kind == TokString || descToks[0].Kind == TokRawString) {
 				rawLiterals = append(rawLiterals, rlangRawLiteral{
-					suites: scope,
-					title:  descToks[0].Value,
+					scope: scope,
+					title: descToks[0].Value,
 				})
 			} else {
 				dynamicCount++
@@ -485,13 +476,19 @@ func DiscoverRTestsSource(source string) DiscoveredFileTests {
 		titleCounts[entry.title]++
 	}
 
+	var scopePrefix map[*ScopeNode]string
 	literals := make([]string, 0, len(rawLiterals))
 	for _, entry := range rawLiterals {
-		if titleCounts[entry.title] > 1 && len(entry.suites) > 0 {
-			parts := make([]string, 0, len(entry.suites)+1)
-			parts = append(parts, entry.suites...)
-			parts = append(parts, entry.title)
-			literals = append(literals, strings.Join(parts, " > "))
+		if titleCounts[entry.title] > 1 && entry.scope != nil {
+			if scopePrefix == nil {
+				scopePrefix = make(map[*ScopeNode]string)
+			}
+			prefix, ok := scopePrefix[entry.scope]
+			if !ok {
+				prefix = entry.scope.Join(" > ")
+				scopePrefix[entry.scope] = prefix
+			}
+			literals = append(literals, prefix+" > "+entry.title)
 		} else {
 			literals = append(literals, entry.title)
 		}
