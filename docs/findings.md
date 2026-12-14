@@ -6,15 +6,16 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `go-migration` | Dec 13, 2026, 7:38 PM CST | Complete — Ready for Stage 9 Promotion PR (go-migration -> release/next) | Run full Go verification + stewardkit check-delivery --base origin/release/next --allow-protected --skip-ci, push go-migration, open Stage 9 PR targeting release/next, await green CI & owner merge; then Stage 10 Go Self-Baseline Sweep & Pre-Release Security Audit Gate -> v1.0.0 cut. |
+| `go-migration` | Dec 13, 2026, 7:38 PM CST | Complete — Clean re-sweep at fa4e999 (ready to push to Stage 9 PR #157 -> release/next) | Push go-migration to Stage 9 PR #157 targeting release/next, await green CI & CodeQL & owner merge; then Stage 10 Go Self-Baseline Sweep & Pre-Release Security Audit Gate -> v1.0.0 cut. |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Stage 9 Promotion PR preparation (Dec 13, 2026, 7:38 PM CST):** Preparing **Stage 9 — Promotion PR (`go-migration` -> `release/next`)**. Branch `go-migration` is strictly ahead of `origin/release/next` (`c7869f6`, zero diverging commits), carrying Stages 1–8 (`a675f86`..`c646079`, PRs #149–#156), each independently swept triple-clean with zero open nits remaining across all categories (`docs/nits/` completely archived). Zero code or test edits added in Stage 9 (`bar.exempt_review_files` ledger update only — zero-change exit).
+- **Step 2 — Stage 9 PR #157 CI/CodeQL fix & fresh re-sweep (`fa4e999`, Dec 13, 2026, 7:54 PM CST):** Committed `fa4e999` (`ci: add Go/Actions CodeQL workflow and raise checkbar -race test budgets`) and cleared a fresh re-sweep **CLEAN**: Fresh Code Re-Review (`0 Bar findings`) and Fresh Independent Security Audit (`0 Critical | 0 High | 0 Medium | 0 Low`). Updated GitHub Ruleset `29163327` (`Enforce PRs on release/next`) via GitHub API to require `check-target-branch`, `go-test (ubuntu-latest)`, `go-test (macos-latest)`, `go-test (windows-latest)`, and `CodeQL` scanning (with CodeQL Default Setup confirmed `not-configured`). Ready to push to Stage 9 PR #157.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None — Stages 1–8 each cleared triple-clean prior to Stage 9 promotion |
+| — | — | — | — | None — Stages 1–8 and Stage 9 CI/CodeQL re-sweep (`fa4e999`) cleared clean |
 
 ## Completed Branches
 
