@@ -6,13 +6,15 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/v1-1-tailor-engine` | Dec 14, 2026, 2:54 PM CST | Step 4 (Round 2 fixes complete & Pre-Commit Fix-Verification Triage `READY TO COMMIT`) — all 15 Round 1 kept findings closed (`S2-1`–`S2-15`; `0` dropped, `0` follow-ups) | Commit Round 2 fixes, run `stewardkit sweep-prep --base release/next --prev-sha 511e5f8`, clear fresh Round 2 Code/Security/Performance re-audits, and open Stage 2 PR targeting `release/next`. |
+| `feat/v1-1-tailor-engine` | Dec 14, 2026, 2:54 PM CST | Complete — Round 3 TRIPLE-CLEAN at `c384e08` (`Code R3: 0 Bar; Security R3: 0 Critical \| 0 High \| 0 Medium \| 0 Low; Perf R3: 0 Critical \| 0 High \| 0 Medium \| 0 Low`) | Push `feat/v1-1-tailor-engine`, open Stage 2 PR targeting `release/next`, await green CI/CodeQL & owner merge. |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Branch setup & Stage 2 implementation (`511e5f8`, Dec 14, 2026, 2:54 PM CST):** Branched `feat/v1-1-tailor-engine` from `release/next` (`079af47`), archived merged Stage 1 PR #161 (`feat/v1-1-specialists-config`) into `## Completed Branches`, and implemented Stage 2 repo context packet, tailor store, promotion, and embedded role blueprints.
 - **Step 2 & Step 3 — Round 1 frozen audits & independent triage (`511e5f8`, Dec 14, 2026, 3:06 PM CST):** Completed Round 1 frozen Code, Security, and Performance audits plus Independent Triage (`15 Keep`: `S2-1`–`S2-15`, `0 Drop`, `0 Open Follow-Up`).
-- **Step 4 — Round 2 all-inclusive class fixes & pre-commit fix-verification triage (Dec 14, 2026, 3:21 PM CST):** Closed all 15 Round 1 kept findings (`S2-1`–`S2-15`) with regression subtests pinned; Round 2 Pre-Commit Fix-Verification Triage returned `READY TO COMMIT`. Ready to commit and run fresh Round 2 Code/Security/Performance re-audits.
+- **Step 4 — Round 2 all-inclusive class fixes & pre-commit fix-verification triage (`20729e1`, Dec 14, 2026, 3:22 PM CST):** Closed all 15 Round 1 kept findings (`S2-1`–`S2-15`) with regression subtests pinned; Round 2 Pre-Commit Fix-Verification Triage returned `READY TO COMMIT`.
+- **Step 5 (Round 2 Re-Audits) & Step 4 (Round 3 fixes, `c384e08`, Dec 14, 2026, 3:50 PM CST):** Fresh Round 2 Performance Re-Audit cleared `0 Critical | 0 High | 0 Medium | 0 Low`; Fresh Code & Security Re-Audits surfaced 3 kept findings (`S2-16` `CODE-R2-1`, `S2-17` `SEC-R2-MED-1`, `S2-18` `SEC-R2-LOW-1`; `0` dropped). Closed all 3 in Round 3 at `c384e08` with cross-OS regression subtests pinned.
+- **Step 5 — Round 3 Final Triple-Clean Re-Audits (`c384e08`, Dec 14, 2026, 3:55 PM CST):** Cleared **TRIPLE-CLEAN** at `c384e08`: Fresh Code Re-Review R3 (`0 Bar findings`), Fresh Security Re-Audit R3 (`0 Critical | 0 High | 0 Medium | 0 Low`), Fresh Performance Re-Audit R3 (`0 Critical | 0 High | 0 Medium | 0 Low`), and full `go test -race -count=1 ./...` (`PASS`). All 18 kept findings closed (`S2-1`–`S2-18`), `0` dropped items, `0` new follow-ups, and 3 non-blocking nits logged (`docs/nits/refactor.md`, `docs/nits/performance.md`). Ready to push and open Stage 2 PR targeting `release/next`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -31,6 +33,9 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `S2-13` | Keep | Safety bypass (`SEC-MED-5`) | Closed (fixed in Round 2; regression subtests pinned) | Sanitize & code-span wildcard project filenames, `IntentFile`, `StewardKitVersion`, and brief headers, and fence untrusted `RulesExcerpt`/`IntentExcerpt` in `RenderCompactRepoContext`. |
 | `S2-14` | Keep | Performance / Safety bypass (`PERF-01` + `SEC-LOW-1`) | Closed (fixed in Round 2; regression subtests pinned) | Add `openVerifiedDirRoot` (`os.SameFile`), bounded `rootHandle.Open(".").ReadDir` with `keepContent=false` in `ListTailoredSkills`/`cleanTailoredCache`, parent `os.Root.Remove`, and post-resolve `seenDirs` dedupe. |
 | `S2-15` | Keep | Performance (`PERF-02`) | Closed (fixed in Round 2; regression subtests pinned) | Lazy bounded line scan with lookahead + zero-`[]rune` truncation in `extractBoundedExcerpt`, and remove redundant double pass in `InspectRepoContext`. |
+| `S2-16` | Keep | Bug (`CODE-R2-1`) | Closed (fixed in Round 3; regression subtests pinned) | Refine Bearer/Basic auth redaction (`redactBearerBasicAuth` / `redactAuthPattern`) in `internal/skills/tailor_context.go` so plain prose phrases are not falsely redacted while real tokens stay redacted. |
+| `S2-17` | Keep | Safety bypass (`SEC-R2-MED-1`) | Closed (fixed in Round 3; regression subtests pinned) | Strictly validate YAML frontmatter keys and `name:` scalar in `validatePromotedGlobalFrontmatterName` (`internal/skills/tailor_store.go`) before global promotion to block YAML-parser differential smuggling of reserved `steward-*` names. |
+| `S2-18` | Keep | Safety bypass (`SEC-R2-LOW-1`) | Closed (fixed in Round 3; regression subtests pinned) | Make trailing-separator, `/.`, and `..` symlink-segment checks OS-aware (`stripTrailingDirMarkersForOS`, `pathHasDotDotSegmentForOS`, `checkSymlinksBeforeDotDotForOS`, `volumeNameForOS`) in `internal/skills/tailor_store.go` so literal backslashes on POSIX cannot bypass symlink checks. |
 
 ## Completed Branches
 
