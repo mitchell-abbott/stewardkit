@@ -63,7 +63,7 @@ func cobolSeqAreaInfo(prefix string) (allDigitOrSpace bool, hasDigit bool) {
 }
 
 func cobolTokenize(source string) []Token {
-	tokens := make([]Token, 0, 64)
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	lines := cobolSplitLines(source)
 
 	for idx, rawLine := range lines {

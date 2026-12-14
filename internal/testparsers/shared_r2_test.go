@@ -98,6 +98,52 @@ func TestSharedR2ReadTestFileInRoot(t *testing.T) {
 			t.Errorf("ReadTestFileInRoot through intermediate symlink dir expected error, got nil")
 		}
 	}
+
+	// 7. Reused *os.Root handle helpers (ReadTestFileInOpenRoot / ReadRegularUTF8InOpenRoot).
+	rootHandle, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatalf("os.OpenRoot: %v", err)
+	}
+	defer rootHandle.Close()
+
+	if gotOpen, err := ReadTestFileInOpenRoot(rootHandle, regularRel); err != nil || gotOpen != "line1\nline2\nline3\n" {
+		t.Errorf("ReadTestFileInOpenRoot = (%q, %v), want normalized text", gotOpen, err)
+	}
+	if rawOpen, err := ReadRegularUTF8InOpenRoot(rootHandle, regularRel, regularRel, MaxParserReadBytes); err != nil || rawOpen != "\xef\xbb\xbfline1\r\nline2\rline3\n" {
+		t.Errorf("ReadRegularUTF8InOpenRoot = (%q, %v), want raw UTF-8", rawOpen, err)
+	}
+	if _, err := ReadTestFileInOpenRootBounded(rootHandle, regularRel, 4); err == nil {
+		t.Errorf("ReadTestFileInOpenRootBounded expected size-limit error, got nil")
+	} else {
+		var tooLarge *fsutil.FileTooLargeError
+		if !errors.As(err, &tooLarge) {
+			t.Errorf("ReadTestFileInOpenRootBounded err = %v, want *fsutil.FileTooLargeError", err)
+		}
+	}
+	if _, err := ReadTestFileInOpenRoot(rootHandle, badUTF8Rel); !errors.Is(err, fsutil.ErrInvalidUTF8) {
+		t.Errorf("ReadTestFileInOpenRoot invalid UTF-8 err = %v, want ErrInvalidUTF8", err)
+	}
+	for _, escapeRel := range []string{"../secret.txt", "tests/../../secret.txt", outsideFile, "tests/unit", "tests/unit/sample_test.go/"} {
+		if _, err := ReadTestFileInOpenRoot(rootHandle, escapeRel); err == nil {
+			t.Errorf("ReadTestFileInOpenRoot(%q) expected error, got nil", escapeRel)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		for _, symRel := range []string{"tests/unit/link_test.go", "tests/unit/outside_link.txt", "tests/symdir/sample_test.go"} {
+			if _, err := ReadTestFileInOpenRoot(rootHandle, symRel); err == nil {
+				t.Errorf("ReadTestFileInOpenRoot(%q) expected symlink error, got nil", symRel)
+			}
+		}
+	}
+	// Subdirectory *os.Root single-basename read (zero intermediate traversal).
+	subRoot, err := rootHandle.OpenRoot("tests/unit")
+	if err != nil {
+		t.Fatalf("OpenRoot(tests/unit): %v", err)
+	}
+	defer subRoot.Close()
+	if gotSub, err := ReadTestFileInOpenRoot(subRoot, "sample_test.go"); err != nil || gotSub != "line1\nline2\nline3\n" {
+		t.Errorf("ReadTestFileInOpenRoot(subRoot, basename) = (%q, %v), want normalized text", gotSub, err)
+	}
 }
 
 func TestSharedR2LanguageAdapterSourceHooks(t *testing.T) {
@@ -256,6 +302,22 @@ func TestSharedR2ScopeNodeJoinedLenAndCache(t *testing.T) {
 	}
 	if _, ok := cache[emptyRoot]; !ok {
 		t.Errorf("emptyRoot should be stored in cache")
+	}
+
+	// JoinCached uses cache[s.Parent] directly without walking to root.
+	parentCache := map[*ScopeNode]string{mid: "parent-sentinel"}
+	child := PushScope(mid, "Child")
+	if got := child.JoinCached(" > ", parentCache); got != "parent-sentinel > Child" {
+		t.Errorf("JoinCached with cached parent = %q, want %q", got, "parent-sentinel > Child")
+	}
+	if parentCache[child] != "parent-sentinel > Child" {
+		t.Errorf("parentCache[child] = %q, want %q", parentCache[child], "parent-sentinel > Child")
+	}
+
+	// ScopeNode.Path falls back cleanly even if Depth was left unset.
+	manual := &ScopeNode{Parent: &ScopeNode{Name: "A"}, Name: "B"}
+	if got := manual.Path(); !reflect.DeepEqual(got, []string{"A", "B"}) {
+		t.Errorf("manual zero-Depth ScopeNode.Path() = %v, want [A B]", got)
 	}
 }
 

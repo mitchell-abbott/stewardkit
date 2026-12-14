@@ -656,16 +656,6 @@ func parsePorcelainNonExemptZ(
 	return out, exemptOut
 }
 
-func skillsGitErrDetail(res gitutil.RunResult, err error) string {
-	if s := strings.TrimSpace(res.Stderr); s != "" {
-		return prescreens.SanitizeSubprocessErrorText(s)
-	}
-	if err != nil {
-		return prescreens.SanitizeSubprocessErrorText(err.Error())
-	}
-	return ""
-}
-
 // MatchSkillsFromDiff resolves non-exempt git diff (and optionally working tree)
 // paths in repoRoot, detects security/performance audit surfaces when enabled,
 // discovers specialist skills, and routes every inferred domain to matching skills.
@@ -796,7 +786,7 @@ func MatchSkillsFromDiff(
 		scope,
 	)
 	if err != nil || nameStatusRes.ExitCode != 0 {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("unable to list changed files: %s", skillsGitErrDetail(nameStatusRes, err))
+		return nil, DiffSkillRouting{}, nil, newSkillsError("unable to list changed files: %s", prescreens.FormatGitErrDetail(err, nameStatusRes.Stderr))
 	}
 
 	exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
@@ -817,7 +807,7 @@ func MatchSkillsFromDiff(
 			scope,
 		)
 		if statusErr != nil || statusRes.ExitCode != 0 {
-			return nil, DiffSkillRouting{}, nil, newSkillsError("unable to inspect git working tree status: %s", skillsGitErrDetail(statusRes, statusErr))
+			return nil, DiffSkillRouting{}, nil, newSkillsError("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr))
 		}
 		wtPaths, wtEx := parsePorcelainNonExemptZ(statusRes.Stdout, repoSubpath, exemptPatterns)
 		wtExemptGitPaths = wtEx
@@ -853,7 +843,7 @@ func MatchSkillsFromDiff(
 		}
 		committedDiffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, committedArgs...)
 		if diffErr != nil || committedDiffRes.ExitCode != 0 {
-			return nil, DiffSkillRouting{}, nil, newSkillsError("unable to inspect git diff: %s", skillsGitErrDetail(committedDiffRes, diffErr))
+			return nil, DiffSkillRouting{}, nil, newSkillsError("unable to inspect git diff: %s", prescreens.FormatGitErrDetail(diffErr, committedDiffRes.Stderr))
 		}
 		if committedDiffRes.Stdout != "" {
 			diffParts = append(diffParts, committedDiffRes.Stdout)
@@ -877,7 +867,7 @@ func MatchSkillsFromDiff(
 			}
 			wtDiffRes, wtDiffErr := gitutil.RunGit(ctx, gitToplevel, wtArgs...)
 			if wtDiffErr != nil || wtDiffRes.ExitCode != 0 {
-				return nil, DiffSkillRouting{}, nil, newSkillsError("unable to inspect working tree git diff: %s", skillsGitErrDetail(wtDiffRes, wtDiffErr))
+				return nil, DiffSkillRouting{}, nil, newSkillsError("unable to inspect working tree git diff: %s", prescreens.FormatGitErrDetail(wtDiffErr, wtDiffRes.Stderr))
 			}
 			if wtDiffRes.Stdout != "" {
 				diffParts = append(diffParts, wtDiffRes.Stdout)
@@ -914,14 +904,14 @@ func MatchSkillsFromDiff(
 		}
 	}
 
-	inventory, err := DiscoverSkills(ctx, DiscoverOptions{
+	inventory, err := discoverSkillsWithConfig(ctx, DiscoverOptions{
 		RepoRoot:       root,
 		Harnesses:      opts.Harnesses,
 		HomeDir:        resolvedHome,
 		IncludeManaged: false,
 		Env:            opts.Env,
 		Platform:       opts.Platform,
-	})
+	}, cfg)
 	if err != nil {
 		return nil, DiffSkillRouting{}, nil, err
 	}

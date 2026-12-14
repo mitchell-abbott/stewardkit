@@ -213,10 +213,11 @@ jobs:
           NEW_VERSION: ${{ steps.bump.outputs.version }}
         run: |
           set -euo pipefail
-          DOGFOOD_BIN="${RUNNER_TEMP}/stewardkit-dogfood"
-          trap 'rm -f "$DOGFOOD_BIN"' EXIT
+          host_goos="$(go env GOOS)"
+          host_goarch="$(go env GOARCH)"
+          DOGFOOD_BIN="${RUNNER_TEMP}/stewardkit-${host_goos}-${host_goarch}"
 
-          CGO_ENABLED=0 go build -trimpath \
+          CGO_ENABLED=0 GOOS="$host_goos" GOARCH="$host_goarch" go build -trimpath \
             -ldflags "-s -w -X github.com/mitchell-abbott/stewardkit/internal/version.Version=${NEW_VERSION}" \
             -o "$DOGFOOD_BIN" ./cmd/stewardkit
 
@@ -246,6 +247,10 @@ jobs:
           rm -rf dist
           mkdir -p dist
           DIST_ABS="$(pwd)/dist"
+          PREBUILT_HOST_BIN="${RUNNER_TEMP}/stewardkit-$(go env GOOS)-$(go env GOARCH)"
+          SMOKE_ROOT="${RUNNER_TEMP}/release-smoke"
+          rm -rf "$SMOKE_ROOT"
+          trap 'rm -rf "$SMOKE_ROOT" "$PREBUILT_HOST_BIN"' EXIT
 
           for target in \
             darwin/arm64 \
@@ -265,10 +270,16 @@ jobs:
               bin_name="stewardkit.exe"
             fi
 
-            echo "Building static binary for ${goos}/${goarch}..."
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
-              -ldflags "-s -w -X github.com/mitchell-abbott/stewardkit/internal/version.Version=${NEW_VERSION}" \
-              -o "${stage_dir}/${bin_name}" ./cmd/stewardkit
+            prebuilt_cand="${RUNNER_TEMP}/stewardkit-${goos}-${goarch}"
+            if [ "$prebuilt_cand" = "$PREBUILT_HOST_BIN" ] && [ ! -L "$PREBUILT_HOST_BIN" ] && [ -f "$PREBUILT_HOST_BIN" ] && [ -x "$PREBUILT_HOST_BIN" ] && [ -s "$PREBUILT_HOST_BIN" ]; then
+              echo "Reusing pre-built static binary for ${goos}/${goarch}..."
+              mv "$PREBUILT_HOST_BIN" "${stage_dir}/${bin_name}"
+            else
+              echo "Building static binary for ${goos}/${goarch}..."
+              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
+                -ldflags "-s -w -X github.com/mitchell-abbott/stewardkit/internal/version.Version=${NEW_VERSION}" \
+                -o "${stage_dir}/${bin_name}" ./cmd/stewardkit
+            fi
 
             cp LICENSE README.md "$stage_dir/"
 
@@ -286,9 +297,6 @@ jobs:
             rm -rf "$stage_dir"
           done
 
-          SMOKE_ROOT="${RUNNER_TEMP}/release-smoke"
-          rm -rf "$SMOKE_ROOT"
-          trap 'rm -rf "$SMOKE_ROOT"' EXIT
           mkdir -p "${SMOKE_ROOT}/extract" "${SMOKE_ROOT}/outside" "${SMOKE_ROOT}/home"
 
           tar -C "${SMOKE_ROOT}/extract" -xzf "${DIST_ABS}/stewardkit_${NEW_VERSION}_linux_amd64.tar.gz"
@@ -887,7 +895,7 @@ jobs:
             "stewardkit_${VERSION}_linux_arm64.tar.gz" \
             "stewardkit_${VERSION}_windows_amd64.zip" \
             "stewardkit_${VERSION}_windows_arm64.zip"; do
-            cp "dist/${archive}" "${ARCHIVES_DIR}/${archive}"
+            cp -l "dist/${archive}" "${ARCHIVES_DIR}/${archive}" 2>/dev/null || cp "dist/${archive}" "${ARCHIVES_DIR}/${archive}"
           done
 
           go run ./tools/render-manifests \
@@ -905,12 +913,12 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/stewardkit_*_darwin_arm64.tar.gz
-            dist/stewardkit_*_darwin_amd64.tar.gz
-            dist/stewardkit_*_linux_amd64.tar.gz
-            dist/stewardkit_*_linux_arm64.tar.gz
-            dist/stewardkit_*_windows_amd64.zip
-            dist/stewardkit_*_windows_arm64.zip
+            dist/stewardkit_${{ needs.prepare-and-build.outputs.version }}_darwin_arm64.tar.gz
+            dist/stewardkit_${{ needs.prepare-and-build.outputs.version }}_darwin_amd64.tar.gz
+            dist/stewardkit_${{ needs.prepare-and-build.outputs.version }}_linux_amd64.tar.gz
+            dist/stewardkit_${{ needs.prepare-and-build.outputs.version }}_linux_arm64.tar.gz
+            dist/stewardkit_${{ needs.prepare-and-build.outputs.version }}_windows_amd64.zip
+            dist/stewardkit_${{ needs.prepare-and-build.outputs.version }}_windows_arm64.zip
             dist/checksums.txt
 
       - name: Create or update GitHub Release
@@ -1075,7 +1083,7 @@ jobs:
             "stewardkit_${VERSION}_linux_arm64.tar.gz" \
             "stewardkit_${VERSION}_windows_amd64.zip" \
             "stewardkit_${VERSION}_windows_arm64.zip"; do
-            cp "${DIST_DIR}/${archive}" "${ARCHIVES_DIR}/${archive}"
+            cp -l "${DIST_DIR}/${archive}" "${ARCHIVES_DIR}/${archive}" 2>/dev/null || cp "${DIST_DIR}/${archive}" "${ARCHIVES_DIR}/${archive}"
           done
 
           (
@@ -1235,7 +1243,7 @@ jobs:
           - Checksums SHA-256: \`${CHECKSUMS_SHA256}\`
           EOF
           )
-            PR_URL="$(gh pr create \
+            PR_URL="$(timeout 120 gh pr create \
               --repo "$TAP_REPO" \
               --base main \
               --head "$BRANCH" \
@@ -1269,8 +1277,9 @@ jobs:
           DEADLINE_SECS=$((START_SECS + 600))
           TMP_API_OUT="${RUNNER_TEMP}/tap-api-out.json"
           TMP_API_ERR="${RUNNER_TEMP}/tap-api-err.txt"
-          TMP_RUNS_ALL="${RUNNER_TEMP}/tap-runs-all.json"
-          trap 'rm -f "$TMP_API_OUT" "$TMP_API_ERR" "$TMP_RUNS_ALL"' EXIT
+          TMP_RUNS_NDJSON="${RUNNER_TEMP}/tap-runs.ndjson"
+          TMP_RUNS_NEXT="${RUNNER_TEMP}/tap-runs.ndjson.next"
+          trap 'rm -f "$TMP_API_OUT" "$TMP_API_ERR" "$TMP_RUNS_NDJSON" "$TMP_RUNS_NEXT"' EXIT
 
           is_transient_gh_error() {
             local err_text="$1"
@@ -1352,15 +1361,17 @@ jobs:
           STATUS_ENDPOINT="repos/${TAP_REPO}/commits/${EXPECTED_HEAD_SHA}/status?per_page=100"
           SHORT_SHA="${EXPECTED_HEAD_SHA:0:12}"
           LAST_FAILED_JSON="[]"
+          LAST_FAILED_COUNT=0
           ATTEMPT=0
           TIMED_OUT="true"
 
           while [ "$SECONDS" -lt "$DEADLINE_SECS" ]; do
             ATTEMPT=$((ATTEMPT + 1))
 
-            printf '[]\n' > "$TMP_RUNS_ALL"
+            : > "$TMP_RUNS_NDJSON"
             MAX_PAGES=20
             TOTAL_RUNS=0
+            ACC_LEN=0
             REACHED_CAP="true"
             API_TIMED_OUT="false"
 
@@ -1373,22 +1384,27 @@ jobs:
                 break
               fi
 
-              if ! jq -e '(.workflow_runs | type) == "array"' "$TMP_API_OUT" >/dev/null 2>&1; then
+              if ! PAGE_META="$(jq -er '
+                if (.workflow_runs | type) == "array" then
+                  [(.workflow_runs | length | tostring), ((.total_count // 0) | tonumber | tostring)] | join("\t")
+                else
+                  error("bad workflow_runs")
+                end
+              ' "$TMP_API_OUT" 2>/dev/null)"; then
                 echo "::error::Unexpected workflow_runs payload from ${ENDPOINT}" >&2
                 exit 1
               fi
+              IFS=$'\t' read -r BATCH_LEN TOTAL_RUNS <<< "$PAGE_META"
 
-              BATCH_LEN="$(jq '.workflow_runs | length' "$TMP_API_OUT")"
               if [ "$BATCH_LEN" -eq 0 ]; then
                 REACHED_CAP="false"
                 break
               fi
 
-              jq -s '.[0] + .[1].workflow_runs' "$TMP_RUNS_ALL" "$TMP_API_OUT" > "${TMP_RUNS_ALL}.next"
-              mv "${TMP_RUNS_ALL}.next" "$TMP_RUNS_ALL"
+              jq -c '.workflow_runs[] | {name, status, conclusion, html_url}' "$TMP_API_OUT" > "$TMP_RUNS_NEXT"
+              cat "$TMP_RUNS_NEXT" >> "$TMP_RUNS_NDJSON"
+              ACC_LEN=$((ACC_LEN + BATCH_LEN))
 
-              TOTAL_RUNS="$(jq '(.total_count // 0) | tonumber' "$TMP_API_OUT")"
-              ACC_LEN="$(jq 'length' "$TMP_RUNS_ALL")"
               if [ "$BATCH_LEN" -lt 100 ] || { [ "$TOTAL_RUNS" -gt 0 ] && [ "$ACC_LEN" -ge "$TOTAL_RUNS" ]; }; then
                 REACHED_CAP="false"
                 break
@@ -1399,16 +1415,18 @@ jobs:
               break
             fi
             if [ "$REACHED_CAP" = "true" ]; then
-              ACC_LEN="$(jq 'length' "$TMP_RUNS_ALL")"
               echo "::error::Reached ${MAX_PAGES}-page cap (${ACC_LEN}/${TOTAL_RUNS} workflow runs) for ${TAP_REPO}#${PR_NUMBER}; refusing to merge on incomplete check results." >&2
               exit 1
             fi
 
-            TOTAL_WF_RUNS="$(jq 'length' "$TMP_RUNS_ALL")"
-            PENDING_COUNT="$(jq '[.[] | select(.status != "completed")] | length' "$TMP_RUNS_ALL")"
-            FAILED_JSON="$(jq '[.[] | select(.status == "completed" and ((.conclusion // "") as $c | ($c != "success" and $c != "neutral" and $c != "skipped")))]' "$TMP_RUNS_ALL")"
-            FAILED_COUNT="$(printf '%s' "$FAILED_JSON" | jq 'length')"
+            RUNS_SUMMARY="$(jq -sr '
+              ([.[] | select(.status != "completed")] | length) as $pending
+              | [.[] | select(.status == "completed" and ((.conclusion // "") as $c | ($c != "success" and $c != "neutral" and $c != "skipped")))] as $failed
+              | "\(length)\t\($pending)\t\($failed | length)\t\($failed | tojson)"
+            ' "$TMP_RUNS_NDJSON")"
+            IFS=$'\t' read -r TOTAL_WF_RUNS PENDING_COUNT FAILED_COUNT FAILED_JSON <<< "$RUNS_SUMMARY"
             LAST_FAILED_JSON="$FAILED_JSON"
+            LAST_FAILED_COUNT="$FAILED_COUNT"
 
             rc=0
             gh_api_json "$STATUS_ENDPOINT" || rc=$?
@@ -1416,14 +1434,17 @@ jobs:
               break
             fi
 
-            if ! jq -e '(.statuses == null) or ((.statuses | type) == "array")' "$TMP_API_OUT" >/dev/null 2>&1; then
+            if ! STATUS_META="$(jq -er '
+              if ((.statuses == null) or ((.statuses | type) == "array")) and ((.state == null) or (((.state | type) == "string") and (.state | test("[\r\n]") | not))) then
+                [((.total_count // 0) | tonumber | tostring), ((.statuses // []) | length | tostring), (.state // "")] | join("\t")
+              else
+                error("bad statuses")
+              end
+            ' "$TMP_API_OUT" 2>/dev/null)"; then
               echo "::error::Unexpected statuses payload from ${STATUS_ENDPOINT}" >&2
               exit 1
             fi
-
-            STATUS_TOTAL="$(jq '(.total_count // 0) | tonumber' "$TMP_API_OUT")"
-            STATUS_LEN="$(jq '(.statuses // []) | length' "$TMP_API_OUT")"
-            COMBINED_STATE="$(jq -r '.state // ""' "$TMP_API_OUT")"
+            IFS=$'\t' read -r STATUS_TOTAL STATUS_LEN COMBINED_STATE <<< "$STATUS_META"
             HAS_STATUSES="false"
             if [ "$STATUS_TOTAL" -gt 0 ] || [ "$STATUS_LEN" -gt 0 ]; then
               HAS_STATUSES="true"
@@ -1485,14 +1506,14 @@ jobs:
 
           if [ "$TIMED_OUT" = "true" ]; then
             echo "::error::Timed out after 600s waiting for workflow runs / commit statuses on ${TAP_REPO}#${PR_NUMBER} (${EXPECTED_HEAD_SHA})." >&2
-            if [ "$(printf '%s' "$LAST_FAILED_JSON" | jq 'length')" -gt 0 ]; then
+            if [ "$LAST_FAILED_COUNT" -gt 0 ]; then
               echo "Failed workflow run(s) observed before timeout on ${TAP_REPO}#${PR_NUMBER} (${SHORT_SHA}):" >&2
               printf '%s' "$LAST_FAILED_JSON" | jq -r '.[] | "  - name=\(.name) status=\(.status) conclusion=\(.conclusion) url=\(.html_url)"' >&2
             fi
             exit 1
           fi
 
-          gh api -X PUT "repos/${TAP_REPO}/pulls/${PR_NUMBER}/merge" \
+          timeout 180 gh api -X PUT "repos/${TAP_REPO}/pulls/${PR_NUMBER}/merge" \
             -f sha="$EXPECTED_HEAD_SHA" \
             -f merge_method="squash" \
             -f commit_title="stewardkit ${VERSION}"

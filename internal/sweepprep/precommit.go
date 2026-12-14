@@ -46,45 +46,32 @@ func isPathBlocked(rel, gitPath string, matcher *gitutil.BlockedGlobMatcher) boo
 	return false
 }
 
-func parsePorcelainUntrackedEntries(raw, repoSubpath string, caseInsensitive bool) []preCommitPathEntry {
-	tokens := strings.Split(raw, "\x00")
-	entries := make([]preCommitPathEntry, 0)
+func untrackedEntriesFromPorcelain(entries []porcelainEntry, repoSubpath string, caseInsensitive bool) []preCommitPathEntry {
+	out := make([]preCommitPathEntry, 0)
 	seen := make(map[string]bool)
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		entry := tokens[idx]
-		idx++
-		if len(entry) < 4 {
+	for _, e := range entries {
+		if e.isRenameOrCopy {
 			continue
 		}
-		xy := entry[:2]
-		gitPath := entry[3:]
-		if strings.ContainsAny(xy, "RC") {
-			if idx < total {
-				idx++
-			}
-			continue
-		}
-		if xy == "??" {
-			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		if e.xy == "??" {
+			rel, inside := prescreens.ToRepoRel(e.gitPath, repoSubpath, caseInsensitive)
 			if inside && rel != "" && rel != "." && !seen[rel] {
 				seen[rel] = true
-				entries = append(entries, preCommitPathEntry{rel: rel, gitPath: gitPath})
+				out = append(out, preCommitPathEntry{rel: rel, gitPath: e.gitPath})
 			}
 		}
 	}
-	return entries
+	return out
 }
 
-func parsePorcelainDivergentEntries(
-	raw, repoSubpath string,
+func divergentEntriesFromPorcelain(
+	entries []porcelainEntry,
+	repoSubpath string,
 	exemptPatterns []string,
 	blockedMatcher *gitutil.BlockedGlobMatcher,
 	caseInsensitive bool,
 ) []preCommitPathEntry {
-	tokens := strings.Split(raw, "\x00")
-	entries := make([]preCommitPathEntry, 0)
+	out := make([]preCommitPathEntry, 0)
 	seenGit := make(map[string]bool)
 	addIfReviewable := func(gitPath string) {
 		if gitPath == "" || seenGit[gitPath] {
@@ -105,43 +92,28 @@ func parsePorcelainDivergentEntries(
 			return
 		}
 		seenGit[gitPath] = true
-		entries = append(entries, preCommitPathEntry{rel: rel, gitPath: gitPath})
+		out = append(out, preCommitPathEntry{rel: rel, gitPath: gitPath})
 	}
 
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		entry := tokens[idx]
-		idx++
-		if len(entry) < 4 {
-			continue
-		}
-		xy := entry[:2]
-		gitPath := entry[3:]
-		var oldGitPath string
-		isRenameOrCopy := strings.ContainsAny(xy, "RC")
-		if isRenameOrCopy && idx < total {
-			oldGitPath = tokens[idx]
-			idx++
-		}
-		x, y := xy[0], xy[1]
+	for _, e := range entries {
+		x, y := e.xy[0], e.xy[1]
 		if x == ' ' || x == '?' || x == '!' || y == ' ' {
 			continue
 		}
-		addIfReviewable(gitPath)
-		if isRenameOrCopy && oldGitPath != "" {
-			addIfReviewable(oldGitPath)
+		addIfReviewable(e.gitPath)
+		if e.isRenameOrCopy && e.oldGitPath != "" {
+			addIfReviewable(e.oldGitPath)
 		}
 	}
-	return entries
+	return out
 }
 
-func parsePorcelainDivergentGitPaths(
-	raw, repoSubpath string,
+func divergentGitPathsFromPorcelain(
+	entries []porcelainEntry,
+	repoSubpath string,
 	blockedMatcher *gitutil.BlockedGlobMatcher,
 	caseInsensitive bool,
 ) map[string]bool {
-	tokens := strings.Split(raw, "\x00")
 	divergent := make(map[string]bool)
 	recordIfNotBlocked := func(gitPath string) {
 		if gitPath == "" || divergent[gitPath] {
@@ -158,29 +130,14 @@ func parsePorcelainDivergentGitPaths(
 		divergent[gitPath] = true
 	}
 
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		entry := tokens[idx]
-		idx++
-		if len(entry) < 4 {
-			continue
-		}
-		xy := entry[:2]
-		gitPath := entry[3:]
-		var oldGitPath string
-		isRenameOrCopy := strings.ContainsAny(xy, "RC")
-		if isRenameOrCopy && idx < total {
-			oldGitPath = tokens[idx]
-			idx++
-		}
-		x, y := xy[0], xy[1]
+	for _, e := range entries {
+		x, y := e.xy[0], e.xy[1]
 		if x == ' ' || x == '?' || x == '!' || y == ' ' {
 			continue
 		}
-		recordIfNotBlocked(gitPath)
-		if isRenameOrCopy && oldGitPath != "" {
-			recordIfNotBlocked(oldGitPath)
+		recordIfNotBlocked(e.gitPath)
+		if e.isRenameOrCopy && e.oldGitPath != "" {
+			recordIfNotBlocked(e.oldGitPath)
 		}
 	}
 	return divergent
@@ -335,18 +292,88 @@ func escapePreCommitDiffPath(p string) string {
 	return p
 }
 
+// openRegularFileInOpenRoot safely opens rel inside an already-opened os.Root
+// handle without following symlinks/junctions (intermediate or leaf) or opening
+// FIFOs/non-regular files, and verifies identity with os.SameFile.
+func openRegularFileInOpenRoot(rootHandle *os.Root, rel string, checkedDirs map[string]bool) (*os.File, os.FileInfo, error) {
+	if rel == "" || strings.ContainsRune(rel, 0) || fsutil.IsAnchoredPath(rel) {
+		return nil, nil, fsutil.ErrPathEscapesRoot
+	}
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return nil, nil, fsutil.ErrPathEscapesRoot
+		}
+		if i < len(parts)-1 {
+			dir := strings.Join(parts[:i+1], "/")
+			if checkedDirs[dir] {
+				continue
+			}
+			dinfo, derr := rootHandle.Lstat(dir)
+			if derr != nil {
+				if errors.Is(derr, os.ErrNotExist) {
+					return nil, nil, derr
+				}
+				return nil, nil, fsutil.ErrSymlinkOrJunction
+			}
+			if fsutil.IsInfoSymlinkOrJunction(dinfo) {
+				return nil, nil, fsutil.ErrSymlinkOrJunction
+			}
+			if !dinfo.IsDir() {
+				return nil, nil, fsutil.ErrNotRegularFile
+			}
+			checkedDirs[dir] = true
+		}
+	}
+
+	linfo, lerr := rootHandle.Lstat(rel)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil, nil, lerr
+		}
+		return nil, nil, fsutil.ErrSymlinkOrJunction
+	}
+	if fsutil.IsInfoSymlinkOrJunction(linfo) {
+		return nil, nil, fsutil.ErrSymlinkOrJunction
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, nil, fsutil.ErrNotRegularFile
+	}
+
+	f, err := rootHandle.Open(rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, err
+		}
+		return nil, nil, fsutil.ErrSymlinkOrJunction
+	}
+	info, statErr := f.Stat()
+	if statErr != nil || !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
+		_ = f.Close()
+		return nil, nil, fsutil.ErrNotRegularFile
+	}
+	return f, info, nil
+}
+
 // synthesizePreCommitUntrackedDiff safely reads untracked non-exempt, non-blocked
-// regular text files inside os.Root (refusing symlinks, junctions, FIFOs, binary
-// files containing NUL bytes, and oversized files) and emits bounded unified diffs
-// and stat lines.
+// regular text files inside a single os.Root handle (refusing symlinks, junctions,
+// FIFOs, binary files containing NUL bytes, and oversized files) and emits bounded
+// unified diffs and stat lines.
 func synthesizePreCommitUntrackedDiff(root string, untracked []preCommitPathEntry) ([]string, string) {
 	if len(untracked) == 0 {
 		return nil, ""
 	}
+	rootHandle, rootErr := os.OpenRoot(root)
+	if rootErr != nil {
+		return nil, ""
+	}
+	defer rootHandle.Close()
+
 	var (
-		statLines  []string
-		chunks     strings.Builder
-		totalBytes int64
+		statLines   []string
+		chunks      strings.Builder
+		totalBytes  int64
+		checkedDirs = make(map[string]bool)
 	)
 
 	for idx, item := range untracked {
@@ -360,7 +387,7 @@ func synthesizePreCommitUntrackedDiff(root string, untracked []preCommitPathEntr
 			break
 		}
 
-		f, err := fsutil.OpenInRoot(root, item.rel)
+		f, info, err := openRegularFileInOpenRoot(rootHandle, item.rel, checkedDirs)
 		if err != nil {
 			if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrNotRegularFile) || errors.Is(err, fsutil.ErrPathEscapesRoot) {
 				statLines = append(statLines, fmt.Sprintf(" %s (untracked) | skipped (symlink or non-regular file)", safeRelPath))
@@ -370,18 +397,6 @@ func synthesizePreCommitUntrackedDiff(root string, untracked []preCommitPathEntr
 					safeGitPath, safeGitPath,
 				)
 			}
-			continue
-		}
-
-		info, statErr := f.Stat()
-		if statErr != nil || !info.Mode().IsRegular() {
-			_ = f.Close()
-			statLines = append(statLines, fmt.Sprintf(" %s (untracked) | skipped (non-regular file)", safeRelPath))
-			fmt.Fprintf(
-				&chunks,
-				"diff --git a/%s b/%s\n# [untracked non-regular file skipped for safety]\n",
-				safeGitPath, safeGitPath,
-			)
 			continue
 		}
 
@@ -820,11 +835,12 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	)
 	if statusErr != nil {
 		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", gitErrDetail(statusRes, statusErr)),
+			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
 			Err: statusErr,
 		}
 	}
-	dirtyFiles := parsePorcelainZ(statusRes.Stdout, repoSubpath, caseInsensitive)
+	porcelainEntries := parsePorcelainEntries(statusRes.Stdout)
+	dirtyFiles := dirtyFilesFromPorcelain(porcelainEntries, repoSubpath, caseInsensitive)
 	dirty := len(dirtyFiles) > 0
 
 	var checkList []checks.CheckResult
@@ -890,7 +906,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	nsRes, nsErr := gitutil.RunGit(ctx, gitToplevel, trackedNSArgs...)
 	if nsErr != nil {
 		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to list uncommitted changed files: %s", gitErrDetail(nsRes, nsErr)),
+			Msg: fmt.Sprintf("unable to list uncommitted changed files: %s", prescreens.FormatGitErrDetail(nsErr, nsRes.Stderr)),
 			Err: nsErr,
 		}
 	}
@@ -929,7 +945,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		)
 		if cachedNSErr != nil {
 			return nil, &SweepPrepError{
-				Msg: fmt.Sprintf("unable to list staged uncommitted changed files: %s", gitErrDetail(cachedNSRes, cachedNSErr)),
+				Msg: fmt.Sprintf("unable to list staged uncommitted changed files: %s", prescreens.FormatGitErrDetail(cachedNSErr, cachedNSRes.Stderr)),
 				Err: cachedNSErr,
 			}
 		}
@@ -941,8 +957,8 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 				blockedMatcher,
 				caseInsensitive,
 			)
-			divergentGit := parsePorcelainDivergentGitPaths(
-				statusRes.Stdout,
+			divergentGit := divergentGitPathsFromPorcelain(
+				porcelainEntries,
 				repoSubpath,
 				blockedMatcher,
 				caseInsensitive,
@@ -984,7 +1000,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	}
 
 	// 2. Collect untracked files and classify into blocked / exempt / reviewable.
-	untrackedAll := parsePorcelainUntrackedEntries(statusRes.Stdout, repoSubpath, caseInsensitive)
+	untrackedAll := untrackedEntriesFromPorcelain(porcelainEntries, repoSubpath, caseInsensitive)
 	untrackedReviewable := make([]preCommitPathEntry, 0, len(untrackedAll))
 	for _, item := range untrackedAll {
 		if isPathBlocked(item.rel, item.gitPath, blockedMatcher) {
@@ -1049,7 +1065,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 			statRes, statErr := gitutil.RunGit(ctx, gitToplevel, statArgs...)
 			if statErr != nil {
 				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate pre-commit diff stat: %s", gitErrDetail(statRes, statErr)),
+					Msg: fmt.Sprintf("unable to generate pre-commit diff stat: %s", prescreens.FormatGitErrDetail(statErr, statRes.Stderr)),
 					Err: statErr,
 				}
 			}
@@ -1075,7 +1091,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 			diffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, diffArgs...)
 			if diffErr != nil {
 				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate pre-commit diff: %s", gitErrDetail(diffRes, diffErr)),
+					Msg: fmt.Sprintf("unable to generate pre-commit diff: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
 					Err: diffErr,
 				}
 			}
@@ -1085,8 +1101,17 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 
 			// On unborn HEAD, also include unstaged edits on top of staged files.
 			if !hasHead {
-				divergent := parsePorcelainDivergentEntries(statusRes.Stdout, repoSubpath, exemptPatterns, blockedMatcher, caseInsensitive)
+				divergent := divergentEntriesFromPorcelain(porcelainEntries, repoSubpath, exemptPatterns, blockedMatcher, caseInsensitive)
 				if len(divergent) > 0 {
+					divStatArgs := []string{
+						"-c", "core.quotepath=false",
+						"diff",
+						"--no-ext-diff",
+						"--no-textconv",
+						"--no-color",
+						"--stat",
+						"--",
+					}
 					divArgs := []string{
 						"-c", "core.quotepath=false",
 						"diff",
@@ -1098,12 +1123,23 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 						"--",
 					}
 					for _, d := range divergent {
+						divStatArgs = append(divStatArgs, ":(literal)"+d.gitPath)
 						divArgs = append(divArgs, ":(literal)"+d.gitPath)
+					}
+					divStatRes, divStatErr := gitutil.RunGit(ctx, gitToplevel, divStatArgs...)
+					if divStatErr != nil {
+						return nil, &SweepPrepError{
+							Msg: fmt.Sprintf("unable to generate pre-commit unstaged diff stat on unborn HEAD: %s", prescreens.FormatGitErrDetail(divStatErr, divStatRes.Stderr)),
+							Err: divStatErr,
+						}
+					}
+					if trimmed := strings.TrimRight(divStatRes.Stdout, "\r\n"); trimmed != "" {
+						statParts = append(statParts, "# Unstaged Working-Tree Diff (index -> worktree)\n"+trimmed)
 					}
 					divRes, divErr := gitutil.RunGit(ctx, gitToplevel, divArgs...)
 					if divErr != nil {
 						return nil, &SweepPrepError{
-							Msg: fmt.Sprintf("unable to generate pre-commit unstaged diff on unborn HEAD: %s", gitErrDetail(divRes, divErr)),
+							Msg: fmt.Sprintf("unable to generate pre-commit unstaged diff on unborn HEAD: %s", prescreens.FormatGitErrDetail(divErr, divRes.Stderr)),
 							Err: divErr,
 						}
 					}
@@ -1148,7 +1184,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 			stStatRes, stStatErr := gitutil.RunGit(ctx, gitToplevel, stStatArgs...)
 			if stStatErr != nil {
 				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate staged pre-commit diff stat: %s", gitErrDetail(stStatRes, stStatErr)),
+					Msg: fmt.Sprintf("unable to generate staged pre-commit diff stat: %s", prescreens.FormatGitErrDetail(stStatErr, stStatRes.Stderr)),
 					Err: stStatErr,
 				}
 			}
@@ -1158,7 +1194,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 			stDiffRes, stDiffErr := gitutil.RunGit(ctx, gitToplevel, stDiffArgs...)
 			if stDiffErr != nil {
 				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate staged pre-commit diff: %s", gitErrDetail(stDiffRes, stDiffErr)),
+					Msg: fmt.Sprintf("unable to generate staged pre-commit diff: %s", prescreens.FormatGitErrDetail(stDiffErr, stDiffRes.Stderr)),
 					Err: stDiffErr,
 				}
 			}
@@ -1299,7 +1335,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		scope,
 		repoSubpath,
 		exemptPatterns,
-		blockedGlobs,
+		blockedMatcher,
 		caseInsensitive,
 		redactedDiffText,
 		opts.GrepPatterns,
@@ -1339,7 +1375,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		specialistRouting = &routing
 	}
 
-	bundleMarkdown := RenderPreCommitBundle(PreCommitRenderInput{
+	bundleMarkdown := renderPreCommitBundle(PreCommitRenderInput{
 		Mode:                     cfg.Mode,
 		Profile:                  cfg.Profile,
 		Branch:                   branch,
@@ -1370,7 +1406,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		OrchestrationMode:        cfg.OrchestrationMode,
 		PriorFindings:            priorFindings,
 		PriorFindingsError:       priorFindingsErrNote,
-	})
+	}, true)
 
 	var bundlePath *string
 	if opts.OutPath != nil {

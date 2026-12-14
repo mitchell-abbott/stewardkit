@@ -1,14 +1,16 @@
 //go:build windows
 
-package findings
+package testparity
 
 import (
-	"io/fs"
 	"os"
 	"syscall"
 )
 
-func isInfoSymlinkOrJunction(info fs.FileInfo) bool {
+func isInfoSymlinkOrJunction(info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return true
 	}

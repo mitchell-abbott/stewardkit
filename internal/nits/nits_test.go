@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1287,6 +1288,88 @@ func TestSyncNitsGitHubLifecycleDryRunNoWriteIncrementalAndErrors(t *testing.T) 
 	if _, err := DefaultGhRunner(ctx, []string{"gh", "--version"}, tmp); !errors.As(err, &ne) || !errors.Is(err, exec.ErrNotFound) || !strings.Contains(err.Error(), "was not found on PATH") {
 		t.Fatalf("expected missing binary NitsError, got %v", err)
 	}
+
+	// 11. BuildIssueBody uses dynamic backtick fences via FormatMDInlineCode for category and file path,
+	//     and single-pass JSON validation rejects invalid / non-list / non-object gh payloads accurately.
+	t.Run("BuildIssueBodyBacktickSafetyAndSinglePassJSONValidation", func(t *testing.T) {
+		body := BuildIssueBody(&NitsFile{
+			Category: "re`factor",
+			RelPosix: "docs/nits/file`name.md",
+		}, NitRow{
+			Status:      "`Open`",
+			Location:    "`a.go:1`",
+			Note:        "keep tidy",
+			Fingerprint: "0123456789abcdef",
+		})
+		if !strings.Contains(body, "**Category:** ``re`factor``\n") {
+			t.Fatalf("expected dynamic inline code fence for category, got:\n%s", body)
+		}
+		if !strings.Contains(body, "**File:** ``docs/nits/file`name.md``\n") {
+			t.Fatalf("expected dynamic inline code fence for file path, got:\n%s", body)
+		}
+
+		// parseJSONArrayRaw single-pass cases
+		if items, err := parseJSONArrayRaw("  ", "gh issue list"); err != nil || len(items) != 0 {
+			t.Fatalf("blank array: got items=%v err=%v", items, err)
+		}
+		if items, err := parseJSONArrayRaw(`[{"number":1}]`, "gh issue list"); err != nil || len(items) != 1 {
+			t.Fatalf("valid array: got items=%v err=%v", items, err)
+		}
+		if _, err := parseJSONArrayRaw(`{"a":1}`, "gh issue list"); !errors.As(err, &ne) || !strings.Contains(err.Error(), "unexpected non-list JSON") {
+			t.Fatalf("object as array: expected non-list error, got %v", err)
+		}
+		if _, err := parseJSONArrayRaw(`null`, "gh issue list"); !errors.As(err, &ne) || !strings.Contains(err.Error(), "unexpected non-list JSON") {
+			t.Fatalf("null as array: expected non-list error, got %v", err)
+		}
+		if _, err := parseJSONArrayRaw(`not-json`, "gh issue list"); !errors.As(err, &ne) || !strings.Contains(err.Error(), "failed to parse `gh issue list` JSON") {
+			t.Fatalf("invalid json: expected parse error, got %v", err)
+		}
+		if _, err := parseJSONArrayRaw(`[1] trailing`, "gh issue list"); !errors.As(err, &ne) || !strings.Contains(err.Error(), "failed to parse `gh issue list` JSON") {
+			t.Fatalf("trailing tokens: expected parse error, got %v", err)
+		}
+
+		// gh issue view single-pass JSON object validation
+		viewRepo := filepath.Join(tmp, "view_json_repo")
+		viewNits := filepath.Join(viewRepo, "docs", "nits")
+		_ = os.MkdirAll(viewNits, 0o755)
+		writeProjectConfig(t, viewRepo, "UTC", "24h", "docs/nits")
+		_ = os.WriteFile(filepath.Join(viewNits, "style.md"), []byte(
+			"# Style Nits\n\n| Status | Issue | Location | Note |\n| --- | --- | --- | --- |\n"+
+				"| `Open` | #77 | `x.go:1` | Linked nit |\n",
+		), 0o644)
+		for _, tc := range []struct {
+			name    string
+			payload string
+			wantSub string
+		}{
+			{"invalid_syntax", `{broken`, "failed to parse `gh issue view 77` JSON"},
+			{"empty_payload", ``, "failed to parse `gh issue view 77` JSON"},
+			{"non_object_list", `[1, 2]`, "unexpected JSON returned by `gh issue view 77`"},
+			{"wrong_field_type", `{"number":"not-int"}`, "unexpected JSON returned by `gh issue view 77`"},
+			{"missing_number", `{"state":"OPEN"}`, "unexpected JSON returned by `gh issue view 77`"},
+		} {
+			viewRunner := func(ctx context.Context, args []string, dir string) (CommandResult, error) {
+				if len(args) >= 3 && args[0] == "gh" && args[1] == "issue" && args[2] == "list" {
+					return CommandResult{Stdout: "[]", ExitCode: 0}, nil
+				}
+				if len(args) >= 3 && args[0] == "gh" && args[1] == "label" && args[2] == "list" {
+					return CommandResult{Stdout: "[]", ExitCode: 0}, nil
+				}
+				if len(args) >= 3 && args[0] == "gh" && args[1] == "issue" && args[2] == "view" {
+					return CommandResult{Stdout: tc.payload, ExitCode: 0}, nil
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}
+			_, err := SyncNitsGitHub(ctx, viewRepo, SyncGitHubOptions{
+				GitHubRepo: strPtr("acme/demo"),
+				Runner:     viewRunner,
+				HomeDir:    home,
+			})
+			if !errors.As(err, &ne) || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("gh issue view %s: got %v, want substring %q", tc.name, err, tc.wantSub)
+			}
+		}
+	})
 }
 
 func TestContainmentHelpersAssertAndMkdirMaybeUncreated(t *testing.T) {
@@ -1547,6 +1630,59 @@ func TestDefaultGhRunnerAllowlistSafeResolutionAndGitEnv(t *testing.T) {
 		if got := strings.TrimSpace(res.Stdout); got != "PROMPT=0" {
 			t.Fatalf("expected GIT_TERMINAL_PROMPT=0, got %q", got)
 		}
+
+		// 5. Unix process-group isolation kills grandchild processes spawned by `gh` on timeout.
+		t.Run("DefaultGhRunnerKillsGrandchildProcessGroupOnTimeout", func(t *testing.T) {
+			sleepExe, lookErr := exec.LookPath("sleep")
+			if lookErr != nil {
+				t.Skipf("sleep not found on PATH: %v", lookErr)
+			}
+			pgBin := filepath.Join(tmp, "pg_gh_bin")
+			pgWork := filepath.Join(tmp, "pg_gh_work")
+			for _, d := range []string{pgBin, pgWork} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pidFile := filepath.Join(tmp, "nits_grandchild.pid")
+			hangGh := filepath.Join(pgBin, "gh")
+			script := "#!/bin/sh\n\"" + sleepExe + "\" 30 &\necho $! > \"" + pidFile + "\"\nwait\n"
+			if err := os.WriteFile(hangGh, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", pgBin)
+
+			timeoutCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+			defer cancel()
+			_, err := DefaultGhRunner(timeoutCtx, []string{"gh", "issue", "list"}, pgWork)
+			if !errors.As(err, &ne) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected NitsError wrapping DeadlineExceeded, got %v", err)
+			}
+
+			pidBytes, rerr := os.ReadFile(pidFile)
+			if rerr != nil {
+				t.Fatalf("read grandchild pidFile: %v", rerr)
+			}
+			gpid, perr := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+			if perr != nil || gpid <= 0 {
+				t.Fatalf("invalid grandchild pid %q: %v", string(pidBytes), perr)
+			}
+			t.Cleanup(func() {
+				if proc, ferr := os.FindProcess(gpid); ferr == nil {
+					_ = proc.Signal(syscall.SIGKILL)
+				}
+			})
+
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				proc, ferr := os.FindProcess(gpid)
+				if ferr != nil || proc.Signal(syscall.Signal(0)) != nil {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			t.Fatalf("grandchild process %d survived process-group kill on timeout", gpid)
+		})
 	}
 }
 

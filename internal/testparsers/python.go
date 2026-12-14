@@ -609,7 +609,7 @@ func pyLexWithStartLine(source string, startLine int, implicitParens bool) ([]py
 		source = normalizeTestSource(source)
 	}
 	n := len(source)
-	var tokens []pyToken
+	tokens := make([]pyToken, 0, preSizeTokensCap(n))
 	line := startLine
 	atLineStart := !implicitParens
 	var delimStack []byte
@@ -1219,7 +1219,6 @@ func (p *pyParser) parseFuncDef(isAsync bool) *pyStmt {
 
 	var params []string
 	var headerExprs []*pyExpr
-	expectParam := false
 	for !p.isPunct(")") && p.peek().kind != pyTokEOF && p.err == "" {
 		if p.matchPunct("/") || p.matchPunct("*") {
 			// Positional-only `/` or bare `*` or `*args`
@@ -1234,7 +1233,6 @@ func (p *pyParser) parseFuncDef(isAsync bool) *pyStmt {
 					}
 				}
 			}
-			expectParam = false
 			if !p.matchPunct(",") {
 				break
 			}
@@ -1254,7 +1252,6 @@ func (p *pyParser) parseFuncDef(isAsync bool) *pyStmt {
 					headerExprs = append(headerExprs, ann)
 				}
 			}
-			expectParam = false
 			if !p.matchPunct(",") {
 				break
 			}
@@ -1278,14 +1275,10 @@ func (p *pyParser) parseFuncDef(isAsync bool) *pyStmt {
 				headerExprs = append(headerExprs, defVal)
 			}
 		}
-		expectParam = false
-		if p.matchPunct(",") {
-			expectParam = true
-			continue
+		if !p.matchPunct(",") {
+			break
 		}
-		break
 	}
-	_ = expectParam
 	if !p.matchPunct(")") {
 		p.fail(p.peek().line, "expected ')' after function parameters")
 		return &pyStmt{kind: pyStmtFuncDef, line: defTok.line, name: nameTok.value}
@@ -3301,6 +3294,9 @@ func pyScanFunctionForDocReaders(
 		var referenced []string
 		var seenDep map[string]struct{}
 		pyWalkExpr(a.val, func(sub *pyExpr) bool {
+			if directTmp {
+				return false
+			}
 			if sub.kind == pyExprName {
 				if tmpVars[sub.strVal] {
 					directTmp = true

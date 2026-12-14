@@ -355,6 +355,9 @@ func TestGlobalAndExcludedModesAndUserConfigPrecedence(t *testing.T) {
 	if gCfg.Projectless.StateMode != "external" {
 		t.Errorf("StateMode = %q, want external", gCfg.Projectless.StateMode)
 	}
+	if gRes.GitContext == nil || gRes.GitContext.IsGitRepo || gRes.GitContext.InferredDefaultBranch != "main" {
+		t.Errorf("Global Mode GitContext = %+v, want &{IsGitRepo:false InferredDefaultBranch:main}", gRes.GitContext)
+	}
 
 	// 2. Excluded Mode: directory under projectless.exclude_paths.
 	eRes, err := config.ResolveWithSources(ctx, excludedDir, config.LoadOptions{HomeDir: home})
@@ -363,6 +366,9 @@ func TestGlobalAndExcludedModesAndUserConfigPrecedence(t *testing.T) {
 	}
 	if eRes.Config.Mode != config.ModeExcluded {
 		t.Fatalf("Mode = %q, want excluded", eRes.Config.Mode)
+	}
+	if eRes.GitContext == nil || eRes.GitContext.IsGitRepo || eRes.GitContext.InferredDefaultBranch != "main" {
+		t.Errorf("Excluded Mode GitContext = %+v, want &{IsGitRepo:false InferredDefaultBranch:main}", eRes.GitContext)
 	}
 
 	// 3. Project Mode: user config NEVER weakens profile, require_specialist_skills, bar.security_audit, bar.performance_audit,
@@ -381,6 +387,9 @@ profile = "strict"
 	pCfg := pRes.Config
 	if pCfg.Mode != config.ModeProject {
 		t.Fatalf("Mode = %q, want project", pCfg.Mode)
+	}
+	if pRes.GitContext != nil {
+		t.Errorf("Project Mode GitContext = %+v, want nil (deferred)", pRes.GitContext)
 	}
 	if pCfg.Profile != "strict" {
 		t.Errorf("Profile = %q, want strict (user config must not weaken Project Mode)", pCfg.Profile)

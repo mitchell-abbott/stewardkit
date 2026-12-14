@@ -859,7 +859,7 @@ func rbCanStartRegex(tokens []Token, source string, idx int) bool {
 }
 
 func rbTokenize(source string) []Token {
-	var tokens []Token
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	var pendingHeredocs []rbPendingHeredoc
 	i := 0
 	n := len(source)

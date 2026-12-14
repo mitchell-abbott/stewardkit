@@ -68,9 +68,9 @@ var (
 )
 
 type scalaRawLiteral struct {
-	scope      *ScopeNode
-	title      string
-	preCharged bool
+	scope          *ScopeNode
+	title          string
+	budgetReserved bool
 }
 
 func scalaLexerConfig() *LexerConfig {
@@ -370,16 +370,16 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 							return ExceededOutputBudgetResult()
 						}
 						rawLiterals = append(rawLiterals, scalaRawLiteral{
-							title:      typeScope.JoinCached(".", typePrefixCache) + "." + fnName,
-							preCharged: true,
+							title:          typeScope.JoinCached(".", typePrefixCache) + "." + fnName,
+							budgetReserved: true,
 						})
 					} else {
 						if !budget.Reserve(len(fnName)) {
 							return ExceededOutputBudgetResult()
 						}
 						rawLiterals = append(rawLiterals, scalaRawLiteral{
-							title:      fnName,
-							preCharged: true,
+							title:          fnName,
+							budgetReserved: true,
 						})
 					}
 				}
@@ -499,7 +499,7 @@ func DiscoverScalaTestsSource(source string) DiscoveredFileTests {
 			prefix := item.scope.JoinCached(" > ", scopePrefix)
 			literals = append(literals, prefix+" > "+item.title)
 		} else {
-			if !item.preCharged && !budget.Reserve(len(item.title)) {
+			if !item.budgetReserved && !budget.Reserve(len(item.title)) {
 				return ExceededOutputBudgetResult()
 			}
 			literals = append(literals, item.title)

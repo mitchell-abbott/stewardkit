@@ -123,7 +123,7 @@ func TestRenderChecksumsAndHomebrewFormula(t *testing.T) {
 		wantDigests["stewardkit_1.0.0_linux_amd64.tar.gz"],
 		`test do`,
 		`stewardkit --version`,
-		`stewardkit config --home`,
+		`stewardkit config --home \"#{home_dir}\" --json`,
 	} {
 		if !strings.Contains(hb, needle) {
 			t.Errorf("Homebrew formula missing %q:\n%s", needle, hb)

@@ -974,7 +974,11 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	if IsPathExcluded(repoDir, uProj.ExcludePaths, opts.HomeDir) {
 		mode = ModeExcluded
 	}
-	_, inferredBranch := DetectGitContext(ctx, repoDir)
+	isGitRepo, inferredBranch := DetectGitContext(ctx, repoDir)
+	gitCtx := &GitContext{
+		IsGitRepo:             isGitRepo,
+		InferredDefaultBranch: inferredBranch,
+	}
 
 	profile := "standard"
 	if v, ok := uWK["profile"].(string); ok {
@@ -1141,7 +1145,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	}
 
 	if opts.DisableLocal {
-		return &ResolvedConfig{Config: baseCfg, Sources: sources}, nil
+		return &ResolvedConfig{Config: baseCfg, Sources: sources, GitContext: gitCtx}, nil
 	}
 
 	merged, err := applyLocalOverrides(baseCfg, filepath.Join(repoDir, LocalConfigFilename))
@@ -1151,7 +1155,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	for _, key := range merged.LocalOverrides {
 		sources[key] = "local"
 	}
-	return &ResolvedConfig{Config: merged, Sources: sources}, nil
+	return &ResolvedConfig{Config: merged, Sources: sources, GitContext: gitCtx}, nil
 }
 
 // ResolveWithSources resolves effective configuration across Project, Global, and Excluded

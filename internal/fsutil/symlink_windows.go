@@ -38,7 +38,16 @@ func IsSymlinkOrJunction(path string) (bool, error) {
 	return isInfoSymlinkOrJunction(info), nil
 }
 
+// IsInfoSymlinkOrJunction reports whether an os.Lstat FileInfo describes a
+// symbolic link or Windows NTFS directory junction / reparse point.
+func IsInfoSymlinkOrJunction(info os.FileInfo) bool {
+	return isInfoSymlinkOrJunction(info)
+}
+
 func isInfoSymlinkOrJunction(info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return true
 	}

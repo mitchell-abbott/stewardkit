@@ -498,7 +498,7 @@ func plConsumeHeredocs(source string, start int, pending *[]plPendingHeredoc, to
 }
 
 func plTokenize(source string) []Token {
-	var tokens []Token
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	var pendingHeredocs []plPendingHeredoc
 	var failedRegexStates []byte
 	i := 0

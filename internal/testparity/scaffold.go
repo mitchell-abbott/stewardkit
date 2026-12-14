@@ -7,6 +7,18 @@ import (
 )
 
 var (
+	// Linear-time RE2 pattern stripping full ANSI/C1 escape sequences
+	// (CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC, and bare ESC) before control
+	// character sanitization, matching internal/cli terminal sanitization.
+	stubAnsiEscapeRE = regexp.MustCompile(
+		`(?:\x1b\[[0-?]*[ -/]*[@-~]` +
+			`|\x{009b}[0-?]*[ -/]*[@-~]` +
+			`|\x1b\][^\x07\x1b\x{009c}]*(?:\x07|\x1b\\|\x{009c})?` +
+			`|\x{009d}[^\x07\x1b\x{009c}]*(?:\x07|\x1b\\|\x{009c})?` +
+			`|(?:\x1b[PX^_]|[\x{0090}\x{0098}\x{009e}\x{009f}])[^\x1b\x{009c}]*(?:\x1b\\|\x{009c})?` +
+			`|\x1b[@-Z\\-_]` +
+			`|\x1b)`,
+	)
 	stubLineBreakRE      = regexp.MustCompile(`[\r\n\v\f\x1c-\x1e\x{0085}\x{2028}\x{2029}]+`)
 	stubDisallowedCtrlRE = regexp.MustCompile(`[\x00-\x08\x0e-\x1b\x1f\x7f-\x{0084}\x{0086}-\x{009f}\x{061c}\x{200e}\x{200f}\x{202a}-\x{202e}\x{2066}-\x{2069}]+`)
 	simpleStubIdentRE    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.:-]*$`)
@@ -64,7 +76,8 @@ func GroupMissingTestsByFile(report *TestParityReport) map[string][]string {
 }
 
 func sanitizeStubText(text string) string {
-	cleaned := stubLineBreakRE.ReplaceAllString(text, " ")
+	cleaned := stubAnsiEscapeRE.ReplaceAllString(text, "")
+	cleaned = stubLineBreakRE.ReplaceAllString(cleaned, " ")
 	return stubDisallowedCtrlRE.ReplaceAllString(cleaned, "")
 }
 
@@ -84,10 +97,9 @@ func formatStubBullet(name string) string {
 	return "- `\"" + escaped + "\"`: Describe behavior protected."
 }
 
-// RenderMissingTestStubs renders ready-to-paste docs/tests.md Markdown stub
-// sections and bullets for all missing tests in sorted file and source order.
-func RenderMissingTestStubs(report *TestParityReport) string {
-	missingByFile := GroupMissingTestsByFile(report)
+// RenderMissingTestStubsFromGroups renders ready-to-paste docs/tests.md Markdown
+// stub sections and bullets from a pre-grouped missing-by-file map in sorted file order.
+func RenderMissingTestStubsFromGroups(missingByFile map[string][]string) string {
 	if len(missingByFile) == 0 {
 		return ""
 	}
@@ -109,4 +121,10 @@ func RenderMissingTestStubs(report *TestParityReport) string {
 		blocks = append(blocks, strings.Join(lines, "\n"))
 	}
 	return strings.Join(blocks, "\n\n") + "\n"
+}
+
+// RenderMissingTestStubs renders ready-to-paste docs/tests.md Markdown stub
+// sections and bullets for all missing tests in sorted file and source order.
+func RenderMissingTestStubs(report *TestParityReport) string {
+	return RenderMissingTestStubsFromGroups(GroupMissingTestsByFile(report))
 }

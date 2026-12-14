@@ -33,10 +33,13 @@ import (
 )
 
 const (
-	maxUntrackedDiffFiles  = 100
-	maxUntrackedFileBytes  = 256 * 1024
-	maxUntrackedTotalBytes = 1024 * 1024
-	maxFigureViolations    = 10_000
+	maxUntrackedDiffFiles    = 100
+	maxUntrackedFileBytes    = 256 * 1024
+	maxUntrackedTotalBytes   = 1024 * 1024
+	maxFigureViolations      = 10_000
+	maxTestsDocDirDepth      = 32
+	windowsGitCmdBudgetBytes = 15 * 1024
+	unixGitCmdBudgetBytes    = 128 * 1024
 )
 
 // CheckBarError is returned when RunCheckBar cannot validate inputs, mode, or git state.
@@ -306,7 +309,7 @@ func isASCIIWhitespace(b byte) bool {
 }
 
 func isWordBeforeByte(s string, idx int) bool {
-	if idx <= 0 {
+	if idx <= 0 || idx > len(s) {
 		return false
 	}
 	if c := s[idx-1]; c < utf8.RuneSelf {
@@ -491,7 +494,7 @@ func findQuantityWithUnitMatches(lower string, occupiedMask []bool, maxMatches i
 				j++
 			}
 		}
-		for j < n && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r' || lower[j] == '\f' || lower[j] == '\v') {
+		for j < n && isASCIIWhitespace(lower[j]) {
 			j++
 		}
 		wStart := j
@@ -611,6 +614,7 @@ func stripSafeTechLetterTokens(s string) string {
 
 	n := len(s)
 	var b strings.Builder
+	var wordBuf [16]byte
 	matchedAny := false
 	pos := 0
 
@@ -620,7 +624,6 @@ func stripSafeTechLetterTokens(s string) string {
 			continue
 		}
 		start := i
-		var wordBuf [16]byte
 		wLen := 0
 		for i < n && isASCIILetter(s[i]) {
 			if wLen < len(wordBuf) {
@@ -804,11 +807,11 @@ func truncateExcerptRunes(rawLine string, maxRunes int) string {
 	count := 0
 	for i := range s {
 		if count == maxRunes {
-			return s[:i]
+			return strings.Clone(s[:i])
 		}
 		count++
 	}
-	return s
+	return strings.Clone(s)
 }
 
 func stripSafeTechTokens(s string) string {
@@ -942,7 +945,27 @@ func stripInlineCodeSpans(line string) string {
 	return out.String()
 }
 
-func isPathProtected(relPath string, protectedPatterns []string, caseInsensitive bool) bool {
+type protectedPathMatcher struct {
+	caseInsensitive bool
+	patterns        []string
+	patternSegs     [][]string
+}
+
+func newProtectedPathMatcher(protectedPatterns []string, caseInsensitive bool) protectedPathMatcher {
+	m := protectedPathMatcher{
+		caseInsensitive: caseInsensitive,
+		patterns:        protectedPatterns,
+	}
+	if caseInsensitive {
+		m.patternSegs = make([][]string, len(protectedPatterns))
+		for i, prot := range protectedPatterns {
+			m.patternSegs[i] = strings.Split(prot, "/")
+		}
+	}
+	return m
+}
+
+func (m protectedPathMatcher) matches(relPath string) bool {
 	norm := relPath
 	for strings.HasPrefix(norm, "./") {
 		norm = norm[2:]
@@ -951,10 +974,9 @@ func isPathProtected(relPath string, protectedPatterns []string, caseInsensitive
 	if norm == "" {
 		return false
 	}
-	if caseInsensitive {
+	if m.caseInsensitive {
 		normSegs := strings.Split(norm, "/")
-		for _, prot := range protectedPatterns {
-			protSegs := strings.Split(prot, "/")
+		for _, protSegs := range m.patternSegs {
 			if len(normSegs) < len(protSegs) {
 				continue
 			}
@@ -971,7 +993,7 @@ func isPathProtected(relPath string, protectedPatterns []string, caseInsensitive
 		}
 		return false
 	}
-	for _, prot := range protectedPatterns {
+	for _, prot := range m.patterns {
 		if norm == prot || strings.HasPrefix(norm, prot+"/") {
 			return true
 		}
@@ -1066,19 +1088,6 @@ func parsePorcelainChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) 
 		}
 	}
 	return out
-}
-
-func gitErrDetail(res gitutil.RunResult, err error) string {
-	if s := strings.TrimSpace(res.Stderr); s != "" {
-		return prescreens.SanitizeSubprocessErrorText(s)
-	}
-	if res.ExitCode == -1 {
-		if errors.Is(err, gitutil.ErrOutputTooLarge) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return prescreens.SanitizeSubprocessErrorText(err.Error())
-		}
-		return "git unavailable"
-	}
-	return ""
 }
 
 func resolveGitToplevelAndSubpath(root, toplevelStr string) (gitToplevel, repoSubpath string, err error) {
@@ -1336,7 +1345,7 @@ func checkProtectedFiles(
 		)
 		if diffErr != nil {
 			return checks.CheckResult{}, nil, &CheckBarError{
-				Msg: fmt.Sprintf("unable to inspect git diff against %s: %s", PythonReprString(gctx.effectiveBase), gitErrDetail(diffRes, diffErr)),
+				Msg: fmt.Sprintf("unable to inspect git diff against %s: %s", PythonReprString(gctx.effectiveBase), prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
 				Err: diffErr,
 			}
 		}
@@ -1348,7 +1357,7 @@ func checkProtectedFiles(
 	// 2. Working tree and staged index changes (reusing cached porcelain status)
 	if gctx.porcelainErr != nil {
 		return checks.CheckResult{}, nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", gitErrDetail(gctx.porcelainRes, gctx.porcelainErr)),
+			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(gctx.porcelainErr, gctx.porcelainRes.Stderr)),
 			Err: gctx.porcelainErr,
 		}
 	}
@@ -1356,9 +1365,10 @@ func checkProtectedFiles(
 		changedPaths[rel] = true
 	}
 
+	matcher := newProtectedPathMatcher(protectedPatterns, gctx.caseInsensitive)
 	violations := make([]string, 0)
 	for rel := range changedPaths {
-		if isPathProtected(rel, protectedPatterns, gctx.caseInsensitive) {
+		if matcher.matches(rel) {
 			violations = append(violations, rel)
 		}
 	}
@@ -1427,75 +1437,139 @@ func joinPreservingRaw(base, rel string) string {
 }
 
 func collectTestsDocRelFiles(containedPath, repoRoot string) []string {
-	info, err := os.Lstat(containedPath)
+	relBase, err := filepath.Rel(repoRoot, containedPath)
 	if err != nil {
 		return nil
 	}
+	relBaseSlash := filepath.ToSlash(relBase)
+	if relBaseSlash == ".." || strings.HasPrefix(relBaseSlash, "../") || filepath.IsAbs(relBase) {
+		return nil
+	}
+
+	repoRootHandle, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil
+	}
+	defer repoRootHandle.Close()
+
+	info, err := repoRootHandle.Lstat(relBaseSlash)
+	if err != nil {
+		return nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	if isLink, lerr := fsutil.IsSymlinkOrJunction(containedPath); lerr != nil || isLink {
+		return nil
+	}
 	if info.Mode().IsRegular() {
-		rel, rerr := filepath.Rel(repoRoot, containedPath)
-		if rerr != nil {
-			return nil
-		}
-		return []string{filepath.ToSlash(rel)}
+		return []string{relBaseSlash}
 	}
 	if !info.IsDir() {
 		return nil
 	}
 
+	startRoot := repoRootHandle
+	startPrefix := ""
+	if relBaseSlash != "." {
+		sub, openErr := repoRootHandle.OpenRoot(relBaseSlash)
+		if openErr != nil {
+			return nil
+		}
+		defer sub.Close()
+		subStat, statErr := sub.Stat(".")
+		if statErr != nil || !subStat.IsDir() || !os.SameFile(info, subStat) {
+			return nil
+		}
+		startRoot = sub
+		startPrefix = relBaseSlash
+	}
+
+	type dirEntryInfo struct {
+		name  string
+		linfo os.FileInfo
+	}
 	var collected []string
-	var walk func(dir string)
-	walk = func(dir string) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
+	var walk func(curRoot *os.Root, relPrefix, curAbsDir string, depth int)
+	walk = func(curRoot *os.Root, relPrefix, curAbsDir string, depth int) {
+		if depth > maxTestsDocDirDepth {
 			return
 		}
+		dirFile, openErr := curRoot.Open(".")
+		if openErr != nil {
+			return
+		}
+		entries, readErr := dirFile.ReadDir(-1)
+		_ = dirFile.Close()
+		if readErr != nil {
+			return
+		}
+
 		var files []string
-		var dirs []string
+		var dirs []dirEntryInfo
 		for _, entry := range entries {
 			name := entry.Name()
-			typ := entry.Type()
-			if typ&os.ModeSymlink != 0 {
+			if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 				continue
 			}
-			full := filepath.Join(dir, name)
-			if typ.IsDir() {
+			if entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			linfo, lerr := curRoot.Lstat(name)
+			if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			fullChild := filepath.Join(curAbsDir, name)
+			if isLink, jerr := fsutil.IsSymlinkOrJunction(fullChild); jerr != nil || isLink {
+				continue
+			}
+			if linfo.IsDir() {
 				if skipDocsDirs[name] {
 					continue
 				}
-				isLink, lerr := fsutil.IsSymlinkOrJunction(full)
-				if lerr != nil || isLink {
-					continue
-				}
-				dirs = append(dirs, name)
+				dirs = append(dirs, dirEntryInfo{name: name, linfo: linfo})
 				continue
 			}
-			if typ.IsRegular() {
+			if linfo.Mode().IsRegular() {
 				lower := strings.ToLower(name)
 				if !strings.HasSuffix(lower, ".md") || lower == "readme.md" {
-					continue
-				}
-				isLink, lerr := fsutil.IsSymlinkOrJunction(full)
-				if lerr != nil || isLink {
 					continue
 				}
 				files = append(files, name)
 			}
 		}
 		sort.Strings(files)
-		sort.Strings(dirs)
+		sort.Slice(dirs, func(i, j int) bool { return dirs[i].name < dirs[j].name })
+
 		for _, fname := range files {
-			full := filepath.Join(dir, fname)
-			rel, rerr := filepath.Rel(repoRoot, full)
-			if rerr != nil {
+			relFile := fname
+			if relPrefix != "" {
+				relFile = relPrefix + "/" + fname
+			}
+			collected = append(collected, relFile)
+		}
+		if depth >= maxTestsDocDirDepth {
+			return
+		}
+		for _, d := range dirs {
+			subRoot, subErr := curRoot.OpenRoot(d.name)
+			if subErr != nil {
 				continue
 			}
-			collected = append(collected, filepath.ToSlash(rel))
-		}
-		for _, dname := range dirs {
-			walk(filepath.Join(dir, dname))
+			subStat, statErr := subRoot.Stat(".")
+			if statErr != nil || !subStat.IsDir() || !os.SameFile(d.linfo, subStat) {
+				_ = subRoot.Close()
+				continue
+			}
+			nextPrefix := d.name
+			if relPrefix != "" {
+				nextPrefix = relPrefix + "/" + d.name
+			}
+			walk(subRoot, nextPrefix, filepath.Join(curAbsDir, d.name), depth+1)
+			_ = subRoot.Close()
 		}
 	}
-	walk(containedPath)
+	walk(startRoot, startPrefix, containedPath, 0)
 	sort.Strings(collected)
 	return collected
 }
@@ -1622,7 +1696,7 @@ func scanContainedTestsDocForFigures(
 				if remaining <= 0 {
 					return violations, parseErrors
 				}
-				recordMatch := func(start, end int) bool {
+				recordMatch := func(start, end int, checkOverlap bool) bool {
 					if start > 0 {
 						prev := prose[start-1]
 						if spec.rejectPrevDigit && prev >= '0' && prev <= '9' {
@@ -1635,14 +1709,14 @@ func scanContainedTestsDocForFigures(
 					if spec.requireTrailingWB && isWordAtByte(prose, end) {
 						return false
 					}
-					if occupiedMask != nil {
+					if occupiedMask == nil {
+						occupiedMask = make([]bool, len(prose))
+					} else if checkOverlap {
 						for p := start; p < end; p++ {
 							if occupiedMask[p] {
 								return false
 							}
 						}
-					} else {
-						occupiedMask = make([]bool, len(prose))
 					}
 					for p := start; p < end; p++ {
 						occupiedMask[p] = true
@@ -1654,7 +1728,7 @@ func scanContainedTestsDocForFigures(
 					violations = append(violations, FigureViolation{
 						File:    relFile,
 						Line:    lineNo,
-						Match:   prose[start:end],
+						Match:   strings.Clone(prose[start:end]),
 						Reason:  spec.reason,
 						Excerpt: excerpt,
 					})
@@ -1663,13 +1737,13 @@ func scanContainedTestsDocForFigures(
 				switch spec.reason {
 				case "quantity_with_unit":
 					for _, loc := range findQuantityWithUnitMatches(proseLower, occupiedMask, remaining) {
-						if recordMatch(loc[0], loc[1]) {
+						if recordMatch(loc[0], loc[1], false) {
 							return violations, parseErrors
 						}
 					}
 				case "assertion_figure":
 					for _, loc := range findAssertionFigureMatches(proseLower, occupiedMask, remaining) {
-						if recordMatch(loc[0], loc[1]) {
+						if recordMatch(loc[0], loc[1], false) {
 							return violations, parseErrors
 						}
 					}
@@ -1678,7 +1752,10 @@ func scanContainedTestsDocForFigures(
 					if spec.matchLower {
 						target = proseLower
 					}
-					const figureMatchBatchSize = 1024
+					const (
+						figureMatchMinBatchSize = 8
+						figureMatchBatchSize    = 1024
+					)
 					for off := 0; off < len(target); {
 						if spec.startsWithWB && off > 0 && isASCIIWordByte(target[off-1]) {
 							for off < len(target) && isASCIIWordByte(target[off]) {
@@ -1689,7 +1766,9 @@ func scanContainedTestsDocForFigures(
 							}
 						}
 						batch := maxFigureViolations - len(violations)
-						if batch > figureMatchBatchSize {
+						if batch < figureMatchMinBatchSize {
+							batch = figureMatchMinBatchSize
+						} else if batch > figureMatchBatchSize {
 							batch = figureMatchBatchSize
 						}
 						batchLocs := spec.re.FindAllStringIndex(target[off:], batch)
@@ -1698,7 +1777,7 @@ func scanContainedTestsDocForFigures(
 						}
 						baseOff := off
 						for _, loc := range batchLocs {
-							if recordMatch(baseOff+loc[0], baseOff+loc[1]) {
+							if recordMatch(baseOff+loc[0], baseOff+loc[1], true) {
 								return violations, parseErrors
 							}
 						}
@@ -2169,6 +2248,68 @@ type gitPrescreenInputs struct {
 	caseInsensitive bool
 }
 
+func gitCmdBudgetBytes() int {
+	if runtime.GOOS == "windows" {
+		return windowsGitCmdBudgetBytes
+	}
+	return unixGitCmdBudgetBytes
+}
+
+func estimateCmdBytes(dir string, args []string) int {
+	total := 16 + len(dir)
+	for _, a := range args {
+		total += len(a) + 4
+	}
+	return total
+}
+
+// appendBoundedExcludePathspecs appends as many `:(exclude,literal)<p>` pathspecs
+// as fit within budgetBytes; any omitted exempt paths remain safely post-filtered
+// by prescreens' exemptPatterns check.
+func appendBoundedExcludePathspecs(dir string, baseArgs, exemptGit []string, budgetBytes int) []string {
+	args := make([]string, len(baseArgs), len(baseArgs)+len(exemptGit))
+	copy(args, baseArgs)
+	used := estimateCmdBytes(dir, baseArgs)
+	for _, p := range exemptGit {
+		spec := ":(exclude,literal)" + p
+		cost := len(spec) + 4
+		if used+cost > budgetBytes {
+			break
+		}
+		args = append(args, spec)
+		used += cost
+	}
+	return args
+}
+
+// chunkLiteralPathspecs splits literal pathspecs into batches whose estimated
+// command-line length fits within budgetBytes (always emitting at least one
+// pathspec per batch so progress is guaranteed).
+func chunkLiteralPathspecs(dir string, baseArgs, gitPaths []string, budgetBytes int) [][]string {
+	if len(gitPaths) == 0 {
+		return nil
+	}
+	baseUsed := estimateCmdBytes(dir, baseArgs)
+	var batches [][]string
+	var cur []string
+	used := baseUsed
+	for _, p := range gitPaths {
+		spec := ":(literal)" + p
+		cost := len(spec) + 4
+		if len(cur) > 0 && used+cost > budgetBytes {
+			batches = append(batches, cur)
+			cur = nil
+			used = baseUsed
+		}
+		cur = append(cur, spec)
+		used += cost
+	}
+	if len(cur) > 0 {
+		batches = append(batches, cur)
+	}
+	return batches
+}
+
 func collectGitPrescreenInputs(
 	ctx context.Context,
 	root string,
@@ -2211,15 +2352,17 @@ func collectGitPrescreenInputs(
 	nsRes, nsErr := gitutil.RunGit(ctx, gctx.gitToplevel, nsArgs...)
 	if nsErr != nil {
 		return nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to list git diff paths for prescreens: %s", gitErrDetail(nsRes, nsErr)),
+			Msg: fmt.Sprintf("unable to list git diff paths for prescreens: %s", prescreens.FormatGitErrDetail(nsErr, nsRes.Stderr)),
 			Err: nsErr,
 		}
 	}
 	reviewableRel, exemptGit := partitionDiffPathsZ(nsRes.Stdout, gctx.repoSubpath, exemptPatterns, gctx.caseInsensitive)
 
+	cmdBudget := gitCmdBudgetBytes()
+
 	diffText := ""
 	if len(reviewableRel) > 0 {
-		diffArgs := []string{
+		baseDiffArgs := []string{
 			"-c", "core.quotepath=false",
 			"diff",
 			"--no-ext-diff",
@@ -2228,15 +2371,13 @@ func collectGitPrescreenInputs(
 			"--src-prefix=a/",
 			"--dst-prefix=b/",
 		}
-		diffArgs = append(diffArgs, diffTargetArgs...)
-		diffArgs = append(diffArgs, "--", gctx.scope)
-		for _, p := range exemptGit {
-			diffArgs = append(diffArgs, ":(exclude,literal)"+p)
-		}
+		baseDiffArgs = append(baseDiffArgs, diffTargetArgs...)
+		baseDiffArgs = append(baseDiffArgs, "--", gctx.scope)
+		diffArgs := appendBoundedExcludePathspecs(gctx.gitToplevel, baseDiffArgs, exemptGit, cmdBudget)
 		diffRes, diffErr := gitutil.RunGit(ctx, gctx.gitToplevel, diffArgs...)
 		if diffErr != nil {
 			return nil, &CheckBarError{
-				Msg: fmt.Sprintf("unable to generate git diff for prescreens: %s", gitErrDetail(diffRes, diffErr)),
+				Msg: fmt.Sprintf("unable to generate git diff for prescreens: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
 				Err: diffErr,
 			}
 		}
@@ -2245,7 +2386,7 @@ func collectGitPrescreenInputs(
 
 	if gctx.porcelainErr != nil {
 		return nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect working tree status for prescreens: %s", gitErrDetail(gctx.porcelainRes, gctx.porcelainErr)),
+			Msg: fmt.Sprintf("unable to inspect working tree status for prescreens: %s", prescreens.FormatGitErrDetail(gctx.porcelainErr, gctx.porcelainRes.Stderr)),
 			Err: gctx.porcelainErr,
 		}
 	}
@@ -2261,7 +2402,7 @@ func collectGitPrescreenInputs(
 	// are never double-diffed.
 	divergent := parsePorcelainDivergentZ(gctx.porcelainRaw, gctx.repoSubpath, exemptPatterns, gctx.caseInsensitive)
 	if len(divergent) > 0 {
-		divArgs := []string{
+		baseDivArgs := []string{
 			"-c", "core.quotepath=false",
 			"diff",
 			"--no-ext-diff",
@@ -2272,28 +2413,34 @@ func collectGitPrescreenInputs(
 			"--unified=3",
 		}
 		if gctx.headSHA != "" {
-			divArgs = append(divArgs, "--cached", primaryDiffBase)
+			baseDivArgs = append(baseDivArgs, "--cached", primaryDiffBase)
 		}
-		divArgs = append(divArgs, "--")
+		baseDivArgs = append(baseDivArgs, "--")
+		divGitPaths := make([]string, 0, len(divergent))
 		for _, item := range divergent {
-			divArgs = append(divArgs, ":(literal)"+item.gitPath)
+			divGitPaths = append(divGitPaths, item.gitPath)
 			if !seenRel[item.rel] {
 				seenRel[item.rel] = true
 				reviewableRel = append(reviewableRel, item.rel)
 			}
 		}
-		divRes, divErr := gitutil.RunGit(ctx, gctx.gitToplevel, divArgs...)
-		if divErr != nil {
-			return nil, &CheckBarError{
-				Msg: fmt.Sprintf("unable to generate staged/working-tree git diff for prescreens: %s", gitErrDetail(divRes, divErr)),
-				Err: divErr,
+		for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseDivArgs, divGitPaths, cmdBudget) {
+			divArgs := make([]string, 0, len(baseDivArgs)+len(batch))
+			divArgs = append(divArgs, baseDivArgs...)
+			divArgs = append(divArgs, batch...)
+			divRes, divErr := gitutil.RunGit(ctx, gctx.gitToplevel, divArgs...)
+			if divErr != nil {
+				return nil, &CheckBarError{
+					Msg: fmt.Sprintf("unable to generate staged/working-tree git diff for prescreens: %s", prescreens.FormatGitErrDetail(divErr, divRes.Stderr)),
+					Err: divErr,
+				}
 			}
-		}
-		if divRes.Stdout != "" {
-			if diffText != "" && !strings.HasSuffix(diffText, "\n") {
-				diffText += "\n"
+			if divRes.Stdout != "" {
+				if diffText != "" && !strings.HasSuffix(diffText, "\n") {
+					diffText += "\n"
+				}
+				diffText += divRes.Stdout
 			}
-			diffText += divRes.Stdout
 		}
 	}
 
@@ -2305,7 +2452,7 @@ func collectGitPrescreenInputs(
 	if gctx.headSHA != "" && gctx.diffBase != "" && gctx.diffBase != gctx.headSHA {
 		headDivergent := parsePorcelainHeadDivergentZ(gctx.porcelainRaw, gctx.repoSubpath, exemptPatterns, gctx.caseInsensitive)
 		if len(headDivergent) > 0 {
-			headArgs := []string{
+			baseHeadArgs := []string{
 				"-c", "core.quotepath=false",
 				"diff",
 				"--no-ext-diff",
@@ -2317,21 +2464,27 @@ func collectGitPrescreenInputs(
 				gctx.diffBase + ".." + gctx.headSHA,
 				"--",
 			}
+			headGitPaths := make([]string, 0, len(headDivergent))
 			for _, item := range headDivergent {
-				headArgs = append(headArgs, ":(literal)"+item.gitPath)
+				headGitPaths = append(headGitPaths, item.gitPath)
 			}
-			headRes, headErr := gitutil.RunGit(ctx, gctx.gitToplevel, headArgs...)
-			if headErr != nil {
-				return nil, &CheckBarError{
-					Msg: fmt.Sprintf("unable to compute git HEAD diff: %s", gitErrDetail(headRes, headErr)),
-					Err: headErr,
+			for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseHeadArgs, headGitPaths, cmdBudget) {
+				headArgs := make([]string, 0, len(baseHeadArgs)+len(batch))
+				headArgs = append(headArgs, baseHeadArgs...)
+				headArgs = append(headArgs, batch...)
+				headRes, headErr := gitutil.RunGit(ctx, gctx.gitToplevel, headArgs...)
+				if headErr != nil {
+					return nil, &CheckBarError{
+						Msg: fmt.Sprintf("unable to compute git HEAD diff: %s", prescreens.FormatGitErrDetail(headErr, headRes.Stderr)),
+						Err: headErr,
+					}
 				}
-			}
-			if headRes.Stdout != "" {
-				if diffText != "" && !strings.HasSuffix(diffText, "\n") {
-					diffText += "\n"
+				if headRes.Stdout != "" {
+					if diffText != "" && !strings.HasSuffix(diffText, "\n") {
+						diffText += "\n"
+					}
+					diffText += headRes.Stdout
 				}
-				diffText += headRes.Stdout
 			}
 		}
 	}
@@ -2378,13 +2531,18 @@ func resolveRepoRoot(repoRoot string) (string, error) {
 				Err: err,
 			}
 		}
+		if strings.Contains(err.Error(), "not a directory") {
+			return "", &CheckBarError{
+				Msg: fmt.Sprintf("repository path is not a directory: %s", repoRoot),
+				Err: err,
+			}
+		}
 		return "", &CheckBarError{
 			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
 			Err: err,
 		}
 	}
-	info, err := os.Stat(root)
-	if err != nil {
+	if _, err := os.Stat(root); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", &CheckBarError{
 				Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot),
@@ -2394,11 +2552,6 @@ func resolveRepoRoot(repoRoot string) (string, error) {
 		return "", &CheckBarError{
 			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
 			Err: err,
-		}
-	}
-	if !info.IsDir() {
-		return "", &CheckBarError{
-			Msg: fmt.Sprintf("repository path is not a directory: %s", root),
 		}
 	}
 	return root, nil

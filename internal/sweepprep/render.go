@@ -875,7 +875,7 @@ type PreCommitRenderInput struct {
 	PriorFindingsError       string
 }
 
-func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string) []string {
+func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string, alreadyRedacted bool) []string {
 	var out []string
 	if errNote != "" {
 		safeErr := prescreens.SanitizeSubprocessErrorText(errNote)
@@ -912,7 +912,10 @@ func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string) []st
 	if len(pf.MissingDropReasons) > 0 {
 		idParts := make([]string, len(pf.MissingDropReasons))
 		for i, id := range pf.MissingDropReasons {
-			idParts[i] = renderInlineCode(prescreens.RedactSecretsInText(id))
+			if !alreadyRedacted {
+				id = prescreens.RedactSecretsInText(id)
+			}
+			idParts[i] = renderInlineCode(id)
 		}
 		out = append(out, fmt.Sprintf(
 			"- **Missing Drop Reasons:** Dropped finding(s) missing required drop reason: %s",
@@ -937,7 +940,10 @@ func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string) []st
 		"| --- | --- | --- | --- | --- |",
 	)
 	for _, rawItem := range pf.Items {
-		item := redactFindingItem(rawItem)
+		item := rawItem
+		if !alreadyRedacted {
+			item = redactFindingItem(rawItem)
+		}
 		triageCell := item.Triage
 		if triageCell == "" {
 			triageCell = "-"
@@ -961,12 +967,20 @@ func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string) []st
 // unconditionally redacting matched secrets across diffs, stats, grep hits,
 // prescreen snippets, prior findings summaries, and test output.
 func RenderPreCommitBundle(in PreCommitRenderInput) string {
+	return renderPreCommitBundle(in, false)
+}
+
+func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string {
 	orchMode := in.OrchestrationMode
 	if orchMode == "" {
 		orchMode = "auto"
 	}
-	safeDiffStat := prescreens.RedactSecretsInText(in.DiffStat)
-	safeDiffText := prescreens.RedactSecretsInText(in.DiffText)
+	safeDiffStat := in.DiffStat
+	safeDiffText := in.DiffText
+	if !alreadyRedacted {
+		safeDiffStat = prescreens.RedactSecretsInText(in.DiffStat)
+		safeDiffText = prescreens.RedactSecretsInText(in.DiffText)
+	}
 
 	wtLabel := "clean"
 	if in.Dirty {
@@ -974,7 +988,11 @@ func RenderPreCommitBundle(in PreCommitRenderInput) string {
 	}
 	baseSHALabel := in.BaseSHA
 	if baseSHALabel == "" {
-		baseSHALabel = "(unborn)"
+		if in.HeadSHA != "" {
+			baseSHALabel = "(unresolved)"
+		} else {
+			baseSHALabel = "(unborn)"
+		}
 	}
 	headSHALabel := in.HeadSHA
 	if headSHALabel == "" {
@@ -1034,7 +1052,7 @@ func RenderPreCommitBundle(in PreCommitRenderInput) string {
 	}
 
 	lines = append(lines, "", "## Prior Findings Regression Checklist", "")
-	lines = append(lines, renderPriorFindingsSection(in.PriorFindings, in.PriorFindingsError)...)
+	lines = append(lines, renderPriorFindingsSection(in.PriorFindings, in.PriorFindingsError, alreadyRedacted)...)
 
 	lines = append(lines, "", "## Security Audit Trigger", "")
 	if !in.SecurityAuditEnabled {

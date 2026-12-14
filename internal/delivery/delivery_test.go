@@ -9,14 +9,17 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
-	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 func ampleDisk(_ string) (float64, error) {
@@ -864,6 +867,32 @@ func TestResolveGhExecutable_Security(t *testing.T) {
 			t.Fatalf("NT symlink fallthrough: got %q, want %q", got, resolvedSafeGhCmd)
 		}
 	}
+
+	// 5. POSIX effective-user access(X_OK): non-owner-executable (0o011 / 0o001) binary is skipped
+	//    even though mode&0o111 != 0, and resolution falls through to the next executable PATH entry.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("POSIXAccessXOKRejectsUnexecutableModeAndFallsThrough", func(t *testing.T) {
+			noOwnerExecDir := filepath.Join(tmp, "no_owner_exec_bin")
+			if err := os.MkdirAll(noOwnerExecDir, 0o755); err != nil {
+				t.Fatalf("mkdir noOwnerExecDir: %v", err)
+			}
+			badGh := filepath.Join(noOwnerExecDir, "gh")
+			writeTestFile(t, badGh, "#!/bin/sh\nexit 0\n")
+			if err := os.Chmod(badGh, 0o011); err != nil {
+				t.Fatalf("chmod badGh: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(badGh, 0o600) })
+
+			if got := ResolveGhExecutable(fakeCwdBin, "posix", map[string]string{"PATH": noOwnerExecDir}); got != "" {
+				t.Fatalf("expected non-X_OK gh (0o011) rejected on POSIX, got %q", got)
+			}
+			if got := ResolveGhExecutable(fakeCwdBin, "posix", map[string]string{
+				"PATH": strings.Join([]string{noOwnerExecDir, safeBin}, sep),
+			}); got != resolvedSafeGh {
+				t.Fatalf("expected POSIX X_OK fallthrough to safeGh %q, got %q", resolvedSafeGh, got)
+			}
+		})
+	}
 }
 
 func TestRunCleanup_AllowlistDryRunAndSymlinkSafety(t *testing.T) {
@@ -1403,6 +1432,78 @@ func TestResolveGhExecutableWithBlocked_MonorepoSubdirAndCheckDelivery(t *testin
 			t.Fatalf("expected ci_checks WARN 'gh CLI not installed' when only decoy gh is on PATH, got %+v", ci)
 		}
 	}
+
+	// 3. Direct Go caller of DefaultGhRunner from monorepo subdir blocks <gitToplevel>/bin/gh
+	//    via pure-filesystem .git ancestor walk (without spawning git).
+	t.Run("DefaultGhRunnerDirectMonorepoWalkBlocksDecoy", func(t *testing.T) {
+		t.Setenv("PATH", decoyBin)
+		res, err := DefaultGhRunner(ctx, []string{"gh", "pr", "view"}, pkgA)
+		if err != nil {
+			t.Fatalf("DefaultGhRunner direct monorepo err: %v", err)
+		}
+		if res != nil {
+			t.Fatalf("expected nil GhResult when only monorepo decoy gh is on PATH, got %+v", res)
+		}
+		if _, statErr := os.Stat(markerFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("direct DefaultGhRunner executed decoy <gitToplevel>/bin/gh! marker stat err=%v", statErr)
+		}
+	})
+
+	// 4. Unix process-group isolation kills grandchild processes spawned by `gh` on timeout.
+	if runtime.GOOS != "windows" {
+		t.Run("DefaultGhRunnerKillsGrandchildProcessGroupOnTimeout", func(t *testing.T) {
+			sleepExe, lookErr := exec.LookPath("sleep")
+			if lookErr != nil {
+				t.Skipf("sleep not found on PATH: %v", lookErr)
+			}
+			pgBin := filepath.Join(tmp, "pg_bin")
+			pgWork := filepath.Join(tmp, "pg_work")
+			for _, d := range []string{pgBin, pgWork} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", d, err)
+				}
+			}
+			pidFile := filepath.Join(tmp, "grandchild.pid")
+			hangGh := filepath.Join(pgBin, "gh")
+			script := "#!/bin/sh\n\"" + sleepExe + "\" 30 &\necho $! > \"" + pidFile + "\"\nwait\n"
+			writeTestFile(t, hangGh, script)
+			if err := os.Chmod(hangGh, 0o755); err != nil {
+				t.Fatalf("chmod hangGh: %v", err)
+			}
+			t.Setenv("PATH", pgBin)
+
+			timeoutCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+			defer cancel()
+			_, err := DefaultGhRunner(timeoutCtx, []string{"gh", "pr", "view"}, pgWork)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+			}
+
+			pidBytes, rerr := os.ReadFile(pidFile)
+			if rerr != nil {
+				t.Fatalf("read grandchild pidFile: %v", rerr)
+			}
+			gpid, perr := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+			if perr != nil || gpid <= 0 {
+				t.Fatalf("invalid grandchild pid %q: %v", string(pidBytes), perr)
+			}
+			t.Cleanup(func() {
+				if proc, ferr := os.FindProcess(gpid); ferr == nil {
+					_ = proc.Signal(syscall.SIGKILL)
+				}
+			})
+
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				proc, ferr := os.FindProcess(gpid)
+				if ferr != nil || proc.Signal(syscall.Signal(0)) != nil {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			t.Fatalf("grandchild process %d survived process-group kill on timeout", gpid)
+		})
+	}
 }
 
 func TestCheckDelivery_RedactsSecretsAndURLUserinfoInErrors(t *testing.T) {
@@ -1478,26 +1579,26 @@ func TestCheckDelivery_RedactsSecretsAndURLUserinfoInErrors(t *testing.T) {
 		t.Fatalf("compactErrorText leaked partial token prefix across truncation boundary: %q", compacted)
 	}
 
-	// 4. gitErrDetail redacts PATs and URL userinfo (including short password, user-only token,
-	//    email-style username, and '@'-in-password URLs).
+	// 4. prescreens.FormatGitErrDetail redacts PATs and URL userinfo (including short password,
+	//    user-only token, email-style username, and '@'-in-password URLs).
 	emailPass := "MySec" + "ret99"
 	atPass := "p@ss" + "word123"
-	gitMsg := gitErrDetail(gitutil.RunResult{
-		ExitCode: 128,
-		Stderr: "fatal: could not read from https://user:" + shortPass + "@github.com/o/r.git " +
-			"or https://" + soloTok + "@internal.git/repo.git with " + classicPAT,
-	}, errors.New("exit status 128"))
+	gitMsg := prescreens.FormatGitErrDetail(
+		errors.New("exit status 128"),
+		"fatal: could not read from https://user:"+shortPass+"@github.com/o/r.git "+
+			"or https://"+soloTok+"@internal.git/repo.git with "+classicPAT,
+	)
 	for _, secret := range []string{shortPass, soloTok, classicPAT} {
 		if strings.Contains(gitMsg, secret) {
-			t.Fatalf("gitErrDetail leaked secret %q: %q", secret, gitMsg)
+			t.Fatalf("prescreens.FormatGitErrDetail leaked secret %q: %q", secret, gitMsg)
 		}
 	}
 	if !strings.Contains(gitMsg, "https://***REDACTED***@github.com/o/r.git") ||
 		!strings.Contains(gitMsg, "https://***REDACTED***@internal.git/repo.git") {
-		t.Fatalf("expected URL userinfo stripped in gitErrDetail, got %q", gitMsg)
+		t.Fatalf("expected URL userinfo stripped in prescreens.FormatGitErrDetail, got %q", gitMsg)
 	}
 
-	// 5. Email-style username and '@'-in-password URLs are redacted in both gh errors and gitErrDetail
+	// 5. Email-style username and '@'-in-password URLs are redacted in both gh errors and FormatGitErrDetail
 	repAt, err := CheckDelivery(ctx, repo, DeliveryOptions{
 		HomeDir:     home,
 		DiskUsageFn: ampleDisk,
@@ -1518,18 +1619,18 @@ func TestCheckDelivery_RedactsSecretsAndURLUserinfoInErrors(t *testing.T) {
 		t.Fatalf("expected both @-userinfo URLs redacted in ci_checks.Detail, got %q", ciAt.Detail)
 	}
 
-	gitAtMsg := gitErrDetail(gitutil.RunResult{
-		ExitCode: 128,
-		Stderr: "fatal: unable to access https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " +
-			"or https://user:" + atPass + "@github.com/org/repo.git",
-	}, errors.New("exit status 128"))
+	gitAtMsg := prescreens.FormatGitErrDetail(
+		errors.New("exit status 128"),
+		"fatal: unable to access https://alice@corp.com:"+emailPass+"@github.com/org/repo.git "+
+			"or https://user:"+atPass+"@github.com/org/repo.git",
+	)
 	for _, secret := range []string{"alice@corp.com", emailPass, atPass, "user:p@"} {
 		if strings.Contains(gitAtMsg, secret) {
-			t.Fatalf("gitErrDetail leaked @-userinfo secret %q: %q", secret, gitAtMsg)
+			t.Fatalf("prescreens.FormatGitErrDetail leaked @-userinfo secret %q: %q", secret, gitAtMsg)
 		}
 	}
 	if strings.Count(gitAtMsg, "https://***REDACTED***@github.com/org/repo.git") != 2 {
-		t.Fatalf("expected both @-userinfo URLs redacted in gitErrDetail, got %q", gitAtMsg)
+		t.Fatalf("expected both @-userinfo URLs redacted in prescreens.FormatGitErrDetail, got %q", gitAtMsg)
 	}
 }
 

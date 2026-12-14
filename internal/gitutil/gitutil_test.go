@@ -216,6 +216,35 @@ func TestGitRepoHelpersEndToEnd(t *testing.T) {
 	if err := DiffToWriter(ctx, dir, "main", nil); err == nil {
 		t.Fatal("DiffToWriter(nil writer) unexpectedly succeeded")
 	}
+
+	// Defense-in-depth: repo-local core.fsmonitor must be overridden to false.
+	t.Run("disables repo-local core.fsmonitor", func(t *testing.T) {
+		sentinel := filepath.Join(t.TempDir(), "fsmonitor-triggered")
+		hook := "touch " + sentinel
+		if runtime.GOOS == "windows" {
+			hook = "cmd /c echo triggered > " + sentinel
+		}
+		if _, err := RunGit(ctx, dir, "config", "--local", "core.fsmonitor", hook); err != nil {
+			t.Fatalf("set core.fsmonitor: %v", err)
+		}
+		res, err := RunGit(ctx, dir, "config", "--get", "core.fsmonitor")
+		if err != nil {
+			t.Fatalf("read effective core.fsmonitor: %v", err)
+		}
+		if got := strings.TrimSpace(res.Stdout); got != "false" {
+			t.Fatalf("effective core.fsmonitor = %q, want %q", got, "false")
+		}
+		if _, err := IsWorkingTreeClean(ctx, dir); err != nil {
+			t.Fatalf("IsWorkingTreeClean with core.fsmonitor: %v", err)
+		}
+		var buf bytes.Buffer
+		if err := DiffToWriter(ctx, dir, "main", &buf); err != nil {
+			t.Fatalf("DiffToWriter with core.fsmonitor: %v", err)
+		}
+		if _, statErr := os.Stat(sentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("repo-local core.fsmonitor hook executed (sentinel exists or stat err: %v)", statErr)
+		}
+	})
 }
 
 func TestRunGitWithLimitsOutputTooLarge(t *testing.T) {
@@ -315,6 +344,25 @@ func TestInferDefaultBranchIgnoresInvalidOriginHead(t *testing.T) {
 					t.Fatalf("InferDefaultBranch(C1 control origin/HEAD) = %q, want fallback %q", got, tc.want)
 				}
 			})
+		}
+	})
+
+	t.Run("main precedes master and prefix branches do not falsely match main", func(t *testing.T) {
+		t.Parallel()
+		bothDir := initTestRepo(t, "master")
+		if _, err := RunGit(ctx, bothDir, "branch", "main"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := InferDefaultBranch(ctx, bothDir); err != nil || got != "main" {
+			t.Fatalf("InferDefaultBranch(main+master) = (%q, %v), want (main, nil)", got, err)
+		}
+
+		prefixDir := initTestRepo(t, "master")
+		if _, err := RunGit(ctx, prefixDir, "branch", "main/feature"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := InferDefaultBranch(ctx, prefixDir); err != nil || got != "master" {
+			t.Fatalf("InferDefaultBranch(main/feature+master) = (%q, %v), want (master, nil)", got, err)
 		}
 	})
 }

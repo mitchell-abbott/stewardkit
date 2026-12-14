@@ -46,13 +46,22 @@ const (
 	maxInteractionRefBytes = 32_768
 	maxTestOutputBytes     = 16_384
 	maxSymbolLineLen       = 512
-	defaultTestTimeoutSec  = 300
-	defaultBaselineMaxByte = 100_000
+	defaultTestTimeoutSec      = 300
+	defaultBaselineMaxByte     = 100_000
+	maxPEMCarry                = 63
+	syntheticPEMHeader         = "-----BEGIN " + "PRIVATE KEY-----\n"
+	syntheticPEMRedactedPrefix = "-----BEGIN " + "PRIVATE KEY----- (redacted)\n"
 )
 
 var (
 	oidHexRE     = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
 	hunkHeaderRE = regexp.MustCompile(`^@@\s+-[0-9,]+\s+\+[0-9,]+\s+@@\s*(.*)$`)
+	pemHeaderRE  = regexp.MustCompile(
+		`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`,
+	)
+	pemFooterRE = regexp.MustCompile(
+		`-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`,
+	)
 
 	// Strictly linear-time RE2 patterns (no backtracking).
 	symbolDeclPatterns = []*regexp.Regexp{
@@ -479,19 +488,6 @@ func validateBaseRef(ref, label string) (string, error) {
 	return ref, nil
 }
 
-func gitErrDetail(res gitutil.RunResult, err error) string {
-	if s := strings.TrimSpace(res.Stderr); s != "" {
-		return prescreens.SanitizeSubprocessErrorText(s)
-	}
-	if res.ExitCode == -1 {
-		if errors.Is(err, gitutil.ErrOutputTooLarge) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return prescreens.SanitizeSubprocessErrorText(err.Error())
-		}
-		return "git unavailable"
-	}
-	return ""
-}
-
 func isGitIgnorecase(ctx context.Context, gitToplevel string) bool {
 	res, err := gitutil.RunGit(ctx, gitToplevel, "config", "--bool", "--get", "core.ignorecase")
 	if err != nil {
@@ -592,32 +588,74 @@ func resolveOptionalHomeDir(homeDir string) (string, error) {
 	return resolved, nil
 }
 
-func parsePorcelainZ(raw, repoSubpath string, caseInsensitive bool) []string {
-	tokens := strings.Split(raw, "\x00")
-	dirty := make([]string, 0)
-	seen := make(map[string]bool)
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		entry := tokens[idx]
-		idx++
+type porcelainEntry struct {
+	xy             string
+	gitPath        string
+	oldGitPath     string
+	isRenameOrCopy bool
+}
+
+func parsePorcelainEntries(raw string) []porcelainEntry {
+	if raw == "" {
+		return nil
+	}
+	var entries []porcelainEntry
+	rest := raw
+	nextToken := func() (string, bool) {
+		if len(rest) == 0 {
+			return "", false
+		}
+		if nul := strings.IndexByte(rest, 0); nul >= 0 {
+			tok := rest[:nul]
+			rest = rest[nul+1:]
+			return tok, true
+		}
+		tok := rest
+		rest = ""
+		return tok, true
+	}
+	for {
+		entry, ok := nextToken()
+		if !ok {
+			break
+		}
 		if len(entry) < 4 {
 			continue
 		}
 		xy := entry[:2]
-		pathStr := entry[3:]
-		rel, _ := prescreens.ToRepoRel(pathStr, repoSubpath, caseInsensitive)
+		gitPath := entry[3:]
+		isRC := strings.ContainsAny(xy, "RC")
+		var oldGitPath string
+		if isRC {
+			if oldTok, hasOld := nextToken(); hasOld {
+				oldGitPath = oldTok
+			}
+		}
+		entries = append(entries, porcelainEntry{
+			xy:             xy,
+			gitPath:        gitPath,
+			oldGitPath:     oldGitPath,
+			isRenameOrCopy: isRC,
+		})
+	}
+	return entries
+}
+
+func dirtyFilesFromPorcelain(entries []porcelainEntry, repoSubpath string, caseInsensitive bool) []string {
+	dirty := make([]string, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		rel, _ := prescreens.ToRepoRel(e.gitPath, repoSubpath, caseInsensitive)
 		if rel != "" && !seen[rel] {
 			seen[rel] = true
 			dirty = append(dirty, rel)
 		}
-		if strings.ContainsAny(xy, "RC") {
-			if idx < total {
-				idx++
-			}
-		}
 	}
 	return dirty
+}
+
+func parsePorcelainZ(raw, repoSubpath string, caseInsensitive bool) []string {
+	return dirtyFilesFromPorcelain(parsePorcelainEntries(raw), repoSubpath, caseInsensitive)
 }
 
 func parseDiffNameStatusZ(
@@ -864,7 +902,16 @@ func extractChangedSymbols(diffText string, maxSymbols int) []string {
 	}
 
 	inHunk := false
-	for _, rawLine := range strings.Split(diffText, "\n") {
+	rest := diffText
+	for len(rest) > 0 {
+		var rawLine string
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rawLine = rest[:nl]
+			rest = rest[nl+1:]
+		} else {
+			rawLine = rest
+			rest = ""
+		}
 		rawLine = strings.TrimSuffix(rawLine, "\r")
 		if strings.HasPrefix(rawLine, "diff --git ") {
 			inHunk = false
@@ -1056,7 +1103,6 @@ func parseGrepOutputStream(
 		if nulIdx < 0 || !isASCIIDigits(rest[:nulIdx]) {
 			continue
 		}
-		rest = rest[:nulIdx] + ":" + rest[nulIdx+1:]
 
 		if !lastHasCache || gitPath != lastGitPath {
 			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
@@ -1075,7 +1121,7 @@ func parseGrepOutputStream(
 		if !lastAllowed {
 			continue
 		}
-		displayLine := lastRel + ":" + rest
+		displayLine := lastRel + ":" + rest[:nulIdx] + ":" + rest[nulIdx+1:]
 
 		displayLine = prescreens.RedactSecretsInText(displayLine)
 		truncStr, wasOver := truncateRunes(displayLine, maxGrepLineChars)
@@ -1111,7 +1157,7 @@ func collectInteractionRefsWithFilter(
 	scope string,
 	repoSubpath string,
 	exemptPatterns []string,
-	blockedGlobs []string,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
 	caseInsensitive bool,
 	diffText string,
 	grepPatterns []string,
@@ -1153,8 +1199,6 @@ func collectInteractionRefsWithFilter(
 		return []InteractionRef{}, nil
 	}
 
-	blockedMatcher := gitutil.CompileBlockedStagedGlobs(blockedGlobs)
-
 	refs := make([]InteractionRef, 0)
 	remainingBytes := maxInteractionRefBytes
 	headPrefix := ""
@@ -1162,6 +1206,7 @@ func collectInteractionRefsWithFilter(
 		headPrefix = treeRef + ":"
 	}
 	perFileCap := fmt.Sprintf("%d", maxGrepLinesPerQuery+1)
+	gitEnv := cleanGitEnv()
 
 	for _, q := range queries {
 		safeQuery := prescreens.RedactSecretsInText(q.pattern)
@@ -1198,7 +1243,7 @@ func collectInteractionRefsWithFilter(
 		}
 		grepArgs = append(grepArgs, "--", scope)
 		cmd := exec.CommandContext(qCtx, "git", grepArgs...)
-		cmd.Env = cleanGitEnv()
+		cmd.Env = gitEnv
 		cmd.WaitDelay = gitutil.DefaultWaitDelay
 		cmd.Stderr = io.Discard
 
@@ -1276,6 +1321,13 @@ func collectInteractionRefsWithFilter(
 }
 
 func sanitizeAndTruncateTailUTF8(data []byte, maxBytes int, alreadyTruncated bool, headDropped bool) (string, bool) {
+	return sanitizeAndTruncateTailUTF8WithPEM(data, maxBytes, alreadyTruncated, headDropped, false)
+}
+
+func sanitizeAndTruncateTailUTF8WithPEM(data []byte, maxBytes int, alreadyTruncated bool, headDropped bool, startsInPEM bool) (string, bool) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
 	wasTruncated := alreadyTruncated || len(data) > maxBytes
 	if headDropped && len(data) > 0 {
 		skip := 0
@@ -1287,7 +1339,13 @@ func sanitizeAndTruncateTailUTF8(data []byte, maxBytes int, alreadyTruncated boo
 		}
 	}
 	decoded := decodeUTF8Replace(data)
-	redacted := prescreens.SanitizeSubprocessErrorText(decoded)
+	var redacted string
+	if startsInPEM && decoded != "" {
+		redacted = prescreens.SanitizeSubprocessErrorText(syntheticPEMHeader + decoded)
+		redacted = strings.TrimPrefix(redacted, syntheticPEMRedactedPrefix)
+	} else {
+		redacted = prescreens.SanitizeSubprocessErrorText(decoded)
+	}
 	if len(redacted) > maxBytes {
 		tail := redacted[len(redacted)-maxBytes:]
 		skip := 0
@@ -1297,7 +1355,7 @@ func sanitizeAndTruncateTailUTF8(data []byte, maxBytes int, alreadyTruncated boo
 		if skip > 0 {
 			tail = tail[skip:]
 		}
-		redacted = tail
+		redacted = strings.Clone(tail)
 		wasTruncated = true
 	}
 	return redacted, wasTruncated
@@ -1406,54 +1464,261 @@ func splitTestCmd(cmd string, posix bool) ([]string, error) {
 
 type tailBuffer struct {
 	mu              sync.Mutex
-	chunks          [][]byte
-	bufferedBytes   int
-	totalBytes      int
+	buf             []byte
+	head            int
+	length          int
+	seenBytes       int
 	streamTruncated bool
+	headDropped     bool
 	minKeep         int
 	maxKeep         int
+
+	evictedInPEM  bool
+	evictCarry    [maxPEMCarry]byte
+	evictCarryLen int
+}
+
+func (tb *tailBuffer) effectiveCapLocked() int {
+	maxKeep := tb.maxKeep
+	if maxKeep < 0 {
+		maxKeep = 0
+	}
+	minKeep := tb.minKeep
+	if minKeep < 0 {
+		minKeep = 0
+	}
+	if minKeep > maxKeep {
+		minKeep = maxKeep
+	}
+	tb.minKeep = minKeep
+	tb.maxKeep = maxKeep
+	return maxKeep
+}
+
+func (tb *tailBuffer) feedEvictedPEMLocked(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+
+	if tb.evictCarryLen > 0 {
+		take := len(p)
+		if take > 64 {
+			take = 64
+		}
+		hasNL := false
+		if nl := bytes.IndexByte(p[:take], '\n'); nl >= 0 {
+			take = nl
+			hasNL = true
+		}
+		var seamBuf [maxPEMCarry + 64]byte
+		copy(seamBuf[:tb.evictCarryLen], tb.evictCarry[:tb.evictCarryLen])
+		copy(seamBuf[tb.evictCarryLen:tb.evictCarryLen+take], p[:take])
+		seam := seamBuf[:tb.evictCarryLen+take]
+
+		seamPos := 0
+		matched := false
+		if bytes.Contains(seam, []byte("-----")) && bytes.Contains(seam, []byte("PRIVATE KEY")) {
+			for seamPos < len(seam) {
+				if !tb.evictedInPEM {
+					hm := pemHeaderRE.FindIndex(seam[seamPos:])
+					if hm == nil {
+						break
+					}
+					tb.evictedInPEM = true
+					seamPos += hm[1]
+					matched = true
+				} else {
+					fm := pemFooterRE.FindIndex(seam[seamPos:])
+					if fm == nil {
+						break
+					}
+					tb.evictedInPEM = false
+					seamPos += fm[1]
+					matched = true
+				}
+			}
+		}
+		if matched {
+			if seamPos > tb.evictCarryLen {
+				p = p[seamPos-tb.evictCarryLen:]
+			}
+			tb.evictCarryLen = 0
+		} else if !hasNL && len(p) <= 64 {
+			rem := seam
+			if len(rem) > maxPEMCarry {
+				rem = rem[len(rem)-maxPEMCarry:]
+			}
+			copy(tb.evictCarry[:len(rem)], rem)
+			tb.evictCarryLen = len(rem)
+			return
+		} else {
+			tb.evictCarryLen = 0
+		}
+	}
+
+	if len(p) == 0 {
+		return
+	}
+
+	pos := 0
+	if bytes.Contains(p, []byte("-----")) && bytes.Contains(p, []byte("PRIVATE KEY")) {
+		for pos < len(p) {
+			if !tb.evictedInPEM {
+				hm := pemHeaderRE.FindIndex(p[pos:])
+				if hm == nil {
+					break
+				}
+				tb.evictedInPEM = true
+				pos += hm[1]
+			} else {
+				fm := pemFooterRE.FindIndex(p[pos:])
+				if fm == nil {
+					break
+				}
+				tb.evictedInPEM = false
+				pos += fm[1]
+			}
+		}
+	}
+
+	rem := p[pos:]
+	if lastNL := bytes.LastIndexByte(rem, '\n'); lastNL >= 0 {
+		rem = rem[lastNL+1:]
+	}
+	if len(rem) > maxPEMCarry {
+		rem = rem[len(rem)-maxPEMCarry:]
+	}
+	copy(tb.evictCarry[:len(rem)], rem)
+	tb.evictCarryLen = len(rem)
+}
+
+func (tb *tailBuffer) evictFromRingLocked(n int) {
+	if n <= 0 || tb.length == 0 {
+		return
+	}
+	if n > tb.length {
+		n = tb.length
+	}
+	capBytes := len(tb.buf)
+	first := capBytes - tb.head
+	if first > n {
+		first = n
+	}
+	tb.feedEvictedPEMLocked(tb.buf[tb.head : tb.head+first])
+	if rem := n - first; rem > 0 {
+		tb.feedEvictedPEMLocked(tb.buf[:rem])
+	}
+	tb.head = (tb.head + n) % capBytes
+	tb.length -= n
+	tb.headDropped = true
 }
 
 func (tb *tailBuffer) writeChunk(p []byte) {
 	if len(p) == 0 {
 		return
 	}
-	cp := make([]byte, len(p))
-	copy(cp, p)
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
-	tb.totalBytes += len(cp)
-	if tb.totalBytes > maxTestOutputBytes {
-		tb.streamTruncated = true
-	}
-	tb.chunks = append(tb.chunks, cp)
-	tb.bufferedBytes += len(cp)
-	minKeep := tb.minKeep
-	if minKeep <= 0 {
-		minKeep = tb.maxKeep
-	}
-	for len(tb.chunks) > 1 && tb.bufferedBytes > tb.maxKeep && tb.bufferedBytes-len(tb.chunks[0]) >= minKeep {
-		dropped := tb.chunks[0]
-		tb.chunks = tb.chunks[1:]
-		tb.bufferedBytes -= len(dropped)
-	}
-	if tb.bufferedBytes > tb.maxKeep && len(tb.chunks) > 0 {
-		excess := tb.bufferedBytes - tb.maxKeep
-		if excess < len(tb.chunks[0]) {
-			tb.chunks[0] = tb.chunks[0][excess:]
-			tb.bufferedBytes -= excess
+
+	if !tb.streamTruncated {
+		if len(p) > maxTestOutputBytes-tb.seenBytes {
+			tb.streamTruncated = true
+			tb.seenBytes = maxTestOutputBytes + 1
+		} else {
+			tb.seenBytes += len(p)
 		}
 	}
+
+	capBytes := tb.effectiveCapLocked()
+	if capBytes == 0 {
+		tb.headDropped = true
+		tb.feedEvictedPEMLocked(p)
+		return
+	}
+	if len(tb.buf) != capBytes {
+		tb.buf = make([]byte, capBytes)
+		tb.head = 0
+		tb.length = 0
+	}
+
+	if len(p) >= capBytes {
+		if tb.length > 0 {
+			tb.evictFromRingLocked(tb.length)
+		}
+		excess := len(p) - capBytes
+		if excess > 0 {
+			tb.headDropped = true
+			tb.feedEvictedPEMLocked(p[:excess])
+		}
+		copy(tb.buf, p[excess:])
+		tb.head = 0
+		tb.length = capBytes
+		return
+	}
+
+	if overflow := tb.length + len(p) - capBytes; overflow > 0 {
+		tb.evictFromRingLocked(overflow)
+	}
+	tail := (tb.head + tb.length) % capBytes
+	first := capBytes - tail
+	if first > len(p) {
+		first = len(p)
+	}
+	copy(tb.buf[tail:tail+first], p[:first])
+	if rem := len(p) - first; rem > 0 {
+		copy(tb.buf[:rem], p[first:])
+	}
+	tb.length += len(p)
+}
+
+func (tb *tailBuffer) snapshotWithPEM() ([]byte, bool, bool, bool) {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	out := make([]byte, tb.length)
+	if tb.length > 0 {
+		first := len(tb.buf) - tb.head
+		if first > tb.length {
+			first = tb.length
+		}
+		copy(out[:first], tb.buf[tb.head:tb.head+first])
+		if rem := tb.length - first; rem > 0 {
+			copy(out[first:], tb.buf[:rem])
+		}
+	}
+
+	startsInPEM := tb.evictedInPEM
+	if tb.evictCarryLen > 0 && len(out) > 0 {
+		take := len(out)
+		if take > 64 {
+			take = 64
+		}
+		if nl := bytes.IndexByte(out[:take], '\n'); nl >= 0 {
+			take = nl
+		}
+		var seamBuf [maxPEMCarry + 64]byte
+		copy(seamBuf[:tb.evictCarryLen], tb.evictCarry[:tb.evictCarryLen])
+		copy(seamBuf[tb.evictCarryLen:tb.evictCarryLen+take], out[:take])
+		seam := seamBuf[:tb.evictCarryLen+take]
+		if bytes.Contains(seam, []byte("-----")) && bytes.Contains(seam, []byte("PRIVATE KEY")) {
+			if !startsInPEM {
+				if hm := pemHeaderRE.FindIndex(seam); hm != nil && hm[0] < tb.evictCarryLen && hm[1] > tb.evictCarryLen {
+					startsInPEM = true
+				}
+			} else {
+				if fm := pemFooterRE.FindIndex(seam); fm != nil && fm[0] < tb.evictCarryLen && fm[1] > tb.evictCarryLen {
+					startsInPEM = false
+				}
+			}
+		}
+	}
+
+	return out, tb.streamTruncated, tb.headDropped, startsInPEM
 }
 
 func (tb *tailBuffer) snapshot() ([]byte, bool, bool) {
-	tb.mu.Lock()
-	defer tb.mu.Unlock()
-	out := make([]byte, 0, tb.bufferedBytes)
-	for _, c := range tb.chunks {
-		out = append(out, c...)
-	}
-	return out, tb.streamTruncated, tb.totalBytes > tb.bufferedBytes
+	out, streamTrunc, headDropped, _ := tb.snapshotWithPEM()
+	return out, streamTrunc, headDropped
 }
 
 func runOptInTests(
@@ -1506,6 +1771,9 @@ func runOptInTests(
 	}
 	// Close write end in parent so EOF fires when child (and its descendants) exit.
 	_ = pw.Close()
+
+	tree := attachProcessTree(cmd)
+	defer tree.close()
 
 	// Keep at least 4 KiB of lookback ahead of the 16 KiB tail boundary (bounded
 	// at 24 KiB) so secrets straddling the 16 KiB boundary are fully visible to
@@ -1564,7 +1832,7 @@ func runOptInTests(
 	case <-timer.C:
 		timedOut = true
 		passed = false
-		killProcessTree(cmd)
+		tree.kill(cmd)
 		select {
 		case <-waitDone:
 		case <-time.After(2 * time.Second):
@@ -1572,7 +1840,7 @@ func runOptInTests(
 	case <-ctx.Done():
 		timedOut = true
 		passed = false
-		killProcessTree(cmd)
+		tree.kill(cmd)
 		select {
 		case <-waitDone:
 		case <-time.After(2 * time.Second):
@@ -1585,12 +1853,16 @@ func runOptInTests(
 		_ = pr.Close()
 	}
 
-	combined, wasStreamTrunc, headDropped := tb.snapshot()
+	combined, wasStreamTrunc, headDropped, startsInPEM := tb.snapshotWithPEM()
 	durationSec := math.Round(time.Since(t0).Seconds()*1000) / 1000
-	excerpt, truncated := sanitizeAndTruncateTailUTF8(combined, maxTestOutputBytes, wasStreamTrunc, headDropped)
+	excerpt, truncated := sanitizeAndTruncateTailUTF8WithPEM(combined, maxTestOutputBytes, wasStreamTrunc, headDropped, startsInPEM)
 
+	sanitizedCmd := make([]string, len(argv))
+	for i, arg := range argv {
+		sanitizedCmd[i] = prescreens.SanitizeSubprocessErrorText(arg)
+	}
 	res := &TestRunResult{
-		Command:       argv,
+		Command:       sanitizedCmd,
 		ExitCode:      exitCode,
 		Passed:        passed,
 		TimedOut:      timedOut,
@@ -1599,7 +1871,7 @@ func runOptInTests(
 		Truncated:     truncated,
 	}
 
-	cmdLabel := prescreens.SanitizeSubprocessErrorText(strings.Join(argv, " "))
+	cmdLabel := prescreens.SanitizeSubprocessErrorText(strings.Join(sanitizedCmd, " "))
 	var detail string
 	switch {
 	case timedOut:
@@ -2118,7 +2390,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	)
 	if statusErr != nil {
 		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", gitErrDetail(statusRes, statusErr)),
+			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
 			Err: statusErr,
 		}
 	}
@@ -2176,7 +2448,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	)
 	if nsErr != nil {
 		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to list changed files: %s", gitErrDetail(nsRes, nsErr)),
+			Msg: fmt.Sprintf("unable to list changed files: %s", prescreens.FormatGitErrDetail(nsErr, nsRes.Stderr)),
 			Err: nsErr,
 		}
 	}
@@ -2216,7 +2488,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		statRes, statErr := gitutil.RunGit(ctx, gitToplevel, statArgs...)
 		if statErr != nil {
 			return nil, &SweepPrepError{
-				Msg: fmt.Sprintf("unable to generate diff stat: %s", gitErrDetail(statRes, statErr)),
+				Msg: fmt.Sprintf("unable to generate diff stat: %s", prescreens.FormatGitErrDetail(statErr, statRes.Stderr)),
 				Err: statErr,
 			}
 		}
@@ -2235,7 +2507,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		diffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, diffArgs...)
 		if diffErr != nil {
 			return nil, &SweepPrepError{
-				Msg: fmt.Sprintf("unable to generate frozen diff: %s", gitErrDetail(diffRes, diffErr)),
+				Msg: fmt.Sprintf("unable to generate frozen diff: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
 				Err: diffErr,
 			}
 		}
@@ -2266,7 +2538,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		)
 		if incNSErr != nil {
 			return nil, &SweepPrepError{
-				Msg: fmt.Sprintf("unable to list incremental changed files: %s", gitErrDetail(incNSRes, incNSErr)),
+				Msg: fmt.Sprintf("unable to list incremental changed files: %s", prescreens.FormatGitErrDetail(incNSErr, incNSRes.Stderr)),
 				Err: incNSErr,
 			}
 		}
@@ -2295,7 +2567,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 			incStatRes, incStatErr := gitutil.RunGit(ctx, gitToplevel, incStatArgs...)
 			if incStatErr != nil {
 				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate incremental diff stat: %s", gitErrDetail(incStatRes, incStatErr)),
+					Msg: fmt.Sprintf("unable to generate incremental diff stat: %s", prescreens.FormatGitErrDetail(incStatErr, incStatRes.Stderr)),
 					Err: incStatErr,
 				}
 			}
@@ -2314,7 +2586,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 			incDiffRes, incDiffErr := gitutil.RunGit(ctx, gitToplevel, incDiffArgs...)
 			if incDiffErr != nil {
 				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate incremental diff: %s", gitErrDetail(incDiffRes, incDiffErr)),
+					Msg: fmt.Sprintf("unable to generate incremental diff: %s", prescreens.FormatGitErrDetail(incDiffErr, incDiffRes.Stderr)),
 					Err: incDiffErr,
 				}
 			}
@@ -2419,6 +2691,10 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		}
 	}
 
+	diffForAutoRefs := ""
+	if autoRefs && diffText != "" {
+		diffForAutoRefs = prescreens.RedactSecretsInText(diffText)
+	}
 	interactionRefs, err := collectInteractionRefs(
 		ctx,
 		gitToplevel,
@@ -2427,7 +2703,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		repoSubpath,
 		exemptPatterns,
 		caseInsensitive,
-		prescreens.RedactSecretsInText(diffText),
+		diffForAutoRefs,
 		opts.GrepPatterns,
 		autoRefs,
 	)

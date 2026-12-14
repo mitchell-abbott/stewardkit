@@ -320,6 +320,30 @@ func TestBumpMinorAndMajorUpdateSecurityAndMarketplace(t *testing.T) {
 	if rc := run([]string{"--repo", repo, "--check"}, &out3, &err3); rc != 0 {
 		t.Fatalf("post-major --check failed: %s", err3.String())
 	}
+
+	// Verify orderedObject indexed updates preserve key order and overwrite in place.
+	obj := &orderedObject{}
+	obj.Set("first", "1")
+	obj.Set("second", "2")
+	obj.Set("third", "3")
+	obj.Set("second", "2-updated")
+	if got, ok := obj.Get("second"); !ok || got != "2-updated" {
+		t.Fatalf("orderedObject.Get(second) = (%v, %v), want (2-updated, true)", got, ok)
+	}
+	if len(obj.Entries) != 3 || obj.Entries[0].Key != "first" || obj.Entries[1].Key != "second" || obj.Entries[2].Key != "third" {
+		t.Fatalf("orderedObject entries order/length mutated: %+v", obj.Entries)
+	}
+
+	// Verify planReadmeEdit handles multiple rev: lines and shrinking version lengths via readmeRevAnyRe.
+	multiReadme := "  rev: v0.10.0\nother: text\n\trev:\tv0.10.0  \n"
+	gotReadme, err := planReadmeEdit(multiReadme, SemVer{0, 10, 0}, SemVer{1, 0, 0})
+	if err != nil {
+		t.Fatalf("planReadmeEdit(multi) failed: %v", err)
+	}
+	wantReadme := "  rev: v1.0.0\nother: text\n\trev:\tv1.0.0  \n"
+	if gotReadme != wantReadme {
+		t.Errorf("planReadmeEdit(multi) = %q, want %q", gotReadme, wantReadme)
+	}
 }
 
 func TestExplicitVersionAndNonIncreasingRejection(t *testing.T) {

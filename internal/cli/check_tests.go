@@ -222,8 +222,8 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 					UnsupportedTestFiles: report.UnsupportedTestFiles,
 				}
 				if scaffold {
-					stubs := testparity.RenderMissingTestStubs(report)
 					missingByFile := testparity.GroupMissingTestsByFile(report)
+					stubs := testparity.RenderMissingTestStubsFromGroups(missingByFile)
 					payload.ScaffoldMarkdown = &stubs
 					payload.MissingByFile = &missingByFile
 					if err := emitJSON(a.Stdout, payload); err != nil {
@@ -251,7 +251,8 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 			}
 
 			if scaffold {
-				stubs := testparity.RenderMissingTestStubs(report)
+				missingByFile := testparity.GroupMissingTestsByFile(report)
+				stubs := testparity.RenderMissingTestStubsFromGroups(missingByFile)
 				if stubs != "" {
 					fmt.Fprint(a.Stdout, sanitizeMultilineTerminalText(stubs))
 					if len(report.ParseErrors) > 0 || len(report.DocReaders) > 0 {

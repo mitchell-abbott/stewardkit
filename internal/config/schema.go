@@ -960,10 +960,19 @@ func (u *UserConfig) FlatItems() []KeyValue {
 	return items
 }
 
+// GitContext holds cached git repository detection results from DetectGitContext.
+type GitContext struct {
+	IsGitRepo             bool
+	InferredDefaultBranch string
+}
+
 // ResolvedConfig pairs an effective validated Config with its per-key provenance map.
+// GitContext is populated when git context was already detected during resolution
+// (Global and Excluded modes) and is nil in Project Mode where git detection is deferred.
 type ResolvedConfig struct {
-	Config  *Config
-	Sources map[string]string
+	Config     *Config
+	Sources    map[string]string
+	GitContext *GitContext `json:"-"`
 }
 
 // ValidateRelPath validates that value is a non-empty, normalized relative POSIX path

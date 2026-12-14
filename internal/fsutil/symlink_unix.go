@@ -28,8 +28,14 @@ func IsSymlinkOrJunction(path string) (bool, error) {
 	return isInfoSymlinkOrJunction(info), nil
 }
 
+// IsInfoSymlinkOrJunction reports whether an os.Lstat FileInfo describes a
+// symbolic link.
+func IsInfoSymlinkOrJunction(info os.FileInfo) bool {
+	return isInfoSymlinkOrJunction(info)
+}
+
 func isInfoSymlinkOrJunction(info os.FileInfo) bool {
-	return info.Mode()&os.ModeSymlink != 0
+	return info != nil && info.Mode()&os.ModeSymlink != 0
 }
 
 func isNotDirErr(err error) bool {

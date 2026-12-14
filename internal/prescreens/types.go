@@ -10,6 +10,7 @@
 package prescreens
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
@@ -62,6 +63,15 @@ type PrescreenFinding struct {
 	Line     *int   `json:"line"`
 	Summary  string `json:"summary"`
 	Snippet  string `json:"snippet"`
+}
+
+// MarshalJSON applies mandatory defense-in-depth secret redaction to Snippet so
+// direct json.Marshal callers cannot leak unredacted secrets when bypassing ToDict().
+func (f PrescreenFinding) MarshalJSON() ([]byte, error) {
+	type prescreenFindingAlias PrescreenFinding
+	out := prescreenFindingAlias(f)
+	out.Snippet = RedactSecretsInText(out.Snippet)
+	return json.Marshal(out)
 }
 
 // ToDict returns a JSON-compatible map matching Python `_serialize_prescreen_finding` 1:1,

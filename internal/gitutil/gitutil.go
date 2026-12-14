@@ -146,8 +146,8 @@ func RunGitWithLimits(ctx context.Context, dir string, maxStdout, maxStderr int6
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	gitArgs := make([]string, 0, len(args)+2)
-	gitArgs = append(gitArgs, "-C", dir)
+	gitArgs := make([]string, 0, len(args)+4)
+	gitArgs = append(gitArgs, "-C", dir, "-c", "core.fsmonitor=false")
 	gitArgs = append(gitArgs, args...)
 
 	cmd := exec.CommandContext(runCtx, "git", gitArgs...)
@@ -240,9 +240,25 @@ func InferDefaultBranch(ctx context.Context, dir string) (string, error) {
 		}
 	}
 
-	for _, candidate := range []string{"main", "master"} {
-		if _, err := RunGit(ctx, dir, "show-ref", "--verify", "--quiet", "refs/heads/"+candidate); err == nil {
-			return candidate, nil
+	if refsRes, err := RunGit(
+		ctx, dir,
+		"for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/master",
+	); err == nil {
+		hasMain := false
+		hasMaster := false
+		for _, line := range strings.Split(refsRes.Stdout, "\n") {
+			switch strings.TrimSpace(line) {
+			case "refs/heads/main":
+				hasMain = true
+			case "refs/heads/master":
+				hasMaster = true
+			}
+		}
+		if hasMain {
+			return "main", nil
+		}
+		if hasMaster {
+			return "master", nil
 		}
 	}
 
@@ -507,8 +523,8 @@ func DiffToWriter(ctx context.Context, dir, baseRef string, w io.Writer, exclude
 
 	diffRange := baseRef + "..HEAD"
 	diffArgs := buildDiffArgs(baseRef, excludePaths)
-	gitArgs := make([]string, 0, len(diffArgs)+2)
-	gitArgs = append(gitArgs, "-C", dir)
+	gitArgs := make([]string, 0, len(diffArgs)+4)
+	gitArgs = append(gitArgs, "-C", dir, "-c", "core.fsmonitor=false")
 	gitArgs = append(gitArgs, diffArgs...)
 
 	cmd := exec.CommandContext(runCtx, "git", gitArgs...)

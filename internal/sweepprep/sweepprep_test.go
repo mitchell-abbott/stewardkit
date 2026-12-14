@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
@@ -1425,33 +1426,227 @@ func TestSweepPrepGitErrDetailRedactsSecretsAndURLUserinfo(t *testing.T) {
 	atPass := "p@ss" + "word123"
 	shortPass := "pw12"
 
-	stderrMsg := gitErrDetail(gitutil.RunResult{
-		ExitCode: 128,
-		Stderr: "fatal: unable to access https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " +
-			"or https://user:" + atPass + "@github.com/org/repo.git " +
-			"or https://u:" + shortPass + "@gitlab.com/a/b.git with " + pat,
-	}, errors.New("exit status 128"))
+	stderrMsg := prescreens.FormatGitErrDetail(
+		errors.New("exit status 128"),
+		"fatal: unable to access https://alice@corp.com:"+emailPass+"@github.com/org/repo.git "+
+			"or https://user:"+atPass+"@github.com/org/repo.git "+
+			"or https://u:"+shortPass+"@gitlab.com/a/b.git with "+pat,
+	)
 
 	for _, secret := range []string{"alice@corp.com", emailPass, atPass, shortPass, pat} {
 		if strings.Contains(stderrMsg, secret) {
-			t.Fatalf("sweepprep.gitErrDetail leaked secret %q: %q", secret, stderrMsg)
+			t.Fatalf("prescreens.FormatGitErrDetail leaked secret %q: %q", secret, stderrMsg)
 		}
 	}
 	if strings.Count(stderrMsg, "https://***REDACTED***@github.com/org/repo.git") != 2 ||
 		!strings.Contains(stderrMsg, "https://***REDACTED***@gitlab.com/a/b.git") ||
 		!strings.Contains(stderrMsg, "ghp_***REDACTED***") {
-		t.Fatalf("unexpected redacted sweepprep.gitErrDetail output: %q", stderrMsg)
+		t.Fatalf("unexpected redacted prescreens.FormatGitErrDetail output: %q", stderrMsg)
 	}
 
-	errMsg := gitErrDetail(gitutil.RunResult{ExitCode: -1}, errors.Join(
+	errMsg := prescreens.FormatGitErrDetail(errors.Join(
 		context.DeadlineExceeded,
 		errors.New("https://alice@corp.com:"+emailPass+"@github.com/org/repo.git "+pat),
-	))
+	), "")
 	for _, secret := range []string{"alice@corp.com", emailPass, pat} {
 		if strings.Contains(errMsg, secret) {
-			t.Fatalf("sweepprep.gitErrDetail err branch leaked secret %q: %q", secret, errMsg)
+			t.Fatalf("prescreens.FormatGitErrDetail err branch leaked secret %q: %q", secret, errMsg)
 		}
 	}
+}
+
+func TestSanitizeAndTruncateTailUTF8SplitMultiByteBoundaries(t *testing.T) {
+	t.Run("split_multibyte_front_and_tail_boundaries", func(t *testing.T) {
+		// 4-byte emoji U+1F600 = F0 9F 98 80; 3-byte euro U+20AC = E2 82 AC.
+		// Simulate headDropped splitting U+1F600 so only its trailing 3 continuation
+		// bytes remain at the front, followed by ASCII + U+20AC + ASCII, and clamp
+		// maxBytes right inside the 3-byte U+20AC rune at the tail boundary.
+		raw := append([]byte{0x9F, 0x98, 0x80}, []byte("prefix-€-tail")...)
+		// After dropping the 3 front continuation bytes, decoded text is "prefix-€-tail" (15 bytes).
+		// Last 7 bytes start on the 2nd byte of '€' (0x82, 0xAC, "-tail").
+		got, trunc := sanitizeAndTruncateTailUTF8(raw, 7, false, true)
+		if !trunc {
+			t.Fatalf("expected truncated=true, got false")
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("output is not valid UTF-8: %q", got)
+		}
+		if strings.ContainsRune(got, '\uFFFD') {
+			t.Fatalf("unexpected replacement char in split-boundary output: %q", got)
+		}
+		if got != "-tail" {
+			t.Fatalf("got %q, want %q", got, "-tail")
+		}
+
+		// Also verify 4-byte rune split at tail boundary across 1, 2, and 3 continuation bytes.
+		fourByte := append([]byte{0x98, 0x80}, []byte("abc😀xyz")...)
+		for _, maxB := range []int{4, 5, 6} {
+			out, wasTrunc := sanitizeAndTruncateTailUTF8(fourByte, maxB, false, true)
+			if !wasTrunc || !utf8.ValidString(out) || strings.ContainsRune(out, '\uFFFD') || out != "xyz" {
+				t.Fatalf("maxBytes=%d: got (%q, trunc=%v), want (%q, trunc=true) with valid UTF-8", maxB, out, wasTrunc, "xyz")
+			}
+		}
+	})
+
+	t.Run("negative_maxbytes_and_tailbuffer_clamping", func(t *testing.T) {
+		got, trunc := sanitizeAndTruncateTailUTF8([]byte("hello"), -42, false, false)
+		if got != "" || !trunc {
+			t.Fatalf("negative maxBytes: got (%q, %v), want (\"\", true)", got, trunc)
+		}
+		gotEmpty, truncEmpty := sanitizeAndTruncateTailUTF8(nil, -1, false, false)
+		if gotEmpty != "" || truncEmpty {
+			t.Fatalf("negative maxBytes on empty input: got (%q, %v), want (\"\", false)", gotEmpty, truncEmpty)
+		}
+
+		// Inverted minKeep > maxKeep clamps to maxKeep cleanly.
+		tbInv := &tailBuffer{minKeep: 100, maxKeep: 16}
+		tbInv.writeChunk([]byte("0123456789abcdefXYZ"))
+		snap, _, headDropped := tbInv.snapshot()
+		if !headDropped || string(snap) != "3456789abcdefXYZ" {
+			t.Fatalf("inverted bounds tailBuffer: got (%q, headDropped=%v), want (\"3456789abcdefXYZ\", true)", string(snap), headDropped)
+		}
+
+		// Negative bounds clamp to 0 capacity with sticky headDropped.
+		tbNeg := &tailBuffer{minKeep: -10, maxKeep: -5}
+		tbNeg.writeChunk([]byte("dropped"))
+		snapNeg, _, headDroppedNeg := tbNeg.snapshot()
+		if !headDroppedNeg || len(snapNeg) != 0 {
+			t.Fatalf("negative bounds tailBuffer: got (%q, headDropped=%v), want (\"\", true)", string(snapNeg), headDroppedNeg)
+		}
+	})
+
+	t.Run("circular_ring_pem_cross_eviction_redaction", func(t *testing.T) {
+		keyLine := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9SUPERSECRETKEY\n"
+
+		// 1. Oversized PEM private key exceeding lookback window with footer in tail.
+		tb := &tailBuffer{minKeep: 256, maxKeep: 512}
+		tb.writeChunk([]byte("-----BEGIN " + "RSA PRIVATE KEY-----\n"))
+		for i := 0; i < 20; i++ {
+			tb.writeChunk([]byte(keyLine))
+		}
+		tb.writeChunk([]byte("-----END RSA PRIVATE KEY-----\nPASS: all tests ok\n"))
+
+		snap, _, headDropped, startsInPEM := tb.snapshotWithPEM()
+		if !headDropped || !startsInPEM {
+			t.Fatalf("oversized PEM: expected headDropped=true and startsInPEM=true, got %v/%v", headDropped, startsInPEM)
+		}
+		excerpt, _ := sanitizeAndTruncateTailUTF8WithPEM(snap, 512, false, headDropped, startsInPEM)
+		if strings.Contains(excerpt, "SUPERSECRETKEY") || strings.Contains(excerpt, "MIIEvQIBADAN") {
+			t.Fatalf("oversized PEM leaked key material: %q", excerpt)
+		}
+		if !strings.Contains(excerpt, "***REDACTED PEM KEY MATERIAL***") || !strings.Contains(excerpt, "PASS: all tests ok") {
+			t.Fatalf("oversized PEM missing redaction marker or trailing clean output: %q", excerpt)
+		}
+
+		// 2. Unterminated PEM private key exceeding lookback window (no footer).
+		tbUnterm := &tailBuffer{minKeep: 128, maxKeep: 256}
+		tbUnterm.writeChunk([]byte("-----BEGIN " + "PRIVATE KEY-----\n"))
+		for i := 0; i < 12; i++ {
+			tbUnterm.writeChunk([]byte(keyLine))
+		}
+		snapU, _, hdU, inPEMU := tbUnterm.snapshotWithPEM()
+		if !hdU || !inPEMU {
+			t.Fatalf("unterminated PEM: expected headDropped=true and startsInPEM=true, got %v/%v", hdU, inPEMU)
+		}
+		excerptU, _ := sanitizeAndTruncateTailUTF8WithPEM(snapU, 256, false, hdU, inPEMU)
+		if strings.Contains(excerptU, "SUPERSECRETKEY") || strings.Contains(excerptU, "MIIEvQIBADAN") {
+			t.Fatalf("unterminated PEM leaked key material: %q", excerptU)
+		}
+		if !strings.Contains(excerptU, "***REDACTED PEM KEY MATERIAL***") {
+			t.Fatalf("unterminated PEM missing redaction marker: %q", excerptU)
+		}
+
+		// 3. PEM header split right across the eviction-to-retained seam.
+		header := "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+		body := keyLine + "-----END RSA PRIVATE KEY-----\nCLEAN_AFTER_SEAM\n"
+		// Size capacity so exactly the second half of header + body fits in the ring.
+		half := 15
+		capSize := len(header) - half + len(body)
+		tbSplitH := &tailBuffer{minKeep: capSize, maxKeep: capSize}
+		tbSplitH.writeChunk([]byte(header + body))
+		snapH, _, hdH, inPEMH := tbSplitH.snapshotWithPEM()
+		if !hdH || !inPEMH {
+			t.Fatalf("split-header PEM: expected headDropped=true and startsInPEM=true, got %v/%v", hdH, inPEMH)
+		}
+		excerptH, _ := sanitizeAndTruncateTailUTF8WithPEM(snapH, capSize, false, hdH, inPEMH)
+		if strings.Contains(excerptH, "SUPERSECRETKEY") || !strings.Contains(excerptH, "CLEAN_AFTER_SEAM") {
+			t.Fatalf("split-header PEM redaction mismatch: %q", excerptH)
+		}
+
+		// 4. PEM footer split right across the eviction-to-retained seam preserves clean tail.
+		footer := "-----END RSA PRIVATE KEY-----\n"
+		after := "NORMAL_TEST_SUMMARY_OK\n"
+		footerSplit := 13
+		capF := len(footer) - footerSplit + len(after)
+		tbSplitF := &tailBuffer{minKeep: capF, maxKeep: capF}
+		tbSplitF.writeChunk([]byte(header + keyLine + footer + after))
+		snapF, _, hdF, inPEMF := tbSplitF.snapshotWithPEM()
+		if !hdF || inPEMF {
+			t.Fatalf("split-footer PEM: expected headDropped=true and startsInPEM=false, got %v/%v", hdF, inPEMF)
+		}
+		excerptF, _ := sanitizeAndTruncateTailUTF8WithPEM(snapF, capF, false, hdF, inPEMF)
+		if strings.Contains(excerptF, "SUPERSECRETKEY") || !strings.Contains(excerptF, "NORMAL_TEST_SUMMARY_OK") {
+			t.Fatalf("split-footer PEM mismatch: %q", excerptF)
+		}
+
+		// 5. Complete single-line PEM block evicted earlier must not falsely taint clean tail.
+		tbClosed := &tailBuffer{minKeep: 64, maxKeep: 64}
+		tbClosed.writeChunk([]byte("-----BEGIN " + "PRIVATE KEY----- MIIEsecret -----END PRIVATE KEY-----\n"))
+		tbClosed.writeChunk([]byte(strings.Repeat("clean output line\n", 8)))
+		snapC, _, hdC, inPEMC := tbClosed.snapshotWithPEM()
+		if !hdC || inPEMC {
+			t.Fatalf("closed evicted PEM: expected headDropped=true and startsInPEM=false, got %v/%v", hdC, inPEMC)
+		}
+		excerptC, _ := sanitizeAndTruncateTailUTF8WithPEM(snapC, 64, false, hdC, inPEMC)
+		if !strings.Contains(excerptC, "clean output line") {
+			t.Fatalf("closed evicted PEM falsely redacted clean output: %q", excerptC)
+		}
+	})
+
+	t.Run("run_opt_in_tests_sanitizes_command_at_construction", func(t *testing.T) {
+		tmp := t.TempDir()
+		pat := "ghp_" + strings.Repeat("Z9y8X7w6V5", 4)
+		pass := "Sup3rSecr3t!"
+		testCmd := "go version https://alice:" + pass + "@example.com/repo.git " + pat
+		cfg := &config.Config{}
+		res, chk, err := runOptInTests(context.Background(), tmp, cfg, &testCmd, 30)
+		if err != nil {
+			t.Fatalf("runOptInTests failed: %v", err)
+		}
+		joined := strings.Join(res.Command, " ")
+		for _, secret := range []string{pat, pass} {
+			if strings.Contains(joined, secret) {
+				t.Fatalf("TestRunResult.Command leaked secret %q at construction: %v", secret, res.Command)
+			}
+			if strings.Contains(chk.Detail, secret) {
+				t.Fatalf("test_suite CheckResult.Detail leaked secret %q: %q", secret, chk.Detail)
+			}
+		}
+	})
+
+	t.Run("render_precommit_unresolved_vs_unborn_base_sha", func(t *testing.T) {
+		mdUnresolved := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:    "project",
+			Branch:  "develop",
+			BaseRef: "main",
+			BaseSHA: "",
+			HeadSHA: strings.Repeat("a", 40),
+		})
+		if !strings.Contains(mdUnresolved, "**Base:** `main` at `(unresolved)`") {
+			t.Fatalf("expected (unresolved) base label when HeadSHA is non-empty, got:\n%s", mdUnresolved)
+		}
+
+		mdUnborn := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:    "project",
+			Branch:  "main",
+			BaseRef: "main",
+			BaseSHA: "",
+			HeadSHA: "",
+		})
+		if !strings.Contains(mdUnborn, "**Base:** `main` at `(unborn)`") || !strings.Contains(mdUnborn, "**HEAD:** `(unborn)`") {
+			t.Fatalf("expected (unborn) base and head labels when HeadSHA is empty, got:\n%s", mdUnborn)
+		}
+	})
 }
 
 func TestPrepareSweepPreCommitDirtyStagedUnstagedUntrackedAndPriorFindings(t *testing.T) {
@@ -1754,6 +1949,8 @@ func TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead(t *testing
 		runGitTest(t, repo, "init", "-b", "main")
 		writeFile(t, filepath.Join(repo, "staged.go"), "package main\n\nfunc HelloStaged() {}\n")
 		runGitTest(t, repo, "add", "staged.go")
+		// Add divergent unstaged edit on top of staged file (AM on unborn HEAD).
+		writeFile(t, filepath.Join(repo, "staged.go"), "package main\n\nfunc HelloStaged() {}\nfunc HelloUnstagedOnUnborn() {}\n")
 		writeFile(t, filepath.Join(repo, "untracked.go"), "package main\n\nfunc HelloUntracked() {}\n")
 
 		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
@@ -1770,8 +1967,14 @@ func TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead(t *testing
 		if rep.ZeroChangeExit {
 			t.Errorf("expected ZeroChangeExit=false on unborn HEAD with staged+untracked files")
 		}
-		if !strings.Contains(rep.DiffText, "HelloStaged") || !strings.Contains(rep.DiffText, "HelloUntracked") {
-			t.Errorf("expected both staged and untracked diffs on unborn HEAD, got:\n%s", rep.DiffText)
+		if !strings.Contains(rep.DiffText, "HelloStaged") ||
+			!strings.Contains(rep.DiffText, "HelloUnstagedOnUnborn") ||
+			!strings.Contains(rep.DiffText, "HelloUntracked") {
+			t.Errorf("expected staged, unstaged AM, and untracked diffs on unborn HEAD, got:\n%s", rep.DiffText)
+		}
+		if !strings.Contains(rep.DiffStat, "# Unstaged Working-Tree Diff (index -> worktree)") ||
+			strings.Count(rep.DiffStat, "staged.go") < 2 {
+			t.Errorf("expected matching unstaged diff stat alongside staged stat on unborn HEAD AM, got:\n%s", rep.DiffStat)
 		}
 	})
 }

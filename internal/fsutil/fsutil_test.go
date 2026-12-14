@@ -21,6 +21,12 @@ func TestIsSymlinkOrJunction(t *testing.T) {
 	if got, err := IsSymlinkOrJunction(regular); err != nil || got {
 		t.Fatalf("IsSymlinkOrJunction(regular) = (%v, %v), want (false, nil)", got, err)
 	}
+	if IsInfoSymlinkOrJunction(nil) {
+		t.Fatal("IsInfoSymlinkOrJunction(nil) = true, want false")
+	}
+	if regInfo, err := os.Lstat(regular); err != nil || IsInfoSymlinkOrJunction(regInfo) {
+		t.Fatalf("IsInfoSymlinkOrJunction(regular) = true (err=%v), want false", err)
+	}
 
 	missing := filepath.Join(tmp, "does-not-exist.txt")
 	if got, err := IsSymlinkOrJunction(missing); err != nil || got {
@@ -33,6 +39,9 @@ func TestIsSymlinkOrJunction(t *testing.T) {
 	}
 	if got, err := IsSymlinkOrJunction(link); err != nil || !got {
 		t.Fatalf("IsSymlinkOrJunction(link) = (%v, %v), want (true, nil)", got, err)
+	}
+	if linkInfo, err := os.Lstat(link); err != nil || !IsInfoSymlinkOrJunction(linkInfo) {
+		t.Fatalf("IsInfoSymlinkOrJunction(link) = false (err=%v), want true", err)
 	}
 
 	dangling := filepath.Join(tmp, "dangling.txt")

@@ -34,6 +34,8 @@ func TestIsNonReleasablePathClassification(t *testing.T) {
 		`.\scripts\bump_version.py`,
 		"/docs/nits/cli.md",
 		"./.github/workflows/ci.yml",
+		"tools/..foo",
+		"tools/foo..",
 	}
 	for _, p := range nonReleasableCases {
 		if !IsNonReleasablePath(p) {
@@ -80,6 +82,9 @@ func TestIsNonReleasablePathClassification(t *testing.T) {
 		"subdir/CONTRIBUTING.md",
 		".github/../cmd/stewardkit/main.go",
 		"tools/../internal/cli/root.go",
+		"..",
+		"../tools/a.go",
+		"tools/..",
 	}
 	for _, p := range releasableCases {
 		if IsNonReleasablePath(p) {

@@ -1001,6 +1001,12 @@ func writeTestTarGz(t *testing.T, archivePath string, members []string) {
 	if err != nil {
 		t.Fatalf("create %s: %v", archivePath, err)
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 	gw := gzip.NewWriter(f)
 	tw := tar.NewWriter(gw)
 
@@ -1024,6 +1030,7 @@ func writeTestTarGz(t *testing.T, archivePath string, members []string) {
 	if err := gw.Close(); err != nil {
 		t.Fatalf("close gzip: %v", err)
 	}
+	closed = true
 	if err := f.Close(); err != nil {
 		t.Fatalf("close archive file: %v", err)
 	}

@@ -259,9 +259,22 @@ func TestResolveSafeExecutable_SymlinkContainment(t *testing.T) {
 		t.Errorf("dir symlink to gitToplevel should be refused, got %q", got)
 	}
 
-	// In-repo dir symlink pointing out to safeBin refused
+	// In-repo dir symlink pointing out to safeBin refused (including trailing slash
+	// through a symlink alias of cwdRepo so filepath.Dir(filepath.Clean(cleaned))
+	// resolves the true blocked parent directory).
 	if got := ResolveSafeExecutable("gh", cwdRepo, nil, "posix", map[string]string{"PATH": repoLinkOut}); got != "" {
 		t.Errorf("in-repo dir symlink pointing out should be refused, got %q", got)
+	}
+	cwdAlias := filepath.Join(tmp, "cwd_alias")
+	if err := os.Symlink(cwdRepo, cwdAlias); err != nil {
+		t.Fatalf("symlink cwdAlias: %v", err)
+	}
+	aliasedLinkOutTrailing := filepath.Join(cwdAlias, "link_out") + string(os.PathSeparator)
+	if got := ResolveSafeExecutable("gh", cwdRepo, nil, "posix", map[string]string{"PATH": aliasedLinkOutTrailing}); got != "" {
+		t.Errorf("trailing-slash aliased in-repo dir symlink should be refused, got %q", got)
+	}
+	if got := ResolveSafeExecutable("gh", cwdRepo, nil, "nt", map[string]string{"PATH": aliasedLinkOutTrailing}); got != "" {
+		t.Errorf("NT trailing-slash aliased in-repo dir symlink should be refused, got %q", got)
 	}
 
 	// Fallthrough after blocked symlinks resolves safeBin
@@ -421,4 +434,18 @@ func TestResolveSafeExecutable_WindowsPATHEXTAndPOSIXExecBit(t *testing.T) {
 	if got := ResolveSafeExecutable("gh", tmp+"/other", nil, "nt", map[string]string{"PATH": ""}); got != "" {
 		t.Errorf("empty PATH should return empty, got %q", got)
 	}
+
+	// nil env uses os.LookupEnv directly for PATH (and PATHEXT on NT).
+	t.Run("nil env uses process environment", func(t *testing.T) {
+		t.Setenv("PATH", safeBin)
+		t.Setenv("PATHEXT", ".CMD")
+		if runtime.GOOS != "windows" {
+			if got := ResolveSafeExecutable("gh", tmp+"/other", nil, "posix", nil); got != resolvedSafeGh {
+				t.Errorf("nil env POSIX: got %q, want %q", got, resolvedSafeGh)
+			}
+		}
+		if got := ResolveSafeExecutable("gh", tmp+"/other", nil, "nt", nil); got != resolvedSafeCmd {
+			t.Errorf("nil env NT: got %q, want %q", got, resolvedSafeCmd)
+		}
+	})
 }

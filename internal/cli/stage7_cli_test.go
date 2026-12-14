@@ -867,6 +867,27 @@ func TestStage7SweepPrepPreCommitCLI(t *testing.T) {
 	if code != 1 || !strings.Contains(exclJSON, `"ok": false`) || !strings.Contains(strings.ToLower(exclJSON), "excluded") {
 		t.Errorf("excluded mode sweep-prep --pre-commit expected exit 1 excluded JSON error, got code=%d out=%q", code, exclJSON)
 	}
+
+	// 6. Unresolved configured default base ref with non-empty HEAD labels base as "unresolved" (not "unborn").
+	unresHome := makeTempDirResolved(t)
+	unresRepo := filepath.Join(makeTempDirResolved(t), "precommit_unresolved_base_repo")
+	initGitFixture(t, unresRepo, "develop")
+	writeFixtureFile(t, unresRepo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n\n[stewardkit.git]\ndefault_branch = \"nonexistent-base\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n")
+	writeFixtureFile(t, unresRepo, "app.go", "package app\n\nfunc V() int { return 1 }\n")
+	runGitFixture(t, unresRepo, "add", ".")
+	runGitFixture(t, unresRepo, "commit", "-m", "init develop")
+	writeFixtureFile(t, unresRepo, "app.go", "package app\n\nfunc V() int { return 2 }\n")
+
+	code, unresHuman, unresErr := runCLI(t, nil, "sweep-prep", unresRepo, "--pre-commit", "--skip-checks", "--home", unresHome)
+	if code != 0 {
+		t.Fatalf("sweep-prep --pre-commit with unresolved base failed: code=%d out=%s err=%s", code, unresHuman, unresErr)
+	}
+	if !strings.Contains(unresHuman, "nonexistent-base (unresolved)") {
+		t.Errorf("expected human output to label missing base ref with non-empty HEAD as unresolved, got:\n%s", unresHuman)
+	}
+	if strings.Contains(unresHuman, "nonexistent-base (unborn)") {
+		t.Errorf("did not expect (unborn) label when HEAD is non-empty:\n%s", unresHuman)
+	}
 }
 
 func TestStage7SweepPrepHumanCheckDetailAndQuerySecretRedaction(t *testing.T) {

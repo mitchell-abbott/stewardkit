@@ -44,6 +44,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          host_goos="$(go env GOOS)"
+          host_goarch="$(go env GOARCH)"
           for target in \
             darwin/arm64 \
             darwin/amd64 \
@@ -62,7 +64,11 @@ jobs:
             out_bin="${RUNNER_TEMP}/stewardkit-${goos}-${goarch}${ext}"
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -o "$out_bin" ./cmd/stewardkit
             test -s "$out_bin"
-            rm -f "$out_bin"
+            if [ "$goos" = "$host_goos" ] && [ "$goarch" = "$host_goarch" ]; then
+              mv -f "$out_bin" "${RUNNER_TEMP}/stewardkit"
+            else
+              rm -f "$out_bin"
+            fi
           done
 
       - name: Check version consistency
@@ -91,7 +97,11 @@ jobs:
           SMOKE_ROOT="${RUNNER_TEMP}/smoke"
           trap 'rm -rf "$SMOKE_ROOT" "$BIN"' EXIT
 
-          CGO_ENABLED=0 go build -trimpath -o "$BIN" ./cmd/stewardkit
+          if [ ! -L "$BIN" ] && [ -f "$BIN" ] && [ -x "$BIN" ] && [ -s "$BIN" ]; then
+            echo "Reusing pre-built static binary at ${BIN}."
+          else
+            CGO_ENABLED=0 go build -trimpath -o "$BIN" ./cmd/stewardkit
+          fi
 
           "$BIN" check-tests --json
           "$BIN" sync --check --json

@@ -151,7 +151,7 @@ func HashDistArchives(distDir, version string) (map[string]string, error) {
 			return nil, fmt.Errorf("archive %s must be a regular non-symlink file", name)
 		}
 
-		f, err := fsutil.OpenInRoot(resolvedDist, name)
+		f, err := rootHandle.Open(name)
 		if err != nil {
 			return nil, fmt.Errorf("open archive %s: %w", name, err)
 		}
@@ -159,6 +159,14 @@ func HashDistArchives(distDir, version string) (map[string]string, error) {
 		if statErr != nil {
 			_ = f.Close()
 			return nil, fmt.Errorf("fstat archive %s: %w", name, statErr)
+		}
+		if !finfo.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, fmt.Errorf("archive %s must be a regular non-symlink file", name)
+		}
+		if !os.SameFile(linfo, finfo) {
+			_ = f.Close()
+			return nil, fmt.Errorf("archive %s changed during open", name)
 		}
 		if finfo.Size() == 0 {
 			_ = f.Close()
@@ -265,7 +273,7 @@ func RenderHomebrewFormula(version, repo string, digests map[string]string) (str
 	fmt.Fprintf(&b, "    assert_equal \"stewardkit #{version}\", shell_output(\"#{bin}/stewardkit --version\").strip\n")
 	fmt.Fprintf(&b, "    home_dir = testpath/\"home\"\n")
 	fmt.Fprintf(&b, "    home_dir.mkpath\n")
-	fmt.Fprintf(&b, "    output = shell_output(\"#{bin}/stewardkit config --home #{home_dir} --json\")\n")
+	fmt.Fprintf(&b, "    output = shell_output(\"#{bin}/stewardkit config --home \\\"#{home_dir}\\\" --json\")\n")
 	fmt.Fprintf(&b, "    assert_match '\"mode\": \"global\"', output\n")
 	fmt.Fprintf(&b, "    assert_match '\"profile\": \"standard\"', output\n")
 	fmt.Fprintf(&b, "  end\n")

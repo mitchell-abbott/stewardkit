@@ -1,6 +1,6 @@
 //go:build windows
 
-package delivery
+package testparsers
 
 import (
 	"os"
@@ -8,6 +8,9 @@ import (
 )
 
 func isInfoSymlinkOrJunction(info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return true
 	}
@@ -17,4 +20,8 @@ func isInfoSymlinkOrJunction(info os.FileInfo) bool {
 		}
 	}
 	return false
+}
+
+func openFileInRootNonBlocking(r *os.Root, name string) (*os.File, error) {
+	return r.Open(name)
 }

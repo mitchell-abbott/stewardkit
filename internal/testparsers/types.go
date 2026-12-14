@@ -4,7 +4,12 @@
 package testparsers
 
 import (
+	"fmt"
+	"io"
+	"os"
+	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 )
@@ -72,9 +77,13 @@ type LanguageAdapter struct {
 // suite/class/module scopes in O(1) time per push and materializes the full
 // scope path only on demand (for example, when disambiguating duplicate test titles).
 type ScopeNode struct {
-	Parent         *ScopeNode
-	Name           string
-	Depth          int
+	Parent *ScopeNode
+	Name   string
+	// Depth is the 1-based length of the scope chain ending at this node.
+	// Maintained automatically by PushScope.
+	Depth int
+	// TotalNameBytes is the cumulative byte length of Name across all nodes
+	// from the root through this node. Maintained automatically by PushScope.
 	TotalNameBytes int
 }
 
@@ -98,12 +107,28 @@ func PushScope(parent *ScopeNode, name string) *ScopeNode {
 // Path materializes the root-to-leaf scope names on demand.
 // Returns nil when s is nil.
 func (s *ScopeNode) Path() []string {
+	if s == nil {
+		return nil
+	}
+	if s.Depth > 0 {
+		parts := make([]string, s.Depth)
+		idx := s.Depth
+		cur := s
+		for cur != nil && idx > 0 {
+			idx--
+			parts[idx] = cur.Name
+			cur = cur.Parent
+		}
+		if cur == nil {
+			if idx == 0 {
+				return parts
+			}
+			return parts[idx:]
+		}
+	}
 	depth := 0
 	for cur := s; cur != nil; cur = cur.Parent {
 		depth++
-	}
-	if depth == 0 {
-		return nil
 	}
 	parts := make([]string, depth)
 	for cur := s; cur != nil; cur = cur.Parent {
@@ -146,6 +171,13 @@ func (s *ScopeNode) JoinCached(sep string, cache map[*ScopeNode]string) string {
 	if cache != nil {
 		if cached, ok := cache[s]; ok {
 			return cached
+		}
+		if s.Parent != nil {
+			if parentJoined, ok := cache[s.Parent]; ok {
+				joined := parentJoined + sep + s.Name
+				cache[s] = joined
+				return joined
+			}
 		}
 	}
 	joined := s.Join(sep)
@@ -246,6 +278,254 @@ func ReadTestFileInRootBounded(root, relPath string, maxBytes int64) (string, er
 		return "", err
 	}
 	return normalizeTestSource(raw), nil
+}
+
+// ReadRegularUTF8InOpenRoot reads a regular UTF-8 file strictly inside an
+// already-open os.Root handle up to maxBytes without following symlinks or
+// junctions and without blocking on FIFOs. Unlike ReadTestFileInOpenRoot, it
+// returns the raw validated UTF-8 text without BOM/line-ending normalization.
+func ReadRegularUTF8InOpenRoot(rootHandle *os.Root, relPath, displayPath string, maxBytes int64) (string, error) {
+	if rootHandle == nil {
+		return "", fmt.Errorf("%w: nil root handle", fsutil.ErrInvalidPath)
+	}
+	if maxBytes < 0 {
+		return "", fmt.Errorf("maxBytes must be non-negative (got %d)", maxBytes)
+	}
+	if displayPath == "" {
+		displayPath = relPath
+	}
+	if relPath == "" || strings.ContainsRune(relPath, 0) {
+		return "", fmt.Errorf("%w: %s", fsutil.ErrInvalidPath, displayPath)
+	}
+	if strings.HasSuffix(relPath, "/") || (runtime.GOOS == "windows" && strings.HasSuffix(relPath, `\`)) {
+		return "", fmt.Errorf("%w: %s", fsutil.ErrInvalidPath, displayPath)
+	}
+	if fsutil.IsAnchoredPath(relPath) {
+		return "", fmt.Errorf("%w: %s", fsutil.ErrPathEscapesRoot, displayPath)
+	}
+
+	var parts []string
+	start := 0
+	for i := 0; i < len(relPath); i++ {
+		if relPath[i] == '/' || (runtime.GOOS == "windows" && relPath[i] == '\\') {
+			if i > start {
+				seg := relPath[start:i]
+				if seg != "." {
+					parts = append(parts, seg)
+				}
+			}
+			start = i + 1
+		}
+	}
+	if start < len(relPath) {
+		seg := relPath[start:]
+		if seg != "." {
+			parts = append(parts, seg)
+		}
+	}
+	if len(parts) == 0 {
+		return "", fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, displayPath)
+	}
+
+	lastDotDot := -1
+	for i, part := range parts {
+		if part == ".." {
+			lastDotDot = i
+		}
+	}
+
+	rootStack := []*os.Root{rootHandle}
+	ownsStack := []bool{false}
+	closeOwned := func() {
+		for i := len(rootStack) - 1; i >= 0; i-- {
+			if ownsStack[i] {
+				_ = rootStack[i].Close()
+			}
+		}
+		rootStack = nil
+		ownsStack = nil
+	}
+	defer closeOwned()
+
+	for i, part := range parts {
+		isLast := i == len(parts)-1
+		if part == ".." {
+			if len(rootStack) <= 1 {
+				return "", fmt.Errorf("%w: %s", fsutil.ErrPathEscapesRoot, displayPath)
+			}
+			top := len(rootStack) - 1
+			if ownsStack[top] {
+				_ = rootStack[top].Close()
+			}
+			rootStack = rootStack[:top]
+			ownsStack = ownsStack[:top]
+			if isLast {
+				return "", fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, displayPath)
+			}
+			continue
+		}
+
+		curRoot := rootStack[len(rootStack)-1]
+		linfo, lstatErr := curRoot.Lstat(part)
+		if lstatErr != nil {
+			return "", lstatErr
+		}
+		if isInfoSymlinkOrJunction(linfo) {
+			return "", fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, displayPath)
+		}
+
+		if !isLast {
+			if !linfo.IsDir() {
+				return "", fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, displayPath)
+			}
+			nextRoot, openErr := curRoot.OpenRoot(part)
+			if openErr != nil {
+				return "", openErr
+			}
+			nextInfo, statErr := nextRoot.Stat(".")
+			if statErr != nil {
+				_ = nextRoot.Close()
+				return "", statErr
+			}
+			if !nextInfo.IsDir() || !os.SameFile(linfo, nextInfo) {
+				_ = nextRoot.Close()
+				return "", fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, displayPath)
+			}
+			if i < lastDotDot {
+				rootStack = append(rootStack, nextRoot)
+				ownsStack = append(ownsStack, true)
+			} else {
+				closeOwned()
+				rootStack = []*os.Root{nextRoot}
+				ownsStack = []bool{true}
+			}
+			continue
+		}
+
+		if !linfo.Mode().IsRegular() {
+			return "", fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, displayPath)
+		}
+		if linfo.Size() > maxBytes {
+			return "", &fsutil.FileTooLargeError{Path: displayPath, MaxBytes: maxBytes}
+		}
+		f, openErr := openFileInRootNonBlocking(curRoot, part)
+		if openErr != nil {
+			return "", openErr
+		}
+		finfo, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return "", statErr
+		}
+		if isInfoSymlinkOrJunction(finfo) || !os.SameFile(linfo, finfo) {
+			_ = f.Close()
+			return "", fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, displayPath)
+		}
+		if !finfo.Mode().IsRegular() {
+			_ = f.Close()
+			return "", fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, displayPath)
+		}
+		if finfo.Size() > maxBytes {
+			_ = f.Close()
+			return "", &fsutil.FileTooLargeError{Path: displayPath, MaxBytes: maxBytes}
+		}
+
+		data, readErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		_ = f.Close()
+		if readErr != nil {
+			return "", readErr
+		}
+		if int64(len(data)) > maxBytes {
+			return "", &fsutil.FileTooLargeError{Path: displayPath, MaxBytes: maxBytes}
+		}
+		if !utf8.Valid(data) {
+			return "", fmt.Errorf("%w: %s", fsutil.ErrInvalidUTF8, displayPath)
+		}
+		return string(data), nil
+	}
+
+	return "", fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, displayPath)
+}
+
+// ReadTestFileInOpenRoot reads a regular UTF-8 test file strictly inside an
+// already-open os.Root handle up to MaxParserReadBytes without following
+// symlinks or junctions, strips an optional leading UTF-8 BOM, and normalizes
+// CRLF/CR line endings to LF.
+func ReadTestFileInOpenRoot(rootHandle *os.Root, relPath string) (string, error) {
+	return ReadTestFileInOpenRootBounded(rootHandle, relPath, MaxParserReadBytes)
+}
+
+// ReadTestFileInOpenRootBounded reads a regular UTF-8 test file strictly inside
+// an already-open os.Root handle up to maxBytes without following symlinks or
+// junctions, strips an optional leading UTF-8 BOM, and normalizes CRLF/CR line
+// endings to LF.
+func ReadTestFileInOpenRootBounded(rootHandle *os.Root, relPath string, maxBytes int64) (string, error) {
+	raw, err := ReadRegularUTF8InOpenRoot(rootHandle, relPath, relPath, maxBytes)
+	if err != nil {
+		return "", err
+	}
+	return normalizeTestSource(raw), nil
+}
+
+// preSizeTokensCap estimates an initial token slice capacity from source length
+// while bounding upfront allocation on large single-literal or comment files.
+func preSizeTokensCap(srcLen int) int {
+	if srcLen <= 0 {
+		return 0
+	}
+	const maxInitialCap = 16384
+	est := srcLen/8 + 16
+	if est > maxInitialCap {
+		return maxInitialCap
+	}
+	return est
+}
+
+// findByteThenRun returns the index in s of the first occurrence of first
+// immediately followed by runCount consecutive runByte bytes (and trailing byte
+// last when hasLast is true), or -1 if not found. Runs in O(len(s)) time when
+// first != runByte with zero heap allocations.
+func findByteThenRun(s string, first, runByte byte, runCount int, last byte, hasLast bool) int {
+	tailLen := runCount
+	if hasLast {
+		tailLen++
+	}
+	n := len(s)
+	pos := 0
+	for pos+1+tailLen <= n {
+		rel := strings.IndexByte(s[pos:], first)
+		if rel < 0 {
+			return -1
+		}
+		idx := pos + rel
+		if idx+1+tailLen > n {
+			return -1
+		}
+		mismatch := -1
+		for k := 0; k < runCount; k++ {
+			if s[idx+1+k] != runByte {
+				mismatch = k
+				break
+			}
+		}
+		if mismatch >= 0 {
+			if first != runByte {
+				pos = idx + 1 + mismatch
+			} else {
+				pos = idx + 1
+			}
+			continue
+		}
+		if !hasLast || s[idx+1+runCount] == last {
+			return idx
+		}
+		if first != runByte {
+			pos = idx + 1 + runCount
+		} else {
+			pos = idx + 1
+		}
+	}
+	return -1
 }
 
 func normalizeTestSource(raw string) string {

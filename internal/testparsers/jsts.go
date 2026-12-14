@@ -278,7 +278,7 @@ func jsCanStartRegex(tokens []Token) bool {
 }
 
 func jsTokenize(source string) []Token {
-	var tokens []Token
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	i := 0
 	n := len(source)
 	// Lazy 2-state memoization for failed speculative regex scans:

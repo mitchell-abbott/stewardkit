@@ -314,7 +314,8 @@ main() {
   fi
   command -v tar >/dev/null 2>&1 || die "tar is required to extract ${ARCHIVE}"
 
-  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stewardkit-install.XXXXXX")"
+  _tmp_base="${TMPDIR:-/tmp}"
+  TMP_DIR="$(mktemp -d "${_tmp_base%/}/stewardkit-install.XXXXXX")"
 
   printf 'Downloading stewardkit %s (%s/%s)...\n' "$TAG" "$OS" "$OS_ARCH"
   http_download_file "$ARCHIVE_URL" "${TMP_DIR}/${ARCHIVE}" 120 || die "failed to download ${ARCHIVE_URL}"

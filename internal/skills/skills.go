@@ -860,6 +860,14 @@ type skillAccumulator struct {
 
 // DiscoverSkills discovers installed specialist skills across configured coding harnesses.
 func DiscoverSkills(ctx context.Context, opts DiscoverOptions) (*SkillsInventory, error) {
+	return discoverSkillsWithConfig(ctx, opts, nil)
+}
+
+func discoverSkillsWithConfig(
+	ctx context.Context,
+	opts DiscoverOptions,
+	preResolvedCfg *config.Config,
+) (*SkillsInventory, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -869,7 +877,12 @@ func DiscoverSkills(ctx context.Context, opts DiscoverOptions) (*SkillsInventory
 	orchestrationMode := "auto"
 	var cfgHarnesses []string
 
-	if opts.RepoRoot != "" {
+	if preResolvedCfg != nil {
+		requireSpecialistSkills = preResolvedCfg.RequireSpecialistSkills
+		recommendedCatalog = preResolvedCfg.RecommendedSpecialistCatalog
+		orchestrationMode = preResolvedCfg.OrchestrationMode
+		cfgHarnesses = preResolvedCfg.Harnesses
+	} else if opts.RepoRoot != "" {
 		expanded, err := config.ExpandUser(opts.RepoRoot)
 		if err != nil {
 			return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", opts.RepoRoot, err)

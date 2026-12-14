@@ -1288,6 +1288,22 @@ func checkSpecialists(
 	managed := managedSkillNameSet(kitRoot)
 	foundByHarness := make(map[string]map[string]bool)
 	var harnessOrder []string
+	dirCache := make(map[string]map[string]bool)
+	lookupDirSkills := func(sdir string) map[string]bool {
+		key := filepath.Clean(sdir)
+		if resolved, rerr := fsutil.ResolvePathStrictCycles(sdir); rerr == nil {
+			key = resolved
+		}
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if cached, ok := dirCache[key]; ok {
+			return cached
+		}
+		discovered := discoverSpecialistSkills(sdir, managed)
+		dirCache[key] = discovered
+		return discovered
+	}
 
 	for _, harness := range cfg.Harnesses {
 		spec, ok := harnesses.Lookup(harness)
@@ -1299,7 +1315,7 @@ func checkSpecialists(
 			continue
 		}
 		for _, sdir := range paths.SpecialistSkillDirs {
-			skillsInDir := discoverSpecialistSkills(sdir, managed)
+			skillsInDir := lookupDirSkills(sdir)
 			if len(skillsInDir) > 0 {
 				bucket, exists := foundByHarness[harness]
 				if !exists {
@@ -1582,50 +1598,45 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		}
 	}
 
+	_, localLerr := os.Lstat(filepath.Join(root, config.LocalConfigFilename))
+	localMissing := errors.Is(localLerr, os.ErrNotExist)
+
 	if sharedCfg != nil {
 		loadedCfg = sharedCfg
-		baseCfg := sharedCfg
-		if userConfigLoaded {
-			if uBase, berr := config.Load(ctx, root, config.LoadOptions{
-				DisableLocal: true,
-				DisableUser:  false,
+		if !userConfigLoaded && localMissing {
+			effectiveCfg = sharedCfg
+		} else {
+			merged, merr := config.Load(ctx, root, config.LoadOptions{
+				DisableLocal: localMissing,
+				DisableUser:  !userConfigLoaded,
 				HomeDir:      home,
 				Env:          opts.Env,
 				Platform:     opts.Platform,
-			}); berr == nil {
-				baseCfg = uBase
+			})
+			if merr != nil {
+				localConfigError = merr.Error()
+				baseCfg := sharedCfg
+				if userConfigLoaded {
+					if uBase, berr := config.Load(ctx, root, config.LoadOptions{
+						DisableLocal: true,
+						DisableUser:  false,
+						HomeDir:      home,
+						Env:          opts.Env,
+						Platform:     opts.Platform,
+					}); berr == nil {
+						baseCfg = uBase
+					}
+				}
+				effectiveCfg = baseCfg
+			} else {
+				effectiveCfg = merged
+				localOverrides = slices.Clone(merged.LocalOverrides)
 			}
-		}
-		merged, merr := config.Load(ctx, root, config.LoadOptions{
-			DisableLocal: false,
-			DisableUser:  !userConfigLoaded,
-			HomeDir:      home,
-			Env:          opts.Env,
-			Platform:     opts.Platform,
-		})
-		if merr != nil {
-			localConfigError = merr.Error()
-			effectiveCfg = baseCfg
-		} else {
-			effectiveCfg = merged
-			localOverrides = slices.Clone(merged.LocalOverrides)
 		}
 	} else if sharedConfigError == "" {
 		// Global / Excluded Mode: .stewardkit.toml is absent.
-		baseCfg, berr := config.Load(ctx, root, config.LoadOptions{
-			DisableLocal: true,
-			DisableUser:  !userConfigLoaded,
-			HomeDir:      home,
-			Env:          opts.Env,
-			Platform:     opts.Platform,
-		})
-		if berr != nil {
-			fallback, _ := config.DefaultConfigForProfile("standard")
-			fallback.Mode = config.ModeGlobal
-			baseCfg = fallback
-		}
 		merged, merr := config.Load(ctx, root, config.LoadOptions{
-			DisableLocal: false,
+			DisableLocal: localMissing,
 			DisableUser:  !userConfigLoaded,
 			HomeDir:      home,
 			Env:          opts.Env,
@@ -1633,6 +1644,18 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		})
 		if merr != nil {
 			localConfigError = merr.Error()
+			baseCfg, berr := config.Load(ctx, root, config.LoadOptions{
+				DisableLocal: true,
+				DisableUser:  !userConfigLoaded,
+				HomeDir:      home,
+				Env:          opts.Env,
+				Platform:     opts.Platform,
+			})
+			if berr != nil {
+				fallback, _ := config.DefaultConfigForProfile("standard")
+				fallback.Mode = config.ModeGlobal
+				baseCfg = fallback
+			}
 			effectiveCfg = baseCfg
 		} else {
 			effectiveCfg = merged

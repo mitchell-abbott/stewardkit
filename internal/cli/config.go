@@ -72,7 +72,14 @@ func (a *App) newConfigCommand() *cobra.Command {
 				return a.emitError("config", err, asJSON)
 			}
 
-			isGitRepo, inferredDefaultBranch := config.DetectGitContext(ctx, repo)
+			var isGitRepo bool
+			var inferredDefaultBranch string
+			if resolved.GitContext != nil {
+				isGitRepo = resolved.GitContext.IsGitRepo
+				inferredDefaultBranch = resolved.GitContext.InferredDefaultBranch
+			} else {
+				isGitRepo, inferredDefaultBranch = config.DetectGitContext(ctx, repo)
+			}
 
 			var extState *string
 			if cfg.Mode == config.ModeGlobal && cfg.Projectless.StateMode == "external" {

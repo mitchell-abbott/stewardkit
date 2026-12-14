@@ -1050,4 +1050,34 @@ func TestAdversarialWildcardsAndReDoSLinearTime(t *testing.T) {
 	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
 		t.Fatalf("CompanionFormatNamesForPath(deepRel) took %v, want <50ms", elapsed)
 	}
+
+	// 5. matchCOBOLLinearSearch iterates match-by-match and stops on first non-ALL match.
+	cobolEarlyHit := "SEARCH TBL-1 " + strings.Repeat("SEARCH ALL TBL-2 ", 20_000)
+	t0 = time.Now()
+	if !matchCOBOLLinearSearch(cobolEarlyHit) {
+		t.Fatalf("expected matchCOBOLLinearSearch early hit to return true")
+	}
+	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
+		t.Fatalf("matchCOBOLLinearSearch early hit took %v, want <50ms", elapsed)
+	}
+	cobolLateHit := strings.Repeat("SEARCH ALL TBL-2 ", 5_000) + "SEARCH TBL-3"
+	if !matchCOBOLLinearSearch(cobolLateHit) {
+		t.Fatalf("expected matchCOBOLLinearSearch late hit to return true")
+	}
+	if matchCOBOLLinearSearch(strings.Repeat("SEARCH ALL TBL-2 ", 5_000)) {
+		t.Fatalf("expected matchCOBOLLinearSearch all-binary line to return false")
+	}
+
+	// 6. Split HunkRulesForPath / PrescreenRulesForPath match RulesForPath across ext and glob paths.
+	for _, samplePath := range []string{"", "web/page.html", "Dockerfile", "res/layout/main.xml", "tsconfig.json", "app/main.go"} {
+		wantH, wantP := RulesForPath(samplePath)
+		gotH := HunkRulesForPath(samplePath)
+		gotP := PrescreenRulesForPath(samplePath)
+		if len(gotH) != len(wantH) {
+			t.Errorf("HunkRulesForPath(%q) len = %d, want %d", samplePath, len(gotH), len(wantH))
+		}
+		if len(gotP) != len(wantP) {
+			t.Errorf("PrescreenRulesForPath(%q) len = %d, want %d", samplePath, len(gotP), len(wantP))
+		}
+	}
 }

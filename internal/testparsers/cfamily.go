@@ -555,14 +555,14 @@ func cfFindCloseBacktickOnLine(source string, openPos int, st *cfLexerState) (in
 	n := len(source)
 	for j := openPos + 1; j < n; j++ {
 		c := source[j]
-		if c == '`' {
-			return j, true
-		}
-		if c == '\n' {
+		if c == '\n' || c == '\r' {
 			if st != nil {
 				st.noCloseBacktickUntil = j
 			}
 			return -1, false
+		}
+		if c == '`' {
+			return j, true
 		}
 	}
 	if st != nil {
@@ -1663,7 +1663,7 @@ func TokenizeCFamily(source string, config *LexerConfig) []Token {
 	if config != nil {
 		cfg = *config
 	}
-	var tokens []Token
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	i := 0
 	n := len(source)
 	line := 1

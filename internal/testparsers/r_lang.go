@@ -52,16 +52,16 @@ func rlangTryRawString(source string, start int) (int, string, int, bool) {
 		return 0, "", 0, false
 	}
 	dashes := p - dashStart
-	closing := string(closeBracket) + strings.Repeat("-", dashes) + string(quote)
+	closeLen := 2 + dashes
 	bodyStart := p + 1
-	rel := strings.Index(source[bodyStart:], closing)
+	rel := findByteThenRun(source[bodyStart:], closeBracket, '-', dashes, quote, true)
 	if rel == -1 {
 		body := source[bodyStart:]
 		return n, body, strings.Count(body, "\n"), true
 	}
 	end := bodyStart + rel
 	body := source[bodyStart:end]
-	return end + len(closing), body, strings.Count(body, "\n"), true
+	return end + closeLen, body, strings.Count(body, "\n"), true
 }
 
 func rlangScanQuoted(source string, start int, quote byte) (int, string, int) {
@@ -89,7 +89,7 @@ func rlangScanQuoted(source string, start int, quote byte) (int, string, int) {
 }
 
 func rlangTokenize(source string) []Token {
-	tokens := make([]Token, 0, 64)
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	i := 0
 	n := len(source)
 	line := 1

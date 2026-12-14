@@ -2,6 +2,7 @@ package testparsers
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -336,19 +337,7 @@ func AdapterForFile(path, relPosix string) (*LanguageAdapter, bool) {
 	return nil, false
 }
 
-// MatchAdapterInRoot returns the first registered LanguageAdapter matching the
-// file at relPosix inside root without performing unrooted filesystem reads.
-//
-// Adapters providing MatchesPathOnly/MatchesContent (Rust and Zig) are checked
-// by path first; only when needsContent is true is the file read once via
-// ReadTestFileInRoot(root, relPosix) and tested with MatchesContent. When
-// content was read to complete the match, hasSource is true and source holds
-// the normalized UTF-8 text so callers never re-read the file.
-//
-// Content-probing read failures (such as unreadable, non-UTF-8, oversized, or
-// symlinked .rs/.zig files outside test directories) are treated as
-// non-matching to match IsRustTestFile / IsZigTestFile behavior cleanly.
-func MatchAdapterInRoot(root, absPath, relPosix string) (adapter *LanguageAdapter, source string, hasSource bool, err error) {
+func matchAdapterWithReader(absPath, relPosix string, readSourceFn func() (string, error)) (adapter *LanguageAdapter, source string, hasSource bool, err error) {
 	var (
 		readAttempted bool
 		readSource    string
@@ -365,7 +354,7 @@ func MatchAdapterInRoot(root, absPath, relPosix string) (adapter *LanguageAdapte
 				continue
 			}
 			if !readAttempted {
-				readSource, readErr = ReadTestFileInRoot(root, relPosix)
+				readSource, readErr = readSourceFn()
 				readAttempted = true
 			}
 			if readErr != nil {
@@ -381,6 +370,34 @@ func MatchAdapterInRoot(root, absPath, relPosix string) (adapter *LanguageAdapte
 		}
 	}
 	return nil, "", false, nil
+}
+
+// MatchAdapterInRoot returns the first registered LanguageAdapter matching the
+// file at relPosix inside root without performing unrooted filesystem reads.
+//
+// Adapters providing MatchesPathOnly/MatchesContent (Rust and Zig) are checked
+// by path first; only when needsContent is true is the file read once via
+// ReadTestFileInRoot(root, relPosix) and tested with MatchesContent. When
+// content was read to complete the match, hasSource is true and source holds
+// the normalized UTF-8 text so callers never re-read the file.
+//
+// Content-probing read failures (such as unreadable, non-UTF-8, oversized, or
+// symlinked .rs/.zig files outside test directories) are treated as
+// non-matching to match IsRustTestFile / IsZigTestFile behavior cleanly.
+func MatchAdapterInRoot(root, absPath, relPosix string) (adapter *LanguageAdapter, source string, hasSource bool, err error) {
+	return matchAdapterWithReader(absPath, relPosix, func() (string, error) {
+		return ReadTestFileInRoot(root, relPosix)
+	})
+}
+
+// MatchAdapterInOpenRoot returns the first registered LanguageAdapter matching
+// the file at openRel inside an already-open os.Root handle without reopening
+// os.OpenRoot per file. openRel is relative to rootHandle (for example, a
+// single filename inside a directory *os.Root or a repo-relative path).
+func MatchAdapterInOpenRoot(rootHandle *os.Root, openRel, absPath, relPosix string) (adapter *LanguageAdapter, source string, hasSource bool, err error) {
+	return matchAdapterWithReader(absPath, relPosix, func() (string, error) {
+		return ReadTestFileInOpenRoot(rootHandle, openRel)
+	})
 }
 
 // DiscoverTestsSourceWithPath runs static test discovery on already-read

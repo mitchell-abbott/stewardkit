@@ -268,7 +268,11 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			}
 			baseSHALabel := shortSHA(report.BaseSHA)
 			if baseSHALabel == "" {
-				baseSHALabel = "unborn"
+				if report.HeadSHA != "" {
+					baseSHALabel = "unresolved"
+				} else {
+					baseSHALabel = "unborn"
+				}
 			}
 			headSHALabel := shortSHA(report.HeadSHA)
 			if headSHALabel == "" {

@@ -35,16 +35,16 @@ func luaTryLongBracket(source string, start int) (int, string, int, bool) {
 		return 0, "", 0, false
 	}
 	eqCount := p - (start + 1)
-	closing := "]" + strings.Repeat("=", eqCount) + "]"
+	closeLen := 2 + eqCount
 	bodyStart := p + 1
-	rel := strings.Index(source[bodyStart:], closing)
+	rel := findByteThenRun(source[bodyStart:], ']', '=', eqCount, ']', true)
 	if rel == -1 {
 		body := source[bodyStart:]
 		return n, body, strings.Count(body, "\n"), true
 	}
 	end := bodyStart + rel
 	body := source[bodyStart:end]
-	return end + len(closing), body, strings.Count(body, "\n"), true
+	return end + closeLen, body, strings.Count(body, "\n"), true
 }
 
 func luaScanQuoted(source string, start int, quote byte) (int, string, int) {
@@ -72,7 +72,7 @@ func luaScanQuoted(source string, start int, quote byte) (int, string, int) {
 }
 
 func luaTokenize(source string) []Token {
-	var tokens []Token
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	i := 0
 	n := len(source)
 	line := 1

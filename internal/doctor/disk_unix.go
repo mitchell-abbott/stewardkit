@@ -3,6 +3,7 @@
 package doctor
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,8 +22,14 @@ func freeDiskGB(path string) (float64, error) {
 		return 0, fmt.Errorf("%w: %q", fsutil.ErrInvalidPath, path)
 	}
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
-		return 0, err
+	for {
+		err := syscall.Statfs(path, &st)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			return 0, err
+		}
 	}
 	if st.Bsize <= 0 {
 		return 0, fmt.Errorf("invalid filesystem block size %d for %s", st.Bsize, path)
@@ -40,7 +47,14 @@ func readRegularBytesNoFollow(targetPath string, maxBytes int64, rejectOversize 
 		return nil, fmt.Errorf("%w: %q", fsutil.ErrInvalidPath, targetPath)
 	}
 	flags := syscall.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
-	fd, err := syscall.Open(targetPath, flags, 0)
+	var fd int
+	var err error
+	for {
+		fd, err = syscall.Open(targetPath, flags, 0)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -573,6 +573,9 @@ func TestDetectCLIOptionInjectionAndEdgeCases(t *testing.T) {
 	if got := CollapseTestRoots([]string{"pkg/tests", "pkg/tests/sub", "tests", "tests/unit"}); !reflect.DeepEqual(got, []string{"pkg/tests", "tests"}) {
 		t.Fatalf("CollapseTestRoots nested = %v, want [pkg/tests tests]", got)
 	}
+	if got := CollapseTestRoots([]string{"tests", "tests2/sub", "tests2", "tests/a/b/c", "tests2"}); !reflect.DeepEqual(got, []string{"tests", "tests2"}) {
+		t.Fatalf("CollapseTestRoots prefix boundary = %v, want [tests tests2]", got)
+	}
 
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")

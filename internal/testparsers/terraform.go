@@ -267,7 +267,7 @@ func tfScanHCLString(source string, start int) (int, string, bool, int) {
 }
 
 func tfTokenizeHCL(source string) []Token {
-	tokens := make([]Token, 0, 64)
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	i := 0
 	n := len(source)
 	line := 1
@@ -389,104 +389,179 @@ func tfTokenizeHCL(source string) []Token {
 	return tokens
 }
 
-func tfExtractOrderedObjectKeys(raw []byte) []string {
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
+func tfSkipJSONValue(dec *json.Decoder) error {
 	tok, err := dec.Token()
 	if err != nil {
+		return err
+	}
+	return tfSkipJSONValueFromToken(dec, tok)
+}
+
+func tfSkipJSONValueFromToken(dec *json.Decoder, first json.Token) error {
+	delim, ok := first.(json.Delim)
+	if !ok || (delim != '{' && delim != '[') {
 		return nil
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return nil
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
 	}
+	return nil
+}
+
+func tfReadJSONObjectKeys(dec *json.Decoder) ([]string, error) {
 	var keys []string
 	seen := make(map[string]bool)
 	for dec.More() {
 		ktok, err := dec.Token()
 		if err != nil {
-			break
+			return nil, err
 		}
 		key, ok := ktok.(string)
 		if !ok {
-			break
+			return nil, fmt.Errorf("expected object key string")
 		}
-		var discard json.RawMessage
-		if err := dec.Decode(&discard); err != nil {
-			break
+		if err := tfSkipJSONValue(dec); err != nil {
+			return nil, err
 		}
 		if key != "" && !seen[key] {
 			seen[key] = true
 			keys = append(keys, key)
 		}
 	}
-	return keys
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return nil, fmt.Errorf("expected closing '}'")
+	}
+	return keys, nil
 }
 
 func tfDiscoverJSON(source string) DiscoveredFileTests {
-	var root any
-	if err := json.Unmarshal([]byte(source), &root); err != nil {
+	invalidJSON := func(err error) DiscoveredFileTests {
 		return DiscoveredFileTests{
 			LiteralTests: []string{},
 			ParseError:   fmt.Sprintf("invalid JSON: %s", err.Error()),
 		}
 	}
-	if _, ok := root.(map[string]any); !ok {
-		return DiscoveredFileTests{LiteralTests: []string{}}
-	}
 
-	// Walk top-level object preserving exact JSON key order for `run`.
 	dec := json.NewDecoder(strings.NewReader(source))
 	tok, err := dec.Token()
 	if err != nil {
-		return DiscoveredFileTests{LiteralTests: []string{}}
+		return invalidJSON(err)
 	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		if err := tfSkipJSONValueFromToken(dec, tok); err != nil {
+			return invalidJSON(err)
+		}
+		if extraTok, err := dec.Token(); err != io.EOF {
+			if err == nil {
+				err = fmt.Errorf("unexpected trailing token %v", extraTok)
+			}
+			return invalidJSON(err)
+		}
 		return DiscoveredFileTests{LiteralTests: []string{}}
 	}
 
-	var runRaw json.RawMessage
+	// Stream top-level object directly, preserving exact JSON key order for `run`
+	// while validating full document syntax without unmarshaling into `any`.
+	var found []string
 	for dec.More() {
 		ktok, err := dec.Token()
 		if err != nil {
-			break
+			return invalidJSON(err)
 		}
 		key, ok := ktok.(string)
 		if !ok {
-			break
+			return invalidJSON(fmt.Errorf("expected object key string"))
 		}
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
-			break
-		}
-		if key == "run" {
-			runRaw = val
-		}
-	}
-	if len(runRaw) == 0 {
-		return DiscoveredFileTests{LiteralTests: []string{}}
-	}
-
-	found := []string{}
-	rdec := json.NewDecoder(strings.NewReader(string(runRaw)))
-	rtok, err := rdec.Token()
-	if err != nil && err != io.EOF {
-		return DiscoveredFileTests{LiteralTests: found}
-	}
-	switch d := rtok.(type) {
-	case json.Delim:
-		if d == '{' {
-			found = append(found, tfExtractOrderedObjectKeys(runRaw)...)
-		} else if d == '[' {
-			for rdec.More() {
-				var itemRaw json.RawMessage
-				if err := rdec.Decode(&itemRaw); err != nil {
-					break
-				}
-				found = append(found, tfExtractOrderedObjectKeys(itemRaw)...)
+		if key != "run" {
+			if err := tfSkipJSONValue(dec); err != nil {
+				return invalidJSON(err)
 			}
+			continue
+		}
+
+		valTok, err := dec.Token()
+		if err != nil {
+			return invalidJSON(err)
+		}
+		switch d := valTok.(type) {
+		case json.Delim:
+			switch d {
+			case '{':
+				keys, err := tfReadJSONObjectKeys(dec)
+				if err != nil {
+					return invalidJSON(err)
+				}
+				found = keys
+			case '[':
+				var listKeys []string
+				for dec.More() {
+					itemTok, err := dec.Token()
+					if err != nil {
+						return invalidJSON(err)
+					}
+					if id, ok := itemTok.(json.Delim); ok && id == '{' {
+						keys, err := tfReadJSONObjectKeys(dec)
+						if err != nil {
+							return invalidJSON(err)
+						}
+						listKeys = append(listKeys, keys...)
+					} else {
+						if err := tfSkipJSONValueFromToken(dec, itemTok); err != nil {
+							return invalidJSON(err)
+						}
+					}
+				}
+				endArr, err := dec.Token()
+				if err != nil {
+					return invalidJSON(err)
+				}
+				if ed, ok := endArr.(json.Delim); !ok || ed != ']' {
+					return invalidJSON(fmt.Errorf("expected closing ']'"))
+				}
+				found = listKeys
+			default:
+				return invalidJSON(fmt.Errorf("unexpected delimiter %q", d))
+			}
+		default:
+			found = nil
 		}
 	}
 
+	endObj, err := dec.Token()
+	if err != nil {
+		return invalidJSON(err)
+	}
+	if ed, ok := endObj.(json.Delim); !ok || ed != '}' {
+		return invalidJSON(fmt.Errorf("expected closing '}'"))
+	}
+	if extraTok, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			err = fmt.Errorf("unexpected trailing token %v", extraTok)
+		}
+		return invalidJSON(err)
+	}
+
+	if found == nil {
+		found = []string{}
+	}
 	return DiscoveredFileTests{LiteralTests: found}
 }
 

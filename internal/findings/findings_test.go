@@ -1736,6 +1736,52 @@ func TestListFindingsSingleFileParsingAndStatusFilters(t *testing.T) {
 	if !strings.Contains(string(rawJSON), `"items":[]`) || !strings.Contains(string(rawJSON), `"missing_drop_reasons":[]`) {
 		t.Fatalf("expected non-null empty JSON arrays, got: %s", string(rawJSON))
 	}
+
+	// Multiple findings tables under one Active Branch / Kept Findings heading + bare dash status
+	// placeholders in Dropped Findings classify cleanly.
+	t.Run("MultipleTablesAndDroppedDashPlaceholders", func(t *testing.T) {
+		multiDoc := "# Findings & Sweep Log\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n" +
+			"### Round 1\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `M1-1` | Keep | Bug | Closed | Fixed in round 1 |\n\n" +
+			"### Round 2\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `M2-1` | Keep | Security | Open | Found in round 2 |\n" +
+			"| `M2-2` | Follow-up | Bug | Open | Follow-up from round 2 |\n\n" +
+			"## Dropped Findings\n\n" +
+			"| ID | Status | Reason |\n" +
+			"| --- | --- | --- |\n" +
+			"| `DD-1` | - | Out of Bar (hyphen) |\n" +
+			"| `DD-2` | -- | Out of Bar (double hyphen) |\n" +
+			"| `DD-3` | \u2014 | Out of Bar (em dash) |\n" +
+			"| `DD-4` | \u2013 | Out of Bar (en dash) |\n" +
+			"| `DD-5` | \u2014 | \u2014 |\n"
+		if err := os.WriteFile(findingsPath, []byte(multiDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		multiRes, err := ListFindings(ctx, repo, ListOptions{StatusFilter: "all", HomeDir: home})
+		if err != nil {
+			t.Fatalf("ListFindings multi-table: %v", err)
+		}
+		if multiRes.TotalCount != 8 || multiRes.OpenCount != 1 || multiRes.ClosedCount != 1 ||
+			multiRes.OpenFollowupCount != 1 || multiRes.DroppedCount != 5 {
+			t.Fatalf("unexpected multi-table counts: %+v", multiRes)
+		}
+		wantIDs := []string{"M1-1", "M2-1", "M2-2", "DD-1", "DD-2", "DD-3", "DD-4", "DD-5"}
+		gotIDs := make([]string, len(multiRes.Items))
+		for i, it := range multiRes.Items {
+			gotIDs[i] = it.ID
+		}
+		if !reflect.DeepEqual(gotIDs, wantIDs) {
+			t.Fatalf("multi-table IDs = %v, want %v", gotIDs, wantIDs)
+		}
+		if !reflect.DeepEqual(multiRes.MissingDropReasons, []string{"DD-5"}) {
+			t.Fatalf("MissingDropReasons = %v, want [DD-5]", multiRes.MissingDropReasons)
+		}
+	})
 }
 
 func TestListFindingsFollowupCheckinBoundary(t *testing.T) {

@@ -73,92 +73,7 @@ func IsSwiftTestFile(path, relPosix string) bool {
 	return swiftTestFileRE.MatchString(filepath.Base(path))
 }
 
-type swiftAngleFrame struct {
-	openIdx      int
-	parenDepth   int
-	bracketDepth int
-}
-
-type swiftDelimTable struct {
-	lastOpenBrace int
-	parenMatch    map[int]int
-	bracketMatch  map[int]int
-	angleMatch    map[int]int
-}
-
-func swiftPrecomputeDelims(tokens []Token) swiftDelimTable {
-	tbl := swiftDelimTable{
-		lastOpenBrace: -1,
-		parenMatch:    make(map[int]int),
-		bracketMatch:  make(map[int]int),
-		angleMatch:    make(map[int]int),
-	}
-	var parenStack []int
-	var bracketStack []int
-	var angleStack []swiftAngleFrame
-	parenDepth := 0
-	bracketDepth := 0
-
-	for idx, tk := range tokens {
-		if tk.Kind != TokPunct {
-			continue
-		}
-		switch tk.Value {
-		case "{":
-			tbl.lastOpenBrace = idx
-			angleStack = angleStack[:0]
-		case "}", ";":
-			angleStack = angleStack[:0]
-		case "(":
-			parenStack = append(parenStack, idx)
-			parenDepth++
-		case ")":
-			if len(parenStack) > 0 {
-				top := parenStack[len(parenStack)-1]
-				parenStack = parenStack[:len(parenStack)-1]
-				tbl.parenMatch[top] = idx + 1
-			}
-			for len(angleStack) > 0 && angleStack[len(angleStack)-1].parenDepth >= parenDepth {
-				angleStack = angleStack[:len(angleStack)-1]
-			}
-			parenDepth--
-		case "[":
-			bracketStack = append(bracketStack, idx)
-			bracketDepth++
-		case "]":
-			if len(bracketStack) > 0 {
-				top := bracketStack[len(bracketStack)-1]
-				bracketStack = bracketStack[:len(bracketStack)-1]
-				tbl.bracketMatch[top] = idx + 1
-			}
-			for len(angleStack) > 0 && angleStack[len(angleStack)-1].bracketDepth >= bracketDepth {
-				angleStack = angleStack[:len(angleStack)-1]
-			}
-			bracketDepth--
-		case "<":
-			angleStack = append(angleStack, swiftAngleFrame{
-				openIdx:      idx,
-				parenDepth:   parenDepth,
-				bracketDepth: bracketDepth,
-			})
-		case ">":
-			if idx > 0 && tokens[idx-1].Kind == TokPunct && (tokens[idx-1].Value == "=" || tokens[idx-1].Value == "-") {
-				continue
-			}
-			if len(angleStack) > 0 {
-				top := angleStack[len(angleStack)-1]
-				angleStack = angleStack[:len(angleStack)-1]
-				if parenDepth == top.parenDepth && bracketDepth == top.bracketDepth {
-					tbl.angleMatch[top.openIdx] = idx + 1
-				}
-			}
-		}
-	}
-
-	return tbl
-}
-
-func swiftConsumeAttribute(tokens []Token, atIdx int, parenMatch map[int]int) ([]string, int) {
+func swiftConsumeAttribute(tokens []Token, atIdx int, dt *DelimTable) ([]string, int) {
 	total := len(tokens)
 	pos := atIdx + 1
 	if pos >= total || tokens[pos].Kind != TokIdent {
@@ -175,7 +90,7 @@ func swiftConsumeAttribute(tokens []Token, atIdx int, parenMatch map[int]int) ([
 	}
 
 	if pos < total && tokens[pos].Kind == TokPunct && tokens[pos].Value == "(" {
-		if afterArgs, ok := parenMatch[pos]; ok {
+		if afterArgs, ok := dt.SkipBalanced(tokens, pos, "("); ok {
 			pos = afterArgs
 		}
 	}
@@ -188,9 +103,9 @@ func swiftScanTypeHeader(
 	startIdx int,
 	isClass bool,
 	knownXCTestClasses map[string]bool,
-	delims swiftDelimTable,
+	dt *DelimTable,
 ) (int, bool, bool) {
-	if startIdx > delims.lastOpenBrace {
+	if startIdx > dt.LastOpenBrace() {
 		return 0, false, false
 	}
 
@@ -214,21 +129,21 @@ func swiftScanTypeHeader(
 				pos++
 				continue
 			case "<":
-				after, ok := delims.angleMatch[pos]
+				after, ok := dt.SkipAngle(tokens, pos)
 				if !ok {
 					return 0, false, false
 				}
 				pos = after
 				continue
 			case "(":
-				after, ok := delims.parenMatch[pos]
+				after, ok := dt.SkipBalanced(tokens, pos, "(")
 				if !ok {
 					return 0, false, false
 				}
 				pos = after
 				continue
 			case "[":
-				after, ok := delims.bracketMatch[pos]
+				after, ok := dt.SkipBalanced(tokens, pos, "[")
 				if !ok {
 					return 0, false, false
 				}
@@ -258,7 +173,7 @@ func swiftScanTypeHeader(
 	return 0, false, false
 }
 
-func swiftFuncReturnsVoid(tokens []Token, afterParams int, parenMatch map[int]int) bool {
+func swiftFuncReturnsVoid(tokens []Token, afterParams int, dt *DelimTable) bool {
 	total := len(tokens)
 	pos := afterParams
 	for pos < total {
@@ -293,7 +208,7 @@ func swiftFuncReturnsVoid(tokens []Token, afterParams int, parenMatch map[int]in
 			}
 			if tk.Value == "(" {
 				// Typed throws: `throws(MyError)`
-				afterGroup, ok := parenMatch[pos]
+				afterGroup, ok := dt.SkipBalanced(tokens, pos, "(")
 				if !ok {
 					return false
 				}
@@ -350,7 +265,7 @@ func DiscoverSwiftTests(path string) (DiscoveredFileTests, error) {
 func DiscoverSwiftTestsSource(source string) DiscoveredFileTests {
 	tokens := TokenizeCFamily(source, swiftLexerConfig())
 	total := len(tokens)
-	delims := swiftPrecomputeDelims(tokens)
+	dt := PrecomputeDelims(tokens)
 
 	braceDepth := 0
 	var typeStack []swiftTypeEntry
@@ -407,7 +322,7 @@ func DiscoverSwiftTestsSource(source string) DiscoveredFileTests {
 
 		// Attribute `@Test`, `@Testing.Test(...)`, `@MainActor`, `@available(...)`
 		if tk.Kind == TokPunct && tk.Value == "@" {
-			parts, afterAnnot := swiftConsumeAttribute(tokens, i, delims.parenMatch)
+			parts, afterAnnot := swiftConsumeAttribute(tokens, i, dt)
 			if (len(parts) == 1 && parts[0] == "Test") ||
 				(len(parts) == 2 && parts[0] == "Testing" && parts[1] == "Test") {
 				hasTestAttr = true
@@ -425,7 +340,7 @@ func DiscoverSwiftTestsSource(source string) DiscoveredFileTests {
 			!(tk.Value == "class" && (swiftClassMemberKeywords[tokens[i+1].Value] || swiftFuncModifiers[tokens[i+1].Value])) {
 			tname := tokens[i+1].Value
 			isClass := tk.Value == "class"
-			if openBrace, isXCTest, ok := swiftScanTypeHeader(tokens, i+2, isClass, knownXCTestClasses, delims); ok {
+			if openBrace, isXCTest, ok := swiftScanTypeHeader(tokens, i+2, isClass, knownXCTestClasses, dt); ok {
 				parentID := 0
 				if len(typeStack) > 0 {
 					parentID = typeStack[len(typeStack)-1].nodeID
@@ -466,7 +381,7 @@ func DiscoverSwiftTestsSource(source string) DiscoveredFileTests {
 				pos += 2
 			}
 			tname := strings.Join(parts, ".")
-			if openBrace, explicitXCTest, ok := swiftScanTypeHeader(tokens, pos, false, knownXCTestClasses, delims); ok {
+			if openBrace, explicitXCTest, ok := swiftScanTypeHeader(tokens, pos, false, knownXCTestClasses, dt); ok {
 				curNode := 0
 				foundNode := true
 				for _, seg := range parts {
@@ -530,12 +445,12 @@ func DiscoverSwiftTestsSource(source string) DiscoveredFileTests {
 				funcName := tokens[i+1].Value
 				scan := i + 2
 				if scan < total && tokens[scan].Kind == TokPunct && tokens[scan].Value == "<" {
-					if afterGen, ok := delims.angleMatch[scan]; ok {
+					if afterGen, ok := dt.SkipAngle(tokens, scan); ok {
 						scan = afterGen
 					}
 				}
 				if scan < total && tokens[scan].Kind == TokPunct && tokens[scan].Value == "(" {
-					afterParams, hasAfterParams := delims.parenMatch[scan]
+					afterParams, hasAfterParams := dt.SkipBalanced(tokens, scan, "(")
 					paramsEmpty := hasAfterParams && afterParams == scan+2
 					isSwiftTesting := hasTestAttr && attrBraceDepth == braceDepth
 					inXCTestBody := len(typeStack) > 0 &&
@@ -543,7 +458,7 @@ func DiscoverSwiftTestsSource(source string) DiscoveredFileTests {
 						typeStack[len(typeStack)-1].depth == braceDepth
 					isPrivate := pendingModifiers["private"] || pendingModifiers["fileprivate"]
 					isStatic := pendingModifiers["static"] || pendingModifiers["class"]
-					returnsVoid := hasAfterParams && swiftFuncReturnsVoid(tokens, afterParams, delims.parenMatch)
+					returnsVoid := hasAfterParams && swiftFuncReturnsVoid(tokens, afterParams, dt)
 					isXCTest := inXCTestBody &&
 						strings.HasPrefix(funcName, "test") &&
 						paramsEmpty &&
