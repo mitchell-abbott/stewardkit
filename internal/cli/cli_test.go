@@ -852,6 +852,45 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 		t.Errorf("unexpected sync backfill JSON: %+v", syncResp)
 	}
 
+	t.Run("CODE-1 config_backfill_changes JSON presence contract", func(t *testing.T) {
+		// Second run with --backfill-config ("unchanged") MUST include "config_backfill_changes": [].
+		code, unchangedOut, errOut := runCLI(t, nil, "sync", repo, "--backfill-config", "--json")
+		if code != 0 {
+			t.Fatalf("sync --backfill-config (unchanged) failed (%d): %s %s", code, unchangedOut, errOut)
+		}
+		var unchangedResp map[string]any
+		if err := json.Unmarshal([]byte(unchangedOut), &unchangedResp); err != nil {
+			t.Fatal(err)
+		}
+		if unchangedResp["config_backfill"] != "unchanged" {
+			t.Errorf("config_backfill = %v, want unchanged", unchangedResp["config_backfill"])
+		}
+		rawChanges, hasChanges := unchangedResp["config_backfill_changes"]
+		if !hasChanges {
+			t.Fatalf("expected config_backfill_changes key present when config_backfill is unchanged: %s", unchangedOut)
+		}
+		changesSlice, isSlice := rawChanges.([]any)
+		if !isSlice || len(changesSlice) != 0 {
+			t.Errorf("config_backfill_changes = %#v, want empty JSON array []", rawChanges)
+		}
+
+		// Normal sync --json without --backfill-config MUST omit config_backfill_changes.
+		code, plainOut, errOut := runCLI(t, nil, "sync", repo, "--json")
+		if code != 0 {
+			t.Fatalf("sync --json (no backfill) failed (%d): %s %s", code, plainOut, errOut)
+		}
+		var plainResp map[string]any
+		if err := json.Unmarshal([]byte(plainOut), &plainResp); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := plainResp["config_backfill_changes"]; exists {
+			t.Errorf("normal sync --json must omit config_backfill_changes, got: %s", plainOut)
+		}
+		if _, exists := plainResp["config_backfill"]; exists {
+			t.Errorf("normal sync --json must omit config_backfill, got: %s", plainOut)
+		}
+	})
+
 	code, cfgOut, errOut := runCLI(t, nil, "config", repo, "--home", home, "--json")
 	if code != 0 {
 		t.Fatalf("config --json failed (%d): %s %s", code, cfgOut, errOut)

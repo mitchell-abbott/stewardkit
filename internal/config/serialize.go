@@ -481,7 +481,8 @@ func WriteUserConfig(path string, opts UserConfigInitOptions) (string, error) {
 	if err != nil {
 		return "", wrapConfigError(err, "unable to inspect user config path %s: %v", target, err)
 	}
-	resolvedTarget := filepath.Join(resolvedParent, filepath.Base(target))
+	base := filepath.Base(target)
+	resolvedTarget := filepath.Join(resolvedParent, base)
 
 	isLink, err := fsutil.IsSymlinkOrJunction(resolvedTarget)
 	if err != nil {
@@ -503,7 +504,24 @@ func WriteUserConfig(path string, opts UserConfigInitOptions) (string, error) {
 		return "", wrapConfigError(statErr, "unable to inspect user config path %s: %v", target, statErr)
 	}
 
-	if err := fsutil.WriteFileAtomic(target, []byte(normalizeLF(content)), 0); err != nil {
+	if parentInfo, pErr := os.Stat(resolvedParent); pErr != nil {
+		if !errors.Is(pErr, os.ErrNotExist) {
+			return "", wrapConfigError(pErr, "unable to inspect user config directory %s: %v", resolvedParent, pErr)
+		}
+		if err := os.MkdirAll(resolvedParent, 0o755); err != nil {
+			return "", wrapConfigError(err, "unable to write user config %s: %v", target, err)
+		}
+	} else if !parentInfo.IsDir() {
+		return "", newConfigError("user config parent directory %s is not a directory", resolvedParent)
+	}
+
+	if err := fsutil.WriteFileAtomicInRoot(resolvedParent, base, []byte(normalizeLF(content)), 0); err != nil {
+		if errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			return "", newConfigError("refusing to overwrite symlinked user config: %s", target)
+		}
+		if errors.Is(err, fsutil.ErrNotRegularFile) {
+			return "", newConfigError("user config path must be a regular file, not a directory: %s", target)
+		}
 		return "", wrapConfigError(err, "unable to write user config %s: %v", target, err)
 	}
 	return target, nil

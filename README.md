@@ -111,7 +111,7 @@ Install directly inside Claude Code as a user-scoped plugin (skills/plugin only 
 /plugin install stewardkit@stewardkit --scope user
 ```
 
-> **Specialist skills (`require_specialist_skills`):** When delegating to subagents (`subagents`, or `auto` with subagents), `stewardkit` binds every delegated task (any domain) to a matching **user-level** specialist `SKILL.md` loaded on entry and cited (no unrelated-skill stretching or silent fallback; unmatched domains always warn the owner, pausing for approval when `require_specialist_skills = true`—default in `strict`—where `doctor` also fails if zero user specialists exist unless `--allow-missing-specialists` is passed). Under `orchestration_mode = "single-agent"` (including via a gitignored `.stewardkit.local.toml` override on a `strict` repo) or `auto` fallback on non-subagent harnesses, specialist pauses do not apply and `doctor` skips `specialists` cleanly (`PASS`). If you do not have any installed yet, [`agency-agents`](https://github.com/msitarzewski/agency-agents) is suggested as an optional default (`recommended_specialist_catalog`; set `""` to silence advisory warnings when `require_specialist_skills = false`).
+> **Specialist skills (`require_specialist_skills`):** When delegating to subagents (`subagents`, or `auto` with subagents), `stewardkit` binds every delegated task (any domain) to a matching **user-level** specialist `SKILL.md` loaded on entry and cited (no unrelated-skill stretching or silent fallback; unmatched domains always warn the owner, pausing for approval when `require_specialist_skills = true`—default in `strict`—where `doctor` also fails if zero user specialists exist unless `--allow-missing-specialists` is passed). Under `orchestration_mode = "single-agent"` (including via a gitignored `.stewardkit.local.toml` override on a `strict` repo) or `auto` fallback on non-subagent harnesses, specialist pauses do not apply and `doctor` skips `specialists` cleanly (`PASS`). `recommended_specialist_catalog` defaults to `""` (disabled by default) and remains optionally configurable—for example to an external catalog URL like [`agency-agents`](https://github.com/msitarzewski/agency-agents)—if you want an advisory catalog hint when zero specialists are installed and `require_specialist_skills = false`.
 
 ## AI Prompts (Install & Upgrade)
 
@@ -162,7 +162,8 @@ Upgrade my local `stewardkit` installation to the latest version and refresh glo
 1. Detect how `stewardkit` is installed on this machine (`install.sh` / `~/.local/bin`, `install.ps1`, `go install`, `mise`, or optional Homebrew tap) and upgrade whichever install(s) exist to the latest static Go release binary.
 2. Verify `stewardkit --version` reflects the new release.
 3. Run `stewardkit install-global` to refresh the global plugin, `rules/AGENTS.md`, and bundled `steward-*` skills for all detected harnesses—including any newly supported harnesses now detected on this machine (without touching unrelated user skills or config).
-4. Report the upgraded version, refreshed harnesses, and any warnings.
+4. If `~/.config/stewardkit/config.toml` exists on this machine, run `stewardkit user-config backfill` to surgically backfill new user-config defaults and clear legacy defaults while preserving custom values, comments, and line endings.
+5. Report the upgraded version, refreshed harnesses, any user-config backfill changes, and any warnings.
 ```
 
 ### Upgrade & Sync a Project Repository
@@ -171,7 +172,7 @@ Upgrade my local `stewardkit` installation to the latest version and refresh glo
 Sync this repository to the latest installed `stewardkit` version on a feature branch (never directly on the default branch), following `steward-orchestrate` and `steward-sweep`:
 
 1. Check `stewardkit --version` and run `stewardkit config` (inspect `warnings`—including any legacy default `harnesses` hint—and `--json` `sync_drift`).
-2. Run `stewardkit sync --backfill-harnesses` to safely migrate any previous default `harnesses` list in `.stewardkit.toml` to `harnesses = "all"` (leaving intentional custom subsets untouched) and create/update all managed `<!-- stewardkit:start/end -->` harness instruction shims (including newly supported harnesses) while preserving unmanaged project rules outside the markers byte-for-byte.
+2. Run `stewardkit sync --backfill-harnesses --backfill-config` to safely migrate any previous default `harnesses` list in `.stewardkit.toml` to `harnesses = "all"` (leaving intentional custom subsets untouched), surgically backfill missing `[stewardkit.specialists]` defaults and clear the legacy default `recommended_specialist_catalog` (preserving custom URLs, comments, and `CRLF`), and create/update all managed `<!-- stewardkit:start/end -->` harness instruction shims (including newly supported harnesses) while preserving unmanaged project rules outside the markers byte-for-byte. (When upgrading a machine's user-level `~/.config/stewardkit/config.toml`, also run `stewardkit user-config backfill`.)
 3. Review `.stewardkit.toml` against any new defaults or schema warnings without overwriting intentional project overrides.
 4. If `.pre-commit-config.yaml` or CI workflows exist, update any `stewardkit` hook `rev` to the installed version and ensure headless CI `stewardkit doctor` steps pass `--allow-missing-specialists` when `require_specialist_skills = true`.
 5. Verify `stewardkit sync --check`, `stewardkit doctor`, and (when `bar.require_tests_doc_parity = true`) `stewardkit check-tests`, then run the branch sweep and deliver per `git.delivery_mode` (never merge before all required CI/status checks pass).
@@ -234,7 +235,7 @@ Choose a preset with `stewardkit init --profile <light|standard|strict>` (defaul
 | **Relative usage & latency** | Lowest (single-pass) | Moderate (frozen sweep) | Highest (subagents + strict parity) |
 
 - **Effortless profile switching:** By default, `stewardkit init` omits any of the 8 config keys above that match the chosen profile (`--full` writes them all). Editing `profile = "strict"` later switches every omitted key automatically; explicitly written keys stay pinned.
-- **When to run `stewardkit sync`:** Only when changing `harnesses`, `antigravity_file`, `junie_legacy_guidelines`, `copilot_apply_to`, or after upgrading `stewardkit`. Changing `profile`, `git.*`, `hygiene.*`, `bar.*`, `docs.*`, or `tests.*` requires **no** `sync` because managed blocks reference `.stewardkit.toml` keys generically. In Project Mode, `stewardkit config` runs a non-blocking read-only drift check (reporting `sync_drift` in `--json` and a `stewardkit sync` reminder in `warnings`, always exiting `0`, skipped in Global/Excluded modes), and `steward-orchestrate` / `steward-sweep` verify `stewardkit sync --check` during pre-flight.
+- **When to run `stewardkit sync`:** Only when changing `harnesses`, `antigravity_file`, `junie_legacy_guidelines`, `copilot_apply_to`, or after upgrading `stewardkit`. Changing `profile`, `git.*`, `hygiene.*`, `bar.*`, `docs.*`, `tests.*`, or `specialists.*` requires **no** `sync` because managed blocks reference `.stewardkit.toml` keys generically. In Project Mode, `stewardkit config` runs a non-blocking read-only drift check (reporting `sync_drift` in `--json` and a `stewardkit sync` reminder in `warnings`, always exiting `0`, skipped in Global/Excluded modes), and `steward-orchestrate` / `steward-sweep` verify `stewardkit sync --check` during pre-flight.
 
 ### Usage & Runtime Trade-offs
 
@@ -251,7 +252,7 @@ StewardKit's `standard` and `strict` profiles intentionally spend **more tokens 
 
 | File | Scope | Committed? | Purpose |
 | --- | --- | --- | --- |
-| **`.stewardkit.toml`** | Team / CI | **Yes** | Shared policy (`profile`, harnesses, `git`, `bar`, `hygiene`, `docs`, `tests`). |
+| **`.stewardkit.toml`** | Team / CI | **Yes** | Shared policy (`profile`, harnesses, `git`, `bar`, `hygiene`, `docs`, `tests`, `specialists`). |
 | **`.stewardkit.local.toml`** | Per-repo personal | **No** (gitignored) | 7 personal/machine overrides only (`orchestration_mode`, `recommended_specialist_catalog`, `docs.{timezone,clock_format}`, `hygiene.{min_free_disk_gb,disk_check_path,allow_overnight_loops}`). |
 | **`~/.config/stewardkit/config.toml`** | Per-machine user | **No** (user home) | Personal Project Mode fallbacks (same 7 keys) + full Global Mode defaults & `[stewardkit.projectless]`. |
 

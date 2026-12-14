@@ -343,6 +343,11 @@ func parseUserConfigTOML(rawText, ucFile string) (*UserConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseUserConfigTOMLMap(data, ucFile)
+}
+
+func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, error) {
+	var err error
 
 	schemaVersion := CurrentSchemaVersion
 	if wkCand, ok := data["stewardkit"].(map[string]any); ok {
@@ -1352,11 +1357,29 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	return &ResolvedConfig{Config: merged, Sources: sources}, nil
 }
 
+// ParseProjectConfigTOML decodes and validates a Project Mode .stewardkit.toml
+// string in memory without reading local or user override layers.
+func ParseProjectConfigTOML(rawText, cfgFile string) (*Config, error) {
+	if cfgFile == "" {
+		cfgFile = ConfigFilename
+	}
+	cfg, _, err := parseProjectConfigTOML(rawText, cfgFile, nil)
+	if err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
 func parseProjectConfigTOML(rawText, cfgFile string, userData *UserConfig) (*Config, map[string]string, error) {
 	data, err := decodeTOMLMap(rawText, cfgFile)
 	if err != nil {
 		return nil, nil, err
 	}
+	return parseProjectConfigTOMLMap(data, cfgFile, userData)
+}
+
+func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *UserConfig) (*Config, map[string]string, error) {
+	var err error
 
 	schemaVersion := CurrentSchemaVersion
 	if wkCand, ok := data["stewardkit"].(map[string]any); ok {

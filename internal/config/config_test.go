@@ -3,6 +3,7 @@ package config_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -2040,6 +2041,88 @@ installed_stale_days = 0
 		pRes.Sources["specialists.installed_stale_days"] != "default" {
 		t.Errorf("Project Mode Specialists sources leaked user: %+v", pRes.Sources)
 	}
+
+	t.Run("SEC-01 SEC-02 repo_dir cross-platform git and device hardening", func(t *testing.T) {
+		invalidDirs := []struct {
+			name string
+			dir  string
+		}{
+			{"C1 control", "specs\u0085dir"},
+			{"ZWSP Cf", "specs\u200bdir"},
+			{"RLM Cf", "specs\u200fdir"},
+			{"RLO BiDi Cf", "specs\u202edir"},
+			{"BOM Cf", "\ufeff.stewardkit/specialists"},
+			{"line separator Zl", "specs\u2028dir"},
+			{"paragraph separator Zp", "specs\u2029dir"},
+			{"windows lt", "specs<a"},
+			{"windows gt", "specs>a"},
+			{"windows quote", `specs"a`},
+			{"windows pipe", "specs|a"},
+			{"windows question", "specs?a"},
+			{"windows star", "specs*a"},
+			{"trailing dot on .git", ".git./hooks"},
+			{"trailing space on .git", ".git /hooks"},
+			{"trailing dot segment", "specs./sub"},
+			{"trailing space segment", "specs /sub"},
+			{"leading space segment", "a/ b/c"},
+			{"nested .git", "sub/.git/hooks"},
+			{"nested .GIT upper", "a/b/.GIT/c"},
+			{"NTFS 8.3 GIT~1", "GIT~1"},
+			{"NTFS 8.3 GIT~1 subdir", "GIT~1/hooks"},
+			{"NTFS 8.3 nested git~12", "sub/git~12/x"},
+			{"NTFS 8.3 dot .git~1", ".git~1/hooks"},
+			{"NTFS 8.3 GIT~1 with ext", "GIT~1.ext"},
+			{"DOS CON", "CON"},
+			{"DOS prn with ext", "prn.txt"},
+			{"DOS Aux mixed", "Aux"},
+			{"DOS nul", "nul"},
+			{"DOS com0", "com0"},
+			{"DOS COM1", "COM1"},
+			{"DOS com9 with ext", "com9.log"},
+			{"DOS LPT0", "LPT0"},
+			{"DOS lpt9", "lpt9"},
+			{"DOS com superscript 1", "com\u00b9"},
+			{"DOS com superscript 2", "com\u00b2"},
+			{"DOS com superscript 3", "com\u00b3"},
+			{"DOS lpt superscript 1", "lpt\u00b9"},
+			{"DOS lpt superscript 2", "lpt\u00b2"},
+			{"DOS lpt superscript 3", "lpt\u00b3"},
+			{"DOS nested CON.md", "sub/CON.md"},
+			{"DOS nested com1 padded", "sub/com1 .txt"},
+		}
+		for _, tc := range invalidDirs {
+			cfg, err := config.DefaultConfigForProfile("standard")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Specialists.RepoDir = tc.dir
+			if err := cfg.Validate(); err == nil {
+				t.Errorf("%s (%q): expected validation error, got nil", tc.name, tc.dir)
+			}
+		}
+
+		validDirs := []struct {
+			raw  string
+			want string
+		}{
+			{".stewardkit/specialists", ".stewardkit/specialists"},
+			{"team_v1.2/skills", "team_v1.2/skills"},
+			{".custom/git~notdigits/ok", ".custom/git~notdigits/ok"},
+			{"console/auxiliary/community", "console/auxiliary/community"},
+		}
+		for _, tc := range validDirs {
+			cfg, err := config.DefaultConfigForProfile("standard")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Specialists.RepoDir = tc.raw
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("valid repo_dir %q unexpectedly failed: %v", tc.raw, err)
+			} else if cfg.Specialists.RepoDir != tc.want {
+				t.Errorf("repo_dir %q normalized to %q, want %q", tc.raw, cfg.Specialists.RepoDir, tc.want)
+			}
+		}
+	})
 }
 
 func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
@@ -2225,4 +2308,179 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 			t.Errorf("expected dangling XDG_CONFIG_HOME backfill to fail closed")
 		}
 	}
+
+	t.Run("CODE-2 schema_version 2 subtables dotted and quoted keys", func(t *testing.T) {
+		// 1. schema_version = 2 with dotted key in [stewardkit] AND [stewardkit.specialists.extra] subtable.
+		dottedPlusSub := "[stewardkit]\n" +
+			"schema_version = 2\n" +
+			"profile = \"standard\"\n" +
+			"recommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\"\n" +
+			"specialists.tailor_missing = \"prompt\"\n" +
+			"\n" +
+			"[stewardkit.specialists.extra]\n" +
+			"future_flag = true\n"
+		resSub1, err := config.BackfillProjectConfigTOML(dottedPlusSub, config.ConfigFilename)
+		if err != nil {
+			t.Fatalf("schema_version=2 dotted+subtable failed: %v", err)
+		}
+		if resSub1.Action != "updated" ||
+			!strings.Contains(resSub1.Content, "specialists.tailor_missing = \"prompt\"\nspecialists.storage = \"cache\"\n") ||
+			!strings.Contains(resSub1.Content, "[stewardkit.specialists.extra]\nfuture_flag = true\n") ||
+			resSub1.Config.Specialists.TailorMissing != "prompt" {
+			t.Errorf("unexpected dotted+subtable output:\n%s", resSub1.Content)
+		}
+
+		// 2. schema_version = 2 with [stewardkit.specialists.extra] subtable alone (no [stewardkit.specialists] header).
+		subOnly := "[stewardkit]\n" +
+			"schema_version = 2\n" +
+			"profile = \"standard\"\n" +
+			"\n" +
+			"[stewardkit.specialists.extra]\n" +
+			"future_flag = true\n"
+		resSub2, err := config.BackfillProjectConfigTOML(subOnly, config.ConfigFilename)
+		if err != nil {
+			t.Fatalf("schema_version=2 subtable-only failed: %v", err)
+		}
+		if resSub2.Action != "updated" ||
+			!strings.Contains(resSub2.Content, "[stewardkit.specialists]\ntailor_missing = \"auto\"\n") ||
+			!strings.Contains(resSub2.Content, "[stewardkit.specialists.extra]\nfuture_flag = true\n") {
+			t.Errorf("unexpected subtable-only output:\n%s", resSub2.Content)
+		}
+
+		// 3. Quoted keys (unescaped, escaped, literal) and quoted table header ["stewardkit"."specialists"].
+		quoted := "[stewardkit]\n" +
+			"profile = \"standard\"\n" +
+			"\"recommended_specialist_\\u0063atalog\" = \"https://github.com/msitarzewski/agency-agents\"\n" +
+			"\n" +
+			"[\"stewardkit\".\"specialists\"]\n" +
+			"'tailor_missing' = \"off\"\n"
+		resQuoted, err := config.BackfillProjectConfigTOML(quoted, config.ConfigFilename)
+		if err != nil {
+			t.Fatalf("quoted keys backfill failed: %v", err)
+		}
+		if resQuoted.Action != "updated" ||
+			resQuoted.Config.RecommendedSpecialistCatalog != "" ||
+			resQuoted.Config.Specialists.TailorMissing != "off" ||
+			resQuoted.Config.Specialists.Storage != "cache" {
+			t.Errorf("unexpected quoted keys result: cfg=%+v\n%s", resQuoted.Config, resQuoted.Content)
+		}
+
+		// 4. Root dotted key + legacy catalog AFTER specialists table (single-scan offset check when specInsertPos < catalogValStart).
+		specBeforeCat := "[stewardkit.specialists]\n" +
+			"tailor_missing = \"prompt\"\n" +
+			"\n" +
+			"[stewardkit]\n" +
+			"profile = \"standard\"\n" +
+			"recommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\"\n"
+		resBefore, err := config.BackfillProjectConfigTOML(specBeforeCat, config.ConfigFilename)
+		if err != nil {
+			t.Fatalf("specialists-before-catalog failed: %v", err)
+		}
+		if resBefore.Action != "updated" ||
+			resBefore.Config.RecommendedSpecialistCatalog != "" ||
+			resBefore.Config.Specialists.TailorMissing != "prompt" ||
+			resBefore.Config.Specialists.TTLDays != 30 {
+			t.Errorf("unexpected specialists-before-catalog result: cfg=%+v\n%s", resBefore.Config, resBefore.Content)
+		}
+
+		// 5. Root-level dotted key stewardkit.specialists.tailor_missing.
+		rootDotted := "stewardkit.profile = \"standard\"\n" +
+			"stewardkit.specialists.tailor_missing = \"prompt\"\n"
+		resRootDot, err := config.BackfillProjectConfigTOML(rootDotted, config.ConfigFilename)
+		if err != nil {
+			t.Fatalf("root dotted key backfill failed: %v", err)
+		}
+		if resRootDot.Action != "updated" ||
+			!strings.Contains(resRootDot.Content, "stewardkit.specialists.storage = \"cache\"\n") ||
+			resRootDot.Config.Specialists.TailorMissing != "prompt" {
+			t.Errorf("unexpected root dotted output:\n%s", resRootDot.Content)
+		}
+	})
+
+	t.Run("SEC-03 dotfiles symlinked parent permission preservation and leaf refusal", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX permission bits and symlinks")
+		}
+		dotHome := t.TempDir()
+		realDotDir := filepath.Join(t.TempDir(), "dotfiles-stewardkit")
+		if err := os.MkdirAll(realDotDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: dotHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(filepath.Dir(ucPath)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDotDir, filepath.Dir(ucPath)); err != nil {
+			t.Fatal(err)
+		}
+		realFile := filepath.Join(realDotDir, config.UserConfigFilename)
+		if err := os.WriteFile(realFile, []byte("[stewardkit]\nprofile = \"standard\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resDot, err := config.BackfillUserConfig(config.ResolveOptions{HomeDir: dotHome}, false)
+		if err != nil {
+			t.Fatalf("BackfillUserConfig(dotfiles parent): %v", err)
+		}
+		if resDot.Action != "updated" {
+			t.Errorf("action = %q, want updated", resDot.Action)
+		}
+		info, err := os.Stat(realFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("mode = %o, want 0600 preserved", info.Mode().Perm())
+		}
+
+		// WriteUserConfig with Force=true through dotfiles symlinked parent also succeeds and preserves os.Root containment.
+		writeOpts := config.DefaultUserConfigInitOptions()
+		writeOpts.Force = true
+		if _, err := config.WriteUserConfig(ucPath, writeOpts); err != nil {
+			t.Fatalf("WriteUserConfig(dotfiles parent force): %v", err)
+		}
+
+		// Leaf symlink refusal inside dotfiles dir.
+		outside := filepath.Join(t.TempDir(), "outside.toml")
+		if err := os.WriteFile(outside, []byte("[stewardkit]\nprofile = \"standard\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(realFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, realFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.BackfillUserConfig(config.ResolveOptions{HomeDir: dotHome}, false); err == nil || !strings.Contains(err.Error(), "symlinked") {
+			t.Errorf("BackfillUserConfig(leaf symlink in dotfiles dir): got %v, want symlinked error", err)
+		}
+	})
+
+	t.Run("PERF-1 PERF-2 deep headers and many quoted keys linear time", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString("[stewardkit]\nschema_version = 2\nprofile = \"standard\"\n")
+		b.WriteString("recommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\"\n\n")
+		// Deep 50-segment foreign header with 1,000 unescaped quoted keys.
+		segs := make([]string, 50)
+		for i := range segs {
+			segs[i] = fmt.Sprintf("s%d", i)
+		}
+		b.WriteString("[")
+		b.WriteString(strings.Join(segs, "."))
+		b.WriteString("]\n")
+		for i := 0; i < 1000; i++ {
+			fmt.Fprintf(&b, "\"quoted_key_%04d\" = %d\n", i, i)
+		}
+
+		resPerf, err := config.BackfillProjectConfigTOML(b.String(), config.ConfigFilename)
+		if err != nil {
+			t.Fatalf("deep header + quoted keys backfill failed: %v", err)
+		}
+		if resPerf.Action != "updated" || resPerf.Config.RecommendedSpecialistCatalog != "" {
+			t.Errorf("unexpected perf backfill result: action=%q cat=%q", resPerf.Action, resPerf.Config.RecommendedSpecialistCatalog)
+		}
+	})
 }

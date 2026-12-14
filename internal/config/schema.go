@@ -620,18 +620,50 @@ func (s *SpecialistsConfig) Validate() error {
 	return nil
 }
 
+var windowsReservedDeviceNames = toSet(
+	"con", "prn", "aux", "nul",
+	"com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+	"lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+	"com\u00b9", "com\u00b2", "com\u00b3",
+	"lpt\u00b9", "lpt\u00b2", "lpt\u00b3",
+)
+
+func isGitMetaSegment(seg string) bool {
+	lower := strings.ToLower(seg)
+	if lower == ".git" {
+		return true
+	}
+	trimmed := strings.TrimPrefix(lower, ".")
+	if strings.HasPrefix(trimmed, "git~") {
+		rest := trimmed[len("git~"):]
+		if len(rest) > 0 {
+			allDigits := true
+			for i := 0; i < len(rest); i++ {
+				if rest[i] < '0' || rest[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func validateSpecialistsRepoDir(value string) (string, error) {
 	for _, r := range value {
-		if r < 0x20 || r == 0x7f {
-			return "", newConfigError("specialists.repo_dir must not contain control characters (got %q)", value)
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return "", newConfigError("specialists.repo_dir must not contain control or invisible format characters (got %q)", value)
 		}
 	}
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
 		return "", newConfigError("specialists.repo_dir must be a non-empty relative path inside the repo")
 	}
-	if fsutil.IsAnchoredPath(trimmed) || strings.ContainsRune(trimmed, ':') {
-		return "", newConfigError("specialists.repo_dir must be a relative path inside the repo (got %q)", value)
+	if fsutil.IsAnchoredPath(trimmed) || strings.ContainsAny(trimmed, `<>:"|?*`) {
+		return "", newConfigError("specialists.repo_dir must be a safe relative path inside the repo (got %q)", value)
 	}
 	norm := strings.ReplaceAll(trimmed, `\`, "/")
 	if strings.HasPrefix(norm, "/") {
@@ -646,12 +678,24 @@ func validateSpecialistsRepoDir(value string) (string, error) {
 	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
 		return "", newConfigError("specialists.repo_dir must point to a subdirectory inside the repo (got %q)", value)
 	}
-	firstSeg := cleaned
-	if idx := strings.IndexByte(cleaned, '/'); idx >= 0 {
-		firstSeg = cleaned[:idx]
-	}
-	if strings.EqualFold(firstSeg, ".git") {
-		return "", newConfigError("specialists.repo_dir must not target .git (got %q)", value)
+	for _, seg := range strings.Split(cleaned, "/") {
+		if strings.TrimRight(seg, ". ") != seg || strings.TrimSpace(seg) != seg {
+			return "", newConfigError("specialists.repo_dir segment %q must not have leading/trailing spaces or trailing dots (got %q)", seg, value)
+		}
+		if isGitMetaSegment(seg) {
+			return "", newConfigError("specialists.repo_dir must not target .git metadata (got %q)", value)
+		}
+		stem := seg
+		if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+			stem = stem[:dot]
+		}
+		if isGitMetaSegment(stem) {
+			return "", newConfigError("specialists.repo_dir must not target .git metadata (got %q)", value)
+		}
+		stemLower := strings.ToLower(strings.TrimRight(stem, " "))
+		if windowsReservedDeviceNames[stemLower] {
+			return "", newConfigError("specialists.repo_dir must not contain reserved Windows device name %q (got %q)", seg, value)
+		}
 	}
 	return cleaned, nil
 }

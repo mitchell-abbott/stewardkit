@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 
@@ -28,8 +30,8 @@ type backfillKeySpec struct {
 	expected any
 }
 
-func projectSpecialistsBackfillSpecs() []backfillKeySpec {
-	return []backfillKeySpec{
+var (
+	projectSpecialistsBackfillSpecs = []backfillKeySpec{
 		{key: "tailor_missing", tomlVal: tomlStr(DefaultSpecialistsTailorMissing), expected: DefaultSpecialistsTailorMissing},
 		{key: "storage", tomlVal: tomlStr(DefaultSpecialistsStorage), expected: DefaultSpecialistsStorage},
 		{key: "repo_dir", tomlVal: tomlStr(DefaultSpecialistsRepoDir), expected: DefaultSpecialistsRepoDir},
@@ -37,16 +39,14 @@ func projectSpecialistsBackfillSpecs() []backfillKeySpec {
 		{key: "ttl_days", tomlVal: fmt.Sprintf("%d", DefaultSpecialistsTTLDays), expected: int64(DefaultSpecialistsTTLDays)},
 		{key: "installed_stale_days", tomlVal: fmt.Sprintf("%d", DefaultSpecialistsInstalledStaleDays), expected: int64(DefaultSpecialistsInstalledStaleDays)},
 	}
-}
 
-func userSpecialistsBackfillSpecs() []backfillKeySpec {
-	return []backfillKeySpec{
+	userSpecialistsBackfillSpecs = []backfillKeySpec{
 		{key: "tailor_missing", tomlVal: tomlStr(DefaultSpecialistsTailorMissing), expected: DefaultSpecialistsTailorMissing},
 		{key: "min_match_score", tomlVal: FormatFloat(DefaultSpecialistsMinMatchScore), expected: DefaultSpecialistsMinMatchScore},
 		{key: "ttl_days", tomlVal: fmt.Sprintf("%d", DefaultSpecialistsTTLDays), expected: int64(DefaultSpecialistsTTLDays)},
 		{key: "installed_stale_days", tomlVal: fmt.Sprintf("%d", DefaultSpecialistsInstalledStaleDays), expected: int64(DefaultSpecialistsInstalledStaleDays)},
 	}
-}
+)
 
 func detectLineEnding(text string) string {
 	if strings.Contains(text, "\r\n") {
@@ -144,6 +144,13 @@ func isTOMLBareKeyByte(b byte) bool {
 		b == '_' || b == '-'
 }
 
+func tomlPathAt(section, keyPath []string, idx int) string {
+	if idx < len(section) {
+		return section[idx]
+	}
+	return keyPath[idx-len(section)]
+}
+
 func parseTOMLKeyPath(text string, pos int) ([]string, int, bool) {
 	n := len(text)
 	var parts []string
@@ -155,23 +162,45 @@ func parseTOMLKeyPath(text string, pos int) ([]string, int, bool) {
 		ch := text[pos]
 		switch ch {
 		case '"':
+			if strings.HasPrefix(text[pos:], `"""`) {
+				return nil, pos, false
+			}
 			end := scanTOMLBasicString(text, pos)
-			var tmp map[string]any
-			if err := toml.Unmarshal([]byte("k = "+text[pos:end]), &tmp); err != nil {
+			if end < pos+2 || text[end-1] != '"' {
 				return nil, pos, false
 			}
-			s, ok := tmp["k"].(string)
-			if !ok {
-				return nil, pos, false
+			raw := text[pos+1 : end-1]
+			if strings.IndexByte(raw, '\\') < 0 {
+				if strings.IndexAny(raw, "\r\n") >= 0 {
+					return nil, pos, false
+				}
+				parts = append(parts, raw)
+				pos = end
+			} else {
+				var tmp map[string]any
+				if err := toml.Unmarshal([]byte("k = "+text[pos:end]), &tmp); err != nil {
+					return nil, pos, false
+				}
+				s, ok := tmp["k"].(string)
+				if !ok {
+					return nil, pos, false
+				}
+				parts = append(parts, s)
+				pos = end
 			}
-			parts = append(parts, s)
-			pos = end
 		case '\'':
+			if strings.HasPrefix(text[pos:], `'''`) {
+				return nil, pos, false
+			}
 			end := scanTOMLLiteralString(text, pos)
 			if end < pos+2 || text[end-1] != '\'' {
 				return nil, pos, false
 			}
-			parts = append(parts, text[pos+1:end-1])
+			raw := text[pos+1 : end-1]
+			if strings.IndexAny(raw, "\r\n") >= 0 {
+				return nil, pos, false
+			}
+			parts = append(parts, raw)
 			pos = end
 		default:
 			start := pos
@@ -246,18 +275,114 @@ func scanTOMLValue(text string, pos int) int {
 	return j
 }
 
+// ReplaceTOMLHarnessesWithAll surgically replaces `[stewardkit].harnesses` in TOML text
+// with `"all"`, preserving comments, layout, and LF/CRLF line endings, and verifying via
+// TOML round-trip that only `stewardkit.harnesses` changed semantically.
+func ReplaceTOMLHarnessesWithAll(text string) (string, error) {
+	var origParsed map[string]any
+	if err := toml.Unmarshal([]byte(text), &origParsed); err != nil {
+		return "", wrapConfigError(err, "invalid TOML: %v", err)
+	}
+
+	n := len(text)
+	pos := 0
+	var section []string
+	matchStart, matchEnd := -1, -1
+
+	for pos < n {
+		pos = skipTOMLWS(text, pos)
+		if pos >= n {
+			break
+		}
+		ch := text[pos]
+		if ch == '\r' || ch == '\n' {
+			pos++
+			continue
+		}
+		if ch == '#' {
+			pos = skipTOMLLine(text, pos)
+			continue
+		}
+		if ch == '[' {
+			offset := 1
+			if strings.HasPrefix(text[pos:], "[[") {
+				offset = 2
+			}
+			lineEnd := skipTOMLLine(text, pos)
+			if sec, _, ok := parseTOMLKeyPath(text, pos+offset); ok {
+				section = sec
+			}
+			pos = lineEnd
+			continue
+		}
+
+		keyPath, afterKey, ok := parseTOMLKeyPath(text, pos)
+		if !ok {
+			pos = skipTOMLLine(text, pos)
+			continue
+		}
+		afterKey = skipTOMLWS(text, afterKey)
+		if afterKey >= n || text[afterKey] != '=' {
+			pos = skipTOMLLine(text, afterKey)
+			continue
+		}
+		valStart := skipTOMLWS(text, afterKey+1)
+		valEnd := scanTOMLValue(text, valStart)
+
+		if len(section) == 0 || section[0] == "stewardkit" {
+			fullLen := len(section) + len(keyPath)
+			if fullLen == 2 && tomlPathAt(section, keyPath, 0) == "stewardkit" && tomlPathAt(section, keyPath, 1) == "harnesses" {
+				matchStart, matchEnd = valStart, valEnd
+				break
+			}
+		}
+		pos = skipTOMLLine(text, valEnd)
+	}
+
+	if matchStart < 0 {
+		return "", newConfigError(
+			`unable to safely locate [stewardkit].harnesses in .stewardkit.toml to rewrite to "all" ` +
+				`(inline tables such as ` + "`stewardkit = { harnesses = [...] }`" + ` must be updated manually)`,
+		)
+	}
+
+	updated := text[:matchStart] + `"` + HarnessesAll + `"` + text[matchEnd:]
+
+	var newParsed map[string]any
+	if err := toml.Unmarshal([]byte(updated), &newParsed); err != nil {
+		return "", wrapConfigError(err, "rewritten .stewardkit.toml failed TOML validation: %v", err)
+	}
+
+	origWK, origOK := origParsed["stewardkit"].(map[string]any)
+	newWK, newOK := newParsed["stewardkit"].(map[string]any)
+	if !origOK || !newOK || newWK["harnesses"] != HarnessesAll {
+		return "", newConfigError(`rewritten .stewardkit.toml did not set stewardkit.harnesses = "all"`)
+	}
+
+	origOther := copyWithoutKey(origParsed, "stewardkit")
+	newOther := copyWithoutKey(newParsed, "stewardkit")
+	origWKRest := copyWithoutKey(origWK, "harnesses")
+	newWKRest := copyWithoutKey(newWK, "harnesses")
+	if !reflect.DeepEqual(origOther, newOther) || !reflect.DeepEqual(origWKRest, newWKRest) {
+		return "", newConfigError("rewritten .stewardkit.toml altered settings outside stewardkit.harnesses; aborting")
+	}
+
+	return updated, nil
+}
+
 type tomlScanInfo struct {
 	catalogValStart int
 	catalogValEnd   int
 
-	hasSpecTableHeader bool
-	specInsertPos      int // end of last assignment inside [stewardkit.specialists], or end of its header line
+	hasSpecTableHeader    bool
+	hasSpecSubtableHeader bool
+	specInsertPos         int // end of last assignment inside [stewardkit.specialists], or end of its header line
 
 	hasSpecInlineTable bool
 
-	hasSpecDottedInWK    bool
-	specDottedInsertPos  int
-	specDottedKeyPrefix  string // "specialists." inside [stewardkit], or "stewardkit.specialists." at root
+	hasSpecDottedInWK   bool
+	specDottedInsertPos int
+	specDottedKeyPrefix string // "specialists." inside [stewardkit], or "stewardkit.specialists." at root
 }
 
 func scanTOMLForBackfill(text string) tomlScanInfo {
@@ -295,9 +420,13 @@ func scanTOMLForBackfill(text string) tomlScanInfo {
 			lineEnd := skipTOMLLine(text, pos)
 			if sec, _, ok := parseTOMLKeyPath(text, pos+offset); ok {
 				section = sec
-				if !isArrayTable && len(sec) == 2 && sec[0] == "stewardkit" && sec[1] == "specialists" {
-					info.hasSpecTableHeader = true
-					info.specInsertPos = lineEnd
+				if len(sec) >= 2 && sec[0] == "stewardkit" && sec[1] == "specialists" {
+					if !isArrayTable && len(sec) == 2 {
+						info.hasSpecTableHeader = true
+						info.specInsertPos = lineEnd
+					} else if len(sec) >= 3 {
+						info.hasSpecSubtableHeader = true
+					}
 				}
 			}
 			pos = lineEnd
@@ -318,27 +447,33 @@ func scanTOMLForBackfill(text string) tomlScanInfo {
 		valEnd := scanTOMLValue(text, valStart)
 		lineEnd := skipTOMLLine(text, valEnd)
 
-		fullPath := make([]string, 0, len(section)+len(keyPath))
-		fullPath = append(fullPath, section...)
-		fullPath = append(fullPath, keyPath...)
-
-		if len(fullPath) == 2 && fullPath[0] == "stewardkit" && fullPath[1] == "recommended_specialist_catalog" {
-			info.catalogValStart = valStart
-			info.catalogValEnd = valEnd
+		if len(section) > 0 && section[0] != "stewardkit" {
+			pos = lineEnd
+			continue
 		}
-		if len(fullPath) == 2 && fullPath[0] == "stewardkit" && fullPath[1] == "specialists" {
-			if valStart < n && text[valStart] == '{' {
+
+		fullLen := len(section) + len(keyPath)
+		if fullLen == 2 && tomlPathAt(section, keyPath, 0) == "stewardkit" {
+			second := tomlPathAt(section, keyPath, 1)
+			if second == "recommended_specialist_catalog" {
+				info.catalogValStart = valStart
+				info.catalogValEnd = valEnd
+			} else if second == "specialists" && valStart < n && text[valStart] == '{' {
 				info.hasSpecInlineTable = true
 			}
 		}
+
 		if len(section) == 2 && section[0] == "stewardkit" && section[1] == "specialists" {
 			info.specInsertPos = lineEnd
-		} else if len(fullPath) >= 3 && fullPath[0] == "stewardkit" && fullPath[1] == "specialists" {
+		} else if (len(section) == 0 || (len(section) == 1 && section[0] == "stewardkit")) &&
+			fullLen >= 3 &&
+			tomlPathAt(section, keyPath, 0) == "stewardkit" &&
+			tomlPathAt(section, keyPath, 1) == "specialists" {
 			info.hasSpecDottedInWK = true
 			info.specDottedInsertPos = lineEnd
-			if len(section) == 1 && section[0] == "stewardkit" {
+			if len(section) == 1 {
 				info.specDottedKeyPrefix = "specialists."
-			} else if len(section) == 0 {
+			} else {
 				info.specDottedKeyPrefix = "stewardkit.specialists."
 			}
 		}
@@ -347,17 +482,17 @@ func scanTOMLForBackfill(text string) tomlScanInfo {
 	return info
 }
 
-func backfillTOML(text, label string, specs []backfillKeySpec) (string, []string, bool, error) {
-	origParsed, err := decodeTOMLMap(text, label)
-	if err != nil {
-		return "", nil, false, err
-	}
-
+func backfillTOML(
+	text string,
+	origParsed map[string]any,
+	label string,
+	specs []backfillKeySpec,
+) (string, map[string]any, []string, bool, error) {
 	var origWK map[string]any
 	if rawWK, ok := origParsed["stewardkit"]; ok {
 		wkMap, isMap := rawWK.(map[string]any)
 		if !isMap {
-			return "", nil, false, newConfigError("[stewardkit] in %s must be a table", label)
+			return "", nil, nil, false, newConfigError("[stewardkit] in %s must be a table", label)
 		}
 		origWK = wkMap
 	}
@@ -376,7 +511,7 @@ func backfillTOML(text, label string, specs []backfillKeySpec) (string, []string
 		if rawSpec, ok := origWK["specialists"]; ok {
 			specMap, isMap := rawSpec.(map[string]any)
 			if !isMap {
-				return "", nil, false, newConfigError("[stewardkit.specialists] in %s must be a table", label)
+				return "", nil, nil, false, newConfigError("[stewardkit.specialists] in %s must be a table", label)
 			}
 			origSpec = specMap
 		}
@@ -392,30 +527,36 @@ func backfillTOML(text, label string, specs []backfillKeySpec) (string, []string
 	}
 
 	if !needClearCatalog && len(missingSpecs) == 0 {
-		return text, []string{}, false, nil
+		return text, origParsed, []string{}, false, nil
 	}
 
 	eol := detectLineEnding(text)
 	updated := text
 	changes := make([]string, 0, len(missingSpecs)+1)
+	scan := scanTOMLForBackfill(updated)
 
 	// Step 1: Surgically clear legacy default recommended_specialist_catalog -> ""
 	if needClearCatalog {
-		scan := scanTOMLForBackfill(updated)
 		if scan.catalogValStart < 0 {
-			return "", nil, false, newConfigError(
+			return "", nil, nil, false, newConfigError(
 				"unable to safely locate [stewardkit].recommended_specialist_catalog in %s "+
 					"(inline tables must be updated manually)",
 				label,
 			)
 		}
 		updated = updated[:scan.catalogValStart] + `""` + updated[scan.catalogValEnd:]
+		delta := 2 - (scan.catalogValEnd - scan.catalogValStart)
+		if scan.specInsertPos >= scan.catalogValEnd {
+			scan.specInsertPos += delta
+		}
+		if scan.specDottedInsertPos >= scan.catalogValEnd {
+			scan.specDottedInsertPos += delta
+		}
 		changes = append(changes, `cleared legacy recommended_specialist_catalog default to ""`)
 	}
 
 	// Step 2: Surgically insert missing [stewardkit.specialists] keys or append table
 	if len(missingSpecs) > 0 {
-		scan := scanTOMLForBackfill(updated)
 		switch {
 		case scan.hasSpecTableHeader && scan.specInsertPos >= 0:
 			var block strings.Builder
@@ -432,7 +573,7 @@ func backfillTOML(text, label string, specs []backfillKeySpec) (string, []string
 			updated = updated[:scan.specInsertPos] + block.String() + updated[scan.specInsertPos:]
 
 		case scan.hasSpecInlineTable:
-			return "", nil, false, newConfigError(
+			return "", nil, nil, false, newConfigError(
 				"unable to backfill missing keys into inline [stewardkit].specialists table in %s "+
 					"(convert it to a [stewardkit.specialists] table manually)",
 				label,
@@ -453,8 +594,8 @@ func backfillTOML(text, label string, specs []backfillKeySpec) (string, []string
 			}
 			updated = updated[:scan.specDottedInsertPos] + block.String() + updated[scan.specDottedInsertPos:]
 
-		case origSpec != nil:
-			return "", nil, false, newConfigError(
+		case origSpec != nil && !scan.hasSpecSubtableHeader:
+			return "", nil, nil, false, newConfigError(
 				"unable to safely locate [stewardkit.specialists] in %s "+
 					"(inline tables must be updated manually)",
 				label,
@@ -488,13 +629,13 @@ func backfillTOML(text, label string, specs []backfillKeySpec) (string, []string
 	// Step 3: Verify via TOML round-trip that ONLY the intended keys changed semantically.
 	newParsed, err := decodeTOMLMap(updated, label)
 	if err != nil {
-		return "", nil, false, wrapConfigError(err, "rewritten %s failed TOML validation: %v", label, err)
+		return "", nil, nil, false, wrapConfigError(err, "rewritten %s failed TOML validation: %v", label, err)
 	}
 	if err := verifyBackfillSemanticDiff(origParsed, newParsed, label, needClearCatalog, missingSpecs); err != nil {
-		return "", nil, false, err
+		return "", nil, nil, false, err
 	}
 
-	return updated, changes, true, nil
+	return updated, newParsed, changes, true, nil
 }
 
 func verifyBackfillSemanticDiff(
@@ -600,13 +741,17 @@ func BackfillProjectConfigTOML(text, label string) (*BackfillResult, error) {
 	if label == "" {
 		label = ConfigFilename
 	}
-	// Validate original config first so invalid TOML/schema fails closed.
-	origCfg, _, err := parseProjectConfigTOML(text, label, nil)
+	origParsed, err := decodeTOMLMap(text, label)
+	if err != nil {
+		return nil, err
+	}
+	// Validate original config first so invalid schema fails closed.
+	origCfg, _, err := parseProjectConfigTOMLMap(origParsed, label, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	updated, changes, changed, err := backfillTOML(text, label, projectSpecialistsBackfillSpecs())
+	updated, newParsed, changes, changed, err := backfillTOML(text, origParsed, label, projectSpecialistsBackfillSpecs)
 	if err != nil {
 		return nil, err
 	}
@@ -620,7 +765,7 @@ func BackfillProjectConfigTOML(text, label string) (*BackfillResult, error) {
 		}, nil
 	}
 
-	validatedCfg, _, err := parseProjectConfigTOML(updated, label, nil)
+	validatedCfg, _, err := parseProjectConfigTOMLMap(newParsed, label, nil)
 	if err != nil {
 		return nil, wrapConfigError(err, "rewritten %s failed config validation: %v", label, err)
 	}
@@ -641,11 +786,15 @@ func BackfillUserConfigTOML(text, label string) (*BackfillResult, error) {
 	if label == "" {
 		label = UserConfigFilename
 	}
-	if _, err := parseUserConfigTOML(text, label); err != nil {
+	origParsed, err := decodeTOMLMap(text, label)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := parseUserConfigTOMLMap(origParsed, label); err != nil {
 		return nil, err
 	}
 
-	updated, changes, changed, err := backfillTOML(text, label, userSpecialistsBackfillSpecs())
+	updated, newParsed, changes, changed, err := backfillTOML(text, origParsed, label, userSpecialistsBackfillSpecs)
 	if err != nil {
 		return nil, err
 	}
@@ -658,7 +807,7 @@ func BackfillUserConfigTOML(text, label string) (*BackfillResult, error) {
 		}, nil
 	}
 
-	if _, err := parseUserConfigTOML(updated, label); err != nil {
+	if _, err := parseUserConfigTOMLMap(newParsed, label); err != nil {
 		return nil, wrapConfigError(err, "rewritten %s failed user config validation: %v", label, err)
 	}
 	return &BackfillResult{
@@ -671,7 +820,8 @@ func BackfillUserConfigTOML(text, label string) (*BackfillResult, error) {
 
 // BackfillUserConfig surgically backfills the user-level config.toml resolved
 // from opts, refusing missing files, symlinks/junctions, non-regular files, and
-// dangling/cyclic XDG/APPDATA ancestors.
+// dangling/cyclic XDG/APPDATA ancestors. Reads and atomic writes are strictly
+// pinned to the resolved parent directory via os.Root.
 func BackfillUserConfig(opts ResolveOptions, dryRun bool) (*BackfillResult, error) {
 	ucFile, err := UserConfigPath(opts)
 	if err != nil {
@@ -685,24 +835,20 @@ func BackfillUserConfig(opts ResolveOptions, dryRun bool) (*BackfillResult, erro
 		return nil, newConfigError("user config not found at %s (run `stewardkit user-config init` to create one)", ucFile)
 	}
 
-	isLink, err := fsutil.IsSymlinkOrJunction(resolvedFile)
-	if err != nil {
-		return nil, wrapConfigError(err, "unable to inspect user config path %s: %v", ucFile, err)
-	}
-	if isLink {
-		return nil, newConfigError("refusing to overwrite symlinked user config: %s", ucFile)
-	}
+	resolvedParent := filepath.Dir(resolvedFile)
+	base := filepath.Base(resolvedFile)
 
-	info, err := os.Lstat(resolvedFile)
+	rawText, err := fsutil.ReadRegularUTF8InRoot(resolvedParent, base, MaxConfigBytes)
 	if err != nil {
-		return nil, wrapConfigError(err, "unable to inspect user config path %s: %v", ucFile, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, newConfigError("user config path must be a regular file: %s", ucFile)
-	}
-
-	rawText, err := fsutil.ReadRegularUTF8Bounded(resolvedFile, MaxConfigBytes)
-	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, newConfigError("user config not found at %s (run `stewardkit user-config init` to create one)", ucFile)
+		}
+		if errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			return nil, newConfigError("refusing to overwrite symlinked user config: %s", ucFile)
+		}
+		if errors.Is(err, fsutil.ErrNotRegularFile) {
+			return nil, newConfigError("user config path must be a regular file: %s", ucFile)
+		}
 		return nil, wrapConfigError(err, "unable to read %s: %v", ucFile, err)
 	}
 
@@ -720,7 +866,13 @@ func BackfillUserConfig(opts ResolveOptions, dryRun bool) (*BackfillResult, erro
 		res.Action = "would-update"
 		return res, nil
 	}
-	if err := fsutil.WriteFileAtomic(ucFile, []byte(res.Content), 0); err != nil {
+	if err := fsutil.WriteFileAtomicInRoot(resolvedParent, base, []byte(res.Content), 0); err != nil {
+		if errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			return nil, newConfigError("refusing to overwrite symlinked user config: %s", ucFile)
+		}
+		if errors.Is(err, fsutil.ErrNotRegularFile) {
+			return nil, newConfigError("user config path must be a regular file: %s", ucFile)
+		}
 		return nil, wrapConfigError(err, "unable to write user config %s: %v", ucFile, err)
 	}
 	return res, nil

@@ -26,7 +26,7 @@ type syncJSONPayload struct {
 	HarnessesBackfillDetail *string          `json:"harnesses_backfill_detail,omitempty"`
 	ConfigBackfill          *string          `json:"config_backfill,omitempty"`
 	ConfigBackfillDetail    *string          `json:"config_backfill_detail,omitempty"`
-	ConfigBackfillChanges   []string         `json:"config_backfill_changes,omitempty"`
+	ConfigBackfillChanges   *[]string        `json:"config_backfill_changes,omitempty"`
 }
 
 func (a *App) newSyncCommand() *cobra.Command {
@@ -97,7 +97,7 @@ func (a *App) newSyncCommand() *cobra.Command {
 					if changes == nil {
 						changes = []string{}
 					}
-					payload.ConfigBackfillChanges = changes
+					payload.ConfigBackfillChanges = &changes
 				}
 				if err := emitJSON(a.Stdout, payload); err != nil {
 					return a.emitError("sync", err, false)
@@ -112,7 +112,7 @@ func (a *App) newSyncCommand() *cobra.Command {
 			if dryRun {
 				prefix = "[dry-run] "
 			}
-			rows := make([][3]string, 0, len(report.Results)+len(report.Errors)+1)
+			rows := make([][3]string, 0, len(report.Results)+len(report.Errors)+2)
 			if report.HarnessesBackfill != nil {
 				rows = append(rows, [3]string{
 					"PASS",
