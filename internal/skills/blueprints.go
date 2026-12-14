@@ -1,11 +1,17 @@
 package skills
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 )
 
 // RequiredTailoredSections lists the exact six canonical Markdown H2 section
@@ -82,6 +88,75 @@ func cloneBlueprint(bp DomainBlueprint) DomainBlueprint {
 	bp.WorkflowGuardrails = slices.Clone(bp.WorkflowGuardrails)
 	bp.OutputContract = slices.Clone(bp.OutputContract)
 	return bp
+}
+
+func buildPerformanceAuditMethodology() []string {
+	out := make([]string, 0, 1+len(perfspecs.PerfFocusDomains))
+	out = append(out, fmt.Sprintf("Audit systematically across all %d Performance Audit domains:", len(perfspecs.PerfFocusDomains)))
+	for i, dom := range perfspecs.PerfFocusDomains {
+		out = append(out, fmt.Sprintf("  %d. %s (`%s`) — %s", i+1, dom.Label, dom.Key, dom.Guidance))
+	}
+	return out
+}
+
+// quoteYAMLString encodes s as a strictly valid YAML 1.2 double-quoted scalar
+// using JSON encoding (with HTML escaping disabled) so every value round-trips
+// losslessly through ParseFrontmatter's json.Unmarshal decoder.
+func quoteYAMLString(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+// longestBacktickRun returns the longest contiguous run of ASCII backticks in s.
+func longestBacktickRun(s string) int {
+	maxRun := 0
+	cur := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	return maxRun
+}
+
+// markdownCodeSpan wraps s in a CommonMark-safe inline code span using a fence
+// strictly longer than any contiguous backtick run inside s.
+func markdownCodeSpan(s string) string {
+	if s == "" {
+		return "``"
+	}
+	delim := strings.Repeat("`", longestBacktickRun(s)+1)
+	pad := strings.HasPrefix(s, "`") ||
+		strings.HasSuffix(s, "`") ||
+		(strings.HasPrefix(s, " ") && strings.HasSuffix(s, " ") && strings.Trim(s, " ") != "")
+	if pad {
+		return delim + " " + s + " " + delim
+	}
+	return delim + s + delim
+}
+
+// markdownFence wraps content in a CommonMark-safe fenced code block using a
+// backtick fence strictly longer than 3 and any contiguous backtick run inside content.
+func markdownFence(content, info string) string {
+	fenceLen := longestBacktickRun(content) + 1
+	if fenceLen < 3 {
+		fenceLen = 3
+	}
+	fence := strings.Repeat("`", fenceLen)
+	safeInfo := strings.ReplaceAll(SanitizeTerminalText(info), "`", "")
+	body := strings.TrimSuffix(content, "\n")
+	if body == "" {
+		return fence + safeInfo + "\n" + fence
+	}
+	return fence + safeInfo + "\n" + body + "\n" + fence
 }
 
 var canonicalBlueprints = map[string]DomainBlueprint{
@@ -165,21 +240,11 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 	},
 	"performance-audit": {
-		Domain:  "performance-audit",
-		Title:   "Performance Audit Specialist",
-		Kind:    DomainKindRole,
-		Mission: "Audit diffs and hot paths across all 8 StewardKit performance engineering domains to prevent latency regressions, algorithmic blowups, unbounded memory growth, I/O bottlenecks, and resource leaks.",
-		CoreMethodology: []string{
-			"Audit systematically across all 8 Performance Audit domains:",
-			"  1. Algorithmic Complexity & Scaling — O(n^2)/O(2^n) loops, repeated linear scans in hot loops, catastrophic regex backtracking (ReDoS), unbounded recursion.",
-			"  2. Memory, Allocations & GC Pressure — unbounded io.ReadAll / file/HTTP reads, repeated string concatenation in loops, oversized slice/map retention, avoidable copies.",
-			"  3. I/O, Network & Blocking Calls — N+1 DB/RPC/filesystem queries, missing timeouts or context cancellation, synchronous I/O on request/UI hot paths, blocking on FIFOs/pipes.",
-			"  4. Concurrency & Contention — coarse lock scopes held across I/O, goroutine/thread/task leaks, channel deadlocks, shared-state contention, false sharing.",
-			"  5. Database & Query Plans — missing indexes, unselective full table scans, unbatched bulk writes, long-lived transactions holding locks.",
-			"  6. Caching & Invalidation — unbounded in-memory caches without eviction, cache stampedes, redundant recomputation of pure/static work per call (e.g. compiling regexes inside loops).",
-			"  7. Frontend, Asset & Rendering Budgets — bundle bloat, unnecessary re-renders, layout thrashing, unoptimized assets, blocking main-thread work.",
-			"  8. Startup, Cold-Start & Resource Cleanup — unclosed file descriptors/HTTP response bodies/DB rows, heavy eager init work, leaked temporary directories.",
-		},
+		Domain:          "performance-audit",
+		Title:           "Performance Audit Specialist",
+		Kind:            DomainKindRole,
+		Mission:         "Audit diffs and hot paths across all 8 canonical StewardKit performance engineering domains to prevent latency regressions, algorithmic blowups, unbounded memory growth, I/O bottlenecks, and resource leaks.",
+		CoreMethodology: buildPerformanceAuditMethodology(),
 		FailureModes: []string{
 			"Compiling regexes, parsing configs, or walking entire directory trees repeatedly inside per-item loops.",
 			"Loading entire untrusted or large files into memory without byte caps or streaming limits.",
@@ -200,7 +265,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		OutputContract: []string{
 			"MUST include the exact severity tally line: `X Critical | X High | X Medium | X Low`.",
-			"For each finding specify: Severity, Performance Domain (1-8), File:Line, Complexity/Resource Impact, Scaling Trigger, and Concrete Optimization.",
+			"For each finding specify: Severity, Performance Domain (canonical key/label), File:Line, Complexity/Resource Impact, Scaling Trigger, and Concrete Optimization.",
 			"When clean, explicitly emit `0 Critical | 0 High | 0 Medium | 0 Low`.",
 		},
 	},
@@ -405,7 +470,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		FailureModes: []string{
 			"Main-thread jank/ANRs from synchronous I/O, JSON decoding, or image processing on the UI thread.",
-			"Retain cycles, leaked observers/coroutinues/streams across navigation, or crashes on background-to-foreground state restoration.",
+			"Retain cycles, leaked observers/coroutines/streams across navigation, or crashes on background-to-foreground state restoration.",
 			"Storing tokens/PII in unencrypted preferences/UserDefaults instead of Keychain/Keystore, or trusting unvalidated deep links/intents.",
 			"Unbounded image/cache memory growth triggering OS OOM kills.",
 		},
@@ -588,7 +653,8 @@ func formatDomainTitle(slug string) string {
 		if len(p) == 0 {
 			continue
 		}
-		parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		r, size := utf8.DecodeRuneInString(p)
+		parts[i] = string(unicode.ToUpper(r)) + p[size:]
 	}
 	return strings.Join(parts, " ")
 }
@@ -608,54 +674,81 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 	if opts.Context == nil {
 		return "", newSkillsError("tailor brief requires a non-nil RepoContextPacket")
 	}
+	if opts.Context.Policy.Mode == config.ModeExcluded {
+		return "", newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
 
 	storage := opts.Storage
 	if storage == "" {
 		storage = TailoredStorageCache
 	}
+	switch storage {
+	case TailoredStorageCache:
+		// Valid in both Project Mode and Global Mode.
+	case TailoredStorageRepo:
+		if opts.Context.Policy.Mode != config.ModeProject {
+			return "", newSkillsError("tailor brief storage 'repo' requires Project Mode (.stewardkit.toml)")
+		}
+	default:
+		return "", newSkillsError("invalid tailor brief storage %q: must be 'cache' or 'repo'", opts.Storage)
+	}
+
 	bp := BlueprintForDomain(slug)
 	generatedAt := resolveClock(opts.Now).Format(time.RFC3339)
 
 	skillName := "stewardkit-tailored-" + slug
 	desc := buildTailoredSkillDescription(bp, opts.Context)
 
+	safeCacheID := sanitizeFact(opts.Context.RepoCacheID)
+	safeVer := sanitizeFact(opts.Context.Fingerprint.StewardKitVersion)
+	safeStackHash := sanitizeFact(opts.Context.Fingerprint.StackManifestHash)
+	safeRulesHash := sanitizeFact(opts.Context.Fingerprint.RulesHash)
+	safeTargetPath := sanitizeFact(opts.TargetPath)
+
+	var yamlBuf strings.Builder
+	yamlBuf.WriteString("---\n")
+	fmt.Fprintf(&yamlBuf, "name: %s\n", skillName)
+	fmt.Fprintf(&yamlBuf, "description: %s\n", quoteYAMLString(desc))
+	yamlBuf.WriteString("tailored: true\n")
+	fmt.Fprintf(&yamlBuf, "domain: %s\n", slug)
+	fmt.Fprintf(&yamlBuf, "stewardkit_version: %s\n", quoteYAMLString(safeVer))
+	fmt.Fprintf(&yamlBuf, "stack_manifest_hash: %s\n", quoteYAMLString(safeStackHash))
+	fmt.Fprintf(&yamlBuf, "rules_hash: %s\n", quoteYAMLString(safeRulesHash))
+	fmt.Fprintf(&yamlBuf, "generated_at: %s\n", quoteYAMLString(generatedAt))
+	yamlBuf.WriteString("---")
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Specialist Author Brief: %s (`%s`)\n\n", bp.Title, slug)
-	fmt.Fprintf(&b, "- **Domain**: `%s` (%s)\n", slug, bp.Kind)
-	fmt.Fprintf(&b, "- **Storage Mode**: `%s`\n", storage)
-	if strings.TrimSpace(opts.TargetPath) != "" {
-		fmt.Fprintf(&b, "- **Target SKILL.md Path**: `%s`\n", SanitizeTerminalText(opts.TargetPath))
+	fmt.Fprintf(&b, "# Specialist Author Brief: %s (%s)\n\n", sanitizeFact(bp.Title), markdownCodeSpan(slug))
+	fmt.Fprintf(&b, "- **Domain**: %s (%s)\n", markdownCodeSpan(slug), sanitizeFact(string(bp.Kind)))
+	fmt.Fprintf(&b, "- **Storage Mode**: %s\n", markdownCodeSpan(string(storage)))
+	if safeTargetPath != "" {
+		fmt.Fprintf(&b, "- **Target SKILL.md Path**: %s\n", markdownCodeSpan(safeTargetPath))
 	}
-	fmt.Fprintf(&b, "- **Repo Cache ID**: `%s`\n", opts.Context.RepoCacheID)
-	fmt.Fprintf(&b, "- **StewardKit Version**: `%s`\n", opts.Context.Fingerprint.StewardKitVersion)
-	fmt.Fprintf(&b, "- **Generated At**: `%s`\n\n", generatedAt)
+	fmt.Fprintf(&b, "- **Repo Cache ID**: %s\n", markdownCodeSpan(safeCacheID))
+	fmt.Fprintf(&b, "- **StewardKit Version**: %s\n", markdownCodeSpan(safeVer))
+	fmt.Fprintf(&b, "- **Generated At**: %s\n\n", markdownCodeSpan(generatedAt))
 
-	b.WriteString("## 1. Exact Required YAML Frontmatter\n\n")
+	sec := 1
+	fmt.Fprintf(&b, "## %d. Exact Required YAML Frontmatter\n\n", sec)
+	sec++
 	b.WriteString("Copy this YAML frontmatter block verbatim at the top of the tailored `SKILL.md` (do not omit or alter fingerprint keys):\n\n")
-	b.WriteString("```yaml\n")
-	b.WriteString("---\n")
-	fmt.Fprintf(&b, "name: %s\n", skillName)
-	fmt.Fprintf(&b, "description: %s\n", strconv.Quote(desc))
-	b.WriteString("tailored: true\n")
-	fmt.Fprintf(&b, "domain: %s\n", slug)
-	fmt.Fprintf(&b, "stewardkit_version: %s\n", strconv.Quote(opts.Context.Fingerprint.StewardKitVersion))
-	fmt.Fprintf(&b, "stack_manifest_hash: %s\n", strconv.Quote(opts.Context.Fingerprint.StackManifestHash))
-	fmt.Fprintf(&b, "rules_hash: %s\n", strconv.Quote(opts.Context.Fingerprint.RulesHash))
-	fmt.Fprintf(&b, "generated_at: %s\n", strconv.Quote(generatedAt))
-	b.WriteString("---\n")
-	b.WriteString("```\n\n")
+	b.WriteString(markdownFence(yamlBuf.String(), "yaml"))
+	b.WriteString("\n\n")
 
-	b.WriteString("## 2. Live Repository Stack & Policy Context\n\n")
+	fmt.Fprintf(&b, "## %d. Live Repository Stack & Policy Context\n\n", sec)
+	sec++
 	b.WriteString(opts.Context.RenderCompactRepoContext())
 	b.WriteString("\n")
 
 	if strings.TrimSpace(opts.TaskDesc) != "" || len(opts.ChangedFiles) > 0 {
-		b.WriteString("## 3. Active Task & Branch Focus Overlay\n\n")
+		fmt.Fprintf(&b, "## %d. Active Task & Branch Focus Overlay\n\n", sec)
+		sec++
 		b.WriteString(opts.Context.RenderPerTaskOverlay(slug, opts.TaskDesc, opts.ChangedFiles))
 		b.WriteString("\n")
 	}
 
-	b.WriteString("## 4. Embedded Domain Blueprint Rubric\n\n")
+	fmt.Fprintf(&b, "## %d. Embedded Domain Blueprint Rubric\n\n", sec)
+	sec++
 	fmt.Fprintf(&b, "**Mission**: %s\n\n", bp.Mission)
 
 	writeBulletSection(&b, "Core Methodology", bp.CoreMethodology)
@@ -667,14 +760,15 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 		writeBulletSection(&b, "Required Output Contract", bp.OutputContract)
 	}
 
-	b.WriteString("## 5. Mandatory 6-Section Structure Checklist\n\n")
+	fmt.Fprintf(&b, "## %d. Mandatory 6-Section Structure Checklist\n\n", sec)
+	sec++
 	b.WriteString("The tailored `SKILL.md` MUST include all six exact `## ` section headings below in order:\n\n")
 	for i, heading := range RequiredTailoredSections {
-		fmt.Fprintf(&b, "%d. `## %s`\n", i+1, heading)
+		fmt.Fprintf(&b, "%d. %s\n", i+1, markdownCodeSpan("## "+heading))
 	}
 	b.WriteString("\n")
 
-	b.WriteString("## 6. Authoring Quality, Stack-Grounding & Hard-Ban Requirements\n\n")
+	fmt.Fprintf(&b, "## %d. Authoring Quality, Stack-Grounding & Hard-Ban Requirements\n\n", sec)
 	b.WriteString("- **Anti-Stub Mandate**: Every one of the six required sections must contain concrete, actionable, repo-grounded engineering guidance. Never emit placeholder text, TODOs, empty bullets, or generic one-line summaries.\n")
 	b.WriteString("- **Stack-Grounding Mandate**: Anchor invariants, idioms, failure modes, and verification commands directly to this repository's detected languages, runtimes, manifests, dependencies, and configured test command.\n")
 	b.WriteString("- **Secret & Hygiene Mandate**: Never embed credentials, tokens, private keys, or machine-local secret paths in the tailored skill.\n")

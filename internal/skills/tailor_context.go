@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pelletier/go-toml/v2"
 
@@ -46,6 +47,13 @@ const (
 
 	// maxPolicyExcerptChars bounds rules and intent excerpts in context packets.
 	maxPolicyExcerptChars = 1200
+
+	// maxPolicyExcerptLines bounds the number of non-empty lines collected per excerpt.
+	maxPolicyExcerptLines = 24
+
+	// excerptLookaheadGuardBytes keeps extra bytes before redaction so secrets near
+	// the truncation boundary are still fully visible to redaction regexes.
+	excerptLookaheadGuardBytes = 1024
 
 	// maxOverlayChangedFiles caps changed file listings rendered in per-task overlays.
 	maxOverlayChangedFiles = 40
@@ -97,10 +105,15 @@ var (
 	godotNameRE         = regexp.MustCompile(`config/name="([^"]{1,128})"`)
 	zigMinVerRE         = regexp.MustCompile(`minimum_zig_version\s*=\s*"([^"]{1,32})"`)
 	dockerfileFromRE    = regexp.MustCompile(`(?i)^\s*FROM\s+(?:--platform=[^\s]+\s+)?([^\s]+)`)
-	composeServiceRE    = regexp.MustCompile(`^  ([A-Za-z0-9][A-Za-z0-9_.-]{0,63}):\s*$`)
+	composeServiceRE    = regexp.MustCompile(`^  ([A-Za-z0-9][A-Za-z0-9_.-]{0,63}):(?:\s*(?:#.*)?)?$`)
 	pubspecSDKRE        = regexp.MustCompile(`^\s*sdk:\s*["']?([^"'\n#]{1,64})["']?`)
 	pubspecDepRE        = regexp.MustCompile(`^  ([a-z0-9_]{1,64}):`)
 	stewardkitManagedRE = regexp.MustCompile(`(?s)<!--\s*stewardkit:start\s*-->.*?<!--\s*stewardkit:end\s*-->`)
+
+	// Context-specific secret redaction patterns (linear-time RE2, compiled once).
+	bearerBasicAuthRE    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})`)
+	extraProviderTokenRE = regexp.MustCompile(`(^|[^A-Za-z0-9])(npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})`)
+	inlineSecretAssignRE = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]{0,40}(?:_?TOKEN|_?SECRET|_?API_?KEY|_?ACCESS_?KEY|_?PRIVATE_?KEY|_?PASSWORD|_?PASSWD|_?AUTH_?KEY))\s*([=:])\s*("[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"'` + "`" + `;,]{6,})`)
 )
 
 // TailorContextOptions configures InspectRepoContext.
@@ -218,6 +231,71 @@ func computeDeterministicHash(entries []hashedFileEntry) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// redactTailorContextSecrets chains prescreens.SanitizeSubprocessErrorText
+// (which strips URL userinfo credentials and runs prescreens.RedactSecretsInText)
+// with additional linear-time RE2 patterns for Bearer/Basic auth headers,
+// npm_/glpat-/AIza tokens, and inline secret assignments.
+func redactTailorContextSecrets(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := prescreens.SanitizeSubprocessErrorText(s)
+	out = bearerBasicAuthRE.ReplaceAllString(out, "$1 [REDACTED]")
+	out = extraProviderTokenRE.ReplaceAllString(out, "$1[REDACTED]")
+	out = redactInlineSecretAssignments(out)
+	return out
+}
+
+func isPlaceholderSecretValue(raw string) bool {
+	val := strings.TrimSpace(raw)
+	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+		val = strings.TrimSpace(val[1 : len(val)-1])
+	}
+	if val == "" {
+		return true
+	}
+	if strings.HasPrefix(val, "$") || (strings.HasPrefix(val, "<") && strings.HasSuffix(val, ">")) ||
+		(strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}")) {
+		return true
+	}
+	lower := strings.ToLower(val)
+	switch lower {
+	case "true", "false", "null", "none", "redacted", "[redacted]", "***redacted***", "changeme", "placeholder", "example", "dummy", "test":
+		return true
+	}
+	return strings.HasPrefix(lower, "your_") ||
+		strings.HasPrefix(lower, "your-") ||
+		strings.HasPrefix(lower, "example_") ||
+		strings.Contains(lower, "redacted")
+}
+
+func redactInlineSecretAssignments(s string) string {
+	matches := inlineSecretAssignRE.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, m := range matches {
+		if len(m) < 8 {
+			continue
+		}
+		valStart, valEnd := m[6], m[7]
+		if isPlaceholderSecretValue(s[valStart:valEnd]) {
+			continue
+		}
+		b.WriteString(s[last:valStart])
+		b.WriteString("[REDACTED]")
+		last = valEnd
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
 // InspectRepoContext inspects root-level stack manifests, harness rule files,
 // .stewardkit.toml, and docs.intent strictly confined inside repoRoot via Go 1.24 os.Root.
 // All extracted snippets are secret-redacted and terminal-sanitized.
@@ -232,6 +310,9 @@ func InspectRepoContext(
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if cfg != nil && cfg.Mode == config.ModeExcluded {
+		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 
 	trimmedRoot := strings.TrimSpace(repoRoot)
@@ -270,7 +351,7 @@ func InspectRepoContext(
 
 	warnings := make([]string, 0)
 	addWarning := func(msg string) {
-		safe := SanitizeTerminalText(prescreens.RedactSecretsInText(msg))
+		safe := SanitizeTerminalText(redactTailorContextSecrets(msg))
 		if safe != "" && !slices.Contains(warnings, safe) {
 			warnings = append(warnings, safe)
 		}
@@ -348,6 +429,7 @@ func InspectRepoContext(
 			content: content,
 		})
 		summary := extractManifestSummary(relPath, content)
+		summary.Path = sanitizeFact(relPath)
 		manifests = append(manifests, summary)
 		addEco(summary.Ecosystem)
 		for _, l := range summary.Languages {
@@ -367,13 +449,13 @@ func InspectRepoContext(
 	}
 	if cfg != nil {
 		if cfg.Mode != "" {
-			policy.Mode = cfg.Mode
+			policy.Mode = sanitizeFact(cfg.Mode)
 		}
 		if cfg.Profile != "" {
-			policy.Profile = cfg.Profile
+			policy.Profile = sanitizeFact(cfg.Profile)
 		}
 		if cfg.OrchestrationMode != "" {
-			policy.OrchestrationMode = cfg.OrchestrationMode
+			policy.OrchestrationMode = sanitizeFact(cfg.OrchestrationMode)
 		}
 		if cfg.Git.DefaultBranch != "" {
 			policy.DefaultBranch = sanitizeFact(cfg.Git.DefaultBranch)
@@ -413,7 +495,6 @@ func InspectRepoContext(
 	}
 
 	rulesHashEntries := make([]hashedFileEntry, 0, len(ruleCandidates))
-	var rulesExcerptParts []string
 	for _, relPath := range ruleCandidates {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -432,24 +513,21 @@ func InspectRepoContext(
 		switch relPath {
 		case "AGENTS.md", "GEMINI.md", "CLAUDE.md":
 			policy.RuleFiles = append(policy.RuleFiles, relPath)
-			if len(rulesExcerptParts) == 0 {
+			if policy.RulesExcerpt == "" {
 				if excerpt := extractRuleExcerpt(content); excerpt != "" {
-					rulesExcerptParts = append(rulesExcerptParts, excerpt)
+					policy.RulesExcerpt = excerpt
 				}
 			}
 		}
 		if intentRel != "" && relPath == intentRel {
-			policy.IntentFile = intentRel
+			policy.IntentFile = sanitizeFact(intentRel)
 			policy.IntentExcerpt = extractBoundedExcerpt(content, maxPolicyExcerptChars)
 		}
 	}
-	if len(rulesExcerptParts) > 0 {
-		policy.RulesExcerpt = extractBoundedExcerpt(strings.Join(rulesExcerptParts, "\n"), maxPolicyExcerptChars)
-	}
 
-	ver := strings.TrimSpace(opts.StewardKitVersion)
+	ver := sanitizeFact(opts.StewardKitVersion)
 	if ver == "" {
-		ver = version.Version
+		ver = sanitizeFact(version.Version)
 	}
 
 	return &RepoContextPacket{
@@ -519,41 +597,132 @@ func readConfinedRepoFile(rootHandle *os.Root, relPath string, maxBytes int64) (
 }
 
 func sanitizeFact(s string) string {
-	return SanitizeTerminalText(prescreens.RedactSecretsInText(s))
+	return SanitizeTerminalText(redactTailorContextSecrets(s))
 }
 
 func extractRuleExcerpt(raw string) string {
 	stripped := stewardkitManagedRE.ReplaceAllString(raw, "")
-	stripped = strings.TrimSpace(stripped)
-	if stripped == "" {
+	if strings.TrimSpace(stripped) == "" {
 		return ""
 	}
 	return extractBoundedExcerpt(stripped, maxPolicyExcerptChars)
 }
 
+// extractBoundedExcerpt lazily scans up to maxPolicyExcerptLines non-empty lines
+// bounded to max(maxChars*4, 1024) + 1024 bytes (guaranteeing >= 1 KiB lookahead
+// past the truncation point before secret redaction), runs secret redaction and
+// multiline terminal sanitization on that small slice only, and truncates to
+// maxChars runes via UTF-8 byte-index scanning without full-string []rune copies.
 func extractBoundedExcerpt(raw string, maxChars int) string {
-	redacted := prescreens.RedactSecretsInText(raw)
-	cleaned := SanitizeMultilineTerminalText(redacted)
-	var kept []string
-	for _, line := range strings.Split(cleaned, "\n") {
-		trimmed := strings.TrimSpace(line)
+	if raw == "" || maxChars <= 0 {
+		return ""
+	}
+	workBase := maxChars * 4
+	if workBase < 1024 {
+		workBase = 1024
+	}
+	maxWorkBytes := workBase + excerptLookaheadGuardBytes
+
+	var work strings.Builder
+	workCap := len(raw)
+	if workCap > maxWorkBytes {
+		workCap = maxWorkBytes
+	}
+	work.Grow(workCap)
+
+	lineCount := 0
+	pos := 0
+	n := len(raw)
+	for pos < n && lineCount < maxPolicyExcerptLines && work.Len() < maxWorkBytes {
+		nl := strings.IndexByte(raw[pos:], '\n')
+		var line string
+		if nl < 0 {
+			line = raw[pos:]
+			pos = n
+		} else {
+			line = raw[pos : pos+nl]
+			pos += nl + 1
+		}
+		// Strip ANSI/control sequences and collapse whitespace before byte budgeting
+		// so ANSI padding cannot exhaust maxWorkBytes before real content/secrets.
+		trimmed := SanitizeTerminalText(line)
 		if trimmed == "" {
 			continue
 		}
-		kept = append(kept, trimmed)
-		if len(kept) >= 24 {
+		needSep := 0
+		if work.Len() > 0 {
+			needSep = 1
+		}
+		remaining := maxWorkBytes - work.Len() - needSep
+		if remaining <= 0 {
 			break
 		}
+		if len(trimmed) > remaining {
+			cut := remaining
+			for cut > 0 && !utf8.RuneStart(trimmed[cut]) {
+				cut--
+			}
+			// Walk back to the preceding whitespace boundary (or drop the partial token)
+			// so a secret token can never be chopped mid-value below redaction regex length.
+			if cut < len(trimmed) && trimmed[cut] != ' ' {
+				if sp := strings.LastIndexByte(trimmed[:cut], ' '); sp >= 0 {
+					cut = sp
+				} else {
+					cut = 0
+				}
+			}
+			if cut > 0 {
+				if needSep == 1 {
+					work.WriteByte('\n')
+				}
+				work.WriteString(strings.TrimRight(trimmed[:cut], " "))
+				lineCount++
+			}
+			break
+		}
+		if needSep == 1 {
+			work.WriteByte('\n')
+		}
+		work.WriteString(trimmed)
+		lineCount++
 	}
-	joined := strings.Join(kept, "\n")
-	runes := []rune(joined)
-	if len(runes) <= maxChars {
-		return joined
+
+	if work.Len() == 0 {
+		return ""
 	}
-	if maxChars <= 3 {
-		return string(runes[:maxChars])
+	redacted := redactTailorContextSecrets(work.String())
+	cleaned := SanitizeMultilineTerminalText(redacted)
+	return truncateRunesStreaming(cleaned, maxChars)
+}
+
+func truncateRunesStreaming(s string, maxChars int) string {
+	if maxChars <= 0 || s == "" {
+		return ""
 	}
-	return strings.TrimSpace(string(runes[:maxChars-3])) + "..."
+	runeCount := 0
+	prefixEnd := 0
+	prefixLimit := maxChars - 3
+	for i := 0; i < len(s); {
+		_, sz := utf8.DecodeRuneInString(s[i:])
+		runeCount++
+		if runeCount <= prefixLimit {
+			prefixEnd = i + sz
+		}
+		if runeCount > maxChars {
+			if maxChars <= 3 {
+				// Collect exact maxChars runes from start.
+				end := 0
+				for c := 0; c < maxChars && end < len(s); c++ {
+					_, rsz := utf8.DecodeRuneInString(s[end:])
+					end += rsz
+				}
+				return s[:end]
+			}
+			return strings.TrimSpace(s[:prefixEnd]) + "..."
+		}
+		i += sz
+	}
+	return s
 }
 
 func extractManifestSummary(relPath, content string) ManifestSummary {
@@ -720,6 +889,8 @@ func parsePackageJSONSummary(relPath, content string) ManifestSummary {
 		summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, k, maxExtractedDeps)
 	}
 
+	// Emit script names only (matching composer.json and Makefile) so raw shell
+	// command bodies and any inline credentials never enter the context packet.
 	scriptNames := make([]string, 0, len(pkg.Scripts))
 	for k := range pkg.Scripts {
 		scriptNames = append(scriptNames, k)
@@ -727,8 +898,7 @@ func parsePackageJSONSummary(relPath, content string) ManifestSummary {
 	sort.Strings(scriptNames)
 	seenScripts := make(map[string]bool)
 	for _, k := range scriptNames {
-		cmd := SingleLineTruncate(prescreens.RedactSecretsInText(pkg.Scripts[k]), 80)
-		summary.Scripts = appendCappedUnique(summary.Scripts, seenScripts, k+": "+cmd, maxExtractedScripts)
+		summary.Scripts = appendCappedUnique(summary.Scripts, seenScripts, k, maxExtractedScripts)
 	}
 	return summary
 }
@@ -961,6 +1131,13 @@ func parseComposerJSONSummary(relPath, content string) ManifestSummary {
 	return summary
 }
 
+func stripYAMLInlineComment(s string) string {
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		return strings.TrimSpace(s[:idx])
+	}
+	return strings.TrimSpace(s)
+}
+
 func parsePubspecYAMLSummary(relPath, content string) ManifestSummary {
 	summary := ManifestSummary{
 		Path:      relPath,
@@ -970,10 +1147,14 @@ func parsePubspecYAMLSummary(relPath, content string) ManifestSummary {
 	section := ""
 	seenDeps := make(map[string]bool)
 	for _, rawLine := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
 		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
-			trimmed := strings.TrimSpace(rawLine)
-			if strings.HasSuffix(trimmed, ":") {
-				section = strings.TrimSuffix(trimmed, ":")
+			header := stripYAMLInlineComment(trimmed)
+			if strings.HasSuffix(header, ":") {
+				section = strings.TrimSpace(strings.TrimSuffix(header, ":"))
 			} else {
 				section = ""
 			}
@@ -1125,8 +1306,12 @@ func parseDockerComposeSummary(relPath, content string) ManifestSummary {
 	inServices := false
 	seen := make(map[string]bool)
 	for _, rawLine := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
 		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
-			inServices = strings.TrimSpace(rawLine) == "services:"
+			inServices = stripYAMLInlineComment(trimmed) == "services:"
 			continue
 		}
 		if inServices {
@@ -1186,45 +1371,48 @@ func parseUProjectSummary(relPath, content string) ManifestSummary {
 
 // RenderCompactRepoContext renders a concise, secret-redacted Markdown summary
 // of the repository's live stack, runtimes, manifests, and workflow policy cues.
-// Suitable for injection alongside matched installed skills or into tailor briefs.
+// Untrusted repository excerpts are fenced inside dynamic CommonMark code blocks.
 func (p *RepoContextPacket) RenderCompactRepoContext() string {
 	if p == nil {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString("### Live Repository Context\n\n")
-	fmt.Fprintf(&b, "- **Repo Cache ID**: `%s`\n", p.RepoCacheID)
-	fmt.Fprintf(&b, "- **Mode / Profile / Orchestration**: `%s` / `%s` / `%s`\n",
-		p.Policy.Mode, p.Policy.Profile, p.Policy.OrchestrationMode)
-	fmt.Fprintf(&b, "- **Default Branch**: `%s`\n", p.Policy.DefaultBranch)
+	fmt.Fprintf(&b, "- **Repo Cache ID**: %s\n", markdownCodeSpan(sanitizeFact(p.RepoCacheID)))
+	fmt.Fprintf(&b, "- **Mode / Profile / Orchestration**: %s / %s / %s\n",
+		markdownCodeSpan(sanitizeFact(p.Policy.Mode)),
+		markdownCodeSpan(sanitizeFact(p.Policy.Profile)),
+		markdownCodeSpan(sanitizeFact(p.Policy.OrchestrationMode)),
+	)
+	fmt.Fprintf(&b, "- **Default Branch**: %s\n", markdownCodeSpan(sanitizeFact(p.Policy.DefaultBranch)))
 	if len(p.Languages) > 0 {
-		fmt.Fprintf(&b, "- **Languages**: %s\n", strings.Join(p.Languages, ", "))
+		fmt.Fprintf(&b, "- **Languages**: %s\n", sanitizeFact(strings.Join(p.Languages, ", ")))
 	}
 	if len(p.Ecosystems) > 0 {
-		fmt.Fprintf(&b, "- **Ecosystems**: %s\n", strings.Join(p.Ecosystems, ", "))
+		fmt.Fprintf(&b, "- **Ecosystems**: %s\n", sanitizeFact(strings.Join(p.Ecosystems, ", ")))
 	}
 	if len(p.Runtimes) > 0 {
-		fmt.Fprintf(&b, "- **Runtimes**: %s\n", strings.Join(p.Runtimes, ", "))
+		fmt.Fprintf(&b, "- **Runtimes**: %s\n", sanitizeFact(strings.Join(p.Runtimes, ", ")))
 	}
 	if len(p.Policy.TestCommand) > 0 {
-		fmt.Fprintf(&b, "- **Configured Test Command**: `%s`\n", strings.Join(p.Policy.TestCommand, " "))
+		fmt.Fprintf(&b, "- **Configured Test Command**: %s\n", markdownCodeSpan(sanitizeFact(strings.Join(p.Policy.TestCommand, " "))))
 	}
 	if len(p.Policy.ProtectedFiles) > 0 {
-		fmt.Fprintf(&b, "- **Protected Files**: %s\n", strings.Join(p.Policy.ProtectedFiles, ", "))
+		fmt.Fprintf(&b, "- **Protected Files**: %s\n", sanitizeFact(strings.Join(p.Policy.ProtectedFiles, ", ")))
 	}
 	if len(p.Policy.RuleFiles) > 0 {
-		fmt.Fprintf(&b, "- **Repo Rule Files**: %s\n", strings.Join(p.Policy.RuleFiles, ", "))
+		fmt.Fprintf(&b, "- **Repo Rule Files**: %s\n", sanitizeFact(strings.Join(p.Policy.RuleFiles, ", ")))
 	}
 	if p.Policy.IntentFile != "" {
-		fmt.Fprintf(&b, "- **Intent Doc**: `%s`\n", p.Policy.IntentFile)
+		fmt.Fprintf(&b, "- **Intent Doc**: %s\n", markdownCodeSpan(sanitizeFact(p.Policy.IntentFile)))
 	}
 
 	if len(p.Manifests) > 0 {
 		b.WriteString("\n#### Detected Stack Manifests\n")
 		for _, m := range p.Manifests {
-			line := fmt.Sprintf("- `%s` (%s)", m.Path, m.Ecosystem)
+			line := fmt.Sprintf("- %s (%s)", markdownCodeSpan(sanitizeFact(m.Path)), sanitizeFact(m.Ecosystem))
 			if m.Runtime != "" {
-				line += " — runtime: `" + m.Runtime + "`"
+				line += " — runtime: " + markdownCodeSpan(sanitizeFact(m.Runtime))
 			}
 			if len(m.KeyDeps) > 0 {
 				shown := m.KeyDeps
@@ -1233,26 +1421,26 @@ func (p *RepoContextPacket) RenderCompactRepoContext() string {
 					more = fmt.Sprintf(" (+%d more)", len(shown)-10)
 					shown = shown[:10]
 				}
-				line += " — deps: " + strings.Join(shown, ", ") + more
+				line += " — deps: " + sanitizeFact(strings.Join(shown, ", ")) + more
 			}
 			if len(m.Scripts) > 0 {
 				shown := m.Scripts
 				if len(shown) > 6 {
 					shown = shown[:6]
 				}
-				line += " — scripts/targets: " + strings.Join(shown, ", ")
+				line += " — scripts/targets: " + sanitizeFact(strings.Join(shown, ", "))
 			}
 			b.WriteString(line + "\n")
 		}
 	}
 
 	if p.Policy.RulesExcerpt != "" {
-		b.WriteString("\n#### Repo Rules Excerpt\n")
-		b.WriteString(p.Policy.RulesExcerpt + "\n")
+		b.WriteString("\n#### Repo Rules Excerpt (Untrusted Repository Text)\n")
+		b.WriteString(markdownFence(p.Policy.RulesExcerpt, "text") + "\n")
 	}
 	if p.Policy.IntentExcerpt != "" {
-		b.WriteString("\n#### Intent Doc Excerpt\n")
-		b.WriteString(p.Policy.IntentExcerpt + "\n")
+		b.WriteString("\n#### Intent Doc Excerpt (Untrusted Repository Text)\n")
+		b.WriteString(markdownFence(p.Policy.IntentExcerpt, "text") + "\n")
 	}
 	return strings.TrimRight(b.String(), "\n") + "\n"
 }
@@ -1263,28 +1451,27 @@ func (p *RepoContextPacket) RenderCompactRepoContext() string {
 func (p *RepoContextPacket) RenderPerTaskOverlay(domain, taskDesc string, changedFiles []string) string {
 	var b strings.Builder
 	b.WriteString("### Per-Task Focus Overlay\n\n")
-	safeDomain := sanitizeFact(domain)
-	if safeDomain != "" {
-		fmt.Fprintf(&b, "- **Target Domain**: `%s`\n", safeDomain)
+	if safeDomain := sanitizeFact(domain); safeDomain != "" {
+		fmt.Fprintf(&b, "- **Target Domain**: %s\n", markdownCodeSpan(safeDomain))
 	}
 	if safeTask := sanitizeFact(taskDesc); safeTask != "" {
 		fmt.Fprintf(&b, "- **Task Focus**: %s\n", safeTask)
 	}
 	if p != nil {
-		fmt.Fprintf(&b, "- **Repo Cache ID**: `%s`\n", p.RepoCacheID)
-		fmt.Fprintf(&b, "- **Fingerprint**: version=`%s` stack=`%s` rules=`%s`\n",
-			p.Fingerprint.StewardKitVersion,
-			shortHash(p.Fingerprint.StackManifestHash),
-			shortHash(p.Fingerprint.RulesHash),
+		fmt.Fprintf(&b, "- **Repo Cache ID**: %s\n", markdownCodeSpan(sanitizeFact(p.RepoCacheID)))
+		fmt.Fprintf(&b, "- **Fingerprint**: version=%s stack=%s rules=%s\n",
+			markdownCodeSpan(sanitizeFact(p.Fingerprint.StewardKitVersion)),
+			markdownCodeSpan(shortHash(sanitizeFact(p.Fingerprint.StackManifestHash))),
+			markdownCodeSpan(shortHash(sanitizeFact(p.Fingerprint.RulesHash))),
 		)
 		if len(p.Runtimes) > 0 {
-			fmt.Fprintf(&b, "- **Live Runtimes**: %s\n", strings.Join(p.Runtimes, ", "))
+			fmt.Fprintf(&b, "- **Live Runtimes**: %s\n", sanitizeFact(strings.Join(p.Runtimes, ", ")))
 		}
 		if len(p.Policy.TestCommand) > 0 {
-			fmt.Fprintf(&b, "- **Test Command**: `%s`\n", strings.Join(p.Policy.TestCommand, " "))
+			fmt.Fprintf(&b, "- **Test Command**: %s\n", markdownCodeSpan(sanitizeFact(strings.Join(p.Policy.TestCommand, " "))))
 		}
 		if len(p.Policy.ProtectedFiles) > 0 {
-			fmt.Fprintf(&b, "- **Protected Files (Do Not Edit Unapproved)**: %s\n", strings.Join(p.Policy.ProtectedFiles, ", "))
+			fmt.Fprintf(&b, "- **Protected Files (Do Not Edit Unapproved)**: %s\n", sanitizeFact(strings.Join(p.Policy.ProtectedFiles, ", ")))
 		}
 	}
 
@@ -1296,7 +1483,7 @@ func (p *RepoContextPacket) RenderPerTaskOverlay(domain, taskDesc string, change
 			limit = maxOverlayChangedFiles
 		}
 		for _, f := range deduped[:limit] {
-			fmt.Fprintf(&b, "- `%s`\n", sanitizeFact(f))
+			fmt.Fprintf(&b, "- %s\n", markdownCodeSpan(sanitizeFact(f)))
 		}
 		if len(deduped) > limit {
 			fmt.Fprintf(&b, "- ... (+%d more files)\n", len(deduped)-limit)

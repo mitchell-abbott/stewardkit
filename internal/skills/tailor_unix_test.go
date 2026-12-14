@@ -82,4 +82,41 @@ func TestTailorContextAndStoreRejectRealFIFOWithoutBlocking(t *testing.T) {
 	if len(listed) != 1 || listed[0].Freshness != FreshnessInvalid {
 		t.Fatalf("expected 1 invalid FIFO record from ListTailoredSkills, got %+v", listed)
 	}
+
+	t.Run("posix_ignores_windows_drive_xdg_cache_home", func(t *testing.T) {
+		got, err := resolveTailorCacheRootWithEnv("", func(k string) string {
+			if k == "XDG_CACHE_HOME" {
+				return "C:/cache"
+			}
+			return ""
+		})
+		if err != nil {
+			t.Fatalf("resolveTailorCacheRootWithEnv failed: %v", err)
+		}
+		if strings.Contains(filepath.ToSlash(got), "C:/cache") {
+			t.Fatalf("expected POSIX to ignore non-absolute Windows-drive XDG_CACHE_HOME, got %s", got)
+		}
+	})
+
+	t.Run("malicious_backtick_csproj_filename_sanitized", func(t *testing.T) {
+		mRepo := t.TempDir()
+		malName := "Bad`Inject\x1b[31m.csproj"
+		if err := os.WriteFile(filepath.Join(mRepo, malName), []byte(`<Project><PropertyGroup><TargetFramework>net9.0</TargetFramework></PropertyGroup></Project>`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mPkt, err := InspectRepoContext(context.Background(), mRepo, makeGlobalConfig(30), TailorContextOptions{StewardKitVersion: "1.1.0"})
+		if err != nil {
+			t.Fatalf("InspectRepoContext failed: %v", err)
+		}
+		if len(mPkt.Manifests) != 1 {
+			t.Fatalf("expected 1 manifest, got %+v", mPkt.Manifests)
+		}
+		if strings.Contains(mPkt.Manifests[0].Path, "\x1b") {
+			t.Fatalf("expected ANSI escape stripped from ManifestSummary.Path, got %q", mPkt.Manifests[0].Path)
+		}
+		rendered := mPkt.RenderCompactRepoContext()
+		if !strings.Contains(rendered, "``Bad`Inject.csproj``") {
+			t.Fatalf("expected backtick-safe code span for malicious .csproj filename, got:\n%s", rendered)
+		}
+	})
 }
