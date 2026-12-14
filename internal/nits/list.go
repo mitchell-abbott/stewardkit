@@ -265,7 +265,7 @@ func ListNits(ctx context.Context, repo string, opts ListNitsOptions) (*NitsList
 				return err
 			}
 			for _, row := range parsed.Rows {
-				isResolved := IsResolvedStatus(row.Status)
+				isResolved := row.StatusBucket == "resolved" || row.StatusBucket == "closed"
 				res.TotalCount++
 				if archived {
 					res.ArchivedCount++

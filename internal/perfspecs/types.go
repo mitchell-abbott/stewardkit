@@ -131,9 +131,7 @@ func prExclude(ruleID, summary, needle, pattern, exclude string) PerfPrescreenRu
 // Compiled RE2 helpers supporting the O(N) predicates that replace Python lookaround regexes.
 var (
 	cobolSearchTokenRE         = regexp.MustCompile(`\bSEARCH\s+([A-Z0-9-][0-9A-Za-z_]*)`)
-	webRenderBlockingScriptRE  = regexp.MustCompile(`<script\b\s+(?:[^<>\s]+\s+){0,32}src\s*=\s*["']`)
 	webRenderBlockingExcludeRE = regexp.MustCompile(`(?:^|\s)(?:defer|async)(?:\s*=|\s|>|$)|\btype\s*=\s*["']module["']`)
-	webImgTagRE                = regexp.MustCompile(`<img\b[^<>]{0,256}>`)
 	webWidthAttrRE             = regexp.MustCompile(`\bwidth\s*=`)
 	webHeightAttrRE            = regexp.MustCompile(`\bheight\s*=`)
 	webAspectRE                = regexp.MustCompile(`\baspect-`)
@@ -149,10 +147,20 @@ func isSpaceByte(b byte) bool {
 
 // matchCOBOLLinearSearch is the exact linear-time equivalent of Python's
 // `\bSEARCH\s++(?!ALL\b)[A-Z0-9-]` (flags sequential SEARCH, skips binary SEARCH ALL).
+// Iterates match-by-match so it returns immediately on the first non-ALL match.
 func matchCOBOLLinearSearch(line string) bool {
-	for _, m := range cobolSearchTokenRE.FindAllStringSubmatch(line, -1) {
-		if m[1] != "ALL" {
+	for off := 0; off < len(line); {
+		m := cobolSearchTokenRE.FindStringSubmatchIndex(line[off:])
+		if m == nil {
+			return false
+		}
+		if line[off+m[2]:off+m[3]] != "ALL" {
 			return true
+		}
+		if m[1] <= 0 {
+			off++
+		} else {
+			off += m[1]
 		}
 	}
 	return false

@@ -252,13 +252,13 @@ func matchRustRawStringSpan(text string, start int) (bodyStart, bodyEnd, closeEn
 
 	hashes := p - hashStart
 	bodyStart = p + 1
-	closing := `"` + strings.Repeat("#", hashes)
-	rel := strings.Index(text[bodyStart:], closing)
+	closeLen := 1 + hashes
+	rel := findByteThenRun(text[bodyStart:], '"', '#', hashes, 0, false)
 	if rel == -1 {
 		return bodyStart, n, n, true
 	}
 	end := bodyStart + rel
-	return bodyStart, end, end + len(closing), true
+	return bodyStart, end, end + closeLen, true
 }
 
 func stripCStyleComments(source string, nestedBlock, hashComments, rustLiterals, rawBacktickStrings bool) string {
@@ -684,22 +684,22 @@ func stripLuaComments(source string) string {
 		}
 		if ch == '[' {
 			if bodyStart, eqCount, ok := matchLuaLongBracket(source, i); ok {
-				closing := "]" + strings.Repeat("=", eqCount) + "]"
-				relEnd := strings.Index(source[bodyStart:], closing)
+				closeLen := 2 + eqCount
+				relEnd := findByteThenRun(source[bodyStart:], ']', '=', eqCount, ']', true)
 				if relEnd == -1 {
 					out.WriteString(source[i:])
 					break
 				}
 				end := bodyStart + relEnd
-				out.WriteString(source[i : end+len(closing)])
-				i = end + len(closing)
+				out.WriteString(source[i : end+closeLen])
+				i = end + closeLen
 				continue
 			}
 		}
 		if ch == '-' && i+1 < n && source[i+1] == '-' {
 			if bodyStart, eqCount, ok := matchLuaLongBracket(source, i+2); ok {
-				closing := "]" + strings.Repeat("=", eqCount) + "]"
-				relEnd := strings.Index(source[bodyStart:], closing)
+				closeLen := 2 + eqCount
+				relEnd := findByteThenRun(source[bodyStart:], ']', '=', eqCount, ']', true)
 				if relEnd == -1 {
 					newlines := strings.Count(source[i:], "\n")
 					for k := 0; k < newlines; k++ {
@@ -708,12 +708,12 @@ func stripLuaComments(source string) string {
 					break
 				}
 				end := bodyStart + relEnd
-				newlines := strings.Count(source[i:end+len(closing)], "\n")
+				newlines := strings.Count(source[i:end+closeLen], "\n")
 				for k := 0; k < newlines; k++ {
 					out.WriteByte('\n')
 				}
 				out.WriteByte(' ')
-				i = end + len(closing)
+				i = end + closeLen
 				continue
 			}
 			relNL := strings.IndexByte(source[i+2:], '\n')
@@ -1080,8 +1080,8 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 		// Lua long-bracket strings [===[ ... ]===]
 		if isLua && ch == '[' {
 			if bodyStart, eqCount, ok := matchLuaLongBracket(text, i); ok {
-				closing := "]" + strings.Repeat("=", eqCount) + "]"
-				relEnd := strings.Index(text[bodyStart:], closing)
+				closeLen := 2 + eqCount
+				relEnd := findByteThenRun(text[bodyStart:], ']', '=', eqCount, ']', true)
 				if relEnd == -1 {
 					out.WriteString(text[i:bodyStart])
 					writeMaskedInterior(&out, text[bodyStart:])
@@ -1090,8 +1090,8 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 				end := bodyStart + relEnd
 				out.WriteString(text[i:bodyStart])
 				writeMaskedInterior(&out, text[bodyStart:end])
-				out.WriteString(closing)
-				i = end + len(closing)
+				out.WriteString(text[end : end+closeLen])
+				i = end + closeLen
 				continue
 			}
 		}
@@ -1749,11 +1749,13 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 					// Check if RHS copies an existing doc var (code identifiers only)
 					copiedRef := ""
 					foundCopied := false
-					for _, tok := range identRE.FindAllString(maskedRHS, -1) {
-						if ref, exists := docVars[normalizeVar(tok, spec.CaseInsensitive)]; exists {
-							copiedRef = ref
-							foundCopied = true
-							break
+					if len(docVars) > 0 {
+						for _, tok := range identRE.FindAllString(maskedRHS, -1) {
+							if ref, exists := docVars[normalizeVar(tok, spec.CaseInsensitive)]; exists {
+								copiedRef = ref
+								foundCopied = true
+								break
+							}
 						}
 					}
 					if foundCopied {

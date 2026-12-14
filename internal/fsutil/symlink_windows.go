@@ -38,7 +38,16 @@ func IsSymlinkOrJunction(path string) (bool, error) {
 	return isInfoSymlinkOrJunction(info), nil
 }
 
+// IsInfoSymlinkOrJunction reports whether an os.Lstat FileInfo describes a
+// symbolic link or Windows NTFS directory junction / reparse point.
+func IsInfoSymlinkOrJunction(info os.FileInfo) bool {
+	return isInfoSymlinkOrJunction(info)
+}
+
 func isInfoSymlinkOrJunction(info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return true
 	}
@@ -218,4 +227,55 @@ func openRegularInRoot(rootResolved string, relParts []string) (*os.File, os.Fil
 		return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullPath)
 	}
 	return f, info, nil
+}
+
+func isSymlinkOpenErr(err error) bool {
+	return false
+}
+
+func openLeafInOpenRoot(curRoot *os.Root, leaf, displayPath string) (*os.File, error) {
+	f, err := curRoot.Open(leaf)
+	if err != nil {
+		return nil, err
+	}
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	var handleErr error
+	ctrlErr := rawConn.Control(func(fd uintptr) {
+		h := syscall.Handle(fd)
+		var byHandle syscall.ByHandleFileInformation
+		if err := syscall.GetFileInformationByHandle(h, &byHandle); err != nil {
+			handleErr = &os.PathError{Op: "stat", Path: displayPath, Err: err}
+			return
+		}
+		if byHandle.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			handleErr = fmt.Errorf("%w: %s", ErrSymlinkOrJunction, displayPath)
+			return
+		}
+		if byHandle.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY != 0 {
+			handleErr = fmt.Errorf("%w: %s", ErrNotRegularFile, displayPath)
+			return
+		}
+		fileType, err := syscall.GetFileType(h)
+		if err != nil {
+			handleErr = &os.PathError{Op: "stat", Path: displayPath, Err: err}
+			return
+		}
+		if fileType != syscall.FILE_TYPE_DISK {
+			handleErr = fmt.Errorf("%w: %s", ErrNotRegularFile, displayPath)
+			return
+		}
+	})
+	if ctrlErr != nil {
+		_ = f.Close()
+		return nil, ctrlErr
+	}
+	if handleErr != nil {
+		_ = f.Close()
+		return nil, handleErr
+	}
+	return f, nil
 }

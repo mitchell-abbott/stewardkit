@@ -316,9 +316,10 @@ func ListFindings(ctx context.Context, repo string, opts ListOptions) (*Findings
 	), nil
 }
 
-func findFindingsTableInRange(lines []string, start, end int) *mdTable {
+func findFindingsTablesInRange(lines []string, start, end int) []*mdTable {
 	inFencePrefix := ""
 	limit := min(end, len(lines))
+	var tables []*mdTable
 	for idx := max(0, start); idx < limit-1; idx++ {
 		rawLine := lines[idx]
 		if inFencePrefix != "" {
@@ -353,18 +354,18 @@ func findFindingsTableInRange(lines []string, start, end int) *mdTable {
 		}
 
 		if colIndex(hdr, []string{"id"}) >= 0 && colIndex(hdr, []string{"status"}) >= 0 {
-			return &mdTable{
+			tables = append(tables, &mdTable{
 				headerIdx:   idx,
 				sepIdx:      idx + 1,
 				endIdx:      rowIdx,
 				headerCells: hdr,
 				sepCells:    sep,
 				rows:        rows,
-			}
+			})
 		}
 		idx = rowIdx - 1
 	}
-	return nil
+	return tables
 }
 
 func cleanFindingCell(cell string) string {
@@ -440,7 +441,7 @@ func classifyFindingRow(triage, status string, fromDroppedSection bool) string {
 	if strings.HasPrefix(triageNorm, "dropped") || strings.HasPrefix(statusNorm, "dropped") {
 		return "dropped"
 	}
-	if fromDroppedSection && statusNorm == "" {
+	if fromDroppedSection && placeholderFirstMarkers[statusNorm] {
 		return "dropped"
 	}
 
@@ -533,12 +534,14 @@ func parseActiveFindings(text string) []FindingItem {
 	if keptSec != nil || droppedSec != nil {
 		var all []FindingItem
 		if keptSec != nil {
-			table := findFindingsTableInRange(lines, keptSec.startIdx+1, keptSec.endIdx)
-			all = append(all, parseTableItems(table, false)...)
+			for _, table := range findFindingsTablesInRange(lines, keptSec.startIdx+1, keptSec.endIdx) {
+				all = append(all, parseTableItems(table, false)...)
+			}
 		}
 		if droppedSec != nil && (keptSec == nil || droppedSec.startIdx != keptSec.startIdx) {
-			table := findFindingsTableInRange(lines, droppedSec.startIdx+1, droppedSec.endIdx)
-			all = append(all, parseTableItems(table, true)...)
+			for _, table := range findFindingsTablesInRange(lines, droppedSec.startIdx+1, droppedSec.endIdx) {
+				all = append(all, parseTableItems(table, true)...)
+			}
 		}
 		return all
 	}
@@ -550,8 +553,12 @@ func parseActiveFindings(text string) []FindingItem {
 		if strings.Contains(lower, "findings") &&
 			!strings.Contains(lower, "completed") &&
 			!strings.Contains(lower, "archive") {
-			if table := findFindingsTableInRange(lines, activeSections[i].startIdx+1, activeSections[i].endIdx); table != nil {
-				return parseTableItems(table, false)
+			if tables := findFindingsTablesInRange(lines, activeSections[i].startIdx+1, activeSections[i].endIdx); len(tables) > 0 {
+				var all []FindingItem
+				for _, table := range tables {
+					all = append(all, parseTableItems(table, false)...)
+				}
+				return all
 			}
 		}
 	}
@@ -560,8 +567,12 @@ func parseActiveFindings(text string) []FindingItem {
 	if len(activeSections) > 0 {
 		topEnd = activeSections[0].startIdx
 	}
-	if table := findFindingsTableInRange(lines, 0, topEnd); table != nil {
-		return parseTableItems(table, false)
+	if tables := findFindingsTablesInRange(lines, 0, topEnd); len(tables) > 0 {
+		var all []FindingItem
+		for _, table := range tables {
+			all = append(all, parseTableItems(table, false)...)
+		}
+		return all
 	}
 	return nil
 }

@@ -496,6 +496,9 @@ func extractQuotedLiteralAt(line string, pos int) (string, bool) {
 
 // extractRegexLiteralsFromLine extracts regex string literals passed to regex compilation/matching APIs in O(len(line)).
 func extractRegexLiteralsFromLine(line string) []string {
+	if strings.IndexByte(line, '(') < 0 {
+		return nil
+	}
 	matches := regexCallStartRE.FindAllStringIndex(line, -1)
 	if len(matches) == 0 {
 		return nil
@@ -1173,7 +1176,7 @@ func extractPyASTPerfFindings(
 	}
 	source = normalizeLineEndings(source)
 
-	rawLines := strings.Split(source, "\n")
+	var rawLines []string
 	sortedAdded := make([]int, 0, len(addedLines))
 	for ln := range addedLines {
 		sortedAdded = append(sortedAdded, ln)
@@ -1195,6 +1198,9 @@ func extractPyASTPerfFindings(
 	seen := make(map[seenKey]bool)
 
 	lineText := func(lineno int) string {
+		if rawLines == nil {
+			rawLines = strings.Split(source, "\n")
+		}
 		if lineno >= 1 && lineno <= len(rawLines) {
 			return strings.TrimSpace(rawLines[lineno-1])
 		}
@@ -1736,8 +1742,10 @@ func scanDiffPerformance(
 				continue
 			}
 
+			hasLParen := strings.IndexByte(e.text, '(') >= 0
+
 			// 2a. Regex literal scan for non-Python files (or Python files absent on disk).
-			if !astParsedPyFiles[relPath] {
+			if hasLParen && !astParsedPyFiles[relPath] {
 				for _, lit := range extractRegexLiteralsFromLine(e.text) {
 					if HasNestedQuantifier(lit) {
 						if !appendFinding(PrescreenFinding{
@@ -1756,7 +1764,7 @@ func scanDiffPerformance(
 			}
 
 			// 2b. Unbounded whole-file read check (O(log N) guard lookup via sort.SearchInts).
-			if unboundedReadRE.MatchString(e.text) {
+			if hasLParen && unboundedReadRE.MatchString(e.text) {
 				guardIdx := sort.SearchInts(guardLines, e.line-maxPerfGuardWindow)
 				hasNearbyGuard := guardIdx < len(guardLines) && guardLines[guardIdx] <= e.line+maxPerfGuardWindow
 				if !hasNearbyGuard {

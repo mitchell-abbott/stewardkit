@@ -2,41 +2,56 @@ package fsutil
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 )
 
-func currentEnvMap() map[string]string {
-	raw := os.Environ()
-	out := make(map[string]string, len(raw))
-	for _, entry := range raw {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			out[k] = v
-		}
-	}
-	return out
-}
-
 func lookupEnvValue(env map[string]string, key string, caseInsensitive bool) (string, bool) {
+	if env == nil {
+		if v, ok := os.LookupEnv(key); ok {
+			return v, true
+		}
+		if !caseInsensitive || runtime.GOOS == "windows" {
+			return "", false
+		}
+		bestKey := ""
+		bestVal := ""
+		found := false
+		for _, entry := range os.Environ() {
+			k, v, ok := strings.Cut(entry, "=")
+			if !ok || !strings.EqualFold(k, key) {
+				continue
+			}
+			if !found || k < bestKey {
+				bestKey = k
+				bestVal = v
+				found = true
+			}
+		}
+		return bestVal, found
+	}
 	if v, ok := env[key]; ok {
 		return v, true
 	}
 	if !caseInsensitive {
 		return "", false
 	}
-	var matches []string
+	bestKey := ""
+	found := false
 	for k := range env {
 		if strings.EqualFold(k, key) {
-			matches = append(matches, k)
+			if !found || k < bestKey {
+				bestKey = k
+				found = true
+			}
 		}
 	}
-	if len(matches) == 0 {
+	if !found {
 		return "", false
 	}
-	sort.Strings(matches)
-	return env[matches[0]], true
+	return env[bestKey], true
 }
 
 func isAbsPathEntry(cleaned, effectivePlatform string) bool {
@@ -60,6 +75,53 @@ func isAbsPathEntry(cleaned, effectivePlatform string) bool {
 	return filepath.IsAbs(cleaned)
 }
 
+type preparedWinPath struct {
+	vol       string
+	rooted    bool
+	cleanRest string
+	prefix    string
+}
+
+func prepareWinPath(p string) preparedWinPath {
+	norm := strings.ToLower(strings.ReplaceAll(stripWinExtendedPrefixAlways(p), `\`, "/"))
+	vol, rest := winVolumeNameNormalized(norm)
+	if rest == "" {
+		if strings.HasPrefix(vol, "//") {
+			rest = "/"
+		} else {
+			rest = "."
+		}
+	}
+	rooted := strings.HasPrefix(rest, "/")
+	cleaned := path.Clean(rest)
+	prefix := ""
+	if cleaned != "/" && cleaned != "." {
+		prefix = cleaned + "/"
+	}
+	return preparedWinPath{
+		vol:       vol,
+		rooted:    rooted,
+		cleanRest: cleaned,
+		prefix:    prefix,
+	}
+}
+
+func (r preparedWinPath) contains(t preparedWinPath) bool {
+	if r.vol != t.vol || r.rooted != t.rooted {
+		return false
+	}
+	if r.cleanRest == t.cleanRest {
+		return true
+	}
+	if r.cleanRest == "/" {
+		return strings.HasPrefix(t.cleanRest, "/")
+	}
+	if r.cleanRest == "." {
+		return t.cleanRest != ".." && !strings.HasPrefix(t.cleanRest, "../") && !strings.HasPrefix(t.cleanRest, "/")
+	}
+	return strings.HasPrefix(t.cleanRest, r.prefix)
+}
+
 func isWithinBlockedDir(blockedDir, target, effectivePlatform string) bool {
 	if blockedDir == "" || target == "" {
 		return false
@@ -68,9 +130,6 @@ func isWithinBlockedDir(blockedDir, target, effectivePlatform string) bool {
 		return isWithinRootForOS(blockedDir, target, "windows")
 	}
 	if runtime.GOOS == "darwin" {
-		if isWithinRootForOS(blockedDir, target, "darwin") {
-			return true
-		}
 		// Default macOS filesystems (APFS/HFS+) are case-insensitive; fold case
 		// while preserving exact path-separator boundaries so /repo never blocks /repo2.
 		return isWithinRootForOS(strings.ToLower(blockedDir), strings.ToLower(target), "darwin")
@@ -117,12 +176,7 @@ func ResolveSafeExecutable(
 		effectivePlatform = "nt"
 	}
 
-	effectiveEnv := env
-	if effectiveEnv == nil {
-		effectiveEnv = currentEnvMap()
-	}
-
-	rawPath, hasPath := lookupEnvValue(effectiveEnv, "PATH", effectivePlatform == "nt")
+	rawPath, hasPath := lookupEnvValue(env, "PATH", effectivePlatform == "nt")
 	if !hasPath || rawPath == "" {
 		return ""
 	}
@@ -140,20 +194,36 @@ func ResolveSafeExecutable(
 		}
 	}
 
+	isWinMode := effectivePlatform == "nt" || runtime.GOOS == "windows"
+	isDarwinFold := !isWinMode && runtime.GOOS == "darwin"
+
 	seenBlocked := make(map[string]bool, len(blockedCandidates)*2)
-	blockedDirs := make([]string, 0, len(blockedCandidates)*2)
+	var blockedDirs []string
+	var blockedWinDirs []preparedWinPath
+	if isWinMode {
+		blockedWinDirs = make([]preparedWinPath, 0, len(blockedCandidates)*2)
+	} else {
+		blockedDirs = make([]string, 0, len(blockedCandidates)*2)
+	}
 	addBlocked := func(p string) {
 		clean := filepath.Clean(p)
 		if clean == "" {
 			return
 		}
 		key := clean
-		if effectivePlatform == "nt" || runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		if isWinMode || isDarwinFold {
 			key = strings.ToLower(clean)
 		}
 		if !seenBlocked[key] {
 			seenBlocked[key] = true
-			blockedDirs = append(blockedDirs, clean)
+			if isWinMode {
+				blockedWinDirs = append(blockedWinDirs, prepareWinPath(clean))
+			} else if isDarwinFold {
+				// Pre-compute lowercased cleaned blocked dir once on darwin.
+				blockedDirs = append(blockedDirs, key)
+			} else {
+				blockedDirs = append(blockedDirs, clean)
+			}
 		}
 	}
 	for _, candDir := range blockedCandidates {
@@ -174,7 +244,7 @@ func ResolveSafeExecutable(
 
 	var candidateNames []string
 	if effectivePlatform == "nt" {
-		rawPathext, hasPathext := lookupEnvValue(effectiveEnv, "PATHEXT", true)
+		rawPathext, hasPathext := lookupEnvValue(env, "PATHEXT", true)
 		pathextStr := ".COM;.EXE;.BAT;.CMD"
 		if hasPathext {
 			pathextStr = rawPathext
@@ -182,7 +252,7 @@ func ResolveSafeExecutable(
 		var exts []string
 		for _, rawExt := range strings.Split(pathextStr, ";") {
 			ext := strings.TrimSpace(rawExt)
-			if ext == "" {
+			if ext == "" || strings.ContainsAny(ext, "/\\\x00") {
 				continue
 			}
 			if !strings.HasPrefix(ext, ".") {
@@ -216,8 +286,30 @@ func ResolveSafeExecutable(
 	}
 
 	isBlocked := func(target string) bool {
+		if target == "" {
+			return false
+		}
+		if isWinMode {
+			t := prepareWinPath(target)
+			for _, b := range blockedWinDirs {
+				if b.contains(t) {
+					return true
+				}
+			}
+			return false
+		}
+		if isDarwinFold {
+			t := strings.ToLower(filepath.Clean(target))
+			for _, b := range blockedDirs {
+				if isWithinRootForOS(b, t, "darwin") {
+					return true
+				}
+			}
+			return false
+		}
+		t := filepath.Clean(target)
 		for _, b := range blockedDirs {
-			if isWithinBlockedDir(b, target, effectivePlatform) {
+			if isWithinRootForOS(b, t, runtime.GOOS) {
 				return true
 			}
 		}
@@ -237,7 +329,7 @@ func ResolveSafeExecutable(
 		if err != nil {
 			continue
 		}
-		resolvedDirParent, err := ResolvePathStrictCycles(filepath.Dir(cleaned))
+		resolvedDirParent, err := ResolvePathStrictCycles(filepath.Dir(filepath.Clean(cleaned)))
 		if err != nil {
 			continue
 		}
@@ -262,11 +354,8 @@ func ResolveSafeExecutable(
 			if rcErr != nil {
 				continue
 			}
-			resolvedParent, rpErr := ResolvePathStrictCycles(filepath.Dir(cand))
-			if rpErr != nil {
-				continue
-			}
-			if isBlocked(cand) || isBlocked(resolvedCand) || isBlocked(resolvedParent) {
+			// filepath.Dir(cand) resolves to resolvedDir (already verified unblocked above).
+			if isBlocked(cand) || isBlocked(resolvedCand) {
 				continue
 			}
 			return resolvedCand

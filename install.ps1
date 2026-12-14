@@ -43,9 +43,10 @@ if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
 }
 [Net.ServicePointManager]::SecurityProtocol = $tlsProtocol
 
-$RepoPattern = '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
-$SemVerPattern = '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-$Sha256Pattern = '^[0-9a-f]{64}$'
+$RepoPattern = '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z'
+$SemVerPattern = '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z'
+$Sha256Pattern = '^[0-9a-f]{64}\z'
+$MaxTextResponseBytes = 1048576
 
 function Assert-ValidRepo {
     param([Parameter(Mandatory = $true)][string]$Value)
@@ -138,14 +139,13 @@ function Test-TransientHttpException {
             ($cur -is [System.IO.IOException])) {
             return $true
         }
-        if ($cur -is [System.AggregateException] -and $null -ne $cur.InnerExceptions) {
+        if ($cur -is [System.AggregateException] -and $null -ne $cur.InnerExceptions -and $cur.InnerExceptions.Count -gt 0) {
             foreach ($inner in $cur.InnerExceptions) {
                 if ($null -ne $inner) {
                     $queue.Enqueue($inner)
                 }
             }
-        }
-        if ($null -ne $cur.InnerException) {
+        } elseif ($null -ne $cur.InnerException) {
             $queue.Enqueue($cur.InnerException)
         }
     }
@@ -155,11 +155,18 @@ function Test-TransientHttpException {
 function Invoke-HttpsRequestOnce {
     param(
         [Parameter(Mandatory = $true)][System.Uri]$InitialUri,
+        [string]$Method = 'GET',
         [hashtable]$Headers = @{},
         [string]$OutFile = "",
         [int]$TimeoutSec = 30,
-        [int]$MaxRedirects = 5
+        [int]$MaxRedirects = 5,
+        [int]$MaxTextBytes = $MaxTextResponseBytes,
+        [string]$MatchRedirectPrefix = ""
     )
+
+    if ($Method -cne 'GET' -and $Method -cne 'HEAD') {
+        throw "Unsupported HTTP method '$Method'."
+    }
 
     $currentUri = $InitialUri
 
@@ -180,14 +187,14 @@ function Invoke-HttpsRequestOnce {
             $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
             $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($TimeoutSec))
 
-            $httpGetMethod = New-Object System.Net.Http.HttpMethod('GET')
+            $httpMethod = New-Object System.Net.Http.HttpMethod($Method)
             $headersReadOption = [Enum]::Parse(('System.Net.Http.HttpCompletionOption' -as [type]), 'ResponseHeadersRead')
 
             for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
                 $request = $null
                 $response = $null
                 try {
-                    $request = New-Object System.Net.Http.HttpRequestMessage($httpGetMethod, $currentUri)
+                    $request = New-Object System.Net.Http.HttpRequestMessage($httpMethod, $currentUri)
                     foreach ($kv in $Headers.GetEnumerator()) {
                         [void]$request.Headers.TryAddWithoutValidation([string]$kv.Key, [string]$kv.Value)
                     }
@@ -204,6 +211,10 @@ function Invoke-HttpsRequestOnce {
                         if ($resolved.Outcome -ne 'OK') {
                             return $resolved
                         }
+                        if (-not [string]::IsNullOrEmpty($MatchRedirectPrefix) -and
+                            $resolved.Uri.AbsoluteUri.StartsWith($MatchRedirectPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                            return @{ Outcome = 'OK'; Text = ''; FinalUri = $resolved.Uri }
+                        }
                         if ($hop -ge $MaxRedirects) {
                             return @{ Outcome = 'Fatal'; Error = "Exceeded maximum redirect limit ($MaxRedirects) for '$($InitialUri.AbsoluteUri)'." }
                         }
@@ -212,6 +223,9 @@ function Invoke-HttpsRequestOnce {
                     }
 
                     if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                        if ($Method -ceq 'HEAD') {
+                            return @{ Outcome = 'OK'; Text = ''; FinalUri = $currentUri }
+                        }
                         if (-not [string]::IsNullOrEmpty($OutFile)) {
                             $inStream = $null
                             $outStream = $null
@@ -229,24 +243,39 @@ function Invoke-HttpsRequestOnce {
                                 if ($null -ne $outStream) { $outStream.Dispose() }
                                 if ($null -ne $inStream) { $inStream.Dispose() }
                             }
-                            return @{ Outcome = 'OK'; Text = '' }
+                            return @{ Outcome = 'OK'; Text = ''; FinalUri = $currentUri }
+                        }
+                        if ($null -ne $response.Content -and
+                            $null -ne $response.Content.Headers -and
+                            $null -ne $response.Content.Headers.ContentLength -and
+                            $response.Content.Headers.ContentLength -gt $MaxTextBytes) {
+                            return @{ Outcome = 'Fatal'; Error = "HTTP text response from '$($currentUri.AbsoluteUri)' exceeded maximum allowed size ($MaxTextBytes bytes)." }
                         }
                         $inStream = $null
                         $memStream = $null
+                        $reader = $null
                         try {
                             $inStream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
                             $memStream = New-Object System.IO.MemoryStream
-                            $inStream.CopyToAsync($memStream, 81920, $cts.Token).GetAwaiter().GetResult()
-                            $memStream.Position = 0
-                            $reader = $null
-                            try {
-                                $reader = New-Object System.IO.StreamReader($memStream, [System.Text.Encoding]::UTF8, $true)
-                                $text = $reader.ReadToEnd()
-                                return @{ Outcome = 'OK'; Text = $text }
-                            } finally {
-                                if ($null -ne $reader) { $reader.Dispose() }
+                            $buffer = New-Object byte[] 16384
+                            [long]$totalRead = 0
+                            while ($true) {
+                                $bytesRead = $inStream.ReadAsync($buffer, 0, $buffer.Length, $cts.Token).GetAwaiter().GetResult()
+                                if ($bytesRead -le 0) {
+                                    break
+                                }
+                                $totalRead = $totalRead + $bytesRead
+                                if ($totalRead -gt $MaxTextBytes) {
+                                    return @{ Outcome = 'Fatal'; Error = "HTTP text response from '$($currentUri.AbsoluteUri)' exceeded maximum allowed size ($MaxTextBytes bytes)." }
+                                }
+                                $memStream.Write($buffer, 0, $bytesRead)
                             }
+                            $memStream.Position = 0
+                            $reader = New-Object System.IO.StreamReader($memStream, [System.Text.Encoding]::UTF8, $true, 1024, $true)
+                            $text = $reader.ReadToEnd()
+                            return @{ Outcome = 'OK'; Text = $text; FinalUri = $currentUri }
                         } finally {
+                            if ($null -ne $reader) { $reader.Dispose() }
                             if ($null -ne $memStream) { $memStream.Dispose() }
                             if ($null -ne $inStream) { $inStream.Dispose() }
                         }
@@ -280,7 +309,7 @@ function Invoke-HttpsRequestOnce {
         $resp = $null
         try {
             $req = [System.Net.HttpWebRequest]([System.Net.WebRequest]::Create($currentUri))
-            $req.Method = 'GET'
+            $req.Method = $Method
             $req.AllowAutoRedirect = $false
             $req.Timeout = $TimeoutSec * 1000
             $req.ReadWriteTimeout = $TimeoutSec * 1000
@@ -313,6 +342,10 @@ function Invoke-HttpsRequestOnce {
                 if ($resolved.Outcome -ne 'OK') {
                     return $resolved
                 }
+                if (-not [string]::IsNullOrEmpty($MatchRedirectPrefix) -and
+                    $resolved.Uri.AbsoluteUri.StartsWith($MatchRedirectPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    return @{ Outcome = 'OK'; Text = ''; FinalUri = $resolved.Uri }
+                }
                 if ($hop -ge $MaxRedirects) {
                     return @{ Outcome = 'Fatal'; Error = "Exceeded maximum redirect limit ($MaxRedirects) for '$($InitialUri.AbsoluteUri)'." }
                 }
@@ -321,6 +354,9 @@ function Invoke-HttpsRequestOnce {
             }
 
             if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                if ($Method -ceq 'HEAD') {
+                    return @{ Outcome = 'OK'; Text = ''; FinalUri = $currentUri }
+                }
                 $respStream = $null
                 try {
                     $respStream = $resp.GetResponseStream()
@@ -338,15 +374,35 @@ function Invoke-HttpsRequestOnce {
                         } finally {
                             if ($null -ne $outStream) { $outStream.Dispose() }
                         }
-                        return @{ Outcome = 'OK'; Text = '' }
+                        return @{ Outcome = 'OK'; Text = ''; FinalUri = $currentUri }
                     }
+                    if ($resp.ContentLength -gt $MaxTextBytes) {
+                        return @{ Outcome = 'Fatal'; Error = "HTTP text response from '$($currentUri.AbsoluteUri)' exceeded maximum allowed size ($MaxTextBytes bytes)." }
+                    }
+                    $memStream = $null
                     $reader = $null
                     try {
-                        $reader = New-Object System.IO.StreamReader($respStream, [System.Text.Encoding]::UTF8)
+                        $memStream = New-Object System.IO.MemoryStream
+                        $buffer = New-Object byte[] 16384
+                        [long]$totalRead = 0
+                        while ($true) {
+                            $bytesRead = $respStream.Read($buffer, 0, $buffer.Length)
+                            if ($bytesRead -le 0) {
+                                break
+                            }
+                            $totalRead = $totalRead + $bytesRead
+                            if ($totalRead -gt $MaxTextBytes) {
+                                return @{ Outcome = 'Fatal'; Error = "HTTP text response from '$($currentUri.AbsoluteUri)' exceeded maximum allowed size ($MaxTextBytes bytes)." }
+                            }
+                            $memStream.Write($buffer, 0, $bytesRead)
+                        }
+                        $memStream.Position = 0
+                        $reader = New-Object System.IO.StreamReader($memStream, [System.Text.Encoding]::UTF8, $true, 1024, $true)
                         $text = $reader.ReadToEnd()
-                        return @{ Outcome = 'OK'; Text = $text }
+                        return @{ Outcome = 'OK'; Text = $text; FinalUri = $currentUri }
                     } finally {
                         if ($null -ne $reader) { $reader.Dispose() }
+                        if ($null -ne $memStream) { $memStream.Dispose() }
                     }
                 } finally {
                     if ($null -ne $respStream) { $respStream.Dispose() }
@@ -371,19 +427,31 @@ function Invoke-HttpsRequestOnce {
 function Invoke-HttpsRequest {
     param(
         [Parameter(Mandatory = $true)][string]$Uri,
+        [string]$Method = 'GET',
         [hashtable]$Headers = @{},
         [string]$OutFile = "",
         [int]$TimeoutSec = 30,
         [int]$MaxAttempts = 3,
-        [int]$RetryDelaySec = 2
+        [int]$RetryDelaySec = 2,
+        [string]$MatchRedirectPrefix = "",
+        [switch]$ReturnFinalUri
     )
 
     $initialUri = Assert-HttpsUri -Url $Uri
     $lastError = "Request to '$Uri' failed."
 
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-        $result = Invoke-HttpsRequestOnce -InitialUri $initialUri -Headers $Headers -OutFile $OutFile -TimeoutSec $TimeoutSec
+        $result = Invoke-HttpsRequestOnce `
+            -InitialUri $initialUri `
+            -Method $Method `
+            -Headers $Headers `
+            -OutFile $OutFile `
+            -TimeoutSec $TimeoutSec `
+            -MatchRedirectPrefix $MatchRedirectPrefix
         if ($result.Outcome -ceq 'OK') {
+            if ($ReturnFinalUri) {
+                return $result.FinalUri
+            }
             return $result.Text
         }
 
@@ -399,6 +467,26 @@ function Invoke-HttpsRequest {
     }
 
     throw $lastError
+}
+
+function Invoke-HttpsHeadRedirectUri {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [hashtable]$Headers = @{},
+        [string]$MatchRedirectPrefix = "",
+        [int]$TimeoutSec = 30,
+        [int]$MaxAttempts = 3,
+        [int]$RetryDelaySec = 2
+    )
+    return Invoke-HttpsRequest `
+        -Uri $Uri `
+        -Method 'HEAD' `
+        -Headers $Headers `
+        -MatchRedirectPrefix $MatchRedirectPrefix `
+        -ReturnFinalUri `
+        -TimeoutSec $TimeoutSec `
+        -MaxAttempts $MaxAttempts `
+        -RetryDelaySec $RetryDelaySec
 }
 
 function Invoke-HttpsGetText {
@@ -512,20 +600,57 @@ function Get-WindowsArch {
 function Resolve-LatestTag {
     param([Parameter(Mandatory = $true)][string]$Repository)
     $apiUrl = "https://api.github.com/repos/$Repository/releases/latest"
-    $headers = @{
+    $apiHeaders = @{
         'Accept'     = 'application/vnd.github+json'
         'User-Agent' = 'stewardkit-installer'
     }
-    $body = Invoke-HttpsGetText -Uri $apiUrl -Headers $headers -TimeoutSec 30
-    $release = $body | ConvertFrom-Json
-    if ($null -eq $release) {
-        throw "Failed to resolve latest release tag from $apiUrl."
+    $apiError = $null
+    try {
+        $body = Invoke-HttpsGetText -Uri $apiUrl -Headers $apiHeaders -TimeoutSec 30
+        $release = $body | ConvertFrom-Json
+        if ($null -ne $release) {
+            $tagProp = $release.PSObject.Properties['tag_name']
+            if ($null -ne $tagProp -and -not [string]::IsNullOrWhiteSpace([string]$tagProp.Value)) {
+                return ([string]$tagProp.Value).Trim()
+            }
+        }
+    } catch {
+        $apiError = $_.Exception.Message
     }
-    $tagProp = $release.PSObject.Properties['tag_name']
-    if ($null -eq $tagProp -or [string]::IsNullOrWhiteSpace([string]$tagProp.Value)) {
-        throw "Failed to resolve latest release tag from $apiUrl."
+
+    # Fallback to HEAD redirect resolution on github.com when GitHub API is rate-limited or unavailable.
+    $latestUrl = "https://github.com/$Repository/releases/latest"
+    $tagPrefix = "https://github.com/$Repository/releases/tag/"
+    $expectedPathPrefix = "/$Repository/releases/tag/"
+    $headHeaders = @{ 'User-Agent' = 'stewardkit-installer' }
+    try {
+        $resolvedUri = Invoke-HttpsHeadRedirectUri `
+            -Uri $latestUrl `
+            -Headers $headHeaders `
+            -MatchRedirectPrefix $tagPrefix `
+            -TimeoutSec 30
+        if ($null -ne $resolvedUri -and
+            $resolvedUri.Scheme -ceq 'https' -and
+            $resolvedUri.Host -ieq 'github.com' -and
+            $resolvedUri.IsDefaultPort -and
+            $resolvedUri.AbsolutePath.StartsWith($expectedPathPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $candidate = $resolvedUri.AbsolutePath.Substring($expectedPathPrefix.Length)
+            if (-not [string]::IsNullOrWhiteSpace($candidate) -and ($candidate -cmatch $SemVerPattern)) {
+                return $candidate
+            }
+        }
+    } catch {
+        if ([string]::IsNullOrWhiteSpace($apiError)) {
+            $apiError = $_.Exception.Message
+        } else {
+            $apiError = "$apiError; redirect fallback failed: $($_.Exception.Message)"
+        }
     }
-    return [string]$tagProp.Value
+
+    if (-not [string]::IsNullOrWhiteSpace($apiError)) {
+        throw "Failed to resolve latest release tag from $Repository ($apiError)."
+    }
+    throw "Failed to resolve latest release tag from $Repository."
 }
 
 function Get-ExpectedChecksum {
@@ -534,22 +659,25 @@ function Get-ExpectedChecksum {
         [Parameter(Mandatory = $true)][string]$ArchiveName
     )
     $matchesFound = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($rawLine in (Get-Content -LiteralPath $ChecksumsPath -Encoding UTF8)) {
-        $line = $rawLine.Trim()
-        if ([string]::IsNullOrWhiteSpace($line)) {
-            continue
-        }
-        $tokens = $line -split '\s+', 2
-        if ($tokens.Length -ne 2) {
-            continue
-        }
-        $digest = $tokens[0].Trim()
-        $fileName = $tokens[1].Trim()
-        if ($fileName.StartsWith('*')) {
-            $fileName = $fileName.Substring(1)
-        }
-        if ([string]::Equals($fileName, $ArchiveName, [StringComparison]::Ordinal)) {
-            [void]$matchesFound.Add($digest)
+    $rawLines = Get-Content -LiteralPath $ChecksumsPath -Encoding UTF8
+    if ($null -ne $rawLines) {
+        foreach ($rawLine in $rawLines) {
+            if ([string]::IsNullOrWhiteSpace($rawLine)) {
+                continue
+            }
+            $line = $rawLine.Trim()
+            $tokens = $line -split '\s+', 2
+            if ($tokens.Length -ne 2) {
+                continue
+            }
+            $digest = $tokens[0].Trim()
+            $fileName = $tokens[1].Trim()
+            if ($fileName.StartsWith('*')) {
+                $fileName = $fileName.Substring(1)
+            }
+            if ([string]::Equals($fileName, $ArchiveName, [StringComparison]::Ordinal)) {
+                [void]$matchesFound.Add($digest)
+            }
         }
     }
 
@@ -568,42 +696,55 @@ function Add-ToUserPath {
     param([Parameter(Mandatory = $true)][string]$Dir)
     $normalizedTarget = $Dir.Trim().TrimEnd('\')
     $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $entries = @()
-    if (-not [string]::IsNullOrEmpty($currentUserPath)) {
-        $entries = $currentUserPath.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    }
-
     $alreadyPresent = $false
-    foreach ($entry in $entries) {
-        if ([string]::Equals($entry.Trim().TrimEnd('\'), $normalizedTarget, [StringComparison]::OrdinalIgnoreCase)) {
-            $alreadyPresent = $true
-            break
+    if (-not [string]::IsNullOrEmpty($currentUserPath)) {
+        $entries = $currentUserPath.Split([char[]]@(';'), [System.StringSplitOptions]::RemoveEmptyEntries)
+        foreach ($entry in $entries) {
+            if ([string]::IsNullOrWhiteSpace($entry)) {
+                continue
+            }
+            if ([string]::Equals($entry.Trim().TrimEnd('\'), $normalizedTarget, [StringComparison]::OrdinalIgnoreCase)) {
+                $alreadyPresent = $true
+                break
+            }
         }
     }
 
     if (-not $alreadyPresent) {
-        $newUserPath = if ([string]::IsNullOrEmpty($currentUserPath)) {
+        $trimmedUserPath = if ([string]::IsNullOrWhiteSpace($currentUserPath)) {
+            ""
+        } else {
+            $currentUserPath.TrimEnd(';')
+        }
+        $newUserPath = if ([string]::IsNullOrEmpty($trimmedUserPath)) {
             $Dir
         } else {
-            "$currentUserPath;$Dir"
+            "$trimmedUserPath;$Dir"
         }
         [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
         Write-Host "Added '$Dir' to User PATH (restart your terminal for new shells)."
     }
 
-    $procEntries = @()
-    if (-not [string]::IsNullOrEmpty($env:PATH)) {
-        $procEntries = $env:PATH.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    }
     $inCurrentSession = $false
-    foreach ($entry in $procEntries) {
-        if ([string]::Equals($entry.Trim().TrimEnd('\'), $normalizedTarget, [StringComparison]::OrdinalIgnoreCase)) {
-            $inCurrentSession = $true
-            break
+    if (-not [string]::IsNullOrEmpty($env:PATH)) {
+        $procEntries = $env:PATH.Split([char[]]@(';'), [System.StringSplitOptions]::RemoveEmptyEntries)
+        foreach ($entry in $procEntries) {
+            if ([string]::IsNullOrWhiteSpace($entry)) {
+                continue
+            }
+            if ([string]::Equals($entry.Trim().TrimEnd('\'), $normalizedTarget, [StringComparison]::OrdinalIgnoreCase)) {
+                $inCurrentSession = $true
+                break
+            }
         }
     }
     if (-not $inCurrentSession) {
-        $env:PATH = if ([string]::IsNullOrEmpty($env:PATH)) { $Dir } else { "$Dir;$env:PATH" }
+        $trimmedProcPath = if ([string]::IsNullOrWhiteSpace($env:PATH)) {
+            ""
+        } else {
+            $env:PATH.TrimStart(';')
+        }
+        $env:PATH = if ([string]::IsNullOrEmpty($trimmedProcPath)) { $Dir } else { "$Dir;$trimmedProcPath" }
     }
 }
 

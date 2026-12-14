@@ -439,7 +439,7 @@ func exScanSigil(source string, start int) (int, string, string, int, bool) {
 }
 
 func exTokenize(source string) []Token {
-	var tokens []Token
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	i := 0
 	n := len(source)
 	line := 1

@@ -334,6 +334,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestParseFrontmatterLinearIndentedContinuations`: Verifies linear-time frontmatter parsing on deeply indented or long continuation lines.
 - `TestMatchSkillsConcurrentSharedInventory`: Verifies race-free concurrent skill matching against a shared skill inventory.
 - `TestSkillsGitErrDetailRedactsSecretsAndURLUserinfo`: Verifies that git error details returned by skill diff helpers redact secrets and remote URL credentials.
+- `TestMatchSkillsFromDiffExcludedModeFailsClosed`: Verifies that `MatchSkillsFromDiff` fails closed with a `*SkillsError` and empty routing results when the target repository is excluded by `projectless.exclude_paths`.
 
 ### internal/skills/skills_unix_test.go
 
@@ -371,6 +372,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestPrepareSweepPreCommitFailClosedSecondaryGitErrorsAndUnbornPerBranch`: Verifies fail-closed error handling in `--pre-commit` mode on canceled contexts and corrupted staged blobs alongside unborn-HEAD per-branch findings directory resolution for both absent and present ledgers.
 - `TestPrepareSweepPreCommitRenderConfigMatrixAndColonGrepRedaction`: Verifies pre-commit bundle rendering under `light` + `single-agent`, `--no-skills`, and zero-change exits, NUL-delimited `--grep` filtering on filenames containing colons, and complete secret redaction across queries, prior-findings fields, and check details in every Markdown and JSON renderer.
 - `TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming`: Verifies full-line NUL tracking across bounded grep-line reads, fail-closed multiline-filename and malformed-framing filtering (including spoofed tree-ref prefixes), and POSIX `git grep` exclusion of blocked and exempt files containing literal newlines while preserving subsequent normal matches.
+- `TestSanitizeAndTruncateTailUTF8SplitMultiByteBoundaries`: Verifies valid UTF-8 boundary trimming when multibyte runes split across both front eviction and tail truncation boundaries, defensive clamping of negative or inverted buffer limits, and circular ring-buffer PEM private-key redaction across evicted headers and footers.
 
 ### internal/templates/templates_test.go
 

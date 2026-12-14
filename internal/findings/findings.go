@@ -798,7 +798,7 @@ func removeContainedFile(targetPath, containmentRoot string) error {
 	if err != nil {
 		return wrapFindingsError(err, "unable to remove findings file %s: %v", verified, err)
 	}
-	if isInfoSymlinkOrJunction(info) {
+	if fsutil.IsInfoSymlinkOrJunction(info) {
 		return wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to delete symlink or junction: %s", verified)
 	}
 	if !info.Mode().IsRegular() {

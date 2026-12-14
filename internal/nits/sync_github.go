@@ -181,11 +181,16 @@ func gitExtraBlockedDirs(dir string) []string {
 		}
 	}
 
+	var resolvedClean string
 	if resolved, err := fsutil.ResolvePathStrictCycles(start); err == nil {
-		walkForGitRoot(resolved)
+		resolvedClean = filepath.Clean(resolved)
+		walkForGitRoot(resolvedClean)
 	}
 	if abs, err := filepath.Abs(start); err == nil {
-		walkForGitRoot(abs)
+		absClean := filepath.Clean(abs)
+		if absClean != resolvedClean {
+			walkForGitRoot(absClean)
+		}
 	}
 	if wt := strings.TrimSpace(os.Getenv("GIT_WORK_TREE")); wt != "" {
 		add(wt)
@@ -227,9 +232,17 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	cmd := exec.CommandContext(runCtx, resolvedExe, args[1:]...)
+	cmdArgs := args[1:]
+	if exe == "git" {
+		gitArgs := make([]string, 0, len(args)+1)
+		gitArgs = append(gitArgs, "-c", "core.fsmonitor=false")
+		gitArgs = append(gitArgs, args[1:]...)
+		cmdArgs = gitArgs
+	}
+	cmd := exec.CommandContext(runCtx, resolvedExe, cmdArgs...)
 	cmd.Dir = dir
 	cmd.WaitDelay = DefaultCommandWaitDelay
+	configureCommandProcessGroup(cmd)
 	if exe == "git" {
 		cmd.Env = cleanGitEnv()
 	}
@@ -269,6 +282,10 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 				return res, wrapNitsError(ctxErr, "command aborted (%s): %v", exe, ctxErr)
 			}
 			return res, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			res.ExitCode = -1
+			return res, wrapNitsError(ctxErr, "command aborted (%s): %v", exe, ctxErr)
 		}
 		res.ExitCode = -1
 		return res, wrapNitsError(err, "failed to run `%s`: %s", exe, prescreens.SanitizeSubprocessErrorText(err.Error()))
@@ -418,14 +435,14 @@ func BuildIssueBody(nf *NitsFile, row NitRow) string {
 	renderedLocation := UnescapeMDTablePipes(row.Location)
 	renderedNote := UnescapeMDTablePipes(row.Note)
 	return fmt.Sprintf(
-		"**Category:** `%s`\n"+
-			"**File:** `%s`\n"+
+		"**Category:** %s\n"+
+			"**File:** %s\n"+
 			"**Location:** %s\n"+
 			"**Status:** %s\n\n"+
 			"%s\n\n"+
 			"%s\n",
-		nf.Category,
-		nf.RelPosix,
+		FormatMDInlineCode(nf.Category),
+		FormatMDInlineCode(nf.RelPosix),
 		renderedLocation,
 		row.Status,
 		renderedNote,
@@ -457,18 +474,22 @@ func parseJSONArrayRaw(raw, cmdLabel string) ([]json.RawMessage, error) {
 	if trimmed == "" {
 		return []json.RawMessage{}, nil
 	}
-	var probe any
-	if err := json.Unmarshal([]byte(trimmed), &probe); err != nil {
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+			return nil, wrapNitsError(err, "failed to parse `%s` JSON: %v", cmdLabel, err)
+		}
+		if items == nil {
+			items = []json.RawMessage{}
+		}
+		return items, nil
+	}
+	if !json.Valid([]byte(trimmed)) {
+		var syntaxCheck json.RawMessage
+		err := json.Unmarshal([]byte(trimmed), &syntaxCheck)
 		return nil, wrapNitsError(err, "failed to parse `%s` JSON: %v", cmdLabel, err)
 	}
-	if _, ok := probe.([]any); !ok {
-		return nil, newNitsError("unexpected non-list JSON returned by `%s`", cmdLabel)
-	}
-	var items []json.RawMessage
-	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
-		return nil, wrapNitsError(err, "failed to parse `%s` JSON: %v", cmdLabel, err)
-	}
-	return items, nil
+	return nil, newNitsError("unexpected non-list JSON returned by `%s`", cmdLabel)
 }
 
 // SyncNitsGitHub performs one-way synchronization of categorized nits Markdown tables
@@ -724,15 +745,29 @@ func SyncNitsGitHub(ctx context.Context, repoRoot string, opts SyncGitHubOptions
 		if err != nil {
 			return nil, err
 		}
-		var probe any
-		if err := json.Unmarshal([]byte(viewRaw), &probe); err != nil {
+		trimmedView := strings.TrimSpace(viewRaw)
+		if trimmedView == "" {
+			var syntaxCheck json.RawMessage
+			err := json.Unmarshal([]byte(viewRaw), &syntaxCheck)
 			return nil, wrapNitsError(err, "failed to parse `gh issue view %d` JSON: %v", num, err)
 		}
-		if _, ok := probe.(map[string]any); !ok {
+		if trimmedView[0] != '{' {
+			if !json.Valid([]byte(trimmedView)) {
+				var syntaxCheck json.RawMessage
+				err := json.Unmarshal([]byte(trimmedView), &syntaxCheck)
+				return nil, wrapNitsError(err, "failed to parse `gh issue view %d` JSON: %v", num, err)
+			}
 			return nil, newNitsError("unexpected JSON returned by `gh issue view %d`", num)
 		}
 		var viewed ghIssue
-		if err := json.Unmarshal([]byte(viewRaw), &viewed); err != nil || viewed.Number == nil {
+		if err := json.Unmarshal([]byte(trimmedView), &viewed); err != nil {
+			var syntaxErr *json.SyntaxError
+			if errors.As(err, &syntaxErr) {
+				return nil, wrapNitsError(err, "failed to parse `gh issue view %d` JSON: %v", num, err)
+			}
+			return nil, newNitsError("unexpected JSON returned by `gh issue view %d`", num)
+		}
+		if viewed.Number == nil {
 			return nil, newNitsError("unexpected JSON returned by `gh issue view %d`", num)
 		}
 		issuesByNum[num] = &viewed

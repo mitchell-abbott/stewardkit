@@ -352,22 +352,124 @@ func (b *limitedBuffer) Exceeded() bool {
 	return b.exceeded
 }
 
+func isWindowsPlatformMode(platformName string) bool {
+	if platformName == "" {
+		return runtime.GOOS == "windows"
+	}
+	return strings.EqualFold(platformName, "windows") || strings.EqualFold(platformName, "nt")
+}
+
+func lookupPathEnv(env map[string]string) (string, bool) {
+	if env == nil {
+		return os.LookupEnv("PATH")
+	}
+	v, ok := env["PATH"]
+	return v, ok
+}
+
+// gitExtraBlockedDirs locates the nearest enclosing git worktree root for dir
+// without spawning an untrusted git subprocess, so ResolveGhExecutableWithBlocked
+// blocks repo-root decoys even when DefaultGhRunner is called directly from a
+// nested monorepo subdirectory.
+func gitExtraBlockedDirs(dir string) []string {
+	start := dir
+	if start == "" {
+		if wd, err := os.Getwd(); err == nil {
+			start = wd
+		}
+	}
+	if start == "" {
+		return nil
+	}
+
+	var extra []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if !seen[clean] {
+			seen[clean] = true
+			extra = append(extra, clean)
+		}
+	}
+	walkForGitRoot := func(base string) {
+		cur := filepath.Clean(base)
+		for {
+			if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
+				add(cur)
+				return
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return
+			}
+			cur = parent
+		}
+	}
+
+	var resolvedClean string
+	if resolved, err := fsutil.ResolvePathStrictCycles(start); err == nil {
+		resolvedClean = filepath.Clean(resolved)
+		walkForGitRoot(resolvedClean)
+	}
+	if abs, err := filepath.Abs(start); err == nil {
+		absClean := filepath.Clean(abs)
+		if absClean != resolvedClean {
+			walkForGitRoot(absClean)
+		}
+	}
+	if wt := strings.TrimSpace(os.Getenv("GIT_WORK_TREE")); wt != "" {
+		add(wt)
+	}
+	return extra
+}
+
 // ResolveGhExecutable safely resolves the `gh` executable from PATH, skipping
-// empty/CWD/relative entries and refusing repo-local binaries or symlinks
-// targeting cwd or the current working directory. Returns "" if no safe `gh`
-// binary is found.
+// empty/CWD/relative entries, refusing repo-local binaries or symlinks
+// targeting cwd or the current working directory, and verifying access(X_OK)
+// on POSIX. Returns "" if no safe `gh` binary is found.
 func ResolveGhExecutable(cwd, platformName string, env map[string]string) string {
-	return fsutil.ResolveSafeExecutable("gh", cwd, nil, platformName, env)
+	return ResolveGhExecutableWithBlocked(cwd, nil, platformName, env)
 }
 
 // ResolveGhExecutableWithBlocked safely resolves the `gh` executable from PATH
 // while also refusing binaries or symlink targets under extraBlockedDirs
-// (such as a monorepo's git toplevel). Returns "" if no safe `gh` binary is found.
+// (such as a monorepo's git toplevel) and verifying access(X_OK) on POSIX.
+// Returns "" if no safe `gh` binary is found.
 func ResolveGhExecutableWithBlocked(cwd string, extraBlockedDirs []string, platformName string, env map[string]string) string {
-	return fsutil.ResolveSafeExecutable("gh", cwd, extraBlockedDirs, platformName, env)
+	resolved := fsutil.ResolveSafeExecutable("gh", cwd, extraBlockedDirs, platformName, env)
+	if resolved == "" || runtime.GOOS == "windows" || isWindowsPlatformMode(platformName) {
+		return resolved
+	}
+	if isExecutableByCurrentUser(resolved) {
+		return resolved
+	}
+	// Fallback when an earlier PATH entry has any-user execute mode bits (0o111)
+	// but fails access(X_OK) for the current user: probe each PATH entry through
+	// fsutil.ResolveSafeExecutable to preserve all symlink/containment invariants.
+	rawPath, ok := lookupPathEnv(env)
+	if !ok || rawPath == "" {
+		return ""
+	}
+	sep := string(os.PathListSeparator)
+	for _, entry := range strings.Split(rawPath, sep) {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		cand := fsutil.ResolveSafeExecutable("gh", cwd, extraBlockedDirs, platformName, map[string]string{"PATH": entry})
+		if cand != "" && isExecutableByCurrentUser(cand) {
+			return cand
+		}
+	}
+	return ""
 }
 
 func runGhWithBlocked(ctx context.Context, cmdArgs []string, cwd string, extraBlockedDirs []string) (*GhResult, error) {
+	if len(extraBlockedDirs) == 0 {
+		extraBlockedDirs = gitExtraBlockedDirs(cwd)
+	}
 	ghExe := ResolveGhExecutableWithBlocked(cwd, extraBlockedDirs, "", nil)
 	if ghExe == "" {
 		return nil, nil
@@ -391,6 +493,7 @@ func runGhWithBlocked(ctx context.Context, cmdArgs []string, cwd string, extraBl
 	cmd := exec.CommandContext(runCtx, ghExe, execArgs...)
 	cmd.Dir = cwd
 	cmd.WaitDelay = ghWaitDelay
+	configureGhProcessGroup(cmd)
 
 	stdout := &limitedBuffer{limit: ghMaxOutputBytes, onExceed: cancelRun}
 	stderr := &limitedBuffer{limit: ghMaxOutputBytes, onExceed: cancelRun}
@@ -792,19 +895,6 @@ func validateDeliveryGitRef(ref, label string) (string, error) {
 	return ref, nil
 }
 
-func gitErrDetail(res gitutil.RunResult, err error) string {
-	if s := strings.TrimSpace(res.Stderr); s != "" {
-		return prescreens.SanitizeSubprocessErrorText(s)
-	}
-	if res.ExitCode == -1 {
-		if errors.Is(err, gitutil.ErrOutputTooLarge) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return prescreens.SanitizeSubprocessErrorText(err.Error())
-		}
-		return "git unavailable"
-	}
-	return ""
-}
-
 func isGitIgnorecase(ctx context.Context, gitToplevel string) bool {
 	res, err := gitutil.RunGit(ctx, gitToplevel, "config", "--bool", "--get", "core.ignorecase")
 	if err != nil {
@@ -1083,7 +1173,7 @@ func checkDeliveryProtectedFiles(
 		)
 		if statusErr != nil {
 			return checks.CheckResult{}, &DeliveryError{
-				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", gitErrDetail(statusRes, statusErr)),
+				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
 				Err: statusErr,
 			}
 		}
@@ -1277,7 +1367,7 @@ func runDeliveryPrescreens(
 		diffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, diffArgs...)
 		if diffErr != nil {
 			return nil, nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to generate git diff for prescreens: %s", gitErrDetail(diffRes, diffErr)),
+				Msg: fmt.Sprintf("unable to generate git diff for prescreens: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
 				Err: diffErr,
 			}
 		}
@@ -1467,7 +1557,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	)
 	if statusErr != nil {
 		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", gitErrDetail(statusRes, statusErr)),
+			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
 			Err: statusErr,
 		}
 	}
@@ -1499,7 +1589,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		)
 		if nsErr != nil {
 			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("%s: %s", errPrefix, gitErrDetail(nsRes, nsErr)),
+				Msg: fmt.Sprintf("%s: %s", errPrefix, prescreens.FormatGitErrDetail(nsErr, nsRes.Stderr)),
 				Err: nsErr,
 			}
 		}

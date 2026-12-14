@@ -325,7 +325,7 @@ func safeRemoveDirInRoot(containerRoot *os.Root, name string, expectedLinfo os.F
 						Err: lerr,
 					}
 				}
-				if isInfoSymlinkOrJunction(childInfo) {
+				if fsutil.IsInfoSymlinkOrJunction(childInfo) {
 					// Never descend into symlinks or Windows NTFS junctions; remove only the link.
 					if rerr := frame.curRoot.Remove(cname); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 						return &DeliveryError{
@@ -409,7 +409,7 @@ func safeRemoveDirInRoot(containerRoot *os.Root, name string, expectedLinfo os.F
 	return nil
 }
 
-func evaluateAndCleanEntry(entry, container, scope string, dryRun bool) (CleanupItem, error) {
+func evaluateAndCleanEntry(entry, container string, containerRoot **os.Root, scope string, dryRun bool) (CleanupItem, error) {
 	isLink, linkErr := fsutil.IsSymlinkOrJunction(entry)
 	if linkErr != nil {
 		return CleanupItem{
@@ -441,17 +441,20 @@ func evaluateAndCleanEntry(entry, container, scope string, dryRun bool) (Cleanup
 		}, nil
 	}
 
-	containerRoot, openErr := os.OpenRoot(container)
-	if openErr != nil {
-		return CleanupItem{}, &DeliveryError{
-			Msg: fmt.Sprintf("unable to open cleanup directory %s: %v", container, openErr),
-			Err: openErr,
+	if *containerRoot == nil {
+		opened, openErr := os.OpenRoot(container)
+		if openErr != nil {
+			return CleanupItem{}, &DeliveryError{
+				Msg: fmt.Sprintf("unable to open cleanup directory %s: %v", container, openErr),
+				Err: openErr,
+			}
 		}
+		*containerRoot = opened
 	}
-	defer containerRoot.Close()
+	rootHandle := *containerRoot
 
 	name := filepath.Base(contained)
-	linfo, lerr := containerRoot.Lstat(name)
+	linfo, lerr := rootHandle.Lstat(name)
 	if lerr != nil {
 		return CleanupItem{
 			Path:   contained,
@@ -461,7 +464,7 @@ func evaluateAndCleanEntry(entry, container, scope string, dryRun bool) (Cleanup
 			Detail: fmt.Sprintf("unable to stat entry: %v", lerr),
 		}, nil
 	}
-	if isInfoSymlinkOrJunction(linfo) {
+	if fsutil.IsInfoSymlinkOrJunction(linfo) {
 		return CleanupItem{
 			Path:   contained,
 			Scope:  scope,
@@ -498,11 +501,11 @@ func evaluateAndCleanEntry(entry, container, scope string, dryRun bool) (Cleanup
 	}
 
 	if kind == "dir" {
-		if rmErr := safeRemoveDirInRoot(containerRoot, name, linfo); rmErr != nil {
+		if rmErr := safeRemoveDirInRoot(rootHandle, name, linfo); rmErr != nil {
 			return CleanupItem{}, rmErr
 		}
 	} else {
-		if rmErr := containerRoot.Remove(name); rmErr != nil {
+		if rmErr := rootHandle.Remove(name); rmErr != nil {
 			return CleanupItem{}, &DeliveryError{
 				Msg: fmt.Sprintf("unable to remove file %s: %v", contained, rmErr),
 				Err: rmErr,
@@ -517,6 +520,41 @@ func evaluateAndCleanEntry(entry, container, scope string, dryRun bool) (Cleanup
 		Action: "removed",
 		Detail: "removed ephemeral artifact",
 	}, nil
+}
+
+func cleanCleanupScope(container, scope, label string, matchName func(string) bool, dryRun bool) ([]CleanupItem, error) {
+	entries, err := os.ReadDir(container)
+	if err != nil {
+		return nil, &DeliveryError{
+			Msg: fmt.Sprintf("unable to list %s directory %s: %v", label, container, err),
+			Err: err,
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	var (
+		items         []CleanupItem
+		containerRoot *os.Root
+	)
+	defer func() {
+		if containerRoot != nil {
+			_ = containerRoot.Close()
+		}
+	}()
+
+	for _, ent := range entries {
+		if !matchName(ent.Name()) {
+			continue
+		}
+		item, cerr := evaluateAndCleanEntry(filepath.Join(container, ent.Name()), container, &containerRoot, scope, dryRun)
+		if cerr != nil {
+			return nil, cerr
+		}
+		items = append(items, item)
+	}
+	return items, nil
 }
 
 // RunCleanup safely removes allowlisted ephemeral pytest/stewardkit artifacts
@@ -675,49 +713,18 @@ func RunCleanup(ctx context.Context, repoRoot string, opts CleanupOptions) (*Cle
 
 	items := []CleanupItem{}
 
-	repoEntries, err := os.ReadDir(root)
+	repoItems, err := cleanCleanupScope(root, "repo", "repository", matchesRepoCleanupName, opts.DryRun)
 	if err != nil {
-		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("unable to list repository directory %s: %v", root, err),
-			Err: err,
-		}
+		return nil, err
 	}
-	sort.Slice(repoEntries, func(i, j int) bool {
-		return repoEntries[i].Name() < repoEntries[j].Name()
-	})
-	for _, ent := range repoEntries {
-		if !matchesRepoCleanupName(ent.Name()) {
-			continue
-		}
-		item, cerr := evaluateAndCleanEntry(filepath.Join(root, ent.Name()), root, "repo", opts.DryRun)
-		if cerr != nil {
-			return nil, cerr
-		}
-		items = append(items, item)
-	}
+	items = append(items, repoItems...)
 
 	if resolvedScratch != nil {
-		scratchDir := *resolvedScratch
-		scratchEntries, serr := os.ReadDir(scratchDir)
+		scratchItems, serr := cleanCleanupScope(*resolvedScratch, "scratch", "scratch", matchesScratchCleanupName, opts.DryRun)
 		if serr != nil {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to list scratch directory %s: %v", scratchDir, serr),
-				Err: serr,
-			}
+			return nil, serr
 		}
-		sort.Slice(scratchEntries, func(i, j int) bool {
-			return scratchEntries[i].Name() < scratchEntries[j].Name()
-		})
-		for _, ent := range scratchEntries {
-			if !matchesScratchCleanupName(ent.Name()) {
-				continue
-			}
-			item, cerr := evaluateAndCleanEntry(filepath.Join(scratchDir, ent.Name()), scratchDir, "scratch", opts.DryRun)
-			if cerr != nil {
-				return nil, cerr
-			}
-			items = append(items, item)
-		}
+		items = append(items, scratchItems...)
 	}
 
 	removedCount := 0

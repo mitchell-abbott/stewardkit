@@ -191,6 +191,23 @@ func assertContainedRepoFile(repoRoot, rel string) (string, error) {
 	return resolved, nil
 }
 
+func readUTF8FromOpenRoot(rootHandle *os.Root, rel string) (lfText string, eol string, rawBytes []byte, err error) {
+	if err := validateRepoRelPath(rel); err != nil {
+		return "", "", nil, err
+	}
+	relSlash := strings.ReplaceAll(rel, `\`, "/")
+	text, err := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relSlash, rel, maxManagedFileBytes)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("read %s: %w", rel, err)
+	}
+	rawBytes = []byte(text)
+	eol = "\n"
+	if strings.Contains(text, "\r\n") {
+		eol = "\r\n"
+	}
+	return strings.ReplaceAll(text, "\r\n", "\n"), eol, rawBytes, nil
+}
+
 func readUTF8InRootExact(repoRoot, rel string) (lfText string, eol string, rawBytes []byte, err error) {
 	if _, err := assertContainedRepoFile(repoRoot, rel); err != nil {
 		return "", "", nil, err
@@ -239,24 +256,39 @@ type jsonKV struct {
 
 type orderedObject struct {
 	Entries []jsonKV
+	index   map[string]int
+}
+
+func (o *orderedObject) ensureIndex() {
+	if o.index != nil {
+		return
+	}
+	o.index = make(map[string]int, len(o.Entries))
+	for i, kv := range o.Entries {
+		o.index[kv.Key] = i
+	}
 }
 
 func (o *orderedObject) Get(key string) (any, bool) {
-	for _, kv := range o.Entries {
-		if kv.Key == key {
-			return kv.Value, true
+	if o.index == nil {
+		if len(o.Entries) == 0 {
+			return nil, false
 		}
+		o.ensureIndex()
+	}
+	if idx, ok := o.index[key]; ok {
+		return o.Entries[idx].Value, true
 	}
 	return nil, false
 }
 
 func (o *orderedObject) Set(key string, val any) {
-	for i := range o.Entries {
-		if o.Entries[i].Key == key {
-			o.Entries[i].Value = val
-			return
-		}
+	o.ensureIndex()
+	if idx, ok := o.index[key]; ok {
+		o.Entries[idx].Value = val
+		return
 	}
+	o.index[key] = len(o.Entries)
 	o.Entries = append(o.Entries, jsonKV{Key: key, Value: val})
 }
 
@@ -422,11 +454,7 @@ func dumpValidatedOrderedJSON(obj *orderedObject, relPath string) (string, error
 
 // --- Per-file readers and edit planners ---
 
-func readVersionGoInfo(repoRoot string) (SemVer, string, string, []byte, error) {
-	lfText, eol, rawBytes, err := readUTF8InRootExact(repoRoot, versionGoRel)
-	if err != nil {
-		return SemVer{}, "", "", nil, err
-	}
+func parseVersionGoInfo(lfText, eol string, rawBytes []byte) (SemVer, string, string, []byte, error) {
 	matches := versionGoRe.FindAllStringSubmatch(lfText, -1)
 	if len(matches) != 1 {
 		return SemVer{}, "", "", nil, fmt.Errorf("expected exactly 1 `var Version = \"...\"` assignment in %s, found %d", versionGoRel, len(matches))
@@ -436,6 +464,14 @@ func readVersionGoInfo(repoRoot string) (SemVer, string, string, []byte, error) 
 		return SemVer{}, "", "", nil, fmt.Errorf("%s: %w", versionGoRel, err)
 	}
 	return ver, lfText, eol, rawBytes, nil
+}
+
+func readVersionGoInfoFromRoot(rootHandle *os.Root) (SemVer, string, string, []byte, error) {
+	lfText, eol, rawBytes, err := readUTF8FromOpenRoot(rootHandle, versionGoRel)
+	if err != nil {
+		return SemVer{}, "", "", nil, err
+	}
+	return parseVersionGoInfo(lfText, eol, rawBytes)
 }
 
 func planVersionGoEdit(lfText string, oldVer, newVer SemVer) (string, error) {
@@ -542,31 +578,35 @@ func planMarketplaceJSONEdit(lfText string, oldVer, newVer SemVer) (string, erro
 }
 
 func planReadmeEdit(lfText string, oldVer, newVer SemVer) (string, error) {
-	allMatches := readmeRevAnyRe.FindAllStringSubmatch(lfText, -1)
-	if len(allMatches) == 0 {
+	locs := readmeRevAnyRe.FindAllStringSubmatchIndex(lfText, -1)
+	if len(locs) == 0 {
 		return "", fmt.Errorf("no `rev: v<version>` line found in %s", readmeRel)
 	}
+	oldStr := oldVer.String()
 	var mismatched []string
-	for _, m := range allMatches {
-		if m[2] != oldVer.String() {
-			mismatched = append(mismatched, m[2])
+	for _, loc := range locs {
+		found := lfText[loc[4]:loc[5]]
+		if found != oldStr {
+			mismatched = append(mismatched, found)
 		}
 	}
 	if len(mismatched) > 0 {
-		return "", fmt.Errorf("%s has `rev:` version(s) %v != expected %q", readmeRel, mismatched, oldVer.String())
+		return "", fmt.Errorf("%s has `rev:` version(s) %v != expected %q", readmeRel, mismatched, oldStr)
 	}
 
-	exactRe := regexp.MustCompile(`(?m)^([ \t]*rev:[ \t]*)v` + regexp.QuoteMeta(oldVer.String()) + `([ \t]*)$`)
-	count := 0
-	updated := exactRe.ReplaceAllStringFunc(lfText, func(match string) string {
-		count++
-		sub := exactRe.FindStringSubmatch(match)
-		return sub[1] + "v" + newVer.String() + sub[2]
-	})
-	if count < 1 {
-		return "", fmt.Errorf("expected at least 1 `rev: v%s` match in %s", oldVer.String(), readmeRel)
+	newStr := newVer.String()
+	var b strings.Builder
+	if grow := len(lfText) + len(locs)*(len(newStr)-len(oldStr)); grow > 0 {
+		b.Grow(grow)
 	}
-	return updated, nil
+	last := 0
+	for _, loc := range locs {
+		b.WriteString(lfText[last:loc[4]])
+		b.WriteString(newStr)
+		last = loc[5]
+	}
+	b.WriteString(lfText[last:])
+	return b.String(), nil
 }
 
 func planSecurityEdit(lfText string, oldVer, newVer SemVer) (string, error) {
@@ -705,7 +745,17 @@ func ExtractReleaseNotes(repoRoot, versionStr string) (string, error) {
 // Fatal errors (unreadable source-of-truth or symlink/containment violation) return a non-nil error.
 // Content drift or missing secondary files are reported in mismatches.
 func CheckVersions(repoRoot string) (SemVer, []string, error) {
-	expected, _, _, _, err := readVersionGoInfo(repoRoot)
+	resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot)
+	if err != nil {
+		return SemVer{}, nil, fmt.Errorf("resolve root %s: %w", repoRoot, err)
+	}
+	rootHandle, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		return SemVer{}, nil, fmt.Errorf("open root %s: %w", resolvedRoot, err)
+	}
+	defer rootHandle.Close()
+
+	expected, _, _, _, err := readVersionGoInfoFromRoot(rootHandle)
 	if err != nil {
 		return SemVer{}, nil, err
 	}
@@ -714,10 +764,7 @@ func CheckVersions(repoRoot string) (SemVer, []string, error) {
 
 	// 2 & 3. plugin.json and .claude-plugin/plugin.json
 	for _, rel := range []string{pluginRel, claudePluginRel} {
-		if _, err := assertContainedRepoFile(repoRoot, rel); err != nil {
-			return SemVer{}, nil, err
-		}
-		text, _, _, readErr := readUTF8InRootExact(repoRoot, rel)
+		text, _, _, readErr := readUTF8FromOpenRoot(rootHandle, rel)
 		if readErr != nil {
 			if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) || errors.Is(readErr, fsutil.ErrPathEscapesRoot) {
 				return SemVer{}, nil, readErr
@@ -738,10 +785,7 @@ func CheckVersions(repoRoot string) (SemVer, []string, error) {
 	}
 
 	// 4. .claude-plugin/marketplace.json
-	if _, err := assertContainedRepoFile(repoRoot, claudeMarketplaceRel); err != nil {
-		return SemVer{}, nil, err
-	}
-	if mktText, _, _, readErr := readUTF8InRootExact(repoRoot, claudeMarketplaceRel); readErr != nil {
+	if mktText, _, _, readErr := readUTF8FromOpenRoot(rootHandle, claudeMarketplaceRel); readErr != nil {
 		if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) || errors.Is(readErr, fsutil.ErrPathEscapesRoot) {
 			return SemVer{}, nil, readErr
 		}
@@ -782,10 +826,7 @@ func CheckVersions(repoRoot string) (SemVer, []string, error) {
 	}
 
 	// 5. README.md
-	if _, err := assertContainedRepoFile(repoRoot, readmeRel); err != nil {
-		return SemVer{}, nil, err
-	}
-	if readmeText, _, _, readErr := readUTF8InRootExact(repoRoot, readmeRel); readErr != nil {
+	if readmeText, _, _, readErr := readUTF8FromOpenRoot(rootHandle, readmeRel); readErr != nil {
 		if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) || errors.Is(readErr, fsutil.ErrPathEscapesRoot) {
 			return SemVer{}, nil, readErr
 		}
@@ -808,10 +849,7 @@ func CheckVersions(repoRoot string) (SemVer, []string, error) {
 	}
 
 	// 6. SECURITY.md
-	if _, err := assertContainedRepoFile(repoRoot, securityRel); err != nil {
-		return SemVer{}, nil, err
-	}
-	if secText, _, _, readErr := readUTF8InRootExact(repoRoot, securityRel); readErr != nil {
+	if secText, _, _, readErr := readUTF8FromOpenRoot(rootHandle, securityRel); readErr != nil {
 		if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) || errors.Is(readErr, fsutil.ErrPathEscapesRoot) {
 			return SemVer{}, nil, readErr
 		}
@@ -899,7 +937,22 @@ func BumpVersion(repoRoot string, opts BumpOptions) (BumpResult, error) {
 		validatedDate = time.Now().UTC().Format("2006-01-02")
 	}
 
-	oldVer, verGoLF, verGoEOL, verGoRaw, err := readVersionGoInfo(repoRoot)
+	resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot)
+	if err != nil {
+		return BumpResult{}, fmt.Errorf("resolve root %s: %w", repoRoot, err)
+	}
+	rootHandle, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		return BumpResult{}, fmt.Errorf("open root %s: %w", resolvedRoot, err)
+	}
+	rootClosed := false
+	defer func() {
+		if !rootClosed {
+			_ = rootHandle.Close()
+		}
+	}()
+
+	oldVer, verGoLF, verGoEOL, verGoRaw, err := readVersionGoInfoFromRoot(rootHandle)
 	if err != nil {
 		return BumpResult{}, err
 	}
@@ -921,30 +974,32 @@ func BumpVersion(repoRoot string, opts BumpOptions) (BumpResult, error) {
 	}
 
 	// Read and pre-validate ALL 7 managed files in memory before touching disk.
-	pluginLF, pluginEOL, pluginRaw, err := readUTF8InRootExact(repoRoot, pluginRel)
+	pluginLF, pluginEOL, pluginRaw, err := readUTF8FromOpenRoot(rootHandle, pluginRel)
 	if err != nil {
 		return BumpResult{}, err
 	}
-	claudePluginLF, claudePluginEOL, claudePluginRaw, err := readUTF8InRootExact(repoRoot, claudePluginRel)
+	claudePluginLF, claudePluginEOL, claudePluginRaw, err := readUTF8FromOpenRoot(rootHandle, claudePluginRel)
 	if err != nil {
 		return BumpResult{}, err
 	}
-	mktLF, mktEOL, mktRaw, err := readUTF8InRootExact(repoRoot, claudeMarketplaceRel)
+	mktLF, mktEOL, mktRaw, err := readUTF8FromOpenRoot(rootHandle, claudeMarketplaceRel)
 	if err != nil {
 		return BumpResult{}, err
 	}
-	readmeLF, readmeEOL, readmeRaw, err := readUTF8InRootExact(repoRoot, readmeRel)
+	readmeLF, readmeEOL, readmeRaw, err := readUTF8FromOpenRoot(rootHandle, readmeRel)
 	if err != nil {
 		return BumpResult{}, err
 	}
-	secLF, secEOL, secRaw, err := readUTF8InRootExact(repoRoot, securityRel)
+	secLF, secEOL, secRaw, err := readUTF8FromOpenRoot(rootHandle, securityRel)
 	if err != nil {
 		return BumpResult{}, err
 	}
-	changelogLF, changelogEOL, changelogRaw, err := readUTF8InRootExact(repoRoot, changelogRel)
+	changelogLF, changelogEOL, changelogRaw, err := readUTF8FromOpenRoot(rootHandle, changelogRel)
 	if err != nil {
 		return BumpResult{}, err
 	}
+	rootClosed = true
+	_ = rootHandle.Close()
 
 	newVerGoLF, err := planVersionGoEdit(verGoLF, oldVer, newVer)
 	if err != nil {

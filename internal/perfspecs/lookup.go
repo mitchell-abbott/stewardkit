@@ -6,9 +6,16 @@ import (
 	"strings"
 )
 
+type preparedSegment struct {
+	raw        string
+	isGlobStar bool
+	hasStar    bool
+	parts      []string
+}
+
 type preparedGlob struct {
 	basenameOnly bool
-	segments     []string
+	segments     []preparedSegment
 }
 
 type globSpecEntry struct {
@@ -150,27 +157,39 @@ func buildCompanionLookupTables() {
 	}
 }
 
+func prepareSegment(seg string) preparedSegment {
+	if strings.IndexByte(seg, '*') < 0 {
+		return preparedSegment{raw: seg}
+	}
+	return preparedSegment{
+		raw:        seg,
+		isGlobStar: seg == "**",
+		hasStar:    true,
+		parts:      strings.Split(seg, "*"),
+	}
+}
+
 func prepareGlobMatcher(glob string) preparedGlob {
 	lower := strings.Trim(strings.ToLower(glob), "/")
 	if !strings.Contains(lower, "/") {
-		return preparedGlob{basenameOnly: true, segments: []string{lower}}
+		return preparedGlob{basenameOnly: true, segments: []preparedSegment{prepareSegment(lower)}}
 	}
 	rawParts := strings.Split(lower, "/")
-	parts := make([]string, 0, len(rawParts))
+	parts := make([]preparedSegment, 0, len(rawParts))
 	for _, seg := range rawParts {
 		if seg != "" {
-			parts = append(parts, seg)
+			parts = append(parts, prepareSegment(seg))
 		}
 	}
 	return preparedGlob{basenameOnly: false, segments: parts}
 }
 
-// matchSegmentWildcard matches a single path segment against a `*`-wildcard pattern in linear time.
-func matchSegmentWildcard(text, pattern string) bool {
-	if !strings.Contains(pattern, "*") {
-		return text == pattern
+// matchPreparedSegment matches a single path segment against a pre-split `*`-wildcard segment in linear time.
+func matchPreparedSegment(text string, seg preparedSegment) bool {
+	if !seg.hasStar {
+		return text == seg.raw
 	}
-	parts := strings.Split(pattern, "*")
+	parts := seg.parts
 	if len(parts) == 2 {
 		prefix, suffix := parts[0], parts[1]
 		return len(text) >= len(prefix)+len(suffix) &&
@@ -200,19 +219,25 @@ func matchSegmentWildcard(text, pattern string) bool {
 	return true
 }
 
-// matchPathSegments matches POSIX path segments against glob segments (supporting `**` and `*`)
-// in strictly polynomial worst-case O(len(pathParts) * len(globParts)) time (zero exponential backtracking).
-func matchPathSegments(pathParts, globParts []string) bool {
+// matchSegmentWildcard matches a single path segment against a `*`-wildcard pattern in linear time.
+func matchSegmentWildcard(text, pattern string) bool {
+	return matchPreparedSegment(text, prepareSegment(pattern))
+}
+
+// matchPreparedPathSegments matches POSIX path segments against pre-split glob segments
+// (supporting `**` and `*`) in strictly polynomial worst-case O(len(pathParts) * len(globSegs))
+// time (zero exponential backtracking).
+func matchPreparedPathSegments(pathParts []string, globSegs []preparedSegment) bool {
 	pi, gi := 0, 0
-	pn, gn := len(pathParts), len(globParts)
+	pn, gn := len(pathParts), len(globSegs)
 	starGI, starPI := -1, -1
 
 	for pi < pn {
-		if gi < gn && globParts[gi] == "**" {
+		if gi < gn && globSegs[gi].isGlobStar {
 			starGI = gi
 			starPI = pi
 			gi++
-		} else if gi < gn && matchSegmentWildcard(pathParts[pi], globParts[gi]) {
+		} else if gi < gn && matchPreparedSegment(pathParts[pi], globSegs[gi]) {
 			pi++
 			gi++
 		} else if starGI != -1 {
@@ -224,10 +249,20 @@ func matchPathSegments(pathParts, globParts []string) bool {
 		}
 	}
 
-	for gi < gn && globParts[gi] == "**" {
+	for gi < gn && globSegs[gi].isGlobStar {
 		gi++
 	}
 	return gi == gn
+}
+
+// matchPathSegments matches POSIX path segments against glob segments (supporting `**` and `*`)
+// in strictly polynomial worst-case O(len(pathParts) * len(globParts)) time (zero exponential backtracking).
+func matchPathSegments(pathParts, globParts []string) bool {
+	segs := make([]preparedSegment, len(globParts))
+	for i, p := range globParts {
+		segs[i] = prepareSegment(p)
+	}
+	return matchPreparedPathSegments(pathParts, segs)
 }
 
 // posixSuffix mirrors Python's `PurePosixPath.suffix`:
@@ -272,17 +307,83 @@ func matchingGlobSpecs(pathParts []string, lowerName, ext string) []LanguagePerf
 		}
 		for _, g := range entry.globs {
 			if g.basenameOnly {
-				if matchSegmentWildcard(lowerName, g.segments[0]) {
+				if matchPreparedSegment(lowerName, g.segments[0]) {
 					matched = append(matched, entry.spec)
 					break
 				}
-			} else if matchPathSegments(pathParts, g.segments) {
+			} else if matchPreparedPathSegments(pathParts, g.segments) {
 				matched = append(matched, entry.spec)
 				break
 			}
 		}
 	}
 	return matched
+}
+
+func collectHunkRules(ext string, matchedGlobs []LanguagePerfSpec) []PerfHunkRule {
+	baseHunk := extToHunkRules[ext]
+	extraCount := 0
+	for _, spec := range matchedGlobs {
+		extraCount += len(spec.HunkRules)
+	}
+	if extraCount == 0 {
+		if len(baseHunk) == 0 {
+			return nil
+		}
+		hOut := make([]PerfHunkRule, len(baseHunk))
+		copy(hOut, baseHunk)
+		return hOut
+	}
+
+	hunkOut := make([]PerfHunkRule, len(baseHunk), len(baseHunk)+extraCount)
+	copy(hunkOut, baseHunk)
+	hunkSeen := make(map[[2]string]bool, len(baseHunk)+extraCount)
+	for _, r := range hunkOut {
+		hunkSeen[[2]string{r.Category, r.Reason}] = true
+	}
+	for _, spec := range matchedGlobs {
+		for _, r := range spec.HunkRules {
+			key := [2]string{r.Category, r.Reason}
+			if !hunkSeen[key] {
+				hunkSeen[key] = true
+				hunkOut = append(hunkOut, r)
+			}
+		}
+	}
+	return hunkOut
+}
+
+func collectPrescreenRules(ext string, matchedGlobs []LanguagePerfSpec) []PerfPrescreenRule {
+	basePre := extToPrescreenRules[ext]
+	extraCount := 0
+	for _, spec := range matchedGlobs {
+		extraCount += len(spec.PrescreenRules)
+	}
+	if extraCount == 0 {
+		if len(basePre) == 0 {
+			return nil
+		}
+		pOut := make([]PerfPrescreenRule, len(basePre))
+		copy(pOut, basePre)
+		return pOut
+	}
+
+	preOut := make([]PerfPrescreenRule, len(basePre), len(basePre)+extraCount)
+	copy(preOut, basePre)
+	preSeen := make(map[[2]string]bool, len(basePre)+extraCount)
+	for _, r := range preOut {
+		preSeen[[2]string{r.RuleID, r.Summary}] = true
+	}
+	for _, spec := range matchedGlobs {
+		for _, r := range spec.PrescreenRules {
+			key := [2]string{r.RuleID, r.Summary}
+			if !preSeen[key] {
+				preSeen[key] = true
+				preOut = append(preOut, r)
+			}
+		}
+	}
+	return preOut
 }
 
 // RulesForPath returns `(hunkRules, prescreenRules)` scoped to relPath in O(1) for extensions,
@@ -293,66 +394,26 @@ func RulesForPath(relPath string) ([]PerfHunkRule, []PerfPrescreenRule) {
 		return nil, nil
 	}
 
-	baseHunk := extToHunkRules[ext]
-	basePre := extToPrescreenRules[ext]
 	matchedGlobs := matchingGlobSpecs(pathParts, lowerName, ext)
-	if len(matchedGlobs) == 0 {
-		var hOut []PerfHunkRule
-		if len(baseHunk) > 0 {
-			hOut = make([]PerfHunkRule, len(baseHunk))
-			copy(hOut, baseHunk)
-		}
-		var pOut []PerfPrescreenRule
-		if len(basePre) > 0 {
-			pOut = make([]PerfPrescreenRule, len(basePre))
-			copy(pOut, basePre)
-		}
-		return hOut, pOut
-	}
-
-	hunkOut := make([]PerfHunkRule, len(baseHunk))
-	copy(hunkOut, baseHunk)
-	hunkSeen := make(map[[2]string]bool, len(baseHunk))
-	for _, r := range hunkOut {
-		hunkSeen[[2]string{r.Category, r.Reason}] = true
-	}
-
-	preOut := make([]PerfPrescreenRule, len(basePre))
-	copy(preOut, basePre)
-	preSeen := make(map[[2]string]bool, len(basePre))
-	for _, r := range preOut {
-		preSeen[[2]string{r.RuleID, r.Summary}] = true
-	}
-
-	for _, spec := range matchedGlobs {
-		for _, r := range spec.HunkRules {
-			key := [2]string{r.Category, r.Reason}
-			if !hunkSeen[key] {
-				hunkSeen[key] = true
-				hunkOut = append(hunkOut, r)
-			}
-		}
-		for _, r := range spec.PrescreenRules {
-			key := [2]string{r.RuleID, r.Summary}
-			if !preSeen[key] {
-				preSeen[key] = true
-				preOut = append(preOut, r)
-			}
-		}
-	}
-	return hunkOut, preOut
+	return collectHunkRules(ext, matchedGlobs), collectPrescreenRules(ext, matchedGlobs)
 }
 
 // HunkRulesForPath returns extension/path-scoped hunk trigger rules for relPath.
 func HunkRulesForPath(relPath string) []PerfHunkRule {
-	hunkRules, _ := RulesForPath(relPath)
-	return hunkRules
+	lowerNorm, pathParts, lowerName, ext := normalizeRelPosix(relPath)
+	if lowerNorm == "" {
+		return nil
+	}
+	return collectHunkRules(ext, matchingGlobSpecs(pathParts, lowerName, ext))
 }
 
 // PrescreenRulesForPath returns extension/path-scoped advisory prescreen rules for relPath.
 func PrescreenRulesForPath(relPath string) []PerfPrescreenRule {
-	_, preRules := RulesForPath(relPath)
-	return preRules
+	lowerNorm, pathParts, lowerName, ext := normalizeRelPosix(relPath)
+	if lowerNorm == "" {
+		return nil
+	}
+	return collectPrescreenRules(ext, matchingGlobSpecs(pathParts, lowerName, ext))
 }
 
 // CompanionFormatNamesForPath returns canonical ExtraSurfacePerfSpecs names matching relPath.
@@ -370,11 +431,11 @@ func CompanionFormatNamesForPath(relPath string) []string {
 		}
 		for _, g := range entry.globs {
 			if g.basenameOnly {
-				if matchSegmentWildcard(lowerName, g.segments[0]) {
+				if matchPreparedSegment(lowerName, g.segments[0]) {
 					globMatches = append(globMatches, entry.specName)
 					break
 				}
-			} else if matchPathSegments(pathParts, g.segments) {
+			} else if matchPreparedPathSegments(pathParts, g.segments) {
 				globMatches = append(globMatches, entry.specName)
 				break
 			}

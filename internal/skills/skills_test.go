@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
-	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 func writeSkillFixture(t *testing.T, root, relDir, name, description, rawContent string) string {
@@ -1390,26 +1390,66 @@ func TestSkillsGitErrDetailRedactsSecretsAndURLUserinfo(t *testing.T) {
 	emailPass := "MySec" + "ret99"
 	atPass := "p@ss" + "word123"
 
-	stderrMsg := skillsGitErrDetail(gitutil.RunResult{
-		ExitCode: 128,
-		Stderr: "fatal: unable to access https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " +
-			"or https://user:" + atPass + "@github.com/org/repo.git with " + pat,
-	}, errors.New("exit status 128"))
+	stderrMsg := prescreens.FormatGitErrDetail(
+		errors.New("exit status 128"),
+		"fatal: unable to access https://alice@corp.com:"+emailPass+"@github.com/org/repo.git "+
+			"or https://user:"+atPass+"@github.com/org/repo.git with "+pat,
+	)
 
 	for _, secret := range []string{"alice@corp.com", emailPass, atPass, pat} {
 		if strings.Contains(stderrMsg, secret) {
-			t.Fatalf("skillsGitErrDetail leaked secret %q: %q", secret, stderrMsg)
+			t.Fatalf("FormatGitErrDetail leaked secret %q: %q", secret, stderrMsg)
 		}
 	}
 	if strings.Count(stderrMsg, "https://***REDACTED***@github.com/org/repo.git") != 2 ||
 		!strings.Contains(stderrMsg, "ghp_***REDACTED***") {
-		t.Fatalf("unexpected skillsGitErrDetail output: %q", stderrMsg)
+		t.Fatalf("unexpected FormatGitErrDetail output: %q", stderrMsg)
 	}
 
-	errMsg := skillsGitErrDetail(gitutil.RunResult{}, errors.New("fatal https://user:"+atPass+"@github.com/org/repo.git "+pat))
+	errMsg := prescreens.FormatGitErrDetail(errors.New("fatal https://user:"+atPass+"@github.com/org/repo.git "+pat), "")
 	for _, secret := range []string{atPass, pat} {
 		if strings.Contains(errMsg, secret) {
-			t.Fatalf("skillsGitErrDetail err branch leaked secret %q: %q", secret, errMsg)
+			t.Fatalf("FormatGitErrDetail err branch leaked secret %q: %q", secret, errMsg)
 		}
+	}
+}
+
+func TestMatchSkillsFromDiffExcludedModeFailsClosed(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	excludedRepo := filepath.Join(tmp, "excluded-repo")
+	initGitRepo(t, excludedRepo)
+
+	if err := os.WriteFile(filepath.Join(excludedRepo, "README.md"), []byte("# Excluded\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, excludedRepo, "add", "-A")
+	runGitCmd(t, excludedRepo, "commit", "-m", "initial")
+
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.ExcludePaths = []string{excludedRepo}
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatal(err)
+	}
+
+	paths, routing, inv, err := MatchSkillsFromDiff(context.Background(), excludedRepo, MatchFromDiffOptions{
+		HomeDir: home,
+	})
+	if err == nil {
+		t.Fatal("expected MatchSkillsFromDiff to fail closed in ModeExcluded")
+	}
+	var skillsErr *SkillsError
+	if !errors.As(err, &skillsErr) {
+		t.Fatalf("expected *SkillsError, got %T (%v)", err, err)
+	}
+	if !strings.Contains(err.Error(), "excluded by user config") {
+		t.Fatalf("unexpected error message: %q", err.Error())
+	}
+	if paths != nil || inv != nil || len(routing.Domains) != 0 {
+		t.Fatalf("expected empty results on ModeExcluded failure, got paths=%v inv=%v routing=%+v", paths, inv, routing)
 	}
 }

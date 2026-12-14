@@ -464,7 +464,7 @@ func batsIsWordStop(b byte) bool {
 }
 
 func batsTokenize(source string) []Token {
-	tokens := make([]Token, 0, 64)
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	var pendingHeredocs []batsPendingHeredoc
 	i := 0
 	n := len(source)

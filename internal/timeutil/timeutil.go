@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata" // Embed IANA timezone database for Windows and minimal containers.
 
@@ -18,6 +19,7 @@ import (
 var ValidClockFormats = []string{"12h", "24h"}
 
 var (
+	locationCache     sync.Map // map[string]*time.Location (only valid IANA names cached)
 	zoneinfoSegmentRE = regexp.MustCompile(`/zoneinfo(?:\.[^/]+)?/(.+)$`)
 	monthAbbr         = [...]string{
 		"",
@@ -43,7 +45,15 @@ func loadStrictIANA(name string) (*time.Location, error) {
 	if strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) || strings.Contains(name, "..") {
 		return nil, fmt.Errorf("invalid IANA timezone: %q", name)
 	}
-	return time.LoadLocation(name)
+	if cached, ok := locationCache.Load(name); ok {
+		return cached.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, err
+	}
+	actual, _ := locationCache.LoadOrStore(name, loc)
+	return actual.(*time.Location), nil
 }
 
 func tryIANAZone(candidate string) (string, bool) {
@@ -107,16 +117,30 @@ func DetectLocalTimezone(tzEnv, localtimePath string) string {
 	return "UTC"
 }
 
+func resolveTimezoneWithLoc(tzName string) (string, *time.Location, error) {
+	trimmed := strings.TrimSpace(tzName)
+	if trimmed == "" {
+		return "", nil, fmt.Errorf("docs.timezone must be 'local' or a valid IANA timezone (got %q)", tzName)
+	}
+	if trimmed == "local" {
+		detected := DetectLocalTimezone(os.Getenv("TZ"), "/etc/localtime")
+		loc, err := loadStrictIANA(detected)
+		if err != nil {
+			return "", nil, err
+		}
+		return detected, loc, nil
+	}
+	loc, err := loadStrictIANA(trimmed)
+	if err != nil {
+		return "", nil, fmt.Errorf("docs.timezone must be 'local' or a valid IANA timezone (got %q): %w", tzName, err)
+	}
+	return trimmed, loc, nil
+}
+
 // ResolveTimezone validates tzName and resolves "local" to a concrete IANA timezone name.
 func ResolveTimezone(tzName string) (string, error) {
-	if err := ValidateTimezone(tzName); err != nil {
-		return "", err
-	}
-	trimmed := strings.TrimSpace(tzName)
-	if trimmed == "local" {
-		return DetectLocalTimezone(os.Getenv("TZ"), "/etc/localtime"), nil
-	}
-	return trimmed, nil
+	resolved, _, err := resolveTimezoneWithLoc(tzName)
+	return resolved, err
 }
 
 // FormatTimestamp formats t per [stewardkit.docs].timezone and clock_format ("12h" or "24h").
@@ -124,11 +148,7 @@ func FormatTimestamp(t time.Time, tzName, clockFormat string) (string, error) {
 	if clockFormat != "12h" && clockFormat != "24h" {
 		return "", fmt.Errorf("invalid clock_format %q: expected one of 12h, 24h", clockFormat)
 	}
-	resolved, err := ResolveTimezone(tzName)
-	if err != nil {
-		return "", err
-	}
-	loc, err := loadStrictIANA(resolved)
+	resolved, loc, err := resolveTimezoneWithLoc(tzName)
 	if err != nil {
 		return "", err
 	}

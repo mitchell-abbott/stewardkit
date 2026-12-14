@@ -4,6 +4,7 @@
 package testparsers
 
 import (
+	"os"
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -72,9 +73,13 @@ type LanguageAdapter struct {
 // suite/class/module scopes in O(1) time per push and materializes the full
 // scope path only on demand (for example, when disambiguating duplicate test titles).
 type ScopeNode struct {
-	Parent         *ScopeNode
-	Name           string
-	Depth          int
+	Parent *ScopeNode
+	Name   string
+	// Depth is the 1-based length of the scope chain ending at this node.
+	// Maintained automatically by PushScope.
+	Depth int
+	// TotalNameBytes is the cumulative byte length of Name across all nodes
+	// from the root through this node. Maintained automatically by PushScope.
 	TotalNameBytes int
 }
 
@@ -98,12 +103,28 @@ func PushScope(parent *ScopeNode, name string) *ScopeNode {
 // Path materializes the root-to-leaf scope names on demand.
 // Returns nil when s is nil.
 func (s *ScopeNode) Path() []string {
+	if s == nil {
+		return nil
+	}
+	if s.Depth > 0 {
+		parts := make([]string, s.Depth)
+		idx := s.Depth
+		cur := s
+		for cur != nil && idx > 0 {
+			idx--
+			parts[idx] = cur.Name
+			cur = cur.Parent
+		}
+		if cur == nil {
+			if idx == 0 {
+				return parts
+			}
+			return parts[idx:]
+		}
+	}
 	depth := 0
 	for cur := s; cur != nil; cur = cur.Parent {
 		depth++
-	}
-	if depth == 0 {
-		return nil
 	}
 	parts := make([]string, depth)
 	for cur := s; cur != nil; cur = cur.Parent {
@@ -146,6 +167,13 @@ func (s *ScopeNode) JoinCached(sep string, cache map[*ScopeNode]string) string {
 	if cache != nil {
 		if cached, ok := cache[s]; ok {
 			return cached
+		}
+		if s.Parent != nil {
+			if parentJoined, ok := cache[s.Parent]; ok {
+				joined := parentJoined + sep + s.Name
+				cache[s] = joined
+				return joined
+			}
 		}
 	}
 	joined := s.Join(sep)
@@ -246,6 +274,95 @@ func ReadTestFileInRootBounded(root, relPath string, maxBytes int64) (string, er
 		return "", err
 	}
 	return normalizeTestSource(raw), nil
+}
+
+// ReadRegularUTF8InOpenRoot reads a regular UTF-8 file strictly inside an
+// already-open os.Root handle up to maxBytes without following symlinks or
+// junctions and without blocking on FIFOs. Unlike ReadTestFileInOpenRoot, it
+// returns the raw validated UTF-8 text without BOM/line-ending normalization.
+func ReadRegularUTF8InOpenRoot(rootHandle *os.Root, relPath, displayPath string, maxBytes int64) (string, error) {
+	return fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relPath, displayPath, maxBytes)
+}
+
+// ReadTestFileInOpenRoot reads a regular UTF-8 test file strictly inside an
+// already-open os.Root handle up to MaxParserReadBytes without following
+// symlinks or junctions, strips an optional leading UTF-8 BOM, and normalizes
+// CRLF/CR line endings to LF.
+func ReadTestFileInOpenRoot(rootHandle *os.Root, relPath string) (string, error) {
+	return ReadTestFileInOpenRootBounded(rootHandle, relPath, MaxParserReadBytes)
+}
+
+// ReadTestFileInOpenRootBounded reads a regular UTF-8 test file strictly inside
+// an already-open os.Root handle up to maxBytes without following symlinks or
+// junctions, strips an optional leading UTF-8 BOM, and normalizes CRLF/CR line
+// endings to LF.
+func ReadTestFileInOpenRootBounded(rootHandle *os.Root, relPath string, maxBytes int64) (string, error) {
+	raw, err := ReadRegularUTF8InOpenRoot(rootHandle, relPath, relPath, maxBytes)
+	if err != nil {
+		return "", err
+	}
+	return normalizeTestSource(raw), nil
+}
+
+// preSizeTokensCap estimates an initial token slice capacity from source length
+// while bounding upfront allocation on large single-literal or comment files.
+func preSizeTokensCap(srcLen int) int {
+	if srcLen <= 0 {
+		return 0
+	}
+	const maxInitialCap = 16384
+	est := srcLen/8 + 16
+	if est > maxInitialCap {
+		return maxInitialCap
+	}
+	return est
+}
+
+// findByteThenRun returns the index in s of the first occurrence of first
+// immediately followed by runCount consecutive runByte bytes (and trailing byte
+// last when hasLast is true), or -1 if not found. Runs in O(len(s)) time when
+// first != runByte with zero heap allocations.
+func findByteThenRun(s string, first, runByte byte, runCount int, last byte, hasLast bool) int {
+	tailLen := runCount
+	if hasLast {
+		tailLen++
+	}
+	n := len(s)
+	pos := 0
+	for pos+1+tailLen <= n {
+		rel := strings.IndexByte(s[pos:], first)
+		if rel < 0 {
+			return -1
+		}
+		idx := pos + rel
+		if idx+1+tailLen > n {
+			return -1
+		}
+		mismatch := -1
+		for k := 0; k < runCount; k++ {
+			if s[idx+1+k] != runByte {
+				mismatch = k
+				break
+			}
+		}
+		if mismatch >= 0 {
+			if first != runByte {
+				pos = idx + 1 + mismatch
+			} else {
+				pos = idx + 1
+			}
+			continue
+		}
+		if !hasLast || s[idx+1+runCount] == last {
+			return idx
+		}
+		if first != runByte {
+			pos = idx + 1 + runCount
+		} else {
+			pos = idx + 1
+		}
+	}
+	return -1
 }
 
 func normalizeTestSource(raw string) string {

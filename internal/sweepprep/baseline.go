@@ -785,7 +785,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	)
 	if statusErr != nil {
 		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", gitErrDetail(statusRes, statusErr)),
+			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
 			Err: statusErr,
 		}
 	}
@@ -838,7 +838,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	)
 	if lsErr != nil {
 		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to list tracked files: %s", gitErrDetail(lsRes, lsErr)),
+			Msg: fmt.Sprintf("unable to list tracked files: %s", prescreens.FormatGitErrDetail(lsErr, lsRes.Stderr)),
 			Err: lsErr,
 		}
 	}

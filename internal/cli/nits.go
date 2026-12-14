@@ -564,7 +564,7 @@ func (a *App) newNitsListCommand() *cobra.Command {
 				}
 				label := sanitizeTerminalText(item.Category)
 				if loc := sanitizeTerminalText(item.Location); loc != "" {
-					label = fmt.Sprintf("%s:%s", label, loc)
+					label = label + ":" + loc
 				}
 				detailParts := make([]string, 0, 3)
 				if st := sanitizeTerminalText(item.Status); st != "" {

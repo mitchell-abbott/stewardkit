@@ -389,29 +389,17 @@ func CollapseTestRoots(rawRoots []string) []string {
 		return []string{}
 	}
 	seen := make(map[string]bool, len(rawRoots))
-	unique := make([]string, 0, len(rawRoots))
 	for _, r := range rawRoots {
 		if r == "." {
 			return []string{"."}
 		}
-		if !seen[r] {
-			seen[r] = true
-			unique = append(unique, r)
-		}
+		seen[r] = true
 	}
-	sort.Slice(unique, func(i, j int) bool {
-		ci := strings.Count(unique[i], "/")
-		cj := strings.Count(unique[j], "/")
-		if ci != cj {
-			return ci < cj
-		}
-		return unique[i] < unique[j]
-	})
-	kept := make([]string, 0, len(unique))
-	for _, cand := range unique {
+	kept := make([]string, 0, len(seen))
+	for cand := range seen {
 		covered := false
-		for _, existing := range kept {
-			if cand == existing || strings.HasPrefix(cand, existing+"/") {
+		for i := 0; i < len(cand); i++ {
+			if cand[i] == '/' && seen[cand[:i]] {
 				covered = true
 				break
 			}

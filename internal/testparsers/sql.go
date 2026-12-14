@@ -161,7 +161,7 @@ func sqlPrevIsSubscriptBase(source string, pos int) bool {
 }
 
 func sqlTokenize(source string) []Token {
-	tokens := make([]Token, 0, 64)
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	i := 0
 	n := len(source)
 	line := 1

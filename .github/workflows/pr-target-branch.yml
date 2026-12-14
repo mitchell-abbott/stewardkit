@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        if: ${{ hashFiles('go.mod') != '' && hashFiles('tools/check-pr-target/*.go') != '' }}
+        if: ${{ hashFiles('go.mod') != '' && hashFiles('tools/check-pr-target/main.go') != '' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -43,10 +43,10 @@ jobs:
         run: |
           set -euo pipefail
           PR_FILES_JSON="${RUNNER_TEMP}/pr-files.json"
-          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" > "$PR_FILES_JSON"
+          timeout 120 gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" > "$PR_FILES_JSON"
 
           set +e
-          if [ -d tools/check-pr-target ]; then
+          if [ -f go.mod ] && [ -f tools/check-pr-target/main.go ]; then
             OUTPUT="$(go run ./tools/check-pr-target \
               --base-ref="$BASE_REF" \
               --head-ref="$HEAD_REF" \

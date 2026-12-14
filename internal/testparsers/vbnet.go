@@ -161,14 +161,14 @@ func vbFindCloseOnLine(source string, openPos int, closeByte byte, noCloseUntil 
 	n := len(source)
 	for j := openPos + 1; j < n; j++ {
 		c := source[j]
-		if c == closeByte {
-			return j, true
-		}
-		if c == '\n' {
+		if c == '\n' || c == '\r' {
 			if j > *noCloseUntil {
 				*noCloseUntil = j
 			}
 			return -1, false
+		}
+		if c == closeByte {
+			return j, true
 		}
 	}
 	if n > *noCloseUntil {
@@ -363,7 +363,7 @@ func vbIsPreprocDirective(source string, hashPos int, onlyIndentOnLine bool) boo
 }
 
 func vbTokenize(source string) []Token {
-	tokens := make([]Token, 0, 64)
+	tokens := make([]Token, 0, preSizeTokensCap(len(source)))
 	i := 0
 	n := len(source)
 	line := 1

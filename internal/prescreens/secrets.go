@@ -576,6 +576,20 @@ func SanitizeSubprocessErrorText(text string) string {
 	return RedactSecretsInText(cleaned)
 }
 
+// FormatGitErrDetail returns a trimmed, secret-sanitized error detail for a failed
+// git subprocess, preferring stderr when non-empty and falling back to err.Error().
+func FormatGitErrDetail(err error, stderr string) string {
+	if s := strings.TrimSpace(stderr); s != "" {
+		return SanitizeSubprocessErrorText(s)
+	}
+	if err != nil {
+		if s := strings.TrimSpace(err.Error()); s != "" {
+			return SanitizeSubprocessErrorText(s)
+		}
+	}
+	return ""
+}
+
 // redactSecretsInTextWithCutoff redacts secrets in text and, when cutoff >= 0, tracks the
 // exact byte position in the redacted output corresponding to byte offset `cutoff` in the
 // input. Any cutoff falling inside a redacted secret maps to the end of its replacement

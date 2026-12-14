@@ -25,6 +25,18 @@ func killProcessTree(cmd *exec.Cmd) {
 	_ = cmd.Process.Kill()
 }
 
+type processTree struct{}
+
+func attachProcessTree(_ *exec.Cmd) *processTree {
+	return &processTree{}
+}
+
+func (pt *processTree) kill(cmd *exec.Cmd) {
+	killProcessTree(cmd)
+}
+
+func (pt *processTree) close() {}
+
 func isSymlinkLoopErr(err error) bool {
 	return errors.Is(err, syscall.ELOOP)
 }

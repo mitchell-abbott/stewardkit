@@ -477,6 +477,12 @@ func TestScaffoldPreservesSourceOrderRoundTripsAndSanitizesControls(t *testing.T
 	}
 
 	stubs := testparity.RenderMissingTestStubs(rep)
+	if fromGroups := testparity.RenderMissingTestStubsFromGroups(grouped); fromGroups != stubs {
+		t.Errorf("RenderMissingTestStubsFromGroups mismatch:\ngot:\n%s\nwant:\n%s", fromGroups, stubs)
+	}
+	if testparity.RenderMissingTestStubsFromGroups(nil) != "" || testparity.RenderMissingTestStubsFromGroups(map[string][]string{}) != "" {
+		t.Error("expected empty string from RenderMissingTestStubsFromGroups on empty input")
+	}
 	parsed := testparity.ParseTestsDocEntries(stubs, "")
 	if len(parsed) != 6 {
 		t.Fatalf("parsed stub entries = %d, want 6 (%+v)", len(parsed), parsed)
@@ -501,18 +507,25 @@ func TestScaffoldPreservesSourceOrderRoundTripsAndSanitizesControls(t *testing.T
 		t.Errorf("after round-trip expected OK and empty stubs, got missing=%v extra=%v", after.Missing, after.Extra)
 	}
 
-	// Control / Unicode line-break / BiDi chars never inject headings
+	// Control / Unicode line-break / BiDi chars and full ANSI CSI/OSC sequences never leak
 	injected := testparity.NewTestParityReport()
-	injected.Missing = []string{"tests/bad\x1c\u2028path\u202e.py::handles\x1c### injected\x1e\u2028\u202ecase"}
+	injected.Missing = []string{
+		"tests/bad\x1c\u2028path\u202e.py::handles\x1c### injected\x1e\u2028\u202ecase",
+		"tests/\x1b[31mansi\x1b[0m.py::\x1b[32mgreen\x1b[0m_\x1b]8;;https://evil.example\x07link\x1b]8;;\x07_\u009b1mbold\u009b0m",
+	}
 	injected.DiscoveredByFile["tests/bad\x1c\u2028path\u202e.py"] = []string{"handles\x1c### injected\x1e\u2028\u202ecase"}
+	injected.DiscoveredByFile["tests/\x1b[31mansi\x1b[0m.py"] = []string{"\x1b[32mgreen\x1b[0m_\x1b]8;;https://evil.example\x07link\x1b]8;;\x07_\u009b1mbold\u009b0m"}
 	sanitized := testparity.RenderMissingTestStubs(injected)
-	for _, forbidden := range []string{"\x1c", "\x1e", "\u2028", "\u202e", "\n### injected"} {
+	for _, forbidden := range []string{"\x1c", "\x1e", "\u2028", "\u202e", "\n### injected", "\x1b", "[31m", "[32m", "[0m", "evil.example", "\u009b", "1m"} {
 		if strings.Contains(sanitized, forbidden) {
 			t.Errorf("sanitized stubs leaked %q: %q", forbidden, sanitized)
 		}
 	}
-	if !strings.HasPrefix(sanitized, "### tests/bad path.py\n\n- `\"handles ### injected case\"`:") {
-		t.Errorf("unexpected sanitized stub prefix: %q", sanitized)
+	if !strings.Contains(sanitized, "### tests/bad path.py\n\n- `\"handles ### injected case\"`:") {
+		t.Errorf("unexpected sanitized stub for control/bidi case: %q", sanitized)
+	}
+	if !strings.Contains(sanitized, "### tests/ansi.py\n\n- `green_link_bold`:") {
+		t.Errorf("unexpected sanitized stub for ANSI CSI/OSC case: %q", sanitized)
 	}
 
 	// ParseTestsDocEntries splits strictly on LF/CR (never \x1c/\x1e)
@@ -767,6 +780,19 @@ func TestR1_9IgnoreGlobsSubtreePruningAndNonPruningEdgeCases(t *testing.T) {
 			t.Errorf("glob %q falsely pruned tests/sub/fixtures: ok=%v disc=%d missing=%v extra=%v",
 				glob, rep.OK(), rep.DiscoveredCount, rep.Missing, rep.Extra)
 		}
+	}
+
+	// 6. Multi-segment ** globs exercise single-pass DP across multiple start offsets.
+	dpRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+		DocsTestsPath: "docs/tests.md",
+		IgnoreGlobs:   []string{"**/fixtures/**/sub/**", "tests/fixtures/*.py", "tests/fixtures/*.ts", "**/deep/**/generated/**"},
+	})
+	if err != nil {
+		t.Fatalf("CheckTestsParity(multi-**) failed: %v", err)
+	}
+	if !dpRep.OK() || dpRep.DiscoveredCount != 1 {
+		t.Errorf("multi-** single-pass DP mismatch: ok=%v disc=%d missing=%v extra=%v errs=%v",
+			dpRep.OK(), dpRep.DiscoveredCount, dpRep.Missing, dpRep.Extra, dpRep.ParseErrors)
 	}
 }
 

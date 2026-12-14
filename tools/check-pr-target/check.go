@@ -70,14 +70,15 @@ func NormalizeRepoPath(p string) string {
 // Defaults fail-safe to false (releasable) for all unknown/new paths, all Go/product/
 // doc/test/manifest/installer files, and Copilot instruction files under .github/.
 func IsNonReleasablePath(p string) bool {
-	norm := NormalizeRepoPath(p)
+	return isNormalizedNonReleasablePath(NormalizeRepoPath(p))
+}
+
+func isNormalizedNonReleasablePath(norm string) bool {
 	if norm == "" {
 		return false
 	}
-	for _, seg := range strings.Split(norm, "/") {
-		if seg == ".." {
-			return false
-		}
+	if norm == ".." || strings.HasPrefix(norm, "../") || strings.HasSuffix(norm, "/..") || strings.Contains(norm, "/../") {
+		return false
 	}
 
 	if _, ok := releasableGitHubExact[norm]; ok {
@@ -281,7 +282,7 @@ func EvaluatePRTarget(req EvalRequest) TargetCheckResult {
 	releasable := make([]string, 0)
 	nonReleasable := make([]string, 0)
 	for _, p := range normalizedUnique {
-		if IsNonReleasablePath(p) {
+		if isNormalizedNonReleasablePath(p) {
 			nonReleasable = append(nonReleasable, p)
 		} else {
 			releasable = append(releasable, p)

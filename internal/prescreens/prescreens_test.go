@@ -2,6 +2,7 @@ package prescreens
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1627,4 +1628,60 @@ func TestSanitizeSubprocessErrorText(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("FormatGitErrDetail", func(t *testing.T) {
+		stderrMsg := FormatGitErrDetail(
+			errors.New("exit status 128"),
+			"  fatal: auth failed for https://alice@corp.com:"+emailPass+"@github.com/org/repo.git "+classicPAT+"\n",
+		)
+		if strings.Contains(stderrMsg, emailPass) || strings.Contains(stderrMsg, classicPAT) || strings.Contains(stderrMsg, "alice@corp.com") {
+			t.Fatalf("FormatGitErrDetail leaked secret from stderr: %q", stderrMsg)
+		}
+		if strings.HasPrefix(stderrMsg, " ") || strings.HasSuffix(stderrMsg, "\n") {
+			t.Fatalf("FormatGitErrDetail did not trim whitespace: %q", stderrMsg)
+		}
+		if !strings.Contains(stderrMsg, "https://***REDACTED***@github.com/org/repo.git") || !strings.Contains(stderrMsg, "ghp_***REDACTED***") {
+			t.Fatalf("unexpected FormatGitErrDetail stderr result: %q", stderrMsg)
+		}
+
+		errFallback := FormatGitErrDetail(
+			errors.New("  git failed https://user:"+atPass+"@github.com/org/repo.git "+fgPAT+"  "),
+			"   \t\n ",
+		)
+		if strings.Contains(errFallback, atPass) || strings.Contains(errFallback, fgPAT) {
+			t.Fatalf("FormatGitErrDetail leaked secret from err fallback: %q", errFallback)
+		}
+		if !strings.Contains(errFallback, "https://***REDACTED***@github.com/org/repo.git") || !strings.Contains(errFallback, "github_pat_***REDACTED***") {
+			t.Fatalf("unexpected FormatGitErrDetail err fallback: %q", errFallback)
+		}
+
+		if empty := FormatGitErrDetail(nil, "  "); empty != "" {
+			t.Fatalf("FormatGitErrDetail(nil, blank) = %q, want empty", empty)
+		}
+	})
+
+	t.Run("PrescreenFinding_MarshalJSON_redacts_secrets", func(t *testing.T) {
+		f := PrescreenFinding{
+			Category: CategorySecret,
+			RuleID:   "github_token",
+			Severity: SeverityFail,
+			Path:     "src/app.py",
+			Line:     intPtr(7),
+			Summary:  "Potential token",
+			Snippet:  "TOKEN = " + classicPAT + " https://user:" + emailPass + "@prod.internal/api",
+		}
+		for _, target := range []any{f, &f} {
+			raw, err := json.Marshal(target)
+			if err != nil {
+				t.Fatalf("json.Marshal(%T) failed: %v", target, err)
+			}
+			s := string(raw)
+			if strings.Contains(s, classicPAT) || strings.Contains(s, emailPass) {
+				t.Fatalf("json.Marshal(%T) leaked raw secret: %s", target, s)
+			}
+			if !strings.Contains(s, "ghp_***REDACTED***") || !strings.Contains(s, "https://***REDACTED***@prod.internal/api") {
+				t.Fatalf("json.Marshal(%T) missing redacted markers: %s", target, s)
+			}
+		}
+	})
 }

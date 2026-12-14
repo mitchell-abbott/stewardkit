@@ -857,7 +857,7 @@ run "handles \"quoted\" \u0041 label" {} run "inline_second" {}
 	}
 	seiAssertEqualSlice(t, "terraform JSON list", listRes.LiteralTests, []string{"setup_state", "verify_outputs"})
 
-	// Invalid JSON reports parse_error cleanly
+	// Invalid JSON reports parse_error cleanly (streaming decoder edge cases)
 	badJSON := filepath.Join(tmpDir, "broken.tftest.json")
 	seiWriteFile(t, badJSON, `{"run": [}`)
 	badRes, err := DiscoverTerraformTests(badJSON)
@@ -868,6 +868,28 @@ run "handles \"quoted\" \u0041 label" {} run "inline_second" {}
 	if !strings.Contains(badRes.ParseError, "invalid JSON") {
 		t.Fatalf("expected invalid JSON parse_error, got %q", badRes.ParseError)
 	}
+	for _, malformed := range []string{
+		"",
+		"   \n\t ",
+		`{"run": {"ok": {}}} trailing`,
+		`[1, 2] extra`,
+		`[1, 2`,
+		`{"run": {"ok": {}}, "variables": {bad}}`,
+		`{"run": {"ok": 1,}}`,
+		`{"run": {"ok": {}}`,
+	} {
+		mRes := tfDiscoverJSON(malformed)
+		seiAssertEqualSlice(t, "terraform malformed JSON", mRes.LiteralTests, []string{})
+		if !strings.Contains(mRes.ParseError, "invalid JSON") {
+			t.Fatalf("expected invalid JSON parse_error on %q, got %q", malformed, mRes.ParseError)
+		}
+	}
+	// Duplicate "run" key uses last occurrence; non-object items in "run" array are skipped cleanly
+	dupRunRes := tfDiscoverJSON(`{"run":{"old":{}},"variables":{"k":"v"},"run":[{"first":{}},123,{"second":{},"second":{}}]}`)
+	if dupRunRes.ParseError != "" {
+		t.Fatalf("unexpected parse_error on duplicate run JSON: %q", dupRunRes.ParseError)
+	}
+	seiAssertEqualSlice(t, "terraform duplicate run JSON", dupRunRes.LiteralTests, []string{"first", "second"})
 
 	// Top-level non-object JSON returns empty test list cleanly without crashing
 	for idxCase, payload := range []string{"[1, 2]", `"hello"`, "null"} {

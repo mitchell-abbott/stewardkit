@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -490,6 +491,110 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 	if len(symFileViolations) != 0 || len(symFileErrs) != 1 {
 		t.Errorf("symlinked file expected 0 violations and 1 error, got violations=%v errs=%v", symFileViolations, symFileErrs)
 	}
+
+	// collectTestsDocRelFiles enforces explicit maxTestsDocDirDepth cap without panicking
+	deepRepo := filepath.Join(tmp, "deep_docs_repo")
+	deepParts := []string{deepRepo, "docs", "tests"}
+	for i := 0; i < maxTestsDocDirDepth+5; i++ {
+		deepParts = append(deepParts, "d")
+	}
+	deepDir := filepath.Join(deepParts...)
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deepRepo, "docs", "tests", "top.md"), []byte("clean\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deepDir, "too_deep.md"), []byte("returns 42\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolvedDeepRepo, err := fsutil.ResolveDirStrictCycles(deepRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deepFiles := collectTestsDocRelFiles(filepath.Join(resolvedDeepRepo, "docs", "tests"), resolvedDeepRepo)
+	if len(deepFiles) != 1 || deepFiles[0] != "docs/tests/top.md" {
+		t.Errorf("collectTestsDocRelFiles depth cap = %v, want [docs/tests/top.md]", deepFiles)
+	}
+
+	// resolveRepoRoot rejects non-directory repo path with a clean "not a directory" CheckBarError
+	notADir := filepath.Join(tmp, "plain_file.txt")
+	if err := os.WriteFile(notADir, []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveRepoRoot(notADir); err == nil {
+		t.Errorf("resolveRepoRoot(%q) expected error for regular file", notADir)
+	} else {
+		var cbErr *CheckBarError
+		if !errors.As(err, &cbErr) || !strings.Contains(err.Error(), "repository path is not a directory") {
+			t.Errorf("resolveRepoRoot(%q) err = %T (%v), want CheckBarError mentioning 'repository path is not a directory'", notADir, err, err)
+		}
+	}
+
+	t.Run("collectTestsDocRelFiles_rejects_intermediate_in_root_symlink", func(t *testing.T) {
+		symRepo := filepath.Join(t.TempDir(), "repo")
+		writeFileTest(t, symRepo, "real_docs/tests/suite.md", "- `test_a`: returns $42.\n")
+		writeFileTest(t, symRepo, "real_docs/tests.md", "- `test_b`: returns $99.\n")
+		resolvedSymRepo, err := fsutil.ResolveDirStrictCycles(symRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(resolvedSymRepo, "real_docs"), filepath.Join(resolvedSymRepo, "docs")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlinks unavailable on Windows: %v", err)
+			}
+			t.Fatalf("os.Symlink intermediate dir failed: %v", err)
+		}
+
+		// Multi-segment directory path whose intermediate segment ("docs") is an in-root symlink must be rejected.
+		if got := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "docs", "tests"), resolvedSymRepo); len(got) != 0 {
+			t.Errorf("collectTestsDocRelFiles(docs/tests via intermediate symlink) = %v, want empty", got)
+		}
+		// Multi-segment file path whose intermediate segment ("docs") is an in-root symlink must also be rejected.
+		if got := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "docs", "tests.md"), resolvedSymRepo); len(got) != 0 {
+			t.Errorf("collectTestsDocRelFiles(docs/tests.md via intermediate symlink) = %v, want empty", got)
+		}
+		// Direct non-symlinked multi-segment file path still succeeds.
+		gotRealFile := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "real_docs", "tests.md"), resolvedSymRepo)
+		if len(gotRealFile) != 1 || gotRealFile[0] != "real_docs/tests.md" {
+			t.Errorf("collectTestsDocRelFiles(real_docs/tests.md) = %v, want [real_docs/tests.md]", gotRealFile)
+		}
+	})
+
+	t.Run("collectTestsDocRelFiles_prefilters_dirs_non_md_readme_and_symlinks", func(t *testing.T) {
+		walkRepo := filepath.Join(t.TempDir(), "repo")
+		writeFileTest(t, walkRepo, "docs/tests/alpha.md", "# alpha\n")
+		writeFileTest(t, walkRepo, "docs/tests/README.md", "# index\n")
+		writeFileTest(t, walkRepo, "docs/tests/notes.txt", "plain text\n")
+		writeFileTest(t, walkRepo, "docs/tests/script.py", "print(1)\n")
+		writeFileTest(t, walkRepo, "docs/tests/.git/hidden.md", "# git internal\n")
+		writeFileTest(t, walkRepo, "docs/tests/node_modules/pkg.md", "# dep\n")
+		writeFileTest(t, walkRepo, "docs/tests/nested/beta.md", "# beta\n")
+		writeFileTest(t, walkRepo, "docs/tests/nested/UPPER.MD", "# upper\n")
+		writeFileTest(t, walkRepo, "docs/tests/nested/readme.md", "# nested index\n")
+
+		resolvedWalkRepo, err := fsutil.ResolveDirStrictCycles(walkRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Symlink(filepath.Join(resolvedWalkRepo, "docs", "tests", "alpha.md"), filepath.Join(resolvedWalkRepo, "docs", "tests", "link.md"))
+		_ = os.Symlink(filepath.Join(resolvedWalkRepo, "docs", "tests", "nested"), filepath.Join(resolvedWalkRepo, "docs", "tests", "linkdir"))
+
+		want := []string{
+			"docs/tests/alpha.md",
+			"docs/tests/nested/UPPER.MD",
+			"docs/tests/nested/beta.md",
+		}
+		got := collectTestsDocRelFiles(filepath.Join(resolvedWalkRepo, "docs", "tests"), resolvedWalkRepo)
+		if !slices.Equal(got, want) {
+			t.Errorf("collectTestsDocRelFiles(docs/tests) = %v, want %v", got, want)
+		}
+		// Walking repo root itself (relBaseSlash == ".") must also work cleanly and apply the same filters.
+		gotRoot := collectTestsDocRelFiles(resolvedWalkRepo, resolvedWalkRepo)
+		if !slices.Equal(gotRoot, want) {
+			t.Errorf("collectTestsDocRelFiles(repoRoot) = %v, want %v", gotRoot, want)
+		}
+	})
 }
 
 func TestCheckBarRealCasesOnlyAllowsISODatesInTestsDoc(t *testing.T) {
@@ -854,6 +959,84 @@ func TestCheckBarLinearPerformanceAndAdversarialInputs(t *testing.T) {
 	if len(overViolations) != 0 || len(overErrs) != 1 || !strings.Contains(overErrs[0], "exceeds maximum allowed size") {
 		t.Errorf("oversized docs/tests.md expected 1 size error, got violations=%d errs=%v", len(overViolations), overErrs)
 	}
+
+	t.Run("diffChunkAccumulator_newline_parity_and_linear_growth", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			chunks []string
+			want   string
+		}{
+			{
+				name:   "no_chunks",
+				chunks: nil,
+				want:   "",
+			},
+			{
+				name:   "only_empty_chunks",
+				chunks: []string{"", "", ""},
+				want:   "",
+			},
+			{
+				name:   "single_chunk_with_trailing_newline",
+				chunks: []string{"diff --git a/a b/a\n+line\n"},
+				want:   "diff --git a/a b/a\n+line\n",
+			},
+			{
+				name:   "single_chunk_without_trailing_newline",
+				chunks: []string{"", "diff --git a/a b/a\n+line", ""},
+				want:   "diff --git a/a b/a\n+line",
+			},
+			{
+				name:   "multiple_chunks_all_trailing_newline",
+				chunks: []string{"chunk1\n", "chunk2\n", "chunk3\n"},
+				want:   "chunk1\nchunk2\nchunk3\n",
+			},
+			{
+				name:   "multiple_chunks_none_trailing_newline",
+				chunks: []string{"chunk1", "chunk2", "chunk3"},
+				want:   "chunk1\nchunk2\nchunk3",
+			},
+			{
+				name:   "mixed_chunks_with_empties_and_bare_newline",
+				chunks: []string{"", "first", "", "second\n", "", "\n", "third", "fourth\n", ""},
+				want:   "first\nsecond\n\nthird\nfourth\n",
+			},
+		}
+		for _, tc := range cases {
+			var acc diffChunkAccumulator
+			ref := ""
+			for _, ch := range tc.chunks {
+				acc.Append(ch)
+				if ch != "" {
+					if ref != "" && !strings.HasSuffix(ref, "\n") {
+						ref += "\n"
+					}
+					ref += ch
+				}
+			}
+			got := acc.String()
+			if got != tc.want || got != ref {
+				t.Errorf("%s: got %q, want %q (ref %q)", tc.name, got, tc.want, ref)
+			}
+		}
+
+		// Linear-time sanity check across thousands of multi-batch chunks.
+		tStart := time.Now()
+		var largeAcc diffChunkAccumulator
+		chunk := strings.Repeat("x", 255) // no trailing newline -> separator inserted between batches
+		const batches = 5_000
+		for i := 0; i < batches; i++ {
+			largeAcc.Append(chunk)
+		}
+		combined := largeAcc.String()
+		if elapsed := time.Since(tStart); elapsed > 500*time.Millisecond {
+			t.Errorf("diffChunkAccumulator took %v for %d chunks (expected < 500ms)", elapsed, batches)
+		}
+		wantLen := batches*len(chunk) + (batches - 1)
+		if len(combined) != wantLen {
+			t.Errorf("combined len = %d, want %d", len(combined), wantLen)
+		}
+	})
 }
 
 func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
@@ -1493,6 +1676,36 @@ func TestCheckBarSharedGitContextEdgeCases(t *testing.T) {
 	}
 	if findCheck(t, mbRep.Checks, "secret_scan").Status != checks.StatusFail {
 		t.Errorf("missing default branch secret_scan should FAIL on uncommitted secret")
+	}
+
+	// 4. Bounded command-line pathspec helpers cap exclude args and chunk literal args safely
+	baseArgs := []string{"diff", "--", "."}
+	manyPaths := make([]string, 40)
+	for i := range manyPaths {
+		manyPaths[i] = "docs/nits/category_" + strings.Repeat("x", 30) + "_" + string(rune('a'+(i%26))) + ".md"
+	}
+	tightBudget := 512
+	bounded := appendBoundedExcludePathspecs("/repo", baseArgs, manyPaths, tightBudget)
+	if len(bounded) <= len(baseArgs) || len(bounded) >= len(baseArgs)+len(manyPaths) {
+		t.Errorf("appendBoundedExcludePathspecs len = %d, want strictly between %d and %d", len(bounded), len(baseArgs), len(baseArgs)+len(manyPaths))
+	}
+	if gotEst := estimateCmdBytes("/repo", bounded); gotEst > tightBudget {
+		t.Errorf("appendBoundedExcludePathspecs estimated %d bytes, want <= %d", gotEst, tightBudget)
+	}
+	batches := chunkLiteralPathspecs("/repo", baseArgs, manyPaths, tightBudget)
+	if len(batches) < 2 {
+		t.Fatalf("chunkLiteralPathspecs expected >= 2 batches under tight budget, got %d", len(batches))
+	}
+	totalChunked := 0
+	for i, batch := range batches {
+		totalChunked += len(batch)
+		batchArgs := append(append([]string{}, baseArgs...), batch...)
+		if est := estimateCmdBytes("/repo", batchArgs); est > tightBudget {
+			t.Errorf("chunkLiteralPathspecs batch %d estimated %d bytes, want <= %d", i, est, tightBudget)
+		}
+	}
+	if totalChunked != len(manyPaths) {
+		t.Errorf("chunkLiteralPathspecs total = %d, want %d", totalChunked, len(manyPaths))
 	}
 }
 
@@ -2148,6 +2361,78 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 		}
 		t.Logf("dense_assertion 15,000 scan: %v", denseElapsed)
 	})
+
+	t.Run("miss_heavy_adversarial_linear_time", func(t *testing.T) {
+		// Defensive upper-bound guard in isWordBeforeByte never panics on idx > len(s).
+		if isWordBeforeByte("abc", 10) || isWordBeforeByte("", 1) || isWordBeforeByte("abc", -1) {
+			t.Errorf("isWordBeforeByte out-of-range idx should return false")
+		}
+
+		// Repeated non-matching assertion prefixes (`exit`, `exit with`, `exit with code`,
+		// `status code`, `count of`) stay strictly linear O(N) with 0 matches.
+		missAssertLines := []struct {
+			name  string
+			input string
+		}{
+			{"exit_spam", strings.Repeat("exit ", 50_000)},
+			{"exit_with_code_spam", strings.Repeat("exit with code foo ", 20_000)},
+			{"status_code_spam", strings.Repeat("status code ok ", 25_000)},
+			{"count_of_spam", strings.Repeat("count of items ", 25_000)},
+			{"returns_non_digit_spam", strings.Repeat("returns nope ", 25_000)},
+		}
+		for _, tc := range missAssertLines {
+			t0 := time.Now()
+			locs := findAssertionFigureMatches(tc.input, nil, maxFigureViolations)
+			elapsed := time.Since(t0)
+			if len(locs) != 0 {
+				t.Errorf("%s: got %d matches, want 0", tc.name, len(locs))
+			}
+			if elapsed > 500*time.Millisecond {
+				t.Errorf("%s took %v (expected strictly linear < 500ms)", tc.name, elapsed)
+			}
+		}
+
+		// Repeated non-matching safe-tech prefixes (`node.js`, `c++`, `c#`, `utf-`, `rfc`)
+		// stay strictly linear O(N) with zero modifications.
+		missSafeTechLines := []struct {
+			name  string
+			input string
+		}{
+			{"nodejs_spam", strings.Repeat("node.js ", 50_000)},
+			{"cpp_spam", strings.Repeat("c++ ", 50_000)},
+			{"csharp_spam", strings.Repeat("c# ", 50_000)},
+			{"utf_spam", strings.Repeat("utf- ", 50_000)},
+			{"rfc_spam", strings.Repeat("rfc ", 50_000)},
+		}
+		for _, tc := range missSafeTechLines {
+			t0 := time.Now()
+			got := stripSafeTechLetterTokens(tc.input)
+			elapsed := time.Since(t0)
+			if got != tc.input {
+				t.Errorf("%s: unexpectedly modified non-matching input", tc.name)
+			}
+			if elapsed > 500*time.Millisecond {
+				t.Errorf("%s took %v (expected strictly linear < 500ms)", tc.name, elapsed)
+			}
+		}
+
+		// End-to-end ScanTestsDocForFigures on miss-heavy digit-bearing prose stays fast
+		// and does not leak matches.
+		missRepo := t.TempDir()
+		writeFileTest(t, missRepo, "docs/tests.md",
+			"### tests/test_miss.py\n"+
+				"- `test_miss_assert`: 0 "+strings.Repeat("exit ", 25_000)+strings.Repeat("node.js ", 25_000)+strings.Repeat("c++ ", 25_000)+"\n",
+		)
+		t0 := time.Now()
+		missViols, missErrs := ScanTestsDocForFigures(missRepo, "docs/tests.md", false)
+		missElapsed := time.Since(t0)
+		if len(missErrs) != 0 || len(missViols) != 0 {
+			t.Fatalf("miss-heavy doc expected 0 violations and 0 errors, got violations=%d errs=%v", len(missViols), missErrs)
+		}
+		if missElapsed > 2*time.Second {
+			t.Errorf("miss-heavy end-to-end scan took %v (expected < 2s)", missElapsed)
+		}
+	})
 }
 
 func TestCheckProtectedFilesGate(t *testing.T) {
@@ -2364,31 +2649,34 @@ func TestCheckBarGitErrDetailRedactsSecretsAndURLUserinfo(t *testing.T) {
 	atPass := "p@ss" + "word123"
 	shortPass := "pw12"
 
-	got := gitErrDetail(gitutil.RunResult{
-		ExitCode: 128,
-		Stderr: "fatal: failed for https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " +
-			"and https://user:" + atPass + "@github.com/org/repo.git " +
-			"and https://u:" + shortPass + "@gitlab.com/a/b.git token=" + pat,
-	}, errors.New("exit status 128"))
+	got := prescreens.FormatGitErrDetail(
+		errors.New("exit status 128"),
+		"fatal: failed for https://alice@corp.com:"+emailPass+"@github.com/org/repo.git "+
+			"and https://user:"+atPass+"@github.com/org/repo.git "+
+			"and https://u:"+shortPass+"@gitlab.com/a/b.git token="+pat,
+	)
 
 	for _, secret := range []string{"alice@corp.com", emailPass, atPass, shortPass, pat} {
 		if strings.Contains(got, secret) {
-			t.Fatalf("checkbar.gitErrDetail leaked secret %q: %q", secret, got)
+			t.Fatalf("prescreens.FormatGitErrDetail leaked secret %q: %q", secret, got)
 		}
 	}
 	if strings.Count(got, "https://***REDACTED***@github.com/org/repo.git") != 2 ||
 		!strings.Contains(got, "https://***REDACTED***@gitlab.com/a/b.git") ||
 		!strings.Contains(got, "ghp_***REDACTED***") {
-		t.Fatalf("unexpected checkbar.gitErrDetail output: %q", got)
+		t.Fatalf("unexpected prescreens.FormatGitErrDetail output: %q", got)
 	}
 
-	errGot := gitErrDetail(gitutil.RunResult{ExitCode: -1}, errors.Join(
-		gitutil.ErrOutputTooLarge,
-		errors.New("https://user:"+atPass+"@github.com/org/repo.git "+pat),
-	))
+	errGot := prescreens.FormatGitErrDetail(
+		errors.Join(
+			gitutil.ErrOutputTooLarge,
+			errors.New("https://user:"+atPass+"@github.com/org/repo.git "+pat),
+		),
+		"",
+	)
 	for _, secret := range []string{atPass, pat} {
 		if strings.Contains(errGot, secret) {
-			t.Fatalf("checkbar.gitErrDetail err branch leaked secret %q: %q", secret, errGot)
+			t.Fatalf("prescreens.FormatGitErrDetail err branch leaked secret %q: %q", secret, errGot)
 		}
 	}
 }

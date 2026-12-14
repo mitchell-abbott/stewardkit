@@ -3,6 +3,7 @@
 package skills
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,7 +24,13 @@ func readSkillTextBounded(skillMD string) (string, string) {
 	}
 
 	flags := syscall.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
-	fd, err := syscall.Open(skillMD, flags, 0)
+	var fd int
+	for {
+		fd, err = syscall.Open(skillMD, flags, 0)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
 	if err != nil {
 		return "", fmt.Sprintf("%s: unable to read file (%v)", skillMD, err)
 	}
