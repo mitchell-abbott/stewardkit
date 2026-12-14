@@ -1436,6 +1436,28 @@ func joinPreservingRaw(base, rel string) string {
 	return base + sep + tail
 }
 
+func isTestsDocMarkdownFile(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".md") && lower != "readme.md"
+}
+
+func openVerifiedSubdirRoot(parent *os.Root, name string) (*os.Root, bool) {
+	linfo, lerr := parent.Lstat(name)
+	if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) || !linfo.IsDir() {
+		return nil, false
+	}
+	sub, openErr := parent.OpenRoot(name)
+	if openErr != nil {
+		return nil, false
+	}
+	sinfo, statErr := sub.Stat(".")
+	if statErr != nil || !sinfo.IsDir() || !os.SameFile(linfo, sinfo) {
+		_ = sub.Close()
+		return nil, false
+	}
+	return sub, true
+}
+
 func collectTestsDocRelFiles(containedPath, repoRoot string) []string {
 	relBase, err := filepath.Rel(repoRoot, containedPath)
 	if err != nil {
@@ -1452,37 +1474,70 @@ func collectTestsDocRelFiles(containedPath, repoRoot string) []string {
 	}
 	defer repoRootHandle.Close()
 
-	info, err := repoRootHandle.Lstat(relBaseSlash)
-	if err != nil {
-		return nil
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil
-	}
-	if isLink, lerr := fsutil.IsSymlinkOrJunction(containedPath); lerr != nil || isLink {
-		return nil
-	}
-	if info.Mode().IsRegular() {
-		return []string{relBaseSlash}
-	}
-	if !info.IsDir() {
-		return nil
-	}
-
 	startRoot := repoRootHandle
+	ownsStart := false
 	startPrefix := ""
 	if relBaseSlash != "." {
-		sub, openErr := repoRootHandle.OpenRoot(relBaseSlash)
+		parts := strings.Split(relBaseSlash, "/")
+		for _, seg := range parts {
+			if seg == "" || seg == "." || seg == ".." {
+				return nil
+			}
+		}
+
+		cur := repoRootHandle
+		ownsCur := false
+		for _, seg := range parts[:len(parts)-1] {
+			next, ok := openVerifiedSubdirRoot(cur, seg)
+			if ownsCur {
+				_ = cur.Close()
+			}
+			if !ok {
+				return nil
+			}
+			cur = next
+			ownsCur = true
+		}
+
+		leaf := parts[len(parts)-1]
+		linfo, lerr := cur.Lstat(leaf)
+		if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) {
+			if ownsCur {
+				_ = cur.Close()
+			}
+			return nil
+		}
+		if linfo.Mode().IsRegular() {
+			if ownsCur {
+				_ = cur.Close()
+			}
+			return []string{relBaseSlash}
+		}
+		if !linfo.IsDir() {
+			if ownsCur {
+				_ = cur.Close()
+			}
+			return nil
+		}
+
+		sub, openErr := cur.OpenRoot(leaf)
+		if ownsCur {
+			_ = cur.Close()
+		}
 		if openErr != nil {
 			return nil
 		}
-		defer sub.Close()
-		subStat, statErr := sub.Stat(".")
-		if statErr != nil || !subStat.IsDir() || !os.SameFile(info, subStat) {
+		sinfo, statErr := sub.Stat(".")
+		if statErr != nil || !sinfo.IsDir() || !os.SameFile(linfo, sinfo) {
+			_ = sub.Close()
 			return nil
 		}
 		startRoot = sub
+		ownsStart = true
 		startPrefix = relBaseSlash
+	}
+	if ownsStart {
+		defer startRoot.Close()
 	}
 
 	type dirEntryInfo struct {
@@ -1490,8 +1545,8 @@ func collectTestsDocRelFiles(containedPath, repoRoot string) []string {
 		linfo os.FileInfo
 	}
 	var collected []string
-	var walk func(curRoot *os.Root, relPrefix, curAbsDir string, depth int)
-	walk = func(curRoot *os.Root, relPrefix, curAbsDir string, depth int) {
+	var walk func(curRoot *os.Root, relPrefix string, depth int)
+	walk = func(curRoot *os.Root, relPrefix string, depth int) {
 		if depth > maxTestsDocDirDepth {
 			return
 		}
@@ -1512,27 +1567,35 @@ func collectTestsDocRelFiles(containedPath, repoRoot string) []string {
 			if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 				continue
 			}
-			if entry.Type()&os.ModeSymlink != 0 {
+			typ := entry.Type()
+			if typ&os.ModeSymlink != 0 {
 				continue
 			}
+			if typ.IsDir() {
+				if depth >= maxTestsDocDirDepth || skipDocsDirs[name] {
+					continue
+				}
+			} else if typ.IsRegular() {
+				if !isTestsDocMarkdownFile(name) {
+					continue
+				}
+			} else if typ != 0 {
+				continue
+			}
+
 			linfo, lerr := curRoot.Lstat(name)
-			if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 {
-				continue
-			}
-			fullChild := filepath.Join(curAbsDir, name)
-			if isLink, jerr := fsutil.IsSymlinkOrJunction(fullChild); jerr != nil || isLink {
+			if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) {
 				continue
 			}
 			if linfo.IsDir() {
-				if skipDocsDirs[name] {
+				if depth >= maxTestsDocDirDepth || skipDocsDirs[name] {
 					continue
 				}
 				dirs = append(dirs, dirEntryInfo{name: name, linfo: linfo})
 				continue
 			}
 			if linfo.Mode().IsRegular() {
-				lower := strings.ToLower(name)
-				if !strings.HasSuffix(lower, ".md") || lower == "readme.md" {
+				if !isTestsDocMarkdownFile(name) {
 					continue
 				}
 				files = append(files, name)
@@ -1565,11 +1628,11 @@ func collectTestsDocRelFiles(containedPath, repoRoot string) []string {
 			if relPrefix != "" {
 				nextPrefix = relPrefix + "/" + d.name
 			}
-			walk(subRoot, nextPrefix, filepath.Join(curAbsDir, d.name), depth+1)
+			walk(subRoot, nextPrefix, depth+1)
 			_ = subRoot.Close()
 		}
 	}
-	walk(startRoot, startPrefix, containedPath, 0)
+	walk(startRoot, startPrefix, 0)
 	sort.Strings(collected)
 	return collected
 }
@@ -2310,6 +2373,45 @@ func chunkLiteralPathspecs(dir string, baseArgs, gitPaths []string, budgetBytes 
 	return batches
 }
 
+// diffChunkAccumulator appends unified-diff chunks in O(total bytes) amortized
+// time while avoiding an extra copy for single-chunk diffs. Non-empty chunks
+// are separated by '\n' whenever the preceding chunk did not end with '\n'.
+type diffChunkAccumulator struct {
+	first      string
+	buf        strings.Builder
+	usingBuf   bool
+	endsWithNL bool
+}
+
+func (a *diffChunkAccumulator) Append(chunk string) {
+	if chunk == "" {
+		return
+	}
+	if !a.usingBuf {
+		if a.first == "" {
+			a.first = chunk
+			a.endsWithNL = chunk[len(chunk)-1] == '\n'
+			return
+		}
+		a.buf.Grow(len(a.first) + len(chunk) + 1)
+		a.buf.WriteString(a.first)
+		a.first = ""
+		a.usingBuf = true
+	}
+	if !a.endsWithNL {
+		a.buf.WriteByte('\n')
+	}
+	a.buf.WriteString(chunk)
+	a.endsWithNL = chunk[len(chunk)-1] == '\n'
+}
+
+func (a *diffChunkAccumulator) String() string {
+	if a.usingBuf {
+		return a.buf.String()
+	}
+	return a.first
+}
+
 func collectGitPrescreenInputs(
 	ctx context.Context,
 	root string,
@@ -2360,7 +2462,7 @@ func collectGitPrescreenInputs(
 
 	cmdBudget := gitCmdBudgetBytes()
 
-	diffText := ""
+	var diffAcc diffChunkAccumulator
 	if len(reviewableRel) > 0 {
 		baseDiffArgs := []string{
 			"-c", "core.quotepath=false",
@@ -2381,7 +2483,7 @@ func collectGitPrescreenInputs(
 				Err: diffErr,
 			}
 		}
-		diffText = diffRes.Stdout
+		diffAcc.Append(diffRes.Stdout)
 	}
 
 	if gctx.porcelainErr != nil {
@@ -2435,12 +2537,7 @@ func collectGitPrescreenInputs(
 					Err: divErr,
 				}
 			}
-			if divRes.Stdout != "" {
-				if diffText != "" && !strings.HasSuffix(diffText, "\n") {
-					diffText += "\n"
-				}
-				diffText += divRes.Stdout
-			}
+			diffAcc.Append(divRes.Stdout)
 		}
 	}
 
@@ -2479,12 +2576,7 @@ func collectGitPrescreenInputs(
 						Err: headErr,
 					}
 				}
-				if headRes.Stdout != "" {
-					if diffText != "" && !strings.HasSuffix(diffText, "\n") {
-						diffText += "\n"
-					}
-					diffText += headRes.Stdout
-				}
+				diffAcc.Append(headRes.Stdout)
 			}
 		}
 	}
@@ -2492,12 +2584,7 @@ func collectGitPrescreenInputs(
 	untracked := parsePorcelainUntrackedZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive)
 	if len(untracked) > 0 {
 		untrackedDiff, untrackedRel := synthesizeUntrackedDiff(root, untracked, exemptPatterns)
-		if untrackedDiff != "" {
-			if diffText != "" && !strings.HasSuffix(diffText, "\n") {
-				diffText += "\n"
-			}
-			diffText += untrackedDiff
-		}
+		diffAcc.Append(untrackedDiff)
 		for _, rel := range untrackedRel {
 			if !seenRel[rel] {
 				seenRel[rel] = true
@@ -2507,7 +2594,7 @@ func collectGitPrescreenInputs(
 	}
 
 	return &gitPrescreenInputs{
-		diffText:        diffText,
+		diffText:        diffAcc.String(),
 		changedPaths:    reviewableRel,
 		repoSubpath:     gctx.repoSubpath,
 		exemptPatterns:  exemptPatterns,

@@ -2,8 +2,12 @@
 
 package testparity
 
-import "os"
+import (
+	"os"
+
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+)
 
 func isInfoSymlinkOrJunction(info os.FileInfo) bool {
-	return info != nil && info.Mode()&os.ModeSymlink != 0
+	return fsutil.IsInfoSymlinkOrJunction(info)
 }

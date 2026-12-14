@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 )
@@ -196,77 +195,17 @@ func readUTF8FromOpenRoot(rootHandle *os.Root, rel string) (lfText string, eol s
 	if err := validateRepoRelPath(rel); err != nil {
 		return "", "", nil, err
 	}
-	parts := strings.Split(strings.ReplaceAll(rel, `\`, "/"), "/")
-	stack := make([]string, 0, len(parts))
-	for _, seg := range parts {
-		if seg == "" || seg == "." {
-			continue
-		}
-		stack = append(stack, seg)
-	}
-	if len(stack) == 0 {
-		return "", "", nil, fmt.Errorf("invalid empty repository-relative path: %q", rel)
-	}
-
-	var leafLinfo os.FileInfo
-	for i := range stack {
-		prefix := strings.Join(stack[:i+1], "/")
-		linfo, lerr := rootHandle.Lstat(prefix)
-		if lerr != nil {
-			return "", "", nil, fmt.Errorf("read %s: %w", rel, lerr)
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 || linfo.Mode()&os.ModeIrregular != 0 {
-			return "", "", nil, fmt.Errorf("read %s: %w: %s", rel, fsutil.ErrSymlinkOrJunction, prefix)
-		}
-		if i < len(stack)-1 {
-			if !linfo.IsDir() {
-				return "", "", nil, fmt.Errorf("read %s: intermediate path %s is not a directory", rel, prefix)
-			}
-			continue
-		}
-		if !linfo.Mode().IsRegular() {
-			return "", "", nil, fmt.Errorf("read %s: %w", rel, fsutil.ErrNotRegularFile)
-		}
-		leafLinfo = linfo
-	}
-
-	relSlash := strings.Join(stack, "/")
-	f, err := rootHandle.Open(relSlash)
+	relSlash := strings.ReplaceAll(rel, `\`, "/")
+	text, err := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relSlash, rel, maxManagedFileBytes)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("read %s: %w", rel, err)
 	}
-	defer f.Close()
-
-	finfo, err := f.Stat()
-	if err != nil {
-		return "", "", nil, fmt.Errorf("read %s: %w", rel, err)
-	}
-	if !finfo.Mode().IsRegular() {
-		return "", "", nil, fmt.Errorf("read %s: %w", rel, fsutil.ErrNotRegularFile)
-	}
-	if !os.SameFile(leafLinfo, finfo) {
-		return "", "", nil, fmt.Errorf("read %s: %w: %s", rel, fsutil.ErrSymlinkOrJunction, relSlash)
-	}
-	if finfo.Size() > maxManagedFileBytes {
-		return "", "", nil, fmt.Errorf("read %s: %w", rel, &fsutil.FileTooLargeError{Path: rel, MaxBytes: maxManagedFileBytes})
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxManagedFileBytes+1))
-	if err != nil {
-		return "", "", nil, fmt.Errorf("read %s: %w", rel, err)
-	}
-	if int64(len(data)) > maxManagedFileBytes {
-		return "", "", nil, fmt.Errorf("read %s: %w", rel, &fsutil.FileTooLargeError{Path: rel, MaxBytes: maxManagedFileBytes})
-	}
-	if !utf8.Valid(data) {
-		return "", "", nil, fmt.Errorf("read %s: %w", rel, fsutil.ErrInvalidUTF8)
-	}
-
-	text := string(data)
+	rawBytes = []byte(text)
 	eol = "\n"
 	if strings.Contains(text, "\r\n") {
 		eol = "\r\n"
 	}
-	return strings.ReplaceAll(text, "\r\n", "\n"), eol, data, nil
+	return strings.ReplaceAll(text, "\r\n", "\n"), eol, rawBytes, nil
 }
 
 func readUTF8InRootExact(repoRoot, rel string) (lfText string, eol string, rawBytes []byte, err error) {

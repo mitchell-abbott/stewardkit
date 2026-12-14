@@ -292,69 +292,6 @@ func escapePreCommitDiffPath(p string) string {
 	return p
 }
 
-// openRegularFileInOpenRoot safely opens rel inside an already-opened os.Root
-// handle without following symlinks/junctions (intermediate or leaf) or opening
-// FIFOs/non-regular files, and verifies identity with os.SameFile.
-func openRegularFileInOpenRoot(rootHandle *os.Root, rel string, checkedDirs map[string]bool) (*os.File, os.FileInfo, error) {
-	if rel == "" || strings.ContainsRune(rel, 0) || fsutil.IsAnchoredPath(rel) {
-		return nil, nil, fsutil.ErrPathEscapesRoot
-	}
-	parts := strings.Split(rel, "/")
-	for i, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return nil, nil, fsutil.ErrPathEscapesRoot
-		}
-		if i < len(parts)-1 {
-			dir := strings.Join(parts[:i+1], "/")
-			if checkedDirs[dir] {
-				continue
-			}
-			dinfo, derr := rootHandle.Lstat(dir)
-			if derr != nil {
-				if errors.Is(derr, os.ErrNotExist) {
-					return nil, nil, derr
-				}
-				return nil, nil, fsutil.ErrSymlinkOrJunction
-			}
-			if fsutil.IsInfoSymlinkOrJunction(dinfo) {
-				return nil, nil, fsutil.ErrSymlinkOrJunction
-			}
-			if !dinfo.IsDir() {
-				return nil, nil, fsutil.ErrNotRegularFile
-			}
-			checkedDirs[dir] = true
-		}
-	}
-
-	linfo, lerr := rootHandle.Lstat(rel)
-	if lerr != nil {
-		if errors.Is(lerr, os.ErrNotExist) {
-			return nil, nil, lerr
-		}
-		return nil, nil, fsutil.ErrSymlinkOrJunction
-	}
-	if fsutil.IsInfoSymlinkOrJunction(linfo) {
-		return nil, nil, fsutil.ErrSymlinkOrJunction
-	}
-	if !linfo.Mode().IsRegular() {
-		return nil, nil, fsutil.ErrNotRegularFile
-	}
-
-	f, err := rootHandle.Open(rel)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, err
-		}
-		return nil, nil, fsutil.ErrSymlinkOrJunction
-	}
-	info, statErr := f.Stat()
-	if statErr != nil || !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
-		_ = f.Close()
-		return nil, nil, fsutil.ErrNotRegularFile
-	}
-	return f, info, nil
-}
-
 // synthesizePreCommitUntrackedDiff safely reads untracked non-exempt, non-blocked
 // regular text files inside a single os.Root handle (refusing symlinks, junctions,
 // FIFOs, binary files containing NUL bytes, and oversized files) and emits bounded
@@ -370,10 +307,9 @@ func synthesizePreCommitUntrackedDiff(root string, untracked []preCommitPathEntr
 	defer rootHandle.Close()
 
 	var (
-		statLines   []string
-		chunks      strings.Builder
-		totalBytes  int64
-		checkedDirs = make(map[string]bool)
+		statLines  []string
+		chunks     strings.Builder
+		totalBytes int64
 	)
 
 	for idx, item := range untracked {
@@ -387,7 +323,7 @@ func synthesizePreCommitUntrackedDiff(root string, untracked []preCommitPathEntr
 			break
 		}
 
-		f, info, err := openRegularFileInOpenRoot(rootHandle, item.rel, checkedDirs)
+		f, info, err := fsutil.OpenRegularInOpenRoot(rootHandle, item.rel)
 		if err != nil {
 			if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrNotRegularFile) || errors.Is(err, fsutil.ErrPathEscapesRoot) {
 				statLines = append(statLines, fmt.Sprintf(" %s (untracked) | skipped (symlink or non-regular file)", safeRelPath))

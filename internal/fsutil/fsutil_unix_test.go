@@ -85,4 +85,53 @@ func TestOpenInRootAndReadRegularUTF8InRootRejectFIFOWithoutBlocking(t *testing.
 			t.Fatal("ReadRegularUTF8InRoot hung on FIFO instead of rejecting non-blocking")
 		}
 	})
+
+	t.Run("OpenRegularInOpenRoot", func(t *testing.T) {
+		rootHandle, err := os.OpenRoot(root)
+		if err != nil {
+			t.Fatalf("os.OpenRoot: %v", err)
+		}
+		defer rootHandle.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			f, _, openErr := OpenRegularInOpenRoot(rootHandle, "nested/pipe.fifo")
+			if f != nil {
+				_ = f.Close()
+			}
+			done <- openErr
+		}()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrNotRegularFile) {
+				t.Fatalf("OpenRegularInOpenRoot(FIFO) err = %v, want ErrNotRegularFile", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("OpenRegularInOpenRoot hung on FIFO instead of rejecting non-blocking")
+		}
+	})
+
+	t.Run("ReadRegularUTF8InOpenRoot", func(t *testing.T) {
+		rootHandle, err := os.OpenRoot(root)
+		if err != nil {
+			t.Fatalf("os.OpenRoot: %v", err)
+		}
+		defer rootHandle.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			_, readErr := ReadRegularUTF8InOpenRoot(rootHandle, "nested/pipe.fifo", "nested/pipe.fifo", 1024)
+			done <- readErr
+		}()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrNotRegularFile) {
+				t.Fatalf("ReadRegularUTF8InOpenRoot(FIFO) err = %v, want ErrNotRegularFile", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ReadRegularUTF8InOpenRoot hung on FIFO instead of rejecting non-blocking")
+		}
+	})
 }

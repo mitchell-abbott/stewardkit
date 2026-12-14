@@ -1977,6 +1977,30 @@ func TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead(t *testing
 			t.Errorf("expected matching unstaged diff stat alongside staged stat on unborn HEAD AM, got:\n%s", rep.DiffStat)
 		}
 	})
+
+	t.Run("unreadable_untracked_regular_file_not_reported_as_symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("POSIX 0o000 permission enforcement unavailable on Windows or root")
+		}
+		_, repo := initProjectRepo(t, t.TempDir(), nil)
+		unreadablePath := filepath.Join(repo, "unreadable.txt")
+		writeFile(t, unreadablePath, "cannot read me\n")
+		if err := os.Chmod(unreadablePath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadablePath, 0o644) })
+
+		statLines, diffText := synthesizePreCommitUntrackedDiff(repo, []preCommitPathEntry{
+			{rel: "unreadable.txt", gitPath: "unreadable.txt"},
+		})
+		joinedStats := strings.Join(statLines, "\n")
+		if strings.Contains(joinedStats, "skipped (symlink or non-regular file)") {
+			t.Errorf("unreadable regular file misreported as symlink/non-regular in stat lines: %q", joinedStats)
+		}
+		if strings.Contains(diffText, "untracked symlink or non-regular file skipped") {
+			t.Errorf("unreadable regular file misreported as symlink/non-regular in diff: %q", diffText)
+		}
+	})
 }
 
 func TestPrepareSweepPreCommitCleanTreeExemptOnlyAndPrevSHARejection(t *testing.T) {
@@ -3115,6 +3139,56 @@ func TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming(t *testing.
 		}
 		if !foundHeadSafe {
 			t.Errorf("expected src/ok.go:3: match from treeRef=HEAD grep, got %+v", refs)
+		}
+	})
+
+	t.Run("disables_repo_local_core_fsmonitor_on_working_tree_grep", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell fsmonitor hook test skipped on Windows")
+		}
+		tmp := t.TempDir()
+		_, repo := initProjectRepo(t, tmp, nil)
+		const sym = "uniqueFsmonitorGuardSymbol"
+		writeFile(t, filepath.Join(repo, "src", "fsmon.go"), "package src\n\nconst "+sym+" = true\n")
+		runGitTest(t, repo, "add", "src/fsmon.go")
+
+		sentinel := filepath.Join(tmp, "fsmonitor_triggered")
+		hookPath := filepath.Join(tmp, "fsmonitor_hook.sh")
+		hookScript := "#!/bin/sh\necho triggered > \"" + sentinel + "\"\nprintf '\\0'\n"
+		if err := os.WriteFile(hookPath, []byte(hookScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repo, "config", "--local", "core.fsmonitor", hookPath)
+
+		refs, err := collectInteractionRefsWithFilter(
+			context.Background(),
+			repo,
+			"",
+			".",
+			"",
+			nil,
+			nil,
+			false,
+			"",
+			[]string{sym},
+			false,
+		)
+		if err != nil {
+			t.Fatalf("collectInteractionRefsWithFilter(working tree) failed: %v", err)
+		}
+		var found bool
+		for _, ref := range refs {
+			for _, m := range ref.Matches {
+				if strings.HasPrefix(m, "src/fsmon.go:3:") {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Errorf("expected src/fsmon.go:3: match from working-tree grep, got %+v", refs)
+		}
+		if _, statErr := os.Stat(sentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("repo-local core.fsmonitor hook executed during working-tree git grep (statErr=%v)", statErr)
 		}
 	})
 }

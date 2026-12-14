@@ -75,3 +75,24 @@ func openRegularReadOnly(path string) (*os.File, os.FileInfo, error) {
 	}
 	return f, info, nil
 }
+
+func isSymlinkOpenErr(err error) bool {
+	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK)
+}
+
+func openLeafInOpenRoot(curRoot *os.Root, leaf, displayPath string) (*os.File, error) {
+	const flags = os.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW
+	for {
+		f, err := curRoot.OpenFile(leaf, flags, 0)
+		if err == nil {
+			return f, nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if isSymlinkOpenErr(err) {
+			return nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, displayPath)
+		}
+		return nil, err
+	}
+}

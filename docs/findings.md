@@ -6,15 +6,20 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/v1-sweep-open-nits` | Dec 13, 2026, 6:52 PM CST | Step 1 — Pre-sweep verification & Round 1 review pending (`--no-new-nits` policy) | Local checkpoint commit, `stewardkit sweep-prep`, and fresh Round 1 frozen Code, Security, and Performance audits targeting `go-migration` |
+| `chore/v1-sweep-open-nits` | Dec 13, 2026, 6:52 PM CST | Step 5 — Fresh Round 2 re-audits pending | Commit Round 2 checkpoint locally, run `stewardkit sweep-prep`, and run fresh Round 2 Code, Security, and Performance re-audits targeting `go-migration` |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Pre-sweep verification & Round 1 review pending (Dec 13, 2026, 6:52 PM CST):** Branched `chore/v1-sweep-open-nits` off `go-migration` (`c44341a`) for **Stage 8 — Pre-`v1.0.0` Open Nits Sweep** under the `--no-new-nits` policy: swept all open performance, security, refactor, DX, style, test, and wording nits (including owner-approved protected `docs/intent.md:20`) across Go packages, installers, tools, CI/release workflows, and docs, updated `docs/tests.md` parity and `CHANGELOG.md`, and archived all resolved rows via `stewardkit nits archive` (`open_count = 0`). Ready for pre-sweep verification and Round 1 frozen review sweep.
+- **Step 2 & Step 3 — Stage 8 Round 1 Frozen Review Sweep & Independent Triage (`ec6d4f6`, Dec 13, 2026, 7:12 PM CST):** Executed frozen Round 1 review sweep at commit `ec6d4f6` (Code Review R1A: `0 Bar findings`; Code Review R1B: `1 Bar finding`; Independent Security Audit R1: `0 Critical | 0 High | 2 Medium | 1 Low`; Independent Performance Audit R1: `0 Critical | 0 High | 1 Medium | 1 Low`). Independent Triage R1 resolved **4 Keep (`R1-1`–`R1-4`)**, **0 Open Follow-Up**, and **0 Drop** under the `--no-new-nits` policy. **Step 4 — Round 2 class fixes in progress** for `R1-1`–`R1-4`.
+- **Step 4 — Stage 8 Round 2 Class-Fix Wave & Pre-Commit Fix-Verification Triage (Dec 13, 2026, 7:21 PM CST):** Fixed all four Round 1 kept findings (`R1-1`–`R1-4`) by class with regression subtests pinned, verified via `go vet` (macOS + Windows ARM64/AMD64) and `go test -race -count=1 ./...`, and cleared `stewardkit sweep-prep --pre-commit` Fix-Verification Triage (`PASS — Ready to commit & re-sweep`). Moving to **Step 5 — Fresh Round 2 re-audits pending**.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `R1-1` | Keep | Bug / Bad alert / Safety bypass | Closed (fixed in Round 2; regression subtests pinned) | Unify reused-`os.Root` openers into canonical `fsutil.OpenRegularInOpenRoot` / `fsutil.ReadRegularUTF8InOpenRoot` with segment-by-segment `*os.Root` stepping, Unix `O_NONBLOCK\|O_NOFOLLOW`, Windows handle/reparse-point checks, and untouched OS error propagation (fixes false `ErrSymlinkOrJunction` alerts on unreadable regular untracked files, FIFO hang regression, and in-root symlink TOCTOU; `internal/sweepprep/precommit.go`, `tools/bump-version/bump.go`, `tools/render-manifests/manifests.go`, `internal/testparsers/types.go`). |
+| `R1-2` | Keep | Safety bypass | Closed (fixed in Round 2; regression subtests pinned) | Pass `-c core.fsmonitor=false` to remaining direct `git` subprocesses (`collectInteractionRefsWithFilter` working-tree `git grep` and `nits.DefaultGhRunner` when `exe == "git"`; `internal/sweepprep/sweepprep.go`, `internal/nits/sync_github.go`). |
+| `R1-3` | Keep | Safety bypass / Performance | Closed (fixed in Round 2; regression subtests pinned) | Step multi-segment `relBaseSlash` segment-by-segment inside `repoRootHandle` in `collectTestsDocRelFiles` and replace double `Lstat` / path-based `IsSymlinkOrJunction` with `entry.Type()` pre-filtering + single `curRoot.Lstat` + `fsutil.IsInfoSymlinkOrJunction` (`internal/checkbar/checkbar.go`). |
+| `R1-4` | Keep | Bug / Performance | Closed (fixed in Round 2; regression subtests pinned) | Replace quadratic `diffText += ...` concatenation across chunked `git diff` loops in `collectGitPrescreenInputs` with linear `strings.Builder` accumulation (`internal/checkbar/checkbar.go`). |
 
 ## Completed Branches
 

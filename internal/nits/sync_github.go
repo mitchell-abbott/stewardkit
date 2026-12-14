@@ -232,7 +232,14 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	cmd := exec.CommandContext(runCtx, resolvedExe, args[1:]...)
+	cmdArgs := args[1:]
+	if exe == "git" {
+		gitArgs := make([]string, 0, len(args)+1)
+		gitArgs = append(gitArgs, "-c", "core.fsmonitor=false")
+		gitArgs = append(gitArgs, args[1:]...)
+		cmdArgs = gitArgs
+	}
+	cmd := exec.CommandContext(runCtx, resolvedExe, cmdArgs...)
 	cmd.Dir = dir
 	cmd.WaitDelay = DefaultCommandWaitDelay
 	configureCommandProcessGroup(cmd)

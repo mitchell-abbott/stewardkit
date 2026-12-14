@@ -524,6 +524,134 @@ func TestReadRegularUTF8InRootAndOpenInRoot(t *testing.T) {
 			t.Fatalf("ReadRegularUTF8InRoot(%q) err = %v, want ErrSymlinkOrJunction", rel, err)
 		}
 	}
+
+	t.Run("OpenRegularInOpenRootAndReadRegularUTF8InOpenRoot", func(t *testing.T) {
+		rootHandle, err := os.OpenRoot(root)
+		if err != nil {
+			t.Fatalf("os.OpenRoot: %v", err)
+		}
+		defer rootHandle.Close()
+
+		// Regular file reads via OpenRegularInOpenRoot & ReadRegularUTF8InOpenRoot.
+		for _, okRel := range []string{"sub/note.txt", "./sub/note.txt", "sub/../sub/note.txt"} {
+			f, info, err := OpenRegularInOpenRoot(rootHandle, okRel)
+			if err != nil {
+				t.Fatalf("OpenRegularInOpenRoot(%q) failed: %v", okRel, err)
+			}
+			if !info.Mode().IsRegular() {
+				_ = f.Close()
+				t.Fatalf("OpenRegularInOpenRoot(%q) returned non-regular info", okRel)
+			}
+			_ = f.Close()
+
+			text, err := ReadRegularUTF8InOpenRoot(rootHandle, okRel, okRel, 1024)
+			if err != nil || text != "inside root\n" {
+				t.Fatalf("ReadRegularUTF8InOpenRoot(%q) = (%q, %v), want (%q, nil)", okRel, text, err, "inside root\n")
+			}
+		}
+
+		// Invalid / escaping / non-regular / missing paths.
+		if f, _, err := OpenRegularInOpenRoot(nil, "sub/note.txt"); !errors.Is(err, ErrInvalidPath) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Fatalf("OpenRegularInOpenRoot(nil) err = %v, want ErrInvalidPath", err)
+		}
+		for _, badRel := range []string{"", "sub\x00note.txt", "sub/note.txt/"} {
+			if f, _, err := OpenRegularInOpenRoot(rootHandle, badRel); !errors.Is(err, ErrInvalidPath) {
+				if f != nil {
+					_ = f.Close()
+				}
+				t.Fatalf("OpenRegularInOpenRoot(%q) err = %v, want ErrInvalidPath", badRel, err)
+			}
+		}
+		for _, escRel := range []string{"../outside/secret.txt", "sub/../../outside/secret.txt", "/etc/passwd", "C:note.txt"} {
+			if f, _, err := OpenRegularInOpenRoot(rootHandle, escRel); !errors.Is(err, ErrPathEscapesRoot) {
+				if f != nil {
+					_ = f.Close()
+				}
+				t.Fatalf("OpenRegularInOpenRoot(%q) err = %v, want ErrPathEscapesRoot", escRel, err)
+			}
+		}
+		for _, nonRegRel := range []string{".", "sub", "sub/..", "sub/note.txt/child"} {
+			if f, _, err := OpenRegularInOpenRoot(rootHandle, nonRegRel); !errors.Is(err, ErrNotRegularFile) {
+				if f != nil {
+					_ = f.Close()
+				}
+				t.Fatalf("OpenRegularInOpenRoot(%q) err = %v, want ErrNotRegularFile", nonRegRel, err)
+			}
+		}
+		if f, _, err := OpenRegularInOpenRoot(rootHandle, "sub/missing.txt"); !errors.Is(err, os.ErrNotExist) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Fatalf("OpenRegularInOpenRoot(missing) err = %v, want os.ErrNotExist", err)
+		}
+
+		// Intermediate and leaf symlinks rejected.
+		for _, symRel := range []string{
+			"int_dir_link/note.txt",
+			"int_dir_link/../sub/note.txt",
+			"ext_dir_link/secret.txt",
+			"int_file_link.txt",
+		} {
+			if f, _, err := OpenRegularInOpenRoot(rootHandle, symRel); !errors.Is(err, ErrSymlinkOrJunction) {
+				if f != nil {
+					_ = f.Close()
+				}
+				t.Fatalf("OpenRegularInOpenRoot(%q) err = %v, want ErrSymlinkOrJunction", symRel, err)
+			}
+			if _, err := ReadRegularUTF8InOpenRoot(rootHandle, symRel, symRel, 1024); !errors.Is(err, ErrSymlinkOrJunction) {
+				t.Fatalf("ReadRegularUTF8InOpenRoot(%q) err = %v, want ErrSymlinkOrJunction", symRel, err)
+			}
+		}
+
+		// Size limit and UTF-8 validation in ReadRegularUTF8InOpenRoot.
+		var tooLarge *FileTooLargeError
+		if _, err := ReadRegularUTF8InOpenRoot(rootHandle, "sub/note.txt", "display/note.txt", 4); !errors.As(err, &tooLarge) || tooLarge.Path != "display/note.txt" {
+			t.Fatalf("ReadRegularUTF8InOpenRoot(maxBytes=4) err = %v, want *FileTooLargeError with display path", err)
+		}
+		badUTF8Path := filepath.Join(root, "sub", "bad_utf8.bin")
+		if err := os.WriteFile(badUTF8Path, []byte{0xff, 0xfe, 0xfd}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadRegularUTF8InOpenRoot(rootHandle, "sub/bad_utf8.bin", "sub/bad_utf8.bin", 1024); !errors.Is(err, ErrInvalidUTF8) {
+			t.Fatalf("ReadRegularUTF8InOpenRoot(bad UTF-8) err = %v, want ErrInvalidUTF8", err)
+		}
+		if _, err := ReadRegularUTF8InOpenRoot(rootHandle, "sub/note.txt", "sub/note.txt", -1); err == nil {
+			t.Fatal("ReadRegularUTF8InOpenRoot(maxBytes=-1) unexpectedly succeeded")
+		}
+
+		// Unreadable regular file propagates os.ErrPermission untouched (never ErrSymlinkOrJunction).
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			unreadable := filepath.Join(root, "sub", "unreadable.txt")
+			if err := os.WriteFile(unreadable, []byte("secret\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(unreadable, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+
+			f, _, err := OpenRegularInOpenRoot(rootHandle, "sub/unreadable.txt")
+			if f != nil {
+				_ = f.Close()
+			}
+			if !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("OpenRegularInOpenRoot(unreadable) err = %v, want os.ErrPermission", err)
+			}
+			if errors.Is(err, ErrSymlinkOrJunction) {
+				t.Fatalf("OpenRegularInOpenRoot(unreadable) erroneously wrapped ErrSymlinkOrJunction: %v", err)
+			}
+		}
+
+		// Caller-owned rootHandle must remain open and usable after all calls above.
+		if f, _, err := OpenRegularInOpenRoot(rootHandle, "sub/note.txt"); err != nil {
+			t.Fatalf("rootHandle unexpectedly unusable after OpenRegularInOpenRoot calls: %v", err)
+		} else {
+			_ = f.Close()
+		}
+	})
 }
 
 func TestRawParentDir(t *testing.T) {

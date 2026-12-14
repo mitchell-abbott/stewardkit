@@ -1227,6 +1227,7 @@ func collectInteractionRefsWithFilter(
 		qCtx, cancel := context.WithTimeout(ctx, grepQueryTimeout)
 		grepArgs := []string{
 			"-C", gitToplevel,
+			"-c", "core.fsmonitor=false",
 			"-c", "core.quotepath=false",
 			"grep",
 			"--no-textconv",

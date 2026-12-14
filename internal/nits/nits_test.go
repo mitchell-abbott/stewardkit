@@ -1532,6 +1532,7 @@ func writeDecoyExecutable(t *testing.T, dir, baseName, markerPath string) string
 func TestDefaultGhRunnerAllowlistSafeResolutionAndGitEnv(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
+	origPath := os.Getenv("PATH")
 
 	// 1. Non-allowlisted commands fail closed before any PATH lookup or execution.
 	var ne *NitsError
@@ -1682,6 +1683,70 @@ func TestDefaultGhRunnerAllowlistSafeResolutionAndGitEnv(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 			t.Fatalf("grandchild process %d survived process-group kill on timeout", gpid)
+		})
+
+		// 6. Running `git` via DefaultGhRunner disables repo-local core.fsmonitor without mutating caller args.
+		t.Run("DefaultGhRunnerDisablesRepoLocalCoreFsmonitor", func(t *testing.T) {
+			t.Setenv("PATH", origPath)
+			if _, lookErr := exec.LookPath("git"); lookErr != nil {
+				t.Skipf("git not found on PATH: %v", lookErr)
+			}
+			fsmonTmp := t.TempDir()
+			fsmonRepo := filepath.Join(fsmonTmp, "repo")
+			if err := os.MkdirAll(fsmonRepo, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, gitArgs := range [][]string{
+				{"-C", fsmonRepo, "init", "-b", "main"},
+				{"-C", fsmonRepo, "config", "user.email", "test@example.com"},
+				{"-C", fsmonRepo, "config", "user.name", "Test User"},
+			} {
+				if out, err := exec.Command("git", gitArgs...).CombinedOutput(); err != nil {
+					t.Fatalf("git %v failed: %v (%s)", gitArgs, err, string(out))
+				}
+			}
+			if err := os.WriteFile(filepath.Join(fsmonRepo, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sentinel := filepath.Join(fsmonTmp, "nits_fsmonitor_triggered")
+			hookPath := filepath.Join(fsmonTmp, "fsmonitor_hook.sh")
+			hookScript := "#!/bin/sh\necho triggered > \"" + sentinel + "\"\nprintf '\\0'\n"
+			if err := os.WriteFile(hookPath, []byte(hookScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command("git", "-C", fsmonRepo, "config", "--local", "core.fsmonitor", hookPath).CombinedOutput(); err != nil {
+				t.Fatalf("set core.fsmonitor failed: %v (%s)", err, string(out))
+			}
+
+			callerArgs := []string{"git", "status", "--porcelain"}
+			argsBefore := append([]string(nil), callerArgs...)
+			res, err := DefaultGhRunner(ctx, callerArgs, fsmonRepo)
+			if err != nil {
+				t.Fatalf("DefaultGhRunner(git status): %v", err)
+			}
+			if res.ExitCode != 0 {
+				t.Fatalf("DefaultGhRunner(git status) exit=%d stderr=%q", res.ExitCode, res.Stderr)
+			}
+			if len(callerArgs) != len(argsBefore) {
+				t.Fatalf("DefaultGhRunner mutated caller args length: got %v, want %v", callerArgs, argsBefore)
+			}
+			for i := range argsBefore {
+				if callerArgs[i] != argsBefore[i] {
+					t.Fatalf("DefaultGhRunner mutated caller args[%d]: got %q, want %q", i, callerArgs[i], argsBefore[i])
+				}
+			}
+
+			cfgRes, err := DefaultGhRunner(ctx, []string{"git", "config", "--get", "core.fsmonitor"}, fsmonRepo)
+			if err != nil || cfgRes.ExitCode != 0 {
+				t.Fatalf("DefaultGhRunner(git config --get core.fsmonitor): res=%+v err=%v", cfgRes, err)
+			}
+			if got := strings.TrimSpace(cfgRes.Stdout); got != "false" {
+				t.Fatalf("effective core.fsmonitor = %q, want %q", got, "false")
+			}
+
+			if _, statErr := os.Stat(sentinel); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("repo-local core.fsmonitor hook executed via DefaultGhRunner (statErr=%v)", statErr)
+			}
 		})
 	}
 }

@@ -700,6 +700,180 @@ func OpenInRoot(root, relPath string) (*os.File, error) {
 	return f, nil
 }
 
+// OpenRegularInOpenRoot atomically opens a regular file strictly inside an
+// already-open os.Root handle without following any internal or external
+// symlinks/junctions and without blocking on FIFOs or special device files.
+// Caller retains ownership of rootHandle (it is never closed) and is
+// responsible for closing the returned *os.File.
+func OpenRegularInOpenRoot(rootHandle *os.Root, relPath string) (*os.File, os.FileInfo, error) {
+	return openRegularInOpenRoot(rootHandle, relPath, relPath)
+}
+
+func openRegularInOpenRoot(rootHandle *os.Root, relPath, displayPath string) (*os.File, os.FileInfo, error) {
+	if rootHandle == nil {
+		return nil, nil, fmt.Errorf("%w: nil root handle", ErrInvalidPath)
+	}
+	if displayPath == "" {
+		displayPath = relPath
+	}
+	if relPath == "" || strings.ContainsRune(relPath, 0) {
+		return nil, nil, fmt.Errorf("%w: %s", ErrInvalidPath, displayPath)
+	}
+	if strings.HasSuffix(relPath, "/") || (runtime.GOOS == "windows" && strings.HasSuffix(relPath, `\`)) {
+		return nil, nil, fmt.Errorf("%w: %s", ErrInvalidPath, displayPath)
+	}
+	if IsAnchoredPath(relPath) {
+		return nil, nil, fmt.Errorf("%w: %s", ErrPathEscapesRoot, displayPath)
+	}
+
+	var parts []string
+	start := 0
+	for i := 0; i < len(relPath); i++ {
+		if relPath[i] == '/' || (runtime.GOOS == "windows" && relPath[i] == '\\') {
+			if i > start {
+				seg := relPath[start:i]
+				if seg != "." {
+					parts = append(parts, seg)
+				}
+			}
+			start = i + 1
+		}
+	}
+	if start < len(relPath) {
+		seg := relPath[start:]
+		if seg != "." {
+			parts = append(parts, seg)
+		}
+	}
+	if len(parts) == 0 {
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, displayPath)
+	}
+
+	lastDotDot := -1
+	for i, part := range parts {
+		if part == ".." {
+			lastDotDot = i
+		}
+	}
+
+	rootStack := []*os.Root{rootHandle}
+	ownsStack := []bool{false}
+	closeOwned := func() {
+		for i := len(rootStack) - 1; i >= 0; i-- {
+			if ownsStack[i] {
+				_ = rootStack[i].Close()
+			}
+		}
+		rootStack = nil
+		ownsStack = nil
+	}
+	defer closeOwned()
+
+	for i, part := range parts {
+		isLast := i == len(parts)-1
+		if part == ".." {
+			if len(rootStack) <= 1 {
+				return nil, nil, fmt.Errorf("%w: %s", ErrPathEscapesRoot, displayPath)
+			}
+			top := len(rootStack) - 1
+			if ownsStack[top] {
+				_ = rootStack[top].Close()
+			}
+			rootStack = rootStack[:top]
+			ownsStack = ownsStack[:top]
+			if isLast {
+				return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, displayPath)
+			}
+			continue
+		}
+
+		curRoot := rootStack[len(rootStack)-1]
+		linfo, lstatErr := curRoot.Lstat(part)
+		if lstatErr != nil {
+			if isSymlinkOpenErr(lstatErr) {
+				return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, displayPath)
+			}
+			return nil, nil, lstatErr
+		}
+		if isInfoSymlinkOrJunction(linfo) {
+			return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, displayPath)
+		}
+
+		if !isLast {
+			if !linfo.IsDir() {
+				return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, displayPath)
+			}
+			nextRoot, openErr := curRoot.OpenRoot(part)
+			if openErr != nil {
+				if isSymlinkOpenErr(openErr) {
+					return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, displayPath)
+				}
+				return nil, nil, openErr
+			}
+			nextInfo, statErr := nextRoot.Stat(".")
+			if statErr != nil {
+				_ = nextRoot.Close()
+				return nil, nil, statErr
+			}
+			if isInfoSymlinkOrJunction(nextInfo) || !nextInfo.IsDir() || !os.SameFile(linfo, nextInfo) {
+				_ = nextRoot.Close()
+				return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, displayPath)
+			}
+			if i < lastDotDot {
+				rootStack = append(rootStack, nextRoot)
+				ownsStack = append(ownsStack, true)
+			} else {
+				closeOwned()
+				rootStack = []*os.Root{nextRoot}
+				ownsStack = []bool{true}
+			}
+			continue
+		}
+
+		if !linfo.Mode().IsRegular() {
+			return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, displayPath)
+		}
+		f, openErr := openLeafInOpenRoot(curRoot, part, displayPath)
+		if openErr != nil {
+			return nil, nil, openErr
+		}
+		finfo, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return nil, nil, statErr
+		}
+		if isInfoSymlinkOrJunction(finfo) || !os.SameFile(linfo, finfo) {
+			_ = f.Close()
+			return nil, nil, fmt.Errorf("%w: %s", ErrSymlinkOrJunction, displayPath)
+		}
+		if !finfo.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, displayPath)
+		}
+		return f, finfo, nil
+	}
+
+	return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, displayPath)
+}
+
+// ReadRegularUTF8InOpenRoot atomically opens a regular file strictly inside an
+// already-open os.Root handle without following symlinks/junctions or blocking
+// on FIFOs, reads at most maxBytes bytes, and validates strict UTF-8.
+func ReadRegularUTF8InOpenRoot(rootHandle *os.Root, relPath, displayPath string, maxBytes int64) (string, error) {
+	if maxBytes < 0 {
+		return "", fmt.Errorf("maxBytes must be non-negative (got %d)", maxBytes)
+	}
+	if displayPath == "" {
+		displayPath = relPath
+	}
+	f, finfo, err := openRegularInOpenRoot(rootHandle, relPath, displayPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	return readRegularUTF8FromFile(f, finfo, displayPath, maxBytes)
+}
+
 func readRegularUTF8FromFile(f *os.File, info os.FileInfo, displayPath string, maxBytes int64) (string, error) {
 	if info.Size() > maxBytes {
 		return "", &FileTooLargeError{Path: displayPath, MaxBytes: maxBytes}

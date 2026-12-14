@@ -143,30 +143,12 @@ func HashDistArchives(distDir, version string) (map[string]string, error) {
 
 	digests := make(map[string]string, len(expectedNames))
 	for _, name := range expectedNames {
-		linfo, err := rootHandle.Lstat(name)
+		f, finfo, err := fsutil.OpenRegularInOpenRoot(rootHandle, name)
 		if err != nil {
-			return nil, fmt.Errorf("stat archive %s: %w", name, err)
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-			return nil, fmt.Errorf("archive %s must be a regular non-symlink file", name)
-		}
-
-		f, err := rootHandle.Open(name)
-		if err != nil {
+			if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrNotRegularFile) {
+				return nil, fmt.Errorf("archive %s must be a regular non-symlink file: %w", name, err)
+			}
 			return nil, fmt.Errorf("open archive %s: %w", name, err)
-		}
-		finfo, statErr := f.Stat()
-		if statErr != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("fstat archive %s: %w", name, statErr)
-		}
-		if !finfo.Mode().IsRegular() {
-			_ = f.Close()
-			return nil, fmt.Errorf("archive %s must be a regular non-symlink file", name)
-		}
-		if !os.SameFile(linfo, finfo) {
-			_ = f.Close()
-			return nil, fmt.Errorf("archive %s changed during open", name)
 		}
 		if finfo.Size() == 0 {
 			_ = f.Close()
