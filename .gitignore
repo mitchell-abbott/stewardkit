@@ -1,10 +1,6 @@
-__pycache__/
-*.pyc
-.pytest_cache/
 .venv/
 dist/
 build/
-*.egg-info/
 .env
 .stewardkit.local.toml
 .DS_Store
@@ -12,7 +8,6 @@ Thumbs.db
 *.db
 .idea/
 .junie/plans/
-.coverage
-htmlcov/
-.mypy_cache/
-.ruff_cache/
+/stewardkit
+/stewardkit.exe
+coverage.out

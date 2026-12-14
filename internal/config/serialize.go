@@ -1,0 +1,447 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+)
+
+// tomlStr encodes s as a TOML basic string with safe escaping (preserving valid UTF-8
+// and avoiding HTML-entity escaping of '<', '>', '&').
+func tomlStr(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func tomlBool(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}
+
+// FormatFloat formats a float64 identically to Python's _toml_float / str(float):
+// integer-valued floats render with ".0" (e.g. "5.0"), others with shortest precision.
+func FormatFloat(v float64) string {
+	if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v {
+		return fmt.Sprintf("%.1f", v)
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func tomlStrList(values []string) string {
+	parts := make([]string, len(values))
+	for i, v := range values {
+		parts[i] = tomlStr(v)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func normalizeLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+// DumpConfig serializes a validated Config to canonical commented TOML under [stewardkit].
+//
+// When full is false, profile-governed keys matching ProfileDefaults[cfg.Profile] are omitted
+// so editing profile switches them automatically. Pass full=true to emit every key explicitly.
+func DumpConfig(cfg *Config, full bool) (string, error) {
+	if cfg == nil {
+		return "", newConfigError("config must not be nil")
+	}
+	copyCfg := *cfg
+	if err := copyCfg.Validate(); err != nil {
+		return "", err
+	}
+	cfg = &copyCfg
+	pdef := ProfileDefaults[cfg.Profile]
+
+	lines := []string{
+		"# Managed by stewardkit. Edit settings here and run `stewardkit sync`.",
+		"",
+		"[stewardkit]",
+		fmt.Sprintf("schema_version = %d", cfg.SchemaVersion),
+		fmt.Sprintf("profile = %s", tomlStr(cfg.Profile)),
+	}
+	if full || cfg.OrchestrationMode != pdef.OrchestrationMode {
+		lines = append(lines, fmt.Sprintf("orchestration_mode = %s", tomlStr(cfg.OrchestrationMode)))
+	}
+	if full || cfg.RequireSpecialistSkills != pdef.RequireSpecialistSkills {
+		lines = append(lines, fmt.Sprintf("require_specialist_skills = %s", tomlBool(cfg.RequireSpecialistSkills)))
+	}
+
+	harnessSet := toSet(cfg.Harnesses...)
+	var harnessesTOML string
+	if setsEqual(harnessSet, ValidHarnesses) {
+		harnessesTOML = tomlStr(HarnessesAll)
+	} else {
+		harnessesTOML = tomlStrList(cfg.Harnesses)
+	}
+	lines = append(lines,
+		fmt.Sprintf("harnesses = %s", harnessesTOML),
+		fmt.Sprintf("antigravity_file = %s", tomlStr(cfg.AntigravityFile)),
+		fmt.Sprintf("junie_legacy_guidelines = %s", tomlBool(cfg.JunieLegacyGuidelines)),
+		fmt.Sprintf("copilot_apply_to = %s", tomlStr(cfg.CopilotApplyTo)),
+		fmt.Sprintf("skills_mode = %s", tomlStr(cfg.SkillsMode)),
+		fmt.Sprintf("recommended_specialist_catalog = %s", tomlStr(cfg.RecommendedSpecialistCatalog)),
+		"",
+		"[stewardkit.git]",
+		fmt.Sprintf("default_branch = %s", tomlStr(cfg.Git.DefaultBranch)),
+	)
+	if full || cfg.Git.DeliveryMode != pdef.GitDeliveryMode {
+		lines = append(lines, fmt.Sprintf("delivery_mode = %s", tomlStr(cfg.Git.DeliveryMode)))
+	}
+	lines = append(lines,
+		fmt.Sprintf("merge_strategy = %s", tomlStr(cfg.Git.MergeStrategy)),
+		fmt.Sprintf("blocked_staged_globs = %s", tomlStrList(cfg.Git.BlockedStagedGlobs)),
+		"",
+		"[stewardkit.hygiene]",
+		fmt.Sprintf("min_free_disk_gb = %s", FormatFloat(cfg.Hygiene.MinFreeDiskGB)),
+		fmt.Sprintf("disk_check_path = %s", tomlStr(cfg.Hygiene.DiskCheckPath)),
+	)
+	if full || cfg.Hygiene.MaxFollowupsBeforeCheckin != pdef.HygieneMaxFollowupsCheckin {
+		lines = append(lines, fmt.Sprintf("max_followups_before_checkin = %d", cfg.Hygiene.MaxFollowupsBeforeCheckin))
+	}
+	if full || cfg.Hygiene.AllowOvernightLoops != pdef.HygieneAllowOvernightLoops {
+		lines = append(lines, fmt.Sprintf("allow_overnight_loops = %s", tomlBool(cfg.Hygiene.AllowOvernightLoops)))
+	}
+
+	lines = append(lines, "", "[stewardkit.bar]")
+	if full || cfg.Bar.RealCasesOnly != pdef.BarRealCasesOnly {
+		lines = append(lines, fmt.Sprintf("real_cases_only = %s", tomlBool(cfg.Bar.RealCasesOnly)))
+	}
+	if full || cfg.Bar.NoTestFiguresInDocs != pdef.BarNoTestFiguresInDocs {
+		lines = append(lines, fmt.Sprintf("no_test_figures_in_docs = %s", tomlBool(cfg.Bar.NoTestFiguresInDocs)))
+	}
+	if full || cfg.Bar.RequireTestsDocParity != pdef.BarRequireTestsDocParity {
+		lines = append(lines, fmt.Sprintf("require_tests_doc_parity = %s", tomlBool(cfg.Bar.RequireTestsDocParity)))
+	}
+	if full || !cfg.Bar.SecurityAudit {
+		lines = append(lines, fmt.Sprintf("security_audit = %s", tomlBool(cfg.Bar.SecurityAudit)))
+	}
+	if full || !cfg.Bar.PerformanceAudit {
+		lines = append(lines, fmt.Sprintf("performance_audit = %s", tomlBool(cfg.Bar.PerformanceAudit)))
+	}
+	lines = append(lines,
+		fmt.Sprintf("protected_files = %s", tomlStrList(cfg.Bar.ProtectedFiles)),
+		fmt.Sprintf("exempt_review_files = %s", tomlStrList(cfg.Bar.ExemptReviewFiles)),
+		"",
+		"[stewardkit.docs]",
+		fmt.Sprintf("intent = %s", tomlStr(cfg.Docs.Intent)),
+		fmt.Sprintf("how_it_works = %s", tomlStr(cfg.Docs.HowItWorks)),
+		fmt.Sprintf("tests = %s", tomlStr(cfg.Docs.Tests)),
+		fmt.Sprintf("findings = %s", tomlStr(cfg.Docs.Findings)),
+		fmt.Sprintf("nits_dir = %s", tomlStr(cfg.Docs.NitsDir)),
+		fmt.Sprintf("timezone = %s", tomlStr(cfg.Docs.Timezone)),
+		fmt.Sprintf("clock_format = %s", tomlStr(cfg.Docs.ClockFormat)),
+		"",
+		"[stewardkit.tests]",
+		fmt.Sprintf("roots = %s", tomlStrList(cfg.Tests.Roots)),
+		fmt.Sprintf("check_doc_readers = %s", tomlBool(cfg.Tests.CheckDocReaders)),
+		fmt.Sprintf("ignore_globs = %s", tomlStrList(cfg.Tests.IgnoreGlobs)),
+	)
+	if len(cfg.Tests.Command) > 0 {
+		lines = append(lines, fmt.Sprintf("command = %s", tomlStrList(cfg.Tests.Command)))
+	}
+	lines = append(lines, "")
+	return strings.Join(lines, "\n"), nil
+}
+
+// WriteConfig atomically writes .stewardkit.toml inside repoRoot (rejecting in-root symlinks/junctions)
+// and returns the written path.
+func WriteConfig(repoRoot string, cfg *Config, full bool) (string, error) {
+	content, err := DumpConfig(cfg, full)
+	if err != nil {
+		return "", err
+	}
+	rawRoot, err := ExpandUser(repoRoot)
+	if err != nil {
+		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
+	}
+	resolvedRoot, err := fsutil.ResolveDirStrictCycles(rawRoot)
+	if err != nil {
+		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
+	}
+	if err := os.MkdirAll(resolvedRoot, 0o755); err != nil {
+		return "", wrapConfigError(err, "unable to create repository root %s: %v", repoRoot, err)
+	}
+	info, err := os.Stat(resolvedRoot)
+	if err != nil {
+		return "", wrapConfigError(err, "unable to resolve repository root %s: %v", repoRoot, err)
+	}
+	if !info.IsDir() {
+		return "", newConfigError("repository root is not a directory: %s", repoRoot)
+	}
+	target := filepath.Join(resolvedRoot, ConfigFilename)
+	if err := fsutil.WriteFileAtomicInRoot(resolvedRoot, ConfigFilename, []byte(normalizeLF(content)), 0); err != nil {
+		if errors.Is(err, fsutil.ErrNotRegularFile) {
+			return "", wrapConfigError(err, "config path must be a regular file, not a directory: %s", target)
+		}
+		return "", wrapConfigError(err, "unable to write config %s: %v", target, err)
+	}
+	return target, nil
+}
+
+// UserConfigInitOptions defines inputs for DumpUserConfig and WriteUserConfig.
+type UserConfigInitOptions struct {
+	Profile                      string
+	OrchestrationMode            *string
+	RequireSpecialistSkills      *bool
+	RecommendedSpecialistCatalog *string
+	DeliveryMode                 *string
+	BlockedStagedGlobs           []string
+	HasBlockedStagedGlobs        bool
+	MinFreeDiskGB                float64
+	HasMinFreeDiskGB             bool
+	DiskCheckPath                string
+	MaxFollowupsBeforeCheckin    *int
+	AllowOvernightLoops          *bool
+	SecurityAudit                *bool
+	PerformanceAudit             *bool
+	Timezone                     string
+	ClockFormat                  string
+	StateMode                    string
+	ExcludePaths                 []string
+	SchemaVersion                int
+	Force                        bool
+}
+
+// DefaultUserConfigInitOptions returns UserConfigInitOptions with StewardKit's standard defaults.
+func DefaultUserConfigInitOptions() UserConfigInitOptions {
+	return UserConfigInitOptions{
+		Profile:          "standard",
+		MinFreeDiskGB:    5.0,
+		HasMinFreeDiskGB: true,
+		DiskCheckPath:    "",
+		Timezone:         "local",
+		ClockFormat:      "12h",
+		StateMode:        "chat",
+		ExcludePaths:     []string{},
+		SchemaVersion:    CurrentSchemaVersion,
+	}
+}
+
+// DumpUserConfig validates and serializes user-level defaults to canonical commented TOML.
+func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
+	sv := opts.SchemaVersion
+	if sv < 1 {
+		return "", newConfigError("schema_version must be an integer >= 1 (got %d)", sv)
+	}
+	profile, err := validateProfileValue(opts.Profile)
+	if err != nil {
+		return "", err
+	}
+
+	if opts.OrchestrationMode != nil {
+		if !slices.Contains(ValidOrchestrationModes, *opts.OrchestrationMode) {
+			return "", newConfigError(
+				"orchestration_mode must be one of %s (got %q)",
+				strings.Join(ValidOrchestrationModes, ", "),
+				*opts.OrchestrationMode,
+			)
+		}
+	}
+
+	var catalog string
+	if opts.RecommendedSpecialistCatalog != nil {
+		catalog = strings.TrimSpace(*opts.RecommendedSpecialistCatalog)
+	}
+
+	gitChecked := DefaultGitConfig()
+	if opts.DeliveryMode != nil {
+		gitChecked.DeliveryMode = *opts.DeliveryMode
+	}
+	if opts.HasBlockedStagedGlobs {
+		gitChecked.BlockedStagedGlobs = slices.Clone(opts.BlockedStagedGlobs)
+	}
+	if err := gitChecked.Validate(); err != nil {
+		return "", err
+	}
+
+	hygChecked := DefaultHygieneConfig()
+	if opts.HasMinFreeDiskGB {
+		hygChecked.MinFreeDiskGB = opts.MinFreeDiskGB
+	}
+	hygChecked.DiskCheckPath = opts.DiskCheckPath
+	if opts.MaxFollowupsBeforeCheckin != nil {
+		hygChecked.MaxFollowupsBeforeCheckin = *opts.MaxFollowupsBeforeCheckin
+	}
+	if opts.AllowOvernightLoops != nil {
+		hygChecked.AllowOvernightLoops = *opts.AllowOvernightLoops
+	}
+	if err := hygChecked.Validate(); err != nil {
+		return "", err
+	}
+
+	barChecked := DefaultBarConfig()
+	if opts.SecurityAudit != nil {
+		barChecked.SecurityAudit = *opts.SecurityAudit
+	}
+	if opts.PerformanceAudit != nil {
+		barChecked.PerformanceAudit = *opts.PerformanceAudit
+	}
+	if err := barChecked.Validate(); err != nil {
+		return "", err
+	}
+
+	docsChecked := DefaultDocsConfig()
+	docsChecked.Timezone = opts.Timezone
+	docsChecked.ClockFormat = opts.ClockFormat
+	if err := docsChecked.Validate(); err != nil {
+		return "", err
+	}
+
+	projChecked := ProjectlessConfig{
+		StateMode:    opts.StateMode,
+		ExcludePaths: nonNilStrings(opts.ExcludePaths),
+	}
+	if err := projChecked.Validate(); err != nil {
+		return "", err
+	}
+
+	lines := []string{
+		"# User-level defaults for stewardkit.",
+		"# Applies automatically in repos without .stewardkit.toml (Global Mode),",
+		"# and provides personal/machine fallbacks in repos with .stewardkit.toml.",
+		"",
+		"[stewardkit]",
+		fmt.Sprintf("schema_version = %d", sv),
+		fmt.Sprintf("profile = %s", tomlStr(profile)),
+	}
+	if opts.OrchestrationMode != nil {
+		lines = append(lines, fmt.Sprintf("orchestration_mode = %s", tomlStr(*opts.OrchestrationMode)))
+	}
+	if opts.RequireSpecialistSkills != nil {
+		lines = append(lines, fmt.Sprintf("require_specialist_skills = %s", tomlBool(*opts.RequireSpecialistSkills)))
+	}
+	if opts.RecommendedSpecialistCatalog != nil {
+		lines = append(lines, fmt.Sprintf("recommended_specialist_catalog = %s", tomlStr(catalog)))
+	}
+
+	if opts.DeliveryMode != nil || opts.HasBlockedStagedGlobs {
+		lines = append(lines, "", "[stewardkit.git]")
+		if opts.DeliveryMode != nil {
+			lines = append(lines, fmt.Sprintf("delivery_mode = %s", tomlStr(gitChecked.DeliveryMode)))
+		}
+		if opts.HasBlockedStagedGlobs {
+			lines = append(lines, fmt.Sprintf("blocked_staged_globs = %s", tomlStrList(gitChecked.BlockedStagedGlobs)))
+		}
+	}
+
+	lines = append(lines,
+		"",
+		"[stewardkit.hygiene]",
+		fmt.Sprintf("min_free_disk_gb = %s", FormatFloat(hygChecked.MinFreeDiskGB)),
+	)
+	if hygChecked.DiskCheckPath != "" {
+		lines = append(lines, fmt.Sprintf("disk_check_path = %s", tomlStr(hygChecked.DiskCheckPath)))
+	}
+	if opts.MaxFollowupsBeforeCheckin != nil {
+		lines = append(lines, fmt.Sprintf("max_followups_before_checkin = %d", hygChecked.MaxFollowupsBeforeCheckin))
+	}
+	if opts.AllowOvernightLoops != nil {
+		lines = append(lines, fmt.Sprintf("allow_overnight_loops = %s", tomlBool(hygChecked.AllowOvernightLoops)))
+	}
+
+	if opts.SecurityAudit != nil || opts.PerformanceAudit != nil {
+		lines = append(lines, "", "[stewardkit.bar]")
+		if opts.SecurityAudit != nil {
+			lines = append(lines, fmt.Sprintf("security_audit = %s", tomlBool(barChecked.SecurityAudit)))
+		}
+		if opts.PerformanceAudit != nil {
+			lines = append(lines, fmt.Sprintf("performance_audit = %s", tomlBool(barChecked.PerformanceAudit)))
+		}
+	}
+
+	lines = append(lines,
+		"",
+		"[stewardkit.docs]",
+		fmt.Sprintf("timezone = %s", tomlStr(docsChecked.Timezone)),
+		fmt.Sprintf("clock_format = %s", tomlStr(docsChecked.ClockFormat)),
+		"",
+		"[stewardkit.projectless]",
+		fmt.Sprintf("state_mode = %s", tomlStr(projChecked.StateMode)),
+		fmt.Sprintf("exclude_paths = %s", tomlStrList(projChecked.ExcludePaths)),
+		"",
+	)
+	return strings.Join(lines, "\n"), nil
+}
+
+// WriteUserConfig atomically writes user-level config.toml, refusing symlinked targets,
+// directories, and existing files unless opts.Force is true.
+func WriteUserConfig(path string, opts UserConfigInitOptions) (string, error) {
+	content, err := DumpUserConfig(opts)
+	if err != nil {
+		return "", err
+	}
+	target, err := ExpandUser(path)
+	if err != nil {
+		return "", wrapConfigError(err, "unable to inspect user config path %s: %v", path, err)
+	}
+
+	resolvedParent, err := fsutil.ResolveDirStrictCycles(fsutil.RawParentDir(target))
+	if err != nil {
+		return "", wrapConfigError(err, "unable to inspect user config path %s: %v", target, err)
+	}
+	resolvedTarget := filepath.Join(resolvedParent, filepath.Base(target))
+
+	isLink, err := fsutil.IsSymlinkOrJunction(resolvedTarget)
+	if err != nil {
+		return "", wrapConfigError(err, "unable to inspect user config path %s: %v", target, err)
+	}
+	if isLink {
+		return "", newConfigError("refusing to overwrite symlinked user config: %s", target)
+	}
+
+	info, statErr := os.Stat(resolvedTarget)
+	if statErr == nil {
+		if info.IsDir() {
+			return "", newConfigError("user config path must be a regular file, not a directory: %s", target)
+		}
+		if !opts.Force {
+			return "", newConfigError("user config already exists: %s (pass --force to overwrite)", target)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", wrapConfigError(statErr, "unable to inspect user config path %s: %v", target, statErr)
+	}
+
+	if err := fsutil.WriteFileAtomic(target, []byte(normalizeLF(content)), 0); err != nil {
+		return "", wrapConfigError(err, "unable to write user config %s: %v", target, err)
+	}
+	return target, nil
+}

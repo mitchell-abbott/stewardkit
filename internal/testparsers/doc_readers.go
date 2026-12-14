@@ -1,0 +1,2078 @@
+package testparsers
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// DocBasenames lists canonical repository Markdown documentation basenames.
+var DocBasenames = map[string]bool{
+	"README.md": true,
+	"GEMINI.md": true,
+	"AGENTS.md": true,
+	"CLAUDE.md": true,
+}
+
+var (
+	universalTempPathRE = regexp.MustCompile(`(?i)(?:^|[\s"'` + "`" + `(=,])(?:/tmp/|/var/tmp/|TestDrive:|TestRegistry:)`)
+	identRE             = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_-]*)\b`)
+	unquotedTokenRE     = regexp.MustCompile(`[^\s"'` + "`" + `()\[\]{},;<>|&]+`)
+	perlPodStartRE      = regexp.MustCompile(`^=(?:pod|head\d|over|item|encoding)(?:\s|$)`)
+	cobolValueRE        = regexp.MustCompile(`(?i)^\s*\d+\s+([A-Za-z][A-Za-z0-9-]*)\s+[^\n]*?\bVALUE\s+(.+)$`)
+
+	// Custom RE2 matchers replacing Python lookbehind/lookahead read_api_re specs.
+	phpReadAPIRE       = regexp.MustCompile(`\b(?:file_get_contents|fopen|readfile|file|SplFileObject)\s*\(`)
+	perlReadAPIRE      = regexp.MustCompile(`\b(?:open|sysopen|read_file|slurp)\s*(?:\(|\s)|\bpath\s*\(|\bPath::Tiny->`)
+	psReadAPIRE        = regexp.MustCompile(`(?i)(\b(?:Get-Content|Import-Csv|Import-Clixml|Select-String|File::ReadAllText|File::ReadAllLines|File::ReadAllBytes)\b)|(\[(?:System\.)?IO\.File\]::Read(?:AllText|AllLines|AllBytes)\b)|((?:^|[;|&({=])\s*(?:gc|cat|type)\s+)`)
+	sqlSimpleReadAPIRE = regexp.MustCompile(`(?i)\b(?:pg_read_file|pg_read_binary_file|LOAD_FILE|OPENROWSET|BULK\s+INSERT)\b`)
+	sqlCopyTokenRE     = regexp.MustCompile(`(?i)\b(?:COPY|FROM)\b|;`)
+)
+
+var nonBindingKeywords = map[string]bool{
+	"if":        true,
+	"elif":      true,
+	"else":      true,
+	"while":     true,
+	"for":       true,
+	"return":    true,
+	"assert":    true,
+	"expect":    true,
+	"require":   true,
+	"print":     true,
+	"echo":      true,
+	"select":    true,
+	"where":     true,
+	"from":      true,
+	"when":      true,
+	"case":      true,
+	"match":     true,
+	"switch":    true,
+	"catch":     true,
+	"throw":     true,
+	"raise":     true,
+	"yield":     true,
+	"await":     true,
+	"import":    true,
+	"export":    true,
+	"package":   true,
+	"namespace": true,
+	"use":       true,
+	"include":   true,
+	"open":      true,
+	"read":      true,
+}
+
+var compoundAssignPrev = map[byte]bool{
+	'=': true,
+	'!': true,
+	'<': true,
+	'>': true,
+	'+': true,
+	'-': true,
+	'*': true,
+	'/': true,
+	'%': true,
+	'&': true,
+	'|': true,
+	'^': true,
+	'~': true,
+	'.': true,
+	'?': true,
+}
+
+// DocReaderLangSpec is the declarative lexer doc-reader specification for one file-I/O language.
+type DocReaderLangSpec struct {
+	Language            string
+	CommentStyle        string
+	ReadAPIRE           *regexp.Regexp
+	FindReadAPI         func(maskedLine string) (start, end int, ok bool)
+	TempAnchorRE        *regexp.Regexp
+	CaseInsensitive     bool
+	NestedBlockComments bool
+	RawBacktickStrings  bool
+}
+
+func (s DocReaderLangSpec) findReadAPI(maskedLine string) (int, int, bool) {
+	if s.FindReadAPI != nil {
+		return s.FindReadAPI(maskedLine)
+	}
+	if s.ReadAPIRE == nil {
+		return 0, 0, false
+	}
+	loc := s.ReadAPIRE.FindStringIndex(maskedLine)
+	if loc == nil {
+		return 0, 0, false
+	}
+	return loc[0], loc[1], true
+}
+
+func findPHPReadAPI(maskedLine string) (int, int, bool) {
+	for _, loc := range phpReadAPIRE.FindAllStringIndex(maskedLine, -1) {
+		start, end := loc[0], loc[1]
+		if start > 0 && (maskedLine[start-1] == '$' || maskedLine[start-1] == '>') {
+			continue
+		}
+		return start, end, true
+	}
+	return 0, 0, false
+}
+
+func findPerlReadAPI(maskedLine string) (int, int, bool) {
+	for _, loc := range perlReadAPIRE.FindAllStringIndex(maskedLine, -1) {
+		start, end := loc[0], loc[1]
+		if strings.HasPrefix(maskedLine[start:], "Path::Tiny->") {
+			return start, end, true
+		}
+		if start > 0 {
+			switch maskedLine[start-1] {
+			case '$', '@', '%', '&', '.', '>':
+				continue
+			}
+		}
+		return start, end, true
+	}
+	return 0, 0, false
+}
+
+func findPowerShellReadAPI(maskedLine string) (int, int, bool) {
+	n := len(maskedLine)
+	for _, loc := range psReadAPIRE.FindAllStringSubmatchIndex(maskedLine, -1) {
+		mStart, mEnd := loc[0], loc[1]
+		switch {
+		case loc[2] >= 0:
+			// Group 1: cmdlets / File::Read* with (?<![$.-])
+			if mStart == 0 || (maskedLine[mStart-1] != '$' && maskedLine[mStart-1] != '.' && maskedLine[mStart-1] != '-') {
+				return mStart, mEnd, true
+			}
+		case loc[4] >= 0:
+			// Group 2: [(System.)?IO.File]::Read*
+			return mStart, mEnd, true
+		case loc[6] >= 0:
+			// Group 3: (?:^|[;|&({=])\s*(?:gc|cat|type)\s+ with (?!=)
+			if mEnd == n || maskedLine[mEnd] != '=' {
+				return mStart, mEnd, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func findSQLCopyFrom(maskedLine string) (int, int, bool) {
+	copyStart := -1
+	for _, loc := range sqlCopyTokenRE.FindAllStringIndex(maskedLine, -1) {
+		s, e := loc[0], loc[1]
+		tok := maskedLine[s:e]
+		if tok == ";" {
+			copyStart = -1
+			continue
+		}
+		if strings.EqualFold(tok, "COPY") {
+			copyStart = s
+			continue
+		}
+		// FROM
+		if copyStart >= 0 {
+			return copyStart, e, true
+		}
+	}
+	return 0, 0, false
+}
+
+func findSQLReadAPI(maskedLine string) (int, int, bool) {
+	simpleLoc := sqlSimpleReadAPIRE.FindStringIndex(maskedLine)
+	copyStart, copyEnd, copyOK := findSQLCopyFrom(maskedLine)
+	if simpleLoc != nil && (!copyOK || simpleLoc[0] <= copyStart) {
+		return simpleLoc[0], simpleLoc[1], true
+	}
+	if copyOK {
+		return copyStart, copyEnd, true
+	}
+	return 0, 0, false
+}
+
+// LooksLikeDocRef reports whether value points to a repository Markdown doc
+// (excluding URLs, #anchors, and common temp-directory prefixes).
+func LooksLikeDocRef(value string) bool {
+	normalized := strings.TrimSpace(strings.ReplaceAll(value, `\`, "/"))
+	if normalized == "" || strings.ContainsRune(normalized, '#') {
+		return false
+	}
+	lower := strings.ToLower(normalized)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return false
+	}
+	if strings.HasPrefix(lower, "/tmp/") ||
+		strings.HasPrefix(lower, "/var/tmp/") ||
+		strings.HasPrefix(lower, "testdrive:") ||
+		strings.HasPrefix(lower, "testregistry:") {
+		return false
+	}
+	base := normalized
+	if slash := strings.LastIndexByte(normalized, '/'); slash >= 0 {
+		base = normalized[slash+1:]
+	}
+	if DocBasenames[base] {
+		return true
+	}
+	if strings.HasSuffix(normalized, ".md") &&
+		(strings.HasPrefix(normalized, "docs/") || strings.Contains(normalized, "/docs/")) {
+		return true
+	}
+	return false
+}
+
+func matchRustRawStringSpan(text string, start int) (bodyStart, bodyEnd, closeEnd int, ok bool) {
+	n := len(text)
+	if start >= n {
+		return 0, 0, 0, false
+	}
+	if prevIsIdentChar(text, start) {
+		return 0, 0, 0, false
+	}
+	ch := text[start]
+	var p int
+	if ch == 'r' {
+		p = start + 1
+	} else if (ch == 'b' || ch == 'c') && start+1 < n && text[start+1] == 'r' {
+		p = start + 2
+	} else {
+		return 0, 0, 0, false
+	}
+
+	hashStart := p
+	for p < n && text[p] == '#' {
+		p++
+	}
+	if p >= n || text[p] != '"' {
+		return 0, 0, 0, false
+	}
+
+	hashes := p - hashStart
+	bodyStart = p + 1
+	closeLen := 1 + hashes
+	rel := findByteThenRun(text[bodyStart:], '"', '#', hashes, 0, false)
+	if rel == -1 {
+		return bodyStart, n, n, true
+	}
+	end := bodyStart + rel
+	return bodyStart, end, end + closeLen, true
+}
+
+func stripCStyleComments(source string, nestedBlock, hashComments, rustLiterals, rawBacktickStrings bool) string {
+	var out strings.Builder
+	out.Grow(len(source))
+	i := 0
+	n := len(source)
+	for i < n {
+		ch := source[i]
+
+		// Rust raw strings (r"...", r#"..."#, br#"..."#, cr#"..."#) & byte char literals (b'"')
+		if rustLiterals && (ch == 'r' || ch == 'b' || ch == 'c') {
+			if _, _, closeEnd, ok := matchRustRawStringSpan(source, i); ok {
+				out.WriteString(source[i:closeEnd])
+				i = closeEnd
+				continue
+			}
+			if ch == 'b' && i+1 < n && source[i+1] == '\'' && !prevIsIdentChar(source, i) {
+				if charEnd, ok := MatchRustCharLiteral(source, i+1); ok {
+					out.WriteString(source[i:charEnd])
+					i = charEnd
+					continue
+				}
+			}
+		}
+
+		// Rust char literals ('"', 'x', '\n', '\x7f', '\u{...}') vs lifetimes ('a)
+		if rustLiterals && ch == '\'' {
+			if charEnd, ok := MatchRustCharLiteral(source, i); ok {
+				out.WriteString(source[i:charEnd])
+				i = charEnd
+				continue
+			}
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+
+		// Double-quoted string (single-line safe unless escaped newline)
+		if ch == '"' {
+			j := i + 1
+			for j < n {
+				c := source[j]
+				if c == '\\' {
+					j = nextRuneEnd(source, j+1)
+					continue
+				}
+				if c == '"' {
+					j++
+					break
+				}
+				if c == '\n' {
+					break
+				}
+				j++
+			}
+			out.WriteString(source[i:j])
+			i = j
+			continue
+		}
+
+		// Single-quoted string/char (never cross newline; skip C++ digit separators)
+		if ch == '\'' && !rustLiterals {
+			if prevIsAlnum(source, i) {
+				out.WriteByte(ch)
+				i++
+				continue
+			}
+			j := i + 1
+			for j < n {
+				c := source[j]
+				if c == '\\' {
+					j = nextRuneEnd(source, j+1)
+					continue
+				}
+				if c == '\'' {
+					j++
+					break
+				}
+				if c == '\n' {
+					break
+				}
+				j++
+			}
+			out.WriteString(source[i:j])
+			i = j
+			continue
+		}
+
+		// Go raw backtick string `...` (no backslash escapes; may span lines & contain //, /*, ")
+		if rawBacktickStrings && ch == '`' {
+			relEnd := strings.IndexByte(source[i+1:], '`')
+			if relEnd == -1 {
+				out.WriteString(source[i:])
+				break
+			}
+			end := i + 1 + relEnd
+			out.WriteString(source[i : end+1])
+			i = end + 1
+			continue
+		}
+
+		// Backtick template string / identifier (JS/TS/Kotlin)
+		if ch == '`' && !rustLiterals {
+			j := i + 1
+			for j < n {
+				c := source[j]
+				if c == '\\' {
+					j = nextRuneEnd(source, j+1)
+					continue
+				}
+				if c == '`' {
+					j++
+					break
+				}
+				j++
+			}
+			out.WriteString(source[i:j])
+			i = j
+			continue
+		}
+
+		// Line comment //
+		if ch == '/' && i+1 < n && source[i+1] == '/' {
+			relNL := strings.IndexByte(source[i+2:], '\n')
+			if relNL == -1 {
+				break
+			}
+			i = i + 2 + relNL
+			continue
+		}
+
+		// Block comment /* ... */
+		if ch == '/' && i+1 < n && source[i+1] == '*' {
+			if nestedBlock {
+				depth := 1
+				j := i + 2
+				newlines := 0
+				for j < n && depth > 0 {
+					if source[j] == '/' && j+1 < n && source[j+1] == '*' {
+						depth++
+						j += 2
+						continue
+					}
+					if source[j] == '*' && j+1 < n && source[j+1] == '/' {
+						depth--
+						j += 2
+						continue
+					}
+					if source[j] == '\n' {
+						newlines++
+					}
+					j++
+				}
+				for k := 0; k < newlines; k++ {
+					out.WriteByte('\n')
+				}
+				out.WriteByte(' ')
+				i = j
+				continue
+			}
+			relEnd := strings.Index(source[i+2:], "*/")
+			if relEnd == -1 {
+				newlines := strings.Count(source[i:], "\n")
+				for k := 0; k < newlines; k++ {
+					out.WriteByte('\n')
+				}
+				break
+			}
+			end := i + 2 + relEnd
+			newlines := strings.Count(source[i:end+2], "\n")
+			for k := 0; k < newlines; k++ {
+				out.WriteByte('\n')
+			}
+			out.WriteByte(' ')
+			i = end + 2
+			continue
+		}
+
+		// Hash line comment (PHP / HCL — skip PHP #[ attributes)
+		if hashComments && ch == '#' {
+			if i+1 < n && source[i+1] == '[' {
+				out.WriteByte(ch)
+				i++
+				continue
+			}
+			relNL := strings.IndexByte(source[i+1:], '\n')
+			if relNL == -1 {
+				break
+			}
+			i = i + 1 + relNL
+			continue
+		}
+
+		out.WriteByte(ch)
+		i++
+	}
+	return out.String()
+}
+
+func stripHashComments(source string) string {
+	lines := strings.Split(source, "\n")
+	outLines := make([]string, 0, len(lines))
+	inRubyBlock := false
+	inPodBlock := false
+
+	for _, line := range lines {
+		stripped := strings.TrimLeft(line, " \t")
+		if inRubyBlock {
+			if strings.HasPrefix(stripped, "=end") {
+				if len(stripped) == 4 {
+					inRubyBlock = false
+				} else if sp, _ := runeAtSpace(stripped, 4); sp {
+					inRubyBlock = false
+				}
+			}
+			outLines = append(outLines, "")
+			continue
+		}
+		if inPodBlock {
+			if strings.HasPrefix(stripped, "=cut") {
+				if len(stripped) == 4 {
+					inPodBlock = false
+				} else if sp, _ := runeAtSpace(stripped, 4); sp {
+					inPodBlock = false
+				}
+			}
+			outLines = append(outLines, "")
+			continue
+		}
+		if strings.HasPrefix(line, "=begin") {
+			if len(line) == 6 {
+				inRubyBlock = true
+				outLines = append(outLines, "")
+				continue
+			}
+			if sp, _ := runeAtSpace(line, 6); sp {
+				inRubyBlock = true
+				outLines = append(outLines, "")
+				continue
+			}
+		}
+		if strings.HasPrefix(line, "=pod") ||
+			strings.HasPrefix(line, "=head") ||
+			strings.HasPrefix(line, "=over") ||
+			strings.HasPrefix(line, "=item") ||
+			strings.HasPrefix(line, "=encoding") {
+			if perlPodStartRE.MatchString(line) {
+				inPodBlock = true
+				outLines = append(outLines, "")
+				continue
+			}
+		}
+
+		// Strip # ... outside quotes
+		var buf strings.Builder
+		buf.Grow(len(line))
+		i := 0
+		n := len(line)
+		for i < n {
+			ch := line[i]
+			if ch == '"' || ch == '\'' || ch == '`' {
+				quote := ch
+				j := i + 1
+				for j < n {
+					c := line[j]
+					if c == '\\' && quote != '\'' {
+						j = nextRuneEnd(line, j+1)
+						continue
+					}
+					if c == quote {
+						j++
+						break
+					}
+					j++
+				}
+				buf.WriteString(line[i:j])
+				i = j
+				continue
+			}
+			if ch == '#' {
+				// Avoid stripping Ruby/Elixir #{ or Bash ${#var} when preceded by $
+				if i > 0 && line[i-1] == '$' {
+					buf.WriteByte(ch)
+					i++
+					continue
+				}
+				break
+			}
+			buf.WriteByte(ch)
+			i++
+		}
+		outLines = append(outLines, buf.String())
+	}
+
+	return strings.Join(outLines, "\n")
+}
+
+func stripPowerShellComments(source string) string {
+	var out strings.Builder
+	out.Grow(len(source))
+	i := 0
+	n := len(source)
+	for i < n {
+		ch := source[i]
+		if ch == '"' {
+			j := i + 1
+			for j < n {
+				c := source[j]
+				if c == '`' {
+					j = nextRuneEnd(source, j+1)
+					continue
+				}
+				if c == '"' {
+					j++
+					break
+				}
+				if c == '\n' {
+					break
+				}
+				j++
+			}
+			out.WriteString(source[i:j])
+			i = j
+			continue
+		}
+		if ch == '\'' {
+			j := i + 1
+			for j < n {
+				c := source[j]
+				if c == '\'' {
+					if j+1 < n && source[j+1] == '\'' {
+						j += 2
+						continue
+					}
+					j++
+					break
+				}
+				if c == '\n' {
+					break
+				}
+				j++
+			}
+			out.WriteString(source[i:j])
+			i = j
+			continue
+		}
+		if ch == '<' && i+1 < n && source[i+1] == '#' {
+			relEnd := strings.Index(source[i+2:], "#>")
+			if relEnd == -1 {
+				newlines := strings.Count(source[i:], "\n")
+				for k := 0; k < newlines; k++ {
+					out.WriteByte('\n')
+				}
+				break
+			}
+			end := i + 2 + relEnd
+			newlines := strings.Count(source[i:end+2], "\n")
+			for k := 0; k < newlines; k++ {
+				out.WriteByte('\n')
+			}
+			out.WriteByte(' ')
+			i = end + 2
+			continue
+		}
+		if ch == '#' {
+			relNL := strings.IndexByte(source[i+1:], '\n')
+			if relNL == -1 {
+				break
+			}
+			i = i + 1 + relNL
+			continue
+		}
+		out.WriteByte(ch)
+		i++
+	}
+	return out.String()
+}
+
+func matchLuaLongBracket(source string, start int) (bodyStart, eqCount int, ok bool) {
+	n := len(source)
+	if start >= n || source[start] != '[' {
+		return 0, 0, false
+	}
+	p := start + 1
+	for p < n && source[p] == '=' {
+		p++
+	}
+	if p < n && source[p] == '[' {
+		return p + 1, p - (start + 1), true
+	}
+	return 0, 0, false
+}
+
+func stripLuaComments(source string) string {
+	var out strings.Builder
+	out.Grow(len(source))
+	i := 0
+	n := len(source)
+	for i < n {
+		ch := source[i]
+		if ch == '"' || ch == '\'' {
+			quote := ch
+			j := i + 1
+			for j < n {
+				c := source[j]
+				if c == '\\' {
+					j = nextRuneEnd(source, j+1)
+					continue
+				}
+				if c == quote {
+					j++
+					break
+				}
+				if c == '\n' {
+					break
+				}
+				j++
+			}
+			out.WriteString(source[i:j])
+			i = j
+			continue
+		}
+		if ch == '[' {
+			if bodyStart, eqCount, ok := matchLuaLongBracket(source, i); ok {
+				closeLen := 2 + eqCount
+				relEnd := findByteThenRun(source[bodyStart:], ']', '=', eqCount, ']', true)
+				if relEnd == -1 {
+					out.WriteString(source[i:])
+					break
+				}
+				end := bodyStart + relEnd
+				out.WriteString(source[i : end+closeLen])
+				i = end + closeLen
+				continue
+			}
+		}
+		if ch == '-' && i+1 < n && source[i+1] == '-' {
+			if bodyStart, eqCount, ok := matchLuaLongBracket(source, i+2); ok {
+				closeLen := 2 + eqCount
+				relEnd := findByteThenRun(source[bodyStart:], ']', '=', eqCount, ']', true)
+				if relEnd == -1 {
+					newlines := strings.Count(source[i:], "\n")
+					for k := 0; k < newlines; k++ {
+						out.WriteByte('\n')
+					}
+					break
+				}
+				end := bodyStart + relEnd
+				newlines := strings.Count(source[i:end+closeLen], "\n")
+				for k := 0; k < newlines; k++ {
+					out.WriteByte('\n')
+				}
+				out.WriteByte(' ')
+				i = end + closeLen
+				continue
+			}
+			relNL := strings.IndexByte(source[i+2:], '\n')
+			if relNL == -1 {
+				break
+			}
+			i = i + 2 + relNL
+			continue
+		}
+		out.WriteByte(ch)
+		i++
+	}
+	return out.String()
+}
+
+func stripSQLComments(source string) string {
+	var out strings.Builder
+	out.Grow(len(source))
+	i := 0
+	n := len(source)
+	for i < n {
+		ch := source[i]
+		if ch == '\'' {
+			j := i + 1
+			for j < n {
+				c := source[j]
+				if c == '\'' {
+					if j+1 < n && source[j+1] == '\'' {
+						j += 2
+						continue
+					}
+					j++
+					break
+				}
+				j++
+			}
+			out.WriteString(source[i:j])
+			i = j
+			continue
+		}
+		if ch == '"' {
+			j := i + 1
+			for j < n {
+				c := source[j]
+				if c == '"' {
+					if j+1 < n && source[j+1] == '"' {
+						j += 2
+						continue
+					}
+					j++
+					break
+				}
+				if c == '\n' {
+					break
+				}
+				j++
+			}
+			out.WriteString(source[i:j])
+			i = j
+			continue
+		}
+		if ch == '-' && i+1 < n && source[i+1] == '-' {
+			relNL := strings.IndexByte(source[i+2:], '\n')
+			if relNL == -1 {
+				break
+			}
+			i = i + 2 + relNL
+			continue
+		}
+		if ch == '/' && i+1 < n && source[i+1] == '*' {
+			depth := 1
+			j := i + 2
+			newlines := 0
+			for j < n && depth > 0 {
+				if source[j] == '/' && j+1 < n && source[j+1] == '*' {
+					depth++
+					j += 2
+					continue
+				}
+				if source[j] == '*' && j+1 < n && source[j+1] == '/' {
+					depth--
+					j += 2
+					continue
+				}
+				if source[j] == '\n' {
+					newlines++
+				}
+				j++
+			}
+			for k := 0; k < newlines; k++ {
+				out.WriteByte('\n')
+			}
+			out.WriteByte(' ')
+			i = j
+			continue
+		}
+		out.WriteByte(ch)
+		i++
+	}
+	return out.String()
+}
+
+func stripVBComments(source string) string {
+	lines := strings.Split(source, "\n")
+	outLines := make([]string, 0, len(lines))
+	for _, line := range lines {
+		stripped := strings.TrimLeft(line, " \t")
+		if len(stripped) >= 3 && strings.EqualFold(stripped[:3], "REM") {
+			if len(stripped) == 3 {
+				outLines = append(outLines, "")
+				continue
+			}
+			if sp, _ := runeAtSpace(stripped, 3); sp {
+				outLines = append(outLines, "")
+				continue
+			}
+		}
+		var buf strings.Builder
+		buf.Grow(len(line))
+		i := 0
+		n := len(line)
+		for i < n {
+			ch := line[i]
+			if ch == '"' {
+				j := i + 1
+				for j < n {
+					if line[j] == '"' {
+						if j+1 < n && line[j+1] == '"' {
+							j += 2
+							continue
+						}
+						j++
+						break
+					}
+					j++
+				}
+				buf.WriteString(line[i:j])
+				i = j
+				continue
+			}
+			if ch == '\'' {
+				break
+			}
+			buf.WriteByte(ch)
+			i++
+		}
+		outLines = append(outLines, buf.String())
+	}
+	return strings.Join(outLines, "\n")
+}
+
+func stripCOBOLComments(source string) string {
+	lines := strings.Split(source, "\n")
+	outLines := make([]string, 0, len(lines))
+	for _, line := range lines {
+		stripped := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(stripped, "*") {
+			outLines = append(outLines, "")
+			continue
+		}
+		if len(line) >= 7 && (line[6] == '*' || line[6] == '/') {
+			seqAreaOK := true
+			for k := 0; k < 6; k++ {
+				c := line[k]
+				if c != ' ' && (c < '0' || c > '9') {
+					seqAreaOK = false
+					break
+				}
+			}
+			if seqAreaOK {
+				outLines = append(outLines, "")
+				continue
+			}
+		}
+		var buf strings.Builder
+		buf.Grow(len(line))
+		i := 0
+		n := len(line)
+		for i < n {
+			ch := line[i]
+			if ch == '"' || ch == '\'' {
+				quote := ch
+				j := i + 1
+				for j < n {
+					if line[j] == quote {
+						if j+1 < n && line[j+1] == quote {
+							j += 2
+							continue
+						}
+						j++
+						break
+					}
+					j++
+				}
+				buf.WriteString(line[i:j])
+				i = j
+				continue
+			}
+			if ch == '*' && i+1 < n && line[i+1] == '>' {
+				break
+			}
+			buf.WriteByte(ch)
+			i++
+		}
+		outLines = append(outLines, buf.String())
+	}
+	return strings.Join(outLines, "\n")
+}
+
+// StripCommentsPreservingLines strips comments according to style while keeping
+// exact 1-based line numbers intact.
+func StripCommentsPreservingLines(source, style string, nestedBlock, rawBacktickStrings bool) (string, error) {
+	switch style {
+	case "c_style":
+		return stripCStyleComments(source, nestedBlock, false, false, rawBacktickStrings), nil
+	case "rust_nested":
+		return stripCStyleComments(source, true, false, true, false), nil
+	case "php", "hcl":
+		return stripCStyleComments(source, nestedBlock, true, false, false), nil
+	case "hash":
+		return stripHashComments(source), nil
+	case "powershell":
+		return stripPowerShellComments(source), nil
+	case "double_dash_lua":
+		return stripLuaComments(source), nil
+	case "double_dash_sql":
+		return stripSQLComments(source), nil
+	case "vb":
+		return stripVBComments(source), nil
+	case "cobol":
+		return stripCOBOLComments(source), nil
+	default:
+		return "", fmt.Errorf("unsupported comment_style: %q", style)
+	}
+}
+
+func extractQuotedStrings(text, style string, rawBacktickStrings bool) []string {
+	var strs []string
+	i := 0
+	n := len(text)
+	isRust := style == "rust_nested"
+	for i < n {
+		ch := text[i]
+		if isRust && (ch == 'r' || ch == 'b' || ch == 'c') {
+			if bodyStart, bodyEnd, closeEnd, ok := matchRustRawStringSpan(text, i); ok {
+				strs = append(strs, text[bodyStart:bodyEnd])
+				i = closeEnd
+				continue
+			}
+			if ch == 'b' && i+1 < n && text[i+1] == '\'' && !prevIsIdentChar(text, i) {
+				if charEnd, ok := MatchRustCharLiteral(text, i+1); ok {
+					i = charEnd
+					continue
+				}
+			}
+		}
+		if isRust && ch == '\'' {
+			if charEnd, ok := MatchRustCharLiteral(text, i); ok {
+				i = charEnd
+				continue
+			}
+			i++
+			continue
+		}
+		if rawBacktickStrings && ch == '`' {
+			relEnd := strings.IndexByte(text[i+1:], '`')
+			if relEnd == -1 {
+				strs = append(strs, text[i+1:])
+				break
+			}
+			end := i + 1 + relEnd
+			strs = append(strs, text[i+1:end])
+			i = end + 1
+			continue
+		}
+		if ch == '"' || ch == '\'' || ch == '`' {
+			quote := ch
+			j := i + 1
+			var buf strings.Builder
+			for j < n {
+				c := text[j]
+				if c == '\\' && j+1 < n && quote != '\'' {
+					nxt := text[j+1]
+					if nxt == '"' || nxt == '\'' || nxt == '`' || nxt == '\\' {
+						buf.WriteByte(nxt)
+						j += 2
+					} else {
+						nextEnd := nextRuneEnd(text, j+1)
+						buf.WriteString(text[j:nextEnd])
+						j = nextEnd
+					}
+					continue
+				}
+				if c == quote {
+					j++
+					break
+				}
+				buf.WriteByte(c)
+				j++
+			}
+			strs = append(strs, buf.String())
+			i = j
+			continue
+		}
+		i++
+	}
+	return strs
+}
+
+func writeMaskedInterior(out *strings.Builder, segment string) {
+	if !strings.ContainsRune(segment, '\n') {
+		for k := 0; k < len(segment); k++ {
+			out.WriteByte(' ')
+		}
+		return
+	}
+	for k := 0; k < len(segment); k++ {
+		if segment[k] == '\n' {
+			out.WriteByte('\n')
+		} else {
+			out.WriteByte(' ')
+		}
+	}
+}
+
+// maskQuotedStrings replaces interiors of quoted string literals with spaces in O(len(text)) time.
+// Preserves delimiters, newlines, and exact byte offsets so regex match spans on the masked string
+// map 1:1 onto text.
+func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
+	var out strings.Builder
+	out.Grow(len(text))
+	i := 0
+	n := len(text)
+	isRust := style == "rust_nested"
+	isPS := style == "powershell"
+	isLua := style == "double_dash_lua"
+	isDoubled := style == "double_dash_sql" || style == "vb" || style == "cobol"
+	isHash := style == "hash"
+	noCloseDouble := -1
+	noCloseSingle := -1
+	noCloseBacktick := -1
+
+	for i < n {
+		ch := text[i]
+
+		// Rust raw strings & byte char literals
+		if isRust && (ch == 'r' || ch == 'b' || ch == 'c') {
+			if _, _, closeEnd, ok := matchRustRawStringSpan(text, i); ok {
+				writeMaskedInterior(&out, text[i:closeEnd])
+				i = closeEnd
+				continue
+			}
+			if ch == 'b' && i+1 < n && text[i+1] == '\'' && !prevIsIdentChar(text, i) {
+				if charEnd, ok := MatchRustCharLiteral(text, i+1); ok {
+					for k := i; k < charEnd; k++ {
+						out.WriteByte(' ')
+					}
+					i = charEnd
+					continue
+				}
+			}
+		}
+
+		// Lua long-bracket strings [===[ ... ]===]
+		if isLua && ch == '[' {
+			if bodyStart, eqCount, ok := matchLuaLongBracket(text, i); ok {
+				closeLen := 2 + eqCount
+				relEnd := findByteThenRun(text[bodyStart:], ']', '=', eqCount, ']', true)
+				if relEnd == -1 {
+					out.WriteString(text[i:bodyStart])
+					writeMaskedInterior(&out, text[bodyStart:])
+					break
+				}
+				end := bodyStart + relEnd
+				out.WriteString(text[i:bodyStart])
+				writeMaskedInterior(&out, text[bodyStart:end])
+				out.WriteString(text[end : end+closeLen])
+				i = end + closeLen
+				continue
+			}
+		}
+
+		// Rust char literals (skip lifetimes like 'a)
+		if isRust && ch == '\'' {
+			if charEnd, ok := MatchRustCharLiteral(text, i); ok {
+				out.WriteByte('\'')
+				for k := i + 1; k < charEnd-1; k++ {
+					out.WriteByte(' ')
+				}
+				out.WriteByte('\'')
+				i = charEnd
+				continue
+			}
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+
+		// Double-quoted strings
+		if ch == '"' {
+			if !isDoubled && i < noCloseDouble {
+				out.WriteByte(ch)
+				i++
+				continue
+			}
+			j := i + 1
+			closed := false
+			for j < n {
+				c := text[j]
+				if c == '\n' {
+					break
+				}
+				if isPS && c == '`' && j+1 < n && text[j+1] != '\n' {
+					j = nextRuneEnd(text, j+1)
+					continue
+				}
+				if isDoubled && c == '"' {
+					if j+1 < n && text[j+1] == '"' {
+						j += 2
+						continue
+					}
+					closed = true
+					break
+				}
+				if !isPS && !isDoubled && c == '\\' && j+1 < n && text[j+1] != '\n' {
+					j = nextRuneEnd(text, j+1)
+					continue
+				}
+				if c == '"' {
+					closed = true
+					break
+				}
+				j++
+			}
+			if closed {
+				out.WriteByte('"')
+				for k := i + 1; k < j; k++ {
+					out.WriteByte(' ')
+				}
+				out.WriteByte('"')
+				i = j + 1
+			} else {
+				if !isDoubled && j > noCloseDouble {
+					noCloseDouble = j
+				}
+				out.WriteByte(ch)
+				i++
+			}
+			continue
+		}
+
+		// Single-quoted strings (skip C++ digit separators like 1'000; VB ' is comment)
+		if ch == '\'' && style != "vb" {
+			if !isDoubled && !isPS && !isHash && !isLua {
+				if prevIsAlnum(text, i) {
+					out.WriteByte(ch)
+					i++
+					continue
+				}
+			}
+			if !(isDoubled || isPS) && i < noCloseSingle {
+				out.WriteByte(ch)
+				i++
+				continue
+			}
+			j := i + 1
+			closed := false
+			for j < n {
+				c := text[j]
+				if c == '\n' && style != "double_dash_sql" {
+					break
+				}
+				if (isDoubled || isPS) && c == '\'' {
+					if j+1 < n && text[j+1] == '\'' {
+						j += 2
+						continue
+					}
+					closed = true
+					break
+				}
+				if !isDoubled && !isPS && !isHash && c == '\\' && j+1 < n && text[j+1] != '\n' {
+					j = nextRuneEnd(text, j+1)
+					continue
+				}
+				if c == '\'' {
+					closed = true
+					break
+				}
+				j++
+			}
+			if closed {
+				out.WriteByte('\'')
+				writeMaskedInterior(&out, text[i+1:j])
+				out.WriteByte('\'')
+				i = j + 1
+			} else {
+				if !(isDoubled || isPS) && j > noCloseSingle {
+					noCloseSingle = j
+				}
+				out.WriteByte(ch)
+				i++
+			}
+			continue
+		}
+
+		// Backtick template/raw strings (JS/TS/Go/hash; NOT PowerShell escape char)
+		if ch == '`' && !isRust && !isPS && !isDoubled && !isLua {
+			if i < noCloseBacktick {
+				out.WriteByte(ch)
+				i++
+				continue
+			}
+			j := i + 1
+			closed := false
+			for j < n {
+				c := text[j]
+				if !rawBacktickStrings && c == '\\' && j+1 < n {
+					j = nextRuneEnd(text, j+1)
+					continue
+				}
+				if c == '`' {
+					closed = true
+					break
+				}
+				j++
+			}
+			if closed {
+				out.WriteByte('`')
+				writeMaskedInterior(&out, text[i+1:j])
+				out.WriteByte('`')
+				i = j + 1
+			} else {
+				if j > noCloseBacktick {
+					noCloseBacktick = j
+				}
+				out.WriteByte(ch)
+				i++
+			}
+			continue
+		}
+
+		out.WriteByte(ch)
+		i++
+	}
+
+	return out.String()
+}
+
+func containsWhitespace(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractDocRefsFromText(text, maskedText, style string, rawBacktickStrings bool) []string {
+	var refs []string
+	seen := make(map[string]bool)
+	add := func(ref string) {
+		if !seen[ref] {
+			seen[ref] = true
+			refs = append(refs, ref)
+		}
+	}
+
+	quoted := extractQuotedStrings(text, style, rawBacktickStrings)
+	for _, s := range quoted {
+		if LooksLikeDocRef(s) {
+			add(s)
+		}
+	}
+
+	// Detect path-join segment sequences like ("docs", "intent.md") or ("docs", "guides", "x.md")
+	const pathSeps = `/\`
+	if len(refs) == 0 && len(quoted) >= 2 {
+		for idx := 0; idx < len(quoted)-1; idx++ {
+			a := strings.TrimSpace(quoted[idx])
+			b := strings.TrimSpace(quoted[idx+1])
+			if a != "" && b != "" && !containsWhitespace(a) && !containsWhitespace(b) {
+				joined2 := strings.TrimRight(a, pathSeps) + "/" + strings.TrimLeft(b, pathSeps)
+				if LooksLikeDocRef(joined2) {
+					add(joined2)
+				}
+			}
+			if idx+2 < len(quoted) {
+				c := strings.TrimSpace(quoted[idx+2])
+				if a != "" && b != "" && c != "" &&
+					!containsWhitespace(a) && !containsWhitespace(b) && !containsWhitespace(c) {
+					joined3 := strings.TrimRight(a, pathSeps) + "/" + strings.Trim(b, pathSeps) + "/" + strings.TrimLeft(c, pathSeps)
+					if LooksLikeDocRef(joined3) {
+						add(joined3)
+					}
+				}
+			}
+		}
+	}
+
+	// Scan unquoted path tokens ONLY on quote-masked code text (excludes quoted English prose)
+	unquotedSource := maskedText
+	if unquotedSource == "" && text != "" {
+		unquotedSource = maskQuotedStrings(text, style, rawBacktickStrings)
+	}
+	for _, tok := range unquotedTokenRE.FindAllString(unquotedSource, -1) {
+		if strings.Contains(tok, ".md") && LooksLikeDocRef(tok) {
+			add(tok)
+		}
+	}
+
+	return refs
+}
+
+func findAssignmentSplitIndex(maskedLine string) (opStart, opEnd int, ok bool) {
+	i := 0
+	n := len(maskedLine)
+	for i < n {
+		ch := maskedLine[i]
+		if ch == ':' && i+1 < n && maskedLine[i+1] == '=' {
+			return i, i + 2, true
+		}
+		if ch == '<' && i+1 < n && maskedLine[i+1] == '-' {
+			return i, i + 2, true
+		}
+		if ch == '=' {
+			var prevCh, nextCh byte
+			if i > 0 {
+				prevCh = maskedLine[i-1]
+			}
+			if i+1 < n {
+				nextCh = maskedLine[i+1]
+			}
+			if !compoundAssignPrev[prevCh] &&
+				nextCh != '=' && nextCh != '>' &&
+				!(prevCh == '[' && nextCh == '[') &&
+				!(prevCh == ']' && nextCh == ']') {
+				return i, i + 1, true
+			}
+		}
+		i++
+	}
+	return 0, 0, false
+}
+
+func extractBinding(line, maskedLine string, spec DocReaderLangSpec, opStart, opEnd int, hasAssign bool) (varName, rhs, maskedRHS string, ok bool) {
+	if spec.CommentStyle == "cobol" {
+		if m := cobolValueRE.FindStringSubmatchIndex(maskedLine); m != nil {
+			return maskedLine[m[2]:m[3]], line[m[4]:m[5]], maskedLine[m[4]:m[5]], true
+		}
+	}
+
+	if !hasAssign {
+		return "", "", "", false
+	}
+	lhs := maskedLine[:opStart]
+	rhs = line[opEnd:]
+	maskedRHS = maskedLine[opEnd:]
+	if strings.ContainsAny(lhs, "(),") {
+		return "", "", "", false
+	}
+	// Strip type annotations like `let doc: PathBuf`, `val doc: String`, or `let doc: &'a str`
+	if colon := strings.IndexByte(lhs, ':'); colon >= 0 {
+		lhs = lhs[:colon]
+	}
+	lhsStripped := strings.TrimSpace(lhs)
+	if lhsStripped == "" {
+		return "", "", "", false
+	}
+	tokens := identRE.FindAllString(lhsStripped, -1)
+	if len(tokens) == 0 {
+		return "", "", "", false
+	}
+	if nonBindingKeywords[strings.ToLower(tokens[0])] {
+		return "", "", "", false
+	}
+	varName = tokens[len(tokens)-1]
+	if varName == "_" || nonBindingKeywords[strings.ToLower(varName)] {
+		return "", "", "", false
+	}
+	return varName, rhs, maskedRHS, true
+}
+
+func normalizeVar(name string, caseInsensitive bool) string {
+	if caseInsensitive {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+// extractInterpolationExprs extracts ${...}, $ident, #{...}, and \(...) interpolation
+// expressions from a quoted string in guaranteed O(len(s)) time with zero backtracking.
+func extractInterpolationExprs(s string) []string {
+	var exprs []string
+	n := len(s)
+	noCloseBrace := -1
+	noCloseParen := -1
+
+	for i := 0; i < n; {
+		ch := s[i]
+		// ${...}
+		if ch == '$' && i+1 < n && s[i+1] == '{' {
+			if i >= noCloseBrace {
+				j := i + 2
+				found := false
+				hitOpener := false
+				for j < n {
+					c := s[j]
+					if c == '\n' {
+						break
+					}
+					if c == '}' {
+						found = true
+						break
+					}
+					if c == '$' && j+1 < n && s[j+1] == '{' {
+						hitOpener = true
+						break
+					}
+					j++
+				}
+				if found && j > i+2 {
+					exprs = append(exprs, s[i:j+1])
+					i = j + 1
+					continue
+				}
+				if !found && !hitOpener && j > noCloseBrace {
+					noCloseBrace = j
+				}
+			}
+			i++
+			continue
+		}
+
+		// $ident
+		if ch == '$' && i+1 < n && (isASCIIAlpha(s[i+1]) || s[i+1] == '_') {
+			j := i + 2
+			for j < n && (isASCIIAlnum(s[j]) || s[j] == '_') {
+				j++
+			}
+			exprs = append(exprs, s[i:j])
+			i = j
+			continue
+		}
+
+		// #{...}
+		if ch == '#' && i+1 < n && s[i+1] == '{' {
+			if i >= noCloseBrace {
+				j := i + 2
+				found := false
+				hitOpener := false
+				for j < n {
+					c := s[j]
+					if c == '\n' {
+						break
+					}
+					if c == '}' {
+						found = true
+						break
+					}
+					if c == '#' && j+1 < n && s[j+1] == '{' {
+						hitOpener = true
+						break
+					}
+					j++
+				}
+				if found && j > i+2 {
+					exprs = append(exprs, s[i:j+1])
+					i = j + 1
+					continue
+				}
+				if !found && !hitOpener && j > noCloseBrace {
+					noCloseBrace = j
+				}
+			}
+			i++
+			continue
+		}
+
+		// \(...)
+		if ch == '\\' && i+1 < n && s[i+1] == '(' {
+			if i >= noCloseParen {
+				j := i + 2
+				found := false
+				hitOpener := false
+				for j < n {
+					c := s[j]
+					if c == '\n' {
+						break
+					}
+					if c == ')' {
+						found = true
+						break
+					}
+					if c == '\\' && j+1 < n && s[j+1] == '(' {
+						hitOpener = true
+						break
+					}
+					j++
+				}
+				if found && j > i+2 {
+					exprs = append(exprs, s[i:j+1])
+					i = j + 1
+					continue
+				}
+				if !found && !hitOpener && j > noCloseParen {
+					noCloseParen = j
+				}
+			}
+			i++
+			continue
+		}
+
+		i++
+	}
+	return exprs
+}
+
+func textUsesTemp(text, maskedText string, spec DocReaderLangSpec, tempVars map[string]bool) bool {
+	if universalTempPathRE.MatchString(text) {
+		return true
+	}
+	codeText := maskedText
+	if codeText == "" && text != "" {
+		codeText = maskQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings)
+	}
+	if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(codeText) {
+		return true
+	}
+	if len(tempVars) > 0 {
+		for _, tok := range identRE.FindAllString(codeText, -1) {
+			if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
+				return true
+			}
+		}
+	}
+	// Also inspect explicit string interpolation expressions (e.g. $dir, ${var.tmp_dir}, #{tmpdir})
+	for _, quotedVal := range extractQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings) {
+		if !strings.ContainsRune(quotedVal, '$') &&
+			!strings.Contains(quotedVal, "#{") &&
+			!strings.Contains(quotedVal, `\(`) {
+			continue
+		}
+		for _, expr := range extractInterpolationExprs(quotedVal) {
+			if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(expr) {
+				return true
+			}
+			if len(tempVars) > 0 {
+				for _, tok := range identRE.FindAllString(expr, -1) {
+					if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func findCallStart(maskedLine string, apiStart, minStart int) int {
+	pos := apiStart
+	if minStart > pos {
+		pos = minStart
+	}
+	if pos < len(maskedLine) && maskedLine[pos] == '.' {
+		// already at leading dot
+	} else {
+		scan := pos
+		for scan > minStart {
+			r, sz := utf8.DecodeLastRuneInString(maskedLine[:scan])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			scan -= sz
+		}
+		if scan <= minStart || maskedLine[scan-1] != '.' {
+			return pos
+		}
+		pos = scan
+	}
+
+	for pos > minStart {
+		b := maskedLine[pos-1]
+		if b < utf8.RuneSelf {
+			if isASCIIAlnum(b) || b == '_' || b == '.' || b == '?' || b == '!' {
+				pos--
+				continue
+			}
+			if b == ')' || b == ']' {
+				closeCh := b
+				var openCh byte = '('
+				if closeCh == ']' {
+					openCh = '['
+				}
+				depth := 1
+				j := pos - 2
+				for j >= minStart && depth > 0 {
+					c := maskedLine[j]
+					if c == closeCh {
+						depth++
+					} else if c == openCh {
+						depth--
+					}
+					j--
+				}
+				if depth == 0 {
+					pos = j + 1
+					continue
+				}
+				break
+			}
+			break
+		}
+		r, sz := utf8.DecodeLastRuneInString(maskedLine[:pos])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			pos -= sz
+			continue
+		}
+		break
+	}
+	return pos
+}
+
+// ScanLexerDocReadersSource scans in-memory source code of a file-I/O test file
+// for repository Markdown doc reads according to spec.
+func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) []DocReaderFinding {
+	source = normalizeTestSource(source)
+	stripped, err := StripCommentsPreservingLines(
+		source,
+		spec.CommentStyle,
+		spec.NestedBlockComments,
+		spec.RawBacktickStrings,
+	)
+	if err != nil {
+		return nil
+	}
+	lines := strings.Split(stripped, "\n")
+
+	tempVars := make(map[string]bool)
+	docVars := make(map[string]string)
+	var findings []DocReaderFinding
+	type dedupKey struct {
+		line int
+		ref  string
+	}
+	seen := make(map[dedupKey]bool)
+
+	total := len(lines)
+	for idx, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+
+		maskedLine := maskQuotedStrings(line, spec.CommentStyle, spec.RawBacktickStrings)
+		opStart, opEnd, hasAssign := findAssignmentSplitIndex(maskedLine)
+		rawVar, rhs, maskedRHS, hasBinding := extractBinding(line, maskedLine, spec, opStart, opEnd, hasAssign)
+
+		// 1. Check file-reading APIs FIRST against pre-assignment tempVars/docVars
+		//    (and up to 2 continuation lines if parens stay open) so self-shadowing
+		//    like `let doc = read_to_string(doc)` sees the prior binding before Step 2 updates it.
+		if apiStart, _, ok := spec.findReadAPI(maskedLine); ok {
+			minStart := 0
+			if hasAssign && opStart <= apiStart {
+				minStart = opEnd
+			}
+			callStart := findCallStart(maskedLine, apiStart, minStart)
+
+			window := line[callStart:]
+			maskedWindow := maskedLine[callStart:]
+			openCount := strings.Count(maskedWindow, "(")
+			closeCount := strings.Count(maskedWindow, ")")
+			if openCount > closeCount {
+				depth := openCount - closeCount
+				parts := []string{window}
+				maskedParts := []string{maskedWindow}
+				for lookahead := idx + 1; lookahead < idx+3 && lookahead < total; lookahead++ {
+					nxt := lines[lookahead]
+					maskedNxt := maskQuotedStrings(nxt, spec.CommentStyle, spec.RawBacktickStrings)
+					parts = append(parts, nxt)
+					maskedParts = append(maskedParts, maskedNxt)
+					depth += strings.Count(maskedNxt, "(") - strings.Count(maskedNxt, ")")
+					if depth <= 0 {
+						break
+					}
+				}
+				window = strings.Join(parts, " ")
+				maskedWindow = strings.Join(maskedParts, " ")
+			}
+
+			if !textUsesTemp(window, maskedWindow, spec, tempVars) {
+				matchedRefs := extractDocRefsFromText(window, maskedWindow, spec.CommentStyle, spec.RawBacktickStrings)
+				if len(matchedRefs) == 0 && len(docVars) > 0 {
+					for _, tok := range identRE.FindAllString(maskedWindow, -1) {
+						if ref, exists := docVars[normalizeVar(tok, spec.CaseInsensitive)]; exists {
+							matchedRefs = append(matchedRefs, ref)
+							break
+						}
+					}
+				}
+
+				lineno := idx + 1
+				for _, ref := range matchedRefs {
+					dk := dedupKey{line: lineno, ref: ref}
+					if !seen[dk] {
+						seen[dk] = true
+						findings = append(findings, DocReaderFinding{
+							File:     relFile,
+							TestName: "<module>",
+							Line:     lineno,
+							DocRef:   ref,
+							Language: spec.Language,
+						})
+					}
+				}
+			}
+		}
+
+		// 2. Track variable bindings (temp-anchored vars vs repo-doc vars) for subsequent lines
+		if hasBinding {
+			varKey := normalizeVar(rawVar, spec.CaseInsensitive)
+			if _, _, rhsIsRead := spec.findReadAPI(maskedRHS); rhsIsRead {
+				// File-read output is content/status, never a temp-dir or doc-path anchor
+				delete(tempVars, varKey)
+				delete(docVars, varKey)
+			} else if textUsesTemp(rhs, maskedRHS, spec, tempVars) {
+				tempVars[varKey] = true
+				delete(docVars, varKey)
+			} else {
+				rhsRefs := extractDocRefsFromText(rhs, maskedRHS, spec.CommentStyle, spec.RawBacktickStrings)
+				if len(rhsRefs) > 0 {
+					docVars[varKey] = rhsRefs[0]
+					delete(tempVars, varKey)
+				} else {
+					// Check if RHS copies an existing doc var (code identifiers only)
+					copiedRef := ""
+					foundCopied := false
+					if len(docVars) > 0 {
+						for _, tok := range identRE.FindAllString(maskedRHS, -1) {
+							if ref, exists := docVars[normalizeVar(tok, spec.CaseInsensitive)]; exists {
+								copiedRef = ref
+								foundCopied = true
+								break
+							}
+						}
+					}
+					if foundCopied {
+						docVars[varKey] = copiedRef
+						delete(tempVars, varKey)
+					} else {
+						delete(tempVars, varKey)
+						delete(docVars, varKey)
+					}
+				}
+			}
+		}
+	}
+
+	return findings
+}
+
+// ScanLexerDocReaders reads path safely (bounded, non-blocking, symlink-rejecting)
+// and scans it for repository Markdown doc reads according to spec.
+func ScanLexerDocReaders(path, relFile string, spec DocReaderLangSpec) ([]DocReaderFinding, error) {
+	source, err := ReadTestFileUTF8(path)
+	if err != nil {
+		return nil, err
+	}
+	return ScanLexerDocReadersSource(source, relFile, spec), nil
+}
+
+// DocReaderSpecs maps all 24 lexer-scanned file-I/O languages to their declarative specs.
+var DocReaderSpecs = map[string]DocReaderLangSpec{
+	"JS/TS/TSX": {
+		Language:     "JS/TS/TSX",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:readFileSync|readFile|openSync|createReadStream` +
+				`|readTextFileSync|readTextFile)\s*\(` +
+				`|\b(?:fs|fsPromises|promises|Deno)\.open\s*\(` +
+				`|\bBun\.file\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:mkdtemp(?:Sync)?|tmpdir|tmpDir|tempDir|temp_dir|tmp_dir|tmpPath|tmp_path)\b`,
+		),
+	},
+	"Go": {
+		Language:     "Go",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:os\.ReadFile|ioutil\.ReadFile|os\.Open|os\.OpenFile` +
+				`|fs\.ReadFile|bufio\.NewScanner)\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:TempDir|MkdirTemp|CreateTemp|TempFile|tmpDir|tempDir|tmp_dir|temp_dir)\b`,
+		),
+		RawBacktickStrings: true,
+	},
+	"Rust": {
+		Language:     "Rust",
+		CommentStyle: "rust_nested",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:fs::read_to_string|fs::read|File::open|OpenOptions::new` +
+				`|BufReader::new|include_str!|include_bytes!)\s*(?:\(|\.)`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:tempdir|TempDir|temp_dir|tmp_dir|NamedTempFile|TempPath|tempfile)\b`,
+		),
+		NestedBlockComments: true,
+	},
+	"Java": {
+		Language:     "Java",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:Files\.readString|Files\.readAllBytes|Files\.readAllLines|Files\.lines` +
+				`|Files\.newBufferedReader|Files\.newInputStream` +
+				`|new\s+FileReader|new\s+FileInputStream|new\s+Scanner)\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:tempDir|tmpDir|temp_dir|tmp_dir|TempDir` +
+				`|createTempDirectory|createTempFile|TemporaryFolder)\b`,
+		),
+	},
+	"Kotlin": {
+		Language:     "Kotlin",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:readText|readBytes|readLines|bufferedReader|inputStream` +
+				`|Files\.readString|Files\.readAllBytes|Files\.readAllLines` +
+				`|FileReader|FileInputStream)\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:tempDir|tmpDir|temp_dir|tmp_dir|TempDir|createTempDirectory|createTempFile)\b`,
+		),
+		NestedBlockComments: true,
+	},
+	"C#": {
+		Language:     "C#",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:File\.ReadAllText(?:Async)?|File\.ReadAllLines(?:Async)?` +
+				`|File\.ReadAllBytes(?:Async)?|File\.ReadLines|File\.OpenRead` +
+				`|File\.OpenText|File\.Open|StreamReader|FileStream)\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:GetTempPath|GetTempFileName|CreateTempSubdirectory` +
+				`|tempDir|tmpDir|temp_dir|tmp_dir)\b`,
+		),
+	},
+	"Swift": {
+		Language:     "Swift",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:String\s*\(\s*contentsOf|Data\s*\(\s*contentsOf` +
+				`|contentsOfFile|FileHandle\s*\(\s*forReading` +
+				`|FileManager\.default\.contents\s*\()`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:temporaryDirectory|NSTemporaryDirectory|tempDir|tmpDir|temp_dir|tmp_dir)\b`,
+		),
+		NestedBlockComments: true,
+	},
+	"PHP": {
+		Language:     "PHP",
+		CommentStyle: "php",
+		FindReadAPI:  findPHPReadAPI,
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:sys_get_temp_dir|tempnam|tmpfile|tempDir|tmpDir|temp_dir|tmp_dir)\b`,
+		),
+	},
+	"Zig": {
+		Language:     "Zig",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:readFileAlloc|readFile|openFile|openFileAbsolute)\s*\(|@embedFile\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:tmpDir|tempDir|tmp_dir|temp_dir|testing\.tmpDir)\b`,
+		),
+	},
+	"C/C++": {
+		Language:     "C/C++",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:fopen|fopen_s|freopen|open)\s*\(` +
+				`|\b(?:i?fstream|wi?fstream)\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*)?[({]`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:temp_directory_path|mkdtemp|mkstemp|tmpnam|tmpfile` +
+				`|tmp_dir|temp_dir|tmpDir|tempDir)\b`,
+		),
+	},
+	"Dart": {
+		Language:     "Dart",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:readAsString(?:Sync)?|readAsLines(?:Sync)?|readAsBytes(?:Sync)?` +
+				`|openRead|openSync|open)\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:createTemp(?:Sync)?|systemTemp|tempDir|tmpDir|temp_dir|tmp_dir)\b`,
+		),
+	},
+	"Gleam": {
+		Language:     "Gleam",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:simplifile\.read|simplifile\.read_bits|file\.read)\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:temp_dir|tmp_dir|tempDir|tmpDir|temporary)\b`,
+		),
+	},
+	"Elixir": {
+		Language:     "Elixir",
+		CommentStyle: "hash",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:File\.read!|File\.read|File\.open!|File\.open|File\.stream!)\s*(?:\(|\s)`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:System\.tmp_dir!?|tmp_dir|temp_dir)\b`,
+		),
+	},
+	"Scala": {
+		Language:     "Scala",
+		CommentStyle: "c_style",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:Source\.fromFile|Files\.readString|Files\.readAllBytes|Files\.readAllLines` +
+				`|os\.read|os\.read\.lines|FileReader|FileInputStream)\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:createTempDirectory|createTempFile|tempDir|tmpDir|temp_dir|tmp_dir|os\.temp\.dir)\b`,
+		),
+	},
+	"Ruby": {
+		Language:     "Ruby",
+		CommentStyle: "hash",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:File\.read|File\.readlines|File\.open|File\.foreach|IO\.read|IO\.readlines` +
+				`|Pathname\.new)\s*(?:\(|\s)|\.(?:read|readlines|binread)\b`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:Dir\.mktmpdir|Tempfile|tmpdir|tmp_dir|temp_dir|tempdir)\b`,
+		),
+	},
+	"Lua": {
+		Language:     "Lua",
+		CommentStyle: "double_dash_lua",
+		ReadAPIRE:    regexp.MustCompile(`\b(?:io\.open|io\.lines|io\.input)\s*\(`),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:os\.tmpname|tmp_dir|temp_dir|tmpDir|tempDir|tmpdir)\b`,
+		),
+	},
+	"Perl": {
+		Language:     "Perl",
+		CommentStyle: "hash",
+		FindReadAPI:  findPerlReadAPI,
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:tempdir|tempfile|File::Temp|tmp_dir|temp_dir|tmpdir)\b`,
+		),
+	},
+	"Bats": {
+		Language:     "Bats",
+		CommentStyle: "hash",
+		ReadAPIRE: regexp.MustCompile(
+			`(?:(?:^|[;|&(\s])(?:cat|head|tail|grep|egrep|fgrep|rg|awk|sed|wc|source)\s+` +
+				`|\$\(\s*<|(?:^|[;|&(\s])<\s+)`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:BATS_TEST_TMPDIR|BATS_FILE_TMPDIR|BATS_RUN_TMPDIR|BATS_TMPDIR` +
+				`|TMPDIR|mktemp|tmp_dir|temp_dir)\b`,
+		),
+	},
+	"PowerShell": {
+		Language:     "PowerShell",
+		CommentStyle: "powershell",
+		FindReadAPI:  findPowerShellReadAPI,
+		TempAnchorRE: regexp.MustCompile(
+			`(?i)(?:TestDrive:|TestRegistry:` +
+				`|\b(?:GetTempPath|New-TemporaryFile|tempDir|tmpDir|temp_dir|tmp_dir)\b)`,
+		),
+		CaseInsensitive: true,
+	},
+	"R": {
+		Language:     "R",
+		CommentStyle: "hash",
+		ReadAPIRE: regexp.MustCompile(
+			`\b(?:readLines|readChar|readBin|read\.table|read\.csv|read\.delim` +
+				`|read_file|read_lines|scan|file)\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`\b(?:tempdir|tempfile|local_tempdir|tmp_dir|temp_dir|tmpDir|tempDir)\b`,
+		),
+	},
+	"VB.NET": {
+		Language:     "VB.NET",
+		CommentStyle: "vb",
+		ReadAPIRE: regexp.MustCompile(
+			`(?i)\b(?:File\.ReadAllText(?:Async)?|File\.ReadAllLines(?:Async)?` +
+				`|File\.ReadAllBytes(?:Async)?|File\.ReadLines|File\.OpenRead` +
+				`|File\.OpenText|File\.Open|StreamReader|FileStream|ReadAllText)\s*\(`,
+		),
+		TempAnchorRE: regexp.MustCompile(
+			`(?i)\b(?:GetTempPath|GetTempFileName|CreateTempSubdirectory` +
+				`|tempDir|tmpDir|temp_dir|tmp_dir)\b`,
+		),
+		CaseInsensitive: true,
+	},
+	"SQL": {
+		Language:        "SQL",
+		CommentStyle:    "double_dash_sql",
+		FindReadAPI:     findSQLReadAPI,
+		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:tmp_dir|temp_dir|tmpDir|tempDir)\b|/tmp/`),
+		CaseInsensitive: true,
+	},
+	"COBOL": {
+		Language:        "COBOL",
+		CommentStyle:    "cobol",
+		ReadAPIRE:       regexp.MustCompile(`(?i)\b(?:ASSIGN\s+TO|OPEN\s+INPUT|OPEN\s+I-O)\b`),
+		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:TMP-DIR|TEMP-DIR|TMP_DIR|TEMP_DIR|TMPDIR)\b|/tmp/`),
+		CaseInsensitive: true,
+	},
+	"Terraform/OpenTofu": {
+		Language:     "Terraform/OpenTofu",
+		CommentStyle: "hcl",
+		ReadAPIRE:    regexp.MustCompile(`\b(?:file|filebase64|templatefile|fileset)\s*\(`),
+		TempAnchorRE: regexp.MustCompile(`\b(?:tmp_dir|temp_dir|tmpDir|tempDir|tmpdir)\b`),
+	},
+}
+
+// ScanSourceForDocReaders scans in-memory source code for langName and returns
+// all detected repository Markdown doc-reader findings. Returns nil for unknown
+// or non-lexer languages.
+func ScanSourceForDocReaders(source, langName, relFile string) []DocReaderFinding {
+	spec, ok := DocReaderSpecs[langName]
+	if !ok {
+		return nil
+	}
+	return ScanLexerDocReadersSource(source, relFile, spec)
+}
+
+// CheckFileForDocReaders reads path safely (bounded, non-blocking, symlink-rejecting)
+// and scans it for repository Markdown doc reads using langName's lexer spec.
+func CheckFileForDocReaders(path, langName, relFile string) ([]DocReaderFinding, error) {
+	spec, ok := DocReaderSpecs[langName]
+	if !ok {
+		return nil, fmt.Errorf("unsupported doc-reader language: %q", langName)
+	}
+	return ScanLexerDocReaders(path, relFile, spec)
+}
+
+// MakeLexerDocReaderChecker returns a bound LanguageAdapter.CheckDocReaders
+// function for langName.
+func MakeLexerDocReaderChecker(langName string) func(path, relFile string) ([]DocReaderFinding, error) {
+	spec, ok := DocReaderSpecs[langName]
+	if !ok {
+		return func(_, _ string) ([]DocReaderFinding, error) {
+			return nil, fmt.Errorf("unsupported doc-reader language: %q", langName)
+		}
+	}
+	return func(path, relFile string) ([]DocReaderFinding, error) {
+		return ScanLexerDocReaders(path, relFile, spec)
+	}
+}

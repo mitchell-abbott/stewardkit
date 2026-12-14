@@ -1,0 +1,2857 @@
+// Package sweepprep implements StewardKit's pre-sweep verification and frozen
+// review handoff bundle generator (`stewardkit sweep-prep` and
+// `stewardkit sweep-prep --baseline`) with 1:1 parity to StewardKit v0.9.0.
+package sweepprep
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/doctor"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
+)
+
+const (
+	maxSymlinkHops         = 40
+	maxAutoSymbols         = 20
+	maxGrepLinesPerQuery   = 25
+	maxGrepLineChars       = 512
+	maxGrepRawLineBytes    = 4096
+	grepQueryTimeout       = 15 * time.Second
+	maxInteractionRefBytes = 32_768
+	maxTestOutputBytes     = 16_384
+	maxSymbolLineLen       = 512
+	defaultTestTimeoutSec      = 300
+	defaultBaselineMaxByte     = 100_000
+	maxPEMCarry                = 63
+	syntheticPEMHeader         = "-----BEGIN " + "PRIVATE KEY-----\n"
+	syntheticPEMRedactedPrefix = "-----BEGIN " + "PRIVATE KEY----- (redacted)\n"
+)
+
+var (
+	oidHexRE     = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
+	hunkHeaderRE = regexp.MustCompile(`^@@\s+-[0-9,]+\s+\+[0-9,]+\s+@@\s*(.*)$`)
+	pemHeaderRE  = regexp.MustCompile(
+		`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`,
+	)
+	pemFooterRE = regexp.MustCompile(
+		`-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`,
+	)
+
+	// Strictly linear-time RE2 patterns (no backtracking).
+	symbolDeclPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`),
+		regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:class|interface|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)\b`),
+		regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`),
+		regexp.MustCompile(`^\s*(?:pub(?:\([^)]{0,64}\))?\s+)?(?:async\s+)?(?:fn|func)\s+(?:\([^)]{0,64}\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[(\[<]`),
+		regexp.MustCompile(`^\s*(?:export\s+)?(?:const|type)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[=:]`),
+	}
+
+	trivialSymbols = map[string]bool{
+		"main": true, "init": true, "setup": true, "teardown": true,
+		"data": true, "item": true, "items": true, "value": true, "values": true,
+		"result": true, "results": true, "config": true, "error": true, "errors": true,
+		"index": true, "args": true, "kwargs": true, "self": true,
+		"true": true, "false": true, "none": true, "null": true,
+		"test": true, "tests": true, "mock": true,
+		"path": true, "paths": true, "file": true, "files": true,
+		"line": true, "lines": true, "text": true, "name": true, "names": true,
+		"type": true, "kind": true, "mode": true, "opts": true, "info": true,
+		"list": true, "dict": true, "temp": true, "util": true, "utils": true,
+		"helper": true, "helpers": true, "default": true, "defaults": true,
+	}
+
+	nonExemptPolicyFilenames = map[string]bool{
+		".stewardkit.toml":       true,
+		".stewardkit.local.toml": true,
+	}
+)
+
+// SweepPrepError is returned when PrepareSweep or PrepareBaselineSweep cannot
+// validate git/config state, options, or write the handoff bundle safely.
+type SweepPrepError struct {
+	Msg string
+	Err error
+}
+
+func (e *SweepPrepError) Error() string {
+	return e.Msg
+}
+
+func (e *SweepPrepError) Unwrap() error {
+	return e.Err
+}
+
+// Bool returns a pointer to v for optional boolean option fields.
+func Bool(v bool) *bool { return &v }
+
+// String returns a pointer to v for optional string option fields.
+func String(v string) *string { return &v }
+
+// Int returns a pointer to v for optional integer option fields.
+func Int(v int) *int { return &v }
+
+// ChangedFile represents a single file changed between base_sha and head_sha.
+type ChangedFile struct {
+	Status  string  `json:"status"`
+	Path    string  `json:"path"`
+	OldPath *string `json:"old_path"`
+	Exempt  bool    `json:"-"`
+}
+
+// ChangedFileJSON is the exact JSON schema emitted for reviewable_files / exempt_files.
+type ChangedFileJSON struct {
+	Status  string  `json:"status"`
+	Path    string  `json:"path"`
+	OldPath *string `json:"old_path"`
+}
+
+// InteractionRef holds a bounded repo-wide git grep lookup bundled for read-only reviewers.
+type InteractionRef struct {
+	Query     string   `json:"query"`
+	Source    string   `json:"source"`
+	Matches   []string `json:"matches"`
+	Truncated bool     `json:"truncated"`
+	TimedOut  bool     `json:"timed_out"`
+}
+
+// TestRunResult captures the bounded outcome of an opt-in `--run-tests` execution.
+type TestRunResult struct {
+	Command       []string `json:"command"`
+	ExitCode      *int     `json:"exit_code"`
+	Passed        bool     `json:"passed"`
+	TimedOut      bool     `json:"timed_out"`
+	DurationSec   float64  `json:"duration_sec"`
+	OutputExcerpt string   `json:"output_excerpt"`
+	Truncated     bool     `json:"truncated"`
+}
+
+// PreCommitPriorFindings summarizes the active findings ledger for pre-commit
+// fix-verification triage (`stewardkit sweep-prep --pre-commit`).
+type PreCommitPriorFindings struct {
+	Exists                  bool                   `json:"exists"`
+	StorageMode             string                 `json:"storage_mode"`
+	File                    string                 `json:"file"`
+	OpenCount               int                    `json:"open_count"`
+	ClosedCount             int                    `json:"closed_count"`
+	OpenFollowupCount       int                    `json:"open_followup_count"`
+	DroppedCount            int                    `json:"dropped_count"`
+	FollowupCheckinRequired bool                   `json:"followup_checkin_required"`
+	MissingDropReasons      []string               `json:"missing_drop_reasons"`
+	Items                   []findings.FindingItem `json:"items"`
+}
+
+// SweepOptions configures PrepareSweep.
+// Nil AutoRefs, IncludeSkills, and IncludePrescreens default to true.
+// Nil TestTimeout defaults to 300 seconds.
+type SweepOptions struct {
+	BaseRef           *string
+	OutPath           *string
+	SkipChecks        bool
+	HomeDir           string
+	SkillsHome        string
+	DiskUsageFn       doctor.DiskUsageFunc
+	PrevSHA           *string
+	AllowProtected    bool
+	GrepPatterns      []string
+	AutoRefs          *bool
+	IncludeSkills     *bool
+	IncludePrescreens *bool
+	RunTests          bool
+	TestCmd           *string
+	TestTimeout       *int
+	PreCommit         bool
+}
+
+// SweepPrepReport is the structured result returned by PrepareSweep.
+// All slice fields are guaranteed non-nil so JSON serialization emits `[]`, never `null`.
+type SweepPrepReport struct {
+	OK                       bool
+	Mode                     string
+	RepoRoot                 string
+	GitToplevel              string
+	Branch                   string
+	BaseRef                  string
+	BaseSHA                  string
+	HeadSHA                  string
+	MergeBase                *string
+	Dirty                    bool
+	DirtyFiles               []string
+	Checks                   []checks.CheckResult
+	ReviewableFiles          []ChangedFile
+	ExemptFiles              []ChangedFile
+	DiffStat                 string
+	DiffText                 string
+	DiffBytes                int
+	ZeroChangeExit           bool
+	BundleMarkdown           string
+	BundlePath               *string
+	PrevSHA                  *string
+	IncrementalDiffStat      string
+	IncrementalDiffText      string
+	IncrementalDiffBytes     int
+	SecurityAuditEnabled     bool
+	SecurityAuditRequired    bool
+	SecurityTriggers         []skills.SecurityTrigger
+	PerformanceAuditEnabled  bool
+	PerformanceAuditRequired bool
+	PerformanceTriggers      []skills.PerformanceTrigger
+	PerformanceDomains       []string
+	InteractionRefs          []InteractionRef
+	SpecialistRouting        *skills.DiffSkillRouting
+	TestResult               *TestRunResult
+	PrescreenFindings        []prescreens.PrescreenFinding
+	OrchestrationMode        string
+	PreCommit                bool
+	PriorFindings            *PreCommitPriorFindings
+}
+
+// SweepPrepJSONPayload is the exact snake_case JSON schema emitted by `stewardkit sweep-prep --json`.
+type SweepPrepJSONPayload struct {
+	OK                       bool                          `json:"ok"`
+	Mode                     string                        `json:"mode"`
+	OrchestrationMode        string                        `json:"orchestration_mode"`
+	Repo                     string                        `json:"repo"`
+	GitToplevel              string                        `json:"git_toplevel"`
+	Branch                   string                        `json:"branch"`
+	BaseRef                  string                        `json:"base_ref"`
+	BaseSHA                  string                        `json:"base_sha"`
+	HeadSHA                  string                        `json:"head_sha"`
+	MergeBase                *string                       `json:"merge_base"`
+	PrevSHA                  *string                       `json:"prev_sha"`
+	Dirty                    bool                          `json:"dirty"`
+	DirtyFiles               []string                      `json:"dirty_files"`
+	Checks                   []checks.CheckResult          `json:"checks"`
+	ReviewableFiles          []ChangedFileJSON             `json:"reviewable_files"`
+	ExemptFiles              []ChangedFileJSON             `json:"exempt_files"`
+	DiffStat                 string                        `json:"diff_stat"`
+	DiffBytes                int                           `json:"diff_bytes"`
+	IncrementalDiffStat      string                        `json:"incremental_diff_stat"`
+	IncrementalDiffBytes     int                           `json:"incremental_diff_bytes"`
+	SecurityAuditEnabled     bool                          `json:"security_audit_enabled"`
+	SecurityAuditRequired    bool                          `json:"security_audit_required"`
+	SecurityTriggers         []skills.SecurityTrigger      `json:"security_triggers"`
+	PerformanceAuditEnabled  bool                          `json:"performance_audit_enabled"`
+	PerformanceAuditRequired bool                          `json:"performance_audit_required"`
+	PerformanceDomains       []string                      `json:"performance_domains"`
+	PerformanceTriggers      []skills.PerformanceTrigger   `json:"performance_triggers"`
+	InteractionRefs          []InteractionRef              `json:"interaction_refs"`
+	SpecialistRouting        *skills.DiffSkillRoutingJSON  `json:"specialist_routing"`
+	TestResult               *TestRunResult                `json:"test_result"`
+	PrescreenFindings        []prescreens.PrescreenFinding `json:"prescreen_findings"`
+	ZeroChangeExit           bool                          `json:"zero_change_exit"`
+	BundlePath               *string                       `json:"bundle_path"`
+	PreCommit                bool                          `json:"pre_commit,omitempty"`
+	PriorFindings            *PreCommitPriorFindings       `json:"prior_findings,omitempty"`
+}
+
+// ToJSONPayload returns the exact JSON payload matching Python `stewardkit sweep-prep --json`,
+// applying mandatory defense-in-depth secret redaction across interaction_refs, test_result,
+// and prescreen_findings.
+func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
+	dirtyOut := nonNilStrings(r.DirtyFiles)
+	checksOut := make([]checks.CheckResult, len(r.Checks))
+	for i, c := range r.Checks {
+		c.Detail = prescreens.RedactSecretsInText(c.Detail)
+		checksOut[i] = c
+	}
+
+	revOut := make([]ChangedFileJSON, len(r.ReviewableFiles))
+	for i, cf := range r.ReviewableFiles {
+		revOut[i] = ChangedFileJSON{Status: cf.Status, Path: cf.Path, OldPath: cloneStrPtr(cf.OldPath)}
+	}
+	exOut := make([]ChangedFileJSON, len(r.ExemptFiles))
+	for i, cf := range r.ExemptFiles {
+		exOut[i] = ChangedFileJSON{Status: cf.Status, Path: cf.Path, OldPath: cloneStrPtr(cf.OldPath)}
+	}
+
+	secOut := cloneSecurityTriggers(r.SecurityTriggers)
+	perfOut := clonePerformanceTriggers(r.PerformanceTriggers)
+	perfDomainsOut := nonNilStrings(r.PerformanceDomains)
+
+	refsOut := make([]InteractionRef, len(r.InteractionRefs))
+	for i, ref := range r.InteractionRefs {
+		matches := make([]string, len(ref.Matches))
+		for j, m := range ref.Matches {
+			matches[j] = prescreens.RedactSecretsInText(m)
+		}
+		refsOut[i] = InteractionRef{
+			Query:     prescreens.RedactSecretsInText(ref.Query),
+			Source:    ref.Source,
+			Matches:   matches,
+			Truncated: ref.Truncated,
+			TimedOut:  ref.TimedOut,
+		}
+	}
+
+	var srOut *skills.DiffSkillRoutingJSON
+	if r.SpecialistRouting != nil {
+		j := r.SpecialistRouting.ToRoutingJSON()
+		srOut = &j
+	}
+
+	var testOut *TestRunResult
+	if r.TestResult != nil {
+		testOut = redactTestRunResult(r.TestResult)
+	}
+
+	psOut := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
+	for i, pf := range r.PrescreenFindings {
+		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
+		psOut[i] = pf
+	}
+
+	var priorOut *PreCommitPriorFindings
+	if r.PriorFindings != nil {
+		priorOut = cloneAndRedactPriorFindings(r.PriorFindings)
+	}
+
+	return SweepPrepJSONPayload{
+		OK:                       r.OK,
+		Mode:                     r.Mode,
+		OrchestrationMode:        r.OrchestrationMode,
+		Repo:                     r.RepoRoot,
+		GitToplevel:              r.GitToplevel,
+		Branch:                   r.Branch,
+		BaseRef:                  r.BaseRef,
+		BaseSHA:                  r.BaseSHA,
+		HeadSHA:                  r.HeadSHA,
+		MergeBase:                cloneStrPtr(r.MergeBase),
+		PrevSHA:                  cloneStrPtr(r.PrevSHA),
+		Dirty:                    r.Dirty,
+		DirtyFiles:               dirtyOut,
+		Checks:                   checksOut,
+		ReviewableFiles:          revOut,
+		ExemptFiles:              exOut,
+		DiffStat:                 prescreens.RedactSecretsInText(r.DiffStat),
+		DiffBytes:                r.DiffBytes,
+		IncrementalDiffStat:      prescreens.RedactSecretsInText(r.IncrementalDiffStat),
+		IncrementalDiffBytes:     r.IncrementalDiffBytes,
+		SecurityAuditEnabled:     r.SecurityAuditEnabled,
+		SecurityAuditRequired:    r.SecurityAuditRequired,
+		SecurityTriggers:         secOut,
+		PerformanceAuditEnabled:  r.PerformanceAuditEnabled,
+		PerformanceAuditRequired: r.PerformanceAuditRequired,
+		PerformanceDomains:       perfDomainsOut,
+		PerformanceTriggers:      perfOut,
+		InteractionRefs:          refsOut,
+		SpecialistRouting:        srOut,
+		TestResult:               testOut,
+		PrescreenFindings:        psOut,
+		ZeroChangeExit:           r.ZeroChangeExit,
+		BundlePath:               cloneStrPtr(r.BundlePath),
+		PreCommit:                r.PreCommit,
+		PriorFindings:            priorOut,
+	}
+}
+
+func redactFindingItem(item findings.FindingItem) findings.FindingItem {
+	item.ID = prescreens.RedactSecretsInText(item.ID)
+	item.Triage = prescreens.RedactSecretsInText(item.Triage)
+	item.Bar = prescreens.RedactSecretsInText(item.Bar)
+	item.Status = prescreens.RedactSecretsInText(item.Status)
+	item.Summary = prescreens.RedactSecretsInText(item.Summary)
+	item.Category = prescreens.RedactSecretsInText(item.Category)
+	return item
+}
+
+func redactStringSlice(src []string) []string {
+	out := make([]string, len(src))
+	for i, s := range src {
+		out[i] = prescreens.RedactSecretsInText(s)
+	}
+	return out
+}
+
+func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFindings {
+	if src == nil {
+		return nil
+	}
+	items := make([]findings.FindingItem, len(src.Items))
+	for i, item := range src.Items {
+		items[i] = redactFindingItem(item)
+	}
+	return &PreCommitPriorFindings{
+		Exists:                  src.Exists,
+		StorageMode:             src.StorageMode,
+		File:                    src.File,
+		OpenCount:               src.OpenCount,
+		ClosedCount:             src.ClosedCount,
+		OpenFollowupCount:       src.OpenFollowupCount,
+		DroppedCount:            src.DroppedCount,
+		FollowupCheckinRequired: src.FollowupCheckinRequired,
+		MissingDropReasons:      redactStringSlice(src.MissingDropReasons),
+		Items:                   items,
+	}
+}
+
+func redactTestRunResult(tr *TestRunResult) *TestRunResult {
+	cmd := make([]string, len(tr.Command))
+	for i, arg := range tr.Command {
+		cmd[i] = prescreens.SanitizeSubprocessErrorText(arg)
+	}
+	var ec *int
+	if tr.ExitCode != nil {
+		v := *tr.ExitCode
+		ec = &v
+	}
+	return &TestRunResult{
+		Command:       cmd,
+		ExitCode:      ec,
+		Passed:        tr.Passed,
+		TimedOut:      tr.TimedOut,
+		DurationSec:   tr.DurationSec,
+		OutputExcerpt: prescreens.SanitizeSubprocessErrorText(tr.OutputExcerpt),
+		Truncated:     tr.Truncated,
+	}
+}
+
+func nonNilStrings(s []string) []string {
+	out := make([]string, len(s))
+	copy(out, s)
+	return out
+}
+
+func cloneStrPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneSecurityTriggers(src []skills.SecurityTrigger) []skills.SecurityTrigger {
+	out := make([]skills.SecurityTrigger, len(src))
+	for i, t := range src {
+		out[i] = skills.SecurityTrigger{
+			Category: t.Category,
+			Path:     t.Path,
+			Reasons:  nonNilStrings(t.Reasons),
+		}
+	}
+	return out
+}
+
+func clonePerformanceTriggers(src []skills.PerformanceTrigger) []skills.PerformanceTrigger {
+	out := make([]skills.PerformanceTrigger, len(src))
+	for i, t := range src {
+		out[i] = skills.PerformanceTrigger{
+			Category: t.Category,
+			Path:     t.Path,
+			Reasons:  nonNilStrings(t.Reasons),
+		}
+	}
+	return out
+}
+
+func validateBaseRef(ref, label string) (string, error) {
+	if ref == "" {
+		return "", &SweepPrepError{Msg: fmt.Sprintf("%s must be a non-empty git ref", label)}
+	}
+	if strings.HasPrefix(ref, "-") {
+		return "", &SweepPrepError{
+			Msg: fmt.Sprintf("invalid %s %s: must not start with '-'", label, checkbar.PythonReprString(ref)),
+		}
+	}
+	for _, r := range ref {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7F {
+			return "", &SweepPrepError{
+				Msg: fmt.Sprintf("invalid %s %s: must not contain whitespace or control characters", label, checkbar.PythonReprString(ref)),
+			}
+		}
+	}
+	return ref, nil
+}
+
+func isGitIgnorecase(ctx context.Context, gitToplevel string) bool {
+	res, err := gitutil.RunGit(ctx, gitToplevel, "config", "--bool", "--get", "core.ignorecase")
+	if err != nil {
+		return runtime.GOOS == "windows"
+	}
+	switch strings.ToLower(strings.TrimSpace(res.Stdout)) {
+	case "true":
+		return true
+	case "false":
+		return false
+	default:
+		return runtime.GOOS == "windows"
+	}
+}
+
+func resolveRepoAndGitRoot(ctx context.Context, repoRoot string) (root, gitToplevel, repoSubpath, scope string, err error) {
+	expandedRepo, err := config.ExpandUser(repoRoot)
+	if err != nil {
+		return "", "", "", "", &SweepPrepError{
+			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
+			Err: err,
+		}
+	}
+	root, err = fsutil.ResolvePathStrictCycles(expandedRepo)
+	if err != nil {
+		return "", "", "", "", &SweepPrepError{
+			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
+			Err: err,
+		}
+	}
+	info, statErr := os.Stat(root)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", "", "", "", &SweepPrepError{
+				Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot),
+				Err: statErr,
+			}
+		}
+		return "", "", "", "", &SweepPrepError{
+			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr),
+			Err: statErr,
+		}
+	}
+	if !info.IsDir() {
+		return "", "", "", "", &SweepPrepError{
+			Msg: fmt.Sprintf("repository path is not a directory: %s", root),
+		}
+	}
+
+	topRes, topErr := gitutil.RunGit(ctx, root, "rev-parse", "--show-toplevel")
+	if topErr != nil || strings.TrimSpace(topRes.Stdout) == "" {
+		return "", "", "", "", &SweepPrepError{Msg: "not a git repository", Err: topErr}
+	}
+	toplevelStr := strings.TrimSpace(topRes.Stdout)
+	gitToplevel, err = fsutil.ResolvePathStrictCycles(toplevelStr)
+	if err != nil {
+		return "", "", "", "", &SweepPrepError{
+			Msg: fmt.Sprintf("unable to resolve git toplevel %s: %v", toplevelStr, err),
+			Err: err,
+		}
+	}
+
+	relSub, err := filepath.Rel(gitToplevel, root)
+	if err != nil || relSub == ".." || strings.HasPrefix(relSub, ".."+string(os.PathSeparator)) || filepath.IsAbs(relSub) {
+		return "", "", "", "", &SweepPrepError{
+			Msg: fmt.Sprintf("repository path %s is outside git worktree %s", root, gitToplevel),
+			Err: err,
+		}
+	}
+	if relSub == "." {
+		repoSubpath = ""
+		scope = "."
+	} else {
+		repoSubpath = filepath.ToSlash(relSub)
+		scope = ":(literal)" + repoSubpath
+	}
+	return root, gitToplevel, repoSubpath, scope, nil
+}
+
+func resolveOptionalHomeDir(homeDir string) (string, error) {
+	if homeDir == "" {
+		return "", nil
+	}
+	expanded, err := config.ExpandUser(homeDir)
+	if err != nil {
+		return "", &SweepPrepError{
+			Msg: fmt.Sprintf("unable to resolve home directory %s: %v", homeDir, err),
+			Err: err,
+		}
+	}
+	resolved, err := fsutil.ResolvePathStrictCycles(expanded)
+	if err != nil {
+		return "", &SweepPrepError{
+			Msg: fmt.Sprintf("unable to resolve home directory %s: %v", homeDir, err),
+			Err: err,
+		}
+	}
+	return resolved, nil
+}
+
+type porcelainEntry struct {
+	xy             string
+	gitPath        string
+	oldGitPath     string
+	isRenameOrCopy bool
+}
+
+func parsePorcelainEntries(raw string) []porcelainEntry {
+	if raw == "" {
+		return nil
+	}
+	var entries []porcelainEntry
+	rest := raw
+	nextToken := func() (string, bool) {
+		if len(rest) == 0 {
+			return "", false
+		}
+		if nul := strings.IndexByte(rest, 0); nul >= 0 {
+			tok := rest[:nul]
+			rest = rest[nul+1:]
+			return tok, true
+		}
+		tok := rest
+		rest = ""
+		return tok, true
+	}
+	for {
+		entry, ok := nextToken()
+		if !ok {
+			break
+		}
+		if len(entry) < 4 {
+			continue
+		}
+		xy := entry[:2]
+		gitPath := entry[3:]
+		isRC := strings.ContainsAny(xy, "RC")
+		var oldGitPath string
+		if isRC {
+			if oldTok, hasOld := nextToken(); hasOld {
+				oldGitPath = oldTok
+			}
+		}
+		entries = append(entries, porcelainEntry{
+			xy:             xy,
+			gitPath:        gitPath,
+			oldGitPath:     oldGitPath,
+			isRenameOrCopy: isRC,
+		})
+	}
+	return entries
+}
+
+func dirtyFilesFromPorcelain(entries []porcelainEntry, repoSubpath string, caseInsensitive bool) []string {
+	dirty := make([]string, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		rel, _ := prescreens.ToRepoRel(e.gitPath, repoSubpath, caseInsensitive)
+		if rel != "" && !seen[rel] {
+			seen[rel] = true
+			dirty = append(dirty, rel)
+		}
+	}
+	return dirty
+}
+
+func parsePorcelainZ(raw, repoSubpath string, caseInsensitive bool) []string {
+	return dirtyFilesFromPorcelain(parsePorcelainEntries(raw), repoSubpath, caseInsensitive)
+}
+
+func parseDiffNameStatusZ(
+	raw string,
+	repoSubpath string,
+	exemptPatterns []string,
+	caseInsensitive bool,
+) (reviewable, exempt []ChangedFile, exemptGitPaths []string) {
+	tokens := strings.Split(raw, "\x00")
+	reviewable = make([]ChangedFile, 0)
+	exempt = make([]ChangedFile, 0)
+	reviewableGitPaths := make(map[string]bool)
+	var exemptGitCandidates []string
+
+	idx := 0
+	total := len(tokens)
+	for idx < total {
+		status := tokens[idx]
+		idx++
+		if status == "" {
+			continue
+		}
+		if status[0] == 'R' || status[0] == 'C' {
+			if idx+1 >= total {
+				break
+			}
+			oldGit := tokens[idx]
+			newGit := tokens[idx+1]
+			idx += 2
+			oldRel, oldInside := prescreens.ToRepoRel(oldGit, repoSubpath, caseInsensitive)
+			newRel, newInside := prescreens.ToRepoRel(newGit, repoSubpath, caseInsensitive)
+			isExempt := oldInside && newInside &&
+				prescreens.IsPathExempt(oldRel, exemptPatterns) &&
+				prescreens.IsPathExempt(newRel, exemptPatterns)
+			oldCopy := oldRel
+			cf := ChangedFile{Status: status, Path: newRel, OldPath: &oldCopy, Exempt: isExempt}
+			if isExempt {
+				exempt = append(exempt, cf)
+				exemptGitCandidates = append(exemptGitCandidates, oldGit, newGit)
+			} else {
+				reviewable = append(reviewable, cf)
+				reviewableGitPaths[oldGit] = true
+				reviewableGitPaths[newGit] = true
+			}
+		} else {
+			if idx >= total {
+				break
+			}
+			gitPath := tokens[idx]
+			idx++
+			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+			isExempt := inside && prescreens.IsPathExempt(rel, exemptPatterns)
+			cf := ChangedFile{Status: status, Path: rel, OldPath: nil, Exempt: isExempt}
+			if isExempt {
+				exempt = append(exempt, cf)
+				exemptGitCandidates = append(exemptGitCandidates, gitPath)
+			} else {
+				reviewable = append(reviewable, cf)
+				reviewableGitPaths[gitPath] = true
+			}
+		}
+	}
+
+	seenExempt := make(map[string]bool)
+	for _, p := range exemptGitCandidates {
+		if !reviewableGitPaths[p] && !seenExempt[p] {
+			seenExempt[p] = true
+			exemptGitPaths = append(exemptGitPaths, p)
+		}
+	}
+	return reviewable, exempt, exemptGitPaths
+}
+
+func runPreSweepChecks(
+	ctx context.Context,
+	repoRoot string,
+	cfg *config.Config,
+	branch string,
+	effectiveBase string,
+	dirty bool,
+	dirtyFiles []string,
+	allowProtected bool,
+	diskUsageFn doctor.DiskUsageFunc,
+	baselineMode bool,
+	explicitBaseRef *string,
+) ([]checks.CheckResult, error) {
+	results := make([]checks.CheckResult, 0, 8)
+	results = append(results, doctor.CheckDiskSpaceWithOptions(repoRoot, cfg, nil, diskUsageFn))
+
+	if cfg.Mode == config.ModeProject {
+		sharedCfg, err := config.Load(ctx, repoRoot, config.LoadOptions{
+			DisableLocal: true,
+			DisableUser:  true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, doctor.CheckRepoSync(ctx, repoRoot, sharedCfg))
+		if cfg.Bar.RequireTestsDocParity {
+			results = append(results, doctor.CheckTestsParity(ctx, repoRoot, cfg))
+		} else {
+			results = append(results, doctor.CheckDocReaders(ctx, repoRoot, cfg))
+		}
+	} else {
+		results = append(results, checks.CheckResult{
+			Name:   "repo_sync",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("skipped (global mode \u2014 no %s)", config.ConfigFilename),
+		})
+		results = append(results, doctor.CheckDocReaders(ctx, repoRoot, cfg))
+	}
+
+	results = append(results, doctor.CheckGitHygiene(ctx, repoRoot, cfg))
+
+	var protBaseRef *string
+	if baselineMode {
+		protBaseRef = explicitBaseRef
+	} else {
+		b := effectiveBase
+		protBaseRef = &b
+	}
+	protCheck, err := checkbar.CheckProtectedFilesGate(ctx, repoRoot, cfg, allowProtected, protBaseRef)
+	if err != nil {
+		var cbErr *checkbar.CheckBarError
+		if errors.As(err, &cbErr) {
+			return nil, &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
+		}
+		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
+	}
+	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
+	results = append(results, protCheck, figCheck)
+
+	if !dirty {
+		results = append(results, checks.CheckResult{
+			Name:   "working_tree",
+			Status: checks.StatusPass,
+			Detail: "working tree is clean",
+		})
+	} else {
+		results = append(results, checks.CheckResult{
+			Name:   "working_tree",
+			Status: checks.StatusWarn,
+			Detail: fmt.Sprintf("%d uncommitted/untracked path(s) \u2014 checkpoint-commit before freezing review", len(dirtyFiles)),
+		})
+	}
+
+	if baselineMode {
+		label := fmt.Sprintf("branch '%s'", branch)
+		if branch == "HEAD" {
+			label = "detached HEAD"
+		}
+		results = append(results, checks.CheckResult{
+			Name:   "branch_target",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("baseline sweep valid on %s", label),
+		})
+	} else {
+		normalizedBase, normErr := gitutil.NormalizeBaseBranchName(ctx, repoRoot, effectiveBase)
+		if normErr != nil || normalizedBase == "" {
+			normalizedBase = effectiveBase
+		}
+		if branch != "HEAD" && (branch == normalizedBase || branch == cfg.Git.DefaultBranch) {
+			results = append(results, checks.CheckResult{
+				Name:   "branch_target",
+				Status: checks.StatusWarn,
+				Detail: fmt.Sprintf("currently on base/default branch '%s' \u2014 work on a feature branch", branch),
+			})
+		} else {
+			branchLabel := fmt.Sprintf("feature branch '%s'", branch)
+			if branch == "HEAD" {
+				branchLabel = "detached HEAD"
+			}
+			results = append(results, checks.CheckResult{
+				Name:   "branch_target",
+				Status: checks.StatusPass,
+				Detail: fmt.Sprintf("%s against '%s'", branchLabel, effectiveBase),
+			})
+		}
+	}
+
+	return results, nil
+}
+
+func isNontrivialSymbol(name string) bool {
+	if len(name) < 4 {
+		return false
+	}
+	if strings.HasPrefix(name, "__") && strings.HasSuffix(name, "__") {
+		return false
+	}
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "test_") || strings.HasPrefix(name, "Test") {
+		return false
+	}
+	stripped := strings.TrimLeft(name, "_")
+	if len(stripped) < 4 {
+		return false
+	}
+	if trivialSymbols[strings.ToLower(stripped)] {
+		return false
+	}
+	return true
+}
+
+func truncateRunes(s string, maxRunes int) (string, bool) {
+	if maxRunes <= 0 {
+		return "", len(s) > 0
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i], true
+		}
+		count++
+	}
+	return s, false
+}
+
+func extractSymbolFromCodeLine(line string) string {
+	snippet, _ := truncateRunes(line, maxSymbolLineLen)
+	for _, pat := range symbolDeclPatterns {
+		m := pat.FindStringSubmatch(snippet)
+		if len(m) >= 2 && m[1] != "" {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+func extractChangedSymbols(diffText string, maxSymbols int) []string {
+	if diffText == "" || maxSymbols <= 0 {
+		return nil
+	}
+	symbols := make([]string, 0)
+	seen := make(map[string]bool)
+
+	record := func(candidate string) bool {
+		if candidate == "" || seen[candidate] || !isNontrivialSymbol(candidate) {
+			return false
+		}
+		seen[candidate] = true
+		symbols = append(symbols, candidate)
+		return len(symbols) >= maxSymbols
+	}
+
+	inHunk := false
+	rest := diffText
+	for len(rest) > 0 {
+		var rawLine string
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rawLine = rest[:nl]
+			rest = rest[nl+1:]
+		} else {
+			rawLine = rest
+			rest = ""
+		}
+		rawLine = strings.TrimSuffix(rawLine, "\r")
+		if strings.HasPrefix(rawLine, "diff --git ") {
+			inHunk = false
+			continue
+		}
+		if strings.HasPrefix(rawLine, "@@ ") {
+			inHunk = true
+			snippet, _ := truncateRunes(rawLine, maxSymbolLineLen)
+			if hm := hunkHeaderRE.FindStringSubmatch(snippet); len(hm) >= 2 {
+				ctxLine := strings.TrimSpace(hm[1])
+				if ctxLine != "" && record(extractSymbolFromCodeLine(ctxLine)) {
+					return symbols
+				}
+			}
+			continue
+		}
+		if !inHunk {
+			continue
+		}
+		if strings.HasPrefix(rawLine, "+") || strings.HasPrefix(rawLine, "-") {
+			if record(extractSymbolFromCodeLine(rawLine[1:])) {
+				return symbols
+			}
+		}
+	}
+	return symbols
+}
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, bool, error) {
+	var buf []byte
+	exceeded := false
+	hasNUL := false
+	for {
+		frag, isPrefix, err := r.ReadLine()
+		if err != nil {
+			if len(buf) == 0 && len(frag) == 0 {
+				return nil, false, false, err
+			}
+			if len(frag) > 0 {
+				if !hasNUL && bytes.IndexByte(frag, 0) >= 0 {
+					hasNUL = true
+				}
+				if len(buf) < maxBytes {
+					take := maxBytes - len(buf)
+					if len(frag) > take {
+						buf = append(buf, frag[:take]...)
+						exceeded = true
+					} else {
+						buf = append(buf, frag...)
+					}
+				} else {
+					exceeded = true
+				}
+			}
+			return buf, exceeded, hasNUL, nil
+		}
+		if !hasNUL && bytes.IndexByte(frag, 0) >= 0 {
+			hasNUL = true
+		}
+		if len(buf) < maxBytes {
+			take := maxBytes - len(buf)
+			if len(frag) > take {
+				buf = append(buf, frag[:take]...)
+				exceeded = true
+			} else {
+				buf = append(buf, frag...)
+			}
+		} else if len(frag) > 0 {
+			exceeded = true
+		}
+		if !isPrefix {
+			return buf, exceeded, hasNUL, nil
+		}
+	}
+}
+
+func cleanGitEnv() []string {
+	raw := os.Environ()
+	env := make([]string, 0, len(raw)+1)
+	for _, entry := range raw {
+		if key, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(key, "GIT_TERMINAL_PROMPT") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env, "GIT_TERMINAL_PROMPT=0")
+}
+
+func decodeUTF8Replace(b []byte) string {
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	return strings.ToValidUTF8(string(b), "\uFFFD")
+}
+
+func collectInteractionRefs(
+	ctx context.Context,
+	gitToplevel string,
+	headSHA string,
+	scope string,
+	repoSubpath string,
+	exemptPatterns []string,
+	caseInsensitive bool,
+	diffText string,
+	grepPatterns []string,
+	autoRefs bool,
+) ([]InteractionRef, error) {
+	return collectInteractionRefsWithFilter(
+		ctx,
+		gitToplevel,
+		headSHA,
+		scope,
+		repoSubpath,
+		exemptPatterns,
+		nil,
+		caseInsensitive,
+		diffText,
+		grepPatterns,
+		autoRefs,
+	)
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGrepOutputStream(
+	r io.Reader,
+	headPrefix string,
+	repoSubpath string,
+	caseInsensitive bool,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
+	exemptPatterns []string,
+	querySource string,
+	maxLines int,
+	remainingBytes int,
+) ([]string, int, bool, bool) {
+	matchedLines := make([]string, 0)
+	truncated := false
+	stoppedEarly := false
+	inMultilinePath := false
+	var (
+		lastGitPath  string
+		lastRel      string
+		lastAllowed  bool
+		lastHasCache bool
+	)
+
+	reader := bufio.NewReaderSize(r, maxGrepRawLineBytes)
+	for {
+		rawLineBytes, lineExceeded, hasNUL, rerr := readBoundedLine(reader, maxGrepRawLineBytes)
+		if rerr != nil {
+			break
+		}
+		if inMultilinePath {
+			if hasNUL {
+				inMultilinePath = false
+			}
+			continue
+		}
+		if !hasNUL {
+			inMultilinePath = true
+			continue
+		}
+
+		cleaned := decodeUTF8Replace(bytes.TrimRight(rawLineBytes, "\r\n"))
+		if headPrefix != "" {
+			if !strings.HasPrefix(cleaned, headPrefix) {
+				continue
+			}
+			cleaned = cleaned[len(headPrefix):]
+		}
+
+		idx := strings.IndexByte(cleaned, 0)
+		if idx <= 0 {
+			continue
+		}
+		gitPath := cleaned[:idx]
+		rest := cleaned[idx+1:]
+		nulIdx := strings.IndexByte(rest, 0)
+		if nulIdx < 0 || !isASCIIDigits(rest[:nulIdx]) {
+			continue
+		}
+
+		if !lastHasCache || gitPath != lastGitPath {
+			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+			relArg := ""
+			if inside {
+				relArg = rel
+			}
+			allowed := inside &&
+				!isPathBlocked(relArg, gitPath, blockedMatcher) &&
+				!(querySource == "auto-symbol" && prescreens.IsPathExempt(rel, exemptPatterns))
+			lastGitPath = gitPath
+			lastRel = rel
+			lastAllowed = allowed
+			lastHasCache = true
+		}
+		if !lastAllowed {
+			continue
+		}
+		displayLine := lastRel + ":" + rest[:nulIdx] + ":" + rest[nulIdx+1:]
+
+		displayLine = prescreens.RedactSecretsInText(displayLine)
+		truncStr, wasOver := truncateRunes(displayLine, maxGrepLineChars)
+		if lineExceeded || wasOver {
+			displayLine = truncStr + "..."
+		}
+
+		if len(matchedLines) >= maxLines {
+			truncated = true
+			stoppedEarly = true
+			break
+		}
+
+		lineBytes := len(displayLine) + 1
+		if lineBytes > remainingBytes {
+			remainingBytes = 0
+			truncated = true
+			stoppedEarly = true
+			break
+		}
+
+		matchedLines = append(matchedLines, displayLine)
+		remainingBytes -= lineBytes
+	}
+
+	return matchedLines, remainingBytes, truncated, stoppedEarly
+}
+
+func collectInteractionRefsWithFilter(
+	ctx context.Context,
+	gitToplevel string,
+	treeRef string,
+	scope string,
+	repoSubpath string,
+	exemptPatterns []string,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
+	caseInsensitive bool,
+	diffText string,
+	grepPatterns []string,
+	autoRefs bool,
+) ([]InteractionRef, error) {
+	type querySpec struct {
+		pattern string
+		source  string
+	}
+	var queries []querySpec
+	seenQueries := make(map[string]bool)
+
+	for _, rawPat := range grepPatterns {
+		if strings.TrimSpace(rawPat) == "" {
+			return nil, &SweepPrepError{Msg: "--grep pattern must be a non-empty string"}
+		}
+		if strings.ContainsRune(rawPat, 0) {
+			return nil, &SweepPrepError{Msg: "--grep pattern must not contain NUL bytes"}
+		}
+		if strings.ContainsAny(rawPat, "\n\r") {
+			return nil, &SweepPrepError{Msg: "--grep pattern must not contain newline characters"}
+		}
+		if !seenQueries[rawPat] {
+			seenQueries[rawPat] = true
+			queries = append(queries, querySpec{pattern: rawPat, source: "grep"})
+		}
+	}
+
+	if autoRefs && diffText != "" {
+		for _, sym := range extractChangedSymbols(diffText, maxAutoSymbols) {
+			if !seenQueries[sym] {
+				seenQueries[sym] = true
+				queries = append(queries, querySpec{pattern: sym, source: "auto-symbol"})
+			}
+		}
+	}
+
+	if len(queries) == 0 {
+		return []InteractionRef{}, nil
+	}
+
+	refs := make([]InteractionRef, 0)
+	remainingBytes := maxInteractionRefBytes
+	headPrefix := ""
+	if treeRef != "" {
+		headPrefix = treeRef + ":"
+	}
+	perFileCap := fmt.Sprintf("%d", maxGrepLinesPerQuery+1)
+	gitEnv := cleanGitEnv()
+
+	for _, q := range queries {
+		safeQuery := prescreens.RedactSecretsInText(q.pattern)
+		if remainingBytes <= 0 {
+			if q.source == "auto-symbol" {
+				break
+			}
+			refs = append(refs, InteractionRef{
+				Query:     safeQuery,
+				Source:    q.source,
+				Matches:   []string{},
+				Truncated: true,
+				TimedOut:  false,
+			})
+			continue
+		}
+
+		qCtx, cancel := context.WithTimeout(ctx, grepQueryTimeout)
+		grepArgs := []string{
+			"-C", gitToplevel,
+			"-c", "core.fsmonitor=false",
+			"-c", "core.quotepath=false",
+			"grep",
+			"--no-textconv",
+			"-n",
+			"-I",
+			"-F",
+			"-z",
+			"--no-color",
+			"-m", perFileCap,
+			"-e", q.pattern,
+		}
+		if treeRef != "" {
+			grepArgs = append(grepArgs, treeRef)
+		}
+		grepArgs = append(grepArgs, "--", scope)
+		cmd := exec.CommandContext(qCtx, "git", grepArgs...)
+		cmd.Env = gitEnv
+		cmd.WaitDelay = gitutil.DefaultWaitDelay
+		cmd.Stderr = io.Discard
+
+		stdout, pipeErr := cmd.StdoutPipe()
+		if pipeErr != nil {
+			cancel()
+			if q.source == "grep" {
+				refs = append(refs, InteractionRef{Query: safeQuery, Source: q.source, Matches: []string{}})
+			}
+			continue
+		}
+		if startErr := cmd.Start(); startErr != nil {
+			cancel()
+			if q.source == "grep" {
+				refs = append(refs, InteractionRef{Query: safeQuery, Source: q.source, Matches: []string{}})
+			}
+			continue
+		}
+
+		matchedLines, nextRemaining, truncated, stoppedEarly := parseGrepOutputStream(
+			stdout,
+			headPrefix,
+			repoSubpath,
+			caseInsensitive,
+			blockedMatcher,
+			exemptPatterns,
+			q.source,
+			maxGrepLinesPerQuery,
+			remainingBytes,
+		)
+		remainingBytes = nextRemaining
+
+		if stoppedEarly {
+			cancel()
+		}
+		_ = stdout.Close()
+		waitErr := cmd.Wait()
+		timedOut := !stoppedEarly && errors.Is(qCtx.Err(), context.DeadlineExceeded)
+		cancel()
+
+		if timedOut {
+			truncated = true
+		} else if !stoppedEarly && waitErr != nil {
+			exitCode := -1
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			}
+			if exitCode != 0 && exitCode != 1 {
+				if q.source == "grep" {
+					refs = append(refs, InteractionRef{
+						Query:     safeQuery,
+						Source:    q.source,
+						Matches:   []string{},
+						Truncated: false,
+						TimedOut:  false,
+					})
+				}
+				continue
+			}
+		}
+
+		if q.source == "grep" || len(matchedLines) > 0 || timedOut {
+			refs = append(refs, InteractionRef{
+				Query:     safeQuery,
+				Source:    q.source,
+				Matches:   matchedLines,
+				Truncated: truncated,
+				TimedOut:  timedOut,
+			})
+		}
+	}
+
+	return refs, nil
+}
+
+func sanitizeAndTruncateTailUTF8(data []byte, maxBytes int, alreadyTruncated bool, headDropped bool) (string, bool) {
+	return sanitizeAndTruncateTailUTF8WithPEM(data, maxBytes, alreadyTruncated, headDropped, false)
+}
+
+func sanitizeAndTruncateTailUTF8WithPEM(data []byte, maxBytes int, alreadyTruncated bool, headDropped bool, startsInPEM bool) (string, bool) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	wasTruncated := alreadyTruncated || len(data) > maxBytes
+	if headDropped && len(data) > 0 {
+		skip := 0
+		for skip < 3 && skip < len(data) && (data[skip]&0xC0) == 0x80 {
+			skip++
+		}
+		if skip > 0 {
+			data = data[skip:]
+		}
+	}
+	decoded := decodeUTF8Replace(data)
+	var redacted string
+	if startsInPEM && decoded != "" {
+		redacted = prescreens.SanitizeSubprocessErrorText(syntheticPEMHeader + decoded)
+		redacted = strings.TrimPrefix(redacted, syntheticPEMRedactedPrefix)
+	} else {
+		redacted = prescreens.SanitizeSubprocessErrorText(decoded)
+	}
+	if len(redacted) > maxBytes {
+		tail := redacted[len(redacted)-maxBytes:]
+		skip := 0
+		for skip < 3 && skip < len(tail) && !utf8.RuneStart(tail[skip]) {
+			skip++
+		}
+		if skip > 0 {
+			tail = tail[skip:]
+		}
+		redacted = strings.Clone(tail)
+		wasTruncated = true
+	}
+	return redacted, wasTruncated
+}
+
+// splitTestCmd splits a `--test-cmd` string into argv without invoking a shell,
+// preserving Windows backslash paths when posix is false.
+func splitTestCmd(cmd string, posix bool) ([]string, error) {
+	if strings.TrimSpace(cmd) == "" {
+		return nil, &SweepPrepError{Msg: "--test-cmd must be a non-empty command string"}
+	}
+	if strings.ContainsRune(cmd, 0) {
+		return nil, &SweepPrepError{Msg: "--test-cmd must not contain NUL bytes"}
+	}
+
+	var argv []string
+	var cur strings.Builder
+	inToken := false
+	var quote byte
+
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if quote != 0 {
+			if posix {
+				if quote == '\'' {
+					if c == '\'' {
+						quote = 0
+					} else {
+						cur.WriteByte(c)
+					}
+					continue
+				}
+				// double quote in POSIX mode
+				if c == '\\' && i+1 < len(cmd) {
+					next := cmd[i+1]
+					if next == '"' || next == '\\' || next == '$' || next == '`' || next == '\n' {
+						if next != '\n' {
+							cur.WriteByte(next)
+						}
+						i++
+						continue
+					}
+				}
+				if c == '"' {
+					quote = 0
+				} else {
+					cur.WriteByte(c)
+				}
+				continue
+			}
+			// non-POSIX (Windows): preserve backslashes, strip matching quotes
+			if c == quote {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+
+		// Outside quotes
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			if inToken {
+				argv = append(argv, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			inToken = true
+			continue
+		}
+		if posix && c == '\\' {
+			if i+1 < len(cmd) {
+				i++
+				if cmd[i] != '\n' {
+					cur.WriteByte(cmd[i])
+					inToken = true
+				}
+			} else {
+				return nil, &SweepPrepError{Msg: "invalid --test-cmd syntax: No escaped character"}
+			}
+			continue
+		}
+		cur.WriteByte(c)
+		inToken = true
+	}
+
+	if quote != 0 {
+		return nil, &SweepPrepError{Msg: "invalid --test-cmd syntax: No closing quotation"}
+	}
+	if inToken {
+		argv = append(argv, cur.String())
+	}
+	if len(argv) == 0 {
+		return nil, &SweepPrepError{Msg: "--test-cmd must parse into non-empty arguments"}
+	}
+	for _, part := range argv {
+		if strings.TrimSpace(part) == "" || strings.ContainsRune(part, 0) {
+			return nil, &SweepPrepError{Msg: "--test-cmd must parse into non-empty arguments"}
+		}
+	}
+	return argv, nil
+}
+
+type tailBuffer struct {
+	mu              sync.Mutex
+	buf             []byte
+	head            int
+	length          int
+	seenBytes       int
+	streamTruncated bool
+	headDropped     bool
+	minKeep         int
+	maxKeep         int
+
+	evictedInPEM  bool
+	evictCarry    [maxPEMCarry]byte
+	evictCarryLen int
+}
+
+func (tb *tailBuffer) effectiveCapLocked() int {
+	maxKeep := tb.maxKeep
+	if maxKeep < 0 {
+		maxKeep = 0
+	}
+	minKeep := tb.minKeep
+	if minKeep < 0 {
+		minKeep = 0
+	}
+	if minKeep > maxKeep {
+		minKeep = maxKeep
+	}
+	tb.minKeep = minKeep
+	tb.maxKeep = maxKeep
+	return maxKeep
+}
+
+func (tb *tailBuffer) feedEvictedPEMLocked(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+
+	if tb.evictCarryLen > 0 {
+		take := len(p)
+		if take > 64 {
+			take = 64
+		}
+		hasNL := false
+		if nl := bytes.IndexByte(p[:take], '\n'); nl >= 0 {
+			take = nl
+			hasNL = true
+		}
+		var seamBuf [maxPEMCarry + 64]byte
+		copy(seamBuf[:tb.evictCarryLen], tb.evictCarry[:tb.evictCarryLen])
+		copy(seamBuf[tb.evictCarryLen:tb.evictCarryLen+take], p[:take])
+		seam := seamBuf[:tb.evictCarryLen+take]
+
+		seamPos := 0
+		matched := false
+		if bytes.Contains(seam, []byte("-----")) && bytes.Contains(seam, []byte("PRIVATE KEY")) {
+			for seamPos < len(seam) {
+				if !tb.evictedInPEM {
+					hm := pemHeaderRE.FindIndex(seam[seamPos:])
+					if hm == nil {
+						break
+					}
+					tb.evictedInPEM = true
+					seamPos += hm[1]
+					matched = true
+				} else {
+					fm := pemFooterRE.FindIndex(seam[seamPos:])
+					if fm == nil {
+						break
+					}
+					tb.evictedInPEM = false
+					seamPos += fm[1]
+					matched = true
+				}
+			}
+		}
+		if matched {
+			if seamPos > tb.evictCarryLen {
+				p = p[seamPos-tb.evictCarryLen:]
+			}
+			tb.evictCarryLen = 0
+		} else if !hasNL && len(p) <= 64 {
+			rem := seam
+			if len(rem) > maxPEMCarry {
+				rem = rem[len(rem)-maxPEMCarry:]
+			}
+			copy(tb.evictCarry[:len(rem)], rem)
+			tb.evictCarryLen = len(rem)
+			return
+		} else {
+			tb.evictCarryLen = 0
+		}
+	}
+
+	if len(p) == 0 {
+		return
+	}
+
+	pos := 0
+	if bytes.Contains(p, []byte("-----")) && bytes.Contains(p, []byte("PRIVATE KEY")) {
+		for pos < len(p) {
+			if !tb.evictedInPEM {
+				hm := pemHeaderRE.FindIndex(p[pos:])
+				if hm == nil {
+					break
+				}
+				tb.evictedInPEM = true
+				pos += hm[1]
+			} else {
+				fm := pemFooterRE.FindIndex(p[pos:])
+				if fm == nil {
+					break
+				}
+				tb.evictedInPEM = false
+				pos += fm[1]
+			}
+		}
+	}
+
+	rem := p[pos:]
+	if lastNL := bytes.LastIndexByte(rem, '\n'); lastNL >= 0 {
+		rem = rem[lastNL+1:]
+	}
+	if len(rem) > maxPEMCarry {
+		rem = rem[len(rem)-maxPEMCarry:]
+	}
+	copy(tb.evictCarry[:len(rem)], rem)
+	tb.evictCarryLen = len(rem)
+}
+
+func (tb *tailBuffer) evictFromRingLocked(n int) {
+	if n <= 0 || tb.length == 0 {
+		return
+	}
+	if n > tb.length {
+		n = tb.length
+	}
+	capBytes := len(tb.buf)
+	first := capBytes - tb.head
+	if first > n {
+		first = n
+	}
+	tb.feedEvictedPEMLocked(tb.buf[tb.head : tb.head+first])
+	if rem := n - first; rem > 0 {
+		tb.feedEvictedPEMLocked(tb.buf[:rem])
+	}
+	tb.head = (tb.head + n) % capBytes
+	tb.length -= n
+	tb.headDropped = true
+}
+
+func (tb *tailBuffer) writeChunk(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	if !tb.streamTruncated {
+		if len(p) > maxTestOutputBytes-tb.seenBytes {
+			tb.streamTruncated = true
+			tb.seenBytes = maxTestOutputBytes + 1
+		} else {
+			tb.seenBytes += len(p)
+		}
+	}
+
+	capBytes := tb.effectiveCapLocked()
+	if capBytes == 0 {
+		tb.headDropped = true
+		tb.feedEvictedPEMLocked(p)
+		return
+	}
+	if len(tb.buf) != capBytes {
+		tb.buf = make([]byte, capBytes)
+		tb.head = 0
+		tb.length = 0
+	}
+
+	if len(p) >= capBytes {
+		if tb.length > 0 {
+			tb.evictFromRingLocked(tb.length)
+		}
+		excess := len(p) - capBytes
+		if excess > 0 {
+			tb.headDropped = true
+			tb.feedEvictedPEMLocked(p[:excess])
+		}
+		copy(tb.buf, p[excess:])
+		tb.head = 0
+		tb.length = capBytes
+		return
+	}
+
+	if overflow := tb.length + len(p) - capBytes; overflow > 0 {
+		tb.evictFromRingLocked(overflow)
+	}
+	tail := (tb.head + tb.length) % capBytes
+	first := capBytes - tail
+	if first > len(p) {
+		first = len(p)
+	}
+	copy(tb.buf[tail:tail+first], p[:first])
+	if rem := len(p) - first; rem > 0 {
+		copy(tb.buf[:rem], p[first:])
+	}
+	tb.length += len(p)
+}
+
+func (tb *tailBuffer) snapshotWithPEM() ([]byte, bool, bool, bool) {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	out := make([]byte, tb.length)
+	if tb.length > 0 {
+		first := len(tb.buf) - tb.head
+		if first > tb.length {
+			first = tb.length
+		}
+		copy(out[:first], tb.buf[tb.head:tb.head+first])
+		if rem := tb.length - first; rem > 0 {
+			copy(out[first:], tb.buf[:rem])
+		}
+	}
+
+	startsInPEM := tb.evictedInPEM
+	if tb.evictCarryLen > 0 && len(out) > 0 {
+		take := len(out)
+		if take > 64 {
+			take = 64
+		}
+		if nl := bytes.IndexByte(out[:take], '\n'); nl >= 0 {
+			take = nl
+		}
+		var seamBuf [maxPEMCarry + 64]byte
+		copy(seamBuf[:tb.evictCarryLen], tb.evictCarry[:tb.evictCarryLen])
+		copy(seamBuf[tb.evictCarryLen:tb.evictCarryLen+take], out[:take])
+		seam := seamBuf[:tb.evictCarryLen+take]
+		if bytes.Contains(seam, []byte("-----")) && bytes.Contains(seam, []byte("PRIVATE KEY")) {
+			if !startsInPEM {
+				if hm := pemHeaderRE.FindIndex(seam); hm != nil && hm[0] < tb.evictCarryLen && hm[1] > tb.evictCarryLen {
+					startsInPEM = true
+				}
+			} else {
+				if fm := pemFooterRE.FindIndex(seam); fm != nil && fm[0] < tb.evictCarryLen && fm[1] > tb.evictCarryLen {
+					startsInPEM = false
+				}
+			}
+		}
+	}
+
+	return out, tb.streamTruncated, tb.headDropped, startsInPEM
+}
+
+func (tb *tailBuffer) snapshot() ([]byte, bool, bool) {
+	out, streamTrunc, headDropped, _ := tb.snapshotWithPEM()
+	return out, streamTrunc, headDropped
+}
+
+func runOptInTests(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	testCmd *string,
+	testTimeoutSec int,
+) (*TestRunResult, checks.CheckResult, error) {
+	var argv []string
+	if testCmd != nil {
+		var err error
+		argv, err = splitTestCmd(*testCmd, runtime.GOOS != "windows")
+		if err != nil {
+			return nil, checks.CheckResult{}, err
+		}
+	} else {
+		argv = make([]string, len(cfg.Tests.Command))
+		copy(argv, cfg.Tests.Command)
+		if len(argv) == 0 {
+			return nil, checks.CheckResult{}, &SweepPrepError{
+				Msg: "no test command configured; pass --test-cmd <cmd> or set " +
+					"[stewardkit.tests].command in .stewardkit.toml",
+			}
+		}
+	}
+
+	t0 := time.Now()
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = root
+	configureProcessGroup(cmd)
+
+	pr, pw, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		return nil, checks.CheckResult{}, &SweepPrepError{
+			Msg: fmt.Sprintf("unable to execute test command %s: %s", checkbar.PythonReprString(prescreens.SanitizeSubprocessErrorText(argv[0])), prescreens.SanitizeSubprocessErrorText(pipeErr.Error())),
+			Err: pipeErr,
+		}
+	}
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return nil, checks.CheckResult{}, &SweepPrepError{
+			Msg: fmt.Sprintf("unable to execute test command %s: %s", checkbar.PythonReprString(prescreens.SanitizeSubprocessErrorText(argv[0])), prescreens.SanitizeSubprocessErrorText(err.Error())),
+			Err: err,
+		}
+	}
+	// Close write end in parent so EOF fires when child (and its descendants) exit.
+	_ = pw.Close()
+
+	tree := attachProcessTree(cmd)
+	defer tree.close()
+
+	// Keep at least 4 KiB of lookback ahead of the 16 KiB tail boundary (bounded
+	// at 24 KiB) so secrets straddling the 16 KiB boundary are fully visible to
+	// SanitizeSubprocessErrorText before tail-truncation.
+	tb := &tailBuffer{
+		minKeep: maxTestOutputBytes + 4096,
+		maxKeep: maxTestOutputBytes + 8192,
+	}
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer pr.Close()
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := pr.Read(buf)
+			if n > 0 {
+				tb.writeChunk(buf[:n])
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	timer := time.NewTimer(time.Duration(testTimeoutSec) * time.Second)
+	defer timer.Stop()
+
+	var (
+		timedOut bool
+		passed   bool
+		exitCode *int
+	)
+
+	select {
+	case waitErr := <-waitDone:
+		if waitErr == nil {
+			zero := 0
+			exitCode = &zero
+			passed = true
+		} else {
+			var ee *exec.ExitError
+			if errors.As(waitErr, &ee) {
+				code := ee.ExitCode()
+				exitCode = &code
+			} else {
+				code := -1
+				exitCode = &code
+			}
+			passed = false
+		}
+	case <-timer.C:
+		timedOut = true
+		passed = false
+		tree.kill(cmd)
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+		}
+	case <-ctx.Done():
+		timedOut = true
+		passed = false
+		tree.kill(cmd)
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	select {
+	case <-readerDone:
+	case <-time.After(2 * time.Second):
+		_ = pr.Close()
+	}
+
+	combined, wasStreamTrunc, headDropped, startsInPEM := tb.snapshotWithPEM()
+	durationSec := math.Round(time.Since(t0).Seconds()*1000) / 1000
+	excerpt, truncated := sanitizeAndTruncateTailUTF8WithPEM(combined, maxTestOutputBytes, wasStreamTrunc, headDropped, startsInPEM)
+
+	sanitizedCmd := make([]string, len(argv))
+	for i, arg := range argv {
+		sanitizedCmd[i] = prescreens.SanitizeSubprocessErrorText(arg)
+	}
+	res := &TestRunResult{
+		Command:       sanitizedCmd,
+		ExitCode:      exitCode,
+		Passed:        passed,
+		TimedOut:      timedOut,
+		DurationSec:   durationSec,
+		OutputExcerpt: excerpt,
+		Truncated:     truncated,
+	}
+
+	cmdLabel := prescreens.SanitizeSubprocessErrorText(strings.Join(sanitizedCmd, " "))
+	var detail string
+	switch {
+	case timedOut:
+		detail = fmt.Sprintf("timed out after %ds (%s)", testTimeoutSec, cmdLabel)
+	case passed:
+		detail = fmt.Sprintf("passed in %.2fs (%s)", durationSec, cmdLabel)
+	default:
+		codeLabel := "None"
+		if exitCode != nil {
+			codeLabel = fmt.Sprintf("%d", *exitCode)
+		}
+		detail = fmt.Sprintf("failed with exit code %s in %.2fs (%s)", codeLabel, durationSec, cmdLabel)
+	}
+	status := checks.StatusFail
+	if passed {
+		status = checks.StatusPass
+	}
+	return res, checks.CheckResult{Name: "test_suite", Status: status, Detail: detail}, nil
+}
+
+func stripWinExtendedPrefix(p string) string {
+	if runtime.GOOS != "windows" {
+		return p
+	}
+	if strings.HasPrefix(p, `\\?\UNC\`) || strings.HasPrefix(p, `\\?\unc\`) {
+		return `\\` + p[8:]
+	}
+	if strings.HasPrefix(p, `\\?\`) && len(p) >= 6 && p[5] == ':' {
+		return p[4:]
+	}
+	return p
+}
+
+func findRepoAncestor(p, resolvedRepo string) string {
+	if fsutil.IsWithinRoot(resolvedRepo, p) {
+		return resolvedRepo
+	}
+	repoInfo, repoErr := os.Stat(resolvedRepo)
+	if repoErr != nil {
+		return ""
+	}
+	cur := filepath.Clean(p)
+	for {
+		isLink, linkErr := fsutil.IsSymlinkOrJunction(cur)
+		if linkErr == nil && !isLink {
+			if info, err := os.Stat(cur); err == nil && os.SameFile(info, repoInfo) {
+				return cur
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
+}
+
+func splitRawPathParts(p string) []string {
+	var parts []string
+	start := 0
+	isWin := runtime.GOOS == "windows"
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' || (isWin && p[i] == '\\') {
+			if i > start {
+				parts = append(parts, p[start:i])
+			}
+			start = i + 1
+		}
+	}
+	if start < len(p) {
+		parts = append(parts, p[start:])
+	}
+	return parts
+}
+
+func splitWalkAnchor(raw, defaultBase string) (string, []string) {
+	if filepath.IsAbs(raw) {
+		vol := filepath.VolumeName(raw)
+		rest := raw[len(vol):]
+		isWin := runtime.GOOS == "windows"
+		for len(rest) > 0 && (rest[0] == '/' || (isWin && rest[0] == '\\')) {
+			rest = rest[1:]
+		}
+		return vol + string(os.PathSeparator), splitRawPathParts(rest)
+	}
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(raw)
+		rest := raw[len(vol):]
+		hasRoot := len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\')
+		if vol != "" {
+			driveCwd, err := filepath.Abs(vol)
+			if err != nil {
+				driveCwd = vol + string(os.PathSeparator)
+			} else if resolved, rerr := fsutil.ResolvePathStrictCycles(driveCwd); rerr == nil {
+				driveCwd = stripWinExtendedPrefix(resolved)
+			}
+			for len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
+				rest = rest[1:]
+			}
+			return driveCwd, splitRawPathParts(rest)
+		}
+		if hasRoot {
+			baseVol := filepath.VolumeName(defaultBase)
+			for len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
+				rest = rest[1:]
+			}
+			return baseVol + string(os.PathSeparator), splitRawPathParts(rest)
+		}
+	}
+	return defaultBase, splitRawPathParts(raw)
+}
+
+func isNotDirError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ENOTDIR) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not a directory")
+}
+
+// writeBundleSafely atomically writes bundleMarkdown to outPath while rejecting
+// symlinks/junctions inside repoRoot, symlink leaf targets, dangling/cyclic
+// symlinks, non-regular targets, and repository containment escapes.
+func writeBundleSafely(outPath, repoRoot, bundleMarkdown string) (string, error) {
+	if strings.TrimSpace(outPath) == "" {
+		return "", &SweepPrepError{Msg: "output path must be non-empty"}
+	}
+	if strings.ContainsRune(outPath, 0) {
+		return "", &SweepPrepError{Msg: "output path must not contain NUL bytes"}
+	}
+
+	expandedOut, err := config.ExpandUser(outPath)
+	if err != nil {
+		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to resolve output path %s: %v", outPath, err), Err: err}
+	}
+	rawOut := stripWinExtendedPrefix(expandedOut)
+	if strings.HasSuffix(outPath, "/") || strings.HasSuffix(rawOut, "/") ||
+		(runtime.GOOS == "windows" && (strings.HasSuffix(outPath, `\`) || strings.HasSuffix(rawOut, `\`))) {
+		return "", &SweepPrepError{Msg: fmt.Sprintf("output path must not end with a path separator: %s", outPath)}
+	}
+
+	resolvedRepo, err := fsutil.ResolvePathStrictCycles(repoRoot)
+	if err != nil {
+		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to resolve repository root %s: %v", repoRoot, err), Err: err}
+	}
+	resolvedRepo = stripWinExtendedPrefix(resolvedRepo)
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to resolve output path %s: %v", rawOut, err), Err: err}
+	}
+	cwdResolved, err := fsutil.ResolvePathStrictCycles(cwd)
+	if err != nil {
+		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to resolve output path %s: %v", rawOut, err), Err: err}
+	}
+	cwdResolved = stripWinExtendedPrefix(cwdResolved)
+
+	current, initialParts := splitWalkAnchor(rawOut, cwdResolved)
+	pending := make([]string, len(initialParts))
+	copy(pending, initialParts)
+	symlinkHops := 0
+
+	for len(pending) > 0 {
+		part := pending[0]
+		pending = pending[1:]
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			curSt, statErr := os.Stat(current)
+			if statErr != nil {
+				if errors.Is(statErr, os.ErrNotExist) || isNotDirError(statErr) {
+					return "", &SweepPrepError{
+						Msg: fmt.Sprintf("cannot traverse parent '..' from non-directory path: %s", current),
+						Err: statErr,
+					}
+				}
+				return "", &SweepPrepError{
+					Msg: fmt.Sprintf("unable to inspect output path %s: %v", current, statErr),
+					Err: statErr,
+				}
+			}
+			if !curSt.IsDir() {
+				return "", &SweepPrepError{
+					Msg: fmt.Sprintf("cannot traverse parent '..' from non-directory path: %s", current),
+				}
+			}
+			current = filepath.Dir(current)
+			continue
+		}
+
+		curSt, statErr := os.Stat(current)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			if isNotDirError(statErr) {
+				return "", &SweepPrepError{
+					Msg: fmt.Sprintf("path component is not a directory: %s", current),
+					Err: statErr,
+				}
+			}
+			return "", &SweepPrepError{
+				Msg: fmt.Sprintf("unable to inspect output path %s: %v", current, statErr),
+				Err: statErr,
+			}
+		}
+		if statErr == nil && !curSt.IsDir() {
+			return "", &SweepPrepError{
+				Msg: fmt.Sprintf("path component is not a directory: %s", current),
+			}
+		}
+
+		candidate := filepath.Join(current, part)
+		isLink, linkErr := fsutil.IsSymlinkOrJunction(candidate)
+		if linkErr != nil {
+			return "", &SweepPrepError{
+				Msg: fmt.Sprintf("unable to inspect output path %s: %v", candidate, linkErr),
+				Err: linkErr,
+			}
+		}
+
+		insideRepo := findRepoAncestor(current, resolvedRepo) != ""
+		isFinalLeaf := true
+		for _, rem := range pending {
+			if rem != "" && rem != "." {
+				isFinalLeaf = false
+				break
+			}
+		}
+
+		if isLink {
+			if insideRepo {
+				return "", &SweepPrepError{
+					Msg: fmt.Sprintf("refusing to traverse or write through symlink inside repository: %s", candidate),
+				}
+			}
+			if isFinalLeaf {
+				return "", &SweepPrepError{
+					Msg: fmt.Sprintf("refusing to write bundle through symlink: %s", candidate),
+				}
+			}
+
+			linkSt, lerr := os.Stat(candidate)
+			if lerr != nil {
+				if isSymlinkLoopErr(lerr) {
+					return "", &SweepPrepError{
+						Msg: fmt.Sprintf("symlink loop detected in output path: %s", outPath),
+						Err: lerr,
+					}
+				}
+				if errors.Is(lerr, os.ErrNotExist) || isNotDirError(lerr) {
+					return "", &SweepPrepError{
+						Msg: fmt.Sprintf("refusing to traverse dangling or non-directory symlink: %s", candidate),
+						Err: lerr,
+					}
+				}
+				return "", &SweepPrepError{
+					Msg: fmt.Sprintf("unable to inspect symlink %s: %v", candidate, lerr),
+					Err: lerr,
+				}
+			}
+			if !linkSt.IsDir() {
+				return "", &SweepPrepError{
+					Msg: fmt.Sprintf("refusing to traverse dangling or non-directory symlink: %s", candidate),
+				}
+			}
+
+			symlinkHops++
+			if symlinkHops > maxSymlinkHops {
+				return "", &SweepPrepError{
+					Msg: fmt.Sprintf("symlink loop detected in output path: %s", outPath),
+				}
+			}
+
+			rawTarget, rerr := os.Readlink(candidate)
+			if rerr != nil {
+				return "", &SweepPrepError{
+					Msg: fmt.Sprintf("unable to resolve symlink %s: %v", candidate, rerr),
+					Err: rerr,
+				}
+			}
+			rawTarget = stripWinExtendedPrefix(rawTarget)
+			targetBase, targetParts := splitWalkAnchor(rawTarget, current)
+			current = targetBase
+			nextPending := make([]string, 0, len(targetParts)+len(pending))
+			nextPending = append(nextPending, targetParts...)
+			nextPending = append(nextPending, pending...)
+			pending = nextPending
+			continue
+		}
+
+		if resolved, rerr := filepath.EvalSymlinks(candidate); rerr == nil {
+			current = stripWinExtendedPrefix(resolved)
+		} else {
+			current = candidate
+		}
+	}
+
+	isLink, linkErr := fsutil.IsSymlinkOrJunction(current)
+	if linkErr != nil {
+		return "", &SweepPrepError{
+			Msg: fmt.Sprintf("unable to inspect output path %s: %v", current, linkErr),
+			Err: linkErr,
+		}
+	}
+	if isLink {
+		return "", &SweepPrepError{Msg: fmt.Sprintf("refusing to write bundle through symlink: %s", current)}
+	}
+	if info, lerr := os.Lstat(current); lerr == nil {
+		if info.IsDir() {
+			return "", &SweepPrepError{Msg: fmt.Sprintf("output path must be a regular file, not a directory: %s", current)}
+		}
+		if !info.Mode().IsRegular() {
+			return "", &SweepPrepError{Msg: fmt.Sprintf("output path must be a regular file: %s", current)}
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return "", &SweepPrepError{
+			Msg: fmt.Sprintf("unable to inspect output path %s: %v", current, lerr),
+			Err: lerr,
+		}
+	}
+
+	if matchedAnc := findRepoAncestor(current, resolvedRepo); matchedAnc != "" {
+		rel, rerr := filepath.Rel(matchedAnc, current)
+		if rerr != nil {
+			return "", &SweepPrepError{Msg: fmt.Sprintf("unable to write bundle to %s: %v", current, rerr), Err: rerr}
+		}
+		current = filepath.Join(resolvedRepo, rel)
+		contained, cerr := fsutil.EnsureContained(resolvedRepo, current)
+		if cerr != nil {
+			return "", &SweepPrepError{Msg: cerr.Error(), Err: cerr}
+		}
+		current = contained
+		relInRoot, rerr := filepath.Rel(resolvedRepo, current)
+		if rerr != nil {
+			return "", &SweepPrepError{Msg: fmt.Sprintf("unable to write bundle to %s: %v", current, rerr), Err: rerr}
+		}
+		if werr := fsutil.WriteFileAtomicInRoot(resolvedRepo, relInRoot, []byte(bundleMarkdown), 0o644); werr != nil {
+			return "", &SweepPrepError{Msg: fmt.Sprintf("unable to write bundle to %s: %v", current, werr), Err: werr}
+		}
+		return current, nil
+	}
+
+	if werr := fsutil.WriteFileAtomic(current, []byte(bundleMarkdown), 0o644); werr != nil {
+		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to write bundle to %s: %v", current, werr), Err: werr}
+	}
+	return current, nil
+}
+
+// PrepareSweep runs folded pre-sweep checks, diff-scoped static pre-screens,
+// security/performance audit surface detection, bounded interaction-surface grep,
+// specialist skill routing, optional test execution, and renders (and optionally
+// writes) the Frozen Review Handoff Bundle.
+func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*SweepPrepReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.PreCommit {
+		return preparePreCommitSweep(ctx, repoRoot, opts)
+	}
+	if opts.TestCmd != nil && !opts.RunTests {
+		return nil, &SweepPrepError{Msg: "--test-cmd requires --run-tests"}
+	}
+	testTimeout := defaultTestTimeoutSec
+	if opts.TestTimeout != nil {
+		testTimeout = *opts.TestTimeout
+	}
+	if testTimeout <= 0 {
+		return nil, &SweepPrepError{Msg: "test_timeout must be a positive integer"}
+	}
+
+	autoRefs := opts.AutoRefs == nil || *opts.AutoRefs
+	includeSkills := opts.IncludeSkills == nil || *opts.IncludeSkills
+	includePrescreens := opts.IncludePrescreens == nil || *opts.IncludePrescreens
+
+	resolvedHome, err := resolveOptionalHomeDir(opts.HomeDir)
+	if err != nil {
+		return nil, err
+	}
+	skillsHome := resolvedHome
+	if opts.SkillsHome != "" {
+		skillsHome, err = resolveOptionalHomeDir(opts.SkillsHome)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Validate repo dir and resolve config before git inspection so Excluded Mode
+	// fails cleanly even on non-git folders (matching Python prepare_sweep order).
+	expandedRepo, err := config.ExpandUser(repoRoot)
+	if err != nil {
+		return nil, &SweepPrepError{
+			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
+			Err: err,
+		}
+	}
+	rootPre, err := fsutil.ResolvePathStrictCycles(expandedRepo)
+	if err != nil {
+		return nil, &SweepPrepError{
+			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
+			Err: err,
+		}
+	}
+	info, statErr := os.Stat(rootPre)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, &SweepPrepError{Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot), Err: statErr}
+		}
+		return nil, &SweepPrepError{Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr), Err: statErr}
+	}
+	if !info.IsDir() {
+		return nil, &SweepPrepError{Msg: fmt.Sprintf("repository path is not a directory: %s", rootPre)}
+	}
+
+	resolvedCfg, err := config.ResolveWithSources(ctx, rootPre, config.LoadOptions{
+		HomeDir: resolvedHome,
+	})
+	if err != nil {
+		return nil, err
+	}
+	cfg := resolvedCfg.Config
+	if cfg.Mode == config.ModeExcluded {
+		return nil, &SweepPrepError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
+
+	root, gitToplevel, repoSubpath, scope, err := resolveRepoAndGitRoot(ctx, rootPre)
+	if err != nil {
+		return nil, err
+	}
+	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
+
+	rawBase := cfg.Git.DefaultBranch
+	if opts.BaseRef != nil {
+		rawBase = *opts.BaseRef
+	}
+	effectiveBase, err := validateBaseRef(rawBase, "base ref")
+	if err != nil {
+		return nil, err
+	}
+
+	headRes, headErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	headSHA := strings.TrimSpace(headRes.Stdout)
+	if headErr != nil || headSHA == "" {
+		return nil, &SweepPrepError{Msg: "HEAD has no commits yet", Err: headErr}
+	}
+	if !oidHexRE.MatchString(headSHA) {
+		return nil, &SweepPrepError{Msg: fmt.Sprintf("unexpected HEAD commit OID: %s", checkbar.PythonReprString(headSHA))}
+	}
+
+	baseRes, baseErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
+	baseSHA := strings.TrimSpace(baseRes.Stdout)
+	if baseErr != nil || baseSHA == "" {
+		return nil, &SweepPrepError{
+			Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", checkbar.PythonReprString(effectiveBase)),
+			Err: baseErr,
+		}
+	}
+	if !oidHexRE.MatchString(baseSHA) {
+		return nil, &SweepPrepError{
+			Msg: fmt.Sprintf("unexpected base commit OID for %s: %s", checkbar.PythonReprString(effectiveBase), checkbar.PythonReprString(baseSHA)),
+		}
+	}
+
+	var resolvedPrevSHA *string
+	if opts.PrevSHA != nil {
+		validatedPrev, perr := validateBaseRef(*opts.PrevSHA, "prev sha")
+		if perr != nil {
+			return nil, perr
+		}
+		prevRes, prevErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", validatedPrev+"^{commit}")
+		prevOID := strings.TrimSpace(prevRes.Stdout)
+		if prevErr != nil || prevOID == "" {
+			return nil, &SweepPrepError{
+				Msg: fmt.Sprintf("prev ref %s could not be resolved to a commit", checkbar.PythonReprString(validatedPrev)),
+				Err: prevErr,
+			}
+		}
+		if !oidHexRE.MatchString(prevOID) {
+			return nil, &SweepPrepError{
+				Msg: fmt.Sprintf("unexpected prev commit OID for %s: %s", checkbar.PythonReprString(validatedPrev), checkbar.PythonReprString(prevOID)),
+			}
+		}
+		resolvedPrevSHA = &prevOID
+	}
+
+	branchRes, branchErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--abbrev-ref", "HEAD")
+	branch := "HEAD"
+	if branchErr == nil {
+		if b := strings.TrimSpace(branchRes.Stdout); b != "" {
+			branch = b
+		}
+	}
+
+	var mergeBase *string
+	mbRes, mbErr := gitutil.RunGit(ctx, gitToplevel, "merge-base", baseSHA, headSHA)
+	if mbErr == nil {
+		mbText := strings.TrimSpace(mbRes.Stdout)
+		if oidHexRE.MatchString(mbText) {
+			mergeBase = &mbText
+		}
+	}
+
+	statusRes, statusErr := gitutil.RunGit(
+		ctx,
+		gitToplevel,
+		"-c", "core.quotepath=false",
+		"status",
+		"--porcelain",
+		"-z",
+		"--",
+		scope,
+	)
+	if statusErr != nil {
+		return nil, &SweepPrepError{
+			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
+			Err: statusErr,
+		}
+	}
+	dirtyFiles := parsePorcelainZ(statusRes.Stdout, repoSubpath, caseInsensitive)
+	dirty := len(dirtyFiles) > 0
+
+	var checkList []checks.CheckResult
+	if opts.SkipChecks {
+		checkList = []checks.CheckResult{}
+	} else {
+		checkList, err = runPreSweepChecks(
+			ctx,
+			root,
+			cfg,
+			branch,
+			effectiveBase,
+			dirty,
+			dirtyFiles,
+			opts.AllowProtected,
+			opts.DiskUsageFn,
+			false,
+			nil,
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var testResult *TestRunResult
+	if opts.RunTests {
+		var testCheck checks.CheckResult
+		testResult, testCheck, err = runOptInTests(ctx, root, cfg, opts.TestCmd, testTimeout)
+		if err != nil {
+			return nil, err
+		}
+		checkList = append(checkList, testCheck)
+	}
+
+	ok := !checks.HasFailures(checkList)
+
+	diffRange := baseSHA + ".." + headSHA
+	nsRes, nsErr := gitutil.RunGit(
+		ctx,
+		gitToplevel,
+		"-c", "core.quotepath=false",
+		"diff",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-color",
+		"--name-status",
+		"-z",
+		diffRange,
+		"--",
+		scope,
+	)
+	if nsErr != nil {
+		return nil, &SweepPrepError{
+			Msg: fmt.Sprintf("unable to list changed files: %s", prescreens.FormatGitErrDetail(nsErr, nsRes.Stderr)),
+			Err: nsErr,
+		}
+	}
+
+	exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
+	reviewableFiles, exemptFiles, exemptGitPaths := parseDiffNameStatusZ(
+		nsRes.Stdout,
+		repoSubpath,
+		exemptPatterns,
+		caseInsensitive,
+	)
+
+	var (
+		diffStat       string
+		diffText       string
+		diffBytes      int
+		zeroChangeExit bool
+	)
+	if len(reviewableFiles) == 0 {
+		zeroChangeExit = true
+	} else {
+		pathspecs := make([]string, 0, 2+len(exemptGitPaths))
+		pathspecs = append(pathspecs, "--", scope)
+		for _, p := range exemptGitPaths {
+			pathspecs = append(pathspecs, ":(exclude,literal)"+p)
+		}
+
+		statArgs := append([]string{
+			"-c", "core.quotepath=false",
+			"diff",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-color",
+			"--stat",
+			diffRange,
+		}, pathspecs...)
+		statRes, statErr := gitutil.RunGit(ctx, gitToplevel, statArgs...)
+		if statErr != nil {
+			return nil, &SweepPrepError{
+				Msg: fmt.Sprintf("unable to generate diff stat: %s", prescreens.FormatGitErrDetail(statErr, statRes.Stderr)),
+				Err: statErr,
+			}
+		}
+		diffStat = strings.TrimRight(statRes.Stdout, "\r\n")
+
+		diffArgs := append([]string{
+			"-c", "core.quotepath=false",
+			"diff",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-color",
+			"--src-prefix=a/",
+			"--dst-prefix=b/",
+			diffRange,
+		}, pathspecs...)
+		diffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, diffArgs...)
+		if diffErr != nil {
+			return nil, &SweepPrepError{
+				Msg: fmt.Sprintf("unable to generate frozen diff: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
+				Err: diffErr,
+			}
+		}
+		diffText = diffRes.Stdout
+		diffBytes = len(diffText)
+	}
+
+	var (
+		incrementalDiffStat  string
+		incrementalDiffText  string
+		incrementalDiffBytes int
+	)
+	if resolvedPrevSHA != nil {
+		incRange := *resolvedPrevSHA + ".." + headSHA
+		incNSRes, incNSErr := gitutil.RunGit(
+			ctx,
+			gitToplevel,
+			"-c", "core.quotepath=false",
+			"diff",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-color",
+			"--name-status",
+			"-z",
+			incRange,
+			"--",
+			scope,
+		)
+		if incNSErr != nil {
+			return nil, &SweepPrepError{
+				Msg: fmt.Sprintf("unable to list incremental changed files: %s", prescreens.FormatGitErrDetail(incNSErr, incNSRes.Stderr)),
+				Err: incNSErr,
+			}
+		}
+		incReviewable, _, incExemptGitPaths := parseDiffNameStatusZ(
+			incNSRes.Stdout,
+			repoSubpath,
+			exemptPatterns,
+			caseInsensitive,
+		)
+		if len(incReviewable) > 0 {
+			incPathspecs := make([]string, 0, 2+len(incExemptGitPaths))
+			incPathspecs = append(incPathspecs, "--", scope)
+			for _, p := range incExemptGitPaths {
+				incPathspecs = append(incPathspecs, ":(exclude,literal)"+p)
+			}
+
+			incStatArgs := append([]string{
+				"-c", "core.quotepath=false",
+				"diff",
+				"--no-ext-diff",
+				"--no-textconv",
+				"--no-color",
+				"--stat",
+				incRange,
+			}, incPathspecs...)
+			incStatRes, incStatErr := gitutil.RunGit(ctx, gitToplevel, incStatArgs...)
+			if incStatErr != nil {
+				return nil, &SweepPrepError{
+					Msg: fmt.Sprintf("unable to generate incremental diff stat: %s", prescreens.FormatGitErrDetail(incStatErr, incStatRes.Stderr)),
+					Err: incStatErr,
+				}
+			}
+			incrementalDiffStat = strings.TrimRight(incStatRes.Stdout, "\r\n")
+
+			incDiffArgs := append([]string{
+				"-c", "core.quotepath=false",
+				"diff",
+				"--no-ext-diff",
+				"--no-textconv",
+				"--no-color",
+				"--src-prefix=a/",
+				"--dst-prefix=b/",
+				incRange,
+			}, incPathspecs...)
+			incDiffRes, incDiffErr := gitutil.RunGit(ctx, gitToplevel, incDiffArgs...)
+			if incDiffErr != nil {
+				return nil, &SweepPrepError{
+					Msg: fmt.Sprintf("unable to generate incremental diff: %s", prescreens.FormatGitErrDetail(incDiffErr, incDiffRes.Stderr)),
+					Err: incDiffErr,
+				}
+			}
+			incrementalDiffText = incDiffRes.Stdout
+			incrementalDiffBytes = len(incrementalDiffText)
+		}
+	}
+
+	reviewablePaths := make([]string, 0, len(reviewableFiles))
+	seenReviewable := make(map[string]bool)
+	for _, cf := range reviewableFiles {
+		if cf.Path != "" && !seenReviewable[cf.Path] {
+			seenReviewable[cf.Path] = true
+			reviewablePaths = append(reviewablePaths, cf.Path)
+		}
+		if cf.OldPath != nil && *cf.OldPath != "" &&
+			!prescreens.IsPathExempt(*cf.OldPath, exemptPatterns) &&
+			!seenReviewable[*cf.OldPath] {
+			seenReviewable[*cf.OldPath] = true
+			reviewablePaths = append(reviewablePaths, *cf.OldPath)
+		}
+	}
+
+	securityAuditEnabled := cfg.Bar.SecurityAudit
+	performanceAuditEnabled := cfg.Bar.PerformanceAudit
+
+	securityTriggers := []skills.SecurityTrigger{}
+	surfacePerfTriggers := []skills.PerformanceTrigger{}
+	if len(reviewableFiles) > 0 && (securityAuditEnabled || performanceAuditEnabled) {
+		securityTriggers, surfacePerfTriggers = skills.DetectAuditSurfaces(
+			reviewablePaths,
+			diffText,
+			skills.AuditSurfaceOptions{
+				RepoSubpath:        repoSubpath,
+				IncludeSecurity:    securityAuditEnabled,
+				IncludePerformance: performanceAuditEnabled,
+			},
+		)
+	}
+	securityAuditRequired := len(securityTriggers) > 0
+
+	prescreenFindings := []prescreens.PrescreenFinding{}
+	perfPrescreenFindings := []prescreens.PrescreenFinding{}
+	if !opts.SkipChecks && includePrescreens && !zeroChangeExit {
+		changedPaths := make([]string, 0, len(reviewableFiles))
+		for _, cf := range reviewableFiles {
+			if cf.Path != "" {
+				changedPaths = append(changedPaths, cf.Path)
+			}
+		}
+		psReport := prescreens.RunStaticPrescreens(root, prescreens.Options{
+			DiffText:               diffText,
+			ChangedPaths:           changedPaths,
+			RepoSubpath:            repoSubpath,
+			CaseInsensitiveSubpath: caseInsensitive,
+			ExemptPatterns:         exemptPatterns,
+			EnablePerfPrescreen:    prescreens.Bool(performanceAuditEnabled),
+		})
+		prescreenFindings = psReport.Findings
+		perfPrescreenFindings = psReport.PerfFindings
+		checkList = append(checkList, psReport.Checks...)
+		ok = !checks.HasFailures(checkList)
+	}
+
+	performanceTriggers := []skills.PerformanceTrigger{}
+	if performanceAuditEnabled && len(reviewableFiles) > 0 {
+		var prescreenPerfTriggers []skills.PerformanceTrigger
+		if len(perfPrescreenFindings) > 0 {
+			perfByPath := make(map[string][]string)
+			for _, pf := range perfPrescreenFindings {
+				loc := pf.Path
+				if pf.Line != nil {
+					loc = fmt.Sprintf("%s:%d", pf.Path, *pf.Line)
+				}
+				reason := fmt.Sprintf("perf_prescreen [%s] at %s: %s", pf.RuleID, loc, pf.Summary)
+				bucket := perfByPath[pf.Path]
+				if !containsString(bucket, reason) {
+					perfByPath[pf.Path] = append(bucket, reason)
+				}
+			}
+			paths := make([]string, 0, len(perfByPath))
+			for p := range perfByPath {
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			for _, p := range paths {
+				prescreenPerfTriggers = append(prescreenPerfTriggers, skills.PerformanceTrigger{
+					Category: "perf_prescreen",
+					Path:     p,
+					Reasons:  perfByPath[p],
+				})
+			}
+		}
+		performanceTriggers = mergePerformanceTriggers(surfacePerfTriggers, prescreenPerfTriggers)
+	}
+	performanceAuditRequired := len(performanceTriggers) > 0
+
+	performanceDomains := []string{}
+	if performanceAuditRequired {
+		for _, fd := range perfspecs.ResolvePerfFocusDomains(toPerfTriggerInputs(performanceTriggers)) {
+			performanceDomains = append(performanceDomains, fd[0])
+		}
+	}
+
+	diffForAutoRefs := ""
+	if autoRefs && diffText != "" {
+		diffForAutoRefs = prescreens.RedactSecretsInText(diffText)
+	}
+	interactionRefs, err := collectInteractionRefs(
+		ctx,
+		gitToplevel,
+		headSHA,
+		scope,
+		repoSubpath,
+		exemptPatterns,
+		caseInsensitive,
+		diffForAutoRefs,
+		opts.GrepPatterns,
+		autoRefs,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	var specialistRouting *skills.DiffSkillRouting
+	if includeSkills && !zeroChangeExit {
+		inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
+			RepoRoot:       root,
+			HomeDir:        skillsHome,
+			IncludeManaged: false,
+		})
+		if serr != nil {
+			return nil, serr
+		}
+		secFiles := uniqueSecurityTriggerPaths(securityTriggers)
+		perfFiles := sortedUniquePerfTriggerPaths(performanceTriggers)
+		routing, merr := skills.MatchSkillsFromPaths(reviewablePaths, inventory, skills.MatchFromPathsOptions{
+			SecuritySensitive:    securityAuditRequired,
+			SecurityFiles:        secFiles,
+			PerformanceSensitive: performanceAuditRequired,
+			PerformanceFiles:     perfFiles,
+			IncludeCodeReview:    skills.Bool(true),
+			IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
+			IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
+			Limit:                3,
+			BaseRef:              skills.String(effectiveBase),
+		})
+		if merr != nil {
+			return nil, merr
+		}
+		specialistRouting = &routing
+	}
+
+	bundleMarkdown := RenderHandoffBundle(HandoffRenderInput{
+		Mode:                     cfg.Mode,
+		Branch:                   branch,
+		BaseRef:                  effectiveBase,
+		BaseSHA:                  baseSHA,
+		HeadSHA:                  headSHA,
+		MergeBase:                mergeBase,
+		Dirty:                    dirty,
+		DirtyFiles:               dirtyFiles,
+		Checks:                   checkList,
+		SkipChecks:               opts.SkipChecks,
+		ReviewableFiles:          reviewableFiles,
+		ExemptFiles:              exemptFiles,
+		DiffStat:                 diffStat,
+		DiffText:                 diffText,
+		ZeroChangeExit:           zeroChangeExit,
+		PrevSHA:                  resolvedPrevSHA,
+		IncrementalDiffStat:      incrementalDiffStat,
+		IncrementalDiffText:      incrementalDiffText,
+		SecurityAuditEnabled:     securityAuditEnabled,
+		SecurityAuditRequired:    securityAuditRequired,
+		SecurityTriggers:         securityTriggers,
+		PerformanceAuditEnabled:  performanceAuditEnabled,
+		PerformanceAuditRequired: performanceAuditRequired,
+		PerformanceTriggers:      performanceTriggers,
+		InteractionRefs:          interactionRefs,
+		SpecialistRouting:        specialistRouting,
+		TestResult:               testResult,
+		PrescreenFindings:        prescreenFindings,
+		OrchestrationMode:        cfg.OrchestrationMode,
+	})
+
+	var bundlePath *string
+	if opts.OutPath != nil {
+		written, werr := writeBundleSafely(*opts.OutPath, root, bundleMarkdown)
+		if werr != nil {
+			return nil, werr
+		}
+		bundlePath = &written
+	}
+
+	return &SweepPrepReport{
+		OK:                       ok,
+		Mode:                     cfg.Mode,
+		RepoRoot:                 root,
+		GitToplevel:              gitToplevel,
+		Branch:                   branch,
+		BaseRef:                  effectiveBase,
+		BaseSHA:                  baseSHA,
+		HeadSHA:                  headSHA,
+		MergeBase:                mergeBase,
+		Dirty:                    dirty,
+		DirtyFiles:               dirtyFiles,
+		Checks:                   checkList,
+		ReviewableFiles:          reviewableFiles,
+		ExemptFiles:              exemptFiles,
+		DiffStat:                 diffStat,
+		DiffText:                 diffText,
+		DiffBytes:                diffBytes,
+		ZeroChangeExit:           zeroChangeExit,
+		BundleMarkdown:           bundleMarkdown,
+		BundlePath:               bundlePath,
+		PrevSHA:                  resolvedPrevSHA,
+		IncrementalDiffStat:      incrementalDiffStat,
+		IncrementalDiffText:      incrementalDiffText,
+		IncrementalDiffBytes:     incrementalDiffBytes,
+		SecurityAuditEnabled:     securityAuditEnabled,
+		SecurityAuditRequired:    securityAuditRequired,
+		SecurityTriggers:         securityTriggers,
+		PerformanceAuditEnabled:  performanceAuditEnabled,
+		PerformanceAuditRequired: performanceAuditRequired,
+		PerformanceTriggers:      performanceTriggers,
+		PerformanceDomains:       performanceDomains,
+		InteractionRefs:          interactionRefs,
+		SpecialistRouting:        specialistRouting,
+		TestResult:               testResult,
+		PrescreenFindings:        prescreenFindings,
+		OrchestrationMode:        cfg.OrchestrationMode,
+	}, nil
+}
+
+func containsString(slice []string, target string) bool {
+	for _, s := range slice {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func uniqueSecurityTriggerPaths(triggers []skills.SecurityTrigger) []string {
+	out := make([]string, 0, len(triggers))
+	seen := make(map[string]bool)
+	for _, t := range triggers {
+		if !seen[t.Path] {
+			seen[t.Path] = true
+			out = append(out, t.Path)
+		}
+	}
+	return out
+}
+
+func sortedUniquePerfTriggerPaths(triggers []skills.PerformanceTrigger) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(triggers))
+	for _, t := range triggers {
+		if !seen[t.Path] {
+			seen[t.Path] = true
+			out = append(out, t.Path)
+		}
+	}
+	sort.Strings(out)
+	return out
+}

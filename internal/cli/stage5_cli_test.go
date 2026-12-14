@@ -1,0 +1,772 @@
+package cli_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/mitchell-abbott/stewardkit/internal/cli"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+)
+
+func evalPath(t *testing.T, p string) string {
+	t.Helper()
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return p
+}
+
+func makeTempDirResolved(t *testing.T) string {
+	t.Helper()
+	return evalPath(t, t.TempDir())
+}
+
+func setupSkillsHome(t *testing.T, home string) {
+	t.Helper()
+	writeFixtureFile(t, home, ".claude/skills/agency-backend-architect/SKILL.md",
+		"---\nname: agency-backend-architect\ndescription: Senior backend architect for Go and Python APIs, SQL databases, and server design.\n---\n# Backend Architect\n",
+	)
+	writeFixtureFile(t, home, ".claude/skills/agency-code-reviewer/SKILL.md",
+		"---\nname: agency-code-reviewer\ndescription: Expert code reviewer for correctness, maintainability, security, and performance reviews.\n---\n# Code Reviewer\n",
+	)
+	writeFixtureFile(t, home, ".claude/skills/agency-security-engineer/SKILL.md",
+		"---\nname: agency-security-engineer\ndescription: Application security specialist for authentication, authorization, crypto, secrets, and threat modeling.\n---\n# Security Engineer\n",
+	)
+	writeFixtureFile(t, home, ".claude/skills/steward-init/SKILL.md",
+		"---\nname: steward-init\ndescription: Managed StewardKit onboarding workflow skill.\n---\n# Steward Init\n",
+	)
+}
+
+func setupProjectGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	initGitFixture(t, dir, "main")
+	writeFixtureFile(t, dir, "src/app.py", "def add(a: int, b: int) -> int:\n    return a + b\n")
+	writeFixtureFile(t, dir, "tests/test_app.py", "def test_add():\n    assert 1 + 1 == 2\n")
+	writeFixtureFile(t, dir, "docs/intent.md", "# Intent\n\nBuild a clean app.\n")
+	writeFixtureFile(t, dir, "docs/how-it-works.md", "# How It Works\n\nSimple math.\n")
+	writeFixtureFile(t, dir, "docs/tests.md", "# Tests\n\n### tests/test_app.py\n\n- `test_add`: Verifies addition works.\n")
+	writeFixtureFile(t, dir, "docs/findings.md", "# Findings\n")
+	writeFixtureFile(t, dir, "docs/nits/README.md", "# Nits\n")
+
+	code, out, errOut := runCLI(t, nil,
+		"init", dir,
+		"--profile", "standard",
+		"--harnesses", "claude",
+		"--default-branch", "main",
+		"--delivery-mode", "direct-merge",
+		"--timezone", "UTC",
+		"--clock-format", "24h",
+		"--min-free-disk-gb", "0",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("init fixture failed (code=%d): out=%s err=%s", code, out, errOut)
+	}
+
+	runGitFixture(t, dir, "add", ".")
+	runGitFixture(t, dir, "commit", "-m", "initial commit")
+	runGitFixture(t, dir, "checkout", "-b", "feat/stage5-parity")
+}
+
+func TestStage5All16SubcommandsRegistered(t *testing.T) {
+	t.Parallel()
+	app := cli.NewApp(&strings.Builder{}, &strings.Builder{})
+	root := app.NewRootCommand()
+
+	want := []string{
+		"install-global",
+		"init",
+		"config",
+		"user-config",
+		"scaffold-ci",
+		"sync",
+		"uninstall-repo",
+		"check-tests",
+		"check-bar",
+		"nits",
+		"findings",
+		"doctor",
+		"sweep-prep",
+		"skills",
+		"check-delivery",
+		"cleanup",
+	}
+	registered := make(map[string]bool)
+	for _, cmd := range root.Commands() {
+		registered[cmd.Name()] = true
+	}
+	for _, name := range want {
+		if !registered[name] {
+			t.Errorf("missing subcommand %q in NewRootCommand()", name)
+		}
+	}
+
+	// Missing subcommands on parent groups exit with code 2.
+	for _, parent := range []string{"skills", "nits", "findings"} {
+		code, _, errOut := runCLI(t, nil, parent)
+		if code != 2 {
+			t.Errorf("%s without subcommand: exit=%d, want 2 (stderr=%q)", parent, code, errOut)
+		}
+	}
+
+	// Help smoke checks for all 8 new commands + subcommands.
+	helpCases := [][]string{
+		{"uninstall-repo", "--help"},
+		{"skills", "list", "--help"},
+		{"skills", "match", "--help"},
+		{"nits", "add", "--help"},
+		{"nits", "archive", "--help"},
+		{"nits", "sync-github", "--help"},
+		{"findings", "record", "--help"},
+		{"findings", "drop", "--help"},
+		{"findings", "complete", "--help"},
+		{"findings", "archive", "--help"},
+		{"doctor", "--help"},
+		{"sweep-prep", "--help"},
+		{"check-delivery", "--help"},
+		{"cleanup", "--help"},
+	}
+	for _, args := range helpCases {
+		code, out, errOut := runCLI(t, nil, args...)
+		if code != 0 || strings.TrimSpace(out) == "" {
+			t.Errorf("%v failed: code=%d out=%q err=%q", args, code, out, errOut)
+		}
+	}
+
+	// Missing required flags exit with code 2.
+	requiredFlagCases := [][]string{
+		{"nits", "add"},
+		{"findings", "record"},
+		{"findings", "drop"},
+		{"findings", "complete"},
+	}
+	for _, args := range requiredFlagCases {
+		code, _, _ := runCLI(t, nil, args...)
+		if code != 2 {
+			t.Errorf("%v missing required flags: exit=%d, want 2", args, code)
+		}
+	}
+}
+
+func TestStage5UninstallRepoCLI(t *testing.T) {
+	t.Parallel()
+	repo := makeTempDirResolved(t)
+
+	code, out, errOut := runCLI(t, nil, "init", repo, "--harnesses", "claude", "--json")
+	if code != 0 {
+		t.Fatalf("init failed: %d %s %s", code, out, errOut)
+	}
+
+	// Dry run leaves files intact.
+	code, dryJSON, errOut := runCLI(t, nil, "uninstall-repo", repo, "--remove-config", "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("uninstall-repo --dry-run --json failed: %d %s %s", code, dryJSON, errOut)
+	}
+	var dryPayload map[string]any
+	if err := json.Unmarshal([]byte(dryJSON), &dryPayload); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, dryJSON)
+	}
+	if dryPayload["ok"] != true || dryPayload["dry_run"] != true || dryPayload["remove_config"] != true {
+		t.Errorf("unexpected dry-run payload: %v", dryPayload)
+	}
+	if _, err := os.Stat(filepath.Join(repo, config.ConfigFilename)); err != nil {
+		t.Errorf("dry-run unexpectedly deleted config: %v", err)
+	}
+
+	// Human dry-run output.
+	code, dryHuman, _ := runCLI(t, nil, "uninstall-repo", repo, "--dry-run")
+	if code != 0 || !strings.Contains(dryHuman, "[dry-run]") || !strings.Contains(dryHuman, "CLAUDE.md") {
+		t.Errorf("unexpected human dry-run output: code=%d out=%q", code, dryHuman)
+	}
+
+	// Real uninstall with --remove-config.
+	code, realJSON, errOut := runCLI(t, nil, "uninstall-repo", repo, "--remove-config", "--json")
+	if code != 0 {
+		t.Fatalf("uninstall-repo --remove-config --json failed: %d %s %s", code, realJSON, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(repo, config.ConfigFilename)); !os.IsNotExist(err) {
+		t.Errorf("expected .stewardkit.toml to be removed, stat err=%v", err)
+	}
+
+	// Nonexistent directory fails closed with JSON error envelope.
+	missing := filepath.Join(repo, "does-not-exist")
+	code, errJSON, _ := runCLI(t, nil, "uninstall-repo", missing, "--json")
+	if code != 1 || !strings.Contains(errJSON, `"ok": false`) {
+		t.Errorf("missing path expected exit 1 JSON error, got code=%d out=%q", code, errJSON)
+	}
+}
+
+func TestStage5SkillsCLI(t *testing.T) {
+	t.Parallel()
+	home := makeTempDirResolved(t)
+	emptyHome := makeTempDirResolved(t)
+	setupSkillsHome(t, home)
+
+	repo := filepath.Join(makeTempDirResolved(t), "skills_repo")
+	setupProjectGitRepo(t, repo)
+	writeFixtureFile(t, repo, "src/auth.py", "def verify_token(tok: str) -> bool:\n    return bool(tok)\n")
+
+	// skills list --json (excludes managed by default)
+	code, out, errOut := runCLI(t, nil, "skills", "list", repo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("skills list --json failed: %d %s %s", code, out, errOut)
+	}
+	var listPayload map[string]any
+	if err := json.Unmarshal([]byte(out), &listPayload); err != nil {
+		t.Fatal(err)
+	}
+	if listPayload["ok"] != true || listPayload["count"] != float64(3) {
+		t.Errorf("skills list count = %v, want 3 (out=%s)", listPayload["count"], out)
+	}
+
+	// skills list --include-managed --json
+	code, out, _ = runCLI(t, nil, "skills", "list", repo, "--home", home, "--include-managed", "--json")
+	if code != 0 {
+		t.Fatalf("skills list --include-managed failed: %d %s", code, out)
+	}
+	if err := json.Unmarshal([]byte(out), &listPayload); err != nil {
+		t.Fatal(err)
+	}
+	if listPayload["count"] != float64(4) {
+		t.Errorf("skills list --include-managed count = %v, want 4", listPayload["count"])
+	}
+
+	// skills list human (populated and empty)
+	code, humanList, _ := runCLI(t, nil, "skills", "list", repo, "--home", home)
+	if code != 0 || !strings.Contains(humanList, "agency-backend-architect") || !strings.Contains(humanList, "3 skill(s)") {
+		t.Errorf("unexpected skills list human: code=%d out=%q", code, humanList)
+	}
+	code, emptyHuman, _ := runCLI(t, nil, "skills", "list", repo, "--home", emptyHome)
+	if code != 0 || !strings.Contains(emptyHuman, "no specialist skills found") {
+		t.Errorf("unexpected empty skills list human: code=%d out=%q", code, emptyHuman)
+	}
+
+	// skills match query (JSON + human + unmatched)
+	code, matchJSON, errOut := runCLI(t, nil, "skills", "match", "backend", "api", "sql", "--repo", repo, "--home", home, "--limit", "2", "--json")
+	if code != 0 {
+		t.Fatalf("skills match --json failed: %d %s %s", code, matchJSON, errOut)
+	}
+	var matchPayload map[string]any
+	if err := json.Unmarshal([]byte(matchJSON), &matchPayload); err != nil {
+		t.Fatal(err)
+	}
+	if matchPayload["ok"] != true || matchPayload["matched"] != true || matchPayload["limit"] != float64(2) {
+		t.Errorf("unexpected skills match payload: %v", matchPayload)
+	}
+
+	code, matchHuman, _ := runCLI(t, nil, "skills", "match", "backend api", "--repo", repo, "--home", home)
+	if code != 0 || !strings.Contains(matchHuman, "#1 (") || !strings.Contains(matchHuman, "agency-backend-architect") {
+		t.Errorf("unexpected skills match human: code=%d out=%q", code, matchHuman)
+	}
+
+	code, unmatchHuman, _ := runCLI(t, nil, "skills", "match", "zzzz-no-such-domain", "--repo", repo, "--home", home)
+	if code != 0 || !strings.Contains(unmatchHuman, "no matching specialist skills found") {
+		t.Errorf("unexpected unmatched skills human: code=%d out=%q", code, unmatchHuman)
+	}
+
+	// skills match --from-diff (JSON + human)
+	code, diffJSON, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("skills match --from-diff --json failed: %d %s %s", code, diffJSON, errOut)
+	}
+	var diffPayload map[string]any
+	if err := json.Unmarshal([]byte(diffJSON), &diffPayload); err != nil {
+		t.Fatal(err)
+	}
+	if diffPayload["ok"] != true || diffPayload["mode"] != "from-diff" {
+		t.Errorf("unexpected from-diff payload: %v", diffPayload)
+	}
+	code, diffHuman, _ := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home)
+	if code != 0 || !strings.Contains(diffHuman, "MATCH") {
+		t.Errorf("unexpected from-diff human: code=%d out=%q", code, diffHuman)
+	}
+
+	// Validation error cases
+	errCases := [][]string{
+		{"skills", "match", "--json"},
+		{"skills", "match", "   ", "--json"},
+		{"skills", "match", "--from-diff", "extra", "--json"},
+		{"skills", "match", "backend", "--base", "main", "--json"},
+		{"skills", "match", "backend", "--limit", "0", "--json"},
+	}
+	for _, args := range errCases {
+		code, errJSON, _ := runCLI(t, nil, args...)
+		if code != 1 || !strings.Contains(errJSON, `"ok": false`) {
+			t.Errorf("%v expected exit 1 JSON error, got code=%d out=%q", args, code, errJSON)
+		}
+	}
+}
+
+func TestStage5NitsAndFindingsCLI(t *testing.T) {
+	t.Parallel()
+	home := makeTempDirResolved(t)
+	repo := filepath.Join(makeTempDirResolved(t), "nits_findings_repo")
+	setupProjectGitRepo(t, repo)
+
+	// nits add --dry-run
+	code, out, errOut := runCLI(t, nil,
+		"nits", "add", repo,
+		"--category", "style",
+		"--location", "src/app.py:1",
+		"--note", "Prefer explicit docstring",
+		"--dry-run",
+		"--home", home,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("nits add --dry-run failed: %d %s %s", code, out, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "docs/nits/style.md")); !os.IsNotExist(err) {
+		t.Errorf("dry-run should not have created docs/nits/style.md")
+	}
+
+	// nits add --no-new-nits fails closed
+	code, out, _ = runCLI(t, nil,
+		"nits", "add", repo,
+		"--category", "style",
+		"--location", "src/app.py:1",
+		"--note", "Blocked nit",
+		"--no-new-nits",
+		"--home", home,
+		"--json",
+	)
+	if code != 1 || !strings.Contains(out, `"ok": false`) {
+		t.Errorf("--no-new-nits expected exit 1 JSON error, got code=%d out=%q", code, out)
+	}
+
+	// nits add real Open + Resolved rows
+	code, out, errOut = runCLI(t, nil,
+		"nits", "add", repo,
+		"--category", "style",
+		"--location", "src/app.py:1",
+		"--note", "Keep open nit",
+		"--status", "Open",
+		"--home", home,
+	)
+	if code != 0 || !strings.Contains(out, "PASS") || !strings.Contains(out, "created") {
+		t.Fatalf("nits add open human failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = runCLI(t, nil,
+		"nits", "add", repo,
+		"--category", "style",
+		"--location", "src/app.py:2",
+		"--note", "Done nit",
+		"--status", "Resolved",
+		"--home", home,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("nits add resolved failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// nits archive --dry-run and real
+	code, archDry, _ := runCLI(t, nil, "nits", "archive", repo, "--dry-run", "--home", home, "--json")
+	if code != 0 || !strings.Contains(archDry, `"archived_count": 1`) || !strings.Contains(archDry, `"open_remaining": 1`) {
+		t.Errorf("unexpected nits archive dry-run: code=%d out=%q", code, archDry)
+	}
+	code, archHuman, errOut := runCLI(t, nil, "nits", "archive", repo, "--home", home)
+	if code != 0 || !strings.Contains(archHuman, "PASS") || !strings.Contains(archHuman, "archive/style.md") {
+		t.Errorf("unexpected nits archive human: code=%d out=%q err=%q", code, archHuman, errOut)
+	}
+
+	// nits sync-github fails cleanly without remote
+	code, ghErr, _ := runCLI(t, nil, "nits", "sync-github", repo, "--dry-run", "--home", home, "--json")
+	if code != 1 || !strings.Contains(ghErr, `"ok": false`) {
+		t.Errorf("nits sync-github without remote expected exit 1 JSON error, got code=%d out=%q", code, ghErr)
+	}
+
+	// findings record -> drop -> complete -> archive
+	code, recJSON, errOut := runCLI(t, nil,
+		"findings", "record", repo,
+		"--id", "F-1",
+		"--status", "Fixed",
+		"--summary", "Fixed integer overflow edge case",
+		"--triage", "Keep",
+		"--bar", "Bug",
+		"--branch-status", "In Progress",
+		"--step", "Round 1 Fixes",
+		"--home", home,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("findings record failed: code=%d out=%q err=%q", code, recJSON, errOut)
+	}
+	var recPayload map[string]any
+	if err := json.Unmarshal([]byte(recJSON), &recPayload); err != nil {
+		t.Fatal(err)
+	}
+	if recPayload["ok"] != true || recPayload["action"] != "record" || recPayload["finding_id"] != "F-1" {
+		t.Errorf("unexpected findings record payload: %v", recPayload)
+	}
+
+	code, dropHuman, errOut := runCLI(t, nil,
+		"findings", "drop", repo,
+		"--id", "F-2",
+		"--reason", "Out of Bar stylistic preference",
+		"--summary", "Style nit",
+		"--home", home,
+	)
+	if code != 0 || !strings.Contains(dropHuman, "PASS") {
+		t.Fatalf("findings drop human failed: code=%d out=%q err=%q", code, dropHuman, errOut)
+	}
+
+	code, compJSON, errOut := runCLI(t, nil,
+		"findings", "complete", repo,
+		"--summary", "All findings cleared cleanly",
+		"--merge-commit", "abcdef12",
+		"--home", home,
+		"--json",
+	)
+	if code != 0 || !strings.Contains(compJSON, `"action": "complete"`) {
+		t.Fatalf("findings complete failed: code=%d out=%q err=%q", code, compJSON, errOut)
+	}
+
+	// --delete rejected in single-file mode
+	code, delErr, _ := runCLI(t, nil, "findings", "archive", repo, "--delete", "--home", home, "--json")
+	if code != 1 || !strings.Contains(delErr, `"ok": false`) {
+		t.Errorf("findings archive --delete in single-file mode expected exit 1, got code=%d out=%q", code, delErr)
+	}
+
+	// Real findings archive
+	code, archFindJSON, errOut := runCLI(t, nil, "findings", "archive", repo, "--home", home, "--json")
+	if code != 0 || !strings.Contains(archFindJSON, `"archived_count": 1`) {
+		t.Fatalf("findings archive failed: code=%d out=%q err=%q", code, archFindJSON, errOut)
+	}
+
+	// Global chat mode outputs rendered markdown cleanly without writing files
+	globalDir := makeTempDirResolved(t)
+	code, chatOut, errOut := runCLI(t, nil,
+		"findings", "record", globalDir,
+		"--id", "G-1",
+		"--status", "Open",
+		"--summary", "Chat mode finding",
+		"--branch", "feat/chat",
+		"--home", home,
+	)
+	if code != 0 || !strings.Contains(chatOut, "INFO") || !strings.Contains(chatOut, "G-1") {
+		t.Errorf("global chat findings record failed: code=%d out=%q err=%q", code, chatOut, errOut)
+	}
+	code, chatNitOut, errOut := runCLI(t, nil,
+		"nits", "add", globalDir,
+		"--category", "dx",
+		"--location", "README.md",
+		"--note", "Chat mode nit",
+		"--home", home,
+	)
+	if code != 0 || !strings.Contains(chatNitOut, "global chat mode") {
+		t.Errorf("global chat nits add failed: code=%d out=%q err=%q", code, chatNitOut, errOut)
+	}
+}
+
+func TestStage5DoctorSweepPrepDeliveryCleanupCLI(t *testing.T) {
+	t.Parallel()
+	home := makeTempDirResolved(t)
+	setupSkillsHome(t, home)
+	repo := filepath.Join(makeTempDirResolved(t), "workflow_repo")
+	setupProjectGitRepo(t, repo)
+
+	// Make a committed reviewable change on the feature branch.
+	writeFixtureFile(t, repo, "src/app.py", "def add(a: int, b: int) -> int:\n    return a + b\n\ndef mul(a: int, b: int) -> int:\n    return a * b\n")
+	runGitFixture(t, repo, "add", "src/app.py")
+	runGitFixture(t, repo, "commit", "-m", "add mul")
+
+	// 1. doctor with --min-free-gb alias + exact 3-key JSON schema
+	code, docJSON, errOut := runCLI(t, nil, "doctor", repo, "--home", home, "--min-free-gb", "0", "--allow-missing-specialists", "--json")
+	if code != 0 && code != 1 {
+		t.Fatalf("doctor unexpected exit=%d out=%s err=%s", code, docJSON, errOut)
+	}
+	var docPayload map[string]any
+	if err := json.Unmarshal([]byte(docJSON), &docPayload); err != nil {
+		t.Fatalf("doctor invalid JSON: %v\n%s", err, docJSON)
+	}
+	if len(docPayload) != 3 {
+		t.Errorf("doctor --json must have exactly 3 top-level keys (ok, repo, checks), got %d: %v", len(docPayload), docPayload)
+	}
+	for _, k := range []string{"ok", "repo", "checks"} {
+		if _, exists := docPayload[k]; !exists {
+			t.Errorf("doctor --json missing key %q", k)
+		}
+	}
+
+	// 2. sweep-prep diff mode + --out bundle + human + JSON
+	bundleOut := filepath.Join(makeTempDirResolved(t), "handoff.md")
+	code, spJSON, errOut := runCLI(t, nil,
+		"sweep-prep", repo,
+		"--base", "main",
+		"--grep", "def mul",
+		"--out", bundleOut,
+		"--home", home,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("sweep-prep --json failed: code=%d out=%s err=%s", code, spJSON, errOut)
+	}
+	if _, err := os.Stat(bundleOut); err != nil {
+		t.Errorf("expected sweep-prep bundle written to %s: %v", bundleOut, err)
+	}
+	code, spHuman, _ := runCLI(t, nil, "sweep-prep", repo, "--base", "main", "--home", home)
+	if code != 0 || !strings.Contains(spHuman, "branch") || !strings.Contains(spHuman, "changes") {
+		t.Errorf("unexpected sweep-prep human: code=%d out=%q", code, spHuman)
+	}
+
+	// 3. sweep-prep --baseline + --max-bytes
+	baseOut := filepath.Join(makeTempDirResolved(t), "baseline.md")
+	code, bJSON, errOut := runCLI(t, nil,
+		"sweep-prep", repo,
+		"--baseline",
+		"--max-bytes", "50000",
+		"--out", baseOut,
+		"--home", home,
+		"--json",
+	)
+	if code != 0 || !strings.Contains(bJSON, `"baseline": true`) {
+		t.Fatalf("sweep-prep --baseline --json failed: code=%d out=%s err=%s", code, bJSON, errOut)
+	}
+	code, bHuman, _ := runCLI(t, nil, "sweep-prep", repo, "--baseline", "--home", home)
+	if code != 0 || !strings.Contains(bHuman, "baseline") || !strings.Contains(bHuman, "chunk_1") {
+		t.Errorf("unexpected sweep-prep --baseline human: code=%d out=%q", code, bHuman)
+	}
+
+	// sweep-prep flag conflict errors
+	conflictCases := [][]string{
+		{"sweep-prep", repo, "--max-bytes", "1000", "--json"},
+		{"sweep-prep", repo, "--baseline", "--prev-sha", "HEAD", "--json"},
+		{"sweep-prep", repo, "--baseline", "--grep", "foo", "--json"},
+		{"sweep-prep", repo, "--baseline", "--no-auto-refs", "--json"},
+		{"sweep-prep", repo, "--baseline", "--no-prescreens", "--json"},
+		{"sweep-prep", repo, "--out", "   ", "--json"},
+	}
+	for _, args := range conflictCases {
+		code, errJSON, _ := runCLI(t, nil, args...)
+		if code != 1 || !strings.Contains(errJSON, `"ok": false`) {
+			t.Errorf("%v expected exit 1 JSON error, got code=%d out=%q", args, code, errJSON)
+		}
+	}
+
+	// 4. check-delivery clean (PASS) vs dirty working tree (FAIL) + unknown --no-prescreens rejected
+	code, cdJSON, errOut := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	if code != 0 || !strings.Contains(cdJSON, `"ok": true`) {
+		t.Fatalf("check-delivery clean failed: code=%d out=%s err=%s", code, cdJSON, errOut)
+	}
+	code, cdHuman, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home)
+	if code != 0 || !strings.Contains(cdHuman, "delivery") {
+		t.Errorf("unexpected check-delivery human: code=%d out=%q", code, cdHuman)
+	}
+	code, _, noPreErr := runCLI(t, nil, "check-delivery", repo, "--no-prescreens")
+	if code != 2 || !strings.Contains(noPreErr, "unknown flag: --no-prescreens") {
+		t.Errorf("check-delivery --no-prescreens expected exit 2 unknown flag, got code=%d stderr=%q", code, noPreErr)
+	}
+
+	// 5. cleanup dry-run and real removal + scratch dir + symlink skipped
+	writeFixtureFile(t, repo, ".pytest_cache/README.md", "cache\n")
+	scratch := makeTempDirResolved(t)
+	writeFixtureFile(t, scratch, "pytest-of-test/tmp.txt", "temp\n")
+	if runtime.GOOS != "windows" {
+		targetDir := makeTempDirResolved(t)
+		if err := os.Symlink(targetDir, filepath.Join(repo, ".ruff_cache")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	code, clDryJSON, errOut := runCLI(t, nil, "cleanup", repo, "--scratch", scratch, "--dry-run", "--home", home, "--json")
+	if code != 0 || !strings.Contains(clDryJSON, `"dry_run": true`) {
+		t.Fatalf("cleanup --dry-run --json failed: code=%d out=%s err=%s", code, clDryJSON, errOut)
+	}
+	code, clHuman, errOut := runCLI(t, nil, "cleanup", repo, "--scratch", scratch, "--home", home)
+	if code != 0 || !strings.Contains(clHuman, "summary") {
+		t.Fatalf("cleanup human failed: code=%d out=%q err=%q", code, clHuman, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".pytest_cache")); !os.IsNotExist(err) {
+		t.Errorf("expected .pytest_cache removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(scratch, "pytest-of-test")); !os.IsNotExist(err) {
+		t.Errorf("expected scratch pytest-of-test removed, err=%v", err)
+	}
+	// Clean second run reports no matching ephemeral artifacts.
+	code, clEmpty, _ := runCLI(t, nil, "cleanup", repo, "--home", home)
+	if code != 0 || !strings.Contains(clEmpty, "no matching ephemeral artifacts found") {
+		t.Errorf("unexpected clean cleanup human: code=%d out=%q", code, clEmpty)
+	}
+}
+
+func TestStage5DoctorModesAndRuntimeCheck(t *testing.T) {
+	t.Parallel()
+	repoRoot := findRepoRoot(t)
+	docHome := makeTempDirResolved(t)
+	setupSkillsHome(t, docHome)
+
+	code, out, errOut := runCLI(t, nil, "install-global", "--kit-root", repoRoot, "--home", docHome, "--harnesses", "claude", "--json")
+	if code != 0 {
+		t.Fatalf("install-global for doctor test failed: %d %s %s", code, out, errOut)
+	}
+
+	assertDoctorMode := func(label, targetRepo, homeDir string, wantCode int) map[string]any {
+		t.Helper()
+		code, out, errOut := runCLI(t, nil, "doctor", targetRepo, "--kit-root", repoRoot, "--home", homeDir, "--min-free-disk-gb", "0", "--json")
+		if code != wantCode {
+			t.Fatalf("[%s] exit=%d, want %d (out=%s err=%s)", label, code, wantCode, out, errOut)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("[%s] invalid JSON: %v\n%s", label, err, out)
+		}
+		if len(payload) != 3 {
+			t.Errorf("[%s] expected 3 top-level keys (ok, repo, checks), got %d: %v", label, len(payload), payload)
+		}
+		checksRaw, ok := payload["checks"].([]any)
+		if !ok || len(checksRaw) == 0 {
+			t.Fatalf("[%s] expected non-empty checks array, got %v", label, payload["checks"])
+		}
+		foundRuntime := false
+		for _, item := range checksRaw {
+			m, _ := item.(map[string]any)
+			if m["name"] == "runtime" && m["status"] == "PASS" {
+				foundRuntime = true
+			}
+			if m["name"] == "python_version" {
+				t.Errorf("[%s] unexpected obsolete python_version check in Go binary doctor output", label)
+			}
+		}
+		if !foundRuntime {
+			t.Errorf("[%s] missing PASS runtime check in %s", label, out)
+		}
+		return payload
+	}
+
+	// Project Mode
+	projRepo := filepath.Join(makeTempDirResolved(t), "doc_proj")
+	setupProjectGitRepo(t, projRepo)
+	projPayload := assertDoctorMode("doctor project", projRepo, docHome, 0)
+	if projPayload["ok"] != true {
+		t.Errorf("doctor project ok = %v, want true", projPayload["ok"])
+	}
+
+	// Global Mode
+	globalDir := makeTempDirResolved(t)
+	globalPayload := assertDoctorMode("doctor global", globalDir, docHome, 0)
+	if globalPayload["ok"] != true {
+		t.Errorf("doctor global ok = %v, want true", globalPayload["ok"])
+	}
+
+	// Excluded Mode
+	exclHome := makeTempDirResolved(t)
+	exclDir := filepath.Join(makeTempDirResolved(t), "doc_excl")
+	if err := os.MkdirAll(exclDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = runCLI(t, nil, "user-config", "init", "--home", exclHome, "--exclude-path", exclDir, "--json")
+	if code != 0 {
+		t.Fatalf("user-config init for excluded doctor failed: %d %s %s", code, out, errOut)
+	}
+	exclPayload := assertDoctorMode("doctor excluded", exclDir, exclHome, 0)
+	if exclPayload["ok"] != true {
+		t.Errorf("doctor excluded ok = %v, want true", exclPayload["ok"])
+	}
+}
+
+func TestStage5DoctorKitRootValidationAndCycles(t *testing.T) {
+	t.Parallel()
+	home := makeTempDirResolved(t)
+	setupSkillsHome(t, home)
+	repo := filepath.Join(makeTempDirResolved(t), "doctor_kit_repo")
+	setupProjectGitRepo(t, repo)
+
+	tmp := makeTempDirResolved(t)
+
+	assertKitManifestsFail := func(t *testing.T, label, kitRoot string) {
+		t.Helper()
+		code, out, errOut := runCLI(
+			t,
+			nil,
+			"doctor", repo,
+			"--kit-root", kitRoot,
+			"--home", home,
+			"--min-free-gb", "0",
+			"--allow-missing-specialists",
+			"--json",
+		)
+		if code != 1 {
+			t.Fatalf("%s: expected exit code 1, got %d (out=%s err=%s)", label, code, out, errOut)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("%s: invalid JSON output: %v\n%s", label, err, out)
+		}
+		if _, hasErr := payload["error"]; hasErr {
+			t.Fatalf("%s: expected structured doctor report (not fatal error envelope), got %s", label, out)
+		}
+		if payload["ok"] != false {
+			t.Errorf("%s: expected ok=false, got %v", label, payload["ok"])
+		}
+		checksRaw, ok := payload["checks"].([]any)
+		if !ok || len(checksRaw) == 0 {
+			t.Fatalf("%s: expected non-empty checks array, got %v", label, payload["checks"])
+		}
+		foundFail := false
+		for _, item := range checksRaw {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if m["name"] == "kit_manifests" && m["status"] == "FAIL" {
+				foundFail = true
+				break
+			}
+		}
+		if !foundFail {
+			t.Errorf("%s: expected kit_manifests FAIL inside checks, got %s", label, out)
+		}
+	}
+
+	// 1. Regular file passed to --kit-root emits kit_manifests FAIL inside checks.
+	regularFile := filepath.Join(tmp, "not_a_dir.txt")
+	if err := os.WriteFile(regularFile, []byte("plain file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	assertKitManifestsFail(t, "regular-file --kit-root", regularFile)
+
+	if runtime.GOOS != "windows" {
+		// 2. Broken symlink passed to --kit-root emits kit_manifests FAIL inside checks.
+		brokenLink := filepath.Join(tmp, "broken_kit_link")
+		if err := os.Symlink(filepath.Join(tmp, "missing_kit_target"), brokenLink); err != nil {
+			t.Fatal(err)
+		}
+		assertKitManifestsFail(t, "broken-symlink --kit-root", brokenLink)
+
+		// 3. Symlink loop passed to --kit-root still fails closed with fatal error envelope.
+		loopA := filepath.Join(tmp, "kit_loop_a")
+		loopB := filepath.Join(tmp, "kit_loop_b")
+		if err := os.Symlink(loopB, loopA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(loopA, loopB); err != nil {
+			t.Fatal(err)
+		}
+		code, loopOut, errOut := runCLI(
+			t,
+			nil,
+			"doctor", repo,
+			"--kit-root", loopA,
+			"--home", home,
+			"--min-free-gb", "0",
+			"--json",
+		)
+		if code != 1 {
+			t.Fatalf("symlink-loop --kit-root: expected exit 1, got %d (out=%s err=%s)", code, loopOut, errOut)
+		}
+		var loopPayload map[string]any
+		if err := json.Unmarshal([]byte(loopOut), &loopPayload); err != nil {
+			t.Fatalf("symlink-loop --kit-root: invalid JSON: %v\n%s", err, loopOut)
+		}
+		if loopPayload["ok"] != false || loopPayload["error"] == nil {
+			t.Errorf("symlink-loop --kit-root: expected fatal ok=false error envelope, got %s", loopOut)
+		}
+		if _, hasChecks := loopPayload["checks"]; hasChecks {
+			t.Errorf("symlink-loop --kit-root: should abort before checks, got %s", loopOut)
+		}
+	}
+}

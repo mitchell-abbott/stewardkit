@@ -1,0 +1,1687 @@
+package prescreens
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
+)
+
+func buildAddedDiff(relPath, content string) string {
+	trimmed := strings.TrimSuffix(content, "\n")
+	lines := strings.Split(trimmed, "\n")
+	var b strings.Builder
+	b.WriteString("diff --git a/")
+	b.WriteString(relPath)
+	b.WriteString(" b/")
+	b.WriteString(relPath)
+	b.WriteString("\n--- /dev/null\n+++ b/")
+	b.WriteString(relPath)
+	b.WriteString("\n@@ -0,0 +1,")
+	b.WriteString(itoa(len(lines)))
+	b.WriteString(" @@\n")
+	for _, ln := range lines {
+		b.WriteByte('+')
+		b.WriteString(ln)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestDiffParserHandlesCQuotedPathsBinaryAndSpoofing(t *testing.T) {
+	diffText := strings.Join([]string{
+		`diff --git a/sub/dir/file.py b/sub/dir/file.py`,
+		`--- a/sub/dir/file.py`,
+		`+++ b/sub/dir/file.py` + "\t2026-01-01 00:00:00",
+		`@@ -1,2 +10,4 @@`,
+		` context`,
+		`-removed`,
+		`+added_one`,
+		`+++ /dev/null`,
+		`+added_three` + "\r+++ /dev/null\x0cafter",
+		`\ No newline at end of file`,
+		`diff --git a/sub/bin.dat b/sub/bin.dat`,
+		`Binary files /dev/null and b/sub/bin.dat differ`,
+		`diff --git a/sub/deleted.py b/sub/deleted.py`,
+		`--- a/sub/deleted.py`,
+		`+++ /dev/null`,
+		`@@ -1,1 +0,0 @@`,
+		`-gone`,
+		`diff --git "a/sub/caf\303\251\tname.py" "b/sub/caf\303\251\tname.py"`,
+		`--- /dev/null`,
+		`+++ "b/sub/caf\303\251\tname.py"`,
+		`@@ -0,0 +1,1 @@`,
+		`+x = 1`,
+		`diff --git a/outside/other.py b/outside/other.py`,
+		`--- /dev/null`,
+		`+++ b/outside/other.py`,
+		`@@ -0,0 +1,1 @@`,
+		`+ignored = True`,
+	}, "\n") + "\n"
+
+	entries := IterDiffAddedLines(diffText, "sub")
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 entries inside sub, got %d: %+v", len(entries), entries)
+	}
+	if entries[0].Path != "dir/file.py" || entries[0].Line != 11 || entries[0].Text != "added_one" {
+		t.Fatalf("entry 0 mismatch: %+v", entries[0])
+	}
+	if entries[1].Path != "dir/file.py" || entries[1].Line != 12 || entries[1].Text != "++ /dev/null" {
+		t.Fatalf("entry 1 spoofing mismatch: %+v", entries[1])
+	}
+	if entries[2].Path != "dir/file.py" || entries[2].Line != 13 || !strings.Contains(entries[2].Text, "after") {
+		t.Fatalf("entry 2 embedded CR/FF mismatch: %+v", entries[2])
+	}
+	if entries[3].Path != "café\tname.py" || entries[3].Line != 1 || entries[3].Text != "x = 1" {
+		t.Fatalf("entry 3 C-quoted octal/tab decode mismatch: %+v", entries[3])
+	}
+}
+
+func TestSecretScanDetectsTokensRedactsSnippetsAndSkipsPlaceholders(t *testing.T) {
+	// Construct synthetic tokens dynamically so no literal secret lives in test source.
+	ghClassic := "ghp_" + strings.Repeat("aB3d", 9)
+	ghPat := "github_pat_" + strings.Repeat("9zXyW8vU7tS6", 2)
+	pypiTok := "pypi-" + strings.Repeat("kLmN2pQr", 5)
+	awsReal := "AKIA" + "7X9Q2M4P8L3K5N6W"
+	awsDocPlaceholder := "AKIA" + "IOSFODNN7EXAMPLE"
+	slackTok := "xoxb-" + "1234567890-abcdef123456"
+	stripeTok := "sk_live_" + strings.Repeat("51AbCdEf98", 3)
+	aiAntTok := "sk-ant-api03-" + strings.Repeat("qR7sT9uV1wX3", 2)
+	aiProjTok := "sk-proj-" + strings.Repeat("mN4pQ6rS8tU2", 2)
+	realURLPw := "MyS3cr3tP4ssword99"
+	realURL := "https://" + "svc_admin:" + realURLPw + "@db.prod.internal:5432/app"
+	pemHeader := "-----BEGIN RSA " + "PRIVATE KEY-----"
+	pemBody := "MIIEpAIBAAKCAQEA7fakeKeyMaterialLine1234567890"
+	pemFooter := "-----END RSA " + "PRIVATE KEY-----"
+
+	diffLines := []string{
+		"diff --git a/src/secrets.py b/src/secrets.py",
+		"--- a/src/secrets.py",
+		"+++ b/src/secrets.py",
+		"@@ -1,2 +1,22 @@",
+		" # context line",
+		"-old_removed = 1",
+		"+PEM = '" + pemHeader + "'  # allow-secret",
+		"+KEY_BODY = '" + pemBody + "'",
+		"+PEM_END = '" + pemFooter + "'",
+		"+GH1 = '" + ghClassic + "'  # pragma: allowlist secret",
+		"+GH2 = '" + ghPat + "'",
+		"+PYPI = '" + pypiTok + "'",
+		"+AWS_REAL = '" + awsReal + "'",
+		"+AWS_DOC = '" + awsDocPlaceholder + "'",
+		"+AWS_SAME = 'AKIA" + strings.Repeat("A", 16) + "'",
+		"+GH_PLACEHOLDER = 'ghp_REDACTED" + strings.Repeat("xY9z", 8) + "'",
+		"+SLACK = '" + slackTok + "'",
+		"+STRIPE = '" + stripeTok + "'",
+		"+ANT = '" + aiAntTok + "'",
+		"+PROJ = '" + aiProjTok + "'",
+		"+DB_URL = '" + realURL + "'",
+		"+TMPL_URL_1 = 'https://user:${SUPER_SECRET_PW}@db.prod.internal/app'",
+		"+TMPL_URL_2 = 'https://user:{{SUPER_SECRET_PW}}@db.prod.internal/app'",
+		"+TMPL_URL_3 = 'https://user:{password_var}@db.prod.internal/app'",
+		"+DOC_URL_1 = 'https://admin:RealLookingPass99@example.com/api'",
+		"+DOC_URL_2 = 'https://admin:RealLookingPass99@localhost/api'",
+		"+DOC_URL_3 = 'https://user:password@db.prod.internal/api'",
+		"+++ /dev/null",
+		"+SPOOF = 'before'\r+++ /dev/null\x0c" + ghClassic,
+		`\ No newline at end of file`,
+	}
+	diffText := strings.Join(diffLines, "\n") + "\n"
+
+	addedEntries := IterDiffAddedLines(diffText, "")
+	if len(addedEntries) == 0 || addedEntries[0].Path != "src/secrets.py" || addedEntries[0].Line != 2 {
+		t.Fatalf("unexpected first added entry: %+v", addedEntries[0])
+	}
+	last := addedEntries[len(addedEntries)-1]
+	if last.Path != "src/secrets.py" || !strings.Contains(last.Text, ghClassic) {
+		t.Fatalf("spoofed last added entry missed secret: %+v", last)
+	}
+
+	findings := ScanDiffSecrets(diffText, "", nil)
+	counts := map[string]int{}
+	for _, f := range findings {
+		counts[f.RuleID]++
+	}
+	if counts["private_key_header"] != 1 {
+		t.Fatalf("expected 1 private_key_header, got %d", counts["private_key_header"])
+	}
+	if counts["github_token"] != 3 {
+		t.Fatalf("expected 3 github_token, got %d", counts["github_token"])
+	}
+	if counts["pypi_token"] != 1 {
+		t.Fatalf("expected 1 pypi_token, got %d", counts["pypi_token"])
+	}
+	if counts["aws_access_key"] != 1 {
+		t.Fatalf("expected 1 aws_access_key, got %d", counts["aws_access_key"])
+	}
+	if counts["slack_token"] != 1 {
+		t.Fatalf("expected 1 slack_token, got %d", counts["slack_token"])
+	}
+	if counts["stripe_live_key"] != 1 {
+		t.Fatalf("expected 1 stripe_live_key, got %d", counts["stripe_live_key"])
+	}
+	if counts["ai_provider_key"] != 2 {
+		t.Fatalf("expected 2 ai_provider_key, got %d", counts["ai_provider_key"])
+	}
+	if counts["url_embedded_credentials"] != 1 {
+		t.Fatalf("expected 1 url_embedded_credentials, got %d", counts["url_embedded_credentials"])
+	}
+
+	rawSecrets := []string{
+		ghClassic, ghPat, pypiTok, awsReal, slackTok, stripeTok,
+		aiAntTok, aiProjTok, realURLPw, pemBody,
+	}
+	for _, f := range findings {
+		if f.Category != CategorySecret || f.Severity != SeverityFail {
+			t.Fatalf("unexpected finding metadata: %+v", f)
+		}
+		for _, raw := range rawSecrets {
+			if strings.Contains(f.Snippet, raw) || strings.Contains(f.Summary, raw) {
+				t.Fatalf("raw secret %q leaked in finding %+v", raw, f)
+			}
+		}
+	}
+
+	// Direct redaction keeps placeholders intact while redacting real tokens.
+	redactedSample := RedactSecretsInText("doc=" + awsDocPlaceholder + " real=" + awsReal)
+	if !strings.Contains(redactedSample, awsDocPlaceholder) || strings.Contains(redactedSample, awsReal) || !strings.Contains(redactedSample, "AKIA***REDACTED***") {
+		t.Fatalf("unexpected direct redaction output: %q", redactedSample)
+	}
+
+	// R1-2: Single-line inline escaped-\n PEM redaction must NOT corrupt subsequent normal lines.
+	inlinePemSecret := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9"
+	inlinePemText := "+KEY = \"" + pemHeader + `\n` + inlinePemSecret + `\n` + pemFooter + "\"\n+NORMAL_LINE_AFTER = 'keep_me_intact'\n"
+	redactedInline := RedactSecretsInText(inlinePemText)
+	if strings.Contains(redactedInline, inlinePemSecret) ||
+		!strings.Contains(redactedInline, "***REDACTED PEM KEY MATERIAL***") ||
+		!strings.Contains(redactedInline, "+NORMAL_LINE_AFTER = 'keep_me_intact'") {
+		t.Fatalf("inline PEM redaction mismatch: %q", redactedInline)
+	}
+
+	// R1-2: In-hunk `+++ ` / `--- ` lines inside a multiline PEM block must NOT terminate redaction early.
+	headerTrailSecret := "TRAILING_SECRET_ON_HEADER_LINE_XYZ"
+	postSpoofPemSecret := "MIIEpAIBAAKCAQEAPostSpoofSecretLine987654"
+	footerLeadSecret := "LEADING_SECRET_BEFORE_FOOTER_ABC"
+	spoofPemText := strings.Join([]string{
+		"+" + pemHeader + headerTrailSecret,
+		"+MIIE_FIRST_LINE_SECRET",
+		"+++ b/fake_header.py",
+		"--- a/fake_header.py",
+		"+" + postSpoofPemSecret,
+		"+" + footerLeadSecret + pemFooter,
+		"+SAFE_AFTER_FOOTER = 42",
+	}, "\n") + "\n"
+	redactedSpoofPem := RedactSecretsInText(spoofPemText)
+	for _, leaked := range []string{headerTrailSecret, "MIIE_FIRST_LINE_SECRET", postSpoofPemSecret, footerLeadSecret} {
+		if strings.Contains(redactedSpoofPem, leaked) {
+			t.Fatalf("PEM secret %q leaked in %q", leaked, redactedSpoofPem)
+		}
+	}
+	if !strings.Contains(redactedSpoofPem, "+SAFE_AFTER_FOOTER = 42") {
+		t.Fatalf("safe line after PEM footer corrupted: %q", redactedSpoofPem)
+	}
+
+	// R1-2: PGP PRIVATE KEY BLOCK headers and bodies are detected and redacted.
+	pgpHeader := "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----"
+	pgpBody := "lQOYBGPgpSecretMaterialLine1234567890"
+	pgpFooter := "-----END PGP " + "PRIVATE KEY BLOCK-----"
+	pgpDiff := buildAddedDiff("src/pgp.py", pgpHeader+"\n"+pgpBody+"\n"+pgpFooter+"\n")
+	pgpHits := ScanDiffSecrets(pgpDiff, "", nil)
+	if len(pgpHits) == 0 || pgpHits[0].RuleID != "private_key_header" {
+		t.Fatalf("expected PGP private_key_header hit, got %+v", pgpHits)
+	}
+	pgpRedacted := RedactSecretsInText(pgpDiff)
+	if strings.Contains(pgpRedacted, pgpBody) || !strings.Contains(pgpRedacted, "***REDACTED PEM KEY MATERIAL***") {
+		t.Fatalf("PGP body not redacted: %q", pgpRedacted)
+	}
+
+	// R1-5: Hardened edge cases.
+	pypiDashEnd := "pypi-" + strings.Repeat("AbCd1234", 4) + "-"
+	projDashEnd := "sk-proj-" + strings.Repeat("mN4pQ6rS8tU2", 2) + "-"
+	awsUnderscoreAdj := "AWS_" + awsReal
+	pypiSmuggled := "pypi-" + strings.Repeat("kLmN2pQr", 4) + "-example"
+	patSmuggled := "github_pat_" + strings.Repeat("9zXyW8vU7tS6", 2) + "_DUMMY"
+	urlTmplSmuggledPw := "RealP4ss${1}"
+	urlTmplSmuggled := "https://svc:" + urlTmplSmuggledPw + "@prod.internal/api"
+	pgPw := "PgPr0dS3cr3tPass99"
+	pgURL := "postgres://svc:" + pgPw + "@db.prod.internal:5432/app"
+	longPw := strings.Repeat("L0ngPr0dP4ss", 13) // 156 chars (>128, <=512)
+	longURL := "https://svc:" + longPw + "@vault.prod.internal/api"
+
+	hardenedBody := strings.Join([]string{
+		"A = '" + pypiDashEnd + "'",
+		"B = '" + projDashEnd + "'",
+		"C = '" + awsUnderscoreAdj + "'",
+		"D = '" + pypiSmuggled + "'",
+		"E = '" + patSmuggled + "'",
+		"F = '" + urlTmplSmuggled + "'",
+		"G = '" + pgURL + "'",
+		"H = '" + longURL + "'",
+		"I = 'ghp_EXAMPLE_REDACTED_PLACEHOLDER_1234'",
+	}, "\n") + "\n"
+	hardenedDiff := buildAddedDiff("src/hardened.py", hardenedBody)
+	hardenedHits := ScanDiffSecrets(hardenedDiff, "", nil)
+	hCounts := map[string]int{}
+	for _, h := range hardenedHits {
+		hCounts[h.RuleID]++
+	}
+	if hCounts["pypi_token"] != 2 || hCounts["ai_provider_key"] != 1 ||
+		hCounts["aws_access_key"] != 1 || hCounts["github_token"] != 1 ||
+		hCounts["url_embedded_credentials"] != 3 {
+		t.Fatalf("unexpected hardened counts: %+v", hCounts)
+	}
+	hardenedRedacted := RedactSecretsInText(hardenedDiff)
+	for _, secretVal := range []string{
+		pypiDashEnd, projDashEnd, awsReal, pypiSmuggled,
+		patSmuggled, urlTmplSmuggledPw, pgPw, longPw,
+	} {
+		if strings.Contains(hardenedRedacted, secretVal) {
+			t.Fatalf("secret %q leaked in hardenedRedacted", secretVal)
+		}
+		for _, h := range hardenedHits {
+			if strings.Contains(h.Snippet, secretVal) {
+				t.Fatalf("secret %q leaked in snippet %q", secretVal, h.Snippet)
+			}
+		}
+	}
+	if !strings.Contains(hardenedRedacted, "ghp_EXAMPLE_REDACTED_PLACEHOLDER_1234") {
+		t.Fatalf("placeholder token was unexpectedly redacted")
+	}
+
+	// R2-MEDIUM-1 & R2-LOW-1 cases.
+	tmplUserPw := "R2Pr0dS3cr3tPass88"
+	tmplUserURL := "postgres://%DB_USER%:" + tmplUserPw + "@db.prod.company.com:5432/app"
+	pctPunctPw := "%MyPr0dP4ss!99%"
+	pctPunctURL := "postgres://svc:" + pctPunctPw + "@db.prod.company.com/app"
+	bracePunctPw := "{MyPr0dP4ss!99}"
+	bracePunctURL := "https://svc:" + bracePunctPw + "@api.prod.company.com/v1"
+	ghPatDashSfx := "github_pat_" + strings.Repeat("7aBcDeFgHiJk", 2) + "-prod"
+	slackUnderSfx := "xoxb-" + "9876543210-zyxwvut98765" + "_backup"
+
+	r2Body := strings.Join([]string{
+		"U1 = '" + tmplUserURL + "'",
+		"U2 = '" + pctPunctURL + "'",
+		"U3 = '" + bracePunctURL + "'",
+		"U_SAFE1 = 'postgres://svc:${DB_PASSWORD}@db.prod.company.com/app'",
+		"U_SAFE2 = 'postgres://svc:%DB_PASS%@db.prod.company.com/app'",
+		"T1 = '" + ghPatDashSfx + "'",
+		"T2 = '" + slackUnderSfx + "'",
+	}, "\n") + "\n"
+	r2Diff := buildAddedDiff("src/r2_secrets.py", r2Body)
+	r2Hits := ScanDiffSecrets(r2Diff, "", nil)
+	r2Counts := map[string]int{}
+	for _, h := range r2Hits {
+		r2Counts[h.RuleID]++
+	}
+	if r2Counts["url_embedded_credentials"] != 3 || r2Counts["github_token"] != 1 || r2Counts["slack_token"] != 1 {
+		t.Fatalf("unexpected R2 counts: %+v", r2Counts)
+	}
+	r2Redacted := RedactSecretsInText(r2Diff)
+	for _, leaked := range []string{
+		tmplUserPw, pctPunctPw, bracePunctPw,
+		strings.Repeat("7aBcDeFgHiJk", 2), "9876543210-zyxwvut98765",
+	} {
+		if strings.Contains(r2Redacted, leaked) {
+			t.Fatalf("R2 secret %q leaked in redacted diff", leaked)
+		}
+	}
+	if !strings.Contains(r2Redacted, "postgres://svc:${DB_PASSWORD}@db.prod.company.com/app") ||
+		!strings.Contains(r2Redacted, "postgres://svc:%DB_PASS%@db.prod.company.com/app") {
+		t.Fatalf("safe template URLs were over-redacted: %q", r2Redacted)
+	}
+
+	// Policy file `.stewardkit.toml` can NEVER be exempted from secret scanning.
+	policyDiff := buildAddedDiff(".stewardkit.toml", "[stewardkit]\n# token = "+pypiTok+"\n")
+	policyHits := ScanDiffSecrets(policyDiff, "", []string{".stewardkit.toml"})
+	if len(policyHits) != 1 || policyHits[0].RuleID != "pypi_token" || strings.Contains(policyHits[0].Snippet, pypiTok) {
+		t.Fatalf("policy file exemption bypass: %+v", policyHits)
+	}
+
+	// Regular exempt path IS skipped.
+	exemptDiff := buildAddedDiff("docs/findings.md", "Exempt ref: "+ghClassic+"\n")
+	exemptHits := ScanDiffSecrets(exemptDiff, "", []string{"docs/findings.md"})
+	if len(exemptHits) != 0 {
+		t.Fatalf("expected exempt file to be skipped, got %+v", exemptHits)
+	}
+}
+
+func TestPythonCompatDetectsPEP701AndPEP695AgainstRequiresPython(t *testing.T) {
+	// 1. Unit-check PEP 440 specifier parsing variants.
+	specCases := []struct {
+		spec string
+		want *PythonVersion
+	}{
+		{">=3.11", &PythonVersion{3, 11}},
+		{">=3.11,<4", &PythonVersion{3, 11}},
+		{">=3.11.0.post1", &PythonVersion{3, 11}},
+		{">=3.11.0.dev0", &PythonVersion{3, 11}},
+		{"~=3.11", &PythonVersion{3, 11}},
+		{"==3.11.*", &PythonVersion{3, 11}},
+		{">3.10", &PythonVersion{3, 11}},
+		{">3.10.2", &PythonVersion{3, 10}},
+		{"<4", nil},
+		{"", nil},
+	}
+	for _, tc := range specCases {
+		got := ParseRequiresPythonSpec(tc.spec)
+		if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+			t.Fatalf("ParseRequiresPythonSpec(%q) = %v, want %v", tc.spec, got, tc.want)
+		}
+	}
+
+	repo := filepath.Join(t.TempDir(), "py_repo")
+	writeTestFile(t, filepath.Join(repo, "pyproject.toml"), "[project]\nname = \"demo\"\nrequires-python = \">=3.11,<4\"\n")
+	gotVer := ParseMinPythonVersion(repo)
+	if gotVer == nil || *gotVer != (PythonVersion{3, 11}) {
+		t.Fatalf("ParseMinPythonVersion = %v, want 3.11", gotVer)
+	}
+
+	// Valid Python 3.11 code.
+	writeTestFile(t, filepath.Join(repo, "src", "ok.py"),
+		"def fmt(d: dict[str, str], x: str) -> str:\n"+
+			"    a = f\"line1\\n{d['k']}\"\n"+
+			"    b = f\"\"\"{d[\"k\"]}\"\"\"\n"+
+			"    c = f\"\"\"{\"\"} \"\"\"\n"+
+			"    e = f\"{{escaped}}\"\n"+
+			"    g = f'{x:\">10}'\n"+
+			"    h = f\"{x:\\\">10}\"\n"+
+			"    i = f\"{x:\\n>10}\"\n"+
+			"    return a + b + c + e + g + h + i\n",
+	)
+
+	// PEP 701 backslashes in f-string expressions.
+	writeTestFile(t, filepath.Join(repo, "src", "pep701_bs.py"),
+		"def join_lines(xs: list[str]) -> str:\n"+
+			"    return \"é \" + f\"{'\\n'.join(xs)}\"\n",
+	)
+	writeTestFile(t, filepath.Join(repo, "src", "pep701_fmt_spec_bs.py"),
+		"def fmt_spec_bs(x: str) -> str:\n"+
+			"    return f\"{x:{'\\n'}>10}\"\n",
+	)
+
+	// PEP 701 same-quote reuse variants.
+	writeTestFile(t, filepath.Join(repo, "src", "pep701_quote.py"),
+		"def pick(d: dict[str, str]) -> str:\n"+
+			"    return f\"{d[\"k\"]}\"\n",
+	)
+	writeTestFile(t, filepath.Join(repo, "src", "pep701_inner_quote.py"),
+		"def quote_char() -> str:\n"+
+			"    return f\"{'\"'}\"\n",
+	)
+	writeTestFile(t, filepath.Join(repo, "src", "pep701_triple_inner.py"),
+		"def triple_quote_inner() -> str:\n"+
+			"    return f\"\"\"{'''\"\"\"'''}\"\"\"\n",
+	)
+	writeTestFile(t, filepath.Join(repo, "src", "pep701_nested_mid.py"),
+		"def nested_mid() -> str:\n"+
+			"    return f'{f\"'\"}'\n",
+	)
+	writeTestFile(t, filepath.Join(repo, "src", "pep701_fmt_spec.py"),
+		"def fmt_spec(x: str) -> str:\n"+
+			"    return f\"{x:{f'\"'}>10}\"\n",
+	)
+	writeTestFile(t, filepath.Join(repo, "src", "pep701_fmt_spec_str.py"),
+		"def fmt_spec_str(x: str) -> str:\n"+
+			"    return f\"{x:{\"\"}>10}\"\n",
+	)
+	// PEP 701 comment & newline inside single-quoted f-string expression.
+	writeTestFile(t, filepath.Join(repo, "src", "pep701_comment_nl.py"),
+		"def multiline_expr(x: int) -> str:\n"+
+			"    return f\"{x  # comment\n}\"\n",
+	)
+	// Invalid unescaped quote in format_spec (SyntaxError in all Python versions).
+	writeTestFile(t, filepath.Join(repo, "src", "invalid_fmt_quote.py"),
+		"def bad_fmt(x: str) -> str:\n"+
+			"    return f\"{x:\">10}\"\n",
+	)
+	// PEP 695 & NUL byte.
+	writeTestFile(t, filepath.Join(repo, "src", "pep695_type.py"), "type Alias = int\n")
+	writeTestFile(t, filepath.Join(repo, "src", "pep695_fn.py"), "def ident[T](x: T) -> T:\n    return x\n")
+	writeTestFile(t, filepath.Join(repo, "src", "pep695_cls.py"), "class Box[T]:\n    pass\n")
+	writeTestFile(t, filepath.Join(repo, "src", "nul_byte.py"), "x = 1\x00\n")
+
+	allFiles := []string{
+		"src/ok.py",
+		"src/pep701_bs.py",
+		"src/pep701_fmt_spec_bs.py",
+		"src/pep701_quote.py",
+		"src/pep701_inner_quote.py",
+		"src/pep701_triple_inner.py",
+		"src/pep701_nested_mid.py",
+		"src/pep701_fmt_spec.py",
+		"src/pep701_fmt_spec_str.py",
+		"src/pep701_comment_nl.py",
+		"src/invalid_fmt_quote.py",
+		"src/pep695_type.py",
+		"src/pep695_fn.py",
+		"src/pep695_cls.py",
+		"src/nul_byte.py",
+	}
+
+	minVer, findings := CheckPythonCompat(repo, allFiles, nil)
+	if minVer == nil || *minVer != (PythonVersion{3, 11}) {
+		t.Fatalf("minVer = %v, want 3.11", minVer)
+	}
+	byPath := map[string][]PrescreenFinding{}
+	for _, f := range findings {
+		byPath[f.Path] = append(byPath[f.Path], f)
+	}
+
+	if _, bad := byPath["src/ok.py"]; bad {
+		t.Fatalf("src/ok.py falsely flagged: %+v", byPath["src/ok.py"])
+	}
+
+	expectRule := func(rel, ruleID string, wantLine int) {
+		t.Helper()
+		hits := byPath[rel]
+		if len(hits) == 0 {
+			t.Fatalf("%s: expected rule %q, got 0 findings", rel, ruleID)
+		}
+		matched := false
+		for _, h := range hits {
+			if h.RuleID == ruleID && h.Severity == SeverityFail && h.Line != nil && *h.Line == wantLine {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("%s: expected rule %q at line %d, got %+v", rel, ruleID, wantLine, hits)
+		}
+	}
+
+	expectRule("src/pep701_bs.py", "pep701_fstring_backslash", 2)
+	expectRule("src/pep701_fmt_spec_bs.py", "pep701_fstring_backslash", 2)
+	for _, qPath := range []string{
+		"src/pep701_quote.py",
+		"src/pep701_inner_quote.py",
+		"src/pep701_triple_inner.py",
+		"src/pep701_nested_mid.py",
+		"src/pep701_fmt_spec.py",
+		"src/pep701_fmt_spec_str.py",
+	} {
+		expectRule(qPath, "pep701_fstring_same_quote", 2)
+	}
+	expectRule("src/pep701_comment_nl.py", "pep701_fstring_comment", 2)
+	expectRule("src/pep701_comment_nl.py", "pep701_fstring_newline", 2)
+	expectRule("src/invalid_fmt_quote.py", "python_syntax_compat", 2)
+	expectRule("src/pep695_type.py", "python_syntax_compat", 1)
+	expectRule("src/pep695_fn.py", "python_syntax_compat", 1)
+	expectRule("src/pep695_cls.py", "python_syntax_compat", 1)
+	expectRule("src/nul_byte.py", "python_syntax_compat", 1)
+
+	// When requires-python = ">=3.12", PEP 701 and PEP 695 pass cleanly!
+	writeTestFile(t, filepath.Join(repo, "pyproject.toml"), "[project]\nname = \"demo\"\nrequires-python = \">=3.12\"\n")
+	minVer312, findings312 := CheckPythonCompat(
+		repo,
+		[]string{"src/pep701_bs.py", "src/pep701_quote.py", "src/pep695_type.py", "src/pep695_fn.py", "src/pep695_cls.py"},
+		nil,
+	)
+	if minVer312 == nil || *minVer312 != (PythonVersion{3, 12}) || len(findings312) != 0 {
+		t.Fatalf("expected 3.12 clean pass, got minVer=%v findings=%+v", minVer312, findings312)
+	}
+
+	// Absent pyproject.toml skips cleanly.
+	noPyproj := filepath.Join(t.TempDir(), "no_pyproj")
+	if err := os.MkdirAll(noPyproj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if ParseMinPythonVersion(noPyproj) != nil {
+		t.Fatalf("expected nil min version without pyproject.toml")
+	}
+	mv, fnd := CheckPythonCompat(noPyproj, []string{"a.py"}, nil)
+	if mv != nil || len(fnd) != 0 {
+		t.Fatalf("expected (nil, []) without pyproject.toml, got (%v, %+v)", mv, fnd)
+	}
+
+	// Self-contained Python 3.11+ modern syntax fixture: verify 0 false positives
+	// across type annotations, match/case, tomllib, ExceptionGroup/except*, and f-strings.
+	modernRepo := filepath.Join(t.TempDir(), "py311_modern_fixture")
+	writeTestFile(t, filepath.Join(modernRepo, "pyproject.toml"),
+		"[project]\nname = \"py311-fixture\"\nrequires-python = \">=3.11\"\n",
+	)
+	writeTestFile(t, filepath.Join(modernRepo, "pkg", "config_loader.py"),
+		"from __future__ import annotations\n"+
+			"from dataclasses import dataclass\n"+
+			"from pathlib import Path\n"+
+			"import tomllib\n"+
+			"from typing import Self\n\n"+
+			"@dataclass(slots=True, frozen=True)\n"+
+			"class Settings:\n"+
+			"    mode: str\n"+
+			"    retries: int | None = None\n\n"+
+			"    @classmethod\n"+
+			"    def from_file(cls, path: Path) -> Self:\n"+
+			"        raw = tomllib.loads(path.read_text(encoding=\"utf-8\"))\n"+
+			"        mode = str(raw.get(\"mode\", \"standard\"))\n"+
+			"        retries = raw.get(\"retries\")\n"+
+			"        return cls(mode=mode, retries=retries if isinstance(retries, int) else None)\n\n"+
+			"    def describe(self) -> str:\n"+
+			"        match self.mode:\n"+
+			"            case \"strict\" | \"standard\" as profile:\n"+
+			"                label = f\"profile={profile!r} retries={self.retries or 0:d}\"\n"+
+			"            case _:\n"+
+			"                label = f\"custom:{self.mode}\"\n"+
+			"        return label\n",
+	)
+	writeTestFile(t, filepath.Join(modernRepo, "pkg", "runner.py"),
+		"from __future__ import annotations\n"+
+			"from collections.abc import Iterable\n\n"+
+			"def format_report(items: Iterable[tuple[str, int]]) -> str:\n"+
+			"    lines: list[str] = []\n"+
+			"    for name, count in items:\n"+
+			"        prefix = 'item'\n"+
+			"        lines.append(f\"{prefix} {name}: {count} ({count / 100:.1%})\")\n"+
+			"    sep = \"\\n\"\n"+
+			"    return sep.join(lines)\n\n"+
+			"def run_batch(tasks: list[str]) -> list[str]:\n"+
+			"    results: list[str] = []\n"+
+			"    try:\n"+
+			"        for task in tasks:\n"+
+			"            match task.split(':', 1):\n"+
+			"                case ['ok', payload]:\n"+
+			"                    results.append(f\"done:{payload}\")\n"+
+			"                case ['err', msg]:\n"+
+			"                    raise ValueError(msg)\n"+
+			"                case other:\n"+
+			"                    results.append(f\"skip:{len(other)}\")\n"+
+			"    except* ValueError as eg:\n"+
+			"        results.append(f\"errors={len(eg.exceptions)}\")\n"+
+			"    return results\n",
+	)
+	modMin, modFindings := CheckPythonCompat(
+		modernRepo,
+		[]string{"pkg/config_loader.py", "pkg/runner.py"},
+		nil,
+	)
+	if modMin == nil || *modMin != (PythonVersion{3, 11}) {
+		t.Fatalf("modern py311 fixture min version = %v, want 3.11", modMin)
+	}
+	if len(modFindings) != 0 {
+		t.Fatalf("modern py311 fixture produced unexpected compat findings: %+v", modFindings)
+	}
+}
+
+func TestSymlinkPyprojectAndPyFilesFailClosed(t *testing.T) {
+	tmp := t.TempDir()
+	outside := filepath.Join(tmp, "outside")
+	outsideToml := filepath.Join(outside, "pyproject.toml")
+	outsidePy := filepath.Join(outside, "bad.py")
+	writeTestFile(t, outsideToml, "[project]\nrequires-python = \">=3.11\"\n")
+	writeTestFile(t, outsidePy, "import re\nfor x in [1]:\n    re.compile(r'(a+)+')\ny = f\"{'\\n'.join([])}\"\n")
+
+	symRepo := filepath.Join(tmp, "sym_repo")
+	if err := os.MkdirAll(symRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideToml, filepath.Join(symRepo, "pyproject.toml")); err != nil {
+		t.Skipf("symlinks unavailable on this platform: %v", err)
+	}
+	if err := os.Symlink(outsidePy, filepath.Join(symRepo, "linked.py")); err != nil {
+		t.Skipf("symlinks unavailable on this platform: %v", err)
+	}
+
+	if mv := ParseMinPythonVersion(symRepo); mv != nil {
+		t.Fatalf("symlink pyproject.toml must be rejected fail-closed, got %v", mv)
+	}
+	v311 := PythonVersion{3, 11}
+	_, symFindings := CheckPythonCompat(symRepo, []string{"linked.py"}, &v311)
+	if len(symFindings) != 0 {
+		t.Fatalf("symlink linked.py must be rejected fail-closed, got %+v", symFindings)
+	}
+
+	// ScanDiffPerformance must also refuse to follow symlinked .py files on disk
+	// (though diff-line regex check still runs on diff text without reading the symlink target).
+	symlinkDiff := buildAddedDiff("linked.py", "x = 1\n")
+	perfHits := ScanDiffPerformance(symRepo, symlinkDiff, "", []string{"linked.py"}, nil)
+	if len(perfHits) != 0 {
+		t.Fatalf("expected 0 findings from reading symlinked file, got %+v", perfHits)
+	}
+}
+
+func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
+	// 1. Direct unit checks on linear-time HasNestedQuantifier.
+	trueCases := []string{
+		`(a+)+`,
+		`(\w+)*`,
+		`(?:[a-z]+)+`,
+		`((a|b)+c)+`,
+		`(a+){2,}`,
+		`(a+){,5}`,
+		`(?(1)(a+)+|b)`,
+		`(?(foo)a+|b)+`,
+		"(a+){1," + strings.Repeat("9", 5000) + "}",
+	}
+	for _, pat := range trueCases {
+		if !HasNestedQuantifier(pat) {
+			t.Fatalf("HasNestedQuantifier(%q) = false, want true", pat)
+		}
+	}
+
+	falseCases := []string{
+		"(a+){1,\u00b2}",
+		`[a-z]++`,
+		`(a++)+`,
+		`(?:[.-]\d++)*+`,
+		`(?>a+)+`,
+		`[a+]+`,
+		`(?:,\d{3})+`,
+		"a{" + strings.Repeat("9", 5000) + "}",
+	}
+	for _, pat := range falseCases {
+		if HasNestedQuantifier(pat) {
+			t.Fatalf("HasNestedQuantifier(%q) = true, want false", pat)
+		}
+	}
+
+	t0 := time.Now()
+	if HasNestedQuantifier(strings.Repeat("(", 2000) + "a++" + strings.Repeat(")", 2000)) {
+		t.Fatalf("expected false for 2000 nested possessive groups")
+	}
+	if HasNestedQuantifier(strings.Repeat("(?P<", 5000)) {
+		t.Fatalf("expected false for 5000 unclosed named groups")
+	}
+	if time.Since(t0) > 250*time.Millisecond {
+		t.Fatalf("HasNestedQuantifier pathological inputs too slow: %v", time.Since(t0))
+	}
+
+	// 2. End-to-end ScanDiffPerformance + RunStaticPrescreens.
+	repo := filepath.Join(t.TempDir(), "perf_repo")
+	srcCode := strings.Join([]string{
+		"import os",
+		"import re",
+		"import subprocess",
+		"from pathlib import Path",
+		"",
+		"BAD_RE = re.compile(r'(a+)+')",
+		"GOOD_RE = re.compile(r'[a-z]++')",
+		"CLASS_RE = re.compile(r'[a+]+')",
+		"",
+		"def load_unbounded(p: Path) -> str:",
+		"    return p.read_text(encoding='utf-8')",
+		"",
+		"def load_bounded(p: Path) -> str:",
+		"    max_bytes = 4096",
+		"    if p.stat().st_size <= max_bytes:",
+		"        return p.read_text(encoding='utf-8')",
+		"    return ''",
+		"",
+		"def hot_loops(items: list[str]) -> None:",
+		"    for item in items:",
+		"        pat = re.compile(r'[a-z]++')",
+		"        subprocess.run(['echo', item], check=False)",
+		"        def nested_helper() -> None:",
+		"            re.compile(r'[0-9]++')",
+		"    for m in re.compile(r'[a-z]++').finditer('abc'):",
+		"        _ = m",
+	}, "\n") + "\n"
+	writeTestFile(t, filepath.Join(repo, "src", "worker.py"), srcCode)
+
+	unboundedOnly := "from pathlib import Path\ndef read_all(p: Path) -> bytes:\n    return p.read_bytes()\n"
+	writeTestFile(t, filepath.Join(repo, "src", "io_helper.py"), unboundedOnly)
+
+	asyncCode := strings.Join([]string{
+		"import time",
+		"import requests",
+		"import urllib.request",
+		"",
+		"async def handler() -> None:",
+		"    time.sleep(1)",
+		"    requests.get('https://example.com')",
+		"    urllib.request.urlopen('https://example.com')",
+		"    def sync_inner() -> None:",
+		"        time.sleep(1)",
+	}, "\n") + "\n"
+	writeTestFile(t, filepath.Join(repo, "src", "async_worker.py"), asyncCode)
+
+	diffText := buildAddedDiff("src/worker.py", srcCode) +
+		buildAddedDiff("src/io_helper.py", unboundedOnly) +
+		buildAddedDiff("src/async_worker.py", asyncCode) +
+		buildAddedDiff("src/parser.rs", "let r = Regex::new(\"(\\\\w+)*\");\n") +
+		buildAddedDiff("tests/test_worker.py", "BAD = re.compile(r'(a+)+')\nPath('x').read_text()\n") +
+		buildAddedDiff("docs/notes.md", "Avoid `re.compile(r'(a+)+')` and `.read_text()`.\n")
+
+	perfFindings := ScanDiffPerformance(
+		repo,
+		diffText,
+		"",
+		[]string{"src/worker.py", "src/io_helper.py", "src/async_worker.py", "src/parser.rs", "tests/test_worker.py", "docs/notes.md"},
+		nil,
+	)
+
+	for _, f := range perfFindings {
+		if f.Category != CategoryPerformance || f.Severity != SeverityWarn {
+			t.Fatalf("perf finding must be WARN-only performance: %+v", f)
+		}
+		if f.Path == "tests/test_worker.py" || f.Path == "docs/notes.md" {
+			t.Fatalf("excluded path was flagged: %+v", f)
+		}
+	}
+
+	hasLoc := func(ruleID, rel string, line int) bool {
+		for _, f := range perfFindings {
+			if f.RuleID == ruleID && f.Path == rel && f.Line != nil && *f.Line == line {
+				return true
+			}
+		}
+		return false
+	}
+	countRule := func(ruleID string) int {
+		c := 0
+		for _, f := range perfFindings {
+			if f.RuleID == ruleID {
+				c++
+			}
+		}
+		return c
+	}
+
+	if countRule("perf_nested_quantifier_regex") != 2 ||
+		!hasLoc("perf_nested_quantifier_regex", "src/worker.py", 6) ||
+		!hasLoc("perf_nested_quantifier_regex", "src/parser.rs", 1) {
+		t.Fatalf("unexpected nested quantifier hits: %+v", perfFindings)
+	}
+	if countRule("perf_unbounded_file_read") != 1 ||
+		!hasLoc("perf_unbounded_file_read", "src/io_helper.py", 3) {
+		t.Fatalf("unexpected unbounded read hits: %+v", perfFindings)
+	}
+	if countRule("perf_hot_loop_call") != 2 ||
+		!hasLoc("perf_hot_loop_call", "src/worker.py", 21) ||
+		!hasLoc("perf_hot_loop_call", "src/worker.py", 22) {
+		t.Fatalf("unexpected hot loop hits: %+v", perfFindings)
+	}
+	if countRule("perf_async_blocking_io") != 3 ||
+		!hasLoc("perf_async_blocking_io", "src/async_worker.py", 6) ||
+		!hasLoc("perf_async_blocking_io", "src/async_worker.py", 7) ||
+		!hasLoc("perf_async_blocking_io", "src/async_worker.py", 8) {
+		t.Fatalf("unexpected async blocking IO hits: %+v", perfFindings)
+	}
+
+	// Orchestrator marks perf_prescreen as WARN (NEVER FAIL -> checks.HasFailures is false).
+	report := RunStaticPrescreens(repo, Options{
+		DiffText:     diffText,
+		ChangedPaths: []string{"src/worker.py", "src/io_helper.py", "src/parser.rs"},
+	})
+	byName := map[string]checks.CheckResult{}
+	for _, c := range report.Checks {
+		byName[c.Name] = c
+	}
+	if byName["secret_scan"].Status != checks.StatusPass {
+		t.Fatalf("expected secret_scan PASS, got %+v", byName["secret_scan"])
+	}
+	if byName["perf_prescreen"].Status != checks.StatusWarn {
+		t.Fatalf("expected perf_prescreen WARN, got %+v", byName["perf_prescreen"])
+	}
+	if checks.HasFailures(report.Checks) {
+		t.Fatalf("advisory perf_prescreen must never fail checks: %+v", report.Checks)
+	}
+
+	// R1-6: `for ... else:`, `while re.compile(...)`, deep AST, and wide guard lines.
+	loopEdgeCode := strings.Join([]string{
+		"import re",
+		"def check_loops(items: list[str], s: str) -> None:",
+		"    for item in items:",
+		"        _ = item",
+		"    else:",
+		"        re.compile(r'[a-z]++')",
+		"    while re.compile(r'[0-9]++').search(s):",
+		"        break",
+		"    else:",
+		"        re.compile(r'[0-9]++')",
+	}, "\n") + "\n"
+	writeTestFile(t, filepath.Join(repo, "src", "loop_edges.py"), loopEdgeCode)
+
+	var deepBuilder strings.Builder
+	deepBuilder.WriteString("x = ")
+	for i := 0; i < 400; i++ {
+		if i > 0 {
+			deepBuilder.WriteString(" + ")
+		}
+		deepBuilder.WriteString("1")
+	}
+	deepBuilder.WriteByte('\n')
+	for i := 0; i < 200; i++ {
+		deepBuilder.WriteString("max_bytes = 1024\n")
+	}
+	deepBuilder.WriteString("from pathlib import Path\ndef read_near_guard(p: Path) -> str:\n    return p.read_text(encoding='utf-8')\n")
+	deepCode := deepBuilder.String()
+	writeTestFile(t, filepath.Join(repo, "src", "deep_ast.py"), deepCode)
+
+	edgeDiff := buildAddedDiff("src/loop_edges.py", loopEdgeCode) + buildAddedDiff("src/deep_ast.py", deepCode)
+	edgeHits := ScanDiffPerformance(repo, edgeDiff, "", []string{"src/loop_edges.py", "src/deep_ast.py"}, nil)
+	if len(edgeHits) != 1 || edgeHits[0].Path != "src/loop_edges.py" ||
+		edgeHits[0].Line == nil || *edgeHits[0].Line != 7 || edgeHits[0].RuleID != "perf_hot_loop_call" {
+		t.Fatalf("expected single hit at src/loop_edges.py:7 perf_hot_loop_call, got %+v", edgeHits)
+	}
+
+	// Cross-category secret redaction in perf snippet.
+	comboSecret := "ghp_" + strings.Repeat("ComboPerf99A", 3)
+	comboSrc := "from pathlib import Path\ndef read_secret_cfg(p: Path) -> str:\n    return p.read_text(encoding=\"utf-8\")  # " + comboSecret + "\n"
+	comboDiff := buildAddedDiff("src/combo.py", comboSrc)
+	comboHits := ScanDiffPerformance(repo, comboDiff, "", []string{"src/combo.py"}, nil)
+	if len(comboHits) != 1 || comboHits[0].RuleID != "perf_unbounded_file_read" {
+		t.Fatalf("expected perf_unbounded_file_read hit, got %+v", comboHits)
+	}
+	if strings.Contains(comboHits[0].Snippet, comboSecret) || !strings.Contains(comboHits[0].Snippet, "ghp_***REDACTED***") {
+		t.Fatalf("cross-category snippet failed to redact secret: %q", comboHits[0].Snippet)
+	}
+
+	// Extension/path-scoped perfspecs integration (e.g. HTML <img> missing width/height).
+	htmlDiff := buildAddedDiff("web/index.html", "<img src=\"hero.png\" alt=\"hero\">\n<img src=\"ok.png\" width=\"100\" height=\"100\">\n")
+	htmlHits := ScanDiffPerformance(repo, htmlDiff, "", []string{"web/index.html"}, nil)
+	if len(htmlHits) != 1 || htmlHits[0].Line == nil || *htmlHits[0].Line != 1 {
+		t.Fatalf("expected 1 HTML perfspecs warning on line 1, got %+v", htmlHits)
+	}
+}
+
+func TestRunnerOptionsAndJSONContract(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "runner_repo")
+	writeTestFile(t, filepath.Join(repo, "pyproject.toml"), "[project]\nname = \"demo\"\nrequires-python = \">=3.11\"\n")
+	secretTok := "ghp_" + strings.Repeat("ToggleSecret", 3)
+	loaderCode := "from pathlib import Path\n\nTOKEN = \"" + secretTok + "\"\ndef load_all(p: Path) -> str:\n    return p.read_text(encoding=\"utf-8\")\n"
+	writeTestFile(t, filepath.Join(repo, "src", "loader.py"), loaderCode)
+	diffText := buildAddedDiff("src/loader.py", loaderCode)
+
+	// 1. EnablePerfPrescreen = false skips perf_prescreen while keeping secret_scan active.
+	rep := RunStaticPrescreens(repo, Options{
+		DiffText:            diffText,
+		ChangedPaths:        []string{"src/loader.py"},
+		EnablePerfPrescreen: Bool(false),
+	})
+	if len(rep.Checks) != 3 {
+		t.Fatalf("expected 3 checks, got %d", len(rep.Checks))
+	}
+	if rep.Checks[0].Name != "secret_scan" || rep.Checks[0].Status != checks.StatusFail {
+		t.Fatalf("expected secret_scan FAIL, got %+v", rep.Checks[0])
+	}
+	if strings.Contains(rep.Checks[0].Detail, secretTok) {
+		t.Fatalf("raw secret leaked in secret_scan detail: %q", rep.Checks[0].Detail)
+	}
+	if rep.Checks[1].Name != "python_compat" || rep.Checks[1].Status != checks.StatusPass ||
+		rep.Checks[1].Detail != "Python >=3.11 compatible (1 file(s) checked)" {
+		t.Fatalf("unexpected python_compat check: %+v", rep.Checks[1])
+	}
+	if rep.Checks[2].Name != "perf_prescreen" || rep.Checks[2].Status != checks.StatusPass ||
+		rep.Checks[2].Detail != "skipped (bar.performance_audit = false)" {
+		t.Fatalf("unexpected perf_prescreen check: %+v", rep.Checks[2])
+	}
+	if len(rep.PerfFindings) != 0 || len(rep.SecretFindings) != 1 {
+		t.Fatalf("unexpected finding counts: secret=%d perf=%d", len(rep.SecretFindings), len(rep.PerfFindings))
+	}
+
+	// 2. 0 changed Python files detail string matches Python 1:1.
+	noPyRep := RunStaticPrescreens(repo, Options{
+		DiffText:     "",
+		ChangedPaths: []string{"README.md"},
+	})
+	if noPyRep.Checks[1].Detail != "skipped (0 changed Python files; requires Python >=3.11)" {
+		t.Fatalf("unexpected 0-py detail: %q", noPyRep.Checks[1].Detail)
+	}
+
+	// 3. NoPrescreens returns empty slices serialized as JSON `[]`, NEVER `null`.
+	skipRep := RunStaticPrescreens(repo, Options{
+		DiffText:     diffText,
+		ChangedPaths: []string{"src/loader.py"},
+		NoPrescreens: true,
+	})
+	rawJSON, err := json.Marshal(skipRep)
+	if err != nil {
+		t.Fatalf("json.Marshal skipRep: %v", err)
+	}
+	jsonStr := string(rawJSON)
+	for _, wantSub := range []string{
+		`"findings":[]`,
+		`"secret_findings":[]`,
+		`"compat_findings":[]`,
+		`"perf_findings":[]`,
+		`"checks":[]`,
+	} {
+		if !strings.Contains(jsonStr, wantSub) {
+			t.Fatalf("expected non-null empty array %s in JSON: %s", wantSub, jsonStr)
+		}
+	}
+
+	// 4. ToDict redacts snippets defensively and preserves nil line as JSON null.
+	fNilLine := PrescreenFinding{
+		Category: CategorySecret,
+		RuleID:   "github_token",
+		Severity: SeverityFail,
+		Path:     "src/x.py",
+		Line:     nil,
+		Summary:  "test",
+		Snippet:  "raw=" + secretTok,
+	}
+	d := fNilLine.ToDict()
+	if d["line"] != nil {
+		t.Fatalf("expected nil line in ToDict, got %v", d["line"])
+	}
+	snipStr, _ := d["snippet"].(string)
+	if strings.Contains(snipStr, secretTok) || !strings.Contains(snipStr, "ghp_***REDACTED***") {
+		t.Fatalf("ToDict failed defense-in-depth redaction: %q", snipStr)
+	}
+}
+
+func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
+	const depth = 50000
+
+	// 1. 50,000 nested f-strings & braces in PEP 701 scanner: zero stack overflow, O(N) time.
+	var fstrBuilder strings.Builder
+	fstrBuilder.Grow(depth * 5)
+	for i := 0; i < depth; i++ {
+		if i%2 == 0 {
+			fstrBuilder.WriteString(`f"{`)
+		} else {
+			fstrBuilder.WriteString(`f'{`)
+		}
+	}
+	fstrBuilder.WriteString("x")
+	for i := depth - 1; i >= 0; i-- {
+		if i%2 == 0 {
+			fstrBuilder.WriteString(`}"`)
+		} else {
+			fstrBuilder.WriteString(`}'`)
+		}
+	}
+	nestedFStr := "v = " + fstrBuilder.String() + "\n"
+
+	t0 := time.Now()
+	_ = ScanPEP701Violations(nestedFStr, "adv_fstr.py", PythonVersion{3, 11})
+	if dt := time.Since(t0); dt > 2*time.Second {
+		t.Fatalf("50k nested f-strings took too long (possible non-linear blowup): %v", dt)
+	} else {
+		t.Logf("50k nested f-strings: %v", dt)
+	}
+
+	// 2. 5,000 lines of unclosed `type a[` in PEP 701 scanner: zero O(N^2) blowup.
+	unclosedTypes := strings.Repeat("type a[\n", 5000)
+	t1 := time.Now()
+	_ = ScanPEP701Violations(unclosedTypes, "adv_type.py", PythonVersion{3, 11})
+	if dt := time.Since(t1); dt > 2*time.Second {
+		t.Fatalf("5k unclosed type brackets took too long: %v", dt)
+	} else {
+		t.Logf("5k unclosed type brackets: %v", dt)
+	}
+
+	// 3. 50,000 nested regex quantifiers `((((...))))+` in HasNestedQuantifier: zero stack overflow, O(N) time.
+	nestedRegex := strings.Repeat("(", depth) + "a+" + strings.Repeat(")", depth) + "+"
+	t2 := time.Now()
+	if !HasNestedQuantifier(nestedRegex) {
+		t.Fatalf("expected HasNestedQuantifier to detect 50k nested quantifier")
+	}
+	if dt := time.Since(t2); dt > 2*time.Second {
+		t.Fatalf("50k nested regex quantifiers took too long: %v", dt)
+	} else {
+		t.Logf("50k nested regex quantifiers: %v", dt)
+	}
+
+	// 4. Long single-line diff (100 KB) + large PEM block + repeated rejected prefixes: strictly O(N).
+	longLine := "x = '" + strings.Repeat("Xgithub_pat_", 8000) + "'"
+	longDiff := buildAddedDiff("src/big.py", longLine+"\n")
+	t3 := time.Now()
+	hits := ScanDiffSecrets(longDiff, "", nil)
+	_ = RedactSecretsInText(longDiff)
+	if len(hits) != 0 {
+		t.Fatalf("expected 0 hits on rejected prefixes, got %d", len(hits))
+	}
+	if dt := time.Since(t3); dt > 2*time.Second {
+		t.Fatalf("100KB repeated prefix secret scan/redaction took too long: %v", dt)
+	} else {
+		t.Logf("100KB repeated prefix secret scan+redact: %v", dt)
+	}
+
+	// 5. Large multiline PEM block redaction (10,000 lines): linear time, zero leaks.
+	pemLines := make([]string, 0, 10002)
+	pemLines = append(pemLines, "+-----BEGIN "+"PRIVATE KEY-----")
+	for i := 0; i < 10000; i++ {
+		pemLines = append(pemLines, "+MIIEsecretLinePayload1234567890")
+	}
+	pemLines = append(pemLines, "+-----END "+"PRIVATE KEY-----")
+	bigPEM := strings.Join(pemLines, "\n") + "\n"
+	t4 := time.Now()
+	redPEM := RedactSecretsInText(bigPEM)
+	if strings.Contains(redPEM, "MIIEsecretLinePayload") {
+		t.Fatalf("large PEM block leaked key material")
+	}
+	if dt := time.Since(t4); dt > 2*time.Second {
+		t.Fatalf("10k-line PEM redaction took too long: %v", dt)
+	} else {
+		t.Logf("10k-line PEM redaction: %v", dt)
+	}
+}
+
+func TestRound2PrescreensRegressions(t *testing.T) {
+	// R1-1: prescreens_test.go itself must produce ZERO secret_scan findings.
+	t.Run("R1-1_self_scan_zero_secrets", func(t *testing.T) {
+		raw, err := os.ReadFile("prescreens_test.go")
+		if err != nil {
+			t.Fatalf("read prescreens_test.go: %v", err)
+		}
+		selfDiff := buildAddedDiff("internal/prescreens/prescreens_test.go", string(raw))
+		hits := ScanDiffSecrets(selfDiff, "", nil)
+		if len(hits) != 0 {
+			t.Fatalf("prescreens_test.go triggered secret_scan findings: %+v", hits)
+		}
+	})
+
+	// R1-2: tokenizePyPerf f-string expressions, PEP 701 nested quotes, format specs, and \N{ escapes.
+	t.Run("R1-2_perf_fstring_expressions_and_pep701", func(t *testing.T) {
+		src := strings.Join([]string{
+			`import re, requests, subprocess`,
+			`async def h(url: str, x: int) -> str:`,
+			`    a = f"{requests.get(url)}"`,
+			`    b = f"{x:#>10}"`,
+			`    c = f'{x:">10}'`,
+			`    d = f"{x:{requests.post(url)}}"`,
+			`    e = f"\N{SNOWMAN}{requests.put(url)}"`,
+			`    f = rf"\{requests.delete(url)}"`,
+			`    return a + b + c + d + e + f`,
+			`def loops(xs: list[str], d: dict[str, str]) -> None:`,
+			`    for x in xs:`,
+			`        log(f"{subprocess.run(['id'])}")`,
+			`        y = f"{d["a("]}"`,
+			`        z = f"{re.compile(r'(a+)+')}"`,
+			`    re.compile(r"[a-z]+")`,
+		}, "\n") + "\n"
+		added := map[int]bool{}
+		for ln := 1; ln <= 15; ln++ {
+			added[ln] = true
+		}
+		hits := extractPyASTPerfFindings(src, "src/fstr_perf.py", added, maxFindingsPerCategory)
+		has := func(ruleID string, line int) bool {
+			for _, h := range hits {
+				if h.RuleID == ruleID && h.Line != nil && *h.Line == line {
+					return true
+				}
+			}
+			return false
+		}
+		for _, wantLine := range []int{3, 6, 7, 8} {
+			if !has("perf_async_blocking_io", wantLine) {
+				t.Fatalf("expected perf_async_blocking_io at line %d, got %+v", wantLine, hits)
+			}
+		}
+		if !has("perf_hot_loop_call", 12) {
+			t.Fatalf("expected perf_hot_loop_call for subprocess.run inside f-string at line 12, got %+v", hits)
+		}
+		if !has("perf_nested_quantifier_regex", 14) {
+			t.Fatalf("expected perf_nested_quantifier_regex inside f-string at line 14, got %+v", hits)
+		}
+		if !has("perf_hot_loop_call", 14) {
+			t.Fatalf("expected perf_hot_loop_call for re.compile inside f-string at line 14, got %+v", hits)
+		}
+		// Line 15 is OUTSIDE the for loop; PEP 701 `f"{d["a("]}"` on line 13 must NOT desync parenDepth!
+		if has("perf_hot_loop_call", 15) {
+			t.Fatalf("PEP 701 nested quote with '(' desynced parenDepth and falsely flagged line 15: %+v", hits)
+		}
+
+		// Adversarial \N{ without closing '}' must remain strictly O(N).
+		advN := `s = f"` + strings.Repeat(`\N{`, 25000) + `"` + "\n"
+		t0 := time.Now()
+		_ = tokenizePyPerf(advN)
+		if dt := time.Since(t0); dt > time.Second {
+			t.Fatalf("25k unclosed \\N{ in tokenizePyPerf too slow: %v", dt)
+		}
+
+		// Deeply nested f-strings in tokenizePyPerf must terminate safely under depth cap.
+		deepF := "v = " + strings.Repeat(`f"{`, 5000) + "x" + strings.Repeat(`}"`, 5000) + "\n"
+		t1 := time.Now()
+		_ = tokenizePyPerf(deepF)
+		if dt := time.Since(t1); dt > time.Second {
+			t.Fatalf("5k nested f-strings in tokenizePyPerf too slow: %v", dt)
+		}
+	})
+
+	// R1-3: lambda parameter commas vs body-terminating commas.
+	t.Run("R1-3_lambda_parameter_commas", func(t *testing.T) {
+		src := strings.Join([]string{
+			`import re, time`,
+			`def work(xs):`,
+			`    for x in xs:`,
+			`        fn = lambda a, b: re.compile(r"[a-z]+")`,
+			`        call(lambda a, b: a + b, re.compile(r"[a-z]+"))`,
+			`async def h():`,
+			`    cb = lambda a, b: time.sleep(1)`,
+		}, "\n") + "\n"
+		added := map[int]bool{4: true, 5: true, 7: true}
+		hits := extractPyASTPerfFindings(src, "src/lambdas.py", added, maxFindingsPerCategory)
+		if len(hits) != 1 || hits[0].RuleID != "perf_hot_loop_call" || hits[0].Line == nil || *hits[0].Line != 5 {
+			t.Fatalf("expected single perf_hot_loop_call on line 5 only, got %+v", hits)
+		}
+	})
+
+	// R1-4: EOF unclosed f-string / expression / format-spec frames fail on both >=3.11 and >=3.12.
+	t.Run("R1-4_eof_unclosed_fstring_frames", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			src     string
+			wantSub string
+		}{
+			{"unclosed_single_no_nl", `x = f"hello`, "unterminated f-string literal"},
+			{"unclosed_triple_nl", "x = f\"\"\"hello\n", "unterminated f-string literal"},
+			{"unclosed_expr", `x = f"{a`, "expecting '}'"},
+			{"unclosed_format_spec", `x = f"{a:10`, "expecting '}'"},
+		}
+		for _, ver := range []PythonVersion{{3, 11}, {3, 12}} {
+			for _, tc := range cases {
+				hits := ScanPEP701Violations(tc.src, "src/eof.py", ver)
+				if len(hits) != 1 || hits[0].RuleID != "python_syntax_compat" || hits[0].Severity != SeverityFail ||
+					!strings.Contains(hits[0].Summary, tc.wantSub) {
+					t.Fatalf("ver=%s case=%s: unexpected hits %+v", ver, tc.name, hits)
+				}
+			}
+		}
+	})
+
+	// R1-5: CRLF normalization in ScanPEP701Violations and extractPyASTPerfFindings.
+	t.Run("R1-5_crlf_normalization", func(t *testing.T) {
+		crlfValid := "x = f\"hello \\\r\nworld\"\r\n"
+		for _, ver := range []PythonVersion{{3, 11}, {3, 12}} {
+			if hits := ScanPEP701Violations(crlfValid, "src/crlf_ok.py", ver); len(hits) != 0 {
+				t.Fatalf("ver=%s expected 0 hits on valid CRLF line continuation, got %+v", ver, hits)
+			}
+		}
+		crlfExprBS := "x = f\"{1 + \\\r\n2}\"\r\n"
+		hits311 := ScanPEP701Violations(crlfExprBS, "src/crlf_bs.py", PythonVersion{3, 11})
+		if len(hits311) != 1 || hits311[0].RuleID != "pep701_fstring_backslash" {
+			t.Fatalf("3.11 CRLF expr backslash: expected pep701_fstring_backslash, got %+v", hits311)
+		}
+		hits312 := ScanPEP701Violations(crlfExprBS, "src/crlf_bs.py", PythonVersion{3, 12})
+		if len(hits312) != 0 {
+			t.Fatalf("3.12 CRLF expr backslash: expected 0 hits, got %+v", hits312)
+		}
+
+		crlfPerf := "import re\r\nfor x in [1]:\r\n    re.compile(r'[a-z]+')\r\n"
+		perfHits := extractPyASTPerfFindings(crlfPerf, "src/crlf_perf.py", map[int]bool{3: true}, 10)
+		if len(perfHits) != 1 || perfHits[0].RuleID != "perf_hot_loop_call" || *perfHits[0].Line != 3 {
+			t.Fatalf("CRLF perf AST scan mismatch: %+v", perfHits)
+		}
+	})
+
+	// R1-6 & R1-14: unprefixed PEM footer (LF & CRLF) must never panic, both directly and via ScanPEP701Violations.
+	t.Run("R1-6_R1-14_unprefixed_pem_footer_no_panic", func(t *testing.T) {
+		hdr := "-----BEGIN " + "PRIVATE KEY-----"
+		ftr := "-----END " + "PRIVATE KEY-----"
+		secretBody := "MIIEunprefixedSecretBody9876543210"
+
+		for _, sep := range []string{"\n", "\r\n"} {
+			rawPEM := hdr + sep + secretBody + sep + ftr + sep + "AFTER = 1" + sep
+			red := RedactSecretsInText(rawPEM)
+			if strings.Contains(red, secretBody) {
+				t.Fatalf("unprefixed PEM body leaked (sep=%q): %q", sep, red)
+			}
+			if !strings.Contains(red, ftr) || !strings.Contains(red, "AFTER = 1") {
+				t.Fatalf("unprefixed PEM footer or trailing line corrupted (sep=%q): %q", sep, red)
+			}
+		}
+
+		// All 4 PEM footer variants (unprefixed LF & CRLF, diff added '+', diff deleted '-', diff context ' '):
+		// diff-deleted "------END PRIVATE KEY-----" must stay "------END PRIVATE KEY-----"
+		// (NEVER corrupted to "***REDACTED PEM KEY MATERIAL*** -----END PRIVATE KEY-----").
+		footerCases := []struct {
+			name     string
+			inLine   string
+			wantLine string
+		}{
+			{"unprefixed_lf", ftr, ftr},
+			{"unprefixed_crlf", ftr + "\r", ftr + "\r"},
+			{"diff_added", "+" + ftr, "+" + ftr},
+			{"diff_deleted", "-" + ftr, "-" + ftr},
+			{"diff_context", " " + ftr, " " + ftr},
+		}
+		for _, tc := range footerCases {
+			got, stillInBody := redactPEMLine(tc.inLine, true)
+			if stillInBody {
+				t.Fatalf("%s: expected inPEMBody=false after footer, got true (out=%q)", tc.name, got)
+			}
+			if got != tc.wantLine {
+				t.Fatalf("%s: redactPEMLine(%q, true) = %q, want %q", tc.name, tc.inLine, got, tc.wantLine)
+			}
+		}
+		deletedDiffPEM := "-" + hdr + "\n-" + secretBody + "\n-" + ftr + "\n"
+		redDeleted := RedactSecretsInText(deletedDiffPEM)
+		if strings.Contains(redDeleted, secretBody) {
+			t.Fatalf("deleted diff PEM body leaked: %q", redDeleted)
+		}
+		if !strings.Contains(redDeleted, "\n-"+ftr+"\n") {
+			t.Fatalf("deleted diff PEM footer corrupted: %q", redDeleted)
+		}
+		if strings.Contains(redDeleted, "***REDACTED PEM KEY MATERIAL*** "+ftr) {
+			t.Fatalf("deleted diff PEM footer falsely treated leading '-' as key material: %q", redDeleted)
+		}
+
+		// Via ScanPEP701Violations: multiline f-string expression with backslash + unprefixed PEM block.
+		pyWithPEM := "x = f\"\"\"{'''\\n" + hdr + "\n" + secretBody + "\n" + ftr + "'''}\"\"\"\n"
+		hits := ScanPEP701Violations(pyWithPEM, "src/pem_fstr.py", PythonVersion{3, 11})
+		if len(hits) == 0 {
+			t.Fatalf("expected pep701 finding on multiline f-string with backslash + PEM")
+		}
+		for _, h := range hits {
+			if strings.Contains(h.Snippet, secretBody) {
+				t.Fatalf("PEM body leaked in PEP 701 snippet: %q", h.Snippet)
+			}
+		}
+
+		// R1-14 fast-path sanity check.
+		if line, inBody := redactPEMLine("normal line without key", false); line != "normal line without key" || inBody {
+			t.Fatalf("fast-path mismatch: %q, %v", line, inBody)
+		}
+		if line, inBody := redactPEMLine("mentions PRIVATE KEY without dashes", false); line != "mentions PRIVATE KEY without dashes" || inBody {
+			t.Fatalf("no-header fast-path mismatch: %q, %v", line, inBody)
+		}
+	})
+
+	// R1-7: 25,000 consecutive `@d` decorator lines run in linear time under -race.
+	t.Run("R1-7_decorator_run_linear_time", func(t *testing.T) {
+		var b strings.Builder
+		b.Grow(25000*3 + 32)
+		for i := 0; i < 25000; i++ {
+			b.WriteString("@d\n")
+		}
+		b.WriteString("def f():\n    pass\n")
+		t0 := time.Now()
+		hits := extractPyASTPerfFindings(b.String(), "src/decs.py", map[int]bool{1: true, 25001: true}, 10)
+		dt := time.Since(t0)
+		if len(hits) != 0 {
+			t.Fatalf("expected 0 hits, got %+v", hits)
+		}
+		if dt > 2*time.Second {
+			t.Fatalf("25,000 decorator lines took too long (possible O(S^2)): %v", dt)
+		}
+		t.Logf("25k decorator lines: %v", dt)
+	})
+
+	// R1-8 [dedup]: overlapping staged + working-tree diffs never double-report findings.
+	t.Run("R1-8_dedup_secrets_and_perf", func(t *testing.T) {
+		tok := "ghp_" + strings.Repeat("DedupTok99A1", 3)
+		singleSecretDiff := buildAddedDiff("src/dup.py", "TOKEN = '"+tok+"'\n")
+		secHits := ScanDiffSecrets(singleSecretDiff+singleSecretDiff, "", nil)
+		if len(secHits) != 1 {
+			t.Fatalf("expected 1 deduplicated secret finding, got %d: %+v", len(secHits), secHits)
+		}
+
+		repo := t.TempDir()
+		perfSrc := "from pathlib import Path\ndef f(p: Path) -> str:\n    return p.read_text()\n"
+		writeTestFile(t, filepath.Join(repo, "src", "dup_perf.py"), perfSrc)
+		singlePerfDiff := buildAddedDiff("src/dup_perf.py", perfSrc)
+		perfHits := ScanDiffPerformance(repo, singlePerfDiff+singlePerfDiff, "", []string{"src/dup_perf.py"}, nil)
+		if len(perfHits) != 1 {
+			t.Fatalf("expected 1 deduplicated perf finding, got %d: %+v", len(perfHits), perfHits)
+		}
+	})
+
+	// R1-9: IsPathExempt & NormalizeExemptPatterns path cleaning, POSIX vs Windows, and policy guard.
+	t.Run("R1-9_exempt_path_cleaning_and_policy_guard", func(t *testing.T) {
+		norm := NormalizeExemptPatterns([]string{"./docs/nits/", "../escape", ".", "docs/nits/../other"})
+		if len(norm) != 2 || norm[0] != "docs/nits" || norm[1] != "docs/other" {
+			t.Fatalf("unexpected NormalizeExemptPatterns output: %#v", norm)
+		}
+
+		exempt := NormalizeExemptPatterns([]string{"docs/nits"})
+		if !IsPathExempt("./docs/nits/perf.md", exempt) {
+			t.Fatalf("expected ./docs/nits/perf.md to be exempt")
+		}
+		if IsPathExempt("docs/nits/../secret.py", exempt) {
+			t.Fatalf("traversal docs/nits/../secret.py must NOT be exempt")
+		}
+		if IsPathExempt(`docs/nits/sub\.stewardkit.toml`, exempt) {
+			t.Fatalf("policy file docs/nits/sub\\.stewardkit.toml must NOT be exempt")
+		}
+		if IsPathExempt(`docs/nits/sub\.stewardkit.local.toml`, exempt) {
+			t.Fatalf("policy file docs/nits/sub\\.stewardkit.local.toml must NOT be exempt")
+		}
+		if IsPathExempt("docs/nits/.stewardkit.toml/.", exempt) {
+			t.Fatalf("cleaned policy file docs/nits/.stewardkit.toml/. must NOT be exempt")
+		}
+		if IsPathExempt("..", exempt) || IsPathExempt("../docs/nits/a.md", exempt) || IsPathExempt(".", exempt) {
+			t.Fatalf("dot/parent paths must fail closed")
+		}
+		// POSIX must preserve literal backslashes; Windows folds them.
+		if isPathExemptWithOS(`docs\nits\secret.py`, exempt, false) {
+			t.Fatalf("POSIX must NOT exempt literal backslash path docs\\nits\\secret.py")
+		}
+		if !isPathExemptWithOS(`docs\nits\secret.py`, exempt, true) {
+			t.Fatalf("Windows should fold backslashes for docs\\nits\\secret.py")
+		}
+		if isPathExemptWithOS(`docs\nits\sub\.stewardkit.toml`, exempt, true) {
+			t.Fatalf("Windows must NEVER exempt .stewardkit.toml")
+		}
+		if runtime.GOOS != "windows" && IsPathExempt(`docs\nits\secret.py`, exempt) {
+			t.Fatalf("IsPathExempt on POSIX must NOT exempt docs\\nits\\secret.py")
+		}
+	})
+
+	// R1-10: CaseInsensitiveSubpath in Options / toRepoRel.
+	t.Run("R1-10_case_insensitive_subpath", func(t *testing.T) {
+		tok := "ghp_" + strings.Repeat("SubPathCase1", 3)
+		diff := buildAddedDiff("sub/pkg/app.py", "T = '"+tok+"'\n")
+		repo := t.TempDir()
+
+		// Default (case-sensitive): mismatched casing "Sub/Pkg" does NOT match "sub/pkg/app.py".
+		repSensitive := RunStaticPrescreens(repo, Options{
+			DiffText:    diff,
+			RepoSubpath: "Sub/Pkg",
+		})
+		if len(repSensitive.SecretFindings) != 0 {
+			t.Fatalf("expected 0 findings with case-sensitive mismatch, got %+v", repSensitive.SecretFindings)
+		}
+
+		// CaseInsensitiveSubpath = true: matches "sub/pkg/app.py" -> "app.py".
+		repInsensitive := RunStaticPrescreens(repo, Options{
+			DiffText:               diff,
+			RepoSubpath:            "Sub/Pkg",
+			CaseInsensitiveSubpath: true,
+		})
+		if len(repInsensitive.SecretFindings) != 1 || repInsensitive.SecretFindings[0].Path != "app.py" {
+			t.Fatalf("expected 1 finding at app.py with CaseInsensitiveSubpath=true, got %+v", repInsensitive.SecretFindings)
+		}
+	})
+
+	// R1-11: Bounded streaming compactSnippet on 5 MiB minified line + 5 MiB fvSlice.
+	t.Run("R1-11_bounded_compact_snippet_5mib", func(t *testing.T) {
+		tok := "ghp_" + strings.Repeat("BigLineSec99", 3)
+		fiveMiB := "   prefix " + tok + " " + strings.Repeat("x", 5*1024*1024)
+
+		t0 := time.Now()
+		snip := compactSnippet(fiveMiB)
+		dt := time.Since(t0)
+		if strings.Contains(snip, tok) || !strings.Contains(snip, "ghp_***REDACTED***") {
+			t.Fatalf("5 MiB compactSnippet failed to redact secret: %q", snip)
+		}
+		if utf8.RuneCountInString(snip) > maxSnippetChars || !strings.HasSuffix(snip, "...") {
+			t.Fatalf("5 MiB compactSnippet truncation mismatch (len=%d): %q", utf8.RuneCountInString(snip), snip)
+		}
+		if dt > 250*time.Millisecond {
+			t.Fatalf("5 MiB compactSnippet too slow: %v", dt)
+		}
+
+		// Exact 120-rune boundary & space-at-117 semantics.
+		exact120 := strings.Repeat("a", 120)
+		if got := compactSnippet(exact120); got != exact120 {
+			t.Fatalf("exact 120 chars modified: len=%d", len(got))
+		}
+		spaceAt117 := strings.Repeat("a", 116) + " " + strings.Repeat("b", 10)
+		if got := compactSnippet(spaceAt117); got != strings.Repeat("a", 116)+"..." {
+			t.Fatalf("space at rune 117 not trimmed before ellipsis: %q", got)
+		}
+
+		// Repro 1 (R1-11): Two tokens split at 8 KiB cutoff (Token 1 fills ~8164 B, Token 2 prefix
+		// occupies the trailing 27 B of the 8 KiB work buffer and gets split across the cutoff).
+		// Must leak ZERO raw characters of Token 2 and append "...".
+		tok1 := "ghp_" + strings.Repeat("A1b2", 2040) // 4 + 8160 = 8164 B
+		tok2 := "ghp_" + "MyRealSecretToken12345678901234567890"
+		splitTwoTokens := tok1 + " " + tok2
+		snipTwoTokens := compactSnippet(splitTwoTokens)
+		if strings.Contains(snipTwoTokens, "MyRealSecret") || strings.Contains(snipTwoTokens, "ghp_"+"My") {
+			t.Fatalf("Repro 1 leaked split Token 2 prefix at 8 KiB cutoff: %q", snipTwoTokens)
+		}
+		if !strings.Contains(snipTwoTokens, "ghp_***REDACTED***") || !strings.HasSuffix(snipTwoTokens, "...") {
+			t.Fatalf("Repro 1 expected redacted Token 1 with ellipsis, got %q", snipTwoTokens)
+		}
+		if utf8.RuneCountInString(snipTwoTokens) > maxSnippetChars {
+			t.Fatalf("Repro 1 snippet exceeded maxSnippetChars: %d (%q)", utf8.RuneCountInString(snipTwoTokens), snipTwoTokens)
+		}
+
+		// Repro 2 (R1-11): PEM block (~8175 B) + split Token 2 at 8 KiB cutoff (single-line & multiline).
+		// Must leak ZERO raw characters of Token 2 and append "...".
+		pemHdr := "-----BEGIN " + "PRIVATE KEY-----"
+		pemFtr := "-----END " + "PRIVATE KEY-----"
+		splitTok := "ghp_" + "RealSecretTok987654321098765432109876"
+		pemBodyLen := 8175 - len(pemHdr) - len(pemFtr)
+		singleLinePEMSplit := pemHdr + strings.Repeat("K9m2", pemBodyLen/4) + pemFtr + splitTok
+		snipPEMSingle := compactSnippet(singleLinePEMSplit)
+		if strings.Contains(snipPEMSingle, "RealSecret") || strings.Contains(snipPEMSingle, "ghp_"+"Real") {
+			t.Fatalf("Repro 2 (single-line PEM) leaked split token at 8 KiB cutoff: %q", snipPEMSingle)
+		}
+		if !strings.Contains(snipPEMSingle, "***REDACTED PEM KEY MATERIAL***") || !strings.HasSuffix(snipPEMSingle, "...") {
+			t.Fatalf("Repro 2 (single-line PEM) expected redacted PEM + ellipsis, got %q", snipPEMSingle)
+		}
+		if utf8.RuneCountInString(snipPEMSingle) > maxSnippetChars {
+			t.Fatalf("Repro 2 (single-line PEM) snippet exceeded maxSnippetChars: %d", utf8.RuneCountInString(snipPEMSingle))
+		}
+
+		multiLinePEMSplit := pemHdr + "\n" + strings.Repeat("K9m2", (pemBodyLen-2)/4) + "\n" + pemFtr + splitTok
+		snipPEMMulti := compactSnippet(multiLinePEMSplit)
+		if strings.Contains(snipPEMMulti, "RealSecret") || strings.Contains(snipPEMMulti, "ghp_"+"Real") {
+			t.Fatalf("Repro 2 (multiline PEM) leaked split token at 8 KiB cutoff: %q", snipPEMMulti)
+		}
+		if !strings.Contains(snipPEMMulti, "***REDACTED PEM KEY MATERIAL***") || !strings.HasSuffix(snipPEMMulti, "...") {
+			t.Fatalf("Repro 2 (multiline PEM) expected redacted PEM + ellipsis, got %q", snipPEMMulti)
+		}
+		if utf8.RuneCountInString(snipPEMMulti) > maxSnippetChars {
+			t.Fatalf("Repro 2 (multiline PEM) snippet exceeded maxSnippetChars: %d", utf8.RuneCountInString(snipPEMMulti))
+		}
+
+		// Adversarial tail: fake "(redacted)" literal after split token at 8 KiB cutoff must NOT rescue raw bytes.
+		advSplit := "ghp_" + strings.Repeat("A1b2", 2035) + " " + "ghp_" + "AdversarialLeak99 (redacted) trailing_beyond_8kib"
+		snipAdv := compactSnippet(advSplit)
+		if strings.Contains(snipAdv, "AdversarialLeak") || strings.Contains(snipAdv, "ghp_"+"Adv") {
+			t.Fatalf("Adversarial fake-marker tail leaked split token: %q", snipAdv)
+		}
+		if !strings.HasSuffix(snipAdv, "...") {
+			t.Fatalf("Adversarial split snippet missing ellipsis: %q", snipAdv)
+		}
+
+		// 5 MiB fvSlice through ScanPEP701Violations.
+		bigFV := `x = f"{'\n' + '` + strings.Repeat("z", 5*1024*1024) + `'}"` + "\n"
+		t1 := time.Now()
+		hits := ScanPEP701Violations(bigFV, "src/big_fv.py", PythonVersion{3, 11})
+		dt1 := time.Since(t1)
+		if len(hits) != 1 || hits[0].RuleID != "pep701_fstring_backslash" {
+			t.Fatalf("5 MiB fvSlice unexpected hits: %+v", hits)
+		}
+		if utf8.RuneCountInString(hits[0].Snippet) > maxSnippetChars {
+			t.Fatalf("5 MiB fvSlice snippet exceeded maxSnippetChars: %d", utf8.RuneCountInString(hits[0].Snippet))
+		}
+		if dt1 > 2*time.Second {
+			t.Fatalf("5 MiB fvSlice ScanPEP701Violations too slow: %v", dt1)
+		}
+		t.Logf("5 MiB compactSnippet=%v, 5 MiB fvSlice=%v", dt, dt1)
+	})
+
+	// R1-16: Bounded .py source cache avoids duplicate disk reads and respects maxBytes budget.
+	t.Run("R1-16_bounded_py_source_cache", func(t *testing.T) {
+		repo := t.TempDir()
+		pSmall := filepath.Join(repo, "small.py")
+		pLarge := filepath.Join(repo, "large.py")
+		writeTestFile(t, pSmall, "x = 1\n")
+		writeTestFile(t, pLarge, strings.Repeat("y = 2\n", 100))
+
+		cache := newPySourceCache(repo, 64)
+		got1, err := readPySource(repo, "small.py", cache)
+		if err != nil || got1 != "x = 1\n" {
+			t.Fatalf("first read small.py failed: %q, %v", got1, err)
+		}
+		// Overwrite file on disk; second read must hit in-memory cache (proving single disk read).
+		writeTestFile(t, pSmall, "x = 999\n")
+		got2, err := readPySource(repo, "small.py", cache)
+		if err != nil || got2 != "x = 1\n" {
+			t.Fatalf("expected cached small.py content, got %q, %v", got2, err)
+		}
+
+		// File larger than maxBytes budget (64) is still returned, but NOT stored in cache.
+		gotLarge, err := readPySource(repo, "large.py", cache)
+		if err != nil || len(gotLarge) != 600 {
+			t.Fatalf("read large.py failed: len=%d, %v", len(gotLarge), err)
+		}
+		if cache.usedBytes > cache.maxBytes {
+			t.Fatalf("cache exceeded maxBytes budget: used=%d max=%d", cache.usedBytes, cache.maxBytes)
+		}
+		if _, cached := cache.entries["large.py"]; cached {
+			t.Fatalf("oversized file should not be cached beyond maxBytes budget")
+		}
+	})
+}
+
+func TestSanitizeSubprocessErrorText(t *testing.T) {
+	classicPAT := "ghp_" + strings.Repeat("A1b2C3d4E5", 4)
+	fgPAT := "github_pat_" + strings.Repeat("Xy98Zw76Vu", 3)
+	emailPass := "MySec" + "ret99"
+	atPass := "p@ss" + "word123"
+	shortPass := "pw12"
+	soloTok := "soloTok88"
+	pemHdr := "-----BEGIN " + "PRIVATE KEY-----"
+	pemFtr := "-----END " + "PRIVATE KEY-----"
+	pemBody := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"
+
+	cases := []struct {
+		name         string
+		in           string
+		wantContains []string
+		wantAbsent   []string
+		wantExact    string
+	}{
+		{
+			name:      "empty_string",
+			in:        "",
+			wantExact: "",
+		},
+		{
+			name:      "clean_https_url_untouched",
+			in:        "fatal: repository 'https://github.com/org/repo.git' not found",
+			wantExact: "fatal: repository 'https://github.com/org/repo.git' not found",
+		},
+		{
+			name:      "clean_url_with_path_at_and_separate_email_untouched",
+			in:        "see https://github.com/org/@scope/pkg or contact admin@corp.example",
+			wantExact: "see https://github.com/org/@scope/pkg or contact admin@corp.example",
+		},
+		{
+			name:         "email_username_url",
+			in:           "fatal: unable to access https://alice@corp.com:" + emailPass + "@github.com/org/repo.git",
+			wantContains: []string{"https://***REDACTED***@github.com/org/repo.git"},
+			wantAbsent:   []string{"alice@corp.com", emailPass},
+		},
+		{
+			name:         "at_in_password_url",
+			in:           "fatal: auth failed for https://user:" + atPass + "@github.com/org/repo.git",
+			wantContains: []string{"https://***REDACTED***@github.com/org/repo.git"},
+			wantAbsent:   []string{atPass, "user:p@"},
+		},
+		{
+			name:         "short_password_url",
+			in:           "remote: https://user:" + shortPass + "@gitlab.com/a/b.git denied",
+			wantContains: []string{"https://***REDACTED***@gitlab.com/a/b.git"},
+			wantAbsent:   []string{shortPass, "user:"},
+		},
+		{
+			name:         "user_only_token_and_ipv6_host",
+			in:           "failed https://" + soloTok + "@[::1]:8443/repo.git",
+			wantContains: []string{"https://***REDACTED***@[::1]:8443/repo.git"},
+			wantAbsent:   []string{soloTok},
+		},
+		{
+			name:         "runtime_pats_and_pem_block",
+			in:           "err " + classicPAT + " " + fgPAT + "\n" + pemHdr + "\n" + pemBody + "\n" + pemFtr,
+			wantContains: []string{"ghp_***REDACTED***", "github_pat_***REDACTED***", "***REDACTED PEM KEY MATERIAL***"},
+			wantAbsent:   []string{classicPAT, fgPAT, pemBody},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeSubprocessErrorText(tc.in)
+			if tc.wantExact != "" || tc.in == "" {
+				if got != tc.wantExact {
+					t.Fatalf("SanitizeSubprocessErrorText(%q) = %q, want %q", tc.in, got, tc.wantExact)
+				}
+				return
+			}
+			for _, want := range tc.wantContains {
+				if !strings.Contains(got, want) {
+					t.Errorf("expected %q to contain %q", got, want)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(got, absent) {
+					t.Errorf("secret %q leaked in %q", absent, got)
+				}
+			}
+		})
+	}
+
+	t.Run("FormatGitErrDetail", func(t *testing.T) {
+		stderrMsg := FormatGitErrDetail(
+			errors.New("exit status 128"),
+			"  fatal: auth failed for https://alice@corp.com:"+emailPass+"@github.com/org/repo.git "+classicPAT+"\n",
+		)
+		if strings.Contains(stderrMsg, emailPass) || strings.Contains(stderrMsg, classicPAT) || strings.Contains(stderrMsg, "alice@corp.com") {
+			t.Fatalf("FormatGitErrDetail leaked secret from stderr: %q", stderrMsg)
+		}
+		if strings.HasPrefix(stderrMsg, " ") || strings.HasSuffix(stderrMsg, "\n") {
+			t.Fatalf("FormatGitErrDetail did not trim whitespace: %q", stderrMsg)
+		}
+		if !strings.Contains(stderrMsg, "https://***REDACTED***@github.com/org/repo.git") || !strings.Contains(stderrMsg, "ghp_***REDACTED***") {
+			t.Fatalf("unexpected FormatGitErrDetail stderr result: %q", stderrMsg)
+		}
+
+		errFallback := FormatGitErrDetail(
+			errors.New("  git failed https://user:"+atPass+"@github.com/org/repo.git "+fgPAT+"  "),
+			"   \t\n ",
+		)
+		if strings.Contains(errFallback, atPass) || strings.Contains(errFallback, fgPAT) {
+			t.Fatalf("FormatGitErrDetail leaked secret from err fallback: %q", errFallback)
+		}
+		if !strings.Contains(errFallback, "https://***REDACTED***@github.com/org/repo.git") || !strings.Contains(errFallback, "github_pat_***REDACTED***") {
+			t.Fatalf("unexpected FormatGitErrDetail err fallback: %q", errFallback)
+		}
+
+		if empty := FormatGitErrDetail(nil, "  "); empty != "" {
+			t.Fatalf("FormatGitErrDetail(nil, blank) = %q, want empty", empty)
+		}
+	})
+
+	t.Run("PrescreenFinding_MarshalJSON_redacts_secrets", func(t *testing.T) {
+		f := PrescreenFinding{
+			Category: CategorySecret,
+			RuleID:   "github_token",
+			Severity: SeverityFail,
+			Path:     "src/app.py",
+			Line:     intPtr(7),
+			Summary:  "Potential token",
+			Snippet:  "TOKEN = " + classicPAT + " https://user:" + emailPass + "@prod.internal/api",
+		}
+		for _, target := range []any{f, &f} {
+			raw, err := json.Marshal(target)
+			if err != nil {
+				t.Fatalf("json.Marshal(%T) failed: %v", target, err)
+			}
+			s := string(raw)
+			if strings.Contains(s, classicPAT) || strings.Contains(s, emailPass) {
+				t.Fatalf("json.Marshal(%T) leaked raw secret: %s", target, s)
+			}
+			if !strings.Contains(s, "ghp_***REDACTED***") || !strings.Contains(s, "https://***REDACTED***@prod.internal/api") {
+				t.Fatalf("json.Marshal(%T) missing redacted markers: %s", target, s)
+			}
+		}
+	})
+}

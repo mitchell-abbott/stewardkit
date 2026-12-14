@@ -1,0 +1,1206 @@
+package doctor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
+)
+
+func ampleDisk(_ string) (float64, error) {
+	return 50.0, nil
+}
+
+func zeroDisk(_ string) (float64, error) {
+	return 0.0, nil
+}
+
+func floatPtr(v float64) *float64 {
+	return &v
+}
+
+func strPtr(s string) *string {
+	return &s
+}
+
+func mustWriteFile(t *testing.T, p, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", p, err)
+	}
+}
+
+func runGitCmd(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmdArgs := append([]string{"-C", dir}, args...)
+	cmd := exec.Command("git", cmdArgs...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}
+
+func initGitRepo(t *testing.T, repo, branch, defaultBranch string) {
+	t.Helper()
+	if defaultBranch == "" {
+		defaultBranch = "main"
+	}
+	if branch == "" {
+		branch = "feat/demo"
+	}
+	cmd := exec.Command("git", "init", "-b", defaultBranch, repo)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+	runGitCmd(t, repo, "config", "user.email", "test@example.com")
+	runGitCmd(t, repo, "config", "user.name", "Test User")
+	runGitCmd(t, repo, "add", ".")
+	runGitCmd(t, repo, "commit", "-m", "initial")
+	if branch != defaultBranch {
+		runGitCmd(t, repo, "checkout", "-b", branch)
+	}
+}
+
+func makeHealthyKit(t *testing.T, root string) string {
+	t.Helper()
+	kit := filepath.Join(root, "kit")
+	pluginPayload, _ := json.Marshal(map[string]any{
+		"name":             "stewardkit",
+		"description":      "Workflow kit plugin",
+		"suggestedPrompts": []string{"Prompt 1", "Prompt 2", "Prompt 3"},
+	})
+	mustWriteFile(t, filepath.Join(kit, "plugin.json"), string(pluginPayload))
+
+	claudePayload, _ := json.Marshal(map[string]any{
+		"name":    "stewardkit",
+		"version": "1.0.0",
+		"skills":  "./skills",
+	})
+	mustWriteFile(t, filepath.Join(kit, ".claude-plugin", "plugin.json"), string(claudePayload))
+	mustWriteFile(t, filepath.Join(kit, "rules", "AGENTS.md"), "# Workflow Rules\nKeep clean.\n")
+
+	for _, skill := range installer.ManagedSkillNames {
+		mustWriteFile(
+			t,
+			filepath.Join(kit, "skills", skill, "SKILL.md"),
+			fmt.Sprintf("---\nname: %s\ndescription: Description for %s\n---\n\n# %s\n", skill, skill, skill),
+		)
+	}
+	return kit
+}
+
+func addUserSpecialist(t *testing.T, home string) {
+	t.Helper()
+	mustWriteFile(
+		t,
+		filepath.Join(home, ".gemini", "config", "skills", "engineering-backend-architect", "SKILL.md"),
+		"---\nname: engineering-backend-architect\ndescription: Backend specialist\n---\n",
+	)
+}
+
+func findCheck(t *testing.T, results []checks.CheckResult, name string) checks.CheckResult {
+	t.Helper()
+	for _, r := range results {
+		if r.Name == name {
+			return r
+		}
+	}
+	t.Fatalf("check %q not found in %+v", name, results)
+	return checks.CheckResult{}
+}
+
+func checkIndex(results []checks.CheckResult, name string) int {
+	for i, r := range results {
+		if r.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func setupHealthyRepo(t *testing.T, withSpecialist, requireTestsDocParity bool) (kit, home, repo string) {
+	t.Helper()
+	tmp := t.TempDir()
+	kit = makeHealthyKit(t, tmp)
+	home = filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+		KitRoot:    kit,
+		HomeDir:    home,
+		Mode:       "symlink",
+		InstallAll: true,
+	}); err != nil {
+		t.Fatalf("InstallGlobal: %v", err)
+	}
+	if withSpecialist {
+		addUserSpecialist(t, home)
+	}
+
+	repo = filepath.Join(tmp, "repo")
+	if _, err := installer.InitRepo(context.Background(), repo, installer.InitOptions{
+		RequireTestsDocParity: &requireTestsDocParity,
+	}); err != nil {
+		t.Fatalf("InitRepo: %v", err)
+	}
+	mustWriteFile(t, filepath.Join(repo, "tests", "test_ok.py"), "def test_ok():\n    assert True\n")
+	mustWriteFile(t, filepath.Join(repo, "docs", "tests.md"), "# Tests\n\n## Core\n\n### tests/test_ok.py\n\n- test_ok: Always ok.\n")
+	initGitRepo(t, repo, "feat/demo", "main")
+	return kit, home, repo
+}
+
+func TestRunDoctorPassesHealthyRepoAndJSONPayload(t *testing.T) {
+	kit, home, repo := setupHealthyRepo(t, true, true)
+
+	report, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor failed: %v", err)
+	}
+	if !report.OK || HasFailures(report.Checks) {
+		t.Fatalf("expected healthy report, got OK=%v checks=%+v", report.OK, report.Checks)
+	}
+	if report.Mode != config.ModeProject || report.Profile != "standard" || report.OrchestrationMode != "auto" {
+		t.Fatalf("unexpected report metadata: mode=%q profile=%q orch=%q", report.Mode, report.Profile, report.OrchestrationMode)
+	}
+
+	wantChecks := []string{
+		"runtime",
+		"disk_space",
+		"kit_manifests",
+		"global_install",
+		"specialists",
+		"user_config",
+		"local_config",
+		"repo_sync",
+		"git_hygiene",
+		"tests_parity",
+		"nits_hygiene",
+	}
+	if len(report.Checks) != len(wantChecks) {
+		t.Fatalf("got %d checks (%+v), want %d (%v)", len(report.Checks), report.Checks, len(wantChecks), wantChecks)
+	}
+	for i, name := range wantChecks {
+		if report.Checks[i].Name != name {
+			t.Errorf("check[%d].Name = %q, want %q", i, report.Checks[i].Name, name)
+		}
+		if report.Checks[i].Status != checks.StatusPass {
+			t.Errorf("check %q status = %q (%s), want PASS", name, report.Checks[i].Status, report.Checks[i].Detail)
+		}
+	}
+
+	if checkIndex(report.Checks, "user_config")+1 != checkIndex(report.Checks, "local_config") {
+		t.Errorf("expected user_config immediately before local_config")
+	}
+	if uc := findCheck(t, report.Checks, "user_config"); !strings.HasPrefix(uc.Detail, "no user config (") {
+		t.Errorf("unexpected user_config detail: %q", uc.Detail)
+	}
+	if lc := findCheck(t, report.Checks, "local_config"); lc.Detail != "no .stewardkit.local.toml overrides" {
+		t.Errorf("unexpected local_config detail: %q", lc.Detail)
+	}
+	if km := findCheck(t, report.Checks, "kit_manifests"); !strings.Contains(km.Detail, "4 skill(s)") {
+		t.Errorf("unexpected kit_manifests detail: %q", km.Detail)
+	}
+	gi := findCheck(t, report.Checks, "global_install")
+	for _, h := range []string{"antigravity", "claude", "codex", "opencode", "hermes", "windsurf", "gemini", "factory"} {
+		if !strings.Contains(gi.Detail, h) {
+			t.Errorf("global_install detail missing harness %q: %q", h, gi.Detail)
+		}
+	}
+
+	payload := report.ToJSONPayload()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	for _, key := range []string{"ok", "mode", "profile", "orchestration_mode", "repo", "checks"} {
+		if _, exists := decoded[key]; !exists {
+			t.Errorf("JSON payload missing key %q: %s", key, string(raw))
+		}
+	}
+
+	// Nil receiver still returns non-nil empty Checks slice for clean JSON `[]`.
+	var nilReport *DoctorReport
+	if nilPayload := nilReport.ToJSONPayload(); nilPayload.Checks == nil {
+		t.Errorf("nil DoctorReport.ToJSONPayload().Checks should be non-nil empty slice")
+	}
+}
+
+func TestValidateKitManifestsAndManifestFailures(t *testing.T) {
+	tmp := t.TempDir()
+	kit := makeHealthyKit(t, tmp)
+	if errs := ValidateKitManifests(kit); len(errs) != 0 {
+		t.Fatalf("expected healthy kit to have 0 errors, got %v", errs)
+	}
+
+	// Disallowed key + >3 suggestedPrompts in plugin.json
+	badPlugin, _ := json.Marshal(map[string]any{
+		"name":             "stewardkit",
+		"description":      "Test",
+		"bogusKey":         true,
+		"suggestedPrompts": []string{"1", "2", "3", "4"},
+	})
+	mustWriteFile(t, filepath.Join(kit, "plugin.json"), string(badPlugin))
+	errs := ValidateKitManifests(kit)
+	joined := strings.Join(errs, "; ")
+	if !strings.Contains(joined, "bogusKey") || !strings.Contains(joined, "suggestedPrompts") {
+		t.Errorf("expected bogusKey and suggestedPrompts errors, got: %s", joined)
+	}
+
+	// Restore valid plugin.json and test Claude skills variations & boundaries
+	kit2 := makeHealthyKit(t, filepath.Join(tmp, "k2"))
+	claudeJSON := filepath.Join(kit2, ".claude-plugin", "plugin.json")
+	mustWriteFile(t, claudeJSON, `{"name":"stewardkit","skills":["./skills"]}`)
+	if errs := ValidateKitManifests(kit2); len(errs) != 0 {
+		t.Fatalf("expected list of existing relative skill paths to pass, got %v", errs)
+	}
+
+	loopA := filepath.Join(kit2, "loop_a")
+	loopB := filepath.Join(kit2, "loop_b")
+	if err := os.Symlink(loopB, loopA); err == nil {
+		_ = os.Symlink(loopA, loopB)
+	}
+	badClaudeCases := []struct {
+		payload  string
+		fragment string
+	}{
+		{`{"name":"stewardkit"}`, "missing 'skills'"},
+		{`{"name":"stewardkit","skills":""}`, "non-empty string"},
+		{`{"name":"stewardkit","skills":[]}`, "non-empty string"},
+		{`{"name":"stewardkit","skills":"./missing-dir"}`, "does not exist"},
+		{`{"name":"stewardkit","skills":"../outside"}`, "escapes kit root"},
+		{`{"name":"stewardkit","skills":"/abs/path"}`, "must be relative"},
+		{`{"name":"stewardkit","skills":"./loop_a"}`, "cannot be resolved"},
+	}
+	for _, tc := range badClaudeCases {
+		mustWriteFile(t, claudeJSON, tc.payload)
+		got := strings.Join(ValidateKitManifests(kit2), "; ")
+		if !strings.Contains(got, tc.fragment) {
+			t.Errorf("payload %s: got %q, want substring %q", tc.payload, got, tc.fragment)
+		}
+	}
+	_ = os.Remove(loopA)
+	_ = os.Remove(loopB)
+	mustWriteFile(t, claudeJSON, `{"name":"stewardkit","skills":"./skills"}`)
+
+	// Exact 24,000 byte rules/AGENTS.md boundary + frontmatter check
+	rulesMD := filepath.Join(kit2, "rules", "AGENTS.md")
+	if err := os.WriteFile(rulesMD, []byte(strings.Repeat("x", harnesses.AntigravityMaxRuleBytes)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if errs := ValidateKitManifests(kit2); len(errs) != 0 {
+		t.Fatalf("expected exact 24,000-byte rules/AGENTS.md to pass, got %v", errs)
+	}
+	if err := os.WriteFile(rulesMD, []byte(strings.Repeat("x", harnesses.AntigravityMaxRuleBytes+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(ValidateKitManifests(kit2), "; "); !strings.Contains(got, "24,000 bytes") {
+		t.Errorf("expected 24,000 bytes cap error, got %q", got)
+	}
+
+	mustWriteFile(t, rulesMD, "---\ntrigger: always_on\n---\n# Bad\n")
+	mustWriteFile(t, filepath.Join(kit2, "skills", installer.ManagedSkillNames[0], "SKILL.md"), "---\nname: wrong-name\ndescription: x\n---\n")
+	got := strings.Join(ValidateKitManifests(kit2), "; ")
+	if !strings.Contains(got, "frontmatter") || !strings.Contains(got, "wrong-name") {
+		t.Errorf("expected frontmatter and wrong-name errors, got %q", got)
+	}
+
+	// Non-UTF-8 bytes in plugin.json, .claude-plugin/plugin.json, and SKILL.md
+	kit3 := makeHealthyKit(t, filepath.Join(tmp, "k3"))
+	_ = os.WriteFile(filepath.Join(kit3, "plugin.json"), []byte{0xff, 0xfe, '{', 'b', 'a', 'd'}, 0o644)
+	_ = os.WriteFile(filepath.Join(kit3, ".claude-plugin", "plugin.json"), []byte{0xff, 0xfe, '{', 'b', 'a', 'd'}, 0o644)
+	_ = os.WriteFile(filepath.Join(kit3, "skills", installer.ManagedSkillNames[0], "SKILL.md"), []byte{0xff, 0xfe, '-', '-', '-', '\n'}, 0o644)
+	badUTF8 := strings.Join(ValidateKitManifests(kit3), "; ")
+	for _, want := range []string{"invalid plugin.json", "invalid .claude-plugin/plugin.json", "unreadable or invalid UTF-8"} {
+		if !strings.Contains(badUTF8, want) {
+			t.Errorf("expected %q in errors, got %q", want, badUTF8)
+		}
+	}
+}
+
+func TestCheckDiskSpaceNativeAndOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	cfg, _ := config.DefaultConfigForProfile("standard")
+
+	// 1. Real OS native statfs / GetDiskFreeSpaceExW check with tiny threshold passes.
+	cfg.Hygiene.MinFreeDiskGB = 0.0001
+	resNative := CheckDiskSpace(tmp, cfg)
+	if resNative.Status != checks.StatusPass {
+		t.Fatalf("native CheckDiskSpace failed: %+v", resNative)
+	}
+
+	// 2. Threshold 0 disables cleanly even if disk reports 0 GB.
+	cfg.Hygiene.MinFreeDiskGB = 0
+	resDisabled := CheckDiskSpaceWithOptions(tmp, cfg, nil, zeroDisk)
+	if resDisabled.Status != checks.StatusPass || !strings.Contains(resDisabled.Detail, "disabled") {
+		t.Errorf("expected disabled PASS, got %+v", resDisabled)
+	}
+
+	// 3. Invalid overrides (negative, NaN, +Inf, -Inf) fail closed.
+	for _, bad := range []float64{-5.0, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		res := CheckDiskSpaceWithOptions(tmp, cfg, floatPtr(bad), ampleDisk)
+		if res.Status != checks.StatusFail || !strings.Contains(res.Detail, "invalid min_free_disk_gb override") {
+			t.Errorf("bad override %v: got %+v", bad, res)
+		}
+	}
+
+	// 4. Below threshold fails, above threshold passes.
+	cfg.Hygiene.MinFreeDiskGB = 5.0
+	resLow := CheckDiskSpaceWithOptions(tmp, cfg, nil, func(_ string) (float64, error) { return 2.0, nil })
+	if resLow.Status != checks.StatusFail || !strings.Contains(resLow.Detail, "below required 5 GB") {
+		t.Errorf("expected low disk FAIL, got %+v", resLow)
+	}
+
+	// 5. Shared relative in-repo disk_check_path passes cleanly.
+	inRepo := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(inRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Hygiene.DiskCheckPath = "data"
+	var seen []string
+	capture := func(p string) (float64, error) {
+		seen = append(seen, p)
+		return 6.0, nil
+	}
+	resRel := CheckDiskSpaceWithOptions(tmp, cfg, nil, capture)
+	if resRel.Status != checks.StatusPass || len(seen) != 1 {
+		t.Errorf("expected in-repo disk_check_path PASS, got %+v seen=%v", resRel, seen)
+	}
+
+	// 6. External disk_check_path in shared config returns WARN without calling diskUsageFn.
+	extDir := t.TempDir()
+	for _, badShared := range []string{extDir, "../outside", "~/vol"} {
+		cfg.Hygiene.DiskCheckPath = badShared
+		seen = nil
+		resWarn := CheckDiskSpaceWithOptions(tmp, cfg, nil, capture)
+		if resWarn.Status != checks.StatusWarn || !strings.Contains(resWarn.Detail, config.LocalConfigFilename) || len(seen) != 0 {
+			t.Errorf("shared external %q: got %+v seen=%v", badShared, resWarn, seen)
+		}
+	}
+
+	// 7. Trusted local/user override honors external path (PASS existing, FAIL missing).
+	cfg.Hygiene.DiskCheckPath = extDir
+	cfg.LocalOverrides = []string{"hygiene.disk_check_path"}
+	seen = nil
+	resTrusted := CheckDiskSpaceWithOptions(tmp, cfg, nil, capture)
+	if resTrusted.Status != checks.StatusPass || len(seen) != 1 || seen[0] != extDir {
+		t.Errorf("trusted external path: got %+v seen=%v", resTrusted, seen)
+	}
+
+	cfg.Hygiene.DiskCheckPath = filepath.Join(extDir, "missing-vol")
+	resMissing := CheckDiskSpaceWithOptions(tmp, cfg, nil, capture)
+	if resMissing.Status != checks.StatusFail || !strings.Contains(resMissing.Detail, "does not exist") {
+		t.Errorf("missing trusted path: got %+v", resMissing)
+	}
+
+	// 8. DiskUsageFn error returns FAIL cleanly.
+	cfg.Hygiene.DiskCheckPath = ""
+	cfg.LocalOverrides = nil
+	resErr := CheckDiskSpaceWithOptions(tmp, cfg, nil, func(_ string) (float64, error) {
+		return 0, errors.New("device not ready")
+	})
+	if resErr.Status != checks.StatusFail || !strings.Contains(resErr.Detail, "device not ready") {
+		t.Errorf("expected error FAIL, got %+v", resErr)
+	}
+}
+
+func TestOrchestrationModeMatrixAndSpecialistPolicies(t *testing.T) {
+	tmp := t.TempDir()
+	kit := makeHealthyKit(t, tmp)
+	home := filepath.Join(tmp, "home")
+	if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+		KitRoot:    kit,
+		HomeDir:    home,
+		Mode:       "symlink",
+		InstallAll: true,
+	}); err != nil {
+		t.Fatalf("InstallGlobal: %v", err)
+	}
+
+	// 1. Matrix across orchestration_mode = subagents | auto | single-agent on strict profile with 0 specialists
+	for _, mode := range []string{"subagents", "auto", "single-agent"} {
+		repo := filepath.Join(tmp, "repo_"+strings.ReplaceAll(mode, "-", "_"))
+		reqSpec := true
+		reqParity := false
+		minDisk := 0.0
+		if _, err := installer.InitRepo(context.Background(), repo, installer.InitOptions{
+			Profile:                 strPtr("strict"),
+			OrchestrationMode:       strPtr(mode),
+			Harnesses:               []string{"claude"},
+			RequireSpecialistSkills: &reqSpec,
+			RequireTestsDocParity:   &reqParity,
+			MinFreeDiskGB:           &minDisk,
+		}); err != nil {
+			t.Fatalf("InitRepo(%s): %v", mode, err)
+		}
+		initGitRepo(t, repo, "feat/"+mode, "main")
+
+		rep, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:     home,
+			KitRoot:     kit,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor(%s): %v", mode, err)
+		}
+		spec := findCheck(t, rep.Checks, "specialists")
+		if mode == "single-agent" {
+			if !rep.OK || spec.Status != checks.StatusPass || !strings.Contains(spec.Detail, "skipped (orchestration_mode = single-agent)") {
+				t.Errorf("single-agent: got OK=%v spec=%+v", rep.OK, spec)
+			}
+		} else {
+			if rep.OK || spec.Status != checks.StatusFail {
+				t.Errorf("%s: expected FAIL, got OK=%v spec=%+v", mode, rep.OK, spec)
+			}
+			if !strings.Contains(spec.Detail, "orchestration_mode = 'single-agent'") || !strings.Contains(spec.Detail, "--allow-missing-specialists") {
+				t.Errorf("%s: missing remediation hint in %q", mode, spec.Detail)
+			}
+
+			// --allow-missing-specialists downgrades FAIL -> WARN
+			repAllowed, err := RunDoctor(context.Background(), repo, DoctorOptions{
+				HomeDir:                 home,
+				KitRoot:                 kit,
+				DiskUsageFn:             ampleDisk,
+				AllowMissingSpecialists: true,
+			})
+			if err != nil {
+				t.Fatalf("RunDoctor(%s, allow): %v", mode, err)
+			}
+			specWarn := findCheck(t, repAllowed.Checks, "specialists")
+			if !repAllowed.OK || specWarn.Status != checks.StatusWarn || !strings.Contains(specWarn.Detail, "--allow-missing-specialists") {
+				t.Errorf("%s allow_missing_specialists: got OK=%v spec=%+v", mode, repAllowed.OK, specWarn)
+			}
+		}
+	}
+
+	// 2. Local override orchestration_mode = "single-agent" on strict repo skips specialists with PASS
+	localRepo := filepath.Join(tmp, "repo_local_sa")
+	reqParity := false
+	minDisk := 0.0
+	if _, err := installer.InitRepo(context.Background(), localRepo, installer.InitOptions{
+		Profile:               strPtr("strict"),
+		Harnesses:             []string{"claude"},
+		RequireTestsDocParity: &reqParity,
+		MinFreeDiskGB:         &minDisk,
+	}); err != nil {
+		t.Fatalf("InitRepo: %v", err)
+	}
+	initGitRepo(t, localRepo, "feat/local-sa", "main")
+	mustWriteFile(t, filepath.Join(localRepo, config.LocalConfigFilename), "[stewardkit]\norchestration_mode = \"single-agent\"\n")
+	mustWriteFile(t, filepath.Join(localRepo, ".git", "info", "exclude"), config.LocalConfigFilename+"\n")
+	repLocal, err := RunDoctor(context.Background(), localRepo, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(local single-agent): %v", err)
+	}
+	if !repLocal.OK || repLocal.OrchestrationMode != "single-agent" {
+		t.Fatalf("expected OK + single-agent, got OK=%v mode=%q checks=%+v", repLocal.OK, repLocal.OrchestrationMode, repLocal.Checks)
+	}
+	if spec := findCheck(t, repLocal.Checks, "specialists"); spec.Status != checks.StatusPass {
+		t.Errorf("expected specialists PASS via local single-agent override, got %+v", spec)
+	}
+
+	// 3. Light & Standard profiles with 0 specialists: WARN with catalog, PASS when catalog disabled
+	for _, prof := range []string{"light", "standard"} {
+		pRepo := filepath.Join(tmp, "repo_prof_"+prof)
+		if _, err := installer.InitRepo(context.Background(), pRepo, installer.InitOptions{
+			Profile:       strPtr(prof),
+			Harnesses:     []string{"claude"},
+			MinFreeDiskGB: &minDisk,
+		}); err != nil {
+			t.Fatalf("InitRepo(%s): %v", prof, err)
+		}
+		initGitRepo(t, pRepo, "feat/"+prof, "main")
+
+		rep, err := RunDoctor(context.Background(), pRepo, DoctorOptions{
+			HomeDir:     home,
+			KitRoot:     kit,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor(%s): %v", prof, err)
+		}
+		spec := findCheck(t, rep.Checks, "specialists")
+		if !rep.OK || spec.Status != checks.StatusWarn || !strings.Contains(spec.Detail, config.DefaultSpecialistCatalog) {
+			t.Errorf("profile %s with default catalog: got OK=%v spec=%+v", prof, rep.OK, spec)
+		}
+
+		// Disable catalog -> PASS
+		cfg, _ := config.Load(context.Background(), pRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		cfg.RecommendedSpecialistCatalog = ""
+		if _, err := config.WriteConfig(pRepo, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		repNoCat, err := RunDoctor(context.Background(), pRepo, DoctorOptions{
+			HomeDir:     home,
+			KitRoot:     kit,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor(%s, no cat): %v", prof, err)
+		}
+		if spec2 := findCheck(t, repNoCat.Checks, "specialists"); spec2.Status != checks.StatusPass {
+			t.Errorf("profile %s with empty catalog: expected PASS, got %+v", prof, spec2)
+		}
+	}
+
+	// 4. Hermes 2-level categories, hidden dirs, managed skills, broken/cyclic symlinks
+	hermesHome := filepath.Join(tmp, "hermes_home")
+	if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+		KitRoot:   kit,
+		HomeDir:   hermesHome,
+		Harnesses: []string{"hermes"},
+		Mode:      "symlink",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hermesSkills := filepath.Join(hermesHome, ".hermes", "skills")
+	mustWriteFile(t, filepath.Join(hermesSkills, "flat-spec", "SKILL.md"), "---\nname: flat-spec\ndescription: Flat\n---\n")
+	mustWriteFile(t, filepath.Join(hermesSkills, "research", "arxiv", "SKILL.md"), "---\nname: arxiv\ndescription: Nested\n---\n")
+	mustWriteFile(t, filepath.Join(hermesSkills, ".git", "hidden-skill", "SKILL.md"), "---\nname: hidden-skill\ndescription: Ignored\n---\n")
+	mustWriteFile(t, filepath.Join(hermesSkills, "research", installer.ManagedSkillNames[0], "SKILL.md"), fmt.Sprintf("---\nname: %s\ndescription: Managed\n---\n", installer.ManagedSkillNames[0]))
+	mustWriteFile(t, filepath.Join(hermesSkills, "aliased-managed", "SKILL.md"), fmt.Sprintf("---\nname: %s\ndescription: Managed via frontmatter\n---\n", installer.ManagedSkillNames[1]))
+	_ = os.Symlink(filepath.Join(tmp, "missing-cat"), filepath.Join(hermesSkills, "broken-cat"))
+	cycA := filepath.Join(hermesSkills, "cyc-a")
+	cycB := filepath.Join(hermesSkills, "cyc-b")
+	_ = os.Symlink(cycB, cycA)
+	_ = os.Symlink(cycA, cycB)
+
+	hermesRepo := filepath.Join(tmp, "hermes_repo")
+	if _, err := installer.InitRepo(context.Background(), hermesRepo, installer.InitOptions{
+		Harnesses:     []string{"hermes"},
+		MinFreeDiskGB: &minDisk,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, hermesRepo, "feat/hermes", "main")
+	repHermes, err := RunDoctor(context.Background(), hermesRepo, DoctorOptions{
+		HomeDir:     hermesHome,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(hermes): %v", err)
+	}
+	if !repHermes.OK {
+		t.Fatalf("expected hermes healthy, got %+v", repHermes.Checks)
+	}
+	specH := findCheck(t, repHermes.Checks, "specialists")
+	if specH.Status != checks.StatusPass || !strings.Contains(specH.Detail, "found 2 user-level specialist skill(s)") {
+		t.Errorf("expected 2 hermes specialists (flat-spec + arxiv), got %+v", specH)
+	}
+}
+
+func TestGlobalInstallPartialBrokenAndCodexSplitRoots(t *testing.T) {
+	tmp := t.TempDir()
+	kit := makeHealthyKit(t, tmp)
+	repo := filepath.Join(tmp, "repo")
+	if _, err := installer.InitRepo(context.Background(), repo, installer.InitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, repo, "feat/install", "main")
+
+	// 1. Uninstalled home -> WARN
+	emptyHome := filepath.Join(tmp, "empty_home")
+	_ = os.MkdirAll(emptyHome, 0o755)
+	repUninst, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     emptyHome,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gi := findCheck(t, repUninst.Checks, "global_install"); gi.Status != checks.StatusWarn || !strings.Contains(gi.Detail, "not installed globally") {
+		t.Errorf("expected uninstalled WARN, got %+v", gi)
+	}
+
+	// 2. Partial claude install -> WARN listing missing skills
+	homePartial := filepath.Join(tmp, "home_partial")
+	if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+		KitRoot:   kit,
+		HomeDir:   homePartial,
+		Harnesses: []string{"claude"},
+		Mode:      "copy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.RemoveAll(filepath.Join(homePartial, ".claude", "skills", "steward-sweep"))
+	repPart, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     homePartial,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gi := findCheck(t, repPart.Checks, "global_install"); gi.Status != checks.StatusWarn || !strings.Contains(gi.Detail, "steward-sweep") {
+		t.Errorf("expected partial WARN mentioning steward-sweep, got %+v", gi)
+	}
+
+	// 3. Codex split across ~/.agents/skills and ~/.codex/skills -> WARN until one root has all 4
+	homeCodex := filepath.Join(tmp, "home_codex")
+	agentsSkills := filepath.Join(homeCodex, ".agents", "skills")
+	codexSkills := filepath.Join(homeCodex, ".codex", "skills")
+	_ = os.MkdirAll(agentsSkills, 0o755)
+	_ = os.MkdirAll(codexSkills, 0o755)
+	for _, s := range installer.ManagedSkillNames[:2] {
+		if err := os.Symlink(filepath.Join(kit, "skills", s), filepath.Join(agentsSkills, s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range installer.ManagedSkillNames[2:] {
+		if err := os.Symlink(filepath.Join(kit, "skills", s), filepath.Join(codexSkills, s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repSplit, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     homeCodex,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gi := findCheck(t, repSplit.Checks, "global_install"); gi.Status != checks.StatusWarn || !strings.Contains(gi.Detail, "partial install for codex") {
+		t.Errorf("expected codex split-root WARN, got %+v", gi)
+	}
+	for _, s := range installer.ManagedSkillNames[2:] {
+		if err := os.Symlink(filepath.Join(kit, "skills", s), filepath.Join(agentsSkills, s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repComplete, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     homeCodex,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gi := findCheck(t, repComplete.Checks, "global_install"); gi.Status != checks.StatusPass || !strings.Contains(gi.Detail, "codex") {
+		t.Errorf("expected codex complete PASS, got %+v", gi)
+	}
+
+	// 4. Broken symlink -> FAIL
+	broken := filepath.Join(agentsSkills, installer.ManagedSkillNames[0])
+	_ = os.Remove(broken)
+	if err := os.Symlink(filepath.Join(tmp, "does-not-exist"), broken); err != nil {
+		t.Fatal(err)
+	}
+	repBroken, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     homeCodex,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repBroken.OK || findCheck(t, repBroken.Checks, "global_install").Status != checks.StatusFail {
+		t.Errorf("expected broken symlink FAIL, got %+v", repBroken.Checks)
+	}
+}
+
+func TestCheckGitHygieneBlockedGlobsNegationAndMonorepo(t *testing.T) {
+	// Direct MatchesBlockedStagedGlob spot-checks (negation + re-block + directory-only)
+	if !MatchesBlockedStagedGlob("apps/web/.env.local", config.DefaultBlockedStagedGlobs) {
+		t.Errorf("expected apps/web/.env.local to be blocked")
+	}
+	if MatchesBlockedStagedGlob("apps/web/.env.example", config.DefaultBlockedStagedGlobs) {
+		t.Errorf("expected apps/web/.env.example to be allowed via !.env.example")
+	}
+	if !MatchesBlockedStagedGlob("apps/prod/.env.example", []string{".env.*", "!.env.example", "apps/prod/.env.example"}) {
+		t.Errorf("expected scoped re-block to win")
+	}
+
+	kit, home, repo := setupHealthyRepo(t, true, false)
+
+	// 1. Dirty on main -> WARN
+	runGitCmd(t, repo, "checkout", "main")
+	mustWriteFile(t, filepath.Join(repo, "dirty.txt"), "dirty\n")
+	cfg, _ := config.Load(context.Background(), repo, config.LoadOptions{HomeDir: home})
+	resWarn := CheckGitHygiene(context.Background(), repo, cfg)
+	if resWarn.Status != checks.StatusWarn || !strings.Contains(resWarn.Detail, "main") {
+		t.Errorf("expected dirty main WARN, got %+v", resWarn)
+	}
+
+	// 2. Dirty working tree on a feature branch still passes (status scan gated to default branch);
+	// staging .env.example passes, staging .env fails, git rm .env passes.
+	runGitCmd(t, repo, "checkout", "feat/demo")
+	if res := CheckGitHygiene(context.Background(), repo, cfg); res.Status != checks.StatusPass {
+		t.Errorf("expected dirty feature branch PASS, got %+v", res)
+	}
+	_ = os.Remove(filepath.Join(repo, "dirty.txt"))
+	mustWriteFile(t, filepath.Join(repo, ".env.example"), "API_URL=https://example.com\n")
+	runGitCmd(t, repo, "add", "-f", ".env.example")
+	if res := CheckGitHygiene(context.Background(), repo, cfg); res.Status != checks.StatusPass {
+		t.Errorf("expected .env.example PASS, got %+v", res)
+	}
+
+	mustWriteFile(t, filepath.Join(repo, ".env"), "SECRET=123\n")
+	runGitCmd(t, repo, "add", "-f", ".env")
+	if res := CheckGitHygiene(context.Background(), repo, cfg); res.Status != checks.StatusFail || !strings.Contains(res.Detail, ".env") {
+		t.Errorf("expected staged .env FAIL, got %+v", res)
+	}
+	runGitCmd(t, repo, "commit", "-m", "track env")
+	runGitCmd(t, repo, "rm", ".env")
+	if res := CheckGitHygiene(context.Background(), repo, cfg); res.Status != checks.StatusPass {
+		t.Errorf("expected staged git rm .env PASS, got %+v", res)
+	}
+
+	// 3. Monorepo subdir + unignored vs tracked vs ignored .stewardkit.local.toml
+	mono := filepath.Join(t.TempDir(), "mono")
+	app := filepath.Join(mono, "packages", "app")
+	if _, err := installer.InitRepo(context.Background(), app, installer.InitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, mono, "feat/subpkg", "main")
+	repSub, err := RunDoctor(context.Background(), app, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gh := findCheck(t, repSub.Checks, "git_hygiene"); gh.Status != checks.StatusPass || !strings.Contains(gh.Detail, "feat/subpkg") {
+		t.Errorf("monorepo subdir expected PASS, got %+v", gh)
+	}
+
+	mustWriteFile(t, filepath.Join(app, config.LocalConfigFilename), "[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+	repUnign, _ := RunDoctor(context.Background(), app, DoctorOptions{HomeDir: home, KitRoot: kit, DiskUsageFn: ampleDisk})
+	if gh := findCheck(t, repUnign.Checks, "git_hygiene"); gh.Status != checks.StatusWarn || !strings.Contains(gh.Detail, ".gitignore") {
+		t.Errorf("unignored local config expected WARN, got %+v", gh)
+	}
+
+	runGitCmd(t, mono, "add", "-f", "packages/app/.stewardkit.local.toml")
+	runGitCmd(t, mono, "commit", "-m", "track local")
+	repTracked, _ := RunDoctor(context.Background(), app, DoctorOptions{HomeDir: home, KitRoot: kit, DiskUsageFn: ampleDisk})
+	if gh := findCheck(t, repTracked.Checks, "git_hygiene"); gh.Status != checks.StatusFail || !strings.Contains(gh.Detail, "tracked") {
+		t.Errorf("tracked local config expected FAIL, got %+v", gh)
+	}
+
+	runGitCmd(t, mono, "rm", "--cached", "packages/app/.stewardkit.local.toml")
+	mustWriteFile(t, filepath.Join(mono, ".gitignore"), config.LocalConfigFilename+"\n")
+	repFixed, _ := RunDoctor(context.Background(), app, DoctorOptions{HomeDir: home, KitRoot: kit, DiskUsageFn: ampleDisk})
+	if gh := findCheck(t, repFixed.Checks, "git_hygiene"); gh.Status != checks.StatusPass {
+		t.Errorf("untracked+ignored local config expected PASS, got %+v", gh)
+	}
+}
+
+func TestGlobalExcludedModesUserConfigAndLocalConfigIsolation(t *testing.T) {
+	tmp := t.TempDir()
+	kit := makeHealthyKit(t, tmp)
+	home := filepath.Join(tmp, "home")
+	if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+		KitRoot:    kit,
+		HomeDir:    home,
+		Mode:       "symlink",
+		InstallAll: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	addUserSpecialist(t, home)
+
+	customMount := filepath.Join(tmp, "trusted_mount")
+	excludedDir := filepath.Join(tmp, "excluded_sandbox")
+	scratchDir := filepath.Join(tmp, "scratch_folder")
+	for _, d := range []string{customMount, excludedDir, scratchDir} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.Profile = "strict"
+	ucOpts.BlockedStagedGlobs = []string{"*.secret"}
+	ucOpts.HasBlockedStagedGlobs = true
+	ucOpts.MinFreeDiskGB = 5.0
+	ucOpts.DiskCheckPath = customMount
+	ucOpts.StateMode = "external"
+	ucOpts.ExcludePaths = []string{excludedDir}
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatalf("WriteUserConfig: %v", err)
+	}
+
+	var seenPaths []string
+	captureDisk := func(p string) (float64, error) {
+		seenPaths = append(seenPaths, p)
+		return 50.0, nil
+	}
+
+	// 1. Global mode on non-git scratch folder with state_mode = "external"
+	repScratch, err := RunDoctor(context.Background(), scratchDir, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: captureDisk,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(scratch): %v", err)
+	}
+	if !repScratch.OK || repScratch.Mode != config.ModeGlobal {
+		t.Fatalf("expected global OK, got OK=%v mode=%q checks=%+v", repScratch.OK, repScratch.Mode, repScratch.Checks)
+	}
+	if len(seenPaths) != 1 || seenPaths[0] != customMount {
+		t.Errorf("expected trusted user disk_check_path %q, got %v", customMount, seenPaths)
+	}
+	if uc := findCheck(t, repScratch.Checks, "user_config"); uc.Detail != fmt.Sprintf("loaded %s (mode: global)", ucPath) {
+		t.Errorf("unexpected user_config detail: %q", uc.Detail)
+	}
+	if gh := findCheck(t, repScratch.Checks, "git_hygiene"); gh.Status != checks.StatusPass || !strings.Contains(gh.Detail, "scratch folder") {
+		t.Errorf("expected scratch folder PASS, got %+v", gh)
+	}
+	if rs := findCheck(t, repScratch.Checks, "repo_sync"); rs.Status != checks.StatusPass || !strings.Contains(rs.Detail, "global mode") {
+		t.Errorf("expected global mode repo_sync PASS, got %+v", rs)
+	}
+	if tp := findCheck(t, repScratch.Checks, "tests_parity"); tp.Status != checks.StatusPass || !strings.Contains(tp.Detail, "global mode") {
+		t.Errorf("expected global mode tests_parity PASS, got %+v", tp)
+	}
+
+	// 2. Global mode on git repo on master enforces user blocked_staged_globs
+	gitGlobal := filepath.Join(tmp, "git_global")
+	mustWriteFile(t, filepath.Join(gitGlobal, "app.py"), "print(1)\n")
+	initGitRepo(t, gitGlobal, "master", "master")
+	mustWriteFile(t, filepath.Join(gitGlobal, "api.secret"), "top-secret\n")
+	runGitCmd(t, gitGlobal, "add", "-f", "api.secret")
+	repGitGlobal, err := RunDoctor(context.Background(), gitGlobal, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gh := findCheck(t, repGitGlobal.Checks, "git_hygiene"); gh.Status != checks.StatusFail || !strings.Contains(gh.Detail, "api.secret") {
+		t.Errorf("expected global git repo user blocked glob FAIL, got %+v", gh)
+	}
+
+	// 3. Excluded mode skips repo_sync, git_hygiene, tests_parity, specialists
+	repExcl, err := RunDoctor(context.Background(), excludedDir, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !repExcl.OK || repExcl.Mode != config.ModeExcluded {
+		t.Fatalf("expected excluded OK, got OK=%v mode=%q checks=%+v", repExcl.OK, repExcl.Mode, repExcl.Checks)
+	}
+	for _, skipped := range []string{"specialists", "repo_sync", "git_hygiene", "tests_parity"} {
+		if chk := findCheck(t, repExcl.Checks, skipped); chk.Status != checks.StatusPass || !strings.Contains(chk.Detail, "excluded by user config") {
+			t.Errorf("%s in excluded mode: got %+v", skipped, chk)
+		}
+	}
+
+	// 4. Invalid user config fails user_config while project repo_sync remains PASS
+	projRepo := filepath.Join(tmp, "proj_repo")
+	if _, err := installer.InitRepo(context.Background(), projRepo, installer.InitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, projRepo, "feat/ok", "main")
+	mustWriteFile(t, ucPath, "invalid = [toml")
+	repBadUC, err := RunDoctor(context.Background(), projRepo, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repBadUC.OK || findCheck(t, repBadUC.Checks, "user_config").Status != checks.StatusFail {
+		t.Errorf("expected user_config FAIL, got %+v", repBadUC.Checks)
+	}
+	if rs := findCheck(t, repBadUC.Checks, "repo_sync"); rs.Status != checks.StatusPass {
+		t.Errorf("expected repo_sync PASS despite bad user config, got %+v", rs)
+	}
+
+	// 5. Broken .stewardkit.toml + valid .stewardkit.local.toml -> local_config reports inactive, disk uses default 5.0 GB
+	_ = os.Remove(ucPath)
+	brokenRepo := filepath.Join(tmp, "broken_repo")
+	mustWriteFile(t, filepath.Join(brokenRepo, "README.md"), "# Broken\n")
+	initGitRepo(t, brokenRepo, "feat/broken", "main")
+	mustWriteFile(t, filepath.Join(brokenRepo, config.ConfigFilename), "[stewardkit]\norchestration_mode = \"invalid-mode\"\n")
+	mustWriteFile(t, filepath.Join(brokenRepo, config.LocalConfigFilename), "[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+	repBroken, err := RunDoctor(context.Background(), brokenRepo, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: zeroDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repBroken.OK {
+		t.Fatalf("expected broken config FAIL")
+	}
+	if lc := findCheck(t, repBroken.Checks, "local_config"); lc.Status != checks.StatusPass || !strings.Contains(lc.Detail, "inactive until .stewardkit.toml is valid") {
+		t.Errorf("expected inactive local_config PASS, got %+v", lc)
+	}
+	if ds := findCheck(t, repBroken.Checks, "disk_space"); ds.Status != checks.StatusFail {
+		t.Errorf("inactive local override must not disable disk_space, got %+v", ds)
+	}
+	if rs := findCheck(t, repBroken.Checks, "repo_sync"); rs.Status != checks.StatusFail {
+		t.Errorf("expected repo_sync FAIL on broken shared config, got %+v", rs)
+	}
+
+	// 6. Newer schema_version = 2 emits conditional schema_version WARN without failing
+	futureRepo := filepath.Join(tmp, "future_repo")
+	if _, err := installer.InitRepo(context.Background(), futureRepo, installer.InitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, futureRepo, "feat/future", "main")
+	cfgBytes, _ := os.ReadFile(filepath.Join(futureRepo, config.ConfigFilename))
+	updated := strings.Replace(string(cfgBytes), "schema_version = 1", "schema_version = 2", 1) + "\n[stewardkit.future_feature]\nenabled = true\n"
+	mustWriteFile(t, filepath.Join(futureRepo, config.ConfigFilename), updated)
+	repFuture, err := RunDoctor(context.Background(), futureRepo, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !repFuture.OK {
+		t.Fatalf("expected newer schema_version to pass with advisory WARN, got %+v", repFuture.Checks)
+	}
+	if sv := findCheck(t, repFuture.Checks, "schema_version"); sv.Status != checks.StatusWarn || !strings.Contains(sv.Detail, "schema_version = 2") {
+		t.Errorf("expected schema_version WARN, got %+v", sv)
+	}
+}
+
+func TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene(t *testing.T) {
+	kit, home, repo := setupHealthyRepo(t, true, true)
+	cfg, _ := config.Load(context.Background(), repo, config.LoadOptions{HomeDir: home})
+
+	// 1. CheckRepoSync: in sync -> PASS, drift -> FAIL, global -> PASS
+	if res := CheckRepoSync(context.Background(), repo, cfg); res.Status != checks.StatusPass {
+		t.Errorf("expected CheckRepoSync PASS, got %+v", res)
+	}
+	mustWriteFile(t, filepath.Join(repo, "CLAUDE.md"), "drifted content\n")
+	if res := CheckRepoSync(context.Background(), repo, cfg); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "CLAUDE.md") {
+		t.Errorf("expected CheckRepoSync drift FAIL, got %+v", res)
+	}
+	// Restore sync
+	if _, err := installer.SyncRepo(context.Background(), repo, installer.SyncOptions{Config: cfg}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. CheckTestsParity: 1:1 -> PASS, undocumented test -> FAIL, unsupported language -> WARN
+	if res := CheckTestsParity(context.Background(), repo, cfg); res.Status != checks.StatusPass || !strings.Contains(res.Detail, "1 test(s)") {
+		t.Errorf("expected CheckTestsParity PASS, got %+v", res)
+	}
+	mustWriteFile(t, filepath.Join(repo, "tests", "test_ok.py"), "def test_ok(): pass\ndef test_extra(): pass\n")
+	if res := CheckTestsParity(context.Background(), repo, cfg); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "missing=1") {
+		t.Errorf("expected CheckTestsParity FAIL missing=1, got %+v", res)
+	}
+
+	polyRepo := t.TempDir()
+	reqParity := true
+	if _, err := installer.InitRepo(context.Background(), polyRepo, installer.InitOptions{
+		Profile:               strPtr("strict"),
+		RequireTestsDocParity: &reqParity,
+		ScaffoldDocs:          true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(polyRepo, "tests", "UserSpec.hs"), "module UserSpec where\n")
+	polyCfg, _ := config.Load(context.Background(), polyRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+	if res := CheckTestsParity(context.Background(), polyRepo, polyCfg); res.Status != checks.StatusWarn || !strings.Contains(res.Detail, testparsers.SupportedLanguageSummary()) {
+		t.Errorf("expected unsupported lang WARN with summary, got %+v", res)
+	}
+	_ = os.Remove(filepath.Join(polyRepo, "docs", "tests.md"))
+	if res := CheckTestsParity(context.Background(), polyRepo, polyCfg); res.Status != checks.StatusWarn || !strings.Contains(res.Detail, "not found") {
+		t.Errorf("expected missing docs/tests.md + unsupported lang WARN, got %+v", res)
+	}
+
+	// 3. CheckDocReaders (exact port of sweep_prep._check_doc_readers)
+	drRepo := t.TempDir()
+	mustWriteFile(t, filepath.Join(drRepo, "tests", "test_clean.py"), "def test_clean():\n    assert 1 + 1 == 2\n")
+	projCfg, _ := config.DefaultConfigForProfile("standard")
+	projCfg.Mode = config.ModeProject
+	globalCfg, _ := config.DefaultConfigForProfile("standard")
+	globalCfg.Mode = config.ModeGlobal
+
+	if res := CheckDocReaders(context.Background(), drRepo, projCfg); res.Status != checks.StatusPass || res.Detail != "0 doc-reader violations (tests parity disabled)" {
+		t.Errorf("project clean CheckDocReaders: got %+v", res)
+	}
+	if res := CheckDocReaders(context.Background(), drRepo, globalCfg); res.Status != checks.StatusPass || res.Detail != "0 doc-reader violations in global mode" {
+		t.Errorf("global clean CheckDocReaders: got %+v", res)
+	}
+
+	// Add a doc-reader violation
+	mustWriteFile(
+		t,
+		filepath.Join(drRepo, "tests", "test_bad_doc.py"),
+		"from pathlib import Path\ndef test_reads_readme():\n    text = Path('README.md').read_text()\n    assert 'x' in text\n",
+	)
+	if res := CheckDocReaders(context.Background(), drRepo, projCfg); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "doc_readers=1") {
+		t.Errorf("expected doc_readers=1 FAIL, got %+v", res)
+	}
+	projCfg.Tests.CheckDocReaders = false
+	if res := CheckDocReaders(context.Background(), drRepo, projCfg); res.Status != checks.StatusPass || !strings.Contains(res.Detail, "tests.check_doc_readers = false") {
+		t.Errorf("expected disabled CheckDocReaders PASS, got %+v", res)
+	}
+	globalCfg.Tests.CheckDocReaders = false
+	if res := CheckDocReaders(context.Background(), drRepo, globalCfg); res.Status != checks.StatusPass || res.Detail != "skipped (tests.check_doc_readers = false)" {
+		t.Errorf("expected skipped CheckDocReaders PASS in global mode, got %+v", res)
+	}
+
+	// 4. nits_hygiene: absent -> PASS, <10 archivable -> PASS, >=10 archivable -> WARN, symlinked archive -> FAIL
+	mustWriteFile(t, filepath.Join(repo, "tests", "test_ok.py"), "def test_ok():\n    assert True\n")
+	var smallRows strings.Builder
+	smallRows.WriteString("# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n")
+	smallRows.WriteString("| Open | a.go | Open item |\n")
+	smallRows.WriteString("| Resolved | b.go | Done 1 |\n")
+	smallRows.WriteString("| Closed | c.go | Done 2 |\n")
+	mustWriteFile(t, filepath.Join(repo, "docs", "nits", "style.md"), smallRows.String())
+	repNitsSmall, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nh := findCheck(t, repNitsSmall.Checks, "nits_hygiene"); nh.Status != checks.StatusPass || nh.Detail != "1 open, 2 resolved/closed nit(s) in docs/nits" {
+		t.Errorf("expected nits_hygiene PASS below threshold, got %+v", nh)
+	}
+
+	var rows strings.Builder
+	rows.WriteString("# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n")
+	rows.WriteString("| Open | a.go | Open item |\n")
+	for i := 0; i < NitsArchiveWarnThreshold; i++ {
+		fmt.Fprintf(&rows, "| Resolved | f%d.go | Done %d |\n", i, i)
+	}
+	mustWriteFile(t, filepath.Join(repo, "docs", "nits", "style.md"), rows.String())
+
+	repNitsWarn, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nh := findCheck(t, repNitsWarn.Checks, "nits_hygiene"); nh.Status != checks.StatusWarn || !strings.Contains(nh.Detail, "10 resolved/closed nit(s)") || !strings.Contains(nh.Detail, "1 open") {
+		t.Errorf("expected nits_hygiene WARN at threshold 10, got %+v", nh)
+	}
+
+	// Symlinked docs/nits/archive -> FAIL
+	outsideArchive := t.TempDir()
+	archiveLink := filepath.Join(repo, "docs", "nits", "archive")
+	if err := os.Symlink(outsideArchive, archiveLink); err != nil {
+		t.Fatal(err)
+	}
+	repArchSym, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nh := findCheck(t, repArchSym.Checks, "nits_hygiene"); nh.Status != checks.StatusFail || !strings.Contains(nh.Detail, "symlink") {
+		t.Errorf("expected symlinked archive FAIL, got %+v", nh)
+	}
+
+	// Non-directory docs/nits/archive -> FAIL
+	_ = os.Remove(archiveLink)
+	mustWriteFile(t, archiveLink, "not a dir\n")
+	repArchFile, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nh := findCheck(t, repArchFile.Checks, "nits_hygiene"); nh.Status != checks.StatusFail || !strings.Contains(nh.Detail, "not a directory") {
+		t.Errorf("expected non-dir archive FAIL, got %+v", nh)
+	}
+}
+
+func TestRunDoctorFailsClosedOnInvalidRepoTargetsAndThirdPartyPluginJSON(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(home, 0o755)
+
+	missing := filepath.Join(tmp, "does-not-exist")
+	regFile := filepath.Join(tmp, "file.txt")
+	mustWriteFile(t, regFile, "hello\n")
+	dangling := filepath.Join(tmp, "dangling-link")
+	_ = os.Symlink(filepath.Join(tmp, "missing-target"), dangling)
+
+	for _, tc := range []struct {
+		target string
+		want   string
+	}{
+		{missing, "does not exist"},
+		{regFile, "not a directory"},
+		{dangling, "does not exist"},
+	} {
+		_, err := RunDoctor(context.Background(), tc.target, DoctorOptions{HomeDir: home})
+		var cfgErr *config.ConfigError
+		if !errors.As(err, &cfgErr) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("RunDoctor(%q): got err=%v, want ConfigError containing %q", tc.target, err, tc.want)
+		}
+	}
+
+	// Third-party repo with its own plugin.json is not treated as stewardkit kit root
+	kit, home2, repo := setupHealthyRepo(t, true, true)
+	mustWriteFile(t, filepath.Join(repo, "plugin.json"), `{"name":"grafana-panel","type":"panel"}`)
+	mustWriteFile(t, filepath.Join(repo, "skills", "custom.txt"), "unrelated\n")
+	rep, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:     home2,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	km := findCheck(t, rep.Checks, "kit_manifests")
+	if !rep.OK || km.Status != checks.StatusPass || !strings.Contains(km.Detail, filepath.Base(kit)) {
+		t.Errorf("third-party plugin.json should fall through to installed kit, got OK=%v km=%+v", rep.OK, km)
+	}
+
+	// Unreadable rules/AGENTS.md on POSIX (non-root) returns FAIL without aborting
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		kitUnreadable := makeHealthyKit(t, filepath.Join(tmp, "k_unreadable"))
+		rulesPath := filepath.Join(kitUnreadable, "rules", "AGENTS.md")
+		if err := os.Chmod(rulesPath, 0o000); err == nil {
+			defer os.Chmod(rulesPath, 0o644)
+			errs := ValidateKitManifests(kitUnreadable)
+			if !strings.Contains(strings.Join(errs, "; "), "unreadable rules/AGENTS.md") {
+				t.Errorf("expected unreadable rules/AGENTS.md error, got %v", errs)
+			}
+		}
+	}
+}

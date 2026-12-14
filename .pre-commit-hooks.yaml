@@ -2,7 +2,7 @@
   name: stewardkit sync --check
   description: Verify managed workflow blocks across configured harness rule files have zero drift.
   entry: stewardkit sync --check
-  language: python
+  language: system
   pass_filenames: false
   always_run: true
 
@@ -10,7 +10,7 @@
   name: stewardkit check-tests
   description: Verify 1:1 parity between test files and the configured tests doc plus doc-reader checks.
   entry: stewardkit check-tests
-  language: python
+  language: system
   pass_filenames: false
   always_run: true
 
@@ -18,6 +18,6 @@
   name: stewardkit doctor
   description: Run stewardkit environment, manifest, sync, git hygiene, and test-parity diagnostics.
   entry: stewardkit doctor
-  language: python
+  language: system
   pass_filenames: false
   always_run: true

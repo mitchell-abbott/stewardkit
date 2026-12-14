@@ -1,6 +1,6 @@
 # StewardKit
 
-**`stewardkit` gives AI coding agents across a wide variety of harnesses one consistent engineering workflow—branch-first discipline, adaptive specialist orchestration, an intent-first quality bar, and frozen read-only review sweeps—without bloating your repositories.** Install the workflow skills globally once per machine, pair them with thin `< 3.5 KB` managed repo shims (or run zero-footprint Global Mode with zero committed files), and enforce everything with a pure-stdlib Python `>=3.11` CLI.
+**`stewardkit` gives AI coding agents across a wide variety of harnesses one consistent engineering workflow—branch-first discipline, adaptive specialist orchestration, an intent-first quality bar, and frozen read-only review sweeps—without bloating your repositories.** Install the workflow skills globally once per machine, pair them with thin `< 3.5 KB` managed repo shims (or run zero-footprint Global Mode with zero committed files), and enforce everything with a single static Go binary (zero runtime dependencies).
 
 [Quickstart](#10-second-quickstart) · [Install Options](#install-options) · [AI Prompts](#ai-prompts-install--upgrade) · [Day-to-Day Workflow](#how-day-to-day-work-feels) · [Profiles](#workflow-profiles) · [Configuration](#configuration-overview-3-files-4-layers) · [Operating Modes](#three-operating-modes) · [Harnesses](#supported-harnesses) · [Recipes](#common-recipes) · [Full Config & CLI Reference](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)
 
@@ -10,15 +10,19 @@ Teams mix AI coding harnesses (`Antigravity`, `Claude Code`, `Codex`, `Copilot`,
 
 - **Global plugin & workflow skills (once per machine):** `stewardkit install-global` installs the dual-native Antigravity + Claude Code plugin and four portable workflow skills (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`) at the user level. User specialist skills stay in your home directory and are **never** copied into repositories (`skills_mode = "global"`).
 - **Thin `< 3.5 KB` managed-block repo shims:** `stewardkit init` writes `.stewardkit.toml` and inserts a compact `<!-- stewardkit:start --> ... <!-- stewardkit:end -->` contract into each enabled harness's rule file—preserving your project-specific rules outside those markers byte-for-byte (including `CRLF`).
-- **Code-First deterministic CLI:** Any deterministic workflow step or check (diff/reference bundling, baseline subsystem chunking, Bar gates, diff-scoped static pre-screens for secrets, Python compatibility, and advisory performance, security- and performance-surface triggers honoring `bar.security_audit` and `bar.performance_audit`, specialist routing, test parity & stub generation, findings ledger updates, nits logging/archiving/sync, CI scaffolding, delivery preflight, safe temp cleanup, and read-only onboarding discovery) runs in pure-stdlib `stewardkit` CLI code rather than LLM prose—keeping skill instructions focused on judgment, reasoning, and orchestration for faster, lower-token, reproducible runs.
+- **Code-First deterministic CLI:** Any deterministic workflow step or check (diff/reference/pre-commit bundling, baseline subsystem chunking, Bar gates, diff-scoped static pre-screens for secrets, target-repo Python compatibility, and advisory performance, security- and performance-surface triggers honoring `bar.security_audit` and `bar.performance_audit`, specialist routing, test parity & stub generation, findings ledger updates & inspection, nits logging/listing/archiving/sync, CI scaffolding, delivery preflight, safe temp cleanup, and read-only onboarding discovery) runs in compiled Go `stewardkit` CLI code rather than LLM prose—keeping skill instructions focused on judgment, reasoning, and orchestration for faster, lower-token, reproducible runs.
 
 ## 10-Second Quickstart
 
-**Prerequisites:** Python `>=3.11` and `git` (zero third-party runtime dependencies on macOS/Linux; `tzdata` installed automatically on Windows).
+**Prerequisites:** `git` only — `stewardkit` ships as a single static Go binary (`CGO_ENABLED=0`) with embedded plugin manifests, standing rules, all 4 workflow skills, and IANA timezone data (zero runtime dependencies; no Python required).
 
 ```bash
-# 1. Install the CLI from PyPI (bundles plugin manifests, rules, and all 4 workflow skills)
-uv tool install stewardkit
+# 1. Install the static CLI binary (SHA-256 verified)
+# macOS & Linux (arm64 / amd64):
+curl -fsSL https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.sh | sh
+
+# Windows (x64 & ARM64 — PowerShell):
+# irm https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.ps1 | iex
 
 # 2. Register workflow skills globally for auto-detected harnesses (or pass --all)
 stewardkit install-global
@@ -32,28 +36,43 @@ stewardkit doctor
 
 ## Install Options
 
-### Full CLI + Plugin & Skills (Recommended)
+### Zero-Tap Default Installs (Recommended)
 
-Installs the `stewardkit` console CLI from PyPI with all plugin manifests, `rules/AGENTS.md`, and the four workflow skills bundled inside the wheel (`stewardkit/_kit_data` — no local git checkout required):
+Every official release publishes six static, zero-dependency Go binaries (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`) on GitHub Releases with SHA-256 `checksums.txt` and GitHub SLSA Build Provenance attestations. All plugin manifests, `rules/AGENTS.md`, and the four workflow skills are embedded directly in the binary via Go `embed.FS`—no local git checkout or external runtime required:
+
+**macOS & Linux (`arm64` / `amd64` — SHA-256 verified):**
 
 ```bash
-# With uv (recommended)
-uv tool install stewardkit
-
-# Or with pipx
-pipx install stewardkit
-
-# Or with mise
-mise use -g "pipx:stewardkit"
-
-# Or with pip (inside a virtualenv or CI)
-pip install stewardkit
-
-# Or with Homebrew (macOS / Linux)
-brew install mitchell-abbott/tap/stewardkit
+curl -fsSL https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.sh | sh
 ```
 
-From GitHub `main` (unreleased changes): `uv tool install git+https://github.com/mitchell-abbott/stewardkit.git`
+*(Installs into `~/.local/bin` by default; override with `STEWARDKIT_INSTALL_DIR` or `--install-dir`, and pin a release with `STEWARDKIT_VERSION=vX.Y.Z` or `--version`.)*
+
+**Windows (`x64` & `ARM64` / Snapdragon X — SHA-256 verified):**
+
+```powershell
+irm https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.ps1 | iex
+```
+
+*(Installs into `%LOCALAPPDATA%\Programs\stewardkit\bin` and updates User `PATH` by default; override with `STEWARDKIT_INSTALL_DIR` or `-InstallDir`, and pin a release with `STEWARDKIT_VERSION=vX.Y.Z` or `-Version`.)*
+
+**Cross-Platform Developer Tools (`go` / `mise`):**
+
+```bash
+# With Go (>= 1.24)
+go install github.com/mitchell-abbott/stewardkit/cmd/stewardkit@latest
+
+# Or with mise
+mise use -g github:mitchell-abbott/stewardkit
+```
+
+**Optional Homebrew Tap (Non-Default):**
+
+If you prefer Homebrew on macOS or Linux, an optional prebuilt static Go binary formula is also maintained:
+
+```bash
+brew install mitchell-abbott/tap/stewardkit
+```
 
 Then register global skills and plugin assets once per machine (`stewardkit install-global` auto-detects installed harnesses; pass `--all` or `--harnesses ...` to select explicitly):
 
@@ -61,21 +80,17 @@ Then register global skills and plugin assets once per machine (`stewardkit inst
 stewardkit install-global
 ```
 
-### Zero-Install Runners (`uvx` / `pipx run`)
+When running from a standalone installed binary (embedded `KitAssets`), `install-global --mode auto` automatically **copies** assets into your harness directories cleanly, while local source checkouts continue to symlink on macOS/Linux (explicit `--mode symlink` and `--mode copy` are always honored).
 
-Run any command directly from PyPI without a permanent global CLI install:
+### Built-In Shell Completions
+
+Generate native autocompletion scripts for your shell via Cobra:
 
 ```bash
-# With uvx
-uvx stewardkit doctor
-uvx stewardkit install-global
-
-# Or with pipx run
-pipx run stewardkit doctor
-pipx run stewardkit install-global
+stewardkit completion bash        # or: zsh | fish | powershell
 ```
 
-When running from a wheel's bundled `_kit_data`, `install-global --mode auto` automatically **copies** assets rather than symlinking into ephemeral `uvx` / `pipx run` caches, so your global skills never break when the cache is evicted (local source checkouts still symlink on macOS/Linux, and explicit `--mode symlink` is honored).
+For example, in `zsh`: `stewardkit completion zsh > "${fpath[1]}/_stewardkit"`. Run `stewardkit completion <shell> --help` for per-shell setup details.
 
 ### Skills-Only (`npx skills add`)
 
@@ -85,7 +100,7 @@ Install only the 4 bundled workflow skills globally (`-g` keeps skills in your u
 npx skills add mitchell-abbott/stewardkit --all -g
 ```
 
-> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the `stewardkit` CLI (`uv tool install stewardkit` or `uvx stewardkit`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `check-bar`, `scaffold-ci`, `sweep-prep`, `skills`, `nits`, `findings`, `check-delivery`, `cleanup`, `user-config`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
+> **Skills-only note:** `npx skills add` installs the 4 `SKILL.md` skills only. Pair it with the static `stewardkit` binary (`install.sh`, `install.ps1`, `go install`, or `mise`) for managed repo shims (`init` / `sync` / `uninstall-repo`), `doctor`, `check-tests`, `check-bar`, `scaffold-ci`, `sweep-prep`, `skills`, `nits`, `findings`, `check-delivery`, `cleanup`, `user-config`, `completion`, and Antigravity's `plugin.json` + `rules/AGENTS.md`.
 
 ### Claude Code Native Plugin Marketplace
 
@@ -107,7 +122,7 @@ Copy and paste these version-agnostic prompts into your AI coding agent to insta
 ```text
 Install `stewardkit` globally on this machine and configure my AI coding harnesses:
 
-1. Check Python >= 3.11 and detect my preferred package manager (`uv` preferred, otherwise Homebrew `mitchell-abbott/tap/stewardkit`, `pipx`, `mise`, or `pip`), then install `stewardkit`.
+1. Detect my OS/architecture and install the static `stewardkit` Go binary using the default zero-tap channel (macOS/Linux: `curl -fsSL https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.sh | sh`; Windows x64/ARM64: `irm https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.ps1 | iex`; or `go install github.com/mitchell-abbott/stewardkit/cmd/stewardkit@latest`, `mise use -g github:mitchell-abbott/stewardkit`, or optional `brew install mitchell-abbott/tap/stewardkit`).
 2. Verify `stewardkit --version`.
 3. Run `stewardkit install-global` to register the global plugin, `rules/AGENTS.md`, and bundled `steward-*` skills for all detected harnesses (never copying specialist skills into project repos).
 4. Ask whether I also want zero-footprint Global Mode defaults configured via `stewardkit user-config init` (profile, timezone, `state_mode`, `exclude_paths`, and a personal `--min-free-disk-gb` such as `20`–`50` GB—noting the shared `5.0 GB` default is kept low for CI runners), and run it if I confirm.
@@ -144,7 +159,7 @@ Run an opt-in Baseline Sweep on this repository using `steward-sweep` and `docs.
 ```text
 Upgrade my local `stewardkit` installation to the latest version and refresh global harness assets:
 
-1. Detect how `stewardkit` is installed on this machine (`uv tool`, Homebrew, `pipx`, `mise`, or `pip`) and upgrade whichever install(s) exist.
+1. Detect how `stewardkit` is installed on this machine (`install.sh` / `~/.local/bin`, `install.ps1`, `go install`, `mise`, or optional Homebrew tap) and upgrade whichever install(s) exist to the latest static Go release binary.
 2. Verify `stewardkit --version` reflects the new release.
 3. Run `stewardkit install-global` to refresh the global plugin, `rules/AGENTS.md`, and bundled `steward-*` skills for all detected harnesses—including any newly supported harnesses now detected on this machine (without touching unrelated user skills or config).
 4. Report the upgraded version, refreshed harnesses, and any warnings.
@@ -177,7 +192,7 @@ Sync this repository to the latest installed `stewardkit` version on a feature b
 
 1. **Branch & plan (`steward-orchestrate`):** Create a feature branch off `git.default_branch` and check cross-file coherence before editing.
 2. **Implement & test:** Delegate to user-level specialists (or switch hats cleanly in single-agent mode) with unit tests covering the full behavior class.
-3. **Frozen sweep (`steward-sweep`):** Checkpoint-commit, generate the frozen diff handoff with `stewardkit sweep-prep`, freeze the working tree, run diff-scoped read-only review (plus parallel read-only **Security Audit** and **Performance Audit** passes whenever enabled via `bar.security_audit` / `bar.performance_audit` and triggered by surface detection or `perf_prescreen` escalation, reporting `X Critical | X High | X Medium | X Low` and logging micro-optimization polish to `docs/nits/performance.md`) and independent triage against The Bar, fix all kept findings in one round (running **Pre-Commit Fix-Verification Triage** on Round 2+ fixes across sibling callers/detectors and prior rounds' fixed findings in `docs.findings` to ensure nothing resurfaced before re-sweeping), and re-review/re-audit with fresh specialists until clean (`0` kept findings) with zero un-swept post-sweep pushes. Performance Auditing covers per-PR sweeps and on-demand Baseline Sweeps, while Security Auditing also remains the mandatory pre-release gate requiring a fresh independent audit returning all 0s (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix before cutting any release.
+3. **Frozen sweep (`steward-sweep`):** Checkpoint-commit, generate the frozen diff handoff with `stewardkit sweep-prep`, freeze the working tree, run diff-scoped read-only review (plus parallel read-only **Security Audit** and **Performance Audit** passes whenever enabled via `bar.security_audit` / `bar.performance_audit` and triggered by surface detection or `perf_prescreen` escalation, reporting `X Critical | X High | X Medium | X Low` and logging micro-optimization polish to `docs/nits/performance.md`) and independent triage against The Bar, fix all kept findings in one round (running **Pre-Commit Fix-Verification Triage** on Round 2+ fixes via `stewardkit sweep-prep --pre-commit` across sibling callers/detectors and prior rounds' fixed findings in `docs.findings` to ensure nothing resurfaced before re-sweeping), and re-review/re-audit with fresh specialists until clean (`0` kept findings) with zero un-swept post-sweep pushes. Performance Auditing covers per-PR sweeps and on-demand Baseline Sweeps, while Security Auditing also remains the mandatory pre-release gate requiring a fresh independent audit returning all 0s (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix before cutting any release.
 4. **Deliver & clean up:** Run `stewardkit check-delivery` to verify clean tree, branch, Bar/sync/parity gates, disk space, and PR CI checks, open/update a PR (`pull-request`) or merge (`direct-merge`) per `git.delivery_mode`, and remove temporary artifacts safely via `stewardkit cleanup`.
 
 ### Baseline Sweeps (On-Demand Repo Audits)
@@ -340,13 +355,13 @@ In Global Mode, agents respect the repository's existing rules first, infer the 
 - **Co-located tests & multi-language repos:** For co-located test suites (e.g., `src/**/*.test.ts`, `*_test.go`, inline `#[cfg(test)]` Rust modules, `.zig` files), set `tests.roots = ["."]` (build/vendor/VCS dirs like `node_modules`, `target`, `vendor`, `.zig-cache`, `zig-out`, `_build`, `.dart_tool`, `.gradle`, `.terraform`, `bin`, `obj`, and `dist` are skipped automatically). `check-tests` statically parses **Python, JS/TS/TSX, Go, Rust, Java, Kotlin, C#, Swift, PHP, Zig, C/C++, Dart, Gleam, Elixir, Scala, Ruby, Lua, Perl, Bats, PowerShell, R, VB.NET, SQL, COBOL, Terraform/OpenTofu, OPA/Rego, and Helm**; for other languages (such as Haskell `*Test.hs`/`*Spec.hs`, Clojure `*_test.clj`/`*_test.cljs`/`*_test.cljc`, F# `*Test.fs`/`*Tests.fs`, Erlang `*_SUITE.erl`/`*_tests.erl`, Julia `runtests.jl`/`*_test.jl`, Groovy/Spock `*Test.groovy`/`*Spec.groovy`, or Solidity/Foundry `*.t.sol`), keep `bar.require_tests_doc_parity = false` (otherwise `check-tests` and `doctor` emit an advisory `unsupported_lang` warning).
 - **Multi-developer teams (avoiding doc merge conflicts):** Run `stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs` to switch workflow docs to directory layout (`docs/decisions`, `docs/architecture`, `docs/tests`—where `check-tests` scans all contained `.md` files recursively, skipping `README.md` and symlinks), set `docs.findings = ""` (PR-based review tracking) and `git.delivery_mode = "pull-request"`, and add `<nits_dir>/*.md merge=union` to `.gitattributes` so concurrent nit appends auto-merge cleanly. Teams wanting committed sweep logs without conflicts can add `--docs-findings docs/findings` to keep one `<branch-slug>.md` per active branch and delete/archive it after merge.
 - **Staging guard allowlists (`git.blocked_staged_globs`):** Supports gitignore-style `!` negation entries evaluated in order (last match wins, matching both repo-relative path and basename). By default, `"!.env.example"` follows `".env.*"` so `.env.example` templates remain committable while `.env`, `.env.local`, `.env.production`, and other secret variants stay blocked.
-- **Categorized nits logging & maintenance (`stewardkit nits`):** Run `stewardkit nits add --category <cat> --location <loc> --note "<note>"` to append GFM-escaped, timestamped nits to `<nits_dir>/<category>.md` (auto-creating headers, passing `--no-new-nits` during nit-clearing sweeps, and routing cleanly to `chat` or `external` in Global Mode with zero repo writes), `stewardkit nits archive [--home <dir>]` to move resolved/closed nits into `<nits_dir>/archive/<category>.md` (`stewardkit doctor` emits a non-blocking `nits_hygiene` reminder once resolved/closed nits accumulate), and `stewardkit nits sync-github [--home <dir>]` (with optional `--include-archive`, `--backfill-closed`, `--no-write`, `--dry-run`) to mirror nits one-way to GitHub Issues via `gh` (both `archive` and `sync-github` honor `excluded` fail-closed and zero-footprint Global `chat`/`external` modes).
-- **Deterministic findings ledger (`stewardkit findings`):** Run `stewardkit findings record`, `findings drop --id <id> --reason "<reason>"`, `findings complete --summary "<summary>" [--merge-commit <sha>]`, and `findings archive [--keep-recent <n> | --delete]` to maintain single-file (`docs/findings.md`), per-branch directory (`docs/findings/<branch-slug>.md`), or zero-footprint Global Mode (`chat`/`external`) sweep logs with configured timestamps, GFM pipe/backtick escaping, atomic writes, and guaranteed preservation of `Dropped` rows.
+- **Categorized nits logging, listing, & maintenance (`stewardkit nits`):** Run `stewardkit nits add --category <cat> --location <loc> --note "<note>"` to append GFM-escaped, timestamped nits to `<nits_dir>/<category>.md` (auto-creating headers, passing `--no-new-nits` during nit-clearing sweeps, and routing cleanly to `chat` or `external` in Global Mode with zero repo writes), `stewardkit nits list [--status all|open|resolved] [--category <cat>] [--include-archive]` to deterministically inspect active and archived nit counts by category, `stewardkit nits archive [--home <dir>]` to move resolved/closed nits into `<nits_dir>/archive/<category>.md` (`stewardkit doctor` emits a non-blocking `nits_hygiene` reminder once resolved/closed nits accumulate), and `stewardkit nits sync-github [--home <dir>]` (with optional `--include-archive`, `--backfill-closed`, `--no-write`, `--dry-run`) to mirror nits one-way to GitHub Issues via `gh` (all subcommands honor `excluded` and zero-footprint Global `chat`/`external` modes).
+- **Deterministic findings ledger (`stewardkit findings`):** Run `stewardkit findings list [--status all|open|closed|dropped|followup]` (reporting open/closed/dropped/follow-up counts, `followup_checkin_required` against `hygiene.max_followups_before_checkin`, and missing-reason `Dropped` alerts), `findings record`, `findings drop --id <id> --reason "<reason>"`, `findings complete --summary "<summary>" [--merge-commit <sha>]`, and `findings archive [--keep-recent <n> | --delete]` to maintain single-file (`docs/findings.md`), per-branch directory (`docs/findings/<branch-slug>.md`), or zero-footprint Global Mode (`chat`/`external`) sweep logs with configured timestamps, GFM pipe/backtick escaping, atomic writes, and guaranteed preservation of `Dropped` rows.
 - **Test-parity stub generation (`stewardkit check-tests --scaffold`):** Run `stewardkit check-tests --scaffold` (optional `--json`) to emit copy-paste-ready `### <file>` Markdown stubs for missing tests in exact source-file order with zero concrete test figures—replace each placeholder with a concise behavioral description and verify 1:1 parity with `stewardkit check-tests`.
-- **Pre-sweep gates, baseline chunking, & frozen review bundles (`stewardkit sweep-prep`):** Run `stewardkit sweep-prep --out <scratchpad>` (supporting `--base <ref>`, `--prev-sha <sha>` for Round 2+ incremental fix diffs, `--baseline [--max-bytes <N>]` for deterministic whole-repo subsystem chunking excluding `bar.exempt_review_files` and `tests.ignore_globs` while flagging git `120000` symlinks plus security and performance surfaces and pairing each chunk with matched specialists, `--allow-protected`, repeatable `--grep <pattern>`, `--no-auto-refs`, `--no-skills`, `--no-prescreens`, strictly opt-in `--run-tests` with `--test-cmd` / `[stewardkit.tests].command` and `--test-timeout`, `--skip-checks`, and `--json`) as the single-call pre-sweep gate: verifies `disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, folded `check-bar` `protected_files` and `no_test_figures_in_docs` (skipping cleanly with `PASS` when `docs.tests` is absent and `bar.require_tests_doc_parity = false`), `working_tree`, `branch_target`, and diff-scoped static pre-screens (`secret_scan`, `python_compat`, advisory `perf_prescreen` covering Python AST hot-loop/async-blocking checks plus extension-scoped rules across all 27 languages and 9 companion formats); redacts any matched secrets from rendered handoff bundles while embedding `## Static Pre-Screens`; auto-detects `security_audit_required` and `performance_audit_required` (across all 27 languages + 9 companion formats and `perf_prescreen` advisory `WARN` escalation, rendering **Audit Focus Areas** checklists across the **8 Performance Audit Domains** and exposing `performance_domains` in diff & `--baseline` `--json`) while honoring `[stewardkit.bar].security_audit` and `[stewardkit.bar].performance_audit` (both default `true`, opt-out via `stewardkit init --no-security-audit` / `--no-performance-audit`, locked out of `.stewardkit.local.toml`, Global-only in user `config.toml`; `secret_scan` stays active even when `bar.security_audit = false`); filters `bar.exempt_review_files` with boundary-safe rename handling; detects exempt-only zero-change exits; bundles `(b)` auto-extracted changed-symbol + explicit `--grep` references and mode-aware specialist routing (`orchestration_mode` in bundles and `--json`, non-blocking advisory in `single-agent`, delegation qualifier in `auto`); and writes a self-contained Markdown handoff bundle (with `.git/` guardrail banner and dynamic code-fence escaping) for read-only reviewers in Project or Global Mode.
+- **Pre-sweep gates, pre-commit triage, baseline chunking, & frozen review bundles (`stewardkit sweep-prep`):** Run `stewardkit sweep-prep --out <scratchpad>` (supporting `--base <ref>`, `--prev-sha <sha>` for Round 2+ incremental fix diffs, `--pre-commit` for Round 2+ pre-commit fix-verification triage bundling secret-redacted uncommitted tracked/staged/untracked diffs + `## Prior Findings Regression Checklist` + `triage`-first specialist routing, `--baseline [--max-bytes <N>]` for deterministic whole-repo subsystem chunking excluding `bar.exempt_review_files` and `tests.ignore_globs` while flagging git `120000` symlinks plus security and performance surfaces and pairing each chunk with matched specialists, `--allow-protected`, repeatable `--grep <pattern>`, `--no-auto-refs`, `--no-skills`, `--no-prescreens`, strictly opt-in `--run-tests` with `--test-cmd` / `[stewardkit.tests].command` and `--test-timeout`, `--skip-checks`, and `--json`) as the single-call pre-sweep gate: verifies `disk_space`, `repo_sync`, `tests_parity`, `git_hygiene`, folded `check-bar` `protected_files` and `no_test_figures_in_docs` (skipping cleanly with `PASS` when `docs.tests` is absent and `bar.require_tests_doc_parity = false`), `working_tree`, `branch_target`, and diff-scoped static pre-screens (`secret_scan`, `python_compat`, advisory `perf_prescreen` covering pure-Go Python scope/call analysis for hot-loop/async-blocking checks plus extension-scoped rules across all 27 languages and 9 companion formats); redacts any matched secrets from rendered handoff bundles while embedding `## Static Pre-Screens`; auto-detects `security_audit_required` and `performance_audit_required` (across all 27 languages + 9 companion formats and `perf_prescreen` advisory `WARN` escalation, rendering **Audit Focus Areas** checklists across the **8 Performance Audit Domains** and exposing `performance_domains` in diff & `--baseline` `--json`) while honoring `[stewardkit.bar].security_audit` and `[stewardkit.bar].performance_audit` (both default `true`, opt-out via `stewardkit init --no-security-audit` / `--no-performance-audit`, locked out of `.stewardkit.local.toml`, Global-only in user `config.toml`; `secret_scan` stays active even when `bar.security_audit = false`); filters `bar.exempt_review_files` with boundary-safe rename handling; detects exempt-only zero-change exits; bundles `(b)` auto-extracted changed-symbol + explicit `--grep` references and mode-aware specialist routing (`orchestration_mode` in bundles and `--json`, non-blocking advisory in `single-agent`, delegation qualifier in `auto`); and writes a self-contained Markdown handoff bundle (with `.git/` guardrail banner and dynamic code-fence escaping) for read-only reviewers in Project or Global Mode.
 - **Delivery preflight & safe ephemeral cleanup (`stewardkit check-delivery` & `stewardkit cleanup`):** Run `stewardkit check-delivery [--base <ref>] [--skip-ci] [--allow-protected] [--json]` as the single-call Step 6 gate verifying a clean working tree, feature-branch guard (normalizing local and remote-tracking `--base` refs like `origin/<branch>` consistently across `branch_target` and `ci_checks` and failing closed upfront on unborn `HEAD` or unresolvable `--base`), git hygiene, repo sync, tests parity / doc readers, Bar gates, diff-scoped static pre-screens (`secret_scan`, `python_compat`, advisory `perf_prescreen`), disk space, and green PR CI/status checks via `gh` (failing on any failing or pending check); then run `stewardkit cleanup [--scratch <dir>] [--dry-run] [--json]` to remove allowlisted ephemeral pytest/StewardKit artifacts safely without following symlinks, touching unsafe scratch roots, or mutating `excluded` directories.
 - **Automated static Bar enforcement & pre-screens (`stewardkit check-bar`):** Run `stewardkit check-bar` (optional `--base <ref>`, `--allow-protected`, `--no-prescreens`, `--home <dir>`, `--json`) to enforce `bar.protected_files` (committed, staged, and working-tree changes), universal 27-language `tests.check_doc_readers`, `bar.no_test_figures_in_docs` (skipping cleanly with `PASS` when `docs.tests` is absent and `bar.require_tests_doc_parity = false`), and diff-scoped static pre-screens (`secret_scan` with mandatory redaction, `python_compat` against `[project].requires-python`, and advisory `perf_prescreen`) in Project or Global Mode.
-- **Zero-trust GitHub Actions CI scaffolding (`stewardkit scaffold-ci` & `init --scaffold-ci`):** Run `stewardkit scaffold-ci` (with optional `--with-check-bar`, `--with-sync-nits`, `--base-branch <name>`, `--force`, `--dry-run`, `--json`)—or pass `--scaffold-ci` during `stewardkit init`—to generate SHA-pinned, least-privilege, `persist-credentials: false`, expression-injection-free `.github/workflows/stewardkit-ci.yml` (and optional `.github/workflows/stewardkit-sync-nits.yml`) in Project Mode without clobbering existing customizations.
+- **Zero-trust GitHub Actions CI scaffolding (`stewardkit scaffold-ci` & `init --scaffold-ci`):** Run `stewardkit scaffold-ci` (with optional `--with-check-bar`, `--with-sync-nits`, `--base-branch <name>`, `--force`, `--dry-run`, `--json`)—or pass `--scaffold-ci` during `stewardkit init`—to generate SHA-pinned, least-privilege, `persist-credentials: false`, expression-injection-free `.github/workflows/stewardkit-ci.yml` (and optional `.github/workflows/stewardkit-sync-nits.yml`) in Project Mode that download and SHA-256-verify the static `stewardkit` Go release binary directly from GitHub Releases without clobbering existing customizations.
 - **Specialist skill discovery & diff-scoped routing (`stewardkit skills`):** Run `stewardkit skills list` (optional `--harness`, `--include-managed`, `--json`) to inspect user-installed specialist skills across enabled harnesses, `stewardkit skills match <query>` (optional `--limit`, `--harness`, `--repo`, `--json`) to rank specialists for a task query, or `stewardkit skills match --from-diff [--base <ref>]` to automatically infer domains across all 27 supported languages + 9 companion format families (including `code-review`, `security-audit` and `performance-audit` honoring `bar.security_audit` and `bar.performance_audit`, plus `git-workflow` and `triage` honoring `orchestration_mode` and `profile`) from non-exempt changed files and check mode-aware `require_specialist_skills` pause status (`pause_required = false` under `single-agent`)—never copying skills into repositories.
 - **Clean uninstall:** `stewardkit uninstall-repo --remove-config` strips managed blocks from a repo (preserving user content and deleting kit-only files); `stewardkit install-global --uninstall` removes only `stewardkit` global assets without touching user skills.
 
@@ -360,7 +375,7 @@ stewardkit scaffold-ci --with-check-bar --with-sync-nits
 ```
 
 ```yaml
-# .pre-commit-config.yaml
+# .pre-commit-config.yaml (hooks use `language: system` and invoke the installed `stewardkit` binary on PATH)
 repos:
   - repo: https://github.com/mitchell-abbott/stewardkit
     rev: v0.9.0
@@ -371,25 +386,33 @@ repos:
 ```
 
 ```yaml
-# .github/workflows/stewardkit.yml (minimal manual consumer CI example; prefer `stewardkit scaffold-ci` for SHA-pinned zero-trust defaults)
+# .github/workflows/stewardkit.yml (minimal manual consumer CI example; prefer `stewardkit scaffold-ci` for SHA-pinned, SHA-256-verified zero-trust defaults)
 name: StewardKit
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.1
-      - run: uvx stewardkit sync --check --json
+        with:
+          persist-credentials: false
+      - name: Install stewardkit static binary (SHA-256 verified)
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/mitchell-abbott/stewardkit/main/install.sh | sh -s -- --install-dir "${RUNNER_TEMP}/stewardkit-bin"
+          echo "${RUNNER_TEMP}/stewardkit-bin" >> "$GITHUB_PATH"
+      - run: stewardkit sync --check --json
       # Pass --allow-missing-specialists on headless CI runners when using `strict` / `require_specialist_skills = true`
-      - run: uvx stewardkit doctor --allow-missing-specialists --json
+      - run: stewardkit doctor --allow-missing-specialists --json
 ```
 
-*(All 16 CLI subcommands support `--json`; `sync`, `uninstall-repo`, `check-tests`, and `scaffold-ci` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, pass `--with-sync-nits` to `stewardkit scaffold-ci` or see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#13-stewardkit-scaffold-ci-repo).)*
+*(All 16 CLI subcommands support `--json`, plus built-in Cobra `stewardkit completion bash|zsh|fish|powershell`; `sync`, `uninstall-repo`, `check-tests`, and `scaffold-ci` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, pass `--with-sync-nits` to `stewardkit scaffold-ci` or see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#13-stewardkit-scaffold-ci-repo).)*
 
 ## Security Highlights, Documentation, & License
 
-- **Security boundaries:** Strict component-by-component repository containment and symlink blocking (`assert_contained_path` + `resolve_path_strict_cycles`), foreign Windows drive/UNC rejection before disk probing, CI-isolated shared config reads (`include_local=False`, `include_user=False`), external `disk_check_path` trust limited to local/user config, strict 4-asset Antigravity copy allowlist, and zero code execution during static `check-tests`. See [SECURITY.md](https://github.com/mitchell-abbott/stewardkit/blob/main/SECURITY.md).
+- **Security boundaries & supply chain:** Single static Go binary (`CGO_ENABLED=0 -trimpath`) across 6 platforms (`darwin/{arm64,amd64}`, `linux/{amd64,arm64}`, `windows/{amd64,arm64}`) with SHA-256 `checksums.txt` verification and GitHub SLSA Build Provenance attestations (`gh attestation verify`); strict component-by-component repository containment and symlink/NTFS-junction blocking (`os.Root` + `fsutil.EnsureContained`), foreign Windows drive/UNC rejection before disk probing, CI-isolated shared config reads, external `disk_check_path` trust limited to local/user config, strict 4-asset Antigravity copy allowlist from embedded `KitAssets`, linear-time RE2 `regexp`, unconditional secret redaction, and zero code execution during static `check-tests`. See [SECURITY.md](https://github.com/mitchell-abbott/stewardkit/blob/main/SECURITY.md).
 - **Documentation:**
   - [docs/configuration.md](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md) — Complete key-by-key config reference, 4-layer precedence, opt-in gates, and full CLI / `doctor` reference.
   - [docs/how-it-works.md](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/how-it-works.md) — Architecture, plugin invariants, marker engine, static parsers, and CI/release design.

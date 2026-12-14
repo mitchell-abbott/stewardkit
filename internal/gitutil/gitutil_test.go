@@ -1,0 +1,899 @@
+package gitutil
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func initTestRepo(t *testing.T, defaultBranch string) string {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	run := func(args ...string) {
+		t.Helper()
+		res, err := RunGit(ctx, dir, args...)
+		if err != nil {
+			t.Fatalf("git %v failed: %v (stderr: %s)", args, err, res.Stderr)
+		}
+	}
+
+	run("init", "-b", defaultBranch)
+	run("config", "user.name", "StewardKit Test")
+	run("config", "user.email", "test@stewardkit.local")
+	run("config", "commit.gpgsign", "false")
+
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Test Repo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "README.md")
+	run("commit", "-m", "initial commit")
+	return dir
+}
+
+func TestGitRepoHelpersEndToEnd(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := initTestRepo(t, "main")
+
+	// RepoRoot from repo root and nested subdirectory
+	sub := filepath.Join(dir, "nested", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootFromSub, err := RepoRoot(ctx, sub)
+	if err != nil {
+		t.Fatalf("RepoRoot(sub) failed: %v", err)
+	}
+	wantRoot, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRootResolved, err := filepath.EvalSymlinks(rootFromSub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRootResolved != wantRoot {
+		t.Fatalf("RepoRoot(sub) = %q, want %q", gotRootResolved, wantRoot)
+	}
+
+	// Non-git directory returns ErrNotGitRepo
+	nonGit := t.TempDir()
+	if _, err := RepoRoot(ctx, nonGit); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("RepoRoot(nonGit) err = %v, want ErrNotGitRepo", err)
+	}
+	if _, err := InferDefaultBranch(ctx, nonGit); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("InferDefaultBranch(nonGit) err = %v, want ErrNotGitRepo", err)
+	}
+
+	// CurrentBranch & HeadSHA & IsWorkingTreeClean
+	branch, err := CurrentBranch(ctx, dir)
+	if err != nil || branch != "main" {
+		t.Fatalf("CurrentBranch = (%q, %v), want (main, nil)", branch, err)
+	}
+	baseSHA, err := HeadSHA(ctx, dir)
+	if err != nil || len(baseSHA) < 40 {
+		t.Fatalf("HeadSHA = (%q, %v), want 40+ char hex SHA", baseSHA, err)
+	}
+	clean, err := IsWorkingTreeClean(ctx, dir)
+	if err != nil || !clean {
+		t.Fatalf("IsWorkingTreeClean = (%v, %v), want (true, nil)", clean, err)
+	}
+
+	// InferDefaultBranch -> local main
+	inferred, err := InferDefaultBranch(ctx, dir)
+	if err != nil || inferred != "main" {
+		t.Fatalf("InferDefaultBranch(main) = (%q, %v), want (main, nil)", inferred, err)
+	}
+
+	// HasRemote false before adding origin, true after
+	hasOrigin, err := HasRemote(ctx, dir, "origin")
+	if err != nil || hasOrigin {
+		t.Fatalf("HasRemote(origin) before add = (%v, %v), want (false, nil)", hasOrigin, err)
+	}
+	if _, err := RunGit(ctx, dir, "remote", "add", "origin", "https://example.invalid/repo.git"); err != nil {
+		t.Fatal(err)
+	}
+	hasOrigin, err = HasRemote(ctx, dir, "origin")
+	if err != nil || !hasOrigin {
+		t.Fatalf("HasRemote(origin) after add = (%v, %v), want (true, nil)", hasOrigin, err)
+	}
+
+	// Create remote-tracking ref and origin/HEAD symbolic ref to test NormalizeBaseBranchName & InferDefaultBranch
+	if _, err := RunGit(ctx, dir, "update-ref", "refs/remotes/origin/release/next", baseSHA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/next"); err != nil {
+		t.Fatal(err)
+	}
+	inferred, err = InferDefaultBranch(ctx, dir)
+	if err != nil || inferred != "release/next" {
+		t.Fatalf("InferDefaultBranch(origin/HEAD) = (%q, %v), want (release/next, nil)", inferred, err)
+	}
+	norm, err := NormalizeBaseBranchName(ctx, dir, "origin/HEAD")
+	if err != nil || norm != "release/next" {
+		t.Fatalf("NormalizeBaseBranchName(origin/HEAD) = (%q, %v), want (release/next, nil)", norm, err)
+	}
+	norm, err = NormalizeBaseBranchName(ctx, dir, "refs/heads/main")
+	if err != nil || norm != "main" {
+		t.Fatalf("NormalizeBaseBranchName(refs/heads/main) = (%q, %v), want (main, nil)", norm, err)
+	}
+
+	// Create feature branch with changes + excluded path
+	if _, err := RunGit(ctx, dir, "checkout", "-b", "feat/demo"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "docs", "nits"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte("package app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docs", "nits", "style.md"), []byte("# Nits\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docs", "findings.md"), []byte("# Findings\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dirty tree check + StagedFiles
+	clean, err = IsWorkingTreeClean(ctx, dir)
+	if err != nil || clean {
+		t.Fatalf("IsWorkingTreeClean(untracked) = (%v, %v), want (false, nil)", clean, err)
+	}
+	if _, err := RunGit(ctx, dir, "add", "app.go", "docs/nits/style.md", "docs/findings.md"); err != nil {
+		t.Fatal(err)
+	}
+	staged, err := StagedFiles(ctx, dir)
+	if err != nil {
+		t.Fatalf("StagedFiles failed: %v", err)
+	}
+	wantStaged := []string{"app.go", "docs/findings.md", "docs/nits/style.md"}
+	if !slices.Equal(staged, wantStaged) {
+		t.Fatalf("StagedFiles = %v, want %v", staged, wantStaged)
+	}
+
+	if _, err := RunGit(ctx, dir, "commit", "-m", "add feature and docs"); err != nil {
+		t.Fatal(err)
+	}
+
+	// ChangedFiles, DiffStat, Diff (with excludePaths)
+	changed, err := ChangedFiles(ctx, dir, "main")
+	if err != nil {
+		t.Fatalf("ChangedFiles failed: %v", err)
+	}
+	if !slices.Equal(changed, wantStaged) {
+		t.Fatalf("ChangedFiles = %v, want %v", changed, wantStaged)
+	}
+
+	stat, err := DiffStat(ctx, dir, "main")
+	if err != nil {
+		t.Fatalf("DiffStat failed: %v", err)
+	}
+	if !strings.Contains(stat, "app.go") {
+		t.Fatalf("DiffStat missing app.go: %q", stat)
+	}
+
+	diffAll, err := Diff(ctx, dir, "main")
+	if err != nil {
+		t.Fatalf("Diff(all) failed: %v", err)
+	}
+	if !strings.Contains(diffAll, "a/app.go") || !strings.Contains(diffAll, "docs/findings.md") || !strings.Contains(diffAll, "docs/nits/style.md") {
+		t.Fatalf("Diff(all) missing expected files: %q", diffAll)
+	}
+
+	diffFiltered, err := Diff(ctx, dir, "main", "docs/findings.md", "docs/nits")
+	if err != nil {
+		t.Fatalf("Diff(filtered) failed: %v", err)
+	}
+	if !strings.Contains(diffFiltered, "b/app.go") {
+		t.Fatalf("Diff(filtered) missing app.go: %q", diffFiltered)
+	}
+	if strings.Contains(diffFiltered, "docs/findings.md") || strings.Contains(diffFiltered, "docs/nits/style.md") {
+		t.Fatalf("Diff(filtered) failed to exclude exempt paths: %q", diffFiltered)
+	}
+
+	// DiffToWriter streams identical output to Diff and respects excludePaths
+	var streamed bytes.Buffer
+	if err := DiffToWriter(ctx, dir, "main", &streamed, "docs/findings.md", "docs/nits"); err != nil {
+		t.Fatalf("DiffToWriter(filtered) failed: %v", err)
+	}
+	if streamed.String() != diffFiltered {
+		t.Fatalf("DiffToWriter output mismatch:\ngot:\n%s\nwant:\n%s", streamed.String(), diffFiltered)
+	}
+	if err := DiffToWriter(ctx, dir, "--bad-ref", &streamed); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("DiffToWriter(invalid ref) err = %v, want ErrInvalidRef", err)
+	}
+	if err := DiffToWriter(ctx, dir, "main", nil); err == nil {
+		t.Fatal("DiffToWriter(nil writer) unexpectedly succeeded")
+	}
+
+	// Defense-in-depth: repo-local core.fsmonitor must be overridden to false.
+	t.Run("disables repo-local core.fsmonitor", func(t *testing.T) {
+		sentinel := filepath.Join(t.TempDir(), "fsmonitor-triggered")
+		hook := "touch " + sentinel
+		if runtime.GOOS == "windows" {
+			hook = "cmd /c echo triggered > " + sentinel
+		}
+		if _, err := RunGit(ctx, dir, "config", "--local", "core.fsmonitor", hook); err != nil {
+			t.Fatalf("set core.fsmonitor: %v", err)
+		}
+		res, err := RunGit(ctx, dir, "config", "--get", "core.fsmonitor")
+		if err != nil {
+			t.Fatalf("read effective core.fsmonitor: %v", err)
+		}
+		if got := strings.TrimSpace(res.Stdout); got != "false" {
+			t.Fatalf("effective core.fsmonitor = %q, want %q", got, "false")
+		}
+		if _, err := IsWorkingTreeClean(ctx, dir); err != nil {
+			t.Fatalf("IsWorkingTreeClean with core.fsmonitor: %v", err)
+		}
+		var buf bytes.Buffer
+		if err := DiffToWriter(ctx, dir, "main", &buf); err != nil {
+			t.Fatalf("DiffToWriter with core.fsmonitor: %v", err)
+		}
+		if _, statErr := os.Stat(sentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("repo-local core.fsmonitor hook executed (sentinel exists or stat err: %v)", statErr)
+		}
+	})
+}
+
+func TestRunGitWithLimitsOutputTooLarge(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := initTestRepo(t, "main")
+	payload := strings.Repeat("0123456789abcdef", 512) // 8 KiB
+	if err := os.WriteFile(filepath.Join(dir, "big.txt"), []byte(payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "add", "big.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "commit", "-m", "add big file"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stdout overflow -> ErrOutputTooLarge
+	res, err := RunGitWithLimits(ctx, dir, 64, DefaultMaxStderrBytes, "show", "HEAD:big.txt")
+	if !errors.Is(err, ErrOutputTooLarge) {
+		t.Fatalf("RunGitWithLimits(stdout overflow) err = %v, want ErrOutputTooLarge", err)
+	}
+	if int64(len(res.Stdout)) > 64 {
+		t.Fatalf("RunGitWithLimits buffered %d stdout bytes, limit was 64", len(res.Stdout))
+	}
+
+	// Stderr overflow -> ErrOutputTooLarge
+	res, err = RunGitWithLimits(ctx, dir, DefaultMaxStdoutBytes, 8, "rev-parse", "--verify", "definitely-missing-ref-xyz")
+	if !errors.Is(err, ErrOutputTooLarge) {
+		t.Fatalf("RunGitWithLimits(stderr overflow) err = %v, want ErrOutputTooLarge", err)
+	}
+	if int64(len(res.Stderr)) > 8 {
+		t.Fatalf("RunGitWithLimits buffered %d stderr bytes, limit was 8", len(res.Stderr))
+	}
+
+	// Negative limits rejected
+	if _, err := RunGitWithLimits(ctx, dir, -1, 1024, "status"); err == nil {
+		t.Fatal("RunGitWithLimits(maxStdout=-1) unexpectedly succeeded")
+	}
+	if _, err := RunGitWithLimits(ctx, dir, 1024, -1, "status"); err == nil {
+		t.Fatal("RunGitWithLimits(maxStderr=-1) unexpectedly succeeded")
+	}
+}
+
+func TestInferDefaultBranchIgnoresInvalidOriginHead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := initTestRepo(t, "master")
+
+	// Craft a malicious option-like symbolic ref target in .git/refs/remotes/origin/HEAD
+	originHeadFile := filepath.Join(dir, ".git", "refs", "remotes", "origin", "HEAD")
+	if err := os.MkdirAll(filepath.Dir(originHeadFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(originHeadFile, []byte("ref: refs/remotes/origin/-evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := InferDefaultBranch(ctx, dir)
+	if err != nil {
+		t.Fatalf("InferDefaultBranch(invalid origin/HEAD) failed: %v", err)
+	}
+	if got != "master" {
+		t.Fatalf("InferDefaultBranch(invalid origin/HEAD) = %q, want fallback %q", got, "master")
+	}
+
+	t.Run("c1 control char in origin/HEAD falls back cleanly", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			localBranch string
+			want        string
+		}{
+			{name: "local main", localBranch: "main", want: "main"},
+			{name: "local master", localBranch: "master", want: "master"},
+			{name: "default main fallback", localBranch: "develop", want: "main"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				c1Dir := initTestRepo(t, tc.localBranch)
+
+				originHeadFile := filepath.Join(c1Dir, ".git", "refs", "remotes", "origin", "HEAD")
+				if err := os.MkdirAll(filepath.Dir(originHeadFile), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(originHeadFile, []byte("ref: refs/remotes/origin/\u009b31mmain\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				got, err := InferDefaultBranch(ctx, c1Dir)
+				if err != nil {
+					t.Fatalf("InferDefaultBranch(C1 control origin/HEAD) failed: %v", err)
+				}
+				if got != tc.want {
+					t.Fatalf("InferDefaultBranch(C1 control origin/HEAD) = %q, want fallback %q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("main precedes master and prefix branches do not falsely match main", func(t *testing.T) {
+		t.Parallel()
+		bothDir := initTestRepo(t, "master")
+		if _, err := RunGit(ctx, bothDir, "branch", "main"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := InferDefaultBranch(ctx, bothDir); err != nil || got != "main" {
+			t.Fatalf("InferDefaultBranch(main+master) = (%q, %v), want (main, nil)", got, err)
+		}
+
+		prefixDir := initTestRepo(t, "master")
+		if _, err := RunGit(ctx, prefixDir, "branch", "main/feature"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := InferDefaultBranch(ctx, prefixDir); err != nil || got != "master" {
+			t.Fatalf("InferDefaultBranch(main/feature+master) = (%q, %v), want (master, nil)", got, err)
+		}
+	})
+}
+
+func TestRunGitTimeoutAndWaitDelay(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell sleep helper test")
+	}
+	t.Parallel()
+
+	dir := initTestRepo(t, "main")
+
+	// Context timeout aborts a long-running child promptly
+	timeoutCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := RunGit(timeoutCtx, dir, "-c", "alias.slow=!sleep 10", "slow")
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunGit(timeout) err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("RunGit(timeout) took %v, expected prompt abort", elapsed)
+	}
+
+	// Pipe-inheriting background descendant cannot hang past DefaultWaitDelay
+	start = time.Now()
+	_, _ = RunGit(context.Background(), dir, "-c", "alias.bgpipe=!sh -c 'sleep 20 &'", "bgpipe")
+	elapsed = time.Since(start)
+	if elapsed > 6*time.Second {
+		t.Fatalf("RunGit(pipe-inheriting background child) hung for %v (WaitDelay should bound it to ~%v)", elapsed, DefaultWaitDelay)
+	}
+}
+
+func TestInferDefaultBranchMasterFallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := initTestRepo(t, "master")
+	got, err := InferDefaultBranch(ctx, dir)
+	if err != nil || got != "master" {
+		t.Fatalf("InferDefaultBranch(master) = (%q, %v), want (master, nil)", got, err)
+	}
+}
+
+func TestValidateGitRefRejectsOptionInjection(t *testing.T) {
+	t.Parallel()
+
+	badRefs := []string{
+		"",
+		"--upload-pack=evil",
+		"-main",
+		"main branch",
+		"main\nHEAD",
+		"main\x00",
+		"\u009b31mmain",
+	}
+	for _, ref := range badRefs {
+		if err := ValidateGitRef(ref); !errors.Is(err, ErrInvalidRef) {
+			t.Errorf("ValidateGitRef(%q) err = %v, want ErrInvalidRef", ref, err)
+		}
+	}
+
+	if err := ValidateGitRef("release/next"); err != nil {
+		t.Errorf("ValidateGitRef(release/next) unexpected error: %v", err)
+	}
+}
+
+func TestNormalizeBaseBranchNameRejectsInvalidRefs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("non-existent crafted refs fail closed", func(t *testing.T) {
+		t.Parallel()
+		dir := initTestRepo(t, "main")
+
+		for _, badRef := range []string{
+			"refs/heads/-evil",
+			"refs/heads/",
+			"refs/remotes/origin/-evil",
+			"refs/remotes/origin/",
+		} {
+			if got, err := NormalizeBaseBranchName(ctx, dir, badRef); !errors.Is(err, ErrInvalidRef) {
+				t.Errorf("NormalizeBaseBranchName(%q) = (%q, %v), want ErrInvalidRef", badRef, got, err)
+			}
+		}
+	})
+
+	t.Run("existing option-like local and remote refs fail closed", func(t *testing.T) {
+		t.Parallel()
+		dir := initTestRepo(t, "main")
+		sha, err := HeadSHA(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		evilLocal := filepath.Join(dir, ".git", "refs", "heads", "-evil")
+		if err := os.WriteFile(evilLocal, []byte(sha+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		evilRemote := filepath.Join(dir, ".git", "refs", "remotes", "origin", "-evil")
+		if err := os.MkdirAll(filepath.Dir(evilRemote), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(evilRemote, []byte(sha+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		originHead := filepath.Join(dir, ".git", "refs", "remotes", "origin", "HEAD")
+		if err := os.WriteFile(originHead, []byte("ref: refs/remotes/origin/-evil\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, badRef := range []string{
+			"refs/heads/-evil",
+			"refs/remotes/origin/-evil",
+			"origin/HEAD",
+			"refs/remotes/origin/HEAD",
+		} {
+			if got, err := NormalizeBaseBranchName(ctx, dir, badRef); !errors.Is(err, ErrInvalidRef) {
+				t.Errorf("NormalizeBaseBranchName(%q) = (%q, %v), want ErrInvalidRef", badRef, got, err)
+			}
+		}
+	})
+
+	t.Run("dangling origin/HEAD pointing to -evil fails closed", func(t *testing.T) {
+		t.Parallel()
+		dir := initTestRepo(t, "main")
+		originHead := filepath.Join(dir, ".git", "refs", "remotes", "origin", "HEAD")
+		if err := os.MkdirAll(filepath.Dir(originHead), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(originHead, []byte("ref: refs/remotes/origin/-evil\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, badRef := range []string{"origin/HEAD", "refs/remotes/origin/HEAD"} {
+			if got, err := NormalizeBaseBranchName(ctx, dir, badRef); !errors.Is(err, ErrInvalidRef) {
+				t.Errorf("NormalizeBaseBranchName(%q) = (%q, %v), want ErrInvalidRef", badRef, got, err)
+			}
+		}
+	})
+
+	t.Run("c1 control-char symref targets fail closed", func(t *testing.T) {
+		t.Parallel()
+		dir := initTestRepo(t, "main")
+		sha, err := HeadSHA(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		remoteDir := filepath.Join(dir, ".git", "refs", "remotes", "origin")
+		if err := os.MkdirAll(remoteDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c1Branch := "\u009b31mmain"
+		if err := os.WriteFile(filepath.Join(remoteDir, c1Branch), []byte(sha+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Direct symref to C1 control-char target
+		if err := os.WriteFile(filepath.Join(remoteDir, "HEAD"), []byte("ref: refs/remotes/origin/"+c1Branch+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := NormalizeBaseBranchName(ctx, dir, "origin/HEAD"); !errors.Is(err, ErrInvalidRef) {
+			t.Errorf("NormalizeBaseBranchName(origin/HEAD -> C1) = (%q, %v), want ErrInvalidRef", got, err)
+		}
+
+		// Two-hop symref chain where hop 2 resolves to C1 control-char target
+		if err := os.WriteFile(filepath.Join(remoteDir, "alias"), []byte("ref: refs/remotes/origin/"+c1Branch+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remoteDir, "HEAD"), []byte("ref: refs/remotes/origin/alias\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := NormalizeBaseBranchName(ctx, dir, "origin/HEAD"); !errors.Is(err, ErrInvalidRef) {
+			t.Errorf("NormalizeBaseBranchName(origin/HEAD -> alias -> C1) = (%q, %v), want ErrInvalidRef", got, err)
+		}
+	})
+}
+
+func TestCurrentBranchValidation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Normal branch passes
+	dir := initTestRepo(t, "main")
+	branch, err := CurrentBranch(ctx, dir)
+	if err != nil || branch != "main" {
+		t.Fatalf("CurrentBranch(main) = (%q, %v), want (main, nil)", branch, err)
+	}
+
+	// Detached HEAD passes and returns "HEAD"
+	sha, err := HeadSHA(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "checkout", "--detach", sha); err != nil {
+		t.Fatal(err)
+	}
+	branch, err = CurrentBranch(ctx, dir)
+	if err != nil || branch != "HEAD" {
+		t.Fatalf("CurrentBranch(detached) = (%q, %v), want (HEAD, nil)", branch, err)
+	}
+
+	// Crafted .git/HEAD pointing to refs/heads/-evil fails closed with ErrInvalidRef
+	t.Run("option-like branch name fails closed", func(t *testing.T) {
+		t.Parallel()
+		evilDir := initTestRepo(t, "main")
+		headSHA, err := HeadSHA(ctx, evilDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(evilDir, ".git", "refs", "heads", "-evil"), []byte(headSHA+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(evilDir, ".git", "HEAD"), []byte("ref: refs/heads/-evil\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := CurrentBranch(ctx, evilDir); !errors.Is(err, ErrInvalidRef) {
+			t.Fatalf("CurrentBranch(-evil) = (%q, %v), want ErrInvalidRef", got, err)
+		}
+	})
+
+	// Crafted .git/HEAD pointing to C1 control-char branch fails closed with ErrInvalidRef
+	t.Run("c1 control-char branch name fails closed", func(t *testing.T) {
+		t.Parallel()
+		c1Dir := initTestRepo(t, "main")
+		headSHA, err := HeadSHA(ctx, c1Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1Branch := "\u009b31mmain"
+		if err := os.WriteFile(filepath.Join(c1Dir, ".git", "refs", "heads", c1Branch), []byte(headSHA+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(c1Dir, ".git", "HEAD"), []byte("ref: refs/heads/"+c1Branch+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := CurrentBranch(ctx, c1Dir); !errors.Is(err, ErrInvalidRef) {
+			t.Fatalf("CurrentBranch(C1) = (%q, %v), want ErrInvalidRef", got, err)
+		}
+	})
+}
+
+func TestMatchBlockedStagedGlobs(t *testing.T) {
+	t.Parallel()
+
+	defaultPatterns := []string{
+		".env",
+		".env.*",
+		"!.env.example",
+		".stewardkit.local.toml",
+		"*.db",
+		"*.sqlite",
+		"*.sqlite3",
+		"*.pem",
+		"*.key",
+	}
+
+	paths := []string{
+		".env",
+		".env.local",
+		"sub/.env.prod",
+		".env.example",
+		"sub/.env.example",
+		".stewardkit.local.toml",
+		"data/app.db",
+		"certs/server.PEM",
+		"README.md",
+		"src/main.go",
+	}
+
+	got := MatchBlockedStagedGlobs(paths, defaultPatterns)
+	want := []string{
+		".env",
+		".env.local",
+		"sub/.env.prod",
+		".stewardkit.local.toml",
+		"data/app.db",
+		"certs/server.PEM",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("MatchBlockedStagedGlobs() = %v, want %v", got, want)
+	}
+}
+
+func TestBlockedStagedGlobEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		path     string
+		patterns []string
+		want     bool
+	}{
+		{
+			name:     "last match wins re-block after negation",
+			path:     ".env.example",
+			patterns: []string{".env*", "!.env.example", ".env.example"},
+			want:     true,
+		},
+		{
+			name:     "negation unblocks earlier pattern",
+			path:     ".env.example",
+			patterns: []string{".env*", "!.env.example"},
+			want:     false,
+		},
+		{
+			name:     "anchored pattern only matches repo root",
+			path:     "sub/secret.txt",
+			patterns: []string{"/secret.txt"},
+			want:     false,
+		},
+		{
+			name:     "anchored pattern matches root file",
+			path:     "secret.txt",
+			patterns: []string{"/secret.txt"},
+			want:     true,
+		},
+		{
+			name:     "directory-only unanchored rule matches nested file",
+			path:     "a/secrets/token.txt",
+			patterns: []string{"secrets/"},
+			want:     true,
+		},
+		{
+			name:     "directory-only rule does not match file at root with same name",
+			path:     "secrets",
+			patterns: []string{"secrets/"},
+			want:     false,
+		},
+		{
+			name:     "directory-only anchored rule matches inside root dir only",
+			path:     "other/secrets/token.txt",
+			patterns: []string{"/secrets/"},
+			want:     false,
+		},
+		{
+			name:     "directory-only anchored rule matches inside root dir",
+			path:     "secrets/nested/token.txt",
+			patterns: []string{"/secrets/"},
+			want:     true,
+		},
+		{
+			name:     "double star intermediate matches zero or more dirs",
+			path:     "a/b/c/foo.key",
+			patterns: []string{"a/**/*.key"},
+			want:     true,
+		},
+		{
+			name:     "double star intermediate matches zero dirs",
+			path:     "a/foo.key",
+			patterns: []string{"a/**/*.key"},
+			want:     true,
+		},
+		{
+			name:     "character class and negation",
+			path:     "secret2.txt",
+			patterns: []string{"secret[0-9].txt", "!secret[!2].txt"},
+			want:     true,
+		},
+		{
+			name:     "backslash separators normalized",
+			path:     `sub\secrets\prod.env`,
+			patterns: []string{`secrets\*.env`},
+			want:     false, // anchored because of separator
+		},
+		{
+			name:     "backslash anchored match",
+			path:     `secrets\prod.env`,
+			patterns: []string{`secrets\*.env`},
+			want:     true,
+		},
+		{
+			name:     "ReDoS stress pattern completes linearly",
+			path:     strings.Repeat("a", 60) + "c",
+			patterns: []string{strings.Repeat("*a", 30) + "b"},
+			want:     false,
+		},
+		{
+			name:     "leading closing bracket in char class is literal",
+			path:     "file].txt",
+			patterns: []string{"file[]a].txt"},
+			want:     true,
+		},
+		{
+			name:     "negated leading closing bracket in char class",
+			path:     "file].txt",
+			patterns: []string{"file[!]a].txt"},
+			want:     false,
+		},
+		{
+			name:     "unclosed bracket treated as literal",
+			path:     "file[abc.txt",
+			patterns: []string{"file[abc.txt"},
+			want:     true,
+		},
+		{
+			name:     "unclosed bracket with star stress mismatch",
+			path:     strings.Repeat("[", 300) + "y",
+			patterns: []string{"*" + strings.Repeat("[", 300) + "x"},
+			want:     false,
+		},
+		{
+			name:     "unclosed bracket with star stress match",
+			path:     "prefix" + strings.Repeat("[", 300) + "x",
+			patterns: []string{"*" + strings.Repeat("[", 300) + "x"},
+			want:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := MatchesBlockedStagedGlob(tc.path, tc.patterns); got != tc.want {
+				t.Fatalf("MatchesBlockedStagedGlob(%q, %v) = %v, want %v", tc.path, tc.patterns, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBlockedStagedGlobUnclosedBracketStressLinear(t *testing.T) {
+	t.Parallel()
+
+	pat := "*" + strings.Repeat("[", 400) + "z"
+	paths := make([]string, 0, 20)
+	for range 20 {
+		paths = append(paths, "dir/"+strings.Repeat("[", 400)+"y")
+	}
+
+	start := time.Now()
+	got := MatchBlockedStagedGlobs(paths, []string{pat})
+	elapsed := time.Since(start)
+	if len(got) != 0 {
+		t.Fatalf("MatchBlockedStagedGlobs(unclosed bracket stress) = %v, want empty", got)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("MatchBlockedStagedGlobs(unclosed bracket stress) took %v, expected < 250ms", elapsed)
+	}
+}
+
+func TestBlockedGlobMatcherReuseParity(t *testing.T) {
+	t.Parallel()
+
+	// nil, zero-value, and empty/blank matchers always return false.
+	var nilMatcher *BlockedGlobMatcher
+	if nilMatcher.Match(".env") {
+		t.Fatal("nil BlockedGlobMatcher.Match(.env) = true, want false")
+	}
+	if (&BlockedGlobMatcher{}).Match(".env") {
+		t.Fatal("zero BlockedGlobMatcher.Match(.env) = true, want false")
+	}
+	for _, emptyPats := range [][]string{nil, {}, {"", "   ", "!", "!   "}} {
+		m := CompileBlockedStagedGlobs(emptyPats)
+		if m.Match(".env") {
+			t.Fatalf("CompileBlockedStagedGlobs(%v).Match(.env) = true, want false", emptyPats)
+		}
+	}
+
+	patterns := []string{
+		".env",
+		".env.*",
+		"!.env.example",
+		`secrets\*.env`,
+		"a/**/*.key",
+		"build/",
+		"/root-only.pem",
+		"secret[0-9].txt",
+		"!secret[!2].txt",
+		"file[]a].txt",
+		"!file[!]a].txt",
+	}
+
+	cases := []struct {
+		path string
+		want bool
+	}{
+		// Varying depths (deep -> shallow -> deep) exercise DP buffer reuse.
+		{path: "a/b/c/d/e/prod.key", want: true},
+		{path: ".env", want: true},
+		{path: ".env.local", want: true},
+		{path: "sub/.env.prod", want: true},
+		{path: ".env.example", want: false},
+		{path: "sub/.env.example", want: false},
+		{path: `secrets\prod.env`, want: true},
+		{path: `sub\secrets\prod.env`, want: false},
+		{path: `a\b\c\deep.KEY`, want: true},
+		{path: "a/direct.key", want: true},
+		{path: "x/build/output.bin", want: true},
+		{path: "build", want: false},
+		{path: "root-only.pem", want: true},
+		{path: "nested/root-only.pem", want: false},
+		{path: "secret2.txt", want: true},
+		{path: "secret3.txt", want: false},
+		{path: "file].txt", want: true},
+		{path: "filea.txt", want: true},
+		{path: "filez.txt", want: false},
+		{path: "README.md", want: false},
+		{path: "", want: false},
+		{path: ".", want: false},
+	}
+
+	matcher := CompileBlockedStagedGlobs(patterns)
+	allPaths := make([]string, 0, len(cases))
+	var wantBlocked []string
+	for _, tc := range cases {
+		allPaths = append(allPaths, tc.path)
+		if tc.want {
+			wantBlocked = append(wantBlocked, tc.path)
+		}
+	}
+
+	// Run multiple passes (forward and reverse) on the same matcher instance to
+	// verify buffer reuse never leaks state across calls and matches
+	// MatchesBlockedStagedGlob identically.
+	for pass := range 3 {
+		for idx := range cases {
+			tc := cases[idx]
+			if pass%2 == 1 {
+				tc = cases[len(cases)-1-idx]
+			}
+			got := matcher.Match(tc.path)
+			ref := MatchesBlockedStagedGlob(tc.path, patterns)
+			if got != tc.want || got != ref {
+				t.Fatalf("pass %d path %q: matcher.Match=%v, MatchesBlockedStagedGlob=%v, want=%v",
+					pass, tc.path, got, ref, tc.want)
+			}
+		}
+	}
+
+	if gotBatch := MatchBlockedStagedGlobs(allPaths, patterns); !slices.Equal(gotBatch, wantBlocked) {
+		t.Fatalf("MatchBlockedStagedGlobs() = %v, want %v", gotBatch, wantBlocked)
+	}
+}
