@@ -1048,77 +1048,75 @@ func StripCommentsPreservingLines(source, style string, nestedBlock, rawBacktick
 	}
 }
 
-func extractQuotedStrings(text, style string, rawBacktickStrings bool) []string {
-	var strs []string
-	i := 0
-	n := len(text)
-	isRust := style == "rust_nested"
-	for i < n {
-		ch := text[i]
-		if isRust && (ch == 'r' || ch == 'b' || ch == 'c') {
-			if bodyStart, bodyEnd, closeEnd, ok := matchRustRawStringSpan(text, i); ok {
-				strs = append(strs, text[bodyStart:bodyEnd])
-				i = closeEnd
-				continue
-			}
-			if ch == 'b' && i+1 < n && text[i+1] == '\'' && !prevIsIdentChar(text, i) {
-				if charEnd, ok := MatchRustCharLiteral(text, i+1); ok {
-					i = charEnd
-					continue
-				}
-			}
-		}
-		if isRust && ch == '\'' {
-			if charEnd, ok := MatchRustCharLiteral(text, i); ok {
-				i = charEnd
-				continue
-			}
-			i++
-			continue
-		}
-		if rawBacktickStrings && ch == '`' {
-			relEnd := strings.IndexByte(text[i+1:], '`')
-			if relEnd == -1 {
-				strs = append(strs, text[i+1:])
-				break
-			}
-			end := i + 1 + relEnd
-			strs = append(strs, text[i+1:end])
-			i = end + 1
-			continue
-		}
-		if ch == '"' || ch == '\'' || ch == '`' {
-			quote := ch
-			j := i + 1
-			var buf strings.Builder
-			for j < n {
-				c := text[j]
-				if c == '\\' && j+1 < n && quote != '\'' {
-					nxt := text[j+1]
-					if nxt == '"' || nxt == '\'' || nxt == '`' || nxt == '\\' {
-						buf.WriteByte(nxt)
-						j += 2
-					} else {
-						nextEnd := nextRuneEnd(text, j+1)
-						buf.WriteString(text[j:nextEnd])
-						j = nextEnd
-					}
-					continue
-				}
-				if c == quote {
-					j++
-					break
-				}
-				buf.WriteByte(c)
-				j++
-			}
-			strs = append(strs, buf.String())
-			i = j
-			continue
-		}
-		i++
+func unescapeBackslashQuotes(body string) string {
+	if strings.IndexByte(body, '\\') < 0 {
+		return body
 	}
-	return strs
+	var buf strings.Builder
+	buf.Grow(len(body))
+	n := len(body)
+	for k := 0; k < n; {
+		if body[k] == '\\' && k+1 < n {
+			nxt := body[k+1]
+			if nxt == '"' || nxt == '\'' || nxt == '`' || nxt == '\\' {
+				buf.WriteByte(nxt)
+				k += 2
+				continue
+			}
+			nextEnd := nextRuneEnd(body, k+1)
+			buf.WriteString(body[k:nextEnd])
+			k = nextEnd
+			continue
+		}
+		buf.WriteByte(body[k])
+		k++
+	}
+	return buf.String()
+}
+
+func unescapePowerShellDouble(body string) string {
+	if strings.IndexByte(body, '`') < 0 {
+		return body
+	}
+	var buf strings.Builder
+	buf.Grow(len(body))
+	n := len(body)
+	for k := 0; k < n; {
+		if body[k] == '`' && k+1 < n {
+			nxt := body[k+1]
+			if nxt == '"' || nxt == '\'' || nxt == '`' {
+				buf.WriteByte(nxt)
+				k += 2
+				continue
+			}
+			nextEnd := nextRuneEnd(body, k+1)
+			buf.WriteString(body[k:nextEnd])
+			k = nextEnd
+			continue
+		}
+		buf.WriteByte(body[k])
+		k++
+	}
+	return buf.String()
+}
+
+func unescapeDoubledQuote(body string, quote byte) string {
+	if strings.IndexByte(body, quote) < 0 {
+		return body
+	}
+	var buf strings.Builder
+	buf.Grow(len(body))
+	n := len(body)
+	for k := 0; k < n; {
+		if body[k] == quote && k+1 < n && body[k+1] == quote {
+			buf.WriteByte(quote)
+			k += 2
+			continue
+		}
+		buf.WriteByte(body[k])
+		k++
+	}
+	return buf.String()
 }
 
 func writeMaskedInterior(out *strings.Builder, segment string) {
@@ -1137,12 +1135,16 @@ func writeMaskedInterior(out *strings.Builder, segment string) {
 	}
 }
 
-// maskQuotedStrings replaces interiors of quoted string literals with spaces in O(len(text)) time.
-// Preserves delimiters, newlines, and exact byte offsets so regex match spans on the masked string
-// map 1:1 onto text.
-func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
+// scanQuotedStrings is the single unified O(len(text)) string literal scanner shared by
+// maskQuotedStrings and extractQuotedStrings so masking and extraction never desync on
+// language-specific escapes, C++ digit separators, PowerShell backticks, doubled quotes,
+// Lua long brackets, Rust raw/char literals, or unclosed quotes.
+func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExtract bool) (string, []string) {
 	var out strings.Builder
-	out.Grow(len(text))
+	if wantMask {
+		out.Grow(len(text))
+	}
+	var strs []string
 	i := 0
 	n := len(text)
 	isRust := style == "rust_nested"
@@ -1159,15 +1161,22 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 
 		// Rust raw strings & byte char literals
 		if isRust && (ch == 'r' || ch == 'b' || ch == 'c') {
-			if _, _, closeEnd, ok := matchRustRawStringSpan(text, i); ok {
-				writeMaskedInterior(&out, text[i:closeEnd])
+			if bodyStart, bodyEnd, closeEnd, ok := matchRustRawStringSpan(text, i); ok {
+				if wantMask {
+					writeMaskedInterior(&out, text[i:closeEnd])
+				}
+				if wantExtract {
+					strs = append(strs, text[bodyStart:bodyEnd])
+				}
 				i = closeEnd
 				continue
 			}
 			if ch == 'b' && i+1 < n && text[i+1] == '\'' && !prevIsIdentChar(text, i) {
 				if charEnd, ok := MatchRustCharLiteral(text, i+1); ok {
-					for k := i; k < charEnd; k++ {
-						out.WriteByte(' ')
+					if wantMask {
+						for k := i; k < charEnd; k++ {
+							out.WriteByte(' ')
+						}
 					}
 					i = charEnd
 					continue
@@ -1181,14 +1190,24 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 				closeLen := 2 + eqCount
 				relEnd := findByteThenRun(text[bodyStart:], ']', '=', eqCount, ']', true)
 				if relEnd == -1 {
-					out.WriteString(text[i:bodyStart])
-					writeMaskedInterior(&out, text[bodyStart:])
+					if wantMask {
+						out.WriteString(text[i:bodyStart])
+						writeMaskedInterior(&out, text[bodyStart:])
+					}
+					if wantExtract {
+						strs = append(strs, text[bodyStart:])
+					}
 					break
 				}
 				end := bodyStart + relEnd
-				out.WriteString(text[i:bodyStart])
-				writeMaskedInterior(&out, text[bodyStart:end])
-				out.WriteString(text[end : end+closeLen])
+				if wantMask {
+					out.WriteString(text[i:bodyStart])
+					writeMaskedInterior(&out, text[bodyStart:end])
+					out.WriteString(text[end : end+closeLen])
+				}
+				if wantExtract {
+					strs = append(strs, text[bodyStart:end])
+				}
 				i = end + closeLen
 				continue
 			}
@@ -1197,15 +1216,19 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 		// Rust char literals (skip lifetimes like 'a)
 		if isRust && ch == '\'' {
 			if charEnd, ok := MatchRustCharLiteral(text, i); ok {
-				out.WriteByte('\'')
-				for k := i + 1; k < charEnd-1; k++ {
-					out.WriteByte(' ')
+				if wantMask {
+					out.WriteByte('\'')
+					for k := i + 1; k < charEnd-1; k++ {
+						out.WriteByte(' ')
+					}
+					out.WriteByte('\'')
 				}
-				out.WriteByte('\'')
 				i = charEnd
 				continue
 			}
-			out.WriteByte(ch)
+			if wantMask {
+				out.WriteByte(ch)
+			}
 			i++
 			continue
 		}
@@ -1213,7 +1236,9 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 		// Double-quoted strings
 		if ch == '"' {
 			if !isDoubled && i < noCloseDouble {
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 				continue
 			}
@@ -1247,17 +1272,32 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 				j++
 			}
 			if closed {
-				out.WriteByte('"')
-				for k := i + 1; k < j; k++ {
-					out.WriteByte(' ')
+				if wantMask {
+					out.WriteByte('"')
+					for k := i + 1; k < j; k++ {
+						out.WriteByte(' ')
+					}
+					out.WriteByte('"')
 				}
-				out.WriteByte('"')
+				if wantExtract {
+					body := text[i+1 : j]
+					switch {
+					case isDoubled:
+						strs = append(strs, unescapeDoubledQuote(body, '"'))
+					case isPS:
+						strs = append(strs, unescapePowerShellDouble(body))
+					default:
+						strs = append(strs, unescapeBackslashQuotes(body))
+					}
+				}
 				i = j + 1
 			} else {
 				if !isDoubled && j > noCloseDouble {
 					noCloseDouble = j
 				}
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 			}
 			continue
@@ -1267,13 +1307,17 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 		if ch == '\'' && style != "vb" {
 			if !isDoubled && !isPS && !isHash && !isLua {
 				if prevIsAlnum(text, i) {
-					out.WriteByte(ch)
+					if wantMask {
+						out.WriteByte(ch)
+					}
 					i++
 					continue
 				}
 			}
 			if !(isDoubled || isPS) && i < noCloseSingle {
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 				continue
 			}
@@ -1303,15 +1347,30 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 				j++
 			}
 			if closed {
-				out.WriteByte('\'')
-				writeMaskedInterior(&out, text[i+1:j])
-				out.WriteByte('\'')
+				if wantMask {
+					out.WriteByte('\'')
+					writeMaskedInterior(&out, text[i+1:j])
+					out.WriteByte('\'')
+				}
+				if wantExtract {
+					body := text[i+1 : j]
+					switch {
+					case isDoubled || isPS:
+						strs = append(strs, unescapeDoubledQuote(body, '\''))
+					case isHash:
+						strs = append(strs, body)
+					default:
+						strs = append(strs, unescapeBackslashQuotes(body))
+					}
+				}
 				i = j + 1
 			} else {
 				if !(isDoubled || isPS) && j > noCloseSingle {
 					noCloseSingle = j
 				}
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 			}
 			continue
@@ -1320,7 +1379,9 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 		// Backtick template/raw strings (JS/TS/Go/hash; NOT PowerShell escape char)
 		if ch == '`' && !isRust && !isPS && !isDoubled && !isLua {
 			if i < noCloseBacktick {
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 				continue
 			}
@@ -1339,25 +1400,55 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 				j++
 			}
 			if closed {
-				out.WriteByte('`')
-				writeMaskedInterior(&out, text[i+1:j])
-				out.WriteByte('`')
+				if wantMask {
+					out.WriteByte('`')
+					writeMaskedInterior(&out, text[i+1:j])
+					out.WriteByte('`')
+				}
+				if wantExtract {
+					body := text[i+1 : j]
+					if rawBacktickStrings {
+						strs = append(strs, body)
+					} else {
+						strs = append(strs, unescapeBackslashQuotes(body))
+					}
+				}
 				i = j + 1
 			} else {
 				if j > noCloseBacktick {
 					noCloseBacktick = j
 				}
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 			}
 			continue
 		}
 
-		out.WriteByte(ch)
+		if wantMask {
+			out.WriteByte(ch)
+		}
 		i++
 	}
 
-	return out.String()
+	if wantMask {
+		return out.String(), strs
+	}
+	return "", strs
+}
+
+func extractQuotedStrings(text, style string, rawBacktickStrings bool) []string {
+	_, strs := scanQuotedStrings(text, style, rawBacktickStrings, false, true)
+	return strs
+}
+
+// maskQuotedStrings replaces interiors of quoted string literals with spaces in O(len(text)) time.
+// Preserves delimiters, newlines, and exact byte offsets so regex match spans on the masked string
+// map 1:1 onto text.
+func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
+	masked, _ := scanQuotedStrings(text, style, rawBacktickStrings, true, false)
+	return masked
 }
 
 func containsWhitespace(s string) bool {

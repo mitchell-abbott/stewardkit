@@ -1005,6 +1005,78 @@ func TestDocReadersVariableTrackingShadowingAndRebinding(t *testing.T) {
 		if len(gotJSCont) != 1 || gotJSCont[0].Line != 1 || gotJSCont[0].DocRef != "README.md" {
 			t.Fatalf("JS wrapped-paren continuation findings = %+v, want line 1 README.md", gotJSCont)
 		}
+
+		// 12. R4-1 (1): JS/TS `\'` inside single-quoted strings (single-call and 2-call).
+		jsSingleEsc1 := "fs.readFileSync(cond ? 'it\\'s' : 'README.md')\n"
+		if got := ScanSourceForDocReaders(jsSingleEsc1, "JS/TS/TSX", "tests/r41_1a.test.js"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("JS single-quote escape (1-call) findings = %+v, want README.md", got)
+		}
+		jsSingleEsc2 := "fs.readFileSync(\"a.txt\") + '\\'' + fs.readFileSync(\"README.md\");\n"
+		if got := ScanSourceForDocReaders(jsSingleEsc2, "JS/TS/TSX", "tests/r41_1b.test.js"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("JS single-quote escape (2-call) findings = %+v, want README.md", got)
+		}
+
+		// 13. R4-1 (2): C++14 digit separator `1'000` (single-call and 2-call).
+		cppSep1 := "fopen(n > 1'000 ? \"README.md\" : \"x\", \"r\");\n"
+		if got := ScanSourceForDocReaders(cppSep1, "C/C++", "tests/r41_2a_test.cpp"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("C++14 digit sep (1-call) findings = %+v, want README.md", got)
+		}
+		cppSep2 := "auto a = fopen(\"a.txt\", \"r\"), b = 1'000, c = fopen(\"README.md\", \"r\");\n"
+		if got := ScanSourceForDocReaders(cppSep2, "C/C++", "tests/r41_2b_test.cpp"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("C++14 digit sep (2-call) findings = %+v, want README.md", got)
+		}
+
+		// 14. R4-1 (3): PowerShell backtick escapes (`"`), bare `, trailing \, and '' before README.md.
+		psEsc1 := "(Get-Content \"a.txt\") + \"`\"\" + (Get-Content \"README.md\")\n"
+		if got := ScanSourceForDocReaders(psEsc1, "PowerShell", "tests/r41_3a.Tests.ps1"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("PS backtick-quote escape findings = %+v, want README.md", got)
+		}
+		psBareBacktick := "(Get-Content \"a.txt\") + ` + (Get-Content \"README.md\")\n"
+		if got := ScanSourceForDocReaders(psBareBacktick, "PowerShell", "tests/r41_3b.Tests.ps1"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("PS bare backtick findings = %+v, want README.md", got)
+		}
+		psTrailingSlash := "(Get-Content \"C:\\dir\\\") + (Get-Content \"README.md\")\n"
+		if got := ScanSourceForDocReaders(psTrailingSlash, "PowerShell", "tests/r41_3c.Tests.ps1"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("PS trailing backslash findings = %+v, want README.md", got)
+		}
+		psDoubledSingle := "(Get-Content 'it''s') + (Get-Content \"README.md\")\n"
+		if got := ScanSourceForDocReaders(psDoubledSingle, "PowerShell", "tests/r41_3d.Tests.ps1"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("PS doubled single quote findings = %+v, want README.md", got)
+		}
+
+		// 15. R4-1 (4): VB.NET isDoubled literal trailing `\` and path-join.
+		vbSlash1 := "Dim x = File.ReadAllText(\"a.txt\") & \"C:\\\" & File.ReadAllText(\"README.md\")\n"
+		if got := ScanSourceForDocReaders(vbSlash1, "VB.NET", "tests/r41_4aTests.vb"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("VB trailing backslash findings = %+v, want README.md", got)
+		}
+		vbSlashJoin := "Dim y = File.ReadAllText(\"docs\\\" & \"intent.md\")\n"
+		if got := ScanSourceForDocReaders(vbSlashJoin, "VB.NET", "tests/r41_4bTests.vb"); len(got) != 1 || got[0].DocRef != "docs/intent.md" {
+			t.Fatalf("VB trailing backslash path-join findings = %+v, want docs/intent.md", got)
+		}
+
+		// 16. R4-1 (5): Lua long-bracket strings [[...]] and [==[...]==].
+		luaLong1 := "io.open([[README.md]], 'r')\n"
+		if got := ScanSourceForDocReaders(luaLong1, "Lua", "tests/r41_5a_test.lua"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("Lua [[README.md]] findings = %+v, want README.md", got)
+		}
+		luaLong2 := "io.open([==[docs/intent.md]==], 'r')\n"
+		if got := ScanSourceForDocReaders(luaLong2, "Lua", "tests/r41_5b_test.lua"); len(got) != 1 || got[0].DocRef != "docs/intent.md" {
+			t.Fatalf("Lua [==[docs/intent.md]==] findings = %+v, want docs/intent.md", got)
+		}
+		luaLongQuote := "local x = io.open(\"a.txt\") and [[\"]] and io.open(\"README.md\")\n"
+		if got := ScanSourceForDocReaders(luaLongQuote, "Lua", "tests/r41_5c_test.lua"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("Lua [[\"]] before README.md findings = %+v, want README.md", got)
+		}
+
+		// 17. R4-1 (6): Unclosed quote in Span 1 before Span 2 must not swallow README.md.
+		jsUnclosed1 := "fs.readFileSync(a'b) + fs.readFileSync(\"README.md\")\n"
+		if got := ScanSourceForDocReaders(jsUnclosed1, "JS/TS/TSX", "tests/r41_6a.test.js"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("JS unclosed quote (a'b) findings = %+v, want README.md", got)
+		}
+		jsUnclosed2 := "fs.readFileSync( ' + x) + fs.readFileSync(\"README.md\")\n"
+		if got := ScanSourceForDocReaders(jsUnclosed2, "JS/TS/TSX", "tests/r41_6b.test.js"); len(got) != 1 || got[0].DocRef != "README.md" {
+			t.Fatalf("JS unclosed quote ( ' ) findings = %+v, want README.md", got)
+		}
 	})
 }
 
@@ -1126,6 +1198,24 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			src:       "tmpdir" + strings.Repeat(".readFile()", 10000) + " + fs.readFileSync('README.md')\n",
 			wantCount: 1,
 			wantRef:   "README.md",
+		},
+		{
+			name:      "r41_cstyle_unclosed_quotes_extract_linear",
+			lang:      "JS/TS/TSX",
+			src:       "fs.readFileSync(\"" + strings.Repeat(`\"`, 10000) + ")\n" + "fs.readFileSync('" + strings.Repeat(`\'`, 10000) + ")\n",
+			wantCount: 0,
+		},
+		{
+			name:      "r41_ps_unclosed_backtick_quotes_extract_linear",
+			lang:      "PowerShell",
+			src:       "Get-Content \"" + strings.Repeat("`\"", 10000) + "\n",
+			wantCount: 0,
+		},
+		{
+			name:      "r41_vb_doubled_unclosed_quotes_extract_linear",
+			lang:      "VB.NET",
+			src:       "File.ReadAllText(\"" + strings.Repeat(`x""`, 10000) + ")\nFile.ReadAllText(\"\"\"" + strings.Repeat(`x""`, 10000) + ")\n",
+			wantCount: 0,
 		},
 	}
 
