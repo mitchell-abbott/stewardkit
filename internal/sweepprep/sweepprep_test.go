@@ -13,6 +13,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -2082,6 +2083,590 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 		}
 		if !strings.Contains(rep.BundleMarkdown, "Light profile (`profile = light`)") {
 			t.Errorf("expected light profile note in bundle")
+		}
+	})
+}
+
+func TestPrepareSweepPreCommitPartiallyStagedDivergentIndexAndAM(t *testing.T) {
+	t.Run("mm_staged_secret_removed_from_worktree", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		stagedSecret := "ghp_" + strings.Repeat("Z9y8X7w6V5", 4)
+		// Stage a secret into src/app.py, then edit the secret out of worktree while keeping worktree != HEAD (MM).
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    token = '"+stagedSecret+"'\n    return token\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'worktree-without-secret'\n")
+
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:   true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(MM) failed: %v", err)
+		}
+		if rep.OK {
+			t.Fatalf("expected OK=false when secret is staged in index (MM)")
+		}
+		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
+			t.Errorf("expected secret_scan FAIL for staged MM secret, got %+v (found=%v)", secChk, ok)
+		}
+		if !strings.Contains(rep.DiffText, "# Staged Index Diff (HEAD -> index)") {
+			t.Errorf("expected Staged Index Diff section in DiffText, got:\n%s", rep.DiffText)
+		}
+		if !strings.Contains(rep.DiffText, "worktree-without-secret") {
+			t.Errorf("expected working-tree edit preserved in DiffText, got:\n%s", rep.DiffText)
+		}
+		if !strings.Contains(rep.DiffText, "ghp_***REDACTED***") || !strings.Contains(rep.BundleMarkdown, "ghp_***REDACTED***") {
+			t.Errorf("expected redacted staged secret in DiffText and BundleMarkdown")
+		}
+		payloadBytes, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("marshal json: %v", err)
+		}
+		for _, frag := range []string{stagedSecret, "Z9y8X7w6V5"} {
+			if strings.Contains(rep.DiffText, frag) ||
+				strings.Contains(rep.DiffStat, frag) ||
+				strings.Contains(rep.BundleMarkdown, frag) ||
+				strings.Contains(string(payloadBytes), frag) {
+				t.Errorf("raw staged MM secret fragment %q leaked", frag)
+			}
+		}
+	})
+
+	t.Run("am_staged_new_file_with_unstaged_edit", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		awsSecret := "AKIA" + strings.Repeat("K8J7H6G5", 2)
+		writeFile(t, filepath.Join(repo, "src", "new_staged.py"), "AWS_KEY = '"+awsSecret+"'\n")
+		runGitTest(t, repo, "add", "src/new_staged.py")
+		writeFile(t, filepath.Join(repo, "src", "new_staged.py"), "AWS_KEY = 'clean-worktree-value'\n")
+
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:   true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(AM) failed: %v", err)
+		}
+		if rep.OK {
+			t.Fatalf("expected OK=false when secret is staged in new file (AM)")
+		}
+		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
+			t.Errorf("expected secret_scan FAIL for staged AM secret, got %+v (found=%v)", secChk, ok)
+		}
+		if !strings.Contains(rep.DiffText, "# Staged Index Diff (HEAD -> index)") {
+			t.Errorf("expected Staged Index Diff section for AM state, got:\n%s", rep.DiffText)
+		}
+		if !strings.Contains(rep.DiffText, "AKIA***REDACTED***") {
+			t.Errorf("expected redacted AWS key in DiffText, got:\n%s", rep.DiffText)
+		}
+		if strings.Contains(rep.DiffText, awsSecret) || strings.Contains(rep.BundleMarkdown, awsSecret) {
+			t.Errorf("raw staged AM secret leaked into DiffText or BundleMarkdown")
+		}
+	})
+}
+
+func TestPrepareSweepPreCommitCrossBoundaryBlockedRenameAndMonorepo(t *testing.T) {
+	t.Run("blocked_to_reviewable_git_mv", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		leakedSecret := "ghp_" + strings.Repeat("L1e2A3k4E5", 4)
+		writeFile(t, filepath.Join(repo, ".env"), "LEAKED_TOKEN="+leakedSecret+"\n")
+		runGitTest(t, repo, "add", "-f", ".env")
+		runGitTest(t, repo, "commit", "-m", "commit tracked .env fixture")
+		runGitTest(t, repo, "mv", ".env", "src/leaked.py")
+
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:   true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(git mv .env src/leaked.py) failed: %v", err)
+		}
+		if rep.OK {
+			t.Fatalf("expected OK=false when renamed .env -> src/leaked.py contains secret")
+		}
+		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
+			t.Errorf("expected secret_scan FAIL for src/leaked.py, got %+v (found=%v)", secChk, ok)
+		}
+		foundLeaked := false
+		for _, cf := range rep.ReviewableFiles {
+			if cf.Path == ".env" {
+				t.Errorf("blocked .env must not appear in ReviewableFiles")
+			}
+			if cf.Path == "src/leaked.py" {
+				foundLeaked = true
+				if cf.Status != "A" || cf.OldPath != nil {
+					t.Errorf("expected src/leaked.py classified as Status=A OldPath=nil, got %+v", cf)
+				}
+			}
+		}
+		if !foundLeaked {
+			t.Errorf("expected src/leaked.py in ReviewableFiles, got %+v", rep.ReviewableFiles)
+		}
+		if !strings.Contains(rep.DiffText, "+++ b/src/leaked.py") || !strings.Contains(rep.DiffText, "ghp_***REDACTED***") {
+			t.Errorf("expected src/leaked.py added diff with redacted secret, got:\n%s", rep.DiffText)
+		}
+		if strings.Contains(rep.DiffText, leakedSecret) || strings.Contains(rep.BundleMarkdown, leakedSecret) {
+			t.Errorf("raw secret leaked after git mv .env src/leaked.py")
+		}
+		if !strings.Contains(rep.BundleMarkdown, "### Blocked Files Excluded") {
+			t.Errorf("expected Blocked Files Excluded section for .env")
+		}
+	})
+
+	t.Run("reviewable_to_blocked_git_mv", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "mv", "src/app.py", ".env")
+
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:   true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(git mv src/app.py .env) failed: %v", err)
+		}
+		foundDeleted := false
+		for _, cf := range rep.ReviewableFiles {
+			if cf.Path == ".env" {
+				t.Errorf("blocked .env must not appear in ReviewableFiles")
+			}
+			if cf.Path == "src/app.py" {
+				foundDeleted = true
+				if cf.Status != "D" || cf.OldPath != nil {
+					t.Errorf("expected src/app.py classified as Status=D OldPath=nil, got %+v", cf)
+				}
+			}
+		}
+		if !foundDeleted {
+			t.Errorf("expected src/app.py as D in ReviewableFiles, got %+v", rep.ReviewableFiles)
+		}
+		if strings.Contains(rep.DiffText, "+++ b/.env") {
+			t.Errorf("blocked .env content leaked into DiffText:\n%s", rep.DiffText)
+		}
+	})
+
+	t.Run("monorepo_blocked_rename_and_parser", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		gitRoot := filepath.Join(tmp, "monorepo")
+		appRoot := filepath.Join(gitRoot, "packages", "app")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(appRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Hygiene.MinFreeDiskGB = 0
+		cfg.Bar.RequireTestsDocParity = false
+		cfg.Git.DefaultBranch = "main"
+		if _, err := config.WriteConfig(appRoot, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.SyncRepo(context.Background(), appRoot, installer.SyncOptions{Config: cfg}); err != nil {
+			t.Fatal(err)
+		}
+		monoSecret := "ghp_" + strings.Repeat("M9o8N7o6R5", 4)
+		writeFile(t, filepath.Join(gitRoot, ".env"), "MONO_SECRET="+monoSecret+"\n")
+		writeFile(t, filepath.Join(appRoot, "src", "main.py"), "X = 1\n")
+		runGitTest(t, gitRoot, "init", "-b", "main")
+		runGitTest(t, gitRoot, "config", "user.email", "test@example.com")
+		runGitTest(t, gitRoot, "config", "user.name", "Test Author")
+		runGitTest(t, gitRoot, "add", "-f", ".")
+		runGitTest(t, gitRoot, "commit", "-m", "init monorepo")
+		runGitTest(t, gitRoot, "checkout", "-b", "feat/mono-rename")
+		runGitTest(t, gitRoot, "mv", ".env", "packages/app/config.txt")
+
+		rep, err := PrepareSweep(context.Background(), appRoot, SweepOptions{
+			PreCommit:   true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(monorepo git mv) failed: %v", err)
+		}
+		if rep.OK {
+			t.Fatalf("expected OK=false when monorepo config.txt contains secret")
+		}
+		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
+			t.Errorf("expected secret_scan FAIL in monorepo, got %+v (found=%v)", secChk, ok)
+		}
+		foundCfg := false
+		for _, cf := range rep.ReviewableFiles {
+			if cf.Path == "config.txt" && cf.Status == "A" {
+				foundCfg = true
+			}
+		}
+		if !foundCfg {
+			t.Errorf("expected config.txt as A in ReviewableFiles, got %+v", rep.ReviewableFiles)
+		}
+		if strings.Contains(rep.DiffText, monoSecret) || strings.Contains(rep.BundleMarkdown, monoSecret) {
+			t.Errorf("raw monorepo secret leaked")
+		}
+
+		// Also directly exercise cross-subpath R100 & C100 in parsePreCommitTrackedNameStatusZ.
+		matcher := gitutil.CompileBlockedStagedGlobs([]string{".env", "*.pem"})
+		rawNS := strings.Join([]string{
+			"R100", ".env", "packages/app/config.txt",
+			"C100", "packages/app/src/main.py", ".env",
+			"R100", "packages/app/src/main.py", "packages/app/secret.pem",
+			"",
+		}, "\x00")
+		rev, _, blocked, excl, revGit := parsePreCommitTrackedNameStatusZ(rawNS, "packages/app", nil, matcher, false)
+		if len(rev) != 2 ||
+			rev[0].Status != "A" || rev[0].Path != "config.txt" || rev[0].OldPath != nil ||
+			rev[1].Status != "D" || rev[1].Path != "src/main.py" || rev[1].OldPath != nil {
+			t.Errorf("unexpected cross-boundary parse result: rev=%+v", rev)
+		}
+		if !revGit["packages/app/config.txt"] || !revGit["packages/app/src/main.py"] {
+			t.Errorf("expected reviewable git paths tracked, got %+v", revGit)
+		}
+		if revGit[".env"] || revGit["packages/app/secret.pem"] {
+			t.Errorf("blocked paths must not be in trackedReviewableGitPaths: %+v", revGit)
+		}
+		if !containsString(blocked, ".env") || !containsString(blocked, "secret.pem") {
+			t.Errorf("expected .env and secret.pem in blockedRel, got %+v", blocked)
+		}
+		if !containsString(excl, ".env") || !containsString(excl, "packages/app/secret.pem") || containsString(excl, "packages/app/config.txt") {
+			t.Errorf("unexpected excludedGitPaths: %+v", excl)
+		}
+	})
+}
+
+func TestPrepareSweepPreCommitFailClosedSecondaryGitErrorsAndUnbornPerBranch(t *testing.T) {
+	t.Run("fail_closed_canceled_context", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := PrepareSweep(ctx, repo, SweepOptions{
+			PreCommit:   true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		var spErr *SweepPrepError
+		if !errors.As(err, &spErr) {
+			t.Fatalf("expected SweepPrepError on canceled context, got %v", err)
+		}
+	})
+
+	t.Run("fail_closed_corrupted_staged_blob", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		// Stage an edit and create a divergent worktree edit (MM), then remove the staged blob object
+		// so `git diff --cached --name-status HEAD` succeeds while `git diff --cached --stat HEAD` fails.
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'staged-blob-to-corrupt'\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		stagedOID := runGitTest(t, repo, "rev-parse", ":src/app.py")
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'worktree-different'\n")
+
+		blobPath := filepath.Join(repo, ".git", "objects", stagedOID[:2], stagedOID[2:])
+		if err := os.Chmod(blobPath, 0o644); err != nil {
+			t.Fatalf("chmod blob %s: %v", blobPath, err)
+		}
+		if err := os.Remove(blobPath); err != nil {
+			t.Fatalf("remove blob %s: %v", blobPath, err)
+		}
+
+		_, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:   true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		var spErr *SweepPrepError
+		if !errors.As(err, &spErr) {
+			t.Fatalf("expected fail-closed SweepPrepError when secondary staged git diff fails, got %v", err)
+		}
+		if !strings.Contains(spErr.Error(), "staged pre-commit diff") {
+			t.Errorf("unexpected error detail: %v", spErr)
+		}
+	})
+
+	t.Run("unborn_head_per_branch_findings_dir", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		repo := filepath.Join(tmp, "unborn_per_branch")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Hygiene.MinFreeDiskGB = 0
+		cfg.Bar.RequireTestsDocParity = false
+		cfg.Git.DefaultBranch = "main"
+		cfg.Docs.Findings = "docs/findings"
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.SyncRepo(context.Background(), repo, installer.SyncOptions{Config: cfg}); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repo, "init", "-b", "feat/unborn-ledger")
+		writeFile(t, filepath.Join(repo, "src", "init.go"), "package main\n\nfunc Init() {}\n")
+		runGitTest(t, repo, "add", "src/init.go")
+
+		// 1. Ledger file absent: OK=true, exists=false, per_branch_dir resolved from symbolic-ref.
+		repAbsent, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:   true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(unborn per-branch absent) failed: %v", err)
+		}
+		if !repAbsent.OK {
+			t.Fatalf("expected OK=true on unborn HEAD per-branch dir without ledger, checks=%+v", repAbsent.Checks)
+		}
+		if repAbsent.Branch != "feat/unborn-ledger" {
+			t.Errorf("expected Branch=feat/unborn-ledger, got %q", repAbsent.Branch)
+		}
+		if repAbsent.PriorFindings == nil || repAbsent.PriorFindings.StorageMode != "per_branch_dir" ||
+			repAbsent.PriorFindings.Exists || repAbsent.PriorFindings.File != "docs/findings/feat-unborn-ledger.md" {
+			t.Errorf("unexpected absent PriorFindings: %+v", repAbsent.PriorFindings)
+		}
+
+		// 2. Ledger file present: reads docs/findings/feat-unborn-ledger.md cleanly.
+		ledger := "# Findings\n\n## Active Branch Steps & Kept Findings\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `UB-1` | Keep | Bug | Open | Unborn branch open finding |\n"
+		writeFile(t, filepath.Join(repo, "docs", "findings", "feat-unborn-ledger.md"), ledger)
+
+		repPresent, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:   true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(unborn per-branch present) failed: %v", err)
+		}
+		if !repPresent.OK {
+			t.Fatalf("expected OK=true on unborn HEAD per-branch dir with ledger, checks=%+v", repPresent.Checks)
+		}
+		if repPresent.PriorFindings == nil || !repPresent.PriorFindings.Exists || repPresent.PriorFindings.OpenCount != 1 {
+			t.Errorf("unexpected present PriorFindings: %+v", repPresent.PriorFindings)
+		}
+		if !strings.Contains(repPresent.BundleMarkdown, "`UB-1`") {
+			t.Errorf("expected UB-1 in pre-commit bundle")
+		}
+	})
+}
+
+func TestPrepareSweepPreCommitRenderConfigMatrixAndColonGrepRedaction(t *testing.T) {
+	t.Run("render_light_single_agent_and_no_skills_and_zero_change", func(t *testing.T) {
+		sr := &skills.DiffSkillRouting{
+			OrchestrationMode: "single-agent",
+			Domains:           []skills.DomainSkillMatch{},
+			UnmatchedDomains:  []string{},
+		}
+		mdLightSingle := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:              "project",
+			Profile:           "light",
+			OrchestrationMode: "single-agent",
+			Branch:            "feat/test",
+			BaseRef:           "main",
+			SpecialistRouting: sr,
+		})
+		if !strings.Contains(mdLightSingle, "Light profile (`profile = light`): independent triage is skipped by policy") {
+			t.Errorf("expected light profile skip-triage note for light + single-agent, got:\n%s", mdLightSingle)
+		}
+		if strings.Contains(mdLightSingle, "Single-Agent Triage Hat") {
+			t.Errorf("light + single-agent must NOT emit Single-Agent Triage Hat, got:\n%s", mdLightSingle)
+		}
+
+		mdNoSkills := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:              "project",
+			Profile:           "strict",
+			OrchestrationMode: "single-agent",
+			Branch:            "feat/test",
+			BaseRef:           "main",
+			SpecialistRouting: nil,
+			ZeroChangeExit:    true,
+		})
+		if strings.Contains(mdNoSkills, "## Recommended Specialist Bindings") || strings.Contains(mdNoSkills, "Single-Agent Triage Hat") {
+			t.Errorf("single-agent with nil SpecialistRouting (--no-skills / ZeroChangeExit) must omit Recommended Specialist Bindings:\n%s", mdNoSkills)
+		}
+
+		// End-to-end --no-skills check on single-agent repo.
+		home, repo := initProjectRepo(t, t.TempDir(), func(c *config.Config) {
+			c.OrchestrationMode = "single-agent"
+		})
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'no-skills'\n")
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:     true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(single-agent, --no-skills) failed: %v", err)
+		}
+		if strings.Contains(rep.BundleMarkdown, "## Recommended Specialist Bindings") {
+			t.Errorf("--no-skills in single-agent mode must omit Recommended Specialist Bindings")
+		}
+	})
+
+	t.Run("colon_filename_grep_z_filter", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("colon in filename is not supported on Windows")
+		}
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		colonSecret := "ghp_" + strings.Repeat("C1o2L3o4N5", 4)
+		writeFile(t, filepath.Join(repo, "deploy:prod", ".env"), "COLON_NEEDLE_XYZ="+colonSecret+"\n")
+		writeFile(t, filepath.Join(repo, "src", "mod:v1.go"), "package src\n\nconst COLON_NEEDLE_XYZ = \"ok\"\n")
+		runGitTest(t, repo, "add", "-f", "deploy:prod/.env", "src/mod:v1.go")
+
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:    true,
+			HomeDir:      home,
+			DiskUsageFn:  ampleDisk,
+			GrepPatterns: []string{"COLON_NEEDLE_XYZ"},
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(colon filename grep) failed: %v", err)
+		}
+		var foundSafe bool
+		for _, ref := range rep.InteractionRefs {
+			if ref.Query != "COLON_NEEDLE_XYZ" {
+				continue
+			}
+			for _, m := range ref.Matches {
+				if strings.Contains(m, "deploy:prod/.env") || strings.Contains(m, colonSecret) {
+					t.Errorf("blocked colon-filename leaked into interaction_refs: %q", m)
+				}
+				if strings.HasPrefix(m, "src/mod:v1.go:3:") {
+					foundSafe = true
+				}
+			}
+		}
+		if !foundSafe {
+			t.Errorf("expected non-blocked colon filename src/mod:v1.go:3: in interaction_refs, got %+v", rep.InteractionRefs)
+		}
+	})
+
+	t.Run("complete_secret_redaction_query_prior_findings_and_check_details", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		grepSecret := "ghp_" + strings.Repeat("G1r2E3p4Q5", 4)
+		idSecret := "ghp_" + strings.Repeat("I2d3F4i5N6", 4)
+		triageSecret := "ghp_" + strings.Repeat("T3r4I5a6G7", 4)
+		barSecret := "ghp_" + strings.Repeat("B4a5R6f7I8", 4)
+		statusSecret := "ghp_" + strings.Repeat("S5t6A7t8U9", 4)
+		checkSecret := "ghp_" + strings.Repeat("C6h7E8c9K0", 4)
+
+		ledgerDoc := "# Findings\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `" + idSecret + "` | " + triageSecret + " | " + barSecret + " | " + statusSecret + " | Summary note |\n\n" +
+			"## Dropped Findings\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `" + idSecret + "` | Dropped | Bug | Dropped | - |\n"
+		writeFile(t, filepath.Join(repo, "docs", "findings.md"), ledgerDoc)
+		runGitTest(t, repo, "add", "docs/findings.md")
+		runGitTest(t, repo, "commit", "-m", "record secret-bearing findings fixture")
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'updated'\n")
+
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:    true,
+			HomeDir:      home,
+			DiskUsageFn:  ampleDisk,
+			GrepPatterns: []string{grepSecret},
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(secret redaction) failed: %v", err)
+		}
+
+		// Also inject a synthetic check detail secret and verify all JSON & Markdown renderers redact it.
+		rep.Checks = append(rep.Checks, checks.CheckResult{
+			Name:   "synthetic_check",
+			Status: checks.StatusWarn,
+			Detail: "leaked detail " + checkSecret,
+		})
+		jsonBytes, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("marshal sweep-prep json: %v", err)
+		}
+		handoffMD := RenderHandoffBundle(HandoffRenderInput{
+			Mode:            "project",
+			Branch:          "feat/test",
+			BaseRef:         "main",
+			BaseSHA:         strings.Repeat("a", 40),
+			HeadSHA:         strings.Repeat("b", 40),
+			Checks:          rep.Checks,
+			InteractionRefs: []InteractionRef{{Query: grepSecret, Source: "grep", Matches: []string{}}},
+		})
+		preCommitMD := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:            "project",
+			Profile:         "strict",
+			Branch:          "feat/test",
+			BaseRef:         "main",
+			Checks:          rep.Checks,
+			InteractionRefs: []InteractionRef{{Query: grepSecret, Source: "grep", Matches: []string{}}},
+			PriorFindings: &PreCommitPriorFindings{
+				Exists:             true,
+				StorageMode:        "single_file",
+				MissingDropReasons: []string{idSecret},
+				Items: []findings.FindingItem{{
+					ID:       idSecret,
+					Triage:   triageSecret,
+					Bar:      barSecret,
+					Status:   statusSecret,
+					Summary:  "safe",
+					Category: "active",
+				}},
+			},
+		})
+		baseRep := &BaselineSweepReport{
+			Mode:   "project",
+			Branch: "feat/test",
+			Checks: rep.Checks,
+		}
+		baseJSONBytes, err := json.Marshal(baseRep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("marshal baseline json: %v", err)
+		}
+		baseMD := RenderBaselineBundle(BaselineRenderInput{
+			Mode:   "project",
+			Branch: "feat/test",
+			Checks: rep.Checks,
+		})
+
+		allOutputs := []struct {
+			name string
+			body string
+		}{
+			{"report_bundle", rep.BundleMarkdown},
+			{"report_json", string(jsonBytes)},
+			{"handoff_md", handoffMD},
+			{"precommit_md", preCommitMD},
+			{"baseline_json", string(baseJSONBytes)},
+			{"baseline_md", baseMD},
+		}
+		secrets := []string{
+			grepSecret, "G1r2E3p4Q5",
+			idSecret, "I2d3F4i5N6",
+			triageSecret, "T3r4I5a6G7",
+			barSecret, "B4a5R6f7I8",
+			statusSecret, "S5t6A7t8U9",
+			checkSecret, "C6h7E8c9K0",
+		}
+		for _, out := range allOutputs {
+			for _, sec := range secrets {
+				if strings.Contains(out.body, sec) {
+					t.Errorf("secret %q leaked in %s", sec, out.name)
+				}
+			}
 		}
 	})
 }

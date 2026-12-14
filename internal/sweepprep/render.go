@@ -356,7 +356,7 @@ func RenderHandoffBundle(in HandoffRenderInput) string {
 				"| %s | %s | %s |",
 				escapeMDCell(chk.Status),
 				escapeMDCell(renderInlineCode(chk.Name)),
-				escapeMDCell(chk.Detail),
+				escapeMDCell(prescreens.RedactSecretsInText(chk.Detail)),
 			))
 		}
 	}
@@ -528,7 +528,7 @@ func RenderHandoffBundle(in HandoffRenderInput) string {
 				truncNote = " _(truncated)_"
 			}
 			lines = append(lines,
-				fmt.Sprintf("### %s (%s)%s", renderInlineCode(ref.Query), sanitizeInlineControlChars(ref.Source), truncNote),
+				fmt.Sprintf("### %s (%s)%s", renderInlineCode(prescreens.RedactSecretsInText(ref.Query)), sanitizeInlineControlChars(ref.Source), truncNote),
 				"",
 			)
 			if len(ref.Matches) > 0 {
@@ -677,7 +677,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 				"| %s | %s | %s |",
 				escapeMDCell(chk.Status),
 				escapeMDCell(renderInlineCode(chk.Name)),
-				escapeMDCell(chk.Detail),
+				escapeMDCell(prescreens.RedactSecretsInText(chk.Detail)),
 			))
 		}
 	}
@@ -912,7 +912,7 @@ func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string) []st
 	if len(pf.MissingDropReasons) > 0 {
 		idParts := make([]string, len(pf.MissingDropReasons))
 		for i, id := range pf.MissingDropReasons {
-			idParts[i] = renderInlineCode(id)
+			idParts[i] = renderInlineCode(prescreens.RedactSecretsInText(id))
 		}
 		out = append(out, fmt.Sprintf(
 			"- **Missing Drop Reasons:** Dropped finding(s) missing required drop reason: %s",
@@ -936,8 +936,8 @@ func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string) []st
 		"| ID | Category | Triage | Status | Summary |",
 		"| --- | --- | --- | --- | --- |",
 	)
-	for _, item := range pf.Items {
-		safeSummary := prescreens.RedactSecretsInText(item.Summary)
+	for _, rawItem := range pf.Items {
+		item := redactFindingItem(rawItem)
 		triageCell := item.Triage
 		if triageCell == "" {
 			triageCell = "-"
@@ -950,7 +950,7 @@ func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string) []st
 			escapeMDCell(renderInlineCode(item.Category)),
 			escapeMDCell(triageCell),
 			escapeMDCell(renderInlineCode(item.Status)),
-			escapeMDCell(safeSummary),
+			escapeMDCell(item.Summary),
 		))
 	}
 	return out
@@ -1128,22 +1128,20 @@ func RenderPreCommitBundle(in PreCommitRenderInput) string {
 		}
 	}
 
-	if in.SpecialistRouting != nil || orchMode == "single-agent" {
+	if in.SpecialistRouting != nil {
 		lines = append(lines, "", "## Recommended Specialist Bindings", "")
-		if orchMode == "single-agent" {
-			lines = append(lines,
-				"- **Single-Agent Triage Hat:** `orchestration_mode = single-agent` — perform pre-commit fix-verification triage sequentially against the Prior Findings Regression Checklist without subagent delegation.",
-				"",
-			)
-		} else if in.Profile == "light" {
+		if in.Profile == "light" {
 			lines = append(lines,
 				"_Light profile (`profile = light`): independent triage is skipped by policy; specialist bindings below remain available for review._",
 				"",
 			)
+		} else if orchMode == "single-agent" {
+			lines = append(lines,
+				"- **Single-Agent Triage Hat:** `orchestration_mode = single-agent` — perform pre-commit fix-verification triage sequentially against the Prior Findings Regression Checklist without subagent delegation.",
+				"",
+			)
 		}
-		if in.SpecialistRouting != nil {
-			lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
-		}
+		lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
 	}
 
 	if in.TestResult != nil {
@@ -1216,7 +1214,7 @@ func RenderPreCommitBundle(in PreCommitRenderInput) string {
 				truncNote = " _(truncated)_"
 			}
 			lines = append(lines,
-				fmt.Sprintf("### %s (%s)%s", renderInlineCode(ref.Query), sanitizeInlineControlChars(ref.Source), truncNote),
+				fmt.Sprintf("### %s (%s)%s", renderInlineCode(prescreens.RedactSecretsInText(ref.Query)), sanitizeInlineControlChars(ref.Source), truncNote),
 				"",
 			)
 			if len(ref.Matches) > 0 {

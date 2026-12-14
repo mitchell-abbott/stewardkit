@@ -2252,3 +2252,38 @@ func TestListNitsGlobalModesExcludedOverrideAndSymlinkRefusal(t *testing.T) {
 		t.Fatalf("expected symlink refusal for symlinked external state dir, got %v", err)
 	}
 }
+
+func TestDetectCurrentGitBranchUnbornHead(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Unborn HEAD (initialized repo with no commits yet) resolves via symbolic-ref fallback.
+	unbornDir := t.TempDir()
+	cmd := exec.Command("git", "init", "-b", "feat/unborn-branch")
+	cmd.Dir = unbornDir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init -b feat/unborn-branch failed: %v\n%s", err, string(out))
+	}
+	if got := DetectCurrentGitBranch(ctx, unbornDir); got != "feat/unborn-branch" {
+		t.Fatalf("DetectCurrentGitBranch(unborn HEAD) = %q, want %q", got, "feat/unborn-branch")
+	}
+
+	// 2. Detached HEAD still returns "".
+	detachedDir := t.TempDir()
+	initGitRepo(t, detachedDir, "main")
+	detachCmd := exec.Command("git", "checkout", "--detach", "HEAD")
+	detachCmd.Dir = detachedDir
+	detachCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if out, err := detachCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git checkout --detach HEAD failed: %v\n%s", err, string(out))
+	}
+	if got := DetectCurrentGitBranch(ctx, detachedDir); got != "" {
+		t.Fatalf("DetectCurrentGitBranch(detached HEAD) = %q, want empty string", got)
+	}
+
+	// 3. Non-git directory still returns "".
+	nonGitDir := t.TempDir()
+	if got := DetectCurrentGitBranch(ctx, nonGitDir); got != "" {
+		t.Fatalf("DetectCurrentGitBranch(non-git) = %q, want empty string", got)
+	}
+}

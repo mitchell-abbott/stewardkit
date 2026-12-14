@@ -147,7 +147,7 @@ type TestRunResult struct {
 type PreCommitPriorFindings struct {
 	Exists                  bool                   `json:"exists"`
 	StorageMode             string                 `json:"storage_mode"`
-	File                    string                 `json:"file,omitempty"`
+	File                    string                 `json:"file"`
 	OpenCount               int                    `json:"open_count"`
 	ClosedCount             int                    `json:"closed_count"`
 	OpenFollowupCount       int                    `json:"open_followup_count"`
@@ -267,7 +267,10 @@ type SweepPrepJSONPayload struct {
 func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 	dirtyOut := nonNilStrings(r.DirtyFiles)
 	checksOut := make([]checks.CheckResult, len(r.Checks))
-	copy(checksOut, r.Checks)
+	for i, c := range r.Checks {
+		c.Detail = prescreens.RedactSecretsInText(c.Detail)
+		checksOut[i] = c
+	}
 
 	revOut := make([]ChangedFileJSON, len(r.ReviewableFiles))
 	for i, cf := range r.ReviewableFiles {
@@ -289,7 +292,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 			matches[j] = prescreens.RedactSecretsInText(m)
 		}
 		refsOut[i] = InteractionRef{
-			Query:     ref.Query,
+			Query:     prescreens.RedactSecretsInText(ref.Query),
 			Source:    ref.Source,
 			Matches:   matches,
 			Truncated: ref.Truncated,
@@ -358,14 +361,31 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 	}
 }
 
+func redactFindingItem(item findings.FindingItem) findings.FindingItem {
+	item.ID = prescreens.RedactSecretsInText(item.ID)
+	item.Triage = prescreens.RedactSecretsInText(item.Triage)
+	item.Bar = prescreens.RedactSecretsInText(item.Bar)
+	item.Status = prescreens.RedactSecretsInText(item.Status)
+	item.Summary = prescreens.RedactSecretsInText(item.Summary)
+	item.Category = prescreens.RedactSecretsInText(item.Category)
+	return item
+}
+
+func redactStringSlice(src []string) []string {
+	out := make([]string, len(src))
+	for i, s := range src {
+		out[i] = prescreens.RedactSecretsInText(s)
+	}
+	return out
+}
+
 func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFindings {
 	if src == nil {
 		return nil
 	}
 	items := make([]findings.FindingItem, len(src.Items))
 	for i, item := range src.Items {
-		item.Summary = prescreens.RedactSecretsInText(item.Summary)
-		items[i] = item
+		items[i] = redactFindingItem(item)
 	}
 	return &PreCommitPriorFindings{
 		Exists:                  src.Exists,
@@ -376,7 +396,7 @@ func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFin
 		OpenFollowupCount:       src.OpenFollowupCount,
 		DroppedCount:            src.DroppedCount,
 		FollowupCheckinRequired: src.FollowupCheckinRequired,
-		MissingDropReasons:      nonNilStrings(src.MissingDropReasons),
+		MissingDropReasons:      redactStringSlice(src.MissingDropReasons),
 		Items:                   items,
 	}
 }
@@ -960,6 +980,18 @@ func collectInteractionRefs(
 	)
 }
 
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func collectInteractionRefsWithFilter(
 	ctx context.Context,
 	gitToplevel string,
@@ -1009,6 +1041,8 @@ func collectInteractionRefsWithFilter(
 		return []InteractionRef{}, nil
 	}
 
+	blockedMatcher := gitutil.CompileBlockedStagedGlobs(blockedGlobs)
+
 	refs := make([]InteractionRef, 0)
 	remainingBytes := maxInteractionRefBytes
 	headPrefix := ""
@@ -1018,12 +1052,13 @@ func collectInteractionRefsWithFilter(
 	perFileCap := fmt.Sprintf("%d", maxGrepLinesPerQuery+1)
 
 	for _, q := range queries {
+		safeQuery := prescreens.RedactSecretsInText(q.pattern)
 		if remainingBytes <= 0 {
 			if q.source == "auto-symbol" {
 				break
 			}
 			refs = append(refs, InteractionRef{
-				Query:     q.pattern,
+				Query:     safeQuery,
 				Source:    q.source,
 				Matches:   []string{},
 				Truncated: true,
@@ -1041,6 +1076,7 @@ func collectInteractionRefsWithFilter(
 			"-n",
 			"-I",
 			"-F",
+			"-z",
 			"--no-color",
 			"-m", perFileCap,
 			"-e", q.pattern,
@@ -1058,14 +1094,14 @@ func collectInteractionRefsWithFilter(
 		if pipeErr != nil {
 			cancel()
 			if q.source == "grep" {
-				refs = append(refs, InteractionRef{Query: q.pattern, Source: q.source, Matches: []string{}})
+				refs = append(refs, InteractionRef{Query: safeQuery, Source: q.source, Matches: []string{}})
 			}
 			continue
 		}
 		if startErr := cmd.Start(); startErr != nil {
 			cancel()
 			if q.source == "grep" {
-				refs = append(refs, InteractionRef{Query: q.pattern, Source: q.source, Matches: []string{}})
+				refs = append(refs, InteractionRef{Query: safeQuery, Source: q.source, Matches: []string{}})
 			}
 			continue
 		}
@@ -1073,6 +1109,12 @@ func collectInteractionRefsWithFilter(
 		matchedLines := make([]string, 0)
 		truncated := false
 		stoppedEarly := false
+		var (
+			lastGitPath  string
+			lastRel      string
+			lastAllowed  bool
+			lastHasCache bool
+		)
 
 		reader := bufio.NewReaderSize(stdout, maxGrepRawLineBytes)
 		for {
@@ -1086,24 +1128,34 @@ func collectInteractionRefsWithFilter(
 				cleaned = cleaned[len(headPrefix):]
 			}
 
-			var displayLine string
-			if idx := strings.IndexByte(cleaned, ':'); idx >= 0 {
-				gitPath := cleaned[:idx]
-				rest := cleaned[idx+1:]
-				rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-				if !inside {
-					continue
-				}
-				if len(blockedGlobs) > 0 && isPathBlocked(rel, gitPath, blockedGlobs) {
-					continue
-				}
-				if q.source == "auto-symbol" && prescreens.IsPathExempt(rel, exemptPatterns) {
-					continue
-				}
-				displayLine = rel + ":" + rest
-			} else {
-				displayLine = cleaned
+			idx := strings.IndexByte(cleaned, 0)
+			if idx < 0 {
+				continue
 			}
+			gitPath := cleaned[:idx]
+			rest := cleaned[idx+1:]
+			if nulIdx := strings.IndexByte(rest, 0); nulIdx >= 0 && isASCIIDigits(rest[:nulIdx]) {
+				rest = rest[:nulIdx] + ":" + rest[nulIdx+1:]
+			}
+
+			if !lastHasCache || gitPath != lastGitPath {
+				rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+				relArg := ""
+				if inside {
+					relArg = rel
+				}
+				allowed := inside &&
+					!isPathBlocked(relArg, gitPath, blockedMatcher) &&
+					!(q.source == "auto-symbol" && prescreens.IsPathExempt(rel, exemptPatterns))
+				lastGitPath = gitPath
+				lastRel = rel
+				lastAllowed = allowed
+				lastHasCache = true
+			}
+			if !lastAllowed {
+				continue
+			}
+			displayLine := lastRel + ":" + rest
 
 			displayLine = prescreens.RedactSecretsInText(displayLine)
 			truncStr, wasOver := truncateRunes(displayLine, maxGrepLineChars)
@@ -1148,7 +1200,7 @@ func collectInteractionRefsWithFilter(
 			if exitCode != 0 && exitCode != 1 {
 				if q.source == "grep" {
 					refs = append(refs, InteractionRef{
-						Query:     q.pattern,
+						Query:     safeQuery,
 						Source:    q.source,
 						Matches:   []string{},
 						Truncated: false,
@@ -1161,7 +1213,7 @@ func collectInteractionRefsWithFilter(
 
 		if q.source == "grep" || len(matchedLines) > 0 || timedOut {
 			refs = append(refs, InteractionRef{
-				Query:     q.pattern,
+				Query:     safeQuery,
 				Source:    q.source,
 				Matches:   matchedLines,
 				Truncated: truncated,
@@ -2325,7 +2377,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		repoSubpath,
 		exemptPatterns,
 		caseInsensitive,
-		diffText,
+		prescreens.RedactSecretsInText(diffText),
 		opts.GrepPatterns,
 		autoRefs,
 	)

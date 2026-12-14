@@ -33,14 +33,14 @@ type preCommitPathEntry struct {
 	gitPath string
 }
 
-func isPathBlocked(rel, gitPath string, patterns []string) bool {
-	if len(patterns) == 0 {
+func isPathBlocked(rel, gitPath string, matcher *gitutil.BlockedGlobMatcher) bool {
+	if matcher == nil {
 		return false
 	}
-	if rel != "" && gitutil.MatchesBlockedStagedGlob(rel, patterns) {
+	if rel != "" && matcher.Match(rel) {
 		return true
 	}
-	if gitPath != "" && gitPath != rel && gitutil.MatchesBlockedStagedGlob(gitPath, patterns) {
+	if gitPath != "" && gitPath != rel && matcher.Match(gitPath) {
 		return true
 	}
 	return false
@@ -79,12 +79,35 @@ func parsePorcelainUntrackedEntries(raw, repoSubpath string, caseInsensitive boo
 
 func parsePorcelainDivergentEntries(
 	raw, repoSubpath string,
-	exemptPatterns, blockedGlobs []string,
+	exemptPatterns []string,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
 	caseInsensitive bool,
 ) []preCommitPathEntry {
 	tokens := strings.Split(raw, "\x00")
 	entries := make([]preCommitPathEntry, 0)
 	seenGit := make(map[string]bool)
+	addIfReviewable := func(gitPath string) {
+		if gitPath == "" || seenGit[gitPath] {
+			return
+		}
+		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		relArg := ""
+		if inside {
+			relArg = rel
+		}
+		if isPathBlocked(relArg, gitPath, blockedMatcher) {
+			return
+		}
+		if !inside || rel == "" || rel == "." {
+			return
+		}
+		if prescreens.IsPathExempt(rel, exemptPatterns) {
+			return
+		}
+		seenGit[gitPath] = true
+		entries = append(entries, preCommitPathEntry{rel: rel, gitPath: gitPath})
+	}
+
 	idx := 0
 	total := len(tokens)
 	for idx < total {
@@ -95,33 +118,79 @@ func parsePorcelainDivergentEntries(
 		}
 		xy := entry[:2]
 		gitPath := entry[3:]
-		if strings.ContainsAny(xy, "RC") && idx < total {
+		var oldGitPath string
+		isRenameOrCopy := strings.ContainsAny(xy, "RC")
+		if isRenameOrCopy && idx < total {
+			oldGitPath = tokens[idx]
 			idx++
 		}
 		x, y := xy[0], xy[1]
-		if x == '?' || x == '!' || y == ' ' {
+		if x == ' ' || x == '?' || x == '!' || y == ' ' {
 			continue
 		}
-		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-		if !inside || rel == "" || rel == "." {
-			continue
-		}
-		if isPathBlocked(rel, gitPath, blockedGlobs) || prescreens.IsPathExempt(rel, exemptPatterns) {
-			continue
-		}
-		if !seenGit[gitPath] {
-			seenGit[gitPath] = true
-			entries = append(entries, preCommitPathEntry{rel: rel, gitPath: gitPath})
+		addIfReviewable(gitPath)
+		if isRenameOrCopy && oldGitPath != "" {
+			addIfReviewable(oldGitPath)
 		}
 	}
 	return entries
+}
+
+func parsePorcelainDivergentGitPaths(
+	raw, repoSubpath string,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
+	caseInsensitive bool,
+) map[string]bool {
+	tokens := strings.Split(raw, "\x00")
+	divergent := make(map[string]bool)
+	recordIfNotBlocked := func(gitPath string) {
+		if gitPath == "" || divergent[gitPath] {
+			return
+		}
+		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		relArg := ""
+		if inside {
+			relArg = rel
+		}
+		if isPathBlocked(relArg, gitPath, blockedMatcher) {
+			return
+		}
+		divergent[gitPath] = true
+	}
+
+	idx := 0
+	total := len(tokens)
+	for idx < total {
+		entry := tokens[idx]
+		idx++
+		if len(entry) < 4 {
+			continue
+		}
+		xy := entry[:2]
+		gitPath := entry[3:]
+		var oldGitPath string
+		isRenameOrCopy := strings.ContainsAny(xy, "RC")
+		if isRenameOrCopy && idx < total {
+			oldGitPath = tokens[idx]
+			idx++
+		}
+		x, y := xy[0], xy[1]
+		if x == ' ' || x == '?' || x == '!' || y == ' ' {
+			continue
+		}
+		recordIfNotBlocked(gitPath)
+		if isRenameOrCopy && oldGitPath != "" {
+			recordIfNotBlocked(oldGitPath)
+		}
+	}
+	return divergent
 }
 
 func parsePreCommitTrackedNameStatusZ(
 	raw string,
 	repoSubpath string,
 	exemptPatterns []string,
-	blockedGlobs []string,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
 	caseInsensitive bool,
 ) (reviewable, exempt []ChangedFile, blockedRel []string, excludedGitPaths []string, trackedReviewableGitPaths map[string]bool) {
 	tokens := strings.Split(raw, "\x00")
@@ -133,10 +202,22 @@ func parsePreCommitTrackedNameStatusZ(
 	var blockedGitPaths []string
 	seenBlockedRel := make(map[string]bool)
 
-	recordBlocked := func(rel, gitPath string) {
-		if rel != "" && !seenBlockedRel[rel] {
-			seenBlockedRel[rel] = true
-			blockedRel = append(blockedRel, rel)
+	checkBlocked := func(rel string, inside bool, gitPath string) bool {
+		relArg := ""
+		if inside {
+			relArg = rel
+		}
+		return isPathBlocked(relArg, gitPath, blockedMatcher)
+	}
+
+	recordBlocked := func(rel string, inside bool, gitPath string) {
+		display := rel
+		if !inside || display == "" {
+			display = gitPath
+		}
+		if display != "" && !seenBlockedRel[display] {
+			seenBlockedRel[display] = true
+			blockedRel = append(blockedRel, display)
 		}
 		if gitPath != "" {
 			blockedGitPaths = append(blockedGitPaths, gitPath)
@@ -161,18 +242,35 @@ func parsePreCommitTrackedNameStatusZ(
 			oldRel, oldInside := prescreens.ToRepoRel(oldGit, repoSubpath, caseInsensitive)
 			newRel, newInside := prescreens.ToRepoRel(newGit, repoSubpath, caseInsensitive)
 
-			oldBlocked := oldInside && isPathBlocked(oldRel, oldGit, blockedGlobs)
-			newBlocked := newInside && isPathBlocked(newRel, newGit, blockedGlobs)
-			if oldBlocked || newBlocked {
-				if oldBlocked {
-					recordBlocked(oldRel, oldGit)
-				} else {
-					blockedGitPaths = append(blockedGitPaths, oldGit)
+			oldBlocked := checkBlocked(oldRel, oldInside, oldGit)
+			newBlocked := checkBlocked(newRel, newInside, newGit)
+			switch {
+			case oldBlocked && newBlocked:
+				recordBlocked(oldRel, oldInside, oldGit)
+				recordBlocked(newRel, newInside, newGit)
+				continue
+			case oldBlocked && !newBlocked:
+				recordBlocked(oldRel, oldInside, oldGit)
+				if newInside {
+					if prescreens.IsPathExempt(newRel, exemptPatterns) {
+						exempt = append(exempt, ChangedFile{Status: "A", Path: newRel, OldPath: nil, Exempt: true})
+						exemptGitCandidates = append(exemptGitCandidates, newGit)
+					} else {
+						reviewable = append(reviewable, ChangedFile{Status: "A", Path: newRel, OldPath: nil, Exempt: false})
+						trackedReviewableGitPaths[newGit] = true
+					}
 				}
-				if newBlocked {
-					recordBlocked(newRel, newGit)
-				} else {
-					blockedGitPaths = append(blockedGitPaths, newGit)
+				continue
+			case !oldBlocked && newBlocked:
+				recordBlocked(newRel, newInside, newGit)
+				if status[0] == 'R' && oldInside {
+					if prescreens.IsPathExempt(oldRel, exemptPatterns) {
+						exempt = append(exempt, ChangedFile{Status: "D", Path: oldRel, OldPath: nil, Exempt: true})
+						exemptGitCandidates = append(exemptGitCandidates, oldGit)
+					} else {
+						reviewable = append(reviewable, ChangedFile{Status: "D", Path: oldRel, OldPath: nil, Exempt: false})
+						trackedReviewableGitPaths[oldGit] = true
+					}
 				}
 				continue
 			}
@@ -197,8 +295,8 @@ func parsePreCommitTrackedNameStatusZ(
 			gitPath := tokens[idx]
 			idx++
 			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-			if inside && isPathBlocked(rel, gitPath, blockedGlobs) {
-				recordBlocked(rel, gitPath)
+			if checkBlocked(rel, inside, gitPath) {
+				recordBlocked(rel, inside, gitPath)
 				continue
 			}
 			isExempt := inside && prescreens.IsPathExempt(rel, exemptPatterns)
@@ -482,11 +580,17 @@ func loadPriorFindingsForPreCommit(
 	ctx context.Context,
 	root string,
 	resolvedHome string,
+	branch string,
 ) (*PreCommitPriorFindings, string, checks.CheckResult) {
-	listRes, err := findings.ListFindings(ctx, root, findings.ListOptions{
+	listOpts := findings.ListOptions{
 		StatusFilter: "all",
 		HomeDir:      resolvedHome,
-	})
+	}
+	if branch != "" && branch != "HEAD" {
+		b := branch
+		listOpts.Branch = &b
+	}
+	listRes, err := findings.ListFindings(ctx, root, listOpts)
 	if err != nil {
 		safeErr := prescreens.SanitizeSubprocessErrorText(err.Error())
 		return &PreCommitPriorFindings{
@@ -504,8 +608,7 @@ func loadPriorFindingsForPreCommit(
 
 	items := make([]findings.FindingItem, len(listRes.Items))
 	for i, item := range listRes.Items {
-		item.Summary = prescreens.RedactSecretsInText(item.Summary)
-		items[i] = item
+		items[i] = redactFindingItem(item)
 	}
 	pf := &PreCommitPriorFindings{
 		Exists:                  listRes.Exists,
@@ -516,7 +619,7 @@ func loadPriorFindingsForPreCommit(
 		OpenFollowupCount:       listRes.OpenFollowupCount,
 		DroppedCount:            listRes.DroppedCount,
 		FollowupCheckinRequired: listRes.FollowupCheckinRequired,
-		MissingDropReasons:      nonNilStrings(listRes.MissingDropReasons),
+		MissingDropReasons:      redactStringSlice(listRes.MissingDropReasons),
 		Items:                   items,
 	}
 
@@ -745,7 +848,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		}
 	}
 
-	priorFindings, priorFindingsErrNote, priorCheck := loadPriorFindingsForPreCommit(ctx, root, resolvedHome)
+	priorFindings, priorFindingsErrNote, priorCheck := loadPriorFindingsForPreCommit(ctx, root, resolvedHome, branch)
 	if !opts.SkipChecks || priorCheck.Status == checks.StatusFail {
 		checkList = append(checkList, priorCheck)
 	}
@@ -766,6 +869,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		exemptPatterns = prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
 	}
 	blockedGlobs := cfg.Git.BlockedStagedGlobs
+	blockedMatcher := gitutil.CompileBlockedStagedGlobs(blockedGlobs)
 
 	// 1. Collect tracked uncommitted changes (HEAD -> working tree, or --cached on unborn HEAD).
 	trackedNSArgs := []string{
@@ -795,13 +899,18 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		nsRes.Stdout,
 		repoSubpath,
 		exemptPatterns,
-		blockedGlobs,
+		blockedMatcher,
 		caseInsensitive,
 	)
+	seenBlocked := make(map[string]bool, len(blockedFiles))
+	for _, bp := range blockedFiles {
+		seenBlocked[bp] = true
+	}
 	hasTrackedReviewable := len(reviewableFiles) > 0
 
-	// Check for staged-only changes reverted in working tree (index != HEAD, worktree == HEAD).
-	var stagedOnlyReviewableGitPaths []string
+	// Check for staged-only changes reverted in working tree (index != HEAD, worktree == HEAD)
+	// and partially staged divergent entries (MM/AM/RM/CM/MD where index != worktree).
+	var stagedDiffGitPaths []string
 	if hasHead {
 		cachedNSRes, cachedNSErr := gitutil.RunGit(
 			ctx,
@@ -818,12 +927,24 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 			"--",
 			scope,
 		)
-		if cachedNSErr == nil && cachedNSRes.Stdout != "" {
+		if cachedNSErr != nil {
+			return nil, &SweepPrepError{
+				Msg: fmt.Sprintf("unable to list staged uncommitted changed files: %s", gitErrDetail(cachedNSRes, cachedNSErr)),
+				Err: cachedNSErr,
+			}
+		}
+		if cachedNSRes.Stdout != "" {
 			cRev, cEx, cBlocked, _, cRevGit := parsePreCommitTrackedNameStatusZ(
 				cachedNSRes.Stdout,
 				repoSubpath,
 				exemptPatterns,
-				blockedGlobs,
+				blockedMatcher,
+				caseInsensitive,
+			)
+			divergentGit := parsePorcelainDivergentGitPaths(
+				statusRes.Stdout,
+				repoSubpath,
+				blockedMatcher,
 				caseInsensitive,
 			)
 			seenRevPath := make(map[string]bool, len(reviewableFiles))
@@ -837,11 +958,11 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 				}
 			}
 			for gp := range cRevGit {
-				if !trackedReviewableGitPaths[gp] {
-					stagedOnlyReviewableGitPaths = append(stagedOnlyReviewableGitPaths, gp)
+				if !trackedReviewableGitPaths[gp] || divergentGit[gp] {
+					stagedDiffGitPaths = append(stagedDiffGitPaths, gp)
 				}
 			}
-			sort.Strings(stagedOnlyReviewableGitPaths)
+			sort.Strings(stagedDiffGitPaths)
 
 			seenExPath := make(map[string]bool, len(exemptFiles))
 			for _, cf := range exemptFiles {
@@ -854,7 +975,8 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 				}
 			}
 			for _, bp := range cBlocked {
-				if !containsString(blockedFiles, bp) {
+				if !seenBlocked[bp] {
+					seenBlocked[bp] = true
 					blockedFiles = append(blockedFiles, bp)
 				}
 			}
@@ -865,8 +987,9 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	untrackedAll := parsePorcelainUntrackedEntries(statusRes.Stdout, repoSubpath, caseInsensitive)
 	untrackedReviewable := make([]preCommitPathEntry, 0, len(untrackedAll))
 	for _, item := range untrackedAll {
-		if isPathBlocked(item.rel, item.gitPath, blockedGlobs) {
-			if !containsString(blockedFiles, item.rel) {
+		if isPathBlocked(item.rel, item.gitPath, blockedMatcher) {
+			if !seenBlocked[item.rel] {
+				seenBlocked[item.rel] = true
 				blockedFiles = append(blockedFiles, item.rel)
 			}
 			continue
@@ -962,7 +1085,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 
 			// On unborn HEAD, also include unstaged edits on top of staged files.
 			if !hasHead {
-				divergent := parsePorcelainDivergentEntries(statusRes.Stdout, repoSubpath, exemptPatterns, blockedGlobs, caseInsensitive)
+				divergent := parsePorcelainDivergentEntries(statusRes.Stdout, repoSubpath, exemptPatterns, blockedMatcher, caseInsensitive)
 				if len(divergent) > 0 {
 					divArgs := []string{
 						"-c", "core.quotepath=false",
@@ -977,7 +1100,14 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 					for _, d := range divergent {
 						divArgs = append(divArgs, ":(literal)"+d.gitPath)
 					}
-					if divRes, divErr := gitutil.RunGit(ctx, gitToplevel, divArgs...); divErr == nil && divRes.Stdout != "" {
+					divRes, divErr := gitutil.RunGit(ctx, gitToplevel, divArgs...)
+					if divErr != nil {
+						return nil, &SweepPrepError{
+							Msg: fmt.Sprintf("unable to generate pre-commit unstaged diff on unborn HEAD: %s", gitErrDetail(divRes, divErr)),
+							Err: divErr,
+						}
+					}
+					if divRes.Stdout != "" {
 						if diffBuilder.Len() > 0 && !strings.HasSuffix(diffBuilder.String(), "\n") {
 							diffBuilder.WriteByte('\n')
 						}
@@ -987,7 +1117,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 			}
 		}
 
-		if len(stagedOnlyReviewableGitPaths) > 0 {
+		if len(stagedDiffGitPaths) > 0 {
 			stStatArgs := []string{
 				"-c", "core.quotepath=false",
 				"diff",
@@ -1011,19 +1141,32 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 				"HEAD",
 				"--",
 			}
-			for _, gp := range stagedOnlyReviewableGitPaths {
+			for _, gp := range stagedDiffGitPaths {
 				stStatArgs = append(stStatArgs, ":(literal)"+gp)
 				stDiffArgs = append(stDiffArgs, ":(literal)"+gp)
 			}
-			if stStatRes, stStatErr := gitutil.RunGit(ctx, gitToplevel, stStatArgs...); stStatErr == nil {
-				if trimmed := strings.TrimRight(stStatRes.Stdout, "\r\n"); trimmed != "" {
-					statParts = append(statParts, trimmed)
+			stStatRes, stStatErr := gitutil.RunGit(ctx, gitToplevel, stStatArgs...)
+			if stStatErr != nil {
+				return nil, &SweepPrepError{
+					Msg: fmt.Sprintf("unable to generate staged pre-commit diff stat: %s", gitErrDetail(stStatRes, stStatErr)),
+					Err: stStatErr,
 				}
 			}
-			if stDiffRes, stDiffErr := gitutil.RunGit(ctx, gitToplevel, stDiffArgs...); stDiffErr == nil && stDiffRes.Stdout != "" {
+			if trimmed := strings.TrimRight(stStatRes.Stdout, "\r\n"); trimmed != "" {
+				statParts = append(statParts, "# Staged Index Diff (HEAD -> index)\n"+trimmed)
+			}
+			stDiffRes, stDiffErr := gitutil.RunGit(ctx, gitToplevel, stDiffArgs...)
+			if stDiffErr != nil {
+				return nil, &SweepPrepError{
+					Msg: fmt.Sprintf("unable to generate staged pre-commit diff: %s", gitErrDetail(stDiffRes, stDiffErr)),
+					Err: stDiffErr,
+				}
+			}
+			if stDiffRes.Stdout != "" {
 				if diffBuilder.Len() > 0 && !strings.HasSuffix(diffBuilder.String(), "\n") {
 					diffBuilder.WriteByte('\n')
 				}
+				diffBuilder.WriteString("# Staged Index Diff (HEAD -> index)\n")
 				diffBuilder.WriteString(stDiffRes.Stdout)
 			}
 		}
@@ -1143,6 +1286,11 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		}
 	}
 
+	// Unconditionally redact matched secrets across stat and diff before symbol extraction & rendering.
+	redactedDiffStat := prescreens.RedactSecretsInText(rawDiffStat)
+	redactedDiffText := prescreens.RedactSecretsInText(rawDiffText)
+	diffBytes := len(redactedDiffText)
+
 	// Collect bounded working-tree interaction refs (skipping blocked globs and redacting secrets).
 	interactionRefs, err := collectInteractionRefsWithFilter(
 		ctx,
@@ -1153,7 +1301,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		exemptPatterns,
 		blockedGlobs,
 		caseInsensitive,
-		rawDiffText,
+		redactedDiffText,
 		opts.GrepPatterns,
 		autoRefs,
 	)
@@ -1190,11 +1338,6 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		prioritizeTriageDomain(&routing)
 		specialistRouting = &routing
 	}
-
-	// Unconditionally redact matched secrets across stat, diff, and bundle output.
-	redactedDiffStat := prescreens.RedactSecretsInText(rawDiffStat)
-	redactedDiffText := prescreens.RedactSecretsInText(rawDiffText)
-	diffBytes := len(redactedDiffText)
 
 	bundleMarkdown := RenderPreCommitBundle(PreCommitRenderInput{
 		Mode:                     cfg.Mode,

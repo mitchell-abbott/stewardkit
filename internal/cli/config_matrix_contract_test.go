@@ -2035,7 +2035,8 @@ min_free_disk_gb = 0.0
 		t.Fatal(err)
 	}
 	disSPF := disS["prior_findings"].(map[string]any)
-	if disS["ok"] != true || disSPF["storage_mode"] != "disabled" || disSPF["exists"] != false {
+	disFileVal, disHasFile := disSPF["file"]
+	if disS["ok"] != true || disSPF["storage_mode"] != "disabled" || disSPF["exists"] != false || !disHasFile || disFileVal != "" {
 		t.Errorf("disabled sweep-prep --pre-commit mismatch: %v", disS)
 	}
 
@@ -2096,8 +2097,9 @@ min_free_disk_gb = 0.0
 		t.Fatal(err)
 	}
 	gcsPF := gcs["prior_findings"].(map[string]any)
+	gcsFileVal, gcsHasFile := gcsPF["file"]
 	if gcs["ok"] != true || gcs["mode"] != "global" || gcs["pre_commit"] != true ||
-		gcsPF["storage_mode"] != "chat" || gcsPF["exists"] != false {
+		gcsPF["storage_mode"] != "chat" || gcsPF["exists"] != false || !gcsHasFile || gcsFileVal != "" {
 		t.Errorf("global chat sweep-prep --pre-commit mismatch: %v", gcs)
 	}
 

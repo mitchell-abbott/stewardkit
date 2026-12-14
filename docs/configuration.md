@@ -683,14 +683,14 @@ Run pre-sweep verification gates (including folded `check-bar` `protected_files`
 | `--test-cmd <cmd>` | configured `[stewardkit.tests].command` | Explicit test command string (parsed via Windows-portable shell-free argv splitting, executed directly via `os/exec`) overriding `[stewardkit.tests].command`. Requires `--run-tests`. |
 | `--test-timeout <sec>` | `300` | Timeout in seconds for `--run-tests` execution (positive integer). |
 | `--out <file>` | none | Atomically write the rendered Frozen Review Handoff Bundle Markdown to `<file>` (rejects empty/whitespace paths, directories, symlink/junction leaves, symlink loops, and any symlink/junction traversed inside the repo; creates missing parent dirs). |
-| `--skip-checks` | `false` | Skip standard pre-sweep checks (`checks: []` unless `--run-tests` appends `test_suite`) and annotate the bundle. |
+| `--skip-checks` | `false` | Skip standard pre-sweep checks (`checks: []` unless `--run-tests` appends `test_suite` or `--pre-commit` fails `prior_findings`, e.g., on a symlinked or unreadable findings ledger) and annotate the bundle. |
 | `--home <dir>` | current home | Override user home directory for user-config and specialist skill resolution. |
 | `--json` | `false` | Emit structured JSON summary (omits raw `diff_text`, `incremental_diff_text`, and `bundle_markdown`; pass `--out <file>` to write the bundle). |
 
 #### Exit Codes
 
 - **`0`**: All executed pre-sweep checks (including folded Bar gates and opt-in `test_suite`) returned `PASS` or advisory `WARN` and bundle generation succeeded.
-- **`1`**: At least one check returned `FAIL`, or a fatal error occurred (`SweepPrepError`, `ConfigError`, `MarkerError`, invalid/excluded/non-git/unborn-HEAD repo, unresolvable/invalid `--base` or `--prev-sha`, invalid `--grep`/`--test-cmd`/`--test-timeout`, missing test command under `--run-tests`, or unsafe/unwritable `--out`).
+- **`1`**: At least one check returned `FAIL`, or a fatal error occurred (`SweepPrepError`, `ConfigError`, `MarkerError`, invalid/excluded/non-git/unborn-HEAD repo (outside `--pre-commit`), unresolvable/invalid `--base` or `--prev-sha`, invalid `--grep`/`--test-cmd`/`--test-timeout`, missing test command under `--run-tests`, or unsafe/unwritable `--out`).
 
 #### Pre-Sweep Checks (Standard Checks Skipped Under `--skip-checks`)
 

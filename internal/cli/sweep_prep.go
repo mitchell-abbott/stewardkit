@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
 )
 
@@ -130,7 +131,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 
 				bRows := make([][3]string, 0, len(bReport.Checks)+len(bReport.Chunks)+8)
 				for _, c := range bReport.Checks {
-					bRows = append(bRows, [3]string{c.Status, c.Name, c.Detail})
+					bRows = append(bRows, [3]string{c.Status, c.Name, prescreens.RedactSecretsInText(c.Detail)})
 				}
 				bRows = append(bRows,
 					[3]string{"INFO", "branch", fmt.Sprintf("%s (%s mode, baseline)", bReport.Branch, bReport.Mode)},
@@ -244,7 +245,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 
 			rows := make([][3]string, 0, len(report.Checks)+12)
 			for _, c := range report.Checks {
-				rows = append(rows, [3]string{c.Status, c.Name, c.Detail})
+				rows = append(rows, [3]string{c.Status, c.Name, prescreens.RedactSecretsInText(c.Detail)})
 			}
 
 			changesDetail := fmt.Sprintf(

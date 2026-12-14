@@ -868,3 +868,70 @@ func TestStage7SweepPrepPreCommitCLI(t *testing.T) {
 		t.Errorf("excluded mode sweep-prep --pre-commit expected exit 1 excluded JSON error, got code=%d out=%q", code, exclJSON)
 	}
 }
+
+func TestStage7SweepPrepHumanCheckDetailAndQuerySecretRedaction(t *testing.T) {
+	t.Parallel()
+	home := makeTempDirResolved(t)
+	repo := filepath.Join(makeTempDirResolved(t), "precommit_redact_cli_repo")
+	setupProjectGitRepo(t, repo)
+
+	grepSecret := "ghp_" + strings.Repeat("H1u2M3a4N5", 4)
+	dropIDSecret := "ghp_" + strings.Repeat("D6r7O8p9I0", 4)
+
+	findingsDoc := strings.Join([]string{
+		"# Findings",
+		"",
+		"## Dropped Findings",
+		"",
+		"| ID | Triage | Bar | Status | Summary |",
+		"| --- | --- | --- | --- | --- |",
+		"| `" + dropIDSecret + "` | Dropped | Bug | Dropped | - |",
+		"",
+	}, "\n")
+	writeFixtureFile(t, repo, "docs/findings.md", findingsDoc)
+	runGitFixture(t, repo, "add", "docs/findings.md")
+	runGitFixture(t, repo, "commit", "-m", "record dropped finding with secret id")
+	writeFixtureFile(t, repo, "src/app.py", "def add(a: int, b: int) -> int:\n    return a + b + 1\n")
+
+	bundleOut := filepath.Join(makeTempDirResolved(t), "redacted-bundle.md")
+	code, humanOut, errOut := runCLI(t, nil,
+		"sweep-prep", repo,
+		"--pre-commit",
+		"--grep", grepSecret,
+		"--out", bundleOut,
+		"--home", home,
+	)
+	if code != 0 {
+		t.Fatalf("sweep-prep --pre-commit human failed: code=%d out=%s err=%s", code, humanOut, errOut)
+	}
+	code, jsonOut, errOut := runCLI(t, nil,
+		"sweep-prep", repo,
+		"--pre-commit",
+		"--grep", grepSecret,
+		"--home", home,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("sweep-prep --pre-commit --json failed: code=%d out=%s err=%s", code, jsonOut, errOut)
+	}
+	bundleBytes, err := os.ReadFile(bundleOut)
+	if err != nil {
+		t.Fatalf("read bundle: %v", err)
+	}
+
+	outputs := map[string]string{
+		"human":  humanOut,
+		"json":   jsonOut,
+		"bundle": string(bundleBytes),
+	}
+	for label, body := range outputs {
+		for _, frag := range []string{grepSecret, "H1u2M3a4N5", dropIDSecret, "D6r7O8p9I0"} {
+			if strings.Contains(body, frag) {
+				t.Errorf("secret fragment %q leaked in %s output:\n%s", frag, label, body)
+			}
+		}
+	}
+	if !strings.Contains(humanOut, "ghp_***REDACTED***") {
+		t.Errorf("expected redacted drop ID in human check detail:\n%s", humanOut)
+	}
+}

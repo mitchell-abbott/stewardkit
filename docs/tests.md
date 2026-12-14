@@ -105,6 +105,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestStage7NitsListProjectArchiveAndFiltersCLI`: Verifies `nits list` CLI human and JSON outputs, archive inclusion, sorted category breakdowns, status and category filtering, terminal ANSI sanitization, and custom `--nits-dir` overrides in Project Mode.
 - `TestStage7NitsListGlobalExcludedAndErrorsCLI`: Verifies `nits list` CLI behavior across Global chat, Global external, and Excluded modes along with error handling for invalid filters, reserved or invalid categories, escaping `--nits-dir` paths, unknown flags, and nonexistent repositories.
 - `TestStage7SweepPrepPreCommitCLI`: Verifies `sweep-prep --pre-commit` CLI help text, dirty working-tree bundling with prior-findings regression checklists, clean-tree zero-change exits, incompatible-flag rejection, and Excluded Mode fail-closed errors.
+- `TestStage7SweepPrepHumanCheckDetailAndQuerySecretRedaction`: Verifies that `sweep-prep --pre-commit` redacts secrets embedded in `--grep` queries and prior-findings drop IDs across CLI human output, JSON payloads, and written Markdown bundles.
 
 ### internal/config/config_test.go
 
@@ -223,6 +224,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestMatchBlockedStagedGlobs`: Verifies staged-file matching against default and custom blocked globs including negated allowlist rules and last-match-wins ordering.
 - `TestBlockedStagedGlobEdgeCases`: Verifies edge cases in blocked staged glob matching including character classes, escapes, directory anchors, and path separators.
 - `TestBlockedStagedGlobUnclosedBracketStressLinear`: Verifies linear-time glob matching without stalls on adversarial inputs containing unclosed character brackets.
+- `TestBlockedGlobMatcherReuseParity`: Verifies that nil, zero-value, and blank `BlockedGlobMatcher` instances return false, and that repeated forward and reverse matching passes reuse internal buffers without leaking state while maintaining exact parity with `MatchesBlockedStagedGlob` and `MatchBlockedStagedGlobs`.
 
 ### internal/harnesses/harnesses_test.go
 
@@ -276,6 +278,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestStripTrailingLifecycleClausesLinearPerformanceAndCurlyApostrophe`: Verifies linear-time stripping of trailing lifecycle clauses including curly-apostrophe variants.
 - `TestListNitsProjectModeFilteringCountsArchiveAndEdgeCases`: Verifies category validation, resolved-status classification, Project Mode nit listing, status and category filtering, archive inclusion, deterministic sorting, skipping non-table or reserved files, and disabled or missing `docs.nits_dir` handling with non-null JSON collections.
 - `TestListNitsGlobalModesExcludedOverrideAndSymlinkRefusal`: Verifies `ListNits` across Excluded, Global chat, and Global external modes, explicit `--nits-dir` overrides and traversal rejection, and symlink refusal for nits directories, category files, archive paths, and external-state ancestors.
+- `TestDetectCurrentGitBranchUnbornHead`: Verifies that `DetectCurrentGitBranch` resolves branch names on unborn HEAD repositories via symbolic-ref fallback while continuing to return empty strings for detached HEAD and non-git directories.
 
 ### internal/perfspecs/specs_test.go
 
@@ -363,6 +366,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead`: Verifies pre-commit `git_hygiene` failure and non-embedding for staged blocked files, fail-closed handling of symlinked findings ledgers, and staged/untracked diff bundling on unborn HEAD repositories.
 - `TestPrepareSweepPreCommitCleanTreeExemptOnlyAndPrevSHARejection`: Verifies clean-tree and exempt-only zero-change exits in `--pre-commit` mode alongside rejection of combining `--pre-commit` with `--prev-sha`.
 - `TestPrepareSweepPreCommitModesOrchestrationAndLightProfile`: Verifies `--pre-commit` behavior across `single-agent` and `subagents` orchestration modes, Global chat and external modes without project exemptions, Excluded Mode fail-closed rejection, and `light` profile triage skipping with disabled findings.
+- `TestPrepareSweepPreCommitPartiallyStagedDivergentIndexAndAM`: Verifies that `--pre-commit` detects, bundles, and redacts secrets staged in partially staged (`MM`) and newly staged with unstaged edits (`AM`) files even when removed from the working tree.
+- `TestPrepareSweepPreCommitCrossBoundaryBlockedRenameAndMonorepo`: Verifies cross-boundary blocked-to-reviewable and reviewable-to-blocked renames (`git mv`), monorepo subdirectory scoping, and `parsePreCommitTrackedNameStatusZ` classification so blocked files stay excluded while renamed reviewable targets remain scanned and redacted.
+- `TestPrepareSweepPreCommitFailClosedSecondaryGitErrorsAndUnbornPerBranch`: Verifies fail-closed error handling in `--pre-commit` mode on canceled contexts and corrupted staged blobs alongside unborn-HEAD per-branch findings directory resolution for both absent and present ledgers.
+- `TestPrepareSweepPreCommitRenderConfigMatrixAndColonGrepRedaction`: Verifies pre-commit bundle rendering under `light` + `single-agent`, `--no-skills`, and zero-change exits, NUL-delimited `--grep` filtering on filenames containing colons, and complete secret redaction across queries, prior-findings fields, and check details in every Markdown and JSON renderer.
 
 ### internal/templates/templates_test.go
 

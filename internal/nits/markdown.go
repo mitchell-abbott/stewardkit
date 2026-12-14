@@ -322,8 +322,9 @@ func SanitizeMDCellInput(value, fieldName string, required bool) (string, error)
 	return cleaned, nil
 }
 
-// DetectCurrentGitBranch returns the current git branch name, or "" for non-git
-// directories or detached HEAD.
+// DetectCurrentGitBranch returns the current git branch name (including an
+// unborn HEAD before the first commit), or "" for non-git directories or
+// detached HEAD.
 func DetectCurrentGitBranch(ctx context.Context, repoRoot string) string {
 	if detectGitBranchHook != nil {
 		return detectGitBranchHook(ctx, repoRoot)
@@ -333,7 +334,13 @@ func DetectCurrentGitBranch(ctx context.Context, repoRoot string) string {
 	}
 	res, err := gitutil.RunGit(ctx, repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil || res.ExitCode != 0 {
-		return ""
+		if ctx.Err() != nil {
+			return ""
+		}
+		res, err = gitutil.RunGit(ctx, repoRoot, "symbolic-ref", "--short", "HEAD")
+		if err != nil || res.ExitCode != 0 {
+			return ""
+		}
 	}
 	branch := strings.TrimSpace(res.Stdout)
 	if branch == "" || branch == "HEAD" {

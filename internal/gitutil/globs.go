@@ -390,16 +390,40 @@ func matchesCompiledBlockedGlobs(relRunes [][]rune, compiled []compiledBlockedPa
 	return blocked
 }
 
-// MatchesBlockedStagedGlob reports whether pathStr is blocked by ordered gitignore-style
-// patterns (supporting '!' negations where the last matching rule wins).
-func MatchesBlockedStagedGlob(pathStr string, patterns []string) bool {
-	compiled := compileBlockedPatterns(patterns)
-	if len(compiled) == 0 {
+// BlockedGlobMatcher pre-compiles an ordered list of git.blocked_staged_globs
+// patterns and reuses internal DP scratch buffers across repeated Match calls.
+//
+// A BlockedGlobMatcher instance is not safe for concurrent use by multiple
+// goroutines; construct one instance per goroutine when matching concurrently.
+type BlockedGlobMatcher struct {
+	compiled  []compiledBlockedPattern
+	dpBuf     []bool
+	nextDPBuf []bool
+}
+
+// CompileBlockedStagedGlobs pre-compiles ordered gitignore-style patterns
+// (supporting '!' negations where the last matching rule wins) for repeated
+// matching against candidate paths.
+func CompileBlockedStagedGlobs(patterns []string) *BlockedGlobMatcher {
+	return &BlockedGlobMatcher{
+		compiled: compileBlockedPatterns(patterns),
+	}
+}
+
+// Match reports whether pathStr is blocked by the matcher's ordered patterns.
+// A nil or empty matcher always returns false.
+func (m *BlockedGlobMatcher) Match(pathStr string) bool {
+	if m == nil || len(m.compiled) == 0 {
 		return false
 	}
 	relRunes := splitNormalizedPathRunes(pathStr)
-	var dpBuf, nextDPBuf []bool
-	return matchesCompiledBlockedGlobs(relRunes, compiled, &dpBuf, &nextDPBuf)
+	return matchesCompiledBlockedGlobs(relRunes, m.compiled, &m.dpBuf, &m.nextDPBuf)
+}
+
+// MatchesBlockedStagedGlob reports whether pathStr is blocked by ordered gitignore-style
+// patterns (supporting '!' negations where the last matching rule wins).
+func MatchesBlockedStagedGlob(pathStr string, patterns []string) bool {
+	return CompileBlockedStagedGlobs(patterns).Match(pathStr)
 }
 
 // MatchBlockedStagedGlobs filters paths and returns those blocked by ordered patterns
@@ -409,18 +433,13 @@ func MatchBlockedStagedGlobs(paths []string, patterns []string) []string {
 	if len(paths) == 0 || len(patterns) == 0 {
 		return nil
 	}
-	compiled := compileBlockedPatterns(patterns)
-	if len(compiled) == 0 {
+	matcher := CompileBlockedStagedGlobs(patterns)
+	if len(matcher.compiled) == 0 {
 		return nil
 	}
-	var (
-		matched   []string
-		dpBuf     []bool
-		nextDPBuf []bool
-	)
+	var matched []string
 	for _, p := range paths {
-		relRunes := splitNormalizedPathRunes(p)
-		if matchesCompiledBlockedGlobs(relRunes, compiled, &dpBuf, &nextDPBuf) {
+		if matcher.Match(p) {
 			matched = append(matched, p)
 		}
 	}
