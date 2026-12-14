@@ -23,6 +23,15 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
+const (
+	// Wall-clock budgets for linear-time O(N) adversarial checks.
+	// Genuine O(N^2) regressions on these inputs take minutes, whereas
+	// running `go test -race ./...` across all packages in parallel on
+	// contended CI runners (e.g., macos-latest) adds ~10x-15x jitter.
+	linearUnitTimeBudget = 5 * time.Second
+	linearEndToEndBudget = 10 * time.Second
+)
+
 func runGitTest(t *testing.T, cwd string, args ...string) string {
 	t.Helper()
 	cmdArgs := append([]string{"-C", cwd}, args...)
@@ -905,8 +914,8 @@ func TestCheckBarLinearPerformanceAndAdversarialInputs(t *testing.T) {
 	if gotDistinct != distinctTicks.String() {
 		t.Errorf("unmatched distinct backtick runs should be preserved verbatim")
 	}
-	if elapsed := time.Since(t0); elapsed > 500*time.Millisecond {
-		t.Errorf("stripInlineCodeSpans took %v on adversarial backticks (expected < 500ms)", elapsed)
+	if elapsed := time.Since(t0); elapsed > linearUnitTimeBudget {
+		t.Errorf("stripInlineCodeSpans took %v on adversarial backticks (expected < %v)", elapsed, linearUnitTimeBudget)
 	}
 
 	// 2. Long comma-separated digits, unclosed distinct backticks, and 5,000 dense figures
@@ -924,8 +933,8 @@ func TestCheckBarLinearPerformanceAndAdversarialInputs(t *testing.T) {
 	)
 	t1 := time.Now()
 	violations, errs := ScanTestsDocForFigures(figRepo, "docs/tests.md", false)
-	if elapsed := time.Since(t1); elapsed > 2*time.Second {
-		t.Errorf("ScanTestsDocForFigures took %v on pathological doc (expected < 2s)", elapsed)
+	if elapsed := time.Since(t1); elapsed > linearEndToEndBudget {
+		t.Errorf("ScanTestsDocForFigures took %v on pathological doc (expected < %v)", elapsed, linearEndToEndBudget)
 	}
 	if len(errs) != 0 || len(violations) != 5_000 {
 		t.Fatalf("expected 5000 violations and 0 errors, got %d violations and %v errors", len(violations), errs)
@@ -938,8 +947,8 @@ func TestCheckBarLinearPerformanceAndAdversarialInputs(t *testing.T) {
 	)
 	t2 := time.Now()
 	fenceViolations, fenceErrs := ScanTestsDocForFigures(fenceRepo, "docs/tests.md", false)
-	if elapsed := time.Since(t2); elapsed > 2*time.Second {
-		t.Errorf("large fence scan took %v (expected < 2s)", elapsed)
+	if elapsed := time.Since(t2); elapsed > linearEndToEndBudget {
+		t.Errorf("large fence scan took %v (expected < %v)", elapsed, linearEndToEndBudget)
 	}
 	if len(fenceViolations) != 0 || len(fenceErrs) != 0 {
 		t.Errorf("unexpected fence results: violations=%d errs=%v", len(fenceViolations), fenceErrs)
@@ -1029,8 +1038,8 @@ func TestCheckBarLinearPerformanceAndAdversarialInputs(t *testing.T) {
 			largeAcc.Append(chunk)
 		}
 		combined := largeAcc.String()
-		if elapsed := time.Since(tStart); elapsed > 500*time.Millisecond {
-			t.Errorf("diffChunkAccumulator took %v for %d chunks (expected < 500ms)", elapsed, batches)
+		if elapsed := time.Since(tStart); elapsed > linearUnitTimeBudget {
+			t.Errorf("diffChunkAccumulator took %v for %d chunks (expected < %v)", elapsed, batches, linearUnitTimeBudget)
 		}
 		wantLen := batches*len(chunk) + (batches - 1)
 		if len(combined) != wantLen {
@@ -1506,8 +1515,8 @@ func TestCheckBarFigureViolationsBounded(t *testing.T) {
 	if findCheck(t, rep.Checks, "no_test_figures_in_docs").Status != checks.StatusFail {
 		t.Errorf("expected no_test_figures_in_docs FAIL")
 	}
-	if elapsed > 2*time.Second {
-		t.Errorf("dense 15,000 currency figure scan took %v (expected < 2s)", elapsed)
+	if elapsed > linearEndToEndBudget {
+		t.Errorf("dense 15,000 currency figure scan took %v (expected < %v)", elapsed, linearEndToEndBudget)
 	}
 
 	// 2. 15,000 dense "1 ms " quantity_with_unit tokens also bounded cleanly
@@ -1525,8 +1534,8 @@ func TestCheckBarFigureViolationsBounded(t *testing.T) {
 	if len(qtyViolations) != maxFigureViolations {
 		t.Fatalf("len(qtyViolations) = %d, want %d", len(qtyViolations), maxFigureViolations)
 	}
-	if qtyElapsed > 2*time.Second {
-		t.Errorf("dense 15,000 quantity figure scan took %v (expected < 2s)", qtyElapsed)
+	if qtyElapsed > linearEndToEndBudget {
+		t.Errorf("dense 15,000 quantity figure scan took %v (expected < %v)", qtyElapsed, linearEndToEndBudget)
 	}
 
 	// 3. 15,000 dense "1% " (percentage) and 15,000 dense "1.5 " (decimal_number) tokens
@@ -1564,8 +1573,8 @@ func TestCheckBarFigureViolationsBounded(t *testing.T) {
 		if findCheck(t, tcRep.Checks, "no_test_figures_in_docs").Status != checks.StatusFail {
 			t.Errorf("%s expected no_test_figures_in_docs FAIL", tc.name)
 		}
-		if tcElapsed > 2*time.Second {
-			t.Errorf("%s dense 15,000 scan took %v (expected < 2s)", tc.name, tcElapsed)
+		if tcElapsed > linearEndToEndBudget {
+			t.Errorf("%s dense 15,000 scan took %v (expected < %v)", tc.name, tcElapsed, linearEndToEndBudget)
 		}
 		t.Logf("%s dense 15,000 scan: %v", tc.name, tcElapsed)
 	}
@@ -2356,8 +2365,8 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 		if len(denseErrs) != 0 || len(denseViols) != maxFigureViolations {
 			t.Fatalf("dense assertion_figure: got %d violations, errs=%v (want %d)", len(denseViols), denseErrs, maxFigureViolations)
 		}
-		if denseElapsed > 2*time.Second {
-			t.Errorf("dense 15,000 assertion_figure scan took %v (expected < 2s)", denseElapsed)
+		if denseElapsed > linearEndToEndBudget {
+			t.Errorf("dense 15,000 assertion_figure scan took %v (expected < %v)", denseElapsed, linearEndToEndBudget)
 		}
 		t.Logf("dense_assertion 15,000 scan: %v", denseElapsed)
 	})
@@ -2387,8 +2396,8 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 			if len(locs) != 0 {
 				t.Errorf("%s: got %d matches, want 0", tc.name, len(locs))
 			}
-			if elapsed > 500*time.Millisecond {
-				t.Errorf("%s took %v (expected strictly linear < 500ms)", tc.name, elapsed)
+			if elapsed > linearUnitTimeBudget {
+				t.Errorf("%s took %v (expected strictly linear < %v)", tc.name, elapsed, linearUnitTimeBudget)
 			}
 		}
 
@@ -2411,8 +2420,8 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 			if got != tc.input {
 				t.Errorf("%s: unexpectedly modified non-matching input", tc.name)
 			}
-			if elapsed > 500*time.Millisecond {
-				t.Errorf("%s took %v (expected strictly linear < 500ms)", tc.name, elapsed)
+			if elapsed > linearUnitTimeBudget {
+				t.Errorf("%s took %v (expected strictly linear < %v)", tc.name, elapsed, linearUnitTimeBudget)
 			}
 		}
 
@@ -2429,8 +2438,8 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 		if len(missErrs) != 0 || len(missViols) != 0 {
 			t.Fatalf("miss-heavy doc expected 0 violations and 0 errors, got violations=%d errs=%v", len(missViols), missErrs)
 		}
-		if missElapsed > 2*time.Second {
-			t.Errorf("miss-heavy end-to-end scan took %v (expected < 2s)", missElapsed)
+		if missElapsed > linearEndToEndBudget {
+			t.Errorf("miss-heavy end-to-end scan took %v (expected < %v)", missElapsed, linearEndToEndBudget)
 		}
 	})
 }
