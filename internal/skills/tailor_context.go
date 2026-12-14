@@ -111,9 +111,11 @@ var (
 	stewardkitManagedRE = regexp.MustCompile(`(?s)<!--\s*stewardkit:start\s*-->.*?<!--\s*stewardkit:end\s*-->`)
 
 	// Context-specific secret redaction patterns (linear-time RE2, compiled once).
-	bearerBasicAuthRE    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})`)
-	extraProviderTokenRE = regexp.MustCompile(`(^|[^A-Za-z0-9])(npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})`)
-	inlineSecretAssignRE = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]{0,40}(?:_?TOKEN|_?SECRET|_?API_?KEY|_?ACCESS_?KEY|_?PRIVATE_?KEY|_?PASSWORD|_?PASSWD|_?AUTH_?KEY))\s*([=:])\s*("[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"'` + "`" + `;,]{6,})`)
+	authHeaderBearerBasicRE = regexp.MustCompile(`(?i)((?:Proxy-)?Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{8,})`)
+	bearerBasicAuthRE       = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})`)
+	plainEnglishWordRE      = regexp.MustCompile(`^(?:[A-Za-z][a-z]+|[A-Z]+)$`)
+	extraProviderTokenRE    = regexp.MustCompile(`(^|[^A-Za-z0-9])(npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})`)
+	inlineSecretAssignRE    = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]{0,40}(?:_?TOKEN|_?SECRET|_?API_?KEY|_?ACCESS_?KEY|_?PRIVATE_?KEY|_?PASSWORD|_?PASSWD|_?AUTH_?KEY))\s*([=:])\s*("[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"'` + "`" + `;,]{6,})`)
 )
 
 // TailorContextOptions configures InspectRepoContext.
@@ -240,10 +242,51 @@ func redactTailorContextSecrets(s string) string {
 		return ""
 	}
 	out := prescreens.SanitizeSubprocessErrorText(s)
-	out = bearerBasicAuthRE.ReplaceAllString(out, "$1 [REDACTED]")
+	out = redactBearerBasicAuth(out)
 	out = extraProviderTokenRE.ReplaceAllString(out, "$1[REDACTED]")
 	out = redactInlineSecretAssignments(out)
 	return out
+}
+
+func redactBearerBasicAuth(s string) string {
+	// Pass 1: header-anchored Authorization / Proxy-Authorization (unconditional
+	// except placeholders, even for all-lowercase tokens).
+	out := redactAuthPattern(s, authHeaderBearerBasicRE, false)
+	// Pass 2: standalone Bearer/Basic tokens (skip plain English prose words).
+	out = redactAuthPattern(out, bearerBasicAuthRE, true)
+	return out
+}
+
+func redactAuthPattern(s string, re *regexp.Regexp, skipPlainWords bool) string {
+	matches := re.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, m := range matches {
+		if len(m) < 6 {
+			continue
+		}
+		tokStart, tokEnd := m[4], m[5]
+		tok := s[tokStart:tokEnd]
+		core := strings.TrimRight(tok, ".")
+		if core == "" || isPlaceholderSecretValue(core) {
+			continue
+		}
+		if skipPlainWords && plainEnglishWordRE.MatchString(core) {
+			continue
+		}
+		b.WriteString(s[last:tokStart])
+		b.WriteString("[REDACTED]")
+		last = tokStart + len(core)
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 func isPlaceholderSecretValue(raw string) bool {

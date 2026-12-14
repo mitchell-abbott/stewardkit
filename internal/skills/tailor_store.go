@@ -29,7 +29,9 @@ const (
 )
 
 var (
-	domainSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+	domainSlugRE      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+	strictFMKeyRE     = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	strictFMNameValRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 	windowsReservedDomainSlugs = map[string]bool{
 		"con": true, "prn": true, "aux": true, "nul": true,
@@ -172,35 +174,100 @@ func ValidateDomainSlug(domain string) (string, error) {
 	return trimmed, nil
 }
 
-// stripTrailingDirMarkers removes trailing path separators and trailing `/.` / `\.`
-// components without mutating filesystem roots (`/` or Windows volume/UNC roots),
+func volumeNameForOS(p, goos string) string {
+	if goos != "windows" {
+		return ""
+	}
+	if len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' {
+		return p[:2]
+	}
+	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") {
+		rest := p[2:]
+		if rest == "" || rest[0] == '\\' || rest[0] == '/' {
+			return ""
+		}
+		i := strings.IndexAny(rest, `/\`)
+		if i <= 0 {
+			return ""
+		}
+		afterHost := rest[i+1:]
+		if afterHost == "" || afterHost[0] == '\\' || afterHost[0] == '/' {
+			return ""
+		}
+		j := strings.IndexAny(afterHost, `/\`)
+		seg1 := rest[:i]
+		seg2 := afterHost
+		if j >= 0 {
+			seg2 = afterHost[:j]
+		}
+		if (seg1 == "?" || seg1 == ".") && strings.EqualFold(seg2, "UNC") {
+			if j < 0 {
+				return p
+			}
+			afterUNC := afterHost[j+1:]
+			if afterUNC == "" || afterUNC[0] == '\\' || afterUNC[0] == '/' {
+				return p[:2+i+1+j]
+			}
+			k := strings.IndexAny(afterUNC, `/\`)
+			if k <= 0 {
+				return p
+			}
+			afterSrv := afterUNC[k+1:]
+			if afterSrv == "" || afterSrv[0] == '\\' || afterSrv[0] == '/' {
+				return p[:2+i+1+j+1+k]
+			}
+			m := strings.IndexAny(afterSrv, `/\`)
+			if m < 0 {
+				return p
+			}
+			return p[:2+i+1+j+1+k+1+m]
+		}
+		if j < 0 {
+			return p
+		}
+		return p[:2+i+1+j]
+	}
+	return ""
+}
+
+// stripTrailingDirMarkers removes trailing path separators and trailing `/.`
+// (and `\.` on Windows) components without mutating filesystem roots,
 // preventing `os.Lstat("link/")` or `os.Lstat("link/.")` from dereferencing a symlink leaf.
 func stripTrailingDirMarkers(raw string) string {
+	return stripTrailingDirMarkersForOS(raw, runtime.GOOS)
+}
+
+func stripTrailingDirMarkersForOS(raw, goos string) string {
 	if raw == "" {
 		return raw
 	}
-	vol := filepath.VolumeName(raw)
+	isWin := goos == "windows"
+	vol := volumeNameForOS(raw, goos)
 	rest := raw[len(vol):]
 
-	isRoot := false
-	if strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, `\`) {
-		isRoot = true
+	isRoot := strings.HasPrefix(rest, "/") || (isWin && strings.HasPrefix(rest, `\`))
+	trimCutset := "/"
+	if isWin {
+		trimCutset = `/\`
 	}
 
 	cur := rest
 	for {
-		trimmed := strings.TrimRight(cur, `/\`)
+		trimmed := strings.TrimRight(cur, trimCutset)
 		if trimmed == "" {
 			if isRoot {
-				sep := string(os.PathSeparator)
-				if len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
+				sep := "/"
+				if isWin {
+					sep = `\`
+				}
+				if len(rest) > 0 && (rest[0] == '/' || (isWin && rest[0] == '\\')) {
 					sep = rest[:1]
 				}
 				return vol + sep
 			}
 			return vol
 		}
-		if strings.HasSuffix(trimmed, "/.") || strings.HasSuffix(trimmed, `\.`) {
+		if strings.HasSuffix(trimmed, "/.") || (isWin && strings.HasSuffix(trimmed, `\.`)) {
 			next := trimmed[:len(trimmed)-2]
 			if next == "" {
 				if isRoot {
@@ -218,7 +285,15 @@ func stripTrailingDirMarkers(raw string) string {
 }
 
 func pathHasDotDotSegment(p string) bool {
-	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+	return pathHasDotDotSegmentForOS(p, runtime.GOOS)
+}
+
+func pathHasDotDotSegmentForOS(p, goos string) bool {
+	isWin := goos == "windows"
+	parts := strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || (isWin && r == '\\')
+	})
+	for _, seg := range parts {
 		if seg == ".." {
 			return true
 		}
@@ -227,26 +302,42 @@ func pathHasDotDotSegment(p string) bool {
 }
 
 func checkSymlinksBeforeDotDot(raw string, label string) error {
+	return checkSymlinksBeforeDotDotForOS(raw, label, runtime.GOOS)
+}
+
+func checkSymlinksBeforeDotDotForOS(raw, label, goos string) error {
 	// Walk raw separators preserving original segments; whenever a ".." segment
-	// appears, Lstat the immediately preceding path prefix so "real/link_to_sub/.."
-	// fails closed even when link_to_sub points inside the same parent directory.
-	vol := filepath.VolumeName(raw)
+	// appears, Lstat the immediately preceding path prefix and pop it so
+	// "real/link_to_sub/.." and "real/link_to_sub/sub/../.." fail closed even
+	// when link_to_sub points inside the same parent directory.
+	isWin := goos == "windows"
+	vol := volumeNameForOS(raw, goos)
 	rest := raw[len(vol):]
 	anchored := ""
-	if len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
+	if len(rest) > 0 && (rest[0] == '/' || (isWin && rest[0] == '\\')) {
 		anchored = rest[:1]
-		rest = strings.TrimLeft(rest, `/\`)
+		if isWin {
+			rest = strings.TrimLeft(rest, `/\`)
+		} else {
+			rest = strings.TrimLeft(rest, "/")
+		}
 	}
 	prefix := vol + anchored
+	sepStr := "/"
+	if isWin {
+		sepStr = `\`
+	}
 	var built []string
-	parts := strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' })
+	parts := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == '/' || (isWin && r == '\\')
+	})
 	for _, seg := range parts {
 		if seg == "" || seg == "." {
 			continue
 		}
 		if seg == ".." {
 			if len(built) > 0 && built[len(built)-1] != ".." {
-				cand := prefix + strings.Join(built, string(os.PathSeparator))
+				cand := prefix + strings.Join(built, sepStr)
 				if linfo, lerr := os.Lstat(cand); lerr == nil && fsutil.IsInfoSymlinkOrJunction(linfo) {
 					return wrapSkillsError(fsutil.ErrSymlinkOrJunction, "%s traverses symlink or junction before '..': %s", label, raw)
 				}
@@ -1153,9 +1244,8 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 	}
 
 	if target == "global" {
-		fm := ParseFrontmatter(srcContent)
-		if isReservedManagedSkillName(fm["name"]) {
-			return nil, newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", fm["name"])
+		if err := validatePromotedGlobalFrontmatterName(srcContent); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1591,5 +1681,98 @@ func stampPromotedFrontmatter(content, promotedFrom, promotedAt string) (string,
 	return out, nil
 }
 
-// Keep runtime import used consistently if platform helpers expand.
-var _ = runtime.GOOS
+// validatePromotedGlobalFrontmatterName strictly validates YAML frontmatter keys
+// and the `name:` scalar before global promotion so YAML-parser differentials
+// (escaped quotes, trailing comments, tags/anchors, quoted/flow/merge keys,
+// multiline continuations, duplicate `name:` keys, or `...` document markers)
+// can never smuggle a reserved StewardKit managed skill name (`steward-*`) into
+// global harness skill directories.
+func validatePromotedGlobalFrontmatterName(srcContent string) error {
+	cleaned := strings.TrimPrefix(srcContent, "\ufeff")
+	lines := splitFrontmatterLines(cleaned)
+	if len(lines) == 0 || strings.TrimRight(lines[0], " \t") != "---" {
+		return newSkillsError("cannot promote skill globally: missing YAML frontmatter")
+	}
+	endIdx := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], " \t") == "---" {
+			endIdx = i
+			break
+		}
+	}
+	if endIdx < 0 {
+		return newSkillsError("cannot promote skill globally: unclosed YAML frontmatter")
+	}
+
+	sawTopLevelKey := false
+	sawName := false
+	afterName := false
+	for _, raw := range lines[1:endIdx] {
+		if strings.ContainsAny(raw, "\u0085\u2028\u2029") {
+			return newSkillsError("refusing Unicode line-break character inside frontmatter during global promotion")
+		}
+		isIndented := strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			// Preserve afterName across blank and comment lines.
+			continue
+		}
+		if isIndented {
+			if !sawTopLevelKey || afterName {
+				return newSkillsError("refusing indented root mapping or multiline continuation for frontmatter 'name' during global promotion")
+			}
+			continue
+		}
+		if strings.TrimRight(raw, " \t") == "..." {
+			return newSkillsError("refusing YAML document-end marker '...' inside frontmatter during global promotion")
+		}
+		afterName = false
+
+		colonIdx := strings.IndexByte(raw, ':')
+		if colonIdx <= 0 {
+			return newSkillsError("malformed frontmatter key line during global promotion")
+		}
+		rawKey := strings.TrimRight(raw[:colonIdx], " \t")
+		if !strictFMKeyRE.MatchString(rawKey) {
+			return newSkillsError("refusing non-plain frontmatter key %q during global promotion", rawKey)
+		}
+		sawTopLevelKey = true
+		if !strings.EqualFold(rawKey, "name") {
+			continue
+		}
+		if sawName {
+			return newSkillsError("refusing duplicate frontmatter 'name' key during global promotion")
+		}
+		sawName = true
+		afterName = true
+
+		val := strings.Trim(raw[colonIdx+1:], " \t")
+		if val == "" {
+			return newSkillsError("refusing empty frontmatter 'name' value during global promotion")
+		}
+		if val[0] == '"' || val[0] == '\'' {
+			q := val[0]
+			if len(val) < 2 || val[len(val)-1] != q {
+				return newSkillsError("refusing unclosed or trailing-annotated quoted frontmatter 'name' during global promotion")
+			}
+			inner := val[1 : len(val)-1]
+			if strings.IndexByte(inner, q) >= 0 {
+				return newSkillsError("refusing internal quotes in frontmatter 'name' during global promotion")
+			}
+			if q == '"' && strings.IndexByte(inner, '\\') >= 0 {
+				return newSkillsError("refusing backslash escapes in double-quoted frontmatter 'name' during global promotion")
+			}
+			val = inner
+		}
+		if !strictFMNameValRE.MatchString(val) {
+			return newSkillsError("refusing invalid frontmatter 'name' %q during global promotion", val)
+		}
+		if isReservedManagedSkillName(val) {
+			return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", val)
+		}
+	}
+	if fm := ParseFrontmatter(srcContent); fm != nil && isReservedManagedSkillName(fm["name"]) {
+		return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", fm["name"])
+	}
+	return nil
+}

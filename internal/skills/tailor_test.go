@@ -417,6 +417,35 @@ func TestInspectRepoContextContainmentSizeCapAndSecretRedaction(t *testing.T) {
 		if !strings.Contains(red, "SAFE_TOKEN=${API_TOKEN}") {
 			t.Fatalf("expected placeholder env ref to be preserved, got:\n%s", red)
 		}
+
+		// Prose preservation & header-anchored vs standalone Bearer/Basic rules (CODE-R2-1).
+		proseCases := []string{
+			"Use basic validation.",
+			"Implement basic authentication and BASIC ARCHITECTURE.",
+			"Follow bearer authentication",
+			"Authorization: Bearer placeholder",
+		}
+		for _, pc := range proseCases {
+			if got := redactTailorContextSecrets(pc); got != pc {
+				t.Errorf("prose/placeholder unexpectedly redacted: got %q, want %q", got, pc)
+			}
+		}
+		lowerTok := "alllower" + "casetoken"
+		authSecretCases := []struct {
+			in     string
+			secret string
+		}{
+			{"Authorization: Basic " + basicVal, basicVal},
+			{"Authorization: Bearer " + lowerTok, lowerTok},
+			{"Basic " + basicVal, basicVal},
+			{"Bearer " + bearerVal, bearerVal},
+		}
+		for _, tc := range authSecretCases {
+			got := redactTailorContextSecrets(tc.in)
+			if strings.Contains(got, tc.secret) || !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("expected secret redacted in %q, got %q", tc.in, got)
+			}
+		}
 	})
 
 	t.Run("bounded_excerpt_lookahead_redacts_boundary_secret", func(t *testing.T) {
@@ -653,6 +682,47 @@ func TestResolveTailorCacheRootAndRepoSpecialistsDir(t *testing.T) {
 			if got, err := ResolveTailorCacheRoot(cand); err == nil {
 				t.Errorf("ResolveTailorCacheRoot(%q) = %q, want symlink rejection", cand, got)
 			}
+		}
+	})
+
+	t.Run("strip_trailing_dir_markers_os_aware", func(t *testing.T) {
+		// On POSIX, backslash is a literal filename char and must NOT be stripped.
+		if got := stripTrailingDirMarkersForOS(`/tmp/link\`, "linux"); got != `/tmp/link\` {
+			t.Errorf("linux stripTrailingDirMarkersForOS(/tmp/link\\) = %q", got)
+		}
+		if got := stripTrailingDirMarkersForOS(`/tmp/link\/.`, "linux"); got != `/tmp/link\` {
+			t.Errorf("linux stripTrailingDirMarkersForOS(/tmp/link\\/.) = %q", got)
+		}
+		// On Windows, both '/' and '\' are path separators.
+		if got := stripTrailingDirMarkersForOS(`C:\tmp\link\`, "windows"); got != `C:\tmp\link` {
+			t.Errorf("windows stripTrailingDirMarkersForOS(C:\\tmp\\link\\) = %q", got)
+		}
+		if got := stripTrailingDirMarkersForOS(`C:\tmp\link\.`, "windows"); got != `C:\tmp\link` {
+			t.Errorf("windows stripTrailingDirMarkersForOS(C:\\tmp\\link\\.) = %q", got)
+		}
+		if got := stripTrailingDirMarkersForOS(`C:\`, "windows"); got != `C:\` {
+			t.Errorf("windows stripTrailingDirMarkersForOS(C:\\) = %q", got)
+		}
+		if got := stripTrailingDirMarkersForOS(`\\server\share\`, "windows"); got != `\\server\share\` {
+			t.Errorf("windows stripTrailingDirMarkersForOS(\\\\server\\share\\) = %q", got)
+		}
+		if got := stripTrailingDirMarkersForOS(`\\?\C:\`, "windows"); got != `\\?\C:\` {
+			t.Errorf("windows stripTrailingDirMarkersForOS(\\\\?\\C:\\) = %q", got)
+		}
+		if got := stripTrailingDirMarkersForOS(`\\?\UNC\server\share\`, "windows"); got != `\\?\UNC\server\share\` {
+			t.Errorf("windows stripTrailingDirMarkersForOS(\\\\?\\UNC\\server\\share\\) = %q", got)
+		}
+		if got := volumeNameForOS(`\\?\UNC\server\share\sub`, "windows"); got != `\\?\UNC\server\share` {
+			t.Errorf("windows volumeNameForOS(\\\\?\\UNC\\server\\share\\sub) = %q", got)
+		}
+		if got := volumeNameForOS(`\\.\UNC\server\share\sub`, "windows"); got != `\\.\UNC\server\share` {
+			t.Errorf("windows volumeNameForOS(\\\\.\\UNC\\server\\share\\sub) = %q", got)
+		}
+		if pathHasDotDotSegmentForOS(`a\..\b`, "linux") {
+			t.Error("linux pathHasDotDotSegmentForOS must not split on backslash")
+		}
+		if !pathHasDotDotSegmentForOS(`a\..\b`, "windows") {
+			t.Error("windows pathHasDotDotSegmentForOS must detect backslash-separated '..'")
 		}
 	})
 
@@ -1302,6 +1372,41 @@ func TestPromoteTailoredSkillGlobalRepoDryRunForceAndSafety(t *testing.T) {
 			Env:       map[string]string{},
 		}); err == nil {
 			t.Fatal("expected global promote to reject reserved steward-* frontmatter name")
+		}
+
+		// Strict global frontmatter name validation (SEC-R2-MED-1).
+		validFM := []string{
+			"---\nname: my-backend\ndomain: backend\n---\nbody\n",
+			"---\nname: \"stewardkit-tailored-backend\"\ndomain: backend\n---\nbody\n",
+			"---\nname: 'my-backend'\ndomain: backend\n---\nbody\n",
+		}
+		for _, v := range validFM {
+			if err := validatePromotedGlobalFrontmatterName(v); err != nil {
+				t.Errorf("expected valid frontmatter to pass, got err=%v for:\n%s", err, v)
+			}
+		}
+		invalidFM := []struct {
+			label string
+			doc   string
+		}{
+			{"quoted_trailing_comment", "---\nname: \"steward-sweep\" # note\ndomain: backend\n---\n"},
+			{"double_quoted_hex_escape", "---\nname: \"\\x73teward-sweep\"\ndomain: backend\n---\n"},
+			{"yaml_tag", "---\nname: !!str steward-sweep\ndomain: backend\n---\n"},
+			{"multiline_quoted", "---\nname: \"steward-\n  sweep\"\ndomain: backend\n---\n"},
+			{"empty_then_blank_then_indented", "---\nname:\n\n  steward-sweep\ndomain: backend\n---\n"},
+			{"safe_then_blank_then_indented", "---\nname: safe\n\n  steward-sweep\ndomain: backend\n---\n"},
+			{"duplicate_name_key", "---\nname: safe\nname: steward-sweep\ndomain: backend\n---\n"},
+			{"quoted_key", "---\n\"name\": steward-sweep\ndomain: backend\n---\n"},
+			{"flow_mapping", "---\n{name: steward-sweep}\n---\n"},
+			{"doc_end_marker", "---\n...\nname: safe\n---\n"},
+			{"indented_root_mapping", "---\n  name: steward-sweep\n---\n"},
+			{"comment_then_indented_root_mapping", "---\n# note\n  name: steward-sweep\n---\n"},
+			{"unicode_line_sep_smuggling", "---\ndescription: safe\u2028name: steward-sweep\n---\n"},
+		}
+		for _, tc := range invalidFM {
+			if err := validatePromotedGlobalFrontmatterName(tc.doc); err == nil {
+				t.Errorf("validatePromotedGlobalFrontmatterName(%s) passed, want fail-closed error", tc.label)
+			}
 		}
 	})
 

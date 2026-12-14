@@ -119,4 +119,27 @@ func TestTailorContextAndStoreRejectRealFIFOWithoutBlocking(t *testing.T) {
 			t.Fatalf("expected backtick-safe code span for malicious .csproj filename, got:\n%s", rendered)
 		}
 	})
+
+	t.Run("posix_literal_backslash_symlink_rejected", func(t *testing.T) {
+		bsTmp := t.TempDir()
+		realTarget := filepath.Join(bsTmp, "real-dir")
+		if err := os.MkdirAll(realTarget, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Literal trailing backslash in symlink name on POSIX (`link\`).
+		bsLink := filepath.Join(bsTmp, `link\`)
+		if err := os.Symlink(realTarget, bsLink); err != nil {
+			t.Fatal(err)
+		}
+		for _, cand := range []string{
+			bsLink,
+			bsLink + "/",
+			bsLink + "/.",
+			bsLink + "/..",
+		} {
+			if got, err := ResolveTailorCacheRoot(cand); err == nil {
+				t.Errorf("ResolveTailorCacheRoot(%q) = %q, want literal-backslash symlink rejection", cand, got)
+			}
+		}
+	})
 }
