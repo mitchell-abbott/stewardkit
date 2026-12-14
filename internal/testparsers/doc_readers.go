@@ -2001,7 +2001,6 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 		stmtOpStart := 0
 		stmtOpEnd := 0
 		stmtLastTemp := -1
-		stmtNonTempDone := false
 		stmtSingleLineEmptyFrom := -1
 		stmtCallLookups := 0
 		hasCallIdx := false
@@ -2016,9 +2015,6 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 			}
 			var stmtEnd int
 			if prevStmtEnd >= 0 && apiStart < prevStmtEnd {
-				if stmtNonTempDone && len(docVars) == 0 {
-					continue
-				}
 				stmtEnd = prevStmtEnd
 			} else {
 				if prevStmtEnd >= 0 {
@@ -2030,7 +2026,6 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 				stmtEnd = findStatementEnd(maskedLine, apiStart)
 				prevStmtEnd = stmtEnd
 				sameStmtCalls = 0
-				stmtNonTempDone = false
 				stmtSingleLineEmptyFrom = -1
 				stmtCallLookups = 0
 				hasCallIdx = false
@@ -2119,13 +2114,9 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 						}
 					}
 				}
-				if len(matchedRefs) == 0 {
-					if stmtEnd < len(maskedLine) || idx+1 >= total || extended {
-						stmtNonTempDone = true
-					}
-					if !extended && (stmtSingleLineEmptyFrom < 0 || callStart < stmtSingleLineEmptyFrom) {
-						stmtSingleLineEmptyFrom = callStart
-					}
+				if len(matchedRefs) == 0 && !extended &&
+					(stmtSingleLineEmptyFrom < 0 || callStart < stmtSingleLineEmptyFrom) {
+					stmtSingleLineEmptyFrom = callStart
 				}
 
 				lineno := idx + 1

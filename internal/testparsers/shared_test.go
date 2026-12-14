@@ -982,6 +982,29 @@ func TestDocReadersVariableTrackingShadowingAndRebinding(t *testing.T) {
 		if len(gotLitJoinSemi) != 2 || gotLitJoinSemi[0].DocRef != "README.md" || gotLitJoinSemi[1].DocRef != "docs/intent.md" {
 			t.Fatalf("literal + path-join semicolon-terminated findings = %+v, want README.md and docs/intent.md", gotLitJoinSemi)
 		}
+
+		// 10. R3-1 Bypass 1: outer chained receiver read spanning before an inner non-doc read
+		// (both `;`-terminated and EOF without `;`) must NOT be skipped.
+		dartChainedSemi := "File(\"README.md\").renameSync(File(\"other.txt\").readAsStringSync()).readAsStringSync();\n"
+		gotDartSemi := ScanSourceForDocReaders(dartChainedSemi, "Dart", "tests/r31_1a_test.dart")
+		if len(gotDartSemi) != 1 || gotDartSemi[0].DocRef != "README.md" {
+			t.Fatalf("Dart chained receiver (`;`) findings = %+v, want README.md", gotDartSemi)
+		}
+		dartChainedEOF := "File(\"README.md\").renameSync(File(\"other.txt\").readAsStringSync()).readAsStringSync()"
+		gotDartEOF := ScanSourceForDocReaders(dartChainedEOF, "Dart", "tests/r31_1b_test.dart")
+		if len(gotDartEOF) != 1 || gotDartEOF[0].DocRef != "README.md" {
+			t.Fatalf("Dart chained receiver (EOF) findings = %+v, want README.md", gotDartEOF)
+		}
+
+		// 11. R3-1 Bypass 2: wrapped paren lowering Span 1's continuation depth must NOT suppress
+		// Span 2's deeper multiline continuation reaching README.md on line 3.
+		jsWrappedCont := "String(fs.readFileSync(\"a.txt\")) + fs.readFileSync(resolve(\n" +
+			"    base),\n" +
+			"    \"README.md\")\n"
+		gotJSCont := ScanSourceForDocReaders(jsWrappedCont, "JS/TS/TSX", "tests/r31_2.test.js")
+		if len(gotJSCont) != 1 || gotJSCont[0].Line != 1 || gotJSCont[0].DocRef != "README.md" {
+			t.Fatalf("JS wrapped-paren continuation findings = %+v, want line 1 README.md", gotJSCont)
+		}
 	})
 }
 
