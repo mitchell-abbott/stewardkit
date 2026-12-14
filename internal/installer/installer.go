@@ -84,6 +84,9 @@ type SyncReport struct {
 	GitattributesStatus     *string
 	HarnessesBackfill       *string
 	HarnessesBackfillDetail string
+	ConfigBackfill          *string
+	ConfigBackfillDetail    string
+	ConfigBackfillChanges   []string
 }
 
 // HasDrift reports whether any managed file is drifted or errored, or any sync error occurred.

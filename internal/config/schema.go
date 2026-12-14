@@ -30,7 +30,18 @@ const (
 	// HarnessesAll is the sentinel string enabling all supported harnesses.
 	HarnessesAll = "all"
 	// DefaultSpecialistCatalog is the default recommended specialist skills catalog URL.
-	DefaultSpecialistCatalog = "https://github.com/msitarzewski/agency-agents"
+	DefaultSpecialistCatalog = ""
+	// LegacyDefaultSpecialistCatalog is the v1.0.x default specialist skills catalog URL,
+	// migrated to "" by `stewardkit sync --backfill-config` and `stewardkit user-config backfill`.
+	LegacyDefaultSpecialistCatalog = "https://github.com/msitarzewski/agency-agents"
+
+	// Default [stewardkit.specialists] settings.
+	DefaultSpecialistsTailorMissing      = "auto"
+	DefaultSpecialistsStorage            = "cache"
+	DefaultSpecialistsRepoDir            = ".stewardkit/specialists"
+	DefaultSpecialistsMinMatchScore      = 5.0
+	DefaultSpecialistsTTLDays            = 30
+	DefaultSpecialistsInstalledStaleDays = 90
 )
 
 // Mode values for resolved configuration.
@@ -49,8 +60,10 @@ var (
 	ValidClockFormats       = []string{"12h", "24h"}
 	ValidSkillsModes        = []string{"global"}
 	ValidAntigravityFiles   = []string{"AGENTS.md", "GEMINI.md"}
-	ValidStateModes         = []string{"chat", "external"}
-	ValidModes              = []string{ModeProject, ModeGlobal, ModeExcluded}
+	ValidStateModes               = []string{"chat", "external"}
+	ValidModes                    = []string{ModeProject, ModeGlobal, ModeExcluded}
+	ValidSpecialistsTailorMissing = []string{"auto", "prompt", "off"}
+	ValidSpecialistsStorages      = []string{"cache", "repo"}
 
 	ValidHarnesses = []string{
 		"antigravity",
@@ -119,6 +132,7 @@ var (
 		"bar",
 		"docs",
 		"tests",
+		"specialists",
 	)
 	gitKeys = toSet(
 		"default_branch",
@@ -156,6 +170,14 @@ var (
 		"ignore_globs",
 		"command",
 	)
+	specialistsKeys = toSet(
+		"tailor_missing",
+		"storage",
+		"repo_dir",
+		"min_match_score",
+		"ttl_days",
+		"installed_stale_days",
+	)
 
 	// Exact 7-key allowlist for .stewardkit.local.toml and Project Mode user fallbacks:
 	//   1. orchestration_mode
@@ -169,7 +191,7 @@ var (
 	LocalAllowedTables         = toSet("docs", "hygiene")
 	LocalAllowedDocsKeys       = toSet("timezone", "clock_format")
 	LocalAllowedHygieneKeys    = toSet("min_free_disk_gb", "disk_check_path", "allow_overnight_loops")
-	localLockedTables          = toSet("bar", "git", "tests")
+	localLockedTables          = toSet("bar", "git", "tests", "specialists")
 	localLockedStewardkitKeys  = setDiff(stewardkitKeys, LocalAllowedStewardkitKeys, LocalAllowedTables, localLockedTables)
 	localLockedDocsKeys        = setDiff(docsKeys, LocalAllowedDocsKeys)
 	localLockedHygieneKeys     = setDiff(hygieneKeys, LocalAllowedHygieneKeys)
@@ -185,18 +207,21 @@ var (
 		"hygiene",
 		"bar",
 		"docs",
+		"specialists",
 		"projectless",
 	)
 	UserAllowedGitKeys         = toSet("delivery_mode", "blocked_staged_globs")
 	UserAllowedHygieneKeys     = toSet("min_free_disk_gb", "disk_check_path", "max_followups_before_checkin", "allow_overnight_loops")
 	UserAllowedBarKeys         = toSet("security_audit", "performance_audit")
 	UserAllowedDocsKeys        = toSet("timezone", "clock_format")
+	UserAllowedSpecialistsKeys = toSet("tailor_missing", "min_match_score", "ttl_days", "installed_stale_days")
 	UserAllowedProjectlessKeys = toSet("state_mode", "exclude_paths")
 
-	userRepoOnlyStewardkitKeys = setDiff(stewardkitKeys, UserAllowedStewardkitKeys)
-	userRepoOnlyGitKeys        = setDiff(gitKeys, UserAllowedGitKeys)
-	userRepoOnlyBarKeys        = setDiff(barKeys, UserAllowedBarKeys)
-	userRepoOnlyDocsKeys       = setDiff(docsKeys, UserAllowedDocsKeys)
+	userRepoOnlyStewardkitKeys  = setDiff(stewardkitKeys, UserAllowedStewardkitKeys)
+	userRepoOnlyGitKeys         = setDiff(gitKeys, UserAllowedGitKeys)
+	userRepoOnlyBarKeys         = setDiff(barKeys, UserAllowedBarKeys)
+	userRepoOnlyDocsKeys        = setDiff(docsKeys, UserAllowedDocsKeys)
+	userRepoOnlySpecialistsKeys = setDiff(specialistsKeys, UserAllowedSpecialistsKeys)
 
 	nonExemptConfigNames = toSet(strings.ToLower(ConfigFilename), strings.ToLower(LocalConfigFilename))
 )
@@ -539,6 +564,98 @@ func (t *TestsConfig) Validate() error {
 	return nil
 }
 
+// SpecialistsConfig represents [stewardkit.specialists].
+type SpecialistsConfig struct {
+	TailorMissing      string  `json:"tailor_missing"`
+	Storage            string  `json:"storage"`
+	RepoDir            string  `json:"repo_dir"`
+	MinMatchScore      float64 `json:"min_match_score"`
+	TTLDays            int     `json:"ttl_days"`
+	InstalledStaleDays int     `json:"installed_stale_days"`
+}
+
+// DefaultSpecialistsConfig returns a SpecialistsConfig with standard defaults.
+func DefaultSpecialistsConfig() SpecialistsConfig {
+	return SpecialistsConfig{
+		TailorMissing:      DefaultSpecialistsTailorMissing,
+		Storage:            DefaultSpecialistsStorage,
+		RepoDir:            DefaultSpecialistsRepoDir,
+		MinMatchScore:      DefaultSpecialistsMinMatchScore,
+		TTLDays:            DefaultSpecialistsTTLDays,
+		InstalledStaleDays: DefaultSpecialistsInstalledStaleDays,
+	}
+}
+
+// Validate normalizes and validates SpecialistsConfig in place.
+func (s *SpecialistsConfig) Validate() error {
+	if !slices.Contains(ValidSpecialistsTailorMissing, s.TailorMissing) {
+		return newConfigError(
+			"specialists.tailor_missing must be one of %s (got %q)",
+			strings.Join(ValidSpecialistsTailorMissing, ", "),
+			s.TailorMissing,
+		)
+	}
+	if !slices.Contains(ValidSpecialistsStorages, s.Storage) {
+		return newConfigError(
+			"specialists.storage must be one of %s (got %q)",
+			strings.Join(ValidSpecialistsStorages, ", "),
+			s.Storage,
+		)
+	}
+	cleanedDir, err := validateSpecialistsRepoDir(s.RepoDir)
+	if err != nil {
+		return err
+	}
+	s.RepoDir = cleanedDir
+
+	if math.IsNaN(s.MinMatchScore) || math.IsInf(s.MinMatchScore, 0) || s.MinMatchScore < 0 {
+		return newConfigError("specialists.min_match_score must be a finite number >= 0 (got %v)", s.MinMatchScore)
+	}
+	if s.TTLDays < 0 {
+		return newConfigError("specialists.ttl_days must be >= 0 (got %d)", s.TTLDays)
+	}
+	if s.InstalledStaleDays < 0 {
+		return newConfigError("specialists.installed_stale_days must be >= 0 (got %d)", s.InstalledStaleDays)
+	}
+	return nil
+}
+
+func validateSpecialistsRepoDir(value string) (string, error) {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return "", newConfigError("specialists.repo_dir must not contain control characters (got %q)", value)
+		}
+	}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", newConfigError("specialists.repo_dir must be a non-empty relative path inside the repo")
+	}
+	if fsutil.IsAnchoredPath(trimmed) || strings.ContainsRune(trimmed, ':') {
+		return "", newConfigError("specialists.repo_dir must be a relative path inside the repo (got %q)", value)
+	}
+	norm := strings.ReplaceAll(trimmed, `\`, "/")
+	if strings.HasPrefix(norm, "/") {
+		return "", newConfigError("specialists.repo_dir must be a relative path inside the repo (got %q)", value)
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return "", newConfigError("specialists.repo_dir must not contain '..' traversal segments (got %q)", value)
+		}
+	}
+	cleaned := path.Clean(norm)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
+		return "", newConfigError("specialists.repo_dir must point to a subdirectory inside the repo (got %q)", value)
+	}
+	firstSeg := cleaned
+	if idx := strings.IndexByte(cleaned, '/'); idx >= 0 {
+		firstSeg = cleaned[:idx]
+	}
+	if strings.EqualFold(firstSeg, ".git") {
+		return "", newConfigError("specialists.repo_dir must not target .git (got %q)", value)
+	}
+	return cleaned, nil
+}
+
 // ProjectlessConfig represents [stewardkit.projectless] in user-level config.toml.
 type ProjectlessConfig struct {
 	StateMode    string   `json:"state_mode"`
@@ -606,6 +723,7 @@ type Config struct {
 	Bar                          BarConfig
 	Docs                         DocsConfig
 	Tests                        TestsConfig
+	Specialists                  SpecialistsConfig
 	LocalOverrides               []string
 	ConfigWarnings               []string
 	Mode                         string
@@ -629,8 +747,9 @@ type ConfigDict struct {
 	Git                          GitConfig     `json:"git"`
 	Hygiene                      HygieneConfig `json:"hygiene"`
 	Bar                          BarConfig     `json:"bar"`
-	Docs                         DocsConfig    `json:"docs"`
-	Tests                        TestsConfig   `json:"tests"`
+	Docs                         DocsConfig        `json:"docs"`
+	Tests                        TestsConfig       `json:"tests"`
+	Specialists                  SpecialistsConfig `json:"specialists"`
 }
 
 // ToDict converts Config into its JSON-serializable nested structure with non-nil slices.
@@ -669,6 +788,7 @@ func (c *Config) ToDict() ConfigDict {
 			IgnoreGlobs:     nonNilStrings(c.Tests.IgnoreGlobs),
 			Command:         nonNilStrings(c.Tests.Command),
 		},
+		Specialists: c.Specialists,
 	}
 }
 
@@ -717,6 +837,12 @@ func (d ConfigDict) FlatItems() []KeyValue {
 		{"tests.check_doc_readers", d.Tests.CheckDocReaders},
 		{"tests.ignore_globs", d.Tests.IgnoreGlobs},
 		{"tests.command", d.Tests.Command},
+		{"specialists.tailor_missing", d.Specialists.TailorMissing},
+		{"specialists.storage", d.Specialists.Storage},
+		{"specialists.repo_dir", d.Specialists.RepoDir},
+		{"specialists.min_match_score", d.Specialists.MinMatchScore},
+		{"specialists.ttl_days", d.Specialists.TTLDays},
+		{"specialists.installed_stale_days", d.Specialists.InstalledStaleDays},
 	}
 }
 
@@ -754,6 +880,7 @@ func DefaultConfigForProfile(profile string) (*Config, error) {
 		Bar:                          barCfg,
 		Docs:                         DefaultDocsConfig(),
 		Tests:                        DefaultTestsConfig(),
+		Specialists:                  DefaultSpecialistsConfig(),
 		LocalOverrides:               []string{},
 		ConfigWarnings:               []string{},
 		Mode:                         ModeProject,
@@ -821,6 +948,9 @@ func (c *Config) Validate() error {
 	if err := c.Tests.Validate(); err != nil {
 		return err
 	}
+	if err := c.Specialists.Validate(); err != nil {
+		return err
+	}
 	if c.LocalOverrides, err = validateStringSlice(c.LocalOverrides, "local_overrides", true, false, false, true); err != nil {
 		return err
 	}
@@ -848,6 +978,7 @@ type UserConfig struct {
 	Hygiene        map[string]any
 	Bar            map[string]any
 	Docs           map[string]any
+	Specialists    map[string]any
 	ProjectlessRaw map[string]any
 	Projectless    ProjectlessConfig
 	Warnings       []string
@@ -898,6 +1029,13 @@ func (u *UserConfig) ToMap() map[string]any {
 			m[k] = v
 		}
 		out["docs"] = m
+	}
+	if len(u.Specialists) > 0 {
+		m := make(map[string]any, len(u.Specialists))
+		for k, v := range u.Specialists {
+			m[k] = v
+		}
+		out["specialists"] = m
 	}
 	if len(u.ProjectlessRaw) > 0 {
 		m := make(map[string]any, len(u.ProjectlessRaw))
@@ -950,6 +1088,11 @@ func (u *UserConfig) FlatItems() []KeyValue {
 	for _, key := range []string{"timezone", "clock_format"} {
 		if v, ok := u.Docs[key]; ok {
 			items = append(items, KeyValue{Key: "docs." + key, Value: v})
+		}
+	}
+	for _, key := range []string{"tailor_missing", "min_match_score", "ttl_days", "installed_stale_days"} {
+		if v, ok := u.Specialists[key]; ok {
+			items = append(items, KeyValue{Key: "specialists." + key, Value: v})
 		}
 	}
 	for _, key := range []string{"state_mode", "exclude_paths"} {

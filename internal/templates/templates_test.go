@@ -116,7 +116,7 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 	// No concrete default literals are baked into the rules block.
 	for _, forbidden := range []string{
 		"5 GB",
-		config.DefaultSpecialistCatalog,
+		config.LegacyDefaultSpecialistCatalog,
 		"`main`",
 		"`no-ff`",
 		"`standard`",

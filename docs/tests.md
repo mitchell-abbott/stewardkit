@@ -52,6 +52,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestDogfoodRepoConfigJSON`: Verifies that `stewardkit config --json` succeeds against the repository's own `.stewardkit.toml` and reports valid schema fields.
 - `TestUserConfigCLIWithXDGDirLinkDotDotAndDangling`: Verifies `user-config` CLI behavior when `$XDG_CONFIG_HOME` contains symlinked directories, parent traversals, or dangling links.
 - `TestConfigAndUserConfigCLIFailClosedOnDanglingAndNonexistentDotDot`: Verifies that `config` and `user-config` CLI commands fail closed on dangling symlinks and nonexistent parent-traversal paths.
+- `TestSyncBackfillConfigAndUserConfigBackfillCLI`: Verifies `user-config` missing-subcommand help, `user-config init` specialist defaults and `--tailor-missing`, `user-config backfill` dry-run, real, idempotent, missing-file, and dangling-home flows, `sync --backfill-config` composition with `--backfill-harnesses` and `--check` rejection, and `config` provenance output for `[stewardkit.specialists]`.
 
 ### internal/cli/config_matrix_contract_test.go
 
@@ -63,6 +64,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestConfigMatrixDocsGitHygieneAndTestsAxes`: Verifies `docs.*`, `git.*`, `hygiene.*`, and `tests.*` configuration axes across custom, boundary, and disabled values.
 - `TestConfigMatrixLocalAllowlistUserPrecedenceAndGlobalAuditToggles`: Verifies the `.stewardkit.local.toml` allowlist, locked-key rejection, four-layer user-config precedence, Global-only audit toggles, and `projectless.*` settings.
 - `TestConfigMatrixStage7ListAndPreCommitCommands`: Verifies `findings list`, `nits list`, and `sweep-prep --pre-commit` across workflow profiles (`light`, `standard`, `strict`), storage and repository modes (Project single-file, per-branch directory, disabled docs, Global chat, Global external, Excluded), `hygiene.max_followups_before_checkin` boundaries, and `bar.security_audit`/`bar.performance_audit` toggles.
+- `TestConfigMatrixSpecialistsPrecedenceAndBackfillContract`: Verifies `[stewardkit.specialists]` defaults across workflow profiles, Project Mode versus Global Mode versus Excluded Mode precedence, forced Global Mode storage defaults, `.stewardkit.local.toml` lock-out, and `stewardkit config` source provenance.
 
 ### internal/cli/orchestration_mode_contract_test.go
 
@@ -129,6 +131,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestUserConfigAndExternalStateEnvDotDotSymlinks`: Verifies containment and symlink-traversal validation for environment-supplied user-config and external-state directories.
 - `TestLoadValidateLocalAndDetectGitFailClosedOnDanglingDotDot`: Verifies that `Load`, `ValidateLocalConfig`, and git-context detection fail closed on dangling symlink parent traversals.
 - `TestFindRepoRootExternalStateExcludeHomeAndUserConfigTargetDotDotFailClosed`: Verifies fail-closed symlink-traversal handling across `FindRepoRoot`, external state directories, exclusion home resolution, and user-config targets.
+- `TestSpecialistsConfigValidationPrecedenceAndUserConfig`: Verifies `[stewardkit.specialists]` defaults across all profiles, strict field and `repo_dir` path validation, `.stewardkit.local.toml` lock-out, user-config rejection of repo-only keys, Global Mode versus Project Mode precedence, and TOML serialization.
+- `TestBackfillProjectAndUserConfigTOML`: Verifies surgical, comment-preserving, and `CRLF`-preserving TOML backfill for Project Mode and user-level configs including partial tables, custom catalog retention, multiline-string safety, idempotency, dry-run planning, and symlink or dangling-ancestor fail-closed guards.
 
 ### internal/delivery/delivery_test.go
 
@@ -252,6 +256,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestInstallGlobalUninstallIsKitRootGuard`: Verifies that global install/uninstall rejects forged or non-kit directories via kit-root validation.
 - `TestInstallGlobalUninstallFailClosedOnSymlinkLoop`: Verifies that global install and uninstall fail closed when encountering cyclic symlinks.
 - `TestFindKitRootDoesNotTrustSpoofedCWD`: Verifies that kit-root discovery does not trust spoofed working directories containing third-party `plugin.json` files.
+- `TestSyncRepoBackfillConfigAndHarnessesComposition`: Verifies `SyncRepo` with `--backfill-config` standalone and composed with `--backfill-harnesses`, `--check` and explicit-config rejection, dry-run safety, `CRLF` and comment preservation, idempotency, and fail-closed symlink or pre-validation guards.
 
 ### internal/markers/markers_test.go
 

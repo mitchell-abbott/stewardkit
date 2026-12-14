@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **On-Demand Tailored Specialists Config Foundation (`[stewardkit.specialists]`, Stage 1):** Added `[stewardkit.specialists]` schema, validation, and canonical TOML serialization (`tailor_missing = "auto"|"prompt"|"off"`, `storage = "cache"|"repo"`, `repo_dir = ".stewardkit/specialists"`, `min_match_score = 5.0`, `ttl_days = 30`, `installed_stale_days = 90`), locked out of `.stewardkit.local.toml` (7-key allowlist unchanged) and allowing only the 4 Global Mode keys (`tailor_missing`, `min_match_score`, `ttl_days`, `installed_stale_days`) in user-level `config.toml` while forcing `storage = "cache"` in Global Mode. Added comment- and `CRLF`-preserving idempotent backfill commands `stewardkit sync --backfill-config` (composable with `--backfill-harnesses`; mutually exclusive with `--check`) and `stewardkit user-config backfill` (`--home`, `--dry-run`, `--json`), plus `--tailor-missing` and `--recommended-specialist-catalog` flags on `stewardkit user-config init`.
+
+### Changed
+
+- **Optional `recommended_specialist_catalog` Default:** Changed the default `recommended_specialist_catalog` value from `"https://github.com/msitarzewski/agency-agents"` to `""` (still supported if explicitly configured; legacy default cleared automatically by `stewardkit sync --backfill-config` and `stewardkit user-config backfill` while preserving custom URLs).
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

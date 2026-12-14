@@ -10,7 +10,7 @@ antigravity_file = "AGENTS.md"
 junie_legacy_guidelines = false
 copilot_apply_to = "**"
 skills_mode = "global"
-recommended_specialist_catalog = "https://github.com/msitarzewski/agency-agents"
+recommended_specialist_catalog = ""
 
 [stewardkit.git]
 default_branch = "main"
@@ -44,3 +44,11 @@ clock_format = "12h"
 roots = ["."]
 check_doc_readers = true
 ignore_globs = []
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+storage = "cache"
+repo_dir = ".stewardkit/specialists"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90

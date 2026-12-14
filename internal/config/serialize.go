@@ -178,7 +178,17 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 	if len(cfg.Tests.Command) > 0 {
 		lines = append(lines, fmt.Sprintf("command = %s", tomlStrList(cfg.Tests.Command)))
 	}
-	lines = append(lines, "")
+	lines = append(lines,
+		"",
+		"[stewardkit.specialists]",
+		fmt.Sprintf("tailor_missing = %s", tomlStr(cfg.Specialists.TailorMissing)),
+		fmt.Sprintf("storage = %s", tomlStr(cfg.Specialists.Storage)),
+		fmt.Sprintf("repo_dir = %s", tomlStr(cfg.Specialists.RepoDir)),
+		fmt.Sprintf("min_match_score = %s", FormatFloat(cfg.Specialists.MinMatchScore)),
+		fmt.Sprintf("ttl_days = %d", cfg.Specialists.TTLDays),
+		fmt.Sprintf("installed_stale_days = %d", cfg.Specialists.InstalledStaleDays),
+		"",
+	)
 	return strings.Join(lines, "\n"), nil
 }
 
@@ -233,26 +243,40 @@ type UserConfigInitOptions struct {
 	AllowOvernightLoops          *bool
 	SecurityAudit                *bool
 	PerformanceAudit             *bool
-	Timezone                     string
-	ClockFormat                  string
-	StateMode                    string
-	ExcludePaths                 []string
-	SchemaVersion                int
-	Force                        bool
+	Timezone                      string
+	ClockFormat                   string
+	SpecialistsTailorMissing      *string
+	SpecialistsMinMatchScore      *float64
+	SpecialistsTTLDays            *int
+	SpecialistsInstalledStaleDays *int
+	StateMode                     string
+	ExcludePaths                  []string
+	SchemaVersion                 int
+	Force                         bool
 }
 
 // DefaultUserConfigInitOptions returns UserConfigInitOptions with StewardKit's standard defaults.
 func DefaultUserConfigInitOptions() UserConfigInitOptions {
+	defaultCatalog := DefaultSpecialistCatalog
+	defaultTailorMissing := DefaultSpecialistsTailorMissing
+	defaultMinMatchScore := DefaultSpecialistsMinMatchScore
+	defaultTTLDays := DefaultSpecialistsTTLDays
+	defaultInstalledStaleDays := DefaultSpecialistsInstalledStaleDays
 	return UserConfigInitOptions{
-		Profile:          "standard",
-		MinFreeDiskGB:    5.0,
-		HasMinFreeDiskGB: true,
-		DiskCheckPath:    "",
-		Timezone:         "local",
-		ClockFormat:      "12h",
-		StateMode:        "chat",
-		ExcludePaths:     []string{},
-		SchemaVersion:    CurrentSchemaVersion,
+		Profile:                       "standard",
+		RecommendedSpecialistCatalog:  &defaultCatalog,
+		MinFreeDiskGB:                 5.0,
+		HasMinFreeDiskGB:              true,
+		DiskCheckPath:                 "",
+		Timezone:                      "local",
+		ClockFormat:                   "12h",
+		SpecialistsTailorMissing:      &defaultTailorMissing,
+		SpecialistsMinMatchScore:      &defaultMinMatchScore,
+		SpecialistsTTLDays:            &defaultTTLDays,
+		SpecialistsInstalledStaleDays: &defaultInstalledStaleDays,
+		StateMode:                     "chat",
+		ExcludePaths:                  []string{},
+		SchemaVersion:                 CurrentSchemaVersion,
 	}
 }
 
@@ -326,6 +350,23 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		return "", err
 	}
 
+	specChecked := DefaultSpecialistsConfig()
+	if opts.SpecialistsTailorMissing != nil {
+		specChecked.TailorMissing = *opts.SpecialistsTailorMissing
+	}
+	if opts.SpecialistsMinMatchScore != nil {
+		specChecked.MinMatchScore = *opts.SpecialistsMinMatchScore
+	}
+	if opts.SpecialistsTTLDays != nil {
+		specChecked.TTLDays = *opts.SpecialistsTTLDays
+	}
+	if opts.SpecialistsInstalledStaleDays != nil {
+		specChecked.InstalledStaleDays = *opts.SpecialistsInstalledStaleDays
+	}
+	if err := specChecked.Validate(); err != nil {
+		return "", err
+	}
+
 	projChecked := ProjectlessConfig{
 		StateMode:    opts.StateMode,
 		ExcludePaths: nonNilStrings(opts.ExcludePaths),
@@ -393,6 +434,28 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		"[stewardkit.docs]",
 		fmt.Sprintf("timezone = %s", tomlStr(docsChecked.Timezone)),
 		fmt.Sprintf("clock_format = %s", tomlStr(docsChecked.ClockFormat)),
+	)
+
+	if opts.SpecialistsTailorMissing != nil ||
+		opts.SpecialistsMinMatchScore != nil ||
+		opts.SpecialistsTTLDays != nil ||
+		opts.SpecialistsInstalledStaleDays != nil {
+		lines = append(lines, "", "[stewardkit.specialists]")
+		if opts.SpecialistsTailorMissing != nil {
+			lines = append(lines, fmt.Sprintf("tailor_missing = %s", tomlStr(specChecked.TailorMissing)))
+		}
+		if opts.SpecialistsMinMatchScore != nil {
+			lines = append(lines, fmt.Sprintf("min_match_score = %s", FormatFloat(specChecked.MinMatchScore)))
+		}
+		if opts.SpecialistsTTLDays != nil {
+			lines = append(lines, fmt.Sprintf("ttl_days = %d", specChecked.TTLDays))
+		}
+		if opts.SpecialistsInstalledStaleDays != nil {
+			lines = append(lines, fmt.Sprintf("installed_stale_days = %d", specChecked.InstalledStaleDays))
+		}
+	}
+
+	lines = append(lines,
 		"",
 		"[stewardkit.projectless]",
 		fmt.Sprintf("state_mode = %s", tomlStr(projChecked.StateMode)),

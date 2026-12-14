@@ -26,6 +26,7 @@ type SyncOptions struct {
 	DryRun            bool
 	Config            *config.Config
 	BackfillHarnesses bool
+	BackfillConfig    bool
 }
 
 // UninstallRepoOptions controls UninstallRepo behavior.
@@ -370,34 +371,7 @@ type backfillPlan struct {
 	loadedCfg    *config.Config
 }
 
-func planHarnessesBackfill(ctx context.Context, root string) (*backfillPlan, error) {
-	cfgPath, err := fsutil.EnsureContained(root, config.ConfigFilename)
-	if err != nil {
-		return nil, &config.ConfigError{Msg: err.Error(), Err: err}
-	}
-	info, lerr := os.Lstat(cfgPath)
-	if lerr != nil {
-		if errors.Is(lerr, os.ErrNotExist) {
-			return nil, &config.ConfigError{Msg: fmt.Sprintf("config file not found: %s", cfgPath)}
-		}
-		return nil, &config.ConfigError{Msg: lerr.Error(), Err: lerr}
-	}
-	if !info.Mode().IsRegular() {
-		return nil, &config.ConfigError{Msg: fmt.Sprintf("config path is not a regular file: %s", cfgPath)}
-	}
-
-	loadedCfg, err := config.Load(ctx, root, config.LoadOptions{
-		DisableLocal: true,
-		DisableUser:  true,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	rawText, err := fsutil.ReadRegularUTF8InRoot(root, config.ConfigFilename, config.MaxConfigBytes)
-	if err != nil {
-		return nil, &config.ConfigError{Msg: err.Error(), Err: err}
-	}
+func planHarnessesBackfillText(rawText string, loadedCfg *config.Config) (*backfillPlan, error) {
 	var data map[string]any
 	if err := toml.Unmarshal([]byte(rawText), &data); err != nil {
 		return nil, &config.ConfigError{Msg: fmt.Sprintf("invalid TOML: %v", err), Err: err}
@@ -460,6 +434,45 @@ func planHarnessesBackfill(ctx context.Context, root string) (*backfillPlan, err
 	}, nil
 }
 
+func readProjectConfigForBackfill(ctx context.Context, root string) (string, *config.Config, error) {
+	cfgPath, err := fsutil.EnsureContained(root, config.ConfigFilename)
+	if err != nil {
+		return "", nil, &config.ConfigError{Msg: err.Error(), Err: err}
+	}
+	info, lerr := os.Lstat(cfgPath)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return "", nil, &config.ConfigError{Msg: fmt.Sprintf("config file not found: %s", cfgPath)}
+		}
+		return "", nil, &config.ConfigError{Msg: lerr.Error(), Err: lerr}
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, &config.ConfigError{Msg: fmt.Sprintf("config path is not a regular file: %s", cfgPath)}
+	}
+
+	loadedCfg, err := config.Load(ctx, root, config.LoadOptions{
+		DisableLocal: true,
+		DisableUser:  true,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+
+	rawText, err := fsutil.ReadRegularUTF8InRoot(root, config.ConfigFilename, config.MaxConfigBytes)
+	if err != nil {
+		return "", nil, &config.ConfigError{Msg: err.Error(), Err: err}
+	}
+	return rawText, loadedCfg, nil
+}
+
+func planHarnessesBackfill(ctx context.Context, root string) (*backfillPlan, error) {
+	rawText, loadedCfg, err := readProjectConfigForBackfill(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	return planHarnessesBackfillText(rawText, loadedCfg)
+}
+
 // BackfillHarnessesConfig migrates a legacy default `harnesses` list in
 // `.stewardkit.toml` to `"all"`, returning `(status, detail)` where status is
 // `"updated"`, `"unchanged"`, or `"skipped"`.
@@ -492,8 +505,14 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 	if opts.BackfillHarnesses && opts.Check {
 		return nil, fmt.Errorf("cannot combine --check with --backfill-harnesses")
 	}
+	if opts.BackfillConfig && opts.Check {
+		return nil, fmt.Errorf("cannot combine --check with --backfill-config")
+	}
 	if opts.BackfillHarnesses && opts.Config != nil {
 		return nil, fmt.Errorf("cannot combine explicit cfg with backfill_harnesses=True")
+	}
+	if opts.BackfillConfig && opts.Config != nil {
+		return nil, fmt.Errorf("cannot combine explicit cfg with backfill_config=True")
 	}
 
 	root, err := resolveRepoRoot(repoRoot)
@@ -502,23 +521,55 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 	}
 
 	var (
-		bfStatus *string
-		bfDetail string
-		bfBytes  []byte
-		cfg      *config.Config
+		bfStatus        *string
+		bfDetail        string
+		cfgBFStatus     *string
+		cfgBFDetail     string
+		cfgBFChanges    []string
+		bfBytes         []byte
+		cfg             *config.Config
 	)
 
-	if opts.BackfillHarnesses {
-		plan, err := planHarnessesBackfill(ctx, root)
+	if opts.BackfillHarnesses || opts.BackfillConfig {
+		rawText, loadedCfg, err := readProjectConfigForBackfill(ctx, root)
 		if err != nil {
 			return nil, err
 		}
-		bfStatus = strPtr(plan.status)
-		bfDetail = plan.detail
-		bfBytes = plan.updatedBytes
-		cfg = plan.loadedCfg
-		if plan.status == "updated" {
-			cfg.Harnesses = slices.Clone(config.ValidHarnesses)
+		currentText := rawText
+		modified := false
+		cfg = loadedCfg
+
+		if opts.BackfillHarnesses {
+			plan, err := planHarnessesBackfillText(currentText, cfg)
+			if err != nil {
+				return nil, err
+			}
+			bfStatus = strPtr(plan.status)
+			bfDetail = plan.detail
+			if plan.status == "updated" {
+				currentText = string(plan.updatedBytes)
+				modified = true
+				cfg.Harnesses = slices.Clone(config.ValidHarnesses)
+			}
+		}
+
+		if opts.BackfillConfig {
+			cfgRes, err := config.BackfillProjectConfigTOML(currentText, config.ConfigFilename)
+			if err != nil {
+				return nil, err
+			}
+			cfgBFStatus = strPtr(cfgRes.Action)
+			cfgBFDetail = cfgRes.Detail
+			cfgBFChanges = slices.Clone(cfgRes.Changes)
+			if cfgRes.Action == "updated" {
+				currentText = cfgRes.Content
+				modified = true
+				cfg = cfgRes.Config
+			}
+		}
+
+		if modified {
+			bfBytes = []byte(currentText)
 		}
 	} else if opts.Config != nil {
 		cfg = opts.Config
@@ -544,6 +595,9 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 		Scaffolded:              []string{},
 		HarnessesBackfill:       bfStatus,
 		HarnessesBackfillDetail: bfDetail,
+		ConfigBackfill:          cfgBFStatus,
+		ConfigBackfillDetail:    cfgBFDetail,
+		ConfigBackfillChanges:   cfgBFChanges,
 	}
 
 	targets := harnesses.RepoManagedTargets(cfg)
