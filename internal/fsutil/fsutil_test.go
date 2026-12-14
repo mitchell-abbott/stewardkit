@@ -117,6 +117,24 @@ func TestIsWithinRootForOS(t *testing.T) {
 			want:   true,
 		},
 		{
+			name:   "windows mixed-case extended UNC prefix match",
+			root:   `\\?\Unc\Server\Share\Private`,
+			target: `\\server\share\private\sub`,
+			want:   true,
+		},
+		{
+			name:   "windows empty-share double-slash does not swallow full path into volume",
+			root:   `\\Server\\Share\Dir`,
+			target: `\\server\\share\dir\sub`,
+			want:   true,
+		},
+		{
+			name:   "windows empty-share double-slash respects path boundary",
+			root:   `\\Server\\Share\Dir`,
+			target: `\\server\\share\dir2\sub`,
+			want:   false,
+		},
+		{
 			name:   "windows UNC root without trailing slash contains child",
 			root:   `\\Server\Share`,
 			target: `\\server\share\sub`,

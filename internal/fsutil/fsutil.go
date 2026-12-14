@@ -137,10 +137,10 @@ func equalCleanPath(a, b string) bool {
 }
 
 func stripWinExtendedPrefixAlways(p string) string {
-	if strings.HasPrefix(p, `\\?\UNC\`) || strings.HasPrefix(p, `\\?\unc\`) {
+	if len(p) >= 8 && strings.EqualFold(p[:8], `\\?\UNC\`) {
 		return `\\` + p[8:]
 	}
-	if strings.HasPrefix(p, `\\?\`) && len(p) >= 6 && p[5] == ':' {
+	if strings.HasPrefix(p, `\\?\`) && len(p) >= 6 && isASCIIAlpha(p[4]) && p[5] == ':' {
 		return p[4:]
 	}
 	return p
@@ -167,7 +167,7 @@ func winVolumeNameNormalized(p string) (vol, rest string) {
 				end := 2 + firstSlash + 1 + secondSlash
 				return p[:end], p[end:]
 			}
-			if len(afterHost) > 0 {
+			if secondSlash < 0 && len(afterHost) > 0 {
 				return p, ""
 			}
 		}

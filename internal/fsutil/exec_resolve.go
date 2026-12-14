@@ -138,7 +138,8 @@ func isWithinBlockedDir(blockedDir, target, effectivePlatform string) bool {
 }
 
 // IsFilesystemRoot reports whether p is a filesystem root (such as "/" on POSIX
-// or a drive/UNC root such as "C:\" or "\\server\share" on Windows).
+// or a drive/UNC/drive-relative root such as "C:\", "\\server\share", or "\" on
+// Windows).
 func IsFilesystemRoot(p string) bool {
 	if p == "" {
 		return false
@@ -147,15 +148,25 @@ func IsFilesystemRoot(p string) bool {
 	if filepath.IsAbs(clean) && filepath.Dir(clean) == clean {
 		return true
 	}
+	return isFilesystemRootNormalized(p, runtime.GOOS)
+}
+
+func isFilesystemRootNormalized(p, goos string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(stripWinExtendedPrefixAlways(p), `\`, "/"))
 	vol, rest := winVolumeNameNormalized(norm)
 	if vol != "" {
 		if strings.HasPrefix(vol, "//") {
-			return rest == "" || path.Clean(rest) == "/"
+			if goos == "windows" || strings.HasPrefix(p, `\\`) {
+				return rest == "" || path.Clean(rest) == "/"
+			}
+		} else {
+			return strings.HasPrefix(rest, "/") && path.Clean(rest) == "/"
 		}
-		return strings.HasPrefix(rest, "/") && path.Clean(rest) == "/"
 	}
-	return false
+	if goos == "windows" {
+		return strings.HasPrefix(norm, "/") && path.Clean(norm) == "/"
+	}
+	return strings.HasPrefix(p, "/") && path.Clean(p) == "/"
 }
 
 // GitExtraBlockedDirs locates the nearest enclosing git worktree root for dir

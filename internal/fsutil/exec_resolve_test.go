@@ -175,14 +175,54 @@ func TestResolveSafeExecutable_GhAndGitDecoyAndExtraBlockedDirs(t *testing.T) {
 		}
 
 		// Verify IsFilesystemRoot on POSIX and Windows root patterns.
-		for _, yes := range []string{"/", "///", `C:\`, "C:/", `\\server\share`, `\\server\share\`, `\\?\C:\`} {
+		for _, yes := range []string{
+			"/", "///", "/.", "/..", "/a/..", "//a/..", "//./.",
+			`C:\`, "C:/", `C:\Users\..`,
+			`\\server\share`, `\\server\share\`, `\\server\share\dir\..`,
+			`\\?\C:\`, `\\?\c:\`,
+			`\\?\UNC\server\share`, `\\?\UNC\server\share\`,
+			`\\?\Unc\server\share`, `\\?\Unc\server\share\`,
+		} {
 			if !IsFilesystemRoot(yes) {
 				t.Errorf("IsFilesystemRoot(%q) = false, want true", yes)
 			}
+			for _, goos := range []string{"windows", "linux"} {
+				if !isFilesystemRootNormalized(yes, goos) {
+					t.Errorf("isFilesystemRootNormalized(%q, %q) = false, want true", yes, goos)
+				}
+			}
 		}
-		for _, no := range []string{"", ".", "/usr", "/usr/bin", "C:", `C:\Users`, `\\server\share\dir`} {
+		for _, no := range []string{
+			"", ".", "/usr", "/usr/bin",
+			"C:", "C:foo", `C:\Users`, `\\?\C:`,
+			`\\server`, "//server", `\\?\UNC\server`,
+			`\\server\\`, `\\server\\share\dir`, "//tmp//repo/sub/dir",
+			`\\server\share\dir`, `\\?\UNC\server\share\dir`,
+		} {
 			if IsFilesystemRoot(no) {
 				t.Errorf("IsFilesystemRoot(%q) = true, want false", no)
+			}
+			for _, goos := range []string{"windows", "linux"} {
+				if isFilesystemRootNormalized(no, goos) {
+					t.Errorf("isFilesystemRootNormalized(%q, %q) = true, want false", no, goos)
+				}
+			}
+		}
+		// Drive-relative backslash roots and forward/mixed-slash UNC patterns are
+		// roots on Windows, not on POSIX (e.g. "//tmp/repo" is a normal POSIX path).
+		wantWinOnlyRoot := runtime.GOOS == "windows"
+		for _, winOnlyRoot := range []string{
+			`\`, `\\\`, `\.`, `\..`, `/\`,
+			"//tmp/repo", "//usr/bin", "//tmp/repo/", "//tmp/repo/..", `/\foo/bar`,
+		} {
+			if got := IsFilesystemRoot(winOnlyRoot); got != wantWinOnlyRoot {
+				t.Errorf("IsFilesystemRoot(%q) = %v, want %v (GOOS=%s)", winOnlyRoot, got, wantWinOnlyRoot, runtime.GOOS)
+			}
+			if !isFilesystemRootNormalized(winOnlyRoot, "windows") {
+				t.Errorf("isFilesystemRootNormalized(%q, %q) = false, want true", winOnlyRoot, "windows")
+			}
+			if isFilesystemRootNormalized(winOnlyRoot, "linux") {
+				t.Errorf("isFilesystemRootNormalized(%q, %q) = true, want false", winOnlyRoot, "linux")
 			}
 		}
 	})
