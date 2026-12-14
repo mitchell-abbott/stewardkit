@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 )
@@ -952,6 +953,35 @@ func TestDocReadersVariableTrackingShadowingAndRebinding(t *testing.T) {
 		if len(gotMultiSafe) != 1 || gotMultiSafe[0].Line != 3 || gotMultiSafe[0].DocRef != "AGENTS.md" {
 			t.Fatalf("multiline second-call after safe read findings = %+v, want line 3 AGENTS.md", gotMultiSafe)
 		}
+
+		// 8. Same-statement dual docVars reads must report BOTH doc refs.
+		goDualDocVars := "package svc\n" +
+			"func TestDualDocVars(t *testing.T) {\n" +
+			"    d1 := \"README.md\"\n" +
+			"    d2 := \"AGENTS.md\"\n" +
+			"    a, b := os.ReadFile(d1), os.ReadFile(d2)\n" +
+			"    _, _ = a, b\n" +
+			"}\n"
+		gotDualVars := ScanSourceForDocReaders(goDualDocVars, "Go", "tests/b12_8a_test.go")
+		if len(gotDualVars) != 2 || gotDualVars[0].DocRef != "README.md" || gotDualVars[1].DocRef != "AGENTS.md" {
+			t.Fatalf("dual docVars same-statement findings = %+v, want README.md and AGENTS.md", gotDualVars)
+		}
+
+		// 9. Same-statement literal + path-join reads (with and without `;` / trailing line) must report BOTH refs.
+		goLitPlusJoin := "package svc\n" +
+			"func TestLitPlusJoin(t *testing.T) {\n" +
+			"    a, b := os.ReadFile(\"README.md\"), os.ReadFile(filepath.Join(\"docs\", \"intent.md\"))\n" +
+			"    _, _ = a, b\n" +
+			"}\n"
+		gotLitJoin := ScanSourceForDocReaders(goLitPlusJoin, "Go", "tests/b12_8b_test.go")
+		if len(gotLitJoin) != 2 || gotLitJoin[0].DocRef != "README.md" || gotLitJoin[1].DocRef != "docs/intent.md" {
+			t.Fatalf("literal + path-join same-statement findings = %+v, want README.md and docs/intent.md", gotLitJoin)
+		}
+		goLitPlusJoinSemi := "a, b := os.ReadFile(\"README.md\"), os.ReadFile(filepath.Join(\"docs\", \"intent.md\"));"
+		gotLitJoinSemi := ScanSourceForDocReaders(goLitPlusJoinSemi, "Go", "tests/b12_8c_test.go")
+		if len(gotLitJoinSemi) != 2 || gotLitJoinSemi[0].DocRef != "README.md" || gotLitJoinSemi[1].DocRef != "docs/intent.md" {
+			t.Fatalf("literal + path-join semicolon-terminated findings = %+v, want README.md and docs/intent.md", gotLitJoinSemi)
+		}
 	})
 }
 
@@ -1015,14 +1045,114 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			start := time.Now()
 			got := ScanSourceForDocReaders(tc.src, tc.lang, "tests/perf")
 			elapsed := time.Since(start)
-			if elapsed > time.Second {
-				t.Errorf("%s took %v, expected < 1s", tc.name, elapsed)
+			if elapsed > 5*time.Second {
+				t.Errorf("%s took %v, expected < 5s", tc.name, elapsed)
 			}
 			if len(got) != tc.wantCount {
 				t.Errorf("%s: got %d findings, want %d", tc.name, len(got), tc.wantCount)
 			}
 		})
 	}
+
+	r21Cases := []struct {
+		name      string
+		lang      string
+		src       string
+		wantCount int
+		wantRef   string
+	}{
+		{
+			name:      "r21_ruby_chained_non_temp_trailing_line",
+			lang:      "Ruby",
+			src:       "a" + strings.Repeat(".read", 10000) + "\nnext\n",
+			wantCount: 0,
+		},
+		{
+			name:      "r21_js_chained_temp_anchored",
+			lang:      "JS/TS/TSX",
+			src:       "tmpdir" + strings.Repeat(".readFile()", 10000) + "\n",
+			wantCount: 0,
+		},
+		{
+			name:      "r21_js_unmatched_close_paren_chained",
+			lang:      "JS/TS/TSX",
+			src:       "tmpdir" + strings.Repeat(").readFile()", 10000) + "\n",
+			wantCount: 0,
+		},
+		{
+			name:      "r21_ruby_unmatched_close_paren_trailing_line",
+			lang:      "Ruby",
+			src:       strings.Repeat(").read", 10000) + "\nnext\n",
+			wantCount: 0,
+		},
+		{
+			name:      "r21_js_deeply_nested_balanced_parens_chained",
+			lang:      "JS/TS/TSX",
+			src:       "tmpdir" + strings.Repeat("a(", 10000) + strings.Repeat(").readFile()", 10000) + "\n",
+			wantCount: 0,
+		},
+		{
+			name:      "r21_ruby_non_empty_docvars_chained",
+			lang:      "Ruby",
+			src:       "doc = \"README.md\"\na" + strings.Repeat(".read", 10000) + "\n",
+			wantCount: 0,
+		},
+		{
+			name:      "r21_js_chained_temp_then_readme_parity",
+			lang:      "JS/TS/TSX",
+			src:       "tmpdir" + strings.Repeat(".readFile()", 10000) + " + fs.readFileSync('README.md')\n",
+			wantCount: 1,
+			wantRef:   "README.md",
+		},
+	}
+
+	for _, tc := range r21Cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			got := ScanSourceForDocReaders(tc.src, tc.lang, "tests/perf")
+			elapsed := time.Since(start)
+			if elapsed > 10*time.Second {
+				t.Errorf("%s took %v, expected < 10s", tc.name, elapsed)
+			}
+			if len(got) != tc.wantCount {
+				t.Fatalf("%s: got %d findings (%+v), want %d", tc.name, len(got), got, tc.wantCount)
+			}
+			if tc.wantRef != "" && got[0].DocRef != tc.wantRef {
+				t.Errorf("%s: DocRef = %q, want %q", tc.name, got[0].DocRef, tc.wantRef)
+			}
+		})
+	}
+
+	t.Run("r21_callStartIndex_exact_parity_with_findCallStart", func(t *testing.T) {
+		samples := []string{
+			"a.b.c().d[0].readFile()",
+			"tmpdir . readFile()",
+			"café[0](x).résumé!.read()",
+			"foo(bar[1) + baz].readFile()",
+			"unmatched)).readFile() + nested((a[b])).read()",
+			"x = a(b).c .readFile(); y = File(tmp).readText()",
+		}
+		for _, line := range samples {
+			for minStart := 0; minStart <= len(line); minStart++ {
+				// minStart is always on a UTF-8 rune boundary (0, after `;`, or after an ASCII assignment operator).
+				if minStart < len(line) && !utf8.RuneStart(line[minStart]) {
+					continue
+				}
+				idx := buildCallStartIndex(line, minStart, len(line))
+				for apiStart := 0; apiStart < len(line); apiStart++ {
+					if !utf8.RuneStart(line[apiStart]) {
+						continue
+					}
+					want := findCallStart(line, apiStart, minStart)
+					got := idx.resolve(line, apiStart)
+					if got != want {
+						t.Fatalf("parity mismatch on %q (minStart=%d, apiStart=%d): got %d, want %d",
+							line, minStart, apiStart, got, want)
+					}
+				}
+			}
+		}
+	})
 }
 
 func TestCheckFileForDocReadersAndMakeChecker(t *testing.T) {

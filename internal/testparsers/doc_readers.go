@@ -1786,6 +1786,107 @@ func findCallStart(maskedLine string, apiStart, minStart int) int {
 	return pos
 }
 
+type callStartIndex struct {
+	minStart   int
+	chainStart []int
+}
+
+// buildCallStartIndex precomputes receiver-chain start offsets over maskedLine[minStart:stmtEnd]
+// in a single linear O(L) pass using independent `(` and `[` stacks so multi-call statements
+// resolve findCallStart with bit-for-bit parity in O(1) per span.
+func buildCallStartIndex(maskedLine string, minStart, stmtEnd int) callStartIndex {
+	if minStart > stmtEnd {
+		minStart = stmtEnd
+	}
+	s := maskedLine[minStart:stmtEnd]
+	n := len(s)
+	matchOpen := make([]int, n)
+	for i := range matchOpen {
+		matchOpen[i] = -1
+	}
+	var parenStack []int
+	var brackStack []int
+	for i := 0; i < n; i++ {
+		switch s[i] {
+		case '(':
+			parenStack = append(parenStack, i)
+		case ')':
+			if l := len(parenStack); l > 0 {
+				matchOpen[i] = parenStack[l-1]
+				parenStack = parenStack[:l-1]
+			}
+		case '[':
+			brackStack = append(brackStack, i)
+		case ']':
+			if l := len(brackStack); l > 0 {
+				matchOpen[i] = brackStack[l-1]
+				brackStack = brackStack[:l-1]
+			}
+		}
+	}
+
+	chainStart := make([]int, n+1)
+	chainStart[0] = 0
+	for k := 1; k <= n; k++ {
+		b := s[k-1]
+		if b < utf8.RuneSelf {
+			if isASCIIAlnum(b) || b == '_' || b == '.' || b == '?' || b == '!' {
+				chainStart[k] = chainStart[k-1]
+				continue
+			}
+			if b == ')' || b == ']' {
+				if openIdx := matchOpen[k-1]; openIdx >= 0 {
+					chainStart[k] = chainStart[openIdx]
+					continue
+				}
+			}
+			chainStart[k] = k
+			continue
+		}
+		r, sz := utf8.DecodeLastRuneInString(s[:k])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			chainStart[k] = chainStart[k-sz]
+		} else {
+			chainStart[k] = k
+		}
+	}
+	return callStartIndex{
+		minStart:   minStart,
+		chainStart: chainStart,
+	}
+}
+
+func (idx callStartIndex) resolve(maskedLine string, apiStart int) int {
+	pos := apiStart
+	if idx.minStart > pos {
+		pos = idx.minStart
+	}
+	if pos < len(maskedLine) && maskedLine[pos] == '.' {
+		// already at leading dot
+	} else {
+		scan := pos
+		for scan > idx.minStart {
+			r, sz := utf8.DecodeLastRuneInString(maskedLine[:scan])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			scan -= sz
+		}
+		if scan <= idx.minStart || maskedLine[scan-1] != '.' {
+			return pos
+		}
+		pos = scan
+	}
+	rel := pos - idx.minStart
+	if rel < 0 {
+		return idx.minStart
+	}
+	if rel >= len(idx.chainStart) {
+		return findCallStart(maskedLine, apiStart, idx.minStart)
+	}
+	return idx.minStart + idx.chainStart[rel]
+}
+
 const maxReadCallsPerDocReaderStmt = 16
 
 func findStatementEnd(maskedLine string, start int) int {
@@ -1901,6 +2002,10 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 		stmtOpEnd := 0
 		stmtLastTemp := -1
 		stmtNonTempDone := false
+		stmtSingleLineEmptyFrom := -1
+		stmtCallLookups := 0
+		hasCallIdx := false
+		var callIdx callStartIndex
 		for _, span := range spec.findAllReadAPIs(maskedLine) {
 			apiStart, apiEnd := span[0], span[1]
 			for apiStart < apiEnd && maskedLine[apiStart] == ';' {
@@ -1926,14 +2031,40 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 				prevStmtEnd = stmtEnd
 				sameStmtCalls = 0
 				stmtNonTempDone = false
+				stmtSingleLineEmptyFrom = -1
+				stmtCallLookups = 0
+				hasCallIdx = false
 				stmtOpStart, stmtOpEnd, stmtHasAssign = findAssignmentSplitIndex(maskedLine[stmtStart:stmtEnd])
 				stmtLastTemp = lastTempMatchOffset(line[stmtStart:stmtEnd], maskedLine[stmtStart:stmtEnd], spec, tempVars)
+			}
+			if sameStmtCalls >= maxReadCallsPerDocReaderStmt {
+				continue
 			}
 			minStart := stmtStart
 			if stmtHasAssign && stmtStart+stmtOpStart <= apiStart {
 				minStart = stmtStart + stmtOpEnd
 			}
-			callStart := findCallStart(maskedLine, apiStart, minStart)
+			effectiveStart := apiStart
+			if minStart > effectiveStart {
+				effectiveStart = minStart
+			}
+			// Since callStart <= effectiveStart, a temp match at or after effectiveStart
+			// guarantees the call window contains that temp reference without resolving callStart.
+			if stmtLastTemp >= 0 && effectiveStart-stmtStart <= stmtLastTemp {
+				continue
+			}
+
+			var callStart int
+			if hasCallIdx && callIdx.minStart == minStart {
+				callStart = callIdx.resolve(maskedLine, apiStart)
+			} else if stmtCallLookups == 0 {
+				stmtCallLookups = 1
+				callStart = findCallStart(maskedLine, apiStart, minStart)
+			} else {
+				callIdx = buildCallStartIndex(maskedLine, minStart, stmtEnd)
+				hasCallIdx = true
+				callStart = callIdx.resolve(maskedLine, apiStart)
+			}
 
 			// If the single-line statement slice from callStart already contains a temp
 			// anchor/path/var, appending continuation lines cannot remove it.
@@ -1942,9 +2073,6 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 			}
 
 			sameStmtCalls++
-			if sameStmtCalls > maxReadCallsPerDocReaderStmt {
-				continue
-			}
 
 			window := line[callStart:stmtEnd]
 			maskedWindow := maskedLine[callStart:stmtEnd]
@@ -1979,8 +2107,8 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 			}
 
 			if !usesTemp {
-				if stmtEnd < len(maskedLine) || idx+1 >= total || extended {
-					stmtNonTempDone = true
+				if !extended && stmtSingleLineEmptyFrom >= 0 && callStart >= stmtSingleLineEmptyFrom {
+					continue
 				}
 				matchedRefs := extractDocRefsFromText(window, maskedWindow, spec.CommentStyle, spec.RawBacktickStrings)
 				if len(matchedRefs) == 0 && len(docVars) > 0 {
@@ -1989,6 +2117,14 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 							matchedRefs = append(matchedRefs, ref)
 							break
 						}
+					}
+				}
+				if len(matchedRefs) == 0 {
+					if stmtEnd < len(maskedLine) || idx+1 >= total || extended {
+						stmtNonTempDone = true
+					}
+					if !extended && (stmtSingleLineEmptyFrom < 0 || callStart < stmtSingleLineEmptyFrom) {
+						stmtSingleLineEmptyFrom = callStart
 					}
 				}
 

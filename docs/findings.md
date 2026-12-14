@@ -6,13 +6,15 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/v1-baseline-sweep` | Dec 13, 2026, 8:01 PM CST | Step 5 — Fresh diff-scoped re-review & Pre-Release Security Audit Gate pending | Commit Stage 10 fixes locally, run `stewardkit sweep-prep --base release/next --allow-protected`, clear fresh Code/Performance re-audits + mandatory Pre-Release Security Audit Gate (all 0s), then deliver Stage 10 PR -> `release/next`. |
+| `chore/v1-baseline-sweep` | Dec 13, 2026, 8:01 PM CST | Step 5 (Round 3) — Fresh Code/Performance re-audits & post-fix Pre-Release Security Audit Gate pending | Commit Round 3 `R2-1` fix locally, run `stewardkit sweep-prep --base release/next --prev-sha 2fbbb99 --allow-protected`, clear fresh Round 3 Code/Performance re-audits + fresh post-fix Pre-Release Security Audit Gate (all 0s), then deliver Stage 10 PR -> `release/next`. |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Branch setup & baseline sweep-prep (Dec 13, 2026, 8:01 PM CST):** Synced `release/next` (`11f8a29`, Stage 9 PR #157 merged), cleaned up `go-migration`, branched `chore/v1-baseline-sweep`, and ran `stewardkit sweep-prep --baseline --base release/next` (`ok: true`, all pre-sweep checks `PASS`).
 - **Step 2 & Step 3 — Parallel frozen baseline audits & independent triage (Dec 13, 2026, 8:14 PM CST):** Completed 6 parallel frozen whole-repo baseline audits (`Code 1–3`, `Security A–B`: `0 Critical | 0 High | 2 Medium | 5 Low`, `Performance`: `0 Critical | 0 High | 2 Medium | 1 Low`) plus Independent Triage (`16 Keep`, `1 Open Follow-Up`, `0 Drop`); owner approved `docs/intent.md:31` (`B14`), deferred `B16` to `v1.1`, and folded in Issue #96 (+ 3 sibling language extension gaps) and 4 roadmap/CodeQL doc updates.
 - **Step 4 — All-inclusive class fixes & pre-commit fix-verification triage (Dec 13, 2026, 8:41 PM CST):** Completed full-class fixes for `B1`–`B15` and `B17`, Issue #96 (+ C/C++, Kotlin, GDScript, and `skills/routing.go` `.mts`/`.cts` parity), and the 4 roadmap/CodeQL doc additions (`B16` deferred to `v1.1` per owner); verified cleanly via `go vet` (macOS + Windows ARM64/AMD64), `go test -race -count=1 ./...`, and `stewardkit sweep-prep --pre-commit` Fix-Verification Triage (`PASS`).
+- **Step 5 (Round 2 Re-Audits & Triage, `2fbbb99`, Dec 13, 2026, 8:52 PM CST):** Fresh Code Re-Review R2 returned `0 Bar findings`; Fresh Independent Pre-Release Security Audit returned `0 Critical | 0 High | 0 Medium | 0 Low`; Fresh Independent Performance Re-Audit R2 returned `0 Critical | 0 High | 1 Medium | 0 Low` (`PERF-R2-1`); Independent Triage R2 logged `1 Keep` (`R2-1`) and `0 Drop`. Round 3 whole-class fix in progress, to be followed by fresh Round 3 re-audits including a fresh post-fix Pre-Release Security Re-Audit to maintain all 0s after the last fix.
+- **Step 4 (Round 3 — `R2-1` class fix & pre-commit fix-verification triage, Dec 13, 2026, 9:03 PM CST):** Completed full-class $O(L)$ resolution of `R2-1` in `internal/testparsers/doc_readers.go` (`buildCallStartIndex` + hoisted short-circuits + empty-result watermark guard) with regression subtests in `internal/testparsers/shared_test.go`; verified cleanly via `go vet` (macOS + Windows ARM64), `go test -race -count=1`, and `stewardkit sweep-prep --pre-commit` Fix-Verification Triage (`PASS`). Advancing to Step 5 (Round 3) fresh Code/Performance re-audits and fresh post-fix Pre-Release Security Audit Gate.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -33,6 +35,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `B15` | Keep | Wrong docs | Closed (fixed in Stage 10; regression subtests pinned) | Replace stale Python-era internal symbol names, kwargs, and `_emit_json` lone-surrogate claim in `docs/how-it-works.md`, `docs/configuration.md`, and `skills/steward-init/SKILL.md`. |
 | `B16` | Open Follow-Up | Performance | Open Follow-Up (deferred to `v1.1` per owner) | Convert eager package-init regex/table compilation across `perfspecs`, `skills/audit_surfaces.go`, `testparsers/doc_readers.go`, and `detect/languages.go` to lazy `sync.Once` initializers. |
 | `B17` | Keep | Performance | Closed (fixed in Stage 10; regression subtests pinned) | Reuse verified segment-stepped `*os.Root` directory handles in `PrepareBaselineSweep` (`internal/sweepprep/baseline.go`) while preserving Stage 8 TOCTOU invariants. |
+| `R2-1` | Keep | Bug / Performance | Closed (fixed in Round 3; linear-time & parity subtests pinned) | Make multi-span `findCallStart` in `internal/testparsers/doc_readers.go` strictly linear $O(L)$ per statement via hoisted short-circuits + lazy precomputed bracket/chain table, eliminating quadratic rescanning on `.`-chained, unmatched-bracket, and nested-paren read calls. |
 
 ## Completed Branches
 
