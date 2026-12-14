@@ -893,16 +893,20 @@ func extractChangedSymbols(diffText string, maxSymbols int) []string {
 	return symbols
 }
 
-func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, bool, error) {
 	var buf []byte
 	exceeded := false
+	hasNUL := false
 	for {
 		frag, isPrefix, err := r.ReadLine()
 		if err != nil {
-			if errors.Is(err, io.EOF) && len(buf) == 0 && len(frag) == 0 {
-				return nil, false, io.EOF
+			if len(buf) == 0 && len(frag) == 0 {
+				return nil, false, false, err
 			}
 			if len(frag) > 0 {
+				if !hasNUL && bytes.IndexByte(frag, 0) >= 0 {
+					hasNUL = true
+				}
 				if len(buf) < maxBytes {
 					take := maxBytes - len(buf)
 					if len(frag) > take {
@@ -915,7 +919,10 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 					exceeded = true
 				}
 			}
-			return buf, exceeded, nil
+			return buf, exceeded, hasNUL, nil
+		}
+		if !hasNUL && bytes.IndexByte(frag, 0) >= 0 {
+			hasNUL = true
 		}
 		if len(buf) < maxBytes {
 			take := maxBytes - len(buf)
@@ -929,7 +936,7 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 			exceeded = true
 		}
 		if !isPrefix {
-			return buf, exceeded, nil
+			return buf, exceeded, hasNUL, nil
 		}
 	}
 }
@@ -990,6 +997,111 @@ func isASCIIDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+func parseGrepOutputStream(
+	r io.Reader,
+	headPrefix string,
+	repoSubpath string,
+	caseInsensitive bool,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
+	exemptPatterns []string,
+	querySource string,
+	maxLines int,
+	remainingBytes int,
+) ([]string, int, bool, bool) {
+	matchedLines := make([]string, 0)
+	truncated := false
+	stoppedEarly := false
+	inMultilinePath := false
+	var (
+		lastGitPath  string
+		lastRel      string
+		lastAllowed  bool
+		lastHasCache bool
+	)
+
+	reader := bufio.NewReaderSize(r, maxGrepRawLineBytes)
+	for {
+		rawLineBytes, lineExceeded, hasNUL, rerr := readBoundedLine(reader, maxGrepRawLineBytes)
+		if rerr != nil {
+			break
+		}
+		if inMultilinePath {
+			if hasNUL {
+				inMultilinePath = false
+			}
+			continue
+		}
+		if !hasNUL {
+			inMultilinePath = true
+			continue
+		}
+
+		cleaned := decodeUTF8Replace(bytes.TrimRight(rawLineBytes, "\r\n"))
+		if headPrefix != "" {
+			if !strings.HasPrefix(cleaned, headPrefix) {
+				continue
+			}
+			cleaned = cleaned[len(headPrefix):]
+		}
+
+		idx := strings.IndexByte(cleaned, 0)
+		if idx <= 0 {
+			continue
+		}
+		gitPath := cleaned[:idx]
+		rest := cleaned[idx+1:]
+		nulIdx := strings.IndexByte(rest, 0)
+		if nulIdx < 0 || !isASCIIDigits(rest[:nulIdx]) {
+			continue
+		}
+		rest = rest[:nulIdx] + ":" + rest[nulIdx+1:]
+
+		if !lastHasCache || gitPath != lastGitPath {
+			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+			relArg := ""
+			if inside {
+				relArg = rel
+			}
+			allowed := inside &&
+				!isPathBlocked(relArg, gitPath, blockedMatcher) &&
+				!(querySource == "auto-symbol" && prescreens.IsPathExempt(rel, exemptPatterns))
+			lastGitPath = gitPath
+			lastRel = rel
+			lastAllowed = allowed
+			lastHasCache = true
+		}
+		if !lastAllowed {
+			continue
+		}
+		displayLine := lastRel + ":" + rest
+
+		displayLine = prescreens.RedactSecretsInText(displayLine)
+		truncStr, wasOver := truncateRunes(displayLine, maxGrepLineChars)
+		if lineExceeded || wasOver {
+			displayLine = truncStr + "..."
+		}
+
+		if len(matchedLines) >= maxLines {
+			truncated = true
+			stoppedEarly = true
+			break
+		}
+
+		lineBytes := len(displayLine) + 1
+		if lineBytes > remainingBytes {
+			remainingBytes = 0
+			truncated = true
+			stoppedEarly = true
+			break
+		}
+
+		matchedLines = append(matchedLines, displayLine)
+		remainingBytes -= lineBytes
+	}
+
+	return matchedLines, remainingBytes, truncated, stoppedEarly
 }
 
 func collectInteractionRefsWithFilter(
@@ -1106,80 +1218,18 @@ func collectInteractionRefsWithFilter(
 			continue
 		}
 
-		matchedLines := make([]string, 0)
-		truncated := false
-		stoppedEarly := false
-		var (
-			lastGitPath  string
-			lastRel      string
-			lastAllowed  bool
-			lastHasCache bool
+		matchedLines, nextRemaining, truncated, stoppedEarly := parseGrepOutputStream(
+			stdout,
+			headPrefix,
+			repoSubpath,
+			caseInsensitive,
+			blockedMatcher,
+			exemptPatterns,
+			q.source,
+			maxGrepLinesPerQuery,
+			remainingBytes,
 		)
-
-		reader := bufio.NewReaderSize(stdout, maxGrepRawLineBytes)
-		for {
-			rawLineBytes, lineExceeded, rerr := readBoundedLine(reader, maxGrepRawLineBytes)
-			if rerr != nil {
-				break
-			}
-			rawLine := decodeUTF8Replace(bytes.TrimRight(rawLineBytes, "\r\n"))
-			cleaned := rawLine
-			if headPrefix != "" && strings.HasPrefix(cleaned, headPrefix) {
-				cleaned = cleaned[len(headPrefix):]
-			}
-
-			idx := strings.IndexByte(cleaned, 0)
-			if idx < 0 {
-				continue
-			}
-			gitPath := cleaned[:idx]
-			rest := cleaned[idx+1:]
-			if nulIdx := strings.IndexByte(rest, 0); nulIdx >= 0 && isASCIIDigits(rest[:nulIdx]) {
-				rest = rest[:nulIdx] + ":" + rest[nulIdx+1:]
-			}
-
-			if !lastHasCache || gitPath != lastGitPath {
-				rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-				relArg := ""
-				if inside {
-					relArg = rel
-				}
-				allowed := inside &&
-					!isPathBlocked(relArg, gitPath, blockedMatcher) &&
-					!(q.source == "auto-symbol" && prescreens.IsPathExempt(rel, exemptPatterns))
-				lastGitPath = gitPath
-				lastRel = rel
-				lastAllowed = allowed
-				lastHasCache = true
-			}
-			if !lastAllowed {
-				continue
-			}
-			displayLine := lastRel + ":" + rest
-
-			displayLine = prescreens.RedactSecretsInText(displayLine)
-			truncStr, wasOver := truncateRunes(displayLine, maxGrepLineChars)
-			if lineExceeded || wasOver {
-				displayLine = truncStr + "..."
-			}
-
-			if len(matchedLines) >= maxGrepLinesPerQuery {
-				truncated = true
-				stoppedEarly = true
-				break
-			}
-
-			lineBytes := len(displayLine) + 1
-			if lineBytes > remainingBytes {
-				remainingBytes = 0
-				truncated = true
-				stoppedEarly = true
-				break
-			}
-
-			matchedLines = append(matchedLines, displayLine)
-			remainingBytes -= lineBytes
-		}
+		remainingBytes = nextRemaining
 
 		if stoppedEarly {
 			cancel()

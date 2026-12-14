@@ -370,6 +370,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestPrepareSweepPreCommitCrossBoundaryBlockedRenameAndMonorepo`: Verifies cross-boundary blocked-to-reviewable and reviewable-to-blocked renames (`git mv`), monorepo subdirectory scoping, and `parsePreCommitTrackedNameStatusZ` classification so blocked files stay excluded while renamed reviewable targets remain scanned and redacted.
 - `TestPrepareSweepPreCommitFailClosedSecondaryGitErrorsAndUnbornPerBranch`: Verifies fail-closed error handling in `--pre-commit` mode on canceled contexts and corrupted staged blobs alongside unborn-HEAD per-branch findings directory resolution for both absent and present ledgers.
 - `TestPrepareSweepPreCommitRenderConfigMatrixAndColonGrepRedaction`: Verifies pre-commit bundle rendering under `light` + `single-agent`, `--no-skills`, and zero-change exits, NUL-delimited `--grep` filtering on filenames containing colons, and complete secret redaction across queries, prior-findings fields, and check details in every Markdown and JSON renderer.
+- `TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming`: Verifies full-line NUL tracking across bounded grep-line reads, fail-closed multiline-filename and malformed-framing filtering (including spoofed tree-ref prefixes), and POSIX `git grep` exclusion of blocked and exempt files containing literal newlines while preserving subsequent normal matches.
 
 ### internal/templates/templates_test.go
 

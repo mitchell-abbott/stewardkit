@@ -1,9 +1,11 @@
 package sweepprep
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2667,6 +2669,249 @@ func TestPrepareSweepPreCommitRenderConfigMatrixAndColonGrepRedaction(t *testing
 					t.Errorf("secret %q leaked in %s", sec, out.name)
 				}
 			}
+		}
+	})
+}
+
+func TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming(t *testing.T) {
+	t.Run("readBoundedLine_and_stream_overlong_single_line_with_nul", func(t *testing.T) {
+		longPath := strings.Repeat("a", maxGrepRawLineBytes+128)
+		stream := longPath + "\x001\x00MATCH\nsrc/ok.go\x007\x00MATCH\n"
+
+		r := bufio.NewReaderSize(strings.NewReader(stream), maxGrepRawLineBytes)
+		line1, exc1, nul1, err1 := readBoundedLine(r, maxGrepRawLineBytes)
+		if err1 != nil {
+			t.Fatalf("readBoundedLine line1 err = %v", err1)
+		}
+		if len(line1) != maxGrepRawLineBytes {
+			t.Errorf("line1 len = %d, want %d", len(line1), maxGrepRawLineBytes)
+		}
+		if !exc1 || !nul1 {
+			t.Errorf("line1 exceeded=%v hasNUL=%v, want true, true", exc1, nul1)
+		}
+
+		line2, exc2, nul2, err2 := readBoundedLine(r, maxGrepRawLineBytes)
+		if err2 != nil {
+			t.Fatalf("readBoundedLine line2 err = %v", err2)
+		}
+		if string(line2) != "src/ok.go\x007\x00MATCH" || exc2 || !nul2 {
+			t.Errorf("line2 = (%q, exc=%v, nul=%v), want (%q, false, true)", string(line2), exc2, nul2, "src/ok.go\x007\x00MATCH")
+		}
+
+		if _, _, _, err3 := readBoundedLine(r, maxGrepRawLineBytes); !errors.Is(err3, io.EOF) {
+			t.Errorf("line3 err = %v, want io.EOF", err3)
+		}
+
+		// Also verify NUL detection in discarded tail within a single ReadLine fragment (buffer > maxBytes).
+		smallR := bufio.NewReaderSize(strings.NewReader("0123456789abcdef0123\x001\x00MATCH\n"), 4096)
+		sLine, sExc, sNUL, sErr := readBoundedLine(smallR, 16)
+		if sErr != nil || string(sLine) != "0123456789abcdef" || !sExc || !sNUL {
+			t.Errorf("single-fragment discard = (%q, exc=%v, nul=%v, err=%v), want (16B, true, true, nil)", string(sLine), sExc, sNUL, sErr)
+		}
+
+		// Verify stream parser does NOT latch inMultilinePath on overlong single-line record with NUL,
+		// so the subsequent valid line is preserved.
+		matches, _, _, _ := parseGrepOutputStream(
+			strings.NewReader(stream),
+			"",
+			"",
+			false,
+			nil,
+			nil,
+			"grep",
+			maxGrepLinesPerQuery,
+			maxInteractionRefBytes,
+		)
+		if len(matches) != 1 || matches[0] != "src/ok.go:7:MATCH" {
+			t.Errorf("matches = %#v, want [\"src/ok.go:7:MATCH\"]", matches)
+		}
+	})
+
+	t.Run("readBoundedLine_and_stream_overlong_multiline_without_nul", func(t *testing.T) {
+		overlongLine1 := strings.Repeat("b", maxGrepRawLineBytes+128)
+		stream := overlongLine1 + "\nfoo.txt\x001\x00SECRET\nsrc/ok.go\x009\x00SAFE\n"
+
+		r := bufio.NewReaderSize(strings.NewReader(stream), maxGrepRawLineBytes)
+		line1, exc1, nul1, err1 := readBoundedLine(r, maxGrepRawLineBytes)
+		if err1 != nil {
+			t.Fatalf("readBoundedLine line1 err = %v", err1)
+		}
+		if len(line1) != maxGrepRawLineBytes || !exc1 || nul1 {
+			t.Errorf("line1 = (len=%d, exc=%v, nul=%v), want (len=%d, true, false)", len(line1), exc1, nul1, maxGrepRawLineBytes)
+		}
+		line2, exc2, nul2, err2 := readBoundedLine(r, maxGrepRawLineBytes)
+		if err2 != nil {
+			t.Fatalf("readBoundedLine line2 err = %v", err2)
+		}
+		if string(line2) != "foo.txt\x001\x00SECRET" || exc2 || !nul2 {
+			t.Errorf("line2 = (%q, exc=%v, nul=%v), want (%q, false, true)", string(line2), exc2, nul2, "foo.txt\x001\x00SECRET")
+		}
+
+		// Verify overlong line 1 latches inMultilinePath=true, dropping line 2 (foo.txt\x001\x00SECRET),
+		// while preserving the subsequent normal line src/ok.go:9:SAFE.
+		matches, _, _, _ := parseGrepOutputStream(
+			strings.NewReader(stream),
+			"",
+			"",
+			false,
+			nil,
+			nil,
+			"grep",
+			maxGrepLinesPerQuery,
+			maxInteractionRefBytes,
+		)
+		if len(matches) != 1 || matches[0] != "src/ok.go:9:SAFE" {
+			t.Errorf("matches = %#v, want [\"src/ok.go:9:SAFE\"]", matches)
+		}
+	})
+
+	t.Run("three_line_multiline_filename_and_strict_headprefix_framing", func(t *testing.T) {
+		headSHA := strings.Repeat("a", 40)
+		headPrefix := headSHA + ":"
+		stream := strings.Join([]string{
+			// 3-line multiline filename: all 3 lines must be dropped.
+			headPrefix + "dir/line1",
+			"line2",
+			"line3.go\x003\x00LEAKED_3LINE",
+			// Exempt multiline filename with spoofed <headSHA>: prefix on line 2: must be dropped before headPrefix check.
+			headPrefix + "docs/nits/a.md",
+			headPrefix + "spoofed.go\x001\x00SPOOFED_SHA",
+			// Malformed framing lines: missing headPrefix, empty gitPath, non-digit line number, missing second NUL.
+			"other:src/bad.go\x004\x00BAD_PREFIX",
+			headPrefix + "\x005\x00EMPTY_PATH",
+			headPrefix + "src/bad.go\x00abc\x00BAD_LINENO",
+			headPrefix + "src/bad.go\x0012:NO_SECOND_NUL",
+			// Normal valid line following multiline & malformed records: must be preserved.
+			headPrefix + "src/ok.go\x0011\x00GOOD_MATCH",
+		}, "\n") + "\n"
+
+		matches, _, _, _ := parseGrepOutputStream(
+			strings.NewReader(stream),
+			headPrefix,
+			"",
+			false,
+			nil,
+			[]string{"docs/nits/**"},
+			"auto-symbol",
+			maxGrepLinesPerQuery,
+			maxInteractionRefBytes,
+		)
+		if len(matches) != 1 || matches[0] != "src/ok.go:11:GOOD_MATCH" {
+			t.Errorf("matches = %#v, want [\"src/ok.go:11:GOOD_MATCH\"]", matches)
+		}
+	})
+
+	t.Run("posix_git_precommit_multiline_blocked_filename", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("newline in filename is not supported on Windows")
+		}
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		const token = "unique_multiline_secret_marker"
+		writeFile(t, filepath.Join(repo, ".env.prod\nfoo.txt"), "DB_PASSWORD="+token+"\n")
+		writeFile(t, filepath.Join(repo, "src", "ok.go"), "package src\n\nconst Marker = \""+token+"\"\n")
+		runGitTest(t, repo, "add", "-f", ".env.prod\nfoo.txt", "src/ok.go")
+
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:    true,
+			HomeDir:      home,
+			DiskUsageFn:  ampleDisk,
+			GrepPatterns: []string{token},
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--pre-commit multiline blocked) failed: %v", err)
+		}
+
+		var foundSafe bool
+		for _, ref := range rep.InteractionRefs {
+			if ref.Query != token {
+				continue
+			}
+			for _, m := range ref.Matches {
+				if strings.Contains(m, "foo.txt") || strings.Contains(m, ".env.prod") || strings.Contains(m, "DB_PASSWORD") {
+					t.Errorf("multiline blocked filename leaked into interaction_refs: %q", m)
+				}
+				if strings.HasPrefix(m, "src/ok.go:3:") {
+					foundSafe = true
+				}
+			}
+		}
+		if !foundSafe {
+			t.Errorf("expected src/ok.go:3: match in interaction_refs, got %+v", rep.InteractionRefs)
+		}
+		if strings.Contains(rep.BundleMarkdown, "foo.txt:1:") || strings.Contains(rep.BundleMarkdown, "DB_PASSWORD="+token) {
+			t.Errorf("multiline blocked match leaked into BundleMarkdown")
+		}
+	})
+
+	t.Run("posix_git_standard_sweep_multiline_exempt_filename", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("newline in filename is not supported on Windows")
+		}
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		const sym = "uniqueMultilineExemptToken"
+		const leakGuard = "MULTILINE_EXEMPT_LEAK_GUARD"
+
+		writeFile(t, filepath.Join(repo, "docs", "nits", "a\nspoof.go"), sym+" "+leakGuard+"\n")
+		writeFile(t, filepath.Join(repo, "docs", "nits", "b.md\nHEAD:spoofed_head.go"), sym+" "+leakGuard+"\n")
+		writeFile(t, filepath.Join(repo, "src", "ok.go"), "package src\n\nfunc "+sym+"() string { return \"ok\" }\n")
+		runGitTest(t, repo, "add", "docs/nits/a\nspoof.go", "docs/nits/b.md\nHEAD:spoofed_head.go", "src/ok.go")
+		runGitTest(t, repo, "commit", "-m", "add multiline exempt fixtures and normal file")
+
+		// 1) Standard PrepareSweep (treeRef == headSHA)
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			HomeDir:      home,
+			DiskUsageFn:  ampleDisk,
+			GrepPatterns: []string{sym},
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(standard multiline exempt) failed: %v", err)
+		}
+
+		var foundSafe bool
+		for _, ref := range rep.InteractionRefs {
+			for _, m := range ref.Matches {
+				if strings.Contains(m, "spoof.go") || strings.Contains(m, "spoofed_head.go") || strings.Contains(m, leakGuard) {
+					t.Errorf("multiline exempt match leaked into PrepareSweep interaction_refs: %q", m)
+				}
+				if strings.HasPrefix(m, "src/ok.go:3:") {
+					foundSafe = true
+				}
+			}
+		}
+		if !foundSafe {
+			t.Errorf("expected src/ok.go:3: match in PrepareSweep interaction_refs, got %+v", rep.InteractionRefs)
+		}
+
+		// 2) Direct git grep against treeRef="HEAD" where line 2 literally begins with "HEAD:"
+		refs, err := collectInteractionRefsWithFilter(
+			context.Background(),
+			repo,
+			"HEAD",
+			".",
+			"",
+			[]string{"docs/nits/**"},
+			nil,
+			false,
+			"",
+			[]string{sym},
+			false,
+		)
+		if err != nil {
+			t.Fatalf("collectInteractionRefsWithFilter(HEAD) failed: %v", err)
+		}
+		var foundHeadSafe bool
+		for _, ref := range refs {
+			for _, m := range ref.Matches {
+				if strings.Contains(m, "spoof.go") || strings.Contains(m, "spoofed_head.go") || strings.Contains(m, leakGuard) {
+					t.Errorf("HEAD-spoofed multiline exempt match leaked: %q", m)
+				}
+				if strings.HasPrefix(m, "src/ok.go:3:") {
+					foundHeadSafe = true
+				}
+			}
+		}
+		if !foundHeadSafe {
+			t.Errorf("expected src/ok.go:3: match from treeRef=HEAD grep, got %+v", refs)
 		}
 	})
 }
