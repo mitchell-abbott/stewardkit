@@ -284,7 +284,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 
 // UnsupportedTestFileRe matches filenames of well-known test files in languages
 // not currently parsed by StewardKit (Haskell, Clojure, F#, Erlang, Julia,
-// Groovy, Solidity).
+// Groovy, Solidity, GDScript).
 var UnsupportedTestFileRe = regexp.MustCompile(
 	`(?:` +
 		`(?:Test|Spec)\.hs` +
@@ -294,6 +294,7 @@ var UnsupportedTestFileRe = regexp.MustCompile(
 		`|(?:^runtests|_test)\.jl` +
 		`|(?:Test|Spec)\.groovy` +
 		`|\.t\.sol` +
+		`|(?:^test_.*|_test)\.gd` +
 		`)$`,
 )
 

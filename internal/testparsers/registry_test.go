@@ -200,6 +200,19 @@ func TestRegistryUnsupportedTestFileRe(t *testing.T) {
 			t.Errorf("UnsupportedTestFileRe unexpectedly matched %q", name)
 		}
 	}
+
+	t.Run("gdscript_unsupported_test_files", func(t *testing.T) {
+		for _, name := range []string{"test_player.gd", "player_test.gd"} {
+			if !testparsers.UnsupportedTestFileRe.MatchString(name) {
+				t.Errorf("UnsupportedTestFileRe did not match %q", name)
+			}
+		}
+		for _, name := range []string{"player.gd", "my_test_player.gd"} {
+			if testparsers.UnsupportedTestFileRe.MatchString(name) {
+				t.Errorf("UnsupportedTestFileRe unexpectedly matched %q", name)
+			}
+		}
+	})
 }
 
 func TestRegistryAdapterForFileAll27Languages(t *testing.T) {

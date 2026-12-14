@@ -83,7 +83,7 @@ type preparedWinPath struct {
 }
 
 func prepareWinPath(p string) preparedWinPath {
-	norm := strings.ToLower(strings.ReplaceAll(stripWinExtendedPrefixAlways(p), `\`, "/"))
+	norm := stripWinExtendedPrefixSlashNormalized(strings.ToLower(strings.ReplaceAll(p, `\`, "/")))
 	vol, rest := winVolumeNameNormalized(norm)
 	if rest == "" {
 		if strings.HasPrefix(vol, "//") {
@@ -135,6 +135,139 @@ func isWithinBlockedDir(blockedDir, target, effectivePlatform string) bool {
 		return isWithinRootForOS(strings.ToLower(blockedDir), strings.ToLower(target), "darwin")
 	}
 	return isWithinRootForOS(blockedDir, target, runtime.GOOS)
+}
+
+// IsFilesystemRoot reports whether p is a filesystem root (such as "/" on POSIX
+// or a drive/UNC/drive-relative root such as "C:\", "\\server\share", or "\" on
+// Windows).
+func IsFilesystemRoot(p string) bool {
+	if p == "" {
+		return false
+	}
+	return isFilesystemRootNormalized(p, runtime.GOOS)
+}
+
+func isFilesystemRootNormalized(p, goos string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+	isWinOrBackslash := goos == "windows" || strings.HasPrefix(p, `\\`)
+	if isWinOrBackslash {
+		norm = stripWinExtendedPrefixSlashNormalized(norm)
+	}
+	vol, rest := winVolumeNameNormalized(norm)
+	if vol != "" {
+		if strings.HasPrefix(vol, "//") {
+			if isWinOrBackslash {
+				if vol == "//?/unc" || vol == "//./unc" {
+					return false
+				}
+				if strings.HasPrefix(vol, "//?/") || strings.HasPrefix(vol, "//./") {
+					if strings.HasPrefix(vol, "//?/volume{") || strings.HasPrefix(vol, "//./volume{") {
+						return strings.HasPrefix(rest, "/") && path.Clean(rest) == "/"
+					}
+					if vol != "//./." || strings.HasPrefix(p, `\\`) {
+						return false
+					}
+				} else {
+					return rest == "" || path.Clean(rest) == "/"
+				}
+			}
+		} else {
+			return strings.HasPrefix(rest, "/") && path.Clean(rest) == "/"
+		}
+	}
+	if goos == "windows" {
+		return strings.HasPrefix(norm, "/") && path.Clean(norm) == "/"
+	}
+	return strings.HasPrefix(p, "/") && path.Clean(p) == "/"
+}
+
+// GitExtraBlockedDirs locates the nearest enclosing git worktree root for dir
+// without spawning an untrusted git subprocess, so ResolveSafeExecutable blocks
+// repo-root decoys even when invoked from a nested monorepo subdirectory.
+// Relative GIT_WORK_TREE paths are resolved relative to dir, and filesystem
+// roots ("/" or Windows volume roots like "C:\") are never returned.
+func GitExtraBlockedDirs(dir string) []string {
+	start := dir
+	if start == "" {
+		if wd, err := os.Getwd(); err == nil {
+			start = wd
+		}
+	}
+	if start == "" {
+		return nil
+	}
+
+	var extra []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if clean == "" || IsFilesystemRoot(clean) {
+			return
+		}
+		if !seen[clean] {
+			seen[clean] = true
+			extra = append(extra, clean)
+		}
+	}
+	walkForGitRoot := func(base string) {
+		cur := filepath.Clean(base)
+		for {
+			if IsFilesystemRoot(cur) {
+				return
+			}
+			if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
+				add(cur)
+				return
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return
+			}
+			cur = parent
+		}
+	}
+
+	var resolvedClean string
+	if resolved, err := ResolvePathStrictCycles(start); err == nil {
+		resolvedClean = filepath.Clean(resolved)
+		walkForGitRoot(resolvedClean)
+	}
+	var absClean string
+	if abs, err := filepath.Abs(start); err == nil {
+		absClean = filepath.Clean(abs)
+		if absClean != resolvedClean {
+			walkForGitRoot(absClean)
+		}
+	}
+	if wt := strings.TrimSpace(os.Getenv("GIT_WORK_TREE")); wt != "" {
+		if filepath.IsAbs(wt) {
+			if resolvedWT, err := ResolvePathStrictCycles(wt); err == nil {
+				add(resolvedWT)
+			}
+			add(wt)
+		} else {
+			baseDir := start
+			if absClean != "" {
+				baseDir = absClean
+			}
+			joined := filepath.Join(baseDir, wt)
+			if resolvedWT, err := ResolvePathStrictCycles(joined); err == nil {
+				add(resolvedWT)
+			}
+			add(joined)
+			if resolvedClean != "" && resolvedClean != baseDir {
+				joinedResolved := filepath.Join(resolvedClean, wt)
+				if resolvedWT, err := ResolvePathStrictCycles(joinedResolved); err == nil {
+					add(resolvedWT)
+				}
+				add(joinedResolved)
+			}
+		}
+	}
+	return extra
 }
 
 // ResolveSafeExecutable resolves binaryName from PATH while defending against
@@ -207,7 +340,7 @@ func ResolveSafeExecutable(
 	}
 	addBlocked := func(p string) {
 		clean := filepath.Clean(p)
-		if clean == "" {
+		if clean == "" || IsFilesystemRoot(clean) {
 			return
 		}
 		key := clean

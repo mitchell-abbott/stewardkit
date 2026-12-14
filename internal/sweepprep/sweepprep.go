@@ -1208,6 +1208,21 @@ func collectInteractionRefsWithFilter(
 	perFileCap := fmt.Sprintf("%d", maxGrepLinesPerQuery+1)
 	gitEnv := cleanGitEnv()
 
+	blockedDir := gitToplevel
+	if blockedDir != "" {
+		if fsutil.IsFilesystemRoot(blockedDir) {
+			blockedDir = ""
+		} else if resolved, rerr := fsutil.ResolvePathStrictCycles(blockedDir); rerr == nil && fsutil.IsFilesystemRoot(resolved) {
+			blockedDir = ""
+		} else if abs, aerr := filepath.Abs(blockedDir); aerr == nil && fsutil.IsFilesystemRoot(abs) {
+			blockedDir = ""
+		}
+	}
+	gitExe := fsutil.ResolveSafeExecutable("git", blockedDir, fsutil.GitExtraBlockedDirs(gitToplevel), "", nil)
+	if gitExe == "" {
+		return nil, &SweepPrepError{Msg: "unable to locate a safe git executable outside the repository"}
+	}
+
 	for _, q := range queries {
 		safeQuery := prescreens.RedactSecretsInText(q.pattern)
 		if remainingBytes <= 0 {
@@ -1243,10 +1258,11 @@ func collectInteractionRefsWithFilter(
 			grepArgs = append(grepArgs, treeRef)
 		}
 		grepArgs = append(grepArgs, "--", scope)
-		cmd := exec.CommandContext(qCtx, "git", grepArgs...)
+		cmd := exec.CommandContext(qCtx, gitExe, grepArgs...)
 		cmd.Env = gitEnv
 		cmd.WaitDelay = gitutil.DefaultWaitDelay
 		cmd.Stderr = io.Discard
+		fsutil.ConfigureProcessGroup(cmd)
 
 		stdout, pipeErr := cmd.StdoutPipe()
 		if pipeErr != nil {
@@ -1263,6 +1279,8 @@ func collectInteractionRefsWithFilter(
 			}
 			continue
 		}
+		pt, _ := fsutil.AttachProcessTree(cmd)
+		stopKill := context.AfterFunc(qCtx, pt.Kill)
 
 		matchedLines, nextRemaining, truncated, stoppedEarly := parseGrepOutputStream(
 			stdout,
@@ -1282,6 +1300,8 @@ func collectInteractionRefsWithFilter(
 		}
 		_ = stdout.Close()
 		waitErr := cmd.Wait()
+		stopKill()
+		pt.Close()
 		timedOut := !stoppedEarly && errors.Is(qCtx.Err(), context.DeadlineExceeded)
 		cancel()
 
@@ -1747,10 +1767,14 @@ func runOptInTests(
 		}
 	}
 
+	runCtx, cancelRun := context.WithTimeout(ctx, time.Duration(testTimeoutSec)*time.Second)
+	defer cancelRun()
+
 	t0 := time.Now()
-	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	cmd.Dir = root
-	configureProcessGroup(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	fsutil.ConfigureProcessGroup(cmd)
 
 	pr, pw, pipeErr := os.Pipe()
 	if pipeErr != nil {
@@ -1773,8 +1797,10 @@ func runOptInTests(
 	// Close write end in parent so EOF fires when child (and its descendants) exit.
 	_ = pw.Close()
 
-	tree := attachProcessTree(cmd)
-	defer tree.close()
+	tree, _ := fsutil.AttachProcessTree(cmd)
+	defer tree.Close()
+	stopKill := context.AfterFunc(runCtx, tree.Kill)
+	defer stopKill()
 
 	// Keep at least 4 KiB of lookback ahead of the 16 KiB tail boundary (bounded
 	// at 24 KiB) so secrets straddling the 16 KiB boundary are fully visible to
@@ -1804,9 +1830,6 @@ func runOptInTests(
 		waitDone <- cmd.Wait()
 	}()
 
-	timer := time.NewTimer(time.Duration(testTimeoutSec) * time.Second)
-	defer timer.Stop()
-
 	var (
 		timedOut bool
 		passed   bool
@@ -1819,6 +1842,9 @@ func runOptInTests(
 			zero := 0
 			exitCode = &zero
 			passed = true
+		} else if runCtx.Err() != nil {
+			timedOut = true
+			passed = false
 		} else {
 			var ee *exec.ExitError
 			if errors.As(waitErr, &ee) {
@@ -1830,23 +1856,17 @@ func runOptInTests(
 			}
 			passed = false
 		}
-	case <-timer.C:
+	case <-runCtx.Done():
 		timedOut = true
 		passed = false
-		tree.kill(cmd)
-		select {
-		case <-waitDone:
-		case <-time.After(2 * time.Second):
-		}
-	case <-ctx.Done():
-		timedOut = true
-		passed = false
-		tree.kill(cmd)
+		tree.Kill()
 		select {
 		case <-waitDone:
 		case <-time.After(2 * time.Second):
 		}
 	}
+	stopKill()
+	tree.Close()
 
 	select {
 	case <-readerDone:
@@ -2218,7 +2238,7 @@ func writeBundleSafely(outPath, repoRoot, bundleMarkdown string) (string, error)
 		return current, nil
 	}
 
-	if werr := fsutil.WriteFileAtomic(current, []byte(bundleMarkdown), 0o644); werr != nil {
+	if werr := fsutil.WriteFileAtomic(current, []byte(bundleMarkdown), 0o600); werr != nil {
 		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to write bundle to %s: %v", current, werr), Err: werr}
 	}
 	return current, nil
@@ -2692,9 +2712,22 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		}
 	}
 
+	// Unconditionally redact matched secrets ONCE after static pre-screens complete,
+	// releasing raw unredacted diff buffers so GC can reclaim them.
+	redactedDiffStat := prescreens.RedactSecretsInText(diffStat)
+	redactedDiffText := prescreens.RedactSecretsInText(diffText)
+	redactedIncStat := prescreens.RedactSecretsInText(incrementalDiffStat)
+	redactedIncText := prescreens.RedactSecretsInText(incrementalDiffText)
+	diffStat = ""
+	diffText = ""
+	incrementalDiffStat = ""
+	incrementalDiffText = ""
+	diffBytes = len(redactedDiffText)
+	incrementalDiffBytes = len(redactedIncText)
+
 	diffForAutoRefs := ""
-	if autoRefs && diffText != "" {
-		diffForAutoRefs = prescreens.RedactSecretsInText(diffText)
+	if autoRefs && redactedDiffText != "" {
+		diffForAutoRefs = redactedDiffText
 	}
 	interactionRefs, err := collectInteractionRefs(
 		ctx,
@@ -2741,7 +2774,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		specialistRouting = &routing
 	}
 
-	bundleMarkdown := RenderHandoffBundle(HandoffRenderInput{
+	bundleMarkdown := renderHandoffBundle(HandoffRenderInput{
 		Mode:                     cfg.Mode,
 		Branch:                   branch,
 		BaseRef:                  effectiveBase,
@@ -2754,12 +2787,12 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		SkipChecks:               opts.SkipChecks,
 		ReviewableFiles:          reviewableFiles,
 		ExemptFiles:              exemptFiles,
-		DiffStat:                 diffStat,
-		DiffText:                 diffText,
+		DiffStat:                 redactedDiffStat,
+		DiffText:                 redactedDiffText,
 		ZeroChangeExit:           zeroChangeExit,
 		PrevSHA:                  resolvedPrevSHA,
-		IncrementalDiffStat:      incrementalDiffStat,
-		IncrementalDiffText:      incrementalDiffText,
+		IncrementalDiffStat:      redactedIncStat,
+		IncrementalDiffText:      redactedIncText,
 		SecurityAuditEnabled:     securityAuditEnabled,
 		SecurityAuditRequired:    securityAuditRequired,
 		SecurityTriggers:         securityTriggers,
@@ -2771,7 +2804,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		TestResult:               testResult,
 		PrescreenFindings:        prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
-	})
+	}, true)
 
 	var bundlePath *string
 	if opts.OutPath != nil {
@@ -2797,15 +2830,15 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		Checks:                   checkList,
 		ReviewableFiles:          reviewableFiles,
 		ExemptFiles:              exemptFiles,
-		DiffStat:                 diffStat,
-		DiffText:                 diffText,
+		DiffStat:                 redactedDiffStat,
+		DiffText:                 redactedDiffText,
 		DiffBytes:                diffBytes,
 		ZeroChangeExit:           zeroChangeExit,
 		BundleMarkdown:           bundleMarkdown,
 		BundlePath:               bundlePath,
 		PrevSHA:                  resolvedPrevSHA,
-		IncrementalDiffStat:      incrementalDiffStat,
-		IncrementalDiffText:      incrementalDiffText,
+		IncrementalDiffStat:      redactedIncStat,
+		IncrementalDiffText:      redactedIncText,
 		IncrementalDiffBytes:     incrementalDiffBytes,
 		SecurityAuditEnabled:     securityAuditEnabled,
 		SecurityAuditRequired:    securityAuditRequired,

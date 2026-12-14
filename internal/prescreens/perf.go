@@ -99,7 +99,11 @@ func posixStem(name string) string {
 
 // isPerfExcludedPath mirrors Python `_is_perf_excluded_path`.
 func isPerfExcludedPath(relPath string) bool {
-	norm := strings.TrimLeft(strings.ReplaceAll(relPath, `\`, "/"), "./")
+	norm := strings.ReplaceAll(relPath, `\`, "/")
+	norm = strings.TrimLeft(norm, "/")
+	for strings.HasPrefix(norm, "./") {
+		norm = norm[2:]
+	}
 	if norm == "" {
 		return true
 	}
@@ -1082,13 +1086,15 @@ type pyStmtSpan struct {
 	indent int
 }
 
-// splitPyStatements slices tokens into logical statements separated by ptNewline or top-level ptSemi.
+// splitPyStatements slices tokens into logical statements separated by ptNewline.
+// Semicolons stay within the same logical line so single-line compound suites
+// (e.g. `for x in items: a = 1; re.compile(...)`) evaluate under their header scope.
 func splitPyStatements(tokens []pyPerfTok) []pyStmtSpan {
 	stmts := make([]pyStmtSpan, 0, 64)
 	n := len(tokens)
 	i := 0
 	for i < n {
-		if tokens[i].kind == ptNewline || tokens[i].kind == ptSemi {
+		if tokens[i].kind == ptNewline {
 			i++
 			continue
 		}
@@ -1103,7 +1109,7 @@ func splitPyStatements(tokens []pyPerfTok) []pyStmtSpan {
 				if depth > 0 {
 					depth--
 				}
-			} else if depth == 0 && (k == ptNewline || k == ptSemi) {
+			} else if depth == 0 && k == ptNewline {
 				break
 			}
 			i++
@@ -1269,6 +1275,11 @@ func extractPyASTPerfFindings(
 					} else {
 						break
 					}
+				}
+				continue
+			case ptSemi:
+				if parenDepth == 0 {
+					lambdaStack = lambdaStack[:0]
 				}
 				continue
 			case ptIdent:

@@ -439,6 +439,8 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 	topParenDepth := 0
 	atStmtStart := true
 	afterAsync := false
+	stmtIsCompound := false
+	topLambdaDepth := 0
 	lastCloseIdx := -2
 
 	n := len(source)
@@ -574,9 +576,26 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 				continue
 			}
 			if ch == '\\' {
+				if checkPEP701 && inFExprDepth > 0 {
+					addFinding(
+						lineNo,
+						"pep701_fstring_backslash",
+						fmt.Sprintf("PEP 701 backslash inside f-string expression is incompatible with Python %s", minVerStr),
+						lineAt(lineNo),
+					)
+				}
 				if pos+1 < n {
 					if source[pos+1] == '\n' {
 						lineNo++
+					} else if checkPEP701 && top.outerActiveQuotes != 0 {
+						if q := prefixMatchingQuote(top.outerActiveQuotes, source[pos+1:]); q != "" {
+							addFinding(
+								lineNo,
+								"pep701_fstring_same_quote",
+								fmt.Sprintf("PEP 701 nested f-string literal reuses enclosing quote (%s) and is incompatible with Python %s", q, minVerStr),
+								lineAt(lineNo),
+							)
+						}
 					}
 					pos += 2
 				} else {
@@ -652,6 +671,8 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 			if !inFExpr && topParenDepth == 0 {
 				atStmtStart = true
 				afterAsync = false
+				stmtIsCompound = false
+				topLambdaDepth = 0
 			}
 			continue
 		}
@@ -872,6 +893,34 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 				if topParenDepth == 0 {
 					atStmtStart = true
 					afterAsync = false
+					stmtIsCompound = false
+					topLambdaDepth = 0
+				}
+				pos++
+				continue
+			case ':':
+				if topParenDepth == 0 {
+					if pos+1 < n && source[pos+1] == '=' {
+						atStmtStart = false
+						afterAsync = false
+						pos += 2
+						continue
+					}
+					if topLambdaDepth > 0 {
+						topLambdaDepth--
+						atStmtStart = false
+						afterAsync = false
+					} else if stmtIsCompound {
+						atStmtStart = true
+						afterAsync = false
+						stmtIsCompound = false
+					} else {
+						atStmtStart = false
+						afterAsync = false
+					}
+				} else {
+					atStmtStart = false
+					afterAsync = false
 				}
 				pos++
 				continue
@@ -892,6 +941,7 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 					case "async":
 						atStmtStart = false
 						afterAsync = true
+						stmtIsCompound = false
 					case "def":
 						if checkPEP695 && looksLikePEP695GenericDef(source, nextPos) {
 							addFinding(
@@ -903,6 +953,7 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 						}
 						atStmtStart = false
 						afterAsync = false
+						stmtIsCompound = true
 					case "class":
 						if checkPEP695 && looksLikePEP695GenericDef(source, nextPos) {
 							addFinding(
@@ -914,6 +965,7 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 						}
 						atStmtStart = false
 						afterAsync = false
+						stmtIsCompound = true
 					case "type":
 						if checkPEP695 && looksLikePEP695TypeAlias(source, nextPos, &lastCloseIdx) {
 							addFinding(
@@ -925,6 +977,7 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 						}
 						atStmtStart = false
 						afterAsync = false
+						stmtIsCompound = false
 					case "except":
 						if checkPEP654 {
 							k := skipSpacesTabs(source, nextPos)
@@ -939,22 +992,44 @@ func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []Pr
 						}
 						atStmtStart = false
 						afterAsync = false
+						stmtIsCompound = true
+					case "if", "elif", "else", "for", "while", "try", "finally", "with", "match", "case":
+						atStmtStart = false
+						afterAsync = false
+						stmtIsCompound = true
 					default:
 						atStmtStart = false
 						afterAsync = false
+						stmtIsCompound = false
+						if ident == "lambda" {
+							topLambdaDepth++
+						}
 					}
-				} else if afterAsync && ident == "def" {
-					if checkPEP695 && looksLikePEP695GenericDef(source, nextPos) {
-						addFinding(
-							lineNo,
-							"python_syntax_compat",
-							fmt.Sprintf("Incompatible with Python >=%s: PEP 695 generic function syntax requires Python 3.12+", minVerStr),
-							lineAt(lineNo),
-						)
+				} else if afterAsync {
+					switch ident {
+					case "def":
+						if checkPEP695 && looksLikePEP695GenericDef(source, nextPos) {
+							addFinding(
+								lineNo,
+								"python_syntax_compat",
+								fmt.Sprintf("Incompatible with Python >=%s: PEP 695 generic function syntax requires Python 3.12+", minVerStr),
+								lineAt(lineNo),
+							)
+						}
+						stmtIsCompound = true
+					case "for", "with":
+						stmtIsCompound = true
+					default:
+						if ident == "lambda" {
+							topLambdaDepth++
+						}
 					}
 					afterAsync = false
 				} else {
 					afterAsync = false
+					if ident == "lambda" {
+						topLambdaDepth++
+					}
 				}
 			}
 			pos = nextPos

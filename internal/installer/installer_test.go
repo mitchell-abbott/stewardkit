@@ -283,6 +283,52 @@ func TestSyncRepoLifecycleCheckDriftBackfillCapAndSymlinks(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(unRepo, config.ConfigFilename)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf(".stewardkit.toml should have been removed with RemoveConfig=true")
 	}
+
+	// 6. Regular-file parent collision (.github) fails closed in SyncRepo (--check, normal, --backfill-harnesses)
+	t.Run("SyncRepo fails closed on regular-file parent with zero partial writes", func(t *testing.T) {
+		t.Parallel()
+		legacyCfg := "[stewardkit]\nprofile = \"standard\"\nharnesses = [\"antigravity\", \"claude\", \"codex\", \"copilot\", \"junie\"]\n"
+
+		cases := []struct {
+			name string
+			opts installer.SyncOptions
+		}{
+			{name: "sync", opts: installer.SyncOptions{}},
+			{name: "check", opts: installer.SyncOptions{Check: true}},
+			{name: "backfill-harnesses", opts: installer.SyncOptions{BackfillHarnesses: true}},
+		}
+		for _, tc := range cases {
+			badRepo := t.TempDir()
+			cfgPath := filepath.Join(badRepo, config.ConfigFilename)
+			if err := os.WriteFile(cfgPath, []byte(legacyCfg), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(badRepo, ".github"), []byte("regular file\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := installer.SyncRepo(ctx, badRepo, tc.opts)
+			if err == nil {
+				t.Fatalf("%s: expected *config.ConfigError, got nil", tc.name)
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("%s: expected *config.ConfigError, got %T: %v", tc.name, err, err)
+			}
+			gotCfg, rerr := os.ReadFile(cfgPath)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			if string(gotCfg) != legacyCfg {
+				t.Errorf("%s: .stewardkit.toml was modified despite pre-validation failure:\n%q", tc.name, string(gotCfg))
+			}
+			for _, unwanted := range []string{"AGENTS.md", "CLAUDE.md"} {
+				if _, statErr := os.Lstat(filepath.Join(badRepo, unwanted)); !errors.Is(statErr, os.ErrNotExist) {
+					t.Errorf("%s: partial file %q was created (stat err: %v)", tc.name, unwanted, statErr)
+				}
+			}
+		}
+	})
 }
 
 func TestInitRepoProfilesTeamAuditsCIAndPerBranchFindings(t *testing.T) {
@@ -386,6 +432,76 @@ func TestInitRepoProfilesTeamAuditsCIAndPerBranchFindings(t *testing.T) {
 	if !strings.Contains(string(readmeData), "Per-Branch Findings & Sweep Logs") {
 		t.Errorf("unexpected findings dir README content:\n%s", string(readmeData))
 	}
+
+	t.Run("non-directory ancestor paths fail closed before writing any files", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name         string
+			setup        func(t *testing.T, repo string)
+			scaffoldDocs bool
+		}{
+			{
+				name: "docs is a regular file",
+				setup: func(t *testing.T, repo string) {
+					t.Helper()
+					if err := os.WriteFile(filepath.Join(repo, "docs"), []byte("not a dir\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				},
+				scaffoldDocs: true,
+			},
+			{
+				name: "docs/nits is a regular file",
+				setup: func(t *testing.T, repo string) {
+					t.Helper()
+					if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(repo, "docs", "nits"), []byte("not a dir\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				},
+				scaffoldDocs: true,
+			},
+			{
+				name: ".github is a regular file",
+				setup: func(t *testing.T, repo string) {
+					t.Helper()
+					if err := os.WriteFile(filepath.Join(repo, ".github"), []byte("not a dir\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				},
+				scaffoldDocs: false,
+			},
+		}
+
+		for _, tc := range cases {
+			for _, dryRun := range []bool{true, false} {
+				repo := t.TempDir()
+				tc.setup(t, repo)
+
+				_, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+					Profile:      strP("standard"),
+					ScaffoldDocs: tc.scaffoldDocs,
+					DryRun:       dryRun,
+				})
+				if err == nil {
+					t.Fatalf("%s (dryRun=%v): expected *config.ConfigError, got nil", tc.name, dryRun)
+				}
+				var cfgErr *config.ConfigError
+				if !errors.As(err, &cfgErr) {
+					t.Fatalf("%s (dryRun=%v): expected *config.ConfigError, got %T: %v", tc.name, dryRun, err, err)
+				}
+				// Verify zero partial files were written (no .stewardkit.toml, no AGENTS.md).
+				for _, unwanted := range []string{config.ConfigFilename, "AGENTS.md", "CLAUDE.md"} {
+					if _, statErr := os.Lstat(filepath.Join(repo, unwanted)); !errors.Is(statErr, os.ErrNotExist) {
+						t.Errorf("%s (dryRun=%v): partial file %q was created (stat err: %v)", tc.name, dryRun, unwanted, statErr)
+					}
+				}
+			}
+		}
+	})
 }
 
 func TestInstallGlobalEmbeddedSymlinkDryRunDotfilesAndLeafSymlinkRejection(t *testing.T) {

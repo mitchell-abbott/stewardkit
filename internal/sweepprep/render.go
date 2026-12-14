@@ -298,12 +298,24 @@ type HandoffRenderInput struct {
 // RenderHandoffBundle renders the self-contained Frozen Review Handoff Bundle Markdown document,
 // unconditionally redacting matched secrets across diffs, grep hits, prescreen snippets, and test output.
 func RenderHandoffBundle(in HandoffRenderInput) string {
+	return renderHandoffBundle(in, false)
+}
+
+func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 	orchMode := in.OrchestrationMode
 	if orchMode == "" {
 		orchMode = "auto"
 	}
-	safeDiffText := prescreens.RedactSecretsInText(in.DiffText)
-	safeIncrementalDiffText := prescreens.RedactSecretsInText(in.IncrementalDiffText)
+	safeDiffStat := in.DiffStat
+	safeDiffText := in.DiffText
+	safeIncStat := in.IncrementalDiffStat
+	safeIncrementalDiffText := in.IncrementalDiffText
+	if !alreadyRedacted {
+		safeDiffStat = prescreens.RedactSecretsInText(in.DiffStat)
+		safeDiffText = prescreens.RedactSecretsInText(in.DiffText)
+		safeIncStat = prescreens.RedactSecretsInText(in.IncrementalDiffStat)
+		safeIncrementalDiffText = prescreens.RedactSecretsInText(in.IncrementalDiffText)
+	}
 
 	wtLabel := "clean"
 	if in.Dirty {
@@ -492,7 +504,6 @@ func RenderHandoffBundle(in HandoffRenderInput) string {
 	}
 
 	lines = append(lines, "", "## Diff Stat", "")
-	safeDiffStat := prescreens.RedactSecretsInText(in.DiffStat)
 	if safeDiffStat != "" {
 		lines = append(lines, renderFencedBlock(safeDiffStat, "text"))
 	} else {
@@ -507,7 +518,6 @@ func RenderHandoffBundle(in HandoffRenderInput) string {
 			fmt.Sprintf("- **Range:** %s..%s", renderInlineCode(*in.PrevSHA), renderInlineCode(in.HeadSHA)),
 			"",
 		)
-		safeIncStat := prescreens.RedactSecretsInText(in.IncrementalDiffStat)
 		if safeIncStat != "" {
 			lines = append(lines, renderFencedBlock(safeIncStat, "text"), "")
 		}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -857,6 +856,15 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	symlinkTriggersByPath := make(map[string][]string)
 	totalBytes := 0
 
+	dirCache, openErr := newVerifiedDirRootCache(root, defaultMaxBaselineDirRoots)
+	if openErr != nil {
+		return nil, &SweepPrepError{
+			Msg: fmt.Sprintf("unable to open repository root %s: %v", root, openErr),
+			Err: openErr,
+		}
+	}
+	defer dirCache.close()
+
 	for _, item := range tracked {
 		relPath := item.relPath
 		gitMode := item.gitMode
@@ -872,38 +880,23 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 			continue
 		}
 
-		fullPath := filepath.Join(root, filepath.FromSlash(relPath))
 		var size int
 		if gitMode == "120000" {
 			symlinkTriggersByPath[relPath] = append(symlinkTriggersByPath[relPath], "tracked git symlink (mode 120000)")
 			size = 0
 		} else {
-			contained, cerr := fsutil.EnsureContained(root, fullPath)
-			if cerr != nil {
+			fileSize, status := dirCache.inspectFile(relPath)
+			switch status {
+			case baselineInspectRegular:
+				size = fileSize
+			case baselineInspectIntermediateSymlink:
 				symlinkTriggersByPath[relPath] = append(symlinkTriggersByPath[relPath], "working tree path traverses or is a symlink/junction")
 				size = 0
-			} else {
-				isLink, linkErr := fsutil.IsSymlinkOrJunction(contained)
-				if linkErr != nil {
-					continue
-				}
-				if isLink {
-					symlinkTriggersByPath[relPath] = append(symlinkTriggersByPath[relPath], "working tree path is a symlink or junction")
-					size = 0
-				} else {
-					st, lerr := os.Lstat(contained)
-					if lerr != nil {
-						continue
-					}
-					if st.Mode()&os.ModeSymlink != 0 {
-						symlinkTriggersByPath[relPath] = append(symlinkTriggersByPath[relPath], "working tree path is a symlink or junction")
-						size = 0
-					} else if !st.Mode().IsRegular() {
-						continue
-					} else {
-						size = int(st.Size())
-					}
-				}
+			case baselineInspectLeafSymlink:
+				symlinkTriggersByPath[relPath] = append(symlinkTriggersByPath[relPath], "working tree path is a symlink or junction")
+				size = 0
+			default:
+				continue
 			}
 		}
 
@@ -911,6 +904,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		bySubsystem[subsystem] = append(bySubsystem[subsystem], fileWithSize{relPath: relPath, size: size})
 		totalBytes += size
 	}
+	dirCache.close()
 
 	var inventory *skills.SkillsInventory
 	if includeSkills {
@@ -1133,4 +1127,182 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		PerformanceDomains:       baselinePerfDomains,
 		OrchestrationMode:        cfg.OrchestrationMode,
 	}, nil
+}
+
+const defaultMaxBaselineDirRoots = 128
+
+type baselineInspectStatus int
+
+const (
+	baselineInspectRegular baselineInspectStatus = iota
+	baselineInspectIntermediateSymlink
+	baselineInspectLeafSymlink
+	baselineInspectSkip
+)
+
+// verifiedDirRootCache caches verified *os.Root handles for repository
+// subdirectories using segment-by-segment Lstat + OpenRoot + Stat(".") +
+// os.SameFile verification, preventing in-root symlink traversal and TOCTOU
+// swaps while keeping open file descriptors bounded.
+type verifiedDirRootCache struct {
+	root          *os.Root
+	dirs          map[string]*os.Root
+	ring          []string
+	ringPos       int
+	maxCachedDirs int
+	evictions     int
+}
+
+func newVerifiedDirRootCache(rootPath string, maxCachedDirs int) (*verifiedDirRootCache, error) {
+	r, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return nil, err
+	}
+	if maxCachedDirs < 0 {
+		maxCachedDirs = 0
+	}
+	return &verifiedDirRootCache{
+		root:          r,
+		dirs:          make(map[string]*os.Root),
+		maxCachedDirs: maxCachedDirs,
+	}, nil
+}
+
+func (c *verifiedDirRootCache) close() {
+	if c == nil {
+		return
+	}
+	for k, r := range c.dirs {
+		if r != nil && r != c.root {
+			_ = r.Close()
+		}
+		delete(c.dirs, k)
+	}
+	c.ring = nil
+	c.ringPos = 0
+	if c.root != nil {
+		_ = c.root.Close()
+		c.root = nil
+	}
+}
+
+func (c *verifiedDirRootCache) put(prefix string, nextRoot *os.Root) {
+	if old, exists := c.dirs[prefix]; exists {
+		if old != nil && old != c.root && old != nextRoot {
+			_ = old.Close()
+		}
+		c.dirs[prefix] = nextRoot
+		return
+	}
+	if len(c.dirs) >= c.maxCachedDirs {
+		evictKey := c.ring[c.ringPos]
+		if old := c.dirs[evictKey]; old != nil && old != c.root {
+			_ = old.Close()
+		}
+		delete(c.dirs, evictKey)
+		c.evictions++
+		c.ring[c.ringPos] = prefix
+		c.ringPos = (c.ringPos + 1) % c.maxCachedDirs
+	} else {
+		c.ring = append(c.ring, prefix)
+	}
+	c.dirs[prefix] = nextRoot
+}
+
+func (c *verifiedDirRootCache) inspectFile(relPath string) (int, baselineInspectStatus) {
+	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.ContainsRune(relPath, '\\') || strings.ContainsRune(relPath, 0) {
+		return 0, baselineInspectIntermediateSymlink
+	}
+	parts := strings.Split(relPath, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return 0, baselineInspectIntermediateSymlink
+		}
+	}
+
+	baseName := parts[len(parts)-1]
+	dirParts := parts[:len(parts)-1]
+
+	var (
+		dirRoot   *os.Root
+		transient []*os.Root
+	)
+	defer func() {
+		for _, r := range transient {
+			_ = r.Close()
+		}
+	}()
+
+	if len(dirParts) == 0 {
+		dirRoot = c.root
+	} else {
+		parentKey := strings.Join(dirParts, "/")
+		if cached, ok := c.dirs[parentKey]; ok {
+			dirRoot = cached
+		} else {
+			curRoot := c.root
+			prefix := ""
+			for _, seg := range dirParts {
+				if prefix == "" {
+					prefix = seg
+				} else {
+					prefix = prefix + "/" + seg
+				}
+				if cached, ok := c.dirs[prefix]; ok {
+					curRoot = cached
+					continue
+				}
+
+				dinfo, lerr := curRoot.Lstat(seg)
+				if lerr != nil {
+					if errors.Is(lerr, os.ErrNotExist) {
+						return 0, baselineInspectSkip
+					}
+					if isSymlinkLoopErr(lerr) {
+						return 0, baselineInspectIntermediateSymlink
+					}
+					return 0, baselineInspectSkip
+				}
+				if fsutil.IsInfoSymlinkOrJunction(dinfo) {
+					return 0, baselineInspectIntermediateSymlink
+				}
+				if !dinfo.IsDir() {
+					return 0, baselineInspectSkip
+				}
+
+				nextRoot, oerr := curRoot.OpenRoot(seg)
+				if oerr != nil {
+					if errors.Is(oerr, os.ErrNotExist) {
+						return 0, baselineInspectSkip
+					}
+					return 0, baselineInspectIntermediateSymlink
+				}
+				sinfo, serr := nextRoot.Stat(".")
+				if serr != nil || !os.SameFile(dinfo, sinfo) {
+					_ = nextRoot.Close()
+					return 0, baselineInspectIntermediateSymlink
+				}
+
+				if c.maxCachedDirs > 0 {
+					c.put(prefix, nextRoot)
+				} else {
+					transient = append(transient, nextRoot)
+				}
+				curRoot = nextRoot
+			}
+			dirRoot = curRoot
+		}
+	}
+
+	st, lerr := dirRoot.Lstat(baseName)
+	if lerr != nil {
+		return 0, baselineInspectSkip
+	}
+	if fsutil.IsInfoSymlinkOrJunction(st) {
+		return 0, baselineInspectLeafSymlink
+	}
+	if !st.Mode().IsRegular() {
+		return 0, baselineInspectSkip
+	}
+	return int(st.Size()), baselineInspectRegular
 }

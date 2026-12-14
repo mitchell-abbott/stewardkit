@@ -1144,7 +1144,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"projectless.exclude_paths":            srcIf(uProjRaw, "exclude_paths", "user", "default"),
 	}
 
-	if opts.DisableLocal {
+	if opts.DisableLocal || mode == ModeExcluded {
 		return &ResolvedConfig{Config: baseCfg, Sources: sources, GitContext: gitCtx}, nil
 	}
 

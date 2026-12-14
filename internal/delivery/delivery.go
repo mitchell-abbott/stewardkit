@@ -367,65 +367,6 @@ func lookupPathEnv(env map[string]string) (string, bool) {
 	return v, ok
 }
 
-// gitExtraBlockedDirs locates the nearest enclosing git worktree root for dir
-// without spawning an untrusted git subprocess, so ResolveGhExecutableWithBlocked
-// blocks repo-root decoys even when DefaultGhRunner is called directly from a
-// nested monorepo subdirectory.
-func gitExtraBlockedDirs(dir string) []string {
-	start := dir
-	if start == "" {
-		if wd, err := os.Getwd(); err == nil {
-			start = wd
-		}
-	}
-	if start == "" {
-		return nil
-	}
-
-	var extra []string
-	seen := make(map[string]bool)
-	add := func(p string) {
-		if p == "" {
-			return
-		}
-		clean := filepath.Clean(p)
-		if !seen[clean] {
-			seen[clean] = true
-			extra = append(extra, clean)
-		}
-	}
-	walkForGitRoot := func(base string) {
-		cur := filepath.Clean(base)
-		for {
-			if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
-				add(cur)
-				return
-			}
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				return
-			}
-			cur = parent
-		}
-	}
-
-	var resolvedClean string
-	if resolved, err := fsutil.ResolvePathStrictCycles(start); err == nil {
-		resolvedClean = filepath.Clean(resolved)
-		walkForGitRoot(resolvedClean)
-	}
-	if abs, err := filepath.Abs(start); err == nil {
-		absClean := filepath.Clean(abs)
-		if absClean != resolvedClean {
-			walkForGitRoot(absClean)
-		}
-	}
-	if wt := strings.TrimSpace(os.Getenv("GIT_WORK_TREE")); wt != "" {
-		add(wt)
-	}
-	return extra
-}
-
 // ResolveGhExecutable safely resolves the `gh` executable from PATH, skipping
 // empty/CWD/relative entries, refusing repo-local binaries or symlinks
 // targeting cwd or the current working directory, and verifying access(X_OK)
@@ -468,7 +409,7 @@ func ResolveGhExecutableWithBlocked(cwd string, extraBlockedDirs []string, platf
 
 func runGhWithBlocked(ctx context.Context, cmdArgs []string, cwd string, extraBlockedDirs []string) (*GhResult, error) {
 	if len(extraBlockedDirs) == 0 {
-		extraBlockedDirs = gitExtraBlockedDirs(cwd)
+		extraBlockedDirs = fsutil.GitExtraBlockedDirs(cwd)
 	}
 	ghExe := ResolveGhExecutableWithBlocked(cwd, extraBlockedDirs, "", nil)
 	if ghExe == "" {
@@ -493,14 +434,25 @@ func runGhWithBlocked(ctx context.Context, cmdArgs []string, cwd string, extraBl
 	cmd := exec.CommandContext(runCtx, ghExe, execArgs...)
 	cmd.Dir = cwd
 	cmd.WaitDelay = ghWaitDelay
-	configureGhProcessGroup(cmd)
+	fsutil.ConfigureProcessGroup(cmd)
 
 	stdout := &limitedBuffer{limit: ghMaxOutputBytes, onExceed: cancelRun}
 	stderr := &limitedBuffer{limit: ghMaxOutputBytes, onExceed: cancelRun}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		pt, _ := fsutil.AttachProcessTree(cmd)
+		if pt != nil {
+			defer pt.Close()
+			stopKill := context.AfterFunc(runCtx, pt.Kill)
+			err = cmd.Wait()
+			stopKill()
+		} else {
+			err = cmd.Wait()
+		}
+	}
 	if stdout.Exceeded() {
 		return nil, fmt.Errorf("gh stdout exceeded %d bytes: %w", ghMaxOutputBytes, errGhOutputTooLarge)
 	}

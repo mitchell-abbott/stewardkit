@@ -7,7 +7,7 @@ import (
 
 var (
 	javaTestFileRE   = regexp.MustCompile(`(?:Tests?|TestCase|IT)\.java$`)
-	kotlinTestFileRE = regexp.MustCompile(`(?:Tests?|Spec)\.kt$`)
+	kotlinTestFileRE = regexp.MustCompile(`(?:Tests?|TestCase|Spec|IT)\.kt$`)
 
 	jvmTestAnnotations = map[string]bool{
 		"Test":              true,

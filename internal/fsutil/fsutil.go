@@ -137,13 +137,41 @@ func equalCleanPath(a, b string) bool {
 }
 
 func stripWinExtendedPrefixAlways(p string) string {
-	if strings.HasPrefix(p, `\\?\UNC\`) || strings.HasPrefix(p, `\\?\unc\`) {
-		return `\\` + p[8:]
-	}
-	if strings.HasPrefix(p, `\\?\`) && len(p) >= 6 && p[5] == ':' {
-		return p[4:]
+	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\\.\`) {
+		rest := p[4:]
+		if len(rest) > 4 && strings.EqualFold(rest[:3], "UNC") && (rest[3] == '\\' || rest[3] == '/') && rest[4] != '\\' && rest[4] != '/' {
+			afterUNC := rest[4:]
+			if sep := strings.IndexAny(afterUNC, `\/`); sep > 0 && sep+1 < len(afterUNC) && afterUNC[sep+1] != '\\' && afterUNC[sep+1] != '/' {
+				server := afterUNC[:sep]
+				if server != "." && server != ".." && server != "?" {
+					return `\\` + afterUNC
+				}
+			}
+		}
+		if len(rest) >= 2 && isASCIIAlpha(rest[0]) && rest[1] == ':' && (len(rest) == 2 || rest[2] == '\\' || rest[2] == '/') {
+			return rest
+		}
 	}
 	return p
+}
+
+func stripWinExtendedPrefixSlashNormalized(norm string) string {
+	if strings.HasPrefix(norm, "//?/") || strings.HasPrefix(norm, "//./") {
+		rest := norm[4:]
+		if len(rest) > 4 && strings.HasPrefix(rest, "unc/") && rest[4] != '/' {
+			afterUNC := rest[4:]
+			if sep := strings.IndexByte(afterUNC, '/'); sep > 0 && sep+1 < len(afterUNC) && afterUNC[sep+1] != '/' {
+				server := afterUNC[:sep]
+				if server != "." && server != ".." && server != "?" {
+					return "//" + afterUNC
+				}
+			}
+		}
+		if len(rest) >= 2 && isASCIIAlpha(rest[0]) && rest[1] == ':' && (len(rest) == 2 || rest[2] == '/') {
+			return rest
+		}
+	}
+	return norm
 }
 
 func stripWinExtendedPrefix(target string) string {
@@ -167,7 +195,7 @@ func winVolumeNameNormalized(p string) (vol, rest string) {
 				end := 2 + firstSlash + 1 + secondSlash
 				return p[:end], p[end:]
 			}
-			if len(afterHost) > 0 {
+			if secondSlash < 0 && len(afterHost) > 0 {
 				return p, ""
 			}
 		}
@@ -180,8 +208,8 @@ func isWithinRootForOS(root, target, goos string) bool {
 		return false
 	}
 	if goos == "windows" {
-		rNorm := strings.ToLower(strings.ReplaceAll(stripWinExtendedPrefixAlways(root), `\`, "/"))
-		tNorm := strings.ToLower(strings.ReplaceAll(stripWinExtendedPrefixAlways(target), `\`, "/"))
+		rNorm := stripWinExtendedPrefixSlashNormalized(strings.ToLower(strings.ReplaceAll(root, `\`, "/")))
+		tNorm := stripWinExtendedPrefixSlashNormalized(strings.ToLower(strings.ReplaceAll(target, `\`, "/")))
 
 		rVol, rRest := winVolumeNameNormalized(rNorm)
 		tVol, tRest := winVolumeNameNormalized(tNorm)

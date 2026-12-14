@@ -117,6 +117,132 @@ func TestIsWithinRootForOS(t *testing.T) {
 			want:   true,
 		},
 		{
+			name:   "windows mixed-case extended UNC prefix match",
+			root:   `\\?\Unc\Server\Share\Private`,
+			target: `\\server\share\private\sub`,
+			want:   true,
+		},
+		{
+			name:   "windows device-namespace drive prefix match",
+			root:   `C:\Users\Alice\Repo`,
+			target: `\\.\C:\Users\Alice\Repo\git.exe`,
+			want:   true,
+		},
+		{
+			name:   "windows device-namespace drive prefix respects boundary",
+			root:   `C:\Users\Alice\Repo`,
+			target: `\\.\C:\Users\Alice\Repo2\git.exe`,
+			want:   false,
+		},
+		{
+			name:   "windows forward-slash extended drive prefix match",
+			root:   `C:\Users\Alice\Repo`,
+			target: "//?/C:/Users/Alice/Repo/git.exe",
+			want:   true,
+		},
+		{
+			name:   "windows forward-slash device drive prefix match",
+			root:   `C:\Users\Alice\Repo`,
+			target: "//./C:/Users/Alice/Repo/git.exe",
+			want:   true,
+		},
+		{
+			name:   "windows forward-slash device drive prefix respects boundary",
+			root:   `C:\Users\Alice\Repo`,
+			target: "//./C:/Users/Alice/Repo2/git.exe",
+			want:   false,
+		},
+		{
+			name:   "windows device-namespace UNC prefix match",
+			root:   `\\Server\Share\Repo`,
+			target: `\\.\UNC\server\share\repo\git.exe`,
+			want:   true,
+		},
+		{
+			name:   "windows mixed-slash extended UNC prefix match",
+			root:   `\\Server\Share\Repo`,
+			target: `\\?\UNC/server/share/repo/git.exe`,
+			want:   true,
+		},
+		{
+			name:   "windows forward-slash extended UNC prefix match",
+			root:   `\\Server\Share\Repo`,
+			target: "//?/UNC/server/share/repo/git.exe",
+			want:   true,
+		},
+		{
+			name:   "windows forward-slash device UNC prefix match",
+			root:   `\\Server\Share\Repo`,
+			target: "//./UNC/server/share/repo/git.exe",
+			want:   true,
+		},
+		{
+			name:   "windows forward-slash device UNC prefix respects boundary",
+			root:   `\\Server\Share\Repo`,
+			target: "//./UNC/server/share/repo2/git.exe",
+			want:   false,
+		},
+		{
+			name:   "windows bare extended UNC prefix does not contain drive-relative path",
+			root:   `\\?\UNC\`,
+			target: `\foo`,
+			want:   false,
+		},
+		{
+			name:   "windows bare device UNC prefix does not contain drive-relative path",
+			root:   `\\.\UNC\`,
+			target: `\foo`,
+			want:   false,
+		},
+		{
+			name:   "windows shareless extended UNC does not contain drive-relative path",
+			root:   `\\?\UNC\server`,
+			target: `\server\foo`,
+			want:   false,
+		},
+		{
+			name:   "windows dot-server extended UNC pipe does not match bare pipe",
+			root:   `\\?\UNC\.\pipe\foo`,
+			target: `\\.\pipe\foo`,
+			want:   false,
+		},
+		{
+			name:   "windows named pipe device path untouched",
+			root:   `\\.\pipe\foo`,
+			target: `\\.\pipe\foo\bar`,
+			want:   true,
+		},
+		{
+			name:   "windows named pipe device path boundary rejected",
+			root:   `\\.\pipe\foo`,
+			target: `\\.\pipe\foo2`,
+			want:   false,
+		},
+		{
+			name:   "windows volume GUID root contains child",
+			root:   `\\?\Volume{1234}\`,
+			target: `\\?\Volume{1234}\sub`,
+			want:   true,
+		},
+		{
+			name:   "windows volume GUID different volume rejected",
+			root:   `\\?\Volume{1234}\`,
+			target: `\\?\Volume{5678}\sub`,
+			want:   false,
+		},
+		{
+			name:   "windows empty-share double-slash does not swallow full path into volume",
+			root:   `\\Server\\Share\Dir`,
+			target: `\\server\\share\dir\sub`,
+			want:   true,
+		},
+		{
+			name:   "windows empty-share double-slash respects path boundary",
+			root:   `\\Server\\Share\Dir`,
+			target: `\\server\\share\dir2\sub`,
+			want:   false,
+		},
+		{
 			name:   "windows UNC root without trailing slash contains child",
 			root:   `\\Server\Share`,
 			target: `\\server\share\sub`,
@@ -161,6 +287,36 @@ func TestIsWithinRootForOS(t *testing.T) {
 				t.Fatalf("isWithinRootForOS(%q, %q, \"windows\") = %v, want %v", tc.root, tc.target, got, tc.want)
 			}
 		})
+	}
+
+	// Verify stripWinExtendedPrefixAlways strips drive/UNC forms and leaves device/bare-UNC paths untouched.
+	for _, tc := range []struct{ in, want string }{
+		{`\\?\C:\sub`, `C:\sub`},
+		{`\\.\C:\sub`, `C:\sub`},
+		{`\\.\C:/sub`, `C:/sub`},
+		{`\\?\C:`, `C:`},
+		{`\\.\C:`, `C:`},
+		{`\\?\Unc\server\share\sub`, `\\server\share\sub`},
+		{`\\.\UNC\server\share\sub`, `\\server\share\sub`},
+		{`\\?\UNC/server/share/sub`, `\\server/share/sub`},
+		{`\\?\UNC\`, `\\?\UNC\`},
+		{`\\.\UNC\`, `\\.\UNC\`},
+		{`\\?\UNC\.`, `\\?\UNC\.`},
+		{`\\?\UNC\..`, `\\?\UNC\..`},
+		{`\\?\UNC\.\`, `\\?\UNC\.\`},
+		{`\\.\UNC\.`, `\\.\UNC\.`},
+		{`\\?\UNC\server`, `\\?\UNC\server`},
+		{`\\?\UNC\server\\share`, `\\?\UNC\server\\share`},
+		{`\\?\UNC\.\pipe\foo`, `\\?\UNC\.\pipe\foo`},
+		{`\\?\UNC\\server\share`, `\\?\UNC\\server\share`},
+		{`\\.\pipe\foo`, `\\.\pipe\foo`},
+		{`\\.\PhysicalDrive0`, `\\.\PhysicalDrive0`},
+		{`\\?\Volume{1234}\`, `\\?\Volume{1234}\`},
+		{`\\.\COM1`, `\\.\COM1`},
+	} {
+		if got := stripWinExtendedPrefixAlways(tc.in); got != tc.want {
+			t.Errorf("stripWinExtendedPrefixAlways(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 
 	tmp := t.TempDir()

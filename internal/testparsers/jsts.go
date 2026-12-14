@@ -26,7 +26,7 @@ type jsTSAngleFrame struct {
 }
 
 var (
-	jsTestFileRE = regexp.MustCompile(`\.(?:test|spec)\.(?:js|mjs|cjs|ts|tsx)$`)
+	jsTestFileRE = regexp.MustCompile(`\.(?:test|spec)\.(?:js|jsx|mjs|cjs|ts|tsx|mts|cts)$`)
 
 	jsRegexPrecedingKeywords = map[string]bool{
 		"return": true,

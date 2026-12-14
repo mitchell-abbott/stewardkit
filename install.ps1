@@ -692,9 +692,51 @@ function Get-ExpectedChecksum {
     return $expected
 }
 
+function Resolve-InstallDir {
+    param([Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        throw "Invalid -InstallDir value: path must not be empty or whitespace."
+    }
+    if ($Value.IndexOf([char]0) -ge 0 -or $Value -match '[\x00-\x1F;]') {
+        throw "Invalid -InstallDir value: path must not contain NUL, control characters, or ';'."
+    }
+    $trimmed = $Value.Trim()
+    $basePath = $null
+    if ($null -ne $ExecutionContext -and $null -ne $ExecutionContext.SessionState -and $null -ne $ExecutionContext.SessionState.Path) {
+        $fsLoc = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation
+        if ($null -ne $fsLoc -and -not [string]::IsNullOrWhiteSpace($fsLoc.ProviderPath)) {
+            $basePath = $fsLoc.ProviderPath
+        }
+    }
+    try {
+        $candidate = if (-not [System.IO.Path]::IsPathRooted($trimmed) -and -not [string]::IsNullOrWhiteSpace($basePath)) {
+            [System.IO.Path]::Combine($basePath, $trimmed)
+        } else {
+            $trimmed
+        }
+        $canonical = [System.IO.Path]::GetFullPath($candidate)
+    } catch {
+        throw "Invalid -InstallDir value '$trimmed': $($_.Exception.Message)"
+    }
+    if ([string]::IsNullOrWhiteSpace($canonical) -or $canonical.IndexOf([char]0) -ge 0 -or $canonical -match '[\x00-\x1F;]' -or -not [System.IO.Path]::IsPathRooted($canonical)) {
+        throw "Invalid resolved -InstallDir path: '$canonical'."
+    }
+    return $canonical
+}
+
 function Add-ToUserPath {
-    param([Parameter(Mandatory = $true)][string]$Dir)
-    $normalizedTarget = $Dir.Trim().TrimEnd('\')
+    param([Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$Dir)
+    if ([string]::IsNullOrWhiteSpace($Dir)) {
+        throw "Refusing to update PATH: target directory must not be empty or whitespace."
+    }
+    if ($Dir.IndexOf([char]0) -ge 0 -or $Dir -match '[\x00-\x1F;]') {
+        throw "Refusing to update PATH: target directory must not contain NUL, control characters, or ';'."
+    }
+    $Dir = $Dir.Trim()
+    if (-not [System.IO.Path]::IsPathRooted($Dir)) {
+        throw "Refusing to update PATH: target directory '$Dir' must be a rooted path."
+    }
+    $normalizedTarget = $Dir.TrimEnd('\')
     $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $alreadyPresent = $false
     if (-not [string]::IsNullOrEmpty($currentUserPath)) {
@@ -742,9 +784,9 @@ function Add-ToUserPath {
         $trimmedProcPath = if ([string]::IsNullOrWhiteSpace($env:PATH)) {
             ""
         } else {
-            $env:PATH.TrimStart(';')
+            $env:PATH.TrimEnd(';')
         }
-        $env:PATH = if ([string]::IsNullOrEmpty($trimmedProcPath)) { $Dir } else { "$Dir;$trimmedProcPath" }
+        $env:PATH = if ([string]::IsNullOrEmpty($trimmedProcPath)) { $Dir } else { "$trimmedProcPath;$Dir" }
     }
 }
 
@@ -760,8 +802,8 @@ try {
     if ([string]::IsNullOrWhiteSpace($Version) -and -not [string]::IsNullOrWhiteSpace($env:STEWARDKIT_VERSION)) {
         $Version = $env:STEWARDKIT_VERSION
     }
-    if ([string]::IsNullOrWhiteSpace($InstallDir)) {
-        if (-not [string]::IsNullOrWhiteSpace($env:STEWARDKIT_INSTALL_DIR)) {
+    if ([string]::IsNullOrEmpty($InstallDir) -and -not $PSBoundParameters.ContainsKey('InstallDir')) {
+        if (-not [string]::IsNullOrEmpty($env:STEWARDKIT_INSTALL_DIR)) {
             $InstallDir = $env:STEWARDKIT_INSTALL_DIR
         } else {
             if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
@@ -770,6 +812,7 @@ try {
             $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\stewardkit\bin"
         }
     }
+    $InstallDir = Resolve-InstallDir -Value $InstallDir
 
     $Arch = Get-WindowsArch
 

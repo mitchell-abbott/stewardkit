@@ -10,10 +10,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 )
 
 const (
@@ -122,6 +125,24 @@ func cleanGitEnv() []string {
 	return append(env, "GIT_TERMINAL_PROMPT=0")
 }
 
+func resolveSafeGit(dir string) (string, error) {
+	blockedDir := dir
+	if blockedDir != "" {
+		if fsutil.IsFilesystemRoot(blockedDir) {
+			blockedDir = ""
+		} else if resolved, err := fsutil.ResolvePathStrictCycles(blockedDir); err == nil && fsutil.IsFilesystemRoot(resolved) {
+			blockedDir = ""
+		} else if abs, err := filepath.Abs(blockedDir); err == nil && fsutil.IsFilesystemRoot(abs) {
+			blockedDir = ""
+		}
+	}
+	gitExe := fsutil.ResolveSafeExecutable("git", blockedDir, fsutil.GitExtraBlockedDirs(dir), "", nil)
+	if gitExe == "" {
+		return "", fmt.Errorf("resolve git executable: %w", exec.ErrNotFound)
+	}
+	return gitExe, nil
+}
+
 // RunGitWithLimits runs git in dir with direct argument passing (never invokes
 // a shell), GIT_TERMINAL_PROMPT=0, a default timeout of DefaultTimeout if ctx
 // has no deadline, cmd.WaitDelay = DefaultWaitDelay, and strict stdout/stderr
@@ -133,6 +154,10 @@ func RunGitWithLimits(ctx context.Context, dir string, maxStdout, maxStderr int6
 	}
 	if maxStderr < 0 {
 		return RunResult{ExitCode: -1}, fmt.Errorf("maxStderr must be non-negative (got %d)", maxStderr)
+	}
+	gitExe, err := resolveSafeGit(dir)
+	if err != nil {
+		return RunResult{ExitCode: -1}, err
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -150,16 +175,28 @@ func RunGitWithLimits(ctx context.Context, dir string, maxStdout, maxStderr int6
 	gitArgs = append(gitArgs, "-C", dir, "-c", "core.fsmonitor=false")
 	gitArgs = append(gitArgs, args...)
 
-	cmd := exec.CommandContext(runCtx, "git", gitArgs...)
+	cmd := exec.CommandContext(runCtx, gitExe, gitArgs...)
 	cmd.Env = cleanGitEnv()
 	cmd.WaitDelay = DefaultWaitDelay
+	fsutil.ConfigureProcessGroup(cmd)
 
 	stdout := &limitedBuffer{limit: maxStdout, onExceed: cancelRun}
 	stderr := &limitedBuffer{limit: maxStderr, onExceed: cancelRun}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	err := cmd.Run()
+	err = cmd.Start()
+	if err == nil {
+		pt, _ := fsutil.AttachProcessTree(cmd)
+		if pt != nil {
+			defer pt.Close()
+			stopKill := context.AfterFunc(runCtx, pt.Kill)
+			err = cmd.Wait()
+			stopKill()
+		} else {
+			err = cmd.Wait()
+		}
+	}
 	res := RunResult{
 		Stdout: stdout.String(),
 		Stderr: stderr.String(),
@@ -522,20 +559,36 @@ func DiffToWriter(ctx context.Context, dir, baseRef string, w io.Writer, exclude
 	defer cancelRun()
 
 	diffRange := baseRef + "..HEAD"
+	gitExe, err := resolveSafeGit(dir)
+	if err != nil {
+		return fmt.Errorf("generate diff for %s: %w", diffRange, err)
+	}
 	diffArgs := buildDiffArgs(baseRef, excludePaths)
 	gitArgs := make([]string, 0, len(diffArgs)+4)
 	gitArgs = append(gitArgs, "-C", dir, "-c", "core.fsmonitor=false")
 	gitArgs = append(gitArgs, diffArgs...)
 
-	cmd := exec.CommandContext(runCtx, "git", gitArgs...)
+	cmd := exec.CommandContext(runCtx, gitExe, gitArgs...)
 	cmd.Env = cleanGitEnv()
 	cmd.WaitDelay = DefaultWaitDelay
+	fsutil.ConfigureProcessGroup(cmd)
 	cmd.Stdout = w
 
 	stderr := &limitedBuffer{limit: DefaultMaxStderrBytes, onExceed: cancelRun}
 	cmd.Stderr = stderr
 
-	err := cmd.Run()
+	err = cmd.Start()
+	if err == nil {
+		pt, _ := fsutil.AttachProcessTree(cmd)
+		if pt != nil {
+			defer pt.Close()
+			stopKill := context.AfterFunc(runCtx, pt.Kill)
+			err = cmd.Wait()
+			stopKill()
+		} else {
+			err = cmd.Wait()
+		}
+	}
 	if stderr.Exceeded() {
 		return fmt.Errorf("generate diff for %s: git stderr exceeded %d bytes: %w", diffRange, DefaultMaxStderrBytes, ErrOutputTooLarge)
 	}

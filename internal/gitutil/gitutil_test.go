@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -368,34 +369,145 @@ func TestInferDefaultBranchIgnoresInvalidOriginHead(t *testing.T) {
 }
 
 func TestRunGitTimeoutAndWaitDelay(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell sleep helper test")
-	}
-	t.Parallel()
+	t.Run("timeout and wait delay", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell sleep helper test")
+		}
+		dir := initTestRepo(t, "main")
 
-	dir := initTestRepo(t, "main")
+		// Context timeout aborts a long-running child promptly
+		timeoutCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
 
-	// Context timeout aborts a long-running child promptly
-	timeoutCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
+		start := time.Now()
+		_, err := RunGit(timeoutCtx, dir, "-c", "alias.slow=!sleep 10", "slow")
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("RunGit(timeout) err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("RunGit(timeout) took %v, expected prompt abort", elapsed)
+		}
 
-	start := time.Now()
-	_, err := RunGit(timeoutCtx, dir, "-c", "alias.slow=!sleep 10", "slow")
-	elapsed := time.Since(start)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("RunGit(timeout) err = %v, want context.DeadlineExceeded", err)
-	}
-	if elapsed > 4*time.Second {
-		t.Fatalf("RunGit(timeout) took %v, expected prompt abort", elapsed)
-	}
+		// Pipe-inheriting background descendant cannot hang past DefaultWaitDelay
+		start = time.Now()
+		_, _ = RunGit(context.Background(), dir, "-c", "alias.bgpipe=!sh -c 'sleep 20 &'", "bgpipe")
+		elapsed = time.Since(start)
+		if elapsed > 6*time.Second {
+			t.Fatalf("RunGit(pipe-inheriting background child) hung for %v (WaitDelay should bound it to ~%v)", elapsed, DefaultWaitDelay)
+		}
+	})
 
-	// Pipe-inheriting background descendant cannot hang past DefaultWaitDelay
-	start = time.Now()
-	_, _ = RunGit(context.Background(), dir, "-c", "alias.bgpipe=!sh -c 'sleep 20 &'", "bgpipe")
-	elapsed = time.Since(start)
-	if elapsed > 6*time.Second {
-		t.Fatalf("RunGit(pipe-inheriting background child) hung for %v (WaitDelay should bound it to ~%v)", elapsed, DefaultWaitDelay)
-	}
+	t.Run("grandchild process group killed on timeout", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX process-group test")
+		}
+		dir := initTestRepo(t, "main")
+		markerDir := t.TempDir()
+		readyFile := filepath.Join(markerDir, "ready")
+		survivedFile := filepath.Join(markerDir, "survived")
+		t.Setenv("STEWARDKIT_TEST_READY", readyFile)
+		t.Setenv("STEWARDKIT_TEST_SURVIVED", survivedFile)
+
+		timeoutCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		defer cancel()
+
+		_, err := RunGit(
+			timeoutCtx,
+			dir,
+			"-c",
+			`alias.slowgc=!( echo started > "$STEWARDKIT_TEST_READY"; sleep 1; echo survived > "$STEWARDKIT_TEST_SURVIVED" ) & wait`,
+			"slowgc",
+		)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("RunGit(grandchild timeout) err = %v, want context.DeadlineExceeded", err)
+		}
+		if _, statErr := os.Stat(readyFile); statErr != nil {
+			t.Fatalf("grandchild did not start before timeout (ready file err: %v)", statErr)
+		}
+		time.Sleep(850 * time.Millisecond)
+		if _, statErr := os.Stat(survivedFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("grandchild process survived timeout and wrote sentinel (stat err: %v)", statErr)
+		}
+	})
+
+	t.Run("refuses repo-local git decoy and skips leading dot PATH", func(t *testing.T) {
+		ctx := context.Background()
+		repo := initTestRepo(t, "main")
+		sub := filepath.Join(repo, "nested", "sub")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Add a second commit inside sub so DiffToWriter(sub, ...) exercises a real diff.
+		if err := os.WriteFile(filepath.Join(sub, "change.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunGit(ctx, repo, "checkout", "-b", "feat/decoy-test"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunGit(ctx, repo, "add", "nested/sub/change.txt"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunGit(ctx, repo, "commit", "-m", "add change"); err != nil {
+			t.Fatal(err)
+		}
+
+		decoySentinel := filepath.Join(t.TempDir(), "decoy-ran")
+		writeDecoy := func(dir string) {
+			t.Helper()
+			if runtime.GOOS == "windows" {
+				p := filepath.Join(dir, "git.cmd")
+				body := "@echo off\r\necho decoy > \"" + decoySentinel + "\"\r\nexit /b 0\r\n"
+				if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			p := filepath.Join(dir, "git")
+			body := "#!/bin/sh\necho decoy > '" + decoySentinel + "'\nexit 0\n"
+			if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeDecoy(repo)
+		writeDecoy(sub)
+
+		origPath := os.Getenv("PATH")
+		sep := string(os.PathListSeparator)
+
+		// 1. PATH containing only repo/sub decoys must fail closed with exec.ErrNotFound.
+		t.Setenv("PATH", strings.Join([]string{".", repo, sub}, sep))
+		if _, err := RunGit(ctx, sub, "status"); !errors.Is(err, exec.ErrNotFound) {
+			t.Fatalf("RunGit(repo-local decoy PATH) err = %v, want exec.ErrNotFound", err)
+		}
+		var diffBuf bytes.Buffer
+		if err := DiffToWriter(ctx, sub, "main", &diffBuf); !errors.Is(err, exec.ErrNotFound) {
+			t.Fatalf("DiffToWriter(repo-local decoy PATH) err = %v, want exec.ErrNotFound", err)
+		}
+		if _, statErr := os.Stat(decoySentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("repo-local git decoy was executed! (stat err: %v)", statErr)
+		}
+
+		// 2. Leading "." and repo/sub decoys before real PATH must be skipped to find real git.
+		t.Setenv("PATH", strings.Join([]string{".", repo, sub, origPath}, sep))
+		branch, err := CurrentBranch(ctx, sub)
+		if err != nil || branch != "feat/decoy-test" {
+			t.Fatalf("CurrentBranch(leading dot + decoy PATH) = (%q, %v), want (feat/decoy-test, nil)", branch, err)
+		}
+		diffBuf.Reset()
+		if err := DiffToWriter(ctx, sub, "main", &diffBuf); err != nil {
+			t.Fatalf("DiffToWriter(leading dot + decoy PATH) failed: %v", err)
+		}
+		if !strings.Contains(diffBuf.String(), "change.txt") {
+			t.Fatalf("DiffToWriter output missing change.txt: %q", diffBuf.String())
+		}
+		if _, statErr := os.Stat(decoySentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("repo-local git decoy was executed during fallthrough! (stat err: %v)", statErr)
+		}
+	})
 }
 
 func TestInferDefaultBranchMasterFallback(t *testing.T) {

@@ -89,6 +89,7 @@ type DocReaderLangSpec struct {
 	CommentStyle        string
 	ReadAPIRE           *regexp.Regexp
 	FindReadAPI         func(maskedLine string) (start, end int, ok bool)
+	findAllReadAPI      func(maskedLine string) [][2]int
 	TempAnchorRE        *regexp.Regexp
 	CaseInsensitive     bool
 	NestedBlockComments bool
@@ -109,22 +110,70 @@ func (s DocReaderLangSpec) findReadAPI(maskedLine string) (int, int, bool) {
 	return loc[0], loc[1], true
 }
 
-func findPHPReadAPI(maskedLine string) (int, int, bool) {
+func (s DocReaderLangSpec) findAllReadAPIs(maskedLine string) [][2]int {
+	if s.findAllReadAPI != nil {
+		return s.findAllReadAPI(maskedLine)
+	}
+	if s.FindReadAPI != nil {
+		var spans [][2]int
+		offset := 0
+		for offset < len(maskedLine) {
+			relStart, relEnd, ok := s.FindReadAPI(maskedLine[offset:])
+			if !ok {
+				break
+			}
+			start := offset + relStart
+			end := offset + relEnd
+			spans = append(spans, [2]int{start, end})
+			if end <= start {
+				offset = start + 1
+			} else {
+				offset = end
+			}
+		}
+		return spans
+	}
+	if s.ReadAPIRE == nil {
+		return nil
+	}
+	locs := s.ReadAPIRE.FindAllStringIndex(maskedLine, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	spans := make([][2]int, len(locs))
+	for i, loc := range locs {
+		spans[i] = [2]int{loc[0], loc[1]}
+	}
+	return spans
+}
+
+func findAllPHPReadAPIs(maskedLine string) [][2]int {
+	var spans [][2]int
 	for _, loc := range phpReadAPIRE.FindAllStringIndex(maskedLine, -1) {
 		start, end := loc[0], loc[1]
 		if start > 0 && (maskedLine[start-1] == '$' || maskedLine[start-1] == '>') {
 			continue
 		}
-		return start, end, true
+		spans = append(spans, [2]int{start, end})
 	}
-	return 0, 0, false
+	return spans
 }
 
-func findPerlReadAPI(maskedLine string) (int, int, bool) {
+func findPHPReadAPI(maskedLine string) (int, int, bool) {
+	spans := findAllPHPReadAPIs(maskedLine)
+	if len(spans) == 0 {
+		return 0, 0, false
+	}
+	return spans[0][0], spans[0][1], true
+}
+
+func findAllPerlReadAPIs(maskedLine string) [][2]int {
+	var spans [][2]int
 	for _, loc := range perlReadAPIRE.FindAllStringIndex(maskedLine, -1) {
 		start, end := loc[0], loc[1]
 		if strings.HasPrefix(maskedLine[start:], "Path::Tiny->") {
-			return start, end, true
+			spans = append(spans, [2]int{start, end})
+			continue
 		}
 		if start > 0 {
 			switch maskedLine[start-1] {
@@ -132,36 +181,54 @@ func findPerlReadAPI(maskedLine string) (int, int, bool) {
 				continue
 			}
 		}
-		return start, end, true
+		spans = append(spans, [2]int{start, end})
 	}
-	return 0, 0, false
+	return spans
 }
 
-func findPowerShellReadAPI(maskedLine string) (int, int, bool) {
+func findPerlReadAPI(maskedLine string) (int, int, bool) {
+	spans := findAllPerlReadAPIs(maskedLine)
+	if len(spans) == 0 {
+		return 0, 0, false
+	}
+	return spans[0][0], spans[0][1], true
+}
+
+func findAllPowerShellReadAPIs(maskedLine string) [][2]int {
 	n := len(maskedLine)
+	var spans [][2]int
 	for _, loc := range psReadAPIRE.FindAllStringSubmatchIndex(maskedLine, -1) {
 		mStart, mEnd := loc[0], loc[1]
 		switch {
 		case loc[2] >= 0:
 			// Group 1: cmdlets / File::Read* with (?<![$.-])
 			if mStart == 0 || (maskedLine[mStart-1] != '$' && maskedLine[mStart-1] != '.' && maskedLine[mStart-1] != '-') {
-				return mStart, mEnd, true
+				spans = append(spans, [2]int{mStart, mEnd})
 			}
 		case loc[4] >= 0:
 			// Group 2: [(System.)?IO.File]::Read*
-			return mStart, mEnd, true
+			spans = append(spans, [2]int{mStart, mEnd})
 		case loc[6] >= 0:
 			// Group 3: (?:^|[;|&({=])\s*(?:gc|cat|type)\s+ with (?!=)
 			if mEnd == n || maskedLine[mEnd] != '=' {
-				return mStart, mEnd, true
+				spans = append(spans, [2]int{mStart, mEnd})
 			}
 		}
 	}
-	return 0, 0, false
+	return spans
 }
 
-func findSQLCopyFrom(maskedLine string) (int, int, bool) {
+func findPowerShellReadAPI(maskedLine string) (int, int, bool) {
+	spans := findAllPowerShellReadAPIs(maskedLine)
+	if len(spans) == 0 {
+		return 0, 0, false
+	}
+	return spans[0][0], spans[0][1], true
+}
+
+func findAllSQLCopyFrom(maskedLine string) [][2]int {
 	copyStart := -1
+	var spans [][2]int
 	for _, loc := range sqlCopyTokenRE.FindAllStringIndex(maskedLine, -1) {
 		s, e := loc[0], loc[1]
 		tok := maskedLine[s:e]
@@ -175,22 +242,53 @@ func findSQLCopyFrom(maskedLine string) (int, int, bool) {
 		}
 		// FROM
 		if copyStart >= 0 {
-			return copyStart, e, true
+			spans = append(spans, [2]int{copyStart, e})
+			copyStart = -1
 		}
 	}
-	return 0, 0, false
+	return spans
+}
+
+func findAllSQLReadAPIs(maskedLine string) [][2]int {
+	simpleLocs := sqlSimpleReadAPIRE.FindAllStringIndex(maskedLine, -1)
+	copySpans := findAllSQLCopyFrom(maskedLine)
+	if len(simpleLocs) == 0 {
+		return copySpans
+	}
+	if len(copySpans) == 0 {
+		spans := make([][2]int, len(simpleLocs))
+		for i, loc := range simpleLocs {
+			spans[i] = [2]int{loc[0], loc[1]}
+		}
+		return spans
+	}
+	// Merge two already-sorted span lists in linear time.
+	out := make([][2]int, 0, len(simpleLocs)+len(copySpans))
+	i, j := 0, 0
+	for i < len(simpleLocs) && j < len(copySpans) {
+		if simpleLocs[i][0] <= copySpans[j][0] {
+			out = append(out, [2]int{simpleLocs[i][0], simpleLocs[i][1]})
+			i++
+		} else {
+			out = append(out, copySpans[j])
+			j++
+		}
+	}
+	for ; i < len(simpleLocs); i++ {
+		out = append(out, [2]int{simpleLocs[i][0], simpleLocs[i][1]})
+	}
+	for ; j < len(copySpans); j++ {
+		out = append(out, copySpans[j])
+	}
+	return out
 }
 
 func findSQLReadAPI(maskedLine string) (int, int, bool) {
-	simpleLoc := sqlSimpleReadAPIRE.FindStringIndex(maskedLine)
-	copyStart, copyEnd, copyOK := findSQLCopyFrom(maskedLine)
-	if simpleLoc != nil && (!copyOK || simpleLoc[0] <= copyStart) {
-		return simpleLoc[0], simpleLoc[1], true
+	spans := findAllSQLReadAPIs(maskedLine)
+	if len(spans) == 0 {
+		return 0, 0, false
 	}
-	if copyOK {
-		return copyStart, copyEnd, true
-	}
-	return 0, 0, false
+	return spans[0][0], spans[0][1], true
 }
 
 // LooksLikeDocRef reports whether value points to a repository Markdown doc
@@ -950,77 +1048,75 @@ func StripCommentsPreservingLines(source, style string, nestedBlock, rawBacktick
 	}
 }
 
-func extractQuotedStrings(text, style string, rawBacktickStrings bool) []string {
-	var strs []string
-	i := 0
-	n := len(text)
-	isRust := style == "rust_nested"
-	for i < n {
-		ch := text[i]
-		if isRust && (ch == 'r' || ch == 'b' || ch == 'c') {
-			if bodyStart, bodyEnd, closeEnd, ok := matchRustRawStringSpan(text, i); ok {
-				strs = append(strs, text[bodyStart:bodyEnd])
-				i = closeEnd
-				continue
-			}
-			if ch == 'b' && i+1 < n && text[i+1] == '\'' && !prevIsIdentChar(text, i) {
-				if charEnd, ok := MatchRustCharLiteral(text, i+1); ok {
-					i = charEnd
-					continue
-				}
-			}
-		}
-		if isRust && ch == '\'' {
-			if charEnd, ok := MatchRustCharLiteral(text, i); ok {
-				i = charEnd
-				continue
-			}
-			i++
-			continue
-		}
-		if rawBacktickStrings && ch == '`' {
-			relEnd := strings.IndexByte(text[i+1:], '`')
-			if relEnd == -1 {
-				strs = append(strs, text[i+1:])
-				break
-			}
-			end := i + 1 + relEnd
-			strs = append(strs, text[i+1:end])
-			i = end + 1
-			continue
-		}
-		if ch == '"' || ch == '\'' || ch == '`' {
-			quote := ch
-			j := i + 1
-			var buf strings.Builder
-			for j < n {
-				c := text[j]
-				if c == '\\' && j+1 < n && quote != '\'' {
-					nxt := text[j+1]
-					if nxt == '"' || nxt == '\'' || nxt == '`' || nxt == '\\' {
-						buf.WriteByte(nxt)
-						j += 2
-					} else {
-						nextEnd := nextRuneEnd(text, j+1)
-						buf.WriteString(text[j:nextEnd])
-						j = nextEnd
-					}
-					continue
-				}
-				if c == quote {
-					j++
-					break
-				}
-				buf.WriteByte(c)
-				j++
-			}
-			strs = append(strs, buf.String())
-			i = j
-			continue
-		}
-		i++
+func unescapeBackslashQuotes(body string) string {
+	if strings.IndexByte(body, '\\') < 0 {
+		return body
 	}
-	return strs
+	var buf strings.Builder
+	buf.Grow(len(body))
+	n := len(body)
+	for k := 0; k < n; {
+		if body[k] == '\\' && k+1 < n {
+			nxt := body[k+1]
+			if nxt == '"' || nxt == '\'' || nxt == '`' || nxt == '\\' {
+				buf.WriteByte(nxt)
+				k += 2
+				continue
+			}
+			nextEnd := nextRuneEnd(body, k+1)
+			buf.WriteString(body[k:nextEnd])
+			k = nextEnd
+			continue
+		}
+		buf.WriteByte(body[k])
+		k++
+	}
+	return buf.String()
+}
+
+func unescapePowerShellDouble(body string) string {
+	if strings.IndexByte(body, '`') < 0 {
+		return body
+	}
+	var buf strings.Builder
+	buf.Grow(len(body))
+	n := len(body)
+	for k := 0; k < n; {
+		if body[k] == '`' && k+1 < n {
+			nxt := body[k+1]
+			if nxt == '"' || nxt == '\'' || nxt == '`' {
+				buf.WriteByte(nxt)
+				k += 2
+				continue
+			}
+			nextEnd := nextRuneEnd(body, k+1)
+			buf.WriteString(body[k:nextEnd])
+			k = nextEnd
+			continue
+		}
+		buf.WriteByte(body[k])
+		k++
+	}
+	return buf.String()
+}
+
+func unescapeDoubledQuote(body string, quote byte) string {
+	if strings.IndexByte(body, quote) < 0 {
+		return body
+	}
+	var buf strings.Builder
+	buf.Grow(len(body))
+	n := len(body)
+	for k := 0; k < n; {
+		if body[k] == quote && k+1 < n && body[k+1] == quote {
+			buf.WriteByte(quote)
+			k += 2
+			continue
+		}
+		buf.WriteByte(body[k])
+		k++
+	}
+	return buf.String()
 }
 
 func writeMaskedInterior(out *strings.Builder, segment string) {
@@ -1039,12 +1135,16 @@ func writeMaskedInterior(out *strings.Builder, segment string) {
 	}
 }
 
-// maskQuotedStrings replaces interiors of quoted string literals with spaces in O(len(text)) time.
-// Preserves delimiters, newlines, and exact byte offsets so regex match spans on the masked string
-// map 1:1 onto text.
-func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
+// scanQuotedStrings is the single unified O(len(text)) string literal scanner shared by
+// maskQuotedStrings and extractQuotedStrings so masking and extraction never desync on
+// language-specific escapes, C++ digit separators, PowerShell backticks, doubled quotes,
+// Lua long brackets, Rust raw/char literals, or unclosed quotes.
+func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExtract bool) (string, []string) {
 	var out strings.Builder
-	out.Grow(len(text))
+	if wantMask {
+		out.Grow(len(text))
+	}
+	var strs []string
 	i := 0
 	n := len(text)
 	isRust := style == "rust_nested"
@@ -1061,15 +1161,22 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 
 		// Rust raw strings & byte char literals
 		if isRust && (ch == 'r' || ch == 'b' || ch == 'c') {
-			if _, _, closeEnd, ok := matchRustRawStringSpan(text, i); ok {
-				writeMaskedInterior(&out, text[i:closeEnd])
+			if bodyStart, bodyEnd, closeEnd, ok := matchRustRawStringSpan(text, i); ok {
+				if wantMask {
+					writeMaskedInterior(&out, text[i:closeEnd])
+				}
+				if wantExtract {
+					strs = append(strs, text[bodyStart:bodyEnd])
+				}
 				i = closeEnd
 				continue
 			}
 			if ch == 'b' && i+1 < n && text[i+1] == '\'' && !prevIsIdentChar(text, i) {
 				if charEnd, ok := MatchRustCharLiteral(text, i+1); ok {
-					for k := i; k < charEnd; k++ {
-						out.WriteByte(' ')
+					if wantMask {
+						for k := i; k < charEnd; k++ {
+							out.WriteByte(' ')
+						}
 					}
 					i = charEnd
 					continue
@@ -1083,14 +1190,24 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 				closeLen := 2 + eqCount
 				relEnd := findByteThenRun(text[bodyStart:], ']', '=', eqCount, ']', true)
 				if relEnd == -1 {
-					out.WriteString(text[i:bodyStart])
-					writeMaskedInterior(&out, text[bodyStart:])
+					if wantMask {
+						out.WriteString(text[i:bodyStart])
+						writeMaskedInterior(&out, text[bodyStart:])
+					}
+					if wantExtract {
+						strs = append(strs, text[bodyStart:])
+					}
 					break
 				}
 				end := bodyStart + relEnd
-				out.WriteString(text[i:bodyStart])
-				writeMaskedInterior(&out, text[bodyStart:end])
-				out.WriteString(text[end : end+closeLen])
+				if wantMask {
+					out.WriteString(text[i:bodyStart])
+					writeMaskedInterior(&out, text[bodyStart:end])
+					out.WriteString(text[end : end+closeLen])
+				}
+				if wantExtract {
+					strs = append(strs, text[bodyStart:end])
+				}
 				i = end + closeLen
 				continue
 			}
@@ -1099,15 +1216,19 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 		// Rust char literals (skip lifetimes like 'a)
 		if isRust && ch == '\'' {
 			if charEnd, ok := MatchRustCharLiteral(text, i); ok {
-				out.WriteByte('\'')
-				for k := i + 1; k < charEnd-1; k++ {
-					out.WriteByte(' ')
+				if wantMask {
+					out.WriteByte('\'')
+					for k := i + 1; k < charEnd-1; k++ {
+						out.WriteByte(' ')
+					}
+					out.WriteByte('\'')
 				}
-				out.WriteByte('\'')
 				i = charEnd
 				continue
 			}
-			out.WriteByte(ch)
+			if wantMask {
+				out.WriteByte(ch)
+			}
 			i++
 			continue
 		}
@@ -1115,7 +1236,9 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 		// Double-quoted strings
 		if ch == '"' {
 			if !isDoubled && i < noCloseDouble {
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 				continue
 			}
@@ -1149,17 +1272,32 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 				j++
 			}
 			if closed {
-				out.WriteByte('"')
-				for k := i + 1; k < j; k++ {
-					out.WriteByte(' ')
+				if wantMask {
+					out.WriteByte('"')
+					for k := i + 1; k < j; k++ {
+						out.WriteByte(' ')
+					}
+					out.WriteByte('"')
 				}
-				out.WriteByte('"')
+				if wantExtract {
+					body := text[i+1 : j]
+					switch {
+					case isDoubled:
+						strs = append(strs, unescapeDoubledQuote(body, '"'))
+					case isPS:
+						strs = append(strs, unescapePowerShellDouble(body))
+					default:
+						strs = append(strs, unescapeBackslashQuotes(body))
+					}
+				}
 				i = j + 1
 			} else {
 				if !isDoubled && j > noCloseDouble {
 					noCloseDouble = j
 				}
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 			}
 			continue
@@ -1169,13 +1307,17 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 		if ch == '\'' && style != "vb" {
 			if !isDoubled && !isPS && !isHash && !isLua {
 				if prevIsAlnum(text, i) {
-					out.WriteByte(ch)
+					if wantMask {
+						out.WriteByte(ch)
+					}
 					i++
 					continue
 				}
 			}
 			if !(isDoubled || isPS) && i < noCloseSingle {
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 				continue
 			}
@@ -1205,15 +1347,30 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 				j++
 			}
 			if closed {
-				out.WriteByte('\'')
-				writeMaskedInterior(&out, text[i+1:j])
-				out.WriteByte('\'')
+				if wantMask {
+					out.WriteByte('\'')
+					writeMaskedInterior(&out, text[i+1:j])
+					out.WriteByte('\'')
+				}
+				if wantExtract {
+					body := text[i+1 : j]
+					switch {
+					case isDoubled || isPS:
+						strs = append(strs, unescapeDoubledQuote(body, '\''))
+					case isHash:
+						strs = append(strs, body)
+					default:
+						strs = append(strs, unescapeBackslashQuotes(body))
+					}
+				}
 				i = j + 1
 			} else {
 				if !(isDoubled || isPS) && j > noCloseSingle {
 					noCloseSingle = j
 				}
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 			}
 			continue
@@ -1222,7 +1379,9 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 		// Backtick template/raw strings (JS/TS/Go/hash; NOT PowerShell escape char)
 		if ch == '`' && !isRust && !isPS && !isDoubled && !isLua {
 			if i < noCloseBacktick {
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 				continue
 			}
@@ -1241,25 +1400,55 @@ func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
 				j++
 			}
 			if closed {
-				out.WriteByte('`')
-				writeMaskedInterior(&out, text[i+1:j])
-				out.WriteByte('`')
+				if wantMask {
+					out.WriteByte('`')
+					writeMaskedInterior(&out, text[i+1:j])
+					out.WriteByte('`')
+				}
+				if wantExtract {
+					body := text[i+1 : j]
+					if rawBacktickStrings {
+						strs = append(strs, body)
+					} else {
+						strs = append(strs, unescapeBackslashQuotes(body))
+					}
+				}
 				i = j + 1
 			} else {
 				if j > noCloseBacktick {
 					noCloseBacktick = j
 				}
-				out.WriteByte(ch)
+				if wantMask {
+					out.WriteByte(ch)
+				}
 				i++
 			}
 			continue
 		}
 
-		out.WriteByte(ch)
+		if wantMask {
+			out.WriteByte(ch)
+		}
 		i++
 	}
 
-	return out.String()
+	if wantMask {
+		return out.String(), strs
+	}
+	return "", strs
+}
+
+func extractQuotedStrings(text, style string, rawBacktickStrings bool) []string {
+	_, strs := scanQuotedStrings(text, style, rawBacktickStrings, false, true)
+	return strs
+}
+
+// maskQuotedStrings replaces interiors of quoted string literals with spaces in O(len(text)) time.
+// Preserves delimiters, newlines, and exact byte offsets so regex match spans on the masked string
+// map 1:1 onto text.
+func maskQuotedStrings(text, style string, rawBacktickStrings bool) string {
+	masked, _ := scanQuotedStrings(text, style, rawBacktickStrings, true, false)
+	return masked
 }
 
 func containsWhitespace(s string) bool {
@@ -1531,6 +1720,58 @@ func extractInterpolationExprs(s string) []string {
 	return exprs
 }
 
+// lastTempMatchOffset returns the highest byte offset in text where a temp path,
+// temp anchor, or temp variable starts, -1 if none exists, or -2 if an interpolated
+// string literal contains a temp reference (signaling exact per-call evaluation).
+func lastTempMatchOffset(text, maskedText string, spec DocReaderLangSpec, tempVars map[string]bool) int {
+	if strings.ContainsRune(text, '$') || strings.Contains(text, "#{") || strings.Contains(text, `\(`) {
+		for _, quotedVal := range extractQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings) {
+			if !strings.ContainsRune(quotedVal, '$') &&
+				!strings.Contains(quotedVal, "#{") &&
+				!strings.Contains(quotedVal, `\(`) {
+				continue
+			}
+			for _, expr := range extractInterpolationExprs(quotedVal) {
+				if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(expr) {
+					return -2
+				}
+				if len(tempVars) > 0 {
+					for _, tok := range identRE.FindAllString(expr, -1) {
+						if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
+							return -2
+						}
+					}
+				}
+			}
+		}
+	}
+	last := -1
+	for _, loc := range universalTempPathRE.FindAllStringIndex(text, -1) {
+		if loc[0] > last {
+			last = loc[0]
+		}
+	}
+	codeText := maskedText
+	if codeText == "" && text != "" {
+		codeText = maskQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings)
+	}
+	if spec.TempAnchorRE != nil {
+		for _, loc := range spec.TempAnchorRE.FindAllStringIndex(codeText, -1) {
+			if loc[0] > last {
+				last = loc[0]
+			}
+		}
+	}
+	if len(tempVars) > 0 {
+		for _, loc := range identRE.FindAllStringIndex(codeText, -1) {
+			if tempVars[normalizeVar(codeText[loc[0]:loc[1]], spec.CaseInsensitive)] && loc[0] > last {
+				last = loc[0]
+			}
+		}
+	}
+	return last
+}
+
 func textUsesTemp(text, maskedText string, spec DocReaderLangSpec, tempVars map[string]bool) bool {
 	if universalTempPathRE.MatchString(text) {
 		return true
@@ -1636,6 +1877,174 @@ func findCallStart(maskedLine string, apiStart, minStart int) int {
 	return pos
 }
 
+type callStartIndex struct {
+	minStart   int
+	chainStart []int
+}
+
+// buildCallStartIndex precomputes receiver-chain start offsets over maskedLine[minStart:stmtEnd]
+// in a single linear O(L) pass using independent `(` and `[` stacks so multi-call statements
+// resolve findCallStart with bit-for-bit parity in O(1) per span.
+func buildCallStartIndex(maskedLine string, minStart, stmtEnd int) callStartIndex {
+	if minStart > stmtEnd {
+		minStart = stmtEnd
+	}
+	s := maskedLine[minStart:stmtEnd]
+	n := len(s)
+	matchOpen := make([]int, n)
+	for i := range matchOpen {
+		matchOpen[i] = -1
+	}
+	var parenStack []int
+	var brackStack []int
+	for i := 0; i < n; i++ {
+		switch s[i] {
+		case '(':
+			parenStack = append(parenStack, i)
+		case ')':
+			if l := len(parenStack); l > 0 {
+				matchOpen[i] = parenStack[l-1]
+				parenStack = parenStack[:l-1]
+			}
+		case '[':
+			brackStack = append(brackStack, i)
+		case ']':
+			if l := len(brackStack); l > 0 {
+				matchOpen[i] = brackStack[l-1]
+				brackStack = brackStack[:l-1]
+			}
+		}
+	}
+
+	chainStart := make([]int, n+1)
+	chainStart[0] = 0
+	for k := 1; k <= n; k++ {
+		b := s[k-1]
+		if b < utf8.RuneSelf {
+			if isASCIIAlnum(b) || b == '_' || b == '.' || b == '?' || b == '!' {
+				chainStart[k] = chainStart[k-1]
+				continue
+			}
+			if b == ')' || b == ']' {
+				if openIdx := matchOpen[k-1]; openIdx >= 0 {
+					chainStart[k] = chainStart[openIdx]
+					continue
+				}
+			}
+			chainStart[k] = k
+			continue
+		}
+		r, sz := utf8.DecodeLastRuneInString(s[:k])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			chainStart[k] = chainStart[k-sz]
+		} else {
+			chainStart[k] = k
+		}
+	}
+	return callStartIndex{
+		minStart:   minStart,
+		chainStart: chainStart,
+	}
+}
+
+func (idx callStartIndex) resolve(maskedLine string, apiStart int) int {
+	pos := apiStart
+	if idx.minStart > pos {
+		pos = idx.minStart
+	}
+	if pos < len(maskedLine) && maskedLine[pos] == '.' {
+		// already at leading dot
+	} else {
+		scan := pos
+		for scan > idx.minStart {
+			r, sz := utf8.DecodeLastRuneInString(maskedLine[:scan])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			scan -= sz
+		}
+		if scan <= idx.minStart || maskedLine[scan-1] != '.' {
+			return pos
+		}
+		pos = scan
+	}
+	rel := pos - idx.minStart
+	if rel < 0 {
+		return idx.minStart
+	}
+	if rel >= len(idx.chainStart) {
+		return findCallStart(maskedLine, apiStart, idx.minStart)
+	}
+	return idx.minStart + idx.chainStart[rel]
+}
+
+const maxReadCallsPerDocReaderStmt = 16
+
+func findStatementEnd(maskedLine string, start int) int {
+	parenDepth := 0
+	bracketDepth := 0
+	braceDepth := 0
+	for i := start; i < len(maskedLine); i++ {
+		switch maskedLine[i] {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case ';':
+			if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+				return i
+			}
+		}
+	}
+	return len(maskedLine)
+}
+
+func scanContinuationStmtEnd(maskedNxt string, parenDepth int) (end int, newParenDepth int, hitSemi bool) {
+	bracketDepth := 0
+	braceDepth := 0
+	for i := 0; i < len(maskedNxt); i++ {
+		switch maskedNxt[i] {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case ';':
+			if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+				return i, 0, true
+			}
+		}
+	}
+	return len(maskedNxt), parenDepth, false
+}
+
 // ScanLexerDocReadersSource scans in-memory source code of a file-I/O test file
 // for repository Markdown doc reads according to spec.
 func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) []DocReaderFinding {
@@ -1670,39 +2079,123 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 		opStart, opEnd, hasAssign := findAssignmentSplitIndex(maskedLine)
 		rawVar, rhs, maskedRHS, hasBinding := extractBinding(line, maskedLine, spec, opStart, opEnd, hasAssign)
 
-		// 1. Check file-reading APIs FIRST against pre-assignment tempVars/docVars
-		//    (and up to 2 continuation lines if parens stay open) so self-shadowing
-		//    like `let doc = read_to_string(doc)` sees the prior binding before Step 2 updates it.
-		if apiStart, _, ok := spec.findReadAPI(maskedLine); ok {
-			minStart := 0
-			if hasAssign && opStart <= apiStart {
-				minStart = opEnd
+		// 1. Check ALL file-reading APIs on the line FIRST against pre-assignment
+		//    tempVars/docVars (and up to 2 continuation lines if parens stay open),
+		//    bounding each call's window to its enclosing statement (stopping at the
+		//    next top-level `;` when parens/brackets/braces are balanced) so
+		//    self-shadowing like `let doc = read_to_string(doc)` sees the prior
+		//    binding and multi-statement lines cannot hide or cross-suppress reads.
+		prevStmtEnd := -1
+		stmtStart := 0
+		sameStmtCalls := 0
+		stmtHasAssign := false
+		stmtOpStart := 0
+		stmtOpEnd := 0
+		stmtLastTemp := -1
+		stmtSingleLineEmptyFrom := -1
+		stmtCallLookups := 0
+		hasCallIdx := false
+		var callIdx callStartIndex
+		for _, span := range spec.findAllReadAPIs(maskedLine) {
+			apiStart, apiEnd := span[0], span[1]
+			for apiStart < apiEnd && maskedLine[apiStart] == ';' {
+				apiStart++
 			}
-			callStart := findCallStart(maskedLine, apiStart, minStart)
-
-			window := line[callStart:]
-			maskedWindow := maskedLine[callStart:]
-			openCount := strings.Count(maskedWindow, "(")
-			closeCount := strings.Count(maskedWindow, ")")
-			if openCount > closeCount {
-				depth := openCount - closeCount
-				parts := []string{window}
-				maskedParts := []string{maskedWindow}
-				for lookahead := idx + 1; lookahead < idx+3 && lookahead < total; lookahead++ {
-					nxt := lines[lookahead]
-					maskedNxt := maskQuotedStrings(nxt, spec.CommentStyle, spec.RawBacktickStrings)
-					parts = append(parts, nxt)
-					maskedParts = append(maskedParts, maskedNxt)
-					depth += strings.Count(maskedNxt, "(") - strings.Count(maskedNxt, ")")
-					if depth <= 0 {
-						break
+			if apiStart >= len(maskedLine) {
+				continue
+			}
+			var stmtEnd int
+			if prevStmtEnd >= 0 && apiStart < prevStmtEnd {
+				stmtEnd = prevStmtEnd
+			} else {
+				if prevStmtEnd >= 0 {
+					stmtStart = prevStmtEnd
+					if stmtStart < len(maskedLine) && maskedLine[stmtStart] == ';' {
+						stmtStart++
 					}
 				}
-				window = strings.Join(parts, " ")
-				maskedWindow = strings.Join(maskedParts, " ")
+				stmtEnd = findStatementEnd(maskedLine, apiStart)
+				prevStmtEnd = stmtEnd
+				sameStmtCalls = 0
+				stmtSingleLineEmptyFrom = -1
+				stmtCallLookups = 0
+				hasCallIdx = false
+				stmtOpStart, stmtOpEnd, stmtHasAssign = findAssignmentSplitIndex(maskedLine[stmtStart:stmtEnd])
+				stmtLastTemp = lastTempMatchOffset(line[stmtStart:stmtEnd], maskedLine[stmtStart:stmtEnd], spec, tempVars)
+			}
+			if sameStmtCalls >= maxReadCallsPerDocReaderStmt {
+				continue
+			}
+			minStart := stmtStart
+			if stmtHasAssign && stmtStart+stmtOpStart <= apiStart {
+				minStart = stmtStart + stmtOpEnd
+			}
+			effectiveStart := apiStart
+			if minStart > effectiveStart {
+				effectiveStart = minStart
+			}
+			// Since callStart <= effectiveStart, a temp match at or after effectiveStart
+			// guarantees the call window contains that temp reference without resolving callStart.
+			if stmtLastTemp >= 0 && effectiveStart-stmtStart <= stmtLastTemp {
+				continue
 			}
 
-			if !textUsesTemp(window, maskedWindow, spec, tempVars) {
+			var callStart int
+			if hasCallIdx && callIdx.minStart == minStart {
+				callStart = callIdx.resolve(maskedLine, apiStart)
+			} else if stmtCallLookups == 0 {
+				stmtCallLookups = 1
+				callStart = findCallStart(maskedLine, apiStart, minStart)
+			} else {
+				callIdx = buildCallStartIndex(maskedLine, minStart, stmtEnd)
+				hasCallIdx = true
+				callStart = callIdx.resolve(maskedLine, apiStart)
+			}
+
+			// If the single-line statement slice from callStart already contains a temp
+			// anchor/path/var, appending continuation lines cannot remove it.
+			if stmtLastTemp >= 0 && callStart-stmtStart <= stmtLastTemp {
+				continue
+			}
+
+			sameStmtCalls++
+
+			window := line[callStart:stmtEnd]
+			maskedWindow := maskedLine[callStart:stmtEnd]
+			extended := false
+			if stmtEnd == len(maskedLine) && idx+1 < total {
+				openCount := strings.Count(maskedWindow, "(")
+				closeCount := strings.Count(maskedWindow, ")")
+				if openCount > closeCount {
+					extended = true
+					depth := openCount - closeCount
+					parts := []string{window}
+					maskedParts := []string{maskedWindow}
+					for lookahead := idx + 1; lookahead < idx+3 && lookahead < total; lookahead++ {
+						nxt := lines[lookahead]
+						maskedNxt := maskQuotedStrings(nxt, spec.CommentStyle, spec.RawBacktickStrings)
+						nxtEnd, newDepth, hitSemi := scanContinuationStmtEnd(maskedNxt, depth)
+						parts = append(parts, nxt[:nxtEnd])
+						maskedParts = append(maskedParts, maskedNxt[:nxtEnd])
+						depth = newDepth
+						if hitSemi || depth <= 0 {
+							break
+						}
+					}
+					window = strings.Join(parts, " ")
+					maskedWindow = strings.Join(maskedParts, " ")
+				}
+			}
+
+			usesTemp := false
+			if extended || stmtLastTemp == -2 {
+				usesTemp = textUsesTemp(window, maskedWindow, spec, tempVars)
+			}
+
+			if !usesTemp {
+				if !extended && stmtSingleLineEmptyFrom >= 0 && callStart >= stmtSingleLineEmptyFrom {
+					continue
+				}
 				matchedRefs := extractDocRefsFromText(window, maskedWindow, spec.CommentStyle, spec.RawBacktickStrings)
 				if len(matchedRefs) == 0 && len(docVars) > 0 {
 					for _, tok := range identRE.FindAllString(maskedWindow, -1) {
@@ -1711,6 +2204,10 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 							break
 						}
 					}
+				}
+				if len(matchedRefs) == 0 && !extended &&
+					(stmtSingleLineEmptyFrom < 0 || callStart < stmtSingleLineEmptyFrom) {
+					stmtSingleLineEmptyFrom = callStart
 				}
 
 				lineno := idx + 1
@@ -1875,9 +2372,10 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		NestedBlockComments: true,
 	},
 	"PHP": {
-		Language:     "PHP",
-		CommentStyle: "php",
-		FindReadAPI:  findPHPReadAPI,
+		Language:       "PHP",
+		CommentStyle:   "php",
+		FindReadAPI:    findPHPReadAPI,
+		findAllReadAPI: findAllPHPReadAPIs,
 		TempAnchorRE: regexp.MustCompile(
 			`\b(?:sys_get_temp_dir|tempnam|tmpfile|tempDir|tmpDir|temp_dir|tmp_dir)\b`,
 		),
@@ -1966,9 +2464,10 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		),
 	},
 	"Perl": {
-		Language:     "Perl",
-		CommentStyle: "hash",
-		FindReadAPI:  findPerlReadAPI,
+		Language:       "Perl",
+		CommentStyle:   "hash",
+		FindReadAPI:    findPerlReadAPI,
+		findAllReadAPI: findAllPerlReadAPIs,
 		TempAnchorRE: regexp.MustCompile(
 			`\b(?:tempdir|tempfile|File::Temp|tmp_dir|temp_dir|tmpdir)\b`,
 		),
@@ -1986,9 +2485,10 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		),
 	},
 	"PowerShell": {
-		Language:     "PowerShell",
-		CommentStyle: "powershell",
-		FindReadAPI:  findPowerShellReadAPI,
+		Language:       "PowerShell",
+		CommentStyle:   "powershell",
+		FindReadAPI:    findPowerShellReadAPI,
+		findAllReadAPI: findAllPowerShellReadAPIs,
 		TempAnchorRE: regexp.MustCompile(
 			`(?i)(?:TestDrive:|TestRegistry:` +
 				`|\b(?:GetTempPath|New-TemporaryFile|tempDir|tmpDir|temp_dir|tmp_dir)\b)`,
@@ -2024,6 +2524,7 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		Language:        "SQL",
 		CommentStyle:    "double_dash_sql",
 		FindReadAPI:     findSQLReadAPI,
+		findAllReadAPI:  findAllSQLReadAPIs,
 		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:tmp_dir|temp_dir|tmpDir|tempDir)\b|/tmp/`),
 		CaseInsensitive: true,
 	},

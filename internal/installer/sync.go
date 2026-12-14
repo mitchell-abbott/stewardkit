@@ -559,28 +559,45 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 	}
 	preExisting := make(map[string]preRead, len(targets))
 	if rootExists {
-		for _, target := range targets {
-			absCheck, err := fsutil.EnsureContained(root, target.RelPath)
+		if err := func() error {
+			rootHandle, err := os.OpenRoot(root)
 			if err != nil {
-				return nil, &config.ConfigError{Msg: err.Error(), Err: err}
+				return &config.ConfigError{
+					Msg: fmt.Sprintf("unable to open repository root %s: %v", root, err),
+					Err: err,
+				}
 			}
-			info, lerr := os.Lstat(absCheck)
-			if lerr == nil {
-				if !info.Mode().IsRegular() {
-					return nil, &config.ConfigError{
-						Msg: fmt.Sprintf("managed target path is not a regular file: %s", target.RelPath),
+			defer rootHandle.Close()
+
+			for _, target := range targets {
+				absCheck, err := fsutil.EnsureContained(root, target.RelPath)
+				if err != nil {
+					return &config.ConfigError{Msg: err.Error(), Err: err}
+				}
+				if err := validateExistingAncestorDirs(rootHandle, target.RelPath); err != nil {
+					return err
+				}
+				info, lerr := os.Lstat(absCheck)
+				if lerr == nil {
+					if !info.Mode().IsRegular() {
+						return &config.ConfigError{
+							Msg: fmt.Sprintf("managed target path is not a regular file: %s", target.RelPath),
+						}
 					}
+					text, rerr := fsutil.ReadRegularUTF8InRoot(root, target.RelPath, MaxManagedFileBytes)
+					if rerr != nil {
+						return &config.ConfigError{Msg: rerr.Error(), Err: rerr}
+					}
+					preExisting[target.RelPath] = preRead{existed: true, content: text}
+				} else if errors.Is(lerr, os.ErrNotExist) {
+					preExisting[target.RelPath] = preRead{existed: false}
+				} else {
+					return &config.ConfigError{Msg: lerr.Error(), Err: lerr}
 				}
-				text, rerr := fsutil.ReadRegularUTF8InRoot(root, target.RelPath, MaxManagedFileBytes)
-				if rerr != nil {
-					return nil, &config.ConfigError{Msg: rerr.Error(), Err: rerr}
-				}
-				preExisting[target.RelPath] = preRead{existed: true, content: text}
-			} else if errors.Is(lerr, os.ErrNotExist) {
-				preExisting[target.RelPath] = preRead{existed: false}
-			} else {
-				return nil, &config.ConfigError{Msg: lerr.Error(), Err: lerr}
 			}
+			return nil
+		}(); err != nil {
+			return nil, err
 		}
 	}
 

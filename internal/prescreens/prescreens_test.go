@@ -630,6 +630,67 @@ func TestPythonCompatDetectsPEP701AndPEP695AgainstRequiresPython(t *testing.T) {
 	if len(modFindings) != 0 {
 		t.Fatalf("modern py311 fixture produced unexpected compat findings: %+v", modFindings)
 	}
+
+	t.Run("B13_nested_format_spec_backslash_and_compound_header_pep695", func(t *testing.T) {
+		py311 := PythonVersion{3, 11}
+		py312 := PythonVersion{3, 12}
+
+		// Fix #1: backslash inside nested f-string format_spec is a PEP 701 violation on Python <3.12.
+		nestedFmtSpec := "s = f\"{f'{val:\\n}'}\"\n"
+		got311 := ScanPEP701Violations(nestedFmtSpec, "pkg/fmt.py", py311)
+		foundBackslash := false
+		for _, f := range got311 {
+			if f.RuleID == "pep701_fstring_backslash" {
+				foundBackslash = true
+			}
+		}
+		if !foundBackslash {
+			t.Fatalf("expected pep701_fstring_backslash for nested format_spec backslash on py3.11, got %+v", got311)
+		}
+		if got312 := ScanPEP701Violations(nestedFmtSpec, "pkg/fmt.py", py312); len(got312) != 0 {
+			t.Fatalf("expected 0 findings on py3.12 for nested format_spec backslash, got %+v", got312)
+		}
+		// Top-level format_spec backslash (inFExprDepth == 0) remains valid on Python <3.12.
+		topFmtSpec := "s = f\"{val:\\n}\"\n"
+		if gotTop := ScanPEP701Violations(topFmtSpec, "pkg/fmt.py", py311); len(gotTop) != 0 {
+			t.Fatalf("expected 0 findings for top-level format_spec backslash, got %+v", gotTop)
+		}
+
+		// Fix #2: PEP 695 statements after a top-level compound-header `:` must be caught.
+		compoundCases := []struct {
+			name string
+			src  string
+		}{
+			{"if_type_alias", "if TYPE_CHECKING: type Alias = list[int]\n"},
+			{"if_generic_type_alias", "if TYPE_CHECKING: type Alias[T] = list[T]\n"},
+			{"else_type_alias", "if cond:\n    pass\nelse: type Alias = int\n"},
+			{"if_generic_def", "if TYPE_CHECKING: def f[T](x: T) -> T: return x\n"},
+			{"if_generic_class", "if TYPE_CHECKING: class C[T]: pass\n"},
+			{"async_def_suite_type_alias", "async def f(): type Alias = int\n"},
+		}
+		for _, tc := range compoundCases {
+			got := ScanPEP701Violations(tc.src, "pkg/types.py", py311)
+			if len(got) == 0 || got[0].RuleID != "python_syntax_compat" {
+				t.Errorf("%s: expected python_syntax_compat on py3.11, got %+v", tc.name, got)
+			}
+			if got12 := ScanPEP701Violations(tc.src, "pkg/types.py", py312); len(got12) != 0 {
+				t.Errorf("%s: expected 0 findings on py3.12, got %+v", tc.name, got12)
+			}
+		}
+
+		// Type annotations containing `type` must NEVER false-positive.
+		safeAnnotations := strings.Join([]string{
+			"x: type = int",
+			"y: type[int] = int",
+			"if TYPE_CHECKING: a: type = int",
+			"if TYPE_CHECKING: b: type[str] = str",
+			"match: type = int",
+			"case: type[int] = int",
+		}, "\n") + "\n"
+		if got := ScanPEP701Violations(safeAnnotations, "pkg/ann.py", py311); len(got) != 0 {
+			t.Fatalf("safe type annotations produced false positives: %+v", got)
+		}
+	})
 }
 
 func TestSymlinkPyprojectAndPyFilesFailClosed(t *testing.T) {
@@ -902,6 +963,72 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 	if len(htmlHits) != 1 || htmlHits[0].Line == nil || *htmlHits[0].Line != 1 {
 		t.Fatalf("expected 1 HTML perfspecs warning on line 1, got %+v", htmlHits)
 	}
+
+	t.Run("B10_single_line_compound_suite_semicolons", func(t *testing.T) {
+		suiteCode := strings.Join([]string{
+			"import re, time",
+			"def f(items):",
+			"    for x in items: a = 1; re.compile(r'[a-z]+')",
+			"    for x in items: fn = lambda y: y; re.compile(r'[a-z]+')",
+			"    for x in items: fn = lambda y: re.compile(r'[a-z]+')",
+			"    for x in items:",
+			"        def helper(): a = 1; re.compile(r'[a-z]+')",
+			"async def af(): a = 1; time.sleep(1)",
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(repo, "src", "single_line_suites.py"), suiteCode)
+		suiteDiff := buildAddedDiff("src/single_line_suites.py", suiteCode)
+		hits := ScanDiffPerformance(repo, suiteDiff, "", []string{"src/single_line_suites.py"}, nil)
+
+		gotByLine := make(map[int]string, len(hits))
+		for _, h := range hits {
+			if h.Line != nil {
+				gotByLine[*h.Line] = h.RuleID
+			}
+		}
+		wantByLine := map[int]string{
+			3: "perf_hot_loop_call",
+			4: "perf_hot_loop_call",
+			8: "perf_async_blocking_io",
+		}
+		if len(gotByLine) != len(wantByLine) {
+			t.Fatalf("B10 hits = %+v (lines=%v), want lines=%v", hits, gotByLine, wantByLine)
+		}
+		for ln, wantRule := range wantByLine {
+			if gotByLine[ln] != wantRule {
+				t.Errorf("B10 line %d rule = %q, want %q", ln, gotByLine[ln], wantRule)
+			}
+		}
+	})
+
+	t.Run("B11_isPerfExcludedPath_dot_prefix_not_stripped", func(t *testing.T) {
+		shouldNotExclude := []string{
+			".tests/app.py",
+			".docs/app.py",
+			".test_helper.py",
+			"./.tests/app.py",
+			"././src/app.py",
+			"/.docs/worker.py",
+		}
+		for _, p := range shouldNotExclude {
+			if isPerfExcludedPath(p) {
+				t.Errorf("isPerfExcludedPath(%q) = true, want false", p)
+			}
+		}
+		shouldExclude := []string{
+			"tests/app.py",
+			"./tests/app.py",
+			"/tests/app.py",
+			"./docs/guide.py",
+			"./",
+			".",
+			"",
+		}
+		for _, p := range shouldExclude {
+			if !isPerfExcludedPath(p) {
+				t.Errorf("isPerfExcludedPath(%q) = false, want true", p)
+			}
+		}
+	})
 }
 
 func TestRunnerOptionsAndJSONContract(t *testing.T) {

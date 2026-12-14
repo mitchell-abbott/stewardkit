@@ -8,7 +8,7 @@ import (
 )
 
 var (
-	cppTestFileRE = regexp.MustCompile(`(?:^test_.*|_test|Tests?)\.(?:c|cc|cpp|cxx)$`)
+	cppTestFileRE = regexp.MustCompile(`(?:^test_.*|_tests?|Tests?)\.(?:c|cc|cpp|cxx)$`)
 
 	cppGTestMacros = map[string]bool{
 		"TEST":         true,
