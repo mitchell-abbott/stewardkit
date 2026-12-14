@@ -83,7 +83,7 @@ type preparedWinPath struct {
 }
 
 func prepareWinPath(p string) preparedWinPath {
-	norm := strings.ToLower(strings.ReplaceAll(stripWinExtendedPrefixAlways(p), `\`, "/"))
+	norm := stripWinExtendedPrefixSlashNormalized(strings.ToLower(strings.ReplaceAll(p, `\`, "/")))
 	vol, rest := winVolumeNameNormalized(norm)
 	if rest == "" {
 		if strings.HasPrefix(vol, "//") {
@@ -144,20 +144,32 @@ func IsFilesystemRoot(p string) bool {
 	if p == "" {
 		return false
 	}
-	clean := filepath.Clean(p)
-	if filepath.IsAbs(clean) && filepath.Dir(clean) == clean {
-		return true
-	}
 	return isFilesystemRootNormalized(p, runtime.GOOS)
 }
 
 func isFilesystemRootNormalized(p, goos string) bool {
-	norm := strings.ToLower(strings.ReplaceAll(stripWinExtendedPrefixAlways(p), `\`, "/"))
+	norm := strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+	isWinOrBackslash := goos == "windows" || strings.HasPrefix(p, `\\`)
+	if isWinOrBackslash {
+		norm = stripWinExtendedPrefixSlashNormalized(norm)
+	}
 	vol, rest := winVolumeNameNormalized(norm)
 	if vol != "" {
 		if strings.HasPrefix(vol, "//") {
-			if goos == "windows" || strings.HasPrefix(p, `\\`) {
-				return rest == "" || path.Clean(rest) == "/"
+			if isWinOrBackslash {
+				if vol == "//?/unc" || vol == "//./unc" {
+					return false
+				}
+				if strings.HasPrefix(vol, "//?/") || strings.HasPrefix(vol, "//./") {
+					if strings.HasPrefix(vol, "//?/volume{") || strings.HasPrefix(vol, "//./volume{") {
+						return strings.HasPrefix(rest, "/") && path.Clean(rest) == "/"
+					}
+					if vol != "//./." || strings.HasPrefix(p, `\\`) {
+						return false
+					}
+				} else {
+					return rest == "" || path.Clean(rest) == "/"
+				}
 			}
 		} else {
 			return strings.HasPrefix(rest, "/") && path.Clean(rest) == "/"

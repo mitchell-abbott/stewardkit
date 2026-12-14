@@ -179,9 +179,12 @@ func TestResolveSafeExecutable_GhAndGitDecoyAndExtraBlockedDirs(t *testing.T) {
 			"/", "///", "/.", "/..", "/a/..", "//a/..", "//./.",
 			`C:\`, "C:/", `C:\Users\..`,
 			`\\server\share`, `\\server\share\`, `\\server\share\dir\..`,
-			`\\?\C:\`, `\\?\c:\`,
+			`\\?\C:\`, `\\?\c:\`, `\\.\C:\`, `\\.\C:/`,
 			`\\?\UNC\server\share`, `\\?\UNC\server\share\`,
 			`\\?\Unc\server\share`, `\\?\Unc\server\share\`,
+			`\\.\UNC\server\share`, `\\.\UNC\server\share\`,
+			`\\?\UNC/server/share`, `\\.\UNC/server/share`,
+			`\\?\Volume{1234}\`,
 		} {
 			if !IsFilesystemRoot(yes) {
 				t.Errorf("IsFilesystemRoot(%q) = false, want true", yes)
@@ -194,10 +197,19 @@ func TestResolveSafeExecutable_GhAndGitDecoyAndExtraBlockedDirs(t *testing.T) {
 		}
 		for _, no := range []string{
 			"", ".", "/usr", "/usr/bin",
-			"C:", "C:foo", `C:\Users`, `\\?\C:`,
-			`\\server`, "//server", `\\?\UNC\server`,
+			"C:", "C:foo", `C:\Users`, `\\?\C:`, `\\.\C:`, "//?/C:", "//./C:",
+			`\\?\C:foo`, `\\.\C:foo`,
+			`\\server`, "//server", `\\?\UNC\server`, `\\.\UNC\server`,
+			"//?/UNC/server", "//./UNC/server",
+			`\\?\UNC`, `\\?\UNC\`, `\\.\UNC`, `\\.\UNC\`,
+			`\\?\UNC\.`, `\\?\UNC\..`, `\\?\UNC\.\`, `\\.\UNC\.`,
+			`\\?\UNC\server\\share`, `\\?\UNC\.\pipe\foo`,
+			"//?/UNC/", "//./UNC/",
+			`\\?\UNC\\server\share`,
 			`\\server\\`, `\\server\\share\dir`, "//tmp//repo/sub/dir",
 			`\\server\share\dir`, `\\?\UNC\server\share\dir`,
+			`\\.\.`, `\\.\pipe`, `\\.\pipe\foo`, `\\.\COM1`, `\\.\PhysicalDrive0`,
+			`\\?\Volume{1234}\sub`,
 		} {
 			if IsFilesystemRoot(no) {
 				t.Errorf("IsFilesystemRoot(%q) = true, want false", no)
@@ -208,12 +220,14 @@ func TestResolveSafeExecutable_GhAndGitDecoyAndExtraBlockedDirs(t *testing.T) {
 				}
 			}
 		}
-		// Drive-relative backslash roots and forward/mixed-slash UNC patterns are
-		// roots on Windows, not on POSIX (e.g. "//tmp/repo" is a normal POSIX path).
+		// Drive-relative backslash roots and forward/mixed-slash UNC/device patterns are
+		// roots on Windows, not on POSIX (e.g. "//tmp/repo" and "//?/C:/" are normal POSIX paths).
 		wantWinOnlyRoot := runtime.GOOS == "windows"
 		for _, winOnlyRoot := range []string{
 			`\`, `\\\`, `\.`, `\..`, `/\`,
 			"//tmp/repo", "//usr/bin", "//tmp/repo/", "//tmp/repo/..", `/\foo/bar`,
+			"//?/C:/", "//./C:/", "//?/UNC/server/share", "//./UNC/server/share",
+			`/\?\C:\`, `/\.\C:\`,
 		} {
 			if got := IsFilesystemRoot(winOnlyRoot); got != wantWinOnlyRoot {
 				t.Errorf("IsFilesystemRoot(%q) = %v, want %v (GOOS=%s)", winOnlyRoot, got, wantWinOnlyRoot, runtime.GOOS)
@@ -267,6 +281,32 @@ func TestResolveSafeExecutable_PrefixBoundaryAndCaseSensitivity(t *testing.T) {
 	}
 	if isWithinBlockedDir("/Users/Dev/Repo", "/users/dev/repo2/git", "nt") {
 		t.Errorf("expected NT-mode /Repo not to block /repo2")
+	}
+	// Windows device/extended-length prefixes (\\.\, \\?\, //./, //?/) must not bypass blocked dir containment.
+	for _, tc := range []struct {
+		blocked string
+		target  string
+		want    bool
+	}{
+		{`C:\Users\Dev\Repo`, `\\.\C:\Users\Dev\Repo\git.exe`, true},
+		{`C:\Users\Dev\Repo`, `\\.\C:\Users\Dev\Repo2\git.exe`, false},
+		{`C:\Users\Dev\Repo`, "//./C:/Users/Dev/Repo/git.exe", true},
+		{`C:\Users\Dev\Repo`, "//./C:/Users/Dev/Repo2/git.exe", false},
+		{`C:\Users\Dev\Repo`, "//?/C:/Users/Dev/Repo/git.exe", true},
+		{`C:\Users\Dev\Repo`, "//?/C:/Users/Dev/Repo2/git.exe", false},
+		{`\\Server\Share\Repo`, `\\.\UNC\server\share\repo\git.exe`, true},
+		{`\\Server\Share\Repo`, `\\.\UNC\server\share\repo2\git.exe`, false},
+		{`\\Server\Share\Repo`, "//./UNC/server/share/repo/git.exe", true},
+		{`\\Server\Share\Repo`, "//./UNC/server/share/repo2/git.exe", false},
+		{`\\Server\Share\Repo`, "//?/UNC/server/share/repo/git.exe", true},
+		{`\\Server\Share\Repo`, "//?/UNC/server/share/repo2/git.exe", false},
+	} {
+		if got := isWithinBlockedDir(tc.blocked, tc.target, "nt"); got != tc.want {
+			t.Errorf("isWithinBlockedDir(%q, %q, nt) = %v, want %v", tc.blocked, tc.target, got, tc.want)
+		}
+		if got := prepareWinPath(tc.blocked).contains(prepareWinPath(tc.target)); got != tc.want {
+			t.Errorf("prepareWinPath(%q).contains(prepareWinPath(%q)) = %v, want %v", tc.blocked, tc.target, got, tc.want)
+		}
 	}
 	if runtime.GOOS == "darwin" {
 		if !isWithinBlockedDir("/Users/Dev/Repo", "/users/dev/repo/git", "posix") {
