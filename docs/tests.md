@@ -79,6 +79,14 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestMultiValueNargsPlusFlagsAndDetectRecommendedCommand`: Verifies multi-value CLI flags and `init --detect` recommended-command output generation.
 - `TestInstallGlobalRejectsEmptyAndInvalidMode`: Verifies that `install-global` rejects empty and unsupported `--mode` flag values with a clean usage error.
 
+### internal/cli/skills_tailor_cli_test.go
+
+- `TestSkillsMissingSubcommandListsAllSix`: Verifies that invoking `stewardkit skills` without a subcommand reports all available subcommands (`list`, `match`, `tailor-brief`, `validate`, `promote`, `cache`) in both human and JSON error output.
+- `TestSkillsTailorBriefCLI`: Verifies `skills tailor-brief` required `--domain` validation, stdout Markdown rendering, safe `--out` file writing with summary table output, `--json` structured payload serialization, Global Mode `--storage repo` rejection, non-git best-effort versus explicit `--base` handling, symlink `--out` refusal, and Excluded Mode fail-closed errors.
+- `TestSkillsValidateCLI`: Verifies `skills validate` clean pass output in JSON and human modes, domain-mismatch failure, default freshness warning versus `--strict-fingerprint` failure, poisoned and ungrounded skill rejection, `--no-repo` skipping repo grounding and freshness while preserving anti-poisoning checks, and Excluded Mode handling.
+- `TestSkillsPromoteCLI`: Verifies `skills promote` dry-run and real promotion by domain to global harnesses (including `--harness` and the `--harnesses` alias), overwrite gating and `--force` override, explicit file-path promotion to Project Mode repo storage, Global Mode `--to repo` refusal, fail-closed rejection of poisoned skills, and Excluded Mode errors.
+- `TestSkillsCacheCLI`: Verifies `skills cache` default listing in JSON and human table modes (including flags before subcommand), `skills cache prune` removing stale and invalid entries while retaining fresh entries, `skills cache clear` removing cached skills without mutating repository files, subsequent empty-cache listing, and Excluded Mode fail-closed errors.
+
 ### internal/cli/stage3_cli_test.go
 
 - `TestStage3CheckTestsCLIBehaviorAndEdgeCases`: Verifies `check-tests` CLI flags (`--json`, `--scaffold`, `--doc-readers-only`, `--no-doc-reader-check`), exit codes, and error handling across edge cases.
@@ -361,6 +369,19 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 ### internal/skills/tailor_unix_test.go
 
 - `TestTailorContextAndStoreRejectRealFIFOWithoutBlocking`: Verifies that repository context inspection and tailored skill store reads reject POSIX FIFOs without blocking.
+
+### internal/skills/validate_test.go
+
+- `TestValidateTailoredSkillValidAllWorkflowAndStackDomains`: Verifies that well-formed tailored skills pass full validation across every canonical workflow-role and stack domain, including multiline folded YAML descriptions and sentinel hashes on empty repositories.
+- `TestValidateTailoredSkillFrontmatterAndMetadata`: Verifies strict YAML frontmatter validation rejecting missing fences, malformed or duplicate keys, reserved managed skill names, invalid domain slugs, domain mismatches, shallow descriptions, invalid version or hash formats, and invalid timestamps.
+- `TestValidateTailoredSkillSectionsDepthAndAntiStub`: Verifies CommonMark fence-aware required H2 section enforcement (missing, duplicate, and code-fenced headings), minimum section and body depth (excluding HTML comments), and placeholder/stub marker rejection while allowing legitimate prose referencing TODO comments.
+- `TestValidateTailoredSkillStackGroundingFreshnessAndSecrets`: Verifies live repository stack-grounding checks with ASCII token-boundary matching, default freshness warnings versus strict-fingerprint errors, and rejection of embedded secrets without echoing secret values.
+- `TestValidateTailoredSkillAntiPoisoningAndNegation`: Verifies anti-poisoning detection across prompt-injection, Hard Ban weakening, safety-guard weakening, unsafe git hygiene, shell exfiltration, and hidden Unicode or HTML-comment payloads while allowing genuinely negated defensive guardrails.
+- `TestValidateTailoredSkillFileSafetyAndPromoteValidation`: Verifies fail-closed rejection of nonexistent paths, directories, oversized files, invalid UTF-8, and Excluded Mode during file validation, as well as mandatory validation before promotion and explicit `SourcePath` promotion.
+
+### internal/skills/validate_unix_test.go
+
+- `TestValidateAndPromoteRejectSymlinkFIFOAndDotDotHopUnix`: Verifies on POSIX systems that `ValidateTailoredSkillFile` and `PromoteTailoredSkill` reject symlink targets, POSIX named pipes (FIFOs) without blocking, and parent-traversal hops across symlinks.
 
 ### internal/sweepprep/sweepprep_test.go
 

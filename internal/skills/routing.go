@@ -935,3 +935,152 @@ func MatchSkillsFromDiff(
 
 	return changedPaths, routing, inventory, nil
 }
+
+// CollectTailorChangedFiles collects non-exempt changed file paths from git diff
+// (<baseRef>..HEAD) and the working tree for `stewardkit skills tailor-brief`.
+// When explicitBase is true, returns an error if repoRoot is not a git repo,
+// HEAD has no commits, or baseRef is invalid/unresolvable. When explicitBase is
+// false, gracefully falls back to an empty list in non-git or unborn repos.
+func CollectTailorChangedFiles(
+	ctx context.Context,
+	repoRoot string,
+	cfg *config.Config,
+	baseRef string,
+	explicitBase bool,
+) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cfg != nil && cfg.Mode == config.ModeExcluded {
+		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+
+	expandedRepo, err := config.ExpandUser(repoRoot)
+	if err != nil {
+		return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
+	}
+	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
+	if err != nil {
+		return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
+	}
+
+	toplevelRes, err := gitutil.RunGit(ctx, root, "rev-parse", "--show-toplevel")
+	if err != nil || toplevelRes.ExitCode != 0 || strings.TrimSpace(toplevelRes.Stdout) == "" {
+		if explicitBase {
+			return nil, newSkillsError("not a git repository")
+		}
+		return []string{}, nil
+	}
+	gitToplevel, err := fsutil.ResolvePathStrictCycles(strings.TrimSpace(toplevelRes.Stdout))
+	if err != nil {
+		if explicitBase {
+			return nil, wrapSkillsError(err, "unable to resolve git worktree for %s: %v", root, err)
+		}
+		return []string{}, nil
+	}
+	relSub, err := filepath.Rel(gitToplevel, root)
+	if err != nil || relSub == ".." || strings.HasPrefix(relSub, ".."+string(os.PathSeparator)) {
+		if explicitBase {
+			return nil, newSkillsError("unable to resolve git worktree for %s", root)
+		}
+		return []string{}, nil
+	}
+	repoSubpath := ""
+	if relSub != "." {
+		repoSubpath = filepath.ToSlash(relSub)
+	}
+	scope := "."
+	if repoSubpath != "" {
+		scope = ":(literal)" + repoSubpath
+	}
+
+	var exemptPatterns []string
+	if cfg != nil {
+		exemptPatterns = prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
+	}
+
+	effectiveBase := baseRef
+	if !explicitBase && cfg != nil && cfg.Git.DefaultBranch != "" {
+		effectiveBase = cfg.Git.DefaultBranch
+	}
+	if explicitBase {
+		if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
+			return nil, wrapSkillsError(err, "invalid base ref %q: %v", effectiveBase, err)
+		}
+	}
+
+	changedPaths := make([]string, 0)
+	seenPaths := make(map[string]bool)
+	appendUnique := func(paths []string) {
+		for _, p := range paths {
+			if p != "" && !seenPaths[p] {
+				seenPaths[p] = true
+				changedPaths = append(changedPaths, p)
+			}
+		}
+	}
+
+	headRes, headErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	headSHA := strings.TrimSpace(headRes.Stdout)
+	hasHead := headErr == nil && headRes.ExitCode == 0 && oidHexRE.MatchString(headSHA)
+	if !hasHead && explicitBase {
+		return nil, newSkillsError("HEAD has no commits yet")
+	}
+
+	if hasHead && effectiveBase != "" && gitutil.ValidateGitRef(effectiveBase) == nil {
+		baseRes, baseErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
+		baseSHA := strings.TrimSpace(baseRes.Stdout)
+		hasBase := baseErr == nil && baseRes.ExitCode == 0 && oidHexRE.MatchString(baseSHA)
+		if !hasBase {
+			if explicitBase {
+				return nil, newSkillsError("base ref %q could not be resolved; pass --base <ref>", effectiveBase)
+			}
+		} else {
+			nameStatusRes, diffErr := gitutil.RunGit(
+				ctx,
+				gitToplevel,
+				"-c", "core.quotepath=false",
+				"diff",
+				"--no-ext-diff",
+				"--no-textconv",
+				"--no-color",
+				"--name-status",
+				"-z",
+				baseSHA+".."+headSHA,
+				"--",
+				scope,
+			)
+			if diffErr != nil || nameStatusRes.ExitCode != 0 {
+				if explicitBase {
+					return nil, newSkillsError("unable to list changed files: %s", prescreens.FormatGitErrDetail(diffErr, nameStatusRes.Stderr))
+				}
+			} else {
+				diffPaths, _ := extractNonExemptDiffPathsZ(nameStatusRes.Stdout, repoSubpath, exemptPatterns)
+				appendUnique(diffPaths)
+			}
+		}
+	}
+
+	statusRes, statusErr := gitutil.RunGit(
+		ctx,
+		gitToplevel,
+		"-c", "core.quotepath=false",
+		"status",
+		"--porcelain",
+		"-z",
+		"--untracked-files=all",
+		"--",
+		scope,
+	)
+	if statusErr == nil && statusRes.ExitCode == 0 {
+		wtPaths, _ := parsePorcelainNonExemptZ(statusRes.Stdout, repoSubpath, exemptPatterns)
+		appendUnique(wtPaths)
+	} else if explicitBase {
+		return nil, newSkillsError("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr))
+	}
+
+	return changedPaths, nil
+}

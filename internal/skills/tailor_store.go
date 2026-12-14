@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -124,15 +125,16 @@ type TailorCacheCleanResult struct {
 
 // PromoteTailoredOptions configures PromoteTailoredSkill.
 type PromoteTailoredOptions struct {
-	Store     TailorStoreOptions
-	Domain    string
-	Target    string   // "global" or "repo"
-	Harnesses []string // for Target == "global"; defaults to cfg.Harnesses or detected global harnesses
-	HomeDir   string
-	Env       map[string]string
-	Platform  string
-	Force     bool
-	DryRun    bool
+	Store      TailorStoreOptions
+	Domain     string
+	SourcePath string   // optional explicit SKILL.md path; when set, validates and derives domain from frontmatter
+	Target     string   // "global" or "repo"
+	Harnesses  []string // for Target == "global"; defaults to cfg.Harnesses or detected global harnesses
+	HomeDir    string
+	Env        map[string]string
+	Platform   string
+	Force      bool
+	DryRun     bool
 }
 
 // PromoteAction records a single destination action taken (or planned under DryRun).
@@ -1218,10 +1220,6 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 	if opts.Store.Config != nil && opts.Store.Config.Mode == config.ModeExcluded {
 		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
 	}
-	slug, err := ValidateDomainSlug(opts.Domain)
-	if err != nil {
-		return nil, err
-	}
 	target := strings.ToLower(strings.TrimSpace(opts.Target))
 	if target != "global" && target != "repo" {
 		return nil, newSkillsError("promote target must be 'global' or 'repo' (got %q)", opts.Target)
@@ -1233,14 +1231,67 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 		}
 	}
 
-	// Locate source tailored skill safely.
-	srcStoreOpts := opts.Store
-	if target == "repo" {
-		srcStoreOpts.StorageOverride = string(TailoredStorageCache)
-	}
-	srcPath, _, srcContent, promotedFrom, err := loadPromotionSource(srcStoreOpts, slug, target)
-	if err != nil {
-		return nil, err
+	var (
+		slug         string
+		srcPath      string
+		srcContent   string
+		promotedFrom string
+	)
+
+	if strings.TrimSpace(opts.SourcePath) != "" {
+		expectedSlug := ""
+		if strings.TrimSpace(opts.Domain) != "" {
+			var err error
+			expectedSlug, err = ValidateDomainSlug(opts.Domain)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var readErr error
+		srcPath, srcContent, readErr = readVerifiedRegularSkillFile(opts.SourcePath)
+		if readErr != nil {
+			return nil, readErr
+		}
+		valRes, valErr := ValidateTailoredSkillContent(context.Background(), srcPath, srcContent, ValidateTailoredOptions{
+			Domain: expectedSlug,
+			Now:    opts.Store.Now,
+		})
+		if valErr != nil {
+			return nil, valErr
+		}
+		if !valRes.OK {
+			return nil, formatPromotionValidationError(srcPath, valRes)
+		}
+		slug = valRes.Meta.Domain
+		promotedFrom = deriveFilePromotedFrom(srcPath, opts.Store.RepoRoot, slug)
+	} else {
+		var err error
+		slug, err = ValidateDomainSlug(opts.Domain)
+		if err != nil {
+			return nil, err
+		}
+
+		// Locate source tailored skill safely.
+		srcStoreOpts := opts.Store
+		if target == "repo" {
+			srcStoreOpts.StorageOverride = string(TailoredStorageCache)
+		}
+		srcPath, _, srcContent, promotedFrom, err = loadPromotionSource(srcStoreOpts, slug, target)
+		if err != nil {
+			return nil, err
+		}
+
+		// Mandatory fail-closed validation before promotion (structural, depth, reserved-name, secret, anti-poisoning).
+		valRes, valErr := ValidateTailoredSkillContent(context.Background(), srcPath, srcContent, ValidateTailoredOptions{
+			Domain: slug,
+			Now:    opts.Store.Now,
+		})
+		if valErr != nil {
+			return nil, valErr
+		}
+		if !valRes.OK {
+			return nil, formatPromotionValidationError(srcPath, valRes)
+		}
 	}
 
 	if target == "global" {
@@ -1775,4 +1826,41 @@ func validatePromotedGlobalFrontmatterName(srcContent string) error {
 		return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", fm["name"])
 	}
 	return nil
+}
+
+func formatPromotionValidationError(srcPath string, res *TailoredValidationResult) error {
+	if res == nil || len(res.Errors) == 0 {
+		return newSkillsError("tailored skill %s failed validation before promotion", srcPath)
+	}
+	limit := len(res.Errors)
+	if limit > 3 {
+		limit = 3
+	}
+	parts := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		e := res.Errors[i]
+		parts = append(parts, fmt.Sprintf("[%s] %s", e.Code, e.Message))
+	}
+	suffix := ""
+	if len(res.Errors) > limit {
+		suffix = fmt.Sprintf(" (+%d more)", len(res.Errors)-limit)
+	}
+	return newSkillsError("refusing to promote invalid tailored skill %s: %s%s", srcPath, strings.Join(parts, "; "), suffix)
+}
+
+func deriveFilePromotedFrom(resolvedSrcPath, repoRoot, slug string) string {
+	trimmedRepo := strings.TrimSpace(repoRoot)
+	if trimmedRepo != "" {
+		if expandedRepo, err := config.ExpandUser(trimmedRepo); err == nil {
+			if resolvedRepo, rerr := fsutil.ResolveDirStrictCycles(expandedRepo); rerr == nil {
+				if fsutil.IsWithinRoot(resolvedRepo, resolvedSrcPath) {
+					if rel, relErr := filepath.Rel(resolvedRepo, resolvedSrcPath); relErr == nil &&
+						rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+						return "file:" + filepath.ToSlash(rel)
+					}
+				}
+			}
+		}
+	}
+	return "file:" + slug
 }

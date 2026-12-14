@@ -14,16 +14,20 @@ import (
 func (a *App) newSkillsCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "skills",
-		Short: "Discover installed specialist skills and match tasks deterministically.",
+		Short: "Discover, match, tailor, validate, promote, and manage specialist skills.",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return fmt.Errorf("missing subcommand for skills (available: list, match)")
+			return fmt.Errorf("missing subcommand for skills (available: list, match, tailor-brief, validate, promote, cache)")
 		},
 	}
 
 	cmd.AddCommand(
 		a.newSkillsListCommand(),
 		a.newSkillsMatchCommand(),
+		a.newSkillsTailorBriefCommand(),
+		a.newSkillsValidateCommand(),
+		a.newSkillsPromoteCommand(),
+		a.newSkillsCacheCommand(),
 	)
 	return cmd
 }

@@ -748,9 +748,9 @@ Run pre-sweep verification gates (including folded `check-bar` `protected_files`
 - **Diff-scoped / `--pre-commit` mode:** `ok`, `mode`, `orchestration_mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `prev_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `incremental_diff_stat`, `incremental_diff_bytes`, `security_audit_enabled`, `security_audit_required`, `security_triggers` (`[{category, path, reasons}]`), `performance_audit_enabled`, `performance_audit_required`, `performance_domains`, `performance_triggers` (`[{category, path, reasons}]`), `interaction_refs` (`[{query, source, matches, truncated, timed_out}]`), `specialist_routing` (`{domains, unmatched_domains, require_specialist_skills, recommended_specialist_catalog, pause_required, orchestration_mode}` or `null`), `test_result` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `prescreen_findings` (`[{category, rule_id, severity, path, line, summary, snippet}]`), `zero_change_exit`, `bundle_path`, plus (when `--pre-commit`) `pre_commit` (`true`) and `prior_findings` (`{exists, storage_mode, file, open_count, closed_count, open_followup_count, dropped_count, followup_checkin_required, missing_drop_reasons, items}`).
 - **Baseline mode (`--baseline`):** `ok`, `baseline` (`true`), `mode`, `orchestration_mode`, `repo`, `git_toplevel`, `branch`, `head_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `total_tracked_files`, `excluded_files_count`, `total_bytes`, `max_bytes`, `chunk_count`, `security_audit_enabled`, `security_audit_required`, `performance_audit_enabled`, `performance_audit_required`, `performance_domains`, `chunks` (`[{index, subsystem, files, total_bytes, oversized, security_audit_required, security_triggers, performance_audit_required, performance_triggers, specialist_routing}]`), `test_run` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `bundle_path`.
 
-### 11. `stewardkit skills {list, match}`
+### 11. `stewardkit skills {list, match, tailor-brief, validate, promote, cache}`
 
-Read-only discovery, deterministic keyword ranking, and diff-scoped specialist routing of user-level specialist skills installed across enabled harnesses' flat (`<skills_dir>/<skill>/SKILL.md`) and 2-level nested (`<skills_dir>/<category>/<skill>/SKILL.md`) directories. Excludes hidden directories and managed `steward-*` skills by default, deduplicates canonical symlinked `SKILL.md` paths across harnesses, guards against non-regular and oversized files, surfaces `require_specialist_skills`, `pause_required`, and `recommended_specialist_catalog`, and never copies skills into repositories.
+Discover, match, tailor-brief, validate, promote, and cache-manage specialist skills across enabled harnesses' flat (`<skills_dir>/<skill>/SKILL.md`) and 2-level nested (`<skills_dir>/<category>/<skill>/SKILL.md`) directories as well as StewardKit's external tailored-skill cache and opt-in Project Mode `specialists.repo_dir` store. Discovery excludes hidden directories and managed `steward-*` skills by default, deduplicates canonical symlinked `SKILL.md` paths across harnesses, guards against symlinks/junctions, FIFOs, non-regular, and oversized files, surfaces `require_specialist_skills`, `pause_required`, and `recommended_specialist_catalog`, and never copies global skills into repositories.
 
 #### `stewardkit skills list [repo]`
 
@@ -779,16 +779,81 @@ Deterministically rank installed specialist skills matching a task/domain query,
 | `--home <dir>` | current home | Override user home directory. |
 | `--json` | `false` | Emit structured JSON ranked matches or diff-scoped routing payload. |
 
+#### `stewardkit skills tailor-brief`
+
+Render a deterministic Specialist Author brief grounded in the repository's live stack manifests, workflow policy/rules context, SHA-256 stack & rules fingerprints, embedded role/stack domain blueprint, and optional task/diff focus overlay. Fails closed in `excluded` mode or when requesting `--storage repo` in Global Mode.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--domain <slug>` | *(required)* | Specialist domain slug (`^[a-z0-9][a-z0-9-]{0,63}$`, rejecting reserved Windows device names and `steward-*` managed skill names; e.g., `backend`, `security-audit`, `payments-billing`). |
+| `--repo <dir>` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
+| `--base <ref>` | best-effort `git.default_branch` | Base git ref for collecting changed diff files (non-git repos succeed gracefully when omitted; explicit `--base` fails closed if unresolvable). |
+| `--file <path>` | none | Explicit changed file path(s) to include in the focus overlay (repeatable or comma-separated; merged and deduplicated with diff files). |
+| `--task <text>` | `""` | Optional active task description for the focus overlay. |
+| `--storage cache\|repo` | configured `specialists.storage` | Override storage mode (`cache` or `repo`; `repo` requires Project Mode and fails closed in Global Mode). |
+| `--cache-dir <dir>` | OS cache dir | Override external tailored specialist cache base directory. |
+| `--out <file>` | stdout | Safely write rendered brief Markdown to `<file>` (refuses empty paths, symlinks/junctions, and unsafe paths) and print a summary table instead of raw Markdown. |
+| `--json` | `false` | Emit structured brief metadata, context packet, blueprint, and Markdown as JSON. |
+
+#### `stewardkit skills validate <path>`
+
+Deterministically validate a tailored `SKILL.md` file across StewardKit's five validation gates (rejecting symlinks/junctions, FIFOs/non-regular files, `..` hops across symlinks, oversized files, and invalid UTF-8): **(A)** strict YAML frontmatter & metadata (plus freshness against live repo fingerprints/TTL when repo context is enabled), **(B)** CommonMark fence-aware required H2 section structure, **(C)** section/body depth & anti-stub placeholder rejection, **(D)** embedded secret rejection & live repository stack-grounding verification, and **(E)** clause-negation-aware anti-weakening / anti-poisoning security checks (prompt injection, Hard Bans, safety guards, unsafe git hygiene, shell exfiltration, hidden Unicode, and HTML comments).
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `path` | *(required)* | Path to the tailored `SKILL.md` file to validate. |
+| `--domain <slug>` | inferred from frontmatter | Expected specialist domain slug (fails validation on mismatch). |
+| `--repo <dir>` | `.` | Repository directory for live stack-grounding and freshness checks (walks upward; fails closed in `excluded` mode unless `--no-repo` is passed). |
+| `--no-repo` | `false` | Skip repository stack-grounding and freshness checks (all structural, depth, secret, and anti-poisoning gates remain enforced). |
+| `--strict-fingerprint` | `false` | Escalate stale version, fingerprint, or TTL against `--repo` from advisory warning to validation error (exit `1`). |
+| `--json` | `false` | Emit structured validation results as JSON. |
+
+#### `stewardkit skills promote <domain|path>`
+
+Validate and promote a tailored specialist skill (selected by domain slug from the tailored store or by explicit `SKILL.md` file path) to user-level global harness skill directories (`--to global`) or Project Mode repository storage (`--to repo`). Runs mandatory fail-closed 5-gate validation before writing, stamps `promoted_from` and `promoted_at` YAML frontmatter provenance, refuses overwriting existing destinations unless `--force` is passed, blocks reserved `steward-*` names on global promotion, and fails closed in `excluded` mode or on `--to repo` in Global Mode.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `domain\|path` | *(required)* | Domain slug in the tailored store, or explicit path to a `SKILL.md` file (cannot combine an explicit file path with `--storage`). |
+| `--to global\|repo` | `global` | Promotion destination: user-level global harness directories (`global`) or Project Mode `specialists.repo_dir` (`repo`). |
+| `--repo <dir>` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
+| `--storage cache\|repo` | configured `specialists.storage` | Source store override (`cache` or `repo`) when promoting by domain slug (rejected with an explicit file path source). |
+| `--harness <id>` / `--harnesses <id>` | configured or detected harnesses | Target harness ID(s) for `--to global` (repeatable or comma-separated; `--harnesses` is an alias for `--harness`). |
+| `--home <dir>` | current home | Override user home directory for global promotion paths and config resolution. |
+| `--cache-dir <dir>` | OS cache dir | Override external tailored specialist cache base directory. |
+| `--force` | `false` | Overwrite an existing destination `SKILL.md` instead of failing closed. |
+| `--dry-run` | `false` | Run validation and plan promotion actions (`would_promote` / `would_overwrite`) without writing files. |
+| `--json` | `false` | Emit structured promotion results as JSON. |
+
+#### `stewardkit skills cache [list | prune | clear]`
+
+Inspect, prune, or clear cached tailored specialist skills for a repository (defaults to `list` when invoked without a subcommand). All cache subcommands operate strictly on the external cache store (never mutating repository files), skip symlinks safely, and fail closed in `excluded` mode.
+
+- **`list`** *(default)*: Lists cached tailored skills for the repository alongside their freshness classification (`fresh`, `stale_version`, `stale_fingerprint`, `stale_ttl`, `invalid`) and per-state summary counts.
+- **`prune`**: Removes stale and invalid cached tailored skills for the repository while keeping `fresh` skills intact.
+- **`clear`**: Removes all cached tailored skills for the repository without touching repository files.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--repo <dir>` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`; persistent across `list`, `prune`, and `clear`). |
+| `--cache-dir <dir>` | OS cache dir | Override external tailored specialist cache base directory (persistent across subcommands). |
+| `--json` | `false` | Emit structured cache results as JSON (persistent across subcommands). |
+
 #### Exit Codes
 
-- **`0`**: Discovery or matching completed cleanly—including when zero skills are installed, zero matches are found (`"matched": false`, `"count": 0`, `"matches": []` in query `--json`), zero reviewable changed files exist under `--from-diff`, or non-fatal scan warnings are emitted.
-- **`1`**: Validation, configuration, or skills error (`SkillsError`, `ConfigError`, `MarkerError`, unknown/empty harness ID, nonexistent or unresolvable repo path, combining `query` with `--from-diff`, `--base` without `--from-diff`, empty/whitespace query, invalid `--base`, excluded/non-git/unborn-HEAD repo under `--from-diff`, or `--limit < 1`).
+- **`0`**: Discovery, matching (including zero skills/matches or zero reviewable diff files), `tailor-brief` rendering, `validate` with `ok: true` (including non-strict freshness warnings), `promote` (including `--dry-run`), or `cache` operation completed cleanly.
+- **`1`**: Validation failure in `skills validate` (`ok: false`, with errors reported in table or `--json`), or any configuration, containment, symlink/FIFO/size/UTF-8, flag-combination, Excluded Mode, overwrite-without-`--force`, or skills error (`SkillsError`, `ConfigError`, `MarkerError`, unknown/empty harness ID, missing `--domain`, nonexistent or unresolvable repo/file path, combining `query` with `--from-diff`, `--base` without `--from-diff`, empty/whitespace query, invalid `--base`, `--limit < 1`, `--storage repo` or `--to repo` in Global Mode, or combining `--storage` with an explicit promote file path).
 
 #### JSON Output Fields (`--json`)
 
 - **`skills list`**: `ok`, `count`, `harnesses_scanned`, `orchestration_mode`, `require_specialist_skills`, `recommended_specialist_catalog`, `warnings`, `skills` (`[{name, dir_name, category, description, path, harnesses, managed}]`).
 - **`skills match <query>`**: `ok`, `query`, `matched`, `count`, `limit`, `harnesses_scanned`, `orchestration_mode`, `require_specialist_skills`, `recommended_specialist_catalog`, `warnings`, `matches` (`[{rank, score, matched_tokens, name, dir_name, category, description, path, harnesses}]`).
 - **`skills match --from-diff`**: `ok`, `mode` (`"from-diff"`), `orchestration_mode`, `base_ref`, `limit`, `files`, `harnesses_scanned`, `warnings`, `domains` (`[{domain, query, files, matched, matches}]`), `unmatched_domains`, `require_specialist_skills`, `recommended_specialist_catalog`, `pause_required`.
+- **`skills tailor-brief`**: `ok`, `domain`, `kind`, `storage`, `target_path`, `out_path` *(omitted when not written via `--out`)*, `fingerprint`, `context`, `blueprint`, `changed_files`, `task`, `brief_markdown`, `warnings`.
+- **`skills validate`**: `ok`, `path`, `domain` *(omitted if unset)*, `meta` (`{name, description, tailored, domain, stewardkit_version, stack_manifest_hash, rules_hash, generated_at, promoted_from?, promoted_at?}`), `freshness` *(omitted under `--no-repo`)*, `sections_found`, `errors` (`[{code, section?, message}]`), `warnings` (`[{code, section?, message}]`).
+- **`skills promote`**: `ok`, `domain`, `source_path`, `promoted_from`, `target`, `dry_run`, `promoted_at`, `actions` (`[{harness?, target_path, status}]`, where `status` is `"promoted"`, `"would_promote"`, `"overwritten"`, or `"would_overwrite"`).
+- **`skills cache [list]`**: `ok`, `cache_dir`, `repo_id`, `skills` (`[{domain, path, storage, meta, freshness, reason?}]`), `warnings`, `counts` (`{fresh, stale_version, stale_fingerprint, stale_ttl, invalid}`).
+- **`skills cache {prune, clear}`**: `ok`, `cache_dir`, `removed_domains`, `kept_domains`, `skipped` *(omitted when empty)*.
 
 ### 12. `stewardkit check-bar [repo]`
 
