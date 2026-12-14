@@ -1,0 +1,1543 @@
+package skills
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/pelletier/go-toml/v2"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/version"
+)
+
+const (
+	// maxManifestReadBytes caps every manifest, rule, and intent read inside a repository.
+	maxManifestReadBytes int64 = 128 * 1024 // 128 KiB
+
+	// maxInspectedManifests bounds root manifest inspection to O(1) file count.
+	maxInspectedManifests = 24
+
+	// maxRootDirScanEntries bounds root ReadDir scanning for wildcard project files.
+	maxRootDirScanEntries = 256
+
+	// maxWildcardProjectFiles caps root *.csproj / *.fsproj / *.uproject matches.
+	maxWildcardProjectFiles = 4
+
+	// maxExtractedDeps caps extracted dependencies per manifest.
+	maxExtractedDeps = 24
+
+	// maxExtractedScripts caps extracted scripts/targets per manifest.
+	maxExtractedScripts = 12
+
+	// maxPolicyExcerptChars bounds rules and intent excerpts in context packets.
+	maxPolicyExcerptChars = 1200
+
+	// maxPolicyExcerptLines bounds the number of non-empty lines collected per excerpt.
+	maxPolicyExcerptLines = 24
+
+	// excerptLookaheadGuardBytes keeps extra bytes before redaction so secrets near
+	// the truncation boundary are still fully visible to redaction regexes.
+	excerptLookaheadGuardBytes = 1024
+
+	// maxOverlayChangedFiles caps changed file listings rendered in per-task overlays.
+	maxOverlayChangedFiles = 40
+)
+
+var (
+	fixedStackManifests = []string{
+		"go.mod",
+		"package.json",
+		"pyproject.toml",
+		"requirements.txt",
+		"Cargo.toml",
+		"pom.xml",
+		"build.gradle",
+		"build.gradle.kts",
+		"Gemfile",
+		"composer.json",
+		"pubspec.yaml",
+		"Package.swift",
+		"project.godot",
+		"mix.exs",
+		"build.zig",
+		"build.sbt",
+		"CMakeLists.txt",
+		"Makefile",
+		"Dockerfile",
+		"docker-compose.yml",
+	}
+
+	// All regexes below are linear-time RE2 patterns compiled once at init.
+	reqPkgNameRE        = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]{0,127})`)
+	gemDeclRE           = regexp.MustCompile(`^\s*gem\s+["']([^"']{1,128})["']`)
+	rubyVerRE           = regexp.MustCompile(`^\s*ruby\s+["']([^"']{1,64})["']`)
+	makefileTargetRE    = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\s*:`)
+	csprojTargetFwRE    = regexp.MustCompile(`<TargetFrameworks?>([^<]{1,128})</TargetFrameworks?>`)
+	csprojPkgRefRE      = regexp.MustCompile(`<PackageReference\s+[^>]*Include=["']([^"']{1,128})["']`)
+	pomJavaVerRE        = regexp.MustCompile(`<(?:java\.version|maven\.compiler\.(?:release|source|target))>([^<]{1,32})</`)
+	pomArtifactRE       = regexp.MustCompile(`<artifactId>([^<]{1,128})</artifactId>`)
+	gradleToolchainRE   = regexp.MustCompile(`(?:jvmToolchain\(|sourceCompatibility\s*=\s*|JavaVersion\.VERSION_)([A-Za-z0-9_."']{1,32})`)
+	gradleDepRE         = regexp.MustCompile(`(?:implementation|api|testImplementation|runtimeOnly)\s*\(?\s*["']([^"']{1,160})["']`)
+	swiftToolsVerRE     = regexp.MustCompile(`//\s*swift-tools-version:\s*([0-9.]+)`)
+	swiftPkgDepRE       = regexp.MustCompile(`\.package\([^)]*url:\s*"([^"]{1,200})"`)
+	elixirVerRE         = regexp.MustCompile(`elixir:\s*"([^"]{1,64})"`)
+	elixirDepRE         = regexp.MustCompile(`\{:([a-z0-9_]{1,64})\s*,`)
+	cmakeMinVerRE       = regexp.MustCompile(`(?i)cmake_minimum_required\s*\(\s*VERSION\s+([0-9.]+)`)
+	cmakeFindPkgRE      = regexp.MustCompile(`(?i)find_package\s*\(\s*([A-Za-z0-9_+-]{1,64})`)
+	sbtScalaVerRE       = regexp.MustCompile(`scalaVersion\s*:=\s*"([^"]{1,32})"`)
+	godotFeaturesRE     = regexp.MustCompile(`config/features=PackedStringArray\(([^)]+)\)`)
+	godotNameRE         = regexp.MustCompile(`config/name="([^"]{1,128})"`)
+	zigMinVerRE         = regexp.MustCompile(`minimum_zig_version\s*=\s*"([^"]{1,32})"`)
+	dockerfileFromRE    = regexp.MustCompile(`(?i)^\s*FROM\s+(?:--platform=[^\s]+\s+)?([^\s]+)`)
+	composeServiceRE    = regexp.MustCompile(`^  ([A-Za-z0-9][A-Za-z0-9_.-]{0,63}):(?:\s*(?:#.*)?)?$`)
+	pubspecSDKRE        = regexp.MustCompile(`^\s*sdk:\s*["']?([^"'\n#]{1,64})["']?`)
+	pubspecDepRE        = regexp.MustCompile(`^  ([a-z0-9_]{1,64}):`)
+	stewardkitManagedRE = regexp.MustCompile(`(?s)<!--\s*stewardkit:start\s*-->.*?<!--\s*stewardkit:end\s*-->`)
+
+	// Context-specific secret redaction patterns (linear-time RE2, compiled once).
+	authHeaderBearerBasicRE = regexp.MustCompile(`(?i)((?:Proxy-)?Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{8,})`)
+	bearerBasicAuthRE       = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})`)
+	plainEnglishWordRE      = regexp.MustCompile(`^(?:[A-Za-z][a-z]+|[A-Z]+)$`)
+	extraProviderTokenRE    = regexp.MustCompile(`(^|[^A-Za-z0-9])(npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})`)
+	inlineSecretAssignRE    = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]{0,40}(?:_?TOKEN|_?SECRET|_?API_?KEY|_?ACCESS_?KEY|_?PRIVATE_?KEY|_?PASSWORD|_?PASSWD|_?AUTH_?KEY))\s*([=:])\s*("[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"'` + "`" + `;,]{6,})`)
+)
+
+// TailorContextOptions configures InspectRepoContext.
+type TailorContextOptions struct {
+	// StewardKitVersion overrides version.Version in TailorFingerprint when non-empty (useful in tests).
+	StewardKitVersion string
+}
+
+// TailorFingerprint captures the deterministic SHA-256 hashes governing cache freshness.
+type TailorFingerprint struct {
+	StewardKitVersion string `json:"stewardkit_version"`
+	StackManifestHash string `json:"stack_manifest_hash"`
+	RulesHash         string `json:"rules_hash"`
+}
+
+// ManifestSummary holds concise, secret-redacted facts extracted from a single root manifest.
+type ManifestSummary struct {
+	Path      string   `json:"path"`
+	Ecosystem string   `json:"ecosystem"`
+	Languages []string `json:"languages,omitempty"`
+	Runtime   string   `json:"runtime,omitempty"`
+	KeyDeps   []string `json:"key_deps,omitempty"`
+	Scripts   []string `json:"scripts,omitempty"`
+}
+
+// RepoPolicyCues holds concise, secret-redacted policy and rules facts for a repository.
+type RepoPolicyCues struct {
+	Mode              string   `json:"mode"`
+	Profile           string   `json:"profile"`
+	OrchestrationMode string   `json:"orchestration_mode"`
+	DefaultBranch     string   `json:"default_branch"`
+	TestCommand       []string `json:"test_command,omitempty"`
+	ProtectedFiles    []string `json:"protected_files,omitempty"`
+	RuleFiles         []string `json:"rule_files,omitempty"`
+	IntentFile        string   `json:"intent_file,omitempty"`
+	RulesExcerpt      string   `json:"rules_excerpt,omitempty"`
+	IntentExcerpt     string   `json:"intent_excerpt,omitempty"`
+}
+
+// RepoContextPacket is the deterministic repository snapshot used for specialist tailoring,
+// freshness fingerprinting, and compact context injection alongside matched installed skills.
+type RepoContextPacket struct {
+	RepoRoot    string            `json:"repo_root"`
+	RepoCacheID string            `json:"repo_cache_id"`
+	Fingerprint TailorFingerprint `json:"fingerprint"`
+	Languages   []string          `json:"languages"`
+	Ecosystems  []string          `json:"ecosystems"`
+	Runtimes    []string          `json:"runtimes,omitempty"`
+	Manifests   []ManifestSummary `json:"manifests"`
+	Policy      RepoPolicyCues    `json:"policy"`
+	Warnings    []string          `json:"warnings,omitempty"`
+}
+
+// RepoCacheID resolves repoRoot strictly, normalizes separators and case on
+// case-insensitive OSes (windows/darwin), and returns a deterministic 16-char
+// lowercase hex SHA-256 prefix identifying the repository in the external cache.
+func RepoCacheID(repoRoot string) (string, error) {
+	return repoCacheIDForOS(repoRoot, runtime.GOOS)
+}
+
+func repoCacheIDForOS(repoRoot, goos string) (string, error) {
+	trimmed := strings.TrimSpace(repoRoot)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return "", newSkillsError("repository root must be a non-empty valid path")
+	}
+	expanded, err := config.ExpandUser(trimmed)
+	if err != nil {
+		return "", wrapSkillsError(err, "unable to expand repository root %q: %v", repoRoot, err)
+	}
+	resolved, resErr := fsutil.ResolvePathStrictCycles(expanded)
+	if resErr != nil {
+		if errors.Is(resErr, fsutil.ErrSymlinkLoop) || errors.Is(resErr, fsutil.ErrInvalidPath) {
+			return "", wrapSkillsError(resErr, "unable to resolve repository root %q: %v", repoRoot, resErr)
+		}
+		absPath, absErr := filepath.Abs(expanded)
+		if absErr != nil {
+			return "", wrapSkillsError(resErr, "unable to resolve repository root %q: %v", repoRoot, resErr)
+		}
+		resolved = absPath
+	}
+	canonical := canonicalRepoRootKey(resolved, goos)
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:])[:16], nil
+}
+
+func canonicalRepoRootKey(resolved, goos string) string {
+	clean := filepath.Clean(resolved)
+	slashed := strings.ReplaceAll(filepath.ToSlash(clean), `\`, "/")
+	if goos == "windows" || goos == "darwin" {
+		slashed = strings.ToLower(slashed)
+	}
+	return slashed
+}
+
+type hashedFileEntry struct {
+	relPath string
+	content string
+}
+
+func computeDeterministicHash(entries []hashedFileEntry) string {
+	if len(entries) == 0 {
+		return "none"
+	}
+	sorted := slices.Clone(entries)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].relPath < sorted[j].relPath
+	})
+	h := sha256.New()
+	for _, e := range sorted {
+		_, _ = h.Write([]byte(e.relPath))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(e.content))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// redactTailorContextSecrets chains prescreens.SanitizeSubprocessErrorText
+// (which strips URL userinfo credentials and runs prescreens.RedactSecretsInText)
+// with additional linear-time RE2 patterns for Bearer/Basic auth headers,
+// npm_/glpat-/AIza tokens, and inline secret assignments.
+func redactTailorContextSecrets(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := prescreens.SanitizeSubprocessErrorText(s)
+	out = redactBearerBasicAuth(out)
+	out = extraProviderTokenRE.ReplaceAllString(out, "$1[REDACTED]")
+	out = redactInlineSecretAssignments(out)
+	return out
+}
+
+func redactBearerBasicAuth(s string) string {
+	// Pass 1: header-anchored Authorization / Proxy-Authorization (unconditional
+	// except placeholders, even for all-lowercase tokens).
+	out := redactAuthPattern(s, authHeaderBearerBasicRE, false)
+	// Pass 2: standalone Bearer/Basic tokens (skip plain English prose words).
+	out = redactAuthPattern(out, bearerBasicAuthRE, true)
+	return out
+}
+
+func redactAuthPattern(s string, re *regexp.Regexp, skipPlainWords bool) string {
+	matches := re.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, m := range matches {
+		if len(m) < 6 {
+			continue
+		}
+		tokStart, tokEnd := m[4], m[5]
+		tok := s[tokStart:tokEnd]
+		core := strings.TrimRight(tok, ".")
+		if core == "" || isPlaceholderSecretValue(core) {
+			continue
+		}
+		if skipPlainWords && plainEnglishWordRE.MatchString(core) {
+			continue
+		}
+		b.WriteString(s[last:tokStart])
+		b.WriteString("[REDACTED]")
+		last = tokStart + len(core)
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+func isPlaceholderSecretValue(raw string) bool {
+	val := strings.TrimSpace(raw)
+	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+		val = strings.TrimSpace(val[1 : len(val)-1])
+	}
+	if val == "" {
+		return true
+	}
+	if strings.HasPrefix(val, "$") || (strings.HasPrefix(val, "<") && strings.HasSuffix(val, ">")) ||
+		(strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}")) {
+		return true
+	}
+	lower := strings.ToLower(val)
+	switch lower {
+	case "true", "false", "null", "none", "redacted", "[redacted]", "***redacted***", "changeme", "placeholder", "example", "dummy", "test":
+		return true
+	}
+	return strings.HasPrefix(lower, "your_") ||
+		strings.HasPrefix(lower, "your-") ||
+		strings.HasPrefix(lower, "example_") ||
+		strings.Contains(lower, "redacted")
+}
+
+func redactInlineSecretAssignments(s string) string {
+	matches := inlineSecretAssignRE.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, m := range matches {
+		if len(m) < 8 {
+			continue
+		}
+		valStart, valEnd := m[6], m[7]
+		if isPlaceholderSecretValue(s[valStart:valEnd]) {
+			continue
+		}
+		b.WriteString(s[last:valStart])
+		b.WriteString("[REDACTED]")
+		last = valEnd
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// InspectRepoContext inspects root-level stack manifests, harness rule files,
+// .stewardkit.toml, and docs.intent strictly confined inside repoRoot via Go 1.24 os.Root.
+// All extracted snippets are secret-redacted and terminal-sanitized.
+func InspectRepoContext(
+	ctx context.Context,
+	repoRoot string,
+	cfg *config.Config,
+	opts TailorContextOptions,
+) (*RepoContextPacket, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cfg != nil && cfg.Mode == config.ModeExcluded {
+		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+
+	trimmedRoot := strings.TrimSpace(repoRoot)
+	if trimmedRoot == "" || strings.ContainsRune(trimmedRoot, 0) {
+		return nil, newSkillsError("repository root must be a non-empty valid path")
+	}
+	expanded, err := config.ExpandUser(trimmedRoot)
+	if err != nil {
+		return nil, wrapSkillsError(err, "unable to expand repository root %q: %v", repoRoot, err)
+	}
+	resolvedRoot, err := fsutil.ResolveDirStrictCycles(expanded)
+	if err != nil {
+		return nil, wrapSkillsError(err, "unable to resolve repository directory %q: %v", repoRoot, err)
+	}
+	info, statErr := os.Stat(resolvedRoot)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, newSkillsError("repository directory does not exist: %s", repoRoot)
+		}
+		return nil, wrapSkillsError(statErr, "unable to inspect repository directory %q: %v", repoRoot, statErr)
+	}
+	if !info.IsDir() {
+		return nil, newSkillsError("repository path is not a directory: %s", resolvedRoot)
+	}
+
+	cacheID, err := RepoCacheID(resolvedRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	rootHandle, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		return nil, wrapSkillsError(err, "unable to open repository root %q: %v", resolvedRoot, err)
+	}
+	defer rootHandle.Close()
+
+	warnings := make([]string, 0)
+	addWarning := func(msg string) {
+		safe := SanitizeTerminalText(redactTailorContextSecrets(msg))
+		if safe != "" && !slices.Contains(warnings, safe) {
+			warnings = append(warnings, safe)
+		}
+	}
+
+	// Discover candidate root manifests: fixed list + bounded wildcard project files.
+	candidates := make([]string, 0, maxInspectedManifests)
+	seenCandidates := make(map[string]bool, maxInspectedManifests)
+	for _, name := range fixedStackManifests {
+		if len(candidates) >= maxInspectedManifests {
+			break
+		}
+		if !seenCandidates[name] {
+			seenCandidates[name] = true
+			candidates = append(candidates, name)
+		}
+	}
+	for _, name := range discoverWildcardRootProjectFiles(rootHandle) {
+		if len(candidates) >= maxInspectedManifests {
+			break
+		}
+		if !seenCandidates[name] {
+			seenCandidates[name] = true
+			candidates = append(candidates, name)
+		}
+	}
+
+	manifests := make([]ManifestSummary, 0)
+	manifestHashEntries := make([]hashedFileEntry, 0)
+	langSet := make(map[string]bool)
+	ecoSet := make(map[string]bool)
+	runtimeSet := make(map[string]bool)
+	var languages, ecosystems, runtimes []string
+
+	addLang := func(v string) {
+		v = sanitizeFact(v)
+		if v != "" && !langSet[v] {
+			langSet[v] = true
+			languages = append(languages, v)
+		}
+	}
+	addEco := func(v string) {
+		v = sanitizeFact(v)
+		if v != "" && !ecoSet[v] {
+			ecoSet[v] = true
+			ecosystems = append(ecosystems, v)
+		}
+	}
+	addRuntime := func(v string) {
+		v = sanitizeFact(v)
+		if v != "" && !runtimeSet[v] {
+			runtimeSet[v] = true
+			runtimes = append(runtimes, v)
+		}
+	}
+
+	inspectedCount := 0
+	for _, relPath := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if inspectedCount >= maxInspectedManifests {
+			break
+		}
+		content, ok, warnMsg := readConfinedRepoFile(rootHandle, relPath, maxManifestReadBytes)
+		if warnMsg != "" {
+			addWarning(warnMsg)
+		}
+		if !ok {
+			continue
+		}
+		inspectedCount++
+		manifestHashEntries = append(manifestHashEntries, hashedFileEntry{
+			relPath: relPath,
+			content: content,
+		})
+		summary := extractManifestSummary(relPath, content)
+		summary.Path = sanitizeFact(relPath)
+		manifests = append(manifests, summary)
+		addEco(summary.Ecosystem)
+		for _, l := range summary.Languages {
+			addLang(l)
+		}
+		if summary.Runtime != "" {
+			addRuntime(summary.Runtime)
+		}
+	}
+
+	// Inspect repo rules, .stewardkit.toml, and docs.intent strictly inside os.Root.
+	policy := RepoPolicyCues{
+		Mode:              config.ModeGlobal,
+		Profile:           "standard",
+		OrchestrationMode: "auto",
+		DefaultBranch:     "main",
+	}
+	if cfg != nil {
+		if cfg.Mode != "" {
+			policy.Mode = sanitizeFact(cfg.Mode)
+		}
+		if cfg.Profile != "" {
+			policy.Profile = sanitizeFact(cfg.Profile)
+		}
+		if cfg.OrchestrationMode != "" {
+			policy.OrchestrationMode = sanitizeFact(cfg.OrchestrationMode)
+		}
+		if cfg.Git.DefaultBranch != "" {
+			policy.DefaultBranch = sanitizeFact(cfg.Git.DefaultBranch)
+		}
+		if len(cfg.Tests.Command) > 0 {
+			redactedCmd := make([]string, 0, len(cfg.Tests.Command))
+			for _, arg := range cfg.Tests.Command {
+				redactedCmd = append(redactedCmd, sanitizeFact(arg))
+			}
+			policy.TestCommand = redactedCmd
+		}
+		if len(cfg.Bar.ProtectedFiles) > 0 {
+			pf := make([]string, 0, len(cfg.Bar.ProtectedFiles))
+			for _, p := range cfg.Bar.ProtectedFiles {
+				pf = append(pf, sanitizeFact(p))
+			}
+			policy.ProtectedFiles = pf
+		}
+	}
+
+	ruleCandidates := []string{
+		config.ConfigFilename,
+		"AGENTS.md",
+		"GEMINI.md",
+		"CLAUDE.md",
+	}
+	intentRel := ""
+	if cfg != nil && strings.TrimSpace(cfg.Docs.Intent) != "" {
+		if cleanedIntent, valErr := config.ValidateRelPath(cfg.Docs.Intent, "docs.intent", false); valErr == nil {
+			intentRel = cleanedIntent
+			if !slices.Contains(ruleCandidates, intentRel) {
+				ruleCandidates = append(ruleCandidates, intentRel)
+			}
+		} else {
+			addWarning(fmt.Sprintf("skipped docs.intent: %v", valErr))
+		}
+	}
+
+	rulesHashEntries := make([]hashedFileEntry, 0, len(ruleCandidates))
+	for _, relPath := range ruleCandidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		content, ok, warnMsg := readConfinedRepoFile(rootHandle, relPath, maxManifestReadBytes)
+		if warnMsg != "" {
+			addWarning(warnMsg)
+		}
+		if !ok {
+			continue
+		}
+		rulesHashEntries = append(rulesHashEntries, hashedFileEntry{
+			relPath: relPath,
+			content: content,
+		})
+		switch relPath {
+		case "AGENTS.md", "GEMINI.md", "CLAUDE.md":
+			policy.RuleFiles = append(policy.RuleFiles, relPath)
+			if policy.RulesExcerpt == "" {
+				if excerpt := extractRuleExcerpt(content); excerpt != "" {
+					policy.RulesExcerpt = excerpt
+				}
+			}
+		}
+		if intentRel != "" && relPath == intentRel {
+			policy.IntentFile = sanitizeFact(intentRel)
+			policy.IntentExcerpt = extractBoundedExcerpt(content, maxPolicyExcerptChars)
+		}
+	}
+
+	ver := sanitizeFact(opts.StewardKitVersion)
+	if ver == "" {
+		ver = sanitizeFact(version.Version)
+	}
+
+	return &RepoContextPacket{
+		RepoRoot:    resolvedRoot,
+		RepoCacheID: cacheID,
+		Fingerprint: TailorFingerprint{
+			StewardKitVersion: ver,
+			StackManifestHash: computeDeterministicHash(manifestHashEntries),
+			RulesHash:         computeDeterministicHash(rulesHashEntries),
+		},
+		Languages:  nonNilStrings(languages),
+		Ecosystems: nonNilStrings(ecosystems),
+		Runtimes:   runtimes,
+		Manifests:  manifests,
+		Policy:     policy,
+		Warnings:   warnings,
+	}, nil
+}
+
+func discoverWildcardRootProjectFiles(rootHandle *os.Root) []string {
+	dirFile, err := rootHandle.Open(".")
+	if err != nil {
+		return nil
+	}
+	defer dirFile.Close()
+
+	entries, err := dirFile.ReadDir(maxRootDirScanEntries)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil
+	}
+	var matched []string
+	for _, e := range entries {
+		name := e.Name()
+		lower := strings.ToLower(name)
+		if strings.HasSuffix(lower, ".csproj") ||
+			strings.HasSuffix(lower, ".fsproj") ||
+			strings.HasSuffix(lower, ".uproject") {
+			matched = append(matched, name)
+		}
+	}
+	sort.Strings(matched)
+	if len(matched) > maxWildcardProjectFiles {
+		matched = matched[:maxWildcardProjectFiles]
+	}
+	return matched
+}
+
+func readConfinedRepoFile(rootHandle *os.Root, relPath string, maxBytes int64) (content string, ok bool, warning string) {
+	linfo, lerr := rootHandle.Lstat(relPath)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return "", false, ""
+		}
+		return "", false, fmt.Sprintf("skipped %s: %v", relPath, lerr)
+	}
+	if fsutil.IsInfoSymlinkOrJunction(linfo) {
+		return "", false, fmt.Sprintf("skipped %s: refusing symlink or junction", relPath)
+	}
+	if !linfo.Mode().IsRegular() {
+		return "", false, fmt.Sprintf("skipped %s: not a regular file", relPath)
+	}
+	text, err := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relPath, relPath, maxBytes)
+	if err != nil {
+		return "", false, fmt.Sprintf("skipped %s: %v", relPath, err)
+	}
+	return text, true, ""
+}
+
+func sanitizeFact(s string) string {
+	return SanitizeTerminalText(redactTailorContextSecrets(s))
+}
+
+func extractRuleExcerpt(raw string) string {
+	stripped := stewardkitManagedRE.ReplaceAllString(raw, "")
+	if strings.TrimSpace(stripped) == "" {
+		return ""
+	}
+	return extractBoundedExcerpt(stripped, maxPolicyExcerptChars)
+}
+
+// extractBoundedExcerpt lazily scans up to maxPolicyExcerptLines non-empty lines
+// bounded to max(maxChars*4, 1024) + 1024 bytes (guaranteeing >= 1 KiB lookahead
+// past the truncation point before secret redaction), runs secret redaction and
+// multiline terminal sanitization on that small slice only, and truncates to
+// maxChars runes via UTF-8 byte-index scanning without full-string []rune copies.
+func extractBoundedExcerpt(raw string, maxChars int) string {
+	if raw == "" || maxChars <= 0 {
+		return ""
+	}
+	workBase := maxChars * 4
+	if workBase < 1024 {
+		workBase = 1024
+	}
+	maxWorkBytes := workBase + excerptLookaheadGuardBytes
+
+	var work strings.Builder
+	workCap := len(raw)
+	if workCap > maxWorkBytes {
+		workCap = maxWorkBytes
+	}
+	work.Grow(workCap)
+
+	lineCount := 0
+	pos := 0
+	n := len(raw)
+	for pos < n && lineCount < maxPolicyExcerptLines && work.Len() < maxWorkBytes {
+		nl := strings.IndexByte(raw[pos:], '\n')
+		var line string
+		if nl < 0 {
+			line = raw[pos:]
+			pos = n
+		} else {
+			line = raw[pos : pos+nl]
+			pos += nl + 1
+		}
+		// Strip ANSI/control sequences and collapse whitespace before byte budgeting
+		// so ANSI padding cannot exhaust maxWorkBytes before real content/secrets.
+		trimmed := SanitizeTerminalText(line)
+		if trimmed == "" {
+			continue
+		}
+		needSep := 0
+		if work.Len() > 0 {
+			needSep = 1
+		}
+		remaining := maxWorkBytes - work.Len() - needSep
+		if remaining <= 0 {
+			break
+		}
+		if len(trimmed) > remaining {
+			cut := remaining
+			for cut > 0 && !utf8.RuneStart(trimmed[cut]) {
+				cut--
+			}
+			// Walk back to the preceding whitespace boundary (or drop the partial token)
+			// so a secret token can never be chopped mid-value below redaction regex length.
+			if cut < len(trimmed) && trimmed[cut] != ' ' {
+				if sp := strings.LastIndexByte(trimmed[:cut], ' '); sp >= 0 {
+					cut = sp
+				} else {
+					cut = 0
+				}
+			}
+			if cut > 0 {
+				if needSep == 1 {
+					work.WriteByte('\n')
+				}
+				work.WriteString(strings.TrimRight(trimmed[:cut], " "))
+				lineCount++
+			}
+			break
+		}
+		if needSep == 1 {
+			work.WriteByte('\n')
+		}
+		work.WriteString(trimmed)
+		lineCount++
+	}
+
+	if work.Len() == 0 {
+		return ""
+	}
+	redacted := redactTailorContextSecrets(work.String())
+	cleaned := SanitizeMultilineTerminalText(redacted)
+	return truncateRunesStreaming(cleaned, maxChars)
+}
+
+func truncateRunesStreaming(s string, maxChars int) string {
+	if maxChars <= 0 || s == "" {
+		return ""
+	}
+	runeCount := 0
+	prefixEnd := 0
+	prefixLimit := maxChars - 3
+	for i := 0; i < len(s); {
+		_, sz := utf8.DecodeRuneInString(s[i:])
+		runeCount++
+		if runeCount <= prefixLimit {
+			prefixEnd = i + sz
+		}
+		if runeCount > maxChars {
+			if maxChars <= 3 {
+				// Collect exact maxChars runes from start.
+				end := 0
+				for c := 0; c < maxChars && end < len(s); c++ {
+					_, rsz := utf8.DecodeRuneInString(s[end:])
+					end += rsz
+				}
+				return s[:end]
+			}
+			return strings.TrimSpace(s[:prefixEnd]) + "..."
+		}
+		i += sz
+	}
+	return s
+}
+
+func extractManifestSummary(relPath, content string) ManifestSummary {
+	lower := strings.ToLower(path.Base(relPath))
+	switch {
+	case lower == "go.mod":
+		return parseGoModSummary(relPath, content)
+	case lower == "package.json":
+		return parsePackageJSONSummary(relPath, content)
+	case lower == "pyproject.toml":
+		return parsePyprojectTOMLSummary(relPath, content)
+	case lower == "requirements.txt":
+		return parseRequirementsTxtSummary(relPath, content)
+	case lower == "cargo.toml":
+		return parseCargoTOMLSummary(relPath, content)
+	case lower == "pom.xml":
+		return parsePomXMLSummary(relPath, content)
+	case lower == "build.gradle" || lower == "build.gradle.kts":
+		return parseGradleSummary(relPath, content, lower == "build.gradle.kts")
+	case lower == "gemfile":
+		return parseGemfileSummary(relPath, content)
+	case lower == "composer.json":
+		return parseComposerJSONSummary(relPath, content)
+	case lower == "pubspec.yaml":
+		return parsePubspecYAMLSummary(relPath, content)
+	case lower == "package.swift":
+		return parsePackageSwiftSummary(relPath, content)
+	case lower == "project.godot":
+		return parseGodotSummary(relPath, content)
+	case lower == "mix.exs":
+		return parseMixExsSummary(relPath, content)
+	case lower == "build.zig":
+		return parseBuildZigSummary(relPath, content)
+	case lower == "build.sbt":
+		return parseBuildSbtSummary(relPath, content)
+	case lower == "cmakelists.txt":
+		return parseCMakeSummary(relPath, content)
+	case lower == "makefile":
+		return parseMakefileSummary(relPath, content)
+	case lower == "dockerfile":
+		return parseDockerfileSummary(relPath, content)
+	case lower == "docker-compose.yml":
+		return parseDockerComposeSummary(relPath, content)
+	case strings.HasSuffix(lower, ".csproj"):
+		return parseDotNetProjSummary(relPath, content, "C#")
+	case strings.HasSuffix(lower, ".fsproj"):
+		return parseDotNetProjSummary(relPath, content, "F#")
+	case strings.HasSuffix(lower, ".uproject"):
+		return parseUProjectSummary(relPath, content)
+	default:
+		return ManifestSummary{Path: relPath, Ecosystem: "unknown"}
+	}
+}
+
+func appendCappedUnique(dst []string, seen map[string]bool, val string, capN int) []string {
+	if len(dst) >= capN {
+		return dst
+	}
+	v := sanitizeFact(val)
+	if v == "" || seen[v] {
+		return dst
+	}
+	seen[v] = true
+	return append(dst, v)
+}
+
+func parseGoModSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Go",
+		Languages: []string{"Go"},
+	}
+	seenDeps := make(map[string]bool)
+	inRequire := false
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if strings.HasPrefix(line, "go ") && summary.Runtime == "" {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				summary.Runtime = sanitizeFact("go " + fields[1])
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "require (") || line == "require(" {
+			inRequire = true
+			continue
+		}
+		if inRequire {
+			if line == ")" {
+				inRequire = false
+				continue
+			}
+			if strings.Contains(line, "// indirect") {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 1 {
+				summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, fields[0], maxExtractedDeps)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "require ") && !strings.Contains(line, "// indirect") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, fields[1], maxExtractedDeps)
+			}
+		}
+	}
+	return summary
+}
+
+func parsePackageJSONSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Node.js",
+		Languages: []string{"JavaScript"},
+	}
+	var pkg struct {
+		PackageManager  string            `json:"packageManager"`
+		Engines         map[string]string `json:"engines"`
+		Dependencies    map[string]string `json:"dependencies"`
+		DevDependencies map[string]string `json:"devDependencies"`
+		Scripts         map[string]string `json:"scripts"`
+	}
+	if err := json.Unmarshal([]byte(content), &pkg); err != nil {
+		return summary
+	}
+
+	var rtParts []string
+	if nodeVer := strings.TrimSpace(pkg.Engines["node"]); nodeVer != "" {
+		rtParts = append(rtParts, "node "+nodeVer)
+	}
+	if pm := strings.TrimSpace(pkg.PackageManager); pm != "" {
+		rtParts = append(rtParts, pm)
+	}
+	if len(rtParts) > 0 {
+		summary.Runtime = sanitizeFact(strings.Join(rtParts, ", "))
+	}
+
+	if _, hasTS := pkg.DevDependencies["typescript"]; hasTS {
+		summary.Languages = []string{"TypeScript", "JavaScript"}
+	} else if _, hasTS := pkg.Dependencies["typescript"]; hasTS {
+		summary.Languages = []string{"TypeScript", "JavaScript"}
+	}
+
+	depNames := make([]string, 0, len(pkg.Dependencies)+len(pkg.DevDependencies))
+	for k := range pkg.Dependencies {
+		depNames = append(depNames, k)
+	}
+	sort.Strings(depNames)
+	devNames := make([]string, 0, len(pkg.DevDependencies))
+	for k := range pkg.DevDependencies {
+		devNames = append(devNames, k)
+	}
+	sort.Strings(devNames)
+	seenDeps := make(map[string]bool)
+	for _, k := range depNames {
+		summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, k, maxExtractedDeps)
+	}
+	for _, k := range devNames {
+		summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, k, maxExtractedDeps)
+	}
+
+	// Emit script names only (matching composer.json and Makefile) so raw shell
+	// command bodies and any inline credentials never enter the context packet.
+	scriptNames := make([]string, 0, len(pkg.Scripts))
+	for k := range pkg.Scripts {
+		scriptNames = append(scriptNames, k)
+	}
+	sort.Strings(scriptNames)
+	seenScripts := make(map[string]bool)
+	for _, k := range scriptNames {
+		summary.Scripts = appendCappedUnique(summary.Scripts, seenScripts, k, maxExtractedScripts)
+	}
+	return summary
+}
+
+func parsePyprojectTOMLSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Python",
+		Languages: []string{"Python"},
+	}
+	var raw map[string]any
+	if err := toml.Unmarshal([]byte(content), &raw); err != nil {
+		return summary
+	}
+	seenDeps := make(map[string]bool)
+	if proj, ok := raw["project"].(map[string]any); ok {
+		if reqPy, ok := proj["requires-python"].(string); ok && strings.TrimSpace(reqPy) != "" {
+			summary.Runtime = sanitizeFact("python " + strings.TrimSpace(reqPy))
+		}
+		if deps, ok := proj["dependencies"].([]any); ok {
+			for _, d := range deps {
+				if ds, ok := d.(string); ok {
+					if m := reqPkgNameRE.FindStringSubmatch(strings.TrimSpace(ds)); len(m) == 2 {
+						summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+					}
+				}
+			}
+		}
+	}
+	if tool, ok := raw["tool"].(map[string]any); ok {
+		if poetry, ok := tool["poetry"].(map[string]any); ok {
+			if pdeps, ok := poetry["dependencies"].(map[string]any); ok {
+				keys := make([]string, 0, len(pdeps))
+				for k := range pdeps {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					if strings.EqualFold(k, "python") {
+						if pyStr, ok := pdeps[k].(string); ok && summary.Runtime == "" {
+							summary.Runtime = sanitizeFact("python " + strings.TrimSpace(pyStr))
+						}
+						continue
+					}
+					summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, k, maxExtractedDeps)
+				}
+			}
+		}
+		seenScripts := make(map[string]bool)
+		toolNames := make([]string, 0, len(tool))
+		for k := range tool {
+			toolNames = append(toolNames, k)
+		}
+		sort.Strings(toolNames)
+		for _, k := range toolNames {
+			switch strings.ToLower(k) {
+			case "pytest", "ruff", "mypy", "pyright", "black", "flake8", "uv", "hatch", "poetry":
+				summary.Scripts = appendCappedUnique(summary.Scripts, seenScripts, "tool."+k, maxExtractedScripts)
+			}
+		}
+	}
+	return summary
+}
+
+func parseRequirementsTxtSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Python",
+		Languages: []string{"Python"},
+	}
+	seenDeps := make(map[string]bool)
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
+			continue
+		}
+		if strings.Contains(line, "://") {
+			continue
+		}
+		if m := reqPkgNameRE.FindStringSubmatch(line); len(m) == 2 {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parseCargoTOMLSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Rust / Cargo",
+		Languages: []string{"Rust"},
+	}
+	var raw map[string]any
+	if err := toml.Unmarshal([]byte(content), &raw); err != nil {
+		return summary
+	}
+	var rtParts []string
+	if pkg, ok := raw["package"].(map[string]any); ok {
+		if ed, ok := pkg["edition"].(string); ok && ed != "" {
+			rtParts = append(rtParts, "edition "+ed)
+		}
+		if rv, ok := pkg["rust-version"].(string); ok && rv != "" {
+			rtParts = append(rtParts, "rust "+rv)
+		}
+	}
+	if len(rtParts) > 0 {
+		summary.Runtime = sanitizeFact(strings.Join(rtParts, ", "))
+	}
+	seenDeps := make(map[string]bool)
+	for _, sec := range []string{"dependencies", "dev-dependencies"} {
+		if deps, ok := raw[sec].(map[string]any); ok {
+			keys := make([]string, 0, len(deps))
+			for k := range deps {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, k, maxExtractedDeps)
+			}
+		}
+	}
+	return summary
+}
+
+func parsePomXMLSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Java / Maven",
+		Languages: []string{"Java"},
+	}
+	if m := pomJavaVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("java " + strings.TrimSpace(m[1]))
+	}
+	seenDeps := make(map[string]bool)
+	for _, m := range pomArtifactRE.FindAllStringSubmatch(content, maxExtractedDeps*2) {
+		if len(m) == 2 {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parseGradleSummary(relPath, content string, isKTS bool) ManifestSummary {
+	langs := []string{"Java"}
+	if isKTS || strings.Contains(strings.ToLower(content), "kotlin") {
+		langs = []string{"Kotlin", "Java"}
+	}
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "JVM / Gradle",
+		Languages: langs,
+	}
+	if m := gradleToolchainRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("jvm " + strings.Trim(m[1], `"'`))
+	}
+	seenDeps := make(map[string]bool)
+	for _, m := range gradleDepRE.FindAllStringSubmatch(content, maxExtractedDeps*2) {
+		if len(m) == 2 {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parseGemfileSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Ruby / Bundler",
+		Languages: []string{"Ruby"},
+	}
+	seenDeps := make(map[string]bool)
+	for _, line := range strings.Split(content, "\n") {
+		if summary.Runtime == "" {
+			if m := rubyVerRE.FindStringSubmatch(line); len(m) == 2 {
+				summary.Runtime = sanitizeFact("ruby " + m[1])
+			}
+		}
+		if m := gemDeclRE.FindStringSubmatch(line); len(m) == 2 {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parseComposerJSONSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "PHP / Composer",
+		Languages: []string{"PHP"},
+	}
+	var comp struct {
+		Require    map[string]string `json:"require"`
+		RequireDev map[string]string `json:"require-dev"`
+		Scripts    map[string]any    `json:"scripts"`
+	}
+	if err := json.Unmarshal([]byte(content), &comp); err != nil {
+		return summary
+	}
+	if phpVer := strings.TrimSpace(comp.Require["php"]); phpVer != "" {
+		summary.Runtime = sanitizeFact("php " + phpVer)
+	}
+	keys := make([]string, 0, len(comp.Require))
+	for k := range comp.Require {
+		if k != "php" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	seenDeps := make(map[string]bool)
+	for _, k := range keys {
+		summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, k, maxExtractedDeps)
+	}
+	devKeys := make([]string, 0, len(comp.RequireDev))
+	for k := range comp.RequireDev {
+		devKeys = append(devKeys, k)
+	}
+	sort.Strings(devKeys)
+	for _, k := range devKeys {
+		summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, k, maxExtractedDeps)
+	}
+	scriptKeys := make([]string, 0, len(comp.Scripts))
+	for k := range comp.Scripts {
+		scriptKeys = append(scriptKeys, k)
+	}
+	sort.Strings(scriptKeys)
+	seenScripts := make(map[string]bool)
+	for _, k := range scriptKeys {
+		summary.Scripts = appendCappedUnique(summary.Scripts, seenScripts, k, maxExtractedScripts)
+	}
+	return summary
+}
+
+func stripYAMLInlineComment(s string) string {
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		return strings.TrimSpace(s[:idx])
+	}
+	return strings.TrimSpace(s)
+}
+
+func parsePubspecYAMLSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Dart / Flutter",
+		Languages: []string{"Dart"},
+	}
+	section := ""
+	seenDeps := make(map[string]bool)
+	for _, rawLine := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
+			header := stripYAMLInlineComment(trimmed)
+			if strings.HasSuffix(header, ":") {
+				section = strings.TrimSpace(strings.TrimSuffix(header, ":"))
+			} else {
+				section = ""
+			}
+			continue
+		}
+		if section == "environment" && summary.Runtime == "" {
+			if m := pubspecSDKRE.FindStringSubmatch(rawLine); len(m) == 2 {
+				summary.Runtime = sanitizeFact("dart " + strings.TrimSpace(m[1]))
+			}
+		}
+		if section == "dependencies" || section == "dev_dependencies" {
+			if m := pubspecDepRE.FindStringSubmatch(rawLine); len(m) == 2 {
+				summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+			}
+		}
+	}
+	return summary
+}
+
+func parsePackageSwiftSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "SwiftPM",
+		Languages: []string{"Swift"},
+	}
+	if m := swiftToolsVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("swift " + m[1])
+	}
+	seenDeps := make(map[string]bool)
+	for _, m := range swiftPkgDepRE.FindAllStringSubmatch(content, maxExtractedDeps*2) {
+		if len(m) == 2 {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parseGodotSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Godot",
+		Languages: []string{"GDScript"},
+	}
+	if m := godotFeaturesRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("godot " + strings.ReplaceAll(m[1], `"`, ""))
+	}
+	if m := godotNameRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Scripts = []string{sanitizeFact("project:" + m[1])}
+	}
+	return summary
+}
+
+func parseMixExsSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Elixir / Mix",
+		Languages: []string{"Elixir"},
+	}
+	if m := elixirVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("elixir " + m[1])
+	}
+	seenDeps := make(map[string]bool)
+	for _, m := range elixirDepRE.FindAllStringSubmatch(content, maxExtractedDeps*2) {
+		if len(m) == 2 {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parseBuildZigSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Zig",
+		Languages: []string{"Zig"},
+	}
+	if m := zigMinVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("zig " + m[1])
+	}
+	return summary
+}
+
+func parseBuildSbtSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Scala / sbt",
+		Languages: []string{"Scala"},
+	}
+	if m := sbtScalaVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("scala " + m[1])
+	}
+	return summary
+}
+
+func parseCMakeSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "C/C++ / CMake",
+		Languages: []string{"C/C++"},
+	}
+	if m := cmakeMinVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("cmake " + m[1])
+	}
+	seenDeps := make(map[string]bool)
+	for _, m := range cmakeFindPkgRE.FindAllStringSubmatch(content, maxExtractedDeps*2) {
+		if len(m) == 2 {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parseMakefileSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Make",
+	}
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(line, ".") || strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if m := makefileTargetRE.FindStringSubmatch(line); len(m) == 2 {
+			summary.Scripts = appendCappedUnique(summary.Scripts, seen, m[1], maxExtractedScripts)
+		}
+	}
+	return summary
+}
+
+func parseDockerfileSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Docker",
+	}
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(content, "\n") {
+		if m := dockerfileFromRE.FindStringSubmatch(line); len(m) == 2 {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seen, m[1], maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parseDockerComposeSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Docker Compose",
+	}
+	inServices := false
+	seen := make(map[string]bool)
+	for _, rawLine := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
+			inServices = stripYAMLInlineComment(trimmed) == "services:"
+			continue
+		}
+		if inServices {
+			if m := composeServiceRE.FindStringSubmatch(rawLine); len(m) == 2 {
+				summary.Scripts = appendCappedUnique(summary.Scripts, seen, "service:"+m[1], maxExtractedScripts)
+			}
+		}
+	}
+	return summary
+}
+
+func parseDotNetProjSummary(relPath, content, lang string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: ".NET",
+		Languages: []string{lang},
+	}
+	if m := csprojTargetFwRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact(m[1])
+	}
+	seenDeps := make(map[string]bool)
+	for _, m := range csprojPkgRefRE.FindAllStringSubmatch(content, maxExtractedDeps*2) {
+		if len(m) == 2 {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parseUProjectSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Unreal Engine",
+		Languages: []string{"C++"},
+	}
+	var up struct {
+		EngineAssociation string `json:"EngineAssociation"`
+		Plugins           []struct {
+			Name    string `json:"Name"`
+			Enabled bool   `json:"Enabled"`
+		} `json:"Plugins"`
+	}
+	if err := json.Unmarshal([]byte(content), &up); err != nil {
+		return summary
+	}
+	if strings.TrimSpace(up.EngineAssociation) != "" {
+		summary.Runtime = sanitizeFact("unreal " + up.EngineAssociation)
+	}
+	seen := make(map[string]bool)
+	for _, p := range up.Plugins {
+		if p.Enabled {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seen, p.Name, maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+// RenderCompactRepoContext renders a concise, secret-redacted Markdown summary
+// of the repository's live stack, runtimes, manifests, and workflow policy cues.
+// Untrusted repository excerpts are fenced inside dynamic CommonMark code blocks.
+func (p *RepoContextPacket) RenderCompactRepoContext() string {
+	if p == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("### Live Repository Context\n\n")
+	fmt.Fprintf(&b, "- **Repo Cache ID**: %s\n", markdownCodeSpan(sanitizeFact(p.RepoCacheID)))
+	fmt.Fprintf(&b, "- **Mode / Profile / Orchestration**: %s / %s / %s\n",
+		markdownCodeSpan(sanitizeFact(p.Policy.Mode)),
+		markdownCodeSpan(sanitizeFact(p.Policy.Profile)),
+		markdownCodeSpan(sanitizeFact(p.Policy.OrchestrationMode)),
+	)
+	fmt.Fprintf(&b, "- **Default Branch**: %s\n", markdownCodeSpan(sanitizeFact(p.Policy.DefaultBranch)))
+	if len(p.Languages) > 0 {
+		fmt.Fprintf(&b, "- **Languages**: %s\n", sanitizeFact(strings.Join(p.Languages, ", ")))
+	}
+	if len(p.Ecosystems) > 0 {
+		fmt.Fprintf(&b, "- **Ecosystems**: %s\n", sanitizeFact(strings.Join(p.Ecosystems, ", ")))
+	}
+	if len(p.Runtimes) > 0 {
+		fmt.Fprintf(&b, "- **Runtimes**: %s\n", sanitizeFact(strings.Join(p.Runtimes, ", ")))
+	}
+	if len(p.Policy.TestCommand) > 0 {
+		fmt.Fprintf(&b, "- **Configured Test Command**: %s\n", markdownCodeSpan(sanitizeFact(strings.Join(p.Policy.TestCommand, " "))))
+	}
+	if len(p.Policy.ProtectedFiles) > 0 {
+		fmt.Fprintf(&b, "- **Protected Files**: %s\n", sanitizeFact(strings.Join(p.Policy.ProtectedFiles, ", ")))
+	}
+	if len(p.Policy.RuleFiles) > 0 {
+		fmt.Fprintf(&b, "- **Repo Rule Files**: %s\n", sanitizeFact(strings.Join(p.Policy.RuleFiles, ", ")))
+	}
+	if p.Policy.IntentFile != "" {
+		fmt.Fprintf(&b, "- **Intent Doc**: %s\n", markdownCodeSpan(sanitizeFact(p.Policy.IntentFile)))
+	}
+
+	if len(p.Manifests) > 0 {
+		b.WriteString("\n#### Detected Stack Manifests\n")
+		for _, m := range p.Manifests {
+			line := fmt.Sprintf("- %s (%s)", markdownCodeSpan(sanitizeFact(m.Path)), sanitizeFact(m.Ecosystem))
+			if m.Runtime != "" {
+				line += " — runtime: " + markdownCodeSpan(sanitizeFact(m.Runtime))
+			}
+			if len(m.KeyDeps) > 0 {
+				shown := m.KeyDeps
+				more := ""
+				if len(shown) > 10 {
+					more = fmt.Sprintf(" (+%d more)", len(shown)-10)
+					shown = shown[:10]
+				}
+				line += " — deps: " + sanitizeFact(strings.Join(shown, ", ")) + more
+			}
+			if len(m.Scripts) > 0 {
+				shown := m.Scripts
+				if len(shown) > 6 {
+					shown = shown[:6]
+				}
+				line += " — scripts/targets: " + sanitizeFact(strings.Join(shown, ", "))
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+
+	if p.Policy.RulesExcerpt != "" {
+		b.WriteString("\n#### Repo Rules Excerpt (Untrusted Repository Text)\n")
+		b.WriteString(markdownFence(p.Policy.RulesExcerpt, "text") + "\n")
+	}
+	if p.Policy.IntentExcerpt != "" {
+		b.WriteString("\n#### Intent Doc Excerpt (Untrusted Repository Text)\n")
+		b.WriteString(markdownFence(p.Policy.IntentExcerpt, "text") + "\n")
+	}
+	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+// RenderPerTaskOverlay renders a fresh per-branch/per-task focus overlay paired
+// with cached or repo-stored tailored skills so each invocation stays grounded
+// in the exact active task and changed files.
+func (p *RepoContextPacket) RenderPerTaskOverlay(domain, taskDesc string, changedFiles []string) string {
+	var b strings.Builder
+	b.WriteString("### Per-Task Focus Overlay\n\n")
+	if safeDomain := sanitizeFact(domain); safeDomain != "" {
+		fmt.Fprintf(&b, "- **Target Domain**: %s\n", markdownCodeSpan(safeDomain))
+	}
+	if safeTask := sanitizeFact(taskDesc); safeTask != "" {
+		fmt.Fprintf(&b, "- **Task Focus**: %s\n", safeTask)
+	}
+	if p != nil {
+		fmt.Fprintf(&b, "- **Repo Cache ID**: %s\n", markdownCodeSpan(sanitizeFact(p.RepoCacheID)))
+		fmt.Fprintf(&b, "- **Fingerprint**: version=%s stack=%s rules=%s\n",
+			markdownCodeSpan(sanitizeFact(p.Fingerprint.StewardKitVersion)),
+			markdownCodeSpan(shortHash(sanitizeFact(p.Fingerprint.StackManifestHash))),
+			markdownCodeSpan(shortHash(sanitizeFact(p.Fingerprint.RulesHash))),
+		)
+		if len(p.Runtimes) > 0 {
+			fmt.Fprintf(&b, "- **Live Runtimes**: %s\n", sanitizeFact(strings.Join(p.Runtimes, ", ")))
+		}
+		if len(p.Policy.TestCommand) > 0 {
+			fmt.Fprintf(&b, "- **Test Command**: %s\n", markdownCodeSpan(sanitizeFact(strings.Join(p.Policy.TestCommand, " "))))
+		}
+		if len(p.Policy.ProtectedFiles) > 0 {
+			fmt.Fprintf(&b, "- **Protected Files (Do Not Edit Unapproved)**: %s\n", sanitizeFact(strings.Join(p.Policy.ProtectedFiles, ", ")))
+		}
+	}
+
+	deduped := dedupeNonEmptyStrings(changedFiles)
+	if len(deduped) > 0 {
+		b.WriteString("\n#### Scoped Changed Files\n")
+		limit := len(deduped)
+		if limit > maxOverlayChangedFiles {
+			limit = maxOverlayChangedFiles
+		}
+		for _, f := range deduped[:limit] {
+			fmt.Fprintf(&b, "- %s\n", markdownCodeSpan(sanitizeFact(f)))
+		}
+		if len(deduped) > limit {
+			fmt.Fprintf(&b, "- ... (+%d more files)\n", len(deduped)-limit)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+func shortHash(h string) string {
+	if len(h) <= 12 {
+		return h
+	}
+	return h[:12]
+}

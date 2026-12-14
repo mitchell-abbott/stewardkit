@@ -345,6 +345,23 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 - `TestDiscoverSkillsSkipsRealFIFOWithoutBlocking`: Verifies that skill discovery skips POSIX FIFOs without blocking.
 
+### internal/skills/tailor_test.go
+
+- `TestRepoCacheIDDeterminismAndCrossOSNormalization`: Verifies deterministic repository cache ID hashing, cross-OS separator and case folding, and rejection of invalid paths or symlink loops.
+- `TestInspectRepoContextManifestsFingerprintsAndRender`: Verifies multi-ecosystem manifest inspection, deterministic stack and rules SHA-256 fingerprinting, empty-repo defaults, compact context rendering, and per-task overlay rendering.
+- `TestInspectRepoContextContainmentSizeCapAndSecretRedaction`: Verifies `os.Root` symlink containment, manifest read-size capping, and secret redaction across extracted context packets, overlays, and warnings.
+- `TestValidateDomainSlugBoundariesAndWindowsReserved`: Verifies strict lowercase domain slug validation and rejection of traversal patterns, invalid characters, oversized slugs, and reserved Windows device names.
+- `TestResolveTailorCacheRootAndRepoSpecialistsDir`: Verifies cache-root precedence, symlink-leaf and dangling-ancestor rejection, Project Mode `repo_dir` containment, and Global Mode fail-closed behavior.
+- `TestTailoredStoreWriteInspectListAndFreshnessStates`: Verifies atomic cache and repo store writes, Global Mode zero-footprint isolation, symlink rejection, and evaluation across fresh, version-stale, fingerprint-stale, TTL-stale, and invalid freshness states.
+- `TestPruneAndClearTailoredCacheSymlinkSafe`: Verifies cache pruning and clearing remove only verified regular tailored skills while leaving symlink targets untouched.
+- `TestPromoteTailoredSkillGlobalRepoDryRunForceAndSafety`: Verifies global and Project Mode repo promotion, frontmatter provenance stamping, dry-run non-mutation, overwrite gating, force overwrites, and symlink target rejection.
+- `TestDomainBlueprintsAllCanonicalAndCustom`: Verifies embedded workflow-role and stack-domain blueprints, immutability via slice cloning, workflow contract cues, and custom-domain rubric fallback.
+- `TestRenderTailorBriefContractAndGuardrails`: Verifies Specialist Author brief generation, pre-populated fresh YAML frontmatter, required section checklists, and authoring guardrails.
+
+### internal/skills/tailor_unix_test.go
+
+- `TestTailorContextAndStoreRejectRealFIFOWithoutBlocking`: Verifies that repository context inspection and tailored skill store reads reject POSIX FIFOs without blocking.
+
 ### internal/sweepprep/sweepprep_test.go
 
 - `TestPrepareSweepProjectHappyPathAndExemptFiltering`: Verifies Project Mode sweep-prep bundle generation, reviewer packet structure, and exempt-file filtering.
