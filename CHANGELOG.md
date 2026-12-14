@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-14
+
 ### Added
 
 - **Pure-Go `v1.0.0` Single-Binary Rewrite (`Go >=1.24`, `CGO_ENABLED=0`):** Rewrote the entire `stewardkit` CLI and internal packages in Go (`cmd/stewardkit`, root `embed.go`, `internal/{version,fsutil,timeutil,gitutil,config,harnesses,markers,templates,detect,scaffoldci,installer,testparsers,testparity,checks,perfspecs,prescreens,checkbar,skills,nits,findings,doctor,sweepprep,delivery,cli}`) using `github.com/pelletier/go-toml/v2`, `github.com/spf13/cobra`/`pflag`, and Go stdlib (`embed.FS`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`), eliminating Python completely as a runtime dependency while maintaining full behavioral and `--json` parity across all 16 subcommands, 19 first-class harnesses, 27 supported target languages (including pure-Go Python test parsing, `python_compat`, and performance pre-screens for target Python repositories), 9 companion format families, 8 performance audit domains, and automated orchestration-mode and config-matrix contract tests (`internal/cli/orchestration_mode_contract_test.go`, `internal/cli/config_matrix_contract_test.go`).
