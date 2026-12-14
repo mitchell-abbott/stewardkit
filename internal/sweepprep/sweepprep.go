@@ -28,6 +28,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
@@ -141,6 +142,21 @@ type TestRunResult struct {
 	Truncated     bool     `json:"truncated"`
 }
 
+// PreCommitPriorFindings summarizes the active findings ledger for pre-commit
+// fix-verification triage (`stewardkit sweep-prep --pre-commit`).
+type PreCommitPriorFindings struct {
+	Exists                  bool                   `json:"exists"`
+	StorageMode             string                 `json:"storage_mode"`
+	File                    string                 `json:"file"`
+	OpenCount               int                    `json:"open_count"`
+	ClosedCount             int                    `json:"closed_count"`
+	OpenFollowupCount       int                    `json:"open_followup_count"`
+	DroppedCount            int                    `json:"dropped_count"`
+	FollowupCheckinRequired bool                   `json:"followup_checkin_required"`
+	MissingDropReasons      []string               `json:"missing_drop_reasons"`
+	Items                   []findings.FindingItem `json:"items"`
+}
+
 // SweepOptions configures PrepareSweep.
 // Nil AutoRefs, IncludeSkills, and IncludePrescreens default to true.
 // Nil TestTimeout defaults to 300 seconds.
@@ -160,6 +176,7 @@ type SweepOptions struct {
 	RunTests          bool
 	TestCmd           *string
 	TestTimeout       *int
+	PreCommit         bool
 }
 
 // SweepPrepReport is the structured result returned by PrepareSweep.
@@ -201,6 +218,8 @@ type SweepPrepReport struct {
 	TestResult               *TestRunResult
 	PrescreenFindings        []prescreens.PrescreenFinding
 	OrchestrationMode        string
+	PreCommit                bool
+	PriorFindings            *PreCommitPriorFindings
 }
 
 // SweepPrepJSONPayload is the exact snake_case JSON schema emitted by `stewardkit sweep-prep --json`.
@@ -238,6 +257,8 @@ type SweepPrepJSONPayload struct {
 	PrescreenFindings        []prescreens.PrescreenFinding `json:"prescreen_findings"`
 	ZeroChangeExit           bool                          `json:"zero_change_exit"`
 	BundlePath               *string                       `json:"bundle_path"`
+	PreCommit                bool                          `json:"pre_commit,omitempty"`
+	PriorFindings            *PreCommitPriorFindings       `json:"prior_findings,omitempty"`
 }
 
 // ToJSONPayload returns the exact JSON payload matching Python `stewardkit sweep-prep --json`,
@@ -246,7 +267,10 @@ type SweepPrepJSONPayload struct {
 func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 	dirtyOut := nonNilStrings(r.DirtyFiles)
 	checksOut := make([]checks.CheckResult, len(r.Checks))
-	copy(checksOut, r.Checks)
+	for i, c := range r.Checks {
+		c.Detail = prescreens.RedactSecretsInText(c.Detail)
+		checksOut[i] = c
+	}
 
 	revOut := make([]ChangedFileJSON, len(r.ReviewableFiles))
 	for i, cf := range r.ReviewableFiles {
@@ -268,7 +292,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 			matches[j] = prescreens.RedactSecretsInText(m)
 		}
 		refsOut[i] = InteractionRef{
-			Query:     ref.Query,
+			Query:     prescreens.RedactSecretsInText(ref.Query),
 			Source:    ref.Source,
 			Matches:   matches,
 			Truncated: ref.Truncated,
@@ -293,6 +317,11 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		psOut[i] = pf
 	}
 
+	var priorOut *PreCommitPriorFindings
+	if r.PriorFindings != nil {
+		priorOut = cloneAndRedactPriorFindings(r.PriorFindings)
+	}
+
 	return SweepPrepJSONPayload{
 		OK:                       r.OK,
 		Mode:                     r.Mode,
@@ -310,9 +339,9 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		Checks:                   checksOut,
 		ReviewableFiles:          revOut,
 		ExemptFiles:              exOut,
-		DiffStat:                 r.DiffStat,
+		DiffStat:                 prescreens.RedactSecretsInText(r.DiffStat),
 		DiffBytes:                r.DiffBytes,
-		IncrementalDiffStat:      r.IncrementalDiffStat,
+		IncrementalDiffStat:      prescreens.RedactSecretsInText(r.IncrementalDiffStat),
 		IncrementalDiffBytes:     r.IncrementalDiffBytes,
 		SecurityAuditEnabled:     r.SecurityAuditEnabled,
 		SecurityAuditRequired:    r.SecurityAuditRequired,
@@ -327,6 +356,48 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		PrescreenFindings:        psOut,
 		ZeroChangeExit:           r.ZeroChangeExit,
 		BundlePath:               cloneStrPtr(r.BundlePath),
+		PreCommit:                r.PreCommit,
+		PriorFindings:            priorOut,
+	}
+}
+
+func redactFindingItem(item findings.FindingItem) findings.FindingItem {
+	item.ID = prescreens.RedactSecretsInText(item.ID)
+	item.Triage = prescreens.RedactSecretsInText(item.Triage)
+	item.Bar = prescreens.RedactSecretsInText(item.Bar)
+	item.Status = prescreens.RedactSecretsInText(item.Status)
+	item.Summary = prescreens.RedactSecretsInText(item.Summary)
+	item.Category = prescreens.RedactSecretsInText(item.Category)
+	return item
+}
+
+func redactStringSlice(src []string) []string {
+	out := make([]string, len(src))
+	for i, s := range src {
+		out[i] = prescreens.RedactSecretsInText(s)
+	}
+	return out
+}
+
+func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFindings {
+	if src == nil {
+		return nil
+	}
+	items := make([]findings.FindingItem, len(src.Items))
+	for i, item := range src.Items {
+		items[i] = redactFindingItem(item)
+	}
+	return &PreCommitPriorFindings{
+		Exists:                  src.Exists,
+		StorageMode:             src.StorageMode,
+		File:                    src.File,
+		OpenCount:               src.OpenCount,
+		ClosedCount:             src.ClosedCount,
+		OpenFollowupCount:       src.OpenFollowupCount,
+		DroppedCount:            src.DroppedCount,
+		FollowupCheckinRequired: src.FollowupCheckinRequired,
+		MissingDropReasons:      redactStringSlice(src.MissingDropReasons),
+		Items:                   items,
 	}
 }
 
@@ -822,16 +893,20 @@ func extractChangedSymbols(diffText string, maxSymbols int) []string {
 	return symbols
 }
 
-func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, bool, error) {
 	var buf []byte
 	exceeded := false
+	hasNUL := false
 	for {
 		frag, isPrefix, err := r.ReadLine()
 		if err != nil {
-			if errors.Is(err, io.EOF) && len(buf) == 0 && len(frag) == 0 {
-				return nil, false, io.EOF
+			if len(buf) == 0 && len(frag) == 0 {
+				return nil, false, false, err
 			}
 			if len(frag) > 0 {
+				if !hasNUL && bytes.IndexByte(frag, 0) >= 0 {
+					hasNUL = true
+				}
 				if len(buf) < maxBytes {
 					take := maxBytes - len(buf)
 					if len(frag) > take {
@@ -844,7 +919,10 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 					exceeded = true
 				}
 			}
-			return buf, exceeded, nil
+			return buf, exceeded, hasNUL, nil
+		}
+		if !hasNUL && bytes.IndexByte(frag, 0) >= 0 {
+			hasNUL = true
 		}
 		if len(buf) < maxBytes {
 			take := maxBytes - len(buf)
@@ -858,7 +936,7 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 			exceeded = true
 		}
 		if !isPrefix {
-			return buf, exceeded, nil
+			return buf, exceeded, hasNUL, nil
 		}
 	}
 }
@@ -889,6 +967,151 @@ func collectInteractionRefs(
 	scope string,
 	repoSubpath string,
 	exemptPatterns []string,
+	caseInsensitive bool,
+	diffText string,
+	grepPatterns []string,
+	autoRefs bool,
+) ([]InteractionRef, error) {
+	return collectInteractionRefsWithFilter(
+		ctx,
+		gitToplevel,
+		headSHA,
+		scope,
+		repoSubpath,
+		exemptPatterns,
+		nil,
+		caseInsensitive,
+		diffText,
+		grepPatterns,
+		autoRefs,
+	)
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGrepOutputStream(
+	r io.Reader,
+	headPrefix string,
+	repoSubpath string,
+	caseInsensitive bool,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
+	exemptPatterns []string,
+	querySource string,
+	maxLines int,
+	remainingBytes int,
+) ([]string, int, bool, bool) {
+	matchedLines := make([]string, 0)
+	truncated := false
+	stoppedEarly := false
+	inMultilinePath := false
+	var (
+		lastGitPath  string
+		lastRel      string
+		lastAllowed  bool
+		lastHasCache bool
+	)
+
+	reader := bufio.NewReaderSize(r, maxGrepRawLineBytes)
+	for {
+		rawLineBytes, lineExceeded, hasNUL, rerr := readBoundedLine(reader, maxGrepRawLineBytes)
+		if rerr != nil {
+			break
+		}
+		if inMultilinePath {
+			if hasNUL {
+				inMultilinePath = false
+			}
+			continue
+		}
+		if !hasNUL {
+			inMultilinePath = true
+			continue
+		}
+
+		cleaned := decodeUTF8Replace(bytes.TrimRight(rawLineBytes, "\r\n"))
+		if headPrefix != "" {
+			if !strings.HasPrefix(cleaned, headPrefix) {
+				continue
+			}
+			cleaned = cleaned[len(headPrefix):]
+		}
+
+		idx := strings.IndexByte(cleaned, 0)
+		if idx <= 0 {
+			continue
+		}
+		gitPath := cleaned[:idx]
+		rest := cleaned[idx+1:]
+		nulIdx := strings.IndexByte(rest, 0)
+		if nulIdx < 0 || !isASCIIDigits(rest[:nulIdx]) {
+			continue
+		}
+		rest = rest[:nulIdx] + ":" + rest[nulIdx+1:]
+
+		if !lastHasCache || gitPath != lastGitPath {
+			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+			relArg := ""
+			if inside {
+				relArg = rel
+			}
+			allowed := inside &&
+				!isPathBlocked(relArg, gitPath, blockedMatcher) &&
+				!(querySource == "auto-symbol" && prescreens.IsPathExempt(rel, exemptPatterns))
+			lastGitPath = gitPath
+			lastRel = rel
+			lastAllowed = allowed
+			lastHasCache = true
+		}
+		if !lastAllowed {
+			continue
+		}
+		displayLine := lastRel + ":" + rest
+
+		displayLine = prescreens.RedactSecretsInText(displayLine)
+		truncStr, wasOver := truncateRunes(displayLine, maxGrepLineChars)
+		if lineExceeded || wasOver {
+			displayLine = truncStr + "..."
+		}
+
+		if len(matchedLines) >= maxLines {
+			truncated = true
+			stoppedEarly = true
+			break
+		}
+
+		lineBytes := len(displayLine) + 1
+		if lineBytes > remainingBytes {
+			remainingBytes = 0
+			truncated = true
+			stoppedEarly = true
+			break
+		}
+
+		matchedLines = append(matchedLines, displayLine)
+		remainingBytes -= lineBytes
+	}
+
+	return matchedLines, remainingBytes, truncated, stoppedEarly
+}
+
+func collectInteractionRefsWithFilter(
+	ctx context.Context,
+	gitToplevel string,
+	treeRef string,
+	scope string,
+	repoSubpath string,
+	exemptPatterns []string,
+	blockedGlobs []string,
 	caseInsensitive bool,
 	diffText string,
 	grepPatterns []string,
@@ -930,18 +1153,24 @@ func collectInteractionRefs(
 		return []InteractionRef{}, nil
 	}
 
+	blockedMatcher := gitutil.CompileBlockedStagedGlobs(blockedGlobs)
+
 	refs := make([]InteractionRef, 0)
 	remainingBytes := maxInteractionRefBytes
-	headPrefix := headSHA + ":"
+	headPrefix := ""
+	if treeRef != "" {
+		headPrefix = treeRef + ":"
+	}
 	perFileCap := fmt.Sprintf("%d", maxGrepLinesPerQuery+1)
 
 	for _, q := range queries {
+		safeQuery := prescreens.RedactSecretsInText(q.pattern)
 		if remainingBytes <= 0 {
 			if q.source == "auto-symbol" {
 				break
 			}
 			refs = append(refs, InteractionRef{
-				Query:     q.pattern,
+				Query:     safeQuery,
 				Source:    q.source,
 				Matches:   []string{},
 				Truncated: true,
@@ -951,9 +1180,7 @@ func collectInteractionRefs(
 		}
 
 		qCtx, cancel := context.WithTimeout(ctx, grepQueryTimeout)
-		cmd := exec.CommandContext(
-			qCtx,
-			"git",
+		grepArgs := []string{
 			"-C", gitToplevel,
 			"-c", "core.quotepath=false",
 			"grep",
@@ -961,13 +1188,16 @@ func collectInteractionRefs(
 			"-n",
 			"-I",
 			"-F",
+			"-z",
 			"--no-color",
 			"-m", perFileCap,
 			"-e", q.pattern,
-			headSHA,
-			"--",
-			scope,
-		)
+		}
+		if treeRef != "" {
+			grepArgs = append(grepArgs, treeRef)
+		}
+		grepArgs = append(grepArgs, "--", scope)
+		cmd := exec.CommandContext(qCtx, "git", grepArgs...)
 		cmd.Env = cleanGitEnv()
 		cmd.WaitDelay = gitutil.DefaultWaitDelay
 		cmd.Stderr = io.Discard
@@ -976,73 +1206,30 @@ func collectInteractionRefs(
 		if pipeErr != nil {
 			cancel()
 			if q.source == "grep" {
-				refs = append(refs, InteractionRef{Query: q.pattern, Source: q.source, Matches: []string{}})
+				refs = append(refs, InteractionRef{Query: safeQuery, Source: q.source, Matches: []string{}})
 			}
 			continue
 		}
 		if startErr := cmd.Start(); startErr != nil {
 			cancel()
 			if q.source == "grep" {
-				refs = append(refs, InteractionRef{Query: q.pattern, Source: q.source, Matches: []string{}})
+				refs = append(refs, InteractionRef{Query: safeQuery, Source: q.source, Matches: []string{}})
 			}
 			continue
 		}
 
-		matchedLines := make([]string, 0)
-		truncated := false
-		stoppedEarly := false
-
-		reader := bufio.NewReaderSize(stdout, maxGrepRawLineBytes)
-		for {
-			rawLineBytes, lineExceeded, rerr := readBoundedLine(reader, maxGrepRawLineBytes)
-			if rerr != nil {
-				break
-			}
-			rawLine := decodeUTF8Replace(bytes.TrimRight(rawLineBytes, "\r\n"))
-			cleaned := rawLine
-			if strings.HasPrefix(cleaned, headPrefix) {
-				cleaned = cleaned[len(headPrefix):]
-			}
-
-			var displayLine string
-			if idx := strings.IndexByte(cleaned, ':'); idx >= 0 {
-				gitPath := cleaned[:idx]
-				rest := cleaned[idx+1:]
-				rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-				if !inside {
-					continue
-				}
-				if q.source == "auto-symbol" && prescreens.IsPathExempt(rel, exemptPatterns) {
-					continue
-				}
-				displayLine = rel + ":" + rest
-			} else {
-				displayLine = cleaned
-			}
-
-			displayLine = prescreens.RedactSecretsInText(displayLine)
-			truncStr, wasOver := truncateRunes(displayLine, maxGrepLineChars)
-			if lineExceeded || wasOver {
-				displayLine = truncStr + "..."
-			}
-
-			if len(matchedLines) >= maxGrepLinesPerQuery {
-				truncated = true
-				stoppedEarly = true
-				break
-			}
-
-			lineBytes := len(displayLine) + 1
-			if lineBytes > remainingBytes {
-				remainingBytes = 0
-				truncated = true
-				stoppedEarly = true
-				break
-			}
-
-			matchedLines = append(matchedLines, displayLine)
-			remainingBytes -= lineBytes
-		}
+		matchedLines, nextRemaining, truncated, stoppedEarly := parseGrepOutputStream(
+			stdout,
+			headPrefix,
+			repoSubpath,
+			caseInsensitive,
+			blockedMatcher,
+			exemptPatterns,
+			q.source,
+			maxGrepLinesPerQuery,
+			remainingBytes,
+		)
+		remainingBytes = nextRemaining
 
 		if stoppedEarly {
 			cancel()
@@ -1063,7 +1250,7 @@ func collectInteractionRefs(
 			if exitCode != 0 && exitCode != 1 {
 				if q.source == "grep" {
 					refs = append(refs, InteractionRef{
-						Query:     q.pattern,
+						Query:     safeQuery,
 						Source:    q.source,
 						Matches:   []string{},
 						Truncated: false,
@@ -1076,7 +1263,7 @@ func collectInteractionRefs(
 
 		if q.source == "grep" || len(matchedLines) > 0 || timedOut {
 			refs = append(refs, InteractionRef{
-				Query:     q.pattern,
+				Query:     safeQuery,
 				Source:    q.source,
 				Matches:   matchedLines,
 				Truncated: truncated,
@@ -1772,6 +1959,9 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if opts.PreCommit {
+		return preparePreCommitSweep(ctx, repoRoot, opts)
+	}
 	if opts.TestCmd != nil && !opts.RunTests {
 		return nil, &SweepPrepError{Msg: "--test-cmd requires --run-tests"}
 	}
@@ -2237,7 +2427,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		repoSubpath,
 		exemptPatterns,
 		caseInsensitive,
-		diffText,
+		prescreens.RedactSecretsInText(diffText),
 		opts.GrepPatterns,
 		autoRefs,
 	)

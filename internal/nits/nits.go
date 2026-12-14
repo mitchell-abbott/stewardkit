@@ -996,16 +996,9 @@ func AddNit(ctx context.Context, repoRoot string, opts AddNitOptions) (*AddNitRe
 		return nil, newNitsError("adding new nits is blocked (--no-new-nits is active)")
 	}
 
-	if strings.ContainsRune(opts.Category, 0) {
-		return nil, newNitsError("category must be a non-empty string without NUL bytes")
-	}
-	cat := strings.ToLower(strings.TrimSpace(opts.Category))
-	if !categoryNameRE.MatchString(cat) || reservedNitCategories[cat] {
-		return nil, newNitsError(
-			"invalid nit category %q: must match ^[a-z0-9][a-z0-9_-]{0,48}$ "+
-				"and must not be a reserved name (readme, archive, nits, or Windows device names)",
-			opts.Category,
-		)
+	cat, err := ValidateCategory(opts.Category)
+	if err != nil {
+		return nil, err
 	}
 
 	cleanLocation, err := SanitizeMDCellInput(opts.Location, "location", true)

@@ -1727,3 +1727,635 @@ allow_overnight_loops = true
 		t.Errorf("excluded repo mode = %q, want 'excluded'", resExcl.Config.Mode)
 	}
 }
+
+// TestConfigMatrixStage7ListAndPreCommitCommands verifies Config-Matrix Parity
+// for `findings list`, `nits list`, and `sweep-prep --pre-commit` across
+// profile (light/standard/strict), mode (project single-file/dir/disabled,
+// global chat/external, excluded), hygiene.max_followups_before_checkin boundaries,
+// and bar.security_audit / bar.performance_audit toggles.
+func TestConfigMatrixStage7ListAndPreCommitCommands(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fixedNow := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+
+	// 1. Profile axis: light / standard / strict across findings list, nits list, and sweep-prep --pre-commit.
+	type profileExpect struct {
+		orch         string
+		maxFollowups int
+		wantTriage   bool
+	}
+	profCases := map[string]profileExpect{
+		"light":    {orch: "auto", maxFollowups: 0, wantTriage: false},
+		"standard": {orch: "auto", maxFollowups: 2, wantTriage: true},
+		"strict":   {orch: "subagents", maxFollowups: 2, wantTriage: true},
+	}
+	for _, prof := range []string{"light", "standard", "strict"} {
+		want := profCases[prof]
+		pRepo := filepath.Join(tmpDir, "stage7_prof_"+prof)
+		if _, err := installer.InitRepo(ctx, pRepo, installer.InitOptions{
+			Profile:               omcStrPtr(prof),
+			Harnesses:             []string{"claude"},
+			RequireTestsDocParity: omcBoolPtr(false),
+			MinFreeDiskGB:         omcFloatPtr(0.0),
+		}); err != nil {
+			t.Fatalf("InitRepo(%s) failed: %v", prof, err)
+		}
+		writeFixtureFile(t, pRepo, "src/app.py", "def run() -> int:\n    return 1\n")
+		cmInitGitRepo(t, pRepo, "main", true)
+		runGitFixture(t, pRepo, "checkout", "-b", "feat/stage7-"+prof)
+		writeFixtureFile(t, pRepo, "src/app.py", "def run() -> int:\n    return 2\n")
+
+		// findings list honors profile max_followups_before_checkin.
+		code, flOut, flErr := runCLI(t, nil, "findings", "list", pRepo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("[%s] findings list failed (%d): %s %s", prof, code, flOut, flErr)
+		}
+		var flJSON map[string]any
+		if err := json.Unmarshal([]byte(flOut), &flJSON); err != nil {
+			t.Fatalf("[%s] invalid findings list JSON: %v", prof, err)
+		}
+		if flJSON["ok"] != true ||
+			flJSON["mode"] != "project" ||
+			flJSON["max_followups_before_checkin"] != float64(want.maxFollowups) {
+			t.Errorf("[%s] findings list mismatch: %v", prof, flJSON)
+		}
+
+		// nits list succeeds cleanly across all profiles.
+		code, nlOut, nlErr := runCLI(t, nil, "nits", "list", pRepo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("[%s] nits list failed (%d): %s %s", prof, code, nlOut, nlErr)
+		}
+		var nlJSON map[string]any
+		if err := json.Unmarshal([]byte(nlOut), &nlJSON); err != nil {
+			t.Fatalf("[%s] invalid nits list JSON: %v", prof, err)
+		}
+		if nlJSON["ok"] != true || nlJSON["mode"] != "project" {
+			t.Errorf("[%s] nits list mismatch: %v", prof, nlJSON)
+		}
+
+		// sweep-prep --pre-commit honors profile orchestration default & light triage policy.
+		bundlePath := filepath.Join(tmpDir, "stage7_prof_bundle_"+prof+".md")
+		code, spOut, spErr := runCLI(t, nil,
+			"sweep-prep", pRepo,
+			"--pre-commit",
+			"--out", bundlePath,
+			"--home", home,
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("[%s] sweep-prep --pre-commit failed (%d): %s %s", prof, code, spOut, spErr)
+		}
+		var spJSON map[string]any
+		if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
+			t.Fatalf("[%s] invalid sweep-prep JSON: %v", prof, err)
+		}
+		if spJSON["ok"] != true || spJSON["pre_commit"] != true || spJSON["orchestration_mode"] != want.orch {
+			t.Errorf("[%s] sweep-prep --pre-commit metadata mismatch: ok=%v pre_commit=%v orch=%v",
+				prof, spJSON["ok"], spJSON["pre_commit"], spJSON["orchestration_mode"])
+		}
+		sr := spJSON["specialist_routing"].(map[string]any)
+		hasTriage := false
+		for _, rawDom := range sr["domains"].([]any) {
+			if rawDom.(map[string]any)["domain"] == "triage" {
+				hasTriage = true
+				break
+			}
+		}
+		if hasTriage != want.wantTriage {
+			t.Errorf("[%s] triage domain present=%v, want %v (domains=%v)", prof, hasTriage, want.wantTriage, sr["domains"])
+		}
+		if prof == "light" {
+			bBytes, err := os.ReadFile(bundlePath)
+			if err != nil || !strings.Contains(string(bBytes), "Light profile (`profile = light`): independent triage is skipped by policy") {
+				t.Errorf("[light] expected light triage policy note in bundle (err=%v)", err)
+			}
+		}
+	}
+
+	// 2. Mode axis: project (single-file, per-branch dir, disabled), global (chat, external), excluded.
+	// 2a. Project single-file mode.
+	projSingle := filepath.Join(tmpDir, "stage7_proj_single")
+	if _, err := installer.InitRepo(ctx, projSingle, installer.InitOptions{
+		Profile:               omcStrPtr("standard"),
+		Harnesses:             []string{"claude"},
+		RequireTestsDocParity: omcBoolPtr(false),
+		MinFreeDiskGB:         omcFloatPtr(0.0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, projSingle, "src/app.py", "X = 1\n")
+	cmInitGitRepo(t, projSingle, "main", true)
+	runGitFixture(t, projSingle, "checkout", "-b", "feat/single-mode")
+	if _, err := findings.RecordFinding(ctx, projSingle, findings.RecordOptions{
+		FindingID: "SF-1",
+		Status:    "Open",
+		Summary:   "Single file open finding",
+		Triage:    "Keep",
+		Bar:       "Bug",
+		Branch:    omcStrPtr("feat/single-mode"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nits.AddNit(ctx, projSingle, nits.AddNitOptions{
+		Category: "dx",
+		Location: "src/app.py:1",
+		Note:     "Single project nit",
+		HomeDir:  home,
+		Now:      &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runGitFixture(t, projSingle, "add", "-A")
+	runGitFixture(t, projSingle, "commit", "-m", "record single findings and nits")
+	writeFixtureFile(t, projSingle, "src/app.py", "X = 2\n")
+
+	code, out, errOut := runCLI(t, nil, "findings", "list", projSingle, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("proj single findings list failed (%d): %s %s", code, out, errOut)
+	}
+	var sfJSON map[string]any
+	if err := json.Unmarshal([]byte(out), &sfJSON); err != nil {
+		t.Fatal(err)
+	}
+	if sfJSON["mode"] != "project" || sfJSON["storage_mode"] != "single_file" || sfJSON["exists"] != true || sfJSON["open_count"] != float64(1) {
+		t.Errorf("proj single findings list mismatch: %v", sfJSON)
+	}
+
+	code, out, errOut = runCLI(t, nil, "nits", "list", projSingle, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("proj single nits list failed (%d): %s %s", code, out, errOut)
+	}
+	var snJSON map[string]any
+	if err := json.Unmarshal([]byte(out), &snJSON); err != nil {
+		t.Fatal(err)
+	}
+	if snJSON["mode"] != "project" || snJSON["nits_dir"] != "docs/nits" || snJSON["exists"] != true || snJSON["open_count"] != float64(1) {
+		t.Errorf("proj single nits list mismatch: %v", snJSON)
+	}
+
+	code, out, errOut = runCLI(t, nil, "sweep-prep", projSingle, "--pre-commit", "--no-skills", "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("proj single sweep-prep --pre-commit failed (%d): %s %s", code, out, errOut)
+	}
+	var ssJSON map[string]any
+	if err := json.Unmarshal([]byte(out), &ssJSON); err != nil {
+		t.Fatal(err)
+	}
+	ssPF := ssJSON["prior_findings"].(map[string]any)
+	if ssJSON["ok"] != true || ssJSON["mode"] != "project" || ssJSON["pre_commit"] != true ||
+		ssPF["storage_mode"] != "single_file" || ssPF["open_count"] != float64(1) {
+		t.Errorf("proj single sweep-prep --pre-commit mismatch: %v", ssJSON)
+	}
+
+	// 2b. Project per-branch directory findings mode (`docs.findings = "docs/findings"`).
+	projDir := filepath.Join(tmpDir, "stage7_proj_dir")
+	writeFixtureFile(t, projDir, config.ConfigFilename, `[stewardkit]
+profile = "standard"
+harnesses = ["claude"]
+
+[stewardkit.docs]
+findings = "docs/findings"
+nits_dir = "docs/nits"
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0.0
+`)
+	if _, err := installer.SyncRepo(ctx, projDir, installer.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, projDir, "src/app.py", "Y = 1\n")
+	cmInitGitRepo(t, projDir, "main", true)
+	runGitFixture(t, projDir, "checkout", "-b", "feat/dir-matrix")
+	if _, err := findings.RecordFinding(ctx, projDir, findings.RecordOptions{
+		FindingID: "DF-1",
+		Status:    "Open",
+		Summary:   "Per-branch dir open finding",
+		Triage:    "Keep",
+		Bar:       "Bug",
+		Branch:    omcStrPtr("feat/dir-matrix"),
+		HomeDir:   home,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runGitFixture(t, projDir, "add", "-A")
+	runGitFixture(t, projDir, "commit", "-m", "record dir finding")
+	writeFixtureFile(t, projDir, "src/app.py", "Y = 2\n")
+
+	code, out, errOut = runCLI(t, nil, "findings", "list", projDir, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("proj dir findings list failed (%d): %s %s", code, out, errOut)
+	}
+	var dfJSON map[string]any
+	if err := json.Unmarshal([]byte(out), &dfJSON); err != nil {
+		t.Fatal(err)
+	}
+	if dfJSON["storage_mode"] != "per_branch_dir" || dfJSON["file"] != "docs/findings/feat-dir-matrix.md" || dfJSON["open_count"] != float64(1) {
+		t.Errorf("proj dir findings list mismatch: %v", dfJSON)
+	}
+
+	code, out, errOut = runCLI(t, nil, "sweep-prep", projDir, "--pre-commit", "--no-skills", "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("proj dir sweep-prep --pre-commit failed (%d): %s %s", code, out, errOut)
+	}
+	var dsJSON map[string]any
+	if err := json.Unmarshal([]byte(out), &dsJSON); err != nil {
+		t.Fatal(err)
+	}
+	dsPF := dsJSON["prior_findings"].(map[string]any)
+	if dsJSON["ok"] != true || dsPF["storage_mode"] != "per_branch_dir" ||
+		dsPF["file"] != "docs/findings/feat-dir-matrix.md" || dsPF["open_count"] != float64(1) {
+		t.Errorf("proj dir sweep-prep --pre-commit mismatch: %v", dsJSON)
+	}
+
+	// 2c. Project disabled docs (`docs.findings = ""` & `docs.nits_dir = ""`).
+	projDis := filepath.Join(tmpDir, "stage7_proj_disabled")
+	writeFixtureFile(t, projDis, config.ConfigFilename, `[stewardkit]
+profile = "light"
+harnesses = ["claude"]
+
+[stewardkit.docs]
+findings = ""
+nits_dir = ""
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0.0
+`)
+	if _, err := installer.SyncRepo(ctx, projDis, installer.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, projDis, "src/app.py", "Z = 1\n")
+	cmInitGitRepo(t, projDis, "main", true)
+	runGitFixture(t, projDis, "checkout", "-b", "feat/dis-docs")
+	writeFixtureFile(t, projDis, "src/app.py", "Z = 2\n")
+
+	code, out, errOut = runCLI(t, nil, "findings", "list", projDis, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("disabled findings list failed (%d): %s %s", code, out, errOut)
+	}
+	var disF map[string]any
+	if err := json.Unmarshal([]byte(out), &disF); err != nil {
+		t.Fatal(err)
+	}
+	if disF["ok"] != true || disF["storage_mode"] != "disabled" || disF["exists"] != false {
+		t.Errorf("disabled findings list mismatch: %v", disF)
+	}
+
+	code, out, errOut = runCLI(t, nil, "nits", "list", projDis, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("disabled nits list failed (%d): %s %s", code, out, errOut)
+	}
+	var disN map[string]any
+	if err := json.Unmarshal([]byte(out), &disN); err != nil {
+		t.Fatal(err)
+	}
+	if disN["ok"] != true || disN["exists"] != false || disN["nits_dir"] != "" {
+		t.Errorf("disabled nits list mismatch: %v", disN)
+	}
+
+	code, out, errOut = runCLI(t, nil, "sweep-prep", projDis, "--pre-commit", "--no-skills", "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("disabled sweep-prep --pre-commit failed (%d): %s %s", code, out, errOut)
+	}
+	var disS map[string]any
+	if err := json.Unmarshal([]byte(out), &disS); err != nil {
+		t.Fatal(err)
+	}
+	disSPF := disS["prior_findings"].(map[string]any)
+	disFileVal, disHasFile := disSPF["file"]
+	if disS["ok"] != true || disSPF["storage_mode"] != "disabled" || disSPF["exists"] != false || !disHasFile || disFileVal != "" {
+		t.Errorf("disabled sweep-prep --pre-commit mismatch: %v", disS)
+	}
+
+	// 2d. Global chat mode (`projectless.state_mode = "chat"`).
+	chatHome := filepath.Join(tmpDir, "stage7_chat_home")
+	if err := os.MkdirAll(chatHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chatUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: chatHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatOpts := config.DefaultUserConfigInitOptions()
+	chatOpts.StateMode = "chat"
+	chatOpts.MinFreeDiskGB = 0.0
+	chatOpts.HasMinFreeDiskGB = true
+	chatOpts.Force = true
+	if _, err := config.WriteUserConfig(chatUCPath, chatOpts); err != nil {
+		t.Fatal(err)
+	}
+
+	globalChatRepo := filepath.Join(tmpDir, "stage7_global_chat_repo")
+	writeFixtureFile(t, globalChatRepo, "src/app.py", "G = 1\n")
+	cmInitGitRepo(t, globalChatRepo, "main", true)
+	runGitFixture(t, globalChatRepo, "checkout", "-b", "feat/global-chat")
+	writeFixtureFile(t, globalChatRepo, "src/app.py", "G = 2\n")
+
+	code, out, errOut = runCLI(t, nil, "findings", "list", globalChatRepo, "--home", chatHome, "--json")
+	if code != 0 {
+		t.Fatalf("global chat findings list failed (%d): %s %s", code, out, errOut)
+	}
+	var gcf map[string]any
+	if err := json.Unmarshal([]byte(out), &gcf); err != nil {
+		t.Fatal(err)
+	}
+	if gcf["mode"] != "global" || gcf["state_mode"] != "chat" || gcf["storage_mode"] != "chat" || gcf["exists"] != false {
+		t.Errorf("global chat findings list mismatch: %v", gcf)
+	}
+
+	code, out, errOut = runCLI(t, nil, "nits", "list", globalChatRepo, "--home", chatHome, "--json")
+	if code != 0 {
+		t.Fatalf("global chat nits list failed (%d): %s %s", code, out, errOut)
+	}
+	var gcn map[string]any
+	if err := json.Unmarshal([]byte(out), &gcn); err != nil {
+		t.Fatal(err)
+	}
+	if gcn["mode"] != "global" || gcn["state_mode"] != "chat" || gcn["exists"] != false {
+		t.Errorf("global chat nits list mismatch: %v", gcn)
+	}
+
+	code, out, errOut = runCLI(t, nil, "sweep-prep", globalChatRepo, "--pre-commit", "--no-skills", "--home", chatHome, "--json")
+	if code != 0 {
+		t.Fatalf("global chat sweep-prep --pre-commit failed (%d): %s %s", code, out, errOut)
+	}
+	var gcs map[string]any
+	if err := json.Unmarshal([]byte(out), &gcs); err != nil {
+		t.Fatal(err)
+	}
+	gcsPF := gcs["prior_findings"].(map[string]any)
+	gcsFileVal, gcsHasFile := gcsPF["file"]
+	if gcs["ok"] != true || gcs["mode"] != "global" || gcs["pre_commit"] != true ||
+		gcsPF["storage_mode"] != "chat" || gcsPF["exists"] != false || !gcsHasFile || gcsFileVal != "" {
+		t.Errorf("global chat sweep-prep --pre-commit mismatch: %v", gcs)
+	}
+
+	// 2e. Global external mode (`projectless.state_mode = "external"`) & Excluded mode (`projectless.exclude_paths`).
+	extHome := filepath.Join(tmpDir, "stage7_ext_home")
+	if err := os.MkdirAll(extHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclRepo := filepath.Join(tmpDir, "stage7_excl_repo")
+	writeFixtureFile(t, exclRepo, "src/app.py", "E = 1\n")
+	cmInitGitRepo(t, exclRepo, "main", true)
+	writeFixtureFile(t, exclRepo, "src/app.py", "E = 2\n")
+
+	extUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extOpts := config.DefaultUserConfigInitOptions()
+	extOpts.StateMode = "external"
+	extOpts.MinFreeDiskGB = 0.0
+	extOpts.HasMinFreeDiskGB = true
+	extOpts.ExcludePaths = []string{exclRepo}
+	extOpts.Force = true
+	if _, err := config.WriteUserConfig(extUCPath, extOpts); err != nil {
+		t.Fatal(err)
+	}
+
+	globalExtRepo := filepath.Join(tmpDir, "stage7_global_ext_repo")
+	writeFixtureFile(t, globalExtRepo, "src/app.py", "EXT = 1\n")
+	cmInitGitRepo(t, globalExtRepo, "main", true)
+	runGitFixture(t, globalExtRepo, "checkout", "-b", "feat/global-ext")
+	if _, err := findings.RecordFinding(ctx, globalExtRepo, findings.RecordOptions{
+		FindingID: "EXT-F1",
+		Status:    "Open",
+		Summary:   "External global finding",
+		Triage:    "Keep",
+		Bar:       "Bug",
+		Branch:    omcStrPtr("feat/global-ext"),
+		HomeDir:   extHome,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nits.AddNit(ctx, globalExtRepo, nits.AddNitOptions{
+		Category: "dx",
+		Location: "src/app.py:1",
+		Note:     "External global nit",
+		HomeDir:  extHome,
+		Now:      &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, globalExtRepo, "src/app.py", "EXT = 2\n")
+
+	extStateDir, err := config.ExternalStateDir(globalExtRepo, config.ResolveOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantExtFindingsFile := filepath.Join(extStateDir, "findings.md")
+
+	code, out, errOut = runCLI(t, nil, "findings", "list", globalExtRepo, "--home", extHome, "--json")
+	if code != 0 {
+		t.Fatalf("global ext findings list failed (%d): %s %s", code, out, errOut)
+	}
+	var gef map[string]any
+	if err := json.Unmarshal([]byte(out), &gef); err != nil {
+		t.Fatal(err)
+	}
+	if gef["mode"] != "global" || gef["state_mode"] != "external" || gef["storage_mode"] != "single_file" ||
+		gef["file"] != wantExtFindingsFile || gef["exists"] != true || gef["open_count"] != float64(1) {
+		t.Errorf("global ext findings list mismatch: %v", gef)
+	}
+
+	code, out, errOut = runCLI(t, nil, "nits", "list", globalExtRepo, "--home", extHome, "--json")
+	if code != 0 {
+		t.Fatalf("global ext nits list failed (%d): %s %s", code, out, errOut)
+	}
+	var gen map[string]any
+	if err := json.Unmarshal([]byte(out), &gen); err != nil {
+		t.Fatal(err)
+	}
+	if gen["mode"] != "global" || gen["state_mode"] != "external" || gen["exists"] != true || gen["open_count"] != float64(1) {
+		t.Errorf("global ext nits list mismatch: %v", gen)
+	}
+
+	code, out, errOut = runCLI(t, nil, "sweep-prep", globalExtRepo, "--pre-commit", "--no-skills", "--home", extHome, "--json")
+	if code != 0 {
+		t.Fatalf("global ext sweep-prep --pre-commit failed (%d): %s %s", code, out, errOut)
+	}
+	var ges map[string]any
+	if err := json.Unmarshal([]byte(out), &ges); err != nil {
+		t.Fatal(err)
+	}
+	gesPF := ges["prior_findings"].(map[string]any)
+	if ges["ok"] != true || ges["mode"] != "global" || ges["pre_commit"] != true ||
+		gesPF["storage_mode"] != "single_file" || gesPF["file"] != wantExtFindingsFile ||
+		gesPF["exists"] != true || gesPF["open_count"] != float64(1) {
+		t.Errorf("global ext sweep-prep --pre-commit mismatch: %v", ges)
+	}
+
+	// Excluded mode: findings list & nits list return ok=true mode=excluded; sweep-prep --pre-commit fails closed.
+	code, out, errOut = runCLI(t, nil, "findings", "list", exclRepo, "--home", extHome, "--json")
+	if code != 0 {
+		t.Fatalf("excluded findings list failed (%d): %s %s", code, out, errOut)
+	}
+	var exF map[string]any
+	if err := json.Unmarshal([]byte(out), &exF); err != nil {
+		t.Fatal(err)
+	}
+	if exF["ok"] != true || exF["mode"] != "excluded" || exF["storage_mode"] != "excluded" || exF["exists"] != false {
+		t.Errorf("excluded findings list mismatch: %v", exF)
+	}
+
+	code, out, errOut = runCLI(t, nil, "nits", "list", exclRepo, "--home", extHome, "--json")
+	if code != 0 {
+		t.Fatalf("excluded nits list failed (%d): %s %s", code, out, errOut)
+	}
+	var exN map[string]any
+	if err := json.Unmarshal([]byte(out), &exN); err != nil {
+		t.Fatal(err)
+	}
+	if exN["ok"] != true || exN["mode"] != "excluded" || exN["state_mode"] != "excluded" || exN["exists"] != false {
+		t.Errorf("excluded nits list mismatch: %v", exN)
+	}
+
+	code, out, _ = runCLI(t, nil, "sweep-prep", exclRepo, "--pre-commit", "--home", extHome, "--json")
+	if code != 1 || !strings.Contains(out, `"ok": false`) || !strings.Contains(strings.ToLower(out), "excluded") {
+		t.Errorf("excluded sweep-prep --pre-commit expected exit 1 excluded JSON error, got code=%d out=%q", code, out)
+	}
+
+	// 3. hygiene.max_followups_before_checkin boundary (0=disabled, 2=at limit, 1=exceeded) with 2 open follow-ups.
+	followupCases := []struct {
+		maxVal      int
+		wantCheckin bool
+	}{
+		{maxVal: 0, wantCheckin: false},
+		{maxVal: 2, wantCheckin: false},
+		{maxVal: 1, wantCheckin: true},
+	}
+	twoFollowupsLedger := strings.Join([]string{
+		"# Findings",
+		"",
+		"## Active Branch: `feat/followup-boundary`",
+		"",
+		"| ID | Triage | Bar | Status | Summary |",
+		"| --- | --- | --- | --- | --- |",
+		"| FU-1 | Follow-up | Bug | Open | Deferred item one |",
+		"| FU-2 | Follow-up | Bug | Open | Deferred item two |",
+		"",
+	}, "\n")
+	for _, tc := range followupCases {
+		fuRepo := filepath.Join(tmpDir, fmt.Sprintf("stage7_followup_max_%d", tc.maxVal))
+		writeFixtureFile(t, fuRepo, config.ConfigFilename, fmt.Sprintf(`[stewardkit]
+profile = "standard"
+harnesses = ["claude"]
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0.0
+max_followups_before_checkin = %d
+`, tc.maxVal))
+		if _, err := installer.SyncRepo(ctx, fuRepo, installer.SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, fuRepo, "src/app.py", "F = 1\n")
+		writeFixtureFile(t, fuRepo, "docs/findings.md", twoFollowupsLedger)
+		cmInitGitRepo(t, fuRepo, "main", true)
+		runGitFixture(t, fuRepo, "checkout", "-b", "feat/followup-boundary")
+		writeFixtureFile(t, fuRepo, "src/app.py", "F = 2\n")
+
+		code, flOut, flErr := runCLI(t, nil, "findings", "list", fuRepo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("[max=%d] findings list failed (%d): %s %s", tc.maxVal, code, flOut, flErr)
+		}
+		var flJSON map[string]any
+		if err := json.Unmarshal([]byte(flOut), &flJSON); err != nil {
+			t.Fatal(err)
+		}
+		if flJSON["open_followup_count"] != float64(2) ||
+			flJSON["max_followups_before_checkin"] != float64(tc.maxVal) ||
+			flJSON["followup_checkin_required"] != tc.wantCheckin {
+			t.Errorf("[max=%d] findings list followup boundary mismatch: %v", tc.maxVal, flJSON)
+		}
+
+		code, spOut, spErr := runCLI(t, nil, "sweep-prep", fuRepo, "--pre-commit", "--no-skills", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("[max=%d] sweep-prep --pre-commit failed (%d): %s %s", tc.maxVal, code, spOut, spErr)
+		}
+		var spJSON map[string]any
+		if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
+			t.Fatal(err)
+		}
+		spPF := spJSON["prior_findings"].(map[string]any)
+		if spPF["open_followup_count"] != float64(2) || spPF["followup_checkin_required"] != tc.wantCheckin {
+			t.Errorf("[max=%d] sweep-prep --pre-commit followup boundary mismatch: %v", tc.maxVal, spPF)
+		}
+	}
+
+	// 4. bar.security_audit / bar.performance_audit toggles with sweep-prep --pre-commit.
+	for _, enabled := range []bool{true, false} {
+		label := "precommit_audit_on"
+		if !enabled {
+			label = "precommit_audit_off"
+		}
+		aRepo := filepath.Join(tmpDir, label)
+		if _, err := installer.InitRepo(ctx, aRepo, installer.InitOptions{
+			Profile:               omcStrPtr("standard"),
+			Harnesses:             []string{"claude"},
+			SecurityAudit:         omcBoolPtr(enabled),
+			PerformanceAudit:      omcBoolPtr(enabled),
+			RequireTestsDocParity: omcBoolPtr(false),
+			MinFreeDiskGB:         omcFloatPtr(0.0),
+		}); err != nil {
+			t.Fatalf("InitRepo(%s) failed: %v", label, err)
+		}
+		writeFixtureFile(t, aRepo, "src/auth.py", "def verify(token: str) -> bool:\n    return bool(token)\n")
+		writeFixtureFile(t, aRepo, "src/db_query.py", "def load_rows(ids):\n    return []\n")
+		cmInitGitRepo(t, aRepo, "main", true)
+		runGitFixture(t, aRepo, "checkout", "-b", "feat/"+label)
+		// Uncommitted edits hitting both security (auth.py) and performance (SQL query in loop).
+		writeFixtureFile(t, aRepo, "src/auth.py", "def verify(token: str, secret: str) -> bool:\n    return token == secret\n")
+		writeFixtureFile(t, aRepo, "src/db_query.py", "def load_rows(ids):\n    out = []\n    for i in ids:\n        out.append(cursor.execute('SELECT * FROM items WHERE id=?', (i,)))\n    return out\n")
+
+		code, spOut, spErr := runCLI(t, nil, "sweep-prep", aRepo, "--pre-commit", "--no-skills", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("[%s] sweep-prep --pre-commit --json failed (%d): %s %s", label, code, spOut, spErr)
+		}
+		var spJSON map[string]any
+		if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
+			t.Fatal(err)
+		}
+		if spJSON["pre_commit"] != true ||
+			spJSON["security_audit_enabled"] != enabled ||
+			spJSON["performance_audit_enabled"] != enabled {
+			t.Errorf("[%s] audit enabled flags mismatch: pre_commit=%v secEn=%v perfEn=%v",
+				label, spJSON["pre_commit"], spJSON["security_audit_enabled"], spJSON["performance_audit_enabled"])
+		}
+		if enabled {
+			if spJSON["security_audit_required"] != true || spJSON["performance_audit_required"] != true {
+				t.Errorf("[%s] expected security & performance audits required, got secReq=%v perfReq=%v",
+					label, spJSON["security_audit_required"], spJSON["performance_audit_required"])
+			}
+		} else {
+			if spJSON["security_audit_required"] != false || spJSON["performance_audit_required"] != false {
+				t.Errorf("[%s] disabled audits must not require audit: secReq=%v perfReq=%v",
+					label, spJSON["security_audit_required"], spJSON["performance_audit_required"])
+			}
+			code, humanOut, humanErr := runCLI(t, nil, "sweep-prep", aRepo, "--pre-commit", "--no-skills", "--home", home)
+			if code != 0 ||
+				!strings.Contains(humanOut, "disabled (bar.security_audit = false)") ||
+				!strings.Contains(humanOut, "disabled (bar.performance_audit = false)") {
+				t.Errorf("[%s] pre-commit human output missing disabled audit notices: code=%d out=%q err=%q",
+					label, code, humanOut, humanErr)
+			}
+		}
+	}
+}

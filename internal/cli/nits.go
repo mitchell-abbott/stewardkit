@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -54,13 +55,30 @@ type nitsSyncGitHubJSONPayload struct {
 	FilesUpdated          []string `json:"files_updated"`
 }
 
+type nitsListJSONPayload struct {
+	OK             bool                          `json:"ok"`
+	Mode           string                        `json:"mode"`
+	StateMode      string                        `json:"state_mode"`
+	NitsDir        string                        `json:"nits_dir"`
+	Exists         bool                          `json:"exists"`
+	StatusFilter   string                        `json:"status_filter"`
+	CategoryFilter string                        `json:"category_filter"`
+	IncludeArchive bool                          `json:"include_archive"`
+	TotalCount     int                           `json:"total_count"`
+	OpenCount      int                           `json:"open_count"`
+	ResolvedCount  int                           `json:"resolved_count"`
+	ArchivedCount  int                           `json:"archived_count"`
+	ByCategory     map[string]nits.CategoryCount `json:"by_category"`
+	Items          []nits.NitListItem            `json:"items"`
+}
+
 func (a *App) newNitsCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "nits",
-		Short: "Log, archive, or one-way sync categorized nits to GitHub Issues.",
+		Short: "List, log, archive, or one-way sync categorized nits to GitHub Issues.",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return fmt.Errorf("missing subcommand for nits (available: add, archive, sync-github)")
+			return fmt.Errorf("missing subcommand for nits (available: add, archive, sync-github, list)")
 		},
 	}
 
@@ -68,6 +86,7 @@ func (a *App) newNitsCommand() *cobra.Command {
 		a.newNitsAddCommand(),
 		a.newNitsArchiveCommand(),
 		a.newNitsSyncGitHubCommand(),
+		a.newNitsListCommand(),
 	)
 	return cmd
 }
@@ -415,6 +434,166 @@ func (a *App) newNitsSyncGitHubCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without calling mutating `gh` commands or writing files.")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output GitHub sync results as JSON.")
+	return cmd
+}
+
+func (a *App) newNitsListCommand() *cobra.Command {
+	var (
+		status         string
+		category       string
+		nitsDir        string
+		includeArchive bool
+		homeFlag       string
+		asJSON         bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "list [repo]",
+		Short: "List, filter, and summarize categorized nits across active and optional archive tables.",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			repoArg := "."
+			if len(args) == 1 {
+				repoArg = args[0]
+			}
+
+			homeDir, err := resolveHomeFlag(homeFlag)
+			if err != nil {
+				return a.emitError("nits list", err, asJSON)
+			}
+
+			opts := nits.ListNitsOptions{
+				StatusFilter:   status,
+				Category:       category,
+				IncludeArchive: includeArchive,
+				HomeDir:        homeDir,
+			}
+			if cmd.Flags().Changed("nits-dir") {
+				nd := nitsDir
+				opts.NitsDir = &nd
+			}
+
+			res, err := nits.ListNits(cmd.Context(), repoArg, opts)
+			if err != nil {
+				return a.emitError("nits list", err, asJSON)
+			}
+
+			if asJSON {
+				byCategory := res.ByCategory
+				if byCategory == nil {
+					byCategory = map[string]nits.CategoryCount{}
+				}
+				items := res.Items
+				if items == nil {
+					items = []nits.NitListItem{}
+				}
+				payload := nitsListJSONPayload{
+					OK:             true,
+					Mode:           res.Mode,
+					StateMode:      res.StateMode,
+					NitsDir:        res.NitsDir,
+					Exists:         res.Exists,
+					StatusFilter:   res.StatusFilter,
+					CategoryFilter: res.CategoryFilter,
+					IncludeArchive: res.IncludeArchive,
+					TotalCount:     res.TotalCount,
+					OpenCount:      res.OpenCount,
+					ResolvedCount:  res.ResolvedCount,
+					ArchivedCount:  res.ArchivedCount,
+					ByCategory:     byCategory,
+					Items:          items,
+				}
+				if err := emitJSON(a.Stdout, payload); err != nil {
+					return a.emitError("nits list", err, false)
+				}
+				return nil
+			}
+
+			rows := make([][3]string, 0, 1+len(res.ByCategory)+len(res.Items))
+			switch {
+			case res.Mode == "excluded":
+				rows = append(rows, [3]string{"INFO", "nits_list", "excluded mode (projectless.exclude_paths matched)"})
+			case res.Mode == "global" && res.StateMode == "chat" && res.NitsDir == "":
+				rows = append(rows, [3]string{"INFO", "nits_list", "global chat mode (no nits directory on disk)"})
+			case res.Mode == "project" && res.NitsDir == "":
+				rows = append(rows, [3]string{"INFO", "nits_list", "nits directory disabled (docs.nits_dir is empty)"})
+			default:
+				summaryParts := []string{
+					fmt.Sprintf("total=%d", res.TotalCount),
+					fmt.Sprintf("open=%d", res.OpenCount),
+					fmt.Sprintf("resolved=%d", res.ResolvedCount),
+					fmt.Sprintf("archived=%d", res.ArchivedCount),
+					fmt.Sprintf("filter=%s", sanitizeTerminalText(res.StatusFilter)),
+				}
+				if res.CategoryFilter != "" {
+					summaryParts = append(summaryParts, "category="+sanitizeTerminalText(res.CategoryFilter))
+				}
+				if res.IncludeArchive {
+					summaryParts = append(summaryParts, "include_archive=true")
+				}
+				if res.NitsDir != "" {
+					summaryParts = append(summaryParts, "nits_dir="+sanitizeTerminalText(res.NitsDir))
+				}
+				if !res.Exists {
+					summaryParts = append(summaryParts, "exists=false")
+				}
+				rows = append(rows, [3]string{"INFO", "nits_list", strings.Join(summaryParts, " ")})
+			}
+
+			cats := make([]string, 0, len(res.ByCategory))
+			for cat := range res.ByCategory {
+				cats = append(cats, cat)
+			}
+			sort.Strings(cats)
+			for _, cat := range cats {
+				cc := res.ByCategory[cat]
+				rows = append(rows, [3]string{
+					"CAT",
+					sanitizeTerminalText(cat),
+					fmt.Sprintf("open=%d resolved=%d total=%d", cc.Open, cc.Resolved, cc.Total),
+				})
+			}
+
+			for _, item := range res.Items {
+				tag := "OPEN"
+				if item.IsResolved {
+					tag = "RESOLVED"
+				}
+				if item.Archived {
+					tag += "(ARCH)"
+				}
+				label := sanitizeTerminalText(item.Category)
+				if loc := sanitizeTerminalText(item.Location); loc != "" {
+					label = fmt.Sprintf("%s:%s", label, loc)
+				}
+				detailParts := make([]string, 0, 3)
+				if st := sanitizeTerminalText(item.Status); st != "" {
+					detailParts = append(detailParts, "status="+st)
+				}
+				if iss := sanitizeTerminalText(item.Issue); iss != "" && iss != "-" && iss != "—" {
+					detailParts = append(detailParts, "issue="+iss)
+				}
+				if note := sanitizeTerminalText(item.Note); note != "" {
+					detailParts = append(detailParts, note)
+				}
+				rows = append(rows, [3]string{
+					tag,
+					label,
+					strings.Join(detailParts, " | "),
+				})
+			}
+
+			printTable(a.Stdout, rows)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&status, "status", "all", "Filter nits by status (all, open, resolved).")
+	cmd.Flags().StringVar(&category, "category", "", "Filter nits to a single category filename stem.")
+	cmd.Flags().StringVar(&nitsDir, "nits-dir", "", "Relative nits directory override (default: [stewardkit.docs].nits_dir).")
+	cmd.Flags().BoolVar(&includeArchive, "include-archive", false, "Also include <nits_dir>/archive/*.md files.")
+	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output nits list as JSON.")
 	return cmd
 }
 

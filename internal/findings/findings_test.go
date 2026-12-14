@@ -1567,3 +1567,562 @@ func TestFindingsPerBranchArchiveRefusesSymlinkArchiveDirAndSource(t *testing.T)
 		t.Fatalf("archived content mismatch:\ngot:\n%s\nwant:\n%s", got, origBranchContent)
 	}
 }
+
+func TestListFindingsSingleFileParsingAndStatusFilters(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	for _, dir := range []string{home, repo} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		Profile:      strPtr("standard"),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatalf("InitRepo: %v", err)
+	}
+	initGitRepo(t, repo, "feat/list-findings")
+
+	fiveColDoc := "# Findings & Sweep Log\n\n" +
+		"## Current Branch Overview\n\n" +
+		"| Branch | Started (CT) | Status | Next Gate |\n" +
+		"| --- | --- | --- | --- |\n" +
+		"| `feat/list-findings` | Dec 13, 2026, 2:00 PM CT | Active | Sweep |\n\n" +
+		"## Active Branch Steps & Kept Findings\n\n" +
+		"```markdown\n" +
+		"| ID | Triage | Bar | Status | Summary |\n" +
+		"| --- | --- | --- | --- | --- |\n" +
+		"| `FAKE-FENCE` | Keep | Bug | Open | Inside fenced block |\n" +
+		"```\n\n" +
+		"| ID | Triage | Bar | Status | Summary |\n" +
+		"| --- | --- | --- | --- | --- |\n" +
+		"| `R1-1` | Keep | Bug | Open | Handle a\\|b and c\\|d safely |\n" +
+		"| ``R1-2\\|x`y`` | Keep | Security | Fixed in Round 1 (pending re-review) | Pending fresh re-audit |\n" +
+		"| `R1-3` | Keep | Bug | Closed (verified by Round 2) | Resolved pipe bug |\n" +
+		"| `R1-4` | Keep | Wrong docs | Resolved | Updated README |\n" +
+		"| `R1-5` | Follow-up | Bug | Closed (merged in PR #99) | Closed follow-up must count as closed |\n" +
+		"| `F-1` | Follow-up | Performance | Open | Track cache invalidation |\n" +
+		"| `F-2` | Keep | Bug | Followup (deferred) | Retry jitter follow-up |\n" +
+		"| `D-1` | Dropped | \u2014 | Dropped | Out of scope. **Reason:** Out of Bar \u2014 micro-optimization |\n" +
+		"| `D-2` | Dropped | \u2014 | Dropped | Hypothetical edge case \u2014 Dropped: no real instance |\n" +
+		"| `D-3` | Dropped | \u2014 | Dropped | \u2014 |\n" +
+		"| `D-4` | Keep | \u2014 | Dropped | Dropped |\n" +
+		"| `D-5` | Dropped | \u2014 | Dropped | Some item. **Reason:** |\n" +
+		"| `D-6` | Dropped | \u2014 | Dropped | |\n\n" +
+		"## Completed Branches\n\n" +
+		"| Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |\n" +
+		"| --- | --- | --- | --- | --- |\n" +
+		"| `feat/old` | Dec 10, 2026 | Dec 11, 2026 | `abcdef1` | Must never be parsed as finding |\n\n" +
+		"## Post-Completed Notes\n\n" +
+		"| ID | Status | Summary |\n" +
+		"| --- | --- | --- |\n" +
+		"| `POST-1` | Open | Must be ignored because it follows Completed Branches |\n"
+
+	findingsPath := filepath.Join(repo, "docs", "findings.md")
+	if err := os.MkdirAll(filepath.Dir(findingsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(findingsPath, []byte(fiveColDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default ("") filter normalizes to "all" and parses every active row.
+	allRes, err := ListFindings(ctx, repo, ListOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListFindings(all): %v", err)
+	}
+	if allRes.Mode != config.ModeProject || allRes.StorageMode != "single_file" || !allRes.Exists {
+		t.Fatalf("unexpected metadata: %+v", allRes)
+	}
+	if allRes.File != "docs/findings.md" || allRes.Branch != "feat/list-findings" || allRes.StatusFilter != "all" {
+		t.Fatalf("unexpected file/branch/filter: %+v", allRes)
+	}
+	if allRes.TotalCount != 13 || allRes.OpenCount != 2 || allRes.ClosedCount != 3 || allRes.DroppedCount != 6 || allRes.OpenFollowupCount != 2 {
+		t.Fatalf("unexpected counts: total=%d open=%d closed=%d dropped=%d followup=%d",
+			allRes.TotalCount, allRes.OpenCount, allRes.ClosedCount, allRes.DroppedCount, allRes.OpenFollowupCount)
+	}
+	if allRes.MaxFollowupsBeforeCheckin != 2 || allRes.FollowupCheckinRequired {
+		t.Fatalf("expected max=2 checkin=false, got max=%d checkin=%v", allRes.MaxFollowupsBeforeCheckin, allRes.FollowupCheckinRequired)
+	}
+	wantMissing := []string{"D-3", "D-4", "D-5", "D-6"}
+	if !reflect.DeepEqual(allRes.MissingDropReasons, wantMissing) {
+		t.Fatalf("MissingDropReasons = %v, want %v", allRes.MissingDropReasons, wantMissing)
+	}
+	if len(allRes.Items) != 13 {
+		t.Fatalf("len(Items) = %d, want 13", len(allRes.Items))
+	}
+	if allRes.Items[0].ID != "R1-1" || allRes.Items[0].Summary != "Handle a|b and c|d safely" || allRes.Items[0].Category != "open" {
+		t.Fatalf("unescaped pipe / first item mismatch: %+v", allRes.Items[0])
+	}
+	if allRes.Items[1].ID != "R1-2|x`y" || allRes.Items[1].Category != "open" {
+		t.Fatalf("double-backtick / pipe ID mismatch: %+v", allRes.Items[1])
+	}
+
+	// Verify every valid StatusFilter (including mixed case) preserves full counts while filtering Items.
+	filterCases := []struct {
+		filter  string
+		want    string
+		wantIDs []string
+	}{
+		{"all", "all", []string{"R1-1", "R1-2|x`y", "R1-3", "R1-4", "R1-5", "F-1", "F-2", "D-1", "D-2", "D-3", "D-4", "D-5", "D-6"}},
+		{"OPEN", "open", []string{"R1-1", "R1-2|x`y"}},
+		{"Closed", "closed", []string{"R1-3", "R1-4", "R1-5"}},
+		{"dropped", "dropped", []string{"D-1", "D-2", "D-3", "D-4", "D-5", "D-6"}},
+		{"FollowUp", "followup", []string{"F-1", "F-2"}},
+	}
+	for _, tc := range filterCases {
+		res, err := ListFindings(ctx, repo, ListOptions{StatusFilter: tc.filter, HomeDir: home})
+		if err != nil {
+			t.Fatalf("ListFindings(%q): %v", tc.filter, err)
+		}
+		if res.StatusFilter != tc.want {
+			t.Fatalf("filter %q normalized to %q, want %q", tc.filter, res.StatusFilter, tc.want)
+		}
+		if res.TotalCount != 13 || res.OpenCount != 2 || res.ClosedCount != 3 || res.DroppedCount != 6 || res.OpenFollowupCount != 2 {
+			t.Fatalf("filter %q mutated aggregate counts: %+v", tc.filter, res)
+		}
+		gotIDs := make([]string, len(res.Items))
+		for i, item := range res.Items {
+			gotIDs[i] = item.ID
+		}
+		if !reflect.DeepEqual(gotIDs, tc.wantIDs) {
+			t.Fatalf("filter %q IDs = %v, want %v", tc.filter, gotIDs, tc.wantIDs)
+		}
+	}
+
+	// Invalid status filter rejected with *FindingsError.
+	for _, badFilter := range []string{"pending", "resolved", "follow-up", "bogus"} {
+		_, err := ListFindings(ctx, repo, ListOptions{StatusFilter: badFilter, HomeDir: home})
+		var fe *FindingsError
+		if !errors.As(err, &fe) || !strings.Contains(err.Error(), "invalid status filter") {
+			t.Fatalf("expected invalid status filter FindingsError for %q, got %v", badFilter, err)
+		}
+	}
+
+	// 4-column table layout (`| ID | Bar | Status | Summary |`) and subsequent `## ` stopping.
+	fourColDoc := "# Findings & Sweep Log\n\n" +
+		"## Active Branch Steps & Kept Findings\n\n" +
+		"| ID | Bar | Status | Summary |\n" +
+		"| --- | --- | --- | --- |\n" +
+		"| `C4-1` | Bug | Open | Pipe a\\|b in 4-col |\n" +
+		"| `C4-2` | Security | Done | Hardened check |\n" +
+		"| `C4-3` | \u2014 | Dropped | Out of Bar |\n\n" +
+		"## Another Section\n\n" +
+		"| ID | Bar | Status | Summary |\n" +
+		"| --- | --- | --- | --- |\n" +
+		"| `IGN-1` | Bug | Open | Must not be parsed |\n"
+	if err := os.WriteFile(findingsPath, []byte(fourColDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fourRes, err := ListFindings(ctx, repo, ListOptions{StatusFilter: "followup", HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListFindings 4-col: %v", err)
+	}
+	if fourRes.TotalCount != 3 || fourRes.OpenCount != 1 || fourRes.ClosedCount != 1 || fourRes.DroppedCount != 1 || fourRes.OpenFollowupCount != 0 {
+		t.Fatalf("unexpected 4-col counts: %+v", fourRes)
+	}
+	if len(fourRes.Items) != 0 || fourRes.Items == nil || len(fourRes.MissingDropReasons) != 0 || fourRes.MissingDropReasons == nil {
+		t.Fatalf("expected non-nil empty slices, got items=%#v missing=%#v", fourRes.Items, fourRes.MissingDropReasons)
+	}
+
+	// Verify JSON encodes empty slices as [] (never null).
+	rawJSON, err := json.Marshal(fourRes)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if !strings.Contains(string(rawJSON), `"items":[]`) || !strings.Contains(string(rawJSON), `"missing_drop_reasons":[]`) {
+		t.Fatalf("expected non-null empty JSON arrays, got: %s", string(rawJSON))
+	}
+}
+
+func TestListFindingsFollowupCheckinBoundary(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	stdRepo := filepath.Join(tmp, "std_repo")
+	lightRepo := filepath.Join(tmp, "light_repo")
+	for _, dir := range []string{home, stdRepo, lightRepo} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Standard profile: max_followups_before_checkin = 2.
+	if _, err := installer.InitRepo(ctx, stdRepo, installer.InitOptions{
+		Profile:      strPtr("standard"),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stdPath := filepath.Join(stdRepo, "docs", "findings.md")
+	if err := os.MkdirAll(filepath.Dir(stdPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exactly at max (2 <= 2): FollowupCheckinRequired == false.
+	atMaxDoc := "# Findings\n\n## Active Branch Steps & Kept Findings\n\n" +
+		"| ID | Triage | Bar | Status | Summary |\n" +
+		"| --- | --- | --- | --- | --- |\n" +
+		"| `FU-1` | Follow-up | Bug | Open | First |\n" +
+		"| `FU-2` | Follow-up | Bug | In progress | Second |\n" +
+		"| `FU-3` | Follow-up | Bug | Closed | Already closed |\n"
+	if err := os.WriteFile(stdPath, []byte(atMaxDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resAtMax, err := ListFindings(ctx, stdRepo, ListOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resAtMax.OpenFollowupCount != 2 || resAtMax.MaxFollowupsBeforeCheckin != 2 || resAtMax.FollowupCheckinRequired {
+		t.Fatalf("at max boundary: got open_followup=%d max=%d required=%v",
+			resAtMax.OpenFollowupCount, resAtMax.MaxFollowupsBeforeCheckin, resAtMax.FollowupCheckinRequired)
+	}
+
+	// Above max (3 > 2): FollowupCheckinRequired == true (even when StatusFilter filters them out of Items).
+	aboveMaxDoc := atMaxDoc + "| `FU-4` | Follow-up | Bug | Open | Third triggers checkin |\n"
+	if err := os.WriteFile(stdPath, []byte(aboveMaxDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resAbove, err := ListFindings(ctx, stdRepo, ListOptions{StatusFilter: "closed", HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resAbove.OpenFollowupCount != 3 || !resAbove.FollowupCheckinRequired {
+		t.Fatalf("above max boundary: got open_followup=%d required=%v",
+			resAbove.OpenFollowupCount, resAbove.FollowupCheckinRequired)
+	}
+	if len(resAbove.Items) != 1 || resAbove.Items[0].ID != "FU-3" {
+		t.Fatalf("closed filter items mismatch: %+v", resAbove.Items)
+	}
+
+	// Light profile: max_followups_before_checkin == 0 disables checkin threshold even with 3 open follow-ups.
+	if _, err := installer.InitRepo(ctx, lightRepo, installer.InitOptions{
+		Profile:      strPtr("light"),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lightPath := filepath.Join(lightRepo, "docs", "findings.md")
+	if err := os.MkdirAll(filepath.Dir(lightPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lightPath, []byte(aboveMaxDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resZeroMax, err := ListFindings(ctx, lightRepo, ListOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resZeroMax.OpenFollowupCount != 3 || resZeroMax.MaxFollowupsBeforeCheckin != 0 || resZeroMax.FollowupCheckinRequired {
+		t.Fatalf("max==0 boundary: got open_followup=%d max=%d required=%v",
+			resZeroMax.OpenFollowupCount, resZeroMax.MaxFollowupsBeforeCheckin, resZeroMax.FollowupCheckinRequired)
+	}
+}
+
+func TestListFindingsDirModeDisabledMissingAndConfigMatrixModes(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Per-branch directory mode: reads active branch slug file (both Kept & Dropped sections) and handles missing branch file cleanly.
+	dirRepo := filepath.Join(tmp, "dir_repo")
+	if err := os.MkdirAll(dirRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, dirRepo, installer.InitOptions{
+		DocsFindings: strPtr("docs/findings"),
+		Timezone:     strPtr("UTC"),
+		ClockFormat:  strPtr("24h"),
+		ScaffoldDocs: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, dirRepo, "feat/billing/list_v1")
+
+	if _, err := RecordFinding(ctx, dirRepo, RecordOptions{
+		FindingID: "PB-1",
+		Status:    "Open",
+		Summary:   "Active per-branch bug",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DropFinding(ctx, dirRepo, DropOptions{
+		FindingID: "PB-2",
+		Reason:    "Covered by existing guard",
+		HomeDir:   home,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	dirRes, err := ListFindings(ctx, dirRepo, ListOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListFindings dir-mode: %v", err)
+	}
+	if dirRes.StorageMode != "per_branch_dir" || !dirRes.Exists || dirRes.File != "docs/findings/feat-billing-list_v1.md" || dirRes.Branch != "feat/billing/list_v1" {
+		t.Fatalf("unexpected dirRes metadata: %+v", dirRes)
+	}
+	if dirRes.TotalCount != 2 || dirRes.OpenCount != 1 || dirRes.DroppedCount != 1 || len(dirRes.MissingDropReasons) != 0 {
+		t.Fatalf("unexpected dirRes counts: %+v", dirRes)
+	}
+
+	// Explicit --branch pointing to an uncreated per-branch file returns Exists=false, empty list, nil error.
+	missingDirRes, err := ListFindings(ctx, dirRepo, ListOptions{
+		Branch:  strPtr("chore/no-file-yet"),
+		HomeDir: home,
+	})
+	if err != nil {
+		t.Fatalf("ListFindings missing dir-mode branch: %v", err)
+	}
+	if missingDirRes.StorageMode != "per_branch_dir" || missingDirRes.Exists || missingDirRes.File != "docs/findings/chore-no-file-yet.md" || len(missingDirRes.Items) != 0 {
+		t.Fatalf("unexpected missingDirRes: %+v", missingDirRes)
+	}
+
+	// 2. Light profile with empty docs.findings = "" returns StorageMode="disabled" cleanly.
+	disabledRepo := filepath.Join(tmp, "disabled_repo")
+	if err := os.MkdirAll(disabledRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, disabledRepo, installer.InitOptions{
+		Profile:      strPtr("light"),
+		DocsFindings: strPtr(""),
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	disRes, err := ListFindings(ctx, disabledRepo, ListOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListFindings disabled: %v", err)
+	}
+	if disRes.Mode != config.ModeProject || disRes.StorageMode != "disabled" || disRes.Exists || disRes.FollowupCheckinRequired || len(disRes.Items) != 0 || disRes.Items == nil {
+		t.Fatalf("unexpected disRes: %+v", disRes)
+	}
+
+	// 3. Missing single-file ledger returns Exists=false, empty list, nil error.
+	missingSingleRepo := filepath.Join(tmp, "missing_single_repo")
+	if err := os.MkdirAll(missingSingleRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, missingSingleRepo, installer.InitOptions{
+		ScaffoldDocs: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	missRes, err := ListFindings(ctx, missingSingleRepo, ListOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListFindings missing single-file: %v", err)
+	}
+	if missRes.Mode != config.ModeProject || missRes.StorageMode != "single_file" || missRes.Exists || missRes.File != "docs/findings.md" || len(missRes.Items) != 0 {
+		t.Fatalf("unexpected missRes: %+v", missRes)
+	}
+
+	// 4. Global Mode (chat): returns empty list and never touches repo.
+	globalRepo := filepath.Join(tmp, "global_repo")
+	if err := os.MkdirAll(globalRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chatRes, err := ListFindings(ctx, globalRepo, ListOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListFindings global chat: %v", err)
+	}
+	if chatRes.Mode != config.ModeGlobal || chatRes.StateMode != "chat" || chatRes.StorageMode != "chat" || chatRes.Exists || len(chatRes.Items) != 0 {
+		t.Fatalf("unexpected chatRes: %+v", chatRes)
+	}
+	if entries, _ := os.ReadDir(globalRepo); len(entries) != 0 {
+		t.Fatalf("global chat touched repo: %v", entries)
+	}
+
+	// 5. Global Mode (external): missing file => Exists=false; existing external file => parsed cleanly; repo untouched.
+	extHome := filepath.Join(tmp, "ext_home")
+	if err := os.MkdirAll(extHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUserConfigForTest(t, extHome, func(o *config.UserConfigInitOptions) {
+		o.StateMode = "external"
+		o.Timezone = "UTC"
+		o.ClockFormat = "24h"
+	})
+	extEmpty, err := ListFindings(ctx, globalRepo, ListOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatalf("ListFindings external missing: %v", err)
+	}
+	if extEmpty.Mode != config.ModeGlobal || extEmpty.StateMode != "external" || extEmpty.StorageMode != "single_file" || extEmpty.Exists || len(extEmpty.Items) != 0 {
+		t.Fatalf("unexpected extEmpty: %+v", extEmpty)
+	}
+
+	if _, err := RecordFinding(ctx, globalRepo, RecordOptions{
+		FindingID: "EXT-1",
+		Status:    "Open",
+		Summary:   "External open item",
+		Branch:    strPtr("feat/ext"),
+		HomeDir:   extHome,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DropFinding(ctx, globalRepo, DropOptions{
+		FindingID: "EXT-2",
+		Reason:    "External drop reason",
+		Branch:    strPtr("feat/ext"),
+		HomeDir:   extHome,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	extPop, err := ListFindings(ctx, globalRepo, ListOptions{HomeDir: extHome})
+	if err != nil {
+		t.Fatalf("ListFindings external populated: %v", err)
+	}
+	if !extPop.Exists || extPop.TotalCount != 2 || extPop.OpenCount != 1 || extPop.DroppedCount != 1 {
+		t.Fatalf("unexpected extPop: %+v", extPop)
+	}
+	if entries, _ := os.ReadDir(globalRepo); len(entries) != 0 {
+		t.Fatalf("global external touched repo: %v", entries)
+	}
+
+	// 6. Excluded mode: returns excluded metadata, empty items, FollowupCheckinRequired=false, never touches repo.
+	exclHome := filepath.Join(tmp, "excl_home")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUserConfigForTest(t, exclHome, func(o *config.UserConfigInitOptions) {
+		o.ExcludePaths = []string{globalRepo}
+	})
+	exclRes, err := ListFindings(ctx, globalRepo, ListOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatalf("ListFindings excluded: %v", err)
+	}
+	if exclRes.Mode != config.ModeExcluded || exclRes.StateMode != "excluded" || exclRes.StorageMode != "excluded" || exclRes.Exists || exclRes.FollowupCheckinRequired || len(exclRes.Items) != 0 {
+		t.Fatalf("unexpected exclRes: %+v", exclRes)
+	}
+	if entries, _ := os.ReadDir(globalRepo); len(entries) != 0 {
+		t.Fatalf("excluded mode touched repo: %v", entries)
+	}
+}
+
+func TestListFindingsSymlinkAndJunctionRefusal(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Simulated junction refusal works on all OSes (including Windows without admin).
+	juncRepo := filepath.Join(tmp, "junc_list_repo")
+	if err := os.MkdirAll(juncRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, juncRepo, installer.InitOptions{ScaffoldDocs: true}); err != nil {
+		t.Fatal(err)
+	}
+	juncFindings, err := fsutil.ResolvePathStrictCycles(filepath.Join(juncRepo, "docs", "findings.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLinkFn := isSymlinkOrJunction
+	isSymlinkOrJunction = func(p string) (bool, error) {
+		if equalCleanPath(p, juncFindings) {
+			return true, nil
+		}
+		return origLinkFn(p)
+	}
+	_, err = ListFindings(ctx, juncRepo, ListOptions{HomeDir: home})
+	isSymlinkOrJunction = origLinkFn
+	var ce *config.ConfigError
+	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected ConfigError(ErrSymlinkOrJunction) for junction, got %v", err)
+	}
+
+	// 2. Unix symlinked docs/findings.md (both existing target and dangling target) refused in Project Mode.
+	symRepo := filepath.Join(tmp, "sym_list_repo")
+	if err := os.MkdirAll(symRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, symRepo, installer.InitOptions{ScaffoldDocs: true}); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(tmp, "outside_list_findings.md")
+	if err := os.WriteFile(outside, []byte("# Outside\n\n## Kept Findings\n\n| ID | Status | Summary |\n| --- | --- | --- |\n| `X1` | Open | Secret |\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	findingsFile := filepath.Join(symRepo, "docs", "findings.md")
+	if err := os.Remove(findingsFile); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, outside, findingsFile)
+
+	_, err = ListFindings(ctx, symRepo, ListOptions{HomeDir: home})
+	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected ConfigError(ErrSymlinkOrJunction) for symlinked findings.md, got %v", err)
+	}
+
+	// Dangling symlink must also be refused rather than silently treated as Exists=false.
+	if err := os.Remove(findingsFile); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, filepath.Join(tmp, "does_not_exist.md"), findingsFile)
+	_, err = ListFindings(ctx, symRepo, ListOptions{HomeDir: home})
+	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected ConfigError(ErrSymlinkOrJunction) for dangling symlink, got %v", err)
+	}
+
+	// 3. Global external mode refuses symlinked ancestor directory (`stewardkit`) and symlinked leaf `findings.md`.
+	extRepo := filepath.Join(tmp, "ext_sym_repo")
+	outsideExtDir := filepath.Join(tmp, "outside_ext_dir")
+	for _, d := range []string{extRepo, outsideExtDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symHomeAncestor := filepath.Join(tmp, "sym_ext_ancestor_home")
+	if err := os.MkdirAll(symHomeAncestor, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUserConfigForTest(t, symHomeAncestor, func(o *config.UserConfigInitOptions) {
+		o.StateMode = "external"
+	})
+	baseAnc, err := config.ExternalStateBase(config.ResolveOptions{HomeDir: symHomeAncestor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(baseAnc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, outsideExtDir, filepath.Join(baseAnc, "stewardkit"))
+
+	var fe *FindingsError
+	_, err = ListFindings(ctx, extRepo, ListOptions{HomeDir: symHomeAncestor})
+	if !errors.As(err, &fe) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected FindingsError(ErrSymlinkOrJunction) for symlinked external ancestor, got %v", err)
+	}
+
+	symHomeLeaf := filepath.Join(tmp, "sym_ext_leaf_home")
+	if err := os.MkdirAll(symHomeLeaf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUserConfigForTest(t, symHomeLeaf, func(o *config.UserConfigInitOptions) {
+		o.StateMode = "external"
+	})
+	extDir, err := config.ExternalStateDir(extRepo, config.ResolveOptions{HomeDir: symHomeLeaf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, outside, filepath.Join(extDir, "findings.md"))
+	_, err = ListFindings(ctx, extRepo, ListOptions{HomeDir: symHomeLeaf})
+	if !errors.As(err, &fe) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected FindingsError(ErrSymlinkOrJunction) for symlinked external findings.md, got %v", err)
+	}
+}

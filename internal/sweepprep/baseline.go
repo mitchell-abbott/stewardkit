@@ -130,7 +130,10 @@ type BaselineSweepJSONPayload struct {
 // `stewardkit sweep-prep --baseline --json`.
 func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 	checksOut := make([]checks.CheckResult, len(r.Checks))
-	copy(checksOut, r.Checks)
+	for i, c := range r.Checks {
+		c.Detail = prescreens.RedactSecretsInText(c.Detail)
+		checksOut[i] = c
+	}
 
 	chunksOut := make([]BaselineChunkJSON, len(r.Chunks))
 	for i, ch := range r.Chunks {

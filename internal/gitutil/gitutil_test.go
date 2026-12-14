@@ -755,3 +755,97 @@ func TestBlockedStagedGlobUnclosedBracketStressLinear(t *testing.T) {
 		t.Fatalf("MatchBlockedStagedGlobs(unclosed bracket stress) took %v, expected < 250ms", elapsed)
 	}
 }
+
+func TestBlockedGlobMatcherReuseParity(t *testing.T) {
+	t.Parallel()
+
+	// nil, zero-value, and empty/blank matchers always return false.
+	var nilMatcher *BlockedGlobMatcher
+	if nilMatcher.Match(".env") {
+		t.Fatal("nil BlockedGlobMatcher.Match(.env) = true, want false")
+	}
+	if (&BlockedGlobMatcher{}).Match(".env") {
+		t.Fatal("zero BlockedGlobMatcher.Match(.env) = true, want false")
+	}
+	for _, emptyPats := range [][]string{nil, {}, {"", "   ", "!", "!   "}} {
+		m := CompileBlockedStagedGlobs(emptyPats)
+		if m.Match(".env") {
+			t.Fatalf("CompileBlockedStagedGlobs(%v).Match(.env) = true, want false", emptyPats)
+		}
+	}
+
+	patterns := []string{
+		".env",
+		".env.*",
+		"!.env.example",
+		`secrets\*.env`,
+		"a/**/*.key",
+		"build/",
+		"/root-only.pem",
+		"secret[0-9].txt",
+		"!secret[!2].txt",
+		"file[]a].txt",
+		"!file[!]a].txt",
+	}
+
+	cases := []struct {
+		path string
+		want bool
+	}{
+		// Varying depths (deep -> shallow -> deep) exercise DP buffer reuse.
+		{path: "a/b/c/d/e/prod.key", want: true},
+		{path: ".env", want: true},
+		{path: ".env.local", want: true},
+		{path: "sub/.env.prod", want: true},
+		{path: ".env.example", want: false},
+		{path: "sub/.env.example", want: false},
+		{path: `secrets\prod.env`, want: true},
+		{path: `sub\secrets\prod.env`, want: false},
+		{path: `a\b\c\deep.KEY`, want: true},
+		{path: "a/direct.key", want: true},
+		{path: "x/build/output.bin", want: true},
+		{path: "build", want: false},
+		{path: "root-only.pem", want: true},
+		{path: "nested/root-only.pem", want: false},
+		{path: "secret2.txt", want: true},
+		{path: "secret3.txt", want: false},
+		{path: "file].txt", want: true},
+		{path: "filea.txt", want: true},
+		{path: "filez.txt", want: false},
+		{path: "README.md", want: false},
+		{path: "", want: false},
+		{path: ".", want: false},
+	}
+
+	matcher := CompileBlockedStagedGlobs(patterns)
+	allPaths := make([]string, 0, len(cases))
+	var wantBlocked []string
+	for _, tc := range cases {
+		allPaths = append(allPaths, tc.path)
+		if tc.want {
+			wantBlocked = append(wantBlocked, tc.path)
+		}
+	}
+
+	// Run multiple passes (forward and reverse) on the same matcher instance to
+	// verify buffer reuse never leaks state across calls and matches
+	// MatchesBlockedStagedGlob identically.
+	for pass := range 3 {
+		for idx := range cases {
+			tc := cases[idx]
+			if pass%2 == 1 {
+				tc = cases[len(cases)-1-idx]
+			}
+			got := matcher.Match(tc.path)
+			ref := MatchesBlockedStagedGlob(tc.path, patterns)
+			if got != tc.want || got != ref {
+				t.Fatalf("pass %d path %q: matcher.Match=%v, MatchesBlockedStagedGlob=%v, want=%v",
+					pass, tc.path, got, ref, tc.want)
+			}
+		}
+	}
+
+	if gotBatch := MatchBlockedStagedGlobs(allPaths, patterns); !slices.Equal(gotBatch, wantBlocked) {
+		t.Fatalf("MatchBlockedStagedGlobs() = %v, want %v", gotBatch, wantBlocked)
+	}
+}

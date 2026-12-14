@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
 )
 
@@ -22,6 +23,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	var (
 		baseFlag       string
 		baseline       bool
+		preCommit      bool
 		maxBytesFlag   int
 		prevSHAFlag    string
 		allowProtected bool
@@ -46,6 +48,12 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			flags := cmd.Flags()
 			if flags.Changed("max-bytes") && !baseline {
 				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "--max-bytes requires --baseline"}, asJSON)
+			}
+			if preCommit && baseline {
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --pre-commit with --baseline"}, asJSON)
+			}
+			if preCommit && flags.Changed("prev-sha") {
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --pre-commit with --prev-sha"}, asJSON)
 			}
 			if baseline && flags.Changed("prev-sha") {
 				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --prev-sha"}, asJSON)
@@ -123,7 +131,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 
 				bRows := make([][3]string, 0, len(bReport.Checks)+len(bReport.Chunks)+8)
 				for _, c := range bReport.Checks {
-					bRows = append(bRows, [3]string{c.Status, c.Name, c.Detail})
+					bRows = append(bRows, [3]string{c.Status, c.Name, prescreens.RedactSecretsInText(c.Detail)})
 				}
 				bRows = append(bRows,
 					[3]string{"INFO", "branch", fmt.Sprintf("%s (%s mode, baseline)", bReport.Branch, bReport.Mode)},
@@ -219,6 +227,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				RunTests:          runTests,
 				TestCmd:           testCmdPtr,
 				TestTimeout:       sweepprep.Int(testTimeout),
+				PreCommit:         preCommit,
 			})
 			if err != nil {
 				return a.emitError("sweep-prep", err, asJSON)
@@ -236,7 +245,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 
 			rows := make([][3]string, 0, len(report.Checks)+12)
 			for _, c := range report.Checks {
-				rows = append(rows, [3]string{c.Status, c.Name, c.Detail})
+				rows = append(rows, [3]string{c.Status, c.Name, prescreens.RedactSecretsInText(c.Detail)})
 			}
 
 			changesDetail := fmt.Sprintf(
@@ -253,10 +262,23 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				bundleDetail = *report.BundlePath
 			}
 
+			branchDetail := fmt.Sprintf("%s (%s mode)", report.Branch, report.Mode)
+			if report.PreCommit {
+				branchDetail = fmt.Sprintf("%s (%s mode, pre-commit)", report.Branch, report.Mode)
+			}
+			baseSHALabel := shortSHA(report.BaseSHA)
+			if baseSHALabel == "" {
+				baseSHALabel = "unborn"
+			}
+			headSHALabel := shortSHA(report.HeadSHA)
+			if headSHALabel == "" {
+				headSHALabel = "unborn"
+			}
+
 			rows = append(rows,
-				[3]string{"INFO", "branch", fmt.Sprintf("%s (%s mode)", report.Branch, report.Mode)},
-				[3]string{"INFO", "base", fmt.Sprintf("%s (%s)", report.BaseRef, shortSHA(report.BaseSHA))},
-				[3]string{"INFO", "head", shortSHA(report.HeadSHA)},
+				[3]string{"INFO", "branch", branchDetail},
+				[3]string{"INFO", "base", fmt.Sprintf("%s (%s)", report.BaseRef, baseSHALabel)},
+				[3]string{"INFO", "head", headSHALabel},
 			)
 			if report.PrevSHA != nil {
 				rows = append(rows, [3]string{
@@ -266,6 +288,20 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				})
 			}
 			rows = append(rows, [3]string{"INFO", "changes", changesDetail})
+			if report.PreCommit && report.PriorFindings != nil {
+				pf := report.PriorFindings
+				pfDetail := fmt.Sprintf(
+					"open=%d closed=%d followup=%d dropped=%d",
+					pf.OpenCount,
+					pf.ClosedCount,
+					pf.OpenFollowupCount,
+					pf.DroppedCount,
+				)
+				if pf.StorageMode != "" {
+					pfDetail += fmt.Sprintf(" (%s)", pf.StorageMode)
+				}
+				rows = append(rows, [3]string{"INFO", "prior_findings", pfDetail})
+			}
 
 			if !report.SecurityAuditEnabled {
 				rows = append(rows, [3]string{"INFO", "security", "disabled (bar.security_audit = false)"})
@@ -361,6 +397,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&baseline, "baseline", false, "Partition tracked non-exempt files into deterministic subsystem chunks for a baseline whole-repo sweep.")
+	cmd.Flags().BoolVar(&preCommit, "pre-commit", false, "Bundle uncommitted working-tree and staged changes (plus prior findings regression checklist) for Round 2+ pre-commit fix-verification triage.")
 	cmd.Flags().IntVar(&maxBytesFlag, "max-bytes", 0, "Maximum byte budget per baseline chunk (requires --baseline; default: 100000).")
 	cmd.Flags().StringVar(&prevSHAFlag, "prev-sha", "", "Previous checkpoint commit ref to compute an incremental fix diff (<prev-sha>..HEAD).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
