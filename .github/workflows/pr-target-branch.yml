@@ -24,7 +24,6 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        if: ${{ hashFiles('go.mod') != '' && hashFiles('tools/check-pr-target/main.go') != '' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -46,24 +45,13 @@ jobs:
           timeout 120 gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" > "$PR_FILES_JSON"
 
           set +e
-          if [ -f go.mod ] && [ -f tools/check-pr-target/main.go ]; then
-            OUTPUT="$(go run ./tools/check-pr-target \
-              --base-ref="$BASE_REF" \
-              --head-ref="$HEAD_REF" \
-              --base-repo="$BASE_REPO" \
-              --head-repo="$HEAD_REPO" \
-              --labels-json="$LABELS_JSON" \
-              --files-json-file="$PR_FILES_JSON" 2>&1)"
-          else
-            # Transitional fallback while base.sha is pre-cutover without tools/check-pr-target.
-            OUTPUT="$(python3 scripts/check_pr_target.py \
-              --base-ref="$BASE_REF" \
-              --head-ref="$HEAD_REF" \
-              --base-repo="$BASE_REPO" \
-              --head-repo="$HEAD_REPO" \
-              --labels-json="$LABELS_JSON" \
-              --files-json-file="$PR_FILES_JSON" 2>&1)"
-          fi
+          OUTPUT="$(go run ./tools/check-pr-target \
+            --base-ref="$BASE_REF" \
+            --head-ref="$HEAD_REF" \
+            --base-repo="$BASE_REPO" \
+            --head-repo="$HEAD_REPO" \
+            --labels-json="$LABELS_JSON" \
+            --files-json-file="$PR_FILES_JSON" 2>&1)"
           STATUS=$?
           set -e
 
