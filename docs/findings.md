@@ -6,11 +6,12 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `docs/roadmap-tailored-specialists` | Dec 13, 2026, 11:43 PM CST | In progress — Track 6 roadmap added to `docs/how-it-works.md` & `docs/findings.md` (pending Round 1 frozen review) | Commit roadmap updates, run `stewardkit sweep-prep --base release/next`, clear Round 1 frozen review, and open PR targeting `release/next`. |
+| `docs/roadmap-tailored-specialists` | Dec 13, 2026, 11:43 PM CST | Complete — Round 1 frozen review CLEAN at `350e845` (`0 Bar findings`) | Push `docs/roadmap-tailored-specialists`, open PR targeting `release/next`, await green CI & owner merge. |
 
 ## Active Branch Steps & Kept Findings
 
-- **Step 1 — Branch setup & Track 6 roadmap addition (Dec 13, 2026, 11:43 PM CST):** Branched `docs/roadmap-tailored-specialists` from `release/next` (`0c094a2`), archived merged PR #159 (`chore/remove-python-ci-fallback`) into `## Completed Branches`, and added **Track 6 — On-Demand Hand-Tailored Missing Specialist Generation (`v1.1+` Go)** to `docs/how-it-works.md` and `docs/findings.md`. Pending Round 1 frozen review.
+- **Step 1 — Branch setup & Track 6 roadmap addition (`350e845`, Dec 13, 2026, 11:43 PM CST):** Branched `docs/roadmap-tailored-specialists` from `release/next` (`0c094a2`), archived merged PR #159 (`chore/remove-python-ci-fallback`) into `## Completed Branches`, and added **Track 6 — On-Demand Hand-Tailored Missing Specialist Generation (`v1.1+` Go)** to `docs/how-it-works.md` and `docs/findings.md`.
+- **Step 2 & Step 3 — Round 1 frozen review (`350e845`, Dec 13, 2026, 11:45 PM CST):** Round 1 frozen review returned **CLEAN** (`0 Bar findings`, `0` dropped items). Ready to push and open PR targeting `release/next`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
