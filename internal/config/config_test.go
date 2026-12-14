@@ -371,6 +371,71 @@ func TestGlobalAndExcludedModesAndUserConfigPrecedence(t *testing.T) {
 		t.Errorf("Excluded Mode GitContext = %+v, want &{IsGitRepo:false InferredDefaultBranch:main}", eRes.GitContext)
 	}
 
+	t.Run("ModeExcluded ignores invalid, symlinked, and locked local config", func(t *testing.T) {
+		t.Parallel()
+		// 2a. Invalid TOML in .stewardkit.local.toml must never be parsed in Excluded Mode.
+		invalidDir := filepath.Join(excludedDir, "invalid-local")
+		if err := os.MkdirAll(invalidDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(invalidDir, config.LocalConfigFilename), []byte("this is = [broken toml\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resInvalid, err := config.ResolveWithSources(ctx, invalidDir, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("Excluded mode with invalid local config failed: %v", err)
+		}
+		if resInvalid.Config.Mode != config.ModeExcluded || len(resInvalid.Config.LocalOverrides) != 0 {
+			t.Errorf("invalid local in excluded dir: mode=%q localOverrides=%v, want excluded and empty",
+				resInvalid.Config.Mode, resInvalid.Config.LocalOverrides)
+		}
+
+		// 2b. Symlinked .stewardkit.local.toml pointing outside must not trigger symlink error.
+		symDir := filepath.Join(excludedDir, "symlink-local")
+		if err := os.MkdirAll(symDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideLocal := filepath.Join(t.TempDir(), "outside.toml")
+		if err := os.WriteFile(outsideLocal, []byte("[stewardkit]\norchestration_mode = \"subagents\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideLocal, filepath.Join(symDir, config.LocalConfigFilename)); err == nil {
+			resSym, err := config.ResolveWithSources(ctx, symDir, config.LoadOptions{HomeDir: home})
+			if err != nil {
+				t.Fatalf("Excluded mode with symlinked local config failed: %v", err)
+			}
+			if resSym.Config.Mode != config.ModeExcluded || len(resSym.Config.LocalOverrides) != 0 {
+				t.Errorf("symlinked local in excluded dir: mode=%q localOverrides=%v, want excluded and empty",
+					resSym.Config.Mode, resSym.Config.LocalOverrides)
+			}
+		}
+
+		// 2c. Unreadable (chmod 0000) .stewardkit.local.toml must not fail when excluded.
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			lockedDir := filepath.Join(excludedDir, "locked-local")
+			if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			lockedFile := filepath.Join(lockedDir, config.LocalConfigFilename)
+			if err := os.WriteFile(lockedFile, []byte("[stewardkit]\norchestration_mode = \"subagents\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(lockedFile, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(lockedFile, 0o644) })
+
+			resLocked, err := config.ResolveWithSources(ctx, lockedDir, config.LoadOptions{HomeDir: home})
+			if err != nil {
+				t.Fatalf("Excluded mode with unreadable local config failed: %v", err)
+			}
+			if resLocked.Config.Mode != config.ModeExcluded || len(resLocked.Config.LocalOverrides) != 0 {
+				t.Errorf("locked local in excluded dir: mode=%q localOverrides=%v, want excluded and empty",
+					resLocked.Config.Mode, resLocked.Config.LocalOverrides)
+			}
+		}
+	})
+
 	// 3. Project Mode: user config NEVER weakens profile, require_specialist_skills, bar.security_audit, bar.performance_audit,
 	//    and only fills the 7 allowlisted keys where omitted in shared .stewardkit.toml.
 	projectTOML := `

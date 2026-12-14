@@ -10,17 +10,17 @@ import (
 
 // All package-level regexes use Go's linear-time RE2 engine and are compiled once.
 var (
-	jsTestFileRE        = regexp.MustCompile(`\.(?:test|spec)\.(?:js|mjs|cjs|ts|tsx)$`)
+	jsTestFileRE        = regexp.MustCompile(`\.(?:test|spec)\.(?:js|jsx|mjs|cjs|ts|tsx|mts|cts)$`)
 	rustTestFilenameRE  = regexp.MustCompile(`(?:^test_.*|_tests?)\.rs$`)
 	rustTestAttrRE      = regexp.MustCompile(`#\[\s*(?:test\s*\]|cfg\(\s*test\s*\)|[A-Za-z0-9_:]*(?:::test)\s*(?:\(|\])|(?:[A-Za-z0-9_:]*::)?(?:rstest|test_case|wasm_bindgen_test)\s*(?:\(|\]))`)
 	javaTestFileRE      = regexp.MustCompile(`(?:Tests?|TestCase|IT)\.java$`)
-	kotlinTestFileRE    = regexp.MustCompile(`(?:Tests?|Spec)\.kt$`)
+	kotlinTestFileRE    = regexp.MustCompile(`(?:Tests?|TestCase|Spec|IT)\.kt$`)
 	csharpTestFileRE    = regexp.MustCompile(`Tests?\.cs$`)
 	swiftTestFileRE     = regexp.MustCompile(`Tests?\.swift$`)
 	phpTestFileRE       = regexp.MustCompile(`Tests?\.php$`)
 	zigTestFilenameRE   = regexp.MustCompile(`(?:^test_.*|_test)\.zig$`)
 	zigTestDeclRE       = regexp.MustCompile(`(?m)(?:^|[;{},])\s*test(?:\s+(?:@?"(?:[^"\\]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*))?\s*\{`)
-	cppTestFileRE       = regexp.MustCompile(`(?:^test_.*|_test|Tests?)\.(?:c|cc|cpp|cxx)$`)
+	cppTestFileRE       = regexp.MustCompile(`(?:^test_.*|_tests?|Tests?)\.(?:c|cc|cpp|cxx)$`)
 	scalaTestFileRE     = regexp.MustCompile(`(?:Spec|Tests?|Suite)\.scala$`)
 	rubyTestFileRE      = regexp.MustCompile(`(?:^test_.*|_spec|_test)\.rb$`)
 	luaTestFileRE       = regexp.MustCompile(`(?:^test_.*|_spec|_test)\.lua$`)
@@ -43,6 +43,7 @@ var (
 			`|(?:^runtests|_test)\.jl` +
 			`|(?:Test|Spec)\.groovy` +
 			`|\.t\.sol` +
+			`|(?:^test_.*|_test)\.gd` +
 			`)$`,
 	)
 )

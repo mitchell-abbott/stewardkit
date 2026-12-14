@@ -697,6 +697,24 @@ func TestInferDomainsAndOrchestrationModeMatrix(t *testing.T) {
 			t.Errorf("mode=%s require=%v: PauseRequired=%v, want %v", tc.mode, tc.require, routing.PauseRequired, tc.wantPause)
 		}
 	}
+
+	t.Run("mts and cts source files match backend domain", func(t *testing.T) {
+		mtsPaths := []string{"src/server.mts", "src/worker.cts"}
+		got := InferDomainsFromPaths(mtsPaths, InferDomainsOptions{})
+		var backendDom *InferredDomain
+		for i := range got {
+			if got[i].Domain == "backend" {
+				backendDom = &got[i]
+				break
+			}
+		}
+		if backendDom == nil {
+			t.Fatalf("InferDomainsFromPaths(%v) missing backend domain: %+v", mtsPaths, got)
+		}
+		if !reflect.DeepEqual(backendDom.Files, mtsPaths) {
+			t.Errorf("backend Files = %v, want %v", backendDom.Files, mtsPaths)
+		}
+	})
 }
 
 func TestMatchSkillsFromDiffEndToEndAndAuditToggles(t *testing.T) {

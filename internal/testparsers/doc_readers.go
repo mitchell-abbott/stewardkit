@@ -89,6 +89,7 @@ type DocReaderLangSpec struct {
 	CommentStyle        string
 	ReadAPIRE           *regexp.Regexp
 	FindReadAPI         func(maskedLine string) (start, end int, ok bool)
+	findAllReadAPI      func(maskedLine string) [][2]int
 	TempAnchorRE        *regexp.Regexp
 	CaseInsensitive     bool
 	NestedBlockComments bool
@@ -109,22 +110,70 @@ func (s DocReaderLangSpec) findReadAPI(maskedLine string) (int, int, bool) {
 	return loc[0], loc[1], true
 }
 
-func findPHPReadAPI(maskedLine string) (int, int, bool) {
+func (s DocReaderLangSpec) findAllReadAPIs(maskedLine string) [][2]int {
+	if s.findAllReadAPI != nil {
+		return s.findAllReadAPI(maskedLine)
+	}
+	if s.FindReadAPI != nil {
+		var spans [][2]int
+		offset := 0
+		for offset < len(maskedLine) {
+			relStart, relEnd, ok := s.FindReadAPI(maskedLine[offset:])
+			if !ok {
+				break
+			}
+			start := offset + relStart
+			end := offset + relEnd
+			spans = append(spans, [2]int{start, end})
+			if end <= start {
+				offset = start + 1
+			} else {
+				offset = end
+			}
+		}
+		return spans
+	}
+	if s.ReadAPIRE == nil {
+		return nil
+	}
+	locs := s.ReadAPIRE.FindAllStringIndex(maskedLine, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	spans := make([][2]int, len(locs))
+	for i, loc := range locs {
+		spans[i] = [2]int{loc[0], loc[1]}
+	}
+	return spans
+}
+
+func findAllPHPReadAPIs(maskedLine string) [][2]int {
+	var spans [][2]int
 	for _, loc := range phpReadAPIRE.FindAllStringIndex(maskedLine, -1) {
 		start, end := loc[0], loc[1]
 		if start > 0 && (maskedLine[start-1] == '$' || maskedLine[start-1] == '>') {
 			continue
 		}
-		return start, end, true
+		spans = append(spans, [2]int{start, end})
 	}
-	return 0, 0, false
+	return spans
 }
 
-func findPerlReadAPI(maskedLine string) (int, int, bool) {
+func findPHPReadAPI(maskedLine string) (int, int, bool) {
+	spans := findAllPHPReadAPIs(maskedLine)
+	if len(spans) == 0 {
+		return 0, 0, false
+	}
+	return spans[0][0], spans[0][1], true
+}
+
+func findAllPerlReadAPIs(maskedLine string) [][2]int {
+	var spans [][2]int
 	for _, loc := range perlReadAPIRE.FindAllStringIndex(maskedLine, -1) {
 		start, end := loc[0], loc[1]
 		if strings.HasPrefix(maskedLine[start:], "Path::Tiny->") {
-			return start, end, true
+			spans = append(spans, [2]int{start, end})
+			continue
 		}
 		if start > 0 {
 			switch maskedLine[start-1] {
@@ -132,36 +181,54 @@ func findPerlReadAPI(maskedLine string) (int, int, bool) {
 				continue
 			}
 		}
-		return start, end, true
+		spans = append(spans, [2]int{start, end})
 	}
-	return 0, 0, false
+	return spans
 }
 
-func findPowerShellReadAPI(maskedLine string) (int, int, bool) {
+func findPerlReadAPI(maskedLine string) (int, int, bool) {
+	spans := findAllPerlReadAPIs(maskedLine)
+	if len(spans) == 0 {
+		return 0, 0, false
+	}
+	return spans[0][0], spans[0][1], true
+}
+
+func findAllPowerShellReadAPIs(maskedLine string) [][2]int {
 	n := len(maskedLine)
+	var spans [][2]int
 	for _, loc := range psReadAPIRE.FindAllStringSubmatchIndex(maskedLine, -1) {
 		mStart, mEnd := loc[0], loc[1]
 		switch {
 		case loc[2] >= 0:
 			// Group 1: cmdlets / File::Read* with (?<![$.-])
 			if mStart == 0 || (maskedLine[mStart-1] != '$' && maskedLine[mStart-1] != '.' && maskedLine[mStart-1] != '-') {
-				return mStart, mEnd, true
+				spans = append(spans, [2]int{mStart, mEnd})
 			}
 		case loc[4] >= 0:
 			// Group 2: [(System.)?IO.File]::Read*
-			return mStart, mEnd, true
+			spans = append(spans, [2]int{mStart, mEnd})
 		case loc[6] >= 0:
 			// Group 3: (?:^|[;|&({=])\s*(?:gc|cat|type)\s+ with (?!=)
 			if mEnd == n || maskedLine[mEnd] != '=' {
-				return mStart, mEnd, true
+				spans = append(spans, [2]int{mStart, mEnd})
 			}
 		}
 	}
-	return 0, 0, false
+	return spans
 }
 
-func findSQLCopyFrom(maskedLine string) (int, int, bool) {
+func findPowerShellReadAPI(maskedLine string) (int, int, bool) {
+	spans := findAllPowerShellReadAPIs(maskedLine)
+	if len(spans) == 0 {
+		return 0, 0, false
+	}
+	return spans[0][0], spans[0][1], true
+}
+
+func findAllSQLCopyFrom(maskedLine string) [][2]int {
 	copyStart := -1
+	var spans [][2]int
 	for _, loc := range sqlCopyTokenRE.FindAllStringIndex(maskedLine, -1) {
 		s, e := loc[0], loc[1]
 		tok := maskedLine[s:e]
@@ -175,22 +242,53 @@ func findSQLCopyFrom(maskedLine string) (int, int, bool) {
 		}
 		// FROM
 		if copyStart >= 0 {
-			return copyStart, e, true
+			spans = append(spans, [2]int{copyStart, e})
+			copyStart = -1
 		}
 	}
-	return 0, 0, false
+	return spans
+}
+
+func findAllSQLReadAPIs(maskedLine string) [][2]int {
+	simpleLocs := sqlSimpleReadAPIRE.FindAllStringIndex(maskedLine, -1)
+	copySpans := findAllSQLCopyFrom(maskedLine)
+	if len(simpleLocs) == 0 {
+		return copySpans
+	}
+	if len(copySpans) == 0 {
+		spans := make([][2]int, len(simpleLocs))
+		for i, loc := range simpleLocs {
+			spans[i] = [2]int{loc[0], loc[1]}
+		}
+		return spans
+	}
+	// Merge two already-sorted span lists in linear time.
+	out := make([][2]int, 0, len(simpleLocs)+len(copySpans))
+	i, j := 0, 0
+	for i < len(simpleLocs) && j < len(copySpans) {
+		if simpleLocs[i][0] <= copySpans[j][0] {
+			out = append(out, [2]int{simpleLocs[i][0], simpleLocs[i][1]})
+			i++
+		} else {
+			out = append(out, copySpans[j])
+			j++
+		}
+	}
+	for ; i < len(simpleLocs); i++ {
+		out = append(out, [2]int{simpleLocs[i][0], simpleLocs[i][1]})
+	}
+	for ; j < len(copySpans); j++ {
+		out = append(out, copySpans[j])
+	}
+	return out
 }
 
 func findSQLReadAPI(maskedLine string) (int, int, bool) {
-	simpleLoc := sqlSimpleReadAPIRE.FindStringIndex(maskedLine)
-	copyStart, copyEnd, copyOK := findSQLCopyFrom(maskedLine)
-	if simpleLoc != nil && (!copyOK || simpleLoc[0] <= copyStart) {
-		return simpleLoc[0], simpleLoc[1], true
+	spans := findAllSQLReadAPIs(maskedLine)
+	if len(spans) == 0 {
+		return 0, 0, false
 	}
-	if copyOK {
-		return copyStart, copyEnd, true
-	}
-	return 0, 0, false
+	return spans[0][0], spans[0][1], true
 }
 
 // LooksLikeDocRef reports whether value points to a repository Markdown doc
@@ -1531,6 +1629,58 @@ func extractInterpolationExprs(s string) []string {
 	return exprs
 }
 
+// lastTempMatchOffset returns the highest byte offset in text where a temp path,
+// temp anchor, or temp variable starts, -1 if none exists, or -2 if an interpolated
+// string literal contains a temp reference (signaling exact per-call evaluation).
+func lastTempMatchOffset(text, maskedText string, spec DocReaderLangSpec, tempVars map[string]bool) int {
+	if strings.ContainsRune(text, '$') || strings.Contains(text, "#{") || strings.Contains(text, `\(`) {
+		for _, quotedVal := range extractQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings) {
+			if !strings.ContainsRune(quotedVal, '$') &&
+				!strings.Contains(quotedVal, "#{") &&
+				!strings.Contains(quotedVal, `\(`) {
+				continue
+			}
+			for _, expr := range extractInterpolationExprs(quotedVal) {
+				if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(expr) {
+					return -2
+				}
+				if len(tempVars) > 0 {
+					for _, tok := range identRE.FindAllString(expr, -1) {
+						if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
+							return -2
+						}
+					}
+				}
+			}
+		}
+	}
+	last := -1
+	for _, loc := range universalTempPathRE.FindAllStringIndex(text, -1) {
+		if loc[0] > last {
+			last = loc[0]
+		}
+	}
+	codeText := maskedText
+	if codeText == "" && text != "" {
+		codeText = maskQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings)
+	}
+	if spec.TempAnchorRE != nil {
+		for _, loc := range spec.TempAnchorRE.FindAllStringIndex(codeText, -1) {
+			if loc[0] > last {
+				last = loc[0]
+			}
+		}
+	}
+	if len(tempVars) > 0 {
+		for _, loc := range identRE.FindAllStringIndex(codeText, -1) {
+			if tempVars[normalizeVar(codeText[loc[0]:loc[1]], spec.CaseInsensitive)] && loc[0] > last {
+				last = loc[0]
+			}
+		}
+	}
+	return last
+}
+
 func textUsesTemp(text, maskedText string, spec DocReaderLangSpec, tempVars map[string]bool) bool {
 	if universalTempPathRE.MatchString(text) {
 		return true
@@ -1636,6 +1786,73 @@ func findCallStart(maskedLine string, apiStart, minStart int) int {
 	return pos
 }
 
+const maxReadCallsPerDocReaderStmt = 16
+
+func findStatementEnd(maskedLine string, start int) int {
+	parenDepth := 0
+	bracketDepth := 0
+	braceDepth := 0
+	for i := start; i < len(maskedLine); i++ {
+		switch maskedLine[i] {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case ';':
+			if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+				return i
+			}
+		}
+	}
+	return len(maskedLine)
+}
+
+func scanContinuationStmtEnd(maskedNxt string, parenDepth int) (end int, newParenDepth int, hitSemi bool) {
+	bracketDepth := 0
+	braceDepth := 0
+	for i := 0; i < len(maskedNxt); i++ {
+		switch maskedNxt[i] {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case ';':
+			if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+				return i, 0, true
+			}
+		}
+	}
+	return len(maskedNxt), parenDepth, false
+}
+
 // ScanLexerDocReadersSource scans in-memory source code of a file-I/O test file
 // for repository Markdown doc reads according to spec.
 func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) []DocReaderFinding {
@@ -1670,39 +1887,101 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 		opStart, opEnd, hasAssign := findAssignmentSplitIndex(maskedLine)
 		rawVar, rhs, maskedRHS, hasBinding := extractBinding(line, maskedLine, spec, opStart, opEnd, hasAssign)
 
-		// 1. Check file-reading APIs FIRST against pre-assignment tempVars/docVars
-		//    (and up to 2 continuation lines if parens stay open) so self-shadowing
-		//    like `let doc = read_to_string(doc)` sees the prior binding before Step 2 updates it.
-		if apiStart, _, ok := spec.findReadAPI(maskedLine); ok {
-			minStart := 0
-			if hasAssign && opStart <= apiStart {
-				minStart = opEnd
+		// 1. Check ALL file-reading APIs on the line FIRST against pre-assignment
+		//    tempVars/docVars (and up to 2 continuation lines if parens stay open),
+		//    bounding each call's window to its enclosing statement (stopping at the
+		//    next top-level `;` when parens/brackets/braces are balanced) so
+		//    self-shadowing like `let doc = read_to_string(doc)` sees the prior
+		//    binding and multi-statement lines cannot hide or cross-suppress reads.
+		prevStmtEnd := -1
+		stmtStart := 0
+		sameStmtCalls := 0
+		stmtHasAssign := false
+		stmtOpStart := 0
+		stmtOpEnd := 0
+		stmtLastTemp := -1
+		stmtNonTempDone := false
+		for _, span := range spec.findAllReadAPIs(maskedLine) {
+			apiStart, apiEnd := span[0], span[1]
+			for apiStart < apiEnd && maskedLine[apiStart] == ';' {
+				apiStart++
+			}
+			if apiStart >= len(maskedLine) {
+				continue
+			}
+			var stmtEnd int
+			if prevStmtEnd >= 0 && apiStart < prevStmtEnd {
+				if stmtNonTempDone && len(docVars) == 0 {
+					continue
+				}
+				stmtEnd = prevStmtEnd
+			} else {
+				if prevStmtEnd >= 0 {
+					stmtStart = prevStmtEnd
+					if stmtStart < len(maskedLine) && maskedLine[stmtStart] == ';' {
+						stmtStart++
+					}
+				}
+				stmtEnd = findStatementEnd(maskedLine, apiStart)
+				prevStmtEnd = stmtEnd
+				sameStmtCalls = 0
+				stmtNonTempDone = false
+				stmtOpStart, stmtOpEnd, stmtHasAssign = findAssignmentSplitIndex(maskedLine[stmtStart:stmtEnd])
+				stmtLastTemp = lastTempMatchOffset(line[stmtStart:stmtEnd], maskedLine[stmtStart:stmtEnd], spec, tempVars)
+			}
+			minStart := stmtStart
+			if stmtHasAssign && stmtStart+stmtOpStart <= apiStart {
+				minStart = stmtStart + stmtOpEnd
 			}
 			callStart := findCallStart(maskedLine, apiStart, minStart)
 
-			window := line[callStart:]
-			maskedWindow := maskedLine[callStart:]
-			openCount := strings.Count(maskedWindow, "(")
-			closeCount := strings.Count(maskedWindow, ")")
-			if openCount > closeCount {
-				depth := openCount - closeCount
-				parts := []string{window}
-				maskedParts := []string{maskedWindow}
-				for lookahead := idx + 1; lookahead < idx+3 && lookahead < total; lookahead++ {
-					nxt := lines[lookahead]
-					maskedNxt := maskQuotedStrings(nxt, spec.CommentStyle, spec.RawBacktickStrings)
-					parts = append(parts, nxt)
-					maskedParts = append(maskedParts, maskedNxt)
-					depth += strings.Count(maskedNxt, "(") - strings.Count(maskedNxt, ")")
-					if depth <= 0 {
-						break
-					}
-				}
-				window = strings.Join(parts, " ")
-				maskedWindow = strings.Join(maskedParts, " ")
+			// If the single-line statement slice from callStart already contains a temp
+			// anchor/path/var, appending continuation lines cannot remove it.
+			if stmtLastTemp >= 0 && callStart-stmtStart <= stmtLastTemp {
+				continue
 			}
 
-			if !textUsesTemp(window, maskedWindow, spec, tempVars) {
+			sameStmtCalls++
+			if sameStmtCalls > maxReadCallsPerDocReaderStmt {
+				continue
+			}
+
+			window := line[callStart:stmtEnd]
+			maskedWindow := maskedLine[callStart:stmtEnd]
+			extended := false
+			if stmtEnd == len(maskedLine) && idx+1 < total {
+				openCount := strings.Count(maskedWindow, "(")
+				closeCount := strings.Count(maskedWindow, ")")
+				if openCount > closeCount {
+					extended = true
+					depth := openCount - closeCount
+					parts := []string{window}
+					maskedParts := []string{maskedWindow}
+					for lookahead := idx + 1; lookahead < idx+3 && lookahead < total; lookahead++ {
+						nxt := lines[lookahead]
+						maskedNxt := maskQuotedStrings(nxt, spec.CommentStyle, spec.RawBacktickStrings)
+						nxtEnd, newDepth, hitSemi := scanContinuationStmtEnd(maskedNxt, depth)
+						parts = append(parts, nxt[:nxtEnd])
+						maskedParts = append(maskedParts, maskedNxt[:nxtEnd])
+						depth = newDepth
+						if hitSemi || depth <= 0 {
+							break
+						}
+					}
+					window = strings.Join(parts, " ")
+					maskedWindow = strings.Join(maskedParts, " ")
+				}
+			}
+
+			usesTemp := false
+			if extended || stmtLastTemp == -2 {
+				usesTemp = textUsesTemp(window, maskedWindow, spec, tempVars)
+			}
+
+			if !usesTemp {
+				if stmtEnd < len(maskedLine) || idx+1 >= total || extended {
+					stmtNonTempDone = true
+				}
 				matchedRefs := extractDocRefsFromText(window, maskedWindow, spec.CommentStyle, spec.RawBacktickStrings)
 				if len(matchedRefs) == 0 && len(docVars) > 0 {
 					for _, tok := range identRE.FindAllString(maskedWindow, -1) {
@@ -1875,9 +2154,10 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		NestedBlockComments: true,
 	},
 	"PHP": {
-		Language:     "PHP",
-		CommentStyle: "php",
-		FindReadAPI:  findPHPReadAPI,
+		Language:       "PHP",
+		CommentStyle:   "php",
+		FindReadAPI:    findPHPReadAPI,
+		findAllReadAPI: findAllPHPReadAPIs,
 		TempAnchorRE: regexp.MustCompile(
 			`\b(?:sys_get_temp_dir|tempnam|tmpfile|tempDir|tmpDir|temp_dir|tmp_dir)\b`,
 		),
@@ -1966,9 +2246,10 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		),
 	},
 	"Perl": {
-		Language:     "Perl",
-		CommentStyle: "hash",
-		FindReadAPI:  findPerlReadAPI,
+		Language:       "Perl",
+		CommentStyle:   "hash",
+		FindReadAPI:    findPerlReadAPI,
+		findAllReadAPI: findAllPerlReadAPIs,
 		TempAnchorRE: regexp.MustCompile(
 			`\b(?:tempdir|tempfile|File::Temp|tmp_dir|temp_dir|tmpdir)\b`,
 		),
@@ -1986,9 +2267,10 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		),
 	},
 	"PowerShell": {
-		Language:     "PowerShell",
-		CommentStyle: "powershell",
-		FindReadAPI:  findPowerShellReadAPI,
+		Language:       "PowerShell",
+		CommentStyle:   "powershell",
+		FindReadAPI:    findPowerShellReadAPI,
+		findAllReadAPI: findAllPowerShellReadAPIs,
 		TempAnchorRE: regexp.MustCompile(
 			`(?i)(?:TestDrive:|TestRegistry:` +
 				`|\b(?:GetTempPath|New-TemporaryFile|tempDir|tmpDir|temp_dir|tmp_dir)\b)`,
@@ -2024,6 +2306,7 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		Language:        "SQL",
 		CommentStyle:    "double_dash_sql",
 		FindReadAPI:     findSQLReadAPI,
+		findAllReadAPI:  findAllSQLReadAPIs,
 		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:tmp_dir|temp_dir|tmpDir|tempDir)\b|/tmp/`),
 		CaseInsensitive: true,
 	},

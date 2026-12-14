@@ -137,6 +137,116 @@ func isWithinBlockedDir(blockedDir, target, effectivePlatform string) bool {
 	return isWithinRootForOS(blockedDir, target, runtime.GOOS)
 }
 
+// IsFilesystemRoot reports whether p is a filesystem root (such as "/" on POSIX
+// or a drive/UNC root such as "C:\" or "\\server\share" on Windows).
+func IsFilesystemRoot(p string) bool {
+	if p == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	if filepath.IsAbs(clean) && filepath.Dir(clean) == clean {
+		return true
+	}
+	norm := strings.ToLower(strings.ReplaceAll(stripWinExtendedPrefixAlways(p), `\`, "/"))
+	vol, rest := winVolumeNameNormalized(norm)
+	if vol != "" {
+		if strings.HasPrefix(vol, "//") {
+			return rest == "" || path.Clean(rest) == "/"
+		}
+		return strings.HasPrefix(rest, "/") && path.Clean(rest) == "/"
+	}
+	return false
+}
+
+// GitExtraBlockedDirs locates the nearest enclosing git worktree root for dir
+// without spawning an untrusted git subprocess, so ResolveSafeExecutable blocks
+// repo-root decoys even when invoked from a nested monorepo subdirectory.
+// Relative GIT_WORK_TREE paths are resolved relative to dir, and filesystem
+// roots ("/" or Windows volume roots like "C:\") are never returned.
+func GitExtraBlockedDirs(dir string) []string {
+	start := dir
+	if start == "" {
+		if wd, err := os.Getwd(); err == nil {
+			start = wd
+		}
+	}
+	if start == "" {
+		return nil
+	}
+
+	var extra []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if clean == "" || IsFilesystemRoot(clean) {
+			return
+		}
+		if !seen[clean] {
+			seen[clean] = true
+			extra = append(extra, clean)
+		}
+	}
+	walkForGitRoot := func(base string) {
+		cur := filepath.Clean(base)
+		for {
+			if IsFilesystemRoot(cur) {
+				return
+			}
+			if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
+				add(cur)
+				return
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return
+			}
+			cur = parent
+		}
+	}
+
+	var resolvedClean string
+	if resolved, err := ResolvePathStrictCycles(start); err == nil {
+		resolvedClean = filepath.Clean(resolved)
+		walkForGitRoot(resolvedClean)
+	}
+	var absClean string
+	if abs, err := filepath.Abs(start); err == nil {
+		absClean = filepath.Clean(abs)
+		if absClean != resolvedClean {
+			walkForGitRoot(absClean)
+		}
+	}
+	if wt := strings.TrimSpace(os.Getenv("GIT_WORK_TREE")); wt != "" {
+		if filepath.IsAbs(wt) {
+			if resolvedWT, err := ResolvePathStrictCycles(wt); err == nil {
+				add(resolvedWT)
+			}
+			add(wt)
+		} else {
+			baseDir := start
+			if absClean != "" {
+				baseDir = absClean
+			}
+			joined := filepath.Join(baseDir, wt)
+			if resolvedWT, err := ResolvePathStrictCycles(joined); err == nil {
+				add(resolvedWT)
+			}
+			add(joined)
+			if resolvedClean != "" && resolvedClean != baseDir {
+				joinedResolved := filepath.Join(resolvedClean, wt)
+				if resolvedWT, err := ResolvePathStrictCycles(joinedResolved); err == nil {
+					add(resolvedWT)
+				}
+				add(joinedResolved)
+			}
+		}
+	}
+	return extra
+}
+
 // ResolveSafeExecutable resolves binaryName from PATH while defending against
 // untrusted working-tree/repository executable hijacking (CWD/repo-local decoys,
 // relative PATH entries, and symlinks pointing into blocked directories).
@@ -207,7 +317,7 @@ func ResolveSafeExecutable(
 	}
 	addBlocked := func(p string) {
 		clean := filepath.Clean(p)
-		if clean == "" {
+		if clean == "" || IsFilesystemRoot(clean) {
 			return
 		}
 		key := clean

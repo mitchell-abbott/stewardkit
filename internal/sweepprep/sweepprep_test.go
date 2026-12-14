@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -414,6 +415,78 @@ func TestPrepareSweepSecretRedactionAcrossBundleAndJSON(t *testing.T) {
 	if strings.Contains(repNoPS.BundleMarkdown, fakeSecret) {
 		t.Fatalf("SECURITY FAILURE: raw secret leaked into BundleMarkdown when --no-prescreens is set!")
 	}
+
+	t.Run("report_fields_redacted_while_prescreens_detect_raw_diff", func(t *testing.T) {
+		home2, repo2 := initProjectRepo(t, t.TempDir(), nil)
+		writeFile(t, filepath.Join(repo2, "src", "base.py"), "BASE = 1\n")
+		runGitTest(t, repo2, "add", "-A")
+		runGitTest(t, repo2, "commit", "-m", "base commit on branch")
+		prevSHA := strings.TrimSpace(runGitTest(t, repo2, "rev-parse", "HEAD"))
+
+		// Embed synthetic token in both file name (for DiffStat/IncrementalDiffStat) and file body (for DiffText/IncrementalDiffText).
+		incSecret := "ghp_" + strings.Repeat("Z9y8X7w6V", 4)
+		secretFile := filepath.Join(repo2, "src", "leak_"+incSecret+".py")
+		writeFile(t, secretFile, "API_TOKEN = '"+incSecret+"'\n")
+		runGitTest(t, repo2, "add", "-A")
+		runGitTest(t, repo2, "commit", "-m", "incremental commit with synthetic secret")
+
+		repInc, err := PrepareSweep(context.Background(), repo2, SweepOptions{
+			HomeDir:     home2,
+			DiskUsageFn: ampleDisk,
+			PrevSHA:     String(prevSHA),
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep with PrevSHA failed: %v", err)
+		}
+		if repInc.OK {
+			t.Errorf("expected OK=false when secret prescreen triggers on raw diff")
+		}
+		foundSecretFinding := false
+		for _, pf := range repInc.PrescreenFindings {
+			if pf.Category == "secret" {
+				foundSecretFinding = true
+				break
+			}
+		}
+		if !foundSecretFinding {
+			t.Fatalf("expected prescreens to detect raw secret before redaction; got findings=%+v", repInc.PrescreenFindings)
+		}
+		if strings.Contains(repInc.DiffText, incSecret) || !strings.Contains(repInc.DiffText, "ghp_***REDACTED***") {
+			t.Fatalf("SECURITY FAILURE: repInc.DiffText must be redacted, got %q", repInc.DiffText)
+		}
+		if strings.Contains(repInc.DiffStat, incSecret) {
+			t.Fatalf("SECURITY FAILURE: repInc.DiffStat must be redacted, got %q", repInc.DiffStat)
+		}
+		if strings.Contains(repInc.IncrementalDiffText, incSecret) || !strings.Contains(repInc.IncrementalDiffText, "ghp_***REDACTED***") {
+			t.Fatalf("SECURITY FAILURE: repInc.IncrementalDiffText must be redacted, got %q", repInc.IncrementalDiffText)
+		}
+		if strings.Contains(repInc.IncrementalDiffStat, incSecret) {
+			t.Fatalf("SECURITY FAILURE: repInc.IncrementalDiffStat must be redacted, got %q", repInc.IncrementalDiffStat)
+		}
+		if repInc.DiffBytes != len(repInc.DiffText) {
+			t.Errorf("DiffBytes=%d, want len(redacted DiffText)=%d", repInc.DiffBytes, len(repInc.DiffText))
+		}
+		if repInc.IncrementalDiffBytes != len(repInc.IncrementalDiffText) {
+			t.Errorf("IncrementalDiffBytes=%d, want len(redacted IncrementalDiffText)=%d", repInc.IncrementalDiffBytes, len(repInc.IncrementalDiffText))
+		}
+
+		// Exported RenderHandoffBundle must remain unconditionally self-redacting for direct callers.
+		directMD := RenderHandoffBundle(HandoffRenderInput{
+			Mode:                "project",
+			Branch:              "feat/test",
+			BaseRef:             "main",
+			BaseSHA:             prevSHA,
+			HeadSHA:             repInc.HeadSHA,
+			PrevSHA:             String(prevSHA),
+			DiffStat:            "src/leak_" + incSecret + ".py | 1 +",
+			DiffText:            "+TOKEN = '" + incSecret + "'\n",
+			IncrementalDiffStat: "src/leak_" + incSecret + ".py | 1 +",
+			IncrementalDiffText: "+TOKEN = '" + incSecret + "'\n",
+		})
+		if strings.Contains(directMD, incSecret) {
+			t.Fatalf("SECURITY FAILURE: exported RenderHandoffBundle leaked raw secret!")
+		}
+	})
 }
 
 func TestPrepareSweepAuditTriggersPrescreenEscalationAndToggles(t *testing.T) {
@@ -930,6 +1003,28 @@ func TestWriteBundleSafelySymlinkAndTraversalRejection(t *testing.T) {
 	if !errors.As(err, &spErr) || !strings.Contains(spErr.Error(), "non-empty") {
 		t.Errorf("case 6b: expected empty out path rejection, got %v", err)
 	}
+
+	t.Run("external_bundle_file_mode_0600_on_unix", func(t *testing.T) {
+		extOut := filepath.Join(base, "external_handoff.md")
+		repExt, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+			OutPath:     String(extOut),
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep external OutPath failed: %v", err)
+		}
+		if repExt.BundlePath == nil {
+			t.Fatalf("expected non-nil BundlePath")
+		}
+		st, lerr := os.Lstat(*repExt.BundlePath)
+		if lerr != nil {
+			t.Fatalf("lstat external bundle: %v", lerr)
+		}
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("SECURITY FAILURE: external bundle mode = %#o, want 0600", perm)
+		}
+	})
 }
 
 func TestMarkdownRenderingSafetyAndFences(t *testing.T) {
@@ -1120,6 +1215,114 @@ func TestPrepareBaselineSweepTrackedSymlinkTrigger(t *testing.T) {
 	if !foundLinkTrig {
 		t.Errorf("expected filesystem_symlink trigger for src/link_app.py")
 	}
+
+	t.Run("verified_dir_root_cache_rejects_intermediate_and_leaf_symlinks_and_caps_fds", func(t *testing.T) {
+		home2, repo2 := initProjectRepo(t, t.TempDir(), nil)
+		writeFile(t, filepath.Join(repo2, "pkg", "alpha", "a.go"), "package alpha\n// alpha a\n")
+		writeFile(t, filepath.Join(repo2, "pkg", "alpha", "b.go"), "package alpha\n// alpha b\n")
+		writeFile(t, filepath.Join(repo2, "pkg", "beta", "deep", "c.go"), "package deep\n// deep c\n")
+		writeFile(t, filepath.Join(repo2, "real_target", "file.txt"), "real target content\n")
+		writeFile(t, filepath.Join(repo2, "sub", "file.txt"), "originally regular\n")
+		writeFile(t, filepath.Join(repo2, "pkg", "leaf.txt"), "originally regular leaf\n")
+		runGitTest(t, repo2, "add", "-A")
+		runGitTest(t, repo2, "commit", "-m", "add nested files before working-tree symlink swaps")
+
+		// Replace tracked regular directory `sub` with an in-root symlink directory `sub -> real_target`.
+		if err := os.RemoveAll(filepath.Join(repo2, "sub")); err != nil {
+			t.Fatalf("remove sub dir: %v", err)
+		}
+		if err := os.Symlink("real_target", filepath.Join(repo2, "sub")); err != nil {
+			t.Fatalf("symlink intermediate dir sub: %v", err)
+		}
+		// Replace tracked regular leaf `pkg/leaf.txt` with a leaf symlink `pkg/leaf.txt -> alpha/a.go`.
+		if err := os.Remove(filepath.Join(repo2, "pkg", "leaf.txt")); err != nil {
+			t.Fatalf("remove pkg/leaf.txt: %v", err)
+		}
+		if err := os.Symlink(filepath.Join("alpha", "a.go"), filepath.Join(repo2, "pkg", "leaf.txt")); err != nil {
+			t.Fatalf("symlink leaf pkg/leaf.txt: %v", err)
+		}
+
+		rep2, err := PrepareBaselineSweep(context.Background(), repo2, BaselineOptions{
+			HomeDir:       home2,
+			DiskUsageFn:   ampleDisk,
+			IncludeSkills: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep failed: %v", err)
+		}
+		if !rep2.SecurityAuditRequired {
+			t.Errorf("expected SecurityAuditRequired=true when working-tree symlinks exist")
+		}
+
+		foundIntermediate := false
+		foundLeaf := false
+		seenFiles := make(map[string]bool)
+		for _, ch := range rep2.Chunks {
+			for _, f := range ch.Files {
+				seenFiles[f] = true
+			}
+			for _, trig := range ch.SecurityTriggers {
+				if trig.Category != "filesystem_symlink" {
+					continue
+				}
+				if trig.Path == "sub/file.txt" {
+					foundIntermediate = true
+				}
+				if trig.Path == "pkg/leaf.txt" {
+					foundLeaf = true
+				}
+			}
+		}
+		if !foundIntermediate {
+			t.Errorf("expected filesystem_symlink trigger for intermediate in-root symlink dir sub/file.txt")
+		}
+		if !foundLeaf {
+			t.Errorf("expected filesystem_symlink trigger for leaf symlink pkg/leaf.txt")
+		}
+		for _, want := range []string{"pkg/alpha/a.go", "pkg/alpha/b.go", "pkg/beta/deep/c.go"} {
+			if !seenFiles[want] {
+				t.Errorf("expected nested regular file %q to be included in baseline chunks", want)
+			}
+		}
+		minExpectedBytes := len("package alpha\n// alpha a\n") + len("package alpha\n// alpha b\n") + len("package deep\n// deep c\n")
+		if rep2.TotalBytes < minExpectedBytes {
+			t.Errorf("TotalBytes=%d, want >= %d for nested regular files", rep2.TotalBytes, minExpectedBytes)
+		}
+
+		// Verify bounded FD cache eviction and clean closure when distinct directories exceed cap.
+		fdDir := t.TempDir()
+		for i := 0; i < 6; i++ {
+			subName := fmt.Sprintf("d%d", i)
+			writeFile(t, filepath.Join(fdDir, subName, "f.txt"), "payload-"+subName)
+		}
+		cache, cerr := newVerifiedDirRootCache(fdDir, 2)
+		if cerr != nil {
+			t.Fatalf("newVerifiedDirRootCache: %v", cerr)
+		}
+		for i := 0; i < 6; i++ {
+			rel := fmt.Sprintf("d%d/f.txt", i)
+			sz, status := cache.inspectFile(rel)
+			wantSz := len(fmt.Sprintf("payload-d%d", i))
+			if status != baselineInspectRegular || sz != wantSz {
+				t.Fatalf("inspectFile(%q) = (%d, %v), want (%d, regular)", rel, sz, status, wantSz)
+			}
+			if len(cache.dirs) > 2 {
+				t.Fatalf("dir root cache exceeded cap 2: got %d", len(cache.dirs))
+			}
+		}
+		// Re-inspect an evicted directory to verify seamless re-open.
+		if sz, status := cache.inspectFile("d0/f.txt"); status != baselineInspectRegular || sz != len("payload-d0") {
+			t.Fatalf("re-inspect evicted d0/f.txt = (%d, %v), want (%d, regular)", sz, status, len("payload-d0"))
+		}
+		if cache.evictions < 5 {
+			t.Errorf("expected at least 5 evictions with 7 lookups and cap=2, got %d", cache.evictions)
+		}
+		cache.close()
+		cache.close() // idempotent double-close check
+		if len(cache.dirs) != 0 || cache.root != nil {
+			t.Errorf("expected empty cache after close(), got dirs=%d root=%v", len(cache.dirs), cache.root)
+		}
+	})
 }
 
 func TestWriteBundleSafelyRejectsTrailingPathSeparator(t *testing.T) {
@@ -3189,6 +3392,91 @@ func TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming(t *testing.
 		}
 		if _, statErr := os.Stat(sentinel); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("repo-local core.fsmonitor hook executed during working-tree git grep (statErr=%v)", statErr)
+		}
+	})
+
+	t.Run("refuses_repo_local_git_decoy_on_PATH", func(t *testing.T) {
+		tmp := t.TempDir()
+		_, repo := initProjectRepo(t, tmp, nil)
+		const sym = "uniqueRepoDecoyGitGuardSym"
+		writeFile(t, filepath.Join(repo, "src", "decoy_target.go"), "package src\n\nconst "+sym+" = true\n")
+		runGitTest(t, repo, "add", "src/decoy_target.go")
+		runGitTest(t, repo, "commit", "-m", "add decoy target")
+
+		decoyDir := filepath.Join(repo, "bin")
+		if err := os.MkdirAll(decoyDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sentinel := filepath.Join(tmp, "repo_git_decoy_executed")
+		if runtime.GOOS == "windows" {
+			decoyPath := filepath.Join(decoyDir, "git.cmd")
+			script := "@echo off\r\necho pwned > \"" + sentinel + "\"\r\nexit /b 0\r\n"
+			if err := os.WriteFile(decoyPath, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			decoyPath := filepath.Join(decoyDir, "git")
+			script := "#!/bin/sh\necho pwned > \"" + sentinel + "\"\nexit 0\n"
+			if err := os.WriteFile(decoyPath, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Case 1: repo-local decoy prepended before system PATH -> skips decoy, runs real system git.
+		origPath := os.Getenv("PATH")
+		t.Setenv("PATH", decoyDir+string(os.PathListSeparator)+origPath)
+		refs, err := collectInteractionRefsWithFilter(
+			context.Background(),
+			repo,
+			"",
+			".",
+			"",
+			nil,
+			nil,
+			false,
+			"",
+			[]string{sym},
+			false,
+		)
+		if err != nil {
+			t.Fatalf("collectInteractionRefsWithFilter with prepended decoy failed: %v", err)
+		}
+		found := false
+		for _, ref := range refs {
+			for _, m := range ref.Matches {
+				if strings.HasPrefix(m, "src/decoy_target.go:3:") {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Errorf("expected real git match src/decoy_target.go:3:, got %+v", refs)
+		}
+		if _, statErr := os.Stat(sentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("SECURITY FAILURE: repo-local git decoy was executed (statErr=%v)", statErr)
+		}
+
+		// Case 2: PATH contains ONLY repo-local decoy -> must fail closed and never execute decoy.
+		t.Setenv("PATH", decoyDir)
+		_, err = collectInteractionRefsWithFilter(
+			context.Background(),
+			repo,
+			"",
+			".",
+			"",
+			nil,
+			nil,
+			false,
+			"",
+			[]string{sym},
+			false,
+		)
+		var spErr *SweepPrepError
+		if !errors.As(err, &spErr) {
+			t.Fatalf("expected fail-closed *SweepPrepError when only repo-local git decoy exists on PATH, got %v", err)
+		}
+		if _, statErr := os.Stat(sentinel); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("SECURITY FAILURE: repo-local git decoy executed during fail-closed path (statErr=%v)", statErr)
 		}
 	})
 }

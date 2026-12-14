@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -140,64 +139,6 @@ func cleanGitEnv() []string {
 	return append(env, "GIT_TERMINAL_PROMPT=0")
 }
 
-// gitExtraBlockedDirs locates the nearest enclosing git worktree root for dir
-// without spawning an untrusted git subprocess, so ResolveSafeExecutable blocks
-// repo-root decoys even when invoked from a nested monorepo subdirectory.
-func gitExtraBlockedDirs(dir string) []string {
-	start := dir
-	if start == "" {
-		if wd, err := os.Getwd(); err == nil {
-			start = wd
-		}
-	}
-	if start == "" {
-		return nil
-	}
-
-	var extra []string
-	seen := make(map[string]bool)
-	add := func(p string) {
-		if p == "" {
-			return
-		}
-		clean := filepath.Clean(p)
-		if !seen[clean] {
-			seen[clean] = true
-			extra = append(extra, clean)
-		}
-	}
-	walkForGitRoot := func(base string) {
-		cur := filepath.Clean(base)
-		for {
-			if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
-				add(cur)
-				return
-			}
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				return
-			}
-			cur = parent
-		}
-	}
-
-	var resolvedClean string
-	if resolved, err := fsutil.ResolvePathStrictCycles(start); err == nil {
-		resolvedClean = filepath.Clean(resolved)
-		walkForGitRoot(resolvedClean)
-	}
-	if abs, err := filepath.Abs(start); err == nil {
-		absClean := filepath.Clean(abs)
-		if absClean != resolvedClean {
-			walkForGitRoot(absClean)
-		}
-	}
-	if wt := strings.TrimSpace(os.Getenv("GIT_WORK_TREE")); wt != "" {
-		add(wt)
-	}
-	return extra
-}
-
 // DefaultGhRunner executes allowlisted `gh` or `git` commands directly via os/exec
 // without a shell, resolving the executable safely outside repo/CWD/git-toplevel
 // directories and enforcing DefaultCommandTimeout, DefaultCommandWaitDelay,
@@ -211,7 +152,7 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 		return CommandResult{ExitCode: -1}, newNitsError("disallowed command %q (only `gh` and `git` are permitted)", exe)
 	}
 
-	extraBlocked := gitExtraBlockedDirs(dir)
+	extraBlocked := fsutil.GitExtraBlockedDirs(dir)
 	resolvedExe := fsutil.ResolveSafeExecutable(exe, dir, extraBlocked, "", nil)
 	if resolvedExe == "" {
 		hint := ""
@@ -242,7 +183,7 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 	cmd := exec.CommandContext(runCtx, resolvedExe, cmdArgs...)
 	cmd.Dir = dir
 	cmd.WaitDelay = DefaultCommandWaitDelay
-	configureCommandProcessGroup(cmd)
+	fsutil.ConfigureProcessGroup(cmd)
 	if exe == "git" {
 		cmd.Env = cleanGitEnv()
 	}
@@ -252,7 +193,18 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		pt, _ := fsutil.AttachProcessTree(cmd)
+		if pt != nil {
+			defer pt.Close()
+			stopKill := context.AfterFunc(runCtx, pt.Kill)
+			err = cmd.Wait()
+			stopKill()
+		} else {
+			err = cmd.Wait()
+		}
+	}
 	res := CommandResult{
 		Stdout: stdout.String(),
 		Stderr: stderr.String(),

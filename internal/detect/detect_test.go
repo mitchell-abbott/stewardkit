@@ -419,6 +419,39 @@ func TestDetectAll27LanguagesAndUnsupported(t *testing.T) {
 	if !reflect.DeepEqual(walk.UnsupportedTestFiles, wantUnsup) {
 		t.Fatalf("UnsupportedTestFiles = %v, want %v", walk.UnsupportedTestFiles, wantUnsup)
 	}
+
+	t.Run("issue96_and_sibling_language_extensions", func(t *testing.T) {
+		extRepo := filepath.Join(t.TempDir(), "ext_gaps")
+		extFixtures := map[string]string{
+			"js/a.test.mts":       "test('a', () => {})\n",
+			"js/b.spec.mts":       "test('b', () => {})\n",
+			"js/c.test.cts":       "test('c', () => {})\n",
+			"js/d.spec.cts":       "test('d', () => {})\n",
+			"js/e.test.jsx":       "test('e', () => {})\n",
+			"js/f.spec.jsx":       "test('f', () => {})\n",
+			"cpp/math_tests.cpp":  "TEST(Math, Sub) {}\n",
+			"kt/OrderIT.kt":       "class OrderIT {}\n",
+			"kt/OrderTestCase.kt": "class OrderTestCase {}\n",
+			"gd/test_player.gd":   "extends GutTest\n",
+			"gd/player_test.gd":   "extends GdUnitTestSuite\n",
+			"gd/player.gd":        "extends Node2D\n",
+		}
+		for rel, body := range extFixtures {
+			mustWriteFile(t, filepath.Join(extRepo, filepath.FromSlash(rel)), body)
+		}
+		extWalk := DiscoverTestsUniversal(extRepo, WalkLimits{})
+		wantLangs := []string{"JS/TS/TSX", "Kotlin", "C/C++"}
+		if !reflect.DeepEqual(extWalk.DetectedLanguages, wantLangs) {
+			t.Fatalf("DetectedLanguages = %v, want %v", extWalk.DetectedLanguages, wantLangs)
+		}
+		if extWalk.DetectedTestFiles != 9 {
+			t.Fatalf("DetectedTestFiles = %d, want 9", extWalk.DetectedTestFiles)
+		}
+		wantGD := []string{"gd/player_test.gd", "gd/test_player.gd"}
+		if !reflect.DeepEqual(extWalk.UnsupportedTestFiles, wantGD) {
+			t.Fatalf("UnsupportedTestFiles = %v, want %v", extWalk.UnsupportedTestFiles, wantGD)
+		}
+	})
 }
 
 func TestDetectAll9CompanionFormatsAndSymlinkSafety(t *testing.T) {

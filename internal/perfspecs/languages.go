@@ -34,7 +34,7 @@ var LanguagePerfSpecList = []LanguagePerfSpec{
 	},
 	{
 		Name:         "JS/TS/TSX",
-		Extensions:   []string{".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"},
+		Extensions:   []string{".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"},
 		SkillsDomain: "backend",
 		PerfDomains: []string{
 			"web_core_web_vitals",

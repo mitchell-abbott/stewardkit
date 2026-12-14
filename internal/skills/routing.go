@@ -137,6 +137,8 @@ var (
 		".scala":   true,
 		".sc":      true,
 		".ts":      true,
+		".mts":     true,
+		".cts":     true,
 		".js":      true,
 		".mjs":     true,
 		".cjs":     true,

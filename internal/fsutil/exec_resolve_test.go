@@ -122,6 +122,70 @@ func TestResolveSafeExecutable_GhAndGitDecoyAndExtraBlockedDirs(t *testing.T) {
 			t.Errorf("%s NT fallthrough: got %q, want %q", bin, gotNT, resolvedSafeCmd)
 		}
 	}
+
+	t.Run("GitExtraBlockedDirs resolves relative GIT_WORK_TREE and skips filesystem roots", func(t *testing.T) {
+		repoRoot := filepath.Join(tmp, "walk_repo")
+		subDir := filepath.Join(repoRoot, "a", "b")
+		wtRelTarget := filepath.Join(repoRoot, "wt_rel")
+		if err := os.MkdirAll(filepath.Join(repoRoot, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(wtRelTarget, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Relative GIT_WORK_TREE resolved relative to dir (subDir -> ../../wt_rel).
+		t.Setenv("GIT_WORK_TREE", filepath.Join("..", "..", "wt_rel"))
+		blocked := GitExtraBlockedDirs(subDir)
+		resolvedWT, _ := ResolvePathStrictCycles(wtRelTarget)
+		resolvedRepo, _ := ResolvePathStrictCycles(repoRoot)
+		foundWT := false
+		foundRepo := false
+		for _, b := range blocked {
+			if IsFilesystemRoot(b) {
+				t.Fatalf("GitExtraBlockedDirs returned filesystem root %q", b)
+			}
+			if b == resolvedWT || b == filepath.Clean(wtRelTarget) {
+				foundWT = true
+			}
+			if b == resolvedRepo || b == filepath.Clean(repoRoot) {
+				foundRepo = true
+			}
+		}
+		if !foundRepo {
+			t.Errorf("GitExtraBlockedDirs(%q) = %v, missing repo root %q", subDir, blocked, resolvedRepo)
+		}
+		if !foundWT {
+			t.Errorf("GitExtraBlockedDirs(%q) = %v, missing resolved relative GIT_WORK_TREE %q", subDir, blocked, resolvedWT)
+		}
+
+		// Filesystem roots are never added even if GIT_WORK_TREE points to "/" or "C:\".
+		rootVal := "/"
+		if runtime.GOOS == "windows" {
+			rootVal = filepath.VolumeName(tmp) + `\`
+		}
+		t.Setenv("GIT_WORK_TREE", rootVal)
+		for _, b := range GitExtraBlockedDirs(subDir) {
+			if IsFilesystemRoot(b) {
+				t.Errorf("GitExtraBlockedDirs included filesystem root %q when GIT_WORK_TREE=%q", b, rootVal)
+			}
+		}
+
+		// Verify IsFilesystemRoot on POSIX and Windows root patterns.
+		for _, yes := range []string{"/", "///", `C:\`, "C:/", `\\server\share`, `\\server\share\`, `\\?\C:\`} {
+			if !IsFilesystemRoot(yes) {
+				t.Errorf("IsFilesystemRoot(%q) = false, want true", yes)
+			}
+		}
+		for _, no := range []string{"", ".", "/usr", "/usr/bin", "C:", `C:\Users`, `\\server\share\dir`} {
+			if IsFilesystemRoot(no) {
+				t.Errorf("IsFilesystemRoot(%q) = true, want false", no)
+			}
+		}
+	})
 }
 
 func TestResolveSafeExecutable_PrefixBoundaryAndCaseSensitivity(t *testing.T) {

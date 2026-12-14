@@ -106,6 +106,33 @@ func TestCFamilyFileMatchers(t *testing.T) {
 		IsRustTestFile(rsLib, "src/lib.rs") {
 		t.Fatalf("expected Rust non-test files not to match")
 	}
+
+	t.Run("issue96_jsts_and_kotlin_extensions", func(t *testing.T) {
+		for _, okJS := range []string{
+			"app.test.mts", "app.spec.mts",
+			"app.test.cts", "app.spec.cts",
+			"app.test.jsx", "app.spec.jsx",
+		} {
+			if !IsJSTestFile(okJS, okJS) {
+				t.Errorf("IsJSTestFile(%q) = false, want true", okJS)
+			}
+		}
+		for _, badJS := range []string{"app.mts", "app.cts", "app.jsx"} {
+			if IsJSTestFile(badJS, badJS) {
+				t.Errorf("IsJSTestFile(%q) = true, want false", badJS)
+			}
+		}
+		for _, okKt := range []string{"FooIT.kt", "FooTestCase.kt"} {
+			if !IsKotlinTestFile(okKt, okKt) {
+				t.Errorf("IsKotlinTestFile(%q) = false, want true", okKt)
+			}
+		}
+		for _, badKt := range []string{"Foo.kt", "FooITCase.kt"} {
+			if IsKotlinTestFile(badKt, badKt) {
+				t.Errorf("IsKotlinTestFile(%q) = true, want false", badKt)
+			}
+		}
+	})
 }
 
 func TestPythonDiscoveryTopLevelAsyncClassesUnittestAndOptOut(t *testing.T) {

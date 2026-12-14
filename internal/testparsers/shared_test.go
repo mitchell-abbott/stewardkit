@@ -859,6 +859,100 @@ func TestDocReadersVariableTrackingShadowingAndRebinding(t *testing.T) {
 	if len(utf8Findings) != 1 || utf8Findings[0].DocRef != "docs/intent.md" {
 		t.Fatalf("UTF-8 offset findings = %+v, want docs/intent.md", utf8Findings)
 	}
+
+	t.Run("B12_multi_call_and_statement_bounded_windows", func(t *testing.T) {
+		// 1. Second read on same line after a temp read must be caught.
+		goTwoReads := "package svc\n" +
+			"func TestTwoReads(t *testing.T) {\n" +
+			"    a := os.ReadFile(filepath.Join(t.TempDir(), \"tmp.md\")); b := os.ReadFile(\"README.md\")\n" +
+			"    _, _ = a, b\n" +
+			"}\n"
+		got1 := ScanSourceForDocReaders(goTwoReads, "Go", "tests/b12_1_test.go")
+		if len(got1) != 1 || got1[0].Line != 3 || got1[0].DocRef != "README.md" {
+			t.Fatalf("multi-call line findings = %+v, want line 3 README.md", got1)
+		}
+
+		// 2. Temp var in second statement on the same line must NOT suppress first statement's repo read.
+		goTrailingTemp := "package svc\n" +
+			"func TestTrailingTemp(t *testing.T) {\n" +
+			"    tmp := t.TempDir()\n" +
+			"    doc := os.ReadFile(\"README.md\"); os.WriteFile(filepath.Join(tmp, \"out.md\"), doc, 0o644)\n" +
+			"}\n"
+		got2 := ScanSourceForDocReaders(goTrailingTemp, "Go", "tests/b12_2_test.go")
+		if len(got2) != 1 || got2[0].Line != 4 || got2[0].DocRef != "README.md" {
+			t.Fatalf("trailing-temp statement findings = %+v, want line 4 README.md", got2)
+		}
+
+		// 3. Multi-argument single-statement temp read remains cleanly allowed.
+		goSingleTemp := "package svc\n" +
+			"func TestSingleTemp(t *testing.T) {\n" +
+			"    _, _ = os.ReadFile(filepath.Join(t.TempDir(), \"README.md\"))\n" +
+			"}\n"
+		if got3 := ScanSourceForDocReaders(goSingleTemp, "Go", "tests/b12_3_test.go"); len(got3) != 0 {
+			t.Fatalf("single-statement temp read produced unexpected findings: %+v", got3)
+		}
+
+		// 4. Two distinct repo doc reads on one line report both refs.
+		goBothRepo := "package svc\n" +
+			"func TestBothRepo(t *testing.T) {\n" +
+			"    a := os.ReadFile(\"README.md\"); b := os.ReadFile(\"AGENTS.md\")\n" +
+			"    _, _ = a, b\n" +
+			"}\n"
+		got4 := ScanSourceForDocReaders(goBothRepo, "Go", "tests/b12_4_test.go")
+		if len(got4) != 2 || got4[0].DocRef != "README.md" || got4[1].DocRef != "AGENTS.md" {
+			t.Fatalf("two repo reads findings = %+v, want README.md and AGENTS.md", got4)
+		}
+
+		// 5. Continuation line ending in `;` before a temp statement still catches repo read.
+		goCont := "package svc\n" +
+			"func TestCont(t *testing.T) {\n" +
+			"    tmp := t.TempDir()\n" +
+			"    doc := os.ReadFile(\n" +
+			"        \"README.md\",\n" +
+			"    ); os.WriteFile(filepath.Join(tmp, \"out.md\"), doc, 0o644)\n" +
+			"}\n"
+		got5 := ScanSourceForDocReaders(goCont, "Go", "tests/b12_5_test.go")
+		if len(got5) != 1 || got5[0].Line != 4 || got5[0].DocRef != "README.md" {
+			t.Fatalf("continuation statement-bounded findings = %+v, want line 4 README.md", got5)
+		}
+
+		// 6. Bats & PowerShell without space after `;` still catch second read.
+		batsSrc := "cat \"$TMPDIR/README.md\";cat README.md\n"
+		gotBats := ScanSourceForDocReaders(batsSrc, "Bats", "tests/b12.bats")
+		if len(gotBats) != 1 || gotBats[0].DocRef != "README.md" {
+			t.Fatalf("Bats multi-statement findings = %+v, want README.md", gotBats)
+		}
+		psSrc := "gc TestDrive:\\a.md;gc README.md\n"
+		gotPS := ScanSourceForDocReaders(psSrc, "PowerShell", "tests/b12.Tests.ps1")
+		if len(gotPS) != 1 || gotPS[0].DocRef != "README.md" {
+			t.Fatalf("PowerShell multi-statement findings = %+v, want README.md", gotPS)
+		}
+
+		// 7. Second call opening a multiline continuation after a balanced-paren wrapper must not be skipped.
+		goMultiBoth := "package svc\n" +
+			"func TestMultiContBoth(t *testing.T) {\n" +
+			"    x := foo(os.ReadFile(\"README.md\")) + os.ReadFile(\n" +
+			"        \"AGENTS.md\",\n" +
+			"    )\n" +
+			"    _ = x\n" +
+			"}\n"
+		gotMultiBoth := ScanSourceForDocReaders(goMultiBoth, "Go", "tests/b12_7a_test.go")
+		if len(gotMultiBoth) != 2 || gotMultiBoth[0].DocRef != "README.md" || gotMultiBoth[1].DocRef != "AGENTS.md" {
+			t.Fatalf("multiline second-call both-doc findings = %+v, want README.md and AGENTS.md", gotMultiBoth)
+		}
+
+		goMultiSafeFirst := "package svc\n" +
+			"func TestMultiContSafeFirst(t *testing.T) {\n" +
+			"    x := foo(os.ReadFile(\"safe.txt\")) + os.ReadFile(\n" +
+			"        \"AGENTS.md\",\n" +
+			"    )\n" +
+			"    _ = x\n" +
+			"}\n"
+		gotMultiSafe := ScanSourceForDocReaders(goMultiSafeFirst, "Go", "tests/b12_7b_test.go")
+		if len(gotMultiSafe) != 1 || gotMultiSafe[0].Line != 3 || gotMultiSafe[0].DocRef != "AGENTS.md" {
+			t.Fatalf("multiline second-call after safe read findings = %+v, want line 3 AGENTS.md", gotMultiSafe)
+		}
+	})
 }
 
 func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
@@ -906,6 +1000,12 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			name:      "rust_unclosed_raw_string",
 			lang:      "Rust",
 			src:       "let a = r#\"" + strings.Repeat("br#\"", 10000) + "\n",
+			wantCount: 0,
+		},
+		{
+			name:      "go_repeated_readfile_single_stmt",
+			lang:      "Go",
+			src:       strings.Repeat("os.ReadFile(", 10000) + "t.TempDir()\n",
 			wantCount: 0,
 		},
 	}

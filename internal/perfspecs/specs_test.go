@@ -265,6 +265,22 @@ func TestSkillsDomainsAndCompanionFormatLookupParity(t *testing.T) {
 			t.Errorf("PathCategoriesForPath(%q) = %v, want empty", nbp, cats)
 		}
 	}
+
+	t.Run("issue96_mts_cts_extensions", func(t *testing.T) {
+		wantHunk := len(HunkRulesForPath("src/app.ts"))
+		wantPre := len(PrescreenRulesForPath("src/app.ts"))
+		if wantHunk == 0 || wantPre == 0 {
+			t.Fatalf("expected non-empty JS/TS rules for src/app.ts, got hunk=%d pre=%d", wantHunk, wantPre)
+		}
+		for _, p := range []string{"src/app.mts", "src/app.cts"} {
+			if got := len(HunkRulesForPath(p)); got != wantHunk {
+				t.Errorf("HunkRulesForPath(%q) len = %d, want %d", p, got, wantHunk)
+			}
+			if got := len(PrescreenRulesForPath(p)); got != wantPre {
+				t.Errorf("PrescreenRulesForPath(%q) len = %d, want %d", p, got, wantPre)
+			}
+		}
+	})
 }
 
 func TestAllHunkRulesPositiveAndNegativeFixtures(t *testing.T) {

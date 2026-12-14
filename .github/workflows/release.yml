@@ -31,7 +31,23 @@ permissions:
   contents: read
 
 jobs:
+  validate-dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify dispatch branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/release/next" ]; then
+            echo "::error::Release workflow must be dispatched from branch 'release/next' (got '${GITHUB_REF}')."
+            exit 1
+          fi
+          echo "Verified: release workflow dispatched from ${GITHUB_REF}."
+
   check-release-env:
+    needs: [validate-dispatch]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -66,6 +82,7 @@ jobs:
           permission-contents: read
 
   check-homebrew-env:
+    needs: [validate-dispatch]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -73,18 +90,22 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Verify Homebrew tap GitHub App secrets
+      - name: Verify release branch and Homebrew tap GitHub App secrets
         shell: bash
         env:
           HAS_CLIENT_ID: ${{ secrets.HOMEBREW_TAP_CLIENT_ID != '' }}
           HAS_APP_KEY: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/release/next" ]; then
+            echo "::error::Release workflow must be dispatched from branch 'release/next' (got '${GITHUB_REF}')."
+            exit 1
+          fi
           if [ "$HAS_CLIENT_ID" != "true" ] || [ "$HAS_APP_KEY" != "true" ]; then
             echo "::error::Missing required GitHub App secrets in 'homebrew-tap' environment: HOMEBREW_TAP_CLIENT_ID and HOMEBREW_TAP_APP_PRIVATE_KEY (App installed on mitchell-abbott/homebrew-tap with Contents: Read and write, Pull requests: Read and write, Actions: Read-only, Commit statuses: Read-only; added as Integration bypass actor on Protect main)."
             exit 1
           fi
-          echo "Verified: HOMEBREW_TAP_CLIENT_ID and HOMEBREW_TAP_APP_PRIVATE_KEY secrets are configured."
+          echo "Verified: release/next branch and HOMEBREW_TAP_CLIENT_ID / HOMEBREW_TAP_APP_PRIVATE_KEY secrets are configured."
 
       - name: Smoke-mint GitHub App token for homebrew-tap environment
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -96,9 +117,10 @@ jobs:
           permission-contents: read
 
   prepare-and-build:
-    needs: [check-release-env, check-homebrew-env]
+    needs: [validate-dispatch, check-release-env, check-homebrew-env]
     if: >-
       !cancelled() &&
+      needs.validate-dispatch.result == 'success' &&
       (inputs.dry_run ||
        (needs.check-release-env.result == 'success' && needs.check-homebrew-env.result == 'success'))
     runs-on: ubuntu-latest
@@ -1358,10 +1380,36 @@ jobs:
             exit 1
           }
 
+          WORKFLOWS_ENDPOINT="repos/${TAP_REPO}/actions/workflows?per_page=100"
+          rc=0
+          gh_api_json "$WORKFLOWS_ENDPOINT" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::Failed to query active workflows for ${TAP_REPO} (exit ${rc}); refusing to assume zero checks." >&2
+            exit 1
+          fi
+          if ! WORKFLOWS_META="$(jq -er '
+            if (.workflows | type) == "array" then
+              [([.workflows[] | select(.state == "active")] | length | tostring), (.workflows | length | tostring), ((.total_count // 0) | tonumber | tostring)] | join("\t")
+            else
+              error("bad workflows")
+            end
+          ' "$TMP_API_OUT" 2>/dev/null)"; then
+            echo "::error::Unexpected workflows payload from ${WORKFLOWS_ENDPOINT}; refusing to assume zero checks." >&2
+            exit 1
+          fi
+          IFS=$'\t' read -r ACTIVE_WORKFLOW_COUNT WORKFLOWS_LEN WORKFLOWS_TOTAL <<< "$WORKFLOWS_META"
+          HAS_ACTIVE_WORKFLOWS="false"
+          if [ "$ACTIVE_WORKFLOW_COUNT" -gt 0 ] || [ "$WORKFLOWS_TOTAL" -gt "$WORKFLOWS_LEN" ]; then
+            HAS_ACTIVE_WORKFLOWS="true"
+          fi
+          echo "Repository ${TAP_REPO} workflows: ${ACTIVE_WORKFLOW_COUNT} active (${WORKFLOWS_LEN}/${WORKFLOWS_TOTAL} inspected, HAS_ACTIVE_WORKFLOWS=${HAS_ACTIVE_WORKFLOWS})."
+
           STATUS_ENDPOINT="repos/${TAP_REPO}/commits/${EXPECTED_HEAD_SHA}/status?per_page=100"
           SHORT_SHA="${EXPECTED_HEAD_SHA:0:12}"
           LAST_FAILED_JSON="[]"
           LAST_FAILED_COUNT=0
+          LAST_TOTAL_WF_RUNS=0
+          LAST_HAS_STATUSES="false"
           ATTEMPT=0
           TIMED_OUT="true"
 
@@ -1425,6 +1473,7 @@ jobs:
               | "\(length)\t\($pending)\t\($failed | length)\t\($failed | tojson)"
             ' "$TMP_RUNS_NDJSON")"
             IFS=$'\t' read -r TOTAL_WF_RUNS PENDING_COUNT FAILED_COUNT FAILED_JSON <<< "$RUNS_SUMMARY"
+            LAST_TOTAL_WF_RUNS="$TOTAL_WF_RUNS"
             LAST_FAILED_JSON="$FAILED_JSON"
             LAST_FAILED_COUNT="$FAILED_COUNT"
 
@@ -1449,6 +1498,7 @@ jobs:
             if [ "$STATUS_TOTAL" -gt 0 ] || [ "$STATUS_LEN" -gt 0 ]; then
               HAS_STATUSES="true"
             fi
+            LAST_HAS_STATUSES="$HAS_STATUSES"
             STATUS_PENDING="false"
 
             if [ "$HAS_STATUSES" = "true" ] || [ "$COMBINED_STATE" = "failure" ] || [ "$COMBINED_STATE" = "error" ]; then
@@ -1476,7 +1526,12 @@ jobs:
               exit 1
             fi
 
-            if [ "$PENDING_COUNT" -eq 0 ] && [ "$STATUS_PENDING" = "false" ]; then
+            AWAITING_FIRST_CHECK="false"
+            if [ "$HAS_ACTIVE_WORKFLOWS" = "true" ] && [ "$TOTAL_WF_RUNS" -eq 0 ] && [ "$HAS_STATUSES" = "false" ]; then
+              AWAITING_FIRST_CHECK="true"
+            fi
+
+            if [ "$AWAITING_FIRST_CHECK" = "false" ] && [ "$PENDING_COUNT" -eq 0 ] && [ "$STATUS_PENDING" = "false" ]; then
               DISPLAY_STATUSES="$STATUS_TOTAL"
               if [ "$STATUS_LEN" -gt "$DISPLAY_STATUSES" ]; then
                 DISPLAY_STATUSES="$STATUS_LEN"
@@ -1491,7 +1546,11 @@ jobs:
             if [ "$HAS_STATUSES" = "true" ]; then
               STATE_LABEL="$COMBINED_STATE"
             fi
-            echo "Attempt ${ATTEMPT} (${ELAPSED}s/600s): waiting for checks on ${TAP_REPO}#${PR_NUMBER} (${PENDING_COUNT} pending, ${FAILED_COUNT} failed workflow run(s), commit status=${STATE_LABEL})..."
+            if [ "$AWAITING_FIRST_CHECK" = "true" ]; then
+              echo "Attempt ${ATTEMPT} (${ELAPSED}s/600s): waiting for first check to register on ${TAP_REPO}#${PR_NUMBER} (${SHORT_SHA}; ${ACTIVE_WORKFLOW_COUNT} active workflow(s) [${WORKFLOWS_LEN}/${WORKFLOWS_TOTAL} inspected], 0 runs observed, commit status=${STATE_LABEL})..."
+            else
+              echo "Attempt ${ATTEMPT} (${ELAPSED}s/600s): waiting for checks on ${TAP_REPO}#${PR_NUMBER} (${PENDING_COUNT} pending, ${FAILED_COUNT} failed workflow run(s), commit status=${STATE_LABEL})..."
+            fi
 
             REMAINING=$((DEADLINE_SECS - SECONDS))
             if [ "$REMAINING" -le 0 ]; then
@@ -1505,7 +1564,11 @@ jobs:
           done
 
           if [ "$TIMED_OUT" = "true" ]; then
-            echo "::error::Timed out after 600s waiting for workflow runs / commit statuses on ${TAP_REPO}#${PR_NUMBER} (${EXPECTED_HEAD_SHA})." >&2
+            if [ "$HAS_ACTIVE_WORKFLOWS" = "true" ] && [ "$LAST_TOTAL_WF_RUNS" -eq 0 ] && [ "$LAST_HAS_STATUSES" = "false" ]; then
+              echo "::error::Timed out after 600s waiting for any workflow run or commit status to register on ${TAP_REPO}#${PR_NUMBER} (${EXPECTED_HEAD_SHA}) despite ${ACTIVE_WORKFLOW_COUNT} active workflow(s) (${WORKFLOWS_LEN}/${WORKFLOWS_TOTAL} inspected); refusing to merge with zero observed checks." >&2
+            else
+              echo "::error::Timed out after 600s waiting for workflow runs / commit statuses on ${TAP_REPO}#${PR_NUMBER} (${EXPECTED_HEAD_SHA})." >&2
+            fi
             if [ "$LAST_FAILED_COUNT" -gt 0 ]; then
               echo "Failed workflow run(s) observed before timeout on ${TAP_REPO}#${PR_NUMBER} (${SHORT_SHA}):" >&2
               printf '%s' "$LAST_FAILED_JSON" | jq -r '.[] | "  - name=\(.name) status=\(.status) conclusion=\(.conclusion) url=\(.html_url)"' >&2

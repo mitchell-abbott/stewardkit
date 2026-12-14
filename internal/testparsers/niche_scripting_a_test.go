@@ -48,6 +48,10 @@ func TestNSACppDiscoveryAndMatcher(t *testing.T) {
 		"test_engine.cpp",
 		"engine_test.cc",
 		"engine_test.cxx",
+		"foo_tests.cpp",
+		"foo_tests.cc",
+		"foo_tests.c",
+		"foo_tests.cxx",
 		"OrderTest.cpp",
 		"OrderTests.cc",
 	} {
@@ -55,7 +59,7 @@ func TestNSACppDiscoveryAndMatcher(t *testing.T) {
 			t.Errorf("IsCppTestFile(%q) = false, want true", name)
 		}
 	}
-	for _, name := range []string{"engine.cpp", "test_helper.h", "testing.cc", "foo_tests.cpp"} {
+	for _, name := range []string{"engine.cpp", "test_helper.h", "testing.cc", "foo_testing.cpp"} {
 		if IsCppTestFile(filepath.Join("src", name), "src/"+name) {
 			t.Errorf("IsCppTestFile(%q) = true, want false", name)
 		}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"slices"
 	"strings"
 
@@ -52,6 +53,50 @@ type InitOptions struct {
 	DocsTests                    *string
 	DocsFindings                 *string
 	ScaffoldCI                   bool
+}
+
+func validateExistingAncestorDirs(rootHandle *os.Root, relPath string) error {
+	clean := path.Clean(strings.ReplaceAll(relPath, `\`, "/"))
+	if clean == "" || clean == "." || clean == "/" {
+		return nil
+	}
+	parts := strings.Split(clean, "/")
+	if len(parts) <= 1 {
+		return nil
+	}
+	cur := ""
+	for _, seg := range parts[:len(parts)-1] {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		info, err := rootHandle.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return &config.ConfigError{
+				Msg: fmt.Sprintf("unable to inspect parent path %s for %s: %v", cur, relPath, err),
+				Err: err,
+			}
+		}
+		if fsutil.IsInfoSymlinkOrJunction(info) {
+			return &config.ConfigError{
+				Msg: fmt.Sprintf("parent path %s for %s is a symlink or junction", cur, relPath),
+				Err: fsutil.ErrSymlinkOrJunction,
+			}
+		}
+		if !info.IsDir() {
+			return &config.ConfigError{
+				Msg: fmt.Sprintf("parent path %s for %s exists and is not a directory", cur, relPath),
+			}
+		}
+	}
+	return nil
 }
 
 func resolveScaffoldTarget(root string, rootExists bool, relDoc string) (string, error) {
@@ -335,73 +380,93 @@ func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncRepo
 	}
 
 	if rootExists {
-		cfgFile, err := fsutil.EnsureContained(root, config.ConfigFilename)
-		if err != nil {
-			return nil, &config.ConfigError{Msg: err.Error(), Err: err}
-		}
-		if _, lerr := os.Lstat(cfgFile); lerr == nil && !opts.Force {
-			return nil, &config.ConfigError{
-				Msg: fmt.Sprintf(
-					"%s already exists in %s; edit it and run `stewardkit sync`, or pass `--force` to overwrite.",
-					config.ConfigFilename,
-					root,
-				),
-			}
-		}
-		for _, sc := range scaffolds {
-			if _, err := fsutil.EnsureContained(root, sc.relPath); err != nil {
-				return nil, &config.ConfigError{Msg: err.Error(), Err: err}
-			}
-		}
-		if opts.ScaffoldCI {
-			if _, err := scaffoldci.ScaffoldCI(ctx, root, scaffoldci.Options{
-				WithCheckBar: false,
-				WithSyncNits: false,
-				Force:        opts.Force,
-				DryRun:       true,
-				Config:       cfg,
-			}); err != nil {
-				return nil, err
-			}
-		}
-		for _, target := range harnesses.RepoManagedTargets(cfg) {
-			targetAbs, err := fsutil.EnsureContained(root, target.RelPath)
+		if err := func() error {
+			cfgFile, err := fsutil.EnsureContained(root, config.ConfigFilename)
 			if err != nil {
-				return nil, &config.ConfigError{Msg: err.Error(), Err: err}
+				return &config.ConfigError{Msg: err.Error(), Err: err}
 			}
-			if info, lerr := os.Lstat(targetAbs); lerr == nil && !info.Mode().IsRegular() {
-				return nil, &config.ConfigError{
-					Msg: fmt.Sprintf("managed target path is not a regular file: %s", target.RelPath),
+			if _, lerr := os.Lstat(cfgFile); lerr == nil && !opts.Force {
+				return &config.ConfigError{
+					Msg: fmt.Sprintf(
+						"%s already exists in %s; edit it and run `stewardkit sync`, or pass `--force` to overwrite.",
+						config.ConfigFilename,
+						root,
+					),
 				}
 			}
-		}
-		if opts.UpdateGitignore {
-			giAbs, err := fsutil.EnsureContained(root, ".gitignore")
+			rootHandle, err := os.OpenRoot(root)
 			if err != nil {
-				return nil, &config.ConfigError{Msg: err.Error(), Err: err}
-			}
-			if info, lerr := os.Lstat(giAbs); lerr == nil {
-				if !info.Mode().IsRegular() {
-					return nil, &config.ConfigError{Msg: fmt.Sprintf(".gitignore must be a regular file: %s", giAbs)}
-				}
-				if _, rerr := fsutil.ReadRegularUTF8InRoot(root, ".gitignore", MaxManagedFileBytes); rerr != nil {
-					return nil, &config.ConfigError{Msg: rerr.Error(), Err: rerr}
+				return &config.ConfigError{
+					Msg: fmt.Sprintf("unable to open repository root %s: %v", root, err),
+					Err: err,
 				}
 			}
-		}
-		if opts.UpdateGitattributes && cfg.Docs.NitsDir != "" {
-			gaAbs, err := fsutil.EnsureContained(root, ".gitattributes")
-			if err != nil {
-				return nil, &config.ConfigError{Msg: err.Error(), Err: err}
-			}
-			if info, lerr := os.Lstat(gaAbs); lerr == nil {
-				if !info.Mode().IsRegular() {
-					return nil, &config.ConfigError{Msg: fmt.Sprintf(".gitattributes must be a regular file: %s", gaAbs)}
+			defer rootHandle.Close()
+
+			for _, sc := range scaffolds {
+				if _, err := fsutil.EnsureContained(root, sc.relPath); err != nil {
+					return &config.ConfigError{Msg: err.Error(), Err: err}
 				}
-				if _, rerr := fsutil.ReadRegularUTF8InRoot(root, ".gitattributes", MaxManagedFileBytes); rerr != nil {
-					return nil, &config.ConfigError{Msg: rerr.Error(), Err: rerr}
+				if err := validateExistingAncestorDirs(rootHandle, sc.relPath); err != nil {
+					return err
 				}
 			}
+			if opts.ScaffoldCI {
+				if _, err := scaffoldci.ScaffoldCI(ctx, root, scaffoldci.Options{
+					WithCheckBar: false,
+					WithSyncNits: false,
+					Force:        opts.Force,
+					DryRun:       true,
+					Config:       cfg,
+				}); err != nil {
+					return err
+				}
+			}
+			for _, target := range harnesses.RepoManagedTargets(cfg) {
+				targetAbs, err := fsutil.EnsureContained(root, target.RelPath)
+				if err != nil {
+					return &config.ConfigError{Msg: err.Error(), Err: err}
+				}
+				if err := validateExistingAncestorDirs(rootHandle, target.RelPath); err != nil {
+					return err
+				}
+				if info, lerr := os.Lstat(targetAbs); lerr == nil && !info.Mode().IsRegular() {
+					return &config.ConfigError{
+						Msg: fmt.Sprintf("managed target path is not a regular file: %s", target.RelPath),
+					}
+				}
+			}
+			if opts.UpdateGitignore {
+				giAbs, err := fsutil.EnsureContained(root, ".gitignore")
+				if err != nil {
+					return &config.ConfigError{Msg: err.Error(), Err: err}
+				}
+				if info, lerr := os.Lstat(giAbs); lerr == nil {
+					if !info.Mode().IsRegular() {
+						return &config.ConfigError{Msg: fmt.Sprintf(".gitignore must be a regular file: %s", giAbs)}
+					}
+					if _, rerr := fsutil.ReadRegularUTF8InRoot(root, ".gitignore", MaxManagedFileBytes); rerr != nil {
+						return &config.ConfigError{Msg: rerr.Error(), Err: rerr}
+					}
+				}
+			}
+			if opts.UpdateGitattributes && cfg.Docs.NitsDir != "" {
+				gaAbs, err := fsutil.EnsureContained(root, ".gitattributes")
+				if err != nil {
+					return &config.ConfigError{Msg: err.Error(), Err: err}
+				}
+				if info, lerr := os.Lstat(gaAbs); lerr == nil {
+					if !info.Mode().IsRegular() {
+						return &config.ConfigError{Msg: fmt.Sprintf(".gitattributes must be a regular file: %s", gaAbs)}
+					}
+					if _, rerr := fsutil.ReadRegularUTF8InRoot(root, ".gitattributes", MaxManagedFileBytes); rerr != nil {
+						return &config.ConfigError{Msg: rerr.Error(), Err: rerr}
+					}
+				}
+			}
+			return nil
+		}(); err != nil {
+			return nil, err
 		}
 	}
 
