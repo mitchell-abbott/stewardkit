@@ -1100,3 +1100,126 @@ func TestFindKitRootDoesNotTrustSpoofedCWD(t *testing.T) {
 		t.Errorf("spoofed CWD skill was unexpectedly linked into home")
 	}
 }
+
+func TestSyncRepoBackfillConfigAndHarnessesComposition(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Reject combining --check or explicit Config with BackfillConfig.
+	repo := t.TempDir()
+	legacyTOML := "# Keep header\r\n" +
+		"[stewardkit]\r\n" +
+		"profile = \"standard\"\r\n" +
+		"harnesses = [\"antigravity\", \"claude\", \"codex\", \"copilot\", \"junie\"] # legacy\r\n" +
+		"recommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\" # legacy cat\r\n"
+	cfgPath := filepath.Join(repo, config.ConfigFilename)
+	if err := os.WriteFile(cfgPath, []byte(legacyTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{Check: true, BackfillConfig: true}); err == nil {
+		t.Errorf("expected error when combining Check and BackfillConfig")
+	}
+	defCfg, _ := config.DefaultConfigForProfile("standard")
+	if _, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{Config: defCfg, BackfillConfig: true}); err == nil {
+		t.Errorf("expected error when combining explicit Config and BackfillConfig")
+	}
+
+	// 2. DryRun with BOTH BackfillHarnesses and BackfillConfig plans updates without writing disk.
+	dryRep, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{
+		DryRun:            true,
+		BackfillHarnesses: true,
+		BackfillConfig:    true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run combined backfill failed: %v", err)
+	}
+	if dryRep.HarnessesBackfill == nil || *dryRep.HarnessesBackfill != "updated" {
+		t.Errorf("dry-run HarnessesBackfill = %v, want updated", dryRep.HarnessesBackfill)
+	}
+	if dryRep.ConfigBackfill == nil || *dryRep.ConfigBackfill != "updated" {
+		t.Errorf("dry-run ConfigBackfill = %v, want updated", dryRep.ConfigBackfill)
+	}
+	onDiskDry, _ := os.ReadFile(cfgPath)
+	if string(onDiskDry) != legacyTOML {
+		t.Errorf("dry-run modified .stewardkit.toml")
+	}
+
+	// 3. Real run with BOTH BackfillHarnesses and BackfillConfig rewrites both cleanly preserving CRLF & comments.
+	rep, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{
+		BackfillHarnesses: true,
+		BackfillConfig:    true,
+	})
+	if err != nil {
+		t.Fatalf("combined backfill failed: %v", err)
+	}
+	if !rep.OK() {
+		t.Fatalf("combined backfill errors: %v", rep.Errors)
+	}
+	if rep.HarnessesBackfill == nil || *rep.HarnessesBackfill != "updated" {
+		t.Errorf("HarnessesBackfill = %v, want updated", rep.HarnessesBackfill)
+	}
+	if rep.ConfigBackfill == nil || *rep.ConfigBackfill != "updated" {
+		t.Errorf("ConfigBackfill = %v, want updated", rep.ConfigBackfill)
+	}
+	rewrittenBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := string(rewrittenBytes)
+	if !strings.Contains(rewritten, "# Keep header\r\n") ||
+		!strings.Contains(rewritten, "harnesses = \"all\" # legacy\r\n") ||
+		!strings.Contains(rewritten, "recommended_specialist_catalog = \"\" # legacy cat\r\n") ||
+		!strings.Contains(rewritten, "\r\n[stewardkit.specialists]\r\ntailor_missing = \"auto\"\r\n") {
+		t.Errorf("combined backfill did not preserve CRLF/comments or apply both migrations:\n%q", rewritten)
+	}
+
+	// 4. Second run is idempotent ("unchanged" for both).
+	rep2, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{
+		BackfillHarnesses: true,
+		BackfillConfig:    true,
+	})
+	if err != nil {
+		t.Fatalf("second combined backfill failed: %v", err)
+	}
+	if rep2.HarnessesBackfill == nil || *rep2.HarnessesBackfill != "unchanged" {
+		t.Errorf("second HarnessesBackfill = %v, want unchanged", rep2.HarnessesBackfill)
+	}
+	if rep2.ConfigBackfill == nil || *rep2.ConfigBackfill != "unchanged" {
+		t.Errorf("second ConfigBackfill = %v, want unchanged", rep2.ConfigBackfill)
+	}
+
+	// 5. Symlinked .stewardkit.toml fails closed on BackfillConfig.
+	if runtime.GOOS != "windows" {
+		symRepo := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside.toml")
+		if err := os.WriteFile(outside, []byte(legacyTOML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		requireSymlink(t, outside, filepath.Join(symRepo, config.ConfigFilename))
+		if _, err := installer.SyncRepo(ctx, symRepo, installer.SyncOptions{BackfillConfig: true}); err == nil {
+			t.Errorf("expected SyncRepo(BackfillConfig) to reject symlinked .stewardkit.toml")
+		}
+		outsideAfter, _ := os.ReadFile(outside)
+		if string(outsideAfter) != legacyTOML {
+			t.Errorf("symlinked .stewardkit.toml target was modified")
+		}
+	}
+
+	// 6. Regular-file parent collision (.github) fails closed before rewriting .stewardkit.toml.
+	badRepo := t.TempDir()
+	badCfgPath := filepath.Join(badRepo, config.ConfigFilename)
+	if err := os.WriteFile(badCfgPath, []byte(legacyTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badRepo, ".github"), []byte("not a dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.SyncRepo(ctx, badRepo, installer.SyncOptions{BackfillConfig: true}); err == nil {
+		t.Errorf("expected SyncRepo(BackfillConfig) to fail closed on regular-file .github")
+	}
+	badCfgAfter, _ := os.ReadFile(badCfgPath)
+	if string(badCfgAfter) != legacyTOML {
+		t.Errorf("BackfillConfig modified .stewardkit.toml despite pre-validation failure")
+	}
+}

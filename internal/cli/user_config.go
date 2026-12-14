@@ -15,10 +15,10 @@ import (
 func (a *App) newUserConfigCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "user-config",
-		Short: "Initialize, locate, or inspect user-level stewardkit defaults.",
+		Short: "Initialize, locate, inspect, or backfill user-level stewardkit defaults.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return fmt.Errorf("missing subcommand for user-config (available: init, path, show)")
+			return fmt.Errorf("missing subcommand for user-config (available: init, path, show, backfill)")
 		},
 	}
 
@@ -26,6 +26,7 @@ func (a *App) newUserConfigCommand() *cobra.Command {
 		a.newUserConfigInitCommand(),
 		a.newUserConfigPathCommand(),
 		a.newUserConfigShowCommand(),
+		a.newUserConfigBackfillCommand(),
 	)
 	return cmd
 }
@@ -73,10 +74,12 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 		orchestrationMode    string
 		requireSpecialists   bool
 		noRequireSpecialists bool
+		recommendedCatalog   string
 		deliveryMode         string
 		timezone             string
 		clockFormat          string
 		minFreeDiskGB        float64
+		tailorMissing        string
 		stateMode            string
 		excludePaths         []string
 		homeFlag             string
@@ -137,6 +140,14 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 				dm := deliveryMode
 				opts.DeliveryMode = &dm
 			}
+			if flags.Changed("recommended-specialist-catalog") {
+				cat := recommendedCatalog
+				opts.RecommendedSpecialistCatalog = &cat
+			}
+			if flags.Changed("tailor-missing") {
+				tm := tailorMissing
+				opts.SpecialistsTailorMissing = &tm
+			}
 
 			written, err := config.WriteUserConfig(target, opts)
 			if err != nil {
@@ -169,9 +180,11 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&requireSpecialists, "require-specialist-skills", false, "Require user-level specialist skills for Global Mode subagent delegation and doctor.")
 	cmd.Flags().BoolVar(&noRequireSpecialists, "no-require-specialist-skills", false, "Disable requiring user-level specialist skills for Global Mode.")
 	cmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "Default Global Mode git delivery mode (pull-request, direct-merge).")
+	cmd.Flags().StringVar(&recommendedCatalog, "recommended-specialist-catalog", config.DefaultSpecialistCatalog, "Optional recommended specialist skills catalog URL (empty string disables).")
 	cmd.Flags().StringVar(&timezone, "timezone", "local", "Preferred timezone ('local' or IANA name; default: local).")
 	cmd.Flags().StringVar(&clockFormat, "clock-format", "12h", "Preferred clock format (default: 12h).")
 	cmd.Flags().Float64Var(&minFreeDiskGB, "min-free-disk-gb", 5.0, "Minimum free disk space in GB (0 disables check; default: 5.0).")
+	cmd.Flags().StringVar(&tailorMissing, "tailor-missing", config.DefaultSpecialistsTailorMissing, "Default Global Mode behavior when a domain specialist is missing (auto, prompt, off; default: auto).")
 	cmd.Flags().StringVar(&stateMode, "state-mode", "chat", "Global Mode state storage mode (chat or external; default: chat).")
 	cmd.Flags().StringArrayVar(&excludePaths, "exclude-path", nil, "Directory path to exclude from Global Mode (repeatable).")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
@@ -304,5 +317,64 @@ func (a *App) newUserConfigShowCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output config as JSON.")
+	return cmd
+}
+
+func (a *App) newUserConfigBackfillCommand() *cobra.Command {
+	var (
+		homeFlag string
+		dryRun   bool
+		asJSON   bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "backfill",
+		Short: "Surgically backfill missing [stewardkit.specialists] defaults and legacy catalog in user config.toml.",
+		Args:  cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			homeDir, err := resolveHomeFlag(homeFlag)
+			if err != nil {
+				return a.emitError("user-config", err, asJSON)
+			}
+			res, err := config.BackfillUserConfig(config.ResolveOptions{HomeDir: homeDir}, dryRun)
+			if err != nil {
+				return a.emitError("user-config", err, asJSON)
+			}
+
+			changes := res.Changes
+			if changes == nil {
+				changes = []string{}
+			}
+			if asJSON {
+				if err := emitJSON(a.Stdout, map[string]any{
+					"ok":      true,
+					"action":  res.Action,
+					"path":    res.Path,
+					"changes": changes,
+					"dry_run": res.DryRun,
+				}); err != nil {
+					return a.emitError("user-config", err, false)
+				}
+				return nil
+			}
+
+			prefix := ""
+			if res.DryRun {
+				prefix = "[dry-run] "
+			}
+			detail := fmt.Sprintf("%s%s %s", prefix, res.Action, sanitizeTerminalPath(res.Path))
+			if res.Detail != "" {
+				detail = fmt.Sprintf("%s (%s)", detail, res.Detail)
+			}
+			printTable(a.Stdout, [][3]string{
+				{"PASS", "user-config", detail},
+			})
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview planned changes without writing.")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output result as JSON.")
 	return cmd
 }

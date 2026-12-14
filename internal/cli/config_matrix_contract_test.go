@@ -2359,3 +2359,126 @@ max_followups_before_checkin = %d
 		}
 	}
 }
+
+// TestConfigMatrixSpecialistsPrecedenceAndBackfillContract pins [stewardkit.specialists]
+// defaults, Project vs Global vs Excluded mode precedence, local lock-out, and CLI provenance.
+func TestConfigMatrixSpecialistsPrecedenceAndBackfillContract(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+
+	// 1. User config sets custom Global Mode specialists settings and excludes exclRepo.
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclRepo := filepath.Join(tmpDir, "excl_repo")
+	if err := os.MkdirAll(exclRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmPrompt := "prompt"
+	minScore := 6.5
+	ttl := 15
+	stale := 60
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.SpecialistsTailorMissing = &tmPrompt
+	ucOpts.SpecialistsMinMatchScore = &minScore
+	ucOpts.SpecialistsTTLDays = &ttl
+	ucOpts.SpecialistsInstalledStaleDays = &stale
+	ucOpts.ExcludePaths = []string{exclRepo}
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatalf("WriteUserConfig: %v", err)
+	}
+
+	// 2. Across all 3 profiles (light, standard, strict), newly initialized repos emit defaults
+	//    and Project Mode ignores user config's [stewardkit.specialists] overrides.
+	for _, prof := range config.ValidProfiles {
+		pRepo := filepath.Join(tmpDir, "proj_"+prof)
+		if _, err := installer.InitRepo(ctx, pRepo, installer.InitOptions{
+			Profile:       omcStrPtr(prof),
+			Harnesses:     []string{"claude"},
+			MinFreeDiskGB: omcFloatPtr(0.0),
+		}); err != nil {
+			t.Fatalf("InitRepo(%s): %v", prof, err)
+		}
+		code, out, errOut := runCLI(t, nil, "config", pRepo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("[%s] config --json failed (%d): %s %s", prof, code, out, errOut)
+		}
+		var payload struct {
+			Mode    string            `json:"mode"`
+			Config  config.ConfigDict `json:"config"`
+			Sources map[string]string `json:"sources"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("[%s] invalid JSON: %v", prof, err)
+		}
+		if payload.Mode != config.ModeProject {
+			t.Errorf("[%s] Mode = %q, want project", prof, payload.Mode)
+		}
+		if payload.Config.Specialists != config.DefaultSpecialistsConfig() {
+			t.Errorf("[%s] Project Mode Specialists = %+v, want defaults", prof, payload.Config.Specialists)
+		}
+		if payload.Sources["specialists.tailor_missing"] != "shared" {
+			t.Errorf("[%s] specialists.tailor_missing source = %q, want shared", prof, payload.Sources["specialists.tailor_missing"])
+		}
+	}
+
+	// 3. Global Mode honors the 4 user keys while forcing storage="cache" and repo_dir=".stewardkit/specialists".
+	globalRepo := filepath.Join(tmpDir, "global_repo")
+	if err := os.MkdirAll(globalRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, gOut, gErr := runCLI(t, nil, "config", globalRepo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("Global config --json failed (%d): %s %s", code, gOut, gErr)
+	}
+	var gPayload struct {
+		Mode          string            `json:"mode"`
+		UserOverrides []string          `json:"user_overrides"`
+		Config        config.ConfigDict `json:"config"`
+		Sources       map[string]string `json:"sources"`
+	}
+	if err := json.Unmarshal([]byte(gOut), &gPayload); err != nil {
+		t.Fatal(err)
+	}
+	if gPayload.Mode != config.ModeGlobal ||
+		gPayload.Config.Specialists.TailorMissing != "prompt" ||
+		gPayload.Config.Specialists.MinMatchScore != 6.5 ||
+		gPayload.Config.Specialists.TTLDays != 15 ||
+		gPayload.Config.Specialists.InstalledStaleDays != 60 ||
+		gPayload.Config.Specialists.Storage != "cache" ||
+		gPayload.Config.Specialists.RepoDir != ".stewardkit/specialists" {
+		t.Errorf("Global Mode Specialists mismatch: %+v", gPayload)
+	}
+	if gPayload.Sources["specialists.tailor_missing"] != "user" ||
+		gPayload.Sources["specialists.storage"] != "default" ||
+		gPayload.Sources["specialists.repo_dir"] != "default" {
+		t.Errorf("Global Mode Specialists sources mismatch: %+v", gPayload.Sources)
+	}
+
+	// 4. Excluded Mode resolves cleanly without error.
+	code, eOut, eErr := runCLI(t, nil, "config", exclRepo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("Excluded config --json failed (%d): %s %s", code, eOut, eErr)
+	}
+	var ePayload struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.Unmarshal([]byte(eOut), &ePayload); err != nil || ePayload.Mode != config.ModeExcluded {
+		t.Errorf("Excluded Mode mismatch: out=%q err=%v", eOut, err)
+	}
+
+	// 5. .stewardkit.local.toml attempting to override [stewardkit.specialists] fails closed via CLI.
+	lockRepo := filepath.Join(tmpDir, "proj_strict")
+	writeFixtureFile(t, lockRepo, config.LocalConfigFilename, "[stewardkit.specialists]\ntailor_missing = \"off\"\n")
+	code, lockOut, _ := runCLI(t, nil, "config", lockRepo, "--home", home, "--json")
+	if code != 1 || !strings.Contains(lockOut, "locked to shared") {
+		t.Errorf("local [stewardkit.specialists] override expected exit 1 locked error, got code=%d out=%q", code, lockOut)
+	}
+}

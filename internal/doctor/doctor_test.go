@@ -527,7 +527,8 @@ func TestOrchestrationModeMatrixAndSpecialistPolicies(t *testing.T) {
 		t.Errorf("expected specialists PASS via local single-agent override, got %+v", spec)
 	}
 
-	// 3. Light & Standard profiles with 0 specialists: WARN with catalog, PASS when catalog disabled
+	// 3. Light & Standard profiles with 0 specialists: PASS with empty default catalog, WARN with explicit custom catalog
+	const customCatalog = "https://example.com/team-specialists"
 	for _, prof := range []string{"light", "standard"} {
 		pRepo := filepath.Join(tmp, "repo_prof_"+prof)
 		if _, err := installer.InitRepo(context.Background(), pRepo, installer.InitOptions{
@@ -539,35 +540,36 @@ func TestOrchestrationModeMatrixAndSpecialistPolicies(t *testing.T) {
 		}
 		initGitRepo(t, pRepo, "feat/"+prof, "main")
 
-		rep, err := RunDoctor(context.Background(), pRepo, DoctorOptions{
-			HomeDir:     home,
-			KitRoot:     kit,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("RunDoctor(%s): %v", prof, err)
-		}
-		spec := findCheck(t, rep.Checks, "specialists")
-		if !rep.OK || spec.Status != checks.StatusWarn || !strings.Contains(spec.Detail, config.DefaultSpecialistCatalog) {
-			t.Errorf("profile %s with default catalog: got OK=%v spec=%+v", prof, rep.OK, spec)
-		}
-
-		// Disable catalog -> PASS
-		cfg, _ := config.Load(context.Background(), pRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
-		cfg.RecommendedSpecialistCatalog = ""
-		if _, err := config.WriteConfig(pRepo, cfg, false); err != nil {
-			t.Fatal(err)
-		}
+		// Empty default catalog -> PASS
 		repNoCat, err := RunDoctor(context.Background(), pRepo, DoctorOptions{
 			HomeDir:     home,
 			KitRoot:     kit,
 			DiskUsageFn: ampleDisk,
 		})
 		if err != nil {
-			t.Fatalf("RunDoctor(%s, no cat): %v", prof, err)
+			t.Fatalf("RunDoctor(%s, default empty cat): %v", prof, err)
 		}
-		if spec2 := findCheck(t, repNoCat.Checks, "specialists"); spec2.Status != checks.StatusPass {
-			t.Errorf("profile %s with empty catalog: expected PASS, got %+v", prof, spec2)
+		if spec := findCheck(t, repNoCat.Checks, "specialists"); !repNoCat.OK || spec.Status != checks.StatusPass {
+			t.Errorf("profile %s with empty default catalog: expected OK+PASS, got OK=%v spec=%+v", prof, repNoCat.OK, spec)
+		}
+
+		// Explicit custom catalog -> WARN referencing catalog URL
+		cfg, _ := config.Load(context.Background(), pRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		cfg.RecommendedSpecialistCatalog = customCatalog
+		if _, err := config.WriteConfig(pRepo, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		repWithCat, err := RunDoctor(context.Background(), pRepo, DoctorOptions{
+			HomeDir:     home,
+			KitRoot:     kit,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor(%s, custom cat): %v", prof, err)
+		}
+		spec2 := findCheck(t, repWithCat.Checks, "specialists")
+		if !repWithCat.OK || spec2.Status != checks.StatusWarn || !strings.Contains(spec2.Detail, customCatalog) {
+			t.Errorf("profile %s with custom catalog: got OK=%v spec=%+v", prof, repWithCat.OK, spec2)
 		}
 	}
 

@@ -178,7 +178,17 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 	if len(cfg.Tests.Command) > 0 {
 		lines = append(lines, fmt.Sprintf("command = %s", tomlStrList(cfg.Tests.Command)))
 	}
-	lines = append(lines, "")
+	lines = append(lines,
+		"",
+		"[stewardkit.specialists]",
+		fmt.Sprintf("tailor_missing = %s", tomlStr(cfg.Specialists.TailorMissing)),
+		fmt.Sprintf("storage = %s", tomlStr(cfg.Specialists.Storage)),
+		fmt.Sprintf("repo_dir = %s", tomlStr(cfg.Specialists.RepoDir)),
+		fmt.Sprintf("min_match_score = %s", FormatFloat(cfg.Specialists.MinMatchScore)),
+		fmt.Sprintf("ttl_days = %d", cfg.Specialists.TTLDays),
+		fmt.Sprintf("installed_stale_days = %d", cfg.Specialists.InstalledStaleDays),
+		"",
+	)
 	return strings.Join(lines, "\n"), nil
 }
 
@@ -233,26 +243,40 @@ type UserConfigInitOptions struct {
 	AllowOvernightLoops          *bool
 	SecurityAudit                *bool
 	PerformanceAudit             *bool
-	Timezone                     string
-	ClockFormat                  string
-	StateMode                    string
-	ExcludePaths                 []string
-	SchemaVersion                int
-	Force                        bool
+	Timezone                      string
+	ClockFormat                   string
+	SpecialistsTailorMissing      *string
+	SpecialistsMinMatchScore      *float64
+	SpecialistsTTLDays            *int
+	SpecialistsInstalledStaleDays *int
+	StateMode                     string
+	ExcludePaths                  []string
+	SchemaVersion                 int
+	Force                         bool
 }
 
 // DefaultUserConfigInitOptions returns UserConfigInitOptions with StewardKit's standard defaults.
 func DefaultUserConfigInitOptions() UserConfigInitOptions {
+	defaultCatalog := DefaultSpecialistCatalog
+	defaultTailorMissing := DefaultSpecialistsTailorMissing
+	defaultMinMatchScore := DefaultSpecialistsMinMatchScore
+	defaultTTLDays := DefaultSpecialistsTTLDays
+	defaultInstalledStaleDays := DefaultSpecialistsInstalledStaleDays
 	return UserConfigInitOptions{
-		Profile:          "standard",
-		MinFreeDiskGB:    5.0,
-		HasMinFreeDiskGB: true,
-		DiskCheckPath:    "",
-		Timezone:         "local",
-		ClockFormat:      "12h",
-		StateMode:        "chat",
-		ExcludePaths:     []string{},
-		SchemaVersion:    CurrentSchemaVersion,
+		Profile:                       "standard",
+		RecommendedSpecialistCatalog:  &defaultCatalog,
+		MinFreeDiskGB:                 5.0,
+		HasMinFreeDiskGB:              true,
+		DiskCheckPath:                 "",
+		Timezone:                      "local",
+		ClockFormat:                   "12h",
+		SpecialistsTailorMissing:      &defaultTailorMissing,
+		SpecialistsMinMatchScore:      &defaultMinMatchScore,
+		SpecialistsTTLDays:            &defaultTTLDays,
+		SpecialistsInstalledStaleDays: &defaultInstalledStaleDays,
+		StateMode:                     "chat",
+		ExcludePaths:                  []string{},
+		SchemaVersion:                 CurrentSchemaVersion,
 	}
 }
 
@@ -326,6 +350,23 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		return "", err
 	}
 
+	specChecked := DefaultSpecialistsConfig()
+	if opts.SpecialistsTailorMissing != nil {
+		specChecked.TailorMissing = *opts.SpecialistsTailorMissing
+	}
+	if opts.SpecialistsMinMatchScore != nil {
+		specChecked.MinMatchScore = *opts.SpecialistsMinMatchScore
+	}
+	if opts.SpecialistsTTLDays != nil {
+		specChecked.TTLDays = *opts.SpecialistsTTLDays
+	}
+	if opts.SpecialistsInstalledStaleDays != nil {
+		specChecked.InstalledStaleDays = *opts.SpecialistsInstalledStaleDays
+	}
+	if err := specChecked.Validate(); err != nil {
+		return "", err
+	}
+
 	projChecked := ProjectlessConfig{
 		StateMode:    opts.StateMode,
 		ExcludePaths: nonNilStrings(opts.ExcludePaths),
@@ -393,6 +434,28 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		"[stewardkit.docs]",
 		fmt.Sprintf("timezone = %s", tomlStr(docsChecked.Timezone)),
 		fmt.Sprintf("clock_format = %s", tomlStr(docsChecked.ClockFormat)),
+	)
+
+	if opts.SpecialistsTailorMissing != nil ||
+		opts.SpecialistsMinMatchScore != nil ||
+		opts.SpecialistsTTLDays != nil ||
+		opts.SpecialistsInstalledStaleDays != nil {
+		lines = append(lines, "", "[stewardkit.specialists]")
+		if opts.SpecialistsTailorMissing != nil {
+			lines = append(lines, fmt.Sprintf("tailor_missing = %s", tomlStr(specChecked.TailorMissing)))
+		}
+		if opts.SpecialistsMinMatchScore != nil {
+			lines = append(lines, fmt.Sprintf("min_match_score = %s", FormatFloat(specChecked.MinMatchScore)))
+		}
+		if opts.SpecialistsTTLDays != nil {
+			lines = append(lines, fmt.Sprintf("ttl_days = %d", specChecked.TTLDays))
+		}
+		if opts.SpecialistsInstalledStaleDays != nil {
+			lines = append(lines, fmt.Sprintf("installed_stale_days = %d", specChecked.InstalledStaleDays))
+		}
+	}
+
+	lines = append(lines,
 		"",
 		"[stewardkit.projectless]",
 		fmt.Sprintf("state_mode = %s", tomlStr(projChecked.StateMode)),
@@ -418,7 +481,8 @@ func WriteUserConfig(path string, opts UserConfigInitOptions) (string, error) {
 	if err != nil {
 		return "", wrapConfigError(err, "unable to inspect user config path %s: %v", target, err)
 	}
-	resolvedTarget := filepath.Join(resolvedParent, filepath.Base(target))
+	base := filepath.Base(target)
+	resolvedTarget := filepath.Join(resolvedParent, base)
 
 	isLink, err := fsutil.IsSymlinkOrJunction(resolvedTarget)
 	if err != nil {
@@ -440,7 +504,24 @@ func WriteUserConfig(path string, opts UserConfigInitOptions) (string, error) {
 		return "", wrapConfigError(statErr, "unable to inspect user config path %s: %v", target, statErr)
 	}
 
-	if err := fsutil.WriteFileAtomic(target, []byte(normalizeLF(content)), 0); err != nil {
+	if parentInfo, pErr := os.Stat(resolvedParent); pErr != nil {
+		if !errors.Is(pErr, os.ErrNotExist) {
+			return "", wrapConfigError(pErr, "unable to inspect user config directory %s: %v", resolvedParent, pErr)
+		}
+		if err := os.MkdirAll(resolvedParent, 0o755); err != nil {
+			return "", wrapConfigError(err, "unable to write user config %s: %v", target, err)
+		}
+	} else if !parentInfo.IsDir() {
+		return "", newConfigError("user config parent directory %s is not a directory", resolvedParent)
+	}
+
+	if err := fsutil.WriteFileAtomicInRoot(resolvedParent, base, []byte(normalizeLF(content)), 0); err != nil {
+		if errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			return "", newConfigError("refusing to overwrite symlinked user config: %s", target)
+		}
+		if errors.Is(err, fsutil.ErrNotRegularFile) {
+			return "", newConfigError("user config path must be a regular file, not a directory: %s", target)
+		}
 		return "", wrapConfigError(err, "unable to write user config %s: %v", target, err)
 	}
 	return target, nil

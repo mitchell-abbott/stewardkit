@@ -335,10 +335,19 @@ func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
 		return nil, wrapConfigError(err, "unable to read %s: %v", ucFile, err)
 	}
 
+	return parseUserConfigTOML(rawText, ucFile)
+}
+
+func parseUserConfigTOML(rawText, ucFile string) (*UserConfig, error) {
 	data, err := decodeTOMLMap(rawText, ucFile)
 	if err != nil {
 		return nil, err
 	}
+	return parseUserConfigTOMLMap(data, ucFile)
+}
+
+func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, error) {
+	var err error
 
 	schemaVersion := CurrentSchemaVersion
 	if wkCand, ok := data["stewardkit"].(map[string]any); ok {
@@ -383,6 +392,7 @@ func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
 			Hygiene:        map[string]any{},
 			Bar:            map[string]any{},
 			Docs:           map[string]any{},
+			Specialists:    map[string]any{},
 			ProjectlessRaw: map[string]any{},
 			Projectless:    DefaultProjectlessConfig(),
 			Warnings:       warnings,
@@ -448,6 +458,21 @@ func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
 			return nil, err
 		}
 		docsRaw = m
+	}
+
+	specialistsRaw := map[string]any{}
+	if rawSpec, ok := wk["specialists"]; ok {
+		m, isMap := rawSpec.(map[string]any)
+		if !isMap {
+			return nil, newConfigError("[stewardkit.specialists] in %s must be a table", ucFile)
+		}
+		if err := checkUserTableKeys(
+			m, "[stewardkit.specialists]", UserAllowedSpecialistsKeys, userRepoOnlySpecialistsKeys,
+			ucFile, isNewerSchema, &warnings, schemaVersion,
+		); err != nil {
+			return nil, err
+		}
+		specialistsRaw = m
 	}
 
 	projRaw, err := expectTable(wk, "projectless", UserAllowedProjectlessKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
@@ -619,6 +644,52 @@ func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
 		docsValid["clock_format"] = docsChecked.ClockFormat
 	}
 
+	specChecked := DefaultSpecialistsConfig()
+	if rawTM, ok := specialistsRaw["tailor_missing"]; ok {
+		s, err := parseStringStrict(rawTM, "specialists.tailor_missing")
+		if err != nil {
+			return nil, newConfigError("specialists.tailor_missing must be one of %s (got %v)", strings.Join(ValidSpecialistsTailorMissing, ", "), rawTM)
+		}
+		specChecked.TailorMissing = s
+	}
+	if rawMin, ok := specialistsRaw["min_match_score"]; ok {
+		f, err := parseFloatStrict(rawMin, "specialists.min_match_score")
+		if err != nil {
+			return nil, err
+		}
+		specChecked.MinMatchScore = f
+	}
+	if rawTTL, ok := specialistsRaw["ttl_days"]; ok {
+		n, err := parseIntStrict(rawTTL, "specialists.ttl_days")
+		if err != nil {
+			return nil, newConfigError("specialists.ttl_days must be an integer >= 0")
+		}
+		specChecked.TTLDays = n
+	}
+	if rawStale, ok := specialistsRaw["installed_stale_days"]; ok {
+		n, err := parseIntStrict(rawStale, "specialists.installed_stale_days")
+		if err != nil {
+			return nil, newConfigError("specialists.installed_stale_days must be an integer >= 0")
+		}
+		specChecked.InstalledStaleDays = n
+	}
+	if err := specChecked.Validate(); err != nil {
+		return nil, err
+	}
+	specValid := make(map[string]any)
+	if _, ok := specialistsRaw["tailor_missing"]; ok {
+		specValid["tailor_missing"] = specChecked.TailorMissing
+	}
+	if _, ok := specialistsRaw["min_match_score"]; ok {
+		specValid["min_match_score"] = specChecked.MinMatchScore
+	}
+	if _, ok := specialistsRaw["ttl_days"]; ok {
+		specValid["ttl_days"] = specChecked.TTLDays
+	}
+	if _, ok := specialistsRaw["installed_stale_days"]; ok {
+		specValid["installed_stale_days"] = specChecked.InstalledStaleDays
+	}
+
 	projChecked := DefaultProjectlessConfig()
 	if rawSM, ok := projRaw["state_mode"]; ok {
 		s, err := parseStringStrict(rawSM, "projectless.state_mode")
@@ -653,6 +724,7 @@ func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
 		Hygiene:        hygValid,
 		Bar:            barValid,
 		Docs:           docsValid,
+		Specialists:    specValid,
 		ProjectlessRaw: projValid,
 		Projectless:    projChecked,
 		Warnings:       warnings,
@@ -951,6 +1023,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	uHyg := map[string]any{}
 	uBar := map[string]any{}
 	uDocs := map[string]any{}
+	uSpec := map[string]any{}
 	uProjRaw := map[string]any{}
 	uProj := DefaultProjectlessConfig()
 	warnings := []string{}
@@ -963,6 +1036,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		uHyg = userData.Hygiene
 		uBar = userData.Bar
 		uDocs = userData.Docs
+		uSpec = userData.Specialists
 		uProjRaw = userData.ProjectlessRaw
 		uProj = userData.Projectless
 		warnings = slices.Clone(userData.Warnings)
@@ -1031,6 +1105,21 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		barCfg.PerformanceAudit = v
 	}
 
+	// Global Mode ALWAYS forces storage = "cache" and repo_dir = DefaultSpecialistsRepoDir.
+	specCfg := DefaultSpecialistsConfig()
+	if v, ok := uSpec["tailor_missing"].(string); ok {
+		specCfg.TailorMissing = v
+	}
+	if v, ok := uSpec["min_match_score"].(float64); ok {
+		specCfg.MinMatchScore = v
+	}
+	if v, ok := uSpec["ttl_days"].(int); ok {
+		specCfg.TTLDays = v
+	}
+	if v, ok := uSpec["installed_stale_days"].(int); ok {
+		specCfg.InstalledStaleDays = v
+	}
+
 	userOverrides := []string{}
 	for _, key := range []string{"profile", "orchestration_mode", "require_specialist_skills", "recommended_specialist_catalog"} {
 		if _, ok := uWK[key]; ok {
@@ -1055,6 +1144,11 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	for _, key := range []string{"timezone", "clock_format"} {
 		if _, ok := uDocs[key]; ok {
 			userOverrides = append(userOverrides, "docs."+key)
+		}
+	}
+	for _, key := range []string{"tailor_missing", "min_match_score", "ttl_days", "installed_stale_days"} {
+		if _, ok := uSpec[key]; ok {
+			userOverrides = append(userOverrides, "specialists."+key)
 		}
 	}
 	for _, key := range []string{"state_mode", "exclude_paths"} {
@@ -1092,6 +1186,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		Bar:                          barCfg,
 		Docs:                         docsCfg,
 		Tests:                        DefaultTestsConfig(),
+		Specialists:                  specCfg,
 		LocalOverrides:               []string{},
 		ConfigWarnings:               warnings,
 		Mode:                         mode,
@@ -1140,6 +1235,12 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"tests.check_doc_readers":              "default",
 		"tests.ignore_globs":                   "default",
 		"tests.command":                        "default",
+		"specialists.tailor_missing":           srcIf(uSpec, "tailor_missing", "user", "default"),
+		"specialists.storage":                  "default",
+		"specialists.repo_dir":                 "default",
+		"specialists.min_match_score":          srcIf(uSpec, "min_match_score", "user", "default"),
+		"specialists.ttl_days":                 srcIf(uSpec, "ttl_days", "user", "default"),
+		"specialists.installed_stale_days":     srcIf(uSpec, "installed_stale_days", "user", "default"),
 		"projectless.state_mode":               srcIf(uProjRaw, "state_mode", "user", "default"),
 		"projectless.exclude_paths":            srcIf(uProjRaw, "exclude_paths", "user", "default"),
 	}
@@ -1228,17 +1329,64 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 			return nil, wrapConfigError(err, "unable to read %s: %v", cfgFile, err)
 		}
 	}
-	data, err := decodeTOMLMap(rawText, cfgFile)
+	// Layer 2 (Project Mode): optional user-level fallbacks for ONLY the 7 personal/machine keys.
+	var userData *UserConfig
+	if !opts.DisableUser {
+		userData, err = LoadUserConfig(opts.resolveOpts())
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sharedCfg, sources, err := parseProjectConfigTOML(rawText, cfgFile, userData)
 	if err != nil {
 		return nil, err
 	}
+
+	if opts.DisableLocal {
+		return &ResolvedConfig{Config: sharedCfg, Sources: sources}, nil
+	}
+
+	merged, err := applyLocalOverrides(sharedCfg, filepath.Join(filepath.Dir(cfgFile), LocalConfigFilename))
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range merged.LocalOverrides {
+		sources[key] = "local"
+	}
+	return &ResolvedConfig{Config: merged, Sources: sources}, nil
+}
+
+// ParseProjectConfigTOML decodes and validates a Project Mode .stewardkit.toml
+// string in memory without reading local or user override layers.
+func ParseProjectConfigTOML(rawText, cfgFile string) (*Config, error) {
+	if cfgFile == "" {
+		cfgFile = ConfigFilename
+	}
+	cfg, _, err := parseProjectConfigTOML(rawText, cfgFile, nil)
+	if err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func parseProjectConfigTOML(rawText, cfgFile string, userData *UserConfig) (*Config, map[string]string, error) {
+	data, err := decodeTOMLMap(rawText, cfgFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	return parseProjectConfigTOMLMap(data, cfgFile, userData)
+}
+
+func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *UserConfig) (*Config, map[string]string, error) {
+	var err error
 
 	schemaVersion := CurrentSchemaVersion
 	if wkCand, ok := data["stewardkit"].(map[string]any); ok {
 		if rawSV, hasSV := wkCand["schema_version"]; hasSV {
 			schemaVersion, err = parseSchemaVersion(rawSV)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
@@ -1259,7 +1407,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 				cfgFile, schemaVersion, strings.Join(unknownRoot, ", "),
 			))
 		} else {
-			return nil, newConfigError(
+			return nil, nil, newConfigError(
 				"unknown top-level key(s) in %s: %s (all settings live under [stewardkit])",
 				cfgFile, strings.Join(unknownRoot, ", "),
 			)
@@ -1268,11 +1416,11 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 
 	rawWK, hasWK := data["stewardkit"]
 	if !hasWK {
-		return nil, newConfigError("missing required [stewardkit] table in %s", cfgFile)
+		return nil, nil, newConfigError("missing required [stewardkit] table in %s", cfgFile)
 	}
 	wk, ok := rawWK.(map[string]any)
 	if !ok {
-		return nil, newConfigError("[stewardkit] in %s must be a table", cfgFile)
+		return nil, nil, newConfigError("[stewardkit] in %s must be a table", cfgFile)
 	}
 	unknownWK := sortedUnknownKeys(wk, stewardkitKeys)
 	if len(unknownWK) > 0 {
@@ -1282,7 +1430,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 				cfgFile, schemaVersion, strings.Join(unknownWK, ", "),
 			))
 		} else {
-			return nil, newConfigError(
+			return nil, nil, newConfigError(
 				"unknown [stewardkit] key(s) in %s: %s",
 				cfgFile, strings.Join(unknownWK, ", "),
 			)
@@ -1293,44 +1441,40 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawProfile, hasProf := wk["profile"]; hasProf {
 		pStr, pErr := parseStringStrict(rawProfile, "profile")
 		if pErr != nil {
-			return nil, newConfigError("profile must be one of %s (got %v)", strings.Join(ValidProfiles, ", "), rawProfile)
+			return nil, nil, newConfigError("profile must be one of %s (got %v)", strings.Join(ValidProfiles, ", "), rawProfile)
 		}
 		profile, err = validateProfileValue(pStr)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	pdef := ProfileDefaults[profile]
 
 	gitRaw, err := expectTable(wk, "git", gitKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	hygieneRaw, err := expectTable(wk, "hygiene", hygieneKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	barRaw, err := expectTable(wk, "bar", barKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	docsRaw, err := expectTable(wk, "docs", docsKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	testsRaw, err := expectTable(wk, "tests", testsKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	specialistsRaw, err := expectTable(wk, "specialists", specialistsKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	// Layer 2 (Project Mode): optional user-level fallbacks for ONLY the 7 personal/machine keys.
-	var userData *UserConfig
-	if !opts.DisableUser {
-		userData, err = LoadUserConfig(opts.resolveOpts())
-		if err != nil {
-			return nil, err
-		}
-	}
 	uWK := map[string]any{}
 	uHyg := map[string]any{}
 	uDocs := map[string]any{}
@@ -1355,7 +1499,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawOM, ok := wk["orchestration_mode"]; ok {
 		s, err := parseStringStrict(rawOM, "orchestration_mode")
 		if err != nil {
-			return nil, newConfigError("orchestration_mode must be one of %s (got %v)", strings.Join(ValidOrchestrationModes, ", "), rawOM)
+			return nil, nil, newConfigError("orchestration_mode must be one of %s (got %v)", strings.Join(ValidOrchestrationModes, ", "), rawOM)
 		}
 		effOrch, srcOrch = s, "shared"
 	} else if uOM, ok := uWK["orchestration_mode"].(string); ok {
@@ -1369,7 +1513,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawCat, ok := wk["recommended_specialist_catalog"]; ok {
 		s, err := parseStringStrict(rawCat, "recommended_specialist_catalog")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		effCat, srcCat = s, "shared"
 	} else if uCat, ok := uWK["recommended_specialist_catalog"].(string); ok {
@@ -1383,7 +1527,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawTZ, ok := docsRaw["timezone"]; ok {
 		s, err := parseStringStrict(rawTZ, "docs.timezone")
 		if err != nil {
-			return nil, newConfigError("docs.timezone must be a non-empty string")
+			return nil, nil, newConfigError("docs.timezone must be a non-empty string")
 		}
 		effTZ, srcTZ = s, "shared"
 	} else if uTZ, ok := uDocs["timezone"].(string); ok {
@@ -1397,7 +1541,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawCF, ok := docsRaw["clock_format"]; ok {
 		s, err := parseStringStrict(rawCF, "docs.clock_format")
 		if err != nil {
-			return nil, newConfigError("docs.clock_format must be one of %s (got %v)", strings.Join(ValidClockFormats, ", "), rawCF)
+			return nil, nil, newConfigError("docs.clock_format must be one of %s (got %v)", strings.Join(ValidClockFormats, ", "), rawCF)
 		}
 		effClock, srcClock = s, "shared"
 	} else if uCF, ok := uDocs["clock_format"].(string); ok {
@@ -1412,7 +1556,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawGB, ok := hygieneRaw["min_free_disk_gb"]; ok {
 		f, err := parseFloatStrict(rawGB, "hygiene.min_free_disk_gb")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		effDiskGB, srcDiskGB = f, "shared"
 	} else if uGB, ok := uHyg["min_free_disk_gb"].(float64); ok {
@@ -1426,7 +1570,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawDP, ok := hygieneRaw["disk_check_path"]; ok {
 		s, err := parseStringStrict(rawDP, "hygiene.disk_check_path")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		effDiskPath, srcDiskPath = s, "shared"
 	} else if uDP, ok := uHyg["disk_check_path"].(string); ok {
@@ -1441,7 +1585,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawOV, ok := hygieneRaw["allow_overnight_loops"]; ok {
 		b, err := parseBoolStrict(rawOV, "hygiene.allow_overnight_loops")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		effOvernight, srcOvernight = b, "shared"
 	} else if uOV, ok := uHyg["allow_overnight_loops"].(bool); ok {
@@ -1456,28 +1600,28 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawDB, ok := gitRaw["default_branch"]; ok {
 		s, err := parseStringStrict(rawDB, "git.default_branch")
 		if err != nil {
-			return nil, newConfigError("git.default_branch must be a non-empty string")
+			return nil, nil, newConfigError("git.default_branch must be a non-empty string")
 		}
 		gitCfg.DefaultBranch = s
 	}
 	if rawDM, ok := gitRaw["delivery_mode"]; ok {
 		s, err := parseStringStrict(rawDM, "git.delivery_mode")
 		if err != nil {
-			return nil, newConfigError("git.delivery_mode must be one of %s (got %v)", strings.Join(ValidDeliveryModes, ", "), rawDM)
+			return nil, nil, newConfigError("git.delivery_mode must be one of %s (got %v)", strings.Join(ValidDeliveryModes, ", "), rawDM)
 		}
 		gitCfg.DeliveryMode = s
 	}
 	if rawMS, ok := gitRaw["merge_strategy"]; ok {
 		s, err := parseStringStrict(rawMS, "git.merge_strategy")
 		if err != nil {
-			return nil, newConfigError("git.merge_strategy must be one of %s (got %v)", strings.Join(ValidMergeStrategies, ", "), rawMS)
+			return nil, nil, newConfigError("git.merge_strategy must be one of %s (got %v)", strings.Join(ValidMergeStrategies, ", "), rawMS)
 		}
 		gitCfg.MergeStrategy = s
 	}
 	if rawGlobs, ok := gitRaw["blocked_staged_globs"]; ok {
 		sl, err := parseStringSliceStrict(rawGlobs, "git.blocked_staged_globs")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		gitCfg.BlockedStagedGlobs = sl
 	}
@@ -1491,7 +1635,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawMax, ok := hygieneRaw["max_followups_before_checkin"]; ok {
 		n, err := parseIntStrict(rawMax, "hygiene.max_followups_before_checkin")
 		if err != nil {
-			return nil, newConfigError("hygiene.max_followups_before_checkin must be an integer >= 0")
+			return nil, nil, newConfigError("hygiene.max_followups_before_checkin must be an integer >= 0")
 		}
 		hygCfg.MaxFollowupsBeforeCheckin = n
 	}
@@ -1502,41 +1646,41 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawIntent, ok := docsRaw["intent"]; ok {
 		s, err := parseStringStrict(rawIntent, "docs.intent")
 		if err != nil {
-			return nil, newConfigError("docs.intent must be a non-empty relative path string")
+			return nil, nil, newConfigError("docs.intent must be a non-empty relative path string")
 		}
 		docsCfg.Intent = s
 	}
 	if rawHow, ok := docsRaw["how_it_works"]; ok {
 		s, err := parseStringStrict(rawHow, "docs.how_it_works")
 		if err != nil {
-			return nil, newConfigError("docs.how_it_works must be a non-empty relative path string")
+			return nil, nil, newConfigError("docs.how_it_works must be a non-empty relative path string")
 		}
 		docsCfg.HowItWorks = s
 	}
 	if rawTestsDoc, ok := docsRaw["tests"]; ok {
 		s, err := parseStringStrict(rawTestsDoc, "docs.tests")
 		if err != nil {
-			return nil, newConfigError("docs.tests must be a non-empty relative path string")
+			return nil, nil, newConfigError("docs.tests must be a non-empty relative path string")
 		}
 		docsCfg.Tests = s
 	}
 	if rawFindings, ok := docsRaw["findings"]; ok {
 		s, err := parseStringStrict(rawFindings, "docs.findings")
 		if err != nil {
-			return nil, newConfigError("docs.findings must be a relative path string or empty string to disable")
+			return nil, nil, newConfigError("docs.findings must be a relative path string or empty string to disable")
 		}
 		docsCfg.Findings = s
 	}
 	if rawNits, ok := docsRaw["nits_dir"]; ok {
 		s, err := parseStringStrict(rawNits, "docs.nits_dir")
 		if err != nil {
-			return nil, newConfigError("docs.nits_dir must be a relative path string or empty string to disable")
+			return nil, nil, newConfigError("docs.nits_dir must be a relative path string or empty string to disable")
 		}
 		docsCfg.NitsDir = s
 	}
 	// Validate docsCfg early so normalized docs.intent / findings / nits_dir feed bar defaults.
 	if err := docsCfg.Validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	defaultExempt := []string{}
@@ -1558,49 +1702,49 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawRC, ok := barRaw["real_cases_only"]; ok {
 		b, err := parseBoolStrict(rawRC, "bar.real_cases_only")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		barCfg.RealCasesOnly = b
 	}
 	if rawNoFig, ok := barRaw["no_test_figures_in_docs"]; ok {
 		b, err := parseBoolStrict(rawNoFig, "bar.no_test_figures_in_docs")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		barCfg.NoTestFiguresInDocs = b
 	}
 	if rawParity, ok := barRaw["require_tests_doc_parity"]; ok {
 		b, err := parseBoolStrict(rawParity, "bar.require_tests_doc_parity")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		barCfg.RequireTestsDocParity = b
 	}
 	if rawSec, ok := barRaw["security_audit"]; ok {
 		b, err := parseBoolStrict(rawSec, "bar.security_audit")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		barCfg.SecurityAudit = b
 	}
 	if rawPerf, ok := barRaw["performance_audit"]; ok {
 		b, err := parseBoolStrict(rawPerf, "bar.performance_audit")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		barCfg.PerformanceAudit = b
 	}
 	if rawProt, ok := barRaw["protected_files"]; ok {
 		sl, err := parseStringSliceStrict(rawProt, "bar.protected_files")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		barCfg.ProtectedFiles = sl
 	}
 	if rawEx, ok := barRaw["exempt_review_files"]; ok {
 		sl, err := parseStringSliceStrict(rawEx, "bar.exempt_review_files")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		barCfg.ExemptReviewFiles = sl
 	}
@@ -1609,37 +1753,82 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawRoots, ok := testsRaw["roots"]; ok {
 		sl, err := parseStringSliceStrict(rawRoots, "tests.roots")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		testsCfg.Roots = sl
 	}
 	if rawCDR, ok := testsRaw["check_doc_readers"]; ok {
 		b, err := parseBoolStrict(rawCDR, "tests.check_doc_readers")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		testsCfg.CheckDocReaders = b
 	}
 	if rawIG, ok := testsRaw["ignore_globs"]; ok {
 		sl, err := parseStringSliceStrict(rawIG, "tests.ignore_globs")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		testsCfg.IgnoreGlobs = sl
 	}
 	if rawCmd, ok := testsRaw["command"]; ok {
 		sl, err := parseStringSliceStrict(rawCmd, "tests.command")
 		if err != nil {
-			return nil, newConfigError("tests.command must be a list of non-empty strings")
+			return nil, nil, newConfigError("tests.command must be a list of non-empty strings")
 		}
 		testsCfg.Command = sl
+	}
+
+	// Project Mode owns [stewardkit.specialists] policy; user config never overrides it.
+	specCfg := DefaultSpecialistsConfig()
+	if rawTM, ok := specialistsRaw["tailor_missing"]; ok {
+		s, err := parseStringStrict(rawTM, "specialists.tailor_missing")
+		if err != nil {
+			return nil, nil, newConfigError("specialists.tailor_missing must be one of %s (got %v)", strings.Join(ValidSpecialistsTailorMissing, ", "), rawTM)
+		}
+		specCfg.TailorMissing = s
+	}
+	if rawStorage, ok := specialistsRaw["storage"]; ok {
+		s, err := parseStringStrict(rawStorage, "specialists.storage")
+		if err != nil {
+			return nil, nil, newConfigError("specialists.storage must be one of %s (got %v)", strings.Join(ValidSpecialistsStorages, ", "), rawStorage)
+		}
+		specCfg.Storage = s
+	}
+	if rawRepoDir, ok := specialistsRaw["repo_dir"]; ok {
+		s, err := parseStringStrict(rawRepoDir, "specialists.repo_dir")
+		if err != nil {
+			return nil, nil, newConfigError("specialists.repo_dir must be a non-empty relative path string")
+		}
+		specCfg.RepoDir = s
+	}
+	if rawMin, ok := specialistsRaw["min_match_score"]; ok {
+		f, err := parseFloatStrict(rawMin, "specialists.min_match_score")
+		if err != nil {
+			return nil, nil, err
+		}
+		specCfg.MinMatchScore = f
+	}
+	if rawTTL, ok := specialistsRaw["ttl_days"]; ok {
+		n, err := parseIntStrict(rawTTL, "specialists.ttl_days")
+		if err != nil {
+			return nil, nil, newConfigError("specialists.ttl_days must be an integer >= 0")
+		}
+		specCfg.TTLDays = n
+	}
+	if rawStale, ok := specialistsRaw["installed_stale_days"]; ok {
+		n, err := parseIntStrict(rawStale, "specialists.installed_stale_days")
+		if err != nil {
+			return nil, nil, newConfigError("specialists.installed_stale_days must be an integer >= 0")
+		}
+		specCfg.InstalledStaleDays = n
 	}
 
 	reqSpec := pdef.RequireSpecialistSkills
 	if rawReq, ok := wk["require_specialist_skills"]; ok {
 		b, err := parseBoolStrict(rawReq, "require_specialist_skills")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		reqSpec = b
 	}
@@ -1648,7 +1837,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawH, ok := wk["harnesses"]; ok {
 		harnesses, err = parseHarnessesRaw(rawH)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -1656,7 +1845,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawAG, ok := wk["antigravity_file"]; ok {
 		s, err := parseStringStrict(rawAG, "antigravity_file")
 		if err != nil {
-			return nil, newConfigError("antigravity_file must be one of %s (got %v)", strings.Join(ValidAntigravityFiles, ", "), rawAG)
+			return nil, nil, newConfigError("antigravity_file must be one of %s (got %v)", strings.Join(ValidAntigravityFiles, ", "), rawAG)
 		}
 		agFile = s
 	}
@@ -1665,7 +1854,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawJL, ok := wk["junie_legacy_guidelines"]; ok {
 		b, err := parseBoolStrict(rawJL, "junie_legacy_guidelines")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		junieLegacy = b
 	}
@@ -1674,7 +1863,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawCA, ok := wk["copilot_apply_to"]; ok {
 		s, err := parseStringStrict(rawCA, "copilot_apply_to")
 		if err != nil {
-			return nil, newConfigError("copilot_apply_to must be a non-empty string")
+			return nil, nil, newConfigError("copilot_apply_to must be a non-empty string")
 		}
 		copilotApply = s
 	}
@@ -1683,7 +1872,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	if rawSM, ok := wk["skills_mode"]; ok {
 		s, err := parseStringStrict(rawSM, "skills_mode")
 		if err != nil {
-			return nil, newConfigError(
+			return nil, nil, newConfigError(
 				"skills_mode must be 'global' (user specialist skills are never copied into repos; got %v)", rawSM,
 			)
 		}
@@ -1706,6 +1895,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 		Bar:                          barCfg,
 		Docs:                         docsCfg,
 		Tests:                        testsCfg,
+		Specialists:                  specCfg,
 		LocalOverrides:               []string{},
 		ConfigWarnings:               configWarnings,
 		Mode:                         ModeProject,
@@ -1714,7 +1904,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 		UserOverrides:                userOverrides,
 	}
 	if err := sharedCfg.Validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	sources := map[string]string{
@@ -1754,22 +1944,17 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 		"tests.check_doc_readers":              srcIf(testsRaw, "check_doc_readers", "shared", "default"),
 		"tests.ignore_globs":                   srcIf(testsRaw, "ignore_globs", "shared", "default"),
 		"tests.command":                        srcIf(testsRaw, "command", "shared", "default"),
+		"specialists.tailor_missing":           srcIf(specialistsRaw, "tailor_missing", "shared", "default"),
+		"specialists.storage":                  srcIf(specialistsRaw, "storage", "shared", "default"),
+		"specialists.repo_dir":                 srcIf(specialistsRaw, "repo_dir", "shared", "default"),
+		"specialists.min_match_score":          srcIf(specialistsRaw, "min_match_score", "shared", "default"),
+		"specialists.ttl_days":                 srcIf(specialistsRaw, "ttl_days", "shared", "default"),
+		"specialists.installed_stale_days":     srcIf(specialistsRaw, "installed_stale_days", "shared", "default"),
 		"projectless.state_mode":               srcIf(uProjRaw, "state_mode", "user", "default"),
 		"projectless.exclude_paths":            srcIf(uProjRaw, "exclude_paths", "user", "default"),
 	}
 
-	if opts.DisableLocal {
-		return &ResolvedConfig{Config: sharedCfg, Sources: sources}, nil
-	}
-
-	merged, err := applyLocalOverrides(sharedCfg, filepath.Join(filepath.Dir(cfgFile), LocalConfigFilename))
-	if err != nil {
-		return nil, err
-	}
-	for _, key := range merged.LocalOverrides {
-		sources[key] = "local"
-	}
-	return &ResolvedConfig{Config: merged, Sources: sources}, nil
+	return sharedCfg, sources, nil
 }
 
 // Load loads and validates effective configuration across Project, Global, and Excluded modes.

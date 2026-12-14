@@ -214,6 +214,8 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 		}
 
 		// 1b. doctor with require_specialist_skills = false: never FAILs across any orchestration_mode
+		//     - Empty default catalog -> PASS across all modes
+		//     - Explicit custom catalog -> PASS in single-agent, WARN with catalog in subagents/auto
 		repoNoReq := filepath.Join(tmp, "repo_noreq_"+strings.ReplaceAll(mode, "-", "_"))
 		if _, err := installer.InitRepo(ctx, repoNoReq, installer.InitOptions{
 			Profile:                 omcStrPtr("standard"),
@@ -237,12 +239,34 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 			t.Errorf("[%s] require_specialist_skills=false should not fail doctor: %+v", mode, noReqDoc.Checks)
 		}
 		noReqSpec := omcFindCheck(t, noReqDoc.Checks, "specialists")
+		if noReqSpec.Status != checks.StatusPass {
+			t.Errorf("[%s] noreq default empty catalog specialists = %+v, want PASS", mode, noReqSpec)
+		}
+
+		const customCatalog = "https://example.com/custom-catalog"
+		noReqCfg, err := config.Load(ctx, repoNoReq, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatalf("[%s] Load(noreq) failed: %v", mode, err)
+		}
+		noReqCfg.RecommendedSpecialistCatalog = customCatalog
+		if _, err := config.WriteConfig(repoNoReq, noReqCfg, false); err != nil {
+			t.Fatalf("[%s] WriteConfig(noreq custom catalog) failed: %v", mode, err)
+		}
+		noReqCatDoc, err := doctor.RunDoctor(ctx, repoNoReq, doctor.DoctorOptions{
+			HomeDir:     home,
+			KitRoot:     kit,
+			DiskUsageFn: omcAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("[%s] RunDoctor(noreq custom catalog) failed: %v", mode, err)
+		}
+		noReqCatSpec := omcFindCheck(t, noReqCatDoc.Checks, "specialists")
 		if mode == "single-agent" {
-			if noReqSpec.Status != checks.StatusPass {
-				t.Errorf("[%s] noreq specialists = %+v, want PASS", mode, noReqSpec)
+			if noReqCatSpec.Status != checks.StatusPass {
+				t.Errorf("[%s] noreq custom catalog specialists = %+v, want PASS", mode, noReqCatSpec)
 			}
-		} else if noReqSpec.Status != checks.StatusWarn {
-			t.Errorf("[%s] noreq specialists = %+v, want WARN", mode, noReqSpec)
+		} else if noReqCatSpec.Status != checks.StatusWarn || !strings.Contains(noReqCatSpec.Detail, customCatalog) {
+			t.Errorf("[%s] noreq custom catalog specialists = %+v, want WARN with custom catalog", mode, noReqCatSpec)
 		}
 
 		// 2. skills list (API + CLI JSON & human)

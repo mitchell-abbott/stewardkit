@@ -24,12 +24,16 @@ type syncJSONPayload struct {
 	Errors                  []string         `json:"errors"`
 	HarnessesBackfill       *string          `json:"harnesses_backfill,omitempty"`
 	HarnessesBackfillDetail *string          `json:"harnesses_backfill_detail,omitempty"`
+	ConfigBackfill          *string          `json:"config_backfill,omitempty"`
+	ConfigBackfillDetail    *string          `json:"config_backfill_detail,omitempty"`
+	ConfigBackfillChanges   *[]string        `json:"config_backfill_changes,omitempty"`
 }
 
 func (a *App) newSyncCommand() *cobra.Command {
 	var (
 		check             bool
 		backfillHarnesses bool
+		backfillConfig    bool
 		dryRun            bool
 		asJSON            bool
 	)
@@ -53,6 +57,7 @@ func (a *App) newSyncCommand() *cobra.Command {
 				Check:             check,
 				DryRun:            dryRun,
 				BackfillHarnesses: backfillHarnesses,
+				BackfillConfig:    backfillConfig,
 			})
 			if err != nil {
 				return a.emitError("sync", err, asJSON)
@@ -84,6 +89,16 @@ func (a *App) newSyncCommand() *cobra.Command {
 					detail := report.HarnessesBackfillDetail
 					payload.HarnessesBackfillDetail = &detail
 				}
+				if report.ConfigBackfill != nil {
+					payload.ConfigBackfill = report.ConfigBackfill
+					detail := report.ConfigBackfillDetail
+					payload.ConfigBackfillDetail = &detail
+					changes := report.ConfigBackfillChanges
+					if changes == nil {
+						changes = []string{}
+					}
+					payload.ConfigBackfillChanges = &changes
+				}
 				if err := emitJSON(a.Stdout, payload); err != nil {
 					return a.emitError("sync", err, false)
 				}
@@ -97,12 +112,19 @@ func (a *App) newSyncCommand() *cobra.Command {
 			if dryRun {
 				prefix = "[dry-run] "
 			}
-			rows := make([][3]string, 0, len(report.Results)+len(report.Errors)+1)
+			rows := make([][3]string, 0, len(report.Results)+len(report.Errors)+2)
 			if report.HarnessesBackfill != nil {
 				rows = append(rows, [3]string{
 					"PASS",
 					config.ConfigFilename,
 					fmt.Sprintf("%s%s (%s)", prefix, *report.HarnessesBackfill, report.HarnessesBackfillDetail),
+				})
+			}
+			if report.ConfigBackfill != nil {
+				rows = append(rows, [3]string{
+					"PASS",
+					config.ConfigFilename,
+					fmt.Sprintf("%s%s (%s)", prefix, *report.ConfigBackfill, report.ConfigBackfillDetail),
 				})
 			}
 			for _, res := range report.Results {
@@ -133,6 +155,12 @@ func (a *App) newSyncCommand() *cobra.Command {
 		"backfill-harnesses",
 		false,
 		`Migrate a legacy default harnesses list in .stewardkit.toml to "all" before syncing (preserves custom subsets).`,
+	)
+	cmd.Flags().BoolVar(
+		&backfillConfig,
+		"backfill-config",
+		false,
+		`Surgically backfill missing [stewardkit.specialists] defaults and clear legacy recommended_specialist_catalog in .stewardkit.toml before syncing.`,
 	)
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sync results as JSON.")

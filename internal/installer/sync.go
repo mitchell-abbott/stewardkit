@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,6 +25,7 @@ type SyncOptions struct {
 	DryRun            bool
 	Config            *config.Config
 	BackfillHarnesses bool
+	BackfillConfig    bool
 }
 
 // UninstallRepoOptions controls UninstallRepo behavior.
@@ -49,318 +49,11 @@ func isFrontmatterOnly(text string) bool {
 	return false
 }
 
-// --- Surgical TOML `[stewardkit].harnesses` -> `"all"` rewriter ---
-
-func scanTOMLBasicString(text string, pos int) int {
-	n := len(text)
-	if strings.HasPrefix(text[pos:], `"""`) {
-		j := pos + 3
-		for j < n {
-			if text[j] == '\\' {
-				j += 2
-				continue
-			}
-			if strings.HasPrefix(text[j:], `"""`) {
-				runEnd := j + 3
-				for runEnd < n && text[runEnd] == '"' {
-					runEnd++
-				}
-				return runEnd
-			}
-			j++
-		}
-		return n
-	}
-	j := pos + 1
-	for j < n {
-		ch := text[j]
-		if ch == '\\' {
-			j += 2
-			continue
-		}
-		if ch == '"' {
-			return j + 1
-		}
-		j++
-	}
-	return n
-}
-
-func scanTOMLLiteralString(text string, pos int) int {
-	n := len(text)
-	if strings.HasPrefix(text[pos:], `'''`) {
-		j := pos + 3
-		for j < n {
-			if strings.HasPrefix(text[j:], `'''`) {
-				runEnd := j + 3
-				for runEnd < n && text[runEnd] == '\'' {
-					runEnd++
-				}
-				return runEnd
-			}
-			j++
-		}
-		return n
-	}
-	j := pos + 1
-	for j < n {
-		if text[j] == '\'' {
-			return j + 1
-		}
-		j++
-	}
-	return n
-}
-
-func skipTOMLWS(text string, pos int) int {
-	n := len(text)
-	for pos < n && (text[pos] == ' ' || text[pos] == '\t') {
-		pos++
-	}
-	return pos
-}
-
-func skipTOMLLine(text string, pos int) int {
-	n := len(text)
-	for pos < n && text[pos] != '\n' {
-		pos++
-	}
-	if pos < n {
-		return pos + 1
-	}
-	return n
-}
-
-func isTOMLBareKeyByte(b byte) bool {
-	return (b >= 'A' && b <= 'Z') ||
-		(b >= 'a' && b <= 'z') ||
-		(b >= '0' && b <= '9') ||
-		b == '_' || b == '-'
-}
-
-func parseTOMLKeyPath(text string, pos int) ([]string, int, bool) {
-	n := len(text)
-	var parts []string
-	for {
-		pos = skipTOMLWS(text, pos)
-		if pos >= n {
-			return nil, pos, false
-		}
-		ch := text[pos]
-		switch ch {
-		case '"':
-			end := scanTOMLBasicString(text, pos)
-			var tmp map[string]any
-			if err := toml.Unmarshal([]byte("k = "+text[pos:end]), &tmp); err != nil {
-				return nil, pos, false
-			}
-			s, ok := tmp["k"].(string)
-			if !ok {
-				return nil, pos, false
-			}
-			parts = append(parts, s)
-			pos = end
-		case '\'':
-			end := scanTOMLLiteralString(text, pos)
-			if end < pos+2 || text[end-1] != '\'' {
-				return nil, pos, false
-			}
-			parts = append(parts, text[pos+1:end-1])
-			pos = end
-		default:
-			start := pos
-			for pos < n && isTOMLBareKeyByte(text[pos]) {
-				pos++
-			}
-			if pos == start {
-				return nil, pos, false
-			}
-			parts = append(parts, text[start:pos])
-		}
-		pos = skipTOMLWS(text, pos)
-		if pos < n && text[pos] == '.' {
-			pos++
-			continue
-		}
-		return parts, pos, true
-	}
-}
-
-func scanTOMLValue(text string, pos int) int {
-	n := len(text)
-	if pos >= n {
-		return n
-	}
-	ch := text[pos]
-	if ch == '"' {
-		return scanTOMLBasicString(text, pos)
-	}
-	if ch == '\'' {
-		return scanTOMLLiteralString(text, pos)
-	}
-	if ch == '[' || ch == '{' {
-		closeByte := byte(']')
-		if ch == '{' {
-			closeByte = '}'
-		}
-		stack := []byte{closeByte}
-		j := pos + 1
-		for j < n && len(stack) > 0 {
-			c := text[j]
-			if c == '"' {
-				j = scanTOMLBasicString(text, j)
-				continue
-			}
-			if c == '\'' {
-				j = scanTOMLLiteralString(text, j)
-				continue
-			}
-			if c == '#' {
-				j = skipTOMLLine(text, j)
-				continue
-			}
-			if c == '[' {
-				stack = append(stack, ']')
-			} else if c == '{' {
-				stack = append(stack, '}')
-			} else if c == stack[len(stack)-1] {
-				stack = stack[:len(stack)-1]
-			}
-			j++
-		}
-		return j
-	}
-	j := pos
-	for j < n && text[j] != '#' && text[j] != '\r' && text[j] != '\n' {
-		j++
-	}
-	for j > pos && (text[j-1] == ' ' || text[j-1] == '\t') {
-		j--
-	}
-	return j
-}
-
 // ReplaceTOMLHarnessesWithAll surgically replaces `[stewardkit].harnesses` in TOML text
 // with `"all"`, preserving comments, layout, and LF/CRLF line endings, and verifying via
 // TOML round-trip that only `stewardkit.harnesses` changed semantically.
 func ReplaceTOMLHarnessesWithAll(text string) (string, error) {
-	var origParsed map[string]any
-	if err := toml.Unmarshal([]byte(text), &origParsed); err != nil {
-		return "", &config.ConfigError{Msg: fmt.Sprintf("invalid TOML: %v", err), Err: err}
-	}
-
-	n := len(text)
-	pos := 0
-	var section []string
-	matchStart, matchEnd := -1, -1
-
-	for pos < n {
-		pos = skipTOMLWS(text, pos)
-		if pos >= n {
-			break
-		}
-		ch := text[pos]
-		if ch == '\r' || ch == '\n' {
-			pos++
-			continue
-		}
-		if ch == '#' {
-			pos = skipTOMLLine(text, pos)
-			continue
-		}
-		if ch == '[' {
-			offset := 1
-			if strings.HasPrefix(text[pos:], "[[") {
-				offset = 2
-			}
-			if sec, afterKey, ok := parseTOMLKeyPath(text, pos+offset); ok {
-				section = sec
-				pos = skipTOMLLine(text, afterKey)
-				continue
-			}
-			pos = skipTOMLLine(text, pos)
-			continue
-		}
-
-		keyPath, afterKey, ok := parseTOMLKeyPath(text, pos)
-		if !ok {
-			pos = skipTOMLLine(text, pos)
-			continue
-		}
-		afterKey = skipTOMLWS(text, afterKey)
-		if afterKey >= n || text[afterKey] != '=' {
-			pos = skipTOMLLine(text, afterKey)
-			continue
-		}
-		valStart := skipTOMLWS(text, afterKey+1)
-		valEnd := scanTOMLValue(text, valStart)
-
-		fullPath := make([]string, 0, len(section)+len(keyPath))
-		fullPath = append(fullPath, section...)
-		fullPath = append(fullPath, keyPath...)
-		if len(fullPath) == 2 && fullPath[0] == "stewardkit" && fullPath[1] == "harnesses" {
-			matchStart, matchEnd = valStart, valEnd
-			break
-		}
-		pos = skipTOMLLine(text, valEnd)
-	}
-
-	if matchStart < 0 {
-		return "", &config.ConfigError{
-			Msg: `unable to safely locate [stewardkit].harnesses in .stewardkit.toml to rewrite to "all" ` +
-				`(inline tables such as ` + "`stewardkit = { harnesses = [...] }`" + ` must be updated manually)`,
-		}
-	}
-
-	updated := text[:matchStart] + `"` + config.HarnessesAll + `"` + text[matchEnd:]
-
-	var newParsed map[string]any
-	if err := toml.Unmarshal([]byte(updated), &newParsed); err != nil {
-		return "", &config.ConfigError{
-			Msg: fmt.Sprintf("rewritten .stewardkit.toml failed TOML validation: %v", err),
-			Err: err,
-		}
-	}
-
-	origWK, origOK := origParsed["stewardkit"].(map[string]any)
-	newWK, newOK := newParsed["stewardkit"].(map[string]any)
-	if !origOK || !newOK || newWK["harnesses"] != config.HarnessesAll {
-		return "", &config.ConfigError{
-			Msg: `rewritten .stewardkit.toml did not set stewardkit.harnesses = "all"`,
-		}
-	}
-
-	origOther := make(map[string]any, len(origParsed))
-	for k, v := range origParsed {
-		if k != "stewardkit" {
-			origOther[k] = v
-		}
-	}
-	newOther := make(map[string]any, len(newParsed))
-	for k, v := range newParsed {
-		if k != "stewardkit" {
-			newOther[k] = v
-		}
-	}
-	origWKRest := make(map[string]any, len(origWK))
-	for k, v := range origWK {
-		if k != "harnesses" {
-			origWKRest[k] = v
-		}
-	}
-	newWKRest := make(map[string]any, len(newWK))
-	for k, v := range newWK {
-		if k != "harnesses" {
-			newWKRest[k] = v
-		}
-	}
-	if !reflect.DeepEqual(origOther, newOther) || !reflect.DeepEqual(origWKRest, newWKRest) {
-		return "", &config.ConfigError{
-			Msg: "rewritten .stewardkit.toml altered settings outside stewardkit.harnesses; aborting",
-		}
-	}
-
-	return updated, nil
+	return config.ReplaceTOMLHarnessesWithAll(text)
 }
 
 type backfillPlan struct {
@@ -370,34 +63,7 @@ type backfillPlan struct {
 	loadedCfg    *config.Config
 }
 
-func planHarnessesBackfill(ctx context.Context, root string) (*backfillPlan, error) {
-	cfgPath, err := fsutil.EnsureContained(root, config.ConfigFilename)
-	if err != nil {
-		return nil, &config.ConfigError{Msg: err.Error(), Err: err}
-	}
-	info, lerr := os.Lstat(cfgPath)
-	if lerr != nil {
-		if errors.Is(lerr, os.ErrNotExist) {
-			return nil, &config.ConfigError{Msg: fmt.Sprintf("config file not found: %s", cfgPath)}
-		}
-		return nil, &config.ConfigError{Msg: lerr.Error(), Err: lerr}
-	}
-	if !info.Mode().IsRegular() {
-		return nil, &config.ConfigError{Msg: fmt.Sprintf("config path is not a regular file: %s", cfgPath)}
-	}
-
-	loadedCfg, err := config.Load(ctx, root, config.LoadOptions{
-		DisableLocal: true,
-		DisableUser:  true,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	rawText, err := fsutil.ReadRegularUTF8InRoot(root, config.ConfigFilename, config.MaxConfigBytes)
-	if err != nil {
-		return nil, &config.ConfigError{Msg: err.Error(), Err: err}
-	}
+func planHarnessesBackfillText(rawText string, loadedCfg *config.Config) (*backfillPlan, error) {
 	var data map[string]any
 	if err := toml.Unmarshal([]byte(rawText), &data); err != nil {
 		return nil, &config.ConfigError{Msg: fmt.Sprintf("invalid TOML: %v", err), Err: err}
@@ -460,6 +126,37 @@ func planHarnessesBackfill(ctx context.Context, root string) (*backfillPlan, err
 	}, nil
 }
 
+func readProjectConfigForBackfill(root string) (string, *config.Config, error) {
+	cfgPath, err := fsutil.EnsureContained(root, config.ConfigFilename)
+	if err != nil {
+		return "", nil, &config.ConfigError{Msg: err.Error(), Err: err}
+	}
+	rawText, err := fsutil.ReadRegularUTF8InRoot(root, config.ConfigFilename, config.MaxConfigBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil, &config.ConfigError{Msg: fmt.Sprintf("config file not found: %s", cfgPath)}
+		}
+		if errors.Is(err, fsutil.ErrNotRegularFile) {
+			return "", nil, &config.ConfigError{Msg: fmt.Sprintf("config path is not a regular file: %s", cfgPath)}
+		}
+		return "", nil, &config.ConfigError{Msg: err.Error(), Err: err}
+	}
+
+	loadedCfg, err := config.ParseProjectConfigTOML(rawText, cfgPath)
+	if err != nil {
+		return "", nil, err
+	}
+	return rawText, loadedCfg, nil
+}
+
+func planHarnessesBackfill(root string) (*backfillPlan, error) {
+	rawText, loadedCfg, err := readProjectConfigForBackfill(root)
+	if err != nil {
+		return nil, err
+	}
+	return planHarnessesBackfillText(rawText, loadedCfg)
+}
+
 // BackfillHarnessesConfig migrates a legacy default `harnesses` list in
 // `.stewardkit.toml` to `"all"`, returning `(status, detail)` where status is
 // `"updated"`, `"unchanged"`, or `"skipped"`.
@@ -471,7 +168,7 @@ func BackfillHarnessesConfig(ctx context.Context, repoRoot string, dryRun bool) 
 	if err != nil {
 		return "", "", err
 	}
-	plan, err := planHarnessesBackfill(ctx, root)
+	plan, err := planHarnessesBackfill(root)
 	if err != nil {
 		return "", "", err
 	}
@@ -492,8 +189,14 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 	if opts.BackfillHarnesses && opts.Check {
 		return nil, fmt.Errorf("cannot combine --check with --backfill-harnesses")
 	}
+	if opts.BackfillConfig && opts.Check {
+		return nil, fmt.Errorf("cannot combine --check with --backfill-config")
+	}
 	if opts.BackfillHarnesses && opts.Config != nil {
 		return nil, fmt.Errorf("cannot combine explicit cfg with backfill_harnesses=True")
+	}
+	if opts.BackfillConfig && opts.Config != nil {
+		return nil, fmt.Errorf("cannot combine explicit cfg with backfill_config=True")
 	}
 
 	root, err := resolveRepoRoot(repoRoot)
@@ -502,23 +205,57 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 	}
 
 	var (
-		bfStatus *string
-		bfDetail string
-		bfBytes  []byte
-		cfg      *config.Config
+		bfStatus        *string
+		bfDetail        string
+		cfgBFStatus     *string
+		cfgBFDetail     string
+		cfgBFChanges    []string
+		bfBytes         []byte
+		cfg             *config.Config
 	)
 
-	if opts.BackfillHarnesses {
-		plan, err := planHarnessesBackfill(ctx, root)
+	if opts.BackfillHarnesses || opts.BackfillConfig {
+		rawText, loadedCfg, err := readProjectConfigForBackfill(root)
 		if err != nil {
 			return nil, err
 		}
-		bfStatus = strPtr(plan.status)
-		bfDetail = plan.detail
-		bfBytes = plan.updatedBytes
-		cfg = plan.loadedCfg
-		if plan.status == "updated" {
-			cfg.Harnesses = slices.Clone(config.ValidHarnesses)
+		currentText := rawText
+		modified := false
+		cfg = loadedCfg
+
+		if opts.BackfillHarnesses {
+			plan, err := planHarnessesBackfillText(currentText, cfg)
+			if err != nil {
+				return nil, err
+			}
+			bfStatus = strPtr(plan.status)
+			bfDetail = plan.detail
+			if plan.status == "updated" {
+				currentText = string(plan.updatedBytes)
+				modified = true
+				cfg.Harnesses = slices.Clone(config.ValidHarnesses)
+			}
+		}
+
+		if opts.BackfillConfig {
+			cfgRes, err := config.BackfillProjectConfigTOML(currentText, config.ConfigFilename)
+			if err != nil {
+				return nil, err
+			}
+			cfgBFStatus = strPtr(cfgRes.Action)
+			cfgBFDetail = cfgRes.Detail
+			cfgBFChanges = slices.Clone(cfgRes.Changes)
+			if cfgRes.Config != nil {
+				cfg = cfgRes.Config
+			}
+			if cfgRes.Action == "updated" {
+				currentText = cfgRes.Content
+				modified = true
+			}
+		}
+
+		if modified {
+			bfBytes = []byte(currentText)
 		}
 	} else if opts.Config != nil {
 		cfg = opts.Config
@@ -544,6 +281,9 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 		Scaffolded:              []string{},
 		HarnessesBackfill:       bfStatus,
 		HarnessesBackfillDetail: bfDetail,
+		ConfigBackfill:          cfgBFStatus,
+		ConfigBackfillDetail:    cfgBFDetail,
+		ConfigBackfillChanges:   cfgBFChanges,
 	}
 
 	targets := harnesses.RepoManagedTargets(cfg)

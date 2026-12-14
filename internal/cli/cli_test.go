@@ -733,3 +733,202 @@ func TestConfigAndUserConfigCLIFailClosedOnDanglingAndNonexistentDotDot(t *testi
 		t.Errorf("dangling target %q was materialized (err=%v)", missingTarget, err)
 	}
 }
+
+func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
+	t.Parallel()
+
+	// 1. Missing subcommand on user-config mentions backfill.
+	code, _, errOut := runCLI(t, nil, "user-config")
+	if code == 0 || !strings.Contains(errOut, "backfill") {
+		t.Errorf("user-config missing subcommand: code=%d stderr=%q, want backfill listed", code, errOut)
+	}
+
+	// 2. user-config backfill fails cleanly when no user config exists.
+	home := t.TempDir()
+	code, out, _ := runCLI(t, nil, "user-config", "backfill", "--home", home, "--json")
+	if code != 1 || !strings.Contains(out, "user-config init") {
+		t.Errorf("user-config backfill (absent): code=%d out=%q", code, out)
+	}
+
+	// 3. user-config init emits [stewardkit.specialists] and honors --tailor-missing.
+	initHome := t.TempDir()
+	code, out, errOut = runCLI(t, nil, "user-config", "init", "--home", initHome, "--tailor-missing", "prompt", "--json")
+	if code != 0 {
+		t.Fatalf("user-config init --tailor-missing prompt failed (%d): %s %s", code, out, errOut)
+	}
+	code, showOut, errOut := runCLI(t, nil, "user-config", "show", "--home", initHome, "--json")
+	if code != 0 {
+		t.Fatalf("user-config show failed (%d): %s %s", code, showOut, errOut)
+	}
+	var showPayload map[string]any
+	if err := json.Unmarshal([]byte(showOut), &showPayload); err != nil {
+		t.Fatal(err)
+	}
+	ucMap := showPayload["config"].(map[string]any)
+	specMap := ucMap["specialists"].(map[string]any)
+	if specMap["tailor_missing"] != "prompt" || specMap["min_match_score"] != 5.0 || specMap["ttl_days"] != 30.0 || specMap["installed_stale_days"] != 90.0 {
+		t.Errorf("unexpected user-config show specialists: %+v", specMap)
+	}
+	if _, hasStorage := specMap["storage"]; hasStorage {
+		t.Errorf("user-config must never contain storage: %+v", specMap)
+	}
+
+	// 4. user-config backfill --dry-run, real run, idempotent run, and human output.
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(ucPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyUserTOML := "# user comment\n[stewardkit]\nprofile = \"standard\"\nrecommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\"\n"
+	if err := os.WriteFile(ucPath, []byte(legacyUserTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, dryOut, errOut := runCLI(t, nil, "user-config", "backfill", "--home", home, "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("user-config backfill --dry-run failed (%d): %s %s", code, dryOut, errOut)
+	}
+	var bfResp map[string]any
+	if err := json.Unmarshal([]byte(dryOut), &bfResp); err != nil {
+		t.Fatal(err)
+	}
+	if bfResp["ok"] != true || bfResp["action"] != "would-update" || bfResp["dry_run"] != true {
+		t.Errorf("unexpected dry-run JSON: %+v", bfResp)
+	}
+	if changes, ok := bfResp["changes"].([]any); !ok || len(changes) != 2 {
+		t.Errorf("unexpected dry-run changes: %+v", bfResp["changes"])
+	}
+
+	code, realOut, errOut := runCLI(t, nil, "user-config", "backfill", "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("user-config backfill failed (%d): %s %s", code, realOut, errOut)
+	}
+	if err := json.Unmarshal([]byte(realOut), &bfResp); err != nil {
+		t.Fatal(err)
+	}
+	if bfResp["ok"] != true || bfResp["action"] != "updated" || bfResp["dry_run"] != false {
+		t.Errorf("unexpected real backfill JSON: %+v", bfResp)
+	}
+
+	code, idemOut, errOut := runCLI(t, nil, "user-config", "backfill", "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("user-config backfill (second) failed (%d): %s %s", code, idemOut, errOut)
+	}
+	if err := json.Unmarshal([]byte(idemOut), &bfResp); err != nil {
+		t.Fatal(err)
+	}
+	if bfResp["action"] != "unchanged" {
+		t.Errorf("second user-config backfill action = %v, want unchanged", bfResp["action"])
+	}
+
+	code, humanOut, errOut := runCLI(t, nil, "user-config", "backfill", "--home", home)
+	if code != 0 || !strings.Contains(humanOut, "PASS") || !strings.Contains(humanOut, "unchanged") {
+		t.Errorf("user-config backfill human output unexpected: code=%d out=%q err=%q", code, humanOut, errOut)
+	}
+
+	// 5. sync --backfill-config + --backfill-harnesses CLI + --check rejection + config --json provenance.
+	repo := t.TempDir()
+	legacyRepoTOML := "[stewardkit]\nprofile = \"standard\"\nharnesses = [\"antigravity\", \"claude\", \"codex\", \"copilot\", \"junie\"]\nrecommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\"\n"
+	if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(legacyRepoTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, _ = runCLI(t, nil, "sync", repo, "--check", "--backfill-config", "--json")
+	if code != 1 {
+		t.Errorf("sync --check --backfill-config: exit code = %d, want 1", code)
+	}
+
+	code, syncOut, errOut := runCLI(t, nil, "sync", repo, "--backfill-config", "--backfill-harnesses", "--json")
+	if code != 0 {
+		t.Fatalf("sync --backfill-config --backfill-harnesses failed (%d): %s %s", code, syncOut, errOut)
+	}
+	var syncResp map[string]any
+	if err := json.Unmarshal([]byte(syncOut), &syncResp); err != nil {
+		t.Fatal(err)
+	}
+	if syncResp["ok"] != true || syncResp["harnesses_backfill"] != "updated" || syncResp["config_backfill"] != "updated" {
+		t.Errorf("unexpected sync backfill JSON: %+v", syncResp)
+	}
+
+	t.Run("CODE-1 config_backfill_changes JSON presence contract", func(t *testing.T) {
+		// Second run with --backfill-config ("unchanged") MUST include "config_backfill_changes": [].
+		code, unchangedOut, errOut := runCLI(t, nil, "sync", repo, "--backfill-config", "--json")
+		if code != 0 {
+			t.Fatalf("sync --backfill-config (unchanged) failed (%d): %s %s", code, unchangedOut, errOut)
+		}
+		var unchangedResp map[string]any
+		if err := json.Unmarshal([]byte(unchangedOut), &unchangedResp); err != nil {
+			t.Fatal(err)
+		}
+		if unchangedResp["config_backfill"] != "unchanged" {
+			t.Errorf("config_backfill = %v, want unchanged", unchangedResp["config_backfill"])
+		}
+		rawChanges, hasChanges := unchangedResp["config_backfill_changes"]
+		if !hasChanges {
+			t.Fatalf("expected config_backfill_changes key present when config_backfill is unchanged: %s", unchangedOut)
+		}
+		changesSlice, isSlice := rawChanges.([]any)
+		if !isSlice || len(changesSlice) != 0 {
+			t.Errorf("config_backfill_changes = %#v, want empty JSON array []", rawChanges)
+		}
+
+		// Normal sync --json without --backfill-config MUST omit config_backfill_changes.
+		code, plainOut, errOut := runCLI(t, nil, "sync", repo, "--json")
+		if code != 0 {
+			t.Fatalf("sync --json (no backfill) failed (%d): %s %s", code, plainOut, errOut)
+		}
+		var plainResp map[string]any
+		if err := json.Unmarshal([]byte(plainOut), &plainResp); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := plainResp["config_backfill_changes"]; exists {
+			t.Errorf("normal sync --json must omit config_backfill_changes, got: %s", plainOut)
+		}
+		if _, exists := plainResp["config_backfill"]; exists {
+			t.Errorf("normal sync --json must omit config_backfill, got: %s", plainOut)
+		}
+	})
+
+	code, cfgOut, errOut := runCLI(t, nil, "config", repo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("config --json failed (%d): %s %s", code, cfgOut, errOut)
+	}
+	var cfgResp struct {
+		Config  config.ConfigDict `json:"config"`
+		Sources map[string]string `json:"sources"`
+	}
+	if err := json.Unmarshal([]byte(cfgOut), &cfgResp); err != nil {
+		t.Fatal(err)
+	}
+	if cfgResp.Config.Specialists != config.DefaultSpecialistsConfig() {
+		t.Errorf("config --json Specialists = %+v, want defaults", cfgResp.Config.Specialists)
+	}
+	for _, key := range []string{
+		"specialists.tailor_missing",
+		"specialists.storage",
+		"specialists.repo_dir",
+		"specialists.min_match_score",
+		"specialists.ttl_days",
+		"specialists.installed_stale_days",
+	} {
+		if cfgResp.Sources[key] != "shared" {
+			t.Errorf("config --json Sources[%q] = %q, want shared", key, cfgResp.Sources[key])
+		}
+	}
+
+	// 6. Dangling --home fails closed on user-config backfill.
+	if runtime.GOOS != "windows" {
+		tmp := t.TempDir()
+		dangling := filepath.Join(tmp, "dangling")
+		if err := os.Symlink(filepath.Join(tmp, "missing"), dangling); err != nil {
+			t.Fatal(err)
+		}
+		badHome := dangling + string(os.PathSeparator) + ".."
+		code, badOut, _ := runCLI(t, nil, "user-config", "backfill", "--home", badHome, "--json")
+		if code != 1 || !strings.Contains(badOut, `"ok": false`) {
+			t.Errorf("user-config backfill --home dangling/..: code=%d out=%q", code, badOut)
+		}
+	}
+}

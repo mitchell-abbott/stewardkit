@@ -303,6 +303,7 @@ func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncRepo
 		},
 		Docs:           docsCfg,
 		Tests:          config.TestsConfig{Roots: testRoots, CheckDocReaders: true, IgnoreGlobs: []string{}, Command: []string{}},
+		Specialists:    config.DefaultSpecialistsConfig(),
 		LocalOverrides: []string{},
 		ConfigWarnings: []string{},
 		Mode:           config.ModeProject,
