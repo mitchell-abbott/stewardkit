@@ -4,3 +4,4 @@ Out-of-bar items in the `tests` category (sweep-exempt; addressed strictly on th
 
 | Status | Issue | Location | Note |
 | --- | --- | --- | --- |
+| `Open` |  | `internal/templates/templates_test.go` | Update stale legacy version comment above Copilot default rendering check. (feat/v1-1-tailor-docs-skills, logged Dec 14, 2026, 11:03 PM CST) |

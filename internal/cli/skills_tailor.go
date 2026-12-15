@@ -59,6 +59,7 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 		fileFlags    []string
 		taskFlag     string
 		storageFlag  string
+		homeFlag     string
 		cacheDirFlag string
 		outFlag      string
 		asJSON       bool
@@ -81,7 +82,11 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 			if err != nil {
 				return a.emitError("skills tailor-brief", err, asJSON)
 			}
-			cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{})
+			homeDir, err := resolveHomeFlag(homeFlag)
+			if err != nil {
+				return a.emitError("skills tailor-brief", err, asJSON)
+			}
+			cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
 			if err != nil {
 				return a.emitError("skills tailor-brief", err, asJSON)
 			}
@@ -99,6 +104,7 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 				Config:           cfg,
 				CacheDirOverride: cacheDirFlag,
 				StorageOverride:  storageFlag,
+				HomeDir:          homeDir,
 			}
 			targetPath, storageKind, err := skills.TailoredSkillPath(storeOpts, slug)
 			if err != nil {
@@ -204,6 +210,7 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 	cmd.Flags().StringArrayVar(&fileFlags, "file", nil, "Explicit changed file path(s) to include in the focus overlay (repeatable or comma-separated).")
 	cmd.Flags().StringVar(&taskFlag, "task", "", "Optional active task description for the focus overlay.")
 	cmd.Flags().StringVar(&storageFlag, "storage", "", "Override storage mode ('cache' or 'repo'; 'repo' requires Project Mode).")
+	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override external tailored specialist cache base directory.")
 	cmd.Flags().StringVar(&outFlag, "out", "", "Write rendered brief Markdown safely to this file path.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output structured brief metadata and Markdown as JSON.")
@@ -214,6 +221,7 @@ func (a *App) newSkillsValidateCommand() *cobra.Command {
 	var (
 		domainFlag        string
 		repoFlag          string
+		homeFlag          string
 		noRepo            bool
 		strictFingerprint bool
 		asJSON            bool
@@ -224,9 +232,14 @@ func (a *App) newSkillsValidateCommand() *cobra.Command {
 		Short: "Validate a tailored SKILL.md for structure, depth, stack grounding, secrets, and anti-poisoning guardrails.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			homeDir, err := resolveHomeFlag(homeFlag)
+			if err != nil {
+				return a.emitError("skills validate", err, asJSON)
+			}
 			opts := skills.ValidateTailoredOptions{
 				Domain:            domainFlag,
 				StrictFingerprint: strictFingerprint,
+				HomeDir:           homeDir,
 			}
 			if !noRepo {
 				repo, err := config.FindRepoRoot(repoFlag)
@@ -297,6 +310,7 @@ func (a *App) newSkillsValidateCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&domainFlag, "domain", "", "Expected specialist domain slug.")
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Repository directory for live stack-grounding and freshness checks (default: .).")
+	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().BoolVar(&noRepo, "no-repo", false, "Skip repository stack-grounding and freshness checks.")
 	cmd.Flags().BoolVar(&strictFingerprint, "strict-fingerprint", false, "Treat stale version, fingerprint, or TTL against --repo as validation errors.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output validation results as JSON.")
@@ -362,6 +376,7 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 					Config:           cfg,
 					CacheDirOverride: cacheDirFlag,
 					StorageOverride:  storageFlag,
+					HomeDir:          homeDir,
 				},
 				Target:    toFlag,
 				Harnesses: selectedHarnesses,
@@ -433,6 +448,7 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 func (a *App) newSkillsCacheCommand() *cobra.Command {
 	var (
 		repoFlag     string
+		homeFlag     string
 		cacheDirFlag string
 		asJSON       bool
 	)
@@ -442,7 +458,11 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 		if err != nil {
 			return a.emitError("skills cache list", err, asJSON)
 		}
-		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{})
+		homeDir, err := resolveHomeFlag(homeFlag)
+		if err != nil {
+			return a.emitError("skills cache list", err, asJSON)
+		}
+		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
 		if err != nil {
 			return a.emitError("skills cache list", err, asJSON)
 		}
@@ -458,6 +478,7 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 			Config:           cfg,
 			CacheDirOverride: cacheDirFlag,
 			StorageOverride:  string(skills.TailoredStorageCache),
+			HomeDir:          homeDir,
 		}
 		cacheDir, _, err := skills.ResolveTailoredStoreDir(storeOpts)
 		if err != nil {
@@ -545,7 +566,11 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 		if err != nil {
 			return a.emitError("skills cache prune", err, asJSON)
 		}
-		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{})
+		homeDir, err := resolveHomeFlag(homeFlag)
+		if err != nil {
+			return a.emitError("skills cache prune", err, asJSON)
+		}
+		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
 		if err != nil {
 			return a.emitError("skills cache prune", err, asJSON)
 		}
@@ -561,6 +586,7 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 			Config:           cfg,
 			CacheDirOverride: cacheDirFlag,
 			StorageOverride:  string(skills.TailoredStorageCache),
+			HomeDir:          homeDir,
 		}
 		res, err := skills.PruneTailoredCache(storeOpts, pkt.Fingerprint)
 		if err != nil {
@@ -605,7 +631,11 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 		if err := verifyCLIRepoDir(repo, repoFlag); err != nil {
 			return a.emitError("skills cache clear", err, asJSON)
 		}
-		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{})
+		homeDir, err := resolveHomeFlag(homeFlag)
+		if err != nil {
+			return a.emitError("skills cache clear", err, asJSON)
+		}
+		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
 		if err != nil {
 			return a.emitError("skills cache clear", err, asJSON)
 		}
@@ -617,6 +647,7 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 			Config:           cfg,
 			CacheDirOverride: cacheDirFlag,
 			StorageOverride:  string(skills.TailoredStorageCache),
+			HomeDir:          homeDir,
 		}
 		res, err := skills.ClearTailoredCache(storeOpts)
 		if err != nil {
@@ -657,6 +688,7 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 		RunE:  runList,
 	}
 	cacheCmd.PersistentFlags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
+	cacheCmd.PersistentFlags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cacheCmd.PersistentFlags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored specialist cache base directory.")
 	cacheCmd.PersistentFlags().BoolVar(&asJSON, "json", false, "Output cache results as JSON.")
 

@@ -1472,9 +1472,18 @@ func parseUProjectSummary(relPath, content string) ManifestSummary {
 	return summary
 }
 
+func markdownCodeSpanList(items []string) string {
+	parts := make([]string, len(items))
+	for i, item := range items {
+		parts[i] = markdownCodeSpan(sanitizeFact(item))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // RenderCompactRepoContext renders a concise, secret-redacted Markdown summary
 // of the repository's live stack, runtimes, manifests, and workflow policy cues.
-// Untrusted repository excerpts are fenced inside dynamic CommonMark code blocks.
+// Untrusted repository excerpts are fenced inside dynamic CommonMark code blocks
+// and untrusted inline metadata fields are wrapped in dynamic CommonMark code spans.
 func (p *RepoContextPacket) RenderCompactRepoContext() string {
 	if p == nil {
 		return ""
@@ -1489,22 +1498,22 @@ func (p *RepoContextPacket) RenderCompactRepoContext() string {
 	)
 	fmt.Fprintf(&b, "- **Default Branch**: %s\n", markdownCodeSpan(sanitizeFact(p.Policy.DefaultBranch)))
 	if len(p.Languages) > 0 {
-		fmt.Fprintf(&b, "- **Languages**: %s\n", sanitizeFact(strings.Join(p.Languages, ", ")))
+		fmt.Fprintf(&b, "- **Languages**: %s\n", markdownCodeSpanList(p.Languages))
 	}
 	if len(p.Ecosystems) > 0 {
-		fmt.Fprintf(&b, "- **Ecosystems**: %s\n", sanitizeFact(strings.Join(p.Ecosystems, ", ")))
+		fmt.Fprintf(&b, "- **Ecosystems**: %s\n", markdownCodeSpanList(p.Ecosystems))
 	}
 	if len(p.Runtimes) > 0 {
-		fmt.Fprintf(&b, "- **Runtimes**: %s\n", sanitizeFact(strings.Join(p.Runtimes, ", ")))
+		fmt.Fprintf(&b, "- **Runtimes**: %s\n", markdownCodeSpanList(p.Runtimes))
 	}
 	if len(p.Policy.TestCommand) > 0 {
 		fmt.Fprintf(&b, "- **Configured Test Command**: %s\n", markdownCodeSpan(sanitizeFact(strings.Join(p.Policy.TestCommand, " "))))
 	}
 	if len(p.Policy.ProtectedFiles) > 0 {
-		fmt.Fprintf(&b, "- **Protected Files**: %s\n", sanitizeFact(strings.Join(p.Policy.ProtectedFiles, ", ")))
+		fmt.Fprintf(&b, "- **Protected Files**: %s\n", markdownCodeSpanList(p.Policy.ProtectedFiles))
 	}
 	if len(p.Policy.RuleFiles) > 0 {
-		fmt.Fprintf(&b, "- **Repo Rule Files**: %s\n", sanitizeFact(strings.Join(p.Policy.RuleFiles, ", ")))
+		fmt.Fprintf(&b, "- **Repo Rule Files**: %s\n", markdownCodeSpanList(p.Policy.RuleFiles))
 	}
 	if p.Policy.IntentFile != "" {
 		fmt.Fprintf(&b, "- **Intent Doc**: %s\n", markdownCodeSpan(sanitizeFact(p.Policy.IntentFile)))
@@ -1513,7 +1522,7 @@ func (p *RepoContextPacket) RenderCompactRepoContext() string {
 	if len(p.Manifests) > 0 {
 		b.WriteString("\n#### Detected Stack Manifests\n")
 		for _, m := range p.Manifests {
-			line := fmt.Sprintf("- %s (%s)", markdownCodeSpan(sanitizeFact(m.Path)), sanitizeFact(m.Ecosystem))
+			line := fmt.Sprintf("- %s (%s)", markdownCodeSpan(sanitizeFact(m.Path)), markdownCodeSpan(sanitizeFact(m.Ecosystem)))
 			if m.Runtime != "" {
 				line += " — runtime: " + markdownCodeSpan(sanitizeFact(m.Runtime))
 			}
@@ -1524,14 +1533,14 @@ func (p *RepoContextPacket) RenderCompactRepoContext() string {
 					more = fmt.Sprintf(" (+%d more)", len(shown)-10)
 					shown = shown[:10]
 				}
-				line += " — deps: " + sanitizeFact(strings.Join(shown, ", ")) + more
+				line += " — deps: " + markdownCodeSpanList(shown) + more
 			}
 			if len(m.Scripts) > 0 {
 				shown := m.Scripts
 				if len(shown) > 6 {
 					shown = shown[:6]
 				}
-				line += " — scripts/targets: " + sanitizeFact(strings.Join(shown, ", "))
+				line += " — scripts/targets: " + markdownCodeSpanList(shown)
 			}
 			b.WriteString(line + "\n")
 		}
@@ -1558,7 +1567,7 @@ func (p *RepoContextPacket) RenderPerTaskOverlay(domain, taskDesc string, change
 		fmt.Fprintf(&b, "- **Target Domain**: %s\n", markdownCodeSpan(safeDomain))
 	}
 	if safeTask := sanitizeFact(taskDesc); safeTask != "" {
-		fmt.Fprintf(&b, "- **Task Focus**: %s\n", safeTask)
+		fmt.Fprintf(&b, "- **Task Focus**: %s\n", markdownCodeSpan(safeTask))
 	}
 	if p != nil {
 		fmt.Fprintf(&b, "- **Repo Cache ID**: %s\n", markdownCodeSpan(sanitizeFact(p.RepoCacheID)))
@@ -1568,13 +1577,13 @@ func (p *RepoContextPacket) RenderPerTaskOverlay(domain, taskDesc string, change
 			markdownCodeSpan(shortHash(sanitizeFact(p.Fingerprint.RulesHash))),
 		)
 		if len(p.Runtimes) > 0 {
-			fmt.Fprintf(&b, "- **Live Runtimes**: %s\n", sanitizeFact(strings.Join(p.Runtimes, ", ")))
+			fmt.Fprintf(&b, "- **Live Runtimes**: %s\n", markdownCodeSpanList(p.Runtimes))
 		}
 		if len(p.Policy.TestCommand) > 0 {
 			fmt.Fprintf(&b, "- **Test Command**: %s\n", markdownCodeSpan(sanitizeFact(strings.Join(p.Policy.TestCommand, " "))))
 		}
 		if len(p.Policy.ProtectedFiles) > 0 {
-			fmt.Fprintf(&b, "- **Protected Files (Do Not Edit Unapproved)**: %s\n", sanitizeFact(strings.Join(p.Policy.ProtectedFiles, ", ")))
+			fmt.Fprintf(&b, "- **Protected Files (Do Not Edit Unapproved)**: %s\n", markdownCodeSpanList(p.Policy.ProtectedFiles))
 		}
 	}
 

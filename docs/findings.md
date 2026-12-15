@@ -14,6 +14,10 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
+| `S5-F1` | Keep | Safety bypass / Bug | Closed | Replace whole-line findClosedBacktickSpans and raw inlineHTMLCommentRE in internal/skills/validate.go with a unified O(N) comment-precedence HTML-comment/backtick scanner honoring the Gate E2/E3 invariant and CommonMark backslash-escaped opening backticks. |
+| `S5-F2` | Keep | Wrong docs | Closed | Fix skills/steward-init/SKILL.md to state that repo-only storage/repo_dir keys are rejected with ConfigError in user config rather than ignored. |
+| `S5-F3` | Keep | Safety bypass / Bug | Closed | Propagate HomeDir/Env/Platform onto srcStoreOpts in PromoteTailoredSkill (internal/skills/tailor_store.go), pass HomeDir in newSkillsPromoteCommand, and add --home propagation across sibling skills {tailor-brief, validate, cache} subcommands (internal/cli/skills_tailor.go, internal/skills/validate.go, docs/configuration.md). |
+| `S5-F4` | Keep | Safety bypass | Closed | Wrap untrusted manifest, policy, and --task values in markdownCodeSpan(sanitizeFact(...)) across RenderCompactRepoContext and RenderPerTaskOverlay (internal/skills/tailor_context.go) to prevent Markdown/HTML-comment injection in skills tailor-brief. |
 
 ## Completed Branches
 

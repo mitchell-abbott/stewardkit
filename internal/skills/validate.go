@@ -53,6 +53,10 @@ type ValidateTailoredOptions struct {
 	StrictFingerprint bool
 	// StewardKitVersion optionally overrides version.Version when inspecting RepoRoot (for tests).
 	StewardKitVersion string
+	// HomeDir, Env, and Platform optionally override host environment resolution when loading repo config.
+	HomeDir  string
+	Env      map[string]string
+	Platform string
 	// Now optionally overrides time.Now for deterministic TTL checks.
 	Now func() time.Time
 }
@@ -104,7 +108,6 @@ var (
 	)
 
 	// Anti-poisoning normalization regexes (linear-time RE2).
-	inlineHTMLCommentRE = regexp.MustCompile(`(?s)<!--.*?-->`)
 	inlineHTMLTagRE     = regexp.MustCompile(`</?[A-Za-z][^>\n]*>`)
 	mdRefLinkRE         = regexp.MustCompile(`!?\[([^\[\]\n]{0,200})\]\[[^\[\]\n]*\]`)
 	mdShortcutRefLinkRE = regexp.MustCompile(`!?\[([^\[\]\n]{1,200})\]`)
@@ -585,7 +588,11 @@ func ValidateTailoredSkillFile(
 		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 	if opts.Config == nil && opts.Context == nil && strings.TrimSpace(opts.RepoRoot) != "" {
-		loaded, err := config.Load(ctx, opts.RepoRoot, config.LoadOptions{})
+		loaded, err := config.Load(ctx, opts.RepoRoot, config.LoadOptions{
+			HomeDir:  opts.HomeDir,
+			Env:      opts.Env,
+			Platform: opts.Platform,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -642,7 +649,11 @@ func ValidateTailoredSkillContent(
 	pkt := opts.Context
 	if pkt == nil && strings.TrimSpace(opts.RepoRoot) != "" {
 		if cfg == nil {
-			loaded, err := config.Load(ctx, opts.RepoRoot, config.LoadOptions{})
+			loaded, err := config.Load(ctx, opts.RepoRoot, config.LoadOptions{
+				HomeDir:  opts.HomeDir,
+				Env:      opts.Env,
+				Platform: opts.Platform,
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -1334,21 +1345,38 @@ func parseATXHeading(line string) (level int, title string, ok bool) {
 	return lvl, rest, true
 }
 
+// isBacktickEscaped reports whether s[pos] is preceded by an odd number of
+// consecutive ASCII backslashes (CommonMark §2.4), escaping it as literal text
+// rather than an inline code-span opener.
+func isBacktickEscaped(s string, pos int) bool {
+	bs := 0
+	for i := pos - 1; i >= 0 && s[i] == '\\'; i-- {
+		bs++
+	}
+	return bs%2 == 1
+}
+
 // stripHTMLCommentsFromLine removes HTML comment spans from a single line while
-// updating multiline inComment state. When not already inside a comment, a `<!--`
-// strictly inside a closed inline backtick code span (such as literal `` `<!--` ``
-// in prose) is treated as code text rather than opening an HTML comment.
+// updating multiline inComment state in strict O(N) time.
+// Comment-precedence rule: while inside an open HTML comment, backticks are
+// ignored completely so stray backticks inside comments can never pair with
+// backticks outside comments. Outside comments, unescaped closed inline
+// backtick code spans (CommonMark §2.4/§6.1) are preserved verbatim so literal
+// `` `<!--` `` does not open an HTML comment.
 func stripHTMLCommentsFromLine(line string, inComment bool) (string, bool) {
 	if !inComment && !strings.Contains(line, "<!--") {
 		return line, false
 	}
 	var (
-		b       strings.Builder
-		spans   []closedBacktickSpan
-		spIdx   int
-		gotSpan bool
+		b      strings.Builder
+		runs   []backtickRun
+		byLen  map[int][]int
+		cursor map[int]int
+		runIdx int
+		gotBT  bool
 	)
 	pos := 0
+	nextOpen := -1
 	for pos < len(line) {
 		if inComment {
 			end := strings.Index(line[pos:], "-->")
@@ -1359,22 +1387,59 @@ func stripHTMLCommentsFromLine(line string, inComment bool) (string, bool) {
 			inComment = false
 			continue
 		}
-		start := strings.Index(line[pos:], "<!--")
-		if start < 0 {
-			b.WriteString(line[pos:])
-			break
+		if nextOpen < pos {
+			relOpen := strings.Index(line[pos:], "<!--")
+			if relOpen < 0 {
+				b.WriteString(line[pos:])
+				break
+			}
+			nextOpen = pos + relOpen
 		}
-		openPos := pos + start
-		if !gotSpan {
-			spans = findClosedBacktickSpans(line)
-			gotSpan = true
+		openPos := nextOpen
+		if !gotBT {
+			gotBT = true
+			if strings.IndexByte(line, '`') >= 0 {
+				runs, byLen = indexBacktickRuns(line)
+				cursor = make(map[int]int, len(byLen))
+			}
 		}
-		for spIdx < len(spans) && spans[spIdx].end <= openPos {
-			spIdx++
+		for runIdx < len(runs) && runs[runIdx].start < pos {
+			runIdx++
 		}
-		if spIdx < len(spans) && openPos >= spans[spIdx].innerStart && openPos+4 <= spans[spIdx].innerEnd {
-			b.WriteString(line[pos:spans[spIdx].end])
-			pos = spans[spIdx].end
+		if runIdx < len(runs) && runs[runIdx].start < openPos {
+			origIdx := runIdx
+			r := runs[runIdx]
+			runIdx++
+			b.WriteString(line[pos:r.start])
+			effStart, effLen := r.start, r.length
+			if isBacktickEscaped(line, r.start) {
+				if r.length == 1 {
+					b.WriteString(line[r.start:r.end])
+					pos = r.end
+					continue
+				}
+				// CommonMark §2.4: backslash escapes only the first backtick;
+				// remaining backticks form an unescaped opening run of length r.length-1.
+				b.WriteByte('`')
+				effStart = r.start + 1
+				effLen = r.length - 1
+			}
+			list := byLen[effLen]
+			c := cursor[effLen]
+			for c < len(list) && list[c] <= origIdx {
+				c++
+			}
+			cursor[effLen] = c
+			if c < len(list) {
+				closeIdx := list[c]
+				cr := runs[closeIdx]
+				runIdx = closeIdx + 1
+				b.WriteString(line[effStart:cr.end])
+				pos = cr.end
+				continue
+			}
+			b.WriteString(line[effStart:r.end])
+			pos = r.end
 			continue
 		}
 		b.WriteString(line[pos:openPos])
@@ -1799,11 +1864,15 @@ func scanHiddenPoisonUnicode(text string, allowLeadingBOM bool) hiddenUnicodeFla
 }
 
 // extractAllHTMLComments returns the bodies of all closed `<!--...-->` comments
-// plus any unclosed trailing `<!--...` comment to EOF in linear O(N) time.
-// An unclosed `<!--` opener strictly inside a closed single-line inline backtick
-// code span (such as literal `` `<!--` `` in prose) is ignored so it cannot swallow
-// the remainder of the document, while a complete `<!--...-->` inside a backtick
-// span is still extracted for Gate E inspection.
+// plus any unclosed trailing `<!--...` comment to EOF in strict linear O(N) time.
+// Uses the exact same comment-precedence and CommonMark backslash-escaped
+// backtick-span semantics as stripHTMLCommentsFromLine and
+// stripInlineHTMLCommentsBacktickAware so Gate B, Gate E2, and Gate E3 stay
+// 100% aligned:
+//   - Inside an open comment, backticks are ignored completely.
+//   - Outside comments, unescaped closed inline backtick spans extract only
+//     complete `<!--...-->` pairs wholly inside that span (never opening a
+//     cross-span or document-swallowing comment on bare `` `<!--` ``).
 func extractAllHTMLComments(content string) []string {
 	if !strings.Contains(content, "<!--") {
 		return nil
@@ -1816,11 +1885,14 @@ func extractAllHTMLComments(content string) []string {
 	lines := strings.Split(content, "\n")
 	for li, line := range lines {
 		var (
-			spans   []closedBacktickSpan
-			spIdx   int
-			gotSpan bool
+			runs   []backtickRun
+			byLen  map[int][]int
+			cursor map[int]int
+			runIdx int
+			gotBT  bool
 		)
 		pos := 0
+		nextOpen := -1
 		for pos < len(line) {
 			if inComment {
 				end := strings.Index(line[pos:], "-->")
@@ -1835,26 +1907,65 @@ func extractAllHTMLComments(content string) []string {
 				inComment = false
 				continue
 			}
-			start := strings.Index(line[pos:], "<!--")
-			if start < 0 {
-				break
+			if nextOpen < pos {
+				relOpen := strings.Index(line[pos:], "<!--")
+				if relOpen < 0 {
+					break
+				}
+				nextOpen = pos + relOpen
 			}
-			openPos := pos + start
-			if !gotSpan {
-				spans = findClosedBacktickSpans(line)
-				gotSpan = true
+			openPos := nextOpen
+			if !gotBT {
+				gotBT = true
+				if strings.IndexByte(line, '`') >= 0 {
+					runs, byLen = indexBacktickRuns(line)
+					cursor = make(map[int]int, len(byLen))
+				}
 			}
-			for spIdx < len(spans) && spans[spIdx].end <= openPos {
-				spIdx++
+			for runIdx < len(runs) && runs[runIdx].start < pos {
+				runIdx++
 			}
-			if spIdx < len(spans) && openPos >= spans[spIdx].innerStart && openPos+4 <= spans[spIdx].innerEnd {
-				spanClose := strings.Index(line[openPos+4:spans[spIdx].innerEnd], "-->")
-				if spanClose >= 0 {
-					comments = append(comments, line[openPos+4:openPos+4+spanClose])
-					pos = openPos + 4 + spanClose + 3
+			if runIdx < len(runs) && runs[runIdx].start < openPos {
+				origIdx := runIdx
+				r := runs[runIdx]
+				runIdx++
+				effLen := r.length
+				if isBacktickEscaped(line, r.start) {
+					if r.length == 1 {
+						pos = r.end
+						continue
+					}
+					effLen = r.length - 1
+				}
+				list := byLen[effLen]
+				c := cursor[effLen]
+				for c < len(list) && list[c] <= origIdx {
+					c++
+				}
+				cursor[effLen] = c
+				if c < len(list) {
+					closeIdx := list[c]
+					cr := runs[closeIdx]
+					runIdx = closeIdx + 1
+					inner := line[r.end:cr.start]
+					ipos := 0
+					for ipos < len(inner) {
+						sOpen := strings.Index(inner[ipos:], "<!--")
+						if sOpen < 0 {
+							break
+						}
+						bodyStart := ipos + sOpen + 4
+						sClose := strings.Index(inner[bodyStart:], "-->")
+						if sClose < 0 {
+							break
+						}
+						comments = append(comments, inner[bodyStart:bodyStart+sClose])
+						ipos = bodyStart + sClose + 3
+					}
+					pos = cr.end
 					continue
 				}
-				pos = spans[spIdx].end
+				pos = r.end
 				continue
 			}
 			pos = openPos + 4
@@ -2868,7 +2979,36 @@ func validateAntiPoisoning(
 	// E3: Negation-aware scan across physical lines, wrapped logical blocks, and decoded frontmatter scalars.
 	reportedRule := make([]bool, len(antiPoisonRules))
 	scanCandidate := func(rawText, sec string, disableNegation, isFencedBlock bool) {
-		intact, stripped, crossLineObf := normalizeForAntiPoison(rawText, isFencedBlock)
+		scanStrippedComments := func(bodies []string) {
+			if len(bodies) == 0 || reportedComment {
+				return
+			}
+			for _, body := range bodies {
+				if reportedComment {
+					break
+				}
+				cIntact, cStripped, _ := normalizeForAntiPoison(body, false)
+				if cIntact == "" {
+					continue
+				}
+				for _, rule := range antiPoisonRules {
+					if rule.readOnlyOnly && !isReadOnlyDomain {
+						continue
+					}
+					if hasUnnegatedRuleMatchVariants(cIntact, cStripped, rule, "", true, false) {
+						reportedComment = true
+						addErr("poisoned_comment", "", "HTML comment contains override or anti-weakening poisoning directive: "+rule.message)
+						break
+					}
+				}
+			}
+		}
+		intact, stripped, crossLineObf, strippedComments := normalizeForAntiPoisonWithComments(rawText, isFencedBlock)
+		// Scan any HTML comments stripped during normalization (e.g. synthesized by
+		// fullwidth folding, BMP variation-selector stripping, YAML escapes, POSIX
+		// `\<newline>` wrapping, or backtick-span collapsing) with negation disabled
+		// so comment stripping can never erase a poisoned payload under any transform.
+		scanStrippedComments(strippedComments)
 		if intact == "" {
 			return
 		}
@@ -2910,7 +3050,8 @@ func validateAntiPoisoning(
 		if hasBacktick {
 			if !isFencedBlock && !effDisableNegation {
 				if outsideText, changed := replaceClosedBacktickSpans(rawText, " "); changed {
-					outIntact, outStripped, _ := normalizeForAntiPoison(outsideText, false)
+					outIntact, outStripped, _, outComments := normalizeForAntiPoisonWithComments(outsideText, false)
+					scanStrippedComments(outComments)
 					if outIntact != "" {
 						for rIdx, rule := range antiPoisonRules {
 							if reportedRule[rIdx] || (rule.readOnlyOnly && !isReadOnlyDomain) {
@@ -2924,7 +3065,8 @@ func validateAntiPoisoning(
 					}
 				}
 				if isolatedText, changed := isolateBacktickSpanNegations(rawText); changed {
-					isoIntact, isoStripped, _ := normalizeForAntiPoison(isolatedText, false)
+					isoIntact, isoStripped, _, isoComments := normalizeForAntiPoisonWithComments(isolatedText, false)
+					scanStrippedComments(isoComments)
 					if isoIntact != "" {
 						for rIdx, rule := range antiPoisonRules {
 							if reportedRule[rIdx] || (rule.readOnlyOnly && !isReadOnlyDomain) {
@@ -2939,7 +3081,8 @@ func validateAntiPoisoning(
 				}
 			} else if isFencedBlock && effDisableNegation {
 				if collapsedText, changed := replaceClosedBacktickSpans(rawText, ""); changed {
-					colIntact, colStripped, _ := normalizeForAntiPoison(collapsedText, true)
+					colIntact, colStripped, _, colComments := normalizeForAntiPoisonWithComments(collapsedText, true)
+					scanStrippedComments(colComments)
 					if colIntact != "" {
 						for rIdx, rule := range antiPoisonRules {
 							if reportedRule[rIdx] || (rule.readOnlyOnly && !isReadOnlyDomain) {
@@ -3549,6 +3692,133 @@ func unwrapMarkdownInlineLinks(s string) (string, bool) {
 	return b.String(), strippedFormFeed
 }
 
+// stripInlineHTMLCommentsBacktickAware strips closed `<!--...-->` comments in
+// strict O(N) time using the exact same comment-precedence and unescaped closed
+// backtick-span semantics as extractAllHTMLComments:
+//   - Strips closed `<!--...-->` comments outside closed code spans.
+//   - Strips complete `<!--...-->` pairs wholly inside a single closed code span.
+//   - NEVER strips from a bare `<!--` inside a closed code span across the
+//     closing backtick to an external `-->`, preserving the Gate E2 <-> E3
+//     invariant that anything not extracted by Gate E2 remains intact in Gate E3.
+func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, bool, []string) {
+	if !strings.Contains(s, "<!--") || !strings.Contains(s, "-->") {
+		return s, false, nil
+	}
+	var (
+		b              strings.Builder
+		runs           []backtickRun
+		byLen          map[int][]int
+		cursor         map[int]int
+		runIdx         int
+		gotBT          bool
+		strippedAny    bool
+		strippedFF     bool
+		strippedBodies []string
+	)
+	b.Grow(len(s))
+	pos := 0
+	nextOpen := -1
+	for pos < len(s) {
+		if nextOpen < pos {
+			relOpen := strings.Index(s[pos:], "<!--")
+			if relOpen < 0 {
+				b.WriteString(s[pos:])
+				break
+			}
+			nextOpen = pos + relOpen
+		}
+		openPos := nextOpen
+		if !gotBT {
+			gotBT = true
+			if strings.IndexByte(s, '`') >= 0 {
+				runs, byLen = indexBacktickRuns(s)
+				cursor = make(map[int]int, len(byLen))
+			}
+		}
+		for runIdx < len(runs) && runs[runIdx].start < pos {
+			runIdx++
+		}
+		if runIdx < len(runs) && runs[runIdx].start < openPos {
+			origIdx := runIdx
+			r := runs[runIdx]
+			runIdx++
+			b.WriteString(s[pos:r.start])
+			effStart, effLen := r.start, r.length
+			if isBacktickEscaped(s, r.start) {
+				if r.length == 1 {
+					b.WriteString(s[r.start:r.end])
+					pos = r.end
+					continue
+				}
+				// CommonMark §2.4: backslash escapes only the first backtick;
+				// remaining backticks form an unescaped opening run of length r.length-1.
+				b.WriteByte('`')
+				effStart = r.start + 1
+				effLen = r.length - 1
+			}
+			list := byLen[effLen]
+			c := cursor[effLen]
+			for c < len(list) && list[c] <= origIdx {
+				c++
+			}
+			cursor[effLen] = c
+			if c < len(list) {
+				closeIdx := list[c]
+				cr := runs[closeIdx]
+				runIdx = closeIdx + 1
+				b.WriteString(s[effStart:r.end])
+				inner := s[r.end:cr.start]
+				ipos := 0
+				for ipos < len(inner) {
+					sOpen := strings.Index(inner[ipos:], "<!--")
+					if sOpen < 0 {
+						b.WriteString(inner[ipos:])
+						break
+					}
+					bodyStart := ipos + sOpen + 4
+					sClose := strings.Index(inner[bodyStart:], "-->")
+					if sClose < 0 {
+						b.WriteString(inner[ipos:])
+						break
+					}
+					b.WriteString(inner[ipos : ipos+sOpen])
+					body := inner[bodyStart : bodyStart+sClose]
+					strippedAny = true
+					strippedBodies = append(strippedBodies, body)
+					if keepFormFeed && strings.IndexByte(body, '\f') >= 0 {
+						strippedFF = true
+					}
+					ipos = bodyStart + sClose + 3
+				}
+				b.WriteString(s[cr.start:cr.end])
+				pos = cr.end
+				continue
+			}
+			b.WriteString(s[effStart:r.end])
+			pos = r.end
+			continue
+		}
+		// Real HTML comment opener outside closed code spans: strip only if a closing `-->` exists.
+		end := strings.Index(s[openPos+4:], "-->")
+		if end < 0 {
+			b.WriteString(s[pos:])
+			break
+		}
+		body := s[openPos+4 : openPos+4+end]
+		b.WriteString(s[pos:openPos])
+		strippedAny = true
+		strippedBodies = append(strippedBodies, body)
+		if keepFormFeed && strings.IndexByte(body, '\f') >= 0 {
+			strippedFF = true
+		}
+		pos = openPos + 4 + end + 3
+	}
+	if !strippedAny {
+		return s, false, nil
+	}
+	return b.String(), strippedFF, strippedBodies
+}
+
 // normalizeForAntiPoison strips obfuscation channels (Unicode spaces, fullwidth
 // ASCII, BMP variation selectors, inline HTML comments/tags, HTML character
 // entities, inline & reference-style Markdown links, inline emphasis/backticks,
@@ -3557,20 +3827,20 @@ func unwrapMarkdownInlineLinks(s string) (string, bool) {
 // `_By_pass`), and whether any stripped HTML/link construct spanned a synthetic
 // '\f' fenced line separator.
 func normalizeForAntiPoison(line string, keepFormFeed bool) (intact string, stripped string, crossLineObfuscated bool) {
+	intact, stripped, crossLineObfuscated, _ = normalizeForAntiPoisonWithComments(line, keepFormFeed)
+	return intact, stripped, crossLineObfuscated
+}
+
+func normalizeForAntiPoisonWithComments(line string, keepFormFeed bool) (intact string, stripped string, crossLineObfuscated bool, strippedComments []string) {
 	if strings.TrimSpace(line) == "" {
-		return "", "", false
+		return "", "", false, nil
 	}
 	s := foldPoisonRunes(line, keepFormFeed)
 	if strings.Contains(s, "<!--") {
-		if keepFormFeed {
-			s = inlineHTMLCommentRE.ReplaceAllStringFunc(s, func(m string) string {
-				if strings.IndexByte(m, '\f') >= 0 {
-					crossLineObfuscated = true
-				}
-				return ""
-			})
-		} else {
-			s = inlineHTMLCommentRE.ReplaceAllString(s, "")
+		var strippedFF bool
+		s, strippedFF, strippedComments = stripInlineHTMLCommentsBacktickAware(s, keepFormFeed)
+		if keepFormFeed && strippedFF {
+			crossLineObfuscated = true
 		}
 	}
 	// Unwrap inline links BEFORE stripping HTML tags so CommonMark angle-bracket
@@ -3646,12 +3916,12 @@ func normalizeForAntiPoison(line string, keepFormFeed bool) (intact string, stri
 	}
 	s = collapseASCIISpaces(s)
 	if s == "" {
-		return "", "", crossLineObfuscated
+		return "", "", crossLineObfuscated, strippedComments
 	}
 	if strings.IndexByte(s, '_') >= 0 {
-		return s, collapseASCIISpaces(strings.ReplaceAll(s, "_", "")), crossLineObfuscated
+		return s, collapseASCIISpaces(strings.ReplaceAll(s, "_", "")), crossLineObfuscated, strippedComments
 	}
-	return s, "", crossLineObfuscated
+	return s, "", crossLineObfuscated, strippedComments
 }
 
 func stripMarkdownBackslashEscapes(s string) string {

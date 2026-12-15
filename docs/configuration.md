@@ -793,6 +793,7 @@ Render a deterministic Specialist Author brief grounded in the repository's live
 | `--file <path>` | none | Explicit changed file path(s) to include in the focus overlay (repeatable or comma-separated; merged and deduplicated with diff files). |
 | `--task <text>` | `""` | Optional active task description for the focus overlay. |
 | `--storage cache\|repo` | configured `specialists.storage` | Override storage mode (`cache` or `repo`; `repo` requires Project Mode and fails closed in Global Mode). |
+| `--home <dir>` | current home | Override user home directory for user-config and external cache path resolution. |
 | `--cache-dir <dir>` | OS cache dir | Override external tailored specialist cache base directory. |
 | `--out <file>` | stdout | Safely write rendered brief Markdown to `<file>` (refuses empty paths, symlinks/junctions, and unsafe paths) and print a summary table instead of raw Markdown. |
 | `--json` | `false` | Emit structured brief metadata, context packet, blueprint, and Markdown as JSON. |
@@ -808,6 +809,7 @@ Deterministically validate a tailored `SKILL.md` file across StewardKit's five v
 | `--repo <dir>` | `.` | Repository directory for live stack-grounding and freshness checks (walks upward; fails closed in `excluded` mode unless `--no-repo` is passed). |
 | `--no-repo` | `false` | Skip repository stack-grounding and freshness checks (all structural, depth, secret, and anti-poisoning gates remain enforced). |
 | `--strict-fingerprint` | `false` | Escalate stale version, fingerprint, or TTL against `--repo` from advisory warning to validation error (exit `1`). |
+| `--home <dir>` | current home | Override user home directory for user-config resolution. |
 | `--json` | `false` | Emit structured validation results as JSON. |
 
 #### `stewardkit skills promote <domain|path>`
@@ -821,7 +823,7 @@ Validate and promote a tailored specialist skill (selected by domain slug from t
 | `--repo <dir>` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
 | `--storage cache\|repo` | configured `specialists.storage` | Source store override (`cache` or `repo`) when promoting by domain slug (rejected with an explicit file path source). |
 | `--harness <id>` / `--harnesses <id>` | configured or detected harnesses | Target harness ID(s) for `--to global` (repeatable or comma-separated; `--harnesses` is an alias for `--harness`). |
-| `--home <dir>` | current home | Override user home directory for global promotion paths and config resolution. |
+| `--home <dir>` | current home | Override user home directory for source cache, global promotion paths, and config resolution. |
 | `--cache-dir <dir>` | OS cache dir | Override external tailored specialist cache base directory. |
 | `--force` | `false` | Overwrite an existing destination `SKILL.md` instead of failing closed. |
 | `--dry-run` | `false` | Run validation and plan promotion actions (`would_promote` / `would_overwrite`) without writing files. |
@@ -838,6 +840,7 @@ Inspect, prune, or clear cached tailored specialist skills for a repository (def
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--repo <dir>` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`; persistent across `list`, `prune`, and `clear`). |
+| `--home <dir>` | current home | Override user home directory for user-config and external cache path resolution (persistent across subcommands). |
 | `--cache-dir <dir>` | OS cache dir | Override external tailored specialist cache base directory (persistent across subcommands). |
 | `--json` | `false` | Emit structured cache results as JSON (persistent across subcommands). |
 

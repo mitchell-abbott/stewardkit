@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 )
@@ -325,6 +326,63 @@ func TestInspectRepoContextManifestsFingerprintsAndRender(t *testing.T) {
 		}
 		if !foundPub || !foundComp {
 			t.Fatalf("expected both pubspec.yaml and docker-compose.yml manifests, got %+v", yPkt.Manifests)
+		}
+	})
+
+	t.Run("s5_f4_compact_context_and_overlay_wrap_untrusted_values_in_code_spans", func(t *testing.T) {
+		crafted := &RepoContextPacket{
+			RepoCacheID: "abc1234567890def",
+			Languages:   []string{"Go <!-- lang"},
+			Ecosystems:  []string{"Go [evil](https://evil.example)"},
+			Runtimes:    []string{"go `1.24` <!-- runtime"},
+			Manifests: []ManifestSummary{{
+				Path:      "package.json",
+				Ecosystem: "Node <!-- eco",
+				Runtime:   "node >=20 -->",
+				KeyDeps:   []string{"dep<!--unclosed", "[evil](https://evil.example)", "pkg`bt"},
+				Scripts:   []string{"build<!--comment", "test[link](https://evil.example)"},
+			}},
+			Policy: RepoPolicyCues{
+				Mode:              "project",
+				Profile:           "strict",
+				OrchestrationMode: "subagents",
+				DefaultBranch:     "main",
+				ProtectedFiles:    []string{"docs/intent.md <!-- prot"},
+				RuleFiles:         []string{"AGENTS.md [evil](https://evil.example)"},
+			},
+			Fingerprint: TailorFingerprint{
+				StewardKitVersion: "1.1.0",
+				StackManifestHash: strings.Repeat("a", 64),
+				RulesHash:         strings.Repeat("b", 64),
+			},
+		}
+		compactMD := crafted.RenderCompactRepoContext()
+		for _, wantSpan := range []string{
+			"`Go <!-- lang`",
+			"`Go [evil](https://evil.example)`",
+			"``go `1.24` <!-- runtime``",
+			"`docs/intent.md <!-- prot`",
+			"`AGENTS.md [evil](https://evil.example)`",
+			"`Node <!-- eco`",
+			"`dep<!--unclosed`",
+			"`[evil](https://evil.example)`",
+			"``pkg`bt``",
+			"`build<!--comment`",
+			"`test[link](https://evil.example)`",
+		} {
+			if !strings.Contains(compactMD, wantSpan) {
+				t.Errorf("RenderCompactRepoContext missing code-span wrapped value %q:\n%s", wantSpan, compactMD)
+			}
+		}
+		overlayMD := crafted.RenderPerTaskOverlay("backend", "Fix <!-- [evil](https://evil.example) `bt` -->", []string{"cmd/main.go"})
+		for _, wantSpan := range []string{
+			"``Fix <!-- [evil](https://evil.example) `bt` -->``",
+			"``go `1.24` <!-- runtime``",
+			"`docs/intent.md <!-- prot`",
+		} {
+			if !strings.Contains(overlayMD, wantSpan) {
+				t.Errorf("RenderPerTaskOverlay missing code-span wrapped value %q:\n%s", wantSpan, overlayMD)
+			}
 		}
 	})
 }
@@ -1611,6 +1669,66 @@ func TestPromoteTailoredSkillGlobalRepoDryRunForceAndSafety(t *testing.T) {
 		}
 		if len(res.Actions) != 1 {
 			t.Fatalf("expected 1 deduplicated action after resolve, got %+v", res.Actions)
+		}
+	})
+
+	t.Run("s5_f3_promote_propagates_hermetic_home_env_platform_to_source_store", func(t *testing.T) {
+		ambientHome := t.TempDir()
+		sandboxHome := t.TempDir()
+		t.Setenv("HOME", ambientHome)
+		t.Setenv("USERPROFILE", ambientHome)
+		t.Setenv("XDG_CACHE_HOME", filepath.Join(ambientHome, ".cache"))
+		t.Setenv("LOCALAPPDATA", filepath.Join(ambientHome, "AppData", "Local"))
+
+		// Put a POISONED sentinel skill in ambient cache and a VALID skill in sandboxHome cache.
+		ambientStore := TailorStoreOptions{
+			RepoRoot:        repo,
+			Config:          globalStore.Config,
+			StorageOverride: string(TailoredStorageCache),
+			HomeDir:         ambientHome,
+		}
+		if _, err := WriteTailoredSkill(ambientStore, "backend", "poisoned ambient sentinel"); err != nil {
+			t.Fatal(err)
+		}
+		sandboxEnv := map[string]string{"HOME": sandboxHome, "USERPROFILE": sandboxHome}
+		sandboxStore := TailorStoreOptions{
+			RepoRoot:        repo,
+			Config:          globalStore.Config,
+			StorageOverride: string(TailoredStorageCache),
+			HomeDir:         sandboxHome,
+			Env:             sandboxEnv,
+		}
+		if _, err := WriteTailoredSkill(sandboxStore, "backend", doc); err != nil {
+			t.Fatal(err)
+		}
+
+		// PromoteTailoredSkill called with opts.HomeDir/opts.Env (NOT set on opts.Store!) must read
+		// strictly from sandboxHome, NEVER from ambientHome's poisoned cache!
+		res, err := PromoteTailoredSkill(PromoteTailoredOptions{
+			Store: TailorStoreOptions{
+				RepoRoot: repo,
+				Config:   globalStore.Config,
+			},
+			Domain:    "backend",
+			Target:    "global",
+			Harnesses: []string{"claude"},
+			HomeDir:   sandboxHome,
+			Env:       sandboxEnv,
+			DryRun:    true,
+		})
+		if err != nil {
+			t.Fatalf("PromoteTailoredSkill with hermetic opts.HomeDir/Env failed: %v", err)
+		}
+		resolvedSandbox := sandboxHome
+		if r, rerr := filepath.EvalSymlinks(sandboxHome); rerr == nil {
+			resolvedSandbox = r
+		}
+		resolvedSource := res.SourcePath
+		if r, rerr := filepath.EvalSymlinks(res.SourcePath); rerr == nil {
+			resolvedSource = r
+		}
+		if !fsutil.IsWithinRoot(resolvedSandbox, resolvedSource) {
+			t.Errorf("PromoteTailoredSkill leaked outside sandboxHome %q: source=%q", resolvedSandbox, resolvedSource)
 		}
 	})
 }
