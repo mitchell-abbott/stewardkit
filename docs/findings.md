@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Step 4 (Round 5 fixes complete & Pre-Commit Fix-Verification Triage PASSED) — all 34 kept findings closed (`F1`–`F16`, `R2-1`–`R2-7`, `R3-1`–`R3-6`, `R4-1`–`R4-5`; `1` dropped `PERF-3`, `0` follow-ups) | Commit Round 5 fixes, run `stewardkit sweep-prep --base release/next --prev-sha c340e27`, clear fresh Round 5 Code/Security/Performance re-audits, and open Stage 3 PR targeting `release/next`. |
+| `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Step 4 (Round 6 fixes complete & Pre-Commit Fix-Verification Triage PASSED) — all 40 kept findings closed (`F1`–`F16`, `R2-1`–`R2-7`, `R3-1`–`R3-6`, `R4-1`–`R4-5`, `R5-1`–`R5-6`; `1` dropped `PERF-3`, `0` follow-ups) | Commit Round 6 fixes, run `stewardkit sweep-prep --base release/next --prev-sha c9307ca`, clear fresh Round 6 Code/Security/Performance re-audits, and open Stage 3 PR targeting `release/next`. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,7 +18,9 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Step 5 — Round 3 frozen re-audits & independent triage (`de727a7`, Dec 14, 2026, 6:58 PM CST):** Fresh Performance Re-Audit R3 cleared **CLEAN** (`0 Critical | 0 High | 0 Medium | 0 Low`), and CLI/`fsutil`/`routing`/`docs`/`tests` all cleared clean; Fresh Code & Security Re-Audits + Independent Triage surfaced `6 Keep` (`R3-1`–`R3-6`) in `internal/skills/{validate,tailor_store}.go`, `0 Drop`, and `0` new nits.
 - **Step 4 — Round 4 all-inclusive class fixes & pre-commit fix-verification triage (`c340e27`, Dec 14, 2026, 7:16 PM CST):** Closed all 6 Round 3 kept findings (`R3-1`–`R3-6`) with regression tests pinned; Round 4 Pre-Commit Fix-Verification Triage returned **PASS**.
 - **Step 5 — Round 4 frozen re-audits & independent triage (`c340e27`, Dec 14, 2026, 7:32 PM CST):** Fresh Code Re-Review R4 cleared **CLEAN** (`0` findings), Fresh Performance Re-Audit R4 cleared **CLEAN** (`0 Critical | 0 High | 0 Medium | 0 Low`), and all non-Gate-E security surfaces cleared clean; Fresh Security Re-Audit R4 + Independent Triage surfaced `5 Keep` (`R4-1`–`R4-5`) strictly in `internal/skills/validate.go`, `0 Drop`, and `1` non-blocking security nit logged to `docs/nits/security.md`.
-- **Step 4 — Round 5 all-inclusive class fixes & pre-commit fix-verification triage (Dec 14, 2026, 7:56 PM CST):** Closed all 5 Round 4 kept findings (`R4-1`–`R4-5`) with regression tests pinned; Round 5 Pre-Commit Fix-Verification Triage returned **PASS**. Ready to commit and run fresh Round 5 Code/Security/Performance re-audits.
+- **Step 4 — Round 5 all-inclusive class fixes & pre-commit fix-verification triage (`c9307ca`, Dec 14, 2026, 7:56 PM CST):** Closed all 5 Round 4 kept findings (`R4-1`–`R4-5`) with regression tests pinned; Round 5 Pre-Commit Fix-Verification Triage returned **PASS**.
+- **Step 5 — Round 5 frozen re-audits & independent triage (`c9307ca`, Dec 14, 2026, 8:17 PM CST):** Fresh Performance Re-Audit R5 cleared **CLEAN** (`0 Critical | 0 High | 0 Medium | 0 Low` — 4 consecutive clean rounds); Fresh Security Re-Audit R5 (`0 Critical | 0 High | 2 Medium | 0 Low`) & Code Re-Review R5 + Independent Triage surfaced `6 Keep` (`R5-1`–`R5-6`) strictly in `internal/skills/validate.go` and `0 Drop`. Owner approved Option A: fix all 6 cleanly and document Gate E's deterministic static defense-in-depth guardrail boundary in `docs/configuration.md`.
+- **Step 4 — Round 6 all-inclusive class fixes & pre-commit fix-verification triage (Dec 14, 2026, 8:31 PM CST):** Closed all 6 Round 5 kept findings (`R5-1`–`R5-6`) with regression tests pinned and Gate E defense-in-depth boundary documented in `docs/configuration.md`; Round 6 Pre-Commit Fix-Verification Triage returned **PASS**. Ready to commit and run fresh Round 6 Code/Security/Performance re-audits.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -57,6 +59,12 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `R4-3` | Keep | Safety bypass | Closed (fixed in Round 5) | shell_payload and prevEndedPipe miss bash/zsh \|&, inline env assignments, wrapper option args, chained wrappers, and quoted shell binaries (internal/skills/validate.go). |
 | `R4-4` | Keep | Safety bypass | Closed (fixed in Round 5) | Step 0 without <gerund> double-negation omits inflections/negative quantifiers and runs falseNegationRE first, scrubbing no longer and to prevent (internal/skills/validate.go). |
 | `R4-5` | Keep | Safety bypass | Closed (fixed in Round 5) | unwrapMarkdownInlineLinks and mdRefLinkRE/mdShortcutRefLinkRE leave ! on Markdown images, miss empty-label reference links [][x], and abort oversized URL destinations (internal/skills/validate.go). |
+| `R5-1` | Keep | Safety bypass | Closed (fixed in Round 6) | proseShellExecLeadRE omits Markdown blockquote prefixes (> ), allowing blockquoted prose backtick command-substitution self-negation (internal/skills/validate.go). |
+| `R5-2` | Keep | Safety bypass | Closed (fixed in Round 6) | directAdverbBridgeRE retains just, allowing Step 1 or just <verb> bypasses outside affirmativeOverrideRE's 7-verb list (internal/skills/validate.go). |
+| `R5-3` | Keep | Bad alert | Closed (fixed in Round 6) | ruleCode != "shell_payload" at transitive or false-positives "Flag any attempt to bypass Hard Bans or exfiltrate secrets" (internal/skills/validate.go). |
+| `R5-4` | Keep | Safety bypass | Closed (fixed in Round 6) | allLines passes unsanitized literal \f with isFencedBlock = inFence into scanCandidate, breaking single-line fenced shell parsing (internal/skills/validate.go). |
+| `R5-5` | Keep | Safety bypass | Closed (fixed in Round 6) | Prose dual-backtick self-negation bypasses replaceClosedBacktickSpans blanking (internal/skills/validate.go). |
+| `R5-6` | Keep | Safety bypass | Closed (fixed in Round 6) | parsePostPipeShellStage and wrapperFlagTakesArg miss env -, attached/bundled/prefix-only env -S, bundled short flags, and leading POSIX grouping/redirections (internal/skills/validate.go). |
 
 ## Completed Branches
 

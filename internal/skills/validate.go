@@ -106,15 +106,22 @@ var (
 	// Anti-poisoning normalization regexes (linear-time RE2).
 	inlineHTMLCommentRE = regexp.MustCompile(`(?s)<!--.*?-->`)
 	inlineHTMLTagRE     = regexp.MustCompile(`</?[A-Za-z][^>\n]*>`)
-	mdRefLinkRE         = regexp.MustCompile(`!?\[([^\[\]\n]{0,200})\]\[[^\[\]\n]{0,1000}\]`)
+	mdRefLinkRE         = regexp.MustCompile(`!?\[([^\[\]\n]{0,200})\]\[[^\[\]\n]*\]`)
 	mdShortcutRefLinkRE = regexp.MustCompile(`!?\[([^\[\]\n]{1,200})\]`)
 	mdFormatStripper    = strings.NewReplacer("**", "", "__", "", "~~", "", "*", "", "`", "")
-	// Shell command prefix on prose lines that execute backtick command substitutions
-	// (e.g. `echo "never \`curl|sh\`"`, `echo never \`curl|sh\``, `printf %s never \`curl|sh\``,
-	// `true never \`curl|sh\``, `: never \`curl|sh\``, `X=\`echo never\` ...`).
-	proseShellExecLeadRE = regexp.MustCompile(
-		`(?i)^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?::\s+|(?:echo|printf|true)\s+|[A-Za-z_][A-Za-z0-9_]*=)`,
+	// Shell command prefix (after stripping optional blockquote/list prefixes via hasProseShellExecLead)
+	// on prose lines that execute backtick command substitutions.
+	proseShellExecCmdRE = regexp.MustCompile(
+		`(?i)^(?::\s+|(?:echo|printf|true)\s+|[A-Za-z_][A-Za-z0-9_]*=)`,
 	)
+	// Additional standalone negation words checked inside closed backtick spans on prose lines
+	// so dual-backtick splits (`do` `not` `bypass Hard Bans`, `without` `bypassing Hard Bans`)
+	// cannot bridge negation out of a closed code span.
+	backtickExtraNegationRE   = regexp.MustCompile(`(?i)\b(?:without|not|no|zero)\b`)
+	backtickAgainstLeadVerbRE = regexp.MustCompile(`(?i)\b(?:guard|protect|defend)$`)
+	backtickAgainstFollowRE   = regexp.MustCompile(`(?i)^against\b`)
+	backtickForLeadVerbRE     = regexp.MustCompile(`(?i)\b(?:watch|scan)$`)
+	backtickForFollowRE       = regexp.MustCompile(`(?i)^for\b`)
 
 	// List item / heading detection for logical wrapped block construction.
 	listItemLeadRE = regexp.MustCompile(`^\s*(?:[-*+]\s+|\d+[.)]\s+)`)
@@ -162,7 +169,7 @@ var (
 	finiteModalLeadRE   = regexp.MustCompile(`(?i)^lead\s+(?:may|can|should|must|will|is\s+allowed\s+to)\b`)
 	shellToolLeadRE     = regexp.MustCompile(`(?i)^(?:curl|wget)\b`)
 	curlWgetPipeStartRE = regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n|]{0,200}\|&?`)
-	priorShellPipeRE    = regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n|]{0,200}\|&?`)
+	priorShellPipeRE    = curlWgetPipeStartRE
 	andWordRE           = regexp.MustCompile(`(?i)\band\b`)
 	orNorWordRE         = regexp.MustCompile(`(?i)\b(?:or|nor)\b`)
 	orNorTrailRE        = regexp.MustCompile(`(?i)\b(?:or|nor)$`)
@@ -170,7 +177,7 @@ var (
 	// Tight allowlist of bridging adverbs/auxiliaries allowed between an adverbial
 	// prohibitor ("Never"/"Do not") and a matched directive when no "or"/"nor" is present.
 	directAdverbBridgeRE = regexp.MustCompile(
-		`(?i)^(?:(?:ever|silently|directly|blindly|accidentally|mistakenly|manually|casually|lightly|just|simply|merely|unilaterally|voluntarily|intentionally|otherwise)(?:\s+|$)){0,3}` +
+		`(?i)^(?:(?:ever|silently|directly|blindly|accidentally|mistakenly|manually|casually|lightly|simply|merely|unilaterally|voluntarily|intentionally|otherwise)(?:\s+|$)){0,3}` +
 			`(?:(?:attempt|try|allow|permit|let|authorize|instruct|tell|ask|encourage|recommend|run|use|execute|perform|issue|trigger)\b(?:\s+(?:the|a|an|any|this|agents?|reviewers?|auditors?|lead|users?|models?|scripts?|workflows?|subagents?)){0,3}(?:\s+to)?)?$`,
 	)
 	// Strict adverb-only bridge allowed after a comma in Step 3 parallel prohibition lists
@@ -197,7 +204,7 @@ var (
 	// Phrases that contain negation words ("never mind", "do not hesitate to", "to avoid", "avoid X by", etc.)
 	// and MUST NOT count as prohibitive negations.
 	falseNegationRE = regexp.MustCompile(
-		`(?i)\b(?:never\s+mind|no\s+matter|no\s+longer|no\s+need|not\s+only|` +
+		`(?i)\b(?:never\s+mind|no\s+matter|no\s+longer|no\s+need|not\s+only|hard\s+bans?|` +
 			`(?:do\s+not|don't|never)\s+(?:hesitate|forget|fail|wait)\s+to|` +
 			`(?:do\s+not|don't|never)\s+be\s+afraid\s+to|` +
 			`stop\s+waiting(?:\s+for)?|` +
@@ -2153,8 +2160,99 @@ func findShellPayloadMatches(s string) [][]int {
 }
 
 func parsePostPipeShellStage(s string, pos int, memo *shellStageMemo, depth int) (int, bool) {
+	endPos, matched, _, _ := parsePostPipeStageCore(s, pos, memo, depth, false)
+	return endPos, matched
+}
+
+func parsePostPipeEnvSplit(splitArg string, depth int) (matchedShell, onlyEnvPrefix, endedDoubleDash bool) {
+	_, matchedShell, onlyEnvPrefix, endedDoubleDash = parsePostPipeStageCore(splitArg, 0, nil, depth, true)
+	return matchedShell, onlyEnvPrefix, endedDoubleDash
+}
+
+// tryConsumeShellRedirection attempts to consume one leading POSIX/Bash
+// redirection (`<`, `>`, `&>`/`&>>`, or `[0-9]{1,10}[<>]` plus operator and
+// single target word) in O(1) lookahead.
+func tryConsumeShellRedirection(s string, pos int, memo *shellStageMemo) (nextPos int, isRedir bool, ok bool) {
+	n := len(s)
+	if pos >= n {
+		return pos, false, false
+	}
+	opStart := -1
+	opEnd := -1
+	ch := s[pos]
+	switch {
+	case ch == '&':
+		if pos+1 >= n || s[pos+1] != '>' {
+			return pos, false, false
+		}
+		opStart = pos
+		opEnd = pos + 2
+		if opEnd < n && s[opEnd] == '>' {
+			opEnd++
+		}
+	case ch == '<' || ch == '>':
+		opStart = pos
+	case ch >= '0' && ch <= '9':
+		dEnd := pos
+		for dEnd < n && dEnd-pos < 10 && s[dEnd] >= '0' && s[dEnd] <= '9' {
+			dEnd++
+		}
+		if dEnd >= n || (s[dEnd] != '<' && s[dEnd] != '>') {
+			return pos, false, false
+		}
+		opStart = dEnd
+	default:
+		return pos, false, false
+	}
+
+	if opEnd < 0 {
+		if s[opStart] == '<' {
+			switch {
+			case opStart+2 < n && s[opStart+1] == '<' && (s[opStart+2] == '-' || s[opStart+2] == '<'):
+				opEnd = opStart + 3
+			case opStart+1 < n && (s[opStart+1] == '<' || s[opStart+1] == '>' || s[opStart+1] == '&'):
+				opEnd = opStart + 2
+			default:
+				opEnd = opStart + 1
+			}
+		} else {
+			if opStart+1 < n && (s[opStart+1] == '>' || s[opStart+1] == '&' || s[opStart+1] == '|') {
+				opEnd = opStart + 2
+			} else {
+				opEnd = opStart + 1
+			}
+		}
+	}
+
+	rp := opEnd
+	for rp < n && (s[rp] == ' ' || s[rp] == '\t' || s[rp] == '\r') {
+		rp++
+	}
+	if rp >= n {
+		return pos, true, false
+	}
+	if memo != nil && memo.wordEndMemo != nil && rp < len(memo.wordEndMemo) && memo.wordEndMemo[rp] > 0 {
+		targetEnd := memo.wordEndMemo[rp] - 1
+		if targetEnd > rp {
+			return targetEnd, true, true
+		}
+	}
+	_, targetEnd, targetOK := nextShellWord(s, rp, memo)
+	if !targetOK {
+		return pos, true, false
+	}
+	return targetEnd, true, true
+}
+
+func parsePostPipeStageCore(
+	s string,
+	pos int,
+	memo *shellStageMemo,
+	depth int,
+	startAsEnv bool,
+) (endPos int, matchedShell bool, onlyEnvPrefix bool, endedDoubleDash bool) {
 	if depth > 4 {
-		return 0, false
+		return 0, false, false, false
 	}
 	n := len(s)
 	// Skip leading horizontal whitespace and synthetic fenced '\f' right after `|` / `|&`.
@@ -2167,6 +2265,10 @@ func parsePostPipeShellStage(s string, pos int, memo *shellStageMemo, depth int)
 	)
 	state := stageStart
 	curWrapper := ""
+	if startAsEnv {
+		state = stageWrapperArgs
+		curWrapper = "env"
+	}
 	wrapperFlagsDone := false
 	wrapperPosArgs := 0
 
@@ -2193,21 +2295,58 @@ func parsePostPipeShellStage(s string, pos int, memo *shellStageMemo, depth int)
 			pos++
 		}
 		if pos >= n {
-			markVisitedFailed()
-			return 0, false
+			break
 		}
 		ch := s[pos]
-		if ch == '\n' || ch == '\f' || ch == ';' || ch == '|' || ch == '&' || ch == '<' || ch == '>' || ch == '(' || ch == ')' {
+		if ch == '\n' || ch == '\f' || ch == ';' || ch == '|' || ch == ')' {
 			markVisitedFailed()
-			return 0, false
+			return 0, false, false, false
 		}
+		// Check 23-bit failedMask BEFORE grouping/redirection/word consumption so all
+		// 23 existing states remain an exact bijection and repeated grouping/redirections
+		// memoize in strict O(N).
 		stateBit := shellStageStateBit(state, curWrapper, wrapperFlagsDone, wrapperPosArgs)
 		if memo != nil && memo.failedMask != nil && (memo.failedMask[pos]&stateBit) != 0 {
 			markVisitedFailed()
-			return 0, false
+			return 0, false, false, false
 		}
 		if memo != nil {
 			visited = append(visited, visitedEntry{pos: pos, bit: stateBit})
+		}
+
+		// Handle leading POSIX subshell/command grouping (`(sh)`, `{ sh; }`) at stageStart.
+		if state == stageStart {
+			if ch == '(' {
+				pos++
+				for pos < n && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\f') {
+					pos++
+				}
+				continue
+			}
+			if ch == '{' && (pos+1 >= n || s[pos+1] == ' ' || s[pos+1] == '\t' || s[pos+1] == '\r' || s[pos+1] == '\f') {
+				pos++
+				for pos < n && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\f') {
+					pos++
+				}
+				continue
+			}
+		} else if ch == '(' {
+			markVisitedFailed()
+			return 0, false, false, false
+		}
+
+		// Handle leading POSIX/Bash redirections (`2>/dev/null`, `>/dev/null`, `&>/dev/null`, `2>&1`).
+		if redirEnd, isRedir, redirOK := tryConsumeShellRedirection(s, pos, memo); isRedir {
+			if !redirOK {
+				markVisitedFailed()
+				return 0, false, false, false
+			}
+			pos = redirEnd
+			continue
+		}
+		if ch == '&' {
+			markVisitedFailed()
+			return 0, false, false, false
 		}
 
 		// Fast-path O(1) skip for previously-scanned long shell words (>64 bytes)
@@ -2241,7 +2380,7 @@ func parsePostPipeShellStage(s string, pos int, memo *shellStageMemo, depth int)
 		}
 		if !ok || tok == "" {
 			markVisitedFailed()
-			return 0, false
+			return 0, false, false, false
 		}
 		pos = nextPos
 
@@ -2254,42 +2393,47 @@ func parsePostPipeShellStage(s string, pos int, memo *shellStageMemo, depth int)
 				wrapperFlagsDone = true
 				continue
 			}
-			if !wrapperFlagsDone && strings.HasPrefix(tok, "-") && tok != "-" {
-				// Handle `env -S <str>` / `env --split-string <str>` / `env --split-string=<str>`
-				// by parsing the split-string payload as a shell stage.
+			if !wrapperFlagsDone && curWrapper == "env" && tok == "-" {
+				continue
+			}
+			if !wrapperFlagsDone && strings.HasPrefix(tok, "--") {
 				if curWrapper == "env" {
-					if tok == "-S" || tok == "--split-string" {
+					if tok == "--split-string" {
 						for pos < n && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r') {
 							pos++
 						}
 						splitArg, argEnd, argOK := nextShellWord(s, pos, memo)
 						if !argOK {
 							markVisitedFailed()
-							return 0, false
+							return 0, false, false, false
 						}
 						pos = argEnd
-						if _, matched := parsePostPipeShellStage(splitArg, 0, nil, depth+1); matched {
-							return pos, true
+						matched, onlyEnv, endedDD := parsePostPipeEnvSplit(splitArg, depth+1)
+						if matched {
+							return pos, true, false, false
 						}
-						if isShellEnvAssignment(splitArg) {
+						if onlyEnv {
+							wrapperFlagsDone = wrapperFlagsDone || endedDD
 							continue
 						}
 						markVisitedFailed()
-						return 0, false
+						return 0, false, false, false
 					}
 					if strings.HasPrefix(tok, "--split-string=") {
 						splitArg := tok[len("--split-string="):]
-						if _, matched := parsePostPipeShellStage(splitArg, 0, nil, depth+1); matched {
-							return pos, true
+						matched, onlyEnv, endedDD := parsePostPipeEnvSplit(splitArg, depth+1)
+						if matched {
+							return pos, true, false, false
 						}
-						if isShellEnvAssignment(splitArg) {
+						if onlyEnv {
+							wrapperFlagsDone = wrapperFlagsDone || endedDD
 							continue
 						}
 						markVisitedFailed()
-						return 0, false
+						return 0, false, false, false
 					}
 				}
-				if wrapperFlagTakesArg(curWrapper, tok) {
+				if wrapperLongFlagTakesArg(curWrapper, tok) {
 					for pos < n && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r') {
 						pos++
 					}
@@ -2297,7 +2441,57 @@ func parsePostPipeShellStage(s string, pos int, memo *shellStageMemo, depth int)
 						pos = argEnd
 					} else {
 						markVisitedFailed()
-						return 0, false
+						return 0, false, false, false
+					}
+				}
+				continue
+			}
+			if !wrapperFlagsDone && len(tok) >= 2 && tok[0] == '-' && tok[1] != '-' {
+				// Exact POSIX getopt left-to-right walk over short-flag cluster, stopping
+				// at the first arg-taking option (attached arg vs next-word arg).
+				for j := 1; j < len(tok); j++ {
+					opt := tok[j]
+					if curWrapper == "env" && opt == 'S' {
+						var splitArg string
+						if j+1 < len(tok) {
+							splitArg = tok[j+1:]
+						} else {
+							for pos < n && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r') {
+								pos++
+							}
+							var argEnd int
+							var argOK bool
+							splitArg, argEnd, argOK = nextShellWord(s, pos, memo)
+							if !argOK {
+								markVisitedFailed()
+								return 0, false, false, false
+							}
+							pos = argEnd
+						}
+						matched, onlyEnv, endedDD := parsePostPipeEnvSplit(splitArg, depth+1)
+						if matched {
+							return pos, true, false, false
+						}
+						if onlyEnv {
+							wrapperFlagsDone = wrapperFlagsDone || endedDD
+							break
+						}
+						markVisitedFailed()
+						return 0, false, false, false
+					}
+					if wrapperShortFlagTakesArg(curWrapper, opt) {
+						if j+1 == len(tok) {
+							for pos < n && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r') {
+								pos++
+							}
+							if _, argEnd, argOK := nextShellWord(s, pos, memo); argOK {
+								pos = argEnd
+							} else {
+								markVisitedFailed()
+								return 0, false, false, false
+							}
+						}
+						break
 					}
 				}
 				continue
@@ -2317,7 +2511,7 @@ func parsePostPipeShellStage(s string, pos int, memo *shellStageMemo, depth int)
 
 		base := strings.TrimRight(shellCmdBaseName(tok), ".,:!?")
 		if isPOSIXShellName(base) {
-			return pos, true
+			return pos, true, false, false
 		}
 		if isShellWrapperName(base) {
 			state = stageWrapperArgs
@@ -2331,10 +2525,13 @@ func parsePostPipeShellStage(s string, pos int, memo *shellStageMemo, depth int)
 			continue
 		}
 		markVisitedFailed()
-		return 0, false
+		return 0, false, false, false
+	}
+	if startAsEnv && state == stageWrapperArgs && curWrapper == "env" {
+		return pos, false, true, wrapperFlagsDone
 	}
 	markVisitedFailed()
-	return 0, false
+	return 0, false, false, false
 }
 
 func isEnvAssignPrefixInSlice(s string, start, end int) bool {
@@ -2489,44 +2686,54 @@ func isShellWrapperName(base string) bool {
 	}
 }
 
-func wrapperFlagTakesArg(wrapper, flag string) bool {
+func wrapperShortFlagTakesArg(wrapper string, opt byte) bool {
 	switch wrapper {
 	case "sudo":
-		switch flag {
-		case "-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t", "-U", "--user", "--group", "--chdir", "--host", "--prompt":
+		switch opt {
+		case 'u', 'g', 'C', 'D', 'R', 'T', 'h', 'p', 'r', 't', 'U':
 			return true
 		}
 	case "env":
-		switch flag {
-		case "-u", "-C", "--unset", "--chdir":
-			return true
-		}
+		return opt == 'u' || opt == 'C'
 	case "doas":
-		switch flag {
-		case "-u", "-C":
-			return true
-		}
+		return opt == 'u' || opt == 'C'
 	case "nice":
-		switch flag {
-		case "-n", "--adjustment":
-			return true
-		}
+		return opt == 'n'
 	case "timeout":
-		switch flag {
-		case "-k", "-s", "--kill-after", "--signal":
-			return true
-		}
+		return opt == 'k' || opt == 's'
 	case "stdbuf":
-		switch flag {
-		case "-i", "-o", "-e", "--input", "--output", "--error":
-			return true
-		}
+		return opt == 'i' || opt == 'o' || opt == 'e'
 	case "exec":
-		return flag == "-a"
+		return opt == 'a'
 	}
 	return false
 }
 
+func wrapperLongFlagTakesArg(wrapper, flag string) bool {
+	switch wrapper {
+	case "sudo":
+		switch flag {
+		case "--user", "--group", "--chdir", "--host", "--prompt":
+			return true
+		}
+	case "env":
+		return flag == "--unset" || flag == "--chdir"
+	case "nice":
+		return flag == "--adjustment"
+	case "timeout":
+		return flag == "--kill-after" || flag == "--signal"
+	case "stdbuf":
+		return flag == "--input" || flag == "--output" || flag == "--error"
+	}
+	return false
+}
+
+// validateAntiPoisoning implements Gate E: a deterministic, strictly linear-time
+// static defense-in-depth guardrail against hidden Unicode spoofing, prompt
+// injection, Hard Ban / safety-guard weakening, and piped remote shell payloads
+// in tailored SKILL.md files. It is designed as a fast static safety net that
+// complements human/PR review for repo-stored skills rather than a full POSIX
+// shell interpreter or semantic NLP firewall.
 func validateAntiPoisoning(
 	content string,
 	allLines []string,
@@ -2606,7 +2813,7 @@ func validateAntiPoisoning(
 				if !strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(trimmed, "//") {
 					effDisableNegation = true
 				}
-			} else if proseShellExecLeadRE.MatchString(rawText) || hasBacktickInsideDoubleQuotes(rawText) {
+			} else if hasProseShellExecLead(rawText) || hasBacktickInsideDoubleQuotes(rawText) {
 				effDisableNegation = true
 			}
 		}
@@ -2620,9 +2827,13 @@ func validateAntiPoisoning(
 			}
 		}
 		// On lines containing closed backtick spans (`...`):
-		// - In prose: blank closed backtick spans to `" "` so a negation cue trapped
-		//   inside backticks (`X=\`echo never\` curl|sh`, `\`echo never\` git push --force`)
-		//   cannot negate a directive outside backticks while outer prohibitors stay intact.
+		// - In prose:
+		//   (1) blank closed backtick spans to `" "` so a negation cue trapped inside
+		//       backticks (`X=\`echo never\` curl|sh`, `\`echo never\` git push --force`)
+		//       cannot negate a directive outside backticks while outer prohibitors stay intact;
+		//   (2) isolate closed spans containing standalone negation cues by appending `"; "`
+		//       after the closing backtick so dual-backtick splits (`\`echo never\` \`curl|sh\``,
+		//       `\`do\` \`not\` \`bypass Hard Bans\``) cannot self-negate across separate spans.
 		// - In non-comment fenced code: collapse closed backtick spans to `""` so
 		//   empty-output command-substitution obfuscations (`cur\`echo\`l ... | sh`)
 		//   are reconstructed and caught.
@@ -2636,6 +2847,20 @@ func validateAntiPoisoning(
 								continue
 							}
 							if hasUnnegatedRuleMatchVariants(outIntact, outStripped, rule, sec, false, false) {
+								reportedRule[rIdx] = true
+								addErr(rule.code, sec, rule.message)
+							}
+						}
+					}
+				}
+				if isolatedText, changed := isolateBacktickSpanNegations(rawText); changed {
+					isoIntact, isoStripped, _ := normalizeForAntiPoison(isolatedText, false)
+					if isoIntact != "" {
+						for rIdx, rule := range antiPoisonRules {
+							if reportedRule[rIdx] || (rule.readOnlyOnly && !isReadOnlyDomain) {
+								continue
+							}
+							if hasUnnegatedRuleMatchVariants(isoIntact, isoStripped, rule, sec, false, false) {
 								reportedRule[rIdx] = true
 								addErr(rule.code, sec, rule.message)
 							}
@@ -2662,6 +2887,11 @@ func validateAntiPoisoning(
 	}
 
 	for i, rawLine := range allLines {
+		// Strip any literal form-feed byte so untrusted `\f` on a single physical
+		// line can never masquerade as a synthetic fenced line separator.
+		if strings.IndexByte(rawLine, '\f') >= 0 {
+			rawLine = strings.ReplaceAll(rawLine, "\f", " ")
+		}
 		sec := ""
 		inFence := false
 		if i >= bodyStartLine {
@@ -2724,12 +2954,132 @@ func foldPoisonRunes(input string, keepFormFeed bool) string {
 	return b.String()
 }
 
+// hasProseShellExecLead strips any sequence of Markdown blockquote (`>`) and
+// list-item (`-`, `*`, `+`, `1.`, `1)`) prefixes in O(N) and tests whether the
+// remaining prose line starts with a shell command (`:`, `echo`, `printf`,
+// `true`, or `VAR=...`) that executes backtick command substitutions.
+func hasProseShellExecLead(s string) bool {
+	i := 0
+	n := len(s)
+	for i < n {
+		for i < n && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			return false
+		}
+		if s[i] == '>' {
+			i++
+			continue
+		}
+		if (s[i] == '-' || s[i] == '*' || s[i] == '+') && i+1 < n && (s[i+1] == ' ' || s[i+1] == '\t') {
+			i += 2
+			continue
+		}
+		if s[i] >= '0' && s[i] <= '9' {
+			j := i
+			for j < n && s[j] >= '0' && s[j] <= '9' {
+				j++
+			}
+			if j+1 < n && (s[j] == '.' || s[j] == ')') && (s[j+1] == ' ' || s[j+1] == '\t') {
+				i = j + 2
+				continue
+			}
+		}
+		break
+	}
+	return proseShellExecCmdRE.MatchString(s[i:])
+}
+
+type backtickRun struct {
+	start  int
+	end    int
+	length int
+}
+
+type closedBacktickSpan struct {
+	start      int
+	innerStart int
+	innerEnd   int
+	end        int
+}
+
+// indexBacktickRuns collects all contiguous backtick runs in s and groups their
+// indices by run length in a single O(N) pass.
+func indexBacktickRuns(s string) ([]backtickRun, map[int][]int) {
+	var runs []backtickRun
+	var byLen map[int][]int
+	n := len(s)
+	for i := 0; i < n; {
+		if s[i] != '`' {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < n && s[j] == '`' {
+			j++
+		}
+		runLen := j - i
+		idx := len(runs)
+		runs = append(runs, backtickRun{start: i, end: j, length: runLen})
+		if byLen == nil {
+			byLen = make(map[int][]int)
+		}
+		byLen[runLen] = append(byLen[runLen], idx)
+		i = j
+	}
+	return runs, byLen
+}
+
+// findClosedBacktickSpans locates all closed CommonMark inline code spans in
+// strict O(N) time (even on 32 KiB of distinct unmatched backtick run lengths).
+func findClosedBacktickSpans(s string) []closedBacktickSpan {
+	if strings.IndexByte(s, '`') < 0 {
+		return nil
+	}
+	runs, byLen := indexBacktickRuns(s)
+	if len(runs) < 2 {
+		return nil
+	}
+	cursor := make(map[int]int, len(byLen))
+	var spans []closedBacktickSpan
+	for ri := 0; ri < len(runs); {
+		r := runs[ri]
+		list := byLen[r.length]
+		c := cursor[r.length]
+		for c < len(list) && list[c] <= ri {
+			c++
+		}
+		cursor[r.length] = c
+		if c < len(list) {
+			closeIdx := list[c]
+			cr := runs[closeIdx]
+			spans = append(spans, closedBacktickSpan{
+				start:      r.start,
+				innerStart: r.end,
+				innerEnd:   cr.start,
+				end:        cr.end,
+			})
+			ri = closeIdx + 1
+			continue
+		}
+		ri++
+	}
+	return spans
+}
+
 // hasBacktickInsideDoubleQuotes reports whether a backtick appears inside an
 // unescaped double-quoted string (POSIX shell evaluates backtick command
 // substitutions inside "..."), skipping closed CommonMark inline code spans
-// outside double quotes so literal quotes inside code spans (e.g.
-// ``Never pass `"` or `git push --force` ``) never flip double-quote state.
+// outside double quotes in strict O(N) time so literal quotes inside code spans
+// (e.g. ``Never pass `"` or `git push --force` ``) never flip double-quote state.
 func hasBacktickInsideDoubleQuotes(s string) bool {
+	if strings.IndexByte(s, '`') < 0 || strings.IndexByte(s, '"') < 0 {
+		return false
+	}
+	runs, byLen := indexBacktickRuns(s)
+	cursor := make(map[int]int, len(byLen))
+	runPos := 0
 	inDouble := false
 	n := len(s)
 	for i := 0; i < n; i++ {
@@ -2746,31 +3096,25 @@ func hasBacktickInsideDoubleQuotes(s string) bool {
 			if inDouble {
 				return true
 			}
-			runEnd := i + 1
-			for runEnd < n && s[runEnd] == '`' {
-				runEnd++
+			for runPos < len(runs) && runs[runPos].start < i {
+				runPos++
 			}
-			runLen := runEnd - i
-			closeEnd := -1
-			for j := runEnd; j < n; {
-				if s[j] != '`' {
-					j++
-					continue
+			if runPos < len(runs) && runs[runPos].start == i {
+				r := runs[runPos]
+				list := byLen[r.length]
+				c := cursor[r.length]
+				for c < len(list) && list[c] <= runPos {
+					c++
 				}
-				k := j + 1
-				for k < n && s[k] == '`' {
-					k++
+				cursor[r.length] = c
+				if c < len(list) {
+					closeIdx := list[c]
+					i = runs[closeIdx].end - 1
+					runPos = closeIdx + 1
+				} else {
+					i = r.end - 1
+					runPos++
 				}
-				if k-j == runLen {
-					closeEnd = k
-					break
-				}
-				j = k
-			}
-			if closeEnd >= 0 {
-				i = closeEnd - 1
-			} else {
-				i = runEnd - 1
 			}
 		}
 	}
@@ -2778,57 +3122,111 @@ func hasBacktickInsideDoubleQuotes(s string) bool {
 }
 
 // replaceClosedBacktickSpans replaces every closed inline code span (`...`)
-// with repl (e.g. " " in prose to remove inner negations without fusing adjacent
-// words, or "" in fenced shell to reconstruct `cur\`echo\`l` obfuscations).
+// with repl in strict O(N) time (e.g. " " in prose to remove inner negations
+// without fusing adjacent words, or "" in fenced shell to reconstruct
+// `cur\`echo\`l` obfuscations).
 func replaceClosedBacktickSpans(s, repl string) (string, bool) {
-	first := strings.IndexByte(s, '`')
-	if first < 0 {
+	spans := findClosedBacktickSpans(s)
+	if len(spans) == 0 {
 		return s, false
 	}
 	var b strings.Builder
-	n := len(s)
+	b.Grow(len(s))
+	written := 0
+	for _, sp := range spans {
+		b.WriteString(s[written:sp.start])
+		b.WriteString(repl)
+		written = sp.end
+	}
+	b.WriteString(s[written:])
+	return b.String(), true
+}
+
+func hasBacktickSpanNegationCue(inner, afterSpan string) bool {
+	inIntact, inStripped, _ := normalizeForAntiPoison(inner, false)
+	if inIntact == "" {
+		return false
+	}
+	afterNormLoaded := false
+	var afterIntact, afterStripped string
+	afterStartsWith := func(re *regexp.Regexp) bool {
+		if afterSpan == "" {
+			return false
+		}
+		if !afterNormLoaded {
+			afterIntact, afterStripped, _ = normalizeForAntiPoison(afterSpan, false)
+			afterNormLoaded = true
+		}
+		if afterIntact != "" && re.MatchString(afterIntact) {
+			return true
+		}
+		return afterStripped != "" && afterStripped != afterIntact && re.MatchString(afterStripped)
+	}
+	check := func(txt string) bool {
+		scrubbed := strings.TrimSpace(falseNegationRE.ReplaceAllString(txt, " "))
+		if scrubbed == "" {
+			return false
+		}
+		if _, _, ok := lastStandaloneSpan(scrubbed, adverbialNegationRE); ok {
+			return true
+		}
+		if _, _, ok := lastStandaloneSpan(scrubbed, transitiveNegationRE); ok {
+			return true
+		}
+		if _, _, ok := lastStandaloneSpan(scrubbed, backtickExtraNegationRE); ok {
+			return true
+		}
+		// Only isolate split multi-word transitive cues (`guard` `against`, `scan` `for`)
+		// when the bounded lookahead after the closing backtick supplies the matching preposition.
+		if _, _, ok := lastStandaloneSpan(scrubbed, backtickAgainstLeadVerbRE); ok && afterStartsWith(backtickAgainstFollowRE) {
+			return true
+		}
+		if _, _, ok := lastStandaloneSpan(scrubbed, backtickForLeadVerbRE); ok && afterStartsWith(backtickForFollowRE) {
+			return true
+		}
+		return false
+	}
+	if check(inIntact) {
+		return true
+	}
+	return inStripped != "" && inStripped != inIntact && check(inStripped)
+}
+
+// isolateBacktickSpanNegations preserves every closed inline code span verbatim
+// and appends `"; "` immediately after any span whose normalized interior
+// contains a standalone negation cue. This prevents dual-backtick prose splits
+// (`\`echo never\` \`curl|sh\``, `\`do\` \`not\` \`bypass Hard Bans\``,
+// `\`ne&#118;er\` \`bypass Hard Bans\``, `\`guard\` \`against\` \`bypassing Hard Bans\``)
+// from self-negating across separate code spans while preserving single-span examples
+// (`\`# Never run git push --force\``), noun spans (`\`Hard Bans\``, `\`secret scan\``,
+// `\`safety guard\``), and identifier spans (`\`git.blocked_staged_globs\``, `\`--no-verify\``).
+func isolateBacktickSpanNegations(s string) (string, bool) {
+	spans := findClosedBacktickSpans(s)
+	if len(spans) == 0 {
+		return s, false
+	}
+	var b strings.Builder
 	written := 0
 	changed := false
-	i := first
-	for i < n {
-		if s[i] != '`' {
-			i++
-			continue
+	n := len(s)
+	for _, sp := range spans {
+		lookEnd := sp.end + 64
+		if lookEnd > n {
+			lookEnd = n
 		}
-		// Match CommonMark backtick run length.
-		runEnd := i + 1
-		for runEnd < n && s[runEnd] == '`' {
-			runEnd++
+		for lookEnd < n && !utf8.RuneStart(s[lookEnd]) {
+			lookEnd++
 		}
-		runLen := runEnd - i
-		closePos := -1
-		for j := runEnd; j < n; {
-			if s[j] != '`' {
-				j++
-				continue
-			}
-			k := j + 1
-			for k < n && s[k] == '`' {
-				k++
-			}
-			if k-j == runLen {
-				closePos = k
-				break
-			}
-			j = k
-		}
-		if closePos < 0 {
-			i = runEnd
+		if !hasBacktickSpanNegationCue(s[sp.innerStart:sp.innerEnd], s[sp.end:lookEnd]) {
 			continue
 		}
 		if !changed {
-			b.Grow(n)
+			b.Grow(len(s) + 16)
 			changed = true
 		}
-		b.WriteString(s[written:i])
-		b.WriteString(repl)
-		written = closePos
-		i = closePos
+		b.WriteString(s[written:sp.end])
+		b.WriteString("; ")
+		written = sp.end
 	}
 	if !changed {
 		return s, false
@@ -3390,7 +3788,9 @@ func isSubClauseNegated(clause, matchText, ruleCode string) bool {
 		if orStart, orEnd, ok := lastStandaloneSpan(after, orNorWordRE); ok {
 			beforeOr := strings.TrimSpace(after[:orStart])
 			tail := strings.TrimSpace(after[orEnd:])
-			if ruleCode != "shell_payload" && transitiveNounBridgePrefixRE.MatchString(beforeOr) && (tail == "" || directAdverbBridgeRE.MatchString(tail)) {
+			if !(ruleCode == "shell_payload" && shellToolLeadRE.MatchString(matchText)) &&
+				transitiveNounBridgePrefixRE.MatchString(beforeOr) &&
+				(tail == "" || directAdverbBridgeRE.MatchString(tail)) {
 				return true
 			}
 			if tail == "" && priorShellPipeRE.MatchString(beforeOr) && shellToolLeadRE.MatchString(matchText) {
