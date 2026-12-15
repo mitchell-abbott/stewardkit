@@ -1123,6 +1123,9 @@ func verifyExistingRepoDir(repoRoot string) error {
 }
 
 func cleanTailoredCache(opts TailorStoreOptions, live *TailorFingerprint, clearAll bool) (*TailorCacheCleanResult, error) {
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
 	if err := verifyExistingRepoDir(opts.RepoRoot); err != nil {
 		return nil, err
 	}
@@ -1833,7 +1836,7 @@ func validatePromotedGlobalFrontmatterName(srcContent string) error {
 		}
 		rawKey := strings.TrimRight(raw[:colonIdx], " \t")
 		if !strictFMKeyRE.MatchString(rawKey) {
-			return newSkillsError("refusing non-plain frontmatter key %q during global promotion", rawKey)
+			return newSkillsError("refusing non-plain frontmatter key %q during global promotion", sanitizeFact(rawKey))
 		}
 		sawTopLevelKey = true
 		if !strings.EqualFold(rawKey, "name") {
@@ -1864,14 +1867,14 @@ func validatePromotedGlobalFrontmatterName(srcContent string) error {
 			val = inner
 		}
 		if !strictFMNameValRE.MatchString(val) {
-			return newSkillsError("refusing invalid frontmatter 'name' %q during global promotion", val)
+			return newSkillsError("refusing invalid frontmatter 'name' %q during global promotion", sanitizeFact(val))
 		}
 		if isReservedManagedSkillName(val) {
-			return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", val)
+			return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", sanitizeFact(val))
 		}
 	}
 	if fm := ParseFrontmatter(srcContent); fm != nil && isReservedManagedSkillName(fm["name"]) {
-		return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", fm["name"])
+		return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", sanitizeFact(fm["name"]))
 	}
 	return nil
 }

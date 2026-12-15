@@ -6,13 +6,15 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Step 4 (Round 2 fixes complete & Pre-Commit Fix-Verification Triage PASSED) — all 16 kept Round 1 findings closed (`F1`–`F16`; `1` dropped `PERF-3`, `0` follow-ups) | Commit Round 2 fixes, run `stewardkit sweep-prep --base release/next --prev-sha 75637d6`, clear fresh Round 2 Code/Security/Performance re-audits, and open Stage 3 PR targeting `release/next`. |
+| `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Step 4 (Round 3 fixes complete & Pre-Commit Fix-Verification Triage PASSED) — all 23 kept findings closed (`F1`–`F16`, `R2-1`–`R2-7`; `1` dropped `PERF-3`, `0` follow-ups) | Commit Round 3 fixes, run `stewardkit sweep-prep --base release/next --prev-sha 0540133`, clear fresh Round 3 Code/Security/Performance re-audits, and open Stage 3 PR targeting `release/next`. |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Branch setup & Stage 3 implementation (`75637d6`, Dec 14, 2026, 5:39 PM CST):** Branched `feat/v1-1-tailor-cli` from `release/next` (`2407a52`), archived merged Stage 2 PR #164 (`feat/v1-1-tailor-engine`) into `## Completed Branches`, and implemented Stage 3 deterministic 5-gate tailored-skill validator, mandatory promotion validation, and `stewardkit skills {tailor-brief, validate, promote, cache}` CLI subcommands.
 - **Step 2 & Step 3 — Round 1 frozen audits & independent triage (`75637d6`, Dec 14, 2026, 5:52 PM CST):** Completed Round 1 frozen Code, Security, and Performance audits plus Independent Triage (`16 Keep`: `F1`–`F16`, `1 Drop`: `PERF-3`, `0 Open Follow-Up`); logged 3 non-blocking deferred nits (`performance`, `refactor`, `dx`).
-- **Step 4 — Round 2 all-inclusive class fixes & pre-commit fix-verification triage (Dec 14, 2026, 6:15 PM CST):** Closed all 16 Round 1 kept findings (`F1`–`F16`) with regression tests pinned and `docs/tests.md` parity verified; Round 2 Pre-Commit Fix-Verification Triage returned **PASS**. Ready to commit and run fresh Round 2 Code/Security/Performance re-audits.
+- **Step 4 — Round 2 all-inclusive class fixes & pre-commit fix-verification triage (`0540133`, Dec 14, 2026, 6:15 PM CST):** Closed all 16 Round 1 kept findings (`F1`–`F16`) with regression tests pinned and `docs/tests.md` parity verified; Round 2 Pre-Commit Fix-Verification Triage returned **PASS**.
+- **Step 5 — Round 2 frozen re-audits & independent triage (`0540133`, Dec 14, 2026, 6:30 PM CST):** Fresh Performance Re-Audit R2 cleared **CLEAN** (`0 Critical | 0 High | 0 Medium | 0 Low`); Fresh Code & Security Re-Audits + Independent Triage surfaced `7 Keep` (`R2-1`–`R2-7`) and `0 Drop`, plus 2 deferred performance micro-optimization nits logged to `docs/nits/performance.md`.
+- **Step 4 — Round 3 all-inclusive class fixes & pre-commit fix-verification triage (Dec 14, 2026, 6:44 PM CST):** Closed all 7 Round 2 kept findings (`R2-1`–`R2-7`) with regression tests pinned; Round 3 Pre-Commit Fix-Verification Triage returned **PASS**. Ready to commit and run fresh Round 3 Code/Security/Performance re-audits.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -33,6 +35,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `F15` | Keep | Performance | Closed (fixed in Round 2) | Quadratic O(D^2) redundant filesystem syscalls in WriteFileSafelyForRepo and findRepoAncestor (internal/fsutil/safe_out.go). |
 | `F16` | Keep | Wrong docs | Closed (fixed in Round 2) | docs/tests.md misdescribed TestSkillsMissingSubcommandListsAllSix as checking JSON error output; updated to bare stderr subcommand list plus --help coverage (docs/tests.md). |
 | `PERF-3` | Dropped | — | Dropped | Constant-factor O(N) micro-optimizations in internal/skills/validate.go. — Dropped: Constant-factor O(N) micro-optimizations on bounded skill-file inputs (internal/skills/validate.go), out-of-bar per docs/intent.md (opportunistically tidied during F3 fix; remainder logged to docs/nits/performance.md). (Dec 14, 2026, 5:53 PM CST) |
+| `R2-1` | Keep | Safety bypass | Closed (fixed in Round 3) | POSIX backslash parser differential in WriteFileAtomic/WriteFileSafelyForRepo external branch, readVerifiedRegularSkillFile, and validateDirPathNoSymlinkLeaf (internal/fsutil/fsutil.go, internal/fsutil/safe_out.go, internal/skills/validate.go, internal/skills/tailor_store.go). |
+| `R2-2` | Keep | Safety bypass | Closed (fixed in Round 3) | Frontmatter indented quoted scalars, flow collections, and indented YAML tags/anchors/aliases bypass decoded Gate D/E scanning and F5 (internal/skills/validate.go). |
+| `R2-3` | Keep | Safety bypass | Closed (fixed in Round 3) | buildLogicalWrappedBlocks fenced cross-line negation bleed and POSIX backslash-newline space insertion bypass Gate E (internal/skills/validate.go). |
+| `R2-4` | Keep | Safety bypass | Closed (fixed in Round 3) | hardClauseBoundaryRE missing punctuation/shell operators/temporal splitters, hyphenated-token negation matches, adverbial/transitive and smuggling, and double-negated without <gerund> bypasses (internal/skills/validate.go). |
+| `R2-5` | Keep | Safety bypass | Closed (fixed in Round 3) | Reverse comment-before-fence differential in parseMarkdownTailoredBody allows fenced code blocks to smuggle required H2 sections and stack grounding (internal/skills/validate.go). |
+| `R2-6` | Keep | Safety bypass | Closed (fixed in Round 3) | Unredacted secrets/ANSI in ValidationIssue.Section, SectionsFound, and frontmatter key error messages (internal/skills/validate.go, internal/skills/tailor_store.go). |
+| `R2-7` | Keep | Safety bypass | Closed (fixed in Round 3) | HTML character entities and reference-style Markdown links bypass normalizeForAntiPoison (internal/skills/validate.go). |
 
 ## Completed Branches
 

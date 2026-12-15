@@ -63,4 +63,39 @@ func TestValidateAndPromoteRejectSymlinkFIFOAndDotDotHopUnix(t *testing.T) {
 	if _, err := ValidateTailoredSkillFile(context.Background(), hopPath, ValidateTailoredOptions{}); err == nil {
 		t.Fatal("expected ValidateTailoredSkillFile to reject '..' traversal across symlink")
 	}
+
+	// 4. R2-1: POSIX literal backslash filenames (e.g. `sym\..\secret.md` and `sym\..`)
+	// must NOT be split on '\' into symlink traversal.
+	outside := t.TempDir()
+	outsideSecret := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(outsideSecret, []byte(validDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symToSub := filepath.Join(tmp, "sym")
+	if err := os.Symlink(outside, symToSub); err != nil {
+		t.Fatal(err)
+	}
+	// File literally named `sym\..\secret.md` does not exist in tmp -> must fail with not-exist,
+	// NOT traverse into outside/secret.md!
+	trickySkill := filepath.Join(tmp, `sym\..\secret.md`)
+	if _, err := ValidateTailoredSkillFile(context.Background(), trickySkill, ValidateTailoredOptions{}); err == nil {
+		t.Fatal("expected non-existent POSIX literal backslash path not to traverse through symlink")
+	}
+	// If a real regular file literally named `sym\..\secret.md` exists in tmp, it reads cleanly.
+	if err := os.WriteFile(trickySkill, []byte(validDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resLit, err := ValidateTailoredSkillFile(context.Background(), trickySkill, ValidateTailoredOptions{Domain: "backend"})
+	if err != nil || !resLit.OK {
+		t.Fatalf("expected literal POSIX backslash skill file to validate cleanly: err=%v res=%+v", err, resLit)
+	}
+	// validateDirPathNoSymlinkLeaf must treat `sym\..` as a literal name under tmp (not traversing sym).
+	trickyDir := filepath.Join(tmp, `sym\..`)
+	resolvedDir, err := validateDirPathNoSymlinkLeaf(trickyDir, "test dir")
+	if err != nil {
+		t.Fatalf("validateDirPathNoSymlinkLeaf(%q) unexpected error: %v", trickyDir, err)
+	}
+	if filepath.Base(resolvedDir) != `sym\..` {
+		t.Fatalf("expected literal basename 'sym\\..', got %q", resolvedDir)
+	}
 }

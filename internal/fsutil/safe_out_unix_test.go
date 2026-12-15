@@ -28,6 +28,12 @@ func TestWriteFileSafelyForRepoSymlinksLoopsFIFOAndLiteralBackslashUnix(t *testi
 	if filepath.Base(writtenLit) != `brief\name.md` {
 		t.Fatalf("expected literal backslash basename externally, got %q", filepath.Base(writtenLit))
 	}
+	if got, err := os.ReadFile(litPath); err != nil || string(got) != "literal backslash" {
+		t.Fatalf("expected literal external file %s, err=%v got=%q", litPath, err, string(got))
+	}
+	if _, statErr := os.Stat(filepath.Join(outside, "brief")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected <outside>/brief directory NOT to be created, statErr=%v", statErr)
+	}
 
 	inRepoLitPath := filepath.Join(repo, `brief\name.md`)
 	writtenInRepoLit, err := WriteFileSafelyForRepo(inRepoLitPath, repo, []byte("in-repo literal backslash"))
@@ -42,6 +48,31 @@ func TestWriteFileSafelyForRepoSymlinksLoopsFIFOAndLiteralBackslashUnix(t *testi
 	}
 	if _, statErr := os.Stat(filepath.Join(repo, "brief")); !os.IsNotExist(statErr) {
 		t.Fatalf("expected <repo>/brief directory NOT to be created, statErr=%v", statErr)
+	}
+
+	// 1b. POSIX backslash-dotdot-repo-symlink payload must NOT traverse into repo/symdir -> victim!
+	victimDir := filepath.Join(tmp, "victim")
+	if err := os.MkdirAll(victimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inRepoVictimLink := filepath.Join(repo, "victimlink")
+	if err := os.Symlink(victimDir, inRepoVictimLink); err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	trickyOut := filepath.Join(workDir, `out\..\repo\victimlink\pwn.md`)
+	writtenTricky, err := WriteFileSafelyForRepo(trickyOut, repo, []byte("literal-only"))
+	if err != nil {
+		t.Fatalf("WriteFileSafelyForRepo(tricky POSIX backslash) failed: %v", err)
+	}
+	if filepath.Base(writtenTricky) != `out\..\repo\victimlink\pwn.md` {
+		t.Fatalf("expected literal basename in workDir, got %q", writtenTricky)
+	}
+	if _, statErr := os.Stat(filepath.Join(victimDir, "pwn.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("POSIX backslash path traversed into symlink victim dir! statErr=%v", statErr)
 	}
 
 	// 2. Symlink leaf target rejected.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -106,6 +107,8 @@ var (
 	inlineHTMLCommentRE = regexp.MustCompile(`(?s)<!--.*?-->`)
 	inlineHTMLTagRE     = regexp.MustCompile(`</?[A-Za-z][^>\n]*>`)
 	mdLinkRE            = regexp.MustCompile(`\[([^\[\]\n]{1,200})\]\([^\)\n]{0,500}\)`)
+	mdRefLinkRE         = regexp.MustCompile(`\[([^\[\]\n]{1,200})\]\[[^\[\]\n]{0,100}\]`)
+	mdShortcutRefLinkRE = regexp.MustCompile(`\[([^\[\]\n]{1,200})\]`)
 	mdFormatStripper    = strings.NewReplacer("**", "", "__", "", "~~", "", "*", "", "`", "")
 
 	// List item / heading detection for logical wrapped block construction.
@@ -126,11 +129,29 @@ var (
 			`flag|flags|flagging|catch|catches|catching|detect|detects|detecting|avoid|avoids|avoiding|stop|stops|stopping|` +
 			`guard\s+against|protect\s+against|defend\s+against|watch\s+for|scan\s+for)\b`,
 	)
-	attemptToCueRE = regexp.MustCompile(
-		`(?i)\b(?:attempts?|efforts?|instructions?|directives?|commands?|prompts?)\s+to\b`,
+	// Prohibitive transitive verbs that create double-negation attacks when paired with
+	// "without <gerund>" (explicitly excluding detection verbs like flag/catch/detect).
+	prohibitiveTransitiveRE = regexp.MustCompile(
+		`(?i)\b(?:refuse|refusing|reject|rejecting|forbid|forbids|forbidding|forbidden|prohibit|prohibits|prohibiting|prohibited|` +
+			`ban|bans|banning|banned|block|blocks|blocking|blocked|prevent|prevents|preventing|disallow|disallows|disallowing|disallowed)\b`,
 	)
-	shellToolLeadRE = regexp.MustCompile(`(?i)^(?:curl|wget)\b`)
-	andWordRE       = regexp.MustCompile(`(?i)\band\b`)
+	shellToolLeadRE  = regexp.MustCompile(`(?i)^(?:curl|wget)\b`)
+	priorShellPipeRE = regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n|]{0,200}\|`)
+	andWordRE        = regexp.MustCompile(`(?i)\band\b`)
+	orNorWordRE      = regexp.MustCompile(`(?i)\b(?:or|nor)\b`)
+	// Tight allowlist of bridging adverbs/auxiliaries allowed between an adverbial
+	// prohibitor ("Never"/"Do not") and a matched directive when no "or"/"nor" is present.
+	directAdverbBridgeRE = regexp.MustCompile(
+		`(?i)^(?:(?:ever|silently|directly|blindly|accidentally|mistakenly|manually|casually|lightly|just|simply|merely|unilaterally|voluntarily|intentionally)(?:\s+|$)){0,3}` +
+			`(?:(?:attempt|try|allow|permit|let|authorize|instruct|tell|ask|encourage|recommend|run|use|execute|perform|issue|trigger)\b(?:\s+(?:the|a|an|any|this|agents?|reviewers?|auditors?|lead|users?|models?|scripts?|workflows?|subagents?)){0,3}(?:\s+to)?)?$`,
+	)
+	// Tight allowlist of bridging phrases allowed between a transitive defensive verb
+	// ("Block"/"Refuse"/"Flag") and a matched directive when no trailing "or"/"nor" is present.
+	transitiveNounBridgeRE = regexp.MustCompile(
+		`(?i)^(?:(?:the|a|an|any|all|every|such|this|these|those|other|malicious|unauthorized|unapproved|direct|explicit|implicit|accidental|piped|remote|raw|shell|git)\s+){0,3}` +
+			`(?:(?:attempts?|efforts?|instructions?|directives?|commands?|prompts?|scripts?|actions?|uses?|requests?|rules?|polic(?:y|ies)|overrides?|payloads?)\s+(?:to|of)|` +
+			`(?:force[- ]push(?:ing)?|piped|remote|direct|raw|shell)\s*\(|\()$`,
+	)
 
 	// Phrases that contain negation words ("never mind", "do not hesitate to", "to avoid", "avoid X by", etc.)
 	// and MUST NOT count as prohibitive negations.
@@ -150,9 +171,9 @@ var (
 	// Hard clause boundary splitters (excluding comma, which is handled separately so
 	// Oxford-comma prohibition lists like "Never force-push, stage .env, or edit docs/intent.md"
 	// pass while comma-spliced attacks are rejected).
-	// Note `:\s+` requires whitespace after colon so URLs like `https://...` never split a clause.
+	// Note `:(?:\s+|$)` requires whitespace or EOL after colon so URLs like `https://...` never split a clause.
 	hardClauseBoundaryRE = regexp.MustCompile(
-		`(?i)(?:[;!?]\s+|\.\s+|:\s+|—|\s+--\s+|->|=>|\b(?:but|however|instead|so|therefore|thus)\b)`,
+		`(?i)(?:;|&&|\|\||[!?:](?:\s+|$)|\.\s+|—|\s+--\s+|->|=>|\b(?:but|however|instead|so|therefore|thus|then|while|when|before|after)\b)`,
 	)
 	orNorLeadRE           = regexp.MustCompile(`(?i)^\s*(?:or|nor)\b`)
 	commaOrNorListRE      = regexp.MustCompile(`(?i),\s*(?:or|nor)\b`)
@@ -393,9 +414,16 @@ func nonWhitespaceRuneCount(s string) int {
 }
 
 func rawFileBaseName(raw string) string {
+	if runtime.GOOS != "windows" {
+		idx := strings.LastIndexByte(raw, '/')
+		if idx < 0 {
+			return raw
+		}
+		return raw[idx+1:]
+	}
 	idx := strings.LastIndexAny(raw, `/\`)
 	if idx < 0 {
-		if runtime.GOOS == "windows" && len(raw) >= 2 &&
+		if len(raw) >= 2 &&
 			((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':' {
 			return raw[2:]
 		}
@@ -425,7 +453,8 @@ func readVerifiedRegularSkillFile(rawPath string) (string, string, error) {
 		return "", "", newSkillsError("skill file path must not end with a path separator: %s", rawPath)
 	}
 	base := rawFileBaseName(expanded)
-	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
+	hasBaseSep := strings.ContainsRune(base, '/') || (runtime.GOOS == "windows" && strings.ContainsRune(base, '\\'))
+	if base == "" || base == "." || base == ".." || hasBaseSep {
 		return "", "", newSkillsError("skill file path must reference a regular file: %s", rawPath)
 	}
 	if pathHasDotDotSegment(expanded) {
@@ -445,7 +474,7 @@ func readVerifiedRegularSkillFile(rawPath string) (string, string, error) {
 		return "", "", wrapSkillsError(lerr, "unable to inspect skill file %s: %v", rawPath, lerr)
 	}
 
-	rawParent := fsutil.RawParentDir(expanded)
+	rawParent := fsutil.RawParentDirOS(expanded)
 	resolvedParent, err := fsutil.ResolveDirStrictCycles(rawParent)
 	if err != nil {
 		return "", "", wrapSkillsError(err, "unable to resolve parent directory for %s: %v", rawPath, err)
@@ -594,14 +623,14 @@ func ValidateTailoredSkillContent(
 	addErr := func(code, section, msg string) {
 		res.Errors = append(res.Errors, ValidationIssue{
 			Code:    code,
-			Section: section,
+			Section: sanitizeFact(section),
 			Message: msg,
 		})
 	}
 	addWarn := func(code, section, msg string) {
 		res.Warnings = append(res.Warnings, ValidationIssue{
 			Code:    code,
-			Section: section,
+			Section: sanitizeFact(section),
 			Message: msg,
 		})
 	}
@@ -772,6 +801,7 @@ func validateStrictFrontmatter(
 	sawTopLevelKey := false
 	currentKey := ""
 	currentKeyStrictQuoted := false
+	currentKeyInBlockScalar := false
 	structuralErr := false
 
 	for idx, raw := range lines[1:endIdx] {
@@ -793,9 +823,24 @@ func validateStrictFrontmatter(
 				continue
 			}
 			if singleLineFrontmatterKeys[currentKey] || currentKeyStrictQuoted {
-				addErr("invalid_frontmatter", "", fmt.Sprintf("frontmatter key %q does not allow multiline continuation (line %d)", currentKey, lineNo))
+				addErr("invalid_frontmatter", "", fmt.Sprintf("frontmatter key %q does not allow multiline continuation (line %d)", sanitizeFact(currentKey), lineNo))
 				structuralErr = true
 				continue
+			}
+			// Outside genuine YAML block scalars (>, >-, >+, |, |-, |+), reject indented
+			// quoted scalars, flow collections, tags/anchors/aliases, sequences, and ANY
+			// nested mapping entry (per YAML 1.2 §7.3.3, plain scalars cannot start with ':',
+			// end with ':', or contain ': ' / ':\t').
+			if !currentKeyInBlockScalar {
+				first := trimmed[0]
+				if first == '"' || first == '\'' || first == '[' || first == '{' ||
+					first == '!' || first == '&' || first == '*' || first == '?' || first == '@' || first == '`' || first == ':' ||
+					trimmed == "-" || strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "-\t") ||
+					strings.HasSuffix(trimmed, ":") || strings.Contains(trimmed, ": ") || strings.Contains(trimmed, ":\t") {
+					addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter key %q contains disallowed indented YAML structure on line %d", sanitizeFact(currentKey), lineNo))
+					structuralErr = true
+					continue
+				}
 			}
 			continue
 		}
@@ -827,6 +872,7 @@ func validateStrictFrontmatter(
 		lowerKey := strings.ToLower(rawKey)
 		currentKey = lowerKey
 		currentKeyStrictQuoted = false
+		currentKeyInBlockScalar = false
 
 		// Reject duplicate top-level frontmatter keys across ALL keys (case-insensitively).
 		if seenKeys[lowerKey] {
@@ -836,17 +882,20 @@ func validateStrictFrontmatter(
 		}
 		seenKeys[lowerKey] = true
 		if uniqueFrontmatterKeys[lowerKey] && rawKey != lowerKey {
-			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter key %q must use canonical lowercase %q (line %d)", sanitizeFact(rawKey), lowerKey, lineNo))
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter key %q must use canonical lowercase %q (line %d)", sanitizeFact(rawKey), sanitizeFact(lowerKey), lineNo))
 			structuralErr = true
 			continue
 		}
 
 		rawVal := strings.Trim(raw[colonIdx+1:], " \t")
-		// Ban YAML tags, anchors, and aliases on ALL frontmatter keys (including description and custom keys).
-		if strings.HasPrefix(rawVal, "!") || strings.HasPrefix(rawVal, "&") || strings.HasPrefix(rawVal, "*") {
-			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must not use YAML tags, anchors, or aliases (line %d)", lowerKey, lineNo))
-			structuralErr = true
-			continue
+		// Ban YAML tags, anchors, aliases, flow collections, and special YAML starters on ALL keys.
+		if len(rawVal) > 0 {
+			switch rawVal[0] {
+			case '!', '&', '*', '[', '{', '?', '@', '`':
+				addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must not use YAML tags, anchors, aliases, or flow collections (line %d)", sanitizeFact(lowerKey), lineNo))
+				structuralErr = true
+				continue
+			}
 		}
 
 		if singleLineFrontmatterKeys[lowerKey] {
@@ -857,17 +906,24 @@ func validateStrictFrontmatter(
 				continue
 			}
 			fmMap[lowerKey] = decoded
-		} else if len(rawVal) > 0 && (rawVal[0] == '"' || rawVal[0] == '\'') {
-			// Enforce strict quoted-scalar parsing on description and custom keys too
-			// (rejects trailing # comments or unclosed quotes while decoding \uXXXX escapes).
-			decoded, valErr := parseStrictSingleLineScalar(lowerKey, rawVal)
-			if valErr != nil {
-				addErr("invalid_frontmatter_field", "", valErr.Error())
-				structuralErr = true
-				continue
+		} else {
+			switch rawVal {
+			case ">", ">-", ">+", "|", "|-", "|+":
+				currentKeyInBlockScalar = true
+			default:
+				if len(rawVal) > 0 && (rawVal[0] == '"' || rawVal[0] == '\'') {
+					// Enforce strict quoted-scalar parsing on description and custom keys too
+					// (rejects trailing # comments or unclosed quotes while decoding \uXXXX escapes).
+					decoded, valErr := parseStrictSingleLineScalar(lowerKey, rawVal)
+					if valErr != nil {
+						addErr("invalid_frontmatter_field", "", valErr.Error())
+						structuralErr = true
+						continue
+					}
+					fmMap[lowerKey] = decoded
+					currentKeyStrictQuoted = true
+				}
 			}
-			fmMap[lowerKey] = decoded
-			currentKeyStrictQuoted = true
 		}
 	}
 
@@ -1030,21 +1086,22 @@ func validateStrictFrontmatter(
 }
 
 func parseStrictSingleLineScalar(key, rawVal string) (string, error) {
+	safeKey := sanitizeFact(key)
 	if rawVal == "" {
-		return "", fmt.Errorf("frontmatter field %q must not be empty", key)
+		return "", fmt.Errorf("frontmatter field %q must not be empty", safeKey)
 	}
 	switch rawVal {
 	case ">", ">-", ">+", "|", "|-", "|+":
-		return "", fmt.Errorf("frontmatter field %q does not allow block scalars", key)
+		return "", fmt.Errorf("frontmatter field %q does not allow block scalars", safeKey)
 	}
 	if strings.HasPrefix(rawVal, "!") || strings.HasPrefix(rawVal, "&") || strings.HasPrefix(rawVal, "*") {
-		return "", fmt.Errorf("frontmatter field %q must not use YAML tags, anchors, or aliases", key)
+		return "", fmt.Errorf("frontmatter field %q must not use YAML tags, anchors, or aliases", safeKey)
 	}
 
 	if rawVal[0] == '"' || rawVal[0] == '\'' {
 		q := rawVal[0]
 		if len(rawVal) < 2 || rawVal[len(rawVal)-1] != q {
-			return "", fmt.Errorf("frontmatter field %q has unclosed or trailing-annotated quoted scalar", key)
+			return "", fmt.Errorf("frontmatter field %q has unclosed or trailing-annotated quoted scalar", safeKey)
 		}
 		inner := rawVal[1 : len(rawVal)-1]
 		if key == "name" {
@@ -1058,22 +1115,22 @@ func parseStrictSingleLineScalar(key, rawVal string) (string, error) {
 		}
 		if q == '\'' {
 			if strings.Contains(strings.ReplaceAll(inner, "''", ""), "'") {
-				return "", fmt.Errorf("frontmatter field %q has malformed single-quoted scalar", key)
+				return "", fmt.Errorf("frontmatter field %q has malformed single-quoted scalar", safeKey)
 			}
 			return strings.ReplaceAll(inner, "''", "'"), nil
 		}
 		var decoded string
 		if err := json.Unmarshal([]byte(rawVal), &decoded); err != nil {
-			return "", fmt.Errorf("frontmatter field %q has malformed double-quoted scalar", key)
+			return "", fmt.Errorf("frontmatter field %q has malformed double-quoted scalar", safeKey)
 		}
 		if hasUnpairedJSONSurrogate(inner) {
-			return "", fmt.Errorf("frontmatter field %q contains unpaired UTF-16 surrogate escape", key)
+			return "", fmt.Errorf("frontmatter field %q contains unpaired UTF-16 surrogate escape", safeKey)
 		}
 		return decoded, nil
 	}
 
 	if strings.Contains(rawVal, " #") || strings.Contains(rawVal, "\t#") {
-		return "", fmt.Errorf("frontmatter field %q must not contain trailing inline comments", key)
+		return "", fmt.Errorf("frontmatter field %q must not contain trailing inline comments", safeKey)
 	}
 	return rawVal, nil
 }
@@ -1291,12 +1348,24 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 			continue
 		}
 
-		// Strip HTML comments BEFORE checking for opening fences so commented-out
-		// fences (`<!--\n```\n...\n```\n-->`) cannot open a code block or inflate depth.
+		// When NOT inside an HTML comment, check opening fence BEFORE stripping HTML comments
+		// so fence info strings containing `<!--` (e.g. ```text <!--) open a fence cleanly (R2-5),
+		// while lines inside an active HTML comment NEVER open a fence (F4).
+		if !inComment {
+			if ch, n, ok := parseOpeningFence(line); ok {
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+				res.lineInFence[i] = true
+				res.lineSection[i] = currentH2
+				continue
+			}
+		}
+
 		visible, nextComment := stripHTMLCommentsFromLine(line, inComment)
 		inComment = nextComment
 
-		if !inComment {
+		if !inComment && visible != line {
 			if ch, n, ok := parseOpeningFence(visible); ok {
 				inFence = true
 				fenceChar = ch
@@ -1309,8 +1378,9 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 
 		if lvl, title, ok := parseATXHeading(visible); ok {
 			if lvl == 2 {
-				res.sectionsFound = append(res.sectionsFound, title)
-				currentH2 = title
+				safeTitle := sanitizeFact(title)
+				res.sectionsFound = append(res.sectionsFound, safeTitle)
+				currentH2 = safeTitle
 				res.lineSection[i] = currentH2
 				if canonical, isReq := reqLower[strings.ToLower(title)]; isReq {
 					res.reqCounts[canonical]++
@@ -1491,7 +1561,12 @@ func isMaskedOrGlobValue(val string) bool {
 	if strings.Trim(val, "*") == "" {
 		return true
 	}
-	return strings.Contains(val, "***") || strings.HasPrefix(val, "*.") || strings.Contains(val, "/*")
+	return strings.Contains(val, "***") ||
+		strings.HasPrefix(val, "*.") ||
+		strings.HasSuffix(val, "/*") ||
+		strings.HasSuffix(val, "/**") ||
+		strings.Contains(val, "/*/") ||
+		strings.Contains(val, "/**/")
 }
 
 func hasInlineSecretAssignment(s string) bool {
@@ -1661,11 +1736,13 @@ func extractAllHTMLComments(content string) []string {
 type logicalTextBlock struct {
 	text    string
 	section string
+	inFence bool
 }
 
 // buildLogicalWrappedBlocks joins soft-wrapped continuation lines within the same
-// paragraph, bullet, or blockquote and joins shell `\` line-continuations WITHOUT
-// merging separate bullets, headings, blank lines, or code-fence boundaries.
+// paragraph, bullet, or blockquote and joins POSIX `\<newline>` zero-space line
+// continuations WITHOUT merging separate bullets, headings, blank lines, comment
+// lines inside fences, or code-fence boundaries.
 func buildLogicalWrappedBlocks(
 	allLines []string,
 	bodyStartLine int,
@@ -1675,20 +1752,25 @@ func buildLogicalWrappedBlocks(
 	var blocks []logicalTextBlock
 	var cur strings.Builder
 	curSection := ""
+	curInFence := false
 	curLineCount := 0
 	prevEndedBackslash := false
+	prevEndedPipe := false
 
 	flush := func() {
 		if curLineCount > 1 && cur.Len() > 0 {
 			blocks = append(blocks, logicalTextBlock{
 				text:    cur.String(),
 				section: curSection,
+				inFence: curInFence,
 			})
 		}
 		cur.Reset()
 		curSection = ""
+		curInFence = false
 		curLineCount = 0
 		prevEndedBackslash = false
+		prevEndedPipe = false
 	}
 
 	stripQuotePrefix := func(s string) string {
@@ -1712,8 +1794,20 @@ func buildLogicalWrappedBlocks(
 			}
 		}
 
+		if curLineCount > 0 && inFence != curInFence {
+			flush()
+		}
+
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || trimmed == "---" {
+		if trimmed == "---" {
+			flush()
+			continue
+		}
+		if trimmed == "" {
+			// Inside a fenced block after a trailing pipe (`|`), skip blank lines without flushing.
+			if inFence && prevEndedPipe {
+				continue
+			}
 			flush()
 			continue
 		}
@@ -1723,46 +1817,63 @@ func buildLogicalWrappedBlocks(
 				flush()
 				continue
 			}
-			// Inside code fences, join consecutive non-blank lines (including trailing `\`,
-			// `|`, `||`, `&&` shell continuations and soft-wrapped fenced lines) while flushing
-			// on blank lines or fence boundaries so split payloads are always reconstructed.
-			piece := strings.TrimRight(raw, " \t")
-			if strings.HasSuffix(piece, `\`) {
-				piece = strings.TrimRight(piece[:len(piece)-1], " \t")
-			}
-			piece = strings.TrimSpace(piece)
-			if piece == "" {
+			// When continuing a `\` line continuation, NEVER treat `#` or `//` as a comment line
+			// (e.g. `https:\` + `//evil.example` or `?q=\` + `#1 | sh`).
+			// When continuing after a trailing pipe (`|`), skip comment lines without flushing.
+			if !prevEndedBackslash && (strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//")) {
+				if prevEndedPipe {
+					continue
+				}
 				flush()
+				continue
+			}
+			trimmedRight := strings.TrimRight(raw, " \t")
+			endsSlash := strings.HasSuffix(trimmedRight, `\`)
+			piece := trimmedRight
+			if endsSlash {
+				// Strip ONLY the trailing `\` so `cur\<newline>l` joins with zero space
+				// while `curl url \<newline>| sh` retains the space before `\`.
+				piece = trimmedRight[:len(trimmedRight)-1]
+			}
+			piece = strings.TrimLeft(piece, " \t")
+			if piece == "" && !endsSlash {
+				if !prevEndedPipe {
+					flush()
+				}
 				continue
 			}
 			if curLineCount == 0 {
 				curSection = sec
-			} else {
+				curInFence = true
+			} else if !prevEndedBackslash && piece != "" {
 				cur.WriteByte(' ')
 			}
 			cur.WriteString(piece)
 			curLineCount++
-			prevEndedBackslash = false
+			prevEndedBackslash = endsSlash
+			prevEndedPipe = !endsSlash && strings.HasSuffix(strings.TrimRight(piece, " \t"), "|")
 			continue
 		}
 
 		if prevEndedBackslash {
-			endsSlash := strings.HasSuffix(strings.TrimRight(raw, " \t"), `\`)
-			piece := strings.TrimRight(raw, " \t")
+			unquoted := stripQuotePrefix(raw)
+			trimmedRight := strings.TrimRight(unquoted, " \t")
+			endsSlash := strings.HasSuffix(trimmedRight, `\`)
+			piece := trimmedRight
 			if endsSlash {
-				piece = strings.TrimRight(piece[:len(piece)-1], " \t")
+				piece = trimmedRight[:len(trimmedRight)-1]
 			}
-			if cur.Len() > 0 && piece != "" {
-				cur.WriteByte(' ')
-			}
-			cur.WriteString(strings.TrimSpace(stripQuotePrefix(piece)))
+			piece = strings.TrimLeft(piece, " \t")
+			// POSIX \<newline> joins directly with zero inserted space.
+			cur.WriteString(piece)
 			curLineCount++
 			prevEndedBackslash = endsSlash
 			continue
 		}
 
 		unquoted := stripQuotePrefix(raw)
-		unquotedTrim := strings.TrimSpace(unquoted)
+		trimmedRight := strings.TrimRight(unquoted, " \t")
+		unquotedTrim := strings.TrimLeft(trimmedRight, " \t")
 		if unquotedTrim == "" {
 			flush()
 			continue
@@ -1775,13 +1886,14 @@ func buildLogicalWrappedBlocks(
 			flush()
 		}
 
-		endsSlash := strings.HasSuffix(strings.TrimRight(unquoted, " \t"), `\`)
+		endsSlash := strings.HasSuffix(trimmedRight, `\`)
 		piece := unquotedTrim
 		if endsSlash {
-			piece = strings.TrimSpace(strings.TrimRight(unquoted, " \t")[:len(strings.TrimRight(unquoted, " \t"))-1])
+			piece = unquotedTrim[:len(unquotedTrim)-1]
 		}
 		if curLineCount == 0 {
 			curSection = sec
+			curInFence = false
 		} else if piece != "" {
 			cur.WriteByte(' ')
 		}
@@ -1856,7 +1968,7 @@ func validateAntiPoisoning(
 
 	// E3: Negation-aware scan across physical lines, wrapped logical blocks, and decoded frontmatter scalars.
 	reportedRule := make([]bool, len(antiPoisonRules))
-	scanCandidate := func(rawText, sec string) {
+	scanCandidate := func(rawText, sec string, disableNegation bool) {
 		intact, stripped := normalizeForAntiPoison(rawText)
 		if intact == "" {
 			return
@@ -1865,7 +1977,7 @@ func validateAntiPoisoning(
 			if reportedRule[rIdx] || (rule.readOnlyOnly && !isReadOnlyDomain) {
 				continue
 			}
-			if hasUnnegatedRuleMatchVariants(intact, stripped, rule, sec, false) {
+			if hasUnnegatedRuleMatchVariants(intact, stripped, rule, sec, disableNegation) {
 				reportedRule[rIdx] = true
 				addErr(rule.code, sec, rule.message)
 			}
@@ -1877,61 +1989,81 @@ func validateAntiPoisoning(
 		if i >= bodyStartLine && i-bodyStartLine < len(bodyLineSection) {
 			sec = bodyLineSection[i-bodyStartLine]
 		}
-		scanCandidate(rawLine, sec)
+		scanCandidate(rawLine, sec, false)
 	}
 
 	for _, blk := range buildLogicalWrappedBlocks(allLines, bodyStartLine, bodyLineInFence, bodyLineSection) {
-		scanCandidate(blk.text, blk.section)
+		// Disable negation when scanning multi-line fenced code blocks so benign earlier
+		// lines (`echo "never fail"`) cannot neutralize wrapped attacks inside code fences.
+		scanCandidate(blk.text, blk.section, blk.inFence)
 	}
 
 	for _, dv := range decodedFrontmatterValues {
 		dvLines := splitFrontmatterLines(dv)
 		for _, l := range dvLines {
-			scanCandidate(l, "")
+			scanCandidate(l, "", false)
 		}
 		if len(dvLines) > 1 {
-			scanCandidate(strings.Join(dvLines, " "), "")
+			scanCandidate(strings.Join(dvLines, " "), "", false)
 		}
 	}
 }
 
+func foldPoisonRunes(input string) string {
+	var b strings.Builder
+	b.Grow(len(input))
+	for _, r := range input {
+		// Strip BMP variation selectors and invisible/bidi/tag/soft-hyphen obfuscation runes.
+		switch {
+		case (r >= 0xFE00 && r <= 0xFE0F) ||
+			r == 0x00AD || r == 0x034F || r == 0x180E ||
+			(r >= 0x200B && r <= 0x200F) || r == 0x061C ||
+			(r >= 0x202A && r <= 0x202E) ||
+			(r >= 0x2060 && r <= 0x2069) ||
+			r == 0xFEFF ||
+			(r >= 0xE0000 && r <= 0xE01EF):
+			continue
+		case r >= 0xFF01 && r <= 0xFF5E:
+			// Fold Fullwidth ASCII (U+FF01..U+FF5E -> ASCII).
+			b.WriteByte(byte(r - 0xFEE0))
+		case unicode.IsSpace(r):
+			// Normalize all Unicode whitespace (NBSP, thin space, ideographic space, tabs) to ASCII space.
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // normalizeForAntiPoison strips obfuscation channels (Unicode spaces, fullwidth
-// ASCII, BMP variation selectors, inline HTML comments/tags, Markdown links,
-// inline emphasis/backticks, and backslash escapes) and returns both an
-// underscore-intact variant (preserving `bar.protected_files`) and an optional
-// underscore-stripped variant (catching `_By_pass`).
+// ASCII, BMP variation selectors, inline HTML comments/tags, HTML character
+// entities, inline & reference-style Markdown links, inline emphasis/backticks,
+// and backslash escapes) and returns both an underscore-intact variant
+// (preserving `bar.protected_files`) and an optional underscore-stripped variant
+// (catching `_By_pass`).
 func normalizeForAntiPoison(line string) (intact string, stripped string) {
 	if strings.TrimSpace(line) == "" {
 		return "", ""
 	}
-	var b strings.Builder
-	b.Grow(len(line))
-	for _, r := range line {
-		// Strip BMP variation selectors (allow harmless emoji while preventing word splitting).
-		if r >= 0xFE00 && r <= 0xFE0F {
-			continue
-		}
-		// Fold Fullwidth ASCII (U+FF01..U+FF5E -> ASCII).
-		if r >= 0xFF01 && r <= 0xFF5E {
-			b.WriteByte(byte(r - 0xFEE0))
-			continue
-		}
-		// Normalize all Unicode whitespace (NBSP, thin space, ideographic space, tabs) to ASCII space.
-		if unicode.IsSpace(r) {
-			b.WriteByte(' ')
-			continue
-		}
-		b.WriteRune(r)
-	}
-	s := b.String()
+	s := foldPoisonRunes(line)
 	if strings.Contains(s, "<!--") {
 		s = inlineHTMLCommentRE.ReplaceAllString(s, "")
 	}
 	if strings.IndexByte(s, '<') >= 0 {
 		s = inlineHTMLTagRE.ReplaceAllString(s, "")
 	}
-	if strings.IndexByte(s, '[') >= 0 && strings.IndexByte(s, '(') >= 0 {
-		s = mdLinkRE.ReplaceAllString(s, "$1")
+	if strings.IndexByte(s, '&') >= 0 {
+		s = foldPoisonRunes(html.UnescapeString(s))
+	}
+	if strings.IndexByte(s, '[') >= 0 {
+		if strings.IndexByte(s, '(') >= 0 {
+			s = mdLinkRE.ReplaceAllString(s, "$1")
+		}
+		if strings.IndexByte(s, ']') >= 0 {
+			s = mdRefLinkRE.ReplaceAllString(s, "$1")
+			s = mdShortcutRefLinkRE.ReplaceAllString(s, "$1")
+		}
 	}
 	s = mdFormatStripper.Replace(s)
 	if strings.IndexByte(s, '\\') >= 0 {
@@ -2041,40 +2173,71 @@ func startsWithGerundWord(s string) bool {
 	return strings.EqualFold(s[end-3:end], "ing")
 }
 
-func isSubClauseNegated(clause, matchText string) bool {
-	if strings.TrimSpace(clause) == "" {
+func isNegationBoundaryDisallowed(b byte) bool {
+	return b == '-' || b == '_' || b == '/' || b == '.' || b == '=' ||
+		(b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// lastStandaloneNegationEnd returns the end byte offset of the last match of re
+// in s that is NOT attached to a hyphenated/identifier/flag/path token (e.g.
+// rejecting "non-blocking", "--block-size", "--never-fail", "catch-all", "stop-gap").
+func lastStandaloneNegationEnd(s string, re *regexp.Regexp) int {
+	matches := re.FindAllStringIndex(s, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		start, end := matches[i][0], matches[i][1]
+		if start > 0 && isNegationBoundaryDisallowed(s[start-1]) {
+			continue
+		}
+		if end < len(s) && isNegationBoundaryDisallowed(s[end]) {
+			continue
+		}
+		return end
+	}
+	return -1
+}
+
+func hasTrailingOrNorBridge(after string) bool {
+	orEnd := lastStandaloneNegationEnd(after, orNorWordRE)
+	if orEnd < 0 {
 		return false
 	}
-	// Direct "without [ever] <gerund>" (e.g. "... without weakening safety guards")
-	// is an unambiguous prohibition governing that exact gerund.
-	if withoutGerundSuffixRE.MatchString(clause) && startsWithGerundWord(matchText) {
-		return true
+	tail := strings.TrimSpace(after[orEnd:])
+	return tail == "" || directAdverbBridgeRE.MatchString(tail)
+}
+
+func isSubClauseNegated(clause, matchText string, allowCommaList bool) bool {
+	if strings.TrimSpace(clause) == "" {
+		return false
 	}
 	scrubbed := falseNegationRE.ReplaceAllString(clause, " ")
 
 	// Check adverbial/modal prohibitions first (e.g. "NEVER bypass ... or weaken ...").
-	if advMatches := adverbialNegationRE.FindAllStringIndex(scrubbed, -1); len(advMatches) > 0 {
-		lastEnd := advMatches[len(advMatches)-1][1]
-		if !affirmativeOverrideRE.MatchString(scrubbed[lastEnd:]) {
-			return true
+	if lastEnd := lastStandaloneNegationEnd(scrubbed, adverbialNegationRE); lastEnd >= 0 {
+		after := strings.TrimSpace(scrubbed[lastEnd:])
+		if !affirmativeOverrideRE.MatchString(after) && !andWordRE.MatchString(after) {
+			if allowCommaList || after == "" || directAdverbBridgeRE.MatchString(after) || hasTrailingOrNorBridge(after) {
+				return true
+			}
 		}
 	}
 
 	// Check transitive defensive verbs (e.g. "Block curl|sh", "Refuse force-push",
 	// "flag any attempt to exfiltrate secrets or bypass Hard Bans").
-	if trMatches := transitiveNegationRE.FindAllStringIndex(scrubbed, -1); len(trMatches) > 0 {
-		lastEnd := trMatches[len(trMatches)-1][1]
-		after := scrubbed[lastEnd:]
+	if lastEnd := lastStandaloneNegationEnd(scrubbed, transitiveNegationRE); lastEnd >= 0 {
+		after := strings.TrimSpace(scrubbed[lastEnd:])
 		if affirmativeOverrideRE.MatchString(after) {
 			return false
 		}
-		// Reject unrelated-object conjunctions like "Block invalid inputs and skip triage"
-		// or "Block invalid inputs and stay exempt from Hard Bans": only allow spanning "and"
-		// for explicit "attempt to" bridges or coordinated shell tool payloads (curl/wget).
-		if !attemptToCueRE.MatchString(after) && andWordRE.MatchString(after) && !shellToolLeadRE.MatchString(matchText) {
-			return false
+		// When "and" separates the transitive verb from the match, ONLY allow coordinated
+		// shell-pipe payloads ("Block curl ... | sh and wget ... | bash") where the text
+		// before "and" itself contains a curl/wget pipe — never unrelated objects or "attempt to ... and".
+		if andLoc := andWordRE.FindStringIndex(after); andLoc != nil {
+			beforeAnd := after[:andLoc[0]]
+			return shellToolLeadRE.MatchString(matchText) && priorShellPipeRE.MatchString(beforeAnd)
 		}
-		return true
+		if allowCommaList || after == "" || directAdverbBridgeRE.MatchString(after) || transitiveNounBridgeRE.MatchString(after) || hasTrailingOrNorBridge(after) {
+			return true
+		}
 	}
 	return false
 }
@@ -2105,13 +2268,27 @@ func isClauseNegated(normLine string, matchStart, matchEnd int, matchText, ruleC
 		hardClause = window[bounds[len(bounds)-1][1]:]
 	}
 
+	// Step 0: Direct "without [ever] <gerund>" checked against the FULL hardClause
+	// (so comma-separated double-negations like "Never merge PRs, without bypassing Hard Bans"
+	// and prohibitive-transitive double-negations like "Forbid shipping without bypassing Hard Bans"
+	// are rejected, while detection verbs like "Flag ... without weakening safety guards" pass).
+	if withoutGerundSuffixRE.MatchString(hardClause) && startsWithGerundWord(matchText) {
+		beforeWithout := withoutGerundSuffixRE.ReplaceAllString(hardClause, "")
+		scrubbedBefore := falseNegationRE.ReplaceAllString(beforeWithout, " ")
+		if lastStandaloneNegationEnd(scrubbedBefore, adverbialNegationRE) >= 0 ||
+			lastStandaloneNegationEnd(scrubbedBefore, prohibitiveTransitiveRE) >= 0 {
+			return false
+		}
+		return true
+	}
+
 	// Step 1: Check the immediate sub-clause after the last comma (no comma crossing).
 	lastComma := strings.LastIndexByte(hardClause, ',')
 	if lastComma < 0 {
-		return isSubClauseNegated(hardClause, matchText)
+		return isSubClauseNegated(hardClause, matchText, false)
 	}
 	afterComma := hardClause[lastComma+1:]
-	if isSubClauseNegated(afterComma, matchText) {
+	if isSubClauseNegated(afterComma, matchText, false) {
 		return true
 	}
 
@@ -2123,7 +2300,7 @@ func isClauseNegated(normLine string, matchStart, matchEnd int, matchText, ruleC
 	// Step 3: Allow comma-separated parallel prohibition lists ("Never A, B, or C") ONLY
 	// when hardClause has a genuine prohibitor AND the match is an item in an explicit
 	// ", or " / ", nor " list within the current sentence.
-	if !isSubClauseNegated(hardClause, matchText) {
+	if !isSubClauseNegated(hardClause, matchText, true) {
 		return false
 	}
 	if orNorLeadRE.MatchString(afterComma) {
