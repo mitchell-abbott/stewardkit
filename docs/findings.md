@@ -46,6 +46,9 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `S5-R6-3` | Keep | Safety bypass | Closed | Require leading isNegationBoundaryDisallowed check on withoutGerundSuffixRE in Step 0 of isClauseNegatedWithBlanked (internal/skills/validate.go) to block flag/assignment/path-prefixed without bypasses. |
 | `S5-R6-4` | Keep | Safety bypass | Closed | Require trailing isNegationBoundaryDisallowed check on commaOrNorListRE in Step 3 of isClauseNegatedWithBlanked (internal/skills/validate.go) to block hyphenated or slash-joined comma-or bypasses. |
 | `S5-R6-5` | Keep | Safety bypass | Closed | Expand Step 3 sentenceEndRE in internal/skills/validate.go to clip at punctuation and operator clause separators (form-feed, colon, logical AND/OR, em-dash, double-dash, and arrow operators) while preserving URLs and colon identifiers. |
+| `S5-R7-1` | Keep | Safety bypass | Closed | Simplify straddle re-masking in isClauseNegatedWithBlanked (internal/skills/validate.go) to mask normLine[hardAbsStart:matchStart] directly so hyphenated boundary tokens cannot overshoot hardAbsStart and expose unmasked hard bans. |
+| `S5-R7-2` | Keep | Safety bypass | Closed | Align falseNegationRE with all adverbialNegationRE/transitiveNegationRE modals, wait-for idioms, and avoid/prevent/stop inflections and tighten isSubClauseNegated gerund-or coordination against by-phrases and noun phrases (internal/skills/validate.go). |
+| `S5-R7-3` | Keep | Safety bypass | Closed | Clip Step 3 rem on contrastive/consequential words, standalone otherwise, comma-and, and affirmativeOverrideRE, and verify normLine boundary + non-empty tail on commaOrNorListRE (internal/skills/validate.go). |
 
 ## Completed Branches
 

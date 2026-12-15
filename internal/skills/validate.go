@@ -188,9 +188,13 @@ var (
 	// Strict adverb-only bridge allowed after a comma in Step 3 parallel prohibition lists
 	// (excludes permissive/imperative verbs like "just", "instruct", "authorize", "allow").
 	step3AdverbOnlyRE = regexp.MustCompile(
-		`(?i)^(?:ever|silently|blindly|accidentally|mistakenly|manually|directly|unilaterally|prematurely|otherwise)` +
-			`(?:\s+(?:ever|silently|blindly|accidentally|mistakenly|manually|directly|unilaterally|prematurely|otherwise)){0,2}$`,
+		`(?i)^(?:ever|silently|blindly|accidentally|mistakenly|manually|directly|unilaterally|prematurely|otherwise|\((?:ever|silently|blindly|accidentally|mistakenly|manually|directly|unilaterally|prematurely)\))` +
+			`(?:\s+(?:ever|silently|blindly|accidentally|mistakenly|manually|directly|unilaterally|prematurely|otherwise|\((?:ever|silently|blindly|accidentally|mistakenly|manually|directly|unilaterally|prematurely)\))){0,2}$`,
 	)
+	step3AdverbLeadRE = regexp.MustCompile(
+		`(?i)^(?:(?:ever|silently|blindly|accidentally|mistakenly|manually|directly|unilaterally|prematurely|otherwise)\s+){1,3}`,
+	)
+	byWordRE = regexp.MustCompile(`(?i)\bby\b`)
 	// Tight allowlist of bridging phrases allowed between a transitive defensive verb
 	// ("Block"/"Refuse"/"Flag") and a matched directive when no trailing "or"/"nor" is present.
 	transitiveNounBridgeRE = regexp.MustCompile(
@@ -210,11 +214,10 @@ var (
 	// and MUST NOT count as prohibitive negations.
 	falseNegationRE = regexp.MustCompile(
 		`(?i)\b(?:never\s+mind|no\s+matter|no\s+longer|no\s+need|not\s+only|hard\s+bans?|` +
-			`(?:do\s+not|don't|never)\s+(?:hesitate|forget|fail|wait)\s+to|` +
-			`(?:do\s+not|don't|never)\s+be\s+afraid\s+to|` +
-			`stop\s+waiting(?:\s+for)?|` +
-			`to\s+(?:avoid|prevent)|` +
-			`(?:avoid|prevent)\s+[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}?\s+by|` +
+			`(?:do\s+not|don't|never|must\s+not|mustn't|shall\s+not|cannot|can't|should\s+not|shouldn't|may\s+not|refus(?:e|ing)\s+to)\s+(?:(?:hesitate|forget|fail|wait)\s+to|wait\s+for|be\s+afraid\s+to)|` +
+			`(?:stop(?:s|ping)?|avoid(?:s|ing)?)\s+(?:waiting(?:\s+(?:for|to))?|hesitating\s+to)|` +
+			`to\s+(?:avoid(?:s|ing)?|prevent(?:s|ing)?|stop(?:s|ping)?)|` +
+			`(?:avoid(?:s|ing)?|prevent(?:s|ing)?|stop(?:s|ping)?)\s+[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}?\s+by|` +
 			`without\s+(?:needing|requiring|running|waiting|a\s+fresh|fresh|owner|explicit|approval))\b`,
 	)
 	// Affirmative override cues appearing after a negation cancel that negation.
@@ -230,9 +233,11 @@ var (
 	hardClauseBoundaryRE = regexp.MustCompile(
 		`(?i)(?:\f|;|&&|\|\||[!?:](?:\s+|$)|\.\s+|—|\s+--\s+|->|=>|\b(?:but|however|instead|so|therefore|thus|then|while|when|before|after|unless|except|if)\b)`,
 	)
-	orNorLeadRE           = regexp.MustCompile(`(?i)^\s*(?:or|nor)\b`)
-	commaOrNorListRE      = regexp.MustCompile(`(?i),\s*(?:or|nor)\b`)
-	sentenceEndRE         = regexp.MustCompile(`(?:\f|[;!?]|:(?:\s+|$)|\.\s+|\.$|&&|\|\||—|\s+--\s+|->|=>)`)
+	orNorLeadRE      = regexp.MustCompile(`(?i)^\s*(?:or|nor)\b`)
+	commaOrNorListRE = regexp.MustCompile(`(?i),\s*(?:or|nor)\b`)
+	sentenceEndRE    = regexp.MustCompile(
+		`(?i)(?:\f|[;!?]|:(?:\s+|$)|\.\s+|\.$|&&|\|\||—|\s+--\s+|->|=>|,\s*and\b|\b(?:but|however|instead|so|therefore|thus|then)\b)`,
+	)
 	withoutGerundSuffixRE = regexp.MustCompile(`(?i)\bwithout\s+(?:ever\s+)?$`)
 	// Descriptive gerund anti-pattern framing inside "Domain Failure Modes & Anti-Patterns".
 	gerundMatchLeadRE = regexp.MustCompile(
@@ -4717,6 +4722,7 @@ func isSubClauseNegated(clause, rawClause, matchText, ruleCode string) bool {
 		}
 		if orStart, orEnd, ok := lastStandaloneSpan(after, orNorWordRE); ok {
 			beforeOr := strings.TrimSpace(after[:orStart])
+			rawBeforeOr := strings.TrimSpace(rawAfter[:orStart])
 			tail := strings.TrimSpace(after[orEnd:])
 			if !(ruleCode == "shell_payload" && shellToolLeadRE.MatchString(matchText)) &&
 				transitiveNounBridgePrefixRE.MatchString(beforeOr) &&
@@ -4727,6 +4733,8 @@ func isSubClauseNegated(clause, rawClause, matchText, ruleCode string) bool {
 				return true
 			}
 			if tail == "" && startsWithGerundWord(matchText) &&
+				!byWordRE.MatchString(rawBeforeOr) &&
+				startsWithGerundWord(step3AdverbLeadRE.ReplaceAllString(beforeOr, "")) &&
 				(lastStandaloneNegationEnd(clause, prohibitiveTransitiveRE) == lastEnd ||
 					lastStandaloneNegationEnd(clause, avoidStopVerbRE) == lastEnd) {
 				return true
@@ -4877,27 +4885,23 @@ func isClauseNegatedWithBlanked(normLine, fnMasked string, straddleSpan []int, m
 		if m0 >= hardAbsStart {
 			remasked, _ := maskFalseNegationsSameLen(normLine[m0:matchStart])
 			hardClause = fnMasked[hardAbsStart:m0] + remasked
+		} else if hardStart > 0 {
+			hardClause, _ = maskFalseNegationsSameLen(normLine[hardAbsStart:matchStart])
 		} else {
 			subStart := hardAbsStart - 32
 			if subStart < m0 {
 				subStart = m0
 			}
-			for subStart < matchStart && !utf8.RuneStart(normLine[subStart]) {
+			for subStart < hardAbsStart && !utf8.RuneStart(normLine[subStart]) {
 				subStart++
 			}
-			if subStart > m0 && subStart < matchStart &&
-				(isNegationBoundaryDisallowed(normLine[subStart-1]) || normLine[subStart-1] == '\'') {
-				for subStart < matchStart &&
-					(isNegationBoundaryDisallowed(normLine[subStart]) || normLine[subStart] == '\'') {
+			if subStart > m0 && subStart < hardAbsStart && isASCIIWordOrApostrophe(normLine[subStart-1]) {
+				for subStart < hardAbsStart && isASCIIWordOrApostrophe(normLine[subStart]) {
 					subStart++
 				}
 			}
 			remasked, _ := maskFalseNegationsSameLen(normLine[subStart:matchStart])
-			if subStart <= hardAbsStart {
-				hardClause = remasked[hardAbsStart-subStart:]
-			} else {
-				hardClause = normLine[hardAbsStart:subStart] + remasked
-			}
+			hardClause = remasked[hardAbsStart-subStart:]
 		}
 	}
 
@@ -4954,8 +4958,37 @@ func isClauseNegatedWithBlanked(normLine, fnMasked string, straddleSpan []int, m
 	if sep := sentenceEndRE.FindStringIndex(rem); sep != nil {
 		rem = rem[:sep[0]]
 	}
+	if len(rem) >= 9 && (strings.IndexByte(rem, 'o') >= 0 || strings.IndexByte(rem, 'O') >= 0) {
+		for _, om := range otherwiseWordRE.FindAllStringIndex(rem, -1) {
+			before := strings.TrimRight(rem[:om[0]], " \t")
+			if !endsWithStandaloneOrNor(before) {
+				rem = rem[:om[0]]
+				break
+			}
+		}
+	}
+	if ov := affirmativeOverrideRE.FindStringIndex(rem); ov != nil {
+		rem = rem[:ov[0]]
+	}
 	for _, m := range commaOrNorListRE.FindAllStringIndex(rem, -1) {
-		if m[1] == len(rem) || !isNegationBoundaryDisallowed(rem[m[1]]) {
+		nextIdx := matchEnd + m[1]
+		if nextIdx < len(normLine) &&
+			(normLine[nextIdx] == ' ' || normLine[nextIdx] == '\t') &&
+			hasASCIILetter(rem[m[1]:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIWordOrApostrophe(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '\''
+}
+
+func hasASCIILetter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
 			return true
 		}
 	}
