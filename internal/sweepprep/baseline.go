@@ -8,6 +8,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
@@ -63,9 +64,11 @@ type BaselineOptions struct {
 	RunTests       bool
 	TestCmd        *string
 	TestTimeout    *int
-	HomeDir        string
-	SkillsHome     string
-	DiskUsageFn    doctor.DiskUsageFunc
+	HomeDir          string
+	SkillsHome       string
+	DiskUsageFn      doctor.DiskUsageFunc
+	CacheDirOverride string
+	Now              *time.Time
 }
 
 // BaselineSweepReport is the structured result returned by PrepareBaselineSweep.
@@ -94,6 +97,7 @@ type BaselineSweepReport struct {
 	PerformanceAuditRequired bool
 	PerformanceDomains       []string
 	OrchestrationMode        string
+	LiveRepoContext          *skills.RepoContextPacket
 }
 
 // BaselineSweepJSONPayload is the exact snake_case JSON schema emitted by
@@ -120,9 +124,10 @@ type BaselineSweepJSONPayload struct {
 	PerformanceAuditEnabled  bool                 `json:"performance_audit_enabled"`
 	PerformanceAuditRequired bool                 `json:"performance_audit_required"`
 	PerformanceDomains       []string             `json:"performance_domains"`
-	Chunks                   []BaselineChunkJSON  `json:"chunks"`
-	TestRun                  *TestRunResult       `json:"test_run"`
-	BundlePath               *string              `json:"bundle_path"`
+	Chunks                   []BaselineChunkJSON      `json:"chunks"`
+	LiveRepoContext          *skills.RepoContextPacket `json:"live_repo_context,omitempty"`
+	TestRun                  *TestRunResult           `json:"test_run"`
+	BundlePath               *string                  `json:"bundle_path"`
 }
 
 // ToJSONPayload returns the exact JSON payload matching Python
@@ -183,6 +188,7 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		PerformanceAuditRequired: r.PerformanceAuditRequired,
 		PerformanceDomains:       nonNilStrings(r.PerformanceDomains),
 		Chunks:                   chunksOut,
+		LiveRepoContext:          r.LiveRepoContext,
 		TestRun:                  testRunOut,
 		BundlePath:               cloneStrPtr(r.BundlePath),
 	}
@@ -584,78 +590,21 @@ func matchChunkSkillsCached(
 	opts skills.MatchFromPathsOptions,
 	cache map[skillMatchCacheKey][]skills.SkillMatch,
 ) (skills.DiffSkillRouting, error) {
-	if opts.Limit < 1 {
-		return skills.DiffSkillRouting{}, &skills.SkillsError{Msg: "limit must be >= 1"}
+	routing, err := skills.MatchSkillsFromPaths(paths, inventory, opts)
+	if err != nil {
+		return skills.DiffSkillRouting{}, err
 	}
-	inferred := skills.InferDomainsFromPaths(paths, skills.InferDomainsOptions{
-		SecuritySensitive:    opts.SecuritySensitive,
-		SecurityFiles:        opts.SecurityFiles,
-		PerformanceSensitive: opts.PerformanceSensitive,
-		PerformanceFiles:     opts.PerformanceFiles,
-		IncludeCodeReview:    opts.IncludeCodeReview,
-		IncludeGitWorkflow:   opts.IncludeGitWorkflow,
-		IncludeTriage:        opts.IncludeTriage,
-	})
-
-	domainMatches := make([]skills.DomainSkillMatch, 0, len(inferred))
-	unmatched := make([]string, 0)
-
-	for _, dom := range inferred {
-		key := skillMatchCacheKey{query: dom.Query, limit: opts.Limit}
-		ranked, cached := cache[key]
-		if !cached {
-			var err error
-			ranked, err = skills.MatchSkills(dom.Query, inventory, opts.Limit)
-			if err != nil {
-				return skills.DiffSkillRouting{}, err
+	if cache != nil {
+		for _, dom := range routing.Domains {
+			key := skillMatchCacheKey{query: dom.Query, limit: opts.Limit}
+			if _, exists := cache[key]; !exists {
+				matches := make([]skills.SkillMatch, len(dom.Matches))
+				copy(matches, dom.Matches)
+				cache[key] = matches
 			}
-			cache[key] = ranked
-		}
-		matched := len(ranked) > 0
-		if !matched {
-			unmatched = append(unmatched, dom.Domain)
-		}
-		files := dom.Files
-		if files == nil {
-			files = []string{}
-		}
-		matches := make([]skills.SkillMatch, len(ranked))
-		copy(matches, ranked)
-		domainMatches = append(domainMatches, skills.DomainSkillMatch{
-			Domain:  dom.Domain,
-			Query:   dom.Query,
-			Files:   files,
-			Matched: matched,
-			Matches: matches,
-		})
-	}
-
-	requireSkills := false
-	catalog := config.DefaultSpecialistCatalog
-	mode := "auto"
-	if inventory != nil {
-		requireSkills = inventory.RequireSpecialistSkills
-		catalog = inventory.RecommendedSpecialistCatalog
-		if inventory.OrchestrationMode != "" {
-			mode = inventory.OrchestrationMode
 		}
 	}
-
-	var baseRef *string
-	if opts.BaseRef != nil {
-		b := *opts.BaseRef
-		baseRef = &b
-	}
-
-	return skills.DiffSkillRouting{
-		Domains:                      domainMatches,
-		UnmatchedDomains:             unmatched,
-		RequireSpecialistSkills:      requireSkills,
-		RecommendedSpecialistCatalog: catalog,
-		PauseRequired:                requireSkills && mode != "single-agent" && len(unmatched) > 0,
-		BaseRef:                      baseRef,
-		OrchestrationMode:            mode,
-	}, nil
+	return routing, nil
 }
 
 // PrepareBaselineSweep deterministically partitions tracked non-exempt files
@@ -906,8 +855,15 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	}
 	dirCache.close()
 
-	var inventory *skills.SkillsInventory
+	var (
+		inventory *skills.SkillsInventory
+		liveCtx   *skills.RepoContextPacket
+	)
 	if includeSkills {
+		liveCtx, err = skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
+		if err != nil {
+			return nil, err
+		}
 		inventory, err = skills.DiscoverSkills(ctx, skills.DiscoverOptions{
 			RepoRoot:       root,
 			HomeDir:        skillsHome,
@@ -987,6 +943,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 
 	chunks := make([]BaselineChunk, 0, len(rawChunks))
 	skillMatchCache := make(map[skillMatchCacheKey][]skills.SkillMatch)
+	routingCache := skills.NewRoutingCache()
 	for idx, rc := range rawChunks {
 		var pathTriggers []skills.SecurityTrigger
 		var perfTriggers []skills.PerformanceTrigger
@@ -1031,6 +988,13 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 				IncludeGitWorkflow:   false,
 				IncludeTriage:        false,
 				Limit:                3,
+				RepoRoot:             root,
+				Config:               cfg,
+				ContextPacket:        liveCtx,
+				CacheDirOverride:     opts.CacheDirOverride,
+				Now:                  opts.Now,
+				HomeDir:              skillsHome,
+				Cache:                routingCache,
 			}, skillMatchCache)
 			if merr != nil {
 				return nil, merr
@@ -1091,6 +1055,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		PerformanceAuditEnabled:  performanceAuditEnabled,
 		PerformanceAuditRequired: overallPerformanceRequired,
 		OrchestrationMode:        cfg.OrchestrationMode,
+		LiveRepoContext:          liveCtx,
 	})
 
 	var bundlePath *string
@@ -1126,6 +1091,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		PerformanceAuditRequired: overallPerformanceRequired,
 		PerformanceDomains:       baselinePerfDomains,
 		OrchestrationMode:        cfg.OrchestrationMode,
+		LiveRepoContext:          liveCtx,
 	}, nil
 }
 

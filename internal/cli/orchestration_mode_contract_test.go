@@ -121,6 +121,15 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 		}); err != nil {
 			t.Fatalf("InitRepo(%s) failed: %v", mode, err)
 		}
+		// Explicitly test legacy tailor_missing = "off" pause/fail contract across all orchestration modes.
+		repoCfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatalf("Load(%s) failed: %v", mode, err)
+		}
+		repoCfg.Specialists.TailorMissing = "off"
+		if _, err := config.WriteConfig(repo, repoCfg, false); err != nil {
+			t.Fatalf("WriteConfig(%s off) failed: %v", mode, err)
+		}
 		omcInitGitWithFeatureCommit(t, repo, "feat/mode-contract")
 
 		// 0. config & sync honor orchestration_mode cleanly
@@ -249,6 +258,7 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 			t.Fatalf("[%s] Load(noreq) failed: %v", mode, err)
 		}
 		noReqCfg.RecommendedSpecialistCatalog = customCatalog
+		noReqCfg.Specialists.TailorMissing = "off"
 		if _, err := config.WriteConfig(repoNoReq, noReqCfg, false); err != nil {
 			t.Fatalf("[%s] WriteConfig(noreq custom catalog) failed: %v", mode, err)
 		}
@@ -614,6 +624,14 @@ func TestOrchestrationModeLocalAndUserOverridesOnStrictRepo(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("InitRepo failed: %v", err)
 	}
+	teamCfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+	if err != nil {
+		t.Fatalf("Load(strict_team_repo) failed: %v", err)
+	}
+	teamCfg.Specialists.TailorMissing = "off"
+	if _, err := config.WriteConfig(repo, teamCfg, false); err != nil {
+		t.Fatalf("WriteConfig(strict_team_repo off) failed: %v", err)
+	}
 	omcInitGitWithFeatureCommit(t, repo, "feat/local-single-agent")
 
 	// Developer on non-subagent harness adds gitignored .stewardkit.local.toml override
@@ -939,6 +957,14 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 			MinFreeDiskGB:           omcFloatPtr(0.0),
 		}); err != nil {
 			t.Fatalf("InitRepo(%s) failed: %v", mode, err)
+		}
+		pcCfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatalf("Load(precommit %s) failed: %v", mode, err)
+		}
+		pcCfg.Specialists.TailorMissing = "off"
+		if _, err := config.WriteConfig(repo, pcCfg, false); err != nil {
+			t.Fatalf("WriteConfig(precommit %s off) failed: %v", mode, err)
 		}
 		omcInitGitWithFeatureCommit(t, repo, "feat/precommit-"+mode)
 		// Create uncommitted working-tree fix for --pre-commit bundling.

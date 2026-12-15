@@ -123,6 +123,18 @@ type SkillsInventory struct {
 	Warnings                     []string
 	OrchestrationMode            string
 
+	// Effective [stewardkit.specialists] policy loaded from config (v1.1.0+).
+	// HasSpecialistsConfig distinguishes an explicit 0.0 MinMatchScore from an
+	// unset zero-value struct constructed directly in unit tests.
+	HasSpecialistsConfig bool
+	TailorMissing        string
+	Storage              string
+	RepoDir              string
+	MinMatchScore        float64
+	TTLDays              int
+	InstalledStaleDays   int
+	RepoMode             string
+
 	indexOnce sync.Once
 	index     []indexedSkill
 }
@@ -190,13 +202,44 @@ func (inv *SkillsInventory) ensureIndex() []indexedSkill {
 	return inv.index
 }
 
+// TailoredSkillBinding describes a validated, fresh repo-stored or cached
+// tailored specialist bound to an inferred domain.
+type TailoredSkillBinding struct {
+	Name              string `json:"name"`
+	Domain            string `json:"domain"`
+	Path              string `json:"path"`
+	Storage           string `json:"storage"`
+	Freshness         string `json:"freshness"`
+	StewardKitVersion string `json:"stewardkit_version,omitempty"`
+	StackManifestHash string `json:"stack_manifest_hash,omitempty"`
+	RulesHash         string `json:"rules_hash,omitempty"`
+	GeneratedAt       string `json:"generated_at,omitempty"`
+}
+
+// TailorRequiredDomain describes an inferred domain that requires on-demand
+// tailoring or refresh (or failed closed due to an invalid repo/cache skill).
+type TailorRequiredDomain struct {
+	Domain           string   `json:"domain"`
+	Reason           string   `json:"reason"`
+	Storage          string   `json:"storage"`
+	TargetPath       string   `json:"target_path,omitempty"`
+	ExistingPath     string   `json:"existing_path,omitempty"`
+	WeakMatchName    string   `json:"weak_match_name,omitempty"`
+	WeakMatchScore   float64  `json:"weak_match_score,omitempty"`
+	BriefCommand     string   `json:"brief_command"`
+	ValidationErrors []string `json:"validation_errors,omitempty"`
+}
+
 // DomainSkillMatch represents matched specialist skills for a single inferred domain.
 type DomainSkillMatch struct {
-	Domain  string
-	Query   string
-	Files   []string
-	Matched bool
-	Matches []SkillMatch
+	Domain        string
+	Query         string
+	Files         []string
+	Matched       bool
+	Matches       []SkillMatch
+	Source        string // "repo" | "installed" | "cache" | "tailor_required" | "unmatched"
+	TailoredSkill *TailoredSkillBinding
+	TailorReason  string
 }
 
 // DiffSkillRouting is the aggregated diff-scoped specialist routing result.
@@ -208,6 +251,10 @@ type DiffSkillRouting struct {
 	PauseRequired                bool
 	BaseRef                      *string
 	OrchestrationMode            string
+	TailorMissing                string
+	Storage                      string
+	MinMatchScore                float64
+	TailorRequiredDomains        []TailorRequiredDomain
 }
 
 // SkillMatchJSON is the exact JSON schema for each match entry in `skills match --json`
@@ -226,11 +273,14 @@ type SkillMatchJSON struct {
 
 // DomainSkillMatchJSON is the exact JSON schema for each domain entry in diff routing.
 type DomainSkillMatchJSON struct {
-	Domain  string           `json:"domain"`
-	Query   string           `json:"query"`
-	Files   []string         `json:"files"`
-	Matched bool             `json:"matched"`
-	Matches []SkillMatchJSON `json:"matches"`
+	Domain        string                `json:"domain"`
+	Query         string                `json:"query"`
+	Files         []string              `json:"files"`
+	Matched       bool                  `json:"matched"`
+	Matches       []SkillMatchJSON      `json:"matches"`
+	Source        string                `json:"source,omitempty"`
+	TailoredSkill *TailoredSkillBinding `json:"tailored_skill,omitempty"`
+	TailorReason  string                `json:"tailor_reason,omitempty"`
 }
 
 // DiffSkillRoutingJSON is the exact JSON schema emitted by `_serialize_skill_routing`.
@@ -241,6 +291,10 @@ type DiffSkillRoutingJSON struct {
 	RecommendedSpecialistCatalog string                 `json:"recommended_specialist_catalog"`
 	PauseRequired                bool                   `json:"pause_required"`
 	OrchestrationMode            string                 `json:"orchestration_mode"`
+	TailorMissing                string                 `json:"tailor_missing"`
+	Storage                      string                 `json:"storage"`
+	MinMatchScore                float64                `json:"min_match_score"`
+	TailorRequiredDomains        []TailorRequiredDomain `json:"tailor_required_domains"`
 }
 
 // ListJSONPayload is the exact JSON payload for `stewardkit skills list --json`.
@@ -285,6 +339,10 @@ type DiffMatchJSONPayload struct {
 	RecommendedSpecialistCatalog string                 `json:"recommended_specialist_catalog"`
 	PauseRequired                bool                   `json:"pause_required"`
 	OrchestrationMode            string                 `json:"orchestration_mode"`
+	TailorMissing                string                 `json:"tailor_missing"`
+	Storage                      string                 `json:"storage"`
+	MinMatchScore                float64                `json:"min_match_score"`
+	TailorRequiredDomains        []TailorRequiredDomain `json:"tailor_required_domains"`
 }
 
 func nonNilStrings(s []string) []string {
@@ -372,21 +430,57 @@ func (inv *SkillsInventory) ToMatchJSONPayload(query string, limit int, matches 
 	}
 }
 
+func cloneTailoredBinding(b *TailoredSkillBinding) *TailoredSkillBinding {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	return &cp
+}
+
+func cloneTailorRequiredDomains(items []TailorRequiredDomain) []TailorRequiredDomain {
+	if len(items) == 0 {
+		return []TailorRequiredDomain{}
+	}
+	out := make([]TailorRequiredDomain, len(items))
+	for i, item := range items {
+		cp := item
+		if len(item.ValidationErrors) > 0 {
+			cp.ValidationErrors = slices.Clone(item.ValidationErrors)
+		} else {
+			cp.ValidationErrors = nil
+		}
+		out[i] = cp
+	}
+	return out
+}
+
 // ToRoutingJSON builds the exact routing payload embedded by sweep-prep and --from-diff.
 func (r DiffSkillRouting) ToRoutingJSON() DiffSkillRoutingJSON {
 	domainsOut := make([]DomainSkillMatchJSON, 0, len(r.Domains))
 	for _, d := range r.Domains {
 		domainsOut = append(domainsOut, DomainSkillMatchJSON{
-			Domain:  d.Domain,
-			Query:   d.Query,
-			Files:   nonNilStrings(d.Files),
-			Matched: d.Matched,
-			Matches: serializeMatches(d.Matches),
+			Domain:        d.Domain,
+			Query:         d.Query,
+			Files:         nonNilStrings(d.Files),
+			Matched:       d.Matched,
+			Matches:       serializeMatches(d.Matches),
+			Source:        d.Source,
+			TailoredSkill: cloneTailoredBinding(d.TailoredSkill),
+			TailorReason:  d.TailorReason,
 		})
 	}
 	mode := r.OrchestrationMode
 	if mode == "" {
 		mode = "auto"
+	}
+	tailorMissing := r.TailorMissing
+	if tailorMissing == "" {
+		tailorMissing = config.DefaultSpecialistsTailorMissing
+	}
+	storage := r.Storage
+	if storage == "" {
+		storage = config.DefaultSpecialistsStorage
 	}
 	return DiffSkillRoutingJSON{
 		Domains:                      domainsOut,
@@ -395,6 +489,10 @@ func (r DiffSkillRouting) ToRoutingJSON() DiffSkillRoutingJSON {
 		RecommendedSpecialistCatalog: r.RecommendedSpecialistCatalog,
 		PauseRequired:                r.PauseRequired,
 		OrchestrationMode:            mode,
+		TailorMissing:                tailorMissing,
+		Storage:                      storage,
+		MinMatchScore:                r.MinMatchScore,
+		TailorRequiredDomains:        cloneTailorRequiredDomains(r.TailorRequiredDomains),
 	}
 }
 
@@ -428,6 +526,10 @@ func ToDiffMatchJSONPayload(
 		RecommendedSpecialistCatalog: rj.RecommendedSpecialistCatalog,
 		PauseRequired:                rj.PauseRequired,
 		OrchestrationMode:            rj.OrchestrationMode,
+		TailorMissing:                rj.TailorMissing,
+		Storage:                      rj.Storage,
+		MinMatchScore:                rj.MinMatchScore,
+		TailorRequiredDomains:        rj.TailorRequiredDomains,
 	}
 }
 
@@ -875,13 +977,35 @@ func discoverSkillsWithConfig(
 	requireSpecialistSkills := false
 	recommendedCatalog := config.DefaultSpecialistCatalog
 	orchestrationMode := "auto"
+	specCfg := config.DefaultSpecialistsConfig()
+	hasSpecialistsCfg := false
+	repoMode := ""
 	var cfgHarnesses []string
 
+	applyCfg := func(c *config.Config) {
+		if c == nil {
+			return
+		}
+		requireSpecialistSkills = c.RequireSpecialistSkills
+		recommendedCatalog = c.RecommendedSpecialistCatalog
+		orchestrationMode = c.OrchestrationMode
+		cfgHarnesses = c.Harnesses
+		specCfg = c.Specialists
+		if specCfg.TailorMissing == "" {
+			specCfg.TailorMissing = config.DefaultSpecialistsTailorMissing
+		}
+		if c.Mode != config.ModeProject || specCfg.Storage == "" {
+			specCfg.Storage = config.DefaultSpecialistsStorage
+		}
+		if specCfg.RepoDir == "" {
+			specCfg.RepoDir = config.DefaultSpecialistsRepoDir
+		}
+		repoMode = c.Mode
+		hasSpecialistsCfg = true
+	}
+
 	if preResolvedCfg != nil {
-		requireSpecialistSkills = preResolvedCfg.RequireSpecialistSkills
-		recommendedCatalog = preResolvedCfg.RecommendedSpecialistCatalog
-		orchestrationMode = preResolvedCfg.OrchestrationMode
-		cfgHarnesses = preResolvedCfg.Harnesses
+		applyCfg(preResolvedCfg)
 	} else if opts.RepoRoot != "" {
 		expanded, err := config.ExpandUser(opts.RepoRoot)
 		if err != nil {
@@ -909,10 +1033,7 @@ func discoverSkillsWithConfig(
 		if err != nil {
 			return nil, err
 		}
-		requireSpecialistSkills = resolved.Config.RequireSpecialistSkills
-		recommendedCatalog = resolved.Config.RecommendedSpecialistCatalog
-		orchestrationMode = resolved.Config.OrchestrationMode
-		cfgHarnesses = resolved.Config.Harnesses
+		applyCfg(resolved.Config)
 	}
 
 	canonicalIDs := harnesses.CanonicalIDs()
@@ -1202,6 +1323,14 @@ func discoverSkillsWithConfig(
 		RecommendedSpecialistCatalog: recommendedCatalog,
 		Warnings:                     warnings,
 		OrchestrationMode:            orchestrationMode,
+		HasSpecialistsConfig:         hasSpecialistsCfg,
+		TailorMissing:                specCfg.TailorMissing,
+		Storage:                      specCfg.Storage,
+		RepoDir:                      specCfg.RepoDir,
+		MinMatchScore:                specCfg.MinMatchScore,
+		TTLDays:                      specCfg.TTLDays,
+		InstalledStaleDays:           specCfg.InstalledStaleDays,
+		RepoMode:                     repoMode,
 	}, nil
 }
 

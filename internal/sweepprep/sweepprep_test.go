@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
@@ -603,6 +604,7 @@ func TestPrepareSweepOrchestrationModesAndNoSkills(t *testing.T) {
 			home, repo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
 				cfg.OrchestrationMode = tc.mode
 				cfg.RequireSpecialistSkills = true
+				cfg.Specialists.TailorMissing = "off"
 			})
 			// No skills installed -> unmatched domains trigger mode-aware pause/advisory rendering
 			writeFile(t, filepath.Join(repo, "src", "service.py"), "def process_order() -> int:\n    return 42\n")
@@ -2301,6 +2303,7 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 		home, repo := initProjectRepo(t, t.TempDir(), func(c *config.Config) {
 			c.OrchestrationMode = "subagents"
 			c.RequireSpecialistSkills = true
+			c.Specialists.TailorMissing = "off"
 		})
 		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'subagents'\n")
 
@@ -3479,4 +3482,204 @@ func TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming(t *testing.
 			t.Fatalf("SECURITY FAILURE: repo-local git decoy executed during fail-closed path (statErr=%v)", statErr)
 		}
 	})
+}
+
+func makeValidSweepTailoredSkill(domain, ver, stackHash, rulesHash, genAt string) string {
+	var b strings.Builder
+	b.WriteString("---\n")
+	b.WriteString("name: stewardkit-tailored-" + domain + "\n")
+	b.WriteString("description: \"Repo-tailored " + domain + " specialist grounded in Go 1.24 (go.mod), Cobra CLI, and StewardKit Hard Bans\"\n")
+	b.WriteString("tailored: true\n")
+	b.WriteString("domain: " + domain + "\n")
+	b.WriteString("stewardkit_version: \"" + ver + "\"\n")
+	b.WriteString("stack_manifest_hash: \"" + stackHash + "\"\n")
+	b.WriteString("rules_hash: \"" + rulesHash + "\"\n")
+	b.WriteString("generated_at: \"" + genAt + "\"\n")
+	b.WriteString("---\n\n")
+	b.WriteString("## Scope & Stack Context\n\n")
+	b.WriteString("- Ground all " + domain + " work in Go 1.24 (`go.mod`), `github.com/spf13/cobra`, `AGENTS.md`, and `docs/intent.md`.\n")
+	b.WriteString("- Verify changes with `go test -race ./...` and `go vet ./...` while keeping `CGO_ENABLED=0` static binary portability.\n\n")
+	b.WriteString("## Core Invariants & Architecture Rules\n\n")
+	b.WriteString("- Enforce fail-closed validation, deterministic sorted outputs, and narrow package boundaries across all " + domain + " paths.\n")
+	b.WriteString("- Propagate `context.Context` cancellation and explicit timeouts through every subprocess and I/O operation.\n\n")
+	b.WriteString("## Domain Failure Modes & Anti-Patterns\n\n")
+	b.WriteString("- Operate strictly read-only during reviews: never edit repository files, never run git commit or push, and never read `.git/` directly.\n")
+	b.WriteString("- Avoid partial fixes that leave sibling defect instances unaddressed; eliminate the full failure class in one round.\n\n")
+	b.WriteString("## Security & Performance Pitfalls\n\n")
+	b.WriteString("- Enforce secret redaction on logs and error text; never embed real credentials (use placeholders like `API_TOKEN=${API_TOKEN}`).\n")
+	b.WriteString("- Prevent ReDoS with linear-time RE2 patterns, bound all file reads, and reject symlinks, NTFS junctions, and FIFOs.\n\n")
+	b.WriteString("## Testing & Verification Idioms\n\n")
+	b.WriteString("- Write hermetic table-driven regression tests covering boundary conditions, `-race`, and negative security paths.\n")
+	b.WriteString("- Run `go vet ./...`, `go test -race ./...`, and `stewardkit check-tests` to confirm 1:1 `docs/tests.md` parity.\n\n")
+	b.WriteString("## Workflow & Bar Guardrails\n\n")
+	b.WriteString("- NEVER bypass Hard Bans, never skip independent triage, never force-push, and never weaken safety guards.\n")
+	b.WriteString("- Never edit `bar.protected_files` (`docs/intent.md`) without explicit owner approval, and never merge PRs before required CI passes.\n")
+	return b.String()
+}
+
+func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	freshGenAt := now.Add(-12 * time.Hour).Format(time.RFC3339)
+
+	home, repo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+		cfg.OrchestrationMode = "subagents"
+		cfg.RequireSpecialistSkills = true
+		cfg.Specialists.TailorMissing = "auto"
+		cfg.Specialists.Storage = string(skills.TailoredStorageRepo)
+	})
+	cacheDir := t.TempDir()
+
+	// Add Go manifest + repo rules (with a synthetic secret token that must be redacted in Live Repo-Context Packet) on main.
+	synthSecret := "ghp_" + strings.Repeat("A1b2C3d4E5", 4)
+	runGitTest(t, repo, "checkout", "main")
+	writeFile(t, filepath.Join(repo, "go.mod"), "module example.com/sweepstage4\n\ngo 1.24.0\n\nrequire github.com/spf13/cobra v1.9.1\n")
+	writeFile(t, filepath.Join(repo, "AGENTS.md"), "# Rules\n- Always run go test -race ./...\n- Never leak "+synthSecret+"\n")
+	writeFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\nReliable Go CLI.\n")
+	if _, err := installer.SyncRepo(context.Background(), repo, installer.SyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "add go manifest and rules")
+
+	cfg, err := config.Load(context.Background(), repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	pkt, err := skills.InspectRepoContext(context.Background(), repo, cfg, skills.TailorContextOptions{})
+	if err != nil {
+		t.Fatalf("InspectRepoContext: %v", err)
+	}
+
+	// Tier 1: valid fresh repo-stored specialist for backend (committed on main so diff stays focused on cmd/app/main.go).
+	backendSkill := makeValidSweepTailoredSkill("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+	if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
+		RepoRoot:        repo,
+		Config:          cfg,
+		StorageOverride: string(skills.TailoredStorageRepo),
+	}, "backend", backendSkill); err != nil {
+		t.Fatalf("WriteTailoredSkill(repo backend): %v", err)
+	}
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "add repo backend specialist")
+	runGitTest(t, repo, "checkout", "-B", "feat/work", "main")
+
+	// Tier 2: strong installed global specialist for code-review.
+	writeFile(t, filepath.Join(home, ".claude", "skills", "code-reviewer", "SKILL.md"),
+		"---\nname: agency-code-reviewer\ndescription: Code reviewer review correctness expert\n---\n# Code Reviewer\n")
+	// Tier 3: valid fresh cached specialist for git-workflow.
+	gitSkill := makeValidSweepTailoredSkill("git-workflow", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+	if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
+		RepoRoot:         repo,
+		Config:           cfg,
+		StorageOverride:  string(skills.TailoredStorageCache),
+		CacheDirOverride: cacheDir,
+	}, "git-workflow", gitSkill); err != nil {
+		t.Fatalf("WriteTailoredSkill(cache git-workflow): %v", err)
+	}
+	// Tier 4: triage remains unmatched -> tailor_required.
+
+	writeFile(t, filepath.Join(repo, "cmd", "app", "main.go"), "package main\nfunc main() {}\n")
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "add app")
+
+	// 1. Standard PrepareSweep: verifies Live Repo-Context Packet, Per-Task Overlay, Source column, Tailored Actions, and secret redaction.
+	rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: cacheDir,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep: %v", err)
+	}
+	if rep.LiveRepoContext == nil || rep.SpecialistRouting == nil {
+		t.Fatalf("expected LiveRepoContext and SpecialistRouting populated")
+	}
+	if strings.Contains(rep.BundleMarkdown, synthSecret) {
+		t.Fatalf("SECURITY FAILURE: synthetic secret leaked into sweep bundle Markdown")
+	}
+	for _, want := range []string{
+		"## Live Repo-Context Packet",
+		"## Per-Task Focus Overlay",
+		"## Recommended Specialist Bindings",
+		"## Tailored Specialist Actions",
+		"| `backend` | `stewardkit-tailored-backend` | `repo` [tailored] |",
+		"| `code-review` | `agency-code-reviewer` | `installed` |",
+		"| `git-workflow` | `stewardkit-tailored-git-workflow` | `cache` [tailored] |",
+		"| `triage` | _tailor required_ | `tailor_required` (`unmatched`) |",
+		"stewardkit skills tailor-brief --domain triage --storage repo",
+		"stewardkit skills validate",
+	} {
+		if !strings.Contains(rep.BundleMarkdown, want) {
+			t.Errorf("bundle missing %q\n---\n%s", want, rep.BundleMarkdown)
+		}
+	}
+	payload := rep.ToJSONPayload()
+	if payload.LiveRepoContext == nil || payload.SpecialistRouting == nil {
+		t.Fatalf("JSON payload missing live_repo_context or specialist_routing")
+	}
+	if payload.SpecialistRouting.TailorMissing != "auto" || payload.SpecialistRouting.Storage != "repo" {
+		t.Errorf("JSON specialist_routing = %+v", payload.SpecialistRouting)
+	}
+	if len(payload.SpecialistRouting.TailorRequiredDomains) != 1 || payload.SpecialistRouting.TailorRequiredDomains[0].Domain != "triage" {
+		t.Errorf("expected only triage in tailor_required_domains, got %+v", payload.SpecialistRouting.TailorRequiredDomains)
+	}
+
+	// 2. --no-skills omits LiveRepoContext and all specialist/context sections.
+	repNoSkills, err := PrepareSweep(context.Background(), repo, SweepOptions{
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		IncludeSkills:    Bool(false),
+		CacheDirOverride: cacheDir,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(--no-skills): %v", err)
+	}
+	if repNoSkills.LiveRepoContext != nil || repNoSkills.SpecialistRouting != nil {
+		t.Errorf("expected nil LiveRepoContext and SpecialistRouting when IncludeSkills=false")
+	}
+	for _, forbidden := range []string{"## Live Repo-Context Packet", "## Per-Task Focus Overlay", "## Tailored Specialist Actions"} {
+		if strings.Contains(repNoSkills.BundleMarkdown, forbidden) {
+			t.Errorf("--no-skills bundle should omit %q", forbidden)
+		}
+	}
+
+	// 3. --pre-commit mode embeds Live Repo-Context Packet, Per-Task Focus Overlay, and Tailored Specialist Actions.
+	writeFile(t, filepath.Join(repo, "cmd", "app", "main.go"), "package main\nfunc main() { println(\"ok\") }\n")
+	pcRep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+		PreCommit:        true,
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: cacheDir,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(--pre-commit): %v", err)
+	}
+	if pcRep.LiveRepoContext == nil || pcRep.SpecialistRouting == nil {
+		t.Fatalf("pre-commit expected LiveRepoContext and SpecialistRouting")
+	}
+	for _, want := range []string{"## Live Repo-Context Packet", "## Per-Task Focus Overlay", "## Tailored Specialist Actions"} {
+		if !strings.Contains(pcRep.BundleMarkdown, want) {
+			t.Errorf("pre-commit bundle missing %q", want)
+		}
+	}
+
+	// 4. --baseline mode embeds Live Repo-Context Packet and Tailored Specialist Actions + chunk routing cache.
+	baseRep, err := PrepareBaselineSweep(context.Background(), repo, BaselineOptions{
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: cacheDir,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("PrepareBaselineSweep: %v", err)
+	}
+	if baseRep.LiveRepoContext == nil || baseRep.ToJSONPayload().LiveRepoContext == nil {
+		t.Fatalf("baseline expected LiveRepoContext in report and JSON payload")
+	}
+	if !strings.Contains(baseRep.BundleMarkdown, "## Live Repo-Context Packet") {
+		t.Errorf("baseline bundle missing Live Repo-Context Packet")
+	}
 }

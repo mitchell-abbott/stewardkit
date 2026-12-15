@@ -141,6 +141,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 		limitFlag    int
 		harnessFlags []string
 		homeFlag     string
+		cacheDirFlag string
 		asJSON       bool
 	)
 
@@ -196,9 +197,10 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 
 			if fromDiff {
 				opts := skills.MatchFromDiffOptions{
-					Harnesses: harnesses,
-					HomeDir:   homeDir,
-					Limit:     skills.Int(effectiveLimit),
+					Harnesses:        harnesses,
+					HomeDir:          homeDir,
+					Limit:            skills.Int(effectiveLimit),
+					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
 				}
 				if cmd.Flags().Changed("base") {
 					opts.BaseRef = skills.String(baseFlag)
@@ -216,7 +218,12 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					return nil
 				}
 
-				rows := make([][3]string, 0, len(routing.Domains)+len(inventory.Warnings)+3)
+				tailorByDomain := make(map[string]skills.TailorRequiredDomain, len(routing.TailorRequiredDomains))
+				for _, tr := range routing.TailorRequiredDomains {
+					tailorByDomain[tr.Domain] = tr
+				}
+
+				rows := make([][3]string, 0, len(routing.Domains)+len(inventory.Warnings)+4)
 				if len(routing.Domains) == 0 {
 					rows = append(rows, [3]string{"INFO", "from-diff", "no reviewable changed files found"})
 				} else {
@@ -229,47 +236,73 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						})
 					}
 					for _, dom := range routing.Domains {
-						if dom.Matched && len(dom.Matches) > 0 {
+						switch {
+						case dom.Matched && dom.TailoredSkill != nil:
+							ts := dom.TailoredSkill
+							rows = append(rows, [3]string{
+								"MATCH",
+								dom.Domain,
+								fmt.Sprintf("%s [%s] \u2014 %s", sanitizeTerminalText(ts.Name), sanitizeTerminalText(ts.Storage), sanitizeTerminalText(ts.Path)),
+							})
+						case dom.Matched && len(dom.Matches) > 0:
 							top := dom.Matches[0]
 							rows = append(rows, [3]string{
 								"MATCH",
 								dom.Domain,
-								fmt.Sprintf("%s (%.2f) \u2014 %s", top.Skill.Name, top.Score, top.Skill.Path),
+								fmt.Sprintf("%s (%.2f) \u2014 %s", sanitizeTerminalText(top.Skill.Name), top.Score, sanitizeTerminalText(top.Skill.Path)),
 							})
-						} else {
+						case dom.Source == "tailor_required":
+							status := "TAILOR"
+							if isSingleAgent {
+								status = "INFO"
+							}
+							tr := tailorByDomain[dom.Domain]
+							detail := fmt.Sprintf("%s (storage=%s) \u2014 run: %s", sanitizeTerminalText(dom.TailorReason), sanitizeTerminalText(tr.Storage), sanitizeTerminalText(tr.BriefCommand))
+							if len(tr.ValidationErrors) > 0 {
+								detail += "; errors: " + sanitizeTerminalText(strings.Join(tr.ValidationErrors, "; "))
+							}
+							rows = append(rows, [3]string{status, dom.Domain, detail})
+						default:
 							status := "WARN"
 							if isSingleAgent {
 								status = "INFO"
 							}
-							rows = append(rows, [3]string{
-								status,
-								dom.Domain,
-								fmt.Sprintf("unmatched (query: %s)", dom.Query),
-							})
+							detail := fmt.Sprintf("unmatched (query: %s)", sanitizeTerminalText(dom.Query))
+							if dom.TailorReason != "" {
+								detail = fmt.Sprintf("%s (query: %s)", sanitizeTerminalText(dom.TailorReason), sanitizeTerminalText(dom.Query))
+							}
+							rows = append(rows, [3]string{status, dom.Domain, detail})
 						}
 					}
 					if routing.PauseRequired && !isSingleAgent {
 						unmatchedCSV := strings.Join(routing.UnmatchedDomains, ", ")
 						var pauseDetail string
-						if routing.OrchestrationMode == "auto" {
-							pauseDetail = fmt.Sprintf(
-								"require_specialist_skills = true when delegating (not required under Phased Single-Agent Fallback) with unmatched domain(s): %s",
-								unmatchedCSV,
-							)
-						} else {
-							pauseDetail = fmt.Sprintf(
-								"require_specialist_skills = true with unmatched domain(s): %s",
-								unmatchedCSV,
-							)
+						switch routing.TailorMissing {
+						case "prompt":
+							pauseDetail = fmt.Sprintf("tailor_missing = prompt requires owner approval before tailoring/binding domain(s): %s", unmatchedCSV)
+						case "auto":
+							pauseDetail = fmt.Sprintf("fail-closed invalid repo specialist(s) require owner review: %s", unmatchedCSV)
+						default:
+							if routing.OrchestrationMode == "auto" {
+								pauseDetail = fmt.Sprintf(
+									"require_specialist_skills = true when delegating (not required under Phased Single-Agent Fallback) with unmatched domain(s): %s",
+									unmatchedCSV,
+								)
+							} else {
+								pauseDetail = fmt.Sprintf(
+									"require_specialist_skills = true with unmatched domain(s): %s",
+									unmatchedCSV,
+								)
+							}
 						}
-						if routing.RecommendedSpecialistCatalog != "" {
-							pauseDetail += "; recommended catalog: " + routing.RecommendedSpecialistCatalog
+						if catalog := sanitizeTerminalText(routing.RecommendedSpecialistCatalog); catalog != "" {
+							pauseDetail += "; recommended catalog: " + catalog
 						}
 						rows = append(rows, [3]string{"WARN", "pause", pauseDetail})
 					}
 				}
 				for _, warning := range inventory.Warnings {
-					rows = append(rows, [3]string{"WARN", "warning", warning})
+					rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(warning)})
 				}
 				printTable(a.Stdout, rows)
 				return nil
@@ -340,6 +373,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 	cmd.Flags().IntVar(&limitFlag, "limit", 0, "Maximum number of ranked matches to return per query/domain (default: 5, or 3 with --from-diff).")
 	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, "Filter to specific harness ID(s) (repeatable or comma-separated).")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
+	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override external tailored specialist cache directory.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output ranked matches as JSON.")
 	return cmd
 }

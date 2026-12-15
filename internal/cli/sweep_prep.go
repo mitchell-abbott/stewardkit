@@ -37,6 +37,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		outFlag        string
 		skipChecks     bool
 		homeFlag       string
+		cacheDirFlag   string
 		asJSON         bool
 	)
 
@@ -112,8 +113,9 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					IncludeSkills:  sweepprep.Bool(!noSkills),
 					RunTests:       runTests,
 					TestCmd:        testCmdPtr,
-					TestTimeout:    sweepprep.Int(testTimeout),
-					HomeDir:        homeDir,
+					TestTimeout:      sweepprep.Int(testTimeout),
+					HomeDir:          homeDir,
+					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
 				})
 				if err != nil {
 					return a.emitError("sweep-prep", err, asJSON)
@@ -228,6 +230,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				TestCmd:           testCmdPtr,
 				TestTimeout:       sweepprep.Int(testTimeout),
 				PreCommit:         preCommit,
+				CacheDirOverride:  strings.TrimSpace(cacheDirFlag),
 			})
 			if err != nil {
 				return a.emitError("sweep-prep", err, asJSON)
@@ -359,9 +362,13 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				sr := report.SpecialistRouting
 				totalDomains := len(sr.Domains)
 				matchedDomains := 0
+				hasInvalidRepo := false
 				for _, d := range sr.Domains {
 					if d.Matched {
 						matchedDomains++
+					}
+					if d.TailorReason == "invalid_repo_skill" {
+						hasInvalidRepo = true
 					}
 				}
 				if sr.OrchestrationMode == "single-agent" {
@@ -370,21 +377,47 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 						matchedDomains,
 						totalDomains,
 					)
-					if len(sr.UnmatchedDomains) > 0 {
+					if len(sr.TailorRequiredDomains) > 0 {
+						detail += fmt.Sprintf("; tailor_required: %d", len(sr.TailorRequiredDomains))
+					} else if len(sr.UnmatchedDomains) > 0 {
 						detail += fmt.Sprintf("; unmatched: %s", strings.Join(sr.UnmatchedDomains, ", "))
 					}
-					rows = append(rows, [3]string{"INFO", "specialists", detail})
-				} else if len(sr.UnmatchedDomains) > 0 || sr.PauseRequired {
-					unmatchedCSV := strings.Join(sr.UnmatchedDomains, ", ")
-					detail := fmt.Sprintf("%d/%d domain(s) matched; unmatched: %s", matchedDomains, totalDomains, unmatchedCSV)
+					rows = append(rows, [3]string{"INFO", "specialists", sanitizeTerminalText(detail)})
+				} else if len(sr.TailorRequiredDomains) > 0 || len(sr.UnmatchedDomains) > 0 || sr.PauseRequired {
+					var detail string
+					if len(sr.TailorRequiredDomains) > 0 {
+						var items []string
+						for _, tr := range sr.TailorRequiredDomains {
+							items = append(items, fmt.Sprintf("%s (%s)", tr.Domain, tr.Reason))
+						}
+						detail = fmt.Sprintf(
+							"%d/%d domain(s) matched; tailor_required (%s): %s",
+							matchedDomains,
+							totalDomains,
+							sr.TailorMissing,
+							strings.Join(items, ", "),
+						)
+					} else {
+						detail = fmt.Sprintf(
+							"%d/%d domain(s) matched; unmatched: %s",
+							matchedDomains,
+							totalDomains,
+							strings.Join(sr.UnmatchedDomains, ", "),
+						)
+					}
 					if sr.PauseRequired {
-						if sr.OrchestrationMode == "auto" {
+						switch {
+						case hasInvalidRepo:
+							detail += " (pause required: invalid repo-stored specialist skill)"
+						case sr.TailorMissing == "prompt":
+							detail += " (pause required: specialists.tailor_missing = prompt)"
+						case sr.OrchestrationMode == "auto":
 							detail += " (pause required when delegating: require_specialist_skills = true; not required under Phased Single-Agent Fallback)"
-						} else {
+						default:
 							detail += " (pause required: require_specialist_skills = true)"
 						}
 					}
-					rows = append(rows, [3]string{"WARN", "specialists", detail})
+					rows = append(rows, [3]string{"WARN", "specialists", sanitizeTerminalText(detail)})
 				} else {
 					rows = append(rows, [3]string{"INFO", "specialists", fmt.Sprintf("%d/%d domain(s) matched", matchedDomains, totalDomains)})
 				}
@@ -415,6 +448,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().StringVar(&outFlag, "out", "", "Write the frozen review handoff bundle Markdown to this file path.")
 	cmd.Flags().BoolVar(&skipChecks, "skip-checks", false, "Skip standard pre-sweep checks (disk space, repo sync, tests parity, git hygiene, Bar gates, working tree, branch target).")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
+	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored-specialist cache root directory.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sweep-prep summary as JSON.")
 	return cmd
 }

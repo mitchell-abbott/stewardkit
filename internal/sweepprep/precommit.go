@@ -1281,8 +1281,16 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		return nil, err
 	}
 
-	var specialistRouting *skills.DiffSkillRouting
+	var (
+		specialistRouting *skills.DiffSkillRouting
+		liveCtx           *skills.RepoContextPacket
+	)
 	if includeSkills && !zeroChangeExit {
+		var ctxErr error
+		liveCtx, ctxErr = skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
+		if ctxErr != nil {
+			return nil, ctxErr
+		}
 		inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
 			RepoRoot:       root,
 			HomeDir:        skillsHome,
@@ -1303,6 +1311,12 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 			IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
 			Limit:                3,
 			BaseRef:              skills.String(effectiveBase),
+			RepoRoot:             root,
+			Config:               cfg,
+			ContextPacket:        liveCtx,
+			CacheDirOverride:     opts.CacheDirOverride,
+			Now:                  opts.Now,
+			HomeDir:              skillsHome,
 		})
 		if merr != nil {
 			return nil, merr
@@ -1337,6 +1351,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PerformanceTriggers:      performanceTriggers,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
+		LiveRepoContext:          liveCtx,
 		TestResult:               testResult,
 		PrescreenFindings:        prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
@@ -1387,6 +1402,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PerformanceDomains:       performanceDomains,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
+		LiveRepoContext:          liveCtx,
 		TestResult:               testResult,
 		PrescreenFindings:        prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,

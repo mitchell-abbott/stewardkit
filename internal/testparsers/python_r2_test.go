@@ -1156,6 +1156,27 @@ func TestPyR6_R5_1_NoConditionalBacktrackingLinearTime(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("hex_and_unicode_escape_narrow_bounds", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{`\x41`, "A"},
+			{`\xff`, "\u00ff"},
+			{`\u00e9`, "\u00e9"},
+			{`\uffff`, "\uffff"},
+			{`\xZZ`, `\xZZ`},
+			{`\uZZZZ`, `\uZZZZ`},
+			{`\x4`, `\x4`},
+			{`\u00e`, `\u00e`},
+		}
+		for _, tc := range cases {
+			if got := pyDecodeStringEscapes(tc.in); got != tc.want {
+				t.Errorf("pyDecodeStringEscapes(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
 }
 
 func itoa(n int) string {

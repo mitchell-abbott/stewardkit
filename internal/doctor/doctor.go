@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -51,6 +52,8 @@ type DoctorOptions struct {
 	MinFreeGB               *float64
 	DiskUsageFn             DiskUsageFunc
 	AllowMissingSpecialists bool
+	CacheDirOverride        string
+	Now                     *time.Time
 	Env                     map[string]string
 	Platform                string
 }
@@ -1202,8 +1205,8 @@ func CheckDocReaders(ctx context.Context, repoRoot string, cfg *config.Config) c
 	}
 }
 
-func discoverSpecialistSkills(sdir string, managed map[string]bool) map[string]bool {
-	found := make(map[string]bool)
+func discoverSpecialistSkillsWithAge(sdir string, managed map[string]bool) map[string]time.Time {
+	found := make(map[string]time.Time)
 	if !isDirSafe(sdir) {
 		return found
 	}
@@ -1222,13 +1225,28 @@ func discoverSpecialistSkills(sdir string, managed map[string]bool) map[string]b
 		if rerr != nil {
 			return false
 		}
+		var ts time.Time
 		fm := skills.ParseFrontmatter(string(raw))
 		if fm != nil {
 			if fmName := strings.TrimSpace(fm["name"]); fmName != "" && managed[fmName] {
 				return true // valid SKILL.md, but managed — stop descending without counting
 			}
+			if gen := strings.TrimSpace(fm["generated_at"]); gen != "" {
+				if parsed, perr := time.Parse(time.RFC3339Nano, gen); perr == nil {
+					ts = parsed.UTC()
+				} else if parsed, perr := time.Parse(time.RFC3339, gen); perr == nil {
+					ts = parsed.UTC()
+				}
+			}
 		}
-		found[dirName] = true
+		if ts.IsZero() {
+			if resolved, rerr := fsutil.ResolvePathStrictCycles(skillMD); rerr == nil {
+				if info, serr := os.Stat(resolved); serr == nil {
+					ts = info.ModTime().UTC()
+				}
+			}
+		}
+		found[dirName] = ts
 		return true
 	}
 
@@ -1264,11 +1282,34 @@ func discoverSpecialistSkills(sdir string, managed map[string]bool) map[string]b
 	return found
 }
 
+func formatTierCounts(label string, total, fresh, stale, invalid int) string {
+	if total == 0 && invalid == 0 {
+		return fmt.Sprintf("%s=0", label)
+	}
+	var parts []string
+	if fresh > 0 {
+		parts = append(parts, fmt.Sprintf("%d fresh", fresh))
+	}
+	if stale > 0 {
+		parts = append(parts, fmt.Sprintf("%d stale", stale))
+	}
+	if invalid > 0 {
+		parts = append(parts, fmt.Sprintf("%d invalid", invalid))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("%s=%d", label, total)
+	}
+	return fmt.Sprintf("%s=%d (%s)", label, total, strings.Join(parts, ", "))
+}
+
 func checkSpecialists(
+	ctx context.Context,
+	repoRoot string,
 	resolveOpts config.ResolveOptions,
 	cfg *config.Config,
 	kitRoot string,
-	allowMissingSpecialists bool,
+	opts DoctorOptions,
+	sharedConfigError string,
 ) checks.CheckResult {
 	if cfg.Mode == config.ModeExcluded {
 		return checks.CheckResult{
@@ -1285,11 +1326,26 @@ func checkSpecialists(
 		}
 	}
 
+	now := time.Now().UTC()
+	if opts.Now != nil {
+		now = opts.Now.UTC()
+	}
+	nowFn := func() time.Time { return now }
+
+	tailorMissing := cfg.Specialists.TailorMissing
+	if tailorMissing == "" {
+		tailorMissing = config.DefaultSpecialistsTailorMissing
+	}
+	effectiveStorage := cfg.Specialists.Storage
+	if cfg.Mode != config.ModeProject || effectiveStorage == "" {
+		effectiveStorage = config.DefaultSpecialistsStorage
+	}
+
 	managed := managedSkillNameSet(kitRoot)
-	foundByHarness := make(map[string]map[string]bool)
+	foundByHarness := make(map[string]map[string]time.Time)
 	var harnessOrder []string
-	dirCache := make(map[string]map[string]bool)
-	lookupDirSkills := func(sdir string) map[string]bool {
+	dirCache := make(map[string]map[string]time.Time)
+	lookupDirSkills := func(sdir string) map[string]time.Time {
 		key := filepath.Clean(sdir)
 		if resolved, rerr := fsutil.ResolvePathStrictCycles(sdir); rerr == nil {
 			key = resolved
@@ -1300,7 +1356,7 @@ func checkSpecialists(
 		if cached, ok := dirCache[key]; ok {
 			return cached
 		}
-		discovered := discoverSpecialistSkills(sdir, managed)
+		discovered := discoverSpecialistSkillsWithAge(sdir, managed)
 		dirCache[key] = discovered
 		return discovered
 	}
@@ -1319,69 +1375,275 @@ func checkSpecialists(
 			if len(skillsInDir) > 0 {
 				bucket, exists := foundByHarness[harness]
 				if !exists {
-					bucket = make(map[string]bool)
+					bucket = make(map[string]time.Time)
 					foundByHarness[harness] = bucket
 					harnessOrder = append(harnessOrder, harness)
 				}
-				for name := range skillsInDir {
-					bucket[name] = true
+				for name, ts := range skillsInDir {
+					if prev, ok := bucket[name]; !ok || ts.After(prev) {
+						bucket[name] = ts
+					}
 				}
 			}
 		}
 	}
 
-	if len(foundByHarness) > 0 {
-		uniqueSkills := make(map[string]bool)
-		for _, names := range foundByHarness {
-			for s := range names {
-				uniqueSkills[s] = true
+	uniqueSkills := make(map[string]time.Time)
+	for _, names := range foundByHarness {
+		for s, ts := range names {
+			if prev, ok := uniqueSkills[s]; !ok || ts.After(prev) {
+				uniqueSkills[s] = ts
 			}
 		}
-		harnessesLabel := strings.Join(harnessOrder, ", ")
+	}
+
+	var agedInstalled []string
+	if cfg.Specialists.InstalledStaleDays > 0 {
+		staleAge := time.Duration(cfg.Specialists.InstalledStaleDays) * 24 * time.Hour
+		for name, ts := range uniqueSkills {
+			if !ts.IsZero() && now.Sub(ts) > staleAge {
+				agedInstalled = append(agedInstalled, name)
+			}
+		}
+		sort.Strings(agedInstalled)
+	}
+
+	// Inspect live repo context once for repo-stored and cached tailored freshness.
+	var liveCtx *skills.RepoContextPacket
+	if pkt, perr := skills.InspectRepoContext(ctx, repoRoot, cfg, skills.TailorContextOptions{}); perr == nil {
+		liveCtx = pkt
+	}
+
+	var (
+		repoTotal, repoFresh, repoStale, repoInvalid     int
+		repoStaleDomains, repoInvalidDetails             []string
+		cacheTotal, cacheFresh, cacheStale, cacheInvalid int
+		cacheStaleDomains, cacheInvalidDetails           []string
+	)
+
+	// Repo-stored team specialists (Project Mode ONLY — Global Mode is zero-footprint).
+	if cfg.Mode == config.ModeProject && sharedConfigError == "" {
+		repoRecords, repoWarnings, repoErr := skills.ValidateAllTailoredSkillsInStore(ctx, skills.TailorStoreOptions{
+			RepoRoot:        repoRoot,
+			Config:          cfg,
+			StorageOverride: string(skills.TailoredStorageRepo),
+			Now:             nowFn,
+			HomeDir:         resolveOpts.HomeDir,
+			Env:             opts.Env,
+			Platform:        opts.Platform,
+		}, liveCtx)
+		if repoErr != nil {
+			repoInvalid++
+			repoInvalidDetails = append(repoInvalidDetails, skills.SanitizeTerminalText(repoErr.Error()))
+		} else {
+			repoTotal = len(repoRecords)
+			for _, rec := range repoRecords {
+				switch {
+				case !rec.Valid:
+					repoInvalid++
+					msg := rec.Domain
+					if len(rec.Errors) > 0 {
+						msg = fmt.Sprintf("%s (%s)", rec.Domain, skills.SanitizeTerminalText(rec.Errors[0].Message))
+					}
+					repoInvalidDetails = append(repoInvalidDetails, msg)
+				case rec.Freshness != skills.FreshnessFresh:
+					repoStale++
+					repoStaleDomains = append(repoStaleDomains, fmt.Sprintf("%s (%s)", rec.Domain, rec.Freshness))
+				default:
+					repoFresh++
+				}
+			}
+			for _, w := range repoWarnings {
+				repoInvalid++
+				repoInvalidDetails = append(repoInvalidDetails, skills.SanitizeTerminalText(w))
+			}
+		}
+	}
+
+	// External per-repo cached tailored specialists.
+	cacheRecords, cacheWarnings, cacheErr := skills.ValidateAllTailoredSkillsInStore(ctx, skills.TailorStoreOptions{
+		RepoRoot:         repoRoot,
+		Config:           cfg,
+		StorageOverride:  string(skills.TailoredStorageCache),
+		CacheDirOverride: opts.CacheDirOverride,
+		Now:              nowFn,
+		HomeDir:          resolveOpts.HomeDir,
+		Env:              opts.Env,
+		Platform:         opts.Platform,
+	}, liveCtx)
+	if cacheErr != nil {
+		cacheInvalid++
+		cacheInvalidDetails = append(cacheInvalidDetails, skills.SanitizeTerminalText(cacheErr.Error()))
+	} else {
+		cacheTotal = len(cacheRecords)
+		for _, rec := range cacheRecords {
+			switch {
+			case !rec.Valid:
+				cacheInvalid++
+				msg := rec.Domain
+				if len(rec.Errors) > 0 {
+					msg = fmt.Sprintf("%s (%s)", rec.Domain, skills.SanitizeTerminalText(rec.Errors[0].Message))
+				}
+				cacheInvalidDetails = append(cacheInvalidDetails, msg)
+			case rec.Freshness != skills.FreshnessFresh:
+				cacheStale++
+				cacheStaleDomains = append(cacheStaleDomains, fmt.Sprintf("%s (%s)", rec.Domain, rec.Freshness))
+			default:
+				cacheFresh++
+			}
+		}
+		for _, w := range cacheWarnings {
+			cacheInvalid++
+			cacheInvalidDetails = append(cacheInvalidDetails, skills.SanitizeTerminalText(w))
+		}
+	}
+
+	var problems []string
+	if repoInvalid > 0 {
+		problems = append(problems, fmt.Sprintf("invalid repo specialist(s): %s (fix or refresh via `stewardkit skills tailor-brief`)", strings.Join(repoInvalidDetails, "; ")))
+	}
+	if repoStale > 0 {
+		problems = append(problems, fmt.Sprintf("stale repo specialist(s): %s (refresh via `stewardkit skills tailor-brief` and commit via PR)", strings.Join(repoStaleDomains, ", ")))
+	}
+	if cacheInvalid > 0 {
+		problems = append(problems, fmt.Sprintf("invalid cached specialist(s): %s (run `stewardkit skills cache clear`)", strings.Join(cacheInvalidDetails, "; ")))
+	}
+	if cacheStale > 0 {
+		problems = append(problems, fmt.Sprintf("stale cached specialist(s): %s (auto-refreshes on next sweep or run `stewardkit skills cache prune`)", strings.Join(cacheStaleDomains, ", ")))
+	}
+	if len(agedInstalled) > 0 {
+		problems = append(problems, fmt.Sprintf("aged global specialist(s) (>%dd): %s", cfg.Specialists.InstalledStaleDays, strings.Join(agedInstalled, ", ")))
+	}
+
+	buildSummary := func() string {
+		var parts []string
+		if len(uniqueSkills) > 0 {
+			parts = append(parts, fmt.Sprintf("found %d user-level specialist skill(s) across %s", len(uniqueSkills), strings.Join(harnessOrder, ", ")))
+		} else {
+			parts = append(parts, "installed=0")
+		}
+		if cfg.Mode == config.ModeProject && sharedConfigError == "" {
+			parts = append(parts, formatTierCounts("repo", repoTotal, repoFresh, repoStale, repoInvalid))
+		}
+		parts = append(parts, formatTierCounts("cache", cacheTotal, cacheFresh, cacheStale, cacheInvalid))
+		parts = append(parts, fmt.Sprintf("tailor_missing=%s, storage=%s", tailorMissing, effectiveStorage))
+		if len(problems) > 0 {
+			parts = append(parts, strings.Join(problems, "; "))
+		}
+		return skills.SanitizeTerminalText(strings.Join(parts, "; "))
+	}
+
+	if tailorMissing != "off" {
+		status := checks.StatusPass
+		if len(problems) > 0 {
+			status = checks.StatusWarn
+		}
 		return checks.CheckResult{
 			Name:   "specialists",
-			Status: checks.StatusPass,
-			Detail: fmt.Sprintf("found %d user-level specialist skill(s) across %s", len(uniqueSkills), harnessesLabel),
+			Status: status,
+			Detail: buildSummary(),
+		}
+	}
+
+	// Legacy tailor_missing = "off" semantics (with repo-stored team skills counted as valid specialists).
+	if len(uniqueSkills) > 0 || repoFresh > 0 {
+		status := checks.StatusPass
+		if len(problems) > 0 {
+			status = checks.StatusWarn
+		}
+		return checks.CheckResult{
+			Name:   "specialists",
+			Status: status,
+			Detail: buildSummary(),
 		}
 	}
 
 	if cfg.RequireSpecialistSkills {
-		detail := "no user-level specialist skills found (required by require_specialist_skills = true)"
+		detail := "no user-level specialist skills found (required by require_specialist_skills = true; tailor_missing = off)"
+		if len(problems) > 0 {
+			detail += "; " + strings.Join(problems, "; ")
+		}
 		if cfg.RecommendedSpecialistCatalog != "" {
 			detail += fmt.Sprintf("; optional recommended default: %s", cfg.RecommendedSpecialistCatalog)
 		}
-		if allowMissingSpecialists {
+		if opts.AllowMissingSpecialists {
 			return checks.CheckResult{
 				Name:   "specialists",
 				Status: checks.StatusWarn,
-				Detail: fmt.Sprintf("%s [allowed via --allow-missing-specialists]", detail),
+				Detail: skills.SanitizeTerminalText(fmt.Sprintf("%s [allowed via --allow-missing-specialists]", detail)),
 			}
 		}
-		detail += "; set orchestration_mode = 'single-agent' in .stewardkit.local.toml " +
+		detail += "; enable [stewardkit.specialists] tailor_missing = 'auto', set orchestration_mode = 'single-agent' in .stewardkit.local.toml " +
 			"on non-subagent harnesses, or pass --allow-missing-specialists in headless CI"
 		return checks.CheckResult{
 			Name:   "specialists",
 			Status: checks.StatusFail,
-			Detail: detail,
+			Detail: skills.SanitizeTerminalText(detail),
 		}
 	}
 
 	if cfg.RecommendedSpecialistCatalog != "" {
+		detail := fmt.Sprintf(
+			"no user-level specialist skills found; optional recommended default: %s",
+			cfg.RecommendedSpecialistCatalog,
+		)
+		if len(problems) > 0 {
+			detail += "; " + strings.Join(problems, "; ")
+		}
 		return checks.CheckResult{
 			Name:   "specialists",
 			Status: checks.StatusWarn,
-			Detail: fmt.Sprintf(
-				"no user-level specialist skills found; optional recommended default: %s",
-				cfg.RecommendedSpecialistCatalog,
-			),
+			Detail: skills.SanitizeTerminalText(detail),
+		}
+	}
+
+	if len(problems) > 0 {
+		return checks.CheckResult{
+			Name:   "specialists",
+			Status: checks.StatusWarn,
+			Detail: buildSummary(),
 		}
 	}
 
 	return checks.CheckResult{
 		Name:   "specialists",
 		Status: checks.StatusPass,
-		Detail: "no user-level specialist skills found (specialist catalog recommendation disabled)",
+		Detail: "no user-level specialist skills found (specialist catalog recommendation disabled; tailor_missing = off)",
 	}
+}
+
+func checkConfigBackfill(
+	repoRoot string,
+	resolveOpts config.ResolveOptions,
+	cfg *config.Config,
+	sharedConfigError string,
+	userConfigLoaded bool,
+	userConfigError string,
+) (checks.CheckResult, bool) {
+	if cfg == nil || cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{}, false
+	}
+	var hints []string
+	if cfg.Mode == config.ModeProject && sharedConfigError == "" {
+		if rawText, rerr := fsutil.ReadRegularUTF8InRoot(repoRoot, config.ConfigFilename, config.MaxConfigBytes); rerr == nil {
+			if res, berr := config.BackfillProjectConfigTOML(rawText, config.ConfigFilename); berr == nil && res != nil && res.Action == "updated" {
+				hints = append(hints, fmt.Sprintf("%s missing v1.1.0 [stewardkit.specialists] defaults — run `stewardkit sync --backfill-config`", config.ConfigFilename))
+			}
+		}
+	}
+	if userConfigLoaded && userConfigError == "" {
+		if res, berr := config.BackfillUserConfig(resolveOpts, true); berr == nil && res != nil && res.Action == "would-update" {
+			hints = append(hints, "user config missing v1.1.0 [stewardkit.specialists] defaults — run `stewardkit user-config backfill`")
+		}
+	}
+	if len(hints) == 0 {
+		return checks.CheckResult{}, false
+	}
+	return checks.CheckResult{
+		Name:   "config_backfill",
+		Status: checks.StatusWarn,
+		Detail: skills.SanitizeTerminalText(strings.Join(hints, "; ")),
+	}, true
 }
 
 func checkNitsHygiene(ctx context.Context, repoRoot string, cfg *config.Config) checks.CheckResult {
@@ -1680,7 +1942,7 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		CheckDiskSpaceWithOptions(root, effectiveCfg, opts.MinFreeGB, opts.DiskUsageFn),
 		checkKitManifests(resolvedKit),
 		checkGlobalInstall(resolveOpts, resolvedKit),
-		checkSpecialists(resolveOpts, effectiveCfg, resolvedKit, opts.AllowMissingSpecialists),
+		checkSpecialists(ctx, root, resolveOpts, effectiveCfg, resolvedKit, opts, sharedConfigError),
 		checkUserConfig(ucPath, userConfigLoaded, effectiveCfg.Mode, userConfigError),
 		checkLocalConfig(localOverrides, localConfigError, localOverridesActive),
 	}
@@ -1690,6 +1952,9 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 			Status: checks.StatusWarn,
 			Detail: strings.Join(effectiveCfg.ConfigWarnings, "; "),
 		})
+	}
+	if backfillChk, needed := checkConfigBackfill(root, resolveOpts, effectiveCfg, sharedConfigError, userConfigLoaded, userConfigError); needed {
+		results = append(results, backfillChk)
 	}
 	results = append(results,
 		checkRepoSyncInternal(ctx, root, loadedCfg, sharedConfigError, effectiveCfg.Mode),

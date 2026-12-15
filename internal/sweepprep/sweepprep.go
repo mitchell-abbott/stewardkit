@@ -186,6 +186,8 @@ type SweepOptions struct {
 	TestCmd           *string
 	TestTimeout       *int
 	PreCommit         bool
+	CacheDirOverride  string
+	Now               *time.Time
 }
 
 // SweepPrepReport is the structured result returned by PrepareSweep.
@@ -224,6 +226,7 @@ type SweepPrepReport struct {
 	PerformanceDomains       []string
 	InteractionRefs          []InteractionRef
 	SpecialistRouting        *skills.DiffSkillRouting
+	LiveRepoContext          *skills.RepoContextPacket
 	TestResult               *TestRunResult
 	PrescreenFindings        []prescreens.PrescreenFinding
 	OrchestrationMode        string
@@ -262,6 +265,7 @@ type SweepPrepJSONPayload struct {
 	PerformanceTriggers      []skills.PerformanceTrigger   `json:"performance_triggers"`
 	InteractionRefs          []InteractionRef              `json:"interaction_refs"`
 	SpecialistRouting        *skills.DiffSkillRoutingJSON  `json:"specialist_routing"`
+	LiveRepoContext          *skills.RepoContextPacket     `json:"live_repo_context,omitempty"`
 	TestResult               *TestRunResult                `json:"test_result"`
 	PrescreenFindings        []prescreens.PrescreenFinding `json:"prescreen_findings"`
 	ZeroChangeExit           bool                          `json:"zero_change_exit"`
@@ -361,6 +365,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		PerformanceTriggers:      perfOut,
 		InteractionRefs:          refsOut,
 		SpecialistRouting:        srOut,
+		LiveRepoContext:          r.LiveRepoContext,
 		TestResult:               testOut,
 		PrescreenFindings:        psOut,
 		ZeroChangeExit:           r.ZeroChangeExit,
@@ -2745,8 +2750,16 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
-	var specialistRouting *skills.DiffSkillRouting
+	var (
+		specialistRouting *skills.DiffSkillRouting
+		liveCtx           *skills.RepoContextPacket
+	)
 	if includeSkills && !zeroChangeExit {
+		var ctxErr error
+		liveCtx, ctxErr = skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
+		if ctxErr != nil {
+			return nil, ctxErr
+		}
 		inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
 			RepoRoot:       root,
 			HomeDir:        skillsHome,
@@ -2767,6 +2780,12 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 			IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
 			Limit:                3,
 			BaseRef:              skills.String(effectiveBase),
+			RepoRoot:             root,
+			Config:               cfg,
+			ContextPacket:        liveCtx,
+			CacheDirOverride:     opts.CacheDirOverride,
+			Now:                  opts.Now,
+			HomeDir:              skillsHome,
 		})
 		if merr != nil {
 			return nil, merr
@@ -2801,6 +2820,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		PerformanceTriggers:      performanceTriggers,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
+		LiveRepoContext:          liveCtx,
 		TestResult:               testResult,
 		PrescreenFindings:        prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
@@ -2849,6 +2869,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		PerformanceDomains:       performanceDomains,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
+		LiveRepoContext:          liveCtx,
 		TestResult:               testResult,
 		PrescreenFindings:        prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,

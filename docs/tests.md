@@ -65,6 +65,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestConfigMatrixLocalAllowlistUserPrecedenceAndGlobalAuditToggles`: Verifies the `.stewardkit.local.toml` allowlist, locked-key rejection, four-layer user-config precedence, Global-only audit toggles, and `projectless.*` settings.
 - `TestConfigMatrixStage7ListAndPreCommitCommands`: Verifies `findings list`, `nits list`, and `sweep-prep --pre-commit` across workflow profiles (`light`, `standard`, `strict`), storage and repository modes (Project single-file, per-branch directory, disabled docs, Global chat, Global external, Excluded), `hygiene.max_followups_before_checkin` boundaries, and `bar.security_audit`/`bar.performance_audit` toggles.
 - `TestConfigMatrixSpecialistsPrecedenceAndBackfillContract`: Verifies `[stewardkit.specialists]` defaults across workflow profiles, Project Mode versus Global Mode versus Excluded Mode precedence, forced Global Mode storage defaults, `.stewardkit.local.toml` lock-out, and `stewardkit config` source provenance.
+- `TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix`: Verifies tailored specialist routing, `sweep-prep` (standard and `--baseline` with `--cache-dir`), and `doctor` CLI contracts across `profile`, `orchestration_mode`, `specialists.tailor_missing`, and `specialists.storage` combinations, alongside Global Mode zero-footprint isolation forcing cache storage and ignoring repository specialist directories.
 
 ### internal/cli/orchestration_mode_contract_test.go
 
@@ -178,6 +179,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestGlobalExcludedModesUserConfigAndLocalConfigIsolation`: Verifies doctor behavior across Global Mode, Excluded Mode, user config validation, and `.stewardkit.local.toml` isolation.
 - `TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene`: Verifies doctor checks covering repo rule sync drift, test-doc parity, doc-reading tests, and nits directory hygiene.
 - `TestRunDoctorFailsClosedOnInvalidRepoTargetsAndThirdPartyPluginJSON`: Verifies that `RunDoctor` fails closed on invalid repository target paths and refuses third-party `plugin.json` directories as kit roots.
+- `TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill`: Verifies `doctor` reporting across installed, repository-stored, and cached specialist tiers (including stale, invalid, and aged installed specialist warnings), Global Mode ignoring repository specialist directories, and advisory `config_backfill` warnings before and after project and user config backfill.
 
 ### internal/findings/findings_test.go
 
@@ -363,6 +365,11 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 - `TestDiscoverSkillsSkipsRealFIFOWithoutBlocking`: Verifies that skill discovery skips POSIX FIFOs without blocking.
 
+### internal/skills/tailor_routing_test.go
+
+- `TestMatchSkillsFromPathsFourTierPrecedenceAndReasons`: Verifies multi-tier specialist routing precedence across repository-stored, threshold-scored installed, cached, and on-demand tailored specialists, threshold boundary handling, stale and invalid cache reasons, fail-closed invalid repository skill handling without silent fallback, repository-versus-cache storage behavior for stale repository skills, Global Mode zero-footprint isolation, and concurrent routing across `tailor_missing` and `orchestration_mode` pause matrices.
+- `TestValidateTailoredSkillInStoreAndBatchValidation`: Verifies single-domain and batch validation of tailored skills across repository and cache stores for absent, fresh, TTL-stale, and poisoned entries, as well as fail-closed rejection when repository storage is requested in Global Mode.
+
 ### internal/skills/tailor_test.go
 
 - `TestRepoCacheIDDeterminismAndCrossOSNormalization`: Verifies deterministic repository cache ID hashing, cross-OS separator and case folding, and rejection of invalid paths or symlink loops.
@@ -427,6 +434,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestPrepareSweepPreCommitRenderConfigMatrixAndColonGrepRedaction`: Verifies pre-commit bundle rendering under `light` + `single-agent`, `--no-skills`, and zero-change exits, NUL-delimited `--grep` filtering on filenames containing colons, and complete secret redaction across queries, prior-findings fields, and check details in every Markdown and JSON renderer.
 - `TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming`: Verifies full-line NUL tracking across bounded grep-line reads, fail-closed multiline-filename and malformed-framing filtering (including spoofed tree-ref prefixes), and POSIX `git grep` exclusion of blocked and exempt files containing literal newlines while preserving subsequent normal matches.
 - `TestSanitizeAndTruncateTailUTF8SplitMultiByteBoundaries`: Verifies valid UTF-8 boundary trimming when multibyte runes split across both front eviction and tail truncation boundaries, defensive clamping of negative or inverted buffer limits, and circular ring-buffer PEM private-key redaction across evicted headers and footers.
+- `TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay`: Verifies embedded live repository-context packets, per-task focus overlays, multi-tier specialist binding source columns, tailored specialist actions, and secret redaction across standard, `--pre-commit`, and `--baseline` sweep bundles and JSON payloads, as well as omission of context and specialist sections under `--no-skills`.
 
 ### internal/templates/templates_test.go
 

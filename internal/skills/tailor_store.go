@@ -111,8 +111,27 @@ type TailorStoreOptions struct {
 	// StorageOverride optionally selects "cache" or "repo". In Global Mode,
 	// storage always resolves to "cache" and requesting "repo" fails closed.
 	StorageOverride string
+	// HomeDir, Env, and Platform optionally override host environment resolution
+	// when CacheDirOverride is empty, keeping callers passing HomeDir hermetic.
+	HomeDir  string
+	Env      map[string]string
+	Platform string
 	// Now overrides time.Now for deterministic TTL tests.
 	Now func() time.Time
+}
+
+// TailoredSkillValidationRecord captures a root-confined, Gate A-E validated
+// tailored specialist skill loaded from either repo or cache storage.
+type TailoredSkillValidationRecord struct {
+	Domain    string              `json:"domain"`
+	Path      string              `json:"path"`
+	Storage   TailoredStorageKind `json:"storage"`
+	Meta      TailoredSkillMeta   `json:"meta"`
+	Valid     bool                `json:"valid"`
+	Freshness TailoredFreshness   `json:"freshness"`
+	Reason    string              `json:"reason,omitempty"`
+	Errors    []ValidationIssue   `json:"errors"`
+	Warnings  []ValidationIssue   `json:"warnings"`
 }
 
 // TailorCacheCleanResult reports outcomes of PruneTailoredCache and ClearTailoredCache.
@@ -577,6 +596,71 @@ func resolveEffectiveStorage(opts TailorStoreOptions) (TailoredStorageKind, erro
 	}
 }
 
+func resolveTailorCacheRootForStore(opts TailorStoreOptions) (string, error) {
+	if strings.TrimSpace(opts.CacheDirOverride) != "" {
+		return ResolveTailorCacheRoot(opts.CacheDirOverride)
+	}
+	if opts.Env != nil || strings.TrimSpace(opts.HomeDir) != "" {
+		lookup := func(k string) string {
+			if opts.Env != nil {
+				if v, ok := opts.Env[k]; ok {
+					return v
+				}
+				return ""
+			}
+			return os.Getenv(k)
+		}
+		if xdg := strings.TrimSpace(lookup("XDG_CACHE_HOME")); xdg != "" {
+			if !strings.ContainsRune(xdg, 0) && filepath.IsAbs(xdg) {
+				base, err := validateCacheBaseDir(xdg, "XDG_CACHE_HOME")
+				if err != nil {
+					return "", err
+				}
+				return finishTailoredCacheRoot(base)
+			}
+		}
+		plat := opts.Platform
+		if plat == "" {
+			plat = runtime.GOOS
+		}
+		if plat == "windows" {
+			if localApp := strings.TrimSpace(lookup("LOCALAPPDATA")); localApp != "" {
+				if !strings.ContainsRune(localApp, 0) && filepath.IsAbs(localApp) {
+					base, err := validateCacheBaseDir(localApp, "LOCALAPPDATA")
+					if err != nil {
+						return "", err
+					}
+					return finishTailoredCacheRoot(base)
+				}
+			}
+		}
+		if home := strings.TrimSpace(opts.HomeDir); home != "" {
+			expandedHome, err := config.ExpandUser(home)
+			if err != nil {
+				return "", wrapSkillsError(err, "unable to expand home directory %q: %v", home, err)
+			}
+			base, err := validateCacheBaseDir(filepath.Join(expandedHome, ".cache"), "home cache directory")
+			if err != nil {
+				return "", err
+			}
+			return finishTailoredCacheRoot(base)
+		}
+	}
+	return ResolveTailorCacheRoot("")
+}
+
+func finishTailoredCacheRoot(base string) (string, error) {
+	skDir := filepath.Join(base, "stewardkit")
+	if err := rejectSymlinkOrNonDirIfExists(skDir); err != nil {
+		return "", err
+	}
+	tailoredDir := filepath.Join(skDir, "tailored")
+	if err := rejectSymlinkOrNonDirIfExists(tailoredDir); err != nil {
+		return "", err
+	}
+	return tailoredDir, nil
+}
+
 // ResolveTailoredStoreDir returns the repository's active tailored specialist directory
 // (`<cacheRoot>/<repoCacheID>` for cache or `<repo>/<repo_dir>` for Project Mode repo storage)
 // without creating any directories on disk.
@@ -592,7 +676,7 @@ func ResolveTailoredStoreDir(opts TailorStoreOptions) (string, TailoredStorageKi
 		}
 		return dir, TailoredStorageRepo, nil
 	}
-	cacheRoot, err := ResolveTailorCacheRoot(opts.CacheDirOverride)
+	cacheRoot, err := resolveTailorCacheRootForStore(opts)
 	if err != nil {
 		return "", "", err
 	}
@@ -903,6 +987,254 @@ func InspectTailoredSkillInStore(
 		true,
 	)
 	return rec, exists, nil
+}
+
+func makeInvalidValidationRecord(domain, skillPath string, storage TailoredStorageKind, code, msg string) *TailoredSkillValidationRecord {
+	safeMsg := sanitizeFact(msg)
+	return &TailoredSkillValidationRecord{
+		Domain:    domain,
+		Path:      skillPath,
+		Storage:   storage,
+		Valid:     false,
+		Freshness: FreshnessInvalid,
+		Reason:    safeMsg,
+		Errors: []ValidationIssue{
+			{Code: code, Message: safeMsg},
+		},
+		Warnings: []ValidationIssue{},
+	}
+}
+
+func validateTailoredSkillInOpenRoot(
+	ctx context.Context,
+	rootHandle *os.Root,
+	storeDir string,
+	domain string,
+	kind TailoredStorageKind,
+	opts TailorStoreOptions,
+	pkt *RepoContextPacket,
+) (*TailoredSkillValidationRecord, bool) {
+	skillPath := filepath.Join(storeDir, domain, "SKILL.md")
+	dirInfo, dirErr := rootHandle.Lstat(domain)
+	if dirErr != nil {
+		if errors.Is(dirErr, os.ErrNotExist) {
+			return nil, false
+		}
+		return makeInvalidValidationRecord(domain, skillPath, kind, "store_read_error", fmt.Sprintf("unable to inspect domain directory: %v", dirErr)), true
+	}
+	if fsutil.IsInfoSymlinkOrJunction(dirInfo) {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "symlink_rejected", "refusing symlink or junction domain directory"), true
+	}
+	if !dirInfo.IsDir() {
+		return nil, false
+	}
+
+	relSkill := path.Join(domain, "SKILL.md")
+	fileInfo, fileErr := rootHandle.Lstat(relSkill)
+	if fileErr != nil {
+		if errors.Is(fileErr, os.ErrNotExist) {
+			return nil, false
+		}
+		return makeInvalidValidationRecord(domain, skillPath, kind, "store_read_error", fmt.Sprintf("unable to inspect SKILL.md: %v", fileErr)), true
+	}
+	if fsutil.IsInfoSymlinkOrJunction(fileInfo) {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "symlink_rejected", "refusing symlink or junction SKILL.md"), true
+	}
+	if !fileInfo.Mode().IsRegular() {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "non_regular_file", "refusing non-regular SKILL.md"), true
+	}
+	if fileInfo.Size() > MaxSkillReadBytes {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "file_too_large", fmt.Sprintf("SKILL.md exceeds maximum size of %d bytes", MaxSkillReadBytes)), true
+	}
+
+	text, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relSkill, skillPath, MaxSkillReadBytes)
+	if readErr != nil {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "store_read_error", fmt.Sprintf("unable to read SKILL.md: %v", readErr)), true
+	}
+
+	valRes, valErr := ValidateTailoredSkillContent(ctx, skillPath, text, ValidateTailoredOptions{
+		Domain:  domain,
+		Config:  opts.Config,
+		Context: pkt,
+		Now:     opts.Now,
+	})
+	if valErr != nil {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "validation_error", valErr.Error()), true
+	}
+
+	rec := &TailoredSkillValidationRecord{
+		Domain:    domain,
+		Path:      skillPath,
+		Storage:   kind,
+		Meta:      valRes.Meta,
+		Valid:     valRes.OK,
+		Freshness: valRes.Freshness,
+		Errors:    valRes.Errors,
+		Warnings:  valRes.Warnings,
+	}
+	if !valRes.OK {
+		rec.Freshness = FreshnessInvalid
+		if len(valRes.Errors) > 0 {
+			rec.Reason = valRes.Errors[0].Message
+		} else {
+			rec.Reason = "tailored skill failed validation"
+		}
+	} else {
+		if rec.Freshness == "" {
+			rec.Freshness = FreshnessFresh
+		}
+		if rec.Freshness != FreshnessFresh {
+			for _, w := range valRes.Warnings {
+				if w.Code == "stale_tailored_skill" || strings.HasPrefix(w.Code, "stale_") {
+					rec.Reason = w.Message
+					break
+				}
+			}
+			if rec.Reason == "" {
+				rec.Reason = string(rec.Freshness)
+			}
+		}
+	}
+	return rec, true
+}
+
+func isStoreContainmentOrSymlinkErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrPathEscapesRoot) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "symlink") ||
+		strings.Contains(msg, "junction") ||
+		strings.Contains(msg, "containment") ||
+		strings.Contains(msg, "not a directory")
+}
+
+// ValidateTailoredSkillInStore loads a single domain's tailored SKILL.md via
+// root-confined os.Root inspection (never following symlinks/junctions) and
+// runs full Gate A-E validation against pkt.
+// Returns (nil, false, nil) when the store or domain skill does not exist.
+// Fails closed with an invalid record (exists=true, Valid=false) if the store
+// directory, domain directory, or SKILL.md is a symlink/junction, oversized,
+// unreadable, or fails any Gate A-E validation check.
+func ValidateTailoredSkillInStore(
+	ctx context.Context,
+	opts TailorStoreOptions,
+	domain string,
+	pkt *RepoContextPacket,
+) (*TailoredSkillValidationRecord, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return nil, false, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	slug, err := ValidateDomainSlug(domain)
+	if err != nil {
+		return nil, false, err
+	}
+	kind, err := resolveEffectiveStorage(opts)
+	if err != nil {
+		return nil, false, err
+	}
+	storeDir, _, err := ResolveTailoredStoreDir(opts)
+	if err != nil {
+		if isStoreContainmentOrSymlinkErr(err) {
+			return makeInvalidValidationRecord(slug, "", kind, "store_security_violation", err.Error()), true, nil
+		}
+		return nil, false, err
+	}
+	rootHandle, err := openVerifiedDirRoot(storeDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return makeInvalidValidationRecord(slug, filepath.Join(storeDir, slug, "SKILL.md"), kind, "store_security_violation", err.Error()), true, nil
+	}
+	defer rootHandle.Close()
+
+	rec, exists := validateTailoredSkillInOpenRoot(ctx, rootHandle, storeDir, slug, kind, opts, pkt)
+	return rec, exists, nil
+}
+
+// ValidateAllTailoredSkillsInStore validates all tailored skills in the
+// repository's active store via os.Root confinement + Gate A-E validation.
+// Never creates directories on read and never follows symlinks/junctions.
+func ValidateAllTailoredSkillsInStore(
+	ctx context.Context,
+	opts TailorStoreOptions,
+	pkt *RepoContextPacket,
+) ([]TailoredSkillValidationRecord, []string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return nil, nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	kind, err := resolveEffectiveStorage(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	storeDir, _, err := ResolveTailoredStoreDir(opts)
+	if err != nil {
+		if isStoreContainmentOrSymlinkErr(err) {
+			rec := makeInvalidValidationRecord("(store)", "", kind, "store_security_violation", err.Error())
+			return []TailoredSkillValidationRecord{*rec}, []string{}, nil
+		}
+		return nil, nil, err
+	}
+	rootHandle, err := openVerifiedDirRoot(storeDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []TailoredSkillValidationRecord{}, []string{}, nil
+		}
+		rec := makeInvalidValidationRecord("(store)", storeDir, kind, "store_security_violation", err.Error())
+		return []TailoredSkillValidationRecord{*rec}, []string{}, nil
+	}
+	defer rootHandle.Close()
+
+	dirFile, err := rootHandle.Open(".")
+	if err != nil {
+		return nil, nil, wrapSkillsError(err, "unable to list store directory %s: %v", storeDir, err)
+	}
+	defer dirFile.Close()
+
+	entries, readErr := dirFile.ReadDir(maxStoreDirEntries + 1)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return nil, nil, wrapSkillsError(readErr, "unable to list store directory %s: %v", storeDir, readErr)
+	}
+
+	warnings := make([]string, 0)
+	if len(entries) > maxStoreDirEntries {
+		entries = entries[:maxStoreDirEntries]
+		warnings = append(warnings, fmt.Sprintf("store directory %s exceeds %d entries; listing truncated", storeDir, maxStoreDirEntries))
+	}
+
+	records := make([]TailoredSkillValidationRecord, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if _, err := ValidateDomainSlug(name); err != nil {
+			continue
+		}
+		if rec, exists := validateTailoredSkillInOpenRoot(ctx, rootHandle, storeDir, name, kind, opts, pkt); exists && rec != nil {
+			records = append(records, *rec)
+		}
+	}
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].Domain < records[j].Domain
+	})
+	return records, warnings, nil
 }
 
 // ListTailoredSkills lists and evaluates all tailored skills in the repository's active store.

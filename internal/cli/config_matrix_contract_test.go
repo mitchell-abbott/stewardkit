@@ -2482,3 +2482,222 @@ func TestConfigMatrixSpecialistsPrecedenceAndBackfillContract(t *testing.T) {
 		t.Errorf("local [stewardkit.specialists] override expected exit 1 locked error, got code=%d out=%q", code, lockOut)
 	}
 }
+
+// TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix verifies end-to-end
+// CLI behavior for `skills match --from-diff`, `sweep-prep` (diff, --pre-commit,
+// --baseline), and `doctor` across `tailor_missing` (auto/prompt/off) ×
+// `orchestration_mode` (subagents/auto/single-agent) × `profile`
+// (light/standard/strict) × `storage` (cache/repo) × Project/Global modes.
+func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	home := filepath.Join(tmpDir, "home")
+	xdgCfg := filepath.Join(home, ".config")
+	xdgCache := filepath.Join(home, ".cache")
+	xdgState := filepath.Join(home, ".local", "state")
+	localAppData := filepath.Join(home, ".local")
+	for _, d := range []string{home, xdgCfg, xdgCache, xdgState, localAppData} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	t.Setenv("APPDATA", xdgCfg)
+	t.Setenv("LOCALAPPDATA", localAppData)
+	t.Setenv("XDG_CACHE_HOME", xdgCache)
+	t.Setenv("XDG_STATE_HOME", xdgState)
+
+	kit := omcMakeKit(t, tmpDir)
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		KitRoot:    kit,
+		HomeDir:    home,
+		Mode:       omcInstallMode(),
+		InstallAll: true,
+	}); err != nil {
+		t.Fatalf("InstallGlobal failed: %v", err)
+	}
+
+	matrix := []struct {
+		name              string
+		profile           string
+		orchMode          string
+		tailorMissing     string
+		storage           string
+		wantDoctorFail    bool
+		wantPauseRequired bool
+		wantTailorCount   bool
+	}{
+		{"strict_subagents_auto_cache", "strict", "subagents", "auto", "cache", false, false, true},
+		{"strict_subagents_prompt_repo", "strict", "subagents", "prompt", "repo", false, true, true},
+		{"strict_subagents_off_cache", "strict", "subagents", "off", "cache", true, true, false},
+		{"standard_auto_prompt_cache", "standard", "auto", "prompt", "cache", false, true, true},
+		{"light_single_agent_prompt_cache", "light", "single-agent", "prompt", "cache", false, false, true},
+		{"strict_single_agent_off_repo", "strict", "single-agent", "off", "repo", false, false, false},
+	}
+
+	for _, tc := range matrix {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := filepath.Join(tmpDir, "repo_"+tc.name)
+			cacheDir := filepath.Join(tmpDir, "cache_"+tc.name)
+			if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+				Profile:               omcStrPtr(tc.profile),
+				OrchestrationMode:     omcStrPtr(tc.orchMode),
+				Harnesses:             []string{"claude"},
+				RequireTestsDocParity: omcBoolPtr(false),
+				MinFreeDiskGB:         omcFloatPtr(0.0),
+			}); err != nil {
+				t.Fatalf("InitRepo(%s): %v", tc.name, err)
+			}
+			cfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+			if err != nil {
+				t.Fatalf("Load(%s): %v", tc.name, err)
+			}
+			cfg.Specialists.TailorMissing = tc.tailorMissing
+			cfg.Specialists.Storage = tc.storage
+			if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+				t.Fatalf("WriteConfig(%s): %v", tc.name, err)
+			}
+			writeFixtureFile(t, repo, "go.mod", "module example.com/"+tc.name+"\n\ngo 1.24.0\n")
+			omcInitGitWithFeatureCommit(t, repo, "feat/"+tc.name)
+
+			// 1. CLI `doctor --cache-dir ... --json`
+			docCode, docOut, docErr := runCLI(t, nil,
+				"doctor", repo,
+				"--home", home,
+				"--kit-root", kit,
+				"--cache-dir", cacheDir,
+				"--min-free-disk-gb", "0",
+				"--json",
+			)
+			if tc.wantDoctorFail && docCode != 1 {
+				t.Errorf("[%s] doctor expected exit 1, got %d (out=%s err=%s)", tc.name, docCode, docOut, docErr)
+			}
+			if !tc.wantDoctorFail && docCode != 0 {
+				t.Errorf("[%s] doctor expected exit 0, got %d (out=%s err=%s)", tc.name, docCode, docOut, docErr)
+			}
+
+			// 2. CLI `skills match --from-diff --cache-dir ... --json`
+			mCode, mOut, mErr := runCLI(t, nil,
+				"skills", "match", "--from-diff",
+				"--repo", repo,
+				"--home", home,
+				"--cache-dir", cacheDir,
+				"--json",
+			)
+			if mCode != 0 {
+				t.Fatalf("[%s] skills match --from-diff failed (%d): %s %s", tc.name, mCode, mOut, mErr)
+			}
+			var mPayload map[string]any
+			if err := json.Unmarshal([]byte(mOut), &mPayload); err != nil {
+				t.Fatalf("[%s] invalid skills match JSON: %v", tc.name, err)
+			}
+			if mPayload["tailor_missing"] != tc.tailorMissing || mPayload["storage"] != tc.storage {
+				t.Errorf("[%s] match JSON tailor_missing=%v storage=%v, want %q/%q", tc.name, mPayload["tailor_missing"], mPayload["storage"], tc.tailorMissing, tc.storage)
+			}
+			if mPayload["pause_required"] != tc.wantPauseRequired {
+				t.Errorf("[%s] match JSON pause_required=%v, want %v", tc.name, mPayload["pause_required"], tc.wantPauseRequired)
+			}
+			trList, _ := mPayload["tailor_required_domains"].([]any)
+			if tc.wantTailorCount && len(trList) == 0 {
+				t.Errorf("[%s] expected non-empty tailor_required_domains", tc.name)
+			}
+			if !tc.wantTailorCount && len(trList) != 0 {
+				t.Errorf("[%s] expected empty tailor_required_domains, got %d", tc.name, len(trList))
+			}
+
+			// 3. CLI `sweep-prep --cache-dir ... --out ... --json`
+			bundlePath := filepath.Join(tmpDir, "bundle_"+tc.name+".md")
+			spCode, spOut, spErr := runCLI(t, nil,
+				"sweep-prep", repo,
+				"--home", home,
+				"--cache-dir", cacheDir,
+				"--out", bundlePath,
+				"--json",
+			)
+			if spCode != 0 {
+				t.Fatalf("[%s] sweep-prep failed (%d): %s %s", tc.name, spCode, spOut, spErr)
+			}
+			var spPayload map[string]any
+			if err := json.Unmarshal([]byte(spOut), &spPayload); err != nil {
+				t.Fatalf("[%s] invalid sweep-prep JSON: %v", tc.name, err)
+			}
+			if spPayload["live_repo_context"] == nil {
+				t.Errorf("[%s] sweep-prep JSON missing live_repo_context", tc.name)
+			}
+			srMap, _ := spPayload["specialist_routing"].(map[string]any)
+			if srMap["pause_required"] != tc.wantPauseRequired || srMap["tailor_missing"] != tc.tailorMissing {
+				t.Errorf("[%s] sweep-prep specialist_routing mismatch: %v", tc.name, srMap)
+			}
+			bundleRaw, err := os.ReadFile(bundlePath)
+			if err != nil {
+				t.Fatalf("[%s] read bundle: %v", tc.name, err)
+			}
+			if !strings.Contains(string(bundleRaw), "## Live Repo-Context Packet") ||
+				!strings.Contains(string(bundleRaw), "## Per-Task Focus Overlay") {
+				t.Errorf("[%s] sweep-prep bundle missing Live Repo-Context Packet or Per-Task Focus Overlay", tc.name)
+			}
+			if tc.wantTailorCount && !strings.Contains(string(bundleRaw), "## Tailored Specialist Actions") {
+				t.Errorf("[%s] sweep-prep bundle missing Tailored Specialist Actions", tc.name)
+			}
+		})
+	}
+
+	// Global Mode zero-footprint CLI contract: forces storage="cache" and ignores .stewardkit/specialists/.
+	t.Run("global_mode_cli_zero_footprint", func(t *testing.T) {
+		gRepo := filepath.Join(tmpDir, "global_cli_repo")
+		gCache := filepath.Join(tmpDir, "global_cli_cache")
+		writeFixtureFile(t, gRepo, "go.mod", "module example.com/globalcli\n\ngo 1.24.0\n")
+		writeFixtureFile(t, gRepo, ".stewardkit/specialists/backend/SKILL.md", "broken poisoned repo skill")
+		writeFixtureFile(t, gRepo, "main.go", "package main\nfunc main() {}\n")
+		cmInitGitRepo(t, gRepo, "main", true)
+		runGitFixture(t, gRepo, "checkout", "-b", "feat/global")
+		writeFixtureFile(t, gRepo, "main.go", "package main\nfunc main() { println(1) }\n")
+		runGitFixture(t, gRepo, "add", "main.go")
+		runGitFixture(t, gRepo, "commit", "-m", "update main")
+
+		mCode, mOut, mErr := runCLI(t, nil,
+			"skills", "match", "--from-diff",
+			"--repo", gRepo,
+			"--home", home,
+			"--cache-dir", gCache,
+			"--json",
+		)
+		if mCode != 0 {
+			t.Fatalf("global skills match failed (%d): %s %s", mCode, mOut, mErr)
+		}
+		var mPayload map[string]any
+		if err := json.Unmarshal([]byte(mOut), &mPayload); err != nil {
+			t.Fatal(err)
+		}
+		if mPayload["storage"] != "cache" || mPayload["pause_required"] != false {
+			t.Errorf("Global Mode CLI match expected storage=cache pause=false, got storage=%v pause=%v", mPayload["storage"], mPayload["pause_required"])
+		}
+		for _, rawDom := range mPayload["domains"].([]any) {
+			dm := rawDom.(map[string]any)
+			if dm["tailor_reason"] == "invalid_repo_skill" {
+				t.Errorf("Global Mode must never inspect repo_dir: %v", dm)
+			}
+		}
+
+		// Baseline CLI with --cache-dir also works cleanly in Global Mode.
+		bCode, bOut, bErr := runCLI(t, nil,
+			"sweep-prep", gRepo,
+			"--baseline",
+			"--home", home,
+			"--cache-dir", gCache,
+			"--json",
+		)
+		if bCode != 0 {
+			t.Fatalf("global sweep-prep --baseline failed (%d): %s %s", bCode, bOut, bErr)
+		}
+		var bPayload map[string]any
+		if err := json.Unmarshal([]byte(bOut), &bPayload); err != nil {
+			t.Fatal(err)
+		}
+		if bPayload["live_repo_context"] == nil {
+			t.Errorf("global sweep-prep --baseline missing live_repo_context")
+		}
+	})
+}

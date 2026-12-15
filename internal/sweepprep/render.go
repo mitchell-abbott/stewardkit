@@ -152,6 +152,91 @@ func formatChangedFileBullet(cf ChangedFile) string {
 	return fmt.Sprintf("- %s %s", statusCode, renderInlineCode(cf.Path))
 }
 
+func renderLiveRepoContextLines(pkt *skills.RepoContextPacket) []string {
+	if pkt == nil {
+		return nil
+	}
+	var out []string
+	if len(pkt.Languages) > 0 {
+		out = append(out, fmt.Sprintf("- **Languages:** %s", sanitizeInlineControlChars(prescreens.RedactSecretsInText(strings.Join(pkt.Languages, ", ")))))
+	}
+	if len(pkt.Runtimes) > 0 {
+		out = append(out, fmt.Sprintf("- **Runtimes:** %s", sanitizeInlineControlChars(prescreens.RedactSecretsInText(strings.Join(pkt.Runtimes, ", ")))))
+	}
+	if len(pkt.Policy.TestCommand) > 0 {
+		out = append(out, fmt.Sprintf("- **Test Command:** %s", renderInlineCode(prescreens.RedactSecretsInText(strings.Join(pkt.Policy.TestCommand, " ")))))
+	}
+	policyLine := fmt.Sprintf(
+		"- **Repo Policy:** mode=%s, profile=%s, orchestration_mode=%s, default_branch=%s",
+		renderInlineCode(pkt.Policy.Mode),
+		renderInlineCode(pkt.Policy.Profile),
+		renderInlineCode(pkt.Policy.OrchestrationMode),
+		renderInlineCode(pkt.Policy.DefaultBranch),
+	)
+	if pkt.Policy.IntentFile != "" {
+		policyLine += fmt.Sprintf(", intent=%s", renderInlineCode(prescreens.RedactSecretsInText(pkt.Policy.IntentFile)))
+	}
+	out = append(out, policyLine)
+	if len(pkt.Policy.ProtectedFiles) > 0 {
+		prot := make([]string, len(pkt.Policy.ProtectedFiles))
+		for i, pf := range pkt.Policy.ProtectedFiles {
+			prot[i] = renderInlineCode(prescreens.RedactSecretsInText(pf))
+		}
+		out = append(out, fmt.Sprintf("- **Protected Files:** %s", strings.Join(prot, ", ")))
+	}
+	out = append(out, fmt.Sprintf(
+		"- **Fingerprint:** stewardkit_version=%s, stack_manifest_hash=%s, rules_hash=%s",
+		renderInlineCode(pkt.Fingerprint.StewardKitVersion),
+		renderInlineCode(pkt.Fingerprint.StackManifestHash),
+		renderInlineCode(pkt.Fingerprint.RulesHash),
+	))
+	if len(pkt.Manifests) > 0 {
+		out = append(out, "", "**Detected Manifests:**", "")
+		for _, m := range pkt.Manifests {
+			entry := fmt.Sprintf("- %s (%s)", renderInlineCode(prescreens.RedactSecretsInText(m.Path)), sanitizeInlineControlChars(prescreens.RedactSecretsInText(m.Ecosystem)))
+			if m.Runtime != "" {
+				entry += " — runtime: " + renderInlineCode(prescreens.RedactSecretsInText(m.Runtime))
+			}
+			if len(m.KeyDeps) > 0 {
+				shown := m.KeyDeps
+				more := ""
+				if len(shown) > 8 {
+					more = fmt.Sprintf(" (+%d more)", len(shown)-8)
+					shown = shown[:8]
+				}
+				entry += " — deps: " + sanitizeInlineControlChars(prescreens.RedactSecretsInText(strings.Join(shown, ", "))) + more
+			}
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func renderPerTaskOverlayLines(mode, branch, baseRef, headSHA string, sr *skills.DiffSkillRouting, secRequired, perfRequired bool) []string {
+	if sr == nil {
+		return nil
+	}
+	rangeLabel := headSHA
+	if baseRef != "" && headSHA != "" {
+		rangeLabel = baseRef + ".." + headSHA
+	} else if baseRef != "" {
+		rangeLabel = baseRef
+	}
+	out := []string{
+		fmt.Sprintf("- **Active Context:** branch=%s, mode=%s, range=%s", renderInlineCode(branch), renderInlineCode(mode), renderInlineCode(rangeLabel)),
+		fmt.Sprintf("- **Audit Triggers:** security_audit=%t, performance_audit=%t", secRequired, perfRequired),
+		"- **Binding Citation Format:** Cite installed specialists as `Loaded skill: <name> (<path>)` and repo/cache tailored specialists as `Loaded skill: <name> (<path>) [tailored]`.",
+	}
+	if len(sr.Domains) > 0 {
+		domParts := make([]string, 0, len(sr.Domains))
+		for _, d := range sr.Domains {
+			domParts = append(domParts, fmt.Sprintf("%s (%d file(s))", renderInlineCode(d.Domain), len(d.Files)))
+		}
+		out = append(out, fmt.Sprintf("- **Inferred Domains:** %s", strings.Join(domParts, ", ")))
+	}
+	return out
+}
+
 func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 	var out []string
 	if sr.OrchestrationMode == "single-agent" {
@@ -163,25 +248,48 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 	}
 	if len(sr.Domains) > 0 {
 		out = append(out,
-			"| Domain | Matched Specialist | Path | Score |",
-			"| --- | --- | --- | --- |",
+			"| Domain | Matched Specialist | Source | Path | Score / Freshness |",
+			"| --- | --- | --- | --- | --- |",
 		)
 		for _, dom := range sr.Domains {
-			var specCell, pathCell, scoreCell string
-			if dom.Matched && len(dom.Matches) > 0 {
+			var specCell, sourceCell, pathCell, scoreCell string
+			switch {
+			case dom.Matched && dom.TailoredSkill != nil:
+				ts := dom.TailoredSkill
+				specCell = escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(ts.Name)))
+				sourceCell = fmt.Sprintf("%s [tailored]", escapeMDCell(renderInlineCode(ts.Storage)))
+				pathCell = escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(ts.Path)))
+				fresh := ts.Freshness
+				if fresh == "" {
+					fresh = "fresh"
+				}
+				scoreCell = escapeMDCell(renderInlineCode(fresh))
+			case dom.Matched && len(dom.Matches) > 0:
 				top := dom.Matches[0]
-				specCell = escapeMDCell(renderInlineCode(top.Skill.Name))
-				pathCell = escapeMDCell(renderInlineCode(top.Skill.Path))
+				specCell = escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(top.Skill.Name)))
+				sourceCell = "`installed`"
+				pathCell = escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(top.Skill.Path)))
 				scoreCell = fmt.Sprintf("%.2f", top.Score)
-			} else {
+			case dom.Source == "tailor_required":
+				specCell = "_tailor required_"
+				sourceCell = fmt.Sprintf("`tailor_required` (%s)", escapeMDCell(renderInlineCode(dom.TailorReason)))
+				pathCell = "_pending_"
+				scoreCell = "-"
+			default:
 				specCell = "_unmatched_"
+				if dom.TailorReason != "" {
+					sourceCell = fmt.Sprintf("_unmatched_ (%s)", escapeMDCell(renderInlineCode(dom.TailorReason)))
+				} else {
+					sourceCell = "_unmatched_"
+				}
 				pathCell = "_none_"
 				scoreCell = "-"
 			}
 			out = append(out, fmt.Sprintf(
-				"| %s | %s | %s | %s |",
+				"| %s | %s | %s | %s | %s |",
 				escapeMDCell(renderInlineCode(dom.Domain)),
 				specCell,
+				sourceCell,
 				pathCell,
 				scoreCell,
 			))
@@ -195,22 +303,37 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 			out = append(out, "")
 			if sr.PauseRequired && sr.OrchestrationMode != "single-agent" {
 				var pauseMsg string
-				if sr.OrchestrationMode == "auto" {
+				switch sr.TailorMissing {
+				case "prompt":
 					pauseMsg = fmt.Sprintf(
-						"- **Pause Required (when delegating):** `require_specialist_skills = true` "+
-							"with unmatched domain(s): %s "+
-							"(not required under Phased Single-Agent Fallback if harness lacks subagents).",
+						"- **Pause Required:** `specialists.tailor_missing = prompt` — obtain owner approval "+
+							"before authoring/binding tailored specialist(s) for: %s.",
 						unmatchedCSV,
 					)
-				} else {
+				case "auto":
 					pauseMsg = fmt.Sprintf(
-						"- **Pause Required:** `require_specialist_skills = true` with "+
-							"unmatched domain(s): %s.",
+						"- **Pause Required:** fail-closed `invalid_repo_skill` detected under "+
+							"`require_specialist_skills = true` for domain(s): %s (owner review required).",
 						unmatchedCSV,
 					)
+				default:
+					if sr.OrchestrationMode == "auto" {
+						pauseMsg = fmt.Sprintf(
+							"- **Pause Required (when delegating):** `require_specialist_skills = true` "+
+								"with unmatched domain(s): %s "+
+								"(not required under Phased Single-Agent Fallback if harness lacks subagents).",
+							unmatchedCSV,
+						)
+					} else {
+						pauseMsg = fmt.Sprintf(
+							"- **Pause Required:** `require_specialist_skills = true` with "+
+								"unmatched domain(s): %s.",
+							unmatchedCSV,
+						)
+					}
 				}
 				if sr.RecommendedSpecialistCatalog != "" {
-					pauseMsg += " Recommended catalog: " + renderInlineCode(sr.RecommendedSpecialistCatalog)
+					pauseMsg += " Recommended catalog: " + renderInlineCode(prescreens.RedactSecretsInText(sr.RecommendedSpecialistCatalog))
 				}
 				out = append(out, pauseMsg)
 			} else {
@@ -223,6 +346,56 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 	return out
 }
 
+func renderTailoredSpecialistActionsLines(sr *skills.DiffSkillRouting) []string {
+	if sr == nil || len(sr.TailorRequiredDomains) == 0 {
+		return nil
+	}
+	var out []string
+	if sr.TailorMissing == "prompt" {
+		out = append(out,
+			"_Policy note (`tailor_missing = prompt`): pause for owner approval before authoring and binding the tailored specialists below._",
+			"",
+		)
+	}
+	hasRepoTarget := false
+	for _, tr := range sr.TailorRequiredDomains {
+		if tr.Storage == string(skills.TailoredStorageRepo) {
+			hasRepoTarget = true
+			break
+		}
+	}
+	if hasRepoTarget {
+		out = append(out,
+			"_Read-only sweep safety (`storage = repo`): do not silently mutate committed team specialists during a frozen review sweep; refresh and commit repo-stored specialists intentionally via PR._",
+			"",
+		)
+	}
+	for _, tr := range sr.TailorRequiredDomains {
+		out = append(out,
+			fmt.Sprintf("- **Domain:** %s — reason=%s, storage=%s", renderInlineCode(tr.Domain), renderInlineCode(tr.Reason), renderInlineCode(tr.Storage)),
+		)
+		if tr.TargetPath != "" {
+			out = append(out, fmt.Sprintf("  - **Target Path:** %s", renderInlineCode(prescreens.RedactSecretsInText(tr.TargetPath))))
+		}
+		if tr.ExistingPath != "" {
+			out = append(out, fmt.Sprintf("  - **Existing Path:** %s", renderInlineCode(prescreens.RedactSecretsInText(tr.ExistingPath))))
+		}
+		if tr.WeakMatchName != "" {
+			out = append(out, fmt.Sprintf("  - **Weak Installed Match:** %s (score `%.2f` < min_match_score `%.2f`)", renderInlineCode(prescreens.RedactSecretsInText(tr.WeakMatchName)), tr.WeakMatchScore, sr.MinMatchScore))
+		}
+		if len(tr.ValidationErrors) > 0 {
+			out = append(out, fmt.Sprintf("  - **Validation Errors:** %s", sanitizeInlineControlChars(prescreens.RedactSecretsInText(strings.Join(tr.ValidationErrors, "; ")))))
+		}
+		out = append(out, fmt.Sprintf("  - **1. Generate Brief:** %s", renderInlineCode(prescreens.RedactSecretsInText(tr.BriefCommand))))
+		validateTarget := tr.TargetPath
+		if validateTarget == "" {
+			validateTarget = "<target-SKILL.md>"
+		}
+		out = append(out, fmt.Sprintf("  - **2. Validate Authored SKILL.md:** %s", renderInlineCode(prescreens.RedactSecretsInText(fmt.Sprintf("stewardkit skills validate %s --domain %s", validateTarget, tr.Domain)))))
+	}
+	return out
+}
+
 func formatChunkSpecialistsSummary(routing *skills.DiffSkillRouting) string {
 	if routing == nil {
 		return "_skipped_"
@@ -230,16 +403,25 @@ func formatChunkSpecialistsSummary(routing *skills.DiffSkillRouting) string {
 	var matchedNames []string
 	seen := make(map[string]bool)
 	for _, dom := range routing.Domains {
-		if dom.Matched && len(dom.Matches) > 0 {
+		if dom.Matched && dom.TailoredSkill != nil {
+			name := dom.TailoredSkill.Name
+			if !seen[name] {
+				seen[name] = true
+				matchedNames = append(matchedNames, renderInlineCode(prescreens.RedactSecretsInText(name))+" [tailored]")
+			}
+		} else if dom.Matched && len(dom.Matches) > 0 {
 			name := dom.Matches[0].Skill.Name
 			if !seen[name] {
 				seen[name] = true
-				matchedNames = append(matchedNames, renderInlineCode(name))
+				matchedNames = append(matchedNames, renderInlineCode(prescreens.RedactSecretsInText(name)))
 			}
 		}
 	}
 	if len(matchedNames) > 0 {
 		return strings.Join(matchedNames, ", ")
+	}
+	if len(routing.TailorRequiredDomains) > 0 {
+		return "_tailor required_"
 	}
 	if len(routing.UnmatchedDomains) > 0 {
 		return "_unmatched_"
@@ -290,6 +472,7 @@ type HandoffRenderInput struct {
 	PerformanceTriggers       []skills.PerformanceTrigger
 	InteractionRefs           []InteractionRef
 	SpecialistRouting         *skills.DiffSkillRouting
+	LiveRepoContext           *skills.RepoContextPacket
 	TestResult                *TestRunResult
 	PrescreenFindings         []prescreens.PrescreenFinding
 	OrchestrationMode         string
@@ -465,9 +648,20 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		}
 	}
 
+	if in.LiveRepoContext != nil {
+		lines = append(lines, "", "## Live Repo-Context Packet", "")
+		lines = append(lines, renderLiveRepoContextLines(in.LiveRepoContext)...)
+	}
+
 	if in.SpecialistRouting != nil {
+		lines = append(lines, "", "## Per-Task Focus Overlay", "")
+		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired)...)
 		lines = append(lines, "", "## Recommended Specialist Bindings", "")
 		lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
+		if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {
+			lines = append(lines, "", "## Tailored Specialist Actions", "")
+			lines = append(lines, renderTailoredSpecialistActionsLines(in.SpecialistRouting)...)
+		}
 	}
 
 	if in.TestResult != nil {
@@ -625,6 +819,7 @@ type BaselineRenderInput struct {
 	PerformanceAuditEnabled  bool
 	PerformanceAuditRequired bool
 	OrchestrationMode        string
+	LiveRepoContext          *skills.RepoContextPacket
 }
 
 // RenderBaselineBundle renders the self-contained Baseline Whole-Repo Sweep Bundle Markdown document.
@@ -741,6 +936,11 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 		lines = append(lines, "**Performance Audit Required:** no (no performance-sensitive surfaces detected)")
 	}
 
+	if in.LiveRepoContext != nil {
+		lines = append(lines, "", "## Live Repo-Context Packet", "")
+		lines = append(lines, renderLiveRepoContextLines(in.LiveRepoContext)...)
+	}
+
 	if in.TestRun != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")
 		lines = append(lines, renderTestRunSection(in.TestRun)...)
@@ -839,6 +1039,10 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 			if chunk.SpecialistRouting != nil {
 				lines = append(lines, "", "#### Recommended Specialist Bindings", "")
 				lines = append(lines, renderSpecialistBindingsLines(chunk.SpecialistRouting)...)
+				if len(chunk.SpecialistRouting.TailorRequiredDomains) > 0 {
+					lines = append(lines, "", "#### Tailored Specialist Actions", "")
+					lines = append(lines, renderTailoredSpecialistActionsLines(chunk.SpecialistRouting)...)
+				}
 			}
 			lines = append(lines, "", "#### Assigned Files", "")
 			for _, relPath := range chunk.Files {
@@ -878,6 +1082,7 @@ type PreCommitRenderInput struct {
 	PerformanceTriggers      []skills.PerformanceTrigger
 	InteractionRefs          []InteractionRef
 	SpecialistRouting        *skills.DiffSkillRouting
+	LiveRepoContext          *skills.RepoContextPacket
 	TestResult               *TestRunResult
 	PrescreenFindings        []prescreens.PrescreenFinding
 	OrchestrationMode        string
@@ -1156,7 +1361,14 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 		}
 	}
 
+	if in.LiveRepoContext != nil {
+		lines = append(lines, "", "## Live Repo-Context Packet", "")
+		lines = append(lines, renderLiveRepoContextLines(in.LiveRepoContext)...)
+	}
+
 	if in.SpecialistRouting != nil {
+		lines = append(lines, "", "## Per-Task Focus Overlay", "")
+		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired)...)
 		lines = append(lines, "", "## Recommended Specialist Bindings", "")
 		if in.Profile == "light" {
 			lines = append(lines,
@@ -1170,6 +1382,10 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 			)
 		}
 		lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
+		if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {
+			lines = append(lines, "", "## Tailored Specialist Actions", "")
+			lines = append(lines, renderTailoredSpecialistActionsLines(in.SpecialistRouting)...)
+		}
 	}
 
 	if in.TestResult != nil {

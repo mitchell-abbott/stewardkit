@@ -677,24 +677,48 @@ func TestInferDomainsAndOrchestrationModeMatrix(t *testing.T) {
 	}
 
 	for _, tc := range matrix {
-		inv := &SkillsInventory{
+		// Legacy tailor_missing = "off" enforces require_specialist_skills pause when unmatched.
+		invOff := &SkillsInventory{
+			Skills:                       skills,
+			HarnessesScanned:             []string{"claude"},
+			RequireSpecialistSkills:      tc.require,
+			RecommendedSpecialistCatalog: config.DefaultSpecialistCatalog,
+			OrchestrationMode:            tc.mode,
+			HasSpecialistsConfig:         true,
+			TailorMissing:                "off",
+		}
+		routingOff, err := MatchSkillsFromPaths([]string{"src/server.py", "scenes/player.gd"}, invOff, MatchFromPathsOptions{
+			Limit: 2,
+		})
+		if err != nil {
+			t.Fatalf("off mode=%s require=%v err=%v", tc.mode, tc.require, err)
+		}
+		if !reflect.DeepEqual(routingOff.UnmatchedDomains, []string{"game-dev"}) {
+			t.Fatalf("unmatched = %v, want [game-dev]", routingOff.UnmatchedDomains)
+		}
+		if routingOff.PauseRequired != tc.wantPause {
+			t.Errorf("off mode=%s require=%v: PauseRequired=%v, want %v", tc.mode, tc.require, routingOff.PauseRequired, tc.wantPause)
+		}
+
+		// Default v1.1.0 tailor_missing = "auto" emits tailor_required without pausing on unmatched domains.
+		invAuto := &SkillsInventory{
 			Skills:                       skills,
 			HarnessesScanned:             []string{"claude"},
 			RequireSpecialistSkills:      tc.require,
 			RecommendedSpecialistCatalog: config.DefaultSpecialistCatalog,
 			OrchestrationMode:            tc.mode,
 		}
-		routing, err := MatchSkillsFromPaths([]string{"src/server.py", "scenes/player.gd"}, inv, MatchFromPathsOptions{
+		routingAuto, err := MatchSkillsFromPaths([]string{"src/server.py", "scenes/player.gd"}, invAuto, MatchFromPathsOptions{
 			Limit: 2,
 		})
 		if err != nil {
-			t.Fatalf("mode=%s require=%v err=%v", tc.mode, tc.require, err)
+			t.Fatalf("auto mode=%s require=%v err=%v", tc.mode, tc.require, err)
 		}
-		if !reflect.DeepEqual(routing.UnmatchedDomains, []string{"game-dev"}) {
-			t.Fatalf("unmatched = %v, want [game-dev]", routing.UnmatchedDomains)
+		if routingAuto.PauseRequired {
+			t.Errorf("auto mode=%s require=%v: expected PauseRequired=false for auto-tailor, got true", tc.mode, tc.require)
 		}
-		if routing.PauseRequired != tc.wantPause {
-			t.Errorf("mode=%s require=%v: PauseRequired=%v, want %v", tc.mode, tc.require, routing.PauseRequired, tc.wantPause)
+		if len(routingAuto.TailorRequiredDomains) != 1 || routingAuto.TailorRequiredDomains[0].Domain != "game-dev" {
+			t.Errorf("auto mode=%s: expected game-dev in TailorRequiredDomains, got %+v", tc.mode, routingAuto.TailorRequiredDomains)
 		}
 	}
 
@@ -745,6 +769,7 @@ func TestMatchSkillsFromDiffEndToEndAndAuditToggles(t *testing.T) {
 		cfg.Bar.PerformanceAudit = perfAudit
 		cfg.Bar.RequireTestsDocParity = false
 		cfg.Hygiene.MinFreeDiskGB = 0
+		cfg.Specialists.TailorMissing = "off"
 		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
 			t.Fatal(err)
 		}

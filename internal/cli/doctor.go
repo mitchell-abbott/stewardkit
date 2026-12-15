@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"strings"
+
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
@@ -19,6 +21,7 @@ func (a *App) newDoctorCommand() *cobra.Command {
 	var (
 		kitRootFlag             string
 		homeFlag                string
+		cacheDirFlag            string
 		minFreeDiskGB           float64
 		allowMissingSpecialists bool
 		asJSON                  bool
@@ -51,6 +54,7 @@ func (a *App) newDoctorCommand() *cobra.Command {
 				HomeDir:                 homeDir,
 				KitRoot:                 kitRoot,
 				AllowMissingSpecialists: allowMissingSpecialists,
+				CacheDirOverride:        strings.TrimSpace(cacheDirFlag),
 			}
 			if cmd.Flags().Changed("min-free-disk-gb") {
 				v := minFreeDiskGB
@@ -104,6 +108,7 @@ func (a *App) newDoctorCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&kitRootFlag, "kit-root", "", "Optional explicit stewardkit root directory.")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
+	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored-specialist cache root directory.")
 	cmd.Flags().Float64Var(&minFreeDiskGB, "min-free-disk-gb", 0, "Override configured hygiene.min_free_disk_gb threshold (0 disables; alias: --min-free-gb).")
 	cmd.Flags().BoolVar(
 		&allowMissingSpecialists,
