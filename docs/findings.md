@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Step 4 (Round 4 fixes complete & Pre-Commit Fix-Verification Triage PASSED) — all 29 kept findings closed (`F1`–`F16`, `R2-1`–`R2-7`, `R3-1`–`R3-6`; `1` dropped `PERF-3`, `0` follow-ups) | Commit Round 4 fixes, run `stewardkit sweep-prep --base release/next --prev-sha de727a7`, clear fresh Round 4 Code/Security/Performance re-audits, and open Stage 3 PR targeting `release/next`. |
+| `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Step 4 (Round 5 fixes complete & Pre-Commit Fix-Verification Triage PASSED) — all 34 kept findings closed (`F1`–`F16`, `R2-1`–`R2-7`, `R3-1`–`R3-6`, `R4-1`–`R4-5`; `1` dropped `PERF-3`, `0` follow-ups) | Commit Round 5 fixes, run `stewardkit sweep-prep --base release/next --prev-sha c340e27`, clear fresh Round 5 Code/Security/Performance re-audits, and open Stage 3 PR targeting `release/next`. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -16,7 +16,9 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Step 5 — Round 2 frozen re-audits & independent triage (`0540133`, Dec 14, 2026, 6:30 PM CST):** Fresh Performance Re-Audit R2 cleared **CLEAN** (`0 Critical | 0 High | 0 Medium | 0 Low`); Fresh Code & Security Re-Audits + Independent Triage surfaced `7 Keep` (`R2-1`–`R2-7`) and `0 Drop`, plus 2 deferred performance micro-optimization nits logged to `docs/nits/performance.md`.
 - **Step 4 — Round 3 all-inclusive class fixes & pre-commit fix-verification triage (`de727a7`, Dec 14, 2026, 6:44 PM CST):** Closed all 7 Round 2 kept findings (`R2-1`–`R2-7`) with regression tests pinned; Round 3 Pre-Commit Fix-Verification Triage returned **PASS**.
 - **Step 5 — Round 3 frozen re-audits & independent triage (`de727a7`, Dec 14, 2026, 6:58 PM CST):** Fresh Performance Re-Audit R3 cleared **CLEAN** (`0 Critical | 0 High | 0 Medium | 0 Low`), and CLI/`fsutil`/`routing`/`docs`/`tests` all cleared clean; Fresh Code & Security Re-Audits + Independent Triage surfaced `6 Keep` (`R3-1`–`R3-6`) in `internal/skills/{validate,tailor_store}.go`, `0 Drop`, and `0` new nits.
-- **Step 4 — Round 4 all-inclusive class fixes & pre-commit fix-verification triage (Dec 14, 2026, 7:16 PM CST):** Closed all 6 Round 3 kept findings (`R3-1`–`R3-6`) with regression tests pinned; Round 4 Pre-Commit Fix-Verification Triage returned **PASS**. Ready to commit and run fresh Round 4 Code/Security/Performance re-audits.
+- **Step 4 — Round 4 all-inclusive class fixes & pre-commit fix-verification triage (`c340e27`, Dec 14, 2026, 7:16 PM CST):** Closed all 6 Round 3 kept findings (`R3-1`–`R3-6`) with regression tests pinned; Round 4 Pre-Commit Fix-Verification Triage returned **PASS**.
+- **Step 5 — Round 4 frozen re-audits & independent triage (`c340e27`, Dec 14, 2026, 7:32 PM CST):** Fresh Code Re-Review R4 cleared **CLEAN** (`0` findings), Fresh Performance Re-Audit R4 cleared **CLEAN** (`0 Critical | 0 High | 0 Medium | 0 Low`), and all non-Gate-E security surfaces cleared clean; Fresh Security Re-Audit R4 + Independent Triage surfaced `5 Keep` (`R4-1`–`R4-5`) strictly in `internal/skills/validate.go`, `0 Drop`, and `1` non-blocking security nit logged to `docs/nits/security.md`.
+- **Step 4 — Round 5 all-inclusive class fixes & pre-commit fix-verification triage (Dec 14, 2026, 7:56 PM CST):** Closed all 5 Round 4 kept findings (`R4-1`–`R4-5`) with regression tests pinned; Round 5 Pre-Commit Fix-Verification Triage returned **PASS**. Ready to commit and run fresh Round 5 Code/Security/Performance re-audits.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -50,6 +52,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `R3-4` | Keep | Safety bypass | Closed (fixed in Round 4) | Step 0 without <gerund> double-negation guard misses common English negators (avoid/stop/no/not/n't/neither/nor/unable/fail to) and gets clipped by temporal/conditional clause splits (internal/skills/validate.go). |
 | `R3-5` | Keep | Safety bypass | Closed (fixed in Round 4) | Inline Markdown link unwrapping (mdLinkRE) fails on balanced parentheses or escaped \) in CommonMark URL destinations (internal/skills/validate.go). |
 | `R3-6` | Keep | Safety bypass | Closed (fixed in Round 4) | Unredacted frontmatter secrets leaked via TailoredValidationResult.Meta/Domain and sibling evaluateTailoredContent Meta/Reason (internal/skills/validate.go, internal/skills/tailor_store.go). |
+| `R4-1` | Keep | Safety bypass | Closed (fixed in Round 5) | Backtick stripping before isClauseNegated and hardcoded isFencedBlock=false in allLines allow POSIX backtick command-substitution self-negation (internal/skills/validate.go). |
+| `R4-2` | Keep | Safety bypass | Closed (fixed in Round 5) | Incomplete R3-1 clause-negation hardening allows finite-modal weaken_hard_ban_1 via comma-less or, unbounded transitiveNounBridgePrefixRE of/gerund or bridges, and Step 3 just <verb> / authorizing-verb bypasses (internal/skills/validate.go). |
+| `R4-3` | Keep | Safety bypass | Closed (fixed in Round 5) | shell_payload and prevEndedPipe miss bash/zsh \|&, inline env assignments, wrapper option args, chained wrappers, and quoted shell binaries (internal/skills/validate.go). |
+| `R4-4` | Keep | Safety bypass | Closed (fixed in Round 5) | Step 0 without <gerund> double-negation omits inflections/negative quantifiers and runs falseNegationRE first, scrubbing no longer and to prevent (internal/skills/validate.go). |
+| `R4-5` | Keep | Safety bypass | Closed (fixed in Round 5) | unwrapMarkdownInlineLinks and mdRefLinkRE/mdShortcutRefLinkRE leave ! on Markdown images, miss empty-label reference links [][x], and abort oversized URL destinations (internal/skills/validate.go). |
 
 ## Completed Branches
 
