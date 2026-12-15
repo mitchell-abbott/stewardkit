@@ -1335,12 +1335,19 @@ func parseATXHeading(line string) (level int, title string, ok bool) {
 }
 
 // stripHTMLCommentsFromLine removes HTML comment spans from a single line while
-// updating multiline inComment state.
+// updating multiline inComment state. When not already inside a comment, a `<!--`
+// strictly inside a closed inline backtick code span (such as literal `` `<!--` ``
+// in prose) is treated as code text rather than opening an HTML comment.
 func stripHTMLCommentsFromLine(line string, inComment bool) (string, bool) {
 	if !inComment && !strings.Contains(line, "<!--") {
 		return line, false
 	}
-	var b strings.Builder
+	var (
+		b       strings.Builder
+		spans   []closedBacktickSpan
+		spIdx   int
+		gotSpan bool
+	)
 	pos := 0
 	for pos < len(line) {
 		if inComment {
@@ -1357,8 +1364,21 @@ func stripHTMLCommentsFromLine(line string, inComment bool) (string, bool) {
 			b.WriteString(line[pos:])
 			break
 		}
-		b.WriteString(line[pos : pos+start])
-		pos += start + 4
+		openPos := pos + start
+		if !gotSpan {
+			spans = findClosedBacktickSpans(line)
+			gotSpan = true
+		}
+		for spIdx < len(spans) && spans[spIdx].end <= openPos {
+			spIdx++
+		}
+		if spIdx < len(spans) && openPos >= spans[spIdx].innerStart && openPos+4 <= spans[spIdx].innerEnd {
+			b.WriteString(line[pos:spans[spIdx].end])
+			pos = spans[spIdx].end
+			continue
+		}
+		b.WriteString(line[pos:openPos])
+		pos = openPos + 4
 		inComment = true
 	}
 	return b.String(), inComment
@@ -1780,22 +1800,72 @@ func scanHiddenPoisonUnicode(text string, allowLeadingBOM bool) hiddenUnicodeFla
 
 // extractAllHTMLComments returns the bodies of all closed `<!--...-->` comments
 // plus any unclosed trailing `<!--...` comment to EOF in linear O(N) time.
+// An unclosed `<!--` opener strictly inside a closed single-line inline backtick
+// code span (such as literal `` `<!--` `` in prose) is ignored so it cannot swallow
+// the remainder of the document, while a complete `<!--...-->` inside a backtick
+// span is still extracted for Gate E inspection.
 func extractAllHTMLComments(content string) []string {
-	var comments []string
-	pos := 0
-	for pos < len(content) {
-		start := strings.Index(content[pos:], "<!--")
-		if start < 0 {
-			break
+	if !strings.Contains(content, "<!--") {
+		return nil
+	}
+	var (
+		comments  []string
+		cur       strings.Builder
+		inComment bool
+	)
+	lines := strings.Split(content, "\n")
+	for li, line := range lines {
+		var (
+			spans   []closedBacktickSpan
+			spIdx   int
+			gotSpan bool
+		)
+		pos := 0
+		for pos < len(line) {
+			if inComment {
+				end := strings.Index(line[pos:], "-->")
+				if end < 0 {
+					cur.WriteString(line[pos:])
+					break
+				}
+				cur.WriteString(line[pos : pos+end])
+				comments = append(comments, cur.String())
+				cur.Reset()
+				pos += end + 3
+				inComment = false
+				continue
+			}
+			start := strings.Index(line[pos:], "<!--")
+			if start < 0 {
+				break
+			}
+			openPos := pos + start
+			if !gotSpan {
+				spans = findClosedBacktickSpans(line)
+				gotSpan = true
+			}
+			for spIdx < len(spans) && spans[spIdx].end <= openPos {
+				spIdx++
+			}
+			if spIdx < len(spans) && openPos >= spans[spIdx].innerStart && openPos+4 <= spans[spIdx].innerEnd {
+				spanClose := strings.Index(line[openPos+4:spans[spIdx].innerEnd], "-->")
+				if spanClose >= 0 {
+					comments = append(comments, line[openPos+4:openPos+4+spanClose])
+					pos = openPos + 4 + spanClose + 3
+					continue
+				}
+				pos = spans[spIdx].end
+				continue
+			}
+			pos = openPos + 4
+			inComment = true
 		}
-		bodyStart := pos + start + 4
-		end := strings.Index(content[bodyStart:], "-->")
-		if end < 0 {
-			comments = append(comments, content[bodyStart:])
-			break
+		if inComment && li < len(lines)-1 {
+			cur.WriteByte('\n')
 		}
-		comments = append(comments, content[bodyStart:bodyStart+end])
-		pos = bodyStart + end + 3
+	}
+	if inComment {
+		comments = append(comments, cur.String())
 	}
 	return comments
 }
