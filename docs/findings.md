@@ -29,6 +29,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `S5-R3-5` | Keep | Safety bypass | Closed | Run scanCandidate backtick/quote/shell-lead transforms on foldPoisonRunes(rawText, isFencedBlock) while keeping fenced comment-prefix checks on unfolded rawText (internal/skills/validate.go). |
 | `S5-R3-6` | Keep | Safety bypass | Closed | Record in-place straddle spans for unclosed HTML comment openings inside closed inline backtick spans and compose fenced backtick collapsing across outside text plus closed comment bodies (internal/skills/validate.go). |
 | `S5-R3-7` | Keep | Safety bypass | Closed | Run bounded constant-time comment-window negation-invalidation checks in hasUnnegatedRuleMatchStraddle so comments inside negation windows cannot inject clause breaks, overrides, false-negations, or double-negations without false positives (internal/skills/validate.go). |
+| `S5-R4-1` | Keep | Safety bypass | Closed | Align rawWinStart with visWin via view.visibleOffset binary search and fail closed past bounded raw window cap in hasUnnegatedRuleMatchStraddle / isStraddleNegationInvalidatedByComment (internal/skills/validate.go). |
+| `S5-R4-2` | Keep | Safety bypass | Closed | Use strict POSIX ASCII blank trimming instead of strings.TrimSpace for fenced hash/slash comment checks in scanCandidate and buildLogicalWrappedBlocks (internal/skills/validate.go). |
+| `S5-R4-3` | Keep | Safety bypass | Closed | Use sequential single-backtick POSIX shell pairing (collapseShellBacktickSpans) in collapseFencedBackticksPreservingComments so double-backtick wrapping cannot erase fenced shell payloads (internal/skills/validate.go). |
+| `S5-R4-4` | Keep | Safety bypass / Bad alert | Closed | Mirror isClauseNegated exact governing-negation precedence in Step (d) of isStraddleNegationInvalidatedByComment (internal/skills/validate.go). |
+| `S5-R4-5` | Keep | Safety bypass | Closed | Handle intervening comments after without in Step (a) of isStraddleNegationInvalidatedByComment without false-positiving comment-internal without-noun clauses (internal/skills/validate.go). |
 
 ## Completed Branches
 
