@@ -99,31 +99,37 @@ func isolateUserConfigHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	xdgCfg := filepath.Join(home, ".config")
-	if err := os.MkdirAll(xdgCfg, 0o700); err != nil {
-		t.Fatal(err)
+	localData := filepath.Join(home, ".local")
+	xdgCache := filepath.Join(home, ".cache")
+	xdgState := filepath.Join(home, ".local", "state")
+	for _, d := range []string{xdgCfg, localData, xdgCache, xdgState} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	t.Setenv("APPDATA", xdgCfg)
+	t.Setenv("LOCALAPPDATA", localData)
+	t.Setenv("XDG_CACHE_HOME", xdgCache)
+	t.Setenv("XDG_STATE_HOME", xdgState)
 	return home
 }
 
 func setupExcludedUserConfig(t *testing.T, excludedRepo string) {
 	t.Helper()
-	home := t.TempDir()
-	xdgCfg := filepath.Join(home, ".config")
-	cfgDir := filepath.Join(xdgCfg, "stewardkit")
-	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
-		t.Fatal(err)
+	isolateUserConfigHome(t)
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{})
+	if err != nil {
+		t.Fatalf("UserConfigPath failed: %v", err)
 	}
-	escaped := strings.ReplaceAll(filepath.ToSlash(excludedRepo), `"`, `\"`)
-	tomlBody := "[projectless]\nexclude_paths = [\"" + escaped + "\"]\n"
-	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(tomlBody), 0o600); err != nil {
-		t.Fatal(err)
+	opts := config.DefaultUserConfigInitOptions()
+	opts.ExcludePaths = []string{excludedRepo}
+	opts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, opts); err != nil {
+		t.Fatalf("WriteUserConfig failed: %v", err)
 	}
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
 }
 
 func TestSkillsMissingSubcommandListsAllSix(t *testing.T) {
@@ -279,8 +285,8 @@ func TestSkillsTailorBriefCLI(t *testing.T) {
 	// 6. ModeExcluded fails closed.
 	exclDir := t.TempDir()
 	setupExcludedUserConfig(t, exclDir)
-	if code, _, _ := runCLI(t, nil, "skills", "tailor-brief", "--domain", "backend", "--repo", exclDir, "--json"); code == 0 {
-		t.Fatal("expected ModeExcluded tailor-brief to fail closed")
+	if code, out, errOut := runCLI(t, nil, "skills", "tailor-brief", "--domain", "backend", "--repo", exclDir, "--json"); code == 0 || !strings.Contains(out+errOut, "projectless.exclude_paths") {
+		t.Fatalf("expected ModeExcluded tailor-brief to fail closed with projectless.exclude_paths, got code=%d out=%q err=%q", code, out, errOut)
 	}
 }
 
@@ -361,8 +367,8 @@ func TestSkillsValidateCLI(t *testing.T) {
 	// 5. ModeExcluded fails closed when --no-repo is false, succeeds when --no-repo is true.
 	exclDir := t.TempDir()
 	setupExcludedUserConfig(t, exclDir)
-	if code, _, _ := runCLI(t, nil, "skills", "validate", validPath, "--repo", exclDir, "--json"); code == 0 {
-		t.Fatal("expected validate to fail closed in ModeExcluded")
+	if code, out, errOut := runCLI(t, nil, "skills", "validate", validPath, "--repo", exclDir, "--json"); code == 0 || !strings.Contains(out+errOut, "projectless.exclude_paths") {
+		t.Fatalf("expected validate to fail closed in ModeExcluded with projectless.exclude_paths, got code=%d out=%q err=%q", code, out, errOut)
 	}
 	if code, _, errOut := runCLI(t, nil, "skills", "validate", validPath, "--repo", exclDir, "--no-repo", "--json"); code != 0 {
 		t.Fatalf("expected validate --no-repo to bypass excluded repo lookup, got code=%d err=%q", code, errOut)
@@ -502,8 +508,8 @@ func TestSkillsPromoteCLI(t *testing.T) {
 	// 5. ModeExcluded fails closed.
 	exclDir := t.TempDir()
 	setupExcludedUserConfig(t, exclDir)
-	if code, _, _ := runCLI(t, nil, "skills", "promote", fileSkillPath, "--repo", exclDir, "--to", "global", "--json"); code == 0 {
-		t.Fatal("expected promote CLI to fail closed in ModeExcluded")
+	if code, out, errOut := runCLI(t, nil, "skills", "promote", fileSkillPath, "--repo", exclDir, "--to", "global", "--json"); code == 0 || !strings.Contains(out+errOut, "projectless.exclude_paths") {
+		t.Fatalf("expected promote CLI to fail closed in ModeExcluded with projectless.exclude_paths, got code=%d out=%q err=%q", code, out, errOut)
 	}
 }
 
@@ -611,8 +617,8 @@ func TestSkillsCacheCLI(t *testing.T) {
 		{"skills", "cache", "prune", "--repo", exclDir, "--json"},
 		{"skills", "cache", "clear", "--repo", exclDir, "--json"},
 	} {
-		if code, _, _ := runCLI(t, nil, sub...); code == 0 {
-			t.Errorf("%v should fail closed in ModeExcluded", sub)
+		if code, out, errOut := runCLI(t, nil, sub...); code == 0 || !strings.Contains(out+errOut, "projectless.exclude_paths") {
+			t.Errorf("%v should fail closed in ModeExcluded with projectless.exclude_paths, got code=%d out=%q err=%q", sub, code, out, errOut)
 		}
 	}
 }
