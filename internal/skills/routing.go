@@ -969,6 +969,9 @@ func CollectTailorChangedFiles(
 
 	toplevelRes, err := gitutil.RunGit(ctx, root, "rev-parse", "--show-toplevel")
 	if err != nil || toplevelRes.ExitCode != 0 || strings.TrimSpace(toplevelRes.Stdout) == "" {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if explicitBase {
 			return nil, newSkillsError("not a git repository")
 		}
@@ -1024,6 +1027,9 @@ func CollectTailorChangedFiles(
 	}
 
 	headRes, headErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	if headErr != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	headSHA := strings.TrimSpace(headRes.Stdout)
 	hasHead := headErr == nil && headRes.ExitCode == 0 && oidHexRE.MatchString(headSHA)
 	if !hasHead && explicitBase {
@@ -1032,6 +1038,9 @@ func CollectTailorChangedFiles(
 
 	if hasHead && effectiveBase != "" && gitutil.ValidateGitRef(effectiveBase) == nil {
 		baseRes, baseErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
+		if baseErr != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		baseSHA := strings.TrimSpace(baseRes.Stdout)
 		hasBase := baseErr == nil && baseRes.ExitCode == 0 && oidHexRE.MatchString(baseSHA)
 		if !hasBase {
@@ -1053,6 +1062,9 @@ func CollectTailorChangedFiles(
 				"--",
 				scope,
 			)
+			if diffErr != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if diffErr != nil || nameStatusRes.ExitCode != 0 {
 				if explicitBase {
 					return nil, newSkillsError("unable to list changed files: %s", prescreens.FormatGitErrDetail(diffErr, nameStatusRes.Stderr))
@@ -1075,6 +1087,9 @@ func CollectTailorChangedFiles(
 		"--",
 		scope,
 	)
+	if statusErr != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if statusErr == nil && statusRes.ExitCode == 0 {
 		wtPaths, _ := parsePorcelainNonExemptZ(statusRes.Stdout, repoSubpath, exemptPatterns)
 		appendUnique(wtPaths)

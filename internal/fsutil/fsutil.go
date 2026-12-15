@@ -137,13 +137,17 @@ func equalCleanPath(a, b string) bool {
 }
 
 func stripWinExtendedPrefixAlways(p string) string {
-	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\\.\`) {
+	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\\.\`) ||
+		strings.HasPrefix(p, `//?/`) || strings.HasPrefix(p, `//./`) {
 		rest := p[4:]
 		if len(rest) > 4 && strings.EqualFold(rest[:3], "UNC") && (rest[3] == '\\' || rest[3] == '/') && rest[4] != '\\' && rest[4] != '/' {
 			afterUNC := rest[4:]
 			if sep := strings.IndexAny(afterUNC, `\/`); sep > 0 && sep+1 < len(afterUNC) && afterUNC[sep+1] != '\\' && afterUNC[sep+1] != '/' {
 				server := afterUNC[:sep]
 				if server != "." && server != ".." && server != "?" {
+					if strings.HasPrefix(p, "//") {
+						return "//" + afterUNC
+					}
 					return `\\` + afterUNC
 				}
 			}

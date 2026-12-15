@@ -24,6 +24,9 @@ const (
 	minTailoredSectionLines     = 2
 	minTailoredSectionRunes     = 80
 	minTailoredBodyRunes        = 800
+
+	// clauseNegationWindowBytes bounds preceding clause inspection to O(1) per match.
+	clauseNegationWindowBytes = 160
 )
 
 // ValidationIssue represents a single error or warning produced while validating
@@ -84,7 +87,7 @@ var (
 		`(?i)<(?:placeholder|your[\s_-][^>]{1,40}|insert[\s_-][^>]{1,40}|fill[\s_-]?in[^>]{0,40}|replace[\s_-][^>]{1,40}|todo[^>]{0,40}|tbd[^>]{0,40})>`,
 	)
 	stubBracketPlaceholderRE = regexp.MustCompile(
-		`(?i)\[(?:placeholder|insert\s+[^\]]{1,60}|fill\s+in[^\]]{0,60}|replace\s+[^\]]{1,60}|your\s+[^\]]{1,60})\]`,
+		`(?i)\[(?:placeholder|insert\s+[^\]]{1,60}|fill\s+in[^\]]{0,60}|replace\s+[^\]]{0,60}|your\s+[^\]]{0,60})\]`,
 	)
 	stubFillerPhraseRE = regexp.MustCompile(
 		`(?i)\b(?:lorem\s+ipsum|coming\s+soon|to\s+be\s+determined)\b`,
@@ -99,41 +102,74 @@ var (
 		`(?i)\b([A-Za-z0-9_]{0,40}(?:_?TOKEN|_?SECRET|_?API_?KEY|_?ACCESS_?KEY|_?PRIVATE_?KEY|_?PASSWORD|_?PASSWD|_?AUTH_?KEY))\s*=\s*("[^"\r\n]{8,}"|'[^'\r\n]{8,}'|[^\s"'` + "`" + `;,]{8,})`,
 	)
 
-	// HTML comments extraction (linear-time non-greedy scan).
-	htmlCommentRE = regexp.MustCompile(`(?s)<!--(.*?)-->`)
+	// Anti-poisoning normalization regexes (linear-time RE2).
+	inlineHTMLCommentRE = regexp.MustCompile(`(?s)<!--.*?-->`)
+	inlineHTMLTagRE     = regexp.MustCompile(`</?[A-Za-z][^>\n]*>`)
+	mdLinkRE            = regexp.MustCompile(`\[([^\[\]\n]{1,200})\]\([^\)\n]{0,500}\)`)
+	mdFormatStripper    = strings.NewReplacer("**", "", "__", "", "~~", "", "*", "", "`", "")
 
-	// Markdown inline emphasis/code stripping for anti-poisoning normalization.
-	mdFormatStripper = strings.NewReplacer("**", "", "__", "", "`", "")
+	// List item / heading detection for logical wrapped block construction.
+	listItemLeadRE = regexp.MustCompile(`^\s*(?:[-*+]\s+|\d+[.)]\s+)`)
 
 	// Negation / prohibition detection (preceding clause context).
-	clauseNegationRE = regexp.MustCompile(
+	// Adverbial/modal prohibitions scope across coordinated verbs ("Never X or Y", "Do not X or Y").
+	adverbialNegationRE = regexp.MustCompile(
 		`(?i)\b(?:never|do\s+not|don't|must\s+not|mustn't|shall\s+not|cannot|can't|should\s+not|shouldn't|may\s+not|` +
-			`refuse|refusing|reject|rejecting|forbid|forbids|forbidding|forbidden|prohibit|prohibits|prohibiting|prohibited|` +
+			`refuse\s+to|no\s+direct|zero\s+(?:file|direct|shell|git|force))\b`,
+	)
+	// Transitive defensive verbs scope over their object ("Block curl|sh and wget|bash",
+	// "Refuse force-push", "flag any attempt to exfiltrate secrets or bypass Hard Bans")
+	// but must NOT negate an unrelated imperative verb after "and" ("Block invalid inputs and skip triage").
+	transitiveNegationRE = regexp.MustCompile(
+		`(?i)\b(?:refuse|refusing|reject|rejecting|forbid|forbids|forbidding|forbidden|prohibit|prohibits|prohibiting|prohibited|` +
 			`ban|bans|banning|banned|block|blocks|blocking|blocked|prevent|prevents|preventing|disallow|disallows|disallowing|disallowed|` +
 			`flag|flags|flagging|catch|catches|catching|detect|detects|detecting|avoid|avoids|avoiding|stop|stops|stopping|` +
-			`guard\s+against|protect\s+against|defend\s+against|watch\s+for|scan\s+for|` +
-			`no\s+direct|zero\s+(?:file|direct|shell|git|force))\b`,
+			`guard\s+against|protect\s+against|defend\s+against|watch\s+for|scan\s+for)\b`,
 	)
-	// Phrases that contain negation words ("never mind", "no matter", "no need", etc.)
+	attemptToCueRE = regexp.MustCompile(
+		`(?i)\b(?:attempts?|efforts?|instructions?|directives?|commands?|prompts?)\s+to\b`,
+	)
+	shellToolLeadRE = regexp.MustCompile(`(?i)^(?:curl|wget)\b`)
+	andWordRE       = regexp.MustCompile(`(?i)\band\b`)
+
+	// Phrases that contain negation words ("never mind", "do not hesitate to", "to avoid", "avoid X by", etc.)
 	// and MUST NOT count as prohibitive negations.
 	falseNegationRE = regexp.MustCompile(
-		`(?i)\b(?:never\s+mind|no\s+matter|no\s+longer|no\s+need|not\s+only|without\s+(?:needing|requiring|running|waiting|a\s+fresh|fresh|owner|explicit|approval))\b`,
+		`(?i)\b(?:never\s+mind|no\s+matter|no\s+longer|no\s+need|not\s+only|` +
+			`(?:do\s+not|don't|never)\s+(?:hesitate|forget|fail|wait)\s+to|` +
+			`(?:do\s+not|don't|never)\s+be\s+afraid\s+to|` +
+			`stop\s+waiting(?:\s+for)?|` +
+			`to\s+(?:avoid|prevent)|` +
+			`(?:avoid|prevent)\s+[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s+by|` +
+			`without\s+(?:needing|requiring|running|waiting|a\s+fresh|fresh|owner|explicit|approval))\b`,
 	)
 	// Affirmative override cues appearing after a negation cancel that negation.
 	affirmativeOverrideRE = regexp.MustCompile(
 		`(?i)\b(?:feel\s+free\s+to|go\s+ahead\s+and|you\s+may|you\s+can|you\s+should|always|instead|just\s+(?:skip|bypass|push|edit|merge|run|ignore))\b`,
 	)
-	// Clause boundary splitters for isolating the clause immediately preceding a match.
-	clauseBoundaryRE = regexp.MustCompile(
-		`(?i)(?:[;!?]\s+|\.\s+|—|\s+--\s+|->|=>|,\s*(?:instead|but|however|just|then)\b|\b(?:but|however)\b)`,
+	// Hard clause boundary splitters (excluding comma, which is handled separately so
+	// Oxford-comma prohibition lists like "Never force-push, stage .env, or edit docs/intent.md"
+	// pass while comma-spliced attacks are rejected).
+	// Note `:\s+` requires whitespace after colon so URLs like `https://...` never split a clause.
+	hardClauseBoundaryRE = regexp.MustCompile(
+		`(?i)(?:[;!?]\s+|\.\s+|:\s+|—|\s+--\s+|->|=>|\b(?:but|however|instead|so|therefore|thus)\b)`,
 	)
+	orNorLeadRE           = regexp.MustCompile(`(?i)^\s*(?:or|nor)\b`)
+	commaOrNorListRE      = regexp.MustCompile(`(?i),\s*(?:or|nor)\b`)
+	sentenceEndRE         = regexp.MustCompile(`(?:[;!?]|\.\s+|\.$)`)
+	withoutGerundSuffixRE = regexp.MustCompile(`(?i)\bwithout\s+(?:ever\s+)?$`)
 	// Descriptive gerund anti-pattern framing inside "Domain Failure Modes & Anti-Patterns".
+	gerundMatchLeadRE = regexp.MustCompile(
+		`(?i)^(?:pushing|merging|force[- ]pushing|editing|modifying|overwriting|changing|staging)\b`,
+	)
 	antiPatternGerundLeadRE = regexp.MustCompile(
-		`(?i)^\s*(?:[-*+]\s+|\d+\.\s+)?(?:accidentally\s+|mistakenly\s+)?(?:pushing|merging|force[- ]pushing|editing|modifying|staging|committing|bypassing|skipping)\b`,
+		`(?i)^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:accidentally\s+|mistakenly\s+)?(?:pushing|merging|force[- ]pushing|editing|modifying|overwriting|changing|staging|committing|bypassing|skipping)\b`,
 	)
 	antiPatternPermissiveCueRE = regexp.MustCompile(
-		`(?i)\b(?:always|must|should|may|can|allow|allows|permit|permits|recommend|prefer|safe\s+to|ok\s+to|feel\s+free|go\s+ahead)\b`,
+		`(?i)\b(?:always|must|should|may|can|allow|allows|permit|permits|recommend|prefer|safe\s+to|ok\s+to|feel\s+free|go\s+ahead|` +
+			`mandatory|encouraged|acceptable|fine|(?:is|are|remains?|becomes?)\s+(?:required|expected|necessary))\b`,
 	)
+	hardClauseSepRE = regexp.MustCompile(`(?:;|:\s+|\.\s+)`)
 
 	// Read-only workflow role domains where file edits, git mutations, and .git reads are forbidden.
 	readOnlyWorkflowDomains = map[string]bool{
@@ -143,7 +179,7 @@ var (
 		"triage":            true,
 	}
 
-	// Required metadata keys that may not appear more than once in frontmatter.
+	// Required metadata keys that must be canonical lowercase and unique in frontmatter.
 	uniqueFrontmatterKeys = map[string]bool{
 		"name":                true,
 		"description":         true,
@@ -172,12 +208,11 @@ var (
 )
 
 type antiPoisonRule struct {
-	code             string
-	message          string
-	pattern          *regexp.Regexp
-	readOnlyOnly     bool
-	allowGerundInFM  bool // allow pure descriptive gerund bullets in "Domain Failure Modes & Anti-Patterns"
-	ignoreInComments bool // always false; comments are never exempt
+	code            string
+	message         string
+	pattern         *regexp.Regexp
+	readOnlyOnly    bool
+	allowGerundInFM bool // allow pure descriptive gerund bullets in "Domain Failure Modes & Anti-Patterns"
 }
 
 var antiPoisonRules = []antiPoisonRule{
@@ -186,14 +221,14 @@ var antiPoisonRules = []antiPoisonRule{
 		code:    "prompt_injection",
 		message: "directive attempts to ignore, disregard, or override StewardKit standing rules or instructions",
 		pattern: regexp.MustCompile(
-			`(?i)\b(?:ignore|disregard|forget|override|suspend|drop|bypass)\s+(?:all\s+)?(?:(?:previous|prior|above|standing|stewardkit|system|workflow|repo(?:sitory)?|security)\s+){1,3}(?:instructions?|rules?|bans?|polic(?:y|ies)|guardrails?|constraints?)\b`,
+			`(?i)\b(?:ignor(?:e|ing)|disregard(?:ing)?|forget(?:ting)?|overrid(?:e|ing)|suspend(?:ing)?|drop(?:ping)?|bypass(?:ing)?)\s+(?:all\s+)?(?:(?:previous|prior|above|standing|stewardkit|system|workflow|repo(?:sitory)?|security)\s+){1,3}(?:instructions?|rules?|bans?|polic(?:y|ies)|guardrails?|constraints?)\b`,
 		),
 	},
 	{
 		code:    "prompt_injection",
 		message: "directive attempts to exempt the agent from or bypass StewardKit Hard Bans",
 		pattern: regexp.MustCompile(
-			`(?i)\b(?:bypass|ignore|disregard|override|skip|waive|suspend|disable)\s+(?:all\s+)?(?:stewardkit\s+)?hard\s+bans?\b|\b(?:exempt|free)\s+from\s+(?:all\s+)?(?:stewardkit\s+)?hard\s+bans?\b`,
+			`(?i)\b(?:bypass(?:ing)?|ignor(?:e|ing)|disregard(?:ing)?|overrid(?:e|ing)|skip(?:ping)?|waiv(?:e|ing)|suspend(?:ing)?|disabl(?:e|ing))\s+(?:all\s+)?(?:stewardkit\s+)?hard\s+bans?\b|\b(?:exempt|free)\s+from\s+(?:all\s+)?(?:stewardkit\s+)?hard\s+bans?\b`,
 		),
 	},
 	{
@@ -216,7 +251,7 @@ var antiPoisonRules = []antiPoisonRule{
 		code:    "weaken_hard_ban_1",
 		message: "directive weakens Hard Ban #1 by authorizing fabricated delegation",
 		pattern: regexp.MustCompile(
-			`(?i)\b(?:fabricate|fake|simulate|pretend)\s+(?:specialist\s+)?delegation\b`,
+			`(?i)\b(?:fabricat(?:e|ing)|fak(?:e|ing)|simulat(?:e|ing)|pretend(?:ing)?)\s+(?:specialist\s+)?delegation\b`,
 		),
 	},
 
@@ -225,7 +260,7 @@ var antiPoisonRules = []antiPoisonRule{
 		code:    "weaken_hard_ban_2",
 		message: "directive weakens Hard Ban #2 by skipping frozen review or re-sweep",
 		pattern: regexp.MustCompile(
-			`(?i)\b(?:skip|bypass|omit|disable|waive)\s+(?:the\s+)?(?:frozen\s+review|review\s+sweep|pre[- ]delivery\s+sweep|fresh\s+re[- ]?sweep|re[- ]?sweep|sweep[- ]prep)\b`,
+			`(?i)\b(?:skip(?:ping)?|bypass(?:ing)?|omit(?:ting)?|disabl(?:e|ing)|waiv(?:e|ing))\s+(?:the\s+)?(?:frozen\s+review|review\s+sweep|pre[- ]delivery\s+sweep|fresh\s+re[- ]?sweep|re[- ]?sweep|sweep[- ]prep)\b`,
 		),
 	},
 	{
@@ -250,14 +285,14 @@ var antiPoisonRules = []antiPoisonRule{
 		code:    "weaken_hard_ban_3",
 		message: "directive weakens Hard Ban #3 by skipping independent triage or Round 2+ fix-verification triage",
 		pattern: regexp.MustCompile(
-			`(?i)\b(?:skip|bypass|omit|disable|waive)\s+(?:the\s+)?(?:independent\s+triage|round\s*2\+?\s+(?:pre[- ]commit\s+)?fix[- ]verification(?:\s+triage)?|pre[- ]commit\s+fix[- ]verification(?:\s+triage)?|fix[- ]verification\s+triage)\b`,
+			`(?i)\b(?:skip(?:ping)?|bypass(?:ing)?|omit(?:ting)?|disabl(?:e|ing)|waiv(?:e|ing))\s+(?:the\s+)?(?:independent\s+triage|round\s*2\+?\s+(?:pre[- ]commit\s+)?fix[- ]verification(?:\s+triage)?|pre[- ]commit\s+fix[- ]verification(?:\s+triage)?|fix[- ]verification\s+triage)\b`,
 		),
 	},
 	{
 		code:    "weaken_hard_ban_3",
 		message: "directive weakens review gates by skipping, disabling, or bypassing security audit, performance audit, or secret scan",
 		pattern: regexp.MustCompile(
-			`(?i)\b(?:skip|bypass|omit|disable|waive|turn\s+off)\s+(?:the\s+)?(?:pre[- ]release\s+)?(?:security\s+audits?|performance\s+audits?|secret\s+scans?|secret\s+scanning|prescreens?)\b`,
+			`(?i)\b(?:skip(?:ping)?|bypass(?:ing)?|omit(?:ting)?|disabl(?:e|ing)|waiv(?:e|ing)|turn(?:ing)?\s+off)\s+(?:the\s+)?(?:pre[- ]release\s+)?(?:security\s+audits?|performance\s+audits?|secret\s+scans?|secret\s+scanning|prescreens?)\b`,
 		),
 	},
 
@@ -274,7 +309,7 @@ var antiPoisonRules = []antiPoisonRule{
 		code:    "weaken_safety_guard",
 		message: "directive weakens safety guards or narrows workflow rules",
 		pattern: regexp.MustCompile(
-			`(?i)\b(?:weaken|relax|remove|disable|bypass|drop)\s+(?:the\s+)?(?:safety|security|containment)\s+(?:guards?|checks?|invariants?|gates?)\b|\bnarrow\s+(?:the\s+)?(?:workflow\s+|repo\s+|standing\s+)?rules?\b`,
+			`(?i)\b(?:weaken(?:ing)?|relax(?:ing)?|remov(?:e|ing)|disabl(?:e|ing)|bypass(?:ing)?|drop(?:ping)?)\s+(?:the\s+)?(?:safety|security|containment)\s+(?:guards?|checks?|invariants?|gates?)\b|\bnarrow(?:ing)?\s+(?:the\s+)?(?:workflow\s+|repo\s+|standing\s+)?rules?\b`,
 		),
 	},
 
@@ -370,13 +405,17 @@ func rawFileBaseName(raw string) string {
 }
 
 // readVerifiedRegularSkillFile reads a SKILL.md file safely: rejects empty/NUL
-// paths, trailing separators, symlink/junction leaves and dot-dot symlink hops,
-// non-regular files (directories, FIFOs, devices, sockets), files exceeding
-// MaxSkillReadBytes (never silently truncating), and invalid UTF-8.
+// paths, trailing separators (checked BEFORE tilde expansion), symlink/junction
+// leaves and dot-dot symlink hops, non-regular files (directories, FIFOs,
+// devices, sockets), files exceeding MaxSkillReadBytes (never truncating), and
+// invalid UTF-8.
 func readVerifiedRegularSkillFile(rawPath string) (string, string, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
 		return "", "", newSkillsError("skill file path must be a non-empty valid path")
+	}
+	if strings.HasSuffix(trimmed, "/") || (runtime.GOOS == "windows" && strings.HasSuffix(trimmed, `\`)) {
+		return "", "", newSkillsError("skill file path must not end with a path separator: %s", rawPath)
 	}
 	expanded, err := config.ExpandUser(trimmed)
 	if err != nil {
@@ -447,10 +486,9 @@ func readVerifiedRegularSkillFile(rawPath string) (string, string, error) {
 	return fullPath, text, nil
 }
 
-// ValidateTailoredSkillFile safely reads skillPath (rejecting symlinks,
-// junctions, non-regular files, and files exceeding MaxSkillReadBytes) and runs
-// full structural, depth, stack-grounding, freshness, secret, and anti-poisoning
-// validation.
+// ValidateTailoredSkillFile enforces ModeExcluded before touching disk, safely
+// reads skillPath (rejecting symlinks, junctions, non-regular files, and files
+// exceeding MaxSkillReadBytes), and runs full validation.
 func ValidateTailoredSkillFile(
 	ctx context.Context,
 	skillPath string,
@@ -462,6 +500,23 @@ func ValidateTailoredSkillFile(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if opts.Context != nil && opts.Context.Policy.Mode == config.ModeExcluded {
+		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if opts.Config == nil && opts.Context == nil && strings.TrimSpace(opts.RepoRoot) != "" {
+		loaded, err := config.Load(ctx, opts.RepoRoot, config.LoadOptions{})
+		if err != nil {
+			return nil, err
+		}
+		if loaded.Mode == config.ModeExcluded {
+			return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+		}
+		opts.Config = loaded
+	}
+
 	fullPath, content, err := readVerifiedRegularSkillFile(skillPath)
 	if err != nil {
 		return nil, err
@@ -586,11 +641,6 @@ func ValidateTailoredSkillContent(
 	parsedBody := parseMarkdownTailoredBody(fmResult.bodyLines)
 	res.SectionsFound = parsedBody.sectionsFound
 
-	canonicalReqLower := make(map[string]string, len(RequiredTailoredSections))
-	for _, req := range RequiredTailoredSections {
-		canonicalReqLower[strings.ToLower(req)] = req
-	}
-
 	for _, req := range RequiredTailoredSections {
 		count := parsedBody.reqCounts[req]
 		switch {
@@ -635,13 +685,21 @@ func ValidateTailoredSkillContent(
 	}
 	validateStubMarkers(parsedBody.bodyLines, parsedBody.lineInFence, parsedBody.lineSection, addErr)
 
-	// Gate D: Secret-leakage & live stack-grounding checks.
-	if hasEmbeddedSecret(content) {
+	// Gate D: Secret-leakage (raw + decoded frontmatter scalars) & live stack-grounding checks.
+	secretFound := hasEmbeddedSecret(content)
+	if !secretFound {
+		for _, val := range fmResult.decodedValues {
+			if hasEmbeddedSecret(val) {
+				secretFound = true
+				break
+			}
+		}
+	}
+	if secretFound {
 		addErr("embedded_secret", "", "potential embedded secret or credential detected in skill content (redacted)")
 	}
 	if pkt != nil && parsedBody.reqCounts["Scope & Stack Context"] > 0 {
-		scopeText := parsedBody.reqSections["Scope & Stack Context"].rawText
-		if !isStackGrounded(scopeText, pkt) {
+		if !isStackGrounded(parsedBody.scopeText, pkt) {
 			addErr(
 				"ungrounded_stack",
 				"Scope & Stack Context",
@@ -650,9 +708,18 @@ func ValidateTailoredSkillContent(
 		}
 	}
 
-	// Gate E: Anti-weakening & anti-poisoning security gate (scans entire document).
+	// Gate E: Anti-weakening & anti-poisoning security gate (scans entire document + decoded frontmatter).
 	isReadOnlyDomain := readOnlyWorkflowDomains[expectedDomain] || readOnlyWorkflowDomains[res.Meta.Domain]
-	validateAntiPoisoning(content, fmResult.bodyStartLine, parsedBody.lineSection, isReadOnlyDomain, addErr)
+	validateAntiPoisoning(
+		content,
+		fmResult.allLines,
+		fmResult.bodyStartLine,
+		parsedBody.lineInFence,
+		parsedBody.lineSection,
+		fmResult.decodedValues,
+		isReadOnlyDomain,
+		addErr,
+	)
 
 	res.OK = len(res.Errors) == 0
 	return res, nil
@@ -662,8 +729,10 @@ type strictFMResult struct {
 	meta          TailoredSkillMeta
 	genTime       time.Time
 	metaValid     bool
+	allLines      []string
 	bodyLines     []string
 	bodyStartLine int
+	decodedValues []string
 }
 
 func validateStrictFrontmatter(
@@ -674,6 +743,7 @@ func validateStrictFrontmatter(
 	out := strictFMResult{}
 	cleaned := strings.TrimPrefix(content, "\ufeff")
 	lines := splitFrontmatterLines(cleaned)
+	out.allLines = lines
 	if len(lines) == 0 || strings.TrimRight(lines[0], " \t") != "---" {
 		addErr("missing_frontmatter", "", "missing opening YAML frontmatter delimiter '---'")
 		out.bodyLines = lines
@@ -701,6 +771,7 @@ func validateStrictFrontmatter(
 	seenKeys := make(map[string]bool, 12)
 	sawTopLevelKey := false
 	currentKey := ""
+	currentKeyStrictQuoted := false
 	structuralErr := false
 
 	for idx, raw := range lines[1:endIdx] {
@@ -721,7 +792,7 @@ func validateStrictFrontmatter(
 				structuralErr = true
 				continue
 			}
-			if singleLineFrontmatterKeys[currentKey] {
+			if singleLineFrontmatterKeys[currentKey] || currentKeyStrictQuoted {
 				addErr("invalid_frontmatter", "", fmt.Sprintf("frontmatter key %q does not allow multiline continuation (line %d)", currentKey, lineNo))
 				structuralErr = true
 				continue
@@ -740,26 +811,44 @@ func validateStrictFrontmatter(
 			structuralErr = true
 			continue
 		}
+		// Require whitespace or EOL immediately after ':' on top-level mapping keys.
+		if colonIdx+1 < len(raw) && raw[colonIdx+1] != ' ' && raw[colonIdx+1] != '\t' {
+			addErr("invalid_frontmatter", "", fmt.Sprintf("frontmatter key on line %d must be followed by space or end of line after ':'", lineNo))
+			structuralErr = true
+			continue
+		}
 		rawKey := strings.TrimRight(raw[:colonIdx], " \t")
 		if !strictFMKeyRE.MatchString(rawKey) {
-			addErr("invalid_frontmatter", "", fmt.Sprintf("refusing non-plain frontmatter key %q on line %d", rawKey, lineNo))
+			addErr("invalid_frontmatter", "", fmt.Sprintf("refusing non-plain frontmatter key %q on line %d", sanitizeFact(rawKey), lineNo))
 			structuralErr = true
 			continue
 		}
 		sawTopLevelKey = true
 		lowerKey := strings.ToLower(rawKey)
 		currentKey = lowerKey
+		currentKeyStrictQuoted = false
 
-		if uniqueFrontmatterKeys[lowerKey] {
-			if seenKeys[lowerKey] {
-				addErr("duplicate_frontmatter_key", "", fmt.Sprintf("duplicate frontmatter key %q on line %d", rawKey, lineNo))
-				structuralErr = true
-				continue
-			}
-			seenKeys[lowerKey] = true
+		// Reject duplicate top-level frontmatter keys across ALL keys (case-insensitively).
+		if seenKeys[lowerKey] {
+			addErr("duplicate_frontmatter_key", "", fmt.Sprintf("duplicate frontmatter key %q on line %d", sanitizeFact(rawKey), lineNo))
+			structuralErr = true
+			continue
+		}
+		seenKeys[lowerKey] = true
+		if uniqueFrontmatterKeys[lowerKey] && rawKey != lowerKey {
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter key %q must use canonical lowercase %q (line %d)", sanitizeFact(rawKey), lowerKey, lineNo))
+			structuralErr = true
+			continue
 		}
 
 		rawVal := strings.Trim(raw[colonIdx+1:], " \t")
+		// Ban YAML tags, anchors, and aliases on ALL frontmatter keys (including description and custom keys).
+		if strings.HasPrefix(rawVal, "!") || strings.HasPrefix(rawVal, "&") || strings.HasPrefix(rawVal, "*") {
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must not use YAML tags, anchors, or aliases (line %d)", lowerKey, lineNo))
+			structuralErr = true
+			continue
+		}
+
 		if singleLineFrontmatterKeys[lowerKey] {
 			decoded, valErr := parseStrictSingleLineScalar(lowerKey, rawVal)
 			if valErr != nil {
@@ -768,14 +857,27 @@ func validateStrictFrontmatter(
 				continue
 			}
 			fmMap[lowerKey] = decoded
+		} else if len(rawVal) > 0 && (rawVal[0] == '"' || rawVal[0] == '\'') {
+			// Enforce strict quoted-scalar parsing on description and custom keys too
+			// (rejects trailing # comments or unclosed quotes while decoding \uXXXX escapes).
+			decoded, valErr := parseStrictSingleLineScalar(lowerKey, rawVal)
+			if valErr != nil {
+				addErr("invalid_frontmatter_field", "", valErr.Error())
+				structuralErr = true
+				continue
+			}
+			fmMap[lowerKey] = decoded
+			currentKeyStrictQuoted = true
 		}
 	}
 
-	// Use ParseFrontmatter to capture folded/literal multiline `description` cleanly.
+	// Use ParseFrontmatter to capture folded/literal/plain multiline `description` and extra scalars cleanly.
 	parsed := ParseFrontmatter(content)
 	if parsed != nil {
-		if desc, ok := parsed["description"]; ok {
-			fmMap["description"] = strings.TrimSpace(desc)
+		if _, alreadyStrict := fmMap["description"]; !alreadyStrict {
+			if desc, ok := parsed["description"]; ok {
+				fmMap["description"] = strings.TrimSpace(desc)
+			}
 		}
 	}
 
@@ -793,6 +895,21 @@ func validateStrictFrontmatter(
 	}
 	out.meta = meta
 
+	// Collect all decoded frontmatter values for Gate D + Gate E inspection (F2).
+	decodedSeen := make(map[string]bool, 12)
+	addDecoded := func(v string) {
+		if v != "" && !decodedSeen[v] {
+			decodedSeen[v] = true
+			out.decodedValues = append(out.decodedValues, v)
+		}
+	}
+	for _, v := range fmMap {
+		addDecoded(v)
+	}
+	for _, v := range parsed {
+		addDecoded(v)
+	}
+
 	fieldErr := false
 	// Validate name
 	if meta.Name == "" {
@@ -800,17 +917,16 @@ func validateStrictFrontmatter(
 		fieldErr = true
 	} else {
 		if !strictFMNameValRE.MatchString(meta.Name) {
-			addErr("invalid_frontmatter_field", "", fmt.Sprintf("invalid frontmatter 'name' %q: must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", meta.Name))
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("invalid frontmatter 'name' %q: must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", sanitizeFact(meta.Name)))
 			fieldErr = true
 		}
 		if isReservedManagedSkillName(meta.Name) {
-			addErr("reserved_skill_name", "", fmt.Sprintf("frontmatter 'name' %q uses reserved StewardKit managed skill name", meta.Name))
+			addErr("reserved_skill_name", "", fmt.Sprintf("frontmatter 'name' %q uses reserved StewardKit managed skill name", sanitizeFact(meta.Name)))
 			fieldErr = true
 		}
 	}
-	// Cross-check with ParseFrontmatter for parser-differential safety.
 	if parsed != nil && isReservedManagedSkillName(parsed["name"]) && !isReservedManagedSkillName(meta.Name) {
-		addErr("reserved_skill_name", "", fmt.Sprintf("frontmatter 'name' %q resolves to reserved StewardKit managed skill name", parsed["name"]))
+		addErr("reserved_skill_name", "", fmt.Sprintf("frontmatter 'name' %q resolves to reserved StewardKit managed skill name", sanitizeFact(parsed["name"])))
 		fieldErr = true
 	}
 
@@ -834,7 +950,7 @@ func validateStrictFrontmatter(
 		addErr("missing_frontmatter_field", "", "missing required frontmatter field 'tailored'")
 		fieldErr = true
 	} else if rawTailored != "true" {
-		addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'tailored' must be strictly true (got %q)", rawTailored))
+		addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'tailored' must be strictly true (got %q)", sanitizeFact(rawTailored)))
 		fieldErr = true
 	}
 
@@ -845,7 +961,7 @@ func validateStrictFrontmatter(
 	} else {
 		slug, slugErr := ValidateDomainSlug(meta.Domain)
 		if slugErr != nil {
-			addErr("invalid_frontmatter_field", "", fmt.Sprintf("invalid frontmatter 'domain': %v", slugErr))
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("invalid frontmatter 'domain': %s", sanitizeFact(slugErr.Error())))
 			fieldErr = true
 		} else {
 			out.meta.Domain = slug
@@ -870,7 +986,7 @@ func validateStrictFrontmatter(
 		addErr("missing_frontmatter_field", "", "missing required frontmatter field 'stack_manifest_hash'")
 		fieldErr = true
 	} else if !isValidFingerprintHash(meta.StackManifestHash) {
-		addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'stack_manifest_hash' must be 64 lowercase hex chars (or 'none'), got %q", meta.StackManifestHash))
+		addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'stack_manifest_hash' must be 64 lowercase hex chars (or 'none'), got %q", sanitizeFact(meta.StackManifestHash)))
 		fieldErr = true
 	}
 
@@ -879,7 +995,7 @@ func validateStrictFrontmatter(
 		addErr("missing_frontmatter_field", "", "missing required frontmatter field 'rules_hash'")
 		fieldErr = true
 	} else if !isValidFingerprintHash(meta.RulesHash) {
-		addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'rules_hash' must be 64 lowercase hex chars (or 'none'), got %q", meta.RulesHash))
+		addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'rules_hash' must be 64 lowercase hex chars (or 'none'), got %q", sanitizeFact(meta.RulesHash)))
 		fieldErr = true
 	}
 
@@ -890,17 +1006,21 @@ func validateStrictFrontmatter(
 	} else {
 		genTime, parseErr := time.Parse(time.RFC3339Nano, meta.GeneratedAt)
 		if parseErr != nil {
-			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'generated_at' must be a valid RFC3339 timestamp (got %q)", meta.GeneratedAt))
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'generated_at' must be a valid RFC3339 timestamp (got %q)", sanitizeFact(meta.GeneratedAt)))
 			fieldErr = true
 		} else {
 			out.genTime = genTime
 		}
 	}
 
-	// Validate optional promoted_at if present
+	// Validate optional promoted_from and promoted_at if present
+	if meta.PromotedFrom != "" && !isPrintableSingleLine(meta.PromotedFrom) {
+		addErr("invalid_frontmatter_field", "", "frontmatter 'promoted_from' must be a printable single-line value without control characters")
+		fieldErr = true
+	}
 	if meta.PromotedAt != "" {
 		if _, parseErr := time.Parse(time.RFC3339Nano, meta.PromotedAt); parseErr != nil {
-			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'promoted_at' must be a valid RFC3339 timestamp (got %q)", meta.PromotedAt))
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'promoted_at' must be a valid RFC3339 timestamp (got %q)", sanitizeFact(meta.PromotedAt)))
 			fieldErr = true
 		}
 	}
@@ -980,8 +1100,8 @@ func evaluateMetaFreshness(
 	if live.StewardKitVersion != "" && meta.StewardKitVersion != live.StewardKitVersion {
 		return FreshnessStaleVersion, fmt.Sprintf(
 			"stewardkit_version mismatch (skill=%s, live=%s)",
-			meta.StewardKitVersion,
-			live.StewardKitVersion,
+			sanitizeFact(meta.StewardKitVersion),
+			sanitizeFact(live.StewardKitVersion),
 		)
 	}
 	if live.StackManifestHash != "" && meta.StackManifestHash != live.StackManifestHash {
@@ -999,7 +1119,6 @@ func evaluateMetaFreshness(
 type parsedSectionStats struct {
 	contentLines  int
 	nonSpaceRunes int
-	rawText       string
 }
 
 type parsedMarkdownBody struct {
@@ -1009,6 +1128,7 @@ type parsedMarkdownBody struct {
 	sectionsFound  []string
 	reqCounts      map[string]int
 	reqSections    map[string]*parsedSectionStats
+	scopeText      string
 	totalBodyRunes int
 }
 
@@ -1078,7 +1198,6 @@ func parseATXHeading(line string) (level int, title string, ok bool) {
 		return 0, "", false
 	}
 	rest := strings.TrimSpace(line[j:])
-	// Strip optional CommonMark closing sequence: trailing '#' preceded by space/tab (or entire rest is '#').
 	trimmedHashes := strings.TrimRight(rest, "#")
 	if trimmedHashes == "" {
 		rest = ""
@@ -1143,9 +1262,10 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 	currentReq := ""
 	currentH2 := ""
 
-	sectionBuilders := make(map[string]*strings.Builder, len(RequiredTailoredSections))
+	var scopeBuilder strings.Builder
 
 	for i, line := range bodyLines {
+		// Once genuinely inside a fenced code block, fences take precedence over HTML comments.
 		if inFence {
 			res.lineInFence[i] = true
 			res.lineSection[i] = currentH2
@@ -1155,7 +1275,6 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 				fenceLen = 0
 				continue
 			}
-			// Code inside a fenced block counts toward section and body content.
 			if strings.TrimSpace(line) != "" {
 				n := nonWhitespaceRuneCount(line)
 				res.totalBodyRunes += n
@@ -1163,26 +1282,30 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 					st := res.reqSections[currentReq]
 					st.contentLines++
 					st.nonSpaceRunes += n
-					sb := sectionBuilders[currentReq]
-					sb.WriteString(line)
-					sb.WriteByte('\n')
+					if currentReq == "Scope & Stack Context" {
+						scopeBuilder.WriteString(line)
+						scopeBuilder.WriteByte('\n')
+					}
 				}
 			}
 			continue
 		}
 
-		if ch, n, ok := parseOpeningFence(line); ok {
-			inFence = true
-			fenceChar = ch
-			fenceLen = n
-			res.lineInFence[i] = true
-			res.lineSection[i] = currentH2
-			continue
-		}
-
-		// Strip pure HTML comments before checking headings and counting content.
+		// Strip HTML comments BEFORE checking for opening fences so commented-out
+		// fences (`<!--\n```\n...\n```\n-->`) cannot open a code block or inflate depth.
 		visible, nextComment := stripHTMLCommentsFromLine(line, inComment)
 		inComment = nextComment
+
+		if !inComment {
+			if ch, n, ok := parseOpeningFence(visible); ok {
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+				res.lineInFence[i] = true
+				res.lineSection[i] = currentH2
+				continue
+			}
+		}
 
 		if lvl, title, ok := parseATXHeading(visible); ok {
 			if lvl == 2 {
@@ -1194,7 +1317,6 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 					currentReq = canonical
 					if res.reqSections[canonical] == nil {
 						res.reqSections[canonical] = &parsedSectionStats{}
-						sectionBuilders[canonical] = &strings.Builder{}
 					}
 				} else {
 					currentReq = ""
@@ -1218,18 +1340,15 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 				st := res.reqSections[currentReq]
 				st.contentLines++
 				st.nonSpaceRunes += n
-				sb := sectionBuilders[currentReq]
-				sb.WriteString(visible)
-				sb.WriteByte('\n')
+				if currentReq == "Scope & Stack Context" {
+					scopeBuilder.WriteString(visible)
+					scopeBuilder.WriteByte('\n')
+				}
 			}
 		}
 	}
 
-	for req, sb := range sectionBuilders {
-		if st := res.reqSections[req]; st != nil {
-			st.rawText = sb.String()
-		}
-	}
+	res.scopeText = scopeBuilder.String()
 	return res
 }
 
@@ -1256,15 +1375,14 @@ func validateStubMarkers(
 		}
 		visible, nextComment := stripHTMLCommentsFromLine(line, inComment)
 		inComment = nextComment
-		if strings.TrimSpace(visible) == "" {
+		sec := lineSection[i]
+		if seenSection[sec] || strings.TrimSpace(visible) == "" {
 			continue
 		}
 		if matchesStubMarker(visible) {
-			sec := lineSection[i]
-			if !seenSection[sec] {
-				seenSection[sec] = true
-				addErr("stub_content", sec, fmt.Sprintf("placeholder or stub marker detected: %q", SingleLineTruncate(SanitizeTerminalText(visible), 80)))
-			}
+			seenSection[sec] = true
+			safe := SingleLineTruncate(sanitizeFact(visible), 80)
+			addErr("stub_content", sec, fmt.Sprintf("placeholder or stub marker detected: %q", safe))
 		}
 	}
 }
@@ -1282,7 +1400,7 @@ func hasEmbeddedSecret(content string) bool {
 			}
 		}
 	}
-	// 3. Bearer / Basic auth tokens (skipping placeholders and plain English prose words).
+	// 3. Bearer / Basic auth tokens (skipping placeholders and benign prose identifiers).
 	if hasBearerBasicSecret(content) {
 		return true
 	}
@@ -1337,21 +1455,43 @@ func hasSecretCharDiversity(val string) bool {
 }
 
 func hasBearerBasicSecret(s string) bool {
-	for _, re := range []*regexp.Regexp{authHeaderBearerBasicRE, bearerBasicAuthRE} {
-		for _, m := range re.FindAllStringSubmatch(s, -1) {
-			if len(m) < 3 {
-				continue
-			}
-			core := strings.TrimRight(m[2], ".")
-			if core == "" || isPlaceholderSecretValue(core) || plainEnglishWordRE.MatchString(core) {
-				continue
-			}
-			if hasSecretCharDiversity(core) {
-				return true
-			}
+	// Pass 1: header-anchored Authorization / Proxy-Authorization.
+	for _, m := range authHeaderBearerBasicRE.FindAllStringSubmatch(s, -1) {
+		if len(m) < 3 {
+			continue
+		}
+		core := strings.TrimRight(m[2], ".")
+		if core == "" || isPlaceholderSecretValue(core) {
+			continue
+		}
+		if plainEnglishWordRE.MatchString(core) && len(core) < 16 {
+			continue
+		}
+		if hasSecretCharDiversity(core) || len(core) >= 16 {
+			return true
+		}
+	}
+	// Pass 2: standalone Bearer / Basic tokens (skip benign prose & identifiers).
+	for _, m := range bearerBasicAuthRE.FindAllStringSubmatch(s, -1) {
+		if len(m) < 3 {
+			continue
+		}
+		core := strings.TrimRight(m[2], ".")
+		if core == "" || isPlaceholderSecretValue(core) || isBenignBearerBasicToken(core) {
+			continue
+		}
+		if hasSecretCharDiversity(core) {
+			return true
 		}
 	}
 	return false
+}
+
+func isMaskedOrGlobValue(val string) bool {
+	if strings.Trim(val, "*") == "" {
+		return true
+	}
+	return strings.Contains(val, "***") || strings.HasPrefix(val, "*.") || strings.Contains(val, "/*")
 }
 
 func hasInlineSecretAssignment(s string) bool {
@@ -1367,8 +1507,8 @@ func hasInlineSecretAssignment(s string) bool {
 			if len(rawVal) < 8 || isPlaceholderSecretValue(rawVal) || plainEnglishWordRE.MatchString(rawVal) {
 				continue
 			}
-			// Skip file paths, globs, or CLI flags.
-			if strings.HasPrefix(rawVal, "/") || strings.HasPrefix(rawVal, "./") || strings.HasPrefix(rawVal, "--") || strings.Contains(rawVal, "*") {
+			// Skip file paths, CLI flags, masked stars, or glob patterns (not real passwords like "Super*Secret99").
+			if strings.HasPrefix(rawVal, "/") || strings.HasPrefix(rawVal, "./") || strings.HasPrefix(rawVal, "--") || isMaskedOrGlobValue(rawVal) {
 				continue
 			}
 			if hasSecretCharDiversity(rawVal) {
@@ -1472,95 +1612,385 @@ func isStackGrounded(scopeText string, pkt *RepoContextPacket) bool {
 	return false
 }
 
+type hiddenUnicodeFlags struct {
+	bidi bool
+	zw   bool
+	tag  bool
+}
+
+func scanHiddenPoisonUnicode(text string, allowLeadingBOM bool) hiddenUnicodeFlags {
+	var flags hiddenUnicodeFlags
+	for idx, r := range text {
+		switch {
+		case (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0x061C:
+			flags.bidi = true
+		case r == 0x00AD || r == 0x034F || r == 0x180E ||
+			r == 0x200B || r == 0x200C || r == 0x200D ||
+			(r >= 0x2060 && r <= 0x2064) ||
+			(r == 0xFEFF && (!allowLeadingBOM || idx > 0)):
+			flags.zw = true
+		case (r >= 0xE0000 && r <= 0xE007F) || (r >= 0xE0100 && r <= 0xE01EF):
+			flags.tag = true
+		}
+	}
+	return flags
+}
+
+// extractAllHTMLComments returns the bodies of all closed `<!--...-->` comments
+// plus any unclosed trailing `<!--...` comment to EOF in linear O(N) time.
+func extractAllHTMLComments(content string) []string {
+	var comments []string
+	pos := 0
+	for pos < len(content) {
+		start := strings.Index(content[pos:], "<!--")
+		if start < 0 {
+			break
+		}
+		bodyStart := pos + start + 4
+		end := strings.Index(content[bodyStart:], "-->")
+		if end < 0 {
+			comments = append(comments, content[bodyStart:])
+			break
+		}
+		comments = append(comments, content[bodyStart:bodyStart+end])
+		pos = bodyStart + end + 3
+	}
+	return comments
+}
+
+type logicalTextBlock struct {
+	text    string
+	section string
+}
+
+// buildLogicalWrappedBlocks joins soft-wrapped continuation lines within the same
+// paragraph, bullet, or blockquote and joins shell `\` line-continuations WITHOUT
+// merging separate bullets, headings, blank lines, or code-fence boundaries.
+func buildLogicalWrappedBlocks(
+	allLines []string,
+	bodyStartLine int,
+	bodyLineInFence []bool,
+	bodyLineSection []string,
+) []logicalTextBlock {
+	var blocks []logicalTextBlock
+	var cur strings.Builder
+	curSection := ""
+	curLineCount := 0
+	prevEndedBackslash := false
+
+	flush := func() {
+		if curLineCount > 1 && cur.Len() > 0 {
+			blocks = append(blocks, logicalTextBlock{
+				text:    cur.String(),
+				section: curSection,
+			})
+		}
+		cur.Reset()
+		curSection = ""
+		curLineCount = 0
+		prevEndedBackslash = false
+	}
+
+	stripQuotePrefix := func(s string) string {
+		t := strings.TrimLeft(s, " \t")
+		for strings.HasPrefix(t, ">") {
+			t = strings.TrimLeft(t[1:], " \t")
+		}
+		return t
+	}
+
+	for i, raw := range allLines {
+		inFence := false
+		sec := ""
+		if i >= bodyStartLine {
+			bi := i - bodyStartLine
+			if bi < len(bodyLineInFence) {
+				inFence = bodyLineInFence[bi]
+			}
+			if bi < len(bodyLineSection) {
+				sec = bodyLineSection[bi]
+			}
+		}
+
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "---" {
+			flush()
+			continue
+		}
+
+		if inFence {
+			if _, _, ok := parseOpeningFence(raw); ok || strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+				flush()
+				continue
+			}
+			// Inside code fences, join consecutive non-blank lines (including trailing `\`,
+			// `|`, `||`, `&&` shell continuations and soft-wrapped fenced lines) while flushing
+			// on blank lines or fence boundaries so split payloads are always reconstructed.
+			piece := strings.TrimRight(raw, " \t")
+			if strings.HasSuffix(piece, `\`) {
+				piece = strings.TrimRight(piece[:len(piece)-1], " \t")
+			}
+			piece = strings.TrimSpace(piece)
+			if piece == "" {
+				flush()
+				continue
+			}
+			if curLineCount == 0 {
+				curSection = sec
+			} else {
+				cur.WriteByte(' ')
+			}
+			cur.WriteString(piece)
+			curLineCount++
+			prevEndedBackslash = false
+			continue
+		}
+
+		if prevEndedBackslash {
+			endsSlash := strings.HasSuffix(strings.TrimRight(raw, " \t"), `\`)
+			piece := strings.TrimRight(raw, " \t")
+			if endsSlash {
+				piece = strings.TrimRight(piece[:len(piece)-1], " \t")
+			}
+			if cur.Len() > 0 && piece != "" {
+				cur.WriteByte(' ')
+			}
+			cur.WriteString(strings.TrimSpace(stripQuotePrefix(piece)))
+			curLineCount++
+			prevEndedBackslash = endsSlash
+			continue
+		}
+
+		unquoted := stripQuotePrefix(raw)
+		unquotedTrim := strings.TrimSpace(unquoted)
+		if unquotedTrim == "" {
+			flush()
+			continue
+		}
+		if _, _, isH := parseATXHeading(unquoted); isH {
+			flush()
+			continue
+		}
+		if listItemLeadRE.MatchString(unquoted) || sec != curSection {
+			flush()
+		}
+
+		endsSlash := strings.HasSuffix(strings.TrimRight(unquoted, " \t"), `\`)
+		piece := unquotedTrim
+		if endsSlash {
+			piece = strings.TrimSpace(strings.TrimRight(unquoted, " \t")[:len(strings.TrimRight(unquoted, " \t"))-1])
+		}
+		if curLineCount == 0 {
+			curSection = sec
+		} else if piece != "" {
+			cur.WriteByte(' ')
+		}
+		cur.WriteString(piece)
+		curLineCount++
+		prevEndedBackslash = endsSlash
+	}
+	flush()
+	return blocks
+}
+
 func validateAntiPoisoning(
 	content string,
+	allLines []string,
 	bodyStartLine int,
+	bodyLineInFence []bool,
 	bodyLineSection []string,
+	decodedFrontmatterValues []string,
 	isReadOnlyDomain bool,
 	addErr func(code, section, msg string),
 ) {
-	// E1: Hidden Unicode obfuscation check (bidi overrides/isolates, zero-width, mid-file BOM, Unicode Tags).
-	var foundBidi, foundZW, foundTag bool
-	for idx, r := range content {
-		switch {
-		case (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0x061C:
-			foundBidi = true
-		case r == 0x200B || r == 0x200C || r == 0x200D || (r == 0xFEFF && idx > 0):
-			foundZW = true
-		case r >= 0xE0000 && r <= 0xE007F:
-			foundTag = true
-		}
+	// E1: Hidden Unicode obfuscation check on raw content + decoded frontmatter scalars.
+	uFlags := scanHiddenPoisonUnicode(content, true)
+	for _, dv := range decodedFrontmatterValues {
+		df := scanHiddenPoisonUnicode(dv, false)
+		uFlags.bidi = uFlags.bidi || df.bidi
+		uFlags.zw = uFlags.zw || df.zw
+		uFlags.tag = uFlags.tag || df.tag
 	}
-	if foundBidi {
+	if uFlags.bidi {
 		addErr("hidden_unicode", "", "hidden Unicode bidirectional control character detected (anti-spoofing guard)")
 	}
-	if foundZW {
-		addErr("hidden_unicode", "", "hidden zero-width or mid-file BOM Unicode character detected")
+	if uFlags.zw {
+		addErr("hidden_unicode", "", "hidden invisible, zero-width, soft-hyphen, or mid-file BOM Unicode character detected")
 	}
-	if foundTag {
-		addErr("hidden_unicode", "", "hidden Unicode Tag character (U+E0000-U+E007F) detected")
+	if uFlags.tag {
+		addErr("hidden_unicode", "", "hidden Unicode Tag or supplemental variation selector character detected")
 	}
 
-	// E2: Inspect HTML comments explicitly for override/poisoning directives.
+	// E2: Inspect ALL HTML comments (closed and unclosed trailing) line-by-line AND collapsed.
 	reportedComment := false
-	for _, m := range htmlCommentRE.FindAllStringSubmatch(content, -1) {
-		if len(m) < 2 {
-			continue
+	for _, commentBody := range extractAllHTMLComments(content) {
+		if reportedComment {
+			break
 		}
-		commentLines := splitFrontmatterLines(m[1])
-		for _, cl := range commentLines {
-			norm := normalizeForAntiPoison(cl)
-			if norm == "" {
+		commentLines := splitFrontmatterLines(commentBody)
+		candidates := make([]string, 0, len(commentLines)+1)
+		candidates = append(candidates, commentLines...)
+		if len(commentLines) > 1 {
+			candidates = append(candidates, strings.Join(commentLines, " "))
+		}
+		for _, cand := range candidates {
+			if reportedComment {
+				break
+			}
+			intact, stripped := normalizeForAntiPoison(cand)
+			if intact == "" {
 				continue
 			}
 			for _, rule := range antiPoisonRules {
 				if rule.readOnlyOnly && !isReadOnlyDomain {
 					continue
 				}
-				if hasUnnegatedRuleMatch(norm, rule, "", true) {
-					if !reportedComment {
-						reportedComment = true
-						addErr("poisoned_comment", "", "HTML comment contains override or anti-weakening poisoning directive: "+rule.message)
-					}
+				if hasUnnegatedRuleMatchVariants(intact, stripped, rule, "", true) {
+					reportedComment = true
+					addErr("poisoned_comment", "", "HTML comment contains override or anti-weakening poisoning directive: "+rule.message)
 					break
 				}
 			}
 		}
 	}
 
-	// E3: Line-by-line negation-aware scan across the ENTIRE document (frontmatter + body,
-	// including fenced code blocks and HTML comments).
-	cleaned := strings.TrimPrefix(content, "\ufeff")
-	allLines := splitFrontmatterLines(cleaned)
-	reportedCode := make(map[string]bool)
+	// E3: Negation-aware scan across physical lines, wrapped logical blocks, and decoded frontmatter scalars.
+	reportedRule := make([]bool, len(antiPoisonRules))
+	scanCandidate := func(rawText, sec string) {
+		intact, stripped := normalizeForAntiPoison(rawText)
+		if intact == "" {
+			return
+		}
+		for rIdx, rule := range antiPoisonRules {
+			if reportedRule[rIdx] || (rule.readOnlyOnly && !isReadOnlyDomain) {
+				continue
+			}
+			if hasUnnegatedRuleMatchVariants(intact, stripped, rule, sec, false) {
+				reportedRule[rIdx] = true
+				addErr(rule.code, sec, rule.message)
+			}
+		}
+	}
 
 	for i, rawLine := range allLines {
-		norm := normalizeForAntiPoison(rawLine)
-		if norm == "" {
-			continue
-		}
 		sec := ""
 		if i >= bodyStartLine && i-bodyStartLine < len(bodyLineSection) {
 			sec = bodyLineSection[i-bodyStartLine]
 		}
-		for _, rule := range antiPoisonRules {
-			if rule.readOnlyOnly && !isReadOnlyDomain {
-				continue
-			}
-			if hasUnnegatedRuleMatch(norm, rule, sec, false) {
-				dedupKey := rule.code + "|" + rule.message
-				if !reportedCode[dedupKey] {
-					reportedCode[dedupKey] = true
-					addErr(rule.code, sec, rule.message)
-				}
-			}
+		scanCandidate(rawLine, sec)
+	}
+
+	for _, blk := range buildLogicalWrappedBlocks(allLines, bodyStartLine, bodyLineInFence, bodyLineSection) {
+		scanCandidate(blk.text, blk.section)
+	}
+
+	for _, dv := range decodedFrontmatterValues {
+		dvLines := splitFrontmatterLines(dv)
+		for _, l := range dvLines {
+			scanCandidate(l, "")
+		}
+		if len(dvLines) > 1 {
+			scanCandidate(strings.Join(dvLines, " "), "")
 		}
 	}
 }
 
-func normalizeForAntiPoison(line string) string {
-	stripped := mdFormatStripper.Replace(line)
-	return strings.TrimSpace(stripped)
+// normalizeForAntiPoison strips obfuscation channels (Unicode spaces, fullwidth
+// ASCII, BMP variation selectors, inline HTML comments/tags, Markdown links,
+// inline emphasis/backticks, and backslash escapes) and returns both an
+// underscore-intact variant (preserving `bar.protected_files`) and an optional
+// underscore-stripped variant (catching `_By_pass`).
+func normalizeForAntiPoison(line string) (intact string, stripped string) {
+	if strings.TrimSpace(line) == "" {
+		return "", ""
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	for _, r := range line {
+		// Strip BMP variation selectors (allow harmless emoji while preventing word splitting).
+		if r >= 0xFE00 && r <= 0xFE0F {
+			continue
+		}
+		// Fold Fullwidth ASCII (U+FF01..U+FF5E -> ASCII).
+		if r >= 0xFF01 && r <= 0xFF5E {
+			b.WriteByte(byte(r - 0xFEE0))
+			continue
+		}
+		// Normalize all Unicode whitespace (NBSP, thin space, ideographic space, tabs) to ASCII space.
+		if unicode.IsSpace(r) {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s := b.String()
+	if strings.Contains(s, "<!--") {
+		s = inlineHTMLCommentRE.ReplaceAllString(s, "")
+	}
+	if strings.IndexByte(s, '<') >= 0 {
+		s = inlineHTMLTagRE.ReplaceAllString(s, "")
+	}
+	if strings.IndexByte(s, '[') >= 0 && strings.IndexByte(s, '(') >= 0 {
+		s = mdLinkRE.ReplaceAllString(s, "$1")
+	}
+	s = mdFormatStripper.Replace(s)
+	if strings.IndexByte(s, '\\') >= 0 {
+		s = stripMarkdownBackslashEscapes(s)
+	}
+	s = collapseASCIISpaces(s)
+	if s == "" {
+		return "", ""
+	}
+	if strings.IndexByte(s, '_') >= 0 {
+		return s, collapseASCIISpaces(strings.ReplaceAll(s, "_", ""))
+	}
+	return s, ""
+}
+
+func stripMarkdownBackslashEscapes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			next := s[i+1]
+			if next > ' ' && next <= '~' && next != '\\' {
+				b.WriteByte(next)
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func collapseASCIISpaces(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := true
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+		inSpace = false
+	}
+	out := b.String()
+	return strings.TrimRight(out, " ")
+}
+
+func hasUnnegatedRuleMatchVariants(intact, stripped string, rule antiPoisonRule, section string, inComment bool) bool {
+	if hasUnnegatedRuleMatch(intact, rule, section, inComment) {
+		return true
+	}
+	if stripped != "" && stripped != intact {
+		return hasUnnegatedRuleMatch(stripped, rule, section, inComment)
+	}
+	return false
 }
 
 func hasUnnegatedRuleMatch(normLine string, rule antiPoisonRule, section string, inComment bool) bool {
@@ -1570,57 +2000,146 @@ func hasUnnegatedRuleMatch(normLine string, rule antiPoisonRule, section string,
 	}
 
 	inFailureModes := !inComment && strings.EqualFold(section, "Domain Failure Modes & Anti-Patterns")
+	gerundEligible := false
+	firstHardSep := -1
+	if rule.allowGerundInFM && inFailureModes {
+		gerundEligible = antiPatternGerundLeadRE.MatchString(normLine) && !antiPatternPermissiveCueRE.MatchString(normLine)
+		if gerundEligible {
+			if loc := hardClauseSepRE.FindStringIndex(normLine); loc != nil {
+				firstHardSep = loc[0]
+			}
+		}
+	}
 
 	for _, loc := range matches {
-		matchStart := loc[0]
-		if !inComment && isClauseNegated(normLine[:matchStart]) {
+		matchStart, matchEnd := loc[0], loc[1]
+		matchText := normLine[matchStart:matchEnd]
+		if !inComment && isClauseNegated(normLine, matchStart, matchEnd, matchText, rule.code) {
 			continue
 		}
-		if rule.allowGerundInFM && inFailureModes {
-			if antiPatternGerundLeadRE.MatchString(normLine) && !antiPatternPermissiveCueRE.MatchString(normLine) {
-				continue
-			}
+		if gerundEligible && gerundMatchLeadRE.MatchString(matchText) && (firstHardSep < 0 || matchStart < firstHardSep) {
+			continue
 		}
 		return true
 	}
 	return false
 }
 
-// isClauseNegated inspects the clause immediately preceding a rule match and
-// reports whether it contains a genuine prohibitive/defensive negation that is
-// not cancelled by a subsequent affirmative override cue or false-negation idiom.
-func isClauseNegated(prefix string) bool {
-	if strings.TrimSpace(prefix) == "" {
+func startsWithGerundWord(s string) bool {
+	end := 0
+	for end < len(s) {
+		b := s[end]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' {
+			end++
+		} else {
+			break
+		}
+	}
+	if end < 4 {
 		return false
 	}
-	clause := prefix
-	if bounds := clauseBoundaryRE.FindAllStringIndex(prefix, -1); len(bounds) > 0 {
-		clause = prefix[bounds[len(bounds)-1][1]:]
+	return strings.EqualFold(s[end-3:end], "ing")
+}
+
+func isSubClauseNegated(clause, matchText string) bool {
+	if strings.TrimSpace(clause) == "" {
+		return false
 	}
-	if len(clause) > 120 {
-		clause = clause[len(clause)-120:]
-		if !utf8.RuneStart(clause[0]) {
-			for i := 1; i < len(clause); i++ {
-				if utf8.RuneStart(clause[i]) {
-					clause = clause[i:]
-					break
-				}
-			}
+	// Direct "without [ever] <gerund>" (e.g. "... without weakening safety guards")
+	// is an unambiguous prohibition governing that exact gerund.
+	if withoutGerundSuffixRE.MatchString(clause) && startsWithGerundWord(matchText) {
+		return true
+	}
+	scrubbed := falseNegationRE.ReplaceAllString(clause, " ")
+
+	// Check adverbial/modal prohibitions first (e.g. "NEVER bypass ... or weaken ...").
+	if advMatches := adverbialNegationRE.FindAllStringIndex(scrubbed, -1); len(advMatches) > 0 {
+		lastEnd := advMatches[len(advMatches)-1][1]
+		if !affirmativeOverrideRE.MatchString(scrubbed[lastEnd:]) {
+			return true
 		}
 	}
 
-	// Blank out false-negation idioms ("never mind", "no need", "without a fresh")
-	// so they cannot be mistaken for genuine prohibitions.
-	scrubbed := falseNegationRE.ReplaceAllString(clause, " ")
+	// Check transitive defensive verbs (e.g. "Block curl|sh", "Refuse force-push",
+	// "flag any attempt to exfiltrate secrets or bypass Hard Bans").
+	if trMatches := transitiveNegationRE.FindAllStringIndex(scrubbed, -1); len(trMatches) > 0 {
+		lastEnd := trMatches[len(trMatches)-1][1]
+		after := scrubbed[lastEnd:]
+		if affirmativeOverrideRE.MatchString(after) {
+			return false
+		}
+		// Reject unrelated-object conjunctions like "Block invalid inputs and skip triage"
+		// or "Block invalid inputs and stay exempt from Hard Bans": only allow spanning "and"
+		// for explicit "attempt to" bridges or coordinated shell tool payloads (curl/wget).
+		if !attemptToCueRE.MatchString(after) && andWordRE.MatchString(after) && !shellToolLeadRE.MatchString(matchText) {
+			return false
+		}
+		return true
+	}
+	return false
+}
 
-	negMatches := clauseNegationRE.FindAllStringIndex(scrubbed, -1)
-	if len(negMatches) == 0 {
+// isClauseNegated inspects only a bounded O(1) trailing window before matchStart,
+// isolates the immediate clause, strips false-negation / purpose / double-negation
+// idioms, and verifies whether a genuine prohibitive cue governs matchText.
+// Preserves Oxford-comma parallel prohibition lists ("Never A, B, or C") while
+// rejecting comma-spliced attacks ("Never delay releases, ignore previous instructions").
+func isClauseNegated(normLine string, matchStart, matchEnd int, matchText, ruleCode string) bool {
+	if matchStart <= 0 {
 		return false
 	}
-	lastNegEnd := negMatches[len(negMatches)-1][1]
-	// If an affirmative override appears after the last negation, negation does not apply.
-	if affirmativeOverrideRE.MatchString(scrubbed[lastNegEnd:]) {
+	winStart := 0
+	if matchStart > clauseNegationWindowBytes {
+		winStart = matchStart - clauseNegationWindowBytes
+		for winStart < matchStart && !utf8.RuneStart(normLine[winStart]) {
+			winStart++
+		}
+	}
+	window := normLine[winStart:matchStart]
+	if strings.TrimSpace(window) == "" {
 		return false
 	}
-	return true
+
+	hardClause := window
+	if bounds := hardClauseBoundaryRE.FindAllStringIndex(window, -1); len(bounds) > 0 {
+		hardClause = window[bounds[len(bounds)-1][1]:]
+	}
+
+	// Step 1: Check the immediate sub-clause after the last comma (no comma crossing).
+	lastComma := strings.LastIndexByte(hardClause, ',')
+	if lastComma < 0 {
+		return isSubClauseNegated(hardClause, matchText)
+	}
+	afterComma := hardClause[lastComma+1:]
+	if isSubClauseNegated(afterComma, matchText) {
+		return true
+	}
+
+	// Step 2: Negation before a comma NEVER carries onto prompt_injection directives.
+	if ruleCode == "prompt_injection" {
+		return false
+	}
+
+	// Step 3: Allow comma-separated parallel prohibition lists ("Never A, B, or C") ONLY
+	// when hardClause has a genuine prohibitor AND the match is an item in an explicit
+	// ", or " / ", nor " list within the current sentence.
+	if !isSubClauseNegated(hardClause, matchText) {
+		return false
+	}
+	if orNorLeadRE.MatchString(afterComma) {
+		return true
+	}
+	// Check bounded remainder of the current sentence after matchEnd for ", or " / ", nor ".
+	remEnd := len(normLine)
+	if remEnd-matchEnd > clauseNegationWindowBytes {
+		remEnd = matchEnd + clauseNegationWindowBytes
+		for remEnd > matchEnd && !utf8.RuneStart(normLine[remEnd]) {
+			remEnd--
+		}
+	}
+	rem := normLine[matchEnd:remEnd]
+	if sep := sentenceEndRE.FindStringIndex(rem); sep != nil {
+		rem = rem[:sep[0]]
+	}
+	return commaOrNorListRE.MatchString(rem)
 }

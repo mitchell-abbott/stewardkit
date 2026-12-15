@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -124,10 +126,14 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 
 			writtenPath := ""
 			if cmd.Flags().Changed("out") {
-				if strings.TrimSpace(outFlag) == "" {
+				trimmedOut := strings.TrimSpace(outFlag)
+				if trimmedOut == "" {
 					return a.emitError("skills tailor-brief", &skills.SkillsError{Msg: "--out path must be non-empty"}, asJSON)
 				}
-				expandedOut, expErr := config.ExpandUser(outFlag)
+				if strings.HasSuffix(trimmedOut, "/") || (runtime.GOOS == "windows" && strings.HasSuffix(trimmedOut, `\`)) {
+					return a.emitError("skills tailor-brief", &skills.SkillsError{Msg: fmt.Sprintf("output path must not end with a path separator: %s", outFlag)}, asJSON)
+				}
+				expandedOut, expErr := config.ExpandUser(trimmedOut)
 				if expErr != nil {
 					return a.emitError("skills tailor-brief", expErr, asJSON)
 				}
@@ -325,6 +331,9 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 			if err != nil {
 				return a.emitError("skills promote", err, asJSON)
 			}
+			if err := verifyCLIRepoDir(repo, repoFlag); err != nil {
+				return a.emitError("skills promote", err, asJSON)
+			}
 			homeDir, err := resolveHomeFlag(homeFlag)
 			if err != nil {
 				return a.emitError("skills promote", err, asJSON)
@@ -341,7 +350,10 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 			var selectedHarnesses []string
 			if cmd.Flags().Changed("harness") || cmd.Flags().Changed("harnesses") {
 				combined := append(slices.Clone(harnessFlags), harnessesFlags...)
-				selectedHarnesses = flattenCSV(combined)
+				selectedHarnesses, err = parseStrictHarnessFlags(combined)
+				if err != nil {
+					return a.emitError("skills promote", err, asJSON)
+				}
 			}
 
 			promoteOpts := skills.PromoteTailoredOptions{
@@ -590,6 +602,9 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 		if err != nil {
 			return a.emitError("skills cache clear", err, asJSON)
 		}
+		if err := verifyCLIRepoDir(repo, repoFlag); err != nil {
+			return a.emitError("skills cache clear", err, asJSON)
+		}
 		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{})
 		if err != nil {
 			return a.emitError("skills cache clear", err, asJSON)
@@ -712,6 +727,20 @@ func formatPromoteActionLabel(status string) string {
 	}
 }
 
+func verifyCLIRepoDir(resolvedRepo, rawArg string) error {
+	info, err := os.Stat(resolvedRepo)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &skills.SkillsError{Msg: fmt.Sprintf("repository directory does not exist: %s", rawArg)}
+		}
+		return &skills.SkillsError{Msg: fmt.Sprintf("unable to inspect repository directory %s: %v", rawArg, err), Err: err}
+	}
+	if !info.IsDir() {
+		return &skills.SkillsError{Msg: fmt.Sprintf("repository path is not a directory: %s", resolvedRepo)}
+	}
+	return nil
+}
+
 func isPromoteFilePathArg(arg string) bool {
 	if strings.ContainsAny(arg, `/\`) {
 		return true
@@ -719,14 +748,8 @@ func isPromoteFilePathArg(arg string) bool {
 	if strings.HasPrefix(arg, ".") || strings.HasPrefix(arg, "~") {
 		return true
 	}
-	if strings.HasSuffix(strings.ToLower(arg), ".md") {
+	if len(arg) >= 2 && ((arg[0] >= 'A' && arg[0] <= 'Z') || (arg[0] >= 'a' && arg[0] <= 'z')) && arg[1] == ':' {
 		return true
 	}
-	if info, err := os.Lstat(arg); err == nil {
-		if info.Mode().IsRegular() || fsutil.IsInfoSymlinkOrJunction(info) {
-			return true
-		}
-	}
-	_, err := skills.ValidateDomainSlug(arg)
-	return err != nil
+	return strings.HasSuffix(strings.ToLower(arg), ".md")
 }

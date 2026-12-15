@@ -1096,7 +1096,36 @@ func ClearTailoredCache(opts TailorStoreOptions) (*TailorCacheCleanResult, error
 	return cleanTailoredCache(opts, nil, true)
 }
 
+func verifyExistingRepoDir(repoRoot string) error {
+	trimmed := strings.TrimSpace(repoRoot)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return newSkillsError("repository root must be a non-empty valid path")
+	}
+	expanded, err := config.ExpandUser(trimmed)
+	if err != nil {
+		return wrapSkillsError(err, "unable to expand repository root %q: %v", repoRoot, err)
+	}
+	resolved, err := fsutil.ResolveDirStrictCycles(expanded)
+	if err != nil {
+		return wrapSkillsError(err, "unable to resolve repository directory %q: %v", repoRoot, err)
+	}
+	info, statErr := os.Stat(resolved)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return newSkillsError("repository directory does not exist: %s", repoRoot)
+		}
+		return wrapSkillsError(statErr, "unable to inspect repository directory %q: %v", repoRoot, statErr)
+	}
+	if !info.IsDir() {
+		return newSkillsError("repository path is not a directory: %s", resolved)
+	}
+	return nil
+}
+
 func cleanTailoredCache(opts TailorStoreOptions, live *TailorFingerprint, clearAll bool) (*TailorCacheCleanResult, error) {
+	if err := verifyExistingRepoDir(opts.RepoRoot); err != nil {
+		return nil, err
+	}
 	cacheOpts := opts
 	cacheOpts.StorageOverride = string(TailoredStorageCache)
 	cacheDir, _, err := ResolveTailoredStoreDir(cacheOpts)
@@ -1219,6 +1248,25 @@ func cleanTailoredCache(opts TailorStoreOptions, live *TailorFingerprint, clearA
 func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, error) {
 	if opts.Store.Config != nil && opts.Store.Config.Mode == config.ModeExcluded {
 		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if strings.TrimSpace(opts.Store.RepoRoot) != "" {
+		if err := verifyExistingRepoDir(opts.Store.RepoRoot); err != nil {
+			return nil, err
+		}
+		if opts.Store.Config == nil {
+			loaded, loadErr := config.Load(context.Background(), opts.Store.RepoRoot, config.LoadOptions{
+				HomeDir:  opts.HomeDir,
+				Env:      opts.Env,
+				Platform: opts.Platform,
+			})
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			opts.Store.Config = loaded
+		}
+		if opts.Store.Config != nil && opts.Store.Config.Mode == config.ModeExcluded {
+			return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+		}
 	}
 	target := strings.ToLower(strings.TrimSpace(opts.Target))
 	if target != "global" && target != "repo" {
@@ -1597,7 +1645,7 @@ func loadPromotionSource(
 }
 
 func selectPromoteHarnesses(opts PromoteTailoredOptions, resolveOpts config.ResolveOptions) ([]string, error) {
-	if len(opts.Harnesses) > 0 {
+	if opts.Harnesses != nil {
 		return normalizeSelectedHarnesses(opts.Harnesses)
 	}
 	if opts.Store.Config != nil && len(opts.Store.Config.Harnesses) > 0 {
@@ -1693,7 +1741,7 @@ func stampPromotedFrontmatter(content, promotedFrom, promotedAt string) (string,
 		if !isIndented {
 			if colon := strings.IndexByte(raw, ':'); colon > 0 {
 				key := strings.TrimSpace(raw[:colon])
-				if key == "promoted_from" {
+				if strings.EqualFold(key, "promoted_from") {
 					if !replacedFrom {
 						fmLines = append(fmLines, fromLine)
 						replacedFrom = true
@@ -1701,7 +1749,7 @@ func stampPromotedFrontmatter(content, promotedFrom, promotedAt string) (string,
 					skipContinuation = true
 					continue
 				}
-				if key == "promoted_at" {
+				if strings.EqualFold(key, "promoted_at") {
 					if !replacedAt {
 						fmLines = append(fmLines, atLine)
 						replacedAt = true

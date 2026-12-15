@@ -61,7 +61,10 @@ func (a *App) newSkillsListCommand() *cobra.Command {
 
 			var harnesses []string
 			if cmd.Flags().Changed("harness") {
-				harnesses = flattenCSV(harnessFlags)
+				harnesses, err = parseStrictHarnessFlags(harnessFlags)
+				if err != nil {
+					return a.emitError("skills list", err, asJSON)
+				}
 			}
 
 			inventory, err := skills.DiscoverSkills(cmd.Context(), skills.DiscoverOptions{
@@ -185,7 +188,10 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 
 			var harnesses []string
 			if cmd.Flags().Changed("harness") {
-				harnesses = flattenCSV(harnessFlags)
+				harnesses, err = parseStrictHarnessFlags(harnessFlags)
+				if err != nil {
+					return a.emitError("skills match", err, asJSON)
+				}
 			}
 
 			if fromDiff {
@@ -336,4 +342,21 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output ranked matches as JSON.")
 	return cmd
+}
+
+func parseStrictHarnessFlags(rawValues []string) ([]string, error) {
+	out := make([]string, 0, len(rawValues))
+	for _, item := range rawValues {
+		for _, part := range strings.Split(item, ",") {
+			cleaned := strings.TrimSpace(part)
+			if cleaned == "" {
+				return nil, &skills.SkillsError{Msg: "harness ID must be non-empty"}
+			}
+			out = append(out, cleaned)
+		}
+	}
+	if len(out) == 0 {
+		return nil, &skills.SkillsError{Msg: "at least one harness must be specified"}
+	}
+	return out, nil
 }

@@ -616,3 +616,95 @@ func TestSkillsCacheCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillsTailorRound2CLIRegressions(t *testing.T) {
+	home := isolateUserConfigHome(t)
+	projRepo := setupProjectGoRepo(t, false)
+	cacheBase := t.TempDir()
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+
+	validDoc := makeCLITailoredSkillDoc("backend", version.Version, strings.Repeat("a", 64), strings.Repeat("b", 64), nowStr)
+	projCfg, err := config.Load(context.Background(), projRepo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	projStore := skills.TailorStoreOptions{
+		RepoRoot:         projRepo,
+		Config:           projCfg,
+		CacheDirOverride: cacheBase,
+	}
+	if _, err := skills.WriteTailoredSkill(projStore, "backend", validDoc); err != nil {
+		t.Fatal(err)
+	}
+
+	// F8: Trailing separator rejected before tilde expansion on --out and validate.
+	homeSkill := filepath.Join(home, "valid-skill.md")
+	if err := os.WriteFile(homeSkill, []byte(validDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runCLI(t, nil, "skills", "tailor-brief", "--domain", "backend", "--repo", projRepo, "--out", "~/newdir/"); code == 0 {
+		t.Fatal("expected tailor-brief --out ~/newdir/ to fail closed")
+	}
+	if code, _, _ := runCLI(t, nil, "skills", "validate", "~/valid-skill.md/", "--no-repo"); code == 0 {
+		t.Fatal("expected validate ~/valid-skill.md/ to fail closed")
+	}
+
+	// F9: Empty --harness "" / --harnesses ",,," fail closed across promote, list, and match.
+	emptyHarnessCmds := [][]string{
+		{"skills", "promote", "backend", "--repo", projRepo, "--cache-dir", cacheBase, "--home", home, "--harness", ""},
+		{"skills", "promote", "backend", "--repo", projRepo, "--cache-dir", cacheBase, "--home", home, "--harnesses", ",,,"},
+		{"skills", "promote", "backend", "--repo", projRepo, "--cache-dir", cacheBase, "--home", home, "--harness", "claude,"},
+		{"skills", "list", projRepo, "--home", home, "--harness", ""},
+		{"skills", "match", "backend", "--repo", projRepo, "--home", home, "--harness", ",,,"},
+	}
+	for _, args := range emptyHarnessCmds {
+		if code, _, _ := runCLI(t, nil, args...); code == 0 {
+			t.Errorf("%v should fail closed on empty harness value", args)
+		}
+	}
+
+	// F10: Nonexistent --repo fails closed in skills cache clear and skills promote.
+	missingRepo := filepath.Join(t.TempDir(), "does-not-exist-repo")
+	if code, _, _ := runCLI(t, nil, "skills", "cache", "clear", "--repo", missingRepo, "--cache-dir", cacheBase, "--json"); code == 0 {
+		t.Fatal("expected skills cache clear on nonexistent --repo to fail closed")
+	}
+	if code, _, _ := runCLI(t, nil, "skills", "promote", homeSkill, "--repo", missingRepo, "--to", "global", "--home", home, "--harness", "claude", "--json"); code == 0 {
+		t.Fatal("expected skills promote on nonexistent --repo to fail closed")
+	}
+
+	// F11: CWD file named "backend" must NOT shadow domain promote, and invalid/reserved slugs report domain errors.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwdTmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwdTmp, "backend"), []byte("NOT A SKILL"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(cwdTmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	code, dryJSON, errOut := runCLI(t, nil,
+		"skills", "promote", "backend",
+		"--to", "global",
+		"--repo", projRepo,
+		"--cache-dir", cacheBase,
+		"--home", home,
+		"--harness", "claude",
+		"--dry-run",
+		"--json",
+	)
+	if code != 0 || !strings.Contains(dryJSON, `"domain": "backend"`) {
+		t.Fatalf("CWD file named 'backend' must not hijack domain promote: code=%d out=%s err=%s", code, dryJSON, errOut)
+	}
+
+	// Bare invalid/reserved slugs route to ValidateDomainSlug (not file-not-found).
+	for _, badSlug := range []string{"steward-sweep", "Bad_Domain"} {
+		c, out, _ := runCLI(t, nil, "skills", "promote", badSlug, "--repo", projRepo, "--home", home, "--json")
+		if c == 0 || !strings.Contains(out, "invalid domain slug") {
+			t.Errorf("promote %q: expected invalid domain slug error, got code=%d out=%s", badSlug, c, out)
+		}
+	}
+}
