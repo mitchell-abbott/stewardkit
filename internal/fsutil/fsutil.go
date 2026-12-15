@@ -94,6 +94,48 @@ func splitRawSegments(p string) []string {
 	return parts
 }
 
+func splitRawSegmentsOS(p string) []string {
+	isWin := runtime.GOOS == "windows"
+	var parts []string
+	start := 0
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' || (isWin && p[i] == '\\') {
+			if i > start {
+				parts = append(parts, p[start:i])
+			}
+			start = i + 1
+		}
+	}
+	if start < len(p) {
+		parts = append(parts, p[start:])
+	}
+	return parts
+}
+
+func splitAnchorAndPartsOS(p string) (string, []string) {
+	isWin := runtime.GOOS == "windows"
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	hasRoot := false
+	if len(rest) > 0 && (rest[0] == '/' || (isWin && rest[0] == '\\')) {
+		hasRoot = true
+		for len(rest) > 0 && (rest[0] == '/' || (isWin && rest[0] == '\\')) {
+			rest = rest[1:]
+		}
+	}
+	var anchor string
+	if vol != "" {
+		if hasRoot {
+			anchor = vol + string(os.PathSeparator)
+		} else {
+			anchor = vol
+		}
+	} else if hasRoot {
+		anchor = string(os.PathSeparator)
+	}
+	return anchor, splitRawSegmentsOS(rest)
+}
+
 func splitAnchorAndParts(p string) (string, []string) {
 	vol := filepath.VolumeName(p)
 	rest := p[len(vol):]
@@ -136,14 +178,27 @@ func equalCleanPath(a, b string) bool {
 	return normalizePathKey(a) == normalizePathKey(b)
 }
 
+func isWinExtendedPrefix(p string) bool {
+	if len(p) < 4 {
+		return false
+	}
+	return (p[0] == '\\' || p[0] == '/') &&
+		(p[1] == '\\' || p[1] == '/') &&
+		(p[2] == '?' || p[2] == '.') &&
+		(p[3] == '\\' || p[3] == '/')
+}
+
 func stripWinExtendedPrefixAlways(p string) string {
-	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\\.\`) {
+	if isWinExtendedPrefix(p) {
 		rest := p[4:]
 		if len(rest) > 4 && strings.EqualFold(rest[:3], "UNC") && (rest[3] == '\\' || rest[3] == '/') && rest[4] != '\\' && rest[4] != '/' {
 			afterUNC := rest[4:]
 			if sep := strings.IndexAny(afterUNC, `\/`); sep > 0 && sep+1 < len(afterUNC) && afterUNC[sep+1] != '\\' && afterUNC[sep+1] != '/' {
 				server := afterUNC[:sep]
 				if server != "." && server != ".." && server != "?" {
+					if p[0] == '/' && p[1] == '/' {
+						return "//" + afterUNC
+					}
 					return `\\` + afterUNC
 				}
 			}
@@ -269,6 +324,15 @@ func IsWithinRoot(root, target string) bool {
 	return isWithinRootForOS(root, target, runtime.GOOS)
 }
 
+func hasDotDotSegmentOS(p string) bool {
+	for _, seg := range splitRawSegmentsOS(p) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func hasDotDotSegment(p string) bool {
 	for _, seg := range splitRawSegments(p) {
 		if seg == ".." {
@@ -280,7 +344,7 @@ func hasDotDotSegment(p string) bool {
 
 func splitAnchorForWalk(raw, defaultBase string) (string, []string) {
 	if filepath.IsAbs(raw) {
-		return splitAnchorAndParts(raw)
+		return splitAnchorAndPartsOS(raw)
 	}
 	if runtime.GOOS == "windows" {
 		vol := filepath.VolumeName(raw)
@@ -295,17 +359,17 @@ func splitAnchorForWalk(raw, defaultBase string) (string, []string) {
 			} else {
 				driveCwd = filepath.Clean(driveCwd)
 			}
-			return driveCwd, splitRawSegments(rest)
+			return driveCwd, splitRawSegmentsOS(rest)
 		}
 		if hasRoot {
 			baseVol := filepath.VolumeName(defaultBase)
 			for len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
 				rest = rest[1:]
 			}
-			return baseVol + string(os.PathSeparator), splitRawSegments(rest)
+			return baseVol + string(os.PathSeparator), splitRawSegmentsOS(rest)
 		}
 	}
-	return defaultBase, splitRawSegments(raw)
+	return defaultBase, splitRawSegmentsOS(raw)
 }
 
 // ResolvePathStrictCycles canonicalizes targetPath while reliably returning
@@ -328,7 +392,7 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 		return "", err
 	}
 
-	if !hasDotDotSegment(targetPath) {
+	if !hasDotDotSegmentOS(targetPath) {
 		absPath, err := filepath.Abs(targetPath)
 		if err != nil {
 			return "", err
@@ -473,7 +537,7 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 	var startBase string
 	var startParts []string
 	if filepath.IsAbs(targetPath) {
-		startBase, startParts = splitAnchorAndParts(targetPath)
+		startBase, startParts = splitAnchorAndPartsOS(targetPath)
 	} else {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -980,6 +1044,34 @@ func RawParentDir(raw string) string {
 	return raw[:idx]
 }
 
+// RawParentDirOS returns the parent directory of raw using OS-native path
+// separators (splitting on '\' ONLY on Windows so POSIX literal '\' filenames
+// are never misparsed as subdirectories) without lexically collapsing "..".
+func RawParentDirOS(raw string) string {
+	if runtime.GOOS == "windows" {
+		return RawParentDir(raw)
+	}
+	idx := strings.LastIndexByte(raw, '/')
+	if idx < 0 {
+		return "."
+	}
+	if idx == 0 {
+		return "/"
+	}
+	return raw[:idx]
+}
+
+func rawBaseNameOS(raw string) string {
+	if runtime.GOOS == "windows" {
+		return rawBaseName(raw)
+	}
+	idx := strings.LastIndexByte(raw, '/')
+	if idx < 0 {
+		return raw
+	}
+	return raw[idx+1:]
+}
+
 func rawBaseName(raw string) string {
 	idx := strings.LastIndexAny(raw, `/\`)
 	if idx < 0 {
@@ -1012,8 +1104,8 @@ func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	if vol := filepath.VolumeName(targetPath); vol != "" && strings.TrimRight(targetPath[len(vol):], `/\`) == "" {
 		return fmt.Errorf("%w: %s", ErrInvalidPath, targetPath)
 	}
-	rawParent := RawParentDir(targetPath)
-	base := rawBaseName(targetPath)
+	rawParent := RawParentDirOS(targetPath)
+	base := rawBaseNameOS(targetPath)
 	if base == "" || base == "." || base == ".." || base == string(os.PathSeparator) {
 		return fmt.Errorf("%w: %s", ErrInvalidPath, targetPath)
 	}

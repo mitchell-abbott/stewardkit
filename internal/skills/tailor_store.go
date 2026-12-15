@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -124,15 +125,16 @@ type TailorCacheCleanResult struct {
 
 // PromoteTailoredOptions configures PromoteTailoredSkill.
 type PromoteTailoredOptions struct {
-	Store     TailorStoreOptions
-	Domain    string
-	Target    string   // "global" or "repo"
-	Harnesses []string // for Target == "global"; defaults to cfg.Harnesses or detected global harnesses
-	HomeDir   string
-	Env       map[string]string
-	Platform  string
-	Force     bool
-	DryRun    bool
+	Store      TailorStoreOptions
+	Domain     string
+	SourcePath string   // optional explicit SKILL.md path; when set, validates and derives domain from frontmatter
+	Target     string   // "global" or "repo"
+	Harnesses  []string // for Target == "global"; defaults to cfg.Harnesses or detected global harnesses
+	HomeDir    string
+	Env        map[string]string
+	Platform   string
+	Force      bool
+	DryRun     bool
 }
 
 // PromoteAction records a single destination action taken (or planned under DryRun).
@@ -661,9 +663,13 @@ func evaluateTailoredContent(
 	ttlDays int,
 	now func() time.Time,
 ) (TailoredSkillMeta, TailoredFreshness, string) {
+	finish := func(m TailoredSkillMeta, freshness TailoredFreshness, reason string) (TailoredSkillMeta, TailoredFreshness, string) {
+		return sanitizeTailoredMeta(m), freshness, sanitizeFact(reason)
+	}
+
 	fm := ParseFrontmatter(text)
 	if fm == nil {
-		return TailoredSkillMeta{}, FreshnessInvalid, "missing or malformed YAML frontmatter"
+		return finish(TailoredSkillMeta{}, FreshnessInvalid, "missing or malformed YAML frontmatter")
 	}
 
 	name := strings.TrimSpace(fm["name"])
@@ -691,54 +697,54 @@ func evaluateTailoredContent(
 	}
 
 	if name == "" {
-		return meta, FreshnessInvalid, "missing required frontmatter field 'name'"
+		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'name'")
 	}
 	if !meta.Tailored {
-		return meta, FreshnessInvalid, "frontmatter 'tailored' must be true"
+		return finish(meta, FreshnessInvalid, "frontmatter 'tailored' must be true")
 	}
 	slug, slugErr := ValidateDomainSlug(domainRaw)
 	if slugErr != nil {
-		return meta, FreshnessInvalid, fmt.Sprintf("invalid frontmatter 'domain': %v", slugErr)
+		return finish(meta, FreshnessInvalid, fmt.Sprintf("invalid frontmatter 'domain': %v", slugErr))
 	}
 	meta.Domain = slug
 	if expectedDomain != "" && slug != expectedDomain {
-		return meta, FreshnessInvalid, fmt.Sprintf("frontmatter domain %q does not match expected domain %q", slug, expectedDomain)
+		return finish(meta, FreshnessInvalid, fmt.Sprintf("frontmatter domain %q does not match expected domain %q", slug, expectedDomain))
 	}
 	if ver == "" {
-		return meta, FreshnessInvalid, "missing required frontmatter field 'stewardkit_version'"
+		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'stewardkit_version'")
 	}
 	if stackHash == "" {
-		return meta, FreshnessInvalid, "missing required frontmatter field 'stack_manifest_hash'"
+		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'stack_manifest_hash'")
 	}
 	if rulesHash == "" {
-		return meta, FreshnessInvalid, "missing required frontmatter field 'rules_hash'"
+		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'rules_hash'")
 	}
 	if genRaw == "" {
-		return meta, FreshnessInvalid, "missing required frontmatter field 'generated_at'"
+		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'generated_at'")
 	}
 	genTime, err := time.Parse(time.RFC3339Nano, genRaw)
 	if err != nil {
-		return meta, FreshnessInvalid, fmt.Sprintf("invalid RFC3339 'generated_at' timestamp %q", genRaw)
+		return finish(meta, FreshnessInvalid, fmt.Sprintf("invalid RFC3339 'generated_at' timestamp %q", genRaw))
 	}
 
 	if live.StewardKitVersion != "" && meta.StewardKitVersion != live.StewardKitVersion {
-		return meta, FreshnessStaleVersion, fmt.Sprintf(
+		return finish(meta, FreshnessStaleVersion, fmt.Sprintf(
 			"stewardkit_version mismatch (skill=%s, live=%s)",
 			meta.StewardKitVersion,
 			live.StewardKitVersion,
-		)
+		))
 	}
 	if live.StackManifestHash != "" && meta.StackManifestHash != live.StackManifestHash {
-		return meta, FreshnessStaleFingerprint, "stack_manifest_hash changed"
+		return finish(meta, FreshnessStaleFingerprint, "stack_manifest_hash changed")
 	}
 	if live.RulesHash != "" && meta.RulesHash != live.RulesHash {
-		return meta, FreshnessStaleFingerprint, "rules_hash changed"
+		return finish(meta, FreshnessStaleFingerprint, "rules_hash changed")
 	}
 	if ttlDays > 0 && exceedsAgeDays(resolveClock(now), genTime, ttlDays) {
-		return meta, FreshnessStaleTTL, fmt.Sprintf("exceeded ttl_days (%d)", ttlDays)
+		return finish(meta, FreshnessStaleTTL, fmt.Sprintf("exceeded ttl_days (%d)", ttlDays))
 	}
 
-	return meta, FreshnessFresh, ""
+	return finish(meta, FreshnessFresh, "")
 }
 
 // InspectTailoredSkill reads a tailored SKILL.md safely (rejecting symlinks,
@@ -1094,7 +1100,39 @@ func ClearTailoredCache(opts TailorStoreOptions) (*TailorCacheCleanResult, error
 	return cleanTailoredCache(opts, nil, true)
 }
 
+func verifyExistingRepoDir(repoRoot string) error {
+	trimmed := strings.TrimSpace(repoRoot)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return newSkillsError("repository root must be a non-empty valid path")
+	}
+	expanded, err := config.ExpandUser(trimmed)
+	if err != nil {
+		return wrapSkillsError(err, "unable to expand repository root %q: %v", repoRoot, err)
+	}
+	resolved, err := fsutil.ResolveDirStrictCycles(expanded)
+	if err != nil {
+		return wrapSkillsError(err, "unable to resolve repository directory %q: %v", repoRoot, err)
+	}
+	info, statErr := os.Stat(resolved)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return newSkillsError("repository directory does not exist: %s", repoRoot)
+		}
+		return wrapSkillsError(statErr, "unable to inspect repository directory %q: %v", repoRoot, statErr)
+	}
+	if !info.IsDir() {
+		return newSkillsError("repository path is not a directory: %s", resolved)
+	}
+	return nil
+}
+
 func cleanTailoredCache(opts TailorStoreOptions, live *TailorFingerprint, clearAll bool) (*TailorCacheCleanResult, error) {
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if err := verifyExistingRepoDir(opts.RepoRoot); err != nil {
+		return nil, err
+	}
 	cacheOpts := opts
 	cacheOpts.StorageOverride = string(TailoredStorageCache)
 	cacheDir, _, err := ResolveTailoredStoreDir(cacheOpts)
@@ -1218,9 +1256,24 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 	if opts.Store.Config != nil && opts.Store.Config.Mode == config.ModeExcluded {
 		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
 	}
-	slug, err := ValidateDomainSlug(opts.Domain)
-	if err != nil {
-		return nil, err
+	if strings.TrimSpace(opts.Store.RepoRoot) != "" {
+		if err := verifyExistingRepoDir(opts.Store.RepoRoot); err != nil {
+			return nil, err
+		}
+		if opts.Store.Config == nil {
+			loaded, loadErr := config.Load(context.Background(), opts.Store.RepoRoot, config.LoadOptions{
+				HomeDir:  opts.HomeDir,
+				Env:      opts.Env,
+				Platform: opts.Platform,
+			})
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			opts.Store.Config = loaded
+		}
+		if opts.Store.Config != nil && opts.Store.Config.Mode == config.ModeExcluded {
+			return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+		}
 	}
 	target := strings.ToLower(strings.TrimSpace(opts.Target))
 	if target != "global" && target != "repo" {
@@ -1233,14 +1286,67 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 		}
 	}
 
-	// Locate source tailored skill safely.
-	srcStoreOpts := opts.Store
-	if target == "repo" {
-		srcStoreOpts.StorageOverride = string(TailoredStorageCache)
-	}
-	srcPath, _, srcContent, promotedFrom, err := loadPromotionSource(srcStoreOpts, slug, target)
-	if err != nil {
-		return nil, err
+	var (
+		slug         string
+		srcPath      string
+		srcContent   string
+		promotedFrom string
+	)
+
+	if strings.TrimSpace(opts.SourcePath) != "" {
+		expectedSlug := ""
+		if strings.TrimSpace(opts.Domain) != "" {
+			var err error
+			expectedSlug, err = ValidateDomainSlug(opts.Domain)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var readErr error
+		srcPath, srcContent, readErr = readVerifiedRegularSkillFile(opts.SourcePath)
+		if readErr != nil {
+			return nil, readErr
+		}
+		valRes, valErr := ValidateTailoredSkillContent(context.Background(), srcPath, srcContent, ValidateTailoredOptions{
+			Domain: expectedSlug,
+			Now:    opts.Store.Now,
+		})
+		if valErr != nil {
+			return nil, valErr
+		}
+		if !valRes.OK {
+			return nil, formatPromotionValidationError(srcPath, valRes)
+		}
+		slug = valRes.Meta.Domain
+		promotedFrom = deriveFilePromotedFrom(srcPath, opts.Store.RepoRoot, slug)
+	} else {
+		var err error
+		slug, err = ValidateDomainSlug(opts.Domain)
+		if err != nil {
+			return nil, err
+		}
+
+		// Locate source tailored skill safely.
+		srcStoreOpts := opts.Store
+		if target == "repo" {
+			srcStoreOpts.StorageOverride = string(TailoredStorageCache)
+		}
+		srcPath, _, srcContent, promotedFrom, err = loadPromotionSource(srcStoreOpts, slug, target)
+		if err != nil {
+			return nil, err
+		}
+
+		// Mandatory fail-closed validation before promotion (structural, depth, reserved-name, secret, anti-poisoning).
+		valRes, valErr := ValidateTailoredSkillContent(context.Background(), srcPath, srcContent, ValidateTailoredOptions{
+			Domain: slug,
+			Now:    opts.Store.Now,
+		})
+		if valErr != nil {
+			return nil, valErr
+		}
+		if !valRes.OK {
+			return nil, formatPromotionValidationError(srcPath, valRes)
+		}
 	}
 
 	if target == "global" {
@@ -1546,7 +1652,7 @@ func loadPromotionSource(
 }
 
 func selectPromoteHarnesses(opts PromoteTailoredOptions, resolveOpts config.ResolveOptions) ([]string, error) {
-	if len(opts.Harnesses) > 0 {
+	if opts.Harnesses != nil {
 		return normalizeSelectedHarnesses(opts.Harnesses)
 	}
 	if opts.Store.Config != nil && len(opts.Store.Config.Harnesses) > 0 {
@@ -1642,7 +1748,7 @@ func stampPromotedFrontmatter(content, promotedFrom, promotedAt string) (string,
 		if !isIndented {
 			if colon := strings.IndexByte(raw, ':'); colon > 0 {
 				key := strings.TrimSpace(raw[:colon])
-				if key == "promoted_from" {
+				if strings.EqualFold(key, "promoted_from") {
 					if !replacedFrom {
 						fmLines = append(fmLines, fromLine)
 						replacedFrom = true
@@ -1650,7 +1756,7 @@ func stampPromotedFrontmatter(content, promotedFrom, promotedAt string) (string,
 					skipContinuation = true
 					continue
 				}
-				if key == "promoted_at" {
+				if strings.EqualFold(key, "promoted_at") {
 					if !replacedAt {
 						fmLines = append(fmLines, atLine)
 						replacedAt = true
@@ -1734,7 +1840,7 @@ func validatePromotedGlobalFrontmatterName(srcContent string) error {
 		}
 		rawKey := strings.TrimRight(raw[:colonIdx], " \t")
 		if !strictFMKeyRE.MatchString(rawKey) {
-			return newSkillsError("refusing non-plain frontmatter key %q during global promotion", rawKey)
+			return newSkillsError("refusing non-plain frontmatter key %q during global promotion", sanitizeFact(rawKey))
 		}
 		sawTopLevelKey = true
 		if !strings.EqualFold(rawKey, "name") {
@@ -1765,14 +1871,51 @@ func validatePromotedGlobalFrontmatterName(srcContent string) error {
 			val = inner
 		}
 		if !strictFMNameValRE.MatchString(val) {
-			return newSkillsError("refusing invalid frontmatter 'name' %q during global promotion", val)
+			return newSkillsError("refusing invalid frontmatter 'name' %q during global promotion", sanitizeFact(val))
 		}
 		if isReservedManagedSkillName(val) {
-			return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", val)
+			return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", sanitizeFact(val))
 		}
 	}
 	if fm := ParseFrontmatter(srcContent); fm != nil && isReservedManagedSkillName(fm["name"]) {
-		return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", fm["name"])
+		return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", sanitizeFact(fm["name"]))
 	}
 	return nil
+}
+
+func formatPromotionValidationError(srcPath string, res *TailoredValidationResult) error {
+	if res == nil || len(res.Errors) == 0 {
+		return newSkillsError("tailored skill %s failed validation before promotion", srcPath)
+	}
+	limit := len(res.Errors)
+	if limit > 3 {
+		limit = 3
+	}
+	parts := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		e := res.Errors[i]
+		parts = append(parts, fmt.Sprintf("[%s] %s", e.Code, e.Message))
+	}
+	suffix := ""
+	if len(res.Errors) > limit {
+		suffix = fmt.Sprintf(" (+%d more)", len(res.Errors)-limit)
+	}
+	return newSkillsError("refusing to promote invalid tailored skill %s: %s%s", srcPath, strings.Join(parts, "; "), suffix)
+}
+
+func deriveFilePromotedFrom(resolvedSrcPath, repoRoot, slug string) string {
+	trimmedRepo := strings.TrimSpace(repoRoot)
+	if trimmedRepo != "" {
+		if expandedRepo, err := config.ExpandUser(trimmedRepo); err == nil {
+			if resolvedRepo, rerr := fsutil.ResolveDirStrictCycles(expandedRepo); rerr == nil {
+				if fsutil.IsWithinRoot(resolvedRepo, resolvedSrcPath) {
+					if rel, relErr := filepath.Rel(resolvedRepo, resolvedSrcPath); relErr == nil &&
+						rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+						return "file:" + filepath.ToSlash(rel)
+					}
+				}
+			}
+		}
+	}
+	return "file:" + slug
 }

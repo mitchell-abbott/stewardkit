@@ -114,6 +114,8 @@ var (
 	authHeaderBearerBasicRE = regexp.MustCompile(`(?i)((?:Proxy-)?Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{8,})`)
 	bearerBasicAuthRE       = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})`)
 	plainEnglishWordRE      = regexp.MustCompile(`^(?:[A-Za-z][a-z]+|[A-Z]+)$`)
+	naturalTechCompoundRE   = regexp.MustCompile(`^(?:[A-Z][a-z]{1,12}|[a-z]{2,12}|[A-Z]{2,5})(?:[A-Z][a-z]{1,12}|[A-Z]{2,5})$`)
+	dottedFileProseRE       = regexp.MustCompile(`^[a-z][a-z0-9-]*\.[a-z]{2,8}$`)
 	extraProviderTokenRE    = regexp.MustCompile(`(^|[^A-Za-z0-9])(npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})`)
 	inlineSecretAssignRE    = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]{0,40}(?:_?TOKEN|_?SECRET|_?API_?KEY|_?ACCESS_?KEY|_?PRIVATE_?KEY|_?PASSWORD|_?PASSWD|_?AUTH_?KEY))\s*([=:])\s*("[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"'` + "`" + `;,]{6,})`)
 )
@@ -257,6 +259,64 @@ func redactBearerBasicAuth(s string) string {
 	return out
 }
 
+func isHyphenatedProse(s string) bool {
+	if !strings.Contains(s, "-") {
+		return false
+	}
+	parts := strings.Split(s, "-")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, seg := range parts {
+		if len(seg) < 2 {
+			return false
+		}
+		if !((seg[0] >= 'A' && seg[0] <= 'Z') || (seg[0] >= 'a' && seg[0] <= 'z')) {
+			return false
+		}
+		for i := 1; i < len(seg); i++ {
+			if seg[i] < 'a' || seg[i] > 'z' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isSnakeProse(s string) bool {
+	if !strings.Contains(s, "_") {
+		return false
+	}
+	parts := strings.Split(s, "_")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, seg := range parts {
+		if len(seg) == 0 {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			if seg[i] < 'a' || seg[i] > 'z' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isBenignBearerBasicToken(core string) bool {
+	if plainEnglishWordRE.MatchString(core) {
+		return true
+	}
+	if isHyphenatedProse(core) || isSnakeProse(core) || dottedFileProseRE.MatchString(core) {
+		return true
+	}
+	// Narrow natural CamelCase/PascalCase/acronym tech compounds (e.g. TypeScript, PostgreSQL,
+	// StewardKit, camelCase, GitHub, FastAPI, SQLite, GraphQL, macOS) while rejecting random
+	// mixed-case or base64 tokens (e.g. dXNlcjpxYXNz, aBcDeFgHiJkLmNoP).
+	return naturalTechCompoundRE.MatchString(core)
+}
+
 func redactAuthPattern(s string, re *regexp.Regexp, skipPlainWords bool) string {
 	matches := re.FindAllStringSubmatchIndex(s, -1)
 	if len(matches) == 0 {
@@ -275,7 +335,7 @@ func redactAuthPattern(s string, re *regexp.Regexp, skipPlainWords bool) string 
 		if core == "" || isPlaceholderSecretValue(core) {
 			continue
 		}
-		if skipPlainWords && plainEnglishWordRE.MatchString(core) {
+		if skipPlainWords && isBenignBearerBasicToken(core) {
 			continue
 		}
 		b.WriteString(s[last:tokStart])

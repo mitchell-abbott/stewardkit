@@ -4,3 +4,5 @@ Out-of-bar items in the `security` category (sweep-exempt; addressed strictly on
 
 | Status | Issue | Location | Note |
 | --- | --- | --- | --- |
+| `Open` |  | `internal/cli/skills_tailor.go:536-538,588-590,641-643; internal/skills/tailor_store.go:1169-1226` | Add terminal-control sanitization for cleanTailoredCache res.Skipped and runList warnings output (feat/v1-1-tailor-cli, logged Dec 14, 2026, 7:33 PM CST) |
+| `Open` |  | `internal/skills/validate.go:3213-3220` | Advance past leading ASCII horizontal whitespace before taking the 64-byte lookahead in isolateBacktickSpanNegations (feat/v1-1-tailor-cli, logged Dec 14, 2026, 8:43 PM CST) |

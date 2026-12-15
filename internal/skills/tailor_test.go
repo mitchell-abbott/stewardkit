@@ -23,7 +23,7 @@ func makeTailoredSkillDoc(
 	var b strings.Builder
 	b.WriteString("---\n")
 	b.WriteString("name: " + name + "\n")
-	b.WriteString("description: \"Repo-tailored specialist for " + domain + "\"\n")
+	b.WriteString("description: \"Repo-tailored " + domain + " specialist grounded in Go 1.24, go.mod, and StewardKit workflow invariants\"\n")
 	b.WriteString("tailored: true\n")
 	b.WriteString("domain: " + domain + "\n")
 	b.WriteString("stewardkit_version: \"" + ver + "\"\n")
@@ -31,9 +31,38 @@ func makeTailoredSkillDoc(
 	b.WriteString("rules_hash: \"" + rulesHash + "\"\n")
 	b.WriteString("generated_at: \"" + generatedAt + "\"\n")
 	b.WriteString("---\n\n")
+	sectionBodies := map[string][]string{
+		"Scope & Stack Context": {
+			"- Ground all " + domain + " engineering decisions in Go 1.24 (`go.mod`), `AGENTS.md`, and `docs/intent.md`.",
+			"- Verify every change against the repository test command (`go test -race ./...`) and static binary constraints.",
+		},
+		"Core Invariants & Architecture Rules": {
+			"- Enforce fail-closed input validation, narrow package interfaces, and deterministic sorted outputs across all " + domain + " paths.",
+			"- Propagate `context.Context` deadlines across subprocesses and I/O boundaries without leaking handles or goroutines.",
+		},
+		"Domain Failure Modes & Anti-Patterns": {
+			"- Avoid silent error swallowing, partial state mutations on failure, or uncontained relative path joins across OS boundaries.",
+			"- Pin recurring " + domain + " defects as failure classes so one fix round eliminates every sibling occurrence.",
+		},
+		"Security & Performance Pitfalls": {
+			"- Enforce Go 1.24 `os.Root` containment, symlink/junction rejection, bounded file reads, and linear-time RE2 patterns.",
+			"- Redact secrets and URL userinfo credentials before rendering diagnostics or writing cache artifacts.",
+		},
+		"Testing & Verification Idioms": {
+			"- Add deterministic, table-driven regression tests under `tests.roots` covering happy paths, boundaries, and negative security cases.",
+			"- Run `go vet ./...`, `go test -race ./...`, and `stewardkit check-tests` to confirm parity without doc-reading tests.",
+		},
+		"Workflow & Bar Guardrails": {
+			"- Honor all StewardKit Hard Bans: never weaken safety guards, never skip independent triage, and never push un-swept edits.",
+			"- Route non-Bar polish items to `docs/nits/<category>.md` and never edit `bar.protected_files` without explicit owner approval.",
+		},
+	}
 	for _, heading := range RequiredTailoredSections {
 		b.WriteString("## " + heading + "\n\n")
-		b.WriteString("Concrete repo-grounded guidance for " + domain + ".\n\n")
+		for _, line := range sectionBodies[heading] {
+			b.WriteString(line + "\n")
+		}
+		b.WriteString("\n")
 	}
 	return b.String()
 }
@@ -984,6 +1013,69 @@ func TestTailoredStoreWriteInspectListAndFreshnessStates(t *testing.T) {
 			t.Fatalf("expected InspectTailoredSkillInStore to populate Content (ok=%v err=%v len=%d)", ok, err, len(single.Content))
 		}
 	})
+
+	t.Run("R3_6_evaluate_and_list_redact_frontmatter_secrets", func(t *testing.T) {
+		ghTok := "ghp_" + strings.Repeat("K4m5", 10)
+		secretDoc := strings.Join([]string{
+			"---",
+			"name: stewardkit-tailored-security-audit",
+			"description: \"Tailored skill carrying secret " + ghTok + "\"",
+			"tailored: true",
+			"domain: security-audit",
+			"stewardkit_version: " + ghTok,
+			"stack_manifest_hash: " + live.StackManifestHash,
+			"rules_hash: " + live.RulesHash,
+			"generated_at: " + fixedNow.Format(time.RFC3339),
+			"promoted_from: repo:" + ghTok,
+			"---",
+			"",
+			"# Tailored",
+			"",
+		}, "\n")
+		secPath, err := WriteTailoredSkill(globalOpts, "security-audit", secretDoc)
+		if err != nil {
+			t.Fatalf("WriteTailoredSkill failed: %v", err)
+		}
+		inspected := InspectTailoredSkill(secPath, "security-audit", live, 30, TailoredStorageCache, globalOpts.Now)
+		if inspected.Freshness != FreshnessStaleVersion {
+			t.Fatalf("expected FreshnessStaleVersion, got %q (%q)", inspected.Freshness, inspected.Reason)
+		}
+		for label, val := range map[string]string{
+			"Meta.Description":       inspected.Meta.Description,
+			"Meta.StewardKitVersion": inspected.Meta.StewardKitVersion,
+			"Meta.PromotedFrom":      inspected.Meta.PromotedFrom,
+			"Reason":                 inspected.Reason,
+		} {
+			if strings.Contains(val, ghTok) {
+				t.Fatalf("InspectTailoredSkill %s leaked raw secret: %q", label, val)
+			}
+		}
+
+		listed, _, err := ListTailoredSkillsWithWarnings(globalOpts, live)
+		if err != nil {
+			t.Fatalf("ListTailoredSkillsWithWarnings failed: %v", err)
+		}
+		foundSec := false
+		for _, r := range listed {
+			if r.Domain != "security-audit" {
+				continue
+			}
+			foundSec = true
+			for label, val := range map[string]string{
+				"Meta.Description":       r.Meta.Description,
+				"Meta.StewardKitVersion": r.Meta.StewardKitVersion,
+				"Meta.PromotedFrom":      r.Meta.PromotedFrom,
+				"Reason":                 r.Reason,
+			} {
+				if strings.Contains(val, ghTok) {
+					t.Fatalf("ListTailoredSkillsWithWarnings %s leaked raw secret: %q", label, val)
+				}
+			}
+		}
+		if !foundSec {
+			t.Fatal("expected security-audit record in ListTailoredSkillsWithWarnings")
+		}
+	})
 }
 
 func TestPruneAndClearTailoredCacheSymlinkSafe(t *testing.T) {
@@ -1147,8 +1239,8 @@ func TestPromoteTailoredSkillGlobalRepoDryRunForceAndSafety(t *testing.T) {
 	fixedNow := time.Date(2026, 7, 1, 15, 30, 0, 0, time.UTC)
 	live := TailorFingerprint{
 		StewardKitVersion: "1.1.0",
-		StackManifestHash: "hash-stack",
-		RulesHash:         "hash-rules",
+		StackManifestHash: strings.Repeat("a", 64),
+		RulesHash:         strings.Repeat("b", 64),
 	}
 
 	globalStore := TailorStoreOptions{
