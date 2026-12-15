@@ -208,13 +208,15 @@ type InferDomainsOptions struct {
 	IncludeTriage        bool
 }
 
-// RoutingCache caches per-query MatchSkills rankings and per-domain tailored
-// store validation records across multiple MatchSkillsFromPaths calls (such as
-// chunks in a baseline whole-repo sweep). Callers must not share a single
-// RoutingCache concurrently across goroutines without synchronization.
+// RoutingCache caches per-query MatchSkills rankings, resolved store directory
+// paths/presence, and per-domain tailored store validation records across
+// multiple MatchSkillsFromPaths calls (such as chunks in a baseline whole-repo
+// sweep). Zero-value &RoutingCache{} is safe to use. Callers must not share a
+// single RoutingCache concurrently across goroutines without synchronization.
 type RoutingCache struct {
-	queries map[routingQueryCacheKey][]SkillMatch
-	stores  map[routingStoreCacheKey]routingStoreCacheEntry
+	queries   map[routingQueryCacheKey][]SkillMatch
+	stores    map[routingStoreCacheKey]routingStoreCacheEntry
+	storeDirs map[string]routingStoreDirEntry
 }
 
 type routingQueryCacheKey struct {
@@ -232,11 +234,30 @@ type routingStoreCacheEntry struct {
 	exists bool
 }
 
+type routingStoreDirEntry struct {
+	dir     string
+	missing bool
+	secErr  error
+}
+
 // NewRoutingCache creates an empty RoutingCache for multi-chunk routing reuse.
 func NewRoutingCache() *RoutingCache {
 	return &RoutingCache{
-		queries: make(map[routingQueryCacheKey][]SkillMatch),
-		stores:  make(map[routingStoreCacheKey]routingStoreCacheEntry),
+		queries:   make(map[routingQueryCacheKey][]SkillMatch),
+		stores:    make(map[routingStoreCacheKey]routingStoreCacheEntry),
+		storeDirs: make(map[string]routingStoreDirEntry),
+	}
+}
+
+func (c *RoutingCache) ensureInit() {
+	if c.queries == nil {
+		c.queries = make(map[routingQueryCacheKey][]SkillMatch)
+	}
+	if c.stores == nil {
+		c.stores = make(map[routingStoreCacheKey]routingStoreCacheEntry)
+	}
+	if c.storeDirs == nil {
+		c.storeDirs = make(map[string]routingStoreDirEntry)
 	}
 }
 
@@ -515,6 +536,29 @@ func extractValidationErrorMessages(issues []ValidationIssue) []string {
 	return out
 }
 
+// ShellQuotePOSIXArg returns a POSIX-shell-safe argument string: bare if every
+// byte is in [A-Za-z0-9._/@:+-], otherwise single-quoted with embedded single
+// quotes escaped as '\'' after stripping control characters.
+func ShellQuotePOSIXArg(s string) string {
+	clean := SanitizeTerminalText(s)
+	if clean == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(clean); i++ {
+		b := clean[i]
+		if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+			b == '.' || b == '_' || b == '/' || b == '@' || b == ':' || b == '+' || b == '-') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return clean
+	}
+	return "'" + strings.ReplaceAll(clean, "'", `'\''`) + "'"
+}
+
 func buildTailorBriefCommand(domain string, storage TailoredStorageKind, baseRef *string) string {
 	cmd := "stewardkit skills tailor-brief --domain " + domain
 	if storage == TailoredStorageRepo {
@@ -523,7 +567,7 @@ func buildTailorBriefCommand(domain string, storage TailoredStorageKind, baseRef
 	if baseRef != nil {
 		trimmed := strings.TrimSpace(*baseRef)
 		if trimmed != "" && gitutil.ValidateGitRef(trimmed) == nil {
-			cmd += " --base " + trimmed
+			cmd += " --base " + ShellQuotePOSIXArg(trimmed)
 		}
 	}
 	return cmd
@@ -684,32 +728,142 @@ func MatchSkillsFromPaths(
 		activeStoreOpts = repoStoreOpts
 	}
 
-	resolveTargetPath := func(storeOpts TailorStoreOptions, domain string) string {
+	if opts.Cache != nil {
+		opts.Cache.ensureInit()
+	}
+
+	var (
+		localStoreDirs = make(map[string]routingStoreDirEntry, 2)
+		openRoots      = make(map[string]*os.Root, 2)
+	)
+	defer func() {
+		for _, rh := range openRoots {
+			if rh != nil {
+				_ = rh.Close()
+			}
+		}
+	}()
+
+	getStoreDirInfo := func(storeOpts TailorStoreOptions, storageKey string) (routingStoreDirEntry, error) {
+		if !hasRepoRoot {
+			return routingStoreDirEntry{missing: true}, nil
+		}
+		if opts.Cache != nil {
+			if cached, ok := opts.Cache.storeDirs[storageKey]; ok {
+				return cached, nil
+			}
+		}
+		if cached, ok := localStoreDirs[storageKey]; ok {
+			return cached, nil
+		}
+		dir, _, derr := ResolveTailoredStoreDir(storeOpts)
+		if derr != nil {
+			if isStoreContainmentOrSymlinkErr(derr) {
+				entry := routingStoreDirEntry{secErr: derr}
+				localStoreDirs[storageKey] = entry
+				if opts.Cache != nil {
+					opts.Cache.storeDirs[storageKey] = entry
+				}
+				return entry, nil
+			}
+			return routingStoreDirEntry{}, derr
+		}
+		entry := routingStoreDirEntry{dir: dir}
+		localStoreDirs[storageKey] = entry
+		if opts.Cache != nil {
+			opts.Cache.storeDirs[storageKey] = entry
+		}
+		return entry, nil
+	}
+
+	getOpenStoreRoot := func(storeOpts TailorStoreOptions, storageKey string) (*os.Root, routingStoreDirEntry, error) {
+		entry, err := getStoreDirInfo(storeOpts, storageKey)
+		if err != nil || entry.secErr != nil || entry.missing {
+			return nil, entry, err
+		}
+		if rh, ok := openRoots[storageKey]; ok {
+			return rh, entry, nil
+		}
+		rh, dir, _, oerr := openVerifiedActiveStoreRoot(storeOpts)
+		if oerr != nil {
+			if errors.Is(oerr, os.ErrNotExist) {
+				entry.missing = true
+				localStoreDirs[storageKey] = entry
+				if opts.Cache != nil {
+					opts.Cache.storeDirs[storageKey] = entry
+				}
+				return nil, entry, nil
+			}
+			if isStoreContainmentOrSymlinkErr(oerr) {
+				entry.secErr = oerr
+				localStoreDirs[storageKey] = entry
+				if opts.Cache != nil {
+					opts.Cache.storeDirs[storageKey] = entry
+				}
+				return nil, entry, nil
+			}
+			return nil, entry, oerr
+		}
+		entry.dir = dir
+		localStoreDirs[storageKey] = entry
+		if opts.Cache != nil {
+			opts.Cache.storeDirs[storageKey] = entry
+		}
+		openRoots[storageKey] = rh
+		return rh, entry, nil
+	}
+
+	resolveTargetPath := func(storeOpts TailorStoreOptions, storageKey, domain string) string {
 		if !hasRepoRoot {
 			return ""
 		}
-		p, _, err := TailoredSkillPath(storeOpts, domain)
-		if err != nil {
+		slug, serr := ValidateDomainSlug(domain)
+		if serr != nil {
 			return ""
 		}
-		return p
+		entry, derr := getStoreDirInfo(storeOpts, storageKey)
+		if derr != nil || entry.secErr != nil || entry.dir == "" {
+			return ""
+		}
+		return filepath.Join(entry.dir, slug, "SKILL.md")
 	}
 
-	queryCache := make(map[string][]SkillMatch, len(inferred))
+	var queryCache map[string][]SkillMatch
+	if opts.Cache == nil {
+		queryCache = make(map[string][]SkillMatch, len(inferred))
+	}
 	lookupStoreDomain := func(storeOpts TailorStoreOptions, storageKey, domain string) (*TailoredSkillValidationRecord, bool, error) {
 		if opts.Cache != nil {
 			key := routingStoreCacheKey{storage: storageKey, domain: domain}
 			if cached, ok := opts.Cache.stores[key]; ok {
 				return cached.rec, cached.exists, nil
 			}
-			rec, exists, err := ValidateTailoredSkillInStore(context.Background(), storeOpts, domain, pkt)
-			if err != nil {
-				return nil, false, err
-			}
-			opts.Cache.stores[key] = routingStoreCacheEntry{rec: rec, exists: exists}
-			return rec, exists, nil
 		}
-		return ValidateTailoredSkillInStore(context.Background(), storeOpts, domain, pkt)
+		slug, serr := ValidateDomainSlug(domain)
+		if serr != nil {
+			return nil, false, serr
+		}
+		rh, entry, err := getOpenStoreRoot(storeOpts, storageKey)
+		if err != nil {
+			return nil, false, err
+		}
+		var (
+			rec    *TailoredSkillValidationRecord
+			exists bool
+		)
+		switch {
+		case entry.secErr != nil:
+			rec = makeInvalidValidationRecord(slug, "", TailoredStorageKind(storageKey), "store_security_violation", entry.secErr.Error())
+			exists = true
+		case entry.missing || rh == nil:
+			rec, exists = nil, false
+		default:
+			rec, exists = validateTailoredSkillInOpenRoot(context.Background(), rh, entry.dir, slug, TailoredStorageKind(storageKey), storeOpts, pkt)
+		}
+		if opts.Cache != nil {
+			opts.Cache.stores[routingStoreCacheKey{storage: storageKey, domain: domain}] = routingStoreCacheEntry{rec: rec, exists: exists}
+		}
+		return rec, exists, nil
 	}
 	lookupQuery := func(query string) ([]SkillMatch, error) {
 		if opts.Cache != nil {
@@ -782,7 +936,7 @@ func MatchSkillsFromPaths(
 							Domain:           dom.Domain,
 							Reason:           "invalid_repo_skill",
 							Storage:          string(TailoredStorageRepo),
-							TargetPath:       resolveTargetPath(repoStoreOpts, dom.Domain),
+							TargetPath:       resolveTargetPath(repoStoreOpts, string(TailoredStorageRepo), dom.Domain),
 							ExistingPath:     rec.Path,
 							BriefCommand:     buildTailorBriefCommand(dom.Domain, TailoredStorageRepo, opts.BaseRef),
 							ValidationErrors: valErrs,
@@ -811,7 +965,7 @@ func MatchSkillsFromPaths(
 							Domain:       dom.Domain,
 							Reason:       repoStaleReason,
 							Storage:      string(TailoredStorageRepo),
-							TargetPath:   resolveTargetPath(repoStoreOpts, dom.Domain),
+							TargetPath:   resolveTargetPath(repoStoreOpts, string(TailoredStorageRepo), dom.Domain),
 							ExistingPath: rec.Path,
 							BriefCommand: buildTailorBriefCommand(dom.Domain, TailoredStorageRepo, opts.BaseRef),
 						})
@@ -906,7 +1060,7 @@ func MatchSkillsFromPaths(
 				Domain:           dom.Domain,
 				Reason:           reason,
 				Storage:          effectiveStorage,
-				TargetPath:       resolveTargetPath(activeStoreOpts, dom.Domain),
+				TargetPath:       resolveTargetPath(activeStoreOpts, effectiveStorage, dom.Domain),
 				ExistingPath:     existingPath,
 				WeakMatchName:    weakName,
 				WeakMatchScore:   weakScore,
@@ -941,13 +1095,19 @@ func MatchSkillsFromPaths(
 
 	pauseRequired := false
 	if mode != "single-agent" {
-		switch tailorMissing {
-		case "off":
-			pauseRequired = requireSkills && len(unmatched) > 0
-		case "prompt":
-			pauseRequired = len(tailorRequired) > 0 || (requireSkills && len(unmatched) > 0)
-		default: // "auto"
-			pauseRequired = requireSkills && hasInvalidRepoSkill
+		if hasInvalidRepoSkill {
+			// Fail closed: a poisoned or invalid repo-stored team specialist always pauses
+			// non-single-agent workflows regardless of require_specialist_skills or tailor_missing.
+			pauseRequired = true
+		} else {
+			switch tailorMissing {
+			case "off":
+				pauseRequired = requireSkills && len(unmatched) > 0
+			case "prompt":
+				pauseRequired = len(tailorRequired) > 0 || (requireSkills && len(unmatched) > 0)
+			default: // "auto"
+				pauseRequired = false
+			}
 		}
 	}
 

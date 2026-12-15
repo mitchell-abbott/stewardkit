@@ -362,13 +362,13 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				sr := report.SpecialistRouting
 				totalDomains := len(sr.Domains)
 				matchedDomains := 0
-				hasInvalidRepo := false
+				var invalidRepoDomains []string
 				for _, d := range sr.Domains {
 					if d.Matched {
 						matchedDomains++
 					}
 					if d.TailorReason == "invalid_repo_skill" {
-						hasInvalidRepo = true
+						invalidRepoDomains = append(invalidRepoDomains, d.Domain)
 					}
 				}
 				if sr.OrchestrationMode == "single-agent" {
@@ -407,8 +407,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					}
 					if sr.PauseRequired {
 						switch {
-						case hasInvalidRepo:
-							detail += " (pause required: invalid repo-stored specialist skill)"
+						case len(invalidRepoDomains) > 0:
+							detail += fmt.Sprintf(" (pause required: invalid repo-stored specialist(s): %s)", strings.Join(invalidRepoDomains, ", "))
 						case sr.TailorMissing == "prompt":
 							detail += " (pause required: specialists.tailor_missing = prompt)"
 						case sr.OrchestrationMode == "auto":

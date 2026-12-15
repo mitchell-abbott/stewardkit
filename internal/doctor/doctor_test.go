@@ -1528,4 +1528,130 @@ func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("s4_f1_f6_f9_f12_default_cache_parity_overflow_safe_age_lazy_ctx_and_mtime", func(t *testing.T) {
+		tmp := t.TempDir()
+		kit := makeHealthyKit(t, tmp)
+		home := filepath.Join(tmp, "home")
+		if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+			KitRoot:   kit,
+			HomeDir:   home,
+			Harnesses: []string{"claude"},
+			Mode:      "symlink",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		repo := filepath.Join(tmp, "repo_f1_f6_f9")
+		reqParity := false
+		minDisk := 0.0
+		if _, err := installer.InitRepo(context.Background(), repo, installer.InitOptions{
+			Profile:               strPtr("standard"),
+			Harnesses:             []string{"claude"},
+			RequireTestsDocParity: &reqParity,
+			MinFreeDiskGB:         &minDisk,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mustWriteFile(t, filepath.Join(repo, "go.mod"), "module example.com/docr2\n\ngo 1.24.0\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\nGo CLI.\n")
+		initGitRepo(t, repo, "feat/r2", "main")
+
+		// S4-F12: Installed skill with no generated_at falls back to file ModTime via single-open FD.
+		mtimeSkill := filepath.Join(home, ".claude", "skills", "mtime-aged", "SKILL.md")
+		mustWriteFile(t, mtimeSkill, "---\nname: mtime-aged\ndescription: Aged by mtime\n---\n# Aged\n")
+		oldTime := now.Add(-120 * 24 * time.Hour)
+		if err := os.Chtimes(mtimeSkill, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+
+		// S4-F1: Write cached skill using Env={"HOME": home} (no CacheDirOverride, no XDG_CACHE_HOME)
+		// matching default host OS-native path (~/Library/Caches on macOS, AppData/Local on Windows, ~/.cache on Linux).
+		cfg, err := config.Load(context.Background(), repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt, err := skills.InspectRepoContext(context.Background(), repo, cfg, skills.TailorContextOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hermeticEnv := map[string]string{"HOME": home, "USERPROFILE": home}
+		if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
+			RepoRoot:        repo,
+			Config:          cfg,
+			StorageOverride: string(skills.TailoredStorageCache),
+			Env:             hermeticEnv,
+		}, "backend", makeDoctorTailoredSkill("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)); err != nil {
+			t.Fatalf("WriteTailoredSkill(default host env): %v", err)
+		}
+
+		repCache, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:     home,
+			KitRoot:     kit,
+			DiskUsageFn: ampleDisk,
+			Env:         hermeticEnv,
+			Now:         &now,
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor(hermetic host cache): %v", err)
+		}
+		specC := findCheck(t, repCache.Checks, "specialists")
+		if !repCache.OK || specC.Status != checks.StatusWarn ||
+			!strings.Contains(specC.Detail, "cache=1 (1 fresh)") ||
+			!strings.Contains(specC.Detail, "aged global specialist(s) (>90d): mtime-aged") {
+			t.Errorf("expected cache=1 (1 fresh) + mtime-aged WARN, got OK=%v spec=%+v", repCache.OK, specC)
+		}
+
+		// S4-F6: InstalledStaleDays = 200000 (>292-year time.Duration overflow boundary) must NOT false-positive!
+		cfgOverflow := *cfg
+		cfgOverflow.Specialists.InstalledStaleDays = 200000
+		if _, err := config.WriteConfig(repo, &cfgOverflow, false); err != nil {
+			t.Fatal(err)
+		}
+		repOverflow, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:          home,
+			KitRoot:          kit,
+			DiskUsageFn:      ampleDisk,
+			CacheDirOverride: filepath.Join(tmp, "empty_overflow_cache"),
+			Env:              hermeticEnv,
+			Now:              &now,
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor(overflow stale days): %v", err)
+		}
+		specOv := findCheck(t, repOverflow.Checks, "specialists")
+		if !repOverflow.OK || specOv.Status != checks.StatusPass || strings.Contains(specOv.Detail, "aged global") {
+			t.Errorf("InstalledStaleDays=200000 must not overflow into false aged warning, got OK=%v spec=%+v", repOverflow.OK, specOv)
+		}
+
+		// S4-F9: Cancelled ctx when a tailored store has entries surfaces an advisory WARN instead of silently swallowing InspectRepoContext error.
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		specCancelled := checkSpecialists(
+			cancelledCtx,
+			repo,
+			config.ResolveOptions{HomeDir: home, Env: hermeticEnv},
+			&cfgOverflow,
+			kit,
+			DoctorOptions{HomeDir: home, Env: hermeticEnv, Now: &now},
+			"",
+		)
+		if specCancelled.Status != checks.StatusWarn || !strings.Contains(specCancelled.Detail, "unable to inspect live repo context") {
+			t.Errorf("expected advisory WARN when InspectRepoContext fails on non-empty store, got %+v", specCancelled)
+		}
+
+		// S4-F9 fast path: when neither store exists, InspectRepoContext is skipped so even cancelled ctx returns PASS!
+		specFast := checkSpecialists(
+			cancelledCtx,
+			repo,
+			config.ResolveOptions{HomeDir: home, Env: hermeticEnv},
+			&cfgOverflow,
+			kit,
+			DoctorOptions{HomeDir: home, CacheDirOverride: filepath.Join(tmp, "nonexistent_cache"), Env: hermeticEnv, Now: &now},
+			"",
+		)
+		if specFast.Status != checks.StatusPass || strings.Contains(specFast.Detail, "unable to inspect live repo context") {
+			t.Errorf("expected zero-store fast path to skip InspectRepoContext and PASS, got %+v", specFast)
+		}
+	})
 }

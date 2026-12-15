@@ -8,6 +8,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
@@ -87,9 +88,9 @@ func (a *App) newSkillsListCommand() *cobra.Command {
 			rows := make([][3]string, 0, len(inventory.Skills)+len(inventory.Warnings)+2)
 			if len(inventory.Skills) > 0 {
 				for _, skill := range inventory.Skills {
-					name := sanitizeTerminalText(skill.Name)
-					desc := skills.SingleLineTruncate(skill.Description, 80)
-					pathText := sanitizeTerminalText(skill.Path)
+					name := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(skill.Name))
+					desc := skills.SingleLineTruncate(prescreens.SanitizeSubprocessErrorText(skill.Description), 80)
+					pathText := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(skill.Path))
 					detail := pathText
 					if desc != "" {
 						detail = fmt.Sprintf("%s (%s)", desc, pathText)
@@ -112,14 +113,14 @@ func (a *App) newSkillsListCommand() *cobra.Command {
 						msg += " (require_specialist_skills = true)"
 					}
 				}
-				if catalog := sanitizeTerminalText(inventory.RecommendedSpecialistCatalog); catalog != "" {
+				if catalog := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(inventory.RecommendedSpecialistCatalog)); catalog != "" {
 					msg += "; recommended catalog: " + catalog
 				}
 				rows = append(rows, [3]string{"INFO", "skills", msg})
 			}
 
 			for _, warning := range inventory.Warnings {
-				rows = append(rows, [3]string{"WARN", "warning", warning})
+				rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(warning))})
 			}
 			printTable(a.Stdout, rows)
 			return nil
@@ -242,14 +243,22 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 							rows = append(rows, [3]string{
 								"MATCH",
 								dom.Domain,
-								fmt.Sprintf("%s [%s] \u2014 %s", sanitizeTerminalText(ts.Name), sanitizeTerminalText(ts.Storage), sanitizeTerminalText(ts.Path)),
+								fmt.Sprintf("%s [%s] \u2014 %s",
+									sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(ts.Name)),
+									sanitizeTerminalText(ts.Storage),
+									sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(ts.Path)),
+								),
 							})
 						case dom.Matched && len(dom.Matches) > 0:
 							top := dom.Matches[0]
 							rows = append(rows, [3]string{
 								"MATCH",
 								dom.Domain,
-								fmt.Sprintf("%s (%.2f) \u2014 %s", sanitizeTerminalText(top.Skill.Name), top.Score, sanitizeTerminalText(top.Skill.Path)),
+								fmt.Sprintf("%s (%.2f) \u2014 %s",
+									sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(top.Skill.Name)),
+									top.Score,
+									sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(top.Skill.Path)),
+								),
 							})
 						case dom.Source == "tailor_required":
 							status := "TAILOR"
@@ -257,9 +266,13 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 								status = "INFO"
 							}
 							tr := tailorByDomain[dom.Domain]
-							detail := fmt.Sprintf("%s (storage=%s) \u2014 run: %s", sanitizeTerminalText(dom.TailorReason), sanitizeTerminalText(tr.Storage), sanitizeTerminalText(tr.BriefCommand))
+							detail := fmt.Sprintf("%s (storage=%s) \u2014 run: %s",
+								sanitizeTerminalText(dom.TailorReason),
+								sanitizeTerminalText(tr.Storage),
+								sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(tr.BriefCommand)),
+							)
 							if len(tr.ValidationErrors) > 0 {
-								detail += "; errors: " + sanitizeTerminalText(strings.Join(tr.ValidationErrors, "; "))
+								detail += "; errors: " + sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(strings.Join(tr.ValidationErrors, "; ")))
 							}
 							rows = append(rows, [3]string{status, dom.Domain, detail})
 						default:
@@ -276,12 +289,26 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					}
 					if routing.PauseRequired && !isSingleAgent {
 						unmatchedCSV := strings.Join(routing.UnmatchedDomains, ", ")
+						var (
+							invalidRepoDomains []string
+							otherUnmatched     []string
+						)
+						for _, d := range routing.Domains {
+							if d.TailorReason == "invalid_repo_skill" {
+								invalidRepoDomains = append(invalidRepoDomains, d.Domain)
+							} else if !d.Matched {
+								otherUnmatched = append(otherUnmatched, d.Domain)
+							}
+						}
 						var pauseDetail string
-						switch routing.TailorMissing {
-						case "prompt":
+						switch {
+						case len(invalidRepoDomains) > 0:
+							pauseDetail = fmt.Sprintf("fail-closed invalid repo specialist(s) require owner review: %s", strings.Join(invalidRepoDomains, ", "))
+							if routing.TailorMissing == "prompt" && len(otherUnmatched) > 0 {
+								pauseDetail += fmt.Sprintf("; tailor_missing = prompt also requires approval for: %s", strings.Join(otherUnmatched, ", "))
+							}
+						case routing.TailorMissing == "prompt":
 							pauseDetail = fmt.Sprintf("tailor_missing = prompt requires owner approval before tailoring/binding domain(s): %s", unmatchedCSV)
-						case "auto":
-							pauseDetail = fmt.Sprintf("fail-closed invalid repo specialist(s) require owner review: %s", unmatchedCSV)
 						default:
 							if routing.OrchestrationMode == "auto" {
 								pauseDetail = fmt.Sprintf(
@@ -295,14 +322,14 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 								)
 							}
 						}
-						if catalog := sanitizeTerminalText(routing.RecommendedSpecialistCatalog); catalog != "" {
+						if catalog := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(routing.RecommendedSpecialistCatalog)); catalog != "" {
 							pauseDetail += "; recommended catalog: " + catalog
 						}
 						rows = append(rows, [3]string{"WARN", "pause", pauseDetail})
 					}
 				}
 				for _, warning := range inventory.Warnings {
-					rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(warning)})
+					rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(warning))})
 				}
 				printTable(a.Stdout, rows)
 				return nil
@@ -333,13 +360,13 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 			rows := make([][3]string, 0, len(matches)+len(inventory.Warnings)+1)
 			if len(matches) > 0 {
 				for i, m := range matches {
-					desc := skills.SingleLineTruncate(m.Skill.Description, 80)
-					pathText := sanitizeTerminalText(m.Skill.Path)
+					desc := skills.SingleLineTruncate(prescreens.SanitizeSubprocessErrorText(m.Skill.Description), 80)
+					pathText := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(m.Skill.Path))
 					detail := pathText
 					if desc != "" {
 						detail = fmt.Sprintf("%s \u2014 %s", pathText, desc)
 					}
-					rows = append(rows, [3]string{fmt.Sprintf("#%d (%.2f)", i+1, m.Score), m.Skill.Name, detail})
+					rows = append(rows, [3]string{fmt.Sprintf("#%d (%.2f)", i+1, m.Score), sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(m.Skill.Name)), detail})
 				}
 			} else {
 				safeQuery := sanitizeTerminalText(query)
@@ -353,14 +380,14 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						msg += " (require_specialist_skills = true \u2014 pause for owner approval)"
 					}
 				}
-				if catalog := sanitizeTerminalText(inventory.RecommendedSpecialistCatalog); catalog != "" {
+				if catalog := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(inventory.RecommendedSpecialistCatalog)); catalog != "" {
 					msg += "; recommended catalog: " + catalog
 				}
 				rows = append(rows, [3]string{"INFO", "unmatched", msg})
 			}
 
 			for _, warning := range inventory.Warnings {
-				rows = append(rows, [3]string{"WARN", "warning", warning})
+				rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(warning))})
 			}
 			printTable(a.Stdout, rows)
 			return nil

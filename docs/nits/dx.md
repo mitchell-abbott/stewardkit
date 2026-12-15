@@ -5,3 +5,5 @@ Optional developer ergonomics and local workflow conveniences outside **The Bar*
 | Status | Issue | Location | Note |
 | --- | --- | --- | --- |
 | `Open` |  | `internal/cli/skills_tailor.go` | Add optional --home flag parity on stewardkit skills tailor-brief, validate, and cache to match skills list, match, and promote (feat/v1-1-tailor-cli, logged Dec 14, 2026, 5:53 PM CST) |
+| `Open` |  | `internal/doctor/doctor.go:checkSpecialists` | Align tier total counts and warning labels when store listing encounters an error or directory truncation warning. (feat/v1-1-tailor-routing, logged Dec 14, 2026, 10:09 PM CST) |
+| `Open` |  | `internal/cli/skills.go:newSkillsMatchCommand` | Consider rejecting --cache-dir when --from-diff is not set (matching --base) to avoid silent no-op flags. (feat/v1-1-tailor-routing, logged Dec 14, 2026, 10:09 PM CST) |

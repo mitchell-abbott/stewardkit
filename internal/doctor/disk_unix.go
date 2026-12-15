@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 )
@@ -43,8 +44,16 @@ func freeDiskGB(path string) (float64, error) {
 // to maxBytes (returning FileTooLargeError if exceeded when rejectOversize is
 // true) or a bounded prefix of at most maxBytes bytes.
 func readRegularBytesNoFollow(targetPath string, maxBytes int64, rejectOversize bool) ([]byte, error) {
+	data, _, err := readRegularBytesAndModTimeNoFollow(targetPath, maxBytes, rejectOversize)
+	return data, err
+}
+
+// readRegularBytesAndModTimeNoFollow performs a single non-blocking O_NOFOLLOW
+// open, verifies regular-file mode via fstat, and returns the bounded bytes and
+// UTC modification timestamp from the same open file descriptor.
+func readRegularBytesAndModTimeNoFollow(targetPath string, maxBytes int64, rejectOversize bool) ([]byte, time.Time, error) {
 	if targetPath == "" || strings.ContainsRune(targetPath, 0) {
-		return nil, fmt.Errorf("%w: %q", fsutil.ErrInvalidPath, targetPath)
+		return nil, time.Time{}, fmt.Errorf("%w: %q", fsutil.ErrInvalidPath, targetPath)
 	}
 	flags := syscall.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 	var fd int
@@ -56,20 +65,20 @@ func readRegularBytesNoFollow(targetPath string, maxBytes int64, rejectOversize 
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	f := os.NewFile(uintptr(fd), targetPath)
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, targetPath)
+		return nil, time.Time{}, fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, targetPath)
 	}
 	if rejectOversize && info.Size() > maxBytes {
-		return nil, &fsutil.FileTooLargeError{Path: targetPath, MaxBytes: maxBytes}
+		return nil, time.Time{}, &fsutil.FileTooLargeError{Path: targetPath, MaxBytes: maxBytes}
 	}
 
 	limit := maxBytes
@@ -78,10 +87,10 @@ func readRegularBytesNoFollow(targetPath string, maxBytes int64, rejectOversize 
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit))
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	if rejectOversize && int64(len(data)) > maxBytes {
-		return nil, &fsutil.FileTooLargeError{Path: targetPath, MaxBytes: maxBytes}
+		return nil, time.Time{}, &fsutil.FileTooLargeError{Path: targetPath, MaxBytes: maxBytes}
 	}
-	return data, nil
+	return data, info.ModTime().UTC(), nil
 }

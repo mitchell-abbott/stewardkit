@@ -567,32 +567,36 @@ func TestResolveTailorCacheRootAndRepoSpecialistsDir(t *testing.T) {
 		t.Fatalf("unexpected cache root structure: %s", got)
 	}
 
-	// XDG_CACHE_HOME honored when override is empty; relative XDG_CACHE_HOME ignored.
+	// OS-appropriate cache env var honored when override is empty; relative value ignored.
+	cacheEnvKey := "XDG_CACHE_HOME"
+	if runtime.GOOS == "windows" {
+		cacheEnvKey = "LOCALAPPDATA"
+	}
 	xdgBase := filepath.Join(tmp, "xdg-cache")
 	gotXDG, err := resolveTailorCacheRootWithEnv("", func(k string) string {
-		if k == "XDG_CACHE_HOME" {
+		if k == cacheEnvKey {
 			return xdgBase
 		}
 		return ""
 	})
 	if err != nil {
-		t.Fatalf("resolveTailorCacheRootWithEnv(XDG) failed: %v", err)
+		t.Fatalf("resolveTailorCacheRootWithEnv(%s) failed: %v", cacheEnvKey, err)
 	}
 	if !strings.HasSuffix(filepath.ToSlash(gotXDG), "/xdg-cache/stewardkit/tailored") {
-		t.Fatalf("unexpected XDG cache root: %s", gotXDG)
+		t.Fatalf("unexpected %s cache root: %s", cacheEnvKey, gotXDG)
 	}
 
 	gotRelFallback, err := resolveTailorCacheRootWithEnv("", func(k string) string {
-		if k == "XDG_CACHE_HOME" {
+		if k == cacheEnvKey {
 			return "relative/cache/path"
 		}
 		return ""
 	})
 	if err != nil {
-		t.Fatalf("resolveTailorCacheRootWithEnv(relative XDG) failed: %v", err)
+		t.Fatalf("resolveTailorCacheRootWithEnv(relative %s) failed: %v", cacheEnvKey, err)
 	}
 	if strings.Contains(filepath.ToSlash(gotRelFallback), "relative/cache/path") {
-		t.Fatalf("relative XDG_CACHE_HOME should be ignored, got %s", gotRelFallback)
+		t.Fatalf("relative %s should be ignored, got %s", cacheEnvKey, gotRelFallback)
 	}
 
 	// Symlink leaf and dangling ancestor rejections.

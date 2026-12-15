@@ -579,34 +579,6 @@ func isIgnoredByGlobs(relFile, fname string, ignoreGlobs []string) bool {
 	return isIgnoredByCompiledGlobs(relFile, fname, compileIgnoreGlobs(ignoreGlobs))
 }
 
-type skillMatchCacheKey struct {
-	query string
-	limit int
-}
-
-func matchChunkSkillsCached(
-	paths []string,
-	inventory *skills.SkillsInventory,
-	opts skills.MatchFromPathsOptions,
-	cache map[skillMatchCacheKey][]skills.SkillMatch,
-) (skills.DiffSkillRouting, error) {
-	routing, err := skills.MatchSkillsFromPaths(paths, inventory, opts)
-	if err != nil {
-		return skills.DiffSkillRouting{}, err
-	}
-	if cache != nil {
-		for _, dom := range routing.Domains {
-			key := skillMatchCacheKey{query: dom.Query, limit: opts.Limit}
-			if _, exists := cache[key]; !exists {
-				matches := make([]skills.SkillMatch, len(dom.Matches))
-				copy(matches, dom.Matches)
-				cache[key] = matches
-			}
-		}
-	}
-	return routing, nil
-}
-
 // PrepareBaselineSweep deterministically partitions tracked non-exempt files
 // into subsystem baseline sweep chunks respecting max_bytes, runs pre-sweep
 // checks, audit surface detection, specialist skill routing, optional tests,
@@ -942,7 +914,6 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	performanceAuditEnabled := cfg.Bar.PerformanceAudit
 
 	chunks := make([]BaselineChunk, 0, len(rawChunks))
-	skillMatchCache := make(map[skillMatchCacheKey][]skills.SkillMatch)
 	routingCache := skills.NewRoutingCache()
 	for idx, rc := range rawChunks {
 		var pathTriggers []skills.SecurityTrigger
@@ -979,7 +950,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		if inventory != nil {
 			secFiles := uniqueSecurityTriggerPaths(mergedTriggers)
 			perfFiles := sortedUniquePerfTriggerPaths(perfTriggers)
-			routing, merr := matchChunkSkillsCached(rc.files, inventory, skills.MatchFromPathsOptions{
+			routing, merr := skills.MatchSkillsFromPaths(rc.files, inventory, skills.MatchFromPathsOptions{
 				SecuritySensitive:    chunkSecRequired,
 				SecurityFiles:        secFiles,
 				PerformanceSensitive: chunkPerfRequired,
@@ -995,7 +966,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 				Now:                  opts.Now,
 				HomeDir:              skillsHome,
 				Cache:                routingCache,
-			}, skillMatchCache)
+			})
 			if merr != nil {
 				return nil, merr
 			}

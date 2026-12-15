@@ -612,6 +612,173 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 		}
 		wg.Wait()
 	})
+
+	t.Run("s4_f5_invalid_repo_skill_pauses_without_require_specialist_skills", func(t *testing.T) {
+		repo, cfg, pkt := setupStage4GoRepoFixture(t, string(TailoredStorageRepo))
+		cfgStd := *cfg
+		cfgStd.Profile = "standard"
+		cfgStd.RequireSpecialistSkills = false
+		cfgStd.OrchestrationMode = "subagents"
+		cfgStd.Specialists.TailorMissing = "auto"
+
+		poisoned := makePoisonedDomainSkill("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+		if _, err := WriteTailoredSkill(TailorStoreOptions{
+			RepoRoot:        repo,
+			Config:          &cfgStd,
+			StorageOverride: string(TailoredStorageRepo),
+		}, "backend", poisoned); err != nil {
+			t.Fatalf("WriteTailoredSkill: %v", err)
+		}
+
+		inv := &SkillsInventory{
+			Skills:                  []DiscoveredSkill{strongBackend, strongReview},
+			RequireSpecialistSkills: false,
+			OrchestrationMode:       "subagents",
+		}
+		for _, tm := range []string{"auto", "prompt", "off"} {
+			c := cfgStd
+			c.Specialists.TailorMissing = tm
+			routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+				Limit:            3,
+				RepoRoot:         repo,
+				Config:           &c,
+				ContextPacket:    pkt,
+				CacheDirOverride: t.TempDir(),
+				Now:              &now,
+			})
+			if err != nil {
+				t.Fatalf("tailor_missing=%s err=%v", tm, err)
+			}
+			if !routing.PauseRequired {
+				t.Errorf("tailor_missing=%s require_specialist_skills=false: expected PauseRequired=true on invalid_repo_skill", tm)
+			}
+		}
+	})
+
+	t.Run("s4_f2_shell_quoting_and_s4_f4_json_secret_redaction", func(t *testing.T) {
+		// S4-F2: ShellQuotePOSIXArg + buildTailorBriefCommand quote metacharacters cleanly.
+		if got := ShellQuotePOSIXArg("release/next"); got != "release/next" {
+			t.Errorf("safe ref should stay bare, got %q", got)
+		}
+		craftedBase := "feat/$(id);echo'pwn'"
+		cmd := buildTailorBriefCommand("backend", TailoredStorageRepo, &craftedBase)
+		wantArg := `'feat/$(id);echo'\''pwn'\'''`
+		if !strings.Contains(cmd, "--base "+wantArg) {
+			t.Errorf("buildTailorBriefCommand did not POSIX-quote crafted base ref: got %q, want %q", cmd, wantArg)
+		}
+		if got := ShellQuotePOSIXArg("/tmp/my repo/dir$(rm)/SKILL.md"); got != `'/tmp/my repo/dir$(rm)/SKILL.md'` {
+			t.Errorf("unexpected quoted path: %q", got)
+		}
+
+		// S4-F4: ToRoutingJSON / ToListJSONPayload / ToMatchJSONPayload redact single-token URL userinfo and API tokens.
+		secretTok := "ghp_" + strings.Repeat("Q7w8E9r0T1", 4)
+		catalogWithUserinfo := "https://secret_tok_99@example.com/team-skills"
+		inv := &SkillsInventory{
+			Skills: []DiscoveredSkill{{
+				Name:        "helper-" + secretTok,
+				DirName:     "dir-" + secretTok,
+				Description: "Uses https://my_bearer_tok@api.example.com and " + secretTok,
+				Path:        "/tmp/skills/helper/SKILL.md",
+				Harnesses:   []string{"claude"},
+			}},
+			Warnings:                     []string{"warn https://warn_tok@example.com " + secretTok},
+			RecommendedSpecialistCatalog: catalogWithUserinfo,
+			OrchestrationMode:            "subagents",
+		}
+		listPayload := inv.ToListJSONPayload()
+		if strings.Contains(listPayload.RecommendedSpecialistCatalog, "secret_tok_99") ||
+			strings.Contains(listPayload.Skills[0].Name, secretTok) ||
+			strings.Contains(listPayload.Skills[0].DirName, secretTok) ||
+			strings.Contains(listPayload.Skills[0].Description, "my_bearer_tok") ||
+			strings.Contains(listPayload.Skills[0].Description, secretTok) ||
+			strings.Contains(listPayload.Warnings[0], "warn_tok") ||
+			strings.Contains(listPayload.Warnings[0], secretTok) {
+			t.Errorf("ToListJSONPayload leaked secret/userinfo: %+v", listPayload)
+		}
+		matchPayload := inv.ToMatchJSONPayload("helper", 3, []SkillMatch{{Skill: inv.Skills[0], Score: 10.0}})
+		if strings.Contains(matchPayload.Matches[0].DirName, secretTok) ||
+			strings.Contains(matchPayload.Warnings[0], "warn_tok") {
+			t.Errorf("ToMatchJSONPayload leaked secret/userinfo: %+v", matchPayload)
+		}
+		diffPayload := ToDiffMatchJSONPayload(3, []string{"main.go"}, DiffSkillRouting{}, inv)
+		if strings.Contains(diffPayload.Warnings[0], "warn_tok") || strings.Contains(diffPayload.Warnings[0], secretTok) {
+			t.Errorf("ToDiffMatchJSONPayload leaked warning secret/userinfo: %+v", diffPayload)
+		}
+		routing := DiffSkillRouting{
+			RecommendedSpecialistCatalog: catalogWithUserinfo,
+			Domains: []DomainSkillMatch{{
+				Domain:  "backend",
+				Matched: true,
+				Source:  "repo",
+				TailoredSkill: &TailoredSkillBinding{
+					Name:    "skill-" + secretTok,
+					Domain:  "backend",
+					Path:    "https://path_tok@example.com/SKILL.md",
+					Storage: "repo",
+				},
+			}},
+			TailorRequiredDomains: []TailorRequiredDomain{{
+				Domain:           "triage",
+				Reason:           "invalid_repo_skill",
+				Storage:          "repo",
+				TargetPath:       "/tmp/" + secretTok + "/SKILL.md",
+				WeakMatchName:    "weak-" + secretTok,
+				BriefCommand:     "stewardkit skills tailor-brief --domain triage --base main",
+				ValidationErrors: []string{"bad token " + secretTok + " at https://err_tok@example.com"},
+			}},
+		}
+		rj := routing.ToRoutingJSON()
+		if strings.Contains(rj.RecommendedSpecialistCatalog, "secret_tok_99") ||
+			strings.Contains(rj.Domains[0].TailoredSkill.Name, secretTok) ||
+			strings.Contains(rj.Domains[0].TailoredSkill.Path, "path_tok") ||
+			strings.Contains(rj.TailorRequiredDomains[0].TargetPath, secretTok) ||
+			strings.Contains(rj.TailorRequiredDomains[0].WeakMatchName, secretTok) ||
+			strings.Contains(rj.TailorRequiredDomains[0].ValidationErrors[0], secretTok) ||
+			strings.Contains(rj.TailorRequiredDomains[0].ValidationErrors[0], "err_tok") {
+			t.Errorf("ToRoutingJSON leaked secret/userinfo: %+v", rj)
+		}
+	})
+
+	t.Run("s4_f8_zero_value_routing_cache_safe_and_consistent", func(t *testing.T) {
+		repo, cfg, pkt := setupStage4GoRepoFixture(t, string(TailoredStorageCache))
+		cacheDir := t.TempDir()
+		inv := &SkillsInventory{
+			Skills:                  []DiscoveredSkill{strongReview},
+			RequireSpecialistSkills: true,
+			OrchestrationMode:       "subagents",
+		}
+		// Zero-value &RoutingCache{} must NOT panic and must match uncached results identically.
+		var zeroCache RoutingCache
+		r1, err := MatchSkillsFromPaths([]string{"cmd/a/main.go"}, inv, MatchFromPathsOptions{
+			Limit:            3,
+			RepoRoot:         repo,
+			Config:           cfg,
+			ContextPacket:    pkt,
+			CacheDirOverride: cacheDir,
+			Now:              &now,
+			Cache:            &zeroCache,
+		})
+		if err != nil {
+			t.Fatalf("zero-value RoutingCache first call failed: %v", err)
+		}
+		r2, err := MatchSkillsFromPaths([]string{"cmd/b/main.go"}, inv, MatchFromPathsOptions{
+			Limit:            3,
+			RepoRoot:         repo,
+			Config:           cfg,
+			ContextPacket:    pkt,
+			CacheDirOverride: cacheDir,
+			Now:              &now,
+			Cache:            &zeroCache,
+		})
+		if err != nil {
+			t.Fatalf("zero-value RoutingCache second call failed: %v", err)
+		}
+		tr1, ok1 := findTailorRequired(r1, "backend")
+		tr2, ok2 := findTailorRequired(r2, "backend")
+		if !ok1 || !ok2 || tr1.TargetPath == "" || tr1.TargetPath != tr2.TargetPath {
+			t.Errorf("cached TargetPath mismatch: tr1=%+v tr2=%+v", tr1, tr2)
+		}
+	})
 }
 
 func TestValidateTailoredSkillInStoreAndBatchValidation(t *testing.T) {
@@ -723,5 +890,111 @@ func TestValidateTailoredSkillInStoreAndBatchValidation(t *testing.T) {
 	}, pkt)
 	if gBatchErr == nil || !strings.Contains(gBatchErr.Error(), "forbidden outside Project Mode") || len(gRecs) != 0 || len(gWarns) != 0 {
 		t.Errorf("Global Mode repo batch must fail closed: recs=%+v warns=%v err=%v", gRecs, gWarns, gBatchErr)
+	}
+
+	// 5. S4-F1: Unified hermetic cache base resolution across Env/HomeDir/Platform and WriteTailoredSkill parity.
+	t.Run("s4_f1_unified_hermetic_cache_resolution_and_write_parity", func(t *testing.T) {
+		sandboxHome := t.TempDir()
+		ambientCache := t.TempDir()
+		t.Setenv("XDG_CACHE_HOME", ambientCache)
+		t.Setenv("LOCALAPPDATA", ambientCache)
+
+		// (a) Custom HomeDir with ambient XDG_CACHE_HOME/LOCALAPPDATA outside HomeDir stays hermetic inside HomeDir.
+		dirCustom, _, err := ResolveTailoredStoreDir(TailorStoreOptions{
+			RepoRoot:        repo,
+			Config:          cfg,
+			StorageOverride: string(TailoredStorageCache),
+			HomeDir:         sandboxHome,
+		})
+		if err != nil {
+			t.Fatalf("ResolveTailoredStoreDir(custom home): %v", err)
+		}
+		if strings.HasPrefix(dirCustom, ambientCache) {
+			t.Errorf("custom HomeDir leaked into ambient cache %q: got %q", ambientCache, dirCustom)
+		}
+		wantSubdir := osNativeCacheSubdir(sandboxHome, runtime.GOOS)
+		if !strings.Contains(dirCustom, filepath.Base(wantSubdir)) {
+			t.Errorf("expected OS-native cache subdir %q in %q", wantSubdir, dirCustom)
+		}
+
+		// WriteTailoredSkill uses the exact same unified path as ResolveTailoredStoreDir.
+		writtenCustom, err := WriteTailoredSkill(TailorStoreOptions{
+			RepoRoot:        repo,
+			Config:          cfg,
+			StorageOverride: string(TailoredStorageCache),
+			HomeDir:         sandboxHome,
+		}, "backend", makeRichDomainSkill("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt))
+		if err != nil {
+			t.Fatalf("WriteTailoredSkill(custom home): %v", err)
+		}
+		if filepath.Dir(filepath.Dir(writtenCustom)) != dirCustom {
+			t.Errorf("WriteTailoredSkill path %q does not match ResolveTailoredStoreDir %q", writtenCustom, dirCustom)
+		}
+
+		// (b) Explicit Env != nil omitting cache vars never leaks ambient host cache; fails closed if no home/env given or '~' cannot expand.
+		if _, err := resolveTailorCacheBaseForStore(TailorStoreOptions{Env: map[string]string{}}); err == nil {
+			t.Errorf("expected error when explicit Env is empty and HomeDir is empty")
+		}
+		if _, err := resolveTailorCacheBaseForStore(TailorStoreOptions{HomeDir: "~/sub", Env: map[string]string{}}); err == nil {
+			t.Errorf("expected error when explicit Env omits HOME/USERPROFILE and HomeDir starts with '~'")
+		}
+		for _, tc := range []struct {
+			plat       string
+			wantSuffix string
+		}{
+			{"darwin", filepath.Join("Library", "Caches")},
+			{"windows", filepath.Join("AppData", "Local")},
+			{"linux", ".cache"},
+		} {
+			base, err := resolveTailorCacheBaseForStore(TailorStoreOptions{
+				HomeDir:  sandboxHome,
+				Env:      map[string]string{},
+				Platform: tc.plat,
+			})
+			if err != nil {
+				t.Fatalf("resolveTailorCacheBaseForStore(%s): %v", tc.plat, err)
+			}
+			if !strings.HasSuffix(base, tc.wantSuffix) {
+				t.Errorf("platform=%s: got %q, want suffix %q", tc.plat, base, tc.wantSuffix)
+			}
+		}
+	})
+
+	// 6. S4-F7: Intermediate symlink ancestor inside repo_dir is rejected fail-closed by segmented os.Root open.
+	if runtime.GOOS != "windows" {
+		t.Run("s4_f7_intermediate_symlink_ancestor_rejected", func(t *testing.T) {
+			symRepo, symCfg, symPkt := setupStage4GoRepoFixture(t, string(TailoredStorageRepo))
+			inRepoTarget := filepath.Join(symRepo, "real_hidden_dir")
+			if err := os.MkdirAll(filepath.Join(inRepoTarget, "specialists", "backend"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			validContent := makeRichDomainSkill("backend", symPkt.Fingerprint.StewardKitVersion, symPkt.Fingerprint.StackManifestHash, symPkt.Fingerprint.RulesHash, freshGenAt)
+			if err := os.WriteFile(filepath.Join(inRepoTarget, "specialists", "backend", "SKILL.md"), []byte(validContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Symlink intermediate `.stewardkit` -> in-repo dir: EnsureContained allows in-repo symlinks,
+			// but segmented openVerifiedRepoStoreRoot MUST reject it fail-closed!
+			if err := os.Symlink(inRepoTarget, filepath.Join(symRepo, ".stewardkit")); err != nil {
+				t.Fatal(err)
+			}
+			rec, exists, err := ValidateTailoredSkillInStore(context.Background(), TailorStoreOptions{
+				RepoRoot:        symRepo,
+				Config:          symCfg,
+				StorageOverride: string(TailoredStorageRepo),
+				Now:             nowFn,
+			}, "backend", symPkt)
+			if err != nil || !exists || rec == nil || rec.Valid || rec.Freshness != FreshnessInvalid {
+				t.Errorf("intermediate symlink ancestor must fail closed as invalid record: rec=%+v exists=%v err=%v", rec, exists, err)
+			}
+			recs, _, batchErr := ValidateAllTailoredSkillsInStore(context.Background(), TailorStoreOptions{
+				RepoRoot:        symRepo,
+				Config:          symCfg,
+				StorageOverride: string(TailoredStorageRepo),
+				Now:             nowFn,
+			}, symPkt)
+			if batchErr != nil || len(recs) != 1 || recs[0].Valid {
+				t.Errorf("batch validation must fail closed on intermediate symlink ancestor: recs=%+v err=%v", recs, batchErr)
+			}
+		})
 	}
 }

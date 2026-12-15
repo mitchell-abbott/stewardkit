@@ -26,6 +26,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 const (
@@ -352,6 +353,24 @@ func nonNilStrings(s []string) []string {
 	return slices.Clone(s)
 }
 
+func redactRoutingText(s string) string {
+	if s == "" {
+		return ""
+	}
+	return prescreens.SanitizeSubprocessErrorText(s)
+}
+
+func redactRoutingStrings(items []string) []string {
+	if len(items) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(items))
+	for i, item := range items {
+		out[i] = redactRoutingText(item)
+	}
+	return out
+}
+
 func serializeMatches(matches []SkillMatch) []SkillMatchJSON {
 	out := make([]SkillMatchJSON, 0, len(matches))
 	for i, m := range matches {
@@ -359,11 +378,11 @@ func serializeMatches(matches []SkillMatch) []SkillMatchJSON {
 			Rank:          i + 1,
 			Score:         m.Score,
 			MatchedTokens: nonNilStrings(m.MatchedTokens),
-			Name:          m.Skill.Name,
-			DirName:       m.Skill.DirName,
+			Name:          redactRoutingText(m.Skill.Name),
+			DirName:       redactRoutingText(m.Skill.DirName),
 			Category:      cloneStringPtr(m.Skill.Category),
-			Description:   m.Skill.Description,
-			Path:          m.Skill.Path,
+			Description:   redactRoutingText(m.Skill.Description),
+			Path:          redactRoutingText(m.Skill.Path),
 			Harnesses:     nonNilStrings(m.Skill.Harnesses),
 		})
 	}
@@ -383,11 +402,11 @@ func (inv *SkillsInventory) ToListJSONPayload() ListJSONPayload {
 	skillsOut := make([]DiscoveredSkill, 0, len(inv.Skills))
 	for _, s := range inv.Skills {
 		skillsOut = append(skillsOut, DiscoveredSkill{
-			Name:        s.Name,
-			DirName:     s.DirName,
+			Name:        redactRoutingText(s.Name),
+			DirName:     redactRoutingText(s.DirName),
 			Category:    cloneStringPtr(s.Category),
-			Description: s.Description,
-			Path:        s.Path,
+			Description: redactRoutingText(s.Description),
+			Path:        redactRoutingText(s.Path),
 			Harnesses:   nonNilStrings(s.Harnesses),
 			Managed:     s.Managed,
 		})
@@ -402,8 +421,8 @@ func (inv *SkillsInventory) ToListJSONPayload() ListJSONPayload {
 		HarnessesScanned:             nonNilStrings(inv.HarnessesScanned),
 		OrchestrationMode:            mode,
 		RequireSpecialistSkills:      inv.RequireSpecialistSkills,
-		RecommendedSpecialistCatalog: inv.RecommendedSpecialistCatalog,
-		Warnings:                     nonNilStrings(inv.Warnings),
+		RecommendedSpecialistCatalog: redactRoutingText(inv.RecommendedSpecialistCatalog),
+		Warnings:                     redactRoutingStrings(inv.Warnings),
 		Skills:                       skillsOut,
 	}
 }
@@ -424,8 +443,8 @@ func (inv *SkillsInventory) ToMatchJSONPayload(query string, limit int, matches 
 		HarnessesScanned:             nonNilStrings(inv.HarnessesScanned),
 		OrchestrationMode:            mode,
 		RequireSpecialistSkills:      inv.RequireSpecialistSkills,
-		RecommendedSpecialistCatalog: inv.RecommendedSpecialistCatalog,
-		Warnings:                     nonNilStrings(inv.Warnings),
+		RecommendedSpecialistCatalog: redactRoutingText(inv.RecommendedSpecialistCatalog),
+		Warnings:                     redactRoutingStrings(inv.Warnings),
 		Matches:                      serialized,
 	}
 }
@@ -435,6 +454,8 @@ func cloneTailoredBinding(b *TailoredSkillBinding) *TailoredSkillBinding {
 		return nil
 	}
 	cp := *b
+	cp.Name = redactRoutingText(cp.Name)
+	cp.Path = redactRoutingText(cp.Path)
 	return &cp
 }
 
@@ -445,8 +466,16 @@ func cloneTailorRequiredDomains(items []TailorRequiredDomain) []TailorRequiredDo
 	out := make([]TailorRequiredDomain, len(items))
 	for i, item := range items {
 		cp := item
+		cp.TargetPath = redactRoutingText(cp.TargetPath)
+		cp.ExistingPath = redactRoutingText(cp.ExistingPath)
+		cp.WeakMatchName = redactRoutingText(cp.WeakMatchName)
+		cp.BriefCommand = redactRoutingText(cp.BriefCommand)
 		if len(item.ValidationErrors) > 0 {
-			cp.ValidationErrors = slices.Clone(item.ValidationErrors)
+			redactedErrs := make([]string, len(item.ValidationErrors))
+			for j, e := range item.ValidationErrors {
+				redactedErrs[j] = redactRoutingText(e)
+			}
+			cp.ValidationErrors = redactedErrs
 		} else {
 			cp.ValidationErrors = nil
 		}
@@ -486,7 +515,7 @@ func (r DiffSkillRouting) ToRoutingJSON() DiffSkillRoutingJSON {
 		Domains:                      domainsOut,
 		UnmatchedDomains:             nonNilStrings(r.UnmatchedDomains),
 		RequireSpecialistSkills:      r.RequireSpecialistSkills,
-		RecommendedSpecialistCatalog: r.RecommendedSpecialistCatalog,
+		RecommendedSpecialistCatalog: redactRoutingText(r.RecommendedSpecialistCatalog),
 		PauseRequired:                r.PauseRequired,
 		OrchestrationMode:            mode,
 		TailorMissing:                tailorMissing,
@@ -507,7 +536,7 @@ func ToDiffMatchJSONPayload(
 	var harnessesScanned, warnings []string
 	if inventory != nil {
 		harnessesScanned = nonNilStrings(inventory.HarnessesScanned)
-		warnings = nonNilStrings(inventory.Warnings)
+		warnings = redactRoutingStrings(inventory.Warnings)
 	} else {
 		harnessesScanned = []string{}
 		warnings = []string{}

@@ -1412,14 +1412,39 @@ func TestPosixPathMatchRollingDPParity(t *testing.T) {
 }
 
 func TestBaselineCrossChunkSkillMatchCacheParity(t *testing.T) {
-	home := t.TempDir()
-	skillDir := filepath.Join(home, ".claude", "skills", "backend-arch")
-	if err := os.MkdirAll(skillDir, 0o755); err != nil {
-		t.Fatal(err)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	freshGenAt := now.Add(-12 * time.Hour).Format(time.RFC3339)
+
+	home, repo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+		cfg.OrchestrationMode = "subagents"
+		cfg.Specialists.TailorMissing = "auto"
+		cfg.Specialists.Storage = string(skills.TailoredStorageRepo)
+	})
+	cacheDir := t.TempDir()
+	writeFile(t, filepath.Join(repo, "go.mod"), "module example.com/baselinecache\n\ngo 1.24.0\n")
+	writeFile(t, filepath.Join(repo, "AGENTS.md"), "# Rules\n- Run go test -race ./...\n")
+	writeFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\nGo CLI.\n")
+	writeFile(t, filepath.Join(home, ".claude", "skills", "code-reviewer", "SKILL.md"),
+		"---\nname: agency-code-reviewer\ndescription: Code reviewer review correctness expert\n---\n# Code Reviewer\n")
+
+	cfg, err := config.Load(context.Background(), repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
 	}
-	writeFile(t, filepath.Join(skillDir, "SKILL.md"), "---\nname: agency-backend-architect\ndescription: Backend software architecture engineering and code reviewer\n---\n# Backend\n")
+	pkt, err := skills.InspectRepoContext(context.Background(), repo, cfg, skills.TailorContextOptions{})
+	if err != nil {
+		t.Fatalf("InspectRepoContext: %v", err)
+	}
+	if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
+		RepoRoot:        repo,
+		Config:          cfg,
+		StorageOverride: string(skills.TailoredStorageRepo),
+	}, "backend", makeValidSweepTailoredSkill("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)); err != nil {
+		t.Fatalf("WriteTailoredSkill: %v", err)
+	}
 
 	inv, err := skills.DiscoverSkills(context.Background(), skills.DiscoverOptions{
+		RepoRoot:       repo,
 		HomeDir:        home,
 		IncludeManaged: false,
 	})
@@ -1427,43 +1452,55 @@ func TestBaselineCrossChunkSkillMatchCacheParity(t *testing.T) {
 		t.Fatalf("DiscoverSkills: %v", err)
 	}
 
-	cache := make(map[skillMatchCacheKey][]skills.SkillMatch)
+	routingCache := skills.NewRoutingCache()
 	chunkSets := [][]string{
 		{"src/alpha.py", "src/alpha_helper.py"},
 		{"src/beta.go", "src/beta_helper.go"},
 		{"docs/guide.md", "src/gamma.py"},
 	}
 	for i, files := range chunkSets {
-		opts := skills.MatchFromPathsOptions{
+		baseOpts := skills.MatchFromPathsOptions{
 			SecuritySensitive:    i == 0,
 			SecurityFiles:        []string{"src/alpha.py"},
 			PerformanceSensitive: i == 1,
 			PerformanceFiles:     []string{"src/beta.go"},
 			IncludeCodeReview:    skills.Bool(true),
 			Limit:                3,
+			RepoRoot:             repo,
+			Config:               cfg,
+			ContextPacket:        pkt,
+			CacheDirOverride:     cacheDir,
+			Now:                  &now,
+			HomeDir:              home,
 		}
-		want, err := skills.MatchSkillsFromPaths(files, inv, opts)
+		want, err := skills.MatchSkillsFromPaths(files, inv, baseOpts)
 		if err != nil {
-			t.Fatalf("MatchSkillsFromPaths chunk %d: %v", i, err)
+			t.Fatalf("uncached MatchSkillsFromPaths chunk %d: %v", i, err)
 		}
-		got, err := matchChunkSkillsCached(files, inv, opts, cache)
+		cachedOpts := baseOpts
+		cachedOpts.Cache = routingCache
+		got, err := skills.MatchSkillsFromPaths(files, inv, cachedOpts)
 		if err != nil {
-			t.Fatalf("matchChunkSkillsCached chunk %d: %v", i, err)
+			t.Fatalf("cached MatchSkillsFromPaths chunk %d: %v", i, err)
 		}
-		if len(got.Domains) != len(want.Domains) || len(got.UnmatchedDomains) != len(want.UnmatchedDomains) || got.PauseRequired != want.PauseRequired {
+		if len(got.Domains) != len(want.Domains) || len(got.UnmatchedDomains) != len(want.UnmatchedDomains) ||
+			len(got.TailorRequiredDomains) != len(want.TailorRequiredDomains) || got.PauseRequired != want.PauseRequired {
 			t.Fatalf("chunk %d routing mismatch:\ngot:  %+v\nwant: %+v", i, got, want)
 		}
 		for d := range want.Domains {
 			if got.Domains[d].Domain != want.Domains[d].Domain ||
-				got.Domains[d].Query != want.Domains[d].Query ||
+				got.Domains[d].Source != want.Domains[d].Source ||
 				got.Domains[d].Matched != want.Domains[d].Matched ||
 				len(got.Domains[d].Matches) != len(want.Domains[d].Matches) {
 				t.Errorf("chunk %d domain %d mismatch: got=%+v want=%+v", i, d, got.Domains[d], want.Domains[d])
 			}
 		}
-	}
-	if len(cache) == 0 {
-		t.Errorf("expected cross-chunk skill match cache to be populated")
+		for tr := range want.TailorRequiredDomains {
+			if got.TailorRequiredDomains[tr].TargetPath != want.TailorRequiredDomains[tr].TargetPath ||
+				got.TailorRequiredDomains[tr].Reason != want.TailorRequiredDomains[tr].Reason {
+				t.Errorf("chunk %d tailor_required[%d] mismatch: got=%+v want=%+v", i, tr, got.TailorRequiredDomains[tr], want.TailorRequiredDomains[tr])
+			}
+		}
 	}
 }
 
@@ -3608,7 +3645,7 @@ func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
 		"| `git-workflow` | `stewardkit-tailored-git-workflow` | `cache` [tailored] |",
 		"| `triage` | _tailor required_ | `tailor_required` (`unmatched`) |",
 		"stewardkit skills tailor-brief --domain triage --storage repo",
-		"stewardkit skills validate",
+		"stewardkit skills validate --domain triage -- ",
 	} {
 		if !strings.Contains(rep.BundleMarkdown, want) {
 			t.Errorf("bundle missing %q\n---\n%s", want, rep.BundleMarkdown)
@@ -3682,4 +3719,89 @@ func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
 	if !strings.Contains(baseRep.BundleMarkdown, "## Live Repo-Context Packet") {
 		t.Errorf("baseline bundle missing Live Repo-Context Packet")
 	}
+
+	// 5. S4-F2 / S4-F3 / S4-F4 / S4-F5: Markdown injection escaping, shell-quoted validate path,
+	//    URL userinfo redaction, and accurate invalid_repo_skill domain attribution.
+	t.Run("render_hardening_quoting_escaping_redaction_and_attribution", func(t *testing.T) {
+		craftedPkt := &skills.RepoContextPacket{
+			Languages: []string{"Go <!-- comment"},
+			Runtimes:  []string{"go 1.24 <!-- unclosed"},
+			Manifests: []skills.ManifestSummary{{
+				Path:      "go.mod",
+				Ecosystem: "Go",
+				Runtime:   "go 1.24 [evil](https://evil.example)",
+				KeyDeps:   []string{"dep<!--comment", "[link](https://evil.example)"},
+			}},
+			Policy: skills.RepoPolicyCues{
+				Mode:              "project",
+				Profile:           "standard",
+				OrchestrationMode: "subagents",
+				DefaultBranch:     "main",
+			},
+			Fingerprint: skills.TailorFingerprint{
+				StewardKitVersion: "1.1.0",
+				StackManifestHash: strings.Repeat("a", 64),
+				RulesHash:         strings.Repeat("b", 64),
+			},
+		}
+		liveLines := strings.Join(renderLiveRepoContextLines(craftedPkt), "\n")
+		// Every untrusted runtime/dep must be wrapped inside backticks so `<!--` / `[link](...)` cannot execute as raw Markdown/HTML.
+		if !strings.Contains(liveLines, "`go 1.24 <!-- unclosed`") ||
+			!strings.Contains(liveLines, "`dep<!--comment`") ||
+			!strings.Contains(liveLines, "`[link](https://evil.example)`") {
+			t.Errorf("Live Repo-Context Packet did not wrap untrusted fields in inline code:\n%s", liveLines)
+		}
+
+		mixedSR := &skills.DiffSkillRouting{
+			OrchestrationMode:            "subagents",
+			RequireSpecialistSkills:      false,
+			TailorMissing:                "auto",
+			Storage:                      "repo",
+			PauseRequired:                true,
+			RecommendedSpecialistCatalog: "https://tok_secret@example.com/catalog",
+			UnmatchedDomains:             []string{"backend", "triage"},
+			Domains: []skills.DomainSkillMatch{
+				{Domain: "backend", Source: "tailor_required", TailorReason: "invalid_repo_skill"},
+				{Domain: "triage", Source: "tailor_required", TailorReason: "unmatched"},
+			},
+			TailorRequiredDomains: []skills.TailorRequiredDomain{{
+				Domain:           "backend",
+				Reason:           "invalid_repo_skill",
+				Storage:          "repo",
+				TargetPath:       "/tmp/my repo/$(id)/SKILL.md",
+				BriefCommand:     "stewardkit skills tailor-brief --domain backend --storage repo",
+				ValidationErrors: []string{"poisoned <!-- comment [evil](https://evil.example)"},
+			}},
+		}
+		bindText := strings.Join(renderSpecialistBindingsLines(mixedSR), "\n")
+		if strings.Contains(bindText, "tok_secret") {
+			t.Errorf("catalog URL userinfo leaked into bindings Markdown:\n%s", bindText)
+		}
+		if !strings.Contains(bindText, "fail-closed `invalid_repo_skill` detected for domain(s): `backend`") ||
+			strings.Contains(bindText, "for domain(s): `backend`, `triage`") ||
+			strings.Contains(bindText, "under `require_specialist_skills = true`") {
+			t.Errorf("invalid_repo_skill pause message misattributed domains or inaccurately cited require_specialist_skills:\n%s", bindText)
+		}
+		actText := strings.Join(renderTailoredSpecialistActionsLines(mixedSR), "\n")
+		if !strings.Contains(actText, "stewardkit skills validate --domain backend -- '/tmp/my repo/$(id)/SKILL.md'") {
+			t.Errorf("validate command missing '--domain ... -- <quotedPath>':\n%s", actText)
+		}
+		if !strings.Contains(actText, "`poisoned <!-- comment [evil](https://evil.example)`") {
+			t.Errorf("ValidationErrors not wrapped in inline code:\n%s", actText)
+		}
+
+		// S4-F4: Baseline chunk specialist summary redacts single-token URL userinfo in skill names.
+		chunkSummary := formatChunkSpecialistsSummary(&skills.DiffSkillRouting{
+			Domains: []skills.DomainSkillMatch{{
+				Domain:  "backend",
+				Matched: true,
+				TailoredSkill: &skills.TailoredSkillBinding{
+					Name: "https://chunk_secret_tok@example.com/skill",
+				},
+			}},
+		})
+		if strings.Contains(chunkSummary, "chunk_secret_tok") {
+			t.Errorf("formatChunkSpecialistsSummary leaked URL userinfo: %q", chunkSummary)
+		}
+	})
 }
