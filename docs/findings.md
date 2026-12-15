@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Completed (Dec 14, 2026, 8:52 PM CST) | Round 7 triple-clean on 22c114d: Code Review 0 findings, Security Audit 0/0/0/0, Performance Audit 0/0/0/0; 42 kept findings closed across 7 rounds, 1 dropped (PERF-3), 440/440 tests parity, ready for PR -> release/next. |
+| `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Completed (Dec 14, 2026, 9:16 PM CST) | Stage 3 Round 8 CI test-only fixes (b0cdc6c: cross-OS APPDATA/WriteUserConfig ModeExcluded isolation + -race 1s linear stress ceilings) verified TRIPLE-CLEAN (0 Code / 0-0-0-0 Security / 0-0-0-0 Performance; 0 new findings, 0 nits) |
 
 ## Active Branch Steps & Kept Findings
 
@@ -75,6 +75,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Dec 14, 2026, 9:16 PM CST | — | Stage 3 Round 8 CI test-only fixes (b0cdc6c: cross-OS APPDATA/WriteUserConfig ModeExcluded isolation + -race 1s linear stress ceilings) verified TRIPLE-CLEAN (0 Code / 0-0-0-0 Security / 0-0-0-0 Performance; 0 new findings, 0 nits) |
 | `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Dec 14, 2026, 8:52 PM CST | — | Round 7 triple-clean on 22c114d: Code Review 0 findings, Security Audit 0/0/0/0, Performance Audit 0/0/0/0; 42 kept findings closed across 7 rounds, 1 dropped (PERF-3), 440/440 tests parity, ready for PR -> release/next. |
 | `feat/v1-1-tailor-engine` | Dec 14, 2026, 2:54 PM CST | Dec 14, 2026, 5:18 PM CST | `2407a52` | Implemented `v1.1.0` Stage 2 Tailor Engine (`internal/skills`: deterministic repo context packet, SHA-256 stack & rules fingerprinting, cross-OS cache and opt-in Project Mode `repo_dir` stores with freshness evaluation and symlink-safe prune/clear, promotion with YAML provenance stamping, and 14 embedded role/stack blueprints; PR #164 → `release/next`); closed all 18 kept findings (`S2-1`–`S2-18`, `0` dropped, `0` new follow-ups, 3 non-blocking nits logged) and cleared Round 3 triple-clean at `c384e08` (`0` Bar & `0 Critical / 0 High / 0 Medium / 0 Low`). |
 | `feat/v1-1-specialists-config` | Dec 14, 2026, 11:27 AM CST | Dec 14, 2026, 2:42 PM CST | `079af47` | Implemented `v1.1.0` Stage 1 `[stewardkit.specialists]` config schema, validation, precedence (`42` shared / `21` user / `7` local keys), `DefaultSpecialistCatalog = ""`, surgical `stewardkit sync --backfill-config` & `stewardkit user-config backfill`, `os.Root`-pinned user-config writes, and aligned docs/skills (PR #161 → `release/next`); closed all 9 Round 1 kept findings (`S1-1`–`S1-9`, `0` dropped, `0` follow-ups, 2 non-blocking nits logged) and cleared Round 2 triple-clean at `57a0338` (`0` Bar & `0 Critical / 0 High / 0 Medium / 0 Low`). |
