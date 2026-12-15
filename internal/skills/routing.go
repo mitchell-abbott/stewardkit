@@ -3,12 +3,14 @@ package skills
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -206,6 +208,59 @@ type InferDomainsOptions struct {
 	IncludeTriage        bool
 }
 
+// RoutingCache caches per-query MatchSkills rankings, resolved store directory
+// paths/presence, and per-domain tailored store validation records across
+// multiple MatchSkillsFromPaths calls (such as chunks in a baseline whole-repo
+// sweep). Zero-value &RoutingCache{} is safe to use. Callers must not share a
+// single RoutingCache concurrently across goroutines without synchronization.
+type RoutingCache struct {
+	queries   map[routingQueryCacheKey][]SkillMatch
+	stores    map[routingStoreCacheKey]routingStoreCacheEntry
+	storeDirs map[string]routingStoreDirEntry
+}
+
+type routingQueryCacheKey struct {
+	query string
+	limit int
+}
+
+type routingStoreCacheKey struct {
+	storage string
+	domain  string
+}
+
+type routingStoreCacheEntry struct {
+	rec    *TailoredSkillValidationRecord
+	exists bool
+}
+
+type routingStoreDirEntry struct {
+	dir     string
+	missing bool
+	secErr  error
+}
+
+// NewRoutingCache creates an empty RoutingCache for multi-chunk routing reuse.
+func NewRoutingCache() *RoutingCache {
+	return &RoutingCache{
+		queries:   make(map[routingQueryCacheKey][]SkillMatch),
+		stores:    make(map[routingStoreCacheKey]routingStoreCacheEntry),
+		storeDirs: make(map[string]routingStoreDirEntry),
+	}
+}
+
+func (c *RoutingCache) ensureInit() {
+	if c.queries == nil {
+		c.queries = make(map[routingQueryCacheKey][]SkillMatch)
+	}
+	if c.stores == nil {
+		c.stores = make(map[routingStoreCacheKey]routingStoreCacheEntry)
+	}
+	if c.storeDirs == nil {
+		c.storeDirs = make(map[string]routingStoreDirEntry)
+	}
+}
+
 // MatchFromPathsOptions configures MatchSkillsFromPaths.
 // A nil IncludeCodeReview defaults to true; Limit <= 0 when unset? Callers
 // should pass explicit Limit (or DefaultDiffMatchLimit = 3); passing Limit <= 0
@@ -220,13 +275,21 @@ type MatchFromPathsOptions struct {
 	IncludeTriage        bool
 	Limit                int
 	BaseRef              *string
+	// Optional v1.1.0 tailored-specialist routing inputs.
+	RepoRoot         string
+	Config           *config.Config
+	ContextPacket    *RepoContextPacket
+	CacheDirOverride string
+	Now              *time.Time
+	HomeDir          string
+	Env              map[string]string
+	Platform         string
+	Cache            *RoutingCache
 }
 
 // MatchFromDiffOptions configures MatchSkillsFromDiff.
 // A nil IncludeWorkingTree defaults to true.
-// Limit defaults to DefaultDiffMatchLimit (3) if Limit == 0? No: to allow testing
-// invalid limit <= 0 cleanly, use a *int or validate Limit < 1 when explicit.
-// Here, if Limit == nil it defaults to DefaultDiffMatchLimit (3); if non-nil and
+// Limit defaults to DefaultDiffMatchLimit (3) if Limit == nil; if non-nil and
 // *Limit < 1 it returns SkillsError("limit must be >= 1").
 type MatchFromDiffOptions struct {
 	BaseRef            *string
@@ -236,6 +299,8 @@ type MatchFromDiffOptions struct {
 	IncludeWorkingTree *bool
 	Env                map[string]string
 	Platform           string
+	CacheDirOverride   string
+	Now                *time.Time
 }
 
 // Int returns a pointer to v for optional integer options fields.
@@ -431,7 +496,91 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 	return inferred
 }
 
-// MatchSkillsFromPaths matches installed specialist skills against domains inferred from paths.
+func bindingFromValidationRecord(rec *TailoredSkillValidationRecord) *TailoredSkillBinding {
+	if rec == nil {
+		return nil
+	}
+	name := rec.Meta.Name
+	if name == "" {
+		name = "stewardkit-tailored-" + rec.Domain
+	}
+	return &TailoredSkillBinding{
+		Name:              name,
+		Domain:            rec.Domain,
+		Path:              rec.Path,
+		Storage:           string(rec.Storage),
+		Freshness:         string(rec.Freshness),
+		StewardKitVersion: rec.Meta.StewardKitVersion,
+		StackManifestHash: rec.Meta.StackManifestHash,
+		RulesHash:         rec.Meta.RulesHash,
+		GeneratedAt:       rec.Meta.GeneratedAt,
+	}
+}
+
+func extractValidationErrorMessages(issues []ValidationIssue) []string {
+	if len(issues) == 0 {
+		return nil
+	}
+	limit := len(issues)
+	if limit > 5 {
+		limit = 5
+	}
+	out := make([]string, 0, limit)
+	for _, iss := range issues[:limit] {
+		msg := sanitizeFact(iss.Message)
+		if iss.Code != "" {
+			msg = fmt.Sprintf("[%s] %s", iss.Code, msg)
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
+// ShellQuotePOSIXArg returns a POSIX-shell-safe argument string: bare if every
+// byte is in [A-Za-z0-9._/@:+-], otherwise single-quoted with embedded single
+// quotes escaped as '\'' after stripping control characters.
+func ShellQuotePOSIXArg(s string) string {
+	clean := SanitizeTerminalText(s)
+	if clean == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(clean); i++ {
+		b := clean[i]
+		if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+			b == '.' || b == '_' || b == '/' || b == '@' || b == ':' || b == '+' || b == '-') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return clean
+	}
+	return "'" + strings.ReplaceAll(clean, "'", `'\''`) + "'"
+}
+
+func buildTailorBriefCommand(domain string, storage TailoredStorageKind, baseRef *string) string {
+	cmd := "stewardkit skills tailor-brief --domain " + domain
+	if storage == TailoredStorageRepo {
+		cmd += " --storage repo"
+	}
+	if baseRef != nil {
+		trimmed := strings.TrimSpace(*baseRef)
+		if trimmed != "" && gitutil.ValidateGitRef(trimmed) == nil {
+			cmd += " --base " + ShellQuotePOSIXArg(trimmed)
+		}
+	}
+	return cmd
+}
+
+// MatchSkillsFromPaths routes inferred domains through StewardKit v1.1.0's
+// 4-tier specialist precedence:
+//  1. Validated fresh repo-stored team specialist (Project Mode only)
+//  2. Strong user-installed global specialist (score >= min_match_score)
+//  3. Validated fresh external per-repo cache specialist
+//  4. On-demand tailoring / unmatched fallback (per specialists.tailor_missing)
+//
+// Safe for concurrent calls sharing an immutable *SkillsInventory and *RepoContextPacket.
 func MatchSkillsFromPaths(
 	paths []string,
 	inventory *SkillsInventory,
@@ -440,6 +589,77 @@ func MatchSkillsFromPaths(
 	if opts.Limit < 1 {
 		return DiffSkillRouting{}, newSkillsError("limit must be >= 1")
 	}
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return DiffSkillRouting{}, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+
+	requireSkills := false
+	catalog := config.DefaultSpecialistCatalog
+	mode := "auto"
+	specCfg := config.DefaultSpecialistsConfig()
+	repoMode := ""
+
+	if inventory != nil {
+		requireSkills = inventory.RequireSpecialistSkills
+		catalog = inventory.RecommendedSpecialistCatalog
+		if inventory.OrchestrationMode != "" {
+			mode = inventory.OrchestrationMode
+		}
+		if inventory.HasSpecialistsConfig {
+			if inventory.TailorMissing != "" {
+				specCfg.TailorMissing = inventory.TailorMissing
+			}
+			if inventory.RepoMode == config.ModeProject && inventory.Storage != "" {
+				specCfg.Storage = inventory.Storage
+			} else {
+				specCfg.Storage = config.DefaultSpecialistsStorage
+			}
+			if inventory.RepoDir != "" {
+				specCfg.RepoDir = inventory.RepoDir
+			}
+			specCfg.MinMatchScore = inventory.MinMatchScore
+			specCfg.TTLDays = inventory.TTLDays
+			specCfg.InstalledStaleDays = inventory.InstalledStaleDays
+			repoMode = inventory.RepoMode
+		} else {
+			if inventory.TailorMissing != "" {
+				specCfg.TailorMissing = inventory.TailorMissing
+			}
+			if inventory.RepoMode != "" {
+				repoMode = inventory.RepoMode
+			}
+			if repoMode == config.ModeProject && inventory.Storage != "" {
+				specCfg.Storage = inventory.Storage
+			}
+			if inventory.RepoDir != "" {
+				specCfg.RepoDir = inventory.RepoDir
+			}
+		}
+	}
+	if opts.Config != nil {
+		requireSkills = opts.Config.RequireSpecialistSkills
+		catalog = opts.Config.RecommendedSpecialistCatalog
+		if opts.Config.OrchestrationMode != "" {
+			mode = opts.Config.OrchestrationMode
+		}
+		repoMode = opts.Config.Mode
+		specCfg = opts.Config.Specialists
+		if specCfg.TailorMissing == "" {
+			specCfg.TailorMissing = config.DefaultSpecialistsTailorMissing
+		}
+		if repoMode != config.ModeProject || specCfg.Storage == "" {
+			specCfg.Storage = config.DefaultSpecialistsStorage
+		}
+		if specCfg.RepoDir == "" {
+			specCfg.RepoDir = config.DefaultSpecialistsRepoDir
+		}
+	}
+	tailorMissing := specCfg.TailorMissing
+	effectiveStorage := specCfg.Storage
+	if repoMode != config.ModeProject {
+		effectiveStorage = config.DefaultSpecialistsStorage
+	}
+	minMatchScore := specCfg.MinMatchScore
 
 	inferred := InferDomainsFromPaths(paths, InferDomainsOptions{
 		SecuritySensitive:    opts.SecuritySensitive,
@@ -451,45 +671,445 @@ func MatchSkillsFromPaths(
 		IncludeTriage:        opts.IncludeTriage,
 	})
 
-	queryCache := make(map[string][]SkillMatch, len(inferred))
+	var nowFn func() time.Time
+	if opts.Now != nil {
+		fixed := *opts.Now
+		nowFn = func() time.Time { return fixed }
+	}
+
+	effectiveCfg := opts.Config
+	if effectiveCfg == nil && strings.TrimSpace(opts.RepoRoot) != "" {
+		cfgCopy, _ := config.DefaultConfigForProfile("standard")
+		if repoMode != "" {
+			cfgCopy.Mode = repoMode
+		} else {
+			cfgCopy.Mode = config.ModeGlobal
+		}
+		cfgCopy.Specialists = specCfg
+		effectiveCfg = cfgCopy
+	}
+
+	// Reuse caller's read-only ContextPacket or inspect lazily once if RepoRoot is provided.
+	pkt := opts.ContextPacket
+	if pkt == nil && strings.TrimSpace(opts.RepoRoot) != "" && len(inferred) > 0 {
+		inspected, ierr := InspectRepoContext(context.Background(), opts.RepoRoot, effectiveCfg, TailorContextOptions{})
+		if ierr != nil {
+			return DiffSkillRouting{}, ierr
+		}
+		pkt = inspected
+	}
+
+	hasRepoRoot := strings.TrimSpace(opts.RepoRoot) != ""
+	checkRepoTier := hasRepoRoot && repoMode == config.ModeProject
+	checkCacheTier := hasRepoRoot
+
+	repoStoreOpts := TailorStoreOptions{
+		RepoRoot:         opts.RepoRoot,
+		Config:           effectiveCfg,
+		CacheDirOverride: opts.CacheDirOverride,
+		StorageOverride:  string(TailoredStorageRepo),
+		HomeDir:          opts.HomeDir,
+		Env:              opts.Env,
+		Platform:         opts.Platform,
+		Now:              nowFn,
+	}
+	cacheStoreOpts := TailorStoreOptions{
+		RepoRoot:         opts.RepoRoot,
+		Config:           effectiveCfg,
+		CacheDirOverride: opts.CacheDirOverride,
+		StorageOverride:  string(TailoredStorageCache),
+		HomeDir:          opts.HomeDir,
+		Env:              opts.Env,
+		Platform:         opts.Platform,
+		Now:              nowFn,
+	}
+	activeStoreOpts := cacheStoreOpts
+	if effectiveStorage == string(TailoredStorageRepo) && repoMode == config.ModeProject {
+		activeStoreOpts = repoStoreOpts
+	}
+
+	if opts.Cache != nil {
+		opts.Cache.ensureInit()
+	}
+
+	var (
+		localStoreDirs = make(map[string]routingStoreDirEntry, 2)
+		openRoots      = make(map[string]*os.Root, 2)
+	)
+	defer func() {
+		for _, rh := range openRoots {
+			if rh != nil {
+				_ = rh.Close()
+			}
+		}
+	}()
+
+	getStoreDirInfo := func(storeOpts TailorStoreOptions, storageKey string) (routingStoreDirEntry, error) {
+		if !hasRepoRoot {
+			return routingStoreDirEntry{missing: true}, nil
+		}
+		if opts.Cache != nil {
+			if cached, ok := opts.Cache.storeDirs[storageKey]; ok {
+				return cached, nil
+			}
+		}
+		if cached, ok := localStoreDirs[storageKey]; ok {
+			return cached, nil
+		}
+		dir, _, derr := ResolveTailoredStoreDir(storeOpts)
+		if derr != nil {
+			if isStoreContainmentOrSymlinkErr(derr) {
+				entry := routingStoreDirEntry{secErr: derr}
+				localStoreDirs[storageKey] = entry
+				if opts.Cache != nil {
+					opts.Cache.storeDirs[storageKey] = entry
+				}
+				return entry, nil
+			}
+			return routingStoreDirEntry{}, derr
+		}
+		entry := routingStoreDirEntry{dir: dir}
+		localStoreDirs[storageKey] = entry
+		if opts.Cache != nil {
+			opts.Cache.storeDirs[storageKey] = entry
+		}
+		return entry, nil
+	}
+
+	getOpenStoreRoot := func(storeOpts TailorStoreOptions, storageKey string) (*os.Root, routingStoreDirEntry, error) {
+		entry, err := getStoreDirInfo(storeOpts, storageKey)
+		if err != nil || entry.secErr != nil || entry.missing {
+			return nil, entry, err
+		}
+		if rh, ok := openRoots[storageKey]; ok {
+			return rh, entry, nil
+		}
+		rh, dir, _, oerr := openVerifiedActiveStoreRoot(storeOpts)
+		if oerr != nil {
+			if errors.Is(oerr, os.ErrNotExist) {
+				entry.missing = true
+				localStoreDirs[storageKey] = entry
+				if opts.Cache != nil {
+					opts.Cache.storeDirs[storageKey] = entry
+				}
+				return nil, entry, nil
+			}
+			if isStoreContainmentOrSymlinkErr(oerr) {
+				entry.secErr = oerr
+				localStoreDirs[storageKey] = entry
+				if opts.Cache != nil {
+					opts.Cache.storeDirs[storageKey] = entry
+				}
+				return nil, entry, nil
+			}
+			return nil, entry, oerr
+		}
+		entry.dir = dir
+		localStoreDirs[storageKey] = entry
+		if opts.Cache != nil {
+			opts.Cache.storeDirs[storageKey] = entry
+		}
+		openRoots[storageKey] = rh
+		return rh, entry, nil
+	}
+
+	resolveTargetPath := func(storeOpts TailorStoreOptions, storageKey, domain string) string {
+		if !hasRepoRoot {
+			return ""
+		}
+		slug, serr := ValidateDomainSlug(domain)
+		if serr != nil {
+			return ""
+		}
+		entry, derr := getStoreDirInfo(storeOpts, storageKey)
+		if derr != nil || entry.secErr != nil || entry.dir == "" {
+			return ""
+		}
+		return filepath.Join(entry.dir, slug, "SKILL.md")
+	}
+
+	var queryCache map[string][]SkillMatch
+	if opts.Cache == nil {
+		queryCache = make(map[string][]SkillMatch, len(inferred))
+	}
+	lookupStoreDomain := func(storeOpts TailorStoreOptions, storageKey, domain string) (*TailoredSkillValidationRecord, bool, error) {
+		if opts.Cache != nil {
+			key := routingStoreCacheKey{storage: storageKey, domain: domain}
+			if cached, ok := opts.Cache.stores[key]; ok {
+				return cached.rec, cached.exists, nil
+			}
+		}
+		slug, serr := ValidateDomainSlug(domain)
+		if serr != nil {
+			return nil, false, serr
+		}
+		rh, entry, err := getOpenStoreRoot(storeOpts, storageKey)
+		if err != nil {
+			return nil, false, err
+		}
+		var (
+			rec    *TailoredSkillValidationRecord
+			exists bool
+		)
+		switch {
+		case entry.secErr != nil:
+			rec = makeInvalidValidationRecord(slug, "", TailoredStorageKind(storageKey), "store_security_violation", entry.secErr.Error())
+			exists = true
+		case entry.missing || rh == nil:
+			rec, exists = nil, false
+		default:
+			rec, exists = validateTailoredSkillInOpenRoot(context.Background(), rh, entry.dir, slug, TailoredStorageKind(storageKey), storeOpts, pkt)
+		}
+		if opts.Cache != nil {
+			opts.Cache.stores[routingStoreCacheKey{storage: storageKey, domain: domain}] = routingStoreCacheEntry{rec: rec, exists: exists}
+		}
+		return rec, exists, nil
+	}
+	lookupQuery := func(query string) ([]SkillMatch, error) {
+		if opts.Cache != nil {
+			key := routingQueryCacheKey{query: query, limit: opts.Limit}
+			if cached, ok := opts.Cache.queries[key]; ok {
+				return cached, nil
+			}
+			ranked, err := MatchSkills(query, inventory, opts.Limit)
+			if err != nil {
+				return nil, err
+			}
+			opts.Cache.queries[key] = ranked
+			return ranked, nil
+		}
+		if ranked, ok := queryCache[query]; ok {
+			return ranked, nil
+		}
+		ranked, err := MatchSkills(query, inventory, opts.Limit)
+		if err != nil {
+			return nil, err
+		}
+		queryCache[query] = ranked
+		return ranked, nil
+	}
+
 	domainMatches := make([]DomainSkillMatch, 0, len(inferred))
 	unmatched := make([]string, 0)
+	tailorRequired := make([]TailorRequiredDomain, 0)
+	hasInvalidRepoSkill := false
 
 	for _, dom := range inferred {
-		ranked, cached := queryCache[dom.Query]
-		if !cached {
-			var err error
-			ranked, err = MatchSkills(dom.Query, inventory, opts.Limit)
-			if err != nil {
-				return DiffSkillRouting{}, err
+		var (
+			repoStaleReason string
+			repoStalePath   string
+			weakName        string
+			weakScore       float64
+			cacheReason     string
+			cachePath       string
+			cacheValErrs    []string
+		)
+
+		// Tier 1: Repo-stored team specialist (Project Mode only).
+		if checkRepoTier {
+			rec, exists, verr := lookupStoreDomain(repoStoreOpts, string(TailoredStorageRepo), dom.Domain)
+			if verr != nil {
+				return DiffSkillRouting{}, verr
 			}
-			queryCache[dom.Query] = ranked
+			if exists && rec != nil {
+				if rec.Valid && rec.Freshness == FreshnessFresh {
+					domainMatches = append(domainMatches, DomainSkillMatch{
+						Domain:        dom.Domain,
+						Query:         dom.Query,
+						Files:         nonNilStrings(dom.Files),
+						Matched:       true,
+						Matches:       []SkillMatch{},
+						Source:        string(TailoredStorageRepo),
+						TailoredSkill: bindingFromValidationRecord(rec),
+					})
+					continue
+				}
+				if !rec.Valid {
+					// Fail closed: never bind or silently fall back past an invalid/poisoned repo skill.
+					hasInvalidRepoSkill = true
+					unmatched = append(unmatched, dom.Domain)
+					valErrs := extractValidationErrorMessages(rec.Errors)
+					src := "unmatched"
+					if tailorMissing != "off" {
+						src = "tailor_required"
+						tailorRequired = append(tailorRequired, TailorRequiredDomain{
+							Domain:           dom.Domain,
+							Reason:           "invalid_repo_skill",
+							Storage:          string(TailoredStorageRepo),
+							TargetPath:       resolveTargetPath(repoStoreOpts, string(TailoredStorageRepo), dom.Domain),
+							ExistingPath:     rec.Path,
+							BriefCommand:     buildTailorBriefCommand(dom.Domain, TailoredStorageRepo, opts.BaseRef),
+							ValidationErrors: valErrs,
+						})
+					}
+					domainMatches = append(domainMatches, DomainSkillMatch{
+						Domain:       dom.Domain,
+						Query:        dom.Query,
+						Files:        nonNilStrings(dom.Files),
+						Matched:      false,
+						Matches:      []SkillMatch{},
+						Source:       src,
+						TailorReason: "invalid_repo_skill",
+					})
+					continue
+				}
+				// Structurally valid but stale repo skill.
+				repoStaleReason = string(rec.Freshness)
+				repoStalePath = rec.Path
+				if effectiveStorage == string(TailoredStorageRepo) {
+					unmatched = append(unmatched, dom.Domain)
+					src := "unmatched"
+					if tailorMissing != "off" {
+						src = "tailor_required"
+						tailorRequired = append(tailorRequired, TailorRequiredDomain{
+							Domain:       dom.Domain,
+							Reason:       repoStaleReason,
+							Storage:      string(TailoredStorageRepo),
+							TargetPath:   resolveTargetPath(repoStoreOpts, string(TailoredStorageRepo), dom.Domain),
+							ExistingPath: rec.Path,
+							BriefCommand: buildTailorBriefCommand(dom.Domain, TailoredStorageRepo, opts.BaseRef),
+						})
+					}
+					domainMatches = append(domainMatches, DomainSkillMatch{
+						Domain:       dom.Domain,
+						Query:        dom.Query,
+						Files:        nonNilStrings(dom.Files),
+						Matched:      false,
+						Matches:      []SkillMatch{},
+						Source:       src,
+						TailorReason: repoStaleReason,
+					})
+					continue
+				}
+			}
 		}
-		matched := len(ranked) > 0
-		if !matched {
-			unmatched = append(unmatched, dom.Domain)
+
+		// Tier 2: Strong user-installed global specialist (score >= min_match_score).
+		ranked, err := lookupQuery(dom.Query)
+		if err != nil {
+			return DiffSkillRouting{}, err
 		}
-		domainMatches = append(domainMatches, DomainSkillMatch{
-			Domain:  dom.Domain,
-			Query:   dom.Query,
-			Files:   nonNilStrings(dom.Files),
-			Matched: matched,
-			Matches: slices.Clone(ranked),
-		})
+		if len(ranked) > 0 {
+			if tailorMissing == "off" || ranked[0].Score >= minMatchScore {
+				domainMatches = append(domainMatches, DomainSkillMatch{
+					Domain:  dom.Domain,
+					Query:   dom.Query,
+					Files:   nonNilStrings(dom.Files),
+					Matched: true,
+					Matches: slices.Clone(ranked),
+					Source:  "installed",
+				})
+				continue
+			}
+			weakName = ranked[0].Skill.Name
+			weakScore = ranked[0].Score
+		}
+
+		// Tier 3: Validated fresh external per-repo cache specialist.
+		if checkCacheTier {
+			rec, exists, cerr := lookupStoreDomain(cacheStoreOpts, string(TailoredStorageCache), dom.Domain)
+			if cerr != nil {
+				return DiffSkillRouting{}, cerr
+			}
+			if exists && rec != nil {
+				if rec.Valid && rec.Freshness == FreshnessFresh {
+					domainMatches = append(domainMatches, DomainSkillMatch{
+						Domain:        dom.Domain,
+						Query:         dom.Query,
+						Files:         nonNilStrings(dom.Files),
+						Matched:       true,
+						Matches:       []SkillMatch{},
+						Source:        string(TailoredStorageCache),
+						TailoredSkill: bindingFromValidationRecord(rec),
+					})
+					continue
+				}
+				if !rec.Valid {
+					cacheReason = "invalid_cache"
+					cachePath = rec.Path
+					cacheValErrs = extractValidationErrorMessages(rec.Errors)
+				} else {
+					cacheReason = string(rec.Freshness)
+					cachePath = rec.Path
+				}
+			}
+		}
+
+		// Tier 4: Tailor on demand / unmatched fallback.
+		unmatched = append(unmatched, dom.Domain)
+		reason := "unmatched"
+		existingPath := ""
+		var valErrs []string
+		switch {
+		case repoStaleReason != "":
+			reason = repoStaleReason
+			existingPath = repoStalePath
+		case cacheReason == "invalid_cache":
+			reason = "invalid_cache"
+			existingPath = cachePath
+			valErrs = cacheValErrs
+		case cacheReason != "":
+			reason = cacheReason
+			existingPath = cachePath
+		case weakName != "":
+			reason = "weak_match"
+		}
+
+		if tailorMissing != "off" {
+			tailorRequired = append(tailorRequired, TailorRequiredDomain{
+				Domain:           dom.Domain,
+				Reason:           reason,
+				Storage:          effectiveStorage,
+				TargetPath:       resolveTargetPath(activeStoreOpts, effectiveStorage, dom.Domain),
+				ExistingPath:     existingPath,
+				WeakMatchName:    weakName,
+				WeakMatchScore:   weakScore,
+				BriefCommand:     buildTailorBriefCommand(dom.Domain, TailoredStorageKind(effectiveStorage), opts.BaseRef),
+				ValidationErrors: valErrs,
+			})
+			domainMatches = append(domainMatches, DomainSkillMatch{
+				Domain:       dom.Domain,
+				Query:        dom.Query,
+				Files:        nonNilStrings(dom.Files),
+				Matched:      false,
+				Matches:      slices.Clone(ranked),
+				Source:       "tailor_required",
+				TailorReason: reason,
+			})
+		} else {
+			tailorReason := ""
+			if reason != "unmatched" {
+				tailorReason = reason
+			}
+			domainMatches = append(domainMatches, DomainSkillMatch{
+				Domain:       dom.Domain,
+				Query:        dom.Query,
+				Files:        nonNilStrings(dom.Files),
+				Matched:      false,
+				Matches:      slices.Clone(ranked),
+				Source:       "unmatched",
+				TailorReason: tailorReason,
+			})
+		}
 	}
 
-	requireSkills := false
-	catalog := config.DefaultSpecialistCatalog
-	mode := "auto"
-	if inventory != nil {
-		requireSkills = inventory.RequireSpecialistSkills
-		catalog = inventory.RecommendedSpecialistCatalog
-		if inventory.OrchestrationMode != "" {
-			mode = inventory.OrchestrationMode
+	pauseRequired := false
+	if mode != "single-agent" {
+		if hasInvalidRepoSkill {
+			// Fail closed: a poisoned or invalid repo-stored team specialist always pauses
+			// non-single-agent workflows regardless of require_specialist_skills or tailor_missing.
+			pauseRequired = true
+		} else {
+			switch tailorMissing {
+			case "off":
+				pauseRequired = requireSkills && len(unmatched) > 0
+			case "prompt":
+				pauseRequired = len(tailorRequired) > 0 || (requireSkills && len(unmatched) > 0)
+			default: // "auto"
+				pauseRequired = false
+			}
 		}
 	}
-
-	pauseRequired := requireSkills && mode != "single-agent" && len(unmatched) > 0
 
 	return DiffSkillRouting{
 		Domains:                      domainMatches,
@@ -499,6 +1119,10 @@ func MatchSkillsFromPaths(
 		PauseRequired:                pauseRequired,
 		BaseRef:                      cloneStringPtr(opts.BaseRef),
 		OrchestrationMode:            mode,
+		TailorMissing:                tailorMissing,
+		Storage:                      effectiveStorage,
+		MinMatchScore:                minMatchScore,
+		TailorRequiredDomains:        tailorRequired,
 	}, nil
 }
 
@@ -918,6 +1542,15 @@ func MatchSkillsFromDiff(
 		return nil, DiffSkillRouting{}, nil, err
 	}
 
+	var ctxPkt *RepoContextPacket
+	if len(changedPaths) > 0 {
+		pkt, perr := InspectRepoContext(ctx, root, cfg, TailorContextOptions{})
+		if perr != nil {
+			return nil, DiffSkillRouting{}, nil, perr
+		}
+		ctxPkt = pkt
+	}
+
 	routing, err := MatchSkillsFromPaths(changedPaths, inventory, MatchFromPathsOptions{
 		SecuritySensitive:    len(secTriggers) > 0,
 		SecurityFiles:        secFiles,
@@ -928,6 +1561,14 @@ func MatchSkillsFromDiff(
 		IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
 		Limit:                limit,
 		BaseRef:              String(effectiveBase),
+		RepoRoot:             root,
+		Config:               cfg,
+		ContextPacket:        ctxPkt,
+		CacheDirOverride:     opts.CacheDirOverride,
+		Now:                  opts.Now,
+		HomeDir:              resolvedHome,
+		Env:                  opts.Env,
+		Platform:             opts.Platform,
 	})
 	if err != nil {
 		return nil, DiffSkillRouting{}, nil, err

@@ -111,8 +111,27 @@ type TailorStoreOptions struct {
 	// StorageOverride optionally selects "cache" or "repo". In Global Mode,
 	// storage always resolves to "cache" and requesting "repo" fails closed.
 	StorageOverride string
+	// HomeDir, Env, and Platform optionally override host environment resolution
+	// when CacheDirOverride is empty, keeping callers passing HomeDir hermetic.
+	HomeDir  string
+	Env      map[string]string
+	Platform string
 	// Now overrides time.Now for deterministic TTL tests.
 	Now func() time.Time
+}
+
+// TailoredSkillValidationRecord captures a root-confined, Gate A-E validated
+// tailored specialist skill loaded from either repo or cache storage.
+type TailoredSkillValidationRecord struct {
+	Domain    string              `json:"domain"`
+	Path      string              `json:"path"`
+	Storage   TailoredStorageKind `json:"storage"`
+	Meta      TailoredSkillMeta   `json:"meta"`
+	Valid     bool                `json:"valid"`
+	Freshness TailoredFreshness   `json:"freshness"`
+	Reason    string              `json:"reason,omitempty"`
+	Errors    []ValidationIssue   `json:"errors"`
+	Warnings  []ValidationIssue   `json:"warnings"`
 }
 
 // TailorCacheCleanResult reports outcomes of PruneTailoredCache and ClearTailoredCache.
@@ -432,12 +451,262 @@ func openVerifiedDirRoot(dir string) (*os.Root, error) {
 	return rootHandle, nil
 }
 
+// openVerifiedSegmentsInRoot opens baseDir via openVerifiedDirRoot and descends
+// each path segment one at a time via Lstat + OpenRoot + Stat(".") + os.SameFile,
+// rejecting any symlink, junction, or non-directory intermediate or leaf component
+// without TOCTOU races. Returns os.ErrNotExist if baseDir or any segment is absent.
+func openVerifiedSegmentsInRoot(baseDir string, segments []string) (*os.Root, string, error) {
+	strippedBase := stripTrailingDirMarkers(baseDir)
+	cur, err := openVerifiedDirRoot(strippedBase)
+	if err != nil {
+		return nil, "", err
+	}
+	curPath := strippedBase
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			_ = cur.Close()
+			return nil, "", newSkillsError("invalid store path segment %q under %s", seg, baseDir)
+		}
+		nextPath := filepath.Join(curPath, seg)
+		linfo, lerr := cur.Lstat(seg)
+		if lerr != nil {
+			_ = cur.Close()
+			if errors.Is(lerr, os.ErrNotExist) {
+				return nil, "", lerr
+			}
+			return nil, "", wrapSkillsError(lerr, "unable to inspect directory %s: %v", nextPath, lerr)
+		}
+		if fsutil.IsInfoSymlinkOrJunction(linfo) {
+			_ = cur.Close()
+			return nil, "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing symlink or junction directory: %s", nextPath)
+		}
+		if !linfo.IsDir() {
+			_ = cur.Close()
+			return nil, "", newSkillsError("path is not a directory: %s", nextPath)
+		}
+		next, oerr := cur.OpenRoot(seg)
+		if oerr != nil {
+			_ = cur.Close()
+			if errors.Is(oerr, os.ErrNotExist) {
+				return nil, "", oerr
+			}
+			return nil, "", wrapSkillsError(oerr, "unable to open directory %s: %v", nextPath, oerr)
+		}
+		nstat, serr := next.Stat(".")
+		if serr != nil {
+			_ = next.Close()
+			_ = cur.Close()
+			return nil, "", wrapSkillsError(serr, "unable to stat directory %s: %v", nextPath, serr)
+		}
+		if fsutil.IsInfoSymlinkOrJunction(nstat) || !nstat.IsDir() || !os.SameFile(linfo, nstat) {
+			_ = next.Close()
+			_ = cur.Close()
+			return nil, "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "directory resolved through symlink or changed during open: %s", nextPath)
+		}
+		_ = cur.Close()
+		cur = next
+		curPath = nextPath
+	}
+	return cur, curPath, nil
+}
+
+func isWindowsPlatformName(plat string) bool {
+	return strings.EqualFold(strings.TrimSpace(plat), "windows")
+}
+
+func isTrulyAbsoluteEnvPathForOS(raw, plat string) bool {
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return false
+	}
+	if isWindowsPlatformName(plat) {
+		if len(raw) >= 3 && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':' && (raw[2] == '\\' || raw[2] == '/') {
+			return true
+		}
+		if strings.HasPrefix(raw, `\\`) || strings.HasPrefix(raw, "//") {
+			rest := raw[2:]
+			if rest == "" || rest[0] == '\\' || rest[0] == '/' {
+				return false
+			}
+			idx := strings.IndexAny(rest, `/\`)
+			return idx > 0 && idx+1 < len(rest) && rest[idx+1] != '\\' && rest[idx+1] != '/'
+		}
+		return false
+	}
+	return strings.HasPrefix(raw, "/")
+}
+
+func equalResolvedPathForOS(a, b, plat string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if isWindowsPlatformName(plat) {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func isContainedInResolvedHome(candidate, resolvedHome string) bool {
+	if strings.TrimSpace(candidate) == "" || strings.TrimSpace(resolvedHome) == "" {
+		return false
+	}
+	expanded, err := config.ExpandUser(candidate)
+	if err != nil {
+		return false
+	}
+	resolvedCand, err := fsutil.ResolveDirStrictCycles(expanded)
+	if err != nil {
+		resolvedCand = filepath.Clean(expanded)
+	}
+	return fsutil.IsWithinRoot(resolvedHome, resolvedCand)
+}
+
+func osNativeCacheSubdir(homeDir, plat string) string {
+	switch strings.ToLower(strings.TrimSpace(plat)) {
+	case "darwin":
+		return filepath.Join(homeDir, "Library", "Caches")
+	case "windows":
+		return filepath.Join(homeDir, "AppData", "Local")
+	default:
+		return filepath.Join(homeDir, ".cache")
+	}
+}
+
+// resolveTailorCacheBaseForStore is the single canonical resolver for the external
+// tailored-specialist cache base directory across all store operations (read, write,
+// validate, list, prune, clear). Mirrors internal/config/paths.go isolation rules:
+//   - CacheDirOverride wins when non-empty.
+//   - When opts.Env != nil, never consults ambient os.Getenv, os.UserCacheDir, or os.UserHomeDir.
+//   - When opts.Env == nil and a custom HomeDir != os.UserHomeDir() is provided, ambient
+//     XDG_CACHE_HOME/LOCALAPPDATA pointing outside HomeDir are ignored so --home stays hermetic.
+//   - Default host resolution matches os.UserCacheDir() (~/Library/Caches on macOS,
+//     %LOCALAPPDATA% on Windows, ~/.cache on Linux) while honoring XDG_CACHE_HOME on non-Windows.
+func resolveTailorCacheBaseForStore(opts TailorStoreOptions) (string, error) {
+	if rawOverride := strings.TrimSpace(opts.CacheDirOverride); rawOverride != "" {
+		return validateCacheBaseDir(rawOverride, "cache directory override")
+	}
+	plat := strings.ToLower(strings.TrimSpace(opts.Platform))
+	if plat == "" {
+		plat = runtime.GOOS
+	}
+
+	if opts.Env != nil {
+		if isWindowsPlatformName(plat) {
+			if localApp := strings.TrimSpace(opts.Env["LOCALAPPDATA"]); isTrulyAbsoluteEnvPathForOS(localApp, plat) {
+				return validateCacheBaseDir(localApp, "LOCALAPPDATA")
+			}
+		} else {
+			if xdg := strings.TrimSpace(opts.Env["XDG_CACHE_HOME"]); isTrulyAbsoluteEnvPathForOS(xdg, plat) {
+				return validateCacheBaseDir(xdg, "XDG_CACHE_HOME")
+			}
+		}
+		homeRaw := strings.TrimSpace(opts.HomeDir)
+		if homeRaw == "" {
+			if isWindowsPlatformName(plat) {
+				homeRaw = strings.TrimSpace(opts.Env["USERPROFILE"])
+			}
+			if homeRaw == "" {
+				homeRaw = strings.TrimSpace(opts.Env["HOME"])
+			}
+		}
+		if homeRaw == "" {
+			return "", newSkillsError("unable to determine user cache directory from explicit environment")
+		}
+		if strings.ContainsRune(homeRaw, 0) {
+			return "", newSkillsError("invalid home directory: contains NUL byte")
+		}
+		if strings.HasPrefix(homeRaw, "~") {
+			if homeRaw == "~" || strings.HasPrefix(homeRaw, "~/") || strings.HasPrefix(homeRaw, `~\`) {
+				var envHome string
+				if isWindowsPlatformName(plat) {
+					envHome = strings.TrimSpace(opts.Env["USERPROFILE"])
+				}
+				if envHome == "" {
+					envHome = strings.TrimSpace(opts.Env["HOME"])
+				}
+				if envHome == "" {
+					return "", newSkillsError("unable to expand '~' in home directory %q from explicit environment (HOME/USERPROFILE not set)", homeRaw)
+				}
+				if homeRaw == "~" {
+					homeRaw = envHome
+				} else {
+					homeRaw = filepath.Join(envHome, homeRaw[2:])
+				}
+			} else {
+				return "", newSkillsError("unsupported tilde user expansion in home directory %q under explicit environment", homeRaw)
+			}
+		}
+		return validateCacheBaseDir(osNativeCacheSubdir(homeRaw, plat), "home cache directory")
+	}
+
+	rawRealHome, realHomeErr := os.UserHomeDir()
+	var realHome string
+	if realHomeErr == nil && strings.TrimSpace(rawRealHome) != "" {
+		if resolved, rerr := fsutil.ResolveDirStrictCycles(rawRealHome); rerr == nil {
+			realHome = resolved
+		} else {
+			realHome = filepath.Clean(rawRealHome)
+		}
+	}
+
+	var (
+		homePath   string
+		customHome bool
+	)
+	if rawHome := strings.TrimSpace(opts.HomeDir); rawHome != "" {
+		expanded, expErr := config.ExpandUser(rawHome)
+		if expErr != nil {
+			return "", wrapSkillsError(expErr, "unable to expand home directory %q: %v", rawHome, expErr)
+		}
+		resolved, rerr := fsutil.ResolveDirStrictCycles(expanded)
+		if rerr != nil {
+			return "", wrapSkillsError(rerr, "unable to resolve home directory %q: %v", rawHome, rerr)
+		}
+		homePath = resolved
+		customHome = realHome == "" || !equalResolvedPathForOS(homePath, realHome, plat)
+	} else {
+		homePath = realHome
+		customHome = false
+	}
+
+	if !customHome {
+		if isWindowsPlatformName(plat) {
+			if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); isTrulyAbsoluteEnvPathForOS(localApp, plat) {
+				return validateCacheBaseDir(localApp, "LOCALAPPDATA")
+			}
+		} else {
+			if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); isTrulyAbsoluteEnvPathForOS(xdg, plat) {
+				return validateCacheBaseDir(xdg, "XDG_CACHE_HOME")
+			}
+		}
+		if plat == runtime.GOOS {
+			if userCache, err := os.UserCacheDir(); err == nil && strings.TrimSpace(userCache) != "" {
+				return validateCacheBaseDir(userCache, "user cache directory")
+			}
+		}
+		if homePath != "" {
+			return validateCacheBaseDir(osNativeCacheSubdir(homePath, plat), "home cache directory")
+		}
+		return "", newSkillsError("unable to determine user cache directory")
+	}
+
+	// Custom HomeDir with ambient env: only honor ambient cache env if contained within homePath.
+	if isWindowsPlatformName(plat) {
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); isTrulyAbsoluteEnvPathForOS(localApp, plat) && isContainedInResolvedHome(localApp, homePath) {
+			return validateCacheBaseDir(localApp, "LOCALAPPDATA")
+		}
+	} else {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); isTrulyAbsoluteEnvPathForOS(xdg, plat) && isContainedInResolvedHome(xdg, homePath) {
+			return validateCacheBaseDir(xdg, "XDG_CACHE_HOME")
+		}
+	}
+	return validateCacheBaseDir(osNativeCacheSubdir(homePath, plat), "home cache directory")
+}
+
 // ResolveTailorCacheRoot resolves the base tailored specialist cache directory
 // (`<base>/stewardkit/tailored`), honoring overrideCacheDir, then XDG_CACHE_HOME,
-// then os.UserCacheDir(), with `~/.cache` fallback. Rejects symlinked leaves and
-// dangling/cyclic symlink ancestors cleanly.
+// then os.UserCacheDir(), with OS-native home cache fallback. Rejects symlinked
+// leaves and dangling/cyclic symlink ancestors cleanly.
 func ResolveTailorCacheRoot(overrideCacheDir string) (string, error) {
-	return resolveTailorCacheRootWithEnv(overrideCacheDir, os.Getenv)
+	return resolveTailorCacheRootForStore(TailorStoreOptions{CacheDirOverride: overrideCacheDir})
 }
 
 func resolveTailorCacheBaseWithEnv(overrideCacheDir string, lookupEnv func(string) string) (string, error) {
@@ -447,9 +716,13 @@ func resolveTailorCacheBaseWithEnv(overrideCacheDir string, lookupEnv func(strin
 	if rawOverride := strings.TrimSpace(overrideCacheDir); rawOverride != "" {
 		return validateCacheBaseDir(rawOverride, "cache directory override")
 	}
-	if xdg := strings.TrimSpace(lookupEnv("XDG_CACHE_HOME")); xdg != "" {
-		if !strings.ContainsRune(xdg, 0) && filepath.IsAbs(xdg) {
+	if !isWindowsPlatformName(runtime.GOOS) {
+		if xdg := strings.TrimSpace(lookupEnv("XDG_CACHE_HOME")); isTrulyAbsoluteEnvPathForOS(xdg, runtime.GOOS) {
 			return validateCacheBaseDir(xdg, "XDG_CACHE_HOME")
+		}
+	} else {
+		if localApp := strings.TrimSpace(lookupEnv("LOCALAPPDATA")); isTrulyAbsoluteEnvPathForOS(localApp, runtime.GOOS) {
+			return validateCacheBaseDir(localApp, "LOCALAPPDATA")
 		}
 	}
 	if userCache, err := os.UserCacheDir(); err == nil && strings.TrimSpace(userCache) != "" {
@@ -459,7 +732,7 @@ func resolveTailorCacheBaseWithEnv(overrideCacheDir string, lookupEnv func(strin
 	if err != nil || strings.TrimSpace(home) == "" {
 		return "", wrapSkillsError(err, "unable to determine user cache directory")
 	}
-	return validateCacheBaseDir(filepath.Join(home, ".cache"), "fallback ~/.cache directory")
+	return validateCacheBaseDir(osNativeCacheSubdir(home, runtime.GOOS), "fallback home cache directory")
 }
 
 func resolveTailorCacheRootWithEnv(overrideCacheDir string, lookupEnv func(string) string) (string, error) {
@@ -467,15 +740,7 @@ func resolveTailorCacheRootWithEnv(overrideCacheDir string, lookupEnv func(strin
 	if err != nil {
 		return "", err
 	}
-	skDir := filepath.Join(base, "stewardkit")
-	if err := rejectSymlinkOrNonDirIfExists(skDir); err != nil {
-		return "", err
-	}
-	tailoredDir := filepath.Join(skDir, "tailored")
-	if err := rejectSymlinkOrNonDirIfExists(tailoredDir); err != nil {
-		return "", err
-	}
-	return tailoredDir, nil
+	return finishTailoredCacheRoot(base)
 }
 
 func validateCacheBaseDir(raw, label string) (string, error) {
@@ -507,15 +772,12 @@ func rejectSymlinkOrNonDirIfExists(p string) error {
 	return nil
 }
 
-// ResolveRepoSpecialistsDir resolves and validates `<repo>/<specialists.repo_dir>`.
-// Fails closed outside Project Mode (Global Mode always uses external cache only;
-// Excluded Mode fails closed) and rejects path escapes or symlink/junction segments inside repoRoot.
-func ResolveRepoSpecialistsDir(repoRoot string, cfg *config.Config) (string, error) {
+func resolveRepoSpecialistsComponents(repoRoot string, cfg *config.Config) (resolvedRepo, cleanedRepoDir, contained string, err error) {
 	if cfg != nil && cfg.Mode == config.ModeExcluded {
-		return "", newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+		return "", "", "", newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 	if cfg == nil || cfg.Mode != config.ModeProject {
-		return "", newSkillsError("repo specialists storage requires Project Mode (.stewardkit.toml); Global Mode uses external cache only")
+		return "", "", "", newSkillsError("repo specialists storage requires Project Mode (.stewardkit.toml); Global Mode uses external cache only")
 	}
 	repoDir := cfg.Specialists.RepoDir
 	if strings.TrimSpace(repoDir) == "" {
@@ -524,31 +786,115 @@ func ResolveRepoSpecialistsDir(repoRoot string, cfg *config.Config) (string, err
 	specCheck := config.DefaultSpecialistsConfig()
 	specCheck.RepoDir = repoDir
 	if err := specCheck.Validate(); err != nil {
-		return "", wrapSkillsError(err, "invalid specialists.repo_dir: %v", err)
+		return "", "", "", wrapSkillsError(err, "invalid specialists.repo_dir: %v", err)
 	}
-	cleanedRepoDir := specCheck.RepoDir
+	cleanedRepoDir = specCheck.RepoDir
 
 	expandedRepo, err := config.ExpandUser(strings.TrimSpace(repoRoot))
 	if err != nil {
-		return "", wrapSkillsError(err, "unable to expand repository root %q: %v", repoRoot, err)
+		return "", "", "", wrapSkillsError(err, "unable to expand repository root %q: %v", repoRoot, err)
 	}
-	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
+	resolvedRepo, err = fsutil.ResolveDirStrictCycles(expandedRepo)
 	if err != nil {
-		return "", wrapSkillsError(err, "unable to resolve repository directory %q: %v", repoRoot, err)
+		return "", "", "", wrapSkillsError(err, "unable to resolve repository directory %q: %v", repoRoot, err)
 	}
 	info, statErr := os.Stat(resolvedRepo)
 	if statErr != nil || !info.IsDir() {
-		return "", newSkillsError("repository path is not an accessible directory: %s", repoRoot)
+		return "", "", "", newSkillsError("repository path is not an accessible directory: %s", repoRoot)
 	}
 
-	contained, err := fsutil.EnsureContained(resolvedRepo, cleanedRepoDir)
+	contained, err = fsutil.EnsureContained(resolvedRepo, cleanedRepoDir)
 	if err != nil {
-		return "", wrapSkillsError(err, "specialists.repo_dir containment check failed: %v", err)
+		return "", "", "", wrapSkillsError(err, "specialists.repo_dir containment check failed: %v", err)
 	}
-	if err := rejectSymlinkOrNonDirIfExists(contained); err != nil {
+	return resolvedRepo, cleanedRepoDir, contained, nil
+}
+
+// ResolveRepoSpecialistsDir resolves and validates `<repo>/<specialists.repo_dir>`.
+// Fails closed outside Project Mode (Global Mode always uses external cache only;
+// Excluded Mode fails closed) and rejects path escapes or symlink/junction segments inside repoRoot.
+func ResolveRepoSpecialistsDir(repoRoot string, cfg *config.Config) (string, error) {
+	resolvedRepo, cleanedRepoDir, contained, err := resolveRepoSpecialistsComponents(repoRoot, cfg)
+	if err != nil {
 		return "", err
 	}
+	// Verify every existing segment from resolvedRepo through cleanedRepoDir is a real dir (no symlinks/junctions).
+	cur := resolvedRepo
+	for _, seg := range strings.Split(cleanedRepoDir, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		if err := rejectSymlinkOrNonDirIfExists(cur); err != nil {
+			return "", err
+		}
+	}
 	return contained, nil
+}
+
+func openVerifiedRepoStoreRoot(repoRoot string, cfg *config.Config) (*os.Root, string, error) {
+	resolvedRepo, cleanedRepoDir, _, err := resolveRepoSpecialistsComponents(repoRoot, cfg)
+	if err != nil {
+		return nil, "", err
+	}
+	var segs []string
+	for _, seg := range strings.Split(cleanedRepoDir, "/") {
+		if seg != "" && seg != "." {
+			segs = append(segs, seg)
+		}
+	}
+	return openVerifiedSegmentsInRoot(resolvedRepo, segs)
+}
+
+func openVerifiedCacheStoreRoot(opts TailorStoreOptions) (*os.Root, string, error) {
+	cacheBase, err := resolveTailorCacheBaseForStore(opts)
+	if err != nil {
+		return nil, "", err
+	}
+	cacheID, err := RepoCacheID(opts.RepoRoot)
+	if err != nil {
+		return nil, "", err
+	}
+	return openVerifiedSegmentsInRoot(cacheBase, []string{"stewardkit", "tailored", cacheID})
+}
+
+func openVerifiedActiveStoreRoot(opts TailorStoreOptions) (*os.Root, string, TailoredStorageKind, error) {
+	kind, err := resolveEffectiveStorage(opts)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if kind == TailoredStorageRepo {
+		rootHandle, dir, oerr := openVerifiedRepoStoreRoot(opts.RepoRoot, opts.Config)
+		return rootHandle, dir, TailoredStorageRepo, oerr
+	}
+	rootHandle, dir, oerr := openVerifiedCacheStoreRoot(opts)
+	return rootHandle, dir, TailoredStorageCache, oerr
+}
+
+// TailoredStoreHasEntries reports whether the repository's active tailored store
+// directory exists and contains at least one entry, without inspecting manifests
+// or reading SKILL.md files. Returns (true, err) on symlink/containment errors so
+// callers can surface fail-closed diagnostics.
+func TailoredStoreHasEntries(opts TailorStoreOptions) (bool, error) {
+	rootHandle, _, _, err := openVerifiedActiveStoreRoot(opts)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return true, err
+	}
+	defer rootHandle.Close()
+
+	dirFile, err := rootHandle.Open(".")
+	if err != nil {
+		return true, err
+	}
+	defer dirFile.Close()
+	entries, rerr := dirFile.ReadDir(1)
+	if rerr != nil && !errors.Is(rerr, io.EOF) {
+		return true, rerr
+	}
+	return len(entries) > 0, nil
 }
 
 func resolveEffectiveStorage(opts TailorStoreOptions) (TailoredStorageKind, error) {
@@ -577,6 +923,26 @@ func resolveEffectiveStorage(opts TailorStoreOptions) (TailoredStorageKind, erro
 	}
 }
 
+func resolveTailorCacheRootForStore(opts TailorStoreOptions) (string, error) {
+	base, err := resolveTailorCacheBaseForStore(opts)
+	if err != nil {
+		return "", err
+	}
+	return finishTailoredCacheRoot(base)
+}
+
+func finishTailoredCacheRoot(base string) (string, error) {
+	skDir := filepath.Join(base, "stewardkit")
+	if err := rejectSymlinkOrNonDirIfExists(skDir); err != nil {
+		return "", err
+	}
+	tailoredDir := filepath.Join(skDir, "tailored")
+	if err := rejectSymlinkOrNonDirIfExists(tailoredDir); err != nil {
+		return "", err
+	}
+	return tailoredDir, nil
+}
+
 // ResolveTailoredStoreDir returns the repository's active tailored specialist directory
 // (`<cacheRoot>/<repoCacheID>` for cache or `<repo>/<repo_dir>` for Project Mode repo storage)
 // without creating any directories on disk.
@@ -592,7 +958,7 @@ func ResolveTailoredStoreDir(opts TailorStoreOptions) (string, TailoredStorageKi
 		}
 		return dir, TailoredStorageRepo, nil
 	}
-	cacheRoot, err := ResolveTailorCacheRoot(opts.CacheDirOverride)
+	cacheRoot, err := resolveTailorCacheRootForStore(opts)
 	if err != nil {
 		return "", "", err
 	}
@@ -634,9 +1000,9 @@ func resolveClock(now func() time.Time) time.Time {
 	return time.Now().UTC()
 }
 
-// exceedsAgeDays reports whether now is strictly more than maxDays*24h after gen,
+// ExceedsAgeDays reports whether now is strictly more than maxDays*24h after gen,
 // using int64 Unix seconds + nanosecond borrow to avoid time.Duration (~292y) overflow.
-func exceedsAgeDays(now, gen time.Time, maxDays int) bool {
+func ExceedsAgeDays(now, gen time.Time, maxDays int) bool {
 	if maxDays <= 0 || !now.After(gen) {
 		return false
 	}
@@ -740,7 +1106,7 @@ func evaluateTailoredContent(
 	if live.RulesHash != "" && meta.RulesHash != live.RulesHash {
 		return finish(meta, FreshnessStaleFingerprint, "rules_hash changed")
 	}
-	if ttlDays > 0 && exceedsAgeDays(resolveClock(now), genTime, ttlDays) {
+	if ttlDays > 0 && ExceedsAgeDays(resolveClock(now), genTime, ttlDays) {
 		return finish(meta, FreshnessStaleTTL, fmt.Sprintf("exceeded ttl_days (%d)", ttlDays))
 	}
 
@@ -879,16 +1245,12 @@ func InspectTailoredSkillInStore(
 	if err != nil {
 		return TailoredSkillRecord{}, false, err
 	}
-	storeDir, kind, err := ResolveTailoredStoreDir(opts)
-	if err != nil {
-		return TailoredSkillRecord{}, false, err
-	}
-	rootHandle, err := openVerifiedDirRoot(storeDir)
+	rootHandle, storeDir, kind, err := openVerifiedActiveStoreRoot(opts)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return TailoredSkillRecord{}, false, nil
 		}
-		return TailoredSkillRecord{}, false, wrapSkillsError(err, "unable to open store directory %s: %v", storeDir, err)
+		return TailoredSkillRecord{}, false, wrapSkillsError(err, "unable to open store directory: %v", err)
 	}
 	defer rootHandle.Close()
 
@@ -905,6 +1267,245 @@ func InspectTailoredSkillInStore(
 	return rec, exists, nil
 }
 
+func makeInvalidValidationRecord(domain, skillPath string, storage TailoredStorageKind, code, msg string) *TailoredSkillValidationRecord {
+	safeMsg := sanitizeFact(msg)
+	return &TailoredSkillValidationRecord{
+		Domain:    domain,
+		Path:      skillPath,
+		Storage:   storage,
+		Valid:     false,
+		Freshness: FreshnessInvalid,
+		Reason:    safeMsg,
+		Errors: []ValidationIssue{
+			{Code: code, Message: safeMsg},
+		},
+		Warnings: []ValidationIssue{},
+	}
+}
+
+func validateTailoredSkillInOpenRoot(
+	ctx context.Context,
+	rootHandle *os.Root,
+	storeDir string,
+	domain string,
+	kind TailoredStorageKind,
+	opts TailorStoreOptions,
+	pkt *RepoContextPacket,
+) (*TailoredSkillValidationRecord, bool) {
+	skillPath := filepath.Join(storeDir, domain, "SKILL.md")
+	dirInfo, dirErr := rootHandle.Lstat(domain)
+	if dirErr != nil {
+		if errors.Is(dirErr, os.ErrNotExist) {
+			return nil, false
+		}
+		return makeInvalidValidationRecord(domain, skillPath, kind, "store_read_error", fmt.Sprintf("unable to inspect domain directory: %v", dirErr)), true
+	}
+	if fsutil.IsInfoSymlinkOrJunction(dirInfo) {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "symlink_rejected", "refusing symlink or junction domain directory"), true
+	}
+	if !dirInfo.IsDir() {
+		return nil, false
+	}
+
+	relSkill := path.Join(domain, "SKILL.md")
+	fileInfo, fileErr := rootHandle.Lstat(relSkill)
+	if fileErr != nil {
+		if errors.Is(fileErr, os.ErrNotExist) {
+			return nil, false
+		}
+		return makeInvalidValidationRecord(domain, skillPath, kind, "store_read_error", fmt.Sprintf("unable to inspect SKILL.md: %v", fileErr)), true
+	}
+	if fsutil.IsInfoSymlinkOrJunction(fileInfo) {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "symlink_rejected", "refusing symlink or junction SKILL.md"), true
+	}
+	if !fileInfo.Mode().IsRegular() {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "non_regular_file", "refusing non-regular SKILL.md"), true
+	}
+	if fileInfo.Size() > MaxSkillReadBytes {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "file_too_large", fmt.Sprintf("SKILL.md exceeds maximum size of %d bytes", MaxSkillReadBytes)), true
+	}
+
+	text, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relSkill, skillPath, MaxSkillReadBytes)
+	if readErr != nil {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "store_read_error", fmt.Sprintf("unable to read SKILL.md: %v", readErr)), true
+	}
+
+	valRes, valErr := ValidateTailoredSkillContent(ctx, skillPath, text, ValidateTailoredOptions{
+		Domain:  domain,
+		Config:  opts.Config,
+		Context: pkt,
+		Now:     opts.Now,
+	})
+	if valErr != nil {
+		return makeInvalidValidationRecord(domain, skillPath, kind, "validation_error", valErr.Error()), true
+	}
+
+	rec := &TailoredSkillValidationRecord{
+		Domain:    domain,
+		Path:      skillPath,
+		Storage:   kind,
+		Meta:      valRes.Meta,
+		Valid:     valRes.OK,
+		Freshness: valRes.Freshness,
+		Errors:    valRes.Errors,
+		Warnings:  valRes.Warnings,
+	}
+	if !valRes.OK {
+		rec.Freshness = FreshnessInvalid
+		if len(valRes.Errors) > 0 {
+			rec.Reason = valRes.Errors[0].Message
+		} else {
+			rec.Reason = "tailored skill failed validation"
+		}
+	} else {
+		if rec.Freshness == "" {
+			rec.Freshness = FreshnessFresh
+		}
+		if rec.Freshness != FreshnessFresh {
+			for _, w := range valRes.Warnings {
+				if w.Code == "stale_tailored_skill" || strings.HasPrefix(w.Code, "stale_") {
+					rec.Reason = w.Message
+					break
+				}
+			}
+			if rec.Reason == "" {
+				rec.Reason = string(rec.Freshness)
+			}
+		}
+	}
+	return rec, true
+}
+
+func isStoreContainmentOrSymlinkErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrPathEscapesRoot) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "symlink") ||
+		strings.Contains(msg, "junction") ||
+		strings.Contains(msg, "containment") ||
+		strings.Contains(msg, "not a directory")
+}
+
+// ValidateTailoredSkillInStore loads a single domain's tailored SKILL.md via
+// root-confined os.Root inspection (never following symlinks/junctions) and
+// runs full Gate A-E validation against pkt.
+// Returns (nil, false, nil) when the store or domain skill does not exist.
+// Fails closed with an invalid record (exists=true, Valid=false) if the store
+// directory, domain directory, or SKILL.md is a symlink/junction, oversized,
+// unreadable, or fails any Gate A-E validation check.
+func ValidateTailoredSkillInStore(
+	ctx context.Context,
+	opts TailorStoreOptions,
+	domain string,
+	pkt *RepoContextPacket,
+) (*TailoredSkillValidationRecord, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return nil, false, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	slug, err := ValidateDomainSlug(domain)
+	if err != nil {
+		return nil, false, err
+	}
+	kind, err := resolveEffectiveStorage(opts)
+	if err != nil {
+		return nil, false, err
+	}
+	rootHandle, storeDir, _, err := openVerifiedActiveStoreRoot(opts)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		if isStoreContainmentOrSymlinkErr(err) {
+			return makeInvalidValidationRecord(slug, "", kind, "store_security_violation", err.Error()), true, nil
+		}
+		return nil, false, err
+	}
+	defer rootHandle.Close()
+
+	rec, exists := validateTailoredSkillInOpenRoot(ctx, rootHandle, storeDir, slug, kind, opts, pkt)
+	return rec, exists, nil
+}
+
+// ValidateAllTailoredSkillsInStore validates all tailored skills in the
+// repository's active store via os.Root confinement + Gate A-E validation.
+// Never creates directories on read and never follows symlinks/junctions.
+func ValidateAllTailoredSkillsInStore(
+	ctx context.Context,
+	opts TailorStoreOptions,
+	pkt *RepoContextPacket,
+) ([]TailoredSkillValidationRecord, []string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return nil, nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	kind, err := resolveEffectiveStorage(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	rootHandle, storeDir, _, err := openVerifiedActiveStoreRoot(opts)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []TailoredSkillValidationRecord{}, []string{}, nil
+		}
+		if isStoreContainmentOrSymlinkErr(err) {
+			rec := makeInvalidValidationRecord("(store)", "", kind, "store_security_violation", err.Error())
+			return []TailoredSkillValidationRecord{*rec}, []string{}, nil
+		}
+		return nil, nil, err
+	}
+	defer rootHandle.Close()
+
+	dirFile, err := rootHandle.Open(".")
+	if err != nil {
+		return nil, nil, wrapSkillsError(err, "unable to list store directory %s: %v", storeDir, err)
+	}
+	defer dirFile.Close()
+
+	entries, readErr := dirFile.ReadDir(maxStoreDirEntries + 1)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return nil, nil, wrapSkillsError(readErr, "unable to list store directory %s: %v", storeDir, readErr)
+	}
+
+	warnings := make([]string, 0)
+	if len(entries) > maxStoreDirEntries {
+		entries = entries[:maxStoreDirEntries]
+		warnings = append(warnings, fmt.Sprintf("store directory %s exceeds %d entries; listing truncated", storeDir, maxStoreDirEntries))
+	}
+
+	records := make([]TailoredSkillValidationRecord, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if _, err := ValidateDomainSlug(name); err != nil {
+			continue
+		}
+		if rec, exists := validateTailoredSkillInOpenRoot(ctx, rootHandle, storeDir, name, kind, opts, pkt); exists && rec != nil {
+			records = append(records, *rec)
+		}
+	}
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].Domain < records[j].Domain
+	})
+	return records, warnings, nil
+}
+
 // ListTailoredSkills lists and evaluates all tailored skills in the repository's active store.
 // Never creates directories on read and never follows symlinks/junctions.
 func ListTailoredSkills(opts TailorStoreOptions, live TailorFingerprint) ([]TailoredSkillRecord, error) {
@@ -916,16 +1517,12 @@ func ListTailoredSkills(opts TailorStoreOptions, live TailorFingerprint) ([]Tail
 // bounded to maxStoreDirEntries, returning any truncation warnings alongside records.
 // Does not retain raw file Content on listed records to bound heap memory.
 func ListTailoredSkillsWithWarnings(opts TailorStoreOptions, live TailorFingerprint) ([]TailoredSkillRecord, []string, error) {
-	storeDir, kind, err := ResolveTailoredStoreDir(opts)
-	if err != nil {
-		return nil, nil, err
-	}
-	rootHandle, err := openVerifiedDirRoot(storeDir)
+	rootHandle, storeDir, kind, err := openVerifiedActiveStoreRoot(opts)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return []TailoredSkillRecord{}, []string{}, nil
 		}
-		return nil, nil, wrapSkillsError(err, "unable to open store directory %s: %v", storeDir, err)
+		return nil, nil, wrapSkillsError(err, "unable to open store directory: %v", err)
 	}
 	defer rootHandle.Close()
 
@@ -1063,7 +1660,7 @@ func WriteTailoredSkill(opts TailorStoreOptions, domain, content string) (string
 	}
 
 	// External cache store: enforce 0700 dir chain + 0600 file atomically inside os.Root.
-	cacheBase, err := resolveTailorCacheBaseWithEnv(opts.CacheDirOverride, os.Getenv)
+	cacheBase, err := resolveTailorCacheBaseForStore(opts)
 	if err != nil {
 		return "", err
 	}
@@ -1071,7 +1668,7 @@ func WriteTailoredSkill(opts TailorStoreOptions, domain, content string) (string
 	if err != nil {
 		return "", err
 	}
-	if _, err := ResolveTailorCacheRoot(opts.CacheDirOverride); err != nil {
+	if _, err := finishTailoredCacheRoot(cacheBase); err != nil {
 		return "", err
 	}
 	storeDir, err := ensureDirSegmentsInRoot(cacheBase, []string{"stewardkit", "tailored", cacheID}, tailoredCacheDirPerm)
@@ -1146,7 +1743,7 @@ func cleanTailoredCache(opts TailorStoreOptions, live *TailorFingerprint, clearA
 		Skipped:        []string{},
 	}
 
-	rootHandle, err := openVerifiedDirRoot(cacheDir)
+	rootHandle, _, err := openVerifiedCacheStoreRoot(cacheOpts)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return res, nil
@@ -1236,12 +1833,14 @@ func cleanTailoredCache(opts TailorStoreOptions, live *TailorFingerprint, clearA
 
 	// Close root handle before attempting safe parent-rooted removal of empty cacheDir (Windows-safe).
 	_ = rootHandle.Close()
-	if parentRoot, pErr := openVerifiedDirRoot(filepath.Dir(cacheDir)); pErr == nil {
-		base := filepath.Base(cacheDir)
-		if info, lErr := parentRoot.Lstat(base); lErr == nil && !fsutil.IsInfoSymlinkOrJunction(info) && info.IsDir() {
-			_ = parentRoot.Remove(base)
+	if cacheBase, bErr := resolveTailorCacheBaseForStore(cacheOpts); bErr == nil {
+		if parentRoot, _, pErr := openVerifiedSegmentsInRoot(cacheBase, []string{"stewardkit", "tailored"}); pErr == nil {
+			base := filepath.Base(cacheDir)
+			if info, lErr := parentRoot.Lstat(base); lErr == nil && !fsutil.IsInfoSymlinkOrJunction(info) && info.IsDir() {
+				_ = parentRoot.Remove(base)
+			}
+			_ = parentRoot.Close()
 		}
-		_ = parentRoot.Close()
 	}
 	return res, nil
 }
@@ -1577,16 +2176,12 @@ func loadPromotionSource(
 	target string,
 ) (srcPath string, srcKind TailoredStorageKind, content string, promotedFrom string, err error) {
 	tryLoad := func(o TailorStoreOptions) (string, TailoredStorageKind, string, bool, error) {
-		storeDir, kind, rerr := ResolveTailoredStoreDir(o)
-		if rerr != nil {
-			return "", "", "", false, rerr
-		}
-		rootHandle, oerr := openVerifiedDirRoot(storeDir)
+		rootHandle, storeDir, kind, oerr := openVerifiedActiveStoreRoot(o)
 		if oerr != nil {
 			if errors.Is(oerr, os.ErrNotExist) {
 				return "", kind, "", false, nil
 			}
-			return "", kind, "", false, wrapSkillsError(oerr, "unable to open store directory %s: %v", storeDir, oerr)
+			return "", kind, "", false, wrapSkillsError(oerr, "unable to open store directory: %v", oerr)
 		}
 		defer rootHandle.Close()
 

@@ -1234,7 +1234,7 @@ func evaluateMetaFreshness(
 	if live.RulesHash != "" && meta.RulesHash != live.RulesHash {
 		return FreshnessStaleFingerprint, "rules_hash does not match live repository rules"
 	}
-	if ttlDays > 0 && exceedsAgeDays(resolveClock(now), genTime, ttlDays) {
+	if ttlDays > 0 && ExceedsAgeDays(resolveClock(now), genTime, ttlDays) {
 		return FreshnessStaleTTL, fmt.Sprintf("tailored skill exceeded ttl_days (%d)", ttlDays)
 	}
 	return FreshnessFresh, ""

@@ -171,7 +171,7 @@ func pyDecodeStringEscapes(raw string) string {
 			i += 2
 		case 'x':
 			if i+4 <= n {
-				if v, err := strconv.ParseUint(raw[i+2:i+4], 16, 32); err == nil {
+				if v, err := strconv.ParseUint(raw[i+2:i+4], 16, 8); err == nil && v <= 0xFF {
 					out.WriteRune(rune(v))
 					i += 4
 					continue
@@ -181,7 +181,7 @@ func pyDecodeStringEscapes(raw string) string {
 			i += 2
 		case 'u':
 			if i+6 <= n {
-				if v, err := strconv.ParseUint(raw[i+2:i+6], 16, 32); err == nil {
+				if v, err := strconv.ParseUint(raw[i+2:i+6], 16, 16); err == nil && v <= 0xFFFF {
 					out.WriteRune(rune(v))
 					i += 6
 					continue
