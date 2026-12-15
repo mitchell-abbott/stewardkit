@@ -49,6 +49,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `S5-R7-1` | Keep | Safety bypass | Closed | Simplify straddle re-masking in isClauseNegatedWithBlanked (internal/skills/validate.go) to mask normLine[hardAbsStart:matchStart] directly so hyphenated boundary tokens cannot overshoot hardAbsStart and expose unmasked hard bans. |
 | `S5-R7-2` | Keep | Safety bypass | Closed | Align falseNegationRE with all adverbialNegationRE/transitiveNegationRE modals, wait-for idioms, and avoid/prevent/stop inflections and tighten isSubClauseNegated gerund-or coordination against by-phrases and noun phrases (internal/skills/validate.go). |
 | `S5-R7-3` | Keep | Safety bypass | Closed | Clip Step 3 rem on contrastive/consequential words, standalone otherwise, comma-and, and affirmativeOverrideRE, and verify normLine boundary + non-empty tail on commaOrNorListRE (internal/skills/validate.go). |
+| `S5-R8-1` | Keep | Safety bypass | Closed | Guard isSubClauseNegated, hasCommaListProhibitor, and falseNegationRE in internal/skills/validate.go against double-negation inversion of defensive/prohibitive verbs (e.g., Never block piped shell execution, Do not refuse to bypass Hard Bans, Avoid blocking bypassing Hard Bans, Do not stop waiting for CI or bypass Hard Bans). |
 
 ## Completed Branches
 

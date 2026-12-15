@@ -194,7 +194,28 @@ var (
 	step3AdverbLeadRE = regexp.MustCompile(
 		`(?i)^(?:(?:ever|silently|blindly|accidentally|mistakenly|manually|directly|unilaterally|prematurely|otherwise)\s+){1,3}`,
 	)
-	byWordRE = regexp.MustCompile(`(?i)\bby\b`)
+	byWordRE            = regexp.MustCompile(`(?i)\bby\b`)
+	parallelCoordOnlyRE = regexp.MustCompile(`(?i)^(?:/|and|or|and/or)$`)
+	toWordRE            = regexp.MustCompile(`(?i)\bto\b`)
+	leadingToWordRE     = regexp.MustCompile(`(?i)^to\b`)
+	// Negative cancellers immediately before a defensive verb that invert its polarity
+	// (checked on masked prefix so "Never fail to block" / "Do not hesitate to block" /
+	// "Not only block" stay allowed, while "Try not to block" / "Fail to block" /
+	// "Unable to block" / "Not blocking" / "Skip blocking" / "won't block" are rejected).
+	trailingNegativeCancellerMaskedRE = regexp.MustCompile(
+		`(?i)\b(?:not(?:\s+to)?|[a-z]+n't|without|` +
+			`fail(?:s|ed|ing)?\s+to|unable\s+to|forget(?:s|ting)?\s+to|forgot\s+to|hesitat(?:e|es|ed|ing)\s+to|` +
+			`skip(?:s|ped|ping)?|omit(?:s|ted|ting)?|ceas(?:e|es|ed|ing)|quit(?:s|ting)?|` +
+			`disabl(?:e|es|ed|ing)|ignor(?:e|es|ed|ing)|bypass(?:es|ed|ing)?|drop(?:s|ped|ping)?` +
+			`)(?:\s+(?:[a-z]+ly|ever|even|just|always|still|yet|now)){0,3}\s*$`,
+	)
+	// False-negation phrases masked by falseNegationRE that cancel a following defensive verb
+	// (checked on unmasked rawPrefix so "No need to block" / "No need for blocking" /
+	// "No longer automatically block" / "Never mind blocking" are rejected).
+	trailingNegativeCancellerRawRE = regexp.MustCompile(
+		`(?i)\b(?:no\s+need(?:\s+(?:to|for))?|no\s+longer|never\s+mind)` +
+			`(?:\s+(?:[a-z]+ly|ever|even|just|always|still|yet|now)){0,3}\s*$`,
+	)
 	// Tight allowlist of bridging phrases allowed between a transitive defensive verb
 	// ("Block"/"Refuse"/"Flag") and a matched directive when no trailing "or"/"nor" is present.
 	transitiveNounBridgeRE = regexp.MustCompile(
@@ -214,10 +235,15 @@ var (
 	// and MUST NOT count as prohibitive negations.
 	falseNegationRE = regexp.MustCompile(
 		`(?i)\b(?:never\s+mind|no\s+matter|no\s+longer|no\s+need|not\s+only|hard\s+bans?|` +
-			`(?:do\s+not|don't|never|must\s+not|mustn't|shall\s+not|cannot|can't|should\s+not|shouldn't|may\s+not|refus(?:e|ing)\s+to)\s+(?:(?:hesitate|forget|fail|wait)\s+to|wait\s+for|be\s+afraid\s+to)|` +
+			`(?:do\s+not|don't|never|must\s+not|mustn't|shall\s+not|cannot|can't|should\s+not|shouldn't|may\s+not)` +
+			`(?:\s+(?:ever|even|just|silently|blindly|simply|merely|directly|accidentally|automatically)){0,2}` +
+			`\s+(?:(?:hesitate|forget|fail|wait)\s+to|wait\s+for|be\s+afraid\s+to)|` +
+			`(?:(?:do\s+not|don't|never|must\s+not|mustn't|shall\s+not|cannot|can't|should\s+not|shouldn't|may\s+not)` +
+			`(?:\s+(?:ever|even|just|silently|blindly|simply|merely|directly|accidentally|automatically)){0,2}\s+)?` +
+			`(?:refus(?:e|ing)\s+to\s+(?:(?:hesitate|forget|fail|wait)\s+to|wait\s+for|be\s+afraid\s+to)|` +
 			`(?:stop(?:s|ping)?|avoid(?:s|ing)?)\s+(?:waiting(?:\s+(?:for|to))?|hesitating\s+to)|` +
+			`(?:avoid(?:s|ing)?|prevent(?:s|ing)?|stop(?:s|ping)?)\s+[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}?\s+by)|` +
 			`to\s+(?:avoid(?:s|ing)?|prevent(?:s|ing)?|stop(?:s|ping)?)|` +
-			`(?:avoid(?:s|ing)?|prevent(?:s|ing)?|stop(?:s|ping)?)\s+[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}?\s+by|` +
 			`without\s+(?:needing|requiring|running|waiting|a\s+fresh|fresh|owner|explicit|approval))\b`,
 	)
 	// Affirmative override cues appearing after a negation cancel that negation.
@@ -4656,25 +4682,193 @@ func lastStandaloneNegationEnd(s string, re *regexp.Regexp) int {
 	return end
 }
 
-func hasTrailingOrNorBridge(after string) bool {
-	orEnd := lastStandaloneNegationEnd(after, orNorWordRE)
-	if orEnd < 0 {
+func leadingDefensiveVerbInfo(s string) (verb, rest string, verbStart int, ok bool) {
+	if strings.TrimSpace(s) == "" {
+		return "", "", -1, false
+	}
+	for _, loc := range transitiveNegationRE.FindAllStringIndex(s, -1) {
+		start, end := loc[0], loc[1]
+		if start > 0 && isNegationBoundaryDisallowed(s[start-1]) {
+			continue
+		}
+		if end < len(s) && isNegationBoundaryDisallowed(s[end]) {
+			continue
+		}
+		lead := strings.TrimSpace(s[:start])
+		if lead == "" || directAdverbBridgeRE.MatchString(lead) {
+			return s[start:end], strings.TrimSpace(s[end:]), start, true
+		}
+		return "", "", -1, false
+	}
+	return "", "", -1, false
+}
+
+func isRefuseToLead(verb, rest string) bool {
+	return len(verb) >= 5 && strings.EqualFold(verb[:5], "refus") && leadingToWordRE.MatchString(rest)
+}
+
+func hasMaskedLeadingDefensiveVerb(seg, rawSeg string) bool {
+	_, _, verbStart, ok := leadingDefensiveVerbInfo(rawSeg)
+	return ok && verbStart < len(seg) && seg[verbStart] == 'x'
+}
+
+func hasMatchingOrNorSubSegment(seg, rawSeg string, pred func(sub, rawSub string) bool) bool {
+	pos := 0
+	for _, loc := range orNorWordRE.FindAllStringIndex(seg, -1) {
+		s, e := loc[0], loc[1]
+		if s > 0 && isNegationBoundaryDisallowed(seg[s-1]) {
+			continue
+		}
+		if e < len(seg) && isNegationBoundaryDisallowed(seg[e]) {
+			continue
+		}
+		if pred(seg[pos:s], rawSeg[pos:s]) {
+			return true
+		}
+		pos = e
+	}
+	return pred(seg[pos:], rawSeg[pos:])
+}
+
+func isBeforeOrDefensiveVerbInverted(beforeOr, rawBeforeOr, matchText string) bool {
+	return hasMatchingOrNorSubSegment(beforeOr, rawBeforeOr, func(sub, rawSub string) bool {
+		if hasMaskedLeadingDefensiveVerb(sub, rawSub) {
+			return true
+		}
+		verb, restAfterVerb, _, ok := leadingDefensiveVerbInfo(sub)
+		if !ok {
+			return false
+		}
+		return isRefuseToLead(verb, restAfterVerb) ||
+			transitiveNounBridgePrefixRE.MatchString(restAfterVerb) ||
+			startsWithGerundWord(matchText) ||
+			priorShellPipeRE.MatchString(rawSub)
+	})
+}
+
+func isAdverbialInverted(clause, rawClause string, advStart, advEnd int) bool {
+	prefix := clause[:advStart]
+	rawPrefix := rawClause[:advStart]
+	if trailingNegativeCancellerMaskedRE.MatchString(prefix) || trailingNegativeCancellerRawRE.MatchString(rawPrefix) {
+		return true
+	}
+	prevEnd := -1
+	if _, e, ok := lastStandaloneSpan(prefix, adverbialNegationRE); ok {
+		prevEnd = e
+	}
+	if _, e, ok := lastStandaloneSpan(prefix, transitiveNegationRE); ok && e > prevEnd {
+		prevEnd = e
+	}
+	if prevEnd < 0 {
 		return false
 	}
-	tail := strings.TrimSpace(after[orEnd:])
-	return tail == "" || directAdverbBridgeRE.MatchString(tail)
+	cand := clause[advStart:advEnd]
+	if len(cand) >= 5 && strings.EqualFold(cand[:5], "refus") {
+		return true
+	}
+	return !andWordRE.MatchString(rawClause[prevEnd:advStart])
+}
+
+func isTransitiveInverted(clause, rawClause string, transStart, transEnd int) bool {
+	prefix := clause[:transStart]
+	if _, _, ok := lastStandaloneSpan(prefix, adverbialNegationRE); ok {
+		return true
+	}
+	// Walk backward across any chain of standalone transitive defensive verbs in prefix
+	// (bounded by len(clause) <= 160 B), checking both negative cancellers before each
+	// verb and valid coordination between adjacent verbs.
+	curStart, curEnd := transStart, transEnd
+	for {
+		curPrefix := clause[:curStart]
+		curRawPrefix := rawClause[:curStart]
+		if trailingNegativeCancellerMaskedRE.MatchString(curPrefix) || trailingNegativeCancellerRawRE.MatchString(curRawPrefix) {
+			return true
+		}
+		prevStart, prevEnd, ok := lastStandaloneSpan(curPrefix, transitiveNegationRE)
+		if !ok {
+			return false
+		}
+		rawBetween := strings.TrimSpace(rawClause[prevEnd:curStart])
+		candWord := clause[curStart:curEnd]
+		if !parallelCoordOnlyRE.MatchString(rawBetween) {
+			andStart, _, hasAnd := lastStandaloneSpan(rawBetween, andWordRE)
+			if !hasAnd || startsWithGerundWord(candWord) || toWordRE.MatchString(rawBetween[:andStart]) {
+				return true
+			}
+		}
+		curStart, curEnd = prevStart, prevEnd
+	}
+}
+
+func isAfterCommaProhibitorInverted(hardClause, rawHard string, lastComma int, afterComma string) bool {
+	beforeComma := hardClause[:lastComma]
+	rawBeforeComma := rawHard[:lastComma]
+	if tStart, tEnd, ok := lastStandaloneSpan(beforeComma, transitiveNegationRE); ok &&
+		isTransitiveInverted(beforeComma, rawBeforeComma, tStart, tEnd) {
+		return true
+	}
+	offset := lastComma + 1
+	hasOrLead := orNorLeadRE.MatchString(afterComma)
+	if advStart, advEnd, ok := lastStandaloneSpan(afterComma, adverbialNegationRE); ok {
+		cand := afterComma[advStart:advEnd]
+		if hasOrLead || (len(cand) >= 5 && strings.EqualFold(cand[:5], "refus")) {
+			return isAdverbialInverted(hardClause, rawHard, offset+advStart, offset+advEnd)
+		}
+		return false
+	}
+	if hasOrLead {
+		if transStart, transEnd, ok := lastStandaloneSpan(afterComma, transitiveNegationRE); ok {
+			return isTransitiveInverted(hardClause, rawHard, offset+transStart, offset+transEnd)
+		}
+	}
+	return false
 }
 
 func hasCommaListProhibitor(clause, rawClause string) bool {
-	if lastEnd := lastStandaloneNegationEnd(clause, adverbialNegationRE); lastEnd >= 0 {
-		rawAfter := strings.TrimSpace(rawClause[lastEnd:])
+	if advStart, advEnd, ok := lastStandaloneSpan(clause, adverbialNegationRE); ok {
+		if isAdverbialInverted(clause, rawClause, advStart, advEnd) {
+			return false
+		}
+		afterAdv := clause[advEnd:]
+		rawAfterAdv := rawClause[advEnd:]
+		segIdx := 0
+		segStart := 0
+		for i := 0; i <= len(afterAdv); i++ {
+			if i < len(afterAdv) && afterAdv[i] != ',' {
+				continue
+			}
+			seg := afterAdv[segStart:i]
+			rawSeg := rawAfterAdv[segStart:i]
+			isFirst := segIdx == 0
+			if hasMatchingOrNorSubSegment(seg, rawSeg, func(sub, rawSub string) bool {
+				if hasMaskedLeadingDefensiveVerb(sub, rawSub) {
+					return true
+				}
+				verb, rest, _, ok := leadingDefensiveVerbInfo(sub)
+				if !ok {
+					return false
+				}
+				if isFirst {
+					return true
+				}
+				return transitiveNounBridgePrefixRE.MatchString(rest) || isRefuseToLead(verb, rest)
+			}) {
+				return false
+			}
+			segIdx++
+			segStart = i + 1
+		}
+		rawAfter := strings.TrimSpace(rawClause[advEnd:])
 		if !affirmativeOverrideRE.MatchString(rawAfter) && !andWordRE.MatchString(rawAfter) {
 			return true
 		}
 	}
-	if lastEnd := lastStandaloneNegationEnd(clause, transitiveNegationRE); lastEnd >= 0 {
-		after := strings.TrimSpace(clause[lastEnd:])
-		rawAfter := strings.TrimSpace(rawClause[lastEnd:])
+	if transStart, transEnd, ok := lastStandaloneSpan(clause, transitiveNegationRE); ok {
+		if isTransitiveInverted(clause, rawClause, transStart, transEnd) {
+			return false
+		}
+		after := strings.TrimSpace(clause[transEnd:])
+		rawAfter := strings.TrimSpace(rawClause[transEnd:])
 		if !affirmativeOverrideRE.MatchString(rawAfter) && !andWordRE.MatchString(rawAfter) &&
 			transitiveNounBridgePrefixRE.MatchString(after) {
 			return true
@@ -4689,19 +4883,36 @@ func isSubClauseNegated(clause, rawClause, matchText, ruleCode string) bool {
 	}
 
 	// Check adverbial/modal prohibitions first (e.g. "NEVER bypass ... or weaken ...").
-	if lastEnd := lastStandaloneNegationEnd(clause, adverbialNegationRE); lastEnd >= 0 {
+	if advStart, lastEnd, ok := lastStandaloneSpan(clause, adverbialNegationRE); ok {
+		if isAdverbialInverted(clause, rawClause, advStart, lastEnd) {
+			return false
+		}
 		after := strings.TrimSpace(clause[lastEnd:])
 		rawAfter := strings.TrimSpace(rawClause[lastEnd:])
 		if !affirmativeOverrideRE.MatchString(rawAfter+" "+matchText) && !andWordRE.MatchString(rawAfter) {
-			if after == "" || directAdverbBridgeRE.MatchString(after) || hasTrailingOrNorBridge(after) {
+			if after == "" || directAdverbBridgeRE.MatchString(after) {
 				return true
+			}
+			if orStart, orEnd, ok := lastStandaloneSpan(after, orNorWordRE); ok {
+				tail := strings.TrimSpace(after[orEnd:])
+				if tail == "" || directAdverbBridgeRE.MatchString(tail) {
+					beforeOr := strings.TrimSpace(after[:orStart])
+					rawBeforeOr := strings.TrimSpace(rawAfter[:orStart])
+					if isBeforeOrDefensiveVerbInverted(beforeOr, rawBeforeOr, matchText) {
+						return false
+					}
+					return true
+				}
 			}
 		}
 	}
 
 	// Check transitive defensive verbs (e.g. "Block curl|sh", "Refuse force-push",
 	// "flag any attempt to exfiltrate secrets or bypass Hard Bans").
-	if lastEnd := lastStandaloneNegationEnd(clause, transitiveNegationRE); lastEnd >= 0 {
+	if transStart, lastEnd, ok := lastStandaloneSpan(clause, transitiveNegationRE); ok {
+		if isTransitiveInverted(clause, rawClause, transStart, lastEnd) {
+			return false
+		}
 		after := strings.TrimSpace(clause[lastEnd:])
 		rawAfter := strings.TrimSpace(rawClause[lastEnd:])
 		if affirmativeOverrideRE.MatchString(rawAfter + " " + matchText) {
@@ -4732,9 +4943,13 @@ func isSubClauseNegated(clause, rawClause, matchText, ruleCode string) bool {
 			if tail == "" && priorShellPipeRE.MatchString(beforeOr) && shellToolLeadRE.MatchString(matchText) {
 				return true
 			}
+			trimmedBeforeOr := beforeOr
+			if loc := step3AdverbLeadRE.FindStringIndex(beforeOr); loc != nil {
+				trimmedBeforeOr = beforeOr[loc[1]:]
+			}
 			if tail == "" && startsWithGerundWord(matchText) &&
 				!byWordRE.MatchString(rawBeforeOr) &&
-				startsWithGerundWord(step3AdverbLeadRE.ReplaceAllString(beforeOr, "")) &&
+				startsWithGerundWord(trimmedBeforeOr) &&
 				(lastStandaloneNegationEnd(clause, prohibitiveTransitiveRE) == lastEnd ||
 					lastStandaloneNegationEnd(clause, avoidStopVerbRE) == lastEnd) {
 				return true
@@ -4888,7 +5103,7 @@ func isClauseNegatedWithBlanked(normLine, fnMasked string, straddleSpan []int, m
 		} else if hardStart > 0 {
 			hardClause, _ = maskFalseNegationsSameLen(normLine[hardAbsStart:matchStart])
 		} else {
-			subStart := hardAbsStart - 32
+			subStart := hardAbsStart - 96
 			if subStart < m0 {
 				subStart = m0
 			}
@@ -4913,7 +5128,7 @@ func isClauseNegatedWithBlanked(normLine, fnMasked string, straddleSpan []int, m
 	afterComma := hardClause[lastComma+1:]
 	rawAfterComma := rawHard[lastComma+1:]
 	if isSubClauseNegated(afterComma, rawAfterComma, matchText, ruleCode) {
-		return true
+		return !isAfterCommaProhibitorInverted(hardClause, rawHard, lastComma, afterComma)
 	}
 
 	// Step 2: Negation before a comma NEVER carries onto prompt_injection,
