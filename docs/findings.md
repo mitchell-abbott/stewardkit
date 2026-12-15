@@ -41,6 +41,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `S5-R5-5` | Keep | Bug / Performance | Closed | Eliminate quadratic O(C^2) unanchored orNorTrailRE prefix re-scanning in isStraddleNegationInvalidatedByComment Step (b) by removing comment-in-negation heuristics (internal/skills/validate.go). |
 | `S5-R5-6` | Keep | Safety bypass | Closed | Add mid-token winStart/remEnd boundary guards and bounded falseNegationRE cross-boundary lookbehind in isClauseNegated (internal/skills/validate.go) to prevent bounded window slicing from fabricating negations or comma-or list terminators. |
 | `S5-R5-7` | Keep | Safety bypass | Closed | Add bounded fail-closed lookback in isClauseNegated Step 0 (internal/skills/validate.go) so prior prohibitors beyond the lookback window before without-gerund phrases cannot fail open. |
+| `S5-R6-1` | Keep | Bug / Bad alert | Closed | Restrict falseNegationRE masking to pre-match spans with non-greedy avoid/prevent-by and constant-time straddling remasking in internal/skills/validate.go so idiomatic Avoid/Prevent-by bullets do not false-positive. |
+| `S5-R6-2` | Keep | Safety bypass | Closed | Mask falseNegationRE spans with neutral placeholder byte x instead of spaces, remove redundant space-blanking in isSubClauseNegated/hasCommaListProhibitor, and check affirmativeOverrideRE/andWordRE on unblanked slices in internal/skills/validate.go. |
+| `S5-R6-3` | Keep | Safety bypass | Closed | Require leading isNegationBoundaryDisallowed check on withoutGerundSuffixRE in Step 0 of isClauseNegatedWithBlanked (internal/skills/validate.go) to block flag/assignment/path-prefixed without bypasses. |
+| `S5-R6-4` | Keep | Safety bypass | Closed | Require trailing isNegationBoundaryDisallowed check on commaOrNorListRE in Step 3 of isClauseNegatedWithBlanked (internal/skills/validate.go) to block hyphenated or slash-joined comma-or bypasses. |
+| `S5-R6-5` | Keep | Safety bypass | Closed | Expand Step 3 sentenceEndRE in internal/skills/validate.go to clip at punctuation and operator clause separators (form-feed, colon, logical AND/OR, em-dash, double-dash, and arrow operators) while preserving URLs and colon identifiers. |
 
 ## Completed Branches
 
