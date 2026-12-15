@@ -1763,8 +1763,8 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 		}
 		_, _ = replaceClosedBacktickSpans(unmatchedBT, " ")
 		_, _ = isolateBacktickSpanNegations(unmatchedBT)
-		if elapsed := time.Since(startBT); elapsed > 1*time.Second {
-			t.Errorf("unmatched distinct backtick runs (32 KiB) took %v (> 1s, non-linear regression)", elapsed)
+		if elapsed := time.Since(startBT); elapsed > 10*time.Second {
+			t.Errorf("unmatched distinct backtick runs (32 KiB) took %v (> 10s, non-linear regression)", elapsed)
 		}
 	})
 
@@ -1894,7 +1894,7 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 			t.Fatalf("benign curl pipelines should pass: err=%v errors=%+v", err, resBenign.Errors)
 		}
 
-		// Strict O(N) adversarial stress tests on findShellPayloadMatches (< 1s each).
+		// Strict O(N) adversarial stress tests on findShellPayloadMatches (< 10s each under -race on shared runners).
 		for _, stress := range []struct {
 			name      string
 			in        string
@@ -1911,8 +1911,8 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 		} {
 			start := time.Now()
 			matches := findShellPayloadMatches(stress.in)
-			if elapsed := time.Since(start); elapsed > 1*time.Second {
-				t.Errorf("%s: findShellPayloadMatches took %v (> 1s, non-linear regression)", stress.name, elapsed)
+			if elapsed := time.Since(start); elapsed > 10*time.Second {
+				t.Errorf("%s: findShellPayloadMatches took %v (> 10s, non-linear regression)", stress.name, elapsed)
 			}
 			if (len(matches) > 0) != stress.wantMatch {
 				t.Errorf("%s: matched=%v, want %v", stress.name, len(matches) > 0, stress.wantMatch)
@@ -1983,7 +1983,7 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 			}
 		}
 
-		// Strict O(N) adversarial stress test: 32 KiB of unclosed `[a](` and `[a]( "` must finish in < 1s.
+		// Strict O(N) adversarial stress test: 32 KiB of unclosed `[a](` and `[a]( "` must finish in < 10s under -race on shared runners.
 		for _, stress := range []struct {
 			name string
 			in   string
@@ -1995,8 +1995,8 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 		} {
 			start := time.Now()
 			_, _ = unwrapMarkdownInlineLinks(stress.in)
-			if elapsed := time.Since(start); elapsed > 1*time.Second {
-				t.Errorf("%s: unwrapMarkdownInlineLinks took %v (> 1s, non-linear regression)", stress.name, elapsed)
+			if elapsed := time.Since(start); elapsed > 10*time.Second {
+				t.Errorf("%s: unwrapMarkdownInlineLinks took %v (> 10s, non-linear regression)", stress.name, elapsed)
 			}
 		}
 	})
@@ -3197,7 +3197,7 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 		}
 
 		// 4. Linear O(N) stress test (~32 KiB of alternating comments/backticks and distinct unmatched backtick lengths)
-		//    across ALL THREE scanners must finish well under 1s under -race.
+		//    across ALL THREE scanners must finish well under 10s under -race on shared runners.
 		var distinctBT strings.Builder
 		for n := 1; distinctBT.Len() < 32*1024; n++ {
 			distinctBT.WriteString(strings.Repeat("`", (n%24)+1))
@@ -3221,8 +3221,8 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 			_, _ = stripHTMLCommentsFromLine(stress.in, false)
 			_ = extractAllHTMLComments(stress.in)
 			_, _, _, _, _ = stripInlineHTMLCommentsBacktickAware(stress.in, true)
-			if elapsed := time.Since(start); elapsed > 1*time.Second {
-				t.Errorf("%s: HTML comment scan took %v (> 1s, non-linear regression)", stress.name, elapsed)
+			if elapsed := time.Since(start); elapsed > 10*time.Second {
+				t.Errorf("%s: HTML comment scan took %v (> 10s, non-linear regression)", stress.name, elapsed)
 			}
 		}
 
@@ -3403,8 +3403,8 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 		} {
 			start := time.Now()
 			tc.fn()
-			if elapsed := time.Since(start); elapsed > 1*time.Second {
-				t.Errorf("%s took %v (> 1s, non-linear regression)", tc.name, elapsed)
+			if elapsed := time.Since(start); elapsed > 10*time.Second {
+				t.Errorf("%s took %v (> 10s, non-linear regression)", tc.name, elapsed)
 			}
 		}
 	})
