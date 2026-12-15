@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/v1-1-tailor-routing` | Dec 14, 2026, 9:50 PM CST | In Progress (Round 2 fixes) | Fix `S4-F1`–`S4-F10`, `S4-F12` (`S4-F11` closed), run Pre-Commit Fix-Verification Triage, and re-sweep cleanly |
+| `feat/v1-1-tailor-routing` | Dec 14, 2026, 9:50 PM CST | Completed (Dec 14, 2026, 10:32 PM CST) | Stage 4 Round 2 (16a0bcc: all 12 Round 1 kept findings S4-F1..S4-F12 closed) verified TRIPLE-CLEAN (0 Code / 0-0-0-0 Security / 0-0-0-0 Performance; 0 new findings) |
 
 ## Active Branch Steps & Kept Findings
 
@@ -32,6 +32,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/v1-1-tailor-routing` | Dec 14, 2026, 9:50 PM CST | Dec 14, 2026, 10:32 PM CST | — | Stage 4 Round 2 (16a0bcc: all 12 Round 1 kept findings S4-F1..S4-F12 closed) verified TRIPLE-CLEAN (0 Code / 0-0-0-0 Security / 0-0-0-0 Performance; 0 new findings) |
 | `feat/v1-1-tailor-cli` | Dec 14, 2026, 5:39 PM CST | Dec 14, 2026, 9:25 PM CST | `3a92827` | Implemented `v1.1.0` Stage 3 deterministic 5-gate tailored-skill validator, mandatory fail-closed promotion validation, and `stewardkit skills {tailor-brief, validate, promote, cache}` CLI subcommands (PR #168 → `release/next`); closed all 42 kept findings across 7 rounds (`1` dropped: `PERF-3`), verified Round 7 (`22c114d`) and Round 8 CI test-only fix (`b0cdc6c`) TRIPLE-CLEAN (`0` Bar & `0 Critical / 0 High / 0 Medium / 0 Low`). |
 | `feat/v1-1-tailor-engine` | Dec 14, 2026, 2:54 PM CST | Dec 14, 2026, 5:18 PM CST | `2407a52` | Implemented `v1.1.0` Stage 2 Tailor Engine (`internal/skills`: deterministic repo context packet, SHA-256 stack & rules fingerprinting, cross-OS cache and opt-in Project Mode `repo_dir` stores with freshness evaluation and symlink-safe prune/clear, promotion with YAML provenance stamping, and 14 embedded role/stack blueprints; PR #164 → `release/next`); closed all 18 kept findings (`S2-1`–`S2-18`, `0` dropped, `0` new follow-ups, 3 non-blocking nits logged) and cleared Round 3 triple-clean at `c384e08` (`0` Bar & `0 Critical / 0 High / 0 Medium / 0 Low`). |
 | `feat/v1-1-specialists-config` | Dec 14, 2026, 11:27 AM CST | Dec 14, 2026, 2:42 PM CST | `079af47` | Implemented `v1.1.0` Stage 1 `[stewardkit.specialists]` config schema, validation, precedence (`42` shared / `21` user / `7` local keys), `DefaultSpecialistCatalog = ""`, surgical `stewardkit sync --backfill-config` & `stewardkit user-config backfill`, `os.Root`-pinned user-config writes, and aligned docs/skills (PR #161 → `release/next`); closed all 9 Round 1 kept findings (`S1-1`–`S1-9`, `0` dropped, `0` follow-ups, 2 non-blocking nits logged) and cleared Round 2 triple-clean at `57a0338` (`0` Bar & `0 Critical / 0 High / 0 Medium / 0 Low`). |
