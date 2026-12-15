@@ -663,9 +663,13 @@ func evaluateTailoredContent(
 	ttlDays int,
 	now func() time.Time,
 ) (TailoredSkillMeta, TailoredFreshness, string) {
+	finish := func(m TailoredSkillMeta, freshness TailoredFreshness, reason string) (TailoredSkillMeta, TailoredFreshness, string) {
+		return sanitizeTailoredMeta(m), freshness, sanitizeFact(reason)
+	}
+
 	fm := ParseFrontmatter(text)
 	if fm == nil {
-		return TailoredSkillMeta{}, FreshnessInvalid, "missing or malformed YAML frontmatter"
+		return finish(TailoredSkillMeta{}, FreshnessInvalid, "missing or malformed YAML frontmatter")
 	}
 
 	name := strings.TrimSpace(fm["name"])
@@ -693,54 +697,54 @@ func evaluateTailoredContent(
 	}
 
 	if name == "" {
-		return meta, FreshnessInvalid, "missing required frontmatter field 'name'"
+		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'name'")
 	}
 	if !meta.Tailored {
-		return meta, FreshnessInvalid, "frontmatter 'tailored' must be true"
+		return finish(meta, FreshnessInvalid, "frontmatter 'tailored' must be true")
 	}
 	slug, slugErr := ValidateDomainSlug(domainRaw)
 	if slugErr != nil {
-		return meta, FreshnessInvalid, fmt.Sprintf("invalid frontmatter 'domain': %v", slugErr)
+		return finish(meta, FreshnessInvalid, fmt.Sprintf("invalid frontmatter 'domain': %v", slugErr))
 	}
 	meta.Domain = slug
 	if expectedDomain != "" && slug != expectedDomain {
-		return meta, FreshnessInvalid, fmt.Sprintf("frontmatter domain %q does not match expected domain %q", slug, expectedDomain)
+		return finish(meta, FreshnessInvalid, fmt.Sprintf("frontmatter domain %q does not match expected domain %q", slug, expectedDomain))
 	}
 	if ver == "" {
-		return meta, FreshnessInvalid, "missing required frontmatter field 'stewardkit_version'"
+		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'stewardkit_version'")
 	}
 	if stackHash == "" {
-		return meta, FreshnessInvalid, "missing required frontmatter field 'stack_manifest_hash'"
+		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'stack_manifest_hash'")
 	}
 	if rulesHash == "" {
-		return meta, FreshnessInvalid, "missing required frontmatter field 'rules_hash'"
+		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'rules_hash'")
 	}
 	if genRaw == "" {
-		return meta, FreshnessInvalid, "missing required frontmatter field 'generated_at'"
+		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'generated_at'")
 	}
 	genTime, err := time.Parse(time.RFC3339Nano, genRaw)
 	if err != nil {
-		return meta, FreshnessInvalid, fmt.Sprintf("invalid RFC3339 'generated_at' timestamp %q", genRaw)
+		return finish(meta, FreshnessInvalid, fmt.Sprintf("invalid RFC3339 'generated_at' timestamp %q", genRaw))
 	}
 
 	if live.StewardKitVersion != "" && meta.StewardKitVersion != live.StewardKitVersion {
-		return meta, FreshnessStaleVersion, fmt.Sprintf(
+		return finish(meta, FreshnessStaleVersion, fmt.Sprintf(
 			"stewardkit_version mismatch (skill=%s, live=%s)",
 			meta.StewardKitVersion,
 			live.StewardKitVersion,
-		)
+		))
 	}
 	if live.StackManifestHash != "" && meta.StackManifestHash != live.StackManifestHash {
-		return meta, FreshnessStaleFingerprint, "stack_manifest_hash changed"
+		return finish(meta, FreshnessStaleFingerprint, "stack_manifest_hash changed")
 	}
 	if live.RulesHash != "" && meta.RulesHash != live.RulesHash {
-		return meta, FreshnessStaleFingerprint, "rules_hash changed"
+		return finish(meta, FreshnessStaleFingerprint, "rules_hash changed")
 	}
 	if ttlDays > 0 && exceedsAgeDays(resolveClock(now), genTime, ttlDays) {
-		return meta, FreshnessStaleTTL, fmt.Sprintf("exceeded ttl_days (%d)", ttlDays)
+		return finish(meta, FreshnessStaleTTL, fmt.Sprintf("exceeded ttl_days (%d)", ttlDays))
 	}
 
-	return meta, FreshnessFresh, ""
+	return finish(meta, FreshnessFresh, "")
 }
 
 // InspectTailoredSkill reads a tailored SKILL.md safely (rejecting symlinks,

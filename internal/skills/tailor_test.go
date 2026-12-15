@@ -1013,6 +1013,69 @@ func TestTailoredStoreWriteInspectListAndFreshnessStates(t *testing.T) {
 			t.Fatalf("expected InspectTailoredSkillInStore to populate Content (ok=%v err=%v len=%d)", ok, err, len(single.Content))
 		}
 	})
+
+	t.Run("R3_6_evaluate_and_list_redact_frontmatter_secrets", func(t *testing.T) {
+		ghTok := "ghp_" + strings.Repeat("K4m5", 10)
+		secretDoc := strings.Join([]string{
+			"---",
+			"name: stewardkit-tailored-security-audit",
+			"description: \"Tailored skill carrying secret " + ghTok + "\"",
+			"tailored: true",
+			"domain: security-audit",
+			"stewardkit_version: " + ghTok,
+			"stack_manifest_hash: " + live.StackManifestHash,
+			"rules_hash: " + live.RulesHash,
+			"generated_at: " + fixedNow.Format(time.RFC3339),
+			"promoted_from: repo:" + ghTok,
+			"---",
+			"",
+			"# Tailored",
+			"",
+		}, "\n")
+		secPath, err := WriteTailoredSkill(globalOpts, "security-audit", secretDoc)
+		if err != nil {
+			t.Fatalf("WriteTailoredSkill failed: %v", err)
+		}
+		inspected := InspectTailoredSkill(secPath, "security-audit", live, 30, TailoredStorageCache, globalOpts.Now)
+		if inspected.Freshness != FreshnessStaleVersion {
+			t.Fatalf("expected FreshnessStaleVersion, got %q (%q)", inspected.Freshness, inspected.Reason)
+		}
+		for label, val := range map[string]string{
+			"Meta.Description":       inspected.Meta.Description,
+			"Meta.StewardKitVersion": inspected.Meta.StewardKitVersion,
+			"Meta.PromotedFrom":      inspected.Meta.PromotedFrom,
+			"Reason":                 inspected.Reason,
+		} {
+			if strings.Contains(val, ghTok) {
+				t.Fatalf("InspectTailoredSkill %s leaked raw secret: %q", label, val)
+			}
+		}
+
+		listed, _, err := ListTailoredSkillsWithWarnings(globalOpts, live)
+		if err != nil {
+			t.Fatalf("ListTailoredSkillsWithWarnings failed: %v", err)
+		}
+		foundSec := false
+		for _, r := range listed {
+			if r.Domain != "security-audit" {
+				continue
+			}
+			foundSec = true
+			for label, val := range map[string]string{
+				"Meta.Description":       r.Meta.Description,
+				"Meta.StewardKitVersion": r.Meta.StewardKitVersion,
+				"Meta.PromotedFrom":      r.Meta.PromotedFrom,
+				"Reason":                 r.Reason,
+			} {
+				if strings.Contains(val, ghTok) {
+					t.Fatalf("ListTailoredSkillsWithWarnings %s leaked raw secret: %q", label, val)
+				}
+			}
+		}
+		if !foundSec {
+			t.Fatal("expected security-audit record in ListTailoredSkillsWithWarnings")
+		}
+	})
 }
 
 func TestPruneAndClearTailoredCacheSymlinkSafe(t *testing.T) {
