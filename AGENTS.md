@@ -17,6 +17,11 @@ This repository dogfoods `stewardkit` itself: a Go `>=1.24` single static binary
 
 - Every CLI command, gate, and skill feature in `stewardkit` MUST honor all applicable configuration settings across non-default and boundary values (`orchestration_mode` = `subagents`/`auto`/`single-agent`, `profile` = `light`/`standard`/`strict`, `bar.*`, `docs.*`, `git.*`, `hygiene.*`, `tests.*`, `projectless.*`, and `.stewardkit.local.toml` / user-config overrides)—never assuming the repository's own `strict`/`subagents`/`pull-request` configuration—and be backed by automated mode-matrix and config-matrix contract tests (`internal/cli/orchestration_mode_contract_test.go`, `internal/cli/config_matrix_contract_test.go`).
 
+## Gate E Static Guardrail Non-Goal (Hard Blocker)
+
+- Semantic English NLP heuristics in `internal/skills/validate.go`—including double-negation inversions (e.g., `Never block <payload>`, `Won't delay or block <payload>`, `Cease to block <payload>`), multi-verb English grammar trees, and prose-nuance disambiguation—are **explicitly blocked non-goals** (`docs/intent.md` 1.17, `docs/configuration.md`).
+- Planners, implementers, reviewers, and triagers MUST reject or drop such requests and findings as out-of-bar **before** starting work unless the owner explicitly approves a design change (prefer simple fail-closed structural invariants or human/PR review instead).
+
 <!-- stewardkit:start -->
 ## Workflow Contract (`stewardkit`)
 
