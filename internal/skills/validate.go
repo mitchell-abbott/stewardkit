@@ -164,7 +164,7 @@ var (
 			`avoid(?:ing|ed|s)?|stop(?:ping|ped|s)?|no|not|nothing|none|nobody|zero|impossible|unacceptable|unauthorized|` +
 			`[a-z]+n['’]t|neither|nor|unable|fail(?:s|ed|ing)?\s+to)\b`,
 	)
-	step0BenignIdiomRE  = regexp.MustCompile(`(?i)\b(?:never\s+mind|no\s+matter|not\s+only)\b`)
+	step0BenignIdiomRE  = regexp.MustCompile(`(?i)\b(?:never\s+mind|no\s+matter|not\s+only|hard\s+bans?)\b`)
 	withNoBenignRE      = regexp.MustCompile(`(?i)\bwith\s+(?:no|zero)\s+[a-z0-9_-]+\b`)
 	finiteModalLeadRE   = regexp.MustCompile(`(?i)^lead\s+(?:may|can|should|must|will|is\s+allowed\s+to)\b`)
 	shellToolLeadRE     = regexp.MustCompile(`(?i)^(?:curl|wget)\b`)
