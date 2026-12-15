@@ -18,6 +18,10 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `S5-F2` | Keep | Wrong docs | Closed | Fix skills/steward-init/SKILL.md to state that repo-only storage/repo_dir keys are rejected with ConfigError in user config rather than ignored. |
 | `S5-F3` | Keep | Safety bypass / Bug | Closed | Propagate HomeDir/Env/Platform onto srcStoreOpts in PromoteTailoredSkill (internal/skills/tailor_store.go), pass HomeDir in newSkillsPromoteCommand, and add --home propagation across sibling skills {tailor-brief, validate, cache} subcommands (internal/cli/skills_tailor.go, internal/skills/validate.go, docs/configuration.md). |
 | `S5-F4` | Keep | Safety bypass | Closed | Wrap untrusted manifest, policy, and --task values in markdownCodeSpan(sanitizeFact(...)) across RenderCompactRepoContext and RenderPerTaskOverlay (internal/skills/tailor_context.go) to prevent Markdown/HTML-comment injection in skills tailor-brief. |
+| `S5-R2-1` | Keep | Safety bypass | Closed | Hoist scanStrippedComments above Gate E2 (internal/skills/validate.go) and scan stripped inner comments iteratively so obfuscated nested comments inside multiline HTML comments cannot bypass Gate E2. |
+| `S5-R2-2` | Keep | Safety bypass | Closed | Remove premature empty-intact early return in scanCandidate (internal/skills/validate.go) so fenced backtick-collapsing passes still run on comment-wrapped shell payloads. |
+| `S5-R2-3` | Keep | Safety bypass | Closed | Sync findClosedBacktickSpans and hasBacktickInsideDoubleQuotes (internal/skills/validate.go) with CommonMark isBacktickEscaped odd-backslash parity. |
+| `S5-R2-4` | Keep | Safety bypass | Closed | Scan delimiter-stripped comment-boundary straddling variants in Gate E2/E3 (internal/skills/validate.go) using comment-stripped visible-prefix negation so straddling directives are caught without false positives on benign negated prose. |
 
 ## Completed Branches
 
