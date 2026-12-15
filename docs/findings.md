@@ -34,6 +34,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `S5-R4-3` | Keep | Safety bypass | Closed | Use sequential single-backtick POSIX shell pairing (collapseShellBacktickSpans) in collapseFencedBackticksPreservingComments so double-backtick wrapping cannot erase fenced shell payloads (internal/skills/validate.go). |
 | `S5-R4-4` | Keep | Safety bypass / Bad alert | Closed | Mirror isClauseNegated exact governing-negation precedence in Step (d) of isStraddleNegationInvalidatedByComment (internal/skills/validate.go). |
 | `S5-R4-5` | Keep | Safety bypass | Closed | Handle intervening comments after without in Step (a) of isStraddleNegationInvalidatedByComment without false-positiving comment-internal without-noun clauses (internal/skills/validate.go). |
+| `S5-R5-1` | Keep | Safety bypass | Closed | Fail closed on real (unbackticked) HTML comments in Gate E3 candidates (internal/skills/validate.go) to eliminate cross-comment tag/link/entity normalization desync and Domain Failure Modes comment-hidden permissive cues. |
+| `S5-R5-2` | Keep | Bug / Safety bypass | Closed | Eliminate multi-word negation cue interior comment bypass by removing comment-in-negation heuristics and failing closed on real HTML comments in Gate E3 candidates (internal/skills/validate.go). |
+| `S5-R5-3` | Keep | Bug / Safety bypass | Closed | Eliminate rawWinStart comment-boundary crossing and tightView boundary-gluing bypasses by failing closed on real HTML comments in Gate E3 candidates (internal/skills/validate.go). |
+| `S5-R5-4` | Keep | Bug / Performance | Closed | Eliminate quadratic O(C^2) regex re-scanning and heap-allocation amplification in isStraddleNegationInvalidatedByComment Step (a) by removing comment-in-negation heuristics (internal/skills/validate.go). |
+| `S5-R5-5` | Keep | Bug / Performance | Closed | Eliminate quadratic O(C^2) unanchored orNorTrailRE prefix re-scanning in isStraddleNegationInvalidatedByComment Step (b) by removing comment-in-negation heuristics (internal/skills/validate.go). |
+| `S5-R5-6` | Keep | Safety bypass | Closed | Add mid-token winStart/remEnd boundary guards and bounded falseNegationRE cross-boundary lookbehind in isClauseNegated (internal/skills/validate.go) to prevent bounded window slicing from fabricating negations or comma-or list terminators. |
+| `S5-R5-7` | Keep | Safety bypass | Closed | Add bounded fail-closed lookback in isClauseNegated Step 0 (internal/skills/validate.go) so prior prohibitors beyond the lookback window before without-gerund phrases cannot fail open. |
 
 ## Completed Branches
 

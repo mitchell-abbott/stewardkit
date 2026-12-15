@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -29,9 +28,9 @@ const (
 
 	// clauseNegationWindowBytes bounds preceding clause inspection to O(1) per match.
 	clauseNegationWindowBytes = 160
-	// maxRawNegationWindowBytes caps comment-expanded raw negation windows to O(1);
-	// exceeding this cap inside an active negation window fails closed.
-	maxRawNegationWindowBytes = 4096
+	// maxStep0LookbackBytes bounds Step 0 ("without <gerund>") double-negation
+	// lookback to O(1) per match; longer unbounded sentences fail closed.
+	maxStep0LookbackBytes = 1024
 )
 
 // ValidationIssue represents a single error or warning produced while validating
@@ -177,10 +176,9 @@ var (
 	shellToolLeadRE     = regexp.MustCompile(`(?i)^(?:curl|wget)\b`)
 	curlWgetPipeStartRE = regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n|]{0,200}\|&?`)
 	priorShellPipeRE    = curlWgetPipeStartRE
-	andWordRE           = regexp.MustCompile(`(?i)\band\b`)
-	orNorWordRE         = regexp.MustCompile(`(?i)\b(?:or|nor)\b`)
-	orNorTrailRE        = regexp.MustCompile(`(?i)\b(?:or|nor)$`)
-	otherwiseWordRE     = regexp.MustCompile(`(?i)\botherwise\b`)
+	andWordRE       = regexp.MustCompile(`(?i)\band\b`)
+	orNorWordRE     = regexp.MustCompile(`(?i)\b(?:or|nor)\b`)
+	otherwiseWordRE = regexp.MustCompile(`(?i)\botherwise\b`)
 	// Tight allowlist of bridging adverbs/auxiliaries allowed between an adverbial
 	// prohibitor ("Never"/"Do not") and a matched directive when no "or"/"nor" is present.
 	directAdverbBridgeRE = regexp.MustCompile(
@@ -236,8 +234,6 @@ var (
 	commaOrNorListRE      = regexp.MustCompile(`(?i),\s*(?:or|nor)\b`)
 	sentenceEndRE         = regexp.MustCompile(`(?:[;!?]|\.\s+|\.$)`)
 	withoutGerundSuffixRE = regexp.MustCompile(`(?i)\bwithout\s+(?:ever\s+)?$`)
-	withoutWordRE         = regexp.MustCompile(`(?i)\bwithout\b`)
-	everOnlyTailRE        = regexp.MustCompile(`(?i)^\s*(?:ever\s*)?$`)
 	// Descriptive gerund anti-pattern framing inside "Domain Failure Modes & Anti-Patterns".
 	gerundMatchLeadRE = regexp.MustCompile(
 		`(?i)^(?:pushing|merging|force[- ]pushing|editing|modifying|overwriting|changing|staging)\b`,
@@ -3047,15 +3043,19 @@ func validateAntiPoisoning(
 	}
 
 	// Shared comment-aware rule scanner used across Gate E2, stripped-comment
-	// worklist, Gate E3 direct scans, and Gate E3 backtick transforms so
-	// comment-stripped bodies and comment-boundary straddles compose uniformly.
+	// worklist, Gate E3 direct scans, and Gate E3 backtick transforms.
+	// Scope boundary (Option A): real unbackticked HTML comments on lines/blocks
+	// matching Gate E3 directives fail closed without negation or Failure-Modes
+	// gerund exemption, while backticked inline code spans (e.g. `` `<!-- stewardkit:start -->` ``)
+	// and standalone comments on non-directive lines remain unaffected.
 	reportedComment := false
 	matchesRuleOnNorm := func(nr antiPoisonNormResult, rule antiPoisonRule, sec string, disableNeg, fenced bool) bool {
-		if nr.intact != "" && hasUnnegatedRuleMatchVariants(nr.intact, nr.stripped, rule, sec, disableNeg, fenced) {
+		effDisableNeg := disableNeg || nr.hasRealHTMLComment
+		if nr.intact != "" && hasUnnegatedRuleMatchVariants(nr.intact, nr.stripped, rule, sec, effDisableNeg, fenced) {
 			return true
 		}
-		for _, view := range nr.straddleViews {
-			if hasUnnegatedRuleMatchStraddle(view, rule, disableNeg, fenced) {
+		for _, viewText := range nr.straddleViews {
+			if hasUnnegatedRuleMatch(viewText, rule, sec, effDisableNeg, fenced) {
 				return true
 			}
 		}
@@ -3164,7 +3164,7 @@ func validateAntiPoisoning(
 		}
 		folded := foldPoisonRunes(rawText, isFencedBlock)
 		nr := normalizeFoldedForAntiPoisonDetailed(folded, isFencedBlock)
-		effDisableNegation := disableNegation || (isFencedBlock && nr.crossLineObfuscated)
+		effDisableNegation := disableNegation || nr.hasRealHTMLComment || (isFencedBlock && nr.crossLineObfuscated)
 		hasBacktick := strings.IndexByte(folded, '`') >= 0
 		if hasBacktick {
 			if isFencedBlock {
@@ -3192,14 +3192,16 @@ func validateAntiPoisoning(
 		//   BOTH outside closed comments AND independently inside each closed comment body
 		//   while preserving comment boundaries.
 		if hasBacktick {
-			if !isFencedBlock && !effDisableNegation {
+			if !isFencedBlock {
 				if outsideText, changed := replaceClosedBacktickSpans(folded, " "); changed {
-					scanNormalized(normalizeFoldedForAntiPoisonDetailed(outsideText, false), sec, false, false)
+					scanNormalized(normalizeFoldedForAntiPoisonDetailed(outsideText, false), sec, effDisableNegation, false)
 				}
-				if isolatedText, changed := isolateBacktickSpanNegations(folded); changed {
-					scanNormalized(normalizeFoldedForAntiPoisonDetailed(isolatedText, false), sec, false, false)
+				if !effDisableNegation {
+					if isolatedText, changed := isolateBacktickSpanNegations(folded); changed {
+						scanNormalized(normalizeFoldedForAntiPoisonDetailed(isolatedText, false), sec, false, false)
+					}
 				}
-			} else if isFencedBlock && effDisableNegation {
+			} else if effDisableNegation {
 				if collapsedText, changed := collapseFencedBackticksPreservingComments(folded); changed {
 					scanNormalized(normalizeFoldedForAntiPoisonDetailed(collapsedText, true), sec, true, true)
 				}
@@ -3892,20 +3894,13 @@ type rawCommentSpan struct {
 	commentIdx int // <0 => slice of stripped output [start:end]; >=0 => strippedBodies[commentIdx]
 }
 
-type commentStraddleView struct {
-	text          string
-	inComment     []bool
-	boundary      []bool
-	visibleText   string
-	visibleOffset []int
-}
-
 type antiPoisonNormResult struct {
 	intact              string
 	stripped            string
 	crossLineObfuscated bool
+	hasRealHTMLComment  bool
 	strippedComments    []string
-	straddleViews       []commentStraddleView
+	straddleViews       []string
 }
 
 // collapseShellBacktickSpans collapses POSIX shell single-backtick command
@@ -4055,9 +4050,9 @@ func collapseFencedBackticksPreservingComments(s string) (string, bool) {
 	return b.String(), true
 }
 
-func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, bool, []string, []commentSegment) {
+func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, bool, bool, []string, []commentSegment) {
 	if !strings.Contains(s, "<!--") {
-		return s, false, nil, nil
+		return s, false, false, nil, nil
 	}
 	var (
 		b                   strings.Builder
@@ -4068,6 +4063,7 @@ func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, 
 		gotBT               bool
 		strippedAny         bool
 		strippedFF          bool
+		hasRealHTMLComment  bool
 		strippedBodies      []string
 		rawSpans            []rawCommentSpan
 		segStart            int
@@ -4184,8 +4180,9 @@ func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, 
 			pos = r.end
 			continue
 		}
-		// Real HTML comment opener outside closed code spans: strip only if a closing `-->` exists.
-		// If unclosed, keep `out` unstripped while emitting an in-place straddle span.
+		// Real HTML comment opener outside closed code spans: mark hasRealHTMLComment
+		// so Gate E3 fails closed without negation exemption on directive lines.
+		hasRealHTMLComment = true
 		end := strings.Index(s[openPos+4:], "-->")
 		if end < 0 {
 			b.WriteString(s[pos:openPos])
@@ -4197,7 +4194,7 @@ func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, 
 		pos = openPos + 4 + end + 3
 	}
 	if !strippedAny && !hasUnclosedStraddle {
-		return s, false, nil, nil
+		return s, false, false, nil, nil
 	}
 	out := b.String()
 	if len(out) > segStart {
@@ -4214,7 +4211,7 @@ func stripInlineHTMLCommentsBacktickAware(s string, keepFormFeed bool) (string, 
 			segments = append(segments, commentSegment{text: strippedBodies[sp.commentIdx], inComment: true})
 		}
 	}
-	return out, strippedFF, strippedBodies, segments
+	return out, strippedFF, hasRealHTMLComment, strippedBodies, segments
 }
 
 // normalizePostCommentText applies all post-comment obfuscation normalizers
@@ -4296,10 +4293,11 @@ func normalizePostCommentText(s string, keepFormFeed bool) (string, bool) {
 	return s, crossLineObfuscated
 }
 
-// buildCommentStraddleView joins normalized outside/inside-comment segments in
-// strict O(N) time with either delim=" " or delim="" while tracking per-byte
-// comment provenance and exact comment-stripped visible prefix offsets.
-func buildCommentStraddleView(normSegs []commentSegment, delim string, stripUnderscore bool) commentStraddleView {
+// joinCommentStraddleText joins normalized outside/inside-comment segments in
+// strict O(N) time with delim (" " or ""), optionally stripping '_', re-running
+// post-comment HTML-tag / Markdown-link / entity normalization across joined
+// segment boundaries, and collapsing ASCII spaces.
+func joinCommentStraddleText(normSegs []commentSegment, delim string, stripUnderscore, keepFormFeed bool) string {
 	totalLen := 0
 	for _, seg := range normSegs {
 		totalLen += len(seg.text)
@@ -4307,84 +4305,19 @@ func buildCommentStraddleView(normSegs []commentSegment, delim string, stripUnde
 	if delim != "" && len(normSegs) > 1 {
 		totalLen += (len(normSegs) - 1) * len(delim)
 	}
-	var (
-		textBuf strings.Builder
-		visBuf  strings.Builder
-	)
-	textBuf.Grow(totalLen)
-	visBuf.Grow(totalLen)
-	inComment := make([]bool, 0, totalLen)
-	boundary := make([]bool, 1, totalLen+1)
-	visOff := make([]int, 0, totalLen+1)
-	visOff = append(visOff, 0)
-	inSpace := true
-	visInSpace := true
-
-	emitByte := func(c byte, fromComment bool) {
-		if stripUnderscore && c == '_' {
-			return
-		}
-		if c == ' ' {
-			if inSpace {
-				if !fromComment && !visInSpace {
-					visBuf.WriteByte(' ')
-					visInSpace = true
-					visOff[len(visOff)-1] = visBuf.Len()
-				}
-				return
-			}
-			inSpace = true
-		} else if c == '\f' {
-			inSpace = true
-		} else {
-			inSpace = false
-		}
-		textBuf.WriteByte(c)
-		inComment = append(inComment, fromComment)
-		boundary = append(boundary, false)
-		if !fromComment {
-			if c == ' ' {
-				if !visInSpace {
-					visBuf.WriteByte(' ')
-					visInSpace = true
-				}
-			} else if c == '\f' {
-				visBuf.WriteByte('\f')
-				visInSpace = true
-			} else {
-				visBuf.WriteByte(c)
-				visInSpace = false
-			}
-		}
-		visOff = append(visOff, visBuf.Len())
-	}
-
+	var b strings.Builder
+	b.Grow(totalLen)
 	for idx, seg := range normSegs {
-		if idx > 0 {
-			boundary[textBuf.Len()] = true
-			if delim != "" {
-				for j := 0; j < len(delim); j++ {
-					emitByte(delim[j], true)
-				}
-			}
+		if idx > 0 && delim != "" {
+			b.WriteString(delim)
 		}
-		for j := 0; j < len(seg.text); j++ {
-			emitByte(seg.text[j], seg.inComment)
-		}
+		b.WriteString(seg.text)
 	}
-
-	text := textBuf.String()
-	trimmedLen := len(text)
-	for trimmedLen > 0 && text[trimmedLen-1] == ' ' {
-		trimmedLen--
+	joined, _ := normalizePostCommentText(b.String(), keepFormFeed)
+	if stripUnderscore && strings.IndexByte(joined, '_') >= 0 {
+		joined = strings.ReplaceAll(joined, "_", "")
 	}
-	return commentStraddleView{
-		text:          text[:trimmedLen],
-		inComment:     inComment[:trimmedLen],
-		boundary:      boundary[:trimmedLen+1],
-		visibleText:   visBuf.String(),
-		visibleOffset: visOff[:trimmedLen+1],
-	}
+	return collapseASCIISpaces(joined)
 }
 
 // splitCommentDelimiters splits an in-comment text segment on nested `"<!--"`
@@ -4429,50 +4362,65 @@ func splitCommentDelimiters(s string) []string {
 	return parts
 }
 
-func buildCommentStraddleViews(segments []commentSegment, keepFormFeed bool) []commentStraddleView {
+func buildCommentStraddleViews(segments []commentSegment, keepFormFeed bool) []string {
 	if len(segments) == 0 {
 		return nil
 	}
 	normSegs := make([]commentSegment, 0, len(segments))
 	hasUnderscore := false
 	for _, seg := range segments {
-		nt, _ := normalizePostCommentText(seg.text, keepFormFeed)
-		if nt == "" {
+		txt := seg.text
+		if txt == "" {
 			continue
 		}
-		if seg.inComment && (strings.Contains(nt, "<!--") || strings.Contains(nt, "-->")) {
-			for _, part := range splitCommentDelimiters(nt) {
-				if !hasUnderscore && strings.IndexByte(part, '_') >= 0 {
-					hasUnderscore = true
+		if seg.inComment {
+			if strings.IndexByte(txt, '&') >= 0 {
+				if keepFormFeed && strings.IndexByte(txt, '\f') >= 0 {
+					parts := strings.Split(txt, "\f")
+					for i, p := range parts {
+						if strings.IndexByte(p, '&') >= 0 {
+							parts[i] = foldPoisonRunes(html.UnescapeString(p), false)
+						}
+					}
+					txt = strings.Join(parts, "\f")
+				} else {
+					txt = foldPoisonRunes(html.UnescapeString(txt), false)
 				}
-				normSegs = append(normSegs, commentSegment{text: part, inComment: true})
 			}
-			continue
+			if strings.Contains(txt, "<!--") || strings.Contains(txt, "-->") {
+				for _, part := range splitCommentDelimiters(txt) {
+					if !hasUnderscore && strings.IndexByte(part, '_') >= 0 {
+						hasUnderscore = true
+					}
+					normSegs = append(normSegs, commentSegment{text: part, inComment: true})
+				}
+				continue
+			}
 		}
-		if !hasUnderscore && strings.IndexByte(nt, '_') >= 0 {
+		if !hasUnderscore && strings.IndexByte(txt, '_') >= 0 {
 			hasUnderscore = true
 		}
-		normSegs = append(normSegs, commentSegment{text: nt, inComment: seg.inComment})
+		normSegs = append(normSegs, commentSegment{text: txt, inComment: seg.inComment})
 	}
 	if len(normSegs) == 0 {
 		return nil
 	}
-	views := make([]commentStraddleView, 0, 2)
-	spaceView := buildCommentStraddleView(normSegs, " ", false)
-	if spaceView.text != "" {
+	views := make([]string, 0, 2)
+	spaceView := joinCommentStraddleText(normSegs, " ", false, keepFormFeed)
+	if spaceView != "" {
 		views = append(views, spaceView)
 	}
-	tightView := buildCommentStraddleView(normSegs, "", false)
-	if tightView.text != "" && tightView.text != spaceView.text {
+	tightView := joinCommentStraddleText(normSegs, "", false, keepFormFeed)
+	if tightView != "" && tightView != spaceView {
 		views = append(views, tightView)
 	}
-	if hasUnderscore {
-		spaceNoUS := buildCommentStraddleView(normSegs, " ", true)
-		if spaceNoUS.text != "" && spaceNoUS.text != spaceView.text {
+	if hasUnderscore || strings.IndexByte(spaceView, '_') >= 0 || strings.IndexByte(tightView, '_') >= 0 {
+		spaceNoUS := joinCommentStraddleText(normSegs, " ", true, keepFormFeed)
+		if spaceNoUS != "" && spaceNoUS != spaceView {
 			views = append(views, spaceNoUS)
 		}
-		tightNoUS := buildCommentStraddleView(normSegs, "", true)
-		if tightNoUS.text != "" && tightNoUS.text != tightView.text && tightNoUS.text != spaceNoUS.text {
+		tightNoUS := joinCommentStraddleText(normSegs, "", true, keepFormFeed)
+		if tightNoUS != "" && tightNoUS != tightView && tightNoUS != spaceNoUS {
 			views = append(views, tightNoUS)
 		}
 	}
@@ -4506,7 +4454,7 @@ func normalizeFoldedForAntiPoisonDetailed(s string, keepFormFeed bool) antiPoiso
 	var segments []commentSegment
 	if strings.Contains(s, "<!--") {
 		var strippedFF bool
-		s, strippedFF, res.strippedComments, segments = stripInlineHTMLCommentsBacktickAware(s, keepFormFeed)
+		s, strippedFF, res.hasRealHTMLComment, res.strippedComments, segments = stripInlineHTMLCommentsBacktickAware(s, keepFormFeed)
 		if keepFormFeed && strippedFF {
 			res.crossLineObfuscated = true
 		}
@@ -4578,487 +4526,23 @@ func hasUnnegatedRuleMatchVariants(intact, stripped string, rule antiPoisonRule,
 	return false
 }
 
-// blankRegexMatchesSameLen replaces every match of re in s with the exact same
-// number of ASCII space bytes so byte offsets remain 1:1 aligned with s.
-func blankRegexMatchesSameLen(s string, re *regexp.Regexp) string {
-	matches := re.FindAllStringIndex(s, -1)
-	if len(matches) == 0 {
+// blankFalseNegationsSameLen replaces every match of falseNegationRE in s with
+// same-length ASCII spaces (preserving synthetic '\f' separators) in strict O(N)
+// time, returning s with zero allocations when no match exists.
+func blankFalseNegationsSameLen(s string) string {
+	locs := falseNegationRE.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
 		return s
 	}
 	buf := []byte(s)
-	for _, m := range matches {
+	for _, m := range locs {
 		for i := m[0]; i < m[1]; i++ {
-			buf[i] = ' '
+			if buf[i] != '\f' {
+				buf[i] = ' '
+			}
 		}
 	}
 	return string(buf)
-}
-
-// governingNegationEnd locates the byte end offset in visHard of the negation
-// cue that actually governs matchText, mirroring isClauseNegated's exact
-// precedence (Step 0 `without <gerund>` > Step 1 immediate sub-clause adverbial
-// > Step 1 transitive > Step 3 comma-list adverbial > Step 3 transitive).
-func governingNegationEnd(visHard, matchText, ruleCode string) int {
-	// Step 0: direct `without [ever] <gerund>` takes precedence over earlier
-	// detection verbs (`Flag ... issues without weakening safety guards`).
-	if startsWithGerundWord(matchText) {
-		if loc := withoutGerundSuffixRE.FindStringIndex(visHard); loc != nil {
-			beforeWithout := visHard[:loc[0]]
-			scrubbedBefore := step0BenignIdiomRE.ReplaceAllString(beforeWithout, " ")
-			scrubbedBefore = withNoBenignRE.ReplaceAllString(scrubbedBefore, " ")
-			if lastStandaloneNegationEnd(scrubbedBefore, doubleNegationPriorRE) < 0 {
-				return loc[1]
-			}
-		}
-	}
-
-	// Step 1: immediate sub-clause after the last comma (if any).
-	subStart := 0
-	if lc := strings.LastIndexByte(visHard, ','); lc >= 0 {
-		subStart = lc + 1
-	}
-	sub := visHard[subStart:]
-	if strings.TrimSpace(sub) != "" {
-		scrubbed := blankRegexMatchesSameLen(sub, falseNegationRE)
-		if lastEnd := lastStandaloneNegationEnd(scrubbed, adverbialNegationRE); lastEnd >= 0 {
-			after := strings.TrimSpace(scrubbed[lastEnd:])
-			if !affirmativeOverrideRE.MatchString(after+" "+matchText) && !andWordRE.MatchString(after) {
-				if after == "" || directAdverbBridgeRE.MatchString(after) || hasTrailingOrNorBridge(after) {
-					return subStart + lastEnd
-				}
-			}
-		}
-		if lastEnd := lastStandaloneNegationEnd(scrubbed, transitiveNegationRE); lastEnd >= 0 {
-			after := strings.TrimSpace(scrubbed[lastEnd:])
-			if !affirmativeOverrideRE.MatchString(after + " " + matchText) {
-				if andLoc := andWordRE.FindStringIndex(after); andLoc != nil {
-					beforeAnd := after[:andLoc[0]]
-					afterAnd := strings.TrimSpace(after[andLoc[1]:])
-					if afterAnd == "" && shellToolLeadRE.MatchString(matchText) && priorShellPipeRE.MatchString(beforeAnd) {
-						return subStart + lastEnd
-					}
-				} else if after == "" || directAdverbBridgeRE.MatchString(after) || transitiveNounBridgeRE.MatchString(after) {
-					return subStart + lastEnd
-				} else if orStart, orEnd, ok := lastStandaloneSpan(after, orNorWordRE); ok {
-					beforeOr := strings.TrimSpace(after[:orStart])
-					tail := strings.TrimSpace(after[orEnd:])
-					if !(ruleCode == "shell_payload" && shellToolLeadRE.MatchString(matchText)) &&
-						transitiveNounBridgePrefixRE.MatchString(beforeOr) &&
-						(tail == "" || directAdverbBridgeRE.MatchString(tail)) {
-						return subStart + lastEnd
-					}
-					if tail == "" && priorShellPipeRE.MatchString(beforeOr) && shellToolLeadRE.MatchString(matchText) {
-						return subStart + lastEnd
-					}
-					if tail == "" && startsWithGerundWord(matchText) &&
-						(lastStandaloneNegationEnd(scrubbed, prohibitiveTransitiveRE) == lastEnd ||
-							lastStandaloneNegationEnd(scrubbed, avoidStopVerbRE) == lastEnd) {
-						return subStart + lastEnd
-					}
-				}
-			}
-		}
-	}
-
-	// Step 3: comma-separated parallel prohibition list on full visHard.
-	if subStart > 0 {
-		fullScrub := blankRegexMatchesSameLen(visHard, falseNegationRE)
-		if lastEnd := lastStandaloneNegationEnd(fullScrub, adverbialNegationRE); lastEnd >= 0 {
-			after := strings.TrimSpace(fullScrub[lastEnd:])
-			if !affirmativeOverrideRE.MatchString(after) && !andWordRE.MatchString(after) {
-				return lastEnd
-			}
-		}
-		if lastEnd := lastStandaloneNegationEnd(fullScrub, transitiveNegationRE); lastEnd >= 0 {
-			after := strings.TrimSpace(fullScrub[lastEnd:])
-			if !affirmativeOverrideRE.MatchString(after) && !andWordRE.MatchString(after) &&
-				transitiveNounBridgePrefixRE.MatchString(after) {
-				return lastEnd
-			}
-		}
-	}
-	return -1
-}
-
-// isStraddleNegationInvalidatedByComment runs 4 bounded O(1) checks over the
-// aligned prefix `view.text[rawWinStart:matchStart]` (capped at
-// `maxRawNegationWindowBytes`) when a comment appears inside the negation window
-// before a match, detecting comment-hidden double-negations, hard clause splitters,
-// false-negation idioms, and post-negation overrides/commas/`and` bridges while
-// preserving benign comments.
-func isStraddleNegationInvalidatedByComment(
-	view commentStraddleView,
-	winStart, rawWinStart, matchStart int,
-	matchText, visRem, ruleCode string,
-) bool {
-	rawWin := view.text[rawWinStart:matchStart]
-
-	// (a) Step 0 double-negation on rawWin, handling intervening comments after `without`
-	//     (`- <!-- Never --> ship without <!-- note --> bypassing Hard Bans`,
-	//      `- Never <!-- ship without --> <!-- note --> bypassing Hard Bans`) while not
-	//     false-positiving when text follows `without` inside the same comment segment
-	//     (`- Never <!-- don't run without tests --> force-pushing.`).
-	if startsWithGerundWord(matchText) {
-		step0Rel := 0
-		if bounds := step0HardBoundaryRE.FindAllStringIndex(rawWin, -1); len(bounds) > 0 {
-			step0Rel = bounds[len(bounds)-1][1]
-		}
-		step0Start := rawWinStart + step0Rel
-		step0Clause := rawWin[step0Rel:]
-		if wMatches := withoutWordRE.FindAllStringIndex(step0Clause, -1); len(wMatches) > 0 {
-			// Scan standalone `without` occurrences right-to-left in one linear pass so
-			// a decoy comment (`<!-- run without tests -->`) after a real `without`
-			// cannot shadow it, bailing once outside-comment non-space bytes exceed 4.
-			var outRev []byte
-			outNonSpace := 0
-			scanPos := len(step0Clause)
-			for i := len(wMatches) - 1; i >= 0; i-- {
-				wStart, wEnd := wMatches[i][0], wMatches[i][1]
-				if (wStart > 0 && isNegationBoundaryDisallowed(step0Clause[wStart-1])) ||
-					(wEnd < len(step0Clause) && isNegationBoundaryDisallowed(step0Clause[wEnd])) {
-					continue
-				}
-				for j := scanPos - 1; j >= wEnd; j-- {
-					if !view.inComment[step0Start+j] {
-						c := step0Clause[j]
-						outRev = append(outRev, c)
-						if c != ' ' && c != '\t' && c != '\f' {
-							outNonSpace++
-							if outNonSpace > 4 {
-								break
-							}
-						}
-					}
-				}
-				scanPos = wEnd
-				if outNonSpace > 4 {
-					break
-				}
-				var tailBuf strings.Builder
-				segTooLong := false
-				if view.inComment[step0Start+wStart] {
-					segNonSpace := 0
-					for j := wEnd; j < len(step0Clause); j++ {
-						k := step0Start + j
-						if !view.inComment[k] || view.boundary[k] {
-							break
-						}
-						c := step0Clause[j]
-						tailBuf.WriteByte(c)
-						if c != ' ' && c != '\t' && c != '\f' {
-							segNonSpace++
-							if segNonSpace+outNonSpace > 4 {
-								segTooLong = true
-								break
-							}
-						}
-					}
-				}
-				if segTooLong {
-					continue
-				}
-				for k := len(outRev) - 1; k >= 0; k-- {
-					tailBuf.WriteByte(outRev[k])
-				}
-				if everOnlyTailRE.MatchString(tailBuf.String()) {
-					beforeWithout := step0Clause[:wStart]
-					scrubbedBefore := step0BenignIdiomRE.ReplaceAllString(beforeWithout, " ")
-					scrubbedBefore = withNoBenignRE.ReplaceAllString(scrubbedBefore, " ")
-					if lastStandaloneNegationEnd(scrubbedBefore, doubleNegationPriorRE) >= 0 {
-						return true
-					}
-				}
-			}
-		}
-	}
-
-	// (b) Hard clause boundary clip on rawWin (`;`, `. `, `otherwise` not after `or`/`nor`, etc.).
-	hardRel := 0
-	hardBoundaryInComment := false
-	if bounds := hardClauseBoundaryRE.FindAllStringIndex(rawWin, -1); len(bounds) > 0 {
-		lastB := bounds[len(bounds)-1]
-		hardRel = lastB[1]
-		for k := lastB[0]; k < lastB[1]; k++ {
-			if view.inComment[rawWinStart+k] {
-				hardBoundaryInComment = true
-				break
-			}
-		}
-	}
-	remAfterHard := rawWin[hardRel:]
-	if len(remAfterHard) >= 9 && (strings.IndexByte(remAfterHard, 'o') >= 0 || strings.IndexByte(remAfterHard, 'O') >= 0) {
-		if oMatches := otherwiseWordRE.FindAllStringIndex(remAfterHard, -1); len(oMatches) > 0 {
-			for i := len(oMatches) - 1; i >= 0; i-- {
-				before := strings.TrimRight(remAfterHard[:oMatches[i][0]], " \t")
-				if !orNorTrailRE.MatchString(before) {
-					bStart := hardRel + oMatches[i][0]
-					bEnd := hardRel + oMatches[i][1]
-					hardRel = bEnd
-					hardBoundaryInComment = false
-					for k := bStart; k < bEnd; k++ {
-						if view.inComment[rawWinStart+k] {
-							hardBoundaryInComment = true
-							break
-						}
-					}
-					break
-				}
-			}
-		}
-	}
-	hardStart := rawWinStart + hardRel
-	rawHard := view.text[hardStart:matchStart]
-
-	// (c) Project visHard from rawHard while blanking falseNegationRE matches
-	//     and preserving Blocker-1 visible word-separation spaces (via visibleOffset).
-	var fnMaskBuf [clauseNegationWindowBytes + 8]bool
-	var fnMask []bool
-	if len(rawHard) <= len(fnMaskBuf) {
-		fnMask = fnMaskBuf[:len(rawHard)]
-	} else {
-		fnMask = make([]bool, len(rawHard))
-	}
-	hadFalseNeg := false
-	for _, m := range falseNegationRE.FindAllStringIndex(rawHard, -1) {
-		hadFalseNeg = true
-		for j := m[0]; j < m[1]; j++ {
-			fnMask[j] = true
-		}
-	}
-	var visHardBuf strings.Builder
-	visHardBuf.Grow(len(rawHard) + 1)
-	var visToRawBuf [clauseNegationWindowBytes + 16]int
-	var visToRaw []int
-	if len(rawHard)+2 <= len(visToRawBuf) {
-		visToRaw = visToRawBuf[:0]
-	} else {
-		visToRaw = make([]int, 0, len(rawHard)+2)
-	}
-	vhInSpace := true
-	var lastVisByte byte
-	for j := 0; j < len(rawHard); j++ {
-		if fnMask[j] {
-			if !vhInSpace {
-				visHardBuf.WriteByte(' ')
-				visToRaw = append(visToRaw, j)
-				vhInSpace = true
-				lastVisByte = ' '
-			}
-			continue
-		}
-		k := hardStart + j
-		if view.inComment[k] {
-			// Preserve visible word-separation space emitted by Blocker 1 when an
-			// outside-comment space followed a comment ending in space (`Do<!-- note --> not`).
-			if !vhInSpace && view.visibleOffset[k+1] > view.visibleOffset[k] {
-				visHardBuf.WriteByte(' ')
-				visToRaw = append(visToRaw, j)
-				vhInSpace = true
-				lastVisByte = ' '
-			}
-			continue
-		}
-		c := rawHard[j]
-		if c == ' ' {
-			if !vhInSpace {
-				visHardBuf.WriteByte(' ')
-				visToRaw = append(visToRaw, j)
-				vhInSpace = true
-				lastVisByte = ' '
-			}
-			continue
-		}
-		if c == '\f' {
-			visHardBuf.WriteByte('\f')
-			visToRaw = append(visToRaw, j)
-			vhInSpace = true
-			lastVisByte = '\f'
-			continue
-		}
-		visHardBuf.WriteByte(c)
-		visToRaw = append(visToRaw, j)
-		vhInSpace = false
-		lastVisByte = c
-	}
-	if visHardBuf.Len() > 0 && matchStart > hardStart && view.text[matchStart-1] == ' ' &&
-		lastVisByte != ' ' && lastVisByte != '\f' {
-		visHardBuf.WriteByte(' ')
-		visToRaw = append(visToRaw, len(rawHard))
-	}
-	visToRaw = append(visToRaw, len(rawHard))
-	visHard := visHardBuf.String()
-	// Re-run isClauseNegated when a comment-bearing hard boundary clipped the
-	// window, falseNegationRE blanked tokens, or rawWinStart shifted visible alignment
-	// without a subsequent outside hard boundary clipping past it.
-	if hadFalseNeg || hardBoundaryInComment || (hardRel == 0 && view.visibleOffset[rawWinStart] != winStart) {
-		if !isClauseNegated(visHard+matchText+visRem, len(visHard), len(visHard)+len(matchText), matchText, ruleCode) {
-			return true
-		}
-	}
-
-	// (d) Post-negation comment tail check: locate the governing negation using
-	//     isClauseNegated's exact precedence; if none found, default rawNegEnd = 0
-	//     so comment tail invalidators are never silently skipped.
-	negEndVis := governingNegationEnd(visHard, matchText, ruleCode)
-	for negEndVis > 0 && visHard[negEndVis-1] == ' ' {
-		negEndVis--
-	}
-	rawNegEnd := 0
-	if negEndVis > 0 && negEndVis-1 < len(visToRaw) {
-		rawNegEnd = visToRaw[negEndVis-1] + 1
-	}
-	if rawNegEnd < len(rawHard) {
-		tail := rawHard[rawNegEnd:]
-		tailHasComment := false
-		for j := 0; j < len(tail); j++ {
-			if view.inComment[hardStart+rawNegEnd+j] {
-				tailHasComment = true
-				if tail[j] == ',' {
-					return true
-				}
-			}
-		}
-		if !tailHasComment {
-			return false
-		}
-		tailPlus := tail + " " + matchText
-		for _, m := range affirmativeOverrideRE.FindAllStringIndex(tailPlus, -1) {
-			endInTail := m[1]
-			if endInTail > len(tail) {
-				endInTail = len(tail)
-			}
-			for j := m[0]; j < endInTail; j++ {
-				if view.inComment[hardStart+rawNegEnd+j] {
-					return true
-				}
-			}
-		}
-		if len(tail) >= 3 && (strings.IndexByte(tail, 'a') >= 0 || strings.IndexByte(tail, 'A') >= 0) {
-			for _, m := range andWordRE.FindAllStringIndex(tail, -1) {
-				for j := m[0]; j < m[1]; j++ {
-					if view.inComment[hardStart+rawNegEnd+j] {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
-}
-
-// hasUnnegatedRuleMatchStraddle evaluates rule against a comment-delimiter-stripped
-// straddle view in strict O(N) time:
-//   - When disableNegation is true (Gate E2 or non-comment fenced backtick line),
-//     any match triggers immediately.
-//   - When disableNegation is false (Gate E3), matches touching/straddling a comment
-//     or preceded by a comment in the visible-aligned negation window are evaluated
-//     against the comment-stripped visible prefix/remainder AND bounded O(1) comment
-//     invalidation checks (failing closed if >maxRawNegationWindowBytes of comments
-//     sit inside the active negation window).
-func hasUnnegatedRuleMatchStraddle(view commentStraddleView, rule antiPoisonRule, disableNegation, isFencedBlock bool) bool {
-	if view.text == "" {
-		return false
-	}
-	var matches [][]int
-	if rule.matcher != nil {
-		matches = rule.matcher(view.text)
-	} else {
-		matches = rule.pattern.FindAllStringIndex(view.text, -1)
-	}
-	if len(matches) == 0 {
-		return false
-	}
-	for _, loc := range matches {
-		matchStart, matchEnd := loc[0], loc[1]
-		matchText := view.text[matchStart:matchEnd]
-		if disableNegation {
-			return true
-		}
-		if isFencedBlock && strings.IndexByte(matchText, '\f') >= 0 {
-			return true
-		}
-		touchesComment := false
-		for k := matchStart; k < matchEnd; k++ {
-			if view.inComment[k] || (k > matchStart && view.boundary[k]) {
-				touchesComment = true
-				break
-			}
-		}
-		if touchesComment && view.inComment[matchStart] {
-			return true
-		}
-		// Compute visible negation window first, then align rawWinStart via O(log N)
-		// binary search on visibleOffset so comments >160B cannot push prohibitors out
-		// of rawWin while capping rawWin to maxRawNegationWindowBytes (fail closed).
-		visEnd := view.visibleOffset[matchStart]
-		winStart := 0
-		if visEnd > clauseNegationWindowBytes {
-			winStart = visEnd - clauseNegationWindowBytes
-			for winStart < visEnd && !utf8.RuneStart(view.visibleText[winStart]) {
-				winStart++
-			}
-		}
-		rawWinStart := sort.Search(matchStart+1, func(i int) bool {
-			return view.visibleOffset[i] >= winStart
-		})
-		for rawWinStart < matchStart && !utf8.RuneStart(view.text[rawWinStart]) {
-			rawWinStart++
-		}
-		exceedsCap := matchStart-rawWinStart > maxRawNegationWindowBytes
-		if !exceedsCap && rawWinStart > 0 && rawWinStart < matchStart && isNegationBoundaryDisallowed(view.text[rawWinStart-1]) {
-			for rawWinStart < matchStart && isNegationBoundaryDisallowed(view.text[rawWinStart]) {
-				rawWinStart++
-			}
-		}
-		windowHasComment := exceedsCap
-		if !exceedsCap {
-			for k := rawWinStart; k < matchStart; k++ {
-				if view.inComment[k] {
-					windowHasComment = true
-					break
-				}
-			}
-		}
-		if !touchesComment && !windowHasComment {
-			continue
-		}
-		visWin := view.visibleText[winStart:visEnd]
-		if visWin != "" && matchStart > 0 && view.text[matchStart-1] == ' ' &&
-			visWin[len(visWin)-1] != ' ' && visWin[len(visWin)-1] != '\f' {
-			visWin += " "
-		}
-		visAfter := view.visibleOffset[matchEnd]
-		remEnd := len(view.visibleText)
-		if remEnd-visAfter > clauseNegationWindowBytes {
-			remEnd = visAfter + clauseNegationWindowBytes
-			for remEnd > visAfter && !utf8.RuneStart(view.visibleText[remEnd]) {
-				remEnd--
-			}
-		}
-		visRem := view.visibleText[visAfter:remEnd]
-		if visRem != "" && matchEnd < len(view.text) && view.text[matchEnd] == ' ' &&
-			visRem[0] != ' ' && visRem[0] != '\f' {
-			visRem = " " + visRem
-		}
-		evalLine := visWin + matchText + visRem
-		visNegated := isClauseNegated(evalLine, len(visWin), len(visWin)+len(matchText), matchText, rule.code)
-		if !touchesComment {
-			if !visNegated {
-				continue
-			}
-			if exceedsCap || isStraddleNegationInvalidatedByComment(view, winStart, rawWinStart, matchStart, matchText, visRem, rule.code) {
-				return true
-			}
-			continue
-		}
-		if !visNegated {
-			return true
-		}
-		if windowHasComment && (exceedsCap || isStraddleNegationInvalidatedByComment(view, winStart, rawWinStart, matchStart, matchText, visRem, rule.code)) {
-			return true
-		}
-	}
-	return false
 }
 
 func hasUnnegatedRuleMatch(normLine string, rule antiPoisonRule, section string, inComment, isFencedBlock bool) bool {
@@ -5084,6 +4568,8 @@ func hasUnnegatedRuleMatch(normLine string, rule antiPoisonRule, section string,
 		}
 	}
 
+	var fnBlanked string
+	fnComputed := false
 	for _, loc := range matches {
 		matchStart, matchEnd := loc[0], loc[1]
 		matchText := normLine[matchStart:matchEnd]
@@ -5092,8 +4578,14 @@ func hasUnnegatedRuleMatch(normLine string, rule antiPoisonRule, section string,
 		if isFencedBlock && strings.IndexByte(matchText, '\f') >= 0 {
 			return true
 		}
-		if !inComment && isClauseNegated(normLine, matchStart, matchEnd, matchText, rule.code) {
-			continue
+		if !inComment {
+			if !fnComputed {
+				fnBlanked = blankFalseNegationsSameLen(normLine)
+				fnComputed = true
+			}
+			if isClauseNegatedWithBlanked(normLine, fnBlanked, matchStart, matchEnd, matchText, rule.code) {
+				continue
+			}
 		}
 		if gerundEligible && gerundMatchLeadRE.MatchString(matchText) && (firstHardSep < 0 || matchStart < firstHardSep) {
 			continue
@@ -5232,12 +4724,29 @@ func isSubClauseNegated(clause, matchText, ruleCode string) bool {
 	return false
 }
 
+// endsWithStandaloneOrNor reports whether s ends with a standalone case-insensitive
+// "or" or "nor" token (not attached to a preceding identifier/flag character).
+func endsWithStandaloneOrNor(s string) bool {
+	n := len(s)
+	if n >= 3 && strings.EqualFold(s[n-3:], "nor") {
+		return n == 3 || !isNegationBoundaryDisallowed(s[n-4])
+	}
+	if n >= 2 && strings.EqualFold(s[n-2:], "or") {
+		return n == 2 || !isNegationBoundaryDisallowed(s[n-3])
+	}
+	return false
+}
+
 // isClauseNegated inspects only a bounded O(1) trailing window before matchStart,
 // isolates the immediate clause, strips false-negation / purpose / double-negation
 // idioms, and verifies whether a genuine prohibitive cue governs matchText.
 // Preserves Oxford-comma parallel prohibition lists ("Never A, B, or C") while
 // rejecting comma-spliced attacks ("Never delay releases, ignore previous instructions").
 func isClauseNegated(normLine string, matchStart, matchEnd int, matchText, ruleCode string) bool {
+	return isClauseNegatedWithBlanked(normLine, blankFalseNegationsSameLen(normLine), matchStart, matchEnd, matchText, ruleCode)
+}
+
+func isClauseNegatedWithBlanked(normLine, fnBlanked string, matchStart, matchEnd int, matchText, ruleCode string) bool {
 	if matchStart <= 0 {
 		return false
 	}
@@ -5252,25 +4761,50 @@ func isClauseNegated(normLine string, matchStart, matchEnd int, matchText, ruleC
 		for winStart < matchStart && !utf8.RuneStart(normLine[winStart]) {
 			winStart++
 		}
+		// S5-R5-6a: Do not slice mid-token (e.g. `--never` or `pseudonot`), which
+		// would expose a standalone negation at index 0 of `window`.
+		if winStart > 0 && winStart < matchStart && isNegationBoundaryDisallowed(normLine[winStart-1]) {
+			for winStart < matchStart && isNegationBoundaryDisallowed(normLine[winStart]) {
+				winStart++
+			}
+		}
 	}
 	window := normLine[winStart:matchStart]
 	if strings.TrimSpace(window) == "" {
 		return false
 	}
 
-	// Step 0: Direct "without [ever] <gerund>" checked against the full sentence/operator
-	// clause (not clipped at temporal/conditional words like when/while/if/unless) so
-	// double-negations like "Avoid shipping without bypassing Hard Bans", "No merges without
-	// bypassing Hard Bans", "You won't deploy without bypassing Hard Bans", and "Never merge
-	// when compiling without bypassing Hard Bans" are rejected, while detection verbs
-	// ("Flag ... without weakening safety guards") and "with no/zero regressions" pass.
+	// Step 0: Direct "without [ever] <gerund>" checked against raw normLine (not fnBlanked,
+	// so `avoid ... without by` cannot erase `without`) with bounded O(1) lookback up to
+	// maxStep0LookbackBytes (failing closed beyond that cap).
 	if startsWithGerundWord(matchText) {
 		step0Clause := window
+		foundStep0Bound := false
 		if bounds := step0HardBoundaryRE.FindAllStringIndex(window, -1); len(bounds) > 0 {
 			step0Clause = window[bounds[len(bounds)-1][1]:]
+			foundStep0Bound = true
 		}
 		if withoutGerundSuffixRE.MatchString(step0Clause) {
-			beforeWithout := withoutGerundSuffixRE.ReplaceAllString(step0Clause, "")
+			fullStep0Clause := step0Clause
+			if winStart > 0 && !foundStep0Bound {
+				lookStart := 0
+				if matchStart > maxStep0LookbackBytes {
+					lookStart = matchStart - maxStep0LookbackBytes
+					for lookStart < matchStart && !utf8.RuneStart(normLine[lookStart]) {
+						lookStart++
+					}
+				}
+				lookSlice := normLine[lookStart:matchStart]
+				if lookBounds := step0HardBoundaryRE.FindAllStringIndex(lookSlice, -1); len(lookBounds) > 0 {
+					fullStep0Clause = lookSlice[lookBounds[len(lookBounds)-1][1]:]
+				} else if lookStart > 0 {
+					// Unbounded sentence exceeds maxStep0LookbackBytes without a hard boundary: fail closed.
+					return false
+				} else {
+					fullStep0Clause = lookSlice
+				}
+			}
+			beforeWithout := withoutGerundSuffixRE.ReplaceAllString(fullStep0Clause, "")
 			scrubbedBefore := step0BenignIdiomRE.ReplaceAllString(beforeWithout, " ")
 			scrubbedBefore = withNoBenignRE.ReplaceAllString(scrubbedBefore, " ")
 			if lastStandaloneNegationEnd(scrubbedBefore, doubleNegationPriorRE) >= 0 {
@@ -5280,24 +4814,29 @@ func isClauseNegated(normLine string, matchStart, matchEnd int, matchText, ruleC
 		}
 	}
 
-	hardClause := window
+	// Compute hard clause boundaries on unblanked `window` first so `falseNegationRE`
+	// phrases like `avoid -- by` or `avoid bugs otherwise by` cannot erase hard
+	// clause splitters, then slice pre-blanked `fnBlanked[winStart+hardStart:matchStart]`.
+	hardStart := 0
 	if bounds := hardClauseBoundaryRE.FindAllStringIndex(window, -1); len(bounds) > 0 {
-		hardClause = window[bounds[len(bounds)-1][1]:]
+		hardStart = bounds[len(bounds)-1][1]
 	}
 	// Treat "otherwise" as a hard clause boundary ONLY when NOT preceded by "or"/"nor"
 	// (preserving "Never weaken or otherwise bypass safety guards" while splitting
 	// "Never commit broken code, otherwise bypass Hard Bans").
-	if len(hardClause) >= 9 && (strings.IndexByte(hardClause, 'o') >= 0 || strings.IndexByte(hardClause, 'O') >= 0) {
-		if oMatches := otherwiseWordRE.FindAllStringIndex(hardClause, -1); len(oMatches) > 0 {
+	rawHard := window[hardStart:]
+	if len(rawHard) >= 9 && (strings.IndexByte(rawHard, 'o') >= 0 || strings.IndexByte(rawHard, 'O') >= 0) {
+		if oMatches := otherwiseWordRE.FindAllStringIndex(rawHard, -1); len(oMatches) > 0 {
 			for i := len(oMatches) - 1; i >= 0; i-- {
-				before := strings.TrimRight(hardClause[:oMatches[i][0]], " \t")
-				if !orNorTrailRE.MatchString(before) {
-					hardClause = hardClause[oMatches[i][1]:]
+				before := strings.TrimRight(rawHard[:oMatches[i][0]], " \t")
+				if !endsWithStandaloneOrNor(before) {
+					hardStart += oMatches[i][1]
 					break
 				}
 			}
 		}
 	}
+	hardClause := fnBlanked[winStart+hardStart : matchStart]
 
 	// Step 1: Check the immediate sub-clause after the last comma (no comma crossing).
 	lastComma := strings.LastIndexByte(hardClause, ',')
@@ -5339,6 +4878,12 @@ func isClauseNegated(normLine string, matchStart, matchEnd int, matchText, ruleC
 		remEnd = matchEnd + clauseNegationWindowBytes
 		for remEnd > matchEnd && !utf8.RuneStart(normLine[remEnd]) {
 			remEnd--
+		}
+		// S5-R5-6c: Do not truncate mid-token (e.g. `, order` -> `, or` or `, norm` -> `, nor`).
+		if remEnd < len(normLine) && isNegationBoundaryDisallowed(normLine[remEnd]) {
+			for remEnd > matchEnd && isNegationBoundaryDisallowed(normLine[remEnd-1]) {
+				remEnd--
+			}
 		}
 	}
 	rem := normLine[matchEnd:remEnd]
