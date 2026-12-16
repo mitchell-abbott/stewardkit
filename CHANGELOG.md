@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-16
+
 ### Added
 
 - **On-Demand Hand-Tailored Specialists as Default (`[stewardkit.specialists]`):** Added the `[stewardkit.specialists]` config table (`tailor_missing = "auto"|"prompt"|"off"`, default `"auto"` across all profiles; `storage = "cache"|"repo"`, default `"cache"`; `repo_dir = ".stewardkit/specialists"`; `min_match_score = 5.0`; `ttl_days = 30`; `installed_stale_days = 90`), locked out of `.stewardkit.local.toml` (7-key local allowlist unchanged) and allowing only the 4 Global Mode keys (`tailor_missing`, `min_match_score`, `ttl_days`, `installed_stale_days`) in user-level `config.toml` while forcing `storage = "cache"` in Global Mode for zero repo footprint.
