@@ -160,7 +160,7 @@ func (a *App) newSyncCommand() *cobra.Command {
 		&backfillConfig,
 		"backfill-config",
 		false,
-		`Surgically backfill missing [stewardkit.specialists] defaults and clear legacy recommended_specialist_catalog in .stewardkit.toml before syncing.`,
+		`Surgically backfill missing [stewardkit.specialists] and [stewardkit.simplify] defaults and clear legacy recommended_specialist_catalog in .stewardkit.toml before syncing.`,
 	)
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sync results as JSON.")

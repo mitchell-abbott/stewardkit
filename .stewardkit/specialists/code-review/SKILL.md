@@ -5,7 +5,7 @@ tailored: true
 domain: code-review
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "205ccf2da9863aa23350c68eb248ce321fa4614475f1db712050f78fdbcfd425"
+rules_hash: "a2183b64e0b0682715e6b7d43f00845d7932e5bbbd2f720897ad75225f8dacd3"
 generated_at: "2026-12-16T01:44:49Z"
 ---
 
@@ -42,7 +42,7 @@ Watch for these recurring Go and StewardKit review failure classes and group sib
 
 - **Hunk-tunnel vision (missing sibling call sites):** Fixing a path normalization, config default, JSON schema field, or error wrapper in one CLI command (`internal/cli`) or helper while leaving sibling commands (`check-bar`, `sweep-prep`, `check-delivery`, `doctor`, `skills`, `nits`, `findings`) inconsistent. Always trace the upfront interaction-surface grep results across all callers.
 - **Assuming StewardKit's own config or Project Mode:** Hardcoding `profile = "strict"`, `orchestration_mode = "subagents"`, `bar.require_tests_doc_parity = true`, or in-repo paths (`docs/findings.md`, `docs/nits`) so Global Mode (`projectless.state_mode = "chat" | "external"`), `excluded` directories, `single-agent` overrides, or absent `docs/tests.md` break or write unwanted repo files.
-- **Weakening local/user config lockouts:** Allowing `.stewardkit.local.toml` to override keys outside the strict 7-key personal allowlist (`orchestration_mode`, `recommended_specialist_catalog`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`), or letting user-level `config.toml` weaken Project Mode team gates (`bar.*`, `specialists.*`, `git.*`, `tests.*`).
+- **Weakening local/user config lockouts:** Allowing `.stewardkit.local.toml` to override keys outside the strict 7-key personal allowlist (`orchestration_mode`, `recommended_specialist_catalog`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`), or letting user-level `config.toml` weaken Project Mode team gates (`bar.*`, `specialists.*`, `git.*`, `tests.*`, `simplify.*`).
 - **Cross-OS path, line-ending, and Windows regressions:** Using `filepath.Join` where repo-relative slash paths (`path`/`filepath.ToSlash`) are required for JSON/TOML/Markdown parity, ignoring Windows drive-relative or UNC paths (`fsutil.IsAnchoredPath`), normalizing away `CRLF` outside managed blocks, relying on POSIX-only `syscall` or symlink semantics outside `*_unix.go` / `*_windows.go` build-tagged files, or exceeding Windows command-line budgets when invoking `git`.
 - **JSON contract drift (`null` vs `[]`) & error-envelope mismatches:** Returning uninitialized `nil` slices in `--json` report structs (such as `CheckBarReport` or `TailoredValidationResult`) that serialize as `null` instead of `[]`, or failing to emit structured `{"ok": false, "error": "..."}` JSON payloads on error paths across all 16 subcommands.
 - **Embedding & manifest drift:** Modifying `skills/`, `rules/AGENTS.md`, `plugin.json`, or `.claude-plugin/` without honoring Antigravity schema allowlists (`suggestedPrompts` cap), Claude Code relative-path `skills` constraints, `embed.go` asset inclusion, or `tools/bump-version --check` consistency.

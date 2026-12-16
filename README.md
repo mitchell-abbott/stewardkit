@@ -167,7 +167,7 @@ Upgrade my local `stewardkit` installation to the latest version and refresh glo
 1. Detect how `stewardkit` is installed on this machine (`install.sh` / `~/.local/bin`, `install.ps1`, `go install`, `mise`, or optional Homebrew tap) and upgrade whichever install(s) exist to the latest static Go release binary.
 2. Verify `stewardkit --version` reflects the new release.
 3. Run `stewardkit install-global` to refresh the global plugin, `rules/AGENTS.md`, and bundled `steward-*` skills for all detected harnesses—including any newly supported harnesses now detected on this machine (without touching unrelated user skills or config).
-4. If `~/.config/stewardkit/config.toml` exists on this machine, run `stewardkit user-config backfill` to surgically backfill new `[stewardkit.specialists]` user-config defaults and clear legacy defaults while preserving custom values, comments, and line endings.
+4. If `~/.config/stewardkit/config.toml` exists on this machine, run `stewardkit user-config backfill` to surgically backfill new `[stewardkit.specialists]` and profile-aware `[stewardkit.simplify]` user-config defaults and clear legacy defaults while preserving custom values, comments, and line endings.
 5. Run `stewardkit doctor` and report the upgraded version, refreshed harnesses, any user-config backfill changes, and any warnings.
 ```
 
@@ -177,7 +177,7 @@ Upgrade my local `stewardkit` installation to the latest version and refresh glo
 Sync this repository to the latest installed `stewardkit` version on a feature branch (never directly on the default branch), following `steward-orchestrate` and `steward-sweep`:
 
 1. Check `stewardkit --version` and run `stewardkit config` (inspect `warnings`—including any legacy default `harnesses` hint—and `--json` `sync_drift`).
-2. Run `stewardkit sync --backfill-harnesses --backfill-config` to safely migrate any previous default `harnesses` list in `.stewardkit.toml` to `harnesses = "all"` (leaving intentional custom subsets untouched), surgically backfill missing `[stewardkit.specialists]` defaults and clear the legacy default `recommended_specialist_catalog` (preserving custom URLs, comments, and `CRLF`), and create/update all managed `<!-- stewardkit:start/end -->` harness instruction shims (including newly supported harnesses) while preserving unmanaged project rules outside the markers byte-for-byte. (When upgrading a machine's user-level `~/.config/stewardkit/config.toml`, also run `stewardkit user-config backfill`.)
+2. Run `stewardkit sync --backfill-harnesses --backfill-config` to safely migrate any previous default `harnesses` list in `.stewardkit.toml` to `harnesses = "all"` (leaving intentional custom subsets untouched), surgically backfill missing `[stewardkit.specialists]` and profile-aware `[stewardkit.simplify]` defaults and clear the legacy default `recommended_specialist_catalog` (preserving custom URLs, comments, and `CRLF`), and create/update all managed `<!-- stewardkit:start/end -->` harness instruction shims (including newly supported harnesses) while preserving unmanaged project rules outside the markers byte-for-byte. (When upgrading a machine's user-level `~/.config/stewardkit/config.toml`, also run `stewardkit user-config backfill`.)
 3. Review `.stewardkit.toml` against any new defaults or schema warnings without overwriting intentional project overrides.
 4. If `.pre-commit-config.yaml` or CI workflows exist, update any `stewardkit` hook `rev` to the installed version (and keep `--allow-missing-specialists` on headless CI `stewardkit doctor` steps if using `tailor_missing = "off"` with `require_specialist_skills = true`).
 5. Verify `stewardkit sync --check`, `stewardkit doctor`, and (when `bar.require_tests_doc_parity = true`) `stewardkit check-tests`, then run the branch sweep and deliver per `git.delivery_mode` (never merge before all required CI/status checks pass).
@@ -237,10 +237,11 @@ Choose a preset with `stewardkit init --profile <light|standard|strict>` (defaul
 | `bar.real_cases_only` | `false` | `false` | `false` |
 | `hygiene.max_followups_before_checkin` | `0` | `2` | `2` |
 | `hygiene.allow_overnight_loops` | `false` | `false` | `false` |
+| `simplify.dedup_prescreen` | `false` | `true` | `true` |
 | **Relative usage & latency** | Lowest (single-pass) | Moderate (frozen sweep) | Highest (subagents + strict parity) |
 
-- **Effortless profile switching:** By default, `stewardkit init` omits any of the 8 config keys above that match the chosen profile (`--full` writes them all). Editing `profile = "strict"` later switches every omitted key automatically; explicitly written keys stay pinned.
-- **When to run `stewardkit sync`:** Only when changing `harnesses`, `antigravity_file`, `junie_legacy_guidelines`, `copilot_apply_to`, or after upgrading `stewardkit`. Changing `profile`, `git.*`, `hygiene.*`, `bar.*`, `docs.*`, `tests.*`, or `specialists.*` requires **no** `sync` because managed blocks reference `.stewardkit.toml` keys generically. In Project Mode, `stewardkit config` runs a non-blocking read-only drift check (reporting `sync_drift` in `--json` and a `stewardkit sync` reminder in `warnings`, always exiting `0`, skipped in Global/Excluded modes), and `steward-orchestrate` / `steward-sweep` verify `stewardkit sync --check` during pre-flight.
+- **Effortless profile switching:** By default, `stewardkit init` omits any of the 8 core profile-matching keys above (while emitting `[stewardkit.simplify]` with the profile's `dedup_prescreen` default; omitting `simplify.dedup_prescreen` manually still inherits from `profile`, and `--full` materializes all omitted profile keys plus `bar.security_audit` and `bar.performance_audit`). Editing `profile = "strict"` later switches every omitted key automatically; explicitly written keys stay pinned.
+- **When to run `stewardkit sync`:** Only when changing `harnesses`, `antigravity_file`, `junie_legacy_guidelines`, `copilot_apply_to`, or after upgrading `stewardkit`. Changing `profile`, `git.*`, `hygiene.*`, `bar.*`, `docs.*`, `tests.*`, `specialists.*`, or `simplify.*` requires **no** `sync` because managed blocks reference `.stewardkit.toml` keys generically. In Project Mode, `stewardkit config` runs a non-blocking read-only drift check (reporting `sync_drift` in `--json` and a `stewardkit sync` reminder in `warnings`, always exiting `0`, skipped in Global/Excluded modes), and `steward-orchestrate` / `steward-sweep` verify `stewardkit sync --check` during pre-flight.
 
 ### Usage & Runtime Trade-offs
 
@@ -257,7 +258,7 @@ StewardKit's `standard` and `strict` profiles intentionally spend **more tokens 
 
 | File | Scope | Committed? | Purpose |
 | --- | --- | --- | --- |
-| **`.stewardkit.toml`** | Team / CI | **Yes** | Shared policy (`profile`, harnesses, `git`, `bar`, `hygiene`, `docs`, `tests`, `specialists`). |
+| **`.stewardkit.toml`** | Team / CI | **Yes** | Shared policy (`profile`, harnesses, `git`, `bar`, `hygiene`, `docs`, `tests`, `specialists`, `simplify`). |
 | **`.stewardkit.local.toml`** | Per-repo personal | **No** (gitignored) | 7 personal/machine overrides only (`orchestration_mode`, `recommended_specialist_catalog`, `docs.{timezone,clock_format}`, `hygiene.{min_free_disk_gb,disk_check_path,allow_overnight_loops}`). |
 | **`~/.config/stewardkit/config.toml`** | Per-machine user | **No** (user home) | Personal Project Mode fallbacks (same 7 keys) + full Global Mode defaults & `[stewardkit.projectless]`. |
 
@@ -304,7 +305,7 @@ exclude_paths = ["~/scratch"]     # Silence Global Mode in throwaway folders
 
 > **Tip — Disk Guard Threshold (`hygiene.min_free_disk_gb`):** The committed shared default stays at **`5.0 GB`** so hosted CI runners (such as GitHub Actions, which often have only ~14–25 GB free) never fail `stewardkit doctor`. Because `stewardkit init` writes `min_free_disk_gb = 5.0` explicitly into `.stewardkit.toml` (Layer 3), set a higher personal floor (e.g., `20–50 GB`) per-repo in gitignored `.stewardkit.local.toml` (`min_free_disk_gb = 50.0`, Layer 4)—**or** omit `min_free_disk_gb` from `.stewardkit.toml` so CI falls back to `5.0 GB` while your workstation inherits `stewardkit user-config init --min-free-disk-gb 50` (Layer 2, which also applies automatically in Global Mode).
 
-> **See [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)** for all 42 shared keys, all 21 user-level keys, validation rules, opt-in/opt-out gates (`specialists.*`, `real_cases_only`, `security_audit`, `performance_audit`, `nits_dir`, directory docs), and the complete CLI & `doctor` reference.
+> **See [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)** for all 47 shared keys, all 26 user-level keys, validation rules, opt-in/opt-out gates (`specialists.*`, `simplify.*`, `real_cases_only`, `security_audit`, `performance_audit`, `nits_dir`, directory docs), and the complete CLI & `doctor` reference.
 
 ## Three Operating Modes
 

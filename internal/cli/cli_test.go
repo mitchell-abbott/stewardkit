@@ -772,6 +772,10 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 	if _, hasStorage := specMap["storage"]; hasStorage {
 		t.Errorf("user-config must never contain storage: %+v", specMap)
 	}
+	simpMap, hasSimp := ucMap["simplify"].(map[string]any)
+	if !hasSimp || simpMap["dedup_prescreen"] != true || simpMap["min_lines"] != 8.0 || simpMap["test_min_lines"] != 15.0 || simpMap["min_tokens"] != 50.0 {
+		t.Errorf("unexpected user-config show simplify: %+v", ucMap["simplify"])
+	}
 
 	// 4. user-config backfill --dry-run, real run, idempotent run, and human output.
 	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
@@ -797,7 +801,7 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 	if bfResp["ok"] != true || bfResp["action"] != "would-update" || bfResp["dry_run"] != true {
 		t.Errorf("unexpected dry-run JSON: %+v", bfResp)
 	}
-	if changes, ok := bfResp["changes"].([]any); !ok || len(changes) != 2 {
+	if changes, ok := bfResp["changes"].([]any); !ok || len(changes) != 3 {
 		t.Errorf("unexpected dry-run changes: %+v", bfResp["changes"])
 	}
 

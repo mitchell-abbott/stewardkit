@@ -5,7 +5,7 @@ tailored: true
 domain: backend
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "205ccf2da9863aa23350c68eb248ce321fa4614475f1db712050f78fdbcfd425"
+rules_hash: "a2183b64e0b0682715e6b7d43f00845d7932e5bbbd2f720897ad75225f8dacd3"
 generated_at: "2026-12-16T01:44:40Z"
 ---
 
@@ -31,7 +31,7 @@ generated_at: "2026-12-16T01:44:40Z"
 - **Config-Matrix Parity Rule (`AGENTS.md`, `docs/intent.md` 1.26):** Every CLI subcommand, gate, and internal service MUST honor all non-default and boundary config combinations — `orchestration_mode` (`subagents`, `auto`, `single-agent`), `profile` (`light`, `standard`, `strict`), `bar.*`, `docs.*`, `git.*`, `hygiene.*`, `tests.*`, `projectless.*`, `.stewardkit.local.toml`, and user-level `config.toml` — never assuming this repository's own `strict`/`pull-request` settings.
 - **4-Layer Config Precedence & Strict Allowlists (`internal/config`):**
   - Precedence is strictly `profile -> user -> shared -> local` via `config.Load` (`config.CurrentSchemaVersion = 1`), with `ModeProject`, `ModeGlobal`, and `ModeExcluded` modes.
-  - `.stewardkit.local.toml` and Project Mode user fallbacks are restricted to the exact 7-key allowlist (`orchestration_mode`, `recommended_specialist_catalog`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`) enforced by `LocalAllowedStewardkitKeys`, `LocalAllowedDocsKeys`, and `LocalAllowedHygieneKeys`. Locked shared tables (`bar`, `git`, `tests`, `specialists`) MUST fail closed with `*config.ConfigError`.
+  - `.stewardkit.local.toml` and Project Mode user fallbacks are restricted to the exact 7-key allowlist (`orchestration_mode`, `recommended_specialist_catalog`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`) enforced by `LocalAllowedStewardkitKeys`, `LocalAllowedDocsKeys`, and `LocalAllowedHygieneKeys`. Locked shared tables (`bar`, `git`, `tests`, `specialists`, `simplify`) MUST fail closed with `*config.ConfigError`.
   - `installer.SyncRepo` and `installer.UninstallRepo` MUST load shared `.stewardkit.toml` only (`DisableLocal: true, DisableUser: true`) so developer-local or user config errors never break team/CI syncs.
   - `config.FindRepoRoot` walks upward to the nearest `.stewardkit.toml` and stops at `.git` directory or worktree/submodule `.git` file boundaries without traversing symlinks outside the repository.
 - **Root Containment & Atomic Persistence (`internal/fsutil`):**

@@ -2773,3 +2773,222 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 		}
 	})
 }
+
+// TestConfigMatrixSimplifyPrecedenceAndBackfillContract pins [stewardkit.simplify]
+// profile defaults (light vs standard vs strict), Project vs Global vs Excluded
+// precedence, .stewardkit.local.toml lockout, CLI JSON provenance, and surgical backfill.
+func TestConfigMatrixSimplifyPrecedenceAndBackfillContract(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+
+	// 1. User config sets custom Global Mode [stewardkit.simplify] overrides and excludes exclRepo.
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclRepo := filepath.Join(tmpDir, "excl_simplify_repo")
+	if err := os.MkdirAll(exclRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dedupOff := false
+	minLines := 12
+	testMinLines := 22
+	minTokens := 75
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.SimplifyDedupPrescreen = &dedupOff
+	ucOpts.SimplifyMinLines = &minLines
+	ucOpts.SimplifyTestMinLines = &testMinLines
+	ucOpts.SimplifyMinTokens = &minTokens
+	ucOpts.SimplifyIgnoreGlobs = []string{"*.pb.go", "gen/**"}
+	ucOpts.HasSimplifyIgnoreGlobs = true
+	ucOpts.ExcludePaths = []string{exclRepo}
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatalf("WriteUserConfig: %v", err)
+	}
+
+	// 2. Across all 3 profiles (light, standard, strict), newly initialized repos emit profile-appropriate
+	//    [stewardkit.simplify] defaults and Project Mode ignores user config's [stewardkit.simplify].
+	for _, prof := range config.ValidProfiles {
+		pRepo := filepath.Join(tmpDir, "proj_simplify_"+prof)
+		if _, err := installer.InitRepo(ctx, pRepo, installer.InitOptions{
+			Profile:       omcStrPtr(prof),
+			Harnesses:     []string{"claude"},
+			MinFreeDiskGB: omcFloatPtr(0.0),
+		}); err != nil {
+			t.Fatalf("InitRepo(%s): %v", prof, err)
+		}
+		code, out, errOut := runCLI(t, nil, "config", pRepo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("[%s] config --json failed (%d): %s %s", prof, code, out, errOut)
+		}
+		var payload struct {
+			Mode    string            `json:"mode"`
+			Config  config.ConfigDict `json:"config"`
+			Sources map[string]string `json:"sources"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("[%s] invalid JSON: %v", prof, err)
+		}
+		want := config.DefaultSimplifyConfig(prof)
+		if payload.Mode != config.ModeProject ||
+			payload.Config.Simplify.DedupPrescreen != want.DedupPrescreen ||
+			payload.Config.Simplify.MinLines != want.MinLines ||
+			payload.Config.Simplify.TestMinLines != want.TestMinLines ||
+			payload.Config.Simplify.MinTokens != want.MinTokens ||
+			!slices.Equal(payload.Config.Simplify.IgnoreGlobs, want.IgnoreGlobs) {
+			t.Errorf("[%s] Project Mode Simplify = %+v, want %+v", prof, payload.Config.Simplify, want)
+		}
+		if payload.Sources["simplify.dedup_prescreen"] != "shared" ||
+			payload.Sources["simplify.min_lines"] != "shared" ||
+			payload.Sources["simplify.ignore_globs"] != "shared" {
+			t.Errorf("[%s] Project Mode Simplify sources mismatch: %+v", prof, payload.Sources)
+		}
+	}
+
+	// 2b. Explicit dedup_prescreen = true under profile = "light" overrides profile default;
+	//     omitted [stewardkit.simplify] under profile = "light" yields false (source="profile").
+	lightOmit := filepath.Join(tmpDir, "proj_light_omit")
+	writeFixtureFile(t, lightOmit, config.ConfigFilename, "[stewardkit]\nprofile = \"light\"\n")
+	code, loOut, loErr := runCLI(t, nil, "config", lightOmit, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("light omit config --json failed (%d): %s %s", code, loOut, loErr)
+	}
+	var loPayload struct {
+		Config  config.ConfigDict `json:"config"`
+		Sources map[string]string `json:"sources"`
+	}
+	if err := json.Unmarshal([]byte(loOut), &loPayload); err != nil {
+		t.Fatal(err)
+	}
+	if loPayload.Config.Simplify.DedupPrescreen || loPayload.Sources["simplify.dedup_prescreen"] != "profile" ||
+		loPayload.Config.Simplify.MinLines != config.DefaultSimplifyMinLines {
+		t.Errorf("light omit Simplify mismatch (must not inherit user overrides): cfg=%+v src=%+v", loPayload.Config.Simplify, loPayload.Sources)
+	}
+
+	lightOverride := filepath.Join(tmpDir, "proj_light_override")
+	writeFixtureFile(t, lightOverride, config.ConfigFilename, "[stewardkit]\nprofile = \"light\"\n\n[stewardkit.simplify]\ndedup_prescreen = true\n")
+	code, lovOut, lovErr := runCLI(t, nil, "config", lightOverride, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("light override config --json failed (%d): %s %s", code, lovOut, lovErr)
+	}
+	var lovPayload struct {
+		Config  config.ConfigDict `json:"config"`
+		Sources map[string]string `json:"sources"`
+	}
+	if err := json.Unmarshal([]byte(lovOut), &lovPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !lovPayload.Config.Simplify.DedupPrescreen || lovPayload.Sources["simplify.dedup_prescreen"] != "shared" {
+		t.Errorf("light explicit override mismatch: cfg=%+v src=%+v", lovPayload.Config.Simplify, lovPayload.Sources)
+	}
+
+	// 3. Global Mode inherits all 5 user [stewardkit.simplify] keys with source="user".
+	globalRepo := filepath.Join(tmpDir, "global_simplify_repo")
+	if err := os.MkdirAll(globalRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, gOut, gErr := runCLI(t, nil, "config", globalRepo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("Global config --json failed (%d): %s %s", code, gOut, gErr)
+	}
+	var gPayload struct {
+		Mode          string            `json:"mode"`
+		UserOverrides []string          `json:"user_overrides"`
+		Config        config.ConfigDict `json:"config"`
+		Sources       map[string]string `json:"sources"`
+	}
+	if err := json.Unmarshal([]byte(gOut), &gPayload); err != nil {
+		t.Fatal(err)
+	}
+	if gPayload.Mode != config.ModeGlobal ||
+		gPayload.Config.Simplify.DedupPrescreen ||
+		gPayload.Config.Simplify.MinLines != 12 ||
+		gPayload.Config.Simplify.TestMinLines != 22 ||
+		gPayload.Config.Simplify.MinTokens != 75 ||
+		!slices.Equal(gPayload.Config.Simplify.IgnoreGlobs, []string{"*.pb.go", "gen/**"}) {
+		t.Errorf("Global Mode Simplify mismatch: %+v", gPayload)
+	}
+	for _, key := range []string{
+		"simplify.dedup_prescreen",
+		"simplify.min_lines",
+		"simplify.test_min_lines",
+		"simplify.min_tokens",
+		"simplify.ignore_globs",
+	} {
+		if gPayload.Sources[key] != "user" {
+			t.Errorf("Global Mode source[%q] = %q, want user", key, gPayload.Sources[key])
+		}
+	}
+
+	// 4. Excluded Mode resolves cleanly without error.
+	code, eOut, eErr := runCLI(t, nil, "config", exclRepo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("Excluded config --json failed (%d): %s %s", code, eOut, eErr)
+	}
+	var ePayload struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.Unmarshal([]byte(eOut), &ePayload); err != nil || ePayload.Mode != config.ModeExcluded {
+		t.Errorf("Excluded Mode mismatch: out=%q err=%v", eOut, err)
+	}
+
+	// 5. .stewardkit.local.toml attempting to override [stewardkit.simplify] fails closed via CLI.
+	lockRepo := filepath.Join(tmpDir, "proj_simplify_strict")
+	writeFixtureFile(t, lockRepo, config.LocalConfigFilename, "[stewardkit.simplify]\ndedup_prescreen = false\n")
+	code, lockOut, _ := runCLI(t, nil, "config", lockRepo, "--home", home, "--json")
+	if code != 1 || !strings.Contains(lockOut, "locked to shared") {
+		t.Errorf("local [stewardkit.simplify] override expected exit 1 locked error, got code=%d out=%q", code, lockOut)
+	}
+
+	// 6. Surgical CLI `sync --backfill-config` on a v1.1.0 light-profile repo emits dedup_prescreen = false
+	//    and is idempotent on second run.
+	v11Light := filepath.Join(tmpDir, "v11_light_repo")
+	writeFixtureFile(t, v11Light, config.ConfigFilename, `[stewardkit]
+schema_version = 1
+profile = "light"
+harnesses = ["claude"]
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+storage = "cache"
+repo_dir = ".stewardkit/specialists"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+`)
+	code, bfOut1, bfErr1 := runCLI(t, nil, "sync", v11Light, "--backfill-config", "--json")
+	if code != 0 {
+		t.Fatalf("sync --backfill-config (v1.1 light) failed (%d): %s %s", code, bfOut1, bfErr1)
+	}
+	var bf1 map[string]any
+	if err := json.Unmarshal([]byte(bfOut1), &bf1); err != nil {
+		t.Fatal(err)
+	}
+	if bf1["ok"] != true || bf1["config_backfill"] != "updated" {
+		t.Errorf("first backfill mismatch: %+v", bf1)
+	}
+	rewrittenBytes, err := os.ReadFile(filepath.Join(v11Light, config.ConfigFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rewrittenBytes), "[stewardkit.simplify]\ndedup_prescreen = false\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n") {
+		t.Errorf("backfilled v1.1 light config unexpected:\n%s", string(rewrittenBytes))
+	}
+	code, bfOut2, bfErr2 := runCLI(t, nil, "sync", v11Light, "--backfill-config", "--json")
+	if code != 0 {
+		t.Fatalf("second sync --backfill-config failed (%d): %s %s", code, bfOut2, bfErr2)
+	}
+	var bf2 map[string]any
+	if err := json.Unmarshal([]byte(bfOut2), &bf2); err != nil {
+		t.Fatal(err)
+	}
+	if bf2["ok"] != true || bf2["config_backfill"] != "unchanged" {
+		t.Errorf("second backfill expected unchanged: %+v", bf2)
+	}
+}

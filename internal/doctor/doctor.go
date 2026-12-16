@@ -1654,6 +1654,37 @@ func checkSpecialists(
 	}
 }
 
+func summarizeMissingBackfillDefaults(changes []string) string {
+	var hasSpecialists, hasSimplify, hasLegacyCatalog bool
+	for _, c := range changes {
+		switch {
+		case strings.Contains(c, "[stewardkit.specialists]") || strings.Contains(c, "specialists."):
+			hasSpecialists = true
+		case strings.Contains(c, "[stewardkit.simplify]") || strings.Contains(c, "simplify."):
+			hasSimplify = true
+		case strings.Contains(c, "recommended_specialist_catalog"):
+			hasLegacyCatalog = true
+		}
+	}
+	var sections []string
+	if hasSpecialists {
+		sections = append(sections, "[stewardkit.specialists]")
+	}
+	if hasSimplify {
+		sections = append(sections, "[stewardkit.simplify]")
+	}
+	switch {
+	case len(sections) > 0 && hasLegacyCatalog:
+		return fmt.Sprintf("missing %s defaults (and uses legacy recommended_specialist_catalog default)", strings.Join(sections, " and "))
+	case len(sections) > 0:
+		return fmt.Sprintf("missing %s defaults", strings.Join(sections, " and "))
+	case hasLegacyCatalog:
+		return "uses legacy recommended_specialist_catalog default"
+	default:
+		return "missing config defaults"
+	}
+}
+
 func checkConfigBackfill(
 	repoRoot string,
 	resolveOpts config.ResolveOptions,
@@ -1669,13 +1700,13 @@ func checkConfigBackfill(
 	if cfg.Mode == config.ModeProject && sharedConfigError == "" {
 		if rawText, rerr := fsutil.ReadRegularUTF8InRoot(repoRoot, config.ConfigFilename, config.MaxConfigBytes); rerr == nil {
 			if res, berr := config.BackfillProjectConfigTOML(rawText, config.ConfigFilename); berr == nil && res != nil && res.Action == "updated" {
-				hints = append(hints, fmt.Sprintf("%s missing v1.1.0 [stewardkit.specialists] defaults — run `stewardkit sync --backfill-config`", config.ConfigFilename))
+				hints = append(hints, fmt.Sprintf("%s %s — run `stewardkit sync --backfill-config`", config.ConfigFilename, summarizeMissingBackfillDefaults(res.Changes)))
 			}
 		}
 	}
 	if userConfigLoaded && userConfigError == "" {
 		if res, berr := config.BackfillUserConfig(resolveOpts, true); berr == nil && res != nil && res.Action == "would-update" {
-			hints = append(hints, "user config missing v1.1.0 [stewardkit.specialists] defaults — run `stewardkit user-config backfill`")
+			hints = append(hints, fmt.Sprintf("user config %s — run `stewardkit user-config backfill`", summarizeMissingBackfillDefaults(res.Changes)))
 		}
 	}
 	if len(hints) == 0 {

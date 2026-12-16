@@ -188,6 +188,13 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 		fmt.Sprintf("ttl_days = %d", cfg.Specialists.TTLDays),
 		fmt.Sprintf("installed_stale_days = %d", cfg.Specialists.InstalledStaleDays),
 		"",
+		"[stewardkit.simplify]",
+		fmt.Sprintf("dedup_prescreen = %s", tomlBool(cfg.Simplify.DedupPrescreen)),
+		fmt.Sprintf("min_lines = %d", cfg.Simplify.MinLines),
+		fmt.Sprintf("test_min_lines = %d", cfg.Simplify.TestMinLines),
+		fmt.Sprintf("min_tokens = %d", cfg.Simplify.MinTokens),
+		fmt.Sprintf("ignore_globs = %s", tomlStrList(cfg.Simplify.IgnoreGlobs)),
+		"",
 	)
 	return strings.Join(lines, "\n"), nil
 }
@@ -249,6 +256,13 @@ type UserConfigInitOptions struct {
 	SpecialistsMinMatchScore      *float64
 	SpecialistsTTLDays            *int
 	SpecialistsInstalledStaleDays *int
+	SimplifyDedupPrescreen        *bool
+	SimplifyMinLines              *int
+	SimplifyTestMinLines          *int
+	SimplifyMinTokens             *int
+	SimplifyIgnoreGlobs           []string
+	HasSimplifyIgnoreGlobs        bool
+	HasSimplifyDefaults           bool
 	StateMode                     string
 	ExcludePaths                  []string
 	SchemaVersion                 int
@@ -262,6 +276,9 @@ func DefaultUserConfigInitOptions() UserConfigInitOptions {
 	defaultMinMatchScore := DefaultSpecialistsMinMatchScore
 	defaultTTLDays := DefaultSpecialistsTTLDays
 	defaultInstalledStaleDays := DefaultSpecialistsInstalledStaleDays
+	defaultSimplifyMinLines := DefaultSimplifyMinLines
+	defaultSimplifyTestMinLines := DefaultSimplifyTestMinLines
+	defaultSimplifyMinTokens := DefaultSimplifyMinTokens
 	return UserConfigInitOptions{
 		Profile:                       "standard",
 		RecommendedSpecialistCatalog:  &defaultCatalog,
@@ -274,6 +291,12 @@ func DefaultUserConfigInitOptions() UserConfigInitOptions {
 		SpecialistsMinMatchScore:      &defaultMinMatchScore,
 		SpecialistsTTLDays:            &defaultTTLDays,
 		SpecialistsInstalledStaleDays: &defaultInstalledStaleDays,
+		SimplifyMinLines:              &defaultSimplifyMinLines,
+		SimplifyTestMinLines:          &defaultSimplifyTestMinLines,
+		SimplifyMinTokens:             &defaultSimplifyMinTokens,
+		SimplifyIgnoreGlobs:           []string{},
+		HasSimplifyIgnoreGlobs:        true,
+		HasSimplifyDefaults:           true,
 		StateMode:                     "chat",
 		ExcludePaths:                  []string{},
 		SchemaVersion:                 CurrentSchemaVersion,
@@ -367,6 +390,26 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		return "", err
 	}
 
+	simpChecked := DefaultSimplifyConfig(profile)
+	if opts.SimplifyDedupPrescreen != nil {
+		simpChecked.DedupPrescreen = *opts.SimplifyDedupPrescreen
+	}
+	if opts.SimplifyMinLines != nil {
+		simpChecked.MinLines = *opts.SimplifyMinLines
+	}
+	if opts.SimplifyTestMinLines != nil {
+		simpChecked.TestMinLines = *opts.SimplifyTestMinLines
+	}
+	if opts.SimplifyMinTokens != nil {
+		simpChecked.MinTokens = *opts.SimplifyMinTokens
+	}
+	if opts.HasSimplifyIgnoreGlobs {
+		simpChecked.IgnoreGlobs = nonNilStrings(opts.SimplifyIgnoreGlobs)
+	}
+	if err := simpChecked.Validate(); err != nil {
+		return "", err
+	}
+
 	projChecked := ProjectlessConfig{
 		StateMode:    opts.StateMode,
 		ExcludePaths: nonNilStrings(opts.ExcludePaths),
@@ -452,6 +495,30 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		}
 		if opts.SpecialistsInstalledStaleDays != nil {
 			lines = append(lines, fmt.Sprintf("installed_stale_days = %d", specChecked.InstalledStaleDays))
+		}
+	}
+
+	emitSimplifyDedup := opts.SimplifyDedupPrescreen != nil || opts.HasSimplifyDefaults
+	if emitSimplifyDedup ||
+		opts.SimplifyMinLines != nil ||
+		opts.SimplifyTestMinLines != nil ||
+		opts.SimplifyMinTokens != nil ||
+		opts.HasSimplifyIgnoreGlobs {
+		lines = append(lines, "", "[stewardkit.simplify]")
+		if emitSimplifyDedup {
+			lines = append(lines, fmt.Sprintf("dedup_prescreen = %s", tomlBool(simpChecked.DedupPrescreen)))
+		}
+		if opts.SimplifyMinLines != nil {
+			lines = append(lines, fmt.Sprintf("min_lines = %d", simpChecked.MinLines))
+		}
+		if opts.SimplifyTestMinLines != nil {
+			lines = append(lines, fmt.Sprintf("test_min_lines = %d", simpChecked.TestMinLines))
+		}
+		if opts.SimplifyMinTokens != nil {
+			lines = append(lines, fmt.Sprintf("min_tokens = %d", simpChecked.MinTokens))
+		}
+		if opts.HasSimplifyIgnoreGlobs {
+			lines = append(lines, fmt.Sprintf("ignore_globs = %s", tomlStrList(simpChecked.IgnoreGlobs)))
 		}
 	}
 
