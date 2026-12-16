@@ -752,6 +752,35 @@ const (
 	compactSnippetTailGuardBytes = 768
 )
 
+// ExtractRedactedSnippet builds a compact, secret-redacted 1-to-3 line snippet
+// directly from lines[startLine-1:endLine] without copying arbitrarily long source
+// lines into an intermediate builder.
+func ExtractRedactedSnippet(lines []string, startLine, endLine int) string {
+	if len(lines) == 0 || startLine <= 0 || startLine > len(lines) {
+		return ""
+	}
+	if endLine < startLine {
+		endLine = startLine
+	}
+	if endLine > len(lines) {
+		endLine = len(lines)
+	}
+	var selected [3]string
+	collected := 0
+	for ln := startLine; ln <= endLine && collected < 3; ln++ {
+		trimmed := strings.TrimSpace(lines[ln-1])
+		if trimmed == "" {
+			continue
+		}
+		selected[collected] = trimmed
+		collected++
+	}
+	if collected == 0 {
+		return ""
+	}
+	return compactSnippetLines(selected[:collected])
+}
+
 // CompactSnippet redacts secrets (including multiline PEM blocks and tokens
 // straddling truncation boundaries via an 8 KiB + 768 B tail-guard window),
 // collapses whitespace, and truncates to maxSnippetChars in O(1) bounded memory/time.
@@ -766,66 +795,84 @@ func compactSnippet(text string) string {
 	if text == "" {
 		return ""
 	}
+	return compactSnippetLines([]string{text})
+}
 
-	// Phase 1: skip leading whitespace and stream-collapse horizontal whitespace
-	// (preserving '\n' so multiline PEM redaction still triggers) into a bounded <=8 KiB buffer.
-	i := 0
-	n := len(text)
-	for i < n {
-		r, sz := utf8.DecodeRuneInString(text[i:])
-		if !unicode.IsSpace(r) {
-			break
-		}
-		i += sz
-	}
-	if i >= n {
+func compactSnippetLines(lines []string) string {
+	if len(lines) == 0 {
 		return ""
 	}
 
-	workCap := n - i
-	if workCap > maxCompactSnippetWorkBytes {
-		workCap = maxCompactSnippetWorkBytes
+	// Phase 1: stream each line directly into a bounded <=8 KiB working buffer,
+	// collapsing horizontal whitespace and preserving '\n' between non-empty lines
+	// so multiline PEM redaction still triggers without copying oversized source lines.
+	workCap := 0
+	for _, line := range lines {
+		workCap += len(line)
+		if workCap >= maxCompactSnippetWorkBytes {
+			workCap = maxCompactSnippetWorkBytes
+			break
+		}
+	}
+	if workCap == 0 {
+		return ""
 	}
 	var work strings.Builder
 	work.Grow(workCap)
 
 	pendingSpace := false
-	lastWasNewline := false
-	for i < n {
-		r, sz := utf8.DecodeRuneInString(text[i:])
-		if r == '\n' {
+	pendingNewline := false
+	workTruncated := false
+
+outer:
+	for lineIdx, line := range lines {
+		if lineIdx > 0 && work.Len() > 0 {
+			pendingNewline = true
 			pendingSpace = false
-			if !lastWasNewline {
-				if work.Len()+1 > maxCompactSnippetWorkBytes {
-					break
+		}
+		i := 0
+		n := len(line)
+		for i < n {
+			r, sz := utf8.DecodeRuneInString(line[i:])
+			if r == '\n' {
+				if work.Len() > 0 {
+					pendingNewline = true
+					pendingSpace = false
 				}
-				work.WriteByte('\n')
-				lastWasNewline = true
+				i += sz
+				continue
 			}
+			if unicode.IsSpace(r) {
+				if work.Len() > 0 && !pendingNewline {
+					pendingSpace = true
+				}
+				i += sz
+				continue
+			}
+			need := sz
+			if work.Len() > 0 && (pendingNewline || pendingSpace) {
+				need++
+			}
+			if work.Len()+need > maxCompactSnippetWorkBytes {
+				workTruncated = true
+				break outer
+			}
+			if work.Len() > 0 {
+				if pendingNewline {
+					work.WriteByte('\n')
+				} else if pendingSpace {
+					work.WriteByte(' ')
+				}
+			}
+			pendingNewline = false
+			pendingSpace = false
+			work.WriteString(line[i : i+sz])
 			i += sz
-			continue
 		}
-		if unicode.IsSpace(r) {
-			pendingSpace = true
-			i += sz
-			continue
-		}
-		need := sz
-		if pendingSpace && work.Len() > 0 && !lastWasNewline {
-			need++
-		}
-		if work.Len()+need > maxCompactSnippetWorkBytes {
-			break
-		}
-		if pendingSpace && work.Len() > 0 && !lastWasNewline {
-			work.WriteByte(' ')
-		}
-		pendingSpace = false
-		lastWasNewline = false
-		work.WriteString(text[i : i+sz])
-		i += sz
 	}
-	workTruncated := i < n
+	if work.Len() == 0 {
+		return ""
+	}
 
 	// Phase 2: redact secrets on the bounded working buffer (<=8 KiB).
 	// When Phase 1 truncated the input, drop the mapped trailing guard window (768 B of

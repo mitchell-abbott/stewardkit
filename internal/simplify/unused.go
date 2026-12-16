@@ -1,6 +1,7 @@
 package simplify
 
 import (
+	"slices"
 	"sort"
 	"strings"
 )
@@ -34,19 +35,19 @@ func extractPrivateHelpers(
 	spec langSpec,
 	tokens []token,
 	lines []string,
-	strippedIndentLines []string,
+	strippedIndentLines []indentLine,
 ) []privateHelperDef {
 	switch spec.id {
 	case langGo:
 		return extractGoPrivateHelpers(relPath, tokens, lines)
 	case langPython:
-		return extractPythonPrivateHelpers(relPath, lines, strippedIndentLines)
+		return extractPythonPrivateHelpers(relPath, strippedIndentLines)
 	case langJSTS:
-		return extractJSTSPrivateHelpers(relPath, tokens, lines)
+		return extractJSTSPrivateHelpers(relPath, tokens)
 	case langRust:
 		return extractRustPrivateHelpers(relPath, tokens, lines)
 	case langJava, langCSharp, langKotlin, langSwift, langPHP:
-		return extractModifierPrivateHelpers(relPath, spec.id, tokens, lines)
+		return extractModifierPrivateHelpers(relPath, spec.id, tokens)
 	default:
 		return nil
 	}
@@ -103,17 +104,15 @@ func extractGoPrivateHelpers(relPath string, tokens []token, lines []string) []p
 	return out
 }
 
-func extractPythonPrivateHelpers(relPath string, rawLines, stripped []string) []privateHelperDef {
-	_ = rawLines
+func extractPythonPrivateHelpers(relPath string, stripped []indentLine) []privateHelperDef {
 	var out []privateHelperDef
 	prevNonEmpty := ""
 	for idx, sLine := range stripped {
-		trimmed := strings.TrimSpace(sLine)
+		trimmed := sLine.trimmed
 		if trimmed == "" {
 			continue
 		}
-		indent := leadingIndentWidth(sLine)
-		if indent == 0 {
+		if sLine.indent == 0 {
 			if sym, ok := parseIndentFuncDef(trimmed, langPython); ok {
 				if strings.HasPrefix(sym, "_") &&
 					!isExcludedHelperName(sym, langPython) &&
@@ -132,8 +131,7 @@ func extractPythonPrivateHelpers(relPath string, rawLines, stripped []string) []
 	return out
 }
 
-func extractJSTSPrivateHelpers(relPath string, tokens []token, lines []string) []privateHelperDef {
-	_ = lines
+func extractJSTSPrivateHelpers(relPath string, tokens []token) []privateHelperDef {
 	var out []privateHelperDef
 	braceDepth := 0
 	for i := 0; i < len(tokens); i++ {
@@ -225,8 +223,7 @@ func extractRustPrivateHelpers(relPath string, tokens []token, lines []string) [
 	return out
 }
 
-func extractModifierPrivateHelpers(relPath string, lang langID, tokens []token, lines []string) []privateHelperDef {
-	_ = lines
+func extractModifierPrivateHelpers(relPath string, lang langID, tokens []token) []privateHelperDef {
 	var out []privateHelperDef
 	n := len(tokens)
 	for i := 0; i < n; i++ {
@@ -351,7 +348,7 @@ func sortAndCapUnusedHelpers(candidates []UnusedHelperCandidate) []UnusedHelperC
 		return candidates[i].Symbol < candidates[j].Symbol
 	})
 	if len(candidates) > maxFindingsPerDetector {
-		candidates = candidates[:maxFindingsPerDetector]
+		candidates = slices.Clone(candidates[:maxFindingsPerDetector])
 	}
 	return candidates
 }

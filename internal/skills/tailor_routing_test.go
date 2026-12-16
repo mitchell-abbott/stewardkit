@@ -700,14 +700,13 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 			strings.Contains(matchPayload.Warnings[0], "warn_tok") {
 			t.Errorf("ToMatchJSONPayload leaked secret/userinfo: %+v", matchPayload)
 		}
-		diffPayload := ToDiffMatchJSONPayload(3, []string{"main.go"}, DiffSkillRouting{}, inv)
-		if strings.Contains(diffPayload.Warnings[0], "warn_tok") || strings.Contains(diffPayload.Warnings[0], secretTok) {
-			t.Errorf("ToDiffMatchJSONPayload leaked warning secret/userinfo: %+v", diffPayload)
-		}
+		secretFile := "pkg/tok_" + secretTok + "/svc_" + secretTok + ".go"
+		userinfoFile := "pkg/https://" + "alice:" + "s3cr3tp4ss" + "@db.internal/svc.go"
 		routing := DiffSkillRouting{
 			RecommendedSpecialistCatalog: catalogWithUserinfo,
 			Domains: []DomainSkillMatch{{
 				Domain:  "backend",
+				Files:   []string{secretFile, userinfoFile},
 				Matched: true,
 				Source:  "repo",
 				TailoredSkill: &TailoredSkillBinding{
@@ -736,6 +735,26 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 			strings.Contains(rj.TailorRequiredDomains[0].ValidationErrors[0], secretTok) ||
 			strings.Contains(rj.TailorRequiredDomains[0].ValidationErrors[0], "err_tok") {
 			t.Errorf("ToRoutingJSON leaked secret/userinfo: %+v", rj)
+		}
+		// S3-R2-3: ToRoutingJSON (domains[*].files) and ToDiffMatchJSONPayload (files) redact secret-bearing filenames.
+		for _, f := range rj.Domains[0].Files {
+			if strings.Contains(f, secretTok) || strings.Contains(f, "Q7w8E9r0T1") || strings.Contains(f, "s3cr3tp4ss") {
+				t.Errorf("ToRoutingJSON leaked secret-bearing filename in domains[0].files: %q", f)
+			}
+		}
+		diffPayload := ToDiffMatchJSONPayload(3, []string{secretFile, userinfoFile}, routing, inv)
+		if strings.Contains(diffPayload.Warnings[0], "warn_tok") || strings.Contains(diffPayload.Warnings[0], secretTok) {
+			t.Errorf("ToDiffMatchJSONPayload leaked warning secret/userinfo: %+v", diffPayload)
+		}
+		for _, f := range diffPayload.Files {
+			if strings.Contains(f, secretTok) || strings.Contains(f, "Q7w8E9r0T1") || strings.Contains(f, "s3cr3tp4ss") {
+				t.Errorf("ToDiffMatchJSONPayload leaked secret-bearing filename in files: %q", f)
+			}
+		}
+		for _, f := range diffPayload.Domains[0].Files {
+			if strings.Contains(f, secretTok) || strings.Contains(f, "Q7w8E9r0T1") || strings.Contains(f, "s3cr3tp4ss") {
+				t.Errorf("ToDiffMatchJSONPayload leaked secret-bearing filename in domains[0].files: %q", f)
+			}
 		}
 	})
 

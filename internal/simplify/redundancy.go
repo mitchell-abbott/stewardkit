@@ -2,6 +2,7 @@ package simplify
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -10,19 +11,18 @@ func scanRedundancyPatterns(
 	relPath string,
 	spec langSpec,
 	tokens []token,
-	lines []string,
-	strippedIndentLines []string,
+	strippedIndentLines []indentLine,
 ) []RedundancyPattern {
 	var patterns []RedundancyPattern
 	switch spec.family {
 	case familyBrace:
 		braceMatch, parenMatch := buildMatchingDelimMaps(tokens)
-		patterns = append(patterns, scanBraceIfRedundancies(relPath, tokens, lines, braceMatch)...)
-		patterns = append(patterns, scanBracePassthroughWrappers(relPath, spec.id, tokens, lines, braceMatch, parenMatch)...)
+		patterns = append(patterns, scanBraceIfRedundancies(relPath, tokens, braceMatch)...)
+		patterns = append(patterns, scanBracePassthroughWrappers(relPath, spec.id, tokens, braceMatch, parenMatch)...)
 	case familyIndent:
-		patterns = append(patterns, scanIndentIfRedundancies(relPath, spec.id, lines, strippedIndentLines)...)
+		patterns = append(patterns, scanIndentIfRedundancies(relPath, spec.id, strippedIndentLines)...)
 		if spec.id == langPython {
-			patterns = append(patterns, scanPythonPassthroughWrappers(relPath, lines, strippedIndentLines)...)
+			patterns = append(patterns, scanPythonPassthroughWrappers(relPath, strippedIndentLines)...)
 		}
 	}
 	return patterns
@@ -45,7 +45,7 @@ func sortAndCapRedundancyPatterns(patterns []RedundancyPattern) []RedundancyPatt
 		return patterns[i].Summary < patterns[j].Summary
 	})
 	if len(patterns) > maxFindingsPerDetector {
-		patterns = patterns[:maxFindingsPerDetector]
+		patterns = slices.Clone(patterns[:maxFindingsPerDetector])
 	}
 	return patterns
 }
@@ -154,7 +154,7 @@ func tokensEqualExact(a, b []token) bool {
 	return true
 }
 
-func scanBraceIfRedundancies(relPath string, tokens []token, lines []string, braceMatch []int) []RedundancyPattern {
+func scanBraceIfRedundancies(relPath string, tokens []token, braceMatch []int) []RedundancyPattern {
 	if len(tokens) == 0 {
 		return nil
 	}
@@ -198,7 +198,6 @@ func scanBraceIfRedundancies(relPath string, tokens []token, lines []string, bra
 							StartLine: startLine,
 							EndLine:   endLine,
 							Summary:   fmt.Sprintf("Redundant boolean return (`if ... { return %s } else { return %s }`): return the condition directly", boolVal, opp),
-							Snippet:   extractRedactedSnippet(lines, startLine, min(startLine+2, endLine)),
 						})
 						i = close2
 						continue
@@ -223,7 +222,6 @@ func scanBraceIfRedundancies(relPath string, tokens []token, lines []string, bra
 						StartLine: startLine,
 						EndLine:   endLine,
 						Summary:   fmt.Sprintf("Redundant boolean return (`if ... { return %s } return %s`): return the condition directly", boolVal, opp),
-						Snippet:   extractRedactedSnippet(lines, startLine, min(startLine+2, endLine)),
 					})
 					i = close1 + 2
 					continue
@@ -245,7 +243,6 @@ func scanBraceIfRedundancies(relPath string, tokens []token, lines []string, bra
 					StartLine: startLine,
 					EndLine:   endLine,
 					Summary:   "Identical if/else branches: both branches execute identical logic",
-					Snippet:   extractRedactedSnippet(lines, startLine, min(startLine+2, endLine)),
 				})
 				i = close2
 				continue
@@ -297,7 +294,7 @@ func findIfBodyOpenBrace(tokens []token, start int, braceMatch []int) int {
 	return -1
 }
 
-func scanIndentIfRedundancies(relPath string, lang langID, rawLines, strippedLines []string) []RedundancyPattern {
+func scanIndentIfRedundancies(relPath string, lang langID, strippedLines []indentLine) []RedundancyPattern {
 	type codeLine struct {
 		lineNum int
 		indent  int
@@ -305,11 +302,10 @@ func scanIndentIfRedundancies(relPath string, lang langID, rawLines, strippedLin
 	}
 	code := make([]codeLine, 0, len(strippedLines))
 	for idx, s := range strippedLines {
-		t := strings.TrimSpace(s)
-		if t == "" {
+		if s.trimmed == "" {
 			continue
 		}
-		code = append(code, codeLine{lineNum: idx + 1, indent: leadingIndentWidth(s), trimmed: t})
+		code = append(code, codeLine{lineNum: idx + 1, indent: s.indent, trimmed: s.trimmed})
 	}
 
 	trueLit, falseLit := "True", "False"
@@ -367,7 +363,6 @@ func scanIndentIfRedundancies(relPath string, lang langID, rawLines, strippedLin
 							StartLine: cl.lineNum,
 							EndLine:   body2[0].lineNum,
 							Summary:   fmt.Sprintf("Redundant boolean return (`if ...: return %s` / `else: return %s`): return the condition directly", bVal, opp),
-							Snippet:   extractRedactedSnippet(rawLines, cl.lineNum, min(cl.lineNum+2, body2[0].lineNum)),
 						})
 						i = k - 1
 						continue
@@ -379,7 +374,6 @@ func scanIndentIfRedundancies(relPath string, lang langID, rawLines, strippedLin
 						StartLine: cl.lineNum,
 						EndLine:   code[j].lineNum,
 						Summary:   fmt.Sprintf("Redundant boolean return (`if ...: return %s` / `return %s`): return the condition directly", bVal, opp),
-						Snippet:   extractRedactedSnippet(rawLines, cl.lineNum, min(cl.lineNum+2, code[j].lineNum)),
 					})
 					i = j
 					continue
@@ -410,7 +404,6 @@ func scanIndentIfRedundancies(relPath string, lang langID, rawLines, strippedLin
 						StartLine: cl.lineNum,
 						EndLine:   endLine,
 						Summary:   "Identical if/else branches: both branches execute identical logic",
-						Snippet:   extractRedactedSnippet(rawLines, cl.lineNum, min(cl.lineNum+2, endLine)),
 					})
 					i = k - 1
 					continue
@@ -430,7 +423,7 @@ type paramSpec struct {
 	variadic bool
 }
 
-func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, lines []string, braceMatch, parenMatch []int) []RedundancyPattern {
+func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, braceMatch, parenMatch []int) []RedundancyPattern {
 	if len(tokens) == 0 {
 		return nil
 	}
@@ -566,7 +559,6 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, l
 			StartLine: declLine,
 			EndLine:   endLine,
 			Summary:   fmt.Sprintf("Empty passthrough wrapper %q forwards identical arguments directly to %q", name, callee),
-			Snippet:   extractRedactedSnippet(lines, declLine, min(declLine+2, endLine)),
 		})
 	}
 	return out
@@ -788,7 +780,7 @@ func matchPassthroughBody(lang langID, selfName string, params []paramSpec, body
 	return callee, true
 }
 
-func scanPythonPassthroughWrappers(relPath string, rawLines, strippedLines []string) []RedundancyPattern {
+func scanPythonPassthroughWrappers(relPath string, strippedLines []indentLine) []RedundancyPattern {
 	type codeLine struct {
 		lineNum int
 		indent  int
@@ -796,11 +788,10 @@ func scanPythonPassthroughWrappers(relPath string, rawLines, strippedLines []str
 	}
 	code := make([]codeLine, 0, len(strippedLines))
 	for idx, s := range strippedLines {
-		t := strings.TrimSpace(s)
-		if t == "" {
+		if s.trimmed == "" {
 			continue
 		}
-		code = append(code, codeLine{lineNum: idx + 1, indent: leadingIndentWidth(s), trimmed: t})
+		code = append(code, codeLine{lineNum: idx + 1, indent: s.indent, trimmed: s.trimmed})
 	}
 
 	var out []RedundancyPattern
@@ -889,7 +880,6 @@ func scanPythonPassthroughWrappers(relPath string, rawLines, strippedLines []str
 			StartLine: cl.lineNum,
 			EndLine:   body[0].lineNum,
 			Summary:   fmt.Sprintf("Empty passthrough wrapper %q forwards identical arguments directly to %q", sym, callee),
-			Snippet:   extractRedactedSnippet(rawLines, cl.lineNum, body[0].lineNum),
 		})
 	}
 	return out

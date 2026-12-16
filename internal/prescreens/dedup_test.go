@@ -861,12 +861,12 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 			t.Fatalf("advisoryPrescreenCheck leaked secret-in-filename in Detail: %q", secRep.Checks[3].Detail)
 		}
 
-		// Direct MarshalJSON and ToDict defense-in-depth on unredacted Summary/Detail/Snippet.
+		// Direct MarshalJSON and ToDict defense-in-depth on unredacted Path/Summary/Detail/Snippet.
 		rawFinding := PrescreenFinding{
 			Category: CategoryDedup,
 			RuleID:   DedupRuleType1Exact,
 			Severity: SeverityWarn,
-			Path:     "internal/auth/a.go",
+			Path:     secretAdded,
 			Line:     intPtr(3),
 			Summary:  "duplicate at " + secretPeer + ":3-15",
 			Snippet:  `token := "` + fakeToken + `"`,
@@ -876,9 +876,12 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 			t.Fatalf("json.Marshal(rawFinding): %v", err)
 		}
 		if strings.Contains(string(fBytes), fakeToken) {
-			t.Fatalf("PrescreenFinding.MarshalJSON leaked secret in Summary/Snippet: %s", string(fBytes))
+			t.Fatalf("PrescreenFinding.MarshalJSON leaked secret in Path/Summary/Snippet: %s", string(fBytes))
 		}
 		fDict := rawFinding.ToDict()
+		if pathStr, _ := fDict["path"].(string); strings.Contains(pathStr, fakeToken) {
+			t.Fatalf("PrescreenFinding.ToDict leaked secret in path: %q", pathStr)
+		}
 		if sumStr, _ := fDict["summary"].(string); strings.Contains(sumStr, fakeToken) {
 			t.Fatalf("PrescreenFinding.ToDict leaked secret in summary: %q", sumStr)
 		}
@@ -1006,6 +1009,51 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 		_, wasTrunc := ScanRepoDedupClustersWithOptions(oversizedRepo, DedupConfig{}, RepoDedupScanOptions{})
 		if !wasTrunc {
 			t.Fatalf("expected oversized eligible source file to set truncated=true")
+		}
+	})
+
+	// 7. Round 3 S3-R2-2: Zero-copy streaming ExtractRedactedSnippet and extractRedactedSnippetFromFile
+	// on 512 KiB single-line inputs + secret straddling 8 KiB work boundary.
+	t.Run("extract_redacted_snippet_streaming_512kb_and_8kb_straddle", func(t *testing.T) {
+		straddleTok := "ghp_" + strings.Repeat("S3tR4dDlE", 4)
+		cases := []struct {
+			name string
+			line string
+		}{
+			{
+				name: "512kb_leading_secret",
+				line: "tok := \"" + straddleTok + "\"; " + strings.Repeat("x", 512*1024),
+			},
+			{
+				name: "512kb_8kb_space_collapsed_secret",
+				line: "hdr" + strings.Repeat(" ", 8180) + straddleTok + " " + strings.Repeat("y", 512*1024),
+			},
+			{
+				name: "512kb_8kb_straddle_cutoff",
+				line: strings.Repeat("a", 8180) + " " + straddleTok + " " + strings.Repeat("b", 512*1024),
+			},
+		}
+		for _, tc := range cases {
+			t0 := time.Now()
+			gotSlice := ExtractRedactedSnippet([]string{tc.line}, 1, 1)
+			gotSparse := extractRedactedSnippetFromFile(&tokenizedFile{
+				sparseLines: []sparseSourceLine{{line: 1, text: tc.line}},
+			}, 1, 1)
+			if dt := time.Since(t0); dt > 2*time.Second {
+				t.Fatalf("%s: streaming snippet extraction took %v (want < 2s)", tc.name, dt)
+			}
+			if gotSlice != gotSparse {
+				t.Fatalf("%s: ExtractRedactedSnippet != extractRedactedSnippetFromFile:\n  slice=%q\n  sparse=%q", tc.name, gotSlice, gotSparse)
+			}
+			if gotSlice == "" {
+				t.Fatalf("%s: expected non-empty snippet", tc.name)
+			}
+			if strings.Contains(gotSlice, straddleTok) || strings.Contains(gotSlice, "S3tR4dDlE") {
+				t.Fatalf("%s: leaked secret in streaming snippet: %q", tc.name, gotSlice)
+			}
+			if tc.name == "512kb_8kb_straddle_cutoff" && strings.Contains(gotSlice, "ghp_") {
+				t.Fatalf("%s: leaked partial token prefix at 8 KiB cutoff: %q", tc.name, gotSlice)
+			}
 		}
 	})
 }

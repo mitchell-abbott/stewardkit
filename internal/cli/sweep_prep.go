@@ -178,7 +178,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 						"simplify",
 						fmt.Sprintf(
 							"scope=%s, owner_checkin=%t, clones=%d, hotspots=%d, unused=%d, redundancy=%d",
-							bReport.SimplifyScope,
+							prescreens.RedactSecretsInText(bReport.SimplifyScope),
 							bReport.OwnerCheckinRequired,
 							len(sr.CloneClusters),
 							len(sr.ComplexityHotspots),
@@ -217,7 +217,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				}
 
 				for _, ch := range bReport.Chunks {
-					chDetail := fmt.Sprintf("%s: %d file(s), %d bytes", ch.Subsystem, len(ch.Files), ch.TotalBytes)
+					chDetail := fmt.Sprintf("%s: %d file(s), %d bytes", prescreens.RedactSecretsInText(ch.Subsystem), len(ch.Files), ch.TotalBytes)
 					if ch.Oversized {
 						chDetail += " [oversized]"
 					}
@@ -303,7 +303,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			if report.PreCommit {
 				branchDetail = fmt.Sprintf("%s (%s mode, pre-commit)", report.Branch, report.Mode)
 			} else if report.SimplifyMode {
-				branchDetail = fmt.Sprintf("%s (%s mode, simplify/%s)", report.Branch, report.Mode, report.SimplifyScope)
+				branchDetail = fmt.Sprintf("%s (%s mode, simplify/%s)", report.Branch, report.Mode, prescreens.RedactSecretsInText(report.SimplifyScope))
 			}
 			baseSHALabel := shortSHA(report.BaseSHA)
 			if baseSHALabel == "" {
@@ -338,7 +338,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					"simplify",
 					fmt.Sprintf(
 						"scope=%s, owner_checkin=%t, clones=%d, hotspots=%d, unused=%d, redundancy=%d",
-						report.SimplifyScope,
+						prescreens.RedactSecretsInText(report.SimplifyScope),
 						report.OwnerCheckinRequired,
 						len(sr.CloneClusters),
 						len(sr.ComplexityHotspots),

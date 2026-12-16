@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -637,13 +638,17 @@ func readVerifiedFileLinesInRoot(rootHandle *os.Root, relPath string) ([]string,
 	return strings.Split(normalizeLineEndings(content), "\n"), true
 }
 
-func populateUnusedHelperSnippets(rootHandle *os.Root, candidates []UnusedHelperCandidate) {
-	if rootHandle == nil || len(candidates) == 0 {
+func populateWinningSnippets(
+	rootHandle *os.Root,
+	hotspots []ComplexityHotspot,
+	candidates []UnusedHelperCandidate,
+	redundancies []RedundancyPattern,
+) {
+	if rootHandle == nil || (len(hotspots) == 0 && len(candidates) == 0 && len(redundancies) == 0) {
 		return
 	}
-	lineCache := make(map[string][]string, len(candidates))
-	for i := range candidates {
-		p := candidates[i].Path
+	lineCache := make(map[string][]string, len(hotspots)+len(candidates)+len(redundancies))
+	getLines := func(p string) []string {
 		lines, cached := lineCache[p]
 		if !cached {
 			if loaded, ok := readVerifiedFileLinesInRoot(rootHandle, p); ok {
@@ -651,8 +656,21 @@ func populateUnusedHelperSnippets(rootHandle *os.Root, candidates []UnusedHelper
 			}
 			lineCache[p] = lines
 		}
-		if len(lines) > 0 {
+		return lines
+	}
+	for i := range hotspots {
+		if lines := getLines(hotspots[i].Path); len(lines) > 0 {
+			hotspots[i].Snippet = extractRedactedSnippet(lines, hotspots[i].StartLine, min(hotspots[i].StartLine+2, hotspots[i].EndLine))
+		}
+	}
+	for i := range candidates {
+		if lines := getLines(candidates[i].Path); len(lines) > 0 {
 			candidates[i].Snippet = extractRedactedSnippet(lines, candidates[i].Line, candidates[i].Line)
+		}
+	}
+	for i := range redundancies {
+		if lines := getLines(redundancies[i].Path); len(lines) > 0 {
+			redundancies[i].Snippet = extractRedactedSnippet(lines, redundancies[i].StartLine, min(redundancies[i].StartLine+2, redundancies[i].EndLine))
 		}
 	}
 }
@@ -776,9 +794,12 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 		scannedFiles = append(scannedFiles, sf.relPath)
 		inScopeFileSet[sf.relPath] = true
 
-		lines := strings.Split(sf.content, "\n")
+		var lines []string
+		if sf.partition == prescreens.PartitionProd && (sf.spec.id == langGo || sf.spec.id == langRust) {
+			lines = strings.Split(sf.content, "\n")
+		}
 		var tokens []token
-		var strippedIndent []string
+		var strippedIndent []indentLine
 		if sf.spec.family == familyIndent {
 			strippedIndent = stripIndentLangLines(sf.content)
 		} else if sf.spec.family == familyBrace || sf.spec.family == familyKeyword {
@@ -786,7 +807,7 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 		}
 
 		// Detector 2: Structural Complexity Hotspots (periodically pruned to bound memory).
-		if h := scanComplexityHotspots(sf.relPath, sf.spec, tokens, lines, strippedIndent); len(h) > 0 {
+		if h := scanComplexityHotspots(sf.relPath, sf.spec, tokens, strippedIndent); len(h) > 0 {
 			hotspots = append(hotspots, h...)
 			if len(hotspots) >= 4*maxFindingsPerDetector {
 				hotspots = sortAndCapComplexityHotspots(hotspots)
@@ -794,7 +815,7 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 		}
 
 		// Detector 4: Trivial Redundancy Patterns (periodically pruned to bound memory).
-		if r := scanRedundancyPatterns(sf.relPath, sf.spec, tokens, lines, strippedIndent); len(r) > 0 {
+		if r := scanRedundancyPatterns(sf.relPath, sf.spec, tokens, strippedIndent); len(r) > 0 {
 			redundancies = append(redundancies, r...)
 			if len(redundancies) >= 4*maxFindingsPerDetector {
 				redundancies = sortAndCapRedundancyPatterns(redundancies)
@@ -1038,9 +1059,11 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 
 	filteredClusters := filterAndRankCloneClusters(rawClusters, scopeKind, inScopeFileSet, validatedTargets, caseInsensitive)
 
-	// Lazily extract redacted snippets only for the <= 50 winning unused helper candidates.
+	// Lazily extract redacted snippets only for the <= 150 winning findings.
+	hotspots = sortAndCapComplexityHotspots(hotspots)
 	unusedCandidates = sortAndCapUnusedHelpers(unusedCandidates)
-	populateUnusedHelperSnippets(rootHandle, unusedCandidates)
+	redundancies = sortAndCapRedundancyPatterns(redundancies)
+	populateWinningSnippets(rootHandle, hotspots, unusedCandidates, redundancies)
 
 	sort.Strings(scannedFiles)
 
@@ -1049,9 +1072,9 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 	report.TotalRepoFilesScanned = totalRepoFilesScanned
 	report.Truncated = state.truncated
 	report.CloneClusters = filteredClusters
-	report.ComplexityHotspots = sortAndCapComplexityHotspots(hotspots)
+	report.ComplexityHotspots = hotspots
 	report.UnusedHelperCandidates = unusedCandidates
-	report.RedundancyPatterns = sortAndCapRedundancyPatterns(redundancies)
+	report.RedundancyPatterns = redundancies
 
 	return report, nil
 }
@@ -1140,7 +1163,7 @@ func filterAndRankCloneClusters(
 	})
 
 	if len(filtered) > maxFindingsPerDetector {
-		filtered = filtered[:maxFindingsPerDetector]
+		filtered = slices.Clone(filtered[:maxFindingsPerDetector])
 	}
 	return filtered
 }

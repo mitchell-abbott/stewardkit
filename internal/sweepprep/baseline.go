@@ -163,8 +163,8 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		}
 		chunksOut[i] = BaselineChunkJSON{
 			Index:                    ch.Index,
-			Subsystem:                ch.Subsystem,
-			Files:                    nonNilStrings(ch.Files),
+			Subsystem:                prescreens.RedactSecretsInText(ch.Subsystem),
+			Files:                    redactStringSlice(ch.Files),
 			TotalBytes:               ch.TotalBytes,
 			Oversized:                ch.Oversized,
 			SecurityAuditRequired:    ch.SecurityAuditRequired,
@@ -211,7 +211,7 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		Branch:                   r.Branch,
 		HeadSHA:                  r.HeadSHA,
 		Dirty:                    r.Dirty,
-		DirtyFiles:               nonNilStrings(r.DirtyFiles),
+		DirtyFiles:               redactStringSlice(r.DirtyFiles),
 		Checks:                   checksOut,
 		TotalTrackedFiles:        r.TotalTrackedFiles,
 		ExcludedFilesCount:       r.ExcludedFilesCount,
@@ -228,7 +228,7 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		TestRun:                  testRunOut,
 		BundlePath:               cloneStrPtr(r.BundlePath),
 		SimplifyMode:             r.SimplifyMode,
-		SimplifyScope:            r.SimplifyScope,
+		SimplifyScope:            prescreens.RedactSecretsInText(r.SimplifyScope),
 		SimplifyScopePaths:       simplifyScopePathsOut,
 		OwnerCheckinRequired:     ownerCheckinOut,
 		SimplifyReport:           simplifyReportOut,

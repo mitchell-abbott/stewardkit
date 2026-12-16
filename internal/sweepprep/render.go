@@ -147,10 +147,11 @@ func renderFencedBlock(content, lang string) string {
 
 func formatChangedFileBullet(cf ChangedFile) string {
 	statusCode := renderInlineCode(cf.Status)
+	safePath := prescreens.RedactSecretsInText(cf.Path)
 	if cf.OldPath != nil {
-		return fmt.Sprintf("- %s %s -> %s", statusCode, renderInlineCode(*cf.OldPath), renderInlineCode(cf.Path))
+		return fmt.Sprintf("- %s %s -> %s", statusCode, renderInlineCode(prescreens.RedactSecretsInText(*cf.OldPath)), renderInlineCode(safePath))
 	}
-	return fmt.Sprintf("- %s %s", statusCode, renderInlineCode(cf.Path))
+	return fmt.Sprintf("- %s %s", statusCode, renderInlineCode(safePath))
 }
 
 func renderInlineCodeList(items []string) string {
@@ -614,11 +615,11 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 			"| --- | --- | --- |",
 		)
 		for _, trig := range in.SecurityTriggers {
-			reasonsText := strings.Join(trig.Reasons, "; ")
+			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s |",
 				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(trig.Path)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
 				escapeMDCell(reasonsText),
 			))
 		}
@@ -646,11 +647,11 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 			"| --- | --- | --- |",
 		)
 		for _, trig := range in.PerformanceTriggers {
-			reasonsText := strings.Join(trig.Reasons, "; ")
+			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s |",
 				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(trig.Path)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
 				escapeMDCell(reasonsText),
 			))
 		}
@@ -1088,7 +1089,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 			lines = append(lines, fmt.Sprintf(
 				"| %d | %s | %d | %d | %s | %s | %s | %s |",
 				chunk.Index,
-				escapeMDCell(renderInlineCode(chunk.Subsystem)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(chunk.Subsystem))),
 				len(chunk.Files),
 				chunk.TotalBytes,
 				oversizedCell,
@@ -1099,7 +1100,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 		}
 
 		for _, chunk := range in.Chunks {
-			safeSub := sanitizeInlineControlChars(chunk.Subsystem)
+			safeSub := prescreens.RedactSecretsInText(chunk.Subsystem)
 			chSecLabel := "no"
 			if !in.SecurityAuditEnabled {
 				chSecLabel = "disabled (`bar.security_audit = false`)"
@@ -1120,7 +1121,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 				"",
 				fmt.Sprintf("### Chunk %d: %s", chunk.Index, renderInlineCode(safeSub)),
 				"",
-				fmt.Sprintf("- **Subsystem:** %s", renderInlineCode(chunk.Subsystem)),
+				fmt.Sprintf("- **Subsystem:** %s", renderInlineCode(safeSub)),
 				fmt.Sprintf("- **Files:** %d", len(chunk.Files)),
 				fmt.Sprintf("- **Total Bytes:** %d", chunk.TotalBytes),
 				fmt.Sprintf("- **Oversized:** %s", oversizedLabel),
@@ -1133,8 +1134,8 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 					lines = append(lines, fmt.Sprintf(
 						"| %s | %s | %s |",
 						escapeMDCell(renderInlineCode(trig.Category)),
-						escapeMDCell(renderInlineCode(trig.Path)),
-						escapeMDCell(strings.Join(trig.Reasons, "; ")),
+						escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
+						escapeMDCell(prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))),
 					))
 				}
 			}
@@ -1144,8 +1145,8 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 					lines = append(lines, fmt.Sprintf(
 						"| %s | %s | %s |",
 						escapeMDCell(renderInlineCode(trig.Category)),
-						escapeMDCell(renderInlineCode(trig.Path)),
-						escapeMDCell(strings.Join(trig.Reasons, "; ")),
+						escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
+						escapeMDCell(prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))),
 					))
 				}
 			}
@@ -1159,7 +1160,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 			}
 			lines = append(lines, "", "#### Assigned Files", "")
 			for _, relPath := range chunk.Files {
-				lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(relPath)))
+				lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(prescreens.RedactSecretsInText(relPath))))
 			}
 		}
 	}
@@ -1393,11 +1394,11 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 			"| --- | --- | --- |",
 		)
 		for _, trig := range in.SecurityTriggers {
-			reasonsText := strings.Join(trig.Reasons, "; ")
+			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s |",
 				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(trig.Path)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
 				escapeMDCell(reasonsText),
 			))
 		}
@@ -1425,11 +1426,11 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 			"| --- | --- | --- |",
 		)
 		for _, trig := range in.PerformanceTriggers {
-			reasonsText := strings.Join(trig.Reasons, "; ")
+			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s |",
 				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(trig.Path)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
 				escapeMDCell(reasonsText),
 			))
 		}
@@ -1545,7 +1546,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 			"",
 		)
 		for _, p := range in.BlockedFiles {
-			lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(p)))
+			lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(prescreens.RedactSecretsInText(p))))
 		}
 	}
 

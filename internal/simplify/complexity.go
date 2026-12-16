@@ -2,6 +2,7 @@ package simplify
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -83,7 +84,7 @@ func sortAndCapComplexityHotspots(hotspots []ComplexityHotspot) []ComplexityHots
 		return hotspots[i].Symbol < hotspots[j].Symbol
 	})
 	if len(hotspots) > maxFindingsPerDetector {
-		hotspots = hotspots[:maxFindingsPerDetector]
+		hotspots = slices.Clone(hotspots[:maxFindingsPerDetector])
 	}
 	return hotspots
 }
@@ -92,16 +93,15 @@ func scanComplexityHotspots(
 	relPath string,
 	spec langSpec,
 	tokens []token,
-	lines []string,
-	strippedIndentLines []string,
+	strippedIndentLines []indentLine,
 ) []ComplexityHotspot {
 	switch spec.family {
 	case familyBrace:
-		return scanBraceComplexity(relPath, spec.id, tokens, lines)
+		return scanBraceComplexity(relPath, spec.id, tokens)
 	case familyIndent:
-		return scanIndentComplexity(relPath, spec.id, lines, strippedIndentLines)
+		return scanIndentComplexity(relPath, spec.id, strippedIndentLines)
 	case familyKeyword:
-		return scanKeywordComplexity(relPath, spec.id, tokens, lines)
+		return scanKeywordComplexity(relPath, spec.id, tokens)
 	default:
 		return nil
 	}
@@ -150,7 +150,7 @@ func isGoControlHeaderBraceLiteral(tokens []token, stmtStart, openIdx, closeIdx,
 	return false
 }
 
-func scanBraceComplexity(relPath string, lang langID, tokens []token, lines []string) []ComplexityHotspot {
+func scanBraceComplexity(relPath string, lang langID, tokens []token) []ComplexityHotspot {
 	if len(tokens) == 0 {
 		return nil
 	}
@@ -292,7 +292,6 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token, lines []st
 							MaxNestingDepth: active.maxNestingDepth,
 							BranchCount:     active.branchCount,
 							Reason:          formatComplexityReason(active.maxNestingDepth, lineCount, active.branchCount),
-							Snippet:         extractRedactedSnippet(lines, active.startLine, min(active.startLine+2, endLine)),
 						})
 					}
 					active = nil
@@ -524,7 +523,7 @@ func findMatchingParenBackward(tokens []token, closeIdx, lower int) int {
 	return -1
 }
 
-func scanIndentComplexity(relPath string, lang langID, rawLines, strippedLines []string) []ComplexityHotspot {
+func scanIndentComplexity(relPath string, lang langID, strippedLines []indentLine) []ComplexityHotspot {
 	if len(strippedLines) == 0 {
 		return nil
 	}
@@ -559,18 +558,17 @@ func scanIndentComplexity(relPath string, lang langID, rawLines, strippedLines [
 				MaxNestingDepth: fn.maxNestingDepth,
 				BranchCount:     fn.branchCount,
 				Reason:          formatComplexityReason(fn.maxNestingDepth, lineCount, fn.branchCount),
-				Snippet:         extractRedactedSnippet(rawLines, fn.startLine, min(fn.startLine+2, endLine)),
 			})
 		}
 	}
 
 	for idx, sLine := range strippedLines {
 		lineNum := idx + 1
-		trimmed := strings.TrimSpace(sLine)
+		trimmed := sLine.trimmed
 		if trimmed == "" {
 			continue
 		}
-		indent := leadingIndentWidth(sLine)
+		indent := sLine.indent
 
 		// Close functions whose indentation block has ended.
 		for len(stack) > 0 && indent <= stack[len(stack)-1].defIndent {
@@ -693,7 +691,7 @@ func countIndentLineBranches(trimmed string) int {
 	return count
 }
 
-func scanKeywordComplexity(relPath string, lang langID, tokens []token, lines []string) []ComplexityHotspot {
+func scanKeywordComplexity(relPath string, lang langID, tokens []token) []ComplexityHotspot {
 	if len(tokens) == 0 {
 		return nil
 	}
@@ -825,7 +823,6 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token, lines []
 								MaxNestingDepth: active.maxNestingDepth,
 								BranchCount:     active.branchCount,
 								Reason:          formatComplexityReason(active.maxNestingDepth, lineCount, active.branchCount),
-								Snippet:         extractRedactedSnippet(lines, active.startLine, min(active.startLine+2, endLine)),
 							})
 						}
 						active = nil
@@ -883,7 +880,6 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token, lines []
 								MaxNestingDepth: active.maxNestingDepth,
 								BranchCount:     active.branchCount,
 								Reason:          formatComplexityReason(active.maxNestingDepth, lineCount, active.branchCount),
-								Snippet:         extractRedactedSnippet(lines, active.startLine, min(active.startLine+2, endLine)),
 							})
 						}
 						active = nil
@@ -955,7 +951,6 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token, lines []
 								MaxNestingDepth: active.maxNestingDepth,
 								BranchCount:     active.branchCount,
 								Reason:          formatComplexityReason(active.maxNestingDepth, lineCount, active.branchCount),
-								Snippet:         extractRedactedSnippet(lines, active.startLine, min(active.startLine+2, endLine)),
 							})
 						}
 						active = nil

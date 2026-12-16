@@ -1082,4 +1082,115 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 			}
 		}
 	})
+
+	// S3-R2-1: stripIndentLangLines must remain strictly O(N) time and space on
+	// 512 KiB .py/.gd files with massive leading indentation and repeated multiline triple quotes.
+	t.Run("r2_1_strip_indent_multiline_triple_quote_no_oom", func(t *testing.T) {
+		const leadSpaces = 256 * 1024
+		const tripleUnit = "\"\"\"\n\"\"\" + "
+		// Keep total file size just under maxFileBytes (512 KiB) so Analyze loads and scans both files.
+		reps := (240 * 1024) / len(tripleUnit)
+		payload := strings.Repeat(" ", leadSpaces) + strings.Repeat(tripleUnit, reps) + "\"\"\"\n\"\"\"\n"
+
+		t0 := time.Now()
+		stripped := stripIndentLangLines(payload)
+		dtStrip := time.Since(t0)
+		if dtStrip > 5*time.Second {
+			t.Fatalf("stripIndentLangLines took %v on 500 KiB adversarial triple-quote input (want < 5s)", dtStrip)
+		}
+		totalTrimmedBytes := 0
+		for _, ln := range stripped {
+			totalTrimmedBytes += len(ln.trimmed)
+		}
+		if totalTrimmedBytes > 4*len(payload) {
+			t.Fatalf("stripIndentLangLines output grew super-linearly: trimmedBytes=%d > 4*len(src)=%d", totalTrimmedBytes, 4*len(payload))
+		}
+		if len(stripped) < reps || stripped[0].indent != leadSpaces {
+			t.Fatalf("unexpected indentLine output: len=%d firstIndent=%d (want >=%d, indent=%d)", len(stripped), stripped[0].indent, reps, leadSpaces)
+		}
+
+		tqRepo := t.TempDir()
+		writeTestFile(t, tqRepo, "py/huge_tq.py", "def f():\n"+payload)
+		writeTestFile(t, tqRepo, "gd/huge_tq.gd", "func f():\n"+payload)
+
+		t1 := time.Now()
+		tqRep, err := Analyze(tqRepo, Options{ScopeKind: ScopeBaseline})
+		dtAnalyze := time.Since(t1)
+		if err != nil {
+			t.Fatalf("Analyze(r2_1): %v", err)
+		}
+		if dtAnalyze > 10*time.Second {
+			t.Fatalf("Analyze took %v on 500 KiB .py/.gd triple-quote inputs (want < 10s)", dtAnalyze)
+		}
+		if tqRep.ScannedFileCount != 2 {
+			t.Fatalf("expected both 500 KiB .py and .gd files to be scanned, got %d", tqRep.ScannedFileCount)
+		}
+	})
+
+	// S3-R2-2: 512 KiB single-line files with thousands of redundancy hits use lazy top-50
+	// streaming snippet extraction and never leak secrets straddling the 8 KiB work window.
+	t.Run("r2_2_single_line_512kb_lazy_snippets_and_8kb_straddle", func(t *testing.T) {
+		secTok := "ghp_" + strings.Repeat("R2b9K8m7P6", 4)
+		const goUnit = "if x { return true } else { return false }; "
+		const jsUnit = "if (x) { return true; } else { return false; } "
+
+		var goBuf strings.Builder
+		goBuf.WriteString(`package single; func hugeRedundant(x bool) bool { _ = "` + secTok + `"; `)
+		for goBuf.Len() < 490*1024 {
+			goBuf.WriteString(goUnit)
+		}
+		goBuf.WriteString("return false }\n")
+
+		var jsBuf strings.Builder
+		jsBuf.WriteString(`function hugeRedundantJS(x) { const k = "` + secTok + `"; `)
+		for jsBuf.Len() < 490*1024 {
+			jsBuf.WriteString(jsUnit)
+		}
+		jsBuf.WriteString("return false; }\n")
+
+		singleRepo := t.TempDir()
+		writeTestFile(t, singleRepo, "pkg/single.go", goBuf.String())
+		writeTestFile(t, singleRepo, "web/single.js", jsBuf.String())
+
+		t0 := time.Now()
+		sRep, err := Analyze(singleRepo, Options{ScopeKind: ScopeBaseline})
+		dt := time.Since(t0)
+		if err != nil {
+			t.Fatalf("Analyze(r2_2): %v", err)
+		}
+		if dt > 10*time.Second {
+			t.Fatalf("Analyze took %v on 500 KiB single-line Go/JS files (want < 10s)", dt)
+		}
+		if len(sRep.RedundancyPatterns) != maxFindingsPerDetector {
+			t.Fatalf("expected %d capped redundancy patterns, got %d", maxFindingsPerDetector, len(sRep.RedundancyPatterns))
+		}
+		for i, rp := range sRep.RedundancyPatterns {
+			if rp.Snippet == "" {
+				t.Fatalf("winning RedundancyPatterns[%d] missing lazy snippet", i)
+			}
+			if strings.Contains(rp.Snippet, secTok) || strings.Contains(rp.Snippet, "R2b9K8m7P6") {
+				t.Fatalf("winning RedundancyPatterns[%d] leaked secret in snippet: %q", i, rp.Snippet)
+			}
+		}
+		for i, hs := range sRep.ComplexityHotspots {
+			if hs.Snippet == "" {
+				t.Fatalf("winning ComplexityHotspots[%d] missing lazy snippet", i)
+			}
+			if strings.Contains(hs.Snippet, secTok) || strings.Contains(hs.Snippet, "R2b9K8m7P6") {
+				t.Fatalf("winning ComplexityHotspots[%d] leaked secret in snippet: %q", i, hs.Snippet)
+			}
+		}
+
+		// 512 KiB line with ~8180 spaces + secret, plus 8180 non-space prefix + secret straddling 8 KiB cutoff.
+		spaced512 := "lead" + strings.Repeat(" ", 8180) + secTok + " " + strings.Repeat("q", 500*1024)
+		gotSpaced := extractRedactedSnippet([]string{spaced512}, 1, 1)
+		if gotSpaced == "" || strings.Contains(gotSpaced, secTok) || strings.Contains(gotSpaced, "R2b9K8m7P6") {
+			t.Fatalf("extractRedactedSnippet leaked secret on 512 KiB spaced line: %q", gotSpaced)
+		}
+		straddle512 := strings.Repeat("a", 8180) + " " + secTok + " " + strings.Repeat("b", 500*1024)
+		gotStraddle := extractRedactedSnippet([]string{straddle512}, 1, 1)
+		if gotStraddle == "" || strings.Contains(gotStraddle, secTok) || strings.Contains(gotStraddle, "R2b9K8m7P6") || strings.Contains(gotStraddle, "ghp_") {
+			t.Fatalf("extractRedactedSnippet leaked partial secret straddling 8 KiB boundary: %q", gotStraddle)
+		}
+	})
 }

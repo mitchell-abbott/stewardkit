@@ -57,7 +57,7 @@ func routeSimplifySpecialists(
 		return nil, nil
 	}
 	includeTriage := cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light"
-	routing, err := skills.MatchSimplifySkills(paths, inventory, skills.MatchFromPathsOptions{
+	routing, err := skills.MatchSimplifySkills(redactStringSlice(paths), inventory, skills.MatchFromPathsOptions{
 		IncludeTriage:    includeTriage,
 		Limit:            3,
 		BaseRef:          baseRef,

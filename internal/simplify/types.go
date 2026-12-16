@@ -49,7 +49,6 @@ const (
 	maxTotalBytes    int64 = 32 * 1024 * 1024 // 32 MiB total bytes read per scan
 	maxDirDepth            = 32
 	maxFindingsPerDetector = 50
-	maxSnippetCollectBytes = 8192
 	maxTokensPerFile       = 65536
 	maxIdentMapEntries     = 250000
 

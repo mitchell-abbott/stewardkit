@@ -291,7 +291,7 @@ type SweepPrepJSONPayload struct {
 // applying mandatory defense-in-depth secret redaction across interaction_refs, test_result,
 // and prescreen_findings.
 func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
-	dirtyOut := nonNilStrings(r.DirtyFiles)
+	dirtyOut := redactStringSlice(r.DirtyFiles)
 	checksOut := make([]checks.CheckResult, len(r.Checks))
 	for i, c := range r.Checks {
 		c.Detail = prescreens.RedactSecretsInText(c.Detail)
@@ -300,11 +300,11 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 
 	revOut := make([]ChangedFileJSON, len(r.ReviewableFiles))
 	for i, cf := range r.ReviewableFiles {
-		revOut[i] = ChangedFileJSON{Status: cf.Status, Path: cf.Path, OldPath: cloneStrPtr(cf.OldPath)}
+		revOut[i] = ChangedFileJSON{Status: cf.Status, Path: prescreens.RedactSecretsInText(cf.Path), OldPath: redactStrPtr(cf.OldPath)}
 	}
 	exOut := make([]ChangedFileJSON, len(r.ExemptFiles))
 	for i, cf := range r.ExemptFiles {
-		exOut[i] = ChangedFileJSON{Status: cf.Status, Path: cf.Path, OldPath: cloneStrPtr(cf.OldPath)}
+		exOut[i] = ChangedFileJSON{Status: cf.Status, Path: prescreens.RedactSecretsInText(cf.Path), OldPath: redactStrPtr(cf.OldPath)}
 	}
 
 	secOut := cloneSecurityTriggers(r.SecurityTriggers)
@@ -339,6 +339,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 
 	psOut := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
 	for i, pf := range r.PrescreenFindings {
+		pf.Path = prescreens.RedactSecretsInText(pf.Path)
 		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
 		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
 		psOut[i] = pf
@@ -403,7 +404,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		PreCommit:                r.PreCommit,
 		PriorFindings:            priorOut,
 		SimplifyMode:             r.SimplifyMode,
-		SimplifyScope:            r.SimplifyScope,
+		SimplifyScope:            prescreens.RedactSecretsInText(r.SimplifyScope),
 		SimplifyScopePaths:       simplifyScopePathsOut,
 		OwnerCheckinRequired:     ownerCheckinOut,
 		SimplifyReport:           simplifyReportOut,
@@ -485,13 +486,21 @@ func cloneStrPtr(p *string) *string {
 	return &v
 }
 
+func redactStrPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := prescreens.RedactSecretsInText(*p)
+	return &v
+}
+
 func cloneSecurityTriggers(src []skills.SecurityTrigger) []skills.SecurityTrigger {
 	out := make([]skills.SecurityTrigger, len(src))
 	for i, t := range src {
 		out[i] = skills.SecurityTrigger{
 			Category: t.Category,
-			Path:     t.Path,
-			Reasons:  nonNilStrings(t.Reasons),
+			Path:     prescreens.RedactSecretsInText(t.Path),
+			Reasons:  redactStringSlice(t.Reasons),
 		}
 	}
 	return out
@@ -502,8 +511,8 @@ func clonePerformanceTriggers(src []skills.PerformanceTrigger) []skills.Performa
 	for i, t := range src {
 		out[i] = skills.PerformanceTrigger{
 			Category: t.Category,
-			Path:     t.Path,
-			Reasons:  nonNilStrings(t.Reasons),
+			Path:     prescreens.RedactSecretsInText(t.Path),
+			Reasons:  redactStringSlice(t.Reasons),
 		}
 	}
 	return out

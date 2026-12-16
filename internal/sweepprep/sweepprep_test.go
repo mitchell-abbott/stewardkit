@@ -4317,4 +4317,133 @@ func redundantFlag(x int) bool {
 			t.Errorf("RenderHandoffBundle allowed newline Markdown heading injection via SimplifyScope:\n%s", advMD)
 		}
 	})
+
+	// 7. Round 3 S3-R2-3: End-to-end secret-bearing filename redaction across Markdown and JSON
+	// for PrepareSweep(Simplify), PrepareSweep(Simplify + ScopePaths), PrepareBaselineSweep(Simplify),
+	// and RenderPreCommitBundle with IncludeSkills enabled.
+	t.Run("r2_3_secret_in_filename_redacted_end_to_end_markdown_and_json", func(t *testing.T) {
+		secFrag := "K7m8N9p0Q1"
+		secTok := "ghp_" + strings.Repeat(secFrag, 4)
+		secTmp := t.TempDir()
+		secHome, secRepo := initProjectRepo(t, secTmp, nil)
+
+		writeFile(t, filepath.Join(secHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
+			"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
+		writeFile(t, filepath.Join(secHome, ".claude", "skills", "triage-expert", "SKILL.md"),
+			"---\nname: agency-reality-checker\ndescription: Reality checker evidence verification QA specialist for independent triage.\n---\n# Reality Checker\n")
+
+		// Use `src/tok_<secret>/auth_cache_<secret>.go` so Subsystem, Files, ReviewableFiles,
+		// SecurityTriggers (auth), PerformanceTriggers (cache), SpecialistRouting.Domains[*].Files,
+		// PrescreenFindings (dedup), and SimplifyReport all receive the secret-bearing path.
+		secDir := "src/tok_" + secTok
+		secRelPath := secDir + "/auth_cache_" + secTok + ".go"
+		peerRelPath := secDir + "/peer_copy_" + secTok + ".go"
+		dirtyRelPath := "dirty_" + secTok + ".txt"
+
+		runGitTest(t, secRepo, "checkout", "main")
+		writeFile(t, filepath.Join(secRepo, filepath.FromSlash(peerRelPath)), baseCode)
+		runGitTest(t, secRepo, "add", peerRelPath)
+		runGitTest(t, secRepo, "commit", "-m", "add base peer")
+
+		runGitTest(t, secRepo, "checkout", "feat/work")
+		runGitTest(t, secRepo, "merge", "--no-ff", "main", "-m", "sync main")
+		writeFile(t, filepath.Join(secRepo, filepath.FromSlash(secRelPath)), baseCode+"\nfunc redundantCheck(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+		runGitTest(t, secRepo, "add", secRelPath)
+		runGitTest(t, secRepo, "commit", "-m", "add secret-named auth cache file")
+
+		// Leave an untracked secret-bearing file so dirty_files is also populated and redacted.
+		writeFile(t, filepath.Join(secRepo, dirtyRelPath), "untracked note\n")
+
+		assertNoLeak := func(label, text string) {
+			t.Helper()
+			if strings.Contains(text, secTok) || strings.Contains(text, secFrag) {
+				t.Errorf("%s leaked raw secret-bearing filename token", label)
+			}
+		}
+
+		// (a) PrepareSweep(Simplify: true, IncludeSkills: true)
+		diffRep, err := PrepareSweep(context.Background(), secRepo, SweepOptions{
+			Simplify:      true,
+			IncludeSkills: Bool(true),
+			SkipChecks:    true,
+			HomeDir:       secHome,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(simplify diff): %v", err)
+		}
+		if len(diffRep.ReviewableFiles) == 0 || len(diffRep.SecurityTriggers) == 0 ||
+			len(diffRep.PerformanceTriggers) == 0 || len(diffRep.DirtyFiles) == 0 ||
+			diffRep.SpecialistRouting == nil || len(diffRep.SpecialistRouting.Domains) == 0 {
+			t.Fatalf("expected non-empty reviewable/triggers/dirty/routing surfaces, got rev=%d sec=%d perf=%d dirty=%d routing=%+v",
+				len(diffRep.ReviewableFiles), len(diffRep.SecurityTriggers), len(diffRep.PerformanceTriggers), len(diffRep.DirtyFiles), diffRep.SpecialistRouting)
+		}
+		assertNoLeak("PrepareSweep(Simplify) Markdown", diffRep.BundleMarkdown)
+		diffJSON, err := json.Marshal(diffRep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(diffRep): %v", err)
+		}
+		assertNoLeak("PrepareSweep(Simplify) JSON", string(diffJSON))
+
+		// (b) PrepareSweep(Simplify: true, ScopePaths: [secDir], IncludeSkills: true)
+		scopeRep, err := PrepareSweep(context.Background(), secRepo, SweepOptions{
+			Simplify:      true,
+			ScopePaths:    []string{secDir},
+			IncludeSkills: Bool(true),
+			SkipChecks:    true,
+			HomeDir:       secHome,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(simplify scope): %v", err)
+		}
+		if scopeRep.SpecialistRouting == nil || len(scopeRep.SpecialistRouting.Domains) == 0 || len(scopeRep.DirtyFiles) == 0 {
+			t.Fatalf("expected non-empty scope routing and dirty files")
+		}
+		assertNoLeak("PrepareSweep(Simplify+Scope) Markdown", scopeRep.BundleMarkdown)
+		scopeJSON, err := json.Marshal(scopeRep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(scopeRep): %v", err)
+		}
+		assertNoLeak("PrepareSweep(Simplify+Scope) JSON", string(scopeJSON))
+
+		// (c) PrepareBaselineSweep(Simplify: true, IncludeSkills: true)
+		baseRep, err := PrepareBaselineSweep(context.Background(), secRepo, BaselineOptions{
+			Simplify:      true,
+			IncludeSkills: Bool(true),
+			SkipChecks:    true,
+			HomeDir:       secHome,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(simplify): %v", err)
+		}
+		if len(baseRep.Chunks) == 0 || baseRep.SpecialistRouting == nil || len(baseRep.DirtyFiles) == 0 {
+			t.Fatalf("expected non-empty baseline chunks, routing, and dirty files")
+		}
+		assertNoLeak("PrepareBaselineSweep(Simplify) Markdown", baseRep.BundleMarkdown)
+		baseJSON, err := json.Marshal(baseRep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(baseRep): %v", err)
+		}
+		assertNoLeak("PrepareBaselineSweep(Simplify) JSON", string(baseJSON))
+
+		// (d) RenderPreCommitBundle with secret-bearing BlockedFiles and triggers
+		pcMD := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:                     "project",
+			Branch:                   "feat/work",
+			BaseRef:                  "main",
+			BaseSHA:                  "1111111",
+			HeadSHA:                  "2222222",
+			SecurityAuditEnabled:     true,
+			SecurityAuditRequired:    true,
+			SecurityTriggers:         []skills.SecurityTrigger{{Category: "auth_crypto", Path: secRelPath, Reasons: []string{"path " + secRelPath}}},
+			PerformanceAuditEnabled:  true,
+			PerformanceAuditRequired: true,
+			PerformanceTriggers:      []skills.PerformanceTrigger{{Category: "db_query", Path: secRelPath, Reasons: []string{"path " + secRelPath}}},
+			ReviewableFiles:          []ChangedFile{{Status: "R100", Path: secRelPath, OldPath: String(peerRelPath)}},
+			BlockedFiles:             []string{".env." + secTok},
+		})
+		assertNoLeak("RenderPreCommitBundle Markdown", pcMD)
+	})
 }

@@ -1503,37 +1503,12 @@ func trimSameFileBoundaryOverlap(toks []dedupToken, sA, eA, sB, eB, minTokens in
 }
 
 func extractRedactedSnippet(lines []string, startLine, endLine int) string {
-	if len(lines) == 0 || startLine <= 0 {
-		return ""
-	}
-	if startLine > len(lines) {
-		return ""
-	}
-	if endLine > len(lines) {
-		endLine = len(lines)
-	}
-	var b strings.Builder
-	collected := 0
-	for ln := startLine; ln <= endLine && collected < 3; ln++ {
-		trimmed := strings.TrimSpace(lines[ln-1])
-		if trimmed == "" {
-			continue
-		}
-		if collected > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(trimmed)
-		collected++
-		if b.Len() >= maxCompactSnippetWorkBytes {
-			break
-		}
-	}
-	return CompactSnippet(b.String())
+	return ExtractRedactedSnippet(lines, startLine, endLine)
 }
 
 func extractRedactedSnippetFromFile(tf *tokenizedFile, startLine, endLine int) string {
 	if len(tf.lines) > 0 {
-		return extractRedactedSnippet(tf.lines, startLine, endLine)
+		return ExtractRedactedSnippet(tf.lines, startLine, endLine)
 	}
 	if len(tf.sparseLines) == 0 || startLine <= 0 || startLine > endLine {
 		return ""
@@ -1541,7 +1516,7 @@ func extractRedactedSnippetFromFile(tf *tokenizedFile, startLine, endLine int) s
 	idx := sort.Search(len(tf.sparseLines), func(i int) bool {
 		return tf.sparseLines[i].line >= startLine
 	})
-	var b strings.Builder
+	var selected [3]string
 	collected := 0
 	for idx < len(tf.sparseLines) && tf.sparseLines[idx].line <= endLine && collected < 3 {
 		trimmed := strings.TrimSpace(tf.sparseLines[idx].text)
@@ -1549,16 +1524,13 @@ func extractRedactedSnippetFromFile(tf *tokenizedFile, startLine, endLine int) s
 		if trimmed == "" {
 			continue
 		}
-		if collected > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(trimmed)
+		selected[collected] = trimmed
 		collected++
-		if b.Len() >= maxCompactSnippetWorkBytes {
-			break
-		}
 	}
-	return CompactSnippet(b.String())
+	if collected == 0 {
+		return ""
+	}
+	return compactSnippetLines(selected[:collected])
 }
 
 // dedupLoadState tracks scan-wide I/O budgets and case-insensitive/same-file duplicate tracking

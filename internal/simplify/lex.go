@@ -1,9 +1,9 @@
 package simplify
 
 import (
-	"fmt"
 	"path"
 	"runtime"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -766,46 +766,46 @@ func hashIdentFNV1a(ident string) uint64 {
 
 // extractRedactedSnippet builds a compact, secret-redacted 1-to-3 line snippet.
 func extractRedactedSnippet(lines []string, startLine, endLine int) string {
-	if len(lines) == 0 || startLine <= 0 || startLine > len(lines) {
-		return ""
-	}
-	if endLine < startLine {
-		endLine = startLine
-	}
-	if endLine > len(lines) {
-		endLine = len(lines)
-	}
-	var b strings.Builder
-	collected := 0
-	for ln := startLine; ln <= endLine && collected < 3; ln++ {
-		trimmed := strings.TrimSpace(lines[ln-1])
-		if trimmed == "" {
-			continue
-		}
-		if collected > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(trimmed)
-		collected++
-		if b.Len() >= maxSnippetCollectBytes {
-			break
-		}
-	}
-	return prescreens.CompactSnippet(b.String())
+	return prescreens.ExtractRedactedSnippet(lines, startLine, endLine)
 }
 
-// stripIndentLangLines produces comment/string-sanitized lines (preserving indentation)
-// in a single O(N) pass for Python and GDScript.
-func stripIndentLangLines(source string) []string {
+type indentLine struct {
+	indent  int
+	trimmed string
+}
+
+func appendHashedString(b *strings.Builder, raw string) {
+	var buf [16]byte
+	b.WriteByte('"')
+	b.Write(strconv.AppendUint(buf[:0], hashIdentFNV1a(raw), 16))
+	b.WriteByte('"')
+}
+
+// stripIndentLangLines produces comment/string-sanitized lines with exact indent
+// widths in a single strictly linear O(N) time and space pass for Python and GDScript.
+func stripIndentLangLines(source string) []indentLine {
 	n := len(source)
-	var out []string
+	var out []indentLine
 	var cur strings.Builder
+	lineIndent := 0
+	inLeadingIndent := true
+
+	flushLine := func() {
+		trimmed := strings.TrimSpace(cur.String())
+		ind := lineIndent
+		if trimmed == "" {
+			ind = 0
+		}
+		out = append(out, indentLine{indent: ind, trimmed: trimmed})
+		cur.Reset()
+		lineIndent = 0
+		inLeadingIndent = true
+	}
 
 	for i := 0; i < n; {
 		c := source[i]
 		if c == '\n' {
-			out = append(out, cur.String())
-			cur.Reset()
+			flushLine()
 			i++
 			continue
 		}
@@ -814,6 +814,23 @@ func stripIndentLangLines(source string) []string {
 				i++
 			}
 			continue
+		}
+		if inLeadingIndent {
+			switch c {
+			case ' ':
+				lineIndent++
+				i++
+				continue
+			case '\t':
+				lineIndent += 4
+				i++
+				continue
+			case '\r':
+				i++
+				continue
+			default:
+				inLeadingIndent = false
+			}
 		}
 		if (c == '"' || c == '\'') && i+2 < n && source[i+1] == c && source[i+2] == c {
 			q := c
@@ -841,19 +858,19 @@ func stripIndentLangLines(source string) []string {
 			}
 			// Emit FNV-1a-hashed literal token on the opening line so distinct triple-quoted
 			// literals stay distinct while preserving opening indentation.
-			fmt.Fprintf(&cur, `"%x"`, hashIdentFNV1a(source[start:i]))
+			appendHashedString(&cur, source[start:i])
 			if newlines > 0 {
-				openLine := cur.String()
-				indentEnd := 0
-				for indentEnd < len(openLine) && (openLine[indentEnd] == ' ' || openLine[indentEnd] == '\t') {
-					indentEnd++
+				openIndent := lineIndent
+				trimmed := strings.TrimSpace(cur.String())
+				ind := openIndent
+				if trimmed == "" {
+					ind = 0
 				}
-				openIndentPrefix := openLine[:indentEnd]
-				out = append(out, openLine)
+				out = append(out, indentLine{indent: ind, trimmed: trimmed})
 				cur.Reset()
 				// Preserve 1:1 line numbering with blank lines for interior lines.
 				for nl := 1; nl < newlines; nl++ {
-					out = append(out, "")
+					out = append(out, indentLine{})
 				}
 				// Check whether non-whitespace code follows the closing triple-quote on the same line.
 				hasTrailingCode := false
@@ -869,13 +886,16 @@ func stripIndentLangLines(source string) []string {
 					break
 				}
 				if hasTrailingCode {
-					// Pad trailing code to opening line's indentation so it never falsely dedents to column 0.
-					cur.WriteString(openIndentPrefix)
+					// Trailing code inherits opening line's indentation in O(1) without copying spaces.
+					lineIndent = openIndent
+					inLeadingIndent = false
 				} else {
 					// Skip trailing spaces/comments up to '\n' (or EOF) so the closing line stays blank "".
 					for i < n && source[i] != '\n' {
 						i++
 					}
+					lineIndent = 0
+					inLeadingIndent = true
 				}
 			}
 			continue
@@ -897,27 +917,12 @@ func stripIndentLangLines(source string) []string {
 			}
 			// Encode a compact FNV-1a hex token so distinct string literals stay distinct
 			// for identical_if_else_branch without exposing Python keywords (`if`/`and`/`or`).
-			fmt.Fprintf(&cur, `"%x"`, hashIdentFNV1a(source[start:i]))
+			appendHashedString(&cur, source[start:i])
 			continue
 		}
 		cur.WriteByte(c)
 		i++
 	}
-	out = append(out, cur.String())
+	flushLine()
 	return out
-}
-
-func leadingIndentWidth(line string) int {
-	w := 0
-	for i := 0; i < len(line); i++ {
-		switch line[i] {
-		case ' ':
-			w++
-		case '\t':
-			w += 4
-		default:
-			return w
-		}
-	}
-	return w
 }
