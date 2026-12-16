@@ -11,6 +11,12 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Branch setup & v1.2 Stage 1 implementation (Dec 15, 2026, 9:20 PM CST):** Branched `feat/v1-2-simplify-config` from `release/next`, backfilled merge commit `bc9edaa` for `feat/stewardkit-logo`, and implemented `[stewardkit.simplify]` config schema, profile-aware defaults, local-override lockout, surgical project/user backfill, `doctor` `config_backfill` wording, dogfooded `.stewardkit.toml`, tests, and documentation.
+- **Round 1 review fixes & nits logging (Dec 15, 2026, 9:49 PM CST):** Propagated [stewardkit.simplify] profile default, key counts (47 shared / 26 user), local-override lockout, user-config Global-only scope, backfill, and doctor config_backfill wording across README.md, docs/how-it-works.md, and skills/steward-init/SKILL.md.
+
+| ID | Triage | Bar | Status | Summary |
+| --- | --- | --- | --- | --- |
+| `CR-S1-1` | Keep | Incorrect docs | Fixed | Propagated [stewardkit.simplify] profile default, key counts (47 shared / 26 user), local-override lockout, user-config Global-only scope, backfill, and doctor config_backfill wording across README.md, docs/how-it-works.md, and skills/steward-init/SKILL.md. |
+
 
 ## Completed Branches
 
