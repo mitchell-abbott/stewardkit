@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/stewardkit-logo` | Dec 15, 2026, 8:43 PM CST | In Progress | Add Concept A transparent assets/logo.svg, wire plugin.json/embed.go/installer/README, update public 9-item roadmap, run frozen diff-scoped sweep, open PR to release/next |
+| `feat/stewardkit-logo` | Dec 15, 2026, 8:43 PM CST | Completed (Dec 15, 2026, 8:57 PM CST) | Round 1 fresh frozen Code Review & Security Audit (repo-stored [tailored] specialists at 184c117) returned DOUBLE-CLEAN (0 Bar findings; 0 Critical \| 0 High \| 0 Medium \| 0 Low); Concept A transparent assets/logo.svg wired into plugin.json, embed.go, installer 5-asset allowlist, tests, README, and ordered 9-item public roadmap. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -16,6 +16,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/stewardkit-logo` | Dec 15, 2026, 8:43 PM CST | Dec 15, 2026, 8:57 PM CST | — | Round 1 fresh frozen Code Review & Security Audit (repo-stored [tailored] specialists at 184c117) returned DOUBLE-CLEAN (0 Bar findings; 0 Critical \| 0 High \| 0 Medium \| 0 Low); Concept A transparent assets/logo.svg wired into plugin.json, embed.go, installer 5-asset allowlist, tests, README, and ordered 9-item public roadmap. |
 | `chore/repo-tailored-specialists` | Dec 15, 2026, 7:44 PM CST | Dec 15, 2026, 8:17 PM CST | `644cdcf` | Round 2 fresh frozen Code Review & Security Audit (repo-stored [tailored] specialists at 66033df) returned 0 new kept findings (0 Critical \| 0 High \| 0 Medium \| 0 Low); all 4 Round 1 findings fixed and verified with zero regressions; stewardkit doctor 11/11 PASS (repo=10 fresh). |
 | `release/v1.1.0` | Dec 15, 2026, 7:25 PM CST | Dec 15, 2026, 7:27 PM CST | `9ddd2b4` | Cut and published `v1.1.0` via `.github/workflows/release.yml` (all 6 static binaries + SHA-256 + SLSA attestations + Homebrew tap + GitHub Release + `main` promotion + 0 open CodeQL alerts) after clearing the mandatory `v1.1.0` Independent Pre-Release Security Gate (`0 Critical / 0 High / 0 Medium / 0 Low` across `main..8ab62b2`). |
 | `feat/v1-1-tailor-docs-skills` | Dec 14, 2026, 10:46 PM CST | Dec 15, 2026, 7:18 PM CST | `6bd461d` | Completed `v1.1.0` Stage 5 (bundled `steward-*` skills, `rules/AGENTS.md`, managed shims, owner-approved `docs/intent.md`, `docs/how-it-works.md`, `docs/configuration.md`, `README.md` AI upgrade prompts, `CHANGELOG.md`, zero remaining user-facing `agency-agents` mentions, Gate E inline-backtick HTML-comment fail-closed hardening, Gate E static-guardrail English-NLP Hard Blocker across all 5 canonical surfaces, CI `-race` stress-test ceiling fix in `validate_test.go`, and sentinel-subdir fix in `skills_tailor_cli_test.go`; PR #184 → `release/next`); closed 35 kept findings, preserved 1 owner-approved Dropped item (`S5-R8-1`), and cleared Round 13 QUAD-CLEAN at `8ab62b2` (`0` Bar Code, `0/0/0/0` Performance, `0/0/0/0` Stage 5 Security, and mandatory `v1.1.0` Independent Pre-Release Security Gate CLEARED `0/0/0/0` across `main..8ab62b2`). |
