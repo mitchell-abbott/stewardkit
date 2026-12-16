@@ -47,7 +47,7 @@ ignore_globs = []
 
 [stewardkit.specialists]
 tailor_missing = "auto"
-storage = "cache"
+storage = "repo"
 repo_dir = ".stewardkit/specialists"
 min_match_score = 5.0
 ttl_days = 30
