@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/v1-2-dedup-prescreen` | Dec 15, 2026, 10:07 PM CST | In Progress | Complete v1.2 Stage 2 (Tier 1 pure-Go Type-1/Type-2 dedup_prescreen engine wired into check-bar, sweep-prep, and check-delivery + tests/docs), run frozen review sweep, open PR to release/next |
+| `feat/v1-2-dedup-prescreen` | Dec 15, 2026, 10:07 PM CST | Completed (Dec 15, 2026, 11:20 PM CST) | Round 2 fresh frozen Code Re-Review, Security Re-Audit, and Performance Re-Audit (repo-stored [tailored] specialists at 5db8dc9) returned TRIPLE-CLEAN (0 Bar findings; 0 Critical \| 0 High \| 0 Medium \| 0 Low); all 11 Round 1 findings (S2-R1-1..S2-R1-11) fixed and verified with zero regressions; pure-Go Tier 1 dedup_prescreen wired across check-bar, sweep-prep, and check-delivery. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -32,6 +32,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/v1-2-dedup-prescreen` | Dec 15, 2026, 10:07 PM CST | Dec 15, 2026, 11:20 PM CST | — | Round 2 fresh frozen Code Re-Review, Security Re-Audit, and Performance Re-Audit (repo-stored [tailored] specialists at 5db8dc9) returned TRIPLE-CLEAN (0 Bar findings; 0 Critical \| 0 High \| 0 Medium \| 0 Low); all 11 Round 1 findings (S2-R1-1..S2-R1-11) fixed and verified with zero regressions; pure-Go Tier 1 dedup_prescreen wired across check-bar, sweep-prep, and check-delivery. |
 | `feat/v1-2-simplify-config` | Dec 15, 2026, 9:20 PM CST | Dec 15, 2026, 9:57 PM CST | `fb80a41` | Round 2 fresh frozen Code Re-Review & Security Re-Audit (repo-stored [tailored] specialists at 5755efd, plus Round 1 Performance Audit 0/0/0/0 with zero Go changes in Round 2) returned TRIPLE-CLEAN (0 Bar findings; 0 Critical \| 0 High \| 0 Medium \| 0 Low); CR-S1-1 doc/skill propagation fixed and verified with zero regressions; [stewardkit.simplify] config schema, profile defaults, local lockout, surgical backfill, doctor check, and dogfooding complete. |
 | `feat/stewardkit-logo` | Dec 15, 2026, 8:43 PM CST | Dec 15, 2026, 8:57 PM CST | `bc9edaa` | Round 1 fresh frozen Code Review & Security Audit (repo-stored [tailored] specialists at 184c117) returned DOUBLE-CLEAN (0 Bar findings; 0 Critical \| 0 High \| 0 Medium \| 0 Low); Concept A transparent assets/logo.svg wired into plugin.json, embed.go, installer 5-asset allowlist, tests, README, and ordered 9-item public roadmap. |
 | `chore/repo-tailored-specialists` | Dec 15, 2026, 7:44 PM CST | Dec 15, 2026, 8:17 PM CST | `644cdcf` | Round 2 fresh frozen Code Review & Security Audit (repo-stored [tailored] specialists at 66033df) returned 0 new kept findings (0 Critical \| 0 High \| 0 Medium \| 0 Low); all 4 Round 1 findings fixed and verified with zero regressions; stewardkit doctor 11/11 PASS (repo=10 fresh). |
