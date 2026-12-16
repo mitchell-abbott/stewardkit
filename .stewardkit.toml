@@ -52,3 +52,10 @@ repo_dir = ".stewardkit/specialists"
 min_match_score = 5.0
 ttl_days = 30
 installed_stale_days = 90
+
+[stewardkit.simplify]
+dedup_prescreen = true
+min_lines = 8
+test_min_lines = 15
+min_tokens = 50
+ignore_globs = []

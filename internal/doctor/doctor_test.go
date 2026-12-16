@@ -1655,3 +1655,189 @@ func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 		}
 	})
 }
+
+func TestDoctorConfigBackfillSimplifyAndSpecialistsWording(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	kit := makeHealthyKit(t, tmp)
+	home := filepath.Join(tmp, "home")
+	xdgCfg := filepath.Join(home, ".config")
+	env := map[string]string{
+		"XDG_CONFIG_HOME": xdgCfg,
+		"APPDATA":         xdgCfg,
+	}
+	if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+		KitRoot:   kit,
+		HomeDir:   home,
+		Harnesses: []string{"claude"},
+		Mode:      "symlink",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	makeRepo := func(t *testing.T, name, cfgTOML string) string {
+		t.Helper()
+		repo := filepath.Join(tmp, name)
+		mustWriteFile(t, filepath.Join(repo, config.ConfigFilename), cfgTOML)
+		if _, err := installer.SyncRepo(context.Background(), repo, installer.SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		initGitRepo(t, repo, "feat/"+name, "main")
+		return repo
+	}
+
+	// 1. Missing only [stewardkit.simplify] (v1.1.0 -> v1.2.0 upgrade).
+	onlySimpMissing := `[stewardkit]
+schema_version = 1
+profile = "standard"
+harnesses = ["claude"]
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+storage = "cache"
+repo_dir = ".stewardkit/specialists"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+`
+	repoSimp := makeRepo(t, "missing_simplify", onlySimpMissing)
+	repSimp, err := RunDoctor(context.Background(), repoSimp, DoctorOptions{
+		HomeDir:          home,
+		KitRoot:          kit,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: filepath.Join(tmp, "cache1"),
+		Env:              env,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(missing simplify): %v", err)
+	}
+	bfSimp := findCheck(t, repSimp.Checks, "config_backfill")
+	if !repSimp.OK || bfSimp.Status != checks.StatusWarn ||
+		!strings.Contains(bfSimp.Detail, "[stewardkit.simplify]") ||
+		strings.Contains(bfSimp.Detail, "[stewardkit.specialists]") ||
+		!strings.Contains(bfSimp.Detail, "stewardkit sync --backfill-config") {
+		t.Errorf("missing only simplify: got OK=%v bf=%+v", repSimp.OK, bfSimp)
+	}
+
+	// 2. Missing only [stewardkit.specialists].
+	onlySpecMissing := `[stewardkit]
+schema_version = 1
+profile = "standard"
+harnesses = ["claude"]
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+
+[stewardkit.simplify]
+dedup_prescreen = true
+min_lines = 8
+test_min_lines = 15
+min_tokens = 50
+ignore_globs = []
+`
+	repoSpec := makeRepo(t, "missing_specialists", onlySpecMissing)
+	repSpec, err := RunDoctor(context.Background(), repoSpec, DoctorOptions{
+		HomeDir:          home,
+		KitRoot:          kit,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: filepath.Join(tmp, "cache2"),
+		Env:              env,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(missing specialists): %v", err)
+	}
+	bfSpec := findCheck(t, repSpec.Checks, "config_backfill")
+	if !repSpec.OK || bfSpec.Status != checks.StatusWarn ||
+		!strings.Contains(bfSpec.Detail, "[stewardkit.specialists]") ||
+		strings.Contains(bfSpec.Detail, "[stewardkit.simplify]") ||
+		!strings.Contains(bfSpec.Detail, "stewardkit sync --backfill-config") {
+		t.Errorf("missing only specialists: got OK=%v bf=%+v", repSpec.OK, bfSpec)
+	}
+
+	// 3. Repo missing BOTH [stewardkit.specialists] & [stewardkit.simplify], and user config missing [stewardkit.simplify].
+	bothMissing := `[stewardkit]
+schema_version = 1
+profile = "light"
+harnesses = ["claude"]
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+`
+	repoBoth := makeRepo(t, "missing_both", bothMissing)
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home, Env: env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, ucPath, `[stewardkit]
+schema_version = 1
+profile = "standard"
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+`)
+
+	repBoth, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
+		HomeDir:          home,
+		KitRoot:          kit,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: filepath.Join(tmp, "cache3"),
+		Env:              env,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(missing both): %v", err)
+	}
+	bfBoth := findCheck(t, repBoth.Checks, "config_backfill")
+	if !repBoth.OK || bfBoth.Status != checks.StatusWarn ||
+		!strings.Contains(bfBoth.Detail, "[stewardkit.specialists] and [stewardkit.simplify]") ||
+		!strings.Contains(bfBoth.Detail, "user config missing [stewardkit.simplify] defaults") ||
+		!strings.Contains(bfBoth.Detail, "stewardkit sync --backfill-config") ||
+		!strings.Contains(bfBoth.Detail, "stewardkit user-config backfill") {
+		t.Errorf("missing both + user simplify: got OK=%v bf=%+v", repBoth.OK, bfBoth)
+	}
+
+	// After backfilling both, config_backfill disappears and light profile received dedup_prescreen = false.
+	if _, err := installer.SyncRepo(context.Background(), repoBoth, installer.SyncOptions{BackfillConfig: true}); err != nil {
+		t.Fatalf("SyncRepo(BackfillConfig): %v", err)
+	}
+	if _, err := config.BackfillUserConfig(config.ResolveOptions{HomeDir: home, Env: env}, false); err != nil {
+		t.Fatalf("BackfillUserConfig: %v", err)
+	}
+	loadedLight, err := config.Load(context.Background(), repoBoth, config.LoadOptions{DisableLocal: true, DisableUser: true})
+	if err != nil || loadedLight.Simplify.DedupPrescreen {
+		t.Errorf("backfilled light repo expected dedup_prescreen=false, got cfg=%+v err=%v", loadedLight, err)
+	}
+	repClean, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
+		HomeDir:          home,
+		KitRoot:          kit,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: filepath.Join(tmp, "cache3"),
+		Env:              env,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(after backfill): %v", err)
+	}
+	for _, c := range repClean.Checks {
+		if c.Name == "config_backfill" {
+			t.Errorf("expected config_backfill omitted after backfill, got %+v", c)
+		}
+	}
+}

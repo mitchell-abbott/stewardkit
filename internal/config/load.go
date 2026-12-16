@@ -393,6 +393,7 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 			Bar:            map[string]any{},
 			Docs:           map[string]any{},
 			Specialists:    map[string]any{},
+			Simplify:       map[string]any{},
 			ProjectlessRaw: map[string]any{},
 			Projectless:    DefaultProjectlessConfig(),
 			Warnings:       warnings,
@@ -473,6 +474,21 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 			return nil, err
 		}
 		specialistsRaw = m
+	}
+
+	simplifyRaw := map[string]any{}
+	if rawSimp, ok := wk["simplify"]; ok {
+		m, isMap := rawSimp.(map[string]any)
+		if !isMap {
+			return nil, newConfigError("[stewardkit.simplify] in %s must be a table", ucFile)
+		}
+		if err := checkUserTableKeys(
+			m, "[stewardkit.simplify]", UserAllowedSimplifyKeys, userRepoOnlySimplifyKeys,
+			ucFile, isNewerSchema, &warnings, schemaVersion,
+		); err != nil {
+			return nil, err
+		}
+		simplifyRaw = m
 	}
 
 	projRaw, err := expectTable(wk, "projectless", UserAllowedProjectlessKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
@@ -690,6 +706,62 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 		specValid["installed_stale_days"] = specChecked.InstalledStaleDays
 	}
 
+	simpChecked := DefaultSimplifyConfig("standard")
+	if rawDP, ok := simplifyRaw["dedup_prescreen"]; ok {
+		b, err := parseBoolStrict(rawDP, "simplify.dedup_prescreen")
+		if err != nil {
+			return nil, err
+		}
+		simpChecked.DedupPrescreen = b
+	}
+	if rawML, ok := simplifyRaw["min_lines"]; ok {
+		n, err := parseIntStrict(rawML, "simplify.min_lines")
+		if err != nil {
+			return nil, err
+		}
+		simpChecked.MinLines = n
+	}
+	if rawTML, ok := simplifyRaw["test_min_lines"]; ok {
+		n, err := parseIntStrict(rawTML, "simplify.test_min_lines")
+		if err != nil {
+			return nil, err
+		}
+		simpChecked.TestMinLines = n
+	}
+	if rawMT, ok := simplifyRaw["min_tokens"]; ok {
+		n, err := parseIntStrict(rawMT, "simplify.min_tokens")
+		if err != nil {
+			return nil, err
+		}
+		simpChecked.MinTokens = n
+	}
+	if rawIG, ok := simplifyRaw["ignore_globs"]; ok {
+		sl, err := parseStringSliceStrict(rawIG, "simplify.ignore_globs")
+		if err != nil {
+			return nil, err
+		}
+		simpChecked.IgnoreGlobs = sl
+	}
+	if err := simpChecked.Validate(); err != nil {
+		return nil, err
+	}
+	simpValid := make(map[string]any)
+	if _, ok := simplifyRaw["dedup_prescreen"]; ok {
+		simpValid["dedup_prescreen"] = simpChecked.DedupPrescreen
+	}
+	if _, ok := simplifyRaw["min_lines"]; ok {
+		simpValid["min_lines"] = simpChecked.MinLines
+	}
+	if _, ok := simplifyRaw["test_min_lines"]; ok {
+		simpValid["test_min_lines"] = simpChecked.TestMinLines
+	}
+	if _, ok := simplifyRaw["min_tokens"]; ok {
+		simpValid["min_tokens"] = simpChecked.MinTokens
+	}
+	if _, ok := simplifyRaw["ignore_globs"]; ok {
+		simpValid["ignore_globs"] = slices.Clone(simpChecked.IgnoreGlobs)
+	}
+
 	projChecked := DefaultProjectlessConfig()
 	if rawSM, ok := projRaw["state_mode"]; ok {
 		s, err := parseStringStrict(rawSM, "projectless.state_mode")
@@ -725,6 +797,7 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 		Bar:            barValid,
 		Docs:           docsValid,
 		Specialists:    specValid,
+		Simplify:       simpValid,
 		ProjectlessRaw: projValid,
 		Projectless:    projChecked,
 		Warnings:       warnings,
@@ -927,6 +1000,7 @@ func applyLocalOverrides(baseCfg *Config, localFile string) (*Config, error) {
 	merged.Tests.Roots = slices.Clone(baseCfg.Tests.Roots)
 	merged.Tests.IgnoreGlobs = slices.Clone(baseCfg.Tests.IgnoreGlobs)
 	merged.Tests.Command = slices.Clone(baseCfg.Tests.Command)
+	merged.Simplify.IgnoreGlobs = slices.Clone(baseCfg.Simplify.IgnoreGlobs)
 	merged.Projectless.ExcludePaths = slices.Clone(baseCfg.Projectless.ExcludePaths)
 
 	if rawOM, ok := wkOv["orchestration_mode"]; ok {
@@ -1024,6 +1098,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	uBar := map[string]any{}
 	uDocs := map[string]any{}
 	uSpec := map[string]any{}
+	uSimp := map[string]any{}
 	uProjRaw := map[string]any{}
 	uProj := DefaultProjectlessConfig()
 	warnings := []string{}
@@ -1037,6 +1112,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		uBar = userData.Bar
 		uDocs = userData.Docs
 		uSpec = userData.Specialists
+		uSimp = userData.Simplify
 		uProjRaw = userData.ProjectlessRaw
 		uProj = userData.Projectless
 		warnings = slices.Clone(userData.Warnings)
@@ -1120,6 +1196,23 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		specCfg.InstalledStaleDays = v
 	}
 
+	simpCfg := DefaultSimplifyConfig(profile)
+	if v, ok := uSimp["dedup_prescreen"].(bool); ok {
+		simpCfg.DedupPrescreen = v
+	}
+	if v, ok := uSimp["min_lines"].(int); ok {
+		simpCfg.MinLines = v
+	}
+	if v, ok := uSimp["test_min_lines"].(int); ok {
+		simpCfg.TestMinLines = v
+	}
+	if v, ok := uSimp["min_tokens"].(int); ok {
+		simpCfg.MinTokens = v
+	}
+	if v, ok := uSimp["ignore_globs"].([]string); ok {
+		simpCfg.IgnoreGlobs = slices.Clone(v)
+	}
+
 	userOverrides := []string{}
 	for _, key := range []string{"profile", "orchestration_mode", "require_specialist_skills", "recommended_specialist_catalog"} {
 		if _, ok := uWK[key]; ok {
@@ -1149,6 +1242,11 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	for _, key := range []string{"tailor_missing", "min_match_score", "ttl_days", "installed_stale_days"} {
 		if _, ok := uSpec[key]; ok {
 			userOverrides = append(userOverrides, "specialists."+key)
+		}
+	}
+	for _, key := range []string{"dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs"} {
+		if _, ok := uSimp[key]; ok {
+			userOverrides = append(userOverrides, "simplify."+key)
 		}
 	}
 	for _, key := range []string{"state_mode", "exclude_paths"} {
@@ -1187,6 +1285,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		Docs:                         docsCfg,
 		Tests:                        DefaultTestsConfig(),
 		Specialists:                  specCfg,
+		Simplify:                     simpCfg,
 		LocalOverrides:               []string{},
 		ConfigWarnings:               warnings,
 		Mode:                         mode,
@@ -1241,6 +1340,11 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"specialists.min_match_score":          srcIf(uSpec, "min_match_score", "user", "default"),
 		"specialists.ttl_days":                 srcIf(uSpec, "ttl_days", "user", "default"),
 		"specialists.installed_stale_days":     srcIf(uSpec, "installed_stale_days", "user", "default"),
+		"simplify.dedup_prescreen":             srcIf(uSimp, "dedup_prescreen", "user", "profile"),
+		"simplify.min_lines":                   srcIf(uSimp, "min_lines", "user", "default"),
+		"simplify.test_min_lines":              srcIf(uSimp, "test_min_lines", "user", "default"),
+		"simplify.min_tokens":                  srcIf(uSimp, "min_tokens", "user", "default"),
+		"simplify.ignore_globs":                srcIf(uSimp, "ignore_globs", "user", "default"),
 		"projectless.state_mode":               srcIf(uProjRaw, "state_mode", "user", "default"),
 		"projectless.exclude_paths":            srcIf(uProjRaw, "exclude_paths", "user", "default"),
 	}
@@ -1471,6 +1575,10 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 		return nil, nil, err
 	}
 	specialistsRaw, err := expectTable(wk, "specialists", specialistsKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
+	if err != nil {
+		return nil, nil, err
+	}
+	simplifyRaw, err := expectTable(wk, "simplify", simplifyKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1824,6 +1932,44 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 		specCfg.InstalledStaleDays = n
 	}
 
+	// Project Mode owns [stewardkit.simplify] policy; user config never overrides it.
+	simpCfg := DefaultSimplifyConfig(profile)
+	if rawDP, ok := simplifyRaw["dedup_prescreen"]; ok {
+		b, err := parseBoolStrict(rawDP, "simplify.dedup_prescreen")
+		if err != nil {
+			return nil, nil, err
+		}
+		simpCfg.DedupPrescreen = b
+	}
+	if rawML, ok := simplifyRaw["min_lines"]; ok {
+		n, err := parseIntStrict(rawML, "simplify.min_lines")
+		if err != nil {
+			return nil, nil, err
+		}
+		simpCfg.MinLines = n
+	}
+	if rawTML, ok := simplifyRaw["test_min_lines"]; ok {
+		n, err := parseIntStrict(rawTML, "simplify.test_min_lines")
+		if err != nil {
+			return nil, nil, err
+		}
+		simpCfg.TestMinLines = n
+	}
+	if rawMT, ok := simplifyRaw["min_tokens"]; ok {
+		n, err := parseIntStrict(rawMT, "simplify.min_tokens")
+		if err != nil {
+			return nil, nil, err
+		}
+		simpCfg.MinTokens = n
+	}
+	if rawIG, ok := simplifyRaw["ignore_globs"]; ok {
+		sl, err := parseStringSliceStrict(rawIG, "simplify.ignore_globs")
+		if err != nil {
+			return nil, nil, err
+		}
+		simpCfg.IgnoreGlobs = sl
+	}
+
 	reqSpec := pdef.RequireSpecialistSkills
 	if rawReq, ok := wk["require_specialist_skills"]; ok {
 		b, err := parseBoolStrict(rawReq, "require_specialist_skills")
@@ -1896,6 +2042,7 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 		Docs:                         docsCfg,
 		Tests:                        testsCfg,
 		Specialists:                  specCfg,
+		Simplify:                     simpCfg,
 		LocalOverrides:               []string{},
 		ConfigWarnings:               configWarnings,
 		Mode:                         ModeProject,
@@ -1950,6 +2097,11 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 		"specialists.min_match_score":          srcIf(specialistsRaw, "min_match_score", "shared", "default"),
 		"specialists.ttl_days":                 srcIf(specialistsRaw, "ttl_days", "shared", "default"),
 		"specialists.installed_stale_days":     srcIf(specialistsRaw, "installed_stale_days", "shared", "default"),
+		"simplify.dedup_prescreen":             srcIf(simplifyRaw, "dedup_prescreen", "shared", "profile"),
+		"simplify.min_lines":                   srcIf(simplifyRaw, "min_lines", "shared", "default"),
+		"simplify.test_min_lines":              srcIf(simplifyRaw, "test_min_lines", "shared", "default"),
+		"simplify.min_tokens":                  srcIf(simplifyRaw, "min_tokens", "shared", "default"),
+		"simplify.ignore_globs":                srcIf(simplifyRaw, "ignore_globs", "shared", "default"),
 		"projectless.state_mode":               srcIf(uProjRaw, "state_mode", "user", "default"),
 		"projectless.exclude_paths":            srcIf(uProjRaw, "exclude_paths", "user", "default"),
 	}

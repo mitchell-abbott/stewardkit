@@ -5,7 +5,7 @@ tailored: true
 domain: security-audit
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "205ccf2da9863aa23350c68eb248ce321fa4614475f1db712050f78fdbcfd425"
+rules_hash: "a2183b64e0b0682715e6b7d43f00845d7932e5bbbd2f720897ad75225f8dacd3"
 generated_at: "2026-12-16T01:44:56Z"
 ---
 
@@ -43,7 +43,7 @@ Every code change touching security-sensitive packages MUST uphold these reposit
    - All git refs, branch names, and remote names must pass `gitutil.ValidateGitRef` (rejecting empty strings, leading `-` flags, whitespace, and control characters), including every intermediate and final symref target resolved by `gitutil.NormalizeBaseBranchName` (bounded by `maxSymrefHops`).
    - All `git` invocations (`gitutil.RunGitWithLimits`, `gitutil.DiffToWriter`) must invoke `exec.CommandContext` directly (zero shell), resolve binaries through `fsutil.ResolveSafeExecutable` + `fsutil.GitExtraBlockedDirs` (blocking repo/CWD executable hijacking, case-insensitively on macOS/Windows), pass `-C <dir> -c core.fsmonitor=false`, `GIT_TERMINAL_PROMPT=0`, `--no-ext-diff --no-textconv --no-color`, `--` end-of-options separators, and `:(exclude,literal)<path>` pathspecs, and enforce `DefaultTimeout`, `DefaultWaitDelay`, `ConfigureProcessGroup`/`AttachProcessTree`, and `limitedBuffer` caps (`DefaultMaxStdoutBytes`, `DefaultMaxStderrBytes`).
 5. **4-Layer Config Precedence, 7-Key Lockout & Fail-Closed `ModeExcluded`**:
-   - `.stewardkit.local.toml` allows ONLY the 7 personal/machine keys (`orchestration_mode`, `recommended_specialist_catalog`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`); any other key/table (especially `[stewardkit.bar]`, `[stewardkit.git]`, `[stewardkit.tests]`, `[stewardkit.specialists]`, `[stewardkit.projectless]`, `profile`, `require_specialist_skills`, `skills_mode`, `harnesses`, shared `docs.*`) must raise `ConfigError`. Shared `.stewardkit.toml` must be validated completely before local overrides merge.
+   - `.stewardkit.local.toml` allows ONLY the 7 personal/machine keys (`orchestration_mode`, `recommended_specialist_catalog`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`); any other key/table (especially `[stewardkit.bar]`, `[stewardkit.git]`, `[stewardkit.tests]`, `[stewardkit.specialists]`, `[stewardkit.simplify]`, `[stewardkit.projectless]`, `profile`, `require_specialist_skills`, `skills_mode`, `harnesses`, shared `docs.*`) must raise `ConfigError`. Shared `.stewardkit.toml` must be validated completely before local overrides merge.
    - CI-facing commands (`sync`, `uninstall-repo`, `check-tests`, `scaffold-ci`) must load shared `.stewardkit.toml` only (ignoring local/user layers). `bar.exempt_review_files` must reject `.stewardkit.toml` and `.stewardkit.local.toml` case-insensitively at any depth. Global Mode must enforce zero repo footprint (`specialists.storage = "cache"`, `bar.protected_files = []`, `bar.exempt_review_files = []`).
    - `config.ModeExcluded` must fail closed before touching repo/cache/external files across `checkbar`, `skills` (`tailor-brief`, `validate` unless `--no-repo`, `promote`, `cache`, `tailor_store`), `delivery` (`check-delivery`, `cleanup`), `findings`, and `nits`; `config.Load` must ignore invalid/symlinked/locked `.stewardkit.local.toml` under `ModeExcluded`. Custom `--home` must ignore ambient `XDG_*`/`APPDATA`/`LOCALAPPDATA` pointing outside `--home`.
 6. **Secret Redaction, Terminal Sanitization & CommonMark Fencing**:
@@ -72,7 +72,7 @@ Actively hunt for these concrete vulnerability classes across every diff and cal
   - Omitting `-c core.fsmonitor=false`, `--no-ext-diff`, `--no-textconv`, `GIT_TERMINAL_PROMPT=0`, context timeouts, or `limitedBuffer` stdout/stderr caps.
   - Executing `[stewardkit.tests].command` or `--test-cmd` through `sh -c` / `cmd /c`, or auto-running tests without explicit `--run-tests`.
 - **Config Lockout Bypass & Mode Leakage (CWE-269 / CWE-863)**:
-  - Allowing any key outside the 7-key allowlist in `.stewardkit.local.toml`, or letting user `config.toml` weaken Project Mode `[stewardkit.bar]`, `[stewardkit.git]`, `[stewardkit.tests]`, or `[stewardkit.specialists]` policy.
+  - Allowing any key outside the 7-key allowlist in `.stewardkit.local.toml`, or letting user `config.toml` weaken Project Mode `[stewardkit.bar]`, `[stewardkit.git]`, `[stewardkit.tests]`, `[stewardkit.specialists]`, or `[stewardkit.simplify]` policy.
   - Allowing `bar.exempt_review_files` to match `.stewardkit.toml` or `.stewardkit.local.toml`, or allowing shared `hygiene.disk_check_path` to probe arbitrary external host paths.
   - Performing filesystem reads/writes or deletions in `ModeExcluded` instead of failing closed, or writing any kit artifact into a repository in Global Mode.
   - Leaking ambient `XDG_CONFIG_HOME` / `XDG_CACHE_HOME` / `XDG_STATE_HOME` / `APPDATA` / `LOCALAPPDATA` outside a custom `--home` directory.
