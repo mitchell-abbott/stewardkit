@@ -24,6 +24,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		baseFlag       string
 		baseline       bool
 		preCommit      bool
+		simplifyMode   bool
+		scopePaths     []string
 		maxBytesFlag   int
 		prevSHAFlag    string
 		allowProtected bool
@@ -49,6 +51,18 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			flags := cmd.Flags()
 			if flags.Changed("max-bytes") && !baseline {
 				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "--max-bytes requires --baseline"}, asJSON)
+			}
+			if len(scopePaths) > 0 && !simplifyMode {
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "--scope requires --simplify"}, asJSON)
+			}
+			if simplifyMode && preCommit {
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --simplify with --pre-commit"}, asJSON)
+			}
+			if baseline && len(scopePaths) > 0 {
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --scope"}, asJSON)
+			}
+			if len(scopePaths) > 0 && flags.Changed("prev-sha") {
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --scope with --prev-sha"}, asJSON)
 			}
 			if preCommit && baseline {
 				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --pre-commit with --baseline"}, asJSON)
@@ -116,6 +130,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					TestTimeout:      sweepprep.Int(testTimeout),
 					HomeDir:          homeDir,
 					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
+					Simplify:         simplifyMode,
+					ScopePaths:       scopePaths,
 				})
 				if err != nil {
 					return a.emitError("sweep-prep", err, asJSON)
@@ -155,6 +171,22 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					chunkSummary += fmt.Sprintf("; %d oversized", oversizedCnt)
 				}
 				bRows = append(bRows, [3]string{"INFO", "chunks", chunkSummary})
+				if bReport.SimplifyMode && bReport.SimplifyReport != nil {
+					sr := bReport.SimplifyReport
+					bRows = append(bRows, [3]string{
+						"INFO",
+						"simplify",
+						fmt.Sprintf(
+							"scope=%s, owner_checkin=%t, clones=%d, hotspots=%d, unused=%d, redundancy=%d",
+							bReport.SimplifyScope,
+							bReport.OwnerCheckinRequired,
+							len(sr.CloneClusters),
+							len(sr.ComplexityHotspots),
+							len(sr.UnusedHelperCandidates),
+							len(sr.RedundancyPatterns),
+						),
+					})
+				}
 
 				if !bReport.SecurityAuditEnabled {
 					bRows = append(bRows, [3]string{"INFO", "security", "disabled (bar.security_audit = false)"})
@@ -230,6 +262,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				TestCmd:           testCmdPtr,
 				TestTimeout:       sweepprep.Int(testTimeout),
 				PreCommit:         preCommit,
+				Simplify:          simplifyMode,
+				ScopePaths:        scopePaths,
 				CacheDirOverride:  strings.TrimSpace(cacheDirFlag),
 			})
 			if err != nil {
@@ -268,6 +302,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			branchDetail := fmt.Sprintf("%s (%s mode)", report.Branch, report.Mode)
 			if report.PreCommit {
 				branchDetail = fmt.Sprintf("%s (%s mode, pre-commit)", report.Branch, report.Mode)
+			} else if report.SimplifyMode {
+				branchDetail = fmt.Sprintf("%s (%s mode, simplify/%s)", report.Branch, report.Mode, report.SimplifyScope)
 			}
 			baseSHALabel := shortSHA(report.BaseSHA)
 			if baseSHALabel == "" {
@@ -295,6 +331,22 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				})
 			}
 			rows = append(rows, [3]string{"INFO", "changes", changesDetail})
+			if report.SimplifyMode && report.SimplifyReport != nil {
+				sr := report.SimplifyReport
+				rows = append(rows, [3]string{
+					"INFO",
+					"simplify",
+					fmt.Sprintf(
+						"scope=%s, owner_checkin=%t, clones=%d, hotspots=%d, unused=%d, redundancy=%d",
+						report.SimplifyScope,
+						report.OwnerCheckinRequired,
+						len(sr.CloneClusters),
+						len(sr.ComplexityHotspots),
+						len(sr.UnusedHelperCandidates),
+						len(sr.RedundancyPatterns),
+					),
+				})
+			}
 			if report.PreCommit && report.PriorFindings != nil {
 				pf := report.PriorFindings
 				pfDetail := fmt.Sprintf(
@@ -435,6 +487,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&baseline, "baseline", false, "Partition tracked non-exempt files into deterministic subsystem chunks for a baseline whole-repo sweep.")
 	cmd.Flags().BoolVar(&preCommit, "pre-commit", false, "Bundle uncommitted working-tree and staged changes (plus prior findings regression checklist) for Round 2+ pre-commit fix-verification triage.")
+	cmd.Flags().BoolVar(&simplifyMode, "simplify", false, "Run Tier 2 deterministic simplification & deduplication analysis and route refactoring/triage specialists.")
+	cmd.Flags().StringArrayVar(&scopePaths, "scope", nil, "Repository-relative file or directory path to analyze for simplification (requires --simplify; repeatable; cannot combine with --baseline).")
 	cmd.Flags().IntVar(&maxBytesFlag, "max-bytes", 0, "Maximum byte budget per baseline chunk (requires --baseline; default: 100000).")
 	cmd.Flags().StringVar(&prevSHAFlag, "prev-sha", "", "Previous checkpoint commit ref to compute an incremental fix diff (<prev-sha>..HEAD).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")

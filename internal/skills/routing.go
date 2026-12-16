@@ -38,6 +38,51 @@ var domainQueries = []domainQuerySpec{
 	{"backend", "backend software architecture engineering"},
 }
 
+var roleDomainQueries = map[string]string{
+	"code-review":       "code reviewer review correctness",
+	"security-audit":    "application security audit appsec",
+	"performance-audit": "performance benchmarker optimization latency complexity",
+	"triage":            "reality checker evidence verification qa",
+	"git-workflow":      "git workflow branching commits",
+	"documentation":     "technical writer documentation readme",
+	"refactoring":       "refactoring simplification deduplication complexity reduction",
+}
+
+// DomainQuery returns the canonical specialist matching query string for domain.
+func DomainQuery(domain string) string {
+	norm := strings.ToLower(strings.TrimSpace(domain))
+	if q, ok := roleDomainQueries[norm]; ok {
+		return q
+	}
+	for _, spec := range domainQueries {
+		if spec.domain == norm {
+			return spec.query
+		}
+	}
+	return strings.ReplaceAll(norm, "-", " ")
+}
+
+// BuildSimplifyDomains constructs the ordered specialist domains (`refactoring`,
+// and optionally `triage`) for `stewardkit sweep-prep --simplify`.
+func BuildSimplifyDomains(paths []string, includeTriage bool) []InferredDomain {
+	uniquePaths := dedupeNonEmptyStrings(paths)
+	domains := []InferredDomain{
+		{
+			Domain: "refactoring",
+			Query:  DomainQuery("refactoring"),
+			Files:  slices.Clone(uniquePaths),
+		},
+	}
+	if includeTriage {
+		domains = append(domains, InferredDomain{
+			Domain: "triage",
+			Query:  DomainQuery("triage"),
+			Files:  slices.Clone(uniquePaths),
+		})
+	}
+	return domains
+}
+
 var (
 	frontendExts = map[string]bool{
 		".tsx":    true,
@@ -448,7 +493,7 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 	if includeCodeReview && len(uniquePaths) > 0 {
 		inferred = append(inferred, InferredDomain{
 			Domain: "code-review",
-			Query:  "code reviewer review correctness",
+			Query:  DomainQuery("code-review"),
 			Files:  slices.Clone(uniquePaths),
 		})
 	}
@@ -460,7 +505,7 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 		}
 		inferred = append(inferred, InferredDomain{
 			Domain: "security-audit",
-			Query:  "application security audit appsec",
+			Query:  DomainQuery("security-audit"),
 			Files:  secScope,
 		})
 	}
@@ -472,7 +517,7 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 		}
 		inferred = append(inferred, InferredDomain{
 			Domain: "performance-audit",
-			Query:  "performance benchmarker optimization latency complexity",
+			Query:  DomainQuery("performance-audit"),
 			Files:  perfScope,
 		})
 	}
@@ -480,7 +525,7 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 	if opts.IncludeGitWorkflow && len(uniquePaths) > 0 {
 		inferred = append(inferred, InferredDomain{
 			Domain: "git-workflow",
-			Query:  "git workflow branching commits",
+			Query:  DomainQuery("git-workflow"),
 			Files:  slices.Clone(uniquePaths),
 		})
 	}
@@ -488,7 +533,7 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 	if opts.IncludeTriage && len(uniquePaths) > 0 {
 		inferred = append(inferred, InferredDomain{
 			Domain: "triage",
-			Query:  "reality checker evidence verification qa",
+			Query:  DomainQuery("triage"),
 			Files:  slices.Clone(uniquePaths),
 		})
 	}
@@ -586,6 +631,38 @@ func MatchSkillsFromPaths(
 	inventory *SkillsInventory,
 	opts MatchFromPathsOptions,
 ) (DiffSkillRouting, error) {
+	inferred := InferDomainsFromPaths(paths, InferDomainsOptions{
+		SecuritySensitive:    opts.SecuritySensitive,
+		SecurityFiles:        opts.SecurityFiles,
+		PerformanceSensitive: opts.PerformanceSensitive,
+		PerformanceFiles:     opts.PerformanceFiles,
+		IncludeCodeReview:    opts.IncludeCodeReview,
+		IncludeGitWorkflow:   opts.IncludeGitWorkflow,
+		IncludeTriage:        opts.IncludeTriage,
+	})
+	return MatchSkillsForDomains(inferred, inventory, opts)
+}
+
+// MatchSimplifySkills routes `refactoring` (and `triage` when opts.IncludeTriage is true)
+// through StewardKit's full 4-tier specialist precedence (`repo` > `installed` > `cache` >
+// `tailor_required`), honoring orchestration_mode, tailor_missing, invalid_repo_skill,
+// and require_specialist_skills.
+func MatchSimplifySkills(
+	paths []string,
+	inventory *SkillsInventory,
+	opts MatchFromPathsOptions,
+) (DiffSkillRouting, error) {
+	domains := BuildSimplifyDomains(paths, opts.IncludeTriage)
+	return MatchSkillsForDomains(domains, inventory, opts)
+}
+
+// MatchSkillsForDomains routes explicit InferredDomain specs through StewardKit's
+// 4-tier specialist precedence (`repo` > `installed` > `cache` > `tailor_required`).
+func MatchSkillsForDomains(
+	inferred []InferredDomain,
+	inventory *SkillsInventory,
+	opts MatchFromPathsOptions,
+) (DiffSkillRouting, error) {
 	if opts.Limit < 1 {
 		return DiffSkillRouting{}, newSkillsError("limit must be >= 1")
 	}
@@ -660,16 +737,6 @@ func MatchSkillsFromPaths(
 		effectiveStorage = config.DefaultSpecialistsStorage
 	}
 	minMatchScore := specCfg.MinMatchScore
-
-	inferred := InferDomainsFromPaths(paths, InferDomainsOptions{
-		SecuritySensitive:    opts.SecuritySensitive,
-		SecurityFiles:        opts.SecurityFiles,
-		PerformanceSensitive: opts.PerformanceSensitive,
-		PerformanceFiles:     opts.PerformanceFiles,
-		IncludeCodeReview:    opts.IncludeCodeReview,
-		IncludeGitWorkflow:   opts.IncludeGitWorkflow,
-		IncludeTriage:        opts.IncludeTriage,
-	})
 
 	var nowFn func() time.Time
 	if opts.Now != nil {

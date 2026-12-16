@@ -998,3 +998,208 @@ func TestValidateTailoredSkillInStoreAndBatchValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestRefactoringBlueprintAndSimplifyRoutingFourTier(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	freshGenAt := now.Add(-24 * time.Hour).Format(time.RFC3339)
+
+	// 1. Verify DomainQuery for refactoring & brief rendering.
+	q := DomainQuery("refactoring")
+	if !strings.Contains(q, "refactoring") || !strings.Contains(q, "simplification") {
+		t.Fatalf("unexpected DomainQuery(refactoring): %q", q)
+	}
+
+	repo, cfg, pkt := setupStage4GoRepoFixture(t, string(TailoredStorageRepo))
+	brief, err := RenderTailorBrief(TailorBriefOptions{
+		Domain:     "refactoring",
+		Context:    pkt,
+		Storage:    TailoredStorageCache,
+		TargetPath: "/tmp/cache/refactoring/SKILL.md",
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("RenderTailorBrief(refactoring): %v", err)
+	}
+	for _, want := range []string{
+		"Refactoring & Lossless Simplification Specialist",
+		"domain: refactoring",
+		"Rule-of-Three",
+		"steward-sweep",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("refactoring tailor brief missing %q", want)
+		}
+	}
+
+	strongRefactor := DiscoveredSkill{
+		Name:        "agency-refactoring-specialist",
+		Description: "Refactoring simplification deduplication complexity reduction specialist",
+		Path:        "/skills/refactoring/SKILL.md",
+		Harnesses:   []string{"claude"},
+	}
+	strongTriage := DiscoveredSkill{
+		Name:        "agency-reality-checker",
+		Description: "Reality checker evidence verification QA specialist for independent triage",
+		Path:        "/skills/triage/SKILL.md",
+		Harnesses:   []string{"claude"},
+	}
+
+	// 2. Full 4-tier routing for ["refactoring", "triage"]:
+	//    Tier 1 repo beats installed/cache; Tier 2 installed beats cache; Tier 3 cache beats tailor_required; Tier 4 tailor_required.
+	t.Run("tier1_repo_and_tier2_installed", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		repoContent := makeRichDomainSkill("refactoring", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+		if _, err := WriteTailoredSkill(TailorStoreOptions{
+			RepoRoot:        repo,
+			Config:          cfg,
+			StorageOverride: string(TailoredStorageRepo),
+		}, "refactoring", repoContent); err != nil {
+			t.Fatalf("WriteTailoredSkill(refactoring): %v", err)
+		}
+		inv := &SkillsInventory{
+			Skills:                  []DiscoveredSkill{strongRefactor, strongTriage},
+			OrchestrationMode:       "subagents",
+			RequireSpecialistSkills: true,
+		}
+		routing, err := MatchSimplifySkills([]string{"internal/app/service.go"}, inv, MatchFromPathsOptions{
+			IncludeTriage:    true,
+			Limit:            3,
+			RepoRoot:         repo,
+			Config:           cfg,
+			ContextPacket:    pkt,
+			CacheDirOverride: cacheDir,
+			Now:              &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSimplifySkills: %v", err)
+		}
+		if len(routing.Domains) != 2 || routing.Domains[0].Domain != "refactoring" || routing.Domains[1].Domain != "triage" {
+			t.Fatalf("unexpected simplify routing order: %+v", routing.Domains)
+		}
+		refDom := findDomainMatch(t, routing, "refactoring")
+		if !refDom.Matched || refDom.Source != string(TailoredStorageRepo) {
+			t.Errorf("expected refactoring matched from repo tier, got %+v", refDom)
+		}
+		triageDom := findDomainMatch(t, routing, "triage")
+		if !triageDom.Matched || triageDom.Source != "installed" {
+			t.Errorf("expected triage matched from installed tier, got %+v", triageDom)
+		}
+		if routing.PauseRequired {
+			t.Errorf("expected PauseRequired=false when all domains matched")
+		}
+	})
+
+	t.Run("tier3_cache_and_tier4_tailor_required", func(t *testing.T) {
+		repo2, cfg2, pkt2 := setupStage4GoRepoFixture(t, string(TailoredStorageCache))
+		cacheDir := t.TempDir()
+		cacheContent := makeRichDomainSkill("refactoring", pkt2.Fingerprint.StewardKitVersion, pkt2.Fingerprint.StackManifestHash, pkt2.Fingerprint.RulesHash, freshGenAt)
+		if _, err := WriteTailoredSkill(TailorStoreOptions{
+			RepoRoot:         repo2,
+			Config:           cfg2,
+			StorageOverride:  string(TailoredStorageCache),
+			CacheDirOverride: cacheDir,
+		}, "refactoring", cacheContent); err != nil {
+			t.Fatalf("WriteTailoredSkill(cache): %v", err)
+		}
+		inv := &SkillsInventory{Skills: []DiscoveredSkill{}}
+		routing, err := MatchSimplifySkills([]string{"internal/app/service.go"}, inv, MatchFromPathsOptions{
+			IncludeTriage:    true,
+			Limit:            3,
+			RepoRoot:         repo2,
+			Config:           cfg2,
+			ContextPacket:    pkt2,
+			CacheDirOverride: cacheDir,
+			Now:              &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSimplifySkills: %v", err)
+		}
+		refDom := findDomainMatch(t, routing, "refactoring")
+		if !refDom.Matched || refDom.Source != string(TailoredStorageCache) {
+			t.Errorf("expected refactoring matched from cache tier, got %+v", refDom)
+		}
+		triageDom := findDomainMatch(t, routing, "triage")
+		if triageDom.Matched || triageDom.Source != "tailor_required" {
+			t.Errorf("expected triage tailor_required, got %+v", triageDom)
+		}
+		if _, ok := findTailorRequired(routing, "triage"); !ok {
+			t.Errorf("expected triage in TailorRequiredDomains")
+		}
+	})
+
+	t.Run("invalid_repo_skill_fails_closed_with_pause", func(t *testing.T) {
+		repo3, cfg3, pkt3 := setupStage4GoRepoFixture(t, string(TailoredStorageRepo))
+		poison := makePoisonedDomainSkill("refactoring", pkt3.Fingerprint.StewardKitVersion, pkt3.Fingerprint.StackManifestHash, pkt3.Fingerprint.RulesHash, freshGenAt)
+		if _, err := WriteTailoredSkill(TailorStoreOptions{
+			RepoRoot:        repo3,
+			Config:          cfg3,
+			StorageOverride: string(TailoredStorageRepo),
+		}, "refactoring", poison); err != nil {
+			t.Fatalf("WriteTailoredSkill(poison): %v", err)
+		}
+		inv := &SkillsInventory{Skills: []DiscoveredSkill{strongRefactor, strongTriage}}
+		routing, err := MatchSimplifySkills([]string{"internal/app/service.go"}, inv, MatchFromPathsOptions{
+			IncludeTriage:    true,
+			Limit:            3,
+			RepoRoot:         repo3,
+			Config:           cfg3,
+			ContextPacket:    pkt3,
+			CacheDirOverride: t.TempDir(),
+			Now:              &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSimplifySkills: %v", err)
+		}
+		refDom := findDomainMatch(t, routing, "refactoring")
+		if refDom.Matched || refDom.TailorReason != "invalid_repo_skill" {
+			t.Errorf("poisoned repo skill must fail closed as invalid_repo_skill, got %+v", refDom)
+		}
+		if !routing.PauseRequired {
+			t.Errorf("expected PauseRequired=true on invalid_repo_skill")
+		}
+	})
+
+	t.Run("single_agent_never_pauses_and_tailor_off_respects_require_skills", func(t *testing.T) {
+		repo4, cfg4, pkt4 := setupStage4GoRepoFixture(t, string(TailoredStorageCache))
+		cfg4.OrchestrationMode = "single-agent"
+		cfg4.Specialists.TailorMissing = "off"
+		cfg4.RequireSpecialistSkills = true
+		inv := &SkillsInventory{Skills: []DiscoveredSkill{}}
+		routing, err := MatchSimplifySkills([]string{"internal/app/service.go"}, inv, MatchFromPathsOptions{
+			IncludeTriage:    false,
+			Limit:            3,
+			RepoRoot:         repo4,
+			Config:           cfg4,
+			ContextPacket:    pkt4,
+			CacheDirOverride: t.TempDir(),
+			Now:              &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSimplifySkills(single-agent): %v", err)
+		}
+		if routing.PauseRequired {
+			t.Errorf("single-agent must never set PauseRequired=true")
+		}
+		if len(routing.Domains) != 1 || routing.Domains[0].Domain != "refactoring" {
+			t.Errorf("expected only refactoring domain when IncludeTriage=false, got %+v", routing.Domains)
+		}
+
+		// With subagents + tailor_missing=off + require_specialist_skills=true -> PauseRequired=true.
+		cfg4.OrchestrationMode = "subagents"
+		routingSub, err := MatchSimplifySkills([]string{"internal/app/service.go"}, inv, MatchFromPathsOptions{
+			IncludeTriage:    true,
+			Limit:            3,
+			RepoRoot:         repo4,
+			Config:           cfg4,
+			ContextPacket:    pkt4,
+			CacheDirOverride: t.TempDir(),
+			Now:              &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSimplifySkills(subagents off): %v", err)
+		}
+		if !routingSub.PauseRequired {
+			t.Errorf("subagents + tailor_missing=off + require_specialist_skills=true must set PauseRequired=true")
+		}
+	})
+}

@@ -1118,3 +1118,89 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 		}
 	}
 }
+
+func TestOrchestrationModeMatrixSweepPrepSimplify(t *testing.T) {
+	t.Parallel()
+	tmp := makeTempDirResolved(t)
+
+	for _, mode := range []string{"subagents", "auto", "single-agent"} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			home := filepath.Join(tmp, "home_"+mode)
+			repo := filepath.Join(tmp, "repo_"+mode)
+			if err := os.MkdirAll(home, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg, err := config.DefaultConfigForProfile("strict")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.OrchestrationMode = mode
+			cfg.Specialists.TailorMissing = "off"
+			cfg.RequireSpecialistSkills = true
+			cfg.Harnesses = []string{"claude"}
+			cfg.Bar.RequireTestsDocParity = false
+			cfg.Hygiene.MinFreeDiskGB = 0
+
+			writeFixtureFile(t, repo, "AGENTS.md", "# Rules\n")
+			writeFixtureFile(t, repo, "docs/intent.md", "# Intent\n")
+			writeFixtureFile(t, repo, "src/svc.go", "package svc\nfunc check(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+			if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+				t.Fatal(err)
+			}
+			initGitFixture(t, repo, "main")
+			runGitFixture(t, repo, "config", "commit.gpgsign", "false")
+			runGitFixture(t, repo, "add", "-A")
+			runGitFixture(t, repo, "commit", "-m", "initial")
+			runGitFixture(t, repo, "checkout", "-b", "feat/orch-"+mode)
+			writeFixtureFile(t, repo, "src/svc.go", "package svc\nfunc check(x int) bool {\n\tif x > 1 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+			runGitFixture(t, repo, "add", "-A")
+			runGitFixture(t, repo, "commit", "-m", "update svc")
+
+			for _, scopeCase := range []struct {
+				label string
+				args  []string
+			}{
+				{"diff", []string{"sweep-prep", repo, "--simplify", "--skip-checks", "--home", home, "--json"}},
+				{"scope", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--skip-checks", "--home", home, "--json"}},
+				{"baseline", []string{"sweep-prep", repo, "--simplify", "--baseline", "--skip-checks", "--home", home, "--json"}},
+			} {
+				code, out, errOut := runCLI(t, nil, scopeCase.args...)
+				if code != 0 {
+					t.Fatalf("[%s/%s] failed (%d): out=%s err=%s", mode, scopeCase.label, code, out, errOut)
+				}
+				var payload map[string]any
+				if err := json.Unmarshal([]byte(out), &payload); err != nil {
+					t.Fatalf("[%s/%s] invalid JSON: %v", mode, scopeCase.label, err)
+				}
+				if payload["orchestration_mode"] != mode {
+					t.Errorf("[%s/%s] orchestration_mode = %v, want %s", mode, scopeCase.label, payload["orchestration_mode"], mode)
+				}
+				sr := payload["specialist_routing"].(map[string]any)
+				doms := sr["domains"].([]any)
+				domNames := make(map[string]bool)
+				for _, d := range doms {
+					domNames[d.(map[string]any)["domain"].(string)] = true
+				}
+				if !domNames["refactoring"] {
+					t.Errorf("[%s/%s] expected refactoring domain in routing: %v", mode, scopeCase.label, doms)
+				}
+				if mode == "single-agent" {
+					if sr["pause_required"] != false {
+						t.Errorf("[%s/%s] single-agent must never pause: %v", mode, scopeCase.label, sr)
+					}
+					if domNames["triage"] {
+						t.Errorf("[%s/%s] single-agent must omit triage domain: %v", mode, scopeCase.label, doms)
+					}
+				} else {
+					if sr["pause_required"] != true {
+						t.Errorf("[%s/%s] expected pause_required=true with tailor_missing=off & unmatched specialists: %v", mode, scopeCase.label, sr)
+					}
+					if !domNames["triage"] {
+						t.Errorf("[%s/%s] expected triage domain in routing: %v", mode, scopeCase.label, doms)
+					}
+				}
+			}
+		})
+	}
+}

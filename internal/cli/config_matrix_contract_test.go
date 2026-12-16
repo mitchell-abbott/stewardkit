@@ -3184,3 +3184,125 @@ func ComputeTierCharge(costs []int, rebate int, levyPct int) int {
 		}
 	}
 }
+
+func TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode(t *testing.T) {
+	t.Parallel()
+	tmpDir := makeTempDirResolved(t)
+
+	for _, profile := range []string{"light", "standard", "strict"} {
+		t.Run("profile_"+profile, func(t *testing.T) {
+			home := filepath.Join(tmpDir, "home_"+profile)
+			repo := filepath.Join(tmpDir, "repo_"+profile)
+			if err := os.MkdirAll(home, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg, err := config.DefaultConfigForProfile(profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Harnesses = []string{"claude"}
+			cfg.Bar.RequireTestsDocParity = false
+			cfg.Hygiene.MinFreeDiskGB = 0
+			cfg.Simplify.IgnoreGlobs = []string{"ignored/**"}
+			cfg.Bar.ExemptReviewFiles = append(cfg.Bar.ExemptReviewFiles, "exempt/")
+
+			writeFixtureFile(t, repo, "AGENTS.md", "# Rules\n")
+			writeFixtureFile(t, repo, "docs/intent.md", "# Intent\n")
+			writeFixtureFile(t, repo, "ignored/skip.go", "package ignored\nfunc igRed(x int) bool { if x > 0 { return true }; return false }\n")
+			writeFixtureFile(t, repo, "exempt/skip.go", "package exempt\nfunc exRed(x int) bool { if x > 0 { return true }; return false }\n")
+			writeFixtureFile(t, repo, "src/core.go", "package core\nfunc keepRed(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+			if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+				t.Fatal(err)
+			}
+			cmInitGitRepo(t, repo, "main", true)
+			runGitFixture(t, repo, "checkout", "-b", "feat/simplify-"+profile)
+			writeFixtureFile(t, repo, "src/core.go", "package core\nfunc keepRed(x int) bool {\n\tif x > 1 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+			runGitFixture(t, repo, "add", "-A")
+			runGitFixture(t, repo, "commit", "-m", "update core")
+
+			// Diff-scoped --simplify honors profile (light skips triage) + simplify.ignore_globs + bar.exempt_review_files.
+			code, out, errOut := runCLI(t, nil, "sweep-prep", repo, "--simplify", "--skip-checks", "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] CLI sweep-prep --simplify failed (%d): out=%s err=%s", profile, code, out, errOut)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatalf("[%s] invalid JSON: %v", profile, err)
+			}
+			if payload["simplify_mode"] != true || payload["simplify_scope"] != "diff" || payload["owner_checkin_required"] != false {
+				t.Errorf("[%s] unexpected simplify payload header: %v", profile, payload)
+			}
+			sr := payload["specialist_routing"].(map[string]any)
+			doms := sr["domains"].([]any)
+			hasRef, hasTriage := false, false
+			for _, rawD := range doms {
+				d := rawD.(map[string]any)["domain"].(string)
+				if d == "refactoring" {
+					hasRef = true
+				}
+				if d == "triage" {
+					hasTriage = true
+				}
+			}
+			if !hasRef {
+				t.Errorf("[%s] expected refactoring domain in simplify routing: %v", profile, doms)
+			}
+			if profile == "light" && hasTriage {
+				t.Errorf("[light] must skip triage domain in simplify routing: %v", doms)
+			}
+			if profile != "light" && !hasTriage {
+				t.Errorf("[%s] expected triage domain in simplify routing: %v", profile, doms)
+			}
+
+			// Baseline --simplify honors ignore_globs & exempt_review_files in simplify_report and sets owner_checkin_required=true.
+			code, bOut, bErr := runCLI(t, nil, "sweep-prep", repo, "--simplify", "--baseline", "--skip-checks", "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] CLI sweep-prep --simplify --baseline failed (%d): out=%s err=%s", profile, code, bOut, bErr)
+			}
+			var bPayload map[string]any
+			if err := json.Unmarshal([]byte(bOut), &bPayload); err != nil {
+				t.Fatalf("[%s] invalid baseline simplify JSON: %v", profile, err)
+			}
+			if bPayload["simplify_mode"] != true || bPayload["simplify_scope"] != "baseline" || bPayload["owner_checkin_required"] != true {
+				t.Errorf("[%s] baseline simplify metadata mismatch: mode=%v scope=%v checkin=%v", profile, bPayload["simplify_mode"], bPayload["simplify_scope"], bPayload["owner_checkin_required"])
+			}
+			sRepBytes, _ := json.Marshal(bPayload["simplify_report"])
+			if strings.Contains(string(sRepBytes), "ignored/skip.go") || strings.Contains(string(sRepBytes), "exempt/skip.go") {
+				t.Errorf("[%s] baseline simplify_report leaked ignored/exempt file: %s", profile, string(sRepBytes))
+			}
+			if !strings.Contains(string(sRepBytes), "src/core.go") {
+				t.Errorf("[%s] baseline simplify_report missing expected src/core.go: %s", profile, string(sRepBytes))
+			}
+		})
+	}
+
+	// ModeExcluded fails closed across all 3 --simplify modes via CLI.
+	exclHome := filepath.Join(tmpDir, "simplify_excl_home")
+	exclRepo := filepath.Join(tmpDir, "simplify_excl_repo")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, exclRepo, "src/a.go", "package a\n")
+	cmInitGitRepo(t, exclRepo, "main", true)
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.ExcludePaths = []string{exclRepo}
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatal(err)
+	}
+	for _, cliCase := range [][]string{
+		{"sweep-prep", exclRepo, "--simplify", "--home", exclHome, "--json"},
+		{"sweep-prep", exclRepo, "--simplify", "--scope", "src", "--home", exclHome, "--json"},
+		{"sweep-prep", exclRepo, "--simplify", "--baseline", "--home", exclHome, "--json"},
+	} {
+		code, out, _ := runCLI(t, nil, cliCase...)
+		if code != 1 || !strings.Contains(strings.ToLower(out), "excluded") {
+			t.Errorf("ModeExcluded CLI %v expected exit 1 with 'excluded', got code=%d out=%q", cliCase, code, out)
+		}
+	}
+}

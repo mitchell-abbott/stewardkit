@@ -1050,3 +1050,90 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestCLISweepPrepSimplifyFlagsAndValidation(t *testing.T) {
+	t.Parallel()
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, repo, "src/app.go", `package app
+
+func orphanFunc(x int) int { return x + 1 }
+
+func isEven(n int) bool {
+	if n%2 == 0 {
+		return true
+	}
+	return false
+}
+`)
+	initGitFixture(t, repo, "main")
+	runGitFixture(t, repo, "config", "commit.gpgsign", "false")
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "initial")
+	runGitFixture(t, repo, "checkout", "-b", "feat/simplify-cli")
+	writeFixtureFile(t, repo, "src/extra.go", `package app
+
+func redundantCheck(x int) bool {
+	if x > 10 {
+		return true
+	} else {
+		return false
+	}
+}
+`)
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "add extra")
+
+	// 1. Fail-closed flag combinations.
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"scope_without_simplify", []string{"sweep-prep", repo, "--scope", "src", "--home", home, "--json"}, "--scope requires --simplify"},
+		{"simplify_with_pre_commit", []string{"sweep-prep", repo, "--simplify", "--pre-commit", "--home", home, "--json"}, "cannot combine --simplify with --pre-commit"},
+		{"simplify_baseline_and_scope", []string{"sweep-prep", repo, "--simplify", "--baseline", "--scope", "src", "--home", home, "--json"}, "cannot combine --baseline with --scope"},
+		{"scope_with_prev_sha", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--prev-sha", "HEAD", "--home", home, "--json"}, "cannot combine --scope with --prev-sha"},
+		{"scope_traversal", []string{"sweep-prep", repo, "--simplify", "--scope", "../escape", "--skip-checks", "--home", home, "--json"}, "parent traversal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, _ := runCLI(t, nil, tc.args...)
+			if code != 1 || !strings.Contains(strings.ToLower(out), strings.ToLower(tc.wantErr)) {
+				t.Errorf("%s: code=%d out=%q, want code=1 containing %q", tc.name, code, out, tc.wantErr)
+			}
+		})
+	}
+
+	// 2. All 3 valid --simplify modes succeed with --json and expected simplify_* keys.
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		wantScope   string
+		wantCheckin bool
+	}{
+		{"diff", []string{"sweep-prep", repo, "--simplify", "--skip-checks", "--home", home, "--json"}, "diff", false},
+		{"scope", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--skip-checks", "--home", home, "--json"}, "paths", true},
+		{"baseline", []string{"sweep-prep", repo, "--simplify", "--baseline", "--skip-checks", "--home", home, "--json"}, "baseline", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, errOut := runCLI(t, nil, tc.args...)
+			if code != 0 {
+				t.Fatalf("%s failed (%d): out=%s err=%s", tc.name, code, out, errOut)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatalf("%s invalid JSON: %v\n%s", tc.name, err, out)
+			}
+			if payload["simplify_mode"] != true || payload["simplify_scope"] != tc.wantScope || payload["owner_checkin_required"] != tc.wantCheckin {
+				t.Errorf("%s simplify metadata mismatch: mode=%v scope=%v checkin=%v", tc.name, payload["simplify_mode"], payload["simplify_scope"], payload["owner_checkin_required"])
+			}
+			if _, ok := payload["simplify_report"].(map[string]any); !ok {
+				t.Errorf("%s missing simplify_report object: %s", tc.name, out)
+			}
+		})
+	}
+}

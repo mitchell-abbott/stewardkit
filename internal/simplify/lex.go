@@ -1,0 +1,895 @@
+package simplify
+
+import (
+	"fmt"
+	"path"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+)
+
+type langFamily uint8
+
+const (
+	familyOther langFamily = iota
+	familyBrace
+	familyIndent
+	familyKeyword
+)
+
+type langID uint8
+
+const (
+	langOther langID = iota
+	langGo
+	langPython
+	langGDScript
+	langJSTS
+	langRust
+	langJava
+	langCSharp
+	langKotlin
+	langSwift
+	langPHP
+	langCLike
+	langRuby
+	langElixir
+	langLua
+)
+
+type lexStyle uint16
+
+const (
+	lexSlashLine   lexStyle = 1 << iota // // ...
+	lexSlashBlock                       // /* ... */
+	lexHashLine                         // # ...
+	lexDashLine                         // -- ... (plus Lua --[[ ... ]])
+	lexDoubleQuote                      // "..."
+	lexSingleQuote                      // '...'
+	lexRustChar                         // Rust 'c' char literal without eating 'lifetime
+	lexBacktickRaw                      // `...` without backslash escapes (Go)
+	lexBacktickEsc                      // `...` with backslash escapes and ${...} interpolation (JS/TS)
+	lexTripleQuote                      // """...""" and '''...'''
+)
+
+type langSpec struct {
+	id     langID
+	family langFamily
+	style  lexStyle
+}
+
+var simplifyExtSpecs = map[string]langSpec{
+	// Brace-delimited languages
+	".go":    {langGo, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickRaw},
+	".js":    {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
+	".jsx":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
+	".mjs":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
+	".cjs":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
+	".ts":    {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
+	".tsx":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
+	".mts":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
+	".cts":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
+	".rs":    {langRust, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexRustChar},
+	".java":  {langJava, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".kt":    {langKotlin, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".kts":   {langKotlin, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".cs":    {langCSharp, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".swift": {langSwift, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexTripleQuote},
+	".php":   {langPHP, familyBrace, lexSlashLine | lexSlashBlock | lexHashLine | lexDoubleQuote | lexSingleQuote},
+	".c":     {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
+	".h":     {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
+	".cc":    {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
+	".cpp":   {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
+	".cxx":   {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
+	".hh":    {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
+	".hpp":   {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
+	".hxx":   {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
+	".zig":   {langCLike, familyBrace, lexSlashLine | lexDoubleQuote | lexSingleQuote},
+	".dart":  {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".scala": {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".sc":    {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".gleam": {langCLike, familyBrace, lexSlashLine | lexDoubleQuote},
+	// Indent-delimited languages
+	".py":  {langPython, familyIndent, lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".pyi": {langPython, familyIndent, lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".gd":  {langGDScript, familyIndent, lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	// Keyword-block languages
+	".rb":   {langRuby, familyKeyword, lexHashLine | lexDoubleQuote | lexSingleQuote},
+	".rake": {langRuby, familyKeyword, lexHashLine | lexDoubleQuote | lexSingleQuote},
+	".ex":   {langElixir, familyKeyword, lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".exs":  {langElixir, familyKeyword, lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
+	".lua":  {langLua, familyKeyword, lexDashLine | lexDoubleQuote | lexSingleQuote},
+}
+
+var builtInSkipDirs = map[string]bool{
+	".git":          true,
+	"vendor":        true,
+	"node_modules":  true,
+	"dist":          true,
+	"build":         true,
+	"target":        true,
+	".venv":         true,
+	"venv":          true,
+	"__pycache__":   true,
+	".pytest_cache": true,
+	".terraform":    true,
+	".next":         true,
+	".nuxt":         true,
+	".dart_tool":    true,
+	".gradle":       true,
+	".zig-cache":    true,
+	"zig-out":       true,
+	"_build":        true,
+	"coverage":      true,
+}
+
+var builtInGeneratedSuffixes = []string{
+	".min.js",
+	".min.css",
+	".pb.go",
+	"_pb2.py",
+	"_pb2_grpc.py",
+	".g.dart",
+	".freezed.dart",
+	".d.ts",
+}
+
+var builtInLockFiles = map[string]bool{
+	"go.sum":            true,
+	"package-lock.json": true,
+	"yarn.lock":         true,
+	"pnpm-lock.yaml":    true,
+	"cargo.lock":        true,
+	"poetry.lock":       true,
+	"uv.lock":           true,
+	"gemfile.lock":      true,
+	"composer.lock":     true,
+	"pubspec.lock":      true,
+	"mix.lock":          true,
+	"flake.lock":        true,
+}
+
+func isBuiltInSkippedPath(relPath string) bool {
+	if relPath == "" {
+		return true
+	}
+	norm := strings.ReplaceAll(relPath, `\`, "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if builtInSkipDirs[strings.ToLower(seg)] {
+			return true
+		}
+	}
+	baseLower := strings.ToLower(path.Base(norm))
+	if builtInLockFiles[baseLower] {
+		return true
+	}
+	for _, sfx := range builtInGeneratedSuffixes {
+		if strings.HasSuffix(baseLower, sfx) {
+			return true
+		}
+	}
+	return strings.Contains(baseLower, ".generated.") || strings.Contains(baseLower, "_generated.")
+}
+
+// langSpecForPath returns the language specification for relPath if it is an
+// eligible source file (not vendored, generated, lockfile, or unknown binary/text).
+func langSpecForPath(relPath string) (langSpec, bool) {
+	if isBuiltInSkippedPath(relPath) {
+		return langSpec{}, false
+	}
+	norm := strings.ReplaceAll(relPath, `\`, "/")
+	ext := strings.ToLower(path.Ext(path.Base(norm)))
+	if spec, ok := simplifyExtSpecs[ext]; ok {
+		return spec, true
+	}
+	if prescreens.IsDedupSourceFile(norm) {
+		return langSpec{
+			id:     langOther,
+			family: familyOther,
+			style:  lexSlashLine | lexSlashBlock | lexHashLine | lexDoubleQuote | lexSingleQuote,
+		}, true
+	}
+	return langSpec{}, false
+}
+
+type tokKind uint8
+
+const (
+	tokIdent tokKind = iota
+	tokString
+	tokNumber
+	tokPunct
+)
+
+// token is a compact lexical token whose text slices directly into source (zero allocations).
+type token struct {
+	kind tokKind
+	text string
+	line int32
+}
+
+func isIdentStart(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '$'
+}
+
+func isIdentPart(b byte) bool {
+	return isIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+func isASCIIIdentStart(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+func isASCIIIdentPart(b byte) bool {
+	return isASCIIIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+func normalizeLineEndings(s string) string {
+	if strings.IndexByte(s, '\r') < 0 {
+		return s
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+// tokenizeFile performs a single-pass O(N) comment/string-aware lexical scan of source.
+func tokenizeFile(source string, style lexStyle) []token {
+	n := len(source)
+	if n == 0 {
+		return nil
+	}
+	tokens := make([]token, 0, min(n/4+16, maxTokensPerFile))
+	line := int32(1)
+	// Template literal brace depth stack for JS/TS `${ ... }` interpolations.
+	var tplBraceDepth []int
+	braceDepth := 0
+
+	emit := func(kind tokKind, text string, tokLine int32) bool {
+		tokens = append(tokens, token{kind: kind, text: text, line: tokLine})
+		return len(tokens) < maxTokensPerFile
+	}
+
+	skipToEOL := func(i int) int {
+		for i < n && source[i] != '\n' {
+			i++
+		}
+		return i
+	}
+
+	skipUntilDelim := func(i int, delim string) int {
+		dLen := len(delim)
+		for i < n {
+			if i+dLen <= n && source[i:i+dLen] == delim {
+				return i + dLen
+			}
+			if source[i] == '\n' {
+				line++
+			}
+			i++
+		}
+		return n
+	}
+
+	scanQuoted := func(start int, quote byte, allowEsc, allowMultiline bool) int {
+		i := start + 1
+		for i < n {
+			c := source[i]
+			if c == '\n' {
+				if !allowMultiline {
+					return i
+				}
+				line++
+				i++
+				continue
+			}
+			if allowEsc && c == '\\' {
+				i++
+				if i < n {
+					if source[i] == '\n' {
+						line++
+					}
+					i++
+				}
+				continue
+			}
+			if c == quote {
+				return i + 1
+			}
+			i++
+		}
+		return n
+	}
+
+	scanTripleQuoted := func(start int, quote byte) int {
+		i := start + 3
+		for i < n {
+			c := source[i]
+			if c == '\n' {
+				line++
+				i++
+				continue
+			}
+			if c == '\\' {
+				i++
+				if i < n {
+					if source[i] == '\n' {
+						line++
+					}
+					i++
+				}
+				continue
+			}
+			if c == quote && i+2 < n && source[i+1] == quote && source[i+2] == quote {
+				return i + 3
+			}
+			i++
+		}
+		return n
+	}
+
+	// scanTemplateSegment scans a JS/TS backtick template string from start (after ` or closing } of ${...}).
+	// Returns next index and true if paused at `${` interpolation.
+	scanTemplateSegment := func(start int) (int, bool) {
+		i := start
+		for i < n {
+			c := source[i]
+			if c == '\n' {
+				line++
+				i++
+				continue
+			}
+			if c == '\\' {
+				i++
+				if i < n {
+					if source[i] == '\n' {
+						line++
+					}
+					i++
+				}
+				continue
+			}
+			if c == '$' && i+1 < n && source[i+1] == '{' {
+				return i + 2, true
+			}
+			if c == '`' {
+				return i + 1, false
+			}
+			i++
+		}
+		return n, false
+	}
+
+	for i := 0; i < n && len(tokens) < maxTokensPerFile; {
+		c := source[i]
+
+		if c == ' ' || c == '\t' || c == '\f' || c == '\v' || c == '\r' {
+			i++
+			continue
+		}
+		if c == '\n' {
+			line++
+			i++
+			continue
+		}
+
+		// Comments
+		if style&lexSlashLine != 0 && c == '/' && i+1 < n && source[i+1] == '/' {
+			i = skipToEOL(i + 2)
+			continue
+		}
+		if style&lexSlashBlock != 0 && c == '/' && i+1 < n && source[i+1] == '*' {
+			i = skipUntilDelim(i+2, "*/")
+			continue
+		}
+		if style&lexHashLine != 0 && c == '#' {
+			i = skipToEOL(i + 1)
+			continue
+		}
+		if style&lexDashLine != 0 && c == '-' && i+1 < n && source[i+1] == '-' {
+			if i+3 < n && source[i+2] == '[' && source[i+3] == '[' {
+				i = skipUntilDelim(i+4, "]]")
+			} else {
+				i = skipToEOL(i + 2)
+			}
+			continue
+		}
+
+		// Strings
+		if style&lexTripleQuote != 0 && (c == '"' || c == '\'') && i+2 < n && source[i+1] == c && source[i+2] == c {
+			tokLine := line
+			start := i
+			i = scanTripleQuoted(i, c)
+			if !emit(tokString, source[start:i], tokLine) {
+				break
+			}
+			continue
+		}
+		if style&lexDoubleQuote != 0 && c == '"' {
+			tokLine := line
+			start := i
+			i = scanQuoted(i, '"', true, false)
+			if !emit(tokString, source[start:i], tokLine) {
+				break
+			}
+			continue
+		}
+		if style&lexSingleQuote != 0 && c == '\'' {
+			tokLine := line
+			start := i
+			i = scanQuoted(i, '\'', true, false)
+			if !emit(tokString, source[start:i], tokLine) {
+				break
+			}
+			continue
+		}
+		if style&lexRustChar != 0 && c == '\'' {
+			tokLine := line
+			start := i
+			if nextI, ok := tryScanRustChar(source, i); ok {
+				i = nextI
+				if !emit(tokString, source[start:i], tokLine) {
+					break
+				}
+				continue
+			}
+		}
+		if style&lexBacktickRaw != 0 && c == '`' {
+			tokLine := line
+			start := i
+			i = scanQuoted(i, '`', false, true)
+			if !emit(tokString, source[start:i], tokLine) {
+				break
+			}
+			continue
+		}
+		if style&lexBacktickEsc != 0 && c == '`' {
+			tokLine := line
+			start := i
+			nextI, hasInterp := scanTemplateSegment(i + 1)
+			i = nextI
+			if !emit(tokString, source[start:i], tokLine) {
+				break
+			}
+			if hasInterp && len(tplBraceDepth) < 16 {
+				tplBraceDepth = append(tplBraceDepth, braceDepth)
+				braceDepth++
+			}
+			continue
+		}
+
+		// Template interpolation closing `}` resumes scanning the enclosing backtick string.
+		if c == '}' && len(tplBraceDepth) > 0 && braceDepth-1 == tplBraceDepth[len(tplBraceDepth)-1] {
+			tokLine := line
+			braceDepth--
+			tplBraceDepth = tplBraceDepth[:len(tplBraceDepth)-1]
+			start := i
+			nextI, hasInterp := scanTemplateSegment(i + 1)
+			i = nextI
+			if !emit(tokString, source[start:i], tokLine) {
+				break
+			}
+			if hasInterp && len(tplBraceDepth) < 16 {
+				tplBraceDepth = append(tplBraceDepth, braceDepth)
+				braceDepth++
+			}
+			continue
+		}
+
+		// Identifiers
+		if isIdentStart(c) {
+			tokLine := line
+			start := i
+			i++
+			for i < n && isIdentPart(source[i]) {
+				i++
+			}
+			if !emit(tokIdent, source[start:i], tokLine) {
+				break
+			}
+			continue
+		}
+
+		// Numbers
+		if c >= '0' && c <= '9' {
+			tokLine := line
+			start := i
+			i++
+			for i < n && (isASCIIIdentPart(source[i]) || source[i] == '.') {
+				i++
+			}
+			if !emit(tokNumber, source[start:i], tokLine) {
+				break
+			}
+			continue
+		}
+
+		// Multi-char operators
+		tokLine := line
+		if i+2 < n {
+			s3 := source[i : i+3]
+			if s3 == "..." || s3 == "===" || s3 == "!==" {
+				i += 3
+				if !emit(tokPunct, s3, tokLine) {
+					break
+				}
+				continue
+			}
+		}
+		if i+1 < n {
+			s2 := source[i : i+2]
+			switch s2 {
+			case "&&", "||", "==", "!=", "<=", ">=", ":=", "=>", "->", "::", "??", "?.":
+				i += 2
+				if !emit(tokPunct, s2, tokLine) {
+					break
+				}
+				continue
+			}
+		}
+
+		if c == '{' {
+			braceDepth++
+		} else if c == '}' && braceDepth > 0 {
+			braceDepth--
+		}
+
+		i++
+		if !emit(tokPunct, source[i-1:i], tokLine) {
+			break
+		}
+	}
+
+	return tokens
+}
+
+// scanIdentifiers streams every identifier word outside comments and string literals
+// directly to onIdent in strictly linear O(N) time with zero heap allocations.
+func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) {
+	n := len(source)
+	var tplBraceDepth []int
+	braceDepth := 0
+
+	skipToEOL := func(i int) int {
+		for i < n && source[i] != '\n' {
+			i++
+		}
+		return i
+	}
+	skipUntilDelim := func(i int, delim string) int {
+		dLen := len(delim)
+		for i < n {
+			if i+dLen <= n && source[i:i+dLen] == delim {
+				return i + dLen
+			}
+			i++
+		}
+		return n
+	}
+	scanQuoted := func(start int, quote byte, allowEsc, allowMultiline bool) int {
+		i := start + 1
+		for i < n {
+			c := source[i]
+			if c == '\n' && !allowMultiline {
+				return i
+			}
+			if allowEsc && c == '\\' {
+				i += 2
+				if i > n {
+					return n
+				}
+				continue
+			}
+			if c == quote {
+				return i + 1
+			}
+			i++
+		}
+		return n
+	}
+	scanTripleQuoted := func(start int, quote byte) int {
+		i := start + 3
+		for i < n {
+			c := source[i]
+			if c == '\\' {
+				i += 2
+				if i > n {
+					return n
+				}
+				continue
+			}
+			if c == quote && i+2 < n && source[i+1] == quote && source[i+2] == quote {
+				return i + 3
+			}
+			i++
+		}
+		return n
+	}
+	scanTemplateSegment := func(start int) (int, bool) {
+		i := start
+		for i < n {
+			c := source[i]
+			if c == '\\' {
+				i += 2
+				if i > n {
+					return n, false
+				}
+				continue
+			}
+			if c == '$' && i+1 < n && source[i+1] == '{' {
+				return i + 2, true
+			}
+			if c == '`' {
+				return i + 1, false
+			}
+			i++
+		}
+		return n, false
+	}
+
+	for i := 0; i < n; {
+		c := source[i]
+
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			i++
+			continue
+		}
+		if style&lexSlashLine != 0 && c == '/' && i+1 < n && source[i+1] == '/' {
+			i = skipToEOL(i + 2)
+			continue
+		}
+		if style&lexSlashBlock != 0 && c == '/' && i+1 < n && source[i+1] == '*' {
+			i = skipUntilDelim(i+2, "*/")
+			continue
+		}
+		if style&lexHashLine != 0 && c == '#' {
+			i = skipToEOL(i + 1)
+			continue
+		}
+		if style&lexDashLine != 0 && c == '-' && i+1 < n && source[i+1] == '-' {
+			if i+3 < n && source[i+2] == '[' && source[i+3] == '[' {
+				i = skipUntilDelim(i+4, "]]")
+			} else {
+				i = skipToEOL(i + 2)
+			}
+			continue
+		}
+		if style&lexTripleQuote != 0 && (c == '"' || c == '\'') && i+2 < n && source[i+1] == c && source[i+2] == c {
+			i = scanTripleQuoted(i, c)
+			continue
+		}
+		if style&lexDoubleQuote != 0 && c == '"' {
+			i = scanQuoted(i, '"', true, false)
+			continue
+		}
+		if style&lexSingleQuote != 0 && c == '\'' {
+			i = scanQuoted(i, '\'', true, false)
+			continue
+		}
+		if style&lexRustChar != 0 && c == '\'' {
+			if nextI, ok := tryScanRustChar(source, i); ok {
+				i = nextI
+				continue
+			}
+		}
+		if style&lexBacktickRaw != 0 && c == '`' {
+			i = scanQuoted(i, '`', false, true)
+			continue
+		}
+		if style&lexBacktickEsc != 0 && c == '`' {
+			nextI, hasInterp := scanTemplateSegment(i + 1)
+			i = nextI
+			if hasInterp && len(tplBraceDepth) < 16 {
+				tplBraceDepth = append(tplBraceDepth, braceDepth)
+				braceDepth++
+			}
+			continue
+		}
+		if c == '}' && len(tplBraceDepth) > 0 && braceDepth-1 == tplBraceDepth[len(tplBraceDepth)-1] {
+			braceDepth--
+			tplBraceDepth = tplBraceDepth[:len(tplBraceDepth)-1]
+			nextI, hasInterp := scanTemplateSegment(i + 1)
+			i = nextI
+			if hasInterp && len(tplBraceDepth) < 16 {
+				tplBraceDepth = append(tplBraceDepth, braceDepth)
+				braceDepth++
+			}
+			continue
+		}
+		if isASCIIIdentStart(c) {
+			start := i
+			i++
+			for i < n && isASCIIIdentPart(source[i]) {
+				i++
+			}
+			onIdent(source[start:i])
+			continue
+		}
+		if c == '{' {
+			braceDepth++
+		} else if c == '}' && braceDepth > 0 {
+			braceDepth--
+		}
+		i++
+	}
+}
+
+func tryScanRustChar(source string, start int) (int, bool) {
+	n := len(source)
+	if start+2 >= n || source[start] != '\'' {
+		return start, false
+	}
+	if source[start+1] == '\\' {
+		j := start + 2
+		for j < n && j < start+16 && source[j] != '\n' {
+			if source[j] == '\'' {
+				return j + 1, true
+			}
+			j++
+		}
+		return start, false
+	}
+	if source[start+1] == '\'' || source[start+1] == '\n' {
+		return start, false
+	}
+	_, width := utf8.DecodeRuneInString(source[start+1:])
+	if start+1+width < n && source[start+1+width] == '\'' {
+		return start + 1 + width + 1, true
+	}
+	return start, false
+}
+
+// hashIdentFNV1a computes a zero-allocation FNV-1a 64-bit hash over ident bytes.
+func hashIdentFNV1a(ident string) uint64 {
+	const (
+		offset64 uint64 = 14695981039346656037
+		prime64  uint64 = 1099511628211
+	)
+	h := offset64
+	for i := 0; i < len(ident); i++ {
+		h ^= uint64(ident[i])
+		h *= prime64
+	}
+	return h
+}
+
+// extractRedactedSnippet builds a compact, secret-redacted 1-to-3 line snippet.
+func extractRedactedSnippet(lines []string, startLine, endLine int) string {
+	if len(lines) == 0 || startLine <= 0 || startLine > len(lines) {
+		return ""
+	}
+	if endLine < startLine {
+		endLine = startLine
+	}
+	if endLine > len(lines) {
+		endLine = len(lines)
+	}
+	var b strings.Builder
+	collected := 0
+	for ln := startLine; ln <= endLine && collected < 3; ln++ {
+		trimmed := strings.TrimSpace(lines[ln-1])
+		if trimmed == "" {
+			continue
+		}
+		if collected > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(trimmed)
+		collected++
+		if b.Len() >= maxSnippetChars*2 {
+			break
+		}
+	}
+	s := compactSnippet(b.String())
+	return prescreens.RedactSecretsInText(s)
+}
+
+func compactSnippet(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) <= maxSnippetChars {
+		return trimmed
+	}
+	// Truncate on a valid UTF-8 rune boundary.
+	cut := maxSnippetChars - 3
+	for cut > 0 && !utf8.RuneStart(trimmed[cut]) {
+		cut--
+	}
+	return strings.TrimRight(trimmed[:cut], " \t") + "..."
+}
+
+// stripIndentLangLines produces comment/string-sanitized lines (preserving indentation)
+// in a single O(N) pass for Python and GDScript.
+func stripIndentLangLines(source string) []string {
+	n := len(source)
+	var out []string
+	var cur strings.Builder
+	inTriple := byte(0)
+
+	for i := 0; i < n; {
+		c := source[i]
+		if inTriple != 0 {
+			if c == '\n' {
+				out = append(out, cur.String())
+				cur.Reset()
+				i++
+				continue
+			}
+			if c == '\\' && i+1 < n {
+				if source[i+1] == '\n' {
+					out = append(out, cur.String())
+					cur.Reset()
+				}
+				i += 2
+				continue
+			}
+			if c == inTriple && i+2 < n && source[i+1] == inTriple && source[i+2] == inTriple {
+				inTriple = 0
+				cur.WriteString(`""`)
+				i += 3
+				continue
+			}
+			i++
+			continue
+		}
+
+		if c == '\n' {
+			out = append(out, cur.String())
+			cur.Reset()
+			i++
+			continue
+		}
+		if c == '#' {
+			for i < n && source[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if (c == '"' || c == '\'') && i+2 < n && source[i+1] == c && source[i+2] == c {
+			inTriple = c
+			i += 3
+			continue
+		}
+		if c == '"' || c == '\'' {
+			q := c
+			start := i
+			i++
+			for i < n && source[i] != '\n' {
+				if source[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if source[i] == q {
+					i++
+					break
+				}
+				i++
+			}
+			// Encode a compact FNV-1a hex token so distinct string literals stay distinct
+			// for identical_if_else_branch without exposing Python keywords (`if`/`and`/`or`).
+			fmt.Fprintf(&cur, `"%x"`, hashIdentFNV1a(source[start:i]))
+			continue
+		}
+		cur.WriteByte(c)
+		i++
+	}
+	out = append(out, cur.String())
+	return out
+}
+
+func leadingIndentWidth(line string) int {
+	w := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			w++
+		case '\t':
+			w += 4
+		default:
+			return w
+		}
+	}
+	return w
+}

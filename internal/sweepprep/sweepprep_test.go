@@ -22,6 +22,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
@@ -3923,4 +3924,282 @@ func AggregateSeriesValues(series []int, minVal int, maxVal int) int {
 	runGitTest(t, repo, "add", "pkg/reporting/dup.go")
 	runGitTest(t, repo, "commit", "-m", "commit renamed clone")
 	assertDedupSweep("standard", false)
+}
+
+func TestPrepareSweepSimplifyDiffScopeAndBaseline(t *testing.T) {
+	t.Parallel()
+
+	secret := "ghp_" + strings.Repeat("Z9y8X7w6V5", 4)
+	tmp := t.TempDir()
+	home, repo := initProjectRepo(t, tmp, nil)
+
+	// Install strong refactoring & triage skills in home so routing binds cleanly.
+	writeFile(t, filepath.Join(home, ".claude", "skills", "refactor-expert", "SKILL.md"),
+		"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
+	writeFile(t, filepath.Join(home, ".claude", "skills", "triage-expert", "SKILL.md"),
+		"---\nname: agency-reality-checker\ndescription: Reality checker evidence verification QA specialist for independent triage.\n---\n# Reality Checker\n")
+
+	baseCode := `package calc
+
+func BaseAggregate(items []int, low, high int) int {
+	total := 0
+	for _, v := range items {
+		if v >= low && v <= high {
+			total += v
+		}
+	}
+	if total > 500 {
+		total = 500 + (total-500)/2
+	}
+	return total
+}
+`
+	runGitTest(t, repo, "checkout", "main")
+	writeFile(t, filepath.Join(repo, "pkg", "calc", "base.go"), baseCode)
+	runGitTest(t, repo, "add", "pkg/calc/base.go")
+	runGitTest(t, repo, "commit", "-m", "add base calc")
+
+	runGitTest(t, repo, "checkout", "feat/work")
+	runGitTest(t, repo, "merge", "--no-ff", "main", "-m", "sync main")
+
+	featureCode := `package calc
+
+func FeatureAggregate(nums []int, minV, maxV int) int {
+	sum := 0
+	for _, n := range nums {
+		if n >= minV && n <= maxV {
+			sum += n
+		}
+	}
+	if sum > 500 {
+		sum = 500 + (sum-500)/2
+	}
+	return sum
+}
+
+func orphanHelperWithSecret() string {
+	return "` + secret + `"
+}
+
+func deepNest(a int) int {
+	if a > 0 {
+		if a > 1 {
+			if a > 2 {
+				if a > 3 {
+					if a > 4 {
+						return a
+					}
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func redundantFlag(x int) bool {
+	if x > 0 {
+		return true
+	}
+	return false
+}
+`
+	writeFile(t, filepath.Join(repo, "pkg", "calc", "feature.go"), featureCode)
+	runGitTest(t, repo, "add", "pkg/calc/feature.go")
+	runGitTest(t, repo, "commit", "-m", "add feature calc")
+
+	// 1. Diff-scoped --simplify (OwnerCheckinRequired = false)
+	t.Run("diff_scoped_simplify", func(t *testing.T) {
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			Simplify:    true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(simplify diff) failed: %v", err)
+		}
+		if !rep.SimplifyMode || rep.SimplifyScope != simplify.ScopeDiff || rep.OwnerCheckinRequired {
+			t.Errorf("unexpected simplify flags: mode=%v scope=%q checkin=%v", rep.SimplifyMode, rep.SimplifyScope, rep.OwnerCheckinRequired)
+		}
+		if rep.SimplifyReport == nil ||
+			len(rep.SimplifyReport.CloneClusters) == 0 ||
+			len(rep.SimplifyReport.ComplexityHotspots) == 0 ||
+			len(rep.SimplifyReport.UnusedHelperCandidates) == 0 ||
+			len(rep.SimplifyReport.RedundancyPatterns) == 0 {
+			t.Fatalf("expected findings across all 4 detectors, got %+v", rep.SimplifyReport)
+		}
+		if rep.SpecialistRouting == nil || len(rep.SpecialistRouting.Domains) != 2 ||
+			rep.SpecialistRouting.Domains[0].Domain != "refactoring" ||
+			rep.SpecialistRouting.Domains[1].Domain != "triage" {
+			t.Errorf("expected [refactoring, triage] routing, got %+v", rep.SpecialistRouting)
+		}
+		for _, want := range []string{
+			"## Simplification & Deduplication Candidates",
+			"## Lossless Simplification Guardrails",
+			"### Ranked Clone Clusters",
+			"### Structural Complexity Hotspots",
+			"### Zero-Caller Private Helper Candidates",
+			"### Trivial Redundancy Patterns",
+		} {
+			if !strings.Contains(rep.BundleMarkdown, want) {
+				t.Errorf("diff simplify bundle missing %q", want)
+			}
+		}
+		if strings.Contains(rep.BundleMarkdown, secret) || strings.Contains(rep.BundleMarkdown, "Z9y8X7w6V5") {
+			t.Errorf("diff simplify bundle leaked raw secret")
+		}
+		payloadBytes, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(ToJSONPayload): %v", err)
+		}
+		payloadStr := string(payloadBytes)
+		if strings.Contains(payloadStr, secret) || strings.Contains(payloadStr, "Z9y8X7w6V5") {
+			t.Errorf("diff simplify JSON payload leaked raw secret")
+		}
+		for _, wantKey := range []string{`"simplify_mode":true`, `"simplify_scope":"diff"`, `"owner_checkin_required":false`, `"simplify_report":`} {
+			if !strings.Contains(payloadStr, wantKey) {
+				t.Errorf("diff simplify JSON missing %s", wantKey)
+			}
+		}
+	})
+
+	// 2. Scoped --simplify --scope <paths> (OwnerCheckinRequired = true)
+	t.Run("paths_scoped_simplify", func(t *testing.T) {
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			Simplify:    true,
+			ScopePaths:  []string{"pkg/calc"},
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(simplify scope) failed: %v", err)
+		}
+		if !rep.SimplifyMode || rep.SimplifyScope != simplify.ScopePaths || !rep.OwnerCheckinRequired {
+			t.Errorf("unexpected scope simplify metadata: mode=%v scope=%q checkin=%v", rep.SimplifyMode, rep.SimplifyScope, rep.OwnerCheckinRequired)
+		}
+		for _, want := range []string{
+			"# Scoped Simplification & Refactoring Bundle",
+			"**Owner Plan Check-In Required**",
+			"## Scoped File Inventory",
+			"## Simplification & Deduplication Candidates",
+			"## Lossless Simplification Guardrails",
+		} {
+			if !strings.Contains(rep.BundleMarkdown, want) {
+				t.Errorf("scoped simplify bundle missing %q", want)
+			}
+		}
+		if strings.Contains(rep.BundleMarkdown, secret) || strings.Contains(rep.BundleMarkdown, "Z9y8X7w6V5") {
+			t.Errorf("scoped simplify bundle leaked raw secret")
+		}
+		payloadBytes, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(scope ToJSONPayload): %v", err)
+		}
+		if !strings.Contains(string(payloadBytes), `"owner_checkin_required":true`) ||
+			!strings.Contains(string(payloadBytes), `"simplify_scope":"paths"`) ||
+			!strings.Contains(string(payloadBytes), `"pkg/calc"`) {
+			t.Errorf("scoped simplify JSON missing expected fields: %s", string(payloadBytes))
+		}
+		if strings.Contains(string(payloadBytes), secret) {
+			t.Errorf("scoped simplify JSON leaked secret")
+		}
+	})
+
+	// 3. Baseline --simplify --baseline (OwnerCheckinRequired = true)
+	t.Run("baseline_simplify", func(t *testing.T) {
+		rep, err := PrepareBaselineSweep(context.Background(), repo, BaselineOptions{
+			Simplify:    true,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(simplify) failed: %v", err)
+		}
+		if !rep.SimplifyMode || rep.SimplifyScope != simplify.ScopeBaseline || !rep.OwnerCheckinRequired {
+			t.Errorf("unexpected baseline simplify metadata: mode=%v scope=%q checkin=%v", rep.SimplifyMode, rep.SimplifyScope, rep.OwnerCheckinRequired)
+		}
+		if rep.SimplifyReport == nil || len(rep.SimplifyReport.ComplexityHotspots) == 0 {
+			t.Errorf("expected complexity hotspots in baseline simplify report: %+v", rep.SimplifyReport)
+		}
+		if rep.SpecialistRouting == nil || len(rep.SpecialistRouting.Domains) != 2 ||
+			rep.SpecialistRouting.Domains[0].Domain != "refactoring" {
+			t.Errorf("expected top-level refactoring+triage routing in baseline simplify: %+v", rep.SpecialistRouting)
+		}
+		for _, want := range []string{
+			"**Owner Plan Check-In Required**",
+			"## Simplification & Deduplication Candidates",
+			"## Simplification Specialist Bindings",
+			"## Lossless Simplification Guardrails",
+			"## Chunk Dispatch Plan",
+		} {
+			if !strings.Contains(rep.BundleMarkdown, want) {
+				t.Errorf("baseline simplify bundle missing %q", want)
+			}
+		}
+		if strings.Contains(rep.BundleMarkdown, secret) {
+			t.Errorf("baseline simplify bundle leaked secret")
+		}
+		payloadBytes, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(baseline ToJSONPayload): %v", err)
+		}
+		if !strings.Contains(string(payloadBytes), `"simplify_mode":true`) ||
+			!strings.Contains(string(payloadBytes), `"simplify_scope":"baseline"`) ||
+			!strings.Contains(string(payloadBytes), `"owner_checkin_required":true`) {
+			t.Errorf("baseline simplify JSON missing expected fields: %s", string(payloadBytes))
+		}
+	})
+
+	// 4. Fail-closed mutual-exclusion & scope validation errors.
+	t.Run("mutual_exclusion_and_bad_scope_fail_closed", func(t *testing.T) {
+		if _, err := PrepareSweep(context.Background(), repo, SweepOptions{ScopePaths: []string{"pkg/calc"}}); err == nil {
+			t.Errorf("--scope without --simplify must fail closed")
+		}
+		if _, err := PrepareSweep(context.Background(), repo, SweepOptions{Simplify: true, PreCommit: true}); err == nil {
+			t.Errorf("--simplify with --pre-commit must fail closed")
+		}
+		if _, err := PrepareBaselineSweep(context.Background(), repo, BaselineOptions{Simplify: true, ScopePaths: []string{"pkg/calc"}}); err == nil {
+			t.Errorf("--baseline with --scope must fail closed")
+		}
+		if _, err := PrepareSweep(context.Background(), repo, SweepOptions{Simplify: true, ScopePaths: []string{"../escape"}, HomeDir: home, DiskUsageFn: ampleDisk}); err == nil {
+			t.Errorf("traversal --scope must fail closed")
+		}
+		if _, err := PrepareSweep(context.Background(), repo, SweepOptions{Simplify: true, ScopePaths: []string{"pkg/missing.go"}, HomeDir: home, DiskUsageFn: ampleDisk}); err == nil {
+			t.Errorf("nonexistent --scope must fail closed")
+		}
+	})
+
+	// 5. ModeExcluded fails closed before touching repo/git/scope paths.
+	t.Run("mode_excluded_fails_closed", func(t *testing.T) {
+		exclHome := t.TempDir()
+		exclDir := t.TempDir()
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ucOpts := config.DefaultUserConfigInitOptions()
+		ucOpts.ExcludePaths = []string{exclDir}
+		ucOpts.Force = true
+		if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+			t.Fatal(err)
+		}
+		for _, fn := range []func() error{
+			func() error {
+				_, e := PrepareSweep(context.Background(), exclDir, SweepOptions{Simplify: true, HomeDir: exclHome})
+				return e
+			},
+			func() error {
+				_, e := PrepareSweep(context.Background(), exclDir, SweepOptions{Simplify: true, ScopePaths: []string{"nonexistent"}, HomeDir: exclHome})
+				return e
+			},
+			func() error {
+				_, e := PrepareBaselineSweep(context.Background(), exclDir, BaselineOptions{Simplify: true, HomeDir: exclHome})
+				return e
+			},
+		} {
+			err := fn()
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), "excluded") {
+				t.Errorf("ModeExcluded expected excluded error, got %v", err)
+			}
+		}
+	})
 }
