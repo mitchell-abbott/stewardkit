@@ -98,13 +98,13 @@ Run local verification commands before committing DevOps, CI, release-tool, or i
 
 - **Go Module, Vet & 6-Target Cross-Build Parity**:
   ```bash
+  set -euo pipefail
   go mod verify
   go vet ./...
-  for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
-    goos="${target%/*}"; goarch="${target#*/}"
+  for pair in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+    goos="${pair%/*}"; goarch="${pair#*/}"
     CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go vet ./...
-    CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -o "/tmp/stewardkit-${goos}-${goarch}" ./cmd/stewardkit
-    rm -f "/tmp/stewardkit-${goos}-${goarch}"
+    CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -o /dev/null ./cmd/stewardkit
   done
   ```
 - **Targeted DevOps Tooling & CI Scaffolder Tests**:
@@ -124,10 +124,13 @@ Run local verification commands before committing DevOps, CI, release-tool, or i
   (On PowerShell / Windows hosts, validate `install.ps1` with `-DryRun -Version v1.1.0` and PowerShell parser syntax checks.)
 - **Dogfood Static Binary & Outside-Repo Smoke Gates** (mirroring `.github/workflows/ci.yml`):
   ```bash
-  CGO_ENABLED=0 go build -trimpath -o "${TMPDIR:-/tmp}/stewardkit-dev" ./cmd/stewardkit
-  "${TMPDIR:-/tmp}/stewardkit-dev" check-tests --json
-  "${TMPDIR:-/tmp}/stewardkit-dev" sync --check --json
-  "${TMPDIR:-/tmp}/stewardkit-dev" doctor --allow-missing-specialists --json
+  set -euo pipefail
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' EXIT
+  CGO_ENABLED=0 go build -trimpath -o "$tmpdir/stewardkit-dev" ./cmd/stewardkit
+  "$tmpdir/stewardkit-dev" check-tests --json
+  "$tmpdir/stewardkit-dev" sync --check --json
+  "$tmpdir/stewardkit-dev" doctor --allow-missing-specialists --json
   ```
   Also verify outside-repo Global Mode behavior (`env -u STEWARDKIT_ROOT "$BIN" config --home <tmp> --json` and `install-global --dry-run --home <tmp> --json`) from a temporary directory outside the checkout, then clean up temporary files.
 - **Release Dry-Run Validation**:

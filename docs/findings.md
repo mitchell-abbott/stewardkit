@@ -11,6 +11,15 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Branch setup & repo-stored showcase specialists (`9ddd2b4`, Dec 15, 2026, 7:44 PM CST):** Branched `chore/repo-tailored-specialists` from `release/next` (`9ddd2b4`), archived merged `feat/v1-1-tailor-docs-skills` (PR #184, `6bd461d`) and `release/v1.1.0` (`9ddd2b4`) into `## Completed Branches`, switched `.stewardkit.toml` to `storage = "repo"` with 10 live-validated showcase specialists under `.stewardkit/specialists/`, and added the `README.md` pointer to `.stewardkit/specialists/`.
+- **Round 1 frozen review & fixes (`d3835dc`, Dec 15, 2026, 8:10 PM CST):** Recorded all four kept Round 1 findings (`SEC-R1-1`, `CR-R1-1`, `CR-R1-2`, `CR-R1-3`) as `Fixed` and logged two confirmed non-blocking nits (`docs/nits/security.md`, `docs/nits/docs.md`).
+
+| ID | Triage | Bar | Status | Summary |
+| --- | --- | --- | --- | --- |
+| `SEC-R1-1` | Keep (Medium) | Security | Fixed | Predictable /tmp binary build and execution in .stewardkit/specialists/devops/SKILL.md (CWE-377/CWE-367/CWE-59); replaced cross-build temp path with -o /dev/null and dogfood exec path with set -euo pipefail, mktemp -d, and trap 'rm -rf "$tmpdir"' EXIT, re-validated via skills validate --strict-fingerprint. |
+| `CR-R1-1` | Keep (Medium) | Docs | Fixed | .stewardkit/specialists/documentation/SKILL.md hardcoded US Central Time for [stewardkit.docs].timezone = "local"; updated to describe dynamic host IANA timezone resolution ($TZ or /etc/localtime via time/tzdata, fallback "UTC"). |
+| `CR-R1-2` | Keep (Medium) | Docs | Fixed | .stewardkit/specialists/performance-audit/SKILL.md included a concrete test input figure for nested f-strings under bar.no_test_figures_in_docs = true; replaced with qualitative wording (deeply nested f-strings). |
+| `CR-R1-3` | Keep (Low) | Docs | Fixed | Nonexistent Python-era ALL_CAPS constants in .stewardkit/specialists/documentation/SKILL.md (ANTIGRAVITY_MAX_RULE_BYTES) and sibling .stewardkit/specialists/triage/SKILL.md (internal/perfspecs citing LANGUAGE_PERF_SPECS, EXTRA_SURFACE_PERF_SPECS); replaced with real Go symbols harnesses.AntigravityMaxRuleBytes and perfspecs.LanguagePerfSpecList / perfspecs.LanguagePerfSpecs, perfspecs.ExtraSurfacePerfSpecs. |
+
 
 ## Completed Branches
 
