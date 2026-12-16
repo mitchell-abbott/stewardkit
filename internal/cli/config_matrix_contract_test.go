@@ -2992,3 +2992,195 @@ installed_stale_days = 90
 		t.Errorf("second backfill expected unchanged: %+v", bf2)
 	}
 }
+
+// TestConfigMatrixDedupPrescreenProfilesFlagsAndExcludedMode pins Stage 2
+// dedup_prescreen matrix parity across light/standard/strict profiles,
+// --no-prescreens, and ModeExcluded fail-closed behavior across check-bar,
+// sweep-prep, and check-delivery.
+func TestConfigMatrixDedupPrescreenProfilesFlagsAndExcludedMode(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origCode := `package calc
+
+func ApplyTierPricing(values []int, discount int, taxPct int) int {
+	total := 0
+	for _, val := range values {
+		if val > 0 {
+			total += val
+		}
+	}
+	if discount > 0 && discount < 100 {
+		total = total - (total*discount)/100
+	}
+	tax := (total * taxPct) / 100
+	return total + tax
+}
+`
+	cloneCode := `package billing
+
+func ComputeTierCharge(costs []int, rebate int, levyPct int) int {
+	running := 0
+	for _, cost := range costs {
+		if cost > 0 {
+			running += cost
+		}
+	}
+	if rebate > 0 && rebate < 100 {
+		running = running - (running*rebate)/100
+	}
+	levy := (running * levyPct) / 100
+	return running + levy
+}
+`
+
+	setupProfileRepo := func(name, profile string) string {
+		repo := filepath.Join(tmpDir, name)
+		if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+			Profile:               omcStrPtr(profile),
+			DefaultBranch:         omcStrPtr("main"),
+			RequireTestsDocParity: omcBoolPtr(false),
+			MinFreeDiskGB:         omcFloatPtr(0.0),
+			ScaffoldDocs:          true,
+		}); err != nil {
+			t.Fatalf("InitRepo(%s) failed: %v", profile, err)
+		}
+		writeFixtureFile(t, repo, "pkg/calc/base.go", origCode)
+		cmInitGitRepo(t, repo, "main", true)
+		runGitFixture(t, repo, "checkout", "-b", "feat/dedup-"+profile)
+		writeFixtureFile(t, repo, "pkg/billing/clone.go", cloneCode)
+		runGitFixture(t, repo, "add", "-A")
+		runGitFixture(t, repo, "commit", "-m", "add renamed clone")
+		return repo
+	}
+
+	// 1. Profile matrix: light skips dedup_prescreen; standard & strict run it as advisory WARN (never FAIL, never perf escalation).
+	for _, tc := range []struct {
+		profile    string
+		wantStatus string
+		wantDetail string
+	}{
+		{"light", checks.StatusPass, "simplify.dedup_prescreen = false"},
+		{"standard", checks.StatusWarn, "advisory duplication warning"},
+		{"strict", checks.StatusWarn, "advisory duplication warning"},
+	} {
+		repo := setupProfileRepo("dedup_"+tc.profile, tc.profile)
+
+		barRep, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar(%s) failed: %v", tc.profile, err)
+		}
+		if !barRep.OK {
+			t.Errorf("check-bar(%s) OK=false, want true: checks=%+v", tc.profile, barRep.Checks)
+		}
+		barDedup := cmFindCheck(t, barRep.Checks, "dedup_prescreen")
+		if barDedup.Status != tc.wantStatus || !strings.Contains(barDedup.Detail, tc.wantDetail) {
+			t.Errorf("check-bar(%s) dedup_prescreen = %+v, want %s containing %q", tc.profile, barDedup, tc.wantStatus, tc.wantDetail)
+		}
+
+		sweepRep, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+			IncludeSkills: sweepprep.Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(%s) failed: %v", tc.profile, err)
+		}
+		if !sweepRep.OK {
+			t.Errorf("sweep-prep(%s) OK=false, want true: checks=%+v", tc.profile, sweepRep.Checks)
+		}
+		if sweepRep.PerformanceAuditRequired {
+			t.Errorf("sweep-prep(%s) dedup_prescreen must NOT trigger PerformanceAuditRequired", tc.profile)
+		}
+		sweepDedup := cmFindCheck(t, sweepRep.Checks, "dedup_prescreen")
+		if sweepDedup.Status != tc.wantStatus || !strings.Contains(sweepDedup.Detail, tc.wantDetail) {
+			t.Errorf("sweep-prep(%s) dedup_prescreen = %+v, want %s containing %q", tc.profile, sweepDedup, tc.wantStatus, tc.wantDetail)
+		}
+
+		delivRep, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+			SkipCI:      true,
+			HomeDir:     home,
+			DiskUsageFn: cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(%s) failed: %v", tc.profile, err)
+		}
+		if !delivRep.OK {
+			t.Errorf("check-delivery(%s) OK=false, want true: checks=%+v", tc.profile, delivRep.Checks)
+		}
+		delivDedup := cmFindCheck(t, delivRep.Checks, "dedup_prescreen")
+		if delivDedup.Status != tc.wantStatus || !strings.Contains(delivDedup.Detail, tc.wantDetail) {
+			t.Errorf("check-delivery(%s) dedup_prescreen = %+v, want %s containing %q", tc.profile, delivDedup, tc.wantStatus, tc.wantDetail)
+		}
+
+		// --no-prescreens omits dedup_prescreen via CLI (check-bar, sweep-prep, sweep-prep --pre-commit)
+		// and via DeliveryOptions.NoPrescreens for CheckDelivery.
+		if tc.profile == "standard" {
+			for _, cliCase := range [][]string{
+				{"check-bar", repo, "--no-prescreens", "--home", home, "--json"},
+				{"sweep-prep", repo, "--no-prescreens", "--no-skills", "--home", home, "--json"},
+				{"sweep-prep", repo, "--pre-commit", "--no-prescreens", "--no-skills", "--home", home, "--json"},
+			} {
+				code, out, errOut := runCLI(t, nil, cliCase...)
+				if code != 0 {
+					t.Fatalf("CLI %v failed (%d): %s %s", cliCase, code, out, errOut)
+				}
+				if strings.Contains(out, `"dedup_prescreen"`) {
+					t.Errorf("CLI %v must omit dedup_prescreen under --no-prescreens: %s", cliCase, out)
+				}
+			}
+			delivNoPs, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+				SkipCI:       true,
+				NoPrescreens: true,
+				HomeDir:      home,
+				DiskUsageFn:  cmAmpleDisk,
+			})
+			if err != nil || !delivNoPs.OK {
+				t.Fatalf("CheckDelivery(NoPrescreens=true) failed: err=%v ok=%v", err, delivNoPs != nil && delivNoPs.OK)
+			}
+			for _, c := range delivNoPs.Checks {
+				if c.Name == "dedup_prescreen" {
+					t.Errorf("CheckDelivery(NoPrescreens=true) must omit dedup_prescreen: %+v", delivNoPs.Checks)
+				}
+			}
+		}
+	}
+
+	// 2. ModeExcluded fails closed across check-bar, sweep-prep (standard & --pre-commit), and check-delivery.
+	exclHome := filepath.Join(tmpDir, "dedup_excl_home")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclRepo := filepath.Join(tmpDir, "dedup_excl_repo")
+	writeFixtureFile(t, exclRepo, "pkg/calc/base.go", origCode)
+	cmInitGitRepo(t, exclRepo, "main", true)
+
+	exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclOpts := config.DefaultUserConfigInitOptions()
+	exclOpts.ExcludePaths = []string{exclRepo}
+	exclOpts.Force = true
+	if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, cliCase := range [][]string{
+		{"check-bar", exclRepo, "--home", exclHome, "--json"},
+		{"sweep-prep", exclRepo, "--home", exclHome, "--json"},
+		{"sweep-prep", exclRepo, "--pre-commit", "--home", exclHome, "--json"},
+		{"check-delivery", exclRepo, "--skip-ci", "--home", exclHome, "--json"},
+	} {
+		code, out, _ := runCLI(t, nil, cliCase...)
+		if code != 1 || !strings.Contains(strings.ToLower(out), "excluded") {
+			t.Errorf("ModeExcluded CLI %v expected exit 1 with 'excluded', got code=%d out=%q", cliCase, code, out)
+		}
+	}
+}

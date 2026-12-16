@@ -6,8 +6,8 @@
 //     repository Markdown docs instead of testing application behavior.
 //  3. no_test_figures_in_docs: zero concrete test figures leaked into docs.tests
 //     prose when bar.no_test_figures_in_docs = true.
-//  4. Folded static pre-screens: secret_scan, python_compat, and advisory
-//     perf_prescreen (when enabled).
+//  4. Folded static pre-screens: secret_scan, python_compat, advisory
+//     perf_prescreen, and advisory dedup_prescreen (when enabled).
 package checkbar
 
 import (
@@ -90,7 +90,7 @@ func (r *CheckBarReport) ToDict() map[string]any {
 		checksOut = append(checksOut, map[string]any{
 			"name":   c.Name,
 			"status": c.Status,
-			"detail": c.Detail,
+			"detail": prescreens.RedactSecretsInText(c.Detail),
 		})
 	}
 
@@ -2797,6 +2797,11 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 				CaseInsensitiveSubpath: gitInputs.caseInsensitive,
 				ExemptPatterns:         gitInputs.exemptPatterns,
 				EnablePerfPrescreen:    prescreens.Bool(cfg.Bar.PerformanceAudit),
+				EnableDedupPrescreen:   prescreens.Bool(cfg.Simplify.DedupPrescreen),
+				DedupMinLines:          cfg.Simplify.MinLines,
+				DedupTestMinLines:      cfg.Simplify.TestMinLines,
+				DedupMinTokens:         cfg.Simplify.MinTokens,
+				DedupIgnoreGlobs:       cfg.Simplify.IgnoreGlobs,
 			})
 			checkList = append(checkList, psReport.Checks...)
 			prescreenFindings = psReport.Findings

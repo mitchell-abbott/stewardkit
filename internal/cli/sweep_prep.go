@@ -441,7 +441,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().StringArrayVar(&grepPatterns, "grep", nil, "Bundle fixed-string repo-wide git grep results for this pattern (repeatable).")
 	cmd.Flags().BoolVar(&noAutoRefs, "no-auto-refs", false, "Disable automatic changed-symbol reference lookups in the handoff bundle.")
 	cmd.Flags().BoolVar(&noSkills, "no-skills", false, "Skip embedded specialist skill routing in the handoff bundle.")
-	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen).")
+	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen, dedup_prescreen).")
 	cmd.Flags().BoolVar(&runTests, "run-tests", false, "Opt-in execution of configured [stewardkit.tests].command (or --test-cmd) and capture output.")
 	cmd.Flags().StringVar(&testCmdFlag, "test-cmd", "", "Explicit test command to run when --run-tests is set (overrides [stewardkit.tests].command).")
 	cmd.Flags().IntVar(&testTimeout, "test-timeout", 300, "Timeout in seconds for --run-tests execution (default: 300).")

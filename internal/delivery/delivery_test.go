@@ -182,6 +182,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		"secret_scan",
 		"python_compat",
 		"perf_prescreen",
+		"dedup_prescreen",
 		"disk_space",
 		"ci_checks",
 	}
@@ -1711,4 +1712,119 @@ func TestCheckDelivery_UntrackedProtectedFilesAndSharedDiff(t *testing.T) {
 	if bnShared["secret_scan"].Status != checks.StatusFail {
 		t.Fatalf("expected secret_scan FAIL from shared diff, got %+v", bnShared["secret_scan"])
 	}
+}
+
+func TestCheckDeliveryDedupPrescreenAdvisoryNonBlocking(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home, repo := setupDeliveryRepo(t, "direct-merge", "main")
+
+	basePy := `def normalize_entries(records, min_score, max_score):
+    accepted = []
+    for entry in records:
+        if entry >= min_score and entry <= max_score:
+            accepted.append(entry * 2)
+    if len(accepted) > 10:
+        accepted = accepted[:10]
+    total = sum(accepted)
+    return total, accepted
+`
+	writeTestFile(t, filepath.Join(repo, "src", "base_calc.py"), basePy)
+	runGitTest(t, repo, "add", "src/base_calc.py")
+	runGitTest(t, repo, "commit", "-m", "add base_calc on main")
+
+	runGitTest(t, repo, "checkout", "-b", "feat/dedup-delivery")
+	clonePy := `def filter_scores(items, low_bound, high_bound):
+    kept = []
+    for score in items:
+        if score >= low_bound and score <= high_bound:
+            kept.append(score * 2)
+    if len(kept) > 10:
+        kept = kept[:10]
+    amount = sum(kept)
+    return amount, kept
+`
+	writeTestFile(t, filepath.Join(repo, "src", "clone_calc.py"), clonePy)
+	runGitTest(t, repo, "add", "src/clone_calc.py")
+	runGitTest(t, repo, "commit", "-m", "add cloned python helper")
+
+	// 1. dedup_prescreen emits WARN while CheckDelivery remains strictly OK=true (non-blocking).
+	rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(dedup) failed: %v", err)
+	}
+	if !rep.OK {
+		t.Fatalf("advisory dedup_prescreen WARN must NEVER block delivery: checks=%+v", rep.Checks)
+	}
+	bn := checksByName(rep.Checks)
+	if bn["dedup_prescreen"].Status != checks.StatusWarn {
+		t.Errorf("expected dedup_prescreen WARN, got %+v", bn["dedup_prescreen"])
+	}
+	foundDedup := false
+	for _, f := range rep.PrescreenFindings {
+		if f.Category == prescreens.CategoryDedup && f.Path == "src/clone_calc.py" {
+			foundDedup = true
+			break
+		}
+	}
+	if !foundDedup {
+		t.Errorf("expected dedup finding for src/clone_calc.py, got %+v", rep.PrescreenFindings)
+	}
+
+	// 2. NoPrescreens=true omits dedup_prescreen cleanly.
+	noPsRep, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:       true,
+		NoPrescreens: true,
+		HomeDir:      home,
+		DiskUsageFn:  ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(--no-prescreens) failed: %v", err)
+	}
+	if !noPsRep.OK {
+		t.Fatalf("expected OK=true with NoPrescreens=true: checks=%+v", noPsRep.Checks)
+	}
+	if _, exists := checksByName(noPsRep.Checks)["dedup_prescreen"]; exists {
+		t.Errorf("dedup_prescreen must be omitted when NoPrescreens=true")
+	}
+
+	// 3. ToJSONPayload and ToDict redact secrets in Checks[].Detail and PrescreenFindings[].Summary.
+	t.Run("to_json_payload_and_dict_redact_secret_in_detail_and_summary", func(t *testing.T) {
+		tok := "ghp_" + strings.Repeat("D3lIv5eC", 4) + "WXYZ"
+		line := 9
+		synthetic := &DeliveryCheckReport{
+			OK:   true,
+			Mode: "project",
+			Checks: []checks.CheckResult{{
+				Name:   "dedup_prescreen",
+				Status: checks.StatusWarn,
+				Detail: "1 advisory duplication warning(s) (e.g., src/peer_" + tok + ".py:9 [dedup_type1_exact])",
+			}},
+			PrescreenFindings: []prescreens.PrescreenFinding{{
+				Category: prescreens.CategoryDedup,
+				RuleID:   prescreens.DedupRuleType1Exact,
+				Severity: prescreens.SeverityWarn,
+				Path:     "src/clone.py",
+				Line:     &line,
+				Summary:  "Type-1 exact duplicate also at src/peer_" + tok + ".py:9-20",
+				Snippet:  `tok = "` + tok + `"`,
+			}},
+		}
+		payload := synthetic.ToJSONPayload()
+		if strings.Contains(payload.Checks[0].Detail, tok) {
+			t.Fatalf("ToJSONPayload leaked secret in check detail: %q", payload.Checks[0].Detail)
+		}
+		if strings.Contains(payload.PrescreenFindings[0].Summary, tok) {
+			t.Fatalf("ToJSONPayload leaked secret in finding summary: %q", payload.PrescreenFindings[0].Summary)
+		}
+		dict := synthetic.ToDict()
+		dictChecks := dict["checks"].([]map[string]any)
+		if det, _ := dictChecks[0]["detail"].(string); strings.Contains(det, tok) {
+			t.Fatalf("ToDict leaked secret in check detail: %q", det)
+		}
+	})
 }

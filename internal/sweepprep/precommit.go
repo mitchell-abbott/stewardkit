@@ -1197,20 +1197,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	perfPrescreenFindings := []prescreens.PrescreenFinding{}
 	if !opts.SkipChecks && includePrescreens && !zeroChangeExit {
-		changedPaths := make([]string, 0, len(reviewableFiles))
-		for _, cf := range reviewableFiles {
-			if cf.Path != "" {
-				changedPaths = append(changedPaths, cf.Path)
-			}
-		}
-		psReport := prescreens.RunStaticPrescreens(root, prescreens.Options{
-			DiffText:               rawDiffText,
-			ChangedPaths:           changedPaths,
-			RepoSubpath:            repoSubpath,
-			CaseInsensitiveSubpath: caseInsensitive,
-			ExemptPatterns:         exemptPatterns,
-			EnablePerfPrescreen:    prescreens.Bool(performanceAuditEnabled),
-		})
+		psReport := runSweepPrescreens(root, rawDiffText, reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg)
 		prescreenFindings = psReport.Findings
 		perfPrescreenFindings = psReport.PerfFindings
 		checkList = append(checkList, psReport.Checks...)
