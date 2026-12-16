@@ -48,7 +48,7 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
    - Keep project-specific unmanaged rules in **one canonical file** (`AGENTS.md`) and point secondary harness files to it rather than duplicating prose.
 
 5. **Embedded Asset & Dual-Native Manifest Parity (`embed.go`, `embed_test.go`):**
-   - `embed.go` embeds `skills`, `rules/AGENTS.md`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` into `KitAssets` (`embed.FS`). Any new bundled skill or manifest asset MUST be covered by the `//go:embed` directive in `embed.go` and verified in `embed_test.go` (`TestKitAssetsEmbedded`).
+   - `embed.go` embeds `skills`, `rules/AGENTS.md`, `assets/logo.svg`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` into `KitAssets` (`embed.FS`). Any new bundled skill, logo, or manifest asset MUST be covered by the `//go:embed` directive in `embed.go` and verified in `embed_test.go` (`TestKitAssetsEmbedded`).
    - Keep Antigravity `plugin.json` restricted to `harnesses.AntigravityPluginAllowedKeys` with at most `harnesses.AntigravityMaxSuggestedPrompts` (`3`) entries, and keep `.claude-plugin/plugin.json` compliant with `harnesses.ClaudePluginRequiredKeys` and version-aligned across both manifests.
 
 6. **Tailored Specialist Contract (`internal/skills/blueprints.go`, `internal/skills/validate.go`):**
@@ -89,7 +89,7 @@ Verify every edit to bundled skills, standing rules, managed templates, blueprin
   - Run `go test ./internal/templates/... ./internal/markers/... ./internal/harnesses/...` to verify `TestRenderedRulesBlockByteExactParityAndConfigPointers` (size cap under 3.5 KB, `harnesses.AntigravityMaxRuleBytes` bound, required generic config-key pointers, Copilot `applyTo:` frontmatter sync, and managed-block byte-preservation outside markers).
   - Whenever intentionally updating `rulesBlockTemplate`, update the pinned byte-exact assertions in `internal/templates/templates_test.go`, run `stewardkit sync`, and verify `stewardkit sync --check` reports zero drift across all synced harness files.
 - **Embedded Asset & Plugin Manifest Tests:**
-  - Run `go test .` to execute `TestKitAssetsEmbedded` in `embed_test.go`, confirming `skills/steward-*/SKILL.md`, `rules/AGENTS.md`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` are embedded, non-empty, and valid JSON.
+  - Run `go test .` to execute `TestKitAssetsEmbedded` in `embed_test.go`, confirming `skills/steward-*/SKILL.md`, `rules/AGENTS.md`, `assets/logo.svg`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` are embedded, non-empty, valid JSON (for manifests), and safe SVG (for `assets/logo.svg`).
 - **Skill Tailoring, Sanitization, Routing, & Gate A–E Validation Tests:**
   - Run `go test ./internal/skills/...` to cover `skills_test.go`, `tailor_test.go`, `tailor_routing_test.go`, `validate_test.go`, and Unix symlink/containment tests.
   - Validate any authored or modified tailored specialist `SKILL.md` directly via CLI (must pass all 5 gates with 0 errors and 0 warnings):
