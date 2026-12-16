@@ -716,7 +716,10 @@ func TestSkillsTailorRound2CLIRegressions(t *testing.T) {
 
 	// S5-F3: Hermetic --home isolation (WITHOUT --cache-dir) across tailor-brief, validate, promote, and cache.
 	t.Run("s5_f3_hermetic_home_isolation_without_cache_dir", func(t *testing.T) {
-		ambientHome := t.TempDir()
+		ambientHome := filepath.Join(t.TempDir(), "ambient-home-sentinel")
+		if err := os.MkdirAll(ambientHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
 		ambientCfg := filepath.Join(ambientHome, ".config")
 		ambientCache := filepath.Join(ambientHome, ".cache")
 		for _, d := range []string{ambientCfg, ambientCache} {
@@ -759,7 +762,10 @@ func TestSkillsTailorRound2CLIRegressions(t *testing.T) {
 		}
 
 		// Clean sandbox --home with a valid cached skill (NO --cache-dir flag passed to any CLI command!).
-		sandboxHome := t.TempDir()
+		sandboxHome := filepath.Join(t.TempDir(), "sandbox-home-sentinel")
+		if err := os.MkdirAll(sandboxHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
 		sandboxSkillPath, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
 			RepoRoot:        projRepo,
 			Config:          projCfg,
@@ -773,8 +779,8 @@ func TestSkillsTailorRound2CLIRegressions(t *testing.T) {
 		// 1. tailor-brief --home <sandbox> ignores ambient excluded config and targets sandboxHome cache.
 		if code, out, errOut := runCLI(t, nil, "skills", "tailor-brief", "--domain", "backend", "--repo", projRepo, "--home", sandboxHome, "--json"); code != 0 {
 			t.Fatalf("tailor-brief --home failed (%d): out=%s err=%s", code, out, errOut)
-		} else if !strings.Contains(out, filepath.Base(sandboxHome)) {
-			t.Errorf("tailor-brief --home did not target sandboxHome: %s", out)
+		} else if !strings.Contains(out, filepath.Base(sandboxHome)) || strings.Contains(out, filepath.Base(ambientHome)) {
+			t.Errorf("tailor-brief --home did not isolate sandboxHome: %s", out)
 		}
 
 		// 2. validate on globalRepo FAILS with projectless.exclude_paths when --home is omitted,
