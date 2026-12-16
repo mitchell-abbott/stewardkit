@@ -99,35 +99,33 @@ func validateScopeTargetsInRoot(rootHandle *os.Root, rawPaths []string) ([]valid
 		}
 
 		// Reject `..` across both POSIX and Windows separators before any cleaning.
-		rawParts := splitScopeSegments(raw)
-		var cleanParts []string
-		for _, seg := range rawParts {
+		for _, seg := range splitScopeSegments(raw) {
 			if seg == ".." {
 				return nil, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q: parent traversal ('..') is not allowed", raw)}
 			}
-			if seg == "" || seg == "." {
-				continue
+		}
+
+		// Compute OS-aware clean segments BEFORE checking for repo root (`.`) so
+		// POSIX `.\.` and `.\` (where `\` is a literal filename character) never collapse to `.`.
+		var cleanParts []string
+		if runtime.GOOS == "windows" {
+			for _, seg := range splitScopeSegments(raw) {
+				if seg == "" || seg == "." {
+					continue
+				}
+				cleanParts = append(cleanParts, seg)
 			}
-			cleanParts = append(cleanParts, seg)
+		} else {
+			cleanParts = splitPOSIXScopeSegments(raw)
 		}
 
 		var relPath string
 		var isDir bool
 		if len(cleanParts) == 0 {
-			// Refers to repository root (e.g. `.` or `./`).
+			// Refers to repository root (e.g. `.` or `./` on POSIX, or `.\` on Windows).
 			relPath = "."
 			isDir = true
 		} else {
-			if runtime.GOOS != "windows" && strings.ContainsRune(raw, '\\') {
-				// On POSIX, backslashes are literal filename chars, not path separators;
-				// verify exact segments without turning backslashes into `/` traversal.
-				cleanParts = splitPOSIXScopeSegments(raw)
-				for _, seg := range cleanParts {
-					if seg == ".." {
-						return nil, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q: parent traversal ('..') is not allowed", raw)}
-					}
-				}
-			}
 			var verr error
 			isDir, verr = verifyTargetInOpenRoot(rootHandle, cleanParts, raw)
 			if verr != nil {
@@ -582,7 +580,7 @@ func loadVerifiedFilePathInRoot(
 	normExempt []string,
 	ignoreMatcher *gitutil.BlockedGlobMatcher,
 ) (loadedSourceFile, bool) {
-	norm := path.Clean(strings.ReplaceAll(relPath, `\`, "/"))
+	norm := path.Clean(normalizeRelPathForOS(relPath))
 	if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") {
 		return loadedSourceFile{}, false
 	}
@@ -609,6 +607,63 @@ func loadVerifiedFilePathInRoot(
 		return loadedSourceFile{}, false
 	}
 	return loadSourceFileInRoot(dirRoot, baseName, norm, linfo, state, normExempt, ignoreMatcher)
+}
+
+func readVerifiedFileLinesInRoot(rootHandle *os.Root, relPath string) ([]string, bool) {
+	norm := path.Clean(normalizeRelPathForOS(relPath))
+	if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") {
+		return nil, false
+	}
+	parts := strings.Split(norm, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, false
+		}
+	}
+	dirRoot := rootHandle
+	baseName := parts[len(parts)-1]
+	if len(parts) > 1 {
+		subRoot, err := openVerifiedSubdirRoot(rootHandle, strings.Join(parts[:len(parts)-1], "/"))
+		if err != nil || subRoot == nil {
+			return nil, false
+		}
+		defer subRoot.Close()
+		dirRoot = subRoot
+	}
+	content, err := fsutil.ReadRegularUTF8InOpenRoot(dirRoot, baseName, norm, maxFileBytes)
+	if err != nil || strings.IndexByte(content, 0) >= 0 {
+		return nil, false
+	}
+	return strings.Split(normalizeLineEndings(content), "\n"), true
+}
+
+func populateUnusedHelperSnippets(rootHandle *os.Root, candidates []UnusedHelperCandidate) {
+	if rootHandle == nil || len(candidates) == 0 {
+		return
+	}
+	lineCache := make(map[string][]string, len(candidates))
+	for i := range candidates {
+		p := candidates[i].Path
+		lines, cached := lineCache[p]
+		if !cached {
+			if loaded, ok := readVerifiedFileLinesInRoot(rootHandle, p); ok {
+				lines = loaded
+			}
+			lineCache[p] = lines
+		}
+		if len(lines) > 0 {
+			candidates[i].Snippet = extractRedactedSnippet(lines, candidates[i].Line, candidates[i].Line)
+		}
+	}
+}
+
+func hasRootScopeTarget(targets []validatedScopeTarget) bool {
+	for _, t := range targets {
+		if t.relPath == "." {
+			return true
+		}
+	}
+	return false
 }
 
 // Analyze executes all 4 deterministic Tier 2 simplification detectors over repoRoot
@@ -659,7 +714,7 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 	case ScopeDiff:
 		seen := make(map[string]bool, len(opts.ScopePaths))
 		for _, p := range opts.ScopePaths {
-			norm := path.Clean(strings.ReplaceAll(p, `\`, "/"))
+			norm := path.Clean(normalizeRelPathForOS(p))
 			if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") {
 				continue
 			}
@@ -688,7 +743,9 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 		return report, nil
 	}
 
-	state := newWalkBudgetState(opts.CaseInsensitive || runtime.GOOS == "windows")
+	caseInsensitive := opts.CaseInsensitive || runtime.GOOS == "windows"
+	coversWholeRepo := scopeKind == ScopeBaseline || hasRootScopeTarget(validatedTargets)
+	state := newWalkBudgetState(caseInsensitive)
 
 	var (
 		hotspots       []ComplexityHotspot
@@ -699,16 +756,18 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 	)
 
 	// Identifier counting state for Detector 3 Pass 2.
-	// For ScopeDiff/ScopePaths: count only candidate symbols after Pass 1 finishes.
-	// For ScopeBaseline: stream FNV-1a hashes during Pass 1 to avoid re-reading all repo files;
-	// fall back to a targeted second streaming walk only if the 250k unique-hash cap is reached.
+	// For ScopeBaseline and `--scope .` (coversWholeRepo): stream FNV-1a hashes during the
+	// single unified repo walk; fall back to a targeted counting walk only if the 250k unique-hash
+	// cap is reached. For ScopeDiff/subset ScopePaths: count only candidate symbols during the
+	// unified repo dedup walk.
 	var (
 		baselineIdentHashes   map[uint64]uint8
 		baselineHashOverflow  bool
 		candidateSymbolCounts map[string]int
 		totalRepoFilesScanned int
+		unusedCandidates      []UnusedHelperCandidate
 	)
-	if scopeKind == ScopeBaseline {
+	if coversWholeRepo {
 		baselineIdentHashes = make(map[uint64]uint8, 4096)
 	}
 
@@ -726,24 +785,30 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 			tokens = tokenizeFile(sf.content, sf.spec.style)
 		}
 
-		// Detector 2: Structural Complexity Hotspots
+		// Detector 2: Structural Complexity Hotspots (periodically pruned to bound memory).
 		if h := scanComplexityHotspots(sf.relPath, sf.spec, tokens, lines, strippedIndent); len(h) > 0 {
 			hotspots = append(hotspots, h...)
+			if len(hotspots) >= 4*maxFindingsPerDetector {
+				hotspots = sortAndCapComplexityHotspots(hotspots)
+			}
 		}
 
-		// Detector 4: Trivial Redundancy Patterns
+		// Detector 4: Trivial Redundancy Patterns (periodically pruned to bound memory).
 		if r := scanRedundancyPatterns(sf.relPath, sf.spec, tokens, lines, strippedIndent); len(r) > 0 {
 			redundancies = append(redundancies, r...)
+			if len(redundancies) >= 4*maxFindingsPerDetector {
+				redundancies = sortAndCapRedundancyPatterns(redundancies)
+			}
 		}
 
-		// Detector 3 Pass 1: Private helper definitions in non-test source files
+		// Detector 3 Pass 1: Private helper definitions in non-test source files.
 		if sf.partition == prescreens.PartitionProd {
 			if defs := extractPrivateHelpers(sf.relPath, sf.spec, tokens, lines, strippedIndent); len(defs) > 0 {
 				helperDefs = append(helperDefs, defs...)
 			}
 		}
 
-		if scopeKind == ScopeBaseline && !baselineHashOverflow {
+		if coversWholeRepo && !baselineHashOverflow {
 			scanIdentifiers(sf.content, sf.spec.style, func(ident string) {
 				if baselineHashOverflow {
 					return
@@ -763,103 +828,219 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 		}
 	}
 
-	// Pass 1: Load and analyze all in-scope files strictly via os.Root.
-	switch scopeKind {
-	case ScopeDiff:
-		for _, relPath := range diffTargetPaths {
-			if sf, ok := loadVerifiedFilePathInRoot(rootHandle, relPath, state, normExempt, ignoreMatcher); ok {
-				analyzeInScopeFile(sf)
-			}
-		}
-	case ScopePaths:
-		for _, target := range validatedTargets {
-			if target.relPath == "." {
-				walkSubtreeStreaming(rootHandle, "", state, normExempt, ignoreMatcher, analyzeInScopeFile)
-			} else if target.isDir {
-				subRoot, serr := openVerifiedSubdirRoot(rootHandle, target.relPath)
-				if serr == nil && subRoot != nil {
-					walkSubtreeStreaming(subRoot, target.relPath, state, normExempt, ignoreMatcher, analyzeInScopeFile)
-					_ = subRoot.Close()
-				}
-			} else {
-				if sf, ok := loadVerifiedFilePathInRoot(rootHandle, target.relPath, state, normExempt, ignoreMatcher); ok {
-					analyzeInScopeFile(sf)
-				}
-			}
-		}
-	case ScopeBaseline:
-		walkSubtreeStreaming(rootHandle, "", state, normExempt, ignoreMatcher, analyzeInScopeFile)
-	}
-
-	// Detector 3 Pass 2: Count exact identifier occurrences across ALL bounded repo source files (prod + test).
-	var unusedCandidates []UnusedHelperCandidate
-	if len(helperDefs) > 0 {
-		if scopeKind == ScopeBaseline && !baselineHashOverflow {
-			for _, def := range helperDefs {
-				h := hashIdentFNV1a(def.symbol)
-				if baselineIdentHashes[h] <= 1 {
-					unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
-						Path:                 def.path,
-						Symbol:               def.symbol,
-						Line:                 def.line,
-						Snippet:              def.snippet,
-						VerifyBeforeDeleting: true,
-						Note:                 UnusedHelperNote,
-					})
-				}
-			}
-		} else {
-			candidateSymbolCounts = make(map[string]int, len(helperDefs))
-			for _, def := range helperDefs {
-				candidateSymbolCounts[def.symbol] = 0
-			}
-			// Fresh walk budget for repo-wide Pass 2 caller counting (prod + test),
-			// starting with in-scope files first so every candidate's own definition is counted.
-			pass2State := newWalkBudgetState(opts.CaseInsensitive || runtime.GOOS == "windows")
-			countInFile := func(sf loadedSourceFile) {
-				if !inScopeFileSet[sf.relPath] {
-					totalRepoFilesScanned++
-				}
-				scanIdentifiers(sf.content, sf.spec.style, func(ident string) {
-					if cnt, tracked := candidateSymbolCounts[ident]; tracked && cnt < 2 {
-						candidateSymbolCounts[ident] = cnt + 1
-					}
-				})
-			}
-			for _, relPath := range scannedFiles {
-				if sf, ok := loadVerifiedFilePathInRoot(rootHandle, relPath, pass2State, normExempt, ignoreMatcher); ok {
-					countInFile(sf)
-				}
-			}
-			walkSubtreeStreaming(rootHandle, "", pass2State, normExempt, ignoreMatcher, countInFile)
-			if pass2State.truncated {
-				state.truncated = true
-			}
-
-			for _, def := range helperDefs {
-				if candidateSymbolCounts[def.symbol] <= 1 {
-					unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
-						Path:                 def.path,
-						Symbol:               def.symbol,
-						Line:                 def.line,
-						Snippet:              def.snippet,
-						VerifyBeforeDeleting: true,
-						Note:                 UnusedHelperNote,
-					})
-				}
-			}
-		}
-	}
-
-	// Detector 1: Ranked Clone Clusters directly reusing prescreens.ScanRepoDedupClusters.
-	rawClusters := prescreens.ScanRepoDedupClusters(resolvedRoot, prescreens.DedupConfig{
+	dedupCfg := prescreens.DedupConfig{
 		MinLines:       opts.MinLines,
 		TestMinLines:   opts.TestMinLines,
 		MinTokens:      opts.MinTokens,
 		IgnoreGlobs:    opts.IgnoreGlobs,
 		ExemptPatterns: opts.ExemptPatterns,
-	})
-	filteredClusters := filterAndRankCloneClusters(rawClusters, scopeKind, inScopeFileSet, validatedTargets, opts.CaseInsensitive || runtime.GOOS == "windows")
+	}
+	extraMatcher := func(relPath string) bool {
+		_, ok := langSpecForPath(relPath)
+		return ok
+	}
+
+	var rawClusters []prescreens.CloneCluster
+	var dedupTruncated bool
+
+	if coversWholeRepo {
+		// Single unified os.Root repository walk feeding Detectors 2, 3, 4 AND Tier 1 clone clustering.
+		rawClusters, dedupTruncated = prescreens.ScanRepoDedupClustersWithOptions(
+			resolvedRoot,
+			dedupCfg,
+			prescreens.RepoDedupScanOptions{
+				CaseInsensitive:  caseInsensitive,
+				ExtraFileMatcher: extraMatcher,
+				OnFile: func(relPath, partition, content string) {
+					spec, ok := langSpecForPath(relPath)
+					if !ok {
+						return
+					}
+					analyzeInScopeFile(loadedSourceFile{
+						relPath:   relPath,
+						partition: partition,
+						spec:      spec,
+						content:   content,
+					})
+				},
+				OnWalkComplete: func() {
+					if len(helperDefs) > 0 {
+						if !baselineHashOverflow {
+							for _, def := range helperDefs {
+								if baselineIdentHashes[hashIdentFNV1a(def.symbol)] <= 1 {
+									unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
+										Path:                 def.path,
+										Symbol:               def.symbol,
+										Line:                 def.line,
+										VerifyBeforeDeleting: true,
+										Note:                 UnusedHelperNote,
+									})
+								}
+							}
+						} else {
+							candidateSymbolCounts = make(map[string]int, len(helperDefs))
+							for _, def := range helperDefs {
+								candidateSymbolCounts[def.symbol] = 0
+							}
+							pass2State := newWalkBudgetState(caseInsensitive)
+							walkSubtreeStreaming(rootHandle, "", pass2State, normExempt, ignoreMatcher, func(sf loadedSourceFile) {
+								scanIdentifiers(sf.content, sf.spec.style, func(ident string) {
+									if cnt, tracked := candidateSymbolCounts[ident]; tracked && cnt < 2 {
+										candidateSymbolCounts[ident] = cnt + 1
+									}
+								})
+							})
+							if pass2State.truncated {
+								state.truncated = true
+							}
+							for _, def := range helperDefs {
+								if candidateSymbolCounts[def.symbol] <= 1 {
+									unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
+										Path:                 def.path,
+										Symbol:               def.symbol,
+										Line:                 def.line,
+										VerifyBeforeDeleting: true,
+										Note:                 UnusedHelperNote,
+									})
+								}
+							}
+						}
+						unusedCandidates = sortAndCapUnusedHelpers(unusedCandidates)
+					}
+					hotspots = sortAndCapComplexityHotspots(hotspots)
+					redundancies = sortAndCapRedundancyPatterns(redundancies)
+					// Release identifier maps and helper definitions before clone hash index allocation.
+					baselineIdentHashes = nil
+					helperDefs = nil
+					candidateSymbolCounts = nil
+				},
+			},
+		)
+	} else {
+		// Pass 1: Load and analyze only in-scope files strictly via os.Root.
+		switch scopeKind {
+		case ScopeDiff:
+			for _, relPath := range diffTargetPaths {
+				if sf, ok := loadVerifiedFilePathInRoot(rootHandle, relPath, state, normExempt, ignoreMatcher); ok {
+					analyzeInScopeFile(sf)
+				}
+			}
+		case ScopePaths:
+			for _, target := range validatedTargets {
+				if target.isDir {
+					subRoot, serr := openVerifiedSubdirRoot(rootHandle, target.relPath)
+					if serr == nil && subRoot != nil {
+						walkSubtreeStreaming(subRoot, target.relPath, state, normExempt, ignoreMatcher, analyzeInScopeFile)
+						_ = subRoot.Close()
+					}
+				} else {
+					if sf, ok := loadVerifiedFilePathInRoot(rootHandle, target.relPath, state, normExempt, ignoreMatcher); ok {
+						analyzeInScopeFile(sf)
+					}
+				}
+			}
+		}
+
+		// Unified single repo walk for Detector 3 Pass 2 caller counting + Detector 1 clone clustering.
+		if len(inScopeFileSet) > 0 {
+			var (
+				visitedInScope      map[string]bool
+				inScopeLower        map[string]bool
+				visitedInScopeLower map[string]bool
+				walkOpts            = prescreens.RepoDedupScanOptions{
+					CaseInsensitive: caseInsensitive,
+				}
+			)
+			if len(helperDefs) > 0 {
+				candidateSymbolCounts = make(map[string]int, len(helperDefs))
+				for _, def := range helperDefs {
+					candidateSymbolCounts[def.symbol] = 0
+				}
+				visitedInScope = make(map[string]bool, len(inScopeFileSet))
+				if caseInsensitive {
+					inScopeLower = make(map[string]bool, len(inScopeFileSet))
+					visitedInScopeLower = make(map[string]bool, len(inScopeFileSet))
+					for p := range inScopeFileSet {
+						inScopeLower[strings.ToLower(p)] = true
+					}
+				}
+				walkOpts.ExtraFileMatcher = extraMatcher
+				walkOpts.OnFile = func(relPath, partition, content string) {
+					spec, ok := langSpecForPath(relPath)
+					if !ok {
+						return
+					}
+					if inScopeFileSet[relPath] {
+						visitedInScope[relPath] = true
+						if caseInsensitive {
+							visitedInScopeLower[strings.ToLower(relPath)] = true
+						}
+					} else if caseInsensitive && inScopeLower[strings.ToLower(relPath)] {
+						visitedInScope[relPath] = true
+						visitedInScopeLower[strings.ToLower(relPath)] = true
+					} else {
+						totalRepoFilesScanned++
+					}
+					scanIdentifiers(content, spec.style, func(ident string) {
+						if cnt, tracked := candidateSymbolCounts[ident]; tracked && cnt < 2 {
+							candidateSymbolCounts[ident] = cnt + 1
+						}
+					})
+				}
+			}
+			walkOpts.OnWalkComplete = func() {
+				if len(helperDefs) > 0 {
+					// Tiny bounded fallback only for in-scope files not visited if repo walk truncated early.
+					if len(visitedInScope) < len(scannedFiles) {
+						fallbackState := newWalkBudgetState(caseInsensitive)
+						for _, relPath := range scannedFiles {
+							if visitedInScope[relPath] || (caseInsensitive && visitedInScopeLower[strings.ToLower(relPath)]) {
+								continue
+							}
+							if sf, ok := loadVerifiedFilePathInRoot(rootHandle, relPath, fallbackState, normExempt, ignoreMatcher); ok {
+								scanIdentifiers(sf.content, sf.spec.style, func(ident string) {
+									if cnt, tracked := candidateSymbolCounts[ident]; tracked && cnt < 2 {
+										candidateSymbolCounts[ident] = cnt + 1
+									}
+								})
+							}
+						}
+					}
+					for _, def := range helperDefs {
+						if candidateSymbolCounts[def.symbol] <= 1 {
+							unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
+								Path:                 def.path,
+								Symbol:               def.symbol,
+								Line:                 def.line,
+								VerifyBeforeDeleting: true,
+								Note:                 UnusedHelperNote,
+							})
+						}
+					}
+					unusedCandidates = sortAndCapUnusedHelpers(unusedCandidates)
+				}
+				hotspots = sortAndCapComplexityHotspots(hotspots)
+				redundancies = sortAndCapRedundancyPatterns(redundancies)
+				// Release temporary maps before clone hash index allocation.
+				helperDefs = nil
+				candidateSymbolCounts = nil
+				visitedInScope = nil
+				inScopeLower = nil
+				visitedInScopeLower = nil
+			}
+			rawClusters, dedupTruncated = prescreens.ScanRepoDedupClustersWithOptions(resolvedRoot, dedupCfg, walkOpts)
+		}
+	}
+
+	if dedupTruncated {
+		state.truncated = true
+	}
+
+	filteredClusters := filterAndRankCloneClusters(rawClusters, scopeKind, inScopeFileSet, validatedTargets, caseInsensitive)
+
+	// Lazily extract redacted snippets only for the <= 50 winning unused helper candidates.
+	unusedCandidates = sortAndCapUnusedHelpers(unusedCandidates)
+	populateUnusedHelperSnippets(rootHandle, unusedCandidates)
 
 	sort.Strings(scannedFiles)
 
@@ -869,7 +1050,7 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 	report.Truncated = state.truncated
 	report.CloneClusters = filteredClusters
 	report.ComplexityHotspots = sortAndCapComplexityHotspots(hotspots)
-	report.UnusedHelperCandidates = sortAndCapUnusedHelpers(unusedCandidates)
+	report.UnusedHelperCandidates = unusedCandidates
 	report.RedundancyPatterns = sortAndCapRedundancyPatterns(redundancies)
 
 	return report, nil
@@ -898,7 +1079,7 @@ func filterAndRankCloneClusters(
 		if scopeKind == ScopeBaseline {
 			return true
 		}
-		norm := path.Clean(strings.ReplaceAll(p, `\`, "/"))
+		norm := path.Clean(normalizeRelPathForOS(p))
 		if inScopeFiles[norm] {
 			return true
 		}

@@ -752,6 +752,13 @@ const (
 	compactSnippetTailGuardBytes = 768
 )
 
+// CompactSnippet redacts secrets (including multiline PEM blocks and tokens
+// straddling truncation boundaries via an 8 KiB + 768 B tail-guard window),
+// collapses whitespace, and truncates to maxSnippetChars in O(1) bounded memory/time.
+func CompactSnippet(text string) string {
+	return compactSnippet(text)
+}
+
 // compactSnippet redacts secrets, collapses whitespace, and truncates to maxSnippetChars
 // in O(1) bounded memory/time regardless of input size (never allocates strings.Fields or
 // full-string []rune slices over unbounded inputs).

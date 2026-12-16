@@ -1136,4 +1136,28 @@ func redundantCheck(x int) bool {
 			}
 		})
 	}
+
+	// 3. Round 2 S3-R1-7: Rejected --scope containing secrets or URL userinfo never leaks raw credentials in JSON or text CLI errors.
+	t.Run("rejected_scope_error_redacts_secrets_json_and_text", func(t *testing.T) {
+		secret := "ghp_" + strings.Repeat("Q1w2E3r4T5", 4)
+		secretURL := "https://" + "alice:" + "mysecretpass" + "@db.internal/x"
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"json_token", []string{"sweep-prep", repo, "--simplify", "--scope", "missing_" + secret, "--skip-checks", "--home", home, "--json"}},
+			{"text_token", []string{"sweep-prep", repo, "--simplify", "--scope", "missing_" + secret, "--skip-checks", "--home", home}},
+			{"json_url_creds", []string{"sweep-prep", repo, "--simplify", "--scope", secretURL, "--skip-checks", "--home", home, "--json"}},
+			{"text_url_creds", []string{"sweep-prep", repo, "--simplify", "--scope", secretURL, "--skip-checks", "--home", home}},
+		} {
+			code, out, errOut := runCLI(t, nil, tc.args...)
+			if code == 0 {
+				t.Fatalf("%s unexpectedly succeeded", tc.name)
+			}
+			combined := out + "\n" + errOut
+			if strings.Contains(combined, secret) || strings.Contains(combined, "Q1w2E3r4T5") || strings.Contains(combined, "mysecretpass") {
+				t.Errorf("%s leaked raw secret/credential in CLI error output: %q", tc.name, combined)
+			}
+		}
+	})
 }

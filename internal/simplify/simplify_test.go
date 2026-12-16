@@ -2,12 +2,15 @@ package simplify
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 func writeTestFile(t *testing.T, root, rel, content string) {
@@ -436,6 +439,255 @@ end
 			t.Errorf("scoped py/ hotspot leaked outside scope: %+v", h)
 		}
 	}
+
+	// S3-R1-13: Verify `--scope .` produces identical findings (including .gd) to ScopeBaseline.
+	t.Run("scope_dot_matches_baseline_parity_including_gd", func(t *testing.T) {
+		dotRep, err := Analyze(repo, Options{
+			ScopeKind:  ScopePaths,
+			ScopePaths: []string{"."},
+			MinLines:   8,
+			MinTokens:  40,
+		})
+		if err != nil {
+			t.Fatalf("Analyze(ScopePaths, '.'): %v", err)
+		}
+		if dotRep.ScannedFileCount != rep.ScannedFileCount || dotRep.TotalRepoFilesScanned != rep.TotalRepoFilesScanned {
+			t.Fatalf("scope '.' file counts (%d/%d) != baseline (%d/%d)",
+				dotRep.ScannedFileCount, dotRep.TotalRepoFilesScanned, rep.ScannedFileCount, rep.TotalRepoFilesScanned)
+		}
+		if strings.Join(dotRep.ScannedFiles, ",") != strings.Join(rep.ScannedFiles, ",") {
+			t.Fatalf("scope '.' ScannedFiles %v != baseline %v", dotRep.ScannedFiles, rep.ScannedFiles)
+		}
+		if len(dotRep.CloneClusters) != len(rep.CloneClusters) ||
+			len(dotRep.ComplexityHotspots) != len(rep.ComplexityHotspots) ||
+			len(dotRep.UnusedHelperCandidates) != len(rep.UnusedHelperCandidates) ||
+			len(dotRep.RedundancyPatterns) != len(rep.RedundancyPatterns) {
+			t.Fatalf("scope '.' detector counts (%d/%d/%d/%d) != baseline (%d/%d/%d/%d)",
+				len(dotRep.CloneClusters), len(dotRep.ComplexityHotspots), len(dotRep.UnusedHelperCandidates), len(dotRep.RedundancyPatterns),
+				len(rep.CloneClusters), len(rep.ComplexityHotspots), len(rep.UnusedHelperCandidates), len(rep.RedundancyPatterns))
+		}
+		foundGD := false
+		for _, h := range dotRep.ComplexityHotspots {
+			if h.Symbol == "deep_gd" && h.Path == "game/player.gd" {
+				foundGD = true
+			}
+		}
+		if !foundGD {
+			t.Errorf("scope '.' missing GDScript hotspot deep_gd: %+v", dotRep.ComplexityHotspots)
+		}
+		for _, u := range dotRep.UnusedHelperCandidates {
+			if strings.TrimSpace(u.Snippet) == "" {
+				t.Errorf("lazy snippet missing for unused helper %q in scope '.'", u.Symbol)
+			}
+		}
+	})
+
+	// S3-R1-1: Java/C#/PHP malformed empty comma parameter lists never panic, and valid PHP `$a` still works.
+	t.Run("malformed_empty_param_chunks_no_panic_and_php_dollar_params", func(t *testing.T) {
+		r := t.TempDir()
+		writeTestFile(t, r, "src/Bad.java", "class Bad {\n  private void f(,) { return target(); }\n  private int g(int a,, int b) { return real(a, b); }\n}\n")
+		writeTestFile(t, r, "src/Bad.cs", "class Bad {\n  private void f(,) { return target(); }\n  private int g(int a,, int b) { return real(a, b); }\n}\n")
+		writeTestFile(t, r, "src/Service.php", "<?php\nclass Service {\n  private function bad(,) { return target(); }\n  private function bad2($a,, $b) { return target($a, $b); }\n  private function wrapPhp($a, $b) { return realPhp($a, $b); }\n}\n")
+
+		res, err := Analyze(r, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze failed on malformed param lists: %v", err)
+		}
+		foundPHPWrap := false
+		for _, p := range res.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper && strings.Contains(p.Summary, "wrapPhp") {
+				foundPHPWrap = true
+			}
+		}
+		if !foundPHPWrap {
+			t.Errorf("expected valid PHP passthrough wrapper wrapPhp($a, $b) to be detected, got %+v", res.RedundancyPatterns)
+		}
+	})
+
+	// S3-R1-2: Go control headers with `;` and composite literals, plus C-style `for (;;)` complexity.
+	t.Run("go_init_semicolons_composite_literals_and_c_for_complexity", func(t *testing.T) {
+		r := t.TempDir()
+		goCode := `package ctrl
+
+type cfg struct{ ok bool }
+
+func deepGoInitHeaders(items []int, flag bool) int {
+	preamble := len(items)
+	_ = preamble
+	if err := check(); err != nil {
+		for i := 0; i < len(items); i++ {
+			switch v := items[i]; v {
+			default:
+				if x := cfg{ok: flag}; x.ok {
+					if y := cfg{}; y.ok {
+						return v
+					}
+				}
+			}
+		}
+	} else if err2 := check(); err2 != nil {
+		return -1
+	}
+	return 0
+}
+
+func check() error { return nil }
+`
+		writeTestFile(t, r, "pkg/ctrl.go", goCode)
+
+		cCode := `int deepCFor(int n) {
+	for (int i = 0; i < n; i++) {
+		for (int j = 0; j < n; j++) {
+			for (int k = 0; k < n; k++) {
+				for (int l = 0; l < n; l++) {
+					for (int m = 0; m < n; m++) {
+						if (m > 0) return m;
+					}
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+int bracelessIfReset(int c) {
+	if (c) foo();
+	{
+		{
+			{
+				{
+					{
+						return 1;
+					}
+				}
+			}
+		}
+	}
+}
+`
+		writeTestFile(t, r, "native/loop.c", cCode)
+
+		res, err := Analyze(r, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze failed: %v", err)
+		}
+		bySym := make(map[string]ComplexityHotspot)
+		for _, h := range res.ComplexityHotspots {
+			bySym[h.Symbol] = h
+		}
+		if h, ok := bySym["deepGoInitHeaders"]; !ok || h.MaxNestingDepth < 5 {
+			t.Errorf("expected deepGoInitHeaders nesting >= 5, got %+v (all=%+v)", h, res.ComplexityHotspots)
+		}
+		if h, ok := bySym["deepCFor"]; !ok || h.MaxNestingDepth < 5 {
+			t.Errorf("expected deepCFor nesting >= 5, got %+v (all=%+v)", h, res.ComplexityHotspots)
+		}
+		if _, bad := bySym["bracelessIfReset"]; bad {
+			t.Errorf("C braceless `if (c) foo();` followed by plain block should reset stmtStart, got %+v", bySym["bracelessIfReset"])
+		}
+	})
+
+	// S3-R1-3: JS/TS identifiers containing `$` are counted consistently across Pass 1 and Pass 2.
+	t.Run("jsts_dollar_identifiers_not_falsely_unused", func(t *testing.T) {
+		r := t.TempDir()
+		writeTestFile(t, r, "web/fmt.ts", `function $format(v: string): string {
+  return v.trim();
+}
+function render$inner(v: string): string {
+  return $format(v);
+}
+function $orphanDollar(v: string): string {
+  return v;
+}
+export function entry(v: string): string {
+  return render$inner(v);
+}
+`)
+		res, err := Analyze(r, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(jsts dollar): %v", err)
+		}
+		unused := make(map[string]bool)
+		for _, u := range res.UnusedHelperCandidates {
+			unused[u.Symbol] = true
+		}
+		if unused["$format"] || unused["render$inner"] {
+			t.Errorf("called `$` helpers falsely flagged as unused: %+v", res.UnusedHelperCandidates)
+		}
+		if !unused["$orphanDollar"] {
+			t.Errorf("expected uncalled $orphanDollar to be flagged as unused, got %+v", res.UnusedHelperCandidates)
+		}
+	})
+
+	// S3-R1-4: Brace `else if` Form B chain is excluded from redundant_bool_return.
+	t.Run("brace_else_if_form_b_not_flagged", func(t *testing.T) {
+		r := t.TempDir()
+		writeTestFile(t, r, "pkg/chain.go", `package chain
+
+func checkChain(a, b bool) bool {
+	if a {
+		return false
+	} else if b {
+		return true
+	}
+	return false
+}
+`)
+		res, err := Analyze(r, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(chain): %v", err)
+		}
+		for _, p := range res.RedundancyPatterns {
+			if p.RuleID == RuleRedundantBoolReturn {
+				t.Errorf("`else if` Form B chain falsely flagged as redundant_bool_return: %+v", p)
+			}
+		}
+	})
+
+	// S3-R1-5: Python triple-quoted string distinctness, column-0 closing docstring, and trailing code indentation.
+	t.Run("python_triple_quote_distinctness_and_column0_docstring", func(t *testing.T) {
+		r := t.TempDir()
+		pySrc := "def pick_doc(flag):\n" +
+			"    if flag:\n" +
+			"        return \"\"\"alpha\n" +
+			"multiline\"\"\"\n" +
+			"    else:\n" +
+			"        return \"\"\"beta\n" +
+			"multiline\"\"\"\n\n" +
+			"def deep_with_col0_doc(a, b, c, d, e):\n" +
+			"    \"\"\"\n" +
+			"Col0 docstring line\n" +
+			"\"\"\"\n" +
+			"    x = \"\"\"hello\n" +
+			"world\n" +
+			"\"\"\".strip()\n" +
+			"    if a:\n" +
+			"        if b:\n" +
+			"            if c:\n" +
+			"                if d:\n" +
+			"                    if e:\n" +
+			"                        return x\n" +
+			"    return \"\"\n"
+		writeTestFile(t, r, "py/triple.py", pySrc)
+
+		res, err := Analyze(r, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(python triple): %v", err)
+		}
+		for _, p := range res.RedundancyPatterns {
+			if p.RuleID == RuleIdenticalIfElseBranch {
+				t.Errorf("distinct triple-quoted branches falsely flagged as identical_if_else_branch: %+v", p)
+			}
+		}
+		foundDeep := false
+		for _, h := range res.ComplexityHotspots {
+			if h.Symbol == "deep_with_col0_doc" && h.MaxNestingDepth >= 5 {
+				foundDeep = true
+			}
+		}
+		if !foundDeep {
+			t.Errorf("column-0 closing docstring broke nesting detection for deep_with_col0_doc: %+v", res.ComplexityHotspots)
+		}
+	})
 }
 
 func TestSimplifyValidateScopePathsFailClosed(t *testing.T) {
@@ -492,6 +744,43 @@ func TestSimplifyValidateScopePathsFailClosed(t *testing.T) {
 			}
 			if _, err := ValidateScopePaths(repo, []string{"linked_dir/secret.go"}); err == nil {
 				t.Fatalf("expected intermediate symlink dir to be rejected fail-closed")
+			}
+		})
+		// S3-R1-9: POSIX backslash handling — `.\.` and `.\` must fail closed (never collapse to `.`),
+		// and literal `src/a\b.go` must remain distinct from `src/a/b.go`.
+		t.Run("posix_backslash_dot_fails_closed_and_literal_backslash_filename_distinct", func(t *testing.T) {
+			for _, bad := range []string{`.\.`, `.\`} {
+				if _, err := ValidateScopePaths(repo, []string{bad}); err == nil {
+					t.Errorf("POSIX ValidateScopePaths(%q) unexpectedly collapsed to root; expected fail-closed error", bad)
+				}
+			}
+
+			bsRepo := t.TempDir()
+			writeTestFile(t, bsRepo, "src/a/b.go", "package a\n"+makeDeepGoFunc("nestedDirFile", 5))
+			litPath := filepath.Join(bsRepo, "src", `a\b.go`)
+			if err := os.WriteFile(litPath, []byte("package lit\n"+makeDeepGoFunc("literalBackslashFile", 5)), 0o644); err != nil {
+				t.Fatalf("write literal backslash file: %v", err)
+			}
+
+			validated, err := ValidateScopePaths(bsRepo, []string{`src/a\b.go`})
+			if err != nil {
+				t.Fatalf("ValidateScopePaths literal backslash failed: %v", err)
+			}
+			if len(validated) != 1 || validated[0] != `src/a\b.go` {
+				t.Fatalf("expected literal path src/a\\b.go, got %+v", validated)
+			}
+
+			for _, mode := range []string{ScopePaths, ScopeDiff} {
+				rep, aerr := Analyze(bsRepo, Options{ScopeKind: mode, ScopePaths: []string{`src/a\b.go`}})
+				if aerr != nil {
+					t.Fatalf("Analyze(%s, literal backslash) failed: %v", mode, aerr)
+				}
+				if len(rep.ScannedFiles) != 1 || rep.ScannedFiles[0] != `src/a\b.go` {
+					t.Errorf("Analyze(%s) scanned %+v, want [src/a\\b.go]", mode, rep.ScannedFiles)
+				}
+				if len(rep.ComplexityHotspots) != 1 || rep.ComplexityHotspots[0].Symbol != "literalBackslashFile" {
+					t.Errorf("Analyze(%s) conflated src/a\\b.go with src/a/b.go: hotspots=%+v", mode, rep.ComplexityHotspots)
+				}
 			}
 		})
 	}
@@ -563,6 +852,83 @@ func TestSimplifySecretRedactionAndNonNilJSON(t *testing.T) {
 			t.Errorf("MarshalJSON(%s) leaked unredacted secret: %s", name, string(data))
 		}
 	}
+
+	// 3. S3-R1-6: Snippet extraction redacts secrets straddling byte 197 and 3-line PEM keys.
+	t.Run("snippet_straddling_byte_197_and_multiline_pem_redacted", func(t *testing.T) {
+		straddle := strings.Repeat("a", 190) + " " + secret + " end"
+		got := extractRedactedSnippet([]string{straddle}, 1, 1)
+		if strings.Contains(got, secret) || strings.Contains(got, "A1b2C3d4E5") {
+			t.Fatalf("extractRedactedSnippet leaked token straddling byte 197: %q", got)
+		}
+		pem := []string{
+			"-----BEGIN " + "RSA PRIVATE KEY-----",
+			"MIIEowIBAAKCAQEAt0pS3cr3tP3mK3yB0dyPayload1234567890",
+			"-----END " + "RSA PRIVATE KEY-----",
+		}
+		gotPEM := extractRedactedSnippet(pem, 1, 3)
+		if strings.Contains(gotPEM, "MIIEowIBAAKCAQEA") || strings.Contains(gotPEM, "t0pS3cr3tP3mK3y") {
+			t.Fatalf("extractRedactedSnippet leaked 3-line PEM material: %q", gotPEM)
+		}
+	})
+
+	// 4. S3-R1-7: Secret-bearing filenames, symbols, ScopePaths, ScannedFiles, CloneCluster paths, and SimplifyError.
+	t.Run("secret_in_paths_symbols_clusters_and_errors_redacted", func(t *testing.T) {
+		secPath := "pkg/file_" + secret + ".go"
+		secSym := "fn_" + secret
+		secRep := SimplifyReport{
+			ScopeKind:    ScopePaths,
+			ScopePaths:   []string{secPath},
+			ScannedFiles: []string{secPath},
+			CloneClusters: []prescreens.CloneCluster{{
+				CloneType:  prescreens.CloneType1Exact,
+				Partition:  prescreens.PartitionProd,
+				TokenCount: 60,
+				LineCount:  10,
+				Occurrences: []prescreens.CloneOccurrence{
+					{Path: secPath, StartLine: 1, EndLine: 10, TokenCount: 60},
+					{Path: "pkg/peer_" + secret + ".go", StartLine: 1, EndLine: 10, TokenCount: 60},
+				},
+				Snippet: `k := "` + secret + `"`,
+			}},
+			ComplexityHotspots: []ComplexityHotspot{{
+				Path:   secPath,
+				Symbol: secSym,
+				Reason: "high nesting",
+			}},
+			UnusedHelperCandidates: []UnusedHelperCandidate{{
+				Path:                 secPath,
+				Symbol:               secSym,
+				Line:                 4,
+				VerifyBeforeDeleting: true,
+				Note:                 UnusedHelperNote,
+			}},
+			RedundancyPatterns: []RedundancyPattern{{
+				RuleID:  RuleRedundantBoolReturn,
+				Path:    secPath,
+				Summary: "redundant",
+			}},
+		}
+		for name, val := range map[string]any{
+			"report":     secRep,
+			"hotspot":    secRep.ComplexityHotspots[0],
+			"unused":     secRep.UnusedHelperCandidates[0],
+			"redundancy": secRep.RedundancyPatterns[0],
+		} {
+			data, merr := json.Marshal(val)
+			if merr != nil {
+				t.Fatalf("MarshalJSON(%s): %v", name, merr)
+			}
+			if strings.Contains(string(data), secret) || strings.Contains(string(data), "A1b2C3d4E5") {
+				t.Errorf("MarshalJSON(%s) leaked secret in Path/Symbol/ScopePaths/ScannedFiles/Cluster: %s", name, string(data))
+			}
+		}
+
+		// SimplifyError.Error() sanitizes tokens and URL credentials.
+		secErr := &SimplifyError{Msg: "invalid --scope path \"" + secret + "\" " + "https://" + "alice:" + "supersecret" + "@db.internal/x"}
+		if errText := secErr.Error(); strings.Contains(errText, secret) || strings.Contains(errText, "supersecret") {
+			t.Errorf("SimplifyError.Error() leaked secret or URL userinfo: %q", errText)
+		}
+	})
 }
 
 func TestSimplifyBudgetsIgnoreGlobsAndExemptFiles(t *testing.T) {
@@ -626,4 +992,94 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 			maxFindingsPerDetector, len(rep.CloneClusters), len(rep.ComplexityHotspots),
 			len(rep.UnusedHelperCandidates), len(rep.RedundancyPatterns))
 	}
+
+	// S3-R1-8: Adversarial O(N) linearity across Elixir/Rust/JS single-line, 200k-blank-line Go,
+	// unclosed `func a(`, nested `private` Java, and deeply nested Python.
+	t.Run("adversarial_r1_8_strict_linear_time_patterns", func(t *testing.T) {
+		advRepo := t.TempDir()
+
+		// 1. Single-line Elixir with thousands of `if` tokens followed by a single `do:` at end.
+		writeTestFile(t, advRepo, "ex/single.ex", "def f(x) do\n"+strings.Repeat("if x ", 4000)+"do: 1\nend\n")
+		// 2. Single-line Rust with thousands of `fn` tokens.
+		writeTestFile(t, advRepo, "rs/single.rs", strings.Repeat("fn f() {} ", 2500)+"\n")
+		// 3. Single-line JS with thousands of `function` tokens.
+		writeTestFile(t, advRepo, "js/single.js", strings.Repeat("function f() {} ", 2500)+"\n")
+		// 4. 200k-blank-line Go file followed by many private funcs.
+		var blankGo strings.Builder
+		blankGo.WriteString("package blanks\n")
+		blankGo.WriteString(strings.Repeat("\n", 200000))
+		for i := 0; i < 300; i++ {
+			fmt.Fprintf(&blankGo, "func h%d() {}\n", i)
+		}
+		writeTestFile(t, advRepo, "go/blanks.go", blankGo.String())
+		// 5. Unclosed `func a(` storm.
+		writeTestFile(t, advRepo, "go/unclosed.go", "package u\n"+strings.Repeat("func a(\n", 3000))
+		// 6. Nested `private` Java methods with large bodies.
+		var javaNest strings.Builder
+		javaNest.WriteString("class Deep {\n")
+		for i := 0; i < 400; i++ {
+			fmt.Fprintf(&javaNest, "private void m%d(int a) {\n", i)
+		}
+		javaNest.WriteString("int x = 1;\n")
+		for i := 0; i < 400; i++ {
+			javaNest.WriteString("}\n")
+		}
+		javaNest.WriteString("}\n")
+		writeTestFile(t, advRepo, "java/Deep.java", javaNest.String())
+		// 7. Deeply nested Python `if` ladder.
+		var pyDeep strings.Builder
+		pyDeep.WriteString("def deep_py(x):\n")
+		for i := 0; i < 500; i++ {
+			pyDeep.WriteString(strings.Repeat("  ", i+1) + "if x:\n")
+		}
+		pyDeep.WriteString(strings.Repeat("  ", 501) + "return 1\n")
+		writeTestFile(t, advRepo, "py/deep.py", pyDeep.String())
+
+		t0 := time.Now()
+		advRep, aerr := Analyze(advRepo, Options{ScopeKind: ScopeBaseline})
+		dt := time.Since(t0)
+		if aerr != nil {
+			t.Fatalf("Analyze(adversarial R1-8): %v", aerr)
+		}
+		if dt > 10*time.Second {
+			t.Fatalf("adversarial R1-8 stress took %v (want < 10s, possible O(N^2) regression)", dt)
+		}
+		if len(advRep.ComplexityHotspots) > maxFindingsPerDetector ||
+			len(advRep.UnusedHelperCandidates) > maxFindingsPerDetector ||
+			len(advRep.RedundancyPatterns) > maxFindingsPerDetector {
+			t.Errorf("adversarial R1-8 exceeded cap %d", maxFindingsPerDetector)
+		}
+	})
+
+	// S3-R1-12: Top-50 bounded cap across > 250 hotspots/redundancies/unused helpers + lazy snippets populated.
+	t.Run("top50_bounded_pruning_and_lazy_unused_snippets", func(t *testing.T) {
+		capRepo := t.TempDir()
+		var src strings.Builder
+		src.WriteString("package captest\n\n")
+		for i := 0; i < 240; i++ {
+			fmt.Fprintf(&src, "func orphan%03d(x int) bool {\n", i)
+			src.WriteString("\tif x > 0 {\n\t\tif x > 1 {\n\t\t\tif x > 2 {\n\t\t\t\tif x > 3 {\n\t\t\t\t\tif x > 4 {\n\t\t\t\t\t\treturn true\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n")
+			src.WriteString("\tif x == 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n\n")
+		}
+		writeTestFile(t, capRepo, "pkg/many.go", src.String())
+
+		capRep, cerr := Analyze(capRepo, Options{ScopeKind: ScopeBaseline})
+		if cerr != nil {
+			t.Fatalf("Analyze(cap): %v", cerr)
+		}
+		if len(capRep.ComplexityHotspots) != maxFindingsPerDetector {
+			t.Errorf("expected exactly %d capped hotspots, got %d", maxFindingsPerDetector, len(capRep.ComplexityHotspots))
+		}
+		if len(capRep.RedundancyPatterns) != maxFindingsPerDetector {
+			t.Errorf("expected exactly %d capped redundancies, got %d", maxFindingsPerDetector, len(capRep.RedundancyPatterns))
+		}
+		if len(capRep.UnusedHelperCandidates) != maxFindingsPerDetector {
+			t.Errorf("expected exactly %d capped unused helpers, got %d", maxFindingsPerDetector, len(capRep.UnusedHelperCandidates))
+		}
+		for _, u := range capRep.UnusedHelperCandidates {
+			if !strings.Contains(u.Snippet, "func "+u.Symbol) {
+				t.Errorf("lazy snippet mismatch for %q: got %q", u.Symbol, u.Snippet)
+			}
+		}
+	})
 }

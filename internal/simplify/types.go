@@ -49,7 +49,7 @@ const (
 	maxTotalBytes    int64 = 32 * 1024 * 1024 // 32 MiB total bytes read per scan
 	maxDirDepth            = 32
 	maxFindingsPerDetector = 50
-	maxSnippetChars        = 200
+	maxSnippetCollectBytes = 8192
 	maxTokensPerFile       = 65536
 	maxIdentMapEntries     = 250000
 
@@ -65,7 +65,7 @@ type SimplifyError struct {
 }
 
 func (e *SimplifyError) Error() string {
-	return e.Msg
+	return prescreens.SanitizeSubprocessErrorText(e.Msg)
 }
 
 func (e *SimplifyError) Unwrap() error {
@@ -97,10 +97,12 @@ type ComplexityHotspot struct {
 	Snippet         string `json:"snippet"`
 }
 
-// MarshalJSON applies mandatory defense-in-depth secret redaction to Reason and Snippet.
+// MarshalJSON applies mandatory defense-in-depth secret redaction to Path, Symbol, Reason, and Snippet.
 func (h ComplexityHotspot) MarshalJSON() ([]byte, error) {
 	type alias ComplexityHotspot
 	out := alias(h)
+	out.Path = prescreens.RedactSecretsInText(out.Path)
+	out.Symbol = prescreens.RedactSecretsInText(out.Symbol)
 	out.Reason = prescreens.RedactSecretsInText(out.Reason)
 	out.Snippet = prescreens.RedactSecretsInText(out.Snippet)
 	return marshalJSONNoEscape(out)
@@ -116,10 +118,12 @@ type UnusedHelperCandidate struct {
 	Note                 string `json:"note"`
 }
 
-// MarshalJSON applies mandatory defense-in-depth secret redaction to Snippet and Note.
+// MarshalJSON applies mandatory defense-in-depth secret redaction to Path, Symbol, Snippet, and Note.
 func (u UnusedHelperCandidate) MarshalJSON() ([]byte, error) {
 	type alias UnusedHelperCandidate
 	out := alias(u)
+	out.Path = prescreens.RedactSecretsInText(out.Path)
+	out.Symbol = prescreens.RedactSecretsInText(out.Symbol)
 	out.Snippet = prescreens.RedactSecretsInText(out.Snippet)
 	out.Note = prescreens.RedactSecretsInText(out.Note)
 	return marshalJSONNoEscape(out)
@@ -135,10 +139,11 @@ type RedundancyPattern struct {
 	Snippet   string `json:"snippet"`
 }
 
-// MarshalJSON applies mandatory defense-in-depth secret redaction to Summary and Snippet.
+// MarshalJSON applies mandatory defense-in-depth secret redaction to Path, Summary, and Snippet.
 func (p RedundancyPattern) MarshalJSON() ([]byte, error) {
 	type alias RedundancyPattern
 	out := alias(p)
+	out.Path = prescreens.RedactSecretsInText(out.Path)
 	out.Summary = prescreens.RedactSecretsInText(out.Summary)
 	out.Snippet = prescreens.RedactSecretsInText(out.Snippet)
 	return marshalJSONNoEscape(out)
@@ -160,12 +165,13 @@ type SimplifyReport struct {
 }
 
 // RedactedCopy returns a deep-copied SimplifyReport with all slice fields non-nil and
-// every Summary, Snippet, Reason, and Note passed through prescreens.RedactSecretsInText.
+// every Path, Symbol, ScopePath, ScannedFile, Summary, Snippet, Reason, and Note passed
+// through prescreens.RedactSecretsInText.
 func (r SimplifyReport) RedactedCopy() SimplifyReport {
 	out := SimplifyReport{
-		ScopeKind:              r.ScopeKind,
-		ScopePaths:             nonNilStrings(r.ScopePaths),
-		ScannedFiles:           nonNilStrings(r.ScannedFiles),
+		ScopeKind:              prescreens.RedactSecretsInText(r.ScopeKind),
+		ScopePaths:             redactStrings(r.ScopePaths),
+		ScannedFiles:           redactStrings(r.ScannedFiles),
 		ScannedFileCount:       r.ScannedFileCount,
 		TotalRepoFilesScanned:  r.TotalRepoFilesScanned,
 		Truncated:              r.Truncated,
@@ -176,22 +182,30 @@ func (r SimplifyReport) RedactedCopy() SimplifyReport {
 	}
 	for i, c := range r.CloneClusters {
 		occs := make([]prescreens.CloneOccurrence, len(c.Occurrences))
-		copy(occs, c.Occurrences)
+		for j, occ := range c.Occurrences {
+			occ.Path = prescreens.RedactSecretsInText(occ.Path)
+			occs[j] = occ
+		}
 		c.Occurrences = occs
 		c.Snippet = prescreens.RedactSecretsInText(c.Snippet)
 		out.CloneClusters[i] = c
 	}
 	for i, h := range r.ComplexityHotspots {
+		h.Path = prescreens.RedactSecretsInText(h.Path)
+		h.Symbol = prescreens.RedactSecretsInText(h.Symbol)
 		h.Reason = prescreens.RedactSecretsInText(h.Reason)
 		h.Snippet = prescreens.RedactSecretsInText(h.Snippet)
 		out.ComplexityHotspots[i] = h
 	}
 	for i, u := range r.UnusedHelperCandidates {
+		u.Path = prescreens.RedactSecretsInText(u.Path)
+		u.Symbol = prescreens.RedactSecretsInText(u.Symbol)
 		u.Snippet = prescreens.RedactSecretsInText(u.Snippet)
 		u.Note = prescreens.RedactSecretsInText(u.Note)
 		out.UnusedHelperCandidates[i] = u
 	}
 	for i, p := range r.RedundancyPatterns {
+		p.Path = prescreens.RedactSecretsInText(p.Path)
 		p.Summary = prescreens.RedactSecretsInText(p.Summary)
 		p.Snippet = prescreens.RedactSecretsInText(p.Snippet)
 		out.RedundancyPatterns[i] = p
@@ -200,7 +214,7 @@ func (r SimplifyReport) RedactedCopy() SimplifyReport {
 }
 
 // MarshalJSON guarantees non-nil slice serialization and mandatory defense-in-depth
-// secret redaction across every Summary, Snippet, Reason, and Note.
+// secret redaction across every Path, Symbol, Summary, Snippet, Reason, and Note.
 func (r SimplifyReport) MarshalJSON() ([]byte, error) {
 	type alias SimplifyReport
 	return marshalJSONNoEscape(alias(r.RedactedCopy()))
@@ -220,5 +234,13 @@ func (r *SimplifyReport) TotalCandidates() int {
 func nonNilStrings(src []string) []string {
 	out := make([]string, len(src))
 	copy(out, src)
+	return out
+}
+
+func redactStrings(src []string) []string {
+	out := make([]string, len(src))
+	for i, s := range src {
+		out[i] = prescreens.RedactSecretsInText(s)
+	}
 	return out
 }

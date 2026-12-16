@@ -355,7 +355,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		simplifyReportOut     *simplify.SimplifyReport
 	)
 	if r.SimplifyMode {
-		sp := nonNilStrings(r.SimplifyScopePaths)
+		sp := redactStringSlice(r.SimplifyScopePaths)
 		simplifyScopePathsOut = &sp
 		oc := r.OwnerCheckinRequired
 		ownerCheckinOut = &oc

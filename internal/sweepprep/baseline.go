@@ -187,7 +187,7 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		simplifyRoutingOut    *skills.DiffSkillRoutingJSON
 	)
 	if r.SimplifyMode {
-		sp := nonNilStrings(r.SimplifyScopePaths)
+		sp := redactStringSlice(r.SimplifyScopePaths)
 		simplifyScopePathsOut = &sp
 		oc := r.OwnerCheckinRequired
 		ownerCheckinOut = &oc

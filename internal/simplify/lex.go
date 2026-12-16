@@ -3,6 +3,7 @@ package simplify
 import (
 	"fmt"
 	"path"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 
@@ -150,11 +151,18 @@ var builtInLockFiles = map[string]bool{
 	"flake.lock":        true,
 }
 
+func normalizeRelPathForOS(relPath string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ReplaceAll(relPath, `\`, "/")
+	}
+	return relPath
+}
+
 func isBuiltInSkippedPath(relPath string) bool {
 	if relPath == "" {
 		return true
 	}
-	norm := strings.ReplaceAll(relPath, `\`, "/")
+	norm := normalizeRelPathForOS(relPath)
 	for _, seg := range strings.Split(norm, "/") {
 		if seg == "" || seg == "." {
 			continue
@@ -181,7 +189,7 @@ func langSpecForPath(relPath string) (langSpec, bool) {
 	if isBuiltInSkippedPath(relPath) {
 		return langSpec{}, false
 	}
-	norm := strings.ReplaceAll(relPath, `\`, "/")
+	norm := normalizeRelPathForOS(relPath)
 	ext := strings.ToLower(path.Ext(path.Base(norm)))
 	if spec, ok := simplifyExtSpecs[ext]; ok {
 		return spec, true
@@ -699,10 +707,10 @@ func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) 
 			}
 			continue
 		}
-		if isASCIIIdentStart(c) {
+		if isIdentStart(c) {
 			start := i
 			i++
-			for i < n && isASCIIIdentPart(source[i]) {
+			for i < n && isIdentPart(source[i]) {
 				i++
 			}
 			onIdent(source[start:i])
@@ -775,29 +783,15 @@ func extractRedactedSnippet(lines []string, startLine, endLine int) string {
 			continue
 		}
 		if collected > 0 {
-			b.WriteByte(' ')
+			b.WriteByte('\n')
 		}
 		b.WriteString(trimmed)
 		collected++
-		if b.Len() >= maxSnippetChars*2 {
+		if b.Len() >= maxSnippetCollectBytes {
 			break
 		}
 	}
-	s := compactSnippet(b.String())
-	return prescreens.RedactSecretsInText(s)
-}
-
-func compactSnippet(s string) string {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) <= maxSnippetChars {
-		return trimmed
-	}
-	// Truncate on a valid UTF-8 rune boundary.
-	cut := maxSnippetChars - 3
-	for cut > 0 && !utf8.RuneStart(trimmed[cut]) {
-		cut--
-	}
-	return strings.TrimRight(trimmed[:cut], " \t") + "..."
+	return prescreens.CompactSnippet(b.String())
 }
 
 // stripIndentLangLines produces comment/string-sanitized lines (preserving indentation)
@@ -806,35 +800,9 @@ func stripIndentLangLines(source string) []string {
 	n := len(source)
 	var out []string
 	var cur strings.Builder
-	inTriple := byte(0)
 
 	for i := 0; i < n; {
 		c := source[i]
-		if inTriple != 0 {
-			if c == '\n' {
-				out = append(out, cur.String())
-				cur.Reset()
-				i++
-				continue
-			}
-			if c == '\\' && i+1 < n {
-				if source[i+1] == '\n' {
-					out = append(out, cur.String())
-					cur.Reset()
-				}
-				i += 2
-				continue
-			}
-			if c == inTriple && i+2 < n && source[i+1] == inTriple && source[i+2] == inTriple {
-				inTriple = 0
-				cur.WriteString(`""`)
-				i += 3
-				continue
-			}
-			i++
-			continue
-		}
-
 		if c == '\n' {
 			out = append(out, cur.String())
 			cur.Reset()
@@ -848,8 +816,68 @@ func stripIndentLangLines(source string) []string {
 			continue
 		}
 		if (c == '"' || c == '\'') && i+2 < n && source[i+1] == c && source[i+2] == c {
-			inTriple = c
+			q := c
+			start := i
 			i += 3
+			newlines := 0
+			for i < n {
+				if source[i] == '\n' {
+					newlines++
+					i++
+					continue
+				}
+				if source[i] == '\\' && i+1 < n {
+					if source[i+1] == '\n' {
+						newlines++
+					}
+					i += 2
+					continue
+				}
+				if source[i] == q && i+2 < n && source[i+1] == q && source[i+2] == q {
+					i += 3
+					break
+				}
+				i++
+			}
+			// Emit FNV-1a-hashed literal token on the opening line so distinct triple-quoted
+			// literals stay distinct while preserving opening indentation.
+			fmt.Fprintf(&cur, `"%x"`, hashIdentFNV1a(source[start:i]))
+			if newlines > 0 {
+				openLine := cur.String()
+				indentEnd := 0
+				for indentEnd < len(openLine) && (openLine[indentEnd] == ' ' || openLine[indentEnd] == '\t') {
+					indentEnd++
+				}
+				openIndentPrefix := openLine[:indentEnd]
+				out = append(out, openLine)
+				cur.Reset()
+				// Preserve 1:1 line numbering with blank lines for interior lines.
+				for nl := 1; nl < newlines; nl++ {
+					out = append(out, "")
+				}
+				// Check whether non-whitespace code follows the closing triple-quote on the same line.
+				hasTrailingCode := false
+				for peek := i; peek < n && source[peek] != '\n'; peek++ {
+					ch := source[peek]
+					if ch == ' ' || ch == '\t' || ch == '\r' {
+						continue
+					}
+					if ch == '#' {
+						break
+					}
+					hasTrailingCode = true
+					break
+				}
+				if hasTrailingCode {
+					// Pad trailing code to opening line's indentation so it never falsely dedents to column 0.
+					cur.WriteString(openIndentPrefix)
+				} else {
+					// Skip trailing spaces/comments up to '\n' (or EOF) so the closing line stays blank "".
+					for i < n && source[i] != '\n' {
+						i++
+					}
+				}
+			}
 			continue
 		}
 		if c == '"' || c == '\'' {

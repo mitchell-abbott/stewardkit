@@ -4202,4 +4202,119 @@ func redundantFlag(x int) bool {
 			}
 		}
 	})
+
+	// 6. Round 2 S3-R1-7 & S3-R1-10: Secret redaction in paths/symbols/ScopePaths and safe RenderHandoffBundle SimplifyScope rendering.
+	t.Run("secret_in_paths_symbols_and_adversarial_simplify_scope_rendering", func(t *testing.T) {
+		secPath := "pkg/secret_" + secret + ".go"
+		secSym := "fn_" + secret
+		rawSimp := &simplify.SimplifyReport{
+			ScopeKind:             simplify.ScopePaths,
+			ScopePaths:            []string{secPath},
+			ScannedFiles:          []string{secPath},
+			ScannedFileCount:      1,
+			TotalRepoFilesScanned: 1,
+			CloneClusters: []prescreens.CloneCluster{{
+				CloneType:  prescreens.CloneType1Exact,
+				Partition:  prescreens.PartitionProd,
+				TokenCount: 60,
+				LineCount:  10,
+				Occurrences: []prescreens.CloneOccurrence{
+					{Path: secPath, StartLine: 1, EndLine: 10, TokenCount: 60},
+					{Path: "pkg/peer_" + secret + ".go", StartLine: 1, EndLine: 10, TokenCount: 60},
+				},
+				Snippet: `k := "` + secret + `"`,
+			}},
+			ComplexityHotspots: []simplify.ComplexityHotspot{{
+				Path:   secPath,
+				Symbol: secSym,
+				Reason: "nesting >= 5",
+			}},
+			UnusedHelperCandidates: []simplify.UnusedHelperCandidate{{
+				Path:                 secPath,
+				Symbol:               secSym,
+				Line:                 2,
+				VerifyBeforeDeleting: true,
+				Note:                 simplify.UnusedHelperNote,
+			}},
+			RedundancyPatterns: []simplify.RedundancyPattern{{
+				RuleID:  simplify.RuleRedundantBoolReturn,
+				Path:    secPath,
+				Summary: "redundant",
+			}},
+		}
+
+		// renderSimplifyScopeBundle must redact ScopePaths, ScannedFiles, candidate loc, and Symbol.
+		scopedMD := renderSimplifyScopeBundle(simplifyScopeRenderInput{
+			Mode:           "project",
+			Branch:         "feat/work",
+			HeadSHA:        "abc1234",
+			SimplifyReport: rawSimp,
+		})
+		if strings.Contains(scopedMD, secret) || strings.Contains(scopedMD, "Z9y8X7w6V5") {
+			t.Fatalf("renderSimplifyScopeBundle leaked secret in ScopePaths/ScannedFiles/Path/Symbol:\n%s", scopedMD)
+		}
+
+		// SweepPrepReport.ToJSONPayload and BaselineSweepReport.ToJSONPayload must redact SimplifyScopePaths.
+		swRep := &SweepPrepReport{
+			SimplifyMode:         true,
+			SimplifyScope:        simplify.ScopePaths,
+			SimplifyScopePaths:   []string{secPath},
+			OwnerCheckinRequired: true,
+			SimplifyReport:       rawSimp,
+		}
+		if b, err := json.Marshal(swRep.ToJSONPayload()); err != nil {
+			t.Fatal(err)
+		} else if strings.Contains(string(b), secret) || strings.Contains(string(b), "Z9y8X7w6V5") {
+			t.Fatalf("SweepPrepReport.ToJSONPayload leaked secret in SimplifyScopePaths/SimplifyReport: %s", string(b))
+		}
+		baseRep := &BaselineSweepReport{
+			SimplifyMode:         true,
+			SimplifyScope:        simplify.ScopeBaseline,
+			SimplifyScopePaths:   []string{secPath},
+			OwnerCheckinRequired: true,
+			SimplifyReport:       rawSimp,
+		}
+		if b, err := json.Marshal(baseRep.ToJSONPayload()); err != nil {
+			t.Fatal(err)
+		} else if strings.Contains(string(b), secret) || strings.Contains(string(b), "Z9y8X7w6V5") {
+			t.Fatalf("BaselineSweepReport.ToJSONPayload leaked secret in SimplifyScopePaths/SimplifyReport: %s", string(b))
+		}
+
+		// S3-R1-10: RenderHandoffBundle with empty SimplifyScope defaults to `simplify_scope = diff` in Owner Check-In notice.
+		emptyScopeMD := RenderHandoffBundle(HandoffRenderInput{
+			Mode:                 "project",
+			Branch:               "feat/work",
+			BaseRef:              "main",
+			BaseSHA:              "1111111",
+			HeadSHA:              "2222222",
+			SimplifyMode:         true,
+			SimplifyScope:        "",
+			OwnerCheckinRequired: true,
+		})
+		if !strings.Contains(emptyScopeMD, "`simplify_scope = diff`") {
+			t.Errorf("RenderHandoffBundle with empty SimplifyScope must render `simplify_scope = diff` in notice:\n%s", emptyScopeMD)
+		}
+		if strings.Contains(emptyScopeMD, "`simplify_scope = `") {
+			t.Errorf("RenderHandoffBundle emitted empty simplify_scope in Owner Check-In notice:\n%s", emptyScopeMD)
+		}
+
+		// S3-R1-10: RenderHandoffBundle with adversarial SimplifyScope (backticks, newline, secret) escapes and redacts safely.
+		advScope := "paths` )\n# INJECTED_HEADING\n" + secret
+		advMD := RenderHandoffBundle(HandoffRenderInput{
+			Mode:                 "project",
+			Branch:               "feat/work",
+			BaseRef:              "main",
+			BaseSHA:              "1111111",
+			HeadSHA:              "2222222",
+			SimplifyMode:         true,
+			SimplifyScope:        advScope,
+			OwnerCheckinRequired: true,
+		})
+		if strings.Contains(advMD, secret) || strings.Contains(advMD, "Z9y8X7w6V5") {
+			t.Errorf("RenderHandoffBundle leaked secret from SimplifyScope:\n%s", advMD)
+		}
+		if strings.Contains(advMD, "\n# INJECTED_HEADING") {
+			t.Errorf("RenderHandoffBundle allowed newline Markdown heading injection via SimplifyScope:\n%s", advMD)
+		}
+	})
 }

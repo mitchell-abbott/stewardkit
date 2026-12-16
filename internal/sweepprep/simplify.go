@@ -383,9 +383,14 @@ func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
 	if in.Dirty {
 		wtLabel = fmt.Sprintf("dirty (%d paths)", len(in.DirtyFiles))
 	}
+	var rep *simplify.SimplifyReport
+	if in.SimplifyReport != nil {
+		rc := in.SimplifyReport.RedactedCopy()
+		rep = &rc
+	}
 	scopeLabel := "_none_"
-	if in.SimplifyReport != nil && len(in.SimplifyReport.ScopePaths) > 0 {
-		scopeLabel = renderInlineCodeList(in.SimplifyReport.ScopePaths)
+	if rep != nil && len(rep.ScopePaths) > 0 {
+		scopeLabel = renderInlineCodeList(rep.ScopePaths)
 	}
 
 	lines := []string{
@@ -429,13 +434,13 @@ func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
 	}
 
 	lines = append(lines, "", "## Scoped File Inventory", "")
-	if in.SimplifyReport != nil && len(in.SimplifyReport.ScannedFiles) > 0 {
+	if rep != nil && len(rep.ScannedFiles) > 0 {
 		lines = append(lines,
 			fmt.Sprintf("- **Validated Scope Paths:** %s", scopeLabel),
-			fmt.Sprintf("- **Scanned Eligible Source Files:** %d (repo-wide scanned for caller analysis: %d)", in.SimplifyReport.ScannedFileCount, in.SimplifyReport.TotalRepoFilesScanned),
+			fmt.Sprintf("- **Scanned Eligible Source Files:** %d (repo-wide scanned for caller analysis: %d)", rep.ScannedFileCount, rep.TotalRepoFilesScanned),
 			"",
 		)
-		for _, rel := range in.SimplifyReport.ScannedFiles {
+		for _, rel := range rep.ScannedFiles {
 			lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(rel)))
 		}
 	} else {
@@ -443,7 +448,7 @@ func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
 	}
 
 	lines = append(lines, "", "## Simplification & Deduplication Candidates", "")
-	lines = append(lines, renderSimplifyCandidatesSection(in.SimplifyReport)...)
+	lines = append(lines, renderSimplifyCandidatesSection(rep)...)
 
 	if in.LiveRepoContext != nil {
 		lines = append(lines, "", "## Live Repo-Context Packet", "")
@@ -479,8 +484,8 @@ func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
 func renderOwnerCheckinNotice(scopeKind string) []string {
 	return []string{
 		fmt.Sprintf(
-			"> **Owner Plan Check-In Required** (`simplify_scope = %s`): Present the ranked simplification plan (selected candidates, target files, and pre/post test proof strategy) to the repository owner and obtain explicit approval **before** applying broad refactoring edits.",
-			scopeKind,
+			"> **Owner Plan Check-In Required** (%s): Present the ranked simplification plan (selected candidates, target files, and pre/post test proof strategy) to the repository owner and obtain explicit approval **before** applying broad refactoring edits.",
+			renderInlineCode("simplify_scope = "+prescreens.RedactSecretsInText(scopeKind)),
 		),
 	}
 }
@@ -542,11 +547,11 @@ func renderSimplifyCandidatesSection(raw *simplify.SimplifyReport) []string {
 			"| --- | --- | --- | --- | --- | --- | --- |",
 		)
 		for _, h := range rep.ComplexityHotspots {
-			loc := fmt.Sprintf("%s:%d-%d", h.Path, h.StartLine, h.EndLine)
+			loc := prescreens.RedactSecretsInText(fmt.Sprintf("%s:%d-%d", h.Path, h.StartLine, h.EndLine))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %d | %d | %d | %s | %s |",
 				escapeMDCell(renderInlineCode(loc)),
-				escapeMDCell(renderInlineCode(h.Symbol)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(h.Symbol))),
 				h.LineCount,
 				h.MaxNestingDepth,
 				h.BranchCount,
@@ -566,7 +571,7 @@ func renderSimplifyCandidatesSection(raw *simplify.SimplifyReport) []string {
 			"| --- | --- | --- | --- | --- |",
 		)
 		for _, u := range rep.UnusedHelperCandidates {
-			loc := fmt.Sprintf("%s:%d", u.Path, u.Line)
+			loc := prescreens.RedactSecretsInText(fmt.Sprintf("%s:%d", u.Path, u.Line))
 			verifyCell := "yes"
 			if !u.VerifyBeforeDeleting {
 				verifyCell = "no"
@@ -574,7 +579,7 @@ func renderSimplifyCandidatesSection(raw *simplify.SimplifyReport) []string {
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s | %s | %s |",
 				escapeMDCell(renderInlineCode(loc)),
-				escapeMDCell(renderInlineCode(u.Symbol)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(u.Symbol))),
 				verifyCell,
 				escapeMDCell(prescreens.RedactSecretsInText(u.Note)),
 				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(u.Snippet))),
@@ -592,7 +597,7 @@ func renderSimplifyCandidatesSection(raw *simplify.SimplifyReport) []string {
 			"| --- | --- | --- | --- |",
 		)
 		for _, p := range rep.RedundancyPatterns {
-			loc := fmt.Sprintf("%s:%d-%d", p.Path, p.StartLine, p.EndLine)
+			loc := prescreens.RedactSecretsInText(fmt.Sprintf("%s:%d-%d", p.Path, p.StartLine, p.EndLine))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s | %s |",
 				escapeMDCell(renderInlineCode(p.RuleID)),

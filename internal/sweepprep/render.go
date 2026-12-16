@@ -554,18 +554,18 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 	if in.PrevSHA != nil {
 		lines = append(lines, fmt.Sprintf("- **Previous Checkpoint:** %s", renderInlineCode(*in.PrevSHA)))
 	}
+	scopeLabel := in.SimplifyScope
+	if scopeLabel == "" {
+		scopeLabel = simplify.ScopeDiff
+	}
 	if in.SimplifyMode {
-		scopeLabel := in.SimplifyScope
-		if scopeLabel == "" {
-			scopeLabel = simplify.ScopeDiff
-		}
 		checkinLabel := "no"
 		if in.OwnerCheckinRequired {
 			checkinLabel = "yes"
 		}
 		lines = append(lines,
 			"- **Simplify Mode:** yes",
-			fmt.Sprintf("- **Simplify Scope:** %s", renderInlineCode(scopeLabel)),
+			fmt.Sprintf("- **Simplify Scope:** %s", renderInlineCode(prescreens.RedactSecretsInText(scopeLabel))),
 			fmt.Sprintf("- **Owner Plan Check-In Required:** %s", checkinLabel),
 		)
 	}
@@ -575,7 +575,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 	)
 	if in.SimplifyMode && in.OwnerCheckinRequired {
 		lines = append(lines, "")
-		lines = append(lines, renderOwnerCheckinNotice(in.SimplifyScope)...)
+		lines = append(lines, renderOwnerCheckinNotice(scopeLabel)...)
 	}
 	lines = append(lines,
 		"",
@@ -945,7 +945,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 		}
 		lines = append(lines,
 			"- **Simplify Mode:** yes",
-			fmt.Sprintf("- **Simplify Scope:** %s", renderInlineCode(scopeLabel)),
+			fmt.Sprintf("- **Simplify Scope:** %s", renderInlineCode(prescreens.RedactSecretsInText(scopeLabel))),
 			fmt.Sprintf("- **Owner Plan Check-In Required:** %s", checkinLabel),
 		)
 		if in.OwnerCheckinRequired {

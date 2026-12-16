@@ -16,8 +16,9 @@ func scanRedundancyPatterns(
 	var patterns []RedundancyPattern
 	switch spec.family {
 	case familyBrace:
-		patterns = append(patterns, scanBraceIfRedundancies(relPath, tokens, lines)...)
-		patterns = append(patterns, scanBracePassthroughWrappers(relPath, spec.id, tokens, lines)...)
+		braceMatch, parenMatch := buildMatchingDelimMaps(tokens)
+		patterns = append(patterns, scanBraceIfRedundancies(relPath, tokens, lines, braceMatch)...)
+		patterns = append(patterns, scanBracePassthroughWrappers(relPath, spec.id, tokens, lines, braceMatch, parenMatch)...)
 	case familyIndent:
 		patterns = append(patterns, scanIndentIfRedundancies(relPath, spec.id, lines, strippedIndentLines)...)
 		if spec.id == langPython {
@@ -69,6 +70,43 @@ func buildMatchingBraceMap(tokens []token) []int {
 	return match
 }
 
+// buildMatchingDelimMaps precomputes matching `{` <-> `}` and `(` <-> `)` indices in a single O(N) pass.
+func buildMatchingDelimMaps(tokens []token) ([]int, []int) {
+	braceMatch := make([]int, len(tokens))
+	parenMatch := make([]int, len(tokens))
+	for i := range tokens {
+		braceMatch[i] = -1
+		parenMatch[i] = -1
+	}
+	var braceStack, parenStack []int
+	for i, tok := range tokens {
+		if tok.kind != tokPunct {
+			continue
+		}
+		switch tok.text {
+		case "{":
+			braceStack = append(braceStack, i)
+		case "}":
+			if len(braceStack) > 0 {
+				open := braceStack[len(braceStack)-1]
+				braceStack = braceStack[:len(braceStack)-1]
+				braceMatch[open] = i
+				braceMatch[i] = open
+			}
+		case "(":
+			parenStack = append(parenStack, i)
+		case ")":
+			if len(parenStack) > 0 {
+				open := parenStack[len(parenStack)-1]
+				parenStack = parenStack[:len(parenStack)-1]
+				parenMatch[open] = i
+				parenMatch[i] = open
+			}
+		}
+	}
+	return braceMatch, parenMatch
+}
+
 func trimTrailingSemicolons(toks []token) []token {
 	for len(toks) > 0 && toks[len(toks)-1].kind == tokPunct && toks[len(toks)-1].text == ";" {
 		toks = toks[:len(toks)-1]
@@ -116,16 +154,19 @@ func tokensEqualExact(a, b []token) bool {
 	return true
 }
 
-func scanBraceIfRedundancies(relPath string, tokens []token, lines []string) []RedundancyPattern {
+func scanBraceIfRedundancies(relPath string, tokens []token, lines []string, braceMatch []int) []RedundancyPattern {
 	if len(tokens) == 0 {
 		return nil
 	}
-	braceMatch := buildMatchingBraceMap(tokens)
 	var out []RedundancyPattern
 	n := len(tokens)
 
 	for i := 0; i < n; i++ {
 		if tokens[i].kind != tokIdent || tokens[i].text != "if" {
+			continue
+		}
+		// Exclude `else if` chains (matching Python's `elif` exclusion).
+		if i > 0 && tokens[i-1].kind == tokIdent && tokens[i-1].text == "else" {
 			continue
 		}
 		// Find the `{` opening this `if`'s body (skipping parens/brackets and inline struct literals in Go conditions).
@@ -195,7 +236,7 @@ func scanBraceIfRedundancies(relPath string, tokens []token, lines []string) []R
 			tokens[close1+2].kind == tokPunct && tokens[close1+2].text == "{" {
 			open2 := close1 + 2
 			close2 := braceMatch[open2]
-			if close2 > open2 && tokensEqualExact(body1, tokens[open2+1:close2]) {
+			if close2 > open2 && len(body1) <= 256 && tokensEqualExact(body1, tokens[open2+1:close2]) {
 				startLine := int(tokens[i].line)
 				endLine := int(tokens[close2].line)
 				out = append(out, RedundancyPattern{
@@ -276,17 +317,31 @@ func scanIndentIfRedundancies(relPath string, lang langID, rawLines, strippedLin
 		trueLit, falseLit = "true", "false"
 	}
 
+	// Precompute for every line i the first index j > i with code[j].indent <= code[i].indent
+	// (or len(code) if none) in strictly O(L) time via a monotonic stack.
+	blockEnd := make([]int, len(code))
+	indentStack := make([]int, 0, 32)
+	for idx := len(code) - 1; idx >= 0; idx-- {
+		ind := code[idx].indent
+		for len(indentStack) > 0 && code[indentStack[len(indentStack)-1]].indent > ind {
+			indentStack = indentStack[:len(indentStack)-1]
+		}
+		if len(indentStack) == 0 {
+			blockEnd[idx] = len(code)
+		} else {
+			blockEnd[idx] = indentStack[len(indentStack)-1]
+		}
+		indentStack = append(indentStack, idx)
+	}
+
 	var out []RedundancyPattern
 	for i := 0; i < len(code); i++ {
 		cl := code[i]
 		if !strings.HasPrefix(cl.trimmed, "if ") || !strings.HasSuffix(cl.trimmed, ":") {
 			continue
 		}
-		// Collect body1 lines at indent > cl.indent.
-		j := i + 1
-		for j < len(code) && code[j].indent > cl.indent {
-			j++
-		}
+		// Collect body1 lines at indent > cl.indent in O(1).
+		j := blockEnd[i]
 		body1 := code[i+1 : j]
 		if len(body1) == 0 {
 			continue
@@ -303,10 +358,7 @@ func scanIndentIfRedundancies(relPath string, lang langID, rawLines, strippedLin
 			if bVal != "" && j < len(code) && code[j].indent == cl.indent {
 				opp := oppositeBool(bVal)
 				if code[j].trimmed == "else:" {
-					k := j + 1
-					for k < len(code) && code[k].indent > cl.indent {
-						k++
-					}
+					k := blockEnd[j]
 					body2 := code[j+1 : k]
 					if len(body2) == 1 && body2[0].trimmed == "return "+opp {
 						out = append(out, RedundancyPattern{
@@ -337,12 +389,9 @@ func scanIndentIfRedundancies(relPath string, lang langID, rawLines, strippedLin
 
 		// 2. Identical if/else branches (strictly `else:`, not `elif`).
 		if j < len(code) && code[j].indent == cl.indent && code[j].trimmed == "else:" {
-			k := j + 1
-			for k < len(code) && code[k].indent > cl.indent {
-				k++
-			}
+			k := blockEnd[j]
 			body2 := code[j+1 : k]
-			if len(body2) == len(body1) && len(body2) > 0 {
+			if len(body2) == len(body1) && len(body2) > 0 && len(body1) <= 128 {
 				same := true
 				base1 := body1[0].indent
 				base2 := body2[0].indent
@@ -381,11 +430,10 @@ type paramSpec struct {
 	variadic bool
 }
 
-func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, lines []string) []RedundancyPattern {
+func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, lines []string, braceMatch, parenMatch []int) []RedundancyPattern {
 	if len(tokens) == 0 {
 		return nil
 	}
-	braceMatch := buildMatchingBraceMap(tokens)
 	var out []RedundancyPattern
 	braceDepth := 0
 	n := len(tokens)
@@ -416,7 +464,7 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, l
 			if braceDepth == 0 && tok.kind == tokIdent && tok.text == "func" && i+2 < n && tokens[i+1].kind == tokIdent {
 				candName := tokens[i+1].text
 				if candName[0] >= 'a' && candName[0] <= 'z' && !isExcludedHelperName(candName, langGo) && tokens[i+2].text == "(" {
-					cp := findMatchingParen(tokens, i+2, n)
+					cp := parenMatch[i+2]
 					if cp > i+2 {
 						name, openParen, closeParen, declLine, matched = candName, i+2, cp, int(tok.line), true
 					}
@@ -428,7 +476,7 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, l
 				i+2 < n && tokens[i+1].kind == tokIdent && tokens[i+2].text == "(" {
 				candName := tokens[i+1].text
 				if !isExcludedHelperName(candName, langJSTS) {
-					cp := findMatchingParen(tokens, i+2, n)
+					cp := parenMatch[i+2]
 					if cp > i+2 {
 						name, openParen, closeParen, declLine, matched = candName, i+2, cp, int(tok.line), true
 					}
@@ -436,11 +484,11 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, l
 			}
 		case langRust:
 			if braceDepth == 0 && tok.kind == tokIdent && tok.text == "fn" &&
-				!hasRustPubBefore(tokens, i) &&
+				!isPrecededByKeywordsOnLine(tokens, i, "pub", "extern") &&
 				i+2 < n && tokens[i+1].kind == tokIdent && tokens[i+2].text == "(" {
 				candName := tokens[i+1].text
 				if !isExcludedHelperName(candName, langRust) {
-					cp := findMatchingParen(tokens, i+2, n)
+					cp := parenMatch[i+2]
 					if cp > i+2 {
 						name, openParen, closeParen, declLine, matched = candName, i+2, cp, int(tok.line), true
 					}
@@ -466,7 +514,7 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, l
 					if angleDepth == 0 && t == "(" && k > i+1 && tokens[k-1].kind == tokIdent {
 						candName := tokens[k-1].text
 						if !nonFuncHeaderKeywords[candName] && !isExcludedHelperName(candName, lang) {
-							cp := findMatchingParen(tokens, k, n)
+							cp := parenMatch[k]
 							if cp > k {
 								name, openParen, closeParen, declLine, matched = candName, k, cp, int(tok.line), true
 							}
@@ -497,6 +545,9 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, l
 		}
 		closeBrace := braceMatch[openBrace]
 		if closeBrace <= openBrace+1 {
+			continue
+		}
+		if closeParen-openParen > 128 || closeBrace-openBrace > 256 {
 			continue
 		}
 
@@ -566,6 +617,11 @@ func extractBraceParamNames(lang langID, paramToks []token) ([]paramSpec, bool) 
 		return []paramSpec{}, true
 	}
 	chunks := splitTokensByTopLevelComma(paramToks)
+	for _, ch := range chunks {
+		if len(ch) == 0 {
+			return nil, false
+		}
+	}
 	params := make([]paramSpec, 0, len(chunks))
 
 	switch lang {

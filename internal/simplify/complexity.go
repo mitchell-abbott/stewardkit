@@ -107,11 +107,58 @@ func scanComplexityHotspots(
 	}
 }
 
+func isGoControlHeaderStmt(tokens []token, stmtStart, curIdx int) bool {
+	if stmtStart >= curIdx || tokens[stmtStart].kind != tokIdent {
+		return false
+	}
+	switch tokens[stmtStart].text {
+	case "if", "for", "switch":
+		return true
+	case "else":
+		return stmtStart+1 < curIdx && tokens[stmtStart+1].kind == tokIdent && tokens[stmtStart+1].text == "if"
+	}
+	return false
+}
+
+func isGoControlHeaderBraceLiteral(tokens []token, stmtStart, openIdx, closeIdx, parenDepth, bracketDepth int) bool {
+	if closeIdx <= openIdx || closeIdx+1 >= len(tokens) {
+		return false
+	}
+	if parenDepth > 0 || bracketDepth > 0 {
+		return true
+	}
+	next := tokens[closeIdx+1].text
+	switch next {
+	case ",", ".", "[", "{", ")", "]", "==", "!=", "&&", "||", "+", "-", "*", "/", "<", "<=", ">", ">=":
+		return true
+	case ";":
+		// Distinguish `if x := T{}; ok {` from `if cond { body() }; nextStmt()`.
+		lower := max(stmtStart+1, openIdx-128)
+		for k := openIdx - 1; k >= lower; k-- {
+			if tokens[k].text == ":=" || tokens[k].text == "=" || tokens[k].text == "==" || tokens[k].text == "!=" {
+				semiLine := tokens[closeIdx+1].line
+				limit := min(closeIdx+64, len(tokens))
+				for m := closeIdx + 2; m < limit && tokens[m].line == semiLine; m++ {
+					if tokens[m].text == "{" {
+						return true
+					}
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
 func scanBraceComplexity(relPath string, lang langID, tokens []token, lines []string) []ComplexityHotspot {
 	if len(tokens) == 0 {
 		return nil
 	}
 	var hotspots []ComplexityHotspot
+	var braceMatch []int
+	if lang == langGo {
+		braceMatch = buildMatchingBraceMap(tokens)
+	}
 
 	type funcFrame struct {
 		symbol          string
@@ -121,10 +168,16 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token, lines []st
 		maxNestingDepth int
 		branchCount     int
 	}
+	type braceFrame struct {
+		isCtrl           bool
+		restoreStmtStart int // >= 0 when closing `}` restores stmtStart (Go composite literal in control header)
+	}
 
 	var active *funcFrame
-	var controlBraceStack []bool
+	var controlBraceStack []braceFrame
 	braceDepth := 0
+	parenDepth := 0
+	bracketDepth := 0
 	stmtStart := 0
 
 	for i := 0; i < len(tokens); i++ {
@@ -132,6 +185,43 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token, lines []st
 
 		if active != nil && braceBranchTokens[tok.text] {
 			active.branchCount++
+		}
+
+		// In Go, `if`, `for`, and `switch` are reserved statement-opening keywords and
+		// preceding statements do not require semicolons; anchor `stmtStart` directly on
+		// the control keyword so init `;` and composite literals work after any prior
+		// statement, `case ...:`, `default:`, label, or `else`.
+		if lang == langGo && active != nil && parenDepth == 0 && bracketDepth == 0 &&
+			tok.kind == tokIdent && (tok.text == "if" || tok.text == "for" || tok.text == "switch") {
+			stmtStart = i
+			continue
+		}
+
+		if tok.kind == tokPunct {
+			switch tok.text {
+			case "(":
+				parenDepth++
+				continue
+			case ")":
+				if parenDepth > 0 {
+					parenDepth--
+				}
+				continue
+			case "[":
+				bracketDepth++
+				continue
+			case "]":
+				if bracketDepth > 0 {
+					bracketDepth--
+				}
+				continue
+			case ":":
+				if parenDepth == 0 && bracketDepth == 0 && stmtStart < i && tokens[stmtStart].kind == tokIdent &&
+					(tokens[stmtStart].text == "case" || tokens[stmtStart].text == "default" || i == stmtStart+1) {
+					stmtStart = i + 1
+				}
+				continue
+			}
 		}
 
 		if tok.kind == tokPunct && tok.text == "{" {
@@ -144,6 +234,8 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token, lines []st
 						baseBraceDepth: braceDepth,
 					}
 					controlBraceStack = controlBraceStack[:0]
+					parenDepth = 0
+					bracketDepth = 0
 					stmtStart = i + 1
 					continue
 				}
@@ -154,8 +246,21 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token, lines []st
 
 			// Inside an active function body.
 			braceDepth++
-			isCtrl := isBraceControlHeader(tokens, stmtStart, i)
-			controlBraceStack = append(controlBraceStack, isCtrl)
+			if lang == langGo && isGoControlHeaderStmt(tokens, stmtStart, i) &&
+				isGoControlHeaderBraceLiteral(tokens, stmtStart, i, braceMatch[i], parenDepth, bracketDepth) {
+				controlBraceStack = append(controlBraceStack, braceFrame{
+					isCtrl:           false,
+					restoreStmtStart: stmtStart,
+				})
+				stmtStart = i + 1
+				continue
+			}
+
+			isCtrl := parenDepth == 0 && bracketDepth == 0 && isBraceControlHeader(tokens, stmtStart, i)
+			controlBraceStack = append(controlBraceStack, braceFrame{
+				isCtrl:           isCtrl,
+				restoreStmtStart: -1,
+			})
 			if isCtrl {
 				active.curControlDepth++
 				if active.curControlDepth > active.maxNestingDepth {
@@ -167,6 +272,7 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token, lines []st
 		}
 
 		if tok.kind == tokPunct && tok.text == "}" {
+			nextStmtStart := i + 1
 			if active != nil {
 				if braceDepth == active.baseBraceDepth {
 					endLine := int(tok.line)
@@ -179,7 +285,7 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token, lines []st
 						active.branchCount >= complexityBranchCountThreshold {
 						hotspots = append(hotspots, ComplexityHotspot{
 							Path:            relPath,
-							Symbol:          active.symbol,
+							Symbol:          strings.Clone(active.symbol),
 							StartLine:       active.startLine,
 							EndLine:         endLine,
 							LineCount:       lineCount,
@@ -191,22 +297,33 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token, lines []st
 					}
 					active = nil
 					controlBraceStack = controlBraceStack[:0]
+					parenDepth = 0
+					bracketDepth = 0
 				} else if len(controlBraceStack) > 0 {
-					wasCtrl := controlBraceStack[len(controlBraceStack)-1]
+					frame := controlBraceStack[len(controlBraceStack)-1]
 					controlBraceStack = controlBraceStack[:len(controlBraceStack)-1]
-					if wasCtrl && active.curControlDepth > 0 {
+					if frame.isCtrl && active.curControlDepth > 0 {
 						active.curControlDepth--
+					}
+					if frame.restoreStmtStart >= 0 {
+						nextStmtStart = frame.restoreStmtStart
 					}
 				}
 			}
 			if braceDepth > 0 {
 				braceDepth--
 			}
-			stmtStart = i + 1
+			stmtStart = nextStmtStart
 			continue
 		}
 
 		if tok.kind == tokPunct && tok.text == ";" {
+			if parenDepth > 0 || bracketDepth > 0 {
+				continue
+			}
+			if lang == langGo && isGoControlHeaderStmt(tokens, stmtStart, i) {
+				continue
+			}
 			stmtStart = i + 1
 		}
 	}
@@ -435,7 +552,7 @@ func scanIndentComplexity(relPath string, lang langID, rawLines, strippedLines [
 			fn.branchCount >= complexityBranchCountThreshold {
 			hotspots = append(hotspots, ComplexityHotspot{
 				Path:            relPath,
-				Symbol:          fn.symbol,
+				Symbol:          strings.Clone(fn.symbol),
 				StartLine:       fn.startLine,
 				EndLine:         endLine,
 				LineCount:       lineCount,
@@ -614,14 +731,20 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token, lines []
 		return false
 	}
 
+	cachedElixirLine := int32(-1)
+	lastElixirInlineDoIdx := -1
 	hasInlineElixirDo := func(idx int) bool {
 		line := tokens[idx].line
-		for k := idx + 1; k < len(tokens) && tokens[k].line == line; k++ {
-			if tokens[k].text == "do" && k+1 < len(tokens) && tokens[k+1].text == ":" {
-				return true
+		if line != cachedElixirLine {
+			cachedElixirLine = line
+			lastElixirInlineDoIdx = -1
+			for k := idx + 1; k < len(tokens) && tokens[k].line == line; k++ {
+				if tokens[k].text == "do" && k+1 < len(tokens) && tokens[k+1].text == ":" {
+					lastElixirInlineDoIdx = k
+				}
 			}
 		}
-		return false
+		return lastElixirInlineDoIdx > idx
 	}
 
 	for i := 0; i < len(tokens); i++ {
@@ -695,7 +818,7 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token, lines []
 							active.branchCount >= complexityBranchCountThreshold {
 							hotspots = append(hotspots, ComplexityHotspot{
 								Path:            relPath,
-								Symbol:          active.symbol,
+								Symbol:          strings.Clone(active.symbol),
 								StartLine:       active.startLine,
 								EndLine:         endLine,
 								LineCount:       lineCount,
@@ -753,7 +876,7 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token, lines []
 							active.branchCount >= complexityBranchCountThreshold {
 							hotspots = append(hotspots, ComplexityHotspot{
 								Path:            relPath,
-								Symbol:          active.symbol,
+								Symbol:          strings.Clone(active.symbol),
 								StartLine:       active.startLine,
 								EndLine:         endLine,
 								LineCount:       lineCount,
@@ -825,7 +948,7 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token, lines []
 							active.branchCount >= complexityBranchCountThreshold {
 							hotspots = append(hotspots, ComplexityHotspot{
 								Path:            relPath,
-								Symbol:          active.symbol,
+								Symbol:          strings.Clone(active.symbol),
 								StartLine:       active.startLine,
 								EndLine:         endLine,
 								LineCount:       lineCount,

@@ -6,10 +6,9 @@ import (
 )
 
 type privateHelperDef struct {
-	path    string
-	symbol  string
-	line    int
-	snippet string
+	path   string
+	symbol string
+	line   int
 }
 
 func isExcludedHelperName(name string, lang langID) bool {
@@ -96,16 +95,16 @@ func extractGoPrivateHelpers(relPath string, tokens []token, lines []string) []p
 			continue
 		}
 		out = append(out, privateHelperDef{
-			path:    relPath,
-			symbol:  name,
-			line:    int(tok.line),
-			snippet: extractRedactedSnippet(lines, int(tok.line), int(tok.line)),
+			path:   relPath,
+			symbol: strings.Clone(name),
+			line:   int(tok.line),
 		})
 	}
 	return out
 }
 
 func extractPythonPrivateHelpers(relPath string, rawLines, stripped []string) []privateHelperDef {
+	_ = rawLines
 	var out []privateHelperDef
 	prevNonEmpty := ""
 	for idx, sLine := range stripped {
@@ -121,10 +120,9 @@ func extractPythonPrivateHelpers(relPath string, rawLines, stripped []string) []
 					!strings.HasPrefix(prevNonEmpty, "@") {
 					lineNum := idx + 1
 					out = append(out, privateHelperDef{
-						path:    relPath,
-						symbol:  sym,
-						line:    lineNum,
-						snippet: extractRedactedSnippet(rawLines, lineNum, lineNum),
+						path:   relPath,
+						symbol: strings.Clone(sym),
+						line:   lineNum,
 					})
 				}
 			}
@@ -135,6 +133,7 @@ func extractPythonPrivateHelpers(relPath string, rawLines, stripped []string) []
 }
 
 func extractJSTSPrivateHelpers(relPath string, tokens []token, lines []string) []privateHelperDef {
+	_ = lines
 	var out []privateHelperDef
 	braceDepth := 0
 	for i := 0; i < len(tokens); i++ {
@@ -172,10 +171,9 @@ func extractJSTSPrivateHelpers(relPath string, tokens []token, lines []string) [
 			continue
 		}
 		out = append(out, privateHelperDef{
-			path:    relPath,
-			symbol:  name,
-			line:    int(tok.line),
-			snippet: extractRedactedSnippet(lines, int(tok.line), int(tok.line)),
+			path:   relPath,
+			symbol: strings.Clone(name),
+			line:   int(tok.line),
 		})
 	}
 	return out
@@ -200,11 +198,8 @@ func extractRustPrivateHelpers(relPath string, tokens []token, lines []string) [
 		if braceDepth != 0 || tok.kind != tokIdent || tok.text != "fn" {
 			continue
 		}
+		// Skip `pub fn`, `pub(crate) fn`, `pub(super) fn`, `extern fn`.
 		if isPrecededByKeywordsOnLine(tokens, i, "pub", "extern") {
-			continue
-		}
-		// Also skip `pub(crate) fn` / `pub(super) fn`.
-		if hasRustPubBefore(tokens, i) {
 			continue
 		}
 		if i+2 >= len(tokens) || tokens[i+1].kind != tokIdent {
@@ -222,26 +217,16 @@ func extractRustPrivateHelpers(relPath string, tokens []token, lines []string) [
 			continue
 		}
 		out = append(out, privateHelperDef{
-			path:    relPath,
-			symbol:  name,
-			line:    int(tok.line),
-			snippet: extractRedactedSnippet(lines, int(tok.line), int(tok.line)),
+			path:   relPath,
+			symbol: strings.Clone(name),
+			line:   int(tok.line),
 		})
 	}
 	return out
 }
 
-func hasRustPubBefore(tokens []token, fnIdx int) bool {
-	line := tokens[fnIdx].line
-	for k := fnIdx - 1; k >= 0 && tokens[k].line == line; k-- {
-		if tokens[k].kind == tokIdent && (tokens[k].text == "pub" || tokens[k].text == "extern") {
-			return true
-		}
-	}
-	return false
-}
-
 func extractModifierPrivateHelpers(relPath string, lang langID, tokens []token, lines []string) []privateHelperDef {
+	_ = lines
 	var out []privateHelperDef
 	n := len(tokens)
 	for i := 0; i < n; i++ {
@@ -305,10 +290,9 @@ func extractModifierPrivateHelpers(relPath string, lang langID, tokens []token, 
 			continue
 		}
 		out = append(out, privateHelperDef{
-			path:    relPath,
-			symbol:  name,
-			line:    int(tok.line),
-			snippet: extractRedactedSnippet(lines, int(tok.line), int(tok.line)),
+			path:   relPath,
+			symbol: strings.Clone(name),
+			line:   int(tok.line),
 		})
 	}
 	return out
@@ -316,7 +300,11 @@ func extractModifierPrivateHelpers(relPath string, lang langID, tokens []token, 
 
 func isPrecededByKeywordsOnLine(tokens []token, idx int, keywords ...string) bool {
 	line := tokens[idx].line
-	for k := idx - 1; k >= 0 && tokens[k].line == line; k-- {
+	lower := max(0, idx-16)
+	for k := idx - 1; k >= lower && tokens[k].line == line; k-- {
+		if tokens[k].kind == tokPunct && (tokens[k].text == ";" || tokens[k].text == "{" || tokens[k].text == "}") {
+			break
+		}
 		if tokens[k].kind != tokIdent {
 			continue
 		}
@@ -330,9 +318,11 @@ func isPrecededByKeywordsOnLine(tokens []token, idx int, keywords ...string) boo
 }
 
 func hasPrecedingDirective(lines []string, declLine int, prefixes ...string) bool {
-	// Check up to 3 non-empty lines immediately preceding declLine.
+	// Check up to 3 non-empty lines within a bounded raw lookback window above declLine.
+	const maxLookbackLines = 8
+	minLine := max(1, declLine-maxLookbackLines)
 	checked := 0
-	for ln := declLine - 1; ln >= 1 && checked < 3; ln-- {
+	for ln := declLine - 1; ln >= minLine && checked < 3; ln-- {
 		trimmed := strings.TrimSpace(lines[ln-1])
 		if trimmed == "" {
 			continue
