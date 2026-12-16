@@ -42,6 +42,15 @@ const (
 	DefaultSpecialistsMinMatchScore      = 5.0
 	DefaultSpecialistsTTLDays            = 30
 	DefaultSpecialistsInstalledStaleDays = 90
+
+	// Default [stewardkit.simplify] settings and validation bounds.
+	DefaultSimplifyMinLines     = 8
+	DefaultSimplifyTestMinLines = 15
+	DefaultSimplifyMinTokens    = 50
+	MinSimplifyLines            = 3
+	MaxSimplifyLines            = 200
+	MinSimplifyTokens           = 10
+	MaxSimplifyTokens           = 2000
 )
 
 // Mode values for resolved configuration.
@@ -133,6 +142,7 @@ var (
 		"docs",
 		"tests",
 		"specialists",
+		"simplify",
 	)
 	gitKeys = toSet(
 		"default_branch",
@@ -178,6 +188,13 @@ var (
 		"ttl_days",
 		"installed_stale_days",
 	)
+	simplifyKeys = toSet(
+		"dedup_prescreen",
+		"min_lines",
+		"test_min_lines",
+		"min_tokens",
+		"ignore_globs",
+	)
 
 	// Exact 7-key allowlist for .stewardkit.local.toml and Project Mode user fallbacks:
 	//   1. orchestration_mode
@@ -191,7 +208,7 @@ var (
 	LocalAllowedTables         = toSet("docs", "hygiene")
 	LocalAllowedDocsKeys       = toSet("timezone", "clock_format")
 	LocalAllowedHygieneKeys    = toSet("min_free_disk_gb", "disk_check_path", "allow_overnight_loops")
-	localLockedTables          = toSet("bar", "git", "tests", "specialists")
+	localLockedTables          = toSet("bar", "git", "tests", "specialists", "simplify")
 	localLockedStewardkitKeys  = setDiff(stewardkitKeys, LocalAllowedStewardkitKeys, LocalAllowedTables, localLockedTables)
 	localLockedDocsKeys        = setDiff(docsKeys, LocalAllowedDocsKeys)
 	localLockedHygieneKeys     = setDiff(hygieneKeys, LocalAllowedHygieneKeys)
@@ -208,6 +225,7 @@ var (
 		"bar",
 		"docs",
 		"specialists",
+		"simplify",
 		"projectless",
 	)
 	UserAllowedGitKeys         = toSet("delivery_mode", "blocked_staged_globs")
@@ -215,6 +233,7 @@ var (
 	UserAllowedBarKeys         = toSet("security_audit", "performance_audit")
 	UserAllowedDocsKeys        = toSet("timezone", "clock_format")
 	UserAllowedSpecialistsKeys = toSet("tailor_missing", "min_match_score", "ttl_days", "installed_stale_days")
+	UserAllowedSimplifyKeys    = toSet("dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs")
 	UserAllowedProjectlessKeys = toSet("state_mode", "exclude_paths")
 
 	userRepoOnlyStewardkitKeys  = setDiff(stewardkitKeys, UserAllowedStewardkitKeys)
@@ -222,6 +241,7 @@ var (
 	userRepoOnlyBarKeys         = setDiff(barKeys, UserAllowedBarKeys)
 	userRepoOnlyDocsKeys        = setDiff(docsKeys, UserAllowedDocsKeys)
 	userRepoOnlySpecialistsKeys = setDiff(specialistsKeys, UserAllowedSpecialistsKeys)
+	userRepoOnlySimplifyKeys    = setDiff(simplifyKeys, UserAllowedSimplifyKeys)
 
 	nonExemptConfigNames = toSet(strings.ToLower(ConfigFilename), strings.ToLower(LocalConfigFilename))
 )
@@ -236,6 +256,7 @@ type ProfilePreset struct {
 	BarRealCasesOnly           bool
 	HygieneMaxFollowupsCheckin int
 	HygieneAllowOvernightLoops bool
+	SimplifyDedupPrescreen     bool
 }
 
 // ProfileDefaults maps each profile name to its canonical defaults.
@@ -249,6 +270,7 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarRealCasesOnly:           false,
 		HygieneMaxFollowupsCheckin: 0,
 		HygieneAllowOvernightLoops: false,
+		SimplifyDedupPrescreen:     false,
 	},
 	"standard": {
 		OrchestrationMode:          "auto",
@@ -259,6 +281,7 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarRealCasesOnly:           false,
 		HygieneMaxFollowupsCheckin: 2,
 		HygieneAllowOvernightLoops: false,
+		SimplifyDedupPrescreen:     true,
 	},
 	"strict": {
 		OrchestrationMode:          "subagents",
@@ -269,6 +292,7 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarRealCasesOnly:           false,
 		HygieneMaxFollowupsCheckin: 2,
 		HygieneAllowOvernightLoops: false,
+		SimplifyDedupPrescreen:     true,
 	},
 }
 
@@ -700,6 +724,88 @@ func validateSpecialistsRepoDir(value string) (string, error) {
 	return cleaned, nil
 }
 
+// SimplifyConfig represents [stewardkit.simplify].
+type SimplifyConfig struct {
+	DedupPrescreen bool     `json:"dedup_prescreen"`
+	MinLines       int      `json:"min_lines"`
+	TestMinLines   int      `json:"test_min_lines"`
+	MinTokens      int      `json:"min_tokens"`
+	IgnoreGlobs    []string `json:"ignore_globs"`
+}
+
+// DefaultSimplifyConfig returns a SimplifyConfig with profile-appropriate defaults.
+// DedupPrescreen is disabled in the "light" profile and enabled in "standard" and "strict".
+func DefaultSimplifyConfig(profile string) SimplifyConfig {
+	return SimplifyConfig{
+		DedupPrescreen: profile != "light",
+		MinLines:       DefaultSimplifyMinLines,
+		TestMinLines:   DefaultSimplifyTestMinLines,
+		MinTokens:      DefaultSimplifyMinTokens,
+		IgnoreGlobs:    []string{},
+	}
+}
+
+// Validate normalizes and validates SimplifyConfig in place.
+func (s *SimplifyConfig) Validate() error {
+	if s.MinLines < MinSimplifyLines || s.MinLines > MaxSimplifyLines {
+		return newConfigError(
+			"simplify.min_lines must be between %d and %d (got %d)",
+			MinSimplifyLines, MaxSimplifyLines, s.MinLines,
+		)
+	}
+	if s.TestMinLines < MinSimplifyLines || s.TestMinLines > MaxSimplifyLines {
+		return newConfigError(
+			"simplify.test_min_lines must be between %d and %d (got %d)",
+			MinSimplifyLines, MaxSimplifyLines, s.TestMinLines,
+		)
+	}
+	if s.MinTokens < MinSimplifyTokens || s.MinTokens > MaxSimplifyTokens {
+		return newConfigError(
+			"simplify.min_tokens must be between %d and %d (got %d)",
+			MinSimplifyTokens, MaxSimplifyTokens, s.MinTokens,
+		)
+	}
+	ignore, err := validateSimplifyIgnoreGlobs(s.IgnoreGlobs)
+	if err != nil {
+		return err
+	}
+	s.IgnoreGlobs = ignore
+	return nil
+}
+
+func validateSimplifyIgnoreGlobs(values []string) ([]string, error) {
+	cleaned := make([]string, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for i, item := range values {
+		for _, r := range item {
+			if unicode.IsControl(r) {
+				return nil, newConfigError("simplify.ignore_globs[%d] must not contain control characters (got %q)", i, item)
+			}
+		}
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			return nil, newConfigError("simplify.ignore_globs[%d] must be a non-empty string", i)
+		}
+		if fsutil.IsAnchoredPath(trimmed) {
+			return nil, newConfigError("simplify.ignore_globs[%d] must be a relative glob pattern inside the repo (got %q)", i, item)
+		}
+		norm := strings.ReplaceAll(trimmed, `\`, "/")
+		if strings.HasPrefix(norm, "/") {
+			return nil, newConfigError("simplify.ignore_globs[%d] must be a relative glob pattern inside the repo (got %q)", i, item)
+		}
+		for _, seg := range strings.Split(norm, "/") {
+			if seg == ".." {
+				return nil, newConfigError("simplify.ignore_globs[%d] must not contain '..' traversal segments (got %q)", i, item)
+			}
+		}
+		if !seen[trimmed] {
+			seen[trimmed] = true
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	return cleaned, nil
+}
+
 // ProjectlessConfig represents [stewardkit.projectless] in user-level config.toml.
 type ProjectlessConfig struct {
 	StateMode    string   `json:"state_mode"`
@@ -768,6 +874,7 @@ type Config struct {
 	Docs                         DocsConfig
 	Tests                        TestsConfig
 	Specialists                  SpecialistsConfig
+	Simplify                     SimplifyConfig
 	LocalOverrides               []string
 	ConfigWarnings               []string
 	Mode                         string
@@ -794,6 +901,7 @@ type ConfigDict struct {
 	Docs                         DocsConfig        `json:"docs"`
 	Tests                        TestsConfig       `json:"tests"`
 	Specialists                  SpecialistsConfig `json:"specialists"`
+	Simplify                     SimplifyConfig    `json:"simplify"`
 }
 
 // ToDict converts Config into its JSON-serializable nested structure with non-nil slices.
@@ -833,6 +941,13 @@ func (c *Config) ToDict() ConfigDict {
 			Command:         nonNilStrings(c.Tests.Command),
 		},
 		Specialists: c.Specialists,
+		Simplify: SimplifyConfig{
+			DedupPrescreen: c.Simplify.DedupPrescreen,
+			MinLines:       c.Simplify.MinLines,
+			TestMinLines:   c.Simplify.TestMinLines,
+			MinTokens:      c.Simplify.MinTokens,
+			IgnoreGlobs:    nonNilStrings(c.Simplify.IgnoreGlobs),
+		},
 	}
 }
 
@@ -887,6 +1002,11 @@ func (d ConfigDict) FlatItems() []KeyValue {
 		{"specialists.min_match_score", d.Specialists.MinMatchScore},
 		{"specialists.ttl_days", d.Specialists.TTLDays},
 		{"specialists.installed_stale_days", d.Specialists.InstalledStaleDays},
+		{"simplify.dedup_prescreen", d.Simplify.DedupPrescreen},
+		{"simplify.min_lines", d.Simplify.MinLines},
+		{"simplify.test_min_lines", d.Simplify.TestMinLines},
+		{"simplify.min_tokens", d.Simplify.MinTokens},
+		{"simplify.ignore_globs", d.Simplify.IgnoreGlobs},
 	}
 }
 
@@ -925,6 +1045,7 @@ func DefaultConfigForProfile(profile string) (*Config, error) {
 		Docs:                         DefaultDocsConfig(),
 		Tests:                        DefaultTestsConfig(),
 		Specialists:                  DefaultSpecialistsConfig(),
+		Simplify:                     DefaultSimplifyConfig(profile),
 		LocalOverrides:               []string{},
 		ConfigWarnings:               []string{},
 		Mode:                         ModeProject,
@@ -995,6 +1116,9 @@ func (c *Config) Validate() error {
 	if err := c.Specialists.Validate(); err != nil {
 		return err
 	}
+	if err := c.Simplify.Validate(); err != nil {
+		return err
+	}
 	if c.LocalOverrides, err = validateStringSlice(c.LocalOverrides, "local_overrides", true, false, false, true); err != nil {
 		return err
 	}
@@ -1023,6 +1147,7 @@ type UserConfig struct {
 	Bar            map[string]any
 	Docs           map[string]any
 	Specialists    map[string]any
+	Simplify       map[string]any
 	ProjectlessRaw map[string]any
 	Projectless    ProjectlessConfig
 	Warnings       []string
@@ -1081,6 +1206,17 @@ func (u *UserConfig) ToMap() map[string]any {
 		}
 		out["specialists"] = m
 	}
+	if len(u.Simplify) > 0 {
+		m := make(map[string]any, len(u.Simplify))
+		for k, v := range u.Simplify {
+			if sl, ok := v.([]string); ok {
+				m[k] = nonNilStrings(sl)
+			} else {
+				m[k] = v
+			}
+		}
+		out["simplify"] = m
+	}
 	if len(u.ProjectlessRaw) > 0 {
 		m := make(map[string]any, len(u.ProjectlessRaw))
 		for k, v := range u.ProjectlessRaw {
@@ -1137,6 +1273,11 @@ func (u *UserConfig) FlatItems() []KeyValue {
 	for _, key := range []string{"tailor_missing", "min_match_score", "ttl_days", "installed_stale_days"} {
 		if v, ok := u.Specialists[key]; ok {
 			items = append(items, KeyValue{Key: "specialists." + key, Value: v})
+		}
+	}
+	for _, key := range []string{"dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs"} {
+		if v, ok := u.Simplify[key]; ok {
+			items = append(items, KeyValue{Key: "simplify." + key, Value: v})
 		}
 	}
 	for _, key := range []string{"state_mode", "exclude_paths"} {

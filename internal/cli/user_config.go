@@ -329,7 +329,7 @@ func (a *App) newUserConfigBackfillCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "backfill",
-		Short: "Surgically backfill missing [stewardkit.specialists] defaults and legacy catalog in user config.toml.",
+		Short: "Surgically backfill missing [stewardkit.specialists] and [stewardkit.simplify] defaults and legacy catalog in user config.toml.",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			homeDir, err := resolveHomeFlag(homeFlag)

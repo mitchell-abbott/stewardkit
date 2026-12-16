@@ -66,6 +66,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestConfigMatrixStage7ListAndPreCommitCommands`: Verifies `findings list`, `nits list`, and `sweep-prep --pre-commit` across workflow profiles (`light`, `standard`, `strict`), storage and repository modes (Project single-file, per-branch directory, disabled docs, Global chat, Global external, Excluded), `hygiene.max_followups_before_checkin` boundaries, and `bar.security_audit`/`bar.performance_audit` toggles.
 - `TestConfigMatrixSpecialistsPrecedenceAndBackfillContract`: Verifies `[stewardkit.specialists]` defaults across workflow profiles, Project Mode versus Global Mode versus Excluded Mode precedence, forced Global Mode storage defaults, `.stewardkit.local.toml` lock-out, and `stewardkit config` source provenance.
 - `TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix`: Verifies tailored specialist routing, `sweep-prep` (standard and `--baseline` with `--cache-dir`), and `doctor` CLI contracts across `profile`, `orchestration_mode`, `specialists.tailor_missing`, and `specialists.storage` combinations, alongside Global Mode zero-footprint isolation forcing cache storage and ignoring repository specialist directories.
+- `TestConfigMatrixSimplifyPrecedenceAndBackfillContract`: Verifies `[stewardkit.simplify]` profile-aware defaults across workflow profiles (`light`, `standard`, `strict`), explicit `light`-profile overrides, Project Mode isolation from user config, Global Mode user-config inheritance, Excluded Mode resolution, `.stewardkit.local.toml` lock-out via CLI, and surgical idempotent `sync --backfill-config` migration.
 
 ### internal/cli/orchestration_mode_contract_test.go
 
@@ -143,6 +144,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestFindRepoRootExternalStateExcludeHomeAndUserConfigTargetDotDotFailClosed`: Verifies fail-closed symlink-traversal handling across `FindRepoRoot`, external state directories, exclusion home resolution, and user-config targets.
 - `TestSpecialistsConfigValidationPrecedenceAndUserConfig`: Verifies `[stewardkit.specialists]` defaults across all profiles, strict field and `repo_dir` path validation, `.stewardkit.local.toml` lock-out, user-config rejection of repo-only keys, Global Mode versus Project Mode precedence, and TOML serialization.
 - `TestBackfillProjectAndUserConfigTOML`: Verifies surgical, comment-preserving, and `CRLF`-preserving TOML backfill for Project Mode and user-level configs including partial tables, custom catalog retention, multiline-string safety, idempotency, dry-run planning, and symlink or dangling-ancestor fail-closed guards.
+- `TestSimplifyConfigValidationPrecedenceAndUserConfig`: Verifies profile-aware `[stewardkit.simplify]` defaults, TOML serialization, boundary value acceptance and `ignore_globs` trimming and deduplication, fail-closed validation of out-of-range, wrong-type, control-character, absolute, and traversal values, `.stewardkit.local.toml` lock-out, and user-config serialization, Global Mode inheritance, Project Mode isolation, and Excluded Mode handling.
+- `TestBackfillSimplifyProjectAndUserConfigTOML`: Verifies profile-aware surgical `[stewardkit.simplify]` backfill across Project Mode and user-level TOML configs including partial tables, comments, `CRLF` line endings, multiline-string decoys, dotted keys, reversed section ordering, idempotency, and fail-closed rejection of inline `[stewardkit].simplify` tables.
 
 ### internal/delivery/delivery_test.go
 
@@ -180,6 +183,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene`: Verifies doctor checks covering repo rule sync drift, test-doc parity, doc-reading tests, and nits directory hygiene.
 - `TestRunDoctorFailsClosedOnInvalidRepoTargetsAndThirdPartyPluginJSON`: Verifies that `RunDoctor` fails closed on invalid repository target paths and refuses third-party `plugin.json` directories as kit roots.
 - `TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill`: Verifies `doctor` reporting across installed, repository-stored, and cached specialist tiers (including stale, invalid, and aged installed specialist warnings), Global Mode ignoring repository specialist directories, and advisory `config_backfill` warnings before and after project and user config backfill.
+- `TestDoctorConfigBackfillSimplifyAndSpecialistsWording`: Verifies `doctor` advisory `config_backfill` wording when `[stewardkit.simplify]`, `[stewardkit.specialists]`, or both tables are missing across project and user configs, and confirms profile-aware backfill clears the warning cleanly.
 
 ### internal/findings/findings_test.go
 

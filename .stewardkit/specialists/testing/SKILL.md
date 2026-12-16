@@ -5,7 +5,7 @@ tailored: true
 domain: testing
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "205ccf2da9863aa23350c68eb248ce321fa4614475f1db712050f78fdbcfd425"
+rules_hash: "a2183b64e0b0682715e6b7d43f00845d7932e5bbbd2f720897ad75225f8dacd3"
 generated_at: "2026-12-16T01:45:20Z"
 ---
 
@@ -32,7 +32,7 @@ This specialist governs unit, integration, adversarial security, performance-bou
   - `orchestration_mode`: `subagents`, `auto`, and `single-agent` (including local/user overrides on top of a strict shared repo config) in `internal/cli/orchestration_mode_contract_test.go`.
   - `profile`: `light`, `standard`, and `strict`.
   - Mode boundaries: Project Mode, Global Mode (chat and external state), and Excluded Mode (ensuring Global Mode does not leak project `bar.protected_files` or `bar.exempt_review_files` and forces cache storage without touching repo specialist directories).
-  - Policy axes: `bar.*`, `docs.*`, `git.*`, `hygiene.*`, `tests.*`, `projectless.*`, `[stewardkit.specialists]`, `.stewardkit.local.toml` allowlist vs. locked-key rejection, and user-config precedence in `internal/cli/config_matrix_contract_test.go`.
+  - Policy axes: `bar.*`, `docs.*`, `git.*`, `hygiene.*`, `tests.*`, `projectless.*`, `[stewardkit.specialists]`, `[stewardkit.simplify]`, `.stewardkit.local.toml` allowlist vs. locked-key rejection, and user-config precedence in `internal/cli/config_matrix_contract_test.go`.
 - **1:1 `docs/tests.md` Parity Invariant**: Because `bar.require_tests_doc_parity = true`, every discovered Go `Test*`, `Benchmark*`, `Fuzz*`, or `Example*` function must be documented in `docs/tests.md` under its exact `### <relative/path>` heading in exact source order as a `- \`TestName\`: ...` bullet with no missing, extra, misplaced, or duplicate entries. Update `docs/tests.md` in the same change as any test addition, rename, or deletion.
 - **Zero Doc-Reading Tests Invariant**: Because `tests.check_doc_readers = true`, tests must exercise compiled Go functions, CLI commands via `cli.NewApp(&stdout, &stderr).Execute(...)`, or embedded assets—never read real repository Markdown documentation (`README.md`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `docs/*.md`) to assert behavior. Synthetic Markdown files written inside `t.TempDir()` to test `internal/testparity`, `internal/checkbar`, `internal/markers`, or `internal/skills` must remain strictly confined to temp fixtures.
 - **Hermetic Environment & Filesystem Isolation**:

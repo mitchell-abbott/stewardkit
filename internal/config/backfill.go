@@ -48,6 +48,33 @@ var (
 	}
 )
 
+type tableBackfillTarget struct {
+	tableName string
+	specs     []backfillKeySpec
+}
+
+func resolveBackfillProfile(origParsed map[string]any) string {
+	if origWK, ok := origParsed["stewardkit"].(map[string]any); ok {
+		if rawProf, hasProf := origWK["profile"]; hasProf {
+			if s, isStr := rawProf.(string); isStr && s != "" {
+				return s
+			}
+		}
+	}
+	return "standard"
+}
+
+func simplifyBackfillSpecs(profile string) []backfillKeySpec {
+	def := DefaultSimplifyConfig(profile)
+	return []backfillKeySpec{
+		{key: "dedup_prescreen", tomlVal: tomlBool(def.DedupPrescreen), expected: def.DedupPrescreen},
+		{key: "min_lines", tomlVal: fmt.Sprintf("%d", def.MinLines), expected: int64(def.MinLines)},
+		{key: "test_min_lines", tomlVal: fmt.Sprintf("%d", def.TestMinLines), expected: int64(def.TestMinLines)},
+		{key: "min_tokens", tomlVal: fmt.Sprintf("%d", def.MinTokens), expected: int64(def.MinTokens)},
+		{key: "ignore_globs", tomlVal: tomlStrList(def.IgnoreGlobs), expected: []any{}},
+	}
+}
+
 func detectLineEnding(text string) string {
 	if strings.Contains(text, "\r\n") {
 		return "\r\n"
@@ -374,23 +401,23 @@ type tomlScanInfo struct {
 	catalogValStart int
 	catalogValEnd   int
 
-	hasSpecTableHeader    bool
-	hasSpecSubtableHeader bool
-	specInsertPos         int // end of last assignment inside [stewardkit.specialists], or end of its header line
+	hasTableHeader    bool
+	hasSubtableHeader bool
+	insertPos         int // end of last assignment inside [stewardkit.<tableName>], or end of its header line
 
-	hasSpecInlineTable bool
+	hasInlineTable bool
 
-	hasSpecDottedInWK   bool
-	specDottedInsertPos int
-	specDottedKeyPrefix string // "specialists." inside [stewardkit], or "stewardkit.specialists." at root
+	hasDottedInWK   bool
+	dottedInsertPos int
+	dottedKeyPrefix string // "<tableName>." inside [stewardkit], or "stewardkit.<tableName>." at root
 }
 
-func scanTOMLForBackfill(text string) tomlScanInfo {
+func scanTOMLForBackfill(text, tableName string) tomlScanInfo {
 	info := tomlScanInfo{
-		catalogValStart:     -1,
-		catalogValEnd:       -1,
-		specInsertPos:       -1,
-		specDottedInsertPos: -1,
+		catalogValStart: -1,
+		catalogValEnd:   -1,
+		insertPos:       -1,
+		dottedInsertPos: -1,
 	}
 	n := len(text)
 	pos := 0
@@ -420,12 +447,12 @@ func scanTOMLForBackfill(text string) tomlScanInfo {
 			lineEnd := skipTOMLLine(text, pos)
 			if sec, _, ok := parseTOMLKeyPath(text, pos+offset); ok {
 				section = sec
-				if len(sec) >= 2 && sec[0] == "stewardkit" && sec[1] == "specialists" {
+				if tableName != "" && len(sec) >= 2 && sec[0] == "stewardkit" && sec[1] == tableName {
 					if !isArrayTable && len(sec) == 2 {
-						info.hasSpecTableHeader = true
-						info.specInsertPos = lineEnd
+						info.hasTableHeader = true
+						info.insertPos = lineEnd
 					} else if len(sec) >= 3 {
-						info.hasSpecSubtableHeader = true
+						info.hasSubtableHeader = true
 					}
 				}
 			}
@@ -458,23 +485,25 @@ func scanTOMLForBackfill(text string) tomlScanInfo {
 			if second == "recommended_specialist_catalog" {
 				info.catalogValStart = valStart
 				info.catalogValEnd = valEnd
-			} else if second == "specialists" && valStart < n && text[valStart] == '{' {
-				info.hasSpecInlineTable = true
+			} else if tableName != "" && second == tableName && valStart < n && text[valStart] == '{' {
+				info.hasInlineTable = true
 			}
 		}
 
-		if len(section) == 2 && section[0] == "stewardkit" && section[1] == "specialists" {
-			info.specInsertPos = lineEnd
-		} else if (len(section) == 0 || (len(section) == 1 && section[0] == "stewardkit")) &&
-			fullLen >= 3 &&
-			tomlPathAt(section, keyPath, 0) == "stewardkit" &&
-			tomlPathAt(section, keyPath, 1) == "specialists" {
-			info.hasSpecDottedInWK = true
-			info.specDottedInsertPos = lineEnd
-			if len(section) == 1 {
-				info.specDottedKeyPrefix = "specialists."
-			} else {
-				info.specDottedKeyPrefix = "stewardkit.specialists."
+		if tableName != "" {
+			if len(section) == 2 && section[0] == "stewardkit" && section[1] == tableName {
+				info.insertPos = lineEnd
+			} else if (len(section) == 0 || (len(section) == 1 && section[0] == "stewardkit")) &&
+				fullLen >= 3 &&
+				tomlPathAt(section, keyPath, 0) == "stewardkit" &&
+				tomlPathAt(section, keyPath, 1) == tableName {
+				info.hasDottedInWK = true
+				info.dottedInsertPos = lineEnd
+				if len(section) == 1 {
+					info.dottedKeyPrefix = tableName + "."
+				} else {
+					info.dottedKeyPrefix = "stewardkit." + tableName + "."
+				}
 			}
 		}
 		pos = lineEnd
@@ -486,7 +515,7 @@ func backfillTOML(
 	text string,
 	origParsed map[string]any,
 	label string,
-	specs []backfillKeySpec,
+	targets []tableBackfillTarget,
 ) (string, map[string]any, []string, bool, error) {
 	var origWK map[string]any
 	if rawWK, ok := origParsed["stewardkit"]; ok {
@@ -506,37 +535,52 @@ func backfillTOML(
 		}
 	}
 
-	var origSpec map[string]any
-	if origWK != nil {
-		if rawSpec, ok := origWK["specialists"]; ok {
-			specMap, isMap := rawSpec.(map[string]any)
-			if !isMap {
-				return "", nil, nil, false, newConfigError("[stewardkit.specialists] in %s must be a table", label)
+	type pendingTable struct {
+		tableName    string
+		origTable    map[string]any
+		missingSpecs []backfillKeySpec
+	}
+
+	pending := make([]pendingTable, 0, len(targets))
+	totalMissing := 0
+	for _, target := range targets {
+		var origTbl map[string]any
+		if origWK != nil {
+			if rawTbl, ok := origWK[target.tableName]; ok {
+				tblMap, isMap := rawTbl.(map[string]any)
+				if !isMap {
+					return "", nil, nil, false, newConfigError("[stewardkit.%s] in %s must be a table", target.tableName, label)
+				}
+				origTbl = tblMap
 			}
-			origSpec = specMap
 		}
+		var missing []backfillKeySpec
+		for _, spec := range target.specs {
+			if origTbl == nil {
+				missing = append(missing, spec)
+			} else if _, exists := origTbl[spec.key]; !exists {
+				missing = append(missing, spec)
+			}
+		}
+		totalMissing += len(missing)
+		pending = append(pending, pendingTable{
+			tableName:    target.tableName,
+			origTable:    origTbl,
+			missingSpecs: missing,
+		})
 	}
 
-	var missingSpecs []backfillKeySpec
-	for _, spec := range specs {
-		if origSpec == nil {
-			missingSpecs = append(missingSpecs, spec)
-		} else if _, exists := origSpec[spec.key]; !exists {
-			missingSpecs = append(missingSpecs, spec)
-		}
-	}
-
-	if !needClearCatalog && len(missingSpecs) == 0 {
+	if !needClearCatalog && totalMissing == 0 {
 		return text, origParsed, []string{}, false, nil
 	}
 
 	eol := detectLineEnding(text)
 	updated := text
-	changes := make([]string, 0, len(missingSpecs)+1)
-	scan := scanTOMLForBackfill(updated)
+	changes := make([]string, 0, totalMissing+1)
 
 	// Step 1: Surgically clear legacy default recommended_specialist_catalog -> ""
 	if needClearCatalog {
+		scan := scanTOMLForBackfill(updated, "")
 		if scan.catalogValStart < 0 {
 			return "", nil, nil, false, newConfigError(
 				"unable to safely locate [stewardkit].recommended_specialist_catalog in %s "+
@@ -545,60 +589,59 @@ func backfillTOML(
 			)
 		}
 		updated = updated[:scan.catalogValStart] + `""` + updated[scan.catalogValEnd:]
-		delta := 2 - (scan.catalogValEnd - scan.catalogValStart)
-		if scan.specInsertPos >= scan.catalogValEnd {
-			scan.specInsertPos += delta
-		}
-		if scan.specDottedInsertPos >= scan.catalogValEnd {
-			scan.specDottedInsertPos += delta
-		}
 		changes = append(changes, `cleared legacy recommended_specialist_catalog default to ""`)
 	}
 
-	// Step 2: Surgically insert missing [stewardkit.specialists] keys or append table
-	if len(missingSpecs) > 0 {
+	// Step 2: Surgically insert missing keys or append each target table in order.
+	addedByTable := make(map[string][]backfillKeySpec, len(pending))
+	for _, pt := range pending {
+		if len(pt.missingSpecs) == 0 {
+			continue
+		}
+		addedByTable[pt.tableName] = pt.missingSpecs
+		scan := scanTOMLForBackfill(updated, pt.tableName)
 		switch {
-		case scan.hasSpecTableHeader && scan.specInsertPos >= 0:
+		case scan.hasTableHeader && scan.insertPos >= 0:
 			var block strings.Builder
-			if scan.specInsertPos > 0 && updated[scan.specInsertPos-1] != '\n' {
+			if scan.insertPos > 0 && updated[scan.insertPos-1] != '\n' {
 				block.WriteString(eol)
 			}
-			for _, spec := range missingSpecs {
+			for _, spec := range pt.missingSpecs {
 				block.WriteString(spec.key)
 				block.WriteString(" = ")
 				block.WriteString(spec.tomlVal)
 				block.WriteString(eol)
-				changes = append(changes, fmt.Sprintf("added specialists.%s = %s", spec.key, spec.tomlVal))
+				changes = append(changes, fmt.Sprintf("added %s.%s = %s", pt.tableName, spec.key, spec.tomlVal))
 			}
-			updated = updated[:scan.specInsertPos] + block.String() + updated[scan.specInsertPos:]
+			updated = updated[:scan.insertPos] + block.String() + updated[scan.insertPos:]
 
-		case scan.hasSpecInlineTable:
+		case scan.hasInlineTable:
 			return "", nil, nil, false, newConfigError(
-				"unable to backfill missing keys into inline [stewardkit].specialists table in %s "+
-					"(convert it to a [stewardkit.specialists] table manually)",
-				label,
+				"unable to backfill missing keys into inline [stewardkit].%s table in %s "+
+					"(convert it to a [stewardkit.%s] table manually)",
+				pt.tableName, label, pt.tableName,
 			)
 
-		case scan.hasSpecDottedInWK && scan.specDottedInsertPos >= 0 && scan.specDottedKeyPrefix != "":
+		case scan.hasDottedInWK && scan.dottedInsertPos >= 0 && scan.dottedKeyPrefix != "":
 			var block strings.Builder
-			if scan.specDottedInsertPos > 0 && updated[scan.specDottedInsertPos-1] != '\n' {
+			if scan.dottedInsertPos > 0 && updated[scan.dottedInsertPos-1] != '\n' {
 				block.WriteString(eol)
 			}
-			for _, spec := range missingSpecs {
-				block.WriteString(scan.specDottedKeyPrefix)
+			for _, spec := range pt.missingSpecs {
+				block.WriteString(scan.dottedKeyPrefix)
 				block.WriteString(spec.key)
 				block.WriteString(" = ")
 				block.WriteString(spec.tomlVal)
 				block.WriteString(eol)
-				changes = append(changes, fmt.Sprintf("added specialists.%s = %s", spec.key, spec.tomlVal))
+				changes = append(changes, fmt.Sprintf("added %s.%s = %s", pt.tableName, spec.key, spec.tomlVal))
 			}
-			updated = updated[:scan.specDottedInsertPos] + block.String() + updated[scan.specDottedInsertPos:]
+			updated = updated[:scan.dottedInsertPos] + block.String() + updated[scan.dottedInsertPos:]
 
-		case origSpec != nil && !scan.hasSpecSubtableHeader:
+		case pt.origTable != nil && !scan.hasSubtableHeader:
 			return "", nil, nil, false, newConfigError(
-				"unable to safely locate [stewardkit.specialists] in %s "+
+				"unable to safely locate [stewardkit.%s] in %s "+
 					"(inline tables must be updated manually)",
-				label,
+				pt.tableName, label,
 			)
 
 		default:
@@ -613,16 +656,18 @@ func backfillTOML(
 					block.WriteString(eol)
 				}
 			}
-			block.WriteString("[stewardkit.specialists]")
+			block.WriteString("[stewardkit.")
+			block.WriteString(pt.tableName)
+			block.WriteString("]")
 			block.WriteString(eol)
-			for _, spec := range missingSpecs {
+			for _, spec := range pt.missingSpecs {
 				block.WriteString(spec.key)
 				block.WriteString(" = ")
 				block.WriteString(spec.tomlVal)
 				block.WriteString(eol)
 			}
 			updated += block.String()
-			changes = append(changes, "added [stewardkit.specialists] section with defaults")
+			changes = append(changes, fmt.Sprintf("added [stewardkit.%s] section with defaults", pt.tableName))
 		}
 	}
 
@@ -631,7 +676,11 @@ func backfillTOML(
 	if err != nil {
 		return "", nil, nil, false, wrapConfigError(err, "rewritten %s failed TOML validation: %v", label, err)
 	}
-	if err := verifyBackfillSemanticDiff(origParsed, newParsed, label, needClearCatalog, missingSpecs); err != nil {
+	tableNames := make([]string, 0, len(targets))
+	for _, target := range targets {
+		tableNames = append(tableNames, target.tableName)
+	}
+	if err := verifyBackfillSemanticDiff(origParsed, newParsed, label, needClearCatalog, tableNames, addedByTable); err != nil {
 		return "", nil, nil, false, err
 	}
 
@@ -642,7 +691,8 @@ func verifyBackfillSemanticDiff(
 	origParsed, newParsed map[string]any,
 	label string,
 	clearedCatalog bool,
-	addedSpecs []backfillKeySpec,
+	tableNames []string,
+	addedByTable map[string][]backfillKeySpec,
 ) error {
 	origOther := copyWithoutKey(origParsed, "stewardkit")
 	newOther := copyWithoutKey(newParsed, "stewardkit")
@@ -656,8 +706,11 @@ func verifyBackfillSemanticDiff(
 		return newConfigError("rewritten %s missing [stewardkit] table; aborting", label)
 	}
 
-	origWKRest := copyWithoutKeys(origWK, "recommended_specialist_catalog", "specialists")
-	newWKRest := copyWithoutKeys(newWK, "recommended_specialist_catalog", "specialists")
+	exemptWK := make([]string, 0, len(tableNames)+1)
+	exemptWK = append(exemptWK, "recommended_specialist_catalog")
+	exemptWK = append(exemptWK, tableNames...)
+	origWKRest := copyWithoutKeys(origWK, exemptWK...)
+	newWKRest := copyWithoutKeys(newWK, exemptWK...)
 	if !reflect.DeepEqual(origWKRest, newWKRest) {
 		return newConfigError("rewritten %s altered unrelated [stewardkit] settings; aborting", label)
 	}
@@ -672,42 +725,45 @@ func verifyBackfillSemanticDiff(
 		}
 	}
 
-	if len(addedSpecs) == 0 {
-		if !reflect.DeepEqual(origWK["specialists"], newWK["specialists"]) {
-			return newConfigError("rewritten %s unexpectedly altered [stewardkit.specialists]; aborting", label)
+	for _, tableName := range tableNames {
+		addedSpecs := addedByTable[tableName]
+		if len(addedSpecs) == 0 {
+			if !reflect.DeepEqual(origWK[tableName], newWK[tableName]) {
+				return newConfigError("rewritten %s unexpectedly altered [stewardkit.%s]; aborting", label, tableName)
+			}
+			continue
 		}
-		return nil
-	}
 
-	origSpec, _ := origWK["specialists"].(map[string]any)
-	newSpec, ok := newWK["specialists"].(map[string]any)
-	if !ok {
-		return newConfigError("rewritten %s missing [stewardkit.specialists] table; aborting", label)
-	}
-	expectedAdded := make(map[string]any, len(addedSpecs))
-	for _, spec := range addedSpecs {
-		expectedAdded[spec.key] = spec.expected
-	}
-	for k, origVal := range origSpec {
-		newVal, exists := newSpec[k]
-		if !exists || !reflect.DeepEqual(origVal, newVal) {
-			return newConfigError("rewritten %s altered existing specialists.%s setting; aborting", label, k)
+		origTbl, _ := origWK[tableName].(map[string]any)
+		newTbl, ok := newWK[tableName].(map[string]any)
+		if !ok {
+			return newConfigError("rewritten %s missing [stewardkit.%s] table; aborting", label, tableName)
 		}
-	}
-	for k, expectedVal := range expectedAdded {
-		newVal, exists := newSpec[k]
-		if !exists || !reflect.DeepEqual(newVal, expectedVal) {
-			return newConfigError("rewritten %s did not set expected default for specialists.%s; aborting", label, k)
+		expectedAdded := make(map[string]any, len(addedSpecs))
+		for _, spec := range addedSpecs {
+			expectedAdded[spec.key] = spec.expected
 		}
-	}
-	for k := range newSpec {
-		if origSpec != nil {
-			if _, existed := origSpec[k]; existed {
-				continue
+		for k, origVal := range origTbl {
+			newVal, exists := newTbl[k]
+			if !exists || !reflect.DeepEqual(origVal, newVal) {
+				return newConfigError("rewritten %s altered existing %s.%s setting; aborting", label, tableName, k)
 			}
 		}
-		if _, wasAdded := expectedAdded[k]; !wasAdded {
-			return newConfigError("rewritten %s introduced unexpected specialists.%s key; aborting", label, k)
+		for k, expectedVal := range expectedAdded {
+			newVal, exists := newTbl[k]
+			if !exists || !reflect.DeepEqual(newVal, expectedVal) {
+				return newConfigError("rewritten %s did not set expected default for %s.%s; aborting", label, tableName, k)
+			}
+		}
+		for k := range newTbl {
+			if origTbl != nil {
+				if _, existed := origTbl[k]; existed {
+					continue
+				}
+			}
+			if _, wasAdded := expectedAdded[k]; !wasAdded {
+				return newConfigError("rewritten %s introduced unexpected %s.%s key; aborting", label, tableName, k)
+			}
 		}
 	}
 	return nil
@@ -735,8 +791,9 @@ func copyWithoutKeys(m map[string]any, excludes ...string) map[string]any {
 }
 
 // BackfillProjectConfigTOML surgically backfills missing [stewardkit.specialists]
-// defaults and migrates LegacyDefaultSpecialistCatalog to "" in project
-// .stewardkit.toml text, validating the rewritten config in memory before returning.
+// and [stewardkit.simplify] defaults and migrates LegacyDefaultSpecialistCatalog
+// to "" in project .stewardkit.toml text, validating the rewritten config in memory
+// before returning.
 func BackfillProjectConfigTOML(text, label string) (*BackfillResult, error) {
 	if label == "" {
 		label = ConfigFilename
@@ -751,7 +808,11 @@ func BackfillProjectConfigTOML(text, label string) (*BackfillResult, error) {
 		return nil, err
 	}
 
-	updated, newParsed, changes, changed, err := backfillTOML(text, origParsed, label, projectSpecialistsBackfillSpecs)
+	targets := []tableBackfillTarget{
+		{tableName: "specialists", specs: projectSpecialistsBackfillSpecs},
+		{tableName: "simplify", specs: simplifyBackfillSpecs(resolveBackfillProfile(origParsed))},
+	}
+	updated, newParsed, changes, changed, err := backfillTOML(text, origParsed, label, targets)
 	if err != nil {
 		return nil, err
 	}
@@ -779,9 +840,9 @@ func BackfillProjectConfigTOML(text, label string) (*BackfillResult, error) {
 }
 
 // BackfillUserConfigTOML surgically backfills missing Global Mode
-// [stewardkit.specialists] defaults (never repo-only storage/repo_dir) and
-// migrates LegacyDefaultSpecialistCatalog to "" in user config.toml text,
-// validating the rewritten user config in memory before returning.
+// [stewardkit.specialists] (never repo-only storage/repo_dir) and
+// [stewardkit.simplify] defaults and migrates LegacyDefaultSpecialistCatalog to ""
+// in user config.toml text, validating the rewritten user config in memory before returning.
 func BackfillUserConfigTOML(text, label string) (*BackfillResult, error) {
 	if label == "" {
 		label = UserConfigFilename
@@ -794,7 +855,11 @@ func BackfillUserConfigTOML(text, label string) (*BackfillResult, error) {
 		return nil, err
 	}
 
-	updated, newParsed, changes, changed, err := backfillTOML(text, origParsed, label, userSpecialistsBackfillSpecs)
+	targets := []tableBackfillTarget{
+		{tableName: "specialists", specs: userSpecialistsBackfillSpecs},
+		{tableName: "simplify", specs: simplifyBackfillSpecs(resolveBackfillProfile(origParsed))},
+	}
+	updated, newParsed, changes, changed, err := backfillTOML(text, origParsed, label, targets)
 	if err != nil {
 		return nil, err
 	}
