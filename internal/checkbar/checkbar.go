@@ -599,6 +599,48 @@ func replaceAllWithTrailingWB(s string, lower string, re *regexp.Regexp, checkTr
 	return b.String()
 }
 
+// SafeRuntimeVersionLanguageSpec declares safe runtime version prefixes
+// recognized by ScanTestsDocForFigures for one canonical language.
+type SafeRuntimeVersionLanguageSpec struct {
+	Name          string
+	Status        prescreens.LanguageSupportStatus
+	Rationale     string
+	RuntimeTokens []string
+	SampleVersion string
+}
+
+// SafeRuntimeVersionLanguageRegistry declares safe runtime version label support
+// for all 27 canonical languages in exact testparsers.SupportedLanguageNames() order.
+var SafeRuntimeVersionLanguageRegistry = []SafeRuntimeVersionLanguageSpec{
+	{Name: "Python", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"python"}, SampleVersion: "Python 3.12"},
+	{Name: "JS/TS/TSX", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"node", "node.js", "typescript", "javascript", "deno", "bun"}, SampleVersion: "Node.js 22.1"},
+	{Name: "Go", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"go"}, SampleVersion: "Go 1.24"},
+	{Name: "Rust", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"rust"}, SampleVersion: "Rust 1.84"},
+	{Name: "Java", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"java"}, SampleVersion: "Java 21.0"},
+	{Name: "Kotlin", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"kotlin"}, SampleVersion: "Kotlin 2.1"},
+	{Name: "C#", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"c#"}, SampleVersion: "C# 13.0"},
+	{Name: "Swift", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"swift"}, SampleVersion: "Swift 6.0"},
+	{Name: "PHP", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"php"}, SampleVersion: "PHP 8.4"},
+	{Name: "Zig", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"zig"}, SampleVersion: "Zig 0.14"},
+	{Name: "C/C++", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"c++"}, SampleVersion: "C++ 20.0"},
+	{Name: "Dart", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"dart"}, SampleVersion: "Dart 3.6"},
+	{Name: "Gleam", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"gleam"}, SampleVersion: "Gleam 1.6"},
+	{Name: "Elixir", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"elixir"}, SampleVersion: "Elixir 1.18"},
+	{Name: "Scala", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"scala"}, SampleVersion: "Scala 3.6"},
+	{Name: "Ruby", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"ruby"}, SampleVersion: "Ruby 3.4"},
+	{Name: "Lua", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"lua"}, SampleVersion: "Lua 5.4"},
+	{Name: "Perl", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"perl"}, SampleVersion: "Perl 5.40"},
+	{Name: "Bats", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"bats", "bash", "shell", "zsh"}, SampleVersion: "Bats 1.11"},
+	{Name: "PowerShell", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"powershell"}, SampleVersion: "PowerShell 7.4"},
+	{Name: "R", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"r"}, SampleVersion: "R 4.4"},
+	{Name: "VB.NET", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"vb", "vb.net"}, SampleVersion: "VB.NET 16.9"},
+	{Name: "SQL", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"sql", "postgresql", "postgres", "mysql", "sqlite"}, SampleVersion: "SQL 2023.1"},
+	{Name: "COBOL", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"cobol"}, SampleVersion: "COBOL 3.2"},
+	{Name: "Terraform/OpenTofu", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"terraform", "opentofu"}, SampleVersion: "Terraform 1.9"},
+	{Name: "OPA/Rego", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"opa", "rego"}, SampleVersion: "Rego 1.0"},
+	{Name: "Helm", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"helm"}, SampleVersion: "Helm 3.16"},
+}
+
 // stripSafeTechLetterTokens strips letter-prefixed safe technical tokens
 // (standards/protocols, RFC/PEP/CVE/CWE/WCAG, v-versions, and language/OS
 // version labels) in a single O(len(s)) pass with zero allocations when no
@@ -651,8 +693,16 @@ func stripSafeTechLetterTokens(s string) string {
 			cls = safeClassC
 		case "python", "windows", "macos", "linux", "go", "rust", "java",
 			"kotlin", "swift", "php", "ruby", "perl", "lua", "dart", "scala",
-			"elixir", "gleam", "zig", "vb":
+			"elixir", "gleam", "zig", "bats", "bash", "shell", "zsh",
+			"powershell", "r", "sql", "postgresql", "postgres", "mysql",
+			"sqlite", "cobol", "terraform", "opentofu", "opa", "rego", "helm",
+			"typescript", "javascript", "deno", "bun":
 			cls = safeClassRuntime
+		case "vb":
+			cls = safeClassRuntime
+			if wEnd+4 <= n && s[wEnd] == '.' && (s[wEnd+1]|0x20) == 'n' && (s[wEnd+2]|0x20) == 'e' && (s[wEnd+3]|0x20) == 't' {
+				prefixEnd = wEnd + 4
+			}
 		case "node":
 			cls = safeClassRuntime
 			if wEnd+3 <= n && s[wEnd] == '.' && (s[wEnd+1]|0x20) == 'j' && (s[wEnd+2]|0x20) == 's' {

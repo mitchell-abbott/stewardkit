@@ -33,6 +33,25 @@ const (
 	SeverityWarn = checks.StatusWarn
 )
 
+// LanguageSupportStatus indicates whether a subsystem actively supports a
+// canonical language or companion format, or marks it explicitly not applicable.
+type LanguageSupportStatus string
+
+const (
+	LanguageSupported     LanguageSupportStatus = "supported"
+	LanguageNotApplicable LanguageSupportStatus = "not_applicable"
+)
+
+// LanguageCapability declares a subsystem's support status, rationale (required
+// when Status == LanguageNotApplicable), and associated file extensions for a
+// canonical language or companion format.
+type LanguageCapability struct {
+	Name       string
+	Status     LanguageSupportStatus
+	Rationale  string
+	Extensions []string
+}
+
 const (
 	maxFindingsPerCategory = 50
 	maxSnippetChars        = 120

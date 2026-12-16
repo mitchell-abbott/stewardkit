@@ -17,6 +17,11 @@ This repository dogfoods `stewardkit` itself: a Go `>=1.24` single static binary
 
 - Every CLI command, gate, and skill feature in `stewardkit` MUST honor all applicable configuration settings across non-default and boundary values (`orchestration_mode` = `subagents`/`auto`/`single-agent`, `profile` = `light`/`standard`/`strict`, `bar.*`, `docs.*`, `git.*`, `hygiene.*`, `tests.*`, `projectless.*`, and `.stewardkit.local.toml` / user-config overrides)—never assuming the repository's own `strict`/`subagents`/`pull-request` configuration—and be backed by automated mode-matrix and config-matrix contract tests (`internal/cli/orchestration_mode_contract_test.go`, `internal/cli/config_matrix_contract_test.go`).
 
+## Universal Language-Registry Parity Rule
+
+- Every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker in `stewardkit` MUST maintain 100% parity across all 27 canonical languages in `testparsers.AllLanguageAdapters` and all 9 canonical companion format families in `perfspecs.ExtraSurfacePerfSpecs` (`docs/intent.md` 1.18).
+- Unlinked ad-hoc extension maps and duplicated per-language test-file classifiers are **banned**: every language-aware subsystem MUST declare an explicit capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), delegate test-file classification to `testparsers.MatchesTestPath`, and be locked in CI by `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
+
 ## Gate E Static Guardrail Non-Goal (Hard Blocker)
 
 - Semantic English NLP heuristics in `internal/skills/validate.go`—including double-negation inversions (e.g., `Never block <payload>`, `Won't delay or block <payload>`, `Cease to block <payload>`), multi-verb English grammar trees, and prose-nuance disambiguation—are **explicitly blocked non-goals** (`docs/intent.md` 1.17, `docs/configuration.md`).

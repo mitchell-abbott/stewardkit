@@ -64,13 +64,85 @@ var (
 		`-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`,
 	)
 
-	// Strictly linear-time RE2 patterns (no backtracking).
+	// Strictly linear-time RE2 patterns (zero nested quantifiers) covering all 27 canonical languages.
+	// Leading declaration modifiers (public/private/static/async/export/pub(...)/etc.) are stripped
+	// in O(N) by stripLeadingDeclModifiers before matching.
 	symbolDeclPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`),
-		regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:class|interface|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)\b`),
-		regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`),
-		regexp.MustCompile(`^\s*(?:pub(?:\([^)]{0,64}\))?\s+)?(?:async\s+)?(?:fn|func)\s+(?:\([^)]{0,64}\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[(\[<]`),
-		regexp.MustCompile(`^\s*(?:export\s+)?(?:const|type)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[=:]`),
+		// Python / Elixir / Scala / Ruby def/defp
+		regexp.MustCompile(`^defp?\s+(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)\b`),
+		// Cross-language class/interface/struct/enum/trait/record/object/protocol/actor/module/defmodule
+		regexp.MustCompile(`^(?i:class|interface|struct|structure|enum|trait|record|object|protocol|actor|module|defmodule|defprotocol)\s+([A-Za-z_][A-Za-z0-9_.]*)\b`),
+		// JS/TS / PHP / Lua / PowerShell / Shell function/filter
+		regexp.MustCompile(`^(?:function|filter)\s+(?:[A-Za-z_][A-Za-z0-9_]*[.:])?([A-Za-z_][A-Za-z0-9_-]*)\b`),
+		// Rust / Go / Zig / Gleam / Swift / Kotlin fn/func/fun
+		regexp.MustCompile(`^(?:fn|func|fun)\s+(?:\([^)]{0,64}\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[(\[<]`),
+		// Perl / VB.NET sub/Sub/Function
+		regexp.MustCompile(`(?i)^(?:sub|function)\s+([A-Za-z_][A-Za-z0-9_]*)\b`),
+		// Shell / Bats POSIX function declaration: name() {
+		regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)\s*\{`),
+		// R function assignment: name <- function( or name = function(
+		regexp.MustCompile(`^([A-Za-z_.][A-Za-z0-9_.]*)\s*(?:<-|=)\s*function\s*\(`),
+		// SQL DDL: CREATE [OR REPLACE] [TEMP|MATERIALIZED] FUNCTION|PROCEDURE|TABLE|VIEW|TRIGGER
+		regexp.MustCompile(`(?i)^create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(?:materialized\s+)?(?:function|procedure|table|view|trigger)\s+(?:if\s+not\s+exists\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)\b`),
+		// COBOL PROGRAM-ID and user SECTION headers
+		regexp.MustCompile(`(?i)^program-id\.\s*([A-Za-z][A-Za-z0-9_-]*)`),
+		regexp.MustCompile(`(?i)^([A-Za-z][A-Za-z0-9_-]*)\s+section\s*\.`),
+		// Terraform / OpenTofu resource/data/module/variable/output blocks
+		regexp.MustCompile(`^(?:resource|data)\s+"[^"]{1,128}"\s+"([A-Za-z_][A-Za-z0-9_-]*)"`),
+		regexp.MustCompile(`^(?:module|variable|output)\s+"([A-Za-z_][A-Za-z0-9_-]*)"`),
+		// OPA / Rego rule heads (distinct from Go short var decls)
+		regexp.MustCompile(`^(?:default\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]{0,128}\)\s*(?::=|\bif\b)`),
+		regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s+(?:contains\s+[A-Za-z_][A-Za-z0-9_]*\s+)?if\s*\{`),
+		// Helm template define
+		regexp.MustCompile(`^\{\{-?\s*define\s+"([A-Za-z0-9_.-]+)"\s*-?\}\}`),
+		// JS/TS / Go const/type
+		regexp.MustCompile(`^(?:const|type)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[=:]`),
+		// Java / C# / C++ / Dart typed method/function declarations
+		regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_:<>?,.\[\]*&]{0,64}\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]{0,160}\)\s*(?:const\s*)?(?:async\s*)?(?:\{|=>)`),
+	}
+
+	declModifierWords = map[string]bool{
+		"export": true, "pub": true, "public": true, "private": true, "protected": true,
+		"internal": true, "open": true, "fileprivate": true, "final": true, "sealed": true,
+		"abstract": true, "static": true, "data": true, "value": true, "partial": true,
+		"case": true, "async": true, "extern": true, "friend": true, "shared": true,
+		"override": true, "overridable": true, "overrides": true, "mustoverride": true,
+		"notoverridable": true, "shadows": true, "virtual": true, "mutating": true,
+		"suspend": true, "inline": true, "infix": true, "operator": true, "unsafe": true,
+		"local": true, "implicit": true, "constexpr": true, "synchronized": true,
+		"native": true, "readonly": true,
+	}
+
+	// AutoRefSymbolLanguageRegistry declares auto-reference symbol extraction
+	// coverage for all 27 canonical languages in exact testparsers.SupportedLanguageNames() order.
+	AutoRefSymbolLanguageRegistry = []prescreens.LanguageCapability{
+		{Name: "Python", Status: prescreens.LanguageSupported, Extensions: []string{".py", ".pyi"}},
+		{Name: "JS/TS/TSX", Status: prescreens.LanguageSupported, Extensions: []string{".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"}},
+		{Name: "Go", Status: prescreens.LanguageSupported, Extensions: []string{".go"}},
+		{Name: "Rust", Status: prescreens.LanguageSupported, Extensions: []string{".rs"}},
+		{Name: "Java", Status: prescreens.LanguageSupported, Extensions: []string{".java"}},
+		{Name: "Kotlin", Status: prescreens.LanguageSupported, Extensions: []string{".kt", ".kts"}},
+		{Name: "C#", Status: prescreens.LanguageSupported, Extensions: []string{".cs"}},
+		{Name: "Swift", Status: prescreens.LanguageSupported, Extensions: []string{".swift"}},
+		{Name: "PHP", Status: prescreens.LanguageSupported, Extensions: []string{".php", ".phtml"}},
+		{Name: "Zig", Status: prescreens.LanguageSupported, Extensions: []string{".zig"}},
+		{Name: "C/C++", Status: prescreens.LanguageSupported, Extensions: []string{".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}},
+		{Name: "Dart", Status: prescreens.LanguageSupported, Extensions: []string{".dart"}},
+		{Name: "Gleam", Status: prescreens.LanguageSupported, Extensions: []string{".gleam"}},
+		{Name: "Elixir", Status: prescreens.LanguageSupported, Extensions: []string{".ex", ".exs"}},
+		{Name: "Scala", Status: prescreens.LanguageSupported, Extensions: []string{".scala", ".sc"}},
+		{Name: "Ruby", Status: prescreens.LanguageSupported, Extensions: []string{".rb", ".rake", ".gemspec"}},
+		{Name: "Lua", Status: prescreens.LanguageSupported, Extensions: []string{".lua"}},
+		{Name: "Perl", Status: prescreens.LanguageSupported, Extensions: []string{".pl", ".pm", ".t"}},
+		{Name: "Bats", Status: prescreens.LanguageSupported, Extensions: []string{".bats", ".sh", ".bash", ".zsh"}},
+		{Name: "PowerShell", Status: prescreens.LanguageSupported, Extensions: []string{".ps1", ".psm1", ".psd1"}},
+		{Name: "R", Status: prescreens.LanguageSupported, Extensions: []string{".r", ".R", ".Rmd"}},
+		{Name: "VB.NET", Status: prescreens.LanguageSupported, Extensions: []string{".vb"}},
+		{Name: "SQL", Status: prescreens.LanguageSupported, Extensions: []string{".sql"}},
+		{Name: "COBOL", Status: prescreens.LanguageSupported, Extensions: []string{".cbl", ".cob", ".cpy", ".cut"}},
+		{Name: "Terraform/OpenTofu", Status: prescreens.LanguageSupported, Extensions: []string{".tf", ".tfvars", ".tofu", ".hcl"}},
+		{Name: "OPA/Rego", Status: prescreens.LanguageSupported, Extensions: []string{".rego"}},
+		{Name: "Helm", Status: prescreens.LanguageSupported, Extensions: []string{".tpl"}},
 	}
 
 	trivialSymbols = map[string]bool{
@@ -85,6 +157,18 @@ var (
 		"type": true, "kind": true, "mode": true, "opts": true, "info": true,
 		"list": true, "dict": true, "temp": true, "util": true, "utils": true,
 		"helper": true, "helpers": true, "default": true, "defaults": true,
+		// Control-flow, declaration, and COBOL division boilerplate keywords
+		"else": true, "while": true, "switch": true, "catch": true, "return": true,
+		"throw": true, "typeof": true, "sizeof": true, "delete": true, "await": true,
+		"yield": true, "case": true, "when": true, "match": true, "assert": true,
+		"require": true, "print": true, "println": true, "printf": true, "echo": true,
+		"local": true, "then": true, "done": true, "begin": true, "select": true,
+		"insert": true, "update": true, "create": true, "alter": true, "drop": true,
+		"where": true, "from": true, "into": true, "package": true, "import": true,
+		"using": true, "include": true, "foreach": true, "until": true,
+		"working-storage": true, "linkage": true, "local-storage": true,
+		"input-output": true, "configuration": true, "procedure": true,
+		"environment": true, "identification": true,
 	}
 
 	nonExemptPolicyFilenames = map[string]bool{
@@ -923,15 +1007,69 @@ func truncateRunes(s string, maxRunes int) (string, bool) {
 	return s, false
 }
 
+func stripLeadingDeclModifiers(s string) string {
+	rem := strings.TrimSpace(s)
+	for step := 0; step < 6 && len(rem) > 0; step++ {
+		i := 0
+		for i < len(rem) && ((rem[i] >= 'A' && rem[i] <= 'Z') || (rem[i] >= 'a' && rem[i] <= 'z')) {
+			i++
+		}
+		if i == 0 || i >= len(rem) {
+			break
+		}
+		word := strings.ToLower(rem[:i])
+		// Handle Rust `pub(crate)` / `pub(super)` visibility scope.
+		if word == "pub" && rem[i] == '(' {
+			closeIdx := strings.IndexByte(rem[i+1:], ')')
+			if closeIdx < 0 || closeIdx > 64 {
+				break
+			}
+			after := i + 1 + closeIdx + 1
+			if after >= len(rem) || (rem[after] != ' ' && rem[after] != '\t') {
+				break
+			}
+			rem = strings.TrimLeft(rem[after:], " \t")
+			continue
+		}
+		if rem[i] != ' ' && rem[i] != '\t' {
+			break
+		}
+		if word == "default" {
+			next := strings.TrimLeft(rem[i:], " \t")
+			if strings.HasPrefix(next, "function ") || strings.HasPrefix(next, "async ") ||
+				strings.HasPrefix(next, "class ") || strings.HasPrefix(next, "abstract ") {
+				rem = next
+				continue
+			}
+			break
+		}
+		if !declModifierWords[word] {
+			break
+		}
+		rem = strings.TrimLeft(rem[i:], " \t")
+	}
+	return rem
+}
+
 func extractSymbolFromCodeLine(line string) string {
 	snippet, _ := truncateRunes(line, maxSymbolLineLen)
+	normalized := stripLeadingDeclModifiers(snippet)
+	if normalized == "" {
+		return ""
+	}
 	for _, pat := range symbolDeclPatterns {
-		m := pat.FindStringSubmatch(snippet)
+		m := pat.FindStringSubmatch(normalized)
 		if len(m) >= 2 && m[1] != "" {
 			return m[1]
 		}
 	}
 	return ""
+}
+
+// ExtractChangedSymbols extracts up to maxSymbols nontrivial declared symbols
+// from unified diff hunks across all 27 supported languages.
+func ExtractChangedSymbols(diffText string, maxSymbols int) []string {
+	return extractChangedSymbols(diffText, maxSymbols)
 }
 
 func extractChangedSymbols(diffText string, maxSymbols int) []string {

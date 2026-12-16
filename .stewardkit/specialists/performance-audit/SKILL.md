@@ -5,8 +5,8 @@ tailored: true
 domain: performance-audit
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "a2183b64e0b0682715e6b7d43f00845d7932e5bbbd2f720897ad75225f8dacd3"
-generated_at: "2026-12-16T01:45:04Z"
+rules_hash: "dc473d44538532a4e757293c23a95e1b7cb3ca65951617236445586ec2ac9ec3"
+generated_at: "2026-12-16T23:31:00Z"
 ---
 
 # Performance Audit Specialist (`stewardkit` — Go `1.24`, Strict Profile)
@@ -64,6 +64,7 @@ Every untrusted or repository-controlled read, directory walk, cache, and subpro
 
 - **Code-First Deterministic Skill Rule (`AGENTS.md`)**: Performance-sensitive deterministic work (diff scanning, symbol extraction, chunking, manifest hashing, redaction) belongs in compiled Go under `internal/`, never delegated to repetitive LLM prose loops.
 - **Config-Matrix Parity Rule (`AGENTS.md`)**: Performance optimizations, caches, and early-exit paths MUST preserve exact behavior across all `profile` (`light`/`standard`/`strict`), `orchestration_mode` (`subagents`/`auto`/`single-agent`), `bar.*`, `docs.*`, `git.*`, `tests.*`, and `projectless.*` configurations—never short-circuiting required checks by assuming this repository's `strict` defaults.
+- **Universal Language-Registry Parity Rule (`AGENTS.md`, `docs/intent.md` 1.18)**: Every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker MUST maintain 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`). Unlinked ad-hoc extension maps and duplicated per-language test-file classifiers are **banned**: declare an explicit per-language capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), delegate test-path classification to `testparsers.MatchesTestPath`, and enforce parity in CI via `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
 
 ## Domain Failure Modes & Anti-Patterns
 
@@ -85,7 +86,7 @@ Flag these concrete failure modes when auditing diffs or baseline chunks in `ste
    - Mutating package-level lookup maps (`extToHunkRules`, `PerformanceDomainGuidance`, etc.) after `init()`, or lazily initializing caches without `sync.Once` / `sync.Mutex` (compare `SkillsInventory`'s `sync.Once` index in `internal/skills/skills.go`).
    - Holding a `sync.Mutex` across I/O, subprocess waits, or user callbacks (`gitutil.limitedBuffer.Write` deliberately releases `b.mu.Unlock()` before invoking `onExceed()`).
 7. **Unbounded Goroutine Fan-Out & Orphaned Subprocesses**: Spawning per-file or per-query goroutines without a bounded worker pool / semaphore or `context.Context` cancellation, or running `exec.Command` without `CommandContext`, timeout, and `WaitDelay` (risking leaked child processes holding open stdout/stderr pipes).
-8. **Missing `perfspecs` Registry / Domain Routing Parity**: Adding a new language adapter, companion format, hunk trigger, or `perf_prescreen` rule without wiring `PerfCategoryToDomain` / `prescreenRuleToPerfDomain` / `Needle` precheck / linear-time predicate, causing either silent dead triggers or $O(N^2)$ scan regressions.
+8. **Missing Language-Registry, `perfspecs`, or Domain Routing Parity**: Adding a new language adapter, companion format, hunk trigger, `perf_prescreen` rule, or language-aware scanner with an unlinked ad-hoc extension map or duplicated test-file classifier instead of delegating to `testparsers.MatchesTestPath`, registering an explicit capability registry for all 27 canonical languages (`testparsers.AllLanguageAdapters`) and 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`), and wiring `PerfCategoryToDomain` / `prescreenRuleToPerfDomain` / `Needle` precheck / linear-time predicate, causing either silent dead triggers or $O(N^2)$ scan regressions.
 
 ## Security & Performance Pitfalls
 
@@ -113,7 +114,7 @@ Performance findings MUST be paired with concrete, deterministic verification ex
   - `internal/perfspecs/specs_test.go`: `TestPerfSpecsRegistryContractCoversAllSupportedLanguages`, `TestResolvePerfFocusDomainsOrderingAndRouting`, `TestAdversarialWildcardsAndReDoSLinearTime` (repeated `<script ` / `<img>` spam and `a*a*...` wildcard stress).
   - `internal/prescreens/prescreens_test.go`: `TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks`, `TestAdversarialLinearTimeAndStackSafety` (deeply nested f-strings, unclosed `type a[`, deeply nested regex quantifiers `((...))+`).
   - `internal/skills/skills_test.go`: `TestParseFrontmatterLinearIndentedContinuations` (linear-time frontmatter parsing under pathological continuations).
-  - `internal/cli/orchestration_mode_contract_test.go` and `internal/cli/config_matrix_contract_test.go`: confirm performance changes preserve config-matrix and orchestration-mode parity.
+  - `internal/cli/orchestration_mode_contract_test.go`, `internal/cli/config_matrix_contract_test.go`, and `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`): confirm performance changes preserve config-matrix, orchestration-mode, and 27-language + 9-companion-format registry parity.
 - **Pinning Failure Classes**: Every kept performance finding (quadratic loop, ReDoS/backtracking path, unbounded read/walk, FD leak, or data race) MUST be pinned with a deterministic failing regression test under `tests.roots` (e.g., an adversarial 32–64 KiB input complexity assertion, bounded-read limit test, `os.Root` handle cleanup test, or concurrent `-race` test) before fixing the whole class, followed by `stewardkit check-tests --scaffold` and `stewardkit check-tests` to keep `docs/tests.md` in 1:1 parity without concrete test figures.
 
 ## Workflow & Bar Guardrails

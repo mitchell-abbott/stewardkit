@@ -5,8 +5,8 @@ tailored: true
 domain: backend
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "a2183b64e0b0682715e6b7d43f00845d7932e5bbbd2f720897ad75225f8dacd3"
-generated_at: "2026-12-16T01:44:40Z"
+rules_hash: "dc473d44538532a4e757293c23a95e1b7cb3ca65951617236445586ec2ac9ec3"
+generated_at: "2026-12-16T23:31:00Z"
 ---
 
 # Backend Architecture & Systems Specialist (`stewardkit`)
@@ -29,6 +29,7 @@ generated_at: "2026-12-16T01:44:40Z"
 
 - **Code-First Deterministic Skill Rule (`AGENTS.md`, `docs/intent.md` 1.21):** Every deterministic workflow step or verification check (git/diff assembly, ledger formatting, timestamping, file chunking, static scanning, parity stubbing, repo discovery, delivery/cleanup checks) MUST live in compiled Go code under `internal/` and `cmd/stewardkit` rather than LLM prose. Reserve `skills/*/SKILL.md` for judgment, reasoning, and orchestration.
 - **Config-Matrix Parity Rule (`AGENTS.md`, `docs/intent.md` 1.26):** Every CLI subcommand, gate, and internal service MUST honor all non-default and boundary config combinations — `orchestration_mode` (`subagents`, `auto`, `single-agent`), `profile` (`light`, `standard`, `strict`), `bar.*`, `docs.*`, `git.*`, `hygiene.*`, `tests.*`, `projectless.*`, `.stewardkit.local.toml`, and user-level `config.toml` — never assuming this repository's own `strict`/`pull-request` settings.
+- **Universal Language-Registry Parity Rule (`AGENTS.md`, `docs/intent.md` 1.18):** Every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker MUST maintain 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`). Unlinked ad-hoc extension maps and duplicated per-language test-file classifiers are **banned**: declare an explicit per-language capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), delegate test-path classification to `testparsers.MatchesTestPath`, and enforce in CI via `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
 - **4-Layer Config Precedence & Strict Allowlists (`internal/config`):**
   - Precedence is strictly `profile -> user -> shared -> local` via `config.Load` (`config.CurrentSchemaVersion = 1`), with `ModeProject`, `ModeGlobal`, and `ModeExcluded` modes.
   - `.stewardkit.local.toml` and Project Mode user fallbacks are restricted to the exact 7-key allowlist (`orchestration_mode`, `recommended_specialist_catalog`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`) enforced by `LocalAllowedStewardkitKeys`, `LocalAllowedDocsKeys`, and `LocalAllowedHygieneKeys`. Locked shared tables (`bar`, `git`, `tests`, `specialists`, `simplify`) MUST fail closed with `*config.ConfigError`.
@@ -60,6 +61,7 @@ generated_at: "2026-12-16T01:44:40Z"
 - **Nondeterministic Map Iteration Output:** Iterating Go `map` keys directly when rendering TOML, JSON arrays, `sweep-prep` sections, `doctor` diagnostics, or error messages causes flaky tests and noisy diffs; always sort keys deterministically (`sort.Strings` / `slices.Sort`).
 - **Overlapping-Checkout Destruction in `install-global`:** Installing onto a target directory equal to, inside, or enclosing the resolved kit source checkout without checking overlap destroys the developer's source tree; keep the overlapping-checkout guard and `antigravityPluginAssets` 5-asset copy allowlist intact.
 - **Cross-OS Path & Line-Ending Regressions:** Hardcoding `/` path checks, ignoring Windows drive-relative paths (`C:foo`) or UNC/extended prefixes (`\\?\`), case-sensitive comparisons on Windows/macOS blocked directories, or silently normalizing `CRLF` files to `LF` breaks Windows parity.
+- **Unlinked Ad-Hoc Extension Maps & Duplicated Test-Path Classifiers:** Defining standalone extension lists, silently omitting canonical languages from `testparsers.AllLanguageAdapters` or companion formats from `perfspecs.ExtraSurfacePerfSpecs`, or duplicating per-language test-file matching instead of delegating to `testparsers.MatchesTestPath` and an explicit capability registry violates the Universal Language-Registry Parity Rule and breaks `TestUniversalLanguageParityContract`.
 
 ## Security & Performance Pitfalls
 
@@ -87,7 +89,7 @@ generated_at: "2026-12-16T01:44:40Z"
   - Structure unit tests as table-driven `t.Run` subtests using `t.TempDir()` and `t.Helper()` fixtures.
   - Test CLI subcommands in-process via `cli.NewApp(&stdout, &stderr)` and `cli.Run(args, &stdout, &stderr)` with injected `SyncDriftChecker`, fake disk/gh runners, and deterministic `Now` / `HomeDir` / `Env` / `Platform` options rather than relying on host environment state.
 - **Mandatory Contract & Cross-OS Test Coverage:**
-  - Whenever adding or changing a CLI command, config key, check, or workflow gate, add coverage to `internal/cli/config_matrix_contract_test.go` and `internal/cli/orchestration_mode_contract_test.go` exercising `light`/`standard`/`strict`, `subagents`/`auto`/`single-agent`, `project`/`global`/`excluded`, local 7-key overrides, and user-config fallback layers.
+  - Whenever adding or changing a CLI command, config key, check, or workflow gate, add coverage to `internal/cli/config_matrix_contract_test.go` and `internal/cli/orchestration_mode_contract_test.go` exercising `light`/`standard`/`strict`, `subagents`/`auto`/`single-agent`, `project`/`global`/`excluded`, local 7-key overrides, and user-config fallback layers. Whenever adding or changing a language-aware subsystem, wire its explicit per-language capability registry into `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`) and verify 100% parity across all 27 canonical languages and 9 companion format families.
   - Update `embed_test.go` when changing embedded kit assets, and cover POSIX-only negative security cases (symlinks, FIFO non-blocking opens, permission modes) in `*_unix_test.go` (`internal/fsutil/fsutil_unix_test.go`, `internal/fsutil/safe_out_unix_test.go`, `internal/skills/validate_unix_test.go`) alongside Windows path/junction logic in `internal/fsutil/fsutil_test.go` and `internal/fsutil/exec_resolve_test.go`.
   - Keep `docs/tests.md` in strict 1:1 parity (`### <file>` headings) per `bar.require_tests_doc_parity = true` (use `stewardkit check-tests --scaffold` for new test files), never embed concrete test counts or figures in Markdown docs (`bar.no_test_figures_in_docs = true`), and avoid writing tests that parse `.md` docs to assert runtime behavior (`tests.check_doc_readers = true`).
 - **Required Local & CI Verification Commands (matching `.github/workflows/ci.yml`):**

@@ -3,6 +3,7 @@ package testparsers
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -336,6 +337,57 @@ func AdapterForFile(path, relPosix string) (*LanguageAdapter, bool) {
 		}
 	}
 	return nil, false
+}
+
+func normalizeTestRelPath(relPosix string) (norm, base string, ok bool) {
+	raw := strings.ReplaceAll(strings.TrimSpace(relPosix), `\`, "/")
+	for strings.HasPrefix(raw, "./") {
+		raw = raw[2:]
+	}
+	raw = strings.TrimLeft(raw, "/")
+	if raw == "" || raw == "." || strings.HasSuffix(raw, "/") {
+		return "", "", false
+	}
+	norm = path.Clean(raw)
+	if norm == "" || norm == "." || norm == ".." {
+		return "", "", false
+	}
+	base = path.Base(norm)
+	if base == "" || base == "." || base == "/" || base == ".." {
+		return "", "", false
+	}
+	return norm, base, true
+}
+
+// AdapterForTestPath returns the first registered LanguageAdapter whose
+// path-only test-file convention matches relPosix without performing disk I/O.
+// Adapters with MatchesPathOnly (Rust, Zig) are checked solely via MatchesPathOnly;
+// all other 25 adapters are checked via their path-only MatchesFile functions.
+func AdapterForTestPath(relPosix string) (*LanguageAdapter, bool) {
+	norm, base, ok := normalizeTestRelPath(relPosix)
+	if !ok {
+		return nil, false
+	}
+	for i := range AllLanguageAdapters {
+		a := &AllLanguageAdapters[i]
+		if a.MatchesPathOnly != nil {
+			if matched, _ := a.MatchesPathOnly(base, norm); matched {
+				return a, true
+			}
+			continue
+		}
+		if a.MatchesFile != nil && a.MatchesFile(base, norm) {
+			return a, true
+		}
+	}
+	return nil, false
+}
+
+// MatchesTestPath reports whether relPosix matches any of the 27 registered
+// language adapters' path-only test-file conventions without performing disk I/O.
+func MatchesTestPath(relPosix string) bool {
+	_, ok := AdapterForTestPath(relPosix)
+	return ok
 }
 
 func matchAdapterWithReader(absPath, relPosix string, readSourceFn func() (string, error)) (adapter *LanguageAdapter, source string, hasSource bool, err error) {

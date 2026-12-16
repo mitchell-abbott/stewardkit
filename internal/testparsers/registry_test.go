@@ -283,6 +283,69 @@ func TestRegistryAdapterForFileAll27Languages(t *testing.T) {
 	if adapter, ok := testparsers.AdapterForFile(plain, "README.md"); ok || adapter != nil {
 		t.Errorf("AdapterForFile(README.md) = (%v, %v), want (nil, false)", adapter, ok)
 	}
+
+	t.Run("matches_test_path_all_27_languages_no_io", func(t *testing.T) {
+		for _, tc := range cases {
+			if !testparsers.MatchesTestPath(tc.rel) {
+				t.Errorf("MatchesTestPath(%q) = false, want true (%s)", tc.rel, tc.wantLang)
+			}
+			winPath := strings.ReplaceAll(tc.rel, "/", `\`)
+			if !testparsers.MatchesTestPath(winPath) {
+				t.Errorf("MatchesTestPath(%q) = false, want true (%s)", winPath, tc.wantLang)
+			}
+			dotPath := "./" + tc.rel
+			adapter, ok := testparsers.AdapterForTestPath(dotPath)
+			if !ok || adapter == nil || adapter.Name != tc.wantLang {
+				t.Errorf("AdapterForTestPath(%q) = (%v, %v), want (%q, true)", dotPath, adapter, ok, tc.wantLang)
+			}
+		}
+
+		// Non-test production paths (including Rust/Zig files outside tests/ that
+		// would require content probing on disk) must return false without I/O.
+		prodPaths := []string{
+			"",
+			".",
+			"/",
+			"tests/",
+			"README.md",
+			"src/app.py",
+			"src/api.ts",
+			"cmd/server.go",
+			"src/lib.rs",
+			"tests/mod.rs",
+			"src/Service.java",
+			"src/Screen.kt",
+			"src/Service.cs",
+			"Sources/App.swift",
+			"src/Controller.php",
+			"src/main.zig",
+			"src/engine.cpp",
+			"lib/main.dart",
+			"src/app.gleam",
+			"lib/app.ex",
+			"src/Main.scala",
+			"lib/app.rb",
+			"src/mod.lua",
+			"lib/App.pm",
+			"scripts/deploy.sh",
+			"scripts/Deploy.ps1",
+			"R/model.R",
+			"src/Ledger.vb",
+			"db/queries.sql",
+			"src/PAYROLL.cbl",
+			"infra/main.tf",
+			"policy/authz.rego",
+			"charts/app/values.yaml",
+		}
+		for _, p := range prodPaths {
+			if testparsers.MatchesTestPath(p) {
+				t.Errorf("MatchesTestPath(%q) = true, want false", p)
+			}
+			if a, ok := testparsers.AdapterForTestPath(p); ok || a != nil {
+				t.Errorf("AdapterForTestPath(%q) = (%v, %v), want (nil, false)", p, a, ok)
+			}
+		}
+	})
 }
 
 func TestRegistryMatchAdapterInRootAndSourceHooks(t *testing.T) {

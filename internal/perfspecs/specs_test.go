@@ -129,6 +129,27 @@ func TestPerfSpecsRegistryContractCoversAllSupportedLanguages(t *testing.T) {
 	if totalPre != 55 {
 		t.Errorf("total prescreen rules = %d, want 55 (1:1 parity with Python _perf_specs.py)", totalPre)
 	}
+
+	t.Run("bats_zsh_and_terraform_hcl_extensions", func(t *testing.T) {
+		if rules := PrescreenRulesForPath("lib/setup.zsh"); len(rules) == 0 {
+			t.Errorf("expected Bats prescreen rules for .zsh, got none")
+		} else if !rules[0].Matches("x=$(cat /etc/hosts)") {
+			t.Errorf("expected Bats $(cat ...) rule to match .zsh line")
+		}
+		if rules := HunkRulesForPath("lib/setup.zsh"); len(rules) == 0 {
+			t.Errorf("expected Bats hunk rules for .zsh, got none")
+		}
+
+		if rules := HunkRulesForPath("infra/terragrunt.hcl"); len(rules) == 0 {
+			t.Errorf("expected Terraform/OpenTofu hunk rules for .hcl, got none")
+		}
+		if cats := PathCategoriesForPath("infra/terragrunt.hcl"); len(cats) == 0 || cats[0][0] != "iac_policy_cloud" {
+			t.Errorf("PathCategoriesForPath(infra/terragrunt.hcl) = %v, want iac_policy_cloud", cats)
+		}
+		if pre := PrescreenRulesForPath("infra/terragrunt.hcl"); len(pre) == 0 || !pre[0].Matches(`provisioner "local-exec" {`) {
+			t.Errorf("expected Terraform/OpenTofu local-exec prescreen rule to match .hcl")
+		}
+	})
 }
 
 func TestSkillsDomainsAndCompanionFormatLookupParity(t *testing.T) {
