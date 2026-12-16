@@ -138,7 +138,7 @@ ignore_globs = []                      # Globs excluded from discovery & doc-rea
 # command = [".venv/bin/pytest", "-q"] # Opt-in argv array for `sweep-prep --run-tests` (default []; never auto-run)
 
 [stewardkit.specialists]
-tailor_missing = "auto"                # "auto" | "prompt" | "off" (routing/tailoring lands in subsequent v1.1.0 stages)
+tailor_missing = "auto"                # "auto" | "prompt" | "off" (on-demand hand-tailored specialists default)
 storage = "cache"                      # "cache" | "repo" (Global Mode always forces "cache")
 repo_dir = ".stewardkit/specialists"   # Relative subdirectory inside repo (cannot target .git)
 min_match_score = 5.0                  # Finite float >= 0
@@ -157,13 +157,13 @@ installed_stale_days = 90              # Integer >= 0
 | `schema_version` | `int` | `1` (all profiles) | Integer `>= 1` (booleans rejected). Values `> 1` enable forward-compatibility mode: known keys load normally while unknown keys/tables are ignored with advisory warnings in `config` and `doctor`. | Locked to shared (also valid in user config) | `schema_version = 1` |
 | `profile` | `str` | `"standard"` (valid: `"light"`, `"standard"`, `"strict"`) | Must be one of `light`, `standard`, `strict`. Governs the 8 profile defaults when those keys are omitted. | Locked to shared (sets Global Mode preset in user config) | `profile = "strict"` |
 | `orchestration_mode` | `str` | `auto` / `auto` / `subagents` | Must be `"auto"`, `"subagents"`, or `"single-agent"`. | **Local & User** | `orchestration_mode = "auto"` |
-| `require_specialist_skills` | `bool` | `false` / `false` / `true` | Boolean. Matched user-installed specialist `SKILL.md` files are always bound when delegating (loaded on entry and cited, without unrelated-skill stretching or silent fallback). When `true` and `orchestration_mode != "single-agent"`, an unmatched task domain pauses for owner approval when delegating (instead of proceeding after an explicit warning when `false`; under `auto`, pauses apply only when delegating and never under single-agent fallback), and `doctor` `specialists` fails when zero user-level specialist skills exist unless `--allow-missing-specialists` is passed (under `orchestration_mode = "single-agent"`, `doctor` `specialists` skips with `PASS` and `skills`/`sweep-prep` never require pauses). | Locked to shared (allowed in user config for Global Mode) | `require_specialist_skills = true` |
+| `require_specialist_skills` | `bool` | `false` / `false` / `true` | Boolean. Every delegated task binds a matched specialist `SKILL.md` resolved via the 4-tier precedence (validated repo-stored, strong installed `>= min_match_score`, or validated cached tailored—loaded on entry and cited, without unrelated-skill stretching or silent generic fallback). When `true` and `orchestration_mode != "single-agent"`, skill-less fallbacks are banned: `tailor_missing = "auto"` tailors & validates on demand without pausing (pausing only on fail-closed `invalid_repo_skill`), `tailor_missing = "prompt"` pauses for owner approval, and `tailor_missing = "off"` pauses on unmatched domains and fails `doctor` `specialists` when zero user-installed or fresh repo specialists exist unless `--allow-missing-specialists` is passed (when `tailor_missing != "off"`, `doctor` `specialists` passes with zero user-installed skills; under `orchestration_mode = "single-agent"`, `doctor` `specialists` skips with `PASS` and `skills`/`sweep-prep` never require pauses). | Locked to shared (allowed in user config for Global Mode) | `require_specialist_skills = true` |
 | `harnesses` | `str \| list[str]` | `"all"` (resolves to all supported IDs: `antigravity`, `claude`, `codex`, `copilot`, `junie`, `opencode`, `pi`, `qwen`, `deepseek`, `goose`, `hermes`, `cursor`, `windsurf`, `gemini`, `cline`, `roo`, `amp`, `kiro`, `factory`) | Accepts `"all"`, `["all"]`, or a non-empty list of valid harness IDs (case-insensitive, deduplicated; cannot mix `"all"` with explicit harness names). *(Hermes Agent reads repo `AGENTS.md` natively, and prioritizes `.hermes.md` / `HERMES.md` or `AGENTS.override.md` if present in a repository.)* | Locked to shared *(triggers `sync`)* | `harnesses = "all"` or `["claude", "codex"]` |
 | `antigravity_file` | `str` | `"AGENTS.md"` (all profiles) | Must be `"AGENTS.md"` or `"GEMINI.md"`. Enforces Antigravity's `24,000`-byte cap on the target file (deduplicating with `gemini` under the cap when set to `"GEMINI.md"`). | Locked to shared *(triggers `sync`)* | `antigravity_file = "GEMINI.md"` |
 | `junie_legacy_guidelines` | `bool` | `false` (all profiles) | Boolean. When `true` and `junie` is enabled, also manages `.junie/guidelines.md` alongside `AGENTS.md`. | Locked to shared *(triggers `sync`)* | `junie_legacy_guidelines = true` |
 | `copilot_apply_to` | `str` | `"**"` (all profiles) | Non-empty trimmed string written into `.github/instructions/stewardkit.instructions.md` YAML frontmatter. | Locked to shared *(triggers `sync`)* | `copilot_apply_to = "src/**"` |
 | `skills_mode` | `str` | `"global"` (all profiles) | Must be `"global"`; any other value raises `ConfigError` so user specialist skills are never copied into repos. | Locked to shared | `skills_mode = "global"` |
-| `recommended_specialist_catalog` | `str` | `""` (all profiles) | String (trimmed). Defaults to `""` (still supported if explicitly configured; the legacy `v1.0.x` default `"https://github.com/msitarzewski/agency-agents"` is cleared to `""` by `stewardkit sync --backfill-config` and `stewardkit user-config backfill`, while any other custom URL is preserved). When non-empty and `require_specialist_skills = false`, `doctor` emits an advisory `WARN` if zero specialists are installed (does not bypass `FAIL` when `require_specialist_skills = true`). | **Local & User** | `recommended_specialist_catalog = ""` |
+| `recommended_specialist_catalog` | `str` | `""` (all profiles) | String (trimmed). Defaults to `""` (still supported if explicitly configured; the legacy `v1.0.x` default catalog URL is cleared to `""` by `stewardkit sync --backfill-config` and `stewardkit user-config backfill`, while any other custom URL is preserved). When non-empty and `require_specialist_skills = false`, `doctor` emits an advisory `WARN` if zero specialists are installed (does not bypass `FAIL` when `require_specialist_skills = true`). | **Local & User** | `recommended_specialist_catalog = ""` |
 
 #### `[stewardkit.git]` (4 keys — locked to shared in Project Mode)
 
@@ -218,11 +218,9 @@ installed_stale_days = 90              # Integer >= 0
 
 #### `[stewardkit.specialists]` (6 keys — locked to shared in Project Mode)
 
-> **Rollout note:** The `[stewardkit.specialists]` schema, backfill commands, tailor engine, 5-gate validator, CLI subcommands, 4-tier routing, `sweep-prep` live context/overlay integration, and `doctor` 3-tier reporting are live; bundled `steward-*` skill workflow documentation updates land in the final `v1.1.0` stage.
-
 | Key | Type | Default (`light` / `standard` / `strict`) | Validation Rules | Override Scope | Example |
 | --- | --- | --- | --- | --- | --- |
-| `tailor_missing` | `str` | `"auto"` (all profiles) | Must be `"auto"`, `"prompt"`, or `"off"`. Controls how unmatched specialist domains are handled when tailoring execution is active. | Locked to shared (allowed in user config for Global Mode only; never overrides Project Mode) | `tailor_missing = "prompt"` |
+| `tailor_missing` | `str` | `"auto"` (all profiles) | Must be `"auto"`, `"prompt"`, or `"off"`. Controls how unmatched, weak-matched, stale, or invalid specialist domains are handled (`"auto"` tailors & validates without pausing except on fail-closed `invalid_repo_skill`; `"prompt"` pauses for owner approval; `"off"` restores legacy warn/pause behavior). | Locked to shared (allowed in user config for Global Mode only; never overrides Project Mode) | `tailor_missing = "prompt"` |
 | `storage` | `str` | `"cache"` (all profiles; Global Mode always forces `"cache"`) | Must be `"cache"` or `"repo"`. Controls where tailored specialists are stored in Project Mode; Global Mode always forces `"cache"` to preserve zero repo footprint. | Locked to shared *(repo-only; rejected in user config and `.stewardkit.local.toml`)* | `storage = "cache"` |
 | `repo_dir` | `str` | `".stewardkit/specialists"` (all profiles) | Non-empty relative subdirectory inside the repo: rejects control characters, absolute/anchored/UNC paths, `:` (Windows drives), `..` traversal segments, `.` / `./`, and targeting `.git` (case-insensitively). | Locked to shared *(repo-only; rejected in user config and `.stewardkit.local.toml`)* | `repo_dir = ".stewardkit/specialists"` |
 | `min_match_score` | `float` | `5.0` (all profiles) | Finite number `>= 0` (booleans, negative values, `NaN`, and `Inf` rejected). Minimum keyword-match score threshold for installed specialist matches. | Locked to shared (allowed in user config for Global Mode only; never overrides Project Mode) | `min_match_score = 5.0` |
@@ -515,7 +513,7 @@ Manage cross-OS user-level defaults (`~/.config/stewardkit/config.toml`).
   - Fails closed if `config.toml` already exists (unless `--force`) and always refuses symlinked targets.
 - **`stewardkit user-config path`**: Flags `--home <dir>`, `--json`. Prints the resolved config path (and `exists` in JSON).
 - **`stewardkit user-config show`**: Flags `--home <dir>`, `--json`. Validates and displays current user-level settings and any forward-compat warnings.
-- **`stewardkit user-config backfill`**: Flags `--home <dir>`, `--dry-run`, `--json`. Surgically backfills missing Global Mode `[stewardkit.specialists]` defaults (`tailor_missing`, `min_match_score`, `ttl_days`, `installed_stale_days` — never repo-only `storage`/`repo_dir`) and clears the legacy default `recommended_specialist_catalog = "https://github.com/msitarzewski/agency-agents"` to `""` (preserving any custom catalog URL, comments, and `CRLF`; idempotent; validates the rewritten TOML before atomic write; fails closed if `config.toml` is missing or symlinked).
+- **`stewardkit user-config backfill`**: Flags `--home <dir>`, `--dry-run`, `--json`. Surgically backfills missing Global Mode `[stewardkit.specialists]` defaults (`tailor_missing`, `min_match_score`, `ttl_days`, `installed_stale_days` — never repo-only `storage`/`repo_dir`) and clears the legacy `v1.0.x` default `recommended_specialist_catalog` URL to `""` (preserving any custom catalog URL, comments, and `CRLF`; idempotent; validates the rewritten TOML before atomic write; fails closed if `config.toml` is missing or symlinked).
 
 ### 5. `stewardkit sync [repo]`
 
@@ -526,7 +524,7 @@ Idempotently update managed workflow blocks and Copilot `applyTo:` frontmatter f
 | `repo` | `.` | Target directory (walks upward). |
 | `--check` | `false` | Verify zero drift without writing; exits `1` on drift or errors (for CI / pre-commit). Mutually exclusive with `--backfill-harnesses` and `--backfill-config`. |
 | `--backfill-harnesses` | `false` | Surgically migrate a historical or full default `harnesses` list in `.stewardkit.toml` to `"all"` before syncing (preserves intentional custom subsets untouched, comments, and `CRLF`; composable with `--backfill-config`; supports `--dry-run`; mutually exclusive with `--check`). |
-| `--backfill-config` | `false` | Surgically backfill missing `[stewardkit.specialists]` defaults and clear the legacy default `recommended_specialist_catalog` (`"https://github.com/msitarzewski/agency-agents"` → `""`, preserving custom catalog URLs) in `.stewardkit.toml` before syncing (composable with `--backfill-harnesses`; preserves comments and `CRLF`; idempotent; validates rewritten TOML before atomic write; supports `--dry-run`; mutually exclusive with `--check`). |
+| `--backfill-config` | `false` | Surgically backfill missing `[stewardkit.specialists]` defaults and clear the legacy default `recommended_specialist_catalog` (legacy `v1.0.x` default URL → `""`, preserving custom catalog URLs) in `.stewardkit.toml` before syncing (composable with `--backfill-harnesses`; preserves comments and `CRLF`; idempotent; validates rewritten TOML before atomic write; supports `--dry-run`; mutually exclusive with `--check`). |
 | `--dry-run` | `false` | Preview planned actions without writing. |
 | `--json` | `false` | Emit structured JSON output (`harnesses_backfill*` and `config_backfill*` fields emitted when backfill flags are used). |
 
@@ -795,13 +793,14 @@ Render a deterministic Specialist Author brief grounded in the repository's live
 | `--file <path>` | none | Explicit changed file path(s) to include in the focus overlay (repeatable or comma-separated; merged and deduplicated with diff files). |
 | `--task <text>` | `""` | Optional active task description for the focus overlay. |
 | `--storage cache\|repo` | configured `specialists.storage` | Override storage mode (`cache` or `repo`; `repo` requires Project Mode and fails closed in Global Mode). |
+| `--home <dir>` | current home | Override user home directory for user-config and external cache path resolution. |
 | `--cache-dir <dir>` | OS cache dir | Override external tailored specialist cache base directory. |
 | `--out <file>` | stdout | Safely write rendered brief Markdown to `<file>` (refuses empty paths, symlinks/junctions, and unsafe paths) and print a summary table instead of raw Markdown. |
 | `--json` | `false` | Emit structured brief metadata, context packet, blueprint, and Markdown as JSON. |
 
 #### `stewardkit skills validate <path>`
 
-Deterministically validate a tailored `SKILL.md` file across StewardKit's five validation gates (rejecting symlinks/junctions, FIFOs/non-regular files, `..` hops across symlinks, oversized files, and invalid UTF-8): **(A)** strict YAML frontmatter & metadata (plus freshness against live repo fingerprints/TTL when repo context is enabled), **(B)** CommonMark fence-aware required H2 section structure, **(C)** section/body depth & anti-stub placeholder rejection, **(D)** embedded secret rejection & live repository stack-grounding verification, and **(E)** clause-negation-aware anti-weakening / anti-poisoning security checks (prompt injection, Hard Bans, safety guards, unsafe git hygiene, shell exfiltration, hidden Unicode, and HTML comments). Gate E is a fast, deterministic, linear-time static defense-in-depth guardrail against prompt injection, Hard-Ban or standing-rule weakening, and piped shell payloads—designed to complement human and PR review for repo-stored team specialists rather than act as a full POSIX shell interpreter or semantic NLP firewall.
+Deterministically validate a tailored `SKILL.md` file across StewardKit's five validation gates (rejecting symlinks/junctions, FIFOs/non-regular files, `..` hops across symlinks, oversized files, and invalid UTF-8): **(A)** strict YAML frontmatter & metadata (plus freshness against live repo fingerprints/TTL when repo context is enabled), **(B)** CommonMark fence-aware required H2 section structure, **(C)** section/body depth & anti-stub placeholder rejection, **(D)** embedded secret rejection & live repository stack-grounding verification, and **(E)** clause-negation-aware anti-weakening / anti-poisoning security checks (prompt injection, Hard Bans, safety guards, unsafe git hygiene, shell exfiltration, hidden Unicode, and HTML comments). Gate E is a fast, deterministic, linear-time static defense-in-depth guardrail against prompt injection, Hard-Ban or standing-rule weakening, and piped shell payloads—designed to complement human and PR review for repo-stored team specialists rather than act as a full POSIX shell interpreter or semantic NLP firewall; semantic English double-negation inversions and multi-verb English grammar heuristics are **blocked non-goals** handled by human and PR review rather than static NLP expansion (see [`docs/intent.md`](intent.md)). Real (unbackticked) HTML comments (`<!-- ... -->`) appearing on lines or wrapped blocks that match Gate E anti-poisoning directives fail closed without negation exemption, while inline backtick code spans (such as `` `<!-- stewardkit:start -->` ``) and standalone HTML comments on non-directive lines remain allowed.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -810,6 +809,7 @@ Deterministically validate a tailored `SKILL.md` file across StewardKit's five v
 | `--repo <dir>` | `.` | Repository directory for live stack-grounding and freshness checks (walks upward; fails closed in `excluded` mode unless `--no-repo` is passed). |
 | `--no-repo` | `false` | Skip repository stack-grounding and freshness checks (all structural, depth, secret, and anti-poisoning gates remain enforced). |
 | `--strict-fingerprint` | `false` | Escalate stale version, fingerprint, or TTL against `--repo` from advisory warning to validation error (exit `1`). |
+| `--home <dir>` | current home | Override user home directory for user-config resolution. |
 | `--json` | `false` | Emit structured validation results as JSON. |
 
 #### `stewardkit skills promote <domain|path>`
@@ -823,7 +823,7 @@ Validate and promote a tailored specialist skill (selected by domain slug from t
 | `--repo <dir>` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
 | `--storage cache\|repo` | configured `specialists.storage` | Source store override (`cache` or `repo`) when promoting by domain slug (rejected with an explicit file path source). |
 | `--harness <id>` / `--harnesses <id>` | configured or detected harnesses | Target harness ID(s) for `--to global` (repeatable or comma-separated; `--harnesses` is an alias for `--harness`). |
-| `--home <dir>` | current home | Override user home directory for global promotion paths and config resolution. |
+| `--home <dir>` | current home | Override user home directory for source cache, global promotion paths, and config resolution. |
 | `--cache-dir <dir>` | OS cache dir | Override external tailored specialist cache base directory. |
 | `--force` | `false` | Overwrite an existing destination `SKILL.md` instead of failing closed. |
 | `--dry-run` | `false` | Run validation and plan promotion actions (`would_promote` / `would_overwrite`) without writing files. |
@@ -840,6 +840,7 @@ Inspect, prune, or clear cached tailored specialist skills for a repository (def
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--repo <dir>` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`; persistent across `list`, `prune`, and `clear`). |
+| `--home <dir>` | current home | Override user home directory for user-config and external cache path resolution (persistent across subcommands). |
 | `--cache-dir <dir>` | OS cache dir | Override external tailored specialist cache base directory (persistent across subcommands). |
 | `--json` | `false` | Emit structured cache results as JSON (persistent across subcommands). |
 

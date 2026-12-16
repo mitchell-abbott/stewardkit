@@ -1925,8 +1925,17 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 			return nil, err
 		}
 
-		// Locate source tailored skill safely.
+		// Locate source tailored skill safely, propagating hermetic home/env/platform settings.
 		srcStoreOpts := opts.Store
+		if srcStoreOpts.HomeDir == "" {
+			srcStoreOpts.HomeDir = opts.HomeDir
+		}
+		if srcStoreOpts.Env == nil {
+			srcStoreOpts.Env = opts.Env
+		}
+		if srcStoreOpts.Platform == "" {
+			srcStoreOpts.Platform = opts.Platform
+		}
 		if target == "repo" {
 			srcStoreOpts.StorageOverride = string(TailoredStorageCache)
 		}

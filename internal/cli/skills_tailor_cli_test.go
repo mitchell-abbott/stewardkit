@@ -713,4 +713,105 @@ func TestSkillsTailorRound2CLIRegressions(t *testing.T) {
 			t.Errorf("promote %q: expected invalid domain slug error, got code=%d out=%s", badSlug, c, out)
 		}
 	}
+
+	// S5-F3: Hermetic --home isolation (WITHOUT --cache-dir) across tailor-brief, validate, promote, and cache.
+	t.Run("s5_f3_hermetic_home_isolation_without_cache_dir", func(t *testing.T) {
+		ambientHome := filepath.Join(t.TempDir(), "ambient-home-sentinel")
+		if err := os.MkdirAll(ambientHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ambientCfg := filepath.Join(ambientHome, ".config")
+		ambientCache := filepath.Join(ambientHome, ".cache")
+		for _, d := range []string{ambientCfg, ambientCache} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("HOME", ambientHome)
+		t.Setenv("USERPROFILE", ambientHome)
+		t.Setenv("XDG_CONFIG_HOME", ambientCfg)
+		t.Setenv("APPDATA", ambientCfg)
+		t.Setenv("XDG_CACHE_HOME", ambientCache)
+		t.Setenv("LOCALAPPDATA", ambientCache)
+
+		// Create a Global Mode temp repo (go.mod, NO .stewardkit.toml) so projectless.exclude_paths
+		// actually triggers without --home and is cleanly bypassed when --home points to sandboxHome.
+		globalRepo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(globalRepo, "go.mod"), []byte("module example.com/globalrepo\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Exclude globalRepo in AMBIENT user config and put a poisoned sentinel in AMBIENT cache!
+		ambUC, err := config.UserConfigPath(config.ResolveOptions{HomeDir: ambientHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ambOpts := config.DefaultUserConfigInitOptions()
+		ambOpts.ExcludePaths = []string{globalRepo}
+		ambOpts.Force = true
+		if _, err := config.WriteUserConfig(ambUC, ambOpts); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
+			RepoRoot:         projRepo,
+			Config:           projCfg,
+			StorageOverride:  string(skills.TailoredStorageCache),
+			CacheDirOverride: ambientCache,
+		}, "backend", "poisoned ambient cache sentinel"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Clean sandbox --home with a valid cached skill (NO --cache-dir flag passed to any CLI command!).
+		sandboxHome := filepath.Join(t.TempDir(), "sandbox-home-sentinel")
+		if err := os.MkdirAll(sandboxHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sandboxSkillPath, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
+			RepoRoot:        projRepo,
+			Config:          projCfg,
+			StorageOverride: string(skills.TailoredStorageCache),
+			HomeDir:         sandboxHome,
+		}, "backend", validDoc)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. tailor-brief --home <sandbox> ignores ambient excluded config and targets sandboxHome cache.
+		if code, out, errOut := runCLI(t, nil, "skills", "tailor-brief", "--domain", "backend", "--repo", projRepo, "--home", sandboxHome, "--json"); code != 0 {
+			t.Fatalf("tailor-brief --home failed (%d): out=%s err=%s", code, out, errOut)
+		} else if !strings.Contains(out, filepath.Base(sandboxHome)) || strings.Contains(out, filepath.Base(ambientHome)) {
+			t.Errorf("tailor-brief --home did not isolate sandboxHome: %s", out)
+		}
+
+		// 2. validate on globalRepo FAILS with projectless.exclude_paths when --home is omitted,
+		//    and PASSES when --home <sandbox> isolates away ambient excluded user config.
+		if code, out, errOut := runCLI(t, nil, "skills", "validate", "--domain", "backend", "--repo", globalRepo, "--json", "--", sandboxSkillPath); code == 0 || !strings.Contains(out+errOut, "projectless.exclude_paths") {
+			t.Fatalf("validate on excluded globalRepo without --home must fail with projectless.exclude_paths: code=%d out=%s err=%s", code, out, errOut)
+		}
+		if code, out, errOut := runCLI(t, nil, "skills", "validate", "--domain", "backend", "--repo", globalRepo, "--home", sandboxHome, "--json", "--", sandboxSkillPath); code != 0 {
+			t.Fatalf("validate --home failed on globalRepo (%d): out=%s err=%s", code, out, errOut)
+		}
+
+		// 3. promote --home <sandbox> reads from sandboxHome cache (NOT poisoned ambient cache).
+		if code, out, errOut := runCLI(t, nil, "skills", "promote", "backend", "--to", "global", "--repo", projRepo, "--home", sandboxHome, "--harness", "claude", "--dry-run", "--json"); code != 0 {
+			t.Fatalf("promote --home failed (%d): out=%s err=%s", code, out, errOut)
+		} else if !strings.Contains(out, filepath.Base(sandboxHome)) || strings.Contains(out, filepath.Base(ambientHome)) {
+			t.Errorf("promote --home leaked ambient cache: %s", out)
+		}
+
+		// 4. cache list/prune/clear --home <sandbox> operates strictly on sandboxHome cache.
+		for _, sub := range [][]string{
+			{"skills", "cache", "list", "--repo", projRepo, "--home", sandboxHome, "--json"},
+			{"skills", "cache", "prune", "--repo", projRepo, "--home", sandboxHome, "--json"},
+			{"skills", "cache", "clear", "--repo", projRepo, "--home", sandboxHome, "--json"},
+		} {
+			code, out, errOut := runCLI(t, nil, sub...)
+			if code != 0 {
+				t.Fatalf("%v failed (%d): out=%s err=%s", sub, code, out, errOut)
+			}
+			if !strings.Contains(out, filepath.Base(sandboxHome)) || strings.Contains(out, filepath.Base(ambientHome)) {
+				t.Errorf("%v leaked ambient cache: %s", sub, out)
+			}
+		}
+	})
 }

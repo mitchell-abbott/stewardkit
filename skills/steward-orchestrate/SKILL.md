@@ -1,9 +1,10 @@
 ---
 name: steward-orchestrate
 description: >-
-  Guides adaptive orchestration (installed-skill subagents or single-agent
-  fallback), profile pacing, canonical repo rules, branching, coherence checks,
-  monitoring, anti-loop guardrails, and hygiene. Use for multi-step repo work.
+  Guides adaptive orchestration (4-tier installed/tailored specialist subagents
+  or single-agent fallback), profile pacing, canonical repo rules, branching,
+  coherence checks, monitoring, anti-loop guardrails, and hygiene. Use for
+  multi-step repo work.
 ---
 
 # Workflow Orchestration
@@ -34,15 +35,20 @@ Check effective `profile` and `orchestration_mode` (`auto` | `subagents` | `sing
 
 #### Subagent Delegation (when active)
 
-- **Installed-skill binding (`require_specialist_skills`):** Bind every delegated task (any domain, incl. `git-workflow`, `triage`, `security-audit`, `performance-audit`) to a matched user-installed specialist `SKILL.md` (`stewardkit skills list` / `match` / `match --from-diff`; see `stewardkit skills --help` and `docs/configuration.md`; distinct specialist for triage; never copy to repos); never stretch an unrelated skill or silently fall back to a generic subagent.
-- **Missing domain specialist:** Always warn owner (name domain; suggest `recommended_specialist_catalog` if set): pause for approval if `require_specialist_skills = true` (`strict` default); warn explicitly before fallback if `false` (`light`/`standard`, never silent).
-- **Load-on-entry & citation:** Pass exact `SKILL.md` path in brief/prompt; require reading first and citing `Loaded skill: <name> (<path>)`. Uncited replies are incomplete.
+- **4-tier specialist precedence (`stewardkit skills match --from-diff` / `sweep-prep`):** Bind every delegated task (any domain, incl. `git-workflow`, `triage`, `security-audit`, `performance-audit`; distinct specialist for triage) via deterministic precedence: **(1)** validated fresh repo-stored team specialist (`storage = "repo"` / `repo_dir = ".stewardkit/specialists"`, Project Mode only) > **(2)** strong user-installed global specialist (`score >= min_match_score`, default `5.0`) > **(3)** validated fresh external per-repo cache specialist (`storage = "cache"`, default; always `cache` in Global Mode) > **(4)** tailor on demand. Never stretch an unrelated skill or silently fall back to a generic subagent; `skills_mode = "global"` remains strict (third-party skills are never copied into repos).
+- **On-Demand Tailoring Loop (`[stewardkit.specialists].tailor_missing = "auto" | "prompt" | "off"`, default `"auto"`):**
+  1. Run **`stewardkit skills tailor-brief --domain <domain> [--base <ref>] [--task "<desc>"] [--out <file>]`** — Go builds the deterministic stack/rules/fingerprint packet and embedded domain blueprint.
+  2. Delegate authoring to a dedicated **Specialist Author** subagent (or dedicated authoring hat under `single-agent`) to write the deep 6-section `SKILL.md` to the target `cache` or `repo` path. Never mutate repo files during frozen read-only sweeps; never write `.stewardkit/specialists/` in Global Mode.
+  3. Run **`stewardkit skills validate --domain <domain> -- <path>`** — MUST pass all 5 gates (strict frontmatter/fingerprint, 6 required H2 sections, depth/anti-stub, secrets/stack-grounding, anti-weakening/anti-poisoning) before ANY worker or read-only reviewer binds it (retry authoring on failure).
+  4. Bind & cite `Loaded skill: <name> (<path>) [tailored]` (or `Loaded skill: <name> (<path>)` for installed global skills).
+- **Policy modes & fail-closed gates:** `tailor_missing = "prompt"` pauses for owner approval before tailoring/binding when delegating. `tailor_missing = "off"` uses legacy warn/pause behavior (warn owner naming the domain and `recommended_specialist_catalog` if set; pause if `require_specialist_skills = true`, warn explicitly before fallback if `false`). Fail-closed **`invalid_repo_skill`** ALWAYS pauses for owner review when delegating — even under `standard` profile — and never silently falls back to lower tiers.
+- **Load-on-entry & citation:** Pass exact `SKILL.md` path in brief/prompt; require reading first and citing `Loaded skill: <name> (<path>)` (installed) or `Loaded skill: <name> (<path>) [tailored]` (repo/cache tailored). Uncited replies are incomplete.
 - **Read-only / shell-less handoff:** Always pass `git diff --stat` + full `git diff <default_branch>..HEAD` (inline or scratchpad), needed repo-wide grep/file-list outputs, and `"Do not attempt to read .git/; the complete frozen diff is provided below."` upfront; never ask shell-less subagents to run git/grep or inspect `.git/`.
 - **Lead only orchestrates:** pick specialists, enforce order/freezes/hygiene, talk to owner, run quick read-only checks (`git status`, free disk); delegate all repo edits (incl. `docs.findings` & canonical rules) and mutating git/PR commands — fold small edits into the next brief (state why to the owner before any rare exception).
 
 #### Single-Agent Mode & Auto Fallback
 
-- **Never fabricate delegation.** When `orchestration_mode = single-agent` or under `auto` fallback (no subagents available), `require_specialist_skills` pauses do not apply (optional local `SKILL.md` reads remain allowed). Switch hats sequentially: (1) Architect coherence → (2) Implementer/Tests → (3) Technical Writer docs → (4) Checkpoint + isolated read-only Reviewer (`steward-sweep`, plus dedicated single-agent Security/Performance audit passes when enabled and triggered) + separate Triage (and Round 2+ pre-commit Fix-Verification Triage) → (5) Git delivery & cleanup.
+- **Never fabricate delegation.** When `orchestration_mode = single-agent` or under `auto` fallback (no subagents available), `require_specialist_skills` and `tailor_missing = "prompt"` pauses do not apply (optional local `SKILL.md` reads or dedicated **Specialist Author** hat + `skills validate` remain allowed). Switch hats sequentially: (1) Architect coherence → (2) Implementer/Tests → (3) Technical Writer docs → (4) Checkpoint + isolated read-only Reviewer (`steward-sweep`, plus dedicated single-agent Security/Performance audit passes when enabled and triggered) + separate Triage (and Round 2+ pre-commit Fix-Verification Triage) → (5) Git delivery & cleanup.
 
 ### 2. Canonical Unmanaged Repo Rules
 
@@ -63,7 +69,7 @@ Keep project rules (outside `<!-- stewardkit:start/end -->`) in **one canonical 
 
 ## Pitfalls
 
-- **Stretching, silent fallbacks, or passive mentions (when delegating):** never stretch unrelated skills, silently fall back, skip unmatched-domain warnings (or `require_specialist_skills = true` pause), or omit load-on-entry + `Loaded skill: <name> (<path>)`.
+- **Stretching, unvalidated tailored skills, or passive mentions (when delegating):** never stretch unrelated skills, silently fall back, bind a tailored `SKILL.md` that failed `stewardkit skills validate`, bypass an `invalid_repo_skill` or `tailor_missing = "prompt"` pause, mutate `.stewardkit/specialists/` during frozen sweeps or Global Mode, or omit `Loaded skill: <name> (<path>)` / `[tailored]`.
 - **Asking shell-less subagents to run git/grep or inspect `.git/`:** always pass `git diff --stat` + full diff, needed repo-wide grep/file-list outputs, and the `.git/` no-read instruction upfront.
 - **Fabricated delegation or lead edits:** never claim subagent reviews in single-agent mode or make "quick" lead edits / mutating git commands when subagents are active.
 - **Duplicating unmanaged rules:** keep one canonical file (`AGENTS.md`) and point secondary harness files to it.
@@ -73,7 +79,7 @@ Keep project rules (outside `<!-- stewardkit:start/end -->`) in **one canonical 
 ## Verification
 
 1. Work lives on a feature branch (not `git.default_branch`).
-2. Execution matched `profile`, `orchestration_mode`, and `require_specialist_skills` without fabricated delegation: when delegating, tasks loaded/cited a matched installed specialist `SKILL.md` (or warned owner, pausing if `true`), Lead made zero unapproved direct edits or mutating git commands, and coordinators passed upfront diff/search handoffs without asking shell-less subagents to run git/grep or inspect `.git/`.
+2. Execution matched `profile`, `orchestration_mode`, `require_specialist_skills`, and `[stewardkit.specialists]` without fabricated delegation: when delegating, tasks loaded/cited a matched installed (`Loaded skill: <name> (<path>)`) or `skills validate`-verified tailored (`[tailored]`) `SKILL.md` per 4-tier precedence (pausing on `invalid_repo_skill`, `tailor_missing = "prompt"`, or legacy `tailor_missing = "off"` + `require_specialist_skills = true`), Lead made zero unapproved direct edits or mutating git commands, and coordinators passed upfront diff/search handoffs without asking shell-less subagents to run git/grep or inspect `.git/`.
 3. Free disk at `hygiene.disk_check_path` meets `hygiene.min_free_disk_gb` (`> 0`).
 4. Any same-spot choice passes both test sets and is logged under **"Same-spot choices"** in `docs.how_it_works`.
 5. Zero files blocked by `git.blocked_staged_globs` (honoring ordered `!` negations) are staged; all temp copies/`--basetemp` dirs are deleted.
