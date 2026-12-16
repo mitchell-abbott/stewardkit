@@ -1178,7 +1178,7 @@ func TestRefactoringBlueprintAndSimplifyRoutingFourTier(t *testing.T) {
 		}
 	})
 
-	t.Run("single_agent_never_pauses_and_tailor_off_respects_require_skills", func(t *testing.T) {
+	t.Run("single_agent_and_tailor_off", func(t *testing.T) {
 		repo4, cfg4, pkt4 := setupStage4GoRepoFixture(t, string(TailoredStorageCache))
 		cfg4.OrchestrationMode = "single-agent"
 		cfg4.Specialists.TailorMissing = "off"

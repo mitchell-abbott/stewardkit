@@ -4321,7 +4321,7 @@ func redundantFlag(x int) bool {
 	// 7. Round 3 S3-R2-3: End-to-end secret-bearing filename redaction across Markdown and JSON
 	// for PrepareSweep(Simplify), PrepareSweep(Simplify + ScopePaths), PrepareBaselineSweep(Simplify),
 	// and RenderPreCommitBundle with IncludeSkills enabled.
-	t.Run("r2_3_secret_in_filename_redacted_end_to_end_markdown_and_json", func(t *testing.T) {
+	t.Run("r2_3_secret_paths", func(t *testing.T) {
 		secFrag := "K7m8N9p0Q1"
 		secTok := "ghp_" + strings.Repeat(secFrag, 4)
 		secTmp := t.TempDir()
@@ -4332,13 +4332,15 @@ func redundantFlag(x int) bool {
 		writeFile(t, filepath.Join(secHome, ".claude", "skills", "triage-expert", "SKILL.md"),
 			"---\nname: agency-reality-checker\ndescription: Reality checker evidence verification QA specialist for independent triage.\n---\n# Reality Checker\n")
 
-		// Use `src/tok_<secret>/auth_cache_<secret>.go` so Subsystem, Files, ReviewableFiles,
-		// SecurityTriggers (auth), PerformanceTriggers (cache), SpecialistRouting.Domains[*].Files,
-		// PrescreenFindings (dedup), and SimplifyReport all receive the secret-bearing path.
-		secDir := "src/tok_" + secTok
-		secRelPath := secDir + "/auth_cache_" + secTok + ".go"
-		peerRelPath := secDir + "/peer_copy_" + secTok + ".go"
-		dirtyRelPath := "dirty_" + secTok + ".txt"
+		// Use `src/t_<secret>/auth_cache.go` and `src/t_<secret>/peer.go` (single token per path to stay
+		// well under Windows MAX_PATH, with `src/` prefix so baselineSubsystemKey emits `src/t_<secret>`)
+		// so Subsystem, Files, ReviewableFiles, SecurityTriggers (auth), PerformanceTriggers (cache),
+		// SpecialistRouting.Domains[*].Files, PrescreenFindings (dedup), and SimplifyReport all receive
+		// the secret-bearing path.
+		secDir := "src/t_" + secTok
+		secRelPath := secDir + "/auth_cache.go"
+		peerRelPath := secDir + "/peer.go"
+		dirtyRelPath := "d_" + secTok + ".txt"
 
 		runGitTest(t, secRepo, "checkout", "main")
 		writeFile(t, filepath.Join(secRepo, filepath.FromSlash(peerRelPath)), baseCode)
@@ -4420,6 +4422,16 @@ func redundantFlag(x int) bool {
 		}
 		if len(baseRep.Chunks) == 0 || baseRep.SpecialistRouting == nil || len(baseRep.DirtyFiles) == 0 {
 			t.Fatalf("expected non-empty baseline chunks, routing, and dirty files")
+		}
+		hasSecretSubsystem := false
+		for _, ch := range baseRep.Chunks {
+			if strings.Contains(ch.Subsystem, secTok) {
+				hasSecretSubsystem = true
+				break
+			}
+		}
+		if !hasSecretSubsystem {
+			t.Fatalf("expected at least one baseline chunk Subsystem to contain secret token before redaction, got %+v", baseRep.Chunks)
 		}
 		assertNoLeak("PrepareBaselineSweep(Simplify) Markdown", baseRep.BundleMarkdown)
 		baseJSON, err := json.Marshal(baseRep.ToJSONPayload())

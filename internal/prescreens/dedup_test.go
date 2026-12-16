@@ -835,7 +835,7 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 	}
 
 	// 4. Secret-in-filename defense-in-depth redaction across Summary, Detail, MarshalJSON, ToDict, and CloneCluster.MarshalJSON.
-	t.Run("secret_in_filename_redacted_in_summary_detail_and_cluster_json", func(t *testing.T) {
+	t.Run("secret_filename_redaction", func(t *testing.T) {
 		secRepo := t.TempDir()
 		secretPeer := "internal/auth/peer_" + fakeToken + ".go"
 		secretAdded := "internal/auth/added_" + fakeToken + ".go"
@@ -1293,7 +1293,7 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		}
 	})
 
-	t.Run("periodic_512kib_non_structural_prefix_preserves_trailing_clone_and_linear_time", func(t *testing.T) {
+	t.Run("periodic_512kib_prefix_trailing_clone", func(t *testing.T) {
 		repo := t.TempDir()
 		// Build a ~460 KiB periodic non-structural prefix starting at posB == 0
 		// (>=4 distinct tokens per window, zero structural tokens, <65536 tokens so

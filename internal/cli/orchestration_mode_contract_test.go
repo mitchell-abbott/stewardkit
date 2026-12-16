@@ -57,7 +57,6 @@ func omcInitGitWithFeatureCommit(t *testing.T, repo, branch string) {
 	t.Helper()
 	writeFixtureFile(t, repo, "src/service.py", "VALUE = 1\n")
 	initGitFixture(t, repo, "main")
-	runGitFixture(t, repo, "config", "commit.gpgsign", "false")
 	runGitFixture(t, repo, "add", "-A")
 	runGitFixture(t, repo, "commit", "-m", "initial")
 	runGitFixture(t, repo, "checkout", "-b", branch)
@@ -1123,40 +1122,48 @@ func TestOrchestrationModeMatrixSweepPrepSimplify(t *testing.T) {
 	t.Parallel()
 	tmp := makeTempDirResolved(t)
 
-	for _, mode := range []string{"subagents", "auto", "single-agent"} {
-		t.Run("mode_"+mode, func(t *testing.T) {
-			home := filepath.Join(tmp, "home_"+mode)
-			repo := filepath.Join(tmp, "repo_"+mode)
-			if err := os.MkdirAll(home, 0o755); err != nil {
-				t.Fatal(err)
-			}
+	// Build one shared git repo once; each orchestration mode only rewrites .stewardkit.toml
+	// (under --skip-checks) before running its 3 read-only scope subtests in parallel.
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfigForProfile("strict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.OrchestrationMode = "subagents"
+	cfg.Specialists.TailorMissing = "off"
+	cfg.RequireSpecialistSkills = true
+	cfg.Harnesses = []string{"claude"}
+	cfg.Bar.RequireTestsDocParity = false
+	cfg.Hygiene.MinFreeDiskGB = 0
 
-			cfg, err := config.DefaultConfigForProfile("strict")
-			if err != nil {
-				t.Fatal(err)
-			}
+	writeFixtureFile(t, repo, "AGENTS.md", "# Rules\n")
+	writeFixtureFile(t, repo, "docs/intent.md", "# Intent\n")
+	writeFixtureFile(t, repo, "src/svc.go", "package svc\nfunc check(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+	if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	initGitFixture(t, repo, "main")
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "initial")
+	runGitFixture(t, repo, "checkout", "-b", "feat/orch-simplify")
+	writeFixtureFile(t, repo, "src/svc.go", "package svc\nfunc check(x int) bool {\n\tif x > 1 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "update svc")
+
+	for i, mode := range []string{"subagents", "auto", "single-agent"} {
+		if i > 0 {
 			cfg.OrchestrationMode = mode
-			cfg.Specialists.TailorMissing = "off"
-			cfg.RequireSpecialistSkills = true
-			cfg.Harnesses = []string{"claude"}
-			cfg.Bar.RequireTestsDocParity = false
-			cfg.Hygiene.MinFreeDiskGB = 0
-
-			writeFixtureFile(t, repo, "AGENTS.md", "# Rules\n")
-			writeFixtureFile(t, repo, "docs/intent.md", "# Intent\n")
-			writeFixtureFile(t, repo, "src/svc.go", "package svc\nfunc check(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
-			if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			if _, err := config.WriteConfig(repo, cfg, true); err != nil {
 				t.Fatal(err)
 			}
-			initGitFixture(t, repo, "main")
-			runGitFixture(t, repo, "config", "commit.gpgsign", "false")
-			runGitFixture(t, repo, "add", "-A")
-			runGitFixture(t, repo, "commit", "-m", "initial")
-			runGitFixture(t, repo, "checkout", "-b", "feat/orch-"+mode)
-			writeFixtureFile(t, repo, "src/svc.go", "package svc\nfunc check(x int) bool {\n\tif x > 1 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
-			runGitFixture(t, repo, "add", "-A")
-			runGitFixture(t, repo, "commit", "-m", "update svc")
+		}
 
+		// Non-parallel outer subtest ensures all 3 parallel read-only scope checks finish before next mode rewrites .stewardkit.toml.
+		t.Run("mode_"+mode, func(t *testing.T) {
 			for _, scopeCase := range []struct {
 				label string
 				args  []string
@@ -1165,41 +1172,44 @@ func TestOrchestrationModeMatrixSweepPrepSimplify(t *testing.T) {
 				{"scope", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--skip-checks", "--home", home, "--json"}},
 				{"baseline", []string{"sweep-prep", repo, "--simplify", "--baseline", "--skip-checks", "--home", home, "--json"}},
 			} {
-				code, out, errOut := runCLI(t, nil, scopeCase.args...)
-				if code != 0 {
-					t.Fatalf("[%s/%s] failed (%d): out=%s err=%s", mode, scopeCase.label, code, out, errOut)
-				}
-				var payload map[string]any
-				if err := json.Unmarshal([]byte(out), &payload); err != nil {
-					t.Fatalf("[%s/%s] invalid JSON: %v", mode, scopeCase.label, err)
-				}
-				if payload["orchestration_mode"] != mode {
-					t.Errorf("[%s/%s] orchestration_mode = %v, want %s", mode, scopeCase.label, payload["orchestration_mode"], mode)
-				}
-				sr := payload["specialist_routing"].(map[string]any)
-				doms := sr["domains"].([]any)
-				domNames := make(map[string]bool)
-				for _, d := range doms {
-					domNames[d.(map[string]any)["domain"].(string)] = true
-				}
-				if !domNames["refactoring"] {
-					t.Errorf("[%s/%s] expected refactoring domain in routing: %v", mode, scopeCase.label, doms)
-				}
-				if mode == "single-agent" {
-					if sr["pause_required"] != false {
-						t.Errorf("[%s/%s] single-agent must never pause: %v", mode, scopeCase.label, sr)
+				t.Run(scopeCase.label, func(t *testing.T) {
+					t.Parallel()
+					code, out, errOut := runCLI(t, nil, scopeCase.args...)
+					if code != 0 {
+						t.Fatalf("[%s/%s] failed (%d): out=%s err=%s", mode, scopeCase.label, code, out, errOut)
 					}
-					if domNames["triage"] {
-						t.Errorf("[%s/%s] single-agent must omit triage domain: %v", mode, scopeCase.label, doms)
+					var payload map[string]any
+					if err := json.Unmarshal([]byte(out), &payload); err != nil {
+						t.Fatalf("[%s/%s] invalid JSON: %v", mode, scopeCase.label, err)
 					}
-				} else {
-					if sr["pause_required"] != true {
-						t.Errorf("[%s/%s] expected pause_required=true with tailor_missing=off & unmatched specialists: %v", mode, scopeCase.label, sr)
+					if payload["orchestration_mode"] != mode {
+						t.Errorf("[%s/%s] orchestration_mode = %v, want %s", mode, scopeCase.label, payload["orchestration_mode"], mode)
 					}
-					if !domNames["triage"] {
-						t.Errorf("[%s/%s] expected triage domain in routing: %v", mode, scopeCase.label, doms)
+					sr := payload["specialist_routing"].(map[string]any)
+					doms := sr["domains"].([]any)
+					domNames := make(map[string]bool)
+					for _, d := range doms {
+						domNames[d.(map[string]any)["domain"].(string)] = true
 					}
-				}
+					if !domNames["refactoring"] {
+						t.Errorf("[%s/%s] expected refactoring domain in routing: %v", mode, scopeCase.label, doms)
+					}
+					if mode == "single-agent" {
+						if sr["pause_required"] != false {
+							t.Errorf("[%s/%s] single-agent must never pause: %v", mode, scopeCase.label, sr)
+						}
+						if domNames["triage"] {
+							t.Errorf("[%s/%s] single-agent must omit triage domain: %v", mode, scopeCase.label, doms)
+						}
+					} else {
+						if sr["pause_required"] != true {
+							t.Errorf("[%s/%s] expected pause_required=true with tailor_missing=off & unmatched specialists: %v", mode, scopeCase.label, sr)
+						}
+						if !domNames["triage"] {
+							t.Errorf("[%s/%s] expected triage domain in routing: %v", mode, scopeCase.label, doms)
+						}
+					}
+				})
 			}
 		})
 	}

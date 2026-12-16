@@ -484,6 +484,7 @@ func TestCLITerminalSanitizationAndUTF8TableAlignment(t *testing.T) {
 
 	// Verify --no-prescreens help lists all 4 pre-screens on check-bar and sweep-prep.
 	t.Run("no_prescreens_help_lists_all_four_prescreens", func(t *testing.T) {
+		t.Parallel()
 		wantHelp := "(secret_scan, python_compat, perf_prescreen, dedup_prescreen)"
 		for _, sub := range []string{"check-bar", "sweep-prep"} {
 			code, out, errOut := runCLI(t, nil, sub, "--help")
@@ -497,7 +498,8 @@ func TestCLITerminalSanitizationAndUTF8TableAlignment(t *testing.T) {
 	})
 
 	// Verify check-bar and check-delivery CLI JSON and table outputs redact secrets embedded in filenames.
-	t.Run("secret_in_filename_redacted_in_check_bar_and_check_delivery_cli", func(t *testing.T) {
+	t.Run("secret_filename_cli_redaction", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		homeDir := filepath.Join(tmp, "home")
 		repoDir := filepath.Join(tmp, "repo")
@@ -545,55 +547,64 @@ func ComputeInvoiceTotal(prices []int, discountPct int, taxRate int) int {
 		runGitFixture(t, repoDir, "commit", "-m", "add clone")
 
 		// 1. check-bar table output must redact secret from check detail, location, and summary.
-		code, cbTable, errOut := runCLI(t, nil, "check-bar", repoDir, "--home", homeDir)
-		if code != 0 {
-			t.Fatalf("check-bar table failed (code=%d): %s\n%s", code, errOut, cbTable)
-		}
-		if strings.Contains(cbTable, tok) {
-			t.Fatalf("check-bar table leaked secret-in-filename:\n%s", cbTable)
-		}
-		if !strings.Contains(cbTable, "dedup_prescreen") {
-			t.Fatalf("expected dedup_prescreen row in check-bar table:\n%s", cbTable)
-		}
+		t.Run("check_bar_table", func(t *testing.T) {
+			t.Parallel()
+			code, cbTable, errOut := runCLI(t, nil, "check-bar", repoDir, "--home", homeDir)
+			if code != 0 {
+				t.Fatalf("check-bar table failed (code=%d): %s\n%s", code, errOut, cbTable)
+			}
+			if strings.Contains(cbTable, tok) {
+				t.Fatalf("check-bar table leaked secret-in-filename:\n%s", cbTable)
+			}
+			if !strings.Contains(cbTable, "dedup_prescreen") {
+				t.Fatalf("expected dedup_prescreen row in check-bar table:\n%s", cbTable)
+			}
+		})
 
 		// 2. check-bar --json must redact secret from checks[].detail and prescreen_findings[].summary.
-		code, cbJSON, errOut := runCLI(t, nil, "check-bar", repoDir, "--home", homeDir, "--json")
-		if code != 0 {
-			t.Fatalf("check-bar --json failed (code=%d): %s\n%s", code, errOut, cbJSON)
-		}
-		var cbPayload struct {
-			Checks []struct {
-				Name   string `json:"name"`
-				Detail string `json:"detail"`
-			} `json:"checks"`
-			PrescreenFindings []struct {
-				Category string `json:"category"`
-				Summary  string `json:"summary"`
-				Snippet  string `json:"snippet"`
-			} `json:"prescreen_findings"`
-		}
-		if err := json.Unmarshal([]byte(cbJSON), &cbPayload); err != nil {
-			t.Fatalf("unmarshal check-bar --json: %v\n%s", err, cbJSON)
-		}
-		for _, c := range cbPayload.Checks {
-			if strings.Contains(c.Detail, tok) {
-				t.Fatalf("check-bar --json leaked secret in check %q detail: %q", c.Name, c.Detail)
+		t.Run("check_bar_json", func(t *testing.T) {
+			t.Parallel()
+			code, cbJSON, errOut := runCLI(t, nil, "check-bar", repoDir, "--home", homeDir, "--json")
+			if code != 0 {
+				t.Fatalf("check-bar --json failed (code=%d): %s\n%s", code, errOut, cbJSON)
 			}
-		}
-		for _, pf := range cbPayload.PrescreenFindings {
-			if strings.Contains(pf.Summary, tok) || strings.Contains(pf.Snippet, tok) {
-				t.Fatalf("check-bar --json leaked secret in finding summary/snippet: %+v", pf)
+			var cbPayload struct {
+				Checks []struct {
+					Name   string `json:"name"`
+					Detail string `json:"detail"`
+				} `json:"checks"`
+				PrescreenFindings []struct {
+					Category string `json:"category"`
+					Summary  string `json:"summary"`
+					Snippet  string `json:"snippet"`
+				} `json:"prescreen_findings"`
 			}
-		}
+			if err := json.Unmarshal([]byte(cbJSON), &cbPayload); err != nil {
+				t.Fatalf("unmarshal check-bar --json: %v\n%s", err, cbJSON)
+			}
+			for _, c := range cbPayload.Checks {
+				if strings.Contains(c.Detail, tok) {
+					t.Fatalf("check-bar --json leaked secret in check %q detail: %q", c.Name, c.Detail)
+				}
+			}
+			for _, pf := range cbPayload.PrescreenFindings {
+				if strings.Contains(pf.Summary, tok) || strings.Contains(pf.Snippet, tok) {
+					t.Fatalf("check-bar --json leaked secret in finding summary/snippet: %+v", pf)
+				}
+			}
+		})
 
 		// 3. check-delivery table output must redact secret from check detail.
-		_, cdTable, _ := runCLI(t, nil, "check-delivery", repoDir, "--skip-ci", "--home", homeDir)
-		if strings.Contains(cdTable, tok) {
-			t.Fatalf("check-delivery table leaked secret-in-filename:\n%s", cdTable)
-		}
-		if !strings.Contains(cdTable, "dedup_prescreen") {
-			t.Fatalf("expected dedup_prescreen row in check-delivery table:\n%s", cdTable)
-		}
+		t.Run("check_delivery_table", func(t *testing.T) {
+			t.Parallel()
+			_, cdTable, _ := runCLI(t, nil, "check-delivery", repoDir, "--skip-ci", "--home", homeDir)
+			if strings.Contains(cdTable, tok) {
+				t.Fatalf("check-delivery table leaked secret-in-filename:\n%s", cdTable)
+			}
+			if !strings.Contains(cdTable, "dedup_prescreen") {
+				t.Fatalf("expected dedup_prescreen row in check-delivery table:\n%s", cdTable)
+			}
+		})
 	})
 }
 
@@ -1071,7 +1082,6 @@ func isEven(n int) bool {
 }
 `)
 	initGitFixture(t, repo, "main")
-	runGitFixture(t, repo, "config", "commit.gpgsign", "false")
 	runGitFixture(t, repo, "add", "-A")
 	runGitFixture(t, repo, "commit", "-m", "initial")
 	runGitFixture(t, repo, "checkout", "-b", "feat/simplify-cli")
@@ -1088,19 +1098,20 @@ func redundantCheck(x int) bool {
 	runGitFixture(t, repo, "add", "-A")
 	runGitFixture(t, repo, "commit", "-m", "add extra")
 
-	// 1. Fail-closed flag combinations.
+	// 1. Fail-closed flag combinations (read-only on shared repo; --no-skills avoids unnecessary routing work).
 	for _, tc := range []struct {
 		name    string
 		args    []string
 		wantErr string
 	}{
-		{"scope_without_simplify", []string{"sweep-prep", repo, "--scope", "src", "--home", home, "--json"}, "--scope requires --simplify"},
-		{"simplify_with_pre_commit", []string{"sweep-prep", repo, "--simplify", "--pre-commit", "--home", home, "--json"}, "cannot combine --simplify with --pre-commit"},
-		{"simplify_baseline_and_scope", []string{"sweep-prep", repo, "--simplify", "--baseline", "--scope", "src", "--home", home, "--json"}, "cannot combine --baseline with --scope"},
-		{"scope_with_prev_sha", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--prev-sha", "HEAD", "--home", home, "--json"}, "cannot combine --scope with --prev-sha"},
-		{"scope_traversal", []string{"sweep-prep", repo, "--simplify", "--scope", "../escape", "--skip-checks", "--home", home, "--json"}, "parent traversal"},
+		{"scope_without_simplify", []string{"sweep-prep", repo, "--scope", "src", "--no-skills", "--home", home, "--json"}, "--scope requires --simplify"},
+		{"simplify_with_pre_commit", []string{"sweep-prep", repo, "--simplify", "--pre-commit", "--no-skills", "--home", home, "--json"}, "cannot combine --simplify with --pre-commit"},
+		{"simplify_baseline_and_scope", []string{"sweep-prep", repo, "--simplify", "--baseline", "--scope", "src", "--no-skills", "--home", home, "--json"}, "cannot combine --baseline with --scope"},
+		{"scope_with_prev_sha", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--prev-sha", "HEAD", "--no-skills", "--home", home, "--json"}, "cannot combine --scope with --prev-sha"},
+		{"scope_traversal", []string{"sweep-prep", repo, "--simplify", "--scope", "../escape", "--skip-checks", "--no-skills", "--home", home, "--json"}, "parent traversal"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			code, out, _ := runCLI(t, nil, tc.args...)
 			if code != 1 || !strings.Contains(strings.ToLower(out), strings.ToLower(tc.wantErr)) {
 				t.Errorf("%s: code=%d out=%q, want code=1 containing %q", tc.name, code, out, tc.wantErr)
@@ -1108,18 +1119,19 @@ func redundantCheck(x int) bool {
 		})
 	}
 
-	// 2. All 3 valid --simplify modes succeed with --json and expected simplify_* keys.
+	// 2. All 3 valid --simplify modes succeed with --json and expected simplify_* keys (read-only parallel subtests).
 	for _, tc := range []struct {
 		name        string
 		args        []string
 		wantScope   string
 		wantCheckin bool
 	}{
-		{"diff", []string{"sweep-prep", repo, "--simplify", "--skip-checks", "--home", home, "--json"}, "diff", false},
-		{"scope", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--skip-checks", "--home", home, "--json"}, "paths", true},
-		{"baseline", []string{"sweep-prep", repo, "--simplify", "--baseline", "--skip-checks", "--home", home, "--json"}, "baseline", true},
+		{"diff", []string{"sweep-prep", repo, "--simplify", "--skip-checks", "--no-skills", "--home", home, "--json"}, "diff", false},
+		{"scope", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--skip-checks", "--no-skills", "--home", home, "--json"}, "paths", true},
+		{"baseline", []string{"sweep-prep", repo, "--simplify", "--baseline", "--skip-checks", "--no-skills", "--home", home, "--json"}, "baseline", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			code, out, errOut := runCLI(t, nil, tc.args...)
 			if code != 0 {
 				t.Fatalf("%s failed (%d): out=%s err=%s", tc.name, code, out, errOut)
@@ -1139,16 +1151,17 @@ func redundantCheck(x int) bool {
 
 	// 3. Round 2 S3-R1-7: Rejected --scope containing secrets or URL userinfo never leaks raw credentials in JSON or text CLI errors.
 	t.Run("rejected_scope_error_redacts_secrets_json_and_text", func(t *testing.T) {
+		t.Parallel()
 		secret := "ghp_" + strings.Repeat("Q1w2E3r4T5", 4)
 		secretURL := "https://" + "alice:" + "mysecretpass" + "@db.internal/x"
 		for _, tc := range []struct {
 			name string
 			args []string
 		}{
-			{"json_token", []string{"sweep-prep", repo, "--simplify", "--scope", "missing_" + secret, "--skip-checks", "--home", home, "--json"}},
-			{"text_token", []string{"sweep-prep", repo, "--simplify", "--scope", "missing_" + secret, "--skip-checks", "--home", home}},
-			{"json_url_creds", []string{"sweep-prep", repo, "--simplify", "--scope", secretURL, "--skip-checks", "--home", home, "--json"}},
-			{"text_url_creds", []string{"sweep-prep", repo, "--simplify", "--scope", secretURL, "--skip-checks", "--home", home}},
+			{"json_token", []string{"sweep-prep", repo, "--simplify", "--scope", "missing_" + secret, "--skip-checks", "--no-skills", "--home", home, "--json"}},
+			{"text_token", []string{"sweep-prep", repo, "--simplify", "--scope", "missing_" + secret, "--skip-checks", "--no-skills", "--home", home}},
+			{"json_url_creds", []string{"sweep-prep", repo, "--simplify", "--scope", secretURL, "--skip-checks", "--no-skills", "--home", home, "--json"}},
+			{"text_url_creds", []string{"sweep-prep", repo, "--simplify", "--scope", secretURL, "--skip-checks", "--no-skills", "--home", home}},
 		} {
 			code, out, errOut := runCLI(t, nil, tc.args...)
 			if code == 0 {
