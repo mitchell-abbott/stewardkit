@@ -527,9 +527,9 @@ func TestInstallGlobalEmbeddedSymlinkDryRunDotfilesAndLeafSymlinkRejection(t *te
 			t.Errorf("expected action=copy, got %+v", a)
 		}
 	}
-	// Verify plugin.json, .claude-plugin/plugin.json, rules/AGENTS.md, skills exist, and marketplace.json is NOT copied
+	// Verify plugin.json, .claude-plugin/plugin.json, rules/AGENTS.md, assets/logo.svg, skills exist, and marketplace.json is NOT copied
 	pluginDir := filepath.Join(homeEmb, ".gemini", "config", "plugins", "stewardkit")
-	for _, rel := range []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md", "skills/steward-init/SKILL.md"} {
+	for _, rel := range []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md", "assets/logo.svg", "skills/steward-init/SKILL.md"} {
 		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("expected embedded asset %s to be copied: %v", rel, err)
 		}
@@ -751,6 +751,58 @@ func TestInstallGlobalEmbeddedSymlinkDryRunDotfilesAndLeafSymlinkRejection(t *te
 	pBytes, _ := os.ReadFile(filepath.Join(kit, "plugin.json"))
 	if err := json.Unmarshal(pBytes, &manifest); err != nil || !installer.IsKitRoot(kit) {
 		t.Errorf("IsKitRoot(%q) should return true", kit)
+	}
+
+	// 8. Disk --mode copy allowlist for assets/logo.svg:
+	//    skips cleanly when absent, copies assets/logo.svg when present, and never copies non-allowlisted files inside assets/.
+	diskCopyHomeAbsent := t.TempDir()
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		KitRoot:   kit,
+		HomeDir:   diskCopyHomeAbsent,
+		Harnesses: []string{"antigravity"},
+		Mode:      "copy",
+		Env:       map[string]string{},
+	}); err != nil {
+		t.Fatalf("disk copy install without assets/logo.svg failed: %v", err)
+	}
+	absentPluginDir := filepath.Join(diskCopyHomeAbsent, ".gemini", "config", "plugins", "stewardkit")
+	if _, err := os.Stat(filepath.Join(absentPluginDir, "plugin.json")); err != nil {
+		t.Errorf("expected plugin.json copied when assets/logo.svg is absent: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(absentPluginDir, "assets", "logo.svg")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("assets/logo.svg should not exist when absent from disk kit")
+	}
+
+	logoSVG := "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"></svg>\n"
+	if err := os.MkdirAll(filepath.Join(kit, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kit, "assets", "logo.svg"), []byte(logoSVG), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kit, "assets", "extra.txt"), []byte("do not copy\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diskCopyHomePresent := t.TempDir()
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		KitRoot:   kit,
+		HomeDir:   diskCopyHomePresent,
+		Harnesses: []string{"antigravity"},
+		Mode:      "copy",
+		Env:       map[string]string{},
+	}); err != nil {
+		t.Fatalf("disk copy install with assets/logo.svg failed: %v", err)
+	}
+	presentPluginDir := filepath.Join(diskCopyHomePresent, ".gemini", "config", "plugins", "stewardkit")
+	copiedLogo, err := os.ReadFile(filepath.Join(presentPluginDir, "assets", "logo.svg"))
+	if err != nil {
+		t.Fatalf("expected assets/logo.svg copied in disk copy mode: %v", err)
+	}
+	if string(copiedLogo) != logoSVG {
+		t.Errorf("copied assets/logo.svg = %q, want %q", string(copiedLogo), logoSVG)
+	}
+	if _, err := os.Stat(filepath.Join(presentPluginDir, "assets", "extra.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("non-allowlisted assets/extra.txt must NOT be copied into Antigravity plugin dir")
 	}
 }
 

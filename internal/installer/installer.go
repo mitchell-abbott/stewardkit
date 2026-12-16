@@ -33,9 +33,10 @@ var ManagedSkillNames = []string{
 }
 
 var (
-	antigravityPluginAssets = []string{"plugin.json", ".claude-plugin", "rules", "skills"}
-	antigravityPluginFiles  = []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md"}
+	antigravityPluginAssets = []string{"plugin.json", ".claude-plugin", "rules", "skills", "assets"}
+	antigravityPluginFiles  = []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md", "assets/logo.svg"}
 	antigravityPluginDirs   = []string{"skills"}
+	kitRootRequiredFiles    = []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md"}
 
 	copyIgnoreNames = map[string]bool{
 		".git":          true,
@@ -180,7 +181,7 @@ func IsKitRoot(candidate string) bool {
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	for _, relFile := range antigravityPluginFiles {
+	for _, relFile := range kitRootRequiredFiles {
 		p, err := fsutil.EnsureContained(candidate, relFile)
 		if err != nil {
 			return false

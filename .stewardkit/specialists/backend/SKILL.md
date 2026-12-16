@@ -17,7 +17,7 @@ generated_at: "2026-12-16T01:44:40Z"
 - **Minimal Dependency Surface (`go.mod`):** Only two direct third-party dependencies — `github.com/pelletier/go-toml/v2` (TOML parsing/encoding) and `github.com/spf13/cobra` (with indirect `github.com/spf13/pflag` and `github.com/inconshreveable/mousetrap`) — alongside the Go standard library (`embed.FS`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`). Do not introduce new third-party dependencies when Go stdlib suffices.
 - **Entrypoint & Embedded Kit Assets:**
   - `cmd/stewardkit/main.go` delegates immediately to `cli.Run(os.Args[1:], os.Stdout, os.Stderr)`.
-  - `embed.go` declares `KitAssets embed.FS` bundling `skills`, `rules/AGENTS.md`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` directly inside the static executable so `install-global` and `init` work without a local git checkout.
+  - `embed.go` declares `KitAssets embed.FS` bundling `skills`, `rules/AGENTS.md`, `assets/logo.svg`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` directly inside the static executable so `install-global` and `init` work without a local git checkout.
   - `tools/` houses pure-Go maintenance utilities (`tools/bump-version`, `tools/check-pr-target`, `tools/render-manifests`) kept separate from product packages.
 - **Internal Package Map (`internal/`):**
   - Core platform & security primitives: `internal/config` (schema, 4-layer loader, serializer, backfill, upward repo-root resolution), `internal/fsutil` (`os.Root` containment, symlink/NTFS-junction detection, bounded UTF-8 reads, atomic writes, safe `PATH` executable resolution, process-group/Job-Object teardown, disk-space checks), `internal/gitutil` (shell-free bounded git runner & segment-aware `BlockedGlobMatcher`), `internal/timeutil` (embedded `time/tzdata` IANA validation & formatting), `internal/version`.
@@ -58,14 +58,14 @@ generated_at: "2026-12-16T01:44:40Z"
 - **Orphaned Grandchild Processes & Missing Timeouts:** Spawning subprocesses without `context.Context` deadlines (`gitutil.DefaultTimeout`), `cmd.WaitDelay` (`gitutil.DefaultWaitDelay`), and `fsutil.ConfigureProcessGroup` + `fsutil.AttachProcessTree` leaks runaway child trees on timeout or cancellation.
 - **Git Option Injection via Unvalidated Refs/Paths:** Passing user or config branch names directly to `git` without `gitutil.ValidateGitRef` (blocking leading `-`, whitespace, and control characters) or omitting `--` before pathspecs lets crafted refs act as git flags.
 - **Nondeterministic Map Iteration Output:** Iterating Go `map` keys directly when rendering TOML, JSON arrays, `sweep-prep` sections, `doctor` diagnostics, or error messages causes flaky tests and noisy diffs; always sort keys deterministically (`sort.Strings` / `slices.Sort`).
-- **Overlapping-Checkout Destruction in `install-global`:** Installing onto a target directory equal to, inside, or enclosing the resolved kit source checkout without checking overlap destroys the developer's source tree; keep the overlapping-checkout guard and `antigravityPluginAssets` 4-asset copy allowlist intact.
+- **Overlapping-Checkout Destruction in `install-global`:** Installing onto a target directory equal to, inside, or enclosing the resolved kit source checkout without checking overlap destroys the developer's source tree; keep the overlapping-checkout guard and `antigravityPluginAssets` 5-asset copy allowlist intact.
 - **Cross-OS Path & Line-Ending Regressions:** Hardcoding `/` path checks, ignoring Windows drive-relative paths (`C:foo`) or UNC/extended prefixes (`\\?\`), case-sensitive comparisons on Windows/macOS blocked directories, or silently normalizing `CRLF` files to `LF` breaks Windows parity.
 
 ## Security & Performance Pitfalls
 
 - **Containment & Symlink Hardening:**
   - Always bound symlink resolution (`maxSymlinkHops = 40` via `fsutil.ResolvePathStrictCycles`), reject dangling or cyclic symlinks fail-closed, and keep `os.Root` handle stacks closed deterministically (`defer closeAll()`).
-  - Never allow `install-global --mode copy` to copy outside `antigravityPluginAssets` (`plugin.json`, `.claude-plugin`, `rules`, `skills`) so `.env`, `.stewardkit.local.toml`, and build artifacts never leak into `~/.gemini/config/plugins/stewardkit`.
+  - Never allow `install-global --mode copy` to copy outside `antigravityPluginAssets` (`plugin.json`, `.claude-plugin`, `rules`, `skills`, `assets` / `assets/logo.svg`) so `.env`, `.stewardkit.local.toml`, and build artifacts never leak into `~/.gemini/config/plugins/stewardkit`.
 - **Subprocess & Environment Hardening:**
   - Resolve external binaries (`git`, `gh`) solely via `fsutil.ResolveSafeExecutable` with `fsutil.GitExtraBlockedDirs`, rejecting relative `PATH` entries, CWD/repo decoys, and symlinks pointing into blocked dirs.
   - Always inject `GIT_TERMINAL_PROMPT=0` (`cleanGitEnv`) so headless CLI runs never hang waiting on credential prompts.

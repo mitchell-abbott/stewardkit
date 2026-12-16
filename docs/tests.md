@@ -12,7 +12,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### embed_test.go
 
-- `TestKitAssetsEmbedded`: Verifies that the embedded kit filesystem contains every required rule file, plugin manifest, marketplace manifest, and bundled skill definition with non-empty content and valid non-empty JSON objects for manifests.
+- `TestKitAssetsEmbedded`: Verifies that the embedded kit filesystem contains every required rule file, plugin manifest, marketplace manifest, bundled skill definition, and the bundled logo asset (`assets/logo.svg`) with non-empty content, valid non-empty JSON objects for manifests, and SVG safety assertions.
 
 ### internal/checkbar/checkbar_test.go
 

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" width="128" height="128" alt="StewardKit logo" />
+</p>
+
 # StewardKit
 
 **`stewardkit` gives AI coding agents across a wide variety of harnesses one consistent engineering workflow—branch-first discipline, adaptive specialist orchestration, an intent-first quality bar, and frozen read-only review sweeps—without bloating your repositories.** Install the workflow skills globally once per machine, pair them with thin `< 3.5 KB` managed repo shims (or run zero-footprint Global Mode with zero committed files), and enforce everything with a single static Go binary (zero runtime dependencies).
@@ -15,7 +19,7 @@ Teams mix AI coding harnesses (`Antigravity`, `Claude Code`, `Codex`, `Copilot`,
 
 ## 10-Second Quickstart
 
-**Prerequisites:** `git` only — `stewardkit` ships as a single static Go binary (`CGO_ENABLED=0`) with embedded plugin manifests, standing rules, all 4 workflow skills, and IANA timezone data (zero runtime dependencies; no Python required).
+**Prerequisites:** `git` only — `stewardkit` ships as a single static Go binary (`CGO_ENABLED=0`) with embedded plugin manifests, standing rules, all 4 workflow skills, logo asset, and IANA timezone data (zero runtime dependencies; no Python required).
 
 ```bash
 # 1. Install the static CLI binary (SHA-256 verified)
@@ -39,7 +43,7 @@ stewardkit doctor
 
 ### Zero-Tap Default Installs (Recommended)
 
-Every official release publishes six static, zero-dependency Go binaries (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`) on GitHub Releases with SHA-256 `checksums.txt` and GitHub SLSA Build Provenance attestations. All plugin manifests, `rules/AGENTS.md`, and the four workflow skills are embedded directly in the binary via Go `embed.FS`—no local git checkout or external runtime required:
+Every official release publishes six static, zero-dependency Go binaries (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`) on GitHub Releases with SHA-256 `checksums.txt` and GitHub SLSA Build Provenance attestations. All plugin manifests, `rules/AGENTS.md`, `assets/logo.svg`, and the four workflow skills are embedded directly in the binary via Go `embed.FS`—no local git checkout or external runtime required:
 
 **macOS & Linux (`arm64` / `amd64` — SHA-256 verified):**
 
@@ -414,7 +418,7 @@ jobs:
 
 ## Security Highlights, Documentation, & License
 
-- **Security boundaries & supply chain:** Single static Go binary (`CGO_ENABLED=0 -trimpath`) across 6 platforms (`darwin/{arm64,amd64}`, `linux/{amd64,arm64}`, `windows/{amd64,arm64}`) with SHA-256 `checksums.txt` verification and GitHub SLSA Build Provenance attestations (`gh attestation verify`); strict component-by-component repository containment and symlink/NTFS-junction blocking (`os.Root` + `fsutil.EnsureContained`), foreign Windows drive/UNC rejection before disk probing, CI-isolated shared config reads, external `disk_check_path` trust limited to local/user config, strict 4-asset Antigravity copy allowlist from embedded `KitAssets`, linear-time RE2 `regexp`, unconditional secret redaction, and zero code execution during static `check-tests`. See [SECURITY.md](https://github.com/mitchell-abbott/stewardkit/blob/main/SECURITY.md).
+- **Security boundaries & supply chain:** Single static Go binary (`CGO_ENABLED=0 -trimpath`) across 6 platforms (`darwin/{arm64,amd64}`, `linux/{amd64,arm64}`, `windows/{amd64,arm64}`) with SHA-256 `checksums.txt` verification and GitHub SLSA Build Provenance attestations (`gh attestation verify`); strict component-by-component repository containment and symlink/NTFS-junction blocking (`os.Root` + `fsutil.EnsureContained`), foreign Windows drive/UNC rejection before disk probing, CI-isolated shared config reads, external `disk_check_path` trust limited to local/user config, strict 5-asset Antigravity copy allowlist from embedded `KitAssets`, linear-time RE2 `regexp`, unconditional secret redaction, and zero code execution during static `check-tests`. See [SECURITY.md](https://github.com/mitchell-abbott/stewardkit/blob/main/SECURITY.md).
 - **Documentation:**
   - [docs/configuration.md](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md) — Complete key-by-key config reference, 4-layer precedence, opt-in gates, and full CLI / `doctor` reference.
   - [docs/how-it-works.md](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/how-it-works.md) — Architecture, plugin invariants, marker engine, static parsers, and CI/release design.
