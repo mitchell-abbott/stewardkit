@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="StewardKit logo">
+  <title>StewardKit</title>
+  <defs>
+    <linearGradient id="shield-grad" x1="96" y1="120" x2="416" y2="416" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#004E49"/>
+      <stop offset="52%" stop-color="#00897B"/>
+      <stop offset="100%" stop-color="#00C868"/>
+    </linearGradient>
+    <linearGradient id="check-grad" x1="196" y1="286" x2="404" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00D8FF"/>
+      <stop offset="55%" stop-color="#00F0A8"/>
+      <stop offset="100%" stop-color="#00E676"/>
+    </linearGradient>
+
+    <mask id="shield-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF"/>
+      <!-- Outer hexagonal ring channel -->
+      <polygon points="256,110 370,176 370,308 256,374 142,308 142,176" fill="none" stroke="#000000" stroke-width="13" stroke-linejoin="miter"/>
+      <!-- Lower-left shield border split extending the hex channel cleanly through the rim -->
+      <line x1="148" y1="311.5" x2="80" y2="272.2" stroke="#000000" stroke-width="13"/>
+      <!-- Central hexagonal cavity (true transparent negative space) -->
+      <polygon points="256,159 328,200.5 328,283.5 256,325 184,283.5 184,200.5" fill="#000000"/>
+      <!-- Checkmark negative-space halo separating the check cleanly from the shield walls -->
+      <path d="M 200,226 L 256,282 L 424,114" fill="none" stroke="#000000" stroke-width="58" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="4"/>
+      <!-- Three orchestration node transparent halos -->
+      <circle cx="256" cy="110" r="22" fill="#000000"/>
+      <circle cx="184" cy="242" r="22" fill="#000000"/>
+      <circle cx="370" cy="242" r="22" fill="#000000"/>
+      <!-- Three orchestration node circular cores -->
+      <circle cx="256" cy="110" r="11" fill="#FFFFFF"/>
+      <circle cx="184" cy="242" r="11" fill="#FFFFFF"/>
+      <circle cx="370" cy="242" r="11" fill="#FFFFFF"/>
+    </mask>
+
+    <mask id="check-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <!-- Clip checkmark flush to outer shield silhouette -->
+      <path d="M 256,64 L 416,156 L 416,288 C 416,362 352,408 256,448 C 160,408 96,362 96,288 L 96,156 Z" fill="#FFFFFF"/>
+      <!-- Preserve crisp transparent ring around mid-left node -->
+      <circle cx="184" cy="242" r="22" fill="#000000"/>
+    </mask>
+  </defs>
+
+  <!-- Outer hexagonal shield with curved pointed base and negative-space cutouts -->
+  <path d="M 256,64 L 416,156 L 416,288 C 416,362 352,408 256,448 C 160,408 96,362 96,288 L 96,156 Z" fill="url(#shield-grad)" mask="url(#shield-mask)"/>
+
+  <!-- Bold cyan-to-emerald checkmark sweeping cleanly from mid-left node through upper-right rim -->
+  <path d="M 200,226 L 256,282 L 424,114" fill="none" stroke="url(#check-grad)" stroke-width="34" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="4" mask="url(#check-mask)"/>
+</svg>

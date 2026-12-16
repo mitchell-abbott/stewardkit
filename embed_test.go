@@ -13,6 +13,7 @@ func TestKitAssetsEmbedded(t *testing.T) {
 
 	requiredFiles := []string{
 		"rules/AGENTS.md",
+		"assets/logo.svg",
 		"plugin.json",
 		".claude-plugin/plugin.json",
 		".claude-plugin/marketplace.json",
@@ -41,6 +42,19 @@ func TestKitAssetsEmbedded(t *testing.T) {
 				}
 				if len(obj) == 0 {
 					t.Fatalf("embedded manifest %q decoded to empty JSON object", rel)
+				}
+			}
+
+			if strings.HasSuffix(rel, ".svg") {
+				svgText := string(data)
+				lower := strings.ToLower(svgText)
+				if !strings.Contains(lower, "<svg") || !strings.Contains(svgText, "viewBox=") {
+					t.Fatalf("embedded SVG %q missing <svg or viewBox=", rel)
+				}
+				for _, forbidden := range []string{"<script", "<foreignobject", "javascript:", "xlink:href", "onload=", "onclick="} {
+					if strings.Contains(lower, forbidden) {
+						t.Fatalf("embedded SVG %q contains forbidden construct %q", rel, forbidden)
+					}
 				}
 			}
 		})
