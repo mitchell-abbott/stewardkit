@@ -55,7 +55,7 @@ func readPySource(repoRoot, relPath string, cache *pySourceCache) (string, error
 }
 
 // Options configures RunStaticPrescreens.
-// Nil Enable* pointers default to enabled (true) so zero-value Options runs all three pre-screens.
+// Nil Enable* pointers default to enabled (true) so zero-value Options runs all four pre-screens.
 type Options struct {
 	DiffText               string
 	ChangedPaths           []string
@@ -66,14 +66,39 @@ type Options struct {
 	EnableSecretScan       *bool
 	EnablePythonCompat     *bool
 	EnablePerfPrescreen    *bool
+	EnableDedupPrescreen   *bool
+	DedupMinLines          int
+	DedupTestMinLines      int
+	DedupMinTokens         int
+	DedupIgnoreGlobs       []string
 }
 
 func isEnabled(opt *bool) bool {
 	return opt == nil || *opt
 }
 
-// RunStaticPrescreens coordinates secret_scan, python_compat, and perf_prescreen
-// and returns a structured PrescreenReport with CheckResult summaries in canonical order.
+func advisoryPrescreenCheck(name, kindLabel string, findings []PrescreenFinding) checks.CheckResult {
+	if len(findings) > 0 {
+		first := findings[0]
+		return checks.CheckResult{
+			Name:   name,
+			Status: checks.StatusWarn,
+			Detail: fmt.Sprintf(
+				"%d advisory %s warning(s) (non-blocking; e.g., %s [%s])",
+				len(findings), kindLabel, first.Location(), first.RuleID,
+			),
+		}
+	}
+	return checks.CheckResult{
+		Name:   name,
+		Status: checks.StatusPass,
+		Detail: fmt.Sprintf("0 advisory %s warnings", kindLabel),
+	}
+}
+
+// RunStaticPrescreens coordinates secret_scan, python_compat, perf_prescreen, and
+// dedup_prescreen and returns a structured PrescreenReport with CheckResult summaries
+// in canonical order.
 func RunStaticPrescreens(repoRoot string, opts Options) PrescreenReport {
 	if opts.NoPrescreens {
 		return PrescreenReport{
@@ -81,6 +106,7 @@ func RunStaticPrescreens(repoRoot string, opts Options) PrescreenReport {
 			SecretFindings: []PrescreenFinding{},
 			CompatFindings: []PrescreenFinding{},
 			PerfFindings:   []PrescreenFinding{},
+			DedupFindings:  []PrescreenFinding{},
 			Checks:         []checks.CheckResult{},
 		}
 	}
@@ -230,36 +256,49 @@ func RunStaticPrescreens(repoRoot string, opts Options) PrescreenReport {
 			opts.CaseInsensitiveSubpath,
 			srcCache,
 		)
-		if len(perfFindings) > 0 {
-			first := perfFindings[0]
-			perfCheck = checks.CheckResult{
-				Name:   "perf_prescreen",
-				Status: checks.StatusWarn,
-				Detail: fmt.Sprintf(
-					"%d advisory static performance warning(s) (non-blocking; e.g., %s [%s])",
-					len(perfFindings), first.Location(), first.RuleID,
-				),
-			}
-		} else {
-			perfCheck = checks.CheckResult{
-				Name:   "perf_prescreen",
-				Status: checks.StatusPass,
-				Detail: "0 advisory static performance warnings",
-			}
-		}
+		perfCheck = advisoryPrescreenCheck("perf_prescreen", "static performance", perfFindings)
 	}
 
-	allFindings := make([]PrescreenFinding, 0, len(secretFindings)+len(compatFindings)+len(perfFindings))
+	// 4. Advisory static duplication pre-screen (WARN-only — NEVER FAIL).
+	var dedupFindings []PrescreenFinding
+	var dedupCheck checks.CheckResult
+	if !isEnabled(opts.EnableDedupPrescreen) {
+		dedupFindings = []PrescreenFinding{}
+		dedupCheck = checks.CheckResult{
+			Name:   "dedup_prescreen",
+			Status: checks.StatusPass,
+			Detail: "skipped (simplify.dedup_prescreen = false)",
+		}
+	} else {
+		dedupFindings = ScanDiffDedup(
+			repoRoot,
+			opts.DiffText,
+			opts.RepoSubpath,
+			opts.CaseInsensitiveSubpath,
+			DedupConfig{
+				MinLines:       opts.DedupMinLines,
+				TestMinLines:   opts.DedupTestMinLines,
+				MinTokens:      opts.DedupMinTokens,
+				IgnoreGlobs:    opts.DedupIgnoreGlobs,
+				ExemptPatterns: normExempt,
+			},
+		)
+		dedupCheck = advisoryPrescreenCheck("dedup_prescreen", "duplication", dedupFindings)
+	}
+
+	allFindings := make([]PrescreenFinding, 0, len(secretFindings)+len(compatFindings)+len(perfFindings)+len(dedupFindings))
 	allFindings = append(allFindings, secretFindings...)
 	allFindings = append(allFindings, compatFindings...)
 	allFindings = append(allFindings, perfFindings...)
+	allFindings = append(allFindings, dedupFindings...)
 
 	return PrescreenReport{
 		Findings:         allFindings,
 		SecretFindings:   secretFindings,
 		CompatFindings:   compatFindings,
 		PerfFindings:     perfFindings,
-		Checks:           []checks.CheckResult{secretCheck, compatCheck, perfCheck},
+		DedupFindings:    dedupFindings,
+		Checks:           []checks.CheckResult{secretCheck, compatCheck, perfCheck, dedupCheck},
 		PythonMinVersion: minVer,
 	}
 }

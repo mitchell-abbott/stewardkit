@@ -2689,3 +2689,110 @@ func TestCheckBarGitErrDetailRedactsSecretsAndURLUserinfo(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckBarDedupPrescreenAdvisoryAndConfig(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	initGitRepoTest(t, repo, "main")
+	writeProjectConfigTest(t, repo, defaultProjectConfigOpts())
+
+	baseGo := `package billing
+
+func ComputeOrderTotal(items []int, discountPct int, taxRate int) int {
+	subtotal := 0
+	for _, item := range items {
+		if item > 0 {
+			subtotal += item
+		}
+	}
+	if discountPct > 0 && discountPct < 100 {
+		subtotal = subtotal - (subtotal*discountPct)/100
+	}
+	tax := (subtotal * taxRate) / 100
+	return subtotal + tax
+}
+`
+	writeFileTest(t, repo, "internal/billing/base.go", baseGo)
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "initial")
+
+	runGitTest(t, repo, "checkout", "-b", "feat/dup-check")
+	dupGo := `package invoice
+
+func CalculateInvoiceSum(amounts []int, rebatePct int, levyRate int) int {
+	running := 0
+	for _, amt := range amounts {
+		if amt > 0 {
+			running += amt
+		}
+	}
+	if rebatePct > 0 && rebatePct < 100 {
+		running = running - (running*rebatePct)/100
+	}
+	levy := (running * levyRate) / 100
+	return running + levy
+}
+`
+	writeFileTest(t, repo, "internal/invoice/dup.go", dupGo)
+	runGitTest(t, repo, "add", "internal/invoice/dup.go")
+	runGitTest(t, repo, "commit", "-m", "add renamed clone")
+
+	// 1. Standard profile runs dedup_prescreen as advisory WARN without failing check-bar.
+	rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar failed: %v", err)
+	}
+	if !rep.OK {
+		t.Fatalf("advisory dedup_prescreen WARN must NOT fail check-bar: checks=%+v", rep.Checks)
+	}
+	dedupChk := findCheck(t, rep.Checks, "dedup_prescreen")
+	if dedupChk.Status != checks.StatusWarn || !strings.Contains(dedupChk.Detail, prescreens.DedupRuleType2Normalized) {
+		t.Errorf("dedup_prescreen = %+v, want WARN mentioning %s", dedupChk, prescreens.DedupRuleType2Normalized)
+	}
+	foundDedup := false
+	for _, f := range rep.PrescreenFindings {
+		if f.Category == prescreens.CategoryDedup && f.Severity == prescreens.SeverityWarn && f.Path == "internal/invoice/dup.go" {
+			foundDedup = true
+			break
+		}
+	}
+	if !foundDedup {
+		t.Errorf("expected dedup finding for internal/invoice/dup.go, got %+v", rep.PrescreenFindings)
+	}
+
+	// 2. simplify.dedup_prescreen = false skips dedup_prescreen cleanly.
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Simplify.DedupPrescreen = false
+	if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	skipRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar(dedup disabled) failed: %v", err)
+	}
+	skipChk := findCheck(t, skipRep.Checks, "dedup_prescreen")
+	if skipChk.Status != checks.StatusPass || !strings.Contains(skipChk.Detail, "simplify.dedup_prescreen = false") {
+		t.Errorf("disabled dedup_prescreen = %+v, want PASS skipped", skipChk)
+	}
+
+	// 3. IncludePrescreens = false omits dedup_prescreen completely.
+	noPsRep, err := RunCheckBar(ctx, repo, Options{IncludePrescreens: Bool(false), HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar(--no-prescreens) failed: %v", err)
+	}
+	for _, c := range noPsRep.Checks {
+		if c.Name == "dedup_prescreen" {
+			t.Errorf("dedup_prescreen must be omitted when IncludePrescreens=false: %+v", noPsRep.Checks)
+		}
+	}
+}

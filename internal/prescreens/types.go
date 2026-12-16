@@ -7,6 +7,9 @@
 //  3. perf_prescreen (advisory WARN): linear-time nested-quantifier regex scanner,
 //     unbounded whole-file read check, pure-Go Python hot-loop / async-blocking-IO
 //     analyzer, plus extension/path-scoped rules from internal/perfspecs.
+//  4. dedup_prescreen (advisory WARN): pure-Go linear-time Type-1/Type-2 structural
+//     duplication scanner (diff-vs-diff, same-file, and diff-vs-repo) across prod
+//     and test partitions.
 package prescreens
 
 import (
@@ -16,11 +19,12 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 )
 
-// Canonical prescreen finding categories matching Python `stewardkit.prescreens`.
+// Canonical prescreen finding categories.
 const (
 	CategorySecret       = "secret"
 	CategoryPythonCompat = "python_compat"
 	CategoryPerformance  = "performance"
+	CategoryDedup        = "dedup"
 )
 
 // Canonical prescreen severities.
@@ -107,6 +111,7 @@ type PrescreenReport struct {
 	SecretFindings   []PrescreenFinding   `json:"secret_findings"`
 	CompatFindings   []PrescreenFinding   `json:"compat_findings"`
 	PerfFindings     []PrescreenFinding   `json:"perf_findings"`
+	DedupFindings    []PrescreenFinding   `json:"dedup_findings"`
 	Checks           []checks.CheckResult `json:"checks"`
 	PythonMinVersion *PythonVersion       `json:"python_min_version,omitempty"`
 }
@@ -134,6 +139,7 @@ func (r PrescreenReport) ToDict() map[string]any {
 		"secret_findings": serializeFindings(r.SecretFindings),
 		"compat_findings": serializeFindings(r.CompatFindings),
 		"perf_findings":   serializeFindings(r.PerfFindings),
+		"dedup_findings":  serializeFindings(r.DedupFindings),
 		"checks":          checksOut,
 	}
 	if r.PythonMinVersion != nil {

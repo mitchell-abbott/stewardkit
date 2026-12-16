@@ -2657,20 +2657,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	perfPrescreenFindings := []prescreens.PrescreenFinding{}
 	if !opts.SkipChecks && includePrescreens && !zeroChangeExit {
-		changedPaths := make([]string, 0, len(reviewableFiles))
-		for _, cf := range reviewableFiles {
-			if cf.Path != "" {
-				changedPaths = append(changedPaths, cf.Path)
-			}
-		}
-		psReport := prescreens.RunStaticPrescreens(root, prescreens.Options{
-			DiffText:               diffText,
-			ChangedPaths:           changedPaths,
-			RepoSubpath:            repoSubpath,
-			CaseInsensitiveSubpath: caseInsensitive,
-			ExemptPatterns:         exemptPatterns,
-			EnablePerfPrescreen:    prescreens.Bool(performanceAuditEnabled),
-		})
+		psReport := runSweepPrescreens(root, diffText, reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg)
 		prescreenFindings = psReport.Findings
 		perfPrescreenFindings = psReport.PerfFindings
 		checkList = append(checkList, psReport.Checks...)
@@ -2874,6 +2861,36 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		PrescreenFindings:        prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
 	}, nil
+}
+
+func runSweepPrescreens(
+	root string,
+	diffText string,
+	reviewableFiles []ChangedFile,
+	repoSubpath string,
+	caseInsensitive bool,
+	exemptPatterns []string,
+	cfg *config.Config,
+) prescreens.PrescreenReport {
+	changedPaths := make([]string, 0, len(reviewableFiles))
+	for _, cf := range reviewableFiles {
+		if cf.Path != "" {
+			changedPaths = append(changedPaths, cf.Path)
+		}
+	}
+	return prescreens.RunStaticPrescreens(root, prescreens.Options{
+		DiffText:               diffText,
+		ChangedPaths:           changedPaths,
+		RepoSubpath:            repoSubpath,
+		CaseInsensitiveSubpath: caseInsensitive,
+		ExemptPatterns:         exemptPatterns,
+		EnablePerfPrescreen:    prescreens.Bool(cfg.Bar.PerformanceAudit),
+		EnableDedupPrescreen:   prescreens.Bool(cfg.Simplify.DedupPrescreen),
+		DedupMinLines:          cfg.Simplify.MinLines,
+		DedupTestMinLines:      cfg.Simplify.TestMinLines,
+		DedupMinTokens:         cfg.Simplify.MinTokens,
+		DedupIgnoreGlobs:       cfg.Simplify.IgnoreGlobs,
+	})
 }
 
 func containsString(slice []string, target string) bool {

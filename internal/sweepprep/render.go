@@ -634,7 +634,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 	prescreensRan := len(in.PrescreenFindings) > 0
 	if !prescreensRan {
 		for _, c := range in.Checks {
-			if c.Name == "secret_scan" || c.Name == "python_compat" || c.Name == "perf_prescreen" {
+			if c.Name == "secret_scan" || c.Name == "python_compat" || c.Name == "perf_prescreen" || c.Name == "dedup_prescreen" {
 				prescreensRan = true
 				break
 			}
@@ -1347,7 +1347,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 	prescreensRan := len(in.PrescreenFindings) > 0
 	if !prescreensRan {
 		for _, c := range in.Checks {
-			if c.Name == "secret_scan" || c.Name == "python_compat" || c.Name == "perf_prescreen" {
+			if c.Name == "secret_scan" || c.Name == "python_compat" || c.Name == "perf_prescreen" || c.Name == "dedup_prescreen" {
 				prescreensRan = true
 				break
 			}

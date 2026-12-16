@@ -124,7 +124,7 @@ type DeliveryOptions struct {
 	// AllowProtected downgrades modified bar.protected_files from FAIL to WARN.
 	AllowProtected bool
 
-	// NoPrescreens skips static pre-screens (secret_scan, python_compat, perf_prescreen).
+	// NoPrescreens skips static pre-screens (secret_scan, python_compat, perf_prescreen, dedup_prescreen).
 	NoPrescreens bool
 
 	// HomeDir optionally overrides the user home directory for config resolution.
@@ -1291,6 +1291,7 @@ func runDeliveryPrescreens(
 	exemptPatterns []string,
 	caseInsensitive bool,
 	includePerfPrescreen bool,
+	simplifyCfg config.SimplifyConfig,
 ) ([]checks.CheckResult, []prescreens.PrescreenFinding, error) {
 	diffRange := diffBase + ".." + headSHA
 	diffEntries, nsErr := loadDiffEntries("unable to list git diff paths for prescreens")
@@ -1333,6 +1334,11 @@ func runDeliveryPrescreens(
 		CaseInsensitiveSubpath: caseInsensitive,
 		ExemptPatterns:         exemptPatterns,
 		EnablePerfPrescreen:    prescreens.Bool(includePerfPrescreen),
+		EnableDedupPrescreen:   prescreens.Bool(simplifyCfg.DedupPrescreen),
+		DedupMinLines:          simplifyCfg.MinLines,
+		DedupTestMinLines:      simplifyCfg.TestMinLines,
+		DedupMinTokens:         simplifyCfg.MinTokens,
+		DedupIgnoreGlobs:       simplifyCfg.IgnoreGlobs,
 	})
 	return psReport.Checks, psReport.Findings, nil
 }
@@ -1657,6 +1663,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 			exemptPatterns,
 			caseInsensitive,
 			cfg.Bar.PerformanceAudit,
+			cfg.Simplify,
 		)
 		if psErr != nil {
 			return nil, psErr

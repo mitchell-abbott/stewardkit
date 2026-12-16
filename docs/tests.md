@@ -35,6 +35,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCheckNoTestFiguresGate`: Verifies the standalone `no_test_figures_in_docs` gate helper across clean, violating, absent, and disabled configurations.
 - `TestRunCheckBar_DanglingAndCyclicHomeDir`: Verifies that `RunCheckBar` fails closed when the resolved home directory or user-config path traverses dangling or cyclic symlinks.
 - `TestCheckBarGitErrDetailRedactsSecretsAndURLUserinfo`: Verifies that git error details surfaced by `check-bar` redact embedded secrets and remote URL credentials.
+- `TestCheckBarDedupPrescreenAdvisoryAndConfig`: Verifies that `dedup_prescreen` emits an advisory warning without failing `check-bar`, skips cleanly when `simplify.dedup_prescreen` is disabled, and is omitted when `--no-prescreens` is active.
 
 ### internal/checks/checks_test.go
 
@@ -67,6 +68,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestConfigMatrixSpecialistsPrecedenceAndBackfillContract`: Verifies `[stewardkit.specialists]` defaults across workflow profiles, Project Mode versus Global Mode versus Excluded Mode precedence, forced Global Mode storage defaults, `.stewardkit.local.toml` lock-out, and `stewardkit config` source provenance.
 - `TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix`: Verifies tailored specialist routing, `sweep-prep` (standard and `--baseline` with `--cache-dir`), and `doctor` CLI contracts across `profile`, `orchestration_mode`, `specialists.tailor_missing`, and `specialists.storage` combinations, alongside Global Mode zero-footprint isolation forcing cache storage and ignoring repository specialist directories.
 - `TestConfigMatrixSimplifyPrecedenceAndBackfillContract`: Verifies `[stewardkit.simplify]` profile-aware defaults across workflow profiles (`light`, `standard`, `strict`), explicit `light`-profile overrides, Project Mode isolation from user config, Global Mode user-config inheritance, Excluded Mode resolution, `.stewardkit.local.toml` lock-out via CLI, and surgical idempotent `sync --backfill-config` migration.
+- `TestConfigMatrixDedupPrescreenProfilesFlagsAndExcludedMode`: Verifies `dedup_prescreen` across workflow profiles (`light` skipped; `standard` and `strict` advisory warning without failing or escalating performance audits) in `check-bar`, `sweep-prep`, and `check-delivery`, `--no-prescreens` omission, and fail-closed Excluded Mode behavior.
 
 ### internal/cli/orchestration_mode_contract_test.go
 
@@ -157,6 +159,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestResolveGhExecutableWithBlocked_MonorepoSubdirAndCheckDelivery`: Verifies blocked-directory executable filtering when invoked from a monorepo subdirectory during delivery checks.
 - `TestCheckDelivery_RedactsSecretsAndURLUserinfoInErrors`: Verifies that delivery subprocess errors redact embedded secrets and remote URL credentials.
 - `TestCheckDelivery_UntrackedProtectedFilesAndSharedDiff`: Verifies that untracked protected files are caught and shared diff context is reused cleanly during delivery verification.
+- `TestCheckDeliveryDedupPrescreenAdvisoryNonBlocking`: Verifies that `dedup_prescreen` emits an advisory warning in `CheckDelivery` without blocking delivery and is omitted when `NoPrescreens` is set.
 
 ### internal/detect/detect_test.go
 
@@ -319,6 +322,15 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestResolvePerfFocusDomainsOrderingAndRouting`: Verifies deterministic ordering and domain routing when resolving performance focus domains from diff surfaces.
 - `TestAdversarialWildcardsAndReDoSLinearTime`: Verifies linear-time performance and ReDoS resistance across adversarial wildcard and pattern inputs.
 
+### internal/prescreens/dedup_test.go
+
+- `TestDedupType1ExactClonesSameFileDiffVsDiffAndDiffVsRepo`: Verifies exact structural clone detection across diff-versus-repository (ignoring comments), diff-versus-diff coalescing into a single finding, and non-overlapping same-file duplicates.
+- `TestDedupType2NormalizedMultiLanguage`: Verifies identifier- and literal-normalized structural clone detection across Go, Python, TypeScript, Rust (preserving lifetimes and character literals), and SQL (case-folded keywords).
+- `TestDedupProdVsTestPartitionAndThresholds`: Verifies multi-language production-versus-test path classification, strict separation preventing cross-partition matches, and distinct minimum line thresholds for production and test partitions.
+- `TestDedupAntiNoiseBuiltInSkipsAndIgnoreGlobs`: Verifies suppression of import, struct, and constant declarations, built-in vendored, generated, binary, and non-source skips, custom `ignore_globs` filtering, and the fast path when no eligible source files appear in the diff.
+- `TestDedupSecretRedactionAndRunnerContract`: Verifies that `RunStaticPrescreens` and `ScanRepoDedupClusters` redact embedded secrets from snippets and JSON output, keep `dedup_prescreen` strictly advisory, and skip cleanly when disabled.
+- `TestDedupSecurityContainmentAndAdversarialLinearTime`: Verifies fail-closed symlink containment skipping escaping files and directories alongside bounded linear-time execution on large degenerate assignment runs and repetitive periodic source files.
+
 ### internal/prescreens/prescreens_test.go
 
 - `TestDiffParserHandlesCQuotedPathsBinaryAndSpoofing`: Verifies unified diff parsing for C-quoted paths, binary files, and spoofed diff header lines inside hunks.
@@ -439,6 +451,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming`: Verifies full-line NUL tracking across bounded grep-line reads, fail-closed multiline-filename and malformed-framing filtering (including spoofed tree-ref prefixes), and POSIX `git grep` exclusion of blocked and exempt files containing literal newlines while preserving subsequent normal matches.
 - `TestSanitizeAndTruncateTailUTF8SplitMultiByteBoundaries`: Verifies valid UTF-8 boundary trimming when multibyte runes split across both front eviction and tail truncation boundaries, defensive clamping of negative or inverted buffer limits, and circular ring-buffer PEM private-key redaction across evicted headers and footers.
 - `TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay`: Verifies embedded live repository-context packets, per-task focus overlays, multi-tier specialist binding source columns, tailored specialist actions, and secret redaction across standard, `--pre-commit`, and `--baseline` sweep bundles and JSON payloads, as well as omission of context and specialist sections under `--no-skills`.
+- `TestPrepareSweepDedupPrescreenAdvisoryStandardAndPreCommit`: Verifies that `dedup_prescreen` emits an advisory warning in both standard and `--pre-commit` sweep-prep runs, renders under `## Static Pre-Screens`, never fails sweep preparation, and never escalates `performance_audit_required`.
 
 ### internal/templates/templates_test.go
 

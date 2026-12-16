@@ -3805,3 +3805,81 @@ func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
 		}
 	})
 }
+
+func TestPrepareSweepDedupPrescreenAdvisoryStandardAndPreCommit(t *testing.T) {
+	t.Parallel()
+
+	home, repo := initProjectRepo(t, t.TempDir(), nil)
+	baseHelper := `package metrics
+
+func SummarizeBucketCounts(buckets []int, floorVal int, ceilVal int) int {
+	total := 0
+	for _, count := range buckets {
+		if count >= floorVal && count <= ceilVal {
+			total += count
+		}
+	}
+	if total > 1000 {
+		total = 1000 + (total-1000)/2
+	}
+	return total
+}
+`
+	writeFile(t, filepath.Join(repo, "pkg", "metrics", "base.go"), baseHelper)
+	runGitTest(t, repo, "checkout", "main")
+	writeFile(t, filepath.Join(repo, "pkg", "metrics", "base.go"), baseHelper)
+	runGitTest(t, repo, "add", "pkg/metrics/base.go")
+	runGitTest(t, repo, "commit", "-m", "add base helper on main")
+	runGitTest(t, repo, "checkout", "feat/work")
+	runGitTest(t, repo, "merge", "--no-ff", "main", "-m", "sync base helper")
+
+	dupHelper := `package reporting
+
+func AggregateSeriesValues(series []int, minVal int, maxVal int) int {
+	sum := 0
+	for _, val := range series {
+		if val >= minVal && val <= maxVal {
+			sum += val
+		}
+	}
+	if sum > 1000 {
+		sum = 1000 + (sum-1000)/2
+	}
+	return sum
+}
+`
+	assertDedupSweep := func(label string, preCommit bool) {
+		t.Helper()
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			PreCommit:     preCommit,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(%s dedup) failed: %v", label, err)
+		}
+		if !rep.OK {
+			t.Fatalf("%s dedup WARN must NOT fail sweep-prep: checks=%+v", label, rep.Checks)
+		}
+		if rep.PerformanceAuditRequired {
+			t.Errorf("%s dedup_prescreen WARN must NOT escalate PerformanceAuditRequired=true: triggers=%+v", label, rep.PerformanceTriggers)
+		}
+		if chk, ok := findCheck(rep.Checks, "dedup_prescreen"); !ok || chk.Status != checks.StatusWarn {
+			t.Errorf("%s expected dedup_prescreen WARN, got %+v (found=%v)", label, chk, ok)
+		}
+		if !strings.Contains(rep.BundleMarkdown, "## Static Pre-Screens") ||
+			!strings.Contains(rep.BundleMarkdown, prescreens.DedupRuleType2Normalized) {
+			t.Errorf("%s bundle missing Static Pre-Screens dedup finding:\n%s", label, rep.BundleMarkdown)
+		}
+	}
+
+	// 1. Pre-commit mode with uncommitted clone: WARN only, OK=true, never escalates performance_audit_required.
+	writeFile(t, filepath.Join(repo, "pkg", "reporting", "dup.go"), dupHelper)
+	assertDedupSweep("pre-commit", true)
+
+	// 2. Standard committed sweep-prep with committed clone: WARN only, OK=true, no perf escalation.
+	runGitTest(t, repo, "add", "pkg/reporting/dup.go")
+	runGitTest(t, repo, "commit", "-m", "commit renamed clone")
+	assertDedupSweep("standard", false)
+}

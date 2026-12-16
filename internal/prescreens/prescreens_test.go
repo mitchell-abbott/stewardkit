@@ -1045,8 +1045,8 @@ func TestRunnerOptionsAndJSONContract(t *testing.T) {
 		ChangedPaths:        []string{"src/loader.py"},
 		EnablePerfPrescreen: Bool(false),
 	})
-	if len(rep.Checks) != 3 {
-		t.Fatalf("expected 3 checks, got %d", len(rep.Checks))
+	if len(rep.Checks) != 4 {
+		t.Fatalf("expected 4 checks, got %d", len(rep.Checks))
 	}
 	if rep.Checks[0].Name != "secret_scan" || rep.Checks[0].Status != checks.StatusFail {
 		t.Fatalf("expected secret_scan FAIL, got %+v", rep.Checks[0])
@@ -1062,8 +1062,12 @@ func TestRunnerOptionsAndJSONContract(t *testing.T) {
 		rep.Checks[2].Detail != "skipped (bar.performance_audit = false)" {
 		t.Fatalf("unexpected perf_prescreen check: %+v", rep.Checks[2])
 	}
-	if len(rep.PerfFindings) != 0 || len(rep.SecretFindings) != 1 {
-		t.Fatalf("unexpected finding counts: secret=%d perf=%d", len(rep.SecretFindings), len(rep.PerfFindings))
+	if rep.Checks[3].Name != "dedup_prescreen" || rep.Checks[3].Status != checks.StatusPass ||
+		rep.Checks[3].Detail != "0 advisory duplication warnings" {
+		t.Fatalf("unexpected dedup_prescreen check: %+v", rep.Checks[3])
+	}
+	if len(rep.PerfFindings) != 0 || len(rep.DedupFindings) != 0 || len(rep.SecretFindings) != 1 {
+		t.Fatalf("unexpected finding counts: secret=%d perf=%d dedup=%d", len(rep.SecretFindings), len(rep.PerfFindings), len(rep.DedupFindings))
 	}
 
 	// 2. 0 changed Python files detail string matches Python 1:1.
@@ -1091,6 +1095,7 @@ func TestRunnerOptionsAndJSONContract(t *testing.T) {
 		`"secret_findings":[]`,
 		`"compat_findings":[]`,
 		`"perf_findings":[]`,
+		`"dedup_findings":[]`,
 		`"checks":[]`,
 	} {
 		if !strings.Contains(jsonStr, wantSub) {
