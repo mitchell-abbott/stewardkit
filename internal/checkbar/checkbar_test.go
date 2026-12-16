@@ -2795,4 +2795,37 @@ func CalculateInvoiceSum(amounts []int, rebatePct int, levyRate int) int {
 			t.Errorf("dedup_prescreen must be omitted when IncludePrescreens=false: %+v", noPsRep.Checks)
 		}
 	}
+
+	// 4. ToDict redacts secrets embedded in check details and prescreen finding summaries.
+	t.Run("to_dict_redacts_secrets_in_check_detail_and_finding_summary", func(t *testing.T) {
+		tok := "ghp_" + strings.Repeat("C4bR5eCr", 4) + "ABCD"
+		line := 12
+		synthetic := &CheckBarReport{
+			OK:   true,
+			Mode: "project",
+			Checks: []checks.CheckResult{{
+				Name:   "dedup_prescreen",
+				Status: checks.StatusWarn,
+				Detail: "1 advisory duplication warning(s) (e.g., pkg/peer_" + tok + ".go:12 [dedup_type1_exact])",
+			}},
+			PrescreenFindings: []prescreens.PrescreenFinding{{
+				Category: prescreens.CategoryDedup,
+				RuleID:   prescreens.DedupRuleType1Exact,
+				Severity: prescreens.SeverityWarn,
+				Path:     "pkg/added.go",
+				Line:     &line,
+				Summary:  "Type-1 exact duplicate also at pkg/peer_" + tok + ".go:12-24",
+				Snippet:  `key := "` + tok + `"`,
+			}},
+		}
+		dict := synthetic.ToDict()
+		checksList := dict["checks"].([]map[string]any)
+		if det, _ := checksList[0]["detail"].(string); strings.Contains(det, tok) {
+			t.Fatalf("CheckBarReport.ToDict leaked secret in check detail: %q", det)
+		}
+		psList := dict["prescreen_findings"].([]map[string]any)
+		if sum, _ := psList[0]["summary"].(string); strings.Contains(sum, tok) {
+			t.Fatalf("CheckBarReport.ToDict leaked secret in prescreen finding summary: %q", sum)
+		}
+	})
 }

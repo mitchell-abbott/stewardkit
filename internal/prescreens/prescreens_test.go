@@ -1121,6 +1121,28 @@ func TestRunnerOptionsAndJSONContract(t *testing.T) {
 	if strings.Contains(snipStr, secretTok) || !strings.Contains(snipStr, "ghp_***REDACTED***") {
 		t.Fatalf("ToDict failed defense-in-depth redaction: %q", snipStr)
 	}
+
+	// 5. secret_scan and python_compat check details redact secrets embedded in filenames.
+	t.Run("secret_in_filename_redacted_in_secret_and_compat_check_details", func(t *testing.T) {
+		secDir := t.TempDir()
+		writeTestFile(t, filepath.Join(secDir, "pyproject.toml"), "[project]\nrequires-python = \">=3.11\"\n")
+		secretPyRel := "src/leak_" + secretTok + ".py"
+		secretPySrc := "msg = f\"{\\\"nested\\\"}\"\nTOKEN = \"" + secretTok + "\"\n"
+		writeTestFile(t, filepath.Join(secDir, filepath.FromSlash(secretPyRel)), secretPySrc)
+		secDiff := buildAddedDiff(secretPyRel, secretPySrc)
+
+		rep := RunStaticPrescreens(secDir, Options{
+			DiffText:             secDiff,
+			ChangedPaths:         []string{secretPyRel},
+			EnablePerfPrescreen:  Bool(false),
+			EnableDedupPrescreen: Bool(false),
+		})
+		for _, chk := range rep.Checks {
+			if strings.Contains(chk.Detail, secretTok) {
+				t.Fatalf("check %q leaked secret-in-filename in Detail: %q", chk.Name, chk.Detail)
+			}
+		}
+	})
 }
 
 func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {

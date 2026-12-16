@@ -11,9 +11,21 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Branch setup & v1.2 Stage 2 implementation (Dec 15, 2026, 10:07 PM CST):** Branched `feat/v1-2-dedup-prescreen` from `release/next`, backfilled merge commit `fb80a41` for `feat/v1-2-simplify-config`, and implemented the Tier 1 pure-Go Type-1/Type-2 `dedup_prescreen` engine (`internal/prescreens/dedup.go`), runner integration, `check-bar`/`sweep-prep`/`check-delivery` wiring, unit and config-matrix tests, and documentation.
+- **Step 2 — Round 1 frozen sweep, triage & class fixes (Dec 15, 2026, 10:58 PM CST):** Completed Round 1 frozen Code Review, Security Audit, and Performance Audit at checkpoint `08fe1fa` plus independent triage; resolved all kept findings (`S2-R1-1`–`S2-R1-11`) by class across `internal/prescreens`, `internal/cli`, and `skills/steward-sweep/SKILL.md`, and logged remaining deduplicated non-blocking nits under `docs/nits/`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
+| `S2-R1-1` | Keep (High) | Bug | Fixed | Case-insensitive duplicate file loading between `priorityPaths` and `walkDir` in `internal/prescreens/dedup.go` -> deduplicated via `loadedByLower` + `os.SameFile`. |
+| `S2-R1-2` | Keep (High) | Bug | Fixed | Heap amplification from unfiltered whole-repo indexing, pointer-heavy slice buckets, full-repo `lines` retention, `"kw:"`/`"op:"` allocs, and `tokenInterner` buffer pinning -> replaced with diff-guided streaming indexing, pointer-free compact bucket index, static `normID`s, zero-alloc `rawHash`, and lazy cluster snippets. |
+| `S2-R1-3` | Keep (High) | Security | Fixed | Unbounded memory amplification and bare-`\r` line drift in `addSyntheticMissingDiffFiles` -> shared repo file/byte budgets and sparse sorted added-line tokenization. |
+| `S2-R1-4` | Keep (Medium) | Security | Fixed | Unbounded dir/entry walk, uncharged rejected binary/UTF-8 reads, missing `!needTest` test-dir pruning, and `O(depth)` ancestor re-traversal -> added walk dir/entry caps, charged read budgets on rejected files, pruned test dirs when `!needTest`, and switched `walkDir` reads to `dirRoot` leaf opens. |
+| `S2-R1-5` | Keep (Medium) | Bug | Fixed | Blind left-maximality skip dropping clones after degenerate prefixes, saturated buckets, or same-file boundary lines -> replaced with diagonal-tracked bidirectional extension and boundary-line trimming. |
+| `S2-R1-6` | Keep (Medium) | Bug | Fixed | Missing scan-wide/per-peer comparison budgets, `posB == 0` periodic starvation, and hot-loop `validateCloneSpan` map allocs -> added global + per-peer budgets, `O(1)` line-span precheck, and stack-allocated `validateCloneSpan`. |
+| `S2-R1-7` | Keep (Low) | Security | Fixed | Incomplete defense-in-depth secret redaction on `PrescreenFinding.Summary`, CLI/report `CheckResult.Detail`, and `CloneCluster.MarshalJSON` -> applied `RedactSecretsInText` uniformly at source and serialization/render boundaries. |
+| `S2-R1-8` | Keep (Low) | Bug | Fixed | `scanPartitionRepoClusters` computed `bestLen`/`allExact` before deduplicating overlapping peers -> deduplicate peers first and gate `covered`/emit/jump on surviving occurrences. |
+| `S2-R1-9` | Keep (Low) | Bug | Fixed | `scanRustCharLiteral` off-by-one on Rust escaped single quote `'\''` -> start closing-quote search after escaped byte. |
+| `S2-R1-10` | Keep (Low) | Bug | Fixed | Quadratic `O(F*D)` case-insensitive lookup in `lookupAddedLinesForFile` -> precomputed `lowerAddedByPath` map for `O(1)` lookup. |
+| `S2-R1-11` | Keep (Low) | Docs | Fixed | Stale 3-prescreen enumerations omitting `dedup_prescreen` in `internal/cli/{check_bar,sweep_prep}.go` `--no-prescreens` help and `skills/steward-sweep/SKILL.md:31` -> updated all three to list all 4 pre-screens. |
 
 
 ## Completed Branches

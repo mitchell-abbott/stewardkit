@@ -487,6 +487,47 @@ func TestPrepareSweepSecretRedactionAcrossBundleAndJSON(t *testing.T) {
 		if strings.Contains(directMD, incSecret) {
 			t.Fatalf("SECURITY FAILURE: exported RenderHandoffBundle leaked raw secret!")
 		}
+
+		// Defense-in-depth redaction on PrescreenFindings Summary and display Location
+		// across RenderHandoffBundle, RenderPreCommitBundle, and ToJSONPayload.
+		line := 7
+		secFinding := prescreens.PrescreenFinding{
+			Category: prescreens.CategoryDedup,
+			RuleID:   prescreens.DedupRuleType1Exact,
+			Severity: prescreens.SeverityWarn,
+			Path:     "src/added_" + incSecret + ".go",
+			Line:     &line,
+			Summary:  "Type-1 exact duplicate also at src/peer_" + incSecret + ".go:7-20",
+			Snippet:  `tok := "` + incSecret + `"`,
+		}
+		handoffMD := RenderHandoffBundle(HandoffRenderInput{
+			Mode:              "project",
+			Branch:            "feat/test",
+			BaseRef:           "main",
+			BaseSHA:           prevSHA,
+			HeadSHA:           repInc.HeadSHA,
+			PrescreenFindings: []prescreens.PrescreenFinding{secFinding},
+		})
+		if strings.Contains(handoffMD, incSecret) {
+			t.Fatalf("SECURITY FAILURE: RenderHandoffBundle leaked secret in prescreen loc/summary:\n%s", handoffMD)
+		}
+		preCommitMD := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:              "project",
+			Branch:            "feat/test",
+			BaseRef:           "main",
+			BaseSHA:           prevSHA,
+			HeadSHA:           repInc.HeadSHA,
+			PrescreenFindings: []prescreens.PrescreenFinding{secFinding},
+		})
+		if strings.Contains(preCommitMD, incSecret) {
+			t.Fatalf("SECURITY FAILURE: RenderPreCommitBundle leaked secret in prescreen loc/summary:\n%s", preCommitMD)
+		}
+		payload := (&SweepPrepReport{
+			PrescreenFindings: []prescreens.PrescreenFinding{secFinding},
+		}).ToJSONPayload()
+		if strings.Contains(payload.PrescreenFindings[0].Summary, incSecret) {
+			t.Fatalf("SECURITY FAILURE: SweepPrepReport.ToJSONPayload leaked secret in Summary: %q", payload.PrescreenFindings[0].Summary)
+		}
 	})
 }
 

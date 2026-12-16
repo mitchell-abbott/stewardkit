@@ -83,10 +83,10 @@ func advisoryPrescreenCheck(name, kindLabel string, findings []PrescreenFinding)
 		return checks.CheckResult{
 			Name:   name,
 			Status: checks.StatusWarn,
-			Detail: fmt.Sprintf(
+			Detail: RedactSecretsInText(fmt.Sprintf(
 				"%d advisory %s warning(s) (non-blocking; e.g., %s [%s])",
 				len(findings), kindLabel, first.Location(), first.RuleID,
-			),
+			)),
 		}
 	}
 	return checks.CheckResult{
@@ -165,10 +165,10 @@ func RunStaticPrescreens(repoRoot string, opts Options) PrescreenReport {
 			secretCheck = checks.CheckResult{
 				Name:   "secret_scan",
 				Status: checks.StatusFail,
-				Detail: fmt.Sprintf(
+				Detail: RedactSecretsInText(fmt.Sprintf(
 					"%d potential secret(s) detected in diff (e.g., %s [%s] %s)",
 					len(secretFindings), first.Location(), first.RuleID, first.Snippet,
-				),
+				)),
 			}
 		} else {
 			secretCheck = checks.CheckResult{
@@ -222,10 +222,10 @@ func RunStaticPrescreens(repoRoot string, opts Options) PrescreenReport {
 			compatCheck = checks.CheckResult{
 				Name:   "python_compat",
 				Status: checks.StatusFail,
-				Detail: fmt.Sprintf(
+				Detail: RedactSecretsInText(fmt.Sprintf(
 					"%d Python >=%s syntax incompatibility(ies) (e.g., %s [%s])",
 					len(compatFindings), minVer.String(), first.Location(), first.RuleID,
-				),
+				)),
 			}
 		default:
 			compatCheck = checks.CheckResult{

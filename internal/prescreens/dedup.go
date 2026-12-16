@@ -1,8 +1,11 @@
 package prescreens
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"sort"
@@ -35,17 +38,75 @@ const (
 	maxDedupTokens = 2000
 
 	// Hard performance & resource bounds to guarantee strictly linear O(N) execution.
-	dedupMaxFileBytes          int64 = 512 * 1024       // 512 KiB per source file
-	dedupMaxRepoFiles                = 2000             // max indexed source files per scan
-	dedupMaxRepoTotalBytes     int64 = 32 * 1024 * 1024 // 32 MiB total bytes read per scan
-	dedupMaxTokensPerFile            = 65536            // max tokens per source file
-	dedupMaxHashBucketSize           = 32               // caps bucket fanout against quadratic blowup
-	dedupMaxDirDepth                 = 32               // max directory nesting depth
-	dedupMaxTokenCmpPerFile          = 2_000_000        // per-file comparison guard for pathological periodic inputs
-	dedupMaxClusters                 = 200              // max clusters returned by ScanRepoDedupClusters
+	dedupMaxFileBytes             int64 = 512 * 1024       // 512 KiB per source file
+	dedupMaxRepoFiles                   = 2000             // max indexed/attempted source files per scan
+	dedupMaxRepoTotalBytes        int64 = 32 * 1024 * 1024 // 32 MiB total bytes read per scan
+	dedupMaxVisitedDirs                 = 4_000            // max directories visited per walk
+	dedupMaxVisitedEntries              = 40_000           // max directory entries inspected per walk
+	dedupMaxSyntheticLinesPerFile       = 20_000           // max synthetic added lines per missing diff file
+	dedupMaxSyntheticTotalLines         = 100_000          // max synthetic added lines across all missing diff files
+	dedupMaxTokensPerFile               = 65536            // max tokens per source file
+	dedupMaxHashBucketSize              = 32               // caps bucket fanout against quadratic blowup
+	dedupMaxDirDepth                    = 32               // max directory nesting depth
+	dedupMaxTokenCmpPerFile             = 2_000_000        // per-file comparison guard for pathological inputs
+	dedupMaxTokenCmpPerPeer             = 250_000          // per-(fi, fj) peer comparison guard against starvation
+	dedupMaxTotalTokenCmp               = 20_000_000       // scan-wide comparison guard across all files
+	dedupMaxClusters                    = 200              // max clusters returned by ScanRepoDedupClusters
 
 	// Rolling polynomial hash odd multiplier (invertible mod 2^64).
 	dedupHashBase uint64 = 0x9e3779b97f4a7c15
+
+	// FNV-1a 64-bit constants for zero-allocation raw token hashing (never pins source strings).
+	dedupFNVOffset64 uint64 = 14695981039346656037
+	dedupFNVPrime64  uint64 = 1099511628211
+
+	// Token flag bits stored inside dedupToken.flags.
+	dedupTokFlagStructural uint8 = 1 << 0
+	dedupTokFlagImportLead uint8 = 1 << 1
+
+	// Pre-assigned static normalized token IDs (zero heap allocations per token).
+	dedupNormIDIdent uint32 = 1
+	dedupNormIDStr   uint32 = 2
+	dedupNormIDNum   uint32 = 3
+
+	// Single-byte ASCII operators occupy IDs [4 .. 259]: dedupSingleOpBase + uint32(byte).
+	dedupSingleOpBase uint32 = 4
+
+	// Multi-character operators occupy fixed IDs starting at 260.
+	dedupOpEllipsis uint32 = 260 + iota // ...
+	dedupOpStrictEq                     // ===
+	dedupOpStrictNe                     // !==
+	dedupOpUShr                         // >>>
+	dedupOpShlAssign                    // <<=
+	dedupOpShrAssign                    // >>=
+	dedupOpDefine                       // :=
+	dedupOpEq                           // ==
+	dedupOpNe                           // !=
+	dedupOpLe                           // <=
+	dedupOpGe                           // >=
+	dedupOpAnd                          // &&
+	dedupOpOr                           // ||
+	dedupOpAddAssign                    // +=
+	dedupOpSubAssign                    // -=
+	dedupOpMulAssign                    // *=
+	dedupOpDivAssign                    // /=
+	dedupOpModAssign                    // %=
+	dedupOpShl                          // <<
+	dedupOpShr                          // >>
+	dedupOpFatArrow                     // =>
+	dedupOpThinArrow                    // ->
+	dedupOpChanArrow                    // <-
+	dedupOpPipeArrow                    // |>
+	dedupOpScope                        // ::
+	dedupOpRange                        // ..
+	dedupOpPow                          // **
+	dedupOpNullCoalesce                 // ??
+	dedupOpOptChain                     // ?.
+	dedupOpInc                          // ++
+	dedupOpDec                          // --
+
+	dedupKeywordIDStart uint32 = 300
+	dedupMaxNormID      int    = 512
 )
 
 // DedupConfig configures Tier 1 Type-1/Type-2 structural duplication detection.
@@ -104,6 +165,15 @@ type CloneCluster struct {
 	LineCount   int               `json:"line_count"`
 	Occurrences []CloneOccurrence `json:"occurrences"`
 	Snippet     string            `json:"snippet"`
+}
+
+// MarshalJSON applies mandatory defense-in-depth secret redaction to Snippet so
+// direct json.Marshal callers cannot leak unredacted secrets.
+func (c CloneCluster) MarshalJSON() ([]byte, error) {
+	type cloneClusterAlias CloneCluster
+	out := cloneClusterAlias(c)
+	out.Snippet = RedactSecretsInText(out.Snippet)
+	return json.Marshal(out)
 }
 
 // lexStyle is a bitmask describing comment and string syntax for a source language.
@@ -291,15 +361,76 @@ var dedupStructuralKeywords = map[string]bool{
 	"perform": true, "evaluate": true,
 }
 
-var dedupStructuralOps = map[string]bool{
-	"=": true, ":=": true, "+=": true, "-=": true, "*=": true, "/=": true, "%=": true,
-	"==": true, "!=": true, "<=": true, ">=": true, "&&": true, "||": true,
-	"=>": true, "->": true, "<-": true, "|>": true, "(": true,
-}
-
 var dedupImportLeadKeywords = map[string]bool{
 	"import": true, "from": true, "using": true, "use": true,
 	"include": true, "require": true, "package": true, "namespace": true,
+}
+
+type dedupKeywordMeta struct {
+	normID       uint32
+	flags        uint8
+	isDeclGroup  bool
+}
+
+var (
+	dedupKeywordTable       map[string]dedupKeywordMeta
+	dedupFoldedKeywordTable map[string]dedupKeywordMeta
+)
+
+func init() {
+	dedupKeywordTable = make(map[string]dedupKeywordMeta, len(dedupKeywords))
+	dedupFoldedKeywordTable = make(map[string]dedupKeywordMeta, len(dedupFoldedLangKeywords))
+
+	nextID := dedupKeywordIDStart
+
+	kwKeys := make([]string, 0, len(dedupKeywords))
+	for k := range dedupKeywords {
+		kwKeys = append(kwKeys, k)
+	}
+	sort.Strings(kwKeys)
+	for _, k := range kwKeys {
+		var flags uint8
+		if dedupStructuralKeywords[k] {
+			flags |= dedupTokFlagStructural
+		}
+		if dedupImportLeadKeywords[k] {
+			flags |= dedupTokFlagImportLead
+		}
+		dedupKeywordTable[k] = dedupKeywordMeta{
+			normID:      nextID,
+			flags:       flags,
+			isDeclGroup: k == "import" || k == "const" || k == "var" || k == "type",
+		}
+		nextID++
+	}
+
+	foldedKeys := make([]string, 0, len(dedupFoldedLangKeywords))
+	for k := range dedupFoldedLangKeywords {
+		foldedKeys = append(foldedKeys, k)
+	}
+	sort.Strings(foldedKeys)
+	for _, k := range foldedKeys {
+		if existing, ok := dedupKeywordTable[k]; ok {
+			dedupFoldedKeywordTable[k] = existing
+			continue
+		}
+		var flags uint8
+		if dedupStructuralKeywords[k] {
+			flags |= dedupTokFlagStructural
+		}
+		if dedupImportLeadKeywords[k] {
+			flags |= dedupTokFlagImportLead
+		}
+		dedupFoldedKeywordTable[k] = dedupKeywordMeta{
+			normID: nextID,
+			flags:  flags,
+		}
+		nextID++
+	}
+
+	if int(nextID) >= dedupMaxNormID {
+		panic(fmt.Sprintf("dedup normID table overflow: %d >= %d", nextID, dedupMaxNormID))
+	}
 }
 
 // IsDedupSourceFile reports whether relPath has a recognized source code extension
@@ -418,56 +549,55 @@ func isDedupEligiblePath(relPath string, normExempt []string, ignoreMatcher *git
 	return true
 }
 
-// tokenInterner interns token strings to compact uint32 IDs for O(1) comparison
-// and allocation-free rolling hashing.
-type tokenInterner struct {
-	ids   map[string]uint32
-	idID  uint32
-	strID uint32
-	numID uint32
-}
-
-func newTokenInterner() *tokenInterner {
-	ti := &tokenInterner{
-		ids: make(map[string]uint32, 256),
+// hashRawToken computes a deterministic zero-allocation FNV-1a 64-bit hash over raw token bytes
+// tagged with kind so source strings are NEVER pinned in heap maps.
+func hashRawToken(kind byte, s string) uint64 {
+	h := dedupFNVOffset64
+	h ^= uint64(kind)
+	h *= dedupFNVPrime64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= dedupFNVPrime64
 	}
-	ti.idID = ti.intern("$ID")
-	ti.strID = ti.intern("$STR")
-	ti.numID = ti.intern("$NUM")
-	return ti
+	return h
 }
 
-func (ti *tokenInterner) intern(s string) uint32 {
-	if id, ok := ti.ids[s]; ok {
-		return id
-	}
-	id := uint32(len(ti.ids) + 1)
-	ti.ids[s] = id
-	return id
-}
-
+// dedupToken is a compact, pointer-free token record (GC noscan).
 type dedupToken struct {
-	normID       uint32
-	rawID        uint32
-	line         int32
-	isStructural bool
-	isImportLead bool
+	rawHash uint64
+	normID  uint32
+	line    int32
+	flags   uint8
+}
+
+func (t dedupToken) isStructural() bool {
+	return t.flags&dedupTokFlagStructural != 0
+}
+
+func (t dedupToken) isImportLead() bool {
+	return t.flags&dedupTokFlagImportLead != 0
+}
+
+type sparseSourceLine struct {
+	line int
+	text string
 }
 
 type tokenizedFile struct {
-	path      string
-	partition string
-	lines     []string
-	tokens    []dedupToken
-	hashes    []uint64 // rolling hash at each valid window start (0 when degenerate)
-	hashValid []bool   // true when window [i : i+W] has >= 4 distinct normIDs
+	path        string
+	partition   string
+	lines       []string           // populated ONLY for on-disk diff-touched files
+	sparseLines []sparseSourceLine // populated ONLY for synthetic missing diff files (sorted by line)
+	tokens      []dedupToken
 }
 
 // tokenizeSource performs a single-pass O(N) lexical scan over source according to style,
-// stripping comments and whitespace, preserving keywords and operators verbatim, and
-// normalizing identifiers to $ID, string literals to $STR, and numeric literals to $NUM
-// while retaining raw token IDs for exact Type-1 vs. Type-2 classification.
-func tokenizeSource(source string, style lexStyle, ti *tokenInterner) []dedupToken {
+// stripping comments and whitespace, preserving keywords and operators via static normIDs
+// (zero per-token heap allocations), and normalizing identifiers to dedupNormIDIdent,
+// string literals to dedupNormIDStr, and numeric literals to dedupNormIDNum while hashing
+// raw token bytes with FNV-1a 64-bit (never pinning source strings in heap).
+// When lineMap is non-nil, logical 1-based line L maps to lineMap[L-1].
+func tokenizeSource(source string, style lexStyle, lineMap []int) []dedupToken {
 	n := len(source)
 	if n == 0 {
 		return nil
@@ -478,13 +608,25 @@ func tokenizeSource(source string, style lexStyle, ti *tokenInterner) []dedupTok
 	foldKW := style&lexFoldKeyword != 0
 	prevWasDeclGroupKW := false
 
-	emit := func(normID, rawID uint32, ln int32, isStruct, isImport bool) bool {
+	resolveLine := func(logical int32) int32 {
+		if len(lineMap) == 0 {
+			return logical
+		}
+		idx := int(logical) - 1
+		if idx < 0 {
+			idx = 0
+		} else if idx >= len(lineMap) {
+			idx = len(lineMap) - 1
+		}
+		return int32(lineMap[idx])
+	}
+
+	emit := func(normID uint32, rawHash uint64, logicalLine int32, flags uint8) bool {
 		tokens = append(tokens, dedupToken{
-			normID:       normID,
-			rawID:        rawID,
-			line:         ln,
-			isStructural: isStruct,
-			isImportLead: isImport,
+			rawHash: rawHash,
+			normID:  normID,
+			line:    resolveLine(logicalLine),
+			flags:   flags,
 		})
 		return len(tokens) < dedupMaxTokensPerFile
 	}
@@ -567,11 +709,13 @@ func tokenizeSource(source string, style lexStyle, ti *tokenInterner) []dedupTok
 		return n, source[start:n]
 	}
 
+	var kwLowerBuf [16]byte
+
 	for i := 0; i < n && len(tokens) < dedupMaxTokensPerFile; {
 		c := source[i]
 
 		// Whitespace
-		if c == ' ' || c == '\t' || c == '\f' || c == '\v' {
+		if c == ' ' || c == '\t' || c == '\f' || c == '\v' || c == '\r' {
 			i++
 			continue
 		}
@@ -624,7 +768,7 @@ func tokenizeSource(source string, style lexStyle, ti *tokenInterner) []dedupTok
 			tokLine := line
 			nextI, raw := scanTripleQuoted(i, c)
 			i = nextI
-			if !emit(ti.strID, ti.intern(raw), tokLine, false, false) {
+			if !emit(dedupNormIDStr, hashRawToken('S', raw), tokLine, 0) {
 				break
 			}
 			continue
@@ -635,7 +779,7 @@ func tokenizeSource(source string, style lexStyle, ti *tokenInterner) []dedupTok
 			tokLine := line
 			nextI, raw := scanQuoted(i, '"', true, false)
 			i = nextI
-			if !emit(ti.strID, ti.intern(raw), tokLine, false, false) {
+			if !emit(dedupNormIDStr, hashRawToken('S', raw), tokLine, 0) {
 				break
 			}
 			continue
@@ -646,16 +790,16 @@ func tokenizeSource(source string, style lexStyle, ti *tokenInterner) []dedupTok
 			tokLine := line
 			nextI, raw := scanQuoted(i, '\'', true, false)
 			i = nextI
-			if !emit(ti.strID, ti.intern(raw), tokLine, false, false) {
+			if !emit(dedupNormIDStr, hashRawToken('S', raw), tokLine, 0) {
 				break
 			}
 			continue
 		}
 
-		// Rust char literals ('a', '\n', '\u{1f600}') without swallowing lifetimes ('a)
+		// Rust char literals ('a', '\n', '\'', '\\', '\u{10FFFF}') without swallowing lifetimes ('a)
 		if style&lexRustChar != 0 && c == '\'' {
 			if nextI, ok := scanRustCharLiteral(source, i); ok {
-				if !emit(ti.strID, ti.intern(source[i:nextI]), line, false, false) {
+				if !emit(dedupNormIDStr, hashRawToken('S', source[i:nextI]), line, 0) {
 					break
 				}
 				i = nextI
@@ -668,7 +812,7 @@ func tokenizeSource(source string, style lexStyle, ti *tokenInterner) []dedupTok
 			tokLine := line
 			nextI, raw := scanQuoted(i, '`', style&lexBacktickEsc != 0, true)
 			i = nextI
-			if !emit(ti.strID, ti.intern(raw), tokLine, false, false) {
+			if !emit(dedupNormIDStr, hashRawToken('S', raw), tokLine, 0) {
 				break
 			}
 			continue
@@ -695,7 +839,7 @@ func tokenizeSource(source string, style lexStyle, ti *tokenInterner) []dedupTok
 				break
 			}
 			raw := source[start:i]
-			if !emit(ti.numID, ti.intern(raw), line, false, false) {
+			if !emit(dedupNormIDNum, hashRawToken('N', raw), line, 0) {
 				break
 			}
 			continue
@@ -744,45 +888,62 @@ func tokenizeSource(source string, style lexStyle, ti *tokenInterner) []dedupTok
 				}
 				raw := source[start:nextI]
 				i = nextI
-				if !emit(ti.strID, ti.intern(raw), tokLine, false, false) {
+				if !emit(dedupNormIDStr, hashRawToken('S', raw), tokLine, 0) {
 					break
 				}
 				continue
 			}
 
-			lookup := word
-			if foldKW {
-				lookup = strings.ToLower(word)
-			}
-			if dedupKeywords[lookup] || (foldKW && dedupFoldedLangKeywords[lookup]) {
-				kwID := ti.intern("kw:" + lookup)
-				rawID := kwID
-				if lookup != word {
-					rawID = ti.intern(word)
+			var kwMeta dedupKeywordMeta
+			isKW := false
+			if len(word) <= len(kwLowerBuf) {
+				if !foldKW {
+					kwMeta, isKW = dedupKeywordTable[word]
+				} else {
+					for k := 0; k < len(word); k++ {
+						ch := word[k]
+						if ch >= 'A' && ch <= 'Z' {
+							ch += 'a' - 'A'
+						}
+						kwLowerBuf[k] = ch
+					}
+					kwMeta, isKW = dedupKeywordTable[string(kwLowerBuf[:len(word)])]
+					if !isKW {
+						kwMeta, isKW = dedupFoldedKeywordTable[string(kwLowerBuf[:len(word)])]
+					}
 				}
-				prevWasDeclGroupKW = lookup == "import" || lookup == "const" || lookup == "var" || lookup == "type"
-				if !emit(kwID, rawID, line, dedupStructuralKeywords[lookup], dedupImportLeadKeywords[lookup]) {
+			}
+
+			if isKW {
+				rawHash := uint64(kwMeta.normID)
+				if foldKW {
+					rawHash = hashRawToken('K', word)
+				}
+				prevWasDeclGroupKW = kwMeta.isDeclGroup
+				if !emit(kwMeta.normID, rawHash, line, kwMeta.flags) {
 					break
 				}
 			} else {
 				prevWasDeclGroupKW = false
-				if !emit(ti.idID, ti.intern(word), line, false, false) {
+				if !emit(dedupNormIDIdent, hashRawToken('I', word), line, 0) {
 					break
 				}
 			}
 			continue
 		}
 
-		// Multi-character and single-character operators/punctuation
-		op := scanOperator(source, i)
-		i += len(op)
-		opID := ti.intern("op:" + op)
-		isStructOp := dedupStructuralOps[op]
-		if op == "(" && prevWasDeclGroupKW {
+		// Multi-character and single-character operators/punctuation (zero allocation).
+		opID, opLen, isStructOp, isOpenParen := scanOperatorNormID(source, i)
+		i += opLen
+		if isOpenParen && prevWasDeclGroupKW {
 			isStructOp = false
 		}
 		prevWasDeclGroupKW = false
-		if !emit(opID, opID, line, isStructOp, false) {
+		var flags uint8
+		if isStructOp {
+			flags = dedupTokFlagStructural
+		}
+		if !emit(opID, uint64(opID), line, flags) {
 			break
 		}
 	}
@@ -815,8 +976,11 @@ func scanRustCharLiteral(source string, start int) (int, bool) {
 		return start, false
 	}
 	if source[start+1] == '\\' {
+		if start+3 >= n || source[start+2] == '\n' {
+			return start, false
+		}
 		limit := min(start+12, n)
-		for j := start + 2; j < limit; j++ {
+		for j := start + 3; j < limit; j++ {
 			if source[j] == '\n' {
 				return start, false
 			}
@@ -836,27 +1000,80 @@ func scanRustCharLiteral(source string, start int) (int, bool) {
 	return start, false
 }
 
-func scanOperator(source string, i int) string {
+func scanOperatorNormID(source string, i int) (normID uint32, length int, isStruct bool, isOpenParen bool) {
 	n := len(source)
-	c := source[i]
 	if i+2 < n {
-		tri := source[i : i+3]
-		switch tri {
-		case "...", "===", "!==", ">>>", "<<=", ">>=":
-			return tri
+		switch source[i : i+3] {
+		case "...":
+			return dedupOpEllipsis, 3, false, false
+		case "===":
+			return dedupOpStrictEq, 3, false, false
+		case "!==":
+			return dedupOpStrictNe, 3, false, false
+		case ">>>":
+			return dedupOpUShr, 3, false, false
+		case "<<=":
+			return dedupOpShlAssign, 3, false, false
+		case ">>=":
+			return dedupOpShrAssign, 3, false, false
 		}
 	}
 	if i+1 < n {
-		two := source[i : i+2]
-		switch two {
-		case ":=", "==", "!=", "<=", ">=", "&&", "||",
-			"+=", "-=", "*=", "/=", "%=", "<<", ">>",
-			"=>", "->", "<-", "|>", "::", "..", "**",
-			"??", "?.", "++", "--":
-			return two
+		switch source[i : i+2] {
+		case ":=":
+			return dedupOpDefine, 2, true, false
+		case "==":
+			return dedupOpEq, 2, true, false
+		case "!=":
+			return dedupOpNe, 2, true, false
+		case "<=":
+			return dedupOpLe, 2, true, false
+		case ">=":
+			return dedupOpGe, 2, true, false
+		case "&&":
+			return dedupOpAnd, 2, true, false
+		case "||":
+			return dedupOpOr, 2, true, false
+		case "+=":
+			return dedupOpAddAssign, 2, true, false
+		case "-=":
+			return dedupOpSubAssign, 2, true, false
+		case "*=":
+			return dedupOpMulAssign, 2, true, false
+		case "/=":
+			return dedupOpDivAssign, 2, true, false
+		case "%=":
+			return dedupOpModAssign, 2, true, false
+		case "=>":
+			return dedupOpFatArrow, 2, true, false
+		case "->":
+			return dedupOpThinArrow, 2, true, false
+		case "<-":
+			return dedupOpChanArrow, 2, true, false
+		case "|>":
+			return dedupOpPipeArrow, 2, true, false
+		case "<<":
+			return dedupOpShl, 2, false, false
+		case ">>":
+			return dedupOpShr, 2, false, false
+		case "::":
+			return dedupOpScope, 2, false, false
+		case "..":
+			return dedupOpRange, 2, false, false
+		case "**":
+			return dedupOpPow, 2, false, false
+		case "??":
+			return dedupOpNullCoalesce, 2, false, false
+		case "?.":
+			return dedupOpOptChain, 2, false, false
+		case "++":
+			return dedupOpInc, 2, false, false
+		case "--":
+			return dedupOpDec, 2, false, false
 		}
 	}
-	return string(c)
+	c := source[i]
+	return dedupSingleOpBase + uint32(c), 1, c == '=' || c == '(', c == '('
 }
 
 func powUint64(base uint64, exp int) uint64 {
@@ -871,37 +1088,57 @@ func powUint64(base uint64, exp int) uint64 {
 	return result
 }
 
-// computeRollingHashes computes rolling hashes of width W across tf.tokens in O(len(tokens))
-// time and flags windows with < 4 distinct normalized tokens as degenerate so flat arrays,
-// constant tables, and repetitive padding never enter the hash index.
-func computeRollingHashes(tf *tokenizedFile, window int) {
-	n := len(tf.tokens)
+// computeRollingHashesInto computes rolling hashes of width W across tokens in O(len(tokens))
+// time into reusable scratch slices using a stack-allocated frequency table (zero heap map allocs).
+// A window is flagged valid iff it contains >= 4 distinct normalized tokens and >= 1 structural token
+// (by the pigeonhole principle, every span passing validateCloneSpan contains at least one such window).
+func computeRollingHashesInto(tokens []dedupToken, window int, hashes *[]uint64, valid *[]bool) {
+	n := len(tokens)
 	if n < window || window <= 0 {
+		*hashes = (*hashes)[:0]
+		*valid = (*valid)[:0]
 		return
 	}
 	numWin := n - window + 1
-	tf.hashes = make([]uint64, numWin)
-	tf.hashValid = make([]bool, numWin)
+	if cap(*hashes) < numWin {
+		*hashes = make([]uint64, numWin)
+	} else {
+		*hashes = (*hashes)[:numWin]
+	}
+	if cap(*valid) < numWin {
+		*valid = make([]bool, numWin)
+	} else {
+		*valid = (*valid)[:numWin]
+	}
 
+	hOut := *hashes
+	vOut := *valid
 	powTop := powUint64(dedupHashBase, window-1)
-	freq := make(map[uint32]int, 64)
+	var freq [dedupMaxNormID]int32
 	distinct := 0
+	structInWin := 0
 	var h uint64
 
 	for i := 0; i < window; i++ {
-		id := tf.tokens[i].normID
+		tok := tokens[i]
+		id := tok.normID
 		h = h*dedupHashBase + uint64(id)
 		if freq[id] == 0 {
 			distinct++
 		}
 		freq[id]++
+		if tok.isStructural() {
+			structInWin++
+		}
 	}
-	tf.hashes[0] = h
-	tf.hashValid[0] = distinct >= 4
+	hOut[0] = h
+	vOut[0] = distinct >= 4 && structInWin >= 1
 
 	for i := 1; i < numWin; i++ {
-		outID := tf.tokens[i-1].normID
-		inID := tf.tokens[i+window-1].normID
+		outTok := tokens[i-1]
+		inTok := tokens[i+window-1]
+		outID := outTok.normID
+		inID := inTok.normID
 
 		h = (h-uint64(outID)*powTop)*dedupHashBase + uint64(inID)
 
@@ -914,14 +1151,102 @@ func computeRollingHashes(tf *tokenizedFile, window int) {
 		}
 		freq[inID]++
 
-		tf.hashes[i] = h
-		tf.hashValid[i] = distinct >= 4
+		if outTok.isStructural() {
+			structInWin--
+		}
+		if inTok.isStructural() {
+			structInWin++
+		}
+
+		hOut[i] = h
+		vOut[i] = distinct >= 4 && structInWin >= 1
 	}
 }
 
-type tokenPos struct {
-	fileIdx int
-	tokIdx  int
+// Pointer-free compact hash index (GC noscan).
+type dedupIndexEntry struct {
+	fileIdx int32
+	tokIdx  int32
+	next    int32 // -1 terminates bucket list
+}
+
+type dedupIndexHead struct {
+	head  int32
+	tail  int32
+	count uint8
+}
+
+type dedupHashIndex struct {
+	heads   map[uint64]dedupIndexHead
+	entries []dedupIndexEntry
+}
+
+func newDedupHashIndex(initCap int) *dedupHashIndex {
+	if initCap < 16 {
+		initCap = 16
+	}
+	return &dedupHashIndex{
+		heads:   make(map[uint64]dedupIndexHead, initCap),
+		entries: make([]dedupIndexEntry, 0, initCap),
+	}
+}
+
+func (idx *dedupHashIndex) add(h uint64, fileIdx, tokIdx int) {
+	head, ok := idx.heads[h]
+	if ok {
+		if int(head.count) >= dedupMaxHashBucketSize {
+			return
+		}
+		entryIdx := int32(len(idx.entries))
+		idx.entries = append(idx.entries, dedupIndexEntry{
+			fileIdx: int32(fileIdx),
+			tokIdx:  int32(tokIdx),
+			next:    -1,
+		})
+		idx.entries[head.tail].next = entryIdx
+		head.tail = entryIdx
+		head.count++
+		idx.heads[h] = head
+		return
+	}
+	entryIdx := int32(len(idx.entries))
+	idx.entries = append(idx.entries, dedupIndexEntry{
+		fileIdx: int32(fileIdx),
+		tokIdx:  int32(tokIdx),
+		next:    -1,
+	})
+	idx.heads[h] = dedupIndexHead{
+		head:  entryIdx,
+		tail:  entryIdx,
+		count: 1,
+	}
+}
+
+func (idx *dedupHashIndex) canAcceptSeeded(h uint64) bool {
+	head, ok := idx.heads[h]
+	return ok && int(head.count) < dedupMaxHashBucketSize
+}
+
+func (idx *dedupHashIndex) addIfSeeded(h uint64, fileIdx, tokIdx int) {
+	head, ok := idx.heads[h]
+	if !ok || int(head.count) >= dedupMaxHashBucketSize {
+		return
+	}
+	entryIdx := int32(len(idx.entries))
+	idx.entries = append(idx.entries, dedupIndexEntry{
+		fileIdx: int32(fileIdx),
+		tokIdx:  int32(tokIdx),
+		next:    -1,
+	})
+	idx.entries[head.tail].next = entryIdx
+	head.tail = entryIdx
+	head.count++
+	idx.heads[h] = head
+}
+
+type dedupDiagKey struct {
+	peerFileIdx int32
+	delta       int32 // posB - posA
 }
 
 type rawCloneMatch struct {
@@ -941,19 +1266,32 @@ type rawCloneMatch struct {
 	isExact    bool
 }
 
-// spanStats evaluates anti-noise structural invariants and exactness on a candidate clone span.
+type spanRejectKind uint8
+
+const (
+	spanValid spanRejectKind = iota
+	spanRejectMonotonic
+	spanRejectDensityOrImport
+)
+
+// validateCloneSpan evaluates anti-noise structural invariants and exactness on a candidate clone span
+// with zero heap allocations.
 // Requires:
 //   - at least minLines distinct non-empty token lines on both sides
 //   - at least 6 distinct normalized token IDs
 //   - at least 3 structural tokens across at least 2 distinct structural token kinds
-//   - NOT predominantly import/package/using/include lines
-func validateCloneSpan(toksA, toksB []dedupToken, sA, sB, length, minLines int) (codeLinesA, codeLinesB int, isExact bool, ok bool) {
+//   - sufficient structural density and NOT predominantly import/package/using/include lines
+func validateCloneSpan(toksA, toksB []dedupToken, sA, sB, length, minLines int) (codeLinesA, codeLinesB int, isExact bool, status spanRejectKind) {
 	if length <= 0 || sA+length > len(toksA) || sB+length > len(toksB) {
-		return 0, 0, false, false
+		return 0, 0, false, spanRejectMonotonic
 	}
 
-	normSeen := make(map[uint32]struct{}, 32)
-	structSeen := make(map[uint32]struct{}, 8)
+	var distinctNorms [6]uint32
+	distinctNormCount := 0
+	var firstStructID uint32
+	hasFirstStruct := false
+	hasSecondStruct := false
+
 	structCount := 0
 	structLines := 0
 	importLines := 0
@@ -967,10 +1305,23 @@ func validateCloneSpan(toksA, toksB []dedupToken, sA, sB, length, minLines int) 
 	for k := 0; k < length; k++ {
 		ta := toksA[sA+k]
 		tb := toksB[sB+k]
-		if ta.rawID != tb.rawID {
+		if ta.rawHash != tb.rawHash {
 			isExact = false
 		}
-		normSeen[ta.normID] = struct{}{}
+		if distinctNormCount < len(distinctNorms) {
+			id := ta.normID
+			found := false
+			for j := 0; j < distinctNormCount; j++ {
+				if distinctNorms[j] == id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				distinctNorms[distinctNormCount] = id
+				distinctNormCount++
+			}
+		}
 		if ta.line != lastLineA {
 			if lastLineA != -1 {
 				if lineIsImport {
@@ -982,12 +1333,17 @@ func validateCloneSpan(toksA, toksB []dedupToken, sA, sB, length, minLines int) 
 			}
 			codeLinesA++
 			lastLineA = ta.line
-			lineIsImport = ta.isImportLead
+			lineIsImport = ta.isImportLead()
 			lineHasStruct = false
 		}
-		if ta.isStructural {
+		if ta.isStructural() {
 			structCount++
-			structSeen[ta.normID] = struct{}{}
+			if !hasFirstStruct {
+				firstStructID = ta.normID
+				hasFirstStruct = true
+			} else if !hasSecondStruct && ta.normID != firstStructID {
+				hasSecondStruct = true
+			}
 			lineHasStruct = true
 		}
 		if tb.line != lastLineB {
@@ -1005,24 +1361,136 @@ func validateCloneSpan(toksA, toksB []dedupToken, sA, sB, length, minLines int) 
 	}
 
 	if codeLinesA < minLines || codeLinesB < minLines {
-		return codeLinesA, codeLinesB, isExact, false
+		return codeLinesA, codeLinesB, isExact, spanRejectMonotonic
 	}
-	if len(normSeen) < 6 {
-		return codeLinesA, codeLinesB, isExact, false
+	if distinctNormCount < 6 {
+		return codeLinesA, codeLinesB, isExact, spanRejectMonotonic
 	}
-	if structCount < 3 || len(structSeen) < 2 {
-		return codeLinesA, codeLinesB, isExact, false
+	if structCount < 3 || !hasSecondStruct {
+		return codeLinesA, codeLinesB, isExact, spanRejectMonotonic
 	}
 	// Require meaningful executable/structural density so large data literals or
 	// table-driven test slices followed by a short loop header do not false-positive.
 	if structCount*14 < length || structLines*4 < codeLinesA {
-		return codeLinesA, codeLinesB, isExact, false
+		return codeLinesA, codeLinesB, isExact, spanRejectDensityOrImport
 	}
 	// Reject import/declaration-only blocks (>50% lines start with import/from/using/include/package).
 	if importLines*2 > codeLinesA {
-		return codeLinesA, codeLinesB, isExact, false
+		return codeLinesA, codeLinesB, isExact, spanRejectDensityOrImport
 	}
-	return codeLinesA, codeLinesB, isExact, true
+	return codeLinesA, codeLinesB, isExact, spanValid
+}
+
+// trimSpanToStructuralCore locates the highest structural-density contiguous line sub-span
+// inside [sA, eA) using single-pass O(eA-sA) zero-allocation Kadane scoring when bidirectional
+// extension pulled in a diluting non-structural or import prefix/suffix (e.g. a large literal
+// table or import block immediately before a real function clone).
+func trimSpanToStructuralCore(toksA []dedupToken, sA, eA, sB, eB int) (int, int, int, int, bool) {
+	bestSum := 0
+	bestStart := sA
+	bestEnd := sA
+	curSum := 0
+	curStart := sA
+
+	for i := sA; i < eA; {
+		ln := toksA[i].line
+		lineStart := i
+		lineStructs := 0
+		isImp := toksA[i].isImportLead()
+		for i < eA && toksA[i].line == ln {
+			if toksA[i].isStructural() {
+				lineStructs++
+			}
+			i++
+		}
+		lineEnd := i
+		lineToks := lineEnd - lineStart
+
+		var w int
+		if isImp {
+			w = -14 * lineToks
+		} else {
+			w = 14*lineStructs - lineToks
+			if lineStructs == 0 {
+				w -= 3
+			}
+		}
+
+		if curSum <= 0 {
+			curSum = w
+			curStart = lineStart
+		} else {
+			curSum += w
+		}
+		if curSum > bestSum {
+			bestSum = curSum
+			bestStart = curStart
+			bestEnd = lineEnd
+		}
+	}
+
+	if bestSum <= 0 || bestEnd <= bestStart {
+		return 0, 0, 0, 0, false
+	}
+	trimFront := bestStart - sA
+	trimBack := eA - bestEnd
+	if trimFront == 0 && trimBack == 0 {
+		return 0, 0, 0, 0, false
+	}
+	return bestStart, bestEnd, sB + trimFront, eB - trimBack, true
+}
+
+// trimSameFileBoundaryOverlap trims boundary-line tokens cleanly when two same-file spans
+// share ONLY a single boundary line (endLineLow == startLineHigh), keeping both spans
+// token-aligned and verifying trimmedLen >= minTokens.
+func trimSameFileBoundaryOverlap(toks []dedupToken, sA, eA, sB, eB, minTokens int) (int, int, int, int, bool) {
+	aFirst := sA < sB
+	lowS, lowE, highS, highE := sA, eA, sB, eB
+	if !aFirst {
+		lowS, lowE, highS, highE = sB, eB, sA, eA
+	}
+	lowEndLine := toks[lowE-1].line
+	highStartLine := toks[highS].line
+	if lowEndLine < highStartLine {
+		return sA, eA, sB, eB, true
+	}
+	if lowEndLine != highStartLine {
+		return 0, 0, 0, 0, false
+	}
+
+	boundaryLine := lowEndLine
+	origLen := lowE - lowS
+
+	trimEnd := 0
+	for i := lowE - 1; i >= lowS && toks[i].line == boundaryLine; i-- {
+		trimEnd++
+	}
+	trimStart := 0
+	for i := highS; i < highE && toks[i].line == boundaryLine; i++ {
+		trimStart++
+	}
+
+	if trimEnd <= trimStart {
+		if origLen-trimEnd < minTokens {
+			return 0, 0, 0, 0, false
+		}
+		lowE -= trimEnd
+		highE -= trimEnd
+	} else {
+		if origLen-trimStart < minTokens {
+			return 0, 0, 0, 0, false
+		}
+		lowS += trimStart
+		highS += trimStart
+	}
+
+	if toks[lowE-1].line >= toks[highS].line {
+		return 0, 0, 0, 0, false
+	}
+	if aFirst {
+		return lowS, lowE, highS, highE, true
+	}
+	return highS, highE, lowS, lowE, true
 }
 
 func extractRedactedSnippet(lines []string, startLine, endLine int) string {
@@ -1054,107 +1522,215 @@ func extractRedactedSnippet(lines []string, startLine, endLine int) string {
 	return RedactSecretsInText(compactSnippet(b.String()))
 }
 
-// walkRepoSourceFiles traverses repoRoot strictly inside an os.Root handle,
-// skipping symlinks, NTFS junctions, non-regular files, binaries containing NUL bytes,
-// non-UTF-8 files, built-in generated/vendored paths, exempt paths, and ignore globs.
-func walkRepoSourceFiles(
-	repoRoot string,
+func extractRedactedSnippetFromFile(tf *tokenizedFile, startLine, endLine int) string {
+	if len(tf.lines) > 0 {
+		return extractRedactedSnippet(tf.lines, startLine, endLine)
+	}
+	if len(tf.sparseLines) == 0 || startLine <= 0 || startLine > endLine {
+		return ""
+	}
+	idx := sort.Search(len(tf.sparseLines), func(i int) bool {
+		return tf.sparseLines[i].line >= startLine
+	})
+	var b strings.Builder
+	collected := 0
+	for idx < len(tf.sparseLines) && tf.sparseLines[idx].line <= endLine && collected < 3 {
+		trimmed := strings.TrimSpace(tf.sparseLines[idx].text)
+		idx++
+		if trimmed == "" {
+			continue
+		}
+		if collected > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(trimmed)
+		collected++
+		if b.Len() >= maxSnippetChars*2 {
+			break
+		}
+	}
+	return RedactSecretsInText(compactSnippet(b.String()))
+}
+
+// dedupLoadState tracks scan-wide I/O budgets and case-insensitive/same-file duplicate tracking
+// shared across priority path loading, repo directory walking, and synthetic missing diff files.
+type dedupLoadState struct {
+	fileCount       int
+	totalBytes      int64
+	visitedDirs     int
+	visitedEntries  int
+	loadedPaths     map[string]bool
+	loadedByLower   map[string][]os.FileInfo
+	caseInsensitive bool
+}
+
+func newDedupLoadState(caseInsensitive bool) *dedupLoadState {
+	return &dedupLoadState{
+		loadedPaths:     make(map[string]bool),
+		loadedByLower:   make(map[string][]os.FileInfo),
+		caseInsensitive: caseInsensitive,
+	}
+}
+
+func (s *dedupLoadState) budgetExhausted() bool {
+	return s.fileCount >= dedupMaxRepoFiles || s.totalBytes >= dedupMaxRepoTotalBytes
+}
+
+func (s *dedupLoadState) isLoaded(relPath string, curInfo os.FileInfo) bool {
+	if s.loadedPaths[relPath] {
+		return true
+	}
+	lower := strings.ToLower(relPath)
+	prevs := s.loadedByLower[lower]
+	if len(prevs) == 0 {
+		return false
+	}
+	if s.caseInsensitive {
+		return true
+	}
+	if curInfo != nil {
+		for _, prevInfo := range prevs {
+			if prevInfo != nil && os.SameFile(prevInfo, curInfo) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *dedupLoadState) markLoaded(relPath string, info os.FileInfo) {
+	s.loadedPaths[relPath] = true
+	lower := strings.ToLower(relPath)
+	s.loadedByLower[lower] = append(s.loadedByLower[lower], info)
+}
+
+// loadRepoFile opens and tokenizes a single regular UTF-8 source file strictly inside openRoot,
+// charging attempted reads against state budgets even when rejected for NUL/invalid-UTF-8/empty.
+func loadRepoFile(
+	openRoot *os.Root,
+	openRel string,
+	relPath string,
+	knownLinfo os.FileInfo,
+	state *dedupLoadState,
 	normExempt []string,
 	ignoreMatcher *gitutil.BlockedGlobMatcher,
 	needProd bool,
 	needTest bool,
-	priorityPaths []string,
-	ti *tokenInterner,
-) (prodFiles, testFiles []tokenizedFile, loadedPaths map[string]bool) {
-	loadedPaths = make(map[string]bool)
-	if repoRoot == "" || (!needProd && !needTest) {
-		return nil, nil, loadedPaths
+	keepLines bool,
+) (tokenizedFile, bool) {
+	if state.budgetExhausted() {
+		return tokenizedFile{}, false
+	}
+	if state.isLoaded(relPath, knownLinfo) {
+		return tokenizedFile{}, false
+	}
+	style, ok := dedupLexStyleForPath(relPath)
+	if !ok {
+		return tokenizedFile{}, false
+	}
+	if len(normExempt) > 0 && IsPathExempt(relPath, normExempt) {
+		return tokenizedFile{}, false
+	}
+	if ignoreMatcher != nil && ignoreMatcher.Match(relPath) {
+		return tokenizedFile{}, false
+	}
+	part := ClassifyDedupPartition(relPath)
+	if (part == PartitionProd && !needProd) || (part == PartitionTest && !needTest) {
+		return tokenizedFile{}, false
 	}
 
-	resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot)
-	if err != nil {
-		return nil, nil, loadedPaths
+	remainingBytes := dedupMaxRepoTotalBytes - state.totalBytes
+	if remainingBytes <= 0 {
+		return tokenizedFile{}, false
 	}
-	rootHandle, err := os.OpenRoot(resolvedRoot)
-	if err != nil {
-		return nil, nil, loadedPaths
-	}
-	defer rootHandle.Close()
+	limitBytes := min(dedupMaxFileBytes, remainingBytes)
 
-	fileCount := 0
-	var totalBytes int64
-
-	loadFile := func(relPath string) {
-		if loadedPaths[relPath] {
-			return
-		}
-		if fileCount >= dedupMaxRepoFiles || totalBytes >= dedupMaxRepoTotalBytes {
-			return
-		}
-		style, ok := dedupLexStyleForPath(relPath)
-		if !ok {
-			return
-		}
-		if len(normExempt) > 0 && IsPathExempt(relPath, normExempt) {
-			return
-		}
-		if ignoreMatcher != nil && ignoreMatcher.Match(relPath) {
-			return
-		}
-		part := ClassifyDedupPartition(relPath)
-		if (part == PartitionProd && !needProd) || (part == PartitionTest && !needTest) {
-			return
-		}
-		content, rerr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relPath, relPath, dedupMaxFileBytes)
-		if rerr != nil || len(content) == 0 || strings.IndexByte(content, 0) >= 0 {
-			return
-		}
-
-		fileCount++
-		totalBytes += int64(len(content))
-		loadedPaths[relPath] = true
-
-		normContent := normalizeLineEndings(content)
-		toks := tokenizeSource(normContent, style, ti)
-		if len(toks) == 0 {
-			return
-		}
-		tf := tokenizedFile{
-			path:      relPath,
-			partition: part,
-			lines:     strings.Split(normContent, "\n"),
-			tokens:    toks,
-		}
-		if part == PartitionTest {
-			testFiles = append(testFiles, tf)
-		} else {
-			prodFiles = append(prodFiles, tf)
-		}
+	if knownLinfo != nil && (knownLinfo.Size() <= 0 || knownLinfo.Size() > limitBytes) {
+		return tokenizedFile{}, false
 	}
 
-	// Load diff-touched priority paths first so large repositories (>2000 files)
-	// never crowd out the changed files being audited.
-	if len(priorityPaths) > 0 {
-		sortedPrio := make([]string, len(priorityPaths))
-		copy(sortedPrio, priorityPaths)
-		sort.Strings(sortedPrio)
-		for _, relPath := range sortedPrio {
-			loadFile(relPath)
-		}
+	f, finfo, openErr := fsutil.OpenRegularInOpenRoot(openRoot, openRel)
+	if openErr != nil {
+		return tokenizedFile{}, false
+	}
+	defer f.Close()
+
+	if state.isLoaded(relPath, finfo) {
+		return tokenizedFile{}, false
+	}
+	state.markLoaded(relPath, finfo)
+
+	if finfo.Size() > limitBytes {
+		return tokenizedFile{}, false
+	}
+
+	data, readErr := io.ReadAll(io.LimitReader(f, limitBytes+1))
+	// Always charge attempted reads against scan I/O budgets even when rejected below.
+	state.fileCount++
+	charged := int64(len(data))
+	if charged == 0 && finfo.Size() > 0 {
+		charged = min(finfo.Size(), limitBytes)
+	}
+	state.totalBytes += charged
+
+	if readErr != nil || int64(len(data)) > limitBytes || len(data) == 0 ||
+		bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		return tokenizedFile{}, false
+	}
+
+	normContent := normalizeLineEndings(string(data))
+	toks := tokenizeSource(normContent, style, nil)
+	if len(toks) == 0 {
+		return tokenizedFile{}, false
+	}
+
+	tf := tokenizedFile{
+		path:      relPath,
+		partition: part,
+		tokens:    toks,
+	}
+	if keepLines {
+		tf.lines = strings.Split(normContent, "\n")
+	}
+	return tf, true
+}
+
+// walkRepoSourceFilesStreaming traverses rootHandle strictly via os.Root, bounding visited
+// directories and entries, pruning test directories when !needTest, opening leaf files
+// directly on dirRoot (O(1) syscalls), and passing each loaded file to onFile.
+func walkRepoSourceFilesStreaming(
+	rootHandle *os.Root,
+	state *dedupLoadState,
+	normExempt []string,
+	ignoreMatcher *gitutil.BlockedGlobMatcher,
+	needProd bool,
+	needTest bool,
+	keepLines bool,
+	onFile func(tf tokenizedFile),
+) {
+	if rootHandle == nil || (!needProd && !needTest) || state.budgetExhausted() {
+		return
 	}
 
 	var walkDir func(dirRoot *os.Root, relDir string, depth int)
 	walkDir = func(dirRoot *os.Root, relDir string, depth int) {
-		if depth > dedupMaxDirDepth || fileCount >= dedupMaxRepoFiles || totalBytes >= dedupMaxRepoTotalBytes {
+		if depth > dedupMaxDirDepth ||
+			state.budgetExhausted() ||
+			state.visitedDirs >= dedupMaxVisitedDirs ||
+			state.visitedEntries >= dedupMaxVisitedEntries {
 			return
 		}
+		state.visitedDirs++
+
 		df, openErr := dirRoot.Open(".")
 		if openErr != nil {
 			return
 		}
-		entries, readErr := df.ReadDir(-1)
+		remainingEntries := dedupMaxVisitedEntries - state.visitedEntries
+		entries, readErr := df.ReadDir(remainingEntries)
 		_ = df.Close()
-		if readErr != nil {
+		state.visitedEntries += len(entries)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return
 		}
 		sort.Slice(entries, func(i, j int) bool {
@@ -1162,7 +1738,7 @@ func walkRepoSourceFiles(
 		})
 
 		for _, ent := range entries {
-			if fileCount >= dedupMaxRepoFiles || totalBytes >= dedupMaxRepoTotalBytes {
+			if state.budgetExhausted() {
 				return
 			}
 			name := ent.Name()
@@ -1181,7 +1757,14 @@ func walkRepoSourceFiles(
 			}
 
 			if linfo.IsDir() {
-				if dedupBuiltInSkipDirs[strings.ToLower(name)] {
+				if state.visitedDirs >= dedupMaxVisitedDirs || state.visitedEntries >= dedupMaxVisitedEntries {
+					continue
+				}
+				lowerName := strings.ToLower(name)
+				if dedupBuiltInSkipDirs[lowerName] {
+					continue
+				}
+				if !needTest && dedupTestDirSegments[lowerName] {
 					continue
 				}
 				if len(normExempt) > 0 && IsPathExempt(relPath, normExempt) {
@@ -1207,102 +1790,153 @@ func walkRepoSourceFiles(
 			if linfo.Size() <= 0 || linfo.Size() > dedupMaxFileBytes {
 				continue
 			}
-			loadFile(relPath)
+			if tf, ok := loadRepoFile(dirRoot, name, relPath, linfo, state, normExempt, ignoreMatcher, needProd, needTest, keepLines); ok {
+				onFile(tf)
+			}
 		}
 	}
 
 	walkDir(rootHandle, "", 0)
-	return prodFiles, testFiles, loadedPaths
 }
 
-func buildHashIndex(files []tokenizedFile, window int) map[uint64][]tokenPos {
+func buildHashIndex(files []tokenizedFile, window int) *dedupHashIndex {
 	totalWins := 0
 	for i := range files {
-		computeRollingHashes(&files[i], window)
-		totalWins += len(files[i].hashes)
+		if len(files[i].tokens) >= window {
+			totalWins += len(files[i].tokens) - window + 1
+		}
 	}
-	index := make(map[uint64][]tokenPos, min(totalWins, 65536))
+	index := newDedupHashIndex(min(totalWins, 65536))
+	var scratchHashes []uint64
+	var scratchValid []bool
 	for fi := range files {
-		f := &files[fi]
-		for pos, h := range f.hashes {
-			if !f.hashValid[pos] {
+		computeRollingHashesInto(files[fi].tokens, window, &scratchHashes, &scratchValid)
+		for pos, h := range scratchHashes {
+			if !scratchValid[pos] {
 				continue
 			}
-			bucket := index[h]
-			if len(bucket) < dedupMaxHashBucketSize {
-				index[h] = append(bucket, tokenPos{fileIdx: fi, tokIdx: pos})
-			}
+			index.add(h, fi, pos)
 		}
 	}
 	return index
 }
 
-func verifyAndExtend(toksA, toksB []dedupToken, posA, posB, window int, sameFile bool) (int, int) {
+// verifyAndExtendBidirectional verifies the initial W-token window and extends both
+// left and right to true maximal normalized bounds [startA, endA) and [startB, endB).
+func verifyAndExtendBidirectional(
+	toksA, toksB []dedupToken,
+	posA, posB, window int,
+	sameFile bool,
+) (startA, endA, startB, endB, cmpUsed int, ok bool) {
 	if posA+window > len(toksA) || posB+window > len(toksB) {
-		return 0, 0
+		return 0, 0, 0, 0, 0, false
 	}
+	var absDelta int
+	if sameFile {
+		if posA == posB {
+			return 0, 0, 0, 0, 0, false
+		}
+		if posA < posB {
+			absDelta = posB - posA
+		} else {
+			absDelta = posA - posB
+		}
+		if absDelta < window {
+			return 0, 0, 0, 0, 0, false
+		}
+	}
+
 	// Verify exact normalized match across the initial W-token window (zero hash-collision FPs).
 	for k := 0; k < window; k++ {
 		if toksA[posA+k].normID != toksB[posB+k].normID {
-			return 0, k + 1
+			return 0, 0, 0, 0, k + 1, false
 		}
 	}
-	maxLen := len(toksA) - posA
-	if remB := len(toksB) - posB; remB < maxLen {
-		maxLen = remB
-	}
-	if sameFile {
-		if posA < posB {
-			if gap := posB - posA; gap < maxLen {
-				maxLen = gap
-			}
-		} else {
-			if gap := posA - posB; gap < maxLen {
-				maxLen = gap
-			}
+	cmpUsed = window
+	startA, endA = posA, posA+window
+	startB, endB = posB, posB+window
+
+	// Extend left to true maximal start.
+	for startA > 0 && startB > 0 {
+		if sameFile && endA-startA >= absDelta {
+			break
 		}
+		cmpUsed++
+		if toksA[startA-1].normID != toksB[startB-1].normID {
+			break
+		}
+		startA--
+		startB--
 	}
-	if maxLen < window {
-		return 0, window
+
+	// Extend right to true maximal end.
+	for endA < len(toksA) && endB < len(toksB) {
+		if sameFile && endA-startA >= absDelta {
+			break
+		}
+		cmpUsed++
+		if toksA[endA].normID != toksB[endB].normID {
+			break
+		}
+		endA++
+		endB++
 	}
-	l := window
-	for l < maxLen && toksA[posA+l].normID == toksB[posB+l].normID {
-		l++
-	}
-	return l, l
+
+	return startA, endA, startB, endB, cmpUsed, true
 }
 
-// buildAddedLinePrefix builds a 1-based prefix sum array over line numbers [1..numLines]
-// so range intersection checks (`hasAddedLineInRange(start, end)`) run in O(1).
-func buildAddedLinePrefix(addedLines map[int]bool, numLines int) []int {
-	if numLines <= 0 || len(addedLines) == 0 {
+func sortedLineNumbers(addedLines map[int]bool) []int {
+	if len(addedLines) == 0 {
 		return nil
 	}
-	prefix := make([]int, numLines+1)
-	acc := 0
-	for ln := 1; ln <= numLines; ln++ {
-		if addedLines[ln] {
-			acc++
-		}
-		prefix[ln] = acc
+	out := make([]int, 0, len(addedLines))
+	for ln := range addedLines {
+		out = append(out, ln)
 	}
-	return prefix
+	sort.Ints(out)
+	return out
 }
 
-func hasAddedLineInRange(prefix []int, startLine, endLine int) bool {
-	if len(prefix) == 0 || startLine > endLine {
+func hasAddedLineInRange(sortedAdded []int, startLine, endLine int) bool {
+	if len(sortedAdded) == 0 || startLine > endLine {
 		return false
 	}
-	if startLine < 1 {
-		startLine = 1
+	idx := sort.SearchInts(sortedAdded, startLine)
+	return idx < len(sortedAdded) && sortedAdded[idx] <= endLine
+}
+
+func buildLowerAddedByPath(addedByPath map[string]map[int]bool) map[string]map[int]bool {
+	lower := make(map[string]map[int]bool, len(addedByPath))
+	for p, lines := range addedByPath {
+		k := strings.ToLower(p)
+		existing := lower[k]
+		if existing == nil {
+			copied := make(map[int]bool, len(lines))
+			for ln := range lines {
+				copied[ln] = true
+			}
+			lower[k] = copied
+		} else {
+			for ln := range lines {
+				existing[ln] = true
+			}
+		}
 	}
-	if endLine >= len(prefix) {
-		endLine = len(prefix) - 1
+	return lower
+}
+
+func lookupAddedLinesForFile(
+	relPath string,
+	addedByPath map[string]map[int]bool,
+	lowerAddedByPath map[string]map[int]bool,
+	caseInsensitive bool,
+) map[int]bool {
+	if caseInsensitive {
+		if lowerAddedByPath != nil {
+			return lowerAddedByPath[strings.ToLower(relPath)]
+		}
 	}
-	if startLine > endLine {
-		return false
-	}
-	return prefix[endLine]-prefix[startLine-1] > 0
+	return addedByPath[relPath]
 }
 
 // ScanDiffDedup runs diff-scoped Tier 1 Type-1/Type-2 structural duplication detection
@@ -1327,9 +1961,11 @@ func ScanDiffDedup(
 	// 1. Parse added lines per eligible source file in O(len(diffText)).
 	addedByPath := make(map[string]map[int]bool)
 	addedTextByPath := make(map[string]map[int]string)
-	maxLineByPath := make(map[string]int)
 	needProd := false
 	needTest := false
+
+	totalTrackedTextLines := 0
+	var totalTrackedTextBytes int64
 
 	lastPath := ""
 	lastEligible := false
@@ -1348,7 +1984,6 @@ func ScanDiffDedup(
 		if m == nil {
 			m = make(map[int]bool)
 			addedByPath[entry.Path] = m
-			addedTextByPath[entry.Path] = make(map[int]string)
 			if ClassifyDedupPartition(entry.Path) == PartitionTest {
 				needTest = true
 			} else {
@@ -1356,9 +1991,18 @@ func ScanDiffDedup(
 			}
 		}
 		m[entry.Line] = true
-		addedTextByPath[entry.Path][entry.Line] = entry.Text
-		if entry.Line > maxLineByPath[entry.Path] {
-			maxLineByPath[entry.Path] = entry.Line
+		if totalTrackedTextLines < dedupMaxSyntheticTotalLines &&
+			totalTrackedTextBytes+int64(len(entry.Text)) <= dedupMaxRepoTotalBytes {
+			tm := addedTextByPath[entry.Path]
+			if tm == nil {
+				tm = make(map[int]string)
+				addedTextByPath[entry.Path] = tm
+			}
+			if _, exists := tm[entry.Line]; !exists {
+				totalTrackedTextLines++
+			}
+			tm[entry.Line] = entry.Text
+			totalTrackedTextBytes += int64(len(entry.Text))
 		}
 		return true
 	})
@@ -1368,44 +2012,137 @@ func ScanDiffDedup(
 		return findings
 	}
 
+	var lowerAddedByPath map[string]map[int]bool
+	if caseInsensitiveSubpath {
+		lowerAddedByPath = buildLowerAddedByPath(addedByPath)
+	}
+
+	var rootHandle *os.Root
+	if repoRoot != "" {
+		if resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot); err == nil {
+			if rh, rerr := os.OpenRoot(resolvedRoot); rerr == nil {
+				rootHandle = rh
+				defer rootHandle.Close()
+			}
+		}
+	}
+
+	state := newDedupLoadState(caseInsensitiveSubpath)
+
+	// 2. Phase 1: Load diff-touched priority paths FIRST (retaining lines ONLY for diff-touched files).
 	priorityPaths := make([]string, 0, len(addedByPath))
 	for p := range addedByPath {
 		priorityPaths = append(priorityPaths, p)
 	}
+	sort.Strings(priorityPaths)
 
-	ti := newTokenInterner()
-	prodFiles, testFiles, loadedPaths := walkRepoSourceFiles(
-		repoRoot,
-		normExempt,
-		ignoreMatcher,
-		needProd,
-		needTest,
-		priorityPaths,
-		ti,
-	)
+	var prodFiles []tokenizedFile
+	var testFiles []tokenizedFile
 
-	// Fallback for synthetic diff-only invocations where a diff path does not exist on disk
+	if rootHandle != nil {
+		for _, relPath := range priorityPaths {
+			if tf, ok := loadRepoFile(rootHandle, relPath, relPath, nil, state, normExempt, ignoreMatcher, needProd, needTest, true); ok {
+				if tf.partition == PartitionTest {
+					testFiles = append(testFiles, tf)
+				} else {
+					prodFiles = append(prodFiles, tf)
+				}
+			}
+		}
+	}
+
+	// Bounded sparse fallback for synthetic diff-only invocations where a diff path does not exist on disk
 	// (strictly skips any path that exists on disk as symlink/junction/non-regular/binary/oversized).
 	addSyntheticMissingDiffFiles(
-		repoRoot,
+		rootHandle,
 		addedByPath,
 		addedTextByPath,
-		maxLineByPath,
-		loadedPaths,
-		caseInsensitiveSubpath,
-		ti,
+		state,
+		cfg,
 		&prodFiles,
 		&testFiles,
 	)
 
-	if len(prodFiles) > 0 {
+	sort.Slice(prodFiles, func(i, j int) bool { return prodFiles[i].path < prodFiles[j].path })
+	sort.Slice(testFiles, func(i, j int) bool { return testFiles[i].path < testFiles[j].path })
+
+	numDiffProd := len(prodFiles)
+	numDiffTest := len(testFiles)
+
+	// 3. Phase 2: Seed hash indices from ALL valid windows of diff-touched files.
+	var prodSeedIndex *dedupHashIndex
+	var testSeedIndex *dedupHashIndex
+	if numDiffProd > 0 {
+		prodSeedIndex = buildHashIndex(prodFiles, cfg.MinTokens)
+	}
+	if numDiffTest > 0 {
+		testSeedIndex = buildHashIndex(testFiles, cfg.MinTokens)
+	}
+
+	streamProd := prodSeedIndex != nil && len(prodSeedIndex.heads) > 0
+	streamTest := testSeedIndex != nil && len(testSeedIndex.heads) > 0
+
+	// 4. Phase 3: Diff-guided streaming of untouched repo files one-by-one.
+	// Never retains lines, hashes, or hashValid for untouched files; discards non-matching files immediately.
+	if rootHandle != nil && (streamProd || streamTest) {
+		var scratchHashes []uint64
+		var scratchValid []bool
+		var matchedPos []int32
+
+		walkRepoSourceFilesStreaming(
+			rootHandle,
+			state,
+			normExempt,
+			ignoreMatcher,
+			streamProd,
+			streamTest,
+			false, // never retain lines for untouched files
+			func(tf tokenizedFile) {
+				var seedIdx *dedupHashIndex
+				var targetFiles *[]tokenizedFile
+				if tf.partition == PartitionTest {
+					seedIdx = testSeedIndex
+					targetFiles = &testFiles
+				} else {
+					seedIdx = prodSeedIndex
+					targetFiles = &prodFiles
+				}
+				if seedIdx == nil || len(tf.tokens) < cfg.MinTokens {
+					return
+				}
+
+				computeRollingHashesInto(tf.tokens, cfg.MinTokens, &scratchHashes, &scratchValid)
+				matchedPos = matchedPos[:0]
+				for pos, h := range scratchHashes {
+					if scratchValid[pos] && seedIdx.canAcceptSeeded(h) {
+						matchedPos = append(matchedPos, int32(pos))
+					}
+				}
+				if len(matchedPos) == 0 {
+					return
+				}
+
+				fileIdx := len(*targetFiles)
+				*targetFiles = append(*targetFiles, tf)
+				for _, pos := range matchedPos {
+					seedIdx.addIfSeeded(scratchHashes[pos], fileIdx, int(pos))
+				}
+			},
+		)
+	}
+
+	// 5. Phase 4: Scan diff-touched files against seeded index with scan-wide comparison budget.
+	totalCmpBudget := dedupMaxTotalTokenCmp
+	if streamProd {
 		findings = append(findings, scanPartitionDiffDedup(
-			prodFiles, addedByPath, caseInsensitiveSubpath, cfg.MinLines, cfg.MinTokens, maxFindingsPerCategory-len(findings),
+			prodFiles, numDiffProd, prodSeedIndex, addedByPath, lowerAddedByPath,
+			caseInsensitiveSubpath, cfg.MinLines, cfg.MinTokens, maxFindingsPerCategory-len(findings), &totalCmpBudget,
 		)...)
 	}
-	if len(testFiles) > 0 && len(findings) < maxFindingsPerCategory {
+	if streamTest && len(findings) < maxFindingsPerCategory && totalCmpBudget > 0 {
 		findings = append(findings, scanPartitionDiffDedup(
-			testFiles, addedByPath, caseInsensitiveSubpath, cfg.TestMinLines, cfg.MinTokens, maxFindingsPerCategory-len(findings),
+			testFiles, numDiffTest, testSeedIndex, addedByPath, lowerAddedByPath,
+			caseInsensitiveSubpath, cfg.TestMinLines, cfg.MinTokens, maxFindingsPerCategory-len(findings), &totalCmpBudget,
 		)...)
 	}
 
@@ -1416,38 +2153,35 @@ func ScanDiffDedup(
 	return findings
 }
 
+func sanitizeSyntheticDiffLine(raw string) string {
+	if strings.IndexByte(raw, '\r') < 0 && strings.IndexByte(raw, '\n') < 0 {
+		return raw
+	}
+	b := []byte(raw)
+	for i, c := range b {
+		if c == '\r' || c == '\n' {
+			b[i] = ' '
+		}
+	}
+	return string(b)
+}
+
 func addSyntheticMissingDiffFiles(
-	repoRoot string,
+	rootHandle *os.Root,
 	addedByPath map[string]map[int]bool,
 	addedTextByPath map[string]map[int]string,
-	maxLineByPath map[string]int,
-	loadedPaths map[string]bool,
-	caseInsensitive bool,
-	ti *tokenInterner,
+	state *dedupLoadState,
+	cfg DedupConfig,
 	prodFiles *[]tokenizedFile,
 	testFiles *[]tokenizedFile,
 ) {
-	var lowerLoaded map[string]bool
-	if caseInsensitive {
-		lowerLoaded = make(map[string]bool, len(loadedPaths))
-		for p := range loadedPaths {
-			lowerLoaded[strings.ToLower(p)] = true
-		}
-	}
-
-	var rootHandle *os.Root
-	if repoRoot != "" {
-		if resolved, err := fsutil.ResolveDirStrictCycles(repoRoot); err == nil {
-			if rh, rerr := os.OpenRoot(resolved); rerr == nil {
-				rootHandle = rh
-				defer rootHandle.Close()
-			}
-		}
+	if state.budgetExhausted() {
+		return
 	}
 
 	missingPaths := make([]string, 0)
 	for p := range addedByPath {
-		if loadedPaths[p] || (caseInsensitive && lowerLoaded[strings.ToLower(p)]) {
+		if state.isLoaded(p, nil) {
 			continue
 		}
 		// Never synthesize if the path exists on disk (e.g. skipped because symlink, binary, or oversized).
@@ -1461,35 +2195,107 @@ func addSyntheticMissingDiffFiles(
 	}
 	sort.Strings(missingPaths)
 
+	synthLinesUsed := 0
 	for _, p := range missingPaths {
+		if state.budgetExhausted() || synthLinesUsed >= dedupMaxSyntheticTotalLines {
+			break
+		}
+		if state.isLoaded(p, nil) {
+			continue
+		}
 		style, ok := dedupLexStyleForPath(p)
 		if !ok {
 			continue
 		}
-		maxLine := maxLineByPath[p]
-		if maxLine <= 0 || maxLine > 20000 {
+		textMap := addedTextByPath[p]
+		if len(textMap) == 0 {
 			continue
 		}
-		lines := make([]string, maxLine)
-		for ln, text := range addedTextByPath[p] {
-			if ln >= 1 && ln <= maxLine {
-				lines[ln-1] = text
+
+		part := ClassifyDedupPartition(p)
+		partMinLines := cfg.MinLines
+		if part == PartitionTest {
+			partMinLines = cfg.TestMinLines
+		}
+		if len(textMap) < partMinLines {
+			continue
+		}
+
+		lineNums := make([]int, 0, len(textMap))
+		for ln := range textMap {
+			if ln >= 1 {
+				lineNums = append(lineNums, ln)
 			}
 		}
-		joined := normalizeLineEndings(strings.Join(lines, "\n"))
-		if int64(len(joined)) > dedupMaxFileBytes || strings.IndexByte(joined, 0) >= 0 {
+		if len(lineNums) < partMinLines {
 			continue
 		}
-		toks := tokenizeSource(joined, style, ti)
+		sort.Ints(lineNums)
+
+		maxAllowed := min(dedupMaxSyntheticLinesPerFile, dedupMaxSyntheticTotalLines-synthLinesUsed)
+		if len(lineNums) > maxAllowed {
+			lineNums = lineNums[:maxAllowed]
+		}
+		if len(lineNums) < partMinLines {
+			continue
+		}
+
+		remainingBytes := dedupMaxRepoTotalBytes - state.totalBytes
+		limitBytes := min(dedupMaxFileBytes, remainingBytes)
+		if limitBytes <= 0 {
+			break
+		}
+
+		var totalLen int64
+		hasNUL := false
+		for i, ln := range lineNums {
+			txt := textMap[ln]
+			if strings.IndexByte(txt, 0) >= 0 {
+				hasNUL = true
+				break
+			}
+			totalLen += int64(len(txt))
+			if i > 0 {
+				totalLen++ // '\n' separator
+			}
+			if totalLen > limitBytes {
+				break
+			}
+		}
+		if hasNUL || totalLen == 0 || totalLen > limitBytes {
+			continue
+		}
+
+		sparse := make([]sparseSourceLine, len(lineNums))
+		var joinedBuilder strings.Builder
+		joinedBuilder.Grow(int(totalLen))
+		for i, ln := range lineNums {
+			clean := sanitizeSyntheticDiffLine(textMap[ln])
+			sparse[i] = sparseSourceLine{line: ln, text: clean}
+			if i > 0 {
+				joinedBuilder.WriteByte('\n')
+			}
+			joinedBuilder.WriteString(clean)
+		}
+
+		joined := joinedBuilder.String()
+		state.fileCount++
+		state.totalBytes += int64(len(joined))
+		synthLinesUsed += len(sparse)
+		state.markLoaded(p, nil)
+
+		if !utf8.ValidString(joined) {
+			continue
+		}
+		toks := tokenizeSource(joined, style, lineNums)
 		if len(toks) == 0 {
 			continue
 		}
-		part := ClassifyDedupPartition(p)
 		tf := tokenizedFile{
-			path:      p,
-			partition: part,
-			lines:     lines,
-			tokens:    toks,
+			path:        p,
+			partition:   part,
+			sparseLines: sparse,
+			tokens:      toks,
 		}
 		if part == PartitionTest {
 			*testFiles = append(*testFiles, tf)
@@ -1499,38 +2305,19 @@ func addSyntheticMissingDiffFiles(
 	}
 }
 
-func lookupAddedLinesForFile(relPath string, addedByPath map[string]map[int]bool, caseInsensitive bool) map[int]bool {
-	if m, ok := addedByPath[relPath]; ok {
-		return m
-	}
-	if !caseInsensitive {
-		return nil
-	}
-	for p, m := range addedByPath {
-		if strings.EqualFold(p, relPath) {
-			return m
-		}
-	}
-	return nil
-}
-
 func scanPartitionDiffDedup(
 	files []tokenizedFile,
+	numDiffFiles int,
+	index *dedupHashIndex,
 	addedByPath map[string]map[int]bool,
+	lowerAddedByPath map[string]map[int]bool,
 	caseInsensitive bool,
 	minLines int,
 	minTokens int,
 	maxOut int,
+	totalCmpBudget *int,
 ) []PrescreenFinding {
-	if len(files) == 0 || maxOut <= 0 {
-		return nil
-	}
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].path < files[j].path
-	})
-
-	index := buildHashIndex(files, minTokens)
-	if len(index) == 0 {
+	if numDiffFiles <= 0 || len(files) == 0 || index == nil || len(index.heads) == 0 || maxOut <= 0 || *totalCmpBudget <= 0 {
 		return nil
 	}
 
@@ -1574,67 +2361,126 @@ func scanPartitionDiffDedup(
 	}
 
 	findings := make([]PrescreenFinding, 0)
+	var scratchHashes []uint64
+	var scratchValid []bool
+	visitedDiag := make(map[dedupDiagKey]int, 256)
+	peerCmpUsed := make(map[int]int, 32)
 
-	for fi := range files {
-		if len(findings) >= maxOut {
-			break
-		}
+	for fi := 0; fi < numDiffFiles && len(findings) < maxOut && *totalCmpBudget > 0; fi++ {
 		fA := &files[fi]
-		addedLines := lookupAddedLinesForFile(fA.path, addedByPath, caseInsensitive)
-		if len(addedLines) == 0 || len(fA.hashes) == 0 {
+		addedLines := lookupAddedLinesForFile(fA.path, addedByPath, lowerAddedByPath, caseInsensitive)
+		if len(addedLines) == 0 || len(fA.tokens) < minTokens {
 			continue
 		}
-		addedPrefix := buildAddedLinePrefix(addedLines, len(fA.lines))
+		sortedAdded := sortedLineNumbers(addedLines)
+		computeRollingHashesInto(fA.tokens, minTokens, &scratchHashes, &scratchValid)
+		if len(scratchHashes) == 0 {
+			continue
+		}
+
+		clear(visitedDiag)
+		clear(peerCmpUsed)
 		cmpBudget := dedupMaxTokenCmpPerFile
 
-		for posA := 0; posA < len(fA.hashes) && len(findings) < maxOut && cmpBudget > 0; {
-			if !fA.hashValid[posA] {
+		for posA := 0; posA < len(scratchHashes) && len(findings) < maxOut && cmpBudget > 0 && *totalCmpBudget > 0; {
+			if !scratchValid[posA] {
 				posA++
 				continue
 			}
-			bucket := index[fA.hashes[posA]]
-			if len(bucket) < 2 {
+			head, ok := index.heads[scratchHashes[posA]]
+			if !ok || head.count < 2 {
 				posA++
 				continue
 			}
 
 			var best *rawCloneMatch
-			for _, cand := range bucket {
-				if cmpBudget <= 0 {
+			for eIdx := head.head; eIdx != -1; eIdx = index.entries[eIdx].next {
+				if cmpBudget <= 0 || *totalCmpBudget <= 0 {
 					break
 				}
-				fj := cand.fileIdx
-				posB := cand.tokIdx
+				cand := index.entries[eIdx]
+				fj := int(cand.fileIdx)
+				posB := int(cand.tokIdx)
 				sameFile := fi == fj
 				if sameFile && posA == posB {
 					continue
 				}
-				fB := &files[fj]
-				// O(1) left-maximality check prevents quadratic re-scanning of clone interiors.
-				if posA > 0 && posB > 0 && fA.tokens[posA-1].normID == fB.tokens[posB-1].normID {
+				if peerCmpUsed[fj] >= dedupMaxTokenCmpPerPeer {
 					continue
 				}
 
-				matchLen, cmpUsed := verifyAndExtend(fA.tokens, fB.tokens, posA, posB, minTokens, sameFile)
+				dk := dedupDiagKey{peerFileIdx: int32(fj), delta: int32(posB - posA)}
+				if posA < visitedDiag[dk] {
+					continue
+				}
+
+				fB := &files[fj]
+				sA, eA, sB, eB, cmpUsed, matched := verifyAndExtendBidirectional(fA.tokens, fB.tokens, posA, posB, minTokens, sameFile)
 				cmpBudget -= cmpUsed
+				*totalCmpBudget -= cmpUsed
+				peerCmpUsed[fj] += cmpUsed
+				if !matched {
+					continue
+				}
+				if eA > visitedDiag[dk] {
+					visitedDiag[dk] = eA
+				}
+
+				if sameFile {
+					var trimOK bool
+					sA, eA, sB, eB, trimOK = trimSameFileBoundaryOverlap(fA.tokens, sA, eA, sB, eB, minTokens)
+					if !trimOK {
+						continue
+					}
+				}
+
+				matchLen := eA - sA
 				if matchLen < minTokens {
 					continue
 				}
 
-				startLineA := int(fA.tokens[posA].line)
-				endLineA := int(fA.tokens[posA+matchLen-1].line)
-				if !hasAddedLineInRange(addedPrefix, startLineA, endLineA) {
+				startLineA := int(fA.tokens[sA].line)
+				endLineA := int(fA.tokens[eA-1].line)
+				if endLineA-startLineA+1 < minLines {
+					continue
+				}
+				if !hasAddedLineInRange(sortedAdded, startLineA, endLineA) {
 					continue
 				}
 
-				startLineB := int(fB.tokens[posB].line)
-				endLineB := int(fB.tokens[posB+matchLen-1].line)
+				startLineB := int(fB.tokens[sB].line)
+				endLineB := int(fB.tokens[eB-1].line)
+				if endLineB-startLineB+1 < minLines {
+					continue
+				}
 				if sameFile && rangesOverlap(startLineA, endLineA, startLineB, endLineB) {
 					continue
 				}
 
-				_, _, isExact, valid := validateCloneSpan(fA.tokens, fB.tokens, posA, posB, matchLen, minLines)
-				if !valid {
+				_, _, isExact, status := validateCloneSpan(fA.tokens, fB.tokens, sA, sB, matchLen, minLines)
+				if status == spanRejectDensityOrImport {
+					if tsA, teA, tsB, teB, okTrim := trimSpanToStructuralCore(fA.tokens, sA, eA, sB, eB); okTrim && teA-tsA >= minTokens {
+						tStartLineA := int(fA.tokens[tsA].line)
+						tEndLineA := int(fA.tokens[teA-1].line)
+						tStartLineB := int(fB.tokens[tsB].line)
+						tEndLineB := int(fB.tokens[teB-1].line)
+						if tEndLineA-tStartLineA+1 >= minLines &&
+							tEndLineB-tStartLineB+1 >= minLines &&
+							hasAddedLineInRange(sortedAdded, tStartLineA, tEndLineA) &&
+							(!sameFile || !rangesOverlap(tStartLineA, tEndLineA, tStartLineB, tEndLineB)) {
+							_, _, tExact, tStatus := validateCloneSpan(fA.tokens, fB.tokens, tsA, tsB, teA-tsA, minLines)
+							if tStatus == spanValid {
+								sA, eA, sB, eB = tsA, teA, tsB, teB
+								matchLen = teA - tsA
+								startLineA, endLineA = tStartLineA, tEndLineA
+								startLineB, endLineB = tStartLineB, tEndLineB
+								isExact = tExact
+								status = spanValid
+							}
+						}
+					}
+				}
+				if status != spanValid {
 					continue
 				}
 
@@ -1644,13 +2490,13 @@ func scanPartitionDiffDedup(
 
 				m := &rawCloneMatch{
 					fileA:      fi,
-					startTokA:  posA,
-					endTokA:    posA + matchLen,
+					startTokA:  sA,
+					endTokA:    eA,
 					startLineA: startLineA,
 					endLineA:   endLineA,
 					fileB:      fj,
-					startTokB:  posB,
-					endTokB:    posB + matchLen,
+					startTokB:  sB,
+					endTokB:    eB,
 					startLineB: startLineB,
 					endLineB:   endLineB,
 					tokenCount: matchLen,
@@ -1672,11 +2518,11 @@ func scanPartitionDiffDedup(
 					label = "Type-1 exact duplicate"
 				}
 				lineSpan := best.endLineA - best.startLineA + 1
-				summary := fmt.Sprintf(
+				summary := RedactSecretsInText(fmt.Sprintf(
 					"%s (%d lines, %d tokens) also at %s:%d-%d",
 					label, lineSpan, best.tokenCount, fB.path, best.startLineB, best.endLineB,
-				)
-				snippet := extractRedactedSnippet(fA.lines, best.startLineA, best.endLineA)
+				))
+				snippet := extractRedactedSnippetFromFile(fA, best.startLineA, best.endLineA)
 				findings = append(findings, PrescreenFinding{
 					Category: CategoryDedup,
 					RuleID:   ruleID,
@@ -1686,7 +2532,11 @@ func scanPartitionDiffDedup(
 					Summary:  summary,
 					Snippet:  snippet,
 				})
-				posA = best.endTokA
+				nextPos := best.endTokA
+				if nextPos <= posA {
+					nextPos = posA + 1
+				}
+				posA = nextPos
 				continue
 			}
 
@@ -1763,26 +2613,48 @@ func ScanRepoDedupClusters(repoRoot string, cfg DedupConfig) []CloneCluster {
 		return clusters
 	}
 
+	resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot)
+	if err != nil {
+		return clusters
+	}
+	rootHandle, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		return clusters
+	}
+	defer rootHandle.Close()
+
 	cfg = normalizeDedupConfig(cfg)
 	normExempt := NormalizeExemptPatterns(cfg.ExemptPatterns)
 	ignoreMatcher := gitutil.CompileBlockedStagedGlobs(cfg.IgnoreGlobs)
 
-	ti := newTokenInterner()
-	prodFiles, testFiles, _ := walkRepoSourceFiles(
-		repoRoot,
+	state := newDedupLoadState(false)
+	var prodFiles []tokenizedFile
+	var testFiles []tokenizedFile
+
+	// Avoid retaining lines across all 2,000 repo files; lazily read snippets only for winning clusters.
+	walkRepoSourceFilesStreaming(
+		rootHandle,
+		state,
 		normExempt,
 		ignoreMatcher,
 		true,
 		true,
-		nil,
-		ti,
+		false,
+		func(tf tokenizedFile) {
+			if tf.partition == PartitionTest {
+				testFiles = append(testFiles, tf)
+			} else {
+				prodFiles = append(prodFiles, tf)
+			}
+		},
 	)
 
-	if len(prodFiles) > 0 {
-		clusters = append(clusters, scanPartitionRepoClusters(prodFiles, PartitionProd, cfg.MinLines, cfg.MinTokens)...)
+	totalCmpBudget := dedupMaxTotalTokenCmp
+	if len(prodFiles) > 0 && totalCmpBudget > 0 {
+		clusters = append(clusters, scanPartitionRepoClusters(prodFiles, PartitionProd, cfg.MinLines, cfg.MinTokens, &totalCmpBudget)...)
 	}
-	if len(testFiles) > 0 {
-		clusters = append(clusters, scanPartitionRepoClusters(testFiles, PartitionTest, cfg.TestMinLines, cfg.MinTokens)...)
+	if len(testFiles) > 0 && totalCmpBudget > 0 {
+		clusters = append(clusters, scanPartitionRepoClusters(testFiles, PartitionTest, cfg.TestMinLines, cfg.MinTokens, &totalCmpBudget)...)
 	}
 
 	sort.Slice(clusters, func(i, j int) bool {
@@ -1803,11 +2675,35 @@ func ScanRepoDedupClusters(repoRoot string, cfg DedupConfig) []CloneCluster {
 	if len(clusters) > dedupMaxClusters {
 		clusters = clusters[:dedupMaxClusters]
 	}
+
+	// Lazily read redacted snippets strictly via os.Root only for winning <= 200 clusters.
+	lineCache := make(map[string][]string, len(clusters))
+	for i := range clusters {
+		if len(clusters[i].Occurrences) == 0 {
+			continue
+		}
+		occ := clusters[i].Occurrences[0]
+		lines, cached := lineCache[occ.Path]
+		if !cached {
+			if content, rerr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, occ.Path, occ.Path, dedupMaxFileBytes); rerr == nil && strings.IndexByte(content, 0) < 0 {
+				lines = strings.Split(normalizeLineEndings(content), "\n")
+			}
+			lineCache[occ.Path] = lines
+		}
+		clusters[i].Snippet = extractRedactedSnippet(lines, occ.StartLine, occ.EndLine)
+	}
+
 	return clusters
 }
 
-func scanPartitionRepoClusters(files []tokenizedFile, partition string, minLines, minTokens int) []CloneCluster {
-	if len(files) == 0 {
+func scanPartitionRepoClusters(
+	files []tokenizedFile,
+	partition string,
+	minLines int,
+	minTokens int,
+	totalCmpBudget *int,
+) []CloneCluster {
+	if len(files) == 0 || *totalCmpBudget <= 0 {
 		return nil
 	}
 	sort.Slice(files, func(i, j int) bool {
@@ -1815,7 +2711,7 @@ func scanPartitionRepoClusters(files []tokenizedFile, partition string, minLines
 	})
 
 	index := buildHashIndex(files, minTokens)
-	if len(index) == 0 {
+	if len(index.heads) == 0 {
 		return nil
 	}
 
@@ -1836,20 +2732,35 @@ func scanPartitionRepoClusters(files []tokenizedFile, partition string, minLines
 		return false
 	}
 
+	var scratchHashes []uint64
+	var scratchValid []bool
+	visitedDiag := make(map[dedupDiagKey]int, 256)
+	peerCmpUsed := make(map[int]int, 32)
+
 	for fi := range files {
-		if len(clusters) >= dedupMaxClusters {
+		if len(clusters) >= dedupMaxClusters || *totalCmpBudget <= 0 {
 			break
 		}
 		fA := &files[fi]
+		if len(fA.tokens) < minTokens {
+			continue
+		}
+		computeRollingHashesInto(fA.tokens, minTokens, &scratchHashes, &scratchValid)
+		if len(scratchHashes) == 0 {
+			continue
+		}
+
+		clear(visitedDiag)
+		clear(peerCmpUsed)
 		cmpBudget := dedupMaxTokenCmpPerFile
 
-		for posA := 0; posA < len(fA.hashes) && len(clusters) < dedupMaxClusters && cmpBudget > 0; {
-			if !fA.hashValid[posA] {
+		for posA := 0; posA < len(scratchHashes) && len(clusters) < dedupMaxClusters && cmpBudget > 0 && *totalCmpBudget > 0; {
+			if !scratchValid[posA] {
 				posA++
 				continue
 			}
-			bucket := index[fA.hashes[posA]]
-			if len(bucket) < 2 {
+			head, ok := index.heads[scratchHashes[posA]]
+			if !ok || head.count < 2 {
 				posA++
 				continue
 			}
@@ -1857,62 +2768,117 @@ func scanPartitionRepoClusters(files []tokenizedFile, partition string, minLines
 			// Collect all forward (canonically ordered) maximal matches at posA.
 			type peerMatch struct {
 				fileIdx    int
-				startLine  int
-				endLine    int
+				startTokA  int
+				endTokA    int
+				startLineA int
+				endLineA   int
+				startLineB int
+				endLineB   int
 				tokenCount int
 				isExact    bool
 			}
 			var peers []peerMatch
-			bestLen := 0
-			allExact := true
 
-			for _, cand := range bucket {
-				if cmpBudget <= 0 {
+			for eIdx := head.head; eIdx != -1; eIdx = index.entries[eIdx].next {
+				if cmpBudget <= 0 || *totalCmpBudget <= 0 {
 					break
 				}
-				fj := cand.fileIdx
-				posB := cand.tokIdx
+				cand := index.entries[eIdx]
+				fj := int(cand.fileIdx)
+				posB := int(cand.tokIdx)
 				if fj < fi || (fj == fi && posB <= posA) {
 					continue
 				}
-				fB := &files[fj]
-				if posA > 0 && posB > 0 && fA.tokens[posA-1].normID == fB.tokens[posB-1].normID {
+				if peerCmpUsed[fj] >= dedupMaxTokenCmpPerPeer {
 					continue
 				}
 
-				matchLen, cmpUsed := verifyAndExtend(fA.tokens, fB.tokens, posA, posB, minTokens, fi == fj)
+				dk := dedupDiagKey{peerFileIdx: int32(fj), delta: int32(posB - posA)}
+				if posA < visitedDiag[dk] {
+					continue
+				}
+
+				sameFile := fi == fj
+				fB := &files[fj]
+				sA, eA, sB, eB, cmpUsed, matched := verifyAndExtendBidirectional(fA.tokens, fB.tokens, posA, posB, minTokens, sameFile)
 				cmpBudget -= cmpUsed
+				*totalCmpBudget -= cmpUsed
+				peerCmpUsed[fj] += cmpUsed
+				if !matched {
+					continue
+				}
+				if eA > visitedDiag[dk] {
+					visitedDiag[dk] = eA
+				}
+
+				if sameFile {
+					var trimOK bool
+					sA, eA, sB, eB, trimOK = trimSameFileBoundaryOverlap(fA.tokens, sA, eA, sB, eB, minTokens)
+					if !trimOK {
+						continue
+					}
+				}
+
+				matchLen := eA - sA
 				if matchLen < minTokens {
 					continue
 				}
-				startLineA := int(fA.tokens[posA].line)
-				endLineA := int(fA.tokens[posA+matchLen-1].line)
-				startLineB := int(fB.tokens[posB].line)
-				endLineB := int(fB.tokens[posB+matchLen-1].line)
-				if fi == fj && rangesOverlap(startLineA, endLineA, startLineB, endLineB) {
+
+				startLineA := int(fA.tokens[sA].line)
+				endLineA := int(fA.tokens[eA-1].line)
+				if endLineA-startLineA+1 < minLines {
+					continue
+				}
+				startLineB := int(fB.tokens[sB].line)
+				endLineB := int(fB.tokens[eB-1].line)
+				if endLineB-startLineB+1 < minLines {
+					continue
+				}
+				if sameFile && rangesOverlap(startLineA, endLineA, startLineB, endLineB) {
 					continue
 				}
 				if isCovered(fi, startLineA, endLineA) && isCovered(fj, startLineB, endLineB) {
 					continue
 				}
-				_, _, isExact, valid := validateCloneSpan(fA.tokens, fB.tokens, posA, posB, matchLen, minLines)
-				if !valid {
+
+				_, _, isExact, status := validateCloneSpan(fA.tokens, fB.tokens, sA, sB, matchLen, minLines)
+				if status == spanRejectDensityOrImport {
+					if tsA, teA, tsB, teB, okTrim := trimSpanToStructuralCore(fA.tokens, sA, eA, sB, eB); okTrim && teA-tsA >= minTokens {
+						tStartLineA := int(fA.tokens[tsA].line)
+						tEndLineA := int(fA.tokens[teA-1].line)
+						tStartLineB := int(fB.tokens[tsB].line)
+						tEndLineB := int(fB.tokens[teB-1].line)
+						if tEndLineA-tStartLineA+1 >= minLines &&
+							tEndLineB-tStartLineB+1 >= minLines &&
+							(!sameFile || !rangesOverlap(tStartLineA, tEndLineA, tStartLineB, tEndLineB)) &&
+							!(isCovered(fi, tStartLineA, tEndLineA) && isCovered(fj, tStartLineB, tEndLineB)) {
+							_, _, tExact, tStatus := validateCloneSpan(fA.tokens, fB.tokens, tsA, tsB, teA-tsA, minLines)
+							if tStatus == spanValid {
+								sA, eA, sB, eB = tsA, teA, tsB, teB
+								matchLen = teA - tsA
+								startLineA, endLineA = tStartLineA, tEndLineA
+								startLineB, endLineB = tStartLineB, tEndLineB
+								isExact = tExact
+								status = spanValid
+							}
+						}
+					}
+				}
+				if status != spanValid {
 					continue
 				}
 
 				peers = append(peers, peerMatch{
 					fileIdx:    fj,
-					startLine:  startLineB,
-					endLine:    endLineB,
+					startTokA:  sA,
+					endTokA:    eA,
+					startLineA: startLineA,
+					endLineA:   endLineA,
+					startLineB: startLineB,
+					endLineB:   endLineB,
 					tokenCount: matchLen,
 					isExact:    isExact,
 				})
-				if matchLen > bestLen {
-					bestLen = matchLen
-				}
-				if !isExact {
-					allExact = false
-				}
 			}
 
 			if len(peers) == 0 {
@@ -1920,22 +2886,34 @@ func scanPartitionRepoClusters(files []tokenizedFile, partition string, minLines
 				continue
 			}
 
-			startLineA := int(fA.tokens[posA].line)
-			endLineA := int(fA.tokens[posA+bestLen-1].line)
-			occs := make([]CloneOccurrence, 0, 1+len(peers))
-			occs = append(occs, CloneOccurrence{
-				Path:       fA.path,
-				StartLine:  startLineA,
-				EndLine:    endLineA,
-				TokenCount: bestLen,
+			// Sort peers in canonical priority order (longer -> exact -> canonical path/line)
+			// and deduplicate overlapping peers BEFORE computing bestLen and allExact.
+			sort.Slice(peers, func(i, j int) bool {
+				if peers[i].tokenCount != peers[j].tokenCount {
+					return peers[i].tokenCount > peers[j].tokenCount
+				}
+				if peers[i].isExact != peers[j].isExact {
+					return peers[i].isExact
+				}
+				pi, pj := files[peers[i].fileIdx].path, files[peers[j].fileIdx].path
+				if pi != pj {
+					return pi < pj
+				}
+				if peers[i].startLineB != peers[j].startLineB {
+					return peers[i].startLineB < peers[j].startLineB
+				}
+				return peers[i].endLineB < peers[j].endLineB
 			})
-			covered[fi] = append(covered[fi], lineRange{start: startLineA, end: endLineA})
 
+			anchor := peers[0]
+			keptPeers := make([]peerMatch, 0, len(peers))
 			for _, peer := range peers {
-				fB := &files[peer.fileIdx]
+				if peer.fileIdx == fi && rangesOverlapSignificantly(anchor.startLineA, anchor.endLineA, peer.startLineB, peer.endLineB) {
+					continue
+				}
 				dupOcc := false
-				for _, existing := range occs {
-					if existing.Path == fB.path && rangesOverlapSignificantly(existing.StartLine, existing.EndLine, peer.startLine, peer.endLine) {
+				for _, prev := range keptPeers {
+					if prev.fileIdx == peer.fileIdx && rangesOverlapSignificantly(prev.startLineB, prev.endLineB, peer.startLineB, peer.endLineB) {
 						dupOcc = true
 						break
 					}
@@ -1943,40 +2921,81 @@ func scanPartitionRepoClusters(files []tokenizedFile, partition string, minLines
 				if dupOcc {
 					continue
 				}
+				keptPeers = append(keptPeers, peer)
+			}
+
+			if len(keptPeers) == 0 {
+				posA++
+				continue
+			}
+
+			bestLen := keptPeers[0].tokenCount
+			allExact := true
+			for _, peer := range keptPeers {
+				if peer.tokenCount > bestLen {
+					bestLen = peer.tokenCount
+				}
+				if !peer.isExact {
+					allExact = false
+				}
+			}
+
+			startLineA := anchor.startLineA
+			endLineA := anchor.endLineA
+			occs := make([]CloneOccurrence, 0, 1+len(keptPeers))
+			occs = append(occs, CloneOccurrence{
+				Path:       fA.path,
+				StartLine:  startLineA,
+				EndLine:    endLineA,
+				TokenCount: bestLen,
+			})
+			for _, peer := range keptPeers {
+				fB := &files[peer.fileIdx]
 				occs = append(occs, CloneOccurrence{
 					Path:       fB.path,
-					StartLine:  peer.startLine,
-					EndLine:    peer.endLine,
+					StartLine:  peer.startLineB,
+					EndLine:    peer.endLineB,
 					TokenCount: peer.tokenCount,
 				})
-				covered[peer.fileIdx] = append(covered[peer.fileIdx], lineRange{start: peer.startLine, end: peer.endLine})
 			}
 
-			if len(occs) >= 2 {
-				sort.Slice(occs, func(i, j int) bool {
-					if occs[i].Path != occs[j].Path {
-						return occs[i].Path < occs[j].Path
-					}
-					if occs[i].StartLine != occs[j].StartLine {
-						return occs[i].StartLine < occs[j].StartLine
-					}
-					return occs[i].EndLine < occs[j].EndLine
-				})
-				cloneType := CloneType2Normalized
-				if allExact {
-					cloneType = CloneType1Exact
+			if len(occs) < 2 {
+				posA++
+				continue
+			}
+
+			covered[fi] = append(covered[fi], lineRange{start: startLineA, end: endLineA})
+			for _, peer := range keptPeers {
+				covered[peer.fileIdx] = append(covered[peer.fileIdx], lineRange{start: peer.startLineB, end: peer.endLineB})
+			}
+
+			sort.Slice(occs, func(i, j int) bool {
+				if occs[i].Path != occs[j].Path {
+					return occs[i].Path < occs[j].Path
 				}
-				clusters = append(clusters, CloneCluster{
-					CloneType:   cloneType,
-					Partition:   partition,
-					TokenCount:  bestLen,
-					LineCount:   endLineA - startLineA + 1,
-					Occurrences: occs,
-					Snippet:     extractRedactedSnippet(fA.lines, startLineA, endLineA),
-				})
-			}
+				if occs[i].StartLine != occs[j].StartLine {
+					return occs[i].StartLine < occs[j].StartLine
+				}
+				return occs[i].EndLine < occs[j].EndLine
+			})
 
-			posA += bestLen
+			cloneType := CloneType2Normalized
+			if allExact {
+				cloneType = CloneType1Exact
+			}
+			clusters = append(clusters, CloneCluster{
+				CloneType:   cloneType,
+				Partition:   partition,
+				TokenCount:  bestLen,
+				LineCount:   endLineA - startLineA + 1,
+				Occurrences: occs,
+			})
+
+			nextPos := anchor.endTokA
+			if nextPos <= posA {
+				nextPos = posA + 1
+			}
+			posA = nextPos
 		}
 	}
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/delivery"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 func (a *App) newCheckDeliveryCommand() *cobra.Command {
@@ -64,7 +65,7 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 
 			rows := make([][3]string, 0, len(report.Checks)+2)
 			for _, c := range report.Checks {
-				rows = append(rows, [3]string{c.Status, c.Name, c.Detail})
+				rows = append(rows, [3]string{c.Status, c.Name, prescreens.RedactSecretsInText(c.Detail)})
 			}
 			rows = append(rows,
 				[3]string{"INFO", "branch", fmt.Sprintf("%s (%s mode)", report.Branch, report.Mode)},

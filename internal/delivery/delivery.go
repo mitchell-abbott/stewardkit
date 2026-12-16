@@ -198,10 +198,14 @@ func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 	copy(dirtyFiles, r.DirtyFiles)
 
 	outChecks := make([]checks.CheckResult, len(r.Checks))
-	copy(outChecks, r.Checks)
+	for i, c := range r.Checks {
+		c.Detail = prescreens.RedactSecretsInText(c.Detail)
+		outChecks[i] = c
+	}
 
 	findings := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
 	for i, pf := range r.PrescreenFindings {
+		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
 		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
 		findings[i] = pf
 	}

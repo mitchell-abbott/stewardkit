@@ -69,8 +69,15 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 				return a.emitError("check-bar", err, asJSON)
 			}
 
+			redactedChecks := make([]checks.CheckResult, len(report.Checks))
+			for i, c := range report.Checks {
+				c.Detail = prescreens.RedactSecretsInText(c.Detail)
+				redactedChecks[i] = c
+			}
+
 			redactedFindings := make([]prescreens.PrescreenFinding, len(report.PrescreenFindings))
 			for i, pf := range report.PrescreenFindings {
+				pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
 				pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
 				redactedFindings[i] = pf
 			}
@@ -82,7 +89,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 					Repo:                report.RepoRoot,
 					BaseRef:             report.BaseRef,
 					AllowProtected:      report.AllowProtected,
-					Checks:              report.Checks,
+					Checks:              redactedChecks,
 					ProtectedViolations: report.ProtectedViolations,
 					DocReaders:          report.DocReaders,
 					FigureViolations:    report.FigureViolations,
@@ -106,7 +113,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 					len(redactedFindings)+
 					len(report.ParseErrors),
 			)
-			for _, c := range report.Checks {
+			for _, c := range redactedChecks {
 				rows = append(rows, [3]string{c.Status, c.Name, c.Detail})
 			}
 			protRowStatus := checks.StatusFail
@@ -134,7 +141,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 				rows = append(rows, [3]string{
 					pf.Severity,
 					"prescreen:" + pf.Category,
-					fmt.Sprintf("%s [%s] %s (%s)", pf.Location(), pf.RuleID, pf.Summary, pf.Snippet),
+					fmt.Sprintf("%s [%s] %s (%s)", prescreens.RedactSecretsInText(pf.Location()), pf.RuleID, pf.Summary, pf.Snippet),
 				})
 			}
 			for _, errMsg := range report.ParseErrors {
@@ -151,7 +158,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against for protected_files (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
-	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen).")
+	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen, dedup_prescreen).")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output check-bar results as JSON.")
 	return cmd

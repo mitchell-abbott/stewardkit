@@ -652,14 +652,16 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 				if pf.Line != nil {
 					loc = fmt.Sprintf("%s:%d", pf.Path, *pf.Line)
 				}
+				safeLoc := prescreens.RedactSecretsInText(loc)
+				safeSummary := prescreens.RedactSecretsInText(pf.Summary)
 				safeSnippet := prescreens.RedactSecretsInText(pf.Snippet)
 				lines = append(lines, fmt.Sprintf(
 					"| %s | %s | %s | %s | %s | %s |",
 					escapeMDCell(pf.Severity),
 					escapeMDCell(renderInlineCode(pf.Category)),
 					escapeMDCell(renderInlineCode(pf.RuleID)),
-					escapeMDCell(renderInlineCode(loc)),
-					escapeMDCell(pf.Summary),
+					escapeMDCell(renderInlineCode(safeLoc)),
+					escapeMDCell(safeSummary),
 					escapeMDCell(renderInlineCode(safeSnippet)),
 				))
 			}
@@ -1365,14 +1367,16 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 				if pf.Line != nil {
 					loc = fmt.Sprintf("%s:%d", pf.Path, *pf.Line)
 				}
+				safeLoc := prescreens.RedactSecretsInText(loc)
+				safeSummary := prescreens.RedactSecretsInText(pf.Summary)
 				safeSnippet := prescreens.RedactSecretsInText(pf.Snippet)
 				lines = append(lines, fmt.Sprintf(
 					"| %s | %s | %s | %s | %s | %s |",
 					escapeMDCell(pf.Severity),
 					escapeMDCell(renderInlineCode(pf.Category)),
 					escapeMDCell(renderInlineCode(pf.RuleID)),
-					escapeMDCell(renderInlineCode(loc)),
-					escapeMDCell(pf.Summary),
+					escapeMDCell(renderInlineCode(safeLoc)),
+					escapeMDCell(safeSummary),
 					escapeMDCell(renderInlineCode(safeSnippet)),
 				))
 			}

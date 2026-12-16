@@ -90,7 +90,7 @@ func (r *CheckBarReport) ToDict() map[string]any {
 		checksOut = append(checksOut, map[string]any{
 			"name":   c.Name,
 			"status": c.Status,
-			"detail": c.Detail,
+			"detail": prescreens.RedactSecretsInText(c.Detail),
 		})
 	}
 

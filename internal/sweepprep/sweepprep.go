@@ -326,6 +326,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 
 	psOut := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
 	for i, pf := range r.PrescreenFindings {
+		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
 		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
 		psOut[i] = pf
 	}

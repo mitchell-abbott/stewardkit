@@ -1791,4 +1791,40 @@ func TestCheckDeliveryDedupPrescreenAdvisoryNonBlocking(t *testing.T) {
 	if _, exists := checksByName(noPsRep.Checks)["dedup_prescreen"]; exists {
 		t.Errorf("dedup_prescreen must be omitted when NoPrescreens=true")
 	}
+
+	// 3. ToJSONPayload and ToDict redact secrets in Checks[].Detail and PrescreenFindings[].Summary.
+	t.Run("to_json_payload_and_dict_redact_secret_in_detail_and_summary", func(t *testing.T) {
+		tok := "ghp_" + strings.Repeat("D3lIv5eC", 4) + "WXYZ"
+		line := 9
+		synthetic := &DeliveryCheckReport{
+			OK:   true,
+			Mode: "project",
+			Checks: []checks.CheckResult{{
+				Name:   "dedup_prescreen",
+				Status: checks.StatusWarn,
+				Detail: "1 advisory duplication warning(s) (e.g., src/peer_" + tok + ".py:9 [dedup_type1_exact])",
+			}},
+			PrescreenFindings: []prescreens.PrescreenFinding{{
+				Category: prescreens.CategoryDedup,
+				RuleID:   prescreens.DedupRuleType1Exact,
+				Severity: prescreens.SeverityWarn,
+				Path:     "src/clone.py",
+				Line:     &line,
+				Summary:  "Type-1 exact duplicate also at src/peer_" + tok + ".py:9-20",
+				Snippet:  `tok = "` + tok + `"`,
+			}},
+		}
+		payload := synthetic.ToJSONPayload()
+		if strings.Contains(payload.Checks[0].Detail, tok) {
+			t.Fatalf("ToJSONPayload leaked secret in check detail: %q", payload.Checks[0].Detail)
+		}
+		if strings.Contains(payload.PrescreenFindings[0].Summary, tok) {
+			t.Fatalf("ToJSONPayload leaked secret in finding summary: %q", payload.PrescreenFindings[0].Summary)
+		}
+		dict := synthetic.ToDict()
+		dictChecks := dict["checks"].([]map[string]any)
+		if det, _ := dictChecks[0]["detail"].(string); strings.Contains(det, tok) {
+			t.Fatalf("ToDict leaked secret in check detail: %q", det)
+		}
+	})
 }
