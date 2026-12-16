@@ -1045,8 +1045,8 @@ func TestRunnerOptionsAndJSONContract(t *testing.T) {
 		ChangedPaths:        []string{"src/loader.py"},
 		EnablePerfPrescreen: Bool(false),
 	})
-	if len(rep.Checks) != 3 {
-		t.Fatalf("expected 3 checks, got %d", len(rep.Checks))
+	if len(rep.Checks) != 4 {
+		t.Fatalf("expected 4 checks, got %d", len(rep.Checks))
 	}
 	if rep.Checks[0].Name != "secret_scan" || rep.Checks[0].Status != checks.StatusFail {
 		t.Fatalf("expected secret_scan FAIL, got %+v", rep.Checks[0])
@@ -1062,8 +1062,12 @@ func TestRunnerOptionsAndJSONContract(t *testing.T) {
 		rep.Checks[2].Detail != "skipped (bar.performance_audit = false)" {
 		t.Fatalf("unexpected perf_prescreen check: %+v", rep.Checks[2])
 	}
-	if len(rep.PerfFindings) != 0 || len(rep.SecretFindings) != 1 {
-		t.Fatalf("unexpected finding counts: secret=%d perf=%d", len(rep.SecretFindings), len(rep.PerfFindings))
+	if rep.Checks[3].Name != "dedup_prescreen" || rep.Checks[3].Status != checks.StatusPass ||
+		rep.Checks[3].Detail != "0 advisory duplication warnings" {
+		t.Fatalf("unexpected dedup_prescreen check: %+v", rep.Checks[3])
+	}
+	if len(rep.PerfFindings) != 0 || len(rep.DedupFindings) != 0 || len(rep.SecretFindings) != 1 {
+		t.Fatalf("unexpected finding counts: secret=%d perf=%d dedup=%d", len(rep.SecretFindings), len(rep.PerfFindings), len(rep.DedupFindings))
 	}
 
 	// 2. 0 changed Python files detail string matches Python 1:1.
@@ -1091,6 +1095,7 @@ func TestRunnerOptionsAndJSONContract(t *testing.T) {
 		`"secret_findings":[]`,
 		`"compat_findings":[]`,
 		`"perf_findings":[]`,
+		`"dedup_findings":[]`,
 		`"checks":[]`,
 	} {
 		if !strings.Contains(jsonStr, wantSub) {
@@ -1116,6 +1121,28 @@ func TestRunnerOptionsAndJSONContract(t *testing.T) {
 	if strings.Contains(snipStr, secretTok) || !strings.Contains(snipStr, "ghp_***REDACTED***") {
 		t.Fatalf("ToDict failed defense-in-depth redaction: %q", snipStr)
 	}
+
+	// 5. secret_scan and python_compat check details redact secrets embedded in filenames.
+	t.Run("secret_in_filename_redacted_in_secret_and_compat_check_details", func(t *testing.T) {
+		secDir := t.TempDir()
+		writeTestFile(t, filepath.Join(secDir, "pyproject.toml"), "[project]\nrequires-python = \">=3.11\"\n")
+		secretPyRel := "src/leak_" + secretTok + ".py"
+		secretPySrc := "msg = f\"{\\\"nested\\\"}\"\nTOKEN = \"" + secretTok + "\"\n"
+		writeTestFile(t, filepath.Join(secDir, filepath.FromSlash(secretPyRel)), secretPySrc)
+		secDiff := buildAddedDiff(secretPyRel, secretPySrc)
+
+		rep := RunStaticPrescreens(secDir, Options{
+			DiffText:             secDiff,
+			ChangedPaths:         []string{secretPyRel},
+			EnablePerfPrescreen:  Bool(false),
+			EnableDedupPrescreen: Bool(false),
+		})
+		for _, chk := range rep.Checks {
+			if strings.Contains(chk.Detail, secretTok) {
+				t.Fatalf("check %q leaked secret-in-filename in Detail: %q", chk.Name, chk.Detail)
+			}
+		}
+	})
 }
 
 func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {

@@ -481,6 +481,120 @@ func TestCLITerminalSanitizationAndUTF8TableAlignment(t *testing.T) {
 			t.Errorf("user-config path --json did not preserve raw token %q in path: %q", tok, gotRawPath)
 		}
 	}
+
+	// Verify --no-prescreens help lists all 4 pre-screens on check-bar and sweep-prep.
+	t.Run("no_prescreens_help_lists_all_four_prescreens", func(t *testing.T) {
+		wantHelp := "(secret_scan, python_compat, perf_prescreen, dedup_prescreen)"
+		for _, sub := range []string{"check-bar", "sweep-prep"} {
+			code, out, errOut := runCLI(t, nil, sub, "--help")
+			if code != 0 {
+				t.Fatalf("%s --help failed (code=%d): %s", sub, code, errOut)
+			}
+			if !strings.Contains(out, wantHelp) {
+				t.Errorf("%s --help missing %q:\n%s", sub, wantHelp, out)
+			}
+		}
+	})
+
+	// Verify check-bar and check-delivery CLI JSON and table outputs redact secrets embedded in filenames.
+	t.Run("secret_in_filename_redacted_in_check_bar_and_check_delivery_cli", func(t *testing.T) {
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		repoDir := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(homeDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initGitFixture(t, repoDir, "main")
+
+		tok := "ghp_" + strings.Repeat("C1iS3cR", 5) + "XYZ9"
+		helperSrc := `package calc
+
+func ComputeInvoiceTotal(prices []int, discountPct int, taxRate int) int {
+	subtotal := 0
+	for _, price := range prices {
+		if price > 0 {
+			subtotal += price
+		}
+	}
+	if discountPct > 0 && discountPct < 100 {
+		subtotal = subtotal - (subtotal*discountPct)/100
+	}
+	tax := (subtotal * taxRate) / 100
+	return subtotal + tax
+}
+`
+		peerFile := filepath.Join(repoDir, "pkg", "peer_"+tok+".go")
+		if err := os.MkdirAll(filepath.Dir(peerFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(peerFile, []byte(helperSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitFixture(t, repoDir, "add", "-A")
+		runGitFixture(t, repoDir, "commit", "-m", "add peer")
+
+		runGitFixture(t, repoDir, "checkout", "-b", "feat/sec-file")
+		addedFile := filepath.Join(repoDir, "pkg", "added_"+tok+".go")
+		if err := os.WriteFile(addedFile, []byte(helperSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitFixture(t, repoDir, "add", "-A")
+		runGitFixture(t, repoDir, "commit", "-m", "add clone")
+
+		// 1. check-bar table output must redact secret from check detail, location, and summary.
+		code, cbTable, errOut := runCLI(t, nil, "check-bar", repoDir, "--home", homeDir)
+		if code != 0 {
+			t.Fatalf("check-bar table failed (code=%d): %s\n%s", code, errOut, cbTable)
+		}
+		if strings.Contains(cbTable, tok) {
+			t.Fatalf("check-bar table leaked secret-in-filename:\n%s", cbTable)
+		}
+		if !strings.Contains(cbTable, "dedup_prescreen") {
+			t.Fatalf("expected dedup_prescreen row in check-bar table:\n%s", cbTable)
+		}
+
+		// 2. check-bar --json must redact secret from checks[].detail and prescreen_findings[].summary.
+		code, cbJSON, errOut := runCLI(t, nil, "check-bar", repoDir, "--home", homeDir, "--json")
+		if code != 0 {
+			t.Fatalf("check-bar --json failed (code=%d): %s\n%s", code, errOut, cbJSON)
+		}
+		var cbPayload struct {
+			Checks []struct {
+				Name   string `json:"name"`
+				Detail string `json:"detail"`
+			} `json:"checks"`
+			PrescreenFindings []struct {
+				Category string `json:"category"`
+				Summary  string `json:"summary"`
+				Snippet  string `json:"snippet"`
+			} `json:"prescreen_findings"`
+		}
+		if err := json.Unmarshal([]byte(cbJSON), &cbPayload); err != nil {
+			t.Fatalf("unmarshal check-bar --json: %v\n%s", err, cbJSON)
+		}
+		for _, c := range cbPayload.Checks {
+			if strings.Contains(c.Detail, tok) {
+				t.Fatalf("check-bar --json leaked secret in check %q detail: %q", c.Name, c.Detail)
+			}
+		}
+		for _, pf := range cbPayload.PrescreenFindings {
+			if strings.Contains(pf.Summary, tok) || strings.Contains(pf.Snippet, tok) {
+				t.Fatalf("check-bar --json leaked secret in finding summary/snippet: %+v", pf)
+			}
+		}
+
+		// 3. check-delivery table output must redact secret from check detail.
+		_, cdTable, _ := runCLI(t, nil, "check-delivery", repoDir, "--skip-ci", "--home", homeDir)
+		if strings.Contains(cdTable, tok) {
+			t.Fatalf("check-delivery table leaked secret-in-filename:\n%s", cdTable)
+		}
+		if !strings.Contains(cdTable, "dedup_prescreen") {
+			t.Fatalf("expected dedup_prescreen row in check-delivery table:\n%s", cdTable)
+		}
+	})
 }
 
 func findRepoRoot(t *testing.T) string {

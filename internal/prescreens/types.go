@@ -7,6 +7,9 @@
 //  3. perf_prescreen (advisory WARN): linear-time nested-quantifier regex scanner,
 //     unbounded whole-file read check, pure-Go Python hot-loop / async-blocking-IO
 //     analyzer, plus extension/path-scoped rules from internal/perfspecs.
+//  4. dedup_prescreen (advisory WARN): pure-Go linear-time Type-1/Type-2 structural
+//     duplication scanner (diff-vs-diff, same-file, and diff-vs-repo) across prod
+//     and test partitions.
 package prescreens
 
 import (
@@ -16,11 +19,12 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 )
 
-// Canonical prescreen finding categories matching Python `stewardkit.prescreens`.
+// Canonical prescreen finding categories.
 const (
 	CategorySecret       = "secret"
 	CategoryPythonCompat = "python_compat"
 	CategoryPerformance  = "performance"
+	CategoryDedup        = "dedup"
 )
 
 // Canonical prescreen severities.
@@ -65,17 +69,18 @@ type PrescreenFinding struct {
 	Snippet  string `json:"snippet"`
 }
 
-// MarshalJSON applies mandatory defense-in-depth secret redaction to Snippet so
+// MarshalJSON applies mandatory defense-in-depth secret redaction to Summary and Snippet so
 // direct json.Marshal callers cannot leak unredacted secrets when bypassing ToDict().
 func (f PrescreenFinding) MarshalJSON() ([]byte, error) {
 	type prescreenFindingAlias PrescreenFinding
 	out := prescreenFindingAlias(f)
+	out.Summary = RedactSecretsInText(out.Summary)
 	out.Snippet = RedactSecretsInText(out.Snippet)
 	return json.Marshal(out)
 }
 
 // ToDict returns a JSON-compatible map matching Python `_serialize_prescreen_finding` 1:1,
-// applying mandatory defense-in-depth secret redaction to the snippet.
+// applying mandatory defense-in-depth secret redaction to summary and snippet.
 func (f PrescreenFinding) ToDict() map[string]any {
 	var lineVal any
 	if f.Line != nil {
@@ -87,7 +92,7 @@ func (f PrescreenFinding) ToDict() map[string]any {
 		"severity": f.Severity,
 		"path":     f.Path,
 		"line":     lineVal,
-		"summary":  f.Summary,
+		"summary":  RedactSecretsInText(f.Summary),
 		"snippet":  RedactSecretsInText(f.Snippet),
 	}
 }
@@ -107,6 +112,7 @@ type PrescreenReport struct {
 	SecretFindings   []PrescreenFinding   `json:"secret_findings"`
 	CompatFindings   []PrescreenFinding   `json:"compat_findings"`
 	PerfFindings     []PrescreenFinding   `json:"perf_findings"`
+	DedupFindings    []PrescreenFinding   `json:"dedup_findings"`
 	Checks           []checks.CheckResult `json:"checks"`
 	PythonMinVersion *PythonVersion       `json:"python_min_version,omitempty"`
 }
@@ -126,7 +132,7 @@ func (r PrescreenReport) ToDict() map[string]any {
 		checksOut = append(checksOut, map[string]any{
 			"name":   c.Name,
 			"status": c.Status,
-			"detail": c.Detail,
+			"detail": RedactSecretsInText(c.Detail),
 		})
 	}
 	res := map[string]any{
@@ -134,6 +140,7 @@ func (r PrescreenReport) ToDict() map[string]any {
 		"secret_findings": serializeFindings(r.SecretFindings),
 		"compat_findings": serializeFindings(r.CompatFindings),
 		"perf_findings":   serializeFindings(r.PerfFindings),
+		"dedup_findings":  serializeFindings(r.DedupFindings),
 		"checks":          checksOut,
 	}
 	if r.PythonMinVersion != nil {
