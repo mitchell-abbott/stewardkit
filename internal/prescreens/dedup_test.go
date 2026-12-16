@@ -835,7 +835,7 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 	}
 
 	// 4. Secret-in-filename defense-in-depth redaction across Summary, Detail, MarshalJSON, ToDict, and CloneCluster.MarshalJSON.
-	t.Run("secret_in_filename_redacted_in_summary_detail_and_cluster_json", func(t *testing.T) {
+	t.Run("secret_filename_redaction", func(t *testing.T) {
 		secRepo := t.TempDir()
 		secretPeer := "internal/auth/peer_" + fakeToken + ".go"
 		secretAdded := "internal/auth/added_" + fakeToken + ".go"
@@ -861,12 +861,12 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 			t.Fatalf("advisoryPrescreenCheck leaked secret-in-filename in Detail: %q", secRep.Checks[3].Detail)
 		}
 
-		// Direct MarshalJSON and ToDict defense-in-depth on unredacted Summary/Detail/Snippet.
+		// Direct MarshalJSON and ToDict defense-in-depth on unredacted Path/Summary/Detail/Snippet.
 		rawFinding := PrescreenFinding{
 			Category: CategoryDedup,
 			RuleID:   DedupRuleType1Exact,
 			Severity: SeverityWarn,
-			Path:     "internal/auth/a.go",
+			Path:     secretAdded,
 			Line:     intPtr(3),
 			Summary:  "duplicate at " + secretPeer + ":3-15",
 			Snippet:  `token := "` + fakeToken + `"`,
@@ -876,9 +876,12 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 			t.Fatalf("json.Marshal(rawFinding): %v", err)
 		}
 		if strings.Contains(string(fBytes), fakeToken) {
-			t.Fatalf("PrescreenFinding.MarshalJSON leaked secret in Summary/Snippet: %s", string(fBytes))
+			t.Fatalf("PrescreenFinding.MarshalJSON leaked secret in Path/Summary/Snippet: %s", string(fBytes))
 		}
 		fDict := rawFinding.ToDict()
+		if pathStr, _ := fDict["path"].(string); strings.Contains(pathStr, fakeToken) {
+			t.Fatalf("PrescreenFinding.ToDict leaked secret in path: %q", pathStr)
+		}
 		if sumStr, _ := fDict["summary"].(string); strings.Contains(sumStr, fakeToken) {
 			t.Fatalf("PrescreenFinding.ToDict leaked secret in summary: %q", sumStr)
 		}
@@ -907,8 +910,8 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 			TokenCount: 60,
 			LineCount:  12,
 			Occurrences: []CloneOccurrence{
-				{Path: "a.go", StartLine: 1, EndLine: 12, TokenCount: 60},
-				{Path: "b.go", StartLine: 1, EndLine: 12, TokenCount: 60},
+				{Path: secretPeer, StartLine: 1, EndLine: 12, TokenCount: 60},
+				{Path: secretAdded, StartLine: 1, EndLine: 12, TokenCount: 60},
 			},
 			Snippet: `secret := "` + fakeToken + `"`,
 		}
@@ -917,7 +920,140 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 			t.Fatalf("json.Marshal(rawCluster): %v", err)
 		}
 		if strings.Contains(string(cBytes), fakeToken) {
-			t.Fatalf("CloneCluster.MarshalJSON leaked secret in Snippet: %s", string(cBytes))
+			t.Fatalf("CloneCluster.MarshalJSON leaked secret in Occurrence.Path or Snippet: %s", string(cBytes))
+		}
+		// Ensure MarshalJSON did not mutate caller's original Occurrences slice.
+		if rawCluster.Occurrences[0].Path != secretPeer {
+			t.Fatalf("CloneCluster.MarshalJSON mutated caller Occurrences slice")
+		}
+	})
+
+	// 5. Round 2 S3-R1-6: CompactSnippet and extractRedactedSnippet redact secrets straddling byte 197 and 3-line PEM blocks.
+	t.Run("snippet_redacts_straddling_token_and_multiline_pem", func(t *testing.T) {
+		straddleLine := strings.Repeat("x", 190) + " " + fakeToken + " tail"
+		gotStraddle := extractRedactedSnippet([]string{straddleLine}, 1, 1)
+		if strings.Contains(gotStraddle, fakeToken) || strings.Contains(gotStraddle, "D3dUpS3cR") {
+			t.Fatalf("extractRedactedSnippet leaked secret straddling byte 197: %q", gotStraddle)
+		}
+		if gotCompact := CompactSnippet(straddleLine); strings.Contains(gotCompact, fakeToken) || strings.Contains(gotCompact, "D3dUpS3cR") {
+			t.Fatalf("CompactSnippet leaked secret straddling byte 197: %q", gotCompact)
+		}
+
+		pemLines := []string{
+			"-----BEGIN " + "RSA PRIVATE KEY-----",
+			"MIIEowIBAAKCAQEAs3cr3tP3mB0dyM4t3r14l1234567890abcdef",
+			"-----END " + "RSA PRIVATE KEY-----",
+		}
+		gotPEM := extractRedactedSnippet(pemLines, 1, 3)
+		if strings.Contains(gotPEM, "MIIEowIBAAKCAQEA") || strings.Contains(gotPEM, "s3cr3tP3mB0dy") {
+			t.Fatalf("extractRedactedSnippet leaked 3-line PEM body: %q", gotPEM)
+		}
+		if !strings.Contains(gotPEM, "REDACTED") {
+			t.Fatalf("expected REDACTED marker in 3-line PEM snippet, got %q", gotPEM)
+		}
+	})
+
+	// 6. Round 2 S3-R1-13: ScanRepoDedupClustersWithOptions streams ExtraFileMatcher (.gd), runs OnWalkComplete, and reports truncation.
+	t.Run("scan_repo_dedup_clusters_with_options_hooks_and_gd", func(t *testing.T) {
+		optRepo := t.TempDir()
+		writeTestFile(t, filepath.Join(optRepo, "pkg", "a.go"), sampleGoHelperA)
+		writeTestFile(t, filepath.Join(optRepo, "pkg", "b.go"), sampleGoHelperA)
+		gdCode := "func deep_gd(a):\n\tif a:\n\t\treturn 1\n\treturn 0\n"
+		writeTestFile(t, filepath.Join(optRepo, "game", "player.gd"), gdCode)
+		writeTestFile(t, filepath.Join(optRepo, "game", "player_copy.gd"), gdCode)
+
+		var visited []string
+		walkCompleted := false
+		clusters, truncated := ScanRepoDedupClustersWithOptions(optRepo, DedupConfig{}, RepoDedupScanOptions{
+			ExtraFileMatcher: func(relPath string) bool {
+				return strings.HasSuffix(strings.ToLower(relPath), ".gd")
+			},
+			OnFile: func(relPath, partition, content string) {
+				if walkCompleted {
+					t.Errorf("OnFile invoked after OnWalkComplete for %s", relPath)
+				}
+				visited = append(visited, relPath)
+			},
+			OnWalkComplete: func() {
+				walkCompleted = true
+			},
+		})
+		if !walkCompleted {
+			t.Fatalf("expected OnWalkComplete callback to run")
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false on small repo")
+		}
+		hasGD := false
+		for _, p := range visited {
+			if p == "game/player.gd" {
+				hasGD = true
+			}
+		}
+		if !hasGD {
+			t.Fatalf("expected ExtraFileMatcher to visit game/player.gd via OnFile, got visited=%v", visited)
+		}
+		// Tier 1 clone clusters must contain only pkg/{a,b}.go, never .gd files.
+		if len(clusters) != 1 {
+			t.Fatalf("expected exactly 1 Go clone cluster (no .gd clones), got %+v", clusters)
+		}
+		for _, occ := range clusters[0].Occurrences {
+			if strings.HasSuffix(occ.Path, ".gd") {
+				t.Fatalf("ExtraFileMatcher .gd file leaked into Tier 1 CloneClusters: %+v", clusters)
+			}
+		}
+
+		// Oversized eligible source file triggers truncated=true.
+		oversizedRepo := t.TempDir()
+		writeTestFile(t, filepath.Join(oversizedRepo, "pkg", "huge.go"), "package big\n// "+strings.Repeat("a", int(dedupMaxFileBytes)+16)+"\n")
+		_, wasTrunc := ScanRepoDedupClustersWithOptions(oversizedRepo, DedupConfig{}, RepoDedupScanOptions{})
+		if !wasTrunc {
+			t.Fatalf("expected oversized eligible source file to set truncated=true")
+		}
+	})
+
+	// 7. Round 3 S3-R2-2: Zero-copy streaming ExtractRedactedSnippet and extractRedactedSnippetFromFile
+	// on 512 KiB single-line inputs + secret straddling 8 KiB work boundary.
+	t.Run("extract_redacted_snippet_streaming_512kb_and_8kb_straddle", func(t *testing.T) {
+		straddleTok := "ghp_" + strings.Repeat("S3tR4dDlE", 4)
+		cases := []struct {
+			name string
+			line string
+		}{
+			{
+				name: "512kb_leading_secret",
+				line: "tok := \"" + straddleTok + "\"; " + strings.Repeat("x", 512*1024),
+			},
+			{
+				name: "512kb_8kb_space_collapsed_secret",
+				line: "hdr" + strings.Repeat(" ", 8180) + straddleTok + " " + strings.Repeat("y", 512*1024),
+			},
+			{
+				name: "512kb_8kb_straddle_cutoff",
+				line: strings.Repeat("a", 8180) + " " + straddleTok + " " + strings.Repeat("b", 512*1024),
+			},
+		}
+		for _, tc := range cases {
+			t0 := time.Now()
+			gotSlice := ExtractRedactedSnippet([]string{tc.line}, 1, 1)
+			gotSparse := extractRedactedSnippetFromFile(&tokenizedFile{
+				sparseLines: []sparseSourceLine{{line: 1, text: tc.line}},
+			}, 1, 1)
+			if dt := time.Since(t0); dt > 2*time.Second {
+				t.Fatalf("%s: streaming snippet extraction took %v (want < 2s)", tc.name, dt)
+			}
+			if gotSlice != gotSparse {
+				t.Fatalf("%s: ExtractRedactedSnippet != extractRedactedSnippetFromFile:\n  slice=%q\n  sparse=%q", tc.name, gotSlice, gotSparse)
+			}
+			if gotSlice == "" {
+				t.Fatalf("%s: expected non-empty snippet", tc.name)
+			}
+			if strings.Contains(gotSlice, straddleTok) || strings.Contains(gotSlice, "S3tR4dDlE") {
+				t.Fatalf("%s: leaked secret in streaming snippet: %q", tc.name, gotSlice)
+			}
+			if tc.name == "512kb_8kb_straddle_cutoff" && strings.Contains(gotSlice, "ghp_") {
+				t.Fatalf("%s: leaked partial token prefix at 8 KiB cutoff: %q", tc.name, gotSlice)
+			}
 		}
 	})
 }
@@ -1095,10 +1231,10 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		defer rootHandle.Close()
 
 		state := newDedupLoadState(false)
-		if _, ok := loadRepoFile(rootHandle, "pkg/nul.go", "pkg/nul.go", nil, state, nil, nil, true, true, false); ok {
+		if _, ok := loadRepoFile(rootHandle, "pkg/nul.go", "pkg/nul.go", nil, state, nil, nil, true, true, false, nil, nil); ok {
 			t.Fatalf("expected NUL-byte file to be rejected")
 		}
-		if _, ok := loadRepoFile(rootHandle, "pkg/badutf8.go", "pkg/badutf8.go", nil, state, nil, nil, true, true, false); ok {
+		if _, ok := loadRepoFile(rootHandle, "pkg/badutf8.go", "pkg/badutf8.go", nil, state, nil, nil, true, true, false, nil, nil); ok {
 			t.Fatalf("expected invalid-UTF-8 file to be rejected")
 		}
 		if state.fileCount != 2 {
@@ -1125,7 +1261,7 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		// 1. !needTest prunes tests/ and testdata/ without descending into them.
 		pruneState := newDedupLoadState(false)
 		var loaded []string
-		walkRepoSourceFilesStreaming(rootHandle, pruneState, nil, nil, true, false, false, func(tf tokenizedFile) {
+		walkRepoSourceFilesStreaming(rootHandle, pruneState, nil, nil, true, false, false, nil, nil, func(tf tokenizedFile) {
 			loaded = append(loaded, tf.path)
 		})
 		if len(loaded) != 1 || loaded[0] != "internal/prod.go" {
@@ -1149,7 +1285,7 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		capState := newDedupLoadState(false)
 		capState.visitedEntries = dedupMaxVisitedEntries - 5
 		count := 0
-		walkRepoSourceFilesStreaming(wideRoot, capState, nil, nil, true, true, false, func(tf tokenizedFile) {
+		walkRepoSourceFilesStreaming(wideRoot, capState, nil, nil, true, true, false, nil, nil, func(tf tokenizedFile) {
 			count++
 		})
 		if capState.visitedEntries != dedupMaxVisitedEntries || count > 5 {
@@ -1157,7 +1293,7 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		}
 	})
 
-	t.Run("periodic_512kib_non_structural_prefix_preserves_trailing_clone_and_linear_time", func(t *testing.T) {
+	t.Run("periodic_512kib_prefix_trailing_clone", func(t *testing.T) {
 		repo := t.TempDir()
 		// Build a ~460 KiB periodic non-structural prefix starting at posB == 0
 		// (>=4 distinct tokens per window, zero structural tokens, <65536 tokens so

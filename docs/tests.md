@@ -54,6 +54,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestUserConfigCLIWithXDGDirLinkDotDotAndDangling`: Verifies `user-config` CLI behavior when `$XDG_CONFIG_HOME` contains symlinked directories, parent traversals, or dangling links.
 - `TestConfigAndUserConfigCLIFailClosedOnDanglingAndNonexistentDotDot`: Verifies that `config` and `user-config` CLI commands fail closed on dangling symlinks and nonexistent parent-traversal paths.
 - `TestSyncBackfillConfigAndUserConfigBackfillCLI`: Verifies `user-config` missing-subcommand help, `user-config init` specialist defaults and `--tailor-missing`, `user-config backfill` dry-run, real, idempotent, missing-file, and dangling-home flows, `sync --backfill-config` composition with `--backfill-harnesses` and `--check` rejection, and `config` provenance output for `[stewardkit.specialists]`.
+- `TestCLISweepPrepSimplifyFlagsAndValidation`: Verifies `sweep-prep --simplify` fail-closed flag validation (rejecting `--scope` without `--simplify`, `--simplify` with `--pre-commit`, `--baseline` with `--scope`, `--scope` with `--prev-sha`, and parent-traversal `--scope` paths) and structured JSON output (`simplify_mode`, `simplify_scope`, `owner_checkin_required`, and `simplify_report`) across diff, scoped-paths, and baseline modes.
 
 ### internal/cli/config_matrix_contract_test.go
 
@@ -69,12 +70,14 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix`: Verifies tailored specialist routing, `sweep-prep` (standard and `--baseline` with `--cache-dir`), and `doctor` CLI contracts across `profile`, `orchestration_mode`, `specialists.tailor_missing`, and `specialists.storage` combinations, alongside Global Mode zero-footprint isolation forcing cache storage and ignoring repository specialist directories.
 - `TestConfigMatrixSimplifyPrecedenceAndBackfillContract`: Verifies `[stewardkit.simplify]` profile-aware defaults across workflow profiles (`light`, `standard`, `strict`), explicit `light`-profile overrides, Project Mode isolation from user config, Global Mode user-config inheritance, Excluded Mode resolution, `.stewardkit.local.toml` lock-out via CLI, and surgical idempotent `sync --backfill-config` migration.
 - `TestConfigMatrixDedupPrescreenProfilesFlagsAndExcludedMode`: Verifies `dedup_prescreen` across workflow profiles (`light` skipped; `standard` and `strict` advisory warning without failing or escalating performance audits) in `check-bar`, `sweep-prep`, and `check-delivery`, `--no-prescreens` omission, and fail-closed Excluded Mode behavior.
+- `TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode`: Verifies `sweep-prep --simplify` across diff and baseline scopes for all workflow profiles (`light` skipping `triage` routing while retaining `refactoring`, `standard` and `strict` routing both), honoring `simplify.ignore_globs` and `bar.exempt_review_files` exclusions, setting `owner_checkin_required` by scope, and failing closed in Excluded Mode across diff, scoped, and baseline invocations.
 
 ### internal/cli/orchestration_mode_contract_test.go
 
 - `TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync`: Verifies `doctor`, `skills`, `sweep-prep`, `config`, and `sync` behavior across every `orchestration_mode` (`subagents`, `auto`, `single-agent`).
 - `TestOrchestrationModeLocalAndUserOverridesOnStrictRepo`: Verifies that local and user `orchestration_mode` overrides apply cleanly on top of a strict shared repository configuration without weakening team policies.
 - `TestOrchestrationModeSweepPrepPreCommitContract`: Verifies `sweep-prep --pre-commit` routing, pause enforcement, triage specialist prioritization, and bundle rendering across `subagents`, `auto`, and `single-agent` modes both with and without installed specialist skills.
+- `TestOrchestrationModeMatrixSweepPrepSimplify`: Verifies `sweep-prep --simplify` across diff, scoped, and baseline modes for every `orchestration_mode` (`subagents`, `auto`, `single-agent`), confirming `single-agent` omits `triage` and never pauses while `subagents` and `auto` route `refactoring` and `triage` and enforce pause semantics when `tailor_missing` is disabled with unmatched required specialists.
 
 ### internal/cli/pr2_cli_test.go
 
@@ -358,6 +361,14 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 - `TestScaffoldCIRejectsPOSIXFIFOWithoutBlocking`: Verifies that `scaffold-ci` rejects POSIX named pipes (FIFOs) without blocking.
 
+### internal/simplify/simplify_test.go
+
+- `TestSimplifyAllFourDetectorsMultiLanguage`: Verifies all deterministic simplification detectors (clone clusters, structural complexity hotspots, zero-caller private helper candidates with mandatory verification flags and notes, and trivial redundancy patterns) across Go, Python, TypeScript, Rust, Ruby, and GDScript, including comment, string, receiver, entrypoint, and test-caller exclusions alongside diff-scoped and path-scoped filtering.
+- `TestSimplifyValidateScopePathsFailClosed`: Verifies that `ValidateScopePaths` and path-scoped `Analyze` fail closed on empty, whitespace, control-character, invisible-Unicode, anchored, UNC, drive-qualified, parent-traversal, nonexistent, leaf-symlink, and intermediate-directory-symlink paths while normalizing valid repository-relative targets cleanly.
+- `TestSimplifySecretRedactionAndNonNilJSON`: Verifies that empty `SimplifyReport` JSON emits empty arrays rather than null slices and that `MarshalJSON` across `SimplifyReport`, `ComplexityHotspot`, `UnusedHelperCandidate`, and `RedundancyPattern` unconditionally redacts embedded secrets from every rendered field.
+- `TestSimplifyBudgetsIgnoreGlobsAndExemptFiles`: Verifies that simplification analysis skips vendored, generated, binary, `simplify.ignore_globs`, and `bar.exempt_review_files` paths while retaining eligible source hotspots.
+- `TestSimplifyAdversarialLinearTimeStress`: Verifies bounded linear-time execution and per-detector finding caps under adversarial multi-file inputs containing deeply nested control flow and long brace-like string literals.
+
 ### internal/skills/skills_test.go
 
 - `TestParseFrontmatterVariantsAndEdgeCases`: Verifies YAML frontmatter parsing across quoting styles, folded/literal blocks, BOMs, `CRLF`, and malformed headers.
@@ -385,6 +396,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 - `TestMatchSkillsFromPathsFourTierPrecedenceAndReasons`: Verifies multi-tier specialist routing precedence across repository-stored, threshold-scored installed, cached, and on-demand tailored specialists, threshold boundary handling, stale and invalid cache reasons, fail-closed invalid repository skill handling without silent fallback, repository-versus-cache storage behavior for stale repository skills, Global Mode zero-footprint isolation, and concurrent routing across `tailor_missing` and `orchestration_mode` pause matrices.
 - `TestValidateTailoredSkillInStoreAndBatchValidation`: Verifies single-domain and batch validation of tailored skills across repository and cache stores for absent, fresh, TTL-stale, and poisoned entries, as well as fail-closed rejection when repository storage is requested in Global Mode.
+- `TestRefactoringBlueprintAndSimplifyRoutingFourTier`: Verifies the `refactoring` domain query and tailor-brief rendering along with multi-tier specialist routing in `MatchSimplifySkills` across repository-stored, installed, cached, and on-demand tailored tiers, fail-closed `invalid_repo_skill` pausing, non-pausing `single-agent` behavior, and `tailor_missing` off-mode pause enforcement.
 
 ### internal/skills/tailor_test.go
 
@@ -452,6 +464,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestSanitizeAndTruncateTailUTF8SplitMultiByteBoundaries`: Verifies valid UTF-8 boundary trimming when multibyte runes split across both front eviction and tail truncation boundaries, defensive clamping of negative or inverted buffer limits, and circular ring-buffer PEM private-key redaction across evicted headers and footers.
 - `TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay`: Verifies embedded live repository-context packets, per-task focus overlays, multi-tier specialist binding source columns, tailored specialist actions, and secret redaction across standard, `--pre-commit`, and `--baseline` sweep bundles and JSON payloads, as well as omission of context and specialist sections under `--no-skills`.
 - `TestPrepareSweepDedupPrescreenAdvisoryStandardAndPreCommit`: Verifies that `dedup_prescreen` emits an advisory warning in both standard and `--pre-commit` sweep-prep runs, renders under `## Static Pre-Screens`, never fails sweep preparation, and never escalates `performance_audit_required`.
+- `TestPrepareSweepSimplifyDiffScopeAndBaseline`: Verifies `PrepareSweep` and `PrepareBaselineSweep` simplification modes across diff, `--scope`, and `--baseline` scopes—including `owner_checkin_required` semantics, all simplification detector sections and lossless guardrails in rendered bundles, `refactoring` and `triage` specialist routing, unconditional secret redaction across Markdown and JSON payloads, fail-closed flag and scope validation, and Excluded Mode rejection.
 
 ### internal/templates/templates_test.go
 

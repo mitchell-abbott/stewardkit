@@ -69,18 +69,19 @@ type PrescreenFinding struct {
 	Snippet  string `json:"snippet"`
 }
 
-// MarshalJSON applies mandatory defense-in-depth secret redaction to Summary and Snippet so
+// MarshalJSON applies mandatory defense-in-depth secret redaction to Path, Summary, and Snippet so
 // direct json.Marshal callers cannot leak unredacted secrets when bypassing ToDict().
 func (f PrescreenFinding) MarshalJSON() ([]byte, error) {
 	type prescreenFindingAlias PrescreenFinding
 	out := prescreenFindingAlias(f)
+	out.Path = RedactSecretsInText(out.Path)
 	out.Summary = RedactSecretsInText(out.Summary)
 	out.Snippet = RedactSecretsInText(out.Snippet)
 	return json.Marshal(out)
 }
 
 // ToDict returns a JSON-compatible map matching Python `_serialize_prescreen_finding` 1:1,
-// applying mandatory defense-in-depth secret redaction to summary and snippet.
+// applying mandatory defense-in-depth secret redaction to path, summary, and snippet.
 func (f PrescreenFinding) ToDict() map[string]any {
 	var lineVal any
 	if f.Line != nil {
@@ -90,7 +91,7 @@ func (f PrescreenFinding) ToDict() map[string]any {
 		"category": f.Category,
 		"rule_id":  f.RuleID,
 		"severity": f.Severity,
-		"path":     f.Path,
+		"path":     RedactSecretsInText(f.Path),
 		"line":     lineVal,
 		"summary":  RedactSecretsInText(f.Summary),
 		"snippet":  RedactSecretsInText(f.Snippet),

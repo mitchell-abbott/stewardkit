@@ -1734,8 +1734,8 @@ func TestPromoteTailoredSkillGlobalRepoDryRunForceAndSafety(t *testing.T) {
 }
 
 func TestDomainBlueprintsAllCanonicalAndCustom(t *testing.T) {
-	if len(CanonicalDomains) != 14 {
-		t.Fatalf("expected 14 canonical domains, got %d", len(CanonicalDomains))
+	if len(CanonicalDomains) != 15 {
+		t.Fatalf("expected 15 canonical domains, got %d", len(CanonicalDomains))
 	}
 	if len(RequiredTailoredSections) != 6 {
 		t.Fatalf("expected 6 required tailored sections, got %d", len(RequiredTailoredSections))
@@ -1762,8 +1762,8 @@ func TestDomainBlueprintsAllCanonicalAndCustom(t *testing.T) {
 			t.Errorf("canonical domain %q has unexpected kind %q", dom, bp.Kind)
 		}
 	}
-	if roleCount != 6 || stackCount != 8 {
-		t.Fatalf("expected 6 roles and 8 stack domains, got roles=%d stack=%d", roleCount, stackCount)
+	if roleCount != 7 || stackCount != 8 {
+		t.Fatalf("expected 7 roles and 8 stack domains, got roles=%d stack=%d", roleCount, stackCount)
 	}
 
 	// Verify key embedded craft contracts on workflow roles.
@@ -1781,6 +1781,13 @@ func TestDomainBlueprintsAllCanonicalAndCustom(t *testing.T) {
 	if !strings.Contains(triageBP.Mission, "Reality Checker") ||
 		!strings.Contains(strings.Join(triageBP.CoreMethodology, "\n"), "Round 2+") {
 		t.Fatalf("triage blueprint missing Reality Checker or Round 2+ verification: %+v", triageBP)
+	}
+	refactorBP := BlueprintForDomain("refactoring")
+	if refactorBP.Title != "Refactoring & Lossless Simplification Specialist" ||
+		refactorBP.Kind != DomainKindRole ||
+		!strings.Contains(strings.Join(refactorBP.CoreMethodology, "\n"), "Rule-of-Three") ||
+		!strings.Contains(strings.Join(refactorBP.WorkflowGuardrails, "\n"), "steward-sweep") {
+		t.Fatalf("refactoring blueprint missing lossless / Rule-of-Three / steward-sweep guardrails: %+v", refactorBP)
 	}
 
 	// Mutating returned blueprint must not mutate package-level state.

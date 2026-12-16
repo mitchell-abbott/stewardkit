@@ -17,6 +17,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/version"
 )
 
@@ -262,7 +263,7 @@ func (a *App) Execute(args []string) int {
 	cmd := a.NewRootCommand()
 	normArgs, err := normalizeMultiValueFlags(cmd, args)
 	if err != nil {
-		fmt.Fprintf(a.Stderr, "Error: %s\n", sanitizeTerminalText(err.Error()))
+		fmt.Fprintf(a.Stderr, "Error: %s\n", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(err.Error())))
 		return 2
 	}
 	cmd.SetArgs(normArgs)
@@ -271,11 +272,11 @@ func (a *App) Execute(args []string) int {
 		var ee *exitError
 		if errors.As(err, &ee) {
 			if !ee.reported && ee.err != nil {
-				fmt.Fprintf(a.Stderr, "Error: %s\n", sanitizeTerminalText(ee.err.Error()))
+				fmt.Fprintf(a.Stderr, "Error: %s\n", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(ee.err.Error())))
 			}
 			return ee.code
 		}
-		fmt.Fprintf(a.Stderr, "Error: %s\n", sanitizeTerminalText(err.Error()))
+		fmt.Fprintf(a.Stderr, "Error: %s\n", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(err.Error())))
 		return 2
 	}
 	return 0
@@ -338,13 +339,14 @@ func emitJSON(w io.Writer, payload any) error {
 }
 
 func (a *App) emitError(command string, err error, asJSON bool) error {
+	safeMsg := prescreens.SanitizeSubprocessErrorText(err.Error())
 	if asJSON {
 		_ = emitJSON(a.Stdout, map[string]any{
 			"ok":    false,
-			"error": err.Error(),
+			"error": safeMsg,
 		})
 	} else {
-		fmt.Fprintf(a.Stderr, "FAIL  %s  %s\n", command, sanitizeTerminalText(err.Error()))
+		fmt.Fprintf(a.Stderr, "FAIL  %s  %s\n", command, sanitizeTerminalText(safeMsg))
 	}
 	return &exitError{code: 1, reported: true, err: err}
 }
