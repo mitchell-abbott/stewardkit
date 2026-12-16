@@ -33,6 +33,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
@@ -186,6 +187,8 @@ type SweepOptions struct {
 	TestCmd           *string
 	TestTimeout       *int
 	PreCommit         bool
+	Simplify          bool
+	ScopePaths        []string
 	CacheDirOverride  string
 	Now               *time.Time
 }
@@ -232,6 +235,11 @@ type SweepPrepReport struct {
 	OrchestrationMode        string
 	PreCommit                bool
 	PriorFindings            *PreCommitPriorFindings
+	SimplifyMode             bool
+	SimplifyScope            string
+	SimplifyScopePaths       []string
+	OwnerCheckinRequired     bool
+	SimplifyReport           *simplify.SimplifyReport
 }
 
 // SweepPrepJSONPayload is the exact snake_case JSON schema emitted by `stewardkit sweep-prep --json`.
@@ -272,13 +280,18 @@ type SweepPrepJSONPayload struct {
 	BundlePath               *string                       `json:"bundle_path"`
 	PreCommit                bool                          `json:"pre_commit,omitempty"`
 	PriorFindings            *PreCommitPriorFindings       `json:"prior_findings,omitempty"`
+	SimplifyMode             bool                          `json:"simplify_mode,omitempty"`
+	SimplifyScope            string                        `json:"simplify_scope,omitempty"`
+	SimplifyScopePaths       *[]string                     `json:"simplify_scope_paths,omitempty"`
+	OwnerCheckinRequired     *bool                         `json:"owner_checkin_required,omitempty"`
+	SimplifyReport           *simplify.SimplifyReport      `json:"simplify_report,omitempty"`
 }
 
 // ToJSONPayload returns the exact JSON payload matching Python `stewardkit sweep-prep --json`,
 // applying mandatory defense-in-depth secret redaction across interaction_refs, test_result,
 // and prescreen_findings.
 func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
-	dirtyOut := nonNilStrings(r.DirtyFiles)
+	dirtyOut := redactStringSlice(r.DirtyFiles)
 	checksOut := make([]checks.CheckResult, len(r.Checks))
 	for i, c := range r.Checks {
 		c.Detail = prescreens.RedactSecretsInText(c.Detail)
@@ -287,11 +300,11 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 
 	revOut := make([]ChangedFileJSON, len(r.ReviewableFiles))
 	for i, cf := range r.ReviewableFiles {
-		revOut[i] = ChangedFileJSON{Status: cf.Status, Path: cf.Path, OldPath: cloneStrPtr(cf.OldPath)}
+		revOut[i] = ChangedFileJSON{Status: cf.Status, Path: prescreens.RedactSecretsInText(cf.Path), OldPath: redactStrPtr(cf.OldPath)}
 	}
 	exOut := make([]ChangedFileJSON, len(r.ExemptFiles))
 	for i, cf := range r.ExemptFiles {
-		exOut[i] = ChangedFileJSON{Status: cf.Status, Path: cf.Path, OldPath: cloneStrPtr(cf.OldPath)}
+		exOut[i] = ChangedFileJSON{Status: cf.Status, Path: prescreens.RedactSecretsInText(cf.Path), OldPath: redactStrPtr(cf.OldPath)}
 	}
 
 	secOut := cloneSecurityTriggers(r.SecurityTriggers)
@@ -326,6 +339,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 
 	psOut := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
 	for i, pf := range r.PrescreenFindings {
+		pf.Path = prescreens.RedactSecretsInText(pf.Path)
 		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
 		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
 		psOut[i] = pf
@@ -334,6 +348,22 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 	var priorOut *PreCommitPriorFindings
 	if r.PriorFindings != nil {
 		priorOut = cloneAndRedactPriorFindings(r.PriorFindings)
+	}
+
+	var (
+		simplifyScopePathsOut *[]string
+		ownerCheckinOut       *bool
+		simplifyReportOut     *simplify.SimplifyReport
+	)
+	if r.SimplifyMode {
+		sp := redactStringSlice(r.SimplifyScopePaths)
+		simplifyScopePathsOut = &sp
+		oc := r.OwnerCheckinRequired
+		ownerCheckinOut = &oc
+		if r.SimplifyReport != nil {
+			rc := r.SimplifyReport.RedactedCopy()
+			simplifyReportOut = &rc
+		}
 	}
 
 	return SweepPrepJSONPayload{
@@ -373,6 +403,11 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		BundlePath:               cloneStrPtr(r.BundlePath),
 		PreCommit:                r.PreCommit,
 		PriorFindings:            priorOut,
+		SimplifyMode:             r.SimplifyMode,
+		SimplifyScope:            prescreens.RedactSecretsInText(r.SimplifyScope),
+		SimplifyScopePaths:       simplifyScopePathsOut,
+		OwnerCheckinRequired:     ownerCheckinOut,
+		SimplifyReport:           simplifyReportOut,
 	}
 }
 
@@ -451,13 +486,21 @@ func cloneStrPtr(p *string) *string {
 	return &v
 }
 
+func redactStrPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := prescreens.RedactSecretsInText(*p)
+	return &v
+}
+
 func cloneSecurityTriggers(src []skills.SecurityTrigger) []skills.SecurityTrigger {
 	out := make([]skills.SecurityTrigger, len(src))
 	for i, t := range src {
 		out[i] = skills.SecurityTrigger{
 			Category: t.Category,
-			Path:     t.Path,
-			Reasons:  nonNilStrings(t.Reasons),
+			Path:     prescreens.RedactSecretsInText(t.Path),
+			Reasons:  redactStringSlice(t.Reasons),
 		}
 	}
 	return out
@@ -468,8 +511,8 @@ func clonePerformanceTriggers(src []skills.PerformanceTrigger) []skills.Performa
 	for i, t := range src {
 		out[i] = skills.PerformanceTrigger{
 			Category: t.Category,
-			Path:     t.Path,
-			Reasons:  nonNilStrings(t.Reasons),
+			Path:     prescreens.RedactSecretsInText(t.Path),
+			Reasons:  redactStringSlice(t.Reasons),
 		}
 	}
 	return out
@@ -2258,8 +2301,20 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if len(opts.ScopePaths) > 0 && !opts.Simplify {
+		return nil, &SweepPrepError{Msg: "--scope requires --simplify"}
+	}
+	if opts.Simplify && opts.PreCommit {
+		return nil, &SweepPrepError{Msg: "cannot combine --simplify with --pre-commit"}
+	}
+	if len(opts.ScopePaths) > 0 && opts.PrevSHA != nil {
+		return nil, &SweepPrepError{Msg: "cannot combine --scope with --prev-sha"}
+	}
 	if opts.PreCommit {
 		return preparePreCommitSweep(ctx, repoRoot, opts)
+	}
+	if opts.Simplify && len(opts.ScopePaths) > 0 {
+		return prepareSimplifyScopeSweep(ctx, repoRoot, opts)
 	}
 	if opts.TestCmd != nil && !opts.RunTests {
 		return nil, &SweepPrepError{Msg: "--test-cmd requires --run-tests"}
@@ -2738,6 +2793,14 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
+	var simplifyReport *simplify.SimplifyReport
+	if opts.Simplify {
+		simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeDiff, reviewablePaths, cfg, caseInsensitive)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var (
 		specialistRouting *skills.DiffSkillRouting
 		liveCtx           *skills.RepoContextPacket
@@ -2756,33 +2819,57 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		if serr != nil {
 			return nil, serr
 		}
-		secFiles := uniqueSecurityTriggerPaths(securityTriggers)
-		perfFiles := sortedUniquePerfTriggerPaths(performanceTriggers)
-		routing, merr := skills.MatchSkillsFromPaths(reviewablePaths, inventory, skills.MatchFromPathsOptions{
-			SecuritySensitive:    securityAuditRequired,
-			SecurityFiles:        secFiles,
-			PerformanceSensitive: performanceAuditRequired,
-			PerformanceFiles:     perfFiles,
-			IncludeCodeReview:    skills.Bool(true),
-			IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
-			IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
-			Limit:                3,
-			BaseRef:              skills.String(effectiveBase),
-			RepoRoot:             root,
-			Config:               cfg,
-			ContextPacket:        liveCtx,
-			CacheDirOverride:     opts.CacheDirOverride,
-			Now:                  opts.Now,
-			HomeDir:              skillsHome,
-		})
-		if merr != nil {
-			return nil, merr
+		if opts.Simplify {
+			specialistRouting, err = routeSimplifySpecialists(
+				reviewablePaths,
+				inventory,
+				root,
+				cfg,
+				liveCtx,
+				skills.String(effectiveBase),
+				skillsHome,
+				opts.CacheDirOverride,
+				opts.Now,
+				nil,
+			)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			secFiles := uniqueSecurityTriggerPaths(securityTriggers)
+			perfFiles := sortedUniquePerfTriggerPaths(performanceTriggers)
+			routing, merr := skills.MatchSkillsFromPaths(reviewablePaths, inventory, skills.MatchFromPathsOptions{
+				SecuritySensitive:    securityAuditRequired,
+				SecurityFiles:        secFiles,
+				PerformanceSensitive: performanceAuditRequired,
+				PerformanceFiles:     perfFiles,
+				IncludeCodeReview:    skills.Bool(true),
+				IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
+				IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
+				Limit:                3,
+				BaseRef:              skills.String(effectiveBase),
+				RepoRoot:             root,
+				Config:               cfg,
+				ContextPacket:        liveCtx,
+				CacheDirOverride:     opts.CacheDirOverride,
+				Now:                  opts.Now,
+				HomeDir:              skillsHome,
+			})
+			if merr != nil {
+				return nil, merr
+			}
+			specialistRouting = &routing
 		}
-		specialistRouting = &routing
+	}
+
+	simplifyScope := ""
+	if opts.Simplify {
+		simplifyScope = simplify.ScopeDiff
 	}
 
 	bundleMarkdown := renderHandoffBundle(HandoffRenderInput{
 		Mode:                     cfg.Mode,
+		Profile:                  cfg.Profile,
 		Branch:                   branch,
 		BaseRef:                  effectiveBase,
 		BaseSHA:                  baseSHA,
@@ -2812,6 +2899,10 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		TestResult:               testResult,
 		PrescreenFindings:        prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
+		SimplifyMode:             opts.Simplify,
+		SimplifyScope:            simplifyScope,
+		OwnerCheckinRequired:     false,
+		SimplifyReport:           simplifyReport,
 	}, true)
 
 	var bundlePath *string
@@ -2861,6 +2952,11 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		TestResult:               testResult,
 		PrescreenFindings:        prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
+		SimplifyMode:             opts.Simplify,
+		SimplifyScope:            simplifyScope,
+		SimplifyScopePaths:       []string{},
+		OwnerCheckinRequired:     false,
+		SimplifyReport:           simplifyReport,
 	}, nil
 }
 

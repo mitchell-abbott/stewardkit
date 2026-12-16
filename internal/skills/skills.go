@@ -491,7 +491,7 @@ func (r DiffSkillRouting) ToRoutingJSON() DiffSkillRoutingJSON {
 		domainsOut = append(domainsOut, DomainSkillMatchJSON{
 			Domain:        d.Domain,
 			Query:         d.Query,
-			Files:         nonNilStrings(d.Files),
+			Files:         redactRoutingStrings(d.Files),
 			Matched:       d.Matched,
 			Matches:       serializeMatches(d.Matches),
 			Source:        d.Source,
@@ -546,7 +546,7 @@ func ToDiffMatchJSONPayload(
 		Mode:                         "from-diff",
 		BaseRef:                      cloneStringPtr(routing.BaseRef),
 		Limit:                        limit,
-		Files:                        nonNilStrings(files),
+		Files:                        redactRoutingStrings(files),
 		HarnessesScanned:             harnessesScanned,
 		Warnings:                     warnings,
 		Domains:                      rj.Domains,

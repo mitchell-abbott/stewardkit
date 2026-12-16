@@ -18,6 +18,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
@@ -69,6 +70,8 @@ type BaselineOptions struct {
 	DiskUsageFn      doctor.DiskUsageFunc
 	CacheDirOverride string
 	Now              *time.Time
+	Simplify         bool
+	ScopePaths       []string
 }
 
 // BaselineSweepReport is the structured result returned by PrepareBaselineSweep.
@@ -98,6 +101,12 @@ type BaselineSweepReport struct {
 	PerformanceDomains       []string
 	OrchestrationMode        string
 	LiveRepoContext          *skills.RepoContextPacket
+	SimplifyMode             bool
+	SimplifyScope            string
+	SimplifyScopePaths       []string
+	OwnerCheckinRequired     bool
+	SimplifyReport           *simplify.SimplifyReport
+	SpecialistRouting        *skills.DiffSkillRouting
 }
 
 // BaselineSweepJSONPayload is the exact snake_case JSON schema emitted by
@@ -126,8 +135,14 @@ type BaselineSweepJSONPayload struct {
 	PerformanceDomains       []string             `json:"performance_domains"`
 	Chunks                   []BaselineChunkJSON      `json:"chunks"`
 	LiveRepoContext          *skills.RepoContextPacket `json:"live_repo_context,omitempty"`
-	TestRun                  *TestRunResult           `json:"test_run"`
-	BundlePath               *string                  `json:"bundle_path"`
+	TestRun                  *TestRunResult                `json:"test_run"`
+	BundlePath               *string                       `json:"bundle_path"`
+	SimplifyMode             bool                          `json:"simplify_mode,omitempty"`
+	SimplifyScope            string                        `json:"simplify_scope,omitempty"`
+	SimplifyScopePaths       *[]string                     `json:"simplify_scope_paths,omitempty"`
+	OwnerCheckinRequired     *bool                         `json:"owner_checkin_required,omitempty"`
+	SimplifyReport           *simplify.SimplifyReport      `json:"simplify_report,omitempty"`
+	SpecialistRouting        *skills.DiffSkillRoutingJSON  `json:"specialist_routing,omitempty"`
 }
 
 // ToJSONPayload returns the exact JSON payload matching Python
@@ -148,8 +163,8 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		}
 		chunksOut[i] = BaselineChunkJSON{
 			Index:                    ch.Index,
-			Subsystem:                ch.Subsystem,
-			Files:                    nonNilStrings(ch.Files),
+			Subsystem:                prescreens.RedactSecretsInText(ch.Subsystem),
+			Files:                    redactStringSlice(ch.Files),
 			TotalBytes:               ch.TotalBytes,
 			Oversized:                ch.Oversized,
 			SecurityAuditRequired:    ch.SecurityAuditRequired,
@@ -165,6 +180,27 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		testRunOut = redactTestRunResult(r.TestRun)
 	}
 
+	var (
+		simplifyScopePathsOut *[]string
+		ownerCheckinOut       *bool
+		simplifyReportOut     *simplify.SimplifyReport
+		simplifyRoutingOut    *skills.DiffSkillRoutingJSON
+	)
+	if r.SimplifyMode {
+		sp := redactStringSlice(r.SimplifyScopePaths)
+		simplifyScopePathsOut = &sp
+		oc := r.OwnerCheckinRequired
+		ownerCheckinOut = &oc
+		if r.SimplifyReport != nil {
+			rc := r.SimplifyReport.RedactedCopy()
+			simplifyReportOut = &rc
+		}
+		if r.SpecialistRouting != nil {
+			j := r.SpecialistRouting.ToRoutingJSON()
+			simplifyRoutingOut = &j
+		}
+	}
+
 	return BaselineSweepJSONPayload{
 		OK:                       r.OK,
 		Baseline:                 true,
@@ -175,7 +211,7 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		Branch:                   r.Branch,
 		HeadSHA:                  r.HeadSHA,
 		Dirty:                    r.Dirty,
-		DirtyFiles:               nonNilStrings(r.DirtyFiles),
+		DirtyFiles:               redactStringSlice(r.DirtyFiles),
 		Checks:                   checksOut,
 		TotalTrackedFiles:        r.TotalTrackedFiles,
 		ExcludedFilesCount:       r.ExcludedFilesCount,
@@ -191,6 +227,12 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		LiveRepoContext:          r.LiveRepoContext,
 		TestRun:                  testRunOut,
 		BundlePath:               cloneStrPtr(r.BundlePath),
+		SimplifyMode:             r.SimplifyMode,
+		SimplifyScope:            prescreens.RedactSecretsInText(r.SimplifyScope),
+		SimplifyScopePaths:       simplifyScopePathsOut,
+		OwnerCheckinRequired:     ownerCheckinOut,
+		SimplifyReport:           simplifyReportOut,
+		SpecialistRouting:        simplifyRoutingOut,
 	}
 }
 
@@ -586,6 +628,9 @@ func isIgnoredByGlobs(relFile, fname string, ignoreGlobs []string) bool {
 func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOptions) (*BaselineSweepReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if len(opts.ScopePaths) > 0 {
+		return nil, &SweepPrepError{Msg: "cannot combine --baseline with --scope"}
 	}
 	maxBytes := defaultBaselineMaxByte
 	if opts.MaxBytes != nil {
@@ -1007,8 +1052,45 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		}
 	}
 
+	var (
+		simplifyReport  *simplify.SimplifyReport
+		simplifyRouting *skills.DiffSkillRouting
+		simplifyScope   string
+		ownerCheckin    bool
+	)
+	if opts.Simplify {
+		simplifyScope = simplify.ScopeBaseline
+		ownerCheckin = true
+		simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeBaseline, nil, cfg, caseInsensitive)
+		if err != nil {
+			return nil, err
+		}
+		if inventory != nil {
+			var baseForBrief *string
+			if validatedBaseRef != nil {
+				baseForBrief = skills.String(*validatedBaseRef)
+			}
+			simplifyRouting, err = routeSimplifySpecialists(
+				simplifyReport.ScannedFiles,
+				inventory,
+				root,
+				cfg,
+				liveCtx,
+				baseForBrief,
+				skillsHome,
+				opts.CacheDirOverride,
+				opts.Now,
+				routingCache,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	bundleMarkdown := RenderBaselineBundle(BaselineRenderInput{
 		Mode:                     cfg.Mode,
+		Profile:                  cfg.Profile,
 		Branch:                   branch,
 		HeadSHA:                  headSHA,
 		Dirty:                    dirty,
@@ -1027,6 +1109,11 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		PerformanceAuditRequired: overallPerformanceRequired,
 		OrchestrationMode:        cfg.OrchestrationMode,
 		LiveRepoContext:          liveCtx,
+		SimplifyMode:             opts.Simplify,
+		SimplifyScope:            simplifyScope,
+		OwnerCheckinRequired:     ownerCheckin,
+		SimplifyReport:           simplifyReport,
+		SpecialistRouting:        simplifyRouting,
 	})
 
 	var bundlePath *string
@@ -1063,6 +1150,12 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		PerformanceDomains:       baselinePerfDomains,
 		OrchestrationMode:        cfg.OrchestrationMode,
 		LiveRepoContext:          liveCtx,
+		SimplifyMode:             opts.Simplify,
+		SimplifyScope:            simplifyScope,
+		SimplifyScopePaths:       []string{},
+		OwnerCheckinRequired:     ownerCheckin,
+		SimplifyReport:           simplifyReport,
+		SpecialistRouting:        simplifyRouting,
 	}, nil
 }
 

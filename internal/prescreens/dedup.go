@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode"
@@ -167,11 +168,19 @@ type CloneCluster struct {
 	Snippet     string            `json:"snippet"`
 }
 
-// MarshalJSON applies mandatory defense-in-depth secret redaction to Snippet so
-// direct json.Marshal callers cannot leak unredacted secrets.
+// MarshalJSON applies mandatory defense-in-depth secret redaction to every
+// Occurrence Path and Snippet so direct json.Marshal callers cannot leak unredacted secrets.
 func (c CloneCluster) MarshalJSON() ([]byte, error) {
 	type cloneClusterAlias CloneCluster
 	out := cloneClusterAlias(c)
+	if c.Occurrences != nil {
+		occs := make([]CloneOccurrence, len(c.Occurrences))
+		for i, occ := range c.Occurrences {
+			occ.Path = RedactSecretsInText(occ.Path)
+			occs[i] = occ
+		}
+		out.Occurrences = occs
+	}
 	out.Snippet = RedactSecretsInText(out.Snippet)
 	return json.Marshal(out)
 }
@@ -1494,37 +1503,12 @@ func trimSameFileBoundaryOverlap(toks []dedupToken, sA, eA, sB, eB, minTokens in
 }
 
 func extractRedactedSnippet(lines []string, startLine, endLine int) string {
-	if len(lines) == 0 || startLine <= 0 {
-		return ""
-	}
-	if startLine > len(lines) {
-		return ""
-	}
-	if endLine > len(lines) {
-		endLine = len(lines)
-	}
-	var b strings.Builder
-	collected := 0
-	for ln := startLine; ln <= endLine && collected < 3; ln++ {
-		trimmed := strings.TrimSpace(lines[ln-1])
-		if trimmed == "" {
-			continue
-		}
-		if collected > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString(trimmed)
-		collected++
-		if b.Len() >= maxSnippetChars*2 {
-			break
-		}
-	}
-	return RedactSecretsInText(compactSnippet(b.String()))
+	return ExtractRedactedSnippet(lines, startLine, endLine)
 }
 
 func extractRedactedSnippetFromFile(tf *tokenizedFile, startLine, endLine int) string {
 	if len(tf.lines) > 0 {
-		return extractRedactedSnippet(tf.lines, startLine, endLine)
+		return ExtractRedactedSnippet(tf.lines, startLine, endLine)
 	}
 	if len(tf.sparseLines) == 0 || startLine <= 0 || startLine > endLine {
 		return ""
@@ -1532,7 +1516,7 @@ func extractRedactedSnippetFromFile(tf *tokenizedFile, startLine, endLine int) s
 	idx := sort.Search(len(tf.sparseLines), func(i int) bool {
 		return tf.sparseLines[i].line >= startLine
 	})
-	var b strings.Builder
+	var selected [3]string
 	collected := 0
 	for idx < len(tf.sparseLines) && tf.sparseLines[idx].line <= endLine && collected < 3 {
 		trimmed := strings.TrimSpace(tf.sparseLines[idx].text)
@@ -1540,16 +1524,13 @@ func extractRedactedSnippetFromFile(tf *tokenizedFile, startLine, endLine int) s
 		if trimmed == "" {
 			continue
 		}
-		if collected > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString(trimmed)
+		selected[collected] = trimmed
 		collected++
-		if b.Len() >= maxSnippetChars*2 {
-			break
-		}
 	}
-	return RedactSecretsInText(compactSnippet(b.String()))
+	if collected == 0 {
+		return ""
+	}
+	return compactSnippetLines(selected[:collected])
 }
 
 // dedupLoadState tracks scan-wide I/O budgets and case-insensitive/same-file duplicate tracking
@@ -1559,6 +1540,7 @@ type dedupLoadState struct {
 	totalBytes      int64
 	visitedDirs     int
 	visitedEntries  int
+	truncated       bool
 	loadedPaths     map[string]bool
 	loadedByLower   map[string][]os.FileInfo
 	caseInsensitive bool
@@ -1573,7 +1555,11 @@ func newDedupLoadState(caseInsensitive bool) *dedupLoadState {
 }
 
 func (s *dedupLoadState) budgetExhausted() bool {
-	return s.fileCount >= dedupMaxRepoFiles || s.totalBytes >= dedupMaxRepoTotalBytes
+	if s.fileCount >= dedupMaxRepoFiles || s.totalBytes >= dedupMaxRepoTotalBytes {
+		s.truncated = true
+		return true
+	}
+	return false
 }
 
 func (s *dedupLoadState) isLoaded(relPath string, curInfo os.FileInfo) bool {
@@ -1617,6 +1603,8 @@ func loadRepoFile(
 	needProd bool,
 	needTest bool,
 	keepLines bool,
+	extraFileMatcher func(relPath string) bool,
+	onRawFile func(relPath, partition, content string),
 ) (tokenizedFile, bool) {
 	if state.budgetExhausted() {
 		return tokenizedFile{}, false
@@ -1624,9 +1612,14 @@ func loadRepoFile(
 	if state.isLoaded(relPath, knownLinfo) {
 		return tokenizedFile{}, false
 	}
-	style, ok := dedupLexStyleForPath(relPath)
-	if !ok {
-		return tokenizedFile{}, false
+	style, hasDedupStyle := dedupLexStyleForPath(relPath)
+	isExtra := false
+	if !hasDedupStyle {
+		if extraFileMatcher != nil && extraFileMatcher(relPath) {
+			isExtra = true
+		} else {
+			return tokenizedFile{}, false
+		}
 	}
 	if len(normExempt) > 0 && IsPathExempt(relPath, normExempt) {
 		return tokenizedFile{}, false
@@ -1635,18 +1628,25 @@ func loadRepoFile(
 		return tokenizedFile{}, false
 	}
 	part := ClassifyDedupPartition(relPath)
-	if (part == PartitionProd && !needProd) || (part == PartitionTest && !needTest) {
+	if !isExtra && ((part == PartitionProd && !needProd) || (part == PartitionTest && !needTest)) {
 		return tokenizedFile{}, false
 	}
 
 	remainingBytes := dedupMaxRepoTotalBytes - state.totalBytes
 	if remainingBytes <= 0 {
+		state.truncated = true
 		return tokenizedFile{}, false
 	}
 	limitBytes := min(dedupMaxFileBytes, remainingBytes)
 
-	if knownLinfo != nil && (knownLinfo.Size() <= 0 || knownLinfo.Size() > limitBytes) {
-		return tokenizedFile{}, false
+	if knownLinfo != nil {
+		if knownLinfo.Size() <= 0 {
+			return tokenizedFile{}, false
+		}
+		if knownLinfo.Size() > limitBytes {
+			state.truncated = true
+			return tokenizedFile{}, false
+		}
 	}
 
 	f, finfo, openErr := fsutil.OpenRegularInOpenRoot(openRoot, openRel)
@@ -1661,6 +1661,9 @@ func loadRepoFile(
 	state.markLoaded(relPath, finfo)
 
 	if finfo.Size() > limitBytes {
+		state.fileCount++
+		state.totalBytes += min(finfo.Size(), limitBytes)
+		state.truncated = true
 		return tokenizedFile{}, false
 	}
 
@@ -1673,12 +1676,23 @@ func loadRepoFile(
 	}
 	state.totalBytes += charged
 
-	if readErr != nil || int64(len(data)) > limitBytes || len(data) == 0 ||
+	if int64(len(data)) > limitBytes {
+		state.truncated = true
+		return tokenizedFile{}, false
+	}
+	if readErr != nil || len(data) == 0 ||
 		bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
 		return tokenizedFile{}, false
 	}
 
 	normContent := normalizeLineEndings(string(data))
+	if onRawFile != nil {
+		onRawFile(relPath, part, normContent)
+	}
+	if !hasDedupStyle {
+		return tokenizedFile{}, false
+	}
+
 	toks := tokenizeSource(normContent, style, nil)
 	if len(toks) == 0 {
 		return tokenizedFile{}, false
@@ -1706,18 +1720,25 @@ func walkRepoSourceFilesStreaming(
 	needProd bool,
 	needTest bool,
 	keepLines bool,
+	extraFileMatcher func(relPath string) bool,
+	onRawFile func(relPath, partition, content string),
 	onFile func(tf tokenizedFile),
 ) {
-	if rootHandle == nil || (!needProd && !needTest) || state.budgetExhausted() {
+	if rootHandle == nil || (!needProd && !needTest && extraFileMatcher == nil) || state.budgetExhausted() {
 		return
 	}
 
 	var walkDir func(dirRoot *os.Root, relDir string, depth int)
 	walkDir = func(dirRoot *os.Root, relDir string, depth int) {
-		if depth > dedupMaxDirDepth ||
-			state.budgetExhausted() ||
-			state.visitedDirs >= dedupMaxVisitedDirs ||
-			state.visitedEntries >= dedupMaxVisitedEntries {
+		if depth > dedupMaxDirDepth {
+			state.truncated = true
+			return
+		}
+		if state.budgetExhausted() {
+			return
+		}
+		if state.visitedDirs >= dedupMaxVisitedDirs || state.visitedEntries >= dedupMaxVisitedEntries {
+			state.truncated = true
 			return
 		}
 		state.visitedDirs++
@@ -1730,6 +1751,9 @@ func walkRepoSourceFilesStreaming(
 		entries, readErr := df.ReadDir(remainingEntries)
 		_ = df.Close()
 		state.visitedEntries += len(entries)
+		if readErr == nil && len(entries) >= remainingEntries {
+			state.truncated = true
+		}
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return
 		}
@@ -1758,13 +1782,14 @@ func walkRepoSourceFilesStreaming(
 
 			if linfo.IsDir() {
 				if state.visitedDirs >= dedupMaxVisitedDirs || state.visitedEntries >= dedupMaxVisitedEntries {
+					state.truncated = true
 					continue
 				}
 				lowerName := strings.ToLower(name)
 				if dedupBuiltInSkipDirs[lowerName] {
 					continue
 				}
-				if !needTest && dedupTestDirSegments[lowerName] {
+				if !needTest && extraFileMatcher == nil && dedupTestDirSegments[lowerName] {
 					continue
 				}
 				if len(normExempt) > 0 && IsPathExempt(relPath, normExempt) {
@@ -1787,10 +1812,7 @@ func walkRepoSourceFilesStreaming(
 			if !linfo.Mode().IsRegular() {
 				continue
 			}
-			if linfo.Size() <= 0 || linfo.Size() > dedupMaxFileBytes {
-				continue
-			}
-			if tf, ok := loadRepoFile(dirRoot, name, relPath, linfo, state, normExempt, ignoreMatcher, needProd, needTest, keepLines); ok {
+			if tf, ok := loadRepoFile(dirRoot, name, relPath, linfo, state, normExempt, ignoreMatcher, needProd, needTest, keepLines, extraFileMatcher, onRawFile); ok {
 				onFile(tf)
 			}
 		}
@@ -2041,7 +2063,7 @@ func ScanDiffDedup(
 
 	if rootHandle != nil {
 		for _, relPath := range priorityPaths {
-			if tf, ok := loadRepoFile(rootHandle, relPath, relPath, nil, state, normExempt, ignoreMatcher, needProd, needTest, true); ok {
+			if tf, ok := loadRepoFile(rootHandle, relPath, relPath, nil, state, normExempt, ignoreMatcher, needProd, needTest, true, nil, nil); ok {
 				if tf.partition == PartitionTest {
 					testFiles = append(testFiles, tf)
 				} else {
@@ -2097,6 +2119,8 @@ func ScanDiffDedup(
 			streamProd,
 			streamTest,
 			false, // never retain lines for untouched files
+			nil,
+			nil,
 			func(tf tokenizedFile) {
 				var seedIdx *dedupHashIndex
 				var targetFiles *[]tokenizedFile
@@ -2604,22 +2628,41 @@ func sortPrescreenFindingsDeterministic(findings []PrescreenFinding) {
 	})
 }
 
+// RepoDedupScanOptions configures ScanRepoDedupClustersWithOptions so Stage 3
+// (`internal/simplify`) can share a single bounded os.Root repository walk across
+// clone detection and AST-free detectors without re-reading every file from disk.
+type RepoDedupScanOptions struct {
+	CaseInsensitive  bool
+	ExtraFileMatcher func(relPath string) bool
+	OnFile           func(relPath, partition, content string)
+	OnWalkComplete   func()
+}
+
 // ScanRepoDedupClusters performs whole-repository Tier 1 Type-1/Type-2 structural
 // clone detection grouped into deterministic CloneClusters across prod and test
 // partitions. Exported for direct reuse by Stage 3 (`internal/simplify`).
 func ScanRepoDedupClusters(repoRoot string, cfg DedupConfig) []CloneCluster {
+	clusters, _ := ScanRepoDedupClustersWithOptions(repoRoot, cfg, RepoDedupScanOptions{})
+	return clusters
+}
+
+// ScanRepoDedupClustersWithOptions performs whole-repository Tier 1 Type-1/Type-2
+// structural clone detection while optionally streaming each loaded source file
+// through opts.OnFile during the single os.Root walk and invoking opts.OnWalkComplete
+// before clone hash indices are allocated. Returns (clusters, truncated).
+func ScanRepoDedupClustersWithOptions(repoRoot string, cfg DedupConfig, opts RepoDedupScanOptions) ([]CloneCluster, bool) {
 	clusters := []CloneCluster{}
 	if repoRoot == "" {
-		return clusters
+		return clusters, false
 	}
 
 	resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot)
 	if err != nil {
-		return clusters
+		return clusters, false
 	}
 	rootHandle, err := os.OpenRoot(resolvedRoot)
 	if err != nil {
-		return clusters
+		return clusters, false
 	}
 	defer rootHandle.Close()
 
@@ -2627,7 +2670,7 @@ func ScanRepoDedupClusters(repoRoot string, cfg DedupConfig) []CloneCluster {
 	normExempt := NormalizeExemptPatterns(cfg.ExemptPatterns)
 	ignoreMatcher := gitutil.CompileBlockedStagedGlobs(cfg.IgnoreGlobs)
 
-	state := newDedupLoadState(false)
+	state := newDedupLoadState(opts.CaseInsensitive || runtime.GOOS == "windows")
 	var prodFiles []tokenizedFile
 	var testFiles []tokenizedFile
 
@@ -2640,6 +2683,8 @@ func ScanRepoDedupClusters(repoRoot string, cfg DedupConfig) []CloneCluster {
 		true,
 		true,
 		false,
+		opts.ExtraFileMatcher,
+		opts.OnFile,
 		func(tf tokenizedFile) {
 			if tf.partition == PartitionTest {
 				testFiles = append(testFiles, tf)
@@ -2648,6 +2693,9 @@ func ScanRepoDedupClusters(repoRoot string, cfg DedupConfig) []CloneCluster {
 			}
 		},
 	)
+	if opts.OnWalkComplete != nil {
+		opts.OnWalkComplete()
+	}
 
 	totalCmpBudget := dedupMaxTotalTokenCmp
 	if len(prodFiles) > 0 && totalCmpBudget > 0 {
@@ -2693,7 +2741,7 @@ func ScanRepoDedupClusters(repoRoot string, cfg DedupConfig) []CloneCluster {
 		clusters[i].Snippet = extractRedactedSnippet(lines, occ.StartLine, occ.EndLine)
 	}
 
-	return clusters
+	return clusters, state.truncated
 }
 
 func scanPartitionRepoClusters(

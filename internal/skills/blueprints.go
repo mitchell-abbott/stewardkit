@@ -26,15 +26,16 @@ var RequiredTailoredSections = []string{
 	"Workflow & Bar Guardrails",
 }
 
-// CanonicalDomains lists all 14 built-in specialist domains (6 workflow roles + 8 stack domains).
+// CanonicalDomains lists all 15 built-in specialist domains (7 workflow roles + 8 stack domains).
 var CanonicalDomains = []string{
-	// 6 Core Workflow Roles
+	// 7 Core Workflow Roles
 	"code-review",
 	"security-audit",
 	"performance-audit",
 	"triage",
 	"git-workflow",
 	"documentation",
+	"refactoring",
 	// 8 Stack Domains
 	"backend",
 	"frontend",
@@ -160,7 +161,7 @@ func markdownFence(content, info string) string {
 }
 
 var canonicalBlueprints = map[string]DomainBlueprint{
-	// ==================== 6 Core Workflow Roles ====================
+	// ==================== 7 Core Workflow Roles ====================
 	"code-review": {
 		Domain:  "code-review",
 		Title:   "Code Review Specialist",
@@ -365,6 +366,43 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Honor bar.no_test_figures_in_docs: keep concrete test figures in tests only, never in .md files.",
 			"Honor bar.protected_files: never modify protected docs without explicit owner approval.",
 			"Preserve Dropped findings with rationale in docs.findings.",
+		},
+	},
+	"refactoring": {
+		Domain:  "refactoring",
+		Title:   "Refactoring & Lossless Simplification Specialist",
+		Kind:    DomainKindRole,
+		Mission: "Execute surgical, strictly lossless simplification, deduplication, and structural complexity reduction grounded in the repository's live stack and deterministic analysis candidates without altering observable behavior, public APIs, CLI/JSON/TOML schemas, or security/safety invariants.",
+		CoreMethodology: []string{
+			"Enforce strict lossless equivalence: preserve 100% of observable behavior, public API signatures, CLI flags and exit codes, JSON/TOML wire schemas, error contracts, cross-OS path semantics, and safety guards.",
+			"Apply the Rule-of-Three for shared abstractions: extract cohesive helpers when non-trivial logic genuinely repeats across 3+ sites or creates real maintenance drift, while avoiding premature or flag-laden abstractions over 2 incidental similarities.",
+			"Work systematically from deterministic `stewardkit sweep-prep --simplify` candidates: ranked Type-1/Type-2 clone clusters, structural complexity hotspots (deep nesting, long functions, high branch counts), verified zero-caller unexported/private helpers, and trivial redundancy patterns (`redundant_bool_return`, `identical_if_else_branch`, `empty_passthrough_wrapper`).",
+			"Require an explicit owner plan check-in before executing broad scoped (`--scope`) or whole-repo (`--baseline`) refactors; keep diff-scoped (`--simplify`) refactors tightly bounded to the active branch's changes.",
+			"Decompose refactors into small, atomic, behavior-preserving steps with pre-refactor and post-refactor test proof at every step.",
+		},
+		FailureModes: []string{
+			"Silently altering edge-case behavior, error wrapping, nil-vs-empty JSON slice serialization, or Windows/POSIX path handling during cleanup.",
+			"Deleting a zero-caller private helper candidate without first verifying reflection, templates, build tags, `//go:linkname`, cgo exports, or dynamic dispatch callers.",
+			"Introducing leaky, over-parameterized abstractions that trade modest duplication for higher cognitive complexity and tighter coupling.",
+			"Weakening containment checks, secret redaction, size/iteration budgets, or `bar.protected_files` locks in the name of brevity.",
+			"Mixing behavioral feature changes or bug fixes into a lossless refactoring pass instead of isolating behavior-preserving edits.",
+		},
+		SecurityPerfChecks: []string{
+			"Preserve every security boundary (`os.Root` containment, symlink/NTFS-junction rejection, bounded reads, secret redaction, linear-time RE2 patterns, shell-free exec) verbatim across extracted helpers and simplified control flow.",
+			"Verify simplified code does not regress algorithmic complexity, memory allocations, concurrency/race safety, or file-descriptor cleanup (`defer Close()`).",
+		},
+		VerificationIdioms: []string{
+			"Capture a green pre-refactor test proof (full suite plus race detection where supported) before editing, add characterization tests for any uncovered behavior being refactored, and prove identical green post-refactor test results.",
+			"Verify `stewardkit check-tests` and `stewardkit check-bar` pass cleanly with zero doc/test drift or parity regressions.",
+		},
+		WorkflowGuardrails: []string{
+			"Mandatory frozen `steward-sweep` before delivery: every refactoring change MUST pass a full read-only review sweep (plus independent triage and Round 2+ fix verification) clearing to 0 kept findings before commit, push, or PR merge.",
+			"Never weaken safety guards, narrow standing workflow rules, or modify `bar.protected_files` without explicit owner approval.",
+			"Always require explicit owner approval before acting on broad `--scope` or `--baseline` simplification plans.",
+		},
+		OutputContract: []string{
+			"For each applied simplification report: Target File(s):Lines, Candidate Class (clone cluster, complexity hotspot, unused helper, trivial redundancy), Lossless Invariant Proof (pre/post test evidence), and Verification Results.",
+			"Explicitly list any skipped or deferred candidates (e.g. Rule-of-Three not met, dynamic/reflection caller found, or out-of-scope) with brief rationale.",
 		},
 	},
 

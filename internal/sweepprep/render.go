@@ -8,6 +8,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
@@ -146,10 +147,11 @@ func renderFencedBlock(content, lang string) string {
 
 func formatChangedFileBullet(cf ChangedFile) string {
 	statusCode := renderInlineCode(cf.Status)
+	safePath := prescreens.RedactSecretsInText(cf.Path)
 	if cf.OldPath != nil {
-		return fmt.Sprintf("- %s %s -> %s", statusCode, renderInlineCode(*cf.OldPath), renderInlineCode(cf.Path))
+		return fmt.Sprintf("- %s %s -> %s", statusCode, renderInlineCode(prescreens.RedactSecretsInText(*cf.OldPath)), renderInlineCode(safePath))
 	}
-	return fmt.Sprintf("- %s %s", statusCode, renderInlineCode(cf.Path))
+	return fmt.Sprintf("- %s %s", statusCode, renderInlineCode(safePath))
 }
 
 func renderInlineCodeList(items []string) string {
@@ -467,6 +469,7 @@ func toPerfTriggerInputs(triggers []skills.PerformanceTrigger) []perfspecs.Trigg
 // HandoffRenderInput holds all inputs for RenderHandoffBundle.
 type HandoffRenderInput struct {
 	Mode                      string
+	Profile                   string
 	Branch                    string
 	BaseRef                   string
 	BaseSHA                   string
@@ -496,6 +499,10 @@ type HandoffRenderInput struct {
 	TestResult                *TestRunResult
 	PrescreenFindings         []prescreens.PrescreenFinding
 	OrchestrationMode         string
+	SimplifyMode              bool
+	SimplifyScope             string
+	OwnerCheckinRequired      bool
+	SimplifyReport            *simplify.SimplifyReport
 }
 
 // RenderHandoffBundle renders the self-contained Frozen Review Handoff Bundle Markdown document,
@@ -548,9 +555,30 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 	if in.PrevSHA != nil {
 		lines = append(lines, fmt.Sprintf("- **Previous Checkpoint:** %s", renderInlineCode(*in.PrevSHA)))
 	}
+	scopeLabel := in.SimplifyScope
+	if scopeLabel == "" {
+		scopeLabel = simplify.ScopeDiff
+	}
+	if in.SimplifyMode {
+		checkinLabel := "no"
+		if in.OwnerCheckinRequired {
+			checkinLabel = "yes"
+		}
+		lines = append(lines,
+			"- **Simplify Mode:** yes",
+			fmt.Sprintf("- **Simplify Scope:** %s", renderInlineCode(prescreens.RedactSecretsInText(scopeLabel))),
+			fmt.Sprintf("- **Owner Plan Check-In Required:** %s", checkinLabel),
+		)
+	}
 	lines = append(lines,
 		fmt.Sprintf("- **Working Tree:** %s", wtLabel),
 		fmt.Sprintf("- **Zero-Change Exit:** %s", zeroLabel),
+	)
+	if in.SimplifyMode && in.OwnerCheckinRequired {
+		lines = append(lines, "")
+		lines = append(lines, renderOwnerCheckinNotice(scopeLabel)...)
+	}
+	lines = append(lines,
 		"",
 		"## Pre-Sweep Verification",
 		"",
@@ -587,11 +615,11 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 			"| --- | --- | --- |",
 		)
 		for _, trig := range in.SecurityTriggers {
-			reasonsText := strings.Join(trig.Reasons, "; ")
+			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s |",
 				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(trig.Path)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
 				escapeMDCell(reasonsText),
 			))
 		}
@@ -619,11 +647,11 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 			"| --- | --- | --- |",
 		)
 		for _, trig := range in.PerformanceTriggers {
-			reasonsText := strings.Join(trig.Reasons, "; ")
+			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s |",
 				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(trig.Path)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
 				escapeMDCell(reasonsText),
 			))
 		}
@@ -670,6 +698,11 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		}
 	}
 
+	if in.SimplifyMode {
+		lines = append(lines, "", "## Simplification & Deduplication Candidates", "")
+		lines = append(lines, renderSimplifyCandidatesSection(in.SimplifyReport)...)
+	}
+
 	if in.LiveRepoContext != nil {
 		lines = append(lines, "", "## Live Repo-Context Packet", "")
 		lines = append(lines, renderLiveRepoContextLines(in.LiveRepoContext)...)
@@ -679,6 +712,12 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		lines = append(lines, "", "## Per-Task Focus Overlay", "")
 		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired)...)
 		lines = append(lines, "", "## Recommended Specialist Bindings", "")
+		if in.SimplifyMode && in.Profile == "light" {
+			lines = append(lines,
+				"_Light profile (`profile = light`): independent triage is skipped by policy; refactoring specialist binding remains available._",
+				"",
+			)
+		}
 		lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
 		if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {
 			lines = append(lines, "", "## Tailored Specialist Actions", "")
@@ -778,6 +817,11 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		lines = append(lines, renderFencedBlock(safeDiffText, "diff"))
 	}
 
+	if in.SimplifyMode {
+		lines = append(lines, "", "## Lossless Simplification Guardrails", "")
+		lines = append(lines, renderLosslessGuardrailsSection(in.OwnerCheckinRequired)...)
+	}
+
 	lines = append(lines, "")
 	return strings.Join(lines, "\n")
 }
@@ -824,6 +868,7 @@ func renderTestRunSection(tr *TestRunResult) []string {
 // BaselineRenderInput holds all inputs for RenderBaselineBundle.
 type BaselineRenderInput struct {
 	Mode                     string
+	Profile                  string
 	Branch                   string
 	HeadSHA                  string
 	Dirty                    bool
@@ -842,6 +887,11 @@ type BaselineRenderInput struct {
 	PerformanceAuditRequired bool
 	OrchestrationMode        string
 	LiveRepoContext          *skills.RepoContextPacket
+	SimplifyMode             bool
+	SimplifyScope            string
+	OwnerCheckinRequired     bool
+	SimplifyReport           *simplify.SimplifyReport
+	SpecialistRouting        *skills.DiffSkillRouting
 }
 
 // RenderBaselineBundle renders the self-contained Baseline Whole-Repo Sweep Bundle Markdown document.
@@ -884,10 +934,31 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 		fmt.Sprintf("- **Chunks:** %d", len(in.Chunks)),
 		fmt.Sprintf("- **Security Audit Required:** %s", secLabel),
 		fmt.Sprintf("- **Performance Audit Required:** %s", perfLabel),
+	}
+	if in.SimplifyMode {
+		scopeLabel := in.SimplifyScope
+		if scopeLabel == "" {
+			scopeLabel = simplify.ScopeBaseline
+		}
+		checkinLabel := "no"
+		if in.OwnerCheckinRequired {
+			checkinLabel = "yes"
+		}
+		lines = append(lines,
+			"- **Simplify Mode:** yes",
+			fmt.Sprintf("- **Simplify Scope:** %s", renderInlineCode(prescreens.RedactSecretsInText(scopeLabel))),
+			fmt.Sprintf("- **Owner Plan Check-In Required:** %s", checkinLabel),
+		)
+		if in.OwnerCheckinRequired {
+			lines = append(lines, "")
+			lines = append(lines, renderOwnerCheckinNotice(scopeLabel)...)
+		}
+	}
+	lines = append(lines,
 		"",
 		"## Pre-Sweep Verification",
 		"",
-	}
+	)
 
 	if in.SkipChecks && len(in.Checks) == 0 {
 		lines = append(lines, "_Checks skipped via `--skip-checks`._")
@@ -958,6 +1029,27 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 		lines = append(lines, "**Performance Audit Required:** no (no performance-sensitive surfaces detected)")
 	}
 
+	if in.SimplifyMode {
+		lines = append(lines, "", "## Simplification & Deduplication Candidates", "")
+		lines = append(lines, renderSimplifyCandidatesSection(in.SimplifyReport)...)
+		if in.SpecialistRouting != nil {
+			lines = append(lines, "", "## Simplification Specialist Bindings", "")
+			if in.Profile == "light" {
+				lines = append(lines,
+					"_Light profile (`profile = light`): independent triage is skipped by policy; refactoring specialist binding remains available._",
+					"",
+				)
+			}
+			lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
+			if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {
+				lines = append(lines, "", "## Tailored Specialist Actions", "")
+				lines = append(lines, renderTailoredSpecialistActionsLines(in.SpecialistRouting)...)
+			}
+		}
+		lines = append(lines, "", "## Lossless Simplification Guardrails", "")
+		lines = append(lines, renderLosslessGuardrailsSection(in.OwnerCheckinRequired)...)
+	}
+
 	if in.LiveRepoContext != nil {
 		lines = append(lines, "", "## Live Repo-Context Packet", "")
 		lines = append(lines, renderLiveRepoContextLines(in.LiveRepoContext)...)
@@ -997,7 +1089,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 			lines = append(lines, fmt.Sprintf(
 				"| %d | %s | %d | %d | %s | %s | %s | %s |",
 				chunk.Index,
-				escapeMDCell(renderInlineCode(chunk.Subsystem)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(chunk.Subsystem))),
 				len(chunk.Files),
 				chunk.TotalBytes,
 				oversizedCell,
@@ -1008,7 +1100,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 		}
 
 		for _, chunk := range in.Chunks {
-			safeSub := sanitizeInlineControlChars(chunk.Subsystem)
+			safeSub := prescreens.RedactSecretsInText(chunk.Subsystem)
 			chSecLabel := "no"
 			if !in.SecurityAuditEnabled {
 				chSecLabel = "disabled (`bar.security_audit = false`)"
@@ -1029,7 +1121,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 				"",
 				fmt.Sprintf("### Chunk %d: %s", chunk.Index, renderInlineCode(safeSub)),
 				"",
-				fmt.Sprintf("- **Subsystem:** %s", renderInlineCode(chunk.Subsystem)),
+				fmt.Sprintf("- **Subsystem:** %s", renderInlineCode(safeSub)),
 				fmt.Sprintf("- **Files:** %d", len(chunk.Files)),
 				fmt.Sprintf("- **Total Bytes:** %d", chunk.TotalBytes),
 				fmt.Sprintf("- **Oversized:** %s", oversizedLabel),
@@ -1042,8 +1134,8 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 					lines = append(lines, fmt.Sprintf(
 						"| %s | %s | %s |",
 						escapeMDCell(renderInlineCode(trig.Category)),
-						escapeMDCell(renderInlineCode(trig.Path)),
-						escapeMDCell(strings.Join(trig.Reasons, "; ")),
+						escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
+						escapeMDCell(prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))),
 					))
 				}
 			}
@@ -1053,8 +1145,8 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 					lines = append(lines, fmt.Sprintf(
 						"| %s | %s | %s |",
 						escapeMDCell(renderInlineCode(trig.Category)),
-						escapeMDCell(renderInlineCode(trig.Path)),
-						escapeMDCell(strings.Join(trig.Reasons, "; ")),
+						escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
+						escapeMDCell(prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))),
 					))
 				}
 			}
@@ -1068,7 +1160,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 			}
 			lines = append(lines, "", "#### Assigned Files", "")
 			for _, relPath := range chunk.Files {
-				lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(relPath)))
+				lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(prescreens.RedactSecretsInText(relPath))))
 			}
 		}
 	}
@@ -1302,11 +1394,11 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 			"| --- | --- | --- |",
 		)
 		for _, trig := range in.SecurityTriggers {
-			reasonsText := strings.Join(trig.Reasons, "; ")
+			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s |",
 				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(trig.Path)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
 				escapeMDCell(reasonsText),
 			))
 		}
@@ -1334,11 +1426,11 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 			"| --- | --- | --- |",
 		)
 		for _, trig := range in.PerformanceTriggers {
-			reasonsText := strings.Join(trig.Reasons, "; ")
+			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s |",
 				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(trig.Path)),
+				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
 				escapeMDCell(reasonsText),
 			))
 		}
@@ -1454,7 +1546,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 			"",
 		)
 		for _, p := range in.BlockedFiles {
-			lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(p)))
+			lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(prescreens.RedactSecretsInText(p))))
 		}
 	}
 

@@ -36,9 +36,22 @@ func initGitFixture(t *testing.T, dir, defaultBranch string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	runGitFixture(t, dir, "init", "-b", defaultBranch)
-	runGitFixture(t, dir, "config", "user.name", "Test User")
-	runGitFixture(t, dir, "config", "user.email", "test@example.com")
+	runGitFixture(t, dir, "init", "--quiet", "-b", defaultBranch)
+	// Write test identity & disable commit signing directly in .git/config to avoid
+	// spawning 2-3 extra git.exe processes per repo init on Windows CI.
+	cfgPath := filepath.Join(dir, ".git", "config")
+	f, err := os.OpenFile(cfgPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open %s: %v", cfgPath, err)
+	}
+	_, writeErr := f.WriteString("\n[user]\n\tname = Test User\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n")
+	closeErr := f.Close()
+	if writeErr != nil {
+		t.Fatalf("write %s: %v", cfgPath, writeErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close %s: %v", cfgPath, closeErr)
+	}
 }
 
 func TestStage4CheckBarCLIBehaviorAndSanitization(t *testing.T) {
