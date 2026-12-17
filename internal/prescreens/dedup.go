@@ -16,6 +16,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
 // Canonical dedup rule IDs, clone types, partitions, and default thresholds.
@@ -246,40 +247,109 @@ var dedupExtStyles = map[string]lexStyle{
 	".m":      lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
 	".mm":     lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
 	// Web / Scripting / Functional
-	".php":  lexSlashLine | lexSlashBlock | lexHashLine | lexDoubleQuote | lexSingleQuote,
-	".rb":   lexHashLine | lexDoubleQuote | lexSingleQuote,
-	".rake": lexHashLine | lexDoubleQuote | lexSingleQuote,
-	".ex":   lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote,
-	".exs":  lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote,
-	".lua":  lexDashLine | lexDoubleQuote | lexSingleQuote,
-	".pl":   lexHashLine | lexDoubleQuote | lexSingleQuote,
-	".pm":   lexHashLine | lexDoubleQuote | lexSingleQuote,
-	".t":    lexHashLine | lexDoubleQuote | lexSingleQuote,
-	".sh":   lexHashLine | lexDoubleQuote | lexSingleQuote | lexBacktickEsc,
-	".bash": lexHashLine | lexDoubleQuote | lexSingleQuote | lexBacktickEsc,
-	".zsh":  lexHashLine | lexDoubleQuote | lexSingleQuote | lexBacktickEsc,
-	".bats": lexHashLine | lexDoubleQuote | lexSingleQuote | lexBacktickEsc,
-	".ps1":  lexHashLine | lexPSBlock | lexDoubleQuote | lexSingleQuote,
-	".psm1": lexHashLine | lexPSBlock | lexDoubleQuote | lexSingleQuote,
-	".psd1": lexHashLine | lexPSBlock | lexDoubleQuote | lexSingleQuote,
-	".r":    lexHashLine | lexDoubleQuote | lexSingleQuote,
-	// Enterprise / Query / IaC / Policy / Markup
-	".vb":     lexQuoteLine | lexDoubleQuote | lexFoldKeyword,
-	".sql":    lexDashLine | lexSlashBlock | lexSingleQuote | lexDoubleQuote | lexFoldKeyword,
-	".cob":    lexCobolLine | lexDoubleQuote | lexSingleQuote | lexFoldKeyword,
-	".cbl":    lexCobolLine | lexDoubleQuote | lexSingleQuote | lexFoldKeyword,
-	".cpy":    lexCobolLine | lexDoubleQuote | lexSingleQuote | lexFoldKeyword,
-	".tf":     lexHashLine | lexSlashLine | lexSlashBlock | lexDoubleQuote,
-	".tfvars": lexHashLine | lexSlashLine | lexSlashBlock | lexDoubleQuote,
-	".hcl":    lexHashLine | lexSlashLine | lexSlashBlock | lexDoubleQuote,
-	".rego":   lexHashLine | lexDoubleQuote | lexBacktickRaw,
-	".html":   lexHTMLBlock | lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
-	".htm":    lexHTMLBlock | lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
-	".vue":    lexHTMLBlock | lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
-	".svelte": lexHTMLBlock | lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
-	".css":    lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
-	".scss":   lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
-	".less":   lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".php":     lexSlashLine | lexSlashBlock | lexHashLine | lexDoubleQuote | lexSingleQuote,
+	".phtml":   lexSlashLine | lexSlashBlock | lexHashLine | lexDoubleQuote | lexSingleQuote,
+	".rb":      lexHashLine | lexDoubleQuote | lexSingleQuote,
+	".rake":    lexHashLine | lexDoubleQuote | lexSingleQuote,
+	".gemspec": lexHashLine | lexDoubleQuote | lexSingleQuote,
+	".ex":      lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote,
+	".exs":     lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote,
+	".lua":     lexDashLine | lexDoubleQuote | lexSingleQuote,
+	".pl":      lexHashLine | lexDoubleQuote | lexSingleQuote,
+	".pm":      lexHashLine | lexDoubleQuote | lexSingleQuote,
+	".t":       lexHashLine | lexDoubleQuote | lexSingleQuote,
+	".sh":      lexHashLine | lexDoubleQuote | lexSingleQuote | lexBacktickEsc,
+	".bash":    lexHashLine | lexDoubleQuote | lexSingleQuote | lexBacktickEsc,
+	".zsh":     lexHashLine | lexDoubleQuote | lexSingleQuote | lexBacktickEsc,
+	".bats":    lexHashLine | lexDoubleQuote | lexSingleQuote | lexBacktickEsc,
+	".ps1":     lexHashLine | lexPSBlock | lexDoubleQuote | lexSingleQuote,
+	".psm1":    lexHashLine | lexPSBlock | lexDoubleQuote | lexSingleQuote,
+	".psd1":    lexHashLine | lexPSBlock | lexDoubleQuote | lexSingleQuote,
+	".r":       lexHashLine | lexDoubleQuote | lexSingleQuote,
+	".rmd":     lexHashLine | lexDoubleQuote | lexSingleQuote,
+	// Enterprise / Query / IaC / Policy / Helm / Markup / Companion Formats
+	".vb":       lexQuoteLine | lexDoubleQuote | lexFoldKeyword,
+	".sql":      lexDashLine | lexSlashBlock | lexSingleQuote | lexDoubleQuote | lexFoldKeyword,
+	".cob":      lexCobolLine | lexDoubleQuote | lexSingleQuote | lexFoldKeyword,
+	".cbl":      lexCobolLine | lexDoubleQuote | lexSingleQuote | lexFoldKeyword,
+	".cpy":      lexCobolLine | lexDoubleQuote | lexSingleQuote | lexFoldKeyword,
+	".cut":      lexCobolLine | lexDoubleQuote | lexSingleQuote | lexFoldKeyword,
+	".tf":       lexHashLine | lexSlashLine | lexSlashBlock | lexDoubleQuote,
+	".tfvars":   lexHashLine | lexSlashLine | lexSlashBlock | lexDoubleQuote,
+	".tofu":     lexHashLine | lexSlashLine | lexSlashBlock | lexDoubleQuote,
+	".hcl":      lexHashLine | lexSlashLine | lexSlashBlock | lexDoubleQuote,
+	".rego":     lexHashLine | lexDoubleQuote | lexBacktickRaw,
+	".tpl":      lexHTMLBlock | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".html":     lexHTMLBlock | lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".htm":      lexHTMLBlock | lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".vue":      lexHTMLBlock | lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".svelte":   lexHTMLBlock | lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".astro":    lexHTMLBlock | lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".css":      lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".scss":     lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".sass":     lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".less":     lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".gd":       lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote,
+	".glsl":     lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".hlsl":     lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".wgsl":     lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".shader":   lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".gdshader": lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".compute":  lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".cginc":    lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".vert":     lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".frag":     lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".comp":     lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".usf":      lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".ush":      lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".metal":    lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote,
+	".qml":      lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc,
+}
+
+// DedupLanguageRegistry declares Tier 1 Type-1/Type-2 structural duplication
+// coverage for all 27 canonical languages in exact testparsers.SupportedLanguageNames() order.
+var DedupLanguageRegistry = []LanguageCapability{
+	{Name: "Python", Status: LanguageSupported, Extensions: []string{".py", ".pyi"}},
+	{Name: "JS/TS/TSX", Status: LanguageSupported, Extensions: []string{".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}},
+	{Name: "Go", Status: LanguageSupported, Extensions: []string{".go"}},
+	{Name: "Rust", Status: LanguageSupported, Extensions: []string{".rs"}},
+	{Name: "Java", Status: LanguageSupported, Extensions: []string{".java"}},
+	{Name: "Kotlin", Status: LanguageSupported, Extensions: []string{".kt", ".kts"}},
+	{Name: "C#", Status: LanguageSupported, Extensions: []string{".cs"}},
+	{Name: "Swift", Status: LanguageSupported, Extensions: []string{".swift"}},
+	{Name: "PHP", Status: LanguageSupported, Extensions: []string{".php", ".phtml"}},
+	{Name: "Zig", Status: LanguageSupported, Extensions: []string{".zig"}},
+	{Name: "C/C++", Status: LanguageSupported, Extensions: []string{".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}},
+	{Name: "Dart", Status: LanguageSupported, Extensions: []string{".dart"}},
+	{Name: "Gleam", Status: LanguageSupported, Extensions: []string{".gleam"}},
+	{Name: "Elixir", Status: LanguageSupported, Extensions: []string{".ex", ".exs"}},
+	{Name: "Scala", Status: LanguageSupported, Extensions: []string{".scala", ".sc"}},
+	{Name: "Ruby", Status: LanguageSupported, Extensions: []string{".rb", ".rake", ".gemspec"}},
+	{Name: "Lua", Status: LanguageSupported, Extensions: []string{".lua"}},
+	{Name: "Perl", Status: LanguageSupported, Extensions: []string{".pl", ".pm", ".t"}},
+	{Name: "Bats", Status: LanguageSupported, Extensions: []string{".bats", ".sh", ".bash", ".zsh"}},
+	{Name: "PowerShell", Status: LanguageSupported, Extensions: []string{".ps1", ".psm1", ".psd1"}},
+	{Name: "R", Status: LanguageSupported, Extensions: []string{".r", ".rmd"}},
+	{Name: "VB.NET", Status: LanguageSupported, Extensions: []string{".vb"}},
+	{Name: "SQL", Status: LanguageSupported, Extensions: []string{".sql"}},
+	{Name: "COBOL", Status: LanguageSupported, Extensions: []string{".cbl", ".cob", ".cpy", ".cut"}},
+	{Name: "Terraform/OpenTofu", Status: LanguageSupported, Extensions: []string{".tf", ".tfvars", ".tofu", ".hcl"}},
+	{Name: "OPA/Rego", Status: LanguageSupported, Extensions: []string{".rego"}},
+	{Name: "Helm", Status: LanguageSupported, Extensions: []string{".tpl"}, Rationale: "Helm .tpl template helpers are tokenized; declarative .yaml/.yml manifests are intentionally skipped"},
+}
+
+// DedupCompanionRegistry declares Tier 1 structural duplication coverage for all
+// 9 canonical companion formats in exact perfspecs.CompanionFormatNames order.
+var DedupCompanionRegistry = []LanguageCapability{
+	{Name: "Web Markup & Components", Status: LanguageSupported, Extensions: []string{".html", ".htm", ".vue", ".svelte", ".astro", ".jsx", ".tsx"}},
+	{Name: "Web Stylesheets", Status: LanguageSupported, Extensions: []string{".css", ".scss", ".sass", ".less"}},
+	{Name: "GDScript", Status: LanguageSupported, Extensions: []string{".gd"}},
+	{Name: "Game Engine & Shaders", Status: LanguageSupported, Extensions: []string{".glsl", ".hlsl", ".wgsl", ".shader", ".gdshader", ".compute", ".cginc", ".vert", ".frag", ".comp", ".usf", ".ush", ".metal"}},
+	{Name: "Mobile Layout & Apple UI", Status: LanguageNotApplicable, Rationale: "Android XML layouts, Storyboards, and XIBs are tool-generated declarative interface markup"},
+	{Name: "Desktop UI", Status: LanguageSupported, Extensions: []string{".qml"}, Rationale: "QML component scripts are tokenized; declarative .xaml/.ui XML files are intentionally skipped"},
+	{Name: "Notebooks", Status: LanguageNotApplicable, Rationale: "Jupyter .ipynb files are JSON cell containers with outputs and metadata rather than plain source"},
+	{Name: "Web & App Bundlers", Status: LanguageNotApplicable, Rationale: "Bundler configs (webpack/vite/tsconfig) are declarative per-project build configurations"},
+	{Name: "Containers & Serverless", Status: LanguageNotApplicable, Rationale: "Dockerfiles and serverless YAML/TOML manifests are declarative infrastructure descriptors"},
 }
 
 var dedupBuiltInSkipDirs = map[string]bool{
@@ -301,6 +371,10 @@ var dedupBuiltInSkipDirs = map[string]bool{
 	".zig-cache":    true,
 	"zig-out":       true,
 	"_build":        true,
+	"bin":           true,
+	"obj":           true,
+	"deps":          true,
+	"out":           true,
 	"coverage":      true,
 }
 
@@ -493,11 +567,15 @@ func isBuiltInGeneratedFile(baseLower string) bool {
 }
 
 // ClassifyDedupPartition classifies relPath into PartitionProd ("prod") or
-// PartitionTest ("test") using multi-language test filename conventions and
-// dedicated test directory segments (never blindly treating Go's `tests.roots`
-// like `internal` or `.` as test files).
+// PartitionTest ("test") by delegating first to testparsers.MatchesTestPath
+// (covering all 27 registered languages without disk I/O), followed by companion
+// test filename conventions and dedicated test directory segments (never blindly
+// treating Go's `tests.roots` like `internal` or `.` as test files).
 func ClassifyDedupPartition(relPath string) string {
 	norm := strings.ReplaceAll(relPath, `\`, "/")
+	if testparsers.MatchesTestPath(norm) {
+		return PartitionTest
+	}
 	parts := strings.Split(norm, "/")
 	for i := 0; i+1 < len(parts); i++ {
 		seg := strings.ToLower(parts[i])
@@ -511,10 +589,7 @@ func ClassifyDedupPartition(relPath string) string {
 	if baseLower == "" {
 		return PartitionProd
 	}
-	if baseLower == "conftest.py" || strings.HasSuffix(baseLower, ".bats") || strings.HasSuffix(baseLower, ".t") {
-		return PartitionTest
-	}
-	if strings.HasSuffix(baseLower, ".tftest.hcl") || strings.HasSuffix(baseLower, ".tests.ps1") {
+	if baseLower == "conftest.py" || testparsers.UnsupportedTestFileRe.MatchString(base) {
 		return PartitionTest
 	}
 
@@ -535,7 +610,7 @@ func ClassifyDedupPartition(relPath string) string {
 		}
 	}
 
-	// Case-sensitive CamelCase test suffixes (Java/Kotlin/C#/Scala/Swift/PHP/VB).
+	// Case-sensitive CamelCase test suffixes (companion formats & generic fallback).
 	for _, sfx := range []string{"Test", "Tests", "Spec", "Specs", "IT"} {
 		if len(stem) > len(sfx) && strings.HasSuffix(stem, sfx) {
 			return PartitionTest

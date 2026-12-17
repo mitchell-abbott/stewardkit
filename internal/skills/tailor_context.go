@@ -36,8 +36,8 @@ const (
 	// maxRootDirScanEntries bounds root ReadDir scanning for wildcard project files.
 	maxRootDirScanEntries = 256
 
-	// maxWildcardProjectFiles caps root *.csproj / *.fsproj / *.uproject matches.
-	maxWildcardProjectFiles = 4
+	// maxWildcardProjectFiles caps root *.csproj / *.vbproj / *.fsproj / *.uproject / *.rockspec / *.psd1 matches.
+	maxWildcardProjectFiles = 8
 
 	// maxExtractedDeps caps extracted dependencies per manifest.
 	maxExtractedDeps = 24
@@ -75,9 +75,19 @@ var (
 		"Package.swift",
 		"project.godot",
 		"mix.exs",
+		"gleam.toml",
 		"build.zig",
+		"build.zig.zon",
 		"build.sbt",
 		"CMakeLists.txt",
+		"Chart.yaml",
+		"DESCRIPTION",
+		"renv.lock",
+		"cpanfile",
+		"Makefile.PL",
+		"Build.PL",
+		".terraform.lock.hcl",
+		"versions.tf",
 		"Makefile",
 		"Dockerfile",
 		"docker-compose.yml",
@@ -92,21 +102,33 @@ var (
 	csprojPkgRefRE      = regexp.MustCompile(`<PackageReference\s+[^>]*Include=["']([^"']{1,128})["']`)
 	pomJavaVerRE        = regexp.MustCompile(`<(?:java\.version|maven\.compiler\.(?:release|source|target))>([^<]{1,32})</`)
 	pomArtifactRE       = regexp.MustCompile(`<artifactId>([^<]{1,128})</artifactId>`)
-	gradleToolchainRE   = regexp.MustCompile(`(?:jvmToolchain\(|sourceCompatibility\s*=\s*|JavaVersion\.VERSION_)([A-Za-z0-9_."']{1,32})`)
+	gradleToolchainRE   = regexp.MustCompile(`(?:jvmToolchain\(\s*|sourceCompatibility\s*=\s*|JavaVersion\.VERSION_)["']?([A-Za-z0-9_.]{1,32})["']?(?:[\s,)]|$)`)
 	gradleDepRE         = regexp.MustCompile(`(?:implementation|api|testImplementation|runtimeOnly)\s*\(?\s*["']([^"']{1,160})["']`)
 	swiftToolsVerRE     = regexp.MustCompile(`//\s*swift-tools-version:\s*([0-9.]+)`)
 	swiftPkgDepRE       = regexp.MustCompile(`\.package\([^)]*url:\s*"([^"]{1,200})"`)
 	elixirVerRE         = regexp.MustCompile(`elixir:\s*"([^"]{1,64})"`)
 	elixirDepRE         = regexp.MustCompile(`\{:([a-z0-9_]{1,64})\s*,`)
 	cmakeMinVerRE       = regexp.MustCompile(`(?i)cmake_minimum_required\s*\(\s*VERSION\s+([0-9.]+)`)
-	cmakeFindPkgRE      = regexp.MustCompile(`(?i)find_package\s*\(\s*([A-Za-z0-9_+-]{1,64})`)
+	cmakeFindPkgRE      = regexp.MustCompile(`(?i)find_package\s*\(\s*([A-Za-z0-9_+-]{1,64})(?:[\s)]|$)`)
 	sbtScalaVerRE       = regexp.MustCompile(`scalaVersion\s*:=\s*"([^"]{1,32})"`)
 	godotFeaturesRE     = regexp.MustCompile(`config/features=PackedStringArray\(([^)]+)\)`)
 	godotNameRE         = regexp.MustCompile(`config/name="([^"]{1,128})"`)
 	zigMinVerRE         = regexp.MustCompile(`minimum_zig_version\s*=\s*"([^"]{1,32})"`)
+	helmAPIVerRE        = regexp.MustCompile(`^\s*apiVersion:\s*["']?([^"'\r\n#]{1,32})["']?(?:\s*(?:#.*)?)?$`)
+	helmAppVerRE        = regexp.MustCompile(`^\s*appVersion:\s*["']?([^"'\r\n#]{1,32})["']?(?:\s*(?:#.*)?)?$`)
+	helmDepNameRE       = regexp.MustCompile(`^\s*-\s*name:\s*["']?([A-Za-z0-9_.-]{1,64})["']?(?:\s*(?:#.*)?)?$`)
+	rDescVerRE          = regexp.MustCompile(`(?i)\bR\s*\(([^)]{1,32})\)`)
+	rDescPkgRE          = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9.]{0,63})(?:[\s(]|$)`)
+	cpanRequiresRE      = regexp.MustCompile(`^\s*(?:requires|recommends|suggests)\s+["']([^"']{1,128})["'](?:\s*,\s*["']([^"']{1,32})["'])?`)
+	perlBuildDepRE      = regexp.MustCompile(`["']([A-Za-z][A-Za-z0-9_:]{0,127})["']\s*=>\s*["']?([^"',}\n]{1,32})["']?`)
+	perlMinVerRE        = regexp.MustCompile(`(?:MIN_PERL_VERSION|perl)\s*=>\s*["']?([0-9._v]{1,32})["']?`)
+	rockspecDepRE       = regexp.MustCompile(`^["']([A-Za-z][A-Za-z0-9_.-]{0,63})(?:\s*([<>=~]+\s*[0-9.]+))?["']$`)
+	tfReqVerRE          = regexp.MustCompile(`required_version\s*=\s*"([^"]{1,64})"`)
+	tfProviderSrcRE     = regexp.MustCompile(`(?:source\s*=\s*"([^"]{1,160})"|provider\s+"([^"]{1,160})")`)
+	psd1PSVerRE         = regexp.MustCompile(`(?i)PowerShellVersion\s*=\s*["']([^"']{1,32})["']`)
 	dockerfileFromRE    = regexp.MustCompile(`(?i)^\s*FROM\s+(?:--platform=[^\s]+\s+)?([^\s]+)`)
 	composeServiceRE    = regexp.MustCompile(`^  ([A-Za-z0-9][A-Za-z0-9_.-]{0,63}):(?:\s*(?:#.*)?)?$`)
-	pubspecSDKRE        = regexp.MustCompile(`^\s*sdk:\s*["']?([^"'\n#]{1,64})["']?`)
+	pubspecSDKRE        = regexp.MustCompile(`^\s*sdk:\s*["']?([^"'\r\n#]{1,64})["']?(?:\s*(?:#.*)?)?$`)
 	pubspecDepRE        = regexp.MustCompile(`^  ([a-z0-9_]{1,64}):`)
 	stewardkitManagedRE = regexp.MustCompile(`(?s)<!--\s*stewardkit:start\s*-->.*?<!--\s*stewardkit:end\s*-->`)
 
@@ -119,6 +141,57 @@ var (
 	extraProviderTokenRE    = regexp.MustCompile(`(^|[^A-Za-z0-9])(npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})`)
 	inlineSecretAssignRE    = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]{0,40}(?:_?TOKEN|_?SECRET|_?API_?KEY|_?ACCESS_?KEY|_?PRIVATE_?KEY|_?PASSWORD|_?PASSWD|_?AUTH_?KEY))\s*([=:])\s*("[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"'` + "`" + `;,]{6,})`)
 )
+
+// ManifestSupportStatus indicates whether a canonical language defines a
+// standard root-level stack manifest inspected by InspectRepoContext.
+type ManifestSupportStatus string
+
+const (
+	ManifestSupported      ManifestSupportStatus = "supported"
+	ManifestNoRootManifest ManifestSupportStatus = "no_root_manifest"
+)
+
+// ManifestLanguageCapability declares root-manifest inspection coverage for a
+// canonical language in InspectRepoContext.
+type ManifestLanguageCapability struct {
+	Name      string
+	Status    ManifestSupportStatus
+	Manifests []string
+	Rationale string
+}
+
+// ManifestLanguageRegistry declares root-manifest discovery coverage for all 27
+// canonical languages in exact testparsers.SupportedLanguageNames() order:
+// 23 supported languages + 4 explicit no_root_manifest languages.
+var ManifestLanguageRegistry = []ManifestLanguageCapability{
+	{Name: "Python", Status: ManifestSupported, Manifests: []string{"pyproject.toml", "requirements.txt"}},
+	{Name: "JS/TS/TSX", Status: ManifestSupported, Manifests: []string{"package.json"}},
+	{Name: "Go", Status: ManifestSupported, Manifests: []string{"go.mod"}},
+	{Name: "Rust", Status: ManifestSupported, Manifests: []string{"Cargo.toml"}},
+	{Name: "Java", Status: ManifestSupported, Manifests: []string{"pom.xml", "build.gradle"}},
+	{Name: "Kotlin", Status: ManifestSupported, Manifests: []string{"build.gradle.kts", "build.gradle"}},
+	{Name: "C#", Status: ManifestSupported, Manifests: []string{"*.csproj"}},
+	{Name: "Swift", Status: ManifestSupported, Manifests: []string{"Package.swift"}},
+	{Name: "PHP", Status: ManifestSupported, Manifests: []string{"composer.json"}},
+	{Name: "Zig", Status: ManifestSupported, Manifests: []string{"build.zig", "build.zig.zon"}},
+	{Name: "C/C++", Status: ManifestSupported, Manifests: []string{"CMakeLists.txt", "*.uproject"}},
+	{Name: "Dart", Status: ManifestSupported, Manifests: []string{"pubspec.yaml"}},
+	{Name: "Gleam", Status: ManifestSupported, Manifests: []string{"gleam.toml"}},
+	{Name: "Elixir", Status: ManifestSupported, Manifests: []string{"mix.exs"}},
+	{Name: "Scala", Status: ManifestSupported, Manifests: []string{"build.sbt"}},
+	{Name: "Ruby", Status: ManifestSupported, Manifests: []string{"Gemfile"}},
+	{Name: "Lua", Status: ManifestSupported, Manifests: []string{"*.rockspec"}},
+	{Name: "Perl", Status: ManifestSupported, Manifests: []string{"cpanfile", "Makefile.PL", "Build.PL"}},
+	{Name: "Bats", Status: ManifestNoRootManifest, Rationale: "Shell/Bats projects have no standardized root package manifest; build scripts typically live in Makefile or CI workflows"},
+	{Name: "PowerShell", Status: ManifestSupported, Manifests: []string{"*.psd1"}},
+	{Name: "R", Status: ManifestSupported, Manifests: []string{"DESCRIPTION", "renv.lock"}},
+	{Name: "VB.NET", Status: ManifestSupported, Manifests: []string{"*.vbproj"}},
+	{Name: "SQL", Status: ManifestNoRootManifest, Rationale: "Standalone SQL schemas and migration suites are embedded in application repos without a universal root SQL manifest"},
+	{Name: "COBOL", Status: ManifestNoRootManifest, Rationale: "COBOL programs and copybooks have no universal cross-compiler root package manifest"},
+	{Name: "Terraform/OpenTofu", Status: ManifestSupported, Manifests: []string{".terraform.lock.hcl", "versions.tf"}},
+	{Name: "OPA/Rego", Status: ManifestNoRootManifest, Rationale: "OPA/Rego policy bundles have no mandatory root manifest filename (optional .manifest is bundle-relative)"},
+	{Name: "Helm", Status: ManifestSupported, Manifests: []string{"Chart.yaml"}},
+}
 
 // TailorContextOptions configures InspectRepoContext.
 type TailorContextOptions struct {
@@ -460,22 +533,18 @@ func InspectRepoContext(
 		}
 	}
 
-	// Discover candidate root manifests: fixed list + bounded wildcard project files.
-	candidates := make([]string, 0, maxInspectedManifests)
-	seenCandidates := make(map[string]bool, maxInspectedManifests)
+	// Discover candidate root manifests: bounded fixed list + bounded wildcard project files.
+	// Actual opened/read manifests are capped strictly by inspectedCount < maxInspectedManifests.
+	wildcardFiles := discoverWildcardRootProjectFiles(rootHandle)
+	candidates := make([]string, 0, len(fixedStackManifests)+len(wildcardFiles))
+	seenCandidates := make(map[string]bool, len(fixedStackManifests)+len(wildcardFiles))
 	for _, name := range fixedStackManifests {
-		if len(candidates) >= maxInspectedManifests {
-			break
-		}
 		if !seenCandidates[name] {
 			seenCandidates[name] = true
 			candidates = append(candidates, name)
 		}
 	}
-	for _, name := range discoverWildcardRootProjectFiles(rootHandle) {
-		if len(candidates) >= maxInspectedManifests {
-			break
-		}
+	for _, name := range wildcardFiles {
 		if !seenCandidates[name] {
 			seenCandidates[name] = true
 			candidates = append(candidates, name)
@@ -666,8 +735,11 @@ func discoverWildcardRootProjectFiles(rootHandle *os.Root) []string {
 		name := e.Name()
 		lower := strings.ToLower(name)
 		if strings.HasSuffix(lower, ".csproj") ||
+			strings.HasSuffix(lower, ".vbproj") ||
 			strings.HasSuffix(lower, ".fsproj") ||
-			strings.HasSuffix(lower, ".uproject") {
+			strings.HasSuffix(lower, ".uproject") ||
+			strings.HasSuffix(lower, ".rockspec") ||
+			strings.HasSuffix(lower, ".psd1") {
 			matched = append(matched, name)
 		}
 	}
@@ -830,51 +902,84 @@ func truncateRunesStreaming(s string, maxChars int) string {
 
 func extractManifestSummary(relPath, content string) ManifestSummary {
 	lower := strings.ToLower(path.Base(relPath))
+	// Structured JSON/TOML parsers decode full values before redaction via sanitizeFact
+	// (so inline-secret redaction cannot break JSON/TOML quoting syntax).
 	switch {
-	case lower == "go.mod":
-		return parseGoModSummary(relPath, content)
 	case lower == "package.json":
 		return parsePackageJSONSummary(relPath, content)
 	case lower == "pyproject.toml":
 		return parsePyprojectTOMLSummary(relPath, content)
-	case lower == "requirements.txt":
-		return parseRequirementsTxtSummary(relPath, content)
 	case lower == "cargo.toml":
 		return parseCargoTOMLSummary(relPath, content)
-	case lower == "pom.xml":
-		return parsePomXMLSummary(relPath, content)
-	case lower == "build.gradle" || lower == "build.gradle.kts":
-		return parseGradleSummary(relPath, content, lower == "build.gradle.kts")
-	case lower == "gemfile":
-		return parseGemfileSummary(relPath, content)
 	case lower == "composer.json":
 		return parseComposerJSONSummary(relPath, content)
-	case lower == "pubspec.yaml":
-		return parsePubspecYAMLSummary(relPath, content)
-	case lower == "package.swift":
-		return parsePackageSwiftSummary(relPath, content)
-	case lower == "project.godot":
-		return parseGodotSummary(relPath, content)
-	case lower == "mix.exs":
-		return parseMixExsSummary(relPath, content)
-	case lower == "build.zig":
-		return parseBuildZigSummary(relPath, content)
-	case lower == "build.sbt":
-		return parseBuildSbtSummary(relPath, content)
-	case lower == "cmakelists.txt":
-		return parseCMakeSummary(relPath, content)
-	case lower == "makefile":
-		return parseMakefileSummary(relPath, content)
-	case lower == "dockerfile":
-		return parseDockerfileSummary(relPath, content)
-	case lower == "docker-compose.yml":
-		return parseDockerComposeSummary(relPath, content)
-	case strings.HasSuffix(lower, ".csproj"):
-		return parseDotNetProjSummary(relPath, content, "C#")
-	case strings.HasSuffix(lower, ".fsproj"):
-		return parseDotNetProjSummary(relPath, content, "F#")
+	case lower == "gleam.toml":
+		return parseGleamTOMLSummary(relPath, content)
+	case lower == "renv.lock":
+		return parseRenvLockSummary(relPath, content)
 	case strings.HasSuffix(lower, ".uproject"):
 		return parseUProjectSummary(relPath, content)
+	}
+
+	// All regex/line-based manifest parsers receive secret-redacted text BEFORE
+	// any length-bounded regex capture so secrets can never be truncated below
+	// redaction-pattern length.
+	redacted := redactTailorContextSecrets(content)
+	switch {
+	case lower == "go.mod":
+		return parseGoModSummary(relPath, redacted)
+	case lower == "requirements.txt":
+		return parseRequirementsTxtSummary(relPath, redacted)
+	case lower == "pom.xml":
+		return parsePomXMLSummary(relPath, redacted)
+	case lower == "build.gradle" || lower == "build.gradle.kts":
+		return parseGradleSummary(relPath, redacted, lower == "build.gradle.kts")
+	case lower == "gemfile":
+		return parseGemfileSummary(relPath, redacted)
+	case lower == "pubspec.yaml":
+		return parsePubspecYAMLSummary(relPath, redacted)
+	case lower == "package.swift":
+		return parsePackageSwiftSummary(relPath, redacted)
+	case lower == "project.godot":
+		return parseGodotSummary(relPath, redacted)
+	case lower == "mix.exs":
+		return parseMixExsSummary(relPath, redacted)
+	case lower == "build.zig":
+		return parseBuildZigSummary(relPath, redacted)
+	case lower == "build.zig.zon":
+		return parseBuildZigZonSummary(relPath, redacted)
+	case lower == "build.sbt":
+		return parseBuildSbtSummary(relPath, redacted)
+	case lower == "cmakelists.txt":
+		return parseCMakeSummary(relPath, redacted)
+	case lower == "chart.yaml":
+		return parseChartYAMLSummary(relPath, redacted)
+	case lower == "description":
+		return parseRDescriptionSummary(relPath, redacted)
+	case lower == "cpanfile":
+		return parseCpanfileSummary(relPath, redacted)
+	case lower == "makefile.pl":
+		return parsePerlBuildPLSummary(relPath, redacted, "Perl / ExtUtils::MakeMaker")
+	case lower == "build.pl":
+		return parsePerlBuildPLSummary(relPath, redacted, "Perl / Module::Build")
+	case lower == ".terraform.lock.hcl" || lower == "versions.tf":
+		return parseTerraformManifestSummary(relPath, redacted)
+	case lower == "makefile":
+		return parseMakefileSummary(relPath, redacted)
+	case lower == "dockerfile":
+		return parseDockerfileSummary(relPath, redacted)
+	case lower == "docker-compose.yml":
+		return parseDockerComposeSummary(relPath, redacted)
+	case strings.HasSuffix(lower, ".csproj"):
+		return parseDotNetProjSummary(relPath, redacted, "C#")
+	case strings.HasSuffix(lower, ".vbproj"):
+		return parseDotNetProjSummary(relPath, redacted, "VB.NET")
+	case strings.HasSuffix(lower, ".fsproj"):
+		return parseDotNetProjSummary(relPath, redacted, "F#")
+	case strings.HasSuffix(lower, ".rockspec"):
+		return parseLuaRockspecSummary(relPath, redacted)
+	case strings.HasSuffix(lower, ".psd1"):
+		return parsePowerShellPSD1Summary(relPath, redacted)
 	default:
 		return ManifestSummary{Path: relPath, Ecosystem: "unknown"}
 	}
@@ -1024,7 +1129,11 @@ func parsePyprojectTOMLSummary(relPath, content string) ManifestSummary {
 		if deps, ok := proj["dependencies"].([]any); ok {
 			for _, d := range deps {
 				if ds, ok := d.(string); ok {
-					if m := reqPkgNameRE.FindStringSubmatch(strings.TrimSpace(ds)); len(m) == 2 {
+					redactedDep := redactTailorContextSecrets(strings.TrimSpace(ds))
+					if strings.Contains(redactedDep, "***REDACTED***") || strings.Contains(redactedDep, "[REDACTED]") {
+						continue
+					}
+					if m := reqPkgNameRE.FindStringSubmatch(redactedDep); len(m) == 2 {
 						summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
 					}
 				}
@@ -1078,7 +1187,7 @@ func parseRequirementsTxtSummary(relPath, content string) ManifestSummary {
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
 			continue
 		}
-		if strings.Contains(line, "://") {
+		if strings.Contains(line, "://") || strings.Contains(line, "***REDACTED***") || strings.Contains(line, "[REDACTED]") {
 			continue
 		}
 		if m := reqPkgNameRE.FindStringSubmatch(line); len(m) == 2 {
@@ -1155,7 +1264,9 @@ func parseGradleSummary(relPath, content string, isKTS bool) ManifestSummary {
 		Languages: langs,
 	}
 	if m := gradleToolchainRE.FindStringSubmatch(content); len(m) == 2 {
-		summary.Runtime = sanitizeFact("jvm " + strings.Trim(m[1], `"'`))
+		if v := strings.Trim(m[1], `"'`); v != "" {
+			summary.Runtime = sanitizeFact("jvm " + v)
+		}
 	}
 	seenDeps := make(map[string]bool)
 	for _, m := range gradleDepRE.FindAllStringSubmatch(content, maxExtractedDeps*2) {
@@ -1336,6 +1447,665 @@ func parseBuildZigSummary(relPath, content string) ManifestSummary {
 	}
 	if m := zigMinVerRE.FindStringSubmatch(content); len(m) == 2 {
 		summary.Runtime = sanitizeFact("zig " + m[1])
+	}
+	return summary
+}
+
+func parseGleamTOMLSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Gleam",
+		Languages: []string{"Gleam"},
+	}
+	var raw map[string]any
+	if err := toml.Unmarshal([]byte(content), &raw); err != nil {
+		return summary
+	}
+	if gv, ok := raw["gleam"].(string); ok && strings.TrimSpace(gv) != "" {
+		summary.Runtime = sanitizeFact("gleam " + strings.TrimSpace(gv))
+	}
+	seenDeps := make(map[string]bool)
+	for _, sec := range []string{"dependencies", "dev-dependencies", "dev_dependencies"} {
+		if deps, ok := raw[sec].(map[string]any); ok {
+			keys := make([]string, 0, len(deps))
+			for k := range deps {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, k, maxExtractedDeps)
+			}
+		}
+	}
+	return summary
+}
+
+func isIdentByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isIdentStartByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+func skipASCIIWhitespace(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		i++
+	}
+	return i
+}
+
+func parseBuildZigZonSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Zig",
+		Languages: []string{"Zig"},
+	}
+	if m := zigMinVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("zig " + m[1])
+	}
+
+	n := len(content)
+	skipZigString := func(pos int) int {
+		j := pos + 1
+		for j < n {
+			if content[j] == '\\' {
+				j += 2
+				continue
+			}
+			if content[j] == '"' {
+				return j + 1
+			}
+			j++
+		}
+		return n
+	}
+	skipZigComment := func(pos int) int {
+		if nl := strings.IndexByte(content[pos:], '\n'); nl >= 0 {
+			return pos + nl + 1
+		}
+		return n
+	}
+
+	// Locate `.dependencies = .{` anywhere in the file (single-line or multiline).
+	depsBraceIdx := -1
+	for i := 0; i < n; {
+		if content[i] == '"' {
+			i = skipZigString(i)
+			continue
+		}
+		if i+1 < n && content[i] == '/' && content[i+1] == '/' {
+			i = skipZigComment(i)
+			continue
+		}
+		if content[i] == '.' && strings.HasPrefix(content[i:], ".dependencies") {
+			afterKey := i + len(".dependencies")
+			if afterKey < n && isIdentByte(content[afterKey]) {
+				i++
+				continue
+			}
+			j := skipASCIIWhitespace(content, afterKey)
+			if j < n && content[j] == '=' {
+				j = skipASCIIWhitespace(content, j+1)
+				if j+1 < n && content[j] == '.' && content[j+1] == '{' {
+					depsBraceIdx = j + 1
+					break
+				}
+			}
+		}
+		i++
+	}
+	if depsBraceIdx < 0 {
+		return summary
+	}
+
+	// Track brace depth strictly inside `.dependencies = .{ ... }` and extract
+	// `.dep_name = .{` ONLY at depth 1; exit cleanly when depth returns to 0.
+	seenDeps := make(map[string]bool)
+	depth := 1
+	for i := depsBraceIdx + 1; i < n && depth > 0; {
+		if content[i] == '"' {
+			i = skipZigString(i)
+			continue
+		}
+		if i+1 < n && content[i] == '/' && content[i+1] == '/' {
+			i = skipZigComment(i)
+			continue
+		}
+		switch content[i] {
+		case '{':
+			depth++
+			i++
+		case '}':
+			depth--
+			i++
+		case '.':
+			if depth == 1 && i+1 < n && isIdentStartByte(content[i+1]) {
+				start := i + 1
+				j := start + 1
+				for j < n && isIdentByte(content[j]) {
+					j++
+				}
+				nameLen := j - start
+				if nameLen >= 1 && nameLen <= 64 {
+					k := skipASCIIWhitespace(content, j)
+					if k < n && content[k] == '=' {
+						k = skipASCIIWhitespace(content, k+1)
+						if k+1 < n && content[k] == '.' && content[k+1] == '{' {
+							summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, content[start:j], maxExtractedDeps)
+							i = k + 1 // land on '{' so next iteration increments depth to 2
+							continue
+						}
+					}
+				}
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return summary
+}
+
+func parseChartYAMLSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Helm",
+		Languages: []string{"Helm"},
+	}
+	var rtParts []string
+	seenAPIVer := false
+	seenAppVer := false
+	inDeps := false
+	seenDeps := make(map[string]bool)
+	for _, rawLine := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
+			inDeps = stripYAMLInlineComment(trimmed) == "dependencies:"
+			if !seenAPIVer {
+				if m := helmAPIVerRE.FindStringSubmatch(rawLine); len(m) == 2 {
+					seenAPIVer = true
+					rtParts = append(rtParts, "helm "+strings.TrimSpace(m[1]))
+					continue
+				}
+			}
+			if !seenAppVer {
+				if m := helmAppVerRE.FindStringSubmatch(rawLine); len(m) == 2 {
+					seenAppVer = true
+					rtParts = append(rtParts, "app "+strings.TrimSpace(m[1]))
+				}
+			}
+			continue
+		}
+		if inDeps {
+			if m := helmDepNameRE.FindStringSubmatch(rawLine); len(m) == 2 {
+				summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+			}
+		}
+	}
+	if len(rtParts) > 0 {
+		summary.Runtime = sanitizeFact(strings.Join(rtParts, ", "))
+	}
+	return summary
+}
+
+func parseRDescriptionSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "R",
+		Languages: []string{"R"},
+	}
+	if m := rDescVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("R " + strings.TrimSpace(m[1]))
+	}
+	inDepField := false
+	seenDeps := make(map[string]bool)
+	for _, rawLine := range strings.Split(content, "\n") {
+		if rawLine == "" {
+			inDepField = false
+			continue
+		}
+		var val string
+		if rawLine[0] == ' ' || rawLine[0] == '\t' {
+			if !inDepField {
+				continue
+			}
+			val = rawLine
+		} else if colon := strings.IndexByte(rawLine, ':'); colon > 0 {
+			field := strings.ToLower(strings.TrimSpace(rawLine[:colon]))
+			inDepField = field == "depends" || field == "imports" || field == "suggests"
+			if !inDepField {
+				continue
+			}
+			val = rawLine[colon+1:]
+		} else {
+			inDepField = false
+			continue
+		}
+		for _, item := range strings.Split(val, ",") {
+			part := strings.TrimSpace(item)
+			if m := rDescPkgRE.FindStringSubmatch(part); len(m) == 2 && m[1] != "R" {
+				summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+			}
+		}
+	}
+	return summary
+}
+
+func parseRenvLockSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "R / renv",
+		Languages: []string{"R"},
+	}
+	var lock struct {
+		R struct {
+			Version string `json:"Version"`
+		} `json:"R"`
+		Packages map[string]any `json:"Packages"`
+	}
+	if err := json.Unmarshal([]byte(content), &lock); err != nil {
+		return summary
+	}
+	if strings.TrimSpace(lock.R.Version) != "" {
+		summary.Runtime = sanitizeFact("R " + strings.TrimSpace(lock.R.Version))
+	}
+	keys := make([]string, 0, len(lock.Packages))
+	for k := range lock.Packages {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	seen := make(map[string]bool)
+	for _, k := range keys {
+		summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seen, k, maxExtractedDeps)
+	}
+	return summary
+}
+
+func parseCpanfileSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Perl / CPAN",
+		Languages: []string{"Perl"},
+	}
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(content, "\n") {
+		if m := cpanRequiresRE.FindStringSubmatch(line); len(m) >= 2 {
+			if strings.EqualFold(m[1], "perl") {
+				if len(m) >= 3 && m[2] != "" && summary.Runtime == "" {
+					summary.Runtime = sanitizeFact("perl " + m[2])
+				}
+				continue
+			}
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seen, m[1], maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parsePerlBuildPLSummary(relPath, content, ecosystem string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: ecosystem,
+		Languages: []string{"Perl"},
+	}
+	if m := perlMinVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("perl " + strings.TrimSpace(m[1]))
+	}
+	seen := make(map[string]bool)
+	for _, m := range perlBuildDepRE.FindAllStringSubmatch(content, maxExtractedDeps*2) {
+		if len(m) >= 2 {
+			k := m[1]
+			if strings.Contains(k, "::") {
+				summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seen, k, maxExtractedDeps)
+			}
+		}
+	}
+	return summary
+}
+
+func parseTerraformManifestSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Terraform / OpenTofu",
+		Languages: []string{"Terraform/OpenTofu"},
+	}
+	if m := tfReqVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("terraform " + strings.TrimSpace(m[1]))
+	}
+	seen := make(map[string]bool)
+	for _, m := range tfProviderSrcRE.FindAllStringSubmatch(content, maxExtractedDeps*2) {
+		if len(m) >= 3 {
+			dep := m[1]
+			if dep == "" {
+				dep = m[2]
+			}
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seen, dep, maxExtractedDeps)
+		}
+	}
+	return summary
+}
+
+func parseLuaRockspecSummary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "Lua / LuaRocks",
+		Languages: []string{"Lua"},
+	}
+	n := len(content)
+	skipLuaString := func(pos int) int {
+		q := content[pos]
+		j := pos + 1
+		for j < n {
+			if content[j] == '\\' {
+				j += 2
+				continue
+			}
+			if content[j] == q {
+				return j + 1
+			}
+			j++
+		}
+		return n
+	}
+	skipLuaComment := func(pos int) int {
+		if strings.HasPrefix(content[pos:], "--[[") {
+			if endRel := strings.Index(content[pos+4:], "]]"); endRel >= 0 {
+				return pos + 4 + endRel + 2
+			}
+			return n
+		}
+		if nl := strings.IndexByte(content[pos:], '\n'); nl >= 0 {
+			return pos + nl + 1
+		}
+		return n
+	}
+
+	// Locate `dependencies = {` outside strings and comments.
+	openBrace := -1
+	for i := 0; i < n; {
+		if content[i] == '"' || content[i] == '\'' {
+			i = skipLuaString(i)
+			continue
+		}
+		if i+1 < n && content[i] == '-' && content[i+1] == '-' {
+			i = skipLuaComment(i)
+			continue
+		}
+		if strings.HasPrefix(content[i:], "dependencies") {
+			prevOK := i == 0 || !isIdentByte(content[i-1])
+			after := i + len("dependencies")
+			nextOK := after >= n || !isIdentByte(content[after])
+			if prevOK && nextOK {
+				j := skipASCIIWhitespace(content, after)
+				if j < n && content[j] == '=' {
+					j = skipASCIIWhitespace(content, j+1)
+					if j < n && content[j] == '{' {
+						openBrace = j
+						break
+					}
+				}
+			}
+		}
+		i++
+	}
+	if openBrace < 0 {
+		return summary
+	}
+
+	// Extract string entries strictly between `dependencies = {` and its matching `}`.
+	seen := make(map[string]bool)
+	depth := 1
+	for i := openBrace + 1; i < n && depth > 0; {
+		if i+1 < n && content[i] == '-' && content[i+1] == '-' {
+			i = skipLuaComment(i)
+			continue
+		}
+		if content[i] == '"' || content[i] == '\'' {
+			end := skipLuaString(i)
+			if depth == 1 && end <= n {
+				if m := rockspecDepRE.FindStringSubmatch(content[i:end]); len(m) >= 2 {
+					if strings.EqualFold(m[1], "lua") {
+						if len(m) >= 3 && m[2] != "" && summary.Runtime == "" {
+							summary.Runtime = sanitizeFact("lua " + strings.TrimSpace(m[2]))
+						}
+					} else {
+						summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seen, m[1], maxExtractedDeps)
+					}
+				}
+			}
+			i = end
+			continue
+		}
+		switch content[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+		}
+		i++
+	}
+	return summary
+}
+
+func isValidPSD1ModuleName(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func readPSD1Quoted(s string, pos int) (val string, nextPos int, ok bool) {
+	n := len(s)
+	if pos >= n || (s[pos] != '\'' && s[pos] != '"') {
+		return "", pos, false
+	}
+	q := s[pos]
+	var b strings.Builder
+	j := pos + 1
+	for j < n {
+		c := s[j]
+		if q == '\'' {
+			if c == '\'' {
+				if j+1 < n && s[j+1] == '\'' {
+					b.WriteByte('\'')
+					j += 2
+					continue
+				}
+				return b.String(), j + 1, true
+			}
+			b.WriteByte(c)
+			j++
+			continue
+		}
+		if c == '`' && j+1 < n {
+			b.WriteByte(s[j+1])
+			j += 2
+			continue
+		}
+		if c == '"' {
+			return b.String(), j + 1, true
+		}
+		b.WriteByte(c)
+		j++
+	}
+	return "", n, false
+}
+
+func skipPSD1WSAndComments(s string, i int) int {
+	n := len(s)
+	for i < n {
+		switch {
+		case s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n':
+			i++
+		case s[i] == '#':
+			if nl := strings.IndexByte(s[i:], '\n'); nl >= 0 {
+				i += nl + 1
+			} else {
+				return n
+			}
+		case i+1 < n && s[i] == '<' && s[i+1] == '#':
+			if endRel := strings.Index(s[i+2:], "#>"); endRel >= 0 {
+				i += 2 + endRel + 2
+			} else {
+				return n
+			}
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func parsePowerShellPSD1Summary(relPath, content string) ManifestSummary {
+	summary := ManifestSummary{
+		Path:      relPath,
+		Ecosystem: "PowerShell",
+		Languages: []string{"PowerShell"},
+	}
+	if m := psd1PSVerRE.FindStringSubmatch(content); len(m) == 2 {
+		summary.Runtime = sanitizeFact("powershell " + strings.TrimSpace(m[1]))
+	}
+
+	n := len(content)
+	hasWordCI := func(pos int, kw string) bool {
+		if pos+len(kw) > n || !strings.EqualFold(content[pos:pos+len(kw)], kw) {
+			return false
+		}
+		prevOK := pos == 0 || !isIdentByte(content[pos-1])
+		after := pos + len(kw)
+		nextOK := after >= n || !isIdentByte(content[after])
+		return prevOK && nextOK
+	}
+
+	// Locate `RequiredModules = ...` outside quotes and comments.
+	valStart := -1
+	for i := 0; i < n; {
+		i = skipPSD1WSAndComments(content, i)
+		if i >= n {
+			break
+		}
+		if content[i] == '\'' || content[i] == '"' {
+			_, nextPos, _ := readPSD1Quoted(content, i)
+			i = nextPos
+			continue
+		}
+		if hasWordCI(i, "RequiredModules") {
+			j := skipPSD1WSAndComments(content, i+len("RequiredModules"))
+			if j < n && content[j] == '=' {
+				valStart = skipPSD1WSAndComments(content, j+1)
+				break
+			}
+		}
+		i++
+	}
+	if valStart < 0 || valStart >= n {
+		return summary
+	}
+
+	seen := make(map[string]bool)
+	addMod := func(name string) {
+		if isValidPSD1ModuleName(name) {
+			summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seen, name, maxExtractedDeps)
+		}
+	}
+
+	// Case 1: Scalar string `RequiredModules = 'Pester'`
+	if content[valStart] == '\'' || content[valStart] == '"' {
+		if val, _, ok := readPSD1Quoted(content, valStart); ok {
+			addMod(val)
+		}
+		return summary
+	}
+
+	// Helper to scan inside a single hashtable `@{ ModuleName = '...'; GUID = '...' }`
+	// starting immediately after `{`. Extracts ONLY `ModuleName` values.
+	scanHashtable := func(start int) int {
+		depth := 1
+		i := start
+		for i < n && depth > 0 {
+			i = skipPSD1WSAndComments(content, i)
+			if i >= n {
+				break
+			}
+			if content[i] == '\'' || content[i] == '"' {
+				_, nextPos, _ := readPSD1Quoted(content, i)
+				i = nextPos
+				continue
+			}
+			if content[i] == '{' {
+				depth++
+				i++
+				continue
+			}
+			if content[i] == '}' {
+				depth--
+				i++
+				continue
+			}
+			if depth == 1 && hasWordCI(i, "ModuleName") {
+				j := skipPSD1WSAndComments(content, i+len("ModuleName"))
+				if j < n && content[j] == '=' {
+					j = skipPSD1WSAndComments(content, j+1)
+					if val, nextPos, ok := readPSD1Quoted(content, j); ok {
+						addMod(val)
+						i = nextPos
+						continue
+					}
+				}
+			}
+			i++
+		}
+		return i
+	}
+
+	// Case 2: Single hashtable `RequiredModules = @{ ModuleName = '...' }`
+	if valStart+1 < n && content[valStart] == '@' && content[valStart+1] == '{' {
+		scanHashtable(valStart + 2)
+		return summary
+	}
+
+	// Case 3: Array `RequiredModules = @('Pester', @{ ModuleName = 'Az.Accounts'; GUID = '...' })`
+	if valStart+1 < n && content[valStart] == '@' && content[valStart+1] == '(' {
+		parenDepth := 1
+		for i := valStart + 2; i < n && parenDepth > 0; {
+			i = skipPSD1WSAndComments(content, i)
+			if i >= n {
+				break
+			}
+			if content[i] == '\'' || content[i] == '"' {
+				val, nextPos, ok := readPSD1Quoted(content, i)
+				if ok && parenDepth == 1 {
+					addMod(val)
+				}
+				i = nextPos
+				continue
+			}
+			if i+1 < n && content[i] == '@' && content[i+1] == '{' {
+				i = scanHashtable(i + 2)
+				continue
+			}
+			switch content[i] {
+			case '(':
+				parenDepth++
+			case ')':
+				parenDepth--
+			}
+			i++
+		}
 	}
 	return summary
 }

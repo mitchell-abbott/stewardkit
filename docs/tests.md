@@ -72,6 +72,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestConfigMatrixDedupPrescreenProfilesFlagsAndExcludedMode`: Verifies `dedup_prescreen` across workflow profiles (`light` skipped; `standard` and `strict` advisory warning without failing or escalating performance audits) in `check-bar`, `sweep-prep`, and `check-delivery`, `--no-prescreens` omission, and fail-closed Excluded Mode behavior.
 - `TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode`: Verifies `sweep-prep --simplify` across diff and baseline scopes for all workflow profiles (`light` skipping `triage` routing while retaining `refactoring`, `standard` and `strict` routing both), honoring `simplify.ignore_globs` and `bar.exempt_review_files` exclusions, setting `owner_checkin_required` by scope, and failing closed in Excluded Mode across diff, scoped, and baseline invocations.
 
+### internal/cli/language_parity_contract_test.go
+
+- `TestUniversalLanguageParityContract`: Verifies exact registry ordering and live behavioral parity across every canonical language adapter and companion format family for test-path classification (`testparsers.MatchesTestPath` and `AdapterForTestPath`), onboarding language/companion registries (`detect`), performance specs and loop/test-skip surfaces (`perfspecs` and `skills.DetectPerformanceSurfaces`), deduplication source/partition classification and performance pre-screens (`prescreens`), specialist domain routing, root stack manifest inspection, and language-scoped security hunk/path triggers (`skills`), auto-extracted interaction-surface symbols (`sweepprep.ExtractChangedSymbols`), and safe runtime-version allowlisting (`checkbar.ScanTestsDocForFigures`).
+
 ### internal/cli/orchestration_mode_contract_test.go
 
 - `TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync`: Verifies `doctor`, `skills`, `sweep-prep`, `config`, and `sync` behavior across every `orchestration_mode` (`subagents`, `auto`, `single-agent`).

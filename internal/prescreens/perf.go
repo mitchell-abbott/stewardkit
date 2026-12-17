@@ -10,21 +10,303 @@ import (
 	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
+	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
 const (
 	maxPyScopeDepth    = 256
 	maxPyPerfFStrDepth = 128
+	maxRustRawHashes   = 64
 )
 
+// PerfPrescreenCapability declares a canonical language's support status for
+// unbounded whole-file read scanning and ReDoS nested-quantifier regex scanning.
+type PerfPrescreenCapability struct {
+	Name                   string
+	Extensions             []string
+	UnboundedReadStatus    LanguageSupportStatus
+	UnboundedReadRationale string
+	RedosRegexStatus       LanguageSupportStatus
+	RedosRegexRationale    string
+
+	unboundedReadRE  *regexp.Regexp
+	regexCallStartRE *regexp.Regexp
+	regexSecondArgRE *regexp.Regexp
+	perlQR           bool
+}
+
+// PerfPrescreenLanguageRegistry declares unbounded-read and ReDoS regex coverage
+// for all 27 canonical languages in exact testparsers.SupportedLanguageNames() order.
+var PerfPrescreenLanguageRegistry = []PerfPrescreenCapability{
+	{
+		Name:                "Python",
+		Extensions:          []string{".py", ".pyi"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\.read_(?:text|bytes)\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\bre\.(?:compile|search|match|fullmatch|sub|findall|finditer)\s*\(\s*`),
+	},
+	{
+		Name:                "JS/TS/TSX",
+		Extensions:          []string{".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\bfs\.readFileSync\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\bnew\s+RegExp\s*\(\s*`),
+	},
+	{
+		Name:                "Go",
+		Extensions:          []string{".go"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\b(?:os\.ReadFile|ioutil\.ReadFile|io\.ReadAll)\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\bregexp\.(?:Must)?Compile(?:POSIX)?\s*\(\s*`),
+	},
+	{
+		Name:                "Rust",
+		Extensions:          []string{".rs"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\bfs::read(?:_to_string)?\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\bRegex(?:Builder)?::new\s*\(\s*`),
+	},
+	{
+		Name:                "Java",
+		Extensions:          []string{".java"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\bFiles\.read(?:AllBytes|String|AllLines)\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\bPattern\.compile\s*\(\s*`),
+	},
+	{
+		Name:                "Kotlin",
+		Extensions:          []string{".kt", ".kts"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`(?:\.read(?:Text|Bytes)\s*\(|\bFiles\.read(?:AllBytes|String|AllLines)\s*\()`),
+		regexCallStartRE:    regexp.MustCompile(`\bRegex\s*\(\s*`),
+	},
+	{
+		Name:                "C#",
+		Extensions:          []string{".cs"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\bFile\.ReadAll(?:Text|Bytes|Lines)(?:Async)?\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\bnew\s+Regex\s*\(\s*`),
+		regexSecondArgRE:    regexp.MustCompile(`\bRegex\.(?:Match|Matches|IsMatch|Replace|Split)\s*\(`),
+	},
+	{
+		Name:                "Swift",
+		Extensions:          []string{".swift"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\b(?:String|Data)\s*\(\s*contentsOf:`),
+		regexCallStartRE:    regexp.MustCompile(`\bNSRegularExpression\s*\(\s*(?:pattern\s*:\s*)?`),
+	},
+	{
+		Name:                "PHP",
+		Extensions:          []string{".php", ".phtml"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\bfile_get_contents\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\bpreg_(?:match|match_all|replace|split)\s*\(\s*`),
+	},
+	{
+		Name:                "Zig",
+		Extensions:          []string{".zig"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageNotApplicable,
+		RedosRegexRationale: "Zig standard library intentionally omits a built-in regular expression engine",
+		unboundedReadRE:     regexp.MustCompile(`\.readToEndAlloc\s*\(`),
+	},
+	{
+		Name:                "C/C++",
+		Extensions:          []string{".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\bistreambuf_iterator\b`),
+		regexCallStartRE:    regexp.MustCompile(`\bstd::w?regex(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\(\s*`),
+	},
+	{
+		Name:                "Dart",
+		Extensions:          []string{".dart"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\.readAs(?:String|Bytes|Lines)Sync\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\bRegExp\s*\(\s*`),
+	},
+	{
+		Name:                "Gleam",
+		Extensions:          []string{".gleam"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\bsimplifile\.read(?:_bits)?\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\bregexp?\.from_string\s*\(\s*`),
+	},
+	{
+		Name:                "Elixir",
+		Extensions:          []string{".ex", ".exs"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\bFile\.read!?\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\bRegex\.compile!?\s*\(\s*`),
+	},
+	{
+		Name:                "Scala",
+		Extensions:          []string{".scala", ".sc"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`(?:\bSource\.fromFile\s*\(|\bFiles\.read(?:AllBytes|String|AllLines)\s*\()`),
+		regexCallStartRE:    regexp.MustCompile(`\bnew\s+Regex\s*\(\s*`),
+	},
+	{
+		Name:                "Ruby",
+		Extensions:          []string{".rb", ".rake", ".gemspec"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\b(?:File|IO)\.read(?:lines)?(?:\s*\(|\s+)`),
+		regexCallStartRE:    regexp.MustCompile(`\bRegexp\.(?:new|compile)\s*\(\s*`),
+	},
+	{
+		Name:                "Lua",
+		Extensions:          []string{".lua"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageNotApplicable,
+		RedosRegexRationale: "Lua uses non-backtracking Lua string patterns rather than POSIX/PCRE regular expressions",
+		unboundedReadRE:     regexp.MustCompile(`:read\s*\(\s*["']\*?a(?:ll)?["']\s*\)`),
+	},
+	{
+		Name:                "Perl",
+		Extensions:          []string{".pl", ".pm", ".t"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`(?:\bread_file\s*\(|->slurp(?:_utf8|_raw)?\b)`),
+		perlQR:              true,
+	},
+	{
+		Name:                "Bats",
+		Extensions:          []string{".bats", ".sh", ".bash", ".zsh"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageNotApplicable,
+		RedosRegexRationale: "POSIX/Bash shell scripts rely on external grep/sed or ERE rather than an in-process regex compiler API",
+		unboundedReadRE:     regexp.MustCompile(`\$\(\s*cat\s+`),
+	},
+	{
+		Name:                "PowerShell",
+		Extensions:          []string{".ps1", ".psm1", ".psd1"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`(?i)\bGet-Content\b.*-Raw\b`),
+		regexCallStartRE:    regexp.MustCompile(`(?i)\[regex\]::new\s*\(\s*`),
+		regexSecondArgRE:    regexp.MustCompile(`(?i)\[regex\]::(?:match|matches|ismatch|replace)\s*\(`),
+	},
+	{
+		Name:                "R",
+		Extensions:          []string{".r", ".R", ".Rmd"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`\b(?:readLines|readChar)\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`\b(?:grepl|gsub|grep|sub|regexpr|gregexpr)\s*\(\s*`),
+	},
+	{
+		Name:                "VB.NET",
+		Extensions:          []string{".vb"},
+		UnboundedReadStatus: LanguageSupported,
+		RedosRegexStatus:    LanguageSupported,
+		unboundedReadRE:     regexp.MustCompile(`(?i)\bFile\.ReadAll(?:Text|Bytes|Lines)(?:Async)?\s*\(`),
+		regexCallStartRE:    regexp.MustCompile(`(?i)\bNew\s+Regex\s*\(\s*`),
+		regexSecondArgRE:    regexp.MustCompile(`(?i)\bRegex\.(?:Match|Matches|IsMatch|Replace|Split)\s*\(`),
+	},
+	{
+		Name:                   "SQL",
+		Extensions:             []string{".sql"},
+		UnboundedReadStatus:    LanguageNotApplicable,
+		UnboundedReadRationale: "Declarative SQL queries and DDL scripts lack a general-purpose host whole-file read API",
+		RedosRegexStatus:       LanguageNotApplicable,
+		RedosRegexRationale:    "SQL regex operators are engine-specific and evaluated inside database query planners rather than host code",
+	},
+	{
+		Name:                   "COBOL",
+		Extensions:             []string{".cbl", ".cob", ".cpy", ".cut"},
+		UnboundedReadStatus:    LanguageNotApplicable,
+		UnboundedReadRationale: "COBOL file I/O uses fixed-record sequential/indexed READ statements rather than unbounded heap slurp APIs",
+		RedosRegexStatus:       LanguageNotApplicable,
+		RedosRegexRationale:    "Standard COBOL syntax has no built-in regular expression compilation API",
+	},
+	{
+		Name:                   "Terraform/OpenTofu",
+		Extensions:             []string{".tf", ".tfvars", ".tofu", ".hcl"},
+		UnboundedReadStatus:    LanguageNotApplicable,
+		UnboundedReadRationale: "HCL configurations are declarative infrastructure plans without general-purpose streaming vs. slurp runtime I/O",
+		RedosRegexStatus:       LanguageSupported,
+		regexCallStartRE:       regexp.MustCompile(`\bregex(?:all)?\s*\(\s*`),
+	},
+	{
+		Name:                   "OPA/Rego",
+		Extensions:             []string{".rego"},
+		UnboundedReadStatus:    LanguageNotApplicable,
+		UnboundedReadRationale: "OPA/Rego policy evaluation has no runtime filesystem-read builtins",
+		RedosRegexStatus:       LanguageSupported,
+		regexCallStartRE:       regexp.MustCompile(`\bregex\.(?:match|find_n|find_all_string_submatch_n|globs_match|split|replace)\s*\(\s*`),
+	},
+	{
+		Name:                   "Helm",
+		Extensions:             []string{".tpl"},
+		UnboundedReadStatus:    LanguageNotApplicable,
+		UnboundedReadRationale: "Helm templates render static chart bundles at deploy time without runtime streaming filesystem I/O",
+		RedosRegexStatus:       LanguageNotApplicable,
+		RedosRegexRationale:    "Helm chart templates render deployment YAML without host-side regex compilation APIs",
+	},
+}
+
 var (
+	// Fallback generic patterns for extensions outside the 27-language registry (e.g., notebooks).
 	unboundedReadRE = regexp.MustCompile(
-		`(?:\.read_text\s*\(|\.read_bytes\s*\(|\bfs\.readFileSync\s*\(|\bos\.ReadFile\s*\(|\bioutil\.ReadFile\s*\()`,
+		`(?:\.read_text\s*\(|\.read_bytes\s*\(|\bfs\.readFileSync\s*\(|\bos\.ReadFile\s*\(|\bioutil\.ReadFile\s*\(|\bio\.ReadAll\s*\()`,
 	)
 	regexCallStartRE = regexp.MustCompile(
 		`(?:\bre\.(?:compile|search|match|fullmatch|sub|findall|finditer)|\bRegex::new|\bregexp\.MustCompile)\s*\(\s*`,
 	)
+	perlQRStartRE = regexp.MustCompile(`\bqr\s*/`)
+
+	extPerfLangKnown          map[string]bool
+	extToPerfUnboundedReadRE  map[string][]*regexp.Regexp
+	extToPerfRegexCallRE      map[string][]*regexp.Regexp
+	extToPerfRegexSecondArgRE map[string][]*regexp.Regexp
+	extSupportsPerlQR         map[string]bool
 )
+
+func init() {
+	extPerfLangKnown = make(map[string]bool, 64)
+	extToPerfUnboundedReadRE = make(map[string][]*regexp.Regexp, 64)
+	extToPerfRegexCallRE = make(map[string][]*regexp.Regexp, 64)
+	extToPerfRegexSecondArgRE = make(map[string][]*regexp.Regexp, 16)
+	extSupportsPerlQR = make(map[string]bool, 4)
+
+	for _, capSpec := range PerfPrescreenLanguageRegistry {
+		seenExt := make(map[string]bool, len(capSpec.Extensions))
+		for _, rawExt := range capSpec.Extensions {
+			ext := strings.ToLower(rawExt)
+			if seenExt[ext] {
+				continue
+			}
+			seenExt[ext] = true
+			extPerfLangKnown[ext] = true
+			if capSpec.unboundedReadRE != nil {
+				extToPerfUnboundedReadRE[ext] = append(extToPerfUnboundedReadRE[ext], capSpec.unboundedReadRE)
+			}
+			if capSpec.regexCallStartRE != nil {
+				extToPerfRegexCallRE[ext] = append(extToPerfRegexCallRE[ext], capSpec.regexCallStartRE)
+			}
+			if capSpec.regexSecondArgRE != nil {
+				extToPerfRegexSecondArgRE[ext] = append(extToPerfRegexSecondArgRE[ext], capSpec.regexSecondArgRE)
+			}
+			if capSpec.perlQR {
+				extSupportsPerlQR[ext] = true
+			}
+		}
+	}
+}
 
 var boundedReadGuardMarkers = []string{
 	"max_bytes",
@@ -32,6 +314,7 @@ var boundedReadGuardMarkers = []string{
 	"read_regular_utf8_bounded",
 	"MAX_",
 	"limit",
+	"LimitReader",
 	"max_size",
 	"DEFAULT_MAX_SCAN_BYTES",
 }
@@ -81,8 +364,6 @@ var perfExcludedDirs = map[string]bool{
 
 var perfExcludedExts = []string{".md", ".markdown", ".rst", ".txt"}
 
-var commentLinePrefixes = []string{"#", "//", "/*", "*", "-- ", "<!--"}
-
 // posixStem mirrors Python's PurePosixPath.stem (strips final suffix when valid).
 func posixStem(name string) string {
 	trimmed := strings.TrimLeft(name, ".")
@@ -97,7 +378,9 @@ func posixStem(name string) string {
 	return name[:leadDots+dotIdx]
 }
 
-// isPerfExcludedPath mirrors Python `_is_perf_excluded_path`.
+// isPerfExcludedPath reports whether relPath should be excluded from
+// performance prescreens (all 27 languages' test paths via testparsers.MatchesTestPath,
+// companion test paths, test directories, and docs/prose files).
 func isPerfExcludedPath(relPath string) bool {
 	norm := strings.ReplaceAll(relPath, `\`, "/")
 	norm = strings.TrimLeft(norm, "/")
@@ -105,6 +388,9 @@ func isPerfExcludedPath(relPath string) bool {
 		norm = norm[2:]
 	}
 	if norm == "" {
+		return true
+	}
+	if testparsers.MatchesTestPath(norm) {
 		return true
 	}
 	cleaned := path.Clean(strings.ToLower(norm))
@@ -122,6 +408,9 @@ func isPerfExcludedPath(relPath string) bool {
 		if strings.HasSuffix(name, ext) {
 			return true
 		}
+	}
+	if testparsers.UnsupportedTestFileRe.MatchString(path.Base(norm)) {
+		return true
 	}
 	if strings.HasPrefix(name, "test_") {
 		return true
@@ -423,27 +712,73 @@ func HasNestedQuantifier(pattern string) bool {
 	return false
 }
 
-// extractQuotedLiteralAt linearly extracts a string literal starting at pos (handles raw/prefix quotes).
-func extractQuotedLiteralAt(line string, pos int) (string, bool) {
+// quoteScanMemo memoizes unclosed string delimiters per line so repeated
+// unclosed quotes or Rust raw-string openings never rescan to EOL in O(L^2).
+type quoteScanMemo struct {
+	failedSimple  [256]bool
+	failedTriple  [256]bool
+	failedRawHash map[int]bool
+}
+
+func (m *quoteScanMemo) markFailedRawHash(hashCount int) {
+	if m == nil {
+		return
+	}
+	if m.failedRawHash == nil {
+		m.failedRawHash = make(map[int]bool)
+	}
+	m.failedRawHash[hashCount] = true
+}
+
+// extractQuotedLiteralAt linearly extracts a string literal starting at pos
+// (handles Python raw/prefix quotes, C# verbatim @"...", and Rust raw r#"..."#).
+// Returns (decodedLiteral, endPosAfterClosingDelim, ok).
+func extractQuotedLiteralAt(line string, pos int, memo *quoteScanMemo) (string, int, bool) {
 	n := len(line)
 	i := pos
 	isRaw := false
-	for i < n && strings.IndexByte("rRuUbB", line[i]) >= 0 {
-		if line[i] == 'r' || line[i] == 'R' {
+	for i < n && strings.IndexByte("rRuUbB@", line[i]) >= 0 {
+		if line[i] == 'r' || line[i] == 'R' || line[i] == '@' {
 			isRaw = true
 		}
 		i++
 	}
 	if i >= n {
-		return "", false
+		return "", 0, false
 	}
+
+	// Rust raw string literal: r#"..."# or r##"..."##
+	if isRaw && line[i] == '#' {
+		hashStart := i
+		for i < n && line[i] == '#' {
+			i++
+		}
+		hashCount := i - hashStart
+		if hashCount > maxRustRawHashes || i >= n || line[i] != '"' {
+			return "", 0, false
+		}
+		if memo != nil && memo.failedRawHash[hashCount] {
+			return "", 0, false
+		}
+		start := i + 1
+		closing := `"` + strings.Repeat("#", hashCount)
+		if endRel := strings.Index(line[start:], closing); endRel >= 0 {
+			return line[start : start+endRel], start + endRel + len(closing), true
+		}
+		memo.markFailedRawHash(hashCount)
+		return "", 0, false
+	}
+
 	quote := line[i]
 	if quote != '"' && quote != '\'' && quote != '`' {
-		return "", false
+		return "", 0, false
 	}
 
 	// Handle triple-quoted Python literals on a single line.
 	if (quote == '"' || quote == '\'') && i+2 < n && line[i+1] == quote && line[i+2] == quote {
+		if memo != nil && memo.failedTriple[quote] {
+			return "", 0, false
+		}
 		delim := line[i : i+3]
 		start := i + 3
 		j := start
@@ -453,20 +788,26 @@ func extractQuotedLiteralAt(line string, pos int) (string, bool) {
 				continue
 			}
 			if strings.HasPrefix(line[j:], delim) {
-				return line[start:j], true
+				return line[start:j], j + 3, true
 			}
 			j++
 		}
-		return "", false
+		if memo != nil {
+			memo.failedTriple[quote] = true
+		}
+		return "", 0, false
 	}
 
+	if memo != nil && memo.failedSimple[quote] {
+		return "", 0, false
+	}
 	j := i + 1
 	var out strings.Builder
 	for j < n {
 		ch := line[j]
 		if quote == '`' {
 			if ch == '`' {
-				return out.String(), true
+				return out.String(), j + 1, true
 			}
 			out.WriteByte(ch)
 			j++
@@ -487,33 +828,223 @@ func extractQuotedLiteralAt(line string, pos int) (string, bool) {
 				j += 2
 				continue
 			}
-			return "", false
+			if memo != nil {
+				memo.failedSimple[quote] = true
+			}
+			return "", 0, false
 		}
 		if ch == quote {
-			return out.String(), true
+			return out.String(), j + 1, true
 		}
 		out.WriteByte(ch)
 		j++
 	}
-	return "", false
+	if memo != nil {
+		memo.failedSimple[quote] = true
+	}
+	return "", 0, false
 }
 
-// extractRegexLiteralsFromLine extracts regex string literals passed to regex compilation/matching APIs in O(len(line)).
-func extractRegexLiteralsFromLine(line string) []string {
-	if strings.IndexByte(line, '(') < 0 {
-		return nil
-	}
-	matches := regexCallStartRE.FindAllStringIndex(line, -1)
+// findSecondArgPositions computes the start byte index of the second argument
+// (immediately after the first top-level ',') for every matched call opening '('
+// in strictly O(len(line)) single-pass time using an explicit delimiter stack.
+// Returned positions are guaranteed strictly ascending.
+func findSecondArgPositions(line string, matches [][]int) []int {
 	if len(matches) == 0 {
 		return nil
 	}
-	literals := make([]string, 0, len(matches))
+	n := len(line)
+	targetOpenParens := make(map[int]bool, len(matches))
 	for _, m := range matches {
-		if lit, ok := extractQuotedLiteralAt(line, m[1]); ok && lit != "" {
-			literals = append(literals, lit)
+		if m[1] > 0 && line[m[1]-1] == '(' {
+			targetOpenParens[m[1]-1] = true
+		}
+	}
+	if len(targetOpenParens) == 0 {
+		return nil
+	}
+
+	type delimFrame struct {
+		delim     byte
+		isTarget  bool
+		seenComma bool
+	}
+	stack := make([]delimFrame, 0, 16)
+	var positions []int
+	var inQuote byte
+	isVerbatim := false
+
+	// Scan from index 0 so preceding string literals enter/exit inQuote cleanly
+	// (preventing quote-state inversion when a fake call appears inside a string).
+	for i := 0; i < n; i++ {
+		ch := line[i]
+		if inQuote != 0 {
+			// Handle C# verbatim doubled quotes (`""`) without closing or clearing isVerbatim.
+			if isVerbatim && inQuote == '"' && ch == '"' && i+1 < n && line[i+1] == '"' {
+				i++
+				continue
+			}
+			if !isVerbatim && ch == '\\' {
+				i++
+				continue
+			}
+			if ch == inQuote {
+				inQuote = 0
+				isVerbatim = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inQuote = '"'
+			isVerbatim = i > 0 && line[i-1] == '@'
+		case '\'', '`':
+			inQuote = ch
+			isVerbatim = ch == '`'
+		case '(':
+			stack = append(stack, delimFrame{
+				delim:    '(',
+				isTarget: targetOpenParens[i],
+			})
+		case '[', '{':
+			stack = append(stack, delimFrame{delim: ch})
+		case ')', ']', '}':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		case ',':
+			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
+				if top.delim == '(' && top.isTarget && !top.seenComma {
+					top.seenComma = true
+					j := i + 1
+					for j < n && (line[j] == ' ' || line[j] == '\t') {
+						j++
+					}
+					if j < n {
+						positions = append(positions, j)
+					}
+				}
+			}
+		}
+	}
+	return positions
+}
+
+// extractPerlQRLiterals extracts Perl qr/.../ regex bodies in strictly O(len(line)).
+func extractPerlQRLiterals(line string) []string {
+	if !strings.Contains(line, "qr") {
+		return nil
+	}
+	matches := perlQRStartRE.FindAllStringIndex(line, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	var literals []string
+	n := len(line)
+	scanFloor := 0
+	for _, m := range matches {
+		start := m[1]
+		if start < scanFloor {
+			continue
+		}
+		j := start
+		closed := false
+		for j < n {
+			if line[j] == '\\' {
+				j += 2
+				continue
+			}
+			if line[j] == '/' {
+				if j > start {
+					literals = append(literals, line[start:j])
+				}
+				scanFloor = j + 1
+				closed = true
+				break
+			}
+			j++
+		}
+		if !closed {
+			// No unescaped '/' remains anywhere to EOL.
+			break
 		}
 	}
 	return literals
+}
+
+// extractRegexLiteralsFromLine extracts regex string literals passed to regex compilation/matching APIs in strictly O(len(line)).
+func extractRegexLiteralsFromLine(line string) []string {
+	return extractRegexLiteralsFromLineForPath(line, "")
+}
+
+func extractRegexLiteralsFromLineForPath(line, relPath string) []string {
+	ext := strings.ToLower(path.Ext(relPath))
+	var firstArgREs []*regexp.Regexp
+	var secondArgREs []*regexp.Regexp
+	checkPerlQR := false
+
+	if ext != "" && extPerfLangKnown[ext] {
+		firstArgREs = extToPerfRegexCallRE[ext]
+		secondArgREs = extToPerfRegexSecondArgRE[ext]
+		checkPerlQR = extSupportsPerlQR[ext]
+	} else {
+		firstArgREs = []*regexp.Regexp{regexCallStartRE}
+	}
+
+	var literals []string
+	if strings.IndexByte(line, '(') >= 0 {
+		var memo quoteScanMemo
+		for _, re := range firstArgREs {
+			scanFloor := 0
+			for _, m := range re.FindAllStringIndex(line, -1) {
+				if m[1] < scanFloor {
+					continue
+				}
+				if lit, endPos, ok := extractQuotedLiteralAt(line, m[1], &memo); ok {
+					scanFloor = endPos
+					if lit != "" {
+						literals = append(literals, lit)
+					}
+				}
+			}
+		}
+		for _, re := range secondArgREs {
+			matches := re.FindAllStringIndex(line, -1)
+			if len(matches) == 0 {
+				continue
+			}
+			scanFloor := 0
+			for _, arg2 := range findSecondArgPositions(line, matches) {
+				if arg2 < scanFloor {
+					continue
+				}
+				if lit, endPos, ok := extractQuotedLiteralAt(line, arg2, &memo); ok {
+					scanFloor = endPos
+					if lit != "" {
+						literals = append(literals, lit)
+					}
+				}
+			}
+		}
+	}
+	if checkPerlQR {
+		literals = append(literals, extractPerlQRLiterals(line)...)
+	}
+	return literals
+}
+
+func matchesUnboundedReadForPath(line, relPath string) bool {
+	ext := strings.ToLower(path.Ext(relPath))
+	if ext != "" && extPerfLangKnown[ext] {
+		for _, re := range extToPerfUnboundedReadRE[ext] {
+			if re.MatchString(line) {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.IndexByte(line, '(') >= 0 && unboundedReadRE.MatchString(line)
 }
 
 // --- Pure-Go Python Scope & Call Performance Analyzer ---
@@ -1577,15 +2108,6 @@ func isOtherCompoundHeader(first, second string) bool {
 	return false
 }
 
-func isCommentLine(stripped string) bool {
-	for _, pfx := range commentLinePrefixes {
-		if strings.HasPrefix(stripped, pfx) {
-			return true
-		}
-	}
-	return false
-}
-
 func hasBoundedReadGuardMarker(line string) bool {
 	for _, marker := range boundedReadGuardMarkers {
 		if strings.Contains(line, marker) {
@@ -1746,18 +2268,19 @@ func scanDiffPerformance(
 		}
 		sort.Ints(guardLines)
 		langPrescreenRules := perfspecs.PrescreenRulesForPath(relPath)
+		commentSyntax := CommentSyntaxForPath(relPath)
 
 		for _, e := range entries {
-			stripped := strings.TrimSpace(e.text)
-			if stripped == "" || isCommentLine(stripped) {
+			code, isComment := StripLeadingComments(e.text, commentSyntax)
+			if isComment {
 				continue
 			}
 
-			hasLParen := strings.IndexByte(e.text, '(') >= 0
+			hasLParen := strings.IndexByte(code, '(') >= 0
 
 			// 2a. Regex literal scan for non-Python files (or Python files absent on disk).
-			if hasLParen && !astParsedPyFiles[relPath] {
-				for _, lit := range extractRegexLiteralsFromLine(e.text) {
+			if (hasLParen || strings.Contains(code, "qr")) && !astParsedPyFiles[relPath] {
+				for _, lit := range extractRegexLiteralsFromLineForPath(code, relPath) {
 					if HasNestedQuantifier(lit) {
 						if !appendFinding(PrescreenFinding{
 							Category: CategoryPerformance,
@@ -1775,7 +2298,7 @@ func scanDiffPerformance(
 			}
 
 			// 2b. Unbounded whole-file read check (O(log N) guard lookup via sort.SearchInts).
-			if hasLParen && unboundedReadRE.MatchString(e.text) {
+			if matchesUnboundedReadForPath(code, relPath) {
 				guardIdx := sort.SearchInts(guardLines, e.line-maxPerfGuardWindow)
 				hasNearbyGuard := guardIdx < len(guardLines) && guardLines[guardIdx] <= e.line+maxPerfGuardWindow
 				if !hasNearbyGuard {
@@ -1786,7 +2309,7 @@ func scanDiffPerformance(
 						Path:     relPath,
 						Line:     intPtr(e.line),
 						Summary:  "Unbounded whole-file read without an apparent size guard",
-						Snippet:  compactSnippet(stripped),
+						Snippet:  compactSnippet(code),
 					}) {
 						return findings
 					}
@@ -1795,7 +2318,7 @@ func scanDiffPerformance(
 
 			// 2c. Extension/path-scoped advisory performance rules (27 languages + 9 companion formats).
 			for _, rule := range langPrescreenRules {
-				if !rule.Matches(e.text) {
+				if !rule.Matches(code) {
 					continue
 				}
 				if !appendFinding(PrescreenFinding{
@@ -1805,7 +2328,7 @@ func scanDiffPerformance(
 					Path:     relPath,
 					Line:     intPtr(e.line),
 					Summary:  rule.Summary,
-					Snippet:  compactSnippet(stripped),
+					Snippet:  compactSnippet(code),
 				}) {
 					return findings
 				}

@@ -5,8 +5,8 @@ tailored: true
 domain: prompt-engineering
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "a2183b64e0b0682715e6b7d43f00845d7932e5bbbd2f720897ad75225f8dacd3"
-generated_at: "2026-12-16T01:45:35Z"
+rules_hash: "dc473d44538532a4e757293c23a95e1b7cb3ca65951617236445586ec2ac9ec3"
+generated_at: "2026-12-16T23:31:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -58,6 +58,10 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
 7. **Config-Matrix Parity Across Instructions (`AGENTS.md`, `docs/intent.md` 1.26):**
    - Author every skill, rule block, and prompt brief to honor all combinations of `orchestration_mode` (`subagents`, `auto`, `single-agent`), `profile` (`light`, `standard`, `strict`), `specialists.tailor_missing` (`auto`, `prompt`, `off`), `specialists.storage` (`cache`, `repo`), and Project/Global/Excluded modes—never hardcoding assumptions from StewardKit's own `strict` dogfooding config.
 
+8. **Universal Language-Registry Parity Rule (`AGENTS.md`, `docs/intent.md` 1.18):**
+   - When authoring or updating bundled skills, domain blueprints, specialist routing briefs, or repo-stored specialists covering language-aware workflows, enforce 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`) across every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker.
+   - Explicitly encode the ban on unlinked ad-hoc extension maps and duplicated per-language test-file classifiers: require an explicit per-language capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), delegation of test-path classification to `testparsers.MatchesTestPath`, and CI enforcement via `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
+
 ## Domain Failure Modes & Anti-Patterns
 
 - **LLM-in-the-Loop Determinism Creep:** Instructing an agent in `SKILL.md` prose to manually compute SHA-256 hashes, diff stats, GFM escaping, timestamp formatting, test-doc parity diffs, or regex secret scans instead of invoking the compiled Go CLI (`stewardkit sweep-prep`, `check-bar`, `check-tests`, `findings`, `nits`, `skills validate`). This violates the Code-First Deterministic Skill Rule, burns context tokens, and causes flaky execution.
@@ -68,6 +72,7 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
 - **Odysseus & Frontmatter Schema Drift:** Adding custom YAML keys to bundled `skills/steward-*/SKILL.md`, renaming/omitting one of the 4 Odysseus H2 headings, adding YAML frontmatter to `rules/AGENTS.md`, or emitting malformed/unbackticked `` `<!-- stewardkit:start -->` `` / `` `<!-- stewardkit:end -->` `` markers inside prose.
 - **Read-Only Reviewer Shell Assumptions:** Writing reviewer prompts or handoff templates that tell read-only, shell-less reviewers to run `git diff`, `grep`, or inspect `.git/` instead of passing `(a)` frozen diff/stat, `(b)` interaction-surface greps, and `(c)` the `.git/` guardrail banner upfront via `stewardkit sweep-prep`.
 - **Unanchored Tailored Skill Stubs:** Writing generic checklist filler, placeholder markers, unverified file paths, or invented CLI flags into tailored `SKILL.md` files—causing Gate C (anti-stub/depth) or Gate D (stack-grounding) failures in `stewardkit skills validate`.
+- **Stack-Biased Prompt & Blueprint Drift:** Authoring language-aware skill prose, blueprints, or tailored specialists that assume only a handful of languages or tolerate ad-hoc extension maps instead of StewardKit's canonical 27-language (`testparsers.AllLanguageAdapters`) + 9-companion-format (`perfspecs.ExtraSurfacePerfSpecs`) parity contract, `testparsers.MatchesTestPath`, and `TestUniversalLanguageParityContract`.
 
 ## Security & Performance Pitfalls
 
@@ -96,8 +101,8 @@ Verify every edit to bundled skills, standing rules, managed templates, blueprin
     ```bash
     stewardkit skills validate --domain <domain> --strict-fingerprint -- <path/to/SKILL.md>
     ```
-- **Config-Matrix & Orchestration-Mode Contract Tests:**
-  - Run `go test ./internal/cli/...` (specifically verifying `internal/cli/orchestration_mode_contract_test.go`, `internal/cli/config_matrix_contract_test.go`, and `internal/cli/skills_tailor_cli_test.go`) whenever changing skill routing, prompt wording tied to CLI flags/modes, or mode-dependent behavior across `light`/`standard`/`strict` and `subagents`/`auto`/`single-agent`.
+- **Config-Matrix, Orchestration-Mode, & Language-Parity Contract Tests:**
+  - Run `go test ./internal/cli/...` (specifically verifying `internal/cli/orchestration_mode_contract_test.go`, `internal/cli/config_matrix_contract_test.go`, `internal/cli/language_parity_contract_test.go`, and `internal/cli/skills_tailor_cli_test.go`) whenever changing skill routing, prompt wording tied to CLI flags/modes, language-aware specialist blueprints, or mode-dependent behavior across `light`/`standard`/`strict` and `subagents`/`auto`/`single-agent`.
 - **Static Bar & Test-Doc Parity Verification:**
   - Run `stewardkit check-bar` to enforce `bar.protected_files` (`docs/intent.md`), 27-language `tests.check_doc_readers` (never write tests that parse repo Markdown docs to assert wording), `bar.no_test_figures_in_docs`, and diff-scoped static pre-screens.
   - Run `stewardkit check-tests` (and `stewardkit check-tests --scaffold` after adding new test functions) to keep `docs/tests.md` in 1:1 behavioral parity without leaking concrete test figures into Markdown.

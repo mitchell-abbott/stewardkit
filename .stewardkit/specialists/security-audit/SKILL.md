@@ -5,8 +5,8 @@ tailored: true
 domain: security-audit
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "a2183b64e0b0682715e6b7d43f00845d7932e5bbbd2f720897ad75225f8dacd3"
-generated_at: "2026-12-16T01:44:56Z"
+rules_hash: "dc473d44538532a4e757293c23a95e1b7cb3ca65951617236445586ec2ac9ec3"
+generated_at: "2026-12-16T23:31:00Z"
 ---
 
 # Application Security Audit Specialist (`security-audit`) — StewardKit
@@ -52,6 +52,9 @@ Every code change touching security-sensitive packages MUST uphold these reposit
 7. **Gate A–E Tailored-Skill Invariants & Gate E Non-Goal Hard Blocker**:
    - `internal/skills/validate.go` enforces Gate A (strict unique lowercase YAML frontmatter, single-line scalars, valid SHA-256 hashes & timestamps), Gate B (CommonMark fence-aware exact 6 H2 sections), Gate C (depth & anti-stub checks), Gate D (raw + decoded frontmatter secret scan + live stack grounding), and Gate E (E1 hidden Unicode BiDi/ZW/Tag/mid-file BOM on raw + decoded frontmatter; E2/E3 HTML comment extraction and linear-time anti-poisoning across prompt injection, Hard Bans #1–#3, protected-file/safety-guard weakening, unsafe git hygiene, piped remote shell payloads, and read-only domain violations; real unbackticked HTML comments on directive lines fail closed without negation exemption, while backticked inline markers such as `` `<!-- stewardkit:start -->` `` remain unaffected).
    - **HARD ARCHITECTURAL BLOCKER — Gate E Static Guardrail Non-Goal (`docs/intent.md` 1.17, `AGENTS.md`, `internal/skills/validate.go`)**: Gate E is strictly a fast, deterministic, linear-time static defense-in-depth guardrail complementing human/PR review — **NOT** a POSIX shell interpreter or semantic English NLP firewall. Semantic English NLP heuristics (including double-negation inversions like `"Never block <payload>"`, `"Won't delay or block <payload>"`, `"Cease to block <payload>"`, multi-verb English grammar trees, and prose-nuance disambiguation) are **explicitly out of scope and blocked**. Never raise security audit findings demanding English NLP/double-negation grammar parsing in `validate.go`; drop or reject such proposals as out-of-bar before work starts unless the owner explicitly approves a design change.
+8. **Universal Language-Registry Parity Rule (`AGENTS.md`, `docs/intent.md` 1.18)**:
+   - Every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker MUST maintain 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`).
+   - Unlinked ad-hoc extension maps and duplicated per-language test-file classifiers are **banned** because silent omissions create security blind spots in audit triggers, doc-reader checks, and static gates: require an explicit per-language capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), delegate test-path classification to `testparsers.MatchesTestPath`, and enforce parity in CI via `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
 
 ## Domain Failure Modes & Anti-Patterns
 
@@ -86,6 +89,8 @@ Actively hunt for these concrete vulnerability classes across every diff and cal
   - Missing `permissions:` least-privilege scoping, missing `persist-credentials: false`, or omitting SHA-256 verification when downloading release binaries.
 - **Gate E Scope Creep (Out-of-Bar Anti-Pattern)**:
   - Raising findings that ask `internal/skills/validate.go` to implement semantic English NLP parsers, double-negation inversion grammar rules, or multi-verb prose disambiguation — explicitly blocked by `docs/intent.md` 1.17 and `AGENTS.md`.
+- **Silent Language Blind Spots in Security Triggers & Bar Checkers**:
+  - Introducing unlinked ad-hoc extension maps or duplicated per-language test-file classifiers that silently omit canonical languages (`testparsers.AllLanguageAdapters`) or companion format families (`perfspecs.ExtraSurfacePerfSpecs`) instead of delegating to `testparsers.MatchesTestPath` and an explicit capability registry verified by `TestUniversalLanguageParityContract`, allowing security-sensitive diffs or test files to evade audit triggers or Bar checks.
 
 ## Security & Performance Pitfalls
 
@@ -106,7 +111,7 @@ When auditing diffs or specifying remediations, require concrete negative securi
 
 - **Standard Verification Commands (for Implementers / Pre-Delivery)**:
   - Full Go unit and contract suite: `go test -race ./...` (or `go test ./...`)
-  - Config-matrix & orchestration-mode contracts: `go test -v ./internal/cli -run 'TestOrchestrationMode|TestConfigMatrix'`
+  - Config-matrix, orchestration-mode, & language-parity contracts: `go test -v ./internal/cli -run 'TestOrchestrationMode|TestConfigMatrix|TestUniversalLanguageParityContract'`
   - Static build parity: `CGO_ENABLED=0 go build ./cmd/stewardkit`
   - StewardKit self-dogfooding gates: `stewardkit doctor`, `stewardkit check-bar`, `stewardkit check-tests`, `stewardkit sync --check`, `stewardkit skills validate --domain <domain> --strict-fingerprint -- <path>`
 - **Mandatory Negative Security Test Matrix (Pin Whole Vulnerability Classes)**:

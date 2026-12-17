@@ -991,6 +991,468 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 	if !foundNested {
 		t.Fatalf("expected nested_loops_complexity trigger, got %+v", perf)
 	}
+
+	buildDiff := func(relPath string, lines ...string) string {
+		var b strings.Builder
+		b.WriteString("diff --git a/" + relPath + " b/" + relPath + "\n")
+		b.WriteString("--- /dev/null\n+++ b/" + relPath + "\n")
+		b.WriteString("@@ -0,0 +1,10 @@\n")
+		for _, ln := range lines {
+			b.WriteByte('+')
+			b.WriteString(ln)
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+
+	t.Run("LP1_R1_1_lang_comments_and_block_strip", func(t *testing.T) {
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"go_block", "src/a.go", `/* ok */ exec.Command("sh", "-c", cmd)`},
+			{"go_multi_block", "src/a.go", `/* a */ /* b */ exec.Command("sh")`},
+			{"ps_block", "src/a.ps1", `<# ok #> Invoke-Expression $payload`},
+			{"go_star_ptr", "src/a.go", `*ptr = unsafe.Pointer(x)`},
+			{"py_star_unpack", "src/a.py", `*_, out = subprocess.run(["id"])`},
+			{"c_define", "src/a.c", `#define RUN(x) system(x)`},
+			{"py_quote_eval", "src/a.py", `'a' + eval(user_input)`},
+			{"js_quote_eval", "src/a.js", `'a' + eval(userInput)`},
+			{"go_dash_exec", "src/a.go", `--i; exec.Command("id")`},
+			{"lua_block_code", "src/a.lua", `--[[ ok ]] os.execute(cmd)`},
+			{"lua_lvl1_code", "src/a.lua", `--[=[ ok ]=] os.execute(cmd)`},
+			{"lua_lvl2_code", "src/a.lua", `--[==[ ok ]==] os.execute(cmd)`},
+		}
+		for _, tc := range secPos {
+			hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), "")
+			if len(hits) == 0 {
+				t.Errorf("%s (%s): missed security hunk on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// Perf hunk: `--i; os.ReadFile(p)` must not be suppressed in Go.
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/a.go", `--i; os.ReadFile(p)`), ""); len(hits) == 0 {
+			t.Errorf("expected perf trigger on Go `--i; os.ReadFile(p)`")
+		}
+
+		// Genuine language-accurate full-line comments stay suppressed.
+		secNeg := [][2]string{
+			{"src/a.go", `// exec.Command("sh")`},
+			{"src/a.go", `/* exec.Command("sh") */`},
+			{"src/a.go", `/* unclosed exec.Command("sh")`},
+			{"src/a.py", `# subprocess.run(["id"])`},
+			{"src/a.lua", `-- os.execute(cmd)`},
+			{"src/a.lua", `--[[ os.execute(cmd) ]]`},
+			{"src/a.lua", `--[=[ os.execute(cmd) ]=]`},
+			{"src/a.lua", `--[=[ os.execute(cmd)`},
+			{"src/a.vb", `' Process.Start(cmd)`},
+			{"src/a.cbl", `      *> CALL 'SYSTEM' USING CMD.`},
+			{"src/a.cbl", `      * CALL 'SYSTEM' USING CMD.`},
+			{"src/a.ps1", `<# Invoke-Expression $payload #>`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc[0], tc[1]), ""); len(hits) != 0 {
+				t.Errorf("comment %q in %s falsely triggered security: %+v", tc[1], tc[0], hits)
+			}
+		}
+	})
+
+	t.Run("LP1_R1_3_all_5_needle_fixes", func(t *testing.T) {
+		cases := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"kt_setJSEnabled", "src/Web.kt", `webView.settings.setJavaScriptEnabled(true)`},
+			{"kt_jsEnabledProp", "src/Web.kt", `webView.settings.javaScriptEnabled = true`},
+			{"swift_nstask", "src/Run.swift", `let task = NSTask()`},
+			{"ex_eval_quoted", "lib/a.ex", `Code.eval_quoted(ast)`},
+			{"ex_eval_file", "lib/a.ex", `Code.eval_file(path)`},
+			{"pl_storable_retrieve", "lib/A.pm", `my $d = Storable::retrieve($path);`},
+			{"helm_hostnet_spaces", "charts/app/templates/pod.yaml", `hostNetwork:  true`},
+			{"helm_hostnet_compact", "charts/app/templates/pod.yaml", `hostNetwork:true`},
+			{"helm_hostnet_tab", "charts/app/templates/pod.yaml", "hostNetwork:\ttrue"},
+		}
+		for _, tc := range cases {
+			hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), "")
+			if len(hits) == 0 {
+				t.Errorf("%s (%s): missed security hunk for %q", tc.name, tc.path, tc.line)
+			}
+		}
+	})
+
+	t.Run("LP1_R1_6_loop_header_precision", func(t *testing.T) {
+		hasNested := func(hits []PerformanceTrigger) bool {
+			for _, h := range hits {
+				if h.Category == "nested_loops_complexity" {
+					return true
+				}
+			}
+			return false
+		}
+		// Bare `range` inside an outer loop must NOT trigger nested_loops_complexity.
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/A.cs", "foreach (var item in xs) {", "    Range slice = item.Slice;"), ""); hasNested(hits) {
+			t.Errorf("C# bare Range decl falsely triggered nested_loops_complexity: %+v", hits)
+		}
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/a.py", "for item in xs:", "    range = item.bounds"), ""); hasNested(hits) {
+			t.Errorf("Python bare range assignment falsely triggered nested_loops_complexity: %+v", hits)
+		}
+		// Multiline COBOL PERFORM VARYING ... / UNTIL ... is ONE loop, not nested.
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/A.cbl", "PERFORM VARYING I FROM 1 BY 1", "    UNTIL I > 10"), ""); hasNested(hits) {
+			t.Errorf("multiline COBOL PERFORM VARYING/UNTIL falsely triggered nested_loops_complexity: %+v", hits)
+		}
+		// Genuine nested COBOL PERFORM VARYING must still trigger.
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/A.cbl", "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 10", "    PERFORM VARYING J FROM 1 BY 1 UNTIL J > 10"), ""); !hasNested(hits) {
+			t.Errorf("nested COBOL PERFORM VARYING missed nested_loops_complexity: %+v", hits)
+		}
+	})
+
+	t.Run("LP1_R1_7_sec_ext_dedup", func(t *testing.T) {
+		for ext, rules := range extToSecurityRules {
+			seen := make(map[string]bool, len(rules))
+			for _, r := range rules {
+				key := r.Category + "|" + r.Reason
+				if seen[key] {
+					t.Errorf("duplicate security rule %q registered for ext %q", key, ext)
+				}
+				seen[key] = true
+			}
+		}
+	})
+
+	t.Run("LP1_R2_sec_comment_bypass_fixes", func(t *testing.T) {
+		eq65 := strings.Repeat("=", 65)
+		eq128 := strings.Repeat("=", 128)
+
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			// LP1-R2-SEC-1: Lua arbitrary long-bracket levels & overlapping closers.
+			{"lua_lvl65_exec", "src/a.lua", "--[" + eq65 + "[ ok ]" + eq65 + `] os.execute(cmd)`},
+			{"lua_lvl128_exec", "src/a.lua", "--[" + eq128 + "[ ok ]" + eq128 + `] os.execute(cmd)`},
+			{"lua_overlap_1_exec", "src/a.lua", `--[=[ ]]=] os.execute(cmd)`},
+			{"lua_overlap_2_exec", "src/a.lua", `--[==[ ]=]==] os.execute(cmd)`},
+			// LP1-R2-SEC-2: PHP 8+ #[Attribute] syntax must not be stripped as `#` comment.
+			{"php8_attr_shell", "src/a.php", `#[Route('/a')] shell_exec($cmd);`},
+			{"php8_blk_attr_pass", "src/a.php", `/* ok */ #[Attr] passthru($cmd);`},
+			// LP1-R2-SEC-3: Helm/YAML must not strip HTML `<!--` comments.
+			{"helm_yaml_html_open", "charts/app/templates/pod.yaml", `<!-- {{ lookup "v1" "Secret" "default" "tok" }}`},
+			{"helm_yaml_html_closed", "charts/app/templates/pod.yaml", `<!-- {{ lookup "v1" "Secret" "default" "tok" }} -->`},
+			{"helm_tpl_html_open", "charts/app/templates/_helpers.tpl", `<!-- {{ lookup "v1" "Secret" "default" "tok" }}`},
+			// LP1-R2-SEC-4: SQL MySQL/MariaDB executable conditional comments `/*! ... */` and `/*M! ... */`.
+			{"sql_mysql_grant", "db/m.sql", `/*! GRANT ALL ON *.* TO 'u'@'%' */`},
+			{"sql_mysql_ver_user", "db/m.sql", `/*!50000 CREATE USER 'b'@'%' */`},
+			{"sql_blk_then_exec", "db/m.sql", `/* ok */ /*! EXECUTE IMMEDIATE 'DROP TABLE t' */`},
+			{"sql_mariadb_grant", "db/m.sql", `/*M! GRANT ALL ON *.* TO 'u'@'%' */`},
+			{"sql_mariadb_ver_user", "db/m.sql", `/*M!100201 CREATE USER 'b'@'%' */`},
+			{"sql_blk_then_mariadb", "db/m.sql", `/* ok */ /*M! EXECUTE IMMEDIATE 'DROP TABLE t' */`},
+			// LP1-R2-SEC-5: Nested `/* /* */ // */` across Rust, Kotlin, Swift, Dart, Scala.
+			{"rs_nested_cmd", "src/a.rs", `/* /* */ // */ Command::new("sh")`},
+			{"kt_nested_proc", "src/A.kt", `/* /* */ // */ ProcessBuilder("sh")`},
+			{"swift_nested_proc", "src/A.swift", `/* /* */ // */ Process()`},
+			{"dart_nested_proc", "lib/a.dart", `/* /* */ // */ Process.run("sh", [])`},
+			{"scala_nested_proc", "src/A.scala", `/* /* */ // */ ProcessBuilder("sh")`},
+		}
+		for _, tc := range secPos {
+			hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), "")
+			if len(hits) == 0 {
+				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// LP1-R2-SEC-5: WGSL nested `/* /* */ // */` followed by live shader sink.
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("shaders/p.wgsl", `/* /* */ // */ discard;`), ""); len(hits) == 0 {
+			t.Errorf("wgsl_nested_discard: missed performance trigger on nested block comment")
+		}
+
+		secNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"lua_lvl65_unclosed", "src/a.lua", "--[" + eq65 + `[ os.execute(cmd)`},
+			{"php_hash_comment", "src/a.php", `# shell_exec($cmd);`},
+			{"helm_yaml_hash_cmt", "charts/app/templates/pod.yaml", `# privileged: true`},
+			{"sql_plain_blk_cmt", "db/m.sql", `/* GRANT ALL ON *.* TO 'u'@'%' */`},
+			{"sql_dash_cmt", "db/m.sql", `-- GRANT ALL ON *.* TO 'u'@'%'`},
+			{"rs_nested_unclosed", "src/a.rs", `/* /* */ Command::new("sh")`},
+			{"kt_nested_unclosed", "src/A.kt", `/* /* */ ProcessBuilder("sh")`},
+			{"swift_nested_unclosed", "src/A.swift", `/* /* */ Process()`},
+			{"dart_nested_unclosed", "lib/a.dart", `/* /* */ Process.run("sh", [])`},
+			{"scala_nested_unclosed", "src/A.scala", `/* /* */ ProcessBuilder("sh")`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("shaders/p.wgsl", `/* /* */ discard;`), ""); len(hits) != 0 {
+			t.Errorf("wgsl_nested_unclosed: unclosed nested comment falsely triggered perf: %+v", hits)
+		}
+	})
+
+	t.Run("LP1_R3_sec_comment_hardening", func(t *testing.T) {
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			// LP1-R3-1: Embedded line breaks (\r, \v, \f, \u0085, \u2028, \u2029).
+			{"py_cr_subproc", "src/a.py", "# ok\rsubprocess.run(['id'])"},
+			{"py_nel_eval", "src/a.py", "# ok\u0085eval(user_input)"},
+			{"py_vt_eval", "src/a.py", "# ok\veval(user_input)"},
+			{"py_ff_eval", "src/a.py", "# ok\feval(user_input)"},
+			{"js_ls_exec", "src/a.js", "// ok\u2028execSync(cmd)"},
+			{"ts_ps_exec", "src/a.ts", "// ok\u2029execSync(cmd)"},
+			{"js_cr_exec", "src/a.js", "// ok\rexecSync(cmd)"},
+			{"sql_cr_grant", "db/m.sql", "-- ok\rGRANT ALL ON schema_app TO public;"},
+			{"java_cr_exec", "src/A.java", "// ok\rRuntime.getRuntime().exec(cmd);"},
+			{"cobol_fixed_cr_sys", "src/A.cbl", "      * ok\r       CALL 'SYSTEM' USING WS-CMD."},
+			{"cobol_free_cr_sys", "src/A.cbl", "      *> ok\r       CALL 'SYSTEM' USING WS-CMD."},
+			{"html_cr_eval", "web/a.html", "<!-- ok\r<script>eval(x)</script>"},
+			// LP1-R3-2: SQL dialect-ambiguous nested `/*`.
+			{"sql_pg_nested_grant", "db/m.sql", `/* /* */ -- */ GRANT ALL ON schema_app TO public;`},
+			{"sql_mysql_nested_grant", "db/m.sql", `/* /* */ GRANT ALL ON *.* TO 'u'@'%';`},
+			// LP1-R3-3: PHP `?>` / `<?` mode switches.
+			{"php_slash_close_open", "src/a.php", `// ?><?php shell_exec($cmd);`},
+			{"php_hash_close_open", "src/a.php", `# ?><?php shell_exec($cmd);`},
+			{"php_close_slash_open", "src/a.php", `// ?> // <?php shell_exec($cmd);`},
+			{"php_html_slash_open", "src/a.php", `// <?php shell_exec($cmd); ?>`},
+			{"php_cblock_open", "src/a.php", `/* <?php shell_exec($cmd); ?> */`},
+			{"php_cblock_open_unclosed", "src/a.php", `/* <?php shell_exec($cmd);`},
+			// LP1-R3-4: HTML5 abrupt & bang comment closers (`<!-->`, `<!--->`, `--!>`).
+			{"html_abrupt_gt_eval", "web/a.html", `<!--><script>eval(x)</script>`},
+			{"html_abrupt_dash_eval", "web/a.html", `<!---><script>eval(x)</script>`},
+			{"html_bang_eval", "web/a.html", `<!-- ok --!><script>eval(x)</script>`},
+			// LP1-R3-5: Multi-language templates/markdown (.vue, .svelte, .astro, .mdx, .Rmd).
+			{"vue_slash_eval", "src/A.vue", `// eval(x)`},
+			{"svelte_cblock_eval", "src/A.svelte", `/* eval(x) */`},
+			{"astro_slash_eval", "src/A.astro", `// eval(x)`},
+			{"mdx_html_eval", "docs/A.mdx", `<!-- eval(x) -->`},
+			{"mdx_slash_eval", "docs/A.mdx", `// eval(x)`},
+			{"rmd_heading_eval", "reports/a.Rmd", "# Title `r eval(parse(text = x))`"},
+			// LP1-R3-6: Java & Scala JLS §3.3 Unicode escapes.
+			{"java_u000a_exec", "src/A.java", `// ok \u000a Runtime.getRuntime().exec(cmd);`},
+			{"java_uuuu000d_exec", "src/A.java", `// ok \uuuu000d Runtime.getRuntime().exec(cmd);`},
+			{"java_blk_u002a_exec", "src/A.java", `/* \u002a/ Runtime.getRuntime().exec(cmd);`},
+			{"java_blk_u002f_exec", "src/A.java", `/* *\u002f Runtime.getRuntime().exec(cmd);`},
+			{"scala_u000a_proc", "src/A.scala", `// ok \u000a ProcessBuilder("sh")`},
+			{"scala_uuuu000d_proc", "src/A.scala", `// ok \uuuu000d ProcessBuilder("sh")`},
+			{"scala_blk_u002a_proc", "src/A.scala", `/* \u002a/ ProcessBuilder("sh")`},
+			{"scala_nested_u002a_proc", "src/A.scala", `/* /* \u002a/ */ ProcessBuilder("sh")`},
+		}
+		for _, tc := range secPos {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
+				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// Negative controls: genuine comments must stay suppressed.
+		secNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"py_multi_cr_cmt", "src/a.py", "# subprocess.run(['id'])\r# eval(x)"},
+			{"sql_flat_blk_cmt", "db/m.sql", `/* GRANT ALL ON schema_app TO public; */`},
+			{"php_plain_slash_cmt", "src/a.php", `// shell_exec($cmd);`},
+			{"php_plain_cblock_cmt", "src/a.php", `/* shell_exec($cmd); */`},
+			{"html_plain_bang_cmt", "web/a.html", `<!-- eval(x) --!>`},
+			{"vue_plain_html_cmt", "src/A.vue", `<!-- eval(x) -->`},
+			{"r_plain_hash_cmt", "R/a.R", `# eval(parse(text = x))`},
+			{"java_benign_u0041_cmt", "src/A.java", `// ok \u0041 Runtime.getRuntime().exec(cmd);`},
+			{"scala_benign_u0041_cmt", "src/A.scala", `/* \u0041 ProcessBuilder("sh") */`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+	})
+
+	t.Run("LP1_R4_sec_comments", func(t *testing.T) {
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			// LP1-R4-1: HTML5 embedded line break before closer.
+			{"r4_1_cr_eval", "web/a.html", "<!-- ok\reval(x) // -->"},
+			{"r4_1_ls_bang_eval", "web/a.html", "<!-- ok\u2028eval(x) // --!>"},
+			// LP1-R4-2: Helm .tpl fail-closed + YAML # template directives.
+			{"r4_2_tpl_hash_lookup", "charts/app/templates/_helpers.tpl", `# {{ lookup "v1" "Secret" "default" "tok" }}`},
+			{"r4_2_yaml_hash_lookup", "charts/app/templates/deploy.yaml", `# {{ lookup "v1" "Secret" "default" "tok" }}`},
+			{"r4_2_yml_jinja_eval", "deploy/cfg.yml", `# {% set x = eval(payload) %}`},
+			// LP1-R4-3: Polyglot .jsx/.tsx + PHP HTML-mode '<' broadening.
+			{"r4_3_jsx_slash_eval", "src/App.jsx", `// {eval(x)}`},
+			{"r4_3_tsx_danger_html", "src/App.tsx", `// <div dangerouslySetInnerHTML={{ __html: h }} />`},
+			{"r4_3_tsx_cblk_exec", "src/App.tsx", `/* {execSync(c)} */`},
+			{"r4_3_php_slash_script", "src/a.php", `// <script>eval(x)</script>`},
+			{"r4_3_php_hash_script", "src/a.php", `# <script>eval(x)</script>`},
+			{"r4_3_php_cblk_script", "src/a.php", `/* <script>eval(x)</script> */`},
+			{"r4_3_phtml_cblk_uncl", "views/a.phtml", `/* <script>eval(x)</script>`},
+			// LP1-R4-4: SQL MySQL/MariaDB -- requires trailing whitespace/control/EOL.
+			{"r4_4_sql_dash1", "db/m.sql", `--1; GRANT ALL ON *.* TO 'u'@'%';`},
+			{"r4_4_sql_dash_paren", "db/m.sql", `--(1); CREATE USER 'b'@'%';`},
+			{"r4_4_sql_triple_dash", "db/m.sql", `--- GRANT ALL ON *.* TO 'u'@'%';`},
+			{"r4_4_sql_blk_dash1", "db/m.sql", `/* ok */ --1; GRANT ALL ON *.* TO 'u'@'%';`},
+			{"r4_4_sql_dash_cr", "db/m.sql", "--\rGRANT ALL ON *.* TO 'u'@'%';"},
+			// LP1-R4-5: Unknown/extensionless files fail closed.
+			{"r4_5_xhtml_eval", "web/a.xhtml", `// eval(x)`},
+			{"r4_5_svg_eval", "web/a.svg", `/* eval(x) */`},
+			{"r4_5_erb_eval", "views/a.erb", `// eval(x)`},
+			{"r4_5_ejs_eval", "views/a.ejs", `// eval(x)`},
+			{"r4_5_jsp_eval", "views/a.jsp", `// eval(x)`},
+			{"r4_5_jinja2_eval", "tmpl/a.jinja2", `// eval(x)`},
+			{"r4_5_php8_eval", "src/a.php8", `// eval(x)`},
+			{"r4_5_extless_eval", "scripts/deploy", `// eval(x)`},
+			// LP1-R4-6: Go compiler & cgo directives fail closed.
+			{"r4_6_go_generate", "src/a.go", `//go:generate chmod 0777 /tmp/x`},
+			{"r4_6_go_cgo_line", "src/a.go", `// #cgo LDFLAGS: -lfoo && chmod 0777 /tmp/x`},
+			{"r4_6_go_cgo_blk", "src/a.go", `/* #cgo CFLAGS: -DCMD="chmod" */`},
+			{"r4_6_go_export", "src/a.go", `//export RunCmd // exec.Command("sh")`},
+		}
+		for _, tc := range secPos {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
+				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// LP1-R4-2: Helm YAML `# {{- range ... }}` nested loop triggers performance surface.
+		helmRangeDiff := buildDiff("charts/app/templates/deploy.yaml", "# {{- range .Values.items }}", "#     {{- range .subitems }}")
+		if hits := DetectPerformanceSurfaces(nil, helmRangeDiff, ""); len(hits) == 0 {
+			t.Errorf("r4_2_yaml_hash_range: missed performance trigger on Helm YAML # {{- range }}")
+		}
+
+		// Negative controls: genuine comments stay suppressed.
+		secNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"r4_1_html_plain", "web/a.html", `<!-- eval(x) -->`},
+			{"r4_2_yaml_plain", "charts/app/templates/deploy.yaml", `# privileged: true`},
+			{"r4_3_php_slash", "src/a.php", `// shell_exec($cmd);`},
+			{"r4_3_php_close_only", "src/a.php", `// ?>   `},
+			{"r4_4_sql_dash_sp", "db/m.sql", `-- GRANT ALL ON *.* TO 'u'@'%';`},
+			{"r4_4_sql_dash_tab", "db/m.sql", "--\tGRANT ALL ON *.* TO 'u'@'%';"},
+			{"r4_4_lua_dash1", "src/a.lua", `--1 os.execute(cmd)`},
+			{"r4_6_go_slash", "src/a.go", `// exec.Command("sh")`},
+			{"r4_6_go_blk", "src/a.go", `/* exec.Command("sh") */`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+	})
+
+	t.Run("LP1_R5_sec_comments", func(t *testing.T) {
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			// LP1-R5-1: dockerfile.* / dockerfile_helper must not be misclassified as CommentHash.
+			{"r5_1_c_define", "src/dockerfile.c", `#define RUN(x) system(x)`},
+			{"r5_1_go_dir", "pkg/dockerfile.go", `//go:generate chmod 0777 /tmp/x`},
+			{"r5_1_php_attr", "src/dockerfile.php", `#[Attr] shell_exec($cmd);`},
+			{"r5_1_tpl_hash", "charts/app/templates/Dockerfile.tpl", `# {{ lookup "v1" "Secret" "ns" "k" }}`},
+			{"r5_1_helm_yaml", "charts/app/templates/Dockerfile.yaml", `# {{ lookup "v1" "Secret" "ns" "k" }}`},
+			{"r5_1_yaml_jinja", "deploy/Dockerfile.yaml", `# {% set x = eval(payload) %}`},
+			{"r5_1_erb_eval", "views/Dockerfile.erb", `# eval(x)`},
+			{"r5_1_jinja_eval", "tmpl/Dockerfile.jinja2", `# eval(x)`},
+			{"r5_1_prod_eval", "Dockerfile.prod", `# eval(x)`},
+			{"r5_1_helper_eval", "scripts/dockerfile_helper", `# eval(x)`},
+			// LP1-R5-2: HTML5 script/RAWTEXT/RCDATA end-tag breakout & XML CDATA ]]> fail-closed.
+			{"r5_2_script", "web/a.html", `<!-- </script><script>eval(x)</script> -->`},
+			{"r5_2_script_uncl", "web/a.html", `<!-- </script><script>eval(x)</script>`},
+			{"r5_2_script_case", "web/a.html", `<!-- </ScRiPt><script>eval(x)</script> -->`},
+			{"r5_2_script_attr", "web/a.html", `<!-- </script foo=">"><script>eval(x)</script> -->`},
+			{"r5_2_style", "web/a.html", `<!-- </style><script>eval(x)</script> -->`},
+			{"r5_2_textarea", "web/a.html", `<!-- </textarea><img src=x onerror=eval(x)> -->`},
+			{"r5_2_vue_style", "src/A.vue", `<!-- </style> {eval(x)} -->`},
+			{"r5_2_xml_cdata", "res/a.xml", `<!-- ]]> eval(x) -->`},
+			{"r5_2_title", "web/a.html", `<!-- </title><script>eval(x)</script> -->`},
+			{"r5_2_xmp", "web/a.html", `<!-- </xmp><script>eval(x)</script> -->`},
+			{"r5_2_iframe", "web/a.html", `<!-- </iframe><script>eval(x)</script> -->`},
+			{"r5_2_noembed", "web/a.html", `<!-- </noembed><script>eval(x)</script> -->`},
+			{"r5_2_noframes", "web/a.html", `<!-- </noframes><script>eval(x)</script> -->`},
+			{"r5_2_noscript", "web/a.html", `<!-- </noscript><script>eval(x)</script> -->`},
+			// Go //export\t directive.
+			{"r5_go_export_tab", "src/a.go", "//export\tRunCmd // exec.Command(\"sh\")"},
+		}
+		for _, tc := range secPos {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
+				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// Negative controls: genuine comments remain suppressed.
+		secNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"r5_1_dockerfile", "Dockerfile", `# eval(x)`},
+			{"r5_1_sub_docker", "docker/Dockerfile", `# eval(x)`},
+			{"r5_2_script_neg", "web/a.html", `<!-- <script src="app.js"></script> -->`},
+			{"r5_2_eval_neg", "web/a.html", `<!-- eval(x) -->`},
+			{"r5_2_bang_neg", "web/a.html", `<!-- eval(x) --!>`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+	})
+
+	t.Run("LP1_R6_sec_comments", func(t *testing.T) {
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"r6_html_jinja_stmt", "web/a.html", `<!-- {% set _ = eval(payload) %} -->`},
+			{"r6_html_go_jinja_expr", "web/a.html", `<!-- {{ subprocess.check_output(cmd) }} -->`},
+			{"r6_html_ssi_exec", "web/a.html", `<!--#exec cmd="chmod 777 /tmp/x" -->`},
+			{"r6_html_erb_exec", "web/a.html", `<!-- <%= system("chmod 777 /tmp/x") %> -->`},
+			{"r6_html_php_exec", "web/a.html", `<!-- <?php shell_exec("chmod 777 /tmp/x"); ?> -->`},
+			{"r6_html_ie_cond", "web/a.html", `<!--[if IE]><script>eval(x)</script><![endif]-->`},
+			{"r6_html_thymeleaf", "web/a.html", `<!--/*/ <script>eval(x)</script> /*/-->`},
+			{"r6_htm_jinja_expr", "web/a.htm", `<!-- {{ subprocess.check_output(cmd) }} -->`},
+			{"r6_htm_ssi_exec", "web/a.htm", `<!--#exec cmd="chmod 777 /tmp/x" -->`},
+			{"r6_md_template", "docs/a.md", `<!-- {% set _ = eval(payload) %} -->`},
+			{"r6_md_braces", "docs/a.md", `<!-- {{ subprocess.check_output(cmd) }} -->`},
+			{"r6_yaml_erb", "deploy/cfg.yaml", `# <%= system("chmod 777 /tmp/x") %>`},
+		}
+		for _, tc := range secPos {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
+				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// Negative controls: benign HTML/Vue comments remain suppressed.
+		secNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"r6_html_plain", "web/a.html", `<!-- eval(x) -->`},
+			{"r6_htm_plain", "web/a.htm", `<!-- eval(x) -->`},
+			{"r6_html_space_hash", "web/a.html", `<!-- # benign eval(x) -->`},
+			{"r6_vue_braces", "src/A.vue", `<!-- {{ eval(x) }} -->`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+	})
 }
 
 func TestSanitizeTerminalTextAndReDoSHardening(t *testing.T) {

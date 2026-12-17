@@ -3,6 +3,7 @@ package testparsers
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -32,6 +33,7 @@ func makeLexerDocReaderSourceChecker(langName string) func(source, relFile strin
 var AllLanguageAdapters = []LanguageAdapter{
 	{
 		Name:                             "Python",
+		TestExtensions:                   []string{".py"},
 		MatchesFile:                      IsPythonTestFile,
 		Discover:                         DiscoverPythonTests,
 		DiscoverSource:                   DiscoverPythonTestsSource,
@@ -42,6 +44,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "JS/TS/TSX",
+		TestExtensions:        []string{".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"},
 		MatchesFile:           IsJSTestFile,
 		Discover:              DiscoverJSTests,
 		DiscoverSource:        DiscoverJSTestsSource,
@@ -51,6 +54,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Go",
+		TestExtensions:        []string{".go"},
 		MatchesFile:           IsGoTestFile,
 		Discover:              DiscoverGoTests,
 		DiscoverSource:        DiscoverGoTestsSource,
@@ -60,6 +64,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Rust",
+		TestExtensions:        []string{".rs"},
 		MatchesFile:           IsRustTestFile,
 		MatchesPathOnly:       IsRustTestPathOnly,
 		MatchesContent:        IsRustTestContent,
@@ -71,6 +76,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Java",
+		TestExtensions:        []string{".java"},
 		MatchesFile:           IsJavaTestFile,
 		Discover:              DiscoverJavaTests,
 		DiscoverSource:        DiscoverJavaTestsSource,
@@ -80,6 +86,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Kotlin",
+		TestExtensions:        []string{".kt"},
 		MatchesFile:           IsKotlinTestFile,
 		Discover:              DiscoverKotlinTests,
 		DiscoverSource:        DiscoverKotlinTestsSource,
@@ -89,6 +96,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "C#",
+		TestExtensions:        []string{".cs"},
 		MatchesFile:           IsCSharpTestFile,
 		Discover:              DiscoverCSharpTests,
 		DiscoverSource:        DiscoverCSharpTestsSource,
@@ -98,6 +106,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Swift",
+		TestExtensions:        []string{".swift"},
 		MatchesFile:           IsSwiftTestFile,
 		Discover:              DiscoverSwiftTests,
 		DiscoverSource:        DiscoverSwiftTestsSource,
@@ -107,6 +116,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "PHP",
+		TestExtensions:        []string{".php"},
 		MatchesFile:           IsPHPTestFile,
 		Discover:              DiscoverPHPTests,
 		DiscoverSource:        DiscoverPHPTestsSource,
@@ -116,6 +126,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Zig",
+		TestExtensions:        []string{".zig"},
 		MatchesFile:           IsZigTestFile,
 		MatchesPathOnly:       IsZigTestPathOnly,
 		MatchesContent:        IsZigTestContent,
@@ -127,6 +138,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "C/C++",
+		TestExtensions:        []string{".c", ".cc", ".cpp", ".cxx"},
 		MatchesFile:           IsCppTestFile,
 		Discover:              DiscoverCppTests,
 		DiscoverSource:        DiscoverCppTestsSource,
@@ -136,6 +148,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Dart",
+		TestExtensions:        []string{".dart"},
 		MatchesFile:           IsDartTestFile,
 		Discover:              DiscoverDartTests,
 		DiscoverSource:        DiscoverDartTestsSource,
@@ -145,6 +158,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Gleam",
+		TestExtensions:        []string{".gleam"},
 		MatchesFile:           IsGleamTestFile,
 		Discover:              DiscoverGleamTests,
 		DiscoverSource:        DiscoverGleamTestsSource,
@@ -154,6 +168,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Elixir",
+		TestExtensions:        []string{".exs"},
 		MatchesFile:           IsElixirTestFile,
 		Discover:              DiscoverElixirTests,
 		DiscoverSource:        DiscoverElixirTestsSource,
@@ -163,6 +178,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Scala",
+		TestExtensions:        []string{".scala"},
 		MatchesFile:           IsScalaTestFile,
 		Discover:              DiscoverScalaTests,
 		DiscoverSource:        DiscoverScalaTestsSource,
@@ -172,6 +188,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Ruby",
+		TestExtensions:        []string{".rb"},
 		MatchesFile:           IsRubyTestFile,
 		Discover:              DiscoverRubyTests,
 		DiscoverSource:        DiscoverRubyTestsSource,
@@ -181,6 +198,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Lua",
+		TestExtensions:        []string{".lua"},
 		MatchesFile:           IsLuaTestFile,
 		Discover:              DiscoverLuaTests,
 		DiscoverSource:        DiscoverLuaTestsSource,
@@ -190,6 +208,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Perl",
+		TestExtensions:        []string{".t"},
 		MatchesFile:           IsPerlTestFile,
 		Discover:              DiscoverPerlTests,
 		DiscoverSource:        DiscoverPerlTestsSource,
@@ -199,6 +218,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Bats",
+		TestExtensions:        []string{".bats"},
 		MatchesFile:           IsBatsTestFile,
 		Discover:              DiscoverBatsTests,
 		DiscoverSource:        DiscoverBatsTestsSource,
@@ -208,6 +228,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "PowerShell",
+		TestExtensions:        []string{".ps1"},
 		MatchesFile:           IsPowerShellTestFile,
 		Discover:              DiscoverPowerShellTests,
 		DiscoverSource:        DiscoverPowerShellTestsSource,
@@ -217,6 +238,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "R",
+		TestExtensions:        []string{".r"},
 		MatchesFile:           IsRTestFile,
 		Discover:              DiscoverRTests,
 		DiscoverSource:        DiscoverRTestsSource,
@@ -226,6 +248,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "VB.NET",
+		TestExtensions:        []string{".vb"},
 		MatchesFile:           IsVBNetTestFile,
 		Discover:              DiscoverVBNetTests,
 		DiscoverSource:        DiscoverVBNetTestsSource,
@@ -235,6 +258,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "SQL",
+		TestExtensions:        []string{".sql"},
 		MatchesFile:           IsSQLTestFile,
 		Discover:              DiscoverSQLTests,
 		DiscoverSource:        DiscoverSQLTestsSource,
@@ -244,6 +268,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "COBOL",
+		TestExtensions:        []string{".cbl", ".cob", ".cut"},
 		MatchesFile:           IsCOBOLTestFile,
 		Discover:              DiscoverCOBOLTests,
 		DiscoverSource:        DiscoverCOBOLTestsSource,
@@ -253,6 +278,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Terraform/OpenTofu",
+		TestExtensions:        []string{".hcl", ".json"},
 		MatchesFile:           IsTerraformTestFile,
 		Discover:              DiscoverTerraformTests,
 		DiscoverSource:        DiscoverTerraformTestsSource,
@@ -262,6 +288,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "OPA/Rego",
+		TestExtensions:        []string{".rego"},
 		MatchesFile:           IsRegoTestFile,
 		Discover:              DiscoverRegoTests,
 		DiscoverSource:        DiscoverRegoTestsSource,
@@ -272,6 +299,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 	},
 	{
 		Name:                  "Helm",
+		TestExtensions:        []string{".yaml", ".yml"},
 		MatchesFile:           IsHelmTestFile,
 		Discover:              DiscoverHelmTests,
 		DiscoverSource:        DiscoverHelmTestsSource,
@@ -280,6 +308,31 @@ var AllLanguageAdapters = []LanguageAdapter{
 		CheckDocReadersSource: nil,
 		DocReaderNote:         "helm-unittest YAML assertion specs have no runtime filesystem-read API",
 	},
+}
+
+var (
+	extToTestAdapters    map[string][]*LanguageAdapter
+	wildcardTestAdapters []*LanguageAdapter
+)
+
+func init() {
+	extToTestAdapters = make(map[string][]*LanguageAdapter, 64)
+	for i := range AllLanguageAdapters {
+		a := &AllLanguageAdapters[i]
+		if len(a.TestExtensions) == 0 {
+			wildcardTestAdapters = append(wildcardTestAdapters, a)
+			continue
+		}
+		seenExt := make(map[string]bool, len(a.TestExtensions))
+		for _, rawExt := range a.TestExtensions {
+			ext := strings.ToLower(rawExt)
+			if ext == "" || seenExt[ext] {
+				continue
+			}
+			seenExt[ext] = true
+			extToTestAdapters[ext] = append(extToTestAdapters[ext], a)
+		}
+	}
 }
 
 // UnsupportedTestFileRe matches filenames of well-known test files in languages
@@ -336,6 +389,71 @@ func AdapterForFile(path, relPosix string) (*LanguageAdapter, bool) {
 		}
 	}
 	return nil, false
+}
+
+func normalizeTestRelPath(relPosix string) (norm, base string, ok bool) {
+	raw := strings.ReplaceAll(strings.TrimSpace(relPosix), `\`, "/")
+	for strings.HasPrefix(raw, "./") {
+		raw = raw[2:]
+	}
+	raw = strings.TrimLeft(raw, "/")
+	if raw == "" || raw == "." || strings.HasSuffix(raw, "/") {
+		return "", "", false
+	}
+	norm = path.Clean(raw)
+	if norm == "" || norm == "." || norm == ".." {
+		return "", "", false
+	}
+	base = path.Base(norm)
+	if base == "" || base == "." || base == "/" || base == ".." {
+		return "", "", false
+	}
+	return norm, base, true
+}
+
+// AdapterForTestPath returns the first registered LanguageAdapter whose
+// path-only test-file convention matches relPosix without performing disk I/O.
+// Uses an O(1) extension-indexed lookup table built from LanguageAdapter.TestExtensions
+// (zero regex evaluations on non-code files), falling back to wildcardTestAdapters
+// for any adapter with empty TestExtensions.
+// Adapters with MatchesPathOnly (Rust, Zig) are checked solely via MatchesPathOnly;
+// all other 25 adapters are checked via their path-only MatchesFile functions.
+func AdapterForTestPath(relPosix string) (*LanguageAdapter, bool) {
+	norm, base, ok := normalizeTestRelPath(relPosix)
+	if !ok {
+		return nil, false
+	}
+	ext := strings.ToLower(path.Ext(base))
+	for _, a := range extToTestAdapters[ext] {
+		if a.MatchesPathOnly != nil {
+			if matched, _ := a.MatchesPathOnly(base, norm); matched {
+				return a, true
+			}
+			continue
+		}
+		if a.MatchesFile != nil && a.MatchesFile(base, norm) {
+			return a, true
+		}
+	}
+	for _, a := range wildcardTestAdapters {
+		if a.MatchesPathOnly != nil {
+			if matched, _ := a.MatchesPathOnly(base, norm); matched {
+				return a, true
+			}
+			continue
+		}
+		if a.MatchesFile != nil && a.MatchesFile(base, norm) {
+			return a, true
+		}
+	}
+	return nil, false
+}
+
+// MatchesTestPath reports whether relPosix matches any of the 27 registered
+// language adapters' path-only test-file conventions without performing disk I/O.
+func MatchesTestPath(relPosix string) bool {
+	_, ok := AdapterForTestPath(relPosix)
+	return ok
 }
 
 func matchAdapterWithReader(absPath, relPosix string, readSourceFn func() (string, error)) (adapter *LanguageAdapter, source string, hasSource bool, err error) {

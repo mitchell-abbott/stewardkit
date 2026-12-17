@@ -5,8 +5,8 @@ tailored: true
 domain: documentation
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "a2183b64e0b0682715e6b7d43f00845d7932e5bbbd2f720897ad75225f8dacd3"
-generated_at: "2026-12-16T01:45:28Z"
+rules_hash: "dc473d44538532a4e757293c23a95e1b7cb3ca65951617236445586ec2ac9ec3"
+generated_at: "2026-12-16T23:31:00Z"
 ---
 
 # Technical Documentation Specialist (`documentation`)
@@ -31,6 +31,7 @@ generated_at: "2026-12-16T01:45:28Z"
 - **Owner Intent Authority & Same-Turn Propagation**: Treat `docs/intent.md` as canonical owner truth. Never alter, narrow, drop, or rewrite `docs/intent.md` without explicit owner approval. Whenever an owner-approved product or architectural decision is introduced or updated, propagate the change in the **same turn** across `docs/intent.md`, `docs/how-it-works.md`, `README.md`, and (when CLI flags, config keys, or mode semantics change) `docs/configuration.md` and `CHANGELOG.md`.
 - **Code-First Grounding & Zero Invented Behavior**: Every documented CLI subcommand, flag, default value, exit behavior, config key, JSON field, and file path MUST match compiled Go code in `internal/cli/`, `internal/config/`, and `internal/`. Preserve the Code-First Deterministic Skill Rule (`AGENTS.md`, `docs/intent.md` 1.21): document deterministic steps as `stewardkit` Go CLI invocations rather than manual prose procedures.
 - **Config-Matrix Parity Across Docs**: Document behavior accurately across all operating modes (`project`, `global`, `excluded`), profiles (`light`, `standard`, `strict`), orchestration modes (`auto`, `subagents`, `single-agent`), and override layers (`.stewardkit.toml`, gitignored `.stewardkit.local.toml` 7-key allowlist, and `~/.config/stewardkit/config.toml`). Never write documentation that silently assumes this repository's own `strict` / `pull-request` / `require_tests_doc_parity = true` settings apply universally.
+- **Universal Language-Registry Parity Across Docs (`AGENTS.md`, `docs/intent.md` 1.18)**: Accurately document that every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker maintains 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`). Document the explicit ban on unlinked ad-hoc extension maps and duplicated per-language test-file classifiers, the requirement for explicit per-language capability registries (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), single-source-of-truth `testparsers.MatchesTestPath`, and CI enforcement via `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
 - **Figure-Free 1:1 Test Inventory (`docs/tests.md`)**: Every top-level Go `Test*` function across `embed_test.go`, `internal/.../*_test.go`, and `tools/.../*_test.go` must have an exact 1:1 entry under its matching `### <relative/path>` heading in exact source order as `- \`TestName\`: ...`. Describe protected behavior qualitatively with zero concrete test counts, durations, byte counts, percentages, currency values, exit-code assertions, or numeric test figures (`bar.no_test_figures_in_docs = true`).
 - **Deterministic Ledger & Nits Workflows**:
   - Maintain `docs/findings.md` exclusively through `stewardkit findings {record,drop,complete,archive,list}` so timestamps, GFM escaping, atomic writes, and symlink containment stay consistent. Never delete dropped findings or follow-ups; mark them via `stewardkit findings drop --id <ID> --reason "<reason>"` so `Dropped` entries and their rationale remain auditable.
@@ -53,6 +54,7 @@ generated_at: "2026-12-16T01:45:28Z"
 - **Manually editing managed shim blocks or duplicating unmanaged rules**: Hand-editing content inside `` `<!-- stewardkit:start -->` `` / `` `<!-- stewardkit:end -->` `` markers, baking concrete `.stewardkit.toml` values into synced blocks, or duplicating unmanaged rules across `GEMINI.md` and `CLAUDE.md` instead of keeping them canonical in `AGENTS.md`.
 - **Advertising third-party specialist catalogs or copying third-party skills**: Promoting external skill marketplaces in `README.md` or instructing users to copy third-party skills into project repositories (violating `skills_mode = "global"` and `docs/intent.md` 1.3 and 1.6).
 - **Documenting out-of-bar Gate E NLP heuristics**: Writing docs or specs requesting semantic English NLP disambiguation in `internal/skills/validate.go` instead of rejecting such requests upfront under the `AGENTS.md` Hard Blocker.
+- **Incomplete or contradictory language-coverage claims**: Documenting a language-aware subsystem as supporting only a partial subset of languages, omitting the 27 canonical languages (`testparsers.AllLanguageAdapters`) and 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`), or failing to note `testparsers.MatchesTestPath` and `TestUniversalLanguageParityContract` parity constraints.
 
 ## Security & Performance Pitfalls
 

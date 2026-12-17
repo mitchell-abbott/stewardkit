@@ -385,6 +385,53 @@ func TestInspectRepoContextManifestsFingerprintsAndRender(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("LP1_R1_8_manifest_section_scoping", func(t *testing.T) {
+		// 1. Zig build.zig.zon: multiline & single-line; extract .zap/.zls only, never .paths or nested fields.
+		zigMulti := `.{
+    .name = "demo",
+    .minimum_zig_version = "0.14.0",
+    .dependencies = .{
+        .zap = .{
+            .url = "https://example.com/zap.tar.gz",
+            .nested = .{ .inner = "skip" },
+        },
+        .zls = .{ .path = "../zls" },
+    },
+    .paths = .{
+        "build.zig",
+        .extra = .{},
+    },
+}`
+		zMulti := extractManifestSummary("build.zig.zon", zigMulti)
+		if !slices.Equal(zMulti.KeyDeps, []string{"zap", "zls"}) {
+			t.Errorf("build.zig.zon multiline KeyDeps = %v, want [zap zls]", zMulti.KeyDeps)
+		}
+		zigSingle := `.{ .name = "demo", .dependencies = .{ .zap = .{} }, .paths = .{ .skip = .{} } }`
+		zSingle := extractManifestSummary("build.zig.zon", zigSingle)
+		if !slices.Equal(zSingle.KeyDeps, []string{"zap"}) {
+			t.Errorf("build.zig.zon single-line KeyDeps = %v, want [zap]", zSingle.KeyDeps)
+		}
+
+		// 2. PowerShell .psd1: single-line & multiline; extract ModuleName/array strings only, never Author/RootModule/GUID/ModuleVersion.
+		psd1Single := `@{ Author = 'Alice'; RootModule = 'Demo.psm1'; PowerShellVersion = '7.4'; RequiredModules = @('Pester', @{ ModuleName = 'Az.Accounts'; GUID = '17a2feff-488b-47f9-8729-e2cec094624c'; ModuleVersion = '2.12.0' }); CompanyName = 'Acme' }`
+		pSingle := extractManifestSummary("Demo.psd1", psd1Single)
+		if !slices.Equal(pSingle.KeyDeps, []string{"Pester", "Az.Accounts"}) {
+			t.Errorf("Demo.psd1 single-line KeyDeps = %v, want [Pester Az.Accounts]", pSingle.KeyDeps)
+		}
+		psd1Scalar := `@{ RequiredModules = 'Pester'; Author = 'Alice' }`
+		pScalar := extractManifestSummary("Scalar.psd1", psd1Scalar)
+		if !slices.Equal(pScalar.KeyDeps, []string{"Pester"}) {
+			t.Errorf("Scalar.psd1 KeyDeps = %v, want [Pester]", pScalar.KeyDeps)
+		}
+
+		// 3. Lua .rockspec: single-line & multiline; trailing description = { ... } must never leak into KeyDeps.
+		rockSingle := `dependencies = { "lua >= 5.4", "busted >= 2.2" } description = { summary = "A rock", license = "MIT" }`
+		rSingle := extractManifestSummary("demo-1.0-1.rockspec", rockSingle)
+		if rSingle.Runtime != "lua >= 5.4" || !slices.Equal(rSingle.KeyDeps, []string{"busted"}) {
+			t.Errorf("rockspec single-line = (rt=%q, deps=%v), want (lua >= 5.4, [busted])", rSingle.Runtime, rSingle.KeyDeps)
+		}
+	})
 }
 
 func TestInspectRepoContextContainmentSizeCapAndSecretRedaction(t *testing.T) {
@@ -563,6 +610,48 @@ func TestInspectRepoContextContainmentSizeCapAndSecretRedaction(t *testing.T) {
 		exMidCut := extractBoundedExcerpt(rawMidCut, maxPolicyExcerptChars)
 		if strings.Contains(exMidCut, "Z9y8") || strings.Contains(exMidCut, "npm_") {
 			t.Fatalf("mid-token cut secret leaked through extractBoundedExcerpt:\n%s", exMidCut)
+		}
+	})
+
+	t.Run("LP1_R1_4_manifest_redact_before_capture_and_chart_cap", func(t *testing.T) {
+		ghpTok := "ghp_" + strings.Repeat("aB3d", 9)
+		ghPatTok := "github_pat_" + strings.Repeat("cD5e", 5) + "_" + strings.Repeat("fG7h", 15)
+
+		secretManifests := []struct {
+			file    string
+			content string
+		}{
+			{"Chart.yaml", "apiVersion: \"" + ghpTok + "\"\nappVersion: \"" + ghPatTok + "\"\ndependencies:\n  - name: " + ghpTok + "\n"},
+			{"pubspec.yaml", "name: demo\nenvironment:\n  sdk: \"" + ghPatTok + "\"\n"},
+			{"build.gradle", "sourceCompatibility = \"" + ghpTok + "\"\n"},
+			{"DESCRIPTION", "Package: demo\nImports: " + ghpTok + ", testthat\n"},
+			{"CMakeLists.txt", "find_package(" + ghpTok + " REQUIRED)\n"},
+			{"requirements.txt", ghpTok + "\n" + ghPatTok + "\npytest>=8.0\n"},
+		}
+		for _, tc := range secretManifests {
+			sum := extractManifestSummary(tc.file, tc.content)
+			joined := sum.Runtime + " " + strings.Join(sum.KeyDeps, " ") + " " + strings.Join(sum.Scripts, " ")
+			for _, secretFrag := range []string{"aB3d", "cD5e", "fG7h"} {
+				if strings.Contains(joined, secretFrag) {
+					t.Errorf("manifest %s leaked secret payload %q in summary: %+v", tc.file, secretFrag, sum)
+				}
+			}
+			if tc.file == "requirements.txt" && !slices.Equal(sum.KeyDeps, []string{"pytest"}) {
+				t.Errorf("requirements.txt KeyDeps = %v, want [pytest]", sum.KeyDeps)
+			}
+			if tc.file == "DESCRIPTION" && !slices.Equal(sum.KeyDeps, []string{"testthat"}) {
+				t.Errorf("DESCRIPTION KeyDeps = %v, want [testthat]", sum.KeyDeps)
+			}
+		}
+
+		// Repeated apiVersion/appVersion lines in Chart.yaml must be capped to <= 2 entries.
+		var chartBuf strings.Builder
+		for i := 0; i < 20; i++ {
+			chartBuf.WriteString("apiVersion: v2\nappVersion: \"1.0.0\"\n")
+		}
+		chartSum := extractManifestSummary("Chart.yaml", chartBuf.String())
+		if chartSum.Runtime != "helm v2, app 1.0.0" {
+			t.Errorf("Chart.yaml repeated version Runtime = %q, want %q", chartSum.Runtime, "helm v2, app 1.0.0")
 		}
 	})
 }

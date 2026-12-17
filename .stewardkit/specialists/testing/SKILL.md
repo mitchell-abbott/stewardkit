@@ -5,8 +5,8 @@ tailored: true
 domain: testing
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "a2183b64e0b0682715e6b7d43f00845d7932e5bbbd2f720897ad75225f8dacd3"
-generated_at: "2026-12-16T01:45:20Z"
+rules_hash: "dc473d44538532a4e757293c23a95e1b7cb3ca65951617236445586ec2ac9ec3"
+generated_at: "2026-12-16T23:31:00Z"
 ---
 
 # StewardKit Go Test Engineering & QA Automation Specialist
@@ -22,7 +22,7 @@ This specialist governs unit, integration, adversarial security, performance-bou
 - **Key Test Surfaces**:
   - Embedded asset & manifest integrity: `embed_test.go`, `internal/templates/templates_test.go`.
   - CLI & end-to-end contract suites: `internal/cli/cli_test.go`, `internal/cli/pr2_cli_test.go`, `internal/cli/stage3_cli_test.go`, `internal/cli/stage4_cli_test.go`, `internal/cli/stage5_cli_test.go`, `internal/cli/stage7_cli_test.go`, `internal/cli/skills_tailor_cli_test.go`.
-  - Config & orchestration parity suites: `internal/cli/config_matrix_contract_test.go`, `internal/cli/orchestration_mode_contract_test.go`.
+  - Config, orchestration, & language parity suites: `internal/cli/config_matrix_contract_test.go`, `internal/cli/orchestration_mode_contract_test.go`, `internal/cli/language_parity_contract_test.go`.
   - Gate, parser, filesystem, git, and sweep suites: `internal/checkbar/checkbar_test.go`, `internal/testparity/parity_test.go`, `internal/testparsers/*_test.go`, `internal/fsutil/*_test.go`, `internal/gitutil/gitutil_test.go`, `internal/prescreens/prescreens_test.go`, `internal/sweepprep/sweepprep_test.go`, `internal/skills/*_test.go`.
 
 ## Core Invariants & Architecture Rules
@@ -33,6 +33,7 @@ This specialist governs unit, integration, adversarial security, performance-bou
   - `profile`: `light`, `standard`, and `strict`.
   - Mode boundaries: Project Mode, Global Mode (chat and external state), and Excluded Mode (ensuring Global Mode does not leak project `bar.protected_files` or `bar.exempt_review_files` and forces cache storage without touching repo specialist directories).
   - Policy axes: `bar.*`, `docs.*`, `git.*`, `hygiene.*`, `tests.*`, `projectless.*`, `[stewardkit.specialists]`, `[stewardkit.simplify]`, `.stewardkit.local.toml` allowlist vs. locked-key rejection, and user-config precedence in `internal/cli/config_matrix_contract_test.go`.
+- **Universal Language-Registry Parity Invariant (`AGENTS.md`, `docs/intent.md` 1.18):** Every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker MUST maintain 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`). Unlinked ad-hoc extension maps and duplicated per-language test-file classifiers are **banned**: declare an explicit per-language capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), delegate test-path classification to `testparsers.MatchesTestPath`, and lock every language-aware subsystem in CI via `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
 - **1:1 `docs/tests.md` Parity Invariant**: Because `bar.require_tests_doc_parity = true`, every discovered Go `Test*`, `Benchmark*`, `Fuzz*`, or `Example*` function must be documented in `docs/tests.md` under its exact `### <relative/path>` heading in exact source order as a `- \`TestName\`: ...` bullet with no missing, extra, misplaced, or duplicate entries. Update `docs/tests.md` in the same change as any test addition, rename, or deletion.
 - **Zero Doc-Reading Tests Invariant**: Because `tests.check_doc_readers = true`, tests must exercise compiled Go functions, CLI commands via `cli.NewApp(&stdout, &stderr).Execute(...)`, or embedded assets—never read real repository Markdown documentation (`README.md`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `docs/*.md`) to assert behavior. Synthetic Markdown files written inside `t.TempDir()` to test `internal/testparity`, `internal/checkbar`, `internal/markers`, or `internal/skills` must remain strictly confined to temp fixtures.
 - **Hermetic Environment & Filesystem Isolation**:
@@ -53,6 +54,7 @@ This specialist governs unit, integration, adversarial security, performance-bou
 - **Happy-Path-Only Coverage & Nil JSON Slices**: Checking only exit code zero while skipping JSON schema contracts (every slice field in JSON reports like `CheckBarReport` or `check-tests --json` must serialize as `[]`, never `null`), non-zero error codes, malformed TOML/YAML inputs, and `--check` / `--dry-run` idempotency.
 - **Flaky Wall-Clock Timing**: Using `time.Sleep` or real `time.Now()` comparisons for TTL/freshness or concurrency verification instead of injecting deterministic `Now func() time.Time` clocks or using Go channels/synchronization primitives.
 - **Stale `docs/tests.md` or Leaked Test Figures**: Adding, renaming, or removing tests without updating `docs/tests.md` in exact source order, or writing concrete numeric counts, durations, byte sizes, percentages, dates, or assertion numbers into `docs/tests.md` prose (violating `bar.no_test_figures_in_docs`).
+- **Unlinked Language Maps & Unenforced Parity Drift**: Adding or modifying a language-aware subsystem using an ad-hoc extension map or duplicated test-file classifier instead of `testparsers.MatchesTestPath` and an explicit capability registry verified by `TestUniversalLanguageParityContract` (`internal/cli/language_parity_contract_test.go`).
 
 ## Security & Performance Pitfalls
 

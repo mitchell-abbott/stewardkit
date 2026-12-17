@@ -11,6 +11,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
 // SecurityTrigger represents a deterministic security-sensitive surface trigger
@@ -47,9 +48,377 @@ type hunkCategoryRules struct {
 	rules    []hunkPatternRule
 }
 
+// SecurityHunkRule defines a single linear-time extension/path-scoped
+// high-signal security-sink hunk rule with an O(N) Needle pre-filter.
+type SecurityHunkRule struct {
+	Category        string
+	Reason          string
+	Needle          string
+	CaseInsensitive bool
+	Pattern         *regexp.Regexp
+}
+
+// Matches reports whether text matches the security hunk rule.
+func (r SecurityHunkRule) Matches(text string) bool {
+	if r.Needle != "" {
+		if r.CaseInsensitive {
+			if !strings.Contains(strings.ToLower(text), r.Needle) {
+				return false
+			}
+		} else if !strings.Contains(text, r.Needle) {
+			return false
+		}
+	}
+	return r.Pattern != nil && r.Pattern.MatchString(text)
+}
+
+// LanguageSecuritySpec declares extension/path-scoped security-sink hunk rules
+// for one canonical language in testparsers.SupportedLanguageNames() order.
+type LanguageSecuritySpec struct {
+	Name       string
+	Extensions []string
+	PathGlobs  []string
+	HunkRules  []SecurityHunkRule
+}
+
+func secRule(category, reason, needle, pattern string) SecurityHunkRule {
+	return SecurityHunkRule{
+		Category: category,
+		Reason:   reason,
+		Needle:   needle,
+		Pattern:  regexp.MustCompile(pattern),
+	}
+}
+
+func secRuleCI(category, reason, lowerNeedle, pattern string) SecurityHunkRule {
+	return SecurityHunkRule{
+		Category:        category,
+		Reason:          reason,
+		Needle:          lowerNeedle,
+		CaseInsensitive: true,
+		Pattern:         regexp.MustCompile(pattern),
+	}
+}
+
+// LanguageSecuritySpecs defines extension/path-scoped high-signal security-sink
+// hunk rules for ALL 27 canonical languages in exact testparsers.SupportedLanguageNames() order.
+var LanguageSecuritySpecs = []LanguageSecuritySpec{
+	{
+		Name:       "Python",
+		Extensions: []string{".py", ".pyi"},
+		HunkRules: []SecurityHunkRule{
+			secRule("crypto_deserialization", "added line matches Python marshal.loads()", "marshal.loads", `\bmarshal\.loads\s*\(`),
+			secRule("crypto_deserialization", "added line matches Python yaml.unsafe_load()", "yaml.unsafe_load", `\byaml\.unsafe_load\s*\(`),
+			secRule("shell_exec", "added line matches Python ctypes FFI call", "ctypes.", `\bctypes\.`),
+		},
+	},
+	{
+		Name:       "JS/TS/TSX",
+		Extensions: []string{".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Node child_process execution", "child_process", `\bchild_process\b`),
+			secRule("shell_exec", "added line matches synchronous execSync/spawnSync()", "Sync", `\b(?:exec|spawn)Sync\s*\(`),
+			secRule("auth_crypto_secrets", "added line matches React dangerouslySetInnerHTML sink", "dangerouslySetInnerHTML", `\bdangerouslySetInnerHTML\b`),
+			secRule("shell_exec", "added line matches Node vm.runIn* code execution", "vm.runIn", `\bvm\.runIn(?:NewContext|ThisContext|Context)\s*\(`),
+		},
+	},
+	{
+		Name:       "Go",
+		Extensions: []string{".go"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Go exec.Command()", "exec.Command", `\bexec\.Command(?:Context)?\s*\(`),
+			secRule("crypto_deserialization", "added line matches Go TLS InsecureSkipVerify", "InsecureSkipVerify", `\bInsecureSkipVerify\b`),
+			secRule("filesystem_symlink", "added line matches Go os.Symlink()", "os.Symlink", `\bos\.Symlink\s*\(`),
+			secRule("shell_exec", "added line matches Go unsafe.Pointer", "unsafe.Pointer", `\bunsafe\.Pointer\b`),
+		},
+	},
+	{
+		Name:       "Rust",
+		Extensions: []string{".rs"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Rust Command::new() process spawn", "Command::new", `\bCommand::new\s*\(`),
+			secRule("shell_exec", "added line matches Rust unsafe block or fn", "unsafe", `\bunsafe\s*(?:\{|fn\b)`),
+			secRule("filesystem_symlink", "added line matches Rust unix/windows symlink creation", "symlink", `\bf?s::symlink(?:_file|_dir)?\s*\(`),
+		},
+	},
+	{
+		Name:       "Java",
+		Extensions: []string{".java"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Java Runtime.getRuntime().exec()", "Runtime.getRuntime", `\bRuntime\.getRuntime\s*\(`),
+			secRule("shell_exec", "added line matches Java ProcessBuilder()", "ProcessBuilder", `\bnew\s+ProcessBuilder\s*\(`),
+			secRule("crypto_deserialization", "added line matches Java ObjectInputStream deserialization", "ObjectInputStream", `\bObjectInputStream\b`),
+			secRule("crypto_deserialization", "added line matches custom X509TrustManager", "X509TrustManager", `\bX509TrustManager\b`),
+		},
+	},
+	{
+		Name:       "Kotlin",
+		Extensions: []string{".kt", ".kts"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Kotlin Runtime.getRuntime()", "Runtime.getRuntime", `\bRuntime\.getRuntime\s*\(`),
+			secRule("shell_exec", "added line matches Kotlin ProcessBuilder()", "ProcessBuilder", `\bProcessBuilder\s*\(`),
+			secRule("crypto_deserialization", "added line matches Kotlin ObjectInputStream deserialization", "ObjectInputStream", `\bObjectInputStream\b`),
+			secRuleCI("network_api", "added line matches Android WebView javaScriptEnabled = true", "javascriptenabled", `\b(?:setJavaScriptEnabled\s*\(\s*true|javaScriptEnabled\s*=\s*true)\b`),
+		},
+	},
+	{
+		Name:       "C#",
+		Extensions: []string{".cs"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches C# Process.Start()", "Process.Start", `\bProcess\.Start\s*\(`),
+			secRule("crypto_deserialization", "added line matches insecure .NET BinaryFormatter", "BinaryFormatter", `\bBinaryFormatter\b`),
+			secRule("crypto_deserialization", "added line matches custom TLS ServerCertificateCustomValidationCallback", "ServerCertificateCustomValidationCallback", `\bServerCertificateCustomValidationCallback\b`),
+			secRule("network_api", "added line matches raw SqlCommand execution", "SqlCommand", `\bnew\s+SqlCommand\s*\(`),
+		},
+	},
+	{
+		Name:       "Swift",
+		Extensions: []string{".swift"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Swift Process/NSTask launch", "(", `\b(?:Process|NSTask)\s*\(`),
+			secRule("network_api", "added line matches WebKit evaluateJavaScript()", "evaluateJavaScript", `\.evaluateJavaScript\s*\(`),
+			secRule("crypto_deserialization", "added line matches Security SecTrustEvaluate", "SecTrustEvaluate", `\bSecTrustEvaluate\b`),
+		},
+	},
+	{
+		Name:       "PHP",
+		Extensions: []string{".php", ".phtml"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches PHP shell_exec/passthru/proc_open()", "(", `\b(?:shell_exec|passthru|proc_open|system)\s*\(`),
+			secRule("crypto_deserialization", "added line matches PHP unserialize()", "unserialize", `\bunserialize\s*\(`),
+		},
+	},
+	{
+		Name:       "Zig",
+		Extensions: []string{".zig"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Zig std.process.Child spawn", "process.Child", `\bstd\.process\.Child\b`),
+			secRule("shell_exec", "added line matches Zig raw pointer cast (@ptrCast/@intFromPtr)", "@", `@(?:ptrCast|intFromPtr|alignCast)\s*\(`),
+			secRule("shell_exec", "added line matches Zig posix.execve()", "execve", `\bexecve[A-Za-z]*\s*\(`),
+		},
+	},
+	{
+		Name:       "C/C++",
+		Extensions: []string{".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches C/C++ system() or popen()", "(", `\b(?:system|popen)\s*\(`),
+			secRule("crypto_deserialization", "added line matches unsafe C string/buffer API (strcpy/sprintf/gets)", "(", `\b(?:strcpy|strcat|sprintf|gets)\s*\(`),
+		},
+	},
+	{
+		Name:       "Dart",
+		Extensions: []string{".dart"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Dart Process.run/start()", "Process.", `\bProcess\.(?:run|runSync|start)\s*\(`),
+			secRule("crypto_deserialization", "added line matches Dart HttpClient badCertificateCallback", "badCertificateCallback", `\bbadCertificateCallback\b`),
+		},
+	},
+	{
+		Name:       "Gleam",
+		Extensions: []string{".gleam"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Gleam shellout.command()", "shellout.command", `\bshellout\.command\s*\(`),
+			secRule("crypto_deserialization", "added line matches BEAM binary_to_term deserialization", "binary_to_term", `\bbinary_to_term\b`),
+		},
+	},
+	{
+		Name:       "Elixir",
+		Extensions: []string{".ex", ".exs"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Elixir System.cmd() or :os.cmd()", ".cmd", `(?:\bSystem|:os)\.cmd\s*\(`),
+			secRule("crypto_deserialization", "added line matches Elixir :erlang.binary_to_term()", "binary_to_term", `:erlang\.binary_to_term\s*\(`),
+			secRule("shell_exec", "added line matches Elixir Code.eval_string/quoted/file()", "Code.eval_", `\bCode\.eval_(?:string|quoted|file)\s*\(`),
+		},
+	},
+	{
+		Name:       "Scala",
+		Extensions: []string{".scala", ".sc"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Scala Process() or ProcessBuilder()", "Process", `\b(?:Process|ProcessBuilder)\s*\(`),
+			secRule("shell_exec", "added line matches Scala Runtime.getRuntime()", "Runtime.getRuntime", `\bRuntime\.getRuntime\s*\(`),
+			secRule("crypto_deserialization", "added line matches Scala ObjectInputStream deserialization", "ObjectInputStream", `\bObjectInputStream\b`),
+		},
+	},
+	{
+		Name:       "Ruby",
+		Extensions: []string{".rb", ".rake", ".gemspec"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Ruby Open3/system() command execution", "(", `(?:\bOpen3\.[A-Za-z0-9_]+|\bsystem)\s*\(`),
+			secRule("crypto_deserialization", "added line matches Ruby Marshal.load() or YAML.load()", ".load", `\b(?:Marshal|YAML)\.load\s*\(`),
+			secRule("shell_exec", "added line matches Ruby instance_eval/class_eval", "_eval", `\b(?:instance|class|module)_eval\b`),
+		},
+	},
+	{
+		Name:       "Lua",
+		Extensions: []string{".lua"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Lua os.execute() or io.popen()", "(", `\b(?:os\.execute|io\.popen)\s*\(`),
+			secRule("shell_exec", "added line matches Lua loadstring/dofile() dynamic code load", "(", `\b(?:loadstring|dofile|loadfile)\s*\(`),
+		},
+	},
+	{
+		Name:       "Perl",
+		Extensions: []string{".pl", ".pm", ".t"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Perl system() or qx// command execution", "", `(?:\bsystem\s*\(|\bqx\s*[/({])`),
+			secRule("crypto_deserialization", "added line matches Perl Storable::thaw/retrieve() deserialization", "Storable::", `\bStorable::(?:thaw|retrieve)\s*\(`),
+		},
+	},
+	{
+		Name:       "Bats",
+		Extensions: []string{".bats", ".sh", ".bash", ".zsh"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches shell curl/wget pipe-to-shell", "|", `\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b`),
+			secRule("shell_exec", "added line matches shell eval command execution", "eval", `\beval\s+`),
+			secRule("filesystem_symlink", "added line matches world-writable chmod 777", "chmod", `\bchmod\s+(?:-R\s+)?0?777\b`),
+		},
+	},
+	{
+		Name:       "PowerShell",
+		Extensions: []string{".ps1", ".psm1", ".psd1"},
+		HunkRules: []SecurityHunkRule{
+			secRuleCI("shell_exec", "added line matches PowerShell Invoke-Expression / iex", "invoke-expression", `(?i)\bInvoke-Expression\b`),
+			secRuleCI("shell_exec", "added line matches PowerShell iex alias", "iex", `(?i)\biex\s+`),
+			secRuleCI("shell_exec", "added line matches PowerShell Start-Process", "start-process", `(?i)\bStart-Process\b`),
+			secRuleCI("auth_crypto_secrets", "added line matches PowerShell ConvertTo-SecureString -AsPlainText", "asplaintext", `(?i)\bConvertTo-SecureString\b.*-AsPlainText\b`),
+		},
+	},
+	{
+		Name:       "R",
+		Extensions: []string{".r", ".R", ".Rmd"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches R system/system2/shell() command execution", "(", `\b(?:system2?|shell)\s*\(`),
+			secRule("shell_exec", "added line matches R eval(parse(...)) dynamic evaluation", "parse", `\beval\s*\(\s*parse\s*\(`),
+		},
+	},
+	{
+		Name:       "VB.NET",
+		Extensions: []string{".vb"},
+		HunkRules: []SecurityHunkRule{
+			secRuleCI("shell_exec", "added line matches VB.NET Process.Start() or Shell()", "(", `(?i)\b(?:Process\.Start|Shell)\s*\(`),
+			secRuleCI("crypto_deserialization", "added line matches insecure .NET BinaryFormatter", "binaryformatter", `(?i)\bBinaryFormatter\b`),
+			secRuleCI("network_api", "added line matches raw VB.NET SqlCommand", "sqlcommand", `(?i)\bNew\s+SqlCommand\s*\(`),
+		},
+	},
+	{
+		Name:       "SQL",
+		Extensions: []string{".sql"},
+		HunkRules: []SecurityHunkRule{
+			secRuleCI("auth_crypto_secrets", "added line matches SQL privilege GRANT/CREATE USER/ALTER ROLE", "", `(?i)\b(?:GRANT\s+ALL|GRANT\s+[A-Z_, ]+\s+ON|CREATE\s+USER|ALTER\s+ROLE)\b`),
+			secRuleCI("shell_exec", "added line matches SQL dynamic EXECUTE IMMEDIATE or xp_cmdshell", "", `(?i)\b(?:EXECUTE\s+IMMEDIATE|xp_cmdshell)\b`),
+		},
+	},
+	{
+		Name:       "COBOL",
+		Extensions: []string{".cbl", ".cob", ".cpy", ".cut"},
+		HunkRules: []SecurityHunkRule{
+			secRuleCI("shell_exec", "added line matches COBOL CALL 'SYSTEM' shell invocation", "system", `(?i)\bCALL\s+['"]SYSTEM['"]`),
+			secRuleCI("network_api", "added line matches COBOL embedded EXEC SQL / EXEC CICS", "exec", `(?i)\bEXEC\s+(?:SQL|CICS)\b`),
+		},
+	},
+	{
+		Name:       "Terraform/OpenTofu",
+		Extensions: []string{".tf", ".tfvars", ".tofu", ".hcl"},
+		HunkRules: []SecurityHunkRule{
+			secRule("shell_exec", "added line matches Terraform/OpenTofu local-exec provisioner", "local-exec", `\bprovisioner\s+"local-exec"`),
+			secRule("network_api", "added line matches wide-open 0.0.0.0/0 CIDR block", "0.0.0.0/0", `0\.0\.0\.0/0`),
+			secRule("auth_crypto_secrets", "added line matches wildcard IAM Principal/Action '*'", `"*"`, `(?i)\b(?:principal|actions?|resources?)\s*[:=]\s*(?:\[\s*)?"\*"`),
+		},
+	},
+	{
+		Name:       "OPA/Rego",
+		Extensions: []string{".rego"},
+		HunkRules: []SecurityHunkRule{
+			secRule("network_api", "added line matches OPA/Rego outbound http.send()", "http.send", `\bhttp\.send\s*\(`),
+			secRule("auth_crypto_secrets", "added line matches permissive default allow := true rule", "allow", `\bdefault\s+allow\s*:?=\s*true\b`),
+		},
+	},
+	{
+		Name:       "Helm",
+		Extensions: []string{".tpl"},
+		PathGlobs: []string{
+			"charts/**/*.yaml",
+			"charts/**/*.yml",
+			"templates/**/*.yaml",
+			"templates/**/*.yml",
+			"Chart.yaml",
+		},
+		HunkRules: []SecurityHunkRule{
+			secRule("auth_crypto_secrets", "added line matches privileged Kubernetes container securityContext", "privileged", `\bprivileged\s*:\s*true\b`),
+			secRule("auth_crypto_secrets", "added line matches Kubernetes hostNetwork/hostPID/allowPrivilegeEscalation: true", "true", `\b(?:hostNetwork|hostPID|hostIPC|allowPrivilegeEscalation)\s*:\s*true\b`),
+			secRule("auth_crypto_secrets", "added line matches Kubernetes runAsUser: 0 (root)", "runAsUser", `\brunAsUser\s*:\s*0\b`),
+			secRule("network_api", "added line matches Helm lookup() cluster API query", "lookup", `\blookup\s+["'\$\.\(]`),
+		},
+	},
+}
+
+var (
+	extToSecurityRules map[string][]SecurityHunkRule
+	helmSecurityRules  []SecurityHunkRule
+)
+
+func init() {
+	extToSecurityRules = make(map[string][]SecurityHunkRule, 64)
+	for _, spec := range LanguageSecuritySpecs {
+		seenExt := make(map[string]bool, len(spec.Extensions))
+		for _, rawExt := range spec.Extensions {
+			ext := strings.ToLower(rawExt)
+			if seenExt[ext] {
+				continue
+			}
+			seenExt[ext] = true
+			extToSecurityRules[ext] = append(extToSecurityRules[ext], spec.HunkRules...)
+		}
+		if spec.Name == "Helm" {
+			helmSecurityRules = append(helmSecurityRules, spec.HunkRules...)
+		}
+	}
+}
+
+func isHelmChartYAMLPath(norm string) bool {
+	lowerNorm := strings.ToLower(norm)
+	parts := posixParts(lowerNorm)
+	if len(parts) == 0 {
+		return false
+	}
+	lowerName := parts[len(parts)-1]
+	if lowerName == "chart.yaml" {
+		return true
+	}
+	if !(strings.HasSuffix(lowerName, ".yaml") || strings.HasSuffix(lowerName, ".yml")) {
+		return false
+	}
+	dirParts := parts[:len(parts)-1]
+	return slices.Contains(dirParts, "charts") || slices.Contains(dirParts, "templates")
+}
+
+func securityHunkRulesForPath(relPath string) []SecurityHunkRule {
+	norm := normalizeMatchPath(relPath)
+	if norm == "" {
+		return nil
+	}
+	parts := posixParts(norm)
+	if len(parts) == 0 {
+		return nil
+	}
+	suffix := strings.ToLower(posixSuffix(parts[len(parts)-1]))
+	rules := extToSecurityRules[suffix]
+	if isHelmChartYAMLPath(norm) {
+		if len(rules) == 0 {
+			return helmSecurityRules
+		}
+		combined := make([]SecurityHunkRule, 0, len(rules)+len(helmSecurityRules))
+		combined = append(combined, rules...)
+		combined = append(combined, helmSecurityRules...)
+		return combined
+	}
+	return rules
+}
+
 var (
 	indexSymlinkModeRE = regexp.MustCompile(`^index [0-9a-f]+\.\.[0-9a-f]+ 120000$`)
-	loopHeaderRE       = regexp.MustCompile(`^(?:async\s+)?(?:for|while)\b`)
+	loopHeaderRE       = regexp.MustCompile(`(?i)^(?:async\s+)?(?:for|foreach|while|loop|until|perform\s+varying|\{\{-?\s*range)\b`)
+	cobolLoopHeaderRE  = regexp.MustCompile(`(?i)^perform\s+varying\b`)
 	sortCallRE         = regexp.MustCompile(`(?:\.sort|\bsorted)\s*\(`)
 
 	authCryptoTokens = map[string]bool{
@@ -83,15 +452,54 @@ var (
 	}
 
 	dependencyFilenames = map[string]bool{
-		"pyproject.toml":    true,
-		"uv.lock":           true,
-		"package.json":      true,
-		"package-lock.json": true,
-		"cargo.toml":        true,
-		"cargo.lock":        true,
-		"go.mod":            true,
-		"go.sum":            true,
-		"poetry.lock":       true,
+		"pyproject.toml":       true,
+		"uv.lock":              true,
+		"poetry.lock":          true,
+		"pipfile":              true,
+		"pipfile.lock":         true,
+		"package.json":         true,
+		"package-lock.json":    true,
+		"yarn.lock":            true,
+		"pnpm-lock.yaml":       true,
+		"bun.lock":             true,
+		"bun.lockb":            true,
+		"cargo.toml":           true,
+		"cargo.lock":           true,
+		"go.mod":               true,
+		"go.sum":               true,
+		"pom.xml":              true,
+		"build.gradle":         true,
+		"build.gradle.kts":     true,
+		"settings.gradle":      true,
+		"settings.gradle.kts":  true,
+		"gradle.lockfile":      true,
+		"package.swift":        true,
+		"package.resolved":     true,
+		"composer.json":        true,
+		"composer.lock":        true,
+		"build.zig":            true,
+		"build.zig.zon":        true,
+		"cmakelists.txt":       true,
+		"conanfile.txt":        true,
+		"conanfile.py":         true,
+		"vcpkg.json":           true,
+		"pubspec.yaml":         true,
+		"pubspec.lock":         true,
+		"gleam.toml":           true,
+		"manifest.toml":        true,
+		"mix.exs":              true,
+		"mix.lock":             true,
+		"build.sbt":            true,
+		"gemfile":              true,
+		"gemfile.lock":         true,
+		"cpanfile":             true,
+		"makefile.pl":          true,
+		"build.pl":             true,
+		"renv.lock":            true,
+		"chart.yaml":           true,
+		"chart.lock":           true,
+		".terraform.lock.hcl":  true,
+		"versions.tf":          true,
 	}
 
 	perfSkippedDirs = map[string]bool{
@@ -418,11 +826,28 @@ func detectPathSecurityCategories(relPath string) [][2]string {
 		strings.HasPrefix(lowerName, "docker-compose") ||
 		strings.HasSuffix(lowerName, ".tf") ||
 		strings.HasSuffix(lowerName, ".tfvars") ||
+		strings.HasSuffix(lowerName, ".tofu") ||
+		strings.HasSuffix(lowerName, ".hcl") ||
+		strings.HasSuffix(lowerName, ".rego") ||
+		strings.HasSuffix(lowerName, ".tpl") ||
+		strings.HasSuffix(lowerName, ".sh") ||
+		strings.HasSuffix(lowerName, ".bash") ||
+		strings.HasSuffix(lowerName, ".zsh") ||
+		strings.HasSuffix(lowerName, ".ps1") ||
+		isHelmChartYAMLPath(norm) ||
 		lowerName == "makefile" ||
 		strings.HasPrefix(lowerName, "makefile.") {
 		hits = append(hits, [2]string{"build_release_script", "build, container, IaC, or release script path"})
 	}
-	if dependencyFilenames[lowerName] || (strings.HasPrefix(lowerName, "requirements") && strings.HasSuffix(lowerName, ".txt")) {
+	if dependencyFilenames[lowerName] ||
+		name == "DESCRIPTION" ||
+		(strings.HasPrefix(lowerName, "requirements") && strings.HasSuffix(lowerName, ".txt")) ||
+		strings.HasSuffix(lowerName, ".csproj") ||
+		strings.HasSuffix(lowerName, ".vbproj") ||
+		strings.HasSuffix(lowerName, ".fsproj") ||
+		strings.HasSuffix(lowerName, ".rockspec") ||
+		strings.HasSuffix(lowerName, ".psd1") ||
+		strings.HasSuffix(lowerName, ".gemspec") {
 		hits = append(hits, [2]string{"dependencies_packaging", "dependency or packaging manifest (" + name + ")"})
 	}
 	if lowerName == ".stewardkit.toml" {
@@ -444,8 +869,11 @@ func detectPathSecurityCategories(relPath string) [][2]string {
 	return hits
 }
 
-func isPerfSkippedParts(partsLower []string, lowerName string) bool {
+func isPerfSkippedParts(norm string, partsLower []string, lowerName string) bool {
 	if len(partsLower) == 0 {
+		return true
+	}
+	if norm != "" && testparsers.MatchesTestPath(norm) {
 		return true
 	}
 	for _, part := range partsLower[:len(partsLower)-1] {
@@ -457,6 +885,12 @@ func isPerfSkippedParts(partsLower []string, lowerName string) bool {
 		strings.HasSuffix(lowerName, ".markdown") ||
 		strings.HasSuffix(lowerName, ".rst") {
 		return true
+	}
+	if norm != "" {
+		origParts := posixParts(norm)
+		if len(origParts) > 0 && testparsers.UnsupportedTestFileRe.MatchString(origParts[len(origParts)-1]) {
+			return true
+		}
 	}
 	if strings.HasPrefix(lowerName, "test_") {
 		return true
@@ -478,7 +912,7 @@ func isPerfSkippedPath(relPath string) bool {
 	if len(partsLower) == 0 {
 		return true
 	}
-	return isPerfSkippedParts(partsLower, partsLower[len(partsLower)-1])
+	return isPerfSkippedParts(norm, partsLower, partsLower[len(partsLower)-1])
 }
 
 func detectPathPerformanceCategories(relPath string) [][2]string {
@@ -496,7 +930,7 @@ func detectPathPerformanceCategories(relPath string) [][2]string {
 	}
 	name := parts[len(parts)-1]
 	lowerName := partsLower[len(partsLower)-1]
-	if isPerfSkippedParts(partsLower, lowerName) {
+	if isPerfSkippedParts(norm, partsLower, lowerName) {
 		return nil
 	}
 	lowerNorm := strings.ToLower(norm)
@@ -754,14 +1188,6 @@ func walkDiffRecords(diffText, repoSubpath string, caseInsensitive bool, fn func
 	}
 }
 
-func startsWithCommentPrefix(text string, idx int) bool {
-	rem := text[idx:]
-	return strings.HasPrefix(rem, "#") ||
-		strings.HasPrefix(rem, "//") ||
-		strings.HasPrefix(rem, "/*") ||
-		strings.HasPrefix(rem, "*")
-}
-
 // DetectAuditSurfaces deterministically detects security and/or performance
 // surfaces from changed file paths and unified diff text in a single linear pass.
 func DetectAuditSurfaces(
@@ -814,10 +1240,16 @@ func DetectAuditSurfaces(
 
 	if diffText != "" {
 		caseInsensitive := runtime.GOOS == "windows"
+		lastSecPath := ""
+		hasLastSecPath := false
+		var activeLangSecRules []SecurityHunkRule
+		var secCommentSyntax prescreens.CommentSyntax
 		lastPerfPath := ""
 		hasLastPerfPath := false
 		skipPerfPath := false
+		perfIsCOBOL := false
 		var activeLangPerfRules []perfspecs.PerfHunkRule
+		var perfCommentSyntax prescreens.CommentSyntax
 
 		type hunkKey struct {
 			path string
@@ -842,6 +1274,8 @@ func DetectAuditSurfaces(
 						lastPerfPath = currentPath
 						hasLastPerfPath = true
 						skipPerfPath = isPerfSkippedPath(currentPath)
+						perfCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
+						perfIsCOBOL = perfCommentSyntax&prescreens.CommentCOBOL != 0
 						if skipPerfPath {
 							activeLangPerfRules = nil
 						} else {
@@ -855,8 +1289,8 @@ func DetectAuditSurfaces(
 							hasLastHunkKey = true
 							loopIndentStack = loopIndentStack[:0]
 						} else {
-							indent, idx := scanLeadingIndent(text)
-							if idx < len(text) && !startsWithCommentPrefix(text, idx) {
+							indent, _ := scanLeadingIndent(text)
+							if _, isComment := prescreens.StripLeadingComments(text, perfCommentSyntax); !isComment {
 								for len(loopIndentStack) > 0 && indent <= loopIndentStack[len(loopIndentStack)-1] {
 									loopIndentStack = loopIndentStack[:len(loopIndentStack)-1]
 								}
@@ -868,18 +1302,37 @@ func DetectAuditSurfaces(
 
 			case diffRecAdded:
 				if opts.IncludeSecurity {
-					for _, cat := range hunkSecurityRules {
-						k := triggerKey{category: cat.category, path: currentPath}
-						bucket := secGrouped[k]
-						for _, rule := range cat.rules {
-							if slices.Contains(bucket, rule.reason) {
+					if !hasLastSecPath || currentPath != lastSecPath {
+						lastSecPath = currentPath
+						hasLastSecPath = true
+						activeLangSecRules = securityHunkRulesForPath(currentPath)
+						secCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
+					}
+					if secCode, isComment := prescreens.StripLeadingComments(text, secCommentSyntax); !isComment {
+						for _, cat := range hunkSecurityRules {
+							k := triggerKey{category: cat.category, path: currentPath}
+							bucket := secGrouped[k]
+							for _, rule := range cat.rules {
+								if slices.Contains(bucket, rule.reason) {
+									continue
+								}
+								if !strings.Contains(secCode, rule.needle) {
+									continue
+								}
+								if rule.pattern.MatchString(secCode) {
+									bucket = append(bucket, rule.reason)
+									secGrouped[k] = bucket
+								}
+							}
+						}
+						for _, rule := range activeLangSecRules {
+							k := triggerKey{category: rule.Category, path: currentPath}
+							bucket := secGrouped[k]
+							if slices.Contains(bucket, rule.Reason) {
 								continue
 							}
-							if !strings.Contains(text, rule.needle) {
-								continue
-							}
-							if rule.pattern.MatchString(text) {
-								bucket = append(bucket, rule.reason)
+							if rule.Matches(secCode) {
+								bucket = append(bucket, rule.Reason)
 								secGrouped[k] = bucket
 							}
 						}
@@ -891,6 +1344,8 @@ func DetectAuditSurfaces(
 						lastPerfPath = currentPath
 						hasLastPerfPath = true
 						skipPerfPath = isPerfSkippedPath(currentPath)
+						perfCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
+						perfIsCOBOL = perfCommentSyntax&prescreens.CommentCOBOL != 0
 						if skipPerfPath {
 							activeLangPerfRules = nil
 						} else {
@@ -908,22 +1363,30 @@ func DetectAuditSurfaces(
 						loopIndentStack = loopIndentStack[:0]
 					}
 
-					indent, idx := scanLeadingIndent(text)
-					if idx < len(text) && !startsWithCommentPrefix(text, idx) {
-						for len(loopIndentStack) > 0 && indent <= loopIndentStack[len(loopIndentStack)-1] {
-							loopIndentStack = loopIndentStack[:len(loopIndentStack)-1]
+					indent, _ := scanLeadingIndent(text)
+					perfCode, isComment := prescreens.StripLeadingComments(text, perfCommentSyntax)
+					if isComment {
+						return
+					}
+
+					for len(loopIndentStack) > 0 && indent <= loopIndentStack[len(loopIndentStack)-1] {
+						loopIndentStack = loopIndentStack[:len(loopIndentStack)-1]
+					}
+					isLoop := false
+					if perfIsCOBOL {
+						isLoop = cobolLoopHeaderRE.MatchString(perfCode)
+					} else {
+						isLoop = loopHeaderRE.MatchString(perfCode)
+					}
+					if isLoop {
+						if len(loopIndentStack) > 0 {
+							addPerf("nested_loops_complexity", currentPath, "added nested loop inside hunk")
 						}
-						rem := text[idx:]
-						if loopHeaderRE.MatchString(rem) {
-							if len(loopIndentStack) > 0 {
-								addPerf("nested_loops_complexity", currentPath, "added nested loop inside hunk")
-							}
-							loopIndentStack = append(loopIndentStack, indent)
-						} else if len(loopIndentStack) > 0 && strings.Contains(text, "sort") {
-							k := triggerKey{category: "nested_loops_complexity", path: currentPath}
-							if !slices.Contains(perfGrouped[k], sortInLoopReason) && sortCallRE.MatchString(rem) {
-								addPerf("nested_loops_complexity", currentPath, sortInLoopReason)
-							}
+						loopIndentStack = append(loopIndentStack, indent)
+					} else if len(loopIndentStack) > 0 && strings.Contains(perfCode, "sort") {
+						k := triggerKey{category: "nested_loops_complexity", path: currentPath}
+						if !slices.Contains(perfGrouped[k], sortInLoopReason) && sortCallRE.MatchString(perfCode) {
+							addPerf("nested_loops_complexity", currentPath, sortInLoopReason)
 						}
 					}
 
@@ -934,10 +1397,10 @@ func DetectAuditSurfaces(
 							if slices.Contains(bucket, rule.reason) {
 								continue
 							}
-							if !strings.Contains(text, rule.needle) {
+							if !strings.Contains(perfCode, rule.needle) {
 								continue
 							}
-							if rule.pattern.MatchString(text) {
+							if rule.pattern.MatchString(perfCode) {
 								bucket = append(bucket, rule.reason)
 								perfGrouped[k] = bucket
 							}
@@ -950,7 +1413,7 @@ func DetectAuditSurfaces(
 						if slices.Contains(bucket, rule.Reason) {
 							continue
 						}
-						if rule.Matches(text) {
+						if rule.Matches(perfCode) {
 							bucket = append(bucket, rule.Reason)
 							perfGrouped[k] = bucket
 						}
