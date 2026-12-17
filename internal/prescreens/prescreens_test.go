@@ -375,6 +375,60 @@ func TestSecretScanDetectsTokensRedactsSnippetsAndSkipsPlaceholders(t *testing.T
 	if len(exemptHits) != 0 {
 		t.Fatalf("expected exempt file to be skipped, got %+v", exemptHits)
 	}
+
+	t.Run("PRE120_SEC_1_RedactLineExcerpt_and_AdvancePEMState", func(t *testing.T) {
+		pat := "ghp_" + strings.Repeat("A1b2C3d4E5", 4)
+		pemHdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
+		pemFtr := "-----END " + "RSA PRIVATE KEY-----"
+		urlPw := "Sup3rS3cretPw!"
+		credURL := "https://deploy:" + urlPw + "@internal.corp/api"
+
+		// Non-secret trimming & exact maxRunes preservation (no unexpected suffix).
+		plain, inPEM := RedactLineExcerpt("   hello world 12345   ", 11, false)
+		if plain != "hello world" || inPEM {
+			t.Fatalf("plain RedactLineExcerpt = (%q, %v), want (%q, false)", plain, inPEM, "hello world")
+		}
+		if empty, next := RedactLineExcerpt("abc", 0, false); empty != "" || next {
+			t.Fatalf("maxRunes=0 got (%q, %v), want (\"\", false)", empty, next)
+		}
+
+		// Token straddling rune 120 must be redacted BEFORE truncation.
+		straddle120 := strings.Repeat("x", 112) + " " + pat + " expects 42"
+		ex120, next := RedactLineExcerpt(straddle120, 120, false)
+		if next || strings.Contains(ex120, pat[4:10]) || strings.Contains(ex120, pat) {
+			t.Fatalf("rune-120 straddling token leaked: %q (next=%v)", ex120, next)
+		}
+		if len([]rune(ex120)) > 120 {
+			t.Fatalf("excerpt exceeded 120 runes: %d", len([]rune(ex120)))
+		}
+
+		// Token straddling byte 8192 after a giant single-line PEM block shrinks into the first 120 runes.
+		giantPEMAndPAT := pemHdr + " " + strings.Repeat("B", 8120) + " " + pemFtr + " " + pat + " " + strings.Repeat("z", 1200)
+		ex8192, next := RedactLineExcerpt(giantPEMAndPAT, 120, false)
+		if next || strings.Contains(ex8192, pat[4:10]) || strings.Contains(ex8192, pat) || strings.Contains(ex8192, "BBBBBBBB") {
+			t.Fatalf("byte-8192 straddling secret leaked: %q (next=%v)", ex8192, next)
+		}
+		if !strings.Contains(ex8192, "***REDACTED PEM KEY MATERIAL***") {
+			t.Fatalf("expected PEM redaction marker in %q", ex8192)
+		}
+
+		// Multiline PEM tracking across header -> body -> footer with trailing credentialed URL.
+		s1 := AdvancePEMState(pemHdr, false)
+		if !s1 {
+			t.Fatalf("AdvancePEMState(header) = false, want true")
+		}
+		exBody, s2 := RedactLineExcerpt("MIIEpAIBAAKCAQEA+12ms/secretBase64Payload", 120, s1)
+		if !s2 || exBody != "***REDACTED PEM KEY MATERIAL***" {
+			t.Fatalf("PEM body RedactLineExcerpt = (%q, %v), want (***REDACTED PEM KEY MATERIAL***, true)", exBody, s2)
+		}
+		exFooter, s3 := RedactLineExcerpt("tailBase64Secret "+pemFtr+" "+credURL, 120, s2)
+		if s3 || strings.Contains(exFooter, "tailBase64Secret") || strings.Contains(exFooter, urlPw) {
+			t.Fatalf("PEM footer RedactLineExcerpt leaked secret: (%q, %v)", exFooter, s3)
+		}
+		if !strings.Contains(exFooter, "***REDACTED PEM KEY MATERIAL***") || !strings.Contains(exFooter, "https://***REDACTED***@internal.corp") {
+			t.Fatalf("expected both PEM and URL redaction markers in %q", exFooter)
+		}
+	})
 }
 
 func TestPythonCompatDetectsPEP701AndPEP695AgainstRequiresPython(t *testing.T) {

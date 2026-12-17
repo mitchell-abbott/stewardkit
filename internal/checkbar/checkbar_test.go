@@ -621,6 +621,72 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 			t.Errorf("expected matches [0.95, 12.5], got [%s, %s]", vs[0].Match, vs[1].Match)
 		}
 	})
+
+	t.Run("PRE120_SEC_1_figure_violation_excerpts_redact_secrets_and_pem_blocks", func(t *testing.T) {
+		secRepo := t.TempDir()
+		pat := "ghp_" + strings.Repeat("Q7w8E9r0T1", 4)
+		straddle120PAT := "ghp_" + strings.Repeat("M2n3B4v5C6", 4)
+		straddle8192PAT := "ghp_" + strings.Repeat("K8j7H6g5F4", 4)
+		urlPw := "Sup3rS3cretPw!"
+		credURL := "https://deploy:" + urlPw + "@internal.corp/api"
+		pemHdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
+		pemFtr := "-----END " + "RSA PRIVATE KEY-----"
+		singleLinePEMBody := "MIIEpAIBAAKCAQEA_SINGLE_LINE_SECRET_MATERIAL"
+		multiLinePEMSecret := "MIIEpAIBAAKCAQEA_MULTILINE_BODY_SECRET"
+
+		giantPEMLine := pemHdr + " " + strings.Repeat("A", 8120) + " " + pemFtr + " " + straddle8192PAT + " expects 99 " + strings.Repeat("z", 1200)
+		straddle120Line := strings.Repeat("p", 108) + " " + straddle120PAT + " expects 42"
+
+		docContent := strings.Join([]string{
+			"# Tests",
+			"",
+			"- PAT leak line expects 42 with token " + pat,
+			"- URL leak line took 15ms calling " + credURL,
+			"- Single-line PEM expects 7 " + pemHdr + " " + singleLinePEMBody,
+			straddle120Line,
+			giantPEMLine,
+			pemHdr,
+			multiLinePEMSecret + "+12ms/base64tail",
+			pemFtr,
+			"",
+		}, "\n")
+		writeFileTest(t, secRepo, "docs/tests.md", docContent)
+
+		vs, errs := ScanTestsDocForFigures(secRepo, "docs/tests.md", false)
+		if len(errs) != 0 {
+			t.Fatalf("unexpected parse errors: %v", errs)
+		}
+		if len(vs) < 6 {
+			t.Fatalf("expected at least 6 figure violations across secret lines, got %d: %+v", len(vs), vs)
+		}
+
+		forbidden := []string{
+			pat, pat[4:12],
+			straddle120PAT, straddle120PAT[4:12],
+			straddle8192PAT, straddle8192PAT[4:12],
+			urlPw,
+			singleLinePEMBody,
+			multiLinePEMSecret,
+			"base64tail",
+		}
+		var sawMultilinePEMRedacted bool
+		for _, fv := range vs {
+			for _, bad := range forbidden {
+				if strings.Contains(fv.Excerpt, bad) || strings.Contains(fv.Match, bad) || strings.Contains(fv.File, bad) {
+					t.Errorf("FigureViolation at line %d leaked secret %q: %+v", fv.Line, bad, fv)
+				}
+			}
+			if fv.Line == 9 {
+				if fv.Excerpt != "***REDACTED PEM KEY MATERIAL***" {
+					t.Errorf("multiline PEM body violation line 9 excerpt = %q, want ***REDACTED PEM KEY MATERIAL***", fv.Excerpt)
+				}
+				sawMultilinePEMRedacted = true
+			}
+		}
+		if !sawMultilinePEMRedacted {
+			t.Errorf("expected figure violation on multiline PEM body line 9 (+12ms/), got violations: %+v", vs)
+		}
+	})
 }
 
 func TestCheckBarRealCasesOnlyAllowsISODatesInTestsDoc(t *testing.T) {
@@ -1112,6 +1178,109 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 			t.Errorf("global mode base_ref = %v, want null", m["base_ref"])
 		}
 	}
+
+	t.Run("PRE120_SEC_1_direct_json_marshal_and_ToDict_redact_all_report_fields", func(t *testing.T) {
+		pat := "ghp_" + strings.Repeat("Z1x2C3v4B5", 4)
+		urlPw := "Sup3rS3cretPw!"
+		credURL := "https://svc:" + urlPw + "@internal.corp/db"
+		lineNo := 7
+
+		fv := FigureViolation{
+			File:    "docs/tests_" + pat + ".md",
+			Line:    3,
+			Match:   "expects 42 " + pat + " <ok>",
+			Reason:  "assertion_figure",
+			Excerpt: "token=" + pat + " url=" + credURL + " <raw>",
+		}
+		fvJSON, err := json.Marshal(fv)
+		if err != nil {
+			t.Fatalf("json.Marshal(FigureViolation): %v", err)
+		}
+		fvStr := string(fvJSON)
+		for _, bad := range []string{pat, urlPw} {
+			if strings.Contains(fvStr, bad) {
+				t.Errorf("FigureViolation.MarshalJSON leaked %q: %s", bad, fvStr)
+			}
+		}
+		fvDirect, err := fv.MarshalJSON()
+		if err != nil {
+			t.Fatalf("fv.MarshalJSON(): %v", err)
+		}
+		if strings.Contains(string(fvDirect), `\u003c`) {
+			t.Errorf("FigureViolation.MarshalJSON unexpectedly HTML-escaped output: %s", string(fvDirect))
+		}
+
+		dirtyReport := CheckBarReport{
+			OK:       false,
+			Mode:     config.ModeProject,
+			RepoRoot: "/tmp/repo",
+			Checks: []checks.CheckResult{
+				{Name: "protected_files", Status: checks.StatusFail, Detail: "modified " + pat + " <x>"},
+			},
+			ProtectedViolations: []string{"secrets/" + pat + ".toml"},
+			DocReaders: []testparsers.DocReaderFinding{
+				{
+					File:     "tests/test_" + pat + ".py",
+					TestName: "test_" + pat,
+					Line:     12,
+					DocRef:   "docs/" + pat + ".md",
+					Language: "python",
+				},
+			},
+			FigureViolations: []FigureViolation{fv},
+			PrescreenFindings: []prescreens.PrescreenFinding{
+				{
+					Category: prescreens.CategorySecret,
+					RuleID:   "github_token",
+					Severity: prescreens.SeverityFail,
+					Path:     "src/key_" + pat + ".py",
+					Line:     &lineNo,
+					Summary:  "found " + pat,
+					Snippet:  "TOKEN=" + pat + " " + credURL,
+				},
+			},
+			ParseErrors: []string{"failed to read " + credURL + " with " + pat},
+		}
+
+		for name, raw := range map[string]any{
+			"value_marshal":   dirtyReport,
+			"pointer_marshal": &dirtyReport,
+			"to_dict":         dirtyReport.ToDict(),
+		} {
+			b, merr := json.Marshal(raw)
+			if merr != nil {
+				t.Fatalf("%s json.Marshal failed: %v", name, merr)
+			}
+			s := string(b)
+			for _, bad := range []string{pat, urlPw} {
+				if strings.Contains(s, bad) {
+					t.Errorf("%s leaked secret %q: %s", name, bad, s)
+				}
+			}
+		}
+
+		// Zero-value CheckBarReport (all nil slices) must still serialize non-nil [] arrays.
+		zeroBytes, err := json.Marshal(CheckBarReport{})
+		if err != nil {
+			t.Fatalf("json.Marshal(zero CheckBarReport): %v", err)
+		}
+		var zeroMap map[string]any
+		if err := json.Unmarshal(zeroBytes, &zeroMap); err != nil {
+			t.Fatalf("unmarshal zero CheckBarReport: %v", err)
+		}
+		for _, sliceKey := range []string{
+			"checks",
+			"protected_violations",
+			"doc_readers",
+			"figure_violations",
+			"prescreen_findings",
+			"parse_errors",
+		} {
+			if _, isSlice := zeroMap[sliceKey].([]any); !isSlice {
+				t.Errorf("zero CheckBarReport key %q serialized as %T, want []", sliceKey, zeroMap[sliceKey])
+			}
+		}
+	})
 }
 
 func TestCheckBarDivergentIndexWorkingTreeSecretScan(t *testing.T) {

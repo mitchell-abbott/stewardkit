@@ -793,6 +793,60 @@ func TestSimplifyValidateScopePathsFailClosed(t *testing.T) {
 	if len(got) != 2 || got[0] != "src" || got[1] != "src/ok.go" {
 		t.Errorf("unexpected normalized scope paths: %+v", got)
 	}
+
+	// Nit 1: O(1) intermediate *os.Root handle closing on deep multi-segment paths,
+	// preserving symlink rejection at both deep intermediate and leaf segments.
+	t.Run("Nit1_deep_nested_scope_O1_root_handles_and_symlink_rejection", func(t *testing.T) {
+		deepRepo := t.TempDir()
+		deepDir := "d01/d02/d03/d04/d05/d06/d07/d08/d09/d10/d11/d12"
+		deepFile := deepDir + "/deep.go"
+		writeTestFile(t, deepRepo, deepFile, "package deep\n"+makeDeepGoFunc("deepNestedHotspot", 5))
+
+		validated, verr := ValidateScopePaths(deepRepo, []string{deepDir, deepFile})
+		if verr != nil {
+			t.Fatalf("ValidateScopePaths on 12-level nested path failed: %v", verr)
+		}
+		if len(validated) != 2 || validated[0] != deepDir || validated[1] != deepFile {
+			t.Fatalf("unexpected validated deep paths: %+v", validated)
+		}
+
+		for _, scope := range []string{deepDir, deepFile} {
+			rep, aerr := Analyze(deepRepo, Options{ScopeKind: ScopePaths, ScopePaths: []string{scope}})
+			if aerr != nil {
+				t.Fatalf("Analyze(%q) failed: %v", scope, aerr)
+			}
+			if len(rep.ScannedFiles) != 1 || rep.ScannedFiles[0] != deepFile {
+				t.Errorf("Analyze(%q) scanned %+v, want [%s]", scope, rep.ScannedFiles, deepFile)
+			}
+			if len(rep.ComplexityHotspots) != 1 || rep.ComplexityHotspots[0].Symbol != "deepNestedHotspot" {
+				t.Errorf("Analyze(%q) hotspots = %+v, want deepNestedHotspot", scope, rep.ComplexityHotspots)
+			}
+		}
+
+		if runtime.GOOS != "windows" {
+			// Deep leaf symlink at depth 12 rejected fail-closed.
+			deepLeafLink := filepath.Join(deepRepo, filepath.FromSlash(deepDir), "escape.go")
+			if err := os.Symlink(filepath.Join(outside, "secret.go"), deepLeafLink); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ValidateScopePaths(deepRepo, []string{deepDir + "/escape.go"}); err == nil {
+				t.Errorf("expected deep leaf symlink to be rejected fail-closed")
+			}
+
+			// Deep intermediate symlink at depth 6 rejected fail-closed.
+			midParent := filepath.Join(deepRepo, "m01", "m02", "m03", "m04", "m05")
+			if err := os.MkdirAll(midParent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			midLink := filepath.Join(midParent, "m06_link")
+			if err := os.Symlink(outside, midLink); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ValidateScopePaths(deepRepo, []string{"m01/m02/m03/m04/m05/m06_link/secret.go"}); err == nil {
+				t.Errorf("expected deep intermediate symlink to be rejected fail-closed")
+			}
+		}
+	})
 }
 
 func TestSimplifySecretRedactionAndNonNilJSON(t *testing.T) {

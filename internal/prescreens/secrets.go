@@ -752,6 +752,133 @@ const (
 	compactSnippetTailGuardBytes = 768
 )
 
+// AdvancePEMState updates multiline PEM private-key block state after rawLine
+// without allocating or running non-PEM secret regexes, preserving O(1) fast-path
+// performance on benign document lines.
+func AdvancePEMState(rawLine string, inPEMBody bool) bool {
+	if !strings.Contains(rawLine, "PRIVATE KEY") {
+		return inPEMBody
+	}
+	pos := 0
+	n := len(rawLine)
+	if inPEMBody {
+		fm := privateKeyFooterRE.FindStringIndex(rawLine[pos:])
+		if fm == nil {
+			return true
+		}
+		inPEMBody = false
+		pos = fm[1]
+	}
+	for pos < n {
+		hm := privateKeyHeaderRE.FindStringIndex(rawLine[pos:])
+		if hm == nil {
+			return false
+		}
+		hEnd := pos + hm[1]
+		fm := privateKeyFooterRE.FindStringIndex(rawLine[hEnd:])
+		if fm == nil {
+			return true
+		}
+		pos = hEnd + fm[1]
+	}
+	return inPEMBody
+}
+
+func clampRuneBoundary(s string, end int) int {
+	if end < 0 {
+		return 0
+	}
+	if end > len(s) {
+		end = len(s)
+	}
+	for end > 0 && end < len(s) && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return end
+}
+
+func truncateToMaxRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return strings.Clone(s[:i])
+		}
+		count++
+	}
+	return strings.Clone(s)
+}
+
+// RedactLineExcerpt trims rawLine, tracks multiline PEM private-key state across lines,
+// redacts detected secrets in O(1)-bounded working memory (8 KiB + 768 B lookahead guard)
+// BEFORE truncating to at most maxRunes runes so secrets straddling maxRunes or byte 8192
+// are completely redacted and never severed into unmatchable partial prefixes.
+func RedactLineExcerpt(rawLine string, maxRunes int, inPEMBody bool) (excerpt string, nextInPEMBody bool) {
+	nextInPEMBody = AdvancePEMState(rawLine, inPEMBody)
+	if maxRunes <= 0 {
+		return "", nextInPEMBody
+	}
+	trimmed := strings.TrimSpace(rawLine)
+	if trimmed == "" {
+		return "", nextInPEMBody
+	}
+
+	const maxExcerptWorkBytes = maxCompactSnippetWorkBytes + compactSnippetTailGuardBytes
+	work := trimmed
+	workTruncated := false
+	if len(work) > maxExcerptWorkBytes {
+		end := maxExcerptWorkBytes
+		for end > 0 && !utf8.RuneStart(work[end]) {
+			end--
+		}
+		work = work[:end]
+		workTruncated = true
+	}
+
+	var redacted string
+	if inPEMBody {
+		fm := privateKeyFooterRE.FindStringIndex(work)
+		if fm == nil {
+			redacted = "***REDACTED PEM KEY MATERIAL***"
+		} else {
+			fStart, fEnd := fm[0], fm[1]
+			var prefixBuf strings.Builder
+			if fStart > 0 {
+				prefixBuf.WriteString("***REDACTED PEM KEY MATERIAL*** ")
+			}
+			prefixBuf.WriteString(work[fStart:fEnd])
+			after := work[fEnd:]
+			if workTruncated {
+				rawCutoff := len(work) - compactSnippetTailGuardBytes
+				if rawCutoff <= fEnd {
+					redacted = prefixBuf.String()
+				} else {
+					afterRed, safeEnd := redactSecretsInTextWithCutoff(after, rawCutoff-fEnd)
+					safeEnd = clampRuneBoundary(afterRed, safeEnd)
+					redacted = prefixBuf.String() + afterRed[:safeEnd]
+				}
+			} else {
+				redacted = prefixBuf.String() + RedactSecretsInText(after)
+			}
+		}
+	} else if workTruncated {
+		rawCutoff := len(work) - compactSnippetTailGuardBytes
+		if rawCutoff < 0 {
+			rawCutoff = 0
+		}
+		var safeEnd int
+		redacted, safeEnd = redactSecretsInTextWithCutoff(work, rawCutoff)
+		safeEnd = clampRuneBoundary(redacted, safeEnd)
+		redacted = redacted[:safeEnd]
+	} else {
+		redacted = RedactSecretsInText(work)
+	}
+
+	return truncateToMaxRunes(redacted, maxRunes), nextInPEMBody
+}
+
 // ExtractRedactedSnippet builds a compact, secret-redacted 1-to-3 line snippet
 // directly from lines[startLine-1:endLine] without copying arbitrarily long source
 // lines into an intermediate builder.

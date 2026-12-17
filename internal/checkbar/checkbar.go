@@ -11,7 +11,9 @@
 package checkbar
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -56,6 +58,16 @@ func (e *CheckBarError) Unwrap() error {
 	return e.Err
 }
 
+func marshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // FigureViolation represents a concrete numeric/date/currency test figure detected
 // in docs.tests prose.
 type FigureViolation struct {
@@ -64,6 +76,17 @@ type FigureViolation struct {
 	Match   string `json:"match"`
 	Reason  string `json:"reason"`
 	Excerpt string `json:"excerpt"`
+}
+
+// MarshalJSON applies mandatory defense-in-depth secret redaction to File, Match,
+// and Excerpt with SetEscapeHTML(false) so direct json.Marshal callers cannot leak secrets.
+func (fv FigureViolation) MarshalJSON() ([]byte, error) {
+	type figureViolationAlias FigureViolation
+	out := figureViolationAlias(fv)
+	out.File = prescreens.RedactSecretsInText(out.File)
+	out.Match = prescreens.RedactSecretsInText(out.Match)
+	out.Excerpt = prescreens.RedactSecretsInText(out.Excerpt)
+	return marshalJSONNoEscape(out)
 }
 
 // CheckBarReport is the structured result returned by RunCheckBar.
@@ -82,23 +105,108 @@ type CheckBarReport struct {
 	ParseErrors         []string                       `json:"parse_errors"`
 }
 
-// ToDict returns a JSON-compatible map matching Python `check-bar --json` 1:1,
-// applying mandatory defense-in-depth secret redaction on prescreen finding snippets.
-func (r *CheckBarReport) ToDict() map[string]any {
-	checksOut := make([]map[string]any, 0, len(r.Checks))
-	for _, c := range r.Checks {
-		checksOut = append(checksOut, map[string]any{
-			"name":   c.Name,
-			"status": c.Status,
-			"detail": prescreens.RedactSecretsInText(c.Detail),
-		})
+// RedactedCopy returns a deep-copied CheckBarReport with guaranteed non-nil slices
+// and mandatory defense-in-depth secret redaction applied to every string field.
+func (r *CheckBarReport) RedactedCopy() CheckBarReport {
+	if r == nil {
+		return CheckBarReport{
+			Checks:              []checks.CheckResult{},
+			ProtectedViolations: []string{},
+			DocReaders:          []testparsers.DocReaderFinding{},
+			FigureViolations:    []FigureViolation{},
+			PrescreenFindings:   []prescreens.PrescreenFinding{},
+			ParseErrors:         []string{},
+		}
+	}
+
+	var baseRefCopy *string
+	if r.BaseRef != nil {
+		v := *r.BaseRef
+		baseRefCopy = &v
+	}
+
+	checksOut := make([]checks.CheckResult, len(r.Checks))
+	for i, c := range r.Checks {
+		c.Detail = prescreens.RedactSecretsInText(c.Detail)
+		checksOut[i] = c
 	}
 
 	protOut := make([]string, len(r.ProtectedViolations))
-	copy(protOut, r.ProtectedViolations)
+	for i, p := range r.ProtectedViolations {
+		protOut[i] = prescreens.RedactSecretsInText(p)
+	}
 
-	docReadersOut := make([]map[string]any, 0, len(r.DocReaders))
-	for _, dr := range r.DocReaders {
+	docReadersOut := make([]testparsers.DocReaderFinding, len(r.DocReaders))
+	for i, dr := range r.DocReaders {
+		dr.File = prescreens.RedactSecretsInText(dr.File)
+		dr.TestName = prescreens.RedactSecretsInText(dr.TestName)
+		dr.DocRef = prescreens.RedactSecretsInText(dr.DocRef)
+		docReadersOut[i] = dr
+	}
+
+	figOut := make([]FigureViolation, len(r.FigureViolations))
+	for i, fv := range r.FigureViolations {
+		fv.File = prescreens.RedactSecretsInText(fv.File)
+		fv.Match = prescreens.RedactSecretsInText(fv.Match)
+		fv.Excerpt = prescreens.RedactSecretsInText(fv.Excerpt)
+		figOut[i] = fv
+	}
+
+	psOut := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
+	for i, pf := range r.PrescreenFindings {
+		if pf.Line != nil {
+			ln := *pf.Line
+			pf.Line = &ln
+		}
+		pf.Path = prescreens.RedactSecretsInText(pf.Path)
+		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
+		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
+		psOut[i] = pf
+	}
+
+	parseErrOut := make([]string, len(r.ParseErrors))
+	for i, pe := range r.ParseErrors {
+		parseErrOut[i] = prescreens.RedactSecretsInText(pe)
+	}
+
+	return CheckBarReport{
+		OK:                  r.OK,
+		Mode:                r.Mode,
+		RepoRoot:            r.RepoRoot,
+		BaseRef:             baseRefCopy,
+		AllowProtected:      r.AllowProtected,
+		Checks:              checksOut,
+		ProtectedViolations: protOut,
+		DocReaders:          docReadersOut,
+		FigureViolations:    figOut,
+		PrescreenFindings:   psOut,
+		ParseErrors:         parseErrOut,
+	}
+}
+
+// MarshalJSON delegates to RedactedCopy with SetEscapeHTML(false) so direct
+// json.Marshal callers get non-nil slices and full secret redaction parity.
+func (r CheckBarReport) MarshalJSON() ([]byte, error) {
+	type checkBarReportAlias CheckBarReport
+	return marshalJSONNoEscape(checkBarReportAlias(r.RedactedCopy()))
+}
+
+// ToDict returns a JSON-compatible map matching Python `check-bar --json` 1:1,
+// applying mandatory defense-in-depth secret redaction across every report field.
+func (r *CheckBarReport) ToDict() map[string]any {
+	redacted := r.RedactedCopy()
+
+	checksOut := make([]map[string]any, 0, len(redacted.Checks))
+	for _, c := range redacted.Checks {
+		checksOut = append(checksOut, map[string]any{
+			"name":   c.Name,
+			"status": c.Status,
+			"detail": c.Detail,
+		})
+	}
+
+	docReadersOut := make([]map[string]any, 0, len(redacted.DocReaders))
+	for _, dr := range redacted.DocReaders {
 		docReadersOut = append(docReadersOut, map[string]any{
 			"file":      dr.File,
 			"test_name": dr.TestName,
@@ -108,8 +216,8 @@ func (r *CheckBarReport) ToDict() map[string]any {
 		})
 	}
 
-	figOut := make([]map[string]any, 0, len(r.FigureViolations))
-	for _, fv := range r.FigureViolations {
+	figOut := make([]map[string]any, 0, len(redacted.FigureViolations))
+	for _, fv := range redacted.FigureViolations {
 		figOut = append(figOut, map[string]any{
 			"file":    fv.File,
 			"line":    fv.Line,
@@ -119,31 +227,28 @@ func (r *CheckBarReport) ToDict() map[string]any {
 		})
 	}
 
-	psOut := make([]map[string]any, 0, len(r.PrescreenFindings))
-	for _, pf := range r.PrescreenFindings {
+	psOut := make([]map[string]any, 0, len(redacted.PrescreenFindings))
+	for _, pf := range redacted.PrescreenFindings {
 		psOut = append(psOut, pf.ToDict())
 	}
 
-	parseErrOut := make([]string, len(r.ParseErrors))
-	copy(parseErrOut, r.ParseErrors)
-
 	var baseVal any
-	if r.BaseRef != nil {
-		baseVal = *r.BaseRef
+	if redacted.BaseRef != nil {
+		baseVal = *redacted.BaseRef
 	}
 
 	return map[string]any{
-		"ok":                   r.OK,
-		"mode":                 r.Mode,
-		"repo":                 r.RepoRoot,
+		"ok":                   redacted.OK,
+		"mode":                 redacted.Mode,
+		"repo":                 redacted.RepoRoot,
 		"base_ref":             baseVal,
-		"allow_protected":      r.AllowProtected,
+		"allow_protected":      redacted.AllowProtected,
 		"checks":               checksOut,
-		"protected_violations": protOut,
+		"protected_violations": redacted.ProtectedViolations,
 		"doc_readers":          docReadersOut,
 		"figure_violations":    figOut,
 		"prescreen_findings":   psOut,
-		"parse_errors":         parseErrOut,
+		"parse_errors":         redacted.ParseErrors,
 	}
 }
 
@@ -856,18 +961,6 @@ func hasDigitHyphenLetter(s string) bool {
 		i = idx + 1
 	}
 	return false
-}
-
-func truncateExcerptRunes(rawLine string, maxRunes int) string {
-	s := strings.TrimSpace(rawLine)
-	count := 0
-	for i := range s {
-		if count == maxRunes {
-			return strings.Clone(s[:i])
-		}
-		count++
-	}
-	return strings.Clone(s)
 }
 
 func stripSafeTechTokens(s string) string {
@@ -1729,6 +1822,8 @@ func scanContainedTestsDocForFigures(
 
 		var inFenceChar byte
 		inFenceLen := 0
+		inPEMBody := false
+		redactedFile := prescreens.RedactSecretsInText(relFile)
 
 		for idx, rawLine := range splitMarkdownLines(content) {
 			lineNo := idx + 1
@@ -1760,10 +1855,14 @@ func scanContainedTestsDocForFigures(
 					if !(fc == '`' && strings.IndexByte(infoStr, '`') >= 0) {
 						inFenceChar = fc
 						inFenceLen = k
+						inPEMBody = false
 						continue
 					}
 				}
 			}
+
+			lineInPEM := inPEMBody
+			inPEMBody = prescreens.AdvancePEMState(rawLine, inPEMBody)
 
 			if isHeadingLine(rawLine) {
 				continue
@@ -1841,13 +1940,13 @@ func scanContainedTestsDocForFigures(
 						occupiedMask[p] = true
 					}
 					if !excerptReady {
-						excerpt = truncateExcerptRunes(rawLine, 120)
+						excerpt, _ = prescreens.RedactLineExcerpt(rawLine, 120, lineInPEM)
 						excerptReady = true
 					}
 					violations = append(violations, FigureViolation{
-						File:    relFile,
+						File:    redactedFile,
 						Line:    lineNo,
-						Match:   strings.Clone(prose[start:end]),
+						Match:   prescreens.RedactSecretsInText(strings.Clone(prose[start:end])),
 						Reason:  spec.reason,
 						Excerpt: excerpt,
 					})

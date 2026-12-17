@@ -160,6 +160,93 @@ func TestStage4CheckBarCLIBehaviorAndSanitization(t *testing.T) {
 			t.Errorf("dangling --home expected exit 1 JSON error, got code=%d out=%q", code, errJSON)
 		}
 	}
+
+	// 6. PRE120-SEC-1: End-to-end check-bar (human table + --json) redacts secrets across
+	//    docs/tests.md figure excerpts (including rune-120 straddling token and multiline PEM body)
+	//    and secret-bearing filenames / parse errors.
+	t.Run("PRE120_SEC_1_cli_redacts_figure_excerpts_and_secret_filenames", func(t *testing.T) {
+		secRepo := filepath.Join(tmp, "sec_cli_repo")
+		pat := "ghp_" + strings.Repeat("R4t5Y6u7I8", 4)
+		straddlePAT := "ghp_" + strings.Repeat("P1o2I3u4Y5", 4)
+		filePAT := "ghp_" + strings.Repeat("W2e3R4t5Y6", 4)
+		urlPw := "Sup3rS3cretPw!"
+		credURL := "https://deploy:" + urlPw + "@internal.corp/api"
+		pemHdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
+		pemFtr := "-----END " + "RSA PRIVATE KEY-----"
+		pemBodySecret := "MIIEpAIBAAKCAQEA_CLI_PEM_BODY"
+
+		writeFixtureFile(t, secRepo, config.ConfigFilename,
+			"[stewardkit]\nprofile = \"standard\"\n\n"+
+				"[stewardkit.docs]\ntests = \"docs/tests\"\n\n"+
+				"[stewardkit.bar]\nprotected_files = []\nno_test_figures_in_docs = true\n\n"+
+				"[stewardkit.tests]\nroots = [\"tests\"]\ncheck_doc_readers = true\n",
+		)
+		writeFixtureFile(t, secRepo, "docs/tests/suite_"+filePAT+".md",
+			strings.Join([]string{
+				"# Suite",
+				"- PAT expects 42 with " + pat,
+				"- URL took 15ms calling " + credURL,
+				strings.Repeat("a", 108) + " " + straddlePAT + " expects 99",
+				pemHdr,
+				pemBodySecret + "+12ms/tail",
+				pemFtr,
+				"",
+			}, "\n"),
+		)
+		// Invalid UTF-8 file with secret-bearing filename to exercise ParseErrors redaction.
+		badUTF8Path := filepath.Join(secRepo, "docs", "tests", "bad_"+filePAT+".md")
+		if err := os.WriteFile(badUTF8Path, []byte{0xff, 0xfe, 0xfd}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Doc-reader test with secret-bearing filename to exercise DocReaders redaction.
+		writeFixtureFile(t, secRepo, "tests/test_"+filePAT+".py",
+			"from pathlib import Path\ndef test_reads_doc():\n    assert Path('README.md').read_text()\n",
+		)
+
+		forbidden := []string{
+			pat, pat[4:12],
+			straddlePAT, straddlePAT[4:12],
+			filePAT, filePAT[4:12],
+			urlPw,
+			pemBodySecret,
+		}
+
+		codeHuman, humanOut, _ := runCLI(t, nil, "check-bar", secRepo, "--no-prescreens", "--home", home)
+		if codeHuman != 1 {
+			t.Fatalf("secRepo human check-bar expected exit 1, got %d:\n%s", codeHuman, humanOut)
+		}
+		for _, bad := range forbidden {
+			if strings.Contains(humanOut, bad) {
+				t.Errorf("check-bar human output leaked secret %q:\n%s", bad, humanOut)
+			}
+		}
+		if !strings.Contains(humanOut, "***REDACTED***") || !strings.Contains(humanOut, "***REDACTED PEM KEY MATERIAL***") {
+			t.Errorf("expected redaction markers in human output:\n%s", humanOut)
+		}
+
+		codeJSON, jsonOut, _ := runCLI(t, nil, "check-bar", secRepo, "--no-prescreens", "--home", home, "--json")
+		if codeJSON != 1 {
+			t.Fatalf("secRepo --json check-bar expected exit 1, got %d:\n%s", codeJSON, jsonOut)
+		}
+		for _, bad := range forbidden {
+			if strings.Contains(jsonOut, bad) {
+				t.Errorf("check-bar --json output leaked secret %q:\n%s", bad, jsonOut)
+			}
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+			t.Fatalf("invalid JSON from check-bar: %v\n%s", err, jsonOut)
+		}
+		if len(parsed["figure_violations"].([]any)) < 4 {
+			t.Errorf("expected >=4 figure violations, got %v", parsed["figure_violations"])
+		}
+		if len(parsed["parse_errors"].([]any)) < 1 {
+			t.Errorf("expected >=1 parse_error, got %v", parsed["parse_errors"])
+		}
+		if len(parsed["doc_readers"].([]any)) < 1 {
+			t.Errorf("expected >=1 doc_reader, got %v", parsed["doc_readers"])
+		}
+	})
 }
 
 func TestStage4RichCheckBarGatesAndModes(t *testing.T) {
