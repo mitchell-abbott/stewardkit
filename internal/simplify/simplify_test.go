@@ -1194,3 +1194,395 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 		}
 	})
 }
+
+func TestSimplifyLexersAndAdversarialLinearity(t *testing.T) {
+	t.Run("comment_and_string_lexers", func(t *testing.T) {
+		repo := t.TempDir()
+
+		// PowerShell <# ... #> block comments must not trigger complexity, unused, or redundancy.
+		writeTestFile(t, repo, "ps/clean.ps1", `<#
+function _FakeOrphanPS($x) {
+    if ($x) { if ($x) { if ($x) { if ($x) { if ($x) { return $true } } } } }
+}
+#>
+function Clean-PS($x) {
+    return $x + 1
+}
+`)
+
+		// VB.NET apostrophe comments and trailing-backslash path strings ("C:\").
+		writeTestFile(t, repo, "vb/Clean.vb", `' Private Sub FakeOrphanVB()
+' If a Then If b Then If c Then If d Then If e Then Return True End If
+Public Class CleanVB
+    Public Function GetDir() As String
+        Dim p As String = "C:\"
+        ' If a Then Return True Else Return False End If
+        Return p
+    End Function
+End Class
+`)
+
+		// COBOL free-format *> and fixed-format col-7 * and / comments.
+		writeTestFile(t, repo, "cob/CLEAN.cbl", `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CLEAN-COB.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+      *    IF A > 0 IF B > 0 IF C > 0 IF D > 0 IF E > 0
+000100/    IF A > 0 IF B > 0 IF C > 0 IF D > 0 IF E > 0
+      *>   IF A > 0 IF B > 0 IF C > 0 IF D > 0 IF E > 0
+           DISPLAY "OK"
+           STOP RUN.
+`)
+
+		// Lua arbitrary-level --[===[ ... ]===] comment containing inner `]]`.
+		writeTestFile(t, repo, "lua/clean.lua", `--[===[
+local function fake_lua_orphan(x)
+  local s = [[inner]]
+  if x then if x then if x then if x then if x then return true end end end end end
+end
+]===]
+function clean_lua(x)
+  return x + 1
+end
+`)
+
+		// HTML <!-- ... --> comments must not emit identifiers.
+		htmlTokens := tokenizeFile("<!-- orphanHtml --><div class=\"x\">ok</div>", simplifyExtSpecs[".html"].style)
+		for _, tok := range htmlTokens {
+			if tok.text == "orphanHtml" {
+				t.Errorf("HTML comment leaked identifier %q into tokens", tok.text)
+			}
+		}
+
+		// R dot-identifiers and `<-` operator must tokenize identically in tokenizeFile & scanIdentifiers.
+		rSrc := "._helper <- function(df) { return(df$col) }\n._helper(tbl)\n"
+		rStyle := simplifyExtSpecs[".r"].style
+		rToks := tokenizeFile(rSrc, rStyle)
+		foundArrow := false
+		tokIdentCount := 0
+		for _, tk := range rToks {
+			if tk.kind == tokPunct && tk.text == "<-" {
+				foundArrow = true
+			}
+			if tk.kind == tokIdent && tk.text == "._helper" {
+				tokIdentCount++
+			}
+		}
+		scanIdentCount := 0
+		scanIdentifiers(rSrc, rStyle, func(ident string) {
+			if ident == "._helper" {
+				scanIdentCount++
+			}
+		})
+		if !foundArrow || tokIdentCount != 2 || scanIdentCount != 2 {
+			t.Errorf("R lexer parity mismatch: arrow=%v tokCount=%d scanCount=%d", foundArrow, tokIdentCount, scanIdentCount)
+		}
+
+		rep, err := Analyze(repo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(lexers): %v", err)
+		}
+		if len(rep.ComplexityHotspots) != 0 {
+			t.Errorf("commented code falsely triggered ComplexityHotspots: %+v", rep.ComplexityHotspots)
+		}
+		if len(rep.UnusedHelperCandidates) != 0 {
+			t.Errorf("commented code falsely triggered UnusedHelperCandidates: %+v", rep.UnusedHelperCandidates)
+		}
+		if len(rep.RedundancyPatterns) != 0 {
+			t.Errorf("commented code falsely triggered RedundancyPatterns: %+v", rep.RedundancyPatterns)
+		}
+	})
+
+	t.Run("adversarial_64kib_new_lexers_linear", func(t *testing.T) {
+		repo := t.TempDir()
+		writeTestFile(t, repo, "adv/lua1.lua", strings.Repeat("--[===\n", 10000))
+		writeTestFile(t, repo, "adv/lua2.lua", strings.Repeat("--[===[", 9000))
+		writeTestFile(t, repo, "adv/lua3.lua", strings.Repeat("if x then ", 6000))
+		writeTestFile(t, repo, "adv/ps1.ps1", strings.Repeat("<#", 32000))
+		writeTestFile(t, repo, "adv/ps2.ps1", strings.Repeat("<##>", 16000))
+		writeTestFile(t, repo, "adv/vb1.vb", strings.Repeat("' comment\n", 6000)+strings.Repeat("If a Then\n", 4000))
+		writeTestFile(t, repo, "adv/cob1.cbl", "       PROCEDURE DIVISION.\n       P1.\n"+strings.Repeat("      *> c\n", 4000)+strings.Repeat("       IF A > 0\n", 3000))
+		writeTestFile(t, repo, "adv/sh1.sh", "f() {\n"+strings.Repeat("if true; then\n", 4000)+"}\n")
+		writeTestFile(t, repo, "adv/rb1.rb", "class X\nprivate\n"+strings.Repeat("def f\n", 5000)+"end\n")
+		writeTestFile(t, repo, "adv/r1.R", strings.Repeat("._h <- function(a) { a }\n", 2500))
+		writeTestFile(t, repo, "adv/h1.html", strings.Repeat("<!--", 16000))
+
+		t0 := time.Now()
+		rep, err := Analyze(repo, Options{ScopeKind: ScopeBaseline})
+		dt := time.Since(t0)
+		if err != nil {
+			t.Fatalf("Analyze(64kib adversarial): %v", err)
+		}
+		if dt > 10*time.Second {
+			t.Fatalf("64 KiB adversarial lexer/scanner stress took %v (want < 10s)", dt)
+		}
+		if len(rep.ComplexityHotspots) > maxFindingsPerDetector ||
+			len(rep.UnusedHelperCandidates) > maxFindingsPerDetector ||
+			len(rep.RedundancyPatterns) > maxFindingsPerDetector {
+			t.Errorf("adversarial output exceeded cap %d", maxFindingsPerDetector)
+		}
+	})
+}
+
+func TestSimplifyLanguageParityNegativeControls(t *testing.T) {
+	repo := t.TempDir()
+
+	// 1. GDScript: Godot engine lifecycle callbacks must NOT be flagged unused or passthrough.
+	writeTestFile(t, repo, "gd/player.gd", `func _init():
+	pass
+
+func _ready():
+	return _used_gd(1)
+
+func _process(delta):
+	return real_step(delta)
+
+func _physics_process(delta):
+	pass
+
+func _input(event):
+	pass
+
+func _unhandled_input(event):
+	pass
+
+func _draw():
+	pass
+
+func _notification(what):
+	pass
+
+func _used_gd(x):
+	return x + 1
+
+func _mutated_gd(a, b):
+	return real_gd(b, a)
+
+func _orphan_gd_neg(x):
+	return x * 2
+`)
+
+	// 2. Dart: @override and private constructors (_MyClass) excluded; called _usedDart excluded.
+	writeTestFile(t, repo, "dart/svc.dart", `class _MyState {
+  _MyState() {}
+
+  @override
+  void _onInit() {}
+
+  int _usedDart(int x) => x + 1;
+
+  int _mutatedDart(int a, int b) {
+    return realDart(a, b + 1);
+  }
+
+  int _orphanDartNeg(int x) {
+    return x * 2;
+  }
+
+  int run(int x) {
+    return _usedDart(x);
+  }
+}
+`)
+
+	// 3. Elixir: @impl skipped; called multi-clause defp skipped; uncalled 2-clause defp flagged ONCE.
+	writeTestFile(t, repo, "ex/svc.ex", `defmodule Svc do
+  @impl true
+  defp handle_info(msg), do: msg
+
+  defp used_multi(0), do: 1
+  defp used_multi(n), do: n * used_multi(n - 1)
+
+  defp orphan_multi(0), do: 1
+  defp orphan_multi(n), do: n + 1
+
+  defp mutated_ex(a, b) do
+    real_ex(b, a)
+  end
+
+  def run(n), do: used_multi(n)
+end
+`)
+
+	// 4. Ruby: public section after private, initialize, def self.foo excluded; inline private def flagged.
+	writeTestFile(t, repo, "rb/svc.rb", `class Svc
+  def initialize(x)
+    @x = x
+  end
+
+  def self.class_helper(x)
+    x + 1
+  end
+
+  private def inline_orphan_rb(x)
+    x + 1
+  end
+
+  private
+
+  def used_priv_rb(x)
+    x + 1
+  end
+
+  def mutated_rb(a, b)
+    real_rb(b, a)
+  end
+
+  public
+
+  def public_after_priv(x)
+    used_priv_rb(x)
+  end
+end
+`)
+
+	// 5. R: called ._used_r() not flagged; uncalled ._orphan_r_neg flagged; mutated wrapper not flagged.
+	writeTestFile(t, repo, "r/svc.R", `._used_r <- function(x) { return(x + 1) }
+._orphan_r_neg <- function(x) { return(x + 2) }
+._mutated_r <- function(a, b) { return(real_r(b, a)) }
+entry_r <- function(x) { return(._used_r(x)) }
+`)
+
+	// 6. VB.NET: case-insensitive call DoWork/dowork, Sub New, Overrides excluded; OrphanVBNeg flagged.
+	writeTestFile(t, repo, "vb/Svc.vb", `Public Class Svc
+    Private Sub New()
+    End Sub
+
+    Private Overrides Sub OnStart()
+    End Sub
+
+    Private Sub DoWork(x As Integer)
+        Console.WriteLine(x + 1)
+    End Sub
+
+    Private Function MutatedVB(a As Integer, b As Integer) As Integer
+        Return RealVB(b, a)
+    End Function
+
+    Private Sub OrphanVBNeg(x As Integer)
+        Console.WriteLine(x + 2)
+    End Sub
+
+    Public Sub Run(x As Integer)
+        dowork(x)
+    End Sub
+End Class
+`)
+
+	// 7. PowerShell: case-insensitive script:Used-PS / _UsedPS excluded; script:OrphanPS / _OrphanPS2 flagged.
+	writeTestFile(t, repo, "ps/Svc.ps1", `function script:Used-PS($x) { return $x + 1 }
+function _UsedPS($x) { return $x + 2 }
+function script:OrphanPS($x) { return $x + 3 }
+function _OrphanPS2($x) { return $x + 4 }
+function _MutatedPS($a, $b) { return Real-PS $b $a }
+function Invoke-Entry($x) {
+    $a = used-ps $x
+    return _usedps $a
+}
+`)
+
+	// 8. C/C++, Zig, Gleam, Perl, Shell negative controls.
+	writeTestFile(t, repo, "c/svc.c", `static int proto_only(int x);
+extern int extern_fn(int x) { return x; }
+int public_c(int x) { return x; }
+static int mutated_c(int a, int b) { return real_c(a + 1, b); }
+static int orphan_c_neg(int x) { return x; }
+`)
+	writeTestFile(t, repo, "zig/svc.zig", `pub fn pubZig(x: i32) i32 { return x; }
+export fn expZig(x: i32) i32 { return x; }
+extern fn extZig(x: i32) i32;
+fn mutatedZig(a: i32, b: i32) i32 { return realZig(b, a); }
+fn orphanZigNeg(x: i32) i32 { return x; }
+`)
+	writeTestFile(t, repo, "gleam/svc.gleam", `pub fn pub_gleam(x: Int) -> Int { x }
+fn mutated_gleam(a: Int, b: Int) -> Int { real_gleam(b, a) }
+fn orphan_gleam_neg(x: Int) -> Int { x }
+`)
+	writeTestFile(t, repo, "perl/Svc.pm", `package Svc;
+sub _proto_perl;
+sub public_perl { my ($x) = @_; return $x; }
+sub _mutated_perl { my ($a, $b) = @_; return real_perl($b, $a); }
+sub _orphan_perl_neg { my ($x) = @_; return $x; }
+1;
+`)
+	writeTestFile(t, repo, "sh/svc.sh", `public_sh() { echo "$1"; }
+_mutated_sh() { real_sh --extra "$@"; }
+_self_rec_sh() { _self_rec_sh "$@"; }
+_orphan_sh_neg() { echo "$1"; }
+`)
+
+	// 9. Skip dirs parity: bin/, obj/, deps/, out/ must be skipped.
+	for _, skipDir := range []string{"bin", "obj", "deps", "out"} {
+		writeTestFile(t, repo, skipDir+"/skip.go", "package skip\n"+makeDeepGoFunc("skip_"+skipDir, 6))
+	}
+
+	rep, err := Analyze(repo, Options{ScopeKind: ScopeBaseline})
+	if err != nil {
+		t.Fatalf("Analyze(negative controls): %v", err)
+	}
+
+	unusedCounts := make(map[string]int)
+	for _, u := range rep.UnusedHelperCandidates {
+		unusedCounts[u.Symbol]++
+	}
+
+	mustFlagOnce := []string{
+		"_orphan_gd_neg", "_orphanDartNeg", "orphan_multi", "inline_orphan_rb",
+		"._orphan_r_neg", "OrphanVBNeg", "OrphanPS", "_OrphanPS2",
+		"orphan_c_neg", "orphanZigNeg", "orphan_gleam_neg", "_orphan_perl_neg", "_orphan_sh_neg",
+	}
+	for _, sym := range mustFlagOnce {
+		if unusedCounts[sym] != 1 {
+			t.Errorf("expected unused helper %q exactly once, got count=%d (all=%+v)", sym, unusedCounts[sym], rep.UnusedHelperCandidates)
+		}
+	}
+
+	mustNotFlag := []string{
+		"_init", "_ready", "_process", "_physics_process", "_input", "_unhandled_input", "_draw", "_notification", "_used_gd",
+		"_MyState", "_onInit", "_usedDart",
+		"handle_info", "used_multi",
+		"initialize", "class_helper", "used_priv_rb", "public_after_priv",
+		"._used_r",
+		"New", "OnStart", "DoWork",
+		"Used-PS", "_UsedPS",
+		"proto_only", "extern_fn", "public_c",
+		"pubZig", "expZig", "extZig",
+		"pub_gleam",
+		"_proto_perl", "public_perl",
+		"public_sh",
+	}
+	for _, sym := range mustNotFlag {
+		if unusedCounts[sym] > 0 {
+			t.Errorf("negative control symbol %q was falsely flagged as unused", sym)
+		}
+	}
+
+	for _, p := range rep.RedundancyPatterns {
+		if p.RuleID == RuleEmptyPassthroughWrapper {
+			t.Errorf("non-passthrough or excluded function falsely flagged as empty_passthrough_wrapper: %+v", p)
+		}
+	}
+
+	for _, h := range rep.ComplexityHotspots {
+		if strings.HasPrefix(h.Symbol, "skip_") {
+			t.Errorf("builtInSkipDirs failed to skip %q (%s)", h.Symbol, h.Path)
+		}
+	}
+
+	// Verify ScopeDiff also resolves cross-file case-insensitive VB.NET & PowerShell callers.
+	diffRepo := t.TempDir()
+	writeTestFile(t, diffRepo, "src/Def.vb", "Public Class D\n    Private Sub CrossCall()\n    End Sub\nEnd Class\n")
+	writeTestFile(t, diffRepo, "src/Use.vb", "Public Class U\n    Public Sub Run()\n        crosscall()\n    End Sub\nEnd Class\n")
+	writeTestFile(t, diffRepo, "src/Def.ps1", "function _CrossPS($x) { return $x }\n")
+	writeTestFile(t, diffRepo, "src/Use.ps1", "function Run-All { _crossps 1 }\n")
+	diffRep, err := Analyze(diffRepo, Options{
+		ScopeKind:  ScopeDiff,
+		ScopePaths: []string{"src/Def.vb", "src/Def.ps1"},
+	})
+	if err != nil {
+		t.Fatalf("Analyze(ScopeDiff case-insensitive): %v", err)
+	}
+	if len(diffRep.UnusedHelperCandidates) != 0 {
+		t.Errorf("ScopeDiff case-insensitive callers falsely flagged: %+v", diffRep.UnusedHelperCandidates)
+	}
+}

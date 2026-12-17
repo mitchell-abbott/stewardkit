@@ -20,15 +20,57 @@ var nonFuncHeaderKeywords = map[string]bool{
 }
 
 var braceControlKeywords = map[string]bool{
-	"if": true, "else": true, "for": true, "foreach": true, "while": true,
+	"if": true, "else": true, "elsif": true, "elseif": true,
+	"for": true, "foreach": true, "while": true,
 	"do": true, "switch": true, "match": true, "select": true, "try": true,
-	"catch": true, "finally": true, "loop": true, "with": true,
-	"synchronized": true, "unless": true, "until": true,
+	"catch": true, "finally": true, "loop": true, "repeat": true, "with": true,
+	"synchronized": true, "unless": true, "until": true, "trap": true,
 }
 
 var braceBranchTokens = map[string]bool{
-	"if": true, "for": true, "foreach": true, "while": true,
+	"if": true, "elsif": true, "elseif": true, "elif": true,
+	"unless": true, "until": true, "for": true, "foreach": true, "while": true,
 	"case": true, "catch": true, "&&": true, "||": true,
+}
+
+func isBraceBranchToken(lang langID, tokens []token, idx int) bool {
+	tok := tokens[idx]
+	if braceBranchTokens[tok.text] {
+		return true
+	}
+	if tok.kind != tokIdent {
+		return false
+	}
+	switch lang {
+	case langZig, langPerl:
+		return tok.text == "and" || tok.text == "or"
+	case langRego:
+		return tok.text == "every"
+	case langPowerShell:
+		if idx > 0 && tokens[idx-1].text == "-" {
+			return strings.EqualFold(tok.text, "and") || strings.EqualFold(tok.text, "or")
+		}
+		switch strings.ToLower(tok.text) {
+		case "if", "elseif", "for", "foreach", "while", "switch", "catch":
+			return true
+		}
+	}
+	return false
+}
+
+func isShellStmtStart(tokens []token, idx int) bool {
+	if idx == 0 {
+		return true
+	}
+	prev := tokens[idx-1]
+	if prev.line < tokens[idx].line {
+		return true
+	}
+	switch prev.text {
+	case ";", "{", "then", "do", "else", "elif", "&&", "||", "(", "|":
+		return true
+	}
+	return false
 }
 
 var indentControlLeadKeywords = map[string]bool{
@@ -183,8 +225,25 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token) []Complexi
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 
-		if active != nil && braceBranchTokens[tok.text] {
+		if active != nil && isBraceBranchToken(lang, tokens, i) {
 			active.branchCount++
+		}
+
+		// Shell control blocks (`if ... fi`, `for/while/until ... done`, `case ... esac`)
+		// are keyword-delimited inside a `{ ... }` function body.
+		if lang == langShell && active != nil && parenDepth == 0 && bracketDepth == 0 &&
+			tok.kind == tokIdent && isShellStmtStart(tokens, i) {
+			switch tok.text {
+			case "if", "for", "while", "until", "case":
+				active.curControlDepth++
+				if active.curControlDepth > active.maxNestingDepth {
+					active.maxNestingDepth = active.curControlDepth
+				}
+			case "fi", "done", "esac":
+				if active.curControlDepth > 0 {
+					active.curControlDepth--
+				}
+			}
 		}
 
 		// In Go, `if`, `for`, and `switch` are reserved statement-opening keywords and
@@ -256,7 +315,7 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token) []Complexi
 				continue
 			}
 
-			isCtrl := parenDepth == 0 && bracketDepth == 0 && isBraceControlHeader(tokens, stmtStart, i)
+			isCtrl := parenDepth == 0 && bracketDepth == 0 && isBraceControlHeader(lang, tokens, stmtStart, i)
 			controlBraceStack = append(controlBraceStack, braceFrame{
 				isCtrl:           isCtrl,
 				restoreStmtStart: -1,
@@ -330,7 +389,7 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token) []Complexi
 	return hotspots
 }
 
-func isBraceControlHeader(tokens []token, stmtStart, braceIdx int) bool {
+func isBraceControlHeader(lang langID, tokens []token, stmtStart, braceIdx int) bool {
 	if stmtStart >= braceIdx {
 		return false
 	}
@@ -361,8 +420,19 @@ func isBraceControlHeader(tokens []token, stmtStart, braceIdx int) bool {
 		if parenDepth > 0 || bracketDepth > 0 {
 			continue
 		}
-		if t.kind == tokIdent && braceControlKeywords[t.text] {
-			return true
+		if t.kind == tokIdent {
+			if braceControlKeywords[t.text] {
+				return true
+			}
+			if lang == langGleam && t.text == "case" {
+				return true
+			}
+			if lang == langRego && t.text == "every" {
+				return true
+			}
+			if lang == langPowerShell && braceControlKeywords[strings.ToLower(t.text)] {
+				return true
+			}
 		}
 		// Go `case ...:` or `default:` inside switch/select starts a sub-statement;
 		// reset scan after `:` so a struct literal after `case 1: x := T{}` is not a control block.
@@ -387,8 +457,14 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 		winStart = braceIdx - 128
 	}
 
-	// 1. Explicit function keywords (`func`, `function`, `fn`, `fun`, `def`) at parenDepth 0.
+	// 1. Explicit function keywords (`func`, `function`, `fn`, `fun`, `def`, `sub`, `filter`) at parenDepth 0.
+	// Keep the last match in tokens[winStart:braceIdx] so braceless one-liners
+	// (e.g. Scala `def small(x: Int) = x + 1` or R `f <- function(x) x + 1`)
+	// preceding a braced function do not steal the symbol name.
 	parenDepth := 0
+	lastSym := ""
+	lastLine := 0
+	foundKW := false
 	for k := winStart; k < braceIdx; k++ {
 		t := tokens[k]
 		if t.text == "(" {
@@ -404,6 +480,28 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 		if parenDepth != 0 || t.kind != tokIdent {
 			continue
 		}
+		if lang == langPowerShell && (strings.EqualFold(t.text, "function") || strings.EqualFold(t.text, "filter")) {
+			next := k + 1
+			// Handle scoped names like `function script:Helper {` or `function global:Helper {`.
+			if next+2 < braceIdx && tokens[next].kind == tokIdent && tokens[next+1].text == ":" && tokens[next+2].kind == tokIdent {
+				sym := tokens[next+2].text
+				if !nonFuncHeaderKeywords[strings.ToLower(sym)] {
+					lastSym, lastLine, foundKW = sym, int(t.line), true
+				}
+				continue
+			}
+			if next < braceIdx && tokens[next].kind == tokIdent && !nonFuncHeaderKeywords[strings.ToLower(tokens[next].text)] {
+				lastSym, lastLine, foundKW = tokens[next].text, int(t.line), true
+			}
+			continue
+		}
+		if lang == langPerl && t.text == "sub" {
+			next := k + 1
+			if next < braceIdx && tokens[next].kind == tokIdent && !nonFuncHeaderKeywords[tokens[next].text] {
+				lastSym, lastLine, foundKW = tokens[next].text, int(t.line), true
+			}
+			continue
+		}
 		switch t.text {
 		case "func":
 			// Go / Swift: `func Name(...)` or Go method `func (r *T) Name(...)`
@@ -414,17 +512,18 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 				if closeRecv > 0 && closeRecv+1 < braceIdx && tokens[closeRecv+1].kind == tokIdent {
 					sym := tokens[closeRecv+1].text
 					if !nonFuncHeaderKeywords[sym] {
-						return sym, int(t.line), true
+						lastSym, lastLine, foundKW = sym, int(t.line), true
 					}
+					continue
 				}
 				// Top-level var assignment: `var f = func(...) {`
 				if k >= 2 && (tokens[k-1].text == "=" || tokens[k-1].text == ":=") && tokens[k-2].kind == tokIdent {
-					return tokens[k-2].text, int(t.line), true
+					lastSym, lastLine, foundKW = tokens[k-2].text, int(t.line), true
 				}
-				return "", 0, false
+				continue
 			}
 			if next < braceIdx && tokens[next].kind == tokIdent && !nonFuncHeaderKeywords[tokens[next].text] {
-				return tokens[next].text, int(t.line), true
+				lastSym, lastLine, foundKW = tokens[next].text, int(t.line), true
 			}
 		case "function", "fn", "fun", "def":
 			next := k + 1
@@ -432,12 +531,16 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 				next++
 			}
 			if next < braceIdx && tokens[next].kind == tokIdent && !nonFuncHeaderKeywords[tokens[next].text] {
-				return tokens[next].text, int(t.line), true
+				lastSym, lastLine, foundKW = tokens[next].text, int(t.line), true
+				continue
 			}
-			if k >= 2 && tokens[k-1].text == "=" && tokens[k-2].kind == tokIdent {
-				return tokens[k-2].text, int(t.line), true
+			if k >= 2 && (tokens[k-1].text == "=" || tokens[k-1].text == "<-") && tokens[k-2].kind == tokIdent {
+				lastSym, lastLine, foundKW = tokens[k-2].text, int(tokens[k-2].line), true
 			}
 		}
+	}
+	if foundKW {
+		return lastSym, lastLine, true
 	}
 
 	// 2. JS/TS arrow function: `const foo = [async] (...) => {`
@@ -454,9 +557,41 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 		return "", 0, false
 	}
 
-	// 3. Method / C-family / Java / C# / Dart / JS class method: `[mods/type] name(...) [trailing] {`
-	// Skip Go/Rust/Zig/Gleam since they always use explicit keywords (`func`/`fn`).
-	if lang == langGo || lang == langRust {
+	// 2b. Shell/Bats `name() {` (in addition to `function name [()] {` matched in step 1).
+	if lang == langShell {
+		if braceIdx >= 3 && tokens[braceIdx-1].text == ")" && tokens[braceIdx-2].text == "(" &&
+			tokens[braceIdx-3].kind == tokIdent && !nonFuncHeaderKeywords[tokens[braceIdx-3].text] {
+			return tokens[braceIdx-3].text, int(tokens[braceIdx-3].line), true
+		}
+		return "", 0, false
+	}
+
+	// 2c. OPA/Rego rule/function headers: `name(...) [if] {` or `name [if] {`
+	if lang == langRego {
+		hdrLine := tokens[braceIdx].line
+		lineStartIdx := braceIdx - 1
+		if tokens[lineStartIdx].line < hdrLine {
+			hdrLine = tokens[lineStartIdx].line
+		}
+		for lineStartIdx > winStart && tokens[lineStartIdx-1].line == hdrLine {
+			lineStartIdx--
+		}
+		first := tokens[lineStartIdx]
+		if first.kind == tokIdent {
+			switch first.text {
+			case "package", "import", "default", "else", "some", "every", "if", "not", "with", "as", "in", "contains":
+				return "", 0, false
+			default:
+				return first.text, int(first.line), true
+			}
+		}
+		return "", 0, false
+	}
+
+	// 3. Method / C-family / Java / C# / Dart / Shader / JS class method: `[mods/type] name(...) [trailing] {`
+	// Skip languages whose functions always use explicit keywords or dedicated matchers above.
+	if lang == langGo || lang == langRust || lang == langZig || lang == langGleam ||
+		lang == langPerl || lang == langPowerShell || lang == langR {
 		return "", 0, false
 	}
 	// Reject if statement starts with a control/type keyword.
@@ -694,6 +829,12 @@ func countIndentLineBranches(trimmed string) int {
 func scanKeywordComplexity(relPath string, lang langID, tokens []token) []ComplexityHotspot {
 	if len(tokens) == 0 {
 		return nil
+	}
+	if lang == langVBNet {
+		return scanVBNetComplexity(relPath, tokens)
+	}
+	if lang == langCOBOL {
+		return scanCOBOLComplexity(relPath, tokens)
 	}
 	var hotspots []ComplexityHotspot
 
@@ -962,5 +1103,329 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token) []Comple
 		}
 	}
 
+	return hotspots
+}
+
+func isVBNetSingleLineIf(tokens []token, ifIdx int) bool {
+	ifLine := tokens[ifIdx].line
+	limit := min(len(tokens), ifIdx+64)
+	for k := ifIdx + 1; k < limit && tokens[k].line == ifLine; k++ {
+		if tokens[k].kind == tokIdent && strings.EqualFold(tokens[k].text, "then") {
+			// Single-line `If cond Then stmt` has another token on the same line after `Then`.
+			return k+1 < len(tokens) && tokens[k+1].line == ifLine
+		}
+	}
+	return false
+}
+
+func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
+	type vbBlock struct {
+		isFunc    bool
+		isControl bool
+	}
+	type vbFunc struct {
+		symbol          string
+		startLine       int
+		blockBaseIdx    int
+		curControlDepth int
+		maxNestingDepth int
+		branchCount     int
+	}
+
+	var hotspots []ComplexityHotspot
+	var blocks []vbBlock
+	var active *vbFunc
+	n := len(tokens)
+
+	for i := 0; i < n; i++ {
+		tok := tokens[i]
+		if tok.kind != tokIdent {
+			continue
+		}
+		lower := strings.ToLower(tok.text)
+
+		// Handle `End Sub` / `End Function` / `End If` / `End While` / `End Select` / `End Try` / `End Using` / `End With`.
+		if lower == "end" && i+1 < n && tokens[i+1].kind == tokIdent {
+			nextLower := strings.ToLower(tokens[i+1].text)
+			switch nextLower {
+			case "sub", "function":
+				if active != nil {
+					for len(blocks) > active.blockBaseIdx+1 {
+						blocks = blocks[:len(blocks)-1]
+					}
+					if len(blocks) > active.blockBaseIdx && blocks[active.blockBaseIdx].isFunc {
+						blocks = blocks[:active.blockBaseIdx]
+					}
+					endLine := int(tokens[i+1].line)
+					lineCount := max(endLine-active.startLine+1, 1)
+					if active.maxNestingDepth >= complexityNestingThreshold ||
+						lineCount >= complexityLineCountThreshold ||
+						active.branchCount >= complexityBranchCountThreshold {
+						hotspots = append(hotspots, ComplexityHotspot{
+							Path:            relPath,
+							Symbol:          strings.Clone(active.symbol),
+							StartLine:       active.startLine,
+							EndLine:         endLine,
+							LineCount:       lineCount,
+							MaxNestingDepth: active.maxNestingDepth,
+							BranchCount:     active.branchCount,
+							Reason:          formatComplexityReason(active.maxNestingDepth, lineCount, active.branchCount),
+						})
+					}
+					active = nil
+				}
+				i++
+				continue
+			case "if", "while", "select", "try", "using", "with":
+				if len(blocks) > 0 && blocks[len(blocks)-1].isControl {
+					blocks = blocks[:len(blocks)-1]
+					if active != nil && active.curControlDepth > 0 {
+						active.curControlDepth--
+					}
+				}
+				i++
+				continue
+			}
+			continue
+		}
+
+		// Skip `Exit <kw>` and `Continue <kw>` so they neither count as branches nor open blocks.
+		if lower == "exit" || lower == "continue" {
+			if i+1 < n && tokens[i+1].kind == tokIdent && tokens[i+1].line == tok.line {
+				i++
+			}
+			continue
+		}
+
+		if active != nil {
+			switch lower {
+			case "if", "elseif", "catch", "for", "while", "andalso", "orelse":
+				active.branchCount++
+			case "case":
+				if i == 0 || !strings.EqualFold(tokens[i-1].text, "select") {
+					active.branchCount++
+				}
+			}
+		}
+
+		switch lower {
+		case "sub", "function":
+			if i > 0 && tokens[i-1].kind == tokIdent {
+				prevLower := strings.ToLower(tokens[i-1].text)
+				if prevLower == "delegate" || prevLower == "declare" || prevLower == "end" || prevLower == "exit" {
+					continue
+				}
+			}
+			if active == nil && i+1 < n && tokens[i+1].kind == tokIdent {
+				active = &vbFunc{
+					symbol:       tokens[i+1].text,
+					startLine:    int(tok.line),
+					blockBaseIdx: len(blocks),
+				}
+				blocks = append(blocks, vbBlock{isFunc: true})
+			}
+		case "if":
+			if active != nil && !isVBNetSingleLineIf(tokens, i) {
+				blocks = append(blocks, vbBlock{isControl: true})
+				active.curControlDepth++
+				if active.curControlDepth > active.maxNestingDepth {
+					active.maxNestingDepth = active.curControlDepth
+				}
+			}
+		case "for", "while", "do", "select", "try", "using", "with":
+			if active != nil {
+				blocks = append(blocks, vbBlock{isControl: true})
+				active.curControlDepth++
+				if active.curControlDepth > active.maxNestingDepth {
+					active.maxNestingDepth = active.curControlDepth
+				}
+			}
+		case "next", "loop":
+			if len(blocks) > 0 && blocks[len(blocks)-1].isControl {
+				blocks = blocks[:len(blocks)-1]
+				if active != nil && active.curControlDepth > 0 {
+					active.curControlDepth--
+				}
+			}
+		}
+	}
+
+	return hotspots
+}
+
+var cobolNonParagraphKeywords = map[string]bool{
+	"if": true, "else": true, "end-if": true, "evaluate": true, "when": true,
+	"end-evaluate": true, "perform": true, "end-perform": true, "move": true,
+	"compute": true, "add": true, "subtract": true, "multiply": true, "divide": true,
+	"call": true, "display": true, "accept": true, "open": true, "close": true,
+	"read": true, "write": true, "rewrite": true, "delete": true, "start": true,
+	"stop": true, "goback": true, "exit": true, "go": true, "set": true,
+	"initialize": true, "string": true, "unstring": true, "inspect": true,
+	"search": true, "sort": true, "merge": true, "return": true, "continue": true,
+	"next": true, "not": true, "and": true, "or": true, "then": true, "until": true,
+	"varying": true, "from": true, "by": true, "thru": true, "through": true,
+	"using": true, "giving": true, "into": true, "to": true, "other": true,
+	"end-read": true, "end-write": true, "end-call": true, "end-compute": true,
+	"end-search": true, "end-string": true, "end-unstring": true, "end-add": true,
+	"end-subtract": true, "end-multiply": true, "end-divide": true, "end": true,
+	"procedure": true, "division": true, "section": true,
+}
+
+func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
+	type cobolPara struct {
+		symbol          string
+		startLine       int
+		lastLine        int
+		curControlDepth int
+		maxNestingDepth int
+		branchCount     int
+	}
+
+	var hotspots []ComplexityHotspot
+	var active *cobolPara
+	finalize := func(p *cobolPara) {
+		if p == nil {
+			return
+		}
+		endLine := max(p.lastLine, p.startLine)
+		lineCount := endLine - p.startLine + 1
+		if p.maxNestingDepth >= complexityNestingThreshold ||
+			lineCount >= complexityLineCountThreshold ||
+			p.branchCount >= complexityBranchCountThreshold {
+			hotspots = append(hotspots, ComplexityHotspot{
+				Path:            relPath,
+				Symbol:          strings.Clone(p.symbol),
+				StartLine:       p.startLine,
+				EndLine:         endLine,
+				LineCount:       lineCount,
+				MaxNestingDepth: p.maxNestingDepth,
+				BranchCount:     p.branchCount,
+				Reason:          formatComplexityReason(p.maxNestingDepth, lineCount, p.branchCount),
+			})
+		}
+	}
+
+	inProcDiv := false
+	programID := ""
+	n := len(tokens)
+
+	for i := 0; i < n; i++ {
+		tok := tokens[i]
+		if !inProcDiv {
+			if tok.kind == tokIdent && strings.EqualFold(tok.text, "program-id") {
+				j := i + 1
+				if j < n && tokens[j].text == "." {
+					j++
+				}
+				if j < n && tokens[j].kind == tokIdent {
+					programID = tokens[j].text
+				}
+				continue
+			}
+			if tok.kind == tokIdent && strings.EqualFold(tok.text, "procedure") &&
+				i+1 < n && tokens[i+1].kind == tokIdent && strings.EqualFold(tokens[i+1].text, "division") {
+				inProcDiv = true
+				i++
+				for i+1 < n && tokens[i+1].text != "." {
+					i++
+				}
+				if i+1 < n && tokens[i+1].text == "." {
+					i++
+				}
+				continue
+			}
+			continue
+		}
+
+		// Check for COBOL paragraph (`NAME.`) or section (`NAME SECTION.`) at line start.
+		isLineStart := i == 0 || tokens[i-1].line < tok.line
+		if isLineStart && tok.kind == tokIdent {
+			lower := strings.ToLower(tok.text)
+			if !cobolNonParagraphKeywords[lower] {
+				if i+1 < n && tokens[i+1].text == "." && tokens[i+1].line == tok.line {
+					finalize(active)
+					active = &cobolPara{
+						symbol:    tok.text,
+						startLine: int(tok.line),
+						lastLine:  int(tok.line),
+					}
+					i++
+					continue
+				}
+				if i+2 < n && tokens[i+1].kind == tokIdent && strings.EqualFold(tokens[i+1].text, "section") &&
+					tokens[i+2].text == "." && tokens[i+2].line == tok.line {
+					finalize(active)
+					active = &cobolPara{
+						symbol:    tok.text,
+						startLine: int(tok.line),
+						lastLine:  int(tok.line),
+					}
+					i += 2
+					continue
+				}
+			}
+		}
+
+		// Lazily open a default frame if statements appear directly under PROCEDURE DIVISION.
+		if active == nil {
+			sym := programID
+			if sym == "" {
+				sym = "PROCEDURE-DIVISION"
+			}
+			active = &cobolPara{
+				symbol:    sym,
+				startLine: int(tok.line),
+				lastLine:  int(tok.line),
+			}
+		}
+		active.lastLine = int(tok.line)
+
+		if tok.kind == tokPunct && tok.text == "." {
+			active.curControlDepth = 0
+			continue
+		}
+		if tok.kind != tokIdent {
+			continue
+		}
+
+		switch strings.ToLower(tok.text) {
+		case "if", "evaluate":
+			active.branchCount++
+			active.curControlDepth++
+			if active.curControlDepth > active.maxNestingDepth {
+				active.maxNestingDepth = active.curControlDepth
+			}
+		case "perform":
+			// Inline PERFORM (followed by UNTIL/VARYING/WITH or body on next line) opens a scope.
+			isInline := false
+			if i+1 < n {
+				if tokens[i+1].line > tok.line {
+					isInline = true
+				} else if tokens[i+1].kind == tokIdent {
+					nx := strings.ToLower(tokens[i+1].text)
+					if nx == "until" || nx == "varying" || nx == "with" {
+						isInline = true
+					}
+				} else if tokens[i+1].kind == tokNumber && i+2 < n && strings.EqualFold(tokens[i+2].text, "times") {
+					isInline = true
+				}
+			}
+			if isInline {
+				active.branchCount++
+				active.curControlDepth++
+				if active.curControlDepth > active.maxNestingDepth {
+					active.maxNestingDepth = active.curControlDepth
+				}
+			}
+		case "end-if", "end-evaluate", "end-perform":
+			if active.curControlDepth > 0 {
+				active.curControlDepth--
+			}
+		case "when", "and", "or":
+			active.branchCount++
+		}
+	}
+
+	finalize(active)
 	return hotspots
 }

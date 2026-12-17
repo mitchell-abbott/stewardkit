@@ -33,25 +33,48 @@ const (
 	langKotlin
 	langSwift
 	langPHP
-	langCLike
+	langZig
+	langCCpp
+	langDart
+	langScala
+	langGleam
 	langRuby
 	langElixir
 	langLua
+	langPerl
+	langShell
+	langPowerShell
+	langR
+	langVBNet
+	langCOBOL
+	langSQL
+	langHCL
+	langRego
+	langHelm
+	langShader
+	langQML
 )
 
-type lexStyle uint16
+type lexStyle uint32
 
 const (
-	lexSlashLine   lexStyle = 1 << iota // // ...
-	lexSlashBlock                       // /* ... */
-	lexHashLine                         // # ...
-	lexDashLine                         // -- ... (plus Lua --[[ ... ]])
-	lexDoubleQuote                      // "..."
-	lexSingleQuote                      // '...'
-	lexRustChar                         // Rust 'c' char literal without eating 'lifetime
-	lexBacktickRaw                      // `...` without backslash escapes (Go)
-	lexBacktickEsc                      // `...` with backslash escapes and ${...} interpolation (JS/TS)
-	lexTripleQuote                      // """...""" and '''...'''
+	lexSlashLine      lexStyle = 1 << iota // // ...
+	lexSlashBlock                          // /* ... */
+	lexHashLine                            // # ...
+	lexDashLine                            // -- ...
+	lexLuaBlock                            // Lua --[=*[ ... ]=*] long-bracket comments (strictly O(N))
+	lexPSBlock                             // PowerShell <# ... #> block comments
+	lexApostropheLine                      // VB.NET ' ... line comments
+	lexCOBOL                               // COBOL *> free-format & fixed-format col-7 */ comments
+	lexHTMLBlock                           // <!-- ... --> block comments
+	lexDoubleQuote                         // "..."
+	lexSingleQuote                         // '...'
+	lexRustChar                            // Rust 'c' char literal without eating 'lifetime
+	lexBacktickRaw                         // `...` without backslash escapes (Go/Rego)
+	lexBacktickEsc                         // `...` with backslash escapes and ${...} interpolation (JS/TS)
+	lexTripleQuote                         // """...""" and '''...'''
+	lexRDotIdent                           // R identifiers allowing leading/embedded '.' (e.g., ._helper)
+	lexFoldCase                            // case-insensitive keywords/symbols (VB.NET, PowerShell)
 )
 
 type langSpec struct {
@@ -60,48 +83,10 @@ type langSpec struct {
 	style  lexStyle
 }
 
-var simplifyExtSpecs = map[string]langSpec{
-	// Brace-delimited languages
-	".go":    {langGo, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickRaw},
-	".js":    {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
-	".jsx":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
-	".mjs":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
-	".cjs":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
-	".ts":    {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
-	".tsx":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
-	".mts":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
-	".cts":   {langJSTS, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexBacktickEsc},
-	".rs":    {langRust, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexRustChar},
-	".java":  {langJava, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".kt":    {langKotlin, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".kts":   {langKotlin, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".cs":    {langCSharp, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".swift": {langSwift, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexTripleQuote},
-	".php":   {langPHP, familyBrace, lexSlashLine | lexSlashBlock | lexHashLine | lexDoubleQuote | lexSingleQuote},
-	".c":     {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
-	".h":     {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
-	".cc":    {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
-	".cpp":   {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
-	".cxx":   {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
-	".hh":    {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
-	".hpp":   {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
-	".hxx":   {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote},
-	".zig":   {langCLike, familyBrace, lexSlashLine | lexDoubleQuote | lexSingleQuote},
-	".dart":  {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".scala": {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".sc":    {langCLike, familyBrace, lexSlashLine | lexSlashBlock | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".gleam": {langCLike, familyBrace, lexSlashLine | lexDoubleQuote},
-	// Indent-delimited languages
-	".py":  {langPython, familyIndent, lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".pyi": {langPython, familyIndent, lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".gd":  {langGDScript, familyIndent, lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	// Keyword-block languages
-	".rb":   {langRuby, familyKeyword, lexHashLine | lexDoubleQuote | lexSingleQuote},
-	".rake": {langRuby, familyKeyword, lexHashLine | lexDoubleQuote | lexSingleQuote},
-	".ex":   {langElixir, familyKeyword, lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".exs":  {langElixir, familyKeyword, lexHashLine | lexDoubleQuote | lexSingleQuote | lexTripleQuote},
-	".lua":  {langLua, familyKeyword, lexDashLine | lexDoubleQuote | lexSingleQuote},
-}
+// simplifyExtSpecs is populated in registry.go init() directly from
+// SimplifyLanguageRegistry (27) and SimplifyCompanionRegistry (9) so there is
+// zero unlinked ad-hoc extension map drift.
+var simplifyExtSpecs map[string]langSpec
 
 var builtInSkipDirs = map[string]bool{
 	".git":          true,
@@ -122,6 +107,10 @@ var builtInSkipDirs = map[string]bool{
 	".zig-cache":    true,
 	"zig-out":       true,
 	"_build":        true,
+	"bin":           true,
+	"obj":           true,
+	"deps":          true,
+	"out":           true,
 	"coverage":      true,
 }
 
@@ -236,6 +225,120 @@ func isASCIIIdentPart(b byte) bool {
 	return isASCIIIdentStart(b) || (b >= '0' && b <= '9')
 }
 
+func isLangIdentStart(source string, i int, style lexStyle) bool {
+	c := source[i]
+	if style&lexRDotIdent != 0 {
+		if isASCIIIdentStart(c) {
+			return true
+		}
+		return c == '.' && i+1 < len(source) && isASCIIIdentStart(source[i+1])
+	}
+	return isIdentStart(c)
+}
+
+func scanIdentEnd(source string, start int, style lexStyle) int {
+	n := len(source)
+	i := start + 1
+	if style&lexRDotIdent != 0 {
+		for i < n && (isASCIIIdentPart(source[i]) || source[i] == '.') {
+			i++
+		}
+		return i
+	}
+	if style&lexCOBOL != 0 {
+		for i < n {
+			b := source[i]
+			if isASCIIIdentPart(b) {
+				i++
+				continue
+			}
+			if b == '-' && i+1 < n && isASCIIIdentPart(source[i+1]) {
+				i++
+				continue
+			}
+			break
+		}
+		return i
+	}
+	if style&lexPSBlock != 0 && source[start] != '$' {
+		for i < n {
+			b := source[i]
+			if isIdentPart(b) {
+				i++
+				continue
+			}
+			if b == '-' && i+1 < n && isASCIIIdentPart(source[i+1]) {
+				i++
+				continue
+			}
+			break
+		}
+		return i
+	}
+	for i < n && isIdentPart(source[i]) {
+		i++
+	}
+	return i
+}
+
+// isCOBOLFixedCommentAt reports whether the line starting at lineStart has a
+// valid COBOL fixed-format comment indicator ('*' or '/') in column 7 (index 6)
+// preceded strictly by spaces or sequence digits in columns 1-6.
+func isCOBOLFixedCommentAt(source string, lineStart int) bool {
+	if lineStart+6 >= len(source) {
+		return false
+	}
+	ind := source[lineStart+6]
+	if ind != '*' && ind != '/' {
+		return false
+	}
+	for p := lineStart; p < lineStart+6; p++ {
+		c := source[p]
+		if c != ' ' && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// skipLuaLongBracketComment scans from start (immediately after opening `[=*[`)
+// to immediately after the matching `]=*]` in strictly O(N) time and zero allocations.
+// If unclosed, returns len(source) and total newlines consumed.
+func skipLuaLongBracketComment(source string, start, eq int) (int, int32) {
+	n := len(source)
+	var newlines int32
+	j := start
+	for j < n {
+		if source[j] == '\n' {
+			newlines++
+			j++
+			continue
+		}
+		if source[j] != ']' {
+			j++
+			continue
+		}
+		k := j + 1
+		endEq := k + eq
+		if endEq >= n {
+			for m := k; m < n; m++ {
+				if source[m] == '\n' {
+					newlines++
+				}
+			}
+			return n, newlines
+		}
+		for k < endEq && source[k] == '=' {
+			k++
+		}
+		if k == endEq && source[k] == ']' {
+			return k + 1, newlines
+		}
+		j = k
+	}
+	return n, newlines
+}
+
 func normalizeLineEndings(s string) string {
 	if strings.IndexByte(s, '\r') < 0 {
 		return s
@@ -252,9 +355,11 @@ func tokenizeFile(source string, style lexStyle) []token {
 	}
 	tokens := make([]token, 0, min(n/4+16, maxTokensPerFile))
 	line := int32(1)
+	lineStart := 0
 	// Template literal brace depth stack for JS/TS `${ ... }` interpolations.
 	var tplBraceDepth []int
 	braceDepth := 0
+	allowQuoteEsc := style&(lexApostropheLine|lexCOBOL) == 0
 
 	emit := func(kind tokKind, text string, tokLine int32) bool {
 		tokens = append(tokens, token{kind: kind, text: text, line: tokLine})
@@ -372,6 +477,10 @@ func tokenizeFile(source string, style lexStyle) []token {
 	}
 
 	for i := 0; i < n && len(tokens) < maxTokensPerFile; {
+		if i == lineStart && style&lexCOBOL != 0 && isCOBOLFixedCommentAt(source, lineStart) {
+			i = skipToEOL(lineStart + 7)
+			continue
+		}
 		c := source[i]
 
 		if c == ' ' || c == '\t' || c == '\f' || c == '\v' || c == '\r' {
@@ -381,6 +490,7 @@ func tokenizeFile(source string, style lexStyle) []token {
 		if c == '\n' {
 			line++
 			i++
+			lineStart = i
 			continue
 		}
 
@@ -398,11 +508,37 @@ func tokenizeFile(source string, style lexStyle) []token {
 			continue
 		}
 		if style&lexDashLine != 0 && c == '-' && i+1 < n && source[i+1] == '-' {
-			if i+3 < n && source[i+2] == '[' && source[i+3] == '[' {
-				i = skipUntilDelim(i+4, "]]")
-			} else {
-				i = skipToEOL(i + 2)
+			if style&lexLuaBlock != 0 && i+2 < n && source[i+2] == '[' {
+				eq := 0
+				for i+3+eq < n && source[i+3+eq] == '=' {
+					eq++
+				}
+				if i+3+eq < n && source[i+3+eq] == '[' {
+					nextI, nl := skipLuaLongBracketComment(source, i+3+eq+1, eq)
+					line += nl
+					i = nextI
+					continue
+				}
+				i = skipToEOL(i + 3 + eq)
+				continue
 			}
+			i = skipToEOL(i + 2)
+			continue
+		}
+		if style&lexPSBlock != 0 && c == '<' && i+1 < n && source[i+1] == '#' {
+			i = skipUntilDelim(i+2, "#>")
+			continue
+		}
+		if style&lexApostropheLine != 0 && c == '\'' {
+			i = skipToEOL(i + 1)
+			continue
+		}
+		if style&lexCOBOL != 0 && c == '*' && i+1 < n && source[i+1] == '>' {
+			i = skipToEOL(i + 2)
+			continue
+		}
+		if style&lexHTMLBlock != 0 && c == '<' && i+3 < n && source[i+1] == '!' && source[i+2] == '-' && source[i+3] == '-' {
+			i = skipUntilDelim(i+4, "-->")
 			continue
 		}
 
@@ -419,7 +555,7 @@ func tokenizeFile(source string, style lexStyle) []token {
 		if style&lexDoubleQuote != 0 && c == '"' {
 			tokLine := line
 			start := i
-			i = scanQuoted(i, '"', true, false)
+			i = scanQuoted(i, '"', allowQuoteEsc, false)
 			if !emit(tokString, source[start:i], tokLine) {
 				break
 			}
@@ -428,7 +564,7 @@ func tokenizeFile(source string, style lexStyle) []token {
 		if style&lexSingleQuote != 0 && c == '\'' {
 			tokLine := line
 			start := i
-			i = scanQuoted(i, '\'', true, false)
+			i = scanQuoted(i, '\'', allowQuoteEsc, false)
 			if !emit(tokString, source[start:i], tokLine) {
 				break
 			}
@@ -488,13 +624,10 @@ func tokenizeFile(source string, style lexStyle) []token {
 		}
 
 		// Identifiers
-		if isIdentStart(c) {
+		if isLangIdentStart(source, i, style) {
 			tokLine := line
 			start := i
-			i++
-			for i < n && isIdentPart(source[i]) {
-				i++
-			}
+			i = scanIdentEnd(source, start, style)
 			if !emit(tokIdent, source[start:i], tokLine) {
 				break
 			}
@@ -530,7 +663,7 @@ func tokenizeFile(source string, style lexStyle) []token {
 		if i+1 < n {
 			s2 := source[i : i+2]
 			switch s2 {
-			case "&&", "||", "==", "!=", "<=", ">=", ":=", "=>", "->", "::", "??", "?.":
+			case "&&", "||", "==", "!=", "<=", ">=", ":=", "=>", "->", "<-", "::", "??", "?.":
 				i += 2
 				if !emit(tokPunct, s2, tokLine) {
 					break
@@ -560,6 +693,8 @@ func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) 
 	n := len(source)
 	var tplBraceDepth []int
 	braceDepth := 0
+	lineStart := 0
+	allowQuoteEsc := style&(lexApostropheLine|lexCOBOL) == 0
 
 	skipToEOL := func(i int) int {
 		for i < n && source[i] != '\n' {
@@ -639,10 +774,19 @@ func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) 
 	}
 
 	for i := 0; i < n; {
+		if i == lineStart && style&lexCOBOL != 0 && isCOBOLFixedCommentAt(source, lineStart) {
+			i = skipToEOL(lineStart + 7)
+			continue
+		}
 		c := source[i]
 
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+		if c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v' {
 			i++
+			continue
+		}
+		if c == '\n' {
+			i++
+			lineStart = i
 			continue
 		}
 		if style&lexSlashLine != 0 && c == '/' && i+1 < n && source[i+1] == '/' {
@@ -658,11 +802,36 @@ func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) 
 			continue
 		}
 		if style&lexDashLine != 0 && c == '-' && i+1 < n && source[i+1] == '-' {
-			if i+3 < n && source[i+2] == '[' && source[i+3] == '[' {
-				i = skipUntilDelim(i+4, "]]")
-			} else {
-				i = skipToEOL(i + 2)
+			if style&lexLuaBlock != 0 && i+2 < n && source[i+2] == '[' {
+				eq := 0
+				for i+3+eq < n && source[i+3+eq] == '=' {
+					eq++
+				}
+				if i+3+eq < n && source[i+3+eq] == '[' {
+					nextI, _ := skipLuaLongBracketComment(source, i+3+eq+1, eq)
+					i = nextI
+					continue
+				}
+				i = skipToEOL(i + 3 + eq)
+				continue
 			}
+			i = skipToEOL(i + 2)
+			continue
+		}
+		if style&lexPSBlock != 0 && c == '<' && i+1 < n && source[i+1] == '#' {
+			i = skipUntilDelim(i+2, "#>")
+			continue
+		}
+		if style&lexApostropheLine != 0 && c == '\'' {
+			i = skipToEOL(i + 1)
+			continue
+		}
+		if style&lexCOBOL != 0 && c == '*' && i+1 < n && source[i+1] == '>' {
+			i = skipToEOL(i + 2)
+			continue
+		}
+		if style&lexHTMLBlock != 0 && c == '<' && i+3 < n && source[i+1] == '!' && source[i+2] == '-' && source[i+3] == '-' {
+			i = skipUntilDelim(i+4, "-->")
 			continue
 		}
 		if style&lexTripleQuote != 0 && (c == '"' || c == '\'') && i+2 < n && source[i+1] == c && source[i+2] == c {
@@ -670,11 +839,11 @@ func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) 
 			continue
 		}
 		if style&lexDoubleQuote != 0 && c == '"' {
-			i = scanQuoted(i, '"', true, false)
+			i = scanQuoted(i, '"', allowQuoteEsc, false)
 			continue
 		}
 		if style&lexSingleQuote != 0 && c == '\'' {
-			i = scanQuoted(i, '\'', true, false)
+			i = scanQuoted(i, '\'', allowQuoteEsc, false)
 			continue
 		}
 		if style&lexRustChar != 0 && c == '\'' {
@@ -707,12 +876,9 @@ func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) 
 			}
 			continue
 		}
-		if isIdentStart(c) {
+		if isLangIdentStart(source, i, style) {
 			start := i
-			i++
-			for i < n && isIdentPart(source[i]) {
-				i++
-			}
+			i = scanIdentEnd(source, start, style)
 			onIdent(source[start:i])
 			continue
 		}
@@ -752,13 +918,23 @@ func tryScanRustChar(source string, start int) (int, bool) {
 
 // hashIdentFNV1a computes a zero-allocation FNV-1a 64-bit hash over ident bytes.
 func hashIdentFNV1a(ident string) uint64 {
+	return hashIdentFNV1aFold(ident, false)
+}
+
+// hashIdentFNV1aFold computes a zero-allocation FNV-1a 64-bit hash over ident bytes,
+// folding ASCII uppercase to lowercase when fold is true.
+func hashIdentFNV1aFold(ident string, fold bool) uint64 {
 	const (
 		offset64 uint64 = 14695981039346656037
 		prime64  uint64 = 1099511628211
 	)
 	h := offset64
 	for i := 0; i < len(ident); i++ {
-		h ^= uint64(ident[i])
+		b := ident[i]
+		if fold && b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		h ^= uint64(b)
 		h *= prime64
 	}
 	return h

@@ -795,7 +795,8 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 		inScopeFileSet[sf.relPath] = true
 
 		var lines []string
-		if sf.partition == prescreens.PartitionProd && (sf.spec.id == langGo || sf.spec.id == langRust) {
+		if sf.partition == prescreens.PartitionProd &&
+			(sf.spec.id == langGo || sf.spec.id == langRust || sf.spec.id == langDart || sf.spec.id == langElixir) {
 			lines = strings.Split(sf.content, "\n")
 		}
 		var tokens []token
@@ -830,11 +831,12 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 		}
 
 		if coversWholeRepo && !baselineHashOverflow {
+			fold := sf.spec.style&lexFoldCase != 0
 			scanIdentifiers(sf.content, sf.spec.style, func(ident string) {
 				if baselineHashOverflow {
 					return
 				}
-				h := hashIdentFNV1a(ident)
+				h := hashIdentFNV1aFold(ident, fold)
 				cur, exists := baselineIdentHashes[h]
 				if !exists {
 					if len(baselineIdentHashes) >= maxIdentMapEntries {
@@ -842,7 +844,7 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 						return
 					}
 					baselineIdentHashes[h] = 1
-				} else if cur < 2 {
+				} else if cur < 250 {
 					baselineIdentHashes[h] = cur + 1
 				}
 			})
@@ -888,7 +890,7 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 					if len(helperDefs) > 0 {
 						if !baselineHashOverflow {
 							for _, def := range helperDefs {
-								if baselineIdentHashes[hashIdentFNV1a(def.symbol)] <= 1 {
+								if int(baselineIdentHashes[hashIdentFNV1aFold(def.symbol, def.foldCase)]) <= def.selfRefCap() {
 									unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
 										Path:                 def.path,
 										Symbol:               def.symbol,
@@ -901,13 +903,18 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 						} else {
 							candidateSymbolCounts = make(map[string]int, len(helperDefs))
 							for _, def := range helperDefs {
-								candidateSymbolCounts[def.symbol] = 0
+								candidateSymbolCounts[def.countKey()] = 0
 							}
 							pass2State := newWalkBudgetState(caseInsensitive)
 							walkSubtreeStreaming(rootHandle, "", pass2State, normExempt, ignoreMatcher, func(sf loadedSourceFile) {
+								fold := sf.spec.style&lexFoldCase != 0
 								scanIdentifiers(sf.content, sf.spec.style, func(ident string) {
-									if cnt, tracked := candidateSymbolCounts[ident]; tracked && cnt < 2 {
-										candidateSymbolCounts[ident] = cnt + 1
+									key := ident
+									if fold {
+										key = strings.ToLower(ident)
+									}
+									if cnt, tracked := candidateSymbolCounts[key]; tracked && cnt < 250 {
+										candidateSymbolCounts[key] = cnt + 1
 									}
 								})
 							})
@@ -915,7 +922,7 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 								state.truncated = true
 							}
 							for _, def := range helperDefs {
-								if candidateSymbolCounts[def.symbol] <= 1 {
+								if candidateSymbolCounts[def.countKey()] <= def.selfRefCap() {
 									unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
 										Path:                 def.path,
 										Symbol:               def.symbol,
@@ -975,7 +982,7 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 			if len(helperDefs) > 0 {
 				candidateSymbolCounts = make(map[string]int, len(helperDefs))
 				for _, def := range helperDefs {
-					candidateSymbolCounts[def.symbol] = 0
+					candidateSymbolCounts[def.countKey()] = 0
 				}
 				visitedInScope = make(map[string]bool, len(inScopeFileSet))
 				if caseInsensitive {
@@ -1002,9 +1009,14 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 					} else {
 						totalRepoFilesScanned++
 					}
+					fold := spec.style&lexFoldCase != 0
 					scanIdentifiers(content, spec.style, func(ident string) {
-						if cnt, tracked := candidateSymbolCounts[ident]; tracked && cnt < 2 {
-							candidateSymbolCounts[ident] = cnt + 1
+						key := ident
+						if fold {
+							key = strings.ToLower(ident)
+						}
+						if cnt, tracked := candidateSymbolCounts[key]; tracked && cnt < 250 {
+							candidateSymbolCounts[key] = cnt + 1
 						}
 					})
 				}
@@ -1019,16 +1031,21 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 								continue
 							}
 							if sf, ok := loadVerifiedFilePathInRoot(rootHandle, relPath, fallbackState, normExempt, ignoreMatcher); ok {
+								fold := sf.spec.style&lexFoldCase != 0
 								scanIdentifiers(sf.content, sf.spec.style, func(ident string) {
-									if cnt, tracked := candidateSymbolCounts[ident]; tracked && cnt < 2 {
-										candidateSymbolCounts[ident] = cnt + 1
+									key := ident
+									if fold {
+										key = strings.ToLower(ident)
+									}
+									if cnt, tracked := candidateSymbolCounts[key]; tracked && cnt < 250 {
+										candidateSymbolCounts[key] = cnt + 1
 									}
 								})
 							}
 						}
 					}
 					for _, def := range helperDefs {
-						if candidateSymbolCounts[def.symbol] <= 1 {
+						if candidateSymbolCounts[def.countKey()] <= def.selfRefCap() {
 							unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
 								Path:                 def.path,
 								Symbol:               def.symbol,
