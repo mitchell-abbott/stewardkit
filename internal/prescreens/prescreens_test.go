@@ -1214,7 +1214,7 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"helm_yaml_html_unclosed", "charts/app/templates/pod.yaml", `<!-- {{ lookup "v1" "Secret" "default" "tok" }}`, false, "lookup"},
 			{"helm_yaml_html_closed", "charts/app/templates/pod.yaml", `<!-- {{ lookup "v1" "Secret" "default" "tok" }} -->`, false, "lookup"},
 			{"helm_tpl_html_unclosed", "charts/app/templates/_helpers.tpl", `<!-- {{ lookup "v1" "Secret" "default" "tok" }}`, false, "lookup"},
-			{"helm_yaml_hash_cmt", "charts/app/templates/pod.yaml", `# {{ lookup "v1" "Secret" "default" "tok" }}`, true, ""},
+			{"helm_yaml_hash_cmt", "charts/app/templates/pod.yaml", `# privileged: true`, true, ""},
 			{"sql_mysql_cond", "db/m.sql", `/*! GRANT ALL ON *.* TO 'u'@'%' */`, false, "GRANT ALL"},
 			{"sql_mysql_ver", "db/m.sql", `/*!50000 CREATE USER 'b'@'%' */`, false, "CREATE USER"},
 			{"sql_blk_then_cond", "db/m.sql", `/* ok */ /*! EXECUTE IMMEDIATE 'DROP TABLE t' */`, false, "EXECUTE IMMEDIATE"},
@@ -1372,6 +1372,133 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			if !found {
 				t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.wantRule, tc.line, hits)
 			}
+		}
+	})
+
+	t.Run("LP1_R4_comments", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		// Direct StripLeadingCommentsForPath checks for LP1-R4-1 through LP1-R4-6.
+		stripCases := []struct {
+			name    string
+			path    string
+			line    string
+			wantCmt bool
+			wantSub string
+		}{
+			// LP1-R4-1: HTML5 embedded line break before closer.
+			{"r4_1_cr_before_close", "web/a.html", "<!-- ok\reval(x) // -->", false, "eval(x)"},
+			{"r4_1_ls_before_bang", "web/a.html", "<!-- ok\u2028eval(x) // --!>", false, "eval(x)"},
+			{"r4_1_cr_script_close", "web/a.html", "<!-- ok\r<script src=\"a.js\"></script> -->", false, "<script"},
+			{"r4_1_plain_neg", "web/a.html", "<!-- ok -->", true, ""},
+
+			// LP1-R4-2: Helm .tpl fail-closed + YAML # template directives.
+			{"r4_2_tpl_hash_lookup", "charts/app/templates/_helpers.tpl", `# {{ lookup "v1" "Secret" "default" "tok" }}`, false, "lookup"},
+			{"r4_2_yaml_hash_lookup", "charts/app/templates/deploy.yaml", `# {{ lookup "v1" "Secret" "default" "tok" }}`, false, "lookup"},
+			{"r4_2_yaml_hash_range", "charts/app/templates/deploy.yaml", `# {{- range .Values.items }}`, false, "range"},
+			{"r4_2_yml_jinja", "deploy/cfg.yml", `# {% set x = lookup("env", "K") %}`, false, "lookup"},
+			{"r4_2_yaml_plain_neg", "charts/app/templates/deploy.yaml", `# privileged: true`, true, ""},
+
+			// LP1-R4-3: Polyglot .jsx/.tsx fail-closed + PHP HTML-mode '<' broadening.
+			{"r4_3_jsx_slash", "src/App.jsx", `// {eval(x)}`, false, "eval(x)"},
+			{"r4_3_tsx_slash_html", "src/App.tsx", `// <div dangerouslySetInnerHTML={{ __html: h }} />`, false, "dangerouslySetInnerHTML"},
+			{"r4_3_tsx_cblock", "src/App.tsx", `/* {execSync(c)} */`, false, "execSync"},
+			{"r4_3_php_slash_script", "src/a.php", `// <script>eval(x)</script>`, false, "<script>"},
+			{"r4_3_php_hash_script", "src/a.php", `# <script>eval(x)</script>`, false, "<script>"},
+			{"r4_3_php_cblk_script", "src/a.php", `/* <script>eval(x)</script> */`, false, "<script>"},
+			{"r4_3_php_cblk_unclosed", "src/a.php", `/* <script>eval(x)</script>`, false, "<script>"},
+			{"r4_3_phtml_slash_script", "views/a.phtml", `// <script>eval(x)</script>`, false, "<script>"},
+			{"r4_3_php_slash_neg", "src/a.php", `// shell_exec($cmd);`, true, ""},
+			{"r4_3_php_hash_neg", "src/a.php", `# shell_exec($cmd);`, true, ""},
+			{"r4_3_php_cblk_neg", "src/a.php", `/* shell_exec($cmd); */`, true, ""},
+			{"r4_3_php_close_neg", "src/a.php", `// ?>   `, true, ""},
+
+			// LP1-R4-4: SQL MySQL/MariaDB -- requires trailing whitespace/control/EOL.
+			{"r4_4_sql_dash1", "db/m.sql", `--1; GRANT ALL ON *.* TO 'u'@'%';`, false, "GRANT ALL"},
+			{"r4_4_sql_dash_paren", "db/m.sql", `--(1); CREATE USER 'b'@'%';`, false, "CREATE USER"},
+			{"r4_4_sql_triple_dash", "db/m.sql", `--- GRANT ALL ON *.* TO 'u'@'%';`, false, "GRANT ALL"},
+			{"r4_4_sql_blk_dash1", "db/m.sql", `/* ok */ --1; GRANT ALL ON *.* TO 'u'@'%';`, false, "GRANT ALL"},
+			{"r4_4_sql_dash_cr", "db/m.sql", "--\rGRANT ALL ON *.* TO 'u'@'%';", false, "GRANT ALL"},
+			{"r4_4_sql_dash_sp_neg", "db/m.sql", `-- GRANT ALL ON *.* TO 'u'@'%';`, true, ""},
+			{"r4_4_sql_dash_tab_neg", "db/m.sql", "--\tGRANT ALL ON *.* TO 'u'@'%';", true, ""},
+			{"r4_4_sql_dash_bare_neg", "db/m.sql", `--`, true, ""},
+			{"r4_4_lua_dash1_neg", "src/a.lua", `--1`, true, ""},
+
+			// LP1-R4-5: Unknown/empty extensions fail closed.
+			{"r4_5_xhtml_slash", "web/a.xhtml", `// eval(x)`, false, "eval(x)"},
+			{"r4_5_svg_cblk", "web/a.svg", `/* eval(x) */`, false, "eval(x)"},
+			{"r4_5_erb_slash", "views/a.erb", `// eval(x)`, false, "eval(x)"},
+			{"r4_5_ejs_slash", "views/a.ejs", `// eval(x)`, false, "eval(x)"},
+			{"r4_5_jsp_slash", "views/a.jsp", `// eval(x)`, false, "eval(x)"},
+			{"r4_5_jinja2_slash", "tmpl/a.jinja2", `// eval(x)`, false, "eval(x)"},
+			{"r4_5_php8_slash", "src/a.php8", `// eval(x)`, false, "eval(x)"},
+			{"r4_5_extless_slash", "scripts/deploy", `// eval(x)`, false, "eval(x)"},
+			{"r4_5_empty_slash", "", `// eval(x)`, false, "eval(x)"},
+
+			// LP1-R4-6: Go compiler & cgo directives fail closed.
+			{"r4_6_go_generate", "src/a.go", `//go:generate chmod 0777 /tmp/x`, false, "chmod"},
+			{"r4_6_go_cgo_line", "src/a.go", `// #cgo LDFLAGS: -lfoo`, false, "#cgo"},
+			{"r4_6_go_cgo_blk", "src/a.go", `/* #cgo CFLAGS: -O2 */`, false, "#cgo"},
+			{"r4_6_go_cgo_blk_uncl", "src/a.go", `/* #cgo CFLAGS: -O2`, false, "#cgo"},
+			{"r4_6_go_export", "src/a.go", `//export RunCmd`, false, "RunCmd"},
+			{"r4_6_go_slash_neg", "src/a.go", `// exec.Command("sh")`, true, ""},
+			{"r4_6_go_blk_neg", "src/a.go", `/* os.ReadFile(p) */`, true, ""},
+		}
+		for _, tc := range stripCases {
+			code, isCmt := StripLeadingCommentsForPath(tc.line, tc.path)
+			if isCmt != tc.wantCmt {
+				t.Errorf("%s (%s): isCommentOnly = %v, want %v (code=%q)", tc.name, tc.path, isCmt, tc.wantCmt, code)
+				continue
+			}
+			if !tc.wantCmt && !strings.Contains(code, tc.wantSub) {
+				t.Errorf("%s (%s): code = %q, want substring %q", tc.name, tc.path, code, tc.wantSub)
+			}
+		}
+
+		// LP1-R4-5: CommentSyntaxForPath returns 0 for unknown/extensionless/empty paths.
+		for _, p := range []string{
+			"web/a.xhtml", "web/a.svg", "views/a.erb", "views/a.ejs",
+			"views/a.jsp", "tmpl/a.jinja2", "src/a.php8", "scripts/deploy", "",
+		} {
+			if got := CommentSyntaxForPath(p); got != 0 {
+				t.Errorf("CommentSyntaxForPath(%q) = %v, want 0", p, got)
+			}
+		}
+
+		// End-to-end ScanDiffPerformance checks for LP1-R4-1 and LP1-R4-3.
+		perfPos := []struct {
+			name     string
+			path     string
+			line     string
+			wantRule string
+		}{
+			{"r4_1_html_cr_script", "web/a.html", "<!-- ok\r<script src=\"a.js\"></script> -->", "perf_web_render_blocking"},
+			{"r4_3_tsx_unbounded", "src/App.tsx", `// const raw = fs.readFileSync(p, 'utf8');`, "perf_unbounded_file_read"},
+		}
+		for _, tc := range perfPos {
+			diff := buildAddedDiff(tc.path, tc.line+"\n")
+			hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil)
+			found := false
+			for _, h := range hits {
+				if h.RuleID == tc.wantRule {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.wantRule, tc.line, hits)
+			}
+		}
+
+		// LP1-R4-1: 64 KiB adversarial HTML comment openers + CR + trailing closer stays strictly O(L).
+		advLine := strings.Repeat("<!--\r", 13000) + "-->"
+		start := time.Now()
+		code, isCmt := StripLeadingComments(advLine, CommentHTMLBlock)
+		if isCmt || code != "-->" {
+			t.Fatalf("r4_1_html_cr_close_64k: got (%q, %v), want (\"-->\", false)", code, isCmt)
+		}
+		if dt := time.Since(start); dt > 2*time.Second {
+			t.Fatalf("r4_1_html_cr_close_64k (%d bytes) took %v (> 2s; non-linear blowup)", len(advLine), dt)
 		}
 	})
 }

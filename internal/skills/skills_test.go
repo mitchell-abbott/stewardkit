@@ -1175,7 +1175,7 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 		}{
 			{"lua_lvl65_unclosed", "src/a.lua", "--[" + eq65 + `[ os.execute(cmd)`},
 			{"php_hash_comment", "src/a.php", `# shell_exec($cmd);`},
-			{"helm_yaml_hash_cmt", "charts/app/templates/pod.yaml", `# {{ lookup "v1" "Secret" "default" "tok" }}`},
+			{"helm_yaml_hash_cmt", "charts/app/templates/pod.yaml", `# privileged: true`},
 			{"sql_plain_blk_cmt", "db/m.sql", `/* GRANT ALL ON *.* TO 'u'@'%' */`},
 			{"sql_dash_cmt", "db/m.sql", `-- GRANT ALL ON *.* TO 'u'@'%'`},
 			{"rs_nested_unclosed", "src/a.rs", `/* /* */ Command::new("sh")`},
@@ -1266,6 +1266,83 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"r_plain_hash_cmt", "R/a.R", `# eval(parse(text = x))`},
 			{"java_benign_u0041_cmt", "src/A.java", `// ok \u0041 Runtime.getRuntime().exec(cmd);`},
 			{"scala_benign_u0041_cmt", "src/A.scala", `/* \u0041 ProcessBuilder("sh") */`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+	})
+
+	t.Run("LP1_R4_sec_comments", func(t *testing.T) {
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			// LP1-R4-1: HTML5 embedded line break before closer.
+			{"r4_1_cr_eval", "web/a.html", "<!-- ok\reval(x) // -->"},
+			{"r4_1_ls_bang_eval", "web/a.html", "<!-- ok\u2028eval(x) // --!>"},
+			// LP1-R4-2: Helm .tpl fail-closed + YAML # template directives.
+			{"r4_2_tpl_hash_lookup", "charts/app/templates/_helpers.tpl", `# {{ lookup "v1" "Secret" "default" "tok" }}`},
+			{"r4_2_yaml_hash_lookup", "charts/app/templates/deploy.yaml", `# {{ lookup "v1" "Secret" "default" "tok" }}`},
+			{"r4_2_yml_jinja_eval", "deploy/cfg.yml", `# {% set x = eval(payload) %}`},
+			// LP1-R4-3: Polyglot .jsx/.tsx + PHP HTML-mode '<' broadening.
+			{"r4_3_jsx_slash_eval", "src/App.jsx", `// {eval(x)}`},
+			{"r4_3_tsx_danger_html", "src/App.tsx", `// <div dangerouslySetInnerHTML={{ __html: h }} />`},
+			{"r4_3_tsx_cblk_exec", "src/App.tsx", `/* {execSync(c)} */`},
+			{"r4_3_php_slash_script", "src/a.php", `// <script>eval(x)</script>`},
+			{"r4_3_php_hash_script", "src/a.php", `# <script>eval(x)</script>`},
+			{"r4_3_php_cblk_script", "src/a.php", `/* <script>eval(x)</script> */`},
+			{"r4_3_phtml_cblk_uncl", "views/a.phtml", `/* <script>eval(x)</script>`},
+			// LP1-R4-4: SQL MySQL/MariaDB -- requires trailing whitespace/control/EOL.
+			{"r4_4_sql_dash1", "db/m.sql", `--1; GRANT ALL ON *.* TO 'u'@'%';`},
+			{"r4_4_sql_dash_paren", "db/m.sql", `--(1); CREATE USER 'b'@'%';`},
+			{"r4_4_sql_triple_dash", "db/m.sql", `--- GRANT ALL ON *.* TO 'u'@'%';`},
+			{"r4_4_sql_blk_dash1", "db/m.sql", `/* ok */ --1; GRANT ALL ON *.* TO 'u'@'%';`},
+			{"r4_4_sql_dash_cr", "db/m.sql", "--\rGRANT ALL ON *.* TO 'u'@'%';"},
+			// LP1-R4-5: Unknown/extensionless files fail closed.
+			{"r4_5_xhtml_eval", "web/a.xhtml", `// eval(x)`},
+			{"r4_5_svg_eval", "web/a.svg", `/* eval(x) */`},
+			{"r4_5_erb_eval", "views/a.erb", `// eval(x)`},
+			{"r4_5_ejs_eval", "views/a.ejs", `// eval(x)`},
+			{"r4_5_jsp_eval", "views/a.jsp", `// eval(x)`},
+			{"r4_5_jinja2_eval", "tmpl/a.jinja2", `// eval(x)`},
+			{"r4_5_php8_eval", "src/a.php8", `// eval(x)`},
+			{"r4_5_extless_eval", "scripts/deploy", `// eval(x)`},
+			// LP1-R4-6: Go compiler & cgo directives fail closed.
+			{"r4_6_go_generate", "src/a.go", `//go:generate chmod 0777 /tmp/x`},
+			{"r4_6_go_cgo_line", "src/a.go", `// #cgo LDFLAGS: -lfoo && chmod 0777 /tmp/x`},
+			{"r4_6_go_cgo_blk", "src/a.go", `/* #cgo CFLAGS: -DCMD="chmod" */`},
+			{"r4_6_go_export", "src/a.go", `//export RunCmd // exec.Command("sh")`},
+		}
+		for _, tc := range secPos {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
+				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// LP1-R4-2: Helm YAML `# {{- range ... }}` nested loop triggers performance surface.
+		helmRangeDiff := buildDiff("charts/app/templates/deploy.yaml", "# {{- range .Values.items }}", "#     {{- range .subitems }}")
+		if hits := DetectPerformanceSurfaces(nil, helmRangeDiff, ""); len(hits) == 0 {
+			t.Errorf("r4_2_yaml_hash_range: missed performance trigger on Helm YAML # {{- range }}")
+		}
+
+		// Negative controls: genuine comments stay suppressed.
+		secNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"r4_1_html_plain", "web/a.html", `<!-- eval(x) -->`},
+			{"r4_2_yaml_plain", "charts/app/templates/deploy.yaml", `# privileged: true`},
+			{"r4_3_php_slash", "src/a.php", `// shell_exec($cmd);`},
+			{"r4_3_php_close_only", "src/a.php", `// ?>   `},
+			{"r4_4_sql_dash_sp", "db/m.sql", `-- GRANT ALL ON *.* TO 'u'@'%';`},
+			{"r4_4_sql_dash_tab", "db/m.sql", "--\tGRANT ALL ON *.* TO 'u'@'%';"},
+			{"r4_4_lua_dash1", "src/a.lua", `--1 os.execute(cmd)`},
+			{"r4_6_go_slash", "src/a.go", `// exec.Command("sh")`},
+			{"r4_6_go_blk", "src/a.go", `/* exec.Command("sh") */`},
 		}
 		for _, tc := range secNeg {
 			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
