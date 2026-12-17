@@ -1631,6 +1631,99 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			t.Fatalf("r5_2_64k_repeat_cmt (%d bytes) took %v (> 2s)", len(adv2), dt)
 		}
 	})
+
+	t.Run("LP1_R6_comments", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		// CommentSyntaxForPath for template-bearing HTML/Markdown vs pure HTML-comment formats.
+		syntaxCases := []struct {
+			path string
+			want CommentSyntax
+		}{
+			{"web/index.html", CommentHTMLBlock | CommentTemplateBraces},
+			{"web/index.htm", CommentHTMLBlock | CommentTemplateBraces},
+			{"docs/page.md", CommentHTMLBlock | CommentTemplateBraces},
+			{"docs/page.markdown", CommentHTMLBlock | CommentTemplateBraces},
+			{"src/App.vue", CommentHTMLBlock},
+			{"src/App.svelte", CommentHTMLBlock},
+			{"src/App.astro", CommentHTMLBlock},
+			{"res/layout.xml", CommentHTMLBlock},
+		}
+		for _, tc := range syntaxCases {
+			if got := CommentSyntaxForPath(tc.path); got != tc.want {
+				t.Errorf("CommentSyntaxForPath(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		}
+
+		// Positive & negative StripLeadingCommentsForPath cases for LP1-R6-1.
+		stripCases := []struct {
+			name    string
+			path    string
+			line    string
+			wantCmt bool
+			wantSub string
+		}{
+			// Positive: HTML/Markdown/YAML template & executable comment directives fail closed.
+			{"r6_html_jinja_stmt", "web/a.html", `<!-- {% set _ = eval(payload) %} -->`, false, "eval(payload)"},
+			{"r6_html_go_jinja_expr", "web/a.html", `<!-- {{ subprocess.check_output(cmd) }} -->`, false, "subprocess"},
+			{"r6_html_ssi_closed", "web/a.html", `<!--#exec cmd="chmod 777 /tmp/x" -->`, false, "chmod"},
+			{"r6_html_ssi_unclosed", "web/a.html", `<!--#exec cmd="chmod 777 /tmp/x"`, false, "chmod"},
+			{"r6_html_ssi_chained", "web/a.html", `<!-- ok --> <!--#exec cmd="chmod 777 /tmp/x" -->`, false, "chmod"},
+			{"r6_html_erb", "web/a.html", `<!-- <%= system(cmd) %> -->`, false, "system(cmd)"},
+			{"r6_html_php", "web/a.html", `<!-- <?php shell_exec($cmd); ?> -->`, false, "shell_exec"},
+			{"r6_html_ie_cond", "web/a.html", `<!--[if IE]><script>eval(x)</script><![endif]-->`, false, "eval(x)"},
+			{"r6_html_thymeleaf", "web/a.html", `<!--/*/ <script>eval(x)</script> /*/-->`, false, "eval(x)"},
+			{"r6_htm_template", "web/a.htm", `<!-- {{ eval(x) }} -->`, false, "eval(x)"},
+			{"r6_htm_ssi", "web/a.htm", `<!--#exec cmd="id" -->`, false, "#exec"},
+			{"r6_md_braces", "docs/a.md", `<!-- {{ eval(x) }} -->`, false, "eval(x)"},
+			{"r6_md_jinja", "docs/a.md", `<!-- {% set _ = eval(payload) %} -->`, false, "eval(payload)"},
+			{"r6_markdown_erb", "docs/a.markdown", `<!-- <%= system(cmd) %> -->`, false, "system(cmd)"},
+			{"r6_yaml_erb", "deploy/cfg.yaml", `# <%= system(cmd) %>`, false, "system(cmd)"},
+			// Negative controls: benign comments remain suppressed.
+			{"r6_html_plain_neg", "web/a.html", `<!-- eval(x) -->`, true, ""},
+			{"r6_htm_plain_neg", "web/a.htm", `<!-- eval(x) -->`, true, ""},
+			{"r6_html_space_hash_neg", "web/a.html", `<!-- # benign space -->`, true, ""},
+			{"r6_html_script_neg", "web/a.html", `<!-- <script src="app.js"></script> -->`, true, ""},
+			{"r6_md_marker_neg", "docs/a.md", `<!-- stewardkit:start -->`, true, ""},
+			{"r6_vue_braces_neg", "src/A.vue", `<!-- {{ eval(x) }} -->`, true, ""},
+			{"r6_xml_pi_neg", "res/a.xml", `<!-- <?xml version="1.0"?> -->`, true, ""},
+		}
+		for _, tc := range stripCases {
+			code, isCmt := StripLeadingCommentsForPath(tc.line, tc.path)
+			if isCmt != tc.wantCmt {
+				t.Errorf("%s (%s): isCommentOnly = %v, want %v (code=%q)", tc.name, tc.path, isCmt, tc.wantCmt, code)
+				continue
+			}
+			if !tc.wantCmt && !strings.Contains(code, tc.wantSub) {
+				t.Errorf("%s (%s): code = %q, want substring %q", tc.name, tc.path, code, tc.wantSub)
+			}
+		}
+
+		// End-to-end ScanDiffPerformance check on Thymeleaf prototype-only comment.
+		thymeDiff := buildAddedDiff("web/a.html", "<!--/*/ <script src=\"a.js\"></script> /*/-->\n")
+		thymeHits := ScanDiffPerformance(tmpDir, thymeDiff, "", []string{"web/a.html"}, nil)
+		foundThyme := false
+		for _, h := range thymeHits {
+			if h.RuleID == "perf_web_render_blocking" {
+				foundThyme = true
+				break
+			}
+		}
+		if !foundThyme {
+			t.Errorf("r6_thymeleaf_perf: missed perf_web_render_blocking; got %+v", thymeHits)
+		}
+
+		// 64 KiB linear-time check on .html with CommentHTMLBlock | CommentTemplateBraces.
+		advHTML := "<!-- " + strings.Repeat("{x<", 22000) + " -->"
+		start := time.Now()
+		code, isCmt := StripLeadingComments(advHTML, CommentHTMLBlock|CommentTemplateBraces)
+		if !isCmt || code != "" {
+			t.Fatalf("r6_64k_html_template: got isCmt=%v len=%d, want true len=0", isCmt, len(code))
+		}
+		if dt := time.Since(start); dt > 2*time.Second {
+			t.Fatalf("r6_64k_html_template (%d bytes) took %v (> 2s)", len(advHTML), dt)
+		}
+	})
 }
 
 func TestRunnerOptionsAndJSONContract(t *testing.T) {

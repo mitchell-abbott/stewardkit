@@ -37,7 +37,10 @@ const (
 	CommentJavaUnicode
 	// CommentSQLDash enables SQL `--` line comments requiring trailing whitespace, line break, or end-of-line (MySQL/MariaDB parity).
 	CommentSQLDash
-	// CommentTemplateBraces fails closed on `#` lines containing Go `text/template` (`{{`) or Jinja2 (`{%`) directives.
+	// CommentTemplateBraces fails closed on `#` line comments containing template
+	// directives (`{{`, `{%`, `<%`) and on HTML `<!-- ... -->` comments containing
+	// SSI (`<!--#`), IE/MSO conditional (`<!--[`), Thymeleaf prototype-only
+	// (`<!--/*/`), or server-side template/PHP delimiters (`{{`, `{%`, `<%`, `<?`).
 	CommentTemplateBraces
 	// CommentGoDirective fails closed on Go compiler (`//go:`, `//export `, `//export\t`) and cgo (`#cgo`) directives.
 	CommentGoDirective
@@ -155,7 +158,8 @@ var CommentSyntaxCompanionRegistry = []CommentSyntaxCapability{
 		Name:   "Web Markup & Components",
 		Status: LanguageSupported,
 		ExtRules: []CommentExtRule{
-			{Extensions: []string{".html", ".htm", ".vue", ".svelte", ".astro"}, Syntax: CommentHTMLBlock},
+			{Extensions: []string{".html", ".htm"}, Syntax: CommentHTMLBlock | CommentTemplateBraces},
+			{Extensions: []string{".vue", ".svelte", ".astro"}, Syntax: CommentHTMLBlock},
 			{Extensions: []string{".mdx", ".jsx", ".tsx"}, Syntax: 0},
 		},
 	},
@@ -273,8 +277,8 @@ func init() {
 	}
 	// Additional common build/doc companion extensions outside the 27+9 registries.
 	extToCommentSyntax[".mk"] = CommentHash
-	extToCommentSyntax[".md"] = CommentHTMLBlock
-	extToCommentSyntax[".markdown"] = CommentHTMLBlock
+	extToCommentSyntax[".md"] = CommentHTMLBlock | CommentTemplateBraces
+	extToCommentSyntax[".markdown"] = CommentHTMLBlock | CommentTemplateBraces
 }
 
 // CommentSyntaxForPath returns the language-scoped CommentSyntax for relPath.
@@ -560,6 +564,21 @@ func hasHTMLRawTextEndTagBreakout(body string) bool {
 	return false
 }
 
+// hasHTMLCommentDirective reports whether an HTML comment immediately after
+// `<!--` (rest) or its comment body starts an executable directive (`<!--#`
+// SSI, `<!--[` IE/MSO conditional, `<!--/*/` Thymeleaf prototype-only) or
+// contains server-side template/PHP delimiters (`{{`, `{%`, `<%`, `<?`).
+// Runs in strictly O(len(body)) time with zero heap allocations.
+func hasHTMLCommentDirective(rest, body string) bool {
+	return strings.HasPrefix(rest, "#") ||
+		strings.HasPrefix(rest, "[") ||
+		strings.HasPrefix(rest, "/*/") ||
+		strings.Contains(body, "{{") ||
+		strings.Contains(body, "{%") ||
+		strings.Contains(body, "<%") ||
+		strings.Contains(body, "<?")
+}
+
 // hasJavaCommentUnicodeEscape reports whether s contains a JLS §3.3 Unicode
 // escape (`\u+XXXX`) that can terminate a line comment (000a/000d when !isBlock)
 // or close/alter a block comment (002a/002f when isBlock). Runs in strictly
@@ -698,7 +717,7 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 					return tail, false
 				}
 			}
-			if syntax&CommentTemplateBraces != 0 && (strings.Contains(seg, "{{") || strings.Contains(seg, "{%")) {
+			if syntax&CommentTemplateBraces != 0 && (strings.Contains(seg, "{{") || strings.Contains(seg, "{%") || strings.Contains(seg, "<%")) {
 				return rem, false
 			}
 			if syntax&CommentGoDirective != 0 && (strings.HasPrefix(rem, "//go:") || strings.HasPrefix(rem, "//export ") || strings.HasPrefix(rem, "//export\t") || strings.Contains(seg, "#cgo")) {
@@ -783,7 +802,8 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 			if closeStart >= 0 {
 				body = rest[:closeStart]
 			}
-			if hasHTMLRawTextEndTagBreakout(body) || strings.Contains(body, "]]>") {
+			if hasHTMLRawTextEndTagBreakout(body) || strings.Contains(body, "]]>") ||
+				(syntax&CommentTemplateBraces != 0 && hasHTMLCommentDirective(rest, body)) {
 				return rem, false
 			}
 			if afterClose < 0 {

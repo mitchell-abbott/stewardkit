@@ -1410,6 +1410,49 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("LP1_R6_sec_comments", func(t *testing.T) {
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"r6_html_jinja_stmt", "web/a.html", `<!-- {% set _ = eval(payload) %} -->`},
+			{"r6_html_go_jinja_expr", "web/a.html", `<!-- {{ subprocess.check_output(cmd) }} -->`},
+			{"r6_html_ssi_exec", "web/a.html", `<!--#exec cmd="chmod 777 /tmp/x" -->`},
+			{"r6_html_erb_exec", "web/a.html", `<!-- <%= system("chmod 777 /tmp/x") %> -->`},
+			{"r6_html_php_exec", "web/a.html", `<!-- <?php shell_exec("chmod 777 /tmp/x"); ?> -->`},
+			{"r6_html_ie_cond", "web/a.html", `<!--[if IE]><script>eval(x)</script><![endif]-->`},
+			{"r6_html_thymeleaf", "web/a.html", `<!--/*/ <script>eval(x)</script> /*/-->`},
+			{"r6_htm_jinja_expr", "web/a.htm", `<!-- {{ subprocess.check_output(cmd) }} -->`},
+			{"r6_htm_ssi_exec", "web/a.htm", `<!--#exec cmd="chmod 777 /tmp/x" -->`},
+			{"r6_md_template", "docs/a.md", `<!-- {% set _ = eval(payload) %} -->`},
+			{"r6_md_braces", "docs/a.md", `<!-- {{ subprocess.check_output(cmd) }} -->`},
+			{"r6_yaml_erb", "deploy/cfg.yaml", `# <%= system("chmod 777 /tmp/x") %>`},
+		}
+		for _, tc := range secPos {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
+				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// Negative controls: benign HTML/Vue comments remain suppressed.
+		secNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"r6_html_plain", "web/a.html", `<!-- eval(x) -->`},
+			{"r6_htm_plain", "web/a.htm", `<!-- eval(x) -->`},
+			{"r6_html_space_hash", "web/a.html", `<!-- # benign eval(x) -->`},
+			{"r6_vue_braces", "src/A.vue", `<!-- {{ eval(x) }} -->`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+	})
 }
 
 func TestSanitizeTerminalTextAndReDoSHardening(t *testing.T) {
