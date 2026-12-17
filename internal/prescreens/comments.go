@@ -25,11 +25,15 @@ const (
 	CommentCOBOL
 	// CommentPSBlock enables PowerShell `<# ... #>` block comments.
 	CommentPSBlock
-	// CommentHTMLBlock enables HTML/XML/Vue/Svelte/Helm `<!-- ... -->` block comments.
+	// CommentHTMLBlock enables HTML/XML/Vue/Svelte `<!-- ... -->` block comments.
 	CommentHTMLBlock
+	// CommentCBlockNested enables nested `/* /* ... */ */` block comments (Rust, Kotlin, Swift, Dart, Scala, WGSL).
+	CommentCBlockNested
+	// CommentSQLCBlock enables SQL `/* ... */` block comments excluding MySQL/MariaDB executable conditional comments `/*! ... */` and `/*M! ... */`.
+	CommentSQLCBlock
+	// CommentPHPHash enables PHP `#` line comments excluding PHP 8+ `#[Attribute]` (`#[`).
+	CommentPHPHash
 )
-
-const maxLuaLongBracketEquals = 64
 
 // CommentExtRule maps a subset of extensions within a multi-format companion
 // family to their exact CommentSyntax bitmask.
@@ -89,18 +93,18 @@ var CommentSyntaxLanguageRegistry = []CommentSyntaxCapability{
 	{Name: "Python", Status: LanguageSupported, Extensions: []string{".py", ".pyi"}, Syntax: CommentHash},
 	{Name: "JS/TS/TSX", Status: LanguageSupported, Extensions: []string{".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"}, Syntax: CommentSlashSlash | CommentCBlock},
 	{Name: "Go", Status: LanguageSupported, Extensions: []string{".go"}, Syntax: CommentSlashSlash | CommentCBlock},
-	{Name: "Rust", Status: LanguageSupported, Extensions: []string{".rs"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Rust", Status: LanguageSupported, Extensions: []string{".rs"}, Syntax: CommentSlashSlash | CommentCBlockNested},
 	{Name: "Java", Status: LanguageSupported, Extensions: []string{".java"}, Syntax: CommentSlashSlash | CommentCBlock},
-	{Name: "Kotlin", Status: LanguageSupported, Extensions: []string{".kt", ".kts"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Kotlin", Status: LanguageSupported, Extensions: []string{".kt", ".kts"}, Syntax: CommentSlashSlash | CommentCBlockNested},
 	{Name: "C#", Status: LanguageSupported, Extensions: []string{".cs"}, Syntax: CommentSlashSlash | CommentCBlock},
-	{Name: "Swift", Status: LanguageSupported, Extensions: []string{".swift"}, Syntax: CommentSlashSlash | CommentCBlock},
-	{Name: "PHP", Status: LanguageSupported, Extensions: []string{".php", ".phtml"}, Syntax: CommentSlashSlash | CommentCBlock | CommentHash},
+	{Name: "Swift", Status: LanguageSupported, Extensions: []string{".swift"}, Syntax: CommentSlashSlash | CommentCBlockNested},
+	{Name: "PHP", Status: LanguageSupported, Extensions: []string{".php", ".phtml"}, Syntax: CommentSlashSlash | CommentCBlock | CommentPHPHash},
 	{Name: "Zig", Status: LanguageSupported, Extensions: []string{".zig", ".zon"}, Syntax: CommentSlashSlash},
 	{Name: "C/C++", Status: LanguageSupported, Extensions: []string{".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}, Syntax: CommentSlashSlash | CommentCBlock},
-	{Name: "Dart", Status: LanguageSupported, Extensions: []string{".dart"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Dart", Status: LanguageSupported, Extensions: []string{".dart"}, Syntax: CommentSlashSlash | CommentCBlockNested},
 	{Name: "Gleam", Status: LanguageSupported, Extensions: []string{".gleam"}, Syntax: CommentSlashSlash},
 	{Name: "Elixir", Status: LanguageSupported, Extensions: []string{".ex", ".exs"}, Syntax: CommentHash},
-	{Name: "Scala", Status: LanguageSupported, Extensions: []string{".scala", ".sc"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Scala", Status: LanguageSupported, Extensions: []string{".scala", ".sc"}, Syntax: CommentSlashSlash | CommentCBlockNested},
 	{Name: "Ruby", Status: LanguageSupported, Extensions: []string{".rb", ".rake", ".gemspec"}, Syntax: CommentHash},
 	{Name: "Lua", Status: LanguageSupported, Extensions: []string{".lua", ".rockspec"}, Syntax: CommentDashDash | CommentLuaBlock},
 	{Name: "Perl", Status: LanguageSupported, Extensions: []string{".pl", ".pm", ".t"}, Syntax: CommentHash},
@@ -108,11 +112,11 @@ var CommentSyntaxLanguageRegistry = []CommentSyntaxCapability{
 	{Name: "PowerShell", Status: LanguageSupported, Extensions: []string{".ps1", ".psm1", ".psd1"}, Syntax: CommentHash | CommentPSBlock},
 	{Name: "R", Status: LanguageSupported, Extensions: []string{".r", ".R", ".Rmd"}, Syntax: CommentHash},
 	{Name: "VB.NET", Status: LanguageSupported, Extensions: []string{".vb"}, Syntax: CommentApostrophe},
-	{Name: "SQL", Status: LanguageSupported, Extensions: []string{".sql"}, Syntax: CommentDashDash | CommentCBlock},
+	{Name: "SQL", Status: LanguageSupported, Extensions: []string{".sql"}, Syntax: CommentDashDash | CommentSQLCBlock},
 	{Name: "COBOL", Status: LanguageSupported, Extensions: []string{".cbl", ".cob", ".cpy", ".cut"}, Syntax: CommentCOBOL},
 	{Name: "Terraform/OpenTofu", Status: LanguageSupported, Extensions: []string{".tf", ".tfvars", ".tofu", ".hcl"}, Syntax: CommentHash | CommentSlashSlash | CommentCBlock},
 	{Name: "OPA/Rego", Status: LanguageSupported, Extensions: []string{".rego"}, Syntax: CommentHash},
-	{Name: "Helm", Status: LanguageSupported, Extensions: []string{".tpl", ".yaml", ".yml"}, Syntax: CommentHash | CommentHTMLBlock},
+	{Name: "Helm", Status: LanguageSupported, Extensions: []string{".tpl", ".yaml", ".yml"}, Syntax: CommentHash},
 }
 
 // CommentSyntaxCompanionRegistry declares language-scoped comment syntax for
@@ -148,9 +152,13 @@ var CommentSyntaxCompanionRegistry = []CommentSyntaxCapability{
 			{
 				Extensions: []string{
 					".gdshader", ".shader", ".compute", ".cginc", ".hlsl", ".glsl",
-					".wgsl", ".vert", ".frag", ".comp", ".usf", ".ush", ".metal",
+					".vert", ".frag", ".comp", ".usf", ".ush", ".metal",
 				},
 				Syntax: CommentSlashSlash | CommentCBlock,
+			},
+			{
+				Extensions: []string{".wgsl"},
+				Syntax:     CommentSlashSlash | CommentCBlockNested,
 			},
 			{
 				Extensions: []string{".tscn", ".tres", ".uproject", ".uplugin"},
@@ -187,7 +195,7 @@ var CommentSyntaxCompanionRegistry = []CommentSyntaxCapability{
 		ExtRules: []CommentExtRule{
 			{Extensions: []string{".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"}, Syntax: CommentSlashSlash | CommentCBlock},
 			{Extensions: []string{".json"}, Syntax: 0},
-			{Extensions: []string{".yaml", ".yml"}, Syntax: CommentHash | CommentHTMLBlock},
+			{Extensions: []string{".yaml", ".yml"}, Syntax: CommentHash},
 			{Extensions: []string{".toml"}, Syntax: CommentHash},
 		},
 	},
@@ -196,7 +204,7 @@ var CommentSyntaxCompanionRegistry = []CommentSyntaxCapability{
 		Status: LanguageSupported,
 		ExtRules: []CommentExtRule{
 			{Extensions: []string{".toml"}, Syntax: CommentHash},
-			{Extensions: []string{".yaml", ".yml"}, Syntax: CommentHash | CommentHTMLBlock},
+			{Extensions: []string{".yaml", ".yml"}, Syntax: CommentHash},
 		},
 	},
 }
@@ -282,6 +290,64 @@ func isCOBOLFixedFormatComment(rawLine string) bool {
 	return true
 }
 
+// findLuaLongBracketClose locates the closing Lua long-bracket delimiter
+// `]` + eq*'=' + `]` in s in strictly O(len(s)) time and zero heap allocations.
+// It returns the byte offset immediately after the closing `]`, or -1 if absent.
+func findLuaLongBracketClose(s string, eq int) int {
+	n := len(s)
+	j := 0
+	for j < n {
+		rel := strings.IndexByte(s[j:], ']')
+		if rel < 0 {
+			return -1
+		}
+		j += rel
+		if eq < 0 || eq >= n-j-1 {
+			return -1
+		}
+		k := j + 1
+		endEq := k + eq
+		for k < endEq && s[k] == '=' {
+			k++
+		}
+		if k == endEq && s[k] == ']' {
+			return k + 1
+		}
+		if s[k] == ']' {
+			j = k
+		} else {
+			j = k + 1
+		}
+	}
+	return -1
+}
+
+// findNestedCBlockClose locates the closing `*/` matching an already-consumed
+// opening `/*` (initial depth 1) across arbitrarily nested `/* ... */` blocks
+// in strictly O(len(s)) time and zero heap allocations.
+// It returns the byte offset immediately after the matching `*/`, or -1 if unclosed.
+func findNestedCBlockClose(s string) int {
+	depth := 1
+	n := len(s)
+	for j := 0; j+1 < n; {
+		if s[j] == '/' && s[j+1] == '*' {
+			depth++
+			j += 2
+			continue
+		}
+		if s[j] == '*' && s[j+1] == '/' {
+			depth--
+			j += 2
+			if depth == 0 {
+				return j
+			}
+			continue
+		}
+		j++
+	}
+	return -1
+}
+
 // StripLeadingComments strips leading whitespace and any closed same-line block
 // comments valid for syntax in strictly O(len(rawLine)) time.
 //
@@ -301,34 +367,50 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 			return "", true
 		}
 
-		// Lua block comments (`--[[ ... ]]` and level-k `--[=[ ... ]=]`) must be
-		// checked before `--` line comments.
+		// Lua block comments (`--[[ ... ]]` and arbitrary-level `--[=[ ... ]=]`)
+		// must be checked before `--` line comments.
 		if syntax&CommentLuaBlock != 0 && strings.HasPrefix(rem, "--[") {
 			eq := 0
-			for 3+eq < len(rem) && eq <= maxLuaLongBracketEquals && rem[3+eq] == '=' {
+			for 3+eq < len(rem) && rem[3+eq] == '=' {
 				eq++
 			}
-			if eq <= maxLuaLongBracketEquals && 3+eq < len(rem) && rem[3+eq] == '[' {
+			if 3+eq < len(rem) && rem[3+eq] == '[' {
 				bodyStart := 3 + eq + 1
-				closing := "]" + strings.Repeat("=", eq) + "]"
-				endRel := strings.Index(rem[bodyStart:], closing)
-				if endRel < 0 {
+				end := findLuaLongBracketClose(rem[bodyStart:], eq)
+				if end < 0 {
 					return "", true
 				}
-				rem = rem[bodyStart+endRel+len(closing):]
+				rem = rem[bodyStart+end:]
 				continue
 			}
 		}
 
 		if (syntax&CommentSlashSlash != 0 && strings.HasPrefix(rem, "//")) ||
 			(syntax&CommentHash != 0 && strings.HasPrefix(rem, "#")) ||
+			(syntax&CommentPHPHash != 0 && strings.HasPrefix(rem, "#") && !strings.HasPrefix(rem, "#[")) ||
 			(syntax&CommentDashDash != 0 && strings.HasPrefix(rem, "--")) ||
 			(syntax&CommentApostrophe != 0 && strings.HasPrefix(rem, "'")) ||
 			(syntax&CommentCOBOL != 0 && strings.HasPrefix(rem, "*>")) {
 			return "", true
 		}
 
+		if syntax&CommentCBlockNested != 0 && strings.HasPrefix(rem, "/*") {
+			end := findNestedCBlockClose(rem[2:])
+			if end < 0 {
+				return "", true
+			}
+			rem = rem[2+end:]
+			continue
+		}
 		if syntax&CommentCBlock != 0 && strings.HasPrefix(rem, "/*") {
+			endRel := strings.Index(rem[2:], "*/")
+			if endRel < 0 {
+				return "", true
+			}
+			rem = rem[2+endRel+2:]
+			continue
+		}
+		if syntax&CommentSQLCBlock != 0 && strings.HasPrefix(rem, "/*") && !strings.HasPrefix(rem, "/*!") && !strings.HasPrefix(rem, "/*M!") {
 			endRel := strings.Index(rem[2:], "*/")
 			if endRel < 0 {
 				return "", true

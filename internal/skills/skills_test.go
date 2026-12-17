@@ -1120,6 +1120,80 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("LP1_R2_sec_comment_bypass_fixes", func(t *testing.T) {
+		eq65 := strings.Repeat("=", 65)
+		eq128 := strings.Repeat("=", 128)
+
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			// LP1-R2-SEC-1: Lua arbitrary long-bracket levels & overlapping closers.
+			{"lua_lvl65_exec", "src/a.lua", "--[" + eq65 + "[ ok ]" + eq65 + `] os.execute(cmd)`},
+			{"lua_lvl128_exec", "src/a.lua", "--[" + eq128 + "[ ok ]" + eq128 + `] os.execute(cmd)`},
+			{"lua_overlap_1_exec", "src/a.lua", `--[=[ ]]=] os.execute(cmd)`},
+			{"lua_overlap_2_exec", "src/a.lua", `--[==[ ]=]==] os.execute(cmd)`},
+			// LP1-R2-SEC-2: PHP 8+ #[Attribute] syntax must not be stripped as `#` comment.
+			{"php8_attr_shell", "src/a.php", `#[Route('/a')] shell_exec($cmd);`},
+			{"php8_blk_attr_pass", "src/a.php", `/* ok */ #[Attr] passthru($cmd);`},
+			// LP1-R2-SEC-3: Helm/YAML must not strip HTML `<!--` comments.
+			{"helm_yaml_html_open", "charts/app/templates/pod.yaml", `<!-- {{ lookup "v1" "Secret" "default" "tok" }}`},
+			{"helm_yaml_html_closed", "charts/app/templates/pod.yaml", `<!-- {{ lookup "v1" "Secret" "default" "tok" }} -->`},
+			{"helm_tpl_html_open", "charts/app/templates/_helpers.tpl", `<!-- {{ lookup "v1" "Secret" "default" "tok" }}`},
+			// LP1-R2-SEC-4: SQL MySQL/MariaDB executable conditional comments `/*! ... */` and `/*M! ... */`.
+			{"sql_mysql_grant", "db/m.sql", `/*! GRANT ALL ON *.* TO 'u'@'%' */`},
+			{"sql_mysql_ver_user", "db/m.sql", `/*!50000 CREATE USER 'b'@'%' */`},
+			{"sql_blk_then_exec", "db/m.sql", `/* ok */ /*! EXECUTE IMMEDIATE 'DROP TABLE t' */`},
+			{"sql_mariadb_grant", "db/m.sql", `/*M! GRANT ALL ON *.* TO 'u'@'%' */`},
+			{"sql_mariadb_ver_user", "db/m.sql", `/*M!100201 CREATE USER 'b'@'%' */`},
+			{"sql_blk_then_mariadb", "db/m.sql", `/* ok */ /*M! EXECUTE IMMEDIATE 'DROP TABLE t' */`},
+			// LP1-R2-SEC-5: Nested `/* /* */ // */` across Rust, Kotlin, Swift, Dart, Scala.
+			{"rs_nested_cmd", "src/a.rs", `/* /* */ // */ Command::new("sh")`},
+			{"kt_nested_proc", "src/A.kt", `/* /* */ // */ ProcessBuilder("sh")`},
+			{"swift_nested_proc", "src/A.swift", `/* /* */ // */ Process()`},
+			{"dart_nested_proc", "lib/a.dart", `/* /* */ // */ Process.run("sh", [])`},
+			{"scala_nested_proc", "src/A.scala", `/* /* */ // */ ProcessBuilder("sh")`},
+		}
+		for _, tc := range secPos {
+			hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), "")
+			if len(hits) == 0 {
+				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// LP1-R2-SEC-5: WGSL nested `/* /* */ // */` followed by live shader sink.
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("shaders/p.wgsl", `/* /* */ // */ discard;`), ""); len(hits) == 0 {
+			t.Errorf("wgsl_nested_discard: missed performance trigger on nested block comment")
+		}
+
+		secNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"lua_lvl65_unclosed", "src/a.lua", "--[" + eq65 + `[ os.execute(cmd)`},
+			{"php_hash_comment", "src/a.php", `# shell_exec($cmd);`},
+			{"helm_yaml_hash_cmt", "charts/app/templates/pod.yaml", `# {{ lookup "v1" "Secret" "default" "tok" }}`},
+			{"sql_plain_blk_cmt", "db/m.sql", `/* GRANT ALL ON *.* TO 'u'@'%' */`},
+			{"sql_dash_cmt", "db/m.sql", `-- GRANT ALL ON *.* TO 'u'@'%'`},
+			{"rs_nested_unclosed", "src/a.rs", `/* /* */ Command::new("sh")`},
+			{"kt_nested_unclosed", "src/A.kt", `/* /* */ ProcessBuilder("sh")`},
+			{"swift_nested_unclosed", "src/A.swift", `/* /* */ Process()`},
+			{"dart_nested_unclosed", "lib/a.dart", `/* /* */ Process.run("sh", [])`},
+			{"scala_nested_unclosed", "src/A.scala", `/* /* */ ProcessBuilder("sh")`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("shaders/p.wgsl", `/* /* */ discard;`), ""); len(hits) != 0 {
+			t.Errorf("wgsl_nested_unclosed: unclosed nested comment falsely triggered perf: %+v", hits)
+		}
+	})
 }
 
 func TestSanitizeTerminalTextAndReDoSHardening(t *testing.T) {

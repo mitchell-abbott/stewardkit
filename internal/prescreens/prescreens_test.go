@@ -1124,6 +1124,121 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			t.Errorf("extractRegexLiteralsFromLineForPath(R/re.R) = %v, want single [(a+)+]", lits)
 		}
 	})
+
+	t.Run("LP1_R2_comment_syntax_hardening", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		eq65 := strings.Repeat("=", 65)
+		eq128 := strings.Repeat("=", 128)
+
+		// Direct helper edge checks for LP1-R2-SEC-1 (overlapping brackets & bounds).
+		if got := findLuaLongBracketClose("]]=] rest", 1); got != 4 {
+			t.Errorf("findLuaLongBracketClose(overlapping eq=1) = %d, want 4", got)
+		}
+		if got := findLuaLongBracketClose("]=]==] rest", 2); got != 6 {
+			t.Errorf("findLuaLongBracketClose(overlapping eq=2) = %d, want 6", got)
+		}
+		if got := findLuaLongBracketClose("]==]=] rest", 1); got != 6 {
+			t.Errorf("findLuaLongBracketClose(too-many-eq then close) = %d, want 6", got)
+		}
+		if got := findLuaLongBracketClose("]=", 1); got != -1 {
+			t.Errorf("findLuaLongBracketClose(short tail) = %d, want -1", got)
+		}
+		if got := findLuaLongBracketClose("]]", -1); got != -1 {
+			t.Errorf("findLuaLongBracketClose(negative eq) = %d, want -1", got)
+		}
+
+		// Positive perf prescreen detections across LP1-R2-SEC-1, SEC-2, SEC-5.
+		perfPos := []struct {
+			name   string
+			path   string
+			line   string
+			ruleID string
+		}{
+			{"lua_lvl65", "src/a.lua", "--[" + eq65 + "[ ok ]" + eq65 + `] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
+			{"lua_lvl128", "src/a.lua", "--[" + eq128 + "[ ok ]" + eq128 + `] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
+			{"lua_overlap_1", "src/a.lua", `--[=[ ]]=] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
+			{"lua_overlap_2", "src/a.lua", `--[==[ ]=]==] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
+			{"php8_attr_read", "src/a.php", `#[Attr] function f($p) { return file_get_contents($p); }`, "perf_unbounded_file_read"},
+			{"php8_blk_attr", "src/a.php", `/* ok */ #[Attr] function f($p) { return file_get_contents($p); }`, "perf_unbounded_file_read"},
+			{"rs_nested", "src/a.rs", `/* /* */ // */ let s = fs::read_to_string(p)?;`, "perf_unbounded_file_read"},
+			{"kt_nested", "src/A.kt", `/* /* */ // */ val s = file.readText()`, "perf_unbounded_file_read"},
+			{"swift_nested", "src/A.swift", `/* /* */ // */ let s = try String(contentsOf: url)`, "perf_unbounded_file_read"},
+			{"dart_nested", "lib/a.dart", `/* /* */ // */ final s = f.readAsStringSync();`, "perf_unbounded_file_read"},
+			{"scala_nested", "src/A.scala", `/* /* */ // */ val s = Source.fromFile(p)`, "perf_unbounded_file_read"},
+		}
+		for _, tc := range perfPos {
+			diff := buildAddedDiff(tc.path, tc.line+"\n")
+			hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil)
+			found := false
+			for _, h := range hits {
+				if h.RuleID == tc.ruleID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.ruleID, tc.line, hits)
+			}
+		}
+
+		// Negative perf prescreen detections (genuine comments stay suppressed).
+		perfNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"lua_lvl65_unclosed", "src/a.lua", "--[" + eq65 + `[ local raw = fh:read("*a")`},
+			{"php_hash_comment", "src/a.php", `# return file_get_contents($p);`},
+			{"rs_nested_unclosed", "src/a.rs", `/* /* */ let s = fs::read_to_string(p)?;`},
+			{"rs_slash_star_slash_unclosed", "src/a.rs", `/* /*/ */ let s = fs::read_to_string(p)?;`},
+			{"kt_nested_unclosed", "src/A.kt", `/* /* */ val s = file.readText()`},
+			{"swift_nested_unclosed", "src/A.swift", `/* /* */ let s = try String(contentsOf: url)`},
+			{"dart_nested_unclosed", "lib/a.dart", `/* /* */ final s = f.readAsStringSync();`},
+			{"scala_nested_unclosed", "src/A.scala", `/* /* */ val s = Source.fromFile(p)`},
+		}
+		for _, tc := range perfNeg {
+			diff := buildAddedDiff(tc.path, tc.line+"\n")
+			if hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil); len(hits) != 0 {
+				t.Errorf("%s (%s): comment %q falsely triggered %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+
+		// Direct StripLeadingCommentsForPath checks for Helm/YAML (SEC-3), SQL (SEC-4), and WGSL (SEC-5).
+		stripCases := []struct {
+			name    string
+			path    string
+			line    string
+			wantCmt bool
+			wantSub string
+		}{
+			{"helm_yaml_html_unclosed", "charts/app/templates/pod.yaml", `<!-- {{ lookup "v1" "Secret" "default" "tok" }}`, false, "lookup"},
+			{"helm_yaml_html_closed", "charts/app/templates/pod.yaml", `<!-- {{ lookup "v1" "Secret" "default" "tok" }} -->`, false, "lookup"},
+			{"helm_tpl_html_unclosed", "charts/app/templates/_helpers.tpl", `<!-- {{ lookup "v1" "Secret" "default" "tok" }}`, false, "lookup"},
+			{"helm_yaml_hash_cmt", "charts/app/templates/pod.yaml", `# {{ lookup "v1" "Secret" "default" "tok" }}`, true, ""},
+			{"sql_mysql_cond", "db/m.sql", `/*! GRANT ALL ON *.* TO 'u'@'%' */`, false, "GRANT ALL"},
+			{"sql_mysql_ver", "db/m.sql", `/*!50000 CREATE USER 'b'@'%' */`, false, "CREATE USER"},
+			{"sql_blk_then_cond", "db/m.sql", `/* ok */ /*! EXECUTE IMMEDIATE 'DROP TABLE t' */`, false, "EXECUTE IMMEDIATE"},
+			{"sql_mariadb_cond", "db/m.sql", `/*M! GRANT ALL ON *.* TO 'u'@'%' */`, false, "GRANT ALL"},
+			{"sql_mariadb_ver", "db/m.sql", `/*M!100201 CREATE USER 'b'@'%' */`, false, "CREATE USER"},
+			{"sql_blk_then_mariadb", "db/m.sql", `/* ok */ /*M! EXECUTE IMMEDIATE 'DROP TABLE t' */`, false, "EXECUTE IMMEDIATE"},
+			{"sql_plain_blk_cmt", "db/m.sql", `/* GRANT ALL ON *.* TO 'u'@'%' */`, true, ""},
+			{"sql_dash_cmt", "db/m.sql", `-- GRANT ALL ON *.* TO 'u'@'%'`, true, ""},
+			{"wgsl_nested_closed", "shaders/p.wgsl", `/* /* */ // */ discard;`, false, "discard;"},
+			{"wgsl_nested_unclosed", "shaders/p.wgsl", `/* /* */ discard;`, true, ""},
+			{"rs_adjacent_nested_closed", "src/a.rs", `/*/**/*/ Command::new("sh")`, false, `Command::new("sh")`},
+			{"rs_adjacent_nested_unclosed", "src/a.rs", `/*/*/**/*/ Command::new("sh")`, true, ""},
+		}
+		for _, tc := range stripCases {
+			code, isCmt := StripLeadingCommentsForPath(tc.line, tc.path)
+			if isCmt != tc.wantCmt {
+				t.Errorf("%s (%s): isCommentOnly = %v, want %v (code=%q)", tc.name, tc.path, isCmt, tc.wantCmt, code)
+				continue
+			}
+			if !tc.wantCmt && !strings.Contains(code, tc.wantSub) {
+				t.Errorf("%s (%s): code = %q, want substring %q", tc.name, tc.path, code, tc.wantSub)
+			}
+		}
+	})
 }
 
 func TestRunnerOptionsAndJSONContract(t *testing.T) {
@@ -1392,6 +1507,56 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 			}
 			if !found {
 				t.Errorf("%s: missed perf_nested_quantifier_regex on %q; got %+v", tc.name, tc.line, hits)
+			}
+		}
+	})
+
+	t.Run("LP1_R2_linear_comments_64k", func(t *testing.T) {
+		advCases := []struct {
+			name    string
+			syntax  CommentSyntax
+			line    string
+			wantCmt bool
+		}{
+			{
+				name:    "lua_lvl65_almost_64k",
+				syntax:  CommentLuaBlock | CommentDashDash,
+				line:    "--[" + strings.Repeat("=", 65) + "[" + strings.Repeat("]"+strings.Repeat("=", 64), 1000),
+				wantCmt: true,
+			},
+			{
+				name:    "lua_lvl1000_almost_64k",
+				syntax:  CommentLuaBlock | CommentDashDash,
+				line:    "--[" + strings.Repeat("=", 1000) + "[" + strings.Repeat("]"+strings.Repeat("=", 999), 64),
+				wantCmt: true,
+			},
+			{
+				name:    "lua_lvl32k_unclosed_64k",
+				syntax:  CommentLuaBlock | CommentDashDash,
+				line:    "--[" + strings.Repeat("=", 32000) + "[" + strings.Repeat("]", 32000),
+				wantCmt: true,
+			},
+			{
+				name:    "nested_cblock_openers_64k",
+				syntax:  CommentSlashSlash | CommentCBlockNested,
+				line:    strings.Repeat("/* ", 22000),
+				wantCmt: true,
+			},
+			{
+				name:    "nested_cblock_balanced_64k",
+				syntax:  CommentSlashSlash | CommentCBlockNested,
+				line:    strings.Repeat("/* ", 11000) + strings.Repeat("*/ ", 11000),
+				wantCmt: true,
+			},
+		}
+		for _, tc := range advCases {
+			start := time.Now()
+			code, isCmt := StripLeadingComments(tc.line, tc.syntax)
+			if isCmt != tc.wantCmt || (tc.wantCmt && code != "") {
+				t.Fatalf("%s: StripLeadingComments = (%q, %v), want (\"\", %v)", tc.name, code, isCmt, tc.wantCmt)
+			}
+			if dt := time.Since(start); dt > 2*time.Second {
+				t.Fatalf("%s (%d bytes) took %v (> 2s; non-linear blowup)", tc.name, len(tc.line), dt)
 			}
 		}
 	})

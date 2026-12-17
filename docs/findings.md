@@ -6,12 +6,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/v1-2-language-parity-core-and-lock` | Dec 16, 2026, 5:14 PM CST | Round 2 Fixes Applied (PR 1 — Permanent Universal Language-Registry Parity lock + core 27+9 gap remediation) | Run pre-commit fix-verification triage on Round 2 fixes (`LP1-R1-1`–`LP1-R1-11`), sync `docs/tests.md`, run `go test -race ./...`, and clear fresh Round 2 frozen triple re-sweep before PR to `release/next`. |
+| `feat/v1-2-language-parity-core-and-lock` | Dec 16, 2026, 5:14 PM CST | Round 3 Fixes Applied (PR 1 — Permanent Universal Language-Registry Parity lock + core 27+9 gap remediation) | Run pre-commit fix-verification triage on Round 3 comment-stripping fixes (`LP1-R2-SEC-1`–`LP1-R2-SEC-5`), sync `docs/tests.md`, run `go test -race ./...`, and clear fresh Round 3 frozen triple re-sweep before PR to `release/next`. |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Branch setup, governance lock, & PR 1 implementation (Dec 16, 2026, 5:14 PM CST):** Branched `feat/v1-2-language-parity-core-and-lock` from `origin/release/next` @ `59e9c0a`, backfilled merge commit `59e9c0a` for `feat/v1-2-simplify-sweep-engine` (PR #221), codified the permanent **Universal Language-Registry Parity Rule** across `AGENTS.md`, owner-approved `docs/intent.md` (`1.18` + `1.17` 15-blueprint fix), and `docs/how-it-works.md`, and kicked off PR 1 core 27+9 language-parity remediation and CI contract lock (`internal/cli/language_parity_contract_test.go`).
 - **Step 2 — Round 1 frozen triple audit, triage & Round 2 class fixes (Dec 16, 2026, 5:47 PM CST):** Frozen Code Review, Security Audit, and Performance Audit at checkpoint `a8899ea` plus independent triage surfaced 11 canonical kept findings (`LP1-R1-1`–`LP1-R1-11`) and 7 deduplicated out-of-bar nits (logged under `docs/nits/{performance,security,coverage,docs}.md`); Round 2 class fixes and pinning regression tests applied across Go packages and `.stewardkit/specialists/performance-audit/SKILL.md`.
+- **Step 3 — Round 2 frozen triple re-audit, triage & Round 3 comment-stripping fixes (Dec 16, 2026, 6:23 PM CST):** Frozen Code Re-Review R2 (`0` Bar findings), Performance Re-Audit R2 (`0/0/0/0`), and Security Re-Audit R2 (`3` `internal/prescreens/comments.go` findings) at checkpoint `c8f3cc2` plus independent triage surfaced `5` canonical kept findings (`LP1-R2-SEC-1`–`LP1-R2-SEC-5`, including `2` sibling findings uncovered in triage) and `7` deduplicated out-of-bar nits (logged under `docs/nits/{docs,refactor,performance,security}.md`); Round 3 class fixes and pinning regression tests applied in `internal/prescreens/comments.go`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -26,6 +27,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `LP1-R1-9` | Keep (Medium) | Performance | Fixed | Linear 27-adapter regex scan per walked file in testparsers.AdapterForTestPath / MatchesTestPath -> added TestExtensions per LanguageAdapter with init() O(1) extToTestAdapters dispatch. |
 | `LP1-R1-10` | Keep (Low) | Security / Bug | Fixed | Case-insensitive single-letter "r" in stripSafeTechLetterTokens (internal/checkbar/checkbar.go) masking lowercase "r <number>" concrete test figures -> restricted to uppercase 'R' (R language-version tokens) and synced refRE parity test. |
 | `LP1-R1-11` | Keep (Low) | Incorrect docs | Fixed | Stale maxWildcardProjectFiles (4) in .stewardkit/specialists/performance-audit/SKILL.md:59 -> updated to 8. |
+| `LP1-R2-SEC-1` | Keep (Medium) | Security / Bug | Fixed | Lua level-65+ long-bracket block comments (internal/prescreens/comments.go) exceeding maxLuaLongBracketEquals fell through to -- line-comment suppression -> replaced with zero-alloc strictly-O(L) arbitrary-level findLuaLongBracketClose. |
+| `LP1-R2-SEC-2` | Keep (Medium) | Security / Bug | Fixed | PHP 8 #[Attribute] prefix suppressed as # line comment (internal/prescreens/comments.go) -> added CommentPHPHash bit excluding #[. |
+| `LP1-R2-SEC-3` | Keep (Low) | Security / Bug | Fixed | CommentHTMLBlock assigned to Helm/YAML (.tpl, .yaml, .yml) suppressed `<!-- {{ lookup ... }}` template/YAML lines -> removed CommentHTMLBlock from Helm and YAML companions, leaving CommentHash only. |
+| `LP1-R2-SEC-4` | Keep (Medium) | Security / Bug | Fixed | SQL CommentCBlock suppressed MySQL/MariaDB executable conditional comments (/*! ... */) -> added CommentSQLCBlock bit leaving /*! ... */ unstripped so inner SQL triggers remain active. |
+| `LP1-R2-SEC-5` | Keep (Low) | Security / Bug | Fixed | Non-nesting /* ... */ block-comment stripping closed early on nested /* /* */ // */ in Rust, Kotlin, Swift, Dart, Scala, and WGSL -> added CommentCBlockNested bit with zero-alloc strictly-O(L) findNestedCBlockClose. |
 
 
 ## Completed Branches
