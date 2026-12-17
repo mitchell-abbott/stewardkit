@@ -690,16 +690,45 @@ func extractGleamPrivateHelpers(relPath string, tokens []token) []privateHelperD
 
 func isRubyEndlessDef(tokens []token, defIdx int) bool {
 	n := len(tokens)
+	if defIdx+1 >= n {
+		return false
+	}
 	defLine := tokens[defIdx].line
-	k := defIdx + 2
-	if k < n && tokens[k].line == defLine && tokens[k].text == "(" {
-		cp := findMatchingParen(tokens, k, min(k+64, n))
-		if cp < 0 {
+	p := defIdx + 1
+	if tokens[p].line != defLine || tokens[p].kind != tokIdent {
+		return false
+	}
+	// Advance past optional receiver `ident.` (e.g. `def self.ping = :ok`, `def Obj.foo(x) = x`).
+	if p+2 < n && tokens[p+1].line == defLine && tokens[p+1].text == "." &&
+		tokens[p+2].line == defLine && tokens[p+2].kind == tokIdent {
+		p += 2
+	}
+	// Advance past method name.
+	p++
+	// Optional `?` or `!` suffix (e.g. `def valid?(x) = x > 0`).
+	if p < n && tokens[p].line == defLine && (tokens[p].text == "?" || tokens[p].text == "!") {
+		p++
+	}
+	// Distinguish multi-line setter `def [self.]foo=(v)` from endless setter `def [self.]foo=(v) = expr`:
+	// when `=` is immediately followed by `(` on defLine, `=` is part of the setter name.
+	if p < n && tokens[p].line == defLine && tokens[p].text == "=" &&
+		p+1 < n && tokens[p+1].line == defLine && tokens[p+1].text == "(" {
+		cp := findMatchingParen(tokens, p+1, min(p+65, n))
+		if cp < 0 || tokens[cp].line != defLine {
 			return false
 		}
-		k = cp + 1
+		p = cp + 1
+		return p+1 < n && tokens[p].line == defLine && tokens[p].text == "=" && tokens[p+1].line == defLine
 	}
-	return k < n && tokens[k].line == defLine && tokens[k].text == "="
+	// Skip optional `(...)` parameter list on defLine.
+	if p < n && tokens[p].line == defLine && tokens[p].text == "(" {
+		cp := findMatchingParen(tokens, p, min(p+64, n))
+		if cp < 0 || tokens[cp].line != defLine {
+			return false
+		}
+		p = cp + 1
+	}
+	return p+1 < n && tokens[p].line == defLine && tokens[p].text == "=" && tokens[p+1].line == defLine
 }
 
 func extractRubyPrivateHelpers(relPath string, tokens []token) []privateHelperDef {
@@ -709,6 +738,7 @@ func extractRubyPrivateHelpers(relPath string, tokens []token) []privateHelperDe
 	}
 	var out []privateHelperDef
 	var stack []rbScope
+	var classIndices []int
 	seen := make(map[string]bool)
 	n := len(tokens)
 
@@ -728,21 +758,17 @@ func extractRubyPrivateHelpers(relPath string, tokens []token) []privateHelperDe
 	}
 
 	inPrivateSection := func() bool {
-		for s := len(stack) - 1; s >= 0; s-- {
-			if stack[s].isClass {
-				return stack[s].isPrivate
-			}
+		if len(classIndices) == 0 {
+			return false
 		}
-		return false
+		return stack[classIndices[len(classIndices)-1]].isPrivate
 	}
 
 	setClassPrivate := func(priv bool) {
-		for s := len(stack) - 1; s >= 0; s-- {
-			if stack[s].isClass {
-				stack[s].isPrivate = priv
-				return
-			}
+		if len(classIndices) == 0 {
+			return
 		}
+		stack[classIndices[len(classIndices)-1]].isPrivate = priv
 	}
 
 	for i := 0; i < n; i++ {
@@ -752,6 +778,7 @@ func extractRubyPrivateHelpers(relPath string, tokens []token) []privateHelperDe
 		}
 		switch tok.text {
 		case "class", "module":
+			classIndices = append(classIndices, len(stack))
 			stack = append(stack, rbScope{isClass: true})
 		case "private", "public", "protected":
 			isStandalone := (i == 0 || tokens[i-1].line < tok.line) &&
@@ -793,7 +820,11 @@ func extractRubyPrivateHelpers(relPath string, tokens []token) []privateHelperDe
 			stack = append(stack, rbScope{})
 		case "end":
 			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
+				topIdx := len(stack) - 1
+				if stack[topIdx].isClass && len(classIndices) > 0 && classIndices[len(classIndices)-1] == topIdx {
+					classIndices = classIndices[:len(classIndices)-1]
+				}
+				stack = stack[:topIdx]
 			}
 		}
 	}
@@ -972,37 +1003,41 @@ func extractPowerShellPrivateHelpers(relPath string, tokens []token) []privateHe
 			}
 			continue
 		}
-		if braceDepth != 0 || tok.kind != tokIdent {
+		if braceDepth != 0 || !isPowerShellFuncKeywordAt(tokens, i) {
 			continue
 		}
-		if !strings.EqualFold(tok.text, "function") && !strings.EqualFold(tok.text, "filter") {
-			continue
-		}
-		// Form A: `function script:Name`
-		if i+3 < n && tokens[i+1].kind == tokIdent && strings.EqualFold(tokens[i+1].text, "script") &&
+		nameIdx := -1
+		// Form A: `function script:Name [($a)] {`
+		if i+3 < n && tokens[i+1].kind == tokIdent && equalFoldASCII(tokens[i+1].text, "script") &&
 			tokens[i+2].text == ":" && tokens[i+3].kind == tokIdent {
-			name := tokens[i+3].text
-			if !isExcludedHelperName(name, langPowerShell) {
-				out = append(out, privateHelperDef{
-					path:     relPath,
-					symbol:   strings.Clone(name),
-					line:     int(tok.line),
-					foldCase: true,
-				})
-			}
+			nameIdx = i + 3
+		} else if i+1 < n && tokens[i+1].kind == tokIdent && strings.HasPrefix(tokens[i+1].text, "_") {
+			// Form B: `function _Name [($a)] {`
+			nameIdx = i + 1
+		}
+		if nameIdx < 0 {
 			continue
 		}
-		// Form B: `function _Name`
-		if i+1 < n && tokens[i+1].kind == tokIdent && strings.HasPrefix(tokens[i+1].text, "_") {
-			name := tokens[i+1].text
-			if !isExcludedHelperName(name, langPowerShell) {
-				out = append(out, privateHelperDef{
-					path:     relPath,
-					symbol:   strings.Clone(name),
-					line:     int(tok.line),
-					foldCase: true,
-				})
+		// Require a `{` body following the name (after optional `(...)` params).
+		afterName := nameIdx + 1
+		if afterName < n && tokens[afterName].text == "(" {
+			cp := findMatchingParen(tokens, afterName, min(afterName+64, n))
+			if cp < 0 {
+				continue
 			}
+			afterName = cp + 1
+		}
+		if afterName >= n || tokens[afterName].text != "{" {
+			continue
+		}
+		name := tokens[nameIdx].text
+		if !isExcludedHelperName(name, langPowerShell) {
+			out = append(out, privateHelperDef{
+				path:     relPath,
+				symbol:   strings.Clone(name),
+				line:     int(tok.line),
+				foldCase: true,
+			})
 		}
 	}
 	return out
@@ -1048,7 +1083,7 @@ func extractVBNetPrivateHelpers(relPath string, tokens []token) []privateHelperD
 	n := len(tokens)
 	for i := 0; i < n; i++ {
 		tok := tokens[i]
-		if tok.kind != tokIdent || !strings.EqualFold(tok.text, "private") {
+		if tok.kind != tokIdent || !equalFoldASCII(tok.text, "private") {
 			continue
 		}
 		declLine := tok.line
@@ -1059,21 +1094,19 @@ func extractVBNetPrivateHelpers(relPath string, tokens []token) []privateHelperD
 			if tokens[k].kind != tokIdent {
 				break
 			}
-			lw := strings.ToLower(tokens[k].text)
-			if lw == "overrides" {
+			w := tokens[k].text
+			if equalFoldASCII(w, "overrides") {
 				isOverride = true
 				continue
 			}
-			if lw == "sub" || lw == "function" {
+			if equalFoldASCII(w, "sub") || equalFoldASCII(w, "function") {
 				kindIdx = k
 				break
 			}
-			switch lw {
-			case "shared", "async", "overloads", "readonly", "shadows", "notoverridable", "partial":
+			if equalFoldASCIIAny(w, "shared", "async", "overloads", "readonly", "shadows", "notoverridable", "partial") {
 				continue
-			default:
-				k = limit
 			}
+			break
 		}
 		if isOverride || kindIdx < 0 || kindIdx+1 >= n || tokens[kindIdx+1].kind != tokIdent {
 			continue
@@ -1163,11 +1196,15 @@ func isPrecededByKeywordsOnLine(tokens []token, idx int, keywords ...string) boo
 }
 
 func hasPrecedingDirective(lines []string, declLine int, prefixes ...string) bool {
+	if len(lines) == 0 || declLine <= 1 {
+		return false
+	}
 	// Check up to 3 non-empty lines within a bounded raw lookback window above declLine.
 	const maxLookbackLines = 8
-	minLine := max(1, declLine-maxLookbackLines)
+	startLn := min(declLine-1, len(lines))
+	minLine := max(1, startLn-maxLookbackLines+1)
 	checked := 0
-	for ln := declLine - 1; ln >= minLine && checked < 3; ln-- {
+	for ln := startLn; ln >= minLine && checked < 3; ln-- {
 		trimmed := strings.TrimSpace(lines[ln-1])
 		if trimmed == "" {
 			continue

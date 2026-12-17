@@ -225,6 +225,84 @@ func isASCIIIdentPart(b byte) bool {
 	return isASCIIIdentStart(b) || (b >= '0' && b <= '9')
 }
 
+// asciiLowerInto writes ASCII-lowercased s into buf and returns len(s), or -1 if len(s) > len(buf).
+func asciiLowerInto(s string, buf []byte) int {
+	if len(s) > len(buf) {
+		return -1
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		buf[i] = b
+	}
+	return len(s)
+}
+
+// equalFoldASCII reports whether s equals lowerTarget (lowercase ASCII) ignoring ASCII case, with zero allocations.
+func equalFoldASCII(s, lowerTarget string) bool {
+	if len(s) != len(lowerTarget) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lowerTarget[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// equalFoldASCIIAny reports whether s matches any lowercase ASCII target, with zero allocations.
+func equalFoldASCIIAny(s string, lowerTargets ...string) bool {
+	for _, t := range lowerTargets {
+		if equalFoldASCII(s, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// mapHasLowerASCII looks up ASCII-lowercased s in m using a stack buffer (0 allocs for len(s) <= 32).
+func mapHasLowerASCII(m map[string]bool, s string) bool {
+	var buf [32]byte
+	if n := asciiLowerInto(s, buf[:]); n >= 0 {
+		return m[string(buf[:n])]
+	}
+	return m[strings.ToLower(s)]
+}
+
+// lookupLowerASCII looks up ASCII-lowercased s in m using a stack buffer (0 allocs for len(s) <= 32).
+func lookupLowerASCII[V any](m map[string]V, s string) (V, bool) {
+	var buf [32]byte
+	if n := asciiLowerInto(s, buf[:]); n >= 0 {
+		v, ok := m[string(buf[:n])]
+		return v, ok
+	}
+	v, ok := m[strings.ToLower(s)]
+	return v, ok
+}
+
+// quoteEscCharForStyle returns the escape character for quoted strings of quote ('"' or '\'') under style.
+// PowerShell uses backtick '`' in double-quoted strings and has no escape char in single-quoted strings.
+// VB.NET and COBOL have no backslash escape in string literals.
+func quoteEscCharForStyle(style lexStyle, quote byte) byte {
+	if style&lexPSBlock != 0 {
+		if quote == '"' {
+			return '`'
+		}
+		return 0
+	}
+	if style&(lexApostropheLine|lexCOBOL) != 0 {
+		return 0
+	}
+	return '\\'
+}
+
 func isLangIdentStart(source string, i int, style lexStyle) bool {
 	c := source[i]
 	if style&lexRDotIdent != 0 {
@@ -359,7 +437,8 @@ func tokenizeFile(source string, style lexStyle) []token {
 	// Template literal brace depth stack for JS/TS `${ ... }` interpolations.
 	var tplBraceDepth []int
 	braceDepth := 0
-	allowQuoteEsc := style&(lexApostropheLine|lexCOBOL) == 0
+	doubleQuoteEsc := quoteEscCharForStyle(style, '"')
+	singleQuoteEsc := quoteEscCharForStyle(style, '\'')
 
 	emit := func(kind tokKind, text string, tokLine int32) bool {
 		tokens = append(tokens, token{kind: kind, text: text, line: tokLine})
@@ -387,7 +466,7 @@ func tokenizeFile(source string, style lexStyle) []token {
 		return n
 	}
 
-	scanQuoted := func(start int, quote byte, allowEsc, allowMultiline bool) int {
+	scanQuoted := func(start int, quote byte, escChar byte, allowMultiline bool) int {
 		i := start + 1
 		for i < n {
 			c := source[i]
@@ -399,7 +478,7 @@ func tokenizeFile(source string, style lexStyle) []token {
 				i++
 				continue
 			}
-			if allowEsc && c == '\\' {
+			if escChar != 0 && c == escChar {
 				i++
 				if i < n {
 					if source[i] == '\n' {
@@ -555,7 +634,7 @@ func tokenizeFile(source string, style lexStyle) []token {
 		if style&lexDoubleQuote != 0 && c == '"' {
 			tokLine := line
 			start := i
-			i = scanQuoted(i, '"', allowQuoteEsc, false)
+			i = scanQuoted(i, '"', doubleQuoteEsc, false)
 			if !emit(tokString, source[start:i], tokLine) {
 				break
 			}
@@ -564,7 +643,7 @@ func tokenizeFile(source string, style lexStyle) []token {
 		if style&lexSingleQuote != 0 && c == '\'' {
 			tokLine := line
 			start := i
-			i = scanQuoted(i, '\'', allowQuoteEsc, false)
+			i = scanQuoted(i, '\'', singleQuoteEsc, false)
 			if !emit(tokString, source[start:i], tokLine) {
 				break
 			}
@@ -584,7 +663,7 @@ func tokenizeFile(source string, style lexStyle) []token {
 		if style&lexBacktickRaw != 0 && c == '`' {
 			tokLine := line
 			start := i
-			i = scanQuoted(i, '`', false, true)
+			i = scanQuoted(i, '`', 0, true)
 			if !emit(tokString, source[start:i], tokLine) {
 				break
 			}
@@ -694,7 +773,8 @@ func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) 
 	var tplBraceDepth []int
 	braceDepth := 0
 	lineStart := 0
-	allowQuoteEsc := style&(lexApostropheLine|lexCOBOL) == 0
+	doubleQuoteEsc := quoteEscCharForStyle(style, '"')
+	singleQuoteEsc := quoteEscCharForStyle(style, '\'')
 
 	skipToEOL := func(i int) int {
 		for i < n && source[i] != '\n' {
@@ -712,14 +792,14 @@ func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) 
 		}
 		return n
 	}
-	scanQuoted := func(start int, quote byte, allowEsc, allowMultiline bool) int {
+	scanQuoted := func(start int, quote byte, escChar byte, allowMultiline bool) int {
 		i := start + 1
 		for i < n {
 			c := source[i]
 			if c == '\n' && !allowMultiline {
 				return i
 			}
-			if allowEsc && c == '\\' {
+			if escChar != 0 && c == escChar {
 				i += 2
 				if i > n {
 					return n
@@ -839,11 +919,11 @@ func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) 
 			continue
 		}
 		if style&lexDoubleQuote != 0 && c == '"' {
-			i = scanQuoted(i, '"', allowQuoteEsc, false)
+			i = scanQuoted(i, '"', doubleQuoteEsc, false)
 			continue
 		}
 		if style&lexSingleQuote != 0 && c == '\'' {
-			i = scanQuoted(i, '\'', allowQuoteEsc, false)
+			i = scanQuoted(i, '\'', singleQuoteEsc, false)
 			continue
 		}
 		if style&lexRustChar != 0 && c == '\'' {
@@ -853,7 +933,7 @@ func scanIdentifiers(source string, style lexStyle, onIdent func(ident string)) 
 			}
 		}
 		if style&lexBacktickRaw != 0 && c == '`' {
-			i = scanQuoted(i, '`', false, true)
+			i = scanQuoted(i, '`', 0, true)
 			continue
 		}
 		if style&lexBacktickEsc != 0 && c == '`' {

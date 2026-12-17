@@ -48,12 +48,34 @@ func isBraceBranchToken(lang langID, tokens []token, idx int) bool {
 		return tok.text == "every"
 	case langPowerShell:
 		if idx > 0 && tokens[idx-1].text == "-" {
-			return strings.EqualFold(tok.text, "and") || strings.EqualFold(tok.text, "or")
+			return equalFoldASCII(tok.text, "and") || equalFoldASCII(tok.text, "or")
 		}
-		switch strings.ToLower(tok.text) {
-		case "if", "elseif", "for", "foreach", "while", "switch", "catch":
-			return true
-		}
+		return equalFoldASCIIAny(tok.text, "if", "elseif", "for", "foreach", "while", "switch", "catch")
+	}
+	return false
+}
+
+// isPowerShellFuncKeywordAt reports whether tokens[idx] is a PowerShell `function` or `filter`
+// declaration keyword (not a parameter like `-Filter`, member `.Filter`, or scoped `:Filter`)
+// at a statement boundary.
+func isPowerShellFuncKeywordAt(tokens []token, idx int) bool {
+	tok := tokens[idx]
+	if tok.kind != tokIdent || !(equalFoldASCII(tok.text, "function") || equalFoldASCII(tok.text, "filter")) {
+		return false
+	}
+	if idx == 0 {
+		return true
+	}
+	prev := tokens[idx-1]
+	if prev.text == "-" || prev.text == "." || prev.text == ":" {
+		return false
+	}
+	if prev.line < tok.line {
+		return true
+	}
+	switch prev.text {
+	case ";", "{", "}":
+		return true
 	}
 	return false
 }
@@ -430,7 +452,7 @@ func isBraceControlHeader(lang langID, tokens []token, stmtStart, braceIdx int) 
 			if lang == langRego && t.text == "every" {
 				return true
 			}
-			if lang == langPowerShell && braceControlKeywords[strings.ToLower(t.text)] {
+			if lang == langPowerShell && mapHasLowerASCII(braceControlKeywords, t.text) {
 				return true
 			}
 		}
@@ -480,17 +502,17 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 		if parenDepth != 0 || t.kind != tokIdent {
 			continue
 		}
-		if lang == langPowerShell && (strings.EqualFold(t.text, "function") || strings.EqualFold(t.text, "filter")) {
+		if lang == langPowerShell && isPowerShellFuncKeywordAt(tokens, k) {
 			next := k + 1
 			// Handle scoped names like `function script:Helper {` or `function global:Helper {`.
 			if next+2 < braceIdx && tokens[next].kind == tokIdent && tokens[next+1].text == ":" && tokens[next+2].kind == tokIdent {
 				sym := tokens[next+2].text
-				if !nonFuncHeaderKeywords[strings.ToLower(sym)] {
+				if !mapHasLowerASCII(nonFuncHeaderKeywords, sym) {
 					lastSym, lastLine, foundKW = sym, int(t.line), true
 				}
 				continue
 			}
-			if next < braceIdx && tokens[next].kind == tokIdent && !nonFuncHeaderKeywords[strings.ToLower(tokens[next].text)] {
+			if next < braceIdx && tokens[next].kind == tokIdent && !mapHasLowerASCII(nonFuncHeaderKeywords, tokens[next].text) {
 				lastSym, lastLine, foundKW = tokens[next].text, int(t.line), true
 			}
 			continue
@@ -591,19 +613,34 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 	// 3. Method / C-family / Java / C# / Dart / Shader / JS class method: `[mods/type] name(...) [trailing] {`
 	// Skip languages whose functions always use explicit keywords or dedicated matchers above.
 	if lang == langGo || lang == langRust || lang == langZig || lang == langGleam ||
-		lang == langPerl || lang == langPowerShell || lang == langR {
+		lang == langPerl || lang == langPowerShell || lang == langR ||
+		lang == langKotlin || lang == langScala || lang == langPHP {
 		return "", 0, false
 	}
-	// Reject if statement starts with a control/type keyword.
+	// Reject if statement starts with a control/type keyword
+	// (defer C/C++ elaborated return types `struct`/`class`/`union`/`enum` to the openParen-aware check below).
 	first := tokens[winStart]
-	if first.kind == tokIdent && nonFuncHeaderKeywords[first.text] {
+	if first.kind == tokIdent && nonFuncHeaderKeywords[first.text] &&
+		!(lang == langCCpp && (first.text == "struct" || first.text == "class" || first.text == "union" || first.text == "enum")) {
 		return "", 0, false
 	}
-	// Find the last `)` before braceIdx at parenDepth 0.
+	// Find the last `)` before braceIdx outside `[...]` attributes/brackets.
 	closeParen := -1
+	bDepth := 0
 	for k := braceIdx - 1; k >= winStart; k-- {
-		if tokens[k].text == ")" {
-			closeParen = k
+		switch tokens[k].text {
+		case "]":
+			bDepth++
+		case "[":
+			if bDepth > 0 {
+				bDepth--
+			}
+		case ")":
+			if bDepth == 0 {
+				closeParen = k
+			}
+		}
+		if closeParen >= 0 {
 			break
 		}
 	}
@@ -618,14 +655,55 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 	if nameTok.kind != tokIdent || nonFuncHeaderKeywords[nameTok.text] {
 		return "", 0, false
 	}
-	// Reject calls followed by `{` only if preceded by assignment/return/control keyword on same line.
+	// Reject annotations (`@SuppressWarnings("all")`) and calls preceded by control/member tokens.
 	if openParen >= 2 {
 		prev := tokens[openParen-2]
-		if prev.text == "return" || prev.text == "if" || prev.text == "for" || prev.text == "while" || prev.text == "switch" || prev.text == "." {
+		if prev.text == "@" || prev.text == "return" || prev.text == "if" || prev.text == "for" || prev.text == "while" || prev.text == "switch" || prev.text == "." {
+			return "", 0, false
+		}
+	}
+	// Reject type-container headers (e.g. `public class Foo`, `public record Bar(int x)`,
+	// `@SuppressWarnings("all") public class Svc`, `[Route("api")] public class Api`)
+	// while allowing C/C++ elaborated return types (`struct Foo* make_foo(...)`) strictly before nameTok.
+	pDepth, brDepth := 0, 0
+	for k := winStart; k < braceIdx; k++ {
+		t := tokens[k]
+		switch t.text {
+		case "(":
+			pDepth++
+			continue
+		case ")":
+			if pDepth > 0 {
+				pDepth--
+			}
+			continue
+		case "[":
+			brDepth++
+			continue
+		case "]":
+			if brDepth > 0 {
+				brDepth--
+			}
+			continue
+		}
+		if pDepth != 0 || brDepth != 0 || t.kind != tokIdent {
+			continue
+		}
+		if typeContainerKeywords[t.text] {
+			if lang == langCCpp && k < openParen-2 &&
+				(t.text == "struct" || t.text == "class" || t.text == "union" || t.text == "enum") {
+				continue
+			}
 			return "", 0, false
 		}
 	}
 	return nameTok.text, int(nameTok.line), true
+}
+
+var typeContainerKeywords = map[string]bool{
+	"class": true, "interface": true, "trait": true, "object": true,
+	"enum": true, "record": true, "namespace": true, "protocol": true,
+	"actor": true, "extension": true, "module": true, "struct": true, "union": true,
 }
 
 func findMatchingParen(tokens []token, openIdx, limit int) int {
@@ -901,9 +979,12 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token) []Comple
 		case langRuby:
 			switch tok.text {
 			case "def":
+				if isRubyEndlessDef(tokens, i) {
+					continue
+				}
 				if active == nil && i+1 < len(tokens) {
 					symIdx := i + 1
-					if tokens[symIdx].text == "self" && symIdx+2 < len(tokens) && tokens[symIdx+1].text == "." {
+					if tokens[symIdx].kind == tokIdent && symIdx+2 < len(tokens) && tokens[symIdx+1].text == "." && tokens[symIdx+2].kind == tokIdent {
 						symIdx += 2
 					}
 					if tokens[symIdx].kind == tokIdent {
@@ -1106,16 +1187,80 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token) []Comple
 	return hotspots
 }
 
+type vbTokKind uint8
+
+const (
+	vbTokOther vbTokKind = iota
+	vbTokEnd
+	vbTokSub
+	vbTokFunction
+	vbTokIf
+	vbTokElseIf
+	vbTokElse
+	vbTokFor
+	vbTokWhile
+	vbTokDo
+	vbTokSelect
+	vbTokTry
+	vbTokUsing
+	vbTokWith
+	vbTokNext
+	vbTokLoop
+	vbTokExit
+	vbTokContinue
+	vbTokCatch
+	vbTokCase
+	vbTokAndAlso
+	vbTokOrElse
+	vbTokDelegate
+	vbTokDeclare
+)
+
+var vbKeywordKinds = map[string]vbTokKind{
+	"end":      vbTokEnd,
+	"sub":      vbTokSub,
+	"function": vbTokFunction,
+	"if":       vbTokIf,
+	"elseif":   vbTokElseIf,
+	"else":     vbTokElse,
+	"for":      vbTokFor,
+	"while":    vbTokWhile,
+	"do":       vbTokDo,
+	"select":   vbTokSelect,
+	"try":      vbTokTry,
+	"using":    vbTokUsing,
+	"with":     vbTokWith,
+	"next":     vbTokNext,
+	"loop":     vbTokLoop,
+	"exit":     vbTokExit,
+	"continue": vbTokContinue,
+	"catch":    vbTokCatch,
+	"case":     vbTokCase,
+	"andalso":  vbTokAndAlso,
+	"orelse":   vbTokOrElse,
+	"delegate": vbTokDelegate,
+	"declare":  vbTokDeclare,
+}
+
 func isVBNetSingleLineIf(tokens []token, ifIdx int) bool {
 	ifLine := tokens[ifIdx].line
 	limit := min(len(tokens), ifIdx+64)
 	for k := ifIdx + 1; k < limit && tokens[k].line == ifLine; k++ {
-		if tokens[k].kind == tokIdent && strings.EqualFold(tokens[k].text, "then") {
+		if tokens[k].kind == tokIdent && equalFoldASCII(tokens[k].text, "then") {
 			// Single-line `If cond Then stmt` has another token on the same line after `Then`.
 			return k+1 < len(tokens) && tokens[k+1].line == ifLine
 		}
 	}
 	return false
+}
+
+func isVBNetDoOrLoopWhile(tokens []token, whileIdx int) bool {
+	if whileIdx <= 0 {
+		return false
+	}
+	prev := tokens[whileIdx-1]
+	return prev.line == tokens[whileIdx].line && prev.kind == tokIdent &&
+		(equalFoldASCII(prev.text, "do") || equalFoldASCII(prev.text, "loop"))
 }
 
 func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
@@ -1142,13 +1287,16 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 		if tok.kind != tokIdent {
 			continue
 		}
-		lower := strings.ToLower(tok.text)
+		kw, _ := lookupLowerASCII(vbKeywordKinds, tok.text)
+		if kw == vbTokOther {
+			continue
+		}
 
 		// Handle `End Sub` / `End Function` / `End If` / `End While` / `End Select` / `End Try` / `End Using` / `End With`.
-		if lower == "end" && i+1 < n && tokens[i+1].kind == tokIdent {
-			nextLower := strings.ToLower(tokens[i+1].text)
-			switch nextLower {
-			case "sub", "function":
+		if kw == vbTokEnd && i+1 < n && tokens[i+1].kind == tokIdent {
+			nextKW, _ := lookupLowerASCII(vbKeywordKinds, tokens[i+1].text)
+			switch nextKW {
+			case vbTokSub, vbTokFunction:
 				if active != nil {
 					for len(blocks) > active.blockBaseIdx+1 {
 						blocks = blocks[:len(blocks)-1]
@@ -1176,7 +1324,7 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 				}
 				i++
 				continue
-			case "if", "while", "select", "try", "using", "with":
+			case vbTokIf, vbTokWhile, vbTokSelect, vbTokTry, vbTokUsing, vbTokWith:
 				if len(blocks) > 0 && blocks[len(blocks)-1].isControl {
 					blocks = blocks[:len(blocks)-1]
 					if active != nil && active.curControlDepth > 0 {
@@ -1190,7 +1338,7 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 		}
 
 		// Skip `Exit <kw>` and `Continue <kw>` so they neither count as branches nor open blocks.
-		if lower == "exit" || lower == "continue" {
+		if kw == vbTokExit || kw == vbTokContinue {
 			if i+1 < n && tokens[i+1].kind == tokIdent && tokens[i+1].line == tok.line {
 				i++
 			}
@@ -1198,21 +1346,21 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 		}
 
 		if active != nil {
-			switch lower {
-			case "if", "elseif", "catch", "for", "while", "andalso", "orelse":
+			switch kw {
+			case vbTokIf, vbTokElseIf, vbTokCatch, vbTokFor, vbTokWhile, vbTokAndAlso, vbTokOrElse:
 				active.branchCount++
-			case "case":
-				if i == 0 || !strings.EqualFold(tokens[i-1].text, "select") {
+			case vbTokCase:
+				if i == 0 || !equalFoldASCII(tokens[i-1].text, "select") {
 					active.branchCount++
 				}
 			}
 		}
 
-		switch lower {
-		case "sub", "function":
+		switch kw {
+		case vbTokSub, vbTokFunction:
 			if i > 0 && tokens[i-1].kind == tokIdent {
-				prevLower := strings.ToLower(tokens[i-1].text)
-				if prevLower == "delegate" || prevLower == "declare" || prevLower == "end" || prevLower == "exit" {
+				prevKW, _ := lookupLowerASCII(vbKeywordKinds, tokens[i-1].text)
+				if prevKW == vbTokDelegate || prevKW == vbTokDeclare || prevKW == vbTokEnd || prevKW == vbTokExit {
 					continue
 				}
 			}
@@ -1224,7 +1372,7 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 				}
 				blocks = append(blocks, vbBlock{isFunc: true})
 			}
-		case "if":
+		case vbTokIf:
 			if active != nil && !isVBNetSingleLineIf(tokens, i) {
 				blocks = append(blocks, vbBlock{isControl: true})
 				active.curControlDepth++
@@ -1232,7 +1380,24 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 					active.maxNestingDepth = active.curControlDepth
 				}
 			}
-		case "for", "while", "do", "select", "try", "using", "with":
+		case vbTokWhile:
+			if active != nil && !isVBNetDoOrLoopWhile(tokens, i) {
+				blocks = append(blocks, vbBlock{isControl: true})
+				active.curControlDepth++
+				if active.curControlDepth > active.maxNestingDepth {
+					active.maxNestingDepth = active.curControlDepth
+				}
+			}
+		case vbTokWith:
+			// Skip object initializer `New Foo With { .X = 1 }` (no matching `End With`).
+			if active != nil && !(i+1 < n && tokens[i+1].text == "{") {
+				blocks = append(blocks, vbBlock{isControl: true})
+				active.curControlDepth++
+				if active.curControlDepth > active.maxNestingDepth {
+					active.maxNestingDepth = active.curControlDepth
+				}
+			}
+		case vbTokFor, vbTokDo, vbTokSelect, vbTokTry, vbTokUsing:
 			if active != nil {
 				blocks = append(blocks, vbBlock{isControl: true})
 				active.curControlDepth++
@@ -1240,7 +1405,7 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 					active.maxNestingDepth = active.curControlDepth
 				}
 			}
-		case "next", "loop":
+		case vbTokNext, vbTokLoop:
 			if len(blocks) > 0 && blocks[len(blocks)-1].isControl {
 				blocks = blocks[:len(blocks)-1]
 				if active != nil && active.curControlDepth > 0 {
@@ -1253,22 +1418,42 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 	return hotspots
 }
 
-var cobolNonParagraphKeywords = map[string]bool{
-	"if": true, "else": true, "end-if": true, "evaluate": true, "when": true,
-	"end-evaluate": true, "perform": true, "end-perform": true, "move": true,
-	"compute": true, "add": true, "subtract": true, "multiply": true, "divide": true,
-	"call": true, "display": true, "accept": true, "open": true, "close": true,
-	"read": true, "write": true, "rewrite": true, "delete": true, "start": true,
-	"stop": true, "goback": true, "exit": true, "go": true, "set": true,
-	"initialize": true, "string": true, "unstring": true, "inspect": true,
-	"search": true, "sort": true, "merge": true, "return": true, "continue": true,
-	"next": true, "not": true, "and": true, "or": true, "then": true, "until": true,
-	"varying": true, "from": true, "by": true, "thru": true, "through": true,
-	"using": true, "giving": true, "into": true, "to": true, "other": true,
-	"end-read": true, "end-write": true, "end-call": true, "end-compute": true,
-	"end-search": true, "end-string": true, "end-unstring": true, "end-add": true,
-	"end-subtract": true, "end-multiply": true, "end-divide": true, "end": true,
-	"procedure": true, "division": true, "section": true,
+type cobolTokKind uint8
+
+const (
+	cobolTokOther cobolTokKind = iota
+	cobolTokNonPara
+	cobolTokIfEval
+	cobolTokPerform
+	cobolTokEndScope
+	cobolTokBranch
+)
+
+var cobolKeywordKinds = map[string]cobolTokKind{
+	"if": cobolTokIfEval, "else": cobolTokNonPara, "end-if": cobolTokEndScope,
+	"evaluate": cobolTokIfEval, "when": cobolTokBranch, "end-evaluate": cobolTokEndScope,
+	"perform": cobolTokPerform, "end-perform": cobolTokEndScope,
+	"move": cobolTokNonPara, "compute": cobolTokNonPara, "add": cobolTokNonPara,
+	"subtract": cobolTokNonPara, "multiply": cobolTokNonPara, "divide": cobolTokNonPara,
+	"call": cobolTokNonPara, "display": cobolTokNonPara, "accept": cobolTokNonPara,
+	"open": cobolTokNonPara, "close": cobolTokNonPara, "read": cobolTokNonPara,
+	"write": cobolTokNonPara, "rewrite": cobolTokNonPara, "delete": cobolTokNonPara,
+	"start": cobolTokNonPara, "stop": cobolTokNonPara, "goback": cobolTokNonPara,
+	"exit": cobolTokNonPara, "go": cobolTokNonPara, "set": cobolTokNonPara,
+	"initialize": cobolTokNonPara, "string": cobolTokNonPara, "unstring": cobolTokNonPara,
+	"inspect": cobolTokNonPara, "search": cobolTokNonPara, "sort": cobolTokNonPara,
+	"merge": cobolTokNonPara, "return": cobolTokNonPara, "continue": cobolTokNonPara,
+	"next": cobolTokNonPara, "not": cobolTokNonPara,
+	"and": cobolTokBranch, "or": cobolTokBranch,
+	"then": cobolTokNonPara, "until": cobolTokNonPara, "varying": cobolTokNonPara,
+	"from": cobolTokNonPara, "by": cobolTokNonPara, "thru": cobolTokNonPara,
+	"through": cobolTokNonPara, "using": cobolTokNonPara, "giving": cobolTokNonPara,
+	"into": cobolTokNonPara, "to": cobolTokNonPara, "other": cobolTokNonPara,
+	"end-read": cobolTokNonPara, "end-write": cobolTokNonPara, "end-call": cobolTokNonPara,
+	"end-compute": cobolTokNonPara, "end-search": cobolTokNonPara, "end-string": cobolTokNonPara,
+	"end-unstring": cobolTokNonPara, "end-add": cobolTokNonPara, "end-subtract": cobolTokNonPara,
+	"end-multiply": cobolTokNonPara, "end-divide": cobolTokNonPara, "end": cobolTokNonPara,
+	"procedure": cobolTokNonPara, "division": cobolTokNonPara, "section": cobolTokNonPara,
 }
 
 func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
@@ -1312,7 +1497,7 @@ func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
 	for i := 0; i < n; i++ {
 		tok := tokens[i]
 		if !inProcDiv {
-			if tok.kind == tokIdent && strings.EqualFold(tok.text, "program-id") {
+			if tok.kind == tokIdent && equalFoldASCII(tok.text, "program-id") {
 				j := i + 1
 				if j < n && tokens[j].text == "." {
 					j++
@@ -1322,8 +1507,8 @@ func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
 				}
 				continue
 			}
-			if tok.kind == tokIdent && strings.EqualFold(tok.text, "procedure") &&
-				i+1 < n && tokens[i+1].kind == tokIdent && strings.EqualFold(tokens[i+1].text, "division") {
+			if tok.kind == tokIdent && equalFoldASCII(tok.text, "procedure") &&
+				i+1 < n && tokens[i+1].kind == tokIdent && equalFoldASCII(tokens[i+1].text, "division") {
 				inProcDiv = true
 				i++
 				for i+1 < n && tokens[i+1].text != "." {
@@ -1337,32 +1522,34 @@ func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
 			continue
 		}
 
+		var cobKW cobolTokKind
+		if tok.kind == tokIdent {
+			cobKW, _ = lookupLowerASCII(cobolKeywordKinds, tok.text)
+		}
+
 		// Check for COBOL paragraph (`NAME.`) or section (`NAME SECTION.`) at line start.
 		isLineStart := i == 0 || tokens[i-1].line < tok.line
-		if isLineStart && tok.kind == tokIdent {
-			lower := strings.ToLower(tok.text)
-			if !cobolNonParagraphKeywords[lower] {
-				if i+1 < n && tokens[i+1].text == "." && tokens[i+1].line == tok.line {
-					finalize(active)
-					active = &cobolPara{
-						symbol:    tok.text,
-						startLine: int(tok.line),
-						lastLine:  int(tok.line),
-					}
-					i++
-					continue
+		if isLineStart && tok.kind == tokIdent && cobKW == cobolTokOther {
+			if i+1 < n && tokens[i+1].text == "." && tokens[i+1].line == tok.line {
+				finalize(active)
+				active = &cobolPara{
+					symbol:    tok.text,
+					startLine: int(tok.line),
+					lastLine:  int(tok.line),
 				}
-				if i+2 < n && tokens[i+1].kind == tokIdent && strings.EqualFold(tokens[i+1].text, "section") &&
-					tokens[i+2].text == "." && tokens[i+2].line == tok.line {
-					finalize(active)
-					active = &cobolPara{
-						symbol:    tok.text,
-						startLine: int(tok.line),
-						lastLine:  int(tok.line),
-					}
-					i += 2
-					continue
+				i++
+				continue
+			}
+			if i+2 < n && tokens[i+1].kind == tokIdent && equalFoldASCII(tokens[i+1].text, "section") &&
+				tokens[i+2].text == "." && tokens[i+2].line == tok.line {
+				finalize(active)
+				active = &cobolPara{
+					symbol:    tok.text,
+					startLine: int(tok.line),
+					lastLine:  int(tok.line),
 				}
+				i += 2
+				continue
 			}
 		}
 
@@ -1384,29 +1571,28 @@ func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
 			active.curControlDepth = 0
 			continue
 		}
-		if tok.kind != tokIdent {
+		if tok.kind != tokIdent || cobKW == cobolTokOther || cobKW == cobolTokNonPara {
 			continue
 		}
 
-		switch strings.ToLower(tok.text) {
-		case "if", "evaluate":
+		switch cobKW {
+		case cobolTokIfEval:
 			active.branchCount++
 			active.curControlDepth++
 			if active.curControlDepth > active.maxNestingDepth {
 				active.maxNestingDepth = active.curControlDepth
 			}
-		case "perform":
+		case cobolTokPerform:
 			// Inline PERFORM (followed by UNTIL/VARYING/WITH or body on next line) opens a scope.
 			isInline := false
 			if i+1 < n {
 				if tokens[i+1].line > tok.line {
 					isInline = true
 				} else if tokens[i+1].kind == tokIdent {
-					nx := strings.ToLower(tokens[i+1].text)
-					if nx == "until" || nx == "varying" || nx == "with" {
+					if equalFoldASCIIAny(tokens[i+1].text, "until", "varying", "with") {
 						isInline = true
 					}
-				} else if tokens[i+1].kind == tokNumber && i+2 < n && strings.EqualFold(tokens[i+2].text, "times") {
+				} else if tokens[i+1].kind == tokNumber && i+2 < n && equalFoldASCII(tokens[i+2].text, "times") {
 					isInline = true
 				}
 			}
@@ -1417,11 +1603,11 @@ func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
 					active.maxNestingDepth = active.curControlDepth
 				}
 			}
-		case "end-if", "end-evaluate", "end-perform":
+		case cobolTokEndScope:
 			if active.curControlDepth > 0 {
 				active.curControlDepth--
 			}
-		case "when", "and", "or":
+		case cobolTokBranch:
 			active.branchCount++
 		}
 	}

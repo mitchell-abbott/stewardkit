@@ -1322,6 +1322,209 @@ end
 			t.Errorf("adversarial output exceeded cap %d", maxFindingsPerDetector)
 		}
 	})
+
+	// LP2-R1-1: 65,536-token Ruby `def` flood and 32,768 `do` + 32,768 `private` flood must stay O(N) (< 2s).
+	t.Run("ruby_class_stack_o1_65k", func(t *testing.T) {
+		rbStyle := simplifyExtSpecs[".rb"].style
+		defFlood := "class X\nprivate\n" + strings.Repeat("def f\n", 32768) + "end\n"
+		doPrivFlood := "class X\n" + strings.Repeat("do\n", 32768) + strings.Repeat("private\n", 32768) + "end\n"
+
+		for _, tc := range []struct {
+			name string
+			src  string
+		}{
+			{name: "def_flood", src: defFlood},
+			{name: "do_private_flood", src: doPrivFlood},
+		} {
+			toks := tokenizeFile(tc.src, rbStyle)
+			if len(toks) < 60000 {
+				t.Fatalf("%s: expected >= 60k tokens, got %d", tc.name, len(toks))
+			}
+			t0 := time.Now()
+			_ = extractRubyPrivateHelpers("adv/rb.rb", toks)
+			_ = scanRubyRedundancies("adv/rb.rb", toks)
+			if dt := time.Since(t0); dt > 2*time.Second {
+				t.Fatalf("%s took %v (want < 2s; possible O(N^2) classStack regression)", tc.name, dt)
+			}
+		}
+	})
+
+	// LP2-R1-2: Nested-header ~65k-token Lua, Elixir, and VB.NET passthrough stress tests (< 2s).
+	t.Run("keyword_passthrough_param_cap_65k", func(t *testing.T) {
+		luaSrc := strings.Repeat("local function f(", 16000) + strings.Repeat(")\nreturn 1\nend\n", 16000)
+		exSrc := strings.Repeat("defp f(", 16000) + strings.Repeat(") do\n1\nend\n", 16000)
+		vbSrc := strings.Repeat("Private Function F(", 16000) + strings.Repeat(")\nReturn 1\nEnd Function\n", 16000)
+
+		cases := []struct {
+			name string
+			ext  string
+			src  string
+		}{
+			{name: "lua", ext: ".lua", src: luaSrc},
+			{name: "elixir", ext: ".ex", src: exSrc},
+			{name: "vbnet", ext: ".vb", src: vbSrc},
+		}
+		for _, tc := range cases {
+			spec := simplifyExtSpecs[tc.ext]
+			toks := tokenizeFile(tc.src, spec.style)
+			t0 := time.Now()
+			_ = scanKeywordRedundancies("adv/stress"+tc.ext, spec.id, toks)
+			if dt := time.Since(t0); dt > 2*time.Second {
+				t.Fatalf("%s nested-header stress took %v (want < 2s; possible O(N^2) param scan)", tc.name, dt)
+			}
+		}
+	})
+
+	// LP2-R1-3: Zero per-identifier heap allocations in Pass 2 counting and low/zero per-token allocations in case-folded scanners.
+	t.Run("zero_alloc_folded_hot_loops", func(t *testing.T) {
+		vbSrc := "Public Class Bench\n    Public Sub Work(x As Integer)\n" +
+			strings.Repeat("        If SomeCondition AndAlso OtherCondition Then\n            DoSomething(x)\n        End If\n", 300) +
+			"    End Sub\nEnd Class\n"
+		psSrc := "function Invoke-Bench($x) {\n" +
+			strings.Repeat("    if ($x -and $y) { Write-Output $x }\n", 300) +
+			"}\n"
+		cobSrc := "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BENCH.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n" +
+			strings.Repeat("           IF A > 0 AND B > 0\n               DISPLAY \"OK\"\n           END-IF\n", 300) +
+			"           STOP RUN.\n"
+
+		vbStyle := simplifyExtSpecs[".vb"].style
+		psStyle := simplifyExtSpecs[".ps1"].style
+		cobStyle := simplifyExtSpecs[".cbl"].style
+
+		// Pass 2 identifier counting must do 0 heap allocs per identifier (folded AND non-folded).
+		defsFold := []privateHelperDef{{path: "a.vb", symbol: "DoSomething", line: 1, foldCase: true}}
+		countsFold, hasFold := initCandidateSymbolCounts(defsFold)
+		allocsFold := testing.AllocsPerRun(20, func() {
+			*countsFold["dosomething"] = 0
+			countCandidateIdentifiers(vbSrc, vbStyle, countsFold, hasFold)
+		})
+		if allocsFold > 0 {
+			t.Errorf("folded Pass 2 countCandidateIdentifiers allocated %.1f allocs/run (want 0)", allocsFold)
+		}
+		if *countsFold["dosomething"] != 250 {
+			t.Errorf("folded Pass 2 count mismatch: got %d, want 250 (capped)", *countsFold["dosomething"])
+		}
+
+		defsExact := []privateHelperDef{{path: "a.go", symbol: "DoSomething", line: 1, foldCase: false}}
+		countsExact, hasExact := initCandidateSymbolCounts(defsExact)
+		allocsExact := testing.AllocsPerRun(20, func() {
+			*countsExact["DoSomething"] = 0
+			countCandidateIdentifiers(vbSrc, vbStyle, countsExact, hasExact)
+		})
+		if allocsExact > 0 {
+			t.Errorf("non-folded Pass 2 countCandidateIdentifiers allocated %.1f allocs/run (want 0)", allocsExact)
+		}
+
+		// Hot-loop scanners on multi-thousand-token VB.NET, COBOL, and PowerShell inputs must NOT allocate per token.
+		vbToks := tokenizeFile(vbSrc, vbStyle)
+		psToks := tokenizeFile(psSrc, psStyle)
+		cobToks := tokenizeFile(cobSrc, cobStyle)
+
+		vbCompAllocs := testing.AllocsPerRun(10, func() {
+			_ = scanVBNetComplexity("bench.vb", vbToks)
+		})
+		if vbCompAllocs > 25 {
+			t.Errorf("scanVBNetComplexity allocated %.1f allocs on %d tokens (want <= 25)", vbCompAllocs, len(vbToks))
+		}
+		vbUnusedAllocs := testing.AllocsPerRun(10, func() {
+			_ = extractVBNetPrivateHelpers("bench.vb", vbToks)
+		})
+		if vbUnusedAllocs > 5 {
+			t.Errorf("extractVBNetPrivateHelpers allocated %.1f allocs on %d tokens (want <= 5)", vbUnusedAllocs, len(vbToks))
+		}
+		cobCompAllocs := testing.AllocsPerRun(10, func() {
+			_ = scanCOBOLComplexity("bench.cbl", cobToks)
+		})
+		if cobCompAllocs > 25 {
+			t.Errorf("scanCOBOLComplexity allocated %.1f allocs on %d tokens (want <= 25)", cobCompAllocs, len(cobToks))
+		}
+		psCompAllocs := testing.AllocsPerRun(10, func() {
+			_ = scanBraceComplexity("bench.ps1", langPowerShell, psToks)
+		})
+		if psCompAllocs > 25 {
+			t.Errorf("scanBraceComplexity(PowerShell) allocated %.1f allocs on %d tokens (want <= 25)", psCompAllocs, len(psToks))
+		}
+		psUnusedAllocs := testing.AllocsPerRun(10, func() {
+			_ = extractPowerShellPrivateHelpers("bench.ps1", psToks)
+		})
+		if psUnusedAllocs > 5 {
+			t.Errorf("extractPowerShellPrivateHelpers allocated %.1f allocs on %d tokens (want <= 5)", psUnusedAllocs, len(psToks))
+		}
+	})
+
+	// LP2-R1-4: PowerShell `"C:\"`, `'C:\'`, and `"say `"hi`" }"` single-line functions must not desync subsequent detectors or scanIdentifiers.
+	t.Run("powershell_quote_escape_rules", func(t *testing.T) {
+		psRepo := t.TempDir()
+		psSrc := "function Get-Root { return \"C:\\\" }\n" +
+			"function Get-Single { return 'C:\\' }\n" +
+			"function Say-Hi { return \"say `\"hi`\" _InsideQuoted }\" }\n" +
+			"function _UsedAfterQuote($x) { return $x + 1 }\n" +
+			"function _OrphanAfterQuote($x) { return $x + 2 }\n" +
+			"function Deep-AfterQuote($a, $b, $c, $d, $e) {\n" +
+			"    _UsedAfterQuote $a\n" +
+			"    if ($a) {\n" +
+			"        if ($b) {\n" +
+			"            if ($c) {\n" +
+			"                if ($d) {\n" +
+			"                    if ($e) { return 1 }\n" +
+			"                }\n" +
+			"            }\n" +
+			"        }\n" +
+			"    }\n" +
+			"    if ($a) { return $true } else { return $false }\n" +
+			"}\n"
+		writeTestFile(t, psRepo, "ps/quotes.ps1", psSrc)
+
+		// Verify scanIdentifiers does not leak `_InsideQuoted` from inside backtick-escaped string.
+		psStyle := simplifyExtSpecs[".ps1"].style
+		var sawInside, sawUsed int
+		scanIdentifiers(psSrc, psStyle, func(ident string) {
+			if ident == "_InsideQuoted" {
+				sawInside++
+			}
+			if ident == "_UsedAfterQuote" {
+				sawUsed++
+			}
+		})
+		if sawInside != 0 || sawUsed != 2 {
+			t.Errorf("PowerShell scanIdentifiers parity mismatch: sawInside=%d (want 0), sawUsed=%d (want 2)", sawInside, sawUsed)
+		}
+
+		rep, err := Analyze(psRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(ps quotes): %v", err)
+		}
+		foundDeep := false
+		for _, h := range rep.ComplexityHotspots {
+			if h.Symbol == "Deep-AfterQuote" {
+				foundDeep = true
+			}
+		}
+		if !foundDeep {
+			t.Errorf("expected Deep-AfterQuote hotspot after PowerShell quote strings, got %+v", rep.ComplexityHotspots)
+		}
+		foundOrphan, foundUsed := false, false
+		for _, u := range rep.UnusedHelperCandidates {
+			if u.Symbol == "_OrphanAfterQuote" {
+				foundOrphan = true
+			}
+			if u.Symbol == "_UsedAfterQuote" {
+				foundUsed = true
+			}
+		}
+		if !foundOrphan || foundUsed {
+			t.Errorf("expected _OrphanAfterQuote=true _UsedAfterQuote=false, got %+v", rep.UnusedHelperCandidates)
+		}
+		foundBoolRed := false
+		for _, r := range rep.RedundancyPatterns {
+			if r.RuleID == RuleRedundantBoolReturn {
+				foundBoolRed = true
+			}
+		}
+		if !foundBoolRed {
+			t.Errorf("expected redundant_bool_return after PowerShell quote strings, got %+v", rep.RedundancyPatterns)
+		}
+	})
 }
 
 func TestSimplifyLanguageParityNegativeControls(t *testing.T) {
@@ -1585,4 +1788,361 @@ _orphan_sh_neg() { echo "$1"; }
 	if len(diffRep.UnusedHelperCandidates) != 0 {
 		t.Errorf("ScopeDiff case-insensitive callers falsely flagged: %+v", diffRep.UnusedHelperCandidates)
 	}
+
+	// LP2-R1-5: VB.NET `Do While`, `Loop While`, `Do Until`, and `New T With { ... }` must not leak depth or corrupt enclosing If/Else.
+	t.Run("vbnet_do_while_and_object_initializer", func(t *testing.T) {
+		vbRepo := t.TempDir()
+		writeTestFile(t, vbRepo, "vb/Loops.vb", `Public Class Loops
+    Public Sub SequentialLoops(a As Boolean, b As Boolean)
+        Do While a
+            a = False
+        Loop
+        Do
+            b = False
+        Loop While b
+        Do Until a
+            a = True
+        Loop
+        Dim item = New Widget With { .X = 1, .Y = 2 }
+        Dim other = New Widget With { .X = 3, .Y = 4 }
+        If a Then
+            Console.WriteLine(item)
+        End If
+    End Sub
+
+    Public Sub EnclosingIdentical(cond As Boolean, flag As Boolean)
+        If cond Then
+            Do While flag
+                Dim w = New Widget With { .X = 1 }
+                flag = False
+            Loop
+        Else
+            Do While flag
+                Dim w = New Widget With { .X = 1 }
+                flag = False
+            Loop
+        End If
+    End Sub
+End Class
+`)
+		r, err := Analyze(vbRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(vb loops): %v", err)
+		}
+		if len(r.ComplexityHotspots) != 0 {
+			t.Errorf("sequential VB.NET Do While / New With {} falsely triggered hotspot: %+v", r.ComplexityHotspots)
+		}
+		foundIdentical := false
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleIdenticalIfElseBranch {
+				foundIdentical = true
+			}
+		}
+		if !foundIdentical {
+			t.Errorf("expected identical_if_else_branch around VB.NET Do While + New With {}, got %+v", r.RedundancyPatterns)
+		}
+	})
+
+	// LP2-R1-6: PowerShell 0-param `return $true`/`$false`/`$null`/`$val`/`break`/`exit` must NOT trigger passthrough.
+	t.Run("powershell_var_and_stmt_not_passthrough", func(t *testing.T) {
+		psRepo := t.TempDir()
+		writeTestFile(t, psRepo, "ps/neg.ps1", `function _RetTrue() { return $true }
+function _RetFalse() { return $false }
+function _RetNull() { return $null }
+function _RetVar() { return $val }
+function _DoBreak() { break }
+function _DoContinue() { continue }
+function _DoExit() { exit }
+function _RealZero() { return Get-Date }
+function Invoke-Use {
+    _RetTrue; _RetFalse; _RetNull; _RetVar; _DoBreak; _DoContinue; _DoExit; _RealZero
+}
+`)
+		r, err := Analyze(psRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(ps neg): %v", err)
+		}
+		var wrappers []string
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				wrappers = append(wrappers, p.Summary)
+			}
+		}
+		if len(wrappers) != 1 || !strings.Contains(wrappers[0], "_RealZero") {
+			t.Errorf("expected only _RealZero passthrough wrapper, got %+v", wrappers)
+		}
+	})
+
+	// LP2-R1-7: Form B bare-literal negative controls, mixed Form A negative control, and Ruby Form B trailing modifier.
+	t.Run("redundant_bool_form_b_explicit_and_ruby_modifier", func(t *testing.T) {
+		bRepo := t.TempDir()
+		writeTestFile(t, bRepo, "r/bool.R", `neg_r <- function(c) {
+  if (c) { TRUE }
+  return(FALSE)
+}
+pos_r <- function(c) {
+  if (c) { return(TRUE) }
+  return(FALSE)
+}
+`)
+		writeTestFile(t, bRepo, "rs/bool.rs", `pub fn neg_form_b(c: bool) -> bool {
+    if c { true }
+    return false;
+}
+pub fn neg_mixed_a(c: bool) -> bool {
+    if c { return true; } else { false }
+}
+`)
+		writeTestFile(t, bRepo, "scala/Bool.scala", `object BoolNeg {
+  def negFormB(c: Boolean): Boolean = {
+    if (c) { true }
+    return false
+  }
+}
+`)
+		writeTestFile(t, bRepo, "rb/bool.rb", `def neg_bare_b(c)
+  if c
+    true
+  end
+  return false
+end
+
+def neg_mixed_a(c)
+  if c
+    return true
+  else
+    false
+  end
+end
+
+def neg_trailing_mod(c, other)
+  if c
+    return true
+  end
+  return false if other
+  true
+end
+
+def pos_explicit_b(c)
+  if c
+    return true
+  end
+  return false
+end
+`)
+		r, err := Analyze(bRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(bool forms): %v", err)
+		}
+		byPath := make(map[string]int)
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleRedundantBoolReturn {
+				byPath[p.Path]++
+			}
+		}
+		if byPath["r/bool.R"] != 1 || byPath["rb/bool.rb"] != 1 || byPath["rs/bool.rs"] != 0 || byPath["scala/Bool.scala"] != 0 {
+			t.Errorf("unexpected redundant_bool_return counts by path: %+v (all=%+v)", byPath, r.RedundancyPatterns)
+		}
+	})
+
+	// LP2-R1-8: Dart `if (_check(a, b)) { return realCheck(a, b); }` and `while (_step(a)) { return next(a); }` must NOT trigger passthrough.
+	t.Run("dart_control_call_not_passthrough", func(t *testing.T) {
+		dRepo := t.TempDir()
+		writeTestFile(t, dRepo, "dart/ctrl.dart", `int run(int a, int b) {
+  if (_check(a, b)) {
+    return realCheck(a, b);
+  }
+  while (_step(a)) {
+    return next(a);
+  }
+  return 0;
+}
+`)
+		r, err := Analyze(dRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(dart ctrl): %v", err)
+		}
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				t.Errorf("Dart control-condition call falsely flagged as passthrough: %+v", p)
+			}
+		}
+	})
+
+	// LP2-R1-9: Ruby setter `def foo=(v)` and endless `def self.ping = :ok` / `def valid?(x) = x > 0` across Detectors 2, 3, and 4.
+	t.Run("ruby_setter_and_endless_defs_all_detectors", func(t *testing.T) {
+		rbRepo := t.TempDir()
+		writeTestFile(t, rbRepo, "rb/modern.rb", `class Modern
+  def foo=(v)
+    @foo = v
+  end
+
+  def self.ping = :ok
+
+  def valid?(x) = x > 0
+
+  def deep_after_modern(a, b, c, d, e)
+    if a
+      if b
+        if c
+          if d
+            if e
+              return 1
+            end
+          end
+        end
+      end
+    end
+    0
+  end
+
+  private
+
+  def orphan_after_modern(x)
+    x + 1
+  end
+
+  def wrap_after_modern(a, b)
+    real_call(a, b)
+  end
+end
+`)
+		r, err := Analyze(rbRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(ruby modern): %v", err)
+		}
+		foundDeep := false
+		for _, h := range r.ComplexityHotspots {
+			if h.Symbol == "deep_after_modern" {
+				foundDeep = true
+			}
+			if h.Symbol == "ping" || h.Symbol == "valid" || h.Symbol == "foo" {
+				t.Errorf("Ruby setter/endless def falsely reported as hotspot: %+v", h)
+			}
+		}
+		if !foundDeep {
+			t.Errorf("expected deep_after_modern hotspot, got %+v", r.ComplexityHotspots)
+		}
+		foundOrphan := false
+		for _, u := range r.UnusedHelperCandidates {
+			if u.Symbol == "orphan_after_modern" {
+				foundOrphan = true
+			}
+		}
+		if !foundOrphan {
+			t.Errorf("expected orphan_after_modern unused helper after setter/endless defs, got %+v", r.UnusedHelperCandidates)
+		}
+		foundWrap := false
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper && strings.Contains(p.Summary, "wrap_after_modern") {
+				foundWrap = true
+			}
+		}
+		if !foundWrap {
+			t.Errorf("expected wrap_after_modern passthrough after setter/endless defs, got %+v", r.RedundancyPatterns)
+		}
+	})
+
+	// LP2-R1-10: Type containers and annotations must NOT swallow inner methods in `matchBraceFuncHeader`.
+	t.Run("brace_func_header_containers_and_annotations", func(t *testing.T) {
+		cRepo := t.TempDir()
+		deepBody := "if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } } return 0;"
+		writeTestFile(t, cRepo, "scala/App.scala", "final class App(x: Int) {\n  def deepScala(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean): Int = {\n    "+deepBody+"\n  }\n}\nobject HelperObj {\n  def deepObj(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean): Int = {\n    "+deepBody+"\n  }\n}\n")
+		writeTestFile(t, cRepo, "kt/Data.kt", "data class Payload(val x: Int) {\n  fun deepKotlin(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean): Int {\n    "+deepBody+"\n  }\n}\n")
+		writeTestFile(t, cRepo, "java/Svc.java", "@SuppressWarnings(\"all\")\npublic class Svc {\n  public int deepJava(boolean a, boolean b, boolean c, boolean d, boolean e) {\n    "+deepBody+"\n  }\n}\n")
+		writeTestFile(t, cRepo, "cs/Api.cs", "[Route(\"api\")]\npublic class Api {\n  public int DeepCSharp(bool a, bool b, bool c, bool d, bool e) {\n    "+deepBody+"\n  }\n}\n")
+		writeTestFile(t, cRepo, "c/make.c", "struct Foo* deep_c_maker(int a, int b, int c, int d, int e) {\n  if (a) { if (b) { if (c) { if (d) { if (e) { return 0; } } } } }\n  return 0;\n}\n")
+
+		r, err := Analyze(cRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(containers): %v", err)
+		}
+		got := make(map[string]bool)
+		for _, h := range r.ComplexityHotspots {
+			got[h.Symbol] = true
+		}
+		for _, want := range []string{"deepScala", "deepObj", "deepKotlin", "deepJava", "DeepCSharp", "deep_c_maker"} {
+			if !got[want] {
+				t.Errorf("expected inner method hotspot %q, got %+v", want, r.ComplexityHotspots)
+			}
+		}
+		for _, bad := range []string{"App", "Payload", "SuppressWarnings", "Route", "Svc", "Api"} {
+			if got[bad] {
+				t.Errorf("container/annotation %q falsely reported as hotspot: %+v", bad, r.ComplexityHotspots)
+			}
+		}
+	})
+
+	// LP2-R1-11: PowerShell `-Filter` flag arguments must NOT be parsed as `filter` declarations.
+	t.Run("powershell_filter_flag_not_decl", func(t *testing.T) {
+		psRepo := t.TempDir()
+		writeTestFile(t, psRepo, "ps/cmd.ps1", `Get-ChildItem -Filter _temp.txt
+Get-ChildItem -Filter src | ForEach-Object {
+    if ($_) {
+        if ($_) {
+            if ($_) {
+                if ($_) {
+                    if ($_) { Write-Output $_ }
+                }
+            }
+        }
+    }
+}
+`)
+		r, err := Analyze(psRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(ps filter flag): %v", err)
+		}
+		if len(r.UnusedHelperCandidates) != 0 {
+			t.Errorf("PowerShell -Filter flag falsely flagged unused helper: %+v", r.UnusedHelperCandidates)
+		}
+		if len(r.ComplexityHotspots) != 0 {
+			t.Errorf("PowerShell -Filter flag falsely matched function hotspot: %+v", r.ComplexityHotspots)
+		}
+		if len(r.RedundancyPatterns) != 0 {
+			t.Errorf("PowerShell -Filter flag falsely matched redundancy: %+v", r.RedundancyPatterns)
+		}
+	})
+
+	// LP2-R1-12: Scala curried / multi-parameter-list methods must NOT trigger passthrough, while tuple return DOES.
+	t.Run("scala_curried_vs_tuple_passthrough", func(t *testing.T) {
+		sRepo := t.TempDir()
+		writeTestFile(t, sRepo, "scala/Wrap.scala", `class Wrap {
+  private def wrapCurried(a: Int)(b: Int) = { real(a) }
+  private def wrapImplicit(a: Int)(implicit ctx: Ctx) = { real(a) }
+  private def wrapTuple(a: Int): (Int, Int) = { real(a) }
+  def use(x: Int)(implicit ctx: Ctx) = {
+    wrapCurried(x)(1)
+    wrapImplicit(x)
+    wrapTuple(x)
+  }
+}
+`)
+		r, err := Analyze(sRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(scala curried): %v", err)
+		}
+		var wrappers []string
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				wrappers = append(wrappers, p.Summary)
+			}
+		}
+		if len(wrappers) != 1 || !strings.Contains(wrappers[0], "wrapTuple") {
+			t.Errorf("expected only wrapTuple passthrough wrapper, got %+v", wrappers)
+		}
+	})
+
+	// Sec Nit 1: Defensive bounds in `hasPrecedingDirective`.
+	t.Run("has_preceding_directive_bounds", func(t *testing.T) {
+		if hasPrecedingDirective(nil, 5, "@override") {
+			t.Errorf("expected false on nil lines")
+		}
+		if hasPrecedingDirective([]string{"@override"}, 1, "@override") {
+			t.Errorf("expected false on declLine <= 1")
+		}
+		if !hasPrecedingDirective([]string{"@override", "void f() {}"}, 100, "@override") {
+			t.Errorf("expected clamped lookback to find directive without panic")
+		}
+	})
 }
