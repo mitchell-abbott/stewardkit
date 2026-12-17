@@ -1350,6 +1350,66 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("LP1_R5_sec_comments", func(t *testing.T) {
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			// LP1-R5-1: dockerfile.* / dockerfile_helper must not be misclassified as CommentHash.
+			{"r5_1_c_define", "src/dockerfile.c", `#define RUN(x) system(x)`},
+			{"r5_1_go_dir", "pkg/dockerfile.go", `//go:generate chmod 0777 /tmp/x`},
+			{"r5_1_php_attr", "src/dockerfile.php", `#[Attr] shell_exec($cmd);`},
+			{"r5_1_tpl_hash", "charts/app/templates/Dockerfile.tpl", `# {{ lookup "v1" "Secret" "ns" "k" }}`},
+			{"r5_1_helm_yaml", "charts/app/templates/Dockerfile.yaml", `# {{ lookup "v1" "Secret" "ns" "k" }}`},
+			{"r5_1_yaml_jinja", "deploy/Dockerfile.yaml", `# {% set x = eval(payload) %}`},
+			{"r5_1_erb_eval", "views/Dockerfile.erb", `# eval(x)`},
+			{"r5_1_jinja_eval", "tmpl/Dockerfile.jinja2", `# eval(x)`},
+			{"r5_1_prod_eval", "Dockerfile.prod", `# eval(x)`},
+			{"r5_1_helper_eval", "scripts/dockerfile_helper", `# eval(x)`},
+			// LP1-R5-2: HTML5 script/RAWTEXT/RCDATA end-tag breakout & XML CDATA ]]> fail-closed.
+			{"r5_2_script", "web/a.html", `<!-- </script><script>eval(x)</script> -->`},
+			{"r5_2_script_uncl", "web/a.html", `<!-- </script><script>eval(x)</script>`},
+			{"r5_2_script_case", "web/a.html", `<!-- </ScRiPt><script>eval(x)</script> -->`},
+			{"r5_2_script_attr", "web/a.html", `<!-- </script foo=">"><script>eval(x)</script> -->`},
+			{"r5_2_style", "web/a.html", `<!-- </style><script>eval(x)</script> -->`},
+			{"r5_2_textarea", "web/a.html", `<!-- </textarea><img src=x onerror=eval(x)> -->`},
+			{"r5_2_vue_style", "src/A.vue", `<!-- </style> {eval(x)} -->`},
+			{"r5_2_xml_cdata", "res/a.xml", `<!-- ]]> eval(x) -->`},
+			{"r5_2_title", "web/a.html", `<!-- </title><script>eval(x)</script> -->`},
+			{"r5_2_xmp", "web/a.html", `<!-- </xmp><script>eval(x)</script> -->`},
+			{"r5_2_iframe", "web/a.html", `<!-- </iframe><script>eval(x)</script> -->`},
+			{"r5_2_noembed", "web/a.html", `<!-- </noembed><script>eval(x)</script> -->`},
+			{"r5_2_noframes", "web/a.html", `<!-- </noframes><script>eval(x)</script> -->`},
+			{"r5_2_noscript", "web/a.html", `<!-- </noscript><script>eval(x)</script> -->`},
+			// Go //export\t directive.
+			{"r5_go_export_tab", "src/a.go", "//export\tRunCmd // exec.Command(\"sh\")"},
+		}
+		for _, tc := range secPos {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
+				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// Negative controls: genuine comments remain suppressed.
+		secNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"r5_1_dockerfile", "Dockerfile", `# eval(x)`},
+			{"r5_1_sub_docker", "docker/Dockerfile", `# eval(x)`},
+			{"r5_2_script_neg", "web/a.html", `<!-- <script src="app.js"></script> -->`},
+			{"r5_2_eval_neg", "web/a.html", `<!-- eval(x) -->`},
+			{"r5_2_bang_neg", "web/a.html", `<!-- eval(x) --!>`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+	})
 }
 
 func TestSanitizeTerminalTextAndReDoSHardening(t *testing.T) {

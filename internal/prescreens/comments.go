@@ -39,7 +39,7 @@ const (
 	CommentSQLDash
 	// CommentTemplateBraces fails closed on `#` lines containing Go `text/template` (`{{`) or Jinja2 (`{%`) directives.
 	CommentTemplateBraces
-	// CommentGoDirective fails closed on Go compiler (`//go:`, `//export `) and cgo (`#cgo`) directives.
+	// CommentGoDirective fails closed on Go compiler (`//go:`, `//export `, `//export\t`) and cgo (`#cgo`) directives.
 	CommentGoDirective
 )
 
@@ -278,26 +278,24 @@ func init() {
 }
 
 // CommentSyntaxForPath returns the language-scoped CommentSyntax for relPath.
-// Empty paths and unrecognized or extensionless paths fail closed with 0 so
+// Recognized file extensions take precedence over extensionless filenames, and
+// empty, directory, or unrecognized/extensionless paths fail closed with 0 so
 // no comment stripping occurs for files with unknown comment syntax.
 func CommentSyntaxForPath(relPath string) CommentSyntax {
 	norm := strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")
-	if norm == "" {
+	if norm == "" || strings.HasSuffix(norm, "/") {
 		return 0
 	}
 	base := strings.ToLower(path.Base(norm))
-	if strings.HasPrefix(base, "dockerfile") {
-		return CommentHash
-	}
-	switch base {
-	case "makefile", "gnumakefile", "gemfile", "rakefile", "cpanfile":
-		return CommentHash
-	case "description":
+	if ext := path.Ext(base); ext != "" {
+		if syntax, ok := extToCommentSyntax[ext]; ok {
+			return syntax
+		}
 		return 0
 	}
-	ext := path.Ext(base)
-	if syntax, ok := extToCommentSyntax[ext]; ok {
-		return syntax
+	switch base {
+	case "dockerfile", "makefile", "gnumakefile", "gemfile", "rakefile", "cpanfile":
+		return CommentHash
 	}
 	return 0
 }
@@ -418,15 +416,16 @@ func indexEmbeddedLineBreak(s string) (idx, width int) {
 // findHTMLCommentCloseOrLineBreak locates the earliest HTML5 comment closer
 // (`<!-->`, `<!--->`, `-->`, or `--!>`) or embedded line-break sequence in s
 // (the slice immediately after `<!--`) in strictly O(len(s)) time and zero
-// heap allocations. It returns the byte offset immediately after the closer
-// or line break (with isLineBreak reporting which matched), or (-1, false)
-// if neither is present.
-func findHTMLCommentCloseOrLineBreak(s string) (end int, isLineBreak bool) {
+// heap allocations. It returns the byte offset where the closer or line break
+// starts (closeStart), the byte offset immediately after it (afterClose), and
+// whether a line break matched (isLineBreak), or (-1, -1, false) if neither is
+// present.
+func findHTMLCommentCloseOrLineBreak(s string) (closeStart, afterClose int, isLineBreak bool) {
 	if strings.HasPrefix(s, ">") {
-		return 1, false
+		return 0, 1, false
 	}
 	if strings.HasPrefix(s, "->") {
-		return 2, false
+		return 0, 2, false
 	}
 	for i := 0; i < len(s); i++ {
 		b := s[i]
@@ -435,18 +434,130 @@ func findHTMLCommentCloseOrLineBreak(s string) (end int, isLineBreak bool) {
 		}
 		if b == '-' {
 			if strings.HasPrefix(s[i:], "-->") {
-				return i + 3, false
+				return i, i + 3, false
 			}
 			if strings.HasPrefix(s[i:], "--!>") {
-				return i + 4, false
+				return i, i + 4, false
 			}
 			continue
 		}
 		if w := leadingLineBreakWidth(s[i:]); w > 0 {
-			return i + w, true
+			return i, i + w, true
 		}
 	}
-	return -1, false
+	return -1, -1, false
+}
+
+func isHTMLTagNameTerminator(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\f', '\r', '/', '>':
+		return true
+	}
+	return false
+}
+
+func hasASCIICaseInsensitiveTagPrefix(s, tag string) bool {
+	n := len(tag)
+	if len(s) <= n || !isHTMLTagNameTerminator(s[n]) {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != tag[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// matchHTMLRawTextEndTagName reports the byte length of a leading HTML5
+// script/RAWTEXT/RCDATA end-tag name (case-insensitive ASCII) in s when
+// immediately followed by an HTML tag-name terminator byte, or 0 otherwise.
+// Runs in O(1) time with zero heap allocations.
+func matchHTMLRawTextEndTagName(s string) int {
+	if len(s) < 4 {
+		return 0
+	}
+	first := s[0]
+	if first >= 'A' && first <= 'Z' {
+		first += 'a' - 'A'
+	}
+	switch first {
+	case 's':
+		if hasASCIICaseInsensitiveTagPrefix(s, "script") {
+			return 6
+		}
+		if hasASCIICaseInsensitiveTagPrefix(s, "style") {
+			return 5
+		}
+	case 't':
+		if hasASCIICaseInsensitiveTagPrefix(s, "textarea") {
+			return 8
+		}
+		if hasASCIICaseInsensitiveTagPrefix(s, "title") {
+			return 5
+		}
+	case 'x':
+		if hasASCIICaseInsensitiveTagPrefix(s, "xmp") {
+			return 3
+		}
+	case 'i':
+		if hasASCIICaseInsensitiveTagPrefix(s, "iframe") {
+			return 6
+		}
+	case 'n':
+		if hasASCIICaseInsensitiveTagPrefix(s, "noembed") {
+			return 7
+		}
+		if hasASCIICaseInsensitiveTagPrefix(s, "noframes") {
+			return 8
+		}
+		if hasASCIICaseInsensitiveTagPrefix(s, "noscript") {
+			return 8
+		}
+	}
+	return 0
+}
+
+// hasHTMLRawTextEndTagBreakout reports whether an HTML comment body contains an
+// HTML5 script/RAWTEXT/RCDATA end-tag sequence (`</script`, `</style`,
+// `</textarea`, `</title`, `</xmp`, `</iframe`, `</noembed`, `</noframes`,
+// `</noscript` followed by an HTML tag-name terminator) with additional markup
+// or non-whitespace payload following it on the same line. Runs in strictly
+// O(len(body)) time with zero heap allocations.
+func hasHTMLRawTextEndTagBreakout(body string) bool {
+	for i := 0; i < len(body); {
+		rel := strings.IndexByte(body[i:], '<')
+		if rel < 0 {
+			return false
+		}
+		i += rel
+		if i+2 < len(body) && body[i+1] == '/' {
+			if tagLen := matchHTMLRawTextEndTagName(body[i+2:]); tagLen > 0 {
+				afterName := i + 2 + tagLen
+				if strings.IndexByte(body[afterName:], '<') >= 0 {
+					return true
+				}
+				gt := strings.IndexByte(body[afterName:], '>')
+				if gt < 0 {
+					return false
+				}
+				for j := afterName + gt + 1; j < len(body); j++ {
+					switch body[j] {
+					case ' ', '\t', '\r', '\n', '\f':
+					default:
+						return true
+					}
+				}
+				return false
+			}
+		}
+		i++
+	}
+	return false
 }
 
 // hasJavaCommentUnicodeEscape reports whether s contains a JLS §3.3 Unicode
@@ -590,7 +701,7 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 			if syntax&CommentTemplateBraces != 0 && (strings.Contains(seg, "{{") || strings.Contains(seg, "{%")) {
 				return rem, false
 			}
-			if syntax&CommentGoDirective != 0 && (strings.HasPrefix(rem, "//go:") || strings.HasPrefix(rem, "//export ") || strings.Contains(seg, "#cgo")) {
+			if syntax&CommentGoDirective != 0 && (strings.HasPrefix(rem, "//go:") || strings.HasPrefix(rem, "//export ") || strings.HasPrefix(rem, "//export\t") || strings.Contains(seg, "#cgo")) {
 				return rem, false
 			}
 			if syntax&CommentJavaUnicode != 0 && hasJavaCommentUnicodeEscape(seg, false) {
@@ -666,11 +777,19 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 			continue
 		}
 		if syntax&CommentHTMLBlock != 0 && strings.HasPrefix(rem, "<!--") {
-			end, isBreak := findHTMLCommentCloseOrLineBreak(rem[4:])
-			if end < 0 {
+			rest := rem[4:]
+			closeStart, afterClose, isBreak := findHTMLCommentCloseOrLineBreak(rest)
+			body := rest
+			if closeStart >= 0 {
+				body = rest[:closeStart]
+			}
+			if hasHTMLRawTextEndTagBreakout(body) || strings.Contains(body, "]]>") {
+				return rem, false
+			}
+			if afterClose < 0 {
 				return "", true
 			}
-			rem = rem[4+end:]
+			rem = rest[afterClose:]
 			atLineStart = isBreak
 			continue
 		}
