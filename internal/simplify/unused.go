@@ -368,19 +368,48 @@ func extractModifierPrivateHelpers(relPath string, lang langID, tokens []token) 
 		if nameTok.text == "func" || nameTok.text == "fun" || nameTok.text == "function" || nameTok.text == "class" || nameTok.text == "struct" {
 			continue
 		}
-		// Verify a `{` follows the matching `)` before `;` so it's a method definition.
+		// Verify a `{` follows the matching `)` before `;` / `}` / `=` / `=>` / another declaration.
 		closeParen := findMatchingParen(tokens, foundParen, min(foundParen+64, n))
 		if closeParen < 0 {
 			continue
 		}
 		hasBody := false
+		locParen := 0
+	modBodyScan:
 		for k := closeParen + 1; k < min(closeParen+16, n); k++ {
-			if tokens[k].text == "{" {
+			t := tokens[k].text
+			if t == "(" {
+				locParen++
+				continue
+			}
+			if t == ")" {
+				if locParen == 0 {
+					break
+				}
+				locParen--
+				continue
+			}
+			if locParen != 0 {
+				continue
+			}
+			if t == "{" {
 				hasBody = true
 				break
 			}
-			if tokens[k].text == ";" {
+			if t == ";" || t == "}" || t == "=" || t == "=>" {
 				break
+			}
+			if tokens[k].kind == tokIdent {
+				switch t {
+				case "private", "public", "protected", "internal", "fileprivate",
+					"class", "struct", "interface", "enum", "record",
+					"fun", "func", "function", "protocol", "actor", "extension":
+					break modBodyScan
+				case "object":
+					if lang != langPHP {
+						break modBodyScan
+					}
+				}
 			}
 		}
 		if !hasBody {
@@ -458,12 +487,28 @@ func extractCCppPrivateHelpers(relPath string, tokens []token) []privateHelperDe
 			continue
 		}
 		hasBody := false
+		locParen := 0
 		for k := closeParen + 1; k < min(closeParen+16, n); k++ {
-			if tokens[k].text == "{" {
+			t := tokens[k].text
+			if t == "(" {
+				locParen++
+				continue
+			}
+			if t == ")" {
+				if locParen == 0 {
+					break
+				}
+				locParen--
+				continue
+			}
+			if locParen != 0 {
+				continue
+			}
+			if t == "{" {
 				hasBody = true
 				break
 			}
-			if tokens[k].text == ";" {
+			if t == ";" || t == "}" || t == "=" {
 				break
 			}
 		}
@@ -904,14 +949,15 @@ func extractPerlPrivateHelpers(relPath string, tokens []token) []privateHelperDe
 		if tokens[i+1].kind != tokIdent || !strings.HasPrefix(tokens[i+1].text, "_") {
 			continue
 		}
-		// Confirm a `{` follows before `;` (skip forward declarations `sub _foo;`).
+		// Confirm a `{` follows before `;`, `}`, or another `sub` (skip forward declarations `sub _foo;` or block-final `sub _fwd }`).
 		hasBody := false
 		for k := i + 2; k < min(i+32, n); k++ {
-			if tokens[k].text == "{" {
+			t := tokens[k].text
+			if t == "{" {
 				hasBody = true
 				break
 			}
-			if tokens[k].text == ";" {
+			if t == ";" || t == "}" || (tokens[k].kind == tokIdent && t == "sub") {
 				break
 			}
 		}

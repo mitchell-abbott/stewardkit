@@ -2145,4 +2145,195 @@ Get-ChildItem -Filter src | ForEach-Object {
 			t.Errorf("expected clamped lookback to find directive without panic")
 		}
 	})
+
+	// LP2-R2-1: Per-language Step 3 container keywords, C#/Swift generic `where` clauses,
+	// `object` return types, methods named `record`/`union`, C++ trailing return types, and
+	// continued container rejection (`alignas(16) struct Foo`, primary constructors, records).
+	t.Run("step3_header_object_where_trailing_and_names", func(t *testing.T) {
+		rRepo := t.TempDir()
+		deepBody := "if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } } return 0;"
+		deepNullBody := "if (a) { if (b) { if (c) { if (d) { if (e) { return default; } } } } } return default;"
+		writeTestFile(t, rRepo, "cs/Methods.cs", "public class Svc(ILogger log) {\n"+
+			"  public object DeepObj(bool a, bool b, bool c, bool d, bool e) { "+deepBody+" }\n"+
+			"  public Task<object> DeepTaskObj(bool a, bool b, bool c, bool d, bool e) { "+deepNullBody+" }\n"+
+			"  public T FindClass<T>(bool a, bool b, bool c, bool d, bool e) where T : class { "+deepNullBody+" }\n"+
+			"  public T FindStruct<T>(bool a, bool b, bool c, bool d, bool e) where T : struct { "+deepNullBody+" }\n"+
+			"  public T FindNew<T>(bool a, bool b, bool c, bool d, bool e) where T : class, new() { "+deepNullBody+" }\n"+
+			"}\n"+
+			"public record Bar(int x) {\n"+
+			"  public int DeepInRec(bool a, bool b, bool c, bool d, bool e) { "+deepBody+" }\n"+
+			"}\n")
+		writeTestFile(t, rRepo, "ts/Methods.ts", "export class TsSvc {\n"+
+			"  deepObj(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean): object { "+deepBody+" }\n"+
+			"  deepPromObj(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean): Promise<object> { "+deepBody+" }\n"+
+			"  record(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean): number { "+deepBody+" }\n"+
+			"  union(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean): number { "+deepBody+" }\n"+
+			"}\n")
+		writeTestFile(t, rRepo, "java/Names.java", "public record JRec(int x) {\n"+
+			"  public int record(boolean a, boolean b, boolean c, boolean d, boolean e) { "+deepBody+" }\n"+
+			"  public int union(boolean a, boolean b, boolean c, boolean d, boolean e) { "+deepBody+" }\n"+
+			"}\n")
+		writeTestFile(t, rRepo, "cpp/Names.cpp", "alignas(16) struct Foo {\n"+
+			"  int record(int a, int b, int c, int d, int e) { "+deepBody+" }\n"+
+			"  auto make(int a, int b, int c, int d, int e) -> struct Foo* {\n"+
+			"    if (a) { if (b) { if (c) { if (d) { if (e) { return nullptr; } } } } }\n"+
+			"    return nullptr;\n"+
+			"  }\n"+
+			"};\n")
+
+		rep, err := Analyze(rRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(step3_header): %v", err)
+		}
+		got := make(map[string]int)
+		for _, h := range rep.ComplexityHotspots {
+			got[h.Path+":"+h.Symbol]++
+		}
+		wants := []string{
+			"cs/Methods.cs:DeepObj",
+			"cs/Methods.cs:DeepTaskObj",
+			"cs/Methods.cs:FindClass",
+			"cs/Methods.cs:FindStruct",
+			"cs/Methods.cs:FindNew",
+			"cs/Methods.cs:DeepInRec",
+			"ts/Methods.ts:deepObj",
+			"ts/Methods.ts:deepPromObj",
+			"ts/Methods.ts:record",
+			"ts/Methods.ts:union",
+			"java/Names.java:record",
+			"java/Names.java:union",
+			"cpp/Names.cpp:record",
+			"cpp/Names.cpp:make",
+		}
+		for _, w := range wants {
+			if got[w] != 1 {
+				t.Errorf("expected hotspot %q once, got %d (all=%+v)", w, got[w], rep.ComplexityHotspots)
+			}
+		}
+		for _, bad := range []string{
+			"cs/Methods.cs:Svc",
+			"cs/Methods.cs:Bar",
+			"cs/Methods.cs:new",
+			"java/Names.java:JRec",
+			"cpp/Names.cpp:alignas",
+			"cpp/Names.cpp:Foo",
+		} {
+			if got[bad] != 0 {
+				t.Errorf("container/constraint %q falsely reported as hotspot: %+v", bad, rep.ComplexityHotspots)
+			}
+		}
+	})
+
+	// LP2-R2-2: Expression-bodied and bodyless declarations must not bleed into a subsequent
+	// braced block in Detector 4 (passthrough) or Detector 3 (unused helpers), while valid
+	// signatures like Go `func(int) int` return types remain detected.
+	t.Run("passthrough_and_unused_brace_boundaries", func(t *testing.T) {
+		pRepo := t.TempDir()
+		writeTestFile(t, pRepo, "scala/Expr.scala", `class Expr {
+  private def first(a: Int): Int = a + 1
+  private def second(a: Int): Int = { real(a) }
+  private def third(a: Int) = items.map { real(a) }
+  private def fourth(a: Int): Int = { other(a) }
+  def use(x: Int) = { first(x); second(x); third(x); fourth(x) }
+}
+`)
+		writeTestFile(t, pRepo, "kt/Expr.kt", `class Expr {
+  private fun first(a: Int) = a + 1
+  private fun second(a: Int): Int { return real(a) }
+  private fun third(a: Int) = run { real(a) }
+  fun use(x: Int) { first(x); second(x); third(x) }
+}
+`)
+		writeTestFile(t, pRepo, "r/expr.R", `._first <- function(a) a + 1
+._second <- function(a) { real(a) }
+._third <- function(a) if (a > 0) { real(a) }
+._fourth <- function(a) { other(a) }
+run <- function(x) { ._first(x); ._second(x); ._third(x); ._fourth(x) }
+`)
+		writeTestFile(t, pRepo, "cs/Expr.cs", `public class Expr {
+  private Action Wrap(int a) => () => { Real(a); };
+  public void Use(int x) { Wrap(x); }
+}
+`)
+		writeTestFile(t, pRepo, "go/expr.go", `package p
+func helper(a int) int
+func other(a int) int { return real(a) }
+func wrapFn(a int) func(int) int { return realFn(a) }
+func Use(x int) { _ = helper(x); _ = other(x); _ = wrapFn(x) }
+`)
+		writeTestFile(t, pRepo, "ts/expr.ts", `function wrap(a: string): string
+function other(a: string): string { return real(a) }
+export function use(x: string) { return wrap(x) + other(x) }
+`)
+		writeTestFile(t, pRepo, "perl/fwd.pl", `sub run { sub _fwd }
+sub _real { return 1; }
+print _real();
+`)
+
+		rep, err := Analyze(pRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(brace_boundaries): %v", err)
+		}
+		gotWrap := make(map[string]bool)
+		for _, p := range rep.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				gotWrap[p.Path+":"+p.Summary] = true
+			}
+		}
+		badSummaries := []struct {
+			path string
+			name string
+		}{
+			{"scala/Expr.scala", `"first"`},
+			{"scala/Expr.scala", `"third"`},
+			{"kt/Expr.kt", `"first"`},
+			{"kt/Expr.kt", `"third"`},
+			{"r/expr.R", `"._first"`},
+			{"r/expr.R", `"._third"`},
+			{"cs/Expr.cs", `"Wrap"`},
+			{"go/expr.go", `"helper"`},
+			{"ts/expr.ts", `"wrap"`},
+		}
+		for _, bad := range badSummaries {
+			for k := range gotWrap {
+				if strings.HasPrefix(k, bad.path+":") && strings.Contains(k, bad.name) {
+					t.Errorf("false-positive passthrough wrapper %s in %s: %s", bad.name, bad.path, k)
+				}
+			}
+		}
+		foundGoWrapFn := false
+		for k := range gotWrap {
+			if strings.HasPrefix(k, "go/expr.go:") && strings.Contains(k, `"wrapFn"`) {
+				foundGoWrapFn = true
+			}
+		}
+		if !foundGoWrapFn {
+			t.Errorf("expected Go positive control wrapFn(a int) func(int) int to be detected, got %+v", rep.RedundancyPatterns)
+		}
+		for _, u := range rep.UnusedHelperCandidates {
+			if u.Path == "perl/fwd.pl" && u.Symbol == "_fwd" {
+				t.Errorf("Perl block-final forward declaration _fwd falsely flagged as unused: %+v", u)
+			}
+		}
+	})
+
+	// Perf R2 Nit 1: mapHasLowerASCII and lookupLowerASCII return false with 0 allocs on len > 32.
+	t.Run("lower_ascii_lookup_long_ident_zero_allocs", func(t *testing.T) {
+		longIdent := "VERY_LONG_IDENTIFIER_EXCEEDING_THIRTY_TWO_BYTES_LIMIT"
+		if mapHasLowerASCII(nonFuncHeaderKeywords, longIdent) {
+			t.Errorf("expected mapHasLowerASCII to return false for len > 32")
+		}
+		if v, ok := lookupLowerASCII(vbKeywordKinds, longIdent); ok || v != vbTokOther {
+			t.Errorf("expected lookupLowerASCII to return (0, false) for len > 32, got (%v, %v)", v, ok)
+		}
+		a1 := testing.AllocsPerRun(50, func() {
+			_ = mapHasLowerASCII(nonFuncHeaderKeywords, longIdent)
+		})
+		a2 := testing.AllocsPerRun(50, func() {
+			_, _ = lookupLowerASCII(vbKeywordKinds, longIdent)
+		})
+		if a1 != 0 || a2 != 0 {
+			t.Errorf("expected 0 allocs for >32-byte identifiers, got mapHas=%v lookup=%v", a1, a2)
+		}
+	})
 }

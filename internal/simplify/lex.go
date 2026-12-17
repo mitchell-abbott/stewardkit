@@ -267,23 +267,29 @@ func equalFoldASCIIAny(s string, lowerTargets ...string) bool {
 	return false
 }
 
-// mapHasLowerASCII looks up ASCII-lowercased s in m using a stack buffer (0 allocs for len(s) <= 32).
+// mapHasLowerASCII looks up ASCII-lowercased s in m using a fixed 32-byte stack buffer
+// with zero heap allocations. Strictly for static ASCII keyword maps where every key has
+// len(key) <= 32; any input with len(s) > 32 immediately returns false.
 func mapHasLowerASCII(m map[string]bool, s string) bool {
 	var buf [32]byte
-	if n := asciiLowerInto(s, buf[:]); n >= 0 {
-		return m[string(buf[:n])]
+	n := asciiLowerInto(s, buf[:])
+	if n < 0 {
+		return false
 	}
-	return m[strings.ToLower(s)]
+	return m[string(buf[:n])]
 }
 
-// lookupLowerASCII looks up ASCII-lowercased s in m using a stack buffer (0 allocs for len(s) <= 32).
+// lookupLowerASCII looks up ASCII-lowercased s in m using a fixed 32-byte stack buffer
+// with zero heap allocations. Strictly for static ASCII keyword maps where every key has
+// len(key) <= 32; any input with len(s) > 32 immediately returns (zero, false).
 func lookupLowerASCII[V any](m map[string]V, s string) (V, bool) {
 	var buf [32]byte
-	if n := asciiLowerInto(s, buf[:]); n >= 0 {
-		v, ok := m[string(buf[:n])]
-		return v, ok
+	n := asciiLowerInto(s, buf[:])
+	if n < 0 {
+		var zero V
+		return zero, false
 	}
-	v, ok := m[strings.ToLower(s)]
+	v, ok := m[string(buf[:n])]
 	return v, ok
 }
 

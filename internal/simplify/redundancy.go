@@ -972,43 +972,9 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, b
 			continue
 		}
 
-		// Locate function body `{`.
-		openBrace := -1
-		if lang == langDart {
-			k := closeParen + 1
-			if k < n && (tokens[k].text == "async" || tokens[k].text == "sync") {
-				k++
-				if k < n && tokens[k].text == "*" {
-					k++
-				}
-			}
-			if k < n && tokens[k].text == "{" {
-				openBrace = k
-			}
-		} else {
-			locParen := 0
-			for k := closeParen + 1; k < min(closeParen+24, n); k++ {
-				t := tokens[k].text
-				if t == "(" {
-					locParen++
-					continue
-				}
-				if t == ")" {
-					if locParen == 0 {
-						break
-					}
-					locParen--
-					continue
-				}
-				if t == "{" && locParen == 0 {
-					openBrace = k
-					break
-				}
-				if t == ";" || t == "}" {
-					break
-				}
-			}
-		}
+		// Locate function body `{` using language-specific boundary rules so bodyless or
+		// expression-bodied declarations never bleed into a subsequent braced block.
+		openBrace := locatePassthroughBodyBrace(lang, tokens, closeParen, parenMatch)
 		if openBrace < 0 {
 			continue
 		}
@@ -1038,6 +1004,174 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, b
 		})
 	}
 	return out
+}
+
+// locatePassthroughBodyBrace finds the opening `{` of a braced function body immediately
+// following closeParen according to per-language header syntax, returning -1 if the
+// declaration is bodyless, expression-bodied, or hits another declaration boundary first.
+func locatePassthroughBodyBrace(lang langID, tokens []token, closeParen int, parenMatch []int) int {
+	n := len(tokens)
+	switch lang {
+	case langDart:
+		k := closeParen + 1
+		if k < n && (tokens[k].text == "async" || tokens[k].text == "sync") {
+			k++
+			if k < n && tokens[k].text == "*" {
+				k++
+			}
+		}
+		if k < n && tokens[k].text == "{" {
+			return k
+		}
+		return -1
+	case langR, langPowerShell:
+		if closeParen+1 < n && tokens[closeParen+1].text == "{" {
+			return closeParen + 1
+		}
+		return -1
+	case langScala:
+		locParen, locBracket := 0, 0
+		for k := closeParen + 1; k < min(closeParen+24, n); k++ {
+			tok := tokens[k]
+			t := tok.text
+			switch t {
+			case "(":
+				locParen++
+				continue
+			case ")":
+				if locParen == 0 {
+					return -1
+				}
+				locParen--
+				continue
+			case "[":
+				locBracket++
+				continue
+			case "]":
+				if locBracket == 0 {
+					return -1
+				}
+				locBracket--
+				continue
+			}
+			if locParen != 0 || locBracket != 0 {
+				continue
+			}
+			if t == "{" {
+				return k
+			}
+			if t == "=" {
+				if k+1 < n && tokens[k+1].text == "{" {
+					return k + 1
+				}
+				return -1
+			}
+			if t == ";" || t == "}" {
+				return -1
+			}
+			if tok.kind == tokIdent {
+				switch t {
+				case "def", "private", "protected", "override", "class", "object", "trait", "val", "var", "type":
+					return -1
+				}
+			}
+		}
+		return -1
+	default:
+		locParen, locAngle := 0, 0
+		for k := closeParen + 1; k < min(closeParen+24, n); k++ {
+			tok := tokens[k]
+			t := tok.text
+			switch t {
+			case "(":
+				locParen++
+				continue
+			case ")":
+				if locParen == 0 {
+					return -1
+				}
+				locParen--
+				continue
+			case "<":
+				if locParen == 0 {
+					locAngle++
+					continue
+				}
+			case ">":
+				if locParen == 0 && locAngle > 0 {
+					locAngle--
+					continue
+				}
+			}
+			if locParen != 0 || locAngle != 0 {
+				continue
+			}
+			if t == "{" {
+				return k
+			}
+			if t == ";" || t == "}" || t == "=" {
+				return -1
+			}
+			if t == "=>" && (lang == langCSharp || lang == langJava || lang == langPHP) {
+				return -1
+			}
+			if tok.kind == tokIdent && isPassthroughHeaderStopKeyword(lang, tokens, k, closeParen, parenMatch) {
+				return -1
+			}
+		}
+		return -1
+	}
+}
+
+func isPassthroughHeaderStopKeyword(lang langID, tokens []token, k, closeParen int, parenMatch []int) bool {
+	n := len(tokens)
+	t := tokens[k].text
+	switch lang {
+	case langGo:
+		if t == "type" || t == "var" || t == "const" {
+			return true
+		}
+		if t == "func" {
+			if k+1 < n && tokens[k+1].kind == tokIdent {
+				return true
+			}
+			// Also stop on a new-line receiver method `func (r *T) name(`, while allowing `func(int) int`.
+			if tokens[k].line > tokens[closeParen].line && k+1 < n && tokens[k+1].text == "(" {
+				cp := parenMatch[k+1]
+				if cp > k+1 && cp+2 < n && tokens[cp+1].kind == tokIdent && tokens[cp+1].text != "func" && tokens[cp+2].text == "(" {
+					return true
+				}
+			}
+		}
+		return false
+	case langJSTS:
+		switch t {
+		case "function", "export", "class", "interface", "enum", "namespace", "const", "let", "var":
+			return true
+		}
+		return false
+	case langRust, langZig, langGleam:
+		return t == "fn"
+	case langPerl:
+		return t == "sub"
+	case langJava, langCSharp, langKotlin, langSwift, langPHP:
+		switch t {
+		case "private", "public", "protected", "internal", "fileprivate",
+			"class", "struct", "interface", "enum", "record":
+			return true
+		case "object":
+			// PHP permits `: object` as a return type annotation.
+			return lang != langPHP
+		case "function":
+			return lang == langPHP
+		case "fun":
+			return lang == langKotlin
+		case "func", "protocol", "actor", "extension":
+			return lang == langSwift
+		}
+		return false
+	}
+	return false
 }
 
 func splitTokensByTopLevelComma(toks []token) [][]token {

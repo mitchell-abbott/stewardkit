@@ -624,10 +624,46 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 		!(lang == langCCpp && (first.text == "struct" || first.text == "class" || first.text == "union" || first.text == "enum")) {
 		return "", 0, false
 	}
-	// Find the last `)` before braceIdx outside `[...]` attributes/brackets.
+	// For C# and Swift, cap the backward `)` search before any top-level generic
+	// `where <ident> :` constraint clause so `where T : class, new()` does not hijack closeParen.
+	searchEnd := braceIdx - 1
+	if lang == langCSharp || lang == langSwift {
+		wp, wb, wa := 0, 0, 0
+	whereScan:
+		for k := winStart; k < braceIdx; k++ {
+			t := tokens[k]
+			switch t.text {
+			case "(":
+				wp++
+			case ")":
+				if wp > 0 {
+					wp--
+				}
+			case "[":
+				wb++
+			case "]":
+				if wb > 0 {
+					wb--
+				}
+			case "<":
+				wa++
+			case ">":
+				if wa > 0 {
+					wa--
+				}
+			default:
+				if wp == 0 && wb == 0 && wa == 0 && t.kind == tokIdent && t.text == "where" &&
+					k+2 < braceIdx && tokens[k+1].kind == tokIdent && tokens[k+2].text == ":" {
+					searchEnd = k - 1
+					break whereScan
+				}
+			}
+		}
+	}
+	// Find the last `)` before searchEnd outside `[...]` attributes/brackets.
 	closeParen := -1
 	bDepth := 0
-	for k := braceIdx - 1; k >= winStart; k-- {
+	for k := searchEnd; k >= winStart; k-- {
 		switch tokens[k].text {
 		case "]":
 			bDepth++
@@ -651,21 +687,43 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 	if openParen <= winStart {
 		return "", 0, false
 	}
-	nameTok := tokens[openParen-1]
+	// Resolve method name before `(`, stepping over a trailing generic parameter list `<...>`
+	// (e.g. C# `public T Find<T>(...) where T : class, new()`, TS `find<T>(...)`, Dart `T find<T>(...)`).
+	nameIdx := openParen - 1
+	if tokens[nameIdx].text == ">" {
+		aDepth := 0
+		for k := nameIdx; k >= winStart; k-- {
+			if tokens[k].text == ">" {
+				aDepth++
+			} else if tokens[k].text == "<" {
+				aDepth--
+				if aDepth == 0 {
+					nameIdx = k - 1
+					break
+				}
+			}
+		}
+		if aDepth != 0 || nameIdx < winStart {
+			return "", 0, false
+		}
+	}
+	nameTok := tokens[nameIdx]
 	if nameTok.kind != tokIdent || nonFuncHeaderKeywords[nameTok.text] {
 		return "", 0, false
 	}
 	// Reject annotations (`@SuppressWarnings("all")`) and calls preceded by control/member tokens.
-	if openParen >= 2 {
-		prev := tokens[openParen-2]
+	if nameIdx >= 1 {
+		prev := tokens[nameIdx-1]
 		if prev.text == "@" || prev.text == "return" || prev.text == "if" || prev.text == "for" || prev.text == "while" || prev.text == "switch" || prev.text == "." {
 			return "", 0, false
 		}
 	}
 	// Reject type-container headers (e.g. `public class Foo`, `public record Bar(int x)`,
-	// `@SuppressWarnings("all") public class Svc`, `[Route("api")] public class Api`)
-	// while allowing C/C++ elaborated return types (`struct Foo* make_foo(...)`) strictly before nameTok.
-	pDepth, brDepth := 0, 0
+	// `@SuppressWarnings("all") public class Svc`, `[Route("api")] public class Api`,
+	// `alignas(16) struct Foo`) while allowing C/C++ elaborated return types
+	// (`struct Foo* make_foo(...)`, `auto make(...) -> struct Foo*`), generic constraints
+	// (`where T : class, new()`), TS return types (`: object`), and methods named `record`/`union`.
+	pDepth, brDepth, angleDepth := 0, 0, 0
 	for k := winStart; k < braceIdx; k++ {
 		t := tokens[k]
 		switch t.text {
@@ -685,12 +743,30 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 				brDepth--
 			}
 			continue
-		}
-		if pDepth != 0 || brDepth != 0 || t.kind != tokIdent {
+		case "<":
+			angleDepth++
+			continue
+		case ">":
+			if angleDepth > 0 {
+				angleDepth--
+			}
 			continue
 		}
-		if typeContainerKeywords[t.text] {
-			if lang == langCCpp && k < openParen-2 &&
+		if pDepth != 0 || brDepth != 0 || angleDepth != 0 {
+			continue
+		}
+		if k > closeParen {
+			if ((lang == langCSharp || lang == langSwift) && t.kind == tokIdent && t.text == "where") ||
+				(lang == langJSTS && t.text == ":") ||
+				(lang == langCCpp && t.text == "->") {
+				break
+			}
+		}
+		if k == nameIdx || t.kind != tokIdent {
+			continue
+		}
+		if isStep3TypeContainerKeyword(lang, t.text) {
+			if lang == langCCpp && k < nameIdx-1 &&
 				(t.text == "struct" || t.text == "class" || t.text == "union" || t.text == "enum") {
 				continue
 			}
@@ -700,10 +776,47 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 	return nameTok.text, int(nameTok.line), true
 }
 
-var typeContainerKeywords = map[string]bool{
-	"class": true, "interface": true, "trait": true, "object": true,
-	"enum": true, "record": true, "namespace": true, "protocol": true,
-	"actor": true, "extension": true, "module": true, "struct": true, "union": true,
+// isStep3TypeContainerKeyword reports whether word introduces a type/namespace container
+// in one of the 7 languages that reach matchBraceFuncHeader step 3.
+func isStep3TypeContainerKeyword(lang langID, word string) bool {
+	switch lang {
+	case langJSTS:
+		switch word {
+		case "class", "interface", "enum", "namespace":
+			return true
+		}
+	case langJava:
+		switch word {
+		case "class", "interface", "enum", "record":
+			return true
+		}
+	case langCSharp:
+		switch word {
+		case "class", "interface", "struct", "enum", "record", "namespace":
+			return true
+		}
+	case langSwift:
+		switch word {
+		case "class", "struct", "enum", "protocol", "actor", "extension":
+			return true
+		}
+	case langCCpp:
+		switch word {
+		case "struct", "class", "union", "enum", "namespace":
+			return true
+		}
+	case langDart:
+		switch word {
+		case "class", "enum", "extension", "mixin":
+			return true
+		}
+	case langShader:
+		switch word {
+		case "struct", "class", "interface":
+			return true
+		}
+	}
+	return false
 }
 
 func findMatchingParen(tokens []token, openIdx, limit int) int {
