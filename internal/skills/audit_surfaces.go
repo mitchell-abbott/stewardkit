@@ -158,7 +158,7 @@ var LanguageSecuritySpecs = []LanguageSecuritySpec{
 			secRule("shell_exec", "added line matches Kotlin Runtime.getRuntime()", "Runtime.getRuntime", `\bRuntime\.getRuntime\s*\(`),
 			secRule("shell_exec", "added line matches Kotlin ProcessBuilder()", "ProcessBuilder", `\bProcessBuilder\s*\(`),
 			secRule("crypto_deserialization", "added line matches Kotlin ObjectInputStream deserialization", "ObjectInputStream", `\bObjectInputStream\b`),
-			secRule("network_api", "added line matches Android WebView javaScriptEnabled = true", "javaScriptEnabled", `\b(?:setJavaScriptEnabled\s*\(\s*true|javaScriptEnabled\s*=\s*true)\b`),
+			secRuleCI("network_api", "added line matches Android WebView javaScriptEnabled = true", "javascriptenabled", `\b(?:setJavaScriptEnabled\s*\(\s*true|javaScriptEnabled\s*=\s*true)\b`),
 		},
 	},
 	{
@@ -175,7 +175,7 @@ var LanguageSecuritySpecs = []LanguageSecuritySpec{
 		Name:       "Swift",
 		Extensions: []string{".swift"},
 		HunkRules: []SecurityHunkRule{
-			secRule("shell_exec", "added line matches Swift Process/NSTask launch", "Process", `\b(?:Process|NSTask)\s*\(`),
+			secRule("shell_exec", "added line matches Swift Process/NSTask launch", "(", `\b(?:Process|NSTask)\s*\(`),
 			secRule("network_api", "added line matches WebKit evaluateJavaScript()", "evaluateJavaScript", `\.evaluateJavaScript\s*\(`),
 			secRule("crypto_deserialization", "added line matches Security SecTrustEvaluate", "SecTrustEvaluate", `\bSecTrustEvaluate\b`),
 		},
@@ -227,7 +227,7 @@ var LanguageSecuritySpecs = []LanguageSecuritySpec{
 		HunkRules: []SecurityHunkRule{
 			secRule("shell_exec", "added line matches Elixir System.cmd() or :os.cmd()", ".cmd", `(?:\bSystem|:os)\.cmd\s*\(`),
 			secRule("crypto_deserialization", "added line matches Elixir :erlang.binary_to_term()", "binary_to_term", `:erlang\.binary_to_term\s*\(`),
-			secRule("shell_exec", "added line matches Elixir Code.eval_string()", "Code.eval_string", `\bCode\.eval_(?:string|quoted|file)\s*\(`),
+			secRule("shell_exec", "added line matches Elixir Code.eval_string/quoted/file()", "Code.eval_", `\bCode\.eval_(?:string|quoted|file)\s*\(`),
 		},
 	},
 	{
@@ -261,7 +261,7 @@ var LanguageSecuritySpecs = []LanguageSecuritySpec{
 		Extensions: []string{".pl", ".pm", ".t"},
 		HunkRules: []SecurityHunkRule{
 			secRule("shell_exec", "added line matches Perl system() or qx// command execution", "", `(?:\bsystem\s*\(|\bqx\s*[/({])`),
-			secRule("crypto_deserialization", "added line matches Perl Storable::thaw() deserialization", "Storable::thaw", `\bStorable::(?:thaw|retrieve)\s*\(`),
+			secRule("crypto_deserialization", "added line matches Perl Storable::thaw/retrieve() deserialization", "Storable::", `\bStorable::(?:thaw|retrieve)\s*\(`),
 		},
 	},
 	{
@@ -345,7 +345,7 @@ var LanguageSecuritySpecs = []LanguageSecuritySpec{
 		},
 		HunkRules: []SecurityHunkRule{
 			secRule("auth_crypto_secrets", "added line matches privileged Kubernetes container securityContext", "privileged", `\bprivileged\s*:\s*true\b`),
-			secRule("auth_crypto_secrets", "added line matches Kubernetes hostNetwork/hostPID/allowPrivilegeEscalation: true", ": true", `\b(?:hostNetwork|hostPID|hostIPC|allowPrivilegeEscalation)\s*:\s*true\b`),
+			secRule("auth_crypto_secrets", "added line matches Kubernetes hostNetwork/hostPID/allowPrivilegeEscalation: true", "true", `\b(?:hostNetwork|hostPID|hostIPC|allowPrivilegeEscalation)\s*:\s*true\b`),
 			secRule("auth_crypto_secrets", "added line matches Kubernetes runAsUser: 0 (root)", "runAsUser", `\brunAsUser\s*:\s*0\b`),
 			secRule("network_api", "added line matches Helm lookup() cluster API query", "lookup", `\blookup\s+["'\$\.\(]`),
 		},
@@ -360,8 +360,13 @@ var (
 func init() {
 	extToSecurityRules = make(map[string][]SecurityHunkRule, 64)
 	for _, spec := range LanguageSecuritySpecs {
+		seenExt := make(map[string]bool, len(spec.Extensions))
 		for _, rawExt := range spec.Extensions {
 			ext := strings.ToLower(rawExt)
+			if seenExt[ext] {
+				continue
+			}
+			seenExt[ext] = true
 			extToSecurityRules[ext] = append(extToSecurityRules[ext], spec.HunkRules...)
 		}
 		if spec.Name == "Helm" {
@@ -412,7 +417,8 @@ func securityHunkRulesForPath(relPath string) []SecurityHunkRule {
 
 var (
 	indexSymlinkModeRE = regexp.MustCompile(`^index [0-9a-f]+\.\.[0-9a-f]+ 120000$`)
-	loopHeaderRE       = regexp.MustCompile(`(?i)^(?:async\s+)?(?:for|foreach|while|loop|until|perform\s+varying|\{\{-?\s*range|range)\b`)
+	loopHeaderRE       = regexp.MustCompile(`(?i)^(?:async\s+)?(?:for|foreach|while|loop|until|perform\s+varying|\{\{-?\s*range)\b`)
+	cobolLoopHeaderRE  = regexp.MustCompile(`(?i)^perform\s+varying\b`)
 	sortCallRE         = regexp.MustCompile(`(?:\.sort|\bsorted)\s*\(`)
 
 	authCryptoTokens = map[string]bool{
@@ -1182,18 +1188,6 @@ func walkDiffRecords(diffText, repoSubpath string, caseInsensitive bool, fn func
 	}
 }
 
-func startsWithCommentPrefix(text string, idx int) bool {
-	rem := text[idx:]
-	return strings.HasPrefix(rem, "#") ||
-		strings.HasPrefix(rem, "//") ||
-		strings.HasPrefix(rem, "/*") ||
-		strings.HasPrefix(rem, "*") ||
-		strings.HasPrefix(rem, "--") ||
-		strings.HasPrefix(rem, "'") ||
-		strings.HasPrefix(rem, "*>") ||
-		strings.HasPrefix(rem, "<#")
-}
-
 // DetectAuditSurfaces deterministically detects security and/or performance
 // surfaces from changed file paths and unified diff text in a single linear pass.
 func DetectAuditSurfaces(
@@ -1249,10 +1243,13 @@ func DetectAuditSurfaces(
 		lastSecPath := ""
 		hasLastSecPath := false
 		var activeLangSecRules []SecurityHunkRule
+		var secCommentSyntax prescreens.CommentSyntax
 		lastPerfPath := ""
 		hasLastPerfPath := false
 		skipPerfPath := false
+		perfIsCOBOL := false
 		var activeLangPerfRules []perfspecs.PerfHunkRule
+		var perfCommentSyntax prescreens.CommentSyntax
 
 		type hunkKey struct {
 			path string
@@ -1277,6 +1274,8 @@ func DetectAuditSurfaces(
 						lastPerfPath = currentPath
 						hasLastPerfPath = true
 						skipPerfPath = isPerfSkippedPath(currentPath)
+						perfCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
+						perfIsCOBOL = perfCommentSyntax&prescreens.CommentCOBOL != 0
 						if skipPerfPath {
 							activeLangPerfRules = nil
 						} else {
@@ -1290,8 +1289,8 @@ func DetectAuditSurfaces(
 							hasLastHunkKey = true
 							loopIndentStack = loopIndentStack[:0]
 						} else {
-							indent, idx := scanLeadingIndent(text)
-							if idx < len(text) && !startsWithCommentPrefix(text, idx) {
+							indent, _ := scanLeadingIndent(text)
+							if _, isComment := prescreens.StripLeadingComments(text, perfCommentSyntax); !isComment {
 								for len(loopIndentStack) > 0 && indent <= loopIndentStack[len(loopIndentStack)-1] {
 									loopIndentStack = loopIndentStack[:len(loopIndentStack)-1]
 								}
@@ -1307,9 +1306,9 @@ func DetectAuditSurfaces(
 						lastSecPath = currentPath
 						hasLastSecPath = true
 						activeLangSecRules = securityHunkRulesForPath(currentPath)
+						secCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
 					}
-					_, secIdx := scanLeadingIndent(text)
-					if secIdx < len(text) && !startsWithCommentPrefix(text, secIdx) {
+					if secCode, isComment := prescreens.StripLeadingComments(text, secCommentSyntax); !isComment {
 						for _, cat := range hunkSecurityRules {
 							k := triggerKey{category: cat.category, path: currentPath}
 							bucket := secGrouped[k]
@@ -1317,10 +1316,10 @@ func DetectAuditSurfaces(
 								if slices.Contains(bucket, rule.reason) {
 									continue
 								}
-								if !strings.Contains(text, rule.needle) {
+								if !strings.Contains(secCode, rule.needle) {
 									continue
 								}
-								if rule.pattern.MatchString(text) {
+								if rule.pattern.MatchString(secCode) {
 									bucket = append(bucket, rule.reason)
 									secGrouped[k] = bucket
 								}
@@ -1332,7 +1331,7 @@ func DetectAuditSurfaces(
 							if slices.Contains(bucket, rule.Reason) {
 								continue
 							}
-							if rule.Matches(text) {
+							if rule.Matches(secCode) {
 								bucket = append(bucket, rule.Reason)
 								secGrouped[k] = bucket
 							}
@@ -1345,6 +1344,8 @@ func DetectAuditSurfaces(
 						lastPerfPath = currentPath
 						hasLastPerfPath = true
 						skipPerfPath = isPerfSkippedPath(currentPath)
+						perfCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
+						perfIsCOBOL = perfCommentSyntax&prescreens.CommentCOBOL != 0
 						if skipPerfPath {
 							activeLangPerfRules = nil
 						} else {
@@ -1362,22 +1363,30 @@ func DetectAuditSurfaces(
 						loopIndentStack = loopIndentStack[:0]
 					}
 
-					indent, idx := scanLeadingIndent(text)
-					if idx < len(text) && !startsWithCommentPrefix(text, idx) {
-						for len(loopIndentStack) > 0 && indent <= loopIndentStack[len(loopIndentStack)-1] {
-							loopIndentStack = loopIndentStack[:len(loopIndentStack)-1]
+					indent, _ := scanLeadingIndent(text)
+					perfCode, isComment := prescreens.StripLeadingComments(text, perfCommentSyntax)
+					if isComment {
+						return
+					}
+
+					for len(loopIndentStack) > 0 && indent <= loopIndentStack[len(loopIndentStack)-1] {
+						loopIndentStack = loopIndentStack[:len(loopIndentStack)-1]
+					}
+					isLoop := false
+					if perfIsCOBOL {
+						isLoop = cobolLoopHeaderRE.MatchString(perfCode)
+					} else {
+						isLoop = loopHeaderRE.MatchString(perfCode)
+					}
+					if isLoop {
+						if len(loopIndentStack) > 0 {
+							addPerf("nested_loops_complexity", currentPath, "added nested loop inside hunk")
 						}
-						rem := text[idx:]
-						if loopHeaderRE.MatchString(rem) {
-							if len(loopIndentStack) > 0 {
-								addPerf("nested_loops_complexity", currentPath, "added nested loop inside hunk")
-							}
-							loopIndentStack = append(loopIndentStack, indent)
-						} else if len(loopIndentStack) > 0 && strings.Contains(text, "sort") {
-							k := triggerKey{category: "nested_loops_complexity", path: currentPath}
-							if !slices.Contains(perfGrouped[k], sortInLoopReason) && sortCallRE.MatchString(rem) {
-								addPerf("nested_loops_complexity", currentPath, sortInLoopReason)
-							}
+						loopIndentStack = append(loopIndentStack, indent)
+					} else if len(loopIndentStack) > 0 && strings.Contains(perfCode, "sort") {
+						k := triggerKey{category: "nested_loops_complexity", path: currentPath}
+						if !slices.Contains(perfGrouped[k], sortInLoopReason) && sortCallRE.MatchString(perfCode) {
+							addPerf("nested_loops_complexity", currentPath, sortInLoopReason)
 						}
 					}
 
@@ -1388,10 +1397,10 @@ func DetectAuditSurfaces(
 							if slices.Contains(bucket, rule.reason) {
 								continue
 							}
-							if !strings.Contains(text, rule.needle) {
+							if !strings.Contains(perfCode, rule.needle) {
 								continue
 							}
-							if rule.pattern.MatchString(text) {
+							if rule.pattern.MatchString(perfCode) {
 								bucket = append(bucket, rule.reason)
 								perfGrouped[k] = bucket
 							}
@@ -1404,7 +1413,7 @@ func DetectAuditSurfaces(
 						if slices.Contains(bucket, rule.Reason) {
 							continue
 						}
-						if rule.Matches(text) {
+						if rule.Matches(perfCode) {
 							bucket = append(bucket, rule.Reason)
 							perfGrouped[k] = bucket
 						}

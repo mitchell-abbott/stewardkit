@@ -73,7 +73,7 @@ var (
 		// Cross-language class/interface/struct/enum/trait/record/object/protocol/actor/module/defmodule
 		regexp.MustCompile(`^(?i:class|interface|struct|structure|enum|trait|record|object|protocol|actor|module|defmodule|defprotocol)\s+([A-Za-z_][A-Za-z0-9_.]*)\b`),
 		// JS/TS / PHP / Lua / PowerShell / Shell function/filter
-		regexp.MustCompile(`^(?:function|filter)\s+(?:[A-Za-z_][A-Za-z0-9_]*[.:])?([A-Za-z_][A-Za-z0-9_-]*)\b`),
+		regexp.MustCompile(`(?i)^(?:function|filter)\s+(?:[A-Za-z_][A-Za-z0-9_]*[.:])?([A-Za-z_][A-Za-z0-9_-]*)\b`),
 		// Rust / Go / Zig / Gleam / Swift / Kotlin fn/func/fun
 		regexp.MustCompile(`^(?:fn|func|fun)\s+(?:\([^)]{0,64}\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[(\[<]`),
 		// Perl / VB.NET sub/Sub/Function
@@ -97,15 +97,25 @@ var (
 		regexp.MustCompile(`^\{\{-?\s*define\s+"([A-Za-z0-9_.-]+)"\s*-?\}\}`),
 		// JS/TS / Go const/type
 		regexp.MustCompile(`^(?:const|type)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[=:]`),
-		// Java / C# / C++ / Dart typed method/function declarations
-		regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_:<>?,.\[\]*&]{0,64}\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]{0,160}\)\s*(?:const\s*)?(?:async\s*)?(?:\{|=>)`),
+	}
+
+	// Java / C# / C++ / Dart typed method/function declarations (checked separately
+	// so leading control-flow/statement keywords are rejected before extracting the callee).
+	typedMethodDeclRE = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_:<>?,.\[\]*&]{0,64})\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]{0,160}\)\s*(?:const\s*)?(?:async\s*)?(?:\{|=>)`)
+
+	nonReturnTypeKeywords = map[string]bool{
+		"if": true, "else": true, "elif": true, "for": true, "while": true,
+		"until": true, "unless": true, "switch": true, "case": true, "match": true,
+		"when": true, "return": true, "yield": true, "await": true, "throw": true,
+		"raise": true, "new": true, "delete": true, "with": true, "try": true,
+		"catch": true, "do": true, "loop": true, "select": true,
 	}
 
 	declModifierWords = map[string]bool{
 		"export": true, "pub": true, "public": true, "private": true, "protected": true,
 		"internal": true, "open": true, "fileprivate": true, "final": true, "sealed": true,
-		"abstract": true, "static": true, "data": true, "value": true, "partial": true,
-		"case": true, "async": true, "extern": true, "friend": true, "shared": true,
+		"abstract": true, "static": true, "partial": true,
+		"async": true, "extern": true, "friend": true, "shared": true,
 		"override": true, "overridable": true, "overrides": true, "mustoverride": true,
 		"notoverridable": true, "shadows": true, "virtual": true, "mutating": true,
 		"suspend": true, "inline": true, "infix": true, "operator": true, "unsafe": true,
@@ -1007,6 +1017,13 @@ func truncateRunes(s string, maxRunes int) (string, bool) {
 	return s, false
 }
 
+func hasLeadingKeywordCI(s, kw string) bool {
+	if len(s) <= len(kw) || !strings.EqualFold(s[:len(kw)], kw) {
+		return false
+	}
+	return s[len(kw)] == ' ' || s[len(kw)] == '\t'
+}
+
 func stripLeadingDeclModifiers(s string) string {
 	rem := strings.TrimSpace(s)
 	for step := 0; step < 6 && len(rem) > 0; step++ {
@@ -1034,19 +1051,41 @@ func stripLeadingDeclModifiers(s string) string {
 		if rem[i] != ' ' && rem[i] != '\t' {
 			break
 		}
-		if word == "default" {
-			next := strings.TrimLeft(rem[i:], " \t")
-			if strings.HasPrefix(next, "function ") || strings.HasPrefix(next, "async ") ||
-				strings.HasPrefix(next, "class ") || strings.HasPrefix(next, "abstract ") {
+		next := strings.TrimLeft(rem[i:], " \t")
+		switch word {
+		case "default":
+			if hasLeadingKeywordCI(next, "function") || hasLeadingKeywordCI(next, "async") ||
+				hasLeadingKeywordCI(next, "class") || hasLeadingKeywordCI(next, "abstract") {
 				rem = next
 				continue
 			}
-			break
+			return rem
+		case "data":
+			// Strip Kotlin/C# `data` ONLY before class/object/struct (preserve Terraform `data "type" "name" {`).
+			if hasLeadingKeywordCI(next, "class") || hasLeadingKeywordCI(next, "object") || hasLeadingKeywordCI(next, "struct") {
+				rem = next
+				continue
+			}
+			return rem
+		case "case":
+			// Strip Scala `case` ONLY before class/object.
+			if hasLeadingKeywordCI(next, "class") || hasLeadingKeywordCI(next, "object") {
+				rem = next
+				continue
+			}
+			return rem
+		case "value":
+			// Strip Kotlin `value` ONLY before class.
+			if hasLeadingKeywordCI(next, "class") {
+				rem = next
+				continue
+			}
+			return rem
 		}
 		if !declModifierWords[word] {
 			break
 		}
-		rem = strings.TrimLeft(rem[i:], " \t")
+		rem = next
 	}
 	return rem
 }
@@ -1061,6 +1100,11 @@ func extractSymbolFromCodeLine(line string) string {
 		m := pat.FindStringSubmatch(normalized)
 		if len(m) >= 2 && m[1] != "" {
 			return m[1]
+		}
+	}
+	if m := typedMethodDeclRE.FindStringSubmatch(normalized); len(m) >= 3 && m[2] != "" {
+		if !nonReturnTypeKeywords[strings.ToLower(m[1])] {
+			return m[2]
 		}
 	}
 	return ""

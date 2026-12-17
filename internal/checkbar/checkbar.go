@@ -694,10 +694,16 @@ func stripSafeTechLetterTokens(s string) string {
 		case "python", "windows", "macos", "linux", "go", "rust", "java",
 			"kotlin", "swift", "php", "ruby", "perl", "lua", "dart", "scala",
 			"elixir", "gleam", "zig", "bats", "bash", "shell", "zsh",
-			"powershell", "r", "sql", "postgresql", "postgres", "mysql",
+			"powershell", "sql", "postgresql", "postgres", "mysql",
 			"sqlite", "cobol", "terraform", "opentofu", "opa", "rego", "helm",
 			"typescript", "javascript", "deno", "bun":
 			cls = safeClassRuntime
+		case "r":
+			// Require uppercase 'R' so R runtime versions ("R 4.4") stay allowlisted
+			// while lowercase statistics/variables ("r 0.95", "r 12.5") are still flagged.
+			if s[start] == 'R' {
+				cls = safeClassRuntime
+			}
 		case "vb":
 			cls = safeClassRuntime
 			if wEnd+4 <= n && s[wEnd] == '.' && (s[wEnd+1]|0x20) == 'n' && (s[wEnd+2]|0x20) == 'e' && (s[wEnd+3]|0x20) == 't' {

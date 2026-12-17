@@ -115,6 +115,57 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 		}
 		assertExactOrder(t, "prescreens.PerfPrescreenLanguageRegistry", perfPreNames, canonLangs)
 
+		// prescreens.CommentSyntaxLanguageRegistry (27) + CommentSyntaxCompanionRegistry (9)
+		cmtLangNames := make([]string, len(prescreens.CommentSyntaxLanguageRegistry))
+		for i, c := range prescreens.CommentSyntaxLanguageRegistry {
+			cmtLangNames[i] = c.Name
+			exts := c.AllExtensions()
+			if c.Status != prescreens.LanguageSupported || len(exts) == 0 || c.Syntax == 0 {
+				t.Errorf("CommentSyntaxLanguageRegistry[%q] must be supported with non-empty Extensions and non-zero Syntax", c.Name)
+			}
+			for _, ext := range exts {
+				wantSyntax, ok := c.SyntaxForExtension(ext)
+				if !ok {
+					t.Errorf("CommentSyntaxLanguageRegistry[%q] SyntaxForExtension(%q) missing", c.Name, ext)
+					continue
+				}
+				if got := prescreens.CommentSyntaxForPath("src/sample" + ext); got != wantSyntax {
+					t.Errorf("CommentSyntaxForPath(%q) = %v, want %v (%s)", "src/sample"+ext, got, wantSyntax, c.Name)
+				}
+			}
+		}
+		assertExactOrder(t, "prescreens.CommentSyntaxLanguageRegistry", cmtLangNames, canonLangs)
+
+		cmtCompNames := make([]string, len(prescreens.CommentSyntaxCompanionRegistry))
+		for i, c := range prescreens.CommentSyntaxCompanionRegistry {
+			cmtCompNames[i] = c.Name
+			exts := c.AllExtensions()
+			if len(exts) == 0 {
+				t.Errorf("CommentSyntaxCompanionRegistry[%q] has empty Extensions", c.Name)
+			}
+			switch c.Status {
+			case prescreens.LanguageSupported:
+				// supported companion
+			case prescreens.LanguageNotApplicable:
+				if strings.TrimSpace(c.Rationale) == "" {
+					t.Errorf("CommentSyntaxCompanionRegistry[%q] not_applicable without Rationale", c.Name)
+				}
+			default:
+				t.Errorf("CommentSyntaxCompanionRegistry[%q] invalid status %q", c.Name, c.Status)
+			}
+			for _, ext := range exts {
+				wantSyntax, ok := c.SyntaxForExtension(ext)
+				if !ok {
+					t.Errorf("CommentSyntaxCompanionRegistry[%q] SyntaxForExtension(%q) missing", c.Name, ext)
+					continue
+				}
+				if got := prescreens.CommentSyntaxForPath("src/sample" + ext); got != wantSyntax {
+					t.Errorf("CommentSyntaxForPath(%q) = %v, want %v (%s)", "src/sample"+ext, got, wantSyntax, c.Name)
+				}
+			}
+		}
+		assertExactOrder(t, "prescreens.CommentSyntaxCompanionRegistry", cmtCompNames, canonCompanions)
+
 		// skills.RoutingLanguageRegistry (27 languages + 9 companions)
 		var routeLangs, routeComps []string
 		for _, r := range skills.RoutingLanguageRegistry {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -1029,6 +1030,100 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("LP1_R1_1_lang_comments_and_block_strip", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		posCases := []struct {
+			name   string
+			path   string
+			line   string
+			ruleID string
+		}{
+			{"go_block_prefix", "src/a.go", `/* ok */ raw, _ := os.ReadFile(p)`, "perf_unbounded_file_read"},
+			{"go_multi_block", "src/a.go", `/* a */ /* b */ raw, _ := os.ReadFile(p)`, "perf_unbounded_file_read"},
+			{"go_dash_stmt", "src/a.go", `--i; raw, _ := os.ReadFile(p)`, "perf_unbounded_file_read"},
+			{"go_star_ptr", "src/a.go", `*ptr = os.ReadFile(p)`, "perf_unbounded_file_read"},
+			{"ps_block_prefix", "src/a.ps1", `<# ok #> $raw = Get-Content $p -Raw`, "perf_unbounded_file_read"},
+			{"ps_multi_block", "src/a.ps1", `<# a #> <# b #> $raw = Get-Content $p -Raw`, "perf_unbounded_file_read"},
+			{"c_define_read", "src/a.cpp", `#define READ(ifs) std::string((std::istreambuf_iterator<char>(ifs)), {})`, "perf_unbounded_file_read"},
+			{"py_star_unpack", "src/a.py", `*_, raw = p.read_text()`, "perf_unbounded_file_read"},
+			{"js_quote_expr", "src/a.js", `'a' + fs.readFileSync(p, 'utf8')`, "perf_unbounded_file_read"},
+			{"html_block_prefix", "web/a.html", `<!-- ok --> <script src="app.js"></script>`, "perf_web_render_blocking"},
+			{"lua_lvl1_block", "src/a.lua", `--[=[ ok ]=] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
+			{"lua_lvl2_block", "src/a.lua", `--[==[ ok ]==] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
+		}
+		for _, tc := range posCases {
+			diff := buildAddedDiff(tc.path, tc.line+"\n")
+			hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil)
+			found := false
+			for _, h := range hits {
+				if h.RuleID == tc.ruleID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.ruleID, tc.line, hits)
+			}
+		}
+
+		negCases := []struct {
+			path string
+			line string
+		}{
+			{"src/a.go", `// raw, _ := os.ReadFile(p)`},
+			{"src/a.go", `/* raw, _ := os.ReadFile(p) */`},
+			{"src/a.go", `/* unclosed os.ReadFile(p)`},
+			{"src/a.py", `# raw = p.read_text()`},
+			{"src/a.lua", `-- local raw = fh:read("*a")`},
+			{"src/a.lua", `--[[ local raw = fh:read("*a") ]]`},
+			{"src/a.lua", `--[=[ local raw = fh:read("*a") ]=]`},
+			{"src/a.lua", `--[=[ local raw = fh:read("*a")`},
+			{"src/a.vb", `' Dim s = File.ReadAllText(p)`},
+			{"src/a.ps1", `<# $raw = Get-Content $p -Raw #>`},
+			{"web/a.html", `<!-- <script src="app.js"></script> -->`},
+		}
+		for _, tc := range negCases {
+			diff := buildAddedDiff(tc.path, tc.line+"\n")
+			if hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil); len(hits) != 0 {
+				t.Errorf("comment in %s %q falsely triggered %+v", tc.path, tc.line, hits)
+			}
+		}
+	})
+
+	t.Run("LP1_R1_7_ext_dedup_no_dup_rules", func(t *testing.T) {
+		for ext, res := range extToPerfUnboundedReadRE {
+			seen := make(map[*regexp.Regexp]bool, len(res))
+			for _, re := range res {
+				if seen[re] {
+					t.Errorf("duplicate unboundedReadRE registered for ext %q", ext)
+				}
+				seen[re] = true
+			}
+		}
+		for ext, res := range extToPerfRegexCallRE {
+			seen := make(map[*regexp.Regexp]bool, len(res))
+			for _, re := range res {
+				if seen[re] {
+					t.Errorf("duplicate regexCallStartRE registered for ext %q", ext)
+				}
+				seen[re] = true
+			}
+		}
+		for ext, res := range extToPerfRegexSecondArgRE {
+			seen := make(map[*regexp.Regexp]bool, len(res))
+			for _, re := range res {
+				if seen[re] {
+					t.Errorf("duplicate regexSecondArgRE registered for ext %q", ext)
+				}
+				seen[re] = true
+			}
+		}
+		lits := extractRegexLiteralsFromLineForPath(`ok <- grepl("(a+)+", vec)`, "R/re.R")
+		if len(lits) != 1 || lits[0] != "(a+)+" {
+			t.Errorf("extractRegexLiteralsFromLineForPath(R/re.R) = %v, want single [(a+)+]", lits)
+		}
+	})
 }
 
 func TestRunnerOptionsAndJSONContract(t *testing.T) {
@@ -1231,6 +1326,75 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 	} else {
 		t.Logf("10k-line PEM redaction: %v", dt)
 	}
+
+	// 6. LP1-R1-2: 64 KiB single-line adversarial regex extraction (C#, Rust, Perl) must stay strictly O(L).
+	t.Run("LP1_R1_2_linear_regex_extract_64k", func(t *testing.T) {
+		tmpRepo := t.TempDir()
+		advCases := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"cs_nested_match", "src/Adv.cs", strings.Repeat("Regex.Match(", 5500)},
+			{"rs_unclosed_raw", "src/adv.rs", strings.Repeat(`Regex::new(r#" `, 4400)},
+			{"rs_closed_raw_tail", "src/adv.rs", strings.Repeat(`Regex::new(r#" `, 4400) + `"#`},
+			{"pl_qr_repeat", "lib/Adv.pm", strings.Repeat("qr/ ", 16000)},
+		}
+		for _, tc := range advCases {
+			diff := buildAddedDiff(tc.path, tc.line+"\n")
+			start := time.Now()
+			_ = ScanDiffPerformance(tmpRepo, diff, "", []string{tc.path}, nil)
+			if dt := time.Since(start); dt > 2*time.Second {
+				t.Fatalf("%s (%d bytes) took %v (> 2s; non-linear blowup)", tc.name, len(tc.line), dt)
+			}
+		}
+
+		// 64 KiB adversarial repeated block-comment openers through StripLeadingComments: strictly O(L).
+		cmtAdv := []struct {
+			name   string
+			syntax CommentSyntax
+			line   string
+		}{
+			{"c_block_64k", CommentCBlock, strings.Repeat("/* ", 22000)},
+			{"ps_block_64k", CommentPSBlock, strings.Repeat("<# ", 22000)},
+			{"html_block_64k", CommentHTMLBlock, strings.Repeat("<!-- ", 13000)},
+			{"lua_lvl0_64k", CommentLuaBlock | CommentDashDash, strings.Repeat("--[[ ", 13000)},
+			{"lua_lvl1_64k", CommentLuaBlock | CommentDashDash, strings.Repeat("--[=[ ", 11000)},
+		}
+		for _, tc := range cmtAdv {
+			start := time.Now()
+			code, isCmt := StripLeadingComments(tc.line, tc.syntax)
+			if !isCmt || code != "" {
+				t.Fatalf("%s: StripLeadingComments = (%q, %v), want (\"\", true)", tc.name, code, isCmt)
+			}
+			if dt := time.Since(start); dt > 2*time.Second {
+				t.Fatalf("%s (%d bytes) took %v (> 2s; non-linear blowup)", tc.name, len(tc.line), dt)
+			}
+		}
+
+		// C# findSecondArgPositions quote-desync & verbatim doubled-quote regressions.
+		csCases := []struct {
+			name string
+			line string
+		}{
+			{"preceding_string_fake_call", `Log("calling Regex.IsMatch("); var ok = Regex.IsMatch(input, "(a+)+");`},
+			{"verbatim_doubled_quote_backslash", `var ok = Regex.IsMatch(@"a""b\", "(a+)+");`},
+		}
+		for _, tc := range csCases {
+			diff := buildAddedDiff("src/Re.cs", tc.line+"\n")
+			hits := ScanDiffPerformance(tmpRepo, diff, "", []string{"src/Re.cs"}, nil)
+			found := false
+			for _, h := range hits {
+				if h.RuleID == "perf_nested_quantifier_regex" {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s: missed perf_nested_quantifier_regex on %q; got %+v", tc.name, tc.line, hits)
+			}
+		}
+	})
 }
 
 func TestRound2PrescreensRegressions(t *testing.T) {

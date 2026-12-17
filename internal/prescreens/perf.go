@@ -16,6 +16,7 @@ import (
 const (
 	maxPyScopeDepth    = 256
 	maxPyPerfFStrDepth = 128
+	maxRustRawHashes   = 64
 )
 
 // PerfPrescreenCapability declares a canonical language's support status for
@@ -283,8 +284,13 @@ func init() {
 	extSupportsPerlQR = make(map[string]bool, 4)
 
 	for _, capSpec := range PerfPrescreenLanguageRegistry {
+		seenExt := make(map[string]bool, len(capSpec.Extensions))
 		for _, rawExt := range capSpec.Extensions {
 			ext := strings.ToLower(rawExt)
+			if seenExt[ext] {
+				continue
+			}
+			seenExt[ext] = true
 			extPerfLangKnown[ext] = true
 			if capSpec.unboundedReadRE != nil {
 				extToPerfUnboundedReadRE[ext] = append(extToPerfUnboundedReadRE[ext], capSpec.unboundedReadRE)
@@ -357,8 +363,6 @@ var perfExcludedDirs = map[string]bool{
 }
 
 var perfExcludedExts = []string{".md", ".markdown", ".rst", ".txt"}
-
-var commentLinePrefixes = []string{"#", "//", "/*", "*", "--", "'", "*>", "<#", "<!--"}
 
 // posixStem mirrors Python's PurePosixPath.stem (strips final suffix when valid).
 func posixStem(name string) string {
@@ -708,9 +712,28 @@ func HasNestedQuantifier(pattern string) bool {
 	return false
 }
 
+// quoteScanMemo memoizes unclosed string delimiters per line so repeated
+// unclosed quotes or Rust raw-string openings never rescan to EOL in O(L^2).
+type quoteScanMemo struct {
+	failedSimple  [256]bool
+	failedTriple  [256]bool
+	failedRawHash map[int]bool
+}
+
+func (m *quoteScanMemo) markFailedRawHash(hashCount int) {
+	if m == nil {
+		return
+	}
+	if m.failedRawHash == nil {
+		m.failedRawHash = make(map[int]bool)
+	}
+	m.failedRawHash[hashCount] = true
+}
+
 // extractQuotedLiteralAt linearly extracts a string literal starting at pos
 // (handles Python raw/prefix quotes, C# verbatim @"...", and Rust raw r#"..."#).
-func extractQuotedLiteralAt(line string, pos int) (string, bool) {
+// Returns (decodedLiteral, endPosAfterClosingDelim, ok).
+func extractQuotedLiteralAt(line string, pos int, memo *quoteScanMemo) (string, int, bool) {
 	n := len(line)
 	i := pos
 	isRaw := false
@@ -721,7 +744,7 @@ func extractQuotedLiteralAt(line string, pos int) (string, bool) {
 		i++
 	}
 	if i >= n {
-		return "", false
+		return "", 0, false
 	}
 
 	// Rust raw string literal: r#"..."# or r##"..."##
@@ -731,24 +754,31 @@ func extractQuotedLiteralAt(line string, pos int) (string, bool) {
 			i++
 		}
 		hashCount := i - hashStart
-		if i >= n || line[i] != '"' {
-			return "", false
+		if hashCount > maxRustRawHashes || i >= n || line[i] != '"' {
+			return "", 0, false
+		}
+		if memo != nil && memo.failedRawHash[hashCount] {
+			return "", 0, false
 		}
 		start := i + 1
 		closing := `"` + strings.Repeat("#", hashCount)
 		if endRel := strings.Index(line[start:], closing); endRel >= 0 {
-			return line[start : start+endRel], true
+			return line[start : start+endRel], start + endRel + len(closing), true
 		}
-		return "", false
+		memo.markFailedRawHash(hashCount)
+		return "", 0, false
 	}
 
 	quote := line[i]
 	if quote != '"' && quote != '\'' && quote != '`' {
-		return "", false
+		return "", 0, false
 	}
 
 	// Handle triple-quoted Python literals on a single line.
 	if (quote == '"' || quote == '\'') && i+2 < n && line[i+1] == quote && line[i+2] == quote {
+		if memo != nil && memo.failedTriple[quote] {
+			return "", 0, false
+		}
 		delim := line[i : i+3]
 		start := i + 3
 		j := start
@@ -758,20 +788,26 @@ func extractQuotedLiteralAt(line string, pos int) (string, bool) {
 				continue
 			}
 			if strings.HasPrefix(line[j:], delim) {
-				return line[start:j], true
+				return line[start:j], j + 3, true
 			}
 			j++
 		}
-		return "", false
+		if memo != nil {
+			memo.failedTriple[quote] = true
+		}
+		return "", 0, false
 	}
 
+	if memo != nil && memo.failedSimple[quote] {
+		return "", 0, false
+	}
 	j := i + 1
 	var out strings.Builder
 	for j < n {
 		ch := line[j]
 		if quote == '`' {
 			if ch == '`' {
-				return out.String(), true
+				return out.String(), j + 1, true
 			}
 			out.WriteByte(ch)
 			j++
@@ -792,59 +828,110 @@ func extractQuotedLiteralAt(line string, pos int) (string, bool) {
 				j += 2
 				continue
 			}
-			return "", false
+			if memo != nil {
+				memo.failedSimple[quote] = true
+			}
+			return "", 0, false
 		}
 		if ch == quote {
-			return out.String(), true
+			return out.String(), j + 1, true
 		}
 		out.WriteByte(ch)
 		j++
 	}
-	return "", false
+	if memo != nil {
+		memo.failedSimple[quote] = true
+	}
+	return "", 0, false
 }
 
-// skipFirstCallArg linearly advances past the first argument (respecting nested
-// quotes/parens) to the start of the second argument after ',', or returns -1.
-func skipFirstCallArg(line string, pos int) int {
+// findSecondArgPositions computes the start byte index of the second argument
+// (immediately after the first top-level ',') for every matched call opening '('
+// in strictly O(len(line)) single-pass time using an explicit delimiter stack.
+// Returned positions are guaranteed strictly ascending.
+func findSecondArgPositions(line string, matches [][]int) []int {
+	if len(matches) == 0 {
+		return nil
+	}
 	n := len(line)
-	depth := 0
+	targetOpenParens := make(map[int]bool, len(matches))
+	for _, m := range matches {
+		if m[1] > 0 && line[m[1]-1] == '(' {
+			targetOpenParens[m[1]-1] = true
+		}
+	}
+	if len(targetOpenParens) == 0 {
+		return nil
+	}
+
+	type delimFrame struct {
+		delim     byte
+		isTarget  bool
+		seenComma bool
+	}
+	stack := make([]delimFrame, 0, 16)
+	var positions []int
 	var inQuote byte
-	for i := pos; i < n; i++ {
+	isVerbatim := false
+
+	// Scan from index 0 so preceding string literals enter/exit inQuote cleanly
+	// (preventing quote-state inversion when a fake call appears inside a string).
+	for i := 0; i < n; i++ {
 		ch := line[i]
 		if inQuote != 0 {
-			if ch == '\\' {
+			// Handle C# verbatim doubled quotes (`""`) without closing or clearing isVerbatim.
+			if isVerbatim && inQuote == '"' && ch == '"' && i+1 < n && line[i+1] == '"' {
+				i++
+				continue
+			}
+			if !isVerbatim && ch == '\\' {
 				i++
 				continue
 			}
 			if ch == inQuote {
 				inQuote = 0
+				isVerbatim = false
 			}
 			continue
 		}
 		switch ch {
-		case '"', '\'', '`':
+		case '"':
+			inQuote = '"'
+			isVerbatim = i > 0 && line[i-1] == '@'
+		case '\'', '`':
 			inQuote = ch
-		case '(', '[', '{':
-			depth++
+			isVerbatim = ch == '`'
+		case '(':
+			stack = append(stack, delimFrame{
+				delim:    '(',
+				isTarget: targetOpenParens[i],
+			})
+		case '[', '{':
+			stack = append(stack, delimFrame{delim: ch})
 		case ')', ']', '}':
-			if depth == 0 {
-				return -1
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
 			}
-			depth--
 		case ',':
-			if depth == 0 {
-				j := i + 1
-				for j < n && (line[j] == ' ' || line[j] == '\t') {
-					j++
+			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
+				if top.delim == '(' && top.isTarget && !top.seenComma {
+					top.seenComma = true
+					j := i + 1
+					for j < n && (line[j] == ' ' || line[j] == '\t') {
+						j++
+					}
+					if j < n {
+						positions = append(positions, j)
+					}
 				}
-				return j
 			}
 		}
 	}
-	return -1
+	return positions
 }
 
-// extractPerlQRLiterals extracts Perl qr/.../ regex bodies in O(len(line)).
+// extractPerlQRLiterals extracts Perl qr/.../ regex bodies in strictly O(len(line)).
 func extractPerlQRLiterals(line string) []string {
 	if !strings.Contains(line, "qr") {
 		return nil
@@ -855,9 +942,14 @@ func extractPerlQRLiterals(line string) []string {
 	}
 	var literals []string
 	n := len(line)
+	scanFloor := 0
 	for _, m := range matches {
 		start := m[1]
+		if start < scanFloor {
+			continue
+		}
 		j := start
+		closed := false
 		for j < n {
 			if line[j] == '\\' {
 				j += 2
@@ -867,15 +959,21 @@ func extractPerlQRLiterals(line string) []string {
 				if j > start {
 					literals = append(literals, line[start:j])
 				}
+				scanFloor = j + 1
+				closed = true
 				break
 			}
 			j++
+		}
+		if !closed {
+			// No unescaped '/' remains anywhere to EOL.
+			break
 		}
 	}
 	return literals
 }
 
-// extractRegexLiteralsFromLine extracts regex string literals passed to regex compilation/matching APIs in O(len(line)).
+// extractRegexLiteralsFromLine extracts regex string literals passed to regex compilation/matching APIs in strictly O(len(line)).
 func extractRegexLiteralsFromLine(line string) []string {
 	return extractRegexLiteralsFromLineForPath(line, "")
 }
@@ -896,17 +994,34 @@ func extractRegexLiteralsFromLineForPath(line, relPath string) []string {
 
 	var literals []string
 	if strings.IndexByte(line, '(') >= 0 {
+		var memo quoteScanMemo
 		for _, re := range firstArgREs {
+			scanFloor := 0
 			for _, m := range re.FindAllStringIndex(line, -1) {
-				if lit, ok := extractQuotedLiteralAt(line, m[1]); ok && lit != "" {
-					literals = append(literals, lit)
+				if m[1] < scanFloor {
+					continue
+				}
+				if lit, endPos, ok := extractQuotedLiteralAt(line, m[1], &memo); ok {
+					scanFloor = endPos
+					if lit != "" {
+						literals = append(literals, lit)
+					}
 				}
 			}
 		}
 		for _, re := range secondArgREs {
-			for _, m := range re.FindAllStringIndex(line, -1) {
-				if arg2 := skipFirstCallArg(line, m[1]); arg2 >= 0 {
-					if lit, ok := extractQuotedLiteralAt(line, arg2); ok && lit != "" {
+			matches := re.FindAllStringIndex(line, -1)
+			if len(matches) == 0 {
+				continue
+			}
+			scanFloor := 0
+			for _, arg2 := range findSecondArgPositions(line, matches) {
+				if arg2 < scanFloor {
+					continue
+				}
+				if lit, endPos, ok := extractQuotedLiteralAt(line, arg2, &memo); ok {
+					scanFloor = endPos
+					if lit != "" {
 						literals = append(literals, lit)
 					}
 				}
@@ -1993,15 +2108,6 @@ func isOtherCompoundHeader(first, second string) bool {
 	return false
 }
 
-func isCommentLine(stripped string) bool {
-	for _, pfx := range commentLinePrefixes {
-		if strings.HasPrefix(stripped, pfx) {
-			return true
-		}
-	}
-	return false
-}
-
 func hasBoundedReadGuardMarker(line string) bool {
 	for _, marker := range boundedReadGuardMarkers {
 		if strings.Contains(line, marker) {
@@ -2162,18 +2268,19 @@ func scanDiffPerformance(
 		}
 		sort.Ints(guardLines)
 		langPrescreenRules := perfspecs.PrescreenRulesForPath(relPath)
+		commentSyntax := CommentSyntaxForPath(relPath)
 
 		for _, e := range entries {
-			stripped := strings.TrimSpace(e.text)
-			if stripped == "" || isCommentLine(stripped) {
+			code, isComment := StripLeadingComments(e.text, commentSyntax)
+			if isComment {
 				continue
 			}
 
-			hasLParen := strings.IndexByte(e.text, '(') >= 0
+			hasLParen := strings.IndexByte(code, '(') >= 0
 
 			// 2a. Regex literal scan for non-Python files (or Python files absent on disk).
-			if (hasLParen || strings.Contains(e.text, "qr")) && !astParsedPyFiles[relPath] {
-				for _, lit := range extractRegexLiteralsFromLineForPath(e.text, relPath) {
+			if (hasLParen || strings.Contains(code, "qr")) && !astParsedPyFiles[relPath] {
+				for _, lit := range extractRegexLiteralsFromLineForPath(code, relPath) {
 					if HasNestedQuantifier(lit) {
 						if !appendFinding(PrescreenFinding{
 							Category: CategoryPerformance,
@@ -2191,7 +2298,7 @@ func scanDiffPerformance(
 			}
 
 			// 2b. Unbounded whole-file read check (O(log N) guard lookup via sort.SearchInts).
-			if matchesUnboundedReadForPath(e.text, relPath) {
+			if matchesUnboundedReadForPath(code, relPath) {
 				guardIdx := sort.SearchInts(guardLines, e.line-maxPerfGuardWindow)
 				hasNearbyGuard := guardIdx < len(guardLines) && guardLines[guardIdx] <= e.line+maxPerfGuardWindow
 				if !hasNearbyGuard {
@@ -2202,7 +2309,7 @@ func scanDiffPerformance(
 						Path:     relPath,
 						Line:     intPtr(e.line),
 						Summary:  "Unbounded whole-file read without an apparent size guard",
-						Snippet:  compactSnippet(stripped),
+						Snippet:  compactSnippet(code),
 					}) {
 						return findings
 					}
@@ -2211,7 +2318,7 @@ func scanDiffPerformance(
 
 			// 2c. Extension/path-scoped advisory performance rules (27 languages + 9 companion formats).
 			for _, rule := range langPrescreenRules {
-				if !rule.Matches(e.text) {
+				if !rule.Matches(code) {
 					continue
 				}
 				if !appendFinding(PrescreenFinding{
@@ -2221,7 +2328,7 @@ func scanDiffPerformance(
 					Path:     relPath,
 					Line:     intPtr(e.line),
 					Summary:  rule.Summary,
-					Snippet:  compactSnippet(stripped),
+					Snippet:  compactSnippet(code),
 				}) {
 					return findings
 				}

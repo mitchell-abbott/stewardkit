@@ -1,0 +1,363 @@
+package prescreens
+
+import (
+	"path"
+	"strings"
+)
+
+// CommentSyntax is a bitmask describing the comment delimiters valid for a file's language.
+type CommentSyntax uint16
+
+const (
+	// CommentSlashSlash enables C-family `//` line comments.
+	CommentSlashSlash CommentSyntax = 1 << iota
+	// CommentCBlock enables C-family `/* ... */` block comments.
+	CommentCBlock
+	// CommentHash enables `#` line comments (Python, Shell, Ruby, HCL, YAML, etc.).
+	CommentHash
+	// CommentDashDash enables `--` line comments (SQL, Lua).
+	CommentDashDash
+	// CommentLuaBlock enables Lua `--[[ ... ]]` and level-k `--[=[ ... ]=]` block comments.
+	CommentLuaBlock
+	// CommentApostrophe enables VB.NET `'` line comments.
+	CommentApostrophe
+	// CommentCOBOL enables COBOL free-format `*>` and fixed-format column-7 `*`/`/` comments.
+	CommentCOBOL
+	// CommentPSBlock enables PowerShell `<# ... #>` block comments.
+	CommentPSBlock
+	// CommentHTMLBlock enables HTML/XML/Vue/Svelte/Helm `<!-- ... -->` block comments.
+	CommentHTMLBlock
+)
+
+const maxLuaLongBracketEquals = 64
+
+// CommentExtRule maps a subset of extensions within a multi-format companion
+// family to their exact CommentSyntax bitmask.
+type CommentExtRule struct {
+	Extensions []string
+	Syntax     CommentSyntax
+}
+
+// CommentSyntaxCapability declares language-scoped comment-stripping syntax for
+// one canonical language or companion format family.
+type CommentSyntaxCapability struct {
+	Name       string
+	Status     LanguageSupportStatus
+	Rationale  string
+	Extensions []string
+	Syntax     CommentSyntax
+	ExtRules   []CommentExtRule
+}
+
+// AllExtensions returns every extension declared by this capability (preserving order).
+func (c CommentSyntaxCapability) AllExtensions() []string {
+	if len(c.ExtRules) == 0 {
+		return c.Extensions
+	}
+	var out []string
+	for _, r := range c.ExtRules {
+		out = append(out, r.Extensions...)
+	}
+	return out
+}
+
+// SyntaxForExtension returns the CommentSyntax declared for ext (case-insensitive)
+// within this capability, if present.
+func (c CommentSyntaxCapability) SyntaxForExtension(ext string) (CommentSyntax, bool) {
+	lower := strings.ToLower(ext)
+	if len(c.ExtRules) > 0 {
+		for _, r := range c.ExtRules {
+			for _, candidate := range r.Extensions {
+				if strings.ToLower(candidate) == lower {
+					return r.Syntax, true
+				}
+			}
+		}
+		return 0, false
+	}
+	for _, candidate := range c.Extensions {
+		if strings.ToLower(candidate) == lower {
+			return c.Syntax, true
+		}
+	}
+	return 0, false
+}
+
+// CommentSyntaxLanguageRegistry declares language-scoped comment syntax for
+// all 27 canonical languages in exact testparsers.SupportedLanguageNames() order.
+var CommentSyntaxLanguageRegistry = []CommentSyntaxCapability{
+	{Name: "Python", Status: LanguageSupported, Extensions: []string{".py", ".pyi"}, Syntax: CommentHash},
+	{Name: "JS/TS/TSX", Status: LanguageSupported, Extensions: []string{".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Go", Status: LanguageSupported, Extensions: []string{".go"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Rust", Status: LanguageSupported, Extensions: []string{".rs"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Java", Status: LanguageSupported, Extensions: []string{".java"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Kotlin", Status: LanguageSupported, Extensions: []string{".kt", ".kts"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "C#", Status: LanguageSupported, Extensions: []string{".cs"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Swift", Status: LanguageSupported, Extensions: []string{".swift"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "PHP", Status: LanguageSupported, Extensions: []string{".php", ".phtml"}, Syntax: CommentSlashSlash | CommentCBlock | CommentHash},
+	{Name: "Zig", Status: LanguageSupported, Extensions: []string{".zig", ".zon"}, Syntax: CommentSlashSlash},
+	{Name: "C/C++", Status: LanguageSupported, Extensions: []string{".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Dart", Status: LanguageSupported, Extensions: []string{".dart"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Gleam", Status: LanguageSupported, Extensions: []string{".gleam"}, Syntax: CommentSlashSlash},
+	{Name: "Elixir", Status: LanguageSupported, Extensions: []string{".ex", ".exs"}, Syntax: CommentHash},
+	{Name: "Scala", Status: LanguageSupported, Extensions: []string{".scala", ".sc"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Ruby", Status: LanguageSupported, Extensions: []string{".rb", ".rake", ".gemspec"}, Syntax: CommentHash},
+	{Name: "Lua", Status: LanguageSupported, Extensions: []string{".lua", ".rockspec"}, Syntax: CommentDashDash | CommentLuaBlock},
+	{Name: "Perl", Status: LanguageSupported, Extensions: []string{".pl", ".pm", ".t"}, Syntax: CommentHash},
+	{Name: "Bats", Status: LanguageSupported, Extensions: []string{".bats", ".sh", ".bash", ".zsh"}, Syntax: CommentHash},
+	{Name: "PowerShell", Status: LanguageSupported, Extensions: []string{".ps1", ".psm1", ".psd1"}, Syntax: CommentHash | CommentPSBlock},
+	{Name: "R", Status: LanguageSupported, Extensions: []string{".r", ".R", ".Rmd"}, Syntax: CommentHash},
+	{Name: "VB.NET", Status: LanguageSupported, Extensions: []string{".vb"}, Syntax: CommentApostrophe},
+	{Name: "SQL", Status: LanguageSupported, Extensions: []string{".sql"}, Syntax: CommentDashDash | CommentCBlock},
+	{Name: "COBOL", Status: LanguageSupported, Extensions: []string{".cbl", ".cob", ".cpy", ".cut"}, Syntax: CommentCOBOL},
+	{Name: "Terraform/OpenTofu", Status: LanguageSupported, Extensions: []string{".tf", ".tfvars", ".tofu", ".hcl"}, Syntax: CommentHash | CommentSlashSlash | CommentCBlock},
+	{Name: "OPA/Rego", Status: LanguageSupported, Extensions: []string{".rego"}, Syntax: CommentHash},
+	{Name: "Helm", Status: LanguageSupported, Extensions: []string{".tpl", ".yaml", ".yml"}, Syntax: CommentHash | CommentHTMLBlock},
+}
+
+// CommentSyntaxCompanionRegistry declares language-scoped comment syntax for
+// all 9 canonical companion format families in exact perfspecs.CompanionFormatNames order.
+var CommentSyntaxCompanionRegistry = []CommentSyntaxCapability{
+	{
+		Name:   "Web Markup & Components",
+		Status: LanguageSupported,
+		ExtRules: []CommentExtRule{
+			{Extensions: []string{".html", ".htm"}, Syntax: CommentHTMLBlock},
+			{Extensions: []string{".vue", ".svelte", ".astro", ".mdx"}, Syntax: CommentHTMLBlock | CommentSlashSlash | CommentCBlock},
+			{Extensions: []string{".jsx", ".tsx"}, Syntax: CommentSlashSlash | CommentCBlock},
+		},
+	},
+	{
+		Name:   "Web Stylesheets",
+		Status: LanguageSupported,
+		ExtRules: []CommentExtRule{
+			{Extensions: []string{".css"}, Syntax: CommentCBlock},
+			{Extensions: []string{".scss", ".sass", ".less"}, Syntax: CommentSlashSlash | CommentCBlock},
+		},
+	},
+	{
+		Name:       "GDScript",
+		Status:     LanguageSupported,
+		Extensions: []string{".gd"},
+		Syntax:     CommentHash,
+	},
+	{
+		Name:   "Game Engine & Shaders",
+		Status: LanguageSupported,
+		ExtRules: []CommentExtRule{
+			{
+				Extensions: []string{
+					".gdshader", ".shader", ".compute", ".cginc", ".hlsl", ".glsl",
+					".wgsl", ".vert", ".frag", ".comp", ".usf", ".ush", ".metal",
+				},
+				Syntax: CommentSlashSlash | CommentCBlock,
+			},
+			{
+				Extensions: []string{".tscn", ".tres", ".uproject", ".uplugin"},
+				Syntax:     0,
+			},
+		},
+	},
+	{
+		Name:   "Mobile Layout & Apple UI",
+		Status: LanguageSupported,
+		ExtRules: []CommentExtRule{
+			{Extensions: []string{".m", ".mm"}, Syntax: CommentSlashSlash | CommentCBlock},
+			{Extensions: []string{".storyboard", ".xib", ".xml"}, Syntax: CommentHTMLBlock},
+		},
+	},
+	{
+		Name:   "Desktop UI",
+		Status: LanguageSupported,
+		ExtRules: []CommentExtRule{
+			{Extensions: []string{".qml"}, Syntax: CommentSlashSlash | CommentCBlock},
+			{Extensions: []string{".xaml", ".ui"}, Syntax: CommentHTMLBlock},
+		},
+	},
+	{
+		Name:       "Notebooks",
+		Status:     LanguageNotApplicable,
+		Rationale:  "Jupyter .ipynb notebooks are strict JSON documents with no native comment syntax",
+		Extensions: []string{".ipynb"},
+		Syntax:     0,
+	},
+	{
+		Name:   "Web & App Bundlers",
+		Status: LanguageSupported,
+		ExtRules: []CommentExtRule{
+			{Extensions: []string{".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"}, Syntax: CommentSlashSlash | CommentCBlock},
+			{Extensions: []string{".json"}, Syntax: 0},
+			{Extensions: []string{".yaml", ".yml"}, Syntax: CommentHash | CommentHTMLBlock},
+			{Extensions: []string{".toml"}, Syntax: CommentHash},
+		},
+	},
+	{
+		Name:   "Containers & Serverless",
+		Status: LanguageSupported,
+		ExtRules: []CommentExtRule{
+			{Extensions: []string{".toml"}, Syntax: CommentHash},
+			{Extensions: []string{".yaml", ".yml"}, Syntax: CommentHash | CommentHTMLBlock},
+		},
+	},
+}
+
+var extToCommentSyntax map[string]CommentSyntax
+
+func init() {
+	extToCommentSyntax = make(map[string]CommentSyntax, 128)
+	registerCap := func(cap CommentSyntaxCapability) {
+		seenExt := make(map[string]bool)
+		if len(cap.ExtRules) > 0 {
+			for _, rule := range cap.ExtRules {
+				for _, rawExt := range rule.Extensions {
+					ext := strings.ToLower(rawExt)
+					if seenExt[ext] {
+						continue
+					}
+					seenExt[ext] = true
+					extToCommentSyntax[ext] = rule.Syntax
+				}
+			}
+			return
+		}
+		for _, rawExt := range cap.Extensions {
+			ext := strings.ToLower(rawExt)
+			if seenExt[ext] {
+				continue
+			}
+			seenExt[ext] = true
+			extToCommentSyntax[ext] = cap.Syntax
+		}
+	}
+	for _, cap := range CommentSyntaxLanguageRegistry {
+		registerCap(cap)
+	}
+	for _, cap := range CommentSyntaxCompanionRegistry {
+		registerCap(cap)
+	}
+	// Additional common build/doc companion extensions outside the 27+9 registries.
+	extToCommentSyntax[".mk"] = CommentHash
+	extToCommentSyntax[".md"] = CommentHTMLBlock
+	extToCommentSyntax[".markdown"] = CommentHTMLBlock
+}
+
+// CommentSyntaxForPath returns the language-scoped CommentSyntax for relPath.
+// Unknown extensions receive a conservative fallback (CommentSlashSlash|CommentCBlock)
+// that never suppresses `#`, `--`, `'`, `*`, `*>`, `<#`, or `<!--` executable code.
+func CommentSyntaxForPath(relPath string) CommentSyntax {
+	norm := strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")
+	if norm == "" {
+		return CommentSlashSlash | CommentCBlock
+	}
+	base := strings.ToLower(path.Base(norm))
+	if strings.HasPrefix(base, "dockerfile") {
+		return CommentHash
+	}
+	switch base {
+	case "makefile", "gnumakefile", "gemfile", "rakefile", "cpanfile":
+		return CommentHash
+	case "description":
+		return 0
+	}
+	ext := path.Ext(base)
+	if syntax, ok := extToCommentSyntax[ext]; ok {
+		return syntax
+	}
+	return CommentSlashSlash | CommentCBlock
+}
+
+func isCOBOLFixedFormatComment(rawLine string) bool {
+	if len(rawLine) < 7 {
+		return false
+	}
+	if rawLine[6] != '*' && rawLine[6] != '/' {
+		return false
+	}
+	for i := 0; i < 6; i++ {
+		c := rawLine[i]
+		if c != ' ' && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// StripLeadingComments strips leading whitespace and any closed same-line block
+// comments valid for syntax in strictly O(len(rawLine)) time.
+//
+// If the line is blank, starts with a language-valid line comment, starts with
+// an unclosed block comment (no closing delimiter on that line), or contains
+// nothing after stripping closed same-line block comments, it returns ("", true).
+// Otherwise it returns the remaining executable code slice and false.
+func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, isCommentOnly bool) {
+	if syntax&CommentCOBOL != 0 && isCOBOLFixedFormatComment(rawLine) {
+		return "", true
+	}
+
+	rem := strings.TrimRight(rawLine, " \t\r")
+	for {
+		rem = strings.TrimLeft(rem, " \t")
+		if rem == "" {
+			return "", true
+		}
+
+		// Lua block comments (`--[[ ... ]]` and level-k `--[=[ ... ]=]`) must be
+		// checked before `--` line comments.
+		if syntax&CommentLuaBlock != 0 && strings.HasPrefix(rem, "--[") {
+			eq := 0
+			for 3+eq < len(rem) && eq <= maxLuaLongBracketEquals && rem[3+eq] == '=' {
+				eq++
+			}
+			if eq <= maxLuaLongBracketEquals && 3+eq < len(rem) && rem[3+eq] == '[' {
+				bodyStart := 3 + eq + 1
+				closing := "]" + strings.Repeat("=", eq) + "]"
+				endRel := strings.Index(rem[bodyStart:], closing)
+				if endRel < 0 {
+					return "", true
+				}
+				rem = rem[bodyStart+endRel+len(closing):]
+				continue
+			}
+		}
+
+		if (syntax&CommentSlashSlash != 0 && strings.HasPrefix(rem, "//")) ||
+			(syntax&CommentHash != 0 && strings.HasPrefix(rem, "#")) ||
+			(syntax&CommentDashDash != 0 && strings.HasPrefix(rem, "--")) ||
+			(syntax&CommentApostrophe != 0 && strings.HasPrefix(rem, "'")) ||
+			(syntax&CommentCOBOL != 0 && strings.HasPrefix(rem, "*>")) {
+			return "", true
+		}
+
+		if syntax&CommentCBlock != 0 && strings.HasPrefix(rem, "/*") {
+			endRel := strings.Index(rem[2:], "*/")
+			if endRel < 0 {
+				return "", true
+			}
+			rem = rem[2+endRel+2:]
+			continue
+		}
+		if syntax&CommentPSBlock != 0 && strings.HasPrefix(rem, "<#") {
+			endRel := strings.Index(rem[2:], "#>")
+			if endRel < 0 {
+				return "", true
+			}
+			rem = rem[2+endRel+2:]
+			continue
+		}
+		if syntax&CommentHTMLBlock != 0 && strings.HasPrefix(rem, "<!--") {
+			endRel := strings.Index(rem[4:], "-->")
+			if endRel < 0 {
+				return "", true
+			}
+			rem = rem[4+endRel+3:]
+			continue
+		}
+
+		return rem, false
+	}
+}
+
+// StripLeadingCommentsForPath strips leading language-scoped comments for relPath.
+func StripLeadingCommentsForPath(rawLine, relPath string) (code string, isCommentOnly bool) {
+	return StripLeadingComments(rawLine, CommentSyntaxForPath(relPath))
+}

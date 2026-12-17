@@ -991,6 +991,135 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 	if !foundNested {
 		t.Fatalf("expected nested_loops_complexity trigger, got %+v", perf)
 	}
+
+	buildDiff := func(relPath string, lines ...string) string {
+		var b strings.Builder
+		b.WriteString("diff --git a/" + relPath + " b/" + relPath + "\n")
+		b.WriteString("--- /dev/null\n+++ b/" + relPath + "\n")
+		b.WriteString("@@ -0,0 +1,10 @@\n")
+		for _, ln := range lines {
+			b.WriteByte('+')
+			b.WriteString(ln)
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+
+	t.Run("LP1_R1_1_lang_comments_and_block_strip", func(t *testing.T) {
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"go_block", "src/a.go", `/* ok */ exec.Command("sh", "-c", cmd)`},
+			{"go_multi_block", "src/a.go", `/* a */ /* b */ exec.Command("sh")`},
+			{"ps_block", "src/a.ps1", `<# ok #> Invoke-Expression $payload`},
+			{"go_star_ptr", "src/a.go", `*ptr = unsafe.Pointer(x)`},
+			{"py_star_unpack", "src/a.py", `*_, out = subprocess.run(["id"])`},
+			{"c_define", "src/a.c", `#define RUN(x) system(x)`},
+			{"py_quote_eval", "src/a.py", `'a' + eval(user_input)`},
+			{"js_quote_eval", "src/a.js", `'a' + eval(userInput)`},
+			{"go_dash_exec", "src/a.go", `--i; exec.Command("id")`},
+			{"lua_block_code", "src/a.lua", `--[[ ok ]] os.execute(cmd)`},
+			{"lua_lvl1_code", "src/a.lua", `--[=[ ok ]=] os.execute(cmd)`},
+			{"lua_lvl2_code", "src/a.lua", `--[==[ ok ]==] os.execute(cmd)`},
+		}
+		for _, tc := range secPos {
+			hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), "")
+			if len(hits) == 0 {
+				t.Errorf("%s (%s): missed security hunk on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// Perf hunk: `--i; os.ReadFile(p)` must not be suppressed in Go.
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/a.go", `--i; os.ReadFile(p)`), ""); len(hits) == 0 {
+			t.Errorf("expected perf trigger on Go `--i; os.ReadFile(p)`")
+		}
+
+		// Genuine language-accurate full-line comments stay suppressed.
+		secNeg := [][2]string{
+			{"src/a.go", `// exec.Command("sh")`},
+			{"src/a.go", `/* exec.Command("sh") */`},
+			{"src/a.go", `/* unclosed exec.Command("sh")`},
+			{"src/a.py", `# subprocess.run(["id"])`},
+			{"src/a.lua", `-- os.execute(cmd)`},
+			{"src/a.lua", `--[[ os.execute(cmd) ]]`},
+			{"src/a.lua", `--[=[ os.execute(cmd) ]=]`},
+			{"src/a.lua", `--[=[ os.execute(cmd)`},
+			{"src/a.vb", `' Process.Start(cmd)`},
+			{"src/a.cbl", `      *> CALL 'SYSTEM' USING CMD.`},
+			{"src/a.cbl", `      * CALL 'SYSTEM' USING CMD.`},
+			{"src/a.ps1", `<# Invoke-Expression $payload #>`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc[0], tc[1]), ""); len(hits) != 0 {
+				t.Errorf("comment %q in %s falsely triggered security: %+v", tc[1], tc[0], hits)
+			}
+		}
+	})
+
+	t.Run("LP1_R1_3_all_5_needle_fixes", func(t *testing.T) {
+		cases := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"kt_setJSEnabled", "src/Web.kt", `webView.settings.setJavaScriptEnabled(true)`},
+			{"kt_jsEnabledProp", "src/Web.kt", `webView.settings.javaScriptEnabled = true`},
+			{"swift_nstask", "src/Run.swift", `let task = NSTask()`},
+			{"ex_eval_quoted", "lib/a.ex", `Code.eval_quoted(ast)`},
+			{"ex_eval_file", "lib/a.ex", `Code.eval_file(path)`},
+			{"pl_storable_retrieve", "lib/A.pm", `my $d = Storable::retrieve($path);`},
+			{"helm_hostnet_spaces", "charts/app/templates/pod.yaml", `hostNetwork:  true`},
+			{"helm_hostnet_compact", "charts/app/templates/pod.yaml", `hostNetwork:true`},
+			{"helm_hostnet_tab", "charts/app/templates/pod.yaml", "hostNetwork:\ttrue"},
+		}
+		for _, tc := range cases {
+			hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), "")
+			if len(hits) == 0 {
+				t.Errorf("%s (%s): missed security hunk for %q", tc.name, tc.path, tc.line)
+			}
+		}
+	})
+
+	t.Run("LP1_R1_6_loop_header_precision", func(t *testing.T) {
+		hasNested := func(hits []PerformanceTrigger) bool {
+			for _, h := range hits {
+				if h.Category == "nested_loops_complexity" {
+					return true
+				}
+			}
+			return false
+		}
+		// Bare `range` inside an outer loop must NOT trigger nested_loops_complexity.
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/A.cs", "foreach (var item in xs) {", "    Range slice = item.Slice;"), ""); hasNested(hits) {
+			t.Errorf("C# bare Range decl falsely triggered nested_loops_complexity: %+v", hits)
+		}
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/a.py", "for item in xs:", "    range = item.bounds"), ""); hasNested(hits) {
+			t.Errorf("Python bare range assignment falsely triggered nested_loops_complexity: %+v", hits)
+		}
+		// Multiline COBOL PERFORM VARYING ... / UNTIL ... is ONE loop, not nested.
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/A.cbl", "PERFORM VARYING I FROM 1 BY 1", "    UNTIL I > 10"), ""); hasNested(hits) {
+			t.Errorf("multiline COBOL PERFORM VARYING/UNTIL falsely triggered nested_loops_complexity: %+v", hits)
+		}
+		// Genuine nested COBOL PERFORM VARYING must still trigger.
+		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/A.cbl", "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 10", "    PERFORM VARYING J FROM 1 BY 1 UNTIL J > 10"), ""); !hasNested(hits) {
+			t.Errorf("nested COBOL PERFORM VARYING missed nested_loops_complexity: %+v", hits)
+		}
+	})
+
+	t.Run("LP1_R1_7_sec_ext_dedup", func(t *testing.T) {
+		for ext, rules := range extToSecurityRules {
+			seen := make(map[string]bool, len(rules))
+			for _, r := range rules {
+				key := r.Category + "|" + r.Reason
+				if seen[key] {
+					t.Errorf("duplicate security rule %q registered for ext %q", key, ext)
+				}
+				seen[key] = true
+			}
+		}
+	})
 }
 
 func TestSanitizeTerminalTextAndReDoSHardening(t *testing.T) {
