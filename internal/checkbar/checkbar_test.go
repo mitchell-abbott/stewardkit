@@ -604,6 +604,23 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 			t.Errorf("collectTestsDocRelFiles(repoRoot) = %v, want %v", gotRoot, want)
 		}
 	})
+
+	t.Run("LP1_R1_10_uppercase_R_runtime_vs_lowercase_r_figure", func(t *testing.T) {
+		rRepo := t.TempDir()
+		writeFileTest(t, rRepo, "docs/tests.md", "# Tests\n\n- Verifies R 4.4 runtime compatibility.\n")
+		if vs, errs := ScanTestsDocForFigures(rRepo, "docs/tests.md", false); len(errs) != 0 || len(vs) != 0 {
+			t.Errorf("ScanTestsDocForFigures('R 4.4') = (%+v, %v), want zero violations", vs, errs)
+		}
+
+		writeFileTest(t, rRepo, "docs/stat.md", "# Tests\n\n- Correlation r 0.95 and radius r 12.5.\n")
+		vs, errs := ScanTestsDocForFigures(rRepo, "docs/stat.md", false)
+		if len(errs) != 0 || len(vs) != 2 {
+			t.Fatalf("ScanTestsDocForFigures('r 0.95 / r 12.5') = (%+v, %v), want 2 decimal_number violations", vs, errs)
+		}
+		if vs[0].Match != "0.95" || vs[1].Match != "12.5" {
+			t.Errorf("expected matches [0.95, 12.5], got [%s, %s]", vs[0].Match, vs[1].Match)
+		}
+	})
 }
 
 func TestCheckBarRealCasesOnlyAllowsISODatesInTestsDoc(t *testing.T) {
@@ -2049,7 +2066,9 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 				`|\b(?:rfc|pep|cve|cwe|wcag)\s+\d+(?:\.\d+)*` +
 				`|\bv\d+(?:\.\d+)*` +
 				`)|(` +
-				`\b(?:python|windows|macos|linux|node\.js|node|go|rust|java|kotlin|swift|php|ruby|perl|lua|dart|scala|elixir|gleam|zig|vb|c#|c\+\+)\s+\d+(?:\.\d+)*\+?` +
+				`\b(?:python|windows|macos|linux|node\.js|node|go|rust|java|kotlin|swift|php|ruby|perl|lua|dart|scala|elixir|gleam|zig|bats|bash|shell|zsh|powershell|vb\.net|vb|sql|postgresql|postgres|mysql|sqlite|cobol|terraform|opentofu|opa|rego|helm|typescript|javascript|deno|bun|c#|c\+\+)\s+\d+(?:\.\d+)*\+?` +
+				`)|(` +
+				`\br\s+\d+(?:\.\d+)*\+?` +
 				`)`,
 		)
 		refStrip := func(s string) string {
@@ -2064,6 +2083,9 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 			for _, m := range matches {
 				start, end := m[0], m[1]
 				if m[2] != -1 && isWordAtByte(s, end) {
+					continue
+				}
+				if m[6] != -1 && s[start] != 'R' {
 					continue
 				}
 				b.WriteString(s[pos:start])
@@ -2152,6 +2174,19 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 			{"Gleam 1.5", true},
 			{"Zig 0.13", true},
 			{"VB 16.9", true},
+			{"VB.NET 16.9", true},
+			{"R 4.4", true},
+			{"r 0.95", false},
+			{"r 12.5", false},
+			{"Bats 1.11", true},
+			{"PowerShell 7.4", true},
+			{"SQL 2023.1", true},
+			{"PostgreSQL 16.2", true},
+			{"COBOL 3.2", true},
+			{"Terraform 1.9", true},
+			{"Rego 1.0", true},
+			{"Helm 3.16", true},
+			{"TypeScript 5.7", true},
 			{"C# 12", true},
 			{"C++ 20+", true},
 			{"c#  12.0+", true},

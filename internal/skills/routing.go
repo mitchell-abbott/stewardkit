@@ -17,6 +17,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
 var oidHexRE = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
@@ -191,6 +192,7 @@ var (
 		".cjs":     true,
 		".sh":      true,
 		".bash":    true,
+		".zsh":     true,
 		".bats":    true,
 		".ps1":     true,
 		".psm1":    true,
@@ -210,6 +212,7 @@ var (
 		".tf":     true,
 		".tfvars": true,
 		".tofu":   true,
+		".hcl":    true,
 		".rego":   true,
 		".tpl":    true,
 	}
@@ -223,6 +226,61 @@ var (
 		"serverless.yaml": true,
 	}
 )
+
+// RoutingLanguageSpec declares canonical production and test sample paths and
+// expected specialist domains for one language or companion format.
+type RoutingLanguageSpec struct {
+	Name        string
+	IsCompanion bool
+	ProdPaths   []string
+	ProdDomain  string
+	TestPaths   []string
+	TestDomain  string
+	Rationale   string
+}
+
+// RoutingLanguageRegistry lists all 36 canonical specialist-routing entries:
+// all 27 languages in exact testparsers.SupportedLanguageNames() order followed
+// by all 9 companion formats in exact perfspecs.CompanionFormatNames order.
+var RoutingLanguageRegistry = []RoutingLanguageSpec{
+	{Name: "Python", ProdPaths: []string{"src/app.py", "src/types.pyi"}, ProdDomain: "backend", TestPaths: []string{"tests/test_app.py", "src/app_test.py"}, TestDomain: "testing"},
+	{Name: "JS/TS/TSX", ProdPaths: []string{"src/api.ts", "src/worker.mts"}, ProdDomain: "backend", TestPaths: []string{"src/api.test.ts", "src/app.spec.tsx"}, TestDomain: "testing"},
+	{Name: "Go", ProdPaths: []string{"cmd/server.go"}, ProdDomain: "backend", TestPaths: []string{"cmd/server_test.go"}, TestDomain: "testing"},
+	{Name: "Rust", ProdPaths: []string{"src/lib.rs"}, ProdDomain: "backend", TestPaths: []string{"tests/integration.rs", "src/math_test.rs"}, TestDomain: "testing"},
+	{Name: "Java", ProdPaths: []string{"src/Service.java"}, ProdDomain: "backend", TestPaths: []string{"src/ServiceTest.java"}, TestDomain: "testing"},
+	{Name: "Kotlin", ProdPaths: []string{"src/Screen.kt", "build.kts"}, ProdDomain: "mobile", TestPaths: []string{"src/ScreenTest.kt"}, TestDomain: "testing"},
+	{Name: "C#", ProdPaths: []string{"src/Service.cs"}, ProdDomain: "backend", TestPaths: []string{"src/ServiceTests.cs"}, TestDomain: "testing"},
+	{Name: "Swift", ProdPaths: []string{"Sources/App.swift"}, ProdDomain: "mobile", TestPaths: []string{"Sources/AppTests.swift"}, TestDomain: "testing"},
+	{Name: "PHP", ProdPaths: []string{"src/Controller.php", "views/home.phtml"}, ProdDomain: "backend", TestPaths: []string{"src/ControllerTest.php"}, TestDomain: "testing"},
+	{Name: "Zig", ProdPaths: []string{"src/main.zig"}, ProdDomain: "backend", TestPaths: []string{"src/math_test.zig", "tests/unit.zig"}, TestDomain: "testing"},
+	{Name: "C/C++", ProdPaths: []string{"src/engine.cpp", "include/engine.hpp"}, ProdDomain: "backend", TestPaths: []string{"src/engine_test.cpp"}, TestDomain: "testing"},
+	{Name: "Dart", ProdPaths: []string{"lib/main.dart"}, ProdDomain: "mobile", TestPaths: []string{"lib/main_test.dart"}, TestDomain: "testing"},
+	{Name: "Gleam", ProdPaths: []string{"src/app.gleam"}, ProdDomain: "backend", TestPaths: []string{"src/app_test.gleam"}, TestDomain: "testing"},
+	{Name: "Elixir", ProdPaths: []string{"lib/app.ex"}, ProdDomain: "backend", TestPaths: []string{"lib/app_test.exs"}, TestDomain: "testing"},
+	{Name: "Scala", ProdPaths: []string{"src/Main.scala", "script.sc"}, ProdDomain: "backend", TestPaths: []string{"src/MainSuite.scala"}, TestDomain: "testing"},
+	{Name: "Ruby", ProdPaths: []string{"lib/app.rb", "pkg.gemspec"}, ProdDomain: "backend", TestPaths: []string{"lib/app_spec.rb"}, TestDomain: "testing"},
+	{Name: "Lua", ProdPaths: []string{"src/mod.lua"}, ProdDomain: "backend", TestPaths: []string{"src/mod_spec.lua"}, TestDomain: "testing"},
+	{Name: "Perl", ProdPaths: []string{"lib/App.pm", "bin/run.pl"}, ProdDomain: "backend", TestPaths: []string{"t/basic.t"}, TestDomain: "testing"},
+	{Name: "Bats", ProdPaths: []string{"lib/helper.sh", "lib/env.zsh"}, ProdDomain: "backend", TestPaths: []string{"cli/smoke.bats"}, TestDomain: "testing"},
+	{Name: "PowerShell", ProdPaths: []string{"src/Deploy.ps1", "src/Mod.psm1"}, ProdDomain: "backend", TestPaths: []string{"src/Deploy.Tests.ps1"}, TestDomain: "testing"},
+	{Name: "R", ProdPaths: []string{"R/model.R", "reports/eda.Rmd"}, ProdDomain: "backend", TestPaths: []string{"R/test-model.R"}, TestDomain: "testing"},
+	{Name: "VB.NET", ProdPaths: []string{"src/Ledger.vb"}, ProdDomain: "backend", TestPaths: []string{"src/LedgerTests.vb"}, TestDomain: "testing"},
+	{Name: "SQL", ProdPaths: []string{"db/queries.sql"}, ProdDomain: "database", TestPaths: []string{"db/test_queries.sql"}, TestDomain: "testing"},
+	{Name: "COBOL", ProdPaths: []string{"src/PAYROLL.cbl", "copy/REC.cpy"}, ProdDomain: "backend", TestPaths: []string{"src/PAYROLL.cut", "src/test_payroll.cbl"}, TestDomain: "testing"},
+	{Name: "Terraform/OpenTofu", ProdPaths: []string{"infra/main.tf", "infra/stack.tofu", "infra/terragrunt.hcl"}, ProdDomain: "devops", TestPaths: []string{"infra/main.tftest.hcl", "infra/stack.tofutest.hcl"}, TestDomain: "testing"},
+	{Name: "OPA/Rego", ProdPaths: []string{"policy/authz.rego"}, ProdDomain: "devops", TestPaths: []string{"policy/authz_test.rego"}, TestDomain: "testing"},
+	{Name: "Helm", ProdPaths: []string{"charts/app/Chart.yaml", "charts/app/templates/_helpers.tpl", "charts/app/values.yaml"}, ProdDomain: "devops", TestPaths: []string{"charts/app/tests/deploy_test.yaml"}, TestDomain: "testing"},
+	// 9 Companion Formats
+	{Name: "Web Markup & Components", IsCompanion: true, ProdPaths: []string{"web/index.html", "src/App.tsx", "src/Card.vue", "src/Page.svelte"}, ProdDomain: "frontend", Rationale: "Component tests use JS/TS/TSX test conventions"},
+	{Name: "Web Stylesheets", IsCompanion: true, ProdPaths: []string{"styles/app.css", "styles/theme.scss"}, ProdDomain: "frontend", Rationale: "Declarative stylesheet files have no standalone unit test filename convention"},
+	{Name: "GDScript", IsCompanion: true, ProdPaths: []string{"scenes/player.gd"}, ProdDomain: "game-dev", TestPaths: []string{"scenes/player_test.gd"}, TestDomain: "testing"},
+	{Name: "Game Engine & Shaders", IsCompanion: true, ProdPaths: []string{"shaders/water.gdshader", "shaders/lit.glsl", "project.godot"}, ProdDomain: "game-dev", Rationale: "Shaders and engine project descriptors have no standalone unit test filename convention"},
+	{Name: "Mobile Layout & Apple UI", IsCompanion: true, ProdPaths: []string{"ios/ViewController.m", "app/src/main/res/layout/main.xml", "ios/Main.storyboard"}, ProdDomain: "mobile", Rationale: "Layout XML and Interface Builder files are declarative UI resources"},
+	{Name: "Desktop UI", IsCompanion: true, ProdPaths: []string{"ui/Main.qml", "ui/Window.xaml", "src-tauri/tauri.conf.json"}, ProdDomain: "frontend", Rationale: "Desktop UI descriptors have no standalone unit test filename convention"},
+	{Name: "Notebooks", IsCompanion: true, ProdPaths: []string{"notebooks/train.ipynb"}, ProdDomain: "backend", Rationale: "Jupyter notebooks are exploratory documents without a standalone unit test filename convention"},
+	{Name: "Web & App Bundlers", IsCompanion: true, ProdPaths: []string{"vite.config.ts", "webpack.config.js", "tsconfig.json"}, ProdDomain: "frontend", Rationale: "Bundler configuration files are declarative build configs"},
+	{Name: "Containers & Serverless", IsCompanion: true, ProdPaths: []string{"Dockerfile", "docker-compose.yml", "wrangler.toml", "serverless.yml"}, ProdDomain: "devops", Rationale: "Container and serverless manifests are declarative infrastructure descriptors"},
+}
 
 // Bool returns a pointer to v for optional boolean options fields.
 func Bool(v bool) *bool {
@@ -372,8 +430,10 @@ func classifyPathDomain(relPath string) string {
 	lowerNorm := strings.ToLower(norm)
 	suffix := strings.ToLower(posixSuffix(name))
 
-	// 1. Tests
-	if strings.HasPrefix(lowerNorm, "tests/") ||
+	// 1. Tests (canonical 27-language path-only check + companion test patterns + generic heuristics)
+	if testparsers.MatchesTestPath(norm) ||
+		testparsers.UnsupportedTestFileRe.MatchString(name) ||
+		strings.HasPrefix(lowerNorm, "tests/") ||
 		strings.HasPrefix(lowerNorm, "test/") ||
 		strings.HasPrefix(lowerName, "test_") ||
 		strings.Contains(lowerName, "_test.") ||

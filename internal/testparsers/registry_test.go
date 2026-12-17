@@ -78,6 +78,14 @@ func TestRegistryCanonicalAdaptersAndContracts(t *testing.T) {
 		if adapter.MatchesFile == nil {
 			t.Errorf("adapter %q has nil MatchesFile", adapter.Name)
 		}
+		if len(adapter.TestExtensions) == 0 {
+			t.Errorf("adapter %q has empty TestExtensions", adapter.Name)
+		}
+		for _, ext := range adapter.TestExtensions {
+			if ext == "" || ext[0] != '.' || ext != strings.ToLower(ext) {
+				t.Errorf("adapter %q has non-canonical TestExtension %q (want lowercase starting with '.')", adapter.Name, ext)
+			}
+		}
 		if adapter.Discover == nil {
 			t.Errorf("adapter %q has nil Discover", adapter.Name)
 		}
@@ -283,6 +291,128 @@ func TestRegistryAdapterForFileAll27Languages(t *testing.T) {
 	if adapter, ok := testparsers.AdapterForFile(plain, "README.md"); ok || adapter != nil {
 		t.Errorf("AdapterForFile(README.md) = (%v, %v), want (nil, false)", adapter, ok)
 	}
+
+	t.Run("matches_test_path_all_27_languages_no_io", func(t *testing.T) {
+		for _, tc := range cases {
+			if !testparsers.MatchesTestPath(tc.rel) {
+				t.Errorf("MatchesTestPath(%q) = false, want true (%s)", tc.rel, tc.wantLang)
+			}
+			winPath := strings.ReplaceAll(tc.rel, "/", `\`)
+			if !testparsers.MatchesTestPath(winPath) {
+				t.Errorf("MatchesTestPath(%q) = false, want true (%s)", winPath, tc.wantLang)
+			}
+			dotPath := "./" + tc.rel
+			adapter, ok := testparsers.AdapterForTestPath(dotPath)
+			if !ok || adapter == nil || adapter.Name != tc.wantLang {
+				t.Errorf("AdapterForTestPath(%q) = (%v, %v), want (%q, true)", dotPath, adapter, ok, tc.wantLang)
+			}
+		}
+
+		// Non-test production paths (including Rust/Zig files outside tests/ that
+		// would require content probing on disk) must return false without I/O.
+		prodPaths := []string{
+			"",
+			".",
+			"/",
+			"tests/",
+			"README.md",
+			"src/app.py",
+			"src/api.ts",
+			"cmd/server.go",
+			"src/lib.rs",
+			"tests/mod.rs",
+			"src/Service.java",
+			"src/Screen.kt",
+			"src/Service.cs",
+			"Sources/App.swift",
+			"src/Controller.php",
+			"src/main.zig",
+			"src/engine.cpp",
+			"lib/main.dart",
+			"src/app.gleam",
+			"lib/app.ex",
+			"src/Main.scala",
+			"lib/app.rb",
+			"src/mod.lua",
+			"lib/App.pm",
+			"scripts/deploy.sh",
+			"scripts/Deploy.ps1",
+			"R/model.R",
+			"src/Ledger.vb",
+			"db/queries.sql",
+			"src/PAYROLL.cbl",
+			"infra/main.tf",
+			"policy/authz.rego",
+			"charts/app/values.yaml",
+		}
+		for _, p := range prodPaths {
+			if testparsers.MatchesTestPath(p) {
+				t.Errorf("MatchesTestPath(%q) = true, want false", p)
+			}
+			if a, ok := testparsers.AdapterForTestPath(p); ok || a != nil {
+				t.Errorf("AdapterForTestPath(%q) = (%v, %v), want (nil, false)", p, a, ok)
+			}
+		}
+	})
+
+	t.Run("LP1_R1_9_ext_indexed_dispatch_parity", func(t *testing.T) {
+		linearScan := func(relPosix string) (*testparsers.LanguageAdapter, bool) {
+			raw := strings.ReplaceAll(strings.TrimSpace(relPosix), `\`, "/")
+			for strings.HasPrefix(raw, "./") {
+				raw = raw[2:]
+			}
+			raw = strings.TrimLeft(raw, "/")
+			if raw == "" || raw == "." || strings.HasSuffix(raw, "/") {
+				return nil, false
+			}
+			norm := filepath.ToSlash(filepath.Clean(raw))
+			if norm == "" || norm == "." || norm == ".." {
+				return nil, false
+			}
+			base := filepath.Base(norm)
+			if base == "" || base == "." || base == "/" || base == ".." {
+				return nil, false
+			}
+			for i := range testparsers.AllLanguageAdapters {
+				a := &testparsers.AllLanguageAdapters[i]
+				if a.MatchesPathOnly != nil {
+					if matched, _ := a.MatchesPathOnly(base, norm); matched {
+						return a, true
+					}
+					continue
+				}
+				if a.MatchesFile != nil && a.MatchesFile(base, norm) {
+					return a, true
+				}
+			}
+			return nil, false
+		}
+
+		allPaths := []string{
+			"tests/test_py.py", "tests/test_py.PY", "tests/app.test.tsx", "tests/app.spec.mts",
+			"pkg/math_test.go", "tests/math.rs", "src/lib.rs", "tests/MathTest.java",
+			"tests/MathTest.kt", "tests/MathTests.cs", "tests/MathTests.swift", "tests/MathTest.php",
+			"tests/math_test.zig", "src/main.zig", "tests/math_test.cpp", "tests/math_test.c",
+			"tests/math_test.dart", "tests/math_test.gleam", "tests/math_test.exs",
+			"tests/MathSuite.scala", "tests/math_spec.rb", "tests/math_spec.lua",
+			"tests/math.t", "tests/math.T", "tests/math.bats",
+			"tests/Math.Tests.ps1", "tests/math.tests.PS1",
+			"tests/test-math.R", "tests/test_math.r", "tests/MathTests.vb", "tests/MathTests.VB",
+			"tests/test_math.sql", "tests/test_math.SQL",
+			"tests/test_math.cbl", "tests/TEST_MATH.CBL", "tests/math.cut", "tests/math.CUT",
+			"tests/math.tftest.hcl", "tests/math.tofutest.hcl", "tests/math.tftest.json", "tests/math.tofutest.JSON",
+			"tests/policy_test.rego", "tests/policy_test.REGO",
+			"charts/app/tests/deploy_test.yaml", "charts/app/tests/deploy_test.YAML", "charts/app/tests/deploy_test.yml",
+			"README.md", "docs/intent.md", "Makefile", ".gitignore", "config.toml", "src/app.py",
+		}
+		for _, p := range allPaths {
+			gotA, gotOK := testparsers.AdapterForTestPath(p)
+			wantA, wantOK := linearScan(p)
+			if gotOK != wantOK || (gotA == nil) != (wantA == nil) || (gotA != nil && gotA.Name != wantA.Name) {
+				t.Errorf("AdapterForTestPath(%q) = (%v, %v), linear scan = (%v, %v)", p, gotA, gotOK, wantA, wantOK)
+			}
+		}
+	})
 }
 
 func TestRegistryMatchAdapterInRootAndSourceHooks(t *testing.T) {

@@ -404,7 +404,7 @@ var LanguagePerfSpecList = []LanguagePerfSpec{
 	},
 	{
 		Name:         "Bats",
-		Extensions:   []string{".bats", ".sh", ".bash"},
+		Extensions:   []string{".bats", ".sh", ".bash", ".zsh"},
 		SkillsDomain: "backend",
 		PerfDomains:  []string{"systems_memory_build"},
 		HunkRules: []PerfHunkRule{
@@ -516,7 +516,7 @@ var LanguagePerfSpecList = []LanguagePerfSpec{
 	},
 	{
 		Name:         "Terraform/OpenTofu",
-		Extensions:   []string{".tf", ".tfvars", ".tofu"},
+		Extensions:   []string{".tf", ".tfvars", ".tofu", ".hcl"},
 		SkillsDomain: "devops",
 		PerfDomains:  []string{"systems_memory_build", "api_network_realtime"},
 		PathCategory: "iac_policy_cloud",

@@ -631,6 +631,60 @@ func TestPrepareSweepAuditTriggersPrescreenEscalationAndToggles(t *testing.T) {
 	if !strings.Contains(offRep.BundleMarkdown, "**Performance Audit Required:** disabled (`bar.performance_audit = false`)") {
 		t.Errorf("missing disabled performance audit banner")
 	}
+
+	t.Run("LP1_R1_5_symbol_modifiers_and_control_flow", func(t *testing.T) {
+		buildDiff := func(path string, lines ...string) string {
+			var b strings.Builder
+			b.WriteString("diff --git a/" + path + " b/" + path + "\n--- /dev/null\n+++ b/" + path + "\n@@ -0,0 +1,5 @@\n")
+			for _, ln := range lines {
+				b.WriteByte('+')
+				b.WriteString(ln)
+				b.WriteByte('\n')
+			}
+			return b.String()
+		}
+
+		// Positive: Terraform data block, Kotlin/Scala data/case/value classes, PowerShell PascalCase Function/Filter.
+		posCases := []struct {
+			path string
+			line string
+			want string
+		}{
+			{"infra/main.tf", `data "aws_ami" "ubuntu" {`, "ubuntu"},
+			{"src/User.kt", `data class AccountRecord(val id: Int)`, "AccountRecord"},
+			{"src/Email.kt", `value class EmailAddress(val raw: String)`, "EmailAddress"},
+			{"src/Event.scala", `case class AuditEvent(id: Int)`, "AuditEvent"},
+			{"src/Check.ps1", `Function Invoke-ArtifactCheck {`, "Invoke-ArtifactCheck"},
+			{"src/Check.ps1", `Filter Get-Items {`, "Get-Items"},
+		}
+		for _, tc := range posCases {
+			syms := ExtractChangedSymbols(buildDiff(tc.path, tc.line), 10)
+			found := false
+			for _, s := range syms {
+				if s == tc.want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("ExtractChangedSymbols(%q) = %v, want %q", tc.line, syms, tc.want)
+			}
+		}
+
+		// Negative: control-flow/statement call sites must NOT be extracted as typed method declarations.
+		negLines := []string{
+			`if isHelmChartYAMLPath(norm) {`,
+			`while hasPending(q) {`,
+			`match parseInput(raw) {`,
+			`return computeTotal(items) {`,
+			`switch selectMode(cfg) {`,
+		}
+		for _, ln := range negLines {
+			if syms := ExtractChangedSymbols(buildDiff("src/flow.go", ln), 10); len(syms) != 0 {
+				t.Errorf("ExtractChangedSymbols(%q) = %v, want empty", ln, syms)
+			}
+		}
+	})
 }
 
 func TestPrepareSweepOrchestrationModesAndNoSkills(t *testing.T) {

@@ -57,6 +57,7 @@ type DocReaderFinding struct {
 // contract for one supported language.
 type LanguageAdapter struct {
 	Name                             string
+	TestExtensions                   []string
 	MatchesFile                      func(path, relPosix string) bool
 	MatchesPathOnly                  func(path, relPosix string) (matched bool, needsContent bool)
 	MatchesContent                   func(source string) bool

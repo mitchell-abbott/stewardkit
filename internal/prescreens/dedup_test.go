@@ -716,13 +716,21 @@ const (
 		writeTestFile(t, filepath.Join(repo, "node_modules", "pkg", "dup.js"), sampleGoHelperA)
 		writeTestFile(t, filepath.Join(repo, "internal", "proto", "api.pb.go"), sampleGoHelperA)
 		writeTestFile(t, filepath.Join(repo, "internal", "gen", "custom.go"), sampleGoHelperA)
-		writeTestFile(t, filepath.Join(repo, "internal", "bin", "nul.go"), sampleGoHelperA+"\x00binary")
+		writeTestFile(t, filepath.Join(repo, "internal", "binary", "nul.go"), sampleGoHelperA+"\x00binary")
+		writeTestFile(t, filepath.Join(repo, "bin", "dup.go"), sampleGoHelperA)
+		writeTestFile(t, filepath.Join(repo, "obj", "dup.cs"), sampleGoHelperA)
+		writeTestFile(t, filepath.Join(repo, "deps", "dup.ex"), sampleGoHelperA)
+		writeTestFile(t, filepath.Join(repo, "out", "dup.js"), sampleGoHelperA)
 		writeTestFile(t, filepath.Join(repo, "docs", "notes.md"), sampleGoHelperA)
 
 		diff := buildAddedDiff("vendor/lib/dup.go", sampleGoHelperA) +
 			buildAddedDiff("internal/proto/api.pb.go", sampleGoHelperA) +
 			buildAddedDiff("internal/gen/custom.go", sampleGoHelperA) +
-			buildAddedDiff("internal/bin/nul.go", sampleGoHelperA+"\x00binary") +
+			buildAddedDiff("internal/binary/nul.go", sampleGoHelperA+"\x00binary") +
+			buildAddedDiff("bin/dup.go", sampleGoHelperA) +
+			buildAddedDiff("obj/dup.cs", sampleGoHelperA) +
+			buildAddedDiff("deps/dup.ex", sampleGoHelperA) +
+			buildAddedDiff("out/dup.js", sampleGoHelperA) +
 			buildAddedDiff("docs/notes.md", sampleGoHelperA)
 
 		hits := ScanDiffDedup(repo, diff, "", false, DedupConfig{
