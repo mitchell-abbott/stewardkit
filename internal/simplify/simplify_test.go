@@ -1194,3 +1194,1303 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 		}
 	})
 }
+
+func TestSimplifyLexersAndAdversarialLinearity(t *testing.T) {
+	t.Run("comment_and_string_lexers", func(t *testing.T) {
+		repo := t.TempDir()
+
+		// PowerShell <# ... #> block comments must not trigger complexity, unused, or redundancy.
+		writeTestFile(t, repo, "ps/clean.ps1", `<#
+function _FakeOrphanPS($x) {
+    if ($x) { if ($x) { if ($x) { if ($x) { if ($x) { return $true } } } } }
+}
+#>
+function Clean-PS($x) {
+    return $x + 1
+}
+`)
+
+		// VB.NET apostrophe comments and trailing-backslash path strings ("C:\").
+		writeTestFile(t, repo, "vb/Clean.vb", `' Private Sub FakeOrphanVB()
+' If a Then If b Then If c Then If d Then If e Then Return True End If
+Public Class CleanVB
+    Public Function GetDir() As String
+        Dim p As String = "C:\"
+        ' If a Then Return True Else Return False End If
+        Return p
+    End Function
+End Class
+`)
+
+		// COBOL free-format *> and fixed-format col-7 * and / comments.
+		writeTestFile(t, repo, "cob/CLEAN.cbl", `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CLEAN-COB.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+      *    IF A > 0 IF B > 0 IF C > 0 IF D > 0 IF E > 0
+000100/    IF A > 0 IF B > 0 IF C > 0 IF D > 0 IF E > 0
+      *>   IF A > 0 IF B > 0 IF C > 0 IF D > 0 IF E > 0
+           DISPLAY "OK"
+           STOP RUN.
+`)
+
+		// Lua arbitrary-level --[===[ ... ]===] comment containing inner `]]`.
+		writeTestFile(t, repo, "lua/clean.lua", `--[===[
+local function fake_lua_orphan(x)
+  local s = [[inner]]
+  if x then if x then if x then if x then if x then return true end end end end end
+end
+]===]
+function clean_lua(x)
+  return x + 1
+end
+`)
+
+		// HTML <!-- ... --> comments must not emit identifiers.
+		htmlTokens := tokenizeFile("<!-- orphanHtml --><div class=\"x\">ok</div>", simplifyExtSpecs[".html"].style)
+		for _, tok := range htmlTokens {
+			if tok.text == "orphanHtml" {
+				t.Errorf("HTML comment leaked identifier %q into tokens", tok.text)
+			}
+		}
+
+		// R dot-identifiers and `<-` operator must tokenize identically in tokenizeFile & scanIdentifiers.
+		rSrc := "._helper <- function(df) { return(df$col) }\n._helper(tbl)\n"
+		rStyle := simplifyExtSpecs[".r"].style
+		rToks := tokenizeFile(rSrc, rStyle)
+		foundArrow := false
+		tokIdentCount := 0
+		for _, tk := range rToks {
+			if tk.kind == tokPunct && tk.text == "<-" {
+				foundArrow = true
+			}
+			if tk.kind == tokIdent && tk.text == "._helper" {
+				tokIdentCount++
+			}
+		}
+		scanIdentCount := 0
+		scanIdentifiers(rSrc, rStyle, func(ident string) {
+			if ident == "._helper" {
+				scanIdentCount++
+			}
+		})
+		if !foundArrow || tokIdentCount != 2 || scanIdentCount != 2 {
+			t.Errorf("R lexer parity mismatch: arrow=%v tokCount=%d scanCount=%d", foundArrow, tokIdentCount, scanIdentCount)
+		}
+
+		rep, err := Analyze(repo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(lexers): %v", err)
+		}
+		if len(rep.ComplexityHotspots) != 0 {
+			t.Errorf("commented code falsely triggered ComplexityHotspots: %+v", rep.ComplexityHotspots)
+		}
+		if len(rep.UnusedHelperCandidates) != 0 {
+			t.Errorf("commented code falsely triggered UnusedHelperCandidates: %+v", rep.UnusedHelperCandidates)
+		}
+		if len(rep.RedundancyPatterns) != 0 {
+			t.Errorf("commented code falsely triggered RedundancyPatterns: %+v", rep.RedundancyPatterns)
+		}
+	})
+
+	t.Run("adversarial_64kib_new_lexers_linear", func(t *testing.T) {
+		repo := t.TempDir()
+		writeTestFile(t, repo, "adv/lua1.lua", strings.Repeat("--[===\n", 10000))
+		writeTestFile(t, repo, "adv/lua2.lua", strings.Repeat("--[===[", 9000))
+		writeTestFile(t, repo, "adv/lua3.lua", strings.Repeat("if x then ", 6000))
+		writeTestFile(t, repo, "adv/ps1.ps1", strings.Repeat("<#", 32000))
+		writeTestFile(t, repo, "adv/ps2.ps1", strings.Repeat("<##>", 16000))
+		writeTestFile(t, repo, "adv/vb1.vb", strings.Repeat("' comment\n", 6000)+strings.Repeat("If a Then\n", 4000))
+		writeTestFile(t, repo, "adv/cob1.cbl", "       PROCEDURE DIVISION.\n       P1.\n"+strings.Repeat("      *> c\n", 4000)+strings.Repeat("       IF A > 0\n", 3000))
+		writeTestFile(t, repo, "adv/sh1.sh", "f() {\n"+strings.Repeat("if true; then\n", 4000)+"}\n")
+		writeTestFile(t, repo, "adv/rb1.rb", "class X\nprivate\n"+strings.Repeat("def f\n", 5000)+"end\n")
+		writeTestFile(t, repo, "adv/r1.R", strings.Repeat("._h <- function(a) { a }\n", 2500))
+		writeTestFile(t, repo, "adv/h1.html", strings.Repeat("<!--", 16000))
+
+		t0 := time.Now()
+		rep, err := Analyze(repo, Options{ScopeKind: ScopeBaseline})
+		dt := time.Since(t0)
+		if err != nil {
+			t.Fatalf("Analyze(64kib adversarial): %v", err)
+		}
+		if dt > 10*time.Second {
+			t.Fatalf("64 KiB adversarial lexer/scanner stress took %v (want < 10s)", dt)
+		}
+		if len(rep.ComplexityHotspots) > maxFindingsPerDetector ||
+			len(rep.UnusedHelperCandidates) > maxFindingsPerDetector ||
+			len(rep.RedundancyPatterns) > maxFindingsPerDetector {
+			t.Errorf("adversarial output exceeded cap %d", maxFindingsPerDetector)
+		}
+	})
+
+	// LP2-R1-1: 65,536-token Ruby `def` flood and 32,768 `do` + 32,768 `private` flood must stay O(N) (< 2s).
+	t.Run("ruby_class_stack_o1_65k", func(t *testing.T) {
+		rbStyle := simplifyExtSpecs[".rb"].style
+		defFlood := "class X\nprivate\n" + strings.Repeat("def f\n", 32768) + "end\n"
+		doPrivFlood := "class X\n" + strings.Repeat("do\n", 32768) + strings.Repeat("private\n", 32768) + "end\n"
+
+		for _, tc := range []struct {
+			name string
+			src  string
+		}{
+			{name: "def_flood", src: defFlood},
+			{name: "do_private_flood", src: doPrivFlood},
+		} {
+			toks := tokenizeFile(tc.src, rbStyle)
+			if len(toks) < 60000 {
+				t.Fatalf("%s: expected >= 60k tokens, got %d", tc.name, len(toks))
+			}
+			t0 := time.Now()
+			_ = extractRubyPrivateHelpers("adv/rb.rb", toks)
+			_ = scanRubyRedundancies("adv/rb.rb", toks)
+			if dt := time.Since(t0); dt > 2*time.Second {
+				t.Fatalf("%s took %v (want < 2s; possible O(N^2) classStack regression)", tc.name, dt)
+			}
+		}
+	})
+
+	// LP2-R1-2: Nested-header ~65k-token Lua, Elixir, and VB.NET passthrough stress tests (< 2s).
+	t.Run("keyword_passthrough_param_cap_65k", func(t *testing.T) {
+		luaSrc := strings.Repeat("local function f(", 16000) + strings.Repeat(")\nreturn 1\nend\n", 16000)
+		exSrc := strings.Repeat("defp f(", 16000) + strings.Repeat(") do\n1\nend\n", 16000)
+		vbSrc := strings.Repeat("Private Function F(", 16000) + strings.Repeat(")\nReturn 1\nEnd Function\n", 16000)
+
+		cases := []struct {
+			name string
+			ext  string
+			src  string
+		}{
+			{name: "lua", ext: ".lua", src: luaSrc},
+			{name: "elixir", ext: ".ex", src: exSrc},
+			{name: "vbnet", ext: ".vb", src: vbSrc},
+		}
+		for _, tc := range cases {
+			spec := simplifyExtSpecs[tc.ext]
+			toks := tokenizeFile(tc.src, spec.style)
+			t0 := time.Now()
+			_ = scanKeywordRedundancies("adv/stress"+tc.ext, spec.id, toks)
+			if dt := time.Since(t0); dt > 2*time.Second {
+				t.Fatalf("%s nested-header stress took %v (want < 2s; possible O(N^2) param scan)", tc.name, dt)
+			}
+		}
+	})
+
+	// LP2-R1-3: Zero per-identifier heap allocations in Pass 2 counting and low/zero per-token allocations in case-folded scanners.
+	t.Run("zero_alloc_folded_hot_loops", func(t *testing.T) {
+		vbSrc := "Public Class Bench\n    Public Sub Work(x As Integer)\n" +
+			strings.Repeat("        If SomeCondition AndAlso OtherCondition Then\n            DoSomething(x)\n        End If\n", 300) +
+			"    End Sub\nEnd Class\n"
+		psSrc := "function Invoke-Bench($x) {\n" +
+			strings.Repeat("    if ($x -and $y) { Write-Output $x }\n", 300) +
+			"}\n"
+		cobSrc := "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BENCH.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n" +
+			strings.Repeat("           IF A > 0 AND B > 0\n               DISPLAY \"OK\"\n           END-IF\n", 300) +
+			"           STOP RUN.\n"
+
+		vbStyle := simplifyExtSpecs[".vb"].style
+		psStyle := simplifyExtSpecs[".ps1"].style
+		cobStyle := simplifyExtSpecs[".cbl"].style
+
+		// Pass 2 identifier counting must do 0 heap allocs per identifier (folded AND non-folded).
+		defsFold := []privateHelperDef{{path: "a.vb", symbol: "DoSomething", line: 1, foldCase: true}}
+		countsFold, hasFold := initCandidateSymbolCounts(defsFold)
+		allocsFold := testing.AllocsPerRun(20, func() {
+			*countsFold["dosomething"] = 0
+			countCandidateIdentifiers(vbSrc, vbStyle, countsFold, hasFold)
+		})
+		if allocsFold > 0 {
+			t.Errorf("folded Pass 2 countCandidateIdentifiers allocated %.1f allocs/run (want 0)", allocsFold)
+		}
+		if *countsFold["dosomething"] != 250 {
+			t.Errorf("folded Pass 2 count mismatch: got %d, want 250 (capped)", *countsFold["dosomething"])
+		}
+
+		defsExact := []privateHelperDef{{path: "a.go", symbol: "DoSomething", line: 1, foldCase: false}}
+		countsExact, hasExact := initCandidateSymbolCounts(defsExact)
+		allocsExact := testing.AllocsPerRun(20, func() {
+			*countsExact["DoSomething"] = 0
+			countCandidateIdentifiers(vbSrc, vbStyle, countsExact, hasExact)
+		})
+		if allocsExact > 0 {
+			t.Errorf("non-folded Pass 2 countCandidateIdentifiers allocated %.1f allocs/run (want 0)", allocsExact)
+		}
+
+		// Hot-loop scanners on multi-thousand-token VB.NET, COBOL, and PowerShell inputs must NOT allocate per token.
+		vbToks := tokenizeFile(vbSrc, vbStyle)
+		psToks := tokenizeFile(psSrc, psStyle)
+		cobToks := tokenizeFile(cobSrc, cobStyle)
+
+		vbCompAllocs := testing.AllocsPerRun(10, func() {
+			_ = scanVBNetComplexity("bench.vb", vbToks)
+		})
+		if vbCompAllocs > 25 {
+			t.Errorf("scanVBNetComplexity allocated %.1f allocs on %d tokens (want <= 25)", vbCompAllocs, len(vbToks))
+		}
+		vbUnusedAllocs := testing.AllocsPerRun(10, func() {
+			_ = extractVBNetPrivateHelpers("bench.vb", vbToks)
+		})
+		if vbUnusedAllocs > 5 {
+			t.Errorf("extractVBNetPrivateHelpers allocated %.1f allocs on %d tokens (want <= 5)", vbUnusedAllocs, len(vbToks))
+		}
+		cobCompAllocs := testing.AllocsPerRun(10, func() {
+			_ = scanCOBOLComplexity("bench.cbl", cobToks)
+		})
+		if cobCompAllocs > 25 {
+			t.Errorf("scanCOBOLComplexity allocated %.1f allocs on %d tokens (want <= 25)", cobCompAllocs, len(cobToks))
+		}
+		psCompAllocs := testing.AllocsPerRun(10, func() {
+			_ = scanBraceComplexity("bench.ps1", langPowerShell, psToks)
+		})
+		if psCompAllocs > 25 {
+			t.Errorf("scanBraceComplexity(PowerShell) allocated %.1f allocs on %d tokens (want <= 25)", psCompAllocs, len(psToks))
+		}
+		psUnusedAllocs := testing.AllocsPerRun(10, func() {
+			_ = extractPowerShellPrivateHelpers("bench.ps1", psToks)
+		})
+		if psUnusedAllocs > 5 {
+			t.Errorf("extractPowerShellPrivateHelpers allocated %.1f allocs on %d tokens (want <= 5)", psUnusedAllocs, len(psToks))
+		}
+	})
+
+	// LP2-R1-4: PowerShell `"C:\"`, `'C:\'`, and `"say `"hi`" }"` single-line functions must not desync subsequent detectors or scanIdentifiers.
+	t.Run("powershell_quote_escape_rules", func(t *testing.T) {
+		psRepo := t.TempDir()
+		psSrc := "function Get-Root { return \"C:\\\" }\n" +
+			"function Get-Single { return 'C:\\' }\n" +
+			"function Say-Hi { return \"say `\"hi`\" _InsideQuoted }\" }\n" +
+			"function _UsedAfterQuote($x) { return $x + 1 }\n" +
+			"function _OrphanAfterQuote($x) { return $x + 2 }\n" +
+			"function Deep-AfterQuote($a, $b, $c, $d, $e) {\n" +
+			"    _UsedAfterQuote $a\n" +
+			"    if ($a) {\n" +
+			"        if ($b) {\n" +
+			"            if ($c) {\n" +
+			"                if ($d) {\n" +
+			"                    if ($e) { return 1 }\n" +
+			"                }\n" +
+			"            }\n" +
+			"        }\n" +
+			"    }\n" +
+			"    if ($a) { return $true } else { return $false }\n" +
+			"}\n"
+		writeTestFile(t, psRepo, "ps/quotes.ps1", psSrc)
+
+		// Verify scanIdentifiers does not leak `_InsideQuoted` from inside backtick-escaped string.
+		psStyle := simplifyExtSpecs[".ps1"].style
+		var sawInside, sawUsed int
+		scanIdentifiers(psSrc, psStyle, func(ident string) {
+			if ident == "_InsideQuoted" {
+				sawInside++
+			}
+			if ident == "_UsedAfterQuote" {
+				sawUsed++
+			}
+		})
+		if sawInside != 0 || sawUsed != 2 {
+			t.Errorf("PowerShell scanIdentifiers parity mismatch: sawInside=%d (want 0), sawUsed=%d (want 2)", sawInside, sawUsed)
+		}
+
+		rep, err := Analyze(psRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(ps quotes): %v", err)
+		}
+		foundDeep := false
+		for _, h := range rep.ComplexityHotspots {
+			if h.Symbol == "Deep-AfterQuote" {
+				foundDeep = true
+			}
+		}
+		if !foundDeep {
+			t.Errorf("expected Deep-AfterQuote hotspot after PowerShell quote strings, got %+v", rep.ComplexityHotspots)
+		}
+		foundOrphan, foundUsed := false, false
+		for _, u := range rep.UnusedHelperCandidates {
+			if u.Symbol == "_OrphanAfterQuote" {
+				foundOrphan = true
+			}
+			if u.Symbol == "_UsedAfterQuote" {
+				foundUsed = true
+			}
+		}
+		if !foundOrphan || foundUsed {
+			t.Errorf("expected _OrphanAfterQuote=true _UsedAfterQuote=false, got %+v", rep.UnusedHelperCandidates)
+		}
+		foundBoolRed := false
+		for _, r := range rep.RedundancyPatterns {
+			if r.RuleID == RuleRedundantBoolReturn {
+				foundBoolRed = true
+			}
+		}
+		if !foundBoolRed {
+			t.Errorf("expected redundant_bool_return after PowerShell quote strings, got %+v", rep.RedundancyPatterns)
+		}
+	})
+}
+
+func TestSimplifyLanguageParityNegativeControls(t *testing.T) {
+	repo := t.TempDir()
+
+	// 1. GDScript: Godot engine lifecycle callbacks must NOT be flagged unused or passthrough.
+	writeTestFile(t, repo, "gd/player.gd", `func _init():
+	pass
+
+func _ready():
+	return _used_gd(1)
+
+func _process(delta):
+	return real_step(delta)
+
+func _physics_process(delta):
+	pass
+
+func _input(event):
+	pass
+
+func _unhandled_input(event):
+	pass
+
+func _draw():
+	pass
+
+func _notification(what):
+	pass
+
+func _used_gd(x):
+	return x + 1
+
+func _mutated_gd(a, b):
+	return real_gd(b, a)
+
+func _orphan_gd_neg(x):
+	return x * 2
+`)
+
+	// 2. Dart: @override and private constructors (_MyClass) excluded; called _usedDart excluded.
+	writeTestFile(t, repo, "dart/svc.dart", `class _MyState {
+  _MyState() {}
+
+  @override
+  void _onInit() {}
+
+  int _usedDart(int x) => x + 1;
+
+  int _mutatedDart(int a, int b) {
+    return realDart(a, b + 1);
+  }
+
+  int _orphanDartNeg(int x) {
+    return x * 2;
+  }
+
+  int run(int x) {
+    return _usedDart(x);
+  }
+}
+`)
+
+	// 3. Elixir: @impl skipped; called multi-clause defp skipped; uncalled 2-clause defp flagged ONCE.
+	writeTestFile(t, repo, "ex/svc.ex", `defmodule Svc do
+  @impl true
+  defp handle_info(msg), do: msg
+
+  defp used_multi(0), do: 1
+  defp used_multi(n), do: n * used_multi(n - 1)
+
+  defp orphan_multi(0), do: 1
+  defp orphan_multi(n), do: n + 1
+
+  defp mutated_ex(a, b) do
+    real_ex(b, a)
+  end
+
+  def run(n), do: used_multi(n)
+end
+`)
+
+	// 4. Ruby: public section after private, initialize, def self.foo excluded; inline private def flagged.
+	writeTestFile(t, repo, "rb/svc.rb", `class Svc
+  def initialize(x)
+    @x = x
+  end
+
+  def self.class_helper(x)
+    x + 1
+  end
+
+  private def inline_orphan_rb(x)
+    x + 1
+  end
+
+  private
+
+  def used_priv_rb(x)
+    x + 1
+  end
+
+  def mutated_rb(a, b)
+    real_rb(b, a)
+  end
+
+  public
+
+  def public_after_priv(x)
+    used_priv_rb(x)
+  end
+end
+`)
+
+	// 5. R: called ._used_r() not flagged; uncalled ._orphan_r_neg flagged; mutated wrapper not flagged.
+	writeTestFile(t, repo, "r/svc.R", `._used_r <- function(x) { return(x + 1) }
+._orphan_r_neg <- function(x) { return(x + 2) }
+._mutated_r <- function(a, b) { return(real_r(b, a)) }
+entry_r <- function(x) { return(._used_r(x)) }
+`)
+
+	// 6. VB.NET: case-insensitive call DoWork/dowork, Sub New, Overrides excluded; OrphanVBNeg flagged.
+	writeTestFile(t, repo, "vb/Svc.vb", `Public Class Svc
+    Private Sub New()
+    End Sub
+
+    Private Overrides Sub OnStart()
+    End Sub
+
+    Private Sub DoWork(x As Integer)
+        Console.WriteLine(x + 1)
+    End Sub
+
+    Private Function MutatedVB(a As Integer, b As Integer) As Integer
+        Return RealVB(b, a)
+    End Function
+
+    Private Sub OrphanVBNeg(x As Integer)
+        Console.WriteLine(x + 2)
+    End Sub
+
+    Public Sub Run(x As Integer)
+        dowork(x)
+    End Sub
+End Class
+`)
+
+	// 7. PowerShell: case-insensitive script:Used-PS / _UsedPS excluded; script:OrphanPS / _OrphanPS2 flagged.
+	writeTestFile(t, repo, "ps/Svc.ps1", `function script:Used-PS($x) { return $x + 1 }
+function _UsedPS($x) { return $x + 2 }
+function script:OrphanPS($x) { return $x + 3 }
+function _OrphanPS2($x) { return $x + 4 }
+function _MutatedPS($a, $b) { return Real-PS $b $a }
+function Invoke-Entry($x) {
+    $a = used-ps $x
+    return _usedps $a
+}
+`)
+
+	// 8. C/C++, Zig, Gleam, Perl, Shell negative controls.
+	writeTestFile(t, repo, "c/svc.c", `static int proto_only(int x);
+extern int extern_fn(int x) { return x; }
+int public_c(int x) { return x; }
+static int mutated_c(int a, int b) { return real_c(a + 1, b); }
+static int orphan_c_neg(int x) { return x; }
+`)
+	writeTestFile(t, repo, "zig/svc.zig", `pub fn pubZig(x: i32) i32 { return x; }
+export fn expZig(x: i32) i32 { return x; }
+extern fn extZig(x: i32) i32;
+fn mutatedZig(a: i32, b: i32) i32 { return realZig(b, a); }
+fn orphanZigNeg(x: i32) i32 { return x; }
+`)
+	writeTestFile(t, repo, "gleam/svc.gleam", `pub fn pub_gleam(x: Int) -> Int { x }
+fn mutated_gleam(a: Int, b: Int) -> Int { real_gleam(b, a) }
+fn orphan_gleam_neg(x: Int) -> Int { x }
+`)
+	writeTestFile(t, repo, "perl/Svc.pm", `package Svc;
+sub _proto_perl;
+sub public_perl { my ($x) = @_; return $x; }
+sub _mutated_perl { my ($a, $b) = @_; return real_perl($b, $a); }
+sub _orphan_perl_neg { my ($x) = @_; return $x; }
+1;
+`)
+	writeTestFile(t, repo, "sh/svc.sh", `public_sh() { echo "$1"; }
+_mutated_sh() { real_sh --extra "$@"; }
+_self_rec_sh() { _self_rec_sh "$@"; }
+_orphan_sh_neg() { echo "$1"; }
+`)
+
+	// 9. Skip dirs parity: bin/, obj/, deps/, out/ must be skipped.
+	for _, skipDir := range []string{"bin", "obj", "deps", "out"} {
+		writeTestFile(t, repo, skipDir+"/skip.go", "package skip\n"+makeDeepGoFunc("skip_"+skipDir, 6))
+	}
+
+	rep, err := Analyze(repo, Options{ScopeKind: ScopeBaseline})
+	if err != nil {
+		t.Fatalf("Analyze(negative controls): %v", err)
+	}
+
+	unusedCounts := make(map[string]int)
+	for _, u := range rep.UnusedHelperCandidates {
+		unusedCounts[u.Symbol]++
+	}
+
+	mustFlagOnce := []string{
+		"_orphan_gd_neg", "_orphanDartNeg", "orphan_multi", "inline_orphan_rb",
+		"._orphan_r_neg", "OrphanVBNeg", "OrphanPS", "_OrphanPS2",
+		"orphan_c_neg", "orphanZigNeg", "orphan_gleam_neg", "_orphan_perl_neg", "_orphan_sh_neg",
+	}
+	for _, sym := range mustFlagOnce {
+		if unusedCounts[sym] != 1 {
+			t.Errorf("expected unused helper %q exactly once, got count=%d (all=%+v)", sym, unusedCounts[sym], rep.UnusedHelperCandidates)
+		}
+	}
+
+	mustNotFlag := []string{
+		"_init", "_ready", "_process", "_physics_process", "_input", "_unhandled_input", "_draw", "_notification", "_used_gd",
+		"_MyState", "_onInit", "_usedDart",
+		"handle_info", "used_multi",
+		"initialize", "class_helper", "used_priv_rb", "public_after_priv",
+		"._used_r",
+		"New", "OnStart", "DoWork",
+		"Used-PS", "_UsedPS",
+		"proto_only", "extern_fn", "public_c",
+		"pubZig", "expZig", "extZig",
+		"pub_gleam",
+		"_proto_perl", "public_perl",
+		"public_sh",
+	}
+	for _, sym := range mustNotFlag {
+		if unusedCounts[sym] > 0 {
+			t.Errorf("negative control symbol %q was falsely flagged as unused", sym)
+		}
+	}
+
+	for _, p := range rep.RedundancyPatterns {
+		if p.RuleID == RuleEmptyPassthroughWrapper {
+			t.Errorf("non-passthrough or excluded function falsely flagged as empty_passthrough_wrapper: %+v", p)
+		}
+	}
+
+	for _, h := range rep.ComplexityHotspots {
+		if strings.HasPrefix(h.Symbol, "skip_") {
+			t.Errorf("builtInSkipDirs failed to skip %q (%s)", h.Symbol, h.Path)
+		}
+	}
+
+	// Verify ScopeDiff also resolves cross-file case-insensitive VB.NET & PowerShell callers.
+	diffRepo := t.TempDir()
+	writeTestFile(t, diffRepo, "src/Def.vb", "Public Class D\n    Private Sub CrossCall()\n    End Sub\nEnd Class\n")
+	writeTestFile(t, diffRepo, "src/Use.vb", "Public Class U\n    Public Sub Run()\n        crosscall()\n    End Sub\nEnd Class\n")
+	writeTestFile(t, diffRepo, "src/Def.ps1", "function _CrossPS($x) { return $x }\n")
+	writeTestFile(t, diffRepo, "src/Use.ps1", "function Run-All { _crossps 1 }\n")
+	diffRep, err := Analyze(diffRepo, Options{
+		ScopeKind:  ScopeDiff,
+		ScopePaths: []string{"src/Def.vb", "src/Def.ps1"},
+	})
+	if err != nil {
+		t.Fatalf("Analyze(ScopeDiff case-insensitive): %v", err)
+	}
+	if len(diffRep.UnusedHelperCandidates) != 0 {
+		t.Errorf("ScopeDiff case-insensitive callers falsely flagged: %+v", diffRep.UnusedHelperCandidates)
+	}
+
+	// LP2-R1-5: VB.NET `Do While`, `Loop While`, `Do Until`, and `New T With { ... }` must not leak depth or corrupt enclosing If/Else.
+	t.Run("vbnet_do_while_and_object_initializer", func(t *testing.T) {
+		vbRepo := t.TempDir()
+		writeTestFile(t, vbRepo, "vb/Loops.vb", `Public Class Loops
+    Public Sub SequentialLoops(a As Boolean, b As Boolean)
+        Do While a
+            a = False
+        Loop
+        Do
+            b = False
+        Loop While b
+        Do Until a
+            a = True
+        Loop
+        Dim item = New Widget With { .X = 1, .Y = 2 }
+        Dim other = New Widget With { .X = 3, .Y = 4 }
+        If a Then
+            Console.WriteLine(item)
+        End If
+    End Sub
+
+    Public Sub EnclosingIdentical(cond As Boolean, flag As Boolean)
+        If cond Then
+            Do While flag
+                Dim w = New Widget With { .X = 1 }
+                flag = False
+            Loop
+        Else
+            Do While flag
+                Dim w = New Widget With { .X = 1 }
+                flag = False
+            Loop
+        End If
+    End Sub
+End Class
+`)
+		r, err := Analyze(vbRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(vb loops): %v", err)
+		}
+		if len(r.ComplexityHotspots) != 0 {
+			t.Errorf("sequential VB.NET Do While / New With {} falsely triggered hotspot: %+v", r.ComplexityHotspots)
+		}
+		foundIdentical := false
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleIdenticalIfElseBranch {
+				foundIdentical = true
+			}
+		}
+		if !foundIdentical {
+			t.Errorf("expected identical_if_else_branch around VB.NET Do While + New With {}, got %+v", r.RedundancyPatterns)
+		}
+	})
+
+	// LP2-R1-6: PowerShell 0-param `return $true`/`$false`/`$null`/`$val`/`break`/`exit` must NOT trigger passthrough.
+	t.Run("powershell_var_and_stmt_not_passthrough", func(t *testing.T) {
+		psRepo := t.TempDir()
+		writeTestFile(t, psRepo, "ps/neg.ps1", `function _RetTrue() { return $true }
+function _RetFalse() { return $false }
+function _RetNull() { return $null }
+function _RetVar() { return $val }
+function _DoBreak() { break }
+function _DoContinue() { continue }
+function _DoExit() { exit }
+function _RealZero() { return Get-Date }
+function Invoke-Use {
+    _RetTrue; _RetFalse; _RetNull; _RetVar; _DoBreak; _DoContinue; _DoExit; _RealZero
+}
+`)
+		r, err := Analyze(psRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(ps neg): %v", err)
+		}
+		var wrappers []string
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				wrappers = append(wrappers, p.Summary)
+			}
+		}
+		if len(wrappers) != 1 || !strings.Contains(wrappers[0], "_RealZero") {
+			t.Errorf("expected only _RealZero passthrough wrapper, got %+v", wrappers)
+		}
+	})
+
+	// LP2-R1-7: Form B bare-literal negative controls, mixed Form A negative control, and Ruby Form B trailing modifier.
+	t.Run("redundant_bool_form_b_explicit_and_ruby_modifier", func(t *testing.T) {
+		bRepo := t.TempDir()
+		writeTestFile(t, bRepo, "r/bool.R", `neg_r <- function(c) {
+  if (c) { TRUE }
+  return(FALSE)
+}
+pos_r <- function(c) {
+  if (c) { return(TRUE) }
+  return(FALSE)
+}
+`)
+		writeTestFile(t, bRepo, "rs/bool.rs", `pub fn neg_form_b(c: bool) -> bool {
+    if c { true }
+    return false;
+}
+pub fn neg_mixed_a(c: bool) -> bool {
+    if c { return true; } else { false }
+}
+`)
+		writeTestFile(t, bRepo, "scala/Bool.scala", `object BoolNeg {
+  def negFormB(c: Boolean): Boolean = {
+    if (c) { true }
+    return false
+  }
+}
+`)
+		writeTestFile(t, bRepo, "rb/bool.rb", `def neg_bare_b(c)
+  if c
+    true
+  end
+  return false
+end
+
+def neg_mixed_a(c)
+  if c
+    return true
+  else
+    false
+  end
+end
+
+def neg_trailing_mod(c, other)
+  if c
+    return true
+  end
+  return false if other
+  true
+end
+
+def pos_explicit_b(c)
+  if c
+    return true
+  end
+  return false
+end
+`)
+		r, err := Analyze(bRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(bool forms): %v", err)
+		}
+		byPath := make(map[string]int)
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleRedundantBoolReturn {
+				byPath[p.Path]++
+			}
+		}
+		if byPath["r/bool.R"] != 1 || byPath["rb/bool.rb"] != 1 || byPath["rs/bool.rs"] != 0 || byPath["scala/Bool.scala"] != 0 {
+			t.Errorf("unexpected redundant_bool_return counts by path: %+v (all=%+v)", byPath, r.RedundancyPatterns)
+		}
+	})
+
+	// LP2-R1-8: Dart `if (_check(a, b)) { return realCheck(a, b); }` and `while (_step(a)) { return next(a); }` must NOT trigger passthrough.
+	t.Run("dart_control_call_not_passthrough", func(t *testing.T) {
+		dRepo := t.TempDir()
+		writeTestFile(t, dRepo, "dart/ctrl.dart", `int run(int a, int b) {
+  if (_check(a, b)) {
+    return realCheck(a, b);
+  }
+  while (_step(a)) {
+    return next(a);
+  }
+  return 0;
+}
+`)
+		r, err := Analyze(dRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(dart ctrl): %v", err)
+		}
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				t.Errorf("Dart control-condition call falsely flagged as passthrough: %+v", p)
+			}
+		}
+	})
+
+	// LP2-R1-9: Ruby setter `def foo=(v)` and endless `def self.ping = :ok` / `def valid?(x) = x > 0` across Detectors 2, 3, and 4.
+	t.Run("ruby_setter_and_endless_defs_all_detectors", func(t *testing.T) {
+		rbRepo := t.TempDir()
+		writeTestFile(t, rbRepo, "rb/modern.rb", `class Modern
+  def foo=(v)
+    @foo = v
+  end
+
+  def self.ping = :ok
+
+  def valid?(x) = x > 0
+
+  def deep_after_modern(a, b, c, d, e)
+    if a
+      if b
+        if c
+          if d
+            if e
+              return 1
+            end
+          end
+        end
+      end
+    end
+    0
+  end
+
+  private
+
+  def orphan_after_modern(x)
+    x + 1
+  end
+
+  def wrap_after_modern(a, b)
+    real_call(a, b)
+  end
+end
+`)
+		r, err := Analyze(rbRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(ruby modern): %v", err)
+		}
+		foundDeep := false
+		for _, h := range r.ComplexityHotspots {
+			if h.Symbol == "deep_after_modern" {
+				foundDeep = true
+			}
+			if h.Symbol == "ping" || h.Symbol == "valid" || h.Symbol == "foo" {
+				t.Errorf("Ruby setter/endless def falsely reported as hotspot: %+v", h)
+			}
+		}
+		if !foundDeep {
+			t.Errorf("expected deep_after_modern hotspot, got %+v", r.ComplexityHotspots)
+		}
+		foundOrphan := false
+		for _, u := range r.UnusedHelperCandidates {
+			if u.Symbol == "orphan_after_modern" {
+				foundOrphan = true
+			}
+		}
+		if !foundOrphan {
+			t.Errorf("expected orphan_after_modern unused helper after setter/endless defs, got %+v", r.UnusedHelperCandidates)
+		}
+		foundWrap := false
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper && strings.Contains(p.Summary, "wrap_after_modern") {
+				foundWrap = true
+			}
+		}
+		if !foundWrap {
+			t.Errorf("expected wrap_after_modern passthrough after setter/endless defs, got %+v", r.RedundancyPatterns)
+		}
+	})
+
+	// LP2-R1-10: Type containers and annotations must NOT swallow inner methods in `matchBraceFuncHeader`.
+	t.Run("brace_func_header_containers_and_annotations", func(t *testing.T) {
+		cRepo := t.TempDir()
+		deepBody := "if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } } return 0;"
+		writeTestFile(t, cRepo, "scala/App.scala", "final class App(x: Int) {\n  def deepScala(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean): Int = {\n    "+deepBody+"\n  }\n}\nobject HelperObj {\n  def deepObj(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean): Int = {\n    "+deepBody+"\n  }\n}\n")
+		writeTestFile(t, cRepo, "kt/Data.kt", "data class Payload(val x: Int) {\n  fun deepKotlin(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean): Int {\n    "+deepBody+"\n  }\n}\n")
+		writeTestFile(t, cRepo, "java/Svc.java", "@SuppressWarnings(\"all\")\npublic class Svc {\n  public int deepJava(boolean a, boolean b, boolean c, boolean d, boolean e) {\n    "+deepBody+"\n  }\n}\n")
+		writeTestFile(t, cRepo, "cs/Api.cs", "[Route(\"api\")]\npublic class Api {\n  public int DeepCSharp(bool a, bool b, bool c, bool d, bool e) {\n    "+deepBody+"\n  }\n}\n")
+		writeTestFile(t, cRepo, "c/make.c", "struct Foo* deep_c_maker(int a, int b, int c, int d, int e) {\n  if (a) { if (b) { if (c) { if (d) { if (e) { return 0; } } } } }\n  return 0;\n}\n")
+
+		r, err := Analyze(cRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(containers): %v", err)
+		}
+		got := make(map[string]bool)
+		for _, h := range r.ComplexityHotspots {
+			got[h.Symbol] = true
+		}
+		for _, want := range []string{"deepScala", "deepObj", "deepKotlin", "deepJava", "DeepCSharp", "deep_c_maker"} {
+			if !got[want] {
+				t.Errorf("expected inner method hotspot %q, got %+v", want, r.ComplexityHotspots)
+			}
+		}
+		for _, bad := range []string{"App", "Payload", "SuppressWarnings", "Route", "Svc", "Api"} {
+			if got[bad] {
+				t.Errorf("container/annotation %q falsely reported as hotspot: %+v", bad, r.ComplexityHotspots)
+			}
+		}
+	})
+
+	// LP2-R1-11: PowerShell `-Filter` flag arguments must NOT be parsed as `filter` declarations.
+	t.Run("powershell_filter_flag_not_decl", func(t *testing.T) {
+		psRepo := t.TempDir()
+		writeTestFile(t, psRepo, "ps/cmd.ps1", `Get-ChildItem -Filter _temp.txt
+Get-ChildItem -Filter src | ForEach-Object {
+    if ($_) {
+        if ($_) {
+            if ($_) {
+                if ($_) {
+                    if ($_) { Write-Output $_ }
+                }
+            }
+        }
+    }
+}
+`)
+		r, err := Analyze(psRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(ps filter flag): %v", err)
+		}
+		if len(r.UnusedHelperCandidates) != 0 {
+			t.Errorf("PowerShell -Filter flag falsely flagged unused helper: %+v", r.UnusedHelperCandidates)
+		}
+		if len(r.ComplexityHotspots) != 0 {
+			t.Errorf("PowerShell -Filter flag falsely matched function hotspot: %+v", r.ComplexityHotspots)
+		}
+		if len(r.RedundancyPatterns) != 0 {
+			t.Errorf("PowerShell -Filter flag falsely matched redundancy: %+v", r.RedundancyPatterns)
+		}
+	})
+
+	// LP2-R1-12: Scala curried / multi-parameter-list methods must NOT trigger passthrough, while tuple return DOES.
+	t.Run("scala_curried_vs_tuple_passthrough", func(t *testing.T) {
+		sRepo := t.TempDir()
+		writeTestFile(t, sRepo, "scala/Wrap.scala", `class Wrap {
+  private def wrapCurried(a: Int)(b: Int) = { real(a) }
+  private def wrapImplicit(a: Int)(implicit ctx: Ctx) = { real(a) }
+  private def wrapTuple(a: Int): (Int, Int) = { real(a) }
+  def use(x: Int)(implicit ctx: Ctx) = {
+    wrapCurried(x)(1)
+    wrapImplicit(x)
+    wrapTuple(x)
+  }
+}
+`)
+		r, err := Analyze(sRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(scala curried): %v", err)
+		}
+		var wrappers []string
+		for _, p := range r.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				wrappers = append(wrappers, p.Summary)
+			}
+		}
+		if len(wrappers) != 1 || !strings.Contains(wrappers[0], "wrapTuple") {
+			t.Errorf("expected only wrapTuple passthrough wrapper, got %+v", wrappers)
+		}
+	})
+
+	// Sec Nit 1: Defensive bounds in `hasPrecedingDirective`.
+	t.Run("has_preceding_directive_bounds", func(t *testing.T) {
+		if hasPrecedingDirective(nil, 5, "@override") {
+			t.Errorf("expected false on nil lines")
+		}
+		if hasPrecedingDirective([]string{"@override"}, 1, "@override") {
+			t.Errorf("expected false on declLine <= 1")
+		}
+		if !hasPrecedingDirective([]string{"@override", "void f() {}"}, 100, "@override") {
+			t.Errorf("expected clamped lookback to find directive without panic")
+		}
+	})
+
+	// LP2-R2-1: Per-language Step 3 container keywords, C#/Swift generic `where` clauses,
+	// `object` return types, methods named `record`/`union`, C++ trailing return types, and
+	// continued container rejection (`alignas(16) struct Foo`, primary constructors, records).
+	t.Run("step3_header_object_where_trailing_and_names", func(t *testing.T) {
+		rRepo := t.TempDir()
+		deepBody := "if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } } return 0;"
+		deepNullBody := "if (a) { if (b) { if (c) { if (d) { if (e) { return default; } } } } } return default;"
+		writeTestFile(t, rRepo, "cs/Methods.cs", "public class Svc(ILogger log) {\n"+
+			"  public object DeepObj(bool a, bool b, bool c, bool d, bool e) { "+deepBody+" }\n"+
+			"  public Task<object> DeepTaskObj(bool a, bool b, bool c, bool d, bool e) { "+deepNullBody+" }\n"+
+			"  public T FindClass<T>(bool a, bool b, bool c, bool d, bool e) where T : class { "+deepNullBody+" }\n"+
+			"  public T FindStruct<T>(bool a, bool b, bool c, bool d, bool e) where T : struct { "+deepNullBody+" }\n"+
+			"  public T FindNew<T>(bool a, bool b, bool c, bool d, bool e) where T : class, new() { "+deepNullBody+" }\n"+
+			"}\n"+
+			"public record Bar(int x) {\n"+
+			"  public int DeepInRec(bool a, bool b, bool c, bool d, bool e) { "+deepBody+" }\n"+
+			"}\n")
+		writeTestFile(t, rRepo, "ts/Methods.ts", "export class TsSvc {\n"+
+			"  deepObj(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean): object { "+deepBody+" }\n"+
+			"  deepPromObj(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean): Promise<object> { "+deepBody+" }\n"+
+			"  record(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean): number { "+deepBody+" }\n"+
+			"  union(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean): number { "+deepBody+" }\n"+
+			"}\n")
+		writeTestFile(t, rRepo, "java/Names.java", "public record JRec(int x) {\n"+
+			"  public int record(boolean a, boolean b, boolean c, boolean d, boolean e) { "+deepBody+" }\n"+
+			"  public int union(boolean a, boolean b, boolean c, boolean d, boolean e) { "+deepBody+" }\n"+
+			"}\n")
+		writeTestFile(t, rRepo, "cpp/Names.cpp", "alignas(16) struct Foo {\n"+
+			"  int record(int a, int b, int c, int d, int e) { "+deepBody+" }\n"+
+			"  auto make(int a, int b, int c, int d, int e) -> struct Foo* {\n"+
+			"    if (a) { if (b) { if (c) { if (d) { if (e) { return nullptr; } } } } }\n"+
+			"    return nullptr;\n"+
+			"  }\n"+
+			"};\n")
+
+		rep, err := Analyze(rRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(step3_header): %v", err)
+		}
+		got := make(map[string]int)
+		for _, h := range rep.ComplexityHotspots {
+			got[h.Path+":"+h.Symbol]++
+		}
+		wants := []string{
+			"cs/Methods.cs:DeepObj",
+			"cs/Methods.cs:DeepTaskObj",
+			"cs/Methods.cs:FindClass",
+			"cs/Methods.cs:FindStruct",
+			"cs/Methods.cs:FindNew",
+			"cs/Methods.cs:DeepInRec",
+			"ts/Methods.ts:deepObj",
+			"ts/Methods.ts:deepPromObj",
+			"ts/Methods.ts:record",
+			"ts/Methods.ts:union",
+			"java/Names.java:record",
+			"java/Names.java:union",
+			"cpp/Names.cpp:record",
+			"cpp/Names.cpp:make",
+		}
+		for _, w := range wants {
+			if got[w] != 1 {
+				t.Errorf("expected hotspot %q once, got %d (all=%+v)", w, got[w], rep.ComplexityHotspots)
+			}
+		}
+		for _, bad := range []string{
+			"cs/Methods.cs:Svc",
+			"cs/Methods.cs:Bar",
+			"cs/Methods.cs:new",
+			"java/Names.java:JRec",
+			"cpp/Names.cpp:alignas",
+			"cpp/Names.cpp:Foo",
+		} {
+			if got[bad] != 0 {
+				t.Errorf("container/constraint %q falsely reported as hotspot: %+v", bad, rep.ComplexityHotspots)
+			}
+		}
+	})
+
+	// LP2-R2-2: Expression-bodied and bodyless declarations must not bleed into a subsequent
+	// braced block in Detector 4 (passthrough) or Detector 3 (unused helpers), while valid
+	// signatures like Go `func(int) int` return types remain detected.
+	t.Run("passthrough_and_unused_brace_boundaries", func(t *testing.T) {
+		pRepo := t.TempDir()
+		writeTestFile(t, pRepo, "scala/Expr.scala", `class Expr {
+  private def first(a: Int): Int = a + 1
+  private def second(a: Int): Int = { real(a) }
+  private def third(a: Int) = items.map { real(a) }
+  private def fourth(a: Int): Int = { other(a) }
+  def use(x: Int) = { first(x); second(x); third(x); fourth(x) }
+}
+`)
+		writeTestFile(t, pRepo, "kt/Expr.kt", `class Expr {
+  private fun first(a: Int) = a + 1
+  private fun second(a: Int): Int { return real(a) }
+  private fun third(a: Int) = run { real(a) }
+  fun use(x: Int) { first(x); second(x); third(x) }
+}
+`)
+		writeTestFile(t, pRepo, "r/expr.R", `._first <- function(a) a + 1
+._second <- function(a) { real(a) }
+._third <- function(a) if (a > 0) { real(a) }
+._fourth <- function(a) { other(a) }
+run <- function(x) { ._first(x); ._second(x); ._third(x); ._fourth(x) }
+`)
+		writeTestFile(t, pRepo, "cs/Expr.cs", `public class Expr {
+  private Action Wrap(int a) => () => { Real(a); };
+  public void Use(int x) { Wrap(x); }
+}
+`)
+		writeTestFile(t, pRepo, "go/expr.go", `package p
+func helper(a int) int
+func other(a int) int { return real(a) }
+func wrapFn(a int) func(int) int { return realFn(a) }
+func Use(x int) { _ = helper(x); _ = other(x); _ = wrapFn(x) }
+`)
+		writeTestFile(t, pRepo, "ts/expr.ts", `function wrap(a: string): string
+function other(a: string): string { return real(a) }
+export function use(x: string) { return wrap(x) + other(x) }
+`)
+		writeTestFile(t, pRepo, "perl/fwd.pl", `sub run { sub _fwd }
+sub _real { return 1; }
+print _real();
+`)
+
+		rep, err := Analyze(pRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(brace_boundaries): %v", err)
+		}
+		gotWrap := make(map[string]bool)
+		for _, p := range rep.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				gotWrap[p.Path+":"+p.Summary] = true
+			}
+		}
+		badSummaries := []struct {
+			path string
+			name string
+		}{
+			{"scala/Expr.scala", `"first"`},
+			{"scala/Expr.scala", `"third"`},
+			{"kt/Expr.kt", `"first"`},
+			{"kt/Expr.kt", `"third"`},
+			{"r/expr.R", `"._first"`},
+			{"r/expr.R", `"._third"`},
+			{"cs/Expr.cs", `"Wrap"`},
+			{"go/expr.go", `"helper"`},
+			{"ts/expr.ts", `"wrap"`},
+		}
+		for _, bad := range badSummaries {
+			for k := range gotWrap {
+				if strings.HasPrefix(k, bad.path+":") && strings.Contains(k, bad.name) {
+					t.Errorf("false-positive passthrough wrapper %s in %s: %s", bad.name, bad.path, k)
+				}
+			}
+		}
+		foundGoWrapFn := false
+		for k := range gotWrap {
+			if strings.HasPrefix(k, "go/expr.go:") && strings.Contains(k, `"wrapFn"`) {
+				foundGoWrapFn = true
+			}
+		}
+		if !foundGoWrapFn {
+			t.Errorf("expected Go positive control wrapFn(a int) func(int) int to be detected, got %+v", rep.RedundancyPatterns)
+		}
+		for _, u := range rep.UnusedHelperCandidates {
+			if u.Path == "perl/fwd.pl" && u.Symbol == "_fwd" {
+				t.Errorf("Perl block-final forward declaration _fwd falsely flagged as unused: %+v", u)
+			}
+		}
+	})
+
+	// Perf R2 Nit 1: mapHasLowerASCII and lookupLowerASCII return false with 0 allocs on len > 32.
+	t.Run("lower_ascii_lookup_long_ident_zero_allocs", func(t *testing.T) {
+		longIdent := "VERY_LONG_IDENTIFIER_EXCEEDING_THIRTY_TWO_BYTES_LIMIT"
+		if mapHasLowerASCII(nonFuncHeaderKeywords, longIdent) {
+			t.Errorf("expected mapHasLowerASCII to return false for len > 32")
+		}
+		if v, ok := lookupLowerASCII(vbKeywordKinds, longIdent); ok || v != vbTokOther {
+			t.Errorf("expected lookupLowerASCII to return (0, false) for len > 32, got (%v, %v)", v, ok)
+		}
+		a1 := testing.AllocsPerRun(50, func() {
+			_ = mapHasLowerASCII(nonFuncHeaderKeywords, longIdent)
+		})
+		a2 := testing.AllocsPerRun(50, func() {
+			_, _ = lookupLowerASCII(vbKeywordKinds, longIdent)
+		})
+		if a1 != 0 || a2 != 0 {
+			t.Errorf("expected 0 allocs for >32-byte identifiers, got mapHas=%v lookup=%v", a1, a2)
+		}
+	})
+
+	// LP2-R3-1: Scope `<`/`>` angle-depth tracking to top-level outside `(...)`/`[...]` so
+	// shift/comparison operators inside parameter defaults, attributes, annotations, or
+	// fixed-size array types never poison generic-depth state.
+	t.Run("angle_depth_scoped_outside_parens_and_brackets", func(t *testing.T) {
+		sRepo := t.TempDir()
+		deepBody := "if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } } return 0;"
+		deepNullBody := "if (a) { if (b) { if (c) { if (d) { if (e) { return default; } } } } } return default;"
+		writeTestFile(t, sRepo, "cs/Shifted.cs", "[Flags(1 << 2)]\n"+
+			"public class ShiftedSvc(int x) {\n"+
+			"  public T FindShift<T>(int mask = 1 << 4, bool a = false, bool b = false, bool c = false, bool d = false, bool e = false) where T : class, new() { "+deepNullBody+" }\n"+
+			"  public int DeepInShiftedSvc(bool a, bool b, bool c, bool d, bool e) { "+deepBody+" }\n"+
+			"}\n")
+		writeTestFile(t, sRepo, "cpp/Shifted.cpp", "alignas(1 << 4) struct ShiftedFoo {\n"+
+			"  int deepInShiftedFoo(int a, int b, int c, int d, int e) { "+deepBody+" }\n"+
+			"};\n")
+		writeTestFile(t, sRepo, "java/Shifted.java", "@Min(1 << 4)\n"+
+			"public record ShiftedRec(int x) {\n"+
+			"  public int deepInShiftedRec(boolean a, boolean b, boolean c, boolean d, boolean e) { "+deepBody+" }\n"+
+			"}\n")
+		writeTestFile(t, sRepo, "rs/arr.rs", `fn wrap_arr(buf: [u8; 1 << 4], x: i32) -> [u8; 1 << 4] { real_arr(buf, x) }
+pub fn use_arr(buf: [u8; 1 << 4], x: i32) -> [u8; 1 << 4] { wrap_arr(buf, x) }
+`)
+		writeTestFile(t, sRepo, "zig/arr.zig", `fn wrap_zarr(buf: [1 << 4]u8, x: i32) [1 << 4]u8 { return real_zarr(buf, x); }
+pub fn use_zarr(buf: [1 << 4]u8, x: i32) [1 << 4]u8 { return wrap_zarr(buf, x); }
+`)
+
+		rep, err := Analyze(sRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(angle_depth_scoped): %v", err)
+		}
+		gotHot := make(map[string]int)
+		for _, h := range rep.ComplexityHotspots {
+			gotHot[h.Path+":"+h.Symbol]++
+		}
+		for _, want := range []string{
+			"cs/Shifted.cs:FindShift",
+			"cs/Shifted.cs:DeepInShiftedSvc",
+			"cpp/Shifted.cpp:deepInShiftedFoo",
+			"java/Shifted.java:deepInShiftedRec",
+		} {
+			if gotHot[want] != 1 {
+				t.Errorf("expected hotspot %q once, got %d (all=%+v)", want, gotHot[want], rep.ComplexityHotspots)
+			}
+		}
+		for _, bad := range []string{
+			"cs/Shifted.cs:Flags",
+			"cs/Shifted.cs:ShiftedSvc",
+			"cs/Shifted.cs:new",
+			"cpp/Shifted.cpp:alignas",
+			"cpp/Shifted.cpp:ShiftedFoo",
+			"java/Shifted.java:Min",
+			"java/Shifted.java:ShiftedRec",
+		} {
+			if gotHot[bad] != 0 {
+				t.Errorf("container/attribute %q falsely reported as hotspot: %+v", bad, rep.ComplexityHotspots)
+			}
+		}
+		foundRustArr := false
+		foundZigArr := false
+		for _, p := range rep.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				if p.Path == "rs/arr.rs" && strings.Contains(p.Summary, `"wrap_arr"`) {
+					foundRustArr = true
+				}
+				if p.Path == "zig/arr.zig" && strings.Contains(p.Summary, `"wrap_zarr"`) {
+					foundZigArr = true
+				}
+			}
+		}
+		if !foundRustArr {
+			t.Errorf("expected Rust wrap_arr passthrough wrapper, got %+v", rep.RedundancyPatterns)
+		}
+		if !foundZigArr {
+			t.Errorf("expected Zig wrap_zarr passthrough wrapper, got %+v", rep.RedundancyPatterns)
+		}
+	})
+
+	// LP2-R3-2: Rust/Zig/Gleam function-pointer / function-type return annotations (`fn(...)`)
+	// remain detected as passthrough wrappers, while `fn next_fn(` still stops bodyless bleed.
+	t.Run("fn_type_return_passthrough_and_bodyless_stop", func(t *testing.T) {
+		cbRepo := t.TempDir()
+		writeTestFile(t, cbRepo, "rs/cb.rs", `fn wrap_cb(a: i32) -> fn(i32) -> i32 { real_cb(a) }
+pub fn use_cb(x: i32) -> fn(i32) -> i32 { wrap_cb(x) }
+`)
+		writeTestFile(t, cbRepo, "zig/cb.zig", `fn wrap_cb(a: i32) *const fn (i32) i32 { return real_cb(a); }
+pub fn use_cb(x: i32) *const fn (i32) i32 { return wrap_cb(x); }
+`)
+		writeTestFile(t, cbRepo, "gleam/cb.gleam", `@external(erlang, "m", "f")
+fn bodyless_ext(a: Int) -> Int
+fn next_fn(a: Int) -> Int { real_fn(a) }
+fn wrap_cb(a: Int) -> fn(Int) -> Int { real_cb(a) }
+pub fn use_all(x: Int) { bodyless_ext(x); next_fn(x); wrap_cb(x) }
+`)
+
+		rep, err := Analyze(cbRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(fn_type_return): %v", err)
+		}
+		gotWrap := make(map[string]bool)
+		for _, p := range rep.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				gotWrap[p.Path+":"+p.Summary] = true
+			}
+		}
+		for _, want := range []struct {
+			path string
+			name string
+		}{
+			{"rs/cb.rs", `"wrap_cb"`},
+			{"zig/cb.zig", `"wrap_cb"`},
+			{"gleam/cb.gleam", `"wrap_cb"`},
+			{"gleam/cb.gleam", `"next_fn"`},
+		} {
+			found := false
+			for k := range gotWrap {
+				if strings.HasPrefix(k, want.path+":") && strings.Contains(k, want.name) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("expected passthrough wrapper %s in %s, got %+v", want.name, want.path, rep.RedundancyPatterns)
+			}
+		}
+		for k := range gotWrap {
+			if strings.HasPrefix(k, "gleam/cb.gleam:") && strings.Contains(k, `"bodyless_ext"`) {
+				t.Errorf("bodyless Gleam fn bled past `fn next_fn(` into subsequent body: %s", k)
+			}
+		}
+	})
+
+	// Folded Code R3 Nit: Shared `isModifierHeaderStopKeyword` scopes `function` to PHP so Java
+	// `throws java.util.function.SomeException` does not prematurely stop unused-helper scanning.
+	t.Run("modifier_header_stop_keyword_java_throws_function_pkg", func(t *testing.T) {
+		jRepo := t.TempDir()
+		writeTestFile(t, jRepo, "java/ThrowsFn.java", `public class ThrowsFn {
+  private void _throwsFnPkg() throws java.util.function.SomeException {
+    throw new java.util.function.SomeException();
+  }
+}
+`)
+		rep, err := Analyze(jRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(java throws fn pkg): %v", err)
+		}
+		found := false
+		for _, u := range rep.UnusedHelperCandidates {
+			if u.Path == "java/ThrowsFn.java" && u.Symbol == "_throwsFnPkg" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected Java unused private helper _throwsFnPkg to be detected, got %+v", rep.UnusedHelperCandidates)
+		}
+	})
+}
