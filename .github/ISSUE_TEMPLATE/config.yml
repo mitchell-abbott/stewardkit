@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/mitchell-abbott/stewardkit/security/advisories/new
+    about: Report a security vulnerability privately through GitHub Security Advisories.
+  - name: Code of Conduct Report
+    url: https://github.com/mitchell-abbott/stewardkit/security/advisories/new
+    about: Report a Code of Conduct concern privately (prefix the advisory title with [Code of Conduct]).
+  - name: Documentation
+    url: https://github.com/mitchell-abbott/stewardkit/tree/main/docs
+    about: Browse StewardKit architecture, configuration, and workflow documentation.

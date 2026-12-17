@@ -20,11 +20,13 @@ const (
 
 var (
 	nonReleasableRootFiles = map[string]struct{}{
-		"CONTRIBUTING.md": {},
-		"SECURITY.md":     {},
-		"LICENSE":         {},
-		".gitignore":      {},
-		".gitattributes":  {},
+		"CONTRIBUTING.md":    {},
+		"SECURITY.md":        {},
+		"CODE_OF_CONDUCT.md": {},
+		"ACCESSIBILITY.md":   {},
+		"LICENSE":            {},
+		".gitignore":         {},
+		".gitattributes":     {},
 	}
 	releasableGitHubExact = map[string]struct{}{
 		".github/copilot-instructions.md": {},

@@ -1,0 +1,81 @@
+name: Bug Report
+description: Report a bug, regression, or unexpected CLI/workflow behavior in StewardKit
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in StewardKit.
+        - **Security vulnerabilities:** Do **not** report security bugs publicly—submit them privately through [GitHub Security Advisories](https://github.com/mitchell-abbott/stewardkit/security/advisories/new).
+        - **Secrets & credentials:** Never paste real API keys, tokens, private keys, or sensitive local file contents into this form.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Provide a clear, concise description of the bug or unexpected behavior.
+      placeholder: Describe what went wrong...
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: List the exact commands, config settings, or workflow steps needed to reproduce the issue.
+      placeholder: |
+        1. Run `stewardkit ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behavior
+      description: Describe what you expected to happen and what actually happened instead.
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: stewardkit --version and OS / architecture
+      description: Include the output of `stewardkit --version` along with your OS and CPU architecture.
+      placeholder: "e.g., stewardkit 1.1.0, macOS arm64 / Linux amd64 / Windows amd64"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Operating mode
+      description: Select the StewardKit operating mode active when the bug occurred.
+      options:
+        - "Project Mode (.stewardkit.toml)"
+        - "Global Mode (no .stewardkit.toml)"
+        - "Excluded directory"
+        - "Unknown"
+    validations:
+      required: false
+
+  - type: input
+    id: harness
+    attributes:
+      label: AI harness(es) used
+      description: List any AI coding harnesses involved (optional).
+      placeholder: "e.g., Antigravity, Claude Code, Codex, Copilot, Cursor"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant command output
+      description: Paste `stewardkit doctor` or CLI output that illustrates the issue. Redact any secrets, tokens, or sensitive paths.
+      render: text
+    validations:
+      required: false
