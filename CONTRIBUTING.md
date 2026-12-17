@@ -2,6 +2,8 @@
 
 Thank you for your interest in contributing to `stewardkit`. This repository dogfoods its own strict workflow rules defined in [`.stewardkit.toml`](.stewardkit.toml) and [`AGENTS.md`](AGENTS.md).
 
+Participation in this project is governed by our [Code of Conduct](CODE_OF_CONDUCT.md). For details on CLI and documentation accessibility or reporting barriers, see our [Accessibility Statement](ACCESSIBILITY.md).
+
 ## Prerequisites
 
 - Go `>= 1.24`
@@ -36,7 +38,7 @@ go install ./cmd/stewardkit
 `stewardkit` uses a **Rolling Release Branch** model so `main` always matches the latest published release while upcoming work accumulates cleanly on `release/next`:
 
 - **Target `release/next` for releasable PRs:** Product code (`cmd/`, `internal/`, `embed.go`, `embed_test.go`), bundled skills (`skills/`), bundled rules (`rules/`), plugin manifests (`plugin.json`, `.claude-plugin/*`), zero-tap installers (`install.sh`, `install.ps1`), `README.md`, user and technical docs (`docs/intent.md`, `docs/how-it-works.md`, `docs/configuration.md`, `docs/tests.md`, `docs/tests/**`), `CHANGELOG.md`, synced harness shims (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.github/instructions/**`), `.pre-commit-hooks.yaml`, `.stewardkit.toml`, `go.mod`, and `go.sum`.
-- **Target `main` for non-releasable maintenance PRs:** All `.github/**` files **except** `.github/copilot-instructions.md` and `.github/instructions/**` (for example `.github/workflows/**`, `.github/dependabot.yml`, and issue/PR templates), plus `tools/**` (maintenance Go CLI utilities), `docs/nits/**`, `docs/findings.md`, `docs/findings/**`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, and `.gitattributes`. After merge, [`.github/workflows/sync-release.yml`](.github/workflows/sync-release.yml) automatically rebases `release/next` onto `main` (opening a `release-sync-conflict` issue with manual steps if a rebase conflict occurs).
+- **Target `main` for non-releasable maintenance PRs:** All `.github/**` files **except** `.github/copilot-instructions.md` and `.github/instructions/**` (for example `.github/workflows/**`, `.github/dependabot.yml`, and issue/PR templates), plus `tools/**` (maintenance Go CLI utilities), `docs/nits/**`, `docs/findings.md`, `docs/findings/**`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `ACCESSIBILITY.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, and `.gitattributes`. After merge, [`.github/workflows/sync-release.yml`](.github/workflows/sync-release.yml) automatically rebases `release/next` onto `main` (opening a `release-sync-conflict` issue with manual steps if a rebase conflict occurs).
 
 ### PR Target-Branch CI Guard (`check-target-branch`)
 

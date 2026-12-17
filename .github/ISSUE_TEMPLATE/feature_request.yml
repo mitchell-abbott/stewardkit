@@ -1,0 +1,38 @@
+name: Feature Request
+description: Propose a new capability, harness/language integration, or workflow improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the workflow gap, limitation, or use case this feature would solve.
+      placeholder: What problem are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how you envision the capability, CLI subcommand/flag, or configuration working.
+      placeholder: Describe the expected UX, CLI interface, or workflow behavior...
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Affected CLI commands, harnesses, or languages
+      description: List any specific `stewardkit` subcommands, AI harnesses, or programming languages affected (optional).
+      placeholder: "e.g., stewardkit check-tests, Cursor, Rust"
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered or additional context
+      description: Share any workarounds, alternative approaches, or references that help evaluate this proposal (optional).
+    validations:
+      required: false
