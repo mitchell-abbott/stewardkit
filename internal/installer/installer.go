@@ -30,6 +30,7 @@ var ManagedSkillNames = []string{
 	"steward-orchestrate",
 	"steward-sweep",
 	"steward-intent-bar",
+	"steward-simplify",
 }
 
 var (

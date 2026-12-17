@@ -14,7 +14,7 @@ description: >-
 Run diff-scoped (`<default_branch>..HEAD`) before delivering **any** branch onto `git.default_branch` (0 kept findings, 0 open owner calls), or as an opt-in **Baseline Sweep** on owner request. Read `.stewardkit.toml` (+ valid user/local overrides) first.
 - **Global Mode (no `.stewardkit.toml`):** Infer default branch (`origin/HEAD` -> `main`/`master`), skip git in non-git dirs, keep findings/nits in chat (or external dir if `projectless.state_mode = "external"`) without repo docs, run `stewardkit check-bar` / `check-tests --doc-readers-only`, stay silent if `mode = "excluded"`.
 
-Related: `steward-orchestrate`, `steward-intent-bar`, `steward-init`.
+Related: `steward-orchestrate`, `steward-intent-bar`, `steward-init`, `steward-simplify`.
 
 ## Procedure
 
@@ -27,8 +27,8 @@ Scale ceremony to `[stewardkit].profile`:
 
 Pre-flight:
 1. **Checkpoint commit & push** (delegate to git specialist when subagents are active; run inline under single-agent/fallback — never run inline under subagents without a stated rare exception): commit with zero `git.blocked_staged_globs` staged (ordered `!` negations, `"!.env.example"` default); push `origin` only if `git remote` lists it (never force-push).
-2. Run **`stewardkit sweep-prep --out <scratchpad>`** on the clean tree (see `stewardkit sweep-prep --help` and `docs/configuration.md` for optional flags like `--base`, `--prev-sha`, `--pre-commit`, `--allow-protected`, `--grep`, `--run-tests`, `--no-prescreens`, `--json`):
-   - Runs all pre-sweep checks (folded `check-bar` gates + diff-scoped static pre-screens `secret_scan`, `python_compat`, advisory `perf_prescreen`, advisory `dedup_prescreen`), redacts matched secrets across rendered bundles, and embeds `## Static Pre-Screens`.
+2. Run **`stewardkit sweep-prep --out <scratchpad>`** on the clean tree (see `stewardkit sweep-prep --help` and `docs/configuration.md` for optional flags like `--base`, `--prev-sha`, `--pre-commit`, `--simplify`, `--scope`, `--allow-protected`, `--grep`, `--run-tests`, `--no-prescreens`, `--json`):
+   - Runs all pre-sweep checks (folded `check-bar` gates + diff-scoped static pre-screens `secret_scan`, `python_compat`, advisory `perf_prescreen`, and advisory `dedup_prescreen` — `WARN`-only, non-blocking, never expanding the 7-item Bar; route to `docs/nits/refactor.md` or an opt-in `steward-simplify` pass), redacts matched secrets across rendered bundles, and embeds `## Static Pre-Screens`.
    - Auto-detects `security_audit_required` and `performance_audit_required` (including `perf_prescreen` advisory `WARN` escalation), honoring `[stewardkit.bar].security_audit` and `[stewardkit.bar].performance_audit` (both default `true`, locked out of `.stewardkit.local.toml`, Global-only in user config; `bar.security_audit = false` still keeps `secret_scan` active unless `--no-prescreens` is passed).
    - Bundles `(a)` frozen non-exempt diff/stat/files, `(b)` interaction-surface references, `(c)` the `.git/` guardrail banner, plus **`## Live Repo-Context Packet`**, **`## Per-Task Focus Overlay`**, 4-tier **`## Recommended Specialist Bindings`** (with `Source` column: `repo [tailored]`, `installed`, `cache [tailored]`, `tailor_required`), and **`## Tailored Specialist Actions`**.
    - **Pre-freeze `tailor_required_domains` handling** (before freezing/running reviews when delegating):

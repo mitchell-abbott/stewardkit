@@ -3247,6 +3247,9 @@ func TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode(t *testing.T) {
 	if _, err := config.WriteConfig(repo, initCfg, false); err != nil {
 		t.Fatal(err)
 	}
+	if repSync, err := installer.SyncRepo(context.Background(), repo, installer.SyncOptions{}); err != nil || !repSync.OK() {
+		t.Fatalf("SyncRepo failed: err=%v rep=%+v", err, repSync)
+	}
 	cmInitGitRepo(t, repo, "main", true)
 	runGitFixture(t, repo, "checkout", "-b", "feat/simplify-profiles")
 	writeFixtureFile(t, repo, "src/core.go", "package core\nfunc keepRed(x int) bool {\n\tif x > 1 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
@@ -3267,14 +3270,16 @@ func TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode(t *testing.T) {
 			if _, err := config.WriteConfig(repo, cfg, true); err != nil {
 				t.Fatal(err)
 			}
+			runGitFixture(t, repo, "commit", "-am", "switch profile to "+profile)
 		}
 
 		// Non-parallel outer subtest ensures diff+baseline parallel checks finish before next profile rewrites .stewardkit.toml.
 		t.Run("profile_"+profile, func(t *testing.T) {
-			// Diff-scoped --simplify honors profile (light skips triage) + simplify.ignore_globs + bar.exempt_review_files.
+			// Diff-scoped --simplify honors profile (light skips triage & dedup_prescreen=false) + simplify.ignore_globs + bar.exempt_review_files.
 			t.Run("diff", func(t *testing.T) {
 				t.Parallel()
-				code, out, errOut := runCLI(t, nil, "sweep-prep", repo, "--simplify", "--skip-checks", "--home", home, "--json")
+				bundlePath := filepath.Join(tmpDir, "simplify_"+profile+".md")
+				code, out, errOut := runCLI(t, nil, "sweep-prep", repo, "--simplify", "--out", bundlePath, "--home", home, "--json")
 				if code != 0 {
 					t.Fatalf("[%s] CLI sweep-prep --simplify failed (%d): out=%s err=%s", profile, code, out, errOut)
 				}
@@ -3284,6 +3289,31 @@ func TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode(t *testing.T) {
 				}
 				if payload["simplify_mode"] != true || payload["simplify_scope"] != "diff" || payload["owner_checkin_required"] != false {
 					t.Errorf("[%s] unexpected simplify payload header: %v", profile, payload)
+				}
+				// Verify dedup_prescreen check honors profile defaults (light = false/skipped, standard/strict = active).
+				rawChecks, _ := payload["checks"].([]any)
+				var dedupCheck map[string]any
+				for _, rawC := range rawChecks {
+					cm := rawC.(map[string]any)
+					if cm["name"] == "dedup_prescreen" {
+						dedupCheck = cm
+						break
+					}
+				}
+				if dedupCheck == nil {
+					t.Fatalf("[%s] missing dedup_prescreen check in simplify payload: %v", profile, rawChecks)
+				}
+				dedupDetail, _ := dedupCheck["detail"].(string)
+				if profile == "light" {
+					if dedupCheck["status"] != checks.StatusPass || !strings.Contains(dedupDetail, "simplify.dedup_prescreen = false") {
+						t.Errorf("[light] expected dedup_prescreen skipped (false), got %v", dedupCheck)
+					}
+					rawMD, rerr := os.ReadFile(bundlePath)
+					if rerr != nil || !strings.Contains(string(rawMD), "independent triage is skipped by policy") {
+						t.Errorf("[light] simplify bundle missing light-profile triage skip note (err=%v)", rerr)
+					}
+				} else if strings.Contains(dedupDetail, "simplify.dedup_prescreen = false") {
+					t.Errorf("[%s] expected dedup_prescreen enabled, got %v", profile, dedupCheck)
 				}
 				sr := payload["specialist_routing"].(map[string]any)
 				doms := sr["domains"].([]any)
@@ -3332,6 +3362,53 @@ func TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode(t *testing.T) {
 			})
 		})
 	}
+
+	// Global Mode (no .stewardkit.toml): --simplify works across diff & --scope with zero repo footprint.
+	t.Run("global_mode", func(t *testing.T) {
+		t.Parallel()
+		globalRepo := filepath.Join(tmpDir, "simplify_global_repo")
+		writeFixtureFile(t, globalRepo, "src/core.go", "package core\nfunc keepRed(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+		cmInitGitRepo(t, globalRepo, "main", true)
+		runGitFixture(t, globalRepo, "checkout", "-b", "feat/global-simplify")
+		writeFixtureFile(t, globalRepo, "src/core.go", "package core\nfunc keepRed(x int) bool {\n\tif x > 1 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+		runGitFixture(t, globalRepo, "add", "-A")
+		runGitFixture(t, globalRepo, "commit", "-m", "update core")
+
+		beforeEntries := cmDirEntries(t, globalRepo)
+		for _, tc := range []struct {
+			scope string
+			args  []string
+		}{
+			{"diff", []string{"sweep-prep", globalRepo, "--simplify", "--skip-checks", "--home", home, "--json"}},
+			{"paths", []string{"sweep-prep", globalRepo, "--simplify", "--scope", "src", "--skip-checks", "--home", home, "--json"}},
+		} {
+			code, gOut, gErr := runCLI(t, nil, tc.args...)
+			if code != 0 {
+				t.Fatalf("Global Mode sweep-prep --simplify (%s) failed (%d): out=%s err=%s", tc.scope, code, gOut, gErr)
+			}
+			var gPayload map[string]any
+			if err := json.Unmarshal([]byte(gOut), &gPayload); err != nil {
+				t.Fatalf("Global Mode (%s) invalid JSON: %v", tc.scope, err)
+			}
+			if gPayload["mode"] != config.ModeGlobal || gPayload["simplify_mode"] != true || gPayload["simplify_scope"] != tc.scope {
+				t.Errorf("Global Mode (%s) metadata mismatch: mode=%v simplify=%v scope=%v",
+					tc.scope, gPayload["mode"], gPayload["simplify_mode"], gPayload["simplify_scope"])
+			}
+			sRepBytes, _ := json.Marshal(gPayload["simplify_report"])
+			if !strings.Contains(string(sRepBytes), "src/core.go") {
+				t.Errorf("Global Mode (%s) simplify_report missing src/core.go: %s", tc.scope, string(sRepBytes))
+			}
+		}
+		afterEntries := cmDirEntries(t, globalRepo)
+		if len(beforeEntries) != len(afterEntries) {
+			t.Errorf("Global Mode --simplify mutated repo root entries: before=%d after=%d", len(beforeEntries), len(afterEntries))
+		}
+		for _, forbidden := range []string{config.ConfigFilename, "AGENTS.md", ".stewardkit", "docs"} {
+			if _, statErr := os.Lstat(filepath.Join(globalRepo, forbidden)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("Global Mode --simplify created forbidden repo path %q (err=%v)", forbidden, statErr)
+			}
+		}
+	})
 
 	// ModeExcluded fails closed across all 3 --simplify modes via CLI without needing git init.
 	exclHome := filepath.Join(tmpDir, "simplify_excl_home")

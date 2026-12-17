@@ -519,8 +519,11 @@ func TestInstallGlobalEmbeddedSymlinkDryRunDotfilesAndLeafSymlinkRejection(t *te
 	if err != nil {
 		t.Fatalf("embedded install-global copy failed: %v", err)
 	}
-	if len(actions) != 9 { // 1 plugin + 4 claude skills + 4 copilot skills
-		t.Fatalf("expected 9 actions, got %d: %+v", len(actions), actions)
+	if len(installer.ManagedSkillNames) != 5 {
+		t.Fatalf("expected 5 ManagedSkillNames, got %d: %v", len(installer.ManagedSkillNames), installer.ManagedSkillNames)
+	}
+	if len(actions) != 1+2*len(installer.ManagedSkillNames) { // 1 plugin + 5 claude skills + 5 copilot skills
+		t.Fatalf("expected %d actions, got %d: %+v", 1+2*len(installer.ManagedSkillNames), len(actions), actions)
 	}
 	for _, a := range actions {
 		if a.Action != "copy" {
@@ -529,9 +532,17 @@ func TestInstallGlobalEmbeddedSymlinkDryRunDotfilesAndLeafSymlinkRejection(t *te
 	}
 	// Verify plugin.json, .claude-plugin/plugin.json, rules/AGENTS.md, assets/logo.svg, skills exist, and marketplace.json is NOT copied
 	pluginDir := filepath.Join(homeEmb, ".gemini", "config", "plugins", "stewardkit")
-	for _, rel := range []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md", "assets/logo.svg", "skills/steward-init/SKILL.md"} {
+	for _, rel := range []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md", "assets/logo.svg", "skills/steward-init/SKILL.md", "skills/steward-simplify/SKILL.md"} {
 		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("expected embedded asset %s to be copied: %v", rel, err)
+		}
+	}
+	for _, skillDir := range []string{
+		filepath.Join(homeEmb, ".claude", "skills", "steward-simplify", "SKILL.md"),
+		filepath.Join(homeEmb, ".copilot", "skills", "steward-simplify", "SKILL.md"),
+	} {
+		if _, err := os.Stat(skillDir); err != nil {
+			t.Errorf("expected steward-simplify copied to %s: %v", skillDir, err)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(pluginDir, ".claude-plugin", "marketplace.json")); !errors.Is(err, os.ErrNotExist) {
@@ -647,11 +658,13 @@ func TestInstallGlobalEmbeddedSymlinkDryRunDotfilesAndLeafSymlinkRejection(t *te
 	if err != nil {
 		t.Fatalf("install-global into dotfiles-symlinked ~/.claude failed: %v", err)
 	}
-	if len(dotActions) != 4 {
-		t.Fatalf("expected 4 skill copy actions, got %d", len(dotActions))
+	if len(dotActions) != len(installer.ManagedSkillNames) {
+		t.Fatalf("expected %d skill copy actions, got %d", len(installer.ManagedSkillNames), len(dotActions))
 	}
-	if _, err := os.Stat(filepath.Join(dotfilesClaude, "skills", "steward-init", "SKILL.md")); err != nil {
-		t.Errorf("expected skill copied into dotfiles target: %v", err)
+	for _, skill := range []string{"steward-init", "steward-simplify"} {
+		if _, err := os.Stat(filepath.Join(dotfilesClaude, "skills", skill, "SKILL.md")); err != nil {
+			t.Errorf("expected skill %s copied into dotfiles target: %v", skill, err)
+		}
 	}
 
 	// Leaf symlink at ~/.claude/CLAUDE.md MUST be rejected by --with-global-rules (both real and dry-run)
@@ -1004,9 +1017,11 @@ func TestInstallGlobalUninstallIsKitRootGuard(t *testing.T) {
 		if _, err := os.Stat(customSkill3); err != nil {
 			t.Errorf("my-custom-skill was deleted via non-kit Antigravity plugin symlink: %v", err)
 		}
-		// Canonical skill was removed cleanly.
-		if _, err := os.Stat(filepath.Join(home3, ".claude", "skills", "steward-init")); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("expected canonical steward-init skill to be removed")
+		// Canonical skills (including steward-simplify) were removed cleanly.
+		for _, skill := range []string{"steward-init", "steward-simplify"} {
+			if _, err := os.Stat(filepath.Join(home3, ".claude", "skills", skill)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected canonical %s skill to be removed", skill)
+			}
 		}
 	}
 

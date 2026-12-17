@@ -5,8 +5,8 @@ tailored: true
 domain: prompt-engineering
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "dc473d44538532a4e757293c23a95e1b7cb3ca65951617236445586ec2ac9ec3"
-generated_at: "2026-12-16T23:31:00Z"
+rules_hash: "12952264eae0a81d31e16f1f06ef006e5244c16018155dcabfa41a763d6dd8f1"
+generated_at: "2026-12-17T04:14:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -18,7 +18,7 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
 - **Runtime & Build Architecture:** Single static Go `1.24` binary (`go.mod`, `CGO_ENABLED=0`, zero runtime dependency) built with `github.com/spf13/cobra` for CLI commands, `github.com/pelletier/go-toml/v2` for configuration parsing, and Go stdlib (`embed.FS`, `os.Root`, linear-time RE2 `regexp`).
 - **Repository Configuration:** Project Mode, `strict` profile, `orchestration_mode = "auto"`, `require_specialist_skills = true`, `harnesses = "all"`, `antigravity_file = "AGENTS.md"`, `junie_legacy_guidelines = false`, `copilot_apply_to = "**"`, `bar.no_test_figures_in_docs = true`, `bar.require_tests_doc_parity = true`, protected file `docs/intent.md`, default branch `main` (rolling releasable PRs target `release/next` per `AGENTS.md`).
 - **In-Scope Prompt & Instruction Surfaces:**
-  - Bundled workflow skills under `skills/steward-*/SKILL.md` (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`).
+  - Bundled workflow skills under `skills/steward-*/SKILL.md` (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`, `steward-simplify`).
   - Global standing rules at `rules/AGENTS.md`.
   - Managed-block workflow contract template and Copilot YAML frontmatter rendering in `internal/templates/templates.go` (`rulesBlockTemplate`, `RenderRulesBlock`, `RenderCopilotFrontmatter`, `SyncCopilotFrontmatter`) and marker mechanics in `internal/markers/markers.go`.
   - Embedded plugin asset packaging in `embed.go` (`KitAssets`) and dual-native manifests (`plugin.json` for Antigravity, `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` for Claude Code).
@@ -55,8 +55,8 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
    - Every tailored specialist `SKILL.md` (whether in external cache or `.stewardkit/specialists/<domain>/SKILL.md`) MUST copy the exact YAML frontmatter from `stewardkit skills tailor-brief` verbatim (`name`, `description`, `tailored: true`, `domain`, `stewardkit_version`, `stack_manifest_hash`, `rules_hash`, `generated_at`) and use the exact 6 ordered H2 headings in `RequiredTailoredSections`.
    - Maintain a clean boundary between **Gate E static guardrails** (`internal/skills/validate.go`) and **semantic NLP non-goals** (`AGENTS.md`, `docs/intent.md` 1.17): reject any proposal or review finding asking to add English double-negation inversion parsers, multi-verb grammar trees, or prose-nuance disambiguators to `validate.go`.
 
-7. **Config-Matrix Parity Across Instructions (`AGENTS.md`, `docs/intent.md` 1.26):**
-   - Author every skill, rule block, and prompt brief to honor all combinations of `orchestration_mode` (`subagents`, `auto`, `single-agent`), `profile` (`light`, `standard`, `strict`), `specialists.tailor_missing` (`auto`, `prompt`, `off`), `specialists.storage` (`cache`, `repo`), and Project/Global/Excluded modes—never hardcoding assumptions from StewardKit's own `strict` dogfooding config.
+7. **Config-Matrix Parity Across Instructions (`AGENTS.md`, `docs/intent.md` 1.26, 1.27):**
+   - Author every skill, rule block, and prompt brief to honor all combinations of `orchestration_mode` (`subagents`, `auto`, `single-agent`), `profile` (`light`, `standard`, `strict`), `specialists.tailor_missing` (`auto`, `prompt`, `off`), `specialists.storage` (`cache`, `repo`), `simplify.dedup_prescreen`, and Project/Global/Excluded modes—never hardcoding assumptions from StewardKit's own `strict` dogfooding config.
 
 8. **Universal Language-Registry Parity Rule (`AGENTS.md`, `docs/intent.md` 1.18):**
    - When authoring or updating bundled skills, domain blueprints, specialist routing briefs, or repo-stored specialists covering language-aware workflows, enforce 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`) across every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker.
@@ -67,7 +67,7 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
 - **LLM-in-the-Loop Determinism Creep:** Instructing an agent in `SKILL.md` prose to manually compute SHA-256 hashes, diff stats, GFM escaping, timestamp formatting, test-doc parity diffs, or regex secret scans instead of invoking the compiled Go CLI (`stewardkit sweep-prep`, `check-bar`, `check-tests`, `findings`, `nits`, `skills validate`). This violates the Code-First Deterministic Skill Rule, burns context tokens, and causes flaky execution.
 - **Managed Block Drift & Byte-Budget Bloat:** Editing `rulesBlockTemplate` in `internal/templates/templates.go` without running `stewardkit sync` (causing `stewardkit sync --check` and `doctor` drift failures), or adding verbose prose that pushes the wrapped managed block over the 3.5 KB budget or risks Antigravity's 24 KB file ceiling.
 - **Baked Concrete Settings in Synced Shims:** Hardcoding values like `main`, `squash`, or `docs/findings.md` inside `rulesBlockTemplate` instead of generic `.stewardkit.toml` key pointers, breaking downstream repositories that customize `.stewardkit.toml`.
-- **Contradictory Cross-Asset Rules:** Updating a workflow rule in `skills/steward-sweep/SKILL.md` (for example, Round 2+ pre-commit Fix-Verification Triage, `bar.security_audit`/`bar.performance_audit` semantics, or 4-tier specialist precedence) while leaving `rules/AGENTS.md`, `internal/templates/templates.go`, or `skills/steward-orchestrate/SKILL.md` out of sync—creating conflicting directives in the agent's context window.
+- **Contradictory Cross-Asset Rules:** Updating a workflow rule in `skills/steward-sweep/SKILL.md` or `skills/steward-simplify/SKILL.md` (for example, Round 2+ pre-commit Fix-Verification Triage, `bar.security_audit`/`bar.performance_audit` semantics, `simplify.dedup_prescreen`, or 4-tier specialist precedence) while leaving `rules/AGENTS.md`, `internal/templates/templates.go`, or `skills/steward-orchestrate/SKILL.md` out of sync—creating conflicting directives in the agent's context window.
 - **Ambiguous Fallback & Mode-Leakage Language:** Never write loose fallback prose or ambiguous escape hatches that allow agents to violate Hard Bans, misrepresent single-agent execution as subagent delegation under `single-agent` mode, trigger `require_specialist_skills` pauses under `single-agent`, or silently fall back past an `invalid_repo_skill` pause when delegating.
 - **Odysseus & Frontmatter Schema Drift:** Adding custom YAML keys to bundled `skills/steward-*/SKILL.md`, renaming/omitting one of the 4 Odysseus H2 headings, adding YAML frontmatter to `rules/AGENTS.md`, or emitting malformed/unbackticked `` `<!-- stewardkit:start -->` `` / `` `<!-- stewardkit:end -->` `` markers inside prose.
 - **Read-Only Reviewer Shell Assumptions:** Writing reviewer prompts or handoff templates that tell read-only, shell-less reviewers to run `git diff`, `grep`, or inspect `.git/` instead of passing `(a)` frozen diff/stat, `(b)` interaction-surface greps, and `(c)` the `.git/` guardrail banner upfront via `stewardkit sweep-prep`.

@@ -1120,15 +1120,26 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 
 func TestOrchestrationModeMatrixSweepPrepSimplify(t *testing.T) {
 	t.Parallel()
+	ctx := context.Background()
 	tmp := makeTempDirResolved(t)
 
-	// Build one shared git repo once; each orchestration mode only rewrites .stewardkit.toml
-	// (under --skip-checks) before running its 3 read-only scope subtests in parallel.
+	// Build one shared git repo + installed kit once; each orchestration mode only rewrites
+	// .stewardkit.toml (under --skip-checks) before running its 3 read-only scope subtests in parallel.
+	kit := omcMakeKit(t, tmp)
 	home := filepath.Join(tmp, "home")
 	repo := filepath.Join(tmp, "repo")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
+	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+		KitRoot:   kit,
+		HomeDir:   home,
+		Harnesses: []string{"claude"},
+		Mode:      omcInstallMode(),
+	}); err != nil {
+		t.Fatalf("InstallGlobal failed: %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "steward-simplify", "SKILL.md")); err != nil {
+		t.Fatalf("expected steward-simplify bundled by install-global: %v", err)
+	}
+
 	cfg, err := config.DefaultConfigForProfile("strict")
 	if err != nil {
 		t.Fatal(err)
@@ -1154,6 +1165,36 @@ func TestOrchestrationModeMatrixSweepPrepSimplify(t *testing.T) {
 	runGitFixture(t, repo, "add", "-A")
 	runGitFixture(t, repo, "commit", "-m", "update svc")
 
+	// Verify doctor validates all 5 bundled skills (incl. steward-simplify) and skills list excludes it.
+	docRep, err := doctor.RunDoctor(ctx, repo, doctor.DoctorOptions{
+		HomeDir:                 home,
+		KitRoot:                 kit,
+		DiskUsageFn:             omcAmpleDisk,
+		AllowMissingSpecialists: true,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor failed: %v", err)
+	}
+	if km := omcFindCheck(t, docRep.Checks, "kit_manifests"); km.Status != checks.StatusPass || !strings.Contains(km.Detail, "5 skill(s)") {
+		t.Errorf("expected kit_manifests PASS with 5 skill(s), got %+v", km)
+	}
+	if gi := omcFindCheck(t, docRep.Checks, "global_install"); gi.Status != checks.StatusPass || !strings.Contains(gi.Detail, "claude") {
+		t.Errorf("expected global_install PASS for claude with steward-simplify, got %+v", gi)
+	}
+	code, listOut, listErr := runCLI(t, nil, "skills", "list", repo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("skills list --json failed (%d): %s %s", code, listOut, listErr)
+	}
+	var listPayload struct {
+		Skills []map[string]any `json:"skills"`
+	}
+	if err := json.Unmarshal([]byte(listOut), &listPayload); err != nil {
+		t.Fatalf("invalid skills list JSON: %v", err)
+	}
+	if len(listPayload.Skills) != 0 {
+		t.Errorf("expected managed skills (incl. steward-simplify) excluded from skills list, got %+v", listPayload.Skills)
+	}
+
 	for i, mode := range []string{"subagents", "auto", "single-agent"} {
 		if i > 0 {
 			cfg.OrchestrationMode = mode
@@ -1164,13 +1205,15 @@ func TestOrchestrationModeMatrixSweepPrepSimplify(t *testing.T) {
 
 		// Non-parallel outer subtest ensures all 3 parallel read-only scope checks finish before next mode rewrites .stewardkit.toml.
 		t.Run("mode_"+mode, func(t *testing.T) {
+			diffBundle := filepath.Join(tmp, "simplify_"+strings.ReplaceAll(mode, "-", "_")+".md")
 			for _, scopeCase := range []struct {
-				label string
-				args  []string
+				label      string
+				args       []string
+				bundlePath string
 			}{
-				{"diff", []string{"sweep-prep", repo, "--simplify", "--skip-checks", "--home", home, "--json"}},
-				{"scope", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--skip-checks", "--home", home, "--json"}},
-				{"baseline", []string{"sweep-prep", repo, "--simplify", "--baseline", "--skip-checks", "--home", home, "--json"}},
+				{"diff", []string{"sweep-prep", repo, "--simplify", "--skip-checks", "--out", diffBundle, "--home", home, "--json"}, diffBundle},
+				{"scope", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--skip-checks", "--home", home, "--json"}, ""},
+				{"baseline", []string{"sweep-prep", repo, "--simplify", "--baseline", "--skip-checks", "--home", home, "--json"}, ""},
 			} {
 				t.Run(scopeCase.label, func(t *testing.T) {
 					t.Parallel()
@@ -1207,6 +1250,27 @@ func TestOrchestrationModeMatrixSweepPrepSimplify(t *testing.T) {
 						}
 						if !domNames["triage"] {
 							t.Errorf("[%s/%s] expected triage domain in routing: %v", mode, scopeCase.label, doms)
+						}
+					}
+					if scopeCase.bundlePath != "" {
+						rawMD, rerr := os.ReadFile(scopeCase.bundlePath)
+						if rerr != nil {
+							t.Fatalf("[%s/%s] read bundle failed: %v", mode, scopeCase.label, rerr)
+						}
+						md := string(rawMD)
+						switch mode {
+						case "single-agent":
+							if !strings.Contains(md, "_Advisory only (`orchestration_mode = single-agent`):") || strings.Contains(md, "**Pause Required") {
+								t.Errorf("[%s/%s] single-agent bundle unexpected advisory/pause wording:\n%s", mode, scopeCase.label, md)
+							}
+						case "auto":
+							if !strings.Contains(md, "**Pause Required (when delegating):**") || !strings.Contains(md, "Phased Single-Agent Fallback") {
+								t.Errorf("[%s/%s] auto bundle missing delegating pause / fallback note:\n%s", mode, scopeCase.label, md)
+							}
+						default:
+							if !strings.Contains(md, "**Pause Required:**") || strings.Contains(md, "**Pause Required (when delegating):**") {
+								t.Errorf("[%s/%s] subagents bundle unexpected pause wording:\n%s", mode, scopeCase.label, md)
+							}
 						}
 					}
 				})

@@ -23,6 +23,7 @@ var managedSkillNames = map[string]bool{
 	"steward-orchestrate": true,
 	"steward-sweep":       true,
 	"steward-intent-bar":  true,
+	"steward-simplify":    true,
 }
 
 func splitLinesNoEOL(s string) []string {

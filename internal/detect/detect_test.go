@@ -100,7 +100,7 @@ func TestDetectRepoOnboardingFullPolyglot(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, ".claude", "skills"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// 1 specialist skill + 1 managed skill (managed must NOT be counted)
+	// 1 specialist skill + managed skills (managed skills incl. steward-simplify must NOT be counted)
 	mustWriteFile(
 		t,
 		filepath.Join(home, ".gemini", "config", "skills", "engineering-backend-architect", "SKILL.md"),
@@ -110,6 +110,16 @@ func TestDetectRepoOnboardingFullPolyglot(t *testing.T) {
 		t,
 		filepath.Join(home, ".claude", "skills", "steward-sweep", "SKILL.md"),
 		"---\nname: steward-sweep\ndescription: Managed sweep\n---\n# Managed\n",
+	)
+	mustWriteFile(
+		t,
+		filepath.Join(home, ".claude", "skills", "steward-simplify", "SKILL.md"),
+		"---\nname: steward-simplify\ndescription: Managed simplify\n---\n# Managed\n",
+	)
+	mustWriteFile(
+		t,
+		filepath.Join(home, ".gemini", "config", "skills", "aliased-simplify", "SKILL.md"),
+		"---\nname: steward-simplify\ndescription: Managed simplify via frontmatter\n---\n# Managed\n",
 	)
 
 	repo := filepath.Join(tmp, "polyglot_repo")

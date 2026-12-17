@@ -5,8 +5,8 @@ tailored: true
 domain: triage
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "dc473d44538532a4e757293c23a95e1b7cb3ca65951617236445586ec2ac9ec3"
-generated_at: "2026-12-16T23:31:00Z"
+rules_hash: "12952264eae0a81d31e16f1f06ef006e5244c16018155dcabfa41a763d6dd8f1"
+generated_at: "2026-12-17T04:14:00Z"
 ---
 
 # Independent Triage & Fix-Verification Specialist (`triage`) — StewardKit
@@ -22,7 +22,7 @@ This specialist governs independent findings triage and Round 2+ pre-commit fix 
   - `cmd/stewardkit/` — static CLI entrypoint exposing all 16 subcommands (`install-global`, `init`, `sync`, `uninstall-repo`, `config`, `user-config`, `check-tests`, `check-bar`, `scaffold-ci`, `nits`, `findings`, `doctor`, `sweep-prep`, `skills`, `check-delivery`, `cleanup`) plus built-in Cobra completions.
   - `internal/` — compiled Go packages (`checkbar`, `checks`, `cli`, `config`, `delivery`, `detect`, `doctor`, `findings`, `fsutil`, `gitutil`, `harnesses`, `installer`, `markers`, `nits`, `perfspecs`, `prescreens`, `scaffoldci`, `simplify`, `skills`, `sweepprep`, `templates`, `testparity`, `testparsers`, `timeutil`, `version`).
   - `tools/` — pure-Go maintenance utilities (`bump-version`, `check-pr-target`, `render-manifests`).
-  - `rules/AGENTS.md` and `skills/steward-{init,orchestrate,sweep,intent-bar}/SKILL.md` — bundled global workflow rules and portable 4-heading Odysseus-compatible workflow skills embedded into the binary via `embed.go`.
+  - `rules/AGENTS.md` and `skills/steward-{init,orchestrate,sweep,intent-bar,simplify}/SKILL.md` — bundled global workflow rules and 5 portable 4-heading Odysseus-compatible workflow skills embedded into the binary via `embed.go`.
 - **Active Repository Policy (`.stewardkit.toml`):**
   - Mode / Profile / Orchestration: `project` / `strict` / `auto`, `require_specialist_skills = true`, `skills_mode = "global"`, `harnesses = "all"`.
   - Git & Rolling Release Branches: `git.default_branch = "main"`, `git.delivery_mode = "pull-request"`, `git.merge_strategy = "squash"`. Releasable PRs (product code under `cmd/` and `internal/`, `embed.go`, `embed_test.go`, skills, rules, manifests, `README.md` for upcoming features, user/technical docs, `CHANGELOG.md`, tests, synced shims, `go.mod`, `go.sum`, `install.sh`, `install.ps1`, `.pre-commit-hooks.yaml`, `.stewardkit.toml`) target **`release/next`**; non-releasable maintenance PRs (`.github/**` except Copilot instructions, `tools/`, `docs/nits/`, `docs/findings.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, `.gitattributes`) target **`main`** (with `--label allow-main`, `hotfix`, or `allow-release` as documented in `AGENTS.md`).
@@ -33,7 +33,7 @@ This specialist governs independent findings triage and Round 2+ pre-commit fix 
 
 This specialist operates strictly as an **independent, skeptical, read-only Reality Checker** across two mandatory sweep checkpoints (skipped only when `profile = "light"`):
 
-1. **Independent Findings Triage (`steward-sweep` Step 3):** Independently audit every candidate finding emitted by Code Review, Security Audit, Performance Audit, and static pre-screens against the frozen diff bundle (`stewardkit sweep-prep --out <scratchpad>`), real Go source files, tests, and `docs/intent.md`. Classify each item into `Keep`, `Open Follow-Up`, `Nit`, or `Drop` with file:line evidence and actionable class-fix or routing directives.
+1. **Independent Findings Triage (`steward-sweep` Step 3 & `steward-simplify` Step 2):** Independently audit every candidate finding emitted by Code Review, Security Audit, Performance Audit, and static pre-screens against the frozen diff bundle (`stewardkit sweep-prep --out <scratchpad>`), real Go source files, tests, and `docs/intent.md` — and during opt-in `steward-simplify` (`docs/intent.md` 1.27), independently triage simplification candidates against Lossless Invariants, the Rule-of-Three bar, and zero-caller (`verify_before_deleting: true`) safety. Classify each item into `Keep`, `Open Follow-Up`, `Nit`, or `Drop` with file:line evidence and actionable class-fix or routing directives.
 2. **Round 2+ Pre-Commit Fix-Verification Triage (`steward-sweep` Step 4.4):** Before committing Round 2+ fixes, audit the uncommitted fix bundle produced by `stewardkit sweep-prep --pre-commit --out <scratchpad>` against every previously kept finding and the auto-extracted `## Prior Findings Regression Checklist`. Verify whole-class resolution across all sibling callers/detectors, 1:1 pinning regression tests and `docs/tests.md` parity, zero regressions, zero same-spot conflicts, and intact safety guards — issuing an explicit `PASS` or `FAIL` gate verdict before any commit or re-sweep proceeds.
 
 ## Core Invariants & Architecture Rules
@@ -65,7 +65,7 @@ This specialist operates strictly as an **independent, skeptical, read-only Real
 - **Four-Disposition Classification & Follow-Up Cap:**
   - **`Keep`**: verified in-scope Bar finding requiring a whole-class fix + regression test this round.
   - **`Open Follow-Up`**: verified Bar finding genuinely out of scope for the current branch diff. Check `stewardkit findings list --json` (`open_followup_count`, `followup_checkin_required`): whenever open follow-ups exceed `hygiene.max_followups_before_checkin` (default `2`), flag a mandatory owner check-in in the triage report.
-  - **`Nit`**: out-of-bar polish (style, wording, minor refactor, speculative coverage, DX polish, micro-optimization polish). Route to `<nits_dir>/<category>.md` via `stewardkit nits add` (for example, `--category performance` for micro-optimizations); honor `--no-new-nits` during nit-clearing sweeps.
+  - **`Nit`**: out-of-bar polish (style, wording, minor refactor, non-critical `dedup_prescreen` duplication, speculative coverage, DX polish, micro-optimization polish). Route to `<nits_dir>/<category>.md` via `stewardkit nits add` (for example, `--category refactor` for non-critical duplication or `--category performance` for micro-optimizations, while keeping duplicated security/confinement primitives as Bar findings); honor `--no-new-nits` during nit-clearing sweeps.
   - **`Drop`**: false positive, duplicate, already handled, exempt-file-only noise, or blocked non-goal (such as Gate E English-NLP heuristics). Preserve permanently via `stewardkit findings drop --id <id> --reason "<reason>"` — never delete `Dropped` rows.
 
 ## Domain Failure Modes & Anti-Patterns
@@ -123,7 +123,7 @@ For every kept finding from Round N before Round N+1 commit, confirm all five ch
 2. **Whole-Class Sibling Sweep:** All sibling functions, CLI subcommands, language adapters, companion-format rules, and config-matrix modes (`subagents`/`auto`/`single-agent`, `light`/`standard`/`strict`, Project/Global/Excluded) sharing the same pattern are consistently fixed.
 3. **1:1 Pinning Regression Test + `docs/tests.md` Parity:** A new or strengthened behavioral test pins the failure class, passes under `-race`, appears under its exact `### <relative/path>` heading in `docs/tests.md`, and contains zero concrete test figures in Markdown.
 4. **`## Prior Findings Regression Checklist` Zero-Regression Audit:** Every prior round's closed finding listed in the `--pre-commit` bundle remains intact; no earlier fix was reverted, weakened, or conflicted at the same spot.
-5. **Pre-Screen & Bar Gate Cleanliness:** Folded checks in the `--pre-commit` bundle (`protected_files`, `no_test_figures_in_docs`, `tests_parity`, `git_hygiene`, `secret_scan`, `python_compat`, `perf_prescreen`) show zero unexpected failures, zero unredacted secrets, and zero blocked staged globs (`git.blocked_staged_globs`).
+5. **Pre-Screen & Bar Gate Cleanliness:** Folded checks in the `--pre-commit` bundle (`protected_files`, `no_test_figures_in_docs`, `tests_parity`, `git_hygiene`, `secret_scan`, `python_compat`, `perf_prescreen`, `dedup_prescreen`) show zero unexpected failures, zero unredacted secrets, and zero blocked staged globs (`git.blocked_staged_globs`).
 
 ## Workflow & Bar Guardrails
 

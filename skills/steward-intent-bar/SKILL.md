@@ -14,7 +14,7 @@ description: >-
 Use during planning, coding, sweeps, triage, and doc/test updates to separate findings from nits and align docs with behavior. Read `.stewardkit.toml` first (`bar`, `docs` paths, and `tests` stay locked to shared config).
 - **Global Mode (no `.stewardkit.toml`):** Treat the user's request/ticket + existing repo README/docs as intent, skip `docs/tests.md` parity, run `stewardkit check-bar` or `check-tests --doc-readers-only` across all 27 supported languages, and log nits in chat or external state dir (never in-repo).
 
-Related: `steward-init`, `steward-orchestrate`, `steward-sweep`.
+Related: `steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-simplify`.
 
 ## Procedure
 
@@ -39,7 +39,7 @@ An issue is a finding **only** if it matches one of these 7 items:
 
 Wording, style, speculative coverage, minor refactors, and DX polish are **not** findings and never fixed unasked.
 - **Primary CLI path:** When `docs.nits_dir` is set (non-`light`) or in Global Mode, log nits deterministically via **`stewardkit nits add --category <cat> --location <loc> --note "<note>"`** (handles configured timestamps, GFM pipe/backtick escaping, auto-header creation, and Global `chat`/`external` zero-footprint routing; pass **`--no-new-nits`** during a nit-clearing sweep so adding new nits fails closed). *(Fallback if CLI is unavailable: append manually to `<nits_dir>/<category>.md`, one `.md` per category—`style`, `wording`, `coverage`, `refactor`, `dx`, never one `nits.md`—with statuses `Open`/`Resolved`/`Done`/`Closed (by design)`/`Wontfix`.)*
-- Exempt via `bar.exempt_review_files`, never block merges, cleaned on owner schedule; inspect categorized inventory deterministically with **`stewardkit nits list`** (`--status`, `--category`, `--include-archive`, `--json`), archive resolved/closed rows with `stewardkit nits archive` (`<nits_dir>/archive/<category>.md`), and optionally sync to GitHub Issues with `stewardkit nits sync-github`.
+- Exempt via `bar.exempt_review_files`, never block merges, cleaned on owner schedule; advisory `dedup_prescreen` warnings are `WARN`-only and non-blocking (never expanding the 7-item Bar) and route to `docs/nits/refactor.md` (`stewardkit nits add --category refactor`) or an opt-in `steward-simplify` pass; inspect categorized inventory deterministically with **`stewardkit nits list`** (`--status`, `--category`, `--include-archive`, `--json`), archive resolved/closed rows with `stewardkit nits archive` (`<nits_dir>/archive/<category>.md`), and optionally sync to GitHub Issues with `stewardkit nits sync-github`.
 
 ### 4. Optional Real Cases Only Gate (`bar.real_cases_only`)
 

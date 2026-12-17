@@ -8,7 +8,7 @@
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Use steward-init to onboard this new or existing repository and pre-populate its workflow docs and rules.",
-    "Run a diff-scoped review sweep on the current feature branch before merging to the default branch.",
-    "Verify intent alignment and tests-doc parity against .stewardkit.toml for this repository."
+    "Run a diff-scoped review sweep on the current feature branch to verify intent alignment, tests-doc parity, and Bar compliance before merging.",
+    "Run steward-simplify on this branch or scoped subsystem to remove duplication and simplify complex code without changing behavior."
   ]
 }

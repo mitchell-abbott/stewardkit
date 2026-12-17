@@ -1,0 +1,86 @@
+---
+name: steward-simplify
+description: >-
+  Executes Tier 2 lossless code simplification and deduplication: deterministic
+  sweep-prep --simplify analysis across 27 languages and 9 companion formats,
+  read-only refactoring discovery, independent Rule-of-Three triage, owner plan
+  check-in, pre/post test proof, and mandatory frozen steward-sweep.
+---
+
+# Lossless Code Simplification & Deduplication
+
+## When to use
+
+Use for opt-in **Tier 2** behavior-preserving simplification and deduplication: diff-scoped pre-PR polish on an active feature branch (`--simplify`), scoped subsystem cleanup (`--simplify --scope <path> [--scope <path>...]`), or chunked whole-repo cleanup (`--simplify --baseline`). Never mix feature additions or bug fixes into a simplification pass. Read `.stewardkit.toml` (+ valid user/local overrides) first (`[stewardkit.simplify]` stays locked out of `.stewardkit.local.toml` and is Global-only in user config).
+- **Global Mode (no `.stewardkit.toml`):** Zero-footprint (never create `.stewardkit.toml`, `.stewardkit/specialists/`, `docs/findings.md`, or `docs/nits/`), infer default branch (`origin/HEAD` -> `main`/`master`; skip git in non-git dirs), keep findings/nits in chat (or external state dir if `projectless.state_mode = "external"`), and stay silent when `mode = "excluded"`.
+
+Related: `steward-sweep`, `steward-orchestrate`, `steward-intent-bar`, `steward-init`.
+
+## Procedure
+
+Honor all 4 Hard Bans (`rules/AGENTS.md`): when subagents are active (`subagents`, or `auto` with subagents), Lead NEVER edits repo files or runs mutating git/PR commands (delegate to matched specialists); under `single-agent` or `auto` fallback (no subagents), switch hats sequentially without `require_specialist_skills` pauses and never fabricate delegation.
+
+Scale ceremony to `[stewardkit].profile`:
+- **`light`:** skip independent triage and `docs.findings`/`docs.nits_dir`; keep pre/post test proof, Lossless Invariants, Owner Plan Check-In (`--scope`/`--baseline`), and final diff review before delivery.
+- **`standard` (default) / `strict`:** run full read-only discovery, independent triage, `docs.findings`/`docs.nits_dir`, and frozen `steward-sweep` before `pull-request` delivery (`strict` also enforces `require_specialist_skills` when delegating and `stewardkit check-tests` parity).
+
+### Pre-Flight: Branch & Deterministic Analysis
+
+1. **Branch first:** work on a feature branch (e.g., `refactor/<scope>`, never `git.default_branch`; delegate git ops to a matched `git-workflow` specialist when subagents are active, inline under `single-agent`/fallback).
+2. **Run deterministic analysis:** execute **`stewardkit sweep-prep --simplify [--scope <path> [--scope <path>...] | --baseline] [--out <scratchpad>]`** (mutually exclusive with `--pre-commit`; `--scope` requires `--simplify` and cannot combine with `--baseline` or `--prev-sha`; optional `--base`, `--max-bytes` with `--baseline`, `--run-tests`, `--no-skills`, `--json`):
+   - Runs 4 pure-Go deterministic detectors across all **27 canonical languages** and **9 companion format families** (honoring `[stewardkit.simplify]` thresholds, `ignore_globs`, and `bar.exempt_review_files`):
+     1. **Ranked Type-1/Type-2 clone clusters** (`### Ranked Clone Clusters`)
+     2. **Structural complexity hotspots** (`### Structural Complexity Hotspots`)
+     3. **Zero-caller unexported/private helper candidates** (`### Zero-Caller Private Helper Candidates`, flagged `verify_before_deleting: true`)
+     4. **Trivial redundancy patterns** (`### Trivial Redundancy Patterns`: `redundant_bool_return`, `identical_if_else_branch`, `empty_passthrough_wrapper`)
+   - Bundles `## Live Repo-Context Packet`, 4-tier `## Recommended Specialist Bindings` (or `## Simplification Specialist Bindings` under `--baseline`) (`refactoring` plus `triage` when delegating and `profile != light`), `## Tailored Specialist Actions`, `## Lossless Simplification Guardrails`, and the `.git/` guardrail banner.
+   - **Pre-discovery `tailor_required_domains` handling (when delegating):** resolve specialists via 4-tier precedence — validated fresh repo-stored team specialist (`storage = "repo"`, Project Mode only) > strong installed global specialist (`>= min_match_score`) > validated fresh external cache (`storage = "cache"`, default; Global Mode always `cache`) > on-demand tailoring (`stewardkit skills tailor-brief` -> Specialist Author -> mandatory **`stewardkit skills validate --domain <domain> -- <path>`** before binding). Never mutate `.stewardkit/specialists/` during frozen sweeps or Global Mode; pause on fail-closed `invalid_repo_skill`, `tailor_missing = "prompt"`, or legacy `tailor_missing = "off"` + `require_specialist_skills = true`.
+   - *(Fallback if CLI unavailable: inspect diff or scoped files manually for repeated blocks, deep nesting/long functions, unused private helpers, and trivial boolean/branch/wrapper redundancies, and assemble a read-only handoff bundle with the `.git/` guardrail banner upfront.)*
+
+### 1. Discovery (Read-Only)
+
+1. Keep the working tree frozen while reviewing candidates. Pass the `sweep-prep --simplify` bundle upfront — never ask read-only reviewers to run shell/git/grep commands or inspect `.git/`.
+2. When delegating, bind a read-only `refactoring` specialist via 4-tier precedence and require `Loaded skill: <name> (<path>)` (installed) or `Loaded skill: <name> (<path>) [tailored]` (repo/cache). Under `single-agent`/fallback, run a dedicated read-only **Simplification Reviewer** hat (never fabricate delegation).
+3. Review deterministic candidates alongside surrounding callers and tests to produce a ranked candidate list citing `file:line`, target files, and why each change simplifies maintenance without changing behavior.
+
+### 2. Independent Triage
+
+*(Skipped in `light` profile.)*
+1. When delegating, bind a **distinct** `triage` specialist (`Loaded skill: ...` / `[tailored]`); under `single-agent`/fallback, switch to a separate **Triage** hat.
+2. Enforce three mandatory gates on every proposed candidate:
+   - **Lossless Invariants:** 100% observable behavior preserved — public APIs, CLI flags/exit codes, JSON/TOML wire schemas, error contracts/messages/types, cross-OS path handling, `os.Root`/symlink containment, bounds, secret redactors, and `bar.protected_files` locks remain unchanged.
+   - **Rule-of-Three:** extract shared helpers only when non-trivial logic genuinely repeats across 3+ sites or creates real maintenance drift — reject premature, 2-site incidental, or boolean-flag-laden abstractions.
+   - **Zero-Caller Verification:** before approving deletion of any `verify_before_deleting: true` private helper candidate, verify no reflection, template, build tag, `//go:linkname`, cgo export, interface hook, or dynamic dispatch references it.
+3. Drop risky, speculative, or out-of-scope candidates; log non-blocking future cleanup ideas to `docs/nits/refactor.md` via `stewardkit nits add --category refactor` (non-`light`).
+
+### 3. Owner Plan Check-In
+
+- **`--scope <path>` (repeatable) and `--baseline` (`owner_checkin_required = true`):** MUST pause and present the triaged simplification plan (selected candidates, target files, preserved invariants, and pre/post test proof strategy) for explicit owner approval **before** editing code.
+- **Diff-scoped default (`--simplify` pre-PR polish on an active feature branch, `owner_checkin_required = false`):** May auto-proceed after triage without pausing unless edits touch `bar.protected_files`, alter shared interfaces, or involve ambiguous tradeoffs.
+
+### 4. Pre/Post Test Proof & Coherent Lossless Execution
+
+1. **Green baseline proof (before editing):** run the relevant test suite (e.g., `[stewardkit.tests].command` or `--run-tests`) and confirm a clean green baseline. Stop if baseline tests fail — never refactor on top of red tests.
+2. **Coherent lossless edits:** perform a whole-round coherence check (`steward-orchestrate`), then apply all approved simplifications atomically in one coherent round (delegate to matched specialist(s) with disjoint file ownership when subagents are active; run Implementer hat inline under `single-agent`/fallback). Never mix feature changes or bug fixes into the refactoring diff.
+3. **Green post-refactor proof & Bar checks:** re-run the identical test suite to green, run **`stewardkit check-tests`** (when `bar.require_tests_doc_parity = true`, updating `docs.tests` via `stewardkit check-tests --scaffold` if helper tests changed), and verify **`stewardkit check-bar`** passes cleanly.
+
+### 5. Mandatory Frozen `steward-sweep` & Delivery
+
+1. Every simplification change MUST clear a full frozen read-only **`steward-sweep`** before delivery: checkpoint commit & push (delegated when subagents active), `stewardkit sweep-prep`, frozen read-only review (plus security/performance audits if triggered), independent triage (`profile != light`), Round 2+ pre-commit Fix-Verification Triage via `stewardkit sweep-prep --pre-commit` for any fix round, and fresh re-review until **0 kept findings** and 0 open owner calls.
+2. Never push any post-sweep code or test edit without a fresh re-sweep.
+3. Deliver per `git.delivery_mode` (`pull-request` / `direct-merge`) after `stewardkit check-delivery` passes (never merge PRs before required CI/status checks pass), then run **`stewardkit cleanup`**.
+
+## Pitfalls
+
+- **Violating Rule-of-Three or over-abstracting:** extracting 2-site coincidental similarity or adding mode flags/callbacks to force unrelated callers through one helper increases complexity instead of reducing it.
+- **Behavior drift or silent guard weakening:** altering public signatures, CLI flags/exit codes, JSON/TOML schemas, error semantics, cross-OS paths, `os.Root`/symlink/bound/redaction guards, or `bar.protected_files` unapproved breaks lossless equivalence.
+- **Blindly deleting zero-caller candidates:** removing `verify_before_deleting: true` private helpers without checking reflection, templates, build tags, `//go:linkname`, cgo exports, or dynamic dispatch breaks hidden callers.
+- **Skipping Owner Plan Check-In or mixing scopes:** editing under `--scope` or `--baseline` without owner approval, or bundling feature work/bug fixes into a lossless simplification branch.
+- **Skipping test proof, triage, or frozen `steward-sweep`:** refactoring on red tests, omitting identical pre/post green test proof, letting Lead directly edit/mutate git under subagents, or delivering/pushing post-sweep edits without clearing a frozen `steward-sweep`.
+
+## Verification
+
+1. Work lives on a feature branch (never `git.default_branch`), and `stewardkit sweep-prep --simplify` ran deterministically with Owner Plan Check-In approved for `--scope` or `--baseline`.
+2. Read-only discovery bound a matched `refactoring` specialist (`Loaded skill: ...` or `[tailored]`) and independent triage (`profile != light`) bound a distinct `triage` specialist (or dedicated single-agent hats without fabricating delegation), enforcing Lossless Invariants, Rule-of-Three, and zero-caller verification.
+3. Identical pre-refactor and post-refactor test runs are green, `stewardkit check-bar` passes, and `stewardkit check-tests` passes when `bar.require_tests_doc_parity = true`.
+4. The refactored diff cleared a full frozen `steward-sweep` with **0 kept findings** (including Round 2+ pre-commit Fix-Verification Triage if fixes occurred), passed `stewardkit check-delivery`, and completed `stewardkit cleanup`.
