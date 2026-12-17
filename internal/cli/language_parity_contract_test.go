@@ -14,6 +14,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/detect"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
@@ -252,6 +253,51 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 			}
 		}
 		assertExactOrder(t, "checkbar.SafeRuntimeVersionLanguageRegistry", verNames, canonLangs)
+
+		// simplify.SimplifyLanguageRegistry (27) + SimplifyCompanionRegistry (9)
+		checkSimplifyCap := func(regLabel string, c simplify.SimplifyLanguageCapability) {
+			t.Helper()
+			if c.ClonesStatus == prescreens.LanguageSupported && len(c.Extensions) == 0 {
+				t.Errorf("%s[%q] clones supported but has empty Extensions", regLabel, c.Name)
+			}
+			checkDetector := func(det string, status prescreens.LanguageSupportStatus, rationale string) {
+				switch status {
+				case prescreens.LanguageSupported:
+				case prescreens.LanguageNotApplicable:
+					if strings.TrimSpace(rationale) == "" {
+						t.Errorf("%s[%q] %s not_applicable without rationale", regLabel, c.Name, det)
+					}
+				default:
+					t.Errorf("%s[%q] %s invalid status %q", regLabel, c.Name, det, status)
+				}
+			}
+			checkDetector("clones", c.ClonesStatus, c.ClonesRationale)
+			checkDetector("complexity", c.ComplexityStatus, c.ComplexityRationale)
+			checkDetector("unused", c.UnusedStatus, c.UnusedRationale)
+			checkDetector("redundancy", c.RedundancyStatus, c.RedundancyRationale)
+		}
+
+		simpLangNames := make([]string, len(simplify.SimplifyLanguageRegistry))
+		for i, c := range simplify.SimplifyLanguageRegistry {
+			simpLangNames[i] = c.Name
+			checkSimplifyCap("SimplifyLanguageRegistry", c)
+			if i < len(prescreens.DedupLanguageRegistry) && !reflect.DeepEqual(c.Extensions, prescreens.DedupLanguageRegistry[i].Extensions) {
+				t.Errorf("SimplifyLanguageRegistry[%q] extensions %v != DedupLanguageRegistry %v",
+					c.Name, c.Extensions, prescreens.DedupLanguageRegistry[i].Extensions)
+			}
+		}
+		assertExactOrder(t, "simplify.SimplifyLanguageRegistry", simpLangNames, canonLangs)
+
+		simpCompNames := make([]string, len(simplify.SimplifyCompanionRegistry))
+		for i, c := range simplify.SimplifyCompanionRegistry {
+			simpCompNames[i] = c.Name
+			checkSimplifyCap("SimplifyCompanionRegistry", c)
+			if i < len(prescreens.DedupCompanionRegistry) && !reflect.DeepEqual(c.Extensions, prescreens.DedupCompanionRegistry[i].Extensions) {
+				t.Errorf("SimplifyCompanionRegistry[%q] extensions %v != DedupCompanionRegistry %v",
+					c.Name, c.Extensions, prescreens.DedupCompanionRegistry[i].Extensions)
+			}
+		}
+		assertExactOrder(t, "simplify.SimplifyCompanionRegistry", simpCompNames, canonCompanions)
 	})
 
 	t.Run("test_path", func(t *testing.T) {
@@ -733,6 +779,1721 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 		badViolations, _ := checkbar.ScanTestsDocForFigures(repoDir, "docs/bad_tests.md", false)
 		if len(badViolations) != 1 || badViolations[0].Reason != "decimal_number" {
 			t.Errorf("control decimal_number check = %+v, want 1 decimal_number violation", badViolations)
+		}
+	})
+
+	t.Run("simplify_parity", func(t *testing.T) {
+		type simpFixture struct {
+			pathA       string
+			srcA        string
+			pathB       string
+			srcB        string
+			wantHotspot string
+			wantUnused  string
+			wantRules   []string
+		}
+
+		allRedRules := []string{
+			simplify.RuleRedundantBoolReturn,
+			simplify.RuleIdenticalIfElseBranch,
+			simplify.RuleEmptyPassthroughWrapper,
+		}
+
+		cClone := `int calc_block(int a, int b, int c) {
+    int total = 0;
+    for (int i = 0; i < a; i++) {
+        if (i < b) {
+            total += i * 2;
+        } else {
+            total += i + c;
+        }
+        if (total > 1000) {
+            return total;
+        }
+    }
+    return total;
+}
+`
+		fixtures := map[string]simpFixture{
+			"Python": {
+				pathA: "src/a.py",
+				srcA: `def calc_block(items, limit):
+    total = 0
+    for idx, val in enumerate(items):
+        if val < 0:
+            return 0
+        if val > limit:
+            total = total + limit
+        else:
+            total = total + val
+        if total > 1000:
+            return total
+    return total
+
+def deep_py(a, b, c, d, e):
+    if a:
+        if b:
+            if c:
+                if d:
+                    if e:
+                        return 1
+    return 0
+
+def _orphan_py(x):
+    return x + 1
+
+def _wrap_py(a, b):
+    return real_py(a, b)
+
+def red_py(x):
+    if x > 0:
+        return True
+    else:
+        return False
+
+def same_py(x):
+    if x > 0:
+        return x + 1
+    else:
+        return x + 1
+`,
+				pathB: "src/b.py",
+				srcB: `def calc_block(items, limit):
+    total = 0
+    for idx, val in enumerate(items):
+        if val < 0:
+            return 0
+        if val > limit:
+            total = total + limit
+        else:
+            total = total + val
+        if total > 1000:
+            return total
+    return total
+`,
+				wantHotspot: "deep_py",
+				wantUnused:  "_orphan_py",
+				wantRules:   allRedRules,
+			},
+			"JS/TS/TSX": {
+				pathA: "src/a.ts",
+				srcA: `export function calcBlock(items: number[], limit: number): number {
+  let total = 0;
+  for (let i = 0; i < items.length; i++) {
+    const v = items[i];
+    if (v < 0) {
+      return 0;
+    }
+    if (v > limit) {
+      total += limit;
+    } else {
+      total += v;
+    }
+    if (total > 1000) {
+      return total;
+    }
+  }
+  return total;
+}
+
+export function deepTs(a: number, b: number, c: number, d: number, e: number): number {
+  if (a > 0) { if (b > 0) { if (c > 0) { if (d > 0) { if (e > 0) { return 1; } } } } }
+  return 0;
+}
+
+function orphanTs(x: number): number { return x + 1; }
+function wrapTs(a: number, b: number): number { return realTs(a, b); }
+export function redTs(x: number): boolean { if (x > 0) { return true; } else { return false; } }
+export function sameTs(x: number): number { if (x > 0) { return x + 1; } else { return x + 1; } }
+`,
+				pathB: "src/b.ts",
+				srcB: `export function calcBlock(items: number[], limit: number): number {
+  let total = 0;
+  for (let i = 0; i < items.length; i++) {
+    const v = items[i];
+    if (v < 0) {
+      return 0;
+    }
+    if (v > limit) {
+      total += limit;
+    } else {
+      total += v;
+    }
+    if (total > 1000) {
+      return total;
+    }
+  }
+  return total;
+}
+`,
+				wantHotspot: "deepTs",
+				wantUnused:  "orphanTs",
+				wantRules:   allRedRules,
+			},
+			"Go": {
+				pathA: "pkg/a.go",
+				srcA: `package p
+
+func CalcBlock(items []int, limit int) int {
+	total := 0
+	for i := 0; i < len(items); i++ {
+		v := items[i]
+		if v < 0 {
+			return 0
+		}
+		if v > limit {
+			total += limit
+		} else {
+			total += v
+		}
+		if total > 1000 {
+			return total
+		}
+	}
+	return total
+}
+
+func deepGo(a, b, c, d, e int) int {
+	if a > 0 { if b > 0 { if c > 0 { if d > 0 { if e > 0 { return 1 } } } } }
+	return 0
+}
+
+func orphanGo(x int) int { return x + 1 }
+func wrapGo(a, b int) int { return RealGo(a, b) }
+func RedGo(x int) bool { if x > 0 { return true } else { return false } }
+func SameGo(x int) int { if x > 0 { return x + 1 } else { return x + 1 } }
+`,
+				pathB: "pkg/b.go",
+				srcB: `package p
+
+func CalcBlockB(items []int, limit int) int {
+	total := 0
+	for i := 0; i < len(items); i++ {
+		v := items[i]
+		if v < 0 {
+			return 0
+		}
+		if v > limit {
+			total += limit
+		} else {
+			total += v
+		}
+		if total > 1000 {
+			return total
+		}
+	}
+	return total
+}
+`,
+				wantHotspot: "deepGo",
+				wantUnused:  "orphanGo",
+				wantRules:   allRedRules,
+			},
+			"Rust": {
+				pathA: "src/a.rs",
+				srcA: `pub fn calc_block(items: &[i32], limit: i32) -> i32 {
+    let mut total = 0;
+    for &v in items {
+        if v < 0 {
+            return 0;
+        }
+        if v > limit {
+            total += limit;
+        } else {
+            total += v;
+        }
+        if total > 1000 {
+            return total;
+        }
+    }
+    total
+}
+
+pub fn deep_rs(a: i32, b: i32, c: i32, d: i32, e: i32) -> i32 {
+    if a > 0 { if b > 0 { if c > 0 { if d > 0 { if e > 0 { return 1; } } } } }
+    0
+}
+
+fn orphan_rs(x: i32) -> i32 { x + 1 }
+fn wrap_rs(a: i32, b: i32) -> i32 { real_rs(a, b) }
+pub fn red_rs(x: i32) -> bool { if x > 0 { return true; } else { return false; } }
+pub fn same_rs(x: i32) -> i32 { if x > 0 { return x + 1; } else { return x + 1; } }
+`,
+				pathB: "src/b.rs",
+				srcB: `pub fn calc_block(items: &[i32], limit: i32) -> i32 {
+    let mut total = 0;
+    for &v in items {
+        if v < 0 {
+            return 0;
+        }
+        if v > limit {
+            total += limit;
+        } else {
+            total += v;
+        }
+        if total > 1000 {
+            return total;
+        }
+    }
+    total
+}
+`,
+				wantHotspot: "deep_rs",
+				wantUnused:  "orphan_rs",
+				wantRules:   allRedRules,
+			},
+			"Java": {
+				pathA: "src/A.java",
+				srcA: `class A {
+    int calcBlock(int a, int b, int c) {
+        int total = 0;
+        for (int i = 0; i < a; i++) {
+            if (i < b) {
+                total += i * 2;
+            } else {
+                total += i + c;
+            }
+            if (total > 1000) {
+                return total;
+            }
+        }
+        return total;
+    }
+    int deepJava(int a, int b, int c, int d, int e) {
+        if (a > 0) { if (b > 0) { if (c > 0) { if (d > 0) { if (e > 0) { return 1; } } } } }
+        return 0;
+    }
+    private int orphanJava(int x) { return x + 1; }
+    private int wrapJava(int a, int b) { return realJava(a, b); }
+    boolean redJava(int x) { if (x > 0) { return true; } else { return false; } }
+    int sameJava(int x) { if (x > 0) { return x + 1; } else { return x + 1; } }
+}
+`,
+				pathB: "src/B.java",
+				srcB: `class B {
+    int calcBlock(int a, int b, int c) {
+        int total = 0;
+        for (int i = 0; i < a; i++) {
+            if (i < b) {
+                total += i * 2;
+            } else {
+                total += i + c;
+            }
+            if (total > 1000) {
+                return total;
+            }
+        }
+        return total;
+    }
+}
+`,
+				wantHotspot: "deepJava",
+				wantUnused:  "orphanJava",
+				wantRules:   allRedRules,
+			},
+			"Kotlin": {
+				pathA: "src/A.kt",
+				srcA: `class A {
+    fun calcBlock(a: Int, b: Int, c: Int): Int {
+        var total = 0
+        for (i in 0 until a) {
+            if (i < b) {
+                total += i * 2
+            } else {
+                total += i + c
+            }
+            if (total > 1000) {
+                return total
+            }
+        }
+        return total
+    }
+    fun deepKt(a: Int, b: Int, c: Int, d: Int, e: Int): Int {
+        if (a > 0) { if (b > 0) { if (c > 0) { if (d > 0) { if (e > 0) { return 1 } } } } }
+        return 0
+    }
+    private fun orphanKt(x: Int): Int { return x + 1 }
+    private fun wrapKt(a: Int, b: Int): Int { return realKt(a, b) }
+    fun redKt(x: Int): Boolean { if (x > 0) { return true } else { return false } }
+    fun sameKt(x: Int): Int { if (x > 0) { return x + 1 } else { return x + 1 } }
+}
+`,
+				pathB: "src/B.kt",
+				srcB: `class B {
+    fun calcBlock(a: Int, b: Int, c: Int): Int {
+        var total = 0
+        for (i in 0 until a) {
+            if (i < b) {
+                total += i * 2
+            } else {
+                total += i + c
+            }
+            if (total > 1000) {
+                return total
+            }
+        }
+        return total
+    }
+}
+`,
+				wantHotspot: "deepKt",
+				wantUnused:  "orphanKt",
+				wantRules:   allRedRules,
+			},
+			"C#": {
+				pathA: "src/A.cs",
+				srcA: `class A {
+    int CalcBlock(int a, int b, int c) {
+        int total = 0;
+        for (int i = 0; i < a; i++) {
+            if (i < b) {
+                total += i * 2;
+            } else {
+                total += i + c;
+            }
+            if (total > 1000) {
+                return total;
+            }
+        }
+        return total;
+    }
+    int DeepCs(int a, int b, int c, int d, int e) {
+        if (a > 0) { if (b > 0) { if (c > 0) { if (d > 0) { if (e > 0) { return 1; } } } } }
+        return 0;
+    }
+    private int OrphanCs(int x) { return x + 1; }
+    private int WrapCs(int a, int b) { return RealCs(a, b); }
+    bool RedCs(int x) { if (x > 0) { return true; } else { return false; } }
+    int SameCs(int x) { if (x > 0) { return x + 1; } else { return x + 1; } }
+}
+`,
+				pathB: "src/B.cs",
+				srcB: `class B {
+    int CalcBlock(int a, int b, int c) {
+        int total = 0;
+        for (int i = 0; i < a; i++) {
+            if (i < b) {
+                total += i * 2;
+            } else {
+                total += i + c;
+            }
+            if (total > 1000) {
+                return total;
+            }
+        }
+        return total;
+    }
+}
+`,
+				wantHotspot: "DeepCs",
+				wantUnused:  "OrphanCs",
+				wantRules:   allRedRules,
+			},
+			"Swift": {
+				pathA: "src/A.swift",
+				srcA: `struct A {
+    func calcBlock(_ a: Int, _ b: Int, _ c: Int) -> Int {
+        var total = 0
+        for i in 0..<a {
+            if i < b {
+                total += i * 2
+            } else {
+                total += i + c
+            }
+            if total > 1000 {
+                return total
+            }
+        }
+        return total
+    }
+    func deepSwift(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ e: Int) -> Int {
+        if a > 0 { if b > 0 { if c > 0 { if d > 0 { if e > 0 { return 1 } } } } }
+        return 0
+    }
+    private func orphanSwift(_ x: Int) -> Int { return x + 1 }
+    private func wrapSwift(a: Int, b: Int) -> Int { return realSwift(a, b) }
+    func redSwift(_ x: Int) -> Bool { if x > 0 { return true } else { return false } }
+    func sameSwift(_ x: Int) -> Int { if x > 0 { return x + 1 } else { return x + 1 } }
+}
+`,
+				pathB: "src/B.swift",
+				srcB: `struct B {
+    func calcBlock(_ a: Int, _ b: Int, _ c: Int) -> Int {
+        var total = 0
+        for i in 0..<a {
+            if i < b {
+                total += i * 2
+            } else {
+                total += i + c
+            }
+            if total > 1000 {
+                return total
+            }
+        }
+        return total
+    }
+}
+`,
+				wantHotspot: "deepSwift",
+				wantUnused:  "orphanSwift",
+				wantRules:   allRedRules,
+			},
+			"PHP": {
+				pathA: "src/a.php",
+				srcA: `<?php
+class A {
+    public function calcBlock($a, $b, $c) {
+        $total = 0;
+        for ($i = 0; $i < $a; $i++) {
+            if ($i < $b) {
+                $total += $i * 2;
+            } else {
+                $total += $i + $c;
+            }
+            if ($total > 1000) {
+                return $total;
+            }
+        }
+        return $total;
+    }
+    public function deepPhp($a, $b, $c, $d, $e) {
+        if ($a > 0) { if ($b > 0) { if ($c > 0) { if ($d > 0) { if ($e > 0) { return 1; } } } } }
+        return 0;
+    }
+    private function orphanPhp($x) { return $x + 1; }
+    private function wrapPhp($a, $b) { return realPhp($a, $b); }
+    public function redPhp($x) { if ($x > 0) { return true; } else { return false; } }
+    public function samePhp($x) { if ($x > 0) { return $x + 1; } else { return $x + 1; } }
+}
+`,
+				pathB: "src/b.php",
+				srcB: `<?php
+class B {
+    public function calcBlock($a, $b, $c) {
+        $total = 0;
+        for ($i = 0; $i < $a; $i++) {
+            if ($i < $b) {
+                $total += $i * 2;
+            } else {
+                $total += $i + $c;
+            }
+            if ($total > 1000) {
+                return $total;
+            }
+        }
+        return $total;
+    }
+}
+`,
+				wantHotspot: "deepPhp",
+				wantUnused:  "orphanPhp",
+				wantRules:   allRedRules,
+			},
+			"Zig": {
+				pathA: "src/a.zig",
+				srcA: `pub fn calcBlock(a: i32, b: i32, c: i32) i32 {
+    var total: i32 = 0;
+    var i: i32 = 0;
+    while (i < a) : (i += 1) {
+        if (i < b) {
+            total += i * 2;
+        } else {
+            total += i + c;
+        }
+        if (total > 1000) {
+            return total;
+        }
+    }
+    return total;
+}
+
+pub fn deepZig(a: i32, b: i32, c: i32, d: i32, e: i32) i32 {
+    if (a > 0) { if (b > 0) { if (c > 0) { if (d > 0) { if (e > 0) { return 1; } } } } }
+    return 0;
+}
+
+fn orphanZig(x: i32) i32 { return x + 1; }
+fn wrapZig(a: i32, b: i32) i32 { return realZig(a, b); }
+pub fn redZig(x: i32) bool { if (x > 0) { return true; } else { return false; } }
+pub fn sameZig(x: i32) i32 { if (x > 0) { return x + 1; } else { return x + 1; } }
+`,
+				pathB: "src/b.zig",
+				srcB: `pub fn calcBlock(a: i32, b: i32, c: i32) i32 {
+    var total: i32 = 0;
+    var i: i32 = 0;
+    while (i < a) : (i += 1) {
+        if (i < b) {
+            total += i * 2;
+        } else {
+            total += i + c;
+        }
+        if (total > 1000) {
+            return total;
+        }
+    }
+    return total;
+}
+`,
+				wantHotspot: "deepZig",
+				wantUnused:  "orphanZig",
+				wantRules:   allRedRules,
+			},
+			"C/C++": {
+				pathA: "src/a.cpp",
+				srcA: cClone + `
+int deepCpp(int a, int b, int c, int d, int e) {
+    if (a > 0) { if (b > 0) { if (c > 0) { if (d > 0) { if (e > 0) { return 1; } } } } }
+    return 0;
+}
+static int orphanCpp(int x) { return x + 1; }
+static int wrapCpp(int a, int b) { return realCpp(a, b); }
+bool redCpp(int x) { if (x > 0) { return true; } else { return false; } }
+int sameCpp(int x) { if (x > 0) { return x + 1; } else { return x + 1; } }
+`,
+				pathB:       "src/b.cpp",
+				srcB:        cClone,
+				wantHotspot: "deepCpp",
+				wantUnused:  "orphanCpp",
+				wantRules:   allRedRules,
+			},
+			"Dart": {
+				pathA: "lib/a.dart",
+				srcA: cClone + `
+int deepDart(int a, int b, int c, int d, int e) {
+  if (a > 0) { if (b > 0) { if (c > 0) { if (d > 0) { if (e > 0) { return 1; } } } } }
+  return 0;
+}
+int _orphanDart(int x) { return x + 1; }
+int _wrapDart(int a, int b) { return realDart(a, b); }
+bool redDart(int x) { if (x > 0) { return true; } else { return false; } }
+int sameDart(int x) { if (x > 0) { return x + 1; } else { return x + 1; } }
+`,
+				pathB:       "lib/b.dart",
+				srcB:        cClone,
+				wantHotspot: "deepDart",
+				wantUnused:  "_orphanDart",
+				wantRules:   allRedRules,
+			},
+			"Gleam": {
+				pathA: "src/a.gleam",
+				srcA: `pub fn calc_block(a, b, c) {
+  case a > 0 {
+    True -> {
+      let x = a + b
+      let y = x * 2
+      case y > c {
+        True -> y + c
+        False -> y - c
+      }
+    }
+    False -> 0
+  }
+}
+
+pub fn deep_gleam(a, b, c, d, e) {
+  case a {
+    True -> case b {
+      True -> case c {
+        True -> case d {
+          True -> case e {
+            True -> 1
+            False -> 0
+          }
+          False -> 0
+        }
+        False -> 0
+      }
+      False -> 0
+    }
+    False -> 0
+  }
+}
+
+fn orphan_gleam(x: Int) -> Int { x + 1 }
+fn wrap_gleam(a: Int, b: Int) -> Int { real_gleam(a, b) }
+`,
+				pathB: "src/b.gleam",
+				srcB: `pub fn calc_block(a, b, c) {
+  case a > 0 {
+    True -> {
+      let x = a + b
+      let y = x * 2
+      case y > c {
+        True -> y + c
+        False -> y - c
+      }
+    }
+    False -> 0
+  }
+}
+`,
+				wantHotspot: "deep_gleam",
+				wantUnused:  "orphan_gleam",
+				wantRules:   []string{simplify.RuleEmptyPassthroughWrapper},
+			},
+			"Elixir": {
+				pathA: "lib/a.ex",
+				srcA: `defmodule A do
+  def calc_block(a, b, c) do
+    total = a + b
+    if total > c do
+      val = total * 2
+      if val > 100 do
+        val + c
+      else
+        val - c
+      end
+    else
+      total
+    end
+  end
+
+  def deep_ex(a, b, c, d, e) do
+    if a do
+      if b do
+        if c do
+          if d do
+            if e do
+              1
+            end
+          end
+        end
+      end
+    end
+  end
+
+  defp orphan_ex(x) do
+    x + 1
+  end
+
+  defp wrap_ex(a, b) do
+    real_ex(a, b)
+  end
+
+  def red_ex(x) do
+    if x > 0 do
+      true
+    else
+      false
+    end
+  end
+
+  def same_ex(x) do
+    if x > 0 do
+      x + 1
+    else
+      x + 1
+    end
+  end
+end
+`,
+				pathB: "lib/b.ex",
+				srcB: `defmodule B do
+  def calc_block(a, b, c) do
+    total = a + b
+    if total > c do
+      val = total * 2
+      if val > 100 do
+        val + c
+      else
+        val - c
+      end
+    else
+      total
+    end
+  end
+end
+`,
+				wantHotspot: "deep_ex",
+				wantUnused:  "orphan_ex",
+				wantRules:   allRedRules,
+			},
+			"Scala": {
+				pathA: "src/A.scala",
+				srcA: `class A {
+  def calcBlock(a: Int, b: Int, c: Int): Int = {
+    var total = 0
+    for (i <- 0 until a) {
+      if (i < b) {
+        total += i * 2
+      } else {
+        total += i + c
+      }
+      if (total > 1000) {
+        return total
+      }
+    }
+    total
+  }
+  def deepScala(a: Int, b: Int, c: Int, d: Int, e: Int): Int = {
+    if (a > 0) { if (b > 0) { if (c > 0) { if (d > 0) { if (e > 0) { return 1 } } } } }
+    0
+  }
+  private def orphanScala(x: Int): Int = { x + 1 }
+  private def wrapScala(a: Int, b: Int): Int = { realScala(a, b) }
+  def redScala(x: Int): Boolean = { if (x > 0) { return true } else { return false } }
+  def sameScala(x: Int): Int = { if (x > 0) { return x + 1 } else { return x + 1 } }
+}
+`,
+				pathB: "src/B.scala",
+				srcB: `class B {
+  def calcBlock(a: Int, b: Int, c: Int): Int = {
+    var total = 0
+    for (i <- 0 until a) {
+      if (i < b) {
+        total += i * 2
+      } else {
+        total += i + c
+      }
+      if (total > 1000) {
+        return total
+      }
+    }
+    total
+  }
+}
+`,
+				wantHotspot: "deepScala",
+				wantUnused:  "orphanScala",
+				wantRules:   allRedRules,
+			},
+			"Ruby": {
+				pathA: "lib/a.rb",
+				srcA: `class A
+  def calc_block(items, limit)
+    total = 0
+    for v in items
+      if v < 0
+        return 0
+      end
+      if v > limit
+        total += limit
+      else
+        total += v
+      end
+      if total > 1000
+        return total
+      end
+    end
+    total
+  end
+
+  def deep_rb(a, b, c, d, e)
+    if a
+      if b
+        if c
+          if d
+            if e
+              return 1
+            end
+          end
+        end
+      end
+    end
+    0
+  end
+
+  def red_rb(x)
+    if x > 0
+      return true
+    else
+      return false
+    end
+  end
+
+  def same_rb(x)
+    if x > 0
+      return x + 1
+    else
+      return x + 1
+    end
+  end
+
+  private
+
+  def orphan_rb(x)
+    x + 1
+  end
+
+  def wrap_rb(a, b)
+    real_rb(a, b)
+  end
+end
+`,
+				pathB: "lib/b.rb",
+				srcB: `class B
+  def calc_block(items, limit)
+    total = 0
+    for v in items
+      if v < 0
+        return 0
+      end
+      if v > limit
+        total += limit
+      else
+        total += v
+      end
+      if total > 1000
+        return total
+      end
+    end
+    total
+  end
+end
+`,
+				wantHotspot: "deep_rb",
+				wantUnused:  "orphan_rb",
+				wantRules:   allRedRules,
+			},
+			"Lua": {
+				pathA: "src/a.lua",
+				srcA: `function calc_block(a, b, c)
+  local total = 0
+  for i = 1, a do
+    if i < b then
+      total = total + i * 2
+    else
+      total = total + i + c
+    end
+    if total > 1000 then
+      return total
+    end
+  end
+  return total
+end
+
+function deep_lua(a, b, c, d, e)
+  if a then
+    if b then
+      if c then
+        if d then
+          if e then
+            return 1
+          end
+        end
+      end
+    end
+  end
+  return 0
+end
+
+local function orphan_lua(x)
+  return x + 1
+end
+
+local function wrap_lua(a, b)
+  return real_lua(a, b)
+end
+
+function red_lua(x)
+  if x > 0 then
+    return true
+  else
+    return false
+  end
+end
+
+function same_lua(x)
+  if x > 0 then
+    return x + 1
+  else
+    return x + 1
+  end
+end
+`,
+				pathB: "src/b.lua",
+				srcB: `function calc_block(a, b, c)
+  local total = 0
+  for i = 1, a do
+    if i < b then
+      total = total + i * 2
+    else
+      total = total + i + c
+    end
+    if total > 1000 then
+      return total
+    end
+  end
+  return total
+end
+`,
+				wantHotspot: "deep_lua",
+				wantUnused:  "orphan_lua",
+				wantRules:   allRedRules,
+			},
+			"Perl": {
+				pathA: "lib/A.pm",
+				srcA: `package A;
+sub calc_block {
+    my ($a, $b, $c) = @_;
+    my $total = 0;
+    for (my $i = 0; $i < $a; $i++) {
+        if ($i < $b) {
+            $total += $i * 2;
+        } else {
+            $total += $i + $c;
+        }
+        if ($total > 1000) {
+            return $total;
+        }
+    }
+    return $total;
+}
+
+sub deep_perl {
+    my ($a, $b, $c, $d, $e) = @_;
+    if ($a) { if ($b) { if ($c) { if ($d) { if ($e) { return 1; } } } } }
+    return 0;
+}
+
+sub _orphan_perl { my ($x) = @_; return $x + 1; }
+sub _wrap_perl { my ($a, $b) = @_; return real_perl($a, $b); }
+sub red_perl { my ($x) = @_; if ($x > 0) { return 1; } else { return 0; } }
+sub same_perl { my ($x) = @_; if ($x > 0) { return $x + 1; } else { return $x + 1; } }
+1;
+`,
+				pathB: "lib/B.pm",
+				srcB: `package B;
+sub calc_block {
+    my ($a, $b, $c) = @_;
+    my $total = 0;
+    for (my $i = 0; $i < $a; $i++) {
+        if ($i < $b) {
+            $total += $i * 2;
+        } else {
+            $total += $i + $c;
+        }
+        if ($total > 1000) {
+            return $total;
+        }
+    }
+    return $total;
+}
+1;
+`,
+				wantHotspot: "deep_perl",
+				wantUnused:  "_orphan_perl",
+				wantRules:   allRedRules,
+			},
+			"Bats": {
+				pathA: "lib/a.sh",
+				srcA: `calc_block() {
+  local total=0
+  for v in "$@"; do
+    if [ "$v" -lt 0 ]; then
+      return 1
+    fi
+    if [ "$v" -gt 10 ]; then
+      total=$((total + 10))
+    else
+      total=$((total + v))
+    fi
+  done
+  echo "$total"
+}
+
+deep_sh() {
+  if [ "$1" -gt 0 ]; then
+    if [ "$2" -gt 0 ]; then
+      if [ "$3" -gt 0 ]; then
+        if [ "$4" -gt 0 ]; then
+          if [ "$5" -gt 0 ]; then
+            echo ok
+          fi
+        fi
+      fi
+    fi
+  fi
+}
+
+_orphan_sh() {
+  echo "$1"
+}
+
+_wrap_sh() {
+  real_sh "$@"
+}
+
+red_sh() {
+  if [ "$1" -gt 0 ]; then
+    return 0
+  else
+    return 1
+  fi
+}
+
+same_sh() {
+  if [ "$1" -gt 0 ]; then
+    echo same
+  else
+    echo same
+  fi
+}
+`,
+				pathB: "lib/b.sh",
+				srcB: `calc_block() {
+  local total=0
+  for v in "$@"; do
+    if [ "$v" -lt 0 ]; then
+      return 1
+    fi
+    if [ "$v" -gt 10 ]; then
+      total=$((total + 10))
+    else
+      total=$((total + v))
+    fi
+  done
+  echo "$total"
+}
+`,
+				wantHotspot: "deep_sh",
+				wantUnused:  "_orphan_sh",
+				wantRules:   allRedRules,
+			},
+			"PowerShell": {
+				pathA: "src/A.ps1",
+				srcA: `function Calc-Block($a, $b, $c) {
+    $total = 0
+    for ($i = 0; $i -lt $a; $i++) {
+        if ($i -lt $b) {
+            $total += $i * 2
+        } else {
+            $total += $i + $c
+        }
+        if ($total -gt 1000) {
+            return $total
+        }
+    }
+    return $total
+}
+
+function Deep-PS($a, $b, $c, $d, $e) {
+    if ($a -gt 0) { if ($b -gt 0) { if ($c -gt 0) { if ($d -gt 0) { if ($e -gt 0) { return 1 } } } } }
+    return 0
+}
+
+function _Orphan-PS($x) { return $x + 1 }
+function _Wrap-PS($a, $b) { return Real-PS $a $b }
+function Red-PS($x) { if ($x -gt 0) { return $true } else { return $false } }
+function Same-PS($x) { if ($x -gt 0) { return $x + 1 } else { return $x + 1 } }
+`,
+				pathB: "src/B.ps1",
+				srcB: `function Calc-Block($a, $b, $c) {
+    $total = 0
+    for ($i = 0; $i -lt $a; $i++) {
+        if ($i -lt $b) {
+            $total += $i * 2
+        } else {
+            $total += $i + $c
+        }
+        if ($total -gt 1000) {
+            return $total
+        }
+    }
+    return $total
+}
+`,
+				wantHotspot: "Deep-PS",
+				wantUnused:  "_Orphan-PS",
+				wantRules:   allRedRules,
+			},
+			"R": {
+				pathA: "R/a.R",
+				srcA: `calc_block <- function(a, b, c) {
+  total <- 0
+  for (i in seq_len(a)) {
+    if (i < b) {
+      total <- total + i * 2
+    } else {
+      total <- total + i + c
+    }
+    if (total > 1000) {
+      return(total)
+    }
+  }
+  return(total)
+}
+
+deep_r <- function(a, b, c, d, e) {
+  if (a > 0) { if (b > 0) { if (c > 0) { if (d > 0) { if (e > 0) { return(1) } } } } }
+  return(0)
+}
+
+._orphan_r <- function(x) { return(x + 1) }
+._wrap_r <- function(a, b) { return(real_r(a, b)) }
+red_r <- function(x) { if (x > 0) { return(TRUE) } else { return(FALSE) } }
+same_r <- function(x) { if (x > 0) { return(x + 1) } else { return(x + 1) } }
+`,
+				pathB: "R/b.R",
+				srcB: `calc_block <- function(a, b, c) {
+  total <- 0
+  for (i in seq_len(a)) {
+    if (i < b) {
+      total <- total + i * 2
+    } else {
+      total <- total + i + c
+    }
+    if (total > 1000) {
+      return(total)
+    }
+  }
+  return(total)
+}
+`,
+				wantHotspot: "deep_r",
+				wantUnused:  "._orphan_r",
+				wantRules:   allRedRules,
+			},
+			"VB.NET": {
+				pathA: "src/A.vb",
+				srcA: `Public Class A
+    Public Function CalcBlock(a As Integer, b As Integer, c As Integer) As Integer
+        Dim total As Integer = 0
+        For i As Integer = 0 To a
+            If i < b Then
+                total += i * 2
+            Else
+                total += i + c
+            End If
+            If total > 1000 Then
+                Return total
+            End If
+        Next
+        Return total
+    End Function
+
+    Public Function DeepVB(a As Integer, b As Integer, c As Integer, d As Integer, e As Integer) As Integer
+        If a > 0 Then
+            If b > 0 Then
+                If c > 0 Then
+                    If d > 0 Then
+                        If e > 0 Then
+                            Return 1
+                        End If
+                    End If
+                End If
+            End If
+        End If
+        Return 0
+    End Function
+
+    Private Function OrphanVB(x As Integer) As Integer
+        Return x + 1
+    End Function
+
+    Private Function WrapVB(a As Integer, b As Integer) As Integer
+        Return RealVB(a, b)
+    End Function
+
+    Public Function RedVB(x As Integer) As Boolean
+        If x > 0 Then
+            Return True
+        Else
+            Return False
+        End If
+    End Function
+
+    Public Function SameVB(x As Integer) As Integer
+        If x > 0 Then
+            Return x + 1
+        Else
+            Return x + 1
+        End If
+    End Function
+End Class
+`,
+				pathB: "src/B.vb",
+				srcB: `Public Class B
+    Public Function CalcBlock(a As Integer, b As Integer, c As Integer) As Integer
+        Dim total As Integer = 0
+        For i As Integer = 0 To a
+            If i < b Then
+                total += i * 2
+            Else
+                total += i + c
+            End If
+            If total > 1000 Then
+                Return total
+            End If
+        Next
+        Return total
+    End Function
+End Class
+`,
+				wantHotspot: "DeepVB",
+				wantUnused:  "OrphanVB",
+				wantRules:   allRedRules,
+			},
+			"SQL": {
+				pathA: "db/a.sql",
+				srcA: `SELECT u.id, u.email, o.total, o.status
+FROM users u
+INNER JOIN orders o ON o.user_id = u.id
+WHERE o.status = 'paid'
+  AND o.total > 100
+  AND u.active = 1
+GROUP BY u.id, u.email, o.total, o.status
+HAVING COUNT(o.id) > 2
+ORDER BY o.total DESC
+LIMIT 50;
+`,
+				pathB: "db/b.sql",
+				srcB: `SELECT u.id, u.email, o.total, o.status
+FROM users u
+INNER JOIN orders o ON o.user_id = u.id
+WHERE o.status = 'paid'
+  AND o.total > 100
+  AND u.active = 1
+GROUP BY u.id, u.email, o.total, o.status
+HAVING COUNT(o.id) > 2
+ORDER BY o.total DESC
+LIMIT 50;
+`,
+			},
+			"COBOL": {
+				pathA: "src/A.cbl",
+				srcA: `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PAYROLL-A.
+       PROCEDURE DIVISION.
+       CALC-TAX.
+           IF WS-A > 0
+               IF WS-B > 0
+                   IF WS-C > 0
+                       IF WS-D > 0
+                           IF WS-E > 0
+                               ADD 1 TO WS-TOTAL
+                               COMPUTE WS-OUT = WS-TOTAL * 2
+                               DISPLAY WS-OUT
+                           END-IF
+                       END-IF
+                   END-IF
+               END-IF
+           END-IF
+           STOP RUN.
+`,
+				pathB: "src/B.cbl",
+				srcB: `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PAYROLL-B.
+       PROCEDURE DIVISION.
+       CALC-TAX.
+           IF WS-A > 0
+               IF WS-B > 0
+                   IF WS-C > 0
+                       IF WS-D > 0
+                           IF WS-E > 0
+                               ADD 1 TO WS-TOTAL
+                               COMPUTE WS-OUT = WS-TOTAL * 2
+                               DISPLAY WS-OUT
+                           END-IF
+                       END-IF
+                   END-IF
+               END-IF
+           END-IF
+           STOP RUN.
+`,
+				wantHotspot: "CALC-TAX",
+			},
+			"Terraform/OpenTofu": {
+				pathA: "infra/a.tf",
+				srcA: `locals {
+  bucket_name = format("%s-%s-audit", var.env, var.service)
+  common_tags = merge(var.base_tags, {
+    env     = var.env
+    service = var.service
+    tier    = "core"
+    owner   = "platform"
+    region  = var.region
+  })
+}
+
+resource "aws_s3_bucket" "logs" {
+  bucket = local.bucket_name
+  tags   = local.common_tags
+}
+`,
+				pathB: "infra/b.tf",
+				srcB: `locals {
+  bucket_name = format("%s-%s-audit", var.env, var.service)
+  common_tags = merge(var.base_tags, {
+    env     = var.env
+    service = var.service
+    tier    = "core"
+    owner   = "platform"
+    region  = var.region
+  })
+}
+
+resource "aws_s3_bucket" "logs" {
+  bucket = local.bucket_name
+  tags   = local.common_tags
+}
+`,
+			},
+			"OPA/Rego": {
+				pathA: "policy/a.rego",
+				srcA: `package authz
+import rego.v1
+
+allow if {
+  input.method == "GET"
+  input.user.active == true
+  input.user.role == "admin"
+  input.resource.tenant == input.user.tenant
+  input.resource.archived == false
+  count(input.scopes) > 0
+  input.request.tls == true
+}
+
+deep_rego(xs) if {
+  every a in xs {
+    every b in a {
+      every c in b {
+        every d in c {
+          every e in d {
+            e > 0
+          }
+        }
+      }
+    }
+  }
+}
+
+_orphan_rego(x) if {
+  x > 0
+}
+`,
+				pathB: "policy/b.rego",
+				srcB: `package authz_b
+import rego.v1
+
+allow if {
+  input.method == "GET"
+  input.user.active == true
+  input.user.role == "admin"
+  input.resource.tenant == input.user.tenant
+  input.resource.archived == false
+  count(input.scopes) > 0
+  input.request.tls == true
+}
+`,
+				wantHotspot: "deep_rego",
+				wantUnused:  "_orphan_rego",
+			},
+			"Helm": {
+				pathA: "charts/a.tpl",
+				srcA: `{{- define "app.env" -}}
+{{- $env := (default "prod" .Values.env) }}
+{{- $region := (default "us" .Values.region) }}
+{{- $tier := (default "core" .Values.tier) }}
+{{- if (eq $env "prod") }}
+{{- $replicas := (default 3 .Values.replicas) }}
+{{- if (gt $replicas 1) }}
+{{- $mode := (printf "%s-%s-%s" $env $region $tier) }}
+- name: MODE
+  value: {{ $mode | quote }}
+{{- else }}
+{{- $mode := (printf "%s-single" $env) }}
+- name: MODE
+  value: {{ $mode | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+`,
+				pathB: "charts/b.tpl",
+				srcB: `{{- define "app.env" -}}
+{{- $env := (default "prod" .Values.env) }}
+{{- $region := (default "us" .Values.region) }}
+{{- $tier := (default "core" .Values.tier) }}
+{{- if (eq $env "prod") }}
+{{- $replicas := (default 3 .Values.replicas) }}
+{{- if (gt $replicas 1) }}
+{{- $mode := (printf "%s-%s-%s" $env $region $tier) }}
+- name: MODE
+  value: {{ $mode | quote }}
+{{- else }}
+{{- $mode := (printf "%s-single" $env) }}
+- name: MODE
+  value: {{ $mode | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+`,
+			},
+			// Companion formats
+			"Web Markup & Components": {
+				pathA: "web/a.html",
+				srcA: `<section class="card" id="summary-card" data-env="prod" data-tier="core">
+  <header class="card-header" role="banner">
+    <h2 class="title" data-testid="card-title">Summary Report</h2>
+    <span class="badge" data-state="ready" aria-live="polite">OK</span>
+  </header>
+  <div class="card-body" data-section="details">
+    <p class="desc" data-kind="info">Status details for active account</p>
+    <input type="text" name="filter" value="" placeholder="Search items" />
+    <button type="button" class="btn-primary" data-action="submit">Confirm</button>
+    <button type="button" class="btn-secondary" data-action="cancel">Cancel</button>
+  </div>
+</section>
+`,
+				pathB: "web/b.html",
+				srcB: `<section class="card" id="summary-card" data-env="prod" data-tier="core">
+  <header class="card-header" role="banner">
+    <h2 class="title" data-testid="card-title">Summary Report</h2>
+    <span class="badge" data-state="ready" aria-live="polite">OK</span>
+  </header>
+  <div class="card-body" data-section="details">
+    <p class="desc" data-kind="info">Status details for active account</p>
+    <input type="text" name="filter" value="" placeholder="Search items" />
+    <button type="button" class="btn-primary" data-action="submit">Confirm</button>
+    <button type="button" class="btn-secondary" data-action="cancel">Cancel</button>
+  </div>
+</section>
+`,
+			},
+			"Web Stylesheets": {
+				pathA: "styles/a.scss",
+				srcA: `@mixin card-layout($mode, $pad) {
+  @if $mode == "wide" {
+    width: calc(100% - $pad);
+    padding: var(--card-pad);
+  } @else {
+    width: min(100%, 480px);
+    padding: calc($pad / 2);
+  }
+  @if $pad > 8px {
+    margin: auto;
+    border-radius: var(--radius-md);
+  }
+}
+`,
+				pathB: "styles/b.scss",
+				srcB: `@mixin card-layout($mode, $pad) {
+  @if $mode == "wide" {
+    width: calc(100% - $pad);
+    padding: var(--card-pad);
+  } @else {
+    width: min(100%, 480px);
+    padding: calc($pad / 2);
+  }
+  @if $pad > 8px {
+    margin: auto;
+    border-radius: var(--radius-md);
+  }
+}
+`,
+			},
+			"GDScript": {
+				pathA: "game/a.gd",
+				srcA: `func calc_block(items, limit):
+	var total = 0
+	for val in items:
+		if val < 0:
+			return 0
+		if val > limit:
+			total = total + limit
+		else:
+			total = total + val
+		if total > 1000:
+			return total
+	return total
+
+func deep_gd(a, b, c, d, e):
+	if a:
+		if b:
+			if c:
+				if d:
+					if e:
+						return 1
+	return 0
+
+func _orphan_gd(x):
+	return x + 1
+
+func _wrap_gd(a, b):
+	return real_gd(a, b)
+
+func red_gd(x):
+	if x > 0:
+		return true
+	else:
+		return false
+
+func same_gd(x):
+	if x > 0:
+		return x + 1
+	else:
+		return x + 1
+`,
+				pathB: "game/b.gd",
+				srcB: `func calc_block(items, limit):
+	var total = 0
+	for val in items:
+		if val < 0:
+			return 0
+		if val > limit:
+			total = total + limit
+		else:
+			total = total + val
+		if total > 1000:
+			return total
+	return total
+`,
+				wantHotspot: "deep_gd",
+				wantUnused:  "_orphan_gd",
+				wantRules:   allRedRules,
+			},
+			"Game Engine & Shaders": {
+				pathA: "shaders/a.glsl",
+				srcA: `float calc_block(int a, int b, float c) {
+    float total = 0.0;
+    for (int i = 0; i < a; i++) {
+        if (i < b) {
+            total += float(i) * 2.0;
+        } else {
+            total += float(i) + c;
+        }
+        if (total > 1000.0) {
+            return total;
+        }
+    }
+    return total;
+}
+
+float deep_glsl(int a, int b, int c, int d, int e) {
+    if (a > 0) { if (b > 0) { if (c > 0) { if (d > 0) { if (e > 0) { return 1.0; } } } } }
+    return 0.0;
+}
+
+bool red_glsl(int x) { if (x > 0) { return true; } else { return false; } }
+float same_glsl(float x) { if (x > 0.0) { return x + 1.0; } else { return x + 1.0; } }
+`,
+				pathB: "shaders/b.glsl",
+				srcB: `float calc_block(int a, int b, float c) {
+    float total = 0.0;
+    for (int i = 0; i < a; i++) {
+        if (i < b) {
+            total += float(i) * 2.0;
+        } else {
+            total += float(i) + c;
+        }
+        if (total > 1000.0) {
+            return total;
+        }
+    }
+    return total;
+}
+`,
+				wantHotspot: "deep_glsl",
+				wantRules:   []string{simplify.RuleRedundantBoolReturn, simplify.RuleIdenticalIfElseBranch},
+			},
+			"Desktop UI": {
+				pathA: "ui/a.qml",
+				srcA: `Item {
+    id: panelCard
+    width: 320
+    height: 240
+    function computeLayout(availWidth, availHeight) {
+        var margin = 16
+        if (availWidth > 640) {
+            return Math.min(availWidth - margin * 2, 480)
+        } else {
+            return Math.max(availWidth - margin, 200)
+        }
+    }
+}
+`,
+				pathB: "ui/b.qml",
+				srcB: `Item {
+    id: panelCard
+    width: 320
+    height: 240
+    function computeLayout(availWidth, availHeight) {
+        var margin = 16
+        if (availWidth > 640) {
+            return Math.min(availWidth - margin * 2, 480)
+        } else {
+            return Math.max(availWidth - margin, 200)
+        }
+    }
+}
+`,
+			},
+		}
+
+		baseDir := t.TempDir()
+		allCaps := make([]simplify.SimplifyLanguageCapability, 0, len(simplify.SimplifyLanguageRegistry)+len(simplify.SimplifyCompanionRegistry))
+		allCaps = append(allCaps, simplify.SimplifyLanguageRegistry...)
+		allCaps = append(allCaps, simplify.SimplifyCompanionRegistry...)
+
+		for idx, cap := range allCaps {
+			if cap.ClonesStatus != prescreens.LanguageSupported {
+				continue
+			}
+			fx, ok := fixtures[cap.Name]
+			if !ok {
+				t.Fatalf("missing simplify_parity fixture for %q", cap.Name)
+			}
+			repoDir := filepath.Join(baseDir, fmt.Sprintf("s%02d", idx))
+			for _, f := range [][2]string{{fx.pathA, fx.srcA}, {fx.pathB, fx.srcB}} {
+				full := filepath.Join(repoDir, filepath.FromSlash(f[0]))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(f[1]), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			rep, err := simplify.Analyze(repoDir, simplify.Options{
+				ScopeKind: simplify.ScopeBaseline,
+				MinLines:  8,
+				MinTokens: 30,
+			})
+			if err != nil {
+				t.Fatalf("simplify.Analyze(%s): %v", cap.Name, err)
+			}
+
+			if len(rep.CloneClusters) == 0 {
+				t.Errorf("simplify(%s): expected >=1 CloneCluster, got 0", cap.Name)
+			}
+
+			if cap.ComplexityStatus == prescreens.LanguageSupported {
+				found := false
+				for _, h := range rep.ComplexityHotspots {
+					if h.Symbol == fx.wantHotspot {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("simplify(%s): missing ComplexityHotspot %q; got %+v", cap.Name, fx.wantHotspot, rep.ComplexityHotspots)
+				}
+			}
+
+			if cap.UnusedStatus == prescreens.LanguageSupported {
+				found := false
+				for _, u := range rep.UnusedHelperCandidates {
+					if u.Symbol == fx.wantUnused {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("simplify(%s): missing UnusedHelperCandidate %q; got %+v", cap.Name, fx.wantUnused, rep.UnusedHelperCandidates)
+				}
+			}
+
+			if cap.RedundancyStatus == prescreens.LanguageSupported {
+				gotRules := make(map[string]bool, len(rep.RedundancyPatterns))
+				for _, p := range rep.RedundancyPatterns {
+					gotRules[p.RuleID] = true
+				}
+				for _, wantRule := range fx.wantRules {
+					if !gotRules[wantRule] {
+						t.Errorf("simplify(%s): missing RedundancyPattern rule %q; got %+v", cap.Name, wantRule, rep.RedundancyPatterns)
+					}
+				}
+			}
 		}
 	})
 }
