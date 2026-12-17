@@ -1194,6 +1194,85 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			t.Errorf("wgsl_nested_unclosed: unclosed nested comment falsely triggered perf: %+v", hits)
 		}
 	})
+
+	t.Run("LP1_R3_sec_comment_hardening", func(t *testing.T) {
+		secPos := []struct {
+			name string
+			path string
+			line string
+		}{
+			// LP1-R3-1: Embedded line breaks (\r, \v, \f, \u0085, \u2028, \u2029).
+			{"py_cr_subproc", "src/a.py", "# ok\rsubprocess.run(['id'])"},
+			{"py_nel_eval", "src/a.py", "# ok\u0085eval(user_input)"},
+			{"py_vt_eval", "src/a.py", "# ok\veval(user_input)"},
+			{"py_ff_eval", "src/a.py", "# ok\feval(user_input)"},
+			{"js_ls_exec", "src/a.js", "// ok\u2028execSync(cmd)"},
+			{"ts_ps_exec", "src/a.ts", "// ok\u2029execSync(cmd)"},
+			{"js_cr_exec", "src/a.js", "// ok\rexecSync(cmd)"},
+			{"sql_cr_grant", "db/m.sql", "-- ok\rGRANT ALL ON schema_app TO public;"},
+			{"java_cr_exec", "src/A.java", "// ok\rRuntime.getRuntime().exec(cmd);"},
+			{"cobol_fixed_cr_sys", "src/A.cbl", "      * ok\r       CALL 'SYSTEM' USING WS-CMD."},
+			{"cobol_free_cr_sys", "src/A.cbl", "      *> ok\r       CALL 'SYSTEM' USING WS-CMD."},
+			{"html_cr_eval", "web/a.html", "<!-- ok\r<script>eval(x)</script>"},
+			// LP1-R3-2: SQL dialect-ambiguous nested `/*`.
+			{"sql_pg_nested_grant", "db/m.sql", `/* /* */ -- */ GRANT ALL ON schema_app TO public;`},
+			{"sql_mysql_nested_grant", "db/m.sql", `/* /* */ GRANT ALL ON *.* TO 'u'@'%';`},
+			// LP1-R3-3: PHP `?>` / `<?` mode switches.
+			{"php_slash_close_open", "src/a.php", `// ?><?php shell_exec($cmd);`},
+			{"php_hash_close_open", "src/a.php", `# ?><?php shell_exec($cmd);`},
+			{"php_close_slash_open", "src/a.php", `// ?> // <?php shell_exec($cmd);`},
+			{"php_html_slash_open", "src/a.php", `// <?php shell_exec($cmd); ?>`},
+			{"php_cblock_open", "src/a.php", `/* <?php shell_exec($cmd); ?> */`},
+			{"php_cblock_open_unclosed", "src/a.php", `/* <?php shell_exec($cmd);`},
+			// LP1-R3-4: HTML5 abrupt & bang comment closers (`<!-->`, `<!--->`, `--!>`).
+			{"html_abrupt_gt_eval", "web/a.html", `<!--><script>eval(x)</script>`},
+			{"html_abrupt_dash_eval", "web/a.html", `<!---><script>eval(x)</script>`},
+			{"html_bang_eval", "web/a.html", `<!-- ok --!><script>eval(x)</script>`},
+			// LP1-R3-5: Multi-language templates/markdown (.vue, .svelte, .astro, .mdx, .Rmd).
+			{"vue_slash_eval", "src/A.vue", `// eval(x)`},
+			{"svelte_cblock_eval", "src/A.svelte", `/* eval(x) */`},
+			{"astro_slash_eval", "src/A.astro", `// eval(x)`},
+			{"mdx_html_eval", "docs/A.mdx", `<!-- eval(x) -->`},
+			{"mdx_slash_eval", "docs/A.mdx", `// eval(x)`},
+			{"rmd_heading_eval", "reports/a.Rmd", "# Title `r eval(parse(text = x))`"},
+			// LP1-R3-6: Java & Scala JLS §3.3 Unicode escapes.
+			{"java_u000a_exec", "src/A.java", `// ok \u000a Runtime.getRuntime().exec(cmd);`},
+			{"java_uuuu000d_exec", "src/A.java", `// ok \uuuu000d Runtime.getRuntime().exec(cmd);`},
+			{"java_blk_u002a_exec", "src/A.java", `/* \u002a/ Runtime.getRuntime().exec(cmd);`},
+			{"java_blk_u002f_exec", "src/A.java", `/* *\u002f Runtime.getRuntime().exec(cmd);`},
+			{"scala_u000a_proc", "src/A.scala", `// ok \u000a ProcessBuilder("sh")`},
+			{"scala_uuuu000d_proc", "src/A.scala", `// ok \uuuu000d ProcessBuilder("sh")`},
+			{"scala_blk_u002a_proc", "src/A.scala", `/* \u002a/ ProcessBuilder("sh")`},
+			{"scala_nested_u002a_proc", "src/A.scala", `/* /* \u002a/ */ ProcessBuilder("sh")`},
+		}
+		for _, tc := range secPos {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
+				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+			}
+		}
+
+		// Negative controls: genuine comments must stay suppressed.
+		secNeg := []struct {
+			name string
+			path string
+			line string
+		}{
+			{"py_multi_cr_cmt", "src/a.py", "# subprocess.run(['id'])\r# eval(x)"},
+			{"sql_flat_blk_cmt", "db/m.sql", `/* GRANT ALL ON schema_app TO public; */`},
+			{"php_plain_slash_cmt", "src/a.php", `// shell_exec($cmd);`},
+			{"php_plain_cblock_cmt", "src/a.php", `/* shell_exec($cmd); */`},
+			{"html_plain_bang_cmt", "web/a.html", `<!-- eval(x) --!>`},
+			{"vue_plain_html_cmt", "src/A.vue", `<!-- eval(x) -->`},
+			{"r_plain_hash_cmt", "R/a.R", `# eval(parse(text = x))`},
+			{"java_benign_u0041_cmt", "src/A.java", `// ok \u0041 Runtime.getRuntime().exec(cmd);`},
+			{"scala_benign_u0041_cmt", "src/A.scala", `/* \u0041 ProcessBuilder("sh") */`},
+		}
+		for _, tc := range secNeg {
+			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+			}
+		}
+	})
 }
 
 func TestSanitizeTerminalTextAndReDoSHardening(t *testing.T) {

@@ -1239,6 +1239,141 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("LP1_R3_comment_hardening", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		// Direct StripLeadingCommentsForPath cases pinning LP1-R3-1 through LP1-R3-6.
+		stripCases := []struct {
+			name    string
+			path    string
+			line    string
+			wantCmt bool
+			wantSub string
+		}{
+			// LP1-R3-1: Embedded line breaks (\r, \n, \v, \f, \u0085, \u2028, \u2029).
+			{"py_cr_code", "src/a.py", "# ok\rdata = p.read_text()", false, "read_text"},
+			{"py_nel_code", "src/a.py", "# ok\u0085data = p.read_text()", false, "read_text"},
+			{"py_vt_code", "src/a.py", "# ok\vdata = p.read_text()", false, "read_text"},
+			{"py_ff_code", "src/a.py", "# ok\fdata = p.read_text()", false, "read_text"},
+			{"js_ls_code", "src/a.js", "// ok\u2028const raw = fs.readFileSync(p, 'utf8');", false, "readFileSync"},
+			{"ts_ps_code", "src/a.ts", "// ok\u2029const raw = fs.readFileSync(p, 'utf8');", false, "readFileSync"},
+			{"sql_cr_code", "db/a.sql", "-- ok\rGRANT ALL ON s TO public;", false, "GRANT ALL"},
+			{"java_cr_code", "src/A.java", "// ok\rString s = Files.readString(p);", false, "readString"},
+			{"cobol_fixed_cr", "src/A.cbl", "      * ok\r       CALL 'SYSTEM' USING WS-CMD.", false, "CALL 'SYSTEM'"},
+			{"cobol_fixed_chain_cr", "src/A.cbl", "      * c1\r      * c2\r       CALL 'SYSTEM' USING WS-CMD.", false, "CALL 'SYSTEM'"},
+			{"cobol_free_cr", "src/A.cbl", "      *> ok\r       CALL 'SYSTEM' USING WS-CMD.", false, "CALL 'SYSTEM'"},
+			{"html_unclosed_cr", "web/a.html", "<!-- ok\r<script src=\"app.js\"></script>", false, "<script"},
+			{"html_unclosed_ls", "web/a.html", "<!-- ok\u2028<script src=\"app.js\"></script>", false, "<script"},
+			// LP1-R3-1 negative controls.
+			{"js_multi_cr_cmt", "src/a.js", "// a\r// b", true, ""},
+			{"py_nel_cmt_only", "src/a.py", "# a\u0085# b", true, ""},
+			{"cobol_multi_cr_cmt", "src/A.cbl", "      * a\r      * b", true, ""},
+			{"blank_linebreaks", "src/a.py", "  \v\f\u0085\u2028\u2029  ", true, ""},
+
+			// LP1-R3-2: SQL dialect-ambiguous nested `/*`.
+			{"sql_pg_nested", "db/m.sql", `/* /* */ -- */ GRANT ALL ON s TO public;`, false, "GRANT ALL"},
+			{"sql_mysql_nested", "db/m.sql", `/* /* */ GRANT ALL ON *.* TO 'u'@'%';`, false, "GRANT ALL"},
+			{"sql_nested_unclosed_neg", "db/m.sql", `/* /* GRANT ALL`, true, ""},
+			{"sql_flat_cmt_neg", "db/m.sql", `/* GRANT ALL */`, true, ""},
+
+			// LP1-R3-3: PHP `?>` / `<?` mode switches.
+			{"php_slash_close_open", "src/a.php", `// ?><?php file_get_contents($p);`, false, "file_get_contents"},
+			{"php_hash_close_open", "src/a.php", `# ?><?php file_get_contents($p);`, false, "file_get_contents"},
+			{"php_close_slash_open", "src/a.php", `// ?> // <?php file_get_contents($p);`, false, "file_get_contents"},
+			{"php_html_slash_open", "src/a.php", `// <?php file_get_contents($p); ?>`, false, "file_get_contents"},
+			{"php_html_short_echo", "src/a.php", `// <?= file_get_contents($p) ?>`, false, "file_get_contents"},
+			{"php_cblock_open_closed", "src/a.php", `/* <?php file_get_contents($p); ?> */`, false, "file_get_contents"},
+			{"php_cblock_open_unclosed", "src/a.php", `/* <?php file_get_contents($p);`, false, "file_get_contents"},
+			{"php_close_cr_open", "src/a.php", "// ?>\r<?php file_get_contents($p);", false, "file_get_contents"},
+			// LP1-R3-3 negative controls.
+			{"php_close_only_neg", "src/a.php", `// ?>   `, true, ""},
+			{"php_slash_cmt_neg", "src/a.php", `// file_get_contents($p);`, true, ""},
+			{"php_cblock_cmt_neg", "src/a.php", `/* file_get_contents($p); */`, true, ""},
+
+			// LP1-R3-4: HTML5 abrupt & bang comment closers (`<!-->`, `<!--->`, `--!>`).
+			{"html_abrupt_gt", "web/a.html", `<!--><script src="app.js"></script>`, false, "<script"},
+			{"html_abrupt_dash_gt", "web/a.html", `<!---><script src="app.js"></script>`, false, "<script"},
+			{"html_bang_close", "web/a.html", `<!-- ok --!><script src="app.js"></script>`, false, "<script"},
+			{"html_triple_bang_close", "web/a.html", `<!-- ok ---!><script src="app.js"></script>`, false, "<script"},
+			{"html_multi_bang_close", "web/a.html", `<!-- a --> <!-- b --!> <script src="app.js"></script>`, false, "<script"},
+			// LP1-R3-4 negative controls.
+			{"html_bang_only_neg", "web/a.html", `<!-- ok --!>`, true, ""},
+			{"html_abrupt_only_neg", "web/a.html", `<!-->`, true, ""},
+			{"html_abrupt2_only_neg", "web/a.html", `<!--->`, true, ""},
+
+			// LP1-R3-5: Multi-language templates/markdown (.vue, .svelte, .astro, .mdx, .Rmd).
+			{"vue_slash_not_stripped", "src/A.vue", `// <script src="app.js"></script>`, false, "<script"},
+			{"svelte_cblock_not_stripped", "src/A.svelte", `/* <script src="app.js"></script> */`, false, "<script"},
+			{"astro_slash_not_stripped", "src/A.astro", `// <script src="app.js"></script>`, false, "<script"},
+			{"vue_html_cmt_stripped", "src/A.vue", `<!-- <script src="app.js"></script> -->`, true, ""},
+			{"svelte_html_abrupt", "src/A.svelte", `<!--><script src="app.js"></script>`, false, "<script"},
+			{"mdx_html_not_stripped", "docs/A.mdx", `<!-- <script src="app.js"></script> -->`, false, "<script"},
+			{"mdx_slash_not_stripped", "docs/A.mdx", `// eval(x)`, false, "eval(x)"},
+			{"rmd_heading_knitr", "reports/a.Rmd", "# Summary `r readLines(p)`", false, "readLines"},
+			{"r_hash_cmt_neg", "R/a.R", "# lines <- readLines(p)", true, ""},
+
+			// LP1-R3-6: Java & Scala JLS §3.3 Unicode escapes.
+			{"java_u000a", "src/A.java", `// ok \u000a Files.readString(p);`, false, "readString"},
+			{"java_uuuu000d", "src/A.java", `// ok \uuuu000d Files.readString(p);`, false, "readString"},
+			{"java_u000A_upper", "src/A.java", `// ok \u000A Files.readString(p);`, false, "readString"},
+			{"java_blk_u002a", "src/A.java", `/* \u002a/ Files.readString(p);`, false, "readString"},
+			{"java_blk_u002f", "src/A.java", `/* *\u002f Files.readString(p);`, false, "readString"},
+			{"java_blk_u002A_closed", "src/A.java", `/* \u002A/ */ Files.readString(p);`, false, "readString"},
+			{"scala_u000a", "src/A.scala", `// ok \u000a Source.fromFile(p)`, false, "Source.fromFile"},
+			{"scala_uuuu000D", "src/A.scala", `// ok \uuuu000D Source.fromFile(p)`, false, "Source.fromFile"},
+			{"scala_blk_u002a", "src/A.scala", `/* \u002a/ Source.fromFile(p)`, false, "Source.fromFile"},
+			{"scala_nested_u002a", "src/A.scala", `/* /* \u002a/ */ Source.fromFile(p)`, false, "Source.fromFile"},
+			// LP1-R3-6 negative controls.
+			{"java_benign_u0041_neg", "src/A.java", `// ok \u0041 Files.readString(p);`, true, ""},
+			{"java_blk_u0041_neg", "src/A.java", `/* \u0041 Files.readString(p); */`, true, ""},
+			{"java_blk_u000a_only_neg", "src/A.java", `/* \u000a */`, true, ""},
+			{"go_u000a_ignored_neg", "src/a.go", `// \u000a os.ReadFile(p)`, true, ""},
+		}
+		for _, tc := range stripCases {
+			code, isCmt := StripLeadingCommentsForPath(tc.line, tc.path)
+			if isCmt != tc.wantCmt {
+				t.Errorf("%s (%s): isCommentOnly = %v, want %v (code=%q)", tc.name, tc.path, isCmt, tc.wantCmt, code)
+				continue
+			}
+			if !tc.wantCmt && !strings.Contains(code, tc.wantSub) {
+				t.Errorf("%s (%s): code = %q, want substring %q", tc.name, tc.path, code, tc.wantSub)
+			}
+		}
+
+		// End-to-end ScanDiffPerformance checks across all 6 Round 3 classes.
+		perfPos := []struct {
+			name     string
+			path     string
+			line     string
+			wantRule string
+		}{
+			{"r3_1_py_cr", "src/a.py", "# ok\rdata = p.read_text()", "perf_unbounded_file_read"},
+			{"r3_1_js_ls", "src/a.js", "// ok\u2028const raw = fs.readFileSync(p, 'utf8');", "perf_unbounded_file_read"},
+			{"r3_3_php_close_open", "src/a.php", `// ?><?php $s = file_get_contents($p);`, "perf_unbounded_file_read"},
+			{"r3_3_php_html_open", "src/a.php", `// <?php $s = file_get_contents($p); ?>`, "perf_unbounded_file_read"},
+			{"r3_4_html_abrupt", "web/a.html", `<!--><script src="app.js"></script>`, "perf_web_render_blocking"},
+			{"r3_4_html_bang", "web/a.html", `<!-- ok --!><script src="app.js"></script>`, "perf_web_render_blocking"},
+			{"r3_5_rmd_heading", "reports/a.Rmd", "# Section `r readLines(path)`", "perf_unbounded_file_read"},
+			{"r3_6_java_u000a", "src/A.java", `// ok \u000a String s = Files.readString(p);`, "perf_unbounded_file_read"},
+			{"r3_6_java_blk_u002a", "src/A.java", `/* \u002a/ String s = Files.readString(p);`, "perf_unbounded_file_read"},
+			{"r3_6_scala_u000d", "src/A.scala", `// ok \uuuu000d val s = Source.fromFile(p)`, "perf_unbounded_file_read"},
+		}
+		for _, tc := range perfPos {
+			diff := buildAddedDiff(tc.path, tc.line+"\n")
+			hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil)
+			found := false
+			for _, h := range hits {
+				if h.RuleID == tc.wantRule {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.wantRule, tc.line, hits)
+			}
+		}
+	})
 }
 
 func TestRunnerOptionsAndJSONContract(t *testing.T) {
@@ -1546,6 +1681,80 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 				name:    "nested_cblock_balanced_64k",
 				syntax:  CommentSlashSlash | CommentCBlockNested,
 				line:    strings.Repeat("/* ", 11000) + strings.Repeat("*/ ", 11000),
+				wantCmt: true,
+			},
+		}
+		for _, tc := range advCases {
+			start := time.Now()
+			code, isCmt := StripLeadingComments(tc.line, tc.syntax)
+			if isCmt != tc.wantCmt || (tc.wantCmt && code != "") {
+				t.Fatalf("%s: StripLeadingComments = (%q, %v), want (\"\", %v)", tc.name, code, isCmt, tc.wantCmt)
+			}
+			if dt := time.Since(start); dt > 2*time.Second {
+				t.Fatalf("%s (%d bytes) took %v (> 2s; non-linear blowup)", tc.name, len(tc.line), dt)
+			}
+		}
+	})
+
+	t.Run("LP1_R3_linear_comments_64k", func(t *testing.T) {
+		advCases := []struct {
+			name    string
+			syntax  CommentSyntax
+			line    string
+			wantCmt bool
+		}{
+			{
+				name:    "slash_cr_repeat_64k",
+				syntax:  CommentSlashSlash | CommentCBlock,
+				line:    strings.Repeat("//\r", 22000),
+				wantCmt: true,
+			},
+			{
+				name:    "html_bang_repeat_64k",
+				syntax:  CommentHTMLBlock,
+				line:    strings.Repeat("<!-- --!>", 7500),
+				wantCmt: true,
+			},
+			{
+				name:    "html_dash_spam_64k",
+				syntax:  CommentHTMLBlock,
+				line:    "<!--" + strings.Repeat("-", 65536),
+				wantCmt: true,
+			},
+			{
+				name:    "html_unclosed_cr_64k",
+				syntax:  CommentHTMLBlock,
+				line:    strings.Repeat("<!--\r", 13000),
+				wantCmt: true,
+			},
+			{
+				name:    "java_bsu_line_64k",
+				syntax:  CommentSlashSlash | CommentCBlock | CommentJavaUnicode,
+				line:    "// " + strings.Repeat(`\u`, 32768),
+				wantCmt: true,
+			},
+			{
+				name:    "java_long_u_line_64k",
+				syntax:  CommentSlashSlash | CommentCBlock | CommentJavaUnicode,
+				line:    `// \` + strings.Repeat("u", 65536),
+				wantCmt: true,
+			},
+			{
+				name:    "java_bsu_block_64k",
+				syntax:  CommentSlashSlash | CommentCBlock | CommentJavaUnicode,
+				line:    "/* " + strings.Repeat(`\u`, 32768) + " */",
+				wantCmt: true,
+			},
+			{
+				name:    "scala_bsu_nested_64k",
+				syntax:  CommentSlashSlash | CommentCBlockNested | CommentJavaUnicode,
+				line:    "/* " + strings.Repeat(`\u`, 32768) + " */",
+				wantCmt: true,
+			},
+			{
+				name:    "lua_huge_eq_short_64k",
+				syntax:  CommentLuaBlock | CommentDashDash,
+				line:    "--[" + strings.Repeat("=", 65000) + "[" + "]]]",
 				wantCmt: true,
 			},
 		}

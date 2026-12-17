@@ -33,6 +33,8 @@ const (
 	CommentSQLCBlock
 	// CommentPHPHash enables PHP `#` line comments excluding PHP 8+ `#[Attribute]` (`#[`).
 	CommentPHPHash
+	// CommentJavaUnicode enables JLS §3.3 Unicode escape fail-closed checks inside Java/Scala comments.
+	CommentJavaUnicode
 )
 
 // CommentExtRule maps a subset of extensions within a multi-format companion
@@ -94,7 +96,7 @@ var CommentSyntaxLanguageRegistry = []CommentSyntaxCapability{
 	{Name: "JS/TS/TSX", Status: LanguageSupported, Extensions: []string{".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"}, Syntax: CommentSlashSlash | CommentCBlock},
 	{Name: "Go", Status: LanguageSupported, Extensions: []string{".go"}, Syntax: CommentSlashSlash | CommentCBlock},
 	{Name: "Rust", Status: LanguageSupported, Extensions: []string{".rs"}, Syntax: CommentSlashSlash | CommentCBlockNested},
-	{Name: "Java", Status: LanguageSupported, Extensions: []string{".java"}, Syntax: CommentSlashSlash | CommentCBlock},
+	{Name: "Java", Status: LanguageSupported, Extensions: []string{".java"}, Syntax: CommentSlashSlash | CommentCBlock | CommentJavaUnicode},
 	{Name: "Kotlin", Status: LanguageSupported, Extensions: []string{".kt", ".kts"}, Syntax: CommentSlashSlash | CommentCBlockNested},
 	{Name: "C#", Status: LanguageSupported, Extensions: []string{".cs"}, Syntax: CommentSlashSlash | CommentCBlock},
 	{Name: "Swift", Status: LanguageSupported, Extensions: []string{".swift"}, Syntax: CommentSlashSlash | CommentCBlockNested},
@@ -104,13 +106,20 @@ var CommentSyntaxLanguageRegistry = []CommentSyntaxCapability{
 	{Name: "Dart", Status: LanguageSupported, Extensions: []string{".dart"}, Syntax: CommentSlashSlash | CommentCBlockNested},
 	{Name: "Gleam", Status: LanguageSupported, Extensions: []string{".gleam"}, Syntax: CommentSlashSlash},
 	{Name: "Elixir", Status: LanguageSupported, Extensions: []string{".ex", ".exs"}, Syntax: CommentHash},
-	{Name: "Scala", Status: LanguageSupported, Extensions: []string{".scala", ".sc"}, Syntax: CommentSlashSlash | CommentCBlockNested},
+	{Name: "Scala", Status: LanguageSupported, Extensions: []string{".scala", ".sc"}, Syntax: CommentSlashSlash | CommentCBlockNested | CommentJavaUnicode},
 	{Name: "Ruby", Status: LanguageSupported, Extensions: []string{".rb", ".rake", ".gemspec"}, Syntax: CommentHash},
 	{Name: "Lua", Status: LanguageSupported, Extensions: []string{".lua", ".rockspec"}, Syntax: CommentDashDash | CommentLuaBlock},
 	{Name: "Perl", Status: LanguageSupported, Extensions: []string{".pl", ".pm", ".t"}, Syntax: CommentHash},
 	{Name: "Bats", Status: LanguageSupported, Extensions: []string{".bats", ".sh", ".bash", ".zsh"}, Syntax: CommentHash},
 	{Name: "PowerShell", Status: LanguageSupported, Extensions: []string{".ps1", ".psm1", ".psd1"}, Syntax: CommentHash | CommentPSBlock},
-	{Name: "R", Status: LanguageSupported, Extensions: []string{".r", ".R", ".Rmd"}, Syntax: CommentHash},
+	{
+		Name:   "R",
+		Status: LanguageSupported,
+		ExtRules: []CommentExtRule{
+			{Extensions: []string{".r", ".R"}, Syntax: CommentHash},
+			{Extensions: []string{".Rmd"}, Syntax: 0},
+		},
+	},
 	{Name: "VB.NET", Status: LanguageSupported, Extensions: []string{".vb"}, Syntax: CommentApostrophe},
 	{Name: "SQL", Status: LanguageSupported, Extensions: []string{".sql"}, Syntax: CommentDashDash | CommentSQLCBlock},
 	{Name: "COBOL", Status: LanguageSupported, Extensions: []string{".cbl", ".cob", ".cpy", ".cut"}, Syntax: CommentCOBOL},
@@ -126,8 +135,8 @@ var CommentSyntaxCompanionRegistry = []CommentSyntaxCapability{
 		Name:   "Web Markup & Components",
 		Status: LanguageSupported,
 		ExtRules: []CommentExtRule{
-			{Extensions: []string{".html", ".htm"}, Syntax: CommentHTMLBlock},
-			{Extensions: []string{".vue", ".svelte", ".astro", ".mdx"}, Syntax: CommentHTMLBlock | CommentSlashSlash | CommentCBlock},
+			{Extensions: []string{".html", ".htm", ".vue", ".svelte", ".astro"}, Syntax: CommentHTMLBlock},
+			{Extensions: []string{".mdx"}, Syntax: 0},
 			{Extensions: []string{".jsx", ".tsx"}, Syntax: CommentSlashSlash | CommentCBlock},
 		},
 	},
@@ -295,6 +304,9 @@ func isCOBOLFixedFormatComment(rawLine string) bool {
 // It returns the byte offset immediately after the closing `]`, or -1 if absent.
 func findLuaLongBracketClose(s string, eq int) int {
 	n := len(s)
+	if eq < 0 || eq >= n-1 {
+		return -1
+	}
 	j := 0
 	for j < n {
 		rel := strings.IndexByte(s[j:], ']')
@@ -302,7 +314,7 @@ func findLuaLongBracketClose(s string, eq int) int {
 			return -1
 		}
 		j += rel
-		if eq < 0 || eq >= n-j-1 {
+		if eq >= n-j-1 {
 			return -1
 		}
 		k := j + 1
@@ -348,6 +360,107 @@ func findNestedCBlockClose(s string) int {
 	return -1
 }
 
+// leadingLineBreakWidth reports the byte width (1, 2, or 3) if s starts with
+// an ASCII or Unicode line-break sequence (\r, \n, \v, \f, U+0085, U+2028, or
+// U+2029), or 0 otherwise.
+func leadingLineBreakWidth(s string) int {
+	if len(s) == 0 {
+		return 0
+	}
+	switch s[0] {
+	case '\r', '\n', '\v', '\f':
+		return 1
+	case 0xc2:
+		if len(s) >= 2 && s[1] == 0x85 {
+			return 2
+		}
+	case 0xe2:
+		if len(s) >= 3 && s[1] == 0x80 && (s[2] == 0xa8 || s[2] == 0xa9) {
+			return 3
+		}
+	}
+	return 0
+}
+
+// indexEmbeddedLineBreak returns the byte index and width of the first embedded
+// line-break sequence in s, or (-1, 0) if absent.
+func indexEmbeddedLineBreak(s string) (idx, width int) {
+	for i := 0; i < len(s); i++ {
+		if w := leadingLineBreakWidth(s[i:]); w > 0 {
+			return i, w
+		}
+	}
+	return -1, 0
+}
+
+// findHTMLCommentClose locates the HTML5 comment closer (`<!-->`, `<!--->`,
+// `-->`, or `--!>`) in s (the slice immediately after `<!--`) in strictly
+// O(len(s)) time and zero heap allocations.
+// It returns the byte offset immediately after the closer, or -1 if absent.
+func findHTMLCommentClose(s string) int {
+	if len(s) > 0 && s[0] == '>' {
+		return 1
+	}
+	if len(s) >= 2 && s[0] == '-' && s[1] == '>' {
+		return 2
+	}
+	for j := 0; j < len(s); {
+		rel := strings.IndexByte(s[j:], '-')
+		if rel < 0 {
+			return -1
+		}
+		j += rel
+		if j+2 < len(s) && s[j+1] == '-' {
+			if s[j+2] == '>' {
+				return j + 3
+			}
+			if j+3 < len(s) && s[j+2] == '!' && s[j+3] == '>' {
+				return j + 4
+			}
+		}
+		j++
+	}
+	return -1
+}
+
+// hasJavaCommentUnicodeEscape reports whether s contains a JLS §3.3 Unicode
+// escape (`\u+XXXX`) that can terminate a line comment (000a/000d when !isBlock)
+// or close/alter a block comment (002a/002f when isBlock). Runs in strictly
+// O(len(s)) time with zero heap allocations.
+func hasJavaCommentUnicodeEscape(s string, isBlock bool) bool {
+	n := len(s)
+	for i := 0; i < n; {
+		rel := strings.IndexByte(s[i:], '\\')
+		if rel < 0 {
+			return false
+		}
+		i += rel + 1
+		uStart := i
+		for i < n && s[i] == 'u' {
+			i++
+		}
+		if i == uStart {
+			continue
+		}
+		if i+4 > n {
+			return false
+		}
+		if s[i] == '0' && s[i+1] == '0' {
+			d2, d3 := s[i+2], s[i+3]
+			if !isBlock {
+				if d2 == '0' && (d3 == 'a' || d3 == 'A' || d3 == 'd' || d3 == 'D') {
+					return true
+				}
+			} else {
+				if d2 == '2' && (d3 == 'a' || d3 == 'A' || d3 == 'f' || d3 == 'F') {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // StripLeadingComments strips leading whitespace and any closed same-line block
 // comments valid for syntax in strictly O(len(rawLine)) time.
 //
@@ -356,15 +469,28 @@ func findNestedCBlockClose(s string) int {
 // nothing after stripping closed same-line block comments, it returns ("", true).
 // Otherwise it returns the remaining executable code slice and false.
 func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, isCommentOnly bool) {
-	if syntax&CommentCOBOL != 0 && isCOBOLFixedFormatComment(rawLine) {
-		return "", true
-	}
-
 	rem := strings.TrimRight(rawLine, " \t\r")
+	atLineStart := true
+	noHTMLClose := false
+
 	for {
+		if atLineStart && syntax&CommentCOBOL != 0 && isCOBOLFixedFormatComment(rem) {
+			if idx, w := indexEmbeddedLineBreak(rem[7:]); idx >= 0 {
+				rem = rem[7+idx+w:]
+				atLineStart = true
+				continue
+			}
+			return "", true
+		}
+
 		rem = strings.TrimLeft(rem, " \t")
 		if rem == "" {
 			return "", true
+		}
+		if w := leadingLineBreakWidth(rem); w > 0 {
+			rem = rem[w:]
+			atLineStart = true
+			continue
 		}
 
 		// Lua block comments (`--[[ ... ]]` and arbitrary-level `--[=[ ... ]=]`)
@@ -381,33 +507,104 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 					return "", true
 				}
 				rem = rem[bodyStart+end:]
+				atLineStart = false
 				continue
 			}
 		}
 
-		if (syntax&CommentSlashSlash != 0 && strings.HasPrefix(rem, "//")) ||
-			(syntax&CommentHash != 0 && strings.HasPrefix(rem, "#")) ||
-			(syntax&CommentPHPHash != 0 && strings.HasPrefix(rem, "#") && !strings.HasPrefix(rem, "#[")) ||
-			(syntax&CommentDashDash != 0 && strings.HasPrefix(rem, "--")) ||
-			(syntax&CommentApostrophe != 0 && strings.HasPrefix(rem, "'")) ||
-			(syntax&CommentCOBOL != 0 && strings.HasPrefix(rem, "*>")) {
+		prefixLen := 0
+		switch {
+		case syntax&CommentSlashSlash != 0 && strings.HasPrefix(rem, "//"):
+			prefixLen = 2
+		case syntax&CommentHash != 0 && strings.HasPrefix(rem, "#"):
+			prefixLen = 1
+		case syntax&CommentPHPHash != 0 && strings.HasPrefix(rem, "#") && !strings.HasPrefix(rem, "#["):
+			prefixLen = 1
+		case syntax&CommentDashDash != 0 && strings.HasPrefix(rem, "--"):
+			prefixLen = 2
+		case syntax&CommentApostrophe != 0 && strings.HasPrefix(rem, "'"):
+			prefixLen = 1
+		case syntax&CommentCOBOL != 0 && strings.HasPrefix(rem, "*>"):
+			prefixLen = 2
+		}
+		if prefixLen > 0 {
+			rest := rem[prefixLen:]
+			brIdx, brWidth := indexEmbeddedLineBreak(rest)
+			seg := rest
+			if brIdx >= 0 {
+				seg = rest[:brIdx]
+			}
+			if syntax&CommentPHPHash != 0 {
+				openRel := strings.Index(seg, "<?")
+				closeRel := strings.Index(seg, "?>")
+				if openRel >= 0 && (closeRel < 0 || openRel < closeRel) {
+					return rem, false
+				}
+				if closeRel >= 0 {
+					tail := rest[closeRel+2:]
+					for len(tail) > 0 {
+						if tail[0] == ' ' || tail[0] == '\t' {
+							tail = tail[1:]
+							continue
+						}
+						if w := leadingLineBreakWidth(tail); w > 0 {
+							tail = tail[w:]
+							continue
+						}
+						break
+					}
+					if tail == "" {
+						return "", true
+					}
+					return tail, false
+				}
+			}
+			if syntax&CommentJavaUnicode != 0 && hasJavaCommentUnicodeEscape(seg, false) {
+				return rem, false
+			}
+			if brIdx >= 0 {
+				rem = rest[brIdx+brWidth:]
+				atLineStart = true
+				continue
+			}
 			return "", true
 		}
 
 		if syntax&CommentCBlockNested != 0 && strings.HasPrefix(rem, "/*") {
 			end := findNestedCBlockClose(rem[2:])
+			if syntax&CommentJavaUnicode != 0 {
+				body := rem[2:]
+				if end >= 2 {
+					body = rem[2 : 2+end-2]
+				}
+				if hasJavaCommentUnicodeEscape(body, true) {
+					return rem, false
+				}
+			}
 			if end < 0 {
 				return "", true
 			}
 			rem = rem[2+end:]
+			atLineStart = false
 			continue
 		}
 		if syntax&CommentCBlock != 0 && strings.HasPrefix(rem, "/*") {
 			endRel := strings.Index(rem[2:], "*/")
+			body := rem[2:]
+			if endRel >= 0 {
+				body = rem[2 : 2+endRel]
+			}
+			if syntax&CommentPHPHash != 0 && strings.Contains(body, "<?") {
+				return rem, false
+			}
+			if syntax&CommentJavaUnicode != 0 && hasJavaCommentUnicodeEscape(body, true) {
+				return rem, false
+			}
 			if endRel < 0 {
 				return "", true
 			}
 			rem = rem[2+endRel+2:]
+			atLineStart = false
 			continue
 		}
 		if syntax&CommentSQLCBlock != 0 && strings.HasPrefix(rem, "/*") && !strings.HasPrefix(rem, "/*!") && !strings.HasPrefix(rem, "/*M!") {
@@ -415,7 +612,11 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 			if endRel < 0 {
 				return "", true
 			}
+			if strings.Contains(rem[2:2+endRel], "/*") {
+				return rem, false
+			}
 			rem = rem[2+endRel+2:]
+			atLineStart = false
 			continue
 		}
 		if syntax&CommentPSBlock != 0 && strings.HasPrefix(rem, "<#") {
@@ -424,14 +625,27 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 				return "", true
 			}
 			rem = rem[2+endRel+2:]
+			atLineStart = false
 			continue
 		}
 		if syntax&CommentHTMLBlock != 0 && strings.HasPrefix(rem, "<!--") {
-			endRel := strings.Index(rem[4:], "-->")
-			if endRel < 0 {
+			end := -1
+			if !noHTMLClose {
+				end = findHTMLCommentClose(rem[4:])
+				if end < 0 {
+					noHTMLClose = true
+				}
+			}
+			if end < 0 {
+				if brIdx, brWidth := indexEmbeddedLineBreak(rem[4:]); brIdx >= 0 {
+					rem = rem[4+brIdx+brWidth:]
+					atLineStart = true
+					continue
+				}
 				return "", true
 			}
-			rem = rem[4+endRel+3:]
+			rem = rem[4+end:]
+			atLineStart = false
 			continue
 		}
 

@@ -120,7 +120,14 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 		for i, c := range prescreens.CommentSyntaxLanguageRegistry {
 			cmtLangNames[i] = c.Name
 			exts := c.AllExtensions()
-			if c.Status != prescreens.LanguageSupported || len(exts) == 0 || c.Syntax == 0 {
+			hasSyntax := c.Syntax != 0
+			for _, r := range c.ExtRules {
+				if r.Syntax != 0 {
+					hasSyntax = true
+					break
+				}
+			}
+			if c.Status != prescreens.LanguageSupported || len(exts) == 0 || !hasSyntax {
 				t.Errorf("CommentSyntaxLanguageRegistry[%q] must be supported with non-empty Extensions and non-zero Syntax", c.Name)
 			}
 			for _, ext := range exts {
