@@ -1078,7 +1078,7 @@ func locatePassthroughBodyBrace(lang langID, tokens []token, closeParen int, par
 		}
 		return -1
 	default:
-		locParen, locAngle := 0, 0
+		locParen, locBracket, locAngle := 0, 0, 0
 		for k := closeParen + 1; k < min(closeParen+24, n); k++ {
 			tok := tokens[k]
 			t := tok.text
@@ -1092,18 +1092,27 @@ func locatePassthroughBodyBrace(lang langID, tokens []token, closeParen int, par
 				}
 				locParen--
 				continue
+			case "[":
+				locBracket++
+				continue
+			case "]":
+				if locBracket == 0 {
+					return -1
+				}
+				locBracket--
+				continue
 			case "<":
-				if locParen == 0 {
+				if locParen == 0 && locBracket == 0 {
 					locAngle++
 					continue
 				}
 			case ">":
-				if locParen == 0 && locAngle > 0 {
+				if locParen == 0 && locBracket == 0 && locAngle > 0 {
 					locAngle--
 					continue
 				}
 			}
-			if locParen != 0 || locAngle != 0 {
+			if locParen != 0 || locBracket != 0 || locAngle != 0 {
 				continue
 			}
 			if t == "{" {
@@ -1151,25 +1160,32 @@ func isPassthroughHeaderStopKeyword(lang langID, tokens []token, k, closeParen i
 		}
 		return false
 	case langRust, langZig, langGleam:
-		return t == "fn"
+		return t == "fn" && k+1 < n && tokens[k+1].kind == tokIdent
 	case langPerl:
 		return t == "sub"
 	case langJava, langCSharp, langKotlin, langSwift, langPHP:
-		switch t {
-		case "private", "public", "protected", "internal", "fileprivate",
-			"class", "struct", "interface", "enum", "record":
-			return true
-		case "object":
-			// PHP permits `: object` as a return type annotation.
-			return lang != langPHP
-		case "function":
-			return lang == langPHP
-		case "fun":
-			return lang == langKotlin
-		case "func", "protocol", "actor", "extension":
-			return lang == langSwift
-		}
-		return false
+		return isModifierHeaderStopKeyword(lang, t)
+	}
+	return false
+}
+
+// isModifierHeaderStopKeyword reports whether word starts a new declaration or type
+// container in modifier-based brace languages (Java, C#, Kotlin, Swift, PHP) so a
+// bodyless/abstract signature scan does not bleed into a subsequent braced block.
+func isModifierHeaderStopKeyword(lang langID, word string) bool {
+	switch word {
+	case "private", "public", "protected", "internal", "fileprivate",
+		"class", "struct", "interface", "enum", "record":
+		return true
+	case "object":
+		// PHP permits `: object` as a return type annotation.
+		return lang != langPHP
+	case "function":
+		return lang == langPHP
+	case "fun":
+		return lang == langKotlin
+	case "func", "protocol", "actor", "extension":
+		return lang == langSwift
 	}
 	return false
 }
@@ -1196,9 +1212,11 @@ func splitTokensByTopLevelComma(toks []token) [][]token {
 				bDepth--
 			}
 		case "<":
-			aDepth++
+			if pDepth == 0 && bDepth == 0 {
+				aDepth++
+			}
 		case ">":
-			if aDepth > 0 {
+			if pDepth == 0 && bDepth == 0 && aDepth > 0 {
 				aDepth--
 			}
 		case ",":

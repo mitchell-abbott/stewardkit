@@ -375,7 +375,6 @@ func extractModifierPrivateHelpers(relPath string, lang langID, tokens []token) 
 		}
 		hasBody := false
 		locParen := 0
-	modBodyScan:
 		for k := closeParen + 1; k < min(closeParen+16, n); k++ {
 			t := tokens[k].text
 			if t == "(" {
@@ -399,17 +398,8 @@ func extractModifierPrivateHelpers(relPath string, lang langID, tokens []token) 
 			if t == ";" || t == "}" || t == "=" || t == "=>" {
 				break
 			}
-			if tokens[k].kind == tokIdent {
-				switch t {
-				case "private", "public", "protected", "internal", "fileprivate",
-					"class", "struct", "interface", "enum", "record",
-					"fun", "func", "function", "protocol", "actor", "extension":
-					break modBodyScan
-				case "object":
-					if lang != langPHP {
-						break modBodyScan
-					}
-				}
+			if tokens[k].kind == tokIdent && isModifierHeaderStopKeyword(lang, t) {
+				break
 			}
 		}
 		if !hasBody {

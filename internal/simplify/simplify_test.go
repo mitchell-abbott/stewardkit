@@ -2336,4 +2336,161 @@ print _real();
 			t.Errorf("expected 0 allocs for >32-byte identifiers, got mapHas=%v lookup=%v", a1, a2)
 		}
 	})
+
+	// LP2-R3-1: Scope `<`/`>` angle-depth tracking to top-level outside `(...)`/`[...]` so
+	// shift/comparison operators inside parameter defaults, attributes, annotations, or
+	// fixed-size array types never poison generic-depth state.
+	t.Run("angle_depth_scoped_outside_parens_and_brackets", func(t *testing.T) {
+		sRepo := t.TempDir()
+		deepBody := "if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } } return 0;"
+		deepNullBody := "if (a) { if (b) { if (c) { if (d) { if (e) { return default; } } } } } return default;"
+		writeTestFile(t, sRepo, "cs/Shifted.cs", "[Flags(1 << 2)]\n"+
+			"public class ShiftedSvc(int x) {\n"+
+			"  public T FindShift<T>(int mask = 1 << 4, bool a = false, bool b = false, bool c = false, bool d = false, bool e = false) where T : class, new() { "+deepNullBody+" }\n"+
+			"  public int DeepInShiftedSvc(bool a, bool b, bool c, bool d, bool e) { "+deepBody+" }\n"+
+			"}\n")
+		writeTestFile(t, sRepo, "cpp/Shifted.cpp", "alignas(1 << 4) struct ShiftedFoo {\n"+
+			"  int deepInShiftedFoo(int a, int b, int c, int d, int e) { "+deepBody+" }\n"+
+			"};\n")
+		writeTestFile(t, sRepo, "java/Shifted.java", "@Min(1 << 4)\n"+
+			"public record ShiftedRec(int x) {\n"+
+			"  public int deepInShiftedRec(boolean a, boolean b, boolean c, boolean d, boolean e) { "+deepBody+" }\n"+
+			"}\n")
+		writeTestFile(t, sRepo, "rs/arr.rs", `fn wrap_arr(buf: [u8; 1 << 4], x: i32) -> [u8; 1 << 4] { real_arr(buf, x) }
+pub fn use_arr(buf: [u8; 1 << 4], x: i32) -> [u8; 1 << 4] { wrap_arr(buf, x) }
+`)
+		writeTestFile(t, sRepo, "zig/arr.zig", `fn wrap_zarr(buf: [1 << 4]u8, x: i32) [1 << 4]u8 { return real_zarr(buf, x); }
+pub fn use_zarr(buf: [1 << 4]u8, x: i32) [1 << 4]u8 { return wrap_zarr(buf, x); }
+`)
+
+		rep, err := Analyze(sRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(angle_depth_scoped): %v", err)
+		}
+		gotHot := make(map[string]int)
+		for _, h := range rep.ComplexityHotspots {
+			gotHot[h.Path+":"+h.Symbol]++
+		}
+		for _, want := range []string{
+			"cs/Shifted.cs:FindShift",
+			"cs/Shifted.cs:DeepInShiftedSvc",
+			"cpp/Shifted.cpp:deepInShiftedFoo",
+			"java/Shifted.java:deepInShiftedRec",
+		} {
+			if gotHot[want] != 1 {
+				t.Errorf("expected hotspot %q once, got %d (all=%+v)", want, gotHot[want], rep.ComplexityHotspots)
+			}
+		}
+		for _, bad := range []string{
+			"cs/Shifted.cs:Flags",
+			"cs/Shifted.cs:ShiftedSvc",
+			"cs/Shifted.cs:new",
+			"cpp/Shifted.cpp:alignas",
+			"cpp/Shifted.cpp:ShiftedFoo",
+			"java/Shifted.java:Min",
+			"java/Shifted.java:ShiftedRec",
+		} {
+			if gotHot[bad] != 0 {
+				t.Errorf("container/attribute %q falsely reported as hotspot: %+v", bad, rep.ComplexityHotspots)
+			}
+		}
+		foundRustArr := false
+		foundZigArr := false
+		for _, p := range rep.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				if p.Path == "rs/arr.rs" && strings.Contains(p.Summary, `"wrap_arr"`) {
+					foundRustArr = true
+				}
+				if p.Path == "zig/arr.zig" && strings.Contains(p.Summary, `"wrap_zarr"`) {
+					foundZigArr = true
+				}
+			}
+		}
+		if !foundRustArr {
+			t.Errorf("expected Rust wrap_arr passthrough wrapper, got %+v", rep.RedundancyPatterns)
+		}
+		if !foundZigArr {
+			t.Errorf("expected Zig wrap_zarr passthrough wrapper, got %+v", rep.RedundancyPatterns)
+		}
+	})
+
+	// LP2-R3-2: Rust/Zig/Gleam function-pointer / function-type return annotations (`fn(...)`)
+	// remain detected as passthrough wrappers, while `fn next_fn(` still stops bodyless bleed.
+	t.Run("fn_type_return_passthrough_and_bodyless_stop", func(t *testing.T) {
+		cbRepo := t.TempDir()
+		writeTestFile(t, cbRepo, "rs/cb.rs", `fn wrap_cb(a: i32) -> fn(i32) -> i32 { real_cb(a) }
+pub fn use_cb(x: i32) -> fn(i32) -> i32 { wrap_cb(x) }
+`)
+		writeTestFile(t, cbRepo, "zig/cb.zig", `fn wrap_cb(a: i32) *const fn (i32) i32 { return real_cb(a); }
+pub fn use_cb(x: i32) *const fn (i32) i32 { return wrap_cb(x); }
+`)
+		writeTestFile(t, cbRepo, "gleam/cb.gleam", `@external(erlang, "m", "f")
+fn bodyless_ext(a: Int) -> Int
+fn next_fn(a: Int) -> Int { real_fn(a) }
+fn wrap_cb(a: Int) -> fn(Int) -> Int { real_cb(a) }
+pub fn use_all(x: Int) { bodyless_ext(x); next_fn(x); wrap_cb(x) }
+`)
+
+		rep, err := Analyze(cbRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(fn_type_return): %v", err)
+		}
+		gotWrap := make(map[string]bool)
+		for _, p := range rep.RedundancyPatterns {
+			if p.RuleID == RuleEmptyPassthroughWrapper {
+				gotWrap[p.Path+":"+p.Summary] = true
+			}
+		}
+		for _, want := range []struct {
+			path string
+			name string
+		}{
+			{"rs/cb.rs", `"wrap_cb"`},
+			{"zig/cb.zig", `"wrap_cb"`},
+			{"gleam/cb.gleam", `"wrap_cb"`},
+			{"gleam/cb.gleam", `"next_fn"`},
+		} {
+			found := false
+			for k := range gotWrap {
+				if strings.HasPrefix(k, want.path+":") && strings.Contains(k, want.name) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("expected passthrough wrapper %s in %s, got %+v", want.name, want.path, rep.RedundancyPatterns)
+			}
+		}
+		for k := range gotWrap {
+			if strings.HasPrefix(k, "gleam/cb.gleam:") && strings.Contains(k, `"bodyless_ext"`) {
+				t.Errorf("bodyless Gleam fn bled past `fn next_fn(` into subsequent body: %s", k)
+			}
+		}
+	})
+
+	// Folded Code R3 Nit: Shared `isModifierHeaderStopKeyword` scopes `function` to PHP so Java
+	// `throws java.util.function.SomeException` does not prematurely stop unused-helper scanning.
+	t.Run("modifier_header_stop_keyword_java_throws_function_pkg", func(t *testing.T) {
+		jRepo := t.TempDir()
+		writeTestFile(t, jRepo, "java/ThrowsFn.java", `public class ThrowsFn {
+  private void _throwsFnPkg() throws java.util.function.SomeException {
+    throw new java.util.function.SomeException();
+  }
+}
+`)
+		rep, err := Analyze(jRepo, Options{ScopeKind: ScopeBaseline})
+		if err != nil {
+			t.Fatalf("Analyze(java throws fn pkg): %v", err)
+		}
+		found := false
+		for _, u := range rep.UnusedHelperCandidates {
+			if u.Path == "java/ThrowsFn.java" && u.Symbol == "_throwsFnPkg" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected Java unused private helper _throwsFnPkg to be detected, got %+v", rep.UnusedHelperCandidates)
+		}
+	})
 }

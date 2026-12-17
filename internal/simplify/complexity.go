@@ -646,9 +646,11 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 					wb--
 				}
 			case "<":
-				wa++
+				if wp == 0 && wb == 0 {
+					wa++
+				}
 			case ">":
-				if wa > 0 {
+				if wp == 0 && wb == 0 && wa > 0 {
 					wa--
 				}
 			default:
@@ -744,10 +746,12 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 			}
 			continue
 		case "<":
-			angleDepth++
+			if pDepth == 0 && brDepth == 0 {
+				angleDepth++
+			}
 			continue
 		case ">":
-			if angleDepth > 0 {
+			if pDepth == 0 && brDepth == 0 && angleDepth > 0 {
 				angleDepth--
 			}
 			continue
