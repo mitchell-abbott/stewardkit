@@ -1633,6 +1633,85 @@ func TestCheckDelivery_RedactsSecretsAndURLUserinfoInErrors(t *testing.T) {
 	if strings.Count(gitAtMsg, "https://***REDACTED***@github.com/org/repo.git") != 2 {
 		t.Fatalf("expected both @-userinfo URLs redacted in prescreens.FormatGitErrDetail, got %q", gitAtMsg)
 	}
+
+	// 6. PRE120-SEC-1 sibling parity (Nit 2 + MarshalJSON): ToJSONPayload(), ToDict(), and
+	//    direct json.Marshal(report) redact secrets in DirtyFiles and PrescreenFindings[].Path.
+	t.Run("PRE120_SEC_1_dirty_files_and_prescreen_paths_redacted_across_serializers", func(t *testing.T) {
+		pathPAT := "ghp_" + strings.Repeat("N9m8K7j6H5", 4)
+		lineNo := 4
+		rep := DeliveryCheckReport{
+			OK:            false,
+			Mode:          config.ModeProject,
+			RepoRoot:      "/tmp/repo",
+			GitToplevel:   "/tmp/repo",
+			Branch:        "feat/x",
+			BaseRef:       "main",
+			DeliveryMode:  "pull-request",
+			MergeStrategy: "squash",
+			Dirty:         true,
+			DirtyFiles:    []string{"secrets/" + pathPAT + ".env", "docs/notes <raw>.md"},
+			Checks: []checks.CheckResult{
+				{Name: "clean_tree", Status: checks.StatusFail, Detail: "dirty " + pathPAT},
+			},
+			PrescreenFindings: []prescreens.PrescreenFinding{
+				{
+					Category: prescreens.CategorySecret,
+					RuleID:   "github_token",
+					Severity: prescreens.SeverityFail,
+					Path:     "config/token_" + pathPAT + ".toml",
+					Line:     &lineNo,
+					Summary:  "secret " + pathPAT,
+					Snippet:  "key=" + pathPAT,
+				},
+			},
+		}
+
+		payload := rep.ToJSONPayload()
+		if strings.Contains(payload.DirtyFiles[0], pathPAT) || !strings.Contains(payload.DirtyFiles[0], "***REDACTED***") {
+			t.Errorf("ToJSONPayload DirtyFiles not redacted: %+v", payload.DirtyFiles)
+		}
+		if strings.Contains(payload.PrescreenFindings[0].Path, pathPAT) || !strings.Contains(payload.PrescreenFindings[0].Path, "***REDACTED***") {
+			t.Errorf("ToJSONPayload PrescreenFindings[0].Path not redacted: %+v", payload.PrescreenFindings[0].Path)
+		}
+
+		for name, raw := range map[string]any{
+			"to_json_payload": payload,
+			"to_dict":         rep.ToDict(),
+			"value_marshal":   rep,
+			"pointer_marshal": &rep,
+		} {
+			b, merr := json.Marshal(raw)
+			if merr != nil {
+				t.Fatalf("%s json.Marshal failed: %v", name, merr)
+			}
+			s := string(b)
+			if strings.Contains(s, pathPAT) {
+				t.Errorf("%s leaked pathPAT: %s", name, s)
+			}
+		}
+		directBytes, merr := rep.MarshalJSON()
+		if merr != nil {
+			t.Fatalf("rep.MarshalJSON() failed: %v", merr)
+		}
+		if strings.Contains(string(directBytes), `\u003c`) {
+			t.Errorf("DeliveryCheckReport.MarshalJSON unexpectedly HTML-escaped output: %s", string(directBytes))
+		}
+
+		// Zero-value DeliveryCheckReport emits non-nil [] slices on direct json.Marshal.
+		zeroBytes, merr := json.Marshal(DeliveryCheckReport{})
+		if merr != nil {
+			t.Fatalf("json.Marshal(zero DeliveryCheckReport): %v", merr)
+		}
+		var zeroMap map[string]any
+		if merr := json.Unmarshal(zeroBytes, &zeroMap); merr != nil {
+			t.Fatalf("unmarshal zero DeliveryCheckReport: %v", merr)
+		}
+		for _, k := range []string{"dirty_files", "checks", "prescreen_findings"} {
+			if _, isSlice := zeroMap[k].([]any); !isSlice {
+				t.Errorf("zero DeliveryCheckReport key %q serialized as %T, want []", k, zeroMap[k])
+			}
+		}
+	})
 }
 
 func TestCheckDelivery_UntrackedProtectedFilesAndSharedDiff(t *testing.T) {

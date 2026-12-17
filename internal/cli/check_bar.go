@@ -69,87 +69,76 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 				return a.emitError("check-bar", err, asJSON)
 			}
 
-			redactedChecks := make([]checks.CheckResult, len(report.Checks))
-			for i, c := range report.Checks {
-				c.Detail = prescreens.RedactSecretsInText(c.Detail)
-				redactedChecks[i] = c
-			}
-
-			redactedFindings := make([]prescreens.PrescreenFinding, len(report.PrescreenFindings))
-			for i, pf := range report.PrescreenFindings {
-				pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
-				pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
-				redactedFindings[i] = pf
-			}
+			redacted := report.RedactedCopy()
 
 			if asJSON {
 				payload := checkBarJSONPayload{
-					OK:                  report.OK,
-					Mode:                report.Mode,
-					Repo:                report.RepoRoot,
-					BaseRef:             report.BaseRef,
-					AllowProtected:      report.AllowProtected,
-					Checks:              redactedChecks,
-					ProtectedViolations: report.ProtectedViolations,
-					DocReaders:          report.DocReaders,
-					FigureViolations:    report.FigureViolations,
-					PrescreenFindings:   redactedFindings,
-					ParseErrors:         report.ParseErrors,
+					OK:                  redacted.OK,
+					Mode:                redacted.Mode,
+					Repo:                redacted.RepoRoot,
+					BaseRef:             redacted.BaseRef,
+					AllowProtected:      redacted.AllowProtected,
+					Checks:              redacted.Checks,
+					ProtectedViolations: redacted.ProtectedViolations,
+					DocReaders:          redacted.DocReaders,
+					FigureViolations:    redacted.FigureViolations,
+					PrescreenFindings:   redacted.PrescreenFindings,
+					ParseErrors:         redacted.ParseErrors,
 				}
 				if err := emitJSON(a.Stdout, payload); err != nil {
 					return a.emitError("check-bar", err, false)
 				}
-				if !report.OK {
+				if !redacted.OK {
 					return &exitError{code: 1, reported: true}
 				}
 				return nil
 			}
 
 			rows := make([][3]string, 0,
-				len(report.Checks)+
-					len(report.ProtectedViolations)+
-					len(report.DocReaders)+
-					len(report.FigureViolations)+
-					len(redactedFindings)+
-					len(report.ParseErrors),
+				len(redacted.Checks)+
+					len(redacted.ProtectedViolations)+
+					len(redacted.DocReaders)+
+					len(redacted.FigureViolations)+
+					len(redacted.PrescreenFindings)+
+					len(redacted.ParseErrors),
 			)
-			for _, c := range redactedChecks {
+			for _, c := range redacted.Checks {
 				rows = append(rows, [3]string{c.Status, c.Name, c.Detail})
 			}
 			protRowStatus := checks.StatusFail
-			if report.AllowProtected {
+			if redacted.AllowProtected {
 				protRowStatus = checks.StatusWarn
 			}
-			for _, p := range report.ProtectedViolations {
+			for _, p := range redacted.ProtectedViolations {
 				rows = append(rows, [3]string{protRowStatus, "protected_file", p})
 			}
-			for _, dr := range report.DocReaders {
+			for _, dr := range redacted.DocReaders {
 				rows = append(rows, [3]string{
 					checks.StatusFail,
 					"doc_reader",
 					fmt.Sprintf("%s::%s (line %d, %s) reads %s", dr.File, dr.TestName, dr.Line, dr.Language, dr.DocRef),
 				})
 			}
-			for _, fv := range report.FigureViolations {
+			for _, fv := range redacted.FigureViolations {
 				rows = append(rows, [3]string{
 					checks.StatusFail,
 					"figure_violation",
 					fmt.Sprintf("%s:%d [%s] %s \u2014 %s", fv.File, fv.Line, fv.Reason, checkbar.PythonReprString(fv.Match), fv.Excerpt),
 				})
 			}
-			for _, pf := range redactedFindings {
+			for _, pf := range redacted.PrescreenFindings {
 				rows = append(rows, [3]string{
 					pf.Severity,
 					"prescreen:" + pf.Category,
-					fmt.Sprintf("%s [%s] %s (%s)", prescreens.RedactSecretsInText(pf.Location()), pf.RuleID, pf.Summary, pf.Snippet),
+					fmt.Sprintf("%s [%s] %s (%s)", pf.Location(), pf.RuleID, pf.Summary, pf.Snippet),
 				})
 			}
-			for _, errMsg := range report.ParseErrors {
+			for _, errMsg := range redacted.ParseErrors {
 				rows = append(rows, [3]string{checks.StatusFail, "parse_error", errMsg})
 			}
 
 			printTable(a.Stdout, rows)
-			if !report.OK {
+			if !redacted.OK {
 				return &exitError{code: 1, reported: true}
 			}
 			return nil

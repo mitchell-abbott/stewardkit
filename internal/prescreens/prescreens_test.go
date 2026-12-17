@@ -375,6 +375,133 @@ func TestSecretScanDetectsTokensRedactsSnippetsAndSkipsPlaceholders(t *testing.T
 	if len(exemptHits) != 0 {
 		t.Fatalf("expected exempt file to be skipped, got %+v", exemptHits)
 	}
+
+	t.Run("PRE120_SEC_1_RedactLineExcerpt_and_AdvancePEMState", func(t *testing.T) {
+		pat := "ghp_" + strings.Repeat("A1b2C3d4E5", 4)
+		pemHdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
+		pemFtr := "-----END " + "RSA PRIVATE KEY-----"
+		urlPw := "Sup3rS3cretPw!"
+		credURL := "https://deploy:" + urlPw + "@internal.corp/api"
+
+		// Non-secret trimming & exact maxRunes preservation (no unexpected suffix).
+		plain, inPEM := RedactLineExcerpt("   hello world 12345   ", 11, false)
+		if plain != "hello world" || inPEM {
+			t.Fatalf("plain RedactLineExcerpt = (%q, %v), want (%q, false)", plain, inPEM, "hello world")
+		}
+		if empty, next := RedactLineExcerpt("abc", 0, false); empty != "" || next {
+			t.Fatalf("maxRunes=0 got (%q, %v), want (\"\", false)", empty, next)
+		}
+
+		// Token straddling rune 120 must be redacted BEFORE truncation.
+		straddle120 := strings.Repeat("x", 112) + " " + pat + " expects 42"
+		ex120, next := RedactLineExcerpt(straddle120, 120, false)
+		if next || strings.Contains(ex120, pat[4:10]) || strings.Contains(ex120, pat) {
+			t.Fatalf("rune-120 straddling token leaked: %q (next=%v)", ex120, next)
+		}
+		if len([]rune(ex120)) > 120 {
+			t.Fatalf("excerpt exceeded 120 runes: %d", len([]rune(ex120)))
+		}
+
+		// Token straddling byte 8192 after a giant single-line PEM block shrinks into the first 120 runes.
+		giantPEMAndPAT := pemHdr + " " + strings.Repeat("B", 8120) + " " + pemFtr + " " + pat + " " + strings.Repeat("z", 1200)
+		ex8192, next := RedactLineExcerpt(giantPEMAndPAT, 120, false)
+		if next || strings.Contains(ex8192, pat[4:10]) || strings.Contains(ex8192, pat) || strings.Contains(ex8192, "BBBBBBBB") {
+			t.Fatalf("byte-8192 straddling secret leaked: %q (next=%v)", ex8192, next)
+		}
+		if !strings.Contains(ex8192, "***REDACTED PEM KEY MATERIAL***") {
+			t.Fatalf("expected PEM redaction marker in %q", ex8192)
+		}
+
+		// Multiline PEM tracking across header -> body -> footer with trailing credentialed URL.
+		s1 := AdvancePEMState(pemHdr, false)
+		if !s1 {
+			t.Fatalf("AdvancePEMState(header) = false, want true")
+		}
+		exBody, s2 := RedactLineExcerpt("MIIEpAIBAAKCAQEA+12ms/secretBase64Payload", 120, s1)
+		if !s2 || exBody != "***REDACTED PEM KEY MATERIAL***" {
+			t.Fatalf("PEM body RedactLineExcerpt = (%q, %v), want (***REDACTED PEM KEY MATERIAL***, true)", exBody, s2)
+		}
+		exFooter, s3 := RedactLineExcerpt("tailBase64Secret "+pemFtr+" "+credURL, 120, s2)
+		if s3 || strings.Contains(exFooter, "tailBase64Secret") || strings.Contains(exFooter, urlPw) {
+			t.Fatalf("PEM footer RedactLineExcerpt leaked secret: (%q, %v)", exFooter, s3)
+		}
+		if !strings.Contains(exFooter, "***REDACTED PEM KEY MATERIAL***") || !strings.Contains(exFooter, "https://***REDACTED***@internal.corp") {
+			t.Fatalf("expected both PEM and URL redaction markers in %q", exFooter)
+		}
+
+		// PRE120-R1-1: RedactDocumentLine (diff-prefix-free) and TruncateExcerptRunes.
+		docBenign, docPEM := RedactDocumentLine("Plain prose with 42 items.", false)
+		if docBenign != "Plain prose with 42 items." || docPEM {
+			t.Fatalf("benign RedactDocumentLine = (%q, %v)", docBenign, docPEM)
+		}
+
+		// Figure-shaped URL password and hyphenated Slack/PyPI/AI tokens (split literals so repo secret_scan passes).
+		figURL := "https://deploy:" + "$987654321.99" + "@internal.corp/api"
+		slackTok := "xoxb-" + "123456-9876543210ms-abcdef1234"
+		pypiFigTok := "pypi-" + "AgEIcHlwaS5vcmc-2026-05-01-abcdef0123456789"
+		aiFigTok := "sk-proj-" + "abcdef0123456-88888ms-7890abcd"
+		docSecretsLine := figURL + " " + slackTok + " " + pypiFigTok + " " + aiFigTok
+		docRed, docPEM := RedactDocumentLine(docSecretsLine, false)
+		if docPEM {
+			t.Fatalf("secret token line unexpectedly set inPEMBody=true: %q", docRed)
+		}
+		for _, leaked := range []string{"$987654321.99", "987654321.99", "9876543210ms", "2026-05-01", "88888ms"} {
+			if strings.Contains(docRed, leaked) {
+				t.Errorf("RedactDocumentLine leaked figure-shaped secret %q in %q", leaked, docRed)
+			}
+		}
+
+		// Single-line PEM with figure-shaped body + trailing prose and token.
+		singleLineDoc := "- Single-line PEM expects 7 " + pemHdr + " MIIE+55555ms/key " + pemFtr + " " + figURL
+		singleRed, docPEM := RedactDocumentLine(singleLineDoc, false)
+		if docPEM {
+			t.Fatalf("closed single-line PEM left inPEMBody=true: %q", singleRed)
+		}
+		for _, leaked := range []string{"55555ms", "MIIE", "$987654321.99"} {
+			if strings.Contains(singleRed, leaked) {
+				t.Errorf("single-line PEM RedactDocumentLine leaked %q in %q", leaked, singleRed)
+			}
+		}
+		if !strings.Contains(singleRed, "expects 7") || !strings.Contains(singleRed, "***REDACTED PEM KEY MATERIAL***") || !strings.Contains(singleRed, "https://***REDACTED***@internal.corp/api") {
+			t.Errorf("unexpected single-line PEM RedactDocumentLine output: %q", singleRed)
+		}
+
+		// Multiline PEM body starting with '+' MUST NOT leak leading '+'.
+		for _, bodyLine := range []string{"+9876543210ms/base64Payload", "+PRIVATE KEY decoy", "-MIIEbase64", " MIIEbase64"} {
+			redBody, nextPEM := RedactDocumentLine(bodyLine, true)
+			if !nextPEM || redBody != "***REDACTED PEM KEY MATERIAL***" {
+				t.Errorf("RedactDocumentLine(%q, true) = (%q, %v), want (***REDACTED PEM KEY MATERIAL***, true)", bodyLine, redBody, nextPEM)
+			}
+		}
+
+		// PEM footer with pre-footer key bytes + post-footer prose.
+		ftrRed, docPEM := RedactDocumentLine("tail+77777ms "+pemFtr+" expects 42", true)
+		if docPEM || strings.Contains(ftrRed, "tail") || strings.Contains(ftrRed, "77777ms") {
+			t.Errorf("PEM footer RedactDocumentLine leaked pre-footer material: (%q, %v)", ftrRed, docPEM)
+		}
+		if !strings.Contains(ftrRed, "***REDACTED PEM KEY MATERIAL***") || !strings.Contains(ftrRed, "expects 42") {
+			t.Errorf("PEM footer RedactDocumentLine missing marker or post-footer prose: %q", ftrRed)
+		}
+
+		// Chained footer + new unclosed header on one line.
+		chainedOpenRed, chainedOpenPEM := RedactDocumentLine("+tailKey "+pemFtr+" "+pemHdr+" nextBodyKey", true)
+		if !chainedOpenPEM || strings.Contains(chainedOpenRed, "tailKey") || strings.Contains(chainedOpenRed, "nextBodyKey") || strings.HasPrefix(chainedOpenRed, "+") {
+			t.Errorf("chained open PEM RedactDocumentLine = (%q, %v)", chainedOpenRed, chainedOpenPEM)
+		}
+		// Chained footer + closed single-line PEM + trailing URL secret on one line.
+		chainedClosedRed, chainedClosedPEM := RedactDocumentLine("tailKey "+pemFtr+" "+pemHdr+" innerBodyKey "+pemFtr+" "+figURL, true)
+		if chainedClosedPEM || strings.Contains(chainedClosedRed, "tailKey") || strings.Contains(chainedClosedRed, "innerBodyKey") || strings.Contains(chainedClosedRed, "$987654321.99") {
+			t.Errorf("chained closed PEM RedactDocumentLine = (%q, %v)", chainedClosedRed, chainedClosedPEM)
+		}
+
+		// TruncateExcerptRunes trims and truncates by Unicode runes.
+		if got := TruncateExcerptRunes("  héllo wörld  ", 5); got != "héllo" {
+			t.Errorf("TruncateExcerptRunes rune truncation = %q, want %q", got, "héllo")
+		}
+		if got := TruncateExcerptRunes("abc", 0); got != "" {
+			t.Errorf("TruncateExcerptRunes(0) = %q, want empty", got)
+		}
+	})
 }
 
 func TestPythonCompatDetectsPEP701AndPEP695AgainstRequiresPython(t *testing.T) {

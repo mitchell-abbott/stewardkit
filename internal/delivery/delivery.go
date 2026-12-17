@@ -185,7 +185,8 @@ type DeliveryJSONPayload struct {
 }
 
 // ToJSONPayload converts DeliveryCheckReport into its canonical JSON payload with
-// guaranteed non-nil slices and defense-in-depth secret redaction on prescreen findings.
+// guaranteed non-nil slices and defense-in-depth secret redaction across checks,
+// dirty files, and prescreen findings.
 func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 	if r == nil {
 		return DeliveryJSONPayload{
@@ -195,7 +196,9 @@ func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 		}
 	}
 	dirtyFiles := make([]string, len(r.DirtyFiles))
-	copy(dirtyFiles, r.DirtyFiles)
+	for i, f := range r.DirtyFiles {
+		dirtyFiles[i] = prescreens.RedactSecretsInText(f)
+	}
 
 	outChecks := make([]checks.CheckResult, len(r.Checks))
 	for i, c := range r.Checks {
@@ -205,6 +208,8 @@ func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 
 	findings := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
 	for i, pf := range r.PrescreenFindings {
+		pf.Line = cloneIntPtr(pf.Line)
+		pf.Path = prescreens.RedactSecretsInText(pf.Path)
 		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
 		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
 		findings[i] = pf
@@ -228,6 +233,18 @@ func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 		Checks:            outChecks,
 		PrescreenFindings: findings,
 	}
+}
+
+// MarshalJSON delegates to ToJSONPayload with SetEscapeHTML(false) so direct
+// json.Marshal callers get guaranteed non-nil slices and full secret redaction parity.
+func (r DeliveryCheckReport) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(r.ToJSONPayload()); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // ToDict returns a JSON-compatible map matching Python `check-delivery --json` 1:1.

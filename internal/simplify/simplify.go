@@ -180,10 +180,9 @@ func splitPOSIXScopeSegments(raw string) []string {
 // and closing every intermediate handle immediately.
 func verifyTargetInOpenRoot(rootHandle *os.Root, cleanParts []string, rawLabel string) (bool, error) {
 	cur := rootHandle
-	var opened []*os.Root
 	defer func() {
-		for i := len(opened) - 1; i >= 0; i-- {
-			_ = opened[i].Close()
+		if cur != nil && cur != rootHandle {
+			_ = cur.Close()
 		}
 	}()
 
@@ -230,7 +229,9 @@ func verifyTargetInOpenRoot(rootHandle *os.Root, cleanParts []string, rawLabel s
 					Err: fsutil.ErrSymlinkOrJunction,
 				}
 			}
-			opened = append(opened, nextRoot)
+			if cur != rootHandle {
+				_ = cur.Close()
+			}
 			cur = nextRoot
 			continue
 		}
@@ -530,44 +531,40 @@ func walkSubtreeStreaming(
 	walkDir(startRoot, startRelDir, 0)
 }
 
-// openVerifiedSubdirRoot walks relDir segments inside rootHandle verifying Lstat + SameFile at each step.
+// openVerifiedSubdirRoot walks relDir segments inside rootHandle verifying Lstat + SameFile at each step,
+// closing every intermediate handle immediately so open descriptor usage stays O(1).
 func openVerifiedSubdirRoot(rootHandle *os.Root, relDir string) (*os.Root, error) {
 	if relDir == "" || relDir == "." {
 		return nil, nil
 	}
 	parts := strings.Split(relDir, "/")
 	cur := rootHandle
-	var opened []*os.Root
+	defer func() {
+		if cur != nil && cur != rootHandle {
+			_ = cur.Close()
+		}
+	}()
 	for i, seg := range parts {
 		linfo, lerr := cur.Lstat(seg)
 		if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) || !linfo.IsDir() {
-			for j := len(opened) - 1; j >= 0; j-- {
-				_ = opened[j].Close()
-			}
 			return nil, fmt.Errorf("cannot open verified directory %q", relDir)
 		}
 		next, oerr := cur.OpenRoot(seg)
 		if oerr != nil {
-			for j := len(opened) - 1; j >= 0; j-- {
-				_ = opened[j].Close()
-			}
 			return nil, oerr
 		}
 		sinfo, serr := next.Stat(".")
 		if serr != nil || fsutil.IsInfoSymlinkOrJunction(sinfo) || !sinfo.IsDir() || !os.SameFile(linfo, sinfo) {
 			_ = next.Close()
-			for j := len(opened) - 1; j >= 0; j-- {
-				_ = opened[j].Close()
-			}
 			return nil, fsutil.ErrSymlinkOrJunction
 		}
+		if cur != rootHandle {
+			_ = cur.Close()
+		}
 		if i == len(parts)-1 {
-			for j := len(opened) - 1; j >= 0; j-- {
-				_ = opened[j].Close()
-			}
+			cur = nil
 			return next, nil
 		}
-		opened = append(opened, next)
 		cur = next
 	}
 	return nil, nil
