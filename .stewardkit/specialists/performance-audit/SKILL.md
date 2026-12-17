@@ -5,8 +5,8 @@ tailored: true
 domain: performance-audit
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "dc473d44538532a4e757293c23a95e1b7cb3ca65951617236445586ec2ac9ec3"
-generated_at: "2026-12-16T23:31:00Z"
+rules_hash: "12952264eae0a81d31e16f1f06ef006e5244c16018155dcabfa41a763d6dd8f1"
+generated_at: "2026-12-17T04:14:00Z"
 ---
 
 # Performance Audit Specialist (`stewardkit` — Go `1.24`, Strict Profile)
@@ -21,7 +21,7 @@ This specialist performs **read-only, diff-scoped and baseline-chunk performance
 - **Canonical Governance & Protected Files**: Unmanaged repo rules live in `AGENTS.md` (with synced shims in `GEMINI.md` and `CLAUDE.md` bounded by `` `<!-- stewardkit:start -->` `` / `` `<!-- stewardkit:end -->` ``). Owner intent lives in `docs/intent.md` (`bar.protected_files = ["docs/intent.md"]`); technical invariants live in `docs/how-it-works.md`; `bar.no_test_figures_in_docs = true` and `bar.require_tests_doc_parity = true` are active.
 - **Audit Scope**: Inspect all changed code, scanners, parsers, filesystem walkers, subprocess wrappers, diff bundlers, and interaction surfaces in `<default_branch>..HEAD` (or deterministic subsystem chunks during opt-in `stewardkit sweep-prep --baseline` sweeps) whenever `bar.performance_audit = true` and `sweep-prep` sets `performance_audit_required = true`.
 - **Two-Layer Mission**:
-  1. **Go CLI Runtime & Scanner Performance**: Audit `stewardkit` itself (`cmd/stewardkit/`, `internal/perfspecs/`, `internal/prescreens/`, `internal/skills/`, `internal/sweepprep/`, `internal/fsutil/`, `internal/detect/`, `internal/gitutil/`, `internal/testparsers/`, `internal/markers/`, `tools/`) for algorithmic blowups, unbounded reads/walks, hot-path allocations, lock contention, and file-descriptor / `os.Root` handle leaks.
+  1. **Go CLI Runtime & Scanner Performance**: Audit `stewardkit` itself (`cmd/stewardkit/`, `internal/perfspecs/`, `internal/prescreens/`, `internal/simplify/`, `internal/skills/`, `internal/sweepprep/`, `internal/fsutil/`, `internal/detect/`, `internal/gitutil/`, `internal/testparsers/`, `internal/markers/`, `tools/`) for algorithmic blowups, unbounded reads/walks, hot-path allocations, lock contention, and file-descriptor / `os.Root` handle leaks.
   2. **8-Domain Performance Audit Engine & Consumer Parity**: Audit changes to `internal/perfspecs/` and `internal/prescreens/` to ensure all 27 supported languages (`LanguagePerfSpecList`), 9 companion formats (`ExtraSurfacePerfSpecs`), and 8 canonical Performance Audit Domains route deterministically and execute in strictly linear time without catastrophic backtracking.
 
 ## Core Invariants & Architecture Rules
@@ -39,7 +39,7 @@ Every performance audit MUST follow the **`## Performance Audit Trigger`** secti
 7. **`api_network_realtime` (`API, Realtime, Async & Serverless`)**: Audit async event-loop starvation (synchronous blocking I/O inside async functions), per-request HTTP/DB client creation without connection pooling, missing timeouts/backpressure, unbounded WebSocket/queue fan-out, missing API pagination, and serverless cold-start bloat.
 8. **`systems_memory_build` (`Systems, Memory, Concurrency & Containers`)**: Audit algorithmic complexity ($O(N^2)$ loops/sorts, ReDoS), unbounded file/memory loads, lock contention or locks held across I/O/callbacks, hot-loop allocations/copies (`fmt.Sprintf`, `.clone()`, `+=` string/slice concat, `defer` in loops), Dockerfile/build layer-cache busting, and unbounded log/metric cardinality.
 
-Also verify **`perf_prescreen` advisory escalation**: `prescreens.RunStaticPrescreens` (`internal/prescreens/runner.go`) emits `perf_prescreen` as `WARN`-only (never `FAIL`), and any `perf_prescreen` warning escalates `performance_audit_required = true` and maps its `rule_id` into the exact canonical domain via `prescreenRuleToPerfDomain` (`internal/perfspecs/domains.go`).
+Also verify **`perf_prescreen` advisory escalation & linear-time `dedup_prescreen`**: `prescreens.RunStaticPrescreens` (`internal/prescreens/runner.go`) emits `perf_prescreen` and `dedup_prescreen` (`internal/prescreens/dedup.go`, `docs/intent.md` 1.27) as `WARN`-only (never `FAIL`); any `perf_prescreen` warning escalates `performance_audit_required = true` and maps its `rule_id` into the exact canonical domain via `prescreenRuleToPerfDomain` (`internal/perfspecs/domains.go`), while `dedup_prescreen` and `internal/simplify/` Detectors 1–4 must stay linear/bounded across all 27 languages and 9 companion format families.
 
 ### 2. Strict $O(N)$ Linear-Time Scanners & Package-Init RE2 Discipline
 
@@ -63,7 +63,7 @@ Every untrusted or repository-controlled read, directory walk, cache, and subpro
 ### 4. Deterministic Code-First & Config-Matrix Parity Rules
 
 - **Code-First Deterministic Skill Rule (`AGENTS.md`)**: Performance-sensitive deterministic work (diff scanning, symbol extraction, chunking, manifest hashing, redaction) belongs in compiled Go under `internal/`, never delegated to repetitive LLM prose loops.
-- **Config-Matrix Parity Rule (`AGENTS.md`)**: Performance optimizations, caches, and early-exit paths MUST preserve exact behavior across all `profile` (`light`/`standard`/`strict`), `orchestration_mode` (`subagents`/`auto`/`single-agent`), `bar.*`, `docs.*`, `git.*`, `tests.*`, and `projectless.*` configurations—never short-circuiting required checks by assuming this repository's `strict` defaults.
+- **Config-Matrix Parity Rule (`AGENTS.md`, `docs/intent.md` 1.26, 1.27)**: Performance optimizations, caches, and early-exit paths MUST preserve exact behavior across all `profile` (`light`/`standard`/`strict`), `orchestration_mode` (`subagents`/`auto`/`single-agent`), `bar.*`, `docs.*`, `git.*`, `tests.*`, `projectless.*`, `specialists.*`, and `simplify.*` configurations—never short-circuiting required checks by assuming this repository's `strict` defaults.
 - **Universal Language-Registry Parity Rule (`AGENTS.md`, `docs/intent.md` 1.18)**: Every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker MUST maintain 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`). Unlinked ad-hoc extension maps and duplicated per-language test-file classifiers are **banned**: declare an explicit per-language capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), delegate test-path classification to `testparsers.MatchesTestPath`, and enforce parity in CI via `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
 
 ## Domain Failure Modes & Anti-Patterns
@@ -107,7 +107,7 @@ Performance findings MUST be paired with concrete, deterministic verification ex
 
 - **Core Go Verification Commands**:
   - Full race-clean suite: `go test -race ./...`
-  - Targeted performance-critical packages: `go test -race ./internal/perfspecs/... ./internal/prescreens/... ./internal/skills/... ./internal/sweepprep/... ./internal/detect/... ./internal/fsutil/... ./internal/gitutil/... ./internal/testparsers/...`
+  - Targeted performance-critical packages: `go test -race ./internal/perfspecs/... ./internal/prescreens/... ./internal/simplify/... ./internal/skills/... ./internal/sweepprep/... ./internal/detect/... ./internal/fsutil/... ./internal/gitutil/... ./internal/testparsers/...`
   - Allocation & throughput microbenchmarks (when benchmarking a hotspot): `go test -run='^$' -bench=. -benchmem ./internal/<pkg>/...`
   - Static & workflow parity gates: `stewardkit check-tests`, `stewardkit check-bar`, `stewardkit sync --check`
 - **Existing Adversarial & Contract Regression Patterns to Extend** (never hardcode concrete run counts or benchmark timings in Markdown docs—`bar.no_test_figures_in_docs = true`):

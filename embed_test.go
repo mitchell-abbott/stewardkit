@@ -21,6 +21,7 @@ func TestKitAssetsEmbedded(t *testing.T) {
 		"skills/steward-orchestrate/SKILL.md",
 		"skills/steward-sweep/SKILL.md",
 		"skills/steward-intent-bar/SKILL.md",
+		"skills/steward-simplify/SKILL.md",
 	}
 
 	for _, rel := range requiredFiles {

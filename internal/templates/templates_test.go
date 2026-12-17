@@ -14,12 +14,12 @@ import (
 )
 
 const (
-	// Exact v1.1.0 byte counts and SHA-256 digests of synced CLAUDE.md/GEMINI.md
+	// Exact v1.2.0 byte counts and SHA-256 digests of synced CLAUDE.md/GEMINI.md
 	// and .github/instructions/stewardkit.instructions.md.
-	expectedRulesFileBytes   = 3422
-	expectedRulesFileSHA256  = "2f119b60a8c4531127e459eaf08537845d2ec5c5240012cc14b9a1d077621759"
-	expectedCopilotFileBytes = 3569
-	expectedCopilotSHA256    = "10a3454bcbb93e365033ec35656de60739c24e73644f42ab9104d8a3587b077e"
+	expectedRulesFileBytes   = 3487
+	expectedRulesFileSHA256  = "71599349de242ce6a471029da18819df9ede81ef05a4641f6c2d69621a16a587"
+	expectedCopilotFileBytes = 3634
+	expectedCopilotSHA256    = "09cd9ecaa9f62cffbbed6b4cf1380078ab6aaa09ef759402f3f3650418289943"
 )
 
 func sha256Hex(s string) string {
@@ -47,7 +47,7 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		t.Errorf("rules block is %d bytes, expected < %d", len(baseBlock), harnesses.AntigravityMaxRuleBytes)
 	}
 	if len(wrapped) != expectedRulesFileBytes {
-		t.Errorf("wrapped rules block len = %d bytes, want exact v1.1.0 parity %d bytes", len(wrapped), expectedRulesFileBytes)
+		t.Errorf("wrapped rules block len = %d bytes, want exact v1.2.0 parity %d bytes", len(wrapped), expectedRulesFileBytes)
 	}
 	if gotHash := sha256Hex(wrapped); gotHash != expectedRulesFileSHA256 {
 		t.Errorf("wrapped rules block SHA-256 = %s, want %s", gotHash, expectedRulesFileSHA256)
@@ -113,6 +113,8 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		"tests.roots",
 		"tests.check_doc_readers",
 		"tests.ignore_globs",
+		"steward-simplify",
+		"simplify.dedup_prescreen",
 	} {
 		if !strings.Contains(baseBlock, needle) {
 			t.Errorf("rules block missing expected pointer/clause %q", needle)

@@ -220,7 +220,7 @@ func TestRunDoctorPassesHealthyRepoAndJSONPayload(t *testing.T) {
 	if lc := findCheck(t, report.Checks, "local_config"); lc.Detail != "no .stewardkit.local.toml overrides" {
 		t.Errorf("unexpected local_config detail: %q", lc.Detail)
 	}
-	if km := findCheck(t, report.Checks, "kit_manifests"); !strings.Contains(km.Detail, "4 skill(s)") {
+	if km := findCheck(t, report.Checks, "kit_manifests"); !strings.Contains(km.Detail, "5 skill(s)") {
 		t.Errorf("unexpected kit_manifests detail: %q", km.Detail)
 	}
 	gi := findCheck(t, report.Checks, "global_install")
@@ -326,9 +326,10 @@ func TestValidateKitManifestsAndManifestFailures(t *testing.T) {
 
 	mustWriteFile(t, rulesMD, "---\ntrigger: always_on\n---\n# Bad\n")
 	mustWriteFile(t, filepath.Join(kit2, "skills", installer.ManagedSkillNames[0], "SKILL.md"), "---\nname: wrong-name\ndescription: x\n---\n")
+	_ = os.Remove(filepath.Join(kit2, "skills", "steward-simplify", "SKILL.md"))
 	got := strings.Join(ValidateKitManifests(kit2), "; ")
-	if !strings.Contains(got, "frontmatter") || !strings.Contains(got, "wrong-name") {
-		t.Errorf("expected frontmatter and wrong-name errors, got %q", got)
+	if !strings.Contains(got, "frontmatter") || !strings.Contains(got, "wrong-name") || !strings.Contains(got, "skills/steward-simplify: missing SKILL.md") {
+		t.Errorf("expected frontmatter, wrong-name, and missing steward-simplify errors, got %q", got)
 	}
 
 	// Non-UTF-8 bytes in plugin.json, .claude-plugin/plugin.json, and SKILL.md
@@ -681,6 +682,7 @@ func TestGlobalInstallPartialBrokenAndCodexSplitRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.RemoveAll(filepath.Join(homePartial, ".claude", "skills", "steward-sweep"))
+	_ = os.RemoveAll(filepath.Join(homePartial, ".claude", "skills", "steward-simplify"))
 	repPart, err := RunDoctor(context.Background(), repo, DoctorOptions{
 		HomeDir:     homePartial,
 		KitRoot:     kit,
@@ -689,11 +691,11 @@ func TestGlobalInstallPartialBrokenAndCodexSplitRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gi := findCheck(t, repPart.Checks, "global_install"); gi.Status != checks.StatusWarn || !strings.Contains(gi.Detail, "steward-sweep") {
-		t.Errorf("expected partial WARN mentioning steward-sweep, got %+v", gi)
+	if gi := findCheck(t, repPart.Checks, "global_install"); gi.Status != checks.StatusWarn || !strings.Contains(gi.Detail, "steward-sweep") || !strings.Contains(gi.Detail, "steward-simplify") {
+		t.Errorf("expected partial WARN mentioning steward-sweep and steward-simplify, got %+v", gi)
 	}
 
-	// 3. Codex split across ~/.agents/skills and ~/.codex/skills -> WARN until one root has all 4
+	// 3. Codex split across ~/.agents/skills and ~/.codex/skills -> WARN until one root has all 5
 	homeCodex := filepath.Join(tmp, "home_codex")
 	agentsSkills := filepath.Join(homeCodex, ".agents", "skills")
 	codexSkills := filepath.Join(homeCodex, ".codex", "skills")
