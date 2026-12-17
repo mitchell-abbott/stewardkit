@@ -171,6 +171,8 @@ func TestStage4CheckBarCLIBehaviorAndSanitization(t *testing.T) {
 		filePAT := "ghp_" + strings.Repeat("W2e3R4t5Y6", 4)
 		urlPw := "Sup3rS3cretPw!"
 		credURL := "https://deploy:" + urlPw + "@internal.corp/api"
+		figCredURL := "https://deploy:" + "$987654321.99" + "@internal.corp/api"
+		slackFigTok := "xoxb-" + "123456-9876543210ms-abcdef1234"
 		pemHdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
 		pemFtr := "-----END " + "RSA PRIVATE KEY-----"
 		pemBodySecret := "MIIEpAIBAAKCAQEA_CLI_PEM_BODY"
@@ -186,10 +188,13 @@ func TestStage4CheckBarCLIBehaviorAndSanitization(t *testing.T) {
 				"# Suite",
 				"- PAT expects 42 with " + pat,
 				"- URL took 15ms calling " + credURL,
+				"- URL figure password " + figCredURL,
+				"- Slack figure token " + slackFigTok,
 				strings.Repeat("a", 108) + " " + straddlePAT + " expects 99",
 				pemHdr,
+				"+9876543210ms/tail",
 				pemBodySecret + "+12ms/tail",
-				pemFtr,
+				"tail+77777ms " + pemFtr + " expects 7",
 				"",
 			}, "\n"),
 		)
@@ -208,7 +213,10 @@ func TestStage4CheckBarCLIBehaviorAndSanitization(t *testing.T) {
 			straddlePAT, straddlePAT[4:12],
 			filePAT, filePAT[4:12],
 			urlPw,
-			pemBodySecret,
+			"$987654321.99", "987654321.99",
+			slackFigTok, "9876543210ms",
+			pemBodySecret, "12ms",
+			"tail+77777ms", "77777ms",
 		}
 
 		codeHuman, humanOut, _ := runCLI(t, nil, "check-bar", secRepo, "--no-prescreens", "--home", home)
@@ -237,8 +245,8 @@ func TestStage4CheckBarCLIBehaviorAndSanitization(t *testing.T) {
 		if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
 			t.Fatalf("invalid JSON from check-bar: %v\n%s", err, jsonOut)
 		}
-		if len(parsed["figure_violations"].([]any)) < 4 {
-			t.Errorf("expected >=4 figure violations, got %v", parsed["figure_violations"])
+		if len(parsed["figure_violations"].([]any)) != 4 {
+			t.Errorf("expected exactly 4 figure violations (PAT, URL, straddle, PEM footer prose), got %v", parsed["figure_violations"])
 		}
 		if len(parsed["parse_errors"].([]any)) < 1 {
 			t.Errorf("expected >=1 parse_error, got %v", parsed["parse_errors"])

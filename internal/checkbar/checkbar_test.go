@@ -627,27 +627,36 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 		pat := "ghp_" + strings.Repeat("Q7w8E9r0T1", 4)
 		straddle120PAT := "ghp_" + strings.Repeat("M2n3B4v5C6", 4)
 		straddle8192PAT := "ghp_" + strings.Repeat("K8j7H6g5F4", 4)
+		filePAT := "ghp_" + strings.Repeat("D9f8G7h6J5", 4)
 		urlPw := "Sup3rS3cretPw!"
 		credURL := "https://deploy:" + urlPw + "@internal.corp/api"
+		figURLCurrency := "https://deploy:" + "$987654321.99" + "@internal.corp/api"
+		figURLPct := "https://deploy:" + "Pass99.5%" + "@internal.corp/api"
+		slackFigTok := "xoxb-" + "123456-9876543210ms-abcdef1234"
+		pypiFigTok := "pypi-" + "AgEIcHlwaS5vcmc-2026-05-01-abcdef0123456789"
+		aiFigTok := "sk-proj-" + "abcdef0123456-88888ms-7890abcd"
 		pemHdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
 		pemFtr := "-----END " + "RSA PRIVATE KEY-----"
-		singleLinePEMBody := "MIIEpAIBAAKCAQEA_SINGLE_LINE_SECRET_MATERIAL"
+		singleLinePEMBody := "MIIEpAIBAAKCAQEA+55555ms/key_SINGLE_LINE_SECRET_MATERIAL"
 		multiLinePEMSecret := "MIIEpAIBAAKCAQEA_MULTILINE_BODY_SECRET"
 
 		giantPEMLine := pemHdr + " " + strings.Repeat("A", 8120) + " " + pemFtr + " " + straddle8192PAT + " expects 99 " + strings.Repeat("z", 1200)
 		straddle120Line := strings.Repeat("p", 108) + " " + straddle120PAT + " expects 42"
 
 		docContent := strings.Join([]string{
-			"# Tests",
-			"",
-			"- PAT leak line expects 42 with token " + pat,
-			"- URL leak line took 15ms calling " + credURL,
-			"- Single-line PEM expects 7 " + pemHdr + " " + singleLinePEMBody,
-			straddle120Line,
-			giantPEMLine,
-			pemHdr,
-			multiLinePEMSecret + "+12ms/base64tail",
-			pemFtr,
+			"# Tests", // line 1
+			"",        // line 2
+			"- PAT leak line expects 42 with token " + pat,                                       // line 3
+			"- URL leak line took 15ms calling " + credURL,                                       // line 4
+			"- Single-line PEM expects 7 " + pemHdr + " " + singleLinePEMBody + " " + pemFtr,     // line 5 (properly closed!)
+			straddle120Line,                                                                      // line 6 (genuinely outside PEM)
+			giantPEMLine,                                                                         // line 7
+			"- URL figure currency " + figURLCurrency + " and pct " + figURLPct,                  // line 8 (0 violations; secrets redacted before scan)
+			"- Hyphenated tokens " + slackFigTok + " " + pypiFigTok + " " + aiFigTok,             // line 9 (0 violations; secrets redacted before scan)
+			pemHdr,                                                                               // line 10
+			"+9876543210ms/",                                                                     // line 11 (pure multiline PEM body -> 0 violations)
+			multiLinePEMSecret + "+12ms/base64tail",                                              // line 12 (pure multiline PEM body -> 0 violations)
+			"tail+77777ms " + pemFtr + " expects 42",                                             // line 13 (PEM footer + post-footer prose -> expects 42)
 			"",
 		}, "\n")
 		writeFileTest(t, secRepo, "docs/tests.md", docContent)
@@ -656,8 +665,8 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 		if len(errs) != 0 {
 			t.Fatalf("unexpected parse errors: %v", errs)
 		}
-		if len(vs) < 6 {
-			t.Fatalf("expected at least 6 figure violations across secret lines, got %d: %+v", len(vs), vs)
+		if len(vs) != 6 {
+			t.Fatalf("expected exactly 6 figure violations (lines 3, 4, 5, 6, 7, 13), got %d: %+v", len(vs), vs)
 		}
 
 		forbidden := []string{
@@ -665,26 +674,102 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 			straddle120PAT, straddle120PAT[4:12],
 			straddle8192PAT, straddle8192PAT[4:12],
 			urlPw,
-			singleLinePEMBody,
-			multiLinePEMSecret,
-			"base64tail",
+			"$987654321.99", "987654321.99",
+			"Pass99.5%", "99.5%",
+			slackFigTok, "9876543210ms",
+			pypiFigTok, "2026-05-01",
+			aiFigTok, "88888ms",
+			singleLinePEMBody, "55555ms",
+			multiLinePEMSecret, "base64tail", "12ms",
+			"tail+77777ms", "77777ms",
 		}
-		var sawMultilinePEMRedacted bool
+		var sawSinglePEM, sawStraddle120, sawFooterProse bool
 		for _, fv := range vs {
 			for _, bad := range forbidden {
 				if strings.Contains(fv.Excerpt, bad) || strings.Contains(fv.Match, bad) || strings.Contains(fv.File, bad) {
 					t.Errorf("FigureViolation at line %d leaked secret %q: %+v", fv.Line, bad, fv)
 				}
 			}
-			if fv.Line == 9 {
-				if fv.Excerpt != "***REDACTED PEM KEY MATERIAL***" {
-					t.Errorf("multiline PEM body violation line 9 excerpt = %q, want ***REDACTED PEM KEY MATERIAL***", fv.Excerpt)
+			switch fv.Line {
+			case 5:
+				if fv.Match != "expects 7" || !strings.Contains(fv.Excerpt, "***REDACTED PEM KEY MATERIAL***") {
+					t.Errorf("single-line PEM line 5 = %+v, want Match='expects 7' and PEM marker in Excerpt", fv)
 				}
-				sawMultilinePEMRedacted = true
+				sawSinglePEM = true
+			case 6:
+				if fv.Match != "expects 42" || !strings.HasPrefix(fv.Excerpt, strings.Repeat("p", 40)) || strings.Contains(fv.Excerpt, "***REDACTED PEM KEY MATERIAL***") {
+					t.Errorf("straddle120Line line 6 was not scanned outside PEM properly: %+v", fv)
+				}
+				sawStraddle120 = true
+			case 8, 9, 11, 12:
+				t.Errorf("unexpected figure violation emitted on pure-secret/PEM-body line %d: %+v", fv.Line, fv)
+			case 13:
+				if fv.Match != "expects 42" || !strings.Contains(fv.Excerpt, "***REDACTED PEM KEY MATERIAL***") {
+					t.Errorf("PEM footer line 13 = %+v, want Match='expects 42' and PEM marker in Excerpt", fv)
+				}
+				sawFooterProse = true
 			}
 		}
-		if !sawMultilinePEMRedacted {
-			t.Errorf("expected figure violation on multiline PEM body line 9 (+12ms/), got violations: %+v", vs)
+		if !sawSinglePEM || !sawStraddle120 || !sawFooterProse {
+			t.Errorf("missing expected violations: singlePEM=%v straddle120=%v footerProse=%v (got %+v)", sawSinglePEM, sawStraddle120, sawFooterProse, vs)
+		}
+
+		// Verify RunCheckBar (CheckNoTestFiguresGate Detail, ToDict, MarshalJSON) leaks zero secret figures.
+		homeDir := t.TempDir()
+		projOpts := defaultProjectConfigOpts()
+		projOpts.protectedFiles = nil
+		projOpts.noTestFiguresInDocs = true
+		writeProjectConfigTest(t, secRepo, projOpts)
+		rep, err := RunCheckBar(context.Background(), secRepo, Options{
+			HomeDir:           homeDir,
+			IncludePrescreens: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("RunCheckBar failed: %v", err)
+		}
+		figCheck := findCheck(t, rep.Checks, "no_test_figures_in_docs")
+		if figCheck.Status != checks.StatusFail {
+			t.Fatalf("expected no_test_figures_in_docs FAIL, got %+v", figCheck)
+		}
+		repJSON, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatalf("json.Marshal(rep): %v", err)
+		}
+		dictJSON, err := json.Marshal(rep.ToDict())
+		if err != nil {
+			t.Fatalf("json.Marshal(rep.ToDict()): %v", err)
+		}
+		for _, bad := range forbidden {
+			if strings.Contains(figCheck.Detail, bad) {
+				t.Errorf("no_test_figures_in_docs CheckResult.Detail leaked %q: %s", bad, figCheck.Detail)
+			}
+			if strings.Contains(string(repJSON), bad) {
+				t.Errorf("CheckBarReport.MarshalJSON leaked %q", bad)
+			}
+			if strings.Contains(string(dictJSON), bad) {
+				t.Errorf("CheckBarReport.ToDict leaked %q", bad)
+			}
+		}
+
+		// Verify direct ScanTestsDocForFigures redacts secret-bearing filenames in parseErrors.
+		badUTF8Repo := t.TempDir()
+		badUTF8Rel := "docs/tests/bad_" + filePAT + ".md"
+		badUTF8Abs := filepath.Join(badUTF8Repo, filepath.FromSlash(badUTF8Rel))
+		if err := os.MkdirAll(filepath.Dir(badUTF8Abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badUTF8Abs, []byte{0xff, 0xfe, 0xfd}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, directErrs := ScanTestsDocForFigures(badUTF8Repo, "docs/tests", false)
+		if len(directErrs) != 1 {
+			t.Fatalf("expected 1 parseError for invalid UTF-8 file, got %v", directErrs)
+		}
+		if strings.Contains(directErrs[0], filePAT) || strings.Contains(directErrs[0], filePAT[4:12]) {
+			t.Errorf("direct ScanTestsDocForFigures parseError leaked secret filename: %q", directErrs[0])
+		}
+		if !strings.Contains(directErrs[0], "***REDACTED***") {
+			t.Errorf("expected ***REDACTED*** in parseError: %q", directErrs[0])
 		}
 	})
 }

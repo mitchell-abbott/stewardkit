@@ -208,6 +208,7 @@ func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 
 	findings := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
 	for i, pf := range r.PrescreenFindings {
+		pf.Line = cloneIntPtr(pf.Line)
 		pf.Path = prescreens.RedactSecretsInText(pf.Path)
 		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
 		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)

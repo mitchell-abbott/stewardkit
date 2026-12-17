@@ -668,6 +668,15 @@ func asciiLower(s string) string {
 	return string(b)
 }
 
+func hasASCIIDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
 func scanProseFlags(s string) (hasDigit, hasLetter bool) {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -1810,12 +1819,14 @@ func scanContainedTestsDocForFigures(
 	parseErrors := []string{}
 
 	for _, relFile := range collectTestsDocRelFiles(contained, root) {
+		redactedFile := prescreens.RedactSecretsInText(relFile)
 		content, readErr := fsutil.ReadRegularUTF8InRoot(root, relFile, testparsers.MaxParserReadBytes)
 		if readErr != nil {
+			redactedErr := prescreens.RedactSecretsInText(readErr.Error())
 			if errors.Is(readErr, fsutil.ErrInvalidUTF8) {
-				parseErrors = append(parseErrors, fmt.Sprintf("%s: unable to decode UTF-8: %v", relFile, readErr))
+				parseErrors = append(parseErrors, fmt.Sprintf("%s: unable to decode UTF-8: %s", redactedFile, redactedErr))
 			} else {
-				parseErrors = append(parseErrors, fmt.Sprintf("%s: unable to read file: %v", relFile, readErr))
+				parseErrors = append(parseErrors, fmt.Sprintf("%s: unable to read file: %s", redactedFile, redactedErr))
 			}
 			continue
 		}
@@ -1823,7 +1834,6 @@ func scanContainedTestsDocForFigures(
 		var inFenceChar byte
 		inFenceLen := 0
 		inPEMBody := false
-		redactedFile := prescreens.RedactSecretsInText(relFile)
 
 		for idx, rawLine := range splitMarkdownLines(content) {
 			lineNo := idx + 1
@@ -1861,14 +1871,24 @@ func scanContainedTestsDocForFigures(
 				}
 			}
 
-			lineInPEM := inPEMBody
-			inPEMBody = prescreens.AdvancePEMState(rawLine, inPEMBody)
-
 			if isHeadingLine(rawLine) {
+				inPEMBody = prescreens.AdvancePEMState(rawLine, inPEMBody)
 				continue
 			}
 
-			prose := stripInlineCodeSpans(rawLine)
+			if inPEMBody && !strings.Contains(rawLine, "PRIVATE KEY") {
+				continue
+			}
+
+			if !inPEMBody && !hasASCIIDigit(rawLine) {
+				inPEMBody = prescreens.AdvancePEMState(rawLine, false)
+				continue
+			}
+
+			redactedLine, nextInPEM := prescreens.RedactDocumentLine(rawLine, inPEMBody)
+			inPEMBody = nextInPEM
+
+			prose := stripInlineCodeSpans(redactedLine)
 			prose = stripSafeTechTokens(prose)
 
 			hasDigit, hasLetter := scanProseFlags(prose)
@@ -1940,13 +1960,13 @@ func scanContainedTestsDocForFigures(
 						occupiedMask[p] = true
 					}
 					if !excerptReady {
-						excerpt, _ = prescreens.RedactLineExcerpt(rawLine, 120, lineInPEM)
+						excerpt = prescreens.TruncateExcerptRunes(redactedLine, 120)
 						excerptReady = true
 					}
 					violations = append(violations, FigureViolation{
 						File:    redactedFile,
 						Line:    lineNo,
-						Match:   prescreens.RedactSecretsInText(strings.Clone(prose[start:end])),
+						Match:   strings.Clone(prose[start:end]),
 						Reason:  spec.reason,
 						Excerpt: excerpt,
 					})

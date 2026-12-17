@@ -638,6 +638,21 @@ func redactSecretsInTextWithCutoff(text string, cutoff int) (string, int) {
 		}
 	}
 
+	return redactNonPEMSecretsWithCutoff(text, cutoff)
+}
+
+func redactNonPEMSecretsWithCutoff(text string, cutoff int) (string, int) {
+	if text == "" {
+		if cutoff > 0 {
+			return text, 0
+		}
+		return text, cutoff
+	}
+	track := cutoff >= 0
+	if track && cutoff > len(text) {
+		cutoff = len(text)
+	}
+
 	// 2. Redact provider tokens.
 	for _, rule := range tokenSecretRules {
 		if !rule.hasAnyNeedle(text) {
@@ -784,6 +799,44 @@ func AdvancePEMState(rawLine string, inPEMBody bool) bool {
 	return inPEMBody
 }
 
+// RedactDocumentLine redacts PEM private-key blocks, provider tokens, and
+// embedded URL credentials from a single non-diff document line while tracking
+// multiline PEM state. Unlike diff-oriented PEM redaction, it never preserves
+// leading '+', '-', or ' ' characters inside multiline PEM bodies (since Base64
+// key material can legitimately start with '+').
+func RedactDocumentLine(rawLine string, inPEMBody bool) (redacted string, nextInPEMBody bool) {
+	if inPEMBody {
+		if !strings.Contains(rawLine, "PRIVATE KEY") {
+			return "***REDACTED PEM KEY MATERIAL***", true
+		}
+		fm := privateKeyFooterRE.FindStringIndex(rawLine)
+		if fm == nil {
+			return "***REDACTED PEM KEY MATERIAL***", true
+		}
+		prefix := rawLine[fm[0]:fm[1]]
+		if fm[0] > 0 {
+			prefix = "***REDACTED PEM KEY MATERIAL*** " + prefix
+		}
+		afterRed, next := RedactDocumentLine(rawLine[fm[1]:], false)
+		return prefix + afterRed, next
+	}
+
+	if strings.Contains(rawLine, "PRIVATE KEY") && strings.Contains(rawLine, "-----") {
+		pemRed, nextInPEM := redactPEMLine(rawLine, false)
+		out, _ := redactNonPEMSecretsWithCutoff(pemRed, -1)
+		return out, nextInPEM
+	}
+	out, _ := redactNonPEMSecretsWithCutoff(rawLine, -1)
+	return out, false
+}
+
+// TruncateExcerptRunes trims surrounding whitespace and truncates s to at most
+// maxRunes Unicode runes, cloning the returned substring so it never retains
+// a large backing buffer.
+func TruncateExcerptRunes(s string, maxRunes int) string {
+	return truncateToMaxRunes(strings.TrimSpace(s), maxRunes)
+}
+
 func clampRuneBoundary(s string, end int) int {
 	if end < 0 {
 		return 0
@@ -829,10 +882,7 @@ func RedactLineExcerpt(rawLine string, maxRunes int, inPEMBody bool) (excerpt st
 	work := trimmed
 	workTruncated := false
 	if len(work) > maxExcerptWorkBytes {
-		end := maxExcerptWorkBytes
-		for end > 0 && !utf8.RuneStart(work[end]) {
-			end--
-		}
+		end := clampRuneBoundary(work, maxExcerptWorkBytes)
 		work = work[:end]
 		workTruncated = true
 	}
