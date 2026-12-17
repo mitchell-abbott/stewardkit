@@ -11,7 +11,7 @@ description: >-
 
 ## When to use
 
-Use for opt-in **Tier 2** behavior-preserving simplification and deduplication: diff-scoped pre-PR polish on an active feature branch (`--simplify`), scoped subsystem cleanup (`--simplify --scope <paths>...`), or chunked whole-repo cleanup (`--simplify --baseline`). Never mix feature additions or bug fixes into a simplification pass. Read `.stewardkit.toml` (+ valid user/local overrides) first (`[stewardkit.simplify]` stays locked out of `.stewardkit.local.toml` and is Global-only in user config).
+Use for opt-in **Tier 2** behavior-preserving simplification and deduplication: diff-scoped pre-PR polish on an active feature branch (`--simplify`), scoped subsystem cleanup (`--simplify --scope <path> [--scope <path>...]`), or chunked whole-repo cleanup (`--simplify --baseline`). Never mix feature additions or bug fixes into a simplification pass. Read `.stewardkit.toml` (+ valid user/local overrides) first (`[stewardkit.simplify]` stays locked out of `.stewardkit.local.toml` and is Global-only in user config).
 - **Global Mode (no `.stewardkit.toml`):** Zero-footprint (never create `.stewardkit.toml`, `.stewardkit/specialists/`, `docs/findings.md`, or `docs/nits/`), infer default branch (`origin/HEAD` -> `main`/`master`; skip git in non-git dirs), keep findings/nits in chat (or external state dir if `projectless.state_mode = "external"`), and stay silent when `mode = "excluded"`.
 
 Related: `steward-sweep`, `steward-orchestrate`, `steward-intent-bar`, `steward-init`.
@@ -27,13 +27,13 @@ Scale ceremony to `[stewardkit].profile`:
 ### Pre-Flight: Branch & Deterministic Analysis
 
 1. **Branch first:** work on a feature branch (e.g., `refactor/<scope>`, never `git.default_branch`; delegate git ops to a matched `git-workflow` specialist when subagents are active, inline under `single-agent`/fallback).
-2. **Run deterministic analysis:** execute **`stewardkit sweep-prep --simplify [--scope <paths>...] [--baseline] [--out <scratchpad>]`** (mutually exclusive with `--pre-commit`; `--scope` requires `--simplify` and cannot combine with `--baseline` or `--prev-sha`; optional `--base`, `--max-bytes` with `--baseline`, `--run-tests`, `--no-skills`, `--json`):
+2. **Run deterministic analysis:** execute **`stewardkit sweep-prep --simplify [--scope <path> [--scope <path>...] | --baseline] [--out <scratchpad>]`** (mutually exclusive with `--pre-commit`; `--scope` requires `--simplify` and cannot combine with `--baseline` or `--prev-sha`; optional `--base`, `--max-bytes` with `--baseline`, `--run-tests`, `--no-skills`, `--json`):
    - Runs 4 pure-Go deterministic detectors across all **27 canonical languages** and **9 companion format families** (honoring `[stewardkit.simplify]` thresholds, `ignore_globs`, and `bar.exempt_review_files`):
      1. **Ranked Type-1/Type-2 clone clusters** (`### Ranked Clone Clusters`)
      2. **Structural complexity hotspots** (`### Structural Complexity Hotspots`)
      3. **Zero-caller unexported/private helper candidates** (`### Zero-Caller Private Helper Candidates`, flagged `verify_before_deleting: true`)
      4. **Trivial redundancy patterns** (`### Trivial Redundancy Patterns`: `redundant_bool_return`, `identical_if_else_branch`, `empty_passthrough_wrapper`)
-   - Bundles `## Live Repo-Context Packet`, 4-tier `## Recommended Specialist Bindings` (`refactoring` plus `triage` when delegating and `profile != light`), `## Tailored Specialist Actions`, `## Lossless Simplification Guardrails`, and the `.git/` guardrail banner.
+   - Bundles `## Live Repo-Context Packet`, 4-tier `## Recommended Specialist Bindings` (or `## Simplification Specialist Bindings` under `--baseline`) (`refactoring` plus `triage` when delegating and `profile != light`), `## Tailored Specialist Actions`, `## Lossless Simplification Guardrails`, and the `.git/` guardrail banner.
    - **Pre-discovery `tailor_required_domains` handling (when delegating):** resolve specialists via 4-tier precedence — validated fresh repo-stored team specialist (`storage = "repo"`, Project Mode only) > strong installed global specialist (`>= min_match_score`) > validated fresh external cache (`storage = "cache"`, default; Global Mode always `cache`) > on-demand tailoring (`stewardkit skills tailor-brief` -> Specialist Author -> mandatory **`stewardkit skills validate --domain <domain> -- <path>`** before binding). Never mutate `.stewardkit/specialists/` during frozen sweeps or Global Mode; pause on fail-closed `invalid_repo_skill`, `tailor_missing = "prompt"`, or legacy `tailor_missing = "off"` + `require_specialist_skills = true`.
    - *(Fallback if CLI unavailable: inspect diff or scoped files manually for repeated blocks, deep nesting/long functions, unused private helpers, and trivial boolean/branch/wrapper redundancies, and assemble a read-only handoff bundle with the `.git/` guardrail banner upfront.)*
 
@@ -55,7 +55,7 @@ Scale ceremony to `[stewardkit].profile`:
 
 ### 3. Owner Plan Check-In
 
-- **`--scope <paths>` and `--baseline` (`owner_checkin_required = true`):** MUST pause and present the triaged simplification plan (selected candidates, target files, preserved invariants, and pre/post test proof strategy) for explicit owner approval **before** editing code.
+- **`--scope <path>` (repeatable) and `--baseline` (`owner_checkin_required = true`):** MUST pause and present the triaged simplification plan (selected candidates, target files, preserved invariants, and pre/post test proof strategy) for explicit owner approval **before** editing code.
 - **Diff-scoped default (`--simplify` pre-PR polish on an active feature branch, `owner_checkin_required = false`):** May auto-proceed after triage without pausing unless edits touch `bar.protected_files`, alter shared interfaces, or involve ambiguous tradeoffs.
 
 ### 4. Pre/Post Test Proof & Coherent Lossless Execution

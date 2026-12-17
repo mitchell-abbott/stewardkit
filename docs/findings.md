@@ -6,15 +6,17 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/v1-2-simplify-skill-and-docs` | Dec 16, 2026, 10:12 PM CST | In Progress (Wave 2 — docs, intent 1.27 & 11 repo specialists) | Complete Wave 2 (refactoring specialist + rules_hash refresh across all 11 repo specialists), full verification, Round 1 checkpoint commit, and frozen triple audit targeting release/next. |
+| `feat/v1-2-simplify-skill-and-docs` | Dec 16, 2026, 10:12 PM CST | In Progress (Round 2 fixes applied — awaiting Pre-Commit Fix-Verification Triage & Fresh Re-Review) | Run Pre-Commit Fix-Verification Triage (`sweep-prep --pre-commit`), Round 2 checkpoint commit, fresh frozen re-review, and delivery targeting `release/next`. |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Wave 1 Implementation & Wave 2a Docs/Intent Updates (Dec 16, 2026, 10:12 PM CST):** Branched `feat/v1-2-simplify-skill-and-docs` from `origin/release/next` @ `ce8c282`; completed Wave 1 (5th bundled skill `skills/steward-simplify/SKILL.md`, `rules/AGENTS.md`, core skills, `plugin.json`, `embed_test.go`, `installer`/`detect`/`doctor`/`templates` + 5 synced shims keeping `CLAUDE.md` `< 3,500` B, mode/config-matrix contract tests, `README.md`, `CHANGELOG.md`, `docs/how-it-works.md`, and `docs/configuration.md`) and Wave 2a (owner-approved `docs/intent.md` `1.27`, PR #253 `ce8c282` backfill, and new roadmap Track 7 Global White-Label Repo Review Skill positioned after `B16`). Wave 2b (refactoring specialist + `rules_hash` refresh across all 11 repo specialists), full verification, Round 1 checkpoint commit, and frozen triple audit targeting `release/next` run next.
+- **Step 2 — Round 1 Frozen Sweep, Independent Triage & Round 2 Fixes Applied (Dec 16, 2026, 10:28 PM CST):** Completed Round 1 frozen sweep at `46edca6` — Security Audit R1 CLEAN (`0 Critical | 0 High | 0 Medium | 0 Low`), Code Review R1 (`1` Medium Bar finding `CR-1` + `4` nits). Independent Triager R1 returned `2` Keep (`S4-R1-1`, `S4-R1-2`), `0` Open Follow-Up, `0` Drop, and `3` deduplicated non-blocking nits logged via `stewardkit nits add` to `docs/nits/{docs,tests,refactor}.md`. Applied Round 2 class fixes across all 6 doc/skill files (`skills/steward-simplify/SKILL.md`, `.stewardkit/specialists/refactoring/SKILL.md`, `README.md`, `docs/how-it-works.md`, `docs/configuration.md`, `CHANGELOG.md`).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | No findings logged yet (Round 1 sweep pending). |
+| `S4-R1-1` | Keep (Medium) | Bar #4 / Wrong Docs | Fixed | Standardized repeatable `--scope <path>` syntax and explicit mutual exclusion with `--baseline` across all remaining doc and skill sites (`skills/steward-simplify/SKILL.md`, `.stewardkit/specialists/refactoring/SKILL.md`, `README.md`, `docs/how-it-works.md`, `docs/configuration.md`, `CHANGELOG.md`) so CLI invocations cannot be misread as space-separated paths or composable with `--baseline`. |
+| `S4-R1-2` | Keep (Low) | Bar #4 / Wrong Docs | Fixed | Documented the `--baseline` bundle heading `## Simplification Specialist Bindings` alongside `## Recommended Specialist Bindings` in `skills/steward-simplify/SKILL.md` so skill prose matches `internal/sweepprep/simplify.go` output. |
 
 ## Completed Branches
 
