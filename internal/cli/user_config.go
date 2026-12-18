@@ -185,7 +185,7 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&requireSpecialists, "require-specialist-skills", false, "Require user-level specialist skills for Global Mode subagent delegation and doctor.")
 	cmd.Flags().BoolVar(&noRequireSpecialists, "no-require-specialist-skills", false, "Disable requiring user-level specialist skills for Global Mode.")
 	cmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "Default Global Mode git delivery mode (pull-request, direct-merge).")
-	cmd.Flags().StringVar(&pushPolicy, "push-policy", "", "Preferred git push timing policy (on-delivery, every-commit).")
+	cmd.Flags().StringVar(&pushPolicy, "push-policy", config.DefaultGitPushPolicy, "Preferred git push timing policy (on-delivery, every-commit; default: on-delivery).")
 	cmd.Flags().StringVar(&recommendedCatalog, "recommended-specialist-catalog", config.DefaultSpecialistCatalog, "Optional recommended specialist skills catalog URL (empty string disables).")
 	cmd.Flags().StringVar(&timezone, "timezone", "local", "Preferred timezone ('local' or IANA name; default: local).")
 	cmd.Flags().StringVar(&clockFormat, "clock-format", "12h", "Preferred clock format (default: 12h).")
@@ -335,7 +335,7 @@ func (a *App) newUserConfigBackfillCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "backfill",
-		Short: "Surgically backfill missing [stewardkit.specialists] and [stewardkit.simplify] defaults and legacy catalog in user config.toml.",
+		Short: "Surgically backfill missing [stewardkit.git].push_policy, [stewardkit.specialists], and [stewardkit.simplify] defaults and legacy catalog in user config.toml.",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			homeDir, err := resolveHomeFlag(homeFlag)

@@ -31,6 +31,10 @@ type backfillKeySpec struct {
 }
 
 var (
+	userGitBackfillSpecs = []backfillKeySpec{
+		{key: "push_policy", tomlVal: tomlStr(DefaultGitPushPolicy), expected: DefaultGitPushPolicy},
+	}
+
 	projectSpecialistsBackfillSpecs = []backfillKeySpec{
 		{key: "tailor_missing", tomlVal: tomlStr(DefaultSpecialistsTailorMissing), expected: DefaultSpecialistsTailorMissing},
 		{key: "storage", tomlVal: tomlStr(DefaultSpecialistsStorage), expected: DefaultSpecialistsStorage},
@@ -794,6 +798,11 @@ func copyWithoutKeys(m map[string]any, excludes ...string) map[string]any {
 // and [stewardkit.simplify] defaults and migrates LegacyDefaultSpecialistCatalog
 // to "" in project .stewardkit.toml text, validating the rewritten config in memory
 // before returning.
+//
+// Note: [stewardkit.git].push_policy is intentionally NOT backfilled into shared
+// .stewardkit.toml because writing it into .stewardkit.toml (shared) would shadow
+// personal ~/.config/stewardkit/config.toml (user) preferences under
+// profile -> user -> shared -> local precedence.
 func BackfillProjectConfigTOML(text, label string) (*BackfillResult, error) {
 	if label == "" {
 		label = ConfigFilename
@@ -839,8 +848,8 @@ func BackfillProjectConfigTOML(text, label string) (*BackfillResult, error) {
 	}, nil
 }
 
-// BackfillUserConfigTOML surgically backfills missing Global Mode
-// [stewardkit.specialists] (never repo-only storage/repo_dir) and
+// BackfillUserConfigTOML surgically backfills missing [stewardkit.git].push_policy,
+// Global Mode [stewardkit.specialists] (never repo-only storage/repo_dir), and
 // [stewardkit.simplify] defaults and migrates LegacyDefaultSpecialistCatalog to ""
 // in user config.toml text, validating the rewritten user config in memory before returning.
 func BackfillUserConfigTOML(text, label string) (*BackfillResult, error) {
@@ -856,6 +865,7 @@ func BackfillUserConfigTOML(text, label string) (*BackfillResult, error) {
 	}
 
 	targets := []tableBackfillTarget{
+		{tableName: "git", specs: userGitBackfillSpecs},
 		{tableName: "specialists", specs: userSpecialistsBackfillSpecs},
 		{tableName: "simplify", specs: simplifyBackfillSpecs(resolveBackfillProfile(origParsed))},
 	}

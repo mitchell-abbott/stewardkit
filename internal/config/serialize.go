@@ -278,6 +278,7 @@ type UserConfigInitOptions struct {
 // DefaultUserConfigInitOptions returns UserConfigInitOptions with StewardKit's standard defaults.
 func DefaultUserConfigInitOptions() UserConfigInitOptions {
 	defaultCatalog := DefaultSpecialistCatalog
+	defaultPushPolicy := DefaultGitPushPolicy
 	defaultTailorMissing := DefaultSpecialistsTailorMissing
 	defaultMinMatchScore := DefaultSpecialistsMinMatchScore
 	defaultTTLDays := DefaultSpecialistsTTLDays
@@ -288,6 +289,7 @@ func DefaultUserConfigInitOptions() UserConfigInitOptions {
 	return UserConfigInitOptions{
 		Profile:                       "standard",
 		RecommendedSpecialistCatalog:  &defaultCatalog,
+		PushPolicy:                    &defaultPushPolicy,
 		MinFreeDiskGB:                 5.0,
 		HasMinFreeDiskGB:              true,
 		DiskCheckPath:                 "",
@@ -446,17 +448,13 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		lines = append(lines, fmt.Sprintf("recommended_specialist_catalog = %s", tomlStr(catalog)))
 	}
 
-	if opts.DeliveryMode != nil || opts.PushPolicy != nil || opts.HasBlockedStagedGlobs {
-		lines = append(lines, "", "[stewardkit.git]")
-		if opts.DeliveryMode != nil {
-			lines = append(lines, fmt.Sprintf("delivery_mode = %s", tomlStr(gitChecked.DeliveryMode)))
-		}
-		if opts.PushPolicy != nil {
-			lines = append(lines, fmt.Sprintf("push_policy = %s", tomlStr(gitChecked.PushPolicy)))
-		}
-		if opts.HasBlockedStagedGlobs {
-			lines = append(lines, fmt.Sprintf("blocked_staged_globs = %s", tomlStrList(gitChecked.BlockedStagedGlobs)))
-		}
+	lines = append(lines, "", "[stewardkit.git]")
+	if opts.DeliveryMode != nil {
+		lines = append(lines, fmt.Sprintf("delivery_mode = %s", tomlStr(gitChecked.DeliveryMode)))
+	}
+	lines = append(lines, fmt.Sprintf("push_policy = %s", tomlStr(gitChecked.PushPolicy)))
+	if opts.HasBlockedStagedGlobs {
+		lines = append(lines, fmt.Sprintf("blocked_staged_globs = %s", tomlStrList(gitChecked.BlockedStagedGlobs)))
 	}
 
 	lines = append(lines,
