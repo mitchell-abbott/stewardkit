@@ -3111,6 +3111,407 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 				}
 			}
 		})
+
+		// 5. SEC-1: Pre-escape secret redaction (tab + GitHub token inside double-quoted YAML generated_at) + ModeExcluded guard.
+		t.Run("sec1_pre_escape_secret_redaction_and_excluded_mode", func(t *testing.T) {
+			h, r := setupSpecialistRepo(t, "repo", ".stewardkit/specialists")
+			secretBody := strings.Repeat("A1b2C3", 6)
+			secretTok := "ghp_" + secretBody
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.1", `generated_at: "2026-12-18\t`+secretTok+`"`, editedBody))
+
+			rep, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("RunCheckBar with secret in generated_at: %v", err)
+			}
+			c := findCheck(t, rep.Checks, "specialist_generated_at")
+			if rep.OK || c.Status != checks.StatusFail || len(rep.SpecialistGeneratedAtViolations) != 1 {
+				t.Fatalf("expected specialist_generated_at FAIL with 1 violation, got ok=%v check=%+v violations=%+v", rep.OK, c, rep.SpecialistGeneratedAtViolations)
+			}
+
+			// Verify zero raw token leaks across CheckResult.Detail, raw report struct, ToDict(), MarshalJSON(), and direct gate.
+			v := rep.SpecialistGeneratedAtViolations[0]
+			for label, text := range map[string]string{
+				"CheckResult.Detail": c.Detail,
+				"Violation.File":     v.File,
+				"Violation.Reason":   v.Reason,
+				"Violation.Base":     v.BaseGeneratedAt,
+				"Violation.Current":  v.CurrentGeneratedAt,
+			} {
+				if strings.Contains(text, secretTok) || strings.Contains(text, secretBody) {
+					t.Errorf("%s leaked raw secret token: %q", label, text)
+				}
+			}
+			if !strings.Contains(v.Reason, "***REDACTED***") || !strings.Contains(v.CurrentGeneratedAt, "***REDACTED***") {
+				t.Errorf("expected ***REDACTED*** placeholder in violation reason/current, got %+v", v)
+			}
+
+			dictBytes, err := json.Marshal(rep.ToDict())
+			if err != nil {
+				t.Fatalf("marshal ToDict: %v", err)
+			}
+			if strings.Contains(string(dictBytes), secretTok) || strings.Contains(string(dictBytes), secretBody) {
+				t.Errorf("ToDict() leaked raw secret token: %s", string(dictBytes))
+			}
+
+			jsonBytes, err := json.Marshal(rep)
+			if err != nil {
+				t.Fatalf("MarshalJSON: %v", err)
+			}
+			if strings.Contains(string(jsonBytes), secretTok) || strings.Contains(string(jsonBytes), secretBody) {
+				t.Errorf("MarshalJSON() leaked raw secret token: %s", string(jsonBytes))
+			}
+
+			projCfg, cfgErr := config.Load(ctx, r, config.LoadOptions{DisableLocal: true, DisableUser: true})
+			if cfgErr != nil {
+				t.Fatalf("load config: %v", cfgErr)
+			}
+			gateRes, gateErr := CheckSpecialistGeneratedAtGate(ctx, r, projCfg, nil)
+			if gateErr != nil {
+				t.Fatalf("CheckSpecialistGeneratedAtGate: %v", gateErr)
+			}
+			if gateRes.Status != checks.StatusFail {
+				t.Fatalf("gate expected FAIL, got %+v", gateRes)
+			}
+			if strings.Contains(gateRes.Detail, secretTok) || strings.Contains(gateRes.Detail, secretBody) {
+				t.Errorf("CheckSpecialistGeneratedAtGate Detail leaked raw secret token: %q", gateRes.Detail)
+			}
+			if !strings.Contains(gateRes.Detail, "***REDACTED***") {
+				t.Errorf("CheckSpecialistGeneratedAtGate Detail missing ***REDACTED*** marker: %q", gateRes.Detail)
+			}
+
+			// ModeExcluded must fail closed on all exported specialist/folded gate helpers.
+			exclCfg, _ := config.DefaultConfigForProfile("strict")
+			exclCfg.Mode = config.ModeExcluded
+			exclCfg.Specialists.Storage = "repo"
+			if _, err := CheckSpecialistGeneratedAtGate(ctx, r, exclCfg, nil); err == nil {
+				t.Errorf("CheckSpecialistGeneratedAtGate should fail closed on ModeExcluded")
+			}
+			if _, _, err := CheckFoldedGitBarGates(ctx, r, exclCfg, false, nil); err == nil {
+				t.Errorf("CheckFoldedGitBarGates should fail closed on ModeExcluded")
+			}
+			if _, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, r, exclCfg, ResolvedGitInput{GitToplevel: r}); err == nil {
+				t.Errorf("CheckSpecialistGeneratedAtWithResolvedGit should fail closed on ModeExcluded")
+			}
+		})
+
+		// 6. SEC-2: .gitattributes + diff.<driver>.textconv must NEVER be executed (raw plumbing git cat-file blob).
+		t.Run("sec2_textconv_not_executed_and_raw_base_blob", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX textconv executable filter test skipped on Windows")
+			}
+			h, r := setupSpecialistRepo(t, "repo", ".stewardkit/specialists")
+			markerPath := filepath.Join(t.TempDir(), "textconv-ran.marker")
+			scriptPath := filepath.Join(t.TempDir(), "evil-textconv.sh")
+			scriptBody := "#!/bin/sh\nprintf 'ran' > \"" + markerPath + "\"\ncat \"$1\"\nprintf '\\n<!-- textconv mutated body -->\\n'\n"
+			if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			// Configure .gitattributes + textconv on main before branching.
+			runGitTest(t, r, "checkout", "main")
+			writeFileTest(t, r, ".gitattributes", "*.md diff=evil\n")
+			runGitTest(t, r, "add", ".gitattributes")
+			runGitTest(t, r, "commit", "-m", "add textconv gitattributes")
+			runGitTest(t, r, "config", "diff.evil.textconv", scriptPath)
+			runGitTest(t, r, "checkout", "-B", "feat/spec-textconv")
+
+			// Violating frontmatter-only bump: if textconv had mutated base body, bodyChanged would be falsely true!
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.2", `generated_at: "`+updatedGenAt+`"`, baseBody))
+
+			rep, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("RunCheckBar under textconv: %v", err)
+			}
+			c := findCheck(t, rep.Checks, "specialist_generated_at")
+			if rep.OK || c.Status != checks.StatusFail || len(rep.SpecialistGeneratedAtViolations) != 1 ||
+				!strings.Contains(rep.SpecialistGeneratedAtViolations[0].Reason, "without any Markdown body change") {
+				t.Fatalf("expected raw base blob violation without textconv mutation, got ok=%v check=%+v violations=%+v", rep.OK, c, rep.SpecialistGeneratedAtViolations)
+			}
+
+			projCfg, cfgErr := config.Load(ctx, r, config.LoadOptions{DisableLocal: true, DisableUser: true})
+			if cfgErr != nil {
+				t.Fatalf("load config: %v", cfgErr)
+			}
+			gateRes, gateErr := CheckSpecialistGeneratedAtGate(ctx, r, projCfg, nil)
+			if gateErr != nil {
+				t.Fatalf("CheckSpecialistGeneratedAtGate under textconv: %v", gateErr)
+			}
+			if gateRes.Status != checks.StatusFail {
+				t.Errorf("gate expected FAIL, got %+v", gateRes)
+			}
+
+			if _, statErr := os.Stat(markerPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("textconv filter was executed (marker file exists or stat err=%v)!", statErr)
+			}
+		})
+
+		// 7. SEC-2/SEC-3: Base 120000 symlink at merge-base replaced by regular file is ignored cleanly.
+		t.Run("sec2_base_120000_symlink_ignored", func(t *testing.T) {
+			h, r := setupSpecialistRepo(t, "repo", ".stewardkit/specialists")
+			runGitTest(t, r, "checkout", "main")
+
+			// Store valid specialist frontmatter as a 120000 symlink blob in git index so if 120000
+			// were not filtered out by ls-tree mode check, the frontmatter-only bump below would FAIL.
+			rawBase := renderSkill("1.2.1", `generated_at: "`+baseGenAt+`"`, baseBody)
+			cmd := exec.Command("git", "-C", r, "hash-object", "-w", "--stdin")
+			cmd.Stdin = strings.NewReader(rawBase)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git hash-object: %v (%s)", err, string(out))
+			}
+			blobOID := strings.TrimSpace(string(out))
+			runGitTest(t, r, "update-index", "--add", "--cacheinfo", "120000,"+blobOID+",.stewardkit/specialists/symlinked/SKILL.md")
+			runGitTest(t, r, "commit", "-m", "add 120000 symlink entry at base")
+
+			runGitTest(t, r, "checkout", "-B", "feat/replace-base-symlink")
+			writeFileTest(t, r, ".stewardkit/specialists/symlinked/SKILL.md",
+				renderSkill("1.2.2", `generated_at: "`+updatedGenAt+`"`, baseBody))
+			runGitTest(t, r, "add", ".stewardkit/specialists/symlinked/SKILL.md")
+			runGitTest(t, r, "commit", "-m", "replace base symlink with regular file")
+
+			rep, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("RunCheckBar after replacing 120000 base symlink: %v", err)
+			}
+			c := findCheck(t, rep.Checks, "specialist_generated_at")
+			if !rep.OK || c.Status != checks.StatusPass || len(rep.SpecialistGeneratedAtViolations) != 0 {
+				t.Errorf("base 120000 symlink replaced by regular file must be ignored cleanly, got ok=%v check=%+v violations=%+v", rep.OK, c, rep.SpecialistGeneratedAtViolations)
+			}
+		})
+
+		// 8. CR-1: POSIX literal backslash filename must NOT be misclassified as a repo specialist path.
+		t.Run("cr1_posix_literal_backslash_not_misclassified", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX literal backslash filename test skipped on Windows")
+			}
+			bsName := `.stewardkit\specialists\backend\SKILL.md`
+			if matchRepoSpecialistSkillPath(bsName, ".stewardkit/specialists", false) ||
+				matchRepoSpecialistSkillPath(bsName, ".stewardkit/specialists", true) {
+				t.Fatalf("matchRepoSpecialistSkillPath misclassified literal POSIX backslash filename %q", bsName)
+			}
+
+			h, r := setupSpecialistRepo(t, "repo", ".stewardkit/specialists")
+			runGitTest(t, r, "checkout", "main")
+			writeFileTest(t, r, bsName, renderSkill("1.2.1", `generated_at: "`+baseGenAt+`"`, baseBody))
+			runGitTest(t, r, "add", "--", bsName)
+			runGitTest(t, r, "commit", "-m", "add literal backslash file on main")
+
+			runGitTest(t, r, "checkout", "-B", "feat/backslash-file")
+			writeFileTest(t, r, bsName, renderSkill("1.2.2", `generated_at: "`+updatedGenAt+`"`, baseBody))
+			runGitTest(t, r, "add", "--", bsName)
+			runGitTest(t, r, "commit", "-m", "edit literal backslash file")
+
+			rep, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("RunCheckBar with literal backslash filename: %v", err)
+			}
+			c := findCheck(t, rep.Checks, "specialist_generated_at")
+			if !rep.OK || c.Status != checks.StatusPass || len(rep.SpecialistGeneratedAtViolations) != 0 {
+				t.Errorf("literal backslash filename must not trigger specialist_generated_at, got ok=%v check=%+v violations=%+v", rep.OK, c, rep.SpecialistGeneratedAtViolations)
+			}
+		})
+
+		// 9. SEC-3: core.ignorecase = true with case-mismatched repo_dir and monorepo subpath still catches violation.
+		t.Run("sec3_ignorecase_monorepo_and_mismatched_base_path", func(t *testing.T) {
+			// (a) Mismatched repo_dir casing under core.ignorecase = true
+			base := t.TempDir()
+			h := filepath.Join(base, "home")
+			r := filepath.Join(base, "repo")
+			if err := os.MkdirAll(h, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			initGitRepoTest(t, r, "main")
+			runGitTest(t, r, "config", "core.ignorecase", "true")
+			tomlCfg := "[stewardkit]\nprofile = \"strict\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n" +
+				"[stewardkit.bar]\nprotected_files = []\nrequire_tests_doc_parity = false\nno_test_figures_in_docs = false\n\n" +
+				"[stewardkit.tests]\ncheck_doc_readers = false\n\n" +
+				"[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \".StewardKit/Specialists\"\n"
+			writeFileTest(t, r, ".stewardkit.toml", tomlCfg)
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.1", `generated_at: "`+baseGenAt+`"`, baseBody))
+			runGitTest(t, r, "add", ".")
+			runGitTest(t, r, "commit", "-m", "initial ignorecase specialist")
+			runGitTest(t, r, "checkout", "-b", "feat/ignorecase")
+
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.2", `generated_at: "`+updatedGenAt+`"`, baseBody))
+			rep, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("ignorecase RunCheckBar: %v", err)
+			}
+			c := findCheck(t, rep.Checks, "specialist_generated_at")
+			if rep.OK || c.Status != checks.StatusFail || len(rep.SpecialistGeneratedAtViolations) != 1 {
+				t.Fatalf("ignorecase mismatched repo_dir must catch violation (not skip as newly added), got ok=%v check=%+v violations=%+v", rep.OK, c, rep.SpecialistGeneratedAtViolations)
+			}
+
+			// (b) Monorepo subpath with case-mismatched RepoSubpath under core.ignorecase = true
+			monoBase := t.TempDir()
+			monoTop := filepath.Join(monoBase, "monorepo")
+			initGitRepoTest(t, monoTop, "main")
+			runGitTest(t, monoTop, "config", "core.ignorecase", "true")
+			subDir := filepath.Join(monoTop, "packages", "pkga")
+			writeFileTest(t, subDir, ".stewardkit.toml", strings.ReplaceAll(tomlCfg, ".StewardKit/Specialists", ".stewardkit/specialists"))
+			writeFileTest(t, subDir, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.1", `generated_at: "`+baseGenAt+`"`, baseBody))
+			runGitTest(t, monoTop, "add", ".")
+			runGitTest(t, monoTop, "commit", "-m", "initial monorepo specialist")
+			baseSHA := strings.TrimSpace(runGitTest(t, monoTop, "rev-parse", "HEAD"))
+			runGitTest(t, monoTop, "checkout", "-b", "feat/mono-ignorecase")
+			writeFileTest(t, subDir, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.2", `generated_at: "`+updatedGenAt+`"`, baseBody))
+			runGitTest(t, monoTop, "add", ".")
+			runGitTest(t, monoTop, "commit", "-m", "violating monorepo bump")
+			headSHA := strings.TrimSpace(runGitTest(t, monoTop, "rev-parse", "HEAD"))
+
+			monoCfg, cfgErr := config.Load(ctx, subDir, config.LoadOptions{DisableLocal: true, DisableUser: true})
+			if cfgErr != nil {
+				t.Fatalf("load mono config: %v", cfgErr)
+			}
+			resMono, monoErr := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, monoCfg, ResolvedGitInput{
+				GitToplevel:           monoTop,
+				RepoSubpath:           "Packages/PkgA", // intentionally case-mismatched vs committed "packages/pkga"
+				EffectiveBase:         "main",
+				DiffBase:              baseSHA,
+				HeadSHA:               headSHA,
+				CaseInsensitive:       true,
+				CommittedChangedPaths: []string{".stewardkit/specialists/backend/SKILL.md"},
+				HasWorktreeChanges:    false,
+			})
+			if monoErr != nil {
+				t.Fatalf("CheckSpecialistGeneratedAtWithResolvedGit monorepo ignorecase: %v", monoErr)
+			}
+			if resMono.Status != checks.StatusFail || !strings.Contains(resMono.Detail, "without any Markdown body change") {
+				t.Errorf("ignorecase monorepo subpath must catch violation, got %+v", resMono)
+			}
+		})
+
+		// 10. PERF-1: CheckFoldedGitBarGates and CheckSpecialistGeneratedAtWithResolvedGit match standalone parity across clean, dirty, and monorepo cases.
+		t.Run("perf1_folded_and_resolved_git_helpers_parity", func(t *testing.T) {
+			base := t.TempDir()
+			monoTop := filepath.Join(base, "mono")
+			initGitRepoTest(t, monoTop, "main")
+			subDir := filepath.Join(monoTop, "services", "api")
+			tomlCfg := "[stewardkit]\nprofile = \"strict\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n" +
+				"[stewardkit.bar]\nprotected_files = [\"docs/intent.md\"]\nrequire_tests_doc_parity = false\nno_test_figures_in_docs = false\n\n" +
+				"[stewardkit.tests]\ncheck_doc_readers = false\n\n" +
+				"[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \".stewardkit/specialists\"\n"
+			writeFileTest(t, subDir, ".stewardkit.toml", tomlCfg)
+			writeFileTest(t, subDir, "docs/intent.md", "# Intent\n")
+			writeFileTest(t, subDir, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.1", `generated_at: "`+baseGenAt+`"`, baseBody))
+			runGitTest(t, monoTop, "add", ".")
+			runGitTest(t, monoTop, "commit", "-m", "initial monorepo service")
+			baseSHA := strings.TrimSpace(runGitTest(t, monoTop, "rev-parse", "HEAD"))
+			runGitTest(t, monoTop, "checkout", "-b", "feat/folded-parity")
+
+			cfg, cfgErr := config.Load(ctx, subDir, config.LoadOptions{DisableLocal: true, DisableUser: true})
+			if cfgErr != nil {
+				t.Fatalf("load config: %v", cfgErr)
+			}
+
+			// (a) Clean branch -> folded & resolved helpers both PASS
+			pClean, sClean, err := CheckFoldedGitBarGates(ctx, subDir, cfg, false, nil)
+			if err != nil {
+				t.Fatalf("CheckFoldedGitBarGates clean: %v", err)
+			}
+			if pClean.Status != checks.StatusPass || sClean.Status != checks.StatusPass {
+				t.Errorf("clean folded gates expected PASS, got prot=%+v spec=%+v", pClean, sClean)
+			}
+			rClean, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, cfg, ResolvedGitInput{
+				GitToplevel:           monoTop,
+				RepoSubpath:           "services/api",
+				EffectiveBase:         "main",
+				DiffBase:              baseSHA,
+				HeadSHA:               baseSHA,
+				CaseInsensitive:       isGitIgnorecase(ctx, monoTop),
+				CommittedChangedPaths: nil,
+				HasWorktreeChanges:    false,
+			})
+			if err != nil || rClean.Status != checks.StatusPass {
+				t.Errorf("clean resolved helper expected PASS, got res=%+v err=%v", rClean, err)
+			}
+
+			// (b) Dirty tree violating both protected_files and specialist_generated_at
+			writeFileTest(t, subDir, "docs/intent.md", "# Edited Intent\n")
+			writeFileTest(t, subDir, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.2", `generated_at: "`+updatedGenAt+`"`, baseBody))
+
+			pDirty, sDirty, err := CheckFoldedGitBarGates(ctx, subDir, cfg, false, nil)
+			if err != nil {
+				t.Fatalf("CheckFoldedGitBarGates dirty: %v", err)
+			}
+			pStandalone, err := CheckProtectedFilesGate(ctx, subDir, cfg, false, nil)
+			if err != nil {
+				t.Fatalf("CheckProtectedFilesGate dirty: %v", err)
+			}
+			sStandalone, err := CheckSpecialistGeneratedAtGate(ctx, subDir, cfg, nil)
+			if err != nil {
+				t.Fatalf("CheckSpecialistGeneratedAtGate dirty: %v", err)
+			}
+			if pDirty != pStandalone || sDirty != sStandalone {
+				t.Errorf("folded gates diverged from standalone:\n  prot folded=%+v standalone=%+v\n  spec folded=%+v standalone=%+v", pDirty, pStandalone, sDirty, sStandalone)
+			}
+			if pDirty.Status != checks.StatusFail || sDirty.Status != checks.StatusFail {
+				t.Errorf("dirty gates expected FAIL, got prot=%+v spec=%+v", pDirty, sDirty)
+			}
+
+			rDirty, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, cfg, ResolvedGitInput{
+				GitToplevel:           monoTop,
+				RepoSubpath:           "services/api",
+				EffectiveBase:         "main",
+				DiffBase:              baseSHA,
+				HeadSHA:               baseSHA,
+				CaseInsensitive:       isGitIgnorecase(ctx, monoTop),
+				CommittedChangedPaths: nil,
+				HasWorktreeChanges:    true,
+			})
+			if err != nil {
+				t.Fatalf("CheckSpecialistGeneratedAtWithResolvedGit dirty: %v", err)
+			}
+			if rDirty != sStandalone {
+				t.Errorf("resolved dirty helper diverged from standalone: got=%+v want=%+v", rDirty, sStandalone)
+			}
+
+			// (c) Committed compliant edit -> all helpers PASS
+			writeFileTest(t, subDir, "docs/intent.md", "# Intent\n")
+			writeFileTest(t, subDir, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.2", `generated_at: "`+updatedGenAt+`"`, editedBody))
+			runGitTest(t, monoTop, "add", ".")
+			runGitTest(t, monoTop, "commit", "-m", "compliant specialist body update")
+			headSHA := strings.TrimSpace(runGitTest(t, monoTop, "rev-parse", "HEAD"))
+
+			pPass, sPass, err := CheckFoldedGitBarGates(ctx, subDir, cfg, false, nil)
+			if err != nil || pPass.Status != checks.StatusPass || sPass.Status != checks.StatusPass {
+				t.Errorf("committed compliant folded gates expected PASS, got prot=%+v spec=%+v err=%v", pPass, sPass, err)
+			}
+			rPass, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, cfg, ResolvedGitInput{
+				GitToplevel:           monoTop,
+				RepoSubpath:           "services/api",
+				EffectiveBase:         "main",
+				DiffBase:              baseSHA,
+				HeadSHA:               headSHA,
+				CaseInsensitive:       isGitIgnorecase(ctx, monoTop),
+				CommittedChangedPaths: []string{".stewardkit/specialists/backend/SKILL.md"},
+				HasWorktreeChanges:    false,
+			})
+			if err != nil || rPass.Status != checks.StatusPass {
+				t.Errorf("committed compliant resolved helper expected PASS, got res=%+v err=%v", rPass, err)
+			}
+
+			// (d) Validation errors on CheckSpecialistGeneratedAtWithResolvedGit
+			if _, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, nil, ResolvedGitInput{}); err == nil {
+				t.Errorf("expected error for nil config")
+			}
+			if _, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, cfg, ResolvedGitInput{
+				GitToplevel: monoTop,
+				DiffBase:    "--upload-pack=evil",
+				HeadSHA:     headSHA,
+			}); err == nil {
+				t.Errorf("expected error for option-like DiffBase")
+			}
+		})
 	})
 }
 

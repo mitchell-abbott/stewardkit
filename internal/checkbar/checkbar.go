@@ -1421,9 +1421,15 @@ func resolveGitCheckContext(
 		}, nil
 	}
 
+	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
+
 	scope := "."
 	if repoSubpath != "" {
-		scope = ":(literal)" + repoSubpath
+		if caseInsensitive {
+			scope = ":(icase,literal)" + repoSubpath
+		} else {
+			scope = ":(literal)" + repoSubpath
+		}
 	}
 
 	rawBase := cfg.Git.DefaultBranch
@@ -1482,8 +1488,6 @@ func resolveGitCheckContext(
 			}
 		}
 	}
-
-	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
 
 	statusRes, statusErr := gitutil.RunGit(
 		ctx,
@@ -1652,7 +1656,14 @@ func matchRepoSpecialistSkillPath(relPath, repoDir string, caseInsensitive bool)
 	if repoDir == "" {
 		return false
 	}
-	norm := strings.ReplaceAll(relPath, "\\", "/")
+	return matchRepoSpecialistSkillPathSegs(relPath, strings.Split(repoDir, "/"), caseInsensitive)
+}
+
+func matchRepoSpecialistSkillPathSegs(relPath string, dirSegs []string, caseInsensitive bool) bool {
+	if len(dirSegs) == 0 {
+		return false
+	}
+	norm := relPath
 	for strings.HasPrefix(norm, "./") {
 		norm = norm[2:]
 	}
@@ -1661,7 +1672,6 @@ func matchRepoSpecialistSkillPath(relPath, repoDir string, caseInsensitive bool)
 		return false
 	}
 
-	dirSegs := strings.Split(repoDir, "/")
 	pathSegs := strings.Split(norm, "/")
 	if len(pathSegs) != len(dirSegs)+2 {
 		return false
@@ -1832,6 +1842,531 @@ func parseSpecialistFrontmatterAndBody(raw string) (genAt, body string, ok bool)
 	return genAt, body, true
 }
 
+type baseSpecialistBlob struct {
+	oid  string
+	size int64
+}
+
+type baseSpecialistEntry struct {
+	rel  string
+	blob baseSpecialistBlob
+}
+
+type baseSpecialistIndex struct {
+	exact map[string]baseSpecialistBlob
+	fold  map[string]baseSpecialistBlob
+	order []baseSpecialistEntry
+}
+
+func (idx *baseSpecialistIndex) add(rel string, blob baseSpecialistBlob, caseInsensitive bool) {
+	if _, exists := idx.exact[rel]; !exists {
+		idx.exact[rel] = blob
+		idx.order = append(idx.order, baseSpecialistEntry{rel: rel, blob: blob})
+	}
+	if caseInsensitive {
+		lower := strings.ToLower(rel)
+		if _, exists := idx.fold[lower]; !exists {
+			idx.fold[lower] = blob
+		}
+	}
+}
+
+func (idx *baseSpecialistIndex) lookup(rel string, caseInsensitive bool) (baseSpecialistBlob, bool) {
+	if blob, ok := idx.exact[rel]; ok {
+		return blob, true
+	}
+	if !caseInsensitive {
+		return baseSpecialistBlob{}, false
+	}
+	if blob, ok := idx.fold[strings.ToLower(rel)]; ok {
+		return blob, true
+	}
+	for _, ent := range idx.order {
+		if strings.EqualFold(ent.rel, rel) {
+			return ent.blob, true
+		}
+	}
+	return baseSpecialistBlob{}, false
+}
+
+func parseLsTreeBlobEntries(raw string, emit func(gitPath string, blob baseSpecialistBlob)) {
+	if raw == "" {
+		return
+	}
+	for _, rec := range strings.Split(raw, "\x00") {
+		if rec == "" {
+			continue
+		}
+		meta, gitPath, ok := strings.Cut(rec, "\t")
+		if !ok || gitPath == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 4 {
+			continue
+		}
+		mode, objType, oid, sizeStr := fields[0], fields[1], fields[2], fields[3]
+		if (mode != "100644" && mode != "100755") || objType != "blob" {
+			continue
+		}
+		if !oidHexRE.MatchString(oid) {
+			continue
+		}
+		size, err := strconv.ParseInt(sizeStr, 10, 64)
+		if err != nil || size < 0 {
+			continue
+		}
+		emit(gitPath, baseSpecialistBlob{oid: oid, size: size})
+	}
+}
+
+func parseLsTreeSubtrees(raw string, targetSeg string) []struct {
+	name string
+	oid  string
+} {
+	if raw == "" {
+		return nil
+	}
+	var out []struct {
+		name string
+		oid  string
+	}
+	for _, rec := range strings.Split(raw, "\x00") {
+		if rec == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(rec, "\t")
+		if !ok || name == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 {
+			continue
+		}
+		mode, objType, oid := fields[0], fields[1], fields[2]
+		if mode != "040000" || objType != "tree" || !oidHexRE.MatchString(oid) {
+			continue
+		}
+		if strings.EqualFold(name, targetSeg) {
+			out = append(out, struct {
+				name string
+				oid  string
+			}{name: name, oid: oid})
+		}
+	}
+	return out
+}
+
+type specialistDiskEntry struct {
+	relPath string
+	content string
+	readErr error
+}
+
+func loadBaseSpecialistBlobs(
+	ctx context.Context,
+	gitToplevel string,
+	effectiveBase string,
+	diffBase string,
+	repoSubpath string,
+	repoDir string,
+	dirSegs []string,
+	caseInsensitive bool,
+	diskEntries []specialistDiskEntry,
+) (*baseSpecialistIndex, error) {
+	idx := &baseSpecialistIndex{
+		exact: make(map[string]baseSpecialistBlob),
+		fold:  make(map[string]baseSpecialistBlob),
+	}
+
+	gitRepoDir := repoDir
+	if repoSubpath != "" {
+		gitRepoDir = repoSubpath + "/" + repoDir
+	}
+
+	lsRes, lsErr := gitutil.RunGit(
+		ctx,
+		gitToplevel,
+		"-c", "core.quotepath=false",
+		"ls-tree",
+		"-r",
+		"-l",
+		"-z",
+		diffBase,
+		"--",
+		":(literal)"+gitRepoDir,
+	)
+	if lsErr != nil {
+		safeBase := PythonReprString(prescreens.RedactSecretsInText(effectiveBase))
+		if ctx.Err() != nil {
+			return nil, &CheckBarError{
+				Msg: fmt.Sprintf("git ls-tree aborted while checking base specialists at %s: %s", safeBase, prescreens.RedactSecretsInText(ctx.Err().Error())),
+				Err: ctx.Err(),
+			}
+		}
+		return nil, &CheckBarError{
+			Msg: fmt.Sprintf("unable to list base specialist tree at %s: %s", safeBase, prescreens.FormatGitErrDetail(lsErr, lsRes.Stderr)),
+			Err: lsErr,
+		}
+	}
+
+	parseLsTreeBlobEntries(lsRes.Stdout, func(gitPath string, blob baseSpecialistBlob) {
+		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		if !inside || rel == "" || rel == "." {
+			return
+		}
+		if !matchRepoSpecialistSkillPathSegs(rel, dirSegs, caseInsensitive) {
+			return
+		}
+		idx.add(rel, blob, caseInsensitive)
+	})
+
+	if !caseInsensitive {
+		return idx, nil
+	}
+
+	// git ls-tree does not support :(icase) pathspec magic and matches :(literal)
+	// case-sensitively even when core.ignorecase = true. If any modified on-disk
+	// specialist was not found under the exact-cased gitRepoDir prefix (e.g. a
+	// case-mismatched monorepo subpath or repo_dir), resolve matching tree OIDs
+	// segment-by-segment using case-folding and list any non-exact subtrees.
+	hasUnmatched := false
+	for _, item := range diskEntries {
+		if _, found := idx.lookup(item.relPath, true); !found {
+			hasUnmatched = true
+			break
+		}
+	}
+	if !hasUnmatched {
+		return idx, nil
+	}
+
+	type treeNode struct {
+		oid        string
+		exactMatch bool
+	}
+	const maxCaseFoldTreeFanout = 16
+	curTrees := []treeNode{{oid: diffBase, exactMatch: true}}
+	gitDirSegs := strings.Split(gitRepoDir, "/")
+	for _, seg := range gitDirSegs {
+		if seg == "" {
+			continue
+		}
+		var nextTrees []treeNode
+		seenOID := make(map[string]bool)
+		for _, node := range curTrees {
+			tRes, tErr := gitutil.RunGit(
+				ctx,
+				gitToplevel,
+				"-c", "core.quotepath=false",
+				"ls-tree",
+				"-z",
+				node.oid,
+			)
+			if tErr != nil {
+				safeBase := PythonReprString(prescreens.RedactSecretsInText(effectiveBase))
+				if ctx.Err() != nil {
+					return nil, &CheckBarError{
+						Msg: fmt.Sprintf("git ls-tree aborted while traversing base specialist path at %s: %s", safeBase, prescreens.RedactSecretsInText(ctx.Err().Error())),
+						Err: ctx.Err(),
+					}
+				}
+				return nil, &CheckBarError{
+					Msg: fmt.Sprintf("unable to traverse base specialist tree at %s: %s", safeBase, prescreens.FormatGitErrDetail(tErr, tRes.Stderr)),
+					Err: tErr,
+				}
+			}
+			for _, child := range parseLsTreeSubtrees(tRes.Stdout, seg) {
+				if seenOID[child.oid] {
+					continue
+				}
+				seenOID[child.oid] = true
+				nextTrees = append(nextTrees, treeNode{
+					oid:        child.oid,
+					exactMatch: node.exactMatch && child.name == seg,
+				})
+				if len(nextTrees) >= maxCaseFoldTreeFanout {
+					break
+				}
+			}
+			if len(nextTrees) >= maxCaseFoldTreeFanout {
+				break
+			}
+		}
+		curTrees = nextTrees
+		if len(curTrees) == 0 {
+			break
+		}
+	}
+
+	for _, leaf := range curTrees {
+		if leaf.exactMatch {
+			// Exact-cased subtree was already listed by the initial ls-tree call.
+			continue
+		}
+		subRes, subErr := gitutil.RunGit(
+			ctx,
+			gitToplevel,
+			"-c", "core.quotepath=false",
+			"ls-tree",
+			"-r",
+			"-l",
+			"-z",
+			leaf.oid,
+		)
+		if subErr != nil {
+			safeBase := PythonReprString(prescreens.RedactSecretsInText(effectiveBase))
+			if ctx.Err() != nil {
+				return nil, &CheckBarError{
+					Msg: fmt.Sprintf("git ls-tree aborted while listing base specialists at %s: %s", safeBase, prescreens.RedactSecretsInText(ctx.Err().Error())),
+					Err: ctx.Err(),
+				}
+			}
+			return nil, &CheckBarError{
+				Msg: fmt.Sprintf("unable to list base specialist tree at %s: %s", safeBase, prescreens.FormatGitErrDetail(subErr, subRes.Stderr)),
+				Err: subErr,
+			}
+		}
+		parseLsTreeBlobEntries(subRes.Stdout, func(subPath string, blob baseSpecialistBlob) {
+			rel := repoDir + "/" + subPath
+			if !matchRepoSpecialistSkillPathSegs(rel, dirSegs, true) {
+				return
+			}
+			idx.add(rel, blob, true)
+		})
+	}
+
+	return idx, nil
+}
+
+func evaluateSpecialistGeneratedAt(
+	ctx context.Context,
+	root string,
+	gitToplevel string,
+	repoSubpath string,
+	effectiveBase string,
+	diffBase string,
+	caseInsensitive bool,
+	repoDir string,
+	changedPaths map[string]bool,
+) (checks.CheckResult, []SpecialistGeneratedAtViolation, error) {
+	dirSegs := strings.Split(repoDir, "/")
+	matchedSet := make(map[string]bool)
+	matchedPaths := make([]string, 0)
+	for rel := range changedPaths {
+		norm := rel
+		for strings.HasPrefix(norm, "./") {
+			norm = norm[2:]
+		}
+		norm = strings.Trim(norm, "/")
+		if norm == "" || matchedSet[norm] {
+			continue
+		}
+		if matchRepoSpecialistSkillPathSegs(norm, dirSegs, caseInsensitive) {
+			matchedSet[norm] = true
+			matchedPaths = append(matchedPaths, norm)
+		}
+	}
+	sort.Strings(matchedPaths)
+
+	if len(matchedPaths) == 0 {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "no existing repo specialists modified",
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+
+	// Open a single os.Root handle and read matched current files FIRST so
+	// deleted specialists (os.ErrNotExist) are skipped with 0 extra git spawns.
+	rootHandle, openErr := os.OpenRoot(root)
+	if openErr != nil {
+		return checks.CheckResult{}, nil, &CheckBarError{
+			Msg: fmt.Sprintf(
+				"unable to open repository root %s: %s",
+				prescreens.RedactSecretsInText(root),
+				prescreens.RedactSecretsInText(openErr.Error()),
+			),
+			Err: openErr,
+		}
+	}
+	defer rootHandle.Close()
+
+	diskEntries := make([]specialistDiskEntry, 0, len(matchedPaths))
+	for _, relPath := range matchedPaths {
+		content, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relPath, relPath, maxSpecialistSkillBytes)
+		if readErr != nil && errors.Is(readErr, os.ErrNotExist) {
+			continue
+		}
+		diskEntries = append(diskEntries, specialistDiskEntry{
+			relPath: relPath,
+			content: content,
+			readErr: readErr,
+		})
+	}
+	if len(diskEntries) == 0 {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "no existing repo specialists modified",
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+
+	baseIndex, lsErr := loadBaseSpecialistBlobs(
+		ctx,
+		gitToplevel,
+		effectiveBase,
+		diffBase,
+		repoSubpath,
+		repoDir,
+		dirSegs,
+		caseInsensitive,
+		diskEntries,
+	)
+	if lsErr != nil {
+		return checks.CheckResult{}, nil, lsErr
+	}
+
+	violations := make([]SpecialistGeneratedAtViolation, 0)
+	checkedExisting := 0
+
+	for _, item := range diskEntries {
+		baseBlob, existsAtBase := baseIndex.lookup(item.relPath, caseInsensitive)
+		if !existsAtBase {
+			// Newly added specialist (or non-regular entry such as 120000 symlink at base).
+			continue
+		}
+
+		safeFile := prescreens.RedactSecretsInText(item.relPath)
+
+		if item.readErr != nil {
+			reason := fmt.Sprintf("unable to read modified specialist safely: %s", prescreens.RedactSecretsInText(item.readErr.Error()))
+			if errors.Is(item.readErr, fsutil.ErrSymlinkOrJunction) {
+				reason = "modified specialist is a symlink or junction (refused for containment safety)"
+			}
+			violations = append(violations, SpecialistGeneratedAtViolation{
+				File:   safeFile,
+				Reason: reason,
+			})
+			continue
+		}
+
+		if baseBlob.size > maxSpecialistSkillBytes {
+			violations = append(violations, SpecialistGeneratedAtViolation{
+				File:   safeFile,
+				Reason: fmt.Sprintf("base specialist exceeds %d-byte safety read limit", maxSpecialistSkillBytes),
+			})
+			continue
+		}
+
+		// Read raw base blob via plumbing `git cat-file blob <oid>` (immune to
+		// .gitattributes textconv, ext-diff, and color filters) bounded to 1 MiB.
+		catRes, catErr := gitutil.RunGitWithLimits(
+			ctx,
+			gitToplevel,
+			maxSpecialistSkillBytes,
+			gitutil.DefaultMaxStderrBytes,
+			"cat-file",
+			"blob",
+			baseBlob.oid,
+		)
+		if catErr != nil {
+			if ctx.Err() != nil {
+				return checks.CheckResult{}, nil, &CheckBarError{
+					Msg: fmt.Sprintf("git cat-file aborted while reading %s: %s", safeFile, prescreens.RedactSecretsInText(ctx.Err().Error())),
+					Err: ctx.Err(),
+				}
+			}
+			if errors.Is(catErr, gitutil.ErrOutputTooLarge) {
+				violations = append(violations, SpecialistGeneratedAtViolation{
+					File:   safeFile,
+					Reason: fmt.Sprintf("base specialist exceeds %d-byte safety read limit", maxSpecialistSkillBytes),
+				})
+				continue
+			}
+			return checks.CheckResult{}, nil, &CheckBarError{
+				Msg: fmt.Sprintf("unable to read base specialist %s: %s", safeFile, prescreens.FormatGitErrDetail(catErr, catRes.Stderr)),
+				Err: catErr,
+			}
+		}
+
+		baseGenAt, baseBody, baseOK := parseSpecialistFrontmatterAndBody(catRes.Stdout)
+		if !baseOK {
+			// Base is not an existing valid tailored specialist with frontmatter generated_at; skip cleanly.
+			continue
+		}
+		checkedExisting++
+
+		safeBaseGenAt := prescreens.RedactSecretsInText(baseGenAt)
+
+		curGenAt, curBody, curOK := parseSpecialistFrontmatterAndBody(item.content)
+		if !curOK {
+			violations = append(violations, SpecialistGeneratedAtViolation{
+				File:            safeFile,
+				Reason:          "modified specialist is missing valid YAML frontmatter 'generated_at'",
+				BaseGeneratedAt: safeBaseGenAt,
+			})
+			continue
+		}
+
+		safeCurGenAt := prescreens.RedactSecretsInText(curGenAt)
+		bodyChanged := curBody != baseBody
+		genAtChanged := curGenAt != baseGenAt
+
+		switch {
+		case !bodyChanged && genAtChanged:
+			violations = append(violations, SpecialistGeneratedAtViolation{
+				File:               safeFile,
+				Reason:             "frontmatter 'generated_at' changed without any Markdown body change (generated_at is strictly for specialist body updates)",
+				BaseGeneratedAt:    safeBaseGenAt,
+				CurrentGeneratedAt: safeCurGenAt,
+			})
+		case bodyChanged && !genAtChanged:
+			violations = append(violations, SpecialistGeneratedAtViolation{
+				File:               safeFile,
+				Reason:             "Markdown body changed without updating frontmatter 'generated_at' (generated_at is strictly for specialist body updates)",
+				BaseGeneratedAt:    safeBaseGenAt,
+				CurrentGeneratedAt: safeCurGenAt,
+			})
+		case bodyChanged && genAtChanged:
+			if _, parseErr := time.Parse(time.RFC3339, curGenAt); parseErr != nil {
+				violations = append(violations, SpecialistGeneratedAtViolation{
+					File:               safeFile,
+					Reason:             fmt.Sprintf("modified specialist has invalid RFC3339 frontmatter 'generated_at' (%q)", prescreens.TruncateExcerptRunes(safeCurGenAt, 128)),
+					BaseGeneratedAt:    safeBaseGenAt,
+					CurrentGeneratedAt: safeCurGenAt,
+				})
+			}
+		}
+	}
+
+	if len(violations) > 0 {
+		first := violations[0]
+		detail := prescreens.RedactSecretsInText(fmt.Sprintf(
+			"%d specialist generated_at violation(s) (e.g., %s: %s)",
+			len(violations), first.File, first.Reason,
+		))
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusFail,
+			Detail: detail,
+		}, violations, nil
+	}
+
+	if checkedExisting == 0 {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "no existing repo specialists modified",
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+	return checks.CheckResult{
+		Name:   "specialist_generated_at",
+		Status: checks.StatusPass,
+		Detail: "0 specialist generated_at violations",
+	}, []SpecialistGeneratedAtViolation{}, nil
+}
+
 func checkSpecialistGeneratedAt(
 	ctx context.Context,
 	root string,
@@ -1882,7 +2417,11 @@ func checkSpecialistGeneratedAt(
 	}
 	if gctx.toplevelResolveErr != nil {
 		return checks.CheckResult{}, nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to resolve git worktree for %s: %v", root, gctx.toplevelResolveErr),
+			Msg: fmt.Sprintf(
+				"unable to resolve git worktree for %s: %s",
+				prescreens.RedactSecretsInText(root),
+				prescreens.RedactSecretsInText(gctx.toplevelResolveErr.Error()),
+			),
 			Err: gctx.toplevelResolveErr,
 		}
 	}
@@ -1897,7 +2436,7 @@ func checkSpecialistGeneratedAt(
 		return checks.CheckResult{
 			Name:   "specialist_generated_at",
 			Status: checks.StatusPass,
-			Detail: fmt.Sprintf("skipped (base ref %s not found)", PythonReprString(gctx.effectiveBase)),
+			Detail: fmt.Sprintf("skipped (base ref %s not found)", PythonReprString(prescreens.RedactSecretsInText(gctx.effectiveBase))),
 		}, []SpecialistGeneratedAtViolation{}, nil
 	}
 
@@ -1923,168 +2462,17 @@ func checkSpecialistGeneratedAt(
 		changedPaths[rel] = true
 	}
 
-	matchedPaths := make([]string, 0)
-	for rel := range changedPaths {
-		if matchRepoSpecialistSkillPath(rel, repoDir, gctx.caseInsensitive) {
-			matchedPaths = append(matchedPaths, rel)
-		}
-	}
-	sort.Strings(matchedPaths)
-
-	if len(matchedPaths) == 0 {
-		return checks.CheckResult{
-			Name:   "specialist_generated_at",
-			Status: checks.StatusPass,
-			Detail: "no existing repo specialists modified",
-		}, []SpecialistGeneratedAtViolation{}, nil
-	}
-
-	violations := make([]SpecialistGeneratedAtViolation, 0)
-	checkedExisting := 0
-
-	for _, relPath := range matchedPaths {
-		gitPath := relPath
-		if gctx.repoSubpath != "" {
-			gitPath = gctx.repoSubpath + "/" + relPath
-		}
-		baseSpec := gctx.diffBase + ":" + gitPath
-
-		// Skip newly added specialists (absent at merge-base).
-		catRes, catErr := gitutil.RunGitWithLimits(ctx, gctx.gitToplevel, 4096, 4096, "cat-file", "-e", baseSpec)
-		if catErr != nil {
-			if ctx.Err() != nil {
-				return checks.CheckResult{}, nil, &CheckBarError{
-					Msg: fmt.Sprintf("git cat-file aborted while checking %s: %v", relPath, ctx.Err()),
-					Err: ctx.Err(),
-				}
-			}
-			if catRes.ExitCode == -1 {
-				return checks.CheckResult{}, nil, &CheckBarError{
-					Msg: fmt.Sprintf("unable to check base specialist %s: %s", relPath, prescreens.FormatGitErrDetail(catErr, catRes.Stderr)),
-					Err: catErr,
-				}
-			}
-			continue
-		}
-
-		// Read current file inside os.Root (skip deleted specialists; fail closed on symlinks/unreadable).
-		currentContent, readErr := fsutil.ReadRegularUTF8InRoot(root, relPath, maxSpecialistSkillBytes)
-		if readErr != nil {
-			if errors.Is(readErr, os.ErrNotExist) {
-				continue
-			}
-			reason := fmt.Sprintf("unable to read modified specialist safely: %s", prescreens.RedactSecretsInText(readErr.Error()))
-			if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) {
-				reason = "modified specialist is a symlink or junction (refused for containment safety)"
-			}
-			violations = append(violations, SpecialistGeneratedAtViolation{
-				File:   relPath,
-				Reason: reason,
-			})
-			continue
-		}
-
-		// Read base file at merge-base (bounded to 1 MiB).
-		showRes, showErr := gitutil.RunGitWithLimits(
-			ctx,
-			gctx.gitToplevel,
-			maxSpecialistSkillBytes,
-			gitutil.DefaultMaxStderrBytes,
-			"show",
-			baseSpec,
-		)
-		if showErr != nil {
-			if ctx.Err() != nil {
-				return checks.CheckResult{}, nil, &CheckBarError{
-					Msg: fmt.Sprintf("git show aborted while reading %s: %v", relPath, ctx.Err()),
-					Err: ctx.Err(),
-				}
-			}
-			if errors.Is(showErr, gitutil.ErrOutputTooLarge) {
-				violations = append(violations, SpecialistGeneratedAtViolation{
-					File:   relPath,
-					Reason: fmt.Sprintf("base specialist exceeds %d-byte safety read limit", maxSpecialistSkillBytes),
-				})
-				continue
-			}
-			return checks.CheckResult{}, nil, &CheckBarError{
-				Msg: fmt.Sprintf("unable to read base specialist %s: %s", relPath, prescreens.FormatGitErrDetail(showErr, showRes.Stderr)),
-				Err: showErr,
-			}
-		}
-
-		baseGenAt, baseBody, baseOK := parseSpecialistFrontmatterAndBody(showRes.Stdout)
-		if !baseOK {
-			// Base is not an existing valid tailored specialist with frontmatter generated_at; skip cleanly.
-			continue
-		}
-		checkedExisting++
-
-		curGenAt, curBody, curOK := parseSpecialistFrontmatterAndBody(currentContent)
-		if !curOK {
-			violations = append(violations, SpecialistGeneratedAtViolation{
-				File:            relPath,
-				Reason:          "modified specialist is missing valid YAML frontmatter 'generated_at'",
-				BaseGeneratedAt: baseGenAt,
-			})
-			continue
-		}
-
-		bodyChanged := curBody != baseBody
-		genAtChanged := curGenAt != baseGenAt
-
-		switch {
-		case !bodyChanged && genAtChanged:
-			violations = append(violations, SpecialistGeneratedAtViolation{
-				File:               relPath,
-				Reason:             "frontmatter 'generated_at' changed without any Markdown body change (generated_at is strictly for specialist body updates)",
-				BaseGeneratedAt:    baseGenAt,
-				CurrentGeneratedAt: curGenAt,
-			})
-		case bodyChanged && !genAtChanged:
-			violations = append(violations, SpecialistGeneratedAtViolation{
-				File:               relPath,
-				Reason:             "Markdown body changed without updating frontmatter 'generated_at' (generated_at is strictly for specialist body updates)",
-				BaseGeneratedAt:    baseGenAt,
-				CurrentGeneratedAt: curGenAt,
-			})
-		case bodyChanged && genAtChanged:
-			if _, parseErr := time.Parse(time.RFC3339, curGenAt); parseErr != nil {
-				violations = append(violations, SpecialistGeneratedAtViolation{
-					File:               relPath,
-					Reason:             fmt.Sprintf("modified specialist has invalid RFC3339 frontmatter 'generated_at' (%q)", curGenAt),
-					BaseGeneratedAt:    baseGenAt,
-					CurrentGeneratedAt: curGenAt,
-				})
-			}
-		}
-	}
-
-	if len(violations) > 0 {
-		first := violations[0]
-		detail := prescreens.RedactSecretsInText(fmt.Sprintf(
-			"%d specialist generated_at violation(s) (e.g., %s: %s)",
-			len(violations), first.File, first.Reason,
-		))
-		return checks.CheckResult{
-			Name:   "specialist_generated_at",
-			Status: checks.StatusFail,
-			Detail: detail,
-		}, violations, nil
-	}
-
-	if checkedExisting == 0 {
-		return checks.CheckResult{
-			Name:   "specialist_generated_at",
-			Status: checks.StatusPass,
-			Detail: "no existing repo specialists modified",
-		}, []SpecialistGeneratedAtViolation{}, nil
-	}
-	return checks.CheckResult{
-		Name:   "specialist_generated_at",
-		Status: checks.StatusPass,
-		Detail: "0 specialist generated_at violations",
-	}, []SpecialistGeneratedAtViolation{}, nil
+	return evaluateSpecialistGeneratedAt(
+		ctx,
+		root,
+		gctx.gitToplevel,
+		gctx.repoSubpath,
+		gctx.effectiveBase,
+		gctx.diffBase,
+		gctx.caseInsensitive,
+		repoDir,
+		changedPaths,
+	)
 }
 
 func joinPreservingRaw(base, rel string) string {
@@ -3425,6 +3813,11 @@ func CheckSpecialistGeneratedAtGate(
 	if cfg == nil {
 		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
 	}
+	if cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{}, &CheckBarError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
 	resolvedRoot, err := resolveRepoRoot(root)
 	if err != nil {
 		return checks.CheckResult{}, err
@@ -3444,6 +3837,209 @@ func CheckSpecialistGeneratedAtGate(
 		explicitBaseRef: validatedBase,
 	}
 	res, _, err := checkSpecialistGeneratedAt(ctx, resolvedRoot, cfg, gitCache)
+	if err != nil {
+		return checks.CheckResult{}, err
+	}
+	return res, nil
+}
+
+// CheckFoldedGitBarGates evaluates both protected_files and
+// specialist_generated_at Bar gates in a single pass sharing one gitContextCache
+// so callers like sweep-prep and sweep-prep --pre-commit resolve git metadata,
+// merge-base, committed diff, and working-tree status only once.
+func CheckFoldedGitBarGates(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	allowProtected bool,
+	baseRef *string,
+) (protCheck, specGenCheck checks.CheckResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
+	resolvedRoot, err := resolveRepoRoot(root)
+	if err != nil {
+		return checks.CheckResult{}, checks.CheckResult{}, err
+	}
+	var validatedBase *string
+	if baseRef != nil {
+		b, berr := validateBarBaseRef(*baseRef)
+		if berr != nil {
+			return checks.CheckResult{}, checks.CheckResult{}, berr
+		}
+		validatedBase = &b
+	}
+	gitCache := &gitContextCache{
+		ctx:             ctx,
+		root:            resolvedRoot,
+		cfg:             cfg,
+		explicitBaseRef: validatedBase,
+	}
+	protCheck, _, err = checkProtectedFiles(ctx, resolvedRoot, cfg, allowProtected, gitCache)
+	if err != nil {
+		return checks.CheckResult{}, checks.CheckResult{}, err
+	}
+	specGenCheck, _, err = checkSpecialistGeneratedAt(ctx, resolvedRoot, cfg, gitCache)
+	if err != nil {
+		return checks.CheckResult{}, checks.CheckResult{}, err
+	}
+	return protCheck, specGenCheck, nil
+}
+
+// ResolvedGitInput supplies pre-resolved git metadata so callers like
+// check-delivery can run specialist_generated_at without re-running rev-parse,
+// merge-base, core.ignorecase, diff, or (on clean trees) working-tree status.
+type ResolvedGitInput struct {
+	GitToplevel           string
+	RepoSubpath           string
+	EffectiveBase         string
+	DiffBase              string
+	HeadSHA               string
+	CaseInsensitive       bool
+	CommittedChangedPaths []string
+	HasWorktreeChanges    bool
+}
+
+// CheckSpecialistGeneratedAtWithResolvedGit evaluates specialist_generated_at
+// using git state already resolved by the caller, running zero extra git
+// subprocesses on clean delivery trees when no specialist files changed.
+func CheckSpecialistGeneratedAtWithResolvedGit(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	gitIn ResolvedGitInput,
+) (checks.CheckResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{}, &CheckBarError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
+	if cfg.Mode != config.ModeProject {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "skipped (not in project mode)",
+		}, nil
+	}
+	if cfg.Specialists.Storage != "repo" {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "skipped (specialists.storage is not repo)",
+		}, nil
+	}
+	repoDir := normalizeRepoRelDir(cfg.Specialists.RepoDir)
+	if repoDir == "" {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "skipped (specialists.repo_dir is empty)",
+		}, nil
+	}
+
+	resolvedRoot, err := resolveRepoRoot(root)
+	if err != nil {
+		return checks.CheckResult{}, err
+	}
+	if strings.TrimSpace(gitIn.GitToplevel) == "" {
+		return checks.CheckResult{}, &CheckBarError{Msg: "resolved git toplevel must not be empty"}
+	}
+	resolvedTop, err := fsutil.ResolveDirStrictCycles(gitIn.GitToplevel)
+	if err != nil {
+		return checks.CheckResult{}, &CheckBarError{
+			Msg: fmt.Sprintf(
+				"unable to resolve git worktree %s: %s",
+				prescreens.RedactSecretsInText(gitIn.GitToplevel),
+				prescreens.RedactSecretsInText(err.Error()),
+			),
+			Err: err,
+		}
+	}
+	if gitIn.HeadSHA == "" {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "skipped (HEAD has no commits yet)",
+		}, nil
+	}
+	if gitIn.DiffBase == "" {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("skipped (base ref %s not found)", PythonReprString(prescreens.RedactSecretsInText(gitIn.EffectiveBase))),
+		}, nil
+	}
+	if _, berr := validateBarBaseRef(gitIn.DiffBase); berr != nil {
+		return checks.CheckResult{}, berr
+	}
+
+	changedPaths := make(map[string]bool, len(gitIn.CommittedChangedPaths))
+	for _, rel := range gitIn.CommittedChangedPaths {
+		if rel != "" && rel != "." {
+			changedPaths[rel] = true
+		}
+	}
+
+	if gitIn.HasWorktreeChanges {
+		scope := "."
+		if gitIn.RepoSubpath != "" {
+			if gitIn.CaseInsensitive {
+				scope = ":(icase,literal)" + gitIn.RepoSubpath
+			} else {
+				scope = ":(literal)" + gitIn.RepoSubpath
+			}
+		}
+		statusRes, statusErr := gitutil.RunGit(
+			ctx,
+			resolvedTop,
+			"-c", "core.quotepath=false",
+			"status",
+			"--porcelain",
+			"-z",
+			"--untracked-files=all",
+			"--",
+			scope,
+		)
+		if statusErr != nil {
+			return checks.CheckResult{}, &CheckBarError{
+				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
+				Err: statusErr,
+			}
+		}
+		for _, rel := range parsePorcelainChangedPathsZ(statusRes.Stdout, gitIn.RepoSubpath, gitIn.CaseInsensitive) {
+			changedPaths[rel] = true
+		}
+	}
+
+	effectiveBase := gitIn.EffectiveBase
+	if effectiveBase == "" {
+		effectiveBase = gitIn.DiffBase
+	}
+	res, _, err := evaluateSpecialistGeneratedAt(
+		ctx,
+		resolvedRoot,
+		resolvedTop,
+		gitIn.RepoSubpath,
+		effectiveBase,
+		gitIn.DiffBase,
+		gitIn.CaseInsensitive,
+		repoDir,
+		changedPaths,
+	)
 	if err != nil {
 		return checks.CheckResult{}, err
 	}

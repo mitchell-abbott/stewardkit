@@ -914,8 +914,8 @@ Run deterministic static Bar enforcement across Project Mode and zero-footprint 
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`; scopes `protected_files` and pre-screen diffs to package subdirs in monorepos). |
-| `--base <ref>` | configured `git.default_branch` | Base git ref to diff against for `protected_files` and static pre-screens (rejects empty, leading-`-`, whitespace, control-char, or unresolvable explicit refs). |
+| `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`; scopes `protected_files`, `specialist_generated_at`, and pre-screen diffs to package subdirs in monorepos). |
+| `--base <ref>` | configured `git.default_branch` | Base git ref to diff against for `protected_files`, `specialist_generated_at`, and static pre-screens (rejects empty, leading-`-`, whitespace, control-char, or unresolvable explicit refs). |
 | `--allow-protected` | `false` | Downgrade modified `bar.protected_files` from `FAIL` to advisory `WARN` after explicit owner approval. |
 | `--no-prescreens` | `false` | Skip diff-scoped static pre-screens (`secret_scan`, `python_compat`, advisory `perf_prescreen`, advisory `dedup_prescreen`). |
 | `--home <dir>` | current home | Override user home directory for user-config resolution. |
@@ -941,7 +941,7 @@ Run deterministic static Bar enforcement across Project Mode and zero-footprint 
 
 #### JSON Output Fields (`--json`)
 
-`ok`, `mode`, `repo`, `base_ref`, `allow_protected`, `checks` (`[{name, status, detail}]`), `protected_violations` (`[path]`), `doc_readers` (`[{file, test_name, line, doc_ref, language}]`), `figure_violations` (`[{file, line, match, reason, excerpt}]`), `specialist_generated_at_violations`, `prescreen_findings` (`[{category, rule_id, severity, path, line, summary, snippet}]`), `parse_errors`.
+`ok`, `mode`, `repo`, `base_ref`, `allow_protected`, `checks` (`[{name, status, detail}]`), `protected_violations` (`[path]`), `doc_readers` (`[{file, test_name, line, doc_ref, language}]`), `figure_violations` (`[{file, line, match, reason, excerpt}]`), `specialist_generated_at_violations` (`[{file, reason, base_generated_at?, current_generated_at?}]`), `prescreen_findings` (`[{category, rule_id, severity, path, line, summary, snippet}]`), `parse_errors`.
 
 ### 13. `stewardkit scaffold-ci [repo]`
 

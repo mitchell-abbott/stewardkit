@@ -843,6 +843,107 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 		if !repPass.OK || bnPass["specialist_generated_at"].Status != checks.StatusPass {
 			t.Fatalf("expected delivery PASS on compliant specialist edit, got ok=%v check=%+v all=%+v", repPass.OK, bnPass["specialist_generated_at"], repPass.Checks)
 		}
+
+		// Clean tree with 0 specialist changes (hits 0-extra-git-spawn fast path) -> PASS
+		runGitTest(t, specRepo, "checkout", "-b", "feat/clean-no-spec", "main")
+		writeTestFile(t, filepath.Join(specRepo, "notes.txt"), "non-specialist change\n")
+		runGitTest(t, specRepo, "add", "notes.txt")
+		runGitTest(t, specRepo, "commit", "-m", "non-specialist commit")
+		repCleanNoSpec, err := CheckDelivery(ctx, specRepo, DeliveryOptions{
+			SkipCI:      true,
+			HomeDir:     specHome,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery clean non-specialist commit: %v", err)
+		}
+		bnClean := checksByName(repCleanNoSpec.Checks)
+		if !repCleanNoSpec.OK || bnClean["specialist_generated_at"].Status != checks.StatusPass {
+			t.Fatalf("expected PASS on clean non-specialist delivery, got ok=%v check=%+v", repCleanNoSpec.OK, bnClean["specialist_generated_at"])
+		}
+
+		// Dirty uncommitted violating specialist edit -> specialist_generated_at FAILS via HasWorktreeChanges
+		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, baseBody))
+		repDirtyFail, err := CheckDelivery(ctx, specRepo, DeliveryOptions{
+			SkipCI:      true,
+			HomeDir:     specHome,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery dirty specialist violation: %v", err)
+		}
+		bnDirty := checksByName(repDirtyFail.Checks)
+		if repDirtyFail.OK || bnDirty["working_tree"].Status != checks.StatusFail || bnDirty["specialist_generated_at"].Status != checks.StatusFail {
+			t.Fatalf("expected FAIL on dirty specialist violation, got ok=%v wt=%+v spec=%+v", repDirtyFail.OK, bnDirty["working_tree"], bnDirty["specialist_generated_at"])
+		}
+
+		// Monorepo subdirectory CheckDelivery via CheckSpecialistGeneratedAtWithResolvedGit
+		monoBase := t.TempDir()
+		monoHome := filepath.Join(monoBase, "home")
+		if err := os.MkdirAll(monoHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		monoTop := filepath.Join(monoBase, "mono")
+		if err := os.MkdirAll(monoTop, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, monoTop, "init", "-b", "main")
+		runGitTest(t, monoTop, "config", "user.email", "test@example.com")
+		runGitTest(t, monoTop, "config", "user.name", "Test User")
+		monoSub := filepath.Join(monoTop, "packages", "svc")
+		monoCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		monoCfg.Git.DefaultBranch = "main"
+		monoCfg.Git.DeliveryMode = "pull-request"
+		monoCfg.Bar.RequireTestsDocParity = false
+		monoCfg.Bar.NoTestFiguresInDocs = false
+		monoCfg.Tests.CheckDocReaders = false
+		monoCfg.Specialists.Storage = "repo"
+		monoCfg.Specialists.RepoDir = ".stewardkit/specialists"
+		if _, err := config.WriteConfig(monoSub, monoCfg, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.SyncRepo(ctx, monoSub, installer.SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.1", baseGenAt, baseBody))
+		runGitTest(t, monoTop, "add", ".")
+		runGitTest(t, monoTop, "commit", "-m", "initial mono delivery specialist")
+		runGitTest(t, monoTop, "checkout", "-b", "feat/mono-delivery-spec")
+		writeTestFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, baseBody))
+		runGitTest(t, monoTop, "add", ".")
+		runGitTest(t, monoTop, "commit", "-m", "violating mono bump")
+
+		repMonoFail, err := CheckDelivery(ctx, monoSub, DeliveryOptions{
+			SkipCI:      true,
+			HomeDir:     monoHome,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery monorepo violating bump: %v", err)
+		}
+		bnMonoFail := checksByName(repMonoFail.Checks)
+		if repMonoFail.OK || bnMonoFail["specialist_generated_at"].Status != checks.StatusFail {
+			t.Fatalf("expected monorepo delivery FAIL on violating bump, got ok=%v check=%+v", repMonoFail.OK, bnMonoFail["specialist_generated_at"])
+		}
+
+		writeTestFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, editedBody))
+		runGitTest(t, monoTop, "add", ".")
+		runGitTest(t, monoTop, "commit", "-m", "compliant mono body edit")
+		repMonoPass, err := CheckDelivery(ctx, monoSub, DeliveryOptions{
+			SkipCI:      true,
+			HomeDir:     monoHome,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery monorepo compliant edit: %v", err)
+		}
+		bnMonoPass := checksByName(repMonoPass.Checks)
+		if !repMonoPass.OK || bnMonoPass["specialist_generated_at"].Status != checks.StatusPass {
+			t.Fatalf("expected monorepo delivery PASS on compliant edit, got ok=%v check=%+v all=%+v", repMonoPass.OK, bnMonoPass["specialist_generated_at"], repMonoPass.Checks)
+		}
 	})
 }
 

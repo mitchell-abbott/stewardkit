@@ -1342,6 +1342,76 @@ func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
 		if !stdPassBody.OK || !ok || scStdPass.Status != checks.StatusPass {
 			t.Errorf("standard compliant body edit expected PASS, got ok=%v check=%+v", stdPassBody.OK, scStdPass)
 		}
+
+		// 5. Combined protected_files + specialist_generated_at via shared CheckFoldedGitBarGates
+		//    in both standard and --pre-commit modes, including AllowProtected non-bypass.
+		writeFile(t, filepath.Join(specRepo, "docs/intent.md"), "# Intent\n\nModified protected file.\n")
+		writeFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.3", updatedGenAt, baseBody))
+		preBoth, err := PrepareSweep(context.Background(), specRepo, SweepOptions{
+			HomeDir:        specHome,
+			DiskUsageFn:    ampleDisk,
+			PreCommit:      true,
+			AllowProtected: true,
+			IncludeSkills:  Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("pre-commit combined folded gates failed: %v", err)
+		}
+		pcBoth, okProt := findCheck(preBoth.Checks, "protected_files")
+		scBoth, okSpec := findCheck(preBoth.Checks, "specialist_generated_at")
+		if preBoth.OK || !okProt || pcBoth.Status != checks.StatusWarn || !okSpec || scBoth.Status != checks.StatusFail {
+			t.Errorf("combined pre-commit folded gates mismatch: ok=%v prot=%+v spec=%+v", preBoth.OK, pcBoth, scBoth)
+		}
+
+		// 6. Monorepo subdirectory folded gates parity (clean + dirty)
+		monoBase := t.TempDir()
+		monoHome := filepath.Join(monoBase, "home")
+		if err := os.MkdirAll(monoHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		monoTop := filepath.Join(monoBase, "mono")
+		if err := os.MkdirAll(monoTop, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, monoTop, "init", "-b", "main")
+		runGitTest(t, monoTop, "config", "user.email", "test@example.com")
+		runGitTest(t, monoTop, "config", "user.name", "Test User")
+		monoSub := filepath.Join(monoTop, "packages", "svc")
+		monoCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		monoCfg.Bar.RequireTestsDocParity = false
+		monoCfg.Bar.NoTestFiguresInDocs = false
+		monoCfg.Tests.CheckDocReaders = false
+		monoCfg.Specialists.Storage = "repo"
+		monoCfg.Specialists.RepoDir = ".stewardkit/specialists"
+		if _, err := config.WriteConfig(monoSub, monoCfg, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.SyncRepo(context.Background(), monoSub, installer.SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(monoSub, "docs/intent.md"), "# Intent\n")
+		writeFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.1", baseGenAt, baseBody))
+		runGitTest(t, monoTop, "add", ".")
+		runGitTest(t, monoTop, "commit", "-m", "init mono svc")
+		runGitTest(t, monoTop, "checkout", "-b", "feat/mono-folded")
+
+		writeFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, baseBody))
+		monoPreFail, err := PrepareSweep(context.Background(), monoSub, SweepOptions{
+			HomeDir:       monoHome,
+			DiskUsageFn:   ampleDisk,
+			PreCommit:     true,
+			IncludeSkills: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("monorepo pre-commit PrepareSweep failed: %v", err)
+		}
+		scMonoFail, ok := findCheck(monoPreFail.Checks, "specialist_generated_at")
+		if monoPreFail.OK || !ok || scMonoFail.Status != checks.StatusFail {
+			t.Errorf("monorepo pre-commit expected specialist_generated_at FAIL, got ok=%v check=%+v", monoPreFail.OK, scMonoFail)
+		}
 	})
 }
 

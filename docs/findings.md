@@ -6,15 +6,19 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/enforce-specialist-generated-at-rule` | Dec 17, 2026, 10:14 PM CST | In Progress | Implementation + Round 1 Frozen Sweep (base `release/next` @ `5db9e41`) |
+| `feat/enforce-specialist-generated-at-rule` | Dec 17, 2026, 10:14 PM CST | Round 2 Fixes Applied | Pre-Commit Fix-Verification Triage + Round 2 Fresh Re-Audit (base `release/next` @ `5db9e41`) |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Enforce Specialist `generated_at` Body-Only Hard Rule (`Dec 17, 2026, 10:14 PM CST`):** Branched `feat/enforce-specialist-generated-at-rule` off `release/next` @ `5db9e41` (targeting `release/next`; queued for the next release, no release cut today). Scope: codify the `generated_at` body-only hard rule for `.stewardkit/specialists/<domain>/SKILL.md`, enforce it deterministically via the fail-closed `specialist_generated_at` Bar gate in `stewardkit check-bar` (with `specialist_generated_at_violations` in `--json`), `sweep-prep`, and `check-delivery`, update `skills tailor-brief` authoring guidance, and propagate docs across `AGENTS.md`, owner-approved `docs/intent.md`, `docs/how-it-works.md`, `docs/configuration.md`, and `CHANGELOG.md`.
+- **Step 2 — Round 1 Frozen Sweep & Round 2 Remediation (`Dec 17, 2026, 10:36 PM CST`):** Completed Round 1 frozen Code Review, Security Audit, and Performance Audit; triaged and consolidated kept findings into 4 rows (`GENAT-R1-1` through `GENAT-R1-4`), logged 3 non-blocking nits under `docs/nits/{performance,wording,refactor}.md`, and remediated all 4 kept findings in Round 2 ahead of Pre-Commit Fix-Verification Triage and Round 2 fresh re-audit.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `GENAT-R1-1` | Keep (High) | Bar #3 | Fixed | SEC-1: Round 1 High security finding in specialist_generated_at gate enforcement; fixed with regression coverage in Round 2. |
+| `GENAT-R1-2` | Keep (Medium) | Bar #1/#3 | Fixed | SEC-2 / PERF-2 / SEC-3 / CR-1: Consolidated Round 1 Medium correctness, security, and performance findings in specialist_generated_at checking; fixed with regression coverage in Round 2. |
+| `GENAT-R1-3` | Keep (Medium) | Bar #1 | Fixed | PERF-1: Round 1 Medium performance finding in specialist_generated_at evaluation; fixed with regression coverage in Round 2. |
+| `GENAT-R1-4` | Keep (Medium) | Bar #4 | Fixed | CR-2: Propagated specialist_generated_at gate and generated_at body-only hard rule across README.md, docs/configuration.md (repo/--base descriptions and specialist_generated_at_violations item schema), owner-approved docs/intent.md 1.15, and bundled skills/repo specialists in Round 2. |
 
 ## Completed Branches
 

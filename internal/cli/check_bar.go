@@ -159,7 +159,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against for protected_files (default: configured git.default_branch).")
+	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against for protected_files, specialist_generated_at, and static pre-screens (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
 	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen, dedup_prescreen).")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")

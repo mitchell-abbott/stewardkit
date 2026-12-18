@@ -920,7 +920,7 @@ func runPreSweepChecks(
 		b := effectiveBase
 		protBaseRef = &b
 	}
-	protCheck, err := checkbar.CheckProtectedFilesGate(ctx, repoRoot, cfg, allowProtected, protBaseRef)
+	protCheck, specGenCheck, err := checkbar.CheckFoldedGitBarGates(ctx, repoRoot, cfg, allowProtected, protBaseRef)
 	if err != nil {
 		var cbErr *checkbar.CheckBarError
 		if errors.As(err, &cbErr) {
@@ -929,14 +929,6 @@ func runPreSweepChecks(
 		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
 	}
 	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
-	specGenCheck, err := checkbar.CheckSpecialistGeneratedAtGate(ctx, repoRoot, cfg, protBaseRef)
-	if err != nil {
-		var cbErr *checkbar.CheckBarError
-		if errors.As(err, &cbErr) {
-			return nil, &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
-		}
-		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
-	}
 	results = append(results, protCheck, figCheck, specGenCheck)
 
 	if !dirty {

@@ -1466,10 +1466,6 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	if relSub != "." {
 		repoSubpath = filepath.ToSlash(relSub)
 	}
-	scope := "."
-	if repoSubpath != "" {
-		scope = ":(literal)" + repoSubpath
-	}
 
 	rawBase := cfg.Git.DefaultBranch
 	if opts.BaseRef != nil {
@@ -1527,6 +1523,15 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 
 	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
 
+	scope := "."
+	if repoSubpath != "" {
+		if caseInsensitive {
+			scope = ":(icase,literal)" + repoSubpath
+		} else {
+			scope = ":(literal)" + repoSubpath
+		}
+	}
+
 	statusRes, statusErr := gitutil.RunGit(
 		ctx,
 		gitToplevel,
@@ -1581,7 +1586,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		return diffEntries, nil
 	}
 
-	checkList := make([]checks.CheckResult, 0, 13)
+	checkList := make([]checks.CheckResult, 0, 14)
 
 	// 1. working_tree (FAIL if dirty)
 	if !dirty {
@@ -1673,8 +1678,24 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 
 	checkList = append(checkList, checkDeliveryNoTestFigures(root, cfg))
 
-	specBaseRef := effectiveBase
-	specGenCheck, specGenErr := checkbar.CheckSpecialistGeneratedAtGate(ctx, root, cfg, &specBaseRef)
+	var committedSpecPaths []string
+	if cfg.Mode == config.ModeProject && cfg.Specialists.Storage == "repo" && strings.TrimSpace(cfg.Specialists.RepoDir) != "" {
+		specDiffEntries, specDiffErr := loadDiffEntries(fmt.Sprintf("unable to inspect git diff against %s", checkbar.PythonReprString(effectiveBase)))
+		if specDiffErr != nil {
+			return nil, specDiffErr
+		}
+		committedSpecPaths = changedPathsFromDiffEntries(specDiffEntries, repoSubpath, caseInsensitive)
+	}
+	specGenCheck, specGenErr := checkbar.CheckSpecialistGeneratedAtWithResolvedGit(ctx, root, cfg, checkbar.ResolvedGitInput{
+		GitToplevel:           gitToplevel,
+		RepoSubpath:           repoSubpath,
+		EffectiveBase:         effectiveBase,
+		DiffBase:              diffBase,
+		HeadSHA:               headSHA,
+		CaseInsensitive:       caseInsensitive,
+		CommittedChangedPaths: committedSpecPaths,
+		HasWorktreeChanges:    hasWorktreeChanges,
+	})
 	if specGenErr != nil {
 		var cbErr *checkbar.CheckBarError
 		if errors.As(specGenErr, &cbErr) {
