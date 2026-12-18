@@ -168,7 +168,7 @@ Upgrade my local `stewardkit` installation to the latest version and refresh glo
 1. Detect how `stewardkit` is installed on this machine (`install.sh` / `~/.local/bin`, `install.ps1`, `go install`, `mise`, or optional Homebrew tap) and upgrade whichever install(s) exist to the latest static Go release binary.
 2. Verify `stewardkit --version` reflects the new release.
 3. Run `stewardkit install-global` to refresh the global plugin, `rules/AGENTS.md`, and all 5 bundled `steward-*` skills (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`, `steward-simplify`) for all detected harnesses—including any newly supported harnesses now detected on this machine (without touching unrelated user skills or config).
-4. If `~/.config/stewardkit/config.toml` exists on this machine, run `stewardkit user-config backfill` to surgically backfill new `[stewardkit.specialists]` and profile-aware `[stewardkit.simplify]` user-config defaults and clear legacy defaults while preserving custom values, comments, and line endings.
+4. If `~/.config/stewardkit/config.toml` exists on this machine, run `stewardkit user-config backfill` to surgically backfill new `[stewardkit.git].push_policy`, `[stewardkit.specialists]`, and profile-aware `[stewardkit.simplify]` user-config defaults and clear legacy defaults while preserving custom values, comments, and line endings.
 5. Run `stewardkit doctor` and report the upgraded version, refreshed harnesses, any user-config backfill changes, and any warnings.
 ```
 

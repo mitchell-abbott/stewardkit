@@ -2413,6 +2413,7 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 		t.Errorf("user config backfill inserted repo-only keys:\n%s", uRes.Content)
 	}
 	if !strings.Contains(uRes.Content, "recommended_specialist_catalog = \"\"\r\n") ||
+		!strings.Contains(uRes.Content, "\r\n[stewardkit.git]\r\npush_policy = \"on-delivery\"\r\n") ||
 		!strings.Contains(uRes.Content, "\r\n[stewardkit.specialists]\r\ntailor_missing = \"auto\"\r\nmin_match_score = 5.0\r\nttl_days = 30\r\ninstalled_stale_days = 90\r\n") {
 		t.Errorf("unexpected user backfill content:\n%q", uRes.Content)
 	}
@@ -2668,6 +2669,107 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 		}
 		if resPerf.Action != "updated" || resPerf.Config.RecommendedSpecialistCatalog != "" {
 			t.Errorf("unexpected perf backfill result: action=%q cat=%q", resPerf.Action, resPerf.Config.RecommendedSpecialistCatalog)
+		}
+	})
+
+	t.Run("user_git_push_policy_backfill_and_project_omission", func(t *testing.T) {
+		// 1. User config missing [stewardkit.git] appends [stewardkit.git] with push_policy = "on-delivery".
+		noGitUser := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n\n" +
+			"[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n\n" +
+			"[stewardkit.simplify]\ndedup_prescreen = true\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n"
+		resMissing, err := config.BackfillUserConfigTOML(noGitUser, config.UserConfigFilename)
+		if err != nil {
+			t.Fatalf("BackfillUserConfigTOML(missing git): %v", err)
+		}
+		if resMissing.Action != "updated" || len(resMissing.Changes) != 1 || resMissing.Changes[0] != "added [stewardkit.git] section with defaults" {
+			t.Fatalf("missing git unexpected result: action=%q changes=%v", resMissing.Action, resMissing.Changes)
+		}
+		if !strings.Contains(resMissing.Content, "\n[stewardkit.git]\npush_policy = \"on-delivery\"\n") {
+			t.Errorf("missing git unexpected content:\n%s", resMissing.Content)
+		}
+		resMissing2, err := config.BackfillUserConfigTOML(resMissing.Content, config.UserConfigFilename)
+		if err != nil || resMissing2.Action != "unchanged" || len(resMissing2.Changes) != 0 || resMissing2.Content != resMissing.Content {
+			t.Errorf("missing git second run not idempotent: res=%+v err=%v", resMissing2, err)
+		}
+
+		// 2. Existing [stewardkit.git] table preserves delivery_mode, blocked_staged_globs, comments, and CRLF.
+		existingGitUser := "# User git settings\r\n" +
+			"[stewardkit]\r\nschema_version = 1\r\nprofile = \"standard\"\r\n\r\n" +
+			"[stewardkit.git]\r\n" +
+			"# Keep delivery preference\r\n" +
+			"delivery_mode = \"direct-merge\" # personal default\r\n" +
+			"blocked_staged_globs = [\".env\", \"*.key\"]\r\n\r\n" +
+			"[stewardkit.specialists]\r\ntailor_missing = \"auto\"\r\nmin_match_score = 5.0\r\nttl_days = 30\r\ninstalled_stale_days = 90\r\n\r\n" +
+			"[stewardkit.simplify]\r\ndedup_prescreen = true\r\nmin_lines = 8\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\nignore_globs = []\r\n"
+		resExisting, err := config.BackfillUserConfigTOML(existingGitUser, config.UserConfigFilename)
+		if err != nil {
+			t.Fatalf("BackfillUserConfigTOML(existing git): %v", err)
+		}
+		if resExisting.Action != "updated" || len(resExisting.Changes) != 1 || resExisting.Changes[0] != `added git.push_policy = "on-delivery"` {
+			t.Fatalf("existing git unexpected result: action=%q changes=%v", resExisting.Action, resExisting.Changes)
+		}
+		wantExistingSlice := "# Keep delivery preference\r\n" +
+			"delivery_mode = \"direct-merge\" # personal default\r\n" +
+			"blocked_staged_globs = [\".env\", \"*.key\"]\r\n" +
+			"push_policy = \"on-delivery\"\r\n\r\n" +
+			"[stewardkit.specialists]\r\n"
+		if !strings.Contains(resExisting.Content, wantExistingSlice) {
+			t.Errorf("existing git surgical insert did not preserve comments/keys/CRLF:\n%q", resExisting.Content)
+		}
+		resExisting2, err := config.BackfillUserConfigTOML(resExisting.Content, config.UserConfigFilename)
+		if err != nil || resExisting2.Action != "unchanged" || resExisting2.Content != resExisting.Content {
+			t.Errorf("existing git second run not idempotent: res=%+v err=%v", resExisting2, err)
+		}
+
+		// 3. Custom push_policy = "every-commit" is preserved untouched.
+		customPPUser := strings.Replace(existingGitUser, "blocked_staged_globs = [\".env\", \"*.key\"]\r\n", "blocked_staged_globs = [\".env\", \"*.key\"]\r\npush_policy = \"every-commit\"\r\n", 1)
+		resCustom, err := config.BackfillUserConfigTOML(customPPUser, config.UserConfigFilename)
+		if err != nil {
+			t.Fatalf("BackfillUserConfigTOML(custom push_policy): %v", err)
+		}
+		if resCustom.Action != "unchanged" || len(resCustom.Changes) != 0 || resCustom.Content != customPPUser {
+			t.Errorf("custom push_policy should remain untouched: action=%q changes=%v", resCustom.Action, resCustom.Changes)
+		}
+
+		// 4. Dotted key git.delivery_mode inside [stewardkit] inserts dotted git.push_policy; inline git table fails closed.
+		dottedGitUser := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\ngit.delivery_mode = \"direct-merge\"\n\n" +
+			"[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n\n" +
+			"[stewardkit.simplify]\ndedup_prescreen = true\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n"
+		resDotted, err := config.BackfillUserConfigTOML(dottedGitUser, config.UserConfigFilename)
+		if err != nil {
+			t.Fatalf("BackfillUserConfigTOML(dotted git): %v", err)
+		}
+		if resDotted.Action != "updated" || !strings.Contains(resDotted.Content, "git.delivery_mode = \"direct-merge\"\ngit.push_policy = \"on-delivery\"\n") {
+			t.Errorf("dotted git unexpected output:\n%s", resDotted.Content)
+		}
+		inlineGitUser := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\ngit = { delivery_mode = \"direct-merge\" }\n"
+		if _, err := config.BackfillUserConfigTOML(inlineGitUser, config.UserConfigFilename); err == nil || !strings.Contains(err.Error(), "inline") {
+			t.Errorf("expected inline git table backfill error, got: %v", err)
+		}
+
+		// 5. Fresh DumpUserConfig(DefaultUserConfigInitOptions()) emits [stewardkit.git] push_policy = "on-delivery"
+		//    and immediately returns unchanged on BackfillUserConfigTOML.
+		freshUser, err := config.DumpUserConfig(config.DefaultUserConfigInitOptions())
+		if err != nil {
+			t.Fatalf("DumpUserConfig(defaults): %v", err)
+		}
+		if !strings.Contains(freshUser, "[stewardkit.git]\npush_policy = \"on-delivery\"\n") {
+			t.Errorf("DumpUserConfig(defaults) missing [stewardkit.git] push_policy:\n%s", freshUser)
+		}
+		resFresh, err := config.BackfillUserConfigTOML(freshUser, config.UserConfigFilename)
+		if err != nil || resFresh.Action != "unchanged" || len(resFresh.Changes) != 0 {
+			t.Errorf("fresh DumpUserConfig should immediately pass backfill unchanged: res=%+v err=%v", resFresh, err)
+		}
+
+		// 6. BackfillProjectConfigTOML MUST NOT backfill git.push_policy into shared .stewardkit.toml
+		//    (writing it into shared config would shadow personal ~/.config/stewardkit/config.toml preferences).
+		projWithGit := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n"
+		resProj, err := config.BackfillProjectConfigTOML(projWithGit, config.ConfigFilename)
+		if err != nil {
+			t.Fatalf("BackfillProjectConfigTOML(with git): %v", err)
+		}
+		if strings.Contains(resProj.Content, "push_policy") {
+			t.Errorf("BackfillProjectConfigTOML must NOT write push_policy into shared .stewardkit.toml:\n%s", resProj.Content)
 		}
 	})
 }
@@ -3054,6 +3156,7 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 
 		t.Run("user_"+tc.name, func(t *testing.T) {
 			in := "[stewardkit]\nschema_version = 1\n" + tc.profileLn +
+				"\n[stewardkit.git]\npush_policy = \"on-delivery\"\n" +
 				"\n[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n"
 			res, err := config.BackfillUserConfigTOML(in, config.UserConfigFilename)
 			if err != nil {

@@ -1809,10 +1809,10 @@ installed_stale_days = 90
 	bfBoth := findCheck(t, repBoth.Checks, "config_backfill")
 	if !repBoth.OK || bfBoth.Status != checks.StatusWarn ||
 		!strings.Contains(bfBoth.Detail, "[stewardkit.specialists] and [stewardkit.simplify]") ||
-		!strings.Contains(bfBoth.Detail, "user config missing [stewardkit.simplify] defaults") ||
+		!strings.Contains(bfBoth.Detail, "user config missing [stewardkit.git].push_policy and [stewardkit.simplify] defaults") ||
 		!strings.Contains(bfBoth.Detail, "stewardkit sync --backfill-config") ||
 		!strings.Contains(bfBoth.Detail, "stewardkit user-config backfill") {
-		t.Errorf("missing both + user simplify: got OK=%v bf=%+v", repBoth.OK, bfBoth)
+		t.Errorf("missing both + user git.push_policy/simplify: got OK=%v bf=%+v", repBoth.OK, bfBoth)
 	}
 
 	// After backfilling both, config_backfill disappears and light profile received dedup_prescreen = false.
@@ -1840,6 +1840,108 @@ installed_stale_days = 90
 	for _, c := range repClean.Checks {
 		if c.Name == "config_backfill" {
 			t.Errorf("expected config_backfill omitted after backfill, got %+v", c)
+		}
+	}
+
+	// 4. User config with [stewardkit.specialists] + [stewardkit.simplify] (and existing [stewardkit.git] without push_policy)
+	//    triggers config_backfill WARN specifically mentioning [stewardkit.git].push_policy and clears after user-config backfill.
+	mustWriteFile(t, ucPath, `[stewardkit]
+schema_version = 1
+profile = "standard"
+
+[stewardkit.git]
+delivery_mode = "direct-merge"
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+
+[stewardkit.simplify]
+dedup_prescreen = true
+min_lines = 8
+test_min_lines = 15
+min_tokens = 50
+ignore_globs = []
+`)
+	repGitOnly, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
+		HomeDir:          home,
+		KitRoot:          kit,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: filepath.Join(tmp, "cache3"),
+		Env:              env,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(user missing only git.push_policy): %v", err)
+	}
+	bfGitOnly := findCheck(t, repGitOnly.Checks, "config_backfill")
+	if !repGitOnly.OK || bfGitOnly.Status != checks.StatusWarn ||
+		!strings.Contains(bfGitOnly.Detail, "user config missing [stewardkit.git].push_policy defaults — run `stewardkit user-config backfill`") ||
+		strings.Contains(bfGitOnly.Detail, "[stewardkit.specialists]") ||
+		strings.Contains(bfGitOnly.Detail, "[stewardkit.simplify]") {
+		t.Errorf("user missing only git.push_policy: got OK=%v bf=%+v", repGitOnly.OK, bfGitOnly)
+	}
+	if _, err := config.BackfillUserConfig(config.ResolveOptions{HomeDir: home, Env: env}, false); err != nil {
+		t.Fatalf("BackfillUserConfig(git.push_policy): %v", err)
+	}
+	repAfterGitBF, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
+		HomeDir:          home,
+		KitRoot:          kit,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: filepath.Join(tmp, "cache3"),
+		Env:              env,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(after git.push_policy backfill): %v", err)
+	}
+	for _, c := range repAfterGitBF.Checks {
+		if c.Name == "config_backfill" {
+			t.Errorf("expected config_backfill cleared after git.push_policy backfill, got %+v", c)
+		}
+	}
+
+	// 5. User config missing all 3 sections + legacy catalog formats natural 3-item Oxford list.
+	mustWriteFile(t, ucPath, "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\nrecommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\"\n")
+	repAllThree, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
+		HomeDir:          home,
+		KitRoot:          kit,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: filepath.Join(tmp, "cache3"),
+		Env:              env,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(user missing all three): %v", err)
+	}
+	bfAllThree := findCheck(t, repAllThree.Checks, "config_backfill")
+	if !repAllThree.OK || bfAllThree.Status != checks.StatusWarn ||
+		!strings.Contains(bfAllThree.Detail, "user config missing [stewardkit.git].push_policy, [stewardkit.specialists], and [stewardkit.simplify] defaults (and uses legacy recommended_specialist_catalog default)") {
+		t.Errorf("user missing all three Oxford wording mismatch: got OK=%v bf=%+v", repAllThree.OK, bfAllThree)
+	}
+
+	// 6. Fresh WriteUserConfig(DefaultUserConfigInitOptions()) immediately produces zero config_backfill warning.
+	freshOpts := config.DefaultUserConfigInitOptions()
+	freshOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, freshOpts); err != nil {
+		t.Fatalf("WriteUserConfig(fresh defaults): %v", err)
+	}
+	repFreshUC, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
+		HomeDir:          home,
+		KitRoot:          kit,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: filepath.Join(tmp, "cache3"),
+		Env:              env,
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(fresh user config): %v", err)
+	}
+	for _, c := range repFreshUC.Checks {
+		if c.Name == "config_backfill" {
+			t.Errorf("fresh user-config init should emit zero config_backfill warning, got %+v", c)
 		}
 	}
 }
