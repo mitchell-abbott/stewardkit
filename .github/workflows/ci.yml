@@ -107,6 +107,43 @@ jobs:
           "$BIN" sync --check --json
           "$BIN" doctor --allow-missing-specialists --json
 
+          shopt -s nullglob
+          if [ -L .stewardkit ] || [ ! -d .stewardkit ] || [ -L .stewardkit/specialists ] || [ ! -d .stewardkit/specialists ]; then
+            echo "::error::Missing or symlinked .stewardkit/specialists directory."
+            exit 1
+          fi
+          if [ -n "$(find .stewardkit/specialists -maxdepth 2 -type l -print -quit)" ]; then
+            echo "::error::Symlink rejected inside .stewardkit/specialists."
+            exit 1
+          fi
+          spec_files=(.stewardkit/specialists/*/SKILL.md)
+          if [ "${#spec_files[@]}" -eq 0 ]; then
+            echo "::error::Expected at least one repo specialist under .stewardkit/specialists/*/SKILL.md."
+            exit 1
+          fi
+          for spec in "${spec_files[@]}"; do
+            spec_dir="$(dirname "$spec")"
+            if ! [[ "$spec" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]] || [ -L "$spec_dir" ] || [ ! -d "$spec_dir" ] || [ -L "$spec" ] || [ ! -f "$spec" ]; then
+              echo "::error::Invalid or symlinked repo specialist path: ${spec}"
+              exit 1
+            fi
+          done
+          sorted_specs=()
+          while IFS= read -r spec; do
+            [ -n "$spec" ] || continue
+            sorted_specs+=("$spec")
+          done < <(printf '%s\n' "${spec_files[@]}" | LC_ALL=C sort)
+          for spec in "${sorted_specs[@]}"; do
+            domain="$(basename "$(dirname "$spec")")"
+            val_rc=0
+            val_json="$("$BIN" skills validate --domain "$domain" --json "$spec")" || val_rc=$?
+            if [ "$val_rc" -ne 0 ] || ! printf '%s\n' "$val_json" | jq -e '.ok == true and (.freshness == "fresh" or .freshness == "stale_ttl")' >/dev/null 2>&1; then
+              echo "::error::Repo specialist validation failed for domain '${domain}' (${spec}, exit ${val_rc}): ${val_json}"
+              exit 1
+            fi
+          done
+          echo "Validated ${#sorted_specs[@]} repo specialist(s)."
+
           mkdir -p "${SMOKE_ROOT}/outside" "${SMOKE_ROOT}/home"
           (
             cd "${SMOKE_ROOT}/outside"
@@ -143,6 +180,66 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $bin doctor --allow-missing-specialists --json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            if (-not (Test-Path -LiteralPath ".stewardkit" -PathType Container)) {
+              Write-Output "::error::Missing .stewardkit directory."
+              exit 1
+            }
+            $stewardkitRootItem = Get-Item -LiteralPath ".stewardkit" -Force
+            if ($stewardkitRootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+              Write-Output "::error::Refusing symlink/reparse point .stewardkit directory."
+              exit 1
+            }
+
+            $specialistsRoot = Join-Path ".stewardkit" "specialists"
+            if (-not (Test-Path -LiteralPath $specialistsRoot -PathType Container)) {
+              Write-Output "::error::Missing .stewardkit/specialists directory."
+              exit 1
+            }
+            $specialistsRootItem = Get-Item -LiteralPath $specialistsRoot -Force
+            if ($specialistsRootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+              Write-Output "::error::Refusing symlink/reparse point .stewardkit/specialists directory."
+              exit 1
+            }
+
+            $specialistDirs = @(Get-ChildItem -LiteralPath $specialistsRoot -Directory -Force | Sort-Object -Property Name)
+            if ($specialistDirs.Count -eq 0) {
+              Write-Output "::error::Expected at least one repo specialist directory under .stewardkit/specialists."
+              exit 1
+            }
+            foreach ($dir in $specialistDirs) {
+              if ($dir.Name -cnotmatch '^[a-z0-9][a-z0-9-]*$') {
+                Write-Output "::error::Invalid repo specialist domain directory name: $($dir.Name)"
+                exit 1
+              }
+              if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                Write-Output "::error::Refusing symlink/reparse point repo specialist directory: $($dir.FullName)"
+                exit 1
+              }
+              $specPath = Join-Path $dir.FullName "SKILL.md"
+              if (-not (Test-Path -LiteralPath $specPath -PathType Leaf)) {
+                Write-Output "::error::Missing repo specialist SKILL.md: $specPath"
+                exit 1
+              }
+              $specItem = Get-Item -LiteralPath $specPath -Force
+              if ($specItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                Write-Output "::error::Refusing symlink/reparse point repo specialist file: $specPath"
+                exit 1
+              }
+
+              $valRaw = (& $bin skills validate --domain $dir.Name --json $specPath | Out-String)
+              $valExit = $LASTEXITCODE
+              if ($valExit -ne 0) {
+                Write-Output "::error::Repo specialist validation failed for domain '$($dir.Name)' ($specPath, exit $valExit): $valRaw"
+                exit $valExit
+              }
+              $valObj = $valRaw | ConvertFrom-Json
+              if (($valObj.ok -isnot [bool] -or -not $valObj.ok) -or ($valObj.freshness -cne "fresh" -and $valObj.freshness -cne "stale_ttl")) {
+                Write-Output "::error::Repo specialist validation/freshness failed for domain '$($dir.Name)' ($specPath): $valRaw"
+                exit 1
+              }
+            }
+            Write-Output "Validated $($specialistDirs.Count) repo specialist(s)."
 
             New-Item -ItemType Directory -Force -Path $outsideDir, $homeDir | Out-Null
             Remove-Item Env:STEWARDKIT_ROOT -ErrorAction SilentlyContinue

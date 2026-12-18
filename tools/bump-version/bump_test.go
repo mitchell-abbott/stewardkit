@@ -162,6 +162,42 @@ func readString(t *testing.T, repo, rel string) string {
 	return string(readBytes(t, repo, rel))
 }
 
+func writeFixtureSpecialist(t *testing.T, repo, domain, lfContent string, crlf bool) string {
+	t.Helper()
+	rel := fmt.Sprintf(".stewardkit/specialists/%s/SKILL.md", domain)
+	target := filepath.Join(repo, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := lfContent
+	if crlf {
+		payload = strings.ReplaceAll(lfContent, "\n", "\r\n")
+	}
+	if err := os.WriteFile(target, []byte(payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return rel
+}
+
+func makeSpecialistSkillContent(domain, versionLine string) string {
+	return fmt.Sprintf(`---
+name: stewardkit-tailored-%s
+description: "Synthetic tailored specialist"
+tailored: true
+domain: %s
+%s
+stack_manifest_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+rules_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+generated_at: "2026-12-18T02:43:00Z"
+---
+
+# %s Specialist
+
+Example prose mentioning frontmatter syntax that must remain untouched:
+stewardkit_version: "1.2.3"
+`, domain, domain, versionLine, domain)
+}
+
 func TestParseSemVerValidAndInvalid(t *testing.T) {
 	valid := []struct {
 		in   string
@@ -282,6 +318,96 @@ func TestBumpPatchUpdatesFilesAndKeepsSecurityMinorValid(t *testing.T) {
 	if rc := run([]string{"--repo", repo, "--check"}, &checkOut, &checkErr); rc != 0 {
 		t.Fatalf("post-bump --check failed: rc=%d err=%s", rc, checkErr.String())
 	}
+
+	t.Run("RepoSpecialistsUpdatedAndBodyUntouched", func(t *testing.T) {
+		specRepo := makeFixtureRepo(t, fixtureOpts{
+			version:         "1.2.3",
+			unreleasedNotes: "### Added\n\n- Specialist sync test.\n",
+		})
+		backendRel := writeFixtureSpecialist(t, specRepo, "backend",
+			makeSpecialistSkillContent("backend", `stewardkit_version: "1.2.3" # pinned`), false)
+		secAuditRel := writeFixtureSpecialist(t, specRepo, "security-audit",
+			makeSpecialistSkillContent("security-audit", `stewardkit_version: '1.2.3'`), false)
+
+		// Dry-run first to confirm deterministic BumpManifestSHA256 matches actual bump.
+		var dryOut, dryErr bytes.Buffer
+		if rc := run([]string{"--repo", specRepo, "--bump", "patch", "--date", "2026-12-18", "--dry-run", "--json"}, &dryOut, &dryErr); rc != 0 {
+			t.Fatalf("dry-run failed: rc=%d out=%s err=%s", rc, dryOut.String(), dryErr.String())
+		}
+		var dryRes BumpResult
+		if err := json.Unmarshal(dryOut.Bytes(), &dryRes); err != nil {
+			t.Fatalf("unmarshal dry-run json: %v", err)
+		}
+
+		var bumpOut, bumpErr bytes.Buffer
+		if rc := run([]string{"--repo", specRepo, "--bump", "patch", "--date", "2026-12-18", "--json"}, &bumpOut, &bumpErr); rc != 0 {
+			t.Fatalf("bump with specialists failed: rc=%d out=%s err=%s", rc, bumpOut.String(), bumpErr.String())
+		}
+		var bumpRes BumpResult
+		if err := json.Unmarshal(bumpOut.Bytes(), &bumpRes); err != nil {
+			t.Fatalf("unmarshal bump json: %v", err)
+		}
+		if bumpRes.OldVersion != "1.2.3" || bumpRes.NewVersion != "1.2.4" {
+			t.Fatalf("unexpected versions: %+v", bumpRes)
+		}
+		if bumpRes.BumpManifestSHA256 != dryRes.BumpManifestSHA256 {
+			t.Errorf("non-deterministic BumpManifestSHA256: dry=%s real=%s", dryRes.BumpManifestSHA256, bumpRes.BumpManifestSHA256)
+		}
+		wantSpecTail := []string{backendRel, secAuditRel}
+		if len(bumpRes.UpdatedFiles) < len(wantSpecTail) || !reflect.DeepEqual(bumpRes.UpdatedFiles[len(bumpRes.UpdatedFiles)-2:], wantSpecTail) {
+			t.Errorf("UpdatedFiles tail = %v, want %v", bumpRes.UpdatedFiles, wantSpecTail)
+		}
+
+		backendAfter := readString(t, specRepo, backendRel)
+		if !strings.Contains(backendAfter, "\nstewardkit_version: \"1.2.4\" # pinned\n") {
+			t.Errorf("backend specialist frontmatter version/comment not updated cleanly:\n%s", backendAfter)
+		}
+		if !strings.Contains(backendAfter, "\ngenerated_at: \"2026-12-18T02:43:00Z\"\n") ||
+			!strings.Contains(backendAfter, "\nstack_manifest_hash: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n") ||
+			!strings.Contains(backendAfter, "\nrules_hash: \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n") {
+			t.Errorf("backend specialist metadata hashes/timestamp were altered:\n%s", backendAfter)
+		}
+		if !strings.Contains(backendAfter, "Example prose mentioning frontmatter syntax that must remain untouched:\nstewardkit_version: \"1.2.3\"\n") {
+			t.Errorf("backend specialist body prose mentioning stewardkit_version was modified:\n%s", backendAfter)
+		}
+
+		secAuditAfter := readString(t, specRepo, secAuditRel)
+		if !strings.Contains(secAuditAfter, "\nstewardkit_version: \"1.2.4\"\n") {
+			t.Errorf("security-audit specialist single-quoted version not normalized to double-quoted 1.2.4:\n%s", secAuditAfter)
+		}
+		if !strings.Contains(secAuditAfter, "Example prose mentioning frontmatter syntax that must remain untouched:\nstewardkit_version: \"1.2.3\"\n") {
+			t.Errorf("security-audit specialist body prose was modified:\n%s", secAuditAfter)
+		}
+
+		var postOut, postErr bytes.Buffer
+		if rc := run([]string{"--repo", specRepo, "--check", "--json"}, &postOut, &postErr); rc != 0 {
+			t.Fatalf("post-bump --check failed: rc=%d out=%s err=%s", rc, postOut.String(), postErr.String())
+		}
+	})
+
+	t.Run("RepoWithoutSpecialistsDirUnaffected", func(t *testing.T) {
+		noSpecRepo := makeFixtureRepo(t, fixtureOpts{
+			version:         "1.2.3",
+			unreleasedNotes: "### Added\n\n- No specialists.\n",
+		})
+		// Create empty .stewardkit without specialists/ subdir to ensure graceful skip.
+		if err := os.MkdirAll(filepath.Join(noSpecRepo, ".stewardkit"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		if rc := run([]string{"--repo", noSpecRepo, "--bump", "patch", "--date", "2026-12-18", "--json"}, &out, &errBuf); rc != 0 {
+			t.Fatalf("bump without specialists failed: rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+		}
+		var res BumpResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range res.UpdatedFiles {
+			if strings.HasPrefix(f, ".stewardkit/") {
+				t.Errorf("unexpected specialist entry in UpdatedFiles: %v", res.UpdatedFiles)
+			}
+		}
+	})
 }
 
 func TestBumpMinorAndMajorUpdateSecurityAndMarketplace(t *testing.T) {
@@ -528,6 +654,128 @@ func TestCheckPassesAndDetectsDriftAcrossAllManagedFiles(t *testing.T) {
 			t.Errorf("expected mismatch output to reference %s, got %s", m.rel, out.String())
 		}
 	}
+
+	t.Run("RepoSpecialistsCheckPassesAndDetectsDriftAndMalformedFrontmatter", func(t *testing.T) {
+		specRepo := makeFixtureRepo(t, fixtureOpts{version: "1.2.0"})
+		backendRel := writeFixtureSpecialist(t, specRepo, "backend",
+			makeSpecialistSkillContent("backend", `stewardkit_version: "1.2.0"`), false)
+		testingRel := writeFixtureSpecialist(t, specRepo, "testing",
+			makeSpecialistSkillContent("testing", `stewardkit_version: "1.2.0"`), false)
+
+		// 1. Passing --check --json reports all 8 files (6 static + 2 specialists).
+		var passOut, passErr bytes.Buffer
+		if rc := run([]string{"--repo", specRepo, "--check", "--json"}, &passOut, &passErr); rc != 0 {
+			t.Fatalf("expected --check rc=0 with specialists, got %d (%s)", rc, passOut.String())
+		}
+		var passPayload struct {
+			OK           bool     `json:"ok"`
+			Version      string   `json:"version"`
+			CheckedFiles []string `json:"checked_files"`
+		}
+		if err := json.Unmarshal(passOut.Bytes(), &passPayload); err != nil {
+			t.Fatalf("unmarshal pass JSON: %v", err)
+		}
+		wantChecked := append(append([]string(nil), CheckedFiles...), backendRel, testingRel)
+		if !passPayload.OK || passPayload.Version != "1.2.0" || !reflect.DeepEqual(passPayload.CheckedFiles, wantChecked) {
+			t.Fatalf("unexpected pass payload: %+v (want checked_files=%v)", passPayload, wantChecked)
+		}
+
+		// Plain-text summary reports total count (8).
+		var txtOut, txtErr bytes.Buffer
+		if rc := run([]string{"--repo", specRepo, "--check"}, &txtOut, &txtErr); rc != 0 {
+			t.Fatalf("expected plain --check rc=0, got %d (%s)", rc, txtErr.String())
+		}
+		if !strings.Contains(txtOut.String(), "OK: all 8 managed files match version 1.2.0") {
+			t.Errorf("unexpected plain --check output: %q", txtOut.String())
+		}
+
+		// 2. Drift, missing field, duplicate field, and malformed frontmatter detected.
+		badCases := []struct {
+			name    string
+			content string
+		}{
+			{
+				name:    "version_drift",
+				content: makeSpecialistSkillContent("backend", `stewardkit_version: "1.1.0"`),
+			},
+			{
+				name:    "missing_stewardkit_version",
+				content: "---\nname: stewardkit-tailored-backend\ndomain: backend\n---\n\nstewardkit_version: \"1.2.0\"\n",
+			},
+			{
+				name:    "duplicate_stewardkit_version",
+				content: "---\nname: stewardkit-tailored-backend\nstewardkit_version: \"1.2.0\"\nstewardkit_version: \"1.2.0\"\n---\n\n# Body\n",
+			},
+			{
+				name:    "unterminated_frontmatter",
+				content: "---\nname: stewardkit-tailored-backend\nstewardkit_version: \"1.2.0\"\n# no closing delimiter\n",
+			},
+			{
+				name:    "missing_opening_frontmatter",
+				content: "# No frontmatter\nstewardkit_version: \"1.2.0\"\n",
+			},
+		}
+
+		backendPath := filepath.Join(specRepo, filepath.FromSlash(backendRel))
+		origBackend := readBytes(t, specRepo, backendRel)
+		for _, tc := range badCases {
+			if err := os.WriteFile(backendPath, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var out, errBuf bytes.Buffer
+			rc := run([]string{"--repo", specRepo, "--check", "--json"}, &out, &errBuf)
+			if err := os.WriteFile(backendPath, origBackend, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if rc != 1 {
+				t.Errorf("%s: expected rc=1, got %d (out=%s)", tc.name, rc, out.String())
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(out.Bytes(), &payload); err != nil || payload["ok"] != false {
+				t.Errorf("%s: expected ok=false JSON, got %q", tc.name, out.String())
+			}
+			if !strings.Contains(out.String(), backendRel) {
+				t.Errorf("%s: expected output to reference %s, got %s", tc.name, backendRel, out.String())
+			}
+		}
+
+		// 3. Structural errors in .stewardkit/specialists fail closed.
+		// Missing SKILL.md under a domain directory.
+		emptyDomainDir := filepath.Join(specRepo, ".stewardkit", "specialists", "empty-domain")
+		if err := os.MkdirAll(emptyDomainDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := CheckVersions(specRepo); err == nil {
+			t.Errorf("expected CheckVersions to fail when specialist domain is missing SKILL.md")
+		}
+		if err := os.RemoveAll(emptyDomainDir); err != nil {
+			t.Fatal(err)
+		}
+
+		// Unexpected non-directory file inside .stewardkit/specialists.
+		strayFile := filepath.Join(specRepo, ".stewardkit", "specialists", "stray.txt")
+		if err := os.WriteFile(strayFile, []byte("oops"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := CheckVersions(specRepo); err == nil {
+			t.Errorf("expected CheckVersions to fail on stray non-directory file in .stewardkit/specialists")
+		}
+		if err := os.Remove(strayFile); err != nil {
+			t.Fatal(err)
+		}
+
+		// Invalid domain slug inside .stewardkit/specialists.
+		badSlugDir := filepath.Join(specRepo, ".stewardkit", "specialists", "Bad_Slug")
+		if err := os.MkdirAll(badSlugDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := CheckVersions(specRepo); err == nil {
+			t.Errorf("expected CheckVersions to fail on invalid specialist domain slug")
+		}
+		if err := os.RemoveAll(badSlugDir); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestExtractNotesReturnsTrimmedBodyAndRejectsMissingOrEmpty(t *testing.T) {
@@ -600,6 +848,31 @@ func TestCRLFLineEndingsPreservedAcrossAllFiles(t *testing.T) {
 	if !bytes.Contains(readBytes(t, repo, changelogRel), []byte("## [0.10.0] - 2026-12-14\r\n")) {
 		t.Error("CHANGELOG.md new heading missing CRLF")
 	}
+
+	t.Run("SpecialistSkillCRLFPreserved", func(t *testing.T) {
+		specRepo := makeFixtureRepo(t, fixtureOpts{
+			version:         "0.9.0",
+			unreleasedNotes: "### Added\n\n- Windows CRLF specialist check.\n",
+			crlf:            true,
+		})
+		specRel := writeFixtureSpecialist(t, specRepo, "backend",
+			makeSpecialistSkillContent("backend", `stewardkit_version: "0.9.0"`), true)
+
+		var outSpec, errSpec bytes.Buffer
+		if rc := run([]string{"--repo", specRepo, "--bump", "minor", "--date", "2026-12-14"}, &outSpec, &errSpec); rc != 0 {
+			t.Fatalf("CRLF bump with specialist failed: %s", errSpec.String())
+		}
+		raw := readBytes(t, specRepo, specRel)
+		if !bytes.Contains(raw, []byte("\r\nstewardkit_version: \"0.10.0\"\r\n")) {
+			t.Errorf("%s did not preserve CRLF around updated stewardkit_version:\n%q", specRel, string(raw))
+		}
+		if bytes.Contains(bytes.ReplaceAll(raw, []byte("\r\n"), nil), []byte("\n")) {
+			t.Errorf("%s contains bare LF after CRLF bump", specRel)
+		}
+		if !bytes.Contains(raw, []byte("stewardkit_version: \"1.2.3\"\r\n")) {
+			t.Errorf("%s body prose altered or lost CRLF", specRel)
+		}
+	})
 }
 
 func TestAtomicPrevalidationAndRollbackOnMidWriteFailure(t *testing.T) {
@@ -651,6 +924,43 @@ func TestAtomicPrevalidationAndRollbackOnMidWriteFailure(t *testing.T) {
 			t.Errorf("%s was not rolled back after mid-write failure", rel)
 		}
 	}
+
+	t.Run("MidWriteFailureOnSpecialistRollsBackAllEarlierFiles", func(t *testing.T) {
+		repoC := makeFixtureRepo(t, fixtureOpts{
+			version:         "0.9.0",
+			unreleasedNotes: "### Added\n\n- Specialist rollback test.\n",
+		})
+		backendRel := writeFixtureSpecialist(t, repoC, "backend",
+			makeSpecialistSkillContent("backend", `stewardkit_version: "0.9.0"`), false)
+		testingRel := writeFixtureSpecialist(t, repoC, "testing",
+			makeSpecialistSkillContent("testing", `stewardkit_version: "0.9.0"`), false)
+
+		allPaths := append(append([]string(nil), AllManagedFiles...), backendRel, testingRel)
+		snaps := make(map[string][]byte, len(allPaths))
+		for _, rel := range allPaths {
+			snaps[rel] = readBytes(t, repoC, rel)
+		}
+
+		prevFn := atomicWriteInRootFn
+		atomicWriteInRootFn = func(root, rel string, data []byte, perm os.FileMode) error {
+			if rel == testingRel {
+				return errors.New("simulated disk full on specialist skill")
+			}
+			return fsutil.WriteFileAtomicInRoot(root, rel, data, perm)
+		}
+		t.Cleanup(func() { atomicWriteInRootFn = prevFn })
+
+		_, bumpErr := BumpVersion(repoC, BumpOptions{BumpPart: "minor", ReleaseDate: "2026-12-14"})
+		atomicWriteInRootFn = prevFn
+		if bumpErr == nil || !strings.Contains(bumpErr.Error(), "simulated disk full on specialist skill") {
+			t.Fatalf("expected simulated disk full error on specialist, got %v", bumpErr)
+		}
+		for rel, orig := range snaps {
+			if !bytes.Equal(readBytes(t, repoC, rel), orig) {
+				t.Errorf("%s was not rolled back after specialist mid-write failure", rel)
+			}
+		}
+	})
 }
 
 func TestChangelogPreservesLeadingIndentationAndRejectsWhitespaceOnly(t *testing.T) {
@@ -861,4 +1171,69 @@ func TestSymlinkAndContainmentGuardsAcrossAllModes(t *testing.T) {
 	if err := json.Unmarshal(outCyc.Bytes(), &cycPayload); err != nil || cycPayload["ok"] != false {
 		t.Errorf("expected ok=false JSON for cyclic --repo, got %q", outCyc.String())
 	}
+
+	t.Run("SymlinkedSpecialistsDirOrSkillRejectedFailClosed", func(t *testing.T) {
+		outsideSpec := filepath.Join(outside, "specialists-outside")
+		outsideBackendDir := filepath.Join(outsideSpec, "backend")
+		if err := os.MkdirAll(outsideBackendDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideSkill := filepath.Join(outsideBackendDir, "SKILL.md")
+		if err := os.WriteFile(outsideSkill, []byte(makeSpecialistSkillContent("backend", `stewardkit_version: "0.9.0"`)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: symlinked .stewardkit/specialists directory.
+		repoSpecDirLink := makeFixtureRepo(t, fixtureOpts{version: "0.9.0", unreleasedNotes: "### Added\n\n- x.\n"})
+		if err := os.MkdirAll(filepath.Join(repoSpecDirLink, ".stewardkit"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideSpec, filepath.Join(repoSpecDirLink, ".stewardkit", "specialists")); err != nil {
+			t.Fatal(err)
+		}
+		beforeDirLink := readBytes(t, repoSpecDirLink, versionGoRel)
+		if _, _, err := CheckVersions(repoSpecDirLink); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected ErrSymlinkOrJunction from CheckVersions on symlinked specialists dir, got %v", err)
+		}
+		if _, err := BumpVersion(repoSpecDirLink, BumpOptions{BumpPart: "patch", ReleaseDate: "2026-12-14"}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected ErrSymlinkOrJunction from BumpVersion on symlinked specialists dir, got %v", err)
+		}
+		if !bytes.Equal(readBytes(t, repoSpecDirLink, versionGoRel), beforeDirLink) {
+			t.Fatal("version.go modified despite symlinked .stewardkit/specialists dir")
+		}
+
+		// Case 2: symlinked domain directory .stewardkit/specialists/backend.
+		repoDomainLink := makeFixtureRepo(t, fixtureOpts{version: "0.9.0", unreleasedNotes: "### Added\n\n- x.\n"})
+		if err := os.MkdirAll(filepath.Join(repoDomainLink, ".stewardkit", "specialists"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideBackendDir, filepath.Join(repoDomainLink, ".stewardkit", "specialists", "backend")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := CheckVersions(repoDomainLink); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected ErrSymlinkOrJunction from CheckVersions on symlinked domain dir, got %v", err)
+		}
+		if _, err := BumpVersion(repoDomainLink, BumpOptions{BumpPart: "patch", ReleaseDate: "2026-12-14"}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected ErrSymlinkOrJunction from BumpVersion on symlinked domain dir, got %v", err)
+		}
+
+		// Case 3: symlinked SKILL.md inside .stewardkit/specialists/backend/SKILL.md.
+		repoSkillLink := makeFixtureRepo(t, fixtureOpts{version: "0.9.0", unreleasedNotes: "### Added\n\n- x.\n"})
+		if err := os.MkdirAll(filepath.Join(repoSkillLink, ".stewardkit", "specialists", "backend"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideSkill, filepath.Join(repoSkillLink, ".stewardkit", "specialists", "backend", "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+		beforeSkillLink := readBytes(t, repoSkillLink, versionGoRel)
+		if _, _, err := CheckVersions(repoSkillLink); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected ErrSymlinkOrJunction from CheckVersions on symlinked SKILL.md, got %v", err)
+		}
+		if _, err := BumpVersion(repoSkillLink, BumpOptions{BumpPart: "patch", ReleaseDate: "2026-12-14"}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected ErrSymlinkOrJunction from BumpVersion on symlinked SKILL.md, got %v", err)
+		}
+		if !bytes.Equal(readBytes(t, repoSkillLink, versionGoRel), beforeSkillLink) {
+			t.Fatal("version.go modified despite symlinked specialist SKILL.md")
+		}
+	})
 }

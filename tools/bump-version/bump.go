@@ -27,6 +27,9 @@ const (
 	readmeRel            = "README.md"
 	securityRel          = "SECURITY.md"
 	changelogRel         = "CHANGELOG.md"
+	stewardkitDirRel     = ".stewardkit"
+	specialistsDirRel    = ".stewardkit/specialists"
+	specialistSkillFile  = "SKILL.md"
 
 	maxManagedFileBytes = 16 * 1024 * 1024
 )
@@ -59,8 +62,11 @@ var (
 	readmeRevAnyRe        = regexp.MustCompile(`(?m)^([ \t]*rev:[ \t]*)v([^\s]+)([ \t]*)$`)
 	securitySupportedRe   = regexp.MustCompile("(?m)^(\\|[ \\t]*`)(\\d+\\.\\d+)(\\.x`[ \\t]*\\|[ \\t]*Yes[ \\t]*\\|[ \\t]*)$")
 	securityUnsupportedRe = regexp.MustCompile("(?m)^(\\|[ \\t]*`<[ \\t]*)(\\d+\\.\\d+)(\\.0`[ \\t]*\\|[ \\t]*No[ \\t]*\\|[ \\t]*)$")
-	changelogUnreleasedRe = regexp.MustCompile(`(?m)^## \[Unreleased\][ \t]*$`)
-	changelogAnySectionRe = regexp.MustCompile(`(?m)^## \[([^\]]+)\]`)
+	changelogUnreleasedRe  = regexp.MustCompile(`(?m)^## \[Unreleased\][ \t]*$`)
+	changelogAnySectionRe  = regexp.MustCompile(`(?m)^## \[([^\]]+)\]`)
+	specialistDomainRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	specialistVersionKeyRe = regexp.MustCompile(`(?m)^[ \t]*stewardkit_version:`)
+	specialistVersionRe    = regexp.MustCompile(`(?m)^([ \t]*stewardkit_version:[ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s#\r\n]+))([ \t]*(?:#[^\r\n]*)?)$`)
 )
 
 // atomicWriteInRootFn is overridable in unit tests to exercise transactional rollback.
@@ -705,6 +711,187 @@ func planChangelogEdit(lfText string, newVer SemVer, releaseDate string, allowEm
 	return prefix + inserted + suffix, nil
 }
 
+// discoverSpecialistSkillsFromRoot inspects .stewardkit/specialists/ within an
+// already-open os.Root and returns the sorted list of repo-relative SKILL.md paths.
+// Returns (nil, nil) when .stewardkit or .stewardkit/specialists does not exist.
+// Fails closed on symlinks/junctions, non-directory entries, invalid domain slugs,
+// or missing/non-regular SKILL.md files.
+func discoverSpecialistSkillsFromRoot(rootHandle *os.Root) ([]string, error) {
+	info, err := rootHandle.Lstat(stewardkitDirRel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("inspect %s: %w", stewardkitDirRel, err)
+	}
+	if fsutil.IsInfoSymlinkOrJunction(info) {
+		return nil, fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, stewardkitDirRel)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", stewardkitDirRel)
+	}
+
+	specInfo, err := rootHandle.Lstat(specialistsDirRel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("inspect %s: %w", specialistsDirRel, err)
+	}
+	if fsutil.IsInfoSymlinkOrJunction(specInfo) {
+		return nil, fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, specialistsDirRel)
+	}
+	if !specInfo.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", specialistsDirRel)
+	}
+
+	dirFile, err := rootHandle.Open(specialistsDirRel)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", specialistsDirRel, err)
+	}
+	defer dirFile.Close()
+
+	openedInfo, err := dirFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", specialistsDirRel, err)
+	}
+	if fsutil.IsInfoSymlinkOrJunction(openedInfo) || !os.SameFile(specInfo, openedInfo) {
+		return nil, fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, specialistsDirRel)
+	}
+	if !openedInfo.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", specialistsDirRel)
+	}
+
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return nil, fmt.Errorf("read directory %s: %w", specialistsDirRel, err)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	skills := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		domainRel := specialistsDirRel + "/" + name
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, domainRel)
+		}
+		entryInfo, lstatErr := rootHandle.Lstat(domainRel)
+		if lstatErr != nil {
+			return nil, fmt.Errorf("inspect %s: %w", domainRel, lstatErr)
+		}
+		if fsutil.IsInfoSymlinkOrJunction(entryInfo) {
+			return nil, fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, domainRel)
+		}
+		if !entryInfo.IsDir() {
+			return nil, fmt.Errorf("unexpected non-directory entry in %s: %s", specialistsDirRel, domainRel)
+		}
+		if !specialistDomainRe.MatchString(name) {
+			return nil, fmt.Errorf("invalid specialist domain directory name %q in %s", name, specialistsDirRel)
+		}
+
+		skillRel := domainRel + "/" + specialistSkillFile
+		skillInfo, skillErr := rootHandle.Lstat(skillRel)
+		if skillErr != nil {
+			if errors.Is(skillErr, os.ErrNotExist) {
+				return nil, fmt.Errorf("missing %s: %w", skillRel, skillErr)
+			}
+			return nil, fmt.Errorf("inspect %s: %w", skillRel, skillErr)
+		}
+		if fsutil.IsInfoSymlinkOrJunction(skillInfo) {
+			return nil, fmt.Errorf("%w: %s", fsutil.ErrSymlinkOrJunction, skillRel)
+		}
+		if !skillInfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: %s", fsutil.ErrNotRegularFile, skillRel)
+		}
+		skills = append(skills, skillRel)
+	}
+	return skills, nil
+}
+
+func extractSpecialistFrontmatterBounds(lfText, relPath string) (int, int, error) {
+	const opening = "---\n"
+	if !strings.HasPrefix(lfText, opening) {
+		return 0, 0, fmt.Errorf("%s: missing YAML frontmatter opening delimiter", relPath)
+	}
+	pos := len(opening)
+	for pos <= len(lfText) {
+		nl := strings.IndexByte(lfText[pos:], '\n')
+		var line string
+		var nextPos int
+		if nl == -1 {
+			line = lfText[pos:]
+			nextPos = len(lfText) + 1
+		} else {
+			line = lfText[pos : pos+nl]
+			nextPos = pos + nl + 1
+		}
+		if line == "---" {
+			return len(opening), pos, nil
+		}
+		if nl == -1 {
+			break
+		}
+		pos = nextPos
+	}
+	return 0, 0, fmt.Errorf("%s: unterminated YAML frontmatter", relPath)
+}
+
+func parseSpecialistVersionMatch(frontmatter, relPath string) (string, []int, error) {
+	keyLocs := specialistVersionKeyRe.FindAllStringIndex(frontmatter, -1)
+	locs := specialistVersionRe.FindAllStringSubmatchIndex(frontmatter, -1)
+	if len(keyLocs) != 1 || len(locs) != 1 {
+		if len(keyLocs) > len(locs) {
+			return "", nil, fmt.Errorf("%s: malformed or duplicate `stewardkit_version` field in YAML frontmatter (found %d key(s), %d valid)", relPath, len(keyLocs), len(locs))
+		}
+		return "", nil, fmt.Errorf("%s: expected exactly 1 `stewardkit_version` field in YAML frontmatter, found %d", relPath, len(locs))
+	}
+	loc := locs[0]
+	var val string
+	switch {
+	case loc[4] >= 0:
+		val = frontmatter[loc[4]:loc[5]]
+	case loc[6] >= 0:
+		val = frontmatter[loc[6]:loc[7]]
+	case loc[8] >= 0:
+		val = frontmatter[loc[8]:loc[9]]
+	default:
+		return "", nil, fmt.Errorf("%s: empty `stewardkit_version` value in YAML frontmatter", relPath)
+	}
+	return val, loc, nil
+}
+
+func planSpecialistSkillEdit(lfText, relPath string, oldVer, newVer SemVer) (string, error) {
+	fmStart, fmEnd, err := extractSpecialistFrontmatterBounds(lfText, relPath)
+	if err != nil {
+		return "", err
+	}
+	frontmatter := lfText[fmStart:fmEnd]
+	foundVer, loc, err := parseSpecialistVersionMatch(frontmatter, relPath)
+	if err != nil {
+		return "", err
+	}
+	if foundVer != oldVer.String() {
+		return "", fmt.Errorf("%s: stewardkit_version is %q, expected %q", relPath, foundVer, oldVer.String())
+	}
+	prefix := frontmatter[loc[2]:loc[3]]
+	suffix := frontmatter[loc[10]:loc[11]]
+	updatedFM := frontmatter[:loc[0]] + prefix + `"` + newVer.String() + `"` + suffix + frontmatter[loc[1]:]
+	updated := lfText[:fmStart] + updatedFM + lfText[fmEnd:]
+
+	// Re-verify updated frontmatter has exactly 1 stewardkit_version == newVer.String().
+	reStart, reEnd, err := extractSpecialistFrontmatterBounds(updated, relPath)
+	if err != nil {
+		return "", fmt.Errorf("planned edit corrupted YAML frontmatter in %s: %w", relPath, err)
+	}
+	reVer, _, err := parseSpecialistVersionMatch(updated[reStart:reEnd], relPath)
+	if err != nil || reVer != newVer.String() {
+		return "", fmt.Errorf("planned edit did not cleanly update stewardkit_version to %s in %s", newVer.String(), relPath)
+	}
+	return updated, nil
+}
+
 // ExtractReleaseNotes returns the trimmed Markdown body of `## [<X.Y.Z>] - ...` from CHANGELOG.md.
 func ExtractReleaseNotes(repoRoot, versionStr string) (string, error) {
 	targetVer, err := ParseSemVer(versionStr)
@@ -741,25 +928,33 @@ func ExtractReleaseNotes(repoRoot, versionStr string) (string, error) {
 	return notes, nil
 }
 
-// CheckVersions verifies all 6 version-bearing managed files agree with internal/version/version.go.
+// CheckVersions verifies all version-bearing managed files (the 6 core managed files
+// plus any repo-stored specialist skills under .stewardkit/specialists/) agree with
+// internal/version/version.go.
 // Fatal errors (unreadable source-of-truth or symlink/containment violation) return a non-nil error.
 // Content drift or missing secondary files are reported in mismatches.
 func CheckVersions(repoRoot string) (SemVer, []string, error) {
+	ver, _, mismatches, err := checkVersionsWithFiles(repoRoot)
+	return ver, mismatches, err
+}
+
+func checkVersionsWithFiles(repoRoot string) (SemVer, []string, []string, error) {
 	resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot)
 	if err != nil {
-		return SemVer{}, nil, fmt.Errorf("resolve root %s: %w", repoRoot, err)
+		return SemVer{}, nil, nil, fmt.Errorf("resolve root %s: %w", repoRoot, err)
 	}
 	rootHandle, err := os.OpenRoot(resolvedRoot)
 	if err != nil {
-		return SemVer{}, nil, fmt.Errorf("open root %s: %w", resolvedRoot, err)
+		return SemVer{}, nil, nil, fmt.Errorf("open root %s: %w", resolvedRoot, err)
 	}
 	defer rootHandle.Close()
 
 	expected, _, _, _, err := readVersionGoInfoFromRoot(rootHandle)
 	if err != nil {
-		return SemVer{}, nil, err
+		return SemVer{}, nil, nil, err
 	}
 	expectedStr := expected.String()
+	checkedFiles := append([]string(nil), CheckedFiles...)
 	mismatches := make([]string, 0)
 
 	// 2 & 3. plugin.json and .claude-plugin/plugin.json
@@ -767,7 +962,7 @@ func CheckVersions(repoRoot string) (SemVer, []string, error) {
 		text, _, _, readErr := readUTF8FromOpenRoot(rootHandle, rel)
 		if readErr != nil {
 			if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) || errors.Is(readErr, fsutil.ErrPathEscapesRoot) {
-				return SemVer{}, nil, readErr
+				return SemVer{}, nil, nil, readErr
 			}
 			mismatches = append(mismatches, readErr.Error())
 			continue
@@ -787,7 +982,7 @@ func CheckVersions(repoRoot string) (SemVer, []string, error) {
 	// 4. .claude-plugin/marketplace.json
 	if mktText, _, _, readErr := readUTF8FromOpenRoot(rootHandle, claudeMarketplaceRel); readErr != nil {
 		if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) || errors.Is(readErr, fsutil.ErrPathEscapesRoot) {
-			return SemVer{}, nil, readErr
+			return SemVer{}, nil, nil, readErr
 		}
 		mismatches = append(mismatches, readErr.Error())
 	} else if mkt, parseErr := parseOrderedJSONObject(mktText, claudeMarketplaceRel); parseErr != nil {
@@ -828,7 +1023,7 @@ func CheckVersions(repoRoot string) (SemVer, []string, error) {
 	// 5. README.md
 	if readmeText, _, _, readErr := readUTF8FromOpenRoot(rootHandle, readmeRel); readErr != nil {
 		if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) || errors.Is(readErr, fsutil.ErrPathEscapesRoot) {
-			return SemVer{}, nil, readErr
+			return SemVer{}, nil, nil, readErr
 		}
 		mismatches = append(mismatches, readErr.Error())
 	} else {
@@ -851,7 +1046,7 @@ func CheckVersions(repoRoot string) (SemVer, []string, error) {
 	// 6. SECURITY.md
 	if secText, _, _, readErr := readUTF8FromOpenRoot(rootHandle, securityRel); readErr != nil {
 		if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) || errors.Is(readErr, fsutil.ErrPathEscapesRoot) {
-			return SemVer{}, nil, readErr
+			return SemVer{}, nil, nil, readErr
 		}
 		mismatches = append(mismatches, readErr.Error())
 	} else {
@@ -869,7 +1064,37 @@ func CheckVersions(repoRoot string) (SemVer, []string, error) {
 		}
 	}
 
-	return expected, mismatches, nil
+	// 7+. Repo-stored specialist skills (.stewardkit/specialists/<domain>/SKILL.md)
+	specialistRels, err := discoverSpecialistSkillsFromRoot(rootHandle)
+	if err != nil {
+		return SemVer{}, nil, nil, err
+	}
+	for _, rel := range specialistRels {
+		checkedFiles = append(checkedFiles, rel)
+		specText, _, _, readErr := readUTF8FromOpenRoot(rootHandle, rel)
+		if readErr != nil {
+			if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) || errors.Is(readErr, fsutil.ErrPathEscapesRoot) {
+				return SemVer{}, nil, nil, readErr
+			}
+			mismatches = append(mismatches, readErr.Error())
+			continue
+		}
+		fmStart, fmEnd, fmErr := extractSpecialistFrontmatterBounds(specText, rel)
+		if fmErr != nil {
+			mismatches = append(mismatches, fmErr.Error())
+			continue
+		}
+		foundVer, _, verErr := parseSpecialistVersionMatch(specText[fmStart:fmEnd], rel)
+		if verErr != nil {
+			mismatches = append(mismatches, verErr.Error())
+			continue
+		}
+		if foundVer != expectedStr {
+			mismatches = append(mismatches, fmt.Sprintf("%s: stewardkit_version is %q, expected %q", rel, foundVer, expectedStr))
+		}
+	}
+
+	return expected, checkedFiles, mismatches, nil
 }
 
 // BumpOptions configures a BumpVersion operation.
@@ -918,7 +1143,8 @@ func computeBumpManifestSHA256(edits []plannedEdit) (string, error) {
 	return hex.EncodeToString(digest[:]), nil
 }
 
-// BumpVersion validates and atomically applies a version bump across all 7 managed files.
+// BumpVersion validates and atomically applies a version bump across all 7 core
+// managed files plus any repo-stored specialist skills under .stewardkit/specialists/.
 func BumpVersion(repoRoot string, opts BumpOptions) (BumpResult, error) {
 	hasBump := opts.BumpPart != ""
 	hasVer := opts.ExplicitVersion != ""
@@ -973,7 +1199,7 @@ func BumpVersion(repoRoot string, opts BumpOptions) (BumpResult, error) {
 		}
 	}
 
-	// Read and pre-validate ALL 7 managed files in memory before touching disk.
+	// Read and pre-validate ALL managed files (7 core + repo specialists) in memory before touching disk.
 	pluginLF, pluginEOL, pluginRaw, err := readUTF8FromOpenRoot(rootHandle, pluginRel)
 	if err != nil {
 		return BumpResult{}, err
@@ -997,6 +1223,29 @@ func BumpVersion(repoRoot string, opts BumpOptions) (BumpResult, error) {
 	changelogLF, changelogEOL, changelogRaw, err := readUTF8FromOpenRoot(rootHandle, changelogRel)
 	if err != nil {
 		return BumpResult{}, err
+	}
+	specialistRels, err := discoverSpecialistSkillsFromRoot(rootHandle)
+	if err != nil {
+		return BumpResult{}, err
+	}
+	type specialistSnapshot struct {
+		rel string
+		lf  string
+		eol string
+		raw []byte
+	}
+	specialists := make([]specialistSnapshot, 0, len(specialistRels))
+	for _, rel := range specialistRels {
+		spLF, spEOL, spRaw, readErr := readUTF8FromOpenRoot(rootHandle, rel)
+		if readErr != nil {
+			return BumpResult{}, readErr
+		}
+		specialists = append(specialists, specialistSnapshot{
+			rel: rel,
+			lf:  spLF,
+			eol: spEOL,
+			raw: spRaw,
+		})
 	}
 	rootClosed = true
 	_ = rootHandle.Close()
@@ -1038,6 +1287,19 @@ func BumpVersion(repoRoot string, opts BumpOptions) (BumpResult, error) {
 		{rel: readmeRel, oldLF: readmeLF, newLF: newReadmeLF, eol: readmeEOL, origData: readmeRaw},
 		{rel: securityRel, oldLF: secLF, newLF: newSecLF, eol: secEOL, origData: secRaw},
 		{rel: changelogRel, oldLF: changelogLF, newLF: newChangelogLF, eol: changelogEOL, origData: changelogRaw},
+	}
+	for _, sp := range specialists {
+		newSpecLF, planErr := planSpecialistSkillEdit(sp.lf, sp.rel, oldVer, newVer)
+		if planErr != nil {
+			return BumpResult{}, planErr
+		}
+		planned = append(planned, plannedEdit{
+			rel:      sp.rel,
+			oldLF:    sp.lf,
+			newLF:    newSpecLF,
+			eol:      sp.eol,
+			origData: sp.raw,
+		})
 	}
 
 	updatedFiles := make([]string, 0, len(planned))
@@ -1155,7 +1417,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&repoPath, "repo", ".", "Path to the repository root (default: .).")
 	fs.StringVar(&bumpPart, "bump", "", "Increment the patch, minor, or major SemVer component.")
 	fs.StringVar(&explicitVersion, "version", "", "Explicit target SemVer X.Y.Z (must be strictly greater than current version).")
-	fs.BoolVar(&checkMode, "check", false, "Verify all 6 version-bearing managed files agree with internal/version/version.go.")
+	fs.BoolVar(&checkMode, "check", false, "Verify all version-bearing managed files (including repo-stored specialists under .stewardkit/specialists/) agree with internal/version/version.go.")
 	fs.StringVar(&extractNotesVer, "extract-notes", "", "Print the trimmed Markdown release notes for X.Y.Z from CHANGELOG.md.")
 	fs.StringVar(&releaseDate, "date", "", "Release date YYYY-MM-DD for CHANGELOG.md (default: UTC today).")
 	fs.BoolVar(&allowEmptyChangelog, "allow-empty-changelog", false, "Allow bumping even when `## [Unreleased]` has no notes.")
@@ -1244,7 +1506,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if checkMode {
-		ver, mismatches, err := CheckVersions(resolvedRepo)
+		ver, checkedFiles, mismatches, err := checkVersionsWithFiles(resolvedRepo)
 		if err != nil {
 			return emitError(stdout, stderr, asJSON, err)
 		}
@@ -1253,7 +1515,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 				_ = writeIndentedJSON(stdout, map[string]any{
 					"ok":            false,
 					"version":       ver.String(),
-					"checked_files": CheckedFiles,
+					"checked_files": checkedFiles,
 					"mismatches":    mismatches,
 				})
 			} else {
@@ -1268,10 +1530,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 			_ = writeIndentedJSON(stdout, map[string]any{
 				"ok":            true,
 				"version":       ver.String(),
-				"checked_files": CheckedFiles,
+				"checked_files": checkedFiles,
 			})
 		} else {
-			fmt.Fprintf(stdout, "OK: all %d managed files match version %s\n", len(CheckedFiles), ver.String())
+			fmt.Fprintf(stdout, "OK: all %d managed files match version %s\n", len(checkedFiles), ver.String())
 		}
 		return 0
 	}
