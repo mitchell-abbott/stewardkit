@@ -1,6 +1,6 @@
 {
   "name": "stewardkit",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Multi-harness specialist orchestration, intent-first quality bar, frozen read-only review sweeps, and findings tracking for software repositories.",
   "author": {
     "name": "Mitchell Abbott"

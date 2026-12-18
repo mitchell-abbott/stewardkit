@@ -398,7 +398,7 @@ stewardkit scaffold-ci --with-check-bar --with-sync-nits
 # .pre-commit-config.yaml (hooks use `language: system` and invoke the installed `stewardkit` binary on PATH)
 repos:
   - repo: https://github.com/mitchell-abbott/stewardkit
-    rev: v1.2.0
+    rev: v1.2.1
     hooks:
       - id: stewardkit-sync-check
       - id: stewardkit-check-tests
