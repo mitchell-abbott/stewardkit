@@ -6,15 +6,16 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/git-push-policy` | Dec 17, 2026, 7:08 PM CST | In progress | Complete `[stewardkit.git].push_policy` implementation, 8-key allowlist expansion, docs/skills/specialists updates, tests, and frozen review sweep -> PR -> `release/next` (for `v1.2.0`). |
+| `feat/git-push-policy` | Dec 17, 2026, 7:08 PM CST | In Progress (Round 2 doc fix applied for PP-R1-1 — awaiting Pre-Commit Fix-Verification Triage & Fresh Re-Review) | Complete `[stewardkit.git].push_policy` implementation, 8-key allowlist expansion, docs/skills/specialists updates, tests, and frozen review sweep -> PR -> `release/next` (for `v1.2.0`). |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — `[stewardkit.git].push_policy` & 8-Key Allowlist Implementation (`Dec 17, 2026, 7:08 PM CST`):** Branched `feat/git-push-policy` off `release/next` (`c33ce3a`, PR #262) to add owner-approved `[stewardkit.git].push_policy` (`"on-delivery"` default | `"every-commit"`), expand the personal/machine override allowlist from 7 to 8 keys (keeping all other `git.*` keys strictly locked), wire `--push-policy` on `init` / `user-config init` plus `sweep-prep` Live Repo-Context Packet and `check-delivery` reporting, and update bundled skills, `rules/AGENTS.md`, specialist blueprints/tailored skills, and project docs for `v1.2.0`.
+- **Step 2 — Round 1 Frozen Triple Audit, Independent Triage & Round 2 Fix Applied (`Dec 17, 2026, 7:27 PM CST`):** Ran Round 1 frozen triple audit at `de53c7d`: Performance Audit R1 CLEAN (`0 Critical | 0 High | 0 Medium | 0 Low`), Independent Security Audit R1 + `v1.2.0` Pre-Release Gate CLEARED (`0 Critical | 0 High | 0 Medium | 0 Low`), and Code Review R1 reported `1` Low Bar #4 doc finding (`CR-1`) with zero Go bugs. Independent Triager R1 recorded `1` Keep (`PP-R1-1`), `0` Open Follow-Up, `0` Drop, and routed `4` non-blocking nits to `docs/nits/{performance,coverage}.md`. Applied Round 2 Markdown-only fix to `README.md:252` and `skills/steward-init/SKILL.md:44` (zero `.go` changes).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | No findings yet. |
+| `PP-R1-1` | Keep (Low) | Bar #4 / Wrong Docs | Fixed | `README.md:252` and `skills/steward-init/SKILL.md:44` omitted `git.push_policy` from the `init --full` / minimal-TOML key enumeration -> updated both sites to include `git.push_policy` alongside `bar.security_audit` and `bar.performance_audit` (matching `internal/config/serialize.go`, `docs/configuration.md`, and `docs/how-it-works.md`). |
 
 ## Completed Branches
 
