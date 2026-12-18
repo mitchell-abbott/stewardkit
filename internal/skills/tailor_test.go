@@ -441,6 +441,91 @@ func TestInspectRepoContextManifestsFingerprintsAndRender(t *testing.T) {
 			t.Errorf("rockspec single-line = (rt=%q, deps=%v), want (lua >= 5.4, [busted])", rSingle.Runtime, rSingle.KeyDeps)
 		}
 	})
+
+	t.Run("crlf_invariant_fingerprints", func(t *testing.T) {
+		writeRepo := func(goMod, agents, intent string) string {
+			t.Helper()
+			dir := t.TempDir()
+			files := map[string]string{
+				"go.mod":         goMod,
+				"AGENTS.md":      agents,
+				"docs/intent.md": intent,
+			}
+			for rel, body := range files {
+				full := filepath.Join(dir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return dir
+		}
+
+		goModLF := "module example.com/crlf\n\ngo 1.24.0\n\nrequire github.com/spf13/cobra v1.9.1\n"
+		agentsLF := "# Repo Rules\n- Always normalize line endings when hashing.\n"
+		intentLF := "# Owner Intent\nCross-OS deterministic fingerprints.\n"
+
+		lfRepo := writeRepo(goModLF, agentsLF, intentLF)
+		crlfRepo := writeRepo(
+			strings.ReplaceAll(goModLF, "\n", "\r\n"),
+			strings.ReplaceAll(agentsLF, "\n", "\r\n"),
+			strings.ReplaceAll(intentLF, "\n", "\r\n"),
+		)
+		crRepo := writeRepo(
+			strings.ReplaceAll(goModLF, "\n", "\r"),
+			strings.ReplaceAll(agentsLF, "\n", "\r"),
+			strings.ReplaceAll(intentLF, "\n", "\r"),
+		)
+
+		testCfg := makeProjectConfig("repo", ".stewardkit/specialists", 30)
+		opts := TailorContextOptions{StewardKitVersion: "1.2.1"}
+
+		lfPkt, err := InspectRepoContext(context.Background(), lfRepo, testCfg, opts)
+		if err != nil {
+			t.Fatalf("InspectRepoContext(LF) failed: %v", err)
+		}
+		crlfPkt, err := InspectRepoContext(context.Background(), crlfRepo, testCfg, opts)
+		if err != nil {
+			t.Fatalf("InspectRepoContext(CRLF) failed: %v", err)
+		}
+		crPkt, err := InspectRepoContext(context.Background(), crRepo, testCfg, opts)
+		if err != nil {
+			t.Fatalf("InspectRepoContext(CR) failed: %v", err)
+		}
+
+		if lfPkt.Fingerprint.StackManifestHash != crlfPkt.Fingerprint.StackManifestHash {
+			t.Errorf("StackManifestHash differed between LF (%s) and CRLF (%s)", lfPkt.Fingerprint.StackManifestHash, crlfPkt.Fingerprint.StackManifestHash)
+		}
+		if lfPkt.Fingerprint.RulesHash != crlfPkt.Fingerprint.RulesHash {
+			t.Errorf("RulesHash differed between LF (%s) and CRLF (%s)", lfPkt.Fingerprint.RulesHash, crlfPkt.Fingerprint.RulesHash)
+		}
+		if lfPkt.Fingerprint.StackManifestHash != crPkt.Fingerprint.StackManifestHash {
+			t.Errorf("StackManifestHash differed between LF (%s) and standalone CR (%s)", lfPkt.Fingerprint.StackManifestHash, crPkt.Fingerprint.StackManifestHash)
+		}
+		if lfPkt.Fingerprint.RulesHash != crPkt.Fingerprint.RulesHash {
+			t.Errorf("RulesHash differed between LF (%s) and standalone CR (%s)", lfPkt.Fingerprint.RulesHash, crPkt.Fingerprint.RulesHash)
+		}
+
+		// Actual content edits must still change the corresponding hash.
+		if err := os.WriteFile(filepath.Join(crlfRepo, "go.mod"), []byte(strings.ReplaceAll(goModLF+"// edited\n", "\n", "\r\n")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(crlfRepo, "docs", "intent.md"), []byte(strings.ReplaceAll(intentLF+"Updated.\n", "\n", "\r\n")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		editedPkt, err := InspectRepoContext(context.Background(), crlfRepo, testCfg, opts)
+		if err != nil {
+			t.Fatalf("InspectRepoContext(edited CRLF) failed: %v", err)
+		}
+		if editedPkt.Fingerprint.StackManifestHash == lfPkt.Fingerprint.StackManifestHash {
+			t.Error("expected StackManifestHash to change after go.mod content edit")
+		}
+		if editedPkt.Fingerprint.RulesHash == lfPkt.Fingerprint.RulesHash {
+			t.Error("expected RulesHash to change after docs/intent.md content edit")
+		}
+	})
 }
 
 func TestInspectRepoContextContainmentSizeCapAndSecretRedaction(t *testing.T) {

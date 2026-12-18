@@ -301,9 +301,13 @@ func computeDeterministicHash(entries []hashedFileEntry) string {
 	})
 	h := sha256.New()
 	for _, e := range sorted {
+		// Normalize CRLF and standalone CR to LF so manifest/rule fingerprints stay
+		// invariant across Windows (core.autocrlf = true) and Unix/macOS checkouts
+		// while preserving existing LF hashes byte-for-byte.
+		normalized := strings.ReplaceAll(strings.ReplaceAll(e.content, "\r\n", "\n"), "\r", "\n")
 		_, _ = h.Write([]byte(e.relPath))
 		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(e.content))
+		_, _ = h.Write([]byte(normalized))
 		_, _ = h.Write([]byte{'\n'})
 	}
 	return hex.EncodeToString(h.Sum(nil))
