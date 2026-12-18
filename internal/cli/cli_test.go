@@ -892,6 +892,10 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	ucMap := showPayload["config"].(map[string]any)
+	gitMap, hasGit := ucMap["git"].(map[string]any)
+	if !hasGit || gitMap["push_policy"] != config.DefaultGitPushPolicy {
+		t.Errorf("unexpected user-config show git (fresh init must emit default push_policy): %+v", ucMap["git"])
+	}
 	specMap := ucMap["specialists"].(map[string]any)
 	if specMap["tailor_missing"] != "prompt" || specMap["min_match_score"] != 5.0 || specMap["ttl_days"] != 30.0 || specMap["installed_stale_days"] != 90.0 {
 		t.Errorf("unexpected user-config show specialists: %+v", specMap)
@@ -902,6 +906,18 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 	simpMap, hasSimp := ucMap["simplify"].(map[string]any)
 	if !hasSimp || simpMap["dedup_prescreen"] != true || simpMap["min_lines"] != 8.0 || simpMap["test_min_lines"] != 15.0 || simpMap["min_tokens"] != 50.0 {
 		t.Errorf("unexpected user-config show simplify: %+v", ucMap["simplify"])
+	}
+	// Fresh user-config init immediately passes user-config backfill as unchanged.
+	code, freshBFOut, errOut := runCLI(t, nil, "user-config", "backfill", "--home", initHome, "--json")
+	if code != 0 {
+		t.Fatalf("user-config backfill on fresh init failed (%d): %s %s", code, freshBFOut, errOut)
+	}
+	var freshBFResp map[string]any
+	if err := json.Unmarshal([]byte(freshBFOut), &freshBFResp); err != nil {
+		t.Fatal(err)
+	}
+	if freshBFResp["ok"] != true || freshBFResp["action"] != "unchanged" {
+		t.Errorf("fresh user-config init expected backfill action=unchanged, got %+v", freshBFResp)
 	}
 
 	// 4. user-config backfill --dry-run, real run, idempotent run, and human output.
@@ -928,8 +944,8 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 	if bfResp["ok"] != true || bfResp["action"] != "would-update" || bfResp["dry_run"] != true {
 		t.Errorf("unexpected dry-run JSON: %+v", bfResp)
 	}
-	if changes, ok := bfResp["changes"].([]any); !ok || len(changes) != 3 {
-		t.Errorf("unexpected dry-run changes: %+v", bfResp["changes"])
+	if changes, ok := bfResp["changes"].([]any); !ok || len(changes) != 4 {
+		t.Errorf("unexpected dry-run changes (want 4: catalog, git, specialists, simplify): %+v", bfResp["changes"])
 	}
 
 	code, realOut, errOut := runCLI(t, nil, "user-config", "backfill", "--home", home, "--json")
@@ -1035,6 +1051,10 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 	}
 	if cfgResp.Config.Specialists != config.DefaultSpecialistsConfig() {
 		t.Errorf("config --json Specialists = %+v, want defaults", cfgResp.Config.Specialists)
+	}
+	if cfgResp.Config.Git.PushPolicy != config.DefaultGitPushPolicy || cfgResp.Sources["git.push_policy"] != "user" {
+		t.Errorf("sync --backfill-config must not shadow user git.push_policy: got %q (%q), want %q (user)",
+			cfgResp.Config.Git.PushPolicy, cfgResp.Sources["git.push_policy"], config.DefaultGitPushPolicy)
 	}
 	for _, key := range []string{
 		"specialists.tailor_missing",

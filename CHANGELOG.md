@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- **User Config `[stewardkit.git].push_policy` Default Emission, Backfill, & `doctor` Detection:** Updated `stewardkit user-config init` to emit `[stewardkit.git]` `push_policy = "on-delivery"` by default (overridable via `--push-policy`), updated `stewardkit user-config backfill` to surgically backfill missing `[stewardkit.git].push_policy = "on-delivery"` (creating `[stewardkit.git]` if absent or inserting into an existing `[stewardkit.git]` section while preserving custom values, comments, and line endings), and updated `stewardkit doctor`'s `config_backfill` advisory to detect missing `[stewardkit.git].push_policy` in user config alongside `[stewardkit.specialists]` and `[stewardkit.simplify]`—while intentionally keeping `git.push_policy` omitted in `stewardkit sync --backfill-config` so shared `.stewardkit.toml` does not shadow personal user preferences.
+
 ## [1.2.0] - 2026-12-18
 
 ### Added

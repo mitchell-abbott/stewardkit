@@ -1654,10 +1654,25 @@ func checkSpecialists(
 	}
 }
 
+func formatOxfordList(items []string) string {
+	switch len(items) {
+	case 0:
+		return ""
+	case 1:
+		return items[0]
+	case 2:
+		return items[0] + " and " + items[1]
+	default:
+		return strings.Join(items[:len(items)-1], ", ") + ", and " + items[len(items)-1]
+	}
+}
+
 func summarizeMissingBackfillDefaults(changes []string) string {
-	var hasSpecialists, hasSimplify, hasLegacyCatalog bool
+	var hasGitPushPolicy, hasSpecialists, hasSimplify, hasLegacyCatalog bool
 	for _, c := range changes {
 		switch {
+		case strings.Contains(c, "[stewardkit.git]") || strings.Contains(c, "git.push_policy"):
+			hasGitPushPolicy = true
 		case strings.Contains(c, "[stewardkit.specialists]") || strings.Contains(c, "specialists."):
 			hasSpecialists = true
 		case strings.Contains(c, "[stewardkit.simplify]") || strings.Contains(c, "simplify."):
@@ -1667,6 +1682,9 @@ func summarizeMissingBackfillDefaults(changes []string) string {
 		}
 	}
 	var sections []string
+	if hasGitPushPolicy {
+		sections = append(sections, "[stewardkit.git].push_policy")
+	}
 	if hasSpecialists {
 		sections = append(sections, "[stewardkit.specialists]")
 	}
@@ -1675,9 +1693,9 @@ func summarizeMissingBackfillDefaults(changes []string) string {
 	}
 	switch {
 	case len(sections) > 0 && hasLegacyCatalog:
-		return fmt.Sprintf("missing %s defaults (and uses legacy recommended_specialist_catalog default)", strings.Join(sections, " and "))
+		return fmt.Sprintf("missing %s defaults (and uses legacy recommended_specialist_catalog default)", formatOxfordList(sections))
 	case len(sections) > 0:
-		return fmt.Sprintf("missing %s defaults", strings.Join(sections, " and "))
+		return fmt.Sprintf("missing %s defaults", formatOxfordList(sections))
 	case hasLegacyCatalog:
 		return "uses legacy recommended_specialist_catalog default"
 	default:

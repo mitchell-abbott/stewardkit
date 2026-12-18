@@ -3078,6 +3078,66 @@ installed_stale_days = 90
 	if bf2["ok"] != true || bf2["config_backfill"] != "unchanged" {
 		t.Errorf("second backfill expected unchanged: %+v", bf2)
 	}
+
+	// 7. End-to-end user-config backfill [stewardkit.git].push_policy & non-shadowing contract:
+	//    user push_policy = "every-commit" is preserved across user-config backfill and NOT shadowed
+	//    by sync --backfill-config in shared .stewardkit.toml.
+	t.Run("user_git_push_policy_backfill_and_non_shadowing", func(t *testing.T) {
+		ppHome := filepath.Join(tmpDir, "pp_backfill_home")
+		ppUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: ppHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, filepath.Dir(ppUCPath), filepath.Base(ppUCPath), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n\n[stewardkit.git]\ndelivery_mode = \"direct-merge\"\n")
+		code, out1, err1 := runCLI(t, nil, "user-config", "backfill", "--home", ppHome, "--json")
+		if code != 0 {
+			t.Fatalf("user-config backfill failed (%d): %s %s", code, out1, err1)
+		}
+		var resp1 map[string]any
+		if err := json.Unmarshal([]byte(out1), &resp1); err != nil {
+			t.Fatal(err)
+		}
+		if resp1["ok"] != true || resp1["action"] != "updated" {
+			t.Fatalf("expected updated user-config backfill, got %+v", resp1)
+		}
+		rawUC, err := os.ReadFile(ppUCPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(rawUC), "delivery_mode = \"direct-merge\"\npush_policy = \"on-delivery\"\n") {
+			t.Errorf("user-config backfill did not surgically insert push_policy into [stewardkit.git]:\n%s", string(rawUC))
+		}
+
+		// User switches push_policy to "every-commit": backfill is unchanged, and backfilled project repo inherits it!
+		customHome := filepath.Join(tmpDir, "pp_custom_home")
+		code, initOut, initErr := runCLI(t, nil, "user-config", "init", "--home", customHome, "--push-policy", "every-commit", "--json")
+		if code != 0 {
+			t.Fatalf("user-config init --push-policy every-commit failed (%d): %s %s", code, initOut, initErr)
+		}
+		code, idemOut, idemErr := runCLI(t, nil, "user-config", "backfill", "--home", customHome, "--json")
+		if code != 0 {
+			t.Fatalf("user-config backfill on fresh custom init failed (%d): %s %s", code, idemOut, idemErr)
+		}
+		var idemResp map[string]any
+		if err := json.Unmarshal([]byte(idemOut), &idemResp); err != nil || idemResp["action"] != "unchanged" {
+			t.Errorf("expected unchanged backfill after custom init, got %q err=%v", idemOut, err)
+		}
+		code, cfgOut, cfgErr := runCLI(t, nil, "config", v11Light, "--home", customHome, "--json")
+		if code != 0 {
+			t.Fatalf("config --json on backfilled project repo failed (%d): %s %s", code, cfgOut, cfgErr)
+		}
+		var cfgPayload struct {
+			Config  config.ConfigDict `json:"config"`
+			Sources map[string]string `json:"sources"`
+		}
+		if err := json.Unmarshal([]byte(cfgOut), &cfgPayload); err != nil {
+			t.Fatal(err)
+		}
+		if cfgPayload.Config.Git.PushPolicy != "every-commit" || cfgPayload.Sources["git.push_policy"] != "user" {
+			t.Errorf("backfilled .stewardkit.toml shadowed user push_policy: got %q (%q), want every-commit (user)",
+				cfgPayload.Config.Git.PushPolicy, cfgPayload.Sources["git.push_policy"])
+		}
+	})
 }
 
 // TestConfigMatrixDedupPrescreenProfilesFlagsAndExcludedMode pins Stage 2

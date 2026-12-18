@@ -3,10 +3,10 @@ name: stewardkit-tailored-devops
 description: "Repo-tailored DevOps, CI/CD & Infrastructure Specialist for Go (strict profile)"
 tailored: true
 domain: devops
-stewardkit_version: "1.1.0"
+stewardkit_version: "1.2.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
 rules_hash: "c048e5b3f9b70d59def1b11c75f9fd359abbb03b29718733d0abba067f315d87"
-generated_at: "2026-12-18T01:16:00Z"
+generated_at: "2026-12-18T02:43:00Z"
 ---
 
 # StewardKit DevOps, CI/CD & Release Engineering Specialist (`devops`)
