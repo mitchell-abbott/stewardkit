@@ -13,17 +13,18 @@ import (
 )
 
 type checkBarJSONPayload struct {
-	OK                  bool                           `json:"ok"`
-	Mode                string                         `json:"mode"`
-	Repo                string                         `json:"repo"`
-	BaseRef             *string                        `json:"base_ref"`
-	AllowProtected      bool                           `json:"allow_protected"`
-	Checks              []checks.CheckResult           `json:"checks"`
-	ProtectedViolations []string                       `json:"protected_violations"`
-	DocReaders          []testparsers.DocReaderFinding `json:"doc_readers"`
-	FigureViolations    []checkbar.FigureViolation     `json:"figure_violations"`
-	PrescreenFindings   []prescreens.PrescreenFinding  `json:"prescreen_findings"`
-	ParseErrors         []string                       `json:"parse_errors"`
+	OK                              bool                                      `json:"ok"`
+	Mode                            string                                    `json:"mode"`
+	Repo                            string                                    `json:"repo"`
+	BaseRef                         *string                                   `json:"base_ref"`
+	AllowProtected                  bool                                      `json:"allow_protected"`
+	Checks                          []checks.CheckResult                      `json:"checks"`
+	ProtectedViolations             []string                                  `json:"protected_violations"`
+	DocReaders                      []testparsers.DocReaderFinding            `json:"doc_readers"`
+	FigureViolations                []checkbar.FigureViolation                `json:"figure_violations"`
+	SpecialistGeneratedAtViolations []checkbar.SpecialistGeneratedAtViolation `json:"specialist_generated_at_violations"`
+	PrescreenFindings               []prescreens.PrescreenFinding             `json:"prescreen_findings"`
+	ParseErrors                     []string                                  `json:"parse_errors"`
 }
 
 func (a *App) newCheckBarCommand() *cobra.Command {
@@ -37,7 +38,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "check-bar [repo]",
-		Short: "Verify Bar gates: protected_files, universal doc_readers, and no_test_figures_in_docs.",
+		Short: "Verify Bar gates: protected_files, universal doc_readers, no_test_figures_in_docs, and specialist_generated_at.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			repoArg := "."
@@ -73,17 +74,18 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 
 			if asJSON {
 				payload := checkBarJSONPayload{
-					OK:                  redacted.OK,
-					Mode:                redacted.Mode,
-					Repo:                redacted.RepoRoot,
-					BaseRef:             redacted.BaseRef,
-					AllowProtected:      redacted.AllowProtected,
-					Checks:              redacted.Checks,
-					ProtectedViolations: redacted.ProtectedViolations,
-					DocReaders:          redacted.DocReaders,
-					FigureViolations:    redacted.FigureViolations,
-					PrescreenFindings:   redacted.PrescreenFindings,
-					ParseErrors:         redacted.ParseErrors,
+					OK:                              redacted.OK,
+					Mode:                            redacted.Mode,
+					Repo:                            redacted.RepoRoot,
+					BaseRef:                         redacted.BaseRef,
+					AllowProtected:                  redacted.AllowProtected,
+					Checks:                          redacted.Checks,
+					ProtectedViolations:             redacted.ProtectedViolations,
+					DocReaders:                      redacted.DocReaders,
+					FigureViolations:                redacted.FigureViolations,
+					SpecialistGeneratedAtViolations: redacted.SpecialistGeneratedAtViolations,
+					PrescreenFindings:               redacted.PrescreenFindings,
+					ParseErrors:                     redacted.ParseErrors,
 				}
 				if err := emitJSON(a.Stdout, payload); err != nil {
 					return a.emitError("check-bar", err, false)
@@ -99,6 +101,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 					len(redacted.ProtectedViolations)+
 					len(redacted.DocReaders)+
 					len(redacted.FigureViolations)+
+					len(redacted.SpecialistGeneratedAtViolations)+
 					len(redacted.PrescreenFindings)+
 					len(redacted.ParseErrors),
 			)
@@ -126,6 +129,17 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 					fmt.Sprintf("%s:%d [%s] %s \u2014 %s", fv.File, fv.Line, fv.Reason, checkbar.PythonReprString(fv.Match), fv.Excerpt),
 				})
 			}
+			for _, sv := range redacted.SpecialistGeneratedAtViolations {
+				detail := fmt.Sprintf("%s \u2014 %s", sv.File, sv.Reason)
+				if sv.BaseGeneratedAt != "" || sv.CurrentGeneratedAt != "" {
+					detail = fmt.Sprintf("%s (base: %q, current: %q)", detail, sv.BaseGeneratedAt, sv.CurrentGeneratedAt)
+				}
+				rows = append(rows, [3]string{
+					checks.StatusFail,
+					"specialist_generated_at",
+					detail,
+				})
+			}
 			for _, pf := range redacted.PrescreenFindings {
 				rows = append(rows, [3]string{
 					pf.Severity,
@@ -145,7 +159,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against for protected_files (default: configured git.default_branch).")
+	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against for protected_files, specialist_generated_at, and static pre-screens (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
 	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen, dedup_prescreen).")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")

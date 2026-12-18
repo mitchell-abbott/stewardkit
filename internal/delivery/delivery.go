@@ -1466,10 +1466,6 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	if relSub != "." {
 		repoSubpath = filepath.ToSlash(relSub)
 	}
-	scope := "."
-	if repoSubpath != "" {
-		scope = ":(literal)" + repoSubpath
-	}
 
 	rawBase := cfg.Git.DefaultBranch
 	if opts.BaseRef != nil {
@@ -1527,6 +1523,15 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 
 	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
 
+	scope := "."
+	if repoSubpath != "" {
+		if caseInsensitive {
+			scope = ":(icase,literal)" + repoSubpath
+		} else {
+			scope = ":(literal)" + repoSubpath
+		}
+	}
+
 	statusRes, statusErr := gitutil.RunGit(
 		ctx,
 		gitToplevel,
@@ -1581,7 +1586,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		return diffEntries, nil
 	}
 
-	checkList := make([]checks.CheckResult, 0, 12)
+	checkList := make([]checks.CheckResult, 0, 14)
 
 	// 1. working_tree (FAIL if dirty)
 	if !dirty {
@@ -1627,7 +1632,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	// 3. git_hygiene
 	checkList = append(checkList, doctor.CheckGitHygiene(ctx, root, cfg))
 
-	// 4. repo_sync, tests_parity / doc_readers, protected_files, no_test_figures_in_docs
+	// 4. repo_sync, tests_parity / doc_readers, protected_files, no_test_figures_in_docs, specialist_generated_at
 	if cfg.Mode == config.ModeProject {
 		sharedCfg, serr := config.Load(ctx, root, config.LoadOptions{
 			DisableLocal: true,
@@ -1672,6 +1677,33 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	checkList = append(checkList, protCheck)
 
 	checkList = append(checkList, checkDeliveryNoTestFigures(root, cfg))
+
+	var committedSpecPaths []string
+	if cfg.Mode == config.ModeProject && cfg.Specialists.Storage == "repo" && strings.TrimSpace(cfg.Specialists.RepoDir) != "" {
+		specDiffEntries, specDiffErr := loadDiffEntries(fmt.Sprintf("unable to inspect git diff against %s", checkbar.PythonReprString(effectiveBase)))
+		if specDiffErr != nil {
+			return nil, specDiffErr
+		}
+		committedSpecPaths = changedPathsFromDiffEntries(specDiffEntries, repoSubpath, caseInsensitive)
+	}
+	specGenCheck, specGenErr := checkbar.CheckSpecialistGeneratedAtWithResolvedGit(ctx, root, cfg, checkbar.ResolvedGitInput{
+		GitToplevel:           gitToplevel,
+		RepoSubpath:           repoSubpath,
+		EffectiveBase:         effectiveBase,
+		DiffBase:              diffBase,
+		HeadSHA:               headSHA,
+		CaseInsensitive:       caseInsensitive,
+		CommittedChangedPaths: committedSpecPaths,
+		HasWorktreeChanges:    hasWorktreeChanges,
+	})
+	if specGenErr != nil {
+		var cbErr *checkbar.CheckBarError
+		if errors.As(specGenErr, &cbErr) {
+			return nil, &DeliveryError{Msg: cbErr.Error(), Err: cbErr}
+		}
+		return nil, &DeliveryError{Msg: specGenErr.Error(), Err: specGenErr}
+	}
+	checkList = append(checkList, specGenCheck)
 
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	if !opts.NoPrescreens {

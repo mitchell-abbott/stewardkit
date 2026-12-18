@@ -27,6 +27,12 @@ This repository dogfoods `stewardkit` itself: a Go `>=1.24` single static binary
 - Semantic English NLP heuristics in `internal/skills/validate.go`—including double-negation inversions (e.g., `Never block <payload>`, `Won't delay or block <payload>`, `Cease to block <payload>`), multi-verb English grammar trees, and prose-nuance disambiguation—are **explicitly blocked non-goals** (`docs/intent.md` 1.17, `docs/configuration.md`).
 - Planners, implementers, reviewers, and triagers MUST reject or drop such requests and findings as out-of-bar **before** starting work unless the owner explicitly approves a design change (prefer simple fail-closed structural invariants or human/PR review instead).
 
+## Specialist `generated_at` Hard Rule
+
+- `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` YAML frontmatter strictly tracks **Markdown body updates**.
+- Update `generated_at` ONLY when creating a new specialist or editing its Markdown body; NEVER modify `generated_at` during version-only or frontmatter-only refreshes (such as `stewardkit_version` or `rules_hash`/`stack_manifest_hash` metadata syncs), and ALWAYS update `generated_at` whenever modifying an existing specialist's Markdown body.
+- Enforced deterministically by the `specialist_generated_at` gate in `stewardkit check-bar`, `sweep-prep`, and `check-delivery`.
+
 <!-- stewardkit:start -->
 ## Workflow Contract (`stewardkit`)
 

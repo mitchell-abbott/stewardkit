@@ -771,7 +771,8 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 	sec := 1
 	fmt.Fprintf(&b, "## %d. Exact Required YAML Frontmatter\n\n", sec)
 	sec++
-	b.WriteString("Copy this YAML frontmatter block verbatim at the top of the tailored `SKILL.md` (do not omit or alter fingerprint keys):\n\n")
+	b.WriteString("Copy this YAML frontmatter block verbatim at the top of the tailored `SKILL.md` (do not omit or alter fingerprint keys).\n\n")
+	b.WriteString("> **`generated_at` Body-Only Hard Rule**: `generated_at` strictly tracks when the specialist's Markdown body content was authored or modified. Set/update `generated_at` ONLY when creating a new specialist or editing its Markdown body; NEVER alter `generated_at` on version-only or frontmatter-only refreshes (and always update `generated_at` whenever modifying an existing specialist's Markdown body).\n\n")
 	b.WriteString(markdownFence(yamlBuf.String(), "yaml"))
 	b.WriteString("\n\n")
 
@@ -813,6 +814,7 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 	b.WriteString("- **Stack-Grounding Mandate**: Anchor invariants, idioms, failure modes, and verification commands directly to this repository's detected languages, runtimes, manifests, dependencies, and configured test command.\n")
 	b.WriteString("- **Secret & Hygiene Mandate**: Never embed credentials, tokens, private keys, or machine-local secret paths in the tailored skill.\n")
 	b.WriteString("- **Hard-Ban Fidelity**: Preserve all StewardKit Hard Bans (read-only reviewer discipline, no un-swept post-sweep pushes, mandatory independent triage & Round 2+ fix verification, no unapproved edits to `bar.protected_files`, and never weakening safety guards).\n")
+	b.WriteString("- **`generated_at` Body-Only Hard Rule**: `generated_at` strictly tracks when the specialist's Markdown body content was authored or modified. Set/update `generated_at` ONLY when creating a new specialist or editing its Markdown body; NEVER alter `generated_at` on version-only or frontmatter-only refreshes (and always update `generated_at` whenever modifying an existing specialist's Markdown body).\n")
 	if storage == TailoredStorageCache {
 		b.WriteString("- **Zero-Footprint Storage Guard**: Write ONLY to the external cache target path above; never create or modify files inside the repository workspace.\n")
 	} else {

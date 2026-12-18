@@ -5,8 +5,8 @@ tailored: true
 domain: devops
 stewardkit_version: "1.2.1"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "c048e5b3f9b70d59def1b11c75f9fd359abbb03b29718733d0abba067f315d87"
-generated_at: "2026-12-18T02:43:00Z"
+rules_hash: "dec5c965c71c6b1b073531293b7709479a226b7ee27a896e3c3e7032f801ae5a"
+generated_at: "2026-12-18T04:24:00Z"
 ---
 
 # StewardKit DevOps, CI/CD & Release Engineering Specialist (`devops`)
@@ -155,3 +155,4 @@ Run local verification commands before committing DevOps, CI, release-tool, or i
   - `bar.require_tests_doc_parity = true`: every added/removed `*_test.go` file (including under `tools/` and `internal/scaffoldci/`) requires a matching `### <file>` section in `docs/tests.md` verified by `stewardkit check-tests`.
   - Keep managed workflow markers like `` `<!-- stewardkit:start -->` `` and `` `<!-- stewardkit:end -->` `` intact and verified by `stewardkit sync --check`.
   - Respect the **Gate E Static Guardrail Non-Goal** (`AGENTS.md`, `docs/intent.md` 1.17): reject semantic English NLP heuristic requests in `internal/skills/validate.go` in favor of fail-closed structural invariants and human/PR review.
+- **Specialist `generated_at` Hard Rule (`AGENTS.md`)**: `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and `check-delivery`).

@@ -2108,4 +2108,48 @@ func TestRenderTailorBriefContractAndGuardrails(t *testing.T) {
 			t.Fatalf("expected backtick-safe TargetPath code span:\n%s", injBrief)
 		}
 	})
+
+	t.Run("generated_at_body_only_hard_rule", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			storage    TailoredStorageKind
+			targetPath string
+		}{
+			{
+				name:       "cache",
+				storage:    TailoredStorageCache,
+				targetPath: "/tmp/cache/stewardkit/tailored/abc/backend/SKILL.md",
+			},
+			{
+				name:       "repo",
+				storage:    TailoredStorageRepo,
+				targetPath: ".stewardkit/specialists/backend/SKILL.md",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rendered, err := RenderTailorBrief(TailorBriefOptions{
+					Domain:     "backend",
+					Context:    pkt,
+					Storage:    tc.storage,
+					TargetPath: tc.targetPath,
+					Now:        func() time.Time { return fixedNow },
+				})
+				if err != nil {
+					t.Fatalf("RenderTailorBrief(%s): %v", tc.name, err)
+				}
+				const wantRule = "`generated_at` Body-Only Hard Rule"
+				if strings.Count(rendered, wantRule) < 2 {
+					t.Errorf("brief(%s) expected %q in both Section 1 (frontmatter) and final Authoring Quality section, count=%d", tc.name, wantRule, strings.Count(rendered, wantRule))
+				}
+				for _, phrase := range []string{
+					"NEVER alter `generated_at` on version-only or frontmatter-only refreshes",
+					"always update `generated_at` whenever modifying an existing specialist's Markdown body",
+				} {
+					if !strings.Contains(rendered, phrase) {
+						t.Errorf("brief(%s) missing hard-rule phrase %q", tc.name, phrase)
+					}
+				}
+			})
+		}
+	})
 }
