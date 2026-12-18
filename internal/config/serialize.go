@@ -128,6 +128,11 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 	}
 	lines = append(lines,
 		fmt.Sprintf("merge_strategy = %s", tomlStr(cfg.Git.MergeStrategy)),
+	)
+	if full || cfg.Git.PushPolicy != DefaultGitPushPolicy {
+		lines = append(lines, fmt.Sprintf("push_policy = %s", tomlStr(cfg.Git.PushPolicy)))
+	}
+	lines = append(lines,
 		fmt.Sprintf("blocked_staged_globs = %s", tomlStrList(cfg.Git.BlockedStagedGlobs)),
 		"",
 		"[stewardkit.hygiene]",
@@ -241,6 +246,7 @@ type UserConfigInitOptions struct {
 	RequireSpecialistSkills      *bool
 	RecommendedSpecialistCatalog *string
 	DeliveryMode                 *string
+	PushPolicy                   *string
 	BlockedStagedGlobs           []string
 	HasBlockedStagedGlobs        bool
 	MinFreeDiskGB                float64
@@ -332,6 +338,9 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 	gitChecked := DefaultGitConfig()
 	if opts.DeliveryMode != nil {
 		gitChecked.DeliveryMode = *opts.DeliveryMode
+	}
+	if opts.PushPolicy != nil {
+		gitChecked.PushPolicy = *opts.PushPolicy
 	}
 	if opts.HasBlockedStagedGlobs {
 		gitChecked.BlockedStagedGlobs = slices.Clone(opts.BlockedStagedGlobs)
@@ -437,10 +446,13 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		lines = append(lines, fmt.Sprintf("recommended_specialist_catalog = %s", tomlStr(catalog)))
 	}
 
-	if opts.DeliveryMode != nil || opts.HasBlockedStagedGlobs {
+	if opts.DeliveryMode != nil || opts.PushPolicy != nil || opts.HasBlockedStagedGlobs {
 		lines = append(lines, "", "[stewardkit.git]")
 		if opts.DeliveryMode != nil {
 			lines = append(lines, fmt.Sprintf("delivery_mode = %s", tomlStr(gitChecked.DeliveryMode)))
+		}
+		if opts.PushPolicy != nil {
+			lines = append(lines, fmt.Sprintf("push_policy = %s", tomlStr(gitChecked.PushPolicy)))
 		}
 		if opts.HasBlockedStagedGlobs {
 			lines = append(lines, fmt.Sprintf("blocked_staged_globs = %s", tomlStrList(gitChecked.BlockedStagedGlobs)))

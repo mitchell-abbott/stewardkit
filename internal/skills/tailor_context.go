@@ -222,6 +222,7 @@ type RepoPolicyCues struct {
 	Profile           string   `json:"profile"`
 	OrchestrationMode string   `json:"orchestration_mode"`
 	DefaultBranch     string   `json:"default_branch"`
+	PushPolicy        string   `json:"push_policy,omitempty"`
 	TestCommand       []string `json:"test_command,omitempty"`
 	ProtectedFiles    []string `json:"protected_files,omitempty"`
 	RuleFiles         []string `json:"rule_files,omitempty"`
@@ -618,6 +619,7 @@ func InspectRepoContext(
 		Profile:           "standard",
 		OrchestrationMode: "auto",
 		DefaultBranch:     "main",
+		PushPolicy:        config.DefaultGitPushPolicy,
 	}
 	if cfg != nil {
 		if cfg.Mode != "" {
@@ -631,6 +633,9 @@ func InspectRepoContext(
 		}
 		if cfg.Git.DefaultBranch != "" {
 			policy.DefaultBranch = sanitizeFact(cfg.Git.DefaultBranch)
+		}
+		if cfg.Git.PushPolicy != "" {
+			policy.PushPolicy = sanitizeFact(cfg.Git.PushPolicy)
 		}
 		if len(cfg.Tests.Command) > 0 {
 			redactedCmd := make([]string, 0, len(cfg.Tests.Command))
@@ -2267,6 +2272,9 @@ func (p *RepoContextPacket) RenderCompactRepoContext() string {
 		markdownCodeSpan(sanitizeFact(p.Policy.OrchestrationMode)),
 	)
 	fmt.Fprintf(&b, "- **Default Branch**: %s\n", markdownCodeSpan(sanitizeFact(p.Policy.DefaultBranch)))
+	if p.Policy.PushPolicy != "" {
+		fmt.Fprintf(&b, "- **Push Policy**: %s\n", markdownCodeSpan(sanitizeFact(p.Policy.PushPolicy)))
+	}
 	if len(p.Languages) > 0 {
 		fmt.Fprintf(&b, "- **Languages**: %s\n", markdownCodeSpanList(p.Languages))
 	}

@@ -11,7 +11,7 @@ description: >-
 
 ## When to use
 
-Use when planning, delegating, or coordinating repo work. Read `.stewardkit.toml` (plus valid user/local overrides; see `steward-init` for precedence, profiles, and 7-key allowlist).
+Use when planning, delegating, or coordinating repo work. Read `.stewardkit.toml` (plus valid user/local overrides; see `steward-init` for precedence, profiles, and 8-key allowlist).
 - **Global Mode (no `.stewardkit.toml`):** Zero-footprint (never create kit files in-repo), honor repo rules first, skip git in non-git folders, and stay silent when `mode = "excluded"`.
 
 Related: `steward-init`, `steward-intent-bar`, `steward-sweep`, `steward-simplify`.

@@ -35,6 +35,9 @@ const (
 	// migrated to "" by `stewardkit sync --backfill-config` and `stewardkit user-config backfill`.
 	LegacyDefaultSpecialistCatalog = "https://github.com/msitarzewski/agency-agents"
 
+	// Default [stewardkit.git] settings.
+	DefaultGitPushPolicy = "on-delivery"
+
 	// Default [stewardkit.specialists] settings.
 	DefaultSpecialistsTailorMissing      = "auto"
 	DefaultSpecialistsStorage            = "cache"
@@ -66,6 +69,7 @@ var (
 	ValidOrchestrationModes = []string{"auto", "subagents", "single-agent"}
 	ValidDeliveryModes      = []string{"pull-request", "direct-merge"}
 	ValidMergeStrategies    = []string{"no-ff", "squash", "ff-only"}
+	ValidPushPolicies       = []string{"on-delivery", "every-commit"}
 	ValidClockFormats       = []string{"12h", "24h"}
 	ValidSkillsModes        = []string{"global"}
 	ValidAntigravityFiles   = []string{"AGENTS.md", "GEMINI.md"}
@@ -148,6 +152,7 @@ var (
 		"default_branch",
 		"delivery_mode",
 		"merge_strategy",
+		"push_policy",
 		"blocked_staged_globs",
 	)
 	hygieneKeys = toSet(
@@ -196,20 +201,23 @@ var (
 		"ignore_globs",
 	)
 
-	// Exact 7-key allowlist for .stewardkit.local.toml and Project Mode user fallbacks:
+	// Exact 8-key allowlist for .stewardkit.local.toml and Project Mode user fallbacks:
 	//   1. orchestration_mode
 	//   2. recommended_specialist_catalog
-	//   3. docs.timezone
-	//   4. docs.clock_format
-	//   5. hygiene.min_free_disk_gb
-	//   6. hygiene.disk_check_path
-	//   7. hygiene.allow_overnight_loops
+	//   3. git.push_policy
+	//   4. docs.timezone
+	//   5. docs.clock_format
+	//   6. hygiene.min_free_disk_gb
+	//   7. hygiene.disk_check_path
+	//   8. hygiene.allow_overnight_loops
 	LocalAllowedStewardkitKeys = toSet("orchestration_mode", "recommended_specialist_catalog")
-	LocalAllowedTables         = toSet("docs", "hygiene")
+	LocalAllowedTables         = toSet("git", "docs", "hygiene")
+	LocalAllowedGitKeys        = toSet("push_policy")
 	LocalAllowedDocsKeys       = toSet("timezone", "clock_format")
 	LocalAllowedHygieneKeys    = toSet("min_free_disk_gb", "disk_check_path", "allow_overnight_loops")
-	localLockedTables          = toSet("bar", "git", "tests", "specialists", "simplify")
+	localLockedTables          = toSet("bar", "tests", "specialists", "simplify")
 	localLockedStewardkitKeys  = setDiff(stewardkitKeys, LocalAllowedStewardkitKeys, LocalAllowedTables, localLockedTables)
+	localLockedGitKeys         = setDiff(gitKeys, LocalAllowedGitKeys)
 	localLockedDocsKeys        = setDiff(docsKeys, LocalAllowedDocsKeys)
 	localLockedHygieneKeys     = setDiff(hygieneKeys, LocalAllowedHygieneKeys)
 
@@ -228,7 +236,7 @@ var (
 		"simplify",
 		"projectless",
 	)
-	UserAllowedGitKeys         = toSet("delivery_mode", "blocked_staged_globs")
+	UserAllowedGitKeys         = toSet("delivery_mode", "push_policy", "blocked_staged_globs")
 	UserAllowedHygieneKeys     = toSet("min_free_disk_gb", "disk_check_path", "max_followups_before_checkin", "allow_overnight_loops")
 	UserAllowedBarKeys         = toSet("security_audit", "performance_audit")
 	UserAllowedDocsKeys        = toSet("timezone", "clock_format")
@@ -323,6 +331,7 @@ type GitConfig struct {
 	DefaultBranch      string   `json:"default_branch"`
 	DeliveryMode       string   `json:"delivery_mode"`
 	MergeStrategy      string   `json:"merge_strategy"`
+	PushPolicy         string   `json:"push_policy"`
 	BlockedStagedGlobs []string `json:"blocked_staged_globs"`
 }
 
@@ -332,6 +341,7 @@ func DefaultGitConfig() GitConfig {
 		DefaultBranch:      "main",
 		DeliveryMode:       "pull-request",
 		MergeStrategy:      "no-ff",
+		PushPolicy:         DefaultGitPushPolicy,
 		BlockedStagedGlobs: slices.Clone(DefaultBlockedStagedGlobs),
 	}
 }
@@ -364,6 +374,13 @@ func (g *GitConfig) Validate() error {
 			"git.merge_strategy must be one of %s (got %q)",
 			strings.Join(ValidMergeStrategies, ", "),
 			g.MergeStrategy,
+		)
+	}
+	if !slices.Contains(ValidPushPolicies, g.PushPolicy) {
+		return newConfigError(
+			"git.push_policy must be one of %s (got %q)",
+			strings.Join(ValidPushPolicies, ", "),
+			g.PushPolicy,
 		)
 	}
 
@@ -921,6 +938,7 @@ func (c *Config) ToDict() ConfigDict {
 			DefaultBranch:      c.Git.DefaultBranch,
 			DeliveryMode:       c.Git.DeliveryMode,
 			MergeStrategy:      c.Git.MergeStrategy,
+			PushPolicy:         c.Git.PushPolicy,
 			BlockedStagedGlobs: nonNilStrings(c.Git.BlockedStagedGlobs),
 		},
 		Hygiene: c.Hygiene,
@@ -973,6 +991,7 @@ func (d ConfigDict) FlatItems() []KeyValue {
 		{"git.default_branch", d.Git.DefaultBranch},
 		{"git.delivery_mode", d.Git.DeliveryMode},
 		{"git.merge_strategy", d.Git.MergeStrategy},
+		{"git.push_policy", d.Git.PushPolicy},
 		{"git.blocked_staged_globs", d.Git.BlockedStagedGlobs},
 		{"hygiene.min_free_disk_gb", d.Hygiene.MinFreeDiskGB},
 		{"hygiene.disk_check_path", d.Hygiene.DiskCheckPath},
@@ -1245,7 +1264,7 @@ func (u *UserConfig) FlatItems() []KeyValue {
 			items = append(items, KeyValue{Key: key, Value: v})
 		}
 	}
-	for _, key := range []string{"delivery_mode", "blocked_staged_globs"} {
+	for _, key := range []string{"delivery_mode", "push_policy", "blocked_staged_globs"} {
 		if v, ok := u.Git[key]; ok {
 			items = append(items, KeyValue{Key: "git." + key, Value: v})
 		}

@@ -69,7 +69,7 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 			}
 			rows = append(rows,
 				[3]string{"INFO", "branch", fmt.Sprintf("%s (%s mode)", report.Branch, report.Mode)},
-				[3]string{"INFO", "delivery", fmt.Sprintf("mode=%s, strategy=%s, base=%s", report.DeliveryMode, report.MergeStrategy, report.BaseRef)},
+				[3]string{"INFO", "delivery", fmt.Sprintf("mode=%s, strategy=%s, push=%s, base=%s", report.DeliveryMode, report.MergeStrategy, report.PushPolicy, report.BaseRef)},
 			)
 			printTable(a.Stdout, rows)
 			if !report.OK {

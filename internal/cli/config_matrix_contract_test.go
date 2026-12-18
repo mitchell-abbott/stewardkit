@@ -1314,6 +1314,7 @@ harnesses = ["claude"]
 default_branch = "develop"
 delivery_mode = "direct-merge"
 merge_strategy = "squash"
+push_policy = "every-commit"
 blocked_staged_globs = [".env", ".env.*", "!.env.example", "*.secret", "!public.secret", "public.secret"]
 
 [stewardkit.hygiene]
@@ -1345,9 +1346,9 @@ require_tests_doc_parity = false
 	if err != nil {
 		t.Fatalf("CheckDelivery(direct-merge) failed: %v", err)
 	}
-	if !delivDM.OK || ghCalled || delivDM.DeliveryMode != "direct-merge" || delivDM.MergeStrategy != "squash" || delivDM.BaseRef != "develop" {
-		t.Errorf("direct-merge delivery mismatch: ok=%v ghCalled=%v mode=%q strat=%q base=%q checks=%+v",
-			delivDM.OK, ghCalled, delivDM.DeliveryMode, delivDM.MergeStrategy, delivDM.BaseRef, delivDM.Checks)
+	if !delivDM.OK || ghCalled || delivDM.DeliveryMode != "direct-merge" || delivDM.MergeStrategy != "squash" || delivDM.PushPolicy != "every-commit" || delivDM.BaseRef != "develop" {
+		t.Errorf("direct-merge delivery mismatch: ok=%v ghCalled=%v mode=%q strat=%q push=%q base=%q checks=%+v",
+			delivDM.OK, ghCalled, delivDM.DeliveryMode, delivDM.MergeStrategy, delivDM.PushPolicy, delivDM.BaseRef, delivDM.Checks)
 	}
 
 	// Validate all 3 merge strategies (squash, no-ff, ff-only)
@@ -1529,8 +1530,8 @@ check_doc_readers = false
 }
 
 // TestConfigMatrixLocalAllowlistUserPrecedenceAndGlobalAuditToggles verifies the
-// 7-key .stewardkit.local.toml allowlist, locked-key rejection (including bar.security_audit
-// and bar.performance_audit), user-config precedence, Global-only audit toggles, and
+// 8-key .stewardkit.local.toml allowlist, locked-key rejection (including bar.security_audit,
+// bar.performance_audit, and locked git.* keys), user-config precedence, Global-only audit toggles, and
 // projectless.state_mode / exclude_paths / Global profile selection.
 func TestConfigMatrixLocalAllowlistUserPrecedenceAndGlobalAuditToggles(t *testing.T) {
 	t.Parallel()
@@ -1541,12 +1542,15 @@ func TestConfigMatrixLocalAllowlistUserPrecedenceAndGlobalAuditToggles(t *testin
 		t.Fatal(err)
 	}
 
-	// 1. All 7 allowlisted keys succeed in .stewardkit.local.toml and report source="local"
+	// 1. All 8 allowlisted keys succeed in .stewardkit.local.toml and report source="local"
 	allowRepo := filepath.Join(tmpDir, "local_allow_repo")
 	writeFixtureFile(t, allowRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"strict\"\n")
 	writeFixtureFile(t, allowRepo, config.LocalConfigFilename, `[stewardkit]
 orchestration_mode = "single-agent"
 recommended_specialist_catalog = "https://example.invalid/catalog"
+
+[stewardkit.git]
+push_policy = "every-commit"
 
 [stewardkit.docs]
 timezone = "UTC"
@@ -1559,20 +1563,22 @@ allow_overnight_loops = true
 `)
 	resAllow, err := config.ResolveWithSources(ctx, allowRepo, config.LoadOptions{HomeDir: home})
 	if err != nil {
-		t.Fatalf("ResolveWithSources(7-key local) failed: %v", err)
+		t.Fatalf("ResolveWithSources(8-key local) failed: %v", err)
 	}
 	if resAllow.Config.OrchestrationMode != "single-agent" ||
 		resAllow.Config.RecommendedSpecialistCatalog != "https://example.invalid/catalog" ||
+		resAllow.Config.Git.PushPolicy != "every-commit" ||
 		resAllow.Config.Docs.Timezone != "UTC" ||
 		resAllow.Config.Docs.ClockFormat != "24h" ||
 		resAllow.Config.Hygiene.MinFreeDiskGB != 1.5 ||
 		resAllow.Config.Hygiene.DiskCheckPath != "." ||
 		!resAllow.Config.Hygiene.AllowOvernightLoops {
-		t.Errorf("7-key local override values mismatch: %+v", resAllow.Config)
+		t.Errorf("8-key local override values mismatch: %+v", resAllow.Config)
 	}
 	for _, key := range []string{
 		"orchestration_mode",
 		"recommended_specialist_catalog",
+		"git.push_policy",
 		"docs.timezone",
 		"docs.clock_format",
 		"hygiene.min_free_disk_gb",
@@ -1594,7 +1600,10 @@ allow_overnight_loops = true
 		{"bar.protected_files", "[stewardkit.bar]\nprotected_files = []\n"},
 		{"profile", "[stewardkit]\nprofile = \"light\"\n"},
 		{"require_specialist_skills", "[stewardkit]\nrequire_specialist_skills = false\n"},
+		{"git.default_branch", "[stewardkit.git]\ndefault_branch = \"develop\"\n"},
 		{"git.delivery_mode", "[stewardkit.git]\ndelivery_mode = \"direct-merge\"\n"},
+		{"git.merge_strategy", "[stewardkit.git]\nmerge_strategy = \"squash\"\n"},
+		{"git.blocked_staged_globs", "[stewardkit.git]\nblocked_staged_globs = []\n"},
 		{"hygiene.max_followups", "[stewardkit.hygiene]\nmax_followups_before_checkin = 99\n"},
 		{"docs.findings", "[stewardkit.docs]\nfindings = \"\"\n"},
 		{"tests.check_doc_readers", "[stewardkit.tests]\ncheck_doc_readers = false\n"},
@@ -1725,6 +1734,85 @@ allow_overnight_loops = true
 	if resExcl.Config.Mode != config.ModeExcluded {
 		t.Errorf("excluded repo mode = %q, want 'excluded'", resExcl.Config.Mode)
 	}
+
+	// 4. CLI flags: `init --push-policy`, `user-config init --push-policy`, `config --json`, and `--detect` conflict
+	t.Run("cli_push_policy_init_user_config_and_config_json", func(t *testing.T) {
+		cliHome := filepath.Join(tmpDir, "cli_push_policy_home")
+		if err := os.MkdirAll(cliHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// user-config init --push-policy every-commit
+		code, out, errOut := runCLI(t, nil,
+			"user-config", "init",
+			"--home", cliHome,
+			"--push-policy", "every-commit",
+			"--delivery-mode", "direct-merge",
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("user-config init --push-policy failed (%d): %s %s", code, out, errOut)
+		}
+
+		// Project repo initialized without --push-policy inherits user fallback via Layer 2
+		fallbackRepo := filepath.Join(tmpDir, "cli_pp_fallback_repo")
+		code, out, errOut = runCLI(t, nil, "init", fallbackRepo, "--harnesses", "claude", "--json")
+		if code != 0 {
+			t.Fatalf("init(fallbackRepo) failed (%d): %s %s", code, out, errOut)
+		}
+		code, out, errOut = runCLI(t, nil, "config", fallbackRepo, "--home", cliHome, "--json")
+		if code != 0 {
+			t.Fatalf("config(fallbackRepo) failed (%d): %s %s", code, out, errOut)
+		}
+		var fbPayload map[string]any
+		if err := json.Unmarshal([]byte(out), &fbPayload); err != nil {
+			t.Fatalf("unmarshal config(fallbackRepo): %v", err)
+		}
+		fbGit := fbPayload["config"].(map[string]any)["git"].(map[string]any)
+		fbSources := fbPayload["sources"].(map[string]any)
+		if fbGit["push_policy"] != "every-commit" || fbSources["git.push_policy"] != "user" {
+			t.Errorf("Project Mode fallback push_policy = %v (%v), want every-commit (user)", fbGit["push_policy"], fbSources["git.push_policy"])
+		}
+		if fbGit["delivery_mode"] != "pull-request" || fbSources["git.delivery_mode"] != "profile" {
+			t.Errorf("Project Mode must ignore user delivery_mode: got %v (%v)", fbGit["delivery_mode"], fbSources["git.delivery_mode"])
+		}
+
+		// init --push-policy every-commit writes shared [stewardkit.git].push_policy = "every-commit"
+		initPPRepo := filepath.Join(tmpDir, "cli_pp_init_repo")
+		code, out, errOut = runCLI(t, nil, "init", initPPRepo, "--harnesses", "claude", "--push-policy", "every-commit", "--json")
+		if code != 0 {
+			t.Fatalf("init --push-policy every-commit failed (%d): %s %s", code, out, errOut)
+		}
+		code, out, errOut = runCLI(t, nil, "config", initPPRepo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("config(initPPRepo) failed (%d): %s %s", code, out, errOut)
+		}
+		var initPayload map[string]any
+		if err := json.Unmarshal([]byte(out), &initPayload); err != nil {
+			t.Fatalf("unmarshal config(initPPRepo): %v", err)
+		}
+		initGit := initPayload["config"].(map[string]any)["git"].(map[string]any)
+		initSources := initPayload["sources"].(map[string]any)
+		if initGit["push_policy"] != "every-commit" || initSources["git.push_policy"] != "shared" {
+			t.Errorf("init --push-policy resolved = %v (%v), want every-commit (shared)", initGit["push_policy"], initSources["git.push_policy"])
+		}
+
+		// init --detect --push-policy every-commit fails closed as a mutating flag conflict
+		code, out, _ = runCLI(t, nil, "init", initPPRepo, "--detect", "--push-policy", "every-commit", "--json")
+		if code != 1 || !strings.Contains(out, "--push-policy") {
+			t.Errorf("init --detect --push-policy should fail closed with conflict, got code=%d out=%s", code, out)
+		}
+
+		// Invalid --push-policy fails closed in both init and user-config init
+		code, _, _ = runCLI(t, nil, "init", filepath.Join(tmpDir, "cli_pp_bad_repo"), "--push-policy", "bogus", "--json")
+		if code != 1 {
+			t.Errorf("init --push-policy bogus should fail with code 1, got %d", code)
+		}
+		code, _, _ = runCLI(t, nil, "user-config", "init", "--home", cliHome, "--push-policy", "bogus", "--force", "--json")
+		if code != 1 {
+			t.Errorf("user-config init --push-policy bogus should fail with code 1, got %d", code)
+		}
+	})
 }
 
 // TestConfigMatrixStage7ListAndPreCommitCommands verifies Config-Matrix Parity

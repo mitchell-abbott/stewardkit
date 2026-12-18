@@ -544,6 +544,13 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 		}
 		gitChecked.DeliveryMode = s
 	}
+	if rawPP, ok := gitRaw["push_policy"]; ok {
+		s, err := parseStringStrict(rawPP, "git.push_policy")
+		if err != nil {
+			return nil, newConfigError("git.push_policy must be one of %s (got %v)", strings.Join(ValidPushPolicies, ", "), rawPP)
+		}
+		gitChecked.PushPolicy = s
+	}
 	if rawGlobs, ok := gitRaw["blocked_staged_globs"]; ok {
 		sl, err := parseStringSliceStrict(rawGlobs, "git.blocked_staged_globs")
 		if err != nil {
@@ -557,6 +564,9 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 	gitValid := make(map[string]any)
 	if _, ok := gitRaw["delivery_mode"]; ok {
 		gitValid["delivery_mode"] = gitChecked.DeliveryMode
+	}
+	if _, ok := gitRaw["push_policy"]; ok {
+		gitValid["push_policy"] = gitChecked.PushPolicy
 	}
 	if _, ok := gitRaw["blocked_staged_globs"]; ok {
 		gitValid["blocked_staged_globs"] = slices.Clone(gitChecked.BlockedStagedGlobs)
@@ -806,6 +816,7 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 
 func loadLocalOverrideTables(localFile string) (
 	wkOv map[string]any,
+	gitOv map[string]any,
 	docsOv map[string]any,
 	hygieneOv map[string]any,
 	applied []string,
@@ -813,60 +824,60 @@ func loadLocalOverrideTables(localFile string) (
 ) {
 	rawLocal, err := ExpandUser(localFile)
 	if err != nil {
-		return nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config path %s: %v", localFile, err)
+		return nil, nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config path %s: %v", localFile, err)
 	}
 	rawParent := rawParentDir(rawLocal)
 	parentResolved, err := fsutil.ResolveDirStrictCycles(rawParent)
 	if err != nil {
-		return nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config directory %s: %v", rawLocal, err)
+		return nil, nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config directory %s: %v", rawLocal, err)
 	}
 	parentInfo, statErr := os.Stat(parentResolved)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			if _, lerr := os.Lstat(rawParent); lerr == nil {
-				return nil, nil, nil, nil, wrapConfigError(statErr, "unable to resolve local config directory %s: %v", rawParent, statErr)
+				return nil, nil, nil, nil, nil, wrapConfigError(statErr, "unable to resolve local config directory %s: %v", rawParent, statErr)
 			}
-			return map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
+			return map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
 		}
-		return nil, nil, nil, nil, wrapConfigError(statErr, "unable to resolve local config directory %s: %v", rawParent, statErr)
+		return nil, nil, nil, nil, nil, wrapConfigError(statErr, "unable to resolve local config directory %s: %v", rawParent, statErr)
 	}
 	if !parentInfo.IsDir() {
-		return nil, nil, nil, nil, newConfigError("local config directory is not a directory: %s", rawParent)
+		return nil, nil, nil, nil, nil, newConfigError("local config directory is not a directory: %s", rawParent)
 	}
 
 	rawText, err := fsutil.ReadRegularUTF8InRoot(parentResolved, filepath.Base(rawLocal), MaxConfigBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
+			return map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
 		}
 		if errors.Is(err, fsutil.ErrNotRegularFile) {
-			return nil, nil, nil, nil, newConfigError("local config path must be a regular file: %s", localFile)
+			return nil, nil, nil, nil, nil, newConfigError("local config path must be a regular file: %s", localFile)
 		}
 		if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrPathEscapesRoot) {
-			return nil, nil, nil, nil, wrapConfigError(err, "%v", err)
+			return nil, nil, nil, nil, nil, wrapConfigError(err, "%v", err)
 		}
-		return nil, nil, nil, nil, wrapConfigError(err, "unable to read %s: %v", localFile, err)
+		return nil, nil, nil, nil, nil, wrapConfigError(err, "unable to read %s: %v", localFile, err)
 	}
 
 	data, err := decodeTOMLMap(rawText, localFile)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 
 	unknownRoot := sortedUnknownKeys(data, rootKeys)
 	if len(unknownRoot) > 0 {
-		return nil, nil, nil, nil, newConfigError(
+		return nil, nil, nil, nil, nil, newConfigError(
 			"unknown top-level key(s) in %s: %s (all settings live under [stewardkit])",
 			localFile, strings.Join(unknownRoot, ", "),
 		)
 	}
 	rawWK, hasWK := data["stewardkit"]
 	if !hasWK {
-		return map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
+		return map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
 	}
 	wk, ok := rawWK.(map[string]any)
 	if !ok {
-		return nil, nil, nil, nil, newConfigError("[stewardkit] in %s must be a table", localFile)
+		return nil, nil, nil, nil, nil, newConfigError("[stewardkit] in %s must be a table", localFile)
 	}
 
 	lockedTables := sortedMatchingKeys(wk, localLockedTables)
@@ -875,7 +886,7 @@ func loadLocalOverrideTables(localFile string) (
 		for i, t := range lockedTables {
 			labels[i] = fmt.Sprintf("[stewardkit.%s]", t)
 		}
-		return nil, nil, nil, nil, newConfigError(
+		return nil, nil, nil, nil, nil, newConfigError(
 			"%s in %s is locked to shared %s and cannot be overridden locally",
 			strings.Join(labels, ", "), localFile, ConfigFilename,
 		)
@@ -883,7 +894,7 @@ func loadLocalOverrideTables(localFile string) (
 
 	lockedWK := sortedMatchingKeys(wk, localLockedStewardkitKeys)
 	if len(lockedWK) > 0 {
-		return nil, nil, nil, nil, newConfigError(
+		return nil, nil, nil, nil, nil, newConfigError(
 			"[stewardkit] key(s) %s in %s are locked to shared %s and cannot be overridden locally",
 			strings.Join(lockedWK, ", "), localFile, ConfigFilename,
 		)
@@ -891,17 +902,46 @@ func loadLocalOverrideTables(localFile string) (
 
 	unknownWK := sortedUnknownKeys(wk, stewardkitKeys)
 	if len(unknownWK) > 0 {
-		return nil, nil, nil, nil, newConfigError(
+		return nil, nil, nil, nil, nil, newConfigError(
 			"unknown [stewardkit] key(s) in %s: %s",
 			localFile, strings.Join(unknownWK, ", "),
 		)
+	}
+
+	gitOv = map[string]any{}
+	if rawGit, ok := wk["git"]; ok {
+		m, isMap := rawGit.(map[string]any)
+		if !isMap {
+			return nil, nil, nil, nil, nil, newConfigError("[stewardkit.git] in %s must be a table", localFile)
+		}
+		lockedGit := sortedMatchingKeys(m, localLockedGitKeys)
+		if len(lockedGit) > 0 {
+			labels := make([]string, len(lockedGit))
+			for i, k := range lockedGit {
+				labels[i] = "git." + k
+			}
+			return nil, nil, nil, nil, nil, newConfigError(
+				"key(s) %s in %s are locked to shared %s and cannot be overridden locally",
+				strings.Join(labels, ", "), localFile, ConfigFilename,
+			)
+		}
+		unknownGit := sortedUnknownKeys(m, gitKeys)
+		if len(unknownGit) > 0 {
+			return nil, nil, nil, nil, nil, newConfigError(
+				"unknown [stewardkit.git] key(s) in %s: %s",
+				localFile, strings.Join(unknownGit, ", "),
+			)
+		}
+		for k, v := range m {
+			gitOv[k] = v
+		}
 	}
 
 	docsOv = map[string]any{}
 	if rawDocs, ok := wk["docs"]; ok {
 		m, isMap := rawDocs.(map[string]any)
 		if !isMap {
-			return nil, nil, nil, nil, newConfigError("[stewardkit.docs] in %s must be a table", localFile)
+			return nil, nil, nil, nil, nil, newConfigError("[stewardkit.docs] in %s must be a table", localFile)
 		}
 		lockedDocs := sortedMatchingKeys(m, localLockedDocsKeys)
 		if len(lockedDocs) > 0 {
@@ -909,14 +949,14 @@ func loadLocalOverrideTables(localFile string) (
 			for i, k := range lockedDocs {
 				labels[i] = "docs." + k
 			}
-			return nil, nil, nil, nil, newConfigError(
+			return nil, nil, nil, nil, nil, newConfigError(
 				"key(s) %s in %s are locked to shared %s and cannot be overridden locally",
 				strings.Join(labels, ", "), localFile, ConfigFilename,
 			)
 		}
 		unknownDocs := sortedUnknownKeys(m, docsKeys)
 		if len(unknownDocs) > 0 {
-			return nil, nil, nil, nil, newConfigError(
+			return nil, nil, nil, nil, nil, newConfigError(
 				"unknown [stewardkit.docs] key(s) in %s: %s",
 				localFile, strings.Join(unknownDocs, ", "),
 			)
@@ -930,7 +970,7 @@ func loadLocalOverrideTables(localFile string) (
 	if rawHyg, ok := wk["hygiene"]; ok {
 		m, isMap := rawHyg.(map[string]any)
 		if !isMap {
-			return nil, nil, nil, nil, newConfigError("[stewardkit.hygiene] in %s must be a table", localFile)
+			return nil, nil, nil, nil, nil, newConfigError("[stewardkit.hygiene] in %s must be a table", localFile)
 		}
 		lockedHyg := sortedMatchingKeys(m, localLockedHygieneKeys)
 		if len(lockedHyg) > 0 {
@@ -938,14 +978,14 @@ func loadLocalOverrideTables(localFile string) (
 			for i, k := range lockedHyg {
 				labels[i] = "hygiene." + k
 			}
-			return nil, nil, nil, nil, newConfigError(
+			return nil, nil, nil, nil, nil, newConfigError(
 				"key(s) %s in %s are locked to shared %s and cannot be overridden locally",
 				strings.Join(labels, ", "), localFile, ConfigFilename,
 			)
 		}
 		unknownHyg := sortedUnknownKeys(m, hygieneKeys)
 		if len(unknownHyg) > 0 {
-			return nil, nil, nil, nil, newConfigError(
+			return nil, nil, nil, nil, nil, newConfigError(
 				"unknown [stewardkit.hygiene] key(s) in %s: %s",
 				localFile, strings.Join(unknownHyg, ", "),
 			)
@@ -968,6 +1008,11 @@ func loadLocalOverrideTables(localFile string) (
 			applied = append(applied, key)
 		}
 	}
+	for _, key := range []string{"push_policy"} {
+		if _, ok := gitOv[key]; ok {
+			applied = append(applied, "git."+key)
+		}
+	}
 	for _, key := range []string{"timezone", "clock_format"} {
 		if _, ok := docsOv[key]; ok {
 			applied = append(applied, "docs."+key)
@@ -979,11 +1024,11 @@ func loadLocalOverrideTables(localFile string) (
 		}
 	}
 
-	return wkOv, docsOv, hygieneOv, applied, nil
+	return wkOv, gitOv, docsOv, hygieneOv, applied, nil
 }
 
 func applyLocalOverrides(baseCfg *Config, localFile string) (*Config, error) {
-	wkOv, docsOv, hygOv, applied, err := loadLocalOverrideTables(localFile)
+	wkOv, gitOv, docsOv, hygOv, applied, err := loadLocalOverrideTables(localFile)
 	if err != nil {
 		return nil, err
 	}
@@ -1016,6 +1061,13 @@ func applyLocalOverrides(baseCfg *Config, localFile string) (*Config, error) {
 			return nil, err
 		}
 		merged.RecommendedSpecialistCatalog = s
+	}
+	if rawPP, ok := gitOv["push_policy"]; ok {
+		s, err := parseStringStrict(rawPP, "git.push_policy")
+		if err != nil {
+			return nil, newConfigError("git.push_policy must be one of %s (got %v)", strings.Join(ValidPushPolicies, ", "), rawPP)
+		}
+		merged.Git.PushPolicy = s
 	}
 	if rawTZ, ok := docsOv["timezone"]; ok {
 		s, err := parseStringStrict(rawTZ, "docs.timezone")
@@ -1142,6 +1194,9 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	if v, ok := uGit["delivery_mode"].(string); ok {
 		gitCfg.DeliveryMode = v
 	}
+	if v, ok := uGit["push_policy"].(string); ok {
+		gitCfg.PushPolicy = v
+	}
 	if v, ok := uGit["blocked_staged_globs"].([]string); ok {
 		gitCfg.BlockedStagedGlobs = slices.Clone(v)
 	}
@@ -1219,7 +1274,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 			userOverrides = append(userOverrides, key)
 		}
 	}
-	for _, key := range []string{"delivery_mode", "blocked_staged_globs"} {
+	for _, key := range []string{"delivery_mode", "push_policy", "blocked_staged_globs"} {
 		if _, ok := uGit[key]; ok {
 			userOverrides = append(userOverrides, "git."+key)
 		}
@@ -1311,6 +1366,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"git.default_branch":                   "default",
 		"git.delivery_mode":                    srcIf(uGit, "delivery_mode", "user", "profile"),
 		"git.merge_strategy":                   "default",
+		"git.push_policy":                      srcIf(uGit, "push_policy", "user", "default"),
 		"git.blocked_staged_globs":             srcIf(uGit, "blocked_staged_globs", "user", "default"),
 		"hygiene.min_free_disk_gb":             srcIf(uHyg, "min_free_disk_gb", "user", "default"),
 		"hygiene.disk_check_path":              srcIf(uHyg, "disk_check_path", "user", "default"),
@@ -1433,7 +1489,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 			return nil, wrapConfigError(err, "unable to read %s: %v", cfgFile, err)
 		}
 	}
-	// Layer 2 (Project Mode): optional user-level fallbacks for ONLY the 7 personal/machine keys.
+	// Layer 2 (Project Mode): optional user-level fallbacks for ONLY the 8 personal/machine keys.
 	var userData *UserConfig
 	if !opts.DisableUser {
 		userData, err = LoadUserConfig(opts.resolveOpts())
@@ -1584,6 +1640,7 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 	}
 
 	uWK := map[string]any{}
+	uGit := map[string]any{}
 	uHyg := map[string]any{}
 	uDocs := map[string]any{}
 	uProjRaw := map[string]any{}
@@ -1591,6 +1648,7 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 	ucPathStr := ""
 	if userData != nil {
 		uWK = userData.WK
+		uGit = userData.Git
 		uHyg = userData.Hygiene
 		uDocs = userData.Docs
 		uProjRaw = userData.ProjectlessRaw
@@ -1629,6 +1687,20 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 		userOverrides = append(userOverrides, "recommended_specialist_catalog")
 	} else {
 		effCat, srcCat = DefaultSpecialistCatalog, "default"
+	}
+
+	var effPushPolicy, srcPushPolicy string
+	if rawPP, ok := gitRaw["push_policy"]; ok {
+		s, err := parseStringStrict(rawPP, "git.push_policy")
+		if err != nil {
+			return nil, nil, newConfigError("git.push_policy must be one of %s (got %v)", strings.Join(ValidPushPolicies, ", "), rawPP)
+		}
+		effPushPolicy, srcPushPolicy = s, "shared"
+	} else if uPP, ok := uGit["push_policy"].(string); ok {
+		effPushPolicy, srcPushPolicy = uPP, "user"
+		userOverrides = append(userOverrides, "git.push_policy")
+	} else {
+		effPushPolicy, srcPushPolicy = DefaultGitPushPolicy, "default"
 	}
 
 	var effTZ, srcTZ string
@@ -1705,6 +1777,7 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 
 	gitCfg := DefaultGitConfig()
 	gitCfg.DeliveryMode = pdef.GitDeliveryMode
+	gitCfg.PushPolicy = effPushPolicy
 	if rawDB, ok := gitRaw["default_branch"]; ok {
 		s, err := parseStringStrict(rawDB, "git.default_branch")
 		if err != nil {
@@ -2068,6 +2141,7 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 		"git.default_branch":                   srcIf(gitRaw, "default_branch", "shared", "default"),
 		"git.delivery_mode":                    srcIf(gitRaw, "delivery_mode", "shared", "profile"),
 		"git.merge_strategy":                   srcIf(gitRaw, "merge_strategy", "shared", "default"),
+		"git.push_policy":                      srcPushPolicy,
 		"git.blocked_staged_globs":             srcIf(gitRaw, "blocked_staged_globs", "shared", "default"),
 		"hygiene.min_free_disk_gb":             srcDiskGB,
 		"hygiene.disk_check_path":              srcDiskPath,

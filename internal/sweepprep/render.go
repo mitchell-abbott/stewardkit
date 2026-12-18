@@ -183,6 +183,9 @@ func renderLiveRepoContextLines(pkt *skills.RepoContextPacket) []string {
 		renderInlineCode(pkt.Policy.OrchestrationMode),
 		renderInlineCode(pkt.Policy.DefaultBranch),
 	)
+	if pkt.Policy.PushPolicy != "" {
+		policyLine += fmt.Sprintf(", push_policy=%s", renderInlineCode(pkt.Policy.PushPolicy))
+	}
 	if pkt.Policy.IntentFile != "" {
 		policyLine += fmt.Sprintf(", intent=%s", renderInlineCode(prescreens.SanitizeSubprocessErrorText(pkt.Policy.IntentFile)))
 	}

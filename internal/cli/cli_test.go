@@ -226,6 +226,7 @@ func TestUserConfigSubcommands(t *testing.T) {
 		"--orchestration-mode", "single-agent",
 		"--no-require-specialist-skills",
 		"--delivery-mode", "direct-merge",
+		"--push-policy", "every-commit",
 		"--timezone", "UTC",
 		"--clock-format", "24h",
 		"--min-free-disk-gb", "3.5",
@@ -314,6 +315,7 @@ func TestUserConfigInitRejectsEmptyFlags(t *testing.T) {
 
 	emptyFlags := []string{
 		"--profile",
+		"--push-policy",
 		"--timezone",
 		"--clock-format",
 		"--state-mode",

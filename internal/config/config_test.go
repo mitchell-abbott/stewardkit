@@ -56,6 +56,9 @@ func TestDefaultConfigForProfiles(t *testing.T) {
 			if cfg.Git.DeliveryMode != tc.delivery {
 				t.Errorf("Git.DeliveryMode = %q, want %q", cfg.Git.DeliveryMode, tc.delivery)
 			}
+			if cfg.Git.PushPolicy != config.DefaultGitPushPolicy {
+				t.Errorf("Git.PushPolicy = %q, want %q", cfg.Git.PushPolicy, config.DefaultGitPushPolicy)
+			}
 			if cfg.Bar.RequireTestsDocParity != tc.parity {
 				t.Errorf("Bar.RequireTestsDocParity = %v, want %v", cfg.Bar.RequireTestsDocParity, tc.parity)
 			}
@@ -163,7 +166,7 @@ func TestLocalOverrideAllowlistAndLockout(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	t.Run("all 7 allowlisted keys accepted", func(t *testing.T) {
+	t.Run("all 8 allowlisted keys accepted", func(t *testing.T) {
 		t.Parallel()
 		repo := t.TempDir()
 		home := t.TempDir()
@@ -175,6 +178,9 @@ func TestLocalOverrideAllowlistAndLockout(t *testing.T) {
 [stewardkit]
 orchestration_mode = "single-agent"
 recommended_specialist_catalog = ""
+
+[stewardkit.git]
+push_policy = "every-commit"
 
 [stewardkit.docs]
 timezone = "UTC"
@@ -197,6 +203,7 @@ allow_overnight_loops = true
 		wantApplied := []string{
 			"orchestration_mode",
 			"recommended_specialist_catalog",
+			"git.push_policy",
 			"docs.timezone",
 			"docs.clock_format",
 			"hygiene.min_free_disk_gb",
@@ -213,6 +220,9 @@ allow_overnight_loops = true
 		}
 		if cfg.OrchestrationMode != "single-agent" || cfg.RecommendedSpecialistCatalog != "" {
 			t.Errorf("unexpected stewardkit local overrides: %q / %q", cfg.OrchestrationMode, cfg.RecommendedSpecialistCatalog)
+		}
+		if cfg.Git.PushPolicy != "every-commit" {
+			t.Errorf("Git.PushPolicy = %q, want every-commit", cfg.Git.PushPolicy)
 		}
 		if cfg.Docs.Timezone != "UTC" || cfg.Docs.ClockFormat != "24h" {
 			t.Errorf("unexpected docs local overrides: %q / %q", cfg.Docs.Timezone, cfg.Docs.ClockFormat)
@@ -248,9 +258,34 @@ allow_overnight_loops = true
 			wantErr:   "locked to shared",
 		},
 		{
-			name:      "rejects git table",
+			name:      "rejects git.default_branch",
+			localTOML: "[stewardkit.git]\ndefault_branch = \"develop\"\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects git.delivery_mode",
 			localTOML: "[stewardkit.git]\ndelivery_mode = \"direct-merge\"\n",
 			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects git.merge_strategy",
+			localTOML: "[stewardkit.git]\nmerge_strategy = \"squash\"\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects git.blocked_staged_globs",
+			localTOML: "[stewardkit.git]\nblocked_staged_globs = []\n",
+			wantErr:   "locked to shared",
+		},
+		{
+			name:      "rejects unknown git key",
+			localTOML: "[stewardkit.git]\nbogus_git_key = true\n",
+			wantErr:   "unknown [stewardkit.git] key",
+		},
+		{
+			name:      "rejects invalid git.push_policy",
+			localTOML: "[stewardkit.git]\npush_policy = \"never\"\n",
+			wantErr:   "git.push_policy must be one of",
 		},
 		{
 			name:      "rejects tests table",
@@ -488,6 +523,129 @@ profile = "strict"
 	if slices.Contains(pRes2.Config.UserOverrides, "docs.timezone") {
 		t.Errorf("docs.timezone should be removed from UserOverrides when overridden locally: %v", pRes2.Config.UserOverrides)
 	}
+
+	t.Run("push_policy 4-layer precedence and invalid rejection", func(t *testing.T) {
+		t.Parallel()
+		ppHome := t.TempDir()
+		ppGlobal := filepath.Join(ppHome, "global-pp")
+		ppProj := filepath.Join(ppHome, "proj-pp")
+		for _, d := range []string{ppGlobal, ppProj} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		ppUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: ppHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ppOpts := config.DefaultUserConfigInitOptions()
+		ppOpts.DeliveryMode = strPtr("direct-merge")
+		ppOpts.PushPolicy = strPtr("every-commit")
+		ppOpts.BlockedStagedGlobs = []string{".env", "*.custom-secret"}
+		ppOpts.HasBlockedStagedGlobs = true
+		if _, err := config.WriteUserConfig(ppUCPath, ppOpts); err != nil {
+			t.Fatalf("WriteUserConfig(push_policy) failed: %v", err)
+		}
+
+		// Global Mode: applies user git.push_policy with source="user"
+		gPP, err := config.ResolveWithSources(ctx, ppGlobal, config.LoadOptions{HomeDir: ppHome})
+		if err != nil {
+			t.Fatalf("Global mode push_policy load failed: %v", err)
+		}
+		if gPP.Config.Git.PushPolicy != "every-commit" || gPP.Sources["git.push_policy"] != "user" {
+			t.Errorf("Global git.push_policy = %q (%q), want every-commit (user)", gPP.Config.Git.PushPolicy, gPP.Sources["git.push_policy"])
+		}
+		if !slices.Contains(gPP.Config.UserOverrides, "git.push_policy") {
+			t.Errorf("Global UserOverrides missing git.push_policy: %v", gPP.Config.UserOverrides)
+		}
+
+		// Layer 2 (Project Mode): user git.push_policy applies as fallback when omitted in shared,
+		// while user git.delivery_mode and git.blocked_staged_globs remain ignored!
+		if err := os.WriteFile(filepath.Join(ppProj, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"strict\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pLayer2, err := config.ResolveWithSources(ctx, ppProj, config.LoadOptions{HomeDir: ppHome})
+		if err != nil {
+			t.Fatalf("Project Layer 2 load failed: %v", err)
+		}
+		if pLayer2.Config.Git.PushPolicy != "every-commit" || pLayer2.Sources["git.push_policy"] != "user" {
+			t.Errorf("Layer 2 git.push_policy = %q (%q), want every-commit (user)", pLayer2.Config.Git.PushPolicy, pLayer2.Sources["git.push_policy"])
+		}
+		if !slices.Contains(pLayer2.Config.UserOverrides, "git.push_policy") {
+			t.Errorf("Layer 2 UserOverrides missing git.push_policy: %v", pLayer2.Config.UserOverrides)
+		}
+		if pLayer2.Config.Git.DeliveryMode != "pull-request" || pLayer2.Sources["git.delivery_mode"] != "profile" {
+			t.Errorf("Project Mode must ignore user git.delivery_mode: got %q (%q), want pull-request (profile)",
+				pLayer2.Config.Git.DeliveryMode, pLayer2.Sources["git.delivery_mode"])
+		}
+		if slices.Contains(pLayer2.Config.Git.BlockedStagedGlobs, "*.custom-secret") || pLayer2.Sources["git.blocked_staged_globs"] != "default" {
+			t.Errorf("Project Mode must ignore user git.blocked_staged_globs: got %v (%q)",
+				pLayer2.Config.Git.BlockedStagedGlobs, pLayer2.Sources["git.blocked_staged_globs"])
+		}
+
+		// Layer 3 (Project Mode): shared .stewardkit.toml overrides user
+		sharedTOML := "[stewardkit]\nprofile = \"strict\"\n\n[stewardkit.git]\npush_policy = \"on-delivery\"\n"
+		if err := os.WriteFile(filepath.Join(ppProj, config.ConfigFilename), []byte(sharedTOML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pLayer3, err := config.ResolveWithSources(ctx, ppProj, config.LoadOptions{HomeDir: ppHome})
+		if err != nil {
+			t.Fatalf("Project Layer 3 load failed: %v", err)
+		}
+		if pLayer3.Config.Git.PushPolicy != "on-delivery" || pLayer3.Sources["git.push_policy"] != "shared" {
+			t.Errorf("Layer 3 git.push_policy = %q (%q), want on-delivery (shared)", pLayer3.Config.Git.PushPolicy, pLayer3.Sources["git.push_policy"])
+		}
+		if slices.Contains(pLayer3.Config.UserOverrides, "git.push_policy") {
+			t.Errorf("Layer 3 UserOverrides should not contain git.push_policy when shared sets it: %v", pLayer3.Config.UserOverrides)
+		}
+
+		// Layer 4 (Project Mode): .stewardkit.local.toml overrides shared
+		if err := os.WriteFile(filepath.Join(ppProj, config.LocalConfigFilename), []byte("[stewardkit.git]\npush_policy = \"every-commit\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pLayer4, err := config.ResolveWithSources(ctx, ppProj, config.LoadOptions{HomeDir: ppHome})
+		if err != nil {
+			t.Fatalf("Project Layer 4 load failed: %v", err)
+		}
+		if pLayer4.Config.Git.PushPolicy != "every-commit" || pLayer4.Sources["git.push_policy"] != "local" {
+			t.Errorf("Layer 4 git.push_policy = %q (%q), want every-commit (local)", pLayer4.Config.Git.PushPolicy, pLayer4.Sources["git.push_policy"])
+		}
+
+		// Invalid git.push_policy fails closed with *ConfigError in shared and user configs
+		badSharedRepo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(badSharedRepo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.git]\npush_policy = \"bogus\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Load(ctx, badSharedRepo, config.LoadOptions{HomeDir: t.TempDir()}); err == nil {
+			t.Errorf("expected error for invalid shared git.push_policy")
+		} else {
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Errorf("expected *ConfigError for invalid shared git.push_policy, got %T: %v", err, err)
+			}
+		}
+
+		badUserHome := t.TempDir()
+		badUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: badUserHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(badUCPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badUCPath, []byte("[stewardkit.git]\npush_policy = \"bogus\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.LoadUserConfig(config.ResolveOptions{HomeDir: badUserHome}); err == nil {
+			t.Errorf("expected error for invalid user git.push_policy")
+		} else {
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Errorf("expected *ConfigError for invalid user git.push_policy, got %T: %v", err, err)
+			}
+		}
+	})
 }
 
 func TestValidationRejectsBadTypesUnknownKeysAndSymlinks(t *testing.T) {
@@ -740,9 +898,35 @@ func TestSerializationRoundTrip(t *testing.T) {
 		if loaded.Profile != orig.Profile ||
 			loaded.RecommendedSpecialistCatalog != orig.RecommendedSpecialistCatalog ||
 			loaded.Bar.SecurityAudit != orig.Bar.SecurityAudit ||
+			loaded.Git.PushPolicy != orig.Git.PushPolicy ||
 			!slices.Equal(loaded.Tests.Command, orig.Tests.Command) {
 			t.Errorf("round-trip mismatch (full=%v): got %+v", full, loaded)
 		}
+		rawBytes, err := os.ReadFile(written)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hasPushPolicyLine := strings.Contains(string(rawBytes), "push_policy = ")
+		if full && !hasPushPolicyLine {
+			t.Errorf("DumpConfig(full=true) should emit push_policy when default")
+		}
+		if !full && hasPushPolicyLine {
+			t.Errorf("DumpConfig(full=false) should omit push_policy when default on-delivery:\n%s", string(rawBytes))
+		}
+	}
+
+	// Minimal DumpConfig emits push_policy when non-default ("every-commit")
+	nonDefCfg, err := config.DefaultConfigForProfile("standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonDefCfg.Git.PushPolicy = "every-commit"
+	nonDefTOML, err := config.DumpConfig(nonDefCfg, false)
+	if err != nil {
+		t.Fatalf("DumpConfig(every-commit, full=false) failed: %v", err)
+	}
+	if !strings.Contains(nonDefTOML, `push_policy = "every-commit"`) {
+		t.Errorf("DumpConfig(full=false) should emit non-default push_policy:\n%s", nonDefTOML)
 	}
 
 	// User config round-trip
@@ -757,6 +941,7 @@ func TestSerializationRoundTrip(t *testing.T) {
 	opts.RequireSpecialistSkills = boolPtr(true)
 	opts.RecommendedSpecialistCatalog = strPtr("https://example.com/catalog")
 	opts.DeliveryMode = strPtr("pull-request")
+	opts.PushPolicy = strPtr("every-commit")
 	opts.BlockedStagedGlobs = []string{".env", "*.secret"}
 	opts.HasBlockedStagedGlobs = true
 	opts.MinFreeDiskGB = 10.5
@@ -781,7 +966,7 @@ func TestSerializationRoundTrip(t *testing.T) {
 	if err != nil || uc == nil {
 		t.Fatalf("LoadUserConfig failed: uc=%v err=%v", uc, err)
 	}
-	if uc.WK["profile"] != "strict" || uc.Docs["timezone"] != "Europe/London" || uc.Bar["performance_audit"] != false {
+	if uc.WK["profile"] != "strict" || uc.Git["push_policy"] != "every-commit" || uc.Docs["timezone"] != "Europe/London" || uc.Bar["performance_audit"] != false {
 		t.Errorf("user config round-trip mismatch: %+v", uc.ToMap())
 	}
 	if !slices.Equal(uc.Projectless.ExcludePaths, []string{"~/tmp", "/opt/scratch"}) {
@@ -845,6 +1030,7 @@ func TestDumpUserConfigRejectsEmptyAndInvalidFields(t *testing.T) {
 		{"empty state_mode", func(o *config.UserConfigInitOptions) { o.StateMode = "" }},
 		{"zero schema_version", func(o *config.UserConfigInitOptions) { o.SchemaVersion = 0 }},
 		{"negative schema_version", func(o *config.UserConfigInitOptions) { o.SchemaVersion = -1 }},
+		{"invalid push_policy", func(o *config.UserConfigInitOptions) { o.PushPolicy = strPtr("invalid") }},
 	}
 
 	for _, tc := range cases {

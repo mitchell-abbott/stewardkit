@@ -35,6 +35,7 @@ type InitOptions struct {
 	PerformanceAudit             *bool // nil -> true
 	DefaultBranch                *string
 	MergeStrategy                *string
+	PushPolicy                   *string
 	MinFreeDiskGB                *float64
 	DiskCheckPath                *string
 	Timezone                     *string
@@ -240,6 +241,10 @@ func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncRepo
 	if opts.MergeStrategy != nil {
 		mergeStrategy = *opts.MergeStrategy
 	}
+	pushPolicy := config.DefaultGitPushPolicy
+	if opts.PushPolicy != nil {
+		pushPolicy = *opts.PushPolicy
+	}
 	minFreeDiskGB := 5.0
 	if opts.MinFreeDiskGB != nil {
 		minFreeDiskGB = *opts.MinFreeDiskGB
@@ -284,6 +289,7 @@ func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncRepo
 			DefaultBranch:      defaultBranch,
 			DeliveryMode:       deliveryMode,
 			MergeStrategy:      mergeStrategy,
+			PushPolicy:         pushPolicy,
 			BlockedStagedGlobs: slices.Clone(config.DefaultBlockedStagedGlobs),
 		},
 		Hygiene: config.HygieneConfig{

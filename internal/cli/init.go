@@ -49,6 +49,7 @@ func findDetectConflicts(flags *pflag.FlagSet) []string {
 		{"--no-performance-audit", []string{"no-performance-audit"}},
 		{"--default-branch", []string{"default-branch"}},
 		{"--merge-strategy", []string{"merge-strategy"}},
+		{"--push-policy", []string{"push-policy"}},
 		{"--min-free-disk-gb", []string{"min-free-disk-gb"}},
 		{"--disk-check-path", []string{"disk-check-path"}},
 		{"--timezone", []string{"timezone"}},
@@ -106,6 +107,7 @@ func (a *App) newInitCommand() *cobra.Command {
 		noPerformanceAudit    bool
 		defaultBranch         string
 		mergeStrategy         string
+		pushPolicy            string
 		minFreeDiskGB         float64
 		diskCheckPath         string
 		timezone              string
@@ -350,6 +352,10 @@ func (a *App) newInitCommand() *cobra.Command {
 				v := mergeStrategy
 				opts.MergeStrategy = &v
 			}
+			if flags.Changed("push-policy") {
+				v := pushPolicy
+				opts.PushPolicy = &v
+			}
 			if flags.Changed("min-free-disk-gb") {
 				v := minFreeDiskGB
 				opts.MinFreeDiskGB = &v
@@ -504,6 +510,7 @@ func (a *App) newInitCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&noPerformanceAudit, "no-performance-audit", false, "Disable automatic performance audit triggers and perf_prescreen in .stewardkit.toml (bar.performance_audit = false).")
 	cmd.Flags().StringVar(&defaultBranch, "default-branch", "main", "Default repository branch name (default: main).")
 	cmd.Flags().StringVar(&mergeStrategy, "merge-strategy", "no-ff", "Preferred merge strategy after a clean sweep (default: no-ff).")
+	cmd.Flags().StringVar(&pushPolicy, "push-policy", config.DefaultGitPushPolicy, "Git push timing policy (on-delivery, every-commit; default: on-delivery).")
 	cmd.Flags().Float64Var(&minFreeDiskGB, "min-free-disk-gb", 5.0, "Minimum free disk space in GB (0 disables check; default: 5.0).")
 	cmd.Flags().StringVar(&diskCheckPath, "disk-check-path", "", "Optional explicit filesystem path to check for free disk space.")
 	cmd.Flags().StringVar(&timezone, "timezone", "local", "Timezone for user-facing docs/reports ('local' or IANA name; default: local).")

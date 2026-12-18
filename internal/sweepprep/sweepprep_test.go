@@ -3833,6 +3833,7 @@ func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
 				Profile:           "standard",
 				OrchestrationMode: "subagents",
 				DefaultBranch:     "main",
+				PushPolicy:        "every-commit",
 			},
 			Fingerprint: skills.TailorFingerprint{
 				StewardKitVersion: "1.1.0",
@@ -3844,8 +3845,9 @@ func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
 		// Every untrusted runtime/dep must be wrapped inside backticks so `<!--` / `[link](...)` cannot execute as raw Markdown/HTML.
 		if !strings.Contains(liveLines, "`go 1.24 <!-- unclosed`") ||
 			!strings.Contains(liveLines, "`dep<!--comment`") ||
-			!strings.Contains(liveLines, "`[link](https://evil.example)`") {
-			t.Errorf("Live Repo-Context Packet did not wrap untrusted fields in inline code:\n%s", liveLines)
+			!strings.Contains(liveLines, "`[link](https://evil.example)`") ||
+			!strings.Contains(liveLines, "push_policy=`every-commit`") {
+			t.Errorf("Live Repo-Context Packet did not wrap untrusted fields / include push_policy:\n%s", liveLines)
 		}
 
 		mixedSR := &skills.DiffSkillRouting{

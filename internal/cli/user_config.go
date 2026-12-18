@@ -76,6 +76,7 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 		noRequireSpecialists bool
 		recommendedCatalog   string
 		deliveryMode         string
+		pushPolicy           string
 		timezone             string
 		clockFormat          string
 		minFreeDiskGB        float64
@@ -140,6 +141,10 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 				dm := deliveryMode
 				opts.DeliveryMode = &dm
 			}
+			if flags.Changed("push-policy") {
+				pp := pushPolicy
+				opts.PushPolicy = &pp
+			}
 			if flags.Changed("recommended-specialist-catalog") {
 				cat := recommendedCatalog
 				opts.RecommendedSpecialistCatalog = &cat
@@ -180,6 +185,7 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&requireSpecialists, "require-specialist-skills", false, "Require user-level specialist skills for Global Mode subagent delegation and doctor.")
 	cmd.Flags().BoolVar(&noRequireSpecialists, "no-require-specialist-skills", false, "Disable requiring user-level specialist skills for Global Mode.")
 	cmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "Default Global Mode git delivery mode (pull-request, direct-merge).")
+	cmd.Flags().StringVar(&pushPolicy, "push-policy", "", "Preferred git push timing policy (on-delivery, every-commit).")
 	cmd.Flags().StringVar(&recommendedCatalog, "recommended-specialist-catalog", config.DefaultSpecialistCatalog, "Optional recommended specialist skills catalog URL (empty string disables).")
 	cmd.Flags().StringVar(&timezone, "timezone", "local", "Preferred timezone ('local' or IANA name; default: local).")
 	cmd.Flags().StringVar(&clockFormat, "clock-format", "12h", "Preferred clock format (default: 12h).")
