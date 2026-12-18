@@ -666,17 +666,17 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 		docContent := strings.Join([]string{
 			"# Tests", // line 1
 			"",        // line 2
-			"- PAT leak line expects 42 with token " + pat,                                       // line 3
-			"- URL leak line took 15ms calling " + credURL,                                       // line 4
-			"- Single-line PEM expects 7 " + pemHdr + " " + singleLinePEMBody + " " + pemFtr,     // line 5 (properly closed!)
-			straddle120Line,                                                                      // line 6 (genuinely outside PEM)
-			giantPEMLine,                                                                         // line 7
-			"- URL figure currency " + figURLCurrency + " and pct " + figURLPct,                  // line 8 (0 violations; secrets redacted before scan)
-			"- Hyphenated tokens " + slackFigTok + " " + pypiFigTok + " " + aiFigTok,             // line 9 (0 violations; secrets redacted before scan)
-			pemHdr,                                                                               // line 10
-			"+9876543210ms/",                                                                     // line 11 (pure multiline PEM body -> 0 violations)
-			multiLinePEMSecret + "+12ms/base64tail",                                              // line 12 (pure multiline PEM body -> 0 violations)
-			"tail+77777ms " + pemFtr + " expects 42",                                             // line 13 (PEM footer + post-footer prose -> expects 42)
+			"- PAT leak line expects 42 with token " + pat,                                   // line 3
+			"- URL leak line took 15ms calling " + credURL,                                   // line 4
+			"- Single-line PEM expects 7 " + pemHdr + " " + singleLinePEMBody + " " + pemFtr, // line 5 (properly closed!)
+			straddle120Line, // line 6 (genuinely outside PEM)
+			giantPEMLine,    // line 7
+			"- URL figure currency " + figURLCurrency + " and pct " + figURLPct,      // line 8 (0 violations; secrets redacted before scan)
+			"- Hyphenated tokens " + slackFigTok + " " + pypiFigTok + " " + aiFigTok, // line 9 (0 violations; secrets redacted before scan)
+			pemHdr,                                   // line 10
+			"+9876543210ms/",                         // line 11 (pure multiline PEM body -> 0 violations)
+			multiLinePEMSecret + "+12ms/base64tail",  // line 12 (pure multiline PEM body -> 0 violations)
+			"tail+77777ms " + pemFtr + " expects 42", // line 13 (PEM footer + post-footer prose -> expects 42)
 			"",
 		}, "\n")
 		writeFileTest(t, secRepo, "docs/tests.md", docContent)
@@ -3079,6 +3079,9 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 			if _, _, _, err := CheckFoldedGitBarGates(ctx, r, exclCfg, false, nil); err == nil {
 				t.Errorf("CheckFoldedGitBarGates should fail closed on ModeExcluded")
 			}
+			if _, _, _, err := CheckFoldedGitBarGatesWithResolvedGit(ctx, r, exclCfg, false, ResolvedGitInput{GitToplevel: r}); err == nil {
+				t.Errorf("CheckFoldedGitBarGatesWithResolvedGit should fail closed on ModeExcluded")
+			}
 			if _, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, r, exclCfg, ResolvedGitInput{GitToplevel: r}); err == nil {
 				t.Errorf("CheckSpecialistGeneratedAtWithResolvedGit should fail closed on ModeExcluded")
 			}
@@ -3314,7 +3317,7 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 			if pClean.Status != checks.StatusPass || sClean.Status != checks.StatusPass || ipClean.Status != checks.StatusPass {
 				t.Errorf("clean folded gates expected PASS, got prot=%+v spec=%+v intent=%+v", pClean, sClean, ipClean)
 			}
-			rClean, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, cfg, ResolvedGitInput{
+			cleanGitIn := ResolvedGitInput{
 				GitToplevel:           monoTop,
 				RepoSubpath:           "services/api",
 				EffectiveBase:         "main",
@@ -3323,9 +3326,18 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 				CaseInsensitive:       IsGitIgnorecase(ctx, monoTop),
 				CommittedChangedPaths: nil,
 				HasWorktreeChanges:    false,
-			})
+			}
+			rClean, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, cfg, cleanGitIn)
 			if err != nil || rClean.Status != checks.StatusPass {
 				t.Errorf("clean resolved helper expected PASS, got res=%+v err=%v", rClean, err)
+			}
+			pResClean, sResClean, ipResClean, err := CheckFoldedGitBarGatesWithResolvedGit(ctx, subDir, cfg, false, cleanGitIn)
+			if err != nil {
+				t.Fatalf("CheckFoldedGitBarGatesWithResolvedGit clean: %v", err)
+			}
+			if pResClean != pClean || sResClean != sClean || ipResClean != ipClean {
+				t.Errorf("clean folded resolved-git diverged:\n  got=(%+v, %+v, %+v)\n  want=(%+v, %+v, %+v)",
+					pResClean, sResClean, ipResClean, pClean, sClean, ipClean)
 			}
 
 			// (b) Dirty tree violating protected_files, specialist_generated_at, and intent_propagation
@@ -3389,6 +3401,39 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 			if ipResDirty != ipStandalone {
 				t.Errorf("resolved dirty intent helper diverged from standalone: got=%+v want=%+v", ipResDirty, ipStandalone)
 			}
+			dirtyGitIn := ResolvedGitInput{
+				GitToplevel:           monoTop,
+				RepoSubpath:           "services/api",
+				EffectiveBase:         "main",
+				DiffBase:              baseSHA,
+				HeadSHA:               baseSHA,
+				CaseInsensitive:       IsGitIgnorecase(ctx, monoTop),
+				CommittedChangedPaths: nil,
+				HasWorktreeChanges:    true,
+			}
+			pResDirty, sResDirty, ipResDirtyFolded, err := CheckFoldedGitBarGatesWithResolvedGit(ctx, subDir, cfg, false, dirtyGitIn)
+			if err != nil {
+				t.Fatalf("CheckFoldedGitBarGatesWithResolvedGit dirty: %v", err)
+			}
+			if pResDirty != pDirty || sResDirty != sDirty || ipResDirtyFolded != ipDirty {
+				t.Errorf("dirty folded resolved-git diverged:\n  got=(%+v, %+v, %+v)\n  want=(%+v, %+v, %+v)",
+					pResDirty, sResDirty, ipResDirtyFolded, pDirty, sDirty, ipDirty)
+			}
+			// Explicit WorktreeChangedPaths != nil + allowProtected=true parity
+			pDirtyAllow, sDirtyAllow, ipDirtyAllow, err := CheckFoldedGitBarGates(ctx, subDir, cfg, true, nil)
+			if err != nil {
+				t.Fatalf("CheckFoldedGitBarGates dirty allowProtected: %v", err)
+			}
+			dirtyExplicitWT := dirtyGitIn
+			dirtyExplicitWT.WorktreeChangedPaths = []string{"docs/intent.md", ".stewardkit/specialists/backend/SKILL.md"}
+			pResWT, sResWT, ipResWT, err := CheckFoldedGitBarGatesWithResolvedGit(ctx, subDir, cfg, true, dirtyExplicitWT)
+			if err != nil {
+				t.Fatalf("CheckFoldedGitBarGatesWithResolvedGit dirty explicit WT: %v", err)
+			}
+			if pResWT != pDirtyAllow || sResWT != sDirtyAllow || ipResWT != ipDirtyAllow {
+				t.Errorf("dirty explicit-WT folded resolved-git diverged:\n  got=(%+v, %+v, %+v)\n  want=(%+v, %+v, %+v)",
+					pResWT, sResWT, ipResWT, pDirtyAllow, sDirtyAllow, ipDirtyAllow)
+			}
 
 			// (c) Committed compliant edit -> all helpers PASS
 			writeFileTest(t, subDir, "docs/intent.md", "# Intent\n")
@@ -3402,7 +3447,7 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 			if err != nil || pPass.Status != checks.StatusPass || sPass.Status != checks.StatusPass || ipPass.Status != checks.StatusPass {
 				t.Errorf("committed compliant folded gates expected PASS, got prot=%+v spec=%+v intent=%+v err=%v", pPass, sPass, ipPass, err)
 			}
-			rPass, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, cfg, ResolvedGitInput{
+			passGitIn := ResolvedGitInput{
 				GitToplevel:           monoTop,
 				RepoSubpath:           "services/api",
 				EffectiveBase:         "main",
@@ -3411,9 +3456,37 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 				CaseInsensitive:       IsGitIgnorecase(ctx, monoTop),
 				CommittedChangedPaths: []string{".stewardkit/specialists/backend/SKILL.md"},
 				HasWorktreeChanges:    false,
-			})
+			}
+			rPass, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, cfg, passGitIn)
 			if err != nil || rPass.Status != checks.StatusPass {
 				t.Errorf("committed compliant resolved helper expected PASS, got res=%+v err=%v", rPass, err)
+			}
+			pResPass, sResPass, ipResPass, err := CheckFoldedGitBarGatesWithResolvedGit(ctx, subDir, cfg, false, passGitIn)
+			if err != nil {
+				t.Fatalf("CheckFoldedGitBarGatesWithResolvedGit committed compliant: %v", err)
+			}
+			if pResPass != pPass || sResPass != sPass || ipResPass != ipPass {
+				t.Errorf("committed compliant folded resolved-git diverged:\n  got=(%+v, %+v, %+v)\n  want=(%+v, %+v, %+v)",
+					pResPass, sResPass, ipResPass, pPass, sPass, ipPass)
+			}
+
+			// Missing base (DiffBase == "") parity: protected_files WARN advisory, spec & intent PASS skip.
+			pMissing, sMissing, ipMissing, err := CheckFoldedGitBarGatesWithResolvedGit(ctx, subDir, cfg, false, ResolvedGitInput{
+				GitToplevel:        monoTop,
+				RepoSubpath:        "services/api",
+				EffectiveBase:      "missing-base",
+				DiffBase:           "",
+				HeadSHA:            headSHA,
+				CaseInsensitive:    IsGitIgnorecase(ctx, monoTop),
+				HasWorktreeChanges: false,
+			})
+			if err != nil {
+				t.Fatalf("CheckFoldedGitBarGatesWithResolvedGit missing base: %v", err)
+			}
+			if pMissing.Status != checks.StatusWarn || !strings.Contains(pMissing.Detail, "not found; inspected working tree only") ||
+				sMissing.Status != checks.StatusPass || !strings.Contains(sMissing.Detail, "not found") ||
+				ipMissing.Status != checks.StatusPass || !strings.Contains(ipMissing.Detail, "not found") {
+				t.Errorf("missing base folded resolved-git mismatch: prot=%+v spec=%+v intent=%+v", pMissing, sMissing, ipMissing)
 			}
 
 			// (d) Validation errors on resolved-git helpers
@@ -3423,12 +3496,22 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 			if _, err := CheckIntentPropagationWithResolvedGit(ctx, subDir, nil, ResolvedGitInput{}); err == nil {
 				t.Errorf("expected error for nil config on CheckIntentPropagationWithResolvedGit")
 			}
+			if _, _, _, err := CheckFoldedGitBarGatesWithResolvedGit(ctx, subDir, nil, false, ResolvedGitInput{}); err == nil {
+				t.Errorf("expected error for nil config on CheckFoldedGitBarGatesWithResolvedGit")
+			}
 			if _, err := CheckSpecialistGeneratedAtWithResolvedGit(ctx, subDir, cfg, ResolvedGitInput{
 				GitToplevel: monoTop,
 				DiffBase:    "--upload-pack=evil",
 				HeadSHA:     headSHA,
 			}); err == nil {
 				t.Errorf("expected error for option-like DiffBase")
+			}
+			if _, _, _, err := CheckFoldedGitBarGatesWithResolvedGit(ctx, subDir, cfg, false, ResolvedGitInput{
+				GitToplevel: monoTop,
+				DiffBase:    "--upload-pack=evil",
+				HeadSHA:     headSHA,
+			}); err == nil {
+				t.Errorf("expected error for option-like DiffBase on CheckFoldedGitBarGatesWithResolvedGit")
 			}
 		})
 	})

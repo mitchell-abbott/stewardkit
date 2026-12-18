@@ -1615,6 +1615,75 @@ func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
 			t.Errorf("intent+both targets expected PASS, got ok=%v check=%+v all=%+v", stdIntentPass.OK, ipPass, stdIntentPass.Checks)
 		}
 	})
+
+	t.Run("monorepo_untracked_subdir_collapsed_protected_file", func(t *testing.T) {
+		base := t.TempDir()
+		uHome := filepath.Join(base, "home")
+		if err := os.MkdirAll(uHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		monoTop := filepath.Join(base, "mono")
+		if err := os.MkdirAll(monoTop, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, monoTop, "init", "-b", "main")
+		runGitTest(t, monoTop, "config", "user.email", "test@example.com")
+		runGitTest(t, monoTop, "config", "user.name", "Test User")
+		// Force core.ignorecase=false so PrepareSweep exercises the ResolvedGitInput fast path
+		// with repoSubpath="sub" even on macOS/Windows, where `--untracked-files=normal` collapses
+		// the completely untracked subdir as "?? sub/\x00" (dirtyFiles=[], statusOut!="").
+		runGitTest(t, monoTop, "config", "core.ignorecase", "false")
+		writeFile(t, filepath.Join(monoTop, "README.md"), "# Mono Root\n")
+		runGitTest(t, monoTop, "add", "README.md")
+		runGitTest(t, monoTop, "commit", "-m", "initial mono root")
+		runGitTest(t, monoTop, "checkout", "-b", "feat/untracked-sub")
+
+		subDir := filepath.Join(monoTop, "sub")
+		subCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		subCfg.Bar.ProtectedFiles = []string{"docs/intent.md"}
+		subCfg.Bar.RequireTestsDocParity = false
+		subCfg.Bar.NoTestFiguresInDocs = false
+		subCfg.Tests.CheckDocReaders = false
+		subCfg.Hygiene.MinFreeDiskGB = 0
+		if _, err := config.WriteConfig(subDir, subCfg, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.SyncRepo(context.Background(), subDir, installer.SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(subDir, "docs/intent.md"), "# Untracked Protected Intent\n")
+
+		repFail, err := PrepareSweep(context.Background(), subDir, SweepOptions{
+			HomeDir:       uHome,
+			DiskUsageFn:   ampleDisk,
+			IncludeSkills: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(untracked subdir) failed: %v", err)
+		}
+		pc, ok := findCheck(repFail.Checks, "protected_files")
+		if repFail.OK || !ok || pc.Status != checks.StatusFail || !strings.Contains(pc.Detail, "docs/intent.md") {
+			t.Errorf("untracked collapsed monorepo subdir must catch protected_files FAIL for docs/intent.md, got ok=%v check=%+v all=%+v",
+				repFail.OK, pc, repFail.Checks)
+		}
+
+		repAllow, err := PrepareSweep(context.Background(), subDir, SweepOptions{
+			HomeDir:        uHome,
+			DiskUsageFn:    ampleDisk,
+			AllowProtected: true,
+			IncludeSkills:  Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(untracked subdir allowProtected) failed: %v", err)
+		}
+		pcAllow, ok := findCheck(repAllow.Checks, "protected_files")
+		if !ok || pcAllow.Status != checks.StatusWarn || !strings.Contains(pcAllow.Detail, "docs/intent.md") {
+			t.Errorf("untracked collapsed monorepo subdir with AllowProtected expected WARN for docs/intent.md, got check=%+v", pcAllow)
+		}
+	})
 }
 
 func TestPrepareSweepMonorepoBracketedSubdir(t *testing.T) {

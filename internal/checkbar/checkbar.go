@@ -1781,6 +1781,98 @@ func collectBaseDiffGateChangedPaths(
 	return gctx, changedPaths, nil, nil
 }
 
+func validateProtectedFilesGate(
+	ctx context.Context,
+	cfg *config.Config,
+) (context.Context, []string, *checks.CheckResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return ctx, nil, nil, &CheckBarError{Msg: "config must not be nil"}
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return ctx, nil, nil, &CheckBarError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
+	if cfg.Mode != config.ModeProject {
+		skip := checks.CheckResult{
+			Name:   "protected_files",
+			Status: checks.StatusPass,
+			Detail: "skipped (global mode \u2014 no bar.protected_files)",
+		}
+		return ctx, nil, &skip, nil
+	}
+	if len(cfg.Bar.ProtectedFiles) == 0 {
+		skip := checks.CheckResult{
+			Name:   "protected_files",
+			Status: checks.StatusPass,
+			Detail: "no protected files configured",
+		}
+		return ctx, nil, &skip, nil
+	}
+	protectedPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ProtectedFiles)
+	if len(protectedPatterns) == 0 {
+		skip := checks.CheckResult{
+			Name:   "protected_files",
+			Status: checks.StatusPass,
+			Detail: "no protected files configured",
+		}
+		return ctx, nil, &skip, nil
+	}
+	return ctx, protectedPatterns, nil, nil
+}
+
+func evaluateProtectedFilesFromPaths(
+	protectedPatterns []string,
+	allowProtected bool,
+	caseInsensitive bool,
+	advisoryNote string,
+	changedPaths map[string]bool,
+) (checks.CheckResult, []string) {
+	matcher := newProtectedPathMatcher(protectedPatterns, caseInsensitive)
+	violations := make([]string, 0)
+	for rel := range changedPaths {
+		if matcher.matches(rel) {
+			violations = append(violations, rel)
+		}
+	}
+	sort.Strings(violations)
+
+	if len(violations) > 0 {
+		sample := strings.Join(violations, ", ")
+		if allowProtected {
+			return checks.CheckResult{
+				Name:   "protected_files",
+				Status: checks.StatusWarn,
+				Detail: fmt.Sprintf("protected file(s) modified (allowed via --allow-protected): %s", sample),
+			}, violations
+		}
+		return checks.CheckResult{
+			Name:   "protected_files",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf(
+				"protected file(s) modified without approval: %s \u2014 obtain owner approval or pass --allow-protected",
+				sample,
+			),
+		}, violations
+	}
+
+	if advisoryNote != "" {
+		return checks.CheckResult{
+			Name:   "protected_files",
+			Status: checks.StatusWarn,
+			Detail: fmt.Sprintf("no protected files modified (%s)", advisoryNote),
+		}, []string{}
+	}
+	return checks.CheckResult{
+		Name:   "protected_files",
+		Status: checks.StatusPass,
+		Detail: "no protected files modified",
+	}, []string{}
+}
+
 func checkProtectedFiles(
 	ctx context.Context,
 	root string,
@@ -1788,28 +1880,12 @@ func checkProtectedFiles(
 	allowProtected bool,
 	gitCache *gitContextCache,
 ) (checks.CheckResult, []string, error) {
-	if cfg.Mode != config.ModeProject {
-		return checks.CheckResult{
-			Name:   "protected_files",
-			Status: checks.StatusPass,
-			Detail: "skipped (global mode \u2014 no bar.protected_files)",
-		}, []string{}, nil
+	_, protectedPatterns, skipRes, err := validateProtectedFilesGate(ctx, cfg)
+	if err != nil {
+		return checks.CheckResult{}, nil, err
 	}
-	if len(cfg.Bar.ProtectedFiles) == 0 {
-		return checks.CheckResult{
-			Name:   "protected_files",
-			Status: checks.StatusPass,
-			Detail: "no protected files configured",
-		}, []string{}, nil
-	}
-
-	protectedPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ProtectedFiles)
-	if len(protectedPatterns) == 0 {
-		return checks.CheckResult{
-			Name:   "protected_files",
-			Status: checks.StatusPass,
-			Detail: "no protected files configured",
-		}, []string{}, nil
+	if skipRes != nil {
+		return *skipRes, []string{}, nil
 	}
 
 	gctx, nonGitRes, err := resolveGitContextForBarGate(root, gitCache, "protected_files", true)
@@ -1837,46 +1913,8 @@ func checkProtectedFiles(
 		return checks.CheckResult{}, nil, err
 	}
 
-	matcher := newProtectedPathMatcher(protectedPatterns, gctx.caseInsensitive)
-	violations := make([]string, 0)
-	for rel := range changedPaths {
-		if matcher.matches(rel) {
-			violations = append(violations, rel)
-		}
-	}
-	sort.Strings(violations)
-
-	if len(violations) > 0 {
-		sample := strings.Join(violations, ", ")
-		if allowProtected {
-			return checks.CheckResult{
-				Name:   "protected_files",
-				Status: checks.StatusWarn,
-				Detail: fmt.Sprintf("protected file(s) modified (allowed via --allow-protected): %s", sample),
-			}, violations, nil
-		}
-		return checks.CheckResult{
-			Name:   "protected_files",
-			Status: checks.StatusFail,
-			Detail: fmt.Sprintf(
-				"protected file(s) modified without approval: %s \u2014 obtain owner approval or pass --allow-protected",
-				sample,
-			),
-		}, violations, nil
-	}
-
-	if advisoryNote != "" {
-		return checks.CheckResult{
-			Name:   "protected_files",
-			Status: checks.StatusWarn,
-			Detail: fmt.Sprintf("no protected files modified (%s)", advisoryNote),
-		}, []string{}, nil
-	}
-	return checks.CheckResult{
-		Name:   "protected_files",
-		Status: checks.StatusPass,
-		Detail: "no protected files modified",
-	}, []string{}, nil
+	res, violations := evaluateProtectedFilesFromPaths(protectedPatterns, allowProtected, gctx.caseInsensitive, advisoryNote, changedPaths)
+	return res, violations, nil
 }
 
 func normalizeRepoRelDir(dir string) string {
@@ -4572,6 +4610,217 @@ func collectResolvedGitChangedPaths(
 		changedPaths[rel] = true
 	}
 	return changedPaths, nil
+}
+
+// CheckFoldedGitBarGatesWithResolvedGit evaluates protected_files,
+// specialist_generated_at, and intent_propagation Bar gates in a single pass
+// using git state already resolved by the caller, running zero extra git
+// subprocesses on clean trees (or when WorktreeChangedPaths is supplied) and
+// at most one `git status --porcelain -z --untracked-files=all` call across
+// all three gates on dirty trees.
+func CheckFoldedGitBarGatesWithResolvedGit(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	allowProtected bool,
+	gitIn ResolvedGitInput,
+) (protCheck, specGenCheck, intentPropCheck checks.CheckResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
+	resolvedRoot, err := ResolveRepoRoot(root)
+	if err != nil {
+		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
+	}
+
+	var (
+		resolvedTop      string
+		worktreeLoaded   bool
+		worktreePaths    []string
+		fullPathsLoaded  bool
+		fullChangedPaths map[string]bool
+	)
+	resolveTopOnce := func() (string, error) {
+		if resolvedTop != "" {
+			return resolvedTop, nil
+		}
+		if strings.TrimSpace(gitIn.GitToplevel) == "" {
+			return "", &CheckBarError{Msg: "resolved git toplevel must not be empty"}
+		}
+		top, topErr := fsutil.ResolveDirStrictCycles(gitIn.GitToplevel)
+		if topErr != nil {
+			return "", &CheckBarError{
+				Msg: fmt.Sprintf(
+					"unable to resolve git worktree %s: %s",
+					prescreens.RedactSecretsInText(gitIn.GitToplevel),
+					prescreens.RedactSecretsInText(topErr.Error()),
+				),
+				Err: topErr,
+			}
+		}
+		resolvedTop = top
+		return resolvedTop, nil
+	}
+	loadWorktreeOnce := func() ([]string, error) {
+		if !gitIn.HasWorktreeChanges {
+			return nil, nil
+		}
+		if gitIn.WorktreeChangedPaths != nil {
+			return gitIn.WorktreeChangedPaths, nil
+		}
+		if !worktreeLoaded {
+			top, topErr := resolveTopOnce()
+			if topErr != nil {
+				return nil, topErr
+			}
+			scope := "."
+			if gitIn.RepoSubpath != "" {
+				if gitIn.CaseInsensitive {
+					scope = ":(icase,literal)" + gitIn.RepoSubpath
+				} else {
+					scope = ":(literal)" + gitIn.RepoSubpath
+				}
+			}
+			statusOut, statusErr := RunPorcelainStatusZ(ctx, top, scope, "all")
+			if statusErr != nil {
+				return nil, statusErr
+			}
+			worktreePaths = parsePorcelainChangedPathsZ(statusOut, gitIn.RepoSubpath, gitIn.CaseInsensitive)
+			worktreeLoaded = true
+		}
+		return worktreePaths, nil
+	}
+	getChangedPaths := func(includeCommitted bool) (map[string]bool, error) {
+		if includeCommitted && fullPathsLoaded {
+			return fullChangedPaths, nil
+		}
+		wtPaths, wtErr := loadWorktreeOnce()
+		if wtErr != nil {
+			return nil, wtErr
+		}
+		capHint := len(wtPaths)
+		if includeCommitted {
+			capHint += len(gitIn.CommittedChangedPaths)
+		}
+		changedPaths := make(map[string]bool, capHint)
+		if includeCommitted {
+			for _, rel := range gitIn.CommittedChangedPaths {
+				if rel != "" && rel != "." {
+					changedPaths[rel] = true
+				}
+			}
+		}
+		for _, rel := range wtPaths {
+			if rel != "" && rel != "." {
+				changedPaths[rel] = true
+			}
+		}
+		if includeCommitted {
+			fullChangedPaths = changedPaths
+			fullPathsLoaded = true
+		}
+		return changedPaths, nil
+	}
+
+	// 1. protected_files
+	_, protectedPatterns, protSkip, err := validateProtectedFilesGate(ctx, cfg)
+	if err != nil {
+		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
+	}
+	if protSkip != nil {
+		protCheck = *protSkip
+	} else {
+		var advisoryNote string
+		includeCommitted := false
+		if gitIn.HeadSHA == "" {
+			advisoryNote = "HEAD has no commits yet; inspected working tree only"
+		} else if gitIn.DiffBase == "" {
+			advisoryNote = fmt.Sprintf(
+				"base ref %s not found; inspected working tree only",
+				PythonReprString(prescreens.RedactSecretsInText(gitIn.EffectiveBase)),
+			)
+		} else {
+			includeCommitted = true
+		}
+		changedPaths, cpErr := getChangedPaths(includeCommitted)
+		if cpErr != nil {
+			return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, cpErr
+		}
+		protCheck, _ = evaluateProtectedFilesFromPaths(protectedPatterns, allowProtected, gitIn.CaseInsensitive, advisoryNote, changedPaths)
+	}
+
+	// 2. specialist_generated_at
+	_, repoDir, specSkip, err := validateSpecialistGeneratedAtGate(ctx, cfg)
+	if err != nil {
+		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
+	}
+	if specSkip != nil {
+		specGenCheck = *specSkip
+	} else {
+		top, topErr := resolveTopOnce()
+		if topErr != nil {
+			return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, topErr
+		}
+		if gitSkip := validateResolvedGitBase("specialist_generated_at", gitIn); gitSkip != nil {
+			specGenCheck = *gitSkip
+		} else {
+			if _, berr := validateBarBaseRef(gitIn.DiffBase); berr != nil {
+				return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, berr
+			}
+			changedPaths, cpErr := getChangedPaths(true)
+			if cpErr != nil {
+				return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, cpErr
+			}
+			effectiveBase := gitIn.EffectiveBase
+			if effectiveBase == "" {
+				effectiveBase = gitIn.DiffBase
+			}
+			specGenCheck, _, err = evaluateSpecialistGeneratedAt(
+				ctx,
+				resolvedRoot,
+				top,
+				gitIn.RepoSubpath,
+				effectiveBase,
+				gitIn.DiffBase,
+				gitIn.CaseInsensitive,
+				repoDir,
+				changedPaths,
+			)
+			if err != nil {
+				return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
+			}
+		}
+	}
+
+	// 3. intent_propagation
+	_, _, intentSkip, err := validateIntentPropagationGate(ctx, cfg)
+	if err != nil {
+		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
+	}
+	if intentSkip != nil {
+		intentPropCheck = *intentSkip
+	} else if gitSkip := validateResolvedGitBase("intent_propagation", gitIn); gitSkip != nil {
+		intentPropCheck = *gitSkip
+	} else {
+		changedPaths, cpErr := getChangedPaths(true)
+		if cpErr != nil {
+			return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, cpErr
+		}
+		intentPropCheck, err = checkIntentPropagationFromPaths(resolvedRoot, cfg, changedPaths, gitIn.CaseInsensitive)
+		if err != nil {
+			return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
+		}
+	}
+
+	return protCheck, specGenCheck, intentPropCheck, nil
 }
 
 // CheckSpecialistGeneratedAtWithResolvedGit evaluates specialist_generated_at

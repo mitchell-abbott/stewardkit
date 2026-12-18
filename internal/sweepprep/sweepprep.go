@@ -36,14 +36,14 @@ import (
 )
 
 const (
-	maxAutoSymbols         = 20
-	maxGrepLinesPerQuery   = 25
-	maxGrepLineChars       = 512
-	maxGrepRawLineBytes    = 4096
-	grepQueryTimeout       = 15 * time.Second
-	maxInteractionRefBytes = 32_768
-	maxTestOutputBytes     = 16_384
-	maxSymbolLineLen       = 512
+	maxAutoSymbols             = 20
+	maxGrepLinesPerQuery       = 25
+	maxGrepLineChars           = 512
+	maxGrepRawLineBytes        = 4096
+	grepQueryTimeout           = 15 * time.Second
+	maxInteractionRefBytes     = 32_768
+	maxTestOutputBytes         = 16_384
+	maxSymbolLineLen           = 512
 	defaultTestTimeoutSec      = 300
 	defaultBaselineMaxByte     = 100_000
 	maxPEMCarry                = 63
@@ -785,9 +785,10 @@ func parseDiffNameStatusZ(
 	repoSubpath string,
 	exemptPatterns []string,
 	caseInsensitive bool,
-) (reviewable, exempt []ChangedFile, exemptGitPaths []string) {
+) (reviewable, exempt []ChangedFile, exemptGitPaths, committedPaths []string) {
 	reviewable = make([]ChangedFile, 0)
 	exempt = make([]ChangedFile, 0)
+	committedPaths = make([]string, 0)
 	reviewableGitPaths := make(map[string]bool)
 	var exemptGitCandidates []string
 
@@ -796,6 +797,12 @@ func parseDiffNameStatusZ(
 			oldGit, newGit := pathA, pathB
 			oldRel, oldInside := prescreens.ToRepoRel(oldGit, repoSubpath, caseInsensitive)
 			newRel, newInside := prescreens.ToRepoRel(newGit, repoSubpath, caseInsensitive)
+			if oldInside && oldRel != "" && oldRel != "." {
+				committedPaths = append(committedPaths, oldRel)
+			}
+			if newInside && newRel != "" && newRel != "." {
+				committedPaths = append(committedPaths, newRel)
+			}
 			isExempt := oldInside && newInside &&
 				prescreens.IsPathExempt(oldRel, exemptPatterns) &&
 				prescreens.IsPathExempt(newRel, exemptPatterns)
@@ -813,6 +820,9 @@ func parseDiffNameStatusZ(
 		}
 		gitPath := pathA
 		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		if inside && rel != "" && rel != "." {
+			committedPaths = append(committedPaths, rel)
+		}
 		isExempt := inside && prescreens.IsPathExempt(rel, exemptPatterns)
 		cf := ChangedFile{Status: status, Path: rel, OldPath: nil, Exempt: isExempt}
 		if isExempt {
@@ -831,7 +841,7 @@ func parseDiffNameStatusZ(
 			exemptGitPaths = append(exemptGitPaths, p)
 		}
 	}
-	return reviewable, exempt, exemptGitPaths
+	return reviewable, exempt, exemptGitPaths, committedPaths
 }
 
 func wrapCheckBarError(err error) error {
@@ -849,7 +859,32 @@ func runFoldedBarGateChecks(
 	allowProtected bool,
 	protBaseRef *string,
 ) ([]checks.CheckResult, error) {
-	protCheck, specGenCheck, intentPropCheck, err := checkbar.CheckFoldedGitBarGates(ctx, repoRoot, cfg, allowProtected, protBaseRef)
+	return runFoldedBarGateChecksWithResolvedGit(ctx, repoRoot, cfg, allowProtected, protBaseRef, nil)
+}
+
+func runFoldedBarGateChecksWithResolvedGit(
+	ctx context.Context,
+	repoRoot string,
+	cfg *config.Config,
+	allowProtected bool,
+	protBaseRef *string,
+	resolvedGitIn *checkbar.ResolvedGitInput,
+) ([]checks.CheckResult, error) {
+	var (
+		protCheck       checks.CheckResult
+		specGenCheck    checks.CheckResult
+		intentPropCheck checks.CheckResult
+		err             error
+	)
+	if resolvedGitIn != nil {
+		protCheck, specGenCheck, intentPropCheck, err = checkbar.CheckFoldedGitBarGatesWithResolvedGit(
+			ctx, repoRoot, cfg, allowProtected, *resolvedGitIn,
+		)
+	} else {
+		protCheck, specGenCheck, intentPropCheck, err = checkbar.CheckFoldedGitBarGates(
+			ctx, repoRoot, cfg, allowProtected, protBaseRef,
+		)
+	}
 	if err != nil {
 		return nil, wrapCheckBarError(err)
 	}
@@ -874,6 +909,36 @@ func runPreSweepChecks(
 	baselineMode bool,
 	explicitBaseRef *string,
 ) ([]checks.CheckResult, error) {
+	return runPreSweepChecksWithResolvedGit(
+		ctx,
+		repoRoot,
+		cfg,
+		branch,
+		effectiveBase,
+		dirty,
+		dirtyFiles,
+		allowProtected,
+		diskUsageFn,
+		baselineMode,
+		explicitBaseRef,
+		nil,
+	)
+}
+
+func runPreSweepChecksWithResolvedGit(
+	ctx context.Context,
+	repoRoot string,
+	cfg *config.Config,
+	branch string,
+	effectiveBase string,
+	dirty bool,
+	dirtyFiles []string,
+	allowProtected bool,
+	diskUsageFn doctor.DiskUsageFunc,
+	baselineMode bool,
+	explicitBaseRef *string,
+	resolvedGitIn *checkbar.ResolvedGitInput,
+) ([]checks.CheckResult, error) {
 	results := make([]checks.CheckResult, 0, 11)
 	results = append(results, doctor.CheckDiskSpaceWithOptions(repoRoot, cfg, nil, diskUsageFn))
 
@@ -892,7 +957,7 @@ func runPreSweepChecks(
 		b := effectiveBase
 		protBaseRef = &b
 	}
-	barChecks, err := runFoldedBarGateChecks(ctx, repoRoot, cfg, allowProtected, protBaseRef)
+	barChecks, err := runFoldedBarGateChecksWithResolvedGit(ctx, repoRoot, cfg, allowProtected, protBaseRef, resolvedGitIn)
 	if err != nil {
 		return nil, err
 	}
@@ -2135,26 +2200,29 @@ func writeBundleSafely(outPath, repoRoot, bundleMarkdown string) (string, error)
 }
 
 type sweepGitState struct {
-	headSHA         string
-	baseSHA         string
-	resolvedPrevSHA *string
-	branch          string
-	mergeBase       *string
-	dirtyFiles      []string
-	dirty           bool
+	headSHA            string
+	baseSHA            string
+	resolvedPrevSHA    *string
+	branch             string
+	mergeBase          *string
+	dirtyFiles         []string
+	dirty              bool
+	hasWorktreeChanges bool
 }
 
 type sweepRangeDiff struct {
-	reviewable []ChangedFile
-	exempt     []ChangedFile
-	diffStat   string
-	diffText   string
-	diffBytes  int
+	reviewable     []ChangedFile
+	exempt         []ChangedFile
+	committedPaths []string
+	diffStat       string
+	diffText       string
+	diffBytes      int
 }
 
 type sweepCollectedDiffs struct {
 	reviewableFiles      []ChangedFile
 	exemptFiles          []ChangedFile
+	committedPaths       []string
 	diffStat             string
 	diffText             string
 	diffBytes            int
@@ -2326,20 +2394,21 @@ func resolveSweepGitState(
 		}
 	}
 
-	statusOut, statusErr := runSweepPorcelainStatusZ(ctx, gitToplevel, scope, "")
+	statusOut, statusErr := runSweepPorcelainStatusZ(ctx, gitToplevel, scope, "normal")
 	if statusErr != nil {
 		return sweepGitState{}, statusErr
 	}
 	dirtyFiles := parsePorcelainZ(statusOut, repoSubpath, caseInsensitive)
 
 	return sweepGitState{
-		headSHA:         headSHA,
-		baseSHA:         baseSHA,
-		resolvedPrevSHA: resolvedPrevSHA,
-		branch:          branch,
-		mergeBase:       mergeBase,
-		dirtyFiles:      dirtyFiles,
-		dirty:           len(dirtyFiles) > 0,
+		headSHA:            headSHA,
+		baseSHA:            baseSHA,
+		resolvedPrevSHA:    resolvedPrevSHA,
+		branch:             branch,
+		mergeBase:          mergeBase,
+		dirtyFiles:         dirtyFiles,
+		dirty:              len(dirtyFiles) > 0,
+		hasWorktreeChanges: len(dirtyFiles) > 0 || statusOut != "",
 	}, nil
 }
 
@@ -2351,6 +2420,7 @@ func runSweepPreChecksAndTests(
 	effectiveBase string,
 	opts SweepOptions,
 	testTimeout int,
+	resolvedGitIn *checkbar.ResolvedGitInput,
 ) ([]checks.CheckResult, *TestRunResult, bool, error) {
 	var (
 		checkList []checks.CheckResult
@@ -2359,7 +2429,7 @@ func runSweepPreChecksAndTests(
 	if opts.SkipChecks {
 		checkList = []checks.CheckResult{}
 	} else {
-		checkList, err = runPreSweepChecks(
+		checkList, err = runPreSweepChecksWithResolvedGit(
 			ctx,
 			root,
 			cfg,
@@ -2371,6 +2441,7 @@ func runSweepPreChecksAndTests(
 			opts.DiskUsageFn,
 			false,
 			nil,
+			resolvedGitIn,
 		)
 		if err != nil {
 			return nil, nil, false, err
@@ -2423,15 +2494,16 @@ func collectRangeDiff(
 		}
 	}
 
-	reviewable, exempt, exemptGitPaths := parseDiffNameStatusZ(
+	reviewable, exempt, exemptGitPaths, committedPaths := parseDiffNameStatusZ(
 		nsRes.Stdout,
 		repoSubpath,
 		exemptPatterns,
 		caseInsensitive,
 	)
 	out := sweepRangeDiff{
-		reviewable: reviewable,
-		exempt:     exempt,
+		reviewable:     reviewable,
+		exempt:         exempt,
+		committedPaths: committedPaths,
 	}
 	if len(reviewable) == 0 {
 		return out, nil
@@ -2511,6 +2583,7 @@ func collectSweepDiffs(
 	collected := sweepCollectedDiffs{
 		reviewableFiles: mainDiff.reviewable,
 		exemptFiles:     mainDiff.exempt,
+		committedPaths:  mainDiff.committedPaths,
 		diffStat:        mainDiff.diffStat,
 		diffText:        mainDiff.diffText,
 		diffBytes:       mainDiff.diffBytes,
@@ -2853,13 +2926,38 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
-	checkList, testResult, ok, err := runSweepPreChecksAndTests(ctx, root, cfg, gitState, effectiveBase, opts, testTimeout)
+	exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
+	diffs, err := collectSweepDiffs(ctx, gitToplevel, scope, repoSubpath, exemptPatterns, caseInsensitive, gitState)
 	if err != nil {
 		return nil, err
 	}
 
-	exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
-	diffs, err := collectSweepDiffs(ctx, gitToplevel, scope, repoSubpath, exemptPatterns, caseInsensitive, gitState)
+	var resolvedGitIn *checkbar.ResolvedGitInput
+	if !opts.SkipChecks {
+		diffBase := gitState.baseSHA
+		if gitState.mergeBase != nil && *gitState.mergeBase != "" {
+			diffBase = *gitState.mergeBase
+		}
+		// Reuse already-resolved git metadata + committed diff paths whenever
+		// collectSweepDiffs inspected the exact same diffBase..headSHA range
+		// and scope as checkbar.CheckFoldedGitBarGates (0 extra git spawns on
+		// clean trees; at most 1 porcelain -z --untracked-files=all on dirty trees).
+		if diffBase == gitState.baseSHA && !(caseInsensitive && repoSubpath != "") {
+			resolvedGitIn = &checkbar.ResolvedGitInput{
+				GitToplevel:           gitToplevel,
+				RepoSubpath:           repoSubpath,
+				EffectiveBase:         effectiveBase,
+				DiffBase:              diffBase,
+				HeadSHA:               gitState.headSHA,
+				CaseInsensitive:       caseInsensitive,
+				CommittedChangedPaths: diffs.committedPaths,
+				HasWorktreeChanges:    gitState.hasWorktreeChanges,
+				WorktreeChangedPaths:  nil,
+			}
+		}
+	}
+
+	checkList, testResult, ok, err := runSweepPreChecksAndTests(ctx, root, cfg, gitState, effectiveBase, opts, testTimeout, resolvedGitIn)
 	if err != nil {
 		return nil, err
 	}
