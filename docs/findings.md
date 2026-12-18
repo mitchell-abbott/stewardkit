@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Completed (Dec 18, 2026, 12:03 AM CST) | Complete (Round 2 TRIPLE-CLEAN on 671a6b7; Code 0 Bar findings, Security 0/0/0/0, Performance 0/0/0/0) |
+| `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Completed (Dec 18, 2026, 12:23 AM CST) | Round 3 post-CI Windows CRLF fingerprint fix (21924c3) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), and Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #292. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -28,7 +28,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
-| `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Dec 18, 2026, 12:03 AM CST | — | Complete (Round 2 TRIPLE-CLEAN on 671a6b7; Code 0 Bar findings, Security 0/0/0/0, Performance 0/0/0/0) |
+| `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Dec 18, 2026, 12:23 AM CST | — | Round 3 post-CI Windows CRLF fingerprint fix (21924c3) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), and Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #292. |
 | `feat/enforce-specialist-generated-at-rule` | Dec 17, 2026, 10:14 PM CST | Dec 17, 2026, 10:56 PM CST | `cad1796` | Complete (Round 3 DOUBLE-CLEAN on 2daa02d; Security 0/0/0/0, Performance 0/0/0/0, Code 0 Bar findings); merged into `release/next` (PR #286) at `cad1796`. |
 | `release/v1.2.1` | Dec 17, 2026, 9:51 PM CST | Dec 17, 2026, 9:58 PM CST | `5db9e41` | Cut and published `v1.2.1` cleanly via `.github/workflows/release.yml` (7/7 jobs green — all 6 static binaries, SHA-256 `checksums.txt`, SLSA attestations, Homebrew tap, GitHub Release, `main` promotion, and all 11 repo-stored specialists bumped to `1.2.1`) after clearing the mandatory `v1.2.1` Pre-Release Security Audit Gate (`0 Critical \| 0 High \| 0 Medium \| 0 Low` on `d22ee67`). |
 | `chore/release-bump-specialists` | Dec 17, 2026, 9:14 PM CST | Dec 17, 2026, 9:50 PM CST | `4fc812e` | Complete (Round 2 DOUBLE-CLEAN; `v1.2.1` Pre-Release Security Audit Gate PASS — `0 Critical \| 0 High \| 0 Medium \| 0 Low` on `d22ee67`; `RBS-R1-1` fixed and verified); wired `.stewardkit/specialists/*/SKILL.md` into `tools/bump-version`, `.github/workflows/release.yml`, and 3-OS `.github/workflows/ci.yml` validation; merged to `release/next` (PR #276) at `4fc812e`. |
