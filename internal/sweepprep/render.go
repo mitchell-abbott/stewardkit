@@ -221,7 +221,7 @@ func renderLiveRepoContextLines(pkt *skills.RepoContextPacket) []string {
 	return out
 }
 
-func renderPerTaskOverlayLines(mode, branch, baseRef, headSHA string, sr *skills.DiffSkillRouting, secRequired, perfRequired bool) []string {
+func renderPerTaskOverlayLines(mode, branch, baseRef, headSHA string, sr *skills.DiffSkillRouting, secRequired, perfRequired, simplifyRequired bool) []string {
 	if sr == nil {
 		return nil
 	}
@@ -233,9 +233,12 @@ func renderPerTaskOverlayLines(mode, branch, baseRef, headSHA string, sr *skills
 	}
 	out := []string{
 		fmt.Sprintf("- **Active Context:** branch=%s, mode=%s, range=%s", renderInlineCode(branch), renderInlineCode(mode), renderInlineCode(rangeLabel)),
-		fmt.Sprintf("- **Audit Triggers:** security_audit=%t, performance_audit=%t", secRequired, perfRequired),
-		"- **Binding Citation Format:** Cite installed specialists as `Loaded skill: <name> (<path>)` and repo/cache tailored specialists as `Loaded skill: <name> (<path>) [tailored]`.",
+		fmt.Sprintf("- **Audit Triggers:** security_audit=%t, performance_audit=%t, simplification=%t", secRequired, perfRequired, simplifyRequired),
 	}
+	if simplifyRequired {
+		out = append(out, "- **Simplification Focus:** Review diff-scoped candidates with the `refactoring` specialist and independent `triage` (Lossless Invariants, Rule-of-Three, zero-caller verification).")
+	}
+	out = append(out, "- **Binding Citation Format:** Cite installed specialists as `Loaded skill: <name> (<path>)` and repo/cache tailored specialists as `Loaded skill: <name> (<path>) [tailored]`.")
 	if len(sr.Domains) > 0 {
 		domParts := make([]string, 0, len(sr.Domains))
 		for _, d := range sr.Domains {
@@ -502,6 +505,9 @@ type HandoffRenderInput struct {
 	TestResult                *TestRunResult
 	PrescreenFindings         []prescreens.PrescreenFinding
 	OrchestrationMode         string
+	SimplifyEnabled           bool
+	SimplifyRequired          bool
+	SimplifyTriggers          []string
 	SimplifyMode              bool
 	SimplifyScope             string
 	OwnerCheckinRequired      bool
@@ -573,9 +579,28 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 			fmt.Sprintf("- **Owner Plan Check-In Required:** %s", checkinLabel),
 		)
 	}
+	safeSimplifyTriggers := make([]string, len(in.SimplifyTriggers))
+	for i, trig := range in.SimplifyTriggers {
+		safeSimplifyTriggers[i] = sanitizeInlineControlChars(prescreens.RedactSecretsInText(trig))
+	}
+	var simplifySummaryLine string
+	switch {
+	case !in.SimplifyEnabled && !in.SimplifyRequired && !in.SimplifyMode:
+		simplifySummaryLine = "- **Simplification:** disabled (`simplify.auto_sweep = false`)"
+	case in.SimplifyRequired:
+		trigText := "diff candidates detected"
+		if len(safeSimplifyTriggers) > 0 {
+			trigText = strings.Join(safeSimplifyTriggers, ", ")
+		}
+		simplifySummaryLine = fmt.Sprintf("- **Simplification:** **REQUIRED** (triggers: %s)", trigText)
+	default:
+		simplifySummaryLine = "- **Simplification:** not required (0 diff candidates)"
+	}
+
 	lines = append(lines,
 		fmt.Sprintf("- **Working Tree:** %s", wtLabel),
 		fmt.Sprintf("- **Zero-Change Exit:** %s", zeroLabel),
+		simplifySummaryLine,
 	)
 	if in.SimplifyMode && in.OwnerCheckinRequired {
 		lines = append(lines, "")
@@ -662,6 +687,25 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		lines = append(lines, "**Performance Audit Required:** no (no performance-sensitive surfaces detected)")
 	}
 
+	if in.SimplifyRequired && !in.SimplifyMode {
+		lines = append(lines, "", "## Simplification Trigger", "")
+		trigSummary := "diff candidates detected"
+		if len(safeSimplifyTriggers) > 0 {
+			trigSummary = strings.Join(safeSimplifyTriggers, ", ")
+		}
+		lines = append(lines,
+			fmt.Sprintf("**Simplification Required:** yes (%s)", trigSummary),
+			"",
+			"Diff-scoped simplification candidates were automatically detected (`simplify.auto_sweep = true`). Bind the `refactoring` specialist alongside independent `triage` to enforce Lossless Invariants, Rule-of-Three discipline, and zero-caller verification — and fix valid diff-scoped clones, complexity hotspots, unused private helpers, and trivial redundancies in the fix round rather than dropping warnings.",
+		)
+		if len(safeSimplifyTriggers) > 0 {
+			lines = append(lines, "")
+			for _, trig := range safeSimplifyTriggers {
+				lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(trig)))
+			}
+		}
+	}
+
 	prescreensRan := len(in.PrescreenFindings) > 0
 	if !prescreensRan {
 		for _, c := range in.Checks {
@@ -701,7 +745,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		}
 	}
 
-	if in.SimplifyMode {
+	if in.SimplifyMode || in.SimplifyRequired {
 		lines = append(lines, "", "## Simplification & Deduplication Candidates", "")
 		lines = append(lines, renderSimplifyCandidatesSection(in.SimplifyReport)...)
 	}
@@ -713,9 +757,9 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 
 	if in.SpecialistRouting != nil {
 		lines = append(lines, "", "## Per-Task Focus Overlay", "")
-		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired)...)
+		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, in.SimplifyRequired)...)
 		lines = append(lines, "", "## Recommended Specialist Bindings", "")
-		if in.SimplifyMode && in.Profile == "light" {
+		if (in.SimplifyMode || in.SimplifyRequired) && in.Profile == "light" {
 			lines = append(lines,
 				"_Light profile (`profile = light`): independent triage is skipped by policy; refactoring specialist binding remains available._",
 				"",
@@ -820,7 +864,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		lines = append(lines, renderFencedBlock(safeDiffText, "diff"))
 	}
 
-	if in.SimplifyMode {
+	if in.SimplifyMode || in.SimplifyRequired {
 		lines = append(lines, "", "## Lossless Simplification Guardrails", "")
 		lines = append(lines, renderLosslessGuardrailsSection(in.OwnerCheckinRequired)...)
 	}
@@ -1487,7 +1531,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 
 	if in.SpecialistRouting != nil {
 		lines = append(lines, "", "## Per-Task Focus Overlay", "")
-		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired)...)
+		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, false)...)
 		lines = append(lines, "", "## Recommended Specialist Bindings", "")
 		if in.Profile == "light" {
 			lines = append(lines,

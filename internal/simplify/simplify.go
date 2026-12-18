@@ -657,17 +657,17 @@ func populateWinningSnippets(
 	}
 	for i := range hotspots {
 		if lines := getLines(hotspots[i].Path); len(lines) > 0 {
-			hotspots[i].Snippet = extractRedactedSnippet(lines, hotspots[i].StartLine, min(hotspots[i].StartLine+2, hotspots[i].EndLine))
+			hotspots[i].Snippet = prescreens.ExtractRedactedSnippet(lines, hotspots[i].StartLine, min(hotspots[i].StartLine+2, hotspots[i].EndLine))
 		}
 	}
 	for i := range candidates {
 		if lines := getLines(candidates[i].Path); len(lines) > 0 {
-			candidates[i].Snippet = extractRedactedSnippet(lines, candidates[i].Line, candidates[i].Line)
+			candidates[i].Snippet = prescreens.ExtractRedactedSnippet(lines, candidates[i].Line, candidates[i].Line)
 		}
 	}
 	for i := range redundancies {
 		if lines := getLines(redundancies[i].Path); len(lines) > 0 {
-			redundancies[i].Snippet = extractRedactedSnippet(lines, redundancies[i].StartLine, min(redundancies[i].StartLine+2, redundancies[i].EndLine))
+			redundancies[i].Snippet = prescreens.ExtractRedactedSnippet(lines, redundancies[i].StartLine, min(redundancies[i].StartLine+2, redundancies[i].EndLine))
 		}
 	}
 }
@@ -1203,8 +1203,5 @@ func matchScopeTarget(normPath string, t validatedScopeTarget, caseInsensitive b
 	if p == tp {
 		return true
 	}
-	if t.isDir && strings.HasPrefix(p, tp+"/") {
-		return true
-	}
-	return false
+	return t.isDir && strings.HasPrefix(p, tp+"/")
 }

@@ -14,12 +14,12 @@ import (
 )
 
 const (
-	// Exact v1.2.0 byte counts and SHA-256 digests of synced CLAUDE.md/GEMINI.md
+	// Exact byte counts and SHA-256 digests of synced CLAUDE.md/GEMINI.md
 	// and .github/instructions/stewardkit.instructions.md.
-	expectedRulesFileBytes   = 3487
-	expectedRulesFileSHA256  = "71599349de242ce6a471029da18819df9ede81ef05a4641f6c2d69621a16a587"
-	expectedCopilotFileBytes = 3634
-	expectedCopilotSHA256    = "09cd9ecaa9f62cffbbed6b4cf1380078ab6aaa09ef759402f3f3650418289943"
+	expectedRulesFileBytes   = 3498
+	expectedRulesFileSHA256  = "9e04172c5128b358f5093baac418b5f54b1dc0e82045d9fbff3559231ec5434c"
+	expectedCopilotFileBytes = 3645
+	expectedCopilotSHA256    = "9320601fc834fc828390ac5e2f209bd1c31aa5e78a5e734fc3c7a03b0cd9ddf9"
 )
 
 func sha256Hex(s string) string {
@@ -114,7 +114,7 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		"tests.check_doc_readers",
 		"tests.ignore_globs",
 		"steward-simplify",
-		"simplify.dedup_prescreen",
+		"simplify.auto_sweep",
 	} {
 		if !strings.Contains(baseBlock, needle) {
 			t.Errorf("rules block missing expected pointer/clause %q", needle)

@@ -169,10 +169,7 @@ func (a *App) newInitCommand() *cobra.Command {
 					return a.emitError("init", err, asJSON)
 				}
 				if asJSON {
-					if err := emitJSON(a.Stdout, det.ToJSONPayload()); err != nil {
-						return a.emitError("init", err, false)
-					}
-					return nil
+					return a.emitCommandJSON("init", det.ToJSONPayload())
 				}
 
 				gitDetail := "not a git repo"
@@ -298,100 +295,28 @@ func (a *App) newInitCommand() *cobra.Command {
 			if flags.Changed("harnesses") {
 				opts.Harnesses = flattenCSV(harnessesFlag)
 			}
-			if flags.Changed("antigravity-file") {
-				v := antigravityFile
-				opts.AntigravityFile = &v
-			}
-			if flags.Changed("copilot-apply-to") {
-				v := copilotApplyTo
-				opts.CopilotApplyTo = &v
-			}
-			if flags.Changed("orchestration-mode") {
-				v := orchestrationMode
-				opts.OrchestrationMode = &v
-			}
-			if flags.Changed("require-specialist-skills") {
-				v := requireSpecialists
-				opts.RequireSpecialistSkills = &v
-			} else if flags.Changed("no-require-specialist-skills") {
-				v := !noRequireSpecialists
-				opts.RequireSpecialistSkills = &v
-			}
-			if flags.Changed("delivery-mode") {
-				v := deliveryMode
-				opts.DeliveryMode = &v
-			}
-			if flags.Changed("require-tests-doc-parity") {
-				v := requireTestsParity
-				opts.RequireTestsDocParity = &v
-			} else if flags.Changed("no-require-tests-doc-parity") {
-				v := !noRequireTestsParity
-				opts.RequireTestsDocParity = &v
-			}
-			if flags.Changed("recommended-specialist-catalog") {
-				v := recommendedCatalog
-				opts.RecommendedSpecialistCatalog = &v
-			}
-			if flags.Changed("real-cases-only") {
-				v := realCasesOnly
-				opts.RealCasesOnly = &v
-			}
-			if flags.Changed("no-security-audit") {
-				v := !noSecurityAudit
-				opts.SecurityAudit = &v
-			}
-			if flags.Changed("no-performance-audit") {
-				v := !noPerformanceAudit
-				opts.PerformanceAudit = &v
-			}
-			if flags.Changed("default-branch") {
-				v := defaultBranch
-				opts.DefaultBranch = &v
-			}
-			if flags.Changed("merge-strategy") {
-				v := mergeStrategy
-				opts.MergeStrategy = &v
-			}
-			if flags.Changed("push-policy") {
-				v := pushPolicy
-				opts.PushPolicy = &v
-			}
-			if flags.Changed("min-free-disk-gb") {
-				v := minFreeDiskGB
-				opts.MinFreeDiskGB = &v
-			}
-			if flags.Changed("disk-check-path") {
-				v := diskCheckPath
-				opts.DiskCheckPath = &v
-			}
-			if flags.Changed("timezone") {
-				v := timezone
-				opts.Timezone = &v
-			}
-			if flags.Changed("clock-format") {
-				v := clockFormat
-				opts.ClockFormat = &v
-			}
-			if flags.Changed("nits-dir") {
-				v := nitsDir
-				opts.NitsDir = &v
-			}
-			if flags.Changed("docs-intent") {
-				v := docsIntent
-				opts.DocsIntent = &v
-			}
-			if flags.Changed("docs-how-it-works") {
-				v := docsHowItWorks
-				opts.DocsHowItWorks = &v
-			}
-			if flags.Changed("docs-tests") {
-				v := docsTests
-				opts.DocsTests = &v
-			}
-			if flags.Changed("docs-findings") {
-				v := docsFindings
-				opts.DocsFindings = &v
-			}
+			applyChangedFlag(flags, "antigravity-file", antigravityFile, &opts.AntigravityFile)
+			applyChangedFlag(flags, "copilot-apply-to", copilotApplyTo, &opts.CopilotApplyTo)
+			applyChangedFlag(flags, "orchestration-mode", orchestrationMode, &opts.OrchestrationMode)
+			applyChangedBoolPair(flags, "require-specialist-skills", requireSpecialists, "no-require-specialist-skills", noRequireSpecialists, &opts.RequireSpecialistSkills)
+			applyChangedFlag(flags, "delivery-mode", deliveryMode, &opts.DeliveryMode)
+			applyChangedBoolPair(flags, "require-tests-doc-parity", requireTestsParity, "no-require-tests-doc-parity", noRequireTestsParity, &opts.RequireTestsDocParity)
+			applyChangedFlag(flags, "recommended-specialist-catalog", recommendedCatalog, &opts.RecommendedSpecialistCatalog)
+			applyChangedFlag(flags, "real-cases-only", realCasesOnly, &opts.RealCasesOnly)
+			applyChangedInvertedBool(flags, "no-security-audit", noSecurityAudit, &opts.SecurityAudit)
+			applyChangedInvertedBool(flags, "no-performance-audit", noPerformanceAudit, &opts.PerformanceAudit)
+			applyChangedFlag(flags, "default-branch", defaultBranch, &opts.DefaultBranch)
+			applyChangedFlag(flags, "merge-strategy", mergeStrategy, &opts.MergeStrategy)
+			applyChangedFlag(flags, "push-policy", pushPolicy, &opts.PushPolicy)
+			applyChangedFlag(flags, "min-free-disk-gb", minFreeDiskGB, &opts.MinFreeDiskGB)
+			applyChangedFlag(flags, "disk-check-path", diskCheckPath, &opts.DiskCheckPath)
+			applyChangedFlag(flags, "timezone", timezone, &opts.Timezone)
+			applyChangedFlag(flags, "clock-format", clockFormat, &opts.ClockFormat)
+			applyChangedFlag(flags, "nits-dir", nitsDir, &opts.NitsDir)
+			applyChangedFlag(flags, "docs-intent", docsIntent, &opts.DocsIntent)
+			applyChangedFlag(flags, "docs-how-it-works", docsHowItWorks, &opts.DocsHowItWorks)
+			applyChangedFlag(flags, "docs-tests", docsTests, &opts.DocsTests)
+			applyChangedFlag(flags, "docs-findings", docsFindings, &opts.DocsFindings)
 			if flags.Changed("test-roots") {
 				opts.TestRoots = flattenCSV(testRootsFlag)
 			}
@@ -430,13 +355,7 @@ func (a *App) newInitCommand() *cobra.Command {
 					Actions:             actions,
 					Errors:              errs,
 				}
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("init", err, false)
-				}
-				if !report.OK() {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+				return a.emitCommandJSONStatus("init", payload, report.OK())
 			}
 
 			prefix := ""
@@ -485,10 +404,7 @@ func (a *App) newInitCommand() *cobra.Command {
 				rows = append(rows, [3]string{"FAIL", "error", errMsg})
 			}
 			printTable(a.Stdout, rows)
-			if !report.OK() {
-				return &exitError{code: 1, reported: true}
-			}
-			return nil
+			return statusExitError(report.OK())
 		},
 	}
 

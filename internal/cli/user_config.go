@@ -13,22 +13,14 @@ import (
 )
 
 func (a *App) newUserConfigCommand() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "user-config",
-		Short: "Initialize, locate, inspect, or backfill user-level stewardkit defaults.",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return fmt.Errorf("missing subcommand for user-config (available: init, path, show, backfill)")
-		},
-	}
-
-	cmd.AddCommand(
+	return newParentCommand(
+		"user-config",
+		"Initialize, locate, inspect, or backfill user-level stewardkit defaults.",
 		a.newUserConfigInitCommand(),
 		a.newUserConfigPathCommand(),
 		a.newUserConfigShowCommand(),
 		a.newUserConfigBackfillCommand(),
 	)
-	return cmd
 }
 
 // resolveHomeFlag resolves an explicit --home directory while preserving
@@ -126,33 +118,12 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 			opts.ExcludePaths = excludePaths
 			opts.Force = force
 
-			if flags.Changed("orchestration-mode") {
-				om := orchestrationMode
-				opts.OrchestrationMode = &om
-			}
-			if flags.Changed("require-specialist-skills") {
-				v := requireSpecialists
-				opts.RequireSpecialistSkills = &v
-			} else if flags.Changed("no-require-specialist-skills") {
-				v := !noRequireSpecialists
-				opts.RequireSpecialistSkills = &v
-			}
-			if flags.Changed("delivery-mode") {
-				dm := deliveryMode
-				opts.DeliveryMode = &dm
-			}
-			if flags.Changed("push-policy") {
-				pp := pushPolicy
-				opts.PushPolicy = &pp
-			}
-			if flags.Changed("recommended-specialist-catalog") {
-				cat := recommendedCatalog
-				opts.RecommendedSpecialistCatalog = &cat
-			}
-			if flags.Changed("tailor-missing") {
-				tm := tailorMissing
-				opts.SpecialistsTailorMissing = &tm
-			}
+			applyChangedFlag(flags, "orchestration-mode", orchestrationMode, &opts.OrchestrationMode)
+			applyChangedBoolPair(flags, "require-specialist-skills", requireSpecialists, "no-require-specialist-skills", noRequireSpecialists, &opts.RequireSpecialistSkills)
+			applyChangedFlag(flags, "delivery-mode", deliveryMode, &opts.DeliveryMode)
+			applyChangedFlag(flags, "push-policy", pushPolicy, &opts.PushPolicy)
+			applyChangedFlag(flags, "recommended-specialist-catalog", recommendedCatalog, &opts.RecommendedSpecialistCatalog)
+			applyChangedFlag(flags, "tailor-missing", tailorMissing, &opts.SpecialistsTailorMissing)
 
 			written, err := config.WriteUserConfig(target, opts)
 			if err != nil {

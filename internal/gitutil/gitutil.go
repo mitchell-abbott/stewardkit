@@ -53,19 +53,47 @@ type RunResult struct {
 	ExitCode int
 }
 
-type limitedBuffer struct {
-	mu       sync.Mutex
-	buf      bytes.Buffer
-	limit    int64
-	exceeded bool
-	onExceed func()
+// LimitedBuffer is a concurrency-safe byte buffer that caps buffered output at
+// a fixed byte limit, invokes an optional callback once outside the buffer
+// mutex on the first overflow, and returns overflowErr (defaulting to
+// ErrOutputTooLarge) once exceeded.
+type LimitedBuffer struct {
+	mu          sync.Mutex
+	buf         bytes.Buffer
+	limit       int64
+	exceeded    bool
+	overflowErr error
+	onExceed    func()
 }
 
-func (b *limitedBuffer) Write(p []byte) (int, error) {
+// NewLimitedBuffer creates a LimitedBuffer capped at limit bytes. If
+// overflowErr is nil, ErrOutputTooLarge is returned on overflow. If non-nil,
+// onExceed is invoked once outside the buffer mutex when the limit is first
+// exceeded.
+func NewLimitedBuffer(limit int64, overflowErr error, onExceed func()) *LimitedBuffer {
+	if overflowErr == nil {
+		overflowErr = ErrOutputTooLarge
+	}
+	return &LimitedBuffer{
+		limit:       limit,
+		overflowErr: overflowErr,
+		onExceed:    onExceed,
+	}
+}
+
+// Write appends p up to the remaining byte limit. When writing p would exceed
+// the limit, Write buffers up to the remaining capacity, marks the buffer as
+// exceeded, invokes onExceed outside the mutex on the first overflow, and
+// returns the configured overflow error.
+func (b *LimitedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
+	overflowErr := b.overflowErr
+	if overflowErr == nil {
+		overflowErr = ErrOutputTooLarge
+	}
 	if b.exceeded {
 		b.mu.Unlock()
-		return 0, ErrOutputTooLarge
+		return 0, overflowErr
 	}
 	remaining := b.limit - int64(b.buf.Len())
 	if int64(len(p)) > remaining {
@@ -78,20 +106,22 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 		if onExceed != nil {
 			onExceed()
 		}
-		return 0, ErrOutputTooLarge
+		return 0, overflowErr
 	}
 	n, err := b.buf.Write(p)
 	b.mu.Unlock()
 	return n, err
 }
 
-func (b *limitedBuffer) String() string {
+// String returns the buffered bytes as a string.
+func (b *LimitedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
 
-func (b *limitedBuffer) Exceeded() bool {
+// Exceeded reports whether any write attempted to exceed the configured limit.
+func (b *LimitedBuffer) Exceeded() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.exceeded
@@ -113,7 +143,10 @@ func ValidateGitRef(ref string) error {
 	return nil
 }
 
-func cleanGitEnv() []string {
+// CleanGitEnv returns a copy of the current process environment with any
+// existing GIT_TERMINAL_PROMPT entries (case-insensitive) replaced by
+// GIT_TERMINAL_PROMPT=0 so headless git invocations never block on prompts.
+func CleanGitEnv() []string {
 	raw := os.Environ()
 	env := make([]string, 0, len(raw)+1)
 	for _, entry := range raw {
@@ -123,6 +156,25 @@ func cleanGitEnv() []string {
 		env = append(env, entry)
 	}
 	return append(env, "GIT_TERMINAL_PROMPT=0")
+}
+
+// RunCommandWithProcessTree starts cmd, attaches its process tree (for
+// cross-OS Job-Object / process-group teardown on cancellation), wires
+// runCtx cancellation to terminate the tree, waits for cmd to exit, and
+// closes the process-tree handle before returning.
+func RunCommandWithProcessTree(runCtx context.Context, cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pt, _ := fsutil.AttachProcessTree(cmd)
+	if pt == nil {
+		return cmd.Wait()
+	}
+	defer pt.Close()
+	stopKill := context.AfterFunc(runCtx, pt.Kill)
+	err := cmd.Wait()
+	stopKill()
+	return err
 }
 
 func resolveSafeGit(dir string) (string, error) {
@@ -176,27 +228,16 @@ func RunGitWithLimits(ctx context.Context, dir string, maxStdout, maxStderr int6
 	gitArgs = append(gitArgs, args...)
 
 	cmd := exec.CommandContext(runCtx, gitExe, gitArgs...)
-	cmd.Env = cleanGitEnv()
+	cmd.Env = CleanGitEnv()
 	cmd.WaitDelay = DefaultWaitDelay
 	fsutil.ConfigureProcessGroup(cmd)
 
-	stdout := &limitedBuffer{limit: maxStdout, onExceed: cancelRun}
-	stderr := &limitedBuffer{limit: maxStderr, onExceed: cancelRun}
+	stdout := NewLimitedBuffer(maxStdout, nil, cancelRun)
+	stderr := NewLimitedBuffer(maxStderr, nil, cancelRun)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	err = cmd.Start()
-	if err == nil {
-		pt, _ := fsutil.AttachProcessTree(cmd)
-		if pt != nil {
-			defer pt.Close()
-			stopKill := context.AfterFunc(runCtx, pt.Kill)
-			err = cmd.Wait()
-			stopKill()
-		} else {
-			err = cmd.Wait()
-		}
-	}
+	err = RunCommandWithProcessTree(runCtx, cmd)
 	res := RunResult{
 		Stdout: stdout.String(),
 		Stderr: stderr.String(),
@@ -569,26 +610,15 @@ func DiffToWriter(ctx context.Context, dir, baseRef string, w io.Writer, exclude
 	gitArgs = append(gitArgs, diffArgs...)
 
 	cmd := exec.CommandContext(runCtx, gitExe, gitArgs...)
-	cmd.Env = cleanGitEnv()
+	cmd.Env = CleanGitEnv()
 	cmd.WaitDelay = DefaultWaitDelay
 	fsutil.ConfigureProcessGroup(cmd)
 	cmd.Stdout = w
 
-	stderr := &limitedBuffer{limit: DefaultMaxStderrBytes, onExceed: cancelRun}
+	stderr := NewLimitedBuffer(DefaultMaxStderrBytes, nil, cancelRun)
 	cmd.Stderr = stderr
 
-	err = cmd.Start()
-	if err == nil {
-		pt, _ := fsutil.AttachProcessTree(cmd)
-		if pt != nil {
-			defer pt.Close()
-			stopKill := context.AfterFunc(runCtx, pt.Kill)
-			err = cmd.Wait()
-			stopKill()
-		} else {
-			err = cmd.Wait()
-		}
-	}
+	err = RunCommandWithProcessTree(runCtx, cmd)
 	if stderr.Exceeded() {
 		return fmt.Errorf("generate diff for %s: git stderr exceeded %d bytes: %w", diffRange, DefaultMaxStderrBytes, ErrOutputTooLarge)
 	}

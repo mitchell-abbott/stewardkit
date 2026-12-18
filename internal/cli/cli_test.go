@@ -904,7 +904,7 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 		t.Errorf("user-config must never contain storage: %+v", specMap)
 	}
 	simpMap, hasSimp := ucMap["simplify"].(map[string]any)
-	if !hasSimp || simpMap["dedup_prescreen"] != true || simpMap["min_lines"] != 8.0 || simpMap["test_min_lines"] != 15.0 || simpMap["min_tokens"] != 50.0 {
+	if !hasSimp || simpMap["auto_sweep"] != true || simpMap["dedup_prescreen"] != true || simpMap["min_lines"] != 8.0 || simpMap["test_min_lines"] != 15.0 || simpMap["min_tokens"] != 50.0 {
 		t.Errorf("unexpected user-config show simplify: %+v", ucMap["simplify"])
 	}
 	// Fresh user-config init immediately passes user-config backfill as unchanged.

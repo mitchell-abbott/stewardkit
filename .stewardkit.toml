@@ -59,3 +59,4 @@ min_lines = 8
 test_min_lines = 15
 min_tokens = 50
 ignore_globs = []
+auto_sweep = true

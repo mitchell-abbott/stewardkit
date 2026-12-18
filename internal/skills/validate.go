@@ -454,12 +454,8 @@ var antiPoisonRules = []antiPoisonRule{
 	},
 }
 
-func isHex64(s string) bool {
-	return hex64RE.MatchString(s)
-}
-
 func isValidFingerprintHash(s string) bool {
-	return isHex64(s) || s == "none"
+	return hex64RE.MatchString(s) || s == "none"
 }
 
 func nonWhitespaceRuneCount(s string) int {
@@ -506,7 +502,7 @@ func readVerifiedRegularSkillFile(rawPath string) (string, string, error) {
 	}
 	expanded, err := config.ExpandUser(trimmed)
 	if err != nil {
-		return "", "", wrapSkillsError(err, "unable to expand skill path %q: %v", redactSkillsText(rawPath), err)
+		return "", "", wrapSkillsError(err, "unable to expand skill path %q: %v", prescreens.RedactSecretsInText(rawPath), err)
 	}
 	if strings.HasSuffix(expanded, "/") || (runtime.GOOS == "windows" && strings.HasSuffix(expanded, `\`)) {
 		return "", "", newSkillsError("skill file path must not end with a path separator: %s", rawPath)
@@ -1107,7 +1103,7 @@ func validateStrictFrontmatter(
 		} else {
 			out.meta.Domain = slug
 			if expectedDomain != "" && slug != expectedDomain {
-				addErr("domain_mismatch", "", fmt.Sprintf("frontmatter domain %q does not match expected domain %q", redactSkillsText(slug), redactSkillsText(expectedDomain)))
+				addErr("domain_mismatch", "", fmt.Sprintf("frontmatter domain %q does not match expected domain %q", prescreens.RedactSecretsInText(slug), prescreens.RedactSecretsInText(expectedDomain)))
 				fieldErr = true
 			}
 		}
@@ -1635,10 +1631,7 @@ func hasEmbeddedSecret(content string) bool {
 		return true
 	}
 	// 4. Env-var / key=value inline secret assignments (skipping placeholders and prose).
-	if hasInlineSecretAssignment(content) {
-		return true
-	}
-	return false
+	return hasInlineSecretAssignment(content)
 }
 
 func isPlaceholderProviderToken(tok string) bool {
@@ -3591,10 +3584,8 @@ func hasBacktickSpanNegationCue(inner, afterSpan string) bool {
 		if _, _, ok := lastStandaloneSpan(scrubbed, backtickAgainstLeadVerbRE); ok && afterStartsWith(backtickAgainstFollowRE) {
 			return true
 		}
-		if _, _, ok := lastStandaloneSpan(scrubbed, backtickForLeadVerbRE); ok && afterStartsWith(backtickForFollowRE) {
-			return true
-		}
-		return false
+		_, _, ok := lastStandaloneSpan(scrubbed, backtickForLeadVerbRE)
+		return ok && afterStartsWith(backtickForFollowRE)
 	}
 	if check(inIntact) {
 		return true
@@ -4766,7 +4757,7 @@ func endsWithStandaloneOrNor(s string) bool {
 	return false
 }
 
-// isClauseNegated inspects only a bounded O(1) trailing window before matchStart,
+// isClauseNegatedWithBlanked inspects only a bounded O(1) trailing window before matchStart,
 // isolates the immediate clause, strips false-negation / purpose / double-negation
 // idioms, and verifies whether a genuine prohibitive cue governs matchText.
 // Preserves Oxford-comma parallel prohibition lists ("Never A, B, or C") while
@@ -4782,14 +4773,6 @@ func endsWithStandaloneOrNor(s string) bool {
 // triagers MUST drop/reject such requests or findings as out-of-bar before work starts
 // unless the owner explicitly approves a design change (prefer simple fail-closed
 // structural invariants or human/PR review). See docs/intent.md and docs/configuration.md.
-func isClauseNegated(normLine string, matchStart, matchEnd int, matchText, ruleCode string) bool {
-	if matchStart <= 0 {
-		return false
-	}
-	fnMasked, _ := maskFalseNegationsSameLen(normLine[:matchStart])
-	return isClauseNegatedWithBlanked(normLine, fnMasked, nil, matchStart, matchEnd, matchText, ruleCode)
-}
-
 func isClauseNegatedWithBlanked(normLine, fnMasked string, straddleSpan []int, matchStart, matchEnd int, matchText, ruleCode string) bool {
 	if matchStart <= 0 {
 		return false
@@ -4853,10 +4836,7 @@ func isClauseNegatedWithBlanked(normLine, fnMasked string, straddleSpan []int, m
 			beforeWithout := fullStep0Clause[:len(fullStep0Clause)-(len(step0Clause)-wLoc[0])]
 			scrubbedBefore := step0BenignIdiomRE.ReplaceAllString(beforeWithout, " ")
 			scrubbedBefore = withNoBenignRE.ReplaceAllString(scrubbedBefore, " ")
-			if lastStandaloneNegationEnd(scrubbedBefore, doubleNegationPriorRE) >= 0 {
-				return false
-			}
-			return true
+			return lastStandaloneNegationEnd(scrubbedBefore, doubleNegationPriorRE) < 0
 		}
 	}
 

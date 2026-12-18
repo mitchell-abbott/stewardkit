@@ -329,6 +329,9 @@ type SweepPrepReport struct {
 	OrchestrationMode        string
 	PreCommit                bool
 	PriorFindings            *PreCommitPriorFindings
+	SimplifyEnabled          bool
+	SimplifyRequired         bool
+	SimplifyTriggers         []string
 	SimplifyMode             bool
 	SimplifyScope            string
 	SimplifyScopePaths       []string
@@ -374,6 +377,9 @@ type SweepPrepJSONPayload struct {
 	BundlePath               *string                       `json:"bundle_path"`
 	PreCommit                bool                          `json:"pre_commit,omitempty"`
 	PriorFindings            *PreCommitPriorFindings       `json:"prior_findings,omitempty"`
+	SimplifyEnabled          bool                          `json:"simplify_enabled"`
+	SimplifyRequired         bool                          `json:"simplify_required"`
+	SimplifyTriggers         []string                      `json:"simplify_triggers"`
 	SimplifyMode             bool                          `json:"simplify_mode,omitempty"`
 	SimplifyScope            string                        `json:"simplify_scope,omitempty"`
 	SimplifyScopePaths       *[]string                     `json:"simplify_scope_paths,omitempty"`
@@ -385,7 +391,7 @@ type SweepPrepJSONPayload struct {
 // applying mandatory defense-in-depth secret redaction across interaction_refs, test_result,
 // and prescreen_findings.
 func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
-	dirtyOut := redactStringSlice(r.DirtyFiles)
+	dirtyOut := prescreens.RedactStringSlice(r.DirtyFiles)
 	checksOut := make([]checks.CheckResult, len(r.Checks))
 	for i, c := range r.Checks {
 		c.Detail = prescreens.RedactSecretsInText(c.Detail)
@@ -444,20 +450,21 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		priorOut = cloneAndRedactPriorFindings(r.PriorFindings)
 	}
 
+	simplifyTriggersOut := prescreens.RedactStringSlice(r.SimplifyTriggers)
 	var (
 		simplifyScopePathsOut *[]string
 		ownerCheckinOut       *bool
 		simplifyReportOut     *simplify.SimplifyReport
 	)
 	if r.SimplifyMode {
-		sp := redactStringSlice(r.SimplifyScopePaths)
+		sp := prescreens.RedactStringSlice(r.SimplifyScopePaths)
 		simplifyScopePathsOut = &sp
 		oc := r.OwnerCheckinRequired
 		ownerCheckinOut = &oc
-		if r.SimplifyReport != nil {
-			rc := r.SimplifyReport.RedactedCopy()
-			simplifyReportOut = &rc
-		}
+	}
+	if (r.SimplifyMode || r.SimplifyRequired) && r.SimplifyReport != nil {
+		rc := r.SimplifyReport.RedactedCopy()
+		simplifyReportOut = &rc
 	}
 
 	return SweepPrepJSONPayload{
@@ -497,6 +504,9 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		BundlePath:               cloneStrPtr(r.BundlePath),
 		PreCommit:                r.PreCommit,
 		PriorFindings:            priorOut,
+		SimplifyEnabled:          r.SimplifyEnabled,
+		SimplifyRequired:         r.SimplifyRequired,
+		SimplifyTriggers:         simplifyTriggersOut,
 		SimplifyMode:             r.SimplifyMode,
 		SimplifyScope:            prescreens.RedactSecretsInText(r.SimplifyScope),
 		SimplifyScopePaths:       simplifyScopePathsOut,
@@ -513,14 +523,6 @@ func redactFindingItem(item findings.FindingItem) findings.FindingItem {
 	item.Summary = prescreens.RedactSecretsInText(item.Summary)
 	item.Category = prescreens.RedactSecretsInText(item.Category)
 	return item
-}
-
-func redactStringSlice(src []string) []string {
-	out := make([]string, len(src))
-	for i, s := range src {
-		out[i] = prescreens.RedactSecretsInText(s)
-	}
-	return out
 }
 
 func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFindings {
@@ -540,7 +542,7 @@ func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFin
 		OpenFollowupCount:       src.OpenFollowupCount,
 		DroppedCount:            src.DroppedCount,
 		FollowupCheckinRequired: src.FollowupCheckinRequired,
-		MissingDropReasons:      redactStringSlice(src.MissingDropReasons),
+		MissingDropReasons:      prescreens.RedactStringSlice(src.MissingDropReasons),
 		Items:                   items,
 	}
 }
@@ -594,7 +596,7 @@ func cloneSecurityTriggers(src []skills.SecurityTrigger) []skills.SecurityTrigge
 		out[i] = skills.SecurityTrigger{
 			Category: t.Category,
 			Path:     prescreens.RedactSecretsInText(t.Path),
-			Reasons:  redactStringSlice(t.Reasons),
+			Reasons:  prescreens.RedactStringSlice(t.Reasons),
 		}
 	}
 	return out
@@ -606,7 +608,7 @@ func clonePerformanceTriggers(src []skills.PerformanceTrigger) []skills.Performa
 		out[i] = skills.PerformanceTrigger{
 			Category: t.Category,
 			Path:     prescreens.RedactSecretsInText(t.Path),
-			Reasons:  redactStringSlice(t.Reasons),
+			Reasons:  prescreens.RedactStringSlice(t.Reasons),
 		}
 	}
 	return out
@@ -646,17 +648,17 @@ func isGitIgnorecase(ctx context.Context, gitToplevel string) bool {
 	}
 }
 
-func resolveRepoAndGitRoot(ctx context.Context, repoRoot string) (root, gitToplevel, repoSubpath, scope string, err error) {
+func resolveSweepRepoRoot(repoRoot string) (string, error) {
 	expandedRepo, err := config.ExpandUser(repoRoot)
 	if err != nil {
-		return "", "", "", "", &SweepPrepError{
+		return "", &SweepPrepError{
 			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
 			Err: err,
 		}
 	}
-	root, err = fsutil.ResolvePathStrictCycles(expandedRepo)
+	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
 	if err != nil {
-		return "", "", "", "", &SweepPrepError{
+		return "", &SweepPrepError{
 			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
 			Err: err,
 		}
@@ -664,20 +666,28 @@ func resolveRepoAndGitRoot(ctx context.Context, repoRoot string) (root, gitTople
 	info, statErr := os.Stat(root)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
-			return "", "", "", "", &SweepPrepError{
+			return "", &SweepPrepError{
 				Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot),
 				Err: statErr,
 			}
 		}
-		return "", "", "", "", &SweepPrepError{
+		return "", &SweepPrepError{
 			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr),
 			Err: statErr,
 		}
 	}
 	if !info.IsDir() {
-		return "", "", "", "", &SweepPrepError{
+		return "", &SweepPrepError{
 			Msg: fmt.Sprintf("repository path is not a directory: %s", root),
 		}
+	}
+	return root, nil
+}
+
+func resolveRepoAndGitRoot(ctx context.Context, repoRoot string) (root, gitToplevel, repoSubpath, scope string, err error) {
+	root, err = resolveSweepRepoRoot(repoRoot)
+	if err != nil {
+		return "", "", "", "", err
 	}
 
 	topRes, topErr := gitutil.RunGit(ctx, root, "rev-parse", "--show-toplevel")
@@ -729,6 +739,21 @@ func resolveOptionalHomeDir(homeDir string) (string, error) {
 		}
 	}
 	return resolved, nil
+}
+
+func resolveSweepHomeDirs(homeDir, skillsHome string) (string, string, error) {
+	resolvedHome, err := resolveOptionalHomeDir(homeDir)
+	if err != nil {
+		return "", "", err
+	}
+	resolvedSkillsHome := resolvedHome
+	if skillsHome != "" {
+		resolvedSkillsHome, err = resolveOptionalHomeDir(skillsHome)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	return resolvedHome, resolvedSkillsHome, nil
 }
 
 type porcelainEntry struct {
@@ -872,6 +897,33 @@ func parseDiffNameStatusZ(
 	return reviewable, exempt, exemptGitPaths
 }
 
+func wrapCheckBarError(err error) error {
+	var cbErr *checkbar.CheckBarError
+	if errors.As(err, &cbErr) {
+		return &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
+	}
+	return &SweepPrepError{Msg: err.Error(), Err: err}
+}
+
+func runFoldedBarGateChecks(
+	ctx context.Context,
+	repoRoot string,
+	cfg *config.Config,
+	allowProtected bool,
+	protBaseRef *string,
+) ([]checks.CheckResult, error) {
+	protCheck, specGenCheck, intentPropCheck, err := checkbar.CheckFoldedGitBarGates(ctx, repoRoot, cfg, allowProtected, protBaseRef)
+	if err != nil {
+		return nil, wrapCheckBarError(err)
+	}
+	specFreshCheck, err := checkbar.CheckRepoSpecialistsFreshGate(ctx, repoRoot, cfg)
+	if err != nil {
+		return nil, wrapCheckBarError(err)
+	}
+	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
+	return []checks.CheckResult{protCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck}, nil
+}
+
 func runPreSweepChecks(
 	ctx context.Context,
 	repoRoot string,
@@ -920,24 +972,11 @@ func runPreSweepChecks(
 		b := effectiveBase
 		protBaseRef = &b
 	}
-	protCheck, specGenCheck, intentPropCheck, err := checkbar.CheckFoldedGitBarGates(ctx, repoRoot, cfg, allowProtected, protBaseRef)
+	barChecks, err := runFoldedBarGateChecks(ctx, repoRoot, cfg, allowProtected, protBaseRef)
 	if err != nil {
-		var cbErr *checkbar.CheckBarError
-		if errors.As(err, &cbErr) {
-			return nil, &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
-		}
-		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
+		return nil, err
 	}
-	specFreshCheck, err := checkbar.CheckRepoSpecialistsFreshGate(ctx, repoRoot, cfg)
-	if err != nil {
-		var cbErr *checkbar.CheckBarError
-		if errors.As(err, &cbErr) {
-			return nil, &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
-		}
-		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
-	}
-	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
-	results = append(results, protCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck)
+	results = append(results, barChecks...)
 
 	if !dirty {
 		results = append(results, checks.CheckResult{
@@ -1005,10 +1044,7 @@ func isNontrivialSymbol(name string) bool {
 	if len(stripped) < 4 {
 		return false
 	}
-	if trivialSymbols[strings.ToLower(stripped)] {
-		return false
-	}
-	return true
+	return !trivialSymbols[strings.ToLower(stripped)]
 }
 
 func truncateRunes(s string, maxRunes int) (string, bool) {
@@ -2521,43 +2557,16 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	includeSkills := opts.IncludeSkills == nil || *opts.IncludeSkills
 	includePrescreens := opts.IncludePrescreens == nil || *opts.IncludePrescreens
 
-	resolvedHome, err := resolveOptionalHomeDir(opts.HomeDir)
+	resolvedHome, skillsHome, err := resolveSweepHomeDirs(opts.HomeDir, opts.SkillsHome)
 	if err != nil {
 		return nil, err
-	}
-	skillsHome := resolvedHome
-	if opts.SkillsHome != "" {
-		skillsHome, err = resolveOptionalHomeDir(opts.SkillsHome)
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	// Validate repo dir and resolve config before git inspection so Excluded Mode
 	// fails cleanly even on non-git folders (matching Python prepare_sweep order).
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	rootPre, err := resolveSweepRepoRoot(repoRoot)
 	if err != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	rootPre, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	info, statErr := os.Stat(rootPre)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, &SweepPrepError{Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot), Err: statErr}
-		}
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr), Err: statErr}
-	}
-	if !info.IsDir() {
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("repository path is not a directory: %s", rootPre)}
+		return nil, err
 	}
 
 	resolvedCfg, err := config.ResolveWithSources(ctx, rootPre, config.LoadOptions{
@@ -2983,11 +2992,34 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
+	simplifyEnabled := cfg.Simplify.AutoSweep || opts.Simplify
+	simplifyRequired := false
+	simplifyTriggers := []string{}
+	var simplifyTriggerFiles []string
+	simplifyScope := ""
 	var simplifyReport *simplify.SimplifyReport
 	if opts.Simplify {
 		simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeDiff, reviewablePaths, cfg, caseInsensitive)
 		if err != nil {
 			return nil, err
+		}
+		simplifyTriggers, simplifyTriggerFiles = collectSimplifyTriggers(simplifyReport, prescreenFindings)
+		if len(simplifyTriggers) == 0 {
+			simplifyTriggers = []string{"explicit --simplify flag"}
+		}
+		simplifyRequired = true
+		simplifyScope = simplify.ScopeDiff
+	} else if !zeroChangeExit && cfg.Simplify.AutoSweep && len(reviewablePaths) > 0 {
+		simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeDiff, reviewablePaths, cfg, caseInsensitive)
+		if err != nil {
+			return nil, err
+		}
+		simplifyTriggers, simplifyTriggerFiles = collectSimplifyTriggers(simplifyReport, prescreenFindings)
+		if len(simplifyTriggers) > 0 {
+			simplifyRequired = true
+			simplifyScope = simplify.ScopeDiff
+		} else {
+			simplifyReport = nil
 		}
 	}
 
@@ -3028,11 +3060,17 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		} else {
 			secFiles := uniqueSecurityTriggerPaths(securityTriggers)
 			perfFiles := sortedUniquePerfTriggerPaths(performanceTriggers)
+			var simpFiles []string
+			if simplifyRequired {
+				simpFiles = prescreens.RedactStringSlice(simplifyTriggerFiles)
+			}
 			routing, merr := skills.MatchSkillsFromPaths(reviewablePaths, inventory, skills.MatchFromPathsOptions{
 				SecuritySensitive:    securityAuditRequired,
 				SecurityFiles:        secFiles,
 				PerformanceSensitive: performanceAuditRequired,
 				PerformanceFiles:     perfFiles,
+				SimplifySensitive:    simplifyRequired,
+				SimplifyFiles:        simpFiles,
 				IncludeCodeReview:    skills.Bool(true),
 				IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
 				IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
@@ -3050,11 +3088,6 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 			}
 			specialistRouting = &routing
 		}
-	}
-
-	simplifyScope := ""
-	if opts.Simplify {
-		simplifyScope = simplify.ScopeDiff
 	}
 
 	bundleMarkdown := renderHandoffBundle(HandoffRenderInput{
@@ -3089,6 +3122,9 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		TestResult:               testResult,
 		PrescreenFindings:        prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
+		SimplifyEnabled:          simplifyEnabled,
+		SimplifyRequired:         simplifyRequired,
+		SimplifyTriggers:         simplifyTriggers,
 		SimplifyMode:             opts.Simplify,
 		SimplifyScope:            simplifyScope,
 		OwnerCheckinRequired:     false,
@@ -3142,6 +3178,9 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		TestResult:               testResult,
 		PrescreenFindings:        prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
+		SimplifyEnabled:          simplifyEnabled,
+		SimplifyRequired:         simplifyRequired,
+		SimplifyTriggers:         simplifyTriggers,
 		SimplifyMode:             opts.Simplify,
 		SimplifyScope:            simplifyScope,
 		SimplifyScopePaths:       []string{},

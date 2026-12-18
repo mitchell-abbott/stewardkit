@@ -1,6 +1,9 @@
 package prescreens
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
@@ -1128,4 +1131,60 @@ outer:
 	}
 	prefix := strings.TrimRightFunc(out.String()[:prefixEndByte], unicode.IsSpace)
 	return prefix + "..."
+}
+
+// MarshalJSONNoEscape marshals v to compact JSON without HTML-escaping '<', '>', or '&',
+// trimming the trailing newline emitted by json.Encoder.Encode.
+func MarshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// RedactStringSlice returns a newly allocated slice of the same length as src
+// with RedactSecretsInText applied to every element. A nil input returns a
+// non-nil empty slice so JSON marshaling always emits [] rather than null.
+func RedactStringSlice(src []string) []string {
+	out := make([]string, len(src))
+	for i, s := range src {
+		out[i] = RedactSecretsInText(s)
+	}
+	return out
+}
+
+// PythonReprString formats s using Python's repr(str) quoting rules so detail
+// messages and CLI table rows match Python `check-bar` byte-for-byte.
+func PythonReprString(s string) string {
+	quote := byte('\'')
+	if strings.ContainsRune(s, '\'') && !strings.ContainsRune(s, '"') {
+		quote = '"'
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte(quote)
+	for _, r := range s {
+		switch {
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == rune(quote):
+			b.WriteByte('\\')
+			b.WriteByte(quote)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte(quote)
+	return b.String()
 }

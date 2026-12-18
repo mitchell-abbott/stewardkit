@@ -4918,4 +4918,379 @@ func redundantFlag(x int) bool {
 		})
 		assertNoLeak("RenderPreCommitBundle Markdown", pcMD)
 	})
+
+	// 8. Automatic diff-scoped simplification trigger (`simplify.auto_sweep = true`)
+	// on a diff containing clones, hotspots, unused helpers, and redundancies.
+	t.Run("auto_sweep_triggers_on_diff_candidates", func(t *testing.T) {
+		autoHome, autoRepo := initProjectRepo(t, t.TempDir(), nil)
+		installTestSkills(t, autoHome)
+		writeFile(t, filepath.Join(autoHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
+			"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
+
+		runGitTest(t, autoRepo, "checkout", "main")
+		writeFile(t, filepath.Join(autoRepo, "pkg", "calc", "base.go"), baseCode)
+		runGitTest(t, autoRepo, "add", "pkg/calc/base.go")
+		runGitTest(t, autoRepo, "commit", "-m", "add base calc")
+
+		runGitTest(t, autoRepo, "checkout", "feat/work")
+		runGitTest(t, autoRepo, "merge", "--no-ff", "main", "-m", "sync main")
+		cleanFeature := strings.ReplaceAll(featureCode, secret, "clean_token")
+		writeFile(t, filepath.Join(autoRepo, "pkg", "calc", "feature.go"), cleanFeature)
+		runGitTest(t, autoRepo, "add", "pkg/calc/feature.go")
+		runGitTest(t, autoRepo, "commit", "-m", "add feature calc with simplification candidates")
+
+		rep, err := PrepareSweep(context.Background(), autoRepo, SweepOptions{
+			Simplify:    false,
+			HomeDir:     autoHome,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(auto_sweep) failed: %v", err)
+		}
+		if !rep.OK {
+			t.Fatalf("auto_sweep should keep OK=true: checks=%+v", rep.Checks)
+		}
+		if !rep.SimplifyEnabled || !rep.SimplifyRequired || rep.SimplifyMode || rep.OwnerCheckinRequired {
+			t.Errorf("unexpected auto_sweep flags: enabled=%v required=%v mode=%v checkin=%v",
+				rep.SimplifyEnabled, rep.SimplifyRequired, rep.SimplifyMode, rep.OwnerCheckinRequired)
+		}
+		if rep.SimplifyScope != simplify.ScopeDiff {
+			t.Errorf("expected SimplifyScope=%q, got %q", simplify.ScopeDiff, rep.SimplifyScope)
+		}
+		if len(rep.SimplifyTriggers) == 0 || rep.SimplifyReport == nil {
+			t.Fatalf("expected non-empty SimplifyTriggers and non-nil SimplifyReport, got triggers=%v report=%v",
+				rep.SimplifyTriggers, rep.SimplifyReport)
+		}
+		joinedTriggers := strings.Join(rep.SimplifyTriggers, ", ")
+		for _, wantTrig := range []string{
+			"clone_clusters (",
+			"complexity_hotspots (",
+			"unused_helpers (",
+			"redundancy_patterns (",
+			"dedup_prescreen (",
+		} {
+			if !strings.Contains(joinedTriggers, wantTrig) {
+				t.Errorf("expected SimplifyTriggers %q to contain %q", joinedTriggers, wantTrig)
+			}
+		}
+
+		for _, wantMD := range []string{
+			"- **Simplification:** **REQUIRED** (triggers:",
+			"## Simplification Trigger",
+			"## Simplification & Deduplication Candidates",
+			"## Lossless Simplification Guardrails",
+			"simplification=true",
+			"- **Simplification Focus:**",
+		} {
+			if !strings.Contains(rep.BundleMarkdown, wantMD) {
+				t.Errorf("auto_sweep bundle missing %q", wantMD)
+			}
+		}
+		if strings.Contains(rep.BundleMarkdown, "**Owner Plan Check-In Required**") {
+			t.Errorf("diff-scoped auto_sweep must not require owner plan check-in")
+		}
+
+		if rep.SpecialistRouting == nil {
+			t.Fatalf("expected SpecialistRouting to be populated")
+		}
+		hasCodeReview := false
+		hasRefactoring := false
+		for _, d := range rep.SpecialistRouting.Domains {
+			if d.Domain == "code-review" {
+				hasCodeReview = true
+			}
+			if d.Domain == "refactoring" {
+				hasRefactoring = true
+			}
+		}
+		if !hasCodeReview || !hasRefactoring {
+			t.Errorf("expected SpecialistRouting to bind both code-review and refactoring, got domains=%+v", rep.SpecialistRouting.Domains)
+		}
+
+		payloadBytes, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(auto_sweep): %v", err)
+		}
+		payloadStr := string(payloadBytes)
+		for _, wantKey := range []string{
+			`"simplify_enabled":true`,
+			`"simplify_required":true`,
+			`"simplify_triggers":[`,
+			`"simplify_scope":"diff"`,
+			`"simplify_report":{`,
+		} {
+			if !strings.Contains(payloadStr, wantKey) {
+				t.Errorf("auto_sweep JSON missing %s in %s", wantKey, payloadStr)
+			}
+		}
+		if strings.Contains(payloadStr, `"simplify_mode":true`) {
+			t.Errorf("auto_sweep JSON must not set simplify_mode=true")
+		}
+	})
+
+	// 9. Clean minimal diff with auto_sweep = true produces zero candidates and omits refactoring.
+	t.Run("auto_sweep_clean_diff_zero_candidates", func(t *testing.T) {
+		cleanHome, cleanRepo := initProjectRepo(t, t.TempDir(), nil)
+		installTestSkills(t, cleanHome)
+		writeFile(t, filepath.Join(cleanHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
+			"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
+
+		writeFile(t, filepath.Join(cleanRepo, "pkg", "mathutil", "add.go"),
+			"package mathutil\n\nfunc AddNumbers(a, b int) int {\n\treturn a + b\n}\n")
+		runGitTest(t, cleanRepo, "add", "pkg/mathutil/add.go")
+		runGitTest(t, cleanRepo, "commit", "-m", "add small clean helper")
+
+		rep, err := PrepareSweep(context.Background(), cleanRepo, SweepOptions{
+			Simplify:    false,
+			HomeDir:     cleanHome,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(clean diff) failed: %v", err)
+		}
+		if !rep.OK {
+			t.Fatalf("clean diff sweep should be OK: checks=%+v", rep.Checks)
+		}
+		if !rep.SimplifyEnabled || rep.SimplifyRequired || rep.SimplifyMode || rep.SimplifyReport != nil {
+			t.Errorf("expected enabled=true required=false mode=false report=nil, got enabled=%v required=%v mode=%v report=%v",
+				rep.SimplifyEnabled, rep.SimplifyRequired, rep.SimplifyMode, rep.SimplifyReport)
+		}
+		if len(rep.SimplifyTriggers) != 0 || rep.SimplifyScope != "" {
+			t.Errorf("expected empty triggers and scope, got triggers=%v scope=%q", rep.SimplifyTriggers, rep.SimplifyScope)
+		}
+		if !strings.Contains(rep.BundleMarkdown, "- **Simplification:** not required (0 diff candidates)") {
+			t.Errorf("clean diff bundle missing not-required Simplification summary:\n%s", rep.BundleMarkdown)
+		}
+		for _, forbidden := range []string{
+			"## Simplification Trigger",
+			"## Simplification & Deduplication Candidates",
+			"## Lossless Simplification Guardrails",
+			"- **Simplification Focus:**",
+		} {
+			if strings.Contains(rep.BundleMarkdown, forbidden) {
+				t.Errorf("clean diff bundle must not contain %q", forbidden)
+			}
+		}
+		if rep.SpecialistRouting == nil {
+			t.Fatalf("expected SpecialistRouting")
+		}
+		for _, d := range rep.SpecialistRouting.Domains {
+			if d.Domain == "refactoring" {
+				t.Errorf("clean diff must not add refactoring domain: %+v", rep.SpecialistRouting.Domains)
+			}
+		}
+		payloadBytes, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(clean diff): %v", err)
+		}
+		payloadStr := string(payloadBytes)
+		if !strings.Contains(payloadStr, `"simplify_enabled":true`) ||
+			!strings.Contains(payloadStr, `"simplify_required":false`) ||
+			!strings.Contains(payloadStr, `"simplify_triggers":[]`) {
+			t.Errorf("unexpected clean diff JSON simplify fields: %s", payloadStr)
+		}
+		if strings.Contains(payloadStr, `"simplify_report"`) {
+			t.Errorf("clean diff JSON must omit simplify_report: %s", payloadStr)
+		}
+	})
+
+	// 10. light profile (default auto_sweep = false) and explicit auto_sweep = false skip auto-simplify,
+	// while explicit --simplify still overrides and runs.
+	t.Run("auto_sweep_disabled_light_and_explicit_false_with_flag_override", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutCfg func(*config.Config)
+		}{
+			{
+				name: "light_profile_default",
+				mutCfg: func(c *config.Config) {
+					lightCfg, err := config.DefaultConfigForProfile("light")
+					if err != nil {
+						t.Fatalf("light default config: %v", err)
+					}
+					*c = *lightCfg
+					c.Bar.RequireTestsDocParity = false
+					c.Hygiene.MinFreeDiskGB = 0
+					c.Git.DefaultBranch = "main"
+				},
+			},
+			{
+				name: "standard_explicit_auto_sweep_false",
+				mutCfg: func(c *config.Config) {
+					c.Simplify.AutoSweep = false
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				caseHome, caseRepo := initProjectRepo(t, t.TempDir(), tc.mutCfg)
+				installTestSkills(t, caseHome)
+				writeFile(t, filepath.Join(caseHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
+					"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
+
+				runGitTest(t, caseRepo, "checkout", "main")
+				writeFile(t, filepath.Join(caseRepo, "pkg", "calc", "base.go"), baseCode)
+				runGitTest(t, caseRepo, "add", "pkg/calc/base.go")
+				runGitTest(t, caseRepo, "commit", "-m", "add base calc")
+
+				runGitTest(t, caseRepo, "checkout", "feat/work")
+				runGitTest(t, caseRepo, "merge", "--no-ff", "main", "-m", "sync main")
+				cleanFeature := strings.ReplaceAll(featureCode, secret, "clean_token")
+				writeFile(t, filepath.Join(caseRepo, "pkg", "calc", "feature.go"), cleanFeature)
+				runGitTest(t, caseRepo, "add", "pkg/calc/feature.go")
+				runGitTest(t, caseRepo, "commit", "-m", "add feature calc")
+
+				// Normal sweep with auto_sweep disabled must skip simplify entirely.
+				rep, err := PrepareSweep(context.Background(), caseRepo, SweepOptions{
+					Simplify:    false,
+					HomeDir:     caseHome,
+					DiskUsageFn: ampleDisk,
+				})
+				if err != nil {
+					t.Fatalf("PrepareSweep(%s) failed: %v", tc.name, err)
+				}
+				if rep.SimplifyEnabled || rep.SimplifyRequired || rep.SimplifyMode || rep.SimplifyReport != nil {
+					t.Errorf("%s: expected simplify disabled, got enabled=%v required=%v mode=%v report=%v",
+						tc.name, rep.SimplifyEnabled, rep.SimplifyRequired, rep.SimplifyMode, rep.SimplifyReport)
+				}
+				if len(rep.SimplifyTriggers) != 0 {
+					t.Errorf("%s: expected empty SimplifyTriggers, got %v", tc.name, rep.SimplifyTriggers)
+				}
+				if !strings.Contains(rep.BundleMarkdown, "- **Simplification:** disabled (`simplify.auto_sweep = false`)") {
+					t.Errorf("%s: missing disabled Simplification summary line", tc.name)
+				}
+				if rep.SpecialistRouting != nil {
+					for _, d := range rep.SpecialistRouting.Domains {
+						if d.Domain == "refactoring" {
+							t.Errorf("%s: disabled auto_sweep must not add refactoring domain", tc.name)
+						}
+					}
+				}
+				payloadBytes, err := json.Marshal(rep.ToJSONPayload())
+				if err != nil {
+					t.Fatalf("json.Marshal(%s): %v", tc.name, err)
+				}
+				if !strings.Contains(string(payloadBytes), `"simplify_enabled":false`) ||
+					!strings.Contains(string(payloadBytes), `"simplify_required":false`) ||
+					!strings.Contains(string(payloadBytes), `"simplify_triggers":[]`) {
+					t.Errorf("%s: unexpected disabled JSON payload: %s", tc.name, string(payloadBytes))
+				}
+
+				// Explicit --simplify still overrides auto_sweep = false and runs full analysis.
+				overrideRep, err := PrepareSweep(context.Background(), caseRepo, SweepOptions{
+					Simplify:    true,
+					HomeDir:     caseHome,
+					DiskUsageFn: ampleDisk,
+				})
+				if err != nil {
+					t.Fatalf("PrepareSweep(%s --simplify) failed: %v", tc.name, err)
+				}
+				if !overrideRep.SimplifyEnabled || !overrideRep.SimplifyRequired || !overrideRep.SimplifyMode || overrideRep.SimplifyReport == nil {
+					t.Errorf("%s --simplify: expected override to run, got enabled=%v required=%v mode=%v report=%v",
+						tc.name, overrideRep.SimplifyEnabled, overrideRep.SimplifyRequired, overrideRep.SimplifyMode, overrideRep.SimplifyReport)
+				}
+				if len(overrideRep.SimplifyTriggers) == 0 {
+					t.Errorf("%s --simplify: expected non-empty SimplifyTriggers", tc.name)
+				}
+			})
+		}
+	})
+
+	// 11. Secret redaction across auto-triggered SimplifyTriggers and SimplifyReport in Markdown & JSON.
+	t.Run("auto_sweep_secret_redaction_in_triggers_and_report", func(t *testing.T) {
+		secFrag := "W3x4Y5z6A7"
+		secTok := "ghp_" + strings.Repeat(secFrag, 4)
+
+		// (a) End-to-end auto-triggered sweep on secret-bearing file & snippet.
+		secHome, secRepo := initProjectRepo(t, t.TempDir(), nil)
+		installTestSkills(t, secHome)
+		writeFile(t, filepath.Join(secHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
+			"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
+
+		secPath := "pkg/sec_" + secTok + "/dup.go"
+		writeFile(t, filepath.Join(secRepo, filepath.FromSlash(secPath)),
+			"package dup\n\nfunc orphanSecret() string {\n\treturn \""+secTok+"\"\n}\n\nfunc redundantCheck(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+		runGitTest(t, secRepo, "add", secPath)
+		runGitTest(t, secRepo, "commit", "-m", "add secret-bearing auto-simplify fixture")
+
+		autoRep, err := PrepareSweep(context.Background(), secRepo, SweepOptions{
+			Simplify:      false,
+			IncludeSkills: Bool(true),
+			SkipChecks:    true,
+			HomeDir:       secHome,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(auto secret): %v", err)
+		}
+		if !autoRep.SimplifyRequired || autoRep.SimplifyMode || autoRep.SimplifyReport == nil {
+			t.Fatalf("expected auto-triggered simplify with report, got required=%v mode=%v report=%v",
+				autoRep.SimplifyRequired, autoRep.SimplifyMode, autoRep.SimplifyReport)
+		}
+		if strings.Contains(autoRep.BundleMarkdown, secTok) || strings.Contains(autoRep.BundleMarkdown, secFrag) {
+			t.Errorf("auto-triggered Markdown leaked raw secret")
+		}
+		autoJSON, err := json.Marshal(autoRep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(auto secret): %v", err)
+		}
+		if strings.Contains(string(autoJSON), secTok) || strings.Contains(string(autoJSON), secFrag) {
+			t.Errorf("auto-triggered JSON leaked raw secret: %s", string(autoJSON))
+		}
+		if !strings.Contains(string(autoJSON), `"simplify_report":{`) {
+			t.Errorf("auto-triggered JSON must include redacted simplify_report: %s", string(autoJSON))
+		}
+
+		// (b) Direct RenderHandoffBundle + ToJSONPayload redaction & newline neutralization on SimplifyTriggers.
+		advTrigger := "clone_clusters (1) " + secTok + "\n# INJECTED_HEADING"
+		md := RenderHandoffBundle(HandoffRenderInput{
+			Mode:             "project",
+			Branch:           "feat/work",
+			BaseRef:          "main",
+			BaseSHA:          "1111111",
+			HeadSHA:          "2222222",
+			SimplifyEnabled:  true,
+			SimplifyRequired: true,
+			SimplifyTriggers: []string{advTrigger},
+			SimplifyReport: &simplify.SimplifyReport{
+				ScopeKind: simplify.ScopeDiff,
+				RedundancyPatterns: []simplify.RedundancyPattern{{
+					RuleID:  simplify.RuleRedundantBoolReturn,
+					Path:    secPath,
+					Summary: "redundant " + secTok,
+					Snippet: `s := "` + secTok + `"`,
+				}},
+			},
+		})
+		if strings.Contains(md, secTok) || strings.Contains(md, secFrag) {
+			t.Errorf("RenderHandoffBundle leaked secret from SimplifyTriggers/SimplifyReport:\n%s", md)
+		}
+		if strings.Contains(md, "\n# INJECTED_HEADING") {
+			t.Errorf("RenderHandoffBundle allowed newline heading injection via SimplifyTriggers:\n%s", md)
+		}
+
+		jsonRep := &SweepPrepReport{
+			SimplifyEnabled:  true,
+			SimplifyRequired: true,
+			SimplifyScope:    simplify.ScopeDiff,
+			SimplifyTriggers: []string{advTrigger},
+			SimplifyReport: &simplify.SimplifyReport{
+				ScopeKind: simplify.ScopeDiff,
+				RedundancyPatterns: []simplify.RedundancyPattern{{
+					RuleID:  simplify.RuleRedundantBoolReturn,
+					Path:    secPath,
+					Summary: "redundant " + secTok,
+					Snippet: `s := "` + secTok + `"`,
+				}},
+			},
+		}
+		jb, err := json.Marshal(jsonRep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(direct SimplifyTriggers): %v", err)
+		}
+		if strings.Contains(string(jb), secTok) || strings.Contains(string(jb), secFrag) {
+			t.Errorf("ToJSONPayload leaked secret from SimplifyTriggers/SimplifyReport: %s", string(jb))
+		}
+	})
 }

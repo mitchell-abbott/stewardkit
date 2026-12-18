@@ -627,10 +627,7 @@ func isDedupEligiblePath(relPath string, normExempt []string, ignoreMatcher *git
 	if len(normExempt) > 0 && IsPathExempt(relPath, normExempt) {
 		return false
 	}
-	if ignoreMatcher != nil && ignoreMatcher.Match(relPath) {
-		return false
-	}
-	return true
+	return !(ignoreMatcher != nil && ignoreMatcher.Match(relPath))
 }
 
 // hashRawToken computes a deterministic zero-allocation FNV-1a 64-bit hash over raw token bytes
@@ -1575,10 +1572,6 @@ func trimSameFileBoundaryOverlap(toks []dedupToken, sA, eA, sB, eB, minTokens in
 		return lowS, lowE, highS, highE, true
 	}
 	return highS, highE, lowS, lowE, true
-}
-
-func extractRedactedSnippet(lines []string, startLine, endLine int) string {
-	return ExtractRedactedSnippet(lines, startLine, endLine)
 }
 
 func extractRedactedSnippetFromFile(tf *tokenizedFile, startLine, endLine int) string {
@@ -2813,7 +2806,7 @@ func ScanRepoDedupClustersWithOptions(repoRoot string, cfg DedupConfig, opts Rep
 			}
 			lineCache[occ.Path] = lines
 		}
-		clusters[i].Snippet = extractRedactedSnippet(lines, occ.StartLine, occ.EndLine)
+		clusters[i].Snippet = ExtractRedactedSnippet(lines, occ.StartLine, occ.EndLine)
 	}
 
 	return clusters, state.truncated

@@ -1,21 +1,19 @@
 package nits
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
@@ -41,6 +39,8 @@ var (
 	githubNameRE  = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	githubHTTPSRE = regexp.MustCompile(`(?i)^https?://(?:[^/@]+@)?github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?$`)
 	githubSSHRE   = regexp.MustCompile(`(?i)^(?:ssh://)?git@github\.com(?::\d+)?[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$`)
+
+	errCommandOutputTooLarge = errors.New("command output exceeds maximum allowed size")
 )
 
 // CommandResult captures stdout, stderr, and exit code from an external CLI command (`gh` or `git`).
@@ -81,62 +81,6 @@ type SyncGitHubResult struct {
 	SkippedUnlinkedClosed int      `json:"skipped_unlinked_closed"`
 	StateMismatches       []string `json:"state_mismatches"`
 	FilesUpdated          []string `json:"files_updated"`
-}
-
-type limitedOutputBuffer struct {
-	mu       sync.Mutex
-	buf      bytes.Buffer
-	limit    int64
-	exceeded bool
-	onExceed func()
-}
-
-func (b *limitedOutputBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	if b.exceeded {
-		b.mu.Unlock()
-		return 0, errors.New("command output exceeds maximum allowed size")
-	}
-	remaining := b.limit - int64(b.buf.Len())
-	if int64(len(p)) > remaining {
-		if remaining > 0 {
-			_, _ = b.buf.Write(p[:remaining])
-		}
-		b.exceeded = true
-		cb := b.onExceed
-		b.mu.Unlock()
-		if cb != nil {
-			cb()
-		}
-		return 0, errors.New("command output exceeds maximum allowed size")
-	}
-	n, err := b.buf.Write(p)
-	b.mu.Unlock()
-	return n, err
-}
-
-func (b *limitedOutputBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func (b *limitedOutputBuffer) Exceeded() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.exceeded
-}
-
-func cleanGitEnv() []string {
-	raw := os.Environ()
-	env := make([]string, 0, len(raw)+1)
-	for _, entry := range raw {
-		if key, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(key, "GIT_TERMINAL_PROMPT") {
-			continue
-		}
-		env = append(env, entry)
-	}
-	return append(env, "GIT_TERMINAL_PROMPT=0")
 }
 
 // DefaultGhRunner executes allowlisted `gh` or `git` commands directly via os/exec
@@ -185,26 +129,15 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 	cmd.WaitDelay = DefaultCommandWaitDelay
 	fsutil.ConfigureProcessGroup(cmd)
 	if exe == "git" {
-		cmd.Env = cleanGitEnv()
+		cmd.Env = gitutil.CleanGitEnv()
 	}
 
-	stdout := &limitedOutputBuffer{limit: DefaultMaxCommandStdoutBytes, onExceed: cancelRun}
-	stderr := &limitedOutputBuffer{limit: DefaultMaxCommandStderrBytes, onExceed: cancelRun}
+	stdout := gitutil.NewLimitedBuffer(DefaultMaxCommandStdoutBytes, errCommandOutputTooLarge, cancelRun)
+	stderr := gitutil.NewLimitedBuffer(DefaultMaxCommandStderrBytes, errCommandOutputTooLarge, cancelRun)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	err := cmd.Start()
-	if err == nil {
-		pt, _ := fsutil.AttachProcessTree(cmd)
-		if pt != nil {
-			defer pt.Close()
-			stopKill := context.AfterFunc(runCtx, pt.Kill)
-			err = cmd.Wait()
-			stopKill()
-		} else {
-			err = cmd.Wait()
-		}
-	}
+	err := gitutil.RunCommandWithProcessTree(runCtx, cmd)
 	res := CommandResult{
 		Stdout: stdout.String(),
 		Stderr: stderr.String(),
@@ -283,10 +216,7 @@ func isValidGitHubRepo(value string) bool {
 	if !githubNameRE.MatchString(repo) {
 		return false
 	}
-	if repo == "." || repo == ".." || strings.HasPrefix(repo, "-") {
-		return false
-	}
-	return true
+	return repo != "." && repo != ".." && !strings.HasPrefix(repo, "-")
 }
 
 // ParseGitHubRemoteURL parses `owner/repo` from HTTPS or SSH GitHub remote URLs,

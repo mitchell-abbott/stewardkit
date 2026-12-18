@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -326,6 +327,32 @@ func TestIsWithinRootForOS(t *testing.T) {
 	if IsWithinRoot(tmp, filepath.Join(tmp, "..", "outside")) {
 		t.Fatalf("IsWithinRoot(%q, outside) = true, want false", tmp)
 	}
+
+	t.Run("IsTrulyAbsoluteEnvPath", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			in   string
+			want bool
+		}{
+			{"", false},
+			{"/tmp/dir", true},
+			{"/tmp/\x00bad", false},
+			{"relative/dir", false},
+			{`\rootrel`, false},
+			{`C:rel`, false},
+			{`C:\Users\Alice`, true},
+			{`c:/Users/Alice`, true},
+			{`\\server\share`, true},
+			{`\\server\share\sub`, true},
+			{`\\server`, false},
+			{`\\\server\share`, false},
+			{`\\/server/share`, false},
+		} {
+			if got := IsTrulyAbsoluteEnvPath(tc.in); got != tc.want {
+				t.Errorf("IsTrulyAbsoluteEnvPath(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		}
+	})
 }
 
 func TestEnsureContained(t *testing.T) {
@@ -834,6 +861,69 @@ func TestRawParentDir(t *testing.T) {
 			t.Errorf("RawParentDir(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}
+
+	t.Run("split_raw_segments_and_join_preserving_raw", func(t *testing.T) {
+		splitCases := []struct {
+			in   string
+			want []string
+		}{
+			{in: "", want: nil},
+			{in: `///\\\`, want: nil},
+			{in: "a/b/c", want: []string{"a", "b", "c"}},
+			{in: `a\b/c\`, want: []string{"a", "b", "c"}},
+			{in: `../docs/./tests\..\intent.md`, want: []string{"..", "docs", ".", "tests", "..", "intent.md"}},
+		}
+		for _, tc := range splitCases {
+			if got := SplitRawSegments(tc.in); !slices.Equal(got, tc.want) {
+				t.Errorf("SplitRawSegments(%q) = %#v, want %#v", tc.in, got, tc.want)
+			}
+		}
+
+		sep := string(os.PathSeparator)
+		joinCases := []struct {
+			base string
+			rel  string
+			want string
+		}{
+			{base: "/repo", rel: "", want: "/repo"},
+			{base: "/repo", rel: `//\\`, want: "/repo"},
+			{base: "/repo", rel: `docs/tests.md`, want: "/repo" + sep + "docs" + sep + "tests.md"},
+			{base: "/repo/", rel: `..\docs/tests.md`, want: "/repo" + sep + ".." + sep + "docs" + sep + "tests.md"},
+			{base: `/repo///\`, rel: `a\b/./..`, want: "/repo" + sep + "a" + sep + "b" + sep + "." + sep + ".."},
+			{base: "/", rel: `a/b`, want: sep + "a" + sep + "b"},
+			{base: `///\`, rel: `a\b`, want: sep + "a" + sep + "b"},
+			{base: "", rel: `a/b`, want: sep + "a" + sep + "b"},
+			{base: `C:\repo\`, rel: `sub/file.txt`, want: `C:\repo` + sep + "sub" + sep + "file.txt"},
+		}
+		for _, tc := range joinCases {
+			if got := JoinPreservingRaw(tc.base, tc.rel); got != tc.want {
+				t.Errorf("JoinPreservingRaw(%q, %q) = %q, want %q", tc.base, tc.rel, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("join_preserving_raw_segments", func(t *testing.T) {
+		sep := string(os.PathSeparator)
+		segCases := []struct {
+			base  string
+			parts []string
+			want  string
+		}{
+			{base: "/repo", parts: nil, want: "/repo"},
+			{base: "", parts: nil, want: ""},
+			{base: "", parts: []string{"a", "b"}, want: "a" + sep + "b"},
+			{base: "/", parts: []string{"a", "b"}, want: sep + "a" + sep + "b"},
+			{base: `///\`, parts: []string{"a", "b"}, want: sep + "a" + sep + "b"},
+			{base: "/repo/", parts: []string{"..", "docs", ".", "tests.md"}, want: "/repo" + sep + ".." + sep + "docs" + sep + "." + sep + "tests.md"},
+			{base: "/repo", parts: []string{"stewardkit", "config.toml"}, want: "/repo" + sep + "stewardkit" + sep + "config.toml"},
+			{base: `C:\repo\`, parts: []string{"sub", "file.txt"}, want: `C:\repo` + sep + "sub" + sep + "file.txt"},
+		}
+		for _, tc := range segCases {
+			if got := JoinPreservingRawSegments(tc.base, tc.parts); got != tc.want {
+				t.Errorf("JoinPreservingRawSegments(%q, %#v) = %q, want %q", tc.base, tc.parts, got, tc.want)
+			}
+		}
+	})
 }
 
 func TestResolveDirStrictCycles(t *testing.T) {

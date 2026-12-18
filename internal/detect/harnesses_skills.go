@@ -14,17 +14,18 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
 )
 
 const maxSkillReadBytes = 65_536
 
-var managedSkillNames = map[string]bool{
-	"steward-init":        true,
-	"steward-orchestrate": true,
-	"steward-sweep":       true,
-	"steward-intent-bar":  true,
-	"steward-simplify":    true,
-}
+var managedSkillNames = func() map[string]bool {
+	m := make(map[string]bool, len(installer.ManagedSkillNames))
+	for _, n := range installer.ManagedSkillNames {
+		m[strings.ToLower(strings.TrimSpace(n))] = true
+	}
+	return m
+}()
 
 func splitLinesNoEOL(s string) []string {
 	if s == "" {
@@ -53,10 +54,6 @@ func splitLinesNoEOL(s string) []string {
 func dirExistsSafe(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && info.IsDir()
-}
-
-func defaultDetectInstalledHarnesses(opts config.ResolveOptions) ([]string, error) {
-	return harnesses.DetectGlobalHarnesses(opts)
 }
 
 // defaultCountSpecialistSkills mirrors `skills.discover_skills(include_managed=False)`.

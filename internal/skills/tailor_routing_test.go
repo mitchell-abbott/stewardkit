@@ -1221,4 +1221,159 @@ func TestRefactoringBlueprintAndSimplifyRoutingFourTier(t *testing.T) {
 			t.Errorf("subagents + tailor_missing=off + require_specialist_skills=true must set PauseRequired=true")
 		}
 	})
+
+	t.Run("auto_sweep_simplify_routing", func(t *testing.T) {
+		changed := []string{"internal/app/service.go"}
+		invWithInstalled := &SkillsInventory{
+			Skills:                  []DiscoveredSkill{strongRefactor, strongTriage},
+			OrchestrationMode:       "subagents",
+			RequireSpecialistSkills: true,
+		}
+
+		// SimplifySensitive=false must not include refactoring.
+		repoOff, cfgOff, pktOff := setupStage4GoRepoFixture(t, string(TailoredStorageCache))
+		routingOff, err := MatchSkillsFromPaths(changed, invWithInstalled, MatchFromPathsOptions{
+			SecuritySensitive:    true,
+			PerformanceSensitive: true,
+			SimplifySensitive:    false,
+			IncludeCodeReview:    Bool(true),
+			IncludeGitWorkflow:   true,
+			IncludeTriage:        true,
+			Limit:                3,
+			RepoRoot:             repoOff,
+			Config:               cfgOff,
+			ContextPacket:        pktOff,
+			CacheDirOverride:     t.TempDir(),
+			Now:                  &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromPaths(SimplifySensitive=false): %v", err)
+		}
+		for _, d := range routingOff.Domains {
+			if d.Domain == "refactoring" {
+				t.Fatalf("expected no refactoring domain when SimplifySensitive=false, got %+v", d)
+			}
+		}
+
+		// Tier 1 (repo) with explicit SimplifyFiles alongside full sweep domains, without duplication.
+		repoT1, cfgT1, pktT1 := setupStage4GoRepoFixture(t, string(TailoredStorageRepo))
+		repoContent := makeRichDomainSkill("refactoring", pktT1.Fingerprint.StewardKitVersion, pktT1.Fingerprint.StackManifestHash, pktT1.Fingerprint.RulesHash, freshGenAt)
+		if _, err := WriteTailoredSkill(TailorStoreOptions{
+			RepoRoot:        repoT1,
+			Config:          cfgT1,
+			StorageOverride: string(TailoredStorageRepo),
+		}, "refactoring", repoContent); err != nil {
+			t.Fatalf("WriteTailoredSkill(repo refactoring): %v", err)
+		}
+		routingT1, err := MatchSkillsFromPaths(changed, invWithInstalled, MatchFromPathsOptions{
+			SecuritySensitive:    true,
+			PerformanceSensitive: true,
+			SimplifySensitive:    true,
+			SimplifyFiles:        []string{"internal/app/dup.go", "", "internal/app/dup.go"},
+			IncludeCodeReview:    Bool(true),
+			IncludeGitWorkflow:   true,
+			IncludeTriage:        true,
+			Limit:                3,
+			RepoRoot:             repoT1,
+			Config:               cfgT1,
+			ContextPacket:        pktT1,
+			CacheDirOverride:     t.TempDir(),
+			Now:                  &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromPaths(tier1 repo): %v", err)
+		}
+		refCount := 0
+		for _, d := range routingT1.Domains {
+			if d.Domain == "refactoring" {
+				refCount++
+			}
+		}
+		if refCount != 1 {
+			t.Fatalf("expected exactly 1 refactoring domain entry, got %d in %+v", refCount, routingT1.Domains)
+		}
+		for _, wantDom := range []string{"code-review", "security-audit", "performance-audit", "refactoring", "git-workflow", "triage"} {
+			_ = findDomainMatch(t, routingT1, wantDom)
+		}
+		refT1 := findDomainMatch(t, routingT1, "refactoring")
+		if !refT1.Matched || refT1.Source != string(TailoredStorageRepo) {
+			t.Errorf("tier 1 expected refactoring matched from repo, got %+v", refT1)
+		}
+		if len(refT1.Files) != 1 || refT1.Files[0] != "internal/app/dup.go" {
+			t.Errorf("expected deduped SimplifyFiles [internal/app/dup.go], got %v", refT1.Files)
+		}
+
+		// Tier 2 (installed) with empty SimplifyFiles falling back to changedPaths.
+		routingT2, err := MatchSkillsFromPaths(changed, invWithInstalled, MatchFromPathsOptions{
+			SimplifySensitive: true,
+			IncludeCodeReview: Bool(true),
+			IncludeTriage:     true,
+			Limit:             3,
+			RepoRoot:          repoOff,
+			Config:            cfgOff,
+			ContextPacket:     pktOff,
+			CacheDirOverride:  t.TempDir(),
+			Now:               &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromPaths(tier2 installed): %v", err)
+		}
+		refT2 := findDomainMatch(t, routingT2, "refactoring")
+		if !refT2.Matched || refT2.Source != "installed" {
+			t.Errorf("tier 2 expected refactoring matched from installed, got %+v", refT2)
+		}
+		if len(refT2.Files) != 1 || refT2.Files[0] != "internal/app/service.go" {
+			t.Errorf("expected fallback to changedPaths [internal/app/service.go], got %v", refT2.Files)
+		}
+
+		// Tier 3 (cache) when no repo/installed refactoring specialist exists.
+		cacheDirT3 := t.TempDir()
+		cacheContent := makeRichDomainSkill("refactoring", pktOff.Fingerprint.StewardKitVersion, pktOff.Fingerprint.StackManifestHash, pktOff.Fingerprint.RulesHash, freshGenAt)
+		if _, err := WriteTailoredSkill(TailorStoreOptions{
+			RepoRoot:         repoOff,
+			Config:           cfgOff,
+			StorageOverride:  string(TailoredStorageCache),
+			CacheDirOverride: cacheDirT3,
+		}, "refactoring", cacheContent); err != nil {
+			t.Fatalf("WriteTailoredSkill(cache refactoring): %v", err)
+		}
+		invEmpty := &SkillsInventory{Skills: []DiscoveredSkill{}}
+		routingT3, err := MatchSkillsFromPaths(changed, invEmpty, MatchFromPathsOptions{
+			SimplifySensitive: true,
+			Limit:             3,
+			RepoRoot:          repoOff,
+			Config:            cfgOff,
+			ContextPacket:     pktOff,
+			CacheDirOverride:  cacheDirT3,
+			Now:               &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromPaths(tier3 cache): %v", err)
+		}
+		refT3 := findDomainMatch(t, routingT3, "refactoring")
+		if !refT3.Matched || refT3.Source != string(TailoredStorageCache) {
+			t.Errorf("tier 3 expected refactoring matched from cache, got %+v", refT3)
+		}
+
+		// Tier 4 (tailor_required) when no repo, installed, or cache specialist exists.
+		routingT4, err := MatchSkillsFromPaths(changed, invEmpty, MatchFromPathsOptions{
+			SimplifySensitive: true,
+			Limit:             3,
+			RepoRoot:          repoOff,
+			Config:            cfgOff,
+			ContextPacket:     pktOff,
+			CacheDirOverride:  t.TempDir(),
+			Now:               &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromPaths(tier4 tailor_required): %v", err)
+		}
+		refT4 := findDomainMatch(t, routingT4, "refactoring")
+		if refT4.Matched || refT4.Source != "tailor_required" {
+			t.Errorf("tier 4 expected refactoring tailor_required, got %+v", refT4)
+		}
+		if _, ok := findTailorRequired(routingT4, "refactoring"); !ok {
+			t.Errorf("tier 4 expected refactoring in TailorRequiredDomains")
+		}
+	})
 }

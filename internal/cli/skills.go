@@ -13,16 +13,9 @@ import (
 )
 
 func (a *App) newSkillsCommand() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "skills",
-		Short: "Discover, match, tailor, validate, promote, and manage specialist skills.",
-		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return fmt.Errorf("missing subcommand for skills (available: list, match, tailor-brief, validate, promote, cache, sync-metadata)")
-		},
-	}
-
-	cmd.AddCommand(
+	return newParentCommand(
+		"skills",
+		"Discover, match, tailor, validate, promote, and manage specialist skills.",
 		a.newSkillsListCommand(),
 		a.newSkillsMatchCommand(),
 		a.newSkillsTailorBriefCommand(),
@@ -31,7 +24,6 @@ func (a *App) newSkillsCommand() *cobra.Command {
 		a.newSkillsCacheCommand(),
 		a.newSkillsSyncMetadataCommand(),
 	)
-	return cmd
 }
 
 func (a *App) newSkillsListCommand() *cobra.Command {
@@ -80,10 +72,7 @@ func (a *App) newSkillsListCommand() *cobra.Command {
 			}
 
 			if asJSON {
-				if err := emitJSON(a.Stdout, inventory.ToListJSONPayload()); err != nil {
-					return a.emitError("skills list", err, false)
-				}
-				return nil
+				return a.emitCommandJSON("skills list", inventory.ToListJSONPayload())
 			}
 
 			rows := make([][3]string, 0, len(inventory.Skills)+len(inventory.Warnings)+2)
@@ -104,25 +93,11 @@ func (a *App) newSkillsListCommand() *cobra.Command {
 					fmt.Sprintf("%d skill(s) across %d harness(es)", len(inventory.Skills), len(inventory.HarnessesScanned)),
 				})
 			} else {
-				msg := fmt.Sprintf("no specialist skills found across %d harness(es)", len(inventory.HarnessesScanned))
-				if inventory.OrchestrationMode == "single-agent" {
-					msg += " (advisory in single-agent mode; specialist skills not required)"
-				} else if inventory.RequireSpecialistSkills {
-					if inventory.OrchestrationMode == "auto" {
-						msg += " (require_specialist_skills = true when delegating; not required under Phased Single-Agent Fallback)"
-					} else {
-						msg += " (require_specialist_skills = true)"
-					}
-				}
-				if catalog := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(inventory.RecommendedSpecialistCatalog)); catalog != "" {
-					msg += "; recommended catalog: " + catalog
-				}
-				rows = append(rows, [3]string{"INFO", "skills", msg})
+				baseMsg := fmt.Sprintf("no specialist skills found across %d harness(es)", len(inventory.HarnessesScanned))
+				rows = append(rows, [3]string{"INFO", "skills", formatNoSkillsMessage(baseMsg, inventory, false)})
 			}
 
-			for _, warning := range inventory.Warnings {
-				rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(warning))})
-			}
+			rows = appendSkillWarningRows(rows, inventory.Warnings)
 			printTable(a.Stdout, rows)
 			return nil
 		},
@@ -213,11 +188,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				}
 
 				if asJSON {
-					payload := skills.ToDiffMatchJSONPayload(effectiveLimit, changedPaths, routing, inventory)
-					if err := emitJSON(a.Stdout, payload); err != nil {
-						return a.emitError("skills match", err, false)
-					}
-					return nil
+					return a.emitCommandJSON("skills match", skills.ToDiffMatchJSONPayload(effectiveLimit, changedPaths, routing, inventory))
 				}
 
 				tailorByDomain := make(map[string]skills.TailorRequiredDomain, len(routing.TailorRequiredDomains))
@@ -329,9 +300,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						rows = append(rows, [3]string{"WARN", "pause", pauseDetail})
 					}
 				}
-				for _, warning := range inventory.Warnings {
-					rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(warning))})
-				}
+				rows = appendSkillWarningRows(rows, inventory.Warnings)
 				printTable(a.Stdout, rows)
 				return nil
 			}
@@ -351,11 +320,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 			}
 
 			if asJSON {
-				payload := inventory.ToMatchJSONPayload(query, effectiveLimit, matches)
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("skills match", err, false)
-				}
-				return nil
+				return a.emitCommandJSON("skills match", inventory.ToMatchJSONPayload(query, effectiveLimit, matches))
 			}
 
 			rows := make([][3]string, 0, len(matches)+len(inventory.Warnings)+1)
@@ -371,25 +336,11 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				}
 			} else {
 				safeQuery := sanitizeTerminalText(query)
-				msg := fmt.Sprintf("no matching specialist skills found for query %s", checkbar.PythonReprString(safeQuery))
-				if inventory.OrchestrationMode == "single-agent" {
-					msg += " (advisory in single-agent mode; specialist skills not required)"
-				} else if inventory.RequireSpecialistSkills {
-					if inventory.OrchestrationMode == "auto" {
-						msg += " (require_specialist_skills = true \u2014 pause for owner approval when delegating; not required under Phased Single-Agent Fallback)"
-					} else {
-						msg += " (require_specialist_skills = true \u2014 pause for owner approval)"
-					}
-				}
-				if catalog := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(inventory.RecommendedSpecialistCatalog)); catalog != "" {
-					msg += "; recommended catalog: " + catalog
-				}
-				rows = append(rows, [3]string{"INFO", "unmatched", msg})
+				baseMsg := fmt.Sprintf("no matching specialist skills found for query %s", checkbar.PythonReprString(safeQuery))
+				rows = append(rows, [3]string{"INFO", "unmatched", formatNoSkillsMessage(baseMsg, inventory, true)})
 			}
 
-			for _, warning := range inventory.Warnings {
-				rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(warning))})
-			}
+			rows = appendSkillWarningRows(rows, inventory.Warnings)
 			printTable(a.Stdout, rows)
 			return nil
 		},
@@ -442,10 +393,7 @@ func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
 			}
 
 			if asJSON {
-				if err := emitJSON(a.Stdout, res.RedactedCopy()); err != nil {
-					return a.emitError("skills sync-metadata", err, false)
-				}
-				return nil
+				return a.emitCommandJSON("skills sync-metadata", res.RedactedCopy())
 			}
 
 			rows := make([][3]string, 0, len(res.UpdatedFiles)+len(res.UnchangedFiles)+len(res.Warnings)+2)
@@ -486,6 +434,34 @@ func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&dryRunFlag, "dry-run", false, "Plan frontmatter metadata updates without modifying files.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sync-metadata result as JSON.")
 	return cmd
+}
+
+func formatNoSkillsMessage(baseMsg string, inventory *skills.SkillsInventory, includePauseHint bool) string {
+	msg := baseMsg
+	if inventory.OrchestrationMode == "single-agent" {
+		msg += " (advisory in single-agent mode; specialist skills not required)"
+	} else if inventory.RequireSpecialistSkills {
+		pauseHint := ""
+		if includePauseHint {
+			pauseHint = " \u2014 pause for owner approval"
+		}
+		if inventory.OrchestrationMode == "auto" {
+			msg += fmt.Sprintf(" (require_specialist_skills = true%s when delegating; not required under Phased Single-Agent Fallback)", pauseHint)
+		} else {
+			msg += fmt.Sprintf(" (require_specialist_skills = true%s)", pauseHint)
+		}
+	}
+	if catalog := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(inventory.RecommendedSpecialistCatalog)); catalog != "" {
+		msg += "; recommended catalog: " + catalog
+	}
+	return msg
+}
+
+func appendSkillWarningRows(rows [][3]string, warnings []string) [][3]string {
+	for _, warning := range warnings {
+		rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(warning))})
+	}
+	return rows
 }
 
 func parseStrictHarnessFlags(rawValues []string) ([]string, error) {

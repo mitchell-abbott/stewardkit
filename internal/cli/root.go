@@ -14,7 +14,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -351,6 +353,52 @@ func (a *App) emitError(command string, err error, asJSON bool) error {
 	return &exitError{code: 1, reported: true, err: err}
 }
 
+func statusExitError(ok bool) error {
+	if !ok {
+		return &exitError{code: 1, reported: true}
+	}
+	return nil
+}
+
+func (a *App) emitCommandJSON(command string, payload any) error {
+	if err := emitJSON(a.Stdout, payload); err != nil {
+		return a.emitError(command, err, false)
+	}
+	return nil
+}
+
+func (a *App) emitCommandJSONStatus(command string, payload any, ok bool) error {
+	if err := a.emitCommandJSON(command, payload); err != nil {
+		return err
+	}
+	return statusExitError(ok)
+}
+
+func redactedCheckRows(list []checks.CheckResult, extraCap int) [][3]string {
+	rows := make([][3]string, 0, len(list)+extraCap)
+	for _, c := range list {
+		rows = append(rows, [3]string{c.Status, c.Name, prescreens.RedactSecretsInText(c.Detail)})
+	}
+	return rows
+}
+
+func newParentCommand(use, short string, subcommands ...*cobra.Command) *cobra.Command {
+	names := make([]string, 0, len(subcommands))
+	for _, sub := range subcommands {
+		names = append(names, sub.Name())
+	}
+	cmd := &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return fmt.Errorf("missing subcommand for %s (available: %s)", use, strings.Join(names, ", "))
+		},
+	}
+	cmd.AddCommand(subcommands...)
+	return cmd
+}
+
 func printTable(w io.Writer, rows [][3]string) {
 	if len(rows) == 0 {
 		return
@@ -421,5 +469,26 @@ func formatConfigValue(v any) string {
 		return val
 	default:
 		return fmt.Sprintf("%v", val)
+	}
+}
+
+func applyChangedFlag[T any](flags *pflag.FlagSet, name string, val T, dst **T) {
+	if flags.Changed(name) {
+		v := val
+		*dst = &v
+	}
+}
+
+func applyChangedInvertedBool(flags *pflag.FlagSet, name string, val bool, dst **bool) {
+	applyChangedFlag(flags, name, !val, dst)
+}
+
+func applyChangedBoolPair(flags *pflag.FlagSet, posName string, posVal bool, negName string, negVal bool, dst **bool) {
+	if flags.Changed(posName) {
+		v := posVal
+		*dst = &v
+	} else if flags.Changed(negName) {
+		v := !negVal
+		*dst = &v
 	}
 }

@@ -40,10 +40,7 @@ func isPathBlocked(rel, gitPath string, matcher *gitutil.BlockedGlobMatcher) boo
 	if rel != "" && matcher.Match(rel) {
 		return true
 	}
-	if gitPath != "" && gitPath != rel && matcher.Match(gitPath) {
-		return true
-	}
-	return false
+	return gitPath != "" && gitPath != rel && matcher.Match(gitPath)
 }
 
 func untrackedEntriesFromPorcelain(entries []porcelainEntry, repoSubpath string, caseInsensitive bool) []preCommitPathEntry {
@@ -477,24 +474,11 @@ func runPreCommitChecks(
 		b := effectiveBase
 		protBaseRef = &b
 	}
-	protCheck, specGenCheck, intentPropCheck, err := checkbar.CheckFoldedGitBarGates(ctx, repoRoot, cfg, allowProtected, protBaseRef)
+	barChecks, err := runFoldedBarGateChecks(ctx, repoRoot, cfg, allowProtected, protBaseRef)
 	if err != nil {
-		var cbErr *checkbar.CheckBarError
-		if errors.As(err, &cbErr) {
-			return nil, &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
-		}
-		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
+		return nil, err
 	}
-	specFreshCheck, err := checkbar.CheckRepoSpecialistsFreshGate(ctx, repoRoot, cfg)
-	if err != nil {
-		var cbErr *checkbar.CheckBarError
-		if errors.As(err, &cbErr) {
-			return nil, &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
-		}
-		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
-	}
-	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
-	results = append(results, protCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck)
+	results = append(results, barChecks...)
 
 	if dirty {
 		results = append(results, checks.CheckResult{
@@ -578,7 +562,7 @@ func loadPriorFindingsForPreCommit(
 		OpenFollowupCount:       listRes.OpenFollowupCount,
 		DroppedCount:            listRes.DroppedCount,
 		FollowupCheckinRequired: listRes.FollowupCheckinRequired,
-		MissingDropReasons:      redactStringSlice(listRes.MissingDropReasons),
+		MissingDropReasons:      prescreens.RedactStringSlice(listRes.MissingDropReasons),
 		Items:                   items,
 	}
 
@@ -654,41 +638,14 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	includeSkills := opts.IncludeSkills == nil || *opts.IncludeSkills
 	includePrescreens := opts.IncludePrescreens == nil || *opts.IncludePrescreens
 
-	resolvedHome, err := resolveOptionalHomeDir(opts.HomeDir)
+	resolvedHome, skillsHome, err := resolveSweepHomeDirs(opts.HomeDir, opts.SkillsHome)
 	if err != nil {
 		return nil, err
 	}
-	skillsHome := resolvedHome
-	if opts.SkillsHome != "" {
-		skillsHome, err = resolveOptionalHomeDir(opts.SkillsHome)
-		if err != nil {
-			return nil, err
-		}
-	}
 
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	rootPre, err := resolveSweepRepoRoot(repoRoot)
 	if err != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	rootPre, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	info, statErr := os.Stat(rootPre)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, &SweepPrepError{Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot), Err: statErr}
-		}
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr), Err: statErr}
-	}
-	if !info.IsDir() {
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("repository path is not a directory: %s", rootPre)}
+		return nil, err
 	}
 
 	resolvedCfg, err := config.ResolveWithSources(ctx, rootPre, config.LoadOptions{
@@ -1403,5 +1360,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		OrchestrationMode:        cfg.OrchestrationMode,
 		PreCommit:                true,
 		PriorFindings:            priorFindings,
+		SimplifyTriggers:         []string{},
+		SimplifyScopePaths:       []string{},
 	}, nil
 }

@@ -2336,10 +2336,10 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 		!strings.Contains(res.Content, "# recommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\"\r\n") ||
 		!strings.Contains(res.Content, "recommended_specialist_catalog = \"\" # keep inline\r\n") ||
 		!strings.Contains(res.Content, "\r\n[stewardkit.specialists]\r\ntailor_missing = \"auto\"\r\nstorage = \"cache\"\r\nrepo_dir = \".stewardkit/specialists\"\r\nmin_match_score = 5.0\r\nttl_days = 30\r\ninstalled_stale_days = 90\r\n") ||
-		!strings.Contains(res.Content, "\r\n[stewardkit.simplify]\r\ndedup_prescreen = true\r\nmin_lines = 8\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\nignore_globs = []\r\n") {
+		!strings.Contains(res.Content, "\r\n[stewardkit.simplify]\r\nauto_sweep = true\r\ndedup_prescreen = true\r\nmin_lines = 8\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\nignore_globs = []\r\n") {
 		t.Errorf("CRLF/comments/specialists/simplify backfill output unexpected:\n%q", res.Content)
 	}
-	if res.Config == nil || res.Config.RecommendedSpecialistCatalog != "" || res.Config.Specialists != config.DefaultSpecialistsConfig() || !res.Config.Simplify.DedupPrescreen || res.Config.Simplify.MinLines != config.DefaultSimplifyMinLines {
+	if res.Config == nil || res.Config.RecommendedSpecialistCatalog != "" || res.Config.Specialists != config.DefaultSpecialistsConfig() || !res.Config.Simplify.AutoSweep || !res.Config.Simplify.DedupPrescreen || res.Config.Simplify.MinLines != config.DefaultSimplifyMinLines {
 		t.Errorf("validated Config mismatch: %+v", res.Config)
 	}
 
@@ -2676,7 +2676,7 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 		// 1. User config missing [stewardkit.git] appends [stewardkit.git] with push_policy = "on-delivery".
 		noGitUser := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n\n" +
 			"[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n\n" +
-			"[stewardkit.simplify]\ndedup_prescreen = true\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n"
+			"[stewardkit.simplify]\nauto_sweep = true\ndedup_prescreen = true\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n"
 		resMissing, err := config.BackfillUserConfigTOML(noGitUser, config.UserConfigFilename)
 		if err != nil {
 			t.Fatalf("BackfillUserConfigTOML(missing git): %v", err)
@@ -2700,7 +2700,7 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 			"delivery_mode = \"direct-merge\" # personal default\r\n" +
 			"blocked_staged_globs = [\".env\", \"*.key\"]\r\n\r\n" +
 			"[stewardkit.specialists]\r\ntailor_missing = \"auto\"\r\nmin_match_score = 5.0\r\nttl_days = 30\r\ninstalled_stale_days = 90\r\n\r\n" +
-			"[stewardkit.simplify]\r\ndedup_prescreen = true\r\nmin_lines = 8\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\nignore_globs = []\r\n"
+			"[stewardkit.simplify]\r\nauto_sweep = true\r\ndedup_prescreen = true\r\nmin_lines = 8\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\nignore_globs = []\r\n"
 		resExisting, err := config.BackfillUserConfigTOML(existingGitUser, config.UserConfigFilename)
 		if err != nil {
 			t.Fatalf("BackfillUserConfigTOML(existing git): %v", err)
@@ -2734,7 +2734,7 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 		// 4. Dotted key git.delivery_mode inside [stewardkit] inserts dotted git.push_policy; inline git table fails closed.
 		dottedGitUser := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\ngit.delivery_mode = \"direct-merge\"\n\n" +
 			"[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n\n" +
-			"[stewardkit.simplify]\ndedup_prescreen = true\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n"
+			"[stewardkit.simplify]\nauto_sweep = true\ndedup_prescreen = true\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n"
 		resDotted, err := config.BackfillUserConfigTOML(dottedGitUser, config.UserConfigFilename)
 		if err != nil {
 			t.Fatalf("BackfillUserConfigTOML(dotted git): %v", err)
@@ -2784,17 +2784,19 @@ func TestSimplifyConfigValidationPrecedenceAndUserConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DefaultConfigForProfile(%q): %v", prof, err)
 		}
+		wantAutoSweep := prof != "light"
 		wantDedup := prof != "light"
-		if cfg.Simplify.DedupPrescreen != wantDedup ||
+		if cfg.Simplify.AutoSweep != wantAutoSweep ||
+			cfg.Simplify.DedupPrescreen != wantDedup ||
 			cfg.Simplify.MinLines != config.DefaultSimplifyMinLines ||
 			cfg.Simplify.TestMinLines != config.DefaultSimplifyTestMinLines ||
 			cfg.Simplify.MinTokens != config.DefaultSimplifyMinTokens ||
 			cfg.Simplify.IgnoreGlobs == nil || len(cfg.Simplify.IgnoreGlobs) != 0 {
-			t.Errorf("profile %q Simplify = %+v, want dedup=%v defaults", prof, cfg.Simplify, wantDedup)
+			t.Errorf("profile %q Simplify = %+v, want auto_sweep=%v dedup=%v defaults", prof, cfg.Simplify, wantAutoSweep, wantDedup)
 		}
 
 		dict := cfg.ToDict()
-		if dict.Simplify.DedupPrescreen != wantDedup || dict.Simplify.IgnoreGlobs == nil {
+		if dict.Simplify.AutoSweep != wantAutoSweep || dict.Simplify.DedupPrescreen != wantDedup || dict.Simplify.IgnoreGlobs == nil {
 			t.Errorf("profile %q ToDict().Simplify = %+v", prof, dict.Simplify)
 		}
 		flatKeys := make(map[string]bool)
@@ -2802,6 +2804,7 @@ func TestSimplifyConfigValidationPrecedenceAndUserConfig(t *testing.T) {
 			flatKeys[kv.Key] = true
 		}
 		for _, wantKey := range []string{
+			"simplify.auto_sweep",
 			"simplify.dedup_prescreen",
 			"simplify.min_lines",
 			"simplify.test_min_lines",
@@ -2817,11 +2820,10 @@ func TestSimplifyConfigValidationPrecedenceAndUserConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DumpConfig(%q): %v", prof, err)
 		}
-		wantDedupLine := fmt.Sprintf("dedup_prescreen = %t\n", wantDedup)
+		wantSimpTop := fmt.Sprintf("[stewardkit.simplify]\nauto_sweep = %t\ndedup_prescreen = %t\n", wantAutoSweep, wantDedup)
 		specIdx := strings.Index(dumped, "[stewardkit.specialists]\n")
-		simpIdx := strings.Index(dumped, "[stewardkit.simplify]\n")
+		simpIdx := strings.Index(dumped, wantSimpTop)
 		if specIdx < 0 || simpIdx <= specIdx ||
-			!strings.Contains(dumped, wantDedupLine) ||
 			!strings.Contains(dumped, "min_lines = 8\n") ||
 			!strings.Contains(dumped, "test_min_lines = 15\n") ||
 			!strings.Contains(dumped, "min_tokens = 50\n") ||
@@ -2830,8 +2832,18 @@ func TestSimplifyConfigValidationPrecedenceAndUserConfig(t *testing.T) {
 		}
 	}
 
+	// DefaultSimplifyConfig falls back to "standard" for unknown profile names.
+	t.Run("default_simplify_unknown_profile_fallback", func(t *testing.T) {
+		def := config.DefaultSimplifyConfig("unknown-profile")
+		std := config.DefaultSimplifyConfig("standard")
+		if def.AutoSweep != std.AutoSweep || def.DedupPrescreen != std.DedupPrescreen || !def.AutoSweep || !def.DedupPrescreen {
+			t.Errorf("DefaultSimplifyConfig(unknown) = %+v, want standard %+v", def, std)
+		}
+	})
+
 	// 2. Profile inheritance: light omits [stewardkit.simplify] -> false (source=profile);
-	//    light explicitly sets dedup_prescreen = true -> true (source=shared).
+	//    light explicitly sets auto_sweep/dedup_prescreen = true -> true (source=shared);
+	//    strict explicitly sets auto_sweep = false -> false (source=shared).
 	lightOmitRepo := t.TempDir()
 	if err := os.WriteFile(filepath.Join(lightOmitRepo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -2840,23 +2852,46 @@ func TestSimplifyConfigValidationPrecedenceAndUserConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveWithSources(light omit): %v", err)
 	}
-	if resLightOmit.Config.Simplify.DedupPrescreen || resLightOmit.Sources["simplify.dedup_prescreen"] != "profile" {
-		t.Errorf("light omitted simplify: dedup=%v src=%q, want false/profile",
+	if resLightOmit.Config.Simplify.AutoSweep || resLightOmit.Sources["simplify.auto_sweep"] != "profile" ||
+		resLightOmit.Config.Simplify.DedupPrescreen || resLightOmit.Sources["simplify.dedup_prescreen"] != "profile" {
+		t.Errorf("light omitted simplify: auto_sweep=%v(%q) dedup=%v(%q), want false(profile)",
+			resLightOmit.Config.Simplify.AutoSweep, resLightOmit.Sources["simplify.auto_sweep"],
 			resLightOmit.Config.Simplify.DedupPrescreen, resLightOmit.Sources["simplify.dedup_prescreen"])
 	}
 
 	lightExplicitRepo := t.TempDir()
-	if err := os.WriteFile(filepath.Join(lightExplicitRepo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n\n[stewardkit.simplify]\ndedup_prescreen = true\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(lightExplicitRepo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n\n[stewardkit.simplify]\nauto_sweep = true\ndedup_prescreen = true\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	resLightExplicit, err := config.ResolveWithSources(ctx, lightExplicitRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
 	if err != nil {
 		t.Fatalf("ResolveWithSources(light explicit): %v", err)
 	}
-	if !resLightExplicit.Config.Simplify.DedupPrescreen || resLightExplicit.Sources["simplify.dedup_prescreen"] != "shared" {
-		t.Errorf("light explicit simplify: dedup=%v src=%q, want true/shared",
+	if !resLightExplicit.Config.Simplify.AutoSweep || resLightExplicit.Sources["simplify.auto_sweep"] != "shared" ||
+		!resLightExplicit.Config.Simplify.DedupPrescreen || resLightExplicit.Sources["simplify.dedup_prescreen"] != "shared" {
+		t.Errorf("light explicit simplify: auto_sweep=%v(%q) dedup=%v(%q), want true(shared)",
+			resLightExplicit.Config.Simplify.AutoSweep, resLightExplicit.Sources["simplify.auto_sweep"],
 			resLightExplicit.Config.Simplify.DedupPrescreen, resLightExplicit.Sources["simplify.dedup_prescreen"])
 	}
+
+	t.Run("strict_explicit_auto_sweep_false", func(t *testing.T) {
+		strictExplicitRepo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(strictExplicitRepo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"strict\"\n\n[stewardkit.simplify]\nauto_sweep = false\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resStrict, err := config.ResolveWithSources(ctx, strictExplicitRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatalf("ResolveWithSources(strict explicit auto_sweep=false): %v", err)
+		}
+		if resStrict.Config.Simplify.AutoSweep || resStrict.Sources["simplify.auto_sweep"] != "shared" {
+			t.Errorf("strict explicit auto_sweep: val=%v src=%q, want false/shared",
+				resStrict.Config.Simplify.AutoSweep, resStrict.Sources["simplify.auto_sweep"])
+		}
+		if !resStrict.Config.Simplify.DedupPrescreen || resStrict.Sources["simplify.dedup_prescreen"] != "profile" {
+			t.Errorf("strict omitted dedup_prescreen: val=%v src=%q, want true/profile",
+				resStrict.Config.Simplify.DedupPrescreen, resStrict.Sources["simplify.dedup_prescreen"])
+		}
+	})
 
 	// 3. Valid boundary overrides (min/max bounds and ignore_globs trimming/dedup).
 	for _, tc := range []struct {
@@ -2874,6 +2909,7 @@ func TestSimplifyConfigValidationPrecedenceAndUserConfig(t *testing.T) {
 profile = "standard"
 
 [stewardkit.simplify]
+auto_sweep = false
 dedup_prescreen = false
 min_lines = %d
 test_min_lines = %d
@@ -2888,7 +2924,8 @@ ignore_globs = ["  *.pb.go  ", "vendor/**", "*.pb.go"]
 				t.Fatalf("ResolveWithSources(%s): %v", tc.name, err)
 			}
 			got := res.Config.Simplify
-			if got.DedupPrescreen ||
+			if got.AutoSweep ||
+				got.DedupPrescreen ||
 				got.MinLines != tc.minLines ||
 				got.TestMinLines != tc.testMinLines ||
 				got.MinTokens != tc.minTokens ||
@@ -2896,6 +2933,7 @@ ignore_globs = ["  *.pb.go  ", "vendor/**", "*.pb.go"]
 				t.Errorf("%s: got Simplify=%+v", tc.name, got)
 			}
 			for _, k := range []string{
+				"simplify.auto_sweep",
 				"simplify.dedup_prescreen",
 				"simplify.min_lines",
 				"simplify.test_min_lines",
@@ -2916,6 +2954,8 @@ ignore_globs = ["  *.pb.go  ", "vendor/**", "*.pb.go"]
 	}{
 		{"unknown key", "[stewardkit]\n[stewardkit.simplify]\nunknown = true\n"},
 		{"non-table", "[stewardkit]\nsimplify = true\n"},
+		{"auto_sweep string", "[stewardkit]\n[stewardkit.simplify]\nauto_sweep = \"true\"\n"},
+		{"auto_sweep int", "[stewardkit]\n[stewardkit.simplify]\nauto_sweep = 1\n"},
 		{"dedup_prescreen string", "[stewardkit]\n[stewardkit.simplify]\ndedup_prescreen = \"true\"\n"},
 		{"dedup_prescreen int", "[stewardkit]\n[stewardkit.simplify]\ndedup_prescreen = 1\n"},
 		{"min_lines below min", "[stewardkit]\n[stewardkit.simplify]\nmin_lines = 2\n"},
@@ -2969,19 +3009,26 @@ ignore_globs = ["  *.pb.go  ", "vendor/**", "*.pb.go"]
 		})
 	}
 
-	// 5. .stewardkit.local.toml MUST lock out [stewardkit.simplify].
-	localLockRepo := t.TempDir()
-	if err := os.WriteFile(filepath.Join(localLockRepo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"strict\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(localLockRepo, config.LocalConfigFilename), []byte("[stewardkit.simplify]\ndedup_prescreen = false\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, err = config.Load(ctx, localLockRepo, config.LoadOptions{DisableUser: true})
-	var lockErr *config.ConfigError
-	if !errors.As(err, &lockErr) || !strings.Contains(err.Error(), "locked to shared") {
-		t.Fatalf("expected [stewardkit.simplify] in local config to be locked out with *ConfigError, got: %v", err)
-	}
+	// 5. .stewardkit.local.toml MUST lock out [stewardkit.simplify] (including auto_sweep).
+	t.Run("local_config_locks_out_simplify_auto_sweep", func(t *testing.T) {
+		for _, localBody := range []string{
+			"[stewardkit.simplify]\ndedup_prescreen = false\n",
+			"[stewardkit.simplify]\nauto_sweep = false\n",
+		} {
+			localLockRepo := t.TempDir()
+			if err := os.WriteFile(filepath.Join(localLockRepo, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"strict\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(localLockRepo, config.LocalConfigFilename), []byte(localBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := config.Load(ctx, localLockRepo, config.LoadOptions{DisableUser: true})
+			var lockErr *config.ConfigError
+			if !errors.As(err, &lockErr) || !strings.Contains(err.Error(), "locked to shared") {
+				t.Fatalf("expected [stewardkit.simplify] in local config (%q) to be locked out with *ConfigError, got: %v", localBody, err)
+			}
+		}
+	})
 
 	// 6. User config: profile-aware DumpUserConfig, Global Mode inheritance, Project Mode isolation, and ModeExcluded.
 	lightUCOpts := config.DefaultUserConfigInitOptions()
@@ -2990,7 +3037,7 @@ ignore_globs = ["  *.pb.go  ", "vendor/**", "*.pb.go"]
 	if err != nil {
 		t.Fatalf("DumpUserConfig(light): %v", err)
 	}
-	if !strings.Contains(lightUCTOML, "[stewardkit.simplify]\ndedup_prescreen = false\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n") {
+	if !strings.Contains(lightUCTOML, "[stewardkit.simplify]\nauto_sweep = false\ndedup_prescreen = false\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n") {
 		t.Errorf("DumpUserConfig(light) unexpected simplify section:\n%s", lightUCTOML)
 	}
 
@@ -3000,11 +3047,13 @@ ignore_globs = ["  *.pb.go  ", "vendor/**", "*.pb.go"]
 	if err != nil {
 		t.Fatal(err)
 	}
+	autoSweepOff := false
 	dedupOff := false
 	minL := 12
 	testMinL := 25
 	minT := 80
 	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.SimplifyAutoSweep = &autoSweepOff
 	ucOpts.SimplifyDedupPrescreen = &dedupOff
 	ucOpts.SimplifyMinLines = &minL
 	ucOpts.SimplifyTestMinLines = &testMinL
@@ -3029,17 +3078,18 @@ ignore_globs = ["  *.pb.go  ", "vendor/**", "*.pb.go"]
 	for _, kv := range ucLoaded.FlatItems() {
 		ucFlat[kv.Key] = true
 	}
-	if !ucFlat["simplify.dedup_prescreen"] || !ucFlat["simplify.min_lines"] || !ucFlat["simplify.ignore_globs"] {
+	if !ucFlat["simplify.auto_sweep"] || !ucFlat["simplify.dedup_prescreen"] || !ucFlat["simplify.min_lines"] || !ucFlat["simplify.ignore_globs"] {
 		t.Errorf("UserConfig.FlatItems() missing simplify keys: %+v", ucFlat)
 	}
 
-	// Global Mode inherits all 5 user [stewardkit.simplify] keys.
+	// Global Mode inherits all 6 user [stewardkit.simplify] keys.
 	globalRepo := t.TempDir()
 	gRes, err := config.ResolveWithSources(ctx, globalRepo, config.LoadOptions{HomeDir: userHome})
 	if err != nil {
 		t.Fatalf("ResolveWithSources(global): %v", err)
 	}
 	if gRes.Config.Mode != config.ModeGlobal ||
+		gRes.Config.Simplify.AutoSweep ||
 		gRes.Config.Simplify.DedupPrescreen ||
 		gRes.Config.Simplify.MinLines != 12 ||
 		gRes.Config.Simplify.TestMinLines != 25 ||
@@ -3048,6 +3098,7 @@ ignore_globs = ["  *.pb.go  ", "vendor/**", "*.pb.go"]
 		t.Errorf("Global Mode Simplify mismatch: %+v", gRes.Config.Simplify)
 	}
 	for _, k := range []string{
+		"simplify.auto_sweep",
 		"simplify.dedup_prescreen",
 		"simplify.min_lines",
 		"simplify.test_min_lines",
@@ -3072,14 +3123,16 @@ ignore_globs = ["  *.pb.go  ", "vendor/**", "*.pb.go"]
 		t.Fatalf("ResolveWithSources(project): %v", err)
 	}
 	wantStrictSimp := config.DefaultSimplifyConfig("strict")
-	if pRes.Config.Simplify.DedupPrescreen != wantStrictSimp.DedupPrescreen ||
+	if pRes.Config.Simplify.AutoSweep != wantStrictSimp.AutoSweep ||
+		pRes.Config.Simplify.DedupPrescreen != wantStrictSimp.DedupPrescreen ||
 		pRes.Config.Simplify.MinLines != wantStrictSimp.MinLines ||
 		pRes.Config.Simplify.TestMinLines != wantStrictSimp.TestMinLines ||
 		pRes.Config.Simplify.MinTokens != wantStrictSimp.MinTokens ||
 		len(pRes.Config.Simplify.IgnoreGlobs) != 0 {
 		t.Errorf("user config leaked into Project Mode Simplify: got %+v, want %+v", pRes.Config.Simplify, wantStrictSimp)
 	}
-	if pRes.Sources["simplify.dedup_prescreen"] != "profile" ||
+	if pRes.Sources["simplify.auto_sweep"] != "profile" ||
+		pRes.Sources["simplify.dedup_prescreen"] != "profile" ||
 		pRes.Sources["simplify.min_lines"] != "default" ||
 		pRes.Sources["simplify.test_min_lines"] != "default" ||
 		pRes.Sources["simplify.min_tokens"] != "default" ||
@@ -3097,21 +3150,26 @@ ignore_globs = ["  *.pb.go  ", "vendor/**", "*.pb.go"]
 	}
 
 	// Invalid user config [stewardkit.simplify] fails closed with *ConfigError.
-	badUserHome := t.TempDir()
-	badUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: badUserHome})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(badUCPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(badUCPath, []byte("[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.simplify]\nmin_lines = 1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, err = config.LoadUserConfig(config.ResolveOptions{HomeDir: badUserHome})
-	var badUCErr *config.ConfigError
-	if !errors.As(err, &badUCErr) {
-		t.Errorf("invalid user [stewardkit.simplify] expected *ConfigError, got: %v", err)
+	for _, badBody := range []string{
+		"[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.simplify]\nmin_lines = 1\n",
+		"[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.simplify]\nauto_sweep = \"yes\"\n",
+	} {
+		badUserHome := t.TempDir()
+		badUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: badUserHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(badUCPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badUCPath, []byte(badBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = config.LoadUserConfig(config.ResolveOptions{HomeDir: badUserHome})
+		var badUCErr *config.ConfigError
+		if !errors.As(err, &badUCErr) {
+			t.Errorf("invalid user [stewardkit.simplify] (%q) expected *ConfigError, got: %v", badBody, err)
+		}
 	}
 }
 
@@ -3140,12 +3198,12 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 			if res.Action != "updated" || len(res.Changes) != 1 || res.Changes[0] != "added [stewardkit.simplify] section with defaults" {
 				t.Fatalf("unexpected changes for %s: action=%q changes=%v", tc.name, res.Action, res.Changes)
 			}
-			wantLine := fmt.Sprintf("dedup_prescreen = %t\n", tc.wantDedup)
-			if !strings.Contains(res.Content, "[stewardkit.simplify]\n"+wantLine+"min_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n") {
+			wantLines := fmt.Sprintf("auto_sweep = %t\ndedup_prescreen = %t\n", tc.wantDedup, tc.wantDedup)
+			if !strings.Contains(res.Content, "[stewardkit.simplify]\n"+wantLines+"min_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n") {
 				t.Errorf("%s: unexpected content:\n%s", tc.name, res.Content)
 			}
-			if res.Config == nil || res.Config.Simplify.DedupPrescreen != tc.wantDedup {
-				t.Errorf("%s: validated Simplify.DedupPrescreen=%v, want %v", tc.name, res.Config.Simplify.DedupPrescreen, tc.wantDedup)
+			if res.Config == nil || res.Config.Simplify.AutoSweep != tc.wantDedup || res.Config.Simplify.DedupPrescreen != tc.wantDedup {
+				t.Errorf("%s: validated Simplify=(auto_sweep=%v, dedup=%v), want %v", tc.name, res.Config.Simplify.AutoSweep, res.Config.Simplify.DedupPrescreen, tc.wantDedup)
 			}
 			// Idempotent second run
 			res2, err := config.BackfillProjectConfigTOML(res.Content, config.ConfigFilename)
@@ -3165,8 +3223,8 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 			if res.Action != "updated" || len(res.Changes) != 1 {
 				t.Fatalf("unexpected user changes for %s: action=%q changes=%v", tc.name, res.Action, res.Changes)
 			}
-			wantLine := fmt.Sprintf("dedup_prescreen = %t\n", tc.wantDedup)
-			if !strings.Contains(res.Content, "[stewardkit.simplify]\n"+wantLine+"min_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n") {
+			wantLines := fmt.Sprintf("auto_sweep = %t\ndedup_prescreen = %t\n", tc.wantDedup, tc.wantDedup)
+			if !strings.Contains(res.Content, "[stewardkit.simplify]\n"+wantLines+"min_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n") {
 				t.Errorf("%s: unexpected user content:\n%s", tc.name, res.Content)
 			}
 			res2, err := config.BackfillUserConfigTOML(res.Content, config.UserConfigFilename)
@@ -3203,14 +3261,118 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BackfillProjectConfigTOML(partial simplify): %v", err)
 		}
-		if res.Action != "updated" || len(res.Changes) != 3 {
+		if res.Action != "updated" || len(res.Changes) != 4 {
 			t.Fatalf("unexpected partial changes: action=%q changes=%v", res.Action, res.Changes)
 		}
-		if !strings.Contains(res.Content, "min_lines = 12 # custom\r\nignore_globs = [\"vendor/**\"]\r\ndedup_prescreen = false\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\n\r\n[stewardkit.specialists]\r\n") {
+		if !strings.Contains(res.Content, "min_lines = 12 # custom\r\nignore_globs = [\"vendor/**\"]\r\nauto_sweep = false\r\ndedup_prescreen = false\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\n\r\n[stewardkit.specialists]\r\n") {
 			t.Errorf("partial simplify insertion did not preserve CRLF/comments/layout:\n%q", res.Content)
 		}
-		if res.Config.Simplify.MinLines != 12 || res.Config.Simplify.DedupPrescreen || !slices.Equal(res.Config.Simplify.IgnoreGlobs, []string{"vendor/**"}) {
+		if res.Config.Simplify.MinLines != 12 || res.Config.Simplify.AutoSweep || res.Config.Simplify.DedupPrescreen || !slices.Equal(res.Config.Simplify.IgnoreGlobs, []string{"vendor/**"}) {
 			t.Errorf("partial simplify validated config mismatch: %+v", res.Config.Simplify)
+		}
+	})
+
+	// 2b. Surgical backfill of ONLY missing auto_sweep into an existing v1.2 [stewardkit.simplify]
+	//     table for BOTH project .stewardkit.toml and user config.toml across light/standard/strict.
+	t.Run("surgical_auto_sweep_into_existing_simplify_table", func(t *testing.T) {
+		for _, tc := range []struct {
+			profile       string
+			wantAutoSweep bool
+			eol           string
+		}{
+			{"light", false, "\n"},
+			{"standard", true, "\r\n"},
+			{"strict", true, "\n"},
+		} {
+			t.Run("project_"+tc.profile, func(t *testing.T) {
+				eol := tc.eol
+				in := "# Existing project config" + eol +
+					"[stewardkit]" + eol +
+					"schema_version = 1" + eol +
+					"profile = \"" + tc.profile + "\"" + eol + eol +
+					"[stewardkit.specialists]" + eol +
+					"tailor_missing = \"auto\"" + eol +
+					"storage = \"cache\"" + eol +
+					"repo_dir = \".stewardkit/specialists\"" + eol +
+					"min_match_score = 5.0" + eol +
+					"ttl_days = 30" + eol +
+					"installed_stale_days = 90" + eol + eol +
+					"[stewardkit.simplify]" + eol +
+					"# Existing simplify comment" + eol +
+					"dedup_prescreen = true" + eol +
+					"min_lines = 10 # custom threshold" + eol +
+					"test_min_lines = 20" + eol +
+					"min_tokens = 60" + eol +
+					"ignore_globs = [\"*.pb.go\"]" + eol
+
+				res, err := config.BackfillProjectConfigTOML(in, config.ConfigFilename)
+				if err != nil {
+					t.Fatalf("BackfillProjectConfigTOML(%s): %v", tc.profile, err)
+				}
+				wantChange := fmt.Sprintf("added simplify.auto_sweep = %t", tc.wantAutoSweep)
+				if res.Action != "updated" || !slices.Equal(res.Changes, []string{wantChange}) {
+					t.Fatalf("project %s: action=%q changes=%v, want [%q]", tc.profile, res.Action, res.Changes, wantChange)
+				}
+				wantTail := "ignore_globs = [\"*.pb.go\"]" + eol + fmt.Sprintf("auto_sweep = %t", tc.wantAutoSweep) + eol
+				if !strings.Contains(res.Content, "# Existing simplify comment"+eol) ||
+					!strings.Contains(res.Content, "min_lines = 10 # custom threshold"+eol) ||
+					!strings.Contains(res.Content, wantTail) {
+					t.Errorf("project %s surgical insert did not preserve comments/values/EOL:\n%q", tc.profile, res.Content)
+				}
+				if res.Config == nil ||
+					res.Config.Simplify.AutoSweep != tc.wantAutoSweep ||
+					!res.Config.Simplify.DedupPrescreen ||
+					res.Config.Simplify.MinLines != 10 ||
+					res.Config.Simplify.TestMinLines != 20 ||
+					res.Config.Simplify.MinTokens != 60 {
+					t.Errorf("project %s validated Simplify mismatch: %+v", tc.profile, res.Config.Simplify)
+				}
+				res2, err := config.BackfillProjectConfigTOML(res.Content, config.ConfigFilename)
+				if err != nil || res2.Action != "unchanged" || len(res2.Changes) != 0 || res2.Content != res.Content {
+					t.Errorf("project %s second run not idempotent: res=%+v err=%v", tc.profile, res2, err)
+				}
+			})
+
+			t.Run("user_"+tc.profile, func(t *testing.T) {
+				eol := tc.eol
+				in := "# Existing user config" + eol +
+					"[stewardkit]" + eol +
+					"schema_version = 1" + eol +
+					"profile = \"" + tc.profile + "\"" + eol + eol +
+					"[stewardkit.git]" + eol +
+					"push_policy = \"on-delivery\"" + eol + eol +
+					"[stewardkit.specialists]" + eol +
+					"tailor_missing = \"auto\"" + eol +
+					"min_match_score = 5.0" + eol +
+					"ttl_days = 30" + eol +
+					"installed_stale_days = 90" + eol + eol +
+					"[stewardkit.simplify]" + eol +
+					"# Existing user simplify comment" + eol +
+					"dedup_prescreen = false" + eol +
+					"min_lines = 11" + eol +
+					"test_min_lines = 18" + eol +
+					"min_tokens = 55" + eol +
+					"ignore_globs = [\"vendor/**\"]" + eol
+
+				res, err := config.BackfillUserConfigTOML(in, config.UserConfigFilename)
+				if err != nil {
+					t.Fatalf("BackfillUserConfigTOML(%s): %v", tc.profile, err)
+				}
+				wantChange := fmt.Sprintf("added simplify.auto_sweep = %t", tc.wantAutoSweep)
+				if res.Action != "updated" || !slices.Equal(res.Changes, []string{wantChange}) {
+					t.Fatalf("user %s: action=%q changes=%v, want [%q]", tc.profile, res.Action, res.Changes, wantChange)
+				}
+				wantTail := "ignore_globs = [\"vendor/**\"]" + eol + fmt.Sprintf("auto_sweep = %t", tc.wantAutoSweep) + eol
+				if !strings.Contains(res.Content, "# Existing user simplify comment"+eol) ||
+					!strings.Contains(res.Content, "dedup_prescreen = false"+eol) ||
+					!strings.Contains(res.Content, wantTail) {
+					t.Errorf("user %s surgical insert did not preserve comments/values/EOL:\n%q", tc.profile, res.Content)
+				}
+				res2, err := config.BackfillUserConfigTOML(res.Content, config.UserConfigFilename)
+				if err != nil || res2.Action != "unchanged" || len(res2.Changes) != 0 || res2.Content != res.Content {
+					t.Errorf("user %s second run not idempotent: res=%+v err=%v", tc.profile, res2, err)
+				}
+			})
 		}
 	})
 
@@ -3221,7 +3383,7 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BackfillProjectConfigTOML(dotted in wk): %v", err)
 		}
-		if !strings.Contains(resWK.Content, "simplify.min_lines = 10\nsimplify.dedup_prescreen = false\nsimplify.test_min_lines = 15\nsimplify.min_tokens = 50\nsimplify.ignore_globs = []\n") {
+		if !strings.Contains(resWK.Content, "simplify.min_lines = 10\nsimplify.auto_sweep = false\nsimplify.dedup_prescreen = false\nsimplify.test_min_lines = 15\nsimplify.min_tokens = 50\nsimplify.ignore_globs = []\n") {
 			t.Errorf("unexpected dotted-in-wk output:\n%s", resWK.Content)
 		}
 
@@ -3230,7 +3392,7 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BackfillProjectConfigTOML(root dotted): %v", err)
 		}
-		if !strings.Contains(resRoot.Content, "stewardkit.simplify.min_lines = 11\nstewardkit.simplify.dedup_prescreen = true\n") ||
+		if !strings.Contains(resRoot.Content, "stewardkit.simplify.min_lines = 11\nstewardkit.simplify.auto_sweep = true\nstewardkit.simplify.dedup_prescreen = true\n") ||
 			resRoot.Config.Simplify.MinLines != 11 {
 			t.Errorf("unexpected root dotted output:\n%s", resRoot.Content)
 		}
@@ -3258,6 +3420,7 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 			res.Config.Specialists.TailorMissing != "prompt" ||
 			res.Config.Specialists.TTLDays != 30 ||
 			res.Config.Simplify.MinLines != 9 ||
+			!res.Config.Simplify.AutoSweep ||
 			!res.Config.Simplify.DedupPrescreen ||
 			res.Config.Simplify.MinTokens != 50 {
 			t.Errorf("unexpected reversed order result: cfg=%+v\n%s", res.Config, res.Content)

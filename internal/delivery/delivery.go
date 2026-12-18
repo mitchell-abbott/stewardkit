@@ -4,7 +4,6 @@
 package delivery
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,7 +15,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
@@ -197,10 +195,7 @@ func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 			PrescreenFindings: []prescreens.PrescreenFinding{},
 		}
 	}
-	dirtyFiles := make([]string, len(r.DirtyFiles))
-	for i, f := range r.DirtyFiles {
-		dirtyFiles[i] = prescreens.RedactSecretsInText(f)
-	}
+	dirtyFiles := prescreens.RedactStringSlice(r.DirtyFiles)
 
 	outChecks := make([]checks.CheckResult, len(r.Checks))
 	for i, c := range r.Checks {
@@ -241,13 +236,7 @@ func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 // MarshalJSON delegates to ToJSONPayload with SetEscapeHTML(false) so direct
 // json.Marshal callers get guaranteed non-nil slices and full secret redaction parity.
 func (r DeliveryCheckReport) MarshalJSON() ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(r.ToJSONPayload()); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+	return prescreens.MarshalJSONNoEscape(r.ToJSONPayload())
 }
 
 // ToDict returns a JSON-compatible map matching Python `check-delivery --json` 1:1.
@@ -331,50 +320,6 @@ func compactErrorText(raw string, maxLen int) string {
 	}
 	trimmed := strings.TrimRightFunc(string(runes[:maxLen-3]), unicode.IsSpace)
 	return trimmed + "..."
-}
-
-type limitedBuffer struct {
-	mu       sync.Mutex
-	buf      bytes.Buffer
-	limit    int64
-	exceeded bool
-	onExceed func()
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	if b.exceeded {
-		b.mu.Unlock()
-		return 0, errGhOutputTooLarge
-	}
-	remaining := b.limit - int64(b.buf.Len())
-	if int64(len(p)) > remaining {
-		if remaining > 0 {
-			_, _ = b.buf.Write(p[:remaining])
-		}
-		b.exceeded = true
-		onExceed := b.onExceed
-		b.mu.Unlock()
-		if onExceed != nil {
-			onExceed()
-		}
-		return 0, errGhOutputTooLarge
-	}
-	n, err := b.buf.Write(p)
-	b.mu.Unlock()
-	return n, err
-}
-
-func (b *limitedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func (b *limitedBuffer) Exceeded() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.exceeded
 }
 
 func isWindowsPlatformMode(platformName string) bool {
@@ -461,23 +406,12 @@ func runGhWithBlocked(ctx context.Context, cmdArgs []string, cwd string, extraBl
 	cmd.WaitDelay = ghWaitDelay
 	fsutil.ConfigureProcessGroup(cmd)
 
-	stdout := &limitedBuffer{limit: ghMaxOutputBytes, onExceed: cancelRun}
-	stderr := &limitedBuffer{limit: ghMaxOutputBytes, onExceed: cancelRun}
+	stdout := gitutil.NewLimitedBuffer(ghMaxOutputBytes, errGhOutputTooLarge, cancelRun)
+	stderr := gitutil.NewLimitedBuffer(ghMaxOutputBytes, errGhOutputTooLarge, cancelRun)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	err := cmd.Start()
-	if err == nil {
-		pt, _ := fsutil.AttachProcessTree(cmd)
-		if pt != nil {
-			defer pt.Close()
-			stopKill := context.AfterFunc(runCtx, pt.Kill)
-			err = cmd.Wait()
-			stopKill()
-		} else {
-			err = cmd.Wait()
-		}
-	}
+	err := gitutil.RunCommandWithProcessTree(runCtx, cmd)
 	if stdout.Exceeded() {
 		return nil, fmt.Errorf("gh stdout exceeded %d bytes: %w", ghMaxOutputBytes, errGhOutputTooLarge)
 	}
@@ -1178,33 +1112,15 @@ func checkDeliveryProtectedFiles(
 	}, nil
 }
 
-func joinPreservingRaw(base, rel string) string {
-	sep := string(os.PathSeparator)
-	var parts []string
-	start := 0
-	for i := 0; i < len(rel); i++ {
-		if rel[i] == '/' || rel[i] == '\\' {
-			if i > start {
-				parts = append(parts, rel[start:i])
-			}
-			start = i + 1
+func appendCheckBarGateResult(checkList []checks.CheckResult, res checks.CheckResult, err error) ([]checks.CheckResult, error) {
+	if err != nil {
+		var cbErr *checkbar.CheckBarError
+		if errors.As(err, &cbErr) {
+			return nil, &DeliveryError{Msg: cbErr.Error(), Err: cbErr}
 		}
+		return nil, &DeliveryError{Msg: err.Error(), Err: err}
 	}
-	if start < len(rel) {
-		parts = append(parts, rel[start:])
-	}
-	if len(parts) == 0 {
-		return base
-	}
-	tail := strings.Join(parts, sep)
-	if strings.HasSuffix(base, "/") || strings.HasSuffix(base, `\`) {
-		trimmed := strings.TrimRight(base, `/\`)
-		if trimmed == "" {
-			return sep + tail
-		}
-		return trimmed + sep + tail
-	}
-	return base + sep + tail
+	return append(checkList, res), nil
 }
 
 func checkDeliveryNoTestFigures(root string, cfg *config.Config) checks.CheckResult {
@@ -1234,7 +1150,7 @@ func checkDeliveryNoTestFigures(root string, cfg *config.Config) checks.CheckRes
 	}
 	docTarget := expandedDoc
 	if !fsutil.IsAnchoredPath(docsTests) && !fsutil.IsAnchoredPath(expandedDoc) {
-		docTarget = joinPreservingRaw(root, expandedDoc)
+		docTarget = fsutil.JoinPreservingRaw(root, expandedDoc)
 	}
 
 	contained, cerr := fsutil.EnsureContained(root, docTarget)
@@ -1353,6 +1269,67 @@ func runDeliveryPrescreens(
 	return psReport.Checks, psReport.Findings, nil
 }
 
+func resolveExistingDeliveryDir(expandedPath, displayPath, kind, statErrVerb string) (string, error) {
+	resolved, err := fsutil.ResolvePathStrictCycles(expandedPath)
+	if err != nil {
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("unable to resolve %s directory %s: %v", kind, displayPath, err),
+			Err: err,
+		}
+	}
+	info, statErr := os.Stat(resolved)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", &DeliveryError{
+				Msg: fmt.Sprintf("%s directory does not exist: %s", kind, displayPath),
+				Err: statErr,
+			}
+		}
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("unable to %s %s directory %s: %v", statErrVerb, kind, displayPath, statErr),
+			Err: statErr,
+		}
+	}
+	if !info.IsDir() {
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("%s path is not a directory: %s", kind, resolved),
+		}
+	}
+	return resolved, nil
+}
+
+func resolveDeliveryRepoRoot(repoRoot string) (string, error) {
+	expandedRepo, err := config.ExpandUser(repoRoot)
+	if err != nil {
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
+			Err: err,
+		}
+	}
+	return resolveExistingDeliveryDir(expandedRepo, repoRoot, "repository", "resolve")
+}
+
+func resolveDeliveryHomeDir(homeDir string) (string, error) {
+	if homeDir == "" {
+		return "", nil
+	}
+	expandedHome, err := config.ExpandUser(homeDir)
+	if err != nil {
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("unable to resolve home directory %s: %v", homeDir, err),
+			Err: err,
+		}
+	}
+	resolvedHome, err := fsutil.ResolvePathStrictCycles(expandedHome)
+	if err != nil {
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("unable to resolve home directory %s: %v", homeDir, err),
+			Err: err,
+		}
+	}
+	return resolvedHome, nil
+}
+
 // CheckDelivery runs deterministic Step 6 pre-delivery gates for repoRoot in
 // exact canonical order across Project Mode, Global Mode, and Excluded Mode.
 func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (*DeliveryCheckReport, error) {
@@ -1360,55 +1337,14 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		ctx = context.Background()
 	}
 
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	root, err := resolveDeliveryRepoRoot(repoRoot)
 	if err != nil {
-		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	rootInfo, statErr := os.Stat(root)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot),
-				Err: statErr,
-			}
-		}
-		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr),
-			Err: statErr,
-		}
-	}
-	if !rootInfo.IsDir() {
-		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("repository path is not a directory: %s", root),
-		}
+		return nil, err
 	}
 
-	var resolvedHome string
-	if opts.HomeDir != "" {
-		expandedHome, herr := config.ExpandUser(opts.HomeDir)
-		if herr != nil {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to resolve home directory %s: %v", opts.HomeDir, herr),
-				Err: herr,
-			}
-		}
-		resolvedHome, herr = fsutil.ResolvePathStrictCycles(expandedHome)
-		if herr != nil {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to resolve home directory %s: %v", opts.HomeDir, herr),
-				Err: herr,
-			}
-		}
+	resolvedHome, err := resolveDeliveryHomeDir(opts.HomeDir)
+	if err != nil {
+		return nil, err
 	}
 
 	loadOpts := config.LoadOptions{
@@ -1728,35 +1664,21 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		HasWorktreeChanges:    hasWorktreeChanges,
 		WorktreeChangedPaths:  wtPaths,
 	}
+	var gateErr error
 	specGenCheck, specGenErr := checkbar.CheckSpecialistGeneratedAtWithResolvedGit(ctx, root, cfg, resolvedGitIn)
-	if specGenErr != nil {
-		var cbErr *checkbar.CheckBarError
-		if errors.As(specGenErr, &cbErr) {
-			return nil, &DeliveryError{Msg: cbErr.Error(), Err: cbErr}
-		}
-		return nil, &DeliveryError{Msg: specGenErr.Error(), Err: specGenErr}
+	if checkList, gateErr = appendCheckBarGateResult(checkList, specGenCheck, specGenErr); gateErr != nil {
+		return nil, gateErr
 	}
-	checkList = append(checkList, specGenCheck)
 
 	specFreshCheck, specFreshErr := checkbar.CheckRepoSpecialistsFreshGate(ctx, root, cfg)
-	if specFreshErr != nil {
-		var cbErr *checkbar.CheckBarError
-		if errors.As(specFreshErr, &cbErr) {
-			return nil, &DeliveryError{Msg: cbErr.Error(), Err: cbErr}
-		}
-		return nil, &DeliveryError{Msg: specFreshErr.Error(), Err: specFreshErr}
+	if checkList, gateErr = appendCheckBarGateResult(checkList, specFreshCheck, specFreshErr); gateErr != nil {
+		return nil, gateErr
 	}
-	checkList = append(checkList, specFreshCheck)
 
 	intentPropCheck, intentPropErr := checkbar.CheckIntentPropagationWithResolvedGit(ctx, root, cfg, resolvedGitIn)
-	if intentPropErr != nil {
-		var cbErr *checkbar.CheckBarError
-		if errors.As(intentPropErr, &cbErr) {
-			return nil, &DeliveryError{Msg: cbErr.Error(), Err: cbErr}
-		}
-		return nil, &DeliveryError{Msg: intentPropErr.Error(), Err: intentPropErr}
+	if checkList, gateErr = appendCheckBarGateResult(checkList, intentPropCheck, intentPropErr); gateErr != nil {
+		return nil, gateErr
 	}
-	checkList = append(checkList, intentPropCheck)
 
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	if !opts.NoPrescreens {

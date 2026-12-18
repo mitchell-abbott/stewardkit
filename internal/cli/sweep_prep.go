@@ -9,6 +9,8 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/simplify"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
 )
 
@@ -17,6 +19,59 @@ func shortSHA(sha string) string {
 		return sha[:12]
 	}
 	return sha
+}
+
+func simplifySummaryRow(scope string, ownerCheckin bool, sr *simplify.SimplifyReport) [3]string {
+	return [3]string{
+		"INFO",
+		"simplify",
+		fmt.Sprintf(
+			"scope=%s, owner_checkin=%t, clones=%d, hotspots=%d, unused=%d, redundancy=%d",
+			prescreens.RedactSecretsInText(scope),
+			ownerCheckin,
+			len(sr.CloneClusters),
+			len(sr.ComplexityHotspots),
+			len(sr.UnusedHelperCandidates),
+			len(sr.RedundancyPatterns),
+		),
+	}
+}
+
+func auditStatusRow(name, configKey string, enabled, required bool, requiredDetail func() string) [3]string {
+	if !enabled {
+		return [3]string{"INFO", name, fmt.Sprintf("disabled (%s = false)", configKey)}
+	}
+	if required {
+		return [3]string{"WARN", name, requiredDetail()}
+	}
+	return [3]string{"INFO", name, fmt.Sprintf("no %s-sensitive surfaces detected", name)}
+}
+
+func baselineAuditStatusRow(name, configKey string, enabled, required bool, chunks []sweepprep.BaselineChunk, match func(sweepprep.BaselineChunk) bool) [3]string {
+	return auditStatusRow(name, configKey, enabled, required, func() string {
+		var indices []string
+		for _, ch := range chunks {
+			if match(ch) {
+				indices = append(indices, strconv.Itoa(ch.Index))
+			}
+		}
+		return fmt.Sprintf("audit required for chunk(s): %s", strings.Join(indices, ", "))
+	})
+}
+
+func triggerAuditStatusRow[T any](name, configKey string, enabled, required bool, triggers []T, category func(T) string) [3]string {
+	return auditStatusRow(name, configKey, enabled, required, func() string {
+		seen := make(map[string]bool)
+		var cats []string
+		for _, t := range triggers {
+			cat := category(t)
+			if !seen[cat] {
+				seen[cat] = true
+				cats = append(cats, cat)
+			}
+		}
+		return fmt.Sprintf("audit required (%d trigger(s): %s)", len(triggers), strings.Join(cats, ", "))
+	})
 }
 
 func (a *App) newSweepPrepCommand() *cobra.Command {
@@ -138,19 +193,10 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				}
 
 				if asJSON {
-					if err := emitJSON(a.Stdout, bReport.ToJSONPayload()); err != nil {
-						return a.emitError("sweep-prep", err, false)
-					}
-					if !bReport.OK {
-						return &exitError{code: 1, reported: true}
-					}
-					return nil
+					return a.emitCommandJSONStatus("sweep-prep", bReport.ToJSONPayload(), bReport.OK)
 				}
 
-				bRows := make([][3]string, 0, len(bReport.Checks)+len(bReport.Chunks)+8)
-				for _, c := range bReport.Checks {
-					bRows = append(bRows, [3]string{c.Status, c.Name, prescreens.RedactSecretsInText(c.Detail)})
-				}
+				bRows := redactedCheckRows(bReport.Checks, len(bReport.Chunks)+8)
 				bRows = append(bRows,
 					[3]string{"INFO", "branch", fmt.Sprintf("%s (%s mode, baseline)", bReport.Branch, bReport.Mode)},
 					[3]string{"INFO", "head", shortSHA(bReport.HeadSHA)},
@@ -172,49 +218,27 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				}
 				bRows = append(bRows, [3]string{"INFO", "chunks", chunkSummary})
 				if bReport.SimplifyMode && bReport.SimplifyReport != nil {
-					sr := bReport.SimplifyReport
-					bRows = append(bRows, [3]string{
-						"INFO",
-						"simplify",
-						fmt.Sprintf(
-							"scope=%s, owner_checkin=%t, clones=%d, hotspots=%d, unused=%d, redundancy=%d",
-							prescreens.RedactSecretsInText(bReport.SimplifyScope),
-							bReport.OwnerCheckinRequired,
-							len(sr.CloneClusters),
-							len(sr.ComplexityHotspots),
-							len(sr.UnusedHelperCandidates),
-							len(sr.RedundancyPatterns),
-						),
-					})
+					bRows = append(bRows, simplifySummaryRow(bReport.SimplifyScope, bReport.OwnerCheckinRequired, bReport.SimplifyReport))
 				}
 
-				if !bReport.SecurityAuditEnabled {
-					bRows = append(bRows, [3]string{"INFO", "security", "disabled (bar.security_audit = false)"})
-				} else if bReport.SecurityAuditRequired {
-					var secChunks []string
-					for _, ch := range bReport.Chunks {
-						if ch.SecurityAuditRequired {
-							secChunks = append(secChunks, strconv.Itoa(ch.Index))
-						}
-					}
-					bRows = append(bRows, [3]string{"WARN", "security", fmt.Sprintf("audit required for chunk(s): %s", strings.Join(secChunks, ", "))})
-				} else {
-					bRows = append(bRows, [3]string{"INFO", "security", "no security-sensitive surfaces detected"})
-				}
-
-				if !bReport.PerformanceAuditEnabled {
-					bRows = append(bRows, [3]string{"INFO", "performance", "disabled (bar.performance_audit = false)"})
-				} else if bReport.PerformanceAuditRequired {
-					var perfChunks []string
-					for _, ch := range bReport.Chunks {
-						if ch.PerformanceAuditRequired {
-							perfChunks = append(perfChunks, strconv.Itoa(ch.Index))
-						}
-					}
-					bRows = append(bRows, [3]string{"WARN", "performance", fmt.Sprintf("audit required for chunk(s): %s", strings.Join(perfChunks, ", "))})
-				} else {
-					bRows = append(bRows, [3]string{"INFO", "performance", "no performance-sensitive surfaces detected"})
-				}
+				bRows = append(bRows,
+					baselineAuditStatusRow(
+						"security",
+						"bar.security_audit",
+						bReport.SecurityAuditEnabled,
+						bReport.SecurityAuditRequired,
+						bReport.Chunks,
+						func(ch sweepprep.BaselineChunk) bool { return ch.SecurityAuditRequired },
+					),
+					baselineAuditStatusRow(
+						"performance",
+						"bar.performance_audit",
+						bReport.PerformanceAuditEnabled,
+						bReport.PerformanceAuditRequired,
+						bReport.Chunks,
+						func(ch sweepprep.BaselineChunk) bool { return ch.PerformanceAuditRequired },
+					),
+				)
 
 				for _, ch := range bReport.Chunks {
 					chDetail := fmt.Sprintf("%s: %d file(s), %d bytes", prescreens.RedactSecretsInText(ch.Subsystem), len(ch.Files), ch.TotalBytes)
@@ -236,10 +260,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				}
 				bRows = append(bRows, [3]string{"INFO", "bundle", bBundleDetail})
 				printTable(a.Stdout, bRows)
-				if !bReport.OK {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+				return statusExitError(bReport.OK)
 			}
 
 			var prevSHAPtr *string
@@ -271,19 +292,10 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			}
 
 			if asJSON {
-				if err := emitJSON(a.Stdout, report.ToJSONPayload()); err != nil {
-					return a.emitError("sweep-prep", err, false)
-				}
-				if !report.OK {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+				return a.emitCommandJSONStatus("sweep-prep", report.ToJSONPayload(), report.OK)
 			}
 
-			rows := make([][3]string, 0, len(report.Checks)+12)
-			for _, c := range report.Checks {
-				rows = append(rows, [3]string{c.Status, c.Name, prescreens.RedactSecretsInText(c.Detail)})
-			}
+			rows := redactedCheckRows(report.Checks, 12)
 
 			changesDetail := fmt.Sprintf(
 				"%d reviewable, %d exempt, %d bytes",
@@ -332,20 +344,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			}
 			rows = append(rows, [3]string{"INFO", "changes", changesDetail})
 			if report.SimplifyMode && report.SimplifyReport != nil {
-				sr := report.SimplifyReport
-				rows = append(rows, [3]string{
-					"INFO",
-					"simplify",
-					fmt.Sprintf(
-						"scope=%s, owner_checkin=%t, clones=%d, hotspots=%d, unused=%d, redundancy=%d",
-						prescreens.RedactSecretsInText(report.SimplifyScope),
-						report.OwnerCheckinRequired,
-						len(sr.CloneClusters),
-						len(sr.ComplexityHotspots),
-						len(sr.UnusedHelperCandidates),
-						len(sr.RedundancyPatterns),
-					),
-				})
+				rows = append(rows, simplifySummaryRow(report.SimplifyScope, report.OwnerCheckinRequired, report.SimplifyReport))
 			}
 			if report.PreCommit && report.PriorFindings != nil {
 				pf := report.PriorFindings
@@ -362,44 +361,48 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				rows = append(rows, [3]string{"INFO", "prior_findings", pfDetail})
 			}
 
-			if !report.SecurityAuditEnabled {
-				rows = append(rows, [3]string{"INFO", "security", "disabled (bar.security_audit = false)"})
-			} else if report.SecurityAuditRequired {
-				seen := make(map[string]bool)
-				var cats []string
-				for _, t := range report.SecurityTriggers {
-					if !seen[t.Category] {
-						seen[t.Category] = true
-						cats = append(cats, t.Category)
-					}
-				}
-				rows = append(rows, [3]string{
-					"WARN",
+			rows = append(rows,
+				triggerAuditStatusRow(
 					"security",
-					fmt.Sprintf("audit required (%d trigger(s): %s)", len(report.SecurityTriggers), strings.Join(cats, ", ")),
-				})
-			} else {
-				rows = append(rows, [3]string{"INFO", "security", "no security-sensitive surfaces detected"})
-			}
-
-			if !report.PerformanceAuditEnabled {
-				rows = append(rows, [3]string{"INFO", "performance", "disabled (bar.performance_audit = false)"})
-			} else if report.PerformanceAuditRequired {
-				seen := make(map[string]bool)
-				var cats []string
-				for _, t := range report.PerformanceTriggers {
-					if !seen[t.Category] {
-						seen[t.Category] = true
-						cats = append(cats, t.Category)
-					}
-				}
-				rows = append(rows, [3]string{
-					"WARN",
+					"bar.security_audit",
+					report.SecurityAuditEnabled,
+					report.SecurityAuditRequired,
+					report.SecurityTriggers,
+					func(t skills.SecurityTrigger) string { return t.Category },
+				),
+				triggerAuditStatusRow(
 					"performance",
-					fmt.Sprintf("audit required (%d trigger(s): %s)", len(report.PerformanceTriggers), strings.Join(cats, ", ")),
-				})
-			} else {
-				rows = append(rows, [3]string{"INFO", "performance", "no performance-sensitive surfaces detected"})
+					"bar.performance_audit",
+					report.PerformanceAuditEnabled,
+					report.PerformanceAuditRequired,
+					report.PerformanceTriggers,
+					func(t skills.PerformanceTrigger) string { return t.Category },
+				),
+			)
+
+			if !report.PreCommit {
+				switch {
+				case !report.SimplifyEnabled && !report.SimplifyRequired:
+					rows = append(rows, [3]string{"INFO", "simplification", "disabled (simplify.auto_sweep = false)"})
+				case report.SimplifyRequired:
+					safeTriggers := make([]string, 0, len(report.SimplifyTriggers))
+					for _, trig := range report.SimplifyTriggers {
+						if cleaned := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(trig)); cleaned != "" {
+							safeTriggers = append(safeTriggers, cleaned)
+						}
+					}
+					trigText := "diff candidates detected"
+					if len(safeTriggers) > 0 {
+						trigText = strings.Join(safeTriggers, ", ")
+					}
+					rows = append(rows, [3]string{
+						"WARN",
+						"simplification",
+						fmt.Sprintf("REQUIRED (%s)", trigText),
+					})
+				default:
+					rows = append(rows, [3]string{"INFO", "simplification", "not required (0 diff candidates)"})
+				}
 			}
 
 			if len(report.InteractionRefs) > 0 {
@@ -477,10 +480,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 
 			rows = append(rows, [3]string{"INFO", "bundle", bundleDetail})
 			printTable(a.Stdout, rows)
-			if !report.OK {
-				return &exitError{code: 1, reported: true}
-			}
-			return nil
+			return statusExitError(report.OK)
 		},
 	}
 

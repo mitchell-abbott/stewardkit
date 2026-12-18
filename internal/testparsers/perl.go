@@ -863,10 +863,7 @@ func plIsStmtStart(tokens []Token, idx int) bool {
 	if prev.Line < tokens[idx].Line {
 		return true
 	}
-	if prev.Kind == TokPunct && (prev.Value == ";" || prev.Value == "{" || prev.Value == "}") {
-		return true
-	}
-	return false
+	return prev.Kind == TokPunct && (prev.Value == ";" || prev.Value == "{" || prev.Value == "}")
 }
 
 func plIsMemberOrSubDecl(tokens []Token, idx int) bool {
@@ -877,10 +874,7 @@ func plIsMemberOrSubDecl(tokens []Token, idx int) bool {
 	if prev.Kind == TokPunct && (prev.Value == ">" || prev.Value == ":" || prev.Value == "&") {
 		return true
 	}
-	if prev.Kind == TokIdent && prev.Value == "sub" {
-		return true
-	}
-	return false
+	return prev.Kind == TokIdent && prev.Value == "sub"
 }
 
 func plComputeEnclosingScopes(tokens []Token, dt *DelimTable) []int {

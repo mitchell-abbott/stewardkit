@@ -222,10 +222,7 @@ func swiftFuncReturnsVoid(tokens []Token, afterParams int, dt *DelimTable) bool 
 				pos++
 				continue
 			}
-			if tk.Value == "where" {
-				return true
-			}
-			return false
+			return tk.Value == "where"
 		}
 		return false
 	}

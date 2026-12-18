@@ -83,10 +83,7 @@ func csIsTestAttrName(name string) bool {
 	if csTestAttrs[name] {
 		return true
 	}
-	if strings.HasSuffix(name, "Attribute") && csTestAttrs[strings.TrimSuffix(name, "Attribute")] {
-		return true
-	}
-	return false
+	return strings.HasSuffix(name, "Attribute") && csTestAttrs[strings.TrimSuffix(name, "Attribute")]
 }
 
 func csAttributeListHasTestAttr(tokens []Token, lbracketIdx, closeAfter int, dt *DelimTable) bool {

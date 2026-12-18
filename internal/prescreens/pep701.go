@@ -353,10 +353,7 @@ func looksLikePEP695TypeAlias(s string, pos int, lastCloseIdx *int) bool {
 		}
 		k = skipSpacesTabs(s, afterBracket)
 	}
-	if k < len(s) && s[k] == '=' && (k+1 >= len(s) || s[k+1] != '=') {
-		return true
-	}
-	return false
+	return k < len(s) && s[k] == '=' && (k+1 >= len(s) || s[k+1] != '=')
 }
 
 // looksLikePEP695GenericDef reports whether s[pos:] (immediately after `def` or `class`)

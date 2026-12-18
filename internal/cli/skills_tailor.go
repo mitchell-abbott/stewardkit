@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -78,26 +79,11 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 				return a.emitError("skills tailor-brief", err, asJSON)
 			}
 
-			repo, err := config.FindRepoRoot(repoFlag)
+			tailorCtx, err := loadTailorRepoContext(cmd.Context(), repoFlag, homeFlag)
 			if err != nil {
 				return a.emitError("skills tailor-brief", err, asJSON)
 			}
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
-			}
-			cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
-			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
-			}
-			if cfg.Mode == config.ModeExcluded {
-				return a.emitError("skills tailor-brief", &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}, asJSON)
-			}
-
-			pkt, err := skills.InspectRepoContext(cmd.Context(), repo, cfg, skills.TailorContextOptions{})
-			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
-			}
+			homeDir, cfg, pkt := tailorCtx.homeDir, tailorCtx.cfg, tailorCtx.pkt
 
 			storeOpts := skills.TailorStoreOptions{
 				RepoRoot:         pkt.RepoRoot,
@@ -454,25 +440,11 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 	)
 
 	runList := func(cmd *cobra.Command, _ []string) error {
-		repo, err := config.FindRepoRoot(repoFlag)
+		tailorCtx, err := loadTailorRepoContext(cmd.Context(), repoFlag, homeFlag)
 		if err != nil {
 			return a.emitError("skills cache list", err, asJSON)
 		}
-		homeDir, err := resolveHomeFlag(homeFlag)
-		if err != nil {
-			return a.emitError("skills cache list", err, asJSON)
-		}
-		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
-		if err != nil {
-			return a.emitError("skills cache list", err, asJSON)
-		}
-		if cfg.Mode == config.ModeExcluded {
-			return a.emitError("skills cache list", &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}, asJSON)
-		}
-		pkt, err := skills.InspectRepoContext(cmd.Context(), repo, cfg, skills.TailorContextOptions{})
-		if err != nil {
-			return a.emitError("skills cache list", err, asJSON)
-		}
+		homeDir, cfg, pkt := tailorCtx.homeDir, tailorCtx.cfg, tailorCtx.pkt
 		storeOpts := skills.TailorStoreOptions{
 			RepoRoot:         pkt.RepoRoot,
 			Config:           cfg,
@@ -562,25 +534,11 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 	}
 
 	runPrune := func(cmd *cobra.Command, _ []string) error {
-		repo, err := config.FindRepoRoot(repoFlag)
+		tailorCtx, err := loadTailorRepoContext(cmd.Context(), repoFlag, homeFlag)
 		if err != nil {
 			return a.emitError("skills cache prune", err, asJSON)
 		}
-		homeDir, err := resolveHomeFlag(homeFlag)
-		if err != nil {
-			return a.emitError("skills cache prune", err, asJSON)
-		}
-		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
-		if err != nil {
-			return a.emitError("skills cache prune", err, asJSON)
-		}
-		if cfg.Mode == config.ModeExcluded {
-			return a.emitError("skills cache prune", &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}, asJSON)
-		}
-		pkt, err := skills.InspectRepoContext(cmd.Context(), repo, cfg, skills.TailorContextOptions{})
-		if err != nil {
-			return a.emitError("skills cache prune", err, asJSON)
-		}
+		homeDir, cfg, pkt := tailorCtx.homeDir, tailorCtx.cfg, tailorCtx.pkt
 		storeOpts := skills.TailorStoreOptions{
 			RepoRoot:         pkt.RepoRoot,
 			Config:           cfg,
@@ -713,6 +671,39 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 
 	cacheCmd.AddCommand(listCmd, pruneCmd, clearCmd)
 	return cacheCmd
+}
+
+type tailorRepoContext struct {
+	homeDir string
+	cfg     *config.Config
+	pkt     *skills.RepoContextPacket
+}
+
+func loadTailorRepoContext(ctx context.Context, repoFlag, homeFlag string) (*tailorRepoContext, error) {
+	repo, err := config.FindRepoRoot(repoFlag)
+	if err != nil {
+		return nil, err
+	}
+	homeDir, err := resolveHomeFlag(homeFlag)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: homeDir})
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return nil, &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}
+	}
+	pkt, err := skills.InspectRepoContext(ctx, repo, cfg, skills.TailorContextOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return &tailorRepoContext{
+		homeDir: homeDir,
+		cfg:     cfg,
+		pkt:     pkt,
+	}, nil
 }
 
 func mergeUniqueStrings(groups ...[]string) []string {

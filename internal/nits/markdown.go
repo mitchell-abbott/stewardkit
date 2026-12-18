@@ -613,23 +613,6 @@ func categoryTitle(category string) string {
 // Containment & symlink-safe directory creation helpers (shared with findings)
 // ---------------------------------------------------------------------------
 
-func splitRawPathSegments(p string) []string {
-	var parts []string
-	start := 0
-	for i := 0; i < len(p); i++ {
-		if p[i] == '/' || p[i] == '\\' {
-			if i > start {
-				parts = append(parts, p[start:i])
-			}
-			start = i + 1
-		}
-	}
-	if start < len(p) {
-		parts = append(parts, p[start:])
-	}
-	return parts
-}
-
 func splitAnchorAndRawParts(p string) (string, []string) {
 	vol := filepath.VolumeName(p)
 	rest := p[len(vol):]
@@ -648,7 +631,7 @@ func splitAnchorAndRawParts(p string) (string, []string) {
 	} else if hasRoot {
 		anchor = string(os.PathSeparator)
 	}
-	return anchor, splitRawPathSegments(rest)
+	return anchor, fsutil.SplitRawSegments(rest)
 }
 
 func equalPathSeg(a, b string) bool {
@@ -833,7 +816,7 @@ func AssertContainedMaybeUncreated(target, container, anchor string) (string, er
 	}
 	var targetRel []string
 	if !fsutil.IsAnchoredPath(target) && !fsutil.IsAnchoredPath(rawTarget) {
-		targetRel = splitRawPathSegments(rawTarget)
+		targetRel = fsutil.SplitRawSegments(rawTarget)
 	} else {
 		var matched bool
 		targetRel, matched = relativePartsLexical(rawTarget, walkedContainer, rawContainer)
@@ -903,7 +886,7 @@ func MkdirContainedNoSymlinks(directory, anchor string) (string, error) {
 	}
 	var relParts []string
 	if !fsutil.IsAnchoredPath(directory) && !fsutil.IsAnchoredPath(rawDir) {
-		relParts = splitRawPathSegments(rawDir)
+		relParts = fsutil.SplitRawSegments(rawDir)
 	} else {
 		rawAnchorAbs, _ := filepath.Abs(rawAnchor)
 		var ok bool

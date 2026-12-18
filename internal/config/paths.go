@@ -40,32 +40,13 @@ func ExpandUser(p string) (string, error) {
 			return "", err
 		}
 		rest := p[2:]
-		parts := splitPathSeparators(rest)
+		parts := fsutil.SplitRawSegments(rest)
 		if len(parts) == 0 {
 			return home, nil
 		}
-		return joinPreservingRawSegments(home, parts), nil
+		return fsutil.JoinPreservingRawSegments(home, parts), nil
 	}
 	return p, nil
-}
-
-func joinPreservingRawSegments(base string, parts []string) string {
-	if len(parts) == 0 {
-		return base
-	}
-	sep := string(os.PathSeparator)
-	tail := strings.Join(parts, sep)
-	if base == "" {
-		return tail
-	}
-	if strings.HasSuffix(base, "/") || strings.HasSuffix(base, `\`) {
-		trimmed := strings.TrimRight(base, `/\`)
-		if trimmed == "" {
-			return sep + tail
-		}
-		return trimmed + sep + tail
-	}
-	return base + sep + tail
 }
 
 // RawParentDir returns the parent directory of raw without lexically collapsing
@@ -73,57 +54,6 @@ func joinPreservingRawSegments(base string, parts []string) string {
 // Windows drive-relative prefixes ("C:file.toml" -> "C:").
 func RawParentDir(raw string) string {
 	return fsutil.RawParentDir(raw)
-}
-
-func rawParentDir(raw string) string {
-	return fsutil.RawParentDir(raw)
-}
-
-func splitPathSeparators(s string) []string {
-	var parts []string
-	start := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '/' || s[i] == '\\' {
-			if i > start {
-				parts = append(parts, s[start:i])
-			}
-			start = i + 1
-		}
-	}
-	if start < len(s) {
-		parts = append(parts, s[start:])
-	}
-	return parts
-}
-
-func isASCIIAlpha(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-}
-
-// isTrulyAbsoluteEnvPath reports whether val is a truly absolute POSIX or Windows path.
-// Rejects relative paths, Windows drive-relative paths ("C:rel"), and root-relative ("\rel").
-func isTrulyAbsoluteEnvPath(val string) bool {
-	if val == "" || strings.ContainsRune(val, 0) {
-		return false
-	}
-	// POSIX absolute path.
-	if strings.HasPrefix(val, "/") {
-		return true
-	}
-	// Windows drive-letter absolute path: C:\... or C:/...
-	if len(val) >= 3 && isASCIIAlpha(val[0]) && val[1] == ':' && (val[2] == '\\' || val[2] == '/') {
-		return true
-	}
-	// Windows UNC path: \\server\share...
-	if strings.HasPrefix(val, `\\`) {
-		rest := val[2:]
-		if rest == "" || rest[0] == '\\' || rest[0] == '/' {
-			return false
-		}
-		parts := splitPathSeparators(rest)
-		return len(parts) >= 2 && parts[0] != "" && parts[1] != ""
-	}
-	return false
 }
 
 // IsValidExcludePath reports whether entry is "~", "~/...", "~\\...", or a truly
@@ -135,7 +65,7 @@ func IsValidExcludePath(entry string) bool {
 	if entry == "~" || strings.HasPrefix(entry, "~/") || strings.HasPrefix(entry, `~\`) {
 		return true
 	}
-	return isTrulyAbsoluteEnvPath(entry)
+	return fsutil.IsTrulyAbsoluteEnvPath(entry)
 }
 
 func isWindowsPlatform(plat string) bool {
@@ -222,12 +152,12 @@ func UserConfigPath(opts ResolveOptions) (string, error) {
 	}
 	if isWindowsPlatform(plat) {
 		appdata := strings.TrimSpace(lookupEnv("APPDATA"))
-		useAppData := isTrulyAbsoluteEnvPath(appdata)
+		useAppData := fsutil.IsTrulyAbsoluteEnvPath(appdata)
 		if useAppData && opts.Env == nil && customHome && !isContainedInHome(appdata, homePath) {
 			useAppData = false
 		}
 		if useAppData {
-			return joinPreservingRawSegments(appdata, []string{"stewardkit", UserConfigFilename}), nil
+			return fsutil.JoinPreservingRawSegments(appdata, []string{"stewardkit", UserConfigFilename}), nil
 		}
 		return filepath.Join(homePath, "AppData", "Roaming", "stewardkit", UserConfigFilename), nil
 	}
@@ -238,7 +168,7 @@ func UserConfigPath(opts ResolveOptions) (string, error) {
 		useXDG = false
 	}
 	if useXDG {
-		return joinPreservingRawSegments(xdg, []string{"stewardkit", UserConfigFilename}), nil
+		return fsutil.JoinPreservingRawSegments(xdg, []string{"stewardkit", UserConfigFilename}), nil
 	}
 	return filepath.Join(homePath, ".config", "stewardkit", UserConfigFilename), nil
 }
@@ -252,7 +182,7 @@ func ExternalStateBase(opts ResolveOptions) (string, error) {
 	}
 	if isWindowsPlatform(plat) {
 		localAppData := strings.TrimSpace(lookupEnv("LOCALAPPDATA"))
-		useLocal := isTrulyAbsoluteEnvPath(localAppData)
+		useLocal := fsutil.IsTrulyAbsoluteEnvPath(localAppData)
 		if useLocal && opts.Env == nil && customHome && !isContainedInHome(localAppData, homePath) {
 			useLocal = false
 		}
@@ -299,7 +229,7 @@ func ExternalStateDir(repoRoot string, opts ResolveOptions) (string, error) {
 	if sanitized == "" {
 		sanitized = "repo"
 	}
-	return joinPreservingRawSegments(stateBase, []string{"stewardkit", "repos", sanitized + "-" + digest}), nil
+	return fsutil.JoinPreservingRawSegments(stateBase, []string{"stewardkit", "repos", sanitized + "-" + digest}), nil
 }
 
 func expandExcludeEntry(entry, homeDir string) (string, bool) {
@@ -335,13 +265,13 @@ func expandExcludeEntry(entry, homeDir string) (string, bool) {
 			}
 			base = h
 		}
-		parts := splitPathSeparators(entry[2:])
+		parts := fsutil.SplitRawSegments(entry[2:])
 		if len(parts) == 0 {
 			return base, true
 		}
-		return joinPreservingRawSegments(base, parts), true
+		return fsutil.JoinPreservingRawSegments(base, parts), true
 	}
-	if isTrulyAbsoluteEnvPath(entry) {
+	if fsutil.IsTrulyAbsoluteEnvPath(entry) {
 		return entry, true
 	}
 	return "", false
@@ -404,7 +334,7 @@ func FindRepoRoot(start string) (string, error) {
 	case lerr == nil && linfo.Mode()&os.ModeSymlink != 0:
 		base := filepath.Base(raw)
 		if base == ConfigFilename || base == LocalConfigFilename {
-			return fsutil.ResolveDirStrictCycles(rawParentDir(raw))
+			return fsutil.ResolveDirStrictCycles(fsutil.RawParentDir(raw))
 		}
 		sinfo, serr := os.Stat(raw)
 		if serr != nil {
@@ -414,7 +344,7 @@ func FindRepoRoot(start string) (string, error) {
 		if sinfo.IsDir() {
 			startDir, err = fsutil.ResolveDirStrictCycles(raw)
 		} else {
-			startDir, err = fsutil.ResolveDirStrictCycles(rawParentDir(raw))
+			startDir, err = fsutil.ResolveDirStrictCycles(fsutil.RawParentDir(raw))
 		}
 		if err != nil {
 			return "", err
@@ -425,7 +355,7 @@ func FindRepoRoot(start string) (string, error) {
 		}
 		return "", wrapConfigError(lerr, "unable to inspect path %s: %v", start, lerr)
 	case !linfo.IsDir():
-		startDir, err = fsutil.ResolveDirStrictCycles(rawParentDir(raw))
+		startDir, err = fsutil.ResolveDirStrictCycles(fsutil.RawParentDir(raw))
 		if err != nil {
 			return "", err
 		}
@@ -485,7 +415,7 @@ func ConfigPathFor(pathOrRepo string) string {
 	if isExplicitTOMLPath(expanded) {
 		return expanded
 	}
-	return joinPreservingRawSegments(expanded, []string{ConfigFilename})
+	return fsutil.JoinPreservingRawSegments(expanded, []string{ConfigFilename})
 }
 
 // LocalConfigPathFor resolves a repo directory or explicit config path to its sibling .stewardkit.local.toml.
@@ -498,9 +428,9 @@ func LocalConfigPathFor(pathOrRepo string) string {
 		return expanded
 	}
 	if isExplicitTOMLPath(expanded) {
-		return joinPreservingRawSegments(rawParentDir(expanded), []string{LocalConfigFilename})
+		return fsutil.JoinPreservingRawSegments(fsutil.RawParentDir(expanded), []string{LocalConfigFilename})
 	}
-	return joinPreservingRawSegments(expanded, []string{LocalConfigFilename})
+	return fsutil.JoinPreservingRawSegments(expanded, []string{LocalConfigFilename})
 }
 
 // DetectGitContext checks whether repoRoot is inside a git work tree and infers its default branch.

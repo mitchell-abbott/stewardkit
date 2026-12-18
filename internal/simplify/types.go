@@ -7,21 +7,8 @@
 package simplify
 
 import (
-	"bytes"
-	"encoding/json"
-
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
-
-func marshalJSONNoEscape(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
-}
 
 // Supported --simplify analysis scope kinds.
 const (
@@ -104,7 +91,7 @@ func (h ComplexityHotspot) MarshalJSON() ([]byte, error) {
 	out.Symbol = prescreens.RedactSecretsInText(out.Symbol)
 	out.Reason = prescreens.RedactSecretsInText(out.Reason)
 	out.Snippet = prescreens.RedactSecretsInText(out.Snippet)
-	return marshalJSONNoEscape(out)
+	return prescreens.MarshalJSONNoEscape(out)
 }
 
 // UnusedHelperCandidate reports an unexported/private free helper function with <= 1 repo-wide reference.
@@ -125,7 +112,7 @@ func (u UnusedHelperCandidate) MarshalJSON() ([]byte, error) {
 	out.Symbol = prescreens.RedactSecretsInText(out.Symbol)
 	out.Snippet = prescreens.RedactSecretsInText(out.Snippet)
 	out.Note = prescreens.RedactSecretsInText(out.Note)
-	return marshalJSONNoEscape(out)
+	return prescreens.MarshalJSONNoEscape(out)
 }
 
 // RedundancyPattern reports a deterministic trivial redundancy pattern in source code.
@@ -145,7 +132,7 @@ func (p RedundancyPattern) MarshalJSON() ([]byte, error) {
 	out.Path = prescreens.RedactSecretsInText(out.Path)
 	out.Summary = prescreens.RedactSecretsInText(out.Summary)
 	out.Snippet = prescreens.RedactSecretsInText(out.Snippet)
-	return marshalJSONNoEscape(out)
+	return prescreens.MarshalJSONNoEscape(out)
 }
 
 // SimplifyReport holds deterministic, bounded, redacted results from all 4 Tier 2 detectors.
@@ -169,8 +156,8 @@ type SimplifyReport struct {
 func (r SimplifyReport) RedactedCopy() SimplifyReport {
 	out := SimplifyReport{
 		ScopeKind:              prescreens.RedactSecretsInText(r.ScopeKind),
-		ScopePaths:             redactStrings(r.ScopePaths),
-		ScannedFiles:           redactStrings(r.ScannedFiles),
+		ScopePaths:             prescreens.RedactStringSlice(r.ScopePaths),
+		ScannedFiles:           prescreens.RedactStringSlice(r.ScannedFiles),
 		ScannedFileCount:       r.ScannedFileCount,
 		TotalRepoFilesScanned:  r.TotalRepoFilesScanned,
 		Truncated:              r.Truncated,
@@ -216,7 +203,7 @@ func (r SimplifyReport) RedactedCopy() SimplifyReport {
 // secret redaction across every Path, Symbol, Summary, Snippet, Reason, and Note.
 func (r SimplifyReport) MarshalJSON() ([]byte, error) {
 	type alias SimplifyReport
-	return marshalJSONNoEscape(alias(r.RedactedCopy()))
+	return prescreens.MarshalJSONNoEscape(alias(r.RedactedCopy()))
 }
 
 // TotalCandidates returns the combined count across all 4 deterministic detectors.
@@ -233,13 +220,5 @@ func (r *SimplifyReport) TotalCandidates() int {
 func nonNilStrings(src []string) []string {
 	out := make([]string, len(src))
 	copy(out, src)
-	return out
-}
-
-func redactStrings(src []string) []string {
-	out := make([]string, len(src))
-	for i, s := range src {
-		out[i] = prescreens.RedactSecretsInText(s)
-	}
 	return out
 }

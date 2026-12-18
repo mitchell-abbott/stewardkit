@@ -1,9 +1,7 @@
 package skills
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -43,16 +41,6 @@ type SyncMetadataResult struct {
 	Warnings       []string          `json:"warnings"`
 }
 
-func marshalSkillsJSONNoEscape(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
-}
-
 // RedactedCopy returns a deep-copied SyncMetadataResult with guaranteed non-nil
 // slices and mandatory defense-in-depth secret redaction applied to RepoRoot,
 // UpdatedFiles, UnchangedFiles, Warnings, and Fingerprint.StewardKitVersion.
@@ -65,19 +53,6 @@ func (r *SyncMetadataResult) RedactedCopy() SyncMetadataResult {
 		}
 	}
 
-	updatedOut := make([]string, len(r.UpdatedFiles))
-	for i, f := range r.UpdatedFiles {
-		updatedOut[i] = prescreens.RedactSecretsInText(f)
-	}
-	unchangedOut := make([]string, len(r.UnchangedFiles))
-	for i, f := range r.UnchangedFiles {
-		unchangedOut[i] = prescreens.RedactSecretsInText(f)
-	}
-	warningsOut := make([]string, len(r.Warnings))
-	for i, w := range r.Warnings {
-		warningsOut[i] = prescreens.RedactSecretsInText(w)
-	}
-
 	fp := r.Fingerprint
 	fp.StewardKitVersion = prescreens.RedactSecretsInText(fp.StewardKitVersion)
 
@@ -86,9 +61,9 @@ func (r *SyncMetadataResult) RedactedCopy() SyncMetadataResult {
 		RepoRoot:       prescreens.RedactSecretsInText(r.RepoRoot),
 		DryRun:         r.DryRun,
 		Fingerprint:    fp,
-		UpdatedFiles:   updatedOut,
-		UnchangedFiles: unchangedOut,
-		Warnings:       warningsOut,
+		UpdatedFiles:   prescreens.RedactStringSlice(r.UpdatedFiles),
+		UnchangedFiles: prescreens.RedactStringSlice(r.UnchangedFiles),
+		Warnings:       prescreens.RedactStringSlice(r.Warnings),
 	}
 }
 
@@ -96,7 +71,7 @@ func (r *SyncMetadataResult) RedactedCopy() SyncMetadataResult {
 // json.Marshal callers get non-nil slices and full secret redaction parity.
 func (r SyncMetadataResult) MarshalJSON() ([]byte, error) {
 	type syncMetadataResultAlias SyncMetadataResult
-	return marshalSkillsJSONNoEscape(syncMetadataResultAlias(r.RedactedCopy()))
+	return prescreens.MarshalJSONNoEscape(syncMetadataResultAlias(r.RedactedCopy()))
 }
 
 // syncWriteFileAtomicInRoot is an internal seam so unit tests can deterministically
@@ -116,14 +91,6 @@ type rawTextLine struct {
 	eol   string
 	start int
 	end   int
-}
-
-func redactSkillsText(s string) string {
-	return prescreens.RedactSecretsInText(s)
-}
-
-func redactSyncText(s string) string {
-	return redactSkillsText(s)
 }
 
 func scanRawLine(s string, pos int) rawTextLine {
@@ -153,7 +120,7 @@ type splitFrontmatterRaw struct {
 }
 
 func splitRawFrontmatterStrict(relPath, content string) (*splitFrontmatterRaw, error) {
-	safeRel := redactSyncText(relPath)
+	safeRel := prescreens.RedactSecretsInText(relPath)
 	bom := ""
 	rest := content
 	if strings.HasPrefix(rest, "\ufeff") {
@@ -202,7 +169,7 @@ func splitRawFrontmatterStrict(relPath, content string) (*splitFrontmatterRaw, e
 // preserving generated_at, all other frontmatter keys/comments, original line
 // endings (LF/CRLF), and the Markdown body verbatim.
 func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerprint) (string, bool, error) {
-	safeRel := redactSyncText(relPath)
+	safeRel := prescreens.RedactSecretsInText(relPath)
 	split, err := splitRawFrontmatterStrict(relPath, rawContent)
 	if err != nil {
 		return "", false, err
@@ -244,7 +211,7 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 				return "", false, newSkillsError(
 					"specialist %q frontmatter key %q must not use multiline continuation (line %d)",
 					safeRel,
-					redactSyncText(sanitizeFact(prevKey)),
+					prescreens.RedactSecretsInText(sanitizeFact(prevKey)),
 					lineNo,
 				)
 			}
@@ -286,15 +253,15 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 			return "", false, newSkillsError(
 				"specialist %q frontmatter key %q must use canonical lowercase %q (line %d)",
 				safeRel,
-				redactSyncText(sanitizeFact(rawKey)),
-				redactSyncText(lowerKey),
+				prescreens.RedactSecretsInText(sanitizeFact(rawKey)),
+				prescreens.RedactSecretsInText(lowerKey),
 				lineNo,
 			)
 		}
 
 		counts[lowerKey]++
 		if counts[lowerKey] > 1 {
-			return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (line %d)", safeRel, redactSyncText(lowerKey), lineNo)
+			return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (line %d)", safeRel, prescreens.RedactSecretsInText(lowerKey), lineNo)
 		}
 
 		newLineText := lowerKey + ": " + quoteYAMLString(targetVal)
@@ -310,11 +277,11 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 	for _, reqKey := range []string{"stewardkit_version", "stack_manifest_hash", "rules_hash"} {
 		switch counts[reqKey] {
 		case 0:
-			return "", false, newSkillsError("specialist %q is missing required frontmatter key %q", safeRel, redactSyncText(reqKey))
+			return "", false, newSkillsError("specialist %q is missing required frontmatter key %q", safeRel, prescreens.RedactSecretsInText(reqKey))
 		case 1:
 			// ok
 		default:
-			return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (%d occurrences)", safeRel, redactSyncText(reqKey), counts[reqKey])
+			return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (%d occurrences)", safeRel, prescreens.RedactSecretsInText(reqKey), counts[reqKey])
 		}
 	}
 
@@ -335,7 +302,7 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 	// Hard internal assertions: Markdown body and generated_at MUST remain identical byte-for-byte.
 	newSplit, reErr := splitRawFrontmatterStrict(relPath, newContent)
 	if reErr != nil {
-		return "", false, wrapSkillsError(reErr, "internal invariant failure re-splitting synced frontmatter for %q: %v", safeRel, redactSyncText(reErr.Error()))
+		return "", false, wrapSkillsError(reErr, "internal invariant failure re-splitting synced frontmatter for %q: %v", safeRel, prescreens.RedactSecretsInText(reErr.Error()))
 	}
 	if newSplit.body != split.body {
 		return "", false, newSkillsError("internal invariant failure: Markdown body changed while syncing frontmatter for %q", safeRel)
@@ -387,21 +354,21 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 	}
 	expandedRepo, err := config.ExpandUser(trimmedRoot)
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to expand repository root %q: %s", redactSyncText(opts.RepoRoot), redactSyncText(err.Error()))
+		return nil, wrapSkillsError(err, "unable to expand repository root %q: %s", prescreens.RedactSecretsInText(opts.RepoRoot), prescreens.RedactSecretsInText(err.Error()))
 	}
 	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to resolve repository directory %q: %s", redactSyncText(opts.RepoRoot), redactSyncText(err.Error()))
+		return nil, wrapSkillsError(err, "unable to resolve repository directory %q: %s", prescreens.RedactSecretsInText(opts.RepoRoot), prescreens.RedactSecretsInText(err.Error()))
 	}
 	repoInfo, statErr := os.Stat(resolvedRepo)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, newSkillsError("repository directory does not exist: %q", redactSyncText(opts.RepoRoot))
+			return nil, newSkillsError("repository directory does not exist: %q", prescreens.RedactSecretsInText(opts.RepoRoot))
 		}
-		return nil, wrapSkillsError(statErr, "unable to inspect repository directory %q: %s", redactSyncText(opts.RepoRoot), redactSyncText(statErr.Error()))
+		return nil, wrapSkillsError(statErr, "unable to inspect repository directory %q: %s", prescreens.RedactSecretsInText(opts.RepoRoot), prescreens.RedactSecretsInText(statErr.Error()))
 	}
 	if !repoInfo.IsDir() {
-		return nil, newSkillsError("repository path is not a directory: %q", redactSyncText(resolvedRepo))
+		return nil, newSkillsError("repository path is not a directory: %q", prescreens.RedactSecretsInText(resolvedRepo))
 	}
 
 	cfg, err := config.Load(ctx, resolvedRepo, config.LoadOptions{
@@ -422,22 +389,16 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 	if storage != string(TailoredStorageRepo) {
 		return nil, newSkillsError(
 			"skills sync-metadata requires [stewardkit.specialists].storage = \"repo\" (current storage: %q)",
-			redactSyncText(sanitizeFact(cfg.Specialists.Storage)),
+			prescreens.RedactSecretsInText(sanitizeFact(cfg.Specialists.Storage)),
 		)
 	}
 
-	repoDir := cfg.Specialists.RepoDir
-	if strings.TrimSpace(repoDir) == "" {
-		repoDir = config.DefaultSpecialistsRepoDir
+	cleanedRepoDir, err := validateRepoSpecialistsRelDir(cfg.Specialists.RepoDir)
+	if err != nil {
+		return nil, err
 	}
-	specCheck := config.DefaultSpecialistsConfig()
-	specCheck.RepoDir = repoDir
-	if err := specCheck.Validate(); err != nil {
-		return nil, wrapSkillsError(err, "invalid specialists.repo_dir: %s", redactSyncText(err.Error()))
-	}
-	cleanedRepoDir := specCheck.RepoDir
 	if _, err := fsutil.EnsureContained(resolvedRepo, cleanedRepoDir); err != nil {
-		return nil, wrapSkillsError(err, "specialists.repo_dir containment check failed: %s", redactSyncText(err.Error()))
+		return nil, wrapSkillsError(err, "specialists.repo_dir containment check failed: %s", prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	pkt, err := InspectRepoContext(ctx, resolvedRepo, cfg, TailorContextOptions{
@@ -460,14 +421,9 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 		Warnings:       warnings,
 	}
 
-	repoDirSegs := make([]string, 0, 4)
-	for _, seg := range strings.Split(cleanedRepoDir, "/") {
-		if seg != "" && seg != "." {
-			repoDirSegs = append(repoDirSegs, seg)
-		}
-	}
+	repoDirSegs := splitCleanRelSegments(cleanedRepoDir)
 	if len(repoDirSegs) == 0 {
-		return nil, newSkillsError("invalid specialists.repo_dir %q", redactSyncText(cleanedRepoDir))
+		return nil, newSkillsError("invalid specialists.repo_dir %q", prescreens.RedactSecretsInText(cleanedRepoDir))
 	}
 
 	specRoot, _, err := openVerifiedSegmentsInRoot(resolvedRepo, repoDirSegs)
@@ -475,11 +431,11 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 		if errors.Is(err, os.ErrNotExist) {
 			res.Warnings = append(res.Warnings, fmt.Sprintf(
 				"repo specialists directory %q does not exist; nothing to sync",
-				redactSyncText(cleanedRepoDir),
+				prescreens.RedactSecretsInText(cleanedRepoDir),
 			))
 			return res, nil
 		}
-		return nil, wrapSkillsError(err, "unable to open verified repo specialists directory %q: %s", redactSyncText(cleanedRepoDir), redactSyncText(err.Error()))
+		return nil, wrapSkillsError(err, "unable to open verified repo specialists directory %q: %s", prescreens.RedactSecretsInText(cleanedRepoDir), prescreens.RedactSecretsInText(err.Error()))
 	}
 	specRootClosed := false
 	closeSpecRoot := func() {
@@ -493,30 +449,30 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 	// Pin specRoot listing via Stat(".") + Open(".") + Stat() + os.SameFile, bounded to 512 entries.
 	specStat, err := specRoot.Stat(".")
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to stat repo specialists directory %q: %s", redactSyncText(cleanedRepoDir), redactSyncText(err.Error()))
+		return nil, wrapSkillsError(err, "unable to stat repo specialists directory %q: %s", prescreens.RedactSecretsInText(cleanedRepoDir), prescreens.RedactSecretsInText(err.Error()))
 	}
 	dirFile, err := specRoot.Open(".")
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to open repo specialists directory %q: %s", redactSyncText(cleanedRepoDir), redactSyncText(err.Error()))
+		return nil, wrapSkillsError(err, "unable to open repo specialists directory %q: %s", prescreens.RedactSecretsInText(cleanedRepoDir), prescreens.RedactSecretsInText(err.Error()))
 	}
 	dirStat, statDirErr := dirFile.Stat()
 	if statDirErr != nil {
 		_ = dirFile.Close()
-		return nil, wrapSkillsError(statDirErr, "unable to stat repo specialists directory %q: %s", redactSyncText(cleanedRepoDir), redactSyncText(statDirErr.Error()))
+		return nil, wrapSkillsError(statDirErr, "unable to stat repo specialists directory %q: %s", prescreens.RedactSecretsInText(cleanedRepoDir), prescreens.RedactSecretsInText(statDirErr.Error()))
 	}
 	if fsutil.IsInfoSymlinkOrJunction(dirStat) || !dirStat.IsDir() || !os.SameFile(specStat, dirStat) {
 		_ = dirFile.Close()
-		return nil, wrapSkillsError(fsutil.ErrSymlinkOrJunction, "repo specialists directory %q resolved through symlink or changed during open", redactSyncText(cleanedRepoDir))
+		return nil, wrapSkillsError(fsutil.ErrSymlinkOrJunction, "repo specialists directory %q resolved through symlink or changed during open", prescreens.RedactSecretsInText(cleanedRepoDir))
 	}
 	entries, readErr := dirFile.ReadDir(maxStoreDirEntries + 1)
 	_ = dirFile.Close()
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return nil, wrapSkillsError(readErr, "unable to list repo specialists directory %q: %s", redactSyncText(cleanedRepoDir), redactSyncText(readErr.Error()))
+		return nil, wrapSkillsError(readErr, "unable to list repo specialists directory %q: %s", prescreens.RedactSecretsInText(cleanedRepoDir), prescreens.RedactSecretsInText(readErr.Error()))
 	}
 	if len(entries) > maxStoreDirEntries {
 		return nil, newSkillsError(
 			"repo specialists directory %q exceeds maximum %d entries",
-			redactSyncText(cleanedRepoDir),
+			prescreens.RedactSecretsInText(cleanedRepoDir),
 			maxStoreDirEntries,
 		)
 	}
@@ -534,66 +490,66 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 		relDomain := path.Join(cleanedRepoDir, name)
 		dInfo, dErr := specRoot.Lstat(name)
 		if dErr != nil {
-			return syncPlanItem{}, wrapSkillsError(dErr, "unable to inspect specialist entry %q: %s", redactSyncText(relDomain), redactSyncText(dErr.Error()))
+			return syncPlanItem{}, wrapSkillsError(dErr, "unable to inspect specialist entry %q: %s", prescreens.RedactSecretsInText(relDomain), prescreens.RedactSecretsInText(dErr.Error()))
 		}
 		if fsutil.IsInfoSymlinkOrJunction(dInfo) {
-			return syncPlanItem{}, wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing symlink or junction entry %q in repo specialists directory", redactSyncText(relDomain))
+			return syncPlanItem{}, wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing symlink or junction entry %q in repo specialists directory", prescreens.RedactSecretsInText(relDomain))
 		}
 		if !dInfo.IsDir() {
-			return syncPlanItem{}, newSkillsError("refusing non-directory entry %q in repo specialists directory", redactSyncText(relDomain))
+			return syncPlanItem{}, newSkillsError("refusing non-directory entry %q in repo specialists directory", prescreens.RedactSecretsInText(relDomain))
 		}
 		slug, slugErr := ValidateDomainSlug(name)
 		if slugErr != nil {
-			return syncPlanItem{}, wrapSkillsError(slugErr, "invalid specialist domain directory %q: %s", redactSyncText(relDomain), redactSyncText(slugErr.Error()))
+			return syncPlanItem{}, wrapSkillsError(slugErr, "invalid specialist domain directory %q: %s", prescreens.RedactSecretsInText(relDomain), prescreens.RedactSecretsInText(slugErr.Error()))
 		}
 		if slug != name {
 			return syncPlanItem{}, newSkillsError(
 				"invalid specialist domain directory %q: directory name must match canonical slug %q without surrounding whitespace",
-				redactSyncText(relDomain),
-				redactSyncText(slug),
+				prescreens.RedactSecretsInText(relDomain),
+				prescreens.RedactSecretsInText(slug),
 			)
 		}
 
 		domRoot, domErr := specRoot.OpenRoot(name)
 		if domErr != nil {
-			return syncPlanItem{}, wrapSkillsError(domErr, "unable to open specialist directory %q: %s", redactSyncText(relDomain), redactSyncText(domErr.Error()))
+			return syncPlanItem{}, wrapSkillsError(domErr, "unable to open specialist directory %q: %s", prescreens.RedactSecretsInText(relDomain), prescreens.RedactSecretsInText(domErr.Error()))
 		}
 		defer domRoot.Close()
 
 		domStat, domStatErr := domRoot.Stat(".")
 		if domStatErr != nil {
-			return syncPlanItem{}, wrapSkillsError(domStatErr, "unable to stat specialist directory %q: %s", redactSyncText(relDomain), redactSyncText(domStatErr.Error()))
+			return syncPlanItem{}, wrapSkillsError(domStatErr, "unable to stat specialist directory %q: %s", prescreens.RedactSecretsInText(relDomain), prescreens.RedactSecretsInText(domStatErr.Error()))
 		}
 		if fsutil.IsInfoSymlinkOrJunction(domStat) || !domStat.IsDir() || !os.SameFile(dInfo, domStat) {
-			return syncPlanItem{}, wrapSkillsError(fsutil.ErrSymlinkOrJunction, "specialist directory %q resolved through symlink or changed during open", redactSyncText(relDomain))
+			return syncPlanItem{}, wrapSkillsError(fsutil.ErrSymlinkOrJunction, "specialist directory %q resolved through symlink or changed during open", prescreens.RedactSecretsInText(relDomain))
 		}
 
 		relSkill := path.Join(cleanedRepoDir, slug, "SKILL.md")
 		fInfo, fErr := domRoot.Lstat("SKILL.md")
 		if fErr != nil {
 			if errors.Is(fErr, os.ErrNotExist) {
-				return syncPlanItem{}, newSkillsError("missing SKILL.md in specialist directory %q", redactSyncText(relDomain))
+				return syncPlanItem{}, newSkillsError("missing SKILL.md in specialist directory %q", prescreens.RedactSecretsInText(relDomain))
 			}
-			return syncPlanItem{}, wrapSkillsError(fErr, "unable to inspect specialist file %q: %s", redactSyncText(relSkill), redactSyncText(fErr.Error()))
+			return syncPlanItem{}, wrapSkillsError(fErr, "unable to inspect specialist file %q: %s", prescreens.RedactSecretsInText(relSkill), prescreens.RedactSecretsInText(fErr.Error()))
 		}
 		if fsutil.IsInfoSymlinkOrJunction(fInfo) {
-			return syncPlanItem{}, wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing symlink or junction specialist file %q", redactSyncText(relSkill))
+			return syncPlanItem{}, wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing symlink or junction specialist file %q", prescreens.RedactSecretsInText(relSkill))
 		}
 		if !fInfo.Mode().IsRegular() {
-			return syncPlanItem{}, wrapSkillsError(fsutil.ErrNotRegularFile, "refusing non-regular specialist file %q", redactSyncText(relSkill))
+			return syncPlanItem{}, wrapSkillsError(fsutil.ErrNotRegularFile, "refusing non-regular specialist file %q", prescreens.RedactSecretsInText(relSkill))
 		}
 		if fInfo.Size() > MaxSkillReadBytes {
 			return syncPlanItem{}, wrapSkillsError(
 				&fsutil.FileTooLargeError{Path: relSkill, MaxBytes: MaxSkillReadBytes},
 				"specialist file %q exceeds maximum size (%d bytes)",
-				redactSyncText(relSkill),
+				prescreens.RedactSecretsInText(relSkill),
 				MaxSkillReadBytes,
 			)
 		}
 
 		rawText, readSkillErr := fsutil.ReadRegularUTF8InOpenRoot(domRoot, "SKILL.md", relSkill, MaxSkillReadBytes)
 		if readSkillErr != nil {
-			return syncPlanItem{}, wrapSkillsError(readSkillErr, "unable to read specialist file %q: %s", redactSyncText(relSkill), redactSyncText(readSkillErr.Error()))
+			return syncPlanItem{}, wrapSkillsError(readSkillErr, "unable to read specialist file %q: %s", prescreens.RedactSecretsInText(relSkill), prescreens.RedactSecretsInText(readSkillErr.Error()))
 		}
 
 		updatedText, changed, planErr := planFrontmatterMetadataSync(relSkill, rawText, pkt.Fingerprint)
@@ -639,14 +595,14 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 		for i := len(written) - 1; i >= 0; i-- {
 			w := written[i]
 			if rbErr := syncWriteFileAtomicInRoot(resolvedRepo, w.relPath, w.oldBytes, 0); rbErr != nil {
-				rbErrs = append(rbErrs, fmt.Sprintf("%q: %s", redactSyncText(w.relPath), redactSyncText(rbErr.Error())))
+				rbErrs = append(rbErrs, fmt.Sprintf("%q: %s", prescreens.RedactSecretsInText(w.relPath), prescreens.RedactSecretsInText(rbErr.Error())))
 			}
 		}
 		if len(rbErrs) > 0 {
 			return wrapSkillsError(
 				cause,
 				"%s (rollback errors: %s)",
-				redactSyncText(cause.Error()),
+				prescreens.RedactSecretsInText(cause.Error()),
 				strings.Join(rbErrs, "; "),
 			)
 		}
@@ -661,8 +617,8 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 			return nil, rollback(wrapSkillsError(
 				wErr,
 				"failed to write synced specialist %q: %s",
-				redactSyncText(item.relPath),
-				redactSyncText(wErr.Error()),
+				prescreens.RedactSecretsInText(item.relPath),
+				prescreens.RedactSecretsInText(wErr.Error()),
 			))
 		}
 		written = append(written, item)
@@ -676,8 +632,8 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 		return nil, rollback(wrapSkillsError(
 			vErr,
 			"post-write verification failed to open verified repo specialists directory %q: %s",
-			redactSyncText(cleanedRepoDir),
-			redactSyncText(vErr.Error()),
+			prescreens.RedactSecretsInText(cleanedRepoDir),
+			prescreens.RedactSecretsInText(vErr.Error()),
 		))
 	}
 
@@ -688,15 +644,15 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 			return wrapSkillsError(
 				dErr,
 				"post-write verification failed to inspect specialist directory %q: %s",
-				redactSyncText(relDomain),
-				redactSyncText(dErr.Error()),
+				prescreens.RedactSecretsInText(relDomain),
+				prescreens.RedactSecretsInText(dErr.Error()),
 			)
 		}
 		if fsutil.IsInfoSymlinkOrJunction(dInfo) || !dInfo.IsDir() {
 			return wrapSkillsError(
 				fsutil.ErrSymlinkOrJunction,
 				"post-write verification refused symlink or non-directory %q",
-				redactSyncText(relDomain),
+				prescreens.RedactSecretsInText(relDomain),
 			)
 		}
 		domRoot, domErr := verifySpecRoot.OpenRoot(item.domain)
@@ -704,8 +660,8 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 			return wrapSkillsError(
 				domErr,
 				"post-write verification failed to open specialist directory %q: %s",
-				redactSyncText(relDomain),
-				redactSyncText(domErr.Error()),
+				prescreens.RedactSecretsInText(relDomain),
+				prescreens.RedactSecretsInText(domErr.Error()),
 			)
 		}
 		defer domRoot.Close()
@@ -715,15 +671,15 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 			return wrapSkillsError(
 				domStatErr,
 				"post-write verification failed to stat specialist directory %q: %s",
-				redactSyncText(relDomain),
-				redactSyncText(domStatErr.Error()),
+				prescreens.RedactSecretsInText(relDomain),
+				prescreens.RedactSecretsInText(domStatErr.Error()),
 			)
 		}
 		if fsutil.IsInfoSymlinkOrJunction(domStat) || !domStat.IsDir() || !os.SameFile(dInfo, domStat) {
 			return wrapSkillsError(
 				fsutil.ErrSymlinkOrJunction,
 				"post-write verification detected symlink swap on %q",
-				redactSyncText(relDomain),
+				prescreens.RedactSecretsInText(relDomain),
 			)
 		}
 
@@ -732,22 +688,22 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 			return wrapSkillsError(
 				fErr,
 				"post-write verification failed to inspect %q: %s",
-				redactSyncText(item.relPath),
-				redactSyncText(fErr.Error()),
+				prescreens.RedactSecretsInText(item.relPath),
+				prescreens.RedactSecretsInText(fErr.Error()),
 			)
 		}
 		if fsutil.IsInfoSymlinkOrJunction(fInfo) {
 			return wrapSkillsError(
 				fsutil.ErrSymlinkOrJunction,
 				"post-write verification refused symlink or junction %q",
-				redactSyncText(item.relPath),
+				prescreens.RedactSecretsInText(item.relPath),
 			)
 		}
 		if !fInfo.Mode().IsRegular() {
 			return wrapSkillsError(
 				fsutil.ErrNotRegularFile,
 				"post-write verification refused non-regular %q",
-				redactSyncText(item.relPath),
+				prescreens.RedactSecretsInText(item.relPath),
 			)
 		}
 
@@ -756,8 +712,8 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 			return wrapSkillsError(
 				rbErr,
 				"post-write verification failed to read %q: %s",
-				redactSyncText(item.relPath),
-				redactSyncText(rbErr.Error()),
+				prescreens.RedactSecretsInText(item.relPath),
+				prescreens.RedactSecretsInText(rbErr.Error()),
 			)
 		}
 		valRes, valErr := ValidateTailoredSkillContent(ctx, item.relPath, readBack, ValidateTailoredOptions{
@@ -770,8 +726,8 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 			return wrapSkillsError(
 				valErr,
 				"post-write validation error for %q: %s",
-				redactSyncText(item.relPath),
-				redactSyncText(valErr.Error()),
+				prescreens.RedactSecretsInText(item.relPath),
+				prescreens.RedactSecretsInText(valErr.Error()),
 			)
 		}
 		if !valRes.OK {
@@ -781,13 +737,13 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 		case FreshnessStaleVersion, FreshnessStaleFingerprint, FreshnessInvalid:
 			return newSkillsError(
 				"post-write validation reported unexpected freshness %q for %q",
-				redactSyncText(string(valRes.Freshness)),
-				redactSyncText(item.relPath),
+				prescreens.RedactSecretsInText(string(valRes.Freshness)),
+				prescreens.RedactSecretsInText(item.relPath),
 			)
 		case FreshnessStaleTTL:
 			res.Warnings = append(res.Warnings, fmt.Sprintf(
 				"specialist %q exceeds ttl_days (generated_at preserved during metadata-only sync)",
-				redactSyncText(item.relPath),
+				prescreens.RedactSecretsInText(item.relPath),
 			))
 		}
 		return nil
@@ -810,7 +766,7 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 }
 
 func formatSyncValidationError(relPath string, res *TailoredValidationResult) error {
-	safeRel := redactSyncText(relPath)
+	safeRel := prescreens.RedactSecretsInText(relPath)
 	if res == nil || len(res.Errors) == 0 {
 		return newSkillsError("post-write validation failed for synced specialist %q", safeRel)
 	}
@@ -821,7 +777,7 @@ func formatSyncValidationError(relPath string, res *TailoredValidationResult) er
 	parts := make([]string, 0, limit)
 	for i := 0; i < limit; i++ {
 		e := res.Errors[i]
-		parts = append(parts, fmt.Sprintf("[%s] %s", e.Code, redactSyncText(e.Message)))
+		parts = append(parts, fmt.Sprintf("[%s] %s", e.Code, prescreens.RedactSecretsInText(e.Message)))
 	}
 	suffix := ""
 	if len(res.Errors) > limit {

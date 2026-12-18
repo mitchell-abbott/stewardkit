@@ -910,18 +910,18 @@ func TestSimplifySecretRedactionAndNonNilJSON(t *testing.T) {
 	// 3. S3-R1-6: Snippet extraction redacts secrets straddling byte 197 and 3-line PEM keys.
 	t.Run("snippet_straddling_byte_197_and_multiline_pem_redacted", func(t *testing.T) {
 		straddle := strings.Repeat("a", 190) + " " + secret + " end"
-		got := extractRedactedSnippet([]string{straddle}, 1, 1)
+		got := prescreens.ExtractRedactedSnippet([]string{straddle}, 1, 1)
 		if strings.Contains(got, secret) || strings.Contains(got, "A1b2C3d4E5") {
-			t.Fatalf("extractRedactedSnippet leaked token straddling byte 197: %q", got)
+			t.Fatalf("ExtractRedactedSnippet leaked token straddling byte 197: %q", got)
 		}
 		pem := []string{
 			"-----BEGIN " + "RSA PRIVATE KEY-----",
 			"MIIEowIBAAKCAQEAt0pS3cr3tP3mK3yB0dyPayload1234567890",
 			"-----END " + "RSA PRIVATE KEY-----",
 		}
-		gotPEM := extractRedactedSnippet(pem, 1, 3)
+		gotPEM := prescreens.ExtractRedactedSnippet(pem, 1, 3)
 		if strings.Contains(gotPEM, "MIIEowIBAAKCAQEA") || strings.Contains(gotPEM, "t0pS3cr3tP3mK3y") {
-			t.Fatalf("extractRedactedSnippet leaked 3-line PEM material: %q", gotPEM)
+			t.Fatalf("ExtractRedactedSnippet leaked 3-line PEM material: %q", gotPEM)
 		}
 	})
 
@@ -1237,14 +1237,14 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 
 		// 512 KiB line with ~8180 spaces + secret, plus 8180 non-space prefix + secret straddling 8 KiB cutoff.
 		spaced512 := "lead" + strings.Repeat(" ", 8180) + secTok + " " + strings.Repeat("q", 500*1024)
-		gotSpaced := extractRedactedSnippet([]string{spaced512}, 1, 1)
+		gotSpaced := prescreens.ExtractRedactedSnippet([]string{spaced512}, 1, 1)
 		if gotSpaced == "" || strings.Contains(gotSpaced, secTok) || strings.Contains(gotSpaced, "R2b9K8m7P6") {
-			t.Fatalf("extractRedactedSnippet leaked secret on 512 KiB spaced line: %q", gotSpaced)
+			t.Fatalf("ExtractRedactedSnippet leaked secret on 512 KiB spaced line: %q", gotSpaced)
 		}
 		straddle512 := strings.Repeat("a", 8180) + " " + secTok + " " + strings.Repeat("b", 500*1024)
-		gotStraddle := extractRedactedSnippet([]string{straddle512}, 1, 1)
+		gotStraddle := prescreens.ExtractRedactedSnippet([]string{straddle512}, 1, 1)
 		if gotStraddle == "" || strings.Contains(gotStraddle, secTok) || strings.Contains(gotStraddle, "R2b9K8m7P6") || strings.Contains(gotStraddle, "ghp_") {
-			t.Fatalf("extractRedactedSnippet leaked partial secret straddling 8 KiB boundary: %q", gotStraddle)
+			t.Fatalf("ExtractRedactedSnippet leaked partial secret straddling 8 KiB boundary: %q", gotStraddle)
 		}
 	})
 }

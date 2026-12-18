@@ -18,6 +18,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/markers"
 )
 
@@ -807,7 +808,7 @@ func DetectRepoOnboarding(ctx context.Context, repoRoot string, opts Options) (*
 		installedHarnesses = opts.DetectHarnesses(resolveOpts)
 	} else {
 		var hErr error
-		installedHarnesses, hErr = defaultDetectInstalledHarnesses(resolveOpts)
+		installedHarnesses, hErr = harnesses.DetectGlobalHarnesses(resolveOpts)
 		if hErr != nil {
 			return nil, &DetectError{
 				Msg: fmt.Sprintf("unable to detect installed harnesses: %v", hErr),

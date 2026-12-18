@@ -3187,11 +3187,13 @@ func TestConfigMatrixSimplifyPrecedenceAndBackfillContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	autoSweepOff := false
 	dedupOff := false
 	minLines := 12
 	testMinLines := 22
 	minTokens := 75
 	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.SimplifyAutoSweep = &autoSweepOff
 	ucOpts.SimplifyDedupPrescreen = &dedupOff
 	ucOpts.SimplifyMinLines = &minLines
 	ucOpts.SimplifyTestMinLines = &testMinLines
@@ -3229,6 +3231,7 @@ func TestConfigMatrixSimplifyPrecedenceAndBackfillContract(t *testing.T) {
 		}
 		want := config.DefaultSimplifyConfig(prof)
 		if payload.Mode != config.ModeProject ||
+			payload.Config.Simplify.AutoSweep != want.AutoSweep ||
 			payload.Config.Simplify.DedupPrescreen != want.DedupPrescreen ||
 			payload.Config.Simplify.MinLines != want.MinLines ||
 			payload.Config.Simplify.TestMinLines != want.TestMinLines ||
@@ -3236,7 +3239,8 @@ func TestConfigMatrixSimplifyPrecedenceAndBackfillContract(t *testing.T) {
 			!slices.Equal(payload.Config.Simplify.IgnoreGlobs, want.IgnoreGlobs) {
 			t.Errorf("[%s] Project Mode Simplify = %+v, want %+v", prof, payload.Config.Simplify, want)
 		}
-		if payload.Sources["simplify.dedup_prescreen"] != "shared" ||
+		if payload.Sources["simplify.auto_sweep"] != "shared" ||
+			payload.Sources["simplify.dedup_prescreen"] != "shared" ||
 			payload.Sources["simplify.min_lines"] != "shared" ||
 			payload.Sources["simplify.ignore_globs"] != "shared" {
 			t.Errorf("[%s] Project Mode Simplify sources mismatch: %+v", prof, payload.Sources)
@@ -3258,7 +3262,8 @@ func TestConfigMatrixSimplifyPrecedenceAndBackfillContract(t *testing.T) {
 	if err := json.Unmarshal([]byte(loOut), &loPayload); err != nil {
 		t.Fatal(err)
 	}
-	if loPayload.Config.Simplify.DedupPrescreen || loPayload.Sources["simplify.dedup_prescreen"] != "profile" ||
+	if loPayload.Config.Simplify.AutoSweep || loPayload.Sources["simplify.auto_sweep"] != "profile" ||
+		loPayload.Config.Simplify.DedupPrescreen || loPayload.Sources["simplify.dedup_prescreen"] != "profile" ||
 		loPayload.Config.Simplify.MinLines != config.DefaultSimplifyMinLines {
 		t.Errorf("light omit Simplify mismatch (must not inherit user overrides): cfg=%+v src=%+v", loPayload.Config.Simplify, loPayload.Sources)
 	}
@@ -3299,6 +3304,7 @@ func TestConfigMatrixSimplifyPrecedenceAndBackfillContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	if gPayload.Mode != config.ModeGlobal ||
+		gPayload.Config.Simplify.AutoSweep ||
 		gPayload.Config.Simplify.DedupPrescreen ||
 		gPayload.Config.Simplify.MinLines != 12 ||
 		gPayload.Config.Simplify.TestMinLines != 22 ||
@@ -3307,6 +3313,7 @@ func TestConfigMatrixSimplifyPrecedenceAndBackfillContract(t *testing.T) {
 		t.Errorf("Global Mode Simplify mismatch: %+v", gPayload)
 	}
 	for _, key := range []string{
+		"simplify.auto_sweep",
 		"simplify.dedup_prescreen",
 		"simplify.min_lines",
 		"simplify.test_min_lines",
@@ -3369,7 +3376,7 @@ installed_stale_days = 90
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rewrittenBytes), "[stewardkit.simplify]\ndedup_prescreen = false\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n") {
+	if !strings.Contains(string(rewrittenBytes), "[stewardkit.simplify]\nauto_sweep = false\ndedup_prescreen = false\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n") {
 		t.Errorf("backfilled v1.1 light config unexpected:\n%s", string(rewrittenBytes))
 	}
 	code, bfOut2, bfErr2 := runCLI(t, nil, "sync", v11Light, "--backfill-config", "--json")
@@ -3441,6 +3448,187 @@ installed_stale_days = 90
 		if cfgPayload.Config.Git.PushPolicy != "every-commit" || cfgPayload.Sources["git.push_policy"] != "user" {
 			t.Errorf("backfilled .stewardkit.toml shadowed user push_policy: got %q (%q), want every-commit (user)",
 				cfgPayload.Config.Git.PushPolicy, cfgPayload.Sources["git.push_policy"])
+		}
+	})
+
+	// 8. CLI `sync --backfill-config` backfills simplify.auto_sweep across light=false, standard=true, strict=true
+	//    into existing v1.2 .stewardkit.toml files that already have [stewardkit.simplify] without auto_sweep.
+	t.Run("sync_backfill_auto_sweep_profiles", func(t *testing.T) {
+		for _, tc := range []struct {
+			profile       string
+			wantAutoSweep bool
+		}{
+			{"light", false},
+			{"standard", true},
+			{"strict", true},
+		} {
+			t.Run(tc.profile, func(t *testing.T) {
+				bfRepo := filepath.Join(tmpDir, "v12_autosweep_"+tc.profile)
+				writeFixtureFile(t, bfRepo, config.ConfigFilename, fmt.Sprintf(`[stewardkit]
+schema_version = 1
+profile = %q
+harnesses = ["claude"]
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+storage = "cache"
+repo_dir = ".stewardkit/specialists"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+
+[stewardkit.simplify]
+dedup_prescreen = %t
+min_lines = 8
+test_min_lines = 15
+min_tokens = 50
+ignore_globs = []
+`, tc.profile, tc.wantAutoSweep))
+
+				code, out1, err1 := runCLI(t, nil, "sync", bfRepo, "--backfill-config", "--json")
+				if code != 0 {
+					t.Fatalf("[%s] sync --backfill-config failed (%d): %s %s", tc.profile, code, out1, err1)
+				}
+				var resp1 map[string]any
+				if err := json.Unmarshal([]byte(out1), &resp1); err != nil {
+					t.Fatal(err)
+				}
+				if resp1["ok"] != true || resp1["config_backfill"] != "updated" {
+					t.Fatalf("[%s] expected config_backfill=updated, got %+v", tc.profile, resp1)
+				}
+				rawTOML, err := os.ReadFile(filepath.Join(bfRepo, config.ConfigFilename))
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantLine := fmt.Sprintf("auto_sweep = %t\n", tc.wantAutoSweep)
+				if !strings.Contains(string(rawTOML), wantLine) {
+					t.Errorf("[%s] backfilled .stewardkit.toml missing %q:\n%s", tc.profile, wantLine, string(rawTOML))
+				}
+
+				// Resolved config reflects backfilled auto_sweep with source="shared".
+				code, cfgOut, cfgErr := runCLI(t, nil, "config", bfRepo, "--home", home, "--json")
+				if code != 0 {
+					t.Fatalf("[%s] config --json failed (%d): %s %s", tc.profile, code, cfgOut, cfgErr)
+				}
+				var cfgPayload struct {
+					Config  config.ConfigDict `json:"config"`
+					Sources map[string]string `json:"sources"`
+				}
+				if err := json.Unmarshal([]byte(cfgOut), &cfgPayload); err != nil {
+					t.Fatal(err)
+				}
+				if cfgPayload.Config.Simplify.AutoSweep != tc.wantAutoSweep || cfgPayload.Sources["simplify.auto_sweep"] != "shared" {
+					t.Errorf("[%s] resolved auto_sweep = %v (%q), want %v (shared)",
+						tc.profile, cfgPayload.Config.Simplify.AutoSweep, cfgPayload.Sources["simplify.auto_sweep"], tc.wantAutoSweep)
+				}
+
+				// Second run is idempotent.
+				code, out2, err2 := runCLI(t, nil, "sync", bfRepo, "--backfill-config", "--json")
+				if code != 0 {
+					t.Fatalf("[%s] second sync --backfill-config failed (%d): %s %s", tc.profile, code, out2, err2)
+				}
+				var resp2 map[string]any
+				if err := json.Unmarshal([]byte(out2), &resp2); err != nil {
+					t.Fatal(err)
+				}
+				if resp2["ok"] != true || resp2["config_backfill"] != "unchanged" {
+					t.Errorf("[%s] second sync --backfill-config expected unchanged, got %+v", tc.profile, resp2)
+				}
+			})
+		}
+	})
+
+	// 9. CLI `user-config init` renders auto_sweep and `user-config backfill` surgically inserts
+	//    auto_sweep into existing ~/.config/stewardkit/config.toml files across light/standard profiles.
+	t.Run("user_config_init_and_backfill_auto_sweep", func(t *testing.T) {
+		initHome := filepath.Join(tmpDir, "uc_init_autosweep_home")
+		code, initOut, initErr := runCLI(t, nil, "user-config", "init", "--home", initHome, "--json")
+		if code != 0 {
+			t.Fatalf("user-config init failed (%d): %s %s", code, initOut, initErr)
+		}
+		initUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: initHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		initRaw, err := os.ReadFile(initUCPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(initRaw), "[stewardkit.simplify]\nauto_sweep = true\n") {
+			t.Errorf("user-config init did not render [stewardkit.simplify] auto_sweep = true:\n%s", string(initRaw))
+		}
+		code, idemOut, idemErr := runCLI(t, nil, "user-config", "backfill", "--home", initHome, "--json")
+		if code != 0 {
+			t.Fatalf("user-config backfill on fresh init failed (%d): %s %s", code, idemOut, idemErr)
+		}
+		var idemResp map[string]any
+		if err := json.Unmarshal([]byte(idemOut), &idemResp); err != nil || idemResp["action"] != "unchanged" {
+			t.Errorf("expected unchanged backfill after user-config init, got %q err=%v", idemOut, err)
+		}
+
+		for _, tc := range []struct {
+			profile       string
+			wantAutoSweep bool
+		}{
+			{"light", false},
+			{"standard", true},
+		} {
+			t.Run("backfill_"+tc.profile, func(t *testing.T) {
+				bfHome := filepath.Join(tmpDir, "uc_bf_autosweep_"+tc.profile)
+				bfUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: bfHome})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFixtureFile(t, filepath.Dir(bfUCPath), filepath.Base(bfUCPath), fmt.Sprintf(`[stewardkit]
+schema_version = 1
+profile = %q
+
+[stewardkit.git]
+push_policy = "on-delivery"
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+
+[stewardkit.simplify]
+dedup_prescreen = %t
+min_lines = 8
+test_min_lines = 15
+min_tokens = 50
+ignore_globs = []
+`, tc.profile, tc.wantAutoSweep))
+
+				code, bfOut1, bfErr1 := runCLI(t, nil, "user-config", "backfill", "--home", bfHome, "--json")
+				if code != 0 {
+					t.Fatalf("[%s] user-config backfill failed (%d): %s %s", tc.profile, code, bfOut1, bfErr1)
+				}
+				var bfResp1 map[string]any
+				if err := json.Unmarshal([]byte(bfOut1), &bfResp1); err != nil {
+					t.Fatal(err)
+				}
+				if bfResp1["ok"] != true || bfResp1["action"] != "updated" {
+					t.Fatalf("[%s] expected user-config backfill action=updated, got %+v", tc.profile, bfResp1)
+				}
+				rawAfter, err := os.ReadFile(bfUCPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantLine := fmt.Sprintf("auto_sweep = %t\n", tc.wantAutoSweep)
+				if !strings.Contains(string(rawAfter), wantLine) {
+					t.Errorf("[%s] user-config backfill missing %q:\n%s", tc.profile, wantLine, string(rawAfter))
+				}
+
+				code, bfOut2, bfErr2 := runCLI(t, nil, "user-config", "backfill", "--home", bfHome, "--json")
+				if code != 0 {
+					t.Fatalf("[%s] second user-config backfill failed (%d): %s %s", tc.profile, code, bfOut2, bfErr2)
+				}
+				var bfResp2 map[string]any
+				if err := json.Unmarshal([]byte(bfOut2), &bfResp2); err != nil || bfResp2["action"] != "unchanged" {
+					t.Errorf("[%s] second user-config backfill expected unchanged, got %q err=%v", tc.profile, bfOut2, err)
+				}
+			})
 		}
 	})
 }
@@ -3791,6 +3979,58 @@ func TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode(t *testing.T) {
 				}
 			})
 
+			// Auto-sweep (without --simplify): verifies simplify_enabled / simplify_required / simplify_triggers
+			// JSON fields and human summary output across light (auto_sweep=false) vs standard/strict (auto_sweep=true).
+			t.Run("auto_sweep_json_and_human", func(t *testing.T) {
+				t.Parallel()
+				code, jOut, jErr := runCLI(t, nil, "sweep-prep", repo, "--skip-checks", "--no-skills", "--home", home, "--json")
+				if code != 0 {
+					t.Fatalf("[%s] sweep-prep --json failed (%d): out=%s err=%s", profile, code, jOut, jErr)
+				}
+				var jPayload struct {
+					SimplifyEnabled  bool     `json:"simplify_enabled"`
+					SimplifyRequired bool     `json:"simplify_required"`
+					SimplifyTriggers []string `json:"simplify_triggers"`
+				}
+				if err := json.Unmarshal([]byte(jOut), &jPayload); err != nil {
+					t.Fatalf("[%s] invalid sweep-prep JSON: %v", profile, err)
+				}
+
+				code, hOut, hErr := runCLI(t, nil, "sweep-prep", repo, "--skip-checks", "--no-skills", "--home", home)
+				if code != 0 {
+					t.Fatalf("[%s] sweep-prep human failed (%d): out=%s err=%s", profile, code, hOut, hErr)
+				}
+
+				if profile == "light" {
+					if jPayload.SimplifyEnabled || jPayload.SimplifyRequired || len(jPayload.SimplifyTriggers) != 0 {
+						t.Errorf("[light] expected simplify_enabled=false simplify_required=false triggers=[], got %+v", jPayload)
+					}
+					if !strings.Contains(hOut, "disabled (simplify.auto_sweep = false)") {
+						t.Errorf("[light] sweep-prep human output missing disabled line:\n%s", hOut)
+					}
+				} else {
+					if !jPayload.SimplifyEnabled || !jPayload.SimplifyRequired || len(jPayload.SimplifyTriggers) == 0 {
+						t.Errorf("[%s] expected simplify_enabled=true simplify_required=true triggers non-empty, got %+v", profile, jPayload)
+					}
+					joinedTrigs := strings.Join(jPayload.SimplifyTriggers, ", ")
+					if !strings.Contains(joinedTrigs, "redundancy_patterns") {
+						t.Errorf("[%s] expected redundancy_patterns in simplify_triggers, got %v", profile, jPayload.SimplifyTriggers)
+					}
+					if !strings.Contains(hOut, "REQUIRED (") || !strings.Contains(hOut, "redundancy_patterns") {
+						t.Errorf("[%s] sweep-prep human output missing REQUIRED (<triggers>) line:\n%s", profile, hOut)
+					}
+				}
+
+				// --pre-commit must NOT print the Simplification line in human output.
+				code, pcOut, pcErr := runCLI(t, nil, "sweep-prep", repo, "--pre-commit", "--skip-checks", "--no-skills", "--home", home)
+				if code != 0 {
+					t.Fatalf("[%s] sweep-prep --pre-commit human failed (%d): out=%s err=%s", profile, code, pcOut, pcErr)
+				}
+				if strings.Contains(pcOut, "simplification") {
+					t.Errorf("[%s] sweep-prep --pre-commit human output must omit simplification line:\n%s", profile, pcOut)
+				}
+			})
+
 			// Baseline --simplify honors ignore_globs & exempt_review_files in simplify_report and sets owner_checkin_required=true.
 			t.Run("baseline", func(t *testing.T) {
 				t.Parallel()
@@ -3815,6 +4055,55 @@ func TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode(t *testing.T) {
 			})
 		})
 	}
+
+	// Auto-sweep with 0 diff candidates (auto_sweep=true) reports simplify_enabled=true, simplify_required=false,
+	// simplify_triggers=[], and human line "not required (0 diff candidates)".
+	t.Run("auto_sweep_zero_candidates_clean_diff", func(t *testing.T) {
+		t.Parallel()
+		cleanRepo := filepath.Join(tmpDir, "auto_sweep_clean_repo")
+		writeFixtureFile(t, cleanRepo, "AGENTS.md", "# Rules\n")
+		writeFixtureFile(t, cleanRepo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, cleanRepo, "src/clean.go", "package clean\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n")
+		cleanCfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanCfg.Harnesses = []string{"claude"}
+		cleanCfg.Bar.RequireTestsDocParity = false
+		cleanCfg.Hygiene.MinFreeDiskGB = 0
+		if _, err := config.WriteConfig(cleanRepo, cleanCfg, false); err != nil {
+			t.Fatal(err)
+		}
+		cmInitGitRepo(t, cleanRepo, "main", true)
+		runGitFixture(t, cleanRepo, "checkout", "-b", "feat/clean-diff")
+		writeFixtureFile(t, cleanRepo, "src/clean.go", "package clean\n\nfunc Add(a, b int) int {\n\treturn a + b + 1\n}\n")
+		runGitFixture(t, cleanRepo, "add", "-A")
+		runGitFixture(t, cleanRepo, "commit", "-m", "clean change")
+
+		code, jOut, jErr := runCLI(t, nil, "sweep-prep", cleanRepo, "--skip-checks", "--no-skills", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("clean sweep-prep --json failed (%d): out=%s err=%s", code, jOut, jErr)
+		}
+		var jPayload struct {
+			SimplifyEnabled  bool     `json:"simplify_enabled"`
+			SimplifyRequired bool     `json:"simplify_required"`
+			SimplifyTriggers []string `json:"simplify_triggers"`
+		}
+		if err := json.Unmarshal([]byte(jOut), &jPayload); err != nil {
+			t.Fatalf("clean sweep-prep invalid JSON: %v", err)
+		}
+		if !jPayload.SimplifyEnabled || jPayload.SimplifyRequired || len(jPayload.SimplifyTriggers) != 0 {
+			t.Errorf("clean diff expected simplify_enabled=true simplify_required=false triggers=[], got %+v", jPayload)
+		}
+
+		code, hOut, hErr := runCLI(t, nil, "sweep-prep", cleanRepo, "--skip-checks", "--no-skills", "--home", home)
+		if code != 0 {
+			t.Fatalf("clean sweep-prep human failed (%d): out=%s err=%s", code, hOut, hErr)
+		}
+		if !strings.Contains(hOut, "not required (0 diff candidates)") {
+			t.Errorf("clean diff human output missing 'not required (0 diff candidates)':\n%s", hOut)
+		}
+	})
 
 	// Global Mode (no .stewardkit.toml): --simplify works across diff & --scope with zero repo footprint.
 	t.Run("global_mode", func(t *testing.T) {

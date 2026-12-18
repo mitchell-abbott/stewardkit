@@ -105,23 +105,15 @@ func (a *App) emitFindingsResult(command string, res *findings.FindingsActionRes
 }
 
 func (a *App) newFindingsCommand() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "findings",
-		Short: "Deterministically list, record, drop, complete, or archive findings ledger entries.",
-		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return fmt.Errorf("missing subcommand for findings (available: record, drop, complete, archive, list)")
-		},
-	}
-
-	cmd.AddCommand(
+	return newParentCommand(
+		"findings",
+		"Deterministically list, record, drop, complete, or archive findings ledger entries.",
 		a.newFindingsRecordCommand(),
 		a.newFindingsDropCommand(),
 		a.newFindingsCompleteCommand(),
 		a.newFindingsArchiveCommand(),
 		a.newFindingsListCommand(),
 	)
-	return cmd
 }
 
 func (a *App) newFindingsRecordCommand() *cobra.Command {
@@ -165,10 +157,7 @@ func (a *App) newFindingsRecordCommand() *cobra.Command {
 				DryRun:       dryRun,
 				HomeDir:      homeDir,
 			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
+			applyChangedFlag(cmd.Flags(), "branch", branch, &opts.Branch)
 
 			res, err := findings.RecordFinding(cmd.Context(), repoArg, opts)
 			if err != nil {
@@ -229,10 +218,7 @@ func (a *App) newFindingsDropCommand() *cobra.Command {
 				DryRun:    dryRun,
 				HomeDir:   homeDir,
 			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
+			applyChangedFlag(cmd.Flags(), "branch", branch, &opts.Branch)
 
 			res, err := findings.DropFinding(cmd.Context(), repoArg, opts)
 			if err != nil {
@@ -286,10 +272,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 				DryRun:      dryRun,
 				HomeDir:     homeDir,
 			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
+			applyChangedFlag(cmd.Flags(), "branch", branch, &opts.Branch)
 
 			res, err := findings.CompleteBranch(cmd.Context(), repoArg, opts)
 			if err != nil {
@@ -341,10 +324,7 @@ func (a *App) newFindingsArchiveCommand() *cobra.Command {
 				DryRun:     dryRun,
 				HomeDir:    homeDir,
 			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
+			applyChangedFlag(cmd.Flags(), "branch", branch, &opts.Branch)
 
 			res, err := findings.ArchiveFindings(cmd.Context(), repoArg, opts)
 			if err != nil {
@@ -390,10 +370,7 @@ func (a *App) newFindingsListCommand() *cobra.Command {
 				StatusFilter: status,
 				HomeDir:      homeDir,
 			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
+			applyChangedFlag(cmd.Flags(), "branch", branch, &opts.Branch)
 
 			res, err := findings.ListFindings(cmd.Context(), repoArg, opts)
 			if err != nil {

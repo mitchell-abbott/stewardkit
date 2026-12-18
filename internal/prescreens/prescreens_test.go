@@ -2853,4 +2853,68 @@ func TestSanitizeSubprocessErrorText(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("marshal_json_no_escape_and_redact_string_slice", func(t *testing.T) {
+		raw, err := MarshalJSONNoEscape(map[string]string{"expr": "a < b && c > d"})
+		if err != nil {
+			t.Fatalf("MarshalJSONNoEscape failed: %v", err)
+		}
+		if got, want := string(raw), `{"expr":"a < b && c > d"}`; got != want {
+			t.Fatalf("MarshalJSONNoEscape = %q, want %q", got, want)
+		}
+		if _, err := MarshalJSONNoEscape(make(chan int)); err == nil {
+			t.Fatal("MarshalJSONNoEscape(chan int) unexpectedly succeeded")
+		}
+
+		nilRedacted := RedactStringSlice(nil)
+		if nilRedacted == nil || len(nilRedacted) != 0 {
+			t.Fatalf("RedactStringSlice(nil) = %#v, want non-nil empty slice", nilRedacted)
+		}
+		if rawNil, err := MarshalJSONNoEscape(nilRedacted); err != nil || string(rawNil) != "[]" {
+			t.Fatalf("MarshalJSONNoEscape(RedactStringSlice(nil)) = (%q, %v), want (\"[]\", nil)", string(rawNil), err)
+		}
+
+		emptyRedacted := RedactStringSlice([]string{})
+		if emptyRedacted == nil || len(emptyRedacted) != 0 {
+			t.Fatalf("RedactStringSlice([]string{}) = %#v, want non-nil empty slice", emptyRedacted)
+		}
+
+		input := []string{"safe", "tok=" + classicPAT, "https://user:" + emailPass + "@prod.internal/api"}
+		origCopy := append([]string(nil), input...)
+		got := RedactStringSlice(input)
+		if len(got) != len(input) {
+			t.Fatalf("RedactStringSlice len = %d, want %d", len(got), len(input))
+		}
+		if got[0] != "safe" {
+			t.Fatalf("got[0] = %q, want %q", got[0], "safe")
+		}
+		if strings.Contains(got[1], classicPAT) || !strings.Contains(got[1], "ghp_***REDACTED***") {
+			t.Fatalf("got[1] did not redact token: %q", got[1])
+		}
+		if strings.Contains(got[2], emailPass) || !strings.Contains(got[2], "https://***REDACTED***@prod.internal/api") {
+			t.Fatalf("got[2] did not redact URL credentials: %q", got[2])
+		}
+		for i := range input {
+			if input[i] != origCopy[i] {
+				t.Fatalf("RedactStringSlice mutated input[%d]: got %q, want %q", i, input[i], origCopy[i])
+			}
+		}
+	})
+
+	t.Run("python_repr_string", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"plain", `'plain'`},
+			{"it's", `"it's"`},
+			{`a'b"c`, `'a\'b"c'`},
+			{"a\\b\t\n\r\x00\x1f\x7f", `'a\\b\t\n\r\x00\x1f\x7f'`},
+		}
+		for _, tc := range cases {
+			if got := PythonReprString(tc.in); got != tc.want {
+				t.Fatalf("PythonReprString(%q) = %s, want %s", tc.in, got, tc.want)
+			}
+		}
+	})
 }

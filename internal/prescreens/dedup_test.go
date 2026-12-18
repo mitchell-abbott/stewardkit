@@ -936,12 +936,12 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 		}
 	})
 
-	// 5. Round 2 S3-R1-6: CompactSnippet and extractRedactedSnippet redact secrets straddling byte 197 and 3-line PEM blocks.
+	// 5. Round 2 S3-R1-6: CompactSnippet and ExtractRedactedSnippet redact secrets straddling byte 197 and 3-line PEM blocks.
 	t.Run("snippet_redacts_straddling_token_and_multiline_pem", func(t *testing.T) {
 		straddleLine := strings.Repeat("x", 190) + " " + fakeToken + " tail"
-		gotStraddle := extractRedactedSnippet([]string{straddleLine}, 1, 1)
+		gotStraddle := ExtractRedactedSnippet([]string{straddleLine}, 1, 1)
 		if strings.Contains(gotStraddle, fakeToken) || strings.Contains(gotStraddle, "D3dUpS3cR") {
-			t.Fatalf("extractRedactedSnippet leaked secret straddling byte 197: %q", gotStraddle)
+			t.Fatalf("ExtractRedactedSnippet leaked secret straddling byte 197: %q", gotStraddle)
 		}
 		if gotCompact := CompactSnippet(straddleLine); strings.Contains(gotCompact, fakeToken) || strings.Contains(gotCompact, "D3dUpS3cR") {
 			t.Fatalf("CompactSnippet leaked secret straddling byte 197: %q", gotCompact)
@@ -952,9 +952,9 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 			"MIIEowIBAAKCAQEAs3cr3tP3mB0dyM4t3r14l1234567890abcdef",
 			"-----END " + "RSA PRIVATE KEY-----",
 		}
-		gotPEM := extractRedactedSnippet(pemLines, 1, 3)
+		gotPEM := ExtractRedactedSnippet(pemLines, 1, 3)
 		if strings.Contains(gotPEM, "MIIEowIBAAKCAQEA") || strings.Contains(gotPEM, "s3cr3tP3mB0dy") {
-			t.Fatalf("extractRedactedSnippet leaked 3-line PEM body: %q", gotPEM)
+			t.Fatalf("ExtractRedactedSnippet leaked 3-line PEM body: %q", gotPEM)
 		}
 		if !strings.Contains(gotPEM, "REDACTED") {
 			t.Fatalf("expected REDACTED marker in 3-line PEM snippet, got %q", gotPEM)

@@ -2,16 +2,14 @@ package sweepprep
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
-	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
@@ -41,6 +39,63 @@ func runSimplifyAnalysis(
 	return rep, nil
 }
 
+func collectSimplifyTriggers(rep *simplify.SimplifyReport, prescreenFindings []prescreens.PrescreenFinding) ([]string, []string) {
+	triggers := make([]string, 0)
+	seenFiles := make(map[string]bool)
+	addFile := func(p string) {
+		if p != "" && !seenFiles[p] {
+			seenFiles[p] = true
+		}
+	}
+
+	if rep != nil {
+		if n := len(rep.CloneClusters); n > 0 {
+			triggers = append(triggers, fmt.Sprintf("clone_clusters (%d)", n))
+			for _, cl := range rep.CloneClusters {
+				for _, occ := range cl.Occurrences {
+					addFile(occ.Path)
+				}
+			}
+		}
+		if n := len(rep.ComplexityHotspots); n > 0 {
+			triggers = append(triggers, fmt.Sprintf("complexity_hotspots (%d)", n))
+			for _, h := range rep.ComplexityHotspots {
+				addFile(h.Path)
+			}
+		}
+		if n := len(rep.UnusedHelperCandidates); n > 0 {
+			triggers = append(triggers, fmt.Sprintf("unused_helpers (%d)", n))
+			for _, u := range rep.UnusedHelperCandidates {
+				addFile(u.Path)
+			}
+		}
+		if n := len(rep.RedundancyPatterns); n > 0 {
+			triggers = append(triggers, fmt.Sprintf("redundancy_patterns (%d)", n))
+			for _, p := range rep.RedundancyPatterns {
+				addFile(p.Path)
+			}
+		}
+	}
+
+	dedupCount := 0
+	for _, pf := range prescreenFindings {
+		if pf.Category == prescreens.CategoryDedup || strings.HasPrefix(pf.RuleID, "dedup_") {
+			dedupCount++
+			addFile(pf.Path)
+		}
+	}
+	if dedupCount > 0 {
+		triggers = append(triggers, fmt.Sprintf("dedup_prescreen (%d)", dedupCount))
+	}
+
+	files := make([]string, 0, len(seenFiles))
+	for p := range seenFiles {
+		files = append(files, p)
+	}
+	sort.Strings(files)
+	return triggers, files
+}
+
 func routeSimplifySpecialists(
 	paths []string,
 	inventory *skills.SkillsInventory,
@@ -57,7 +112,7 @@ func routeSimplifySpecialists(
 		return nil, nil
 	}
 	includeTriage := cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light"
-	routing, err := skills.MatchSimplifySkills(redactStringSlice(paths), inventory, skills.MatchFromPathsOptions{
+	routing, err := skills.MatchSimplifySkills(prescreens.RedactStringSlice(paths), inventory, skills.MatchFromPathsOptions{
 		IncludeTriage:    includeTriage,
 		Limit:            3,
 		BaseRef:          baseRef,
@@ -92,41 +147,14 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 	}
 	includeSkills := opts.IncludeSkills == nil || *opts.IncludeSkills
 
-	resolvedHome, err := resolveOptionalHomeDir(opts.HomeDir)
+	resolvedHome, skillsHome, err := resolveSweepHomeDirs(opts.HomeDir, opts.SkillsHome)
 	if err != nil {
 		return nil, err
 	}
-	skillsHome := resolvedHome
-	if opts.SkillsHome != "" {
-		skillsHome, err = resolveOptionalHomeDir(opts.SkillsHome)
-		if err != nil {
-			return nil, err
-		}
-	}
 
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	rootPre, err := resolveSweepRepoRoot(repoRoot)
 	if err != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	rootPre, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	info, statErr := os.Stat(rootPre)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, &SweepPrepError{Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot), Err: statErr}
-		}
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr), Err: statErr}
-	}
-	if !info.IsDir() {
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("repository path is not a directory: %s", rootPre)}
+		return nil, err
 	}
 
 	resolvedCfg, err := config.ResolveWithSources(ctx, rootPre, config.LoadOptions{
@@ -161,7 +189,10 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 	}
 	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
 
-	// Fail closed immediately on invalid/nonexistent/escaping --scope paths before running checks.
+	// Fail closed immediately on invalid/nonexistent/escaping --scope paths before running
+	// potentially expensive pre-sweep checks or opt-in tests. simplify.Analyze re-validates
+	// the same scope paths below right before reading files as intentional TOCTOU
+	// defense-in-depth (in case working-tree paths or symlinks change during test execution).
 	if _, serr := simplify.ValidateScopePaths(root, opts.ScopePaths); serr != nil {
 		return nil, &SweepPrepError{Msg: serr.Error(), Err: serr}
 	}
@@ -246,9 +277,15 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 
 	ok := !checks.HasFailures(checkList)
 
+	// Intentional second scope validation inside simplify.Analyze provides TOCTOU
+	// defense-in-depth after pre-sweep checks / opt-in tests complete.
 	simplifyReport, err := runSimplifyAnalysis(root, simplify.ScopePaths, opts.ScopePaths, cfg, caseInsensitive)
 	if err != nil {
 		return nil, err
+	}
+	simplifyTriggers, _ := collectSimplifyTriggers(simplifyReport, nil)
+	if len(simplifyTriggers) == 0 {
+		simplifyTriggers = []string{"explicit --simplify --scope flag"}
 	}
 
 	var (
@@ -348,6 +385,9 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 		TestResult:               testResult,
 		PrescreenFindings:        []prescreens.PrescreenFinding{},
 		OrchestrationMode:        cfg.OrchestrationMode,
+		SimplifyEnabled:          true,
+		SimplifyRequired:         true,
+		SimplifyTriggers:         simplifyTriggers,
 		SimplifyMode:             true,
 		SimplifyScope:            simplify.ScopePaths,
 		SimplifyScopePaths:       nonNilStrings(simplifyReport.ScopePaths),

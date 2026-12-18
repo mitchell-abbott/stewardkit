@@ -19,9 +19,7 @@
 package checkbar
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -72,16 +70,6 @@ func (e *CheckBarError) Unwrap() error {
 	return e.Err
 }
 
-func marshalJSONNoEscape(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
-}
-
 // FigureViolation represents a concrete numeric/date/currency test figure detected
 // in docs.tests prose.
 type FigureViolation struct {
@@ -100,7 +88,7 @@ func (fv FigureViolation) MarshalJSON() ([]byte, error) {
 	out.File = prescreens.RedactSecretsInText(out.File)
 	out.Match = prescreens.RedactSecretsInText(out.Match)
 	out.Excerpt = prescreens.RedactSecretsInText(out.Excerpt)
-	return marshalJSONNoEscape(out)
+	return prescreens.MarshalJSONNoEscape(out)
 }
 
 // SpecialistGeneratedAtViolation represents a violation of the specialist
@@ -121,7 +109,7 @@ func (sv SpecialistGeneratedAtViolation) MarshalJSON() ([]byte, error) {
 	out.Reason = prescreens.RedactSecretsInText(out.Reason)
 	out.BaseGeneratedAt = prescreens.RedactSecretsInText(out.BaseGeneratedAt)
 	out.CurrentGeneratedAt = prescreens.RedactSecretsInText(out.CurrentGeneratedAt)
-	return marshalJSONNoEscape(out)
+	return prescreens.MarshalJSONNoEscape(out)
 }
 
 // RepoSpecialistFreshnessViolation represents a Gate A-E validation, freshness,
@@ -142,7 +130,7 @@ func (rv RepoSpecialistFreshnessViolation) MarshalJSON() ([]byte, error) {
 	out.Domain = prescreens.RedactSecretsInText(out.Domain)
 	out.Freshness = prescreens.RedactSecretsInText(out.Freshness)
 	out.Reason = prescreens.RedactSecretsInText(out.Reason)
-	return marshalJSONNoEscape(out)
+	return prescreens.MarshalJSONNoEscape(out)
 }
 
 // CheckBarReport is the structured result returned by RunCheckBar.
@@ -191,10 +179,7 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 		checksOut[i] = c
 	}
 
-	protOut := make([]string, len(r.ProtectedViolations))
-	for i, p := range r.ProtectedViolations {
-		protOut[i] = prescreens.RedactSecretsInText(p)
-	}
+	protOut := prescreens.RedactStringSlice(r.ProtectedViolations)
 
 	docReadersOut := make([]testparsers.DocReaderFinding, len(r.DocReaders))
 	for i, dr := range r.DocReaders {
@@ -242,10 +227,7 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 		psOut[i] = pf
 	}
 
-	parseErrOut := make([]string, len(r.ParseErrors))
-	for i, pe := range r.ParseErrors {
-		parseErrOut[i] = prescreens.RedactSecretsInText(pe)
-	}
+	parseErrOut := prescreens.RedactStringSlice(r.ParseErrors)
 
 	return CheckBarReport{
 		OK:                                r.OK,
@@ -268,7 +250,7 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 // json.Marshal callers get non-nil slices and full secret redaction parity.
 func (r CheckBarReport) MarshalJSON() ([]byte, error) {
 	type checkBarReportAlias CheckBarReport
-	return marshalJSONNoEscape(checkBarReportAlias(r.RedactedCopy()))
+	return prescreens.MarshalJSONNoEscape(checkBarReportAlias(r.RedactedCopy()))
 }
 
 // ToDict returns a JSON-compatible map matching Python `check-bar --json` 1:1,
@@ -382,37 +364,8 @@ func String(v string) *string {
 }
 
 // PythonReprString formats s using Python's repr(str) quoting rules so detail
-// messages and CLI table rows match Python `check-bar` byte-for-byte.
-func PythonReprString(s string) string {
-	quote := byte('\'')
-	if strings.ContainsRune(s, '\'') && !strings.ContainsRune(s, '"') {
-		quote = '"'
-	}
-	var b strings.Builder
-	b.Grow(len(s) + 2)
-	b.WriteByte(quote)
-	for _, r := range s {
-		switch {
-		case r == '\\':
-			b.WriteString(`\\`)
-		case r == rune(quote):
-			b.WriteByte('\\')
-			b.WriteByte(quote)
-		case r == '\t':
-			b.WriteString(`\t`)
-		case r == '\n':
-			b.WriteString(`\n`)
-		case r == '\r':
-			b.WriteString(`\r`)
-		case r < 0x20 || r == 0x7f:
-			fmt.Fprintf(&b, `\x%02x`, r)
-		default:
-			b.WriteRune(r)
-		}
-	}
-	b.WriteByte(quote)
-	return b.String()
-}
+// messages match the Python reference implementation.
+var PythonReprString = prescreens.PythonReprString
 
 var (
 	oidHexRE = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
@@ -536,8 +489,10 @@ func isWordBeforeByte(s string, idx int) bool {
 
 // findAssertionFigureMatches matches Python's `assertion_figure` pattern
 // (`\b(?:returns?|expects?|asserts?|yields?|equals?|produces?|computes?|totals?
-//   |exits?(?:\s++with)?+(?:\s++code)?+|status(?:\s++code)?+|exit\s++code
-//   |count\s++of|score\s++of|limit\s++of|threshold\s++of)\s++-?\d++(?:,\d{3})*+(?:\.\d++)?+\b`)
+//
+//	|exits?(?:\s++with)?+(?:\s++code)?+|status(?:\s++code)?+|exit\s++code
+//	|count\s++of|score\s++of|limit\s++of|threshold\s++of)\s++-?\d++(?:,\d{3})*+(?:\.\d++)?+\b`)
+//
 // in strictly O(len(lower)) single-pass time with zero regex NFA overhead.
 // When maxMatches > 0, stops once maxMatches non-overlapping matches are collected.
 func findAssertionFigureMatches(lower string, occupiedMask []bool, maxMatches int) [][2]int {
@@ -871,11 +826,11 @@ var SafeRuntimeVersionLanguageRegistry = []SafeRuntimeVersionLanguageSpec{
 // token matches.
 func stripSafeTechLetterTokens(s string) string {
 	const (
-		safeClassNone uint8 = iota
-		safeClassA          // optional single sep ([/\s#-]), \d+(?:[.-]\d+)*, trailing !word
-		safeClassB          // \s+, \d+(?:\.\d+)*, trailing !word
-		safeClassC          // \d+(?:\.\d+)*, trailing !word
-		safeClassRuntime    // \s+, \d+(?:\.\d+)*\+?, no trailing !word
+		safeClassNone    uint8 = iota
+		safeClassA             // optional single sep ([/\s#-]), \d+(?:[.-]\d+)*, trailing !word
+		safeClassB             // \s+, \d+(?:\.\d+)*, trailing !word
+		safeClassC             // \d+(?:\.\d+)*, trailing !word
+		safeClassRuntime       // \s+, \d+(?:\.\d+)*\+?, no trailing !word
 	)
 
 	n := len(s)
@@ -959,77 +914,35 @@ func stripSafeTechLetterTokens(s string) string {
 			if j < n && (s[j] == '/' || s[j] == '#' || s[j] == '-' || isASCIIWhitespace(s[j])) {
 				j++
 			}
-			if j < n && isASCIIDigit(s[j]) {
-				j++
-				for j < n && isASCIIDigit(s[j]) {
-					j++
-				}
-				for j+1 < n && (s[j] == '.' || s[j] == '-') && isASCIIDigit(s[j+1]) {
-					j += 2
-					for j < n && isASCIIDigit(s[j]) {
-						j++
-					}
-				}
-				if !isWordAtByte(s, j) {
-					end = j
-				}
+			if next := scanNumericVersion(s, j, true); next >= 0 && !isWordAtByte(s, next) {
+				end = next
 			}
 		case safeClassB:
 			wsStart := j
 			for j < n && isASCIIWhitespace(s[j]) {
 				j++
 			}
-			if j > wsStart && j < n && isASCIIDigit(s[j]) {
-				j++
-				for j < n && isASCIIDigit(s[j]) {
-					j++
-				}
-				for j+1 < n && s[j] == '.' && isASCIIDigit(s[j+1]) {
-					j += 2
-					for j < n && isASCIIDigit(s[j]) {
-						j++
-					}
-				}
-				if !isWordAtByte(s, j) {
-					end = j
+			if j > wsStart {
+				if next := scanNumericVersion(s, j, false); next >= 0 && !isWordAtByte(s, next) {
+					end = next
 				}
 			}
 		case safeClassC:
-			if j < n && isASCIIDigit(s[j]) {
-				j++
-				for j < n && isASCIIDigit(s[j]) {
-					j++
-				}
-				for j+1 < n && s[j] == '.' && isASCIIDigit(s[j+1]) {
-					j += 2
-					for j < n && isASCIIDigit(s[j]) {
-						j++
-					}
-				}
-				if !isWordAtByte(s, j) {
-					end = j
-				}
+			if next := scanNumericVersion(s, j, false); next >= 0 && !isWordAtByte(s, next) {
+				end = next
 			}
 		case safeClassRuntime:
 			wsStart := j
 			for j < n && isASCIIWhitespace(s[j]) {
 				j++
 			}
-			if j > wsStart && j < n && isASCIIDigit(s[j]) {
-				j++
-				for j < n && isASCIIDigit(s[j]) {
-					j++
-				}
-				for j+1 < n && s[j] == '.' && isASCIIDigit(s[j+1]) {
-					j += 2
-					for j < n && isASCIIDigit(s[j]) {
-						j++
+			if j > wsStart {
+				if next := scanNumericVersion(s, j, false); next >= 0 {
+					if next < n && s[next] == '+' {
+						next++
 					}
+					end = next
 				}
-				if j < n && s[j] == '+' {
-					j++
-				}
-				end = j
 			}
 		}
 
@@ -1050,6 +963,28 @@ func stripSafeTechLetterTokens(s string) string {
 	}
 	b.WriteString(s[pos:])
 	return b.String()
+}
+
+// scanNumericVersion scans a dotted numeric version starting at byte offset j
+// in s (and hyphen-separated numeric segments when allowHyphen is true).
+// Returns the byte offset immediately after the scanned version, or -1 if s[j]
+// is not an ASCII digit.
+func scanNumericVersion(s string, j int, allowHyphen bool) int {
+	n := len(s)
+	if j >= n || !isASCIIDigit(s[j]) {
+		return -1
+	}
+	j++
+	for j < n && isASCIIDigit(s[j]) {
+		j++
+	}
+	for j+1 < n && (s[j] == '.' || (allowHyphen && s[j] == '-')) && isASCIIDigit(s[j+1]) {
+		j += 2
+		for j < n && isASCIIDigit(s[j]) {
+			j++
+		}
+	}
+	return j
 }
 
 func hasDigitColonDigit(s string) bool {
@@ -1285,9 +1220,8 @@ func isGitIgnorecase(ctx context.Context, gitToplevel string) bool {
 	}
 }
 
-func parseDiffChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []string {
+func forEachDiffNameStatusZEntry(raw string, fn func(status, pathA, pathB string, isRenameOrCopy bool)) {
 	tokens := strings.Split(raw, "\x00")
-	var out []string
 	idx := 0
 	total := len(tokens)
 	for idx < total {
@@ -1303,30 +1237,20 @@ func parseDiffChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []str
 			oldGit := tokens[idx]
 			newGit := tokens[idx+1]
 			idx += 2
-			for _, candidate := range [2]string{oldGit, newGit} {
-				rel, inside := prescreens.ToRepoRel(candidate, repoSubpath, caseInsensitive)
-				if inside && rel != "" && rel != "." {
-					out = append(out, rel)
-				}
-			}
+			fn(status, oldGit, newGit, true)
 		} else {
 			if idx >= total {
 				break
 			}
 			gitPath := tokens[idx]
 			idx++
-			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-			if inside && rel != "" && rel != "." {
-				out = append(out, rel)
-			}
+			fn(status, gitPath, "", false)
 		}
 	}
-	return out
 }
 
-func parsePorcelainChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []string {
+func forEachPorcelainZEntry(raw string, fn func(xy, pathA, pathB string, hasB bool)) {
 	tokens := strings.Split(raw, "\x00")
-	var out []string
 	idx := 0
 	total := len(tokens)
 	for idx < total {
@@ -1336,25 +1260,55 @@ func parsePorcelainChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) 
 			continue
 		}
 		xy := entry[:2]
-		if xy == "!!" {
-			continue
+		pathA := entry[3:]
+		pathB := ""
+		hasB := false
+		if strings.ContainsAny(xy, "RC") && idx < total {
+			pathB = tokens[idx]
+			idx++
+			hasB = true
 		}
-		destGit := entry[3:]
+		fn(xy, pathA, pathB, hasB)
+	}
+}
+
+func parseDiffChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []string {
+	var out []string
+	forEachDiffNameStatusZEntry(raw, func(_, pathA, pathB string, isRenameOrCopy bool) {
+		if isRenameOrCopy {
+			for _, candidate := range [2]string{pathA, pathB} {
+				rel, inside := prescreens.ToRepoRel(candidate, repoSubpath, caseInsensitive)
+				if inside && rel != "" && rel != "." {
+					out = append(out, rel)
+				}
+			}
+			return
+		}
+		rel, inside := prescreens.ToRepoRel(pathA, repoSubpath, caseInsensitive)
+		if inside && rel != "" && rel != "." {
+			out = append(out, rel)
+		}
+	})
+	return out
+}
+
+func parsePorcelainChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []string {
+	var out []string
+	forEachPorcelainZEntry(raw, func(xy, destGit, srcGit string, hasSrc bool) {
+		if xy == "!!" {
+			return
+		}
 		destRel, destInside := prescreens.ToRepoRel(destGit, repoSubpath, caseInsensitive)
 		if destInside && destRel != "" && destRel != "." {
 			out = append(out, destRel)
 		}
-		if strings.ContainsAny(xy, "RC") {
-			if idx < total {
-				srcGit := tokens[idx]
-				idx++
-				srcRel, srcInside := prescreens.ToRepoRel(srcGit, repoSubpath, caseInsensitive)
-				if srcInside && srcRel != "" && srcRel != "." {
-					out = append(out, srcRel)
-				}
+		if hasSrc {
+			srcRel, srcInside := prescreens.ToRepoRel(srcGit, repoSubpath, caseInsensitive)
+			if srcInside && srcRel != "" && srcRel != "." {
+				out = append(out, srcRel)
 			}
 		}
-	}
+	})
 	return out
 }
 
@@ -1572,6 +1526,143 @@ func resolveGitCheckContext(
 	}, nil
 }
 
+func validateProjectModeBarGate(
+	ctx context.Context,
+	cfg *config.Config,
+	gateName string,
+) (context.Context, *checks.CheckResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return ctx, nil, &CheckBarError{Msg: "config must not be nil"}
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return ctx, nil, &CheckBarError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
+	if cfg.Mode != config.ModeProject {
+		skip := checks.CheckResult{
+			Name:   gateName,
+			Status: checks.StatusPass,
+			Detail: "skipped (not in project mode)",
+		}
+		return ctx, &skip, nil
+	}
+	return ctx, nil, nil
+}
+
+func resolveGitContextForBarGate(
+	root string,
+	gitCache *gitContextCache,
+	gateName string,
+	warnOnNonGit bool,
+) (*gitCheckContext, *checks.CheckResult, error) {
+	gctx, err := gitCache.get()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !gctx.inGitRepo {
+		var res checks.CheckResult
+		if warnOnNonGit {
+			detail := fmt.Sprintf("not a git repository; cannot verify %s", gateName)
+			if gctx.gitUnavailable {
+				detail = fmt.Sprintf("git executable not available; cannot verify %s", gateName)
+			}
+			res = checks.CheckResult{
+				Name:   gateName,
+				Status: checks.StatusWarn,
+				Detail: detail,
+			}
+		} else {
+			detail := "skipped (not a git repository)"
+			if gctx.gitUnavailable {
+				detail = "skipped (git executable not available)"
+			}
+			res = checks.CheckResult{
+				Name:   gateName,
+				Status: checks.StatusPass,
+				Detail: detail,
+			}
+		}
+		return nil, &res, nil
+	}
+	if gctx.toplevelResolveErr != nil {
+		return nil, nil, &CheckBarError{
+			Msg: fmt.Sprintf(
+				"unable to resolve git worktree for %s: %s",
+				prescreens.RedactSecretsInText(root),
+				prescreens.RedactSecretsInText(gctx.toplevelResolveErr.Error()),
+			),
+			Err: gctx.toplevelResolveErr,
+		}
+	}
+	return gctx, nil, nil
+}
+
+func collectGitCacheChangedPaths(
+	gitCache *gitContextCache,
+	gctx *gitCheckContext,
+	includeCommitted bool,
+) (map[string]bool, error) {
+	changedPaths := make(map[string]bool)
+	if includeCommitted {
+		diffStdout, diffErr := gitCache.committedDiffNameStatusZ(gctx)
+		if diffErr != nil {
+			return nil, diffErr
+		}
+		for _, rel := range parseDiffChangedPathsZ(diffStdout, gctx.repoSubpath, gctx.caseInsensitive) {
+			changedPaths[rel] = true
+		}
+	}
+	if gctx.porcelainErr != nil {
+		return nil, &CheckBarError{
+			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(gctx.porcelainErr, gctx.porcelainRes.Stderr)),
+			Err: gctx.porcelainErr,
+		}
+	}
+	for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
+		changedPaths[rel] = true
+	}
+	return changedPaths, nil
+}
+
+func collectBaseDiffGateChangedPaths(
+	root string,
+	gitCache *gitContextCache,
+	gateName string,
+) (*gitCheckContext, map[string]bool, *checks.CheckResult, error) {
+	gctx, nonGitRes, err := resolveGitContextForBarGate(root, gitCache, gateName, false)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if nonGitRes != nil {
+		return nil, nil, nonGitRes, nil
+	}
+	if gctx.headSHA == "" {
+		skip := checks.CheckResult{
+			Name:   gateName,
+			Status: checks.StatusPass,
+			Detail: "skipped (HEAD has no commits yet)",
+		}
+		return nil, nil, &skip, nil
+	}
+	if gctx.diffBase == "" {
+		skip := checks.CheckResult{
+			Name:   gateName,
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("skipped (base ref %s not found)", PythonReprString(prescreens.RedactSecretsInText(gctx.effectiveBase))),
+		}
+		return nil, nil, &skip, nil
+	}
+	changedPaths, err := collectGitCacheChangedPaths(gitCache, gctx, true)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return gctx, changedPaths, nil, nil
+}
+
 func checkProtectedFiles(
 	ctx context.Context,
 	root string,
@@ -1603,58 +1694,29 @@ func checkProtectedFiles(
 		}, []string{}, nil
 	}
 
-	gctx, err := gitCache.get()
+	gctx, nonGitRes, err := resolveGitContextForBarGate(root, gitCache, "protected_files", true)
 	if err != nil {
 		return checks.CheckResult{}, nil, err
 	}
-	if !gctx.inGitRepo {
-		if gctx.gitUnavailable {
-			return checks.CheckResult{
-				Name:   "protected_files",
-				Status: checks.StatusWarn,
-				Detail: "git executable not available; cannot verify protected_files",
-			}, []string{}, nil
-		}
-		return checks.CheckResult{
-			Name:   "protected_files",
-			Status: checks.StatusWarn,
-			Detail: "not a git repository; cannot verify protected_files",
-		}, []string{}, nil
-	}
-	if gctx.toplevelResolveErr != nil {
-		return checks.CheckResult{}, nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to resolve git worktree for %s: %v", root, gctx.toplevelResolveErr),
-			Err: gctx.toplevelResolveErr,
-		}
+	if nonGitRes != nil {
+		return *nonGitRes, []string{}, nil
 	}
 
-	changedPaths := make(map[string]bool)
 	var advisoryNote string
-
+	includeCommitted := false
 	// 1. Committed diff merge-base..HEAD
 	if gctx.headSHA == "" {
 		advisoryNote = "HEAD has no commits yet; inspected working tree only"
 	} else if gctx.diffBase == "" {
 		advisoryNote = fmt.Sprintf("base ref %s not found; inspected working tree only", PythonReprString(gctx.effectiveBase))
 	} else {
-		diffStdout, diffErr := gitCache.committedDiffNameStatusZ(gctx)
-		if diffErr != nil {
-			return checks.CheckResult{}, nil, diffErr
-		}
-		for _, rel := range parseDiffChangedPathsZ(diffStdout, gctx.repoSubpath, gctx.caseInsensitive) {
-			changedPaths[rel] = true
-		}
+		includeCommitted = true
 	}
 
-	// 2. Working tree and staged index changes (reusing cached porcelain status)
-	if gctx.porcelainErr != nil {
-		return checks.CheckResult{}, nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(gctx.porcelainErr, gctx.porcelainRes.Stderr)),
-			Err: gctx.porcelainErr,
-		}
-	}
-	for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
-		changedPaths[rel] = true
+	// 2. Collect committed diff (when available) + working tree / staged index changes
+	changedPaths, err := collectGitCacheChangedPaths(gitCache, gctx, includeCommitted)
+	if err != nil {
+		return checks.CheckResult{}, nil, err
 	}
 
 	matcher := newProtectedPathMatcher(protectedPatterns, gctx.caseInsensitive)
@@ -2018,6 +2080,20 @@ type specialistDiskEntry struct {
 	readErr error
 }
 
+func wrapLsTreeError(ctx context.Context, effectiveBase, abortPhase, failPhase string, err error, stderr string) error {
+	safeBase := PythonReprString(prescreens.RedactSecretsInText(effectiveBase))
+	if ctx.Err() != nil {
+		return &CheckBarError{
+			Msg: fmt.Sprintf("git ls-tree aborted while %s at %s: %s", abortPhase, safeBase, prescreens.RedactSecretsInText(ctx.Err().Error())),
+			Err: ctx.Err(),
+		}
+	}
+	return &CheckBarError{
+		Msg: fmt.Sprintf("unable to %s at %s: %s", failPhase, safeBase, prescreens.FormatGitErrDetail(err, stderr)),
+		Err: err,
+	}
+}
+
 func loadBaseSpecialistBlobs(
 	ctx context.Context,
 	gitToplevel string,
@@ -2052,17 +2128,7 @@ func loadBaseSpecialistBlobs(
 		":(literal)"+gitRepoDir,
 	)
 	if lsErr != nil {
-		safeBase := PythonReprString(prescreens.RedactSecretsInText(effectiveBase))
-		if ctx.Err() != nil {
-			return nil, &CheckBarError{
-				Msg: fmt.Sprintf("git ls-tree aborted while checking base specialists at %s: %s", safeBase, prescreens.RedactSecretsInText(ctx.Err().Error())),
-				Err: ctx.Err(),
-			}
-		}
-		return nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to list base specialist tree at %s: %s", safeBase, prescreens.FormatGitErrDetail(lsErr, lsRes.Stderr)),
-			Err: lsErr,
-		}
+		return nil, wrapLsTreeError(ctx, effectiveBase, "checking base specialists", "list base specialist tree", lsErr, lsRes.Stderr)
 	}
 
 	parseLsTreeBlobEntries(lsRes.Stdout, func(gitPath string, blob baseSpecialistBlob) {
@@ -2119,17 +2185,7 @@ func loadBaseSpecialistBlobs(
 				node.oid,
 			)
 			if tErr != nil {
-				safeBase := PythonReprString(prescreens.RedactSecretsInText(effectiveBase))
-				if ctx.Err() != nil {
-					return nil, &CheckBarError{
-						Msg: fmt.Sprintf("git ls-tree aborted while traversing base specialist path at %s: %s", safeBase, prescreens.RedactSecretsInText(ctx.Err().Error())),
-						Err: ctx.Err(),
-					}
-				}
-				return nil, &CheckBarError{
-					Msg: fmt.Sprintf("unable to traverse base specialist tree at %s: %s", safeBase, prescreens.FormatGitErrDetail(tErr, tRes.Stderr)),
-					Err: tErr,
-				}
+				return nil, wrapLsTreeError(ctx, effectiveBase, "traversing base specialist path", "traverse base specialist tree", tErr, tRes.Stderr)
 			}
 			for _, child := range parseLsTreeSubtrees(tRes.Stdout, seg) {
 				if seenOID[child.oid] {
@@ -2170,17 +2226,7 @@ func loadBaseSpecialistBlobs(
 			leaf.oid,
 		)
 		if subErr != nil {
-			safeBase := PythonReprString(prescreens.RedactSecretsInText(effectiveBase))
-			if ctx.Err() != nil {
-				return nil, &CheckBarError{
-					Msg: fmt.Sprintf("git ls-tree aborted while listing base specialists at %s: %s", safeBase, prescreens.RedactSecretsInText(ctx.Err().Error())),
-					Err: ctx.Err(),
-				}
-			}
-			return nil, &CheckBarError{
-				Msg: fmt.Sprintf("unable to list base specialist tree at %s: %s", safeBase, prescreens.FormatGitErrDetail(subErr, subRes.Stderr)),
-				Err: subErr,
-			}
+			return nil, wrapLsTreeError(ctx, effectiveBase, "listing base specialists", "list base specialist tree", subErr, subRes.Stderr)
 		}
 		parseLsTreeBlobEntries(subRes.Stdout, func(subPath string, blob baseSpecialistBlob) {
 			rel := repoDir + "/" + subPath
@@ -2428,20 +2474,12 @@ func checkSpecialistGeneratedAt(
 	cfg *config.Config,
 	gitCache *gitContextCache,
 ) (checks.CheckResult, []SpecialistGeneratedAtViolation, error) {
-	if cfg == nil {
-		return checks.CheckResult{}, nil, &CheckBarError{Msg: "config must not be nil"}
+	ctx, skipRes, err := validateProjectModeBarGate(ctx, cfg, "specialist_generated_at")
+	if err != nil {
+		return checks.CheckResult{}, nil, err
 	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, nil, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	if cfg.Mode != config.ModeProject {
-		return checks.CheckResult{
-			Name:   "specialist_generated_at",
-			Status: checks.StatusPass,
-			Detail: "skipped (not in project mode)",
-		}, []SpecialistGeneratedAtViolation{}, nil
+	if skipRes != nil {
+		return *skipRes, []SpecialistGeneratedAtViolation{}, nil
 	}
 	if cfg.Specialists.Storage != "repo" {
 		return checks.CheckResult{
@@ -2460,69 +2498,12 @@ func checkSpecialistGeneratedAt(
 		}, []SpecialistGeneratedAtViolation{}, nil
 	}
 
-	gctx, err := gitCache.get()
+	gctx, changedPaths, gitSkipRes, err := collectBaseDiffGateChangedPaths(root, gitCache, "specialist_generated_at")
 	if err != nil {
 		return checks.CheckResult{}, nil, err
 	}
-	if !gctx.inGitRepo {
-		if gctx.gitUnavailable {
-			return checks.CheckResult{
-				Name:   "specialist_generated_at",
-				Status: checks.StatusPass,
-				Detail: "skipped (git executable not available)",
-			}, []SpecialistGeneratedAtViolation{}, nil
-		}
-		return checks.CheckResult{
-			Name:   "specialist_generated_at",
-			Status: checks.StatusPass,
-			Detail: "skipped (not a git repository)",
-		}, []SpecialistGeneratedAtViolation{}, nil
-	}
-	if gctx.toplevelResolveErr != nil {
-		return checks.CheckResult{}, nil, &CheckBarError{
-			Msg: fmt.Sprintf(
-				"unable to resolve git worktree for %s: %s",
-				prescreens.RedactSecretsInText(root),
-				prescreens.RedactSecretsInText(gctx.toplevelResolveErr.Error()),
-			),
-			Err: gctx.toplevelResolveErr,
-		}
-	}
-	if gctx.headSHA == "" {
-		return checks.CheckResult{
-			Name:   "specialist_generated_at",
-			Status: checks.StatusPass,
-			Detail: "skipped (HEAD has no commits yet)",
-		}, []SpecialistGeneratedAtViolation{}, nil
-	}
-	if gctx.diffBase == "" {
-		return checks.CheckResult{
-			Name:   "specialist_generated_at",
-			Status: checks.StatusPass,
-			Detail: fmt.Sprintf("skipped (base ref %s not found)", PythonReprString(prescreens.RedactSecretsInText(gctx.effectiveBase))),
-		}, []SpecialistGeneratedAtViolation{}, nil
-	}
-
-	changedPaths := make(map[string]bool)
-
-	// 1. Committed diff merge-base..HEAD (reusing cached diff output)
-	diffStdout, diffErr := gitCache.committedDiffNameStatusZ(gctx)
-	if diffErr != nil {
-		return checks.CheckResult{}, nil, diffErr
-	}
-	for _, rel := range parseDiffChangedPathsZ(diffStdout, gctx.repoSubpath, gctx.caseInsensitive) {
-		changedPaths[rel] = true
-	}
-
-	// 2. Staged index and working tree changes (reusing cached porcelain status)
-	if gctx.porcelainErr != nil {
-		return checks.CheckResult{}, nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(gctx.porcelainErr, gctx.porcelainRes.Stderr)),
-			Err: gctx.porcelainErr,
-		}
-	}
-	for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
-		changedPaths[rel] = true
+	if gitSkipRes != nil {
+		return *gitSkipRes, []SpecialistGeneratedAtViolation{}, nil
 	}
 
 	return evaluateSpecialistGeneratedAt(
@@ -2569,10 +2550,7 @@ func isRegularFileInOpenRoot(rootHandle *os.Root, relPath string) bool {
 	}
 	leaf := parts[len(parts)-1]
 	linfo, lerr := cur.Lstat(leaf)
-	if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) || !linfo.Mode().IsRegular() {
-		return false
-	}
-	return true
+	return lerr == nil && !fsutil.IsInfoSymlinkOrJunction(linfo) && linfo.Mode().IsRegular()
 }
 
 func formatRepoSpecialistsFreshResult(violations []RepoSpecialistFreshnessViolation, checkedCount int) checks.CheckResult {
@@ -2606,20 +2584,12 @@ func checkRepoSpecialistsFresh(
 	if err := ctx.Err(); err != nil {
 		return checks.CheckResult{}, nil, err
 	}
-	if cfg == nil {
-		return checks.CheckResult{}, nil, &CheckBarError{Msg: "config must not be nil"}
+	ctx, skipRes, err := validateProjectModeBarGate(ctx, cfg, "repo_specialists_fresh")
+	if err != nil {
+		return checks.CheckResult{}, nil, err
 	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, nil, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	if cfg.Mode != config.ModeProject {
-		return checks.CheckResult{
-			Name:   "repo_specialists_fresh",
-			Status: checks.StatusPass,
-			Detail: "skipped (not in project mode)",
-		}, []RepoSpecialistFreshnessViolation{}, nil
+	if skipRes != nil {
+		return *skipRes, []RepoSpecialistFreshnessViolation{}, nil
 	}
 	if cfg.Specialists.Storage != string(skills.TailoredStorageRepo) {
 		return checks.CheckResult{
@@ -3078,20 +3048,12 @@ func checkIntentPropagationFromPaths(
 	changedPaths map[string]bool,
 	caseInsensitive bool,
 ) (checks.CheckResult, error) {
-	if cfg == nil {
-		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
+	_, skipRes, err := validateProjectModeBarGate(nil, cfg, "intent_propagation")
+	if err != nil {
+		return checks.CheckResult{}, err
 	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	if cfg.Mode != config.ModeProject {
-		return checks.CheckResult{
-			Name:   "intent_propagation",
-			Status: checks.StatusPass,
-			Detail: "skipped (not in project mode)",
-		}, nil
+	if skipRes != nil {
+		return *skipRes, nil
 	}
 	rawIntent := strings.TrimSpace(cfg.Docs.Intent)
 	if rawIntent == "" {
@@ -3202,20 +3164,12 @@ func checkIntentPropagation(
 	cfg *config.Config,
 	gitCache *gitContextCache,
 ) (checks.CheckResult, error) {
-	if cfg == nil {
-		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
+	_, skipRes, err := validateProjectModeBarGate(ctx, cfg, "intent_propagation")
+	if err != nil {
+		return checks.CheckResult{}, err
 	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	if cfg.Mode != config.ModeProject {
-		return checks.CheckResult{
-			Name:   "intent_propagation",
-			Status: checks.StatusPass,
-			Detail: "skipped (not in project mode)",
-		}, nil
+	if skipRes != nil {
+		return *skipRes, nil
 	}
 	if normalizeRepoRelDir(cfg.Docs.Intent) == "" {
 		return checks.CheckResult{
@@ -3225,101 +3179,15 @@ func checkIntentPropagation(
 		}, nil
 	}
 
-	gctx, err := gitCache.get()
+	gctx, changedPaths, gitSkipRes, err := collectBaseDiffGateChangedPaths(root, gitCache, "intent_propagation")
 	if err != nil {
 		return checks.CheckResult{}, err
 	}
-	if !gctx.inGitRepo {
-		if gctx.gitUnavailable {
-			return checks.CheckResult{
-				Name:   "intent_propagation",
-				Status: checks.StatusPass,
-				Detail: "skipped (git executable not available)",
-			}, nil
-		}
-		return checks.CheckResult{
-			Name:   "intent_propagation",
-			Status: checks.StatusPass,
-			Detail: "skipped (not a git repository)",
-		}, nil
-	}
-	if gctx.toplevelResolveErr != nil {
-		return checks.CheckResult{}, &CheckBarError{
-			Msg: fmt.Sprintf(
-				"unable to resolve git worktree for %s: %s",
-				prescreens.RedactSecretsInText(root),
-				prescreens.RedactSecretsInText(gctx.toplevelResolveErr.Error()),
-			),
-			Err: gctx.toplevelResolveErr,
-		}
-	}
-	if gctx.headSHA == "" {
-		return checks.CheckResult{
-			Name:   "intent_propagation",
-			Status: checks.StatusPass,
-			Detail: "skipped (HEAD has no commits yet)",
-		}, nil
-	}
-	if gctx.diffBase == "" {
-		return checks.CheckResult{
-			Name:   "intent_propagation",
-			Status: checks.StatusPass,
-			Detail: fmt.Sprintf("skipped (base ref %s not found)", PythonReprString(prescreens.RedactSecretsInText(gctx.effectiveBase))),
-		}, nil
-	}
-
-	changedPaths := make(map[string]bool)
-
-	// 1. Committed diff merge-base..HEAD (reusing cached diff output)
-	diffStdout, diffErr := gitCache.committedDiffNameStatusZ(gctx)
-	if diffErr != nil {
-		return checks.CheckResult{}, diffErr
-	}
-	for _, rel := range parseDiffChangedPathsZ(diffStdout, gctx.repoSubpath, gctx.caseInsensitive) {
-		changedPaths[rel] = true
-	}
-
-	// 2. Staged index and working tree changes (reusing cached porcelain status)
-	if gctx.porcelainErr != nil {
-		return checks.CheckResult{}, &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(gctx.porcelainErr, gctx.porcelainRes.Stderr)),
-			Err: gctx.porcelainErr,
-		}
-	}
-	for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
-		changedPaths[rel] = true
+	if gitSkipRes != nil {
+		return *gitSkipRes, nil
 	}
 
 	return checkIntentPropagationFromPaths(root, cfg, changedPaths, gctx.caseInsensitive)
-}
-
-func joinPreservingRaw(base, rel string) string {
-	sep := string(os.PathSeparator)
-	var parts []string
-	start := 0
-	for i := 0; i < len(rel); i++ {
-		if rel[i] == '/' || rel[i] == '\\' {
-			if i > start {
-				parts = append(parts, rel[start:i])
-			}
-			start = i + 1
-		}
-	}
-	if start < len(rel) {
-		parts = append(parts, rel[start:])
-	}
-	if len(parts) == 0 {
-		return base
-	}
-	tail := strings.Join(parts, sep)
-	if strings.HasSuffix(base, "/") || strings.HasSuffix(base, `\`) {
-		trimmed := strings.TrimRight(base, `/\`)
-		if trimmed == "" {
-			return sep + tail
-		}
-		return trimmed + sep + tail
-	}
-	return base + sep + tail
 }
 
 func isTestsDocMarkdownFile(name string) bool {
@@ -3784,7 +3652,7 @@ func ScanTestsDocForFigures(repoRoot, docsTestsPath string, allowISODates bool) 
 	}
 	docTarget := expandedDoc
 	if !fsutil.IsAnchoredPath(docsTestsPath) && !fsutil.IsAnchoredPath(expandedDoc) {
-		docTarget = joinPreservingRaw(root, expandedDoc)
+		docTarget = fsutil.JoinPreservingRaw(root, expandedDoc)
 	}
 
 	contained, err := fsutil.EnsureContained(root, docTarget)
@@ -3878,7 +3746,7 @@ func checkNoTestFiguresGate(
 	}
 	docTarget := expandedDoc
 	if !fsutil.IsAnchoredPath(docsTests) && !fsutil.IsAnchoredPath(expandedDoc) {
-		docTarget = joinPreservingRaw(root, expandedDoc)
+		docTarget = fsutil.JoinPreservingRaw(root, expandedDoc)
 	}
 
 	contained, err := fsutil.EnsureContained(root, docTarget)
@@ -3937,26 +3805,13 @@ func checkNoTestFiguresGate(
 }
 
 func partitionDiffPathsZ(raw, repoSubpath string, exemptPatterns []string, caseInsensitive bool) (reviewableRel, exemptGit []string) {
-	tokens := strings.Split(raw, "\x00")
 	seenRel := make(map[string]bool)
 	reviewableGit := make(map[string]bool)
 	var exemptGitCandidates []string
 
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		status := tokens[idx]
-		idx++
-		if status == "" {
-			continue
-		}
-		if status[0] == 'R' || status[0] == 'C' {
-			if idx+1 >= total {
-				break
-			}
-			oldGit := tokens[idx]
-			newGit := tokens[idx+1]
-			idx += 2
+	forEachDiffNameStatusZEntry(raw, func(_, pathA, pathB string, isRenameOrCopy bool) {
+		if isRenameOrCopy {
+			oldGit, newGit := pathA, pathB
 			oldRel, oldInside := prescreens.ToRepoRel(oldGit, repoSubpath, caseInsensitive)
 			newRel, newInside := prescreens.ToRepoRel(newGit, repoSubpath, caseInsensitive)
 			exempt := oldInside && newInside &&
@@ -3972,25 +3827,21 @@ func partitionDiffPathsZ(raw, repoSubpath string, exemptPatterns []string, caseI
 					reviewableRel = append(reviewableRel, newRel)
 				}
 			}
+			return
+		}
+		gitPath := pathA
+		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		exempt := inside && prescreens.IsPathExempt(rel, exemptPatterns)
+		if exempt {
+			exemptGitCandidates = append(exemptGitCandidates, gitPath)
 		} else {
-			if idx >= total {
-				break
-			}
-			gitPath := tokens[idx]
-			idx++
-			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-			exempt := inside && prescreens.IsPathExempt(rel, exemptPatterns)
-			if exempt {
-				exemptGitCandidates = append(exemptGitCandidates, gitPath)
-			} else {
-				reviewableGit[gitPath] = true
-				if inside && rel != "" && rel != "." && !seenRel[rel] {
-					seenRel[rel] = true
-					reviewableRel = append(reviewableRel, rel)
-				}
+			reviewableGit[gitPath] = true
+			if inside && rel != "" && rel != "." && !seenRel[rel] {
+				seenRel[rel] = true
+				reviewableRel = append(reviewableRel, rel)
 			}
 		}
-	}
+	})
 
 	seenEx := make(map[string]bool)
 	for _, p := range exemptGitCandidates {
@@ -4008,31 +3859,16 @@ type porcelainPathEntry struct {
 }
 
 func parsePorcelainUntrackedZ(raw, repoSubpath string, caseInsensitive bool) []porcelainPathEntry {
-	tokens := strings.Split(raw, "\x00")
 	var untracked []porcelainPathEntry
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		entry := tokens[idx]
-		idx++
-		if len(entry) < 4 {
-			continue
+	forEachPorcelainZEntry(raw, func(xy, gitPath, _ string, _ bool) {
+		if xy != "??" {
+			return
 		}
-		xy := entry[:2]
-		gitPath := entry[3:]
-		if strings.ContainsAny(xy, "RC") {
-			if idx < total {
-				idx++
-			}
-			continue
+		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		if inside && rel != "" && rel != "." {
+			untracked = append(untracked, porcelainPathEntry{rel: rel, gitPath: gitPath})
 		}
-		if xy == "??" {
-			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-			if inside && rel != "" && rel != "." {
-				untracked = append(untracked, porcelainPathEntry{rel: rel, gitPath: gitPath})
-			}
-		}
-	}
+	})
 	return untracked
 }
 
@@ -4046,40 +3882,25 @@ func parsePorcelainDivergentZ(
 	exemptPatterns []string,
 	caseInsensitive bool,
 ) []porcelainPathEntry {
-	tokens := strings.Split(raw, "\x00")
 	var divergent []porcelainPathEntry
 	seenGit := make(map[string]bool)
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		entry := tokens[idx]
-		idx++
-		if len(entry) < 4 {
-			continue
-		}
-		xy := entry[:2]
-		gitPath := entry[3:]
-		if strings.ContainsAny(xy, "RC") {
-			if idx < total {
-				idx++
-			}
-		}
+	forEachPorcelainZEntry(raw, func(xy, gitPath, _ string, _ bool) {
 		x, y := xy[0], xy[1]
 		if x == '?' || x == '!' || y == ' ' {
-			continue
+			return
 		}
 		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
 		if !inside || rel == "" || rel == "." {
-			continue
+			return
 		}
 		if prescreens.IsPathExempt(rel, exemptPatterns) {
-			continue
+			return
 		}
 		if !seenGit[gitPath] {
 			seenGit[gitPath] = true
 			divergent = append(divergent, porcelainPathEntry{rel: rel, gitPath: gitPath})
 		}
-	}
+	})
 	return divergent
 }
 
@@ -4094,51 +3915,34 @@ func parsePorcelainHeadDivergentZ(
 	exemptPatterns []string,
 	caseInsensitive bool,
 ) []porcelainPathEntry {
-	tokens := strings.Split(raw, "\x00")
 	var headDivergent []porcelainPathEntry
 	seenGit := make(map[string]bool)
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		entry := tokens[idx]
-		idx++
-		if len(entry) < 4 {
-			continue
+	appendCandidate := func(gitPath string) {
+		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		if !inside || rel == "" || rel == "." {
+			return
 		}
-		xy := entry[:2]
-		destGit := entry[3:]
-		srcGit := ""
-		hasSrc := false
-		if strings.ContainsAny(xy, "RC") && idx < total {
-			srcGit = tokens[idx]
-			idx++
-			hasSrc = true
+		if prescreens.IsPathExempt(rel, exemptPatterns) {
+			return
 		}
-		x, y := xy[0], xy[1]
-		if x == ' ' || x == '?' || x == '!' {
-			continue
-		}
-		if x == 'A' && y != 'U' && y != 'A' {
-			continue
-		}
-		candidates := []string{destGit}
-		if hasSrc && srcGit != "" {
-			candidates = append(candidates, srcGit)
-		}
-		for _, gitPath := range candidates {
-			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-			if !inside || rel == "" || rel == "." {
-				continue
-			}
-			if prescreens.IsPathExempt(rel, exemptPatterns) {
-				continue
-			}
-			if !seenGit[gitPath] {
-				seenGit[gitPath] = true
-				headDivergent = append(headDivergent, porcelainPathEntry{rel: rel, gitPath: gitPath})
-			}
+		if !seenGit[gitPath] {
+			seenGit[gitPath] = true
+			headDivergent = append(headDivergent, porcelainPathEntry{rel: rel, gitPath: gitPath})
 		}
 	}
+	forEachPorcelainZEntry(raw, func(xy, destGit, srcGit string, hasSrc bool) {
+		x, y := xy[0], xy[1]
+		if x == ' ' || x == '?' || x == '!' {
+			return
+		}
+		if x == 'A' && y != 'U' && y != 'A' {
+			return
+		}
+		appendCandidate(destGit)
+		if hasSrc && srcGit != "" {
+			appendCandidate(srcGit)
+		}
+	})
 	return headDivergent
 }
 
@@ -4547,6 +4351,44 @@ func resolveRepoRoot(repoRoot string) (string, error) {
 	return root, nil
 }
 
+func prepareGitBarGate(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	baseRef *string,
+) (context.Context, string, *gitContextCache, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return nil, "", nil, &CheckBarError{Msg: "config must not be nil"}
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return nil, "", nil, &CheckBarError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
+	resolvedRoot, err := resolveRepoRoot(root)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	var validatedBase *string
+	if baseRef != nil {
+		b, berr := validateBarBaseRef(*baseRef)
+		if berr != nil {
+			return nil, "", nil, berr
+		}
+		validatedBase = &b
+	}
+	gitCache := &gitContextCache{
+		ctx:             ctx,
+		root:            resolvedRoot,
+		cfg:             cfg,
+		explicitBaseRef: validatedBase,
+	}
+	return ctx, resolvedRoot, gitCache, nil
+}
+
 // CheckProtectedFilesGate evaluates the protected_files Bar gate using an
 // already-loaded Config without re-loading config, running 27-language
 // doc_readers, or spawning redundant prescreen git commands.
@@ -4557,34 +4399,9 @@ func CheckProtectedFilesGate(
 	allowProtected bool,
 	baseRef *string,
 ) (checks.CheckResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg == nil {
-		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	resolvedRoot, err := resolveRepoRoot(root)
+	ctx, resolvedRoot, gitCache, err := prepareGitBarGate(ctx, root, cfg, baseRef)
 	if err != nil {
 		return checks.CheckResult{}, err
-	}
-	var validatedBase *string
-	if baseRef != nil {
-		b, berr := validateBarBaseRef(*baseRef)
-		if berr != nil {
-			return checks.CheckResult{}, berr
-		}
-		validatedBase = &b
-	}
-	gitCache := &gitContextCache{
-		ctx:             ctx,
-		root:            resolvedRoot,
-		cfg:             cfg,
-		explicitBaseRef: validatedBase,
 	}
 	res, _, err := checkProtectedFiles(ctx, resolvedRoot, cfg, allowProtected, gitCache)
 	if err != nil {
@@ -4637,34 +4454,9 @@ func CheckSpecialistGeneratedAtGate(
 	cfg *config.Config,
 	baseRef *string,
 ) (checks.CheckResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg == nil {
-		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	resolvedRoot, err := resolveRepoRoot(root)
+	ctx, resolvedRoot, gitCache, err := prepareGitBarGate(ctx, root, cfg, baseRef)
 	if err != nil {
 		return checks.CheckResult{}, err
-	}
-	var validatedBase *string
-	if baseRef != nil {
-		b, berr := validateBarBaseRef(*baseRef)
-		if berr != nil {
-			return checks.CheckResult{}, berr
-		}
-		validatedBase = &b
-	}
-	gitCache := &gitContextCache{
-		ctx:             ctx,
-		root:            resolvedRoot,
-		cfg:             cfg,
-		explicitBaseRef: validatedBase,
 	}
 	res, _, err := checkSpecialistGeneratedAt(ctx, resolvedRoot, cfg, gitCache)
 	if err != nil {
@@ -4714,34 +4506,9 @@ func CheckIntentPropagationGate(
 	cfg *config.Config,
 	baseRef *string,
 ) (checks.CheckResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg == nil {
-		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	resolvedRoot, err := resolveRepoRoot(root)
+	ctx, resolvedRoot, gitCache, err := prepareGitBarGate(ctx, root, cfg, baseRef)
 	if err != nil {
 		return checks.CheckResult{}, err
-	}
-	var validatedBase *string
-	if baseRef != nil {
-		b, berr := validateBarBaseRef(*baseRef)
-		if berr != nil {
-			return checks.CheckResult{}, berr
-		}
-		validatedBase = &b
-	}
-	gitCache := &gitContextCache{
-		ctx:             ctx,
-		root:            resolvedRoot,
-		cfg:             cfg,
-		explicitBaseRef: validatedBase,
 	}
 	return checkIntentPropagation(ctx, resolvedRoot, cfg, gitCache)
 }
@@ -4757,34 +4524,9 @@ func CheckFoldedGitBarGates(
 	allowProtected bool,
 	baseRef *string,
 ) (protCheck, specGenCheck, intentPropCheck checks.CheckResult, err error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg == nil {
-		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	resolvedRoot, err := resolveRepoRoot(root)
+	ctx, resolvedRoot, gitCache, err := prepareGitBarGate(ctx, root, cfg, baseRef)
 	if err != nil {
 		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
-	}
-	var validatedBase *string
-	if baseRef != nil {
-		b, berr := validateBarBaseRef(*baseRef)
-		if berr != nil {
-			return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, berr
-		}
-		validatedBase = &b
-	}
-	gitCache := &gitContextCache{
-		ctx:             ctx,
-		root:            resolvedRoot,
-		cfg:             cfg,
-		explicitBaseRef: validatedBase,
 	}
 	protCheck, _, err = checkProtectedFiles(ctx, resolvedRoot, cfg, allowProtected, gitCache)
 	if err != nil {
@@ -4817,6 +4559,79 @@ type ResolvedGitInput struct {
 	WorktreeChangedPaths  []string
 }
 
+func collectResolvedGitChangedPaths(
+	ctx context.Context,
+	gitIn ResolvedGitInput,
+	resolvedTop string,
+) (map[string]bool, error) {
+	changedPaths := make(map[string]bool, len(gitIn.CommittedChangedPaths))
+	for _, rel := range gitIn.CommittedChangedPaths {
+		if rel != "" && rel != "." {
+			changedPaths[rel] = true
+		}
+	}
+
+	if !gitIn.HasWorktreeChanges {
+		return changedPaths, nil
+	}
+	if gitIn.WorktreeChangedPaths != nil {
+		for _, rel := range gitIn.WorktreeChangedPaths {
+			if rel != "" && rel != "." {
+				changedPaths[rel] = true
+			}
+		}
+		return changedPaths, nil
+	}
+
+	if resolvedTop == "" {
+		if strings.TrimSpace(gitIn.GitToplevel) == "" {
+			return nil, &CheckBarError{Msg: "resolved git toplevel must not be empty"}
+		}
+		var topErr error
+		resolvedTop, topErr = fsutil.ResolveDirStrictCycles(gitIn.GitToplevel)
+		if topErr != nil {
+			return nil, &CheckBarError{
+				Msg: fmt.Sprintf(
+					"unable to resolve git worktree %s: %s",
+					prescreens.RedactSecretsInText(gitIn.GitToplevel),
+					prescreens.RedactSecretsInText(topErr.Error()),
+				),
+				Err: topErr,
+			}
+		}
+	}
+
+	scope := "."
+	if gitIn.RepoSubpath != "" {
+		if gitIn.CaseInsensitive {
+			scope = ":(icase,literal)" + gitIn.RepoSubpath
+		} else {
+			scope = ":(literal)" + gitIn.RepoSubpath
+		}
+	}
+	statusRes, statusErr := gitutil.RunGit(
+		ctx,
+		resolvedTop,
+		"-c", "core.quotepath=false",
+		"status",
+		"--porcelain",
+		"-z",
+		"--untracked-files=all",
+		"--",
+		scope,
+	)
+	if statusErr != nil {
+		return nil, &CheckBarError{
+			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
+			Err: statusErr,
+		}
+	}
+	for _, rel := range parsePorcelainChangedPathsZ(statusRes.Stdout, gitIn.RepoSubpath, gitIn.CaseInsensitive) {
+		changedPaths[rel] = true
+	}
+	return changedPaths, nil
+}
+
 // CheckSpecialistGeneratedAtWithResolvedGit evaluates specialist_generated_at
 // using git state already resolved by the caller, running zero extra git
 // subprocesses on clean delivery trees when no specialist files changed.
@@ -4826,23 +4641,12 @@ func CheckSpecialistGeneratedAtWithResolvedGit(
 	cfg *config.Config,
 	gitIn ResolvedGitInput,
 ) (checks.CheckResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
+	ctx, skipRes, err := validateProjectModeBarGate(ctx, cfg, "specialist_generated_at")
+	if err != nil {
+		return checks.CheckResult{}, err
 	}
-	if cfg == nil {
-		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	if cfg.Mode != config.ModeProject {
-		return checks.CheckResult{
-			Name:   "specialist_generated_at",
-			Status: checks.StatusPass,
-			Detail: "skipped (not in project mode)",
-		}, nil
+	if skipRes != nil {
+		return *skipRes, nil
 	}
 	if cfg.Specialists.Storage != "repo" {
 		return checks.CheckResult{
@@ -4896,50 +4700,9 @@ func CheckSpecialistGeneratedAtWithResolvedGit(
 		return checks.CheckResult{}, berr
 	}
 
-	changedPaths := make(map[string]bool, len(gitIn.CommittedChangedPaths))
-	for _, rel := range gitIn.CommittedChangedPaths {
-		if rel != "" && rel != "." {
-			changedPaths[rel] = true
-		}
-	}
-
-	if gitIn.HasWorktreeChanges {
-		if gitIn.WorktreeChangedPaths != nil {
-			for _, rel := range gitIn.WorktreeChangedPaths {
-				if rel != "" && rel != "." {
-					changedPaths[rel] = true
-				}
-			}
-		} else {
-			scope := "."
-			if gitIn.RepoSubpath != "" {
-				if gitIn.CaseInsensitive {
-					scope = ":(icase,literal)" + gitIn.RepoSubpath
-				} else {
-					scope = ":(literal)" + gitIn.RepoSubpath
-				}
-			}
-			statusRes, statusErr := gitutil.RunGit(
-				ctx,
-				resolvedTop,
-				"-c", "core.quotepath=false",
-				"status",
-				"--porcelain",
-				"-z",
-				"--untracked-files=all",
-				"--",
-				scope,
-			)
-			if statusErr != nil {
-				return checks.CheckResult{}, &CheckBarError{
-					Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
-					Err: statusErr,
-				}
-			}
-			for _, rel := range parsePorcelainChangedPathsZ(statusRes.Stdout, gitIn.RepoSubpath, gitIn.CaseInsensitive) {
-				changedPaths[rel] = true
-			}
-		}
+	changedPaths, err := collectResolvedGitChangedPaths(ctx, gitIn, resolvedTop)
+	if err != nil {
+		return checks.CheckResult{}, err
 	}
 
 	effectiveBase := gitIn.EffectiveBase
@@ -4972,23 +4735,12 @@ func CheckIntentPropagationWithResolvedGit(
 	cfg *config.Config,
 	gitIn ResolvedGitInput,
 ) (checks.CheckResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
+	ctx, skipRes, err := validateProjectModeBarGate(ctx, cfg, "intent_propagation")
+	if err != nil {
+		return checks.CheckResult{}, err
 	}
-	if cfg == nil {
-		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	if cfg.Mode != config.ModeProject {
-		return checks.CheckResult{
-			Name:   "intent_propagation",
-			Status: checks.StatusPass,
-			Detail: "skipped (not in project mode)",
-		}, nil
+	if skipRes != nil {
+		return *skipRes, nil
 	}
 	if normalizeRepoRelDir(cfg.Docs.Intent) == "" {
 		return checks.CheckResult{
@@ -5017,64 +4769,9 @@ func CheckIntentPropagationWithResolvedGit(
 		}, nil
 	}
 
-	changedPaths := make(map[string]bool, len(gitIn.CommittedChangedPaths))
-	for _, rel := range gitIn.CommittedChangedPaths {
-		if rel != "" && rel != "." {
-			changedPaths[rel] = true
-		}
-	}
-
-	if gitIn.HasWorktreeChanges {
-		if gitIn.WorktreeChangedPaths != nil {
-			for _, rel := range gitIn.WorktreeChangedPaths {
-				if rel != "" && rel != "." {
-					changedPaths[rel] = true
-				}
-			}
-		} else {
-			if strings.TrimSpace(gitIn.GitToplevel) == "" {
-				return checks.CheckResult{}, &CheckBarError{Msg: "resolved git toplevel must not be empty"}
-			}
-			resolvedTop, topErr := fsutil.ResolveDirStrictCycles(gitIn.GitToplevel)
-			if topErr != nil {
-				return checks.CheckResult{}, &CheckBarError{
-					Msg: fmt.Sprintf(
-						"unable to resolve git worktree %s: %s",
-						prescreens.RedactSecretsInText(gitIn.GitToplevel),
-						prescreens.RedactSecretsInText(topErr.Error()),
-					),
-					Err: topErr,
-				}
-			}
-			scope := "."
-			if gitIn.RepoSubpath != "" {
-				if gitIn.CaseInsensitive {
-					scope = ":(icase,literal)" + gitIn.RepoSubpath
-				} else {
-					scope = ":(literal)" + gitIn.RepoSubpath
-				}
-			}
-			statusRes, statusErr := gitutil.RunGit(
-				ctx,
-				resolvedTop,
-				"-c", "core.quotepath=false",
-				"status",
-				"--porcelain",
-				"-z",
-				"--untracked-files=all",
-				"--",
-				scope,
-			)
-			if statusErr != nil {
-				return checks.CheckResult{}, &CheckBarError{
-					Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
-					Err: statusErr,
-				}
-			}
-			for _, rel := range parsePorcelainChangedPathsZ(statusRes.Stdout, gitIn.RepoSubpath, gitIn.CaseInsensitive) {
-				changedPaths[rel] = true
-			}
-		}
+	changedPaths, err := collectResolvedGitChangedPaths(ctx, gitIn, "")
+	if err != nil {
+		return checks.CheckResult{}, err
 	}
 
 	return checkIntentPropagationFromPaths(resolvedRoot, cfg, changedPaths, gitIn.CaseInsensitive)

@@ -164,7 +164,7 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		chunksOut[i] = BaselineChunkJSON{
 			Index:                    ch.Index,
 			Subsystem:                prescreens.RedactSecretsInText(ch.Subsystem),
-			Files:                    redactStringSlice(ch.Files),
+			Files:                    prescreens.RedactStringSlice(ch.Files),
 			TotalBytes:               ch.TotalBytes,
 			Oversized:                ch.Oversized,
 			SecurityAuditRequired:    ch.SecurityAuditRequired,
@@ -187,7 +187,7 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		simplifyRoutingOut    *skills.DiffSkillRoutingJSON
 	)
 	if r.SimplifyMode {
-		sp := redactStringSlice(r.SimplifyScopePaths)
+		sp := prescreens.RedactStringSlice(r.SimplifyScopePaths)
 		simplifyScopePathsOut = &sp
 		oc := r.OwnerCheckinRequired
 		ownerCheckinOut = &oc
@@ -211,7 +211,7 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		Branch:                   r.Branch,
 		HeadSHA:                  r.HeadSHA,
 		Dirty:                    r.Dirty,
-		DirtyFiles:               redactStringSlice(r.DirtyFiles),
+		DirtyFiles:               prescreens.RedactStringSlice(r.DirtyFiles),
 		Checks:                   checksOut,
 		TotalTrackedFiles:        r.TotalTrackedFiles,
 		ExcludedFilesCount:       r.ExcludedFilesCount,
@@ -617,10 +617,6 @@ func isIgnoredByCompiledGlobs(relFile, fname string, compiled []compiledIgnoreGl
 	return false
 }
 
-func isIgnoredByGlobs(relFile, fname string, ignoreGlobs []string) bool {
-	return isIgnoredByCompiledGlobs(relFile, fname, compileIgnoreGlobs(ignoreGlobs))
-}
-
 // PrepareBaselineSweep deterministically partitions tracked non-exempt files
 // into subsystem baseline sweep chunks respecting max_bytes, runs pre-sweep
 // checks, audit surface detection, specialist skill routing, optional tests,
@@ -652,41 +648,14 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 
 	includeSkills := opts.IncludeSkills == nil || *opts.IncludeSkills
 
-	resolvedHome, err := resolveOptionalHomeDir(opts.HomeDir)
+	resolvedHome, skillsHome, err := resolveSweepHomeDirs(opts.HomeDir, opts.SkillsHome)
 	if err != nil {
 		return nil, err
 	}
-	skillsHome := resolvedHome
-	if opts.SkillsHome != "" {
-		skillsHome, err = resolveOptionalHomeDir(opts.SkillsHome)
-		if err != nil {
-			return nil, err
-		}
-	}
 
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	rootPre, err := resolveSweepRepoRoot(repoRoot)
 	if err != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	rootPre, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	info, statErr := os.Stat(rootPre)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, &SweepPrepError{Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot), Err: statErr}
-		}
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr), Err: statErr}
-	}
-	if !info.IsDir() {
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("repository path is not a directory: %s", rootPre)}
+		return nil, err
 	}
 
 	resolvedCfg, err := config.ResolveWithSources(ctx, rootPre, config.LoadOptions{

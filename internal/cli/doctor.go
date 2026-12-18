@@ -56,10 +56,7 @@ func (a *App) newDoctorCommand() *cobra.Command {
 				AllowMissingSpecialists: allowMissingSpecialists,
 				CacheDirOverride:        strings.TrimSpace(cacheDirFlag),
 			}
-			if cmd.Flags().Changed("min-free-disk-gb") {
-				v := minFreeDiskGB
-				opts.MinFreeGB = &v
-			}
+			applyChangedFlag(cmd.Flags(), "min-free-disk-gb", minFreeDiskGB, &opts.MinFreeGB)
 
 			report, err := doctor.RunDoctor(cmd.Context(), repo, opts)
 			if err != nil {

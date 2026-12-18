@@ -137,35 +137,6 @@ type FindDocReadersOptions struct {
 	CollectParseErrors bool
 }
 
-func joinPreservingRaw(base, rel string) string {
-	sep := string(os.PathSeparator)
-	var parts []string
-	start := 0
-	for i := 0; i < len(rel); i++ {
-		if rel[i] == '/' || rel[i] == '\\' {
-			if i > start {
-				parts = append(parts, rel[start:i])
-			}
-			start = i + 1
-		}
-	}
-	if start < len(rel) {
-		parts = append(parts, rel[start:])
-	}
-	if len(parts) == 0 {
-		return base
-	}
-	tail := strings.Join(parts, sep)
-	if strings.HasSuffix(base, "/") || strings.HasSuffix(base, `\`) {
-		trimmed := strings.TrimRight(base, `/\`)
-		if trimmed == "" {
-			return sep + tail
-		}
-		return trimmed + sep + tail
-	}
-	return base + sep + tail
-}
-
 func relPosixPath(root, target string) (string, error) {
 	rel, err := filepath.Rel(root, target)
 	if err != nil {
@@ -182,7 +153,7 @@ func resolveContainedTestRoot(repoRoot, testRoot string) (string, string) {
 	if fsutil.IsAnchoredPath(raw) {
 		return "", fmt.Sprintf("test root '%s' must be a relative path inside %s", testRoot, repoRoot)
 	}
-	candidate := joinPreservingRaw(repoRoot, raw)
+	candidate := fsutil.JoinPreservingRaw(repoRoot, raw)
 	resolved, err := fsutil.ResolvePathStrictCycles(candidate)
 	if err != nil {
 		return "", fmt.Sprintf("test root '%s' cannot be resolved: %v", testRoot, err)
@@ -209,7 +180,7 @@ func normalizeRelPosix(rel string) string {
 // os.SameFile.
 func openSubdirRoot(parent *os.Root, name string) (*os.Root, bool) {
 	linfo, err := parent.Lstat(name)
-	if err != nil || isInfoSymlinkOrJunction(linfo) || !linfo.IsDir() {
+	if err != nil || fsutil.IsInfoSymlinkOrJunction(linfo) || !linfo.IsDir() {
 		return nil, false
 	}
 	child, err := parent.OpenRoot(name)
@@ -1007,7 +978,7 @@ func CheckTestsParity(repoRoot string, opts CheckOptions) (*TestParityReport, er
 
 	docCandidate := expandedDoc
 	if !fsutil.IsAnchoredPath(docsTestsPath) && !fsutil.IsAnchoredPath(expandedDoc) {
-		docCandidate = joinPreservingRaw(root, expandedDoc)
+		docCandidate = fsutil.JoinPreservingRaw(root, expandedDoc)
 	}
 
 	report := NewTestParityReport()

@@ -40,10 +40,7 @@ func (a *App) newScaffoldCICommand() *cobra.Command {
 				Force:        force,
 				DryRun:       dryRun,
 			}
-			if cmd.Flags().Changed("base-branch") {
-				b := baseBranch
-				opts.BaseBranch = &b
-			}
+			applyChangedFlag(cmd.Flags(), "base-branch", baseBranch, &opts.BaseBranch)
 
 			report, err := scaffoldci.ScaffoldCI(cmd.Context(), repo, opts)
 			if err != nil {

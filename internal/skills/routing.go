@@ -306,6 +306,8 @@ type InferDomainsOptions struct {
 	SecurityFiles        []string
 	PerformanceSensitive bool
 	PerformanceFiles     []string
+	SimplifySensitive    bool
+	SimplifyFiles        []string
 	IncludeCodeReview    *bool
 	IncludeGitWorkflow   bool
 	IncludeTriage        bool
@@ -373,6 +375,8 @@ type MatchFromPathsOptions struct {
 	SecurityFiles        []string
 	PerformanceSensitive bool
 	PerformanceFiles     []string
+	SimplifySensitive    bool
+	SimplifyFiles        []string
 	IncludeCodeReview    *bool
 	IncludeGitWorkflow   bool
 	IncludeTriage        bool
@@ -582,6 +586,27 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 		})
 	}
 
+	if opts.SimplifySensitive {
+		hasRefactoring := false
+		for _, d := range inferred {
+			if d.Domain == "refactoring" {
+				hasRefactoring = true
+				break
+			}
+		}
+		if !hasRefactoring {
+			simplifyScope := dedupeNonEmptyStrings(opts.SimplifyFiles)
+			if len(simplifyScope) == 0 {
+				simplifyScope = slices.Clone(uniquePaths)
+			}
+			inferred = append(inferred, InferredDomain{
+				Domain: "refactoring",
+				Query:  DomainQuery("refactoring"),
+				Files:  simplifyScope,
+			})
+		}
+	}
+
 	if opts.IncludeGitWorkflow && len(uniquePaths) > 0 {
 		inferred = append(inferred, InferredDomain{
 			Domain: "git-workflow",
@@ -696,6 +721,8 @@ func MatchSkillsFromPaths(
 		SecurityFiles:        opts.SecurityFiles,
 		PerformanceSensitive: opts.PerformanceSensitive,
 		PerformanceFiles:     opts.PerformanceFiles,
+		SimplifySensitive:    opts.SimplifySensitive,
+		SimplifyFiles:        opts.SimplifyFiles,
 		IncludeCodeReview:    opts.IncludeCodeReview,
 		IncludeGitWorkflow:   opts.IncludeGitWorkflow,
 		IncludeTriage:        opts.IncludeTriage,
@@ -1503,7 +1530,7 @@ func MatchSkillsFromDiff(
 		effectiveBase = *opts.BaseRef
 	}
 	if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "invalid base ref %q: %v", redactSkillsText(effectiveBase), err)
+		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "invalid base ref %q: %v", prescreens.RedactSecretsInText(effectiveBase), err)
 	}
 
 	headRes, err := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
@@ -1512,16 +1539,16 @@ func MatchSkillsFromDiff(
 		return nil, DiffSkillRouting{}, nil, newSkillsError("HEAD has no commits yet")
 	}
 	if !oidHexRE.MatchString(headSHA) {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("unexpected HEAD commit OID: %q", redactSkillsText(headSHA))
+		return nil, DiffSkillRouting{}, nil, newSkillsError("unexpected HEAD commit OID: %q", prescreens.RedactSecretsInText(headSHA))
 	}
 
 	baseRes, err := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
 	baseSHA := strings.TrimSpace(baseRes.Stdout)
 	if err != nil || baseRes.ExitCode != 0 || baseSHA == "" {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("base ref %q could not be resolved; pass --base <ref>", redactSkillsText(effectiveBase))
+		return nil, DiffSkillRouting{}, nil, newSkillsError("base ref %q could not be resolved; pass --base <ref>", prescreens.RedactSecretsInText(effectiveBase))
 	}
 	if !oidHexRE.MatchString(baseSHA) {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("unexpected base commit OID for %q: %q", redactSkillsText(effectiveBase), redactSkillsText(baseSHA))
+		return nil, DiffSkillRouting{}, nil, newSkillsError("unexpected base commit OID for %q: %q", prescreens.RedactSecretsInText(effectiveBase), prescreens.RedactSecretsInText(baseSHA))
 	}
 
 	nameStatusRes, err := gitutil.RunGit(
@@ -1779,7 +1806,7 @@ func CollectTailorChangedFiles(
 	}
 	if explicitBase {
 		if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
-			return nil, wrapSkillsError(err, "invalid base ref %q: %v", redactSkillsText(effectiveBase), err)
+			return nil, wrapSkillsError(err, "invalid base ref %q: %v", prescreens.RedactSecretsInText(effectiveBase), err)
 		}
 	}
 
@@ -1813,7 +1840,7 @@ func CollectTailorChangedFiles(
 		hasBase := baseErr == nil && baseRes.ExitCode == 0 && oidHexRE.MatchString(baseSHA)
 		if !hasBase {
 			if explicitBase {
-				return nil, newSkillsError("base ref %q could not be resolved; pass --base <ref>", redactSkillsText(effectiveBase))
+				return nil, newSkillsError("base ref %q could not be resolved; pass --base <ref>", prescreens.RedactSecretsInText(effectiveBase))
 			}
 		} else {
 			nameStatusRes, diffErr := gitutil.RunGit(

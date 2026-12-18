@@ -73,22 +73,14 @@ type nitsListJSONPayload struct {
 }
 
 func (a *App) newNitsCommand() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "nits",
-		Short: "List, log, archive, or one-way sync categorized nits to GitHub Issues.",
-		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return fmt.Errorf("missing subcommand for nits (available: add, archive, sync-github, list)")
-		},
-	}
-
-	cmd.AddCommand(
+	return newParentCommand(
+		"nits",
+		"List, log, archive, or one-way sync categorized nits to GitHub Issues.",
 		a.newNitsAddCommand(),
 		a.newNitsArchiveCommand(),
 		a.newNitsSyncGitHubCommand(),
 		a.newNitsListCommand(),
 	)
-	return cmd
 }
 
 func (a *App) newNitsAddCommand() *cobra.Command {
@@ -132,14 +124,8 @@ func (a *App) newNitsAddCommand() *cobra.Command {
 				DryRun:    dryRun,
 				HomeDir:   homeDir,
 			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
-			if cmd.Flags().Changed("nits-dir") {
-				nd := nitsDir
-				opts.NitsDir = &nd
-			}
+			applyChangedFlag(cmd.Flags(), "branch", branch, &opts.Branch)
+			applyChangedFlag(cmd.Flags(), "nits-dir", nitsDir, &opts.NitsDir)
 
 			res, err := nits.AddNit(cmd.Context(), repoArg, opts)
 			if err != nil {
@@ -240,10 +226,7 @@ func (a *App) newNitsArchiveCommand() *cobra.Command {
 				DryRun:  dryRun,
 				HomeDir: homeDir,
 			}
-			if cmd.Flags().Changed("nits-dir") {
-				nd := nitsDir
-				opts.NitsDir = &nd
-			}
+			applyChangedFlag(cmd.Flags(), "nits-dir", nitsDir, &opts.NitsDir)
 
 			res, err := nits.ArchiveNits(cmd.Context(), repoArg, opts)
 			if err != nil {
@@ -354,14 +337,8 @@ func (a *App) newNitsSyncGitHubCommand() *cobra.Command {
 				DryRun:         dryRun,
 				HomeDir:        homeDir,
 			}
-			if cmd.Flags().Changed("repo") {
-				gr := githubRepo
-				opts.GitHubRepo = &gr
-			}
-			if cmd.Flags().Changed("nits-dir") {
-				nd := nitsDir
-				opts.NitsDir = &nd
-			}
+			applyChangedFlag(cmd.Flags(), "repo", githubRepo, &opts.GitHubRepo)
+			applyChangedFlag(cmd.Flags(), "nits-dir", nitsDir, &opts.NitsDir)
 
 			res, err := nits.SyncNitsGitHub(cmd.Context(), repoArg, opts)
 			if err != nil {
@@ -468,10 +445,7 @@ func (a *App) newNitsListCommand() *cobra.Command {
 				IncludeArchive: includeArchive,
 				HomeDir:        homeDir,
 			}
-			if cmd.Flags().Changed("nits-dir") {
-				nd := nitsDir
-				opts.NitsDir = &nd
-			}
+			applyChangedFlag(cmd.Flags(), "nits-dir", nitsDir, &opts.NitsDir)
 
 			res, err := nits.ListNits(cmd.Context(), repoArg, opts)
 			if err != nil {

@@ -211,6 +211,209 @@ func parseStringSliceStrict(raw any, fieldName string) ([]string, error) {
 	}
 }
 
+func parseOptionalField[T any](raw map[string]any, key, fieldName string, parse func(any, string) (T, error), dst *T) error {
+	v, ok := raw[key]
+	if !ok {
+		return nil
+	}
+	parsed, err := parse(v, fieldName)
+	if err != nil {
+		return err
+	}
+	*dst = parsed
+	return nil
+}
+
+func parseOptionalEnumStringField(raw map[string]any, key, fieldName string, validValues []string, dst *string) error {
+	v, ok := raw[key]
+	if !ok {
+		return nil
+	}
+	s, err := parseStringStrict(v, fieldName)
+	if err != nil {
+		return newConfigError("%s must be one of %s (got %v)", fieldName, strings.Join(validValues, ", "), v)
+	}
+	*dst = s
+	return nil
+}
+
+func parseOptionalStringFieldWithErr(raw map[string]any, key, fieldName, errMsg string, dst *string) error {
+	v, ok := raw[key]
+	if !ok {
+		return nil
+	}
+	s, err := parseStringStrict(v, fieldName)
+	if err != nil {
+		return newConfigError("%s", errMsg)
+	}
+	*dst = s
+	return nil
+}
+
+type validatedField struct {
+	key string
+	val any
+}
+
+func collectPresentFields(raw map[string]any, fields ...validatedField) map[string]any {
+	out := make(map[string]any, len(fields))
+	for _, f := range fields {
+		if _, ok := raw[f.key]; ok {
+			if sl, isSlice := f.val.([]string); isSlice {
+				out[f.key] = slices.Clone(sl)
+			} else {
+				out[f.key] = f.val
+			}
+		}
+	}
+	return out
+}
+
+func parseSchemaHeaderAndRootKeys(data map[string]any, cfgFile string) (int, bool, []string, error) {
+	var err error
+	schemaVersion := CurrentSchemaVersion
+	if wkCand, ok := data["stewardkit"].(map[string]any); ok {
+		if rawSV, hasSV := wkCand["schema_version"]; hasSV {
+			schemaVersion, err = parseSchemaVersion(rawSV)
+			if err != nil {
+				return 0, false, nil, err
+			}
+		}
+	}
+	isNewerSchema := schemaVersion > CurrentSchemaVersion
+	warnings := []string{}
+	if isNewerSchema {
+		warnings = append(warnings, fmt.Sprintf(
+			"%s: schema_version = %d is newer than supported version %d; unknown keys/tables will be ignored (upgrade stewardkit to use newer features)",
+			cfgFile, schemaVersion, CurrentSchemaVersion,
+		))
+	}
+
+	unknownRoot := sortedUnknownKeys(data, rootKeys)
+	if len(unknownRoot) > 0 {
+		if isNewerSchema {
+			warnings = append(warnings, fmt.Sprintf(
+				"%s: ignoring unknown top-level key(s) for schema_version %d: %s",
+				cfgFile, schemaVersion, strings.Join(unknownRoot, ", "),
+			))
+		} else {
+			return 0, false, nil, newConfigError(
+				"unknown top-level key(s) in %s: %s (all settings live under [stewardkit])",
+				cfgFile, strings.Join(unknownRoot, ", "),
+			)
+		}
+	}
+	return schemaVersion, isNewerSchema, warnings, nil
+}
+
+func expectUserTable(
+	wk map[string]any,
+	key string,
+	allowed, repoOnly map[string]bool,
+	cfgFile string,
+	isNewerSchema bool,
+	warnings *[]string,
+	schemaVersion int,
+) (map[string]any, error) {
+	raw, ok := wk[key]
+	if !ok {
+		return map[string]any{}, nil
+	}
+	m, isMap := raw.(map[string]any)
+	if !isMap {
+		return nil, newConfigError("[stewardkit.%s] in %s must be a table", key, cfgFile)
+	}
+	if err := checkUserTableKeys(
+		m, fmt.Sprintf("[stewardkit.%s]", key), allowed, repoOnly,
+		cfgFile, isNewerSchema, warnings, schemaVersion,
+	); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func extractLocalTableOverrides(
+	wk map[string]any,
+	tableName string,
+	lockedKeys, allKeys map[string]bool,
+	localFile string,
+) (map[string]any, error) {
+	out := map[string]any{}
+	raw, ok := wk[tableName]
+	if !ok {
+		return out, nil
+	}
+	m, isMap := raw.(map[string]any)
+	if !isMap {
+		return nil, newConfigError("[stewardkit.%s] in %s must be a table", tableName, localFile)
+	}
+	locked := sortedMatchingKeys(m, lockedKeys)
+	if len(locked) > 0 {
+		labels := make([]string, len(locked))
+		for i, k := range locked {
+			labels[i] = tableName + "." + k
+		}
+		return nil, newConfigError(
+			"key(s) %s in %s are locked to shared %s and cannot be overridden locally",
+			strings.Join(labels, ", "), localFile, ConfigFilename,
+		)
+	}
+	unknown := sortedUnknownKeys(m, allKeys)
+	if len(unknown) > 0 {
+		return nil, newConfigError(
+			"unknown [stewardkit.%s] key(s) in %s: %s",
+			tableName, localFile, strings.Join(unknown, ", "),
+		)
+	}
+	for k, v := range m {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func parseSharedSpecialistsFields(raw map[string]any, dst *SpecialistsConfig) error {
+	if err := parseOptionalEnumStringField(raw, "tailor_missing", "specialists.tailor_missing", ValidSpecialistsTailorMissing, &dst.TailorMissing); err != nil {
+		return err
+	}
+	if err := parseOptionalField(raw, "min_match_score", "specialists.min_match_score", parseFloatStrict, &dst.MinMatchScore); err != nil {
+		return err
+	}
+	if rawTTL, ok := raw["ttl_days"]; ok {
+		n, err := parseIntStrict(rawTTL, "specialists.ttl_days")
+		if err != nil {
+			return newConfigError("specialists.ttl_days must be an integer >= 0")
+		}
+		dst.TTLDays = n
+	}
+	if rawStale, ok := raw["installed_stale_days"]; ok {
+		n, err := parseIntStrict(rawStale, "specialists.installed_stale_days")
+		if err != nil {
+			return newConfigError("specialists.installed_stale_days must be an integer >= 0")
+		}
+		dst.InstalledStaleDays = n
+	}
+	return nil
+}
+
+func parseSimplifyFields(raw map[string]any, dst *SimplifyConfig) error {
+	if err := parseOptionalField(raw, "auto_sweep", "simplify.auto_sweep", parseBoolStrict, &dst.AutoSweep); err != nil {
+		return err
+	}
+	if err := parseOptionalField(raw, "dedup_prescreen", "simplify.dedup_prescreen", parseBoolStrict, &dst.DedupPrescreen); err != nil {
+		return err
+	}
+	if err := parseOptionalField(raw, "min_lines", "simplify.min_lines", parseIntStrict, &dst.MinLines); err != nil {
+		return err
+	}
+	if err := parseOptionalField(raw, "test_min_lines", "simplify.test_min_lines", parseIntStrict, &dst.TestMinLines); err != nil {
+		return err
+	}
+	if err := parseOptionalField(raw, "min_tokens", "simplify.min_tokens", parseIntStrict, &dst.MinTokens); err != nil {
+		return err
+	}
+	return parseOptionalField(raw, "ignore_globs", "simplify.ignore_globs", parseStringSliceStrict, &dst.IgnoreGlobs)
+}
+
 func parseHarnessesRaw(raw any) ([]string, error) {
 	switch v := raw.(type) {
 	case string:
@@ -347,39 +550,9 @@ func parseUserConfigTOML(rawText, ucFile string) (*UserConfig, error) {
 }
 
 func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, error) {
-	var err error
-
-	schemaVersion := CurrentSchemaVersion
-	if wkCand, ok := data["stewardkit"].(map[string]any); ok {
-		if rawSV, hasSV := wkCand["schema_version"]; hasSV {
-			schemaVersion, err = parseSchemaVersion(rawSV)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	isNewerSchema := schemaVersion > CurrentSchemaVersion
-	warnings := []string{}
-	if isNewerSchema {
-		warnings = append(warnings, fmt.Sprintf(
-			"%s: schema_version = %d is newer than supported version %d; unknown keys/tables will be ignored (upgrade stewardkit to use newer features)",
-			ucFile, schemaVersion, CurrentSchemaVersion,
-		))
-	}
-
-	unknownRoot := sortedUnknownKeys(data, rootKeys)
-	if len(unknownRoot) > 0 {
-		if isNewerSchema {
-			warnings = append(warnings, fmt.Sprintf(
-				"%s: ignoring unknown top-level key(s) for schema_version %d: %s",
-				ucFile, schemaVersion, strings.Join(unknownRoot, ", "),
-			))
-		} else {
-			return nil, newConfigError(
-				"unknown top-level key(s) in %s: %s (all settings live under [stewardkit])",
-				ucFile, strings.Join(unknownRoot, ", "),
-			)
-		}
+	schemaVersion, isNewerSchema, warnings, err := parseSchemaHeaderAndRootKeys(data, ucFile)
+	if err != nil {
+		return nil, err
 	}
 
 	rawWK, hasWK := data["stewardkit"]
@@ -411,86 +584,30 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 		return nil, err
 	}
 
-	gitRaw := map[string]any{}
-	if rawGit, ok := wk["git"]; ok {
-		m, isMap := rawGit.(map[string]any)
-		if !isMap {
-			return nil, newConfigError("[stewardkit.git] in %s must be a table", ucFile)
-		}
-		if err := checkUserTableKeys(
-			m, "[stewardkit.git]", UserAllowedGitKeys, userRepoOnlyGitKeys,
-			ucFile, isNewerSchema, &warnings, schemaVersion,
-		); err != nil {
-			return nil, err
-		}
-		gitRaw = m
+	gitRaw, err := expectUserTable(wk, "git", UserAllowedGitKeys, userRepoOnlyGitKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
+	if err != nil {
+		return nil, err
 	}
-
 	hygieneRaw, err := expectTable(wk, "hygiene", UserAllowedHygieneKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
 	if err != nil {
 		return nil, err
 	}
-
-	barRaw := map[string]any{}
-	if rawBar, ok := wk["bar"]; ok {
-		m, isMap := rawBar.(map[string]any)
-		if !isMap {
-			return nil, newConfigError("[stewardkit.bar] in %s must be a table", ucFile)
-		}
-		if err := checkUserTableKeys(
-			m, "[stewardkit.bar]", UserAllowedBarKeys, userRepoOnlyBarKeys,
-			ucFile, isNewerSchema, &warnings, schemaVersion,
-		); err != nil {
-			return nil, err
-		}
-		barRaw = m
+	barRaw, err := expectUserTable(wk, "bar", UserAllowedBarKeys, userRepoOnlyBarKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
+	if err != nil {
+		return nil, err
 	}
-
-	docsRaw := map[string]any{}
-	if rawDocs, ok := wk["docs"]; ok {
-		m, isMap := rawDocs.(map[string]any)
-		if !isMap {
-			return nil, newConfigError("[stewardkit.docs] in %s must be a table", ucFile)
-		}
-		if err := checkUserTableKeys(
-			m, "[stewardkit.docs]", UserAllowedDocsKeys, userRepoOnlyDocsKeys,
-			ucFile, isNewerSchema, &warnings, schemaVersion,
-		); err != nil {
-			return nil, err
-		}
-		docsRaw = m
+	docsRaw, err := expectUserTable(wk, "docs", UserAllowedDocsKeys, userRepoOnlyDocsKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
+	if err != nil {
+		return nil, err
 	}
-
-	specialistsRaw := map[string]any{}
-	if rawSpec, ok := wk["specialists"]; ok {
-		m, isMap := rawSpec.(map[string]any)
-		if !isMap {
-			return nil, newConfigError("[stewardkit.specialists] in %s must be a table", ucFile)
-		}
-		if err := checkUserTableKeys(
-			m, "[stewardkit.specialists]", UserAllowedSpecialistsKeys, userRepoOnlySpecialistsKeys,
-			ucFile, isNewerSchema, &warnings, schemaVersion,
-		); err != nil {
-			return nil, err
-		}
-		specialistsRaw = m
+	specialistsRaw, err := expectUserTable(wk, "specialists", UserAllowedSpecialistsKeys, userRepoOnlySpecialistsKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
+	if err != nil {
+		return nil, err
 	}
-
-	simplifyRaw := map[string]any{}
-	if rawSimp, ok := wk["simplify"]; ok {
-		m, isMap := rawSimp.(map[string]any)
-		if !isMap {
-			return nil, newConfigError("[stewardkit.simplify] in %s must be a table", ucFile)
-		}
-		if err := checkUserTableKeys(
-			m, "[stewardkit.simplify]", UserAllowedSimplifyKeys, userRepoOnlySimplifyKeys,
-			ucFile, isNewerSchema, &warnings, schemaVersion,
-		); err != nil {
-			return nil, err
-		}
-		simplifyRaw = m
+	simplifyRaw, err := expectUserTable(wk, "simplify", UserAllowedSimplifyKeys, userRepoOnlySimplifyKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
+	if err != nil {
+		return nil, err
 	}
-
 	projRaw, err := expectTable(wk, "projectless", UserAllowedProjectlessKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
 	if err != nil {
 		return nil, err
@@ -537,55 +654,30 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 	}
 
 	gitChecked := DefaultGitConfig()
-	if rawDM, ok := gitRaw["delivery_mode"]; ok {
-		s, err := parseStringStrict(rawDM, "git.delivery_mode")
-		if err != nil {
-			return nil, newConfigError("git.delivery_mode must be one of %s (got %v)", strings.Join(ValidDeliveryModes, ", "), rawDM)
-		}
-		gitChecked.DeliveryMode = s
+	if err := parseOptionalEnumStringField(gitRaw, "delivery_mode", "git.delivery_mode", ValidDeliveryModes, &gitChecked.DeliveryMode); err != nil {
+		return nil, err
 	}
-	if rawPP, ok := gitRaw["push_policy"]; ok {
-		s, err := parseStringStrict(rawPP, "git.push_policy")
-		if err != nil {
-			return nil, newConfigError("git.push_policy must be one of %s (got %v)", strings.Join(ValidPushPolicies, ", "), rawPP)
-		}
-		gitChecked.PushPolicy = s
+	if err := parseOptionalEnumStringField(gitRaw, "push_policy", "git.push_policy", ValidPushPolicies, &gitChecked.PushPolicy); err != nil {
+		return nil, err
 	}
-	if rawGlobs, ok := gitRaw["blocked_staged_globs"]; ok {
-		sl, err := parseStringSliceStrict(rawGlobs, "git.blocked_staged_globs")
-		if err != nil {
-			return nil, err
-		}
-		gitChecked.BlockedStagedGlobs = sl
+	if err := parseOptionalField(gitRaw, "blocked_staged_globs", "git.blocked_staged_globs", parseStringSliceStrict, &gitChecked.BlockedStagedGlobs); err != nil {
+		return nil, err
 	}
 	if err := gitChecked.Validate(); err != nil {
 		return nil, err
 	}
-	gitValid := make(map[string]any)
-	if _, ok := gitRaw["delivery_mode"]; ok {
-		gitValid["delivery_mode"] = gitChecked.DeliveryMode
-	}
-	if _, ok := gitRaw["push_policy"]; ok {
-		gitValid["push_policy"] = gitChecked.PushPolicy
-	}
-	if _, ok := gitRaw["blocked_staged_globs"]; ok {
-		gitValid["blocked_staged_globs"] = slices.Clone(gitChecked.BlockedStagedGlobs)
-	}
+	gitValid := collectPresentFields(gitRaw,
+		validatedField{"delivery_mode", gitChecked.DeliveryMode},
+		validatedField{"push_policy", gitChecked.PushPolicy},
+		validatedField{"blocked_staged_globs", gitChecked.BlockedStagedGlobs},
+	)
 
 	hygChecked := DefaultHygieneConfig()
-	if rawGB, ok := hygieneRaw["min_free_disk_gb"]; ok {
-		f, err := parseFloatStrict(rawGB, "hygiene.min_free_disk_gb")
-		if err != nil {
-			return nil, err
-		}
-		hygChecked.MinFreeDiskGB = f
+	if err := parseOptionalField(hygieneRaw, "min_free_disk_gb", "hygiene.min_free_disk_gb", parseFloatStrict, &hygChecked.MinFreeDiskGB); err != nil {
+		return nil, err
 	}
-	if rawPath, ok := hygieneRaw["disk_check_path"]; ok {
-		s, err := parseStringStrict(rawPath, "hygiene.disk_check_path")
-		if err != nil {
-			return nil, err
-		}
-		hygChecked.DiskCheckPath = s
+	if err := parseOptionalField(hygieneRaw, "disk_check_path", "hygiene.disk_check_path", parseStringStrict, &hygChecked.DiskCheckPath); err != nil {
+		return nil, err
 	}
 	if rawMax, ok := hygieneRaw["max_followups_before_checkin"]; ok {
 		n, err := parseIntStrict(rawMax, "hygiene.max_followups_before_checkin")
@@ -594,209 +686,93 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 		}
 		hygChecked.MaxFollowupsBeforeCheckin = n
 	}
-	if rawOvernight, ok := hygieneRaw["allow_overnight_loops"]; ok {
-		b, err := parseBoolStrict(rawOvernight, "hygiene.allow_overnight_loops")
-		if err != nil {
-			return nil, err
-		}
-		hygChecked.AllowOvernightLoops = b
+	if err := parseOptionalField(hygieneRaw, "allow_overnight_loops", "hygiene.allow_overnight_loops", parseBoolStrict, &hygChecked.AllowOvernightLoops); err != nil {
+		return nil, err
 	}
 	if err := hygChecked.Validate(); err != nil {
 		return nil, err
 	}
-	hygValid := make(map[string]any)
-	if _, ok := hygieneRaw["min_free_disk_gb"]; ok {
-		hygValid["min_free_disk_gb"] = hygChecked.MinFreeDiskGB
-	}
-	if _, ok := hygieneRaw["disk_check_path"]; ok {
-		hygValid["disk_check_path"] = hygChecked.DiskCheckPath
-	}
-	if _, ok := hygieneRaw["max_followups_before_checkin"]; ok {
-		hygValid["max_followups_before_checkin"] = hygChecked.MaxFollowupsBeforeCheckin
-	}
-	if _, ok := hygieneRaw["allow_overnight_loops"]; ok {
-		hygValid["allow_overnight_loops"] = hygChecked.AllowOvernightLoops
-	}
+	hygValid := collectPresentFields(hygieneRaw,
+		validatedField{"min_free_disk_gb", hygChecked.MinFreeDiskGB},
+		validatedField{"disk_check_path", hygChecked.DiskCheckPath},
+		validatedField{"max_followups_before_checkin", hygChecked.MaxFollowupsBeforeCheckin},
+		validatedField{"allow_overnight_loops", hygChecked.AllowOvernightLoops},
+	)
 
 	barChecked := DefaultBarConfig()
-	if rawSec, ok := barRaw["security_audit"]; ok {
-		b, err := parseBoolStrict(rawSec, "bar.security_audit")
-		if err != nil {
-			return nil, err
-		}
-		barChecked.SecurityAudit = b
+	if err := parseOptionalField(barRaw, "security_audit", "bar.security_audit", parseBoolStrict, &barChecked.SecurityAudit); err != nil {
+		return nil, err
 	}
-	if rawPerf, ok := barRaw["performance_audit"]; ok {
-		b, err := parseBoolStrict(rawPerf, "bar.performance_audit")
-		if err != nil {
-			return nil, err
-		}
-		barChecked.PerformanceAudit = b
+	if err := parseOptionalField(barRaw, "performance_audit", "bar.performance_audit", parseBoolStrict, &barChecked.PerformanceAudit); err != nil {
+		return nil, err
 	}
 	if err := barChecked.Validate(); err != nil {
 		return nil, err
 	}
-	barValid := make(map[string]any)
-	if _, ok := barRaw["security_audit"]; ok {
-		barValid["security_audit"] = barChecked.SecurityAudit
-	}
-	if _, ok := barRaw["performance_audit"]; ok {
-		barValid["performance_audit"] = barChecked.PerformanceAudit
-	}
+	barValid := collectPresentFields(barRaw,
+		validatedField{"security_audit", barChecked.SecurityAudit},
+		validatedField{"performance_audit", barChecked.PerformanceAudit},
+	)
 
 	docsChecked := DefaultDocsConfig()
-	if rawTZ, ok := docsRaw["timezone"]; ok {
-		s, err := parseStringStrict(rawTZ, "docs.timezone")
-		if err != nil {
-			return nil, newConfigError("docs.timezone must be a non-empty string")
-		}
-		docsChecked.Timezone = s
+	if err := parseOptionalStringFieldWithErr(docsRaw, "timezone", "docs.timezone", "docs.timezone must be a non-empty string", &docsChecked.Timezone); err != nil {
+		return nil, err
 	}
-	if rawCF, ok := docsRaw["clock_format"]; ok {
-		s, err := parseStringStrict(rawCF, "docs.clock_format")
-		if err != nil {
-			return nil, newConfigError("docs.clock_format must be one of %s (got %v)", strings.Join(ValidClockFormats, ", "), rawCF)
-		}
-		docsChecked.ClockFormat = s
+	if err := parseOptionalEnumStringField(docsRaw, "clock_format", "docs.clock_format", ValidClockFormats, &docsChecked.ClockFormat); err != nil {
+		return nil, err
 	}
 	if err := docsChecked.Validate(); err != nil {
 		return nil, err
 	}
-	docsValid := make(map[string]any)
-	if _, ok := docsRaw["timezone"]; ok {
-		docsValid["timezone"] = docsChecked.Timezone
-	}
-	if _, ok := docsRaw["clock_format"]; ok {
-		docsValid["clock_format"] = docsChecked.ClockFormat
-	}
+	docsValid := collectPresentFields(docsRaw,
+		validatedField{"timezone", docsChecked.Timezone},
+		validatedField{"clock_format", docsChecked.ClockFormat},
+	)
 
 	specChecked := DefaultSpecialistsConfig()
-	if rawTM, ok := specialistsRaw["tailor_missing"]; ok {
-		s, err := parseStringStrict(rawTM, "specialists.tailor_missing")
-		if err != nil {
-			return nil, newConfigError("specialists.tailor_missing must be one of %s (got %v)", strings.Join(ValidSpecialistsTailorMissing, ", "), rawTM)
-		}
-		specChecked.TailorMissing = s
-	}
-	if rawMin, ok := specialistsRaw["min_match_score"]; ok {
-		f, err := parseFloatStrict(rawMin, "specialists.min_match_score")
-		if err != nil {
-			return nil, err
-		}
-		specChecked.MinMatchScore = f
-	}
-	if rawTTL, ok := specialistsRaw["ttl_days"]; ok {
-		n, err := parseIntStrict(rawTTL, "specialists.ttl_days")
-		if err != nil {
-			return nil, newConfigError("specialists.ttl_days must be an integer >= 0")
-		}
-		specChecked.TTLDays = n
-	}
-	if rawStale, ok := specialistsRaw["installed_stale_days"]; ok {
-		n, err := parseIntStrict(rawStale, "specialists.installed_stale_days")
-		if err != nil {
-			return nil, newConfigError("specialists.installed_stale_days must be an integer >= 0")
-		}
-		specChecked.InstalledStaleDays = n
+	if err := parseSharedSpecialistsFields(specialistsRaw, &specChecked); err != nil {
+		return nil, err
 	}
 	if err := specChecked.Validate(); err != nil {
 		return nil, err
 	}
-	specValid := make(map[string]any)
-	if _, ok := specialistsRaw["tailor_missing"]; ok {
-		specValid["tailor_missing"] = specChecked.TailorMissing
-	}
-	if _, ok := specialistsRaw["min_match_score"]; ok {
-		specValid["min_match_score"] = specChecked.MinMatchScore
-	}
-	if _, ok := specialistsRaw["ttl_days"]; ok {
-		specValid["ttl_days"] = specChecked.TTLDays
-	}
-	if _, ok := specialistsRaw["installed_stale_days"]; ok {
-		specValid["installed_stale_days"] = specChecked.InstalledStaleDays
-	}
+	specValid := collectPresentFields(specialistsRaw,
+		validatedField{"tailor_missing", specChecked.TailorMissing},
+		validatedField{"min_match_score", specChecked.MinMatchScore},
+		validatedField{"ttl_days", specChecked.TTLDays},
+		validatedField{"installed_stale_days", specChecked.InstalledStaleDays},
+	)
 
 	simpChecked := DefaultSimplifyConfig("standard")
-	if rawDP, ok := simplifyRaw["dedup_prescreen"]; ok {
-		b, err := parseBoolStrict(rawDP, "simplify.dedup_prescreen")
-		if err != nil {
-			return nil, err
-		}
-		simpChecked.DedupPrescreen = b
-	}
-	if rawML, ok := simplifyRaw["min_lines"]; ok {
-		n, err := parseIntStrict(rawML, "simplify.min_lines")
-		if err != nil {
-			return nil, err
-		}
-		simpChecked.MinLines = n
-	}
-	if rawTML, ok := simplifyRaw["test_min_lines"]; ok {
-		n, err := parseIntStrict(rawTML, "simplify.test_min_lines")
-		if err != nil {
-			return nil, err
-		}
-		simpChecked.TestMinLines = n
-	}
-	if rawMT, ok := simplifyRaw["min_tokens"]; ok {
-		n, err := parseIntStrict(rawMT, "simplify.min_tokens")
-		if err != nil {
-			return nil, err
-		}
-		simpChecked.MinTokens = n
-	}
-	if rawIG, ok := simplifyRaw["ignore_globs"]; ok {
-		sl, err := parseStringSliceStrict(rawIG, "simplify.ignore_globs")
-		if err != nil {
-			return nil, err
-		}
-		simpChecked.IgnoreGlobs = sl
+	if err := parseSimplifyFields(simplifyRaw, &simpChecked); err != nil {
+		return nil, err
 	}
 	if err := simpChecked.Validate(); err != nil {
 		return nil, err
 	}
-	simpValid := make(map[string]any)
-	if _, ok := simplifyRaw["dedup_prescreen"]; ok {
-		simpValid["dedup_prescreen"] = simpChecked.DedupPrescreen
-	}
-	if _, ok := simplifyRaw["min_lines"]; ok {
-		simpValid["min_lines"] = simpChecked.MinLines
-	}
-	if _, ok := simplifyRaw["test_min_lines"]; ok {
-		simpValid["test_min_lines"] = simpChecked.TestMinLines
-	}
-	if _, ok := simplifyRaw["min_tokens"]; ok {
-		simpValid["min_tokens"] = simpChecked.MinTokens
-	}
-	if _, ok := simplifyRaw["ignore_globs"]; ok {
-		simpValid["ignore_globs"] = slices.Clone(simpChecked.IgnoreGlobs)
-	}
+	simpValid := collectPresentFields(simplifyRaw,
+		validatedField{"auto_sweep", simpChecked.AutoSweep},
+		validatedField{"dedup_prescreen", simpChecked.DedupPrescreen},
+		validatedField{"min_lines", simpChecked.MinLines},
+		validatedField{"test_min_lines", simpChecked.TestMinLines},
+		validatedField{"min_tokens", simpChecked.MinTokens},
+		validatedField{"ignore_globs", simpChecked.IgnoreGlobs},
+	)
 
 	projChecked := DefaultProjectlessConfig()
-	if rawSM, ok := projRaw["state_mode"]; ok {
-		s, err := parseStringStrict(rawSM, "projectless.state_mode")
-		if err != nil {
-			return nil, newConfigError("projectless.state_mode must be one of %s (got %v)", strings.Join(ValidStateModes, ", "), rawSM)
-		}
-		projChecked.StateMode = s
+	if err := parseOptionalEnumStringField(projRaw, "state_mode", "projectless.state_mode", ValidStateModes, &projChecked.StateMode); err != nil {
+		return nil, err
 	}
-	if rawEP, ok := projRaw["exclude_paths"]; ok {
-		sl, err := parseStringSliceStrict(rawEP, "projectless.exclude_paths")
-		if err != nil {
-			return nil, err
-		}
-		projChecked.ExcludePaths = sl
+	if err := parseOptionalField(projRaw, "exclude_paths", "projectless.exclude_paths", parseStringSliceStrict, &projChecked.ExcludePaths); err != nil {
+		return nil, err
 	}
 	if err := projChecked.Validate(); err != nil {
 		return nil, err
 	}
-	projValid := make(map[string]any)
-	if _, ok := projRaw["state_mode"]; ok {
-		projValid["state_mode"] = projChecked.StateMode
-	}
-	if _, ok := projRaw["exclude_paths"]; ok {
-		projValid["exclude_paths"] = slices.Clone(projChecked.ExcludePaths)
-	}
+	projValid := collectPresentFields(projRaw,
+		validatedField{"state_mode", projChecked.StateMode},
+		validatedField{"exclude_paths", projChecked.ExcludePaths},
+	)
 
 	return &UserConfig{
 		Path:           ucFile,
@@ -826,7 +802,7 @@ func loadLocalOverrideTables(localFile string) (
 	if err != nil {
 		return nil, nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config path %s: %v", localFile, err)
 	}
-	rawParent := rawParentDir(rawLocal)
+	rawParent := fsutil.RawParentDir(rawLocal)
 	parentResolved, err := fsutil.ResolveDirStrictCycles(rawParent)
 	if err != nil {
 		return nil, nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config directory %s: %v", rawLocal, err)
@@ -908,91 +884,17 @@ func loadLocalOverrideTables(localFile string) (
 		)
 	}
 
-	gitOv = map[string]any{}
-	if rawGit, ok := wk["git"]; ok {
-		m, isMap := rawGit.(map[string]any)
-		if !isMap {
-			return nil, nil, nil, nil, nil, newConfigError("[stewardkit.git] in %s must be a table", localFile)
-		}
-		lockedGit := sortedMatchingKeys(m, localLockedGitKeys)
-		if len(lockedGit) > 0 {
-			labels := make([]string, len(lockedGit))
-			for i, k := range lockedGit {
-				labels[i] = "git." + k
-			}
-			return nil, nil, nil, nil, nil, newConfigError(
-				"key(s) %s in %s are locked to shared %s and cannot be overridden locally",
-				strings.Join(labels, ", "), localFile, ConfigFilename,
-			)
-		}
-		unknownGit := sortedUnknownKeys(m, gitKeys)
-		if len(unknownGit) > 0 {
-			return nil, nil, nil, nil, nil, newConfigError(
-				"unknown [stewardkit.git] key(s) in %s: %s",
-				localFile, strings.Join(unknownGit, ", "),
-			)
-		}
-		for k, v := range m {
-			gitOv[k] = v
-		}
+	gitOv, err = extractLocalTableOverrides(wk, "git", localLockedGitKeys, gitKeys, localFile)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
 	}
-
-	docsOv = map[string]any{}
-	if rawDocs, ok := wk["docs"]; ok {
-		m, isMap := rawDocs.(map[string]any)
-		if !isMap {
-			return nil, nil, nil, nil, nil, newConfigError("[stewardkit.docs] in %s must be a table", localFile)
-		}
-		lockedDocs := sortedMatchingKeys(m, localLockedDocsKeys)
-		if len(lockedDocs) > 0 {
-			labels := make([]string, len(lockedDocs))
-			for i, k := range lockedDocs {
-				labels[i] = "docs." + k
-			}
-			return nil, nil, nil, nil, nil, newConfigError(
-				"key(s) %s in %s are locked to shared %s and cannot be overridden locally",
-				strings.Join(labels, ", "), localFile, ConfigFilename,
-			)
-		}
-		unknownDocs := sortedUnknownKeys(m, docsKeys)
-		if len(unknownDocs) > 0 {
-			return nil, nil, nil, nil, nil, newConfigError(
-				"unknown [stewardkit.docs] key(s) in %s: %s",
-				localFile, strings.Join(unknownDocs, ", "),
-			)
-		}
-		for k, v := range m {
-			docsOv[k] = v
-		}
+	docsOv, err = extractLocalTableOverrides(wk, "docs", localLockedDocsKeys, docsKeys, localFile)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
 	}
-
-	hygieneOv = map[string]any{}
-	if rawHyg, ok := wk["hygiene"]; ok {
-		m, isMap := rawHyg.(map[string]any)
-		if !isMap {
-			return nil, nil, nil, nil, nil, newConfigError("[stewardkit.hygiene] in %s must be a table", localFile)
-		}
-		lockedHyg := sortedMatchingKeys(m, localLockedHygieneKeys)
-		if len(lockedHyg) > 0 {
-			labels := make([]string, len(lockedHyg))
-			for i, k := range lockedHyg {
-				labels[i] = "hygiene." + k
-			}
-			return nil, nil, nil, nil, nil, newConfigError(
-				"key(s) %s in %s are locked to shared %s and cannot be overridden locally",
-				strings.Join(labels, ", "), localFile, ConfigFilename,
-			)
-		}
-		unknownHyg := sortedUnknownKeys(m, hygieneKeys)
-		if len(unknownHyg) > 0 {
-			return nil, nil, nil, nil, nil, newConfigError(
-				"unknown [stewardkit.hygiene] key(s) in %s: %s",
-				localFile, strings.Join(unknownHyg, ", "),
-			)
-		}
-		for k, v := range m {
-			hygieneOv[k] = v
-		}
+	hygieneOv, err = extractLocalTableOverrides(wk, "hygiene", localLockedHygieneKeys, hygieneKeys, localFile)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
 	}
 
 	wkOv = map[string]any{}
@@ -1048,61 +950,29 @@ func applyLocalOverrides(baseCfg *Config, localFile string) (*Config, error) {
 	merged.Simplify.IgnoreGlobs = slices.Clone(baseCfg.Simplify.IgnoreGlobs)
 	merged.Projectless.ExcludePaths = slices.Clone(baseCfg.Projectless.ExcludePaths)
 
-	if rawOM, ok := wkOv["orchestration_mode"]; ok {
-		s, err := parseStringStrict(rawOM, "orchestration_mode")
-		if err != nil {
-			return nil, newConfigError("orchestration_mode must be one of %s (got %v)", strings.Join(ValidOrchestrationModes, ", "), rawOM)
-		}
-		merged.OrchestrationMode = s
+	if err := parseOptionalEnumStringField(wkOv, "orchestration_mode", "orchestration_mode", ValidOrchestrationModes, &merged.OrchestrationMode); err != nil {
+		return nil, err
 	}
-	if rawCat, ok := wkOv["recommended_specialist_catalog"]; ok {
-		s, err := parseStringStrict(rawCat, "recommended_specialist_catalog")
-		if err != nil {
-			return nil, err
-		}
-		merged.RecommendedSpecialistCatalog = s
+	if err := parseOptionalField(wkOv, "recommended_specialist_catalog", "recommended_specialist_catalog", parseStringStrict, &merged.RecommendedSpecialistCatalog); err != nil {
+		return nil, err
 	}
-	if rawPP, ok := gitOv["push_policy"]; ok {
-		s, err := parseStringStrict(rawPP, "git.push_policy")
-		if err != nil {
-			return nil, newConfigError("git.push_policy must be one of %s (got %v)", strings.Join(ValidPushPolicies, ", "), rawPP)
-		}
-		merged.Git.PushPolicy = s
+	if err := parseOptionalEnumStringField(gitOv, "push_policy", "git.push_policy", ValidPushPolicies, &merged.Git.PushPolicy); err != nil {
+		return nil, err
 	}
-	if rawTZ, ok := docsOv["timezone"]; ok {
-		s, err := parseStringStrict(rawTZ, "docs.timezone")
-		if err != nil {
-			return nil, newConfigError("docs.timezone must be a non-empty string")
-		}
-		merged.Docs.Timezone = s
+	if err := parseOptionalStringFieldWithErr(docsOv, "timezone", "docs.timezone", "docs.timezone must be a non-empty string", &merged.Docs.Timezone); err != nil {
+		return nil, err
 	}
-	if rawCF, ok := docsOv["clock_format"]; ok {
-		s, err := parseStringStrict(rawCF, "docs.clock_format")
-		if err != nil {
-			return nil, newConfigError("docs.clock_format must be one of %s (got %v)", strings.Join(ValidClockFormats, ", "), rawCF)
-		}
-		merged.Docs.ClockFormat = s
+	if err := parseOptionalEnumStringField(docsOv, "clock_format", "docs.clock_format", ValidClockFormats, &merged.Docs.ClockFormat); err != nil {
+		return nil, err
 	}
-	if rawGB, ok := hygOv["min_free_disk_gb"]; ok {
-		f, err := parseFloatStrict(rawGB, "hygiene.min_free_disk_gb")
-		if err != nil {
-			return nil, err
-		}
-		merged.Hygiene.MinFreeDiskGB = f
+	if err := parseOptionalField(hygOv, "min_free_disk_gb", "hygiene.min_free_disk_gb", parseFloatStrict, &merged.Hygiene.MinFreeDiskGB); err != nil {
+		return nil, err
 	}
-	if rawPath, ok := hygOv["disk_check_path"]; ok {
-		s, err := parseStringStrict(rawPath, "hygiene.disk_check_path")
-		if err != nil {
-			return nil, err
-		}
-		merged.Hygiene.DiskCheckPath = s
+	if err := parseOptionalField(hygOv, "disk_check_path", "hygiene.disk_check_path", parseStringStrict, &merged.Hygiene.DiskCheckPath); err != nil {
+		return nil, err
 	}
-	if rawOvernight, ok := hygOv["allow_overnight_loops"]; ok {
-		b, err := parseBoolStrict(rawOvernight, "hygiene.allow_overnight_loops")
-		if err != nil {
-			return nil, err
-		}
-		merged.Hygiene.AllowOvernightLoops = b
+	if err := parseOptionalField(hygOv, "allow_overnight_loops", "hygiene.allow_overnight_loops", parseBoolStrict, &merged.Hygiene.AllowOvernightLoops); err != nil {
+		return nil, err
 	}
 
 	appliedSet := toSet(applied...)
@@ -1252,6 +1122,9 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	}
 
 	simpCfg := DefaultSimplifyConfig(profile)
+	if v, ok := uSimp["auto_sweep"].(bool); ok {
+		simpCfg.AutoSweep = v
+	}
 	if v, ok := uSimp["dedup_prescreen"].(bool); ok {
 		simpCfg.DedupPrescreen = v
 	}
@@ -1299,7 +1172,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 			userOverrides = append(userOverrides, "specialists."+key)
 		}
 	}
-	for _, key := range []string{"dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs"} {
+	for _, key := range []string{"auto_sweep", "dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs"} {
 		if _, ok := uSimp[key]; ok {
 			userOverrides = append(userOverrides, "simplify."+key)
 		}
@@ -1396,6 +1269,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"specialists.min_match_score":          srcIf(uSpec, "min_match_score", "user", "default"),
 		"specialists.ttl_days":                 srcIf(uSpec, "ttl_days", "user", "default"),
 		"specialists.installed_stale_days":     srcIf(uSpec, "installed_stale_days", "user", "default"),
+		"simplify.auto_sweep":                  srcIf(uSimp, "auto_sweep", "user", "profile"),
 		"simplify.dedup_prescreen":             srcIf(uSimp, "dedup_prescreen", "user", "profile"),
 		"simplify.min_lines":                   srcIf(uSimp, "min_lines", "user", "default"),
 		"simplify.test_min_lines":              srcIf(uSimp, "test_min_lines", "user", "default"),
@@ -1431,7 +1305,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	var rawText string
 	if isExplicitTOMLPath(rawIn) {
 		rawCfg := ConfigPathFor(rawIn)
-		rawParent := rawParentDir(rawCfg)
+		rawParent := fsutil.RawParentDir(rawCfg)
 		parentResolved, cycleErr := fsutil.ResolveDirStrictCycles(rawParent)
 		if cycleErr != nil {
 			return nil, wrapConfigError(cycleErr, "unable to resolve repository root %s: %v", rawCfg, cycleErr)
@@ -1539,39 +1413,9 @@ func parseProjectConfigTOML(rawText, cfgFile string, userData *UserConfig) (*Con
 }
 
 func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *UserConfig) (*Config, map[string]string, error) {
-	var err error
-
-	schemaVersion := CurrentSchemaVersion
-	if wkCand, ok := data["stewardkit"].(map[string]any); ok {
-		if rawSV, hasSV := wkCand["schema_version"]; hasSV {
-			schemaVersion, err = parseSchemaVersion(rawSV)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-	}
-	isNewerSchema := schemaVersion > CurrentSchemaVersion
-	configWarnings := []string{}
-	if isNewerSchema {
-		configWarnings = append(configWarnings, fmt.Sprintf(
-			"%s: schema_version = %d is newer than supported version %d; unknown keys/tables will be ignored (upgrade stewardkit to use newer features)",
-			cfgFile, schemaVersion, CurrentSchemaVersion,
-		))
-	}
-
-	unknownRoot := sortedUnknownKeys(data, rootKeys)
-	if len(unknownRoot) > 0 {
-		if isNewerSchema {
-			configWarnings = append(configWarnings, fmt.Sprintf(
-				"%s: ignoring unknown top-level key(s) for schema_version %d: %s",
-				cfgFile, schemaVersion, strings.Join(unknownRoot, ", "),
-			))
-		} else {
-			return nil, nil, newConfigError(
-				"unknown top-level key(s) in %s: %s (all settings live under [stewardkit])",
-				cfgFile, strings.Join(unknownRoot, ", "),
-			)
-		}
+	schemaVersion, isNewerSchema, configWarnings, err := parseSchemaHeaderAndRootKeys(data, cfgFile)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	rawWK, hasWK := data["stewardkit"]
@@ -1778,33 +1622,17 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 	gitCfg := DefaultGitConfig()
 	gitCfg.DeliveryMode = pdef.GitDeliveryMode
 	gitCfg.PushPolicy = effPushPolicy
-	if rawDB, ok := gitRaw["default_branch"]; ok {
-		s, err := parseStringStrict(rawDB, "git.default_branch")
-		if err != nil {
-			return nil, nil, newConfigError("git.default_branch must be a non-empty string")
-		}
-		gitCfg.DefaultBranch = s
+	if err := parseOptionalStringFieldWithErr(gitRaw, "default_branch", "git.default_branch", "git.default_branch must be a non-empty string", &gitCfg.DefaultBranch); err != nil {
+		return nil, nil, err
 	}
-	if rawDM, ok := gitRaw["delivery_mode"]; ok {
-		s, err := parseStringStrict(rawDM, "git.delivery_mode")
-		if err != nil {
-			return nil, nil, newConfigError("git.delivery_mode must be one of %s (got %v)", strings.Join(ValidDeliveryModes, ", "), rawDM)
-		}
-		gitCfg.DeliveryMode = s
+	if err := parseOptionalEnumStringField(gitRaw, "delivery_mode", "git.delivery_mode", ValidDeliveryModes, &gitCfg.DeliveryMode); err != nil {
+		return nil, nil, err
 	}
-	if rawMS, ok := gitRaw["merge_strategy"]; ok {
-		s, err := parseStringStrict(rawMS, "git.merge_strategy")
-		if err != nil {
-			return nil, nil, newConfigError("git.merge_strategy must be one of %s (got %v)", strings.Join(ValidMergeStrategies, ", "), rawMS)
-		}
-		gitCfg.MergeStrategy = s
+	if err := parseOptionalEnumStringField(gitRaw, "merge_strategy", "git.merge_strategy", ValidMergeStrategies, &gitCfg.MergeStrategy); err != nil {
+		return nil, nil, err
 	}
-	if rawGlobs, ok := gitRaw["blocked_staged_globs"]; ok {
-		sl, err := parseStringSliceStrict(rawGlobs, "git.blocked_staged_globs")
-		if err != nil {
-			return nil, nil, err
-		}
-		gitCfg.BlockedStagedGlobs = sl
+	if err := parseOptionalField(gitRaw, "blocked_staged_globs", "git.blocked_staged_globs", parseStringSliceStrict, &gitCfg.BlockedStagedGlobs); err != nil {
+		return nil, nil, err
 	}
 
 	hygCfg := HygieneConfig{
@@ -1824,40 +1652,20 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 	docsCfg := DefaultDocsConfig()
 	docsCfg.Timezone = effTZ
 	docsCfg.ClockFormat = effClock
-	if rawIntent, ok := docsRaw["intent"]; ok {
-		s, err := parseStringStrict(rawIntent, "docs.intent")
-		if err != nil {
-			return nil, nil, newConfigError("docs.intent must be a non-empty relative path string")
-		}
-		docsCfg.Intent = s
+	if err := parseOptionalStringFieldWithErr(docsRaw, "intent", "docs.intent", "docs.intent must be a non-empty relative path string", &docsCfg.Intent); err != nil {
+		return nil, nil, err
 	}
-	if rawHow, ok := docsRaw["how_it_works"]; ok {
-		s, err := parseStringStrict(rawHow, "docs.how_it_works")
-		if err != nil {
-			return nil, nil, newConfigError("docs.how_it_works must be a non-empty relative path string")
-		}
-		docsCfg.HowItWorks = s
+	if err := parseOptionalStringFieldWithErr(docsRaw, "how_it_works", "docs.how_it_works", "docs.how_it_works must be a non-empty relative path string", &docsCfg.HowItWorks); err != nil {
+		return nil, nil, err
 	}
-	if rawTestsDoc, ok := docsRaw["tests"]; ok {
-		s, err := parseStringStrict(rawTestsDoc, "docs.tests")
-		if err != nil {
-			return nil, nil, newConfigError("docs.tests must be a non-empty relative path string")
-		}
-		docsCfg.Tests = s
+	if err := parseOptionalStringFieldWithErr(docsRaw, "tests", "docs.tests", "docs.tests must be a non-empty relative path string", &docsCfg.Tests); err != nil {
+		return nil, nil, err
 	}
-	if rawFindings, ok := docsRaw["findings"]; ok {
-		s, err := parseStringStrict(rawFindings, "docs.findings")
-		if err != nil {
-			return nil, nil, newConfigError("docs.findings must be a relative path string or empty string to disable")
-		}
-		docsCfg.Findings = s
+	if err := parseOptionalStringFieldWithErr(docsRaw, "findings", "docs.findings", "docs.findings must be a relative path string or empty string to disable", &docsCfg.Findings); err != nil {
+		return nil, nil, err
 	}
-	if rawNits, ok := docsRaw["nits_dir"]; ok {
-		s, err := parseStringStrict(rawNits, "docs.nits_dir")
-		if err != nil {
-			return nil, nil, newConfigError("docs.nits_dir must be a relative path string or empty string to disable")
-		}
-		docsCfg.NitsDir = s
+	if err := parseOptionalStringFieldWithErr(docsRaw, "nits_dir", "docs.nits_dir", "docs.nits_dir must be a relative path string or empty string to disable", &docsCfg.NitsDir); err != nil {
+		return nil, nil, err
 	}
 	// Validate docsCfg early so normalized docs.intent / findings / nits_dir feed bar defaults.
 	if err := docsCfg.Validate(); err != nil {
@@ -1880,77 +1688,37 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 		ProtectedFiles:        []string{docsCfg.Intent},
 		ExemptReviewFiles:     defaultExempt,
 	}
-	if rawRC, ok := barRaw["real_cases_only"]; ok {
-		b, err := parseBoolStrict(rawRC, "bar.real_cases_only")
-		if err != nil {
-			return nil, nil, err
-		}
-		barCfg.RealCasesOnly = b
+	if err := parseOptionalField(barRaw, "real_cases_only", "bar.real_cases_only", parseBoolStrict, &barCfg.RealCasesOnly); err != nil {
+		return nil, nil, err
 	}
-	if rawNoFig, ok := barRaw["no_test_figures_in_docs"]; ok {
-		b, err := parseBoolStrict(rawNoFig, "bar.no_test_figures_in_docs")
-		if err != nil {
-			return nil, nil, err
-		}
-		barCfg.NoTestFiguresInDocs = b
+	if err := parseOptionalField(barRaw, "no_test_figures_in_docs", "bar.no_test_figures_in_docs", parseBoolStrict, &barCfg.NoTestFiguresInDocs); err != nil {
+		return nil, nil, err
 	}
-	if rawParity, ok := barRaw["require_tests_doc_parity"]; ok {
-		b, err := parseBoolStrict(rawParity, "bar.require_tests_doc_parity")
-		if err != nil {
-			return nil, nil, err
-		}
-		barCfg.RequireTestsDocParity = b
+	if err := parseOptionalField(barRaw, "require_tests_doc_parity", "bar.require_tests_doc_parity", parseBoolStrict, &barCfg.RequireTestsDocParity); err != nil {
+		return nil, nil, err
 	}
-	if rawSec, ok := barRaw["security_audit"]; ok {
-		b, err := parseBoolStrict(rawSec, "bar.security_audit")
-		if err != nil {
-			return nil, nil, err
-		}
-		barCfg.SecurityAudit = b
+	if err := parseOptionalField(barRaw, "security_audit", "bar.security_audit", parseBoolStrict, &barCfg.SecurityAudit); err != nil {
+		return nil, nil, err
 	}
-	if rawPerf, ok := barRaw["performance_audit"]; ok {
-		b, err := parseBoolStrict(rawPerf, "bar.performance_audit")
-		if err != nil {
-			return nil, nil, err
-		}
-		barCfg.PerformanceAudit = b
+	if err := parseOptionalField(barRaw, "performance_audit", "bar.performance_audit", parseBoolStrict, &barCfg.PerformanceAudit); err != nil {
+		return nil, nil, err
 	}
-	if rawProt, ok := barRaw["protected_files"]; ok {
-		sl, err := parseStringSliceStrict(rawProt, "bar.protected_files")
-		if err != nil {
-			return nil, nil, err
-		}
-		barCfg.ProtectedFiles = sl
+	if err := parseOptionalField(barRaw, "protected_files", "bar.protected_files", parseStringSliceStrict, &barCfg.ProtectedFiles); err != nil {
+		return nil, nil, err
 	}
-	if rawEx, ok := barRaw["exempt_review_files"]; ok {
-		sl, err := parseStringSliceStrict(rawEx, "bar.exempt_review_files")
-		if err != nil {
-			return nil, nil, err
-		}
-		barCfg.ExemptReviewFiles = sl
+	if err := parseOptionalField(barRaw, "exempt_review_files", "bar.exempt_review_files", parseStringSliceStrict, &barCfg.ExemptReviewFiles); err != nil {
+		return nil, nil, err
 	}
 
 	testsCfg := DefaultTestsConfig()
-	if rawRoots, ok := testsRaw["roots"]; ok {
-		sl, err := parseStringSliceStrict(rawRoots, "tests.roots")
-		if err != nil {
-			return nil, nil, err
-		}
-		testsCfg.Roots = sl
+	if err := parseOptionalField(testsRaw, "roots", "tests.roots", parseStringSliceStrict, &testsCfg.Roots); err != nil {
+		return nil, nil, err
 	}
-	if rawCDR, ok := testsRaw["check_doc_readers"]; ok {
-		b, err := parseBoolStrict(rawCDR, "tests.check_doc_readers")
-		if err != nil {
-			return nil, nil, err
-		}
-		testsCfg.CheckDocReaders = b
+	if err := parseOptionalField(testsRaw, "check_doc_readers", "tests.check_doc_readers", parseBoolStrict, &testsCfg.CheckDocReaders); err != nil {
+		return nil, nil, err
 	}
-	if rawIG, ok := testsRaw["ignore_globs"]; ok {
-		sl, err := parseStringSliceStrict(rawIG, "tests.ignore_globs")
-		if err != nil {
-			return nil, nil, err
-		}
-		testsCfg.IgnoreGlobs = sl
+	if err := parseOptionalField(testsRaw, "ignore_globs", "tests.ignore_globs", parseStringSliceStrict, &testsCfg.IgnoreGlobs); err != nil {
+		return nil, nil, err
 	}
 	if rawCmd, ok := testsRaw["command"]; ok {
 		sl, err := parseStringSliceStrict(rawCmd, "tests.command")
@@ -1962,94 +1730,25 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 
 	// Project Mode owns [stewardkit.specialists] policy; user config never overrides it.
 	specCfg := DefaultSpecialistsConfig()
-	if rawTM, ok := specialistsRaw["tailor_missing"]; ok {
-		s, err := parseStringStrict(rawTM, "specialists.tailor_missing")
-		if err != nil {
-			return nil, nil, newConfigError("specialists.tailor_missing must be one of %s (got %v)", strings.Join(ValidSpecialistsTailorMissing, ", "), rawTM)
-		}
-		specCfg.TailorMissing = s
+	if err := parseSharedSpecialistsFields(specialistsRaw, &specCfg); err != nil {
+		return nil, nil, err
 	}
-	if rawStorage, ok := specialistsRaw["storage"]; ok {
-		s, err := parseStringStrict(rawStorage, "specialists.storage")
-		if err != nil {
-			return nil, nil, newConfigError("specialists.storage must be one of %s (got %v)", strings.Join(ValidSpecialistsStorages, ", "), rawStorage)
-		}
-		specCfg.Storage = s
+	if err := parseOptionalEnumStringField(specialistsRaw, "storage", "specialists.storage", ValidSpecialistsStorages, &specCfg.Storage); err != nil {
+		return nil, nil, err
 	}
-	if rawRepoDir, ok := specialistsRaw["repo_dir"]; ok {
-		s, err := parseStringStrict(rawRepoDir, "specialists.repo_dir")
-		if err != nil {
-			return nil, nil, newConfigError("specialists.repo_dir must be a non-empty relative path string")
-		}
-		specCfg.RepoDir = s
-	}
-	if rawMin, ok := specialistsRaw["min_match_score"]; ok {
-		f, err := parseFloatStrict(rawMin, "specialists.min_match_score")
-		if err != nil {
-			return nil, nil, err
-		}
-		specCfg.MinMatchScore = f
-	}
-	if rawTTL, ok := specialistsRaw["ttl_days"]; ok {
-		n, err := parseIntStrict(rawTTL, "specialists.ttl_days")
-		if err != nil {
-			return nil, nil, newConfigError("specialists.ttl_days must be an integer >= 0")
-		}
-		specCfg.TTLDays = n
-	}
-	if rawStale, ok := specialistsRaw["installed_stale_days"]; ok {
-		n, err := parseIntStrict(rawStale, "specialists.installed_stale_days")
-		if err != nil {
-			return nil, nil, newConfigError("specialists.installed_stale_days must be an integer >= 0")
-		}
-		specCfg.InstalledStaleDays = n
+	if err := parseOptionalStringFieldWithErr(specialistsRaw, "repo_dir", "specialists.repo_dir", "specialists.repo_dir must be a non-empty relative path string", &specCfg.RepoDir); err != nil {
+		return nil, nil, err
 	}
 
 	// Project Mode owns [stewardkit.simplify] policy; user config never overrides it.
 	simpCfg := DefaultSimplifyConfig(profile)
-	if rawDP, ok := simplifyRaw["dedup_prescreen"]; ok {
-		b, err := parseBoolStrict(rawDP, "simplify.dedup_prescreen")
-		if err != nil {
-			return nil, nil, err
-		}
-		simpCfg.DedupPrescreen = b
-	}
-	if rawML, ok := simplifyRaw["min_lines"]; ok {
-		n, err := parseIntStrict(rawML, "simplify.min_lines")
-		if err != nil {
-			return nil, nil, err
-		}
-		simpCfg.MinLines = n
-	}
-	if rawTML, ok := simplifyRaw["test_min_lines"]; ok {
-		n, err := parseIntStrict(rawTML, "simplify.test_min_lines")
-		if err != nil {
-			return nil, nil, err
-		}
-		simpCfg.TestMinLines = n
-	}
-	if rawMT, ok := simplifyRaw["min_tokens"]; ok {
-		n, err := parseIntStrict(rawMT, "simplify.min_tokens")
-		if err != nil {
-			return nil, nil, err
-		}
-		simpCfg.MinTokens = n
-	}
-	if rawIG, ok := simplifyRaw["ignore_globs"]; ok {
-		sl, err := parseStringSliceStrict(rawIG, "simplify.ignore_globs")
-		if err != nil {
-			return nil, nil, err
-		}
-		simpCfg.IgnoreGlobs = sl
+	if err := parseSimplifyFields(simplifyRaw, &simpCfg); err != nil {
+		return nil, nil, err
 	}
 
 	reqSpec := pdef.RequireSpecialistSkills
-	if rawReq, ok := wk["require_specialist_skills"]; ok {
-		b, err := parseBoolStrict(rawReq, "require_specialist_skills")
-		if err != nil {
-			return nil, nil, err
-		}
-		reqSpec = b
+	if err := parseOptionalField(wk, "require_specialist_skills", "require_specialist_skills", parseBoolStrict, &reqSpec); err != nil {
+		return nil, nil, err
 	}
 
 	harnesses := slices.Clone(ValidHarnesses)
@@ -2061,30 +1760,18 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 	}
 
 	agFile := "AGENTS.md"
-	if rawAG, ok := wk["antigravity_file"]; ok {
-		s, err := parseStringStrict(rawAG, "antigravity_file")
-		if err != nil {
-			return nil, nil, newConfigError("antigravity_file must be one of %s (got %v)", strings.Join(ValidAntigravityFiles, ", "), rawAG)
-		}
-		agFile = s
+	if err := parseOptionalEnumStringField(wk, "antigravity_file", "antigravity_file", ValidAntigravityFiles, &agFile); err != nil {
+		return nil, nil, err
 	}
 
 	junieLegacy := false
-	if rawJL, ok := wk["junie_legacy_guidelines"]; ok {
-		b, err := parseBoolStrict(rawJL, "junie_legacy_guidelines")
-		if err != nil {
-			return nil, nil, err
-		}
-		junieLegacy = b
+	if err := parseOptionalField(wk, "junie_legacy_guidelines", "junie_legacy_guidelines", parseBoolStrict, &junieLegacy); err != nil {
+		return nil, nil, err
 	}
 
 	copilotApply := "**"
-	if rawCA, ok := wk["copilot_apply_to"]; ok {
-		s, err := parseStringStrict(rawCA, "copilot_apply_to")
-		if err != nil {
-			return nil, nil, newConfigError("copilot_apply_to must be a non-empty string")
-		}
-		copilotApply = s
+	if err := parseOptionalStringFieldWithErr(wk, "copilot_apply_to", "copilot_apply_to", "copilot_apply_to must be a non-empty string", &copilotApply); err != nil {
+		return nil, nil, err
 	}
 
 	skillsMode := "global"
@@ -2171,6 +1858,7 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 		"specialists.min_match_score":          srcIf(specialistsRaw, "min_match_score", "shared", "default"),
 		"specialists.ttl_days":                 srcIf(specialistsRaw, "ttl_days", "shared", "default"),
 		"specialists.installed_stale_days":     srcIf(specialistsRaw, "installed_stale_days", "shared", "default"),
+		"simplify.auto_sweep":                  srcIf(simplifyRaw, "auto_sweep", "shared", "profile"),
 		"simplify.dedup_prescreen":             srcIf(simplifyRaw, "dedup_prescreen", "shared", "profile"),
 		"simplify.min_lines":                   srcIf(simplifyRaw, "min_lines", "shared", "default"),
 		"simplify.test_min_lines":              srcIf(simplifyRaw, "test_min_lines", "shared", "default"),

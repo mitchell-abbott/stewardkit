@@ -895,12 +895,9 @@ func isPerfSkippedParts(norm string, partsLower []string, lowerName string) bool
 	if strings.HasPrefix(lowerName, "test_") {
 		return true
 	}
-	if strings.Contains(lowerName, "_test.") ||
+	return strings.Contains(lowerName, "_test.") ||
 		strings.Contains(lowerName, ".test.") ||
-		strings.Contains(lowerName, ".spec.") {
-		return true
-	}
-	return false
+		strings.Contains(lowerName, ".spec.")
 }
 
 func isPerfSkippedPath(relPath string) bool {

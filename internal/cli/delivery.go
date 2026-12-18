@@ -8,7 +8,6 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/delivery"
-	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 func (a *App) newCheckDeliveryCommand() *cobra.Command {
@@ -54,28 +53,16 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 			}
 
 			if asJSON {
-				if err := emitJSON(a.Stdout, report.ToJSONPayload()); err != nil {
-					return a.emitError("check-delivery", err, false)
-				}
-				if !report.OK {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+				return a.emitCommandJSONStatus("check-delivery", report.ToJSONPayload(), report.OK)
 			}
 
-			rows := make([][3]string, 0, len(report.Checks)+2)
-			for _, c := range report.Checks {
-				rows = append(rows, [3]string{c.Status, c.Name, prescreens.RedactSecretsInText(c.Detail)})
-			}
+			rows := redactedCheckRows(report.Checks, 2)
 			rows = append(rows,
 				[3]string{"INFO", "branch", fmt.Sprintf("%s (%s mode)", report.Branch, report.Mode)},
 				[3]string{"INFO", "delivery", fmt.Sprintf("mode=%s, strategy=%s, push=%s, base=%s", report.DeliveryMode, report.MergeStrategy, report.PushPolicy, report.BaseRef)},
 			)
 			printTable(a.Stdout, rows)
-			if !report.OK {
-				return &exitError{code: 1, reported: true}
-			}
-			return nil
+			return statusExitError(report.OK)
 		},
 	}
 
@@ -128,13 +115,7 @@ func (a *App) newCleanupCommand() *cobra.Command {
 			}
 
 			if asJSON {
-				if err := emitJSON(a.Stdout, report.ToJSONPayload()); err != nil {
-					return a.emitError("cleanup", err, false)
-				}
-				if !report.OK {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+				return a.emitCommandJSONStatus("cleanup", report.ToJSONPayload(), report.OK)
 			}
 
 			rows := make([][3]string, 0, len(report.Items)+1)
@@ -168,10 +149,7 @@ func (a *App) newCleanupCommand() *cobra.Command {
 				})
 			}
 			printTable(a.Stdout, rows)
-			if !report.OK {
-				return &exitError{code: 1, reported: true}
-			}
-			return nil
+			return statusExitError(report.OK)
 		},
 	}
 

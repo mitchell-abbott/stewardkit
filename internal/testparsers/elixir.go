@@ -637,10 +637,7 @@ func exIsMemberOrDecl(tokens []Token, idx int) bool {
 	if prev.Kind == TokPunct && prev.Value == "." {
 		return true
 	}
-	if prev.Kind == TokIdent && exDeclPrevIdents[prev.Value] {
-		return true
-	}
-	return false
+	return prev.Kind == TokIdent && exDeclPrevIdents[prev.Value]
 }
 
 func exIsStmtStart(tokens []Token, idx int) bool {
@@ -660,14 +657,11 @@ func exIsStmtStart(tokens []Token, idx int) bool {
 	if prev.Kind == exTokKWKey && prev.Value == "do" {
 		return true
 	}
-	if prev.Kind == TokPunct &&
+	return prev.Kind == TokPunct &&
 		prev.Value == ">" &&
 		idx >= 2 &&
 		tokens[idx-2].Kind == TokPunct &&
-		tokens[idx-2].Value == "-" {
-		return true
-	}
-	return false
+		tokens[idx-2].Value == "-"
 }
 
 // DiscoverElixirTests extracts ExUnit test registrations and describe nesting from an Elixir *_test.exs file.

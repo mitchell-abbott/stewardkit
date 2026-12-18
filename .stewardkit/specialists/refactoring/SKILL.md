@@ -5,7 +5,7 @@ tailored: true
 domain: refactoring
 stewardkit_version: "1.2.1"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "0416b7bde2f458f3d4fcbcbdf1f8c4082587b27b75dbb66b25c320c1b8863246"
+rules_hash: "ce6fd79f1a7bed2041ff6eccad701216d2efd28142da25ed9988ad7024ab5365"
 generated_at: "2026-12-18T02:43:00Z"
 ---
 

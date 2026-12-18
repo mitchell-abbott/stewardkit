@@ -194,6 +194,7 @@ var (
 		"installed_stale_days",
 	)
 	simplifyKeys = toSet(
+		"auto_sweep",
 		"dedup_prescreen",
 		"min_lines",
 		"test_min_lines",
@@ -241,7 +242,7 @@ var (
 	UserAllowedBarKeys         = toSet("security_audit", "performance_audit")
 	UserAllowedDocsKeys        = toSet("timezone", "clock_format")
 	UserAllowedSpecialistsKeys = toSet("tailor_missing", "min_match_score", "ttl_days", "installed_stale_days")
-	UserAllowedSimplifyKeys    = toSet("dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs")
+	UserAllowedSimplifyKeys    = toSet("auto_sweep", "dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs")
 	UserAllowedProjectlessKeys = toSet("state_mode", "exclude_paths")
 
 	userRepoOnlyStewardkitKeys  = setDiff(stewardkitKeys, UserAllowedStewardkitKeys)
@@ -264,6 +265,7 @@ type ProfilePreset struct {
 	BarRealCasesOnly           bool
 	HygieneMaxFollowupsCheckin int
 	HygieneAllowOvernightLoops bool
+	SimplifyAutoSweep          bool
 	SimplifyDedupPrescreen     bool
 }
 
@@ -278,6 +280,7 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarRealCasesOnly:           false,
 		HygieneMaxFollowupsCheckin: 0,
 		HygieneAllowOvernightLoops: false,
+		SimplifyAutoSweep:          false,
 		SimplifyDedupPrescreen:     false,
 	},
 	"standard": {
@@ -289,6 +292,7 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarRealCasesOnly:           false,
 		HygieneMaxFollowupsCheckin: 2,
 		HygieneAllowOvernightLoops: false,
+		SimplifyAutoSweep:          true,
 		SimplifyDedupPrescreen:     true,
 	},
 	"strict": {
@@ -300,6 +304,7 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarRealCasesOnly:           false,
 		HygieneMaxFollowupsCheckin: 2,
 		HygieneAllowOvernightLoops: false,
+		SimplifyAutoSweep:          true,
 		SimplifyDedupPrescreen:     true,
 	},
 }
@@ -743,6 +748,7 @@ func validateSpecialistsRepoDir(value string) (string, error) {
 
 // SimplifyConfig represents [stewardkit.simplify].
 type SimplifyConfig struct {
+	AutoSweep      bool     `json:"auto_sweep"`
 	DedupPrescreen bool     `json:"dedup_prescreen"`
 	MinLines       int      `json:"min_lines"`
 	TestMinLines   int      `json:"test_min_lines"`
@@ -751,10 +757,15 @@ type SimplifyConfig struct {
 }
 
 // DefaultSimplifyConfig returns a SimplifyConfig with profile-appropriate defaults.
-// DedupPrescreen is disabled in the "light" profile and enabled in "standard" and "strict".
+// AutoSweep and DedupPrescreen derive from ProfileDefaults[profile] with "standard" fallback.
 func DefaultSimplifyConfig(profile string) SimplifyConfig {
+	pdef, ok := ProfileDefaults[profile]
+	if !ok {
+		pdef = ProfileDefaults["standard"]
+	}
 	return SimplifyConfig{
-		DedupPrescreen: profile != "light",
+		AutoSweep:      pdef.SimplifyAutoSweep,
+		DedupPrescreen: pdef.SimplifyDedupPrescreen,
 		MinLines:       DefaultSimplifyMinLines,
 		TestMinLines:   DefaultSimplifyTestMinLines,
 		MinTokens:      DefaultSimplifyMinTokens,
@@ -960,6 +971,7 @@ func (c *Config) ToDict() ConfigDict {
 		},
 		Specialists: c.Specialists,
 		Simplify: SimplifyConfig{
+			AutoSweep:      c.Simplify.AutoSweep,
 			DedupPrescreen: c.Simplify.DedupPrescreen,
 			MinLines:       c.Simplify.MinLines,
 			TestMinLines:   c.Simplify.TestMinLines,
@@ -1021,6 +1033,7 @@ func (d ConfigDict) FlatItems() []KeyValue {
 		{"specialists.min_match_score", d.Specialists.MinMatchScore},
 		{"specialists.ttl_days", d.Specialists.TTLDays},
 		{"specialists.installed_stale_days", d.Specialists.InstalledStaleDays},
+		{"simplify.auto_sweep", d.Simplify.AutoSweep},
 		{"simplify.dedup_prescreen", d.Simplify.DedupPrescreen},
 		{"simplify.min_lines", d.Simplify.MinLines},
 		{"simplify.test_min_lines", d.Simplify.TestMinLines},
@@ -1294,7 +1307,7 @@ func (u *UserConfig) FlatItems() []KeyValue {
 			items = append(items, KeyValue{Key: "specialists." + key, Value: v})
 		}
 	}
-	for _, key := range []string{"dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs"} {
+	for _, key := range []string{"auto_sweep", "dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs"} {
 		if v, ok := u.Simplify[key]; ok {
 			items = append(items, KeyValue{Key: "simplify." + key, Value: v})
 		}

@@ -71,13 +71,38 @@ func IsAnchoredPath(raw string) bool {
 		return true
 	}
 	// Detect Windows drive letters (e.g. "C:foo" or "C:\foo") even on POSIX hosts.
-	if len(raw) >= 2 && raw[1] == ':' && isASCIIAlpha(raw[0]) {
+	return len(raw) >= 2 && raw[1] == ':' && isASCIIAlpha(raw[0])
+}
+
+// IsTrulyAbsoluteEnvPath reports whether val is a truly absolute POSIX or Windows path.
+// Rejects relative paths, Windows drive-relative paths ("C:rel"), and root-relative ("\rel").
+func IsTrulyAbsoluteEnvPath(val string) bool {
+	if val == "" || strings.ContainsRune(val, 0) {
+		return false
+	}
+	// POSIX absolute path.
+	if strings.HasPrefix(val, "/") {
 		return true
+	}
+	// Windows drive-letter absolute path: C:\... or C:/...
+	if len(val) >= 3 && isASCIIAlpha(val[0]) && val[1] == ':' && (val[2] == '\\' || val[2] == '/') {
+		return true
+	}
+	// Windows UNC path: \\server\share...
+	if strings.HasPrefix(val, `\\`) {
+		rest := val[2:]
+		if rest == "" || rest[0] == '\\' || rest[0] == '/' {
+			return false
+		}
+		parts := SplitRawSegments(rest)
+		return len(parts) >= 2 && parts[0] != "" && parts[1] != ""
 	}
 	return false
 }
 
-func splitRawSegments(p string) []string {
+// SplitRawSegments splits p on both '/' and '\' separators without cleaning
+// or collapsing "." or ".." segments, discarding empty segments.
+func SplitRawSegments(p string) []string {
 	var parts []string
 	start := 0
 	for i := 0; i < len(p); i++ {
@@ -92,6 +117,48 @@ func splitRawSegments(p string) []string {
 		parts = append(parts, p[start:])
 	}
 	return parts
+}
+
+// JoinPreservingRaw joins base and rel using os.PathSeparator after splitting
+// rel on both '/' and '\', without cleaning or collapsing "." or ".." segments.
+func JoinPreservingRaw(base, rel string) string {
+	sep := string(os.PathSeparator)
+	parts := SplitRawSegments(rel)
+	if len(parts) == 0 {
+		return base
+	}
+	tail := strings.Join(parts, sep)
+	if strings.HasSuffix(base, "/") || strings.HasSuffix(base, `\`) {
+		trimmed := strings.TrimRight(base, `/\`)
+		if trimmed == "" {
+			return sep + tail
+		}
+		return trimmed + sep + tail
+	}
+	return base + sep + tail
+}
+
+// JoinPreservingRawSegments joins base and pre-split segments using
+// os.PathSeparator without cleaning or collapsing "." or ".." segments.
+// Unlike JoinPreservingRaw, an empty base returns the joined segments without
+// a leading separator.
+func JoinPreservingRawSegments(base string, parts []string) string {
+	if len(parts) == 0 {
+		return base
+	}
+	sep := string(os.PathSeparator)
+	tail := strings.Join(parts, sep)
+	if base == "" {
+		return tail
+	}
+	if strings.HasSuffix(base, "/") || strings.HasSuffix(base, `\`) {
+		trimmed := strings.TrimRight(base, `/\`)
+		if trimmed == "" {
+			return sep + tail
+		}
+		return trimmed + sep + tail
+	}
+	return base + sep + tail
 }
 
 func splitRawSegmentsOS(p string) []string {
@@ -156,7 +223,7 @@ func splitAnchorAndParts(p string) (string, []string) {
 	} else if hasRoot {
 		anchor = string(os.PathSeparator)
 	}
-	return anchor, splitRawSegments(rest)
+	return anchor, SplitRawSegments(rest)
 }
 
 func equalPathPart(a, b string) bool {
@@ -334,7 +401,7 @@ func hasDotDotSegmentOS(p string) bool {
 }
 
 func hasDotDotSegment(p string) bool {
-	for _, seg := range splitRawSegments(p) {
+	for _, seg := range SplitRawSegments(p) {
 		if seg == ".." {
 			return true
 		}
@@ -607,9 +674,9 @@ func extractRelPartsAgainstBase(rawTarget, base string) ([]string, bool) {
 
 func resolveContainedRelParts(root, rootAbs, rootResolved, target string) ([]string, error) {
 	if !IsAnchoredPath(target) {
-		relParts := splitRawSegments(target)
+		relParts := SplitRawSegments(target)
 		if !IsAnchoredPath(root) {
-			rootParts := filterNonDot(splitRawSegments(root))
+			rootParts := filterNonDot(SplitRawSegments(root))
 			pathParts := filterNonDot(relParts)
 			if len(rootParts) > 0 && len(pathParts) >= len(rootParts) {
 				match := true

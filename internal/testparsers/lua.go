@@ -219,10 +219,7 @@ func luaIsMemberAccess(tokens []Token, idx int) bool {
 		return false
 	}
 	// Reject Lua `..` concat, `...` vararg, and `::label::` delimiters.
-	if idx >= 2 && tokens[idx-2].Kind == TokPunct && tokens[idx-2].Value == prev.Value {
-		return false
-	}
-	return true
+	return !(idx >= 2 && tokens[idx-2].Kind == TokPunct && tokens[idx-2].Value == prev.Value)
 }
 
 func luaIsStmtStart(tokens []Token, idx int) bool {
@@ -236,11 +233,8 @@ func luaIsStmtStart(tokens []Token, idx int) bool {
 	if prev.Kind == TokPunct && (prev.Value == ";" || prev.Value == ")") {
 		return true
 	}
-	if prev.Kind == TokIdent &&
-		(prev.Value == "do" || prev.Value == "then" || prev.Value == "else" || prev.Value == "end" || prev.Value == "repeat") {
-		return true
-	}
-	return false
+	return prev.Kind == TokIdent &&
+		(prev.Value == "do" || prev.Value == "then" || prev.Value == "else" || prev.Value == "end" || prev.Value == "repeat")
 }
 
 // DiscoverLuaTests extracts busted (describe/context/it/pending) and LuaUnit test functions.

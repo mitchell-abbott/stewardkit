@@ -399,7 +399,7 @@ func ValidateKitManifests(kitRoot string) []string {
 							))
 							continue
 						}
-						candidate := joinPreservingRaw(resolvedKit, entry)
+						candidate := fsutil.JoinPreservingRaw(resolvedKit, entry)
 						resolvedEntry, rerr := fsutil.ResolvePathStrictCycles(candidate)
 						if rerr != nil {
 							errs = append(errs, fmt.Sprintf(
@@ -2119,35 +2119,6 @@ func readRegularUTF8FollowingSymlinks(p string, maxBytes int64) (string, error) 
 		return "", fmt.Errorf("%w: %s", fsutil.ErrInvalidUTF8, p)
 	}
 	return string(data), nil
-}
-
-func joinPreservingRaw(base, rel string) string {
-	sep := string(os.PathSeparator)
-	var parts []string
-	start := 0
-	for i := 0; i < len(rel); i++ {
-		if rel[i] == '/' || rel[i] == '\\' {
-			if i > start {
-				parts = append(parts, rel[start:i])
-			}
-			start = i + 1
-		}
-	}
-	if start < len(rel) {
-		parts = append(parts, rel[start:])
-	}
-	if len(parts) == 0 {
-		return base
-	}
-	tail := strings.Join(parts, sep)
-	if strings.HasSuffix(base, "/") || strings.HasSuffix(base, `\`) {
-		trimmed := strings.TrimRight(base, `/\`)
-		if trimmed == "" {
-			return sep + tail
-		}
-		return trimmed + sep + tail
-	}
-	return base + sep + tail
 }
 
 func formatIntWithCommas(n int) string {

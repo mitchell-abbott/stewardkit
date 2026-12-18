@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/markers"
 )
 
@@ -849,8 +850,8 @@ func TestDetectDelegatesHarnessContainmentDirLinkDotDot(t *testing.T) {
 	if err := os.Symlink(cycA, cycB); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := defaultDetectInstalledHarnesses(config.ResolveOptions{HomeDir: cycA}); err == nil {
-		t.Fatal("defaultDetectInstalledHarnesses must propagate cyclic HomeDir error")
+	if _, err := harnesses.DetectGlobalHarnesses(config.ResolveOptions{HomeDir: cycA}); err == nil {
+		t.Fatal("harnesses.DetectGlobalHarnesses must propagate cyclic HomeDir error")
 	}
 	if _, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: cycA}); err == nil {
 		t.Fatal("defaultCountSpecialistSkills must propagate cyclic HomeDir error")

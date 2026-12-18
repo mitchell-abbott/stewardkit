@@ -150,10 +150,7 @@ func matchesScratchCleanupName(name string) bool {
 	if strings.HasPrefix(name, "handoff_") && strings.HasSuffix(name, ".md") && len(name) >= len("handoff_.md") {
 		return true
 	}
-	if strings.HasPrefix(name, "pr") && strings.HasSuffix(name, "_body.md") && len(name) >= len("pr_body.md") {
-		return true
-	}
-	return false
+	return strings.HasPrefix(name, "pr") && strings.HasSuffix(name, "_body.md") && len(name) >= len("pr_body.md")
 }
 
 func hasRawDotDotSegment(raw string) bool {
@@ -565,55 +562,14 @@ func RunCleanup(ctx context.Context, repoRoot string, opts CleanupOptions) (*Cle
 		ctx = context.Background()
 	}
 
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	root, err := resolveDeliveryRepoRoot(repoRoot)
 	if err != nil {
-		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	rootInfo, statErr := os.Stat(root)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot),
-				Err: statErr,
-			}
-		}
-		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr),
-			Err: statErr,
-		}
-	}
-	if !rootInfo.IsDir() {
-		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("repository path is not a directory: %s", root),
-		}
+		return nil, err
 	}
 
-	var resolvedHome string
-	if opts.HomeDir != "" {
-		expandedHome, herr := config.ExpandUser(opts.HomeDir)
-		if herr != nil {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to resolve home directory %s: %v", opts.HomeDir, herr),
-				Err: herr,
-			}
-		}
-		resolvedHome, herr = fsutil.ResolvePathStrictCycles(expandedHome)
-		if herr != nil {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to resolve home directory %s: %v", opts.HomeDir, herr),
-				Err: herr,
-			}
-		}
+	resolvedHome, err := resolveDeliveryHomeDir(opts.HomeDir)
+	if err != nil {
+		return nil, err
 	}
 
 	resolvedCfg, err := config.ResolveWithSources(ctx, root, config.LoadOptions{
@@ -678,30 +634,9 @@ func RunCleanup(ctx context.Context, repoRoot string, opts CleanupOptions) (*Cle
 				Msg: fmt.Sprintf("refusing to clean symlink or junction scratch directory: %s", rawScratch),
 			}
 		}
-		rs, rerr := fsutil.ResolvePathStrictCycles(rawScratch)
+		rs, rerr := resolveExistingDeliveryDir(rawScratch, rawScratch, "scratch", "inspect")
 		if rerr != nil {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to resolve scratch directory %s: %v", rawScratch, rerr),
-				Err: rerr,
-			}
-		}
-		sinfo, serr := os.Stat(rs)
-		if serr != nil {
-			if errors.Is(serr, os.ErrNotExist) {
-				return nil, &DeliveryError{
-					Msg: fmt.Sprintf("scratch directory does not exist: %s", rawScratch),
-					Err: serr,
-				}
-			}
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to inspect scratch directory %s: %v", rawScratch, serr),
-				Err: serr,
-			}
-		}
-		if !sinfo.IsDir() {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("scratch path is not a directory: %s", rs),
-			}
+			return nil, rerr
 		}
 		if isUnsafeScratchRoot(rs, home, root) {
 			return nil, &DeliveryError{
