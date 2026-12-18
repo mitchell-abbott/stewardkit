@@ -1332,3 +1332,81 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		t.Logf("480 KiB periodic non-structural prefix + trailing clone: %v (hits=%d)", dt, len(hits))
 	})
 }
+
+func TestCloneClusterAndOccurrenceJSONNoEscapeAndNonNil(t *testing.T) {
+	t.Parallel()
+
+	classicPAT := "ghp_" + "1234567890abcdef1234567890abcdef1234"
+	htmlExpr := "<script>a & b > c</script>"
+
+	// 1. Zero-value CloneCluster must serialize Occurrences as [] (never null).
+	var zeroCluster CloneCluster
+	zeroRaw, err := zeroCluster.MarshalJSON()
+	if err != nil {
+		t.Fatalf("zero CloneCluster.MarshalJSON: %v", err)
+	}
+	if !strings.Contains(string(zeroRaw), `"occurrences":[]`) || strings.Contains(string(zeroRaw), ":null") {
+		t.Fatalf("zero CloneCluster.MarshalJSON emitted null or missing empty array: %s", string(zeroRaw))
+	}
+	viaStdlib, err := json.Marshal(zeroCluster)
+	if err != nil {
+		t.Fatalf("json.Marshal(zero CloneCluster): %v", err)
+	}
+	if !strings.Contains(string(viaStdlib), `"occurrences":[]`) || strings.Contains(string(viaStdlib), ":null") {
+		t.Fatalf("json.Marshal(zero CloneCluster) emitted null: %s", string(viaStdlib))
+	}
+
+	// 2. Populated CloneCluster preserves <script>&>, redacts secrets, and never mutates caller.
+	cluster := CloneCluster{
+		CloneType:  CloneType1Exact,
+		Partition:  PartitionProd,
+		TokenCount: 42,
+		LineCount:  6,
+		Occurrences: []CloneOccurrence{
+			{Path: "pkg/" + htmlExpr + "_" + classicPAT + ".go", StartLine: 1, EndLine: 6, TokenCount: 42},
+		},
+		Snippet: "if x " + htmlExpr + " { key := " + classicPAT + " }",
+	}
+	for _, encoded := range []struct {
+		label string
+		fn    func() ([]byte, error)
+	}{
+		{"CloneCluster.MarshalJSON", func() ([]byte, error) { return cluster.MarshalJSON() }},
+		{"MarshalJSONNoEscape(CloneCluster)", func() ([]byte, error) { return MarshalJSONNoEscape(cluster) }},
+	} {
+		b, merr := encoded.fn()
+		if merr != nil {
+			t.Fatalf("%s failed: %v", encoded.label, merr)
+		}
+		s := string(b)
+		if strings.Contains(s, `\u003c`) || strings.Contains(s, `\u003e`) || strings.Contains(s, `\u0026`) {
+			t.Errorf("%s HTML-escaped output: %s", encoded.label, s)
+		}
+		if !strings.Contains(s, htmlExpr) {
+			t.Errorf("%s missing unescaped %q: %s", encoded.label, htmlExpr, s)
+		}
+		if strings.Contains(s, classicPAT) {
+			t.Errorf("%s leaked secret: %s", encoded.label, s)
+		}
+		if !strings.Contains(s, "ghp_***REDACTED***") {
+			t.Errorf("%s missing redaction marker: %s", encoded.label, s)
+		}
+	}
+	if !strings.Contains(cluster.Occurrences[0].Path, classicPAT) || !strings.Contains(cluster.Snippet, classicPAT) {
+		t.Fatalf("CloneCluster.MarshalJSON mutated caller fields")
+	}
+
+	// 3. Standalone CloneOccurrence.MarshalJSON preserves <script>&> and redacts secrets.
+	occ := CloneOccurrence{Path: "pkg/" + htmlExpr + "_" + classicPAT + ".go", StartLine: 10, EndLine: 20, TokenCount: 30}
+	occRaw, err := occ.MarshalJSON()
+	if err != nil {
+		t.Fatalf("CloneOccurrence.MarshalJSON: %v", err)
+	}
+	occStr := string(occRaw)
+	if strings.Contains(occStr, `\u003c`) || strings.Contains(occStr, `\u003e`) || strings.Contains(occStr, `\u0026`) {
+		t.Fatalf("CloneOccurrence.MarshalJSON HTML-escaped output: %s", occStr)
+	}
+	if !strings.Contains(occStr, htmlExpr) || strings.Contains(occStr, classicPAT) || !strings.Contains(occStr, "ghp_***REDACTED***") {
+		t.Fatalf("CloneOccurrence.MarshalJSON redaction/no-escape mismatch: %s", occStr)
+	}
+}

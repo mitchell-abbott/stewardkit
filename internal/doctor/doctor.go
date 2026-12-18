@@ -80,23 +80,76 @@ type DoctorJSONPayload struct {
 	Checks            []checks.CheckResult `json:"checks"`
 }
 
-// ToJSONPayload converts a DoctorReport into its JSON-serializable payload with
-// a guaranteed non-nil Checks slice (so empty checks serialize as `[]`, never `null`).
-func (r *DoctorReport) ToJSONPayload() DoctorJSONPayload {
+// RedactedCopy returns a deep copy of DoctorReport with a guaranteed non-nil
+// Checks slice and defense-in-depth secret redaction applied to RepoRoot and
+// every check's Name and Detail.
+func (r *DoctorReport) RedactedCopy() DoctorReport {
 	if r == nil {
-		return DoctorJSONPayload{
+		return DoctorReport{
 			Checks: []checks.CheckResult{},
 		}
 	}
 	outChecks := make([]checks.CheckResult, len(r.Checks))
-	copy(outChecks, r.Checks)
-	return DoctorJSONPayload{
+	for i, c := range r.Checks {
+		outChecks[i] = checks.CheckResult{
+			Name:   prescreens.RedactSecretsInText(c.Name),
+			Status: c.Status,
+			Detail: prescreens.RedactSecretsInText(c.Detail),
+		}
+	}
+	return DoctorReport{
 		OK:                r.OK,
 		Mode:              r.Mode,
 		Profile:           r.Profile,
 		OrchestrationMode: r.OrchestrationMode,
-		Repo:              r.RepoRoot,
+		RepoRoot:          prescreens.RedactSecretsInText(r.RepoRoot),
 		Checks:            outChecks,
+	}
+}
+
+// MarshalJSON serializes DoctorReport using SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+func (r DoctorReport) MarshalJSON() ([]byte, error) {
+	type doctorReportAlias DoctorReport
+	return prescreens.MarshalJSONNoEscape(doctorReportAlias(r.RedactedCopy()))
+}
+
+// MarshalJSON serializes DoctorJSONPayload using SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction on Repo and every check's Name and Detail.
+func (p DoctorJSONPayload) MarshalJSON() ([]byte, error) {
+	type doctorJSONPayloadAlias DoctorJSONPayload
+	outChecks := make([]checks.CheckResult, len(p.Checks))
+	for i, c := range p.Checks {
+		outChecks[i] = checks.CheckResult{
+			Name:   prescreens.RedactSecretsInText(c.Name),
+			Status: c.Status,
+			Detail: prescreens.RedactSecretsInText(c.Detail),
+		}
+	}
+	redacted := doctorJSONPayloadAlias{
+		OK:                p.OK,
+		Mode:              p.Mode,
+		Profile:           p.Profile,
+		OrchestrationMode: p.OrchestrationMode,
+		Repo:              prescreens.RedactSecretsInText(p.Repo),
+		Checks:            outChecks,
+	}
+	return prescreens.MarshalJSONNoEscape(redacted)
+}
+
+// ToJSONPayload converts a DoctorReport into its JSON-serializable payload with
+// a guaranteed non-nil Checks slice (so empty checks serialize as `[]`, never
+// `null`) and defense-in-depth secret redaction applied.
+func (r *DoctorReport) ToJSONPayload() DoctorJSONPayload {
+	redacted := r.RedactedCopy()
+	return DoctorJSONPayload{
+		OK:                redacted.OK,
+		Mode:              redacted.Mode,
+		Profile:           redacted.Profile,
+		OrchestrationMode: redacted.OrchestrationMode,
+		Repo:              redacted.RepoRoot,
+		Checks:            redacted.Checks,
 	}
 }
 
@@ -135,6 +188,13 @@ func CheckDiskSpaceWithOptions(
 	if cfg == nil {
 		defaultCfg, _ := config.DefaultConfigForProfile("standard")
 		cfg = defaultCfg
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{
+			Name:   "disk_space",
+			Status: checks.StatusPass,
+			Detail: "skipped (excluded by user config)",
+		}
 	}
 
 	var threshold float64
@@ -286,11 +346,25 @@ func CheckDiskSpaceWithOptions(
 	}
 }
 
+// canonicalOdysseusHeadings defines the exact 4 H2 headings required in exact
+// order outside fenced code blocks for every bundled StewardKit workflow skill.
+var canonicalOdysseusHeadings = []string{
+	"When to use",
+	"Procedure",
+	"Pitfalls",
+	"Verification",
+}
+
 // ValidateKitManifests validates plugin.json, .claude-plugin/plugin.json,
+// .claude-plugin/marketplace.json (when present or inside a source checkout),
 // rules/AGENTS.md (no YAML frontmatter, <= 24,000 bytes), and every
-// skills/<name>/SKILL.md inside kitRoot, returning all schema/read errors.
+// skills/<name>/SKILL.md inside kitRoot (strict {name, description}
+// frontmatter allowlist + 4 canonical Odysseus H2 headings in exact order
+// outside fenced code blocks), returning all schema/read errors.
 func ValidateKitManifests(kitRoot string) []string {
 	errs := []string{}
+	var pluginVersion string
+	var claudeVersion string
 
 	// 1. Antigravity plugin.json
 	pluginJSON := filepath.Join(kitRoot, "plugin.json")
@@ -322,6 +396,11 @@ func ValidateKitManifests(kitRoot string) []string {
 				}
 				if desc, ok := data["description"].(string); !ok || strings.TrimSpace(desc) == "" {
 					errs = append(errs, "plugin.json missing non-empty 'description'")
+				}
+				if rawVer, hasVer := data["version"]; hasVer {
+					if v, ok := rawVer.(string); ok {
+						pluginVersion = strings.TrimSpace(v)
+					}
 				}
 				if rawPrompts, hasPrompts := data["suggestedPrompts"]; hasPrompts {
 					prompts, ok := rawPrompts.([]any)
@@ -363,6 +442,18 @@ func ValidateKitManifests(kitRoot string) []string {
 					if val, ok := cdata[key].(string); !ok || strings.TrimSpace(val) == "" {
 						errs = append(errs, fmt.Sprintf(".claude-plugin/plugin.json missing non-empty '%s'", key))
 					}
+				}
+				if rawVer, hasVer := cdata["version"]; hasVer {
+					if v, ok := rawVer.(string); ok {
+						claudeVersion = strings.TrimSpace(v)
+					}
+				}
+				if pluginVersion != "" && claudeVersion != "" && pluginVersion != claudeVersion {
+					errs = append(errs, fmt.Sprintf(
+						"plugin.json version (%s) != .claude-plugin/plugin.json version (%s)",
+						pythonRepr(pluginVersion),
+						pythonRepr(claudeVersion),
+					))
 				}
 
 				skillsVal, hasSkills := cdata["skills"]
@@ -434,6 +525,15 @@ func ValidateKitManifests(kitRoot string) []string {
 		}
 	}
 
+	// 2b. Claude .claude-plugin/marketplace.json (required when present or in a source checkout)
+	marketplaceJSON := filepath.Join(kitRoot, ".claude-plugin", "marketplace.json")
+	_, mktLstatErr := os.Lstat(marketplaceJSON)
+	marketplacePresent := mktLstatErr == nil || !errors.Is(mktLstatErr, os.ErrNotExist)
+	isSourceCheckout := isRegularFileFollowingSymlinks(filepath.Join(kitRoot, "embed.go"))
+	if marketplacePresent || isSourceCheckout {
+		errs = append(errs, validateMarketplaceManifest(kitRoot, marketplaceJSON, mktLstatErr, pluginVersion, claudeVersion)...)
+	}
+
 	// 3. Bundled rules/AGENTS.md (no YAML frontmatter, <= 24,000 bytes)
 	rulesFile := filepath.Join(kitRoot, "rules", "AGENTS.md")
 	if !isRegularFileFollowingSymlinks(rulesFile) {
@@ -493,6 +593,20 @@ func ValidateKitManifests(kitRoot string) []string {
 					errs = append(errs, fmt.Sprintf("skills/%s/SKILL.md: missing or invalid YAML frontmatter", sname))
 					continue
 				}
+				var extraKeys []string
+				for k := range fm {
+					if k != "name" && k != "description" {
+						extraKeys = append(extraKeys, k)
+					}
+				}
+				sort.Strings(extraKeys)
+				if len(extraKeys) > 0 {
+					errs = append(errs, fmt.Sprintf(
+						"skills/%s/SKILL.md: disallowed frontmatter key(s): %s (allowed: name, description)",
+						sname,
+						strings.Join(extraKeys, ", "),
+					))
+				}
 				if fmName, ok := fm["name"]; !ok || fmName != sname {
 					nameRepr := "None"
 					if ok {
@@ -508,11 +622,302 @@ func ValidateKitManifests(kitRoot string) []string {
 				if strings.TrimSpace(fm["description"]) == "" {
 					errs = append(errs, fmt.Sprintf("skills/%s/SKILL.md: missing non-empty description", sname))
 				}
+				foundH2 := extractBundledSkillH2Headings(skillText)
+				errs = append(errs, validateOdysseusHeadings(sname, foundH2)...)
 			}
 		}
 	}
 
 	return errs
+}
+
+func validateMarketplaceManifest(
+	kitRoot string,
+	marketplaceJSON string,
+	lstatErr error,
+	pluginVersion string,
+	claudeVersion string,
+) []string {
+	var errs []string
+	if !isRegularFileFollowingSymlinks(marketplaceJSON) {
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return []string{"missing .claude-plugin/marketplace.json"}
+		}
+		return []string{"invalid .claude-plugin/marketplace.json: not a regular file"}
+	}
+	rawText, readErr := readRegularUTF8FollowingSymlinks(marketplaceJSON, maxManifestReadBytes)
+	if readErr != nil {
+		return []string{fmt.Sprintf("invalid .claude-plugin/marketplace.json: %v", readErr)}
+	}
+	var decoded any
+	if jerr := json.Unmarshal([]byte(rawText), &decoded); jerr != nil {
+		return []string{fmt.Sprintf("invalid .claude-plugin/marketplace.json: %v", jerr)}
+	}
+	mdata, ok := decoded.(map[string]any)
+	if !ok {
+		return []string{".claude-plugin/marketplace.json must be a JSON object"}
+	}
+
+	if name, ok := mdata["name"].(string); !ok || strings.TrimSpace(name) == "" {
+		errs = append(errs, ".claude-plugin/marketplace.json missing non-empty 'name'")
+	}
+
+	if ownerObj, ok := mdata["owner"].(map[string]any); !ok {
+		errs = append(errs, ".claude-plugin/marketplace.json missing object 'owner'")
+	} else if ownerName, ok := ownerObj["name"].(string); !ok || strings.TrimSpace(ownerName) == "" {
+		errs = append(errs, ".claude-plugin/marketplace.json missing non-empty 'owner.name'")
+	}
+
+	var metaVersion string
+	if metaObj, ok := mdata["metadata"].(map[string]any); !ok {
+		errs = append(errs, ".claude-plugin/marketplace.json missing object 'metadata'")
+	} else if mv, ok := metaObj["version"].(string); !ok || strings.TrimSpace(mv) == "" {
+		errs = append(errs, ".claude-plugin/marketplace.json missing non-empty 'metadata.version'")
+	} else {
+		metaVersion = strings.TrimSpace(mv)
+	}
+
+	if rawTopVer, hasTopVer := mdata["version"]; hasTopVer {
+		if tv, ok := rawTopVer.(string); !ok || strings.TrimSpace(tv) == "" {
+			errs = append(errs, ".claude-plugin/marketplace.json 'version' must be a non-empty string")
+		} else if metaVersion != "" && strings.TrimSpace(tv) != metaVersion {
+			errs = append(errs, fmt.Sprintf(
+				".claude-plugin/marketplace.json version (%s) != metadata.version (%s)",
+				pythonRepr(strings.TrimSpace(tv)),
+				pythonRepr(metaVersion),
+			))
+		}
+	}
+
+	if metaVersion != "" {
+		if pluginVersion != "" && metaVersion != pluginVersion {
+			errs = append(errs, fmt.Sprintf(
+				".claude-plugin/marketplace.json metadata.version (%s) != plugin.json version (%s)",
+				pythonRepr(metaVersion),
+				pythonRepr(pluginVersion),
+			))
+		}
+		if claudeVersion != "" && metaVersion != claudeVersion {
+			errs = append(errs, fmt.Sprintf(
+				".claude-plugin/marketplace.json metadata.version (%s) != .claude-plugin/plugin.json version (%s)",
+				pythonRepr(metaVersion),
+				pythonRepr(claudeVersion),
+			))
+		}
+	}
+
+	rawPlugins, hasPlugins := mdata["plugins"]
+	pluginsList, ok := rawPlugins.([]any)
+	if !hasPlugins || !ok || len(pluginsList) == 0 {
+		errs = append(errs, ".claude-plugin/marketplace.json missing non-empty 'plugins' list")
+		return errs
+	}
+
+	resolvedKit, kitErr := fsutil.ResolvePathStrictCycles(kitRoot)
+	if kitErr != nil {
+		resolvedKit = filepath.Clean(kitRoot)
+	}
+
+	for idx, rawEntry := range pluginsList {
+		pObj, ok := rawEntry.(map[string]any)
+		if !ok {
+			errs = append(errs, fmt.Sprintf(".claude-plugin/marketplace.json plugins[%d] must be a JSON object", idx))
+			continue
+		}
+		if pname, ok := pObj["name"].(string); !ok || strings.TrimSpace(pname) == "" {
+			errs = append(errs, fmt.Sprintf(".claude-plugin/marketplace.json plugins[%d] missing non-empty 'name'", idx))
+		}
+		if pver, ok := pObj["version"].(string); !ok || strings.TrimSpace(pver) == "" {
+			errs = append(errs, fmt.Sprintf(".claude-plugin/marketplace.json plugins[%d] missing non-empty 'version'", idx))
+		} else {
+			pver = strings.TrimSpace(pver)
+			if metaVersion != "" && pver != metaVersion {
+				errs = append(errs, fmt.Sprintf(
+					".claude-plugin/marketplace.json plugins[%d].version (%s) != metadata.version (%s)",
+					idx,
+					pythonRepr(pver),
+					pythonRepr(metaVersion),
+				))
+			}
+			if pluginVersion != "" && pver != pluginVersion {
+				errs = append(errs, fmt.Sprintf(
+					".claude-plugin/marketplace.json plugins[%d].version (%s) != plugin.json version (%s)",
+					idx,
+					pythonRepr(pver),
+					pythonRepr(pluginVersion),
+				))
+			}
+			if claudeVersion != "" && pver != claudeVersion {
+				errs = append(errs, fmt.Sprintf(
+					".claude-plugin/marketplace.json plugins[%d].version (%s) != .claude-plugin/plugin.json version (%s)",
+					idx,
+					pythonRepr(pver),
+					pythonRepr(claudeVersion),
+				))
+			}
+		}
+
+		srcVal, hasSrc := pObj["source"].(string)
+		src := strings.TrimSpace(srcVal)
+		if !hasSrc || src == "" {
+			errs = append(errs, fmt.Sprintf(".claude-plugin/marketplace.json plugins[%d] missing non-empty 'source'", idx))
+			continue
+		}
+		if fsutil.IsAnchoredPath(src) {
+			errs = append(errs, fmt.Sprintf(
+				".claude-plugin/marketplace.json plugins[%d] 'source' path must be relative: %s",
+				idx,
+				pythonRepr(src),
+			))
+			continue
+		}
+		candidate := fsutil.JoinPreservingRaw(resolvedKit, src)
+		resolvedSrc, rerr := fsutil.ResolvePathStrictCycles(candidate)
+		if rerr != nil {
+			errs = append(errs, fmt.Sprintf(
+				".claude-plugin/marketplace.json plugins[%d] 'source' path cannot be resolved (%s): %v",
+				idx,
+				pythonRepr(src),
+				rerr,
+			))
+			continue
+		}
+		if !fsutil.IsWithinRoot(resolvedKit, resolvedSrc) {
+			errs = append(errs, fmt.Sprintf(
+				".claude-plugin/marketplace.json plugins[%d] 'source' path escapes kit root: %s",
+				idx,
+				pythonRepr(src),
+			))
+		} else if _, serr := os.Stat(resolvedSrc); serr != nil {
+			errs = append(errs, fmt.Sprintf(
+				".claude-plugin/marketplace.json plugins[%d] 'source' path does not exist: %s",
+				idx,
+				pythonRepr(src),
+			))
+		}
+	}
+
+	return errs
+}
+
+// extractBundledSkillH2Headings returns all ATX H2 (`## ...`) heading titles in
+// the Markdown body of a bundled SKILL.md outside CommonMark fenced code blocks.
+func extractBundledSkillH2Headings(skillText string) []string {
+	cleaned := strings.TrimPrefix(skillText, "\ufeff")
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+	lines := strings.Split(cleaned, "\n")
+
+	startIdx := 0
+	if len(lines) > 0 && strings.TrimRight(lines[0], " \t") == "---" {
+		for idx := 1; idx < len(lines); idx++ {
+			if strings.TrimRight(lines[idx], " \t") == "---" {
+				startIdx = idx + 1
+				break
+			}
+		}
+	}
+
+	var (
+		headings  []string
+		fenceChar byte
+		fenceLen  int
+	)
+	for _, raw := range lines[startIdx:] {
+		stripped := strings.TrimLeft(raw, " ")
+		indent := len(raw) - len(stripped)
+
+		if fenceChar != 0 {
+			if indent <= 3 && len(stripped) >= fenceLen && stripped[0] == fenceChar {
+				runLen := 0
+				for runLen < len(stripped) && stripped[runLen] == fenceChar {
+					runLen++
+				}
+				if runLen >= fenceLen && strings.Trim(stripped[runLen:], " \t") == "" {
+					fenceChar = 0
+					fenceLen = 0
+				}
+			}
+			continue
+		}
+
+		if indent <= 3 && len(stripped) >= 3 && (stripped[0] == '`' || stripped[0] == '~') {
+			ch := stripped[0]
+			runLen := 0
+			for runLen < len(stripped) && stripped[runLen] == ch {
+				runLen++
+			}
+			if runLen >= 3 {
+				rest := stripped[runLen:]
+				if ch == '~' || !strings.ContainsRune(rest, '`') {
+					fenceChar = ch
+					fenceLen = runLen
+					continue
+				}
+			}
+		}
+
+		if indent <= 3 && strings.HasPrefix(stripped, "##") {
+			after := stripped[2:]
+			if after != "" && after[0] != ' ' && after[0] != '\t' {
+				continue // ### or ##foo is not an ATX H2 heading
+			}
+			title := strings.TrimSpace(after)
+			// Strip optional CommonMark closing `#` sequence preceded by space/tab.
+			trimmedHashes := strings.TrimRight(title, "#")
+			if len(trimmedHashes) < len(title) {
+				if trimmedHashes == "" || strings.HasSuffix(trimmedHashes, " ") || strings.HasSuffix(trimmedHashes, "\t") {
+					title = strings.TrimSpace(trimmedHashes)
+				}
+			}
+			if title != "" {
+				headings = append(headings, title)
+			}
+		}
+	}
+	return headings
+}
+
+func validateOdysseusHeadings(sname string, foundH2 []string) []string {
+	canonSet := make(map[string]bool, len(canonicalOdysseusHeadings))
+	for _, h := range canonicalOdysseusHeadings {
+		canonSet[h] = true
+	}
+	seen := make(map[string]bool, len(canonicalOdysseusHeadings))
+	var canonicalFound []string
+	for _, h := range foundH2 {
+		if canonSet[h] {
+			seen[h] = true
+			canonicalFound = append(canonicalFound, h)
+		}
+	}
+
+	var missing []string
+	for _, req := range canonicalOdysseusHeadings {
+		if !seen[req] {
+			missing = append(missing, "## "+req)
+		}
+	}
+	if len(missing) > 0 {
+		return []string{fmt.Sprintf(
+			"skills/%s/SKILL.md: missing required H2 heading(s): %s",
+			sname,
+			strings.Join(missing, ", "),
+		)}
+	}
+
+	if !slices.Equal(canonicalFound, canonicalOdysseusHeadings) {
+		gotFormatted := make([]string, len(canonicalFound))
+		for i, h := range canonicalFound {
+			gotFormatted[i] = "## " + h
+		}
+		return []string{fmt.Sprintf(
+			"skills/%s/SKILL.md: canonical H2 headings must appear once in exact order (## When to use, ## Procedure, ## Pitfalls, ## Verification); got %s",
+			sname,
+			strings.Join(gotFormatted, ", "),
+		)}
+	}
+	return nil
 }
 
 func resolveKitRootForDoctor(
@@ -1163,6 +1568,13 @@ func CheckDocReaders(ctx context.Context, repoRoot string, cfg *config.Config) c
 		defaultCfg.Mode = config.ModeGlobal
 		cfg = defaultCfg
 	}
+	if cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{
+			Name:   "tests_parity",
+			Status: checks.StatusPass,
+			Detail: "skipped (excluded by user config)",
+		}
+	}
 	if !cfg.Tests.CheckDocReaders {
 		if cfg.Mode == config.ModeProject {
 			return checks.CheckResult{
@@ -1789,17 +2201,85 @@ func checkNitsHygiene(ctx context.Context, repoRoot string, cfg *config.Config) 
 		}
 	}
 
+	activeFiles, discoverErr := nits.DiscoverNitsFiles(repoRoot, absDir, false)
+	if discoverErr != nil {
+		return checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusFail,
+			Detail: discoverErr.Error(),
+		}
+	}
+	relBase := repoRoot
+	if resolvedRoot, rerr := fsutil.ResolvePathStrictCycles(repoRoot); rerr == nil {
+		relBase = resolvedRoot
+	}
+	var missingTableFiles []string
+	var malformedRowSpecs []string
+	for _, fpath := range activeFiles {
+		text, readErr := fsutil.ReadRegularUTF8InRoot(repoRoot, fpath, nits.MaxNitFileBytes)
+		if readErr != nil {
+			return checks.CheckResult{
+				Name:   "nits_hygiene",
+				Status: checks.StatusFail,
+				Detail: readErr.Error(),
+			}
+		}
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		rel, relErr := filepath.Rel(relBase, fpath)
+		if relErr != nil {
+			rel = filepath.Base(fpath)
+		}
+		relPosix := filepath.ToSlash(rel)
+		parsed := nits.ParseNitsText(text, fpath, relPosix, "")
+		if !parsed.HasTable {
+			missingTableFiles = append(missingTableFiles, relPosix)
+		} else if len(parsed.MalformedRows) > 0 {
+			lineNums := make([]string, len(parsed.MalformedRows))
+			for i, ln := range parsed.MalformedRows {
+				lineNums[i] = strconv.Itoa(ln)
+			}
+			malformedRowSpecs = append(malformedRowSpecs, fmt.Sprintf("%s (line(s) %s)", relPosix, strings.Join(lineNums, ", ")))
+		}
+	}
+	sort.Strings(missingTableFiles)
+	sort.Strings(malformedRowSpecs)
+
+	var warnings []string
 	if counts.Archivable >= NitsArchiveWarnThreshold {
+		warnings = append(warnings, fmt.Sprintf(
+			"%d resolved/closed nit(s) in %s (%d open); run `stewardkit nits archive` to move them to %s/archive/",
+			counts.Archivable,
+			nitsDir,
+			counts.Open,
+			nitsDir,
+		))
+	}
+	if counts.Unknown > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"%d nit(s) with unrecognized status in %s (expected Open, Resolved, Closed, or Wontfix)",
+			counts.Unknown,
+			nitsDir,
+		))
+	}
+	if len(missingTableFiles) > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"non-empty nits category file(s) missing a valid nits table: %s",
+			strings.Join(missingTableFiles, ", "),
+		))
+	}
+	if len(malformedRowSpecs) > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"malformed/truncated nits table row(s) in %s",
+			strings.Join(malformedRowSpecs, "; "),
+		))
+	}
+	if len(warnings) > 0 {
 		return checks.CheckResult{
 			Name:   "nits_hygiene",
 			Status: checks.StatusWarn,
-			Detail: fmt.Sprintf(
-				"%d resolved/closed nit(s) in %s (%d open); run `stewardkit nits archive` to move them to %s/archive/",
-				counts.Archivable,
-				nitsDir,
-				counts.Open,
-				nitsDir,
-			),
+			Detail: strings.Join(warnings, "; "),
 		}
 	}
 	return checks.CheckResult{

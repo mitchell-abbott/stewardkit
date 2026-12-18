@@ -133,11 +133,11 @@ func ValidateGitRef(ref string) error {
 		return fmt.Errorf("%w: must be non-empty", ErrInvalidRef)
 	}
 	if strings.HasPrefix(ref, "-") {
-		return fmt.Errorf("%w: %q must not start with '-'", ErrInvalidRef, ref)
+		return fmt.Errorf("%w: %q must not start with '-'", ErrInvalidRef, SanitizeGitErrText(ref))
 	}
 	for _, r := range ref {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return fmt.Errorf("%w: %q must not contain whitespace or control characters", ErrInvalidRef, ref)
+			return fmt.Errorf("%w: %q must not contain whitespace or control characters", ErrInvalidRef, SanitizeGitErrText(ref))
 		}
 	}
 	return nil
@@ -274,15 +274,22 @@ func RunGit(ctx context.Context, dir string, args ...string) (RunResult, error) 
 	return RunGitWithLimits(ctx, dir, DefaultMaxStdoutBytes, DefaultMaxStderrBytes, args...)
 }
 
+func wrapGitErr(prefix string, err error, stderr string) error {
+	if detail := FormatGitErrDetail(nil, stderr); detail != "" {
+		return fmt.Errorf("%s: %w (%s)", prefix, err, detail)
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
+}
+
 // RepoRoot returns the git work-tree top-level directory for dir.
 func RepoRoot(ctx context.Context, dir string) (string, error) {
 	res, err := RunGit(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return "", fmt.Errorf("%w (%s): %s", ErrNotGitRepo, dir, strings.TrimSpace(res.Stderr))
+		return "", fmt.Errorf("%w (%s): %s", ErrNotGitRepo, SanitizeGitErrText(dir), FormatGitErrDetail(err, res.Stderr))
 	}
 	top := strings.TrimRight(res.Stdout, "\r\n")
 	if top == "" {
-		return "", fmt.Errorf("%w: empty toplevel for %s", ErrNotGitRepo, dir)
+		return "", fmt.Errorf("%w: empty toplevel for %s", ErrNotGitRepo, SanitizeGitErrText(dir))
 	}
 	return top, nil
 }
@@ -291,7 +298,7 @@ func RepoRoot(ctx context.Context, dir string) (string, error) {
 func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	res, err := RunGit(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
-		return "", fmt.Errorf("determine current branch: %w (%s)", err, strings.TrimSpace(res.Stderr))
+		return "", wrapGitErr("determine current branch", err, res.Stderr)
 	}
 	branch := strings.TrimSpace(res.Stdout)
 	if err := ValidateGitRef(branch); err != nil {
@@ -306,7 +313,7 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 func InferDefaultBranch(ctx context.Context, dir string) (string, error) {
 	inside, err := RunGit(ctx, dir, "rev-parse", "--is-inside-work-tree")
 	if err != nil || !strings.EqualFold(strings.TrimSpace(inside.Stdout), "true") {
-		return "", fmt.Errorf("%w: %s", ErrNotGitRepo, dir)
+		return "", fmt.Errorf("%w: %s", ErrNotGitRepo, SanitizeGitErrText(dir))
 	}
 
 	originHead, err := RunGit(ctx, dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
@@ -437,7 +444,7 @@ func NormalizeBaseBranchName(ctx context.Context, dir, baseRef string) (string, 
 func HeadSHA(ctx context.Context, dir string) (string, error) {
 	res, err := RunGit(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 	if err != nil {
-		return "", fmt.Errorf("resolve HEAD commit: %w (%s)", err, strings.TrimSpace(res.Stderr))
+		return "", wrapGitErr("resolve HEAD commit", err, res.Stderr)
 	}
 	sha := strings.TrimSpace(res.Stdout)
 	if sha == "" {
@@ -453,7 +460,7 @@ func HasRemote(ctx context.Context, dir, name string) (bool, error) {
 	}
 	res, err := RunGit(ctx, dir, "remote")
 	if err != nil {
-		return false, fmt.Errorf("list git remotes: %w (%s)", err, strings.TrimSpace(res.Stderr))
+		return false, wrapGitErr("list git remotes", err, res.Stderr)
 	}
 	for _, line := range strings.Split(res.Stdout, "\n") {
 		if strings.TrimRight(line, "\r") == name {
@@ -487,7 +494,7 @@ func StagedFiles(ctx context.Context, dir string) ([]string, error) {
 		"diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z",
 	)
 	if err != nil {
-		return nil, fmt.Errorf("list staged files: %w (%s)", err, strings.TrimSpace(res.Stderr))
+		return nil, wrapGitErr("list staged files", err, res.Stderr)
 	}
 	return parseNULPaths(res.Stdout), nil
 }
@@ -506,7 +513,7 @@ func ChangedFiles(ctx context.Context, dir, baseRef string) ([]string, error) {
 		diffRange, "--",
 	)
 	if err != nil {
-		return nil, fmt.Errorf("list changed files for %s: %w (%s)", diffRange, err, strings.TrimSpace(res.Stderr))
+		return nil, wrapGitErr("list changed files for "+SanitizeGitErrText(diffRange), err, res.Stderr)
 	}
 	return parseNULPaths(res.Stdout), nil
 }
@@ -525,7 +532,7 @@ func DiffStat(ctx context.Context, dir, baseRef string) (string, error) {
 		diffRange, "--",
 	)
 	if err != nil {
-		return "", fmt.Errorf("generate diff stat for %s: %w (%s)", diffRange, err, strings.TrimSpace(res.Stderr))
+		return "", wrapGitErr("generate diff stat for "+SanitizeGitErrText(diffRange), err, res.Stderr)
 	}
 	return strings.TrimRight(res.Stdout, "\r\n"), nil
 }
@@ -572,7 +579,7 @@ func Diff(ctx context.Context, dir, baseRef string, excludePaths ...string) (str
 	args := buildDiffArgs(baseRef, excludePaths)
 	res, err := RunGit(ctx, dir, args...)
 	if err != nil {
-		return "", fmt.Errorf("generate diff for %s: %w (%s)", diffRange, err, strings.TrimSpace(res.Stderr))
+		return "", wrapGitErr("generate diff for "+SanitizeGitErrText(diffRange), err, res.Stderr)
 	}
 	return res.Stdout, nil
 }
@@ -600,9 +607,10 @@ func DiffToWriter(ctx context.Context, dir, baseRef string, w io.Writer, exclude
 	defer cancelRun()
 
 	diffRange := baseRef + "..HEAD"
+	safeDiffRange := SanitizeGitErrText(diffRange)
 	gitExe, err := resolveSafeGit(dir)
 	if err != nil {
-		return fmt.Errorf("generate diff for %s: %w", diffRange, err)
+		return fmt.Errorf("generate diff for %s: %w", safeDiffRange, err)
 	}
 	diffArgs := buildDiffArgs(baseRef, excludePaths)
 	gitArgs := make([]string, 0, len(diffArgs)+4)
@@ -620,13 +628,13 @@ func DiffToWriter(ctx context.Context, dir, baseRef string, w io.Writer, exclude
 
 	err = RunCommandWithProcessTree(runCtx, cmd)
 	if stderr.Exceeded() {
-		return fmt.Errorf("generate diff for %s: git stderr exceeded %d bytes: %w", diffRange, DefaultMaxStderrBytes, ErrOutputTooLarge)
+		return fmt.Errorf("generate diff for %s: git stderr exceeded %d bytes: %w", safeDiffRange, DefaultMaxStderrBytes, ErrOutputTooLarge)
 	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("generate diff for %s: git command aborted: %w", diffRange, ctxErr)
+			return fmt.Errorf("generate diff for %s: git command aborted: %w", safeDiffRange, ctxErr)
 		}
-		return fmt.Errorf("generate diff for %s: %w (%s)", diffRange, err, strings.TrimSpace(stderr.String()))
+		return wrapGitErr("generate diff for "+safeDiffRange, err, stderr.String())
 	}
 	return nil
 }
@@ -635,7 +643,7 @@ func DiffToWriter(ctx context.Context, dir, baseRef string, w io.Writer, exclude
 func IsWorkingTreeClean(ctx context.Context, dir string) (bool, error) {
 	res, err := RunGit(ctx, dir, "-c", "core.quotepath=false", "status", "--porcelain", "-z")
 	if err != nil {
-		return false, fmt.Errorf("inspect working tree status: %w (%s)", err, strings.TrimSpace(res.Stderr))
+		return false, wrapGitErr("inspect working tree status", err, res.Stderr)
 	}
 	return len(res.Stdout) == 0, nil
 }

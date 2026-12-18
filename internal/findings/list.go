@@ -12,6 +12,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 // ListOptions configures ListFindings.
@@ -29,6 +30,20 @@ type FindingItem struct {
 	Status   string `json:"status"`
 	Summary  string `json:"summary"`
 	Category string `json:"category"`
+}
+
+// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
+func (f FindingItem) MarshalJSON() ([]byte, error) {
+	type alias FindingItem
+	out := alias{
+		ID:       prescreens.RedactSecretsInText(f.ID),
+		Triage:   prescreens.RedactSecretsInText(f.Triage),
+		Bar:      prescreens.RedactSecretsInText(f.Bar),
+		Status:   prescreens.RedactSecretsInText(f.Status),
+		Summary:  prescreens.RedactSecretsInText(f.Summary),
+		Category: prescreens.RedactSecretsInText(f.Category),
+	}
+	return prescreens.MarshalJSONNoEscape(out)
 }
 
 // FindingsListResult is the structured result returned by ListFindings.
@@ -51,6 +66,33 @@ type FindingsListResult struct {
 	Items                     []FindingItem `json:"items"`
 }
 
+// MarshalJSON guarantees non-nil slice serialization ([] instead of null),
+// defense-in-depth secret redaction, and SetEscapeHTML(false).
+func (r FindingsListResult) MarshalJSON() ([]byte, error) {
+	type alias FindingsListResult
+	items := make([]FindingItem, len(r.Items))
+	copy(items, r.Items)
+	out := alias{
+		Mode:                      r.Mode,
+		StateMode:                 r.StateMode,
+		StorageMode:               r.StorageMode,
+		File:                      prescreens.RedactSecretsInText(r.File),
+		Branch:                    prescreens.RedactSecretsInText(r.Branch),
+		Exists:                    r.Exists,
+		StatusFilter:              r.StatusFilter,
+		TotalCount:                r.TotalCount,
+		OpenCount:                 r.OpenCount,
+		ClosedCount:               r.ClosedCount,
+		DroppedCount:              r.DroppedCount,
+		OpenFollowupCount:         r.OpenFollowupCount,
+		MaxFollowupsBeforeCheckin: r.MaxFollowupsBeforeCheckin,
+		FollowupCheckinRequired:   r.FollowupCheckinRequired,
+		MissingDropReasons:        prescreens.RedactStringSlice(r.MissingDropReasons),
+		Items:                     items,
+	}
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 func normalizeListStatusFilter(raw string) (string, error) {
 	norm := strings.ToLower(strings.TrimSpace(raw))
 	switch norm {
@@ -61,7 +103,7 @@ func normalizeListStatusFilter(raw string) (string, error) {
 	default:
 		return "", newFindingsError(
 			"invalid status filter %q: expected one of all, open, closed, dropped, followup",
-			raw,
+			prescreens.RedactSecretsInText(raw),
 		)
 	}
 }
@@ -388,7 +430,9 @@ func classifyFindingRow(triage, status string, fromDroppedSection bool) string {
 
 	isClosed := strings.HasPrefix(statusNorm, "closed") ||
 		strings.HasPrefix(statusNorm, "resolved") ||
-		strings.HasPrefix(statusNorm, "done")
+		strings.HasPrefix(statusNorm, "done") ||
+		strings.HasPrefix(statusNorm, "fixed") ||
+		strings.HasPrefix(statusNorm, "verified")
 
 	isFollowup := strings.Contains(triageNorm, "follow-up") ||
 		strings.Contains(triageNorm, "followup") ||

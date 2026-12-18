@@ -2481,3 +2481,170 @@ func TestDetectCurrentGitBranchUnbornHead(t *testing.T) {
 		t.Fatalf("DetectCurrentGitBranch(non-git) = %q, want empty string", got)
 	}
 }
+
+func TestParseNitsTextMalformedRowsDetection(t *testing.T) {
+	t.Run("extra_unescaped_pipe_row_recorded_and_remaining_rows_parsed", func(t *testing.T) {
+		md := strings.Join([]string{
+			"# Style Nits",                          // line 1
+			"",                                      // line 2
+			"| Status | Location | Note |",          // line 3
+			"| --- | --- | --- |",                   // line 4
+			"| `Open` | `a.go:1` | First row |",     // line 5
+			"| `Open` | `b.go:2` | bad | extra |",   // line 6 (malformed: 4 cells != 3)
+			"| `Open` | `c.go:3` | Third row |",     // line 7
+			"",                                      // line 8
+			"Trailing footer | with pipe stays OK.", // line 9
+		}, "\n") + "\n"
+
+		nf := ParseNitsText(md, "/tmp/style.md", "docs/nits/style.md", "style")
+		if !nf.HasTable {
+			t.Fatal("expected HasTable=true")
+		}
+		if len(nf.Rows) != 2 {
+			t.Fatalf("expected 2 valid rows (remaining row after malformed must NOT be dropped), got %d: %+v", len(nf.Rows), nf.Rows)
+		}
+		if nf.Rows[0].Location != "`a.go:1`" || nf.Rows[1].Location != "`c.go:3`" {
+			t.Fatalf("unexpected parsed rows: %+v", nf.Rows)
+		}
+		if len(nf.MalformedRows) != 1 || nf.MalformedRows[0] != 6 {
+			t.Fatalf("MalformedRows = %v, want [6]", nf.MalformedRows)
+		}
+		if len(nf.SuffixLines) != 2 || nf.SuffixLines[1] != "Trailing footer | with pipe stays OK." {
+			t.Fatalf("unexpected SuffixLines: %#v", nf.SuffixLines)
+		}
+	})
+
+	t.Run("truncated_missing_trailing_pipe_and_non_pipe_stray_line", func(t *testing.T) {
+		md := strings.Join([]string{
+			"# DX Nits",                                  // line 1
+			"| Status | Location | Note |",               // line 2
+			"| --- | --- | --- |",                        // line 3
+			"| `Open` | `a.go:1` | First valid |",        // line 4
+			"| `Open` | `b.go:2` | missing closing pipe", // line 5 (malformed)
+			"stray unwrapped text inside table",          // line 6 (malformed non-pipe inside table)
+			"| `Open` | `c.go:3` | Second valid |",       // line 7
+			"| `Open` | `d.go:4` |",                      // line 8 (malformed: 2 cells != 3, truncated at end)
+		}, "\n") + "\n"
+
+		nf := ParseNitsText(md, "/tmp/dx.md", "docs/nits/dx.md", "dx")
+		if len(nf.Rows) != 2 || nf.Rows[0].Location != "`a.go:1`" || nf.Rows[1].Location != "`c.go:3`" {
+			t.Fatalf("unexpected valid rows: %+v", nf.Rows)
+		}
+		wantMalformed := []int{5, 6, 8}
+		if len(nf.MalformedRows) != len(wantMalformed) {
+			t.Fatalf("MalformedRows = %v, want %v", nf.MalformedRows, wantMalformed)
+		}
+		for i, want := range wantMalformed {
+			if nf.MalformedRows[i] != want {
+				t.Fatalf("MalformedRows[%d] = %d, want %d (all=%v)", i, nf.MalformedRows[i], want, nf.MalformedRows)
+			}
+		}
+	})
+
+	t.Run("clean_table_followed_by_heading_or_fence_has_empty_non_nil_malformed_rows", func(t *testing.T) {
+		md := strings.Join([]string{
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Open` | `a.go:1` | Valid |",
+			"## Notes",
+			"Pipe | inside next section.",
+		}, "\n") + "\n"
+
+		nf := ParseNitsText(md, "/tmp/clean.md", "docs/nits/clean.md", "clean")
+		if len(nf.Rows) != 1 || nf.MalformedRows == nil || len(nf.MalformedRows) != 0 {
+			t.Fatalf("expected 1 valid row and non-nil empty MalformedRows, got rows=%d malformed=%#v", len(nf.Rows), nf.MalformedRows)
+		}
+		if got := RenderNitsFile(nf, false); got != md {
+			t.Fatalf("round-trip mismatch:\ngot:\n%s\nwant:\n%s", got, md)
+		}
+
+		noTable := ParseNitsText("# Empty\n\nNo table here.\n", "/tmp/empty.md", "docs/nits/empty.md", "empty")
+		if noTable.HasTable || noTable.MalformedRows == nil || len(noTable.MalformedRows) != 0 {
+			t.Fatalf("expected non-nil empty MalformedRows when HasTable=false, got %#v", noTable.MalformedRows)
+		}
+	})
+}
+
+func TestNitsJSONMarshalingNoEscapeAndNonNilSlices(t *testing.T) {
+	tok := "ghp_" + strings.Repeat("N1t5s3Cr", 4) + "WXYZ"
+
+	// Zero values must serialize slices as [] and maps as {} (never null).
+	rawArchiveZero, err := json.Marshal(ArchiveResult{})
+	if err != nil {
+		t.Fatalf("Marshal(ArchiveResult{}): %v", err)
+	}
+	sAZ := string(rawArchiveZero)
+	if !strings.Contains(sAZ, `"files_updated":[]`) ||
+		!strings.Contains(sAZ, `"archive_files_updated":[]`) ||
+		!strings.Contains(sAZ, `"by_category":{}`) {
+		t.Fatalf("ArchiveResult{} serialized nil slice/map as null: %s", sAZ)
+	}
+
+	rawListZero, err := json.Marshal(NitsListResult{})
+	if err != nil {
+		t.Fatalf("Marshal(NitsListResult{}): %v", err)
+	}
+	sLZ := string(rawListZero)
+	if !strings.Contains(sLZ, `"items":[]`) || !strings.Contains(sLZ, `"by_category":{}`) {
+		t.Fatalf("NitsListResult{} serialized nil slice/map as null: %s", sLZ)
+	}
+
+	rawSyncZero, err := json.Marshal(SyncGitHubResult{})
+	if err != nil {
+		t.Fatalf("Marshal(SyncGitHubResult{}): %v", err)
+	}
+	sSZ := string(rawSyncZero)
+	for _, key := range []string{
+		`"labels_ensured":[]`, `"created":[]`, `"linked":[]`,
+		`"closed":[]`, `"state_mismatches":[]`, `"files_updated":[]`,
+	} {
+		if !strings.Contains(sSZ, key) {
+			t.Fatalf("SyncGitHubResult{} missing %s: %s", key, sSZ)
+		}
+	}
+
+	rawNFZero, err := json.Marshal(NitsFile{})
+	if err != nil {
+		t.Fatalf("Marshal(NitsFile{}): %v", err)
+	}
+	if !strings.Contains(string(rawNFZero), `"MalformedRows":[]`) || !strings.Contains(string(rawNFZero), `"Rows":[]`) {
+		t.Fatalf("NitsFile{} serialized nil slices as null: %s", string(rawNFZero))
+	}
+
+	// Secret redaction & SetEscapeHTML(false) on populated structs.
+	popList := NitsListResult{
+		NitsDir: "docs/nits/<dir>&" + tok,
+		Items: []NitListItem{{
+			Category: "style",
+			File:     "docs/nits/style.md",
+			Location: "a<b&c>",
+			Note:     "Check a < b && token=" + tok,
+		}},
+	}
+	rawPop, err := popList.MarshalJSON()
+	if err != nil {
+		t.Fatalf("popList.MarshalJSON(): %v", err)
+	}
+	sPop := string(rawPop)
+	if strings.Contains(sPop, `\u003c`) || strings.Contains(sPop, `\u003e`) || strings.Contains(sPop, `\u0026`) {
+		t.Fatalf("NitsListResult.MarshalJSON HTML-escaped output: %s", sPop)
+	}
+	if strings.Contains(sPop, tok) {
+		t.Fatalf("NitsListResult.MarshalJSON leaked secret: %s", sPop)
+	}
+
+	addRes := AddNitResult{
+		Category:    "style",
+		Location:    "a<b&c>",
+		Note:        "note=" + tok,
+		RenderedRow: "| `Open` | `a<b` | " + tok + " |",
+	}
+	rawAdd, err := addRes.MarshalJSON()
+	if err != nil {
+		t.Fatalf("addRes.MarshalJSON(): %v", err)
+	}
+	sAdd := string(rawAdd)
+	if strings.Contains(sAdd, `\u003c`) || strings.Contains(sAdd, `\u0026`) || strings.Contains(sAdd, tok) {
+		t.Fatalf("AddNitResult.MarshalJSON escaped or leaked secret: %s", sAdd)
+	}
+}

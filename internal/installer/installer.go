@@ -17,6 +17,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 const (
@@ -160,7 +161,7 @@ func NormalizeHarnesses(raw []string) ([]string, error) {
 		if !slices.Contains(config.ValidHarnesses, p.norm) {
 			return nil, fmt.Errorf(
 				"unknown harness %q; allowed values: %s",
-				p.raw,
+				prescreens.RedactSecretsInText(p.raw),
 				strings.Join(config.ValidHarnesses, ", "),
 			)
 		}

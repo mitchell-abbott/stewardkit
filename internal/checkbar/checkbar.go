@@ -82,12 +82,13 @@ type FigureViolation struct {
 }
 
 // MarshalJSON applies mandatory defense-in-depth secret redaction to File, Match,
-// and Excerpt with SetEscapeHTML(false) so direct json.Marshal callers cannot leak secrets.
+// Reason, and Excerpt with SetEscapeHTML(false) so direct json.Marshal callers cannot leak secrets.
 func (fv FigureViolation) MarshalJSON() ([]byte, error) {
 	type figureViolationAlias FigureViolation
 	out := figureViolationAlias(fv)
 	out.File = prescreens.RedactSecretsInText(out.File)
 	out.Match = prescreens.RedactSecretsInText(out.Match)
+	out.Reason = prescreens.RedactSecretsInText(out.Reason)
 	out.Excerpt = prescreens.RedactSecretsInText(out.Excerpt)
 	return prescreens.MarshalJSONNoEscape(out)
 }
@@ -170,12 +171,14 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 
 	var baseRefCopy *string
 	if r.BaseRef != nil {
-		v := *r.BaseRef
+		v := prescreens.RedactSecretsInText(*r.BaseRef)
 		baseRefCopy = &v
 	}
 
 	checksOut := make([]checks.CheckResult, len(r.Checks))
 	for i, c := range r.Checks {
+		c.Name = prescreens.RedactSecretsInText(c.Name)
+		c.Status = prescreens.RedactSecretsInText(c.Status)
 		c.Detail = prescreens.RedactSecretsInText(c.Detail)
 		checksOut[i] = c
 	}
@@ -194,6 +197,7 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 	for i, fv := range r.FigureViolations {
 		fv.File = prescreens.RedactSecretsInText(fv.File)
 		fv.Match = prescreens.RedactSecretsInText(fv.Match)
+		fv.Reason = prescreens.RedactSecretsInText(fv.Reason)
 		fv.Excerpt = prescreens.RedactSecretsInText(fv.Excerpt)
 		figOut[i] = fv
 	}
@@ -233,7 +237,7 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 	return CheckBarReport{
 		OK:                                r.OK,
 		Mode:                              r.Mode,
-		RepoRoot:                          r.RepoRoot,
+		RepoRoot:                          prescreens.RedactSecretsInText(r.RepoRoot),
 		BaseRef:                           baseRefCopy,
 		AllowProtected:                    r.AllowProtected,
 		Checks:                            checksOut,
@@ -2652,14 +2656,25 @@ func checkSpecialistGeneratedAt(
 	)
 }
 
-func isRegularFileInOpenRoot(rootHandle *os.Root, relPath string) bool {
+type intentTargetKind int
+
+const (
+	intentTargetMissing intentTargetKind = iota
+	intentTargetFile
+	intentTargetDir
+)
+
+// statIntentTargetInOpenRoot verifies relPath inside rootHandle one directory
+// segment at a time via os.Root, rejecting symlinks, NTFS junctions, and
+// non-regular/non-directory nodes.
+func statIntentTargetInOpenRoot(rootHandle *os.Root, relPath string) intentTargetKind {
 	if rootHandle == nil || relPath == "" {
-		return false
+		return intentTargetMissing
 	}
 	parts := strings.Split(relPath, "/")
 	for _, seg := range parts {
 		if seg == "" || seg == "." || seg == ".." || strings.ContainsRune(seg, 0) {
-			return false
+			return intentTargetMissing
 		}
 	}
 	cur := rootHandle
@@ -2676,14 +2691,26 @@ func isRegularFileInOpenRoot(rootHandle *os.Root, relPath string) bool {
 			ownsCur = false
 		}
 		if !ok {
-			return false
+			return intentTargetMissing
 		}
 		cur = next
 		ownsCur = true
 	}
 	leaf := parts[len(parts)-1]
 	linfo, lerr := cur.Lstat(leaf)
-	return lerr == nil && !fsutil.IsInfoSymlinkOrJunction(linfo) && linfo.Mode().IsRegular()
+	if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) {
+		return intentTargetMissing
+	}
+	if linfo.Mode().IsRegular() {
+		return intentTargetFile
+	}
+	if linfo.IsDir() {
+		if dirRoot, ok := testparity.OpenSubdirRoot(cur, leaf); ok {
+			_ = dirRoot.Close()
+			return intentTargetDir
+		}
+	}
+	return intentTargetMissing
 }
 
 func formatRepoSpecialistsFreshResult(violations []RepoSpecialistFreshnessViolation, checkedCount int) checks.CheckResult {
@@ -3187,11 +3214,69 @@ func matchRelPathExact(relPath, target string, caseInsensitive bool) bool {
 	return sameRelPath(norm, target, caseInsensitive)
 }
 
+func matchRelPathOrDescendant(relPath, target string, caseInsensitive bool) bool {
+	norm := relPath
+	for strings.HasPrefix(norm, "./") {
+		norm = norm[2:]
+	}
+	norm = strings.Trim(norm, "/")
+	if norm == "" || target == "" {
+		return false
+	}
+	pathSegs := strings.Split(norm, "/")
+	targetSegs := strings.Split(target, "/")
+	if len(pathSegs) < len(targetSegs) {
+		return false
+	}
+	for i, tseg := range targetSegs {
+		if !sameRelPath(pathSegs[i], tseg, caseInsensitive) {
+			return false
+		}
+	}
+	return true
+}
+
 func changedPathsContain(changedPaths map[string]bool, target string, caseInsensitive bool) bool {
 	for rel := range changedPaths {
 		if matchRelPathExact(rel, target, caseInsensitive) {
 			return true
 		}
+	}
+	return false
+}
+
+func changedPathsContainOrDescendant(changedPaths map[string]bool, target string, caseInsensitive bool) bool {
+	for rel := range changedPaths {
+		if matchRelPathOrDescendant(rel, target, caseInsensitive) {
+			return true
+		}
+	}
+	return false
+}
+
+type intentPropTarget struct {
+	path  string
+	isDir bool
+}
+
+func changedPathsContainTarget(
+	changedPaths map[string]bool,
+	target intentPropTarget,
+	intentPath string,
+	caseInsensitive bool,
+) bool {
+	if !target.isDir {
+		return changedPathsContain(changedPaths, target.path, caseInsensitive)
+	}
+	targetEnclosesIntent := matchRelPathOrDescendant(intentPath, target.path, caseInsensitive)
+	for rel := range changedPaths {
+		if !matchRelPathOrDescendant(rel, target.path, caseInsensitive) {
+			continue
+		}
+		if targetEnclosesIntent && matchRelPathOrDescendant(rel, intentPath, caseInsensitive) {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -3210,26 +3295,12 @@ func checkIntentPropagationFromPaths(
 		return *skipRes, nil
 	}
 
-	if !changedPathsContain(changedPaths, intentPath, caseInsensitive) {
+	if !changedPathsContainOrDescendant(changedPaths, intentPath, caseInsensitive) {
 		return checks.CheckResult{
 			Name:   "intent_propagation",
 			Status: checks.StatusPass,
 			Detail: "docs.intent not modified",
 		}, nil
-	}
-
-	candidates := make([]string, 0, 2)
-	if !sameRelPath("README.md", intentPath, caseInsensitive) {
-		candidates = append(candidates, "README.md")
-	}
-	rawHow := strings.TrimSpace(cfg.Docs.HowItWorks)
-	if rawHow != "" && !fsutil.IsAnchoredPath(rawHow) {
-		howPath := normalizeRepoRelDir(rawHow)
-		if howPath != "" &&
-			!sameRelPath(howPath, intentPath, caseInsensitive) &&
-			!sameRelPath(howPath, "README.md", caseInsensitive) {
-			candidates = append(candidates, howPath)
-		}
 	}
 
 	rootHandle, openErr := openRepoRoot(root)
@@ -3238,10 +3309,25 @@ func checkIntentPropagationFromPaths(
 	}
 	defer rootHandle.Close()
 
-	existingTargets := make([]string, 0, len(candidates))
-	for _, target := range candidates {
-		if isRegularFileInOpenRoot(rootHandle, target) {
-			existingTargets = append(existingTargets, target)
+	existingTargets := make([]intentPropTarget, 0, 2)
+	if !sameRelPath("README.md", intentPath, caseInsensitive) &&
+		!matchRelPathOrDescendant("README.md", intentPath, caseInsensitive) {
+		if statIntentTargetInOpenRoot(rootHandle, "README.md") == intentTargetFile {
+			existingTargets = append(existingTargets, intentPropTarget{path: "README.md", isDir: false})
+		}
+	}
+	rawHow := strings.TrimSpace(cfg.Docs.HowItWorks)
+	if rawHow != "" && !fsutil.IsAnchoredPath(rawHow) {
+		howPath := normalizeRepoRelDir(rawHow)
+		if howPath != "" &&
+			!sameRelPath(howPath, intentPath, caseInsensitive) &&
+			!sameRelPath(howPath, "README.md", caseInsensitive) {
+			switch statIntentTargetInOpenRoot(rootHandle, howPath) {
+			case intentTargetFile:
+				existingTargets = append(existingTargets, intentPropTarget{path: howPath, isDir: false})
+			case intentTargetDir:
+				existingTargets = append(existingTargets, intentPropTarget{path: howPath, isDir: true})
+			}
 		}
 	}
 
@@ -3256,8 +3342,8 @@ func checkIntentPropagationFromPaths(
 	updated := make([]string, 0, len(existingTargets))
 	missing := make([]string, 0, len(existingTargets))
 	for _, target := range existingTargets {
-		safeTarget := prescreens.RedactSecretsInText(target)
-		if changedPathsContain(changedPaths, target, caseInsensitive) {
+		safeTarget := prescreens.RedactSecretsInText(target.path)
+		if changedPathsContainTarget(changedPaths, target, intentPath, caseInsensitive) {
 			updated = append(updated, safeTarget)
 		} else {
 			missing = append(missing, safeTarget)

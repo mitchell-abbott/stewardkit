@@ -1625,7 +1625,7 @@ func TestListFindingsSingleFileParsingAndStatusFilters(t *testing.T) {
 	if allRes.File != "docs/findings.md" || allRes.Branch != "feat/list-findings" || allRes.StatusFilter != "all" {
 		t.Fatalf("unexpected file/branch/filter: %+v", allRes)
 	}
-	if allRes.TotalCount != 13 || allRes.OpenCount != 2 || allRes.ClosedCount != 3 || allRes.DroppedCount != 6 || allRes.OpenFollowupCount != 2 {
+	if allRes.TotalCount != 13 || allRes.OpenCount != 1 || allRes.ClosedCount != 4 || allRes.DroppedCount != 6 || allRes.OpenFollowupCount != 2 {
 		t.Fatalf("unexpected counts: total=%d open=%d closed=%d dropped=%d followup=%d",
 			allRes.TotalCount, allRes.OpenCount, allRes.ClosedCount, allRes.DroppedCount, allRes.OpenFollowupCount)
 	}
@@ -1642,7 +1642,7 @@ func TestListFindingsSingleFileParsingAndStatusFilters(t *testing.T) {
 	if allRes.Items[0].ID != "R1-1" || allRes.Items[0].Summary != "Handle a|b and c|d safely" || allRes.Items[0].Category != "open" {
 		t.Fatalf("unescaped pipe / first item mismatch: %+v", allRes.Items[0])
 	}
-	if allRes.Items[1].ID != "R1-2|x`y" || allRes.Items[1].Category != "open" {
+	if allRes.Items[1].ID != "R1-2|x`y" || allRes.Items[1].Category != "closed" {
 		t.Fatalf("double-backtick / pipe ID mismatch: %+v", allRes.Items[1])
 	}
 
@@ -1653,8 +1653,8 @@ func TestListFindingsSingleFileParsingAndStatusFilters(t *testing.T) {
 		wantIDs []string
 	}{
 		{"all", "all", []string{"R1-1", "R1-2|x`y", "R1-3", "R1-4", "R1-5", "F-1", "F-2", "D-1", "D-2", "D-3", "D-4", "D-5", "D-6"}},
-		{"OPEN", "open", []string{"R1-1", "R1-2|x`y"}},
-		{"Closed", "closed", []string{"R1-3", "R1-4", "R1-5"}},
+		{"OPEN", "open", []string{"R1-1"}},
+		{"Closed", "closed", []string{"R1-2|x`y", "R1-3", "R1-4", "R1-5"}},
 		{"dropped", "dropped", []string{"D-1", "D-2", "D-3", "D-4", "D-5", "D-6"}},
 		{"FollowUp", "followup", []string{"F-1", "F-2"}},
 	}
@@ -1666,7 +1666,7 @@ func TestListFindingsSingleFileParsingAndStatusFilters(t *testing.T) {
 		if res.StatusFilter != tc.want {
 			t.Fatalf("filter %q normalized to %q, want %q", tc.filter, res.StatusFilter, tc.want)
 		}
-		if res.TotalCount != 13 || res.OpenCount != 2 || res.ClosedCount != 3 || res.DroppedCount != 6 || res.OpenFollowupCount != 2 {
+		if res.TotalCount != 13 || res.OpenCount != 1 || res.ClosedCount != 4 || res.DroppedCount != 6 || res.OpenFollowupCount != 2 {
 			t.Fatalf("filter %q mutated aggregate counts: %+v", tc.filter, res)
 		}
 		gotIDs := make([]string, len(res.Items))
@@ -2112,5 +2112,442 @@ func TestListFindingsSymlinkAndJunctionRefusal(t *testing.T) {
 	_, err = ListFindings(ctx, extRepo, ListOptions{HomeDir: symHomeLeaf})
 	if !errors.As(err, &fe) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
 		t.Fatalf("expected FindingsError(ErrSymlinkOrJunction) for symlinked external findings.md, got %v", err)
+	}
+}
+
+func TestListFindingsStatusTaxonomy(t *testing.T) {
+	ctx := context.Background()
+	tmp, home := newTempHome(t)
+	repo := newFindingsTestRepo(t, ctx, tmp, "status_taxonomy_repo", installer.InitOptions{ScaffoldDocs: true})
+
+	ledgerAllClosed := `# Findings & Sweep Log
+
+## Current Branch Overview
+
+| Branch | Started | Status | Next Gate |
+| --- | --- | --- | --- |
+| ` + "`feat/status-taxonomy`" + ` | — | Ready | Merge |
+
+## Active Branch Steps & Kept Findings
+
+| ID | Triage | Bar | Status | Summary |
+| --- | --- | --- | --- | --- |
+| ` + "`F-FIXED`" + ` | Keep | Bug | Fixed | Fixed in Round 1 |
+| ` + "`F-FIXED-R2`" + ` | Keep | Bug | Fixed (Round 2) | Fixed in Round 2 with pinning test |
+| ` + "`F-VERIFIED`" + ` | Keep | Bug | Verified | Verified clean in Round 2 |
+| ` + "`F-VERIFIED-BT`" + ` | Follow-up | Bug | ` + "`Verified (Round 3)`" + ` | Follow-up verified closed |
+| ` + "`F-CLOSED`" + ` | Keep | Bug | Closed | Closed item |
+| ` + "`F-RESOLVED`" + ` | Keep | Bug | Resolved | Resolved item |
+| ` + "`F-DONE`" + ` | Keep | Bug | Done | Done item |
+| ` + "`F-DROPPED`" + ` | Dropped | — | Dropped | Out-of-bar — Dropped: non-blocking polish |
+`
+	findingsPath := filepath.Join(repo, "docs", "findings.md")
+	if err := os.WriteFile(findingsPath, []byte(ledgerAllClosed), 0o644); err != nil {
+		t.Fatalf("write findings.md: %v", err)
+	}
+
+	resAll, err := ListFindings(ctx, repo, ListOptions{StatusFilter: "all", HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListFindings(all): %v", err)
+	}
+	if resAll.TotalCount != 8 || resAll.OpenCount != 0 || resAll.ClosedCount != 7 || resAll.DroppedCount != 1 || resAll.OpenFollowupCount != 0 {
+		t.Fatalf("unexpected counts for all-closed/dropped ledger: total=%d open=%d closed=%d dropped=%d followup=%d",
+			resAll.TotalCount, resAll.OpenCount, resAll.ClosedCount, resAll.DroppedCount, resAll.OpenFollowupCount)
+	}
+
+	resOpenOnly, err := ListFindings(ctx, repo, ListOptions{StatusFilter: "open", HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListFindings(open): %v", err)
+	}
+	if len(resOpenOnly.Items) != 0 {
+		t.Fatalf("expected 0 open items, got %+v", resOpenOnly.Items)
+	}
+
+	// Now add an explicit Open row and verify Open vs Fixed/Verified/Closed/Resolved/Done/Dropped taxonomy.
+	ledgerWithOpen := ledgerAllClosed + "| `F-OPEN` | Keep | Bug | Open | Still open |\n"
+	if err := os.WriteFile(findingsPath, []byte(ledgerWithOpen), 0o644); err != nil {
+		t.Fatalf("write findings.md with open: %v", err)
+	}
+
+	resMixed, err := ListFindings(ctx, repo, ListOptions{StatusFilter: "all", HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListFindings(mixed): %v", err)
+	}
+	if resMixed.TotalCount != 9 || resMixed.OpenCount != 1 || resMixed.ClosedCount != 7 || resMixed.DroppedCount != 1 {
+		t.Fatalf("unexpected mixed counts: total=%d open=%d closed=%d dropped=%d",
+			resMixed.TotalCount, resMixed.OpenCount, resMixed.ClosedCount, resMixed.DroppedCount)
+	}
+
+	gotCat := make(map[string]string, len(resMixed.Items))
+	for _, it := range resMixed.Items {
+		gotCat[it.ID] = it.Category
+	}
+	wantCat := map[string]string{
+		"F-OPEN":        "open",
+		"F-FIXED":       "closed",
+		"F-FIXED-R2":    "closed",
+		"F-VERIFIED":    "closed",
+		"F-VERIFIED-BT": "closed",
+		"F-CLOSED":      "closed",
+		"F-RESOLVED":    "closed",
+		"F-DONE":        "closed",
+		"F-DROPPED":     "dropped",
+	}
+	if !reflect.DeepEqual(gotCat, wantCat) {
+		t.Fatalf("category taxonomy mismatch:\ngot:  %v\nwant: %v", gotCat, wantCat)
+	}
+}
+
+func TestCompleteBranchUpsertAndClearActive(t *testing.T) {
+	ctx := context.Background()
+	tmp, home := newTempHome(t)
+	t1 := time.Date(2026, 12, 18, 17, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 18, 18, 30, 0, 0, time.UTC)
+	t3 := time.Date(2026, 12, 18, 19, 45, 0, 0, time.UTC)
+
+	t.Run("upsert_existing_unmerged_row_in_place_across_markers", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			initialMerge string
+		}{
+			{"em_dash", "\u2014"},
+			{"hyphen", "-"},
+			{"tbd_upper", "TBD"},
+			{"tbd_lower_code", "`tbd`"},
+			{"empty", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := newFindingsTestRepo(t, ctx, tmp, "upsert_"+tc.name, installer.InitOptions{ScaffoldDocs: true})
+				findingsPath := filepath.Join(repo, "docs", "findings.md")
+				initialDoc := fmt.Sprintf(`# Findings & Sweep Log
+
+## Current Branch Overview
+
+| Branch | Started | Status | Next Gate |
+| --- | --- | --- | --- |
+| `+"`feat/upsert-me`"+` | Dec 18, 2026, 10:00 CST | In progress | Sweep |
+
+## Active Branch Steps & Kept Findings
+
+| ID | Triage | Bar | Status | Summary |
+| --- | --- | --- | --- | --- |
+| `+"`F-1`"+` | Keep | Bug | Fixed | Fixed bug |
+
+## Completed Branches
+
+| Branch | Started | Completed | Merge Commit | Summary |
+| --- | --- | --- | --- | --- |
+| `+"`feat/other-new`"+` | Dec 18, 2026, 09:00 CST | Dec 18, 2026, 09:30 CST | `+"`aaaaaaa`"+` | Newer unrelated branch |
+| `+"`feat/upsert-me`"+` | Dec 18, 2026, 10:00 CST | Dec 18, 2026, 11:00 CST | %s | Pre-merge stamp |
+| `+"`feat/older`"+` | Dec 17, 2026, 08:00 CST | Dec 17, 2026, 09:00 CST | `+"`bbbbbbb`"+` | Older branch |
+`, tc.initialMerge)
+				if err := os.WriteFile(findingsPath, []byte(initialDoc), 0o644); err != nil {
+					t.Fatalf("write findings.md: %v", err)
+				}
+
+				res, err := CompleteBranch(ctx, repo, CompleteOptions{
+					Branch:      strPtr("feat/upsert-me"),
+					MergeCommit: "c0ffee1",
+					Summary:     "Merged cleanly via PR #300",
+					HomeDir:     home,
+					Now:         &t2,
+				})
+				if err != nil {
+					t.Fatalf("CompleteBranch upsert: %v", err)
+				}
+				if !res.Written || !res.UpdatedExisting {
+					t.Fatalf("expected Written=true UpdatedExisting=true, got %+v", res)
+				}
+
+				after := readFileText(t, findingsPath)
+				// Exactly ONE row for feat/upsert-me in Completed Branches (no duplicate).
+				compIdx := strings.Index(after, "## Completed Branches")
+				if compIdx < 0 {
+					t.Fatalf("missing Completed Branches:\n%s", after)
+				}
+				compSection := after[compIdx:]
+				if count := strings.Count(compSection, "`feat/upsert-me`"); count != 1 {
+					t.Fatalf("expected exactly 1 Completed Branches row for feat/upsert-me, got %d:\n%s", count, compSection)
+				}
+				if !strings.Contains(compSection, "`c0ffee1`") || !strings.Contains(compSection, "Merged cleanly via PR #300") {
+					t.Fatalf("expected updated merge commit and summary:\n%s", compSection)
+				}
+				if !strings.Contains(compSection, "Dec 18, 2026, 10:00 CST") {
+					t.Fatalf("expected original Started timestamp preserved:\n%s", compSection)
+				}
+				// Ordering preserved in-place (feat/other-new stays above feat/upsert-me, feat/older below).
+				iOther := strings.Index(compSection, "`feat/other-new`")
+				iUpsert := strings.Index(compSection, "`feat/upsert-me`")
+				iOlder := strings.Index(compSection, "`feat/older`")
+				if !(iOther >= 0 && iOther < iUpsert && iUpsert < iOlder) {
+					t.Fatalf("expected in-place update order other < upsert < older, got %d/%d/%d:\n%s", iOther, iUpsert, iOlder, compSection)
+				}
+
+				// Completing the same branch AGAIN now that it has a real merge commit prepends a new row.
+				res2, err := CompleteBranch(ctx, repo, CompleteOptions{
+					Branch:      strPtr("feat/upsert-me"),
+					MergeCommit: "deadbeef",
+					Summary:     "Second cycle on reused branch",
+					HomeDir:     home,
+					Now:         &t3,
+				})
+				if err != nil {
+					t.Fatalf("CompleteBranch after merged: %v", err)
+				}
+				if res2.UpdatedExisting {
+					t.Fatalf("expected UpdatedExisting=false when prior row already has a real merge commit, got %+v", res2)
+				}
+				after2 := readFileText(t, findingsPath)
+				compSection2 := after2[strings.Index(after2, "## Completed Branches"):]
+				if count := strings.Count(compSection2, "`feat/upsert-me`"); count != 2 {
+					t.Fatalf("expected 2 rows after reusing merged branch name, got %d:\n%s", count, compSection2)
+				}
+			})
+		}
+	})
+
+	t.Run("clear_active_clears_non_dropped_and_preserves_dropped_single_file", func(t *testing.T) {
+		repo := newFindingsTestRepo(t, ctx, tmp, "clear_active_sf", installer.InitOptions{ScaffoldDocs: true})
+		findingsPath := filepath.Join(repo, "docs", "findings.md")
+		doc := `# Findings & Sweep Log
+
+## Current Branch Overview
+
+| Branch | Started | Status | Next Gate |
+| --- | --- | --- | --- |
+| ` + "`feat/rollover`" + ` | Dec 18, 2026, 11:00 CST | In progress | Merge |
+
+## Active Branch Steps & Kept Findings
+
+- **Step 1:** Completed sweep.
+
+| ID | Triage | Bar | Status | Summary |
+| --- | --- | --- | --- | --- |
+| ` + "`R1-1`" + ` | Keep | Bug | Fixed | Fixed in Round 1 |
+| ` + "`R1-2`" + ` | Keep | Bug | Verified | Verified in Round 2 |
+| ` + "`R1-3`" + ` | Keep | Bug | Closed | Closed item |
+| ` + "`R1-4`" + ` | Keep | Bug | Resolved | Resolved item |
+| ` + "`R1-5`" + ` | Keep | Bug | Open | Superseded open row |
+| ` + "`R1-6`" + ` | Follow-up | Bug | Open | Superseded follow-up row |
+| ` + "`D-IN-ACTIVE`" + ` | Dropped | — | Dropped | Keep this drop — Dropped: intentional design choice (Dec 18) |
+
+## Dropped Findings
+
+| ID | Status | Reason |
+| --- | --- | --- |
+| ` + "`D-SECTION`" + ` | Dropped | Out-of-bar cosmetic nit (Dec 18) |
+
+## Completed Branches
+
+| Branch | Started | Completed | Merge Commit | Summary |
+| --- | --- | --- | --- | --- |
+| ` + "`feat/rollover`" + ` | Dec 18, 2026, 11:00 CST | Dec 18, 2026, 12:00 CST | — | Pre-merge stamp |
+`
+		if err := os.WriteFile(findingsPath, []byte(doc), 0o644); err != nil {
+			t.Fatalf("write findings.md: %v", err)
+		}
+
+		// Dry-run must not mutate the file on disk.
+		dryRes, err := CompleteBranch(ctx, repo, CompleteOptions{
+			Branch:      strPtr("feat/rollover"),
+			MergeCommit: "abc1234",
+			Summary:     "Rolled over cleanly",
+			ClearActive: true,
+			DryRun:      true,
+			HomeDir:     home,
+			Now:         &t2,
+		})
+		if err != nil || dryRes.Written {
+			t.Fatalf("dry-run CompleteBranch(--clear-active): err=%v res=%+v", err, dryRes)
+		}
+		if got := readFileText(t, findingsPath); got != doc {
+			t.Fatalf("dry-run modified findings.md on disk")
+		}
+
+		// Real rollover with ClearActive=true.
+		res, err := CompleteBranch(ctx, repo, CompleteOptions{
+			Branch:      strPtr("feat/rollover"),
+			MergeCommit: "abc1234",
+			Summary:     "Rolled over cleanly",
+			ClearActive: true,
+			HomeDir:     home,
+			Now:         &t2,
+		})
+		if err != nil || !res.Written || !res.UpdatedExisting {
+			t.Fatalf("CompleteBranch(--clear-active): err=%v res=%+v", err, res)
+		}
+		if !strings.Contains(res.Detail, "cleared 6 active row(s)") {
+			t.Fatalf("expected detail to report 6 cleared rows, got %q", res.Detail)
+		}
+
+		after := readFileText(t, findingsPath)
+		for _, clearedID := range []string{"`R1-1`", "`R1-2`", "`R1-3`", "`R1-4`", "`R1-5`", "`R1-6`"} {
+			if strings.Contains(after, clearedID) {
+				t.Fatalf("expected non-dropped active row %s to be cleared:\n%s", clearedID, after)
+			}
+		}
+		// Dropped rows and their reasons MUST be preserved verbatim.
+		if !strings.Contains(after, "`D-IN-ACTIVE`") || !strings.Contains(after, "intentional design choice") {
+			t.Fatalf("expected Dropped row in active table preserved:\n%s", after)
+		}
+		if !strings.Contains(after, "`D-SECTION`") || !strings.Contains(after, "Out-of-bar cosmetic nit") {
+			t.Fatalf("expected Dropped Findings section preserved:\n%s", after)
+		}
+
+		listed, err := ListFindings(ctx, repo, ListOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ListFindings after clear-active: %v", err)
+		}
+		if listed.TotalCount != 2 || listed.OpenCount != 0 || listed.ClosedCount != 0 || listed.DroppedCount != 2 {
+			t.Fatalf("unexpected counts after clear-active: %+v", listed)
+		}
+	})
+
+	t.Run("clear_active_all_non_dropped_inserts_placeholder_and_allows_next_record", func(t *testing.T) {
+		repo := newFindingsTestRepo(t, ctx, tmp, "clear_active_empty", installer.InitOptions{ScaffoldDocs: true})
+		if _, err := RecordFinding(ctx, repo, RecordOptions{
+			FindingID: "B-1",
+			Status:    "Fixed",
+			Summary:   "Fixed item",
+			Branch:    strPtr("feat/clean-roll"),
+			HomeDir:   home,
+			Now:       &t1,
+		}); err != nil {
+			t.Fatalf("RecordFinding B-1: %v", err)
+		}
+		if _, err := CompleteBranch(ctx, repo, CompleteOptions{
+			Branch:      strPtr("feat/clean-roll"),
+			MergeCommit: "1234567",
+			Summary:     "Completed clean branch",
+			ClearActive: true,
+			HomeDir:     home,
+			Now:         &t2,
+		}); err != nil {
+			t.Fatalf("CompleteBranch clean-roll: %v", err)
+		}
+
+		listed, err := ListFindings(ctx, repo, ListOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ListFindings after clean rollover: %v", err)
+		}
+		if listed.TotalCount != 0 || listed.OpenCount != 0 {
+			t.Fatalf("expected 0 active rows after rollover, got %+v", listed)
+		}
+
+		// Subsequent RecordFinding on next branch cleanly replaces placeholder.
+		if _, err := RecordFinding(ctx, repo, RecordOptions{
+			FindingID: "NEXT-1",
+			Status:    "Open",
+			Summary:   "Fresh branch finding",
+			Branch:    strPtr("feat/next"),
+			HomeDir:   home,
+			Now:       &t3,
+		}); err != nil {
+			t.Fatalf("RecordFinding NEXT-1: %v", err)
+		}
+		listed2, err := ListFindings(ctx, repo, ListOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ListFindings after NEXT-1: %v", err)
+		}
+		if listed2.TotalCount != 1 || listed2.OpenCount != 1 || listed2.Items[0].ID != "NEXT-1" {
+			t.Fatalf("unexpected rows after NEXT-1: %+v", listed2)
+		}
+	})
+
+	t.Run("clear_active_per_branch_dir_preserves_dropped", func(t *testing.T) {
+		repo := newFindingsTestRepo(t, ctx, tmp, "clear_active_dir", installer.InitOptions{
+			DocsFindings: strPtr("docs/findings"),
+			ScaffoldDocs: false,
+		})
+		if _, err := RecordFinding(ctx, repo, RecordOptions{
+			FindingID: "PB-1",
+			Status:    "Fixed",
+			Summary:   "Per-branch fixed finding",
+			Branch:    strPtr("feat/pb"),
+			HomeDir:   home,
+			Now:       &t1,
+		}); err != nil {
+			t.Fatalf("RecordFinding PB-1: %v", err)
+		}
+		if _, err := DropFinding(ctx, repo, DropOptions{
+			FindingID: "PB-D1",
+			Reason:    "Out of bar",
+			Branch:    strPtr("feat/pb"),
+			HomeDir:   home,
+			Now:       &t1,
+		}); err != nil {
+			t.Fatalf("DropFinding PB-D1: %v", err)
+		}
+		res, err := CompleteBranch(ctx, repo, CompleteOptions{
+			Branch:      strPtr("feat/pb"),
+			MergeCommit: "9999999",
+			Summary:     "Done",
+			ClearActive: true,
+			HomeDir:     home,
+			Now:         &t2,
+		})
+		if err != nil || !res.Written {
+			t.Fatalf("CompleteBranch per-branch clear-active: err=%v res=%+v", err, res)
+		}
+		listed, err := ListFindings(ctx, repo, ListOptions{Branch: strPtr("feat/pb"), HomeDir: home})
+		if err != nil {
+			t.Fatalf("ListFindings per-branch: %v", err)
+		}
+		if listed.TotalCount != 1 || listed.DroppedCount != 1 || listed.Items[0].ID != "PB-D1" {
+			t.Fatalf("expected only PB-D1 preserved in per-branch dir, got %+v", listed)
+		}
+	})
+}
+
+func TestFindingsJSONMarshalingNoEscapeAndNonNilSlices(t *testing.T) {
+	tok := "ghp_" + strings.Repeat("F1nd5eCr", 4) + "ABCD"
+
+	zeroList := FindingsListResult{}
+	rawZero, err := json.Marshal(zeroList)
+	if err != nil {
+		t.Fatalf("json.Marshal(zero FindingsListResult): %v", err)
+	}
+	if !strings.Contains(string(rawZero), `"missing_drop_reasons":[]`) || !strings.Contains(string(rawZero), `"items":[]`) {
+		t.Fatalf("expected non-nil empty arrays in FindingsListResult JSON, got: %s", string(rawZero))
+	}
+
+	popList := FindingsListResult{
+		File:               "docs/<findings>&" + tok + ".md",
+		Branch:             "feat/a<b&c>",
+		MissingDropReasons: []string{"ID<1>&" + tok},
+		Items: []FindingItem{{
+			ID:       "F-1",
+			Status:   "Fixed",
+			Summary:  "a < b && c > d token=" + tok,
+			Category: "closed",
+		}},
+	}
+	rawPop, err := popList.MarshalJSON()
+	if err != nil {
+		t.Fatalf("popList.MarshalJSON(): %v", err)
+	}
+	sPop := string(rawPop)
+	if strings.Contains(sPop, `\u003c`) || strings.Contains(sPop, `\u003e`) || strings.Contains(sPop, `\u0026`) {
+		t.Fatalf("FindingsListResult.MarshalJSON HTML-escaped output: %s", sPop)
+	}
+	if strings.Contains(sPop, tok) {
+		t.Fatalf("FindingsListResult.MarshalJSON leaked secret: %s", sPop)
+	}
+
+	actionRes := FindingsActionResult{
+		Action:           "complete",
+		Detail:           "a < b & token=" + tok,
+		RenderedMarkdown: "| `a<b` | Fixed | " + tok + " |",
+	}
+	rawAction, err := actionRes.MarshalJSON()
+	if err != nil {
+		t.Fatalf("actionRes.MarshalJSON(): %v", err)
+	}
+	sAction := string(rawAction)
+	if strings.Contains(sAction, `\u003c`) || strings.Contains(sAction, `\u0026`) {
+		t.Fatalf("FindingsActionResult.MarshalJSON HTML-escaped output: %s", sAction)
+	}
+	if strings.Contains(sAction, tok) {
+		t.Fatalf("FindingsActionResult.MarshalJSON leaked secret: %s", sAction)
 	}
 }

@@ -4297,3 +4297,250 @@ func CalculateInvoiceSum(amounts []int, rebatePct int, levyRate int) int {
 		}
 	})
 }
+
+func TestCheckIntentPropagationTeamDirectoryMode(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	setupTeamRepo := func(t *testing.T, withReadme, withArchDir bool) (string, string, *config.Config) {
+		t.Helper()
+		base := t.TempDir()
+		h := filepath.Join(base, "home")
+		r := filepath.Join(base, "repo")
+		if err := os.MkdirAll(h, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initGitRepoTest(t, r, "main")
+		tomlCfg := "[stewardkit]\nprofile = \"strict\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n" +
+			"[stewardkit.bar]\nprotected_files = []\nrequire_tests_doc_parity = false\nno_test_figures_in_docs = false\n\n" +
+			"[stewardkit.docs]\nintent = \"docs/decisions\"\nhow_it_works = \"docs/architecture\"\n\n" +
+			"[stewardkit.tests]\ncheck_doc_readers = false\n\n" +
+			"[stewardkit.specialists]\nstorage = \"cache\"\n"
+		writeFileTest(t, r, ".stewardkit.toml", tomlCfg)
+		writeFileTest(t, r, "docs/decisions/001.md", "# ADR 001\nInitial decision.\n")
+		if withReadme {
+			writeFileTest(t, r, "README.md", "# Team Repo\nInitial readme.\n")
+		}
+		if withArchDir {
+			writeFileTest(t, r, "docs/architecture/overview.md", "# Architecture\nInitial overview.\n")
+		}
+		runGitTest(t, r, "add", ".")
+		runGitTest(t, r, "commit", "-m", "initial team docs")
+		runGitTest(t, r, "checkout", "-b", "feat/team-intent-prop")
+		loaded, err := config.Load(ctx, r, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h, r, loaded
+	}
+
+	// 1. Untouched docs/decisions/ -> PASS
+	h, r, cfgLoaded := setupTeamRepo(t, true, true)
+	repUntouched, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("untouched RunCheckBar: %v", err)
+	}
+	cUntouched := findCheck(t, repUntouched.Checks, "intent_propagation")
+	if !repUntouched.OK || cUntouched.Status != checks.StatusPass || cUntouched.Detail != "docs.intent not modified" {
+		t.Errorf("untouched team intent expected PASS, got ok=%v check=%+v", repUntouched.OK, cUntouched)
+	}
+
+	// 2. docs/decisions/001.md changed alone -> FAIL naming README.md and docs/architecture
+	writeFileTest(t, r, "docs/decisions/001.md", "# ADR 001\nUpdated decision.\n")
+	repAlone, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("alone RunCheckBar: %v", err)
+	}
+	cAlone := findCheck(t, repAlone.Checks, "intent_propagation")
+	if repAlone.OK || cAlone.Status != checks.StatusFail ||
+		!strings.Contains(cAlone.Detail, "README.md or docs/architecture") {
+		t.Errorf("team intent alone expected FAIL, got ok=%v check=%+v", repAlone.OK, cAlone)
+	}
+
+	// 3. docs/decisions/001.md + docs/architecture/overview.md (with README.md present) -> WARN (non-blocking)
+	writeFileTest(t, r, "docs/architecture/overview.md", "# Architecture\nUpdated overview.\n")
+	repArchOnly, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("arch-only RunCheckBar: %v", err)
+	}
+	cArchOnly := findCheck(t, repArchOnly.Checks, "intent_propagation")
+	if !repArchOnly.OK || cArchOnly.Status != checks.StatusWarn ||
+		!strings.Contains(cArchOnly.Detail, "docs/architecture updated") ||
+		!strings.Contains(cArchOnly.Detail, "README.md") {
+		t.Errorf("team intent + docs/architecture/overview.md expected WARN, got ok=%v check=%+v", repArchOnly.OK, cArchOnly)
+	}
+
+	// 4. docs/decisions/001.md + docs/architecture/overview.md + README.md -> PASS
+	writeFileTest(t, r, "README.md", "# Team Repo\nUpdated readme.\n")
+	repBoth, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("both RunCheckBar: %v", err)
+	}
+	cBoth := findCheck(t, repBoth.Checks, "intent_propagation")
+	if !repBoth.OK || cBoth.Status != checks.StatusPass ||
+		!strings.Contains(cBoth.Detail, "README.md, docs/architecture") {
+		t.Errorf("team intent + both targets expected PASS, got ok=%v check=%+v", repBoth.OK, cBoth)
+	}
+
+	// 5. Repo with only docs/architecture/ (no README.md): docs/decisions/001.md alone -> FAIL,
+	//    and + docs/architecture/overview.md -> PASS.
+	hArch, rArch, _ := setupTeamRepo(t, false, true)
+	writeFileTest(t, rArch, "docs/decisions/001.md", "# ADR 001\nChanged.\n")
+	repArchFail, err := RunCheckBar(ctx, rArch, Options{HomeDir: hArch, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("arch-only repo fail RunCheckBar: %v", err)
+	}
+	if chk := findCheck(t, repArchFail.Checks, "intent_propagation"); repArchFail.OK || chk.Status != checks.StatusFail || !strings.Contains(chk.Detail, "docs/architecture") {
+		t.Errorf("arch-only repo without arch edit expected FAIL, got ok=%v check=%+v", repArchFail.OK, chk)
+	}
+	writeFileTest(t, rArch, "docs/architecture/overview.md", "# Architecture\nUpdated.\n")
+	repArchPass, err := RunCheckBar(ctx, rArch, Options{HomeDir: hArch, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("arch-only repo pass RunCheckBar: %v", err)
+	}
+	if chk := findCheck(t, repArchPass.Checks, "intent_propagation"); !repArchPass.OK || chk.Status != checks.StatusPass || !strings.Contains(chk.Detail, "docs/architecture") {
+		t.Errorf("arch-only repo with arch edit expected PASS, got ok=%v check=%+v", repArchPass.OK, chk)
+	}
+
+	// 6. Repo with only README.md (no docs/architecture/): docs/decisions/001.md + README.md -> PASS.
+	hReadme, rReadme, _ := setupTeamRepo(t, true, false)
+	writeFileTest(t, rReadme, "docs/decisions/001.md", "# ADR 001\nChanged.\n")
+	writeFileTest(t, rReadme, "README.md", "# Team Repo\nUpdated.\n")
+	repReadmePass, err := RunCheckBar(ctx, rReadme, Options{HomeDir: hReadme, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("readme-only repo pass RunCheckBar: %v", err)
+	}
+	if chk := findCheck(t, repReadmePass.Checks, "intent_propagation"); !repReadmePass.OK || chk.Status != checks.StatusPass || !strings.Contains(chk.Detail, "README.md") {
+		t.Errorf("readme-only repo with README edit expected PASS, got ok=%v check=%+v", repReadmePass.OK, chk)
+	}
+
+	// 7. Sibling directory prefixes must NOT falsely trigger or satisfy propagation.
+	siblingRes, err := CheckIntentPropagationWithResolvedGit(ctx, r, cfgLoaded, ResolvedGitInput{
+		EffectiveBase:         "main",
+		DiffBase:              strings.Repeat("a", 40),
+		HeadSHA:               strings.Repeat("b", 40),
+		CommittedChangedPaths: []string{"docs/decisions2/001.md"},
+	})
+	if err != nil || siblingRes.Status != checks.StatusPass || siblingRes.Detail != "docs.intent not modified" {
+		t.Errorf("sibling prefix docs/decisions2/001.md must not trigger docs/decisions, got res=%+v err=%v", siblingRes, err)
+	}
+	siblingArchRes, err := CheckIntentPropagationWithResolvedGit(ctx, r, cfgLoaded, ResolvedGitInput{
+		EffectiveBase:         "main",
+		DiffBase:              strings.Repeat("a", 40),
+		HeadSHA:               strings.Repeat("b", 40),
+		CommittedChangedPaths: []string{"docs/decisions/001.md", "docs/architecture2/overview.md"},
+	})
+	if err != nil || siblingArchRes.Status != checks.StatusFail {
+		t.Errorf("sibling prefix docs/architecture2/overview.md must not satisfy docs/architecture, got res=%+v err=%v", siblingArchRes, err)
+	}
+
+	// 8. Parent docs.how_it_works enclosing docs.intent must NOT self-satisfy from intent edit alone.
+	parentHowCfg := *cfgLoaded
+	parentHowCfg.Docs.HowItWorks = "docs"
+	parentRes, err := CheckIntentPropagationWithResolvedGit(ctx, r, &parentHowCfg, ResolvedGitInput{
+		EffectiveBase:         "main",
+		DiffBase:              strings.Repeat("a", 40),
+		HeadSHA:               strings.Repeat("b", 40),
+		CommittedChangedPaths: []string{"docs/decisions/001.md"},
+	})
+	if err != nil || parentRes.Status != checks.StatusFail {
+		t.Errorf("editing docs/decisions/001.md must not self-satisfy parent docs.how_it_works=\"docs\", got res=%+v err=%v", parentRes, err)
+	}
+
+	// 9. POSIX literal backslash path must NOT trigger docs/decisions on non-Windows.
+	if runtime.GOOS != "windows" {
+		bsRes, err := CheckIntentPropagationWithResolvedGit(ctx, r, cfgLoaded, ResolvedGitInput{
+			EffectiveBase:         "main",
+			DiffBase:              strings.Repeat("a", 40),
+			HeadSHA:               strings.Repeat("b", 40),
+			CommittedChangedPaths: []string{`docs\decisions\001.md`},
+		})
+		if err != nil || bsRes.Status != checks.StatusPass || bsRes.Detail != "docs.intent not modified" {
+			t.Errorf("POSIX backslash path must not match docs/decisions, got res=%+v err=%v", bsRes, err)
+		}
+
+		// 10. Symlinked docs/architecture directory is rejected by root-confined Lstat.
+		_, rSym, cfgSym := setupTeamRepo(t, false, false)
+		outside := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(rSym, "docs", "architecture")); err != nil {
+			t.Fatalf("symlink docs/architecture: %v", err)
+		}
+		symRes, err := CheckIntentPropagationWithResolvedGit(ctx, rSym, cfgSym, ResolvedGitInput{
+			EffectiveBase:         "main",
+			DiffBase:              strings.Repeat("a", 40),
+			HeadSHA:               strings.Repeat("b", 40),
+			CommittedChangedPaths: []string{"docs/decisions/001.md"},
+		})
+		if err != nil || symRes.Status != checks.StatusPass || !strings.Contains(symRes.Detail, "no README.md or docs.how_it_works target") {
+			t.Errorf("symlinked docs/architecture must be ignored as non-target, got res=%+v err=%v", symRes, err)
+		}
+	}
+}
+
+func TestCheckBarReportJSONNoEscapeAndRedaction(t *testing.T) {
+	t.Parallel()
+
+	tok := "ghp_" + "1234567890abcdef1234567890abcdef1234"
+	htmlExpr := "<script>a & b > c</script>"
+	baseRef := "feat/" + tok
+	line := 4
+
+	rep := CheckBarReport{
+		OK:       false,
+		Mode:     "project",
+		RepoRoot: "/tmp/repo-" + tok,
+		BaseRef:  &baseRef,
+		Checks: []checks.CheckResult{
+			{Name: "chk_" + tok, Status: checks.StatusFail, Detail: "expr " + htmlExpr + " tok=" + tok},
+		},
+		FigureViolations: []FigureViolation{
+			{File: "docs/tests.md", Line: 2, Match: "42", Reason: "reason " + htmlExpr + " " + tok, Excerpt: htmlExpr},
+		},
+		PrescreenFindings: []prescreens.PrescreenFinding{
+			{
+				Category: prescreens.CategoryPerformance,
+				RuleID:   "perf_rule",
+				Severity: prescreens.SeverityWarn,
+				Path:     "src/app.ts",
+				Line:     &line,
+				Summary:  "Found " + htmlExpr,
+				Snippet:  "x = " + htmlExpr + " && " + tok,
+			},
+		},
+	}
+
+	raw, err := rep.MarshalJSON()
+	if err != nil {
+		t.Fatalf("CheckBarReport.MarshalJSON: %v", err)
+	}
+	s := string(raw)
+	if strings.Contains(s, `\u003c`) || strings.Contains(s, `\u003e`) || strings.Contains(s, `\u0026`) {
+		t.Fatalf("CheckBarReport.MarshalJSON HTML-escaped embedded findings/checks: %s", s)
+	}
+	if !strings.Contains(s, htmlExpr) {
+		t.Fatalf("CheckBarReport.MarshalJSON missing unescaped %q: %s", htmlExpr, s)
+	}
+	if strings.Contains(s, tok) {
+		t.Fatalf("CheckBarReport.MarshalJSON leaked secret: %s", s)
+	}
+
+	var zero CheckBarReport
+	zRaw, err := zero.MarshalJSON()
+	if err != nil {
+		t.Fatalf("zero CheckBarReport.MarshalJSON: %v", err)
+	}
+	for _, field := range []string{
+		`"checks":[]`,
+		`"protected_violations":[]`,
+		`"doc_readers":[]`,
+		`"figure_violations":[]`,
+		`"specialist_generated_at_violations":[]`,
+		`"repo_specialist_freshness_violations":[]`,
+		`"prescreen_findings":[]`,
+		`"parse_errors":[]`,
+	} {
+		if !strings.Contains(string(zRaw), field) {
+			t.Errorf("zero CheckBarReport.MarshalJSON missing %s in %s", field, string(zRaw))
+		}
+	}
+}

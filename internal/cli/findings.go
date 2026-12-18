@@ -233,6 +233,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 	var (
 		summary     string
 		mergeCommit string
+		clearActive bool
 	)
 
 	return a.newFindingsActionCommand(
@@ -242,6 +243,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 		func(cmd *cobra.Command) {
 			cmd.Flags().StringVar(&summary, "summary", "", "Completion summary for the branch.")
 			cmd.Flags().StringVar(&mergeCommit, "merge-commit", "", "Optional hexadecimal merge commit SHA (7-64 hex chars).")
+			cmd.Flags().BoolVar(&clearActive, "clear-active", false, "Clear non-dropped active branch finding rows while preserving Dropped rows and reasons.")
 			_ = cmd.MarkFlagRequired("summary")
 		},
 		func(ctx context.Context, p findingsActionParams) (*findings.FindingsActionResult, error) {
@@ -249,6 +251,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 				Summary:     summary,
 				Branch:      p.branch,
 				MergeCommit: mergeCommit,
+				ClearActive: clearActive,
 				DryRun:      p.dryRun,
 				HomeDir:     p.homeDir,
 			})

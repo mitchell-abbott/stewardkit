@@ -13,6 +13,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 ### embed_test.go
 
 - `TestKitAssetsEmbedded`: Verifies that the embedded kit filesystem contains every required rule file, plugin manifest, marketplace manifest, bundled skill definition, and the bundled logo asset (`assets/logo.svg`) with non-empty content, valid non-empty JSON objects for manifests, and SVG safety assertions.
+- `TestBundledKitAssetsAndOdysseusContract`: Verifies that extracted embedded kit assets pass `doctor.ValidateKitManifests` (including source-checkout marketplace and Odysseus heading rules), maintain exact parity between bundled `skills/*/SKILL.md` directories and `installer.ManagedSkillNames`, and ensure embedded `rules/AGENTS.md` stays within Antigravity's rule byte cap while listing every Hard Ban and managed skill.
+- `TestNoMachineSpecificPathsInKitAssets`: Verifies that no embedded kit asset under `stewardkit.KitAssets` contains hardcoded developer workstation path prefixes (`/Users/`, `C:\Users\`, or `/home/`).
 
 ### internal/checkbar/checkbar_test.go
 
@@ -36,6 +38,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestRunCheckBar_DanglingAndCyclicHomeDir`: Verifies that `RunCheckBar` fails closed when the resolved home directory or user-config path traverses dangling or cyclic symlinks.
 - `TestCheckBarGitErrDetailRedactsSecretsAndURLUserinfo`: Verifies that git error details surfaced by `check-bar` redact embedded secrets and remote URL credentials.
 - `TestCheckBarDedupPrescreenAdvisoryAndConfig`: Verifies that `dedup_prescreen` emits an advisory warning without failing `check-bar`, skips cleanly when `simplify.dedup_prescreen` is disabled, and is omitted when `--no-prescreens` is active.
+- `TestCheckIntentPropagationTeamDirectoryMode`: Verifies `intent_propagation` in team directory-mode layouts (`docs.intent` and `docs.how_it_works` configured as directories), confirming descendant edits trigger propagation checks, companion directory updates satisfy propagation without self-satisfaction when `docs.how_it_works` encloses `docs.intent`, and symlinked target directories are rejected inside `os.Root`.
+- `TestCheckBarReportJSONNoEscapeAndRedaction`: Verifies that `CheckBarReport` and nested violation JSON marshaling disables HTML escaping, guarantees non-nil empty arrays, and unconditionally redacts embedded secrets across report fields without mutating the caller struct.
 
 ### internal/checks/checks_test.go
 
@@ -71,6 +75,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestConfigMatrixSimplifyPrecedenceAndBackfillContract`: Verifies `[stewardkit.simplify]` profile-aware defaults (including `auto_sweep` and `dedup_prescreen`) across workflow profiles (`light`, `standard`, `strict`), explicit `light`-profile overrides, Project Mode isolation from user config, Global Mode user-config inheritance, Excluded Mode resolution, `.stewardkit.local.toml` lock-out via CLI, and surgical idempotent `sync --backfill-config` and `user-config` initialization and backfill migrations across profiles.
 - `TestConfigMatrixDedupPrescreenProfilesFlagsAndExcludedMode`: Verifies `dedup_prescreen` across workflow profiles (`light` skipped; `standard` and `strict` advisory warning without failing or escalating performance audits) in `check-bar`, `sweep-prep`, and `check-delivery`, `--no-prescreens` omission, and fail-closed Excluded Mode behavior.
 - `TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode`: Verifies `sweep-prep --simplify` and automatic `simplify.auto_sweep` triggering (human summary and JSON `simplify_enabled`, `simplify_required`, and `simplify_triggers` fields across candidate-bearing and clean diffs) across workflow profiles (`light` disabling `auto_sweep` and skipping `triage` routing while retaining `refactoring`, `standard` and `strict` enabling `auto_sweep` and routing both), honoring `simplify.ignore_globs` and `bar.exempt_review_files` exclusions, setting `owner_checkin_required` by scope, and failing closed in Excluded Mode across diff, scoped, and baseline invocations.
+- `TestConfigMatrixTeamDirModeContract`: Verifies that the `--team` directory-mode layout (`docs/decisions`, `docs/architecture`, `docs/tests`, disabled shared findings) operates consistently end-to-end across `check-bar`, `sweep-prep`, `check-delivery`, and `doctor`.
 
 ### internal/cli/language_parity_contract_test.go
 
@@ -102,6 +107,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestSkillsPromoteCLI`: Verifies `skills promote` dry-run and real promotion by domain to global harnesses (including `--harness` and the `--harnesses` alias), overwrite gating and `--force` override, explicit file-path promotion to Project Mode repo storage, Global Mode `--to repo` refusal, fail-closed rejection of poisoned skills, and Excluded Mode errors.
 - `TestSkillsCacheCLI`: Verifies `skills cache` default listing in JSON and human table modes (including flags before subcommand), `skills cache prune` removing stale and invalid entries while retaining fresh entries, `skills cache clear` removing cached skills without mutating repository files, subsequent empty-cache listing, and Excluded Mode fail-closed errors.
 - `TestSkillsTailorRound2CLIRegressions`: Verifies CLI regressions covering hermetic `--home` isolation, pre-expansion trailing-separator rejection on `tailor-brief --out` and `validate`, fail-closed empty `--harness` and `--harnesses` handling across `promote`, `list`, and `match`, nonexistent `--repo` failure in `cache clear` and `promote`, CWD file-shadowing immunity for domain promotion, invalid or reserved domain slug error routing, and `skills sync-metadata` CLI behavior (`--dry-run`, live JSON and table output, idempotency, secret redaction, and `storage = "cache"` fail-closed handling).
+- `TestSkillsValidateBatchCLI`: Verifies `stewardkit skills validate --all-repo` and `--all-cache` (with `--cache-dir` and `--strict-fingerprint`) across human and JSON outputs, empty stores, failing entries, Global Mode `--all-repo` refusal, Excluded Mode fail-closed errors, and usage-error rejection of incompatible flag combinations.
 
 ### internal/cli/stage3_cli_test.go
 
@@ -132,6 +138,15 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestStage7NitsListGlobalExcludedAndErrorsCLI`: Verifies `nits list` CLI behavior across Global chat, Global external, and Excluded modes along with error handling for invalid filters, reserved or invalid categories, escaping `--nits-dir` paths, unknown flags, and nonexistent repositories.
 - `TestStage7SweepPrepPreCommitCLI`: Verifies `sweep-prep --pre-commit` CLI help text, dirty working-tree bundling with prior-findings regression checklists, clean-tree zero-change exits, incompatible-flag rejection, and Excluded Mode fail-closed errors.
 - `TestStage7SweepPrepHumanCheckDetailAndQuerySecretRedaction`: Verifies that `sweep-prep --pre-commit` redacts secrets embedded in `--grep` queries and prior-findings drop IDs across CLI human output, JSON payloads, and written Markdown bundles.
+
+### internal/cli/wave1_contracts_test.go
+
+- `TestRepoGitHubWorkflowsSecurityContract`: Enforces supply-chain and expression-injection hardening across all repository GitHub Actions workflows (least-privilege top-level permissions, full commit-SHA pinning with version comments matching `scaffoldci.PinnedCheckoutAction`, `persist-credentials: false`, explicit `base.sha` checkout on PR target-branch checks, `cache: false` on privileged release setup-go steps, per-job `timeout-minutes`, and forbidding direct event or input expression interpolation inside `run:` blocks).
+- `TestGoModMinimalDependencyContract`: Enforces StewardKit's minimal direct dependency surface in `go.mod`, permitting only `github.com/pelletier/go-toml/v2` and `github.com/spf13/cobra` as direct `require` entries.
+- `TestAllCLISubcommandsErrorEnvelopeAndExitCodes`: Recursively walks the Cobra command tree to verify that every concrete subcommand rejects unknown flags with a usage error exit status and every `--json` subcommand emits a single-object `{"ok":false,"error":"..."}` JSON error envelope on operational failures.
+- `TestLiveRepoSpecialistsValidAndFresh`: Runs `skills.ValidateTailoredStoreBatch` over the repository's committed `.stewardkit/specialists` store to confirm all committed team specialists pass batch validation cleanly.
+- `TestTestHygieneASTContract`: AST-walks all `*_test.go` files across the repository to prevent combining `t.Parallel()` with `t.Setenv()` or `os.Chdir()` across test and subtest hierarchies and to forbid `time.Sleep` outside explicitly allowlisted subprocess kill-timeout tests.
+- `TestNoMachineSpecificPathsInGoSource`: AST-walks all non-test Go source files under `cmd/`, `internal/`, and `tools/` to ensure no developer workstation path literals (`/Users/` or `C:\Users\`) are hardcoded in production code.
 
 ### internal/config/config_test.go
 
@@ -171,6 +186,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCheckDelivery_RedactsSecretsAndURLUserinfoInErrors`: Verifies that delivery subprocess errors redact embedded secrets and remote URL credentials.
 - `TestCheckDelivery_UntrackedProtectedFilesAndSharedDiff`: Verifies that untracked protected files are caught and shared diff context is reused cleanly during delivery verification.
 - `TestCheckDeliveryDedupPrescreenAdvisoryNonBlocking`: Verifies that `dedup_prescreen` emits an advisory warning in `CheckDelivery` without blocking delivery and is omitted when `NoPrescreens` is set.
+- `TestCheckDelivery_RemoteSyncAndHeadRefOidFailClosed`: Verifies `check-delivery` `remote_sync` detection of unpushed and out-of-sync branches against `origin` or upstream remotes, `pr_head_ref_oid` verification against local `HEAD`, fail-closed `ci_checks` on wrong PR base, missing PR, zero status checks, and `gh` CLI errors, and `--skip-ci` opt-out behavior.
+- `TestDeliveryAndCleanupJSONMarshalingNoEscapeAndNonNilSlices`: Verifies that `DeliveryCheckReport`, `DeliveryJSONPayload`, and `CleanupReport` JSON marshaling disables HTML escaping, emits non-nil empty arrays for zero-value slices, and redacts embedded secrets without mutating caller structs.
 
 ### internal/detect/detect_test.go
 
@@ -198,6 +215,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestRunDoctorFailsClosedOnInvalidRepoTargetsAndThirdPartyPluginJSON`: Verifies that `RunDoctor` fails closed on invalid repository target paths and refuses third-party `plugin.json` directories as kit roots.
 - `TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill`: Verifies `doctor` reporting across installed, repository-stored, and cached specialist tiers (including stale, invalid, and aged installed specialist warnings), Global Mode ignoring repository specialist directories, and advisory `config_backfill` warnings before and after project and user config backfill.
 - `TestDoctorConfigBackfillSimplifyAndSpecialistsWording`: Verifies `doctor` advisory `config_backfill` wording when `[stewardkit.simplify]` (including missing `auto_sweep` keys), `[stewardkit.specialists]`, or both tables are missing across project and user configs, and confirms profile-aware backfill clears the warning cleanly.
+- `TestValidateKitManifestsMarketplaceAndBundledSkillHardening`: Verifies `ValidateKitManifests` against the live repository root, `.claude-plugin/marketplace.json` validation (required when present or in source checkouts, optional in copy installs, version alignment, and contained relative plugin `source`), and bundled `skills/*/SKILL.md` enforcement of strict `{name, description}` frontmatter and canonical Odysseus H2 heading order.
+- `TestDoctorReportMarshalJSONHardening`: Verifies that `DoctorReport` and `DoctorJSONPayload` JSON marshaling emits non-nil empty slices, disables HTML escaping, and applies defense-in-depth secret redaction across check details and repository paths without mutating the caller.
+- `TestCheckNitsHygieneUnknownStatusAndMissingTable`: Verifies that `doctor`'s `nits_hygiene` check emits advisory warnings when active nit entries carry unrecognized statuses or when non-empty category files lack a valid Markdown nits table.
+- `TestCheckNitsHygieneMalformedRows`: Verifies that `doctor`'s `nits_hygiene` check emits advisory warnings naming affected category files and line numbers when active nits tables contain malformed or truncated rows.
 
 ### internal/findings/findings_test.go
 
@@ -213,6 +234,9 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestListFindingsFollowupCheckinBoundary`: Verifies `hygiene.max_followups_before_checkin` threshold evaluation at, above, and disabled (`light` profile) boundaries independently of active status filters.
 - `TestListFindingsDirModeDisabledMissingAndConfigMatrixModes`: Verifies `ListFindings` across per-branch directory mode, missing ledger files, disabled `docs.findings`, Global chat, Global external, and Excluded modes without modifying repository directories.
 - `TestListFindingsSymlinkAndJunctionRefusal`: Verifies that `ListFindings` refuses symlinked, dangling-symlinked, and junctioned ledgers and external-state ancestor directories across Project and Global external modes.
+- `TestListFindingsStatusTaxonomy`: Verifies `ListFindings` status classification across `Open`, `Closed`, `Resolved`, `Done`, `Fixed`, `Verified`, `Dropped`, and follow-up variants so `Fixed` and `Verified` rows count as closed.
+- `TestCompleteBranchUpsertAndClearActive`: Verifies that `CompleteBranch` upserts an existing unmerged `Completed Branches` row for the same branch in place across placeholder merge markers rather than duplicating rows, and clears non-dropped active branch rows under `--clear-active` while preserving all `Dropped` rows and reasons.
+- `TestFindingsJSONMarshalingNoEscapeAndNonNilSlices`: Verifies that `FindingsListResult`, `FindingItem`, and `FindingsActionResult` JSON marshaling disables HTML escaping, emits non-nil empty arrays, and redacts embedded secrets without mutating caller values.
 
 ### internal/fsutil/exec_resolve_test.go
 
@@ -267,6 +291,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestBlockedStagedGlobEdgeCases`: Verifies edge cases in blocked staged glob matching including character classes, escapes, directory anchors, and path separators.
 - `TestBlockedStagedGlobUnclosedBracketStressLinear`: Verifies linear-time glob matching without stalls on adversarial inputs containing unclosed character brackets.
 - `TestBlockedGlobMatcherReuseParity`: Verifies that nil, zero-value, and blank `BlockedGlobMatcher` instances return false, and that repeated forward and reverse matching passes reuse internal buffers without leaking state while maintaining exact parity with `MatchesBlockedStagedGlob` and `MatchBlockedStagedGlobs`.
+- `TestFormatGitErrDetailSanitizesSecretsURLsAndANSI`: Verifies that `gitutil` error sanitization redacts provider tokens, PEM private keys, and URL-embedded credentials while stripping ANSI/C1 escapes and control characters.
+- `TestGitSubprocessErrorsSanitizeStderr`: Verifies that errors returned by `gitutil` subprocess helpers sanitize and redact secrets, URL credentials, and terminal escapes echoed in git stderr.
 
 ### internal/harnesses/harnesses_test.go
 
@@ -322,6 +348,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestListNitsProjectModeFilteringCountsArchiveAndEdgeCases`: Verifies category validation, resolved-status classification, Project Mode nit listing, status and category filtering, archive inclusion, deterministic sorting, skipping non-table or reserved files, and disabled or missing `docs.nits_dir` handling with non-null JSON collections.
 - `TestListNitsGlobalModesExcludedOverrideAndSymlinkRefusal`: Verifies `ListNits` across Excluded, Global chat, and Global external modes, explicit `--nits-dir` overrides and traversal rejection, and symlink refusal for nits directories, category files, archive paths, and external-state ancestors.
 - `TestDetectCurrentGitBranchUnbornHead`: Verifies that `DetectCurrentGitBranch` resolves branch names on unborn HEAD repositories via symbolic-ref fallback while continuing to return empty strings for detached HEAD and non-git directories.
+- `TestParseNitsTextMalformedRowsDetection`: Verifies that `ParseNitsText` continues parsing valid rows across a nits table while recording line numbers of malformed or non-pipe rows in non-nil `MalformedRows` without falsely flagging trailing prose after table terminators.
+- `TestNitsJSONMarshalingNoEscapeAndNonNilSlices`: Verifies that `NitsFile`, `NitCounts`, `AddNitResult`, `ArchiveResult`, `NitsListResult`, and `SyncGitHubResult` JSON marshaling emits non-nil arrays and maps, disables HTML escaping, and redacts embedded secrets.
 
 ### internal/perfspecs/specs_test.go
 
@@ -341,6 +369,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestDedupAntiNoiseBuiltInSkipsAndIgnoreGlobs`: Verifies suppression of import, struct, and constant declarations, built-in vendored, generated, binary, and non-source skips, custom `ignore_globs` filtering, and the fast path when no eligible source files appear in the diff.
 - `TestDedupSecretRedactionAndRunnerContract`: Verifies that `RunStaticPrescreens` and `ScanRepoDedupClusters` redact embedded secrets from snippets and JSON output, keep `dedup_prescreen` strictly advisory, and skip cleanly when disabled.
 - `TestDedupSecurityContainmentAndAdversarialLinearTime`: Verifies fail-closed symlink containment skipping escaping files and directories alongside bounded linear-time execution on large degenerate assignment runs and repetitive periodic source files.
+- `TestCloneClusterAndOccurrenceJSONNoEscapeAndNonNil`: Verifies that `CloneCluster` and `CloneOccurrence` JSON marshaling emits non-nil empty arrays, disables HTML escaping, and redacts embedded secrets.
 
 ### internal/prescreens/prescreens_test.go
 
@@ -353,6 +382,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestAdversarialLinearTimeAndStackSafety`: Verifies linear-time execution and bounded stack depth on adversarial diffs and Python inputs.
 - `TestRound2PrescreensRegressions`: Verifies regression fixes covering self-scan cleanliness, f-string expressions, lambda parameters, unclosed EOF frames, `CRLF` normalization, PEM footers, decorator runs, deduplication, exempt path cleaning, case-insensitive subpaths, bounded snippets, and bounded Python source caching.
 - `TestSanitizeSubprocessErrorText`: Verifies redaction of secrets, credentials, and terminal control characters from subprocess error strings, along with shared `MarshalJSONNoEscape`, non-mutating `RedactStringSlice`, and `PythonReprString` formatting helpers.
+- `TestPrescreenJSONNoEscapeNonNilAndRedaction`: Verifies that `PrescreenFinding` and `PrescreenReport` JSON marshaling disables HTML escaping, emits non-nil empty slices, and redacts embedded secrets and URL credentials across direct and struct-value serialization.
 
 ### internal/scaffoldci/scaffoldci_test.go
 
@@ -438,10 +468,13 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestValidateTailoredSkillAntiPoisoningAndNegation`: Verifies anti-poisoning detection across prompt-injection, Hard Ban weakening, safety-guard weakening, unsafe git hygiene, shell exfiltration, and hidden Unicode or HTML-comment payloads while allowing genuinely negated defensive guardrails.
 - `TestValidateTailoredSkillFileSafetyAndPromoteValidation`: Verifies fail-closed rejection of nonexistent paths, directories, oversized files, invalid UTF-8, and Excluded Mode during file validation, as well as mandatory validation before promotion and explicit `SourcePath` promotion.
 - `TestValidateRound2SecurityAndRegressionFixes`: Verifies security and correctness regressions covering hidden Unicode and multiline comment anti-poisoning normalization, decoded frontmatter scanning, clause-negation and failure-modes gerund tightening, commented code-fence isolation, strict lowercase canonical frontmatter keys and tag/printability checks, benign prose versus wildcard secret matching, secret redaction in validation error messages, pre-expansion trailing-separator rejection, pre-read Excluded Mode enforcement, and context-cancellation propagation in `CollectTailorChangedFiles`.
+- `TestValidateTailoredStoreBatch`: Verifies `ValidateTailoredStoreBatch` across repository and external cache stores for absent/empty stores, healthy and failing specialists, `--strict-fingerprint` escalation, invalid slugs and unexpected non-directory entries, Global Mode repo-storage refusal, and Excluded Mode fail-closed rejection.
+- `TestSkillsMarshalJSONHardening`: Verifies that exported `internal/skills` result, routing, validation, batch-validation, context, blueprint, and cache structs serialize JSON with disabled HTML escaping, non-nil empty slices and maps, and defense-in-depth secret redaction.
 
 ### internal/skills/validate_unix_test.go
 
 - `TestValidateAndPromoteRejectSymlinkFIFOAndDotDotHopUnix`: Verifies on POSIX systems that `ValidateTailoredSkillFile` and `PromoteTailoredSkill` reject symlink targets, POSIX named pipes (FIFOs) without blocking, and parent-traversal hops across symlinks.
+- `TestValidateTailoredStoreBatchSymlinkRejectionUnix`: Verifies on POSIX systems that `ValidateTailoredStoreBatch` fails closed on symlinked repository/cache store roots, symlinked domain subdirectories, symlinked `SKILL.md` files, and POSIX FIFOs without escaping `os.Root` or blocking.
 
 ### internal/sweepprep/sweepprep_test.go
 

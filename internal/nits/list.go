@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 // ListNitsOptions configures ListNits.
@@ -31,11 +32,33 @@ type NitListItem struct {
 	Note       string `json:"note"`
 }
 
+// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
+func (i NitListItem) MarshalJSON() ([]byte, error) {
+	type alias NitListItem
+	out := alias{
+		Category:   i.Category,
+		File:       prescreens.RedactSecretsInText(i.File),
+		Archived:   i.Archived,
+		Status:     prescreens.RedactSecretsInText(i.Status),
+		IsResolved: i.IsResolved,
+		Issue:      prescreens.RedactSecretsInText(i.Issue),
+		Location:   prescreens.RedactSecretsInText(i.Location),
+		Note:       prescreens.RedactSecretsInText(i.Note),
+	}
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 // CategoryCount summarizes nit row counts for a single category.
 type CategoryCount struct {
 	Open     int `json:"open"`
 	Resolved int `json:"resolved"`
 	Total    int `json:"total"`
+}
+
+// MarshalJSON encodes CategoryCount with SetEscapeHTML(false).
+func (c CategoryCount) MarshalJSON() ([]byte, error) {
+	type alias CategoryCount
+	return prescreens.MarshalJSONNoEscape(alias(c))
 }
 
 // NitsListResult is the structured result returned by ListNits.
@@ -55,6 +78,34 @@ type NitsListResult struct {
 	Items          []NitListItem            `json:"items"`
 }
 
+// MarshalJSON guarantees non-nil slice/map serialization, defense-in-depth
+// secret redaction, and SetEscapeHTML(false).
+func (r NitsListResult) MarshalJSON() ([]byte, error) {
+	type alias NitsListResult
+	byCat := make(map[string]CategoryCount, len(r.ByCategory))
+	for k, v := range r.ByCategory {
+		byCat[k] = v
+	}
+	items := make([]NitListItem, len(r.Items))
+	copy(items, r.Items)
+	out := alias{
+		Mode:           r.Mode,
+		StateMode:      r.StateMode,
+		NitsDir:        prescreens.RedactSecretsInText(r.NitsDir),
+		Exists:         r.Exists,
+		StatusFilter:   r.StatusFilter,
+		CategoryFilter: r.CategoryFilter,
+		IncludeArchive: r.IncludeArchive,
+		TotalCount:     r.TotalCount,
+		OpenCount:      r.OpenCount,
+		ResolvedCount:  r.ResolvedCount,
+		ArchivedCount:  r.ArchivedCount,
+		ByCategory:     byCat,
+		Items:          items,
+	}
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 // ValidateCategory validates and normalizes a nit category filename stem.
 // Returns the lowercase normalized category or a *NitsError when invalid or reserved.
 func ValidateCategory(category string) (string, error) {
@@ -66,7 +117,7 @@ func ValidateCategory(category string) (string, error) {
 		return "", newNitsError(
 			"invalid nit category %q: must match ^[a-z0-9][a-z0-9_-]{0,48}$ "+
 				"and must not be a reserved name (readme, archive, nits, or Windows device names)",
-			category,
+			prescreens.RedactSecretsInText(category),
 		)
 	}
 	return cat, nil
@@ -133,7 +184,7 @@ func ListNits(ctx context.Context, repo string, opts ListNitsOptions) (*NitsList
 	switch normStatus {
 	case "all", "open", "resolved":
 	default:
-		return nil, newNitsError("invalid status filter %q: expected all, open, or resolved", opts.StatusFilter)
+		return nil, newNitsError("invalid status filter %q: expected all, open, or resolved", prescreens.RedactSecretsInText(opts.StatusFilter))
 	}
 
 	normCategory := ""

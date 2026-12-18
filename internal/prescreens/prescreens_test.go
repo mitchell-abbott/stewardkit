@@ -2783,3 +2783,144 @@ func TestSanitizeSubprocessErrorText(t *testing.T) {
 		}
 	})
 }
+
+func TestPrescreenJSONNoEscapeNonNilAndRedaction(t *testing.T) {
+	t.Parallel()
+
+	classicPAT := "ghp_" + "1234567890abcdef1234567890abcdef1234"
+	urlPass := "SuperSec" + "retPass99"
+	urlSecret := "https://user:" + urlPass + "@prod.internal/api"
+	htmlExpr := "<script>a & b > c</script>"
+
+	t.Run("PrescreenFinding_MarshalJSON_no_html_escape_and_redacts", func(t *testing.T) {
+		f := PrescreenFinding{
+			Category: CategoryPerformance,
+			RuleID:   "perf_check",
+			Severity: SeverityWarn,
+			Path:     "src/app_" + classicPAT + ".ts",
+			Line:     intPtr(12),
+			Summary:  "Guard " + htmlExpr + " with " + urlSecret,
+			Snippet:  "if (x " + htmlExpr + ") { tok = " + classicPAT + " }",
+		}
+		direct, err := f.MarshalJSON()
+		if err != nil {
+			t.Fatalf("PrescreenFinding.MarshalJSON failed: %v", err)
+		}
+		got := string(direct)
+		if strings.Contains(got, `\u003c`) || strings.Contains(got, `\u003e`) || strings.Contains(got, `\u0026`) {
+			t.Fatalf("PrescreenFinding.MarshalJSON HTML-escaped output: %s", got)
+		}
+		if !strings.Contains(got, htmlExpr) {
+			t.Fatalf("PrescreenFinding.MarshalJSON missing unescaped %q: %s", htmlExpr, got)
+		}
+		if strings.Contains(got, classicPAT) || strings.Contains(got, urlPass) {
+			t.Fatalf("PrescreenFinding.MarshalJSON leaked secret: %s", got)
+		}
+		if !strings.Contains(got, "ghp_***REDACTED***") || !strings.Contains(got, "https://***REDACTED***@prod.internal/api") {
+			t.Fatalf("PrescreenFinding.MarshalJSON missing redaction markers: %s", got)
+		}
+	})
+
+	t.Run("PrescreenReport_zero_value_non_nil_slices", func(t *testing.T) {
+		var zero PrescreenReport
+		raw, err := zero.MarshalJSON()
+		if err != nil {
+			t.Fatalf("zero PrescreenReport.MarshalJSON failed: %v", err)
+		}
+		s := string(raw)
+		if strings.Contains(s, ":null") {
+			t.Fatalf("zero PrescreenReport.MarshalJSON emitted null slice: %s", s)
+		}
+		for _, field := range []string{
+			`"findings":[]`,
+			`"secret_findings":[]`,
+			`"compat_findings":[]`,
+			`"perf_findings":[]`,
+			`"dedup_findings":[]`,
+			`"checks":[]`,
+		} {
+			if !strings.Contains(s, field) {
+				t.Errorf("zero PrescreenReport.MarshalJSON missing %s in %s", field, s)
+			}
+		}
+
+		viaStdlib, err := json.Marshal(zero)
+		if err != nil {
+			t.Fatalf("json.Marshal(zero PrescreenReport) failed: %v", err)
+		}
+		if strings.Contains(string(viaStdlib), ":null") {
+			t.Fatalf("json.Marshal(zero PrescreenReport) emitted null slice: %s", string(viaStdlib))
+		}
+	})
+
+	t.Run("PrescreenReport_MarshalJSON_no_escape_redacts_checks_and_findings", func(t *testing.T) {
+		origFinding := PrescreenFinding{
+			Category: CategorySecret,
+			RuleID:   "github_token",
+			Severity: SeverityFail,
+			Path:     "src/config.go",
+			Line:     intPtr(9),
+			Summary:  "Found " + htmlExpr + " token " + classicPAT,
+			Snippet:  "k := " + htmlExpr + " + " + urlSecret,
+		}
+		rep := PrescreenReport{
+			Findings:       []PrescreenFinding{origFinding},
+			SecretFindings: []PrescreenFinding{origFinding},
+			Checks: []checks.CheckResult{
+				{
+					Name:   "secret_scan_" + classicPAT,
+					Status: SeverityFail,
+					Detail: "failed on " + htmlExpr + " at " + urlSecret + " (" + classicPAT + ")",
+				},
+			},
+			PythonMinVersion: &PythonVersion{Major: 3, Minor: 12},
+		}
+
+		for _, encoded := range []struct {
+			label string
+			fn    func() ([]byte, error)
+		}{
+			{"MarshalJSON", func() ([]byte, error) { return rep.MarshalJSON() }},
+			{"MarshalJSONNoEscape", func() ([]byte, error) { return MarshalJSONNoEscape(rep) }},
+		} {
+			b, err := encoded.fn()
+			if err != nil {
+				t.Fatalf("%s failed: %v", encoded.label, err)
+			}
+			s := string(b)
+			if strings.Contains(s, `\u003c`) || strings.Contains(s, `\u003e`) || strings.Contains(s, `\u0026`) {
+				t.Errorf("%s HTML-escaped output: %s", encoded.label, s)
+			}
+			if !strings.Contains(s, htmlExpr) {
+				t.Errorf("%s missing unescaped %q: %s", encoded.label, htmlExpr, s)
+			}
+			if strings.Contains(s, classicPAT) || strings.Contains(s, urlPass) {
+				t.Errorf("%s leaked raw secret: %s", encoded.label, s)
+			}
+			if strings.Contains(s, ":null") {
+				t.Errorf("%s emitted null slice: %s", encoded.label, s)
+			}
+		}
+
+		// Caller's original structs must not be mutated by MarshalJSON.
+		if rep.Checks[0].Detail == "" || !strings.Contains(rep.Checks[0].Detail, classicPAT) {
+			t.Fatalf("PrescreenReport.MarshalJSON mutated caller Checks slice")
+		}
+		if !strings.Contains(rep.Findings[0].Summary, classicPAT) {
+			t.Fatalf("PrescreenReport.MarshalJSON mutated caller Findings slice")
+		}
+	})
+
+	t.Run("FormatGitErrDetail_strips_ansi_and_secrets", func(t *testing.T) {
+		msg := FormatGitErrDetail(
+			errors.New("exit status 128"),
+			"\x1b[31mfatal: https://user:"+classicPAT+"@github.com/org/repo\x1b[0m\n",
+		)
+		if strings.Contains(msg, "\x1b") || strings.Contains(msg, classicPAT) || strings.Contains(msg, "user:") {
+			t.Fatalf("FormatGitErrDetail leaked ANSI or secret: %q", msg)
+		}
+		if !strings.Contains(msg, "https://***REDACTED***@github.com/org/repo") {
+			t.Fatalf("FormatGitErrDetail missing redacted URL: %q", msg)
+		}
+	})
+}

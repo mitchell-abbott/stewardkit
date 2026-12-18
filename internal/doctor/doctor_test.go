@@ -84,6 +84,7 @@ func makeHealthyKit(t *testing.T, root string) string {
 	kit := filepath.Join(root, "kit")
 	pluginPayload, _ := json.Marshal(map[string]any{
 		"name":             "stewardkit",
+		"version":          "1.0.0",
 		"description":      "Workflow kit plugin",
 		"suggestedPrompts": []string{"Prompt 1", "Prompt 2", "Prompt 3"},
 	})
@@ -95,13 +96,35 @@ func makeHealthyKit(t *testing.T, root string) string {
 		"skills":  "./skills",
 	})
 	mustWriteFile(t, filepath.Join(kit, ".claude-plugin", "plugin.json"), string(claudePayload))
+
+	marketplacePayload, _ := json.Marshal(map[string]any{
+		"name": "stewardkit",
+		"owner": map[string]any{
+			"name": "Test Owner",
+		},
+		"metadata": map[string]any{
+			"description": "Workflow kit plugin",
+			"version":     "1.0.0",
+		},
+		"plugins": []map[string]any{
+			{
+				"name":    "stewardkit",
+				"source":  "./",
+				"version": "1.0.0",
+			},
+		},
+	})
+	mustWriteFile(t, filepath.Join(kit, ".claude-plugin", "marketplace.json"), string(marketplacePayload))
 	mustWriteFile(t, filepath.Join(kit, "rules", "AGENTS.md"), "# Workflow Rules\nKeep clean.\n")
 
 	for _, skill := range installer.ManagedSkillNames {
 		mustWriteFile(
 			t,
 			filepath.Join(kit, "skills", skill, "SKILL.md"),
-			fmt.Sprintf("---\nname: %s\ndescription: Description for %s\n---\n\n# %s\n", skill, skill, skill),
+			fmt.Sprintf(
+				"---\nname: %s\ndescription: Description for %s\n---\n\n# %s\n\n## When to use\n\nUse %s.\n\n## Procedure\n\nFollow steps.\n\n## Pitfalls\n\nAvoid mistakes.\n\n## Verification\n\nVerify results.\n",
+				skill, skill, skill, skill,
+			),
 		)
 	}
 	return kit
@@ -428,6 +451,22 @@ func TestCheckDiskSpaceNativeAndOverrides(t *testing.T) {
 	})
 	if resErr.Status != checks.StatusFail || !strings.Contains(resErr.Detail, "device not ready") {
 		t.Errorf("expected error FAIL, got %+v", resErr)
+	}
+
+	// 9. ModeExcluded short-circuits without probing disk or calling DiskUsageFn.
+	exclCfg, _ := config.DefaultConfigForProfile("standard")
+	exclCfg.Mode = config.ModeExcluded
+	exclCalled := false
+	resExcl := CheckDiskSpaceWithOptions(tmp, exclCfg, nil, func(_ string) (float64, error) {
+		exclCalled = true
+		return 0, errors.New("must not probe excluded path")
+	})
+	if exclCalled || resExcl.Status != checks.StatusPass || !strings.Contains(resExcl.Detail, "excluded by user config") {
+		t.Errorf("ModeExcluded CheckDiskSpaceWithOptions: called=%v got %+v", exclCalled, resExcl)
+	}
+	resExclDirect := CheckDiskSpace(tmp, exclCfg)
+	if resExclDirect.Status != checks.StatusPass || !strings.Contains(resExclDirect.Detail, "excluded by user config") {
+		t.Errorf("ModeExcluded CheckDiskSpace: got %+v", resExclDirect)
 	}
 }
 
@@ -946,7 +985,7 @@ func TestGlobalExcludedModesUserConfigAndLocalConfigIsolation(t *testing.T) {
 	if !repExcl.OK || repExcl.Mode != config.ModeExcluded {
 		t.Fatalf("expected excluded OK, got OK=%v mode=%q checks=%+v", repExcl.OK, repExcl.Mode, repExcl.Checks)
 	}
-	for _, skipped := range []string{"specialists", "repo_sync", "git_hygiene", "tests_parity"} {
+	for _, skipped := range []string{"disk_space", "specialists", "repo_sync", "git_hygiene", "tests_parity"} {
 		if chk := findCheck(t, repExcl.Checks, skipped); chk.Status != checks.StatusPass || !strings.Contains(chk.Detail, "excluded by user config") {
 			t.Errorf("%s in excluded mode: got %+v", skipped, chk)
 		}
@@ -1103,6 +1142,12 @@ func TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene(t *testing.T
 	globalCfg.Tests.CheckDocReaders = false
 	if res := CheckDocReaders(context.Background(), drRepo, globalCfg); res.Status != checks.StatusPass || res.Detail != "skipped (tests.check_doc_readers = false)" {
 		t.Errorf("expected skipped CheckDocReaders PASS in global mode, got %+v", res)
+	}
+	exclDocCfg, _ := config.DefaultConfigForProfile("standard")
+	exclDocCfg.Mode = config.ModeExcluded
+	exclDocCfg.Tests.CheckDocReaders = true
+	if res := CheckDocReaders(context.Background(), drRepo, exclDocCfg); res.Status != checks.StatusPass || !strings.Contains(res.Detail, "excluded by user config") {
+		t.Errorf("expected ModeExcluded CheckDocReaders PASS (zero-footprint skip), got %+v", res)
 	}
 
 	// 4. nits_hygiene: absent -> PASS, <10 archivable -> PASS, >=10 archivable -> WARN, symlinked archive -> FAIL
@@ -1948,4 +1993,452 @@ ignore_globs = []
 		repCleared := runDoctor(t, "after auto_sweep backfill "+tc.profile, repoAuto, "cache_auto_"+tc.profile)
 		assertNoConfigBackfill(t, "after auto_sweep backfill "+tc.profile, repCleared)
 	}
+}
+
+func TestValidateKitManifestsMarketplaceAndBundledSkillHardening(t *testing.T) {
+	t.Run("live_repo_root_passes", func(t *testing.T) {
+		repoRoot := filepath.Join("..", "..")
+		if errs := ValidateKitManifests(repoRoot); len(errs) != 0 {
+			t.Fatalf("expected live repository kit root to pass ValidateKitManifests, got: %v", errs)
+		}
+	})
+
+	t.Run("marketplace_missing_in_source_checkout_fails_but_copy_install_passes", func(t *testing.T) {
+		tmp := t.TempDir()
+		kit := makeHealthyKit(t, tmp)
+		mktPath := filepath.Join(kit, ".claude-plugin", "marketplace.json")
+		if err := os.Remove(mktPath); err != nil {
+			t.Fatal(err)
+		}
+		// Copy install (no embed.go, no marketplace.json) stays valid.
+		if errs := ValidateKitManifests(kit); len(errs) != 0 {
+			t.Fatalf("expected copy-style kit without embed.go and marketplace.json to pass, got %v", errs)
+		}
+		// Source checkout (embed.go present) fails closed when marketplace.json is missing.
+		mustWriteFile(t, filepath.Join(kit, "embed.go"), "package stewardkit\n")
+		got := strings.Join(ValidateKitManifests(kit), "; ")
+		if !strings.Contains(got, "missing .claude-plugin/marketplace.json") {
+			t.Fatalf("expected missing .claude-plugin/marketplace.json error in source checkout, got %q", got)
+		}
+	})
+
+	t.Run("marketplace_schema_version_parity_and_source_containment", func(t *testing.T) {
+		tmp := t.TempDir()
+		kit := makeHealthyKit(t, tmp)
+		mktPath := filepath.Join(kit, ".claude-plugin", "marketplace.json")
+
+		loopA := filepath.Join(kit, "mkt_loop_a")
+		loopB := filepath.Join(kit, "mkt_loop_b")
+		hasSymlinkLoop := false
+		if err := os.Symlink(loopB, loopA); err == nil {
+			if err2 := os.Symlink(loopA, loopB); err2 == nil {
+				hasSymlinkLoop = true
+			}
+		}
+
+		cases := []struct {
+			name     string
+			payload  string
+			fragment string
+			skip     bool
+		}{
+			{
+				name:     "invalid_json",
+				payload:  `{broken`,
+				fragment: "invalid .claude-plugin/marketplace.json",
+			},
+			{
+				name:     "non_object",
+				payload:  `["not-an-object"]`,
+				fragment: "must be a JSON object",
+			},
+			{
+				name:     "missing_required_fields",
+				payload:  `{}`,
+				fragment: "missing non-empty 'name'",
+			},
+			{
+				name: "metadata_version_mismatch",
+				payload: `{
+					"name": "stewardkit",
+					"owner": {"name": "Owner"},
+					"metadata": {"version": "2.0.0"},
+					"plugins": [{"name": "stewardkit", "source": "./", "version": "2.0.0"}]
+				}`,
+				fragment: "metadata.version ('2.0.0') != plugin.json version ('1.0.0')",
+			},
+			{
+				name: "plugin_version_mismatch",
+				payload: `{
+					"name": "stewardkit",
+					"owner": {"name": "Owner"},
+					"metadata": {"version": "1.0.0"},
+					"plugins": [{"name": "stewardkit", "source": "./", "version": "9.9.9"}]
+				}`,
+				fragment: "plugins[0].version ('9.9.9') != metadata.version ('1.0.0')",
+			},
+			{
+				name: "source_escapes_kit_root",
+				payload: `{
+					"name": "stewardkit",
+					"owner": {"name": "Owner"},
+					"metadata": {"version": "1.0.0"},
+					"plugins": [{"name": "stewardkit", "source": "../outside", "version": "1.0.0"}]
+				}`,
+				fragment: "'source' path escapes kit root",
+			},
+			{
+				name: "source_absolute_path",
+				payload: `{
+					"name": "stewardkit",
+					"owner": {"name": "Owner"},
+					"metadata": {"version": "1.0.0"},
+					"plugins": [{"name": "stewardkit", "source": "/etc", "version": "1.0.0"}]
+				}`,
+				fragment: "'source' path must be relative",
+			},
+			{
+				name: "source_nonexistent",
+				payload: `{
+					"name": "stewardkit",
+					"owner": {"name": "Owner"},
+					"metadata": {"version": "1.0.0"},
+					"plugins": [{"name": "stewardkit", "source": "./missing-subdir", "version": "1.0.0"}]
+				}`,
+				fragment: "'source' path does not exist",
+			},
+			{
+				name: "source_symlink_loop",
+				payload: `{
+					"name": "stewardkit",
+					"owner": {"name": "Owner"},
+					"metadata": {"version": "1.0.0"},
+					"plugins": [{"name": "stewardkit", "source": "./mkt_loop_a", "version": "1.0.0"}]
+				}`,
+				fragment: "'source' path cannot be resolved",
+				skip:     !hasSymlinkLoop,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.skip {
+					t.Skip("symlink creation unavailable")
+				}
+				mustWriteFile(t, mktPath, tc.payload)
+				got := strings.Join(ValidateKitManifests(kit), "; ")
+				if !strings.Contains(got, tc.fragment) {
+					t.Fatalf("case %s: got %q, want substring %q", tc.name, got, tc.fragment)
+				}
+			})
+		}
+
+		// Also verify plugin.json vs .claude-plugin/plugin.json version mismatch is caught directly.
+		kitMismatch := makeHealthyKit(t, filepath.Join(tmp, "ver_mismatch"))
+		mustWriteFile(t, filepath.Join(kitMismatch, ".claude-plugin", "plugin.json"), `{"name":"stewardkit","version":"2.5.0","skills":"./skills"}`)
+		gotMismatch := strings.Join(ValidateKitManifests(kitMismatch), "; ")
+		if !strings.Contains(gotMismatch, "plugin.json version ('1.0.0') != .claude-plugin/plugin.json version ('2.5.0')") {
+			t.Fatalf("expected plugin.json vs .claude-plugin/plugin.json version mismatch, got %q", gotMismatch)
+		}
+	})
+
+	t.Run("bundled_skill_strict_frontmatter_and_odysseus_headings", func(t *testing.T) {
+		tmp := t.TempDir()
+		skillName := installer.ManagedSkillNames[0]
+
+		cases := []struct {
+			name     string
+			content  string
+			fragment string
+		}{
+			{
+				name: "extra_frontmatter_keys_rejected",
+				content: fmt.Sprintf(
+					"---\nname: %s\ndescription: Valid desc\ndomain: backend\ntailored: true\nrules_hash: abc\n---\n\n## When to use\n\nA\n\n## Procedure\n\nB\n\n## Pitfalls\n\nC\n\n## Verification\n\nD\n",
+					skillName,
+				),
+				fragment: "disallowed frontmatter key(s): domain, rules_hash, tailored",
+			},
+			{
+				name: "missing_odysseus_heading",
+				content: fmt.Sprintf(
+					"---\nname: %s\ndescription: Valid desc\n---\n\n## When to use\n\nA\n\n## Procedure\n\nB\n\n## Verification\n\nD\n",
+					skillName,
+				),
+				fragment: "missing required H2 heading(s): ## Pitfalls",
+			},
+			{
+				name: "odysseus_heading_inside_fenced_code_block_ignored",
+				content: fmt.Sprintf(
+					"---\nname: %s\ndescription: Valid desc\n---\n\n## When to use\n\nA\n\n## Procedure\n\n```markdown\n## Pitfalls\n```\n\n## Verification\n\nD\n",
+					skillName,
+				),
+				fragment: "missing required H2 heading(s): ## Pitfalls",
+			},
+			{
+				name: "odysseus_headings_reordered",
+				content: fmt.Sprintf(
+					"---\nname: %s\ndescription: Valid desc\n---\n\n## Procedure\n\nB\n\n## When to use\n\nA\n\n## Pitfalls\n\nC\n\n## Verification\n\nD\n",
+					skillName,
+				),
+				fragment: "canonical H2 headings must appear once in exact order",
+			},
+			{
+				name: "odysseus_heading_duplicated",
+				content: fmt.Sprintf(
+					"---\nname: %s\ndescription: Valid desc\n---\n\n## When to use\n\nA\n\n## Procedure\n\nB\n\n## Pitfalls\n\nC\n\n## Verification\n\nD\n\n## Verification\n\nE\n",
+					skillName,
+				),
+				fragment: "canonical H2 headings must appear once in exact order",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				kit := makeHealthyKit(t, filepath.Join(tmp, tc.name))
+				mustWriteFile(t, filepath.Join(kit, "skills", skillName, "SKILL.md"), tc.content)
+				got := strings.Join(ValidateKitManifests(kit), "; ")
+				if !strings.Contains(got, tc.fragment) {
+					t.Fatalf("case %s: got %q, want substring %q", tc.name, got, tc.fragment)
+				}
+			})
+		}
+	})
+}
+
+func TestDoctorReportMarshalJSONHardening(t *testing.T) {
+	fakeGH := "ghp_" + strings.Repeat("Q7w8", 10)
+	urlPass := strings.Repeat("Z9x8", 3)
+	fakeURL := "https://alice:" + urlPass + "@git.acme-internal.org/repo.git"
+
+	// 1. Nil Checks slice marshals as `[]` (never `null`), no HTML escaping on direct MarshalJSON,
+	// redacts secrets across direct MarshalJSON / json.Marshal(val) / json.Marshal(ptr) without mutating caller.
+	rep := DoctorReport{
+		OK:                false,
+		Mode:              config.ModeProject,
+		Profile:           "strict",
+		OrchestrationMode: "auto",
+		RepoRoot:          "/tmp/<repo>&" + fakeGH,
+		Checks:            nil,
+	}
+	directNil, err := rep.MarshalJSON()
+	if err != nil {
+		t.Fatalf("rep.MarshalJSON(nil checks): %v", err)
+	}
+	sDirectNil := string(directNil)
+	if !strings.Contains(sDirectNil, `"checks":[]`) {
+		t.Fatalf("expected non-nil empty checks array in JSON, got: %s", sDirectNil)
+	}
+	if !strings.Contains(sDirectNil, "<repo>&") || strings.Contains(sDirectNil, `\u003c`) || strings.Contains(sDirectNil, `\u003e`) || strings.Contains(sDirectNil, `\u0026`) {
+		t.Fatalf("DoctorReport.MarshalJSON unexpectedly HTML-escaped output: %s", sDirectNil)
+	}
+	if strings.Contains(sDirectNil, fakeGH) {
+		t.Fatalf("DoctorReport.MarshalJSON leaked secret from RepoRoot: %s", sDirectNil)
+	}
+
+	// 2. Populated Checks redact secrets in Name/Detail across direct, value, and pointer marshaling.
+	rep.Checks = []checks.CheckResult{
+		{
+			Name:   "check_<name>&" + fakeGH,
+			Status: checks.StatusFail,
+			Detail: "failed for <x> & " + fakeURL + " token=" + fakeGH,
+		},
+	}
+	directPop, err := rep.MarshalJSON()
+	if err != nil {
+		t.Fatalf("rep.MarshalJSON(populated): %v", err)
+	}
+	if !strings.Contains(string(directPop), "<x> & ") || strings.Contains(string(directPop), `\u003c`) {
+		t.Fatalf("DoctorReport.MarshalJSON failed SetEscapeHTML(false) invariant: %s", string(directPop))
+	}
+	valPop, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatalf("json.Marshal(rep): %v", err)
+	}
+	ptrPop, err := json.Marshal(&rep)
+	if err != nil {
+		t.Fatalf("json.Marshal(&rep): %v", err)
+	}
+	for label, blob := range map[string]string{
+		"direct": string(directPop),
+		"val":    string(valPop),
+		"ptr":    string(ptrPop),
+	} {
+		if strings.Contains(blob, fakeGH) || strings.Contains(blob, urlPass) {
+			t.Fatalf("DoctorReport(%s) leaked secret: %s", label, blob)
+		}
+	}
+	// Original struct must not be mutated.
+	if !strings.Contains(rep.Checks[0].Detail, fakeGH) {
+		t.Fatalf("DoctorReport.MarshalJSON mutated caller CheckResult.Detail")
+	}
+
+	// 3. DoctorJSONPayload.MarshalJSON mirrors the same guarantees.
+	payload := DoctorJSONPayload{
+		OK:     true,
+		Repo:   "/tmp/<dir>&" + fakeGH,
+		Checks: nil,
+	}
+	payloadDirect, err := payload.MarshalJSON()
+	if err != nil {
+		t.Fatalf("DoctorJSONPayload.MarshalJSON: %v", err)
+	}
+	sPayload := string(payloadDirect)
+	if !strings.Contains(sPayload, `"checks":[]`) || strings.Contains(sPayload, fakeGH) || !strings.Contains(sPayload, "<dir>&") || strings.Contains(sPayload, `\u003c`) {
+		t.Fatalf("DoctorJSONPayload.MarshalJSON failed invariants: %s", sPayload)
+	}
+}
+
+func TestCheckNitsHygieneUnknownStatusAndMissingTable(t *testing.T) {
+	cfg, err := config.DefaultConfigForProfile("standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Mode = config.ModeProject
+	cfg.Docs.NitsDir = "docs/nits"
+
+	t.Run("unknown_status_warns", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "cleanup.md"),
+			"# Cleanup Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| InProgress | `a.go:1` | Odd status |\n",
+		)
+		res := checkNitsHygiene(context.Background(), repo, cfg)
+		if res.Status != checks.StatusWarn || !strings.Contains(res.Detail, "1 nit(s) with unrecognized status") {
+			t.Fatalf("expected WARN for unknown nit status, got %+v", res)
+		}
+	})
+
+	t.Run("missing_table_on_non_empty_file_warns", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "notes.md"),
+			"# Notes\n\nJust some prose without a valid nits table.\n",
+		)
+		res := checkNitsHygiene(context.Background(), repo, cfg)
+		if res.Status != checks.StatusWarn || !strings.Contains(res.Detail, "missing a valid nits table") || !strings.Contains(res.Detail, "docs/nits/notes.md") {
+			t.Fatalf("expected WARN for non-empty file missing table, got %+v", res)
+		}
+	})
+
+	t.Run("empty_file_without_table_passes", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "blank.md"), "   \n\n")
+		res := checkNitsHygiene(context.Background(), repo, cfg)
+		if res.Status != checks.StatusPass {
+			t.Fatalf("expected PASS for whitespace-only category file, got %+v", res)
+		}
+	})
+
+	t.Run("combined_archivable_unknown_and_missing_table_all_reported", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
+		var rows strings.Builder
+		rows.WriteString("# Cleanup Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n")
+		for i := 0; i < NitsArchiveWarnThreshold; i++ {
+			fmt.Fprintf(&rows, "| Resolved | `a.go:%d` | Done %d |\n", i+1, i+1)
+		}
+		rows.WriteString("| Mystery | `b.go:1` | Unknown status |\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "cleanup.md"), rows.String())
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "broken.md"), "# Broken\nNo table here.\n")
+
+		res := checkNitsHygiene(context.Background(), repo, cfg)
+		if res.Status != checks.StatusWarn {
+			t.Fatalf("expected WARN, got %+v", res)
+		}
+		for _, want := range []string{"resolved/closed nit(s)", "1 nit(s) with unrecognized status", "docs/nits/broken.md"} {
+			if !strings.Contains(res.Detail, want) {
+				t.Errorf("expected %q in combined nits_hygiene detail, got %q", want, res.Detail)
+			}
+		}
+	})
+}
+
+func TestCheckNitsHygieneMalformedRows(t *testing.T) {
+	cfg, err := config.DefaultConfigForProfile("standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Mode = config.ModeProject
+	cfg.Docs.NitsDir = "docs/nits"
+
+	t.Run("truncated_and_non_pipe_rows_warn_with_file_and_lines", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "style.md"),
+			strings.Join([]string{
+				"# Style Nits",
+				"",
+				"| Status | Location | Note |",
+				"| --- | --- | --- |",
+				"| Open | `a.go:1` | Valid row |",
+				"| Open | `a.go:2` |",
+				"stray non-pipe line inside table",
+				"| Open | `a.go:3` | Second valid row |",
+				"",
+			}, "\n"),
+		)
+		res := checkNitsHygiene(context.Background(), repo, cfg)
+		if res.Status != checks.StatusWarn {
+			t.Fatalf("expected WARN for malformed nits rows, got %+v", res)
+		}
+		for _, want := range []string{"malformed/truncated nits table row(s)", "docs/nits/style.md (line(s) 6, 7)"} {
+			if !strings.Contains(res.Detail, want) {
+				t.Errorf("expected %q in nits_hygiene detail, got %q", want, res.Detail)
+			}
+		}
+	})
+
+	t.Run("combined_malformed_rows_unknown_status_and_missing_table", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "alpha.md"),
+			strings.Join([]string{
+				"# Alpha Nits",
+				"",
+				"| Status | Location | Note |",
+				"| --- | --- | --- |",
+				"| OddStatus | `alpha.go:1` | Unknown status |",
+				"| Open | `alpha.go:2` |",
+				"",
+			}, "\n"),
+		)
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "beta.md"),
+			strings.Join([]string{
+				"# Beta Nits",
+				"",
+				"| Status | Issue | Location | Note |",
+				"| --- | --- | --- | --- |",
+				"| Open | #12 | `beta.go:1` | Extra | Cell |",
+				"",
+			}, "\n"),
+		)
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "notable.md"), "# No Table\nPlain prose only.\n")
+
+		res := checkNitsHygiene(context.Background(), repo, cfg)
+		if res.Status != checks.StatusWarn {
+			t.Fatalf("expected WARN for combined nits issues, got %+v", res)
+		}
+		for _, want := range []string{
+			"1 nit(s) with unrecognized status",
+			"docs/nits/notable.md",
+			"malformed/truncated nits table row(s) in docs/nits/alpha.md (line(s) 6); docs/nits/beta.md (line(s) 5)",
+		} {
+			if !strings.Contains(res.Detail, want) {
+				t.Errorf("expected %q in combined detail, got %q", want, res.Detail)
+			}
+		}
+	})
+
+	t.Run("well_formed_table_passes", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "clean.md"),
+			"# Clean Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| Open | `c.go:1` | All good |\n",
+		)
+		res := checkNitsHygiene(context.Background(), repo, cfg)
+		if res.Status != checks.StatusPass {
+			t.Fatalf("expected PASS for clean nits table, got %+v", res)
+		}
+	})
 }

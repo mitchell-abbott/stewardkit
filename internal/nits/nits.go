@@ -11,6 +11,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 	"github.com/mitchell-abbott/stewardkit/internal/timeutil"
 )
@@ -45,6 +46,41 @@ type NitsFile struct {
 	LocationCol    int
 	NoteCol        int
 	Rows           []NitRow
+	MalformedRows  []int // 1-based line numbers of malformed/non-pipe rows inside the table
+}
+
+// MarshalJSON guarantees non-nil slice serialization, defense-in-depth secret redaction,
+// and SetEscapeHTML(false).
+func (nf NitsFile) MarshalJSON() ([]byte, error) {
+	type alias NitsFile
+	rows := make([]NitRow, len(nf.Rows))
+	for i, r := range nf.Rows {
+		r.Status = prescreens.RedactSecretsInText(r.Status)
+		r.Location = prescreens.RedactSecretsInText(r.Location)
+		r.Note = prescreens.RedactSecretsInText(r.Note)
+		r.Issue = prescreens.RedactSecretsInText(r.Issue)
+		r.RawCells = prescreens.RedactStringSlice(r.RawCells)
+		rows[i] = r
+	}
+	malformed := make([]int, len(nf.MalformedRows))
+	copy(malformed, nf.MalformedRows)
+	out := alias{
+		Path:           prescreens.RedactSecretsInText(nf.Path),
+		RelPosix:       prescreens.RedactSecretsInText(nf.RelPosix),
+		Category:       nf.Category,
+		HasTable:       nf.HasTable,
+		PrefixLines:    prescreens.RedactStringSlice(nf.PrefixLines),
+		SuffixLines:    prescreens.RedactStringSlice(nf.SuffixLines),
+		HeaderCells:    prescreens.RedactStringSlice(nf.HeaderCells),
+		SeparatorCells: prescreens.RedactStringSlice(nf.SeparatorCells),
+		StatusCol:      nf.StatusCol,
+		IssueCol:       nf.IssueCol,
+		LocationCol:    nf.LocationCol,
+		NoteCol:        nf.NoteCol,
+		Rows:           rows,
+		MalformedRows:  malformed,
+	}
+	return prescreens.MarshalJSONNoEscape(out)
 }
 
 // NitCounts holds active and archived nit counts returned by CountNits (used by doctor's nits_hygiene check).
@@ -55,6 +91,12 @@ type NitCounts struct {
 	Closed     int `json:"closed"`
 	Unknown    int `json:"unknown"`
 	Archived   int `json:"archived"`
+}
+
+// MarshalJSON encodes NitCounts with SetEscapeHTML(false).
+func (c NitCounts) MarshalJSON() ([]byte, error) {
+	type alias NitCounts
+	return prescreens.MarshalJSONNoEscape(alias(c))
 }
 
 // AddNitOptions configures AddNit.
@@ -90,6 +132,27 @@ type AddNitResult struct {
 	StateMode   string `json:"state_mode"`
 }
 
+// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
+func (r AddNitResult) MarshalJSON() ([]byte, error) {
+	type alias AddNitResult
+	out := alias{
+		Category:    r.Category,
+		File:        prescreens.RedactSecretsInText(r.File),
+		Status:      prescreens.RedactSecretsInText(r.Status),
+		Issue:       prescreens.RedactSecretsInText(r.Issue),
+		Location:    prescreens.RedactSecretsInText(r.Location),
+		Note:        prescreens.RedactSecretsInText(r.Note),
+		Timestamp:   r.Timestamp,
+		RenderedRow: prescreens.RedactSecretsInText(r.RenderedRow),
+		CreatedFile: r.CreatedFile,
+		Written:     r.Written,
+		DryRun:      r.DryRun,
+		Mode:        r.Mode,
+		StateMode:   r.StateMode,
+	}
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 // ArchiveOptions configures ArchiveNits.
 type ArchiveOptions struct {
 	NitsDir *string // nil -> cfg.Docs.NitsDir (disallowed in Global Mode)
@@ -107,6 +170,49 @@ type ArchiveResult struct {
 	FilesUpdated        []string       `json:"files_updated"`
 	ArchiveFilesUpdated []string       `json:"archive_files_updated"`
 	ByCategory          map[string]int `json:"by_category"`
+}
+
+// MarshalJSON guarantees non-nil slice and map serialization, defense-in-depth
+// secret redaction, and SetEscapeHTML(false).
+func (r ArchiveResult) MarshalJSON() ([]byte, error) {
+	type alias ArchiveResult
+	byCat := make(map[string]int, len(r.ByCategory))
+	for k, v := range r.ByCategory {
+		byCat[k] = v
+	}
+	out := alias{
+		NitsDir:             prescreens.RedactSecretsInText(r.NitsDir),
+		DryRun:              r.DryRun,
+		ArchivedCount:       r.ArchivedCount,
+		DeduplicatedCount:   r.DeduplicatedCount,
+		OpenRemaining:       r.OpenRemaining,
+		FilesUpdated:        prescreens.RedactStringSlice(r.FilesUpdated),
+		ArchiveFilesUpdated: prescreens.RedactStringSlice(r.ArchiveFilesUpdated),
+		ByCategory:          byCat,
+	}
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
+func isNitsTableTerminatorLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return true
+	}
+	if _, _, isFence := MatchFenceOpen(line); isFence {
+		return true
+	}
+	strippedLead := strings.TrimLeft(line, " ")
+	indent := len(line) - len(strippedLead)
+	if indent <= 3 && strings.HasPrefix(strippedLead, "#") {
+		hashes := 0
+		for hashes < len(strippedLead) && strippedLead[hashes] == '#' {
+			hashes++
+		}
+		if hashes >= 1 && hashes <= 6 && (hashes == len(strippedLead) || strippedLead[hashes] == ' ' || strippedLead[hashes] == '\t') {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseNitsText parses a categorized nits Markdown document (3-column or 4-column table in any column order),
@@ -196,6 +302,7 @@ func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
 			LocationCol:    1,
 			NoteCol:        2,
 			Rows:           []NitRow{},
+			MalformedRows:  []int{},
 		}
 	}
 
@@ -208,12 +315,26 @@ func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
 	noteCol := colMap["note"]
 	expectedWidth := len(headerCells)
 
+	blockStart := tableStart + 2
+	blockEnd := blockStart
+	lastPipeIdx := blockStart - 1
+	for blockEnd < total {
+		if isNitsTableTerminatorLine(lines[blockEnd]) {
+			break
+		}
+		if strings.Contains(lines[blockEnd], "|") {
+			lastPipeIdx = blockEnd
+		}
+		blockEnd++
+	}
+
 	rows := make([]NitRow, 0)
-	rowIdx := tableStart + 2
-	for rowIdx < total {
+	malformedRows := make([]int, 0)
+	for rowIdx := blockStart; rowIdx <= lastPipeIdx; rowIdx++ {
 		cells, ok := SplitMDTableRow(lines[rowIdx])
 		if !ok || len(cells) != expectedWidth {
-			break
+			malformedRows = append(malformedRows, rowIdx+1)
+			continue
 		}
 		status := cells[statusCol]
 		issue := ""
@@ -236,13 +357,13 @@ func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
 			Fingerprint:  ComputeNitFingerprint(category, location, note),
 			RawCells:     rawCopy,
 		})
-		rowIdx++
 	}
 
+	suffixStart := lastPipeIdx + 1
 	prefix := make([]string, tableStart)
 	copy(prefix, lines[:tableStart])
-	suffix := make([]string, total-rowIdx)
-	copy(suffix, lines[rowIdx:])
+	suffix := make([]string, total-suffixStart)
+	copy(suffix, lines[suffixStart:])
 
 	return &NitsFile{
 		Path:           filePath,
@@ -258,6 +379,7 @@ func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
 		LocationCol:    locationCol,
 		NoteCol:        noteCol,
 		Rows:           rows,
+		MalformedRows:  malformedRows,
 	}
 }
 
@@ -848,6 +970,7 @@ func ArchiveNits(ctx context.Context, repoRoot string, opts ArchiveOptions) (*Ar
 				LocationCol:    lCol,
 				NoteCol:        nCol,
 				Rows:           []NitRow{},
+				MalformedRows:  []int{},
 			}
 		}
 
@@ -988,7 +1111,7 @@ func AddNit(ctx context.Context, repoRoot string, opts AddNitOptions) (*AddNitRe
 	if cleanStatus == "" || ClassifyNitStatus(cleanStatus) == "unknown" {
 		return nil, newNitsError(
 			"invalid nit status %q: expected Open, Resolved/Done, or Closed/Wontfix",
-			statusInput,
+			prescreens.RedactSecretsInText(statusInput),
 		)
 	}
 

@@ -13,7 +13,6 @@
 package prescreens
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
@@ -88,15 +87,16 @@ type PrescreenFinding struct {
 	Snippet  string `json:"snippet"`
 }
 
-// MarshalJSON applies mandatory defense-in-depth secret redaction to Path, Summary, and Snippet so
-// direct json.Marshal callers cannot leak unredacted secrets when bypassing ToDict().
+// MarshalJSON applies mandatory defense-in-depth secret redaction to Path, Summary, and Snippet
+// with SetEscapeHTML(false) so direct json.Marshal / Encoder callers cannot leak unredacted
+// secrets or HTML-escape '<', '>', or '&'.
 func (f PrescreenFinding) MarshalJSON() ([]byte, error) {
 	type prescreenFindingAlias PrescreenFinding
 	out := prescreenFindingAlias(f)
 	out.Path = RedactSecretsInText(out.Path)
 	out.Summary = RedactSecretsInText(out.Summary)
 	out.Snippet = RedactSecretsInText(out.Snippet)
-	return json.Marshal(out)
+	return MarshalJSONNoEscape(out)
 }
 
 // ToDict returns a JSON-compatible map matching Python `_serialize_prescreen_finding` 1:1,
@@ -137,9 +137,61 @@ type PrescreenReport struct {
 	PythonMinVersion *PythonVersion       `json:"python_min_version,omitempty"`
 }
 
+// RedactedCopy returns a deep-copied PrescreenReport with guaranteed non-nil
+// slices and mandatory defense-in-depth secret redaction across every finding
+// and check diagnostic.
+func (r PrescreenReport) RedactedCopy() PrescreenReport {
+	redactFindings := func(items []PrescreenFinding) []PrescreenFinding {
+		out := make([]PrescreenFinding, len(items))
+		for i, item := range items {
+			if item.Line != nil {
+				ln := *item.Line
+				item.Line = &ln
+			}
+			item.Path = RedactSecretsInText(item.Path)
+			item.Summary = RedactSecretsInText(item.Summary)
+			item.Snippet = RedactSecretsInText(item.Snippet)
+			out[i] = item
+		}
+		return out
+	}
+
+	checksOut := make([]checks.CheckResult, len(r.Checks))
+	for i, c := range r.Checks {
+		c.Name = RedactSecretsInText(c.Name)
+		c.Status = RedactSecretsInText(c.Status)
+		c.Detail = RedactSecretsInText(c.Detail)
+		checksOut[i] = c
+	}
+
+	var pyMin *PythonVersion
+	if r.PythonMinVersion != nil {
+		v := *r.PythonMinVersion
+		pyMin = &v
+	}
+
+	return PrescreenReport{
+		Findings:         redactFindings(r.Findings),
+		SecretFindings:   redactFindings(r.SecretFindings),
+		CompatFindings:   redactFindings(r.CompatFindings),
+		PerfFindings:     redactFindings(r.PerfFindings),
+		DedupFindings:    redactFindings(r.DedupFindings),
+		Checks:           checksOut,
+		PythonMinVersion: pyMin,
+	}
+}
+
+// MarshalJSON guarantees non-nil JSON arrays and mandatory defense-in-depth
+// secret redaction across all findings and checks with SetEscapeHTML(false).
+func (r PrescreenReport) MarshalJSON() ([]byte, error) {
+	type prescreenReportAlias PrescreenReport
+	return MarshalJSONNoEscape(prescreenReportAlias(r.RedactedCopy()))
+}
+
 // ToDict returns a JSON-compatible map representation of PrescreenReport with
-// redacted finding snippets and non-nil empty arrays.
+// redacted finding snippets/checks and non-nil empty arrays.
 func (r PrescreenReport) ToDict() map[string]any {
+	redacted := r.RedactedCopy()
 	serializeFindings := func(items []PrescreenFinding) []map[string]any {
 		out := make([]map[string]any, 0, len(items))
 		for _, item := range items {
@@ -147,24 +199,24 @@ func (r PrescreenReport) ToDict() map[string]any {
 		}
 		return out
 	}
-	checksOut := make([]map[string]any, 0, len(r.Checks))
-	for _, c := range r.Checks {
+	checksOut := make([]map[string]any, 0, len(redacted.Checks))
+	for _, c := range redacted.Checks {
 		checksOut = append(checksOut, map[string]any{
 			"name":   c.Name,
 			"status": c.Status,
-			"detail": RedactSecretsInText(c.Detail),
+			"detail": c.Detail,
 		})
 	}
 	res := map[string]any{
-		"findings":        serializeFindings(r.Findings),
-		"secret_findings": serializeFindings(r.SecretFindings),
-		"compat_findings": serializeFindings(r.CompatFindings),
-		"perf_findings":   serializeFindings(r.PerfFindings),
-		"dedup_findings":  serializeFindings(r.DedupFindings),
+		"findings":        serializeFindings(redacted.Findings),
+		"secret_findings": serializeFindings(redacted.SecretFindings),
+		"compat_findings": serializeFindings(redacted.CompatFindings),
+		"perf_findings":   serializeFindings(redacted.PerfFindings),
+		"dedup_findings":  serializeFindings(redacted.DedupFindings),
 		"checks":          checksOut,
 	}
-	if r.PythonMinVersion != nil {
-		res["python_min_version"] = []int{r.PythonMinVersion.Major, r.PythonMinVersion.Minor}
+	if redacted.PythonMinVersion != nil {
+		res["python_min_version"] = []int{redacted.PythonMinVersion.Major, redacted.PythonMinVersion.Minor}
 	} else {
 		res["python_min_version"] = nil
 	}

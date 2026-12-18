@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -143,6 +144,26 @@ type BaselineSweepJSONPayload struct {
 	OwnerCheckinRequired     *bool                         `json:"owner_checkin_required,omitempty"`
 	SimplifyReport           *simplify.SimplifyReport      `json:"simplify_report,omitempty"`
 	SpecialistRouting        *skills.DiffSkillRoutingJSON  `json:"specialist_routing,omitempty"`
+}
+
+// MarshalJSON serializes BaselineSweepJSONPayload with SetEscapeHTML(false) and
+// guaranteed non-nil slices (`[]`, never `null`).
+func (p BaselineSweepJSONPayload) MarshalJSON() ([]byte, error) {
+	type baselineSweepJSONPayloadAlias BaselineSweepJSONPayload
+	cp := p
+	if cp.DirtyFiles == nil {
+		cp.DirtyFiles = []string{}
+	}
+	if cp.Checks == nil {
+		cp.Checks = []checks.CheckResult{}
+	}
+	if cp.PerformanceDomains == nil {
+		cp.PerformanceDomains = []string{}
+	}
+	if cp.Chunks == nil {
+		cp.Chunks = []BaselineChunkJSON{}
+	}
+	return prescreens.MarshalJSONNoEscape(baselineSweepJSONPayloadAlias(cp))
 }
 
 // ToJSONPayload returns the exact JSON payload matching Python
@@ -596,7 +617,7 @@ func isIgnoredByCompiledGlobs(relFile, fname string, compiled []compiledIgnoreGl
 	if len(compiled) == 0 {
 		return false
 	}
-	normRel := strings.ReplaceAll(relFile, `\`, "/")
+	normRel := filepath.ToSlash(relFile)
 	nameRunes := []rune(normRel)
 	fnameRunes := []rune(fname)
 	var pathSegs [][]rune

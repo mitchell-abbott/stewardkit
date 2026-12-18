@@ -106,6 +106,35 @@ type DiscoveredSkill struct {
 	Managed     bool     `json:"managed"`
 }
 
+func redactStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := prescreens.RedactSecretsInText(*p)
+	return &v
+}
+
+// RedactedCopy returns a deep copy of DiscoveredSkill with guaranteed non-nil
+// Harnesses slice and defense-in-depth secret redaction.
+func (s DiscoveredSkill) RedactedCopy() DiscoveredSkill {
+	return DiscoveredSkill{
+		Name:        prescreens.RedactSecretsInText(s.Name),
+		DirName:     prescreens.RedactSecretsInText(s.DirName),
+		Category:    redactStringPtr(s.Category),
+		Description: prescreens.RedactSecretsInText(s.Description),
+		Path:        prescreens.RedactSecretsInText(s.Path),
+		Harnesses:   prescreens.RedactStringSlice(s.Harnesses),
+		Managed:     s.Managed,
+	}
+}
+
+// MarshalJSON serializes DiscoveredSkill with SetEscapeHTML(false), guaranteed
+// non-nil Harnesses (`[]`, never `null`), and defense-in-depth secret redaction.
+func (s DiscoveredSkill) MarshalJSON() ([]byte, error) {
+	type discoveredSkillAlias DiscoveredSkill
+	return prescreens.MarshalJSONNoEscape(discoveredSkillAlias(s.RedactedCopy()))
+}
+
 // SkillMatch represents a ranked match produced by MatchSkills.
 type SkillMatch struct {
 	Skill         DiscoveredSkill
@@ -217,6 +246,29 @@ type TailoredSkillBinding struct {
 	GeneratedAt       string `json:"generated_at,omitempty"`
 }
 
+// RedactedCopy returns a copy of TailoredSkillBinding with defense-in-depth
+// secret redaction applied.
+func (b TailoredSkillBinding) RedactedCopy() TailoredSkillBinding {
+	return TailoredSkillBinding{
+		Name:              prescreens.RedactSecretsInText(b.Name),
+		Domain:            prescreens.RedactSecretsInText(b.Domain),
+		Path:              prescreens.RedactSecretsInText(b.Path),
+		Storage:           b.Storage,
+		Freshness:         b.Freshness,
+		StewardKitVersion: prescreens.RedactSecretsInText(b.StewardKitVersion),
+		StackManifestHash: prescreens.RedactSecretsInText(b.StackManifestHash),
+		RulesHash:         prescreens.RedactSecretsInText(b.RulesHash),
+		GeneratedAt:       prescreens.RedactSecretsInText(b.GeneratedAt),
+	}
+}
+
+// MarshalJSON serializes TailoredSkillBinding with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (b TailoredSkillBinding) MarshalJSON() ([]byte, error) {
+	type tailoredSkillBindingAlias TailoredSkillBinding
+	return prescreens.MarshalJSONNoEscape(tailoredSkillBindingAlias(b.RedactedCopy()))
+}
+
 // TailorRequiredDomain describes an inferred domain that requires on-demand
 // tailoring or refresh (or failed closed due to an invalid repo/cache skill).
 type TailorRequiredDomain struct {
@@ -229,6 +281,29 @@ type TailorRequiredDomain struct {
 	WeakMatchScore   float64  `json:"weak_match_score,omitempty"`
 	BriefCommand     string   `json:"brief_command"`
 	ValidationErrors []string `json:"validation_errors,omitempty"`
+}
+
+// RedactedCopy returns a deep copy of TailorRequiredDomain with defense-in-depth
+// secret redaction applied.
+func (d TailorRequiredDomain) RedactedCopy() TailorRequiredDomain {
+	return TailorRequiredDomain{
+		Domain:           prescreens.RedactSecretsInText(d.Domain),
+		Reason:           prescreens.RedactSecretsInText(d.Reason),
+		Storage:          d.Storage,
+		TargetPath:       prescreens.RedactSecretsInText(d.TargetPath),
+		ExistingPath:     prescreens.RedactSecretsInText(d.ExistingPath),
+		WeakMatchName:    prescreens.RedactSecretsInText(d.WeakMatchName),
+		WeakMatchScore:   d.WeakMatchScore,
+		BriefCommand:     prescreens.RedactSecretsInText(d.BriefCommand),
+		ValidationErrors: redactOptionalStringSlice(d.ValidationErrors),
+	}
+}
+
+// MarshalJSON serializes TailorRequiredDomain with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (d TailorRequiredDomain) MarshalJSON() ([]byte, error) {
+	type tailorRequiredDomainAlias TailorRequiredDomain
+	return prescreens.MarshalJSONNoEscape(tailorRequiredDomainAlias(d.RedactedCopy()))
 }
 
 // DomainSkillMatch represents matched specialist skills for a single inferred domain.
@@ -272,6 +347,29 @@ type SkillMatchJSON struct {
 	Harnesses     []string `json:"harnesses"`
 }
 
+// RedactedCopy returns a deep copy of SkillMatchJSON with guaranteed non-nil
+// slices and defense-in-depth secret redaction.
+func (m SkillMatchJSON) RedactedCopy() SkillMatchJSON {
+	return SkillMatchJSON{
+		Rank:          m.Rank,
+		Score:         m.Score,
+		MatchedTokens: prescreens.RedactStringSlice(m.MatchedTokens),
+		Name:          prescreens.RedactSecretsInText(m.Name),
+		DirName:       prescreens.RedactSecretsInText(m.DirName),
+		Category:      redactStringPtr(m.Category),
+		Description:   prescreens.RedactSecretsInText(m.Description),
+		Path:          prescreens.RedactSecretsInText(m.Path),
+		Harnesses:     prescreens.RedactStringSlice(m.Harnesses),
+	}
+}
+
+// MarshalJSON serializes SkillMatchJSON with SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+func (m SkillMatchJSON) MarshalJSON() ([]byte, error) {
+	type skillMatchJSONAlias SkillMatchJSON
+	return prescreens.MarshalJSONNoEscape(skillMatchJSONAlias(m.RedactedCopy()))
+}
+
 // DomainSkillMatchJSON is the exact JSON schema for each domain entry in diff routing.
 type DomainSkillMatchJSON struct {
 	Domain        string                `json:"domain"`
@@ -282,6 +380,38 @@ type DomainSkillMatchJSON struct {
 	Source        string                `json:"source,omitempty"`
 	TailoredSkill *TailoredSkillBinding `json:"tailored_skill,omitempty"`
 	TailorReason  string                `json:"tailor_reason,omitempty"`
+}
+
+// RedactedCopy returns a deep copy of DomainSkillMatchJSON with guaranteed
+// non-nil slices and defense-in-depth secret redaction.
+func (d DomainSkillMatchJSON) RedactedCopy() DomainSkillMatchJSON {
+	matches := make([]SkillMatchJSON, len(d.Matches))
+	for i, m := range d.Matches {
+		matches[i] = m.RedactedCopy()
+	}
+	var tailored *TailoredSkillBinding
+	if d.TailoredSkill != nil {
+		cp := d.TailoredSkill.RedactedCopy()
+		tailored = &cp
+	}
+	return DomainSkillMatchJSON{
+		Domain:        prescreens.RedactSecretsInText(d.Domain),
+		Query:         prescreens.RedactSecretsInText(d.Query),
+		Files:         prescreens.RedactStringSlice(d.Files),
+		Matched:       d.Matched,
+		Matches:       matches,
+		Source:        d.Source,
+		TailoredSkill: tailored,
+		TailorReason:  prescreens.RedactSecretsInText(d.TailorReason),
+	}
+}
+
+// MarshalJSON serializes DomainSkillMatchJSON with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (d DomainSkillMatchJSON) MarshalJSON() ([]byte, error) {
+	type domainSkillMatchJSONAlias DomainSkillMatchJSON
+	return prescreens.MarshalJSONNoEscape(domainSkillMatchJSONAlias(d.RedactedCopy()))
 }
 
 // DiffSkillRoutingJSON is the exact JSON schema emitted by `_serialize_skill_routing`.
@@ -298,6 +428,39 @@ type DiffSkillRoutingJSON struct {
 	TailorRequiredDomains        []TailorRequiredDomain `json:"tailor_required_domains"`
 }
 
+// RedactedCopy returns a deep copy of DiffSkillRoutingJSON with guaranteed
+// non-nil slices and defense-in-depth secret redaction.
+func (r DiffSkillRoutingJSON) RedactedCopy() DiffSkillRoutingJSON {
+	domains := make([]DomainSkillMatchJSON, len(r.Domains))
+	for i, d := range r.Domains {
+		domains[i] = d.RedactedCopy()
+	}
+	tailorReq := make([]TailorRequiredDomain, len(r.TailorRequiredDomains))
+	for i, tr := range r.TailorRequiredDomains {
+		tailorReq[i] = tr.RedactedCopy()
+	}
+	return DiffSkillRoutingJSON{
+		Domains:                      domains,
+		UnmatchedDomains:             prescreens.RedactStringSlice(r.UnmatchedDomains),
+		RequireSpecialistSkills:      r.RequireSpecialistSkills,
+		RecommendedSpecialistCatalog: prescreens.RedactSecretsInText(r.RecommendedSpecialistCatalog),
+		PauseRequired:                r.PauseRequired,
+		OrchestrationMode:            r.OrchestrationMode,
+		TailorMissing:                r.TailorMissing,
+		Storage:                      r.Storage,
+		MinMatchScore:                r.MinMatchScore,
+		TailorRequiredDomains:        tailorReq,
+	}
+}
+
+// MarshalJSON serializes DiffSkillRoutingJSON with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (r DiffSkillRoutingJSON) MarshalJSON() ([]byte, error) {
+	type diffSkillRoutingJSONAlias DiffSkillRoutingJSON
+	return prescreens.MarshalJSONNoEscape(diffSkillRoutingJSONAlias(r.RedactedCopy()))
+}
+
 // ListJSONPayload is the exact JSON payload for `stewardkit skills list --json`.
 type ListJSONPayload struct {
 	OK                           bool              `json:"ok"`
@@ -308,6 +471,26 @@ type ListJSONPayload struct {
 	RecommendedSpecialistCatalog string            `json:"recommended_specialist_catalog"`
 	Warnings                     []string          `json:"warnings"`
 	Skills                       []DiscoveredSkill `json:"skills"`
+}
+
+// MarshalJSON serializes ListJSONPayload with SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+func (p ListJSONPayload) MarshalJSON() ([]byte, error) {
+	type listJSONPayloadAlias ListJSONPayload
+	outSkills := make([]DiscoveredSkill, len(p.Skills))
+	for i, s := range p.Skills {
+		outSkills[i] = s.RedactedCopy()
+	}
+	return prescreens.MarshalJSONNoEscape(listJSONPayloadAlias{
+		OK:                           p.OK,
+		Count:                        p.Count,
+		HarnessesScanned:             prescreens.RedactStringSlice(p.HarnessesScanned),
+		OrchestrationMode:            p.OrchestrationMode,
+		RequireSpecialistSkills:      p.RequireSpecialistSkills,
+		RecommendedSpecialistCatalog: prescreens.RedactSecretsInText(p.RecommendedSpecialistCatalog),
+		Warnings:                     prescreens.RedactStringSlice(p.Warnings),
+		Skills:                       outSkills,
+	})
 }
 
 // MatchJSONPayload is the exact JSON payload for `stewardkit skills match <query> --json`.
@@ -323,6 +506,29 @@ type MatchJSONPayload struct {
 	RecommendedSpecialistCatalog string           `json:"recommended_specialist_catalog"`
 	Warnings                     []string         `json:"warnings"`
 	Matches                      []SkillMatchJSON `json:"matches"`
+}
+
+// MarshalJSON serializes MatchJSONPayload with SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+func (p MatchJSONPayload) MarshalJSON() ([]byte, error) {
+	type matchJSONPayloadAlias MatchJSONPayload
+	outMatches := make([]SkillMatchJSON, len(p.Matches))
+	for i, m := range p.Matches {
+		outMatches[i] = m.RedactedCopy()
+	}
+	return prescreens.MarshalJSONNoEscape(matchJSONPayloadAlias{
+		OK:                           p.OK,
+		Query:                        prescreens.RedactSecretsInText(p.Query),
+		Matched:                      p.Matched,
+		Count:                        p.Count,
+		Limit:                        p.Limit,
+		HarnessesScanned:             prescreens.RedactStringSlice(p.HarnessesScanned),
+		OrchestrationMode:            p.OrchestrationMode,
+		RequireSpecialistSkills:      p.RequireSpecialistSkills,
+		RecommendedSpecialistCatalog: prescreens.RedactSecretsInText(p.RecommendedSpecialistCatalog),
+		Warnings:                     prescreens.RedactStringSlice(p.Warnings),
+		Matches:                      outMatches,
+	})
 }
 
 // DiffMatchJSONPayload is the exact JSON payload for `stewardkit skills match --from-diff --json`.
@@ -344,6 +550,40 @@ type DiffMatchJSONPayload struct {
 	Storage                      string                 `json:"storage"`
 	MinMatchScore                float64                `json:"min_match_score"`
 	TailorRequiredDomains        []TailorRequiredDomain `json:"tailor_required_domains"`
+}
+
+// MarshalJSON serializes DiffMatchJSONPayload with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (p DiffMatchJSONPayload) MarshalJSON() ([]byte, error) {
+	type diffMatchJSONPayloadAlias DiffMatchJSONPayload
+	domains := make([]DomainSkillMatchJSON, len(p.Domains))
+	for i, d := range p.Domains {
+		domains[i] = d.RedactedCopy()
+	}
+	tailorReq := make([]TailorRequiredDomain, len(p.TailorRequiredDomains))
+	for i, tr := range p.TailorRequiredDomains {
+		tailorReq[i] = tr.RedactedCopy()
+	}
+	return prescreens.MarshalJSONNoEscape(diffMatchJSONPayloadAlias{
+		OK:                           p.OK,
+		Mode:                         p.Mode,
+		BaseRef:                      redactStringPtr(p.BaseRef),
+		Limit:                        p.Limit,
+		Files:                        prescreens.RedactStringSlice(p.Files),
+		HarnessesScanned:             prescreens.RedactStringSlice(p.HarnessesScanned),
+		Warnings:                     prescreens.RedactStringSlice(p.Warnings),
+		Domains:                      domains,
+		UnmatchedDomains:             prescreens.RedactStringSlice(p.UnmatchedDomains),
+		RequireSpecialistSkills:      p.RequireSpecialistSkills,
+		RecommendedSpecialistCatalog: prescreens.RedactSecretsInText(p.RecommendedSpecialistCatalog),
+		PauseRequired:                p.PauseRequired,
+		OrchestrationMode:            p.OrchestrationMode,
+		TailorMissing:                p.TailorMissing,
+		Storage:                      p.Storage,
+		MinMatchScore:                p.MinMatchScore,
+		TailorRequiredDomains:        tailorReq,
+	})
 }
 
 func nonNilStrings(s []string) []string {

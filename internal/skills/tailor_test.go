@@ -149,6 +149,12 @@ func TestRepoCacheIDDeterminismAndCrossOSNormalization(t *testing.T) {
 	if linA == linB {
 		t.Fatalf("expected linux path normalization to preserve case: %q == %q", linA, linB)
 	}
+	if runtime.GOOS != "windows" {
+		linBS := canonicalRepoRootKey(`/home/alice/foo\bar`, "linux")
+		if linBS != `/home/alice/foo\bar` {
+			t.Fatalf("expected linux canonicalRepoRootKey to preserve literal POSIX backslash, got %q", linBS)
+		}
+	}
 
 	// Reject empty and NUL paths.
 	if _, err := RepoCacheID("   "); err == nil {

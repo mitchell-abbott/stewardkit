@@ -15,6 +15,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
@@ -109,6 +110,35 @@ func NewTestParityReport() *TestParityReport {
 		UnsupportedTestFiles: []string{},
 		DiscoveredByFile:     make(map[string][]string),
 	}
+}
+
+// MarshalJSON serializes TestParityReport with SetEscapeHTML(false) and
+// guaranteed non-nil slices (`[]`, never `null`).
+func (r TestParityReport) MarshalJSON() ([]byte, error) {
+	type testParityReportAlias TestParityReport
+	cp := r
+	if cp.Missing == nil {
+		cp.Missing = []string{}
+	}
+	if cp.Extra == nil {
+		cp.Extra = []string{}
+	}
+	if cp.WrongSection == nil {
+		cp.WrongSection = []WrongSectionEntry{}
+	}
+	if cp.Duplicates == nil {
+		cp.Duplicates = []string{}
+	}
+	if cp.DocReaders == nil {
+		cp.DocReaders = []testparsers.DocReaderFinding{}
+	}
+	if cp.ParseErrors == nil {
+		cp.ParseErrors = []string{}
+	}
+	if cp.UnsupportedTestFiles == nil {
+		cp.UnsupportedTestFiles = []string{}
+	}
+	return prescreens.MarshalJSONNoEscape(testParityReportAlias(cp))
 }
 
 // OK reports whether parity passed with zero missing, extra, wrong-section,

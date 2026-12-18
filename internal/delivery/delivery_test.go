@@ -234,6 +234,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		"perf_prescreen",
 		"dedup_prescreen",
 		"disk_space",
+		"remote_sync",
 		"ci_checks",
 	}
 	if !slices.Equal(gotNames, wantOrder) {
@@ -256,7 +257,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 	for _, key := range []string{
 		"ok", "mode", "repo", "git_toplevel", "branch", "base_ref",
 		"delivery_mode", "merge_strategy", "push_policy", "dirty", "dirty_files",
-		"pr_number", "pr_state", "pr_base_ref", "pr_merge_state",
+		"pr_number", "pr_state", "pr_base_ref", "pr_head_ref_oid", "pr_merge_state",
 		"checks", "prescreen_findings",
 	} {
 		if _, exists := decoded[key]; !exists {
@@ -442,7 +443,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		t.Fatalf("unexpected malformed entry detail: %+v", checksByName(repME.Checks)["ci_checks"])
 	}
 
-	// 8. Empty rollup: CLEAN -> WARN (OK=true); UNKNOWN/BEHIND -> FAIL (OK=false)
+	// 8. Empty rollup: CLEAN, UNKNOWN, and BEHIND all FAIL closed (OK=false) under pull-request without --skip-ci
 	emptyClean := mustJSON(t, map[string]any{
 		"number": 42, "state": "OPEN", "baseRefName": "main", "mergeStateStatus": "CLEAN",
 		"statusCheckRollup": []any{},
@@ -452,8 +453,8 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		DiskUsageFn: ampleDisk,
 		GhRunner:    staticGhRunner(0, emptyClean, ""),
 	})
-	if err != nil || !repEC.OK || checksByName(repEC.Checks)["ci_checks"].Status != checks.StatusWarn {
-		t.Fatalf("expected WARN+OK on empty CLEAN rollup; err=%v ci=%+v", err, checksByName(repEC.Checks)["ci_checks"])
+	if err != nil || repEC.OK || checksByName(repEC.Checks)["ci_checks"].Status != checks.StatusFail {
+		t.Fatalf("expected FAIL+!OK on empty CLEAN rollup; err=%v ok=%v ci=%+v", err, repEC.OK, checksByName(repEC.Checks)["ci_checks"])
 	}
 
 	for _, badEmpty := range []string{"UNKNOWN", "BEHIND"} {
@@ -471,7 +472,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		}
 	}
 
-	// 9. Base branch mismatch -> WARN (OK=true)
+	// 9. Base branch mismatch -> FAIL closed (OK=false)
 	mismatchPayload := mustJSON(t, map[string]any{
 		"number": 42, "state": "OPEN", "baseRefName": "release/next", "mergeStateStatus": "CLEAN",
 		"statusCheckRollup": []map[string]any{{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}},
@@ -481,16 +482,16 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		DiskUsageFn: ampleDisk,
 		GhRunner:    staticGhRunner(0, mismatchPayload, ""),
 	})
-	if err != nil || !repMis.OK {
-		t.Fatalf("expected OK=true on base mismatch; err=%v", err)
+	if err != nil || repMis.OK {
+		t.Fatalf("expected OK=false on base mismatch; err=%v ok=%v", err, repMis.OK)
 	}
 	ciMis := checksByName(repMis.Checks)["ci_checks"]
-	if ciMis.Status != checks.StatusWarn || !strings.Contains(ciMis.Detail, "release/next") {
+	if ciMis.Status != checks.StatusFail || !strings.Contains(ciMis.Detail, "release/next") {
 		t.Fatalf("unexpected base mismatch ci_checks: %+v", ciMis)
 	}
 
-	// 10. Missing gh, exec.ErrNotFound, no open PR, invalid JSON, timeout -> WARN (OK=true)
-	warnCases := []struct {
+	// 10. Missing gh, exec.ErrNotFound, no open PR, invalid JSON, timeout -> FAIL closed (OK=false)
+	failClosedCases := []struct {
 		name   string
 		runner GhRunner
 		substr string
@@ -536,7 +537,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 			substr: "timed out after 15s",
 		},
 	}
-	for _, tc := range warnCases {
+	for _, tc := range failClosedCases {
 		t.Run(tc.name, func(t *testing.T) {
 			rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
 				HomeDir:     home,
@@ -546,12 +547,12 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected err: %v", err)
 			}
-			if !rep.OK {
-				t.Fatalf("expected OK=true for %s", tc.name)
+			if rep.OK {
+				t.Fatalf("expected OK=false for %s", tc.name)
 			}
 			ci := checksByName(rep.Checks)["ci_checks"]
-			if ci.Status != checks.StatusWarn || !strings.Contains(ci.Detail, tc.substr) {
-				t.Fatalf("expected WARN containing %q, got %+v", tc.substr, ci)
+			if ci.Status != checks.StatusFail || !strings.Contains(ci.Detail, tc.substr) {
+				t.Fatalf("expected FAIL containing %q, got %+v", tc.substr, ci)
 			}
 		})
 	}
@@ -1661,8 +1662,8 @@ func TestResolveGhExecutableWithBlocked_MonorepoSubdirAndCheckDelivery(t *testin
 	}
 	if isolatedGitBin {
 		ci := checksByName(rep.Checks)["ci_checks"]
-		if ci.Status != checks.StatusWarn || !strings.Contains(ci.Detail, "gh CLI not installed") {
-			t.Fatalf("expected ci_checks WARN 'gh CLI not installed' when only decoy gh is on PATH, got %+v", ci)
+		if ci.Status != checks.StatusFail || !strings.Contains(ci.Detail, "gh CLI not installed") {
+			t.Fatalf("expected ci_checks FAIL 'gh CLI not installed' when only decoy gh is on PATH, got %+v", ci)
 		}
 	}
 
@@ -1757,8 +1758,8 @@ func assertDeliveryRedactedCIWarn(
 		t.Fatalf("CheckDelivery %s err: %v", label, err)
 	}
 	ci := checksByName(rep.Checks)["ci_checks"]
-	if ci.Status != checks.StatusWarn {
-		t.Fatalf("expected WARN ci_checks on %s, got %+v", label, ci)
+	if ci.Status != checks.StatusFail {
+		t.Fatalf("expected FAIL ci_checks on %s, got %+v", label, ci)
 	}
 	for _, secret := range secrets {
 		if strings.Contains(ci.Detail, secret) {
@@ -2142,4 +2143,244 @@ func TestCheckDeliveryDedupPrescreenAdvisoryNonBlocking(t *testing.T) {
 			t.Fatalf("ToDict leaked secret in check detail: %q", det)
 		}
 	})
+}
+
+func TestCheckDelivery_RemoteSyncAndHeadRefOidFailClosed(t *testing.T) {
+	ctx := context.Background()
+	home, repo := setupDeliveryRepo(t, "pull-request", "feat/remote-sync")
+
+	// Set up a bare origin remote and push main (but NOT feat/remote-sync yet).
+	originBare := filepath.Join(t.TempDir(), "origin.git")
+	if err := os.MkdirAll(originBare, 0o755); err != nil {
+		t.Fatalf("mkdir origin: %v", err)
+	}
+	runGitTest(t, originBare, "init", "--bare")
+	runGitTest(t, repo, "remote", "add", "origin", originBare)
+	runGitTest(t, repo, "push", "-u", "origin", "main")
+
+	headSHA := runGitTest(t, repo, "rev-parse", "HEAD")
+
+	// Verify ghPRViewCmd requests headRefOid and url.
+	var capturedCmd []string
+	capturingGreenRunner := func(oid, baseRef string) GhRunner {
+		payload := mustJSON(t, map[string]any{
+			"number":           77,
+			"state":            "OPEN",
+			"isDraft":          false,
+			"baseRefName":      baseRef,
+			"headRefOid":       oid,
+			"mergeStateStatus": "CLEAN",
+			"url":              "https://github.com/acme/demo/pull/77",
+			"statusCheckRollup": []map[string]any{
+				{"__typename": "CheckRun", "name": "ci/test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+			},
+		})
+		return func(_ context.Context, cmd []string, _ string) (*GhResult, error) {
+			capturedCmd = append([]string(nil), cmd...)
+			return &GhResult{ExitCode: 0, Stdout: payload}, nil
+		}
+	}
+
+	// 1. Branch never pushed to origin -> remote_sync FAIL (OK=false).
+	repUnpushedBranch, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    capturingGreenRunner(headSHA, "main"),
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery unpushed branch err: %v", err)
+	}
+	if repUnpushedBranch.OK {
+		t.Fatalf("expected OK=false when branch is not pushed to origin; checks=%+v", repUnpushedBranch.Checks)
+	}
+	rs1 := checksByName(repUnpushedBranch.Checks)["remote_sync"]
+	if rs1.Status != checks.StatusFail || !strings.Contains(rs1.Detail, "not pushed to origin") {
+		t.Fatalf("expected remote_sync FAIL for unpushed branch, got %+v", rs1)
+	}
+	if len(capturedCmd) < 5 || !strings.Contains(capturedCmd[4], "headRefOid") || !strings.Contains(capturedCmd[4], "url") {
+		t.Fatalf("expected ghPRViewCmd --json to include headRefOid and url, got %v", capturedCmd)
+	}
+
+	// 2. Push feat/remote-sync so origin/feat/remote-sync == HEAD AND headRefOid == HEAD -> PASS.
+	runGitTest(t, repo, "push", "-u", "origin", "feat/remote-sync")
+	repSynced, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    capturingGreenRunner(headSHA, "main"),
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery synced err: %v", err)
+	}
+	if !repSynced.OK {
+		t.Fatalf("expected OK=true when synced and headRefOid matches; checks=%+v", repSynced.Checks)
+	}
+	if repSynced.PRHeadRefOid == nil || *repSynced.PRHeadRefOid != headSHA {
+		t.Fatalf("expected PRHeadRefOid=%q, got %v", headSHA, repSynced.PRHeadRefOid)
+	}
+	if rs := checksByName(repSynced.Checks)["remote_sync"]; rs.Status != checks.StatusPass {
+		t.Fatalf("expected remote_sync PASS, got %+v", rs)
+	}
+	if ci := checksByName(repSynced.Checks)["ci_checks"]; ci.Status != checks.StatusPass {
+		t.Fatalf("expected ci_checks PASS, got %+v", ci)
+	}
+
+	// 3. Stale PR headRefOid (PR still points to old SHA even when origin/branch matches HEAD) -> ci_checks FAIL.
+	staleOID := strings.Repeat("a", 40)
+	if staleOID == headSHA {
+		staleOID = strings.Repeat("b", 40)
+	}
+	repStaleOID, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    capturingGreenRunner(staleOID, "main"),
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery stale headRefOid err: %v", err)
+	}
+	if repStaleOID.OK {
+		t.Fatalf("expected OK=false on stale headRefOid; checks=%+v", repStaleOID.Checks)
+	}
+	if ci := checksByName(repStaleOID.Checks)["ci_checks"]; ci.Status != checks.StatusFail || !strings.Contains(ci.Detail, "headRefOid") {
+		t.Fatalf("expected ci_checks FAIL mentioning headRefOid, got %+v", ci)
+	}
+
+	// 4. Wrong baseRefName -> ci_checks FAIL.
+	repWrongBase, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    capturingGreenRunner(headSHA, "release/next"),
+	})
+	if err != nil || repWrongBase.OK {
+		t.Fatalf("expected OK=false on wrong baseRefName; err=%v ok=%v", err, repWrongBase.OK)
+	}
+	if ci := checksByName(repWrongBase.Checks)["ci_checks"]; ci.Status != checks.StatusFail || !strings.Contains(ci.Detail, "release/next") {
+		t.Fatalf("expected ci_checks FAIL for base branch mismatch, got %+v", ci)
+	}
+
+	// 5. Make an unpushed local commit (HEAD != origin/feat/remote-sync) -> remote_sync FAIL.
+	writeTestFile(t, filepath.Join(repo, "src", "app.py"), "def run() -> int:\n    return 3\n")
+	runGitTest(t, repo, "add", "src/app.py")
+	runGitTest(t, repo, "commit", "-m", "unpushed local commit")
+	newHeadSHA := runGitTest(t, repo, "rev-parse", "HEAD")
+
+	repUnpushedCommit, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner:    capturingGreenRunner(newHeadSHA, "main"),
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery unpushed commit err: %v", err)
+	}
+	if repUnpushedCommit.OK {
+		t.Fatalf("expected OK=false with unpushed local commit; checks=%+v", repUnpushedCommit.Checks)
+	}
+	if rs := checksByName(repUnpushedCommit.Checks)["remote_sync"]; rs.Status != checks.StatusFail || !strings.Contains(rs.Detail, "does not match origin/feat/remote-sync") {
+		t.Fatalf("expected remote_sync FAIL for unpushed commit, got %+v", rs)
+	}
+
+	// 6. --skip-ci opt-out skips BOTH remote_sync and ci_checks cleanly -> PASS.
+	repSkipCI, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		GhRunner: func(_ context.Context, _ []string, _ string) (*GhResult, error) {
+			return nil, errors.New("gh must not be called with --skip-ci")
+		},
+	})
+	if err != nil || !repSkipCI.OK {
+		t.Fatalf("expected OK=true with --skip-ci opt-out; err=%v checks=%+v", err, repSkipCI.Checks)
+	}
+	if rs := checksByName(repSkipCI.Checks)["remote_sync"]; rs.Status != checks.StatusPass || !strings.Contains(rs.Detail, "skipped via --skip-ci") {
+		t.Fatalf("expected remote_sync skipped via --skip-ci, got %+v", rs)
+	}
+	if ci := checksByName(repSkipCI.Checks)["ci_checks"]; ci.Status != checks.StatusPass || !strings.Contains(ci.Detail, "skipped via --skip-ci") {
+		t.Fatalf("expected ci_checks skipped via --skip-ci, got %+v", ci)
+	}
+}
+
+func TestDeliveryAndCleanupJSONMarshalingNoEscapeAndNonNilSlices(t *testing.T) {
+	tok := "ghp_" + strings.Repeat("D3l1v3rY", 4) + "9876"
+
+	// Zero values must serialize slices as [] (never null).
+	for _, tc := range []struct {
+		name string
+		val  any
+		keys []string
+	}{
+		{
+			name: "DeliveryCheckReport",
+			val:  DeliveryCheckReport{},
+			keys: []string{`"dirty_files":[]`, `"checks":[]`, `"prescreen_findings":[]`},
+		},
+		{
+			name: "DeliveryJSONPayload",
+			val:  DeliveryJSONPayload{},
+			keys: []string{`"dirty_files":[]`, `"checks":[]`, `"prescreen_findings":[]`},
+		},
+		{
+			name: "CleanupReport",
+			val:  CleanupReport{},
+			keys: []string{`"items":[]`},
+		},
+		{
+			name: "CleanupJSONPayload",
+			val:  CleanupJSONPayload{},
+			keys: []string{`"items":[]`},
+		},
+	} {
+		raw, err := json.Marshal(tc.val)
+		if err != nil {
+			t.Fatalf("json.Marshal(%s): %v", tc.name, err)
+		}
+		s := string(raw)
+		for _, wantKey := range tc.keys {
+			if !strings.Contains(s, wantKey) {
+				t.Fatalf("%s missing %s: %s", tc.name, wantKey, s)
+			}
+		}
+	}
+
+	// Secret redaction + SetEscapeHTML(false) on CleanupReport & DeliveryJSONPayload.
+	scratch := "/tmp/scratch_<dir>&" + tok
+	cleanRep := CleanupReport{
+		OK:         true,
+		RepoRoot:   "/repo/a<b&" + tok,
+		ScratchDir: &scratch,
+		Items: []CleanupItem{{
+			Path:   "/repo/.pytest_cache_<x>&" + tok,
+			Scope:  "repo",
+			Kind:   "dir",
+			Action: "removed",
+			Detail: "removed a < b && token=" + tok,
+		}},
+	}
+	rawClean, err := cleanRep.MarshalJSON()
+	if err != nil {
+		t.Fatalf("cleanRep.MarshalJSON(): %v", err)
+	}
+	sClean := string(rawClean)
+	if strings.Contains(sClean, `\u003c`) || strings.Contains(sClean, `\u003e`) || strings.Contains(sClean, `\u0026`) {
+		t.Fatalf("CleanupReport.MarshalJSON HTML-escaped output: %s", sClean)
+	}
+	if strings.Contains(sClean, tok) {
+		t.Fatalf("CleanupReport.MarshalJSON leaked secret: %s", sClean)
+	}
+
+	delivPayload := DeliveryJSONPayload{
+		Repo:   "/repo/a<b&" + tok,
+		Branch: "feat/a<b&" + tok,
+		Checks: []checks.CheckResult{{
+			Name:   "ci_checks",
+			Status: checks.StatusFail,
+			Detail: "a < b && token=" + tok,
+		}},
+	}
+	rawDeliv, err := delivPayload.MarshalJSON()
+	if err != nil {
+		t.Fatalf("delivPayload.MarshalJSON(): %v", err)
+	}
+	sDeliv := string(rawDeliv)
+	if strings.Contains(sDeliv, `\u003c`) || strings.Contains(sDeliv, `\u0026`) || strings.Contains(sDeliv, tok) {
+		t.Fatalf("DeliveryJSONPayload.MarshalJSON escaped or leaked secret: %s", sDeliv)
+	}
 }

@@ -13,6 +13,7 @@ import (
 	_ "time/tzdata" // Embed IANA timezone database for Windows and minimal containers.
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 // ValidClockFormats lists the supported values for [stewardkit.docs].clock_format.
@@ -40,10 +41,10 @@ var (
 
 func loadStrictIANA(name string) (*time.Location, error) {
 	if name == "" || name == "Local" {
-		return nil, fmt.Errorf("not an IANA timezone: %q", name)
+		return nil, fmt.Errorf("not an IANA timezone: %q", prescreens.RedactSecretsInText(name))
 	}
 	if strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) || strings.Contains(name, "..") {
-		return nil, fmt.Errorf("invalid IANA timezone: %q", name)
+		return nil, fmt.Errorf("invalid IANA timezone: %q", prescreens.RedactSecretsInText(name))
 	}
 	if cached, ok := locationCache.Load(name); ok {
 		return cached.(*time.Location), nil
@@ -81,13 +82,13 @@ func tryIANAZone(candidate string) (string, bool) {
 func ValidateTimezone(tzName string) error {
 	tz := strings.TrimSpace(tzName)
 	if tz == "" {
-		return fmt.Errorf("docs.timezone must be 'local' or a valid IANA timezone (got %q)", tzName)
+		return fmt.Errorf("docs.timezone must be 'local' or a valid IANA timezone (got %q)", prescreens.RedactSecretsInText(tzName))
 	}
 	if tz == "local" {
 		return nil
 	}
 	if _, err := loadStrictIANA(tz); err != nil {
-		return fmt.Errorf("docs.timezone must be 'local' or a valid IANA timezone (got %q): %w", tzName, err)
+		return fmt.Errorf("docs.timezone must be 'local' or a valid IANA timezone (got %q): %w", prescreens.RedactSecretsInText(tzName), err)
 	}
 	return nil
 }
@@ -120,7 +121,7 @@ func DetectLocalTimezone(tzEnv, localtimePath string) string {
 func resolveTimezoneWithLoc(tzName string) (string, *time.Location, error) {
 	trimmed := strings.TrimSpace(tzName)
 	if trimmed == "" {
-		return "", nil, fmt.Errorf("docs.timezone must be 'local' or a valid IANA timezone (got %q)", tzName)
+		return "", nil, fmt.Errorf("docs.timezone must be 'local' or a valid IANA timezone (got %q)", prescreens.RedactSecretsInText(tzName))
 	}
 	if trimmed == "local" {
 		detected := DetectLocalTimezone(os.Getenv("TZ"), "/etc/localtime")
@@ -132,7 +133,7 @@ func resolveTimezoneWithLoc(tzName string) (string, *time.Location, error) {
 	}
 	loc, err := loadStrictIANA(trimmed)
 	if err != nil {
-		return "", nil, fmt.Errorf("docs.timezone must be 'local' or a valid IANA timezone (got %q): %w", tzName, err)
+		return "", nil, fmt.Errorf("docs.timezone must be 'local' or a valid IANA timezone (got %q): %w", prescreens.RedactSecretsInText(tzName), err)
 	}
 	return trimmed, loc, nil
 }
@@ -146,7 +147,7 @@ func ResolveTimezone(tzName string) (string, error) {
 // FormatTimestamp formats t per [stewardkit.docs].timezone and clock_format ("12h" or "24h").
 func FormatTimestamp(t time.Time, tzName, clockFormat string) (string, error) {
 	if clockFormat != "12h" && clockFormat != "24h" {
-		return "", fmt.Errorf("invalid clock_format %q: expected one of 12h, 24h", clockFormat)
+		return "", fmt.Errorf("invalid clock_format %q: expected one of 12h, 24h", prescreens.RedactSecretsInText(clockFormat))
 	}
 	resolved, loc, err := resolveTimezoneWithLoc(tzName)
 	if err != nil {

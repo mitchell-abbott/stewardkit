@@ -41,6 +41,31 @@ type ValidationIssue struct {
 	Message string `json:"message"`
 }
 
+// RedactedCopy returns a copy of ValidationIssue with defense-in-depth secret
+// redaction applied to Code, Section, and Message.
+func (v ValidationIssue) RedactedCopy() ValidationIssue {
+	return ValidationIssue{
+		Code:    prescreens.RedactSecretsInText(v.Code),
+		Section: prescreens.RedactSecretsInText(v.Section),
+		Message: prescreens.RedactSecretsInText(v.Message),
+	}
+}
+
+// MarshalJSON serializes ValidationIssue with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (v ValidationIssue) MarshalJSON() ([]byte, error) {
+	type validationIssueAlias ValidationIssue
+	return prescreens.MarshalJSONNoEscape(validationIssueAlias(v.RedactedCopy()))
+}
+
+func redactValidationIssues(in []ValidationIssue) []ValidationIssue {
+	out := make([]ValidationIssue, len(in))
+	for i, item := range in {
+		out[i] = item.RedactedCopy()
+	}
+	return out
+}
+
 // ValidateTailoredOptions configures ValidateTailoredSkillFile and ValidateTailoredSkillContent.
 type ValidateTailoredOptions struct {
 	// Domain optionally specifies the expected domain slug (validated via ValidateDomainSlug).
@@ -74,6 +99,37 @@ type TailoredValidationResult struct {
 	SectionsFound []string          `json:"sections_found"`
 	Errors        []ValidationIssue `json:"errors"`
 	Warnings      []ValidationIssue `json:"warnings"`
+}
+
+// RedactedCopy returns a deep copy of TailoredValidationResult with guaranteed
+// non-nil slices and defense-in-depth secret redaction applied to all string
+// fields.
+func (r *TailoredValidationResult) RedactedCopy() TailoredValidationResult {
+	if r == nil {
+		return TailoredValidationResult{
+			SectionsFound: []string{},
+			Errors:        []ValidationIssue{},
+			Warnings:      []ValidationIssue{},
+		}
+	}
+	return TailoredValidationResult{
+		OK:            r.OK,
+		Path:          prescreens.RedactSecretsInText(r.Path),
+		Domain:        prescreens.RedactSecretsInText(r.Domain),
+		Meta:          r.Meta.RedactedCopy(),
+		Freshness:     r.Freshness,
+		SectionsFound: prescreens.RedactStringSlice(r.SectionsFound),
+		Errors:        redactValidationIssues(r.Errors),
+		Warnings:      redactValidationIssues(r.Warnings),
+	}
+}
+
+// MarshalJSON serializes TailoredValidationResult with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (r TailoredValidationResult) MarshalJSON() ([]byte, error) {
+	type tailoredValidationResultAlias TailoredValidationResult
+	return prescreens.MarshalJSONNoEscape(tailoredValidationResultAlias(r.RedactedCopy()))
 }
 
 var (

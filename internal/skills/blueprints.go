@@ -71,6 +71,24 @@ type DomainBlueprint struct {
 	OutputContract     []string   `json:"output_contract,omitempty"`
 }
 
+// MarshalJSON serializes DomainBlueprint with SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+func (b DomainBlueprint) MarshalJSON() ([]byte, error) {
+	type domainBlueprintAlias DomainBlueprint
+	return prescreens.MarshalJSONNoEscape(domainBlueprintAlias{
+		Domain:             prescreens.RedactSecretsInText(b.Domain),
+		Title:              prescreens.RedactSecretsInText(b.Title),
+		Kind:               b.Kind,
+		Mission:            prescreens.RedactSecretsInText(b.Mission),
+		CoreMethodology:    prescreens.RedactStringSlice(b.CoreMethodology),
+		FailureModes:       prescreens.RedactStringSlice(b.FailureModes),
+		SecurityPerfChecks: prescreens.RedactStringSlice(b.SecurityPerfChecks),
+		VerificationIdioms: prescreens.RedactStringSlice(b.VerificationIdioms),
+		WorkflowGuardrails: prescreens.RedactStringSlice(b.WorkflowGuardrails),
+		OutputContract:     redactOptionalStringSlice(b.OutputContract),
+	})
+}
+
 // TailorBriefOptions configures RenderTailorBrief.
 type TailorBriefOptions struct {
 	Domain       string

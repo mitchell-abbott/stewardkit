@@ -982,6 +982,30 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
     {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}
   ]
 }`
+
+	// Unpushed feature branch MUST fail remote_sync even when gh reports green PR checks.
+	t.Run("unpushed_branch_fails_remote_sync", func(t *testing.T) {
+		repUnpushed, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+			BaseRef:     delivery.String("origin/release/next"),
+			HomeDir:     home,
+			DiskUsageFn: cmAmpleDisk,
+			GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
+				return cmFakeGHResult(0, greenReleasePR, "")
+			},
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(unpushed branch) failed: %v", err)
+		}
+		rs := cmFindCheck(t, repUnpushed.Checks, "remote_sync")
+		if repUnpushed.OK || rs.Status != checks.StatusFail || !strings.Contains(rs.Detail, "not pushed to origin") {
+			t.Errorf("CheckDelivery(unpushed branch) expected remote_sync FAIL, got ok=%v remote_sync=%+v", repUnpushed.OK, rs)
+		}
+	})
+
+	// Push feat/work to origin so remote_sync passes for the pushed delivery path.
+	runGitFixture(t, repo, "push", "-u", "origin", "feat/work")
+	runGitFixture(t, repo, "fetch", "origin")
+
 	for _, remoteRef := range []string{"origin/release/next", "refs/remotes/origin/release/next"} {
 		repOK, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
 			BaseRef:     delivery.String(remoteRef),
@@ -996,6 +1020,7 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 		}
 		if !repOK.OK ||
 			cmFindCheck(t, repOK.Checks, "branch_target").Status != checks.StatusPass ||
+			cmFindCheck(t, repOK.Checks, "remote_sync").Status != checks.StatusPass ||
 			cmFindCheck(t, repOK.Checks, "ci_checks").Status != checks.StatusPass {
 			t.Errorf("CheckDelivery(%s) expected PASS, got ok=%v checks=%+v", remoteRef, repOK.OK, repOK.Checks)
 		}
@@ -1018,7 +1043,9 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 			return cmFakeGHResult(0, greenMainPR, "")
 		},
 	})
-	if err != nil || !repOriginMain.OK || cmFindCheck(t, repOriginMain.Checks, "ci_checks").Status != checks.StatusPass {
+	if err != nil || !repOriginMain.OK ||
+		cmFindCheck(t, repOriginMain.Checks, "remote_sync").Status != checks.StatusPass ||
+		cmFindCheck(t, repOriginMain.Checks, "ci_checks").Status != checks.StatusPass {
 		t.Errorf("CheckDelivery(origin/main) failed: err=%v rep=%+v", err, repOriginMain)
 	}
 
@@ -1047,6 +1074,7 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 		}
 		if !repSymFeat.OK ||
 			cmFindCheck(t, repSymFeat.Checks, "branch_target").Status != checks.StatusPass ||
+			cmFindCheck(t, repSymFeat.Checks, "remote_sync").Status != checks.StatusPass ||
 			cmFindCheck(t, repSymFeat.Checks, "ci_checks").Status != checks.StatusPass {
 			t.Errorf("CheckDelivery(sym feat %s) expected PASS: %+v", symRef, repSymFeat.Checks)
 		}
@@ -1064,6 +1092,29 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 			t.Errorf("PrepareSweep(sym feat %s) expected branch_target PASS: %+v", symRef, sweepSymFeat.Checks)
 		}
 	}
+
+	// Unpushed local commit on a previously pushed branch MUST fail remote_sync.
+	t.Run("unpushed_local_commit_fails_remote_sync", func(t *testing.T) {
+		writeFixtureFile(t, repo, "src/app.py", "x = 3\n")
+		runGitFixture(t, repo, "add", "-A")
+		runGitFixture(t, repo, "commit", "-m", "local unpushed commit")
+
+		repAhead, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+			BaseRef:     delivery.String("origin/release/next"),
+			HomeDir:     home,
+			DiskUsageFn: cmAmpleDisk,
+			GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
+				return cmFakeGHResult(0, greenReleasePR, "")
+			},
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(unpushed local commit) failed: %v", err)
+		}
+		rs := cmFindCheck(t, repAhead.Checks, "remote_sync")
+		if repAhead.OK || rs.Status != checks.StatusFail || !strings.Contains(rs.Detail, "does not match origin/feat/work") {
+			t.Errorf("CheckDelivery(unpushed local commit) expected remote_sync FAIL, got ok=%v remote_sync=%+v", repAhead.OK, rs)
+		}
+	})
 
 	// On detached HEAD: PrepareSweep keeps detached-HEAD branch_target PASS for symrefs and HEAD
 	runGitFixture(t, repo, "checkout", "--detach", "HEAD")
@@ -3970,6 +4021,244 @@ func TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode(t *testing.T) {
 		code, out, _ := runCLI(t, nil, cliCase...)
 		if code != 1 || !strings.Contains(strings.ToLower(out), "excluded") {
 			t.Errorf("ModeExcluded CLI %v expected exit 1 with 'excluded', got code=%d out=%q", cliCase, code, out)
+		}
+	}
+}
+
+// TestConfigMatrixTeamDirModeContract pins BUG-05 (AST-13): --team directory mode
+// (docs.intent = "docs/decisions", docs.how_it_works = "docs/architecture",
+// docs.tests = "docs/tests") works end-to-end across check-bar, sweep-prep,
+// check-delivery, and doctor.
+func TestConfigMatrixTeamDirModeContract(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	kit := omcMakeKit(t, tmpDir)
+	home := filepath.Join(tmpDir, "team-home-sentinel")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	omcInstallGlobalAll(t, ctx, kit, home)
+
+	repo := filepath.Join(tmpDir, "team_dir_repo")
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		Profile:               omcStrPtr("standard"),
+		Team:                  true,
+		ScaffoldDocs:          true,
+		Harnesses:             []string{"claude"},
+		RequireTestsDocParity: omcBoolPtr(true),
+		MinFreeDiskGB:         omcFloatPtr(0.0),
+	}); err != nil {
+		t.Fatalf("InitRepo(--team) failed: %v", err)
+	}
+
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load(team) failed: %v", err)
+	}
+	if cfg.Docs.Intent != "docs/decisions" ||
+		cfg.Docs.HowItWorks != "docs/architecture" ||
+		cfg.Docs.Tests != "docs/tests" ||
+		cfg.Docs.Findings != "" ||
+		cfg.Git.DeliveryMode != "pull-request" ||
+		!slices.Equal(cfg.Bar.ProtectedFiles, []string{"docs/decisions"}) {
+		t.Fatalf("unexpected --team config defaults: docs=%+v git=%+v protected=%v", cfg.Docs, cfg.Git, cfg.Bar.ProtectedFiles)
+	}
+
+	writeFixtureFile(t, repo, "README.md", "# Team Service\nInitial overview.\n")
+	writeFixtureFile(t, repo, "docs/decisions/001.md", "# ADR 001\nInitial architectural decision.\n")
+	writeFixtureFile(t, repo, "docs/architecture/overview.md", "# Architecture\nInitial system map.\n")
+	writeFixtureFile(t, repo, "tests/test_team.py", "def test_team_ok():\n    assert True\n")
+	writeFixtureFile(t, repo, "docs/tests/suite.md", "# Team Tests\n\n### tests/test_team.py\n\n- `test_team_ok`: Verifies baseline team behavior.\n")
+	writeFixtureFile(t, repo, "src/app.py", "def value() -> int:\n    return 1\n")
+
+	cmInitGitRepo(t, repo, "main", true)
+	runGitFixture(t, repo, "checkout", "-b", "feat/team-dir-mode")
+	writeFixtureFile(t, repo, "src/app.py", "def value() -> int:\n    return 2\n")
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "update app code")
+
+	// 1. Untouched docs/decisions/ -> PASS across check-bar, sweep-prep, check-delivery, and doctor.
+	barUntouched, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar(untouched) failed: %v", err)
+	}
+	if !barUntouched.OK ||
+		cmFindCheck(t, barUntouched.Checks, "protected_files").Status != checks.StatusPass ||
+		cmFindCheck(t, barUntouched.Checks, "intent_propagation").Status != checks.StatusPass {
+		t.Fatalf("check-bar(untouched) expected PASS, got ok=%v checks=%+v", barUntouched.OK, barUntouched.Checks)
+	}
+
+	sweepUntouched, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+		IncludeSkills: sweepprep.Bool(false),
+		HomeDir:       home,
+		DiskUsageFn:   cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(untouched) failed: %v", err)
+	}
+	if cmFindCheck(t, sweepUntouched.Checks, "protected_files").Status != checks.StatusPass ||
+		cmFindCheck(t, sweepUntouched.Checks, "intent_propagation").Status != checks.StatusPass {
+		t.Fatalf("sweep-prep(untouched) expected PASS, got checks=%+v", sweepUntouched.Checks)
+	}
+
+	delivUntouched, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(untouched) failed: %v", err)
+	}
+	if !delivUntouched.OK ||
+		cmFindCheck(t, delivUntouched.Checks, "protected_files").Status != checks.StatusPass ||
+		cmFindCheck(t, delivUntouched.Checks, "intent_propagation").Status != checks.StatusPass {
+		t.Fatalf("check-delivery(untouched) expected PASS, got ok=%v checks=%+v", delivUntouched.OK, delivUntouched.Checks)
+	}
+
+	docUntouched, err := doctor.RunDoctor(ctx, repo, doctor.DoctorOptions{
+		HomeDir:     home,
+		KitRoot:     kit,
+		DiskUsageFn: cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(untouched) failed: %v", err)
+	}
+	if !docUntouched.OK ||
+		cmFindCheck(t, docUntouched.Checks, "tests_parity").Status != checks.StatusPass ||
+		cmFindCheck(t, docUntouched.Checks, "repo_sync").Status != checks.StatusPass ||
+		cmFindCheck(t, docUntouched.Checks, "kit_manifests").Status != checks.StatusPass {
+		t.Fatalf("doctor(untouched) expected PASS, got ok=%v checks=%+v", docUntouched.OK, docUntouched.Checks)
+	}
+
+	// 2. Edit docs/decisions/001.md alone -> protected_files FAIL (WARN with --allow-protected)
+	//    and intent_propagation FAIL naming README.md and docs/architecture across check-bar,
+	//    sweep-prep, and check-delivery.
+	writeFixtureFile(t, repo, "docs/decisions/001.md", "# ADR 001\nUpdated decision without propagation.\n")
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "edit decision alone")
+
+	barAlone, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar(alone) failed: %v", err)
+	}
+	ipBarAlone := cmFindCheck(t, barAlone.Checks, "intent_propagation")
+	if barAlone.OK ||
+		cmFindCheck(t, barAlone.Checks, "protected_files").Status != checks.StatusFail ||
+		ipBarAlone.Status != checks.StatusFail ||
+		!strings.Contains(ipBarAlone.Detail, "README.md or docs/architecture") {
+		t.Fatalf("check-bar(alone) expected protected_files+intent_propagation FAIL, got ok=%v checks=%+v", barAlone.OK, barAlone.Checks)
+	}
+
+	sweepAlone, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+		AllowProtected: true,
+		IncludeSkills:  sweepprep.Bool(false),
+		HomeDir:        home,
+		DiskUsageFn:    cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(alone) failed: %v", err)
+	}
+	ipSweepAlone := cmFindCheck(t, sweepAlone.Checks, "intent_propagation")
+	if cmFindCheck(t, sweepAlone.Checks, "protected_files").Status != checks.StatusWarn ||
+		ipSweepAlone.Status != checks.StatusFail ||
+		!strings.Contains(ipSweepAlone.Detail, "README.md or docs/architecture") {
+		t.Fatalf("sweep-prep(alone) expected protected_files WARN + intent_propagation FAIL, got checks=%+v", sweepAlone.Checks)
+	}
+
+	delivAlone, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+		AllowProtected: true,
+		SkipCI:         true,
+		HomeDir:        home,
+		DiskUsageFn:    cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(alone) failed: %v", err)
+	}
+	ipDelivAlone := cmFindCheck(t, delivAlone.Checks, "intent_propagation")
+	if delivAlone.OK ||
+		cmFindCheck(t, delivAlone.Checks, "protected_files").Status != checks.StatusWarn ||
+		ipDelivAlone.Status != checks.StatusFail ||
+		!strings.Contains(ipDelivAlone.Detail, "README.md or docs/architecture") {
+		t.Fatalf("check-delivery(alone) expected intent_propagation FAIL, got ok=%v checks=%+v", delivAlone.OK, delivAlone.Checks)
+	}
+
+	// 3. Propagate into docs/architecture/overview.md (without README.md yet) -> intent_propagation WARN (non-blocking)
+	//    across check-bar, sweep-prep, and check-delivery.
+	writeFixtureFile(t, repo, "docs/architecture/overview.md", "# Architecture\nUpdated architecture for ADR 001.\n")
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "propagate decision to docs/architecture")
+
+	barArch, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{AllowProtected: true, HomeDir: home})
+	if err != nil {
+		t.Fatalf("RunCheckBar(arch) failed: %v", err)
+	}
+	ipBarArch := cmFindCheck(t, barArch.Checks, "intent_propagation")
+	if !barArch.OK || ipBarArch.Status != checks.StatusWarn ||
+		!strings.Contains(ipBarArch.Detail, "docs/architecture updated") ||
+		!strings.Contains(ipBarArch.Detail, "README.md") {
+		t.Fatalf("check-bar(arch) expected intent_propagation WARN, got ok=%v check=%+v", barArch.OK, ipBarArch)
+	}
+
+	sweepArch, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+		AllowProtected: true,
+		IncludeSkills:  sweepprep.Bool(false),
+		HomeDir:        home,
+		DiskUsageFn:    cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(arch) failed: %v", err)
+	}
+	if ipSweepArch := cmFindCheck(t, sweepArch.Checks, "intent_propagation"); ipSweepArch.Status != checks.StatusWarn {
+		t.Fatalf("sweep-prep(arch) expected intent_propagation WARN, got %+v", ipSweepArch)
+	}
+
+	delivArch, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+		AllowProtected: true,
+		SkipCI:         true,
+		HomeDir:        home,
+		DiskUsageFn:    cmAmpleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(arch) failed: %v", err)
+	}
+	if !delivArch.OK || cmFindCheck(t, delivArch.Checks, "intent_propagation").Status != checks.StatusWarn {
+		t.Fatalf("check-delivery(arch) expected OK + intent_propagation WARN, got ok=%v checks=%+v", delivArch.OK, delivArch.Checks)
+	}
+
+	// 4. Also propagate into README.md -> intent_propagation PASS across check-bar, sweep-prep,
+	//    check-delivery, and doctor CLI JSON contracts.
+	writeFixtureFile(t, repo, "README.md", "# Team Service\nUpdated for ADR 001.\n")
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "propagate decision to README")
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"check-bar", []string{"check-bar", repo, "--allow-protected", "--home", home, "--json"}},
+		{"sweep-prep", []string{"sweep-prep", repo, "--allow-protected", "--no-skills", "--home", home, "--json"}},
+		{"check-delivery", []string{"check-delivery", repo, "--allow-protected", "--skip-ci", "--home", home, "--json"}},
+		{"doctor", []string{"doctor", repo, "--home", home, "--kit-root", kit, "--json"}},
+	} {
+		payload := cmRunJSONMap(t, "team "+tc.name, tc.args...)
+		if okVal, exists := payload["ok"]; exists && okVal != true {
+			t.Errorf("team %s expected ok=true, got payload=%+v", tc.name, payload)
+		}
+		if tc.name != "doctor" {
+			rawChecks, _ := payload["checks"].([]any)
+			foundIP := false
+			for _, rawC := range rawChecks {
+				if cm, ok := rawC.(map[string]any); ok && cm["name"] == "intent_propagation" {
+					foundIP = true
+					if cm["status"] != checks.StatusPass {
+						t.Errorf("team %s expected intent_propagation PASS, got %v", tc.name, cm)
+					}
+				}
+			}
+			if !foundIP {
+				t.Errorf("team %s missing intent_propagation check in %v", tc.name, rawChecks)
+			}
 		}
 	}
 }

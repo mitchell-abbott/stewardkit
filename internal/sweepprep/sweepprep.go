@@ -243,6 +243,17 @@ type TestRunResult struct {
 	Truncated     bool     `json:"truncated"`
 }
 
+// MarshalJSON serializes TestRunResult with SetEscapeHTML(false) and a
+// guaranteed non-nil Command slice (`[]`, never `null`).
+func (r TestRunResult) MarshalJSON() ([]byte, error) {
+	type testRunResultAlias TestRunResult
+	cp := r
+	if cp.Command == nil {
+		cp.Command = []string{}
+	}
+	return prescreens.MarshalJSONNoEscape(testRunResultAlias(cp))
+}
+
 // PreCommitPriorFindings summarizes the active findings ledger for pre-commit
 // fix-verification triage (`stewardkit sweep-prep --pre-commit`).
 type PreCommitPriorFindings struct {
@@ -382,6 +393,44 @@ type SweepPrepJSONPayload struct {
 	SimplifyScopePaths       *[]string                     `json:"simplify_scope_paths,omitempty"`
 	OwnerCheckinRequired     *bool                         `json:"owner_checkin_required,omitempty"`
 	SimplifyReport           *simplify.SimplifyReport      `json:"simplify_report,omitempty"`
+}
+
+// MarshalJSON serializes SweepPrepJSONPayload with SetEscapeHTML(false) and
+// guaranteed non-nil slices (`[]`, never `null`).
+func (p SweepPrepJSONPayload) MarshalJSON() ([]byte, error) {
+	type sweepPrepJSONPayloadAlias SweepPrepJSONPayload
+	cp := p
+	if cp.DirtyFiles == nil {
+		cp.DirtyFiles = []string{}
+	}
+	if cp.Checks == nil {
+		cp.Checks = []checks.CheckResult{}
+	}
+	if cp.ReviewableFiles == nil {
+		cp.ReviewableFiles = []ChangedFileJSON{}
+	}
+	if cp.ExemptFiles == nil {
+		cp.ExemptFiles = []ChangedFileJSON{}
+	}
+	if cp.SecurityTriggers == nil {
+		cp.SecurityTriggers = []skills.SecurityTrigger{}
+	}
+	if cp.PerformanceDomains == nil {
+		cp.PerformanceDomains = []string{}
+	}
+	if cp.PerformanceTriggers == nil {
+		cp.PerformanceTriggers = []skills.PerformanceTrigger{}
+	}
+	if cp.InteractionRefs == nil {
+		cp.InteractionRefs = []InteractionRef{}
+	}
+	if cp.PrescreenFindings == nil {
+		cp.PrescreenFindings = []prescreens.PrescreenFinding{}
+	}
+	if cp.SimplifyTriggers == nil {
+		cp.SimplifyTriggers = []string{}
+	}
+	return prescreens.MarshalJSONNoEscape(sweepPrepJSONPayloadAlias(cp))
 }
 
 // ToJSONPayload returns the exact JSON payload matching Python `stewardkit sweep-prep --json`,

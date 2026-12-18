@@ -8,6 +8,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 type installGlobalJSONPayload struct {
@@ -41,7 +42,7 @@ func (a *App) newInstallGlobalCommand() *cobra.Command {
 				return a.emitError("install-global", fmt.Errorf("cannot combine --all with --harnesses"), asJSON)
 			}
 			if mode != "auto" && mode != "symlink" && mode != "copy" {
-				return a.emitError("install-global", fmt.Errorf("mode must be 'auto', 'symlink', or 'copy' (got %q)", mode), asJSON)
+				return a.emitError("install-global", fmt.Errorf("mode must be 'auto', 'symlink', or 'copy' (got %q)", prescreens.RedactSecretsInText(mode)), asJSON)
 			}
 
 			var harnessesList []string

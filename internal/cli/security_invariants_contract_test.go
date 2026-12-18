@@ -1,16 +1,35 @@
 package cli_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/delivery"
+	"github.com/mitchell-abbott/stewardkit/internal/detect"
+	"github.com/mitchell-abbott/stewardkit/internal/doctor"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/nits"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/scaffoldci"
+	"github.com/mitchell-abbott/stewardkit/internal/simplify"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
+	"github.com/mitchell-abbott/stewardkit/internal/testparity"
 )
 
 func repoRootForContractTest(t *testing.T) string {
@@ -49,7 +68,16 @@ func collectNonTestGoFiles(t *testing.T, roots ...string) []string {
 			t.Fatalf("walk %s: %v", root, err)
 		}
 	}
+	sort.Strings(files)
 	return files
+}
+
+func relSlashPath(root, file string) string {
+	rel, err := filepath.Rel(root, file)
+	if err != nil {
+		return filepath.ToSlash(file)
+	}
+	return filepath.ToSlash(rel)
 }
 
 func evalConstStringExpr(expr ast.Expr) (string, bool) {
@@ -277,7 +305,8 @@ func isSafeDiagnosticArg(expr ast.Expr) bool {
 		}
 		lower := strings.ToLower(fnName)
 		if strings.HasPrefix(lower, "redact") ||
-			strings.HasPrefix(lower, "sanitize") {
+			strings.HasPrefix(lower, "sanitize") ||
+			fnName == "FormatGitErrDetail" {
 			return true
 		}
 		if strings.HasPrefix(lower, "truncate") || fnName == "PythonReprString" {
@@ -294,7 +323,7 @@ func isSafeDiagnosticArg(expr ast.Expr) bool {
 	}
 }
 
-func extractFormatCall(call *ast.CallExpr, inSkillsPkg bool) (fnLabel string, fmtIdx int, ok bool) {
+func extractFormatCall(call *ast.CallExpr) (fnLabel string, fmtIdx int, ok bool) {
 	switch fn := call.Fun.(type) {
 	case *ast.SelectorExpr:
 		pkgID, isIdent := fn.X.(*ast.Ident)
@@ -310,14 +339,12 @@ func extractFormatCall(call *ast.CallExpr, inSkillsPkg bool) (fnLabel string, fm
 			return "fmt.Fprintf", 1, true
 		}
 	case *ast.Ident:
-		if !inSkillsPkg {
-			return "", 0, false
+		name := fn.Name
+		if strings.HasPrefix(name, "new") && strings.HasSuffix(name, "Error") && len(call.Args) >= 1 {
+			return name, 0, true
 		}
-		switch fn.Name {
-		case "newSkillsError":
-			return "newSkillsError", 0, true
-		case "wrapSkillsError":
-			return "wrapSkillsError", 1, true
+		if strings.HasPrefix(name, "wrap") && strings.HasSuffix(name, "Error") && len(call.Args) >= 2 {
+			return name, 1, true
 		}
 	}
 	return "", 0, false
@@ -421,7 +448,7 @@ func hasConfigStructParam(params *ast.FieldList, configStructs map[string]bool) 
 	return false
 }
 
-func bodyCallsConfigLoader(body *ast.BlockStmt) bool {
+func bodyCallsConfigLoader(body *ast.BlockStmt, funcBodies map[string]*ast.BlockStmt, visited map[string]bool) bool {
 	if body == nil {
 		return false
 	}
@@ -434,12 +461,209 @@ func bodyCallsConfigLoader(body *ast.BlockStmt) bool {
 		if !ok {
 			return true
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
+		switch fn := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			if pkgID, ok := fn.X.(*ast.Ident); ok && pkgID.Name == "config" &&
+				(fn.Sel.Name == "Load" || fn.Sel.Name == "ResolveWithSources") {
+				found = true
+				return false
+			}
+		case *ast.Ident:
+			if !ast.IsExported(fn.Name) && funcBodies != nil && !visited[fn.Name] {
+				if helperBody, ok := funcBodies[fn.Name]; ok {
+					visited[fn.Name] = true
+					if bodyCallsConfigLoader(helperBody, funcBodies, visited) {
+						found = true
+						return false
+					}
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// importAliasMap returns local identifier -> import path for a parsed Go file.
+func importAliasMap(parsed *ast.File) map[string]string {
+	m := make(map[string]string, len(parsed.Imports))
+	for _, imp := range parsed.Imports {
+		pathVal, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		var alias string
+		if imp.Name != nil {
+			alias = imp.Name.Name
+		} else {
+			parts := strings.Split(pathVal, "/")
+			alias = parts[len(parts)-1]
+		}
+		if alias != "" && alias != "_" && alias != "." {
+			m[alias] = pathVal
+		}
+	}
+	return m
+}
+
+// isSubprocessStderrSanitizer reports whether fnName is one of the canonical
+// subprocess stderr redaction/sanitization helpers or a verified same-package
+// wrapper that invokes one of them.
+func isSubprocessStderrSanitizer(fnName string, verifiedLocalWrappers map[string]bool) bool {
+	switch fnName {
+	case "FormatGitErrDetail",
+		"SanitizeSubprocessErrorText",
+		"SanitizeGitErrText",
+		"RedactSecretsInText":
+		return true
+	}
+	return verifiedLocalWrappers[fnName]
+}
+
+func exprContainsSubprocessStderr(expr ast.Expr, tainted map[string]bool) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.SelectorExpr:
+			if x.Sel.Name == "Stderr" {
+				// Ignore os.Stderr, a.Stderr, app.Stderr, cmd.Stderr.
+				if id, ok := x.X.(*ast.Ident); ok {
+					switch id.Name {
+					case "os", "a", "app", "cmd":
+						return false
+					}
+				}
+				found = true
+				return false
+			}
+		case *ast.Ident:
+			if tainted[x.Name] {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func exprIsWrappedByStderrSanitizer(expr ast.Expr, verifiedLocalWrappers map[string]bool) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return exprIsWrappedByStderrSanitizer(e.X, verifiedLocalWrappers)
+	case *ast.CallExpr:
+		var fnName string
+		switch fn := e.Fun.(type) {
+		case *ast.Ident:
+			fnName = fn.Name
+		case *ast.SelectorExpr:
+			fnName = fn.Sel.Name
+		}
+		return isSubprocessStderrSanitizer(fnName, verifiedLocalWrappers)
+	default:
+		return false
+	}
+}
+
+func exprHasUnredactedStderr(expr ast.Expr, tainted map[string]bool, verifiedLocalWrappers map[string]bool) bool {
+	if expr == nil {
+		return false
+	}
+	if exprIsWrappedByStderrSanitizer(expr, verifiedLocalWrappers) {
+		return false
+	}
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return exprHasUnredactedStderr(e.X, tainted, verifiedLocalWrappers)
+	case *ast.SelectorExpr:
+		if e.Sel.Name == "Stderr" {
+			if id, ok := e.X.(*ast.Ident); ok {
+				switch id.Name {
+				case "os", "a", "app", "cmd":
+					return false
+				}
+			}
 			return true
 		}
-		pkgID, ok := sel.X.(*ast.Ident)
-		if ok && pkgID.Name == "config" && (sel.Sel.Name == "Load" || sel.Sel.Name == "ResolveWithSources") {
+		return exprHasUnredactedStderr(e.X, tainted, verifiedLocalWrappers)
+	case *ast.Ident:
+		return tainted[e.Name]
+	case *ast.CallExpr:
+		for _, arg := range e.Args {
+			if exprHasUnredactedStderr(arg, tainted, verifiedLocalWrappers) {
+				return true
+			}
+		}
+		return false
+	case *ast.BinaryExpr:
+		return exprHasUnredactedStderr(e.X, tainted, verifiedLocalWrappers) ||
+			exprHasUnredactedStderr(e.Y, tainted, verifiedLocalWrappers)
+	case *ast.SliceExpr:
+		return exprHasUnredactedStderr(e.X, tainted, verifiedLocalWrappers)
+	default:
+		return false
+	}
+}
+
+func isErrorBuilderCall(call *ast.CallExpr) (string, bool) {
+	switch fn := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		pkgID, ok := fn.X.(*ast.Ident)
+		if !ok {
+			return "", false
+		}
+		if pkgID.Name == "fmt" && (fn.Sel.Name == "Errorf" || fn.Sel.Name == "Sprintf" || fn.Sel.Name == "Fprintf") {
+			return "fmt." + fn.Sel.Name, true
+		}
+		if pkgID.Name == "errors" && fn.Sel.Name == "New" {
+			return "errors.New", true
+		}
+	case *ast.Ident:
+		name := fn.Name
+		if (strings.HasPrefix(name, "new") || strings.HasPrefix(name, "wrap")) &&
+			(strings.HasSuffix(name, "Error") || strings.HasSuffix(name, "Err")) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func isWindowsOSGuard(cond ast.Expr) bool {
+	if cond == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(cond, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		be, ok := n.(*ast.BinaryExpr)
+		if !ok || be.Op != token.EQL {
+			return true
+		}
+		checkPair := func(lhs, rhs ast.Expr) bool {
+			lit, ok := evalConstStringExpr(rhs)
+			if !ok || lit != "windows" {
+				return false
+			}
+			switch x := lhs.(type) {
+			case *ast.SelectorExpr:
+				if id, ok := x.X.(*ast.Ident); ok && id.Name == "runtime" && x.Sel.Name == "GOOS" {
+					return true
+				}
+			case *ast.Ident:
+				lower := strings.ToLower(x.Name)
+				return lower == "goos" || lower == "platform" || lower == "osname"
+			}
+			return false
+		}
+		if checkPair(be.X, be.Y) || checkPair(be.Y, be.X) {
 			found = true
 			return false
 		}
@@ -448,9 +672,114 @@ func bodyCallsConfigLoader(body *ast.BlockStmt) bool {
 	return found
 }
 
+// collectNonPointerSliceJSONFields returns the JSON field names of all
+// non-pointer slice fields (without `omitempty`) on a struct type, flattening
+// embedded anonymous structs.
+func collectNonPointerSliceJSONFields(t reflect.Type) []string {
+	var fields []string
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return nil
+	}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		parts := strings.Split(tag, ",")
+		jsonName := parts[0]
+		omitEmpty := false
+		for _, opt := range parts[1:] {
+			if opt == "omitempty" {
+				omitEmpty = true
+			}
+		}
+		if f.Anonymous && jsonName == "" {
+			fields = append(fields, collectNonPointerSliceJSONFields(f.Type)...)
+			continue
+		}
+		if f.Type.Kind() == reflect.Slice && !omitEmpty {
+			if jsonName == "" {
+				jsonName = f.Name
+			}
+			fields = append(fields, jsonName)
+		}
+	}
+	return fields
+}
+
+// populateHTMLSensitiveStrings recursively returns a copy of v with all
+// exported string fields and []string fields populated with "<script>&>" so
+// JSON marshaling can be verified for SetEscapeHTML(false).
+func populateHTMLSensitiveStrings(v reflect.Value, payload string, depth int) {
+	if depth > 4 || !v.IsValid() || !v.CanSet() {
+		return
+	}
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString(payload)
+	case reflect.Struct:
+		t := v.Type()
+		for i := 0; i < v.NumField(); i++ {
+			sf := t.Field(i)
+			if !sf.IsExported() || sf.Tag.Get("json") == "-" {
+				continue
+			}
+			populateHTMLSensitiveStrings(v.Field(i), payload, depth+1)
+		}
+	case reflect.Slice:
+		elemType := v.Type().Elem()
+		if elemType.Kind() == reflect.String {
+			s := reflect.MakeSlice(v.Type(), 1, 1)
+			s.Index(0).SetString(payload)
+			v.Set(s)
+		} else if elemType.Kind() == reflect.Struct {
+			s := reflect.MakeSlice(v.Type(), 1, 1)
+			populateHTMLSensitiveStrings(s.Index(0), payload, depth+1)
+			v.Set(s)
+		}
+	case reflect.Map:
+		if v.Type().Key().Kind() == reflect.String && v.Type().Elem().Kind() == reflect.String {
+			m := reflect.MakeMap(v.Type())
+			m.SetMapIndex(reflect.ValueOf("k<script>&>"), reflect.ValueOf(payload))
+			v.Set(m)
+		}
+	case reflect.Pointer:
+		if v.Type().Elem().Kind() == reflect.String {
+			p := reflect.New(v.Type().Elem())
+			p.Elem().SetString(payload)
+			v.Set(p)
+		}
+	}
+}
+
+func isPlusOneExpr(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return isPlusOneExpr(e.X)
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return false
+		}
+		isOne := func(x ast.Expr) bool {
+			bl, ok := x.(*ast.BasicLit)
+			return ok && bl.Kind == token.INT && bl.Value == "1"
+		}
+		return isOne(e.Y) || isOne(e.X)
+	default:
+		return false
+	}
+}
+
 // TestSecurityAndGitInvariantsContract enforces compile-time / AST security
-// and git hygiene invariants across internal/ and tools/ so regressions fail
-// immediately in CI without relying on prose review checklists.
+// and git hygiene invariants across cmd/, internal/, and tools/ so regressions
+// fail immediately in CI without relying on prose review checklists.
 func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	t.Parallel()
 	root := repoRootForContractTest(t)
@@ -561,32 +890,471 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 		}
 	})
 
-	t.Run("NoUnredactedPercentQInDiagnostics", func(t *testing.T) {
-		pkgDirs := []struct {
-			dir         string
-			inSkillsPkg bool
-		}{
-			{dir: filepath.Join(root, "internal", "checkbar"), inSkillsPkg: false},
-			{dir: filepath.Join(root, "internal", "delivery"), inSkillsPkg: false},
-			{dir: filepath.Join(root, "internal", "sweepprep"), inSkillsPkg: false},
-			{dir: filepath.Join(root, "internal", "skills"), inSkillsPkg: true},
+	// AST-01: Subprocess stderr must never be interpolated into error builders
+	// without FormatGitErrDetail, SanitizeSubprocessErrorText, SanitizeGitErrText,
+	// or RedactSecretsInText.
+	t.Run("NoUnredactedSubprocessStderr", func(t *testing.T) {
+		files := collectNonTestGoFiles(t,
+			filepath.Join(root, "cmd"),
+			filepath.Join(root, "internal"),
+			filepath.Join(root, "tools"),
+		)
+		if len(files) == 0 {
+			t.Fatal("no Go source files found under cmd/, internal/, tools/")
+		}
+		// Group files by directory so we can verify package-local sanitizer wrappers.
+		dirFiles := make(map[string][]string)
+		for _, f := range files {
+			dir := filepath.Dir(f)
+			dirFiles[dir] = append(dirFiles[dir], f)
+		}
+		for _, group := range dirFiles {
+			fset := token.NewFileSet()
+			parsedFiles := make([]*ast.File, 0, len(group))
+			for _, file := range group {
+				parsed, err := parser.ParseFile(fset, file, nil, 0)
+				if err != nil {
+					t.Fatalf("parse %s: %v", file, err)
+				}
+				parsedFiles = append(parsedFiles, parsed)
+			}
+			// Identify same-package wrappers whose bodies call one of the 4 canonical
+			// sanitizers (e.g. wrapGitErr, wrapLsTreeError, compactErrorText).
+			verifiedLocalWrappers := make(map[string]bool)
+			for _, parsed := range parsedFiles {
+				for _, decl := range parsed.Decls {
+					fn, ok := decl.(*ast.FuncDecl)
+					if !ok || fn.Recv != nil || fn.Body == nil {
+						continue
+					}
+					callsCanonical := false
+					ast.Inspect(fn.Body, func(n ast.Node) bool {
+						if callsCanonical {
+							return false
+						}
+						call, ok := n.(*ast.CallExpr)
+						if !ok {
+							return true
+						}
+						var name string
+						switch x := call.Fun.(type) {
+						case *ast.Ident:
+							name = x.Name
+						case *ast.SelectorExpr:
+							name = x.Sel.Name
+						}
+						if isSubprocessStderrSanitizer(name, nil) {
+							callsCanonical = true
+							return false
+						}
+						return true
+					})
+					if callsCanonical {
+						verifiedLocalWrappers[fn.Name.Name] = true
+					}
+				}
+			}
+
+			for _, parsed := range parsedFiles {
+				for _, decl := range parsed.Decls {
+					fn, ok := decl.(*ast.FuncDecl)
+					if !ok || fn.Body == nil {
+						continue
+					}
+					// Skip the sanitizer implementations themselves.
+					if isSubprocessStderrSanitizer(fn.Name.Name, nil) {
+						continue
+					}
+					tainted := make(map[string]bool)
+					ast.Inspect(fn.Body, func(n ast.Node) bool {
+						switch stmt := n.(type) {
+						case *ast.AssignStmt:
+							if stmt.Tok == token.DEFINE || stmt.Tok == token.ASSIGN {
+								for i, lhs := range stmt.Lhs {
+									id, ok := lhs.(*ast.Ident)
+									if !ok || i >= len(stmt.Rhs) {
+										continue
+									}
+									rhs := stmt.Rhs[i]
+									if exprHasUnredactedStderr(rhs, tainted, verifiedLocalWrappers) {
+										tainted[id.Name] = true
+									} else if exprIsWrappedByStderrSanitizer(rhs, verifiedLocalWrappers) {
+										delete(tainted, id.Name)
+									}
+								}
+							}
+						case *ast.CallExpr:
+							builderName, ok := isErrorBuilderCall(stmt)
+							if !ok {
+								return true
+							}
+							// Verified local wrappers like wrapGitErr/wrapLsTreeError sanitize
+							// their stderr parameter internally.
+							if verifiedLocalWrappers[builderName] {
+								return false
+							}
+							for argIdx, arg := range stmt.Args {
+								if exprHasUnredactedStderr(arg, tainted, verifiedLocalWrappers) {
+									pos := fset.Position(stmt.Pos())
+									t.Errorf(
+										"%s:%d: %s arg #%d passes unredacted subprocess stderr; wrap with FormatGitErrDetail, SanitizeSubprocessErrorText, SanitizeGitErrText, or RedactSecretsInText",
+										relSlashPath(root, pos.Filename),
+										pos.Line,
+										builderName,
+										argIdx+1,
+									)
+								}
+							}
+						}
+						return true
+					})
+				}
+			}
+		}
+	})
+
+	// AST-02a: Ban json.Marshal / json.MarshalIndent in internal/ and tools/,
+	// and require SetEscapeHTML(false) on every json.NewEncoder call.
+	t.Run("NoRawJSONMarshalOrEscapingEncoder", func(t *testing.T) {
+		files := collectNonTestGoFiles(t,
+			filepath.Join(root, "internal"),
+			filepath.Join(root, "tools"),
+		)
+		if len(files) == 0 {
+			t.Fatal("no Go source files found under internal/ and tools/")
 		}
 		fset := token.NewFileSet()
-		totalFiles := 0
-		for _, pkg := range pkgDirs {
-			files := collectNonTestGoFiles(t, pkg.dir)
-			totalFiles += len(files)
+		for _, file := range files {
+			parsed, err := parser.ParseFile(fset, file, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", file, err)
+			}
+			imports := importAliasMap(parsed)
+			jsonAliases := make(map[string]bool)
+			for alias, pathVal := range imports {
+				if pathVal == "encoding/json" {
+					jsonAliases[alias] = true
+				}
+			}
+			if len(jsonAliases) == 0 {
+				continue
+			}
+
+			for _, decl := range parsed.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				var encoderCalls []*ast.CallExpr
+				hasSetEscapeHTMLFalse := false
+
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					if pkgID, isIdent := sel.X.(*ast.Ident); isIdent && jsonAliases[pkgID.Name] {
+						switch sel.Sel.Name {
+						case "Marshal", "MarshalIndent":
+							pos := fset.Position(call.Pos())
+							t.Errorf(
+								"%s:%d: raw %s.%s call is forbidden in internal/ and tools/; use prescreens.MarshalJSONNoEscape or json.NewEncoder with SetEscapeHTML(false)",
+								relSlashPath(root, pos.Filename),
+								pos.Line,
+								pkgID.Name,
+								sel.Sel.Name,
+							)
+						case "NewEncoder":
+							encoderCalls = append(encoderCalls, call)
+						}
+					}
+					if sel.Sel.Name == "SetEscapeHTML" && len(call.Args) == 1 {
+						if id, ok := call.Args[0].(*ast.Ident); ok && id.Name == "false" {
+							hasSetEscapeHTMLFalse = true
+						}
+					}
+					return true
+				})
+
+				if len(encoderCalls) > 0 && !hasSetEscapeHTMLFalse {
+					pos := fset.Position(encoderCalls[0].Pos())
+					t.Errorf(
+						"%s:%d: json.NewEncoder in %s does not call SetEscapeHTML(false)",
+						relSlashPath(root, pos.Filename),
+						pos.Line,
+						fn.Name.Name,
+					)
+				}
+			}
+		}
+	})
+
+	// AST-02b: Reflection/table contract test marshaling zero-value and
+	// `<script>&>`-populated instances of every exported JSON *Report, *Payload,
+	// *Result, and MarshalJSON struct across internal/.
+	t.Run("AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape", func(t *testing.T) {
+		type jsonContractCase struct {
+			name string
+			zero any
+		}
+		cases := []jsonContractCase{
+			// checkbar
+			{"checkbar.FigureViolation", checkbar.FigureViolation{}},
+			{"checkbar.SpecialistGeneratedAtViolation", checkbar.SpecialistGeneratedAtViolation{}},
+			{"checkbar.RepoSpecialistFreshnessViolation", checkbar.RepoSpecialistFreshnessViolation{}},
+			{"checkbar.CheckBarReport", checkbar.CheckBarReport{}},
+			// checks
+			{"checks.CheckResult", checks.CheckResult{}},
+			// delivery
+			{"delivery.DeliveryCheckReport", delivery.DeliveryCheckReport{}},
+			{"delivery.DeliveryJSONPayload", delivery.DeliveryJSONPayload{}},
+			{"delivery.CleanupItem", delivery.CleanupItem{}},
+			{"delivery.CleanupReport", delivery.CleanupReport{}},
+			{"delivery.CleanupJSONPayload", delivery.CleanupJSONPayload{}},
+			// detect
+			{"detect.Report", detect.Report{}},
+			{"detect.JSONPayload", detect.JSONPayload{}},
+			// doctor
+			{"doctor.DoctorReport", doctor.DoctorReport{}},
+			{"doctor.DoctorJSONPayload", doctor.DoctorJSONPayload{}},
+			// findings
+			{"findings.FindingItem", findings.FindingItem{}},
+			{"findings.FindingsListResult", findings.FindingsListResult{}},
+			{"findings.FindingsActionResult", findings.FindingsActionResult{}},
+			// installer
+			{"installer.FileSyncResult", installer.FileSyncResult{}},
+			// nits
+			{"nits.NitListItem", nits.NitListItem{}},
+			{"nits.CategoryCount", nits.CategoryCount{}},
+			{"nits.NitsListResult", nits.NitsListResult{}},
+			{"nits.SyncGitHubResult", nits.SyncGitHubResult{}},
+			{"nits.NitsFile", nits.NitsFile{}},
+			{"nits.NitCounts", nits.NitCounts{}},
+			{"nits.AddNitResult", nits.AddNitResult{}},
+			{"nits.ArchiveResult", nits.ArchiveResult{}},
+			// prescreens
+			{"prescreens.PrescreenFinding", prescreens.PrescreenFinding{}},
+			{"prescreens.PrescreenReport", prescreens.PrescreenReport{}},
+			{"prescreens.CloneOccurrence", prescreens.CloneOccurrence{}},
+			{"prescreens.CloneCluster", prescreens.CloneCluster{}},
+			// scaffoldci
+			{"scaffoldci.Report", scaffoldci.Report{}},
+			// simplify
+			{"simplify.ComplexityHotspot", simplify.ComplexityHotspot{}},
+			{"simplify.UnusedHelperCandidate", simplify.UnusedHelperCandidate{}},
+			{"simplify.RedundancyPattern", simplify.RedundancyPattern{}},
+			{"simplify.SimplifyReport", simplify.SimplifyReport{}},
+			// skills
+			{"skills.DiscoveredSkill", skills.DiscoveredSkill{}},
+			{"skills.TailoredSkillBinding", skills.TailoredSkillBinding{}},
+			{"skills.TailorRequiredDomain", skills.TailorRequiredDomain{}},
+			{"skills.SkillMatchJSON", skills.SkillMatchJSON{}},
+			{"skills.DomainSkillMatchJSON", skills.DomainSkillMatchJSON{}},
+			{"skills.DiffSkillRoutingJSON", skills.DiffSkillRoutingJSON{}},
+			{"skills.ListJSONPayload", skills.ListJSONPayload{}},
+			{"skills.MatchJSONPayload", skills.MatchJSONPayload{}},
+			{"skills.DiffMatchJSONPayload", skills.DiffMatchJSONPayload{}},
+			{"skills.SecurityTrigger", skills.SecurityTrigger{}},
+			{"skills.PerformanceTrigger", skills.PerformanceTrigger{}},
+			{"skills.DomainBlueprint", skills.DomainBlueprint{}},
+			{"skills.TailorFingerprint", skills.TailorFingerprint{}},
+			{"skills.ManifestSummary", skills.ManifestSummary{}},
+			{"skills.RepoPolicyCues", skills.RepoPolicyCues{}},
+			{"skills.RepoContextPacket", skills.RepoContextPacket{}},
+			{"skills.SyncMetadataResult", skills.SyncMetadataResult{}},
+			{"skills.BatchValidationEntry", skills.BatchValidationEntry{}},
+			{"skills.BatchValidationReport", skills.BatchValidationReport{}},
+			{"skills.TailoredSkillMeta", skills.TailoredSkillMeta{}},
+			{"skills.TailoredSkillRecord", skills.TailoredSkillRecord{}},
+			{"skills.TailoredSkillValidationRecord", skills.TailoredSkillValidationRecord{}},
+			{"skills.TailorCacheCleanResult", skills.TailorCacheCleanResult{}},
+			{"skills.PromoteAction", skills.PromoteAction{}},
+			{"skills.PromoteTailoredResult", skills.PromoteTailoredResult{}},
+			{"skills.ValidationIssue", skills.ValidationIssue{}},
+			{"skills.TailoredValidationResult", skills.TailoredValidationResult{}},
+			// sweepprep
+			{"sweepprep.TestRunResult", sweepprep.TestRunResult{}},
+			{"sweepprep.SweepPrepJSONPayload", sweepprep.SweepPrepJSONPayload{}},
+			{"sweepprep.BaselineSweepJSONPayload", sweepprep.BaselineSweepJSONPayload{}},
+			// testparity
+			{"testparity.TestParityReport", testparity.TestParityReport{}},
+		}
+
+		// Cross-check via AST that every exported JSON-tagged *Report/*Payload/*Result
+		// or MarshalJSON struct in the 14 internal packages is covered in cases.
+		covered := make(map[string]bool, len(cases))
+		for _, tc := range cases {
+			covered[tc.name] = true
+		}
+		targetPkgs := []string{
+			"checkbar", "config", "delivery", "detect", "doctor",
+			"findings", "installer", "nits", "prescreens", "scaffoldci",
+			"simplify", "skills", "sweepprep", "testparity",
+		}
+		fset := token.NewFileSet()
+		for _, pkgName := range targetPkgs {
+			files := collectNonTestGoFiles(t, filepath.Join(root, "internal", pkgName))
 			for _, file := range files {
 				parsed, err := parser.ParseFile(fset, file, nil, 0)
 				if err != nil {
 					t.Fatalf("parse %s: %v", file, err)
 				}
-				ast.Inspect(parsed, func(n ast.Node) bool {
+				for _, decl := range parsed.Decls {
+					switch d := decl.(type) {
+					case *ast.GenDecl:
+						if d.Tok != token.TYPE {
+							continue
+						}
+						for _, spec := range d.Specs {
+							ts, ok := spec.(*ast.TypeSpec)
+							if !ok || !ast.IsExported(ts.Name.Name) {
+								continue
+							}
+							st, ok := ts.Type.(*ast.StructType)
+							if !ok || st.Fields == nil {
+								continue
+							}
+							name := ts.Name.Name
+							if !strings.HasSuffix(name, "Report") &&
+								!strings.HasSuffix(name, "Payload") &&
+								!strings.HasSuffix(name, "Result") {
+								continue
+							}
+							hasJSONTag := false
+							for _, field := range st.Fields.List {
+								if field.Tag != nil && strings.Contains(field.Tag.Value, `json:"`) {
+									hasJSONTag = true
+									break
+								}
+							}
+							if !hasJSONTag {
+								continue
+							}
+							key := pkgName + "." + name
+							if !covered[key] {
+								pos := fset.Position(ts.Pos())
+								t.Errorf("%s:%d: exported JSON struct %s is missing from AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape contract table", relSlashPath(root, pos.Filename), pos.Line, key)
+							}
+						}
+					case *ast.FuncDecl:
+						if d.Recv == nil || len(d.Recv.List) == 0 || d.Name.Name != "MarshalJSON" {
+							continue
+						}
+						recvType := d.Recv.List[0].Type
+						if star, ok := recvType.(*ast.StarExpr); ok {
+							recvType = star.X
+						}
+						if id, ok := recvType.(*ast.Ident); ok && ast.IsExported(id.Name) {
+							key := pkgName + "." + id.Name
+							if !covered[key] {
+								pos := fset.Position(d.Pos())
+								t.Errorf("%s:%d: exported MarshalJSON struct %s is missing from AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape contract table", relSlashPath(root, pos.Filename), pos.Line, key)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		const htmlPayload = "<script>&>"
+		for _, tc := range cases {
+			tc := tc
+			// 1. Zero-value marshaling via direct json.Marshal (which invokes MarshalJSON
+			// when present) must not emit null for non-pointer slice fields without omitempty.
+			rawZero, err := json.Marshal(tc.zero)
+			if err != nil {
+				t.Errorf("%s: json.Marshal(zero) failed: %v", tc.name, err)
+				continue
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(rawZero, &decoded); err != nil {
+				t.Errorf("%s: json.Unmarshal(zero) failed: %v (raw=%s)", tc.name, err, string(rawZero))
+				continue
+			}
+			sliceFields := collectNonPointerSliceJSONFields(reflect.TypeOf(tc.zero))
+			for _, fieldName := range sliceFields {
+				val, exists := decoded[fieldName]
+				if !exists {
+					continue
+				}
+				if val == nil {
+					t.Errorf("%s: zero-value JSON marshaling emitted null for non-pointer slice field %q (raw=%s)", tc.name, fieldName, string(rawZero))
+				}
+			}
+
+			// 2. Populated `<script>&>` marshaling must emit zero HTML-escaped sequences
+			// (\u003c, \u003e, \u0026) via MarshalJSON / non-escaping encoder.
+			ptr := reflect.New(reflect.TypeOf(tc.zero))
+			populateHTMLSensitiveStrings(ptr.Elem(), htmlPayload, 0)
+			populated := ptr.Elem().Interface()
+
+			var rawPop []byte
+			if m, isMarshaler := populated.(json.Marshaler); isMarshaler {
+				// Call MarshalJSON directly so Go's json.Marshal wrapper does not
+				// re-compact with escapeHTML=true over MarshalJSON's output.
+				rawPop, err = m.MarshalJSON()
+			} else {
+				var buf bytes.Buffer
+				enc := json.NewEncoder(&buf)
+				enc.SetEscapeHTML(false)
+				err = enc.Encode(populated)
+				rawPop = bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+			}
+			if err != nil {
+				t.Errorf("%s: marshal(populated) failed: %v", tc.name, err)
+				continue
+			}
+			out := string(rawPop)
+			for _, esc := range []string{`\u003c`, `\u003e`, `\u0026`} {
+				if strings.Contains(out, esc) {
+					t.Errorf("%s: marshaling `<script>&>` HTML-escaped output (%s found in %s); ensure MarshalJSON uses SetEscapeHTML(false)", tc.name, esc, out)
+					break
+				}
+			}
+		}
+	})
+
+	// AST-03a: Broadened NoUnredactedPercentQInDiagnostics across ALL internal/ packages.
+	t.Run("NoUnredactedPercentQInDiagnostics", func(t *testing.T) {
+		// Minimal explicit allowlist ONLY for proven non-secret constants/enums/delimiters
+		// in low-level packages below prescreens.
+		allowedSafePercentQ := map[string]bool{
+			"internal/fsutil/safe_out.go:WriteFileSafelyForRepo":               true, // lastSeg is proven "." or ".."
+			"internal/testparsers/doc_readers.go:StripCommentsPreservingLines": true, // internal comment_style enum
+			"internal/testparsers/doc_readers.go:CheckFileForDocReaders":       true, // internal language enum
+			"internal/testparsers/doc_readers.go:MakeLexerDocReaderChecker":    true, // internal language enum
+			"internal/testparsers/registry.go:makeLexerDocReaderSourceChecker": true, // internal language enum
+			"internal/testparsers/terraform.go:tfDiscoverJSON":                 true, // single json.Delim rune
+		}
+
+		internalDir := filepath.Join(root, "internal")
+		files := collectNonTestGoFiles(t, internalDir)
+		if len(files) == 0 {
+			t.Fatal("no Go source files found under internal/")
+		}
+		fset := token.NewFileSet()
+		for _, file := range files {
+			parsed, err := parser.ParseFile(fset, file, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", file, err)
+			}
+			relFile := relSlashPath(root, file)
+			for _, decl := range parsed.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				fnKey := relFile + ":" + fn.Name.Name
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					call, ok := n.(*ast.CallExpr)
 					if !ok || len(call.Args) < 1 {
 						return true
 					}
-					fnLabel, fmtIdx, matched := extractFormatCall(call, pkg.inSkillsPkg)
+					fnLabel, fmtIdx, matched := extractFormatCall(call)
 					if !matched || fmtIdx >= len(call.Args) {
 						return true
 					}
@@ -604,11 +1372,15 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 							continue
 						}
 						if !isSafeDiagnosticArg(fmtArgs[idx]) {
+							if allowedSafePercentQ[fnKey] {
+								continue
+							}
 							pos := fset.Position(call.Pos())
 							t.Errorf(
-								"%s:%d: %s with %%q uses unredacted argument #%d; wrap with Redact*/Sanitize* (or Truncate*/PythonReprString of a redacted arg) or use a safe*/redacted*/sanitized* identifier",
-								pos.Filename,
+								"%s:%d (%s): %s with %%q uses unredacted argument #%d; wrap with Redact*/Sanitize* (or Truncate*/PythonReprString of a redacted arg) or use a safe*/redacted*/sanitized* identifier",
+								relFile,
 								pos.Line,
+								fn.Name.Name,
 								fnLabel,
 								idx+1,
 							)
@@ -618,18 +1390,35 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 				})
 			}
 		}
-		if totalFiles == 0 {
-			t.Fatal("no Go source files found in checkbar/delivery/sweepprep/skills")
-		}
 	})
 
+	// AST-03b: Broadened ExportedConfigGatesEnforceModeExcluded across
+	// checkbar, delivery, sweepprep, skills, findings, nits, doctor, simplify.
 	t.Run("ExportedConfigGatesEnforceModeExcluded", func(t *testing.T) {
 		pkgDirs := []string{
 			filepath.Join(root, "internal", "checkbar"),
 			filepath.Join(root, "internal", "delivery"),
 			filepath.Join(root, "internal", "sweepprep"),
 			filepath.Join(root, "internal", "skills"),
+			filepath.Join(root, "internal", "findings"),
+			filepath.Join(root, "internal", "nits"),
+			filepath.Join(root, "internal", "doctor"),
+			filepath.Join(root, "internal", "simplify"),
 		}
+		prefixes := []string{
+			"Check", "Run", "Prepare", "Sync", "Validate", "Inspect",
+			"Record", "Drop", "Complete", "Archive", "List", "Add",
+			"Promote", "Prune", "Clear", "Render", "Analyze", "Match",
+		}
+		hasGatePrefix := func(name string) bool {
+			for _, p := range prefixes {
+				if strings.HasPrefix(name, p) {
+					return true
+				}
+			}
+			return false
+		}
+
 		checkedFuncs := 0
 		for _, dir := range pkgDirs {
 			files := collectNonTestGoFiles(t, dir)
@@ -653,21 +1442,21 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 						continue
 					}
 					funcBodies[fn.Name.Name] = fn.Body
-					if !ast.IsExported(fn.Name.Name) {
+				}
+			}
+
+			for _, parsed := range parsedFiles {
+				for _, decl := range parsed.Decls {
+					fn, ok := decl.(*ast.FuncDecl)
+					if !ok || fn.Recv != nil || fn.Body == nil {
 						continue
 					}
-					name := fn.Name.Name
-					if !strings.HasPrefix(name, "Check") &&
-						!strings.HasPrefix(name, "Run") &&
-						!strings.HasPrefix(name, "Prepare") &&
-						!strings.HasPrefix(name, "Sync") &&
-						!strings.HasPrefix(name, "Validate") &&
-						!strings.HasPrefix(name, "Inspect") {
+					if !ast.IsExported(fn.Name.Name) || !hasGatePrefix(fn.Name.Name) {
 						continue
 					}
 					if hasConfigPtrParam(fn.Type.Params) ||
 						hasConfigStructParam(fn.Type.Params, configStructs) ||
-						bodyCallsConfigLoader(fn.Body) {
+						bodyCallsConfigLoader(fn.Body, funcBodies, map[string]bool{fn.Name.Name: true}) {
 						exportedGates = append(exportedGates, fn)
 					}
 				}
@@ -695,7 +1484,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 							return false
 						}
 					case *ast.CallExpr:
-						if id, ok := x.Fun.(*ast.Ident); ok && !ast.IsExported(id.Name) {
+						if id, ok := x.Fun.(*ast.Ident); ok {
 							if helperBody, exists := funcBodies[id.Name]; exists && !visited[id.Name] {
 								visited[id.Name] = true
 								if enforcesModeExcluded(helperBody, visited) {
@@ -714,9 +1503,10 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 				checkedFuncs++
 				if !enforcesModeExcluded(fn.Body, map[string]bool{fn.Name.Name: true}) {
 					pos := fset.Position(fn.Pos())
+					rel := relSlashPath(root, pos.Filename)
 					t.Errorf(
 						"%s:%d: exported config gate %s does not enforce config.ModeExcluded (zero-footprint exclusion contract)",
-						pos.Filename,
+						rel,
 						pos.Line,
 						fn.Name.Name,
 					)
@@ -728,14 +1518,26 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 		}
 	})
 
-	t.Run("NoUnconditionalBackslashReplaceInCheckbarPathMatchers", func(t *testing.T) {
+	// AST-04: Broadened POSIX Backslash Preservation across checkbar, delivery,
+	// simplify, sweepprep, and skills.
+	t.Run("NoUnconditionalBackslashReplaceInPathMatchers", func(t *testing.T) {
+		// Explicitly allowlisted config-normalization helpers ONLY (never git/FS path matchers).
 		allowedNormalizers := map[string]bool{
-			"normalizeRepoRelDir":    true,
-			"normalizeProtectedPath": true,
+			"internal/checkbar/checkbar.go:normalizeRepoRelDir":    true,
+			"internal/checkbar/checkbar.go:normalizeProtectedPath": true,
+			"internal/sweepprep/baseline.go:compileIgnoreGlobs":    true,
+			"internal/skills/tailor_store.go:loadPromotionSource":  true,
 		}
-		files := collectNonTestGoFiles(t, filepath.Join(root, "internal", "checkbar"))
+		pkgDirs := []string{
+			filepath.Join(root, "internal", "checkbar"),
+			filepath.Join(root, "internal", "delivery"),
+			filepath.Join(root, "internal", "simplify"),
+			filepath.Join(root, "internal", "sweepprep"),
+			filepath.Join(root, "internal", "skills"),
+		}
+		files := collectNonTestGoFiles(t, pkgDirs...)
 		if len(files) == 0 {
-			t.Fatal("no Go source files found under internal/checkbar")
+			t.Fatal("no Go source files found under checkbar/delivery/simplify/sweepprep/skills")
 		}
 		fset := token.NewFileSet()
 		for _, file := range files {
@@ -743,12 +1545,457 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse %s: %v", file, err)
 			}
+			relFile := relSlashPath(root, file)
 			for _, decl := range parsed.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
 				if !ok || fn.Body == nil {
 					continue
 				}
-				if allowedNormalizers[fn.Name.Name] {
+				if allowedNormalizers[relFile+":"+fn.Name.Name] {
+					continue
+				}
+				var walk func(n ast.Node, inWindowsGuard bool)
+				walk = func(n ast.Node, inWindowsGuard bool) {
+					if n == nil {
+						return
+					}
+					switch x := n.(type) {
+					case *ast.IfStmt:
+						walk(x.Init, inWindowsGuard)
+						walk(x.Cond, inWindowsGuard)
+						winGuard := inWindowsGuard || isWindowsOSGuard(x.Cond)
+						walk(x.Body, winGuard)
+						if x.Else != nil {
+							walk(x.Else, inWindowsGuard)
+						}
+						return
+					case *ast.CallExpr:
+						if !inWindowsGuard {
+							if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+								if pkgID, ok := sel.X.(*ast.Ident); ok && pkgID.Name == "strings" {
+									switch sel.Sel.Name {
+									case "ReplaceAll":
+										if len(x.Args) == 3 {
+											oldLit, oldOK := evalConstStringExpr(x.Args[1])
+											newLit, newOK := evalConstStringExpr(x.Args[2])
+											if oldOK && newOK && oldLit == `\` && newLit == "/" {
+												pos := fset.Position(x.Pos())
+												t.Errorf(
+													"%s:%d: unconditional strings.ReplaceAll(..., \"\\\\\", \"/\") in %s is forbidden outside config-normalization functions (POSIX git paths may contain literal backslashes)",
+													relFile,
+													pos.Line,
+													fn.Name.Name,
+												)
+											}
+										}
+									case "Replace":
+										if len(x.Args) == 4 {
+											oldLit, oldOK := evalConstStringExpr(x.Args[1])
+											newLit, newOK := evalConstStringExpr(x.Args[2])
+											if oldOK && newOK && oldLit == `\` && newLit == "/" {
+												pos := fset.Position(x.Pos())
+												t.Errorf(
+													"%s:%d: unconditional strings.Replace(..., \"\\\\\", \"/\", ...) in %s is forbidden outside config-normalization functions (POSIX git paths may contain literal backslashes)",
+													relFile,
+													pos.Line,
+													fn.Name.Name,
+												)
+											}
+										}
+									case "NewReplacer":
+										for i := 0; i+1 < len(x.Args); i += 2 {
+											oldLit, oldOK := evalConstStringExpr(x.Args[i])
+											newLit, newOK := evalConstStringExpr(x.Args[i+1])
+											if oldOK && newOK && oldLit == `\` && newLit == "/" {
+												pos := fset.Position(x.Pos())
+												t.Errorf(
+													"%s:%d: unconditional strings.NewReplacer(\"\\\\\", \"/\") in %s is forbidden outside config-normalization functions (POSIX git paths may contain literal backslashes)",
+													relFile,
+													pos.Line,
+													fn.Name.Name,
+												)
+												break
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+					ast.Inspect(n, func(child ast.Node) bool {
+						if child == nil || child == n {
+							return true
+						}
+						walk(child, inWindowsGuard)
+						return false
+					})
+				}
+				walk(fn.Body, false)
+			}
+		}
+	})
+
+	// AST-05: Ban os.ReadFile, os.WriteFile, filepath.Walk, filepath.WalkDir,
+	// unverified os.RemoveAll, and unbounded io.ReadAll.
+	t.Run("NoUnsafeFilesystemOrUnboundedIO", func(t *testing.T) {
+		allowedRemoveAll := map[string]bool{
+			"internal/installer/install_global.go:removePathNoFollow": true,
+		}
+		// Tiny allowlist for proven bounded prefix probes / helpers that enforce
+		// maxBytes+1 dynamically when rejectOversize is enabled.
+		allowedBoundedReadAll := map[string]bool{
+			"internal/sweepprep/precommit.go:synthesizePreCommitUntrackedDiff": true, // 8192-byte NUL binary probe
+			"internal/doctor/disk.go:readBoundedRegularFile":                   true, // sets limit = maxBytes+1 when rejectOversize
+		}
+
+		files := collectNonTestGoFiles(t,
+			filepath.Join(root, "cmd"),
+			filepath.Join(root, "internal"),
+			filepath.Join(root, "tools"),
+		)
+		if len(files) == 0 {
+			t.Fatal("no Go source files found under cmd/, internal/, tools/")
+		}
+		fset := token.NewFileSet()
+		for _, file := range files {
+			parsed, err := parser.ParseFile(fset, file, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", file, err)
+			}
+			relFile := relSlashPath(root, file)
+			inInternalOrTools := strings.HasPrefix(relFile, "internal/") || strings.HasPrefix(relFile, "tools/")
+			imports := importAliasMap(parsed)
+
+			for _, decl := range parsed.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				fnKey := relFile + ":" + fn.Name.Name
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					pkgID, isIdent := sel.X.(*ast.Ident)
+					if !isIdent {
+						return true
+					}
+					impPath := imports[pkgID.Name]
+					pos := fset.Position(call.Pos())
+
+					switch impPath {
+					case "os":
+						switch sel.Sel.Name {
+						case "ReadFile", "WriteFile":
+							t.Errorf(
+								"%s:%d (%s): os.%s is forbidden in non-test code; use os.Root / fsutil bounded containment helpers",
+								relFile, pos.Line, fn.Name.Name, sel.Sel.Name,
+							)
+						case "RemoveAll":
+							if !allowedRemoveAll[fnKey] {
+								t.Errorf(
+									"%s:%d (%s): os.RemoveAll is forbidden outside explicitly allowlisted symlink-verified helpers",
+									relFile, pos.Line, fn.Name.Name,
+								)
+							}
+						}
+					case "path/filepath":
+						if sel.Sel.Name == "Walk" || sel.Sel.Name == "WalkDir" {
+							t.Errorf(
+								"%s:%d (%s): filepath.%s is forbidden in non-test code; use os.Root-confined directory traversal",
+								relFile, pos.Line, fn.Name.Name, sel.Sel.Name,
+							)
+						}
+					case "io":
+						if inInternalOrTools && sel.Sel.Name == "ReadAll" && len(call.Args) == 1 {
+							if allowedBoundedReadAll[fnKey] {
+								return true
+							}
+							limCall, ok := call.Args[0].(*ast.CallExpr)
+							validLimit := false
+							if ok {
+								if lsel, ok := limCall.Fun.(*ast.SelectorExpr); ok {
+									if lid, ok := lsel.X.(*ast.Ident); ok &&
+										imports[lid.Name] == "io" &&
+										lsel.Sel.Name == "LimitReader" &&
+										len(limCall.Args) == 2 &&
+										isPlusOneExpr(limCall.Args[1]) {
+										validLimit = true
+									}
+								}
+							}
+							if !validLimit {
+								t.Errorf(
+									"%s:%d (%s): io.ReadAll must wrap its reader in io.LimitReader(r, limit+1) to prevent unbounded memory reads and silent truncation",
+									relFile, pos.Line, fn.Name.Name,
+								)
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+	})
+
+	// AST-06: Subprocess hardening invariants across cmd/, internal/, tools/.
+	t.Run("SubprocessHardeningInvariants", func(t *testing.T) {
+		shellBins := map[string]bool{
+			"sh": true, "bash": true, "zsh": true,
+			"cmd": true, "cmd.exe": true,
+			"powershell": true, "pwsh": true,
+		}
+		shellExecFlags := map[string]bool{
+			"-c": true, "/c": true, "/C": true,
+		}
+
+		files := collectNonTestGoFiles(t,
+			filepath.Join(root, "cmd"),
+			filepath.Join(root, "internal"),
+			filepath.Join(root, "tools"),
+		)
+		if len(files) == 0 {
+			t.Fatal("no Go source files found under cmd/, internal/, tools/")
+		}
+		fset := token.NewFileSet()
+		for _, file := range files {
+			parsed, err := parser.ParseFile(fset, file, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", file, err)
+			}
+			relFile := relSlashPath(root, file)
+			inInternal := strings.HasPrefix(relFile, "internal/")
+			imports := importAliasMap(parsed)
+
+			// Pre-collect function bodies in file to allow verifying git runner
+			// helpers that pass gitEnv from caller or build args in a helper.
+			fileFuncBodies := make(map[string]*ast.BlockStmt)
+			for _, decl := range parsed.Decls {
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+					fileFuncBodies[fn.Name.Name] = fn.Body
+				}
+			}
+
+			for _, decl := range parsed.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				var cmdCtxCalls []*ast.CallExpr
+				hasWaitDelay := false
+				hasConfigProcGroup := false
+				hasProcTree := false
+				hasFSMonitorFalse := false
+				hasCleanGitEnv := false
+
+				// Check function body and any directly assigned env/args.
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					switch x := n.(type) {
+					case *ast.SelectorExpr:
+						if x.Sel.Name == "WaitDelay" {
+							hasWaitDelay = true
+						}
+					case *ast.BasicLit:
+						if lit, ok := evalConstStringExpr(x); ok && lit == "core.fsmonitor=false" {
+							hasFSMonitorFalse = true
+						}
+					case *ast.CallExpr:
+						switch cf := x.Fun.(type) {
+						case *ast.Ident:
+							switch cf.Name {
+							case "ConfigureProcessGroup":
+								hasConfigProcGroup = true
+							case "AttachProcessTree", "RunCommandWithProcessTree":
+								hasProcTree = true
+							case "CleanGitEnv", "cleanGitEnv":
+								hasCleanGitEnv = true
+							}
+						case *ast.SelectorExpr:
+							switch cf.Sel.Name {
+							case "ConfigureProcessGroup":
+								hasConfigProcGroup = true
+							case "AttachProcessTree", "RunCommandWithProcessTree":
+								hasProcTree = true
+							case "CleanGitEnv", "cleanGitEnv":
+								hasCleanGitEnv = true
+							}
+							if pkgID, ok := cf.X.(*ast.Ident); ok && imports[pkgID.Name] == "os/exec" {
+								pos := fset.Position(x.Pos())
+								switch cf.Sel.Name {
+								case "Command":
+									t.Errorf(
+										"%s:%d (%s): exec.Command is forbidden; use exec.CommandContext with timeout, WaitDelay, and process-group teardown",
+										relFile, pos.Line, fn.Name.Name,
+									)
+								case "LookPath":
+									t.Errorf(
+										"%s:%d (%s): exec.LookPath is forbidden; use fsutil.ResolveSafeExecutable",
+										relFile, pos.Line, fn.Name.Name,
+									)
+								case "CommandContext":
+									cmdCtxCalls = append(cmdCtxCalls, x)
+									// Check for shell invocation (sh/bash/zsh/cmd/powershell with -c or /c).
+									if len(x.Args) >= 2 {
+										if binLit, ok := evalConstStringExpr(x.Args[1]); ok && shellBins[strings.ToLower(binLit)] {
+											for _, arg := range x.Args[2:] {
+												for _, s := range extractConstStringsFromExpr(arg, nil) {
+													if shellExecFlags[s] {
+														t.Errorf(
+															"%s:%d (%s): shell invocation %q with %q is forbidden",
+															relFile, pos.Line, fn.Name.Name, binLit, s,
+														)
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+					return true
+				})
+
+				if !inInternal || len(cmdCtxCalls) == 0 {
+					continue
+				}
+				pos := fset.Position(cmdCtxCalls[0].Pos())
+				if !hasWaitDelay {
+					t.Errorf("%s:%d (%s): exec.CommandContext site missing cmd.WaitDelay", relFile, pos.Line, fn.Name.Name)
+				}
+				if !hasConfigProcGroup {
+					t.Errorf("%s:%d (%s): exec.CommandContext site missing fsutil.ConfigureProcessGroup(cmd)", relFile, pos.Line, fn.Name.Name)
+				}
+				if !hasProcTree {
+					t.Errorf("%s:%d (%s): exec.CommandContext site missing AttachProcessTree or RunCommandWithProcessTree", relFile, pos.Line, fn.Name.Name)
+				}
+
+				// If any CommandContext call in this function runs git, enforce
+				// -c core.fsmonitor=false and CleanGitEnv.
+				runsGit := false
+				for _, call := range cmdCtxCalls {
+					if len(call.Args) >= 2 && isGitExeArg(call.Args[1]) {
+						runsGit = true
+						break
+					}
+				}
+				// Also detect runners that conditionally dispatch "git" (e.g. nits/sync_github.go DefaultGhRunner).
+				if !runsGit {
+					ast.Inspect(fn.Body, func(n ast.Node) bool {
+						expr, ok := n.(ast.Expr)
+						if !ok {
+							return true
+						}
+						if lit, ok := evalConstStringExpr(expr); ok && lit == "git" {
+							runsGit = true
+							return false
+						}
+						return true
+					})
+				}
+				if runsGit {
+					if !hasFSMonitorFalse {
+						t.Errorf("%s:%d (%s): git exec.CommandContext site missing `-c core.fsmonitor=false`", relFile, pos.Line, fn.Name.Name)
+					}
+					// CleanGitEnv may be invoked inside this function OR passed in via
+					// a parameter named gitEnv whose caller in the same file calls CleanGitEnv.
+					if !hasCleanGitEnv {
+						// Check if fn receives a gitEnv param and its file calls CleanGitEnv.
+						hasGitEnvParam := false
+						if fn.Type.Params != nil {
+							for _, p := range fn.Type.Params.List {
+								for _, nm := range p.Names {
+									if strings.Contains(strings.ToLower(nm.Name), "gitenv") {
+										hasGitEnvParam = true
+									}
+								}
+							}
+						}
+						if hasGitEnvParam {
+							for _, body := range fileFuncBodies {
+								ast.Inspect(body, func(n ast.Node) bool {
+									if c, ok := n.(*ast.CallExpr); ok {
+										switch cf := c.Fun.(type) {
+										case *ast.Ident:
+											if cf.Name == "CleanGitEnv" || cf.Name == "cleanGitEnv" {
+												hasCleanGitEnv = true
+											}
+										case *ast.SelectorExpr:
+											if cf.Sel.Name == "CleanGitEnv" || cf.Sel.Name == "cleanGitEnv" {
+												hasCleanGitEnv = true
+											}
+										}
+									}
+									return !hasCleanGitEnv
+								})
+							}
+						}
+					}
+					if !hasCleanGitEnv {
+						t.Errorf("%s:%d (%s): git exec.CommandContext site missing CleanGitEnv()", relFile, pos.Line, fn.Name.Name)
+					}
+				}
+			}
+		}
+	})
+
+	// AST-07a: Ban regexp.{Compile,MustCompile,CompilePOSIX,MustCompilePOSIX}
+	// inside runtime functions (only package-level var initializers, init(),
+	// and explicitly allowlisted package-var table constructors may compile regexes).
+	t.Run("NoRuntimeRegexpCompileInFunctions", func(t *testing.T) {
+		allowedPkgVarConstructors := map[string]bool{
+			"internal/perfspecs/types.go:hr":               true,
+			"internal/perfspecs/types.go:pr":               true,
+			"internal/perfspecs/types.go:prExclude":        true,
+			"internal/skills/audit_surfaces.go:secRule":    true,
+			"internal/skills/audit_surfaces.go:secRuleCI":  true,
+		}
+		compileFns := map[string]bool{
+			"Compile":          true,
+			"MustCompile":      true,
+			"CompilePOSIX":     true,
+			"MustCompilePOSIX": true,
+		}
+		files := collectNonTestGoFiles(t,
+			filepath.Join(root, "cmd"),
+			filepath.Join(root, "internal"),
+			filepath.Join(root, "tools"),
+		)
+		if len(files) == 0 {
+			t.Fatal("no Go source files found under cmd/, internal/, tools/")
+		}
+		fset := token.NewFileSet()
+		for _, file := range files {
+			parsed, err := parser.ParseFile(fset, file, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", file, err)
+			}
+			relFile := relSlashPath(root, file)
+			imports := importAliasMap(parsed)
+			regexpAliases := make(map[string]bool)
+			for alias, pathVal := range imports {
+				if pathVal == "regexp" {
+					regexpAliases[alias] = true
+				}
+			}
+			if len(regexpAliases) == 0 {
+				continue
+			}
+
+			for _, decl := range parsed.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				if fn.Name.Name == "init" {
+					continue
+				}
+				if allowedPkgVarConstructors[relFile+":"+fn.Name.Name] {
 					continue
 				}
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -761,56 +2008,87 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 						return true
 					}
 					pkgID, ok := sel.X.(*ast.Ident)
-					if !ok || pkgID.Name != "strings" {
+					if !ok || !regexpAliases[pkgID.Name] {
 						return true
 					}
-					switch sel.Sel.Name {
-					case "ReplaceAll":
-						if len(call.Args) == 3 {
-							oldLit, oldOK := evalConstStringExpr(call.Args[1])
-							newLit, newOK := evalConstStringExpr(call.Args[2])
-							if oldOK && newOK && oldLit == `\` && newLit == "/" {
-								pos := fset.Position(call.Pos())
-								t.Errorf(
-									"%s:%d: unconditional strings.ReplaceAll(..., \"\\\\\", \"/\") in %s is forbidden outside config-normalization functions (POSIX git paths may contain literal backslashes)",
-									pos.Filename,
-									pos.Line,
-									fn.Name.Name,
-								)
-							}
-						}
-					case "Replace":
-						if len(call.Args) == 4 {
-							oldLit, oldOK := evalConstStringExpr(call.Args[1])
-							newLit, newOK := evalConstStringExpr(call.Args[2])
-							if oldOK && newOK && oldLit == `\` && newLit == "/" {
-								pos := fset.Position(call.Pos())
-								t.Errorf(
-									"%s:%d: unconditional strings.Replace(..., \"\\\\\", \"/\", ...) in %s is forbidden outside config-normalization functions (POSIX git paths may contain literal backslashes)",
-									pos.Filename,
-									pos.Line,
-									fn.Name.Name,
-								)
-							}
-						}
-					case "NewReplacer":
-						for i := 0; i+1 < len(call.Args); i += 2 {
-							oldLit, oldOK := evalConstStringExpr(call.Args[i])
-							newLit, newOK := evalConstStringExpr(call.Args[i+1])
-							if oldOK && newOK && oldLit == `\` && newLit == "/" {
-								pos := fset.Position(call.Pos())
-								t.Errorf(
-									"%s:%d: unconditional strings.NewReplacer(\"\\\\\", \"/\") in %s is forbidden outside config-normalization functions (POSIX git paths may contain literal backslashes)",
-									pos.Filename,
-									pos.Line,
-									fn.Name.Name,
-								)
-								break
-							}
-						}
+					if compileFns[sel.Sel.Name] {
+						pos := fset.Position(call.Pos())
+						t.Errorf(
+							"%s:%d (%s): runtime %s.%s inside function is forbidden; hoist compiled regex to a package-level var",
+							relFile, pos.Line, fn.Name.Name, pkgID.Name, sel.Sel.Name,
+						)
 					}
 					return true
 				})
+			}
+		}
+	})
+
+	// AST-07b: Ban `defer *.Close()` nested directly inside a for/range loop
+	// (not inside an inner func literal).
+	t.Run("NoDeferCloseInsideLoops", func(t *testing.T) {
+		files := collectNonTestGoFiles(t,
+			filepath.Join(root, "cmd"),
+			filepath.Join(root, "internal"),
+			filepath.Join(root, "tools"),
+		)
+		if len(files) == 0 {
+			t.Fatal("no Go source files found under cmd/, internal/, tools/")
+		}
+		fset := token.NewFileSet()
+		for _, file := range files {
+			parsed, err := parser.ParseFile(fset, file, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", file, err)
+			}
+			relFile := relSlashPath(root, file)
+			for _, decl := range parsed.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				var walk func(n ast.Node, loopDepth int)
+				walk = func(n ast.Node, loopDepth int) {
+					if n == nil {
+						return
+					}
+					switch x := n.(type) {
+					case *ast.FuncLit:
+						// A closure has its own defer stack; reset loopDepth inside it.
+						walk(x.Body, 0)
+						return
+					case *ast.ForStmt:
+						walk(x.Init, loopDepth)
+						walk(x.Cond, loopDepth)
+						walk(x.Post, loopDepth)
+						walk(x.Body, loopDepth+1)
+						return
+					case *ast.RangeStmt:
+						walk(x.Key, loopDepth)
+						walk(x.Value, loopDepth)
+						walk(x.X, loopDepth)
+						walk(x.Body, loopDepth+1)
+						return
+					case *ast.DeferStmt:
+						if loopDepth > 0 && x.Call != nil {
+							if sel, ok := x.Call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Close" {
+								pos := fset.Position(x.Pos())
+								t.Errorf(
+									"%s:%d (%s): defer *.Close() inside loop leaks file descriptors until function return; close explicitly per iteration or extract an inner helper/closure",
+									relFile, pos.Line, fn.Name.Name,
+								)
+							}
+						}
+					}
+					ast.Inspect(n, func(child ast.Node) bool {
+						if child == nil || child == n {
+							return true
+						}
+						walk(child, loopDepth)
+						return false
+					})
+				}
+				walk(fn.Body, 0)
 			}
 		}
 	})

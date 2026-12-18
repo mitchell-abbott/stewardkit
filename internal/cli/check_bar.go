@@ -110,7 +110,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 			for _, sv := range redacted.SpecialistGeneratedAtViolations {
 				detail := fmt.Sprintf("%s \u2014 %s", sv.File, sv.Reason)
 				if sv.BaseGeneratedAt != "" || sv.CurrentGeneratedAt != "" {
-					detail = fmt.Sprintf("%s (base: %q, current: %q)", detail, sv.BaseGeneratedAt, sv.CurrentGeneratedAt)
+					detail = fmt.Sprintf("%s (base: %q, current: %q)", detail, prescreens.RedactSecretsInText(sv.BaseGeneratedAt), prescreens.RedactSecretsInText(sv.CurrentGeneratedAt))
 				}
 				rows = append(rows, [3]string{
 					checks.StatusFail,

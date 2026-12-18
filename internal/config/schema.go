@@ -13,6 +13,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/timeutil"
 )
 
@@ -355,7 +356,7 @@ func DefaultGitConfig() GitConfig {
 func (g *GitConfig) Validate() error {
 	for _, r := range g.DefaultBranch {
 		if unicode.IsControl(r) {
-			return newConfigError("git.default_branch must not contain control characters (got %q)", g.DefaultBranch)
+			return newConfigError("git.default_branch must not contain control characters (got %q)", prescreens.RedactSecretsInText(g.DefaultBranch))
 		}
 	}
 	branch, err := validateNonEmptyStr(g.DefaultBranch, "git.default_branch")
@@ -371,21 +372,21 @@ func (g *GitConfig) Validate() error {
 		return newConfigError(
 			"git.delivery_mode must be one of %s (got %q)",
 			strings.Join(ValidDeliveryModes, ", "),
-			g.DeliveryMode,
+			prescreens.RedactSecretsInText(g.DeliveryMode),
 		)
 	}
 	if !slices.Contains(ValidMergeStrategies, g.MergeStrategy) {
 		return newConfigError(
 			"git.merge_strategy must be one of %s (got %q)",
 			strings.Join(ValidMergeStrategies, ", "),
-			g.MergeStrategy,
+			prescreens.RedactSecretsInText(g.MergeStrategy),
 		)
 	}
 	if !slices.Contains(ValidPushPolicies, g.PushPolicy) {
 		return newConfigError(
 			"git.push_policy must be one of %s (got %q)",
 			strings.Join(ValidPushPolicies, ", "),
-			g.PushPolicy,
+			prescreens.RedactSecretsInText(g.PushPolicy),
 		)
 	}
 
@@ -492,7 +493,7 @@ func (b *BarConfig) Validate() error {
 				"bar.exempt_review_files cannot exempt '%s' or '%s' (got %q)",
 				ConfigFilename,
 				LocalConfigFilename,
-				entry,
+				prescreens.RedactSecretsInText(entry),
 			)
 		}
 	}
@@ -560,7 +561,7 @@ func (d *DocsConfig) Validate() error {
 		return newConfigError(
 			"docs.clock_format must be one of %s (got %q)",
 			strings.Join(ValidClockFormats, ", "),
-			d.ClockFormat,
+			prescreens.RedactSecretsInText(d.ClockFormat),
 		)
 	}
 	return nil
@@ -638,14 +639,14 @@ func (s *SpecialistsConfig) Validate() error {
 		return newConfigError(
 			"specialists.tailor_missing must be one of %s (got %q)",
 			strings.Join(ValidSpecialistsTailorMissing, ", "),
-			s.TailorMissing,
+			prescreens.RedactSecretsInText(s.TailorMissing),
 		)
 	}
 	if !slices.Contains(ValidSpecialistsStorages, s.Storage) {
 		return newConfigError(
 			"specialists.storage must be one of %s (got %q)",
 			strings.Join(ValidSpecialistsStorages, ", "),
-			s.Storage,
+			prescreens.RedactSecretsInText(s.Storage),
 		)
 	}
 	cleanedDir, err := validateSpecialistsRepoDir(s.RepoDir)
@@ -699,9 +700,10 @@ func isGitMetaSegment(seg string) bool {
 }
 
 func validateSpecialistsRepoDir(value string) (string, error) {
+	safeValue := prescreens.RedactSecretsInText(value)
 	for _, r := range value {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
-			return "", newConfigError("specialists.repo_dir must not contain control or invisible format characters (got %q)", value)
+			return "", newConfigError("specialists.repo_dir must not contain control or invisible format characters (got %q)", safeValue)
 		}
 	}
 	trimmed := strings.TrimSpace(value)
@@ -709,38 +711,39 @@ func validateSpecialistsRepoDir(value string) (string, error) {
 		return "", newConfigError("specialists.repo_dir must be a non-empty relative path inside the repo")
 	}
 	if fsutil.IsAnchoredPath(trimmed) || strings.ContainsAny(trimmed, `<>:"|?*`) {
-		return "", newConfigError("specialists.repo_dir must be a safe relative path inside the repo (got %q)", value)
+		return "", newConfigError("specialists.repo_dir must be a safe relative path inside the repo (got %q)", safeValue)
 	}
 	norm := strings.ReplaceAll(trimmed, `\`, "/")
 	if strings.HasPrefix(norm, "/") {
-		return "", newConfigError("specialists.repo_dir must be a relative path inside the repo (got %q)", value)
+		return "", newConfigError("specialists.repo_dir must be a relative path inside the repo (got %q)", safeValue)
 	}
 	for _, seg := range strings.Split(norm, "/") {
 		if seg == ".." {
-			return "", newConfigError("specialists.repo_dir must not contain '..' traversal segments (got %q)", value)
+			return "", newConfigError("specialists.repo_dir must not contain '..' traversal segments (got %q)", safeValue)
 		}
 	}
 	cleaned := path.Clean(norm)
 	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
-		return "", newConfigError("specialists.repo_dir must point to a subdirectory inside the repo (got %q)", value)
+		return "", newConfigError("specialists.repo_dir must point to a subdirectory inside the repo (got %q)", safeValue)
 	}
 	for _, seg := range strings.Split(cleaned, "/") {
+		safeSeg := prescreens.RedactSecretsInText(seg)
 		if strings.TrimRight(seg, ". ") != seg || strings.TrimSpace(seg) != seg {
-			return "", newConfigError("specialists.repo_dir segment %q must not have leading/trailing spaces or trailing dots (got %q)", seg, value)
+			return "", newConfigError("specialists.repo_dir segment %q must not have leading/trailing spaces or trailing dots (got %q)", safeSeg, safeValue)
 		}
 		if isGitMetaSegment(seg) {
-			return "", newConfigError("specialists.repo_dir must not target .git metadata (got %q)", value)
+			return "", newConfigError("specialists.repo_dir must not target .git metadata (got %q)", safeValue)
 		}
 		stem := seg
 		if dot := strings.IndexByte(stem, '.'); dot >= 0 {
 			stem = stem[:dot]
 		}
 		if isGitMetaSegment(stem) {
-			return "", newConfigError("specialists.repo_dir must not target .git metadata (got %q)", value)
+			return "", newConfigError("specialists.repo_dir must not target .git metadata (got %q)", safeValue)
 		}
 		stemLower := strings.ToLower(strings.TrimRight(stem, " "))
 		if windowsReservedDeviceNames[stemLower] {
-			return "", newConfigError("specialists.repo_dir must not contain reserved Windows device name %q (got %q)", seg, value)
+			return "", newConfigError("specialists.repo_dir must not contain reserved Windows device name %q (got %q)", safeSeg, safeValue)
 		}
 	}
 	return cleaned, nil
@@ -805,9 +808,10 @@ func validateSimplifyIgnoreGlobs(values []string) ([]string, error) {
 	cleaned := make([]string, 0, len(values))
 	seen := make(map[string]bool, len(values))
 	for i, item := range values {
+		safeItem := prescreens.RedactSecretsInText(item)
 		for _, r := range item {
 			if unicode.IsControl(r) {
-				return nil, newConfigError("simplify.ignore_globs[%d] must not contain control characters (got %q)", i, item)
+				return nil, newConfigError("simplify.ignore_globs[%d] must not contain control characters (got %q)", i, safeItem)
 			}
 		}
 		trimmed := strings.TrimSpace(item)
@@ -815,15 +819,15 @@ func validateSimplifyIgnoreGlobs(values []string) ([]string, error) {
 			return nil, newConfigError("simplify.ignore_globs[%d] must be a non-empty string", i)
 		}
 		if fsutil.IsAnchoredPath(trimmed) {
-			return nil, newConfigError("simplify.ignore_globs[%d] must be a relative glob pattern inside the repo (got %q)", i, item)
+			return nil, newConfigError("simplify.ignore_globs[%d] must be a relative glob pattern inside the repo (got %q)", i, safeItem)
 		}
 		norm := strings.ReplaceAll(trimmed, `\`, "/")
 		if strings.HasPrefix(norm, "/") {
-			return nil, newConfigError("simplify.ignore_globs[%d] must be a relative glob pattern inside the repo (got %q)", i, item)
+			return nil, newConfigError("simplify.ignore_globs[%d] must be a relative glob pattern inside the repo (got %q)", i, safeItem)
 		}
 		for _, seg := range strings.Split(norm, "/") {
 			if seg == ".." {
-				return nil, newConfigError("simplify.ignore_globs[%d] must not contain '..' traversal segments (got %q)", i, item)
+				return nil, newConfigError("simplify.ignore_globs[%d] must not contain '..' traversal segments (got %q)", i, safeItem)
 			}
 		}
 		if !seen[trimmed] {
@@ -854,7 +858,7 @@ func (p *ProjectlessConfig) Validate() error {
 		return newConfigError(
 			"projectless.state_mode must be one of %s (got %q)",
 			strings.Join(ValidStateModes, ", "),
-			p.StateMode,
+			prescreens.RedactSecretsInText(p.StateMode),
 		)
 	}
 	cleaned := make([]string, 0, len(p.ExcludePaths))
@@ -871,7 +875,7 @@ func (p *ProjectlessConfig) Validate() error {
 			return newConfigError(
 				"projectless.exclude_paths[%d] must be an absolute path or start with '~' / '~/' (got %q)",
 				i,
-				entry,
+				prescreens.RedactSecretsInText(entry),
 			)
 		}
 		if !seen[entry] {
@@ -1103,7 +1107,7 @@ func (c *Config) Validate() error {
 		return newConfigError(
 			"orchestration_mode must be one of %s (got %q)",
 			strings.Join(ValidOrchestrationModes, ", "),
-			c.OrchestrationMode,
+			prescreens.RedactSecretsInText(c.OrchestrationMode),
 		)
 	}
 	harnesses, err := normalizeHarnessesSlice(c.Harnesses)
@@ -1116,7 +1120,7 @@ func (c *Config) Validate() error {
 		return newConfigError(
 			"antigravity_file must be one of %s (got %q)",
 			strings.Join(ValidAntigravityFiles, ", "),
-			c.AntigravityFile,
+			prescreens.RedactSecretsInText(c.AntigravityFile),
 		)
 	}
 	if c.CopilotApplyTo, err = validateNonEmptyStr(c.CopilotApplyTo, "copilot_apply_to"); err != nil {
@@ -1125,7 +1129,7 @@ func (c *Config) Validate() error {
 	if !slices.Contains(ValidSkillsModes, c.SkillsMode) {
 		return newConfigError(
 			"skills_mode must be 'global' (user specialist skills are never copied into repos; got %q)",
-			c.SkillsMode,
+			prescreens.RedactSecretsInText(c.SkillsMode),
 		)
 	}
 	c.RecommendedSpecialistCatalog = strings.TrimSpace(c.RecommendedSpecialistCatalog)
@@ -1158,7 +1162,7 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if !slices.Contains(ValidModes, c.Mode) {
-		return newConfigError("mode must be one of %s (got %q)", strings.Join(ValidModes, ", "), c.Mode)
+		return newConfigError("mode must be one of %s (got %q)", strings.Join(ValidModes, ", "), prescreens.RedactSecretsInText(c.Mode))
 	}
 	if err := c.Projectless.Validate(); err != nil {
 		return err
@@ -1341,16 +1345,17 @@ func ValidateRelPath(value, fieldName string, allowDot bool) (string, error) {
 	if strings.TrimSpace(value) == "" {
 		return "", newConfigError("%s must be a non-empty relative path string", fieldName)
 	}
+	safeValue := prescreens.RedactSecretsInText(value)
 	if strings.ContainsAny(value, "\r\n\x00") {
-		return "", newConfigError("%s must not contain newline or NUL control characters (got %q)", fieldName, value)
+		return "", newConfigError("%s must not contain newline or NUL control characters (got %q)", fieldName, safeValue)
 	}
 	trimmed := strings.TrimSpace(value)
 	if fsutil.IsAnchoredPath(trimmed) {
-		return "", newConfigError("%s must be a relative path inside the repo (got %q)", fieldName, value)
+		return "", newConfigError("%s must be a relative path inside the repo (got %q)", fieldName, safeValue)
 	}
 	cleaned := strings.ReplaceAll(trimmed, `\`, "/")
 	if strings.HasPrefix(cleaned, "/") {
-		return "", newConfigError("%s must be a relative path inside the repo (got %q)", fieldName, value)
+		return "", newConfigError("%s must be a relative path inside the repo (got %q)", fieldName, safeValue)
 	}
 	rawParts := strings.Split(cleaned, "/")
 	parts := make([]string, 0, len(rawParts))
@@ -1359,7 +1364,7 @@ func ValidateRelPath(value, fieldName string, allowDot bool) (string, error) {
 			continue
 		}
 		if part == ".." {
-			return "", newConfigError("%s must be a relative path inside the repo (got %q)", fieldName, value)
+			return "", newConfigError("%s must be a relative path inside the repo (got %q)", fieldName, safeValue)
 		}
 		parts = append(parts, part)
 	}
@@ -1367,7 +1372,7 @@ func ValidateRelPath(value, fieldName string, allowDot bool) (string, error) {
 		if allowDot {
 			return ".", nil
 		}
-		return "", newConfigError("%s must point to a path inside the repo, not the repository root (got %q)", fieldName, value)
+		return "", newConfigError("%s must point to a path inside the repo, not the repository root (got %q)", fieldName, safeValue)
 	}
 	return strings.Join(parts, "/"), nil
 }
@@ -1420,7 +1425,7 @@ func IsLegacyDefaultHarnesses(raw any) bool {
 
 func validateProfileValue(profile string) (string, error) {
 	if !slices.Contains(ValidProfiles, profile) {
-		return "", newConfigError("profile must be one of %s (got %q)", strings.Join(ValidProfiles, ", "), profile)
+		return "", newConfigError("profile must be one of %s (got %q)", strings.Join(ValidProfiles, ", "), prescreens.RedactSecretsInText(profile))
 	}
 	return profile, nil
 }
@@ -1431,7 +1436,7 @@ func validateTimezoneValue(tz string) (string, error) {
 		return "", err
 	}
 	if err := timeutil.ValidateTimezone(cleaned); err != nil {
-		return "", wrapConfigError(err, "docs.timezone must be 'local' or a valid IANA timezone (got %q)", tz)
+		return "", wrapConfigError(err, "docs.timezone must be 'local' or a valid IANA timezone (got %q)", prescreens.RedactSecretsInText(tz))
 	}
 	return cleaned, nil
 }
@@ -1508,7 +1513,7 @@ func normalizeHarnessesSlice(raw []string) ([]string, error) {
 		if !slices.Contains(ValidHarnesses, name) {
 			return nil, newConfigError(
 				"unknown harness %q; allowed values: %s",
-				raw[i],
+				prescreens.RedactSecretsInText(raw[i]),
 				strings.Join(ValidHarnesses, ", "),
 			)
 		}

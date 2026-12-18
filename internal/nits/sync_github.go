@@ -83,6 +83,27 @@ type SyncGitHubResult struct {
 	FilesUpdated          []string `json:"files_updated"`
 }
 
+// MarshalJSON guarantees non-nil slice serialization, defense-in-depth secret
+// redaction, and SetEscapeHTML(false).
+func (r SyncGitHubResult) MarshalJSON() ([]byte, error) {
+	type alias SyncGitHubResult
+	out := alias{
+		GitHubRepo:            prescreens.RedactSecretsInText(r.GitHubRepo),
+		NitsDir:               prescreens.RedactSecretsInText(r.NitsDir),
+		DryRun:                r.DryRun,
+		NoWrite:               r.NoWrite,
+		LabelsEnsured:         prescreens.RedactStringSlice(r.LabelsEnsured),
+		Created:               prescreens.RedactStringSlice(r.Created),
+		Linked:                prescreens.RedactStringSlice(r.Linked),
+		Closed:                prescreens.RedactStringSlice(r.Closed),
+		Unchanged:             r.Unchanged,
+		SkippedUnlinkedClosed: r.SkippedUnlinkedClosed,
+		StateMismatches:       prescreens.RedactStringSlice(r.StateMismatches),
+		FilesUpdated:          prescreens.RedactStringSlice(r.FilesUpdated),
+	}
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 // DefaultGhRunner executes allowlisted `gh` or `git` commands directly via os/exec
 // without a shell, resolving the executable safely outside repo/CWD/git-toplevel
 // directories and enforcing DefaultCommandTimeout, DefaultCommandWaitDelay,
@@ -93,7 +114,7 @@ func DefaultGhRunner(ctx context.Context, args []string, dir string) (CommandRes
 	}
 	exe := args[0]
 	if exe != "gh" && exe != "git" {
-		return CommandResult{ExitCode: -1}, newNitsError("disallowed command %q (only `gh` and `git` are permitted)", exe)
+		return CommandResult{ExitCode: -1}, newNitsError("disallowed command %q (only `gh` and `git` are permitted)", prescreens.RedactSecretsInText(exe))
 	}
 
 	extraBlocked := fsutil.GitExtraBlockedDirs(dir)
@@ -244,7 +265,7 @@ func ResolveGitHubRepo(ctx context.Context, repoRoot string, githubRepo *string,
 	if githubRepo != nil {
 		candidate := strings.TrimSpace(*githubRepo)
 		if !isValidGitHubRepo(candidate) {
-			return "", newConfigError("invalid GitHub repository %q (expected OWNER/REPO)", *githubRepo)
+			return "", newConfigError("invalid GitHub repository %q (expected OWNER/REPO)", prescreens.SanitizeSubprocessErrorText(*githubRepo))
 		}
 		return candidate, nil
 	}

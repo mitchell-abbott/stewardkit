@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 const (
@@ -86,6 +87,17 @@ type Report struct {
 	Actions    []Action `json:"actions"`
 }
 
+// MarshalJSON serializes Report with SetEscapeHTML(false) and a guaranteed
+// non-nil Actions slice (`[]`, never `null`).
+func (r Report) MarshalJSON() ([]byte, error) {
+	type reportAlias Report
+	cp := r
+	if cp.Actions == nil {
+		cp.Actions = []Action{}
+	}
+	return prescreens.MarshalJSONNoEscape(reportAlias(cp))
+}
+
 // Options configures ScaffoldCI behavior.
 type Options struct {
 	WithCheckBar bool
@@ -119,14 +131,15 @@ func ValidateWorkflowBranch(branch string) (string, error) {
 	if branch == "" {
 		return "", newScaffoldError("workflow base branch must be a non-empty string")
 	}
+	safeBranch := prescreens.RedactSecretsInText(branch)
 	if !workflowBranchRE.MatchString(branch) {
 		return "", newScaffoldError(
 			"invalid workflow base branch %q: only [A-Za-z0-9._/-] characters are allowed",
-			branch,
+			safeBranch,
 		)
 	}
 	if err := gitutil.ValidateGitRef(branch); err != nil {
-		return "", wrapScaffoldError(err, "invalid workflow base branch %q", branch)
+		return "", wrapScaffoldError(err, "invalid workflow base branch %q", safeBranch)
 	}
 	if strings.HasPrefix(branch, "-") ||
 		strings.Contains(branch, "..") ||
@@ -136,11 +149,11 @@ func ValidateWorkflowBranch(branch string) (string, error) {
 		strings.HasSuffix(branch, ".") ||
 		strings.Contains(branch, "//") ||
 		strings.HasSuffix(branch, ".lock") {
-		return "", newScaffoldError("invalid workflow base branch %q", branch)
+		return "", newScaffoldError("invalid workflow base branch %q", safeBranch)
 	}
 	for _, seg := range strings.Split(branch, "/") {
 		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
-			return "", newScaffoldError("invalid workflow base branch %q", branch)
+			return "", newScaffoldError("invalid workflow base branch %q", safeBranch)
 		}
 	}
 	return branch, nil
@@ -158,25 +171,26 @@ func ValidateNitsDirForWorkflow(cfg *config.Config) (string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return "", newScaffoldError(`cannot scaffold sync-nits workflow when docs.nits_dir is disabled ("")`)
 	}
+	safeRaw := prescreens.RedactSecretsInText(raw)
 	if !utf8.ValidString(raw) {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 	}
 	for _, r := range raw {
 		if r < 0x20 || (r >= 0x7F && r <= 0x9F) || r == '\u2028' || r == '\u2029' {
-			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 		}
 	}
 	stripped := strings.TrimSpace(raw)
 	if fsutil.IsAnchoredPath(stripped) {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 	}
 	normalized := strings.ReplaceAll(stripped, `\`, "/")
 	if strings.Contains(normalized, "//") {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 	}
 	normalized = strings.TrimRight(normalized, "/")
 	if normalized == "" {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 	}
 	for _, seg := range strings.Split(normalized, "/") {
 		if seg == "" ||
@@ -184,7 +198,7 @@ func ValidateNitsDirForWorkflow(cfg *config.Config) (string, error) {
 			seg == ".." ||
 			strings.ContainsRune(seg, ':') ||
 			strings.ContainsAny(seg, nitsDirForbiddenSet) {
-			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 		}
 	}
 	return normalized, nil
@@ -597,7 +611,7 @@ func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, er
 	if cfg.Mode != config.ModeProject {
 		return nil, newScaffoldError(
 			"scaffold-ci requires Project Mode (got mode=%q); run `stewardkit init` first",
-			cfg.Mode,
+			prescreens.RedactSecretsInText(cfg.Mode),
 		)
 	}
 

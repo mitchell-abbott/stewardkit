@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/markers"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 const (
@@ -165,10 +166,8 @@ type JSONPayload struct {
 	Report
 }
 
-// ToJSONPayload converts r into the exact `stewardkit init --detect --json` payload
-// with all slice/map fields guaranteed non-nil.
-func (r *Report) ToJSONPayload() JSONPayload {
-	cp := *r
+func (r Report) normalized() Report {
+	cp := r
 	if cp.ExistingRuleFiles == nil {
 		cp.ExistingRuleFiles = []ExistingRuleFile{}
 	}
@@ -196,10 +195,39 @@ func (r *Report) ToJSONPayload() JSONPayload {
 	if cp.RecommendedFlags == nil {
 		cp.RecommendedFlags = []string{}
 	}
+	return cp
+}
+
+// MarshalJSON serializes Report with SetEscapeHTML(false) and guaranteed non-nil
+// slices and maps (`[]` / `{}`, never `null`).
+func (r Report) MarshalJSON() ([]byte, error) {
+	type reportAlias Report
+	return prescreens.MarshalJSONNoEscape(reportAlias(r.normalized()))
+}
+
+// MarshalJSON serializes JSONPayload with SetEscapeHTML(false) and guaranteed
+// non-nil slices and maps (`[]` / `{}`, never `null`).
+func (p JSONPayload) MarshalJSON() ([]byte, error) {
+	type reportAlias Report
+	type payloadAlias struct {
+		OK     bool `json:"ok"`
+		Detect bool `json:"detect"`
+		reportAlias
+	}
+	return prescreens.MarshalJSONNoEscape(payloadAlias{
+		OK:          p.OK,
+		Detect:      p.Detect,
+		reportAlias: reportAlias(p.Report.normalized()),
+	})
+}
+
+// ToJSONPayload converts r into the exact `stewardkit init --detect --json` payload
+// with all slice/map fields guaranteed non-nil.
+func (r *Report) ToJSONPayload() JSONPayload {
 	return JSONPayload{
 		OK:     true,
 		Detect: true,
-		Report: cp,
+		Report: r.normalized(),
 	}
 }
 

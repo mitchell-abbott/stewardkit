@@ -31,6 +31,7 @@ func omcMakeKit(t *testing.T, root string) string {
 	kit := filepath.Join(root, "kit")
 	writeFixtureFile(t, kit, "plugin.json", `{
   "name": "stewardkit",
+  "version": "1.0.0",
   "description": "Workflow kit plugin",
   "suggestedPrompts": ["Prompt 1", "Prompt 2", "Prompt 3"]
 }
@@ -47,7 +48,10 @@ func omcMakeKit(t *testing.T, root string) string {
 			t,
 			kit,
 			filepath.ToSlash(filepath.Join("skills", skill, "SKILL.md")),
-			fmt.Sprintf("---\nname: %s\ndescription: Description for %s\n---\n\n# %s\n", skill, skill, skill),
+			fmt.Sprintf(
+				"---\nname: %s\ndescription: Description for %s\n---\n\n# %s\n\n## When to use\n\nUse %s.\n\n## Procedure\n\nFollow steps.\n\n## Pitfalls\n\nAvoid mistakes.\n\n## Verification\n\nVerify results.\n",
+				skill, skill, skill, skill,
+			),
 		)
 	}
 	return kit

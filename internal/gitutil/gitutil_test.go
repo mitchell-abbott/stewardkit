@@ -1097,3 +1097,182 @@ func TestBlockedGlobMatcherReuseParity(t *testing.T) {
 		t.Fatalf("MatchBlockedStagedGlobs() = %v, want %v", gotBatch, wantBlocked)
 	}
 }
+
+func TestFormatGitErrDetailSanitizesSecretsURLsAndANSI(t *testing.T) {
+	t.Parallel()
+
+	ghpTok := "ghp_" + "1234567890abcdef1234567890abcdef1234"
+	fgPAT := "github_pat_" + strings.Repeat("Ab12Cd34Ef", 3)
+	pypiTok := "pypi-" + strings.Repeat("Zy98Xw76Vu", 4)
+	awsKey := "AKIA" + "IOSFODNN7REALKEY"
+	slackTok := "xoxb-" + "1234567890-abcdefghij"
+	stripeKey := "sk_live_" + "51AbCdEfGhIjKlMnOpQrStUv"
+	aiKey := "sk-proj-" + "AbCdEfGhIjKlMnOpQrStUvWx"
+	pemHdr := "-----BEGIN " + "PRIVATE KEY-----"
+	pemFtr := "-----END " + "PRIVATE KEY-----"
+	pemBody := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"
+
+	cases := []struct {
+		name         string
+		err          error
+		stderr       string
+		wantExact    string
+		wantContains []string
+		wantAbsent   []string
+	}{
+		{
+			name:      "clean_message_trimmed",
+			err:       errors.New("exit status 128"),
+			stderr:    "  fatal: not a git repository (or any of the parent directories): .git\n",
+			wantExact: "fatal: not a git repository (or any of the parent directories): .git",
+		},
+		{
+			name:   "url_userinfo_with_ghp_token",
+			err:    errors.New("exit status 128"),
+			stderr: "fatal: could not read from https://user:" + ghpTok + "@github.com/org/repo\n",
+			wantContains: []string{
+				"https://***REDACTED***@github.com/org/repo",
+			},
+			wantAbsent: []string{ghpTok, "user:"},
+		},
+		{
+			name:   "ansi_csi_osc_c1_bidi_and_cr_overwrite",
+			err:    errors.New("exit status 128"),
+			stderr: "\x1b[31mfatal:\x1b[0m \x1b]8;;https://evil.example\x07click\x1b]8;;\x07 \u009b1mbold\u009b0m \u202espoof\rFAKE\x1bPignored\x1b\\ ok\n",
+			wantContains: []string{
+				"fatal:", "click", "bold", "spoof FAKE", "ok",
+			},
+			wantAbsent: []string{
+				"\x1b", "\u009b", "\u202e", "\r", "evil.example", "ignored",
+			},
+		},
+		{
+			name:   "ansi_embedded_inside_url_credentials",
+			err:    errors.New("exit status 128"),
+			stderr: "fatal: \x1b[31mhttps://user:\x1b[1m" + ghpTok + "\x1b[0m@github.com/org/repo\x1b[0m",
+			wantContains: []string{
+				"https://***REDACTED***@github.com/org/repo",
+			},
+			wantAbsent: []string{ghpTok, "user:", "\x1b"},
+		},
+		{
+			name:   "standalone_secret_tokens_and_pem",
+			err:    errors.New("exit status 1"),
+			stderr: "tokens: " + ghpTok + " " + fgPAT + " " + pypiTok + " " + awsKey + " " + slackTok + " " + stripeKey + " " + aiKey + "\n" + pemHdr + "\n" + pemBody + "\n" + pemFtr,
+			wantContains: []string{
+				"ghp_***REDACTED***",
+				"github_pat_***REDACTED***",
+				"pypi-***REDACTED***",
+				"AKIA***REDACTED***",
+				"xoxb-***REDACTED***",
+				"sk_live_***REDACTED***",
+				"sk-proj-***REDACTED***",
+				"***REDACTED PEM KEY MATERIAL***",
+			},
+			wantAbsent: []string{ghpTok, fgPAT, pypiTok, awsKey, slackTok, stripeKey, aiKey, pemBody},
+		},
+		{
+			name:   "ansi_only_stderr_falls_back_to_sanitized_err",
+			err:    errors.New("git failed for \x1b[31mhttps://user:" + ghpTok + "@github.com/org/repo\x1b[0m"),
+			stderr: "  \x1b[31m\x1b[0m \n",
+			wantContains: []string{
+				"https://***REDACTED***@github.com/org/repo",
+			},
+			wantAbsent: []string{ghpTok, "user:", "\x1b"},
+		},
+		{
+			name:      "empty_both",
+			err:       nil,
+			stderr:    "   \t\n ",
+			wantExact: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := FormatGitErrDetail(tc.err, tc.stderr)
+			if tc.wantExact != "" || (tc.err == nil && strings.TrimSpace(tc.stderr) == "") {
+				if got != tc.wantExact {
+					t.Fatalf("FormatGitErrDetail() = %q, want %q", got, tc.wantExact)
+				}
+				return
+			}
+			for _, want := range tc.wantContains {
+				if !strings.Contains(got, want) {
+					t.Errorf("FormatGitErrDetail() = %q, want substring %q", got, want)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(got, absent) {
+					t.Errorf("FormatGitErrDetail() leaked %q in %q", absent, got)
+				}
+			}
+		})
+	}
+}
+
+func TestGitSubprocessErrorsSanitizeStderr(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := initTestRepo(t, "main")
+	ghpTok := "ghp_" + "1234567890abcdef1234567890abcdef1234"
+	secretURLRef := "https://user:" + ghpTok + "@github.com/org/repo"
+
+	assertSanitizedErr := func(t *testing.T, label string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s unexpectedly succeeded", label)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, ghpTok) || strings.Contains(msg, "user:") {
+			t.Fatalf("%s error leaked secret/userinfo: %q", label, msg)
+		}
+		if !strings.Contains(msg, "***REDACTED***") {
+			t.Fatalf("%s error missing redaction marker: %q", label, msg)
+		}
+	}
+
+	_, err := ChangedFiles(ctx, dir, secretURLRef)
+	assertSanitizedErr(t, "ChangedFiles", err)
+
+	_, err = DiffStat(ctx, dir, secretURLRef)
+	assertSanitizedErr(t, "DiffStat", err)
+
+	_, err = Diff(ctx, dir, secretURLRef)
+	assertSanitizedErr(t, "Diff", err)
+
+	var buf bytes.Buffer
+	err = DiffToWriter(ctx, dir, secretURLRef, &buf)
+	assertSanitizedErr(t, "DiffToWriter", err)
+
+	// RepoRoot on a non-git directory whose path contains a secret token.
+	nonGitSecretDir := filepath.Join(t.TempDir(), "repo-"+ghpTok)
+	if mkErr := os.MkdirAll(nonGitSecretDir, 0o755); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	_, err = RepoRoot(ctx, nonGitSecretDir)
+	if !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("RepoRoot(nonGitSecretDir) err = %v, want ErrNotGitRepo", err)
+	}
+	assertSanitizedErr(t, "RepoRoot", err)
+
+	// wrapGitErr preserves %w error unwrapping while stripping ANSI and redacting secrets.
+	baseErr := errors.New("exit status 128")
+	wrapped := wrapGitErr("inspect working tree status", baseErr, "\x1b[31mfatal: "+secretURLRef+"\x1b[0m\n")
+	if !errors.Is(wrapped, baseErr) {
+		t.Fatalf("wrapGitErr did not preserve %%w unwrapping: %v", wrapped)
+	}
+	if strings.Contains(wrapped.Error(), "\x1b") {
+		t.Fatalf("wrapGitErr leaked ANSI escape: %q", wrapped.Error())
+	}
+	assertSanitizedErr(t, "wrapGitErr", wrapped)
+
+	// ValidateGitRef sanitizes secrets and ANSI in malformed refs.
+	badRefErr := ValidateGitRef("-" + ghpTok)
+	if !errors.Is(badRefErr, ErrInvalidRef) {
+		t.Fatalf("ValidateGitRef(-secret) err = %v, want ErrInvalidRef", badRefErr)
+	}
+	assertSanitizedErr(t, "ValidateGitRef", badRefErr)
+}

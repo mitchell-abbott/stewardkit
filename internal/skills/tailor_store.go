@@ -93,6 +93,30 @@ type TailoredSkillMeta struct {
 	PromotedAt        string `json:"promoted_at,omitempty"`
 }
 
+// RedactedCopy returns a copy of TailoredSkillMeta with defense-in-depth secret
+// redaction applied to all string metadata fields.
+func (m TailoredSkillMeta) RedactedCopy() TailoredSkillMeta {
+	return TailoredSkillMeta{
+		Name:              prescreens.RedactSecretsInText(m.Name),
+		Description:       prescreens.RedactSecretsInText(m.Description),
+		Tailored:          m.Tailored,
+		Domain:            prescreens.RedactSecretsInText(m.Domain),
+		StewardKitVersion: prescreens.RedactSecretsInText(m.StewardKitVersion),
+		StackManifestHash: prescreens.RedactSecretsInText(m.StackManifestHash),
+		RulesHash:         prescreens.RedactSecretsInText(m.RulesHash),
+		GeneratedAt:       prescreens.RedactSecretsInText(m.GeneratedAt),
+		PromotedFrom:      prescreens.RedactSecretsInText(m.PromotedFrom),
+		PromotedAt:        prescreens.RedactSecretsInText(m.PromotedAt),
+	}
+}
+
+// MarshalJSON serializes TailoredSkillMeta with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (m TailoredSkillMeta) MarshalJSON() ([]byte, error) {
+	type tailoredSkillMetaAlias TailoredSkillMeta
+	return prescreens.MarshalJSONNoEscape(tailoredSkillMetaAlias(m.RedactedCopy()))
+}
+
 // TailoredSkillRecord represents a single inspected tailored skill and its freshness evaluation.
 type TailoredSkillRecord struct {
 	Domain    string              `json:"domain"`
@@ -102,6 +126,26 @@ type TailoredSkillRecord struct {
 	Freshness TailoredFreshness   `json:"freshness"`
 	Reason    string              `json:"reason,omitempty"`
 	Content   string              `json:"-"`
+}
+
+// RedactedCopy returns a copy of TailoredSkillRecord with defense-in-depth
+// secret redaction applied across all serialized string fields.
+func (r TailoredSkillRecord) RedactedCopy() TailoredSkillRecord {
+	return TailoredSkillRecord{
+		Domain:    prescreens.RedactSecretsInText(r.Domain),
+		Path:      prescreens.RedactSecretsInText(r.Path),
+		Storage:   r.Storage,
+		Meta:      r.Meta.RedactedCopy(),
+		Freshness: r.Freshness,
+		Reason:    prescreens.RedactSecretsInText(r.Reason),
+	}
+}
+
+// MarshalJSON serializes TailoredSkillRecord with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (r TailoredSkillRecord) MarshalJSON() ([]byte, error) {
+	type tailoredSkillRecordAlias TailoredSkillRecord
+	return prescreens.MarshalJSONNoEscape(tailoredSkillRecordAlias(r.RedactedCopy()))
 }
 
 // TailorStoreOptions configures cache/repo tailored skill store resolution and operations.
@@ -135,12 +179,65 @@ type TailoredSkillValidationRecord struct {
 	Warnings  []ValidationIssue   `json:"warnings"`
 }
 
+// RedactedCopy returns a deep copy of TailoredSkillValidationRecord with
+// guaranteed non-nil slices and defense-in-depth secret redaction.
+func (r TailoredSkillValidationRecord) RedactedCopy() TailoredSkillValidationRecord {
+	return TailoredSkillValidationRecord{
+		Domain:    prescreens.RedactSecretsInText(r.Domain),
+		Path:      prescreens.RedactSecretsInText(r.Path),
+		Storage:   r.Storage,
+		Meta:      r.Meta.RedactedCopy(),
+		Valid:     r.Valid,
+		Freshness: r.Freshness,
+		Reason:    prescreens.RedactSecretsInText(r.Reason),
+		Errors:    redactValidationIssues(r.Errors),
+		Warnings:  redactValidationIssues(r.Warnings),
+	}
+}
+
+// MarshalJSON serializes TailoredSkillValidationRecord with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (r TailoredSkillValidationRecord) MarshalJSON() ([]byte, error) {
+	type tailoredSkillValidationRecordAlias TailoredSkillValidationRecord
+	return prescreens.MarshalJSONNoEscape(tailoredSkillValidationRecordAlias(r.RedactedCopy()))
+}
+
 // TailorCacheCleanResult reports outcomes of PruneTailoredCache and ClearTailoredCache.
 type TailorCacheCleanResult struct {
 	CacheDir       string   `json:"cache_dir"`
 	RemovedDomains []string `json:"removed_domains"`
 	KeptDomains    []string `json:"kept_domains"`
 	Skipped        []string `json:"skipped,omitempty"`
+}
+
+// RedactedCopy returns a deep copy of TailorCacheCleanResult with guaranteed
+// non-nil RemovedDomains/KeptDomains slices and defense-in-depth secret redaction.
+func (r *TailorCacheCleanResult) RedactedCopy() TailorCacheCleanResult {
+	if r == nil {
+		return TailorCacheCleanResult{
+			RemovedDomains: []string{},
+			KeptDomains:    []string{},
+		}
+	}
+	var skipped []string
+	if len(r.Skipped) > 0 {
+		skipped = prescreens.RedactStringSlice(r.Skipped)
+	}
+	return TailorCacheCleanResult{
+		CacheDir:       prescreens.RedactSecretsInText(r.CacheDir),
+		RemovedDomains: prescreens.RedactStringSlice(r.RemovedDomains),
+		KeptDomains:    prescreens.RedactStringSlice(r.KeptDomains),
+		Skipped:        skipped,
+	}
+}
+
+// MarshalJSON serializes TailorCacheCleanResult with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (r TailorCacheCleanResult) MarshalJSON() ([]byte, error) {
+	type tailorCacheCleanResultAlias TailorCacheCleanResult
+	return prescreens.MarshalJSONNoEscape(tailorCacheCleanResultAlias(r.RedactedCopy()))
 }
 
 // PromoteTailoredOptions configures PromoteTailoredSkill.
@@ -164,6 +261,23 @@ type PromoteAction struct {
 	Status     string `json:"status"` // "promoted", "would_promote", "overwritten", "would_overwrite"
 }
 
+// RedactedCopy returns a copy of PromoteAction with defense-in-depth secret
+// redaction applied.
+func (a PromoteAction) RedactedCopy() PromoteAction {
+	return PromoteAction{
+		Harness:    prescreens.RedactSecretsInText(a.Harness),
+		TargetPath: prescreens.RedactSecretsInText(a.TargetPath),
+		Status:     prescreens.RedactSecretsInText(a.Status),
+	}
+}
+
+// MarshalJSON serializes PromoteAction with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (a PromoteAction) MarshalJSON() ([]byte, error) {
+	type promoteActionAlias PromoteAction
+	return prescreens.MarshalJSONNoEscape(promoteActionAlias(a.RedactedCopy()))
+}
+
 // PromoteTailoredResult summarizes PromoteTailoredSkill results.
 type PromoteTailoredResult struct {
 	Domain       string          `json:"domain"`
@@ -173,6 +287,37 @@ type PromoteTailoredResult struct {
 	DryRun       bool            `json:"dry_run"`
 	PromotedAt   string          `json:"promoted_at"`
 	Actions      []PromoteAction `json:"actions"`
+}
+
+// RedactedCopy returns a deep copy of PromoteTailoredResult with a guaranteed
+// non-nil Actions slice and defense-in-depth secret redaction.
+func (r *PromoteTailoredResult) RedactedCopy() PromoteTailoredResult {
+	if r == nil {
+		return PromoteTailoredResult{
+			Actions: []PromoteAction{},
+		}
+	}
+	actions := make([]PromoteAction, len(r.Actions))
+	for i, a := range r.Actions {
+		actions[i] = a.RedactedCopy()
+	}
+	return PromoteTailoredResult{
+		Domain:       prescreens.RedactSecretsInText(r.Domain),
+		SourcePath:   prescreens.RedactSecretsInText(r.SourcePath),
+		PromotedFrom: prescreens.RedactSecretsInText(r.PromotedFrom),
+		Target:       prescreens.RedactSecretsInText(r.Target),
+		DryRun:       r.DryRun,
+		PromotedAt:   prescreens.RedactSecretsInText(r.PromotedAt),
+		Actions:      actions,
+	}
+}
+
+// MarshalJSON serializes PromoteTailoredResult with SetEscapeHTML(false),
+// guaranteed non-nil Actions (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (r PromoteTailoredResult) MarshalJSON() ([]byte, error) {
+	type promoteTailoredResultAlias PromoteTailoredResult
+	return prescreens.MarshalJSONNoEscape(promoteTailoredResultAlias(r.RedactedCopy()))
 }
 
 // ValidateDomainSlug validates and trims a specialist domain slug.

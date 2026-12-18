@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 )
 
 // All regular expressions are compiled once at package init using Go's linear-time RE2 engine
@@ -564,30 +566,32 @@ func RedactSecretsInText(text string) string {
 	return out
 }
 
-// SanitizeSubprocessErrorText strips URL userinfo credentials (including short
-// passwords, user-only tokens, email-style usernames, and passwords containing '@')
-// and redacts all detected secrets (tokens, PEM private key blocks, etc.) from
+// SanitizeSubprocessErrorText strips ANSI/C1/terminal escape and BiDi control
+// sequences, strips URL userinfo credentials (including short passwords,
+// user-only tokens, email-style usernames, and passwords containing '@'), and
+// redacts all detected secrets (tokens, PEM private key blocks, etc.) from
 // subprocess error output in strictly linear O(N) time.
 func SanitizeSubprocessErrorText(text string) string {
 	if text == "" {
 		return ""
 	}
-	cleaned := text
+	cleaned := gitutil.StripTerminalControlsMultiline(text)
 	if strings.Contains(cleaned, "://") && strings.Contains(cleaned, "@") {
 		cleaned = urlUserinfoSubprocessRE.ReplaceAllString(cleaned, "${1}***REDACTED***@${3}")
 	}
 	return RedactSecretsInText(cleaned)
 }
 
-// FormatGitErrDetail returns a trimmed, secret-sanitized error detail for a failed
-// git subprocess, preferring stderr when non-empty and falling back to err.Error().
+// FormatGitErrDetail returns a trimmed, terminal-safe, secret-sanitized error
+// detail for a failed git subprocess, preferring stderr when non-empty and
+// falling back to err.Error().
 func FormatGitErrDetail(err error, stderr string) string {
-	if s := strings.TrimSpace(stderr); s != "" {
-		return SanitizeSubprocessErrorText(s)
+	if s := strings.TrimSpace(SanitizeSubprocessErrorText(stderr)); s != "" {
+		return s
 	}
 	if err != nil {
-		if s := strings.TrimSpace(err.Error()); s != "" {
-			return SanitizeSubprocessErrorText(s)
+		if s := strings.TrimSpace(SanitizeSubprocessErrorText(err.Error())); s != "" {
+			return s
 		}
 	}
 	return ""
