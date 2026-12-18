@@ -1039,13 +1039,13 @@ func TestCheckBarPrescreensAndUntrackedAdversarial(t *testing.T) {
 		}
 	}
 
-	// --no-prescreens omits all prescreen checks and passes (since protected/doc_readers/figures are clean)
+	// --no-prescreens omits all prescreen checks and passes (since protected/doc_readers/figures/specialist_generated_at are clean)
 	noPsRep, err := RunCheckBar(ctx, repo, Options{IncludePrescreens: Bool(false), HomeDir: home})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !noPsRep.OK || len(noPsRep.Checks) != 3 || len(noPsRep.PrescreenFindings) != 0 {
-		t.Errorf("--no-prescreens expected 3 clean checks, got ok=%v checks=%+v findings=%+v", noPsRep.OK, noPsRep.Checks, noPsRep.PrescreenFindings)
+	if !noPsRep.OK || len(noPsRep.Checks) != 4 || len(noPsRep.PrescreenFindings) != 0 {
+		t.Errorf("--no-prescreens expected 4 clean checks, got ok=%v checks=%+v findings=%+v", noPsRep.OK, noPsRep.Checks, noPsRep.PrescreenFindings)
 	}
 
 	// bar.performance_audit = false skips perf_prescreen
@@ -1247,6 +1247,7 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 			"protected_violations",
 			"doc_readers",
 			"figure_violations",
+			"specialist_generated_at_violations",
 			"prescreen_findings",
 			"parse_errors",
 		} {
@@ -1295,6 +1296,30 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 			t.Errorf("FigureViolation.MarshalJSON unexpectedly HTML-escaped output: %s", string(fvDirect))
 		}
 
+		sv := SpecialistGeneratedAtViolation{
+			File:               ".stewardkit/specialists/" + pat + "/SKILL.md",
+			Reason:             "invalid generated_at " + credURL + " <raw>",
+			BaseGeneratedAt:    "2026-12-18T02:43:00Z " + pat,
+			CurrentGeneratedAt: "2026-12-18T03:00:00Z " + credURL,
+		}
+		svJSON, err := json.Marshal(sv)
+		if err != nil {
+			t.Fatalf("json.Marshal(SpecialistGeneratedAtViolation): %v", err)
+		}
+		svStr := string(svJSON)
+		for _, bad := range []string{pat, urlPw} {
+			if strings.Contains(svStr, bad) {
+				t.Errorf("SpecialistGeneratedAtViolation.MarshalJSON leaked %q: %s", bad, svStr)
+			}
+		}
+		svDirect, err := sv.MarshalJSON()
+		if err != nil {
+			t.Fatalf("sv.MarshalJSON(): %v", err)
+		}
+		if strings.Contains(string(svDirect), `\u003c`) {
+			t.Errorf("SpecialistGeneratedAtViolation.MarshalJSON unexpectedly HTML-escaped output: %s", string(svDirect))
+		}
+
 		dirtyReport := CheckBarReport{
 			OK:       false,
 			Mode:     config.ModeProject,
@@ -1312,7 +1337,8 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 					Language: "python",
 				},
 			},
-			FigureViolations: []FigureViolation{fv},
+			FigureViolations:                []FigureViolation{fv},
+			SpecialistGeneratedAtViolations: []SpecialistGeneratedAtViolation{sv},
 			PrescreenFindings: []prescreens.PrescreenFinding{
 				{
 					Category: prescreens.CategorySecret,
@@ -1358,6 +1384,7 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 			"protected_violations",
 			"doc_readers",
 			"figure_violations",
+			"specialist_generated_at_violations",
 			"prescreen_findings",
 			"parse_errors",
 		} {
@@ -1888,8 +1915,8 @@ func TestCheckBarSharedGitContextEdgeCases(t *testing.T) {
 	if !nonGitRep.OK {
 		t.Fatalf("non-git repo expected ok=true, got checks=%+v", nonGitRep.Checks)
 	}
-	if len(nonGitRep.Checks) != 3 {
-		t.Errorf("non-git repo expected 3 checks (no prescreens), got %d: %+v", len(nonGitRep.Checks), nonGitRep.Checks)
+	if len(nonGitRep.Checks) != 4 {
+		t.Errorf("non-git repo expected 4 checks (no prescreens), got %d: %+v", len(nonGitRep.Checks), nonGitRep.Checks)
 	}
 	nonGitProt := findCheck(t, nonGitRep.Checks, "protected_files")
 	if nonGitProt.Status != checks.StatusWarn || !strings.Contains(nonGitProt.Detail, "not a git repository") {
@@ -2809,6 +2836,282 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 	if _, err := CheckProtectedFilesGate(ctx, repo, nil, false, nil); err == nil {
 		t.Errorf("expected error for nil config")
 	}
+
+	t.Run("specialist_generated_at_hard_rule", func(t *testing.T) {
+		renderSkill := func(ver, genAtLine, body string) string {
+			return "---\n" +
+				"name: stewardkit-tailored-backend\n" +
+				"description: \"Repo-tailored Backend Specialist\"\n" +
+				"tailored: true\n" +
+				"domain: backend\n" +
+				"stewardkit_version: \"" + ver + "\"\n" +
+				"stack_manifest_hash: \"" + strings.Repeat("a", 64) + "\"\n" +
+				"rules_hash: \"" + strings.Repeat("b", 64) + "\"\n" +
+				genAtLine + "\n" +
+				"---\n\n" +
+				body
+		}
+		baseGenAt := "2026-12-18T02:43:00Z"
+		updatedGenAt := "2026-12-18T05:15:00Z"
+		baseBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 module.\n"
+		editedBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 module with updated architecture guidance.\n"
+
+		setupSpecialistRepo := func(t *testing.T, storage, repoDir string) (string, string) {
+			t.Helper()
+			base := t.TempDir()
+			h := filepath.Join(base, "home")
+			r := filepath.Join(base, "repo")
+			if err := os.MkdirAll(h, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			initGitRepoTest(t, r, "main")
+			tomlCfg := "[stewardkit]\nprofile = \"strict\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n" +
+				"[stewardkit.bar]\nprotected_files = []\nrequire_tests_doc_parity = false\nno_test_figures_in_docs = false\n\n" +
+				"[stewardkit.tests]\ncheck_doc_readers = false\n\n" +
+				"[stewardkit.specialists]\nstorage = \"" + storage + "\"\nrepo_dir = \"" + repoDir + "\"\n"
+			writeFileTest(t, r, ".stewardkit.toml", tomlCfg)
+			writeFileTest(t, r, repoDir+"/backend/SKILL.md", renderSkill("1.2.1", `generated_at: "`+baseGenAt+`"`, baseBody))
+			writeFileTest(t, r, repoDir+"/docs/SKILL.md", renderSkill("1.2.1", `generated_at: "`+baseGenAt+`"`, baseBody))
+			writeFileTest(t, r, repoDir+"/legacy/SKILL.md", "# Legacy guide without frontmatter\n")
+			runGitTest(t, r, "add", ".")
+			runGitTest(t, r, "commit", "-m", "initial specialists")
+			runGitTest(t, r, "checkout", "-b", "feat/spec-check")
+			return h, r
+		}
+
+		// 1. All 4 frontmatter/body combinations + --allow-protected non-bypass + CRLF + quoting.
+		t.Run("four_combinations_and_allow_protected_no_bypass", func(t *testing.T) {
+			h, r := setupSpecialistRepo(t, "repo", ".stewardkit/specialists")
+
+			// (a) Frontmatter-only change + unchanged generated_at -> PASS
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.2", `generated_at: "`+baseGenAt+`"`, baseBody))
+			rep, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("frontmatter-only unchanged: %v", err)
+			}
+			c := findCheck(t, rep.Checks, "specialist_generated_at")
+			if !rep.OK || c.Status != checks.StatusPass || len(rep.SpecialistGeneratedAtViolations) != 0 {
+				t.Errorf("frontmatter-only unchanged: ok=%v check=%+v violations=%+v", rep.OK, c, rep.SpecialistGeneratedAtViolations)
+			}
+
+			// (a2) Frontmatter-only change with CRLF + single-quoted identical generated_at -> PASS
+			crlfContent := strings.ReplaceAll(renderSkill("1.2.3", `generated_at: '`+baseGenAt+`'`, baseBody), "\n", "\r\n")
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md", crlfContent)
+			repCRLF, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("frontmatter-only CRLF: %v", err)
+			}
+			if !repCRLF.OK || findCheck(t, repCRLF.Checks, "specialist_generated_at").Status != checks.StatusPass {
+				t.Errorf("frontmatter-only CRLF should PASS: ok=%v checks=%+v", repCRLF.OK, repCRLF.Checks)
+			}
+
+			// (b) Frontmatter-only change + changed generated_at -> FAIL (even with AllowProtected=true!)
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.2", `generated_at: "`+updatedGenAt+`"`, baseBody))
+			repBump, err := RunCheckBar(ctx, r, Options{HomeDir: h, AllowProtected: true, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("frontmatter-only bumped: %v", err)
+			}
+			cBump := findCheck(t, repBump.Checks, "specialist_generated_at")
+			if repBump.OK || cBump.Status != checks.StatusFail || len(repBump.SpecialistGeneratedAtViolations) != 1 {
+				t.Fatalf("frontmatter-only bumped with AllowProtected=true must still FAIL: ok=%v check=%+v violations=%+v", repBump.OK, cBump, repBump.SpecialistGeneratedAtViolations)
+			}
+			vBump := repBump.SpecialistGeneratedAtViolations[0]
+			if vBump.File != ".stewardkit/specialists/backend/SKILL.md" ||
+				vBump.BaseGeneratedAt != baseGenAt ||
+				vBump.CurrentGeneratedAt != updatedGenAt ||
+				!strings.Contains(vBump.Reason, "without any Markdown body change") {
+				t.Errorf("unexpected frontmatter-only bump violation: %+v", vBump)
+			}
+
+			// (c) Markdown body changed + unchanged generated_at -> FAIL
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.1", `generated_at: "`+baseGenAt+`"`, editedBody))
+			repBodyNoBump, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("body-only unchanged: %v", err)
+			}
+			cBodyNoBump := findCheck(t, repBodyNoBump.Checks, "specialist_generated_at")
+			if repBodyNoBump.OK || cBodyNoBump.Status != checks.StatusFail || len(repBodyNoBump.SpecialistGeneratedAtViolations) != 1 {
+				t.Fatalf("body-only unchanged must FAIL: ok=%v check=%+v violations=%+v", repBodyNoBump.OK, cBodyNoBump, repBodyNoBump.SpecialistGeneratedAtViolations)
+			}
+			if !strings.Contains(repBodyNoBump.SpecialistGeneratedAtViolations[0].Reason, "without updating frontmatter 'generated_at'") {
+				t.Errorf("unexpected body-only violation reason: %+v", repBodyNoBump.SpecialistGeneratedAtViolations[0])
+			}
+
+			// (d) Markdown body changed + invalid RFC3339 generated_at -> FAIL
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.1", `generated_at: "not-a-timestamp"`, editedBody))
+			repBadTS, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("invalid RFC3339: %v", err)
+			}
+			if repBadTS.OK || findCheck(t, repBadTS.Checks, "specialist_generated_at").Status != checks.StatusFail ||
+				len(repBadTS.SpecialistGeneratedAtViolations) != 1 ||
+				!strings.Contains(repBadTS.SpecialistGeneratedAtViolations[0].Reason, "RFC3339") {
+				t.Errorf("invalid RFC3339 must FAIL: ok=%v violations=%+v", repBadTS.OK, repBadTS.SpecialistGeneratedAtViolations)
+			}
+
+			// (e) Missing frontmatter / generated_at on modified existing specialist -> FAIL
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md", "# Stripped frontmatter\n")
+			repMissingFM, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("missing frontmatter: %v", err)
+			}
+			if repMissingFM.OK || len(repMissingFM.SpecialistGeneratedAtViolations) != 1 ||
+				!strings.Contains(repMissingFM.SpecialistGeneratedAtViolations[0].Reason, "missing valid YAML frontmatter 'generated_at'") {
+				t.Errorf("missing frontmatter must FAIL: ok=%v violations=%+v", repMissingFM.OK, repMissingFM.SpecialistGeneratedAtViolations)
+			}
+
+			// (f) Markdown body changed + valid RFC3339 updated generated_at (committed) -> PASS
+			writeFileTest(t, r, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.1", `generated_at: "`+updatedGenAt+`"`, editedBody))
+			runGitTest(t, r, "add", ".stewardkit/specialists/backend/SKILL.md")
+			runGitTest(t, r, "commit", "-m", "update backend specialist body and generated_at")
+			repValid, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("body+generated_at valid: %v", err)
+			}
+			if !repValid.OK || findCheck(t, repValid.Checks, "specialist_generated_at").Status != checks.StatusPass {
+				t.Errorf("body+generated_at valid must PASS: ok=%v checks=%+v", repValid.OK, repValid.Checks)
+			}
+		})
+
+		// 2. Newly added, deleted, legacy non-frontmatter base, and non-matching paths -> PASS.
+		t.Run("new_deleted_legacy_and_non_matching_paths", func(t *testing.T) {
+			h, r := setupSpecialistRepo(t, "repo", ".stewardkit/specialists")
+			// Newly added specialist
+			writeFileTest(t, r, ".stewardkit/specialists/frontend/SKILL.md",
+				renderSkill("1.2.1", `generated_at: "`+updatedGenAt+`"`, baseBody))
+			// Deleted existing specialist
+			if err := os.Remove(filepath.Join(r, ".stewardkit", "specialists", "docs", "SKILL.md")); err != nil {
+				t.Fatal(err)
+			}
+			// Modified legacy base file lacking frontmatter -> skipped cleanly
+			writeFileTest(t, r, ".stewardkit/specialists/legacy/SKILL.md", "# Updated legacy guide\n")
+			// Nested / top-level non-matching paths -> ignored
+			writeFileTest(t, r, ".stewardkit/specialists/backend/nested/SKILL.md", "# Nested\n")
+			writeFileTest(t, r, ".stewardkit/specialists/SKILL.md", "# Top-level\n")
+			runGitTest(t, r, "add", "-A")
+			runGitTest(t, r, "commit", "-m", "add, delete, and touch non-matching specialist paths")
+
+			rep, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("new/deleted/legacy RunCheckBar: %v", err)
+			}
+			c := findCheck(t, rep.Checks, "specialist_generated_at")
+			if !rep.OK || c.Status != checks.StatusPass || len(rep.SpecialistGeneratedAtViolations) != 0 {
+				t.Errorf("new/deleted/legacy expected PASS, got ok=%v check=%+v violations=%+v", rep.OK, c, rep.SpecialistGeneratedAtViolations)
+			}
+		})
+
+		// 3. Symlinked SKILL.md replacing existing specialist -> FAIL closed.
+		t.Run("symlink_specialist_fails_closed", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX symlink test skipped on Windows")
+			}
+			h, r := setupSpecialistRepo(t, "repo", ".stewardkit/specialists")
+			target := filepath.Join(r, "external.md")
+			writeFileTest(t, r, "external.md", renderSkill("1.2.1", `generated_at: "`+updatedGenAt+`"`, editedBody))
+			skillPath := filepath.Join(r, ".stewardkit", "specialists", "backend", "SKILL.md")
+			if err := os.Remove(skillPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, skillPath); err != nil {
+				t.Fatal(err)
+			}
+
+			rep, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("symlink RunCheckBar: %v", err)
+			}
+			c := findCheck(t, rep.Checks, "specialist_generated_at")
+			if rep.OK || c.Status != checks.StatusFail || len(rep.SpecialistGeneratedAtViolations) != 1 ||
+				!strings.Contains(rep.SpecialistGeneratedAtViolations[0].Reason, "symlink") {
+				t.Errorf("symlinked SKILL.md must FAIL closed: ok=%v check=%+v violations=%+v", rep.OK, c, rep.SpecialistGeneratedAtViolations)
+			}
+		})
+
+		// 4. Custom specialists.repo_dir, storage="cache", Global Mode, non-git, unborn HEAD, and gate errors.
+		t.Run("custom_repo_dir_cache_global_nongit_unborn_and_errors", func(t *testing.T) {
+			// Custom repo_dir
+			h, r := setupSpecialistRepo(t, "repo", "team/custom-specialists")
+			writeFileTest(t, r, "team/custom-specialists/backend/SKILL.md",
+				renderSkill("1.2.2", `generated_at: "`+updatedGenAt+`"`, baseBody))
+			repCustom, err := RunCheckBar(ctx, r, Options{HomeDir: h, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("custom repo_dir RunCheckBar: %v", err)
+			}
+			if repCustom.OK || findCheck(t, repCustom.Checks, "specialist_generated_at").Status != checks.StatusFail ||
+				len(repCustom.SpecialistGeneratedAtViolations) != 1 ||
+				repCustom.SpecialistGeneratedAtViolations[0].File != "team/custom-specialists/backend/SKILL.md" {
+				t.Errorf("custom repo_dir violation mismatch: ok=%v violations=%+v", repCustom.OK, repCustom.SpecialistGeneratedAtViolations)
+			}
+
+			// storage = "cache" -> skipped PASS
+			hCache, rCache := setupSpecialistRepo(t, "cache", ".stewardkit/specialists")
+			writeFileTest(t, rCache, ".stewardkit/specialists/backend/SKILL.md",
+				renderSkill("1.2.2", `generated_at: "`+updatedGenAt+`"`, baseBody))
+			repCache, err := RunCheckBar(ctx, rCache, Options{HomeDir: hCache, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("cache storage RunCheckBar: %v", err)
+			}
+			cCache := findCheck(t, repCache.Checks, "specialist_generated_at")
+			if !repCache.OK || cCache.Status != checks.StatusPass || !strings.Contains(cCache.Detail, "storage is not repo") {
+				t.Errorf("storage=cache expected PASS skip, got %+v", cCache)
+			}
+
+			// Global Mode -> skipped PASS
+			globalCfg, _ := config.DefaultConfigForProfile("strict")
+			globalCfg.Mode = config.ModeGlobal
+			globalCfg.Specialists.Storage = "repo"
+			gRes, err := CheckSpecialistGeneratedAtGate(ctx, r, globalCfg, nil)
+			if err != nil {
+				t.Fatalf("global gate err: %v", err)
+			}
+			if gRes.Status != checks.StatusPass || !strings.Contains(gRes.Detail, "not in project mode") {
+				t.Errorf("global gate = %+v, want PASS skip", gRes)
+			}
+
+			// Non-git directory -> skipped PASS
+			nonGitDir := t.TempDir()
+			projRepoCfg, _ := config.DefaultConfigForProfile("strict")
+			projRepoCfg.Mode = config.ModeProject
+			projRepoCfg.Specialists.Storage = "repo"
+			ngRes, err := CheckSpecialistGeneratedAtGate(ctx, nonGitDir, projRepoCfg, nil)
+			if err != nil {
+				t.Fatalf("non-git gate err: %v", err)
+			}
+			if ngRes.Status != checks.StatusPass || !strings.Contains(ngRes.Detail, "not a git repository") {
+				t.Errorf("non-git gate = %+v, want PASS skip", ngRes)
+			}
+
+			// Unborn HEAD -> skipped PASS
+			unbornDir := filepath.Join(t.TempDir(), "unborn")
+			initGitRepoTest(t, unbornDir, "main")
+			ubRes, err := CheckSpecialistGeneratedAtGate(ctx, unbornDir, projRepoCfg, nil)
+			if err != nil {
+				t.Fatalf("unborn gate err: %v", err)
+			}
+			if ubRes.Status != checks.StatusPass || !strings.Contains(ubRes.Detail, "no commits yet") {
+				t.Errorf("unborn gate = %+v, want PASS skip", ubRes)
+			}
+
+			// Nil config & option-like baseRef -> CheckBarError
+			if _, err := CheckSpecialistGeneratedAtGate(ctx, r, nil, nil); err == nil {
+				t.Errorf("expected error for nil config")
+			}
+			if _, err := CheckSpecialistGeneratedAtGate(ctx, r, projRepoCfg, String("--upload-pack=evil")); err == nil {
+				t.Errorf("expected error for option-like baseRef")
+			} else {
+				var cbErr *CheckBarError
+				if !errors.As(err, &cbErr) {
+					t.Errorf("expected *CheckBarError, got %T: %v", err, err)
+				}
+			}
+		})
+	})
 }
 
 func TestCheckNoTestFiguresGate(t *testing.T) {

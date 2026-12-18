@@ -5,8 +5,8 @@ tailored: true
 domain: code-review
 stewardkit_version: "1.2.1"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "c048e5b3f9b70d59def1b11c75f9fd359abbb03b29718733d0abba067f315d87"
-generated_at: "2026-12-18T02:43:00Z"
+rules_hash: "5e81d80240b37882201e73d127b622b693fca4fe11667062b51f170ca972b8ac"
+generated_at: "2026-12-18T04:24:00Z"
 ---
 
 # Code Review Specialist (`stewardkit`)
@@ -35,6 +35,7 @@ Every change must preserve the owner-confirmed product contract in `docs/intent.
 - **Generic Synced Rules & Managed-Block Engine (`internal/markers`, `internal/templates`, `internal/installer`):** Synced blocks bounded by standalone `<!-- stewardkit:start -->` and `<!-- stewardkit:end -->` markers MUST point generically to `.stewardkit.toml` keys (never baking concrete config values except GitHub Copilot's `applyTo:` frontmatter), preserve surrounding unmanaged user rules and `CRLF`/`LF` line endings byte-for-byte, keep `CLAUDE.md` compact (`< 3,500` bytes) and Antigravity targets under `24,000` bytes, and remain strictly idempotent.
 - **Universal Language-Registry Parity Rule (`AGENTS.md`, `docs/intent.md` 1.18):** Every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker MUST maintain 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`). Unlinked ad-hoc extension maps and duplicated per-language test-file classifiers are **banned**: require an explicit per-language capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), verify test-path classification delegates to `testparsers.MatchesTestPath`, and confirm CI lock coverage in `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`, including `internal/simplify`'s `SimplifyLanguageRegistry` and `SimplifyCompanionRegistry`).
 - **Rolling Release Branch Policy (`AGENTS.md`):** Releasable PRs (product code under `cmd/` and `internal/`, `embed.go`, `embed_test.go`, skills, rules, manifests, user/technical docs, `CHANGELOG.md`, tests, synced shims, `go.mod`/`go.sum`, installers, `.pre-commit-hooks.yaml`, `.stewardkit.toml`) target `release/next`; non-releasable maintenance PRs (`.github/**` except Copilot instructions, `tools/`, `docs/nits/`, `docs/findings*`, repo meta files) target `main` (with `--label allow-main` if touching `README.md` or gated files).
+- **Specialist `generated_at` Hard Rule (`AGENTS.md`):** `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and `check-delivery`).
 
 ## Domain Failure Modes & Anti-Patterns
 

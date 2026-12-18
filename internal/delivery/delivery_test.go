@@ -179,6 +179,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		"tests_parity",
 		"protected_files",
 		"no_test_figures_in_docs",
+		"specialist_generated_at",
 		"secret_scan",
 		"python_compat",
 		"perf_prescreen",
@@ -771,6 +772,78 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 	if _, exists := bn2["secret_scan"]; exists {
 		t.Errorf("expected secret_scan omitted when NoPrescreens=true")
 	}
+
+	t.Run("specialist_generated_at_gate", func(t *testing.T) {
+		specHome, specRepo := setupDeliveryRepo(t, "pull-request", "main")
+		cfg, err := config.Load(ctx, specRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Specialists.Storage = "repo"
+		cfg.Specialists.RepoDir = ".stewardkit/specialists"
+		if _, err := config.WriteConfig(specRepo, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		makeSkill := func(ver, genAt, body string) string {
+			return "---\n" +
+				"name: stewardkit-tailored-backend\n" +
+				"description: \"Repo-tailored Backend Specialist\"\n" +
+				"tailored: true\n" +
+				"domain: backend\n" +
+				"stewardkit_version: \"" + ver + "\"\n" +
+				"stack_manifest_hash: \"" + strings.Repeat("a", 64) + "\"\n" +
+				"rules_hash: \"" + strings.Repeat("b", 64) + "\"\n" +
+				"generated_at: \"" + genAt + "\"\n" +
+				"---\n\n" +
+				body
+		}
+		baseGenAt := "2026-12-18T02:43:00Z"
+		updatedGenAt := "2026-12-18T05:00:00Z"
+		baseBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 backend.\n"
+		editedBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 backend updated.\n"
+
+		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.1", baseGenAt, baseBody))
+		runGitTest(t, specRepo, "add", ".")
+		runGitTest(t, specRepo, "commit", "-m", "enable repo storage and add specialist")
+
+		runGitTest(t, specRepo, "checkout", "-b", "feat/spec-delivery")
+		// Violating frontmatter-only generated_at bump -> CheckDelivery FAILS even with AllowProtected=true
+		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, baseBody))
+		runGitTest(t, specRepo, "add", ".stewardkit/specialists/backend/SKILL.md")
+		runGitTest(t, specRepo, "commit", "-m", "bump generated_at without body change")
+
+		repFail, err := CheckDelivery(ctx, specRepo, DeliveryOptions{
+			SkipCI:         true,
+			AllowProtected: true,
+			HomeDir:        specHome,
+			DiskUsageFn:    ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery violating bump: %v", err)
+		}
+		bnFail := checksByName(repFail.Checks)
+		if repFail.OK || bnFail["specialist_generated_at"].Status != checks.StatusFail {
+			t.Fatalf("expected delivery FAIL on specialist_generated_at, got ok=%v check=%+v", repFail.OK, bnFail["specialist_generated_at"])
+		}
+
+		// Compliant body edit + valid RFC3339 generated_at -> CheckDelivery PASSES
+		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, editedBody))
+		runGitTest(t, specRepo, "add", ".stewardkit/specialists/backend/SKILL.md")
+		runGitTest(t, specRepo, "commit", "-m", "update body along with generated_at")
+
+		repPass, err := CheckDelivery(ctx, specRepo, DeliveryOptions{
+			SkipCI:      true,
+			HomeDir:     specHome,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery compliant body edit: %v", err)
+		}
+		bnPass := checksByName(repPass.Checks)
+		if !repPass.OK || bnPass["specialist_generated_at"].Status != checks.StatusPass {
+			t.Fatalf("expected delivery PASS on compliant specialist edit, got ok=%v check=%+v all=%+v", repPass.OK, bnPass["specialist_generated_at"], repPass.Checks)
+		}
+	})
 }
 
 func TestResolveGhExecutable_Security(t *testing.T) {

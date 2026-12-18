@@ -2859,6 +2859,169 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 			t.Fatalf("cobra failed to bind --domain before '--' with positional path: out=%q err=%v", vOut, err)
 		}
 	})
+
+	t.Run("specialist_generated_at_config_matrix", func(t *testing.T) {
+		makeSkill := func(ver, genAt, body string) string {
+			return "---\n" +
+				"name: stewardkit-tailored-backend\n" +
+				"description: \"Repo-tailored Backend Specialist\"\n" +
+				"tailored: true\n" +
+				"domain: backend\n" +
+				"stewardkit_version: \"" + ver + "\"\n" +
+				"stack_manifest_hash: \"" + strings.Repeat("a", 64) + "\"\n" +
+				"rules_hash: \"" + strings.Repeat("b", 64) + "\"\n" +
+				"generated_at: \"" + genAt + "\"\n" +
+				"---\n\n" +
+				body
+		}
+		baseGenAt := "2026-12-18T02:43:00Z"
+		updatedGenAt := "2026-12-18T05:30:00Z"
+		baseBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 module.\n"
+		editedBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 module updated.\n"
+
+		findJSONCheck := func(t *testing.T, payload map[string]any, name string) map[string]any {
+			t.Helper()
+			rawChecks, _ := payload["checks"].([]any)
+			for _, item := range rawChecks {
+				m, _ := item.(map[string]any)
+				if m["name"] == name {
+					return m
+				}
+			}
+			t.Fatalf("check %q not found in payload checks: %v", name, rawChecks)
+			return nil
+		}
+
+		// 1. Project Mode across light, standard, strict with storage="repo" (and custom repo_dir on strict).
+		for _, tc := range []struct {
+			profile string
+			repoDir string
+		}{
+			{profile: "light", repoDir: ".stewardkit/specialists"},
+			{profile: "standard", repoDir: ".stewardkit/specialists"},
+			{profile: "strict", repoDir: "custom/specs"},
+		} {
+			t.Run("profile_"+tc.profile, func(t *testing.T) {
+				repoDir := filepath.Join(tmpDir, "spec_gen_"+tc.profile)
+				if _, err := installer.InitRepo(ctx, repoDir, installer.InitOptions{
+					Profile:               omcStrPtr(tc.profile),
+					Harnesses:             []string{"claude"},
+					RequireTestsDocParity: omcBoolPtr(false),
+					MinFreeDiskGB:         omcFloatPtr(0.0),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := config.Load(ctx, repoDir, config.LoadOptions{DisableLocal: true, DisableUser: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Specialists.Storage = "repo"
+				cfg.Specialists.RepoDir = tc.repoDir
+				if _, err := config.WriteConfig(repoDir, cfg, false); err != nil {
+					t.Fatal(err)
+				}
+				skillRel := tc.repoDir + "/backend/SKILL.md"
+				writeFixtureFile(t, repoDir, skillRel, makeSkill("1.2.1", baseGenAt, baseBody))
+				cmInitGitRepo(t, repoDir, "main", true)
+				runGitFixture(t, repoDir, "checkout", "-b", "feat/spec-"+tc.profile)
+
+				// Violating frontmatter-only generated_at bump -> exit 1 in both JSON & human table output
+				writeFixtureFile(t, repoDir, skillRel, makeSkill("1.2.2", updatedGenAt, baseBody))
+				jCode, jOut, jErr := runCLI(t, nil, "check-bar", repoDir, "--home", home, "--no-prescreens", "--json")
+				if jCode != 1 {
+					t.Fatalf("[%s] expected exit 1 on generated_at violation, got %d (out=%s err=%s)", tc.profile, jCode, jOut, jErr)
+				}
+				var payload map[string]any
+				if err := json.Unmarshal([]byte(jOut), &payload); err != nil {
+					t.Fatalf("[%s] invalid JSON: %v\n%s", tc.profile, err, jOut)
+				}
+				if payload["ok"] != false {
+					t.Errorf("[%s] expected ok=false, got %v", tc.profile, payload["ok"])
+				}
+				if c := findJSONCheck(t, payload, "specialist_generated_at"); c["status"] != "FAIL" {
+					t.Errorf("[%s] expected specialist_generated_at FAIL, got %v", tc.profile, c)
+				}
+				viols, _ := payload["specialist_generated_at_violations"].([]any)
+				if len(viols) != 1 {
+					t.Errorf("[%s] expected 1 violation, got %v", tc.profile, viols)
+				}
+
+				hCode, hOut, _ := runCLI(t, nil, "check-bar", repoDir, "--home", home, "--no-prescreens")
+				if hCode != 1 || !strings.Contains(hOut, "specialist_generated_at") || !strings.Contains(hOut, skillRel) {
+					t.Errorf("[%s] expected human table FAIL mentioning %s, got code=%d out=\n%s", tc.profile, skillRel, hCode, hOut)
+				}
+
+				// Compliant body edit + valid RFC3339 generated_at -> exit 0
+				writeFixtureFile(t, repoDir, skillRel, makeSkill("1.2.2", updatedGenAt, editedBody))
+				okCode, okOut, okErr := runCLI(t, nil, "check-bar", repoDir, "--home", home, "--no-prescreens", "--json")
+				if okCode != 0 {
+					t.Fatalf("[%s] expected exit 0 on compliant edit, got %d (out=%s err=%s)", tc.profile, okCode, okOut, okErr)
+				}
+				var okPayload map[string]any
+				if err := json.Unmarshal([]byte(okOut), &okPayload); err != nil {
+					t.Fatal(err)
+				}
+				if c := findJSONCheck(t, okPayload, "specialist_generated_at"); c["status"] != "PASS" {
+					t.Errorf("[%s] expected specialist_generated_at PASS, got %v", tc.profile, c)
+				}
+				if okViols, _ := okPayload["specialist_generated_at_violations"].([]any); len(okViols) != 0 {
+					t.Errorf("[%s] expected empty violations slice, got %v", tc.profile, okViols)
+				}
+			})
+		}
+
+		// 2. storage = "cache" skips specialist_generated_at -> PASS.
+		t.Run("storage_cache_skips", func(t *testing.T) {
+			cRepo := filepath.Join(tmpDir, "spec_gen_cache")
+			if _, err := installer.InitRepo(ctx, cRepo, installer.InitOptions{
+				Profile:               omcStrPtr("strict"),
+				Harnesses:             []string{"claude"},
+				RequireTestsDocParity: omcBoolPtr(false),
+				MinFreeDiskGB:         omcFloatPtr(0.0),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			writeFixtureFile(t, cRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.1", baseGenAt, baseBody))
+			cmInitGitRepo(t, cRepo, "main", true)
+			runGitFixture(t, cRepo, "checkout", "-b", "feat/cache")
+			writeFixtureFile(t, cRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.2", updatedGenAt, baseBody))
+
+			code, out, errOut := runCLI(t, nil, "check-bar", cRepo, "--home", home, "--no-prescreens", "--json")
+			if code != 0 {
+				t.Fatalf("cache storage check-bar expected exit 0, got %d (out=%s err=%s)", code, out, errOut)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatal(err)
+			}
+			c := findJSONCheck(t, payload, "specialist_generated_at")
+			if c["status"] != "PASS" || !strings.Contains(fmt.Sprint(c["detail"]), "storage is not repo") {
+				t.Errorf("cache storage expected PASS skip, got %v", c)
+			}
+		})
+
+		// 3. Global Mode skips specialist_generated_at -> PASS.
+		t.Run("global_mode_skips", func(t *testing.T) {
+			gRepo := filepath.Join(tmpDir, "spec_gen_global")
+			writeFixtureFile(t, gRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.1", baseGenAt, baseBody))
+			cmInitGitRepo(t, gRepo, "main", true)
+			runGitFixture(t, gRepo, "checkout", "-b", "feat/global")
+			writeFixtureFile(t, gRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.2", updatedGenAt, baseBody))
+
+			code, out, errOut := runCLI(t, nil, "check-bar", gRepo, "--home", home, "--no-prescreens", "--json")
+			if code != 0 {
+				t.Fatalf("global mode check-bar expected exit 0, got %d (out=%s err=%s)", code, out, errOut)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatal(err)
+			}
+			c := findJSONCheck(t, payload, "specialist_generated_at")
+			if c["status"] != "PASS" || !strings.Contains(fmt.Sprint(c["detail"]), "not in project mode") {
+				t.Errorf("global mode expected PASS skip, got %v", c)
+			}
+		})
+	})
 }
 
 // TestConfigMatrixSimplifyPrecedenceAndBackfillContract pins [stewardkit.simplify]

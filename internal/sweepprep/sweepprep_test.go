@@ -1224,6 +1224,125 @@ func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
 	if !ok || pcAllow.Status != checks.StatusWarn {
 		t.Errorf("expected protected_files WARN with AllowProtected, got %+v", pcAllow)
 	}
+
+	t.Run("folded_specialist_generated_at_standard_and_precommit", func(t *testing.T) {
+		specHome, specRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.Specialists.Storage = "repo"
+			cfg.Specialists.RepoDir = ".stewardkit/specialists"
+		})
+		makeSkill := func(ver, genAt, body string) string {
+			return "---\n" +
+				"name: stewardkit-tailored-backend\n" +
+				"description: \"Repo-tailored Backend Specialist\"\n" +
+				"tailored: true\n" +
+				"domain: backend\n" +
+				"stewardkit_version: \"" + ver + "\"\n" +
+				"stack_manifest_hash: \"" + strings.Repeat("a", 64) + "\"\n" +
+				"rules_hash: \"" + strings.Repeat("b", 64) + "\"\n" +
+				"generated_at: \"" + genAt + "\"\n" +
+				"---\n\n" +
+				body
+		}
+		baseGenAt := "2026-12-18T02:43:00Z"
+		updatedGenAt := "2026-12-18T05:00:00Z"
+		baseBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 backend.\n"
+		editedBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 backend with new rule.\n"
+
+		runGitTest(t, specRepo, "checkout", "main")
+		writeFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.1", baseGenAt, baseBody))
+		runGitTest(t, specRepo, "add", ".stewardkit/specialists/backend/SKILL.md")
+		runGitTest(t, specRepo, "commit", "-m", "add repo specialist on main")
+		runGitTest(t, specRepo, "checkout", "feat/work")
+		runGitTest(t, specRepo, "rebase", "main")
+
+		// 1. Uncommitted frontmatter-only generated_at bump -> --pre-commit FAILS (even with AllowProtected)
+		writeFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, baseBody))
+		preFail, err := PrepareSweep(context.Background(), specRepo, SweepOptions{
+			HomeDir:        specHome,
+			DiskUsageFn:    ampleDisk,
+			PreCommit:      true,
+			AllowProtected: true,
+			IncludeSkills:  Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("pre-commit PrepareSweep failed: %v", err)
+		}
+		if preFail.OK {
+			t.Fatalf("pre-commit expected OK=false on frontmatter-only generated_at bump, checks=%+v", preFail.Checks)
+		}
+		scPreFail, ok := findCheck(preFail.Checks, "specialist_generated_at")
+		if !ok || scPreFail.Status != checks.StatusFail {
+			t.Errorf("pre-commit expected specialist_generated_at FAIL, got %+v", scPreFail)
+		}
+
+		// 2. Commit violating frontmatter-only bump -> standard PrepareSweep FAILS
+		runGitTest(t, specRepo, "add", ".stewardkit/specialists/backend/SKILL.md")
+		runGitTest(t, specRepo, "commit", "-m", "violating generated_at bump")
+		stdFail, err := PrepareSweep(context.Background(), specRepo, SweepOptions{
+			HomeDir:        specHome,
+			DiskUsageFn:    ampleDisk,
+			AllowProtected: true,
+			IncludeSkills:  Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("standard PrepareSweep failed: %v", err)
+		}
+		if stdFail.OK {
+			t.Fatalf("standard sweep-prep expected OK=false on violating bump, checks=%+v", stdFail.Checks)
+		}
+		scStdFail, ok := findCheck(stdFail.Checks, "specialist_generated_at")
+		if !ok || scStdFail.Status != checks.StatusFail {
+			t.Errorf("standard sweep-prep expected specialist_generated_at FAIL, got %+v", scStdFail)
+		}
+
+		// 3. Compliant frontmatter-only refresh (keep base generated_at) -> PASS
+		writeFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", baseGenAt, baseBody))
+		runGitTest(t, specRepo, "add", ".stewardkit/specialists/backend/SKILL.md")
+		runGitTest(t, specRepo, "commit", "-m", "preserve generated_at on version-only refresh")
+		stdPassFM, err := PrepareSweep(context.Background(), specRepo, SweepOptions{
+			HomeDir:       specHome,
+			DiskUsageFn:   ampleDisk,
+			IncludeSkills: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("standard compliant refresh PrepareSweep failed: %v", err)
+		}
+		scPassFM, ok := findCheck(stdPassFM.Checks, "specialist_generated_at")
+		if !stdPassFM.OK || !ok || scPassFM.Status != checks.StatusPass {
+			t.Errorf("compliant version-only refresh expected PASS, got ok=%v check=%+v all=%+v", stdPassFM.OK, scPassFM, stdPassFM.Checks)
+		}
+
+		// 4. Compliant body edit + valid RFC3339 generated_at -> pre-commit and standard both PASS
+		writeFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, editedBody))
+		prePassBody, err := PrepareSweep(context.Background(), specRepo, SweepOptions{
+			HomeDir:       specHome,
+			DiskUsageFn:   ampleDisk,
+			PreCommit:     true,
+			IncludeSkills: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("pre-commit compliant body edit failed: %v", err)
+		}
+		scPrePass, ok := findCheck(prePassBody.Checks, "specialist_generated_at")
+		if !prePassBody.OK || !ok || scPrePass.Status != checks.StatusPass {
+			t.Errorf("pre-commit compliant body edit expected PASS, got ok=%v check=%+v", prePassBody.OK, scPrePass)
+		}
+
+		runGitTest(t, specRepo, "add", ".stewardkit/specialists/backend/SKILL.md")
+		runGitTest(t, specRepo, "commit", "-m", "compliant body edit with updated generated_at")
+		stdPassBody, err := PrepareSweep(context.Background(), specRepo, SweepOptions{
+			HomeDir:       specHome,
+			DiskUsageFn:   ampleDisk,
+			IncludeSkills: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("standard compliant body edit failed: %v", err)
+		}
+		scStdPass, ok := findCheck(stdPassBody.Checks, "specialist_generated_at")
+		if !stdPassBody.OK || !ok || scStdPass.Status != checks.StatusPass {
+			t.Errorf("standard compliant body edit expected PASS, got ok=%v check=%+v", stdPassBody.OK, scStdPass)
+		}
+	})
 }
 
 func TestPrepareSweepMonorepoBracketedSubdir(t *testing.T) {

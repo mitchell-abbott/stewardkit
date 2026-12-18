@@ -444,7 +444,7 @@ func runPreCommitChecks(
 	allowProtected bool,
 	diskUsageFn doctor.DiskUsageFunc,
 ) ([]checks.CheckResult, error) {
-	results := make([]checks.CheckResult, 0, 9)
+	results := make([]checks.CheckResult, 0, 10)
 	results = append(results, doctor.CheckDiskSpaceWithOptions(repoRoot, cfg, nil, diskUsageFn))
 
 	if cfg.Mode == config.ModeProject {
@@ -486,7 +486,15 @@ func runPreCommitChecks(
 		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
 	}
 	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
-	results = append(results, protCheck, figCheck)
+	specGenCheck, err := checkbar.CheckSpecialistGeneratedAtGate(ctx, repoRoot, cfg, protBaseRef)
+	if err != nil {
+		var cbErr *checkbar.CheckBarError
+		if errors.As(err, &cbErr) {
+			return nil, &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
+		}
+		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
+	}
+	results = append(results, protCheck, figCheck, specGenCheck)
 
 	if dirty {
 		results = append(results, checks.CheckResult{

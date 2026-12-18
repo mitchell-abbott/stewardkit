@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Specialist `generated_at` Body-Only Hard Rule & `specialist_generated_at` Bar Gate:** Codified the hard rule that `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` YAML frontmatter strictly tracks Markdown body updates—updated only when creating a new specialist or editing its Markdown body, never modified during version-only or frontmatter-only metadata refreshes (such as `stewardkit_version`, `rules_hash`, or `stack_manifest_hash` syncs), and always updated whenever modifying an existing specialist's Markdown body—enforced deterministically via the new fail-closed `specialist_generated_at` gate across `stewardkit check-bar` (exposing `specialist_generated_at_violations` in `--json`), `stewardkit sweep-prep`, and `stewardkit check-delivery` (active in Project Mode with `storage = "repo"` on modified existing `<repo_dir>/<domain>/SKILL.md` files, never bypassed by `--allow-protected`, and skipping cleanly for newly added/deleted specialists, `storage = "cache"`, Global Mode, or non-git directories), alongside updated `stewardkit skills tailor-brief` authoring guidance.
+
 ## [1.2.1] - 2026-12-18
 
 ### Fixed

@@ -5,8 +5,8 @@ tailored: true
 domain: prompt-engineering
 stewardkit_version: "1.2.1"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "c048e5b3f9b70d59def1b11c75f9fd359abbb03b29718733d0abba067f315d87"
-generated_at: "2026-12-18T02:43:00Z"
+rules_hash: "5e81d80240b37882201e73d127b622b693fca4fe11667062b51f170ca972b8ac"
+generated_at: "2026-12-18T04:24:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -121,3 +121,4 @@ Verify every edit to bundled skills, standing rules, managed templates, blueprin
 - **Read-Only Sweep & Repo-Skill Freeze Discipline:** Never edit `.stewardkit/specialists/*/SKILL.md` or any tracked file during a frozen read-only review sweep. Under `storage = "repo"`, refresh or add team specialists intentionally on a feature branch before freezing. In Global Mode, never create `.stewardkit/specialists/` or any kit file inside the repository.
 - **Rolling Release Branch Targeting (`AGENTS.md`):** Releasable changes to `skills/`, `rules/AGENTS.md`, `internal/templates/`, `internal/skills/`, `embed.go`, `embed_test.go`, manifests, synced shims, and user/technical docs MUST target **`release/next`** (not `main`, which is reserved for non-releasable maintenance PRs).
 - **Gate E Non-Goal Blocker (`docs/intent.md` 1.17):** Immediately reject or drop requests and review findings proposing semantic English NLP parsing or double-negation inversion heuristics in `internal/skills/validate.go` as out-of-bar unless the owner explicitly approves a design change.
+- **Specialist `generated_at` Hard Rule (`AGENTS.md`):** `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and `check-delivery`).

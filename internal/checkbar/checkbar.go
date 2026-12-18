@@ -6,7 +6,10 @@
 //     repository Markdown docs instead of testing application behavior.
 //  3. no_test_figures_in_docs: zero concrete test figures leaked into docs.tests
 //     prose when bar.no_test_figures_in_docs = true.
-//  4. Folded static pre-screens: secret_scan, python_compat, advisory
+//  4. specialist_generated_at: existing repo-stored specialists only update
+//     frontmatter `generated_at` when their Markdown body changes (and always
+//     update it with a valid RFC3339 timestamp when the body changes).
+//  5. Folded static pre-screens: secret_scan, python_compat, advisory
 //     perf_prescreen, and advisory dedup_prescreen (when enabled).
 package checkbar
 
@@ -21,7 +24,9 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -40,6 +45,7 @@ const (
 	maxUntrackedTotalBytes   = 1024 * 1024
 	maxFigureViolations      = 10_000
 	maxTestsDocDirDepth      = 32
+	maxSpecialistSkillBytes  = 1024 * 1024
 	windowsGitCmdBudgetBytes = 15 * 1024
 	unixGitCmdBudgetBytes    = 128 * 1024
 )
@@ -89,20 +95,42 @@ func (fv FigureViolation) MarshalJSON() ([]byte, error) {
 	return marshalJSONNoEscape(out)
 }
 
+// SpecialistGeneratedAtViolation represents a violation of the specialist
+// `generated_at` body-only hard rule for a modified repo-stored SKILL.md.
+type SpecialistGeneratedAtViolation struct {
+	File               string `json:"file"`
+	Reason             string `json:"reason"`
+	BaseGeneratedAt    string `json:"base_generated_at,omitempty"`
+	CurrentGeneratedAt string `json:"current_generated_at,omitempty"`
+}
+
+// MarshalJSON applies mandatory defense-in-depth secret redaction to all string
+// fields with SetEscapeHTML(false) so direct json.Marshal callers cannot leak secrets.
+func (sv SpecialistGeneratedAtViolation) MarshalJSON() ([]byte, error) {
+	type specialistGeneratedAtViolationAlias SpecialistGeneratedAtViolation
+	out := specialistGeneratedAtViolationAlias(sv)
+	out.File = prescreens.RedactSecretsInText(out.File)
+	out.Reason = prescreens.RedactSecretsInText(out.Reason)
+	out.BaseGeneratedAt = prescreens.RedactSecretsInText(out.BaseGeneratedAt)
+	out.CurrentGeneratedAt = prescreens.RedactSecretsInText(out.CurrentGeneratedAt)
+	return marshalJSONNoEscape(out)
+}
+
 // CheckBarReport is the structured result returned by RunCheckBar.
 // All slice fields are guaranteed non-nil so JSON serialization emits `[]`, never `null`.
 type CheckBarReport struct {
-	OK                  bool                           `json:"ok"`
-	Mode                string                         `json:"mode"`
-	RepoRoot            string                         `json:"repo"`
-	BaseRef             *string                        `json:"base_ref"`
-	AllowProtected      bool                           `json:"allow_protected"`
-	Checks              []checks.CheckResult           `json:"checks"`
-	ProtectedViolations []string                       `json:"protected_violations"`
-	DocReaders          []testparsers.DocReaderFinding `json:"doc_readers"`
-	FigureViolations    []FigureViolation              `json:"figure_violations"`
-	PrescreenFindings   []prescreens.PrescreenFinding  `json:"prescreen_findings"`
-	ParseErrors         []string                       `json:"parse_errors"`
+	OK                              bool                             `json:"ok"`
+	Mode                            string                           `json:"mode"`
+	RepoRoot                        string                           `json:"repo"`
+	BaseRef                         *string                          `json:"base_ref"`
+	AllowProtected                  bool                             `json:"allow_protected"`
+	Checks                          []checks.CheckResult             `json:"checks"`
+	ProtectedViolations             []string                         `json:"protected_violations"`
+	DocReaders                      []testparsers.DocReaderFinding   `json:"doc_readers"`
+	FigureViolations                []FigureViolation                `json:"figure_violations"`
+	SpecialistGeneratedAtViolations []SpecialistGeneratedAtViolation `json:"specialist_generated_at_violations"`
+	PrescreenFindings               []prescreens.PrescreenFinding    `json:"prescreen_findings"`
+	ParseErrors                     []string                         `json:"parse_errors"`
 }
 
 // RedactedCopy returns a deep-copied CheckBarReport with guaranteed non-nil slices
@@ -110,12 +138,13 @@ type CheckBarReport struct {
 func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 	if r == nil {
 		return CheckBarReport{
-			Checks:              []checks.CheckResult{},
-			ProtectedViolations: []string{},
-			DocReaders:          []testparsers.DocReaderFinding{},
-			FigureViolations:    []FigureViolation{},
-			PrescreenFindings:   []prescreens.PrescreenFinding{},
-			ParseErrors:         []string{},
+			Checks:                          []checks.CheckResult{},
+			ProtectedViolations:             []string{},
+			DocReaders:                      []testparsers.DocReaderFinding{},
+			FigureViolations:                []FigureViolation{},
+			SpecialistGeneratedAtViolations: []SpecialistGeneratedAtViolation{},
+			PrescreenFindings:               []prescreens.PrescreenFinding{},
+			ParseErrors:                     []string{},
 		}
 	}
 
@@ -152,6 +181,15 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 		figOut[i] = fv
 	}
 
+	specGenOut := make([]SpecialistGeneratedAtViolation, len(r.SpecialistGeneratedAtViolations))
+	for i, sv := range r.SpecialistGeneratedAtViolations {
+		sv.File = prescreens.RedactSecretsInText(sv.File)
+		sv.Reason = prescreens.RedactSecretsInText(sv.Reason)
+		sv.BaseGeneratedAt = prescreens.RedactSecretsInText(sv.BaseGeneratedAt)
+		sv.CurrentGeneratedAt = prescreens.RedactSecretsInText(sv.CurrentGeneratedAt)
+		specGenOut[i] = sv
+	}
+
 	psOut := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
 	for i, pf := range r.PrescreenFindings {
 		if pf.Line != nil {
@@ -170,17 +208,18 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 	}
 
 	return CheckBarReport{
-		OK:                  r.OK,
-		Mode:                r.Mode,
-		RepoRoot:            r.RepoRoot,
-		BaseRef:             baseRefCopy,
-		AllowProtected:      r.AllowProtected,
-		Checks:              checksOut,
-		ProtectedViolations: protOut,
-		DocReaders:          docReadersOut,
-		FigureViolations:    figOut,
-		PrescreenFindings:   psOut,
-		ParseErrors:         parseErrOut,
+		OK:                              r.OK,
+		Mode:                            r.Mode,
+		RepoRoot:                        r.RepoRoot,
+		BaseRef:                         baseRefCopy,
+		AllowProtected:                  r.AllowProtected,
+		Checks:                          checksOut,
+		ProtectedViolations:             protOut,
+		DocReaders:                      docReadersOut,
+		FigureViolations:                figOut,
+		SpecialistGeneratedAtViolations: specGenOut,
+		PrescreenFindings:               psOut,
+		ParseErrors:                     parseErrOut,
 	}
 }
 
@@ -227,6 +266,21 @@ func (r *CheckBarReport) ToDict() map[string]any {
 		})
 	}
 
+	specGenOut := make([]map[string]any, 0, len(redacted.SpecialistGeneratedAtViolations))
+	for _, sv := range redacted.SpecialistGeneratedAtViolations {
+		entry := map[string]any{
+			"file":   sv.File,
+			"reason": sv.Reason,
+		}
+		if sv.BaseGeneratedAt != "" {
+			entry["base_generated_at"] = sv.BaseGeneratedAt
+		}
+		if sv.CurrentGeneratedAt != "" {
+			entry["current_generated_at"] = sv.CurrentGeneratedAt
+		}
+		specGenOut = append(specGenOut, entry)
+	}
+
 	psOut := make([]map[string]any, 0, len(redacted.PrescreenFindings))
 	for _, pf := range redacted.PrescreenFindings {
 		psOut = append(psOut, pf.ToDict())
@@ -238,17 +292,18 @@ func (r *CheckBarReport) ToDict() map[string]any {
 	}
 
 	return map[string]any{
-		"ok":                   redacted.OK,
-		"mode":                 redacted.Mode,
-		"repo":                 redacted.RepoRoot,
-		"base_ref":             baseVal,
-		"allow_protected":      redacted.AllowProtected,
-		"checks":               checksOut,
-		"protected_violations": redacted.ProtectedViolations,
-		"doc_readers":          docReadersOut,
-		"figure_violations":    figOut,
-		"prescreen_findings":   psOut,
-		"parse_errors":         redacted.ParseErrors,
+		"ok":                                 redacted.OK,
+		"mode":                               redacted.Mode,
+		"repo":                               redacted.RepoRoot,
+		"base_ref":                           baseVal,
+		"allow_protected":                    redacted.AllowProtected,
+		"checks":                             checksOut,
+		"protected_violations":               redacted.ProtectedViolations,
+		"doc_readers":                        docReadersOut,
+		"figure_violations":                  figOut,
+		"specialist_generated_at_violations": specGenOut,
+		"prescreen_findings":                 psOut,
+		"parse_errors":                       redacted.ParseErrors,
 	}
 }
 
@@ -1293,6 +1348,9 @@ type gitContextCache struct {
 	resolved        bool
 	gctx            *gitCheckContext
 	err             error
+	diffLoaded      bool
+	diffRaw         string
+	diffErr         error
 }
 
 func (c *gitContextCache) get() (*gitCheckContext, error) {
@@ -1302,6 +1360,39 @@ func (c *gitContextCache) get() (*gitCheckContext, error) {
 	c.resolved = true
 	c.gctx, c.err = resolveGitCheckContext(c.ctx, c.root, c.cfg, c.explicitBaseRef)
 	return c.gctx, c.err
+}
+
+func (c *gitContextCache) committedDiffNameStatusZ(gctx *gitCheckContext) (string, error) {
+	if c.diffLoaded {
+		return c.diffRaw, c.diffErr
+	}
+	c.diffLoaded = true
+	if gctx == nil || gctx.headSHA == "" || gctx.diffBase == "" {
+		return "", nil
+	}
+	diffRes, diffErr := gitutil.RunGit(
+		c.ctx,
+		gctx.gitToplevel,
+		"-c", "core.quotepath=false",
+		"diff",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-color",
+		"--name-status",
+		"-z",
+		gctx.diffBase+".."+gctx.headSHA,
+		"--",
+		gctx.scope,
+	)
+	if diffErr != nil {
+		c.diffErr = &CheckBarError{
+			Msg: fmt.Sprintf("unable to inspect git diff against %s: %s", PythonReprString(gctx.effectiveBase), prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
+			Err: diffErr,
+		}
+		return "", c.diffErr
+	}
+	c.diffRaw = diffRes.Stdout
+	return c.diffRaw, nil
 }
 
 func resolveGitCheckContext(
@@ -1487,27 +1578,11 @@ func checkProtectedFiles(
 	} else if gctx.diffBase == "" {
 		advisoryNote = fmt.Sprintf("base ref %s not found; inspected working tree only", PythonReprString(gctx.effectiveBase))
 	} else {
-		diffRes, diffErr := gitutil.RunGit(
-			ctx,
-			gctx.gitToplevel,
-			"-c", "core.quotepath=false",
-			"diff",
-			"--no-ext-diff",
-			"--no-textconv",
-			"--no-color",
-			"--name-status",
-			"-z",
-			gctx.diffBase+".."+gctx.headSHA,
-			"--",
-			gctx.scope,
-		)
+		diffStdout, diffErr := gitCache.committedDiffNameStatusZ(gctx)
 		if diffErr != nil {
-			return checks.CheckResult{}, nil, &CheckBarError{
-				Msg: fmt.Sprintf("unable to inspect git diff against %s: %s", PythonReprString(gctx.effectiveBase), prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
-				Err: diffErr,
-			}
+			return checks.CheckResult{}, nil, diffErr
 		}
-		for _, rel := range parseDiffChangedPathsZ(diffRes.Stdout, gctx.repoSubpath, gctx.caseInsensitive) {
+		for _, rel := range parseDiffChangedPathsZ(diffStdout, gctx.repoSubpath, gctx.caseInsensitive) {
 			changedPaths[rel] = true
 		}
 	}
@@ -1563,6 +1638,453 @@ func checkProtectedFiles(
 		Status: checks.StatusPass,
 		Detail: "no protected files modified",
 	}, []string{}, nil
+}
+
+func normalizeRepoRelDir(dir string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(dir), "\\", "/")
+	for strings.HasPrefix(norm, "./") {
+		norm = norm[2:]
+	}
+	return strings.Trim(norm, "/")
+}
+
+func matchRepoSpecialistSkillPath(relPath, repoDir string, caseInsensitive bool) bool {
+	if repoDir == "" {
+		return false
+	}
+	norm := strings.ReplaceAll(relPath, "\\", "/")
+	for strings.HasPrefix(norm, "./") {
+		norm = norm[2:]
+	}
+	norm = strings.Trim(norm, "/")
+	if norm == "" {
+		return false
+	}
+
+	dirSegs := strings.Split(repoDir, "/")
+	pathSegs := strings.Split(norm, "/")
+	if len(pathSegs) != len(dirSegs)+2 {
+		return false
+	}
+	for i, ds := range dirSegs {
+		if caseInsensitive {
+			if !strings.EqualFold(pathSegs[i], ds) {
+				return false
+			}
+		} else if pathSegs[i] != ds {
+			return false
+		}
+	}
+	domainSeg := pathSegs[len(dirSegs)]
+	if domainSeg == "" || domainSeg == "." || domainSeg == ".." {
+		return false
+	}
+	leaf := pathSegs[len(dirSegs)+1]
+	if caseInsensitive {
+		return strings.EqualFold(leaf, "SKILL.md")
+	}
+	return leaf == "SKILL.md"
+}
+
+func parseYAMLFrontmatterSingleLineValue(rawVal string) (string, bool) {
+	val := strings.Trim(rawVal, " \t")
+	if val == "" {
+		return "", false
+	}
+	switch val[0] {
+	case '!', '&', '*', '[', '{', '?', '@', '`', '>', '|':
+		return "", false
+	case '"':
+		if len(val) < 2 || val[len(val)-1] != '"' {
+			return "", false
+		}
+		decoded, err := strconv.Unquote(val)
+		if err != nil || decoded == "" {
+			return "", false
+		}
+		return decoded, true
+	case '\'':
+		if len(val) < 2 || val[len(val)-1] != '\'' {
+			return "", false
+		}
+		inner := val[1 : len(val)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\'' {
+				if i+1 < len(inner) && inner[i+1] == '\'' {
+					b.WriteByte('\'')
+					i++
+					continue
+				}
+				return "", false
+			}
+			b.WriteByte(inner[i])
+		}
+		decoded := b.String()
+		if decoded == "" {
+			return "", false
+		}
+		return decoded, true
+	default:
+		if idx := strings.Index(val, " #"); idx >= 0 {
+			val = strings.TrimRight(val[:idx], " \t")
+		} else if idx := strings.Index(val, "\t#"); idx >= 0 {
+			val = strings.TrimRight(val[:idx], " \t")
+		}
+		if val == "" || val[0] == '#' {
+			return "", false
+		}
+		return val, true
+	}
+}
+
+// parseSpecialistFrontmatterAndBody normalizes line endings to LF, splits a
+// Markdown document strictly into YAML frontmatter (delimited by opening `---`
+// on line 1 and closing `---`) and body, and extracts `generated_at` strictly
+// from top-level frontmatter.
+func parseSpecialistFrontmatterAndBody(raw string) (genAt, body string, ok bool) {
+	norm := strings.TrimPrefix(raw, "\ufeff")
+	norm = strings.ReplaceAll(norm, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+
+	firstNL := strings.IndexByte(norm, '\n')
+	if firstNL < 0 {
+		return "", "", false
+	}
+	if strings.TrimRight(norm[:firstNL], " \t") != "---" {
+		return "", "", false
+	}
+
+	rest := norm[firstNL+1:]
+	var fmLines []string
+	foundClose := false
+	pos := 0
+	for pos <= len(rest) {
+		var line string
+		var nextPos int
+		if nl := strings.IndexByte(rest[pos:], '\n'); nl >= 0 {
+			line = rest[pos : pos+nl]
+			nextPos = pos + nl + 1
+		} else {
+			line = rest[pos:]
+			nextPos = len(rest) + 1
+		}
+		if strings.TrimRight(line, " \t") == "---" {
+			foundClose = true
+			if nextPos <= len(rest) {
+				body = rest[nextPos:]
+			} else {
+				body = ""
+			}
+			break
+		}
+		fmLines = append(fmLines, line)
+		if nextPos > len(rest) {
+			break
+		}
+		pos = nextPos
+	}
+	if !foundClose {
+		return "", "", false
+	}
+
+	foundGenAt := false
+	inGenAtKey := false
+	for _, line := range fmLines {
+		isIndented := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if isIndented {
+			if inGenAtKey {
+				return "", "", false
+			}
+			continue
+		}
+		inGenAtKey = false
+		colonIdx := strings.IndexByte(line, ':')
+		if colonIdx <= 0 {
+			continue
+		}
+		if colonIdx+1 < len(line) && line[colonIdx+1] != ' ' && line[colonIdx+1] != '\t' {
+			continue
+		}
+		key := strings.TrimRight(line[:colonIdx], " \t")
+		if key != "generated_at" {
+			continue
+		}
+		if foundGenAt {
+			return "", "", false
+		}
+		val, valOK := parseYAMLFrontmatterSingleLineValue(line[colonIdx+1:])
+		if !valOK {
+			return "", "", false
+		}
+		genAt = val
+		foundGenAt = true
+		inGenAtKey = true
+	}
+	if !foundGenAt {
+		return "", "", false
+	}
+	return genAt, body, true
+}
+
+func checkSpecialistGeneratedAt(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	gitCache *gitContextCache,
+) (checks.CheckResult, []SpecialistGeneratedAtViolation, error) {
+	if cfg.Mode != config.ModeProject {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "skipped (not in project mode)",
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+	if cfg.Specialists.Storage != "repo" {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "skipped (specialists.storage is not repo)",
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+
+	repoDir := normalizeRepoRelDir(cfg.Specialists.RepoDir)
+	if repoDir == "" {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "skipped (specialists.repo_dir is empty)",
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+
+	gctx, err := gitCache.get()
+	if err != nil {
+		return checks.CheckResult{}, nil, err
+	}
+	if !gctx.inGitRepo {
+		if gctx.gitUnavailable {
+			return checks.CheckResult{
+				Name:   "specialist_generated_at",
+				Status: checks.StatusPass,
+				Detail: "skipped (git executable not available)",
+			}, []SpecialistGeneratedAtViolation{}, nil
+		}
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "skipped (not a git repository)",
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+	if gctx.toplevelResolveErr != nil {
+		return checks.CheckResult{}, nil, &CheckBarError{
+			Msg: fmt.Sprintf("unable to resolve git worktree for %s: %v", root, gctx.toplevelResolveErr),
+			Err: gctx.toplevelResolveErr,
+		}
+	}
+	if gctx.headSHA == "" {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "skipped (HEAD has no commits yet)",
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+	if gctx.diffBase == "" {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("skipped (base ref %s not found)", PythonReprString(gctx.effectiveBase)),
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+
+	changedPaths := make(map[string]bool)
+
+	// 1. Committed diff merge-base..HEAD (reusing cached diff output)
+	diffStdout, diffErr := gitCache.committedDiffNameStatusZ(gctx)
+	if diffErr != nil {
+		return checks.CheckResult{}, nil, diffErr
+	}
+	for _, rel := range parseDiffChangedPathsZ(diffStdout, gctx.repoSubpath, gctx.caseInsensitive) {
+		changedPaths[rel] = true
+	}
+
+	// 2. Staged index and working tree changes (reusing cached porcelain status)
+	if gctx.porcelainErr != nil {
+		return checks.CheckResult{}, nil, &CheckBarError{
+			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(gctx.porcelainErr, gctx.porcelainRes.Stderr)),
+			Err: gctx.porcelainErr,
+		}
+	}
+	for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
+		changedPaths[rel] = true
+	}
+
+	matchedPaths := make([]string, 0)
+	for rel := range changedPaths {
+		if matchRepoSpecialistSkillPath(rel, repoDir, gctx.caseInsensitive) {
+			matchedPaths = append(matchedPaths, rel)
+		}
+	}
+	sort.Strings(matchedPaths)
+
+	if len(matchedPaths) == 0 {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "no existing repo specialists modified",
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+
+	violations := make([]SpecialistGeneratedAtViolation, 0)
+	checkedExisting := 0
+
+	for _, relPath := range matchedPaths {
+		gitPath := relPath
+		if gctx.repoSubpath != "" {
+			gitPath = gctx.repoSubpath + "/" + relPath
+		}
+		baseSpec := gctx.diffBase + ":" + gitPath
+
+		// Skip newly added specialists (absent at merge-base).
+		catRes, catErr := gitutil.RunGitWithLimits(ctx, gctx.gitToplevel, 4096, 4096, "cat-file", "-e", baseSpec)
+		if catErr != nil {
+			if ctx.Err() != nil {
+				return checks.CheckResult{}, nil, &CheckBarError{
+					Msg: fmt.Sprintf("git cat-file aborted while checking %s: %v", relPath, ctx.Err()),
+					Err: ctx.Err(),
+				}
+			}
+			if catRes.ExitCode == -1 {
+				return checks.CheckResult{}, nil, &CheckBarError{
+					Msg: fmt.Sprintf("unable to check base specialist %s: %s", relPath, prescreens.FormatGitErrDetail(catErr, catRes.Stderr)),
+					Err: catErr,
+				}
+			}
+			continue
+		}
+
+		// Read current file inside os.Root (skip deleted specialists; fail closed on symlinks/unreadable).
+		currentContent, readErr := fsutil.ReadRegularUTF8InRoot(root, relPath, maxSpecialistSkillBytes)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				continue
+			}
+			reason := fmt.Sprintf("unable to read modified specialist safely: %s", prescreens.RedactSecretsInText(readErr.Error()))
+			if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) {
+				reason = "modified specialist is a symlink or junction (refused for containment safety)"
+			}
+			violations = append(violations, SpecialistGeneratedAtViolation{
+				File:   relPath,
+				Reason: reason,
+			})
+			continue
+		}
+
+		// Read base file at merge-base (bounded to 1 MiB).
+		showRes, showErr := gitutil.RunGitWithLimits(
+			ctx,
+			gctx.gitToplevel,
+			maxSpecialistSkillBytes,
+			gitutil.DefaultMaxStderrBytes,
+			"show",
+			baseSpec,
+		)
+		if showErr != nil {
+			if ctx.Err() != nil {
+				return checks.CheckResult{}, nil, &CheckBarError{
+					Msg: fmt.Sprintf("git show aborted while reading %s: %v", relPath, ctx.Err()),
+					Err: ctx.Err(),
+				}
+			}
+			if errors.Is(showErr, gitutil.ErrOutputTooLarge) {
+				violations = append(violations, SpecialistGeneratedAtViolation{
+					File:   relPath,
+					Reason: fmt.Sprintf("base specialist exceeds %d-byte safety read limit", maxSpecialistSkillBytes),
+				})
+				continue
+			}
+			return checks.CheckResult{}, nil, &CheckBarError{
+				Msg: fmt.Sprintf("unable to read base specialist %s: %s", relPath, prescreens.FormatGitErrDetail(showErr, showRes.Stderr)),
+				Err: showErr,
+			}
+		}
+
+		baseGenAt, baseBody, baseOK := parseSpecialistFrontmatterAndBody(showRes.Stdout)
+		if !baseOK {
+			// Base is not an existing valid tailored specialist with frontmatter generated_at; skip cleanly.
+			continue
+		}
+		checkedExisting++
+
+		curGenAt, curBody, curOK := parseSpecialistFrontmatterAndBody(currentContent)
+		if !curOK {
+			violations = append(violations, SpecialistGeneratedAtViolation{
+				File:            relPath,
+				Reason:          "modified specialist is missing valid YAML frontmatter 'generated_at'",
+				BaseGeneratedAt: baseGenAt,
+			})
+			continue
+		}
+
+		bodyChanged := curBody != baseBody
+		genAtChanged := curGenAt != baseGenAt
+
+		switch {
+		case !bodyChanged && genAtChanged:
+			violations = append(violations, SpecialistGeneratedAtViolation{
+				File:               relPath,
+				Reason:             "frontmatter 'generated_at' changed without any Markdown body change (generated_at is strictly for specialist body updates)",
+				BaseGeneratedAt:    baseGenAt,
+				CurrentGeneratedAt: curGenAt,
+			})
+		case bodyChanged && !genAtChanged:
+			violations = append(violations, SpecialistGeneratedAtViolation{
+				File:               relPath,
+				Reason:             "Markdown body changed without updating frontmatter 'generated_at' (generated_at is strictly for specialist body updates)",
+				BaseGeneratedAt:    baseGenAt,
+				CurrentGeneratedAt: curGenAt,
+			})
+		case bodyChanged && genAtChanged:
+			if _, parseErr := time.Parse(time.RFC3339, curGenAt); parseErr != nil {
+				violations = append(violations, SpecialistGeneratedAtViolation{
+					File:               relPath,
+					Reason:             fmt.Sprintf("modified specialist has invalid RFC3339 frontmatter 'generated_at' (%q)", curGenAt),
+					BaseGeneratedAt:    baseGenAt,
+					CurrentGeneratedAt: curGenAt,
+				})
+			}
+		}
+	}
+
+	if len(violations) > 0 {
+		first := violations[0]
+		detail := prescreens.RedactSecretsInText(fmt.Sprintf(
+			"%d specialist generated_at violation(s) (e.g., %s: %s)",
+			len(violations), first.File, first.Reason,
+		))
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusFail,
+			Detail: detail,
+		}, violations, nil
+	}
+
+	if checkedExisting == 0 {
+		return checks.CheckResult{
+			Name:   "specialist_generated_at",
+			Status: checks.StatusPass,
+			Detail: "no existing repo specialists modified",
+		}, []SpecialistGeneratedAtViolation{}, nil
+	}
+	return checks.CheckResult{
+		Name:   "specialist_generated_at",
+		Status: checks.StatusPass,
+		Detail: "0 specialist generated_at violations",
+	}, []SpecialistGeneratedAtViolation{}, nil
 }
 
 func joinPreservingRaw(base, rel string) string {
@@ -2888,8 +3410,49 @@ func CheckNoTestFiguresGate(root string, cfg *config.Config) checks.CheckResult 
 	return res
 }
 
+// CheckSpecialistGeneratedAtGate evaluates the specialist_generated_at hard
+// rule Bar gate using an already-loaded Config without re-loading config,
+// running 27-language doc_readers, or spawning redundant prescreen commands.
+func CheckSpecialistGeneratedAtGate(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	baseRef *string,
+) (checks.CheckResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
+	}
+	resolvedRoot, err := resolveRepoRoot(root)
+	if err != nil {
+		return checks.CheckResult{}, err
+	}
+	var validatedBase *string
+	if baseRef != nil {
+		b, berr := validateBarBaseRef(*baseRef)
+		if berr != nil {
+			return checks.CheckResult{}, berr
+		}
+		validatedBase = &b
+	}
+	gitCache := &gitContextCache{
+		ctx:             ctx,
+		root:            resolvedRoot,
+		cfg:             cfg,
+		explicitBaseRef: validatedBase,
+	}
+	res, _, err := checkSpecialistGeneratedAt(ctx, resolvedRoot, cfg, gitCache)
+	if err != nil {
+		return checks.CheckResult{}, err
+	}
+	return res, nil
+}
+
 // RunCheckBar executes all automated Bar gates (protected_files, doc_readers,
-// no_test_figures_in_docs, and optional static pre-screens) for repoRoot.
+// no_test_figures_in_docs, specialist_generated_at, and optional static
+// pre-screens) for repoRoot.
 func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2954,8 +3517,12 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	}
 	docCheck, docReaders := checkDocReadersGate(root, cfg, &parseErrors)
 	figCheck, figureViolations := checkNoTestFiguresGate(root, cfg, &parseErrors)
+	specGenCheck, specGenViolations, err := checkSpecialistGeneratedAt(ctx, root, cfg, gitCache)
+	if err != nil {
+		return nil, err
+	}
 
-	checkList := []checks.CheckResult{protCheck, docCheck, figCheck}
+	checkList := []checks.CheckResult{protCheck, docCheck, figCheck, specGenCheck}
 	prescreenFindings := []prescreens.PrescreenFinding{}
 
 	includePrescreens := opts.IncludePrescreens == nil || *opts.IncludePrescreens
@@ -2993,16 +3560,17 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	}
 
 	return &CheckBarReport{
-		OK:                  !checks.HasFailures(checkList),
-		Mode:                cfg.Mode,
-		RepoRoot:            root,
-		BaseRef:             reportBase,
-		AllowProtected:      opts.AllowProtected,
-		Checks:              checkList,
-		ProtectedViolations: protectedViolations,
-		DocReaders:          docReaders,
-		FigureViolations:    figureViolations,
-		PrescreenFindings:   prescreenFindings,
-		ParseErrors:         parseErrors,
+		OK:                              !checks.HasFailures(checkList),
+		Mode:                            cfg.Mode,
+		RepoRoot:                        root,
+		BaseRef:                         reportBase,
+		AllowProtected:                  opts.AllowProtected,
+		Checks:                          checkList,
+		ProtectedViolations:             protectedViolations,
+		DocReaders:                      docReaders,
+		FigureViolations:                figureViolations,
+		SpecialistGeneratedAtViolations: specGenViolations,
+		PrescreenFindings:               prescreenFindings,
+		ParseErrors:                     parseErrors,
 	}, nil
 }
