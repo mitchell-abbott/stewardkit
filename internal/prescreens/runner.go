@@ -77,6 +77,12 @@ func isEnabled(opt *bool) bool {
 	return opt == nil || *opt
 }
 
+// AdvisoryDedupPrescreenCheck formats the canonical CheckResult for dedup_prescreen findings
+// so fused callers produce byte-identical check entries to RunStaticPrescreens.
+func AdvisoryDedupPrescreenCheck(findings []PrescreenFinding) checks.CheckResult {
+	return advisoryPrescreenCheck("dedup_prescreen", "duplication", findings)
+}
+
 func advisoryPrescreenCheck(name, kindLabel string, findings []PrescreenFinding) checks.CheckResult {
 	if len(findings) > 0 {
 		first := findings[0]

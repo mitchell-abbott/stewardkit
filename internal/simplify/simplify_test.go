@@ -1247,6 +1247,192 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 			t.Fatalf("ExtractRedactedSnippet leaked partial secret straddling 8 KiB boundary: %q", gotStraddle)
 		}
 	})
+
+	// AS-R1-1 (PERF-1): Seeded streaming clone clustering prevents >200 larger untouched
+	// early-alphabet clusters from starving diff/scoped files and skips untouched test
+	// partitions when only production files (without private helpers) are in scope.
+	t.Run("seeded_starvation_immunity_and_partition_skip", func(t *testing.T) {
+		repo := t.TempDir()
+
+		// Build 220 distinct larger untouched clone clusters across early-alphabet files
+		// (`a_untouched_00_a.go` / `a_untouched_00_b.go` ... `a_untouched_10_a.go` / `a_untouched_10_b.go`),
+		// 20 clusters per pair, each structurally distinct and larger than the target clone.
+		buildLargeUntouchedFunc := func(idx int) string {
+			// Vary control-flow structure across functions via a deterministic bitmask
+			// so adjacent clusters never merge and each cluster stays structurally distinct.
+			var b strings.Builder
+			fmt.Fprintf(&b, "func UntouchedHeavy%03d(items []int, limit int) int {\n", idx)
+			b.WriteString("\ttotal := 0\n")
+			b.WriteString("\tfor i, v := range items {\n")
+			b.WriteString("\t\tif v < 0 {\n")
+			b.WriteString("\t\t\tcontinue\n")
+			b.WriteString("\t\t}\n")
+			for step := 0; step < 8; step++ {
+				if (idx>>uint(step%8))&1 == 1 {
+					fmt.Fprintf(&b, "\t\tif v > limit+%d && i >= %d {\n\t\t\ttotal += v * %d\n\t\t} else {\n\t\t\ttotal += i + %d\n\t\t}\n", step+1, step, step+2, step+3)
+				} else {
+					fmt.Fprintf(&b, "\t\tswitch {\n\t\tcase v == limit+%d:\n\t\t\ttotal += v + %d\n\t\tdefault:\n\t\t\ttotal += i*%d + 1\n\t\t}\n", step+1, step+5, step+2)
+				}
+			}
+			b.WriteString("\t}\n")
+			b.WriteString("\treturn total\n")
+			b.WriteString("}\n")
+			return b.String()
+		}
+
+		for pair := 0; pair < 11; pair++ {
+			var srcA, srcB strings.Builder
+			srcA.WriteString("package untouched\n\n")
+			srcB.WriteString("package untouched\n\n")
+			for k := 0; k < 20; k++ {
+				idx := pair*20 + k
+				fn := buildLargeUntouchedFunc(idx)
+				srcA.WriteString(fn)
+				srcB.WriteString(fn)
+				// Insert distinct separator blocks so each function forms its own cluster.
+				fmt.Fprintf(&srcA, "var sepA_%03d = %d\n\n", idx, idx)
+				fmt.Fprintf(&srcB, "var sepB_%03d = []int{%d, %d}\n\n", idx, idx, idx+1)
+			}
+			writeTestFile(t, repo, fmt.Sprintf("a_untouched_%02d_a.go", pair), srcA.String())
+			writeTestFile(t, repo, fmt.Sprintf("a_untouched_%02d_b.go", pair), srcB.String())
+		}
+
+		// Untouched test-partition clone that MUST NOT be walked when only prod is in scope.
+		testClone := `package tests
+
+func VerifyWorkflowBatch(inputs []int, threshold int) int {
+	sum := 0
+	for idx, val := range inputs {
+		if val <= 0 {
+			continue
+		}
+		if val > threshold {
+			sum += val*2 + idx
+		} else {
+			sum += val + idx
+		}
+		if sum > 5000 {
+			return sum
+		}
+	}
+	return sum
+}
+`
+		writeTestFile(t, repo, "tests/untouched_a_test.go", testClone)
+		writeTestFile(t, repo, "tests/untouched_b_test.go", testClone)
+
+		// Smaller target clone shared between early-alphabet untouched peer `a_peer/peer.go`
+		// and late-alphabet changed/scoped file `z_changed/dup.go` (exported func -> 0 private helpers).
+		targetClone := `package target
+
+func ComputeScoreWindow(values []int, capVal int) int {
+	acc := 0
+	for idx, item := range values {
+		if item < 0 {
+			continue
+		}
+		if item > capVal {
+			acc += capVal + idx
+		} else {
+			acc += item + idx
+		}
+		if acc > 900 {
+			return acc
+		}
+	}
+	return acc
+}
+`
+		writeTestFile(t, repo, "a_peer/peer.go", targetClone)
+		writeTestFile(t, repo, "z_changed/dup.go", targetClone)
+
+		// Tiny prod file below thresholds (for O(1) zero-walk fast path verification).
+		writeTestFile(t, repo, "z_tiny/tiny.go", "package tiny\n\nfunc Tiny() int { return 1 }\n")
+
+		hasTargetCluster := func(rep *SimplifyReport) bool {
+			for _, cl := range rep.CloneClusters {
+				hasPeer, hasChanged := false, false
+				for _, occ := range cl.Occurrences {
+					if occ.Path == "a_peer/peer.go" {
+						hasPeer = true
+					}
+					if occ.Path == "z_changed/dup.go" {
+						hasChanged = true
+					}
+				}
+				if hasPeer && hasChanged {
+					return true
+				}
+			}
+			return false
+		}
+
+		// 1. ScopeDiff must detect z_changed/dup.go <-> a_peer/peer.go without starvation
+		//    and skip untouched test-partition files completely.
+		var diffWalkReads []string
+		restoreDiff := prescreens.ObserveDedupRepoWalkFileReads(repo, func(relPath string) {
+			diffWalkReads = append(diffWalkReads, relPath)
+		})
+		diffRep, err := Analyze(repo, Options{
+			ScopeKind:  ScopeDiff,
+			ScopePaths: []string{"z_changed/dup.go"},
+		})
+		restoreDiff()
+		if err != nil {
+			t.Fatalf("Analyze(ScopeDiff): %v", err)
+		}
+		if !hasTargetCluster(diffRep) {
+			t.Fatalf("ScopeDiff starved target clone (z_changed/dup.go <-> a_peer/peer.go); clusters=%+v", diffRep.CloneClusters)
+		}
+		for _, p := range diffWalkReads {
+			if strings.HasPrefix(p, "tests/") {
+				t.Errorf("ScopeDiff with prod-only seed unexpectedly walked test file %q", p)
+			}
+		}
+
+		// 2. Subset ScopePaths must likewise detect z_changed/dup.go <-> a_peer/peer.go
+		//    without starvation and skip untouched test-partition files.
+		var scopeWalkReads []string
+		restoreScope := prescreens.ObserveDedupRepoWalkFileReads(repo, func(relPath string) {
+			scopeWalkReads = append(scopeWalkReads, relPath)
+		})
+		scopeRep, err := Analyze(repo, Options{
+			ScopeKind:  ScopePaths,
+			ScopePaths: []string{"z_changed"},
+		})
+		restoreScope()
+		if err != nil {
+			t.Fatalf("Analyze(ScopePaths): %v", err)
+		}
+		if !hasTargetCluster(scopeRep) {
+			t.Fatalf("ScopePaths starved target clone (z_changed/dup.go <-> a_peer/peer.go); clusters=%+v", scopeRep.CloneClusters)
+		}
+		for _, p := range scopeWalkReads {
+			if strings.HasPrefix(p, "tests/") {
+				t.Errorf("ScopePaths with prod-only seed unexpectedly walked test file %q", p)
+			}
+		}
+
+		// 3. Tiny diff file with no qualifying tokens/lines and no private helpers performs 0 repo walk reads.
+		var tinyWalkReads []string
+		restoreTiny := prescreens.ObserveDedupRepoWalkFileReads(repo, func(relPath string) {
+			tinyWalkReads = append(tinyWalkReads, relPath)
+		})
+		tinyRep, err := Analyze(repo, Options{
+			ScopeKind:  ScopeDiff,
+			ScopePaths: []string{"z_tiny/tiny.go"},
+		})
+		restoreTiny()
+		if err != nil {
+			t.Fatalf("Analyze(ScopeDiff tiny): %v", err)
+		}
+		if len(tinyWalkReads) != 0 {
+			t.Errorf("expected 0 repo walk reads for tiny non-qualifying seed, got %d (%v)", len(tinyWalkReads), tinyWalkReads)
+		}
+		if len(tinyRep.CloneClusters) != 0 {
+			t.Errorf("expected 0 clusters for tiny seed, got %+v", tinyRep.CloneClusters)
+		}
+	})
 }
 
 func TestSimplifyLexersAndAdversarialLinearity(t *testing.T) {

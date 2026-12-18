@@ -221,7 +221,60 @@ func renderLiveRepoContextLines(pkt *skills.RepoContextPacket) []string {
 	return out
 }
 
-func renderPerTaskOverlayLines(mode, branch, baseRef, headSHA string, sr *skills.DiffSkillRouting, secRequired, perfRequired, simplifyRequired bool) []string {
+func renderSimplifyFocusLine(profile, orchMode string) string {
+	if orchMode == "" {
+		orchMode = "auto"
+	}
+	isSingle := orchMode == "single-agent"
+	isLight := profile == "light"
+	switch {
+	case isSingle && isLight:
+		return "- **Simplification Focus:** Review diff-scoped candidates using a dedicated single-agent Simplification Reviewer hat (no subagent delegation; independent triage is skipped by `light` profile policy; Lossless Invariants, Rule-of-Three, zero-caller verification)."
+	case isSingle:
+		return "- **Simplification Focus:** Review diff-scoped candidates using a dedicated single-agent Simplification Reviewer hat and a separate Triage hat (no subagent delegation; Lossless Invariants, Rule-of-Three, zero-caller verification)."
+	case isLight && orchMode == "auto":
+		return "- **Simplification Focus:** Review diff-scoped candidates with the `refactoring` specialist (or a dedicated single-agent Simplification Reviewer hat if subagents are unavailable; independent triage is skipped by `light` profile policy; Lossless Invariants, Rule-of-Three, zero-caller verification)."
+	case isLight:
+		return "- **Simplification Focus:** Review diff-scoped candidates with the `refactoring` specialist (independent triage is skipped by `light` profile policy; Lossless Invariants, Rule-of-Three, zero-caller verification)."
+	case orchMode == "auto":
+		return "- **Simplification Focus:** Review diff-scoped candidates with the `refactoring` specialist and independent `triage` (or dedicated single-agent Simplification Reviewer and separate Triage hats if subagents are unavailable; Lossless Invariants, Rule-of-Three, zero-caller verification)."
+	default:
+		return "- **Simplification Focus:** Review diff-scoped candidates with the `refactoring` specialist and independent `triage` (Lossless Invariants, Rule-of-Three, zero-caller verification)."
+	}
+}
+
+func renderSimplifyTriggerGuidance(profile, orchMode string) string {
+	if orchMode == "" {
+		orchMode = "auto"
+	}
+	isSingle := orchMode == "single-agent"
+	isLight := profile == "light"
+	const prefix = "Diff-scoped simplification candidates were automatically detected (`simplify.auto_sweep = true`). "
+	const suffix = " to enforce Lossless Invariants, Rule-of-Three discipline, and zero-caller verification — and fix valid diff-scoped clones, complexity hotspots, unused private helpers, and trivial redundancies in the fix round rather than dropping warnings."
+	switch {
+	case isSingle && isLight:
+		return prefix + "Switch to a dedicated single-agent Simplification Reviewer hat (no subagent delegation; independent triage is skipped by `light` profile policy)" + suffix
+	case isSingle:
+		return prefix + "Switch to a dedicated single-agent Simplification Reviewer hat followed by a separate Triage hat (no subagent delegation)" + suffix
+	case isLight && orchMode == "auto":
+		return prefix + "Bind the `refactoring` specialist (or use a dedicated single-agent Simplification Reviewer hat if subagents are unavailable; independent triage is skipped by `light` profile policy)" + suffix
+	case isLight:
+		return prefix + "Bind the `refactoring` specialist (independent triage is skipped by `light` profile policy)" + suffix
+	case orchMode == "auto":
+		return prefix + "Bind the `refactoring` specialist alongside independent `triage` (or switch to dedicated single-agent Simplification Reviewer and separate Triage hats if subagents are unavailable)" + suffix
+	default:
+		return prefix + "Bind the `refactoring` specialist alongside independent `triage`" + suffix
+	}
+}
+
+func renderLightProfileSimplifyAdvisory(orchMode string) string {
+	if orchMode == "single-agent" {
+		return "_Light profile (`profile = light`): independent triage is skipped by policy; use a dedicated single-agent Simplification Reviewer hat (subagent specialist binding is inactive under `orchestration_mode = single-agent`)._"
+	}
+	return "_Light profile (`profile = light`): independent triage is skipped by policy; refactoring specialist binding remains available._"
+}
+
+func renderPerTaskOverlayLines(mode, profile, orchMode, branch, baseRef, headSHA string, sr *skills.DiffSkillRouting, secRequired, perfRequired, simplifyRequired bool) []string {
 	if sr == nil {
 		return nil
 	}
@@ -236,7 +289,7 @@ func renderPerTaskOverlayLines(mode, branch, baseRef, headSHA string, sr *skills
 		fmt.Sprintf("- **Audit Triggers:** security_audit=%t, performance_audit=%t, simplification=%t", secRequired, perfRequired, simplifyRequired),
 	}
 	if simplifyRequired {
-		out = append(out, "- **Simplification Focus:** Review diff-scoped candidates with the `refactoring` specialist and independent `triage` (Lossless Invariants, Rule-of-Three, zero-caller verification).")
+		out = append(out, renderSimplifyFocusLine(profile, orchMode))
 	}
 	out = append(out, "- **Binding Citation Format:** Cite installed specialists as `Loaded skill: <name> (<path>)` and repo/cache tailored specialists as `Loaded skill: <name> (<path>) [tailored]`.")
 	if len(sr.Domains) > 0 {
@@ -696,7 +749,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		lines = append(lines,
 			fmt.Sprintf("**Simplification Required:** yes (%s)", trigSummary),
 			"",
-			"Diff-scoped simplification candidates were automatically detected (`simplify.auto_sweep = true`). Bind the `refactoring` specialist alongside independent `triage` to enforce Lossless Invariants, Rule-of-Three discipline, and zero-caller verification — and fix valid diff-scoped clones, complexity hotspots, unused private helpers, and trivial redundancies in the fix round rather than dropping warnings.",
+			renderSimplifyTriggerGuidance(in.Profile, orchMode),
 		)
 		if len(safeSimplifyTriggers) > 0 {
 			lines = append(lines, "")
@@ -757,13 +810,10 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 
 	if in.SpecialistRouting != nil {
 		lines = append(lines, "", "## Per-Task Focus Overlay", "")
-		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, in.SimplifyRequired)...)
+		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Profile, orchMode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, in.SimplifyRequired)...)
 		lines = append(lines, "", "## Recommended Specialist Bindings", "")
 		if (in.SimplifyMode || in.SimplifyRequired) && in.Profile == "light" {
-			lines = append(lines,
-				"_Light profile (`profile = light`): independent triage is skipped by policy; refactoring specialist binding remains available._",
-				"",
-			)
+			lines = append(lines, renderLightProfileSimplifyAdvisory(orchMode), "")
 		}
 		lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
 		if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {
@@ -1082,10 +1132,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 		if in.SpecialistRouting != nil {
 			lines = append(lines, "", "## Simplification Specialist Bindings", "")
 			if in.Profile == "light" {
-				lines = append(lines,
-					"_Light profile (`profile = light`): independent triage is skipped by policy; refactoring specialist binding remains available._",
-					"",
-				)
+				lines = append(lines, renderLightProfileSimplifyAdvisory(orchMode), "")
 			}
 			lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
 			if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {
@@ -1531,7 +1578,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 
 	if in.SpecialistRouting != nil {
 		lines = append(lines, "", "## Per-Task Focus Overlay", "")
-		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, false)...)
+		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Profile, orchMode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, false)...)
 		lines = append(lines, "", "## Recommended Specialist Bindings", "")
 		if in.Profile == "light" {
 			lines = append(lines,

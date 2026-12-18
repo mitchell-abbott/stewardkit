@@ -23,7 +23,19 @@ func runSimplifyAnalysis(
 	cfg *config.Config,
 	caseInsensitive bool,
 ) (*simplify.SimplifyReport, error) {
-	rep, err := simplify.Analyze(repoRoot, simplify.Options{
+	rep, _, err := runSimplifyAnalysisWithDiffPrescreen(repoRoot, scopeKind, scopePaths, cfg, caseInsensitive, nil)
+	return rep, err
+}
+
+func runSimplifyAnalysisWithDiffPrescreen(
+	repoRoot string,
+	scopeKind string,
+	scopePaths []string,
+	cfg *config.Config,
+	caseInsensitive bool,
+	diffOpts *prescreens.DiffDedupFusionOptions,
+) (*simplify.SimplifyReport, []prescreens.PrescreenFinding, error) {
+	rep, diffFindings, err := simplify.AnalyzeWithDiffPrescreen(repoRoot, simplify.Options{
 		ScopeKind:       scopeKind,
 		ScopePaths:      scopePaths,
 		MinLines:        cfg.Simplify.MinLines,
@@ -32,11 +44,11 @@ func runSimplifyAnalysis(
 		IgnoreGlobs:     cfg.Simplify.IgnoreGlobs,
 		ExemptPatterns:  cfg.Bar.ExemptReviewFiles,
 		CaseInsensitive: caseInsensitive,
-	})
+	}, diffOpts)
 	if err != nil {
-		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
+		return nil, nil, &SweepPrepError{Msg: err.Error(), Err: err}
 	}
-	return rep, nil
+	return rep, diffFindings, nil
 }
 
 func collectSimplifyTriggers(rep *simplify.SimplifyReport, prescreenFindings []prescreens.PrescreenFinding) ([]string, []string) {
@@ -498,10 +510,7 @@ func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
 	if in.SpecialistRouting != nil {
 		lines = append(lines, "", "## Recommended Specialist Bindings", "")
 		if in.Profile == "light" {
-			lines = append(lines,
-				"_Light profile (`profile = light`): independent triage is skipped by policy; refactoring specialist binding remains available._",
-				"",
-			)
+			lines = append(lines, renderLightProfileSimplifyAdvisory(orchMode), "")
 		}
 		lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
 		if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {

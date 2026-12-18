@@ -23,6 +23,9 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `DG-R1-5` | Keep | Safety bypass | Fixed | R1-5 (SEC-5, Low) — Tightened all four AST security-invariant checks in internal/cli/security_invariants_contract_test.go (slice-literal spreads and git executable variables, internal/skills %q and ModeExcluded coverage plus Truncate*/PythonReprString recursion, and strings.Replace/strings.NewReplacer backslash checks) in Round 2. |
 | `DG-R1-6` | Keep | Wrong docs | Fixed | R1-6 (CR-2, Medium) — Updated docs/how-it-works.md (TestSecurityAndGitInvariantsContract) to match the exact four AST checks and package scopes in Round 2. |
 | `DG-R1-7` | Keep | Wrong docs | Fixed | R1-7 (CR-3, Low) — Updated docs/tests.md (TestCheckProtectedFilesGate, TestSecurityAndGitInvariantsContract, TestSkillsMissingSubcommandListsAllSix, TestSkillsTailorRound2CLIRegressions) to reflect added subtests and sync-metadata coverage in Round 2. |
+| `AS-R1-1` | Keep | Bug / Performance regression | Fixed | PERF-1 (High) + PERF-2 (Medium) — Added scope-seeded streaming clone clustering in prescreens.ScanRepoDedupClustersWithOptions (preventing 200-cluster starvation and untouched-partition RAM retention on diff/scoped sweeps) and fused dedup_prescreen + simplify onto one single os.Root walk in PrepareSweep, with pinning regression tests. |
+| `AS-R1-2` | Keep | Wrong docs | Fixed | CR-1 (Medium) — Aligned stale dedup_prescreen routing prose in skills/steward-intent-bar/SKILL.md, docs/configuration.md, and docs/how-it-works.md with simplify.auto_sweep = true escalation (Intent 1.27). |
+| `AS-R1-3` | Keep | Bug / Config-Matrix Parity | Fixed | CR-2 (Low) — Branched sweep-prep rendered ## Simplification Trigger, ## Per-Task Focus Overlay, and light-profile advisories across orchestration_mode (single-agent vs subagents/auto) x profile (light vs standard/strict), with pinning tests. |
 
 ## Completed Branches
 

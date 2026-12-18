@@ -1239,10 +1239,10 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		defer rootHandle.Close()
 
 		state := newDedupLoadState(false)
-		if _, ok := loadRepoFile(rootHandle, "pkg/nul.go", "pkg/nul.go", nil, state, nil, nil, true, true, false, nil, nil); ok {
+		if _, ok := loadRepoFile(rootHandle, "pkg/nul.go", "pkg/nul.go", nil, state, nil, nil, true, true, false, nil, nil, false); ok {
 			t.Fatalf("expected NUL-byte file to be rejected")
 		}
-		if _, ok := loadRepoFile(rootHandle, "pkg/badutf8.go", "pkg/badutf8.go", nil, state, nil, nil, true, true, false, nil, nil); ok {
+		if _, ok := loadRepoFile(rootHandle, "pkg/badutf8.go", "pkg/badutf8.go", nil, state, nil, nil, true, true, false, nil, nil, false); ok {
 			t.Fatalf("expected invalid-UTF-8 file to be rejected")
 		}
 		if state.fileCount != 2 {

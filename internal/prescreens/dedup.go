@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -665,11 +667,60 @@ type sparseSourceLine struct {
 }
 
 type tokenizedFile struct {
-	path        string
-	partition   string
-	lines       []string           // populated ONLY for on-disk diff-touched files
-	sparseLines []sparseSourceLine // populated ONLY for synthetic missing diff files (sorted by line)
-	tokens      []dedupToken
+	path          string
+	partition     string
+	lines         []string           // populated ONLY for on-disk diff/seed files
+	sparseLines   []sparseSourceLine // populated ONLY for synthetic missing diff files (sorted by line)
+	tokens        []dedupToken
+	isClusterSeed bool
+}
+
+var (
+	dedupRepoWalkObserverActive atomic.Bool
+	dedupRepoWalkObserversMu    sync.RWMutex
+	dedupRepoWalkObservers      = map[string]func(relPath string){}
+)
+
+// ObserveDedupRepoWalkFileReads registers a race-safe, root-scoped callback invoked
+// whenever walkRepoSourceFilesStreaming reads an untouched file inside repoRoot.
+// Scoping by resolved repoRoot prevents cross-talk between parallel tests.
+func ObserveDedupRepoWalkFileReads(repoRoot string, fn func(relPath string)) (restore func()) {
+	key := repoRoot
+	if resolved, err := fsutil.ResolveDirStrictCycles(repoRoot); err == nil {
+		key = resolved
+	}
+	dedupRepoWalkObserversMu.Lock()
+	prev, hadPrev := dedupRepoWalkObservers[key]
+	if fn != nil {
+		dedupRepoWalkObservers[key] = fn
+	} else {
+		delete(dedupRepoWalkObservers, key)
+	}
+	dedupRepoWalkObserverActive.Store(len(dedupRepoWalkObservers) > 0)
+	dedupRepoWalkObserversMu.Unlock()
+
+	return func() {
+		dedupRepoWalkObserversMu.Lock()
+		if hadPrev {
+			dedupRepoWalkObservers[key] = prev
+		} else {
+			delete(dedupRepoWalkObservers, key)
+		}
+		dedupRepoWalkObserverActive.Store(len(dedupRepoWalkObservers) > 0)
+		dedupRepoWalkObserversMu.Unlock()
+	}
+}
+
+func notifyDedupRepoWalkFileRead(resolvedRoot, relPath string) {
+	if !dedupRepoWalkObserverActive.Load() || resolvedRoot == "" {
+		return
+	}
+	dedupRepoWalkObserversMu.RLock()
+	fn := dedupRepoWalkObservers[resolvedRoot]
+	dedupRepoWalkObserversMu.RUnlock()
+	if fn != nil {
+		fn(relPath)
+	}
 }
 
 // tokenizeSource performs a single-pass O(N) lexical scan over source according to style,
@@ -1604,6 +1655,7 @@ func extractRedactedSnippetFromFile(tf *tokenizedFile, startLine, endLine int) s
 // dedupLoadState tracks scan-wide I/O budgets and case-insensitive/same-file duplicate tracking
 // shared across priority path loading, repo directory walking, and synthetic missing diff files.
 type dedupLoadState struct {
+	resolvedRoot    string
 	fileCount       int
 	totalBytes      int64
 	visitedDirs     int
@@ -1673,6 +1725,7 @@ func loadRepoFile(
 	keepLines bool,
 	extraFileMatcher func(relPath string) bool,
 	onRawFile func(relPath, partition, content string),
+	fromRepoWalk bool,
 ) (tokenizedFile, bool) {
 	if state.budgetExhausted() {
 		return tokenizedFile{}, false
@@ -1696,7 +1749,9 @@ func loadRepoFile(
 		return tokenizedFile{}, false
 	}
 	part := ClassifyDedupPartition(relPath)
-	if !isExtra && ((part == PartitionProd && !needProd) || (part == PartitionTest && !needTest)) {
+	wantTokens := hasDedupStyle && ((part == PartitionProd && needProd) || (part == PartitionTest && needTest))
+	wantRaw := onRawFile != nil && (hasDedupStyle || isExtra)
+	if !wantTokens && !wantRaw {
 		return tokenizedFile{}, false
 	}
 
@@ -1736,6 +1791,9 @@ func loadRepoFile(
 	}
 
 	data, readErr := io.ReadAll(io.LimitReader(f, limitBytes+1))
+	if fromRepoWalk {
+		notifyDedupRepoWalkFileRead(state.resolvedRoot, relPath)
+	}
 	// Always charge attempted reads against scan I/O budgets even when rejected below.
 	state.fileCount++
 	charged := int64(len(data))
@@ -1757,7 +1815,7 @@ func loadRepoFile(
 	if onRawFile != nil {
 		onRawFile(relPath, part, normContent)
 	}
-	if !hasDedupStyle {
+	if !wantTokens {
 		return tokenizedFile{}, false
 	}
 
@@ -1792,7 +1850,7 @@ func walkRepoSourceFilesStreaming(
 	onRawFile func(relPath, partition, content string),
 	onFile func(tf tokenizedFile),
 ) {
-	if rootHandle == nil || (!needProd && !needTest && extraFileMatcher == nil) || state.budgetExhausted() {
+	if rootHandle == nil || (!needProd && !needTest && extraFileMatcher == nil && onRawFile == nil) || state.budgetExhausted() {
 		return
 	}
 
@@ -1857,7 +1915,7 @@ func walkRepoSourceFilesStreaming(
 				if dedupBuiltInSkipDirs[lowerName] {
 					continue
 				}
-				if !needTest && extraFileMatcher == nil && dedupTestDirSegments[lowerName] {
+				if !needTest && extraFileMatcher == nil && onRawFile == nil && dedupTestDirSegments[lowerName] {
 					continue
 				}
 				if len(normExempt) > 0 && IsPathExempt(relPath, normExempt) {
@@ -1880,7 +1938,7 @@ func walkRepoSourceFilesStreaming(
 			if !linfo.Mode().IsRegular() {
 				continue
 			}
-			if tf, ok := loadRepoFile(dirRoot, name, relPath, linfo, state, normExempt, ignoreMatcher, needProd, needTest, keepLines, extraFileMatcher, onRawFile); ok {
+			if tf, ok := loadRepoFile(dirRoot, name, relPath, linfo, state, normExempt, ignoreMatcher, needProd, needTest, keepLines, extraFileMatcher, onRawFile, true); ok {
 				onFile(tf)
 			}
 		}
@@ -2029,6 +2087,87 @@ func lookupAddedLinesForFile(
 	return addedByPath[relPath]
 }
 
+type parsedDiffDedupInput struct {
+	addedByPath     map[string]map[int]bool
+	addedTextByPath map[string]map[int]string
+	needProd        bool
+	needTest        bool
+}
+
+func parseDiffDedupAddedLines(
+	diffText string,
+	repoSubpath string,
+	caseInsensitiveSubpath bool,
+	normExempt []string,
+	ignoreMatcher *gitutil.BlockedGlobMatcher,
+) parsedDiffDedupInput {
+	out := parsedDiffDedupInput{
+		addedByPath:     make(map[string]map[int]bool),
+		addedTextByPath: make(map[string]map[int]string),
+	}
+	if diffText == "" {
+		return out
+	}
+
+	totalTrackedTextLines := 0
+	var totalTrackedTextBytes int64
+
+	lastPath := ""
+	lastEligible := false
+	hasLast := false
+
+	walkDiffAddedLines(diffText, repoSubpath, caseInsensitiveSubpath, func(entry DiffAddedLine) bool {
+		if !hasLast || entry.Path != lastPath {
+			lastPath = entry.Path
+			lastEligible = isDedupEligiblePath(entry.Path, normExempt, ignoreMatcher)
+			hasLast = true
+		}
+		if !lastEligible {
+			return true
+		}
+		m := out.addedByPath[entry.Path]
+		if m == nil {
+			m = make(map[int]bool)
+			out.addedByPath[entry.Path] = m
+			if ClassifyDedupPartition(entry.Path) == PartitionTest {
+				out.needTest = true
+			} else {
+				out.needProd = true
+			}
+		}
+		m[entry.Line] = true
+		if totalTrackedTextLines < dedupMaxSyntheticTotalLines &&
+			totalTrackedTextBytes+int64(len(entry.Text)) <= dedupMaxRepoTotalBytes {
+			tm := out.addedTextByPath[entry.Path]
+			if tm == nil {
+				tm = make(map[int]string)
+				out.addedTextByPath[entry.Path] = tm
+			}
+			if _, exists := tm[entry.Line]; !exists {
+				totalTrackedTextLines++
+			}
+			tm[entry.Line] = entry.Text
+			totalTrackedTextBytes += int64(len(entry.Text))
+		}
+		return true
+	})
+
+	return out
+}
+
+func hasQualifyingSeedFile(files []tokenizedFile, minLines, minTokens int) bool {
+	for i := range files {
+		toks := files[i].tokens
+		if len(toks) < minTokens {
+			continue
+		}
+		if int(toks[len(toks)-1].line-toks[0].line+1) >= minLines {
+			return true
+		}
+	}
+	return false
+}
+
 // ScanDiffDedup runs diff-scoped Tier 1 Type-1/Type-2 structural duplication detection
 // (diff-vs-diff, same-file, and diff-vs-existing-repo) across prod and test partitions.
 // Always returns a non-nil slice of advisory WARN PrescreenFindings with redacted snippets.
@@ -2049,68 +2188,24 @@ func ScanDiffDedup(
 	ignoreMatcher := gitutil.CompileBlockedStagedGlobs(cfg.IgnoreGlobs)
 
 	// 1. Parse added lines per eligible source file in O(len(diffText)).
-	addedByPath := make(map[string]map[int]bool)
-	addedTextByPath := make(map[string]map[int]string)
-	needProd := false
-	needTest := false
-
-	totalTrackedTextLines := 0
-	var totalTrackedTextBytes int64
-
-	lastPath := ""
-	lastEligible := false
-	hasLast := false
-
-	walkDiffAddedLines(diffText, repoSubpath, caseInsensitiveSubpath, func(entry DiffAddedLine) bool {
-		if !hasLast || entry.Path != lastPath {
-			lastPath = entry.Path
-			lastEligible = isDedupEligiblePath(entry.Path, normExempt, ignoreMatcher)
-			hasLast = true
-		}
-		if !lastEligible {
-			return true
-		}
-		m := addedByPath[entry.Path]
-		if m == nil {
-			m = make(map[int]bool)
-			addedByPath[entry.Path] = m
-			if ClassifyDedupPartition(entry.Path) == PartitionTest {
-				needTest = true
-			} else {
-				needProd = true
-			}
-		}
-		m[entry.Line] = true
-		if totalTrackedTextLines < dedupMaxSyntheticTotalLines &&
-			totalTrackedTextBytes+int64(len(entry.Text)) <= dedupMaxRepoTotalBytes {
-			tm := addedTextByPath[entry.Path]
-			if tm == nil {
-				tm = make(map[int]string)
-				addedTextByPath[entry.Path] = tm
-			}
-			if _, exists := tm[entry.Line]; !exists {
-				totalTrackedTextLines++
-			}
-			tm[entry.Line] = entry.Text
-			totalTrackedTextBytes += int64(len(entry.Text))
-		}
-		return true
-	})
+	diffInput := parseDiffDedupAddedLines(diffText, repoSubpath, caseInsensitiveSubpath, normExempt, ignoreMatcher)
 
 	// O(1) fast path: no eligible source files had added lines -> skip repo walk entirely.
-	if len(addedByPath) == 0 {
+	if len(diffInput.addedByPath) == 0 {
 		return findings
 	}
 
 	var lowerAddedByPath map[string]map[int]bool
 	if caseInsensitiveSubpath {
-		lowerAddedByPath = buildLowerAddedByPath(addedByPath)
+		lowerAddedByPath = buildLowerAddedByPath(diffInput.addedByPath)
 	}
 
 	var rootHandle *os.Root
+	var resolvedRoot string
 	if repoRoot != "" {
-		if resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot); err == nil {
-			if rh, rerr := os.OpenRoot(resolvedRoot); rerr == nil {
+		if rr, err := fsutil.ResolveDirStrictCycles(repoRoot); err == nil {
+			if rh, rerr := os.OpenRoot(rr); rerr == nil {
+				resolvedRoot = rr
 				rootHandle = rh
 				defer rootHandle.Close()
 			}
@@ -2118,10 +2213,11 @@ func ScanDiffDedup(
 	}
 
 	state := newDedupLoadState(caseInsensitiveSubpath)
+	state.resolvedRoot = resolvedRoot
 
 	// 2. Phase 1: Load diff-touched priority paths FIRST (retaining lines ONLY for diff-touched files).
-	priorityPaths := make([]string, 0, len(addedByPath))
-	for p := range addedByPath {
+	priorityPaths := make([]string, 0, len(diffInput.addedByPath))
+	for p := range diffInput.addedByPath {
 		priorityPaths = append(priorityPaths, p)
 	}
 	sort.Strings(priorityPaths)
@@ -2131,7 +2227,7 @@ func ScanDiffDedup(
 
 	if rootHandle != nil {
 		for _, relPath := range priorityPaths {
-			if tf, ok := loadRepoFile(rootHandle, relPath, relPath, nil, state, normExempt, ignoreMatcher, needProd, needTest, true, nil, nil); ok {
+			if tf, ok := loadRepoFile(rootHandle, relPath, relPath, nil, state, normExempt, ignoreMatcher, diffInput.needProd, diffInput.needTest, true, nil, nil, false); ok {
 				if tf.partition == PartitionTest {
 					testFiles = append(testFiles, tf)
 				} else {
@@ -2145,8 +2241,8 @@ func ScanDiffDedup(
 	// (strictly skips any path that exists on disk as symlink/junction/non-regular/binary/oversized).
 	addSyntheticMissingDiffFiles(
 		rootHandle,
-		addedByPath,
-		addedTextByPath,
+		diffInput.addedByPath,
+		diffInput.addedTextByPath,
 		state,
 		cfg,
 		&prodFiles,
@@ -2162,10 +2258,10 @@ func ScanDiffDedup(
 	// 3. Phase 2: Seed hash indices from ALL valid windows of diff-touched files.
 	var prodSeedIndex *dedupHashIndex
 	var testSeedIndex *dedupHashIndex
-	if numDiffProd > 0 {
+	if hasQualifyingSeedFile(prodFiles, cfg.MinLines, cfg.MinTokens) {
 		prodSeedIndex = buildHashIndex(prodFiles, cfg.MinTokens)
 	}
-	if numDiffTest > 0 {
+	if hasQualifyingSeedFile(testFiles, cfg.TestMinLines, cfg.MinTokens) {
 		testSeedIndex = buildHashIndex(testFiles, cfg.MinTokens)
 	}
 
@@ -2227,13 +2323,13 @@ func ScanDiffDedup(
 	totalCmpBudget := dedupMaxTotalTokenCmp
 	if streamProd {
 		findings = append(findings, scanPartitionDiffDedup(
-			prodFiles, numDiffProd, prodSeedIndex, addedByPath, lowerAddedByPath,
+			prodFiles, numDiffProd, prodSeedIndex, diffInput.addedByPath, lowerAddedByPath,
 			caseInsensitiveSubpath, cfg.MinLines, cfg.MinTokens, maxFindingsPerCategory-len(findings), &totalCmpBudget,
 		)...)
 	}
 	if streamTest && len(findings) < maxFindingsPerCategory && totalCmpBudget > 0 {
 		findings = append(findings, scanPartitionDiffDedup(
-			testFiles, numDiffTest, testSeedIndex, addedByPath, lowerAddedByPath,
+			testFiles, numDiffTest, testSeedIndex, diffInput.addedByPath, lowerAddedByPath,
 			caseInsensitiveSubpath, cfg.TestMinLines, cfg.MinTokens, maxFindingsPerCategory-len(findings), &totalCmpBudget,
 		)...)
 	}
@@ -2696,14 +2792,25 @@ func sortPrescreenFindingsDeterministic(findings []PrescreenFinding) {
 	})
 }
 
-// RepoDedupScanOptions configures ScanRepoDedupClustersWithOptions so Stage 3
-// (`internal/simplify`) can share a single bounded os.Root repository walk across
-// clone detection and AST-free detectors without re-reading every file from disk.
+// DiffDedupFusionOptions enables fusing diff-scoped `dedup_prescreen` onto the same
+// single os.Root repository walk performed by ScanRepoDedupClustersAndDiffWithOptions.
+type DiffDedupFusionOptions struct {
+	DiffText               string
+	RepoSubpath            string
+	CaseInsensitiveSubpath bool
+}
+
+// RepoDedupScanOptions configures ScanRepoDedupClustersWithOptions and
+// ScanRepoDedupClustersAndDiffWithOptions so Stage 3 (`internal/simplify`) can share
+// a single bounded os.Root repository walk across clone detection, AST-free detectors,
+// and optional diff-scoped dedup_prescreen without re-reading every file from disk.
 type RepoDedupScanOptions struct {
 	CaseInsensitive  bool
+	SeedPaths        []string
 	ExtraFileMatcher func(relPath string) bool
 	OnFile           func(relPath, partition, content string)
 	OnWalkComplete   func()
+	DiffPrescreen    *DiffDedupFusionOptions
 }
 
 // ScanRepoDedupClusters performs whole-repository Tier 1 Type-1/Type-2 structural
@@ -2714,50 +2821,278 @@ func ScanRepoDedupClusters(repoRoot string, cfg DedupConfig) []CloneCluster {
 	return clusters
 }
 
-// ScanRepoDedupClustersWithOptions performs whole-repository Tier 1 Type-1/Type-2
-// structural clone detection while optionally streaming each loaded source file
-// through opts.OnFile during the single os.Root walk and invoking opts.OnWalkComplete
+// ScanRepoDedupClustersWithOptions performs whole-repository or seed-scoped Tier 1
+// Type-1/Type-2 structural clone detection while optionally streaming each loaded source
+// file through opts.OnFile during the single os.Root walk and invoking opts.OnWalkComplete
 // before clone hash indices are allocated. Returns (clusters, truncated).
 func ScanRepoDedupClustersWithOptions(repoRoot string, cfg DedupConfig, opts RepoDedupScanOptions) ([]CloneCluster, bool) {
+	clusters, _, truncated := ScanRepoDedupClustersAndDiffWithOptions(repoRoot, cfg, opts)
+	return clusters, truncated
+}
+
+func normalizeDedupSeedPath(raw string) (string, bool) {
+	p := raw
+	if runtime.GOOS == "windows" {
+		p = strings.ReplaceAll(p, `\`, "/")
+	}
+	norm := path.Clean(p)
+	if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") {
+		return "", false
+	}
+	return norm, true
+}
+
+// ScanRepoDedupClustersAndDiffWithOptions performs whole-repository or seed-scoped
+// Tier 1 Type-1/Type-2 structural clone clustering AND, when opts.DiffPrescreen != nil,
+// fused diff-scoped dedup_prescreen on a single bounded os.Root repository walk.
+// When len(opts.SeedPaths) > 0, untouched files with zero seed hash hits are discarded
+// immediately during streaming and untouched-vs-untouched pairs are never compared.
+// Returns (clusters, diffFindings, truncated).
+func ScanRepoDedupClustersAndDiffWithOptions(
+	repoRoot string,
+	cfg DedupConfig,
+	opts RepoDedupScanOptions,
+) ([]CloneCluster, []PrescreenFinding, bool) {
 	clusters := []CloneCluster{}
+	var diffFindings []PrescreenFinding
+	if opts.DiffPrescreen != nil {
+		diffFindings = []PrescreenFinding{}
+	}
 	if repoRoot == "" {
-		return clusters, false
+		return clusters, diffFindings, false
 	}
 
 	resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot)
 	if err != nil {
-		return clusters, false
+		return clusters, diffFindings, false
 	}
 	rootHandle, err := os.OpenRoot(resolvedRoot)
 	if err != nil {
-		return clusters, false
+		return clusters, diffFindings, false
 	}
 	defer rootHandle.Close()
 
 	cfg = normalizeDedupConfig(cfg)
 	normExempt := NormalizeExemptPatterns(cfg.ExemptPatterns)
 	ignoreMatcher := gitutil.CompileBlockedStagedGlobs(cfg.IgnoreGlobs)
+	caseInsensitive := opts.CaseInsensitive || runtime.GOOS == "windows"
 
-	state := newDedupLoadState(opts.CaseInsensitive || runtime.GOOS == "windows")
+	wantDiff := false
+	var diffInput parsedDiffDedupInput
+	if opts.DiffPrescreen != nil && opts.DiffPrescreen.DiffText != "" {
+		diffInput = parseDiffDedupAddedLines(
+			opts.DiffPrescreen.DiffText,
+			opts.DiffPrescreen.RepoSubpath,
+			opts.DiffPrescreen.CaseInsensitiveSubpath,
+			normExempt,
+			ignoreMatcher,
+		)
+		wantDiff = len(diffInput.addedByPath) > 0
+	}
+
+	state := newDedupLoadState(caseInsensitive)
+	state.resolvedRoot = resolvedRoot
 	var prodFiles []tokenizedFile
 	var testFiles []tokenizedFile
 
-	// Avoid retaining lines across all 2,000 repo files; lazily read snippets only for winning clusters.
+	if len(opts.SeedPaths) == 0 {
+		// Unseeded whole-repo mode (ScopeBaseline / `--scope .`): preserve exact whole-repo clustering.
+		walkRepoSourceFilesStreaming(
+			rootHandle,
+			state,
+			normExempt,
+			ignoreMatcher,
+			true,
+			true,
+			false,
+			opts.ExtraFileMatcher,
+			opts.OnFile,
+			func(tf tokenizedFile) {
+				if tf.partition == PartitionTest {
+					testFiles = append(testFiles, tf)
+				} else {
+					prodFiles = append(prodFiles, tf)
+				}
+			},
+		)
+		if opts.OnWalkComplete != nil {
+			opts.OnWalkComplete()
+		}
+
+		totalCmpBudget := dedupMaxTotalTokenCmp
+		if len(prodFiles) > 0 && totalCmpBudget > 0 {
+			clusters = append(clusters, scanPartitionRepoClusters(prodFiles, len(prodFiles), nil, false, PartitionProd, cfg.MinLines, cfg.MinTokens, &totalCmpBudget)...)
+		}
+		if len(testFiles) > 0 && totalCmpBudget > 0 {
+			clusters = append(clusters, scanPartitionRepoClusters(testFiles, len(testFiles), nil, false, PartitionTest, cfg.TestMinLines, cfg.MinTokens, &totalCmpBudget)...)
+		}
+
+		if wantDiff {
+			diffFindings = ScanDiffDedup(
+				resolvedRoot,
+				opts.DiffPrescreen.DiffText,
+				opts.DiffPrescreen.RepoSubpath,
+				opts.DiffPrescreen.CaseInsensitiveSubpath,
+				cfg,
+			)
+		}
+
+		clusters = finalizeRepoCloneClusters(rootHandle, clusters, nil)
+		return clusters, diffFindings, state.truncated
+	}
+
+	// Seeded mode (ScopeDiff and subset ScopePaths):
+	// 1. Collect deduplicated sorted seed + diff-touched priority paths.
+	clusterSeedSet := make(map[string]bool, len(opts.SeedPaths))
+	var clusterSeedLower map[string]bool
+	if caseInsensitive {
+		clusterSeedLower = make(map[string]bool, len(opts.SeedPaths))
+	}
+	prioritySet := make(map[string]bool, len(opts.SeedPaths)+len(diffInput.addedByPath))
+	for _, raw := range opts.SeedPaths {
+		norm, ok := normalizeDedupSeedPath(raw)
+		if !ok {
+			continue
+		}
+		clusterSeedSet[norm] = true
+		if caseInsensitive {
+			clusterSeedLower[strings.ToLower(norm)] = true
+		}
+		prioritySet[norm] = true
+	}
+	if wantDiff {
+		for p := range diffInput.addedByPath {
+			prioritySet[p] = true
+		}
+	}
+	isClusterSeedPath := func(relPath string) bool {
+		if clusterSeedSet[relPath] {
+			return true
+		}
+		return caseInsensitive && clusterSeedLower[strings.ToLower(relPath)]
+	}
+
+	priorityPaths := make([]string, 0, len(prioritySet))
+	for p := range prioritySet {
+		priorityPaths = append(priorityPaths, p)
+	}
+	sort.Strings(priorityPaths)
+
+	// 2. Phase 1: Load and tokenize seed/diff priority files FIRST inside os.Root
+	// (retaining lines ONLY for these bounded seed/diff files).
+	for _, relPath := range priorityPaths {
+		if tf, ok := loadRepoFile(rootHandle, relPath, relPath, nil, state, normExempt, ignoreMatcher, true, true, true, opts.ExtraFileMatcher, opts.OnFile, false); ok {
+			tf.isClusterSeed = isClusterSeedPath(tf.path)
+			if tf.partition == PartitionTest {
+				testFiles = append(testFiles, tf)
+			} else {
+				prodFiles = append(prodFiles, tf)
+			}
+		}
+	}
+
+	if wantDiff {
+		addSyntheticMissingDiffFiles(
+			rootHandle,
+			diffInput.addedByPath,
+			diffInput.addedTextByPath,
+			state,
+			cfg,
+			&prodFiles,
+			&testFiles,
+		)
+	}
+
+	sortSeedFiles := func(files []tokenizedFile) {
+		sort.Slice(files, func(i, j int) bool {
+			if files[i].isClusterSeed != files[j].isClusterSeed {
+				return files[i].isClusterSeed
+			}
+			return files[i].path < files[j].path
+		})
+	}
+	sortSeedFiles(prodFiles)
+	sortSeedFiles(testFiles)
+
+	numSeedProd := len(prodFiles)
+	numSeedTest := len(testFiles)
+
+	// 3. Phase 2: Compute partition activity and build seed-only rolling-hash indices.
+	needProd := hasQualifyingSeedFile(prodFiles, cfg.MinLines, cfg.MinTokens)
+	needTest := hasQualifyingSeedFile(testFiles, cfg.TestMinLines, cfg.MinTokens)
+
+	var prodSeedIndex *dedupHashIndex
+	var testSeedIndex *dedupHashIndex
+	if needProd {
+		prodSeedIndex = buildHashIndex(prodFiles, cfg.MinTokens)
+		if len(prodSeedIndex.heads) == 0 {
+			needProd = false
+			prodSeedIndex = nil
+		}
+	}
+	if needTest {
+		testSeedIndex = buildHashIndex(testFiles, cfg.MinTokens)
+		if len(testSeedIndex.heads) == 0 {
+			needTest = false
+			testSeedIndex = nil
+		}
+	}
+
+	// O(1) fast path: no seed qualifies for clone clustering or diff dedup and no Detector 3 callback.
+	if !needProd && !needTest && opts.OnFile == nil {
+		if opts.OnWalkComplete != nil {
+			opts.OnWalkComplete()
+		}
+		return clusters, diffFindings, state.truncated
+	}
+
+	// 4. Phase 3: Single streaming os.Root walk over untouched repo files.
+	// - Calls opts.OnFile on every walked source file (preserving full Detector 3 coverage).
+	// - Tokenizes untouched files in active partitions ONCE, checks against seed index,
+	//   and discards zero-hit untouched files immediately (O(diff + matching peers) RAM).
+	var scratchHashes []uint64
+	var scratchValid []bool
+	var matchedPos []int32
+
 	walkRepoSourceFilesStreaming(
 		rootHandle,
 		state,
 		normExempt,
 		ignoreMatcher,
-		true,
-		true,
-		false,
+		needProd,
+		needTest,
+		false, // never retain lines for untouched repo files
 		opts.ExtraFileMatcher,
 		opts.OnFile,
 		func(tf tokenizedFile) {
+			var seedIdx *dedupHashIndex
+			var targetFiles *[]tokenizedFile
 			if tf.partition == PartitionTest {
-				testFiles = append(testFiles, tf)
+				seedIdx = testSeedIndex
+				targetFiles = &testFiles
 			} else {
-				prodFiles = append(prodFiles, tf)
+				seedIdx = prodSeedIndex
+				targetFiles = &prodFiles
+			}
+			if seedIdx == nil || len(tf.tokens) < cfg.MinTokens {
+				return
+			}
+
+			computeRollingHashesInto(tf.tokens, cfg.MinTokens, &scratchHashes, &scratchValid)
+			matchedPos = matchedPos[:0]
+			for pos, h := range scratchHashes {
+				if scratchValid[pos] && seedIdx.canAcceptSeeded(h) {
+					matchedPos = append(matchedPos, int32(pos))
+				}
+			}
+			if len(matchedPos) == 0 {
+				return
+			}
+
+			fileIdx := len(*targetFiles)
+			*targetFiles = append(*targetFiles, tf)
+			for _, pos := range matchedPos {
+				seedIdx.addIfSeeded(scratchHashes[pos], fileIdx, int(pos))
 			}
 		},
 	)
@@ -2765,14 +3100,67 @@ func ScanRepoDedupClustersWithOptions(repoRoot string, cfg DedupConfig, opts Rep
 		opts.OnWalkComplete()
 	}
 
-	totalCmpBudget := dedupMaxTotalTokenCmp
-	if len(prodFiles) > 0 && totalCmpBudget > 0 {
-		clusters = append(clusters, scanPartitionRepoClusters(prodFiles, PartitionProd, cfg.MinLines, cfg.MinTokens, &totalCmpBudget)...)
+	// 5. Phase 4A: Seed-anchored clone clustering (iterating fi ONLY over [0, numSeed)
+	// so untouched-vs-untouched pairs are NEVER compared and cannot starve scoped files).
+	clusterCmpBudget := dedupMaxTotalTokenCmp
+	if needProd && prodSeedIndex != nil && clusterCmpBudget > 0 {
+		clusters = append(clusters, scanPartitionRepoClusters(
+			prodFiles, numSeedProd, prodSeedIndex, true,
+			PartitionProd, cfg.MinLines, cfg.MinTokens, &clusterCmpBudget,
+		)...)
 	}
-	if len(testFiles) > 0 && totalCmpBudget > 0 {
-		clusters = append(clusters, scanPartitionRepoClusters(testFiles, PartitionTest, cfg.TestMinLines, cfg.MinTokens, &totalCmpBudget)...)
+	if needTest && testSeedIndex != nil && clusterCmpBudget > 0 {
+		clusters = append(clusters, scanPartitionRepoClusters(
+			testFiles, numSeedTest, testSeedIndex, true,
+			PartitionTest, cfg.TestMinLines, cfg.MinTokens, &clusterCmpBudget,
+		)...)
 	}
 
+	// 6. Phase 4B: Fused diff-scoped dedup_prescreen on the exact same tokenized files + seed index.
+	if wantDiff {
+		var lowerAddedByPath map[string]map[int]bool
+		if opts.DiffPrescreen.CaseInsensitiveSubpath {
+			lowerAddedByPath = buildLowerAddedByPath(diffInput.addedByPath)
+		}
+		diffCmpBudget := dedupMaxTotalTokenCmp
+		if needProd && prodSeedIndex != nil {
+			diffFindings = append(diffFindings, scanPartitionDiffDedup(
+				prodFiles, numSeedProd, prodSeedIndex, diffInput.addedByPath, lowerAddedByPath,
+				opts.DiffPrescreen.CaseInsensitiveSubpath, cfg.MinLines, cfg.MinTokens,
+				maxFindingsPerCategory-len(diffFindings), &diffCmpBudget,
+			)...)
+		}
+		if needTest && testSeedIndex != nil && len(diffFindings) < maxFindingsPerCategory && diffCmpBudget > 0 {
+			diffFindings = append(diffFindings, scanPartitionDiffDedup(
+				testFiles, numSeedTest, testSeedIndex, diffInput.addedByPath, lowerAddedByPath,
+				opts.DiffPrescreen.CaseInsensitiveSubpath, cfg.TestMinLines, cfg.MinTokens,
+				maxFindingsPerCategory-len(diffFindings), &diffCmpBudget,
+			)...)
+		}
+		sortPrescreenFindingsDeterministic(diffFindings)
+		if len(diffFindings) > maxFindingsPerCategory {
+			diffFindings = diffFindings[:maxFindingsPerCategory]
+		}
+	}
+
+	// Pre-seed snippet cache from already-loaded Phase 1 seed files so seed snippets avoid extra disk reads.
+	seedLineCache := make(map[string][]string, numSeedProd+numSeedTest)
+	for i := 0; i < numSeedProd; i++ {
+		if len(prodFiles[i].lines) > 0 {
+			seedLineCache[prodFiles[i].path] = prodFiles[i].lines
+		}
+	}
+	for i := 0; i < numSeedTest; i++ {
+		if len(testFiles[i].lines) > 0 {
+			seedLineCache[testFiles[i].path] = testFiles[i].lines
+		}
+	}
+	clusters = finalizeRepoCloneClusters(rootHandle, clusters, seedLineCache)
+
+	return clusters, diffFindings, state.truncated
+}
+
+func finalizeRepoCloneClusters(rootHandle *os.Root, clusters []CloneCluster, seedLineCache map[string][]string) []CloneCluster {
 	sort.Slice(clusters, func(i, j int) bool {
 		if clusters[i].TokenCount != clusters[j].TokenCount {
 			return clusters[i].TokenCount > clusters[j].TokenCount
@@ -2793,7 +3181,10 @@ func ScanRepoDedupClustersWithOptions(repoRoot string, cfg DedupConfig, opts Rep
 	}
 
 	// Lazily read redacted snippets strictly via os.Root only for winning <= 200 clusters.
-	lineCache := make(map[string][]string, len(clusters))
+	lineCache := seedLineCache
+	if lineCache == nil {
+		lineCache = make(map[string][]string, len(clusters))
+	}
 	for i := range clusters {
 		if len(clusters[i].Occurrences) == 0 {
 			continue
@@ -2808,12 +3199,14 @@ func ScanRepoDedupClustersWithOptions(repoRoot string, cfg DedupConfig, opts Rep
 		}
 		clusters[i].Snippet = ExtractRedactedSnippet(lines, occ.StartLine, occ.EndLine)
 	}
-
-	return clusters, state.truncated
+	return clusters
 }
 
 func scanPartitionRepoClusters(
 	files []tokenizedFile,
+	numAnchors int,
+	prebuiltIndex *dedupHashIndex,
+	seededMode bool,
 	partition string,
 	minLines int,
 	minTokens int,
@@ -2822,12 +3215,21 @@ func scanPartitionRepoClusters(
 	if len(files) == 0 || *totalCmpBudget <= 0 {
 		return nil
 	}
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].path < files[j].path
-	})
 
-	index := buildHashIndex(files, minTokens)
-	if len(index.heads) == 0 {
+	var index *dedupHashIndex
+	if prebuiltIndex != nil {
+		index = prebuiltIndex
+		if numAnchors > len(files) {
+			numAnchors = len(files)
+		}
+	} else {
+		sort.Slice(files, func(i, j int) bool {
+			return files[i].path < files[j].path
+		})
+		index = buildHashIndex(files, minTokens)
+		numAnchors = len(files)
+	}
+	if index == nil || len(index.heads) == 0 || numAnchors <= 0 {
 		return nil
 	}
 
@@ -2853,11 +3255,14 @@ func scanPartitionRepoClusters(
 	visitedDiag := make(map[dedupDiagKey]int, 256)
 	peerCmpUsed := make(map[int]int, 32)
 
-	for fi := range files {
+	for fi := 0; fi < numAnchors; fi++ {
 		if len(clusters) >= dedupMaxClusters || *totalCmpBudget <= 0 {
 			break
 		}
 		fA := &files[fi]
+		if seededMode && (!fA.isClusterSeed || len(fA.sparseLines) > 0) {
+			continue
+		}
 		if len(fA.tokens) < minTokens {
 			continue
 		}
@@ -2902,7 +3307,10 @@ func scanPartitionRepoClusters(
 				cand := index.entries[eIdx]
 				fj := int(cand.fileIdx)
 				posB := int(cand.tokIdx)
-				if fj < fi || (fj == fi && posB <= posA) {
+				if seededMode && len(files[fj].sparseLines) > 0 {
+					continue
+				}
+				if (fj < fi && (!seededMode || files[fj].isClusterSeed)) || (fj == fi && posB <= posA) {
 					continue
 				}
 				if peerCmpUsed[fj] >= dedupMaxTokenCmpPerPeer {

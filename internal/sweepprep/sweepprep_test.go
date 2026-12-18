@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -5291,6 +5292,423 @@ func redundantFlag(x int) bool {
 		}
 		if strings.Contains(string(jb), secTok) || strings.Contains(string(jb), secFrag) {
 			t.Errorf("ToJSONPayload leaked secret from SimplifyTriggers/SimplifyReport: %s", string(jb))
+		}
+	})
+
+	// 12. AS-R1-1 (PERF-2): Fused single-walk parity across all 4 (dedup_prescreen x auto_sweep)
+	// combinations, --no-prescreens / --skip-checks, and deletion-only diffs, proving <= 1 read
+	// per untouched repo file when both dedup_prescreen and auto_sweep are active.
+	t.Run("fused_single_walk_and_toggle_matrix_parity", func(t *testing.T) {
+		sharedClone := `package fused
+
+func AggregateMetrics(values []int, low, high int) int {
+	total := 0
+	for idx, val := range values {
+		if val < low {
+			continue
+		}
+		if val > high {
+			total += high + idx
+		} else {
+			total += val + idx
+		}
+		if total > 1000 {
+			return total
+		}
+	}
+	return total
+}
+`
+		untouchedOther := `package fused
+
+func OtherHelper(a, b int) int {
+	if a > b {
+		return a - b
+	}
+	return b - a
+}
+`
+		untouchedTest := `package fused
+
+import "testing"
+
+func TestUntouchedExisting(t *testing.T) {
+	if OtherHelper(5, 2) != 3 {
+		t.Fatal("unexpected")
+	}
+}
+`
+		setupMatrixRepo := func(t *testing.T, dedupPrescreen, autoSweep bool, deletionOnly bool) (string, string) {
+			t.Helper()
+			caseHome, caseRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+				cfg.Simplify.DedupPrescreen = dedupPrescreen
+				cfg.Simplify.AutoSweep = autoSweep
+			})
+			runGitTest(t, caseRepo, "checkout", "main")
+			writeFile(t, filepath.Join(caseRepo, "pkg", "peer.go"), sharedClone)
+			writeFile(t, filepath.Join(caseRepo, "pkg", "other1.go"), untouchedOther)
+			writeFile(t, filepath.Join(caseRepo, "pkg", "other2.go"), "package fused\n\nfunc Disposable() int { return 42 }\n")
+			writeFile(t, filepath.Join(caseRepo, "tests", "existing_test.go"), untouchedTest)
+			runGitTest(t, caseRepo, "add", "pkg/peer.go", "pkg/other1.go", "pkg/other2.go", "tests/existing_test.go")
+			runGitTest(t, caseRepo, "commit", "-m", "add untouched baseline files")
+
+			runGitTest(t, caseRepo, "checkout", "feat/work")
+			runGitTest(t, caseRepo, "merge", "--no-ff", "main", "-m", "sync main")
+
+			if deletionOnly {
+				runGitTest(t, caseRepo, "rm", "pkg/other2.go")
+				runGitTest(t, caseRepo, "commit", "-m", "delete pkg/other2.go only")
+			} else {
+				writeFile(t, filepath.Join(caseRepo, "pkg", "changed.go"), strings.ReplaceAll(sharedClone, "AggregateMetrics", "AggregateMetricsCopy"))
+				runGitTest(t, caseRepo, "add", "pkg/changed.go")
+				runGitTest(t, caseRepo, "commit", "-m", "add duplicated function in pkg/changed.go")
+			}
+			return caseHome, caseRepo
+		}
+
+		findCheck := func(list []checks.CheckResult, name string) (int, checks.CheckResult, bool) {
+			for i, c := range list {
+				if c.Name == name {
+					return i, c, true
+				}
+			}
+			return -1, checks.CheckResult{}, false
+		}
+		extractDedupFindings := func(all []prescreens.PrescreenFinding) []prescreens.PrescreenFinding {
+			out := []prescreens.PrescreenFinding{}
+			for _, f := range all {
+				if f.Category == prescreens.CategoryDedup {
+					out = append(out, f)
+				}
+			}
+			return out
+		}
+
+		// (a) (dedup_prescreen=true, auto_sweep=true) -> fused single walk.
+		homeTT, repoTT := setupMatrixRepo(t, true, true, false)
+		walkReadsTT := make(map[string]int)
+		restoreTT := prescreens.ObserveDedupRepoWalkFileReads(repoTT, func(relPath string) {
+			walkReadsTT[relPath]++
+		})
+		repTT, err := PrepareSweep(context.Background(), repoTT, SweepOptions{
+			IncludeSkills: Bool(false),
+			HomeDir:       homeTT,
+			DiskUsageFn:   ampleDisk,
+		})
+		restoreTT()
+		if err != nil {
+			t.Fatalf("PrepareSweep(true, true): %v", err)
+		}
+		for p, cnt := range walkReadsTT {
+			if cnt > 1 {
+				t.Errorf("fused PrepareSweep read untouched repo file %q %d times (want <= 1)", p, cnt)
+			}
+		}
+		if walkReadsTT["pkg/peer.go"] != 1 {
+			t.Errorf("expected pkg/peer.go to be read exactly once during fused walk, got %d (all=%v)", walkReadsTT["pkg/peer.go"], walkReadsTT)
+		}
+		if walkReadsTT["tests/existing_test.go"] != 0 {
+			t.Errorf("expected untouched test file tests/existing_test.go to be skipped (0 reads) for prod-only diff, got %d", walkReadsTT["tests/existing_test.go"])
+		}
+		perfIdxTT, _, okPerfTT := findCheck(repTT.Checks, "perf_prescreen")
+		dedupIdxTT, dedupCheckTT, okDedupTT := findCheck(repTT.Checks, "dedup_prescreen")
+		if !okPerfTT || !okDedupTT || dedupIdxTT != perfIdxTT+1 {
+			t.Fatalf("expected dedup_prescreen immediately after perf_prescreen; checks=%+v", repTT.Checks)
+		}
+		if dedupCheckTT.Status != checks.StatusWarn {
+			t.Errorf("expected dedup_prescreen WARN in fused run, got %+v", dedupCheckTT)
+		}
+		fusedDedupFindings := extractDedupFindings(repTT.PrescreenFindings)
+		if len(fusedDedupFindings) == 0 {
+			t.Fatalf("expected non-empty dedup_prescreen findings in fused run")
+		}
+		if !repTT.SimplifyRequired || repTT.SimplifyReport == nil || len(repTT.SimplifyReport.CloneClusters) == 0 {
+			t.Fatalf("expected fused SimplifyReport with clone clusters, got required=%v report=%+v", repTT.SimplifyRequired, repTT.SimplifyReport)
+		}
+
+		// (b) (dedup_prescreen=true, auto_sweep=false) -> standalone ScanDiffDedup parity.
+		homeTF, repoTF := setupMatrixRepo(t, true, false, false)
+		repTF, err := PrepareSweep(context.Background(), repoTF, SweepOptions{
+			IncludeSkills: Bool(false),
+			HomeDir:       homeTF,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(true, false): %v", err)
+		}
+		_, dedupCheckTF, okDedupTF := findCheck(repTF.Checks, "dedup_prescreen")
+		if !okDedupTF {
+			t.Fatalf("expected dedup_prescreen check in (true, false)")
+		}
+		if dedupCheckTF != dedupCheckTT {
+			t.Errorf("fused dedup_prescreen check mismatch:\nfused:      %+v\nstandalone: %+v", dedupCheckTT, dedupCheckTF)
+		}
+		standaloneDedupFindings := extractDedupFindings(repTF.PrescreenFindings)
+		if !reflect.DeepEqual(fusedDedupFindings, standaloneDedupFindings) {
+			t.Errorf("fused dedup_prescreen findings mismatch:\nfused:      %+v\nstandalone: %+v", fusedDedupFindings, standaloneDedupFindings)
+		}
+		if repTF.SimplifyRequired || repTF.SimplifyReport != nil {
+			t.Errorf("(true, false): expected simplify disabled, got required=%v report=%v", repTF.SimplifyRequired, repTF.SimplifyReport)
+		}
+
+		// (c) (dedup_prescreen=false, auto_sweep=true) -> standalone simplify parity.
+		homeFT, repoFT := setupMatrixRepo(t, false, true, false)
+		repFT, err := PrepareSweep(context.Background(), repoFT, SweepOptions{
+			IncludeSkills: Bool(false),
+			HomeDir:       homeFT,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(false, true): %v", err)
+		}
+		_, dedupCheckFT, okDedupFT := findCheck(repFT.Checks, "dedup_prescreen")
+		if !okDedupFT || dedupCheckFT.Status != checks.StatusPass || !strings.Contains(dedupCheckFT.Detail, "skipped") {
+			t.Errorf("(false, true): expected skipped dedup_prescreen check, got %+v", dedupCheckFT)
+		}
+		if len(extractDedupFindings(repFT.PrescreenFindings)) != 0 {
+			t.Errorf("(false, true): expected 0 dedup findings")
+		}
+		if !repFT.SimplifyRequired || repFT.SimplifyReport == nil {
+			t.Fatalf("(false, true): expected SimplifyReport")
+		}
+		if !reflect.DeepEqual(repTT.SimplifyReport.CloneClusters, repFT.SimplifyReport.CloneClusters) {
+			t.Errorf("fused CloneClusters mismatch:\nfused:      %+v\nstandalone: %+v", repTT.SimplifyReport.CloneClusters, repFT.SimplifyReport.CloneClusters)
+		}
+
+		// (d) (dedup_prescreen=false, auto_sweep=false) -> zero repo walk reads.
+		homeFF, repoFF := setupMatrixRepo(t, false, false, false)
+		walkReadsFF := make(map[string]int)
+		restoreFF := prescreens.ObserveDedupRepoWalkFileReads(repoFF, func(relPath string) {
+			walkReadsFF[relPath]++
+		})
+		repFF, err := PrepareSweep(context.Background(), repoFF, SweepOptions{
+			IncludeSkills: Bool(false),
+			HomeDir:       homeFF,
+			DiskUsageFn:   ampleDisk,
+		})
+		restoreFF()
+		if err != nil {
+			t.Fatalf("PrepareSweep(false, false): %v", err)
+		}
+		if len(walkReadsFF) != 0 {
+			t.Errorf("(false, false): expected 0 repo walk reads, got %v", walkReadsFF)
+		}
+		if repFF.SimplifyRequired || repFF.SimplifyReport != nil {
+			t.Errorf("(false, false): expected no simplify report")
+		}
+
+		// (e) --no-prescreens and --skip-checks with (true, true): no dedup_prescreen, simplify still matches.
+		for _, tc := range []struct {
+			name string
+			opts SweepOptions
+		}{
+			{
+				name: "no_prescreens",
+				opts: SweepOptions{IncludePrescreens: Bool(false), IncludeSkills: Bool(false), HomeDir: homeTT, DiskUsageFn: ampleDisk},
+			},
+			{
+				name: "skip_checks",
+				opts: SweepOptions{SkipChecks: true, IncludeSkills: Bool(false), HomeDir: homeTT, DiskUsageFn: ampleDisk},
+			},
+		} {
+			walkReads := make(map[string]int)
+			restore := prescreens.ObserveDedupRepoWalkFileReads(repoTT, func(relPath string) {
+				walkReads[relPath]++
+			})
+			rep, err := PrepareSweep(context.Background(), repoTT, tc.opts)
+			restore()
+			if err != nil {
+				t.Fatalf("PrepareSweep(%s): %v", tc.name, err)
+			}
+			for p, cnt := range walkReads {
+				if cnt > 1 {
+					t.Errorf("%s: file %q read %d times (want <= 1)", tc.name, p, cnt)
+				}
+			}
+			if _, _, found := findCheck(rep.Checks, "dedup_prescreen"); found {
+				t.Errorf("%s: expected no dedup_prescreen check", tc.name)
+			}
+			if rep.SimplifyReport == nil || !reflect.DeepEqual(repTT.SimplifyReport.CloneClusters, rep.SimplifyReport.CloneClusters) {
+				t.Errorf("%s: CloneClusters mismatch vs fused run", tc.name)
+			}
+		}
+
+		// (f) Deletion-only diff with (true, true): 0 repo walk reads, 0 findings, clean PASS.
+		homeDel, repoDel := setupMatrixRepo(t, true, true, true)
+		walkReadsDel := make(map[string]int)
+		restoreDel := prescreens.ObserveDedupRepoWalkFileReads(repoDel, func(relPath string) {
+			walkReadsDel[relPath]++
+		})
+		repDel, err := PrepareSweep(context.Background(), repoDel, SweepOptions{
+			IncludeSkills: Bool(false),
+			HomeDir:       homeDel,
+			DiskUsageFn:   ampleDisk,
+		})
+		restoreDel()
+		if err != nil {
+			t.Fatalf("PrepareSweep(deletion-only): %v", err)
+		}
+		if len(walkReadsDel) != 0 {
+			t.Errorf("deletion-only diff: expected 0 repo walk reads, got %v", walkReadsDel)
+		}
+		_, dedupCheckDel, okDel := findCheck(repDel.Checks, "dedup_prescreen")
+		if !okDel || dedupCheckDel.Status != checks.StatusPass {
+			t.Errorf("deletion-only diff: expected dedup_prescreen PASS, got %+v", dedupCheckDel)
+		}
+		if len(extractDedupFindings(repDel.PrescreenFindings)) != 0 || repDel.SimplifyRequired || repDel.SimplifyReport != nil {
+			t.Errorf("deletion-only diff: expected 0 dedup findings and no simplify report, got findings=%d required=%v report=%v",
+				len(extractDedupFindings(repDel.PrescreenFindings)), repDel.SimplifyRequired, repDel.SimplifyReport)
+		}
+	})
+
+	// 13. AS-R1-3 (CR-2): Mode- & profile-aware simplification rendering across the full
+	// (subagents, auto, single-agent) x (light, standard, strict) matrix.
+	t.Run("simplify_render_orchestration_and_profile_matrix", func(t *testing.T) {
+		extractSection := func(md, heading string) string {
+			idx := strings.Index(md, heading)
+			if idx < 0 {
+				return ""
+			}
+			rest := md[idx+len(heading):]
+			if next := strings.Index(rest, "\n## "); next >= 0 {
+				return rest[:next]
+			}
+			return rest
+		}
+
+		orchModes := []string{"subagents", "auto", "single-agent"}
+		profiles := []string{"light", "standard", "strict"}
+
+		for _, orch := range orchModes {
+			for _, prof := range profiles {
+				t.Run(orch+"_"+prof, func(t *testing.T) {
+					sr := &skills.DiffSkillRouting{
+						OrchestrationMode: orch,
+						Domains: []skills.DomainSkillMatch{
+							{Domain: "code-review", Files: []string{"pkg/calc/dup.go"}},
+							{Domain: "refactoring", Files: []string{"pkg/calc/dup.go"}},
+						},
+					}
+					md := RenderHandoffBundle(HandoffRenderInput{
+						Mode:              "project",
+						Profile:           prof,
+						OrchestrationMode: orch,
+						Branch:            "feat/work",
+						BaseRef:           "main",
+						BaseSHA:           "1111111",
+						HeadSHA:           "2222222",
+						SimplifyEnabled:   true,
+						SimplifyRequired:  true,
+						SimplifyTriggers:  []string{"clone_clusters (1)"},
+						SpecialistRouting: sr,
+						SimplifyReport: &simplify.SimplifyReport{
+							ScopeKind: simplify.ScopeDiff,
+						},
+					})
+
+					triggerSec := extractSection(md, "## Simplification Trigger")
+					overlaySec := extractSection(md, "## Per-Task Focus Overlay")
+					bindingsSec := extractSection(md, "## Recommended Specialist Bindings")
+					if triggerSec == "" || overlaySec == "" || bindingsSec == "" {
+						t.Fatalf("missing required sections in rendered handoff bundle")
+					}
+
+					if orch == "single-agent" {
+						// Must NEVER command subagent binding under single-agent.
+						for _, forbidden := range []string{
+							"Bind the `refactoring` specialist",
+							"with the `refactoring` specialist",
+							"refactoring specialist binding remains available",
+						} {
+							if strings.Contains(triggerSec, forbidden) || strings.Contains(overlaySec, forbidden) || strings.Contains(bindingsSec, forbidden) {
+								t.Errorf("%s/%s: bundle must not contain %q under single-agent\ntrigger:%s\noverlay:%s\nbindings:%s",
+									orch, prof, forbidden, triggerSec, overlaySec, bindingsSec)
+							}
+						}
+						if !strings.Contains(triggerSec, "single-agent Simplification Reviewer hat") || !strings.Contains(triggerSec, "no subagent delegation") {
+							t.Errorf("%s/%s: trigger section missing single-agent hat guidance:\n%s", orch, prof, triggerSec)
+						}
+						if !strings.Contains(overlaySec, "single-agent Simplification Reviewer hat") || !strings.Contains(overlaySec, "no subagent delegation") {
+							t.Errorf("%s/%s: overlay section missing single-agent hat guidance:\n%s", orch, prof, overlaySec)
+						}
+						if prof == "light" {
+							if strings.Contains(triggerSec, "separate Triage hat") || strings.Contains(overlaySec, "separate Triage hat") {
+								t.Errorf("%s/%s: light profile must not command separate Triage hat", orch, prof)
+							}
+							if !strings.Contains(triggerSec, "independent triage is skipped") || !strings.Contains(overlaySec, "independent triage is skipped") {
+								t.Errorf("%s/%s: light profile must note skipped independent triage", orch, prof)
+							}
+							if !strings.Contains(bindingsSec, "Light profile (`profile = light`): independent triage is skipped by policy") ||
+								!strings.Contains(bindingsSec, "single-agent Simplification Reviewer hat") {
+								t.Errorf("%s/%s: light+single-agent advisory mismatch:\n%s", orch, prof, bindingsSec)
+							}
+						} else {
+							if !strings.Contains(triggerSec, "separate Triage hat") || !strings.Contains(overlaySec, "separate Triage hat") {
+								t.Errorf("%s/%s: non-light single-agent must command separate Triage hat", orch, prof)
+							}
+						}
+					} else {
+						// subagents / auto: must recommend binding `refactoring` specialist.
+						if !strings.Contains(triggerSec, "Bind the `refactoring` specialist") {
+							t.Errorf("%s/%s: trigger missing refactoring specialist guidance:\n%s", orch, prof, triggerSec)
+						}
+						if !strings.Contains(overlaySec, "with the `refactoring` specialist") {
+							t.Errorf("%s/%s: overlay missing refactoring specialist guidance:\n%s", orch, prof, overlaySec)
+						}
+						if orch == "auto" {
+							if !strings.Contains(triggerSec, "if subagents are unavailable") || !strings.Contains(overlaySec, "if subagents are unavailable") {
+								t.Errorf("%s/%s: auto mode must document single-agent fallback when subagents are unavailable", orch, prof)
+							}
+						}
+						if prof == "light" {
+							if strings.Contains(triggerSec, "alongside independent `triage`") || strings.Contains(overlaySec, "and independent `triage`") {
+								t.Errorf("%s/%s: light profile must never command independent triage\ntrigger:%s\noverlay:%s", orch, prof, triggerSec, overlaySec)
+							}
+							if !strings.Contains(triggerSec, "independent triage is skipped") || !strings.Contains(overlaySec, "independent triage is skipped") {
+								t.Errorf("%s/%s: light profile must note independent triage is skipped", orch, prof)
+							}
+							if !strings.Contains(bindingsSec, "refactoring specialist binding remains available") {
+								t.Errorf("%s/%s: non-single-agent light advisory should note refactoring specialist availability:\n%s", orch, prof, bindingsSec)
+							}
+						} else {
+							if !strings.Contains(triggerSec, "alongside independent `triage`") || !strings.Contains(overlaySec, "and independent `triage`") {
+								t.Errorf("%s/%s: non-light delegating mode must command independent triage", orch, prof)
+							}
+						}
+					}
+				})
+			}
+		}
+
+		// Also verify baseline simplify & scoped simplify bundles align light+single-agent advisory.
+		baseMD := RenderBaselineBundle(BaselineRenderInput{
+			Mode:              "project",
+			Profile:           "light",
+			OrchestrationMode: "single-agent",
+			Branch:            "feat/work",
+			HeadSHA:           "2222222",
+			SimplifyMode:      true,
+			SimplifyScope:     simplify.ScopeBaseline,
+			SimplifyReport:    &simplify.SimplifyReport{ScopeKind: simplify.ScopeBaseline},
+			SpecialistRouting: &skills.DiffSkillRouting{OrchestrationMode: "single-agent"},
+		})
+		if strings.Contains(baseMD, "refactoring specialist binding remains available") ||
+			!strings.Contains(baseMD, "subagent specialist binding is inactive under `orchestration_mode = single-agent`") {
+			t.Errorf("RenderBaselineBundle(light, single-agent) advisory mismatch:\n%s", baseMD)
+		}
+
+		scopeMD := renderSimplifyScopeBundle(simplifyScopeRenderInput{
+			Mode:              "project",
+			Profile:           "light",
+			OrchestrationMode: "single-agent",
+			Branch:            "feat/work",
+			HeadSHA:           "2222222",
+			SimplifyReport:    &simplify.SimplifyReport{ScopeKind: simplify.ScopePaths, ScopePaths: []string{"pkg"}},
+			SpecialistRouting: &skills.DiffSkillRouting{OrchestrationMode: "single-agent"},
+		})
+		if strings.Contains(scopeMD, "refactoring specialist binding remains available") ||
+			!strings.Contains(scopeMD, "subagent specialist binding is inactive under `orchestration_mode = single-agent`") {
+			t.Errorf("renderSimplifyScopeBundle(light, single-agent) advisory mismatch:\n%s", scopeMD)
 		}
 	})
 }

@@ -2911,7 +2911,51 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	perfPrescreenFindings := []prescreens.PrescreenFinding{}
-	if !opts.SkipChecks && includePrescreens && !zeroChangeExit {
+	runPrescreens := !opts.SkipChecks && includePrescreens && !zeroChangeExit
+	wantDiffSimplify := opts.Simplify || (!zeroChangeExit && cfg.Simplify.AutoSweep && len(reviewablePaths) > 0)
+	fuseDedupAndSimplify := runPrescreens && cfg.Simplify.DedupPrescreen && wantDiffSimplify
+
+	var (
+		fusedSimplifyReport *simplify.SimplifyReport
+		fusedSimplifyRan    bool
+	)
+	if fuseDedupAndSimplify {
+		var fusedDedupFindings []prescreens.PrescreenFinding
+		fusedSimplifyReport, fusedDedupFindings, err = runSimplifyAnalysisWithDiffPrescreen(
+			root,
+			simplify.ScopeDiff,
+			reviewablePaths,
+			cfg,
+			caseInsensitive,
+			&prescreens.DiffDedupFusionOptions{
+				DiffText:               diffText,
+				RepoSubpath:            repoSubpath,
+				CaseInsensitiveSubpath: caseInsensitive,
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		fusedSimplifyRan = true
+
+		psReport := runSweepPrescreensWithDedup(root, diffText, reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg, false)
+		dedupCheck := prescreens.AdvisoryDedupPrescreenCheck(fusedDedupFindings)
+		replaced := false
+		for i := range psReport.Checks {
+			if psReport.Checks[i].Name == "dedup_prescreen" {
+				psReport.Checks[i] = dedupCheck
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			psReport.Checks = append(psReport.Checks, dedupCheck)
+		}
+		prescreenFindings = append(psReport.Findings, fusedDedupFindings...)
+		perfPrescreenFindings = psReport.PerfFindings
+		checkList = append(checkList, psReport.Checks...)
+		ok = !checks.HasFailures(checkList)
+	} else if runPrescreens {
 		psReport := runSweepPrescreens(root, diffText, reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg)
 		prescreenFindings = psReport.Findings
 		perfPrescreenFindings = psReport.PerfFindings
@@ -2999,9 +3043,13 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	simplifyScope := ""
 	var simplifyReport *simplify.SimplifyReport
 	if opts.Simplify {
-		simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeDiff, reviewablePaths, cfg, caseInsensitive)
-		if err != nil {
-			return nil, err
+		if fusedSimplifyRan {
+			simplifyReport = fusedSimplifyReport
+		} else {
+			simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeDiff, reviewablePaths, cfg, caseInsensitive)
+			if err != nil {
+				return nil, err
+			}
 		}
 		simplifyTriggers, simplifyTriggerFiles = collectSimplifyTriggers(simplifyReport, prescreenFindings)
 		if len(simplifyTriggers) == 0 {
@@ -3010,9 +3058,13 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		simplifyRequired = true
 		simplifyScope = simplify.ScopeDiff
 	} else if !zeroChangeExit && cfg.Simplify.AutoSweep && len(reviewablePaths) > 0 {
-		simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeDiff, reviewablePaths, cfg, caseInsensitive)
-		if err != nil {
-			return nil, err
+		if fusedSimplifyRan {
+			simplifyReport = fusedSimplifyReport
+		} else {
+			simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeDiff, reviewablePaths, cfg, caseInsensitive)
+			if err != nil {
+				return nil, err
+			}
 		}
 		simplifyTriggers, simplifyTriggerFiles = collectSimplifyTriggers(simplifyReport, prescreenFindings)
 		if len(simplifyTriggers) > 0 {
@@ -3198,6 +3250,19 @@ func runSweepPrescreens(
 	exemptPatterns []string,
 	cfg *config.Config,
 ) prescreens.PrescreenReport {
+	return runSweepPrescreensWithDedup(root, diffText, reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg, cfg.Simplify.DedupPrescreen)
+}
+
+func runSweepPrescreensWithDedup(
+	root string,
+	diffText string,
+	reviewableFiles []ChangedFile,
+	repoSubpath string,
+	caseInsensitive bool,
+	exemptPatterns []string,
+	cfg *config.Config,
+	enableDedupPrescreen bool,
+) prescreens.PrescreenReport {
 	changedPaths := make([]string, 0, len(reviewableFiles))
 	for _, cf := range reviewableFiles {
 		if cf.Path != "" {
@@ -3211,7 +3276,7 @@ func runSweepPrescreens(
 		CaseInsensitiveSubpath: caseInsensitive,
 		ExemptPatterns:         exemptPatterns,
 		EnablePerfPrescreen:    prescreens.Bool(cfg.Bar.PerformanceAudit),
-		EnableDedupPrescreen:   prescreens.Bool(cfg.Simplify.DedupPrescreen),
+		EnableDedupPrescreen:   prescreens.Bool(enableDedupPrescreen),
 		DedupMinLines:          cfg.Simplify.MinLines,
 		DedupTestMinLines:      cfg.Simplify.TestMinLines,
 		DedupMinTokens:         cfg.Simplify.MinTokens,

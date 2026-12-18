@@ -684,6 +684,18 @@ func hasRootScopeTarget(targets []validatedScopeTarget) bool {
 // Analyze executes all 4 deterministic Tier 2 simplification detectors over repoRoot
 // within the requested scope (ScopeDiff, ScopePaths, or ScopeBaseline).
 func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
+	rep, _, err := AnalyzeWithDiffPrescreen(repoRoot, opts, nil)
+	return rep, err
+}
+
+// AnalyzeWithDiffPrescreen executes all 4 deterministic Tier 2 simplification detectors
+// over repoRoot and, when diffOpts != nil, fuses diff-scoped Tier 1 dedup_prescreen onto
+// the same single os.Root repository walk without changing SimplifyReport's JSON schema.
+func AnalyzeWithDiffPrescreen(
+	repoRoot string,
+	opts Options,
+	diffOpts *prescreens.DiffDedupFusionOptions,
+) (*SimplifyReport, []prescreens.PrescreenFinding, error) {
 	scopeKind := strings.TrimSpace(opts.ScopeKind)
 	if scopeKind == "" {
 		scopeKind = ScopeDiff
@@ -691,16 +703,16 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 	switch scopeKind {
 	case ScopeDiff, ScopePaths, ScopeBaseline:
 	default:
-		return nil, &SimplifyError{Msg: fmt.Sprintf("invalid simplify scope kind %q", scopeKind)}
+		return nil, nil, &SimplifyError{Msg: fmt.Sprintf("invalid simplify scope kind %q", scopeKind)}
 	}
 
 	resolvedRoot, err := resolveSimplifyRepoRoot(repoRoot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	rootHandle, err := os.OpenRoot(resolvedRoot)
 	if err != nil {
-		return nil, &SimplifyError{
+		return nil, nil, &SimplifyError{
 			Msg: fmt.Sprintf("unable to open repository root %s: %v", resolvedRoot, err),
 			Err: err,
 		}
@@ -720,7 +732,7 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 	case ScopePaths:
 		validatedTargets, err = validateScopeTargetsInRoot(rootHandle, opts.ScopePaths)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		cleanScopePaths = make([]string, len(validatedTargets))
 		for i, t := range validatedTargets {
@@ -754,8 +766,26 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 		RedundancyPatterns:     []RedundancyPattern{},
 	}
 
+	dedupCfg := prescreens.DedupConfig{
+		MinLines:       opts.MinLines,
+		TestMinLines:   opts.TestMinLines,
+		MinTokens:      opts.MinTokens,
+		IgnoreGlobs:    opts.IgnoreGlobs,
+		ExemptPatterns: opts.ExemptPatterns,
+	}
+
 	if scopeKind == ScopeDiff && len(diffTargetPaths) == 0 {
-		return report, nil
+		var diffFindings []prescreens.PrescreenFinding
+		if diffOpts != nil {
+			diffFindings = prescreens.ScanDiffDedup(
+				resolvedRoot,
+				diffOpts.DiffText,
+				diffOpts.RepoSubpath,
+				diffOpts.CaseInsensitiveSubpath,
+				dedupCfg,
+			)
+		}
+		return report, diffFindings, nil
 	}
 
 	caseInsensitive := opts.CaseInsensitive || runtime.GOOS == "windows"
@@ -849,29 +879,24 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 		}
 	}
 
-	dedupCfg := prescreens.DedupConfig{
-		MinLines:       opts.MinLines,
-		TestMinLines:   opts.TestMinLines,
-		MinTokens:      opts.MinTokens,
-		IgnoreGlobs:    opts.IgnoreGlobs,
-		ExemptPatterns: opts.ExemptPatterns,
-	}
 	extraMatcher := func(relPath string) bool {
 		_, ok := langSpecForPath(relPath)
 		return ok
 	}
 
 	var rawClusters []prescreens.CloneCluster
+	var diffFindings []prescreens.PrescreenFinding
 	var dedupTruncated bool
 
 	if coversWholeRepo {
 		// Single unified os.Root repository walk feeding Detectors 2, 3, 4 AND Tier 1 clone clustering.
-		rawClusters, dedupTruncated = prescreens.ScanRepoDedupClustersWithOptions(
+		rawClusters, diffFindings, dedupTruncated = prescreens.ScanRepoDedupClustersAndDiffWithOptions(
 			resolvedRoot,
 			dedupCfg,
 			prescreens.RepoDedupScanOptions{
 				CaseInsensitive:  caseInsensitive,
 				ExtraFileMatcher: extraMatcher,
+				DiffPrescreen:    diffOpts,
 				OnFile: func(relPath, partition, content string) {
 					spec, ok := langSpecForPath(relPath)
 					if !ok {
@@ -955,14 +980,23 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 			}
 		}
 
-		// Unified single repo walk for Detector 3 Pass 2 caller counting + Detector 1 clone clustering.
+		// Unified single seed-scoped repo walk for Detector 3 Pass 2 caller counting +
+		// Detector 1 clone clustering (+ fused diff-scoped dedup_prescreen when requested).
 		if len(inScopeFileSet) > 0 {
+			seedPaths := make([]string, 0, len(inScopeFileSet))
+			for p := range inScopeFileSet {
+				seedPaths = append(seedPaths, p)
+			}
+			sort.Strings(seedPaths)
+
 			var (
 				visitedInScope      map[string]bool
 				inScopeLower        map[string]bool
 				visitedInScopeLower map[string]bool
 				walkOpts            = prescreens.RepoDedupScanOptions{
 					CaseInsensitive: caseInsensitive,
+					SeedPaths:       seedPaths,
+					DiffPrescreen:   diffOpts,
 				}
 			)
 			if len(helperDefs) > 0 {
@@ -1031,8 +1065,22 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 				inScopeLower = nil
 				visitedInScopeLower = nil
 			}
-			rawClusters, dedupTruncated = prescreens.ScanRepoDedupClustersWithOptions(resolvedRoot, dedupCfg, walkOpts)
+			rawClusters, diffFindings, dedupTruncated = prescreens.ScanRepoDedupClustersAndDiffWithOptions(resolvedRoot, dedupCfg, walkOpts)
+		} else if diffOpts != nil {
+			// No in-scope source files exist on disk (e.g., deletion-only or non-source diff);
+			// run standalone ScanDiffDedup (O(1) fast path when diff has 0 eligible added lines).
+			diffFindings = prescreens.ScanDiffDedup(
+				resolvedRoot,
+				diffOpts.DiffText,
+				diffOpts.RepoSubpath,
+				diffOpts.CaseInsensitiveSubpath,
+				dedupCfg,
+			)
 		}
+	}
+
+	if diffOpts != nil && diffFindings == nil {
+		diffFindings = []prescreens.PrescreenFinding{}
 	}
 
 	if dedupTruncated {
@@ -1058,7 +1106,7 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 	report.UnusedHelperCandidates = unusedCandidates
 	report.RedundancyPatterns = redundancies
 
-	return report, nil
+	return report, diffFindings, nil
 }
 
 func initCandidateSymbolCounts(helperDefs []privateHelperDef) (map[string]*int, bool) {
