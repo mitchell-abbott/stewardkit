@@ -6,12 +6,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Round 2 Fixes Applied | Round 2 Pre-Commit Triage & Fresh Re-Sweep |
+| `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Completed (Dec 18, 2026, 12:03 AM CST) | Complete (Round 2 TRIPLE-CLEAN on 671a6b7; Code 0 Bar findings, Security 0/0/0/0, Performance 0/0/0/0) |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Deterministic Guardrails Implementation & Same-Turn Doc Propagation (`Dec 17, 2026, 11:17 PM CST`):** Branched `feat/deterministic-guardrails` off `release/next` @ `cad1796` (targeting `release/next`). Scope: add `repo_specialists_fresh` and `intent_propagation` Bar gates across `check-bar`, `sweep-prep`, and `check-delivery`, add deterministic `stewardkit skills sync-metadata`, add `stewardkit-check-bar` to `.pre-commit-hooks.yaml`, add Go AST security-invariant contract tests in `internal/cli/security_invariants_contract_test.go`, and propagate owner-approved docs across `docs/intent.md`, `README.md`, `docs/how-it-works.md`, `docs/configuration.md`, `CHANGELOG.md`, and bundled skills in Round 1.
 - **Step 2 — Round 1 Frozen Review Sweep & Round 2 Fixes (`Dec 17, 2026, 11:46 PM CST`):** Round 1 Performance Audit returned CLEAN (`0 Critical | 0 High | 0 Medium | 0 Low`), Code Review surfaced `3` kept findings, and Security Audit surfaced `5` kept findings, independently triaged and deduplicated to `7` total kept findings (`DG-R1-1`–`DG-R1-7`, all fixed in Round 2) plus `4` non-blocking nits logged under `docs/nits/{performance,wording,style}.md`.
+- **Step 3 — Round 2 Pre-Commit Triage & Fresh Frozen Re-Review Sweep (`Dec 18, 2026, 12:03 AM CST`):** Round 2 Pre-Commit Triage returned `READY TO COMMIT`; on frozen commit `671a6b7`, Fresh Code Re-Reviewer R2 returned `CLEAN — 0 Bar findings` and Fresh Independent Security Re-Auditor R2 returned `0/0/0/0` CLEAN (`0 Critical | 0 High | 0 Medium | 0 Low`; Round 1 Performance Audit `0/0/0/0` CLEAN carried forward), completing the branch sweep.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -27,6 +28,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Dec 18, 2026, 12:03 AM CST | — | Complete (Round 2 TRIPLE-CLEAN on 671a6b7; Code 0 Bar findings, Security 0/0/0/0, Performance 0/0/0/0) |
 | `feat/enforce-specialist-generated-at-rule` | Dec 17, 2026, 10:14 PM CST | Dec 17, 2026, 10:56 PM CST | `cad1796` | Complete (Round 3 DOUBLE-CLEAN on 2daa02d; Security 0/0/0/0, Performance 0/0/0/0, Code 0 Bar findings); merged into `release/next` (PR #286) at `cad1796`. |
 | `release/v1.2.1` | Dec 17, 2026, 9:51 PM CST | Dec 17, 2026, 9:58 PM CST | `5db9e41` | Cut and published `v1.2.1` cleanly via `.github/workflows/release.yml` (7/7 jobs green — all 6 static binaries, SHA-256 `checksums.txt`, SLSA attestations, Homebrew tap, GitHub Release, `main` promotion, and all 11 repo-stored specialists bumped to `1.2.1`) after clearing the mandatory `v1.2.1` Pre-Release Security Audit Gate (`0 Critical \| 0 High \| 0 Medium \| 0 Low` on `d22ee67`). |
 | `chore/release-bump-specialists` | Dec 17, 2026, 9:14 PM CST | Dec 17, 2026, 9:50 PM CST | `4fc812e` | Complete (Round 2 DOUBLE-CLEAN; `v1.2.1` Pre-Release Security Audit Gate PASS — `0 Critical \| 0 High \| 0 Medium \| 0 Low` on `d22ee67`; `RBS-R1-1` fixed and verified); wired `.stewardkit/specialists/*/SKILL.md` into `tools/bump-version`, `.github/workflows/release.yml`, and 3-OS `.github/workflows/ci.yml` validation; merged to `release/next` (PR #276) at `4fc812e`. |
