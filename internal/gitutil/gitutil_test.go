@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -289,6 +291,92 @@ func TestRunGitWithLimitsOutputTooLarge(t *testing.T) {
 	if _, err := RunGitWithLimits(ctx, dir, 1024, -1, "status"); err == nil {
 		t.Fatal("RunGitWithLimits(maxStderr=-1) unexpectedly succeeded")
 	}
+
+	t.Run("limited_buffer", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. Default overflowErr falls back to ErrOutputTooLarge when nil.
+		defBuf := NewLimitedBuffer(4, nil, nil)
+		if n, err := defBuf.Write([]byte("abcd")); err != nil || n != 4 || defBuf.Exceeded() {
+			t.Fatalf("exact-limit Write = (%d, %v), exceeded=%v; want (4, nil), false", n, err, defBuf.Exceeded())
+		}
+		if n, err := defBuf.Write([]byte("e")); !errors.Is(err, ErrOutputTooLarge) || n != 0 || !defBuf.Exceeded() {
+			t.Fatalf("overflow Write = (%d, %v), exceeded=%v; want (0, ErrOutputTooLarge), true", n, err, defBuf.Exceeded())
+		}
+		if got := defBuf.String(); got != "abcd" {
+			t.Fatalf("defBuf.String() = %q, want %q", got, "abcd")
+		}
+
+		// 2. Custom sentinel error, partial write up to remaining, and onExceed invoked once outside mutex.
+		customErr := errors.New("custom overflow sentinel")
+		var exceedCalls atomic.Int32
+		var observedInCallback string
+		var observedExceeded bool
+		var buf *LimitedBuffer
+		buf = NewLimitedBuffer(10, customErr, func() {
+			exceedCalls.Add(1)
+			// Calling String/Exceeded inside onExceed proves the mutex is released before callback execution.
+			observedInCallback = buf.String()
+			observedExceeded = buf.Exceeded()
+		})
+
+		if n, err := buf.Write([]byte("abcdef")); err != nil || n != 6 || buf.Exceeded() {
+			t.Fatalf("first Write = (%d, %v), exceeded=%v; want (6, nil), false", n, err, buf.Exceeded())
+		}
+		if n, err := buf.Write([]byte("0123456789")); !errors.Is(err, customErr) || n != 0 || !buf.Exceeded() {
+			t.Fatalf("overflow Write = (%d, %v), exceeded=%v; want (0, customErr), true", n, err, buf.Exceeded())
+		}
+		if got := buf.String(); got != "abcdef0123" {
+			t.Fatalf("buf.String() after partial overflow = %q, want %q", got, "abcdef0123")
+		}
+		if observedInCallback != "abcdef0123" || !observedExceeded {
+			t.Fatalf("onExceed observed (%q, %v), want (%q, true)", observedInCallback, observedExceeded, "abcdef0123")
+		}
+		// Subsequent writes return customErr without invoking onExceed again or mutating content.
+		if n, err := buf.Write([]byte("zzz")); !errors.Is(err, customErr) || n != 0 {
+			t.Fatalf("post-exceed Write = (%d, %v), want (0, customErr)", n, err)
+		}
+		if got := exceedCalls.Load(); got != 1 {
+			t.Fatalf("onExceed call count = %d, want 1", got)
+		}
+		if got := buf.String(); got != "abcdef0123" {
+			t.Fatalf("buf.String() after post-exceed write = %q, want %q", got, "abcdef0123")
+		}
+
+		// 3. Zero-byte limit permits empty write and overflows on first non-empty write.
+		var zeroCalls atomic.Int32
+		zeroBuf := NewLimitedBuffer(0, customErr, func() { zeroCalls.Add(1) })
+		if n, err := zeroBuf.Write(nil); err != nil || n != 0 || zeroBuf.Exceeded() {
+			t.Fatalf("zeroBuf empty Write = (%d, %v), exceeded=%v; want (0, nil), false", n, err, zeroBuf.Exceeded())
+		}
+		if n, err := zeroBuf.Write([]byte("x")); !errors.Is(err, customErr) || n != 0 || !zeroBuf.Exceeded() {
+			t.Fatalf("zeroBuf non-empty Write = (%d, %v), exceeded=%v; want (0, customErr), true", n, err, zeroBuf.Exceeded())
+		}
+		if zeroBuf.String() != "" || zeroCalls.Load() != 1 {
+			t.Fatalf("zeroBuf state = (%q, calls=%d), want (\"\", 1)", zeroBuf.String(), zeroCalls.Load())
+		}
+
+		// 4. Concurrent writes and reads remain race-free with exactly one onExceed invocation.
+		var raceCalls atomic.Int32
+		raceBuf := NewLimitedBuffer(32, customErr, func() { raceCalls.Add(1) })
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 10 {
+					_, _ = raceBuf.Write([]byte("12345678"))
+					_ = raceBuf.String()
+					_ = raceBuf.Exceeded()
+				}
+			}()
+		}
+		wg.Wait()
+		if !raceBuf.Exceeded() || len(raceBuf.String()) != 32 || raceCalls.Load() != 1 {
+			t.Fatalf("concurrent raceBuf state: exceeded=%v len=%d calls=%d; want true, 32, 1",
+				raceBuf.Exceeded(), len(raceBuf.String()), raceCalls.Load())
+		}
+	})
 }
 
 func TestInferDefaultBranchIgnoresInvalidOriginHead(t *testing.T) {

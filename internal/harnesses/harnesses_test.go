@@ -212,6 +212,27 @@ func TestRepoManagedTargetsGeminiDeduplicationAndJunieLegacy(t *testing.T) {
 	}
 }
 
+func mustResolvePaths(t *testing.T, harnessID string, opts config.ResolveOptions) harnesses.ResolvedPaths {
+	t.Helper()
+	got, err := harnesses.ResolvePaths(harnessID, opts)
+	if err != nil {
+		t.Fatalf("ResolvePaths(%s, %+v) error: %v", harnessID, opts, err)
+	}
+	return got
+}
+
+func assertResolvedGlobalPaths(t *testing.T, label, harnessID string, opts config.ResolveOptions, wantDir, wantRules string) harnesses.ResolvedPaths {
+	t.Helper()
+	got := mustResolvePaths(t, harnessID, opts)
+	if got.GlobalDir != wantDir {
+		t.Errorf("%s dir = %q, want %q", label, got.GlobalDir, wantDir)
+	}
+	if wantRules != "" && got.GlobalRulesPath != wantRules {
+		t.Errorf("%s rules = %q, want %q", label, got.GlobalRulesPath, wantRules)
+	}
+	return got
+}
+
 func TestResolvePathsCrossOSAndHermesHome(t *testing.T) {
 	t.Parallel()
 
@@ -227,119 +248,72 @@ func TestResolvePathsCrossOSAndHermesHome(t *testing.T) {
 
 	// 1. POSIX XDG_CONFIG_HOME overrides opencode, goose, amp.
 	for _, hid := range []string{"opencode", "goose", "amp"} {
-		got, err := harnesses.ResolvePaths(hid, config.ResolveOptions{
+		wantDir := filepath.Join(xdg, hid, "skills")
+		wantRules := filepath.Join(xdg, hid, "AGENTS.md")
+		got := assertResolvedGlobalPaths(t, hid+" XDG", hid, config.ResolveOptions{
 			HomeDir:  home,
 			Env:      map[string]string{"XDG_CONFIG_HOME": xdg},
 			Platform: "linux",
-		})
-		if err != nil {
-			t.Fatalf("ResolvePaths(%s) error: %v", hid, err)
-		}
-		wantDir := filepath.Join(xdg, hid, "skills")
-		wantRules := filepath.Join(xdg, hid, "AGENTS.md")
-		if got.GlobalDir != wantDir || got.GlobalRulesPath != wantRules || !slices.Equal(got.SpecialistSkillDirs, []string{wantDir}) {
-			t.Errorf("%s XDG = %+v, want dir=%q rules=%q", hid, got, wantDir, wantRules)
+		}, wantDir, wantRules)
+		if !slices.Equal(got.SpecialistSkillDirs, []string{wantDir}) {
+			t.Errorf("%s XDG SpecialistSkillDirs = %v, want [%q]", hid, got.SpecialistSkillDirs, wantDir)
 		}
 	}
 
 	// 2. Relative, NUL, or unset XDG_CONFIG_HOME falls back to home/.config/<harness>.
 	for _, env := range []map[string]string{{}, {"XDG_CONFIG_HOME": "relative/xdg"}, {"XDG_CONFIG_HOME": "/bad\x00path"}} {
-		got, err := harnesses.ResolvePaths("opencode", config.ResolveOptions{
+		assertResolvedGlobalPaths(t, "opencode fallback", "opencode", config.ResolveOptions{
 			HomeDir:  home,
 			Env:      env,
 			Platform: "linux",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantDir := filepath.Join(home, ".config", "opencode", "skills")
-		if got.GlobalDir != wantDir {
-			t.Errorf("opencode fallback(%v) = %q, want %q", env, got.GlobalDir, wantDir)
-		}
+		}, filepath.Join(home, ".config", "opencode", "skills"), "")
 	}
 
 	// 3. Windows APPDATA for goose (Block/goose/config), opencode, and amp.
-	gooseWin, err := harnesses.ResolvePaths("goose", config.ResolveOptions{
+	assertResolvedGlobalPaths(t, "goose win", "goose", config.ResolveOptions{
 		HomeDir:  home,
 		Env:      map[string]string{"APPDATA": appdata},
 		Platform: "windows",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(appdata, "Block", "goose", "config", "skills"); gooseWin.GlobalDir != want {
-		t.Errorf("goose win dir = %q, want %q", gooseWin.GlobalDir, want)
-	}
-	if want := filepath.Join(appdata, "Block", "goose", "config", "AGENTS.md"); gooseWin.GlobalRulesPath != want {
-		t.Errorf("goose win rules = %q, want %q", gooseWin.GlobalRulesPath, want)
-	}
+	}, filepath.Join(appdata, "Block", "goose", "config", "skills"), filepath.Join(appdata, "Block", "goose", "config", "AGENTS.md"))
 
 	// Windows native drive-letter APPDATA & UNC path accepted; drive-relative / root-relative rejected.
-	ocWinDrive, err := harnesses.ResolvePaths("opencode", config.ResolveOptions{
+	ocWinDrive := mustResolvePaths(t, "opencode", config.ResolveOptions{
 		HomeDir:  home,
 		Env:      map[string]string{"APPDATA": `C:\Users\dev\AppData\Roaming`},
 		Platform: "win32",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if !strings.Contains(ocWinDrive.GlobalDir, `C:\Users\dev\AppData\Roaming`) || !strings.HasSuffix(filepath.ToSlash(ocWinDrive.GlobalDir), "opencode/skills") {
 		t.Errorf("opencode win drive = %q", ocWinDrive.GlobalDir)
 	}
 
 	for _, badAppData := range []string{"", "relative/dir", `C:relative`, `\rootrel`, "/bad\x00dir"} {
-		got, err := harnesses.ResolvePaths("amp", config.ResolveOptions{
+		assertResolvedGlobalPaths(t, "amp bad APPDATA", "amp", config.ResolveOptions{
 			HomeDir:  home,
 			Env:      map[string]string{"APPDATA": badAppData},
 			Platform: "windows",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantFallback := filepath.Join(home, ".config", "amp", "skills")
-		if got.GlobalDir != wantFallback {
-			t.Errorf("amp bad APPDATA=%q -> %q, want fallback %q", badAppData, got.GlobalDir, wantFallback)
-		}
+		}, filepath.Join(home, ".config", "amp", "skills"), "")
 	}
 
 	// 4. Hermes honors HERMES_HOME on POSIX & Windows, else falls back to home/.hermes.
-	hermesPosix, err := harnesses.ResolvePaths("hermes", config.ResolveOptions{
+	assertResolvedGlobalPaths(t, "hermes posix", "hermes", config.ResolveOptions{
 		HomeDir:  home,
 		Env:      map[string]string{"HERMES_HOME": hermesCustom},
 		Platform: "linux",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hermesPosix.GlobalDir != filepath.Join(hermesCustom, "skills") || hermesPosix.GlobalRulesPath != filepath.Join(hermesCustom, "SOUL.md") {
-		t.Errorf("hermes posix = %+v", hermesPosix)
-	}
+	}, filepath.Join(hermesCustom, "skills"), filepath.Join(hermesCustom, "SOUL.md"))
 
 	for _, badHermes := range []string{"", "relative/hermes", "/bad\x00hermes"} {
-		fb, err := harnesses.ResolvePaths("hermes", config.ResolveOptions{
+		assertResolvedGlobalPaths(t, "hermes fallback", "hermes", config.ResolveOptions{
 			HomeDir:  home,
 			Env:      map[string]string{"HERMES_HOME": badHermes},
 			Platform: "linux",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if fb.GlobalDir != filepath.Join(home, ".hermes", "skills") || fb.GlobalRulesPath != filepath.Join(home, ".hermes", "SOUL.md") {
-			t.Errorf("hermes fallback(%q) = %+v", badHermes, fb)
-		}
+		}, filepath.Join(home, ".hermes", "skills"), filepath.Join(home, ".hermes", "SOUL.md"))
 	}
 
-	hermesWin, err := harnesses.ResolvePaths("hermes", config.ResolveOptions{
+	assertResolvedGlobalPaths(t, "hermes win", "hermes", config.ResolveOptions{
 		HomeDir:  home,
 		Env:      map[string]string{"HERMES_HOME": filepath.Join(appdata, "hermes")},
 		Platform: "windows",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hermesWin.GlobalDir != filepath.Join(appdata, "hermes", "skills") || hermesWin.GlobalRulesPath != filepath.Join(appdata, "hermes", "SOUL.md") {
-		t.Errorf("hermes win = %+v", hermesWin)
-	}
+	}, filepath.Join(appdata, "hermes", "skills"), filepath.Join(appdata, "hermes", "SOUL.md"))
 
 	// 5. Specialist skill dirs for plugin and dual-root harnesses.
 	ag, err := harnesses.ResolvePaths("antigravity", config.ResolveOptions{HomeDir: home, Env: map[string]string{}, Platform: "linux"})
@@ -408,29 +382,12 @@ func TestResolvePathsAmbientEnvContainedInCustomHomeOnly(t *testing.T) {
 	t.Setenv("APPDATA", outsideAppData)
 
 	for _, hid := range []string{"opencode", "goose", "amp"} {
-		got, err := harnesses.ResolvePaths(hid, config.ResolveOptions{HomeDir: customHome, Platform: "linux"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := filepath.Join(customHome, ".config", hid, "skills"); got.GlobalDir != want {
-			t.Errorf("%s external ambient XDG = %q, want %q", hid, got.GlobalDir, want)
-		}
-		gotWin, err := harnesses.ResolvePaths(hid, config.ResolveOptions{HomeDir: customHome, Platform: "windows"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := filepath.Join(customHome, ".config", hid, "skills"); gotWin.GlobalDir != want {
-			t.Errorf("%s external ambient APPDATA = %q, want %q", hid, gotWin.GlobalDir, want)
-		}
+		want := filepath.Join(customHome, ".config", hid, "skills")
+		assertResolvedGlobalPaths(t, hid+" external ambient XDG", hid, config.ResolveOptions{HomeDir: customHome, Platform: "linux"}, want, "")
+		assertResolvedGlobalPaths(t, hid+" external ambient APPDATA", hid, config.ResolveOptions{HomeDir: customHome, Platform: "windows"}, want, "")
 	}
 
-	gotHermes, err := harnesses.ResolvePaths("hermes", config.ResolveOptions{HomeDir: customHome, Platform: "linux"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(customHome, ".hermes", "skills"); gotHermes.GlobalDir != want {
-		t.Errorf("hermes external ambient = %q, want %q", gotHermes.GlobalDir, want)
-	}
+	assertResolvedGlobalPaths(t, "hermes external ambient", "hermes", config.ResolveOptions{HomeDir: customHome, Platform: "linux"}, filepath.Join(customHome, ".hermes", "skills"), "")
 
 	// 2. Escaping symlink and symlink cycle inside customHome are also ignored.
 	if runtime.GOOS != "windows" {
@@ -439,13 +396,7 @@ func TestResolvePathsAmbientEnvContainedInCustomHomeOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("XDG_CONFIG_HOME", escLink)
-		gotEsc, err := harnesses.ResolvePaths("opencode", config.ResolveOptions{HomeDir: customHome, Platform: "linux"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := filepath.Join(customHome, ".config", "opencode", "skills"); gotEsc.GlobalDir != want {
-			t.Errorf("escaping symlink XDG = %q, want %q", gotEsc.GlobalDir, want)
-		}
+		assertResolvedGlobalPaths(t, "escaping symlink XDG", "opencode", config.ResolveOptions{HomeDir: customHome, Platform: "linux"}, filepath.Join(customHome, ".config", "opencode", "skills"), "")
 
 		cycA := filepath.Join(customHome, "cyc_a")
 		cycB := filepath.Join(customHome, "cyc_b")
@@ -457,20 +408,8 @@ func TestResolvePathsAmbientEnvContainedInCustomHomeOnly(t *testing.T) {
 		}
 		t.Setenv("XDG_CONFIG_HOME", cycA)
 		t.Setenv("HERMES_HOME", cycA)
-		gotCyc, err := harnesses.ResolvePaths("goose", config.ResolveOptions{HomeDir: customHome, Platform: "linux"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := filepath.Join(customHome, ".config", "goose", "skills"); gotCyc.GlobalDir != want {
-			t.Errorf("cyclic XDG = %q, want %q", gotCyc.GlobalDir, want)
-		}
-		gotHermesCyc, err := harnesses.ResolvePaths("hermes", config.ResolveOptions{HomeDir: customHome, Platform: "linux"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := filepath.Join(customHome, ".hermes", "skills"); gotHermesCyc.GlobalDir != want {
-			t.Errorf("cyclic HERMES_HOME = %q, want %q", gotHermesCyc.GlobalDir, want)
-		}
+		assertResolvedGlobalPaths(t, "cyclic XDG", "goose", config.ResolveOptions{HomeDir: customHome, Platform: "linux"}, filepath.Join(customHome, ".config", "goose", "skills"), "")
+		assertResolvedGlobalPaths(t, "cyclic HERMES_HOME", "hermes", config.ResolveOptions{HomeDir: customHome, Platform: "linux"}, filepath.Join(customHome, ".hermes", "skills"), "")
 
 		// Cyclic HomeDir itself fails closed.
 		if _, err := harnesses.ResolvePaths("claude", config.ResolveOptions{HomeDir: cycA}); err == nil {
@@ -486,40 +425,16 @@ func TestResolvePathsAmbientEnvContainedInCustomHomeOnly(t *testing.T) {
 	t.Setenv("APPDATA", insideAppData)
 	t.Setenv("HERMES_HOME", insideHermes)
 
-	inOC, err := harnesses.ResolvePaths("opencode", config.ResolveOptions{HomeDir: customHome, Platform: "linux"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(insideXDG, "opencode", "skills"); inOC.GlobalDir != want {
-		t.Errorf("inside XDG = %q, want %q", inOC.GlobalDir, want)
-	}
-	inGooseWin, err := harnesses.ResolvePaths("goose", config.ResolveOptions{HomeDir: customHome, Platform: "windows"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(insideAppData, "Block", "goose", "config", "skills"); inGooseWin.GlobalDir != want {
-		t.Errorf("inside APPDATA = %q, want %q", inGooseWin.GlobalDir, want)
-	}
-	inHermes, err := harnesses.ResolvePaths("hermes", config.ResolveOptions{HomeDir: customHome, Platform: "linux"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(insideHermes, "skills"); inHermes.GlobalDir != want {
-		t.Errorf("inside HERMES_HOME = %q, want %q", inHermes.GlobalDir, want)
-	}
+	assertResolvedGlobalPaths(t, "inside XDG", "opencode", config.ResolveOptions{HomeDir: customHome, Platform: "linux"}, filepath.Join(insideXDG, "opencode", "skills"), "")
+	assertResolvedGlobalPaths(t, "inside APPDATA", "goose", config.ResolveOptions{HomeDir: customHome, Platform: "windows"}, filepath.Join(insideAppData, "Block", "goose", "config", "skills"), "")
+	assertResolvedGlobalPaths(t, "inside HERMES_HOME", "hermes", config.ResolveOptions{HomeDir: customHome, Platform: "linux"}, filepath.Join(insideHermes, "skills"), "")
 
 	// 4. Explicit Env map is always honored even outside customHome.
-	explicit, err := harnesses.ResolvePaths("opencode", config.ResolveOptions{
+	assertResolvedGlobalPaths(t, "explicit Env", "opencode", config.ResolveOptions{
 		HomeDir:  customHome,
 		Env:      map[string]string{"XDG_CONFIG_HOME": outsideXDG},
 		Platform: "linux",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(outsideXDG, "opencode", "skills"); explicit.GlobalDir != want {
-		t.Errorf("explicit Env = %q, want %q", explicit.GlobalDir, want)
-	}
+	}, filepath.Join(outsideXDG, "opencode", "skills"), "")
 }
 
 func TestDetectGlobalHarnessesRespectsXDGAppDataHermesAndNeverCreatesDirs(t *testing.T) {

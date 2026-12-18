@@ -24,6 +24,6 @@ Check `.stewardkit.toml` (or `stewardkit config`):
 
 - `steward-init` — Onboarding, profiles, `user-config`, overrides, `doctor`.
 - `steward-orchestrate` — Orchestration, Global mode, rules, branching, coherence, hygiene.
-- `steward-sweep` — Checkpoint, frozen review, triage, class fixes, re-reviews, delivery, cleanup.
+- `steward-sweep` — Checkpoint, frozen review (security, performance, automatic `simplify.auto_sweep`), triage, class fixes, re-reviews, delivery, cleanup.
 - `steward-intent-bar` — Intent, The Bar, nits, `real_cases_only`, test parity, findings.
-- `steward-simplify` — Tier 2 lossless simplification & deduplication (`sweep-prep --simplify`, Rule-of-Three, pre/post test proof, mandatory `steward-sweep`).
+- `steward-simplify` — Tier 2 lossless simplification & deduplication (automatic in `steward-sweep` when `simplify.auto_sweep = true`; on-demand `sweep-prep --simplify` / `--scope` / `--baseline`, Rule-of-Three, pre/post test proof).

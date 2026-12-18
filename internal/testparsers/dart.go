@@ -98,10 +98,7 @@ func dartIsMemberOrDecl(tokens []Token, idx int) bool {
 	if prev.Kind == TokPunct && (prev.Value == "." || prev.Value == ">") {
 		return true
 	}
-	if prev.Kind == TokIdent && dartDeclPrevIdents[prev.Value] {
-		return true
-	}
-	return false
+	return prev.Kind == TokIdent && dartDeclPrevIdents[prev.Value]
 }
 
 func dartFindGroupBodyBraces(tokens []Token, dt *DelimTable) map[int]string {

@@ -376,12 +376,18 @@ func TestSkillsValidateCLI(t *testing.T) {
 	}
 }
 
-func TestSkillsPromoteCLI(t *testing.T) {
-	isolateUserConfigHome(t)
+type cachedBackendFixture struct {
+	projRepo  string
+	cacheBase string
+	nowStr    string
+	validDoc  string
+	projCfg   *config.Config
+}
+
+func setupCachedBackendTailoredSkill(t *testing.T, homeDir string) cachedBackendFixture {
+	t.Helper()
 	projRepo := setupProjectGoRepo(t, false)
-	globalRepo := t.TempDir()
 	cacheBase := t.TempDir()
-	homeDir := t.TempDir()
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
 	validDoc := makeCLITailoredSkillDoc("backend", version.Version, strings.Repeat("a", 64), strings.Repeat("b", 64), nowStr)
@@ -397,6 +403,21 @@ func TestSkillsPromoteCLI(t *testing.T) {
 	if _, err := skills.WriteTailoredSkill(projStore, "backend", validDoc); err != nil {
 		t.Fatal(err)
 	}
+	return cachedBackendFixture{
+		projRepo:  projRepo,
+		cacheBase: cacheBase,
+		nowStr:    nowStr,
+		validDoc:  validDoc,
+		projCfg:   projCfg,
+	}
+}
+
+func TestSkillsPromoteCLI(t *testing.T) {
+	isolateUserConfigHome(t)
+	globalRepo := t.TempDir()
+	homeDir := t.TempDir()
+	fx := setupCachedBackendTailoredSkill(t, homeDir)
+	projRepo, cacheBase, nowStr := fx.projRepo, fx.cacheBase, fx.nowStr
 
 	// 1. Dry-run promote by domain to global using both --harness and --harnesses alias.
 	code, dryJSON, errOut := runCLI(t, nil,
@@ -626,23 +647,8 @@ func TestSkillsCacheCLI(t *testing.T) {
 
 func TestSkillsTailorRound2CLIRegressions(t *testing.T) {
 	home := isolateUserConfigHome(t)
-	projRepo := setupProjectGoRepo(t, false)
-	cacheBase := t.TempDir()
-	nowStr := time.Now().UTC().Format(time.RFC3339)
-
-	validDoc := makeCLITailoredSkillDoc("backend", version.Version, strings.Repeat("a", 64), strings.Repeat("b", 64), nowStr)
-	projCfg, err := config.Load(context.Background(), projRepo, config.LoadOptions{HomeDir: home})
-	if err != nil {
-		t.Fatal(err)
-	}
-	projStore := skills.TailorStoreOptions{
-		RepoRoot:         projRepo,
-		Config:           projCfg,
-		CacheDirOverride: cacheBase,
-	}
-	if _, err := skills.WriteTailoredSkill(projStore, "backend", validDoc); err != nil {
-		t.Fatal(err)
-	}
+	fx := setupCachedBackendTailoredSkill(t, home)
+	projRepo, cacheBase, validDoc, projCfg := fx.projRepo, fx.cacheBase, fx.validDoc, fx.projCfg
 
 	// F8: Trailing separator rejected before tilde expansion on --out and validate.
 	homeSkill := filepath.Join(home, "valid-skill.md")

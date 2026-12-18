@@ -79,26 +79,101 @@ func writeUserConfigForTest(t *testing.T, home string, configure func(*config.Us
 	}
 }
 
+func newTempHome(t *testing.T) (string, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return tmp, home
+}
+
+func newFindingsTestRepo(t *testing.T, ctx context.Context, parent, name string, opts installer.InitOptions) string {
+	t.Helper()
+	repo := filepath.Join(parent, name)
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.InitRepo(ctx, repo, opts); err != nil {
+		t.Fatalf("InitRepo(%s): %v", name, err)
+	}
+	return repo
+}
+
+func withSimulatedJunction(t *testing.T, targetPath string, fn func()) {
+	t.Helper()
+	resolved, err := fsutil.ResolvePathStrictCycles(targetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLinkFn := isSymlinkOrJunction
+	isSymlinkOrJunction = func(p string) (bool, error) {
+		if equalCleanPath(p, resolved) {
+			return true, nil
+		}
+		return origLinkFn(p)
+	}
+	defer func() { isSymlinkOrJunction = origLinkFn }()
+	fn()
+}
+
+func replaceFindingsWithSymlink(t *testing.T, repo, outsidePath, outsideContent string) string {
+	t.Helper()
+	if err := os.WriteFile(outsidePath, []byte(outsideContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	findingsFile := filepath.Join(repo, "docs", "findings.md")
+	if err := os.Remove(findingsFile); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, outsidePath, findingsFile)
+	return findingsFile
+}
+
+func newExternalStateHome(t *testing.T, tmp, name string) (string, string) {
+	t.Helper()
+	symHome := filepath.Join(tmp, name)
+	if err := os.MkdirAll(symHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUserConfigForTest(t, symHome, func(o *config.UserConfigInitOptions) {
+		o.StateMode = "external"
+	})
+	base, err := config.ExternalStateBase(config.ResolveOptions{HomeDir: symHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return symHome, base
+}
+
+func setupSymlinkedExternalStateAncestor(t *testing.T, tmp, repoName, outsideName, homeName string) (string, string, string) {
+	t.Helper()
+	repoDir := filepath.Join(tmp, repoName)
+	outsideDir := filepath.Join(tmp, outsideName)
+	for _, d := range []string{repoDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symHome, base := newExternalStateHome(t, tmp, homeName)
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createSymlinkOrSkip(t, outsideDir, filepath.Join(base, "stewardkit"))
+	return repoDir, outsideDir, symHome
+}
+
 func TestFindingsRecordAndDropSingleFilePreservesDroppedAndEscapesGFM(t *testing.T) {
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
 
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	repo := filepath.Join(tmp, "repo")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+	tmp, home := newTempHome(t)
+	repo := newFindingsTestRepo(t, ctx, tmp, "repo", installer.InitOptions{
 		Timezone:     strPtr("America/Chicago"),
 		ClockFormat:  strPtr("12h"),
 		ScaffoldDocs: false,
-	}); err != nil {
-		t.Fatalf("InitRepo: %v", err)
-	}
+	})
 	initGitRepo(t, repo, "feat/ledger-cli")
 
 	// 1. Auto-scaffolds docs/findings.md, replaces placeholder row, escapes pipes/backticks/newlines.
@@ -620,24 +695,14 @@ func TestFindingsPerBranchDirectoryLifecycleArchiveAndDelete(t *testing.T) {
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
 
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	repo := filepath.Join(tmp, "team_repo")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	tmp, home := newTempHome(t)
 	// Trailing slash on docs.findings ("docs/findings/") must work identically to "docs/findings".
-	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+	repo := newFindingsTestRepo(t, ctx, tmp, "team_repo", installer.InitOptions{
 		DocsFindings: strPtr("docs/findings/"),
 		Timezone:     strPtr("UTC"),
 		ClockFormat:  strPtr("24h"),
 		ScaffoldDocs: true,
-	}); err != nil {
-		t.Fatalf("InitRepo: %v", err)
-	}
+	})
 	initGitRepo(t, repo, "feat/billing/retries_v2")
 
 	slug, err := SlugifyBranchName("feat/billing/retries_v2")
@@ -767,11 +832,7 @@ func TestFindingsGlobalModesLightProfileDisabledAndSecurityGuards(t *testing.T) 
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
 
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	tmp, home := newTempHome(t)
 
 	// 1. Global Mode (chat): zero files written inside repo; returns rendered Markdown.
 	chatRepo := filepath.Join(tmp, "global_chat_repo")
@@ -1018,62 +1079,29 @@ func TestFindingsSymlinkAndJunctionGuards(t *testing.T) {
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
 
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	tmp, home := newTempHome(t)
 
 	// 1. Simulated junction rejection (works on all OSes including Windows without admin).
-	juncRepo := filepath.Join(tmp, "junc_repo")
-	if err := os.MkdirAll(juncRepo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := installer.InitRepo(ctx, juncRepo, installer.InitOptions{ScaffoldDocs: true}); err != nil {
-		t.Fatal(err)
-	}
-	juncFindings, err := fsutil.ResolvePathStrictCycles(filepath.Join(juncRepo, "docs", "findings.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	origLinkFn := isSymlinkOrJunction
-	isSymlinkOrJunction = func(p string) (bool, error) {
-		if equalCleanPath(p, juncFindings) {
-			return true, nil
-		}
-		return origLinkFn(p)
-	}
-	_, err = RecordFinding(ctx, juncRepo, RecordOptions{
-		FindingID: "J1",
-		Status:    "Open",
-		Summary:   "Blocked junction",
-		Branch:    strPtr("feat/junc"),
-		HomeDir:   home,
-		Now:       &fixedNow,
+	juncRepo := newFindingsTestRepo(t, ctx, tmp, "junc_repo", installer.InitOptions{ScaffoldDocs: true})
+	var err error
+	withSimulatedJunction(t, filepath.Join(juncRepo, "docs", "findings.md"), func() {
+		_, err = RecordFinding(ctx, juncRepo, RecordOptions{
+			FindingID: "J1",
+			Status:    "Open",
+			Summary:   "Blocked junction",
+			Branch:    strPtr("feat/junc"),
+			HomeDir:   home,
+			Now:       &fixedNow,
+		})
 	})
-	isSymlinkOrJunction = origLinkFn
 	var ce *config.ConfigError
 	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
 		t.Fatalf("expected ConfigError wrapping ErrSymlinkOrJunction, got %v", err)
 	}
 
 	// 2. Real symlink target in Project Mode rejected with ConfigError.
-	secRepo := filepath.Join(tmp, "sec_repo")
-	if err := os.MkdirAll(secRepo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := installer.InitRepo(ctx, secRepo, installer.InitOptions{ScaffoldDocs: true}); err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(tmp, "outside_findings.md")
-	if err := os.WriteFile(outside, []byte("# Outside\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	findingsFile := filepath.Join(secRepo, "docs", "findings.md")
-	if err := os.Remove(findingsFile); err != nil {
-		t.Fatal(err)
-	}
-	createSymlinkOrSkip(t, outside, findingsFile)
+	secRepo := newFindingsTestRepo(t, ctx, tmp, "sec_repo", installer.InitOptions{ScaffoldDocs: true})
+	replaceFindingsWithSymlink(t, secRepo, filepath.Join(tmp, "outside_findings.md"), "# Outside\n")
 
 	_, err = RecordFinding(ctx, secRepo, RecordOptions{
 		FindingID: "S1",
@@ -1088,30 +1116,7 @@ func TestFindingsSymlinkAndJunctionGuards(t *testing.T) {
 	}
 
 	// 3. Symlinked intermediate ancestors in Global external state (`stewardkit` and `stewardkit/repos`) fail closed.
-	chatRepo := filepath.Join(tmp, "global_repo")
-	outsideExt := filepath.Join(tmp, "outside_ext_findings")
-	if err := os.MkdirAll(chatRepo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(outsideExt, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	symHome1 := filepath.Join(tmp, "sym_ext_home_1")
-	if err := os.MkdirAll(symHome1, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeUserConfigForTest(t, symHome1, func(o *config.UserConfigInitOptions) {
-		o.StateMode = "external"
-	})
-	base1, err := config.ExternalStateBase(config.ResolveOptions{HomeDir: symHome1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(base1, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	createSymlinkOrSkip(t, outsideExt, filepath.Join(base1, "stewardkit"))
+	chatRepo, outsideExt, symHome1 := setupSymlinkedExternalStateAncestor(t, tmp, "global_repo", "outside_ext_findings", "sym_ext_home_1")
 
 	_, err = RecordFinding(ctx, chatRepo, RecordOptions{
 		FindingID: "EXT-SYM-1",
@@ -1129,17 +1134,7 @@ func TestFindingsSymlinkAndJunctionGuards(t *testing.T) {
 		t.Fatalf("symlink escape wrote outside: %v", entries)
 	}
 
-	symHome2 := filepath.Join(tmp, "sym_ext_home_2")
-	if err := os.MkdirAll(symHome2, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeUserConfigForTest(t, symHome2, func(o *config.UserConfigInitOptions) {
-		o.StateMode = "external"
-	})
-	base2, err := config.ExternalStateBase(config.ResolveOptions{HomeDir: symHome2})
-	if err != nil {
-		t.Fatal(err)
-	}
+	symHome2, base2 := newExternalStateHome(t, tmp, "sym_ext_home_2")
 	if err := os.MkdirAll(filepath.Join(base2, "stewardkit"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1165,22 +1160,12 @@ func TestFindingsFencedCodeTablesAndJSONContract(t *testing.T) {
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 12, 5, 13, 0, 0, time.UTC)
 
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	repo := filepath.Join(tmp, "fence_repo")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+	tmp, home := newTempHome(t)
+	repo := newFindingsTestRepo(t, ctx, tmp, "fence_repo", installer.InitOptions{
 		Timezone:     strPtr("UTC"),
 		ClockFormat:  strPtr("24h"),
 		ScaffoldDocs: false,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 
 	// File containing fenced-code fake sections and fake tables before real sections/tables.
 	fencedDoc := "# Findings & Sweep Log\n\n" +
@@ -1714,16 +1699,12 @@ func TestListFindingsSingleFileParsingAndStatusFilters(t *testing.T) {
 		"| ID | Bar | Status | Summary |\n" +
 		"| --- | --- | --- | --- |\n" +
 		"| `IGN-1` | Bug | Open | Must not be parsed |\n"
-	if err := os.WriteFile(findingsPath, []byte(fourColDoc), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	fourRes, err := ListFindings(ctx, repo, ListOptions{StatusFilter: "followup", HomeDir: home})
-	if err != nil {
-		t.Fatalf("ListFindings 4-col: %v", err)
-	}
-	if fourRes.TotalCount != 3 || fourRes.OpenCount != 1 || fourRes.ClosedCount != 1 || fourRes.DroppedCount != 1 || fourRes.OpenFollowupCount != 0 {
-		t.Fatalf("unexpected 4-col counts: %+v", fourRes)
-	}
+	fourRes := writeAndListFindingsWithCounts(t, ctx, repo, findingsPath, home, "followup", "4-col", fourColDoc, findingsCountExpectation{
+		total:   3,
+		open:    1,
+		closed:  1,
+		dropped: 1,
+	})
 	if len(fourRes.Items) != 0 || fourRes.Items == nil || len(fourRes.MissingDropReasons) != 0 || fourRes.MissingDropReasons == nil {
 		t.Fatalf("expected non-nil empty slices, got items=%#v missing=%#v", fourRes.Items, fourRes.MissingDropReasons)
 	}
@@ -1759,17 +1740,13 @@ func TestListFindingsSingleFileParsingAndStatusFilters(t *testing.T) {
 			"| `DD-3` | \u2014 | Out of Bar (em dash) |\n" +
 			"| `DD-4` | \u2013 | Out of Bar (en dash) |\n" +
 			"| `DD-5` | \u2014 | \u2014 |\n"
-		if err := os.WriteFile(findingsPath, []byte(multiDoc), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		multiRes, err := ListFindings(ctx, repo, ListOptions{StatusFilter: "all", HomeDir: home})
-		if err != nil {
-			t.Fatalf("ListFindings multi-table: %v", err)
-		}
-		if multiRes.TotalCount != 8 || multiRes.OpenCount != 1 || multiRes.ClosedCount != 1 ||
-			multiRes.OpenFollowupCount != 1 || multiRes.DroppedCount != 5 {
-			t.Fatalf("unexpected multi-table counts: %+v", multiRes)
-		}
+		multiRes := writeAndListFindingsWithCounts(t, ctx, repo, findingsPath, home, "all", "multi-table", multiDoc, findingsCountExpectation{
+			total:        8,
+			open:         1,
+			closed:       1,
+			openFollowup: 1,
+			dropped:      5,
+		})
 		wantIDs := []string{"M1-1", "M2-1", "M2-2", "DD-1", "DD-2", "DD-3", "DD-4", "DD-5"}
 		gotIDs := make([]string, len(multiRes.Items))
 		for i, it := range multiRes.Items {
@@ -1782,6 +1759,35 @@ func TestListFindingsSingleFileParsingAndStatusFilters(t *testing.T) {
 			t.Fatalf("MissingDropReasons = %v, want [DD-5]", multiRes.MissingDropReasons)
 		}
 	})
+}
+
+type findingsCountExpectation struct {
+	total        int
+	open         int
+	closed       int
+	openFollowup int
+	dropped      int
+}
+
+func writeAndListFindingsWithCounts(
+	t *testing.T,
+	ctx context.Context,
+	repo, findingsPath, home, statusFilter, label, doc string,
+	want findingsCountExpectation,
+) *FindingsListResult {
+	t.Helper()
+	if err := os.WriteFile(findingsPath, []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ListFindings(ctx, repo, ListOptions{StatusFilter: statusFilter, HomeDir: home})
+	if err != nil {
+		t.Fatalf("ListFindings %s: %v", label, err)
+	}
+	if res.TotalCount != want.total || res.OpenCount != want.open || res.ClosedCount != want.closed ||
+		res.OpenFollowupCount != want.openFollowup || res.DroppedCount != want.dropped {
+		t.Fatalf("unexpected %s counts: %+v", label, res)
+	}
+	return res
 }
 
 func TestListFindingsFollowupCheckinBoundary(t *testing.T) {
@@ -1871,25 +1877,15 @@ func TestListFindingsFollowupCheckinBoundary(t *testing.T) {
 func TestListFindingsDirModeDisabledMissingAndConfigMatrixModes(t *testing.T) {
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	tmp, home := newTempHome(t)
 
 	// 1. Per-branch directory mode: reads active branch slug file (both Kept & Dropped sections) and handles missing branch file cleanly.
-	dirRepo := filepath.Join(tmp, "dir_repo")
-	if err := os.MkdirAll(dirRepo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := installer.InitRepo(ctx, dirRepo, installer.InitOptions{
+	dirRepo := newFindingsTestRepo(t, ctx, tmp, "dir_repo", installer.InitOptions{
 		DocsFindings: strPtr("docs/findings"),
 		Timezone:     strPtr("UTC"),
 		ClockFormat:  strPtr("24h"),
 		ScaffoldDocs: true,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	initGitRepo(t, dirRepo, "feat/billing/list_v1")
 
 	if _, err := RecordFinding(ctx, dirRepo, RecordOptions{
@@ -2057,55 +2053,28 @@ func TestListFindingsDirModeDisabledMissingAndConfigMatrixModes(t *testing.T) {
 
 func TestListFindingsSymlinkAndJunctionRefusal(t *testing.T) {
 	ctx := context.Background()
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	tmp, home := newTempHome(t)
 
 	// 1. Simulated junction refusal works on all OSes (including Windows without admin).
-	juncRepo := filepath.Join(tmp, "junc_list_repo")
-	if err := os.MkdirAll(juncRepo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := installer.InitRepo(ctx, juncRepo, installer.InitOptions{ScaffoldDocs: true}); err != nil {
-		t.Fatal(err)
-	}
-	juncFindings, err := fsutil.ResolvePathStrictCycles(filepath.Join(juncRepo, "docs", "findings.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	origLinkFn := isSymlinkOrJunction
-	isSymlinkOrJunction = func(p string) (bool, error) {
-		if equalCleanPath(p, juncFindings) {
-			return true, nil
-		}
-		return origLinkFn(p)
-	}
-	_, err = ListFindings(ctx, juncRepo, ListOptions{HomeDir: home})
-	isSymlinkOrJunction = origLinkFn
+	juncRepo := newFindingsTestRepo(t, ctx, tmp, "junc_list_repo", installer.InitOptions{ScaffoldDocs: true})
+	var err error
+	withSimulatedJunction(t, filepath.Join(juncRepo, "docs", "findings.md"), func() {
+		_, err = ListFindings(ctx, juncRepo, ListOptions{HomeDir: home})
+	})
 	var ce *config.ConfigError
 	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
 		t.Fatalf("expected ConfigError(ErrSymlinkOrJunction) for junction, got %v", err)
 	}
 
 	// 2. Unix symlinked docs/findings.md (both existing target and dangling target) refused in Project Mode.
-	symRepo := filepath.Join(tmp, "sym_list_repo")
-	if err := os.MkdirAll(symRepo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := installer.InitRepo(ctx, symRepo, installer.InitOptions{ScaffoldDocs: true}); err != nil {
-		t.Fatal(err)
-	}
+	symRepo := newFindingsTestRepo(t, ctx, tmp, "sym_list_repo", installer.InitOptions{ScaffoldDocs: true})
 	outside := filepath.Join(tmp, "outside_list_findings.md")
-	if err := os.WriteFile(outside, []byte("# Outside\n\n## Kept Findings\n\n| ID | Status | Summary |\n| --- | --- | --- |\n| `X1` | Open | Secret |\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	findingsFile := filepath.Join(symRepo, "docs", "findings.md")
-	if err := os.Remove(findingsFile); err != nil {
-		t.Fatal(err)
-	}
-	createSymlinkOrSkip(t, outside, findingsFile)
+	findingsFile := replaceFindingsWithSymlink(
+		t,
+		symRepo,
+		outside,
+		"# Outside\n\n## Kept Findings\n\n| ID | Status | Summary |\n| --- | --- | --- |\n| `X1` | Open | Secret |\n",
+	)
 
 	_, err = ListFindings(ctx, symRepo, ListOptions{HomeDir: home})
 	if !errors.As(err, &ce) || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
@@ -2123,28 +2092,7 @@ func TestListFindingsSymlinkAndJunctionRefusal(t *testing.T) {
 	}
 
 	// 3. Global external mode refuses symlinked ancestor directory (`stewardkit`) and symlinked leaf `findings.md`.
-	extRepo := filepath.Join(tmp, "ext_sym_repo")
-	outsideExtDir := filepath.Join(tmp, "outside_ext_dir")
-	for _, d := range []string{extRepo, outsideExtDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	symHomeAncestor := filepath.Join(tmp, "sym_ext_ancestor_home")
-	if err := os.MkdirAll(symHomeAncestor, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeUserConfigForTest(t, symHomeAncestor, func(o *config.UserConfigInitOptions) {
-		o.StateMode = "external"
-	})
-	baseAnc, err := config.ExternalStateBase(config.ResolveOptions{HomeDir: symHomeAncestor})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(baseAnc, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	createSymlinkOrSkip(t, outsideExtDir, filepath.Join(baseAnc, "stewardkit"))
+	extRepo, _, symHomeAncestor := setupSymlinkedExternalStateAncestor(t, tmp, "ext_sym_repo", "outside_ext_dir", "sym_ext_ancestor_home")
 
 	var fe *FindingsError
 	_, err = ListFindings(ctx, extRepo, ListOptions{HomeDir: symHomeAncestor})
@@ -2152,13 +2100,7 @@ func TestListFindingsSymlinkAndJunctionRefusal(t *testing.T) {
 		t.Fatalf("expected FindingsError(ErrSymlinkOrJunction) for symlinked external ancestor, got %v", err)
 	}
 
-	symHomeLeaf := filepath.Join(tmp, "sym_ext_leaf_home")
-	if err := os.MkdirAll(symHomeLeaf, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeUserConfigForTest(t, symHomeLeaf, func(o *config.UserConfigInitOptions) {
-		o.StateMode = "external"
-	})
+	symHomeLeaf, _ := newExternalStateHome(t, tmp, "sym_ext_leaf_home")
 	extDir, err := config.ExternalStateDir(extRepo, config.ResolveOptions{HomeDir: symHomeLeaf})
 	if err != nil {
 		t.Fatal(err)

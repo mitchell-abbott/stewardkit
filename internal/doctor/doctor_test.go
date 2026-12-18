@@ -1268,6 +1268,18 @@ func makeDoctorTailoredSkill(domain, ver, stackHash, rulesHash, genAt string) st
 	return b.String()
 }
 
+func assertDoctorSpecialistsPassWithout(t *testing.T, label, dir string, opts DoctorOptions, forbiddenSub, reason string) {
+	t.Helper()
+	rep, err := RunDoctor(context.Background(), dir, opts)
+	if err != nil {
+		t.Fatalf("RunDoctor(%s): %v", label, err)
+	}
+	spec := findCheck(t, rep.Checks, "specialists")
+	if !rep.OK || spec.Status != checks.StatusPass || strings.Contains(spec.Detail, forbiddenSub) {
+		t.Errorf("%s, got OK=%v spec=%+v", reason, rep.OK, spec)
+	}
+}
+
 func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	freshGenAt := now.Add(-24 * time.Hour).Format(time.RFC3339)
@@ -1414,20 +1426,13 @@ func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 		if _, err := config.WriteConfig(cleanRepo, agedCfg, false); err != nil {
 			t.Fatal(err)
 		}
-		repDisabled, err := RunDoctor(context.Background(), cleanRepo, DoctorOptions{
+		assertDoctorSpecialistsPassWithout(t, "installed_stale_days=0", cleanRepo, DoctorOptions{
 			HomeDir:          home,
 			KitRoot:          kit,
 			DiskUsageFn:      ampleDisk,
 			CacheDirOverride: filepath.Join(tmp, "empty_cache"),
 			Now:              &now,
-		})
-		if err != nil {
-			t.Fatalf("RunDoctor(installed_stale_days=0): %v", err)
-		}
-		specDis := findCheck(t, repDisabled.Checks, "specialists")
-		if !repDisabled.OK || specDis.Status != checks.StatusPass || strings.Contains(specDis.Detail, "aged global") {
-			t.Errorf("installed_stale_days=0 should disable age warning, got OK=%v spec=%+v", repDisabled.OK, specDis)
-		}
+		}, "aged global", "installed_stale_days=0 should disable age warning")
 	})
 
 	t.Run("global_mode_ignores_repo_specialists_dir", func(t *testing.T) {
@@ -1438,39 +1443,17 @@ func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 		globalDir := filepath.Join(tmp, "global_scratch")
 		mustWriteFile(t, filepath.Join(globalDir, ".stewardkit", "specialists", "backend", "SKILL.md"), "not valid frontmatter")
 
-		rep, err := RunDoctor(context.Background(), globalDir, DoctorOptions{
+		assertDoctorSpecialistsPassWithout(t, "global", globalDir, DoctorOptions{
 			HomeDir:          home,
 			KitRoot:          kit,
 			DiskUsageFn:      ampleDisk,
 			CacheDirOverride: filepath.Join(tmp, "cache"),
 			Now:              &now,
-		})
-		if err != nil {
-			t.Fatalf("RunDoctor(global): %v", err)
-		}
-		spec := findCheck(t, rep.Checks, "specialists")
-		if !rep.OK || spec.Status != checks.StatusPass || strings.Contains(spec.Detail, "repo=") {
-			t.Errorf("Global Mode must ignore .stewardkit/specialists/, got OK=%v spec=%+v", rep.OK, spec)
-		}
+		}, "repo=", "Global Mode must ignore .stewardkit/specialists/")
 	})
 
 	t.Run("config_backfill_advisory_warn_and_cleared", func(t *testing.T) {
-		tmp := t.TempDir()
-		kit := makeHealthyKit(t, tmp)
-		home := filepath.Join(tmp, "home")
-		xdgCfg := filepath.Join(home, ".config")
-		env := map[string]string{
-			"XDG_CONFIG_HOME": xdgCfg,
-			"APPDATA":         xdgCfg,
-		}
-		if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
-			KitRoot:   kit,
-			HomeDir:   home,
-			Harnesses: []string{"claude"},
-			Mode:      "symlink",
-		}); err != nil {
-			t.Fatal(err)
-		}
+		tmp, kit, home, env := setupDoctorClaudeHomeWithXDG(t)
 
 		// Legacy .stewardkit.toml without [stewardkit.specialists] AND legacy user config without [stewardkit.specialists].
 		repo := filepath.Join(tmp, "legacy_repo")
@@ -1610,21 +1593,14 @@ func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 		if _, err := config.WriteConfig(repo, &cfgOverflow, false); err != nil {
 			t.Fatal(err)
 		}
-		repOverflow, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		assertDoctorSpecialistsPassWithout(t, "overflow stale days", repo, DoctorOptions{
 			HomeDir:          home,
 			KitRoot:          kit,
 			DiskUsageFn:      ampleDisk,
 			CacheDirOverride: filepath.Join(tmp, "empty_overflow_cache"),
 			Env:              hermeticEnv,
 			Now:              &now,
-		})
-		if err != nil {
-			t.Fatalf("RunDoctor(overflow stale days): %v", err)
-		}
-		specOv := findCheck(t, repOverflow.Checks, "specialists")
-		if !repOverflow.OK || specOv.Status != checks.StatusPass || strings.Contains(specOv.Detail, "aged global") {
-			t.Errorf("InstalledStaleDays=200000 must not overflow into false aged warning, got OK=%v spec=%+v", repOverflow.OK, specOv)
-		}
+		}, "aged global", "InstalledStaleDays=200000 must not overflow into false aged warning")
 
 		// S4-F9: Cancelled ctx when a tailored store has entries surfaces an advisory WARN instead of silently swallowing InspectRepoContext error.
 		cancelledCtx, cancel := context.WithCancel(context.Background())
@@ -1658,13 +1634,13 @@ func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 	})
 }
 
-func TestDoctorConfigBackfillSimplifyAndSpecialistsWording(t *testing.T) {
-	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-	tmp := t.TempDir()
-	kit := makeHealthyKit(t, tmp)
-	home := filepath.Join(tmp, "home")
+func setupDoctorClaudeHomeWithXDG(t *testing.T) (tmp, kit, home string, env map[string]string) {
+	t.Helper()
+	tmp = t.TempDir()
+	kit = makeHealthyKit(t, tmp)
+	home = filepath.Join(tmp, "home")
 	xdgCfg := filepath.Join(home, ".config")
-	env := map[string]string{
+	env = map[string]string{
 		"XDG_CONFIG_HOME": xdgCfg,
 		"APPDATA":         xdgCfg,
 	}
@@ -1676,6 +1652,12 @@ func TestDoctorConfigBackfillSimplifyAndSpecialistsWording(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return tmp, kit, home, env
+}
+
+func TestDoctorConfigBackfillSimplifyAndSpecialistsWording(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	tmp, kit, home, env := setupDoctorClaudeHomeWithXDG(t)
 
 	makeRepo := func(t *testing.T, name, cfgTOML string) string {
 		t.Helper()
@@ -1686,6 +1668,29 @@ func TestDoctorConfigBackfillSimplifyAndSpecialistsWording(t *testing.T) {
 		}
 		initGitRepo(t, repo, "feat/"+name, "main")
 		return repo
+	}
+	runDoctor := func(t *testing.T, label, repo, cacheName string) *DoctorReport {
+		t.Helper()
+		rep, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:          home,
+			KitRoot:          kit,
+			DiskUsageFn:      ampleDisk,
+			CacheDirOverride: filepath.Join(tmp, cacheName),
+			Env:              env,
+			Now:              &now,
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor(%s): %v", label, err)
+		}
+		return rep
+	}
+	assertNoConfigBackfill := func(t *testing.T, label string, rep *DoctorReport) {
+		t.Helper()
+		for _, c := range rep.Checks {
+			if c.Name == "config_backfill" {
+				t.Errorf("%s: expected config_backfill omitted, got %+v", label, c)
+			}
+		}
 	}
 
 	// 1. Missing only [stewardkit.simplify] (v1.1.0 -> v1.2.0 upgrade).
@@ -1709,17 +1714,7 @@ ttl_days = 30
 installed_stale_days = 90
 `
 	repoSimp := makeRepo(t, "missing_simplify", onlySimpMissing)
-	repSimp, err := RunDoctor(context.Background(), repoSimp, DoctorOptions{
-		HomeDir:          home,
-		KitRoot:          kit,
-		DiskUsageFn:      ampleDisk,
-		CacheDirOverride: filepath.Join(tmp, "cache1"),
-		Env:              env,
-		Now:              &now,
-	})
-	if err != nil {
-		t.Fatalf("RunDoctor(missing simplify): %v", err)
-	}
+	repSimp := runDoctor(t, "missing simplify", repoSimp, "cache1")
 	bfSimp := findCheck(t, repSimp.Checks, "config_backfill")
 	if !repSimp.OK || bfSimp.Status != checks.StatusWarn ||
 		!strings.Contains(bfSimp.Detail, "[stewardkit.simplify]") ||
@@ -1741,6 +1736,7 @@ require_tests_doc_parity = false
 min_free_disk_gb = 0
 
 [stewardkit.simplify]
+auto_sweep = true
 dedup_prescreen = true
 min_lines = 8
 test_min_lines = 15
@@ -1748,17 +1744,7 @@ min_tokens = 50
 ignore_globs = []
 `
 	repoSpec := makeRepo(t, "missing_specialists", onlySpecMissing)
-	repSpec, err := RunDoctor(context.Background(), repoSpec, DoctorOptions{
-		HomeDir:          home,
-		KitRoot:          kit,
-		DiskUsageFn:      ampleDisk,
-		CacheDirOverride: filepath.Join(tmp, "cache2"),
-		Env:              env,
-		Now:              &now,
-	})
-	if err != nil {
-		t.Fatalf("RunDoctor(missing specialists): %v", err)
-	}
+	repSpec := runDoctor(t, "missing specialists", repoSpec, "cache2")
 	bfSpec := findCheck(t, repSpec.Checks, "config_backfill")
 	if !repSpec.OK || bfSpec.Status != checks.StatusWarn ||
 		!strings.Contains(bfSpec.Detail, "[stewardkit.specialists]") ||
@@ -1795,17 +1781,7 @@ ttl_days = 30
 installed_stale_days = 90
 `)
 
-	repBoth, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
-		HomeDir:          home,
-		KitRoot:          kit,
-		DiskUsageFn:      ampleDisk,
-		CacheDirOverride: filepath.Join(tmp, "cache3"),
-		Env:              env,
-		Now:              &now,
-	})
-	if err != nil {
-		t.Fatalf("RunDoctor(missing both): %v", err)
-	}
+	repBoth := runDoctor(t, "missing both", repoBoth, "cache3")
 	bfBoth := findCheck(t, repBoth.Checks, "config_backfill")
 	if !repBoth.OK || bfBoth.Status != checks.StatusWarn ||
 		!strings.Contains(bfBoth.Detail, "[stewardkit.specialists] and [stewardkit.simplify]") ||
@@ -1815,7 +1791,7 @@ installed_stale_days = 90
 		t.Errorf("missing both + user git.push_policy/simplify: got OK=%v bf=%+v", repBoth.OK, bfBoth)
 	}
 
-	// After backfilling both, config_backfill disappears and light profile received dedup_prescreen = false.
+	// After backfilling both, config_backfill disappears and light profile received auto_sweep = false and dedup_prescreen = false.
 	if _, err := installer.SyncRepo(context.Background(), repoBoth, installer.SyncOptions{BackfillConfig: true}); err != nil {
 		t.Fatalf("SyncRepo(BackfillConfig): %v", err)
 	}
@@ -1823,25 +1799,11 @@ installed_stale_days = 90
 		t.Fatalf("BackfillUserConfig: %v", err)
 	}
 	loadedLight, err := config.Load(context.Background(), repoBoth, config.LoadOptions{DisableLocal: true, DisableUser: true})
-	if err != nil || loadedLight.Simplify.DedupPrescreen {
-		t.Errorf("backfilled light repo expected dedup_prescreen=false, got cfg=%+v err=%v", loadedLight, err)
+	if err != nil || loadedLight.Simplify.AutoSweep || loadedLight.Simplify.DedupPrescreen {
+		t.Errorf("backfilled light repo expected auto_sweep=false and dedup_prescreen=false, got cfg=%+v err=%v", loadedLight, err)
 	}
-	repClean, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
-		HomeDir:          home,
-		KitRoot:          kit,
-		DiskUsageFn:      ampleDisk,
-		CacheDirOverride: filepath.Join(tmp, "cache3"),
-		Env:              env,
-		Now:              &now,
-	})
-	if err != nil {
-		t.Fatalf("RunDoctor(after backfill): %v", err)
-	}
-	for _, c := range repClean.Checks {
-		if c.Name == "config_backfill" {
-			t.Errorf("expected config_backfill omitted after backfill, got %+v", c)
-		}
-	}
+	repClean := runDoctor(t, "after backfill", repoBoth, "cache3")
+	assertNoConfigBackfill(t, "after backfill", repClean)
 
 	// 4. User config with [stewardkit.specialists] + [stewardkit.simplify] (and existing [stewardkit.git] without push_policy)
 	//    triggers config_backfill WARN specifically mentioning [stewardkit.git].push_policy and clears after user-config backfill.
@@ -1859,23 +1821,14 @@ ttl_days = 30
 installed_stale_days = 90
 
 [stewardkit.simplify]
+auto_sweep = true
 dedup_prescreen = true
 min_lines = 8
 test_min_lines = 15
 min_tokens = 50
 ignore_globs = []
 `)
-	repGitOnly, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
-		HomeDir:          home,
-		KitRoot:          kit,
-		DiskUsageFn:      ampleDisk,
-		CacheDirOverride: filepath.Join(tmp, "cache3"),
-		Env:              env,
-		Now:              &now,
-	})
-	if err != nil {
-		t.Fatalf("RunDoctor(user missing only git.push_policy): %v", err)
-	}
+	repGitOnly := runDoctor(t, "user missing only git.push_policy", repoBoth, "cache3")
 	bfGitOnly := findCheck(t, repGitOnly.Checks, "config_backfill")
 	if !repGitOnly.OK || bfGitOnly.Status != checks.StatusWarn ||
 		!strings.Contains(bfGitOnly.Detail, "user config missing [stewardkit.git].push_policy defaults — run `stewardkit user-config backfill`") ||
@@ -1886,36 +1839,12 @@ ignore_globs = []
 	if _, err := config.BackfillUserConfig(config.ResolveOptions{HomeDir: home, Env: env}, false); err != nil {
 		t.Fatalf("BackfillUserConfig(git.push_policy): %v", err)
 	}
-	repAfterGitBF, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
-		HomeDir:          home,
-		KitRoot:          kit,
-		DiskUsageFn:      ampleDisk,
-		CacheDirOverride: filepath.Join(tmp, "cache3"),
-		Env:              env,
-		Now:              &now,
-	})
-	if err != nil {
-		t.Fatalf("RunDoctor(after git.push_policy backfill): %v", err)
-	}
-	for _, c := range repAfterGitBF.Checks {
-		if c.Name == "config_backfill" {
-			t.Errorf("expected config_backfill cleared after git.push_policy backfill, got %+v", c)
-		}
-	}
+	repAfterGitBF := runDoctor(t, "after git.push_policy backfill", repoBoth, "cache3")
+	assertNoConfigBackfill(t, "after git.push_policy backfill", repAfterGitBF)
 
 	// 5. User config missing all 3 sections + legacy catalog formats natural 3-item Oxford list.
 	mustWriteFile(t, ucPath, "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\nrecommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\"\n")
-	repAllThree, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
-		HomeDir:          home,
-		KitRoot:          kit,
-		DiskUsageFn:      ampleDisk,
-		CacheDirOverride: filepath.Join(tmp, "cache3"),
-		Env:              env,
-		Now:              &now,
-	})
-	if err != nil {
-		t.Fatalf("RunDoctor(user missing all three): %v", err)
-	}
+	repAllThree := runDoctor(t, "user missing all three", repoBoth, "cache3")
 	bfAllThree := findCheck(t, repAllThree.Checks, "config_backfill")
 	if !repAllThree.OK || bfAllThree.Status != checks.StatusWarn ||
 		!strings.Contains(bfAllThree.Detail, "user config missing [stewardkit.git].push_policy, [stewardkit.specialists], and [stewardkit.simplify] defaults (and uses legacy recommended_specialist_catalog default)") {
@@ -1928,20 +1857,95 @@ ignore_globs = []
 	if _, err := config.WriteUserConfig(ucPath, freshOpts); err != nil {
 		t.Fatalf("WriteUserConfig(fresh defaults): %v", err)
 	}
-	repFreshUC, err := RunDoctor(context.Background(), repoBoth, DoctorOptions{
-		HomeDir:          home,
-		KitRoot:          kit,
-		DiskUsageFn:      ampleDisk,
-		CacheDirOverride: filepath.Join(tmp, "cache3"),
-		Env:              env,
-		Now:              &now,
-	})
-	if err != nil {
-		t.Fatalf("RunDoctor(fresh user config): %v", err)
-	}
-	for _, c := range repFreshUC.Checks {
-		if c.Name == "config_backfill" {
-			t.Errorf("fresh user-config init should emit zero config_backfill warning, got %+v", c)
+	repFreshUC := runDoctor(t, "fresh user config", repoBoth, "cache3")
+	assertNoConfigBackfill(t, "fresh user-config init", repFreshUC)
+
+	// 7. Existing [stewardkit.simplify] missing only auto_sweep is detected by doctor
+	//    for both project and user configs, and backfills profile-aware defaults
+	//    (light -> false; standard/strict -> true).
+	for _, tc := range []struct {
+		profile       string
+		wantAutoSweep bool
+	}{
+		{profile: "light", wantAutoSweep: false},
+		{profile: "standard", wantAutoSweep: true},
+		{profile: "strict", wantAutoSweep: true},
+	} {
+		projMissingAutoSweep := fmt.Sprintf(`[stewardkit]
+schema_version = 1
+profile = %q
+harnesses = ["claude"]
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+storage = "cache"
+repo_dir = ".stewardkit/specialists"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+
+[stewardkit.simplify]
+dedup_prescreen = %t
+min_lines = 8
+test_min_lines = 15
+min_tokens = 50
+ignore_globs = []
+`, tc.profile, tc.wantAutoSweep)
+		repoAuto := makeRepo(t, "missing_auto_sweep_"+tc.profile, projMissingAutoSweep)
+		mustWriteFile(t, ucPath, fmt.Sprintf(`[stewardkit]
+schema_version = 1
+profile = %q
+
+[stewardkit.git]
+push_policy = "on-delivery"
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+
+[stewardkit.simplify]
+dedup_prescreen = %t
+min_lines = 8
+test_min_lines = 15
+min_tokens = 50
+ignore_globs = []
+`, tc.profile, tc.wantAutoSweep))
+
+		repAuto := runDoctor(t, "missing auto_sweep "+tc.profile, repoAuto, "cache_auto_"+tc.profile)
+		bfAuto := findCheck(t, repAuto.Checks, "config_backfill")
+		if !repAuto.OK || bfAuto.Status != checks.StatusWarn ||
+			!strings.Contains(bfAuto.Detail, ".stewardkit.toml missing [stewardkit.simplify] defaults — run `stewardkit sync --backfill-config`") ||
+			!strings.Contains(bfAuto.Detail, "user config missing [stewardkit.simplify] defaults — run `stewardkit user-config backfill`") ||
+			strings.Contains(bfAuto.Detail, "[stewardkit.specialists]") ||
+			strings.Contains(bfAuto.Detail, "[stewardkit.git].push_policy") {
+			t.Errorf("missing auto_sweep (%s): got OK=%v bf=%+v", tc.profile, repAuto.OK, bfAuto)
 		}
+
+		if _, err := installer.SyncRepo(context.Background(), repoAuto, installer.SyncOptions{BackfillConfig: true}); err != nil {
+			t.Fatalf("SyncRepo(BackfillConfig, %s): %v", tc.profile, err)
+		}
+		if _, err := config.BackfillUserConfig(config.ResolveOptions{HomeDir: home, Env: env}, false); err != nil {
+			t.Fatalf("BackfillUserConfig(%s): %v", tc.profile, err)
+		}
+
+		loadedProj, err := config.Load(context.Background(), repoAuto, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil || loadedProj.Simplify.AutoSweep != tc.wantAutoSweep {
+			t.Errorf("backfilled project (%s): auto_sweep=%v err=%v, want %v", tc.profile, loadedProj.Simplify.AutoSweep, err, tc.wantAutoSweep)
+		}
+		loadedGlobal, err := config.Load(context.Background(), t.TempDir(), config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil || loadedGlobal.Simplify.AutoSweep != tc.wantAutoSweep {
+			t.Errorf("backfilled user config (%s): auto_sweep=%v err=%v, want %v", tc.profile, loadedGlobal.Simplify.AutoSweep, err, tc.wantAutoSweep)
+		}
+
+		repCleared := runDoctor(t, "after auto_sweep backfill "+tc.profile, repoAuto, "cache_auto_"+tc.profile)
+		assertNoConfigBackfill(t, "after auto_sweep backfill "+tc.profile, repCleared)
 	}
 }

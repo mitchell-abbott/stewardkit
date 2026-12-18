@@ -17,7 +17,6 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
-	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
@@ -40,10 +39,7 @@ func isPathBlocked(rel, gitPath string, matcher *gitutil.BlockedGlobMatcher) boo
 	if rel != "" && matcher.Match(rel) {
 		return true
 	}
-	if gitPath != "" && gitPath != rel && matcher.Match(gitPath) {
-		return true
-	}
-	return false
+	return gitPath != "" && gitPath != rel && matcher.Match(gitPath)
 }
 
 func untrackedEntriesFromPorcelain(entries []porcelainEntry, repoSubpath string, caseInsensitive bool) []preCommitPathEntry {
@@ -447,28 +443,11 @@ func runPreCommitChecks(
 	results := make([]checks.CheckResult, 0, 12)
 	results = append(results, doctor.CheckDiskSpaceWithOptions(repoRoot, cfg, nil, diskUsageFn))
 
-	if cfg.Mode == config.ModeProject {
-		sharedCfg, err := config.Load(ctx, repoRoot, config.LoadOptions{
-			DisableLocal: true,
-			DisableUser:  true,
-		})
-		if err != nil {
-			return nil, err
-		}
-		results = append(results, doctor.CheckRepoSync(ctx, repoRoot, sharedCfg))
-		if cfg.Bar.RequireTestsDocParity {
-			results = append(results, doctor.CheckTestsParity(ctx, repoRoot, cfg))
-		} else {
-			results = append(results, doctor.CheckDocReaders(ctx, repoRoot, cfg))
-		}
-	} else {
-		results = append(results, checks.CheckResult{
-			Name:   "repo_sync",
-			Status: checks.StatusPass,
-			Detail: fmt.Sprintf("skipped (global mode \u2014 no %s)", config.ConfigFilename),
-		})
-		results = append(results, doctor.CheckDocReaders(ctx, repoRoot, cfg))
+	syncDocChecks, err := checkbar.RunRepoSyncAndDocChecks(ctx, repoRoot, cfg, config.LoadOptions{})
+	if err != nil {
+		return nil, err
 	}
+	results = append(results, syncDocChecks...)
 
 	results = append(results, doctor.CheckGitHygiene(ctx, repoRoot, cfg))
 
@@ -477,24 +456,11 @@ func runPreCommitChecks(
 		b := effectiveBase
 		protBaseRef = &b
 	}
-	protCheck, specGenCheck, intentPropCheck, err := checkbar.CheckFoldedGitBarGates(ctx, repoRoot, cfg, allowProtected, protBaseRef)
+	barChecks, err := runFoldedBarGateChecks(ctx, repoRoot, cfg, allowProtected, protBaseRef)
 	if err != nil {
-		var cbErr *checkbar.CheckBarError
-		if errors.As(err, &cbErr) {
-			return nil, &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
-		}
-		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
+		return nil, err
 	}
-	specFreshCheck, err := checkbar.CheckRepoSpecialistsFreshGate(ctx, repoRoot, cfg)
-	if err != nil {
-		var cbErr *checkbar.CheckBarError
-		if errors.As(err, &cbErr) {
-			return nil, &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
-		}
-		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
-	}
-	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
-	results = append(results, protCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck)
+	results = append(results, barChecks...)
 
 	if dirty {
 		results = append(results, checks.CheckResult{
@@ -578,7 +544,7 @@ func loadPriorFindingsForPreCommit(
 		OpenFollowupCount:       listRes.OpenFollowupCount,
 		DroppedCount:            listRes.DroppedCount,
 		FollowupCheckinRequired: listRes.FollowupCheckinRequired,
-		MissingDropReasons:      redactStringSlice(listRes.MissingDropReasons),
+		MissingDropReasons:      prescreens.RedactStringSlice(listRes.MissingDropReasons),
 		Items:                   items,
 	}
 
@@ -635,90 +601,59 @@ func prioritizeTriageDomain(routing *skills.DiffSkillRouting) {
 	}
 }
 
-func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*SweepPrepReport, error) {
-	if opts.PrevSHA != nil {
-		return nil, &SweepPrepError{Msg: "cannot combine --pre-commit with --prev-sha"}
-	}
-	if opts.TestCmd != nil && !opts.RunTests {
-		return nil, &SweepPrepError{Msg: "--test-cmd requires --run-tests"}
-	}
-	testTimeout := defaultTestTimeoutSec
-	if opts.TestTimeout != nil {
-		testTimeout = *opts.TestTimeout
-	}
-	if testTimeout <= 0 {
-		return nil, &SweepPrepError{Msg: "test_timeout must be a positive integer"}
-	}
+type preCommitGitState struct {
+	hasHead          bool
+	headSHA          string
+	baseSHA          string
+	branch           string
+	mergeBase        *string
+	porcelainEntries []porcelainEntry
+	dirtyFiles       []string
+	dirty            bool
+}
 
-	autoRefs := opts.AutoRefs == nil || *opts.AutoRefs
-	includeSkills := opts.IncludeSkills == nil || *opts.IncludeSkills
-	includePrescreens := opts.IncludePrescreens == nil || *opts.IncludePrescreens
+type preCommitFileSet struct {
+	reviewableFiles      []ChangedFile
+	exemptFiles          []ChangedFile
+	blockedFiles         []string
+	excludedGitPaths     []string
+	hasTrackedReviewable bool
+	stagedDiffGitPaths   []string
+	untrackedReviewable  []preCommitPathEntry
+}
 
-	resolvedHome, err := resolveOptionalHomeDir(opts.HomeDir)
-	if err != nil {
-		return nil, err
-	}
-	skillsHome := resolvedHome
-	if opts.SkillsHome != "" {
-		skillsHome, err = resolveOptionalHomeDir(opts.SkillsHome)
-		if err != nil {
-			return nil, err
-		}
-	}
+type preCommitDiffBundle struct {
+	rawDiffStat    string
+	rawDiffText    string
+	zeroChangeExit bool
+}
 
-	expandedRepo, err := config.ExpandUser(repoRoot)
-	if err != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	rootPre, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	info, statErr := os.Stat(rootPre)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, &SweepPrepError{Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot), Err: statErr}
-		}
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr), Err: statErr}
-	}
-	if !info.IsDir() {
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("repository path is not a directory: %s", rootPre)}
-	}
+type preCommitAuditResult struct {
+	reviewablePaths          []string
+	securityAuditEnabled     bool
+	performanceAuditEnabled  bool
+	securityTriggers         []skills.SecurityTrigger
+	securityAuditRequired    bool
+	performanceTriggers      []skills.PerformanceTrigger
+	performanceAuditRequired bool
+	performanceDomains       []string
+	prescreenFindings        []prescreens.PrescreenFinding
+	checkList                []checks.CheckResult
+	ok                       bool
+	redactedDiffStat         string
+	redactedDiffText         string
+	diffBytes                int
+}
 
-	resolvedCfg, err := config.ResolveWithSources(ctx, rootPre, config.LoadOptions{
-		HomeDir: resolvedHome,
-	})
-	if err != nil {
-		return nil, err
-	}
-	cfg := resolvedCfg.Config
-	if cfg.Mode == config.ModeExcluded {
-		return nil, &SweepPrepError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-
-	root, gitToplevel, repoSubpath, scope, err := resolveRepoAndGitRoot(ctx, rootPre)
-	if err != nil {
-		return nil, err
-	}
-	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
-
-	rawBase := cfg.Git.DefaultBranch
-	if opts.BaseRef != nil {
-		rawBase = *opts.BaseRef
-	}
-	effectiveBase, err := validateBaseRef(rawBase, "base ref")
-	if err != nil {
-		return nil, err
-	}
-
+func resolvePreCommitGitState(
+	ctx context.Context,
+	gitToplevel string,
+	scope string,
+	repoSubpath string,
+	caseInsensitive bool,
+	effectiveBase string,
+	explicitBaseRef bool,
+) (preCommitGitState, error) {
 	hasHead := false
 	headSHA := ""
 	headRes, headErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
@@ -738,8 +673,8 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 			baseSHA = candidate
 		}
 	}
-	if baseSHA == "" && opts.BaseRef != nil {
-		return nil, &SweepPrepError{
+	if baseSHA == "" && explicitBaseRef {
+		return preCommitGitState{}, &SweepPrepError{
 			Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", checkbar.PythonReprString(effectiveBase)),
 			Err: baseErr,
 		}
@@ -766,28 +701,39 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		}
 	}
 
-	statusRes, statusErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"status",
-		"--porcelain=v1",
-		"-z",
-		"--untracked-files=all",
-		"--",
-		scope,
-	)
+	statusOut, statusErr := runSweepPorcelainStatusZ(ctx, gitToplevel, scope, "all")
 	if statusErr != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
-			Err: statusErr,
-		}
+		return preCommitGitState{}, statusErr
 	}
-	porcelainEntries := parsePorcelainEntries(statusRes.Stdout)
+	porcelainEntries := parsePorcelainEntries(statusOut)
 	dirtyFiles := dirtyFilesFromPorcelain(porcelainEntries, repoSubpath, caseInsensitive)
-	dirty := len(dirtyFiles) > 0
 
-	var checkList []checks.CheckResult
+	return preCommitGitState{
+		hasHead:          hasHead,
+		headSHA:          headSHA,
+		baseSHA:          baseSHA,
+		branch:           branch,
+		mergeBase:        mergeBase,
+		porcelainEntries: porcelainEntries,
+		dirtyFiles:       dirtyFiles,
+		dirty:            len(dirtyFiles) > 0,
+	}, nil
+}
+
+func runPreCommitChecksPhase(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	resolvedHome string,
+	gitState preCommitGitState,
+	effectiveBase string,
+	opts SweepOptions,
+	testTimeout int,
+) ([]checks.CheckResult, *PreCommitPriorFindings, string, *TestRunResult, error) {
+	var (
+		checkList []checks.CheckResult
+		err       error
+	)
 	if opts.SkipChecks {
 		checkList = []checks.CheckResult{}
 	} else {
@@ -795,20 +741,20 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 			ctx,
 			root,
 			cfg,
-			branch,
+			gitState.branch,
 			effectiveBase,
-			baseSHA != "",
-			dirty,
-			dirtyFiles,
+			gitState.baseSHA != "",
+			gitState.dirty,
+			gitState.dirtyFiles,
 			opts.AllowProtected,
 			opts.DiskUsageFn,
 		)
 		if err != nil {
-			return nil, err
+			return nil, nil, "", nil, err
 		}
 	}
 
-	priorFindings, priorFindingsErrNote, priorCheck := loadPriorFindingsForPreCommit(ctx, root, resolvedHome, branch)
+	priorFindings, priorFindingsErrNote, priorCheck := loadPriorFindingsForPreCommit(ctx, root, resolvedHome, gitState.branch)
 	if !opts.SkipChecks || priorCheck.Status == checks.StatusFail {
 		checkList = append(checkList, priorCheck)
 	}
@@ -818,19 +764,24 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		var testCheck checks.CheckResult
 		testResult, testCheck, err = runOptInTests(ctx, root, cfg, opts.TestCmd, testTimeout)
 		if err != nil {
-			return nil, err
+			return nil, nil, "", nil, err
 		}
 		checkList = append(checkList, testCheck)
 	}
 
-	// Enforce zero exemptions in Global Mode; honor bar.exempt_review_files in Project Mode.
-	var exemptPatterns []string
-	if cfg.Mode == config.ModeProject {
-		exemptPatterns = prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
-	}
-	blockedGlobs := cfg.Git.BlockedStagedGlobs
-	blockedMatcher := gitutil.CompileBlockedStagedGlobs(blockedGlobs)
+	return checkList, priorFindings, priorFindingsErrNote, testResult, nil
+}
 
+func collectPreCommitChangedFiles(
+	ctx context.Context,
+	gitToplevel string,
+	scope string,
+	repoSubpath string,
+	exemptPatterns []string,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
+	caseInsensitive bool,
+	gitState preCommitGitState,
+) (preCommitFileSet, error) {
 	// 1. Collect tracked uncommitted changes (HEAD -> working tree, or --cached on unborn HEAD).
 	trackedNSArgs := []string{
 		"-c", "core.quotepath=false",
@@ -841,7 +792,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		"--name-status",
 		"-z",
 	}
-	if hasHead {
+	if gitState.hasHead {
 		trackedNSArgs = append(trackedNSArgs, "HEAD")
 	} else {
 		trackedNSArgs = append(trackedNSArgs, "--cached")
@@ -849,7 +800,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	trackedNSArgs = append(trackedNSArgs, "--", scope)
 	nsRes, nsErr := gitutil.RunGit(ctx, gitToplevel, trackedNSArgs...)
 	if nsErr != nil {
-		return nil, &SweepPrepError{
+		return preCommitFileSet{}, &SweepPrepError{
 			Msg: fmt.Sprintf("unable to list uncommitted changed files: %s", prescreens.FormatGitErrDetail(nsErr, nsRes.Stderr)),
 			Err: nsErr,
 		}
@@ -871,7 +822,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	// Check for staged-only changes reverted in working tree (index != HEAD, worktree == HEAD)
 	// and partially staged divergent entries (MM/AM/RM/CM/MD where index != worktree).
 	var stagedDiffGitPaths []string
-	if hasHead {
+	if gitState.hasHead {
 		cachedNSRes, cachedNSErr := gitutil.RunGit(
 			ctx,
 			gitToplevel,
@@ -888,7 +839,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 			scope,
 		)
 		if cachedNSErr != nil {
-			return nil, &SweepPrepError{
+			return preCommitFileSet{}, &SweepPrepError{
 				Msg: fmt.Sprintf("unable to list staged uncommitted changed files: %s", prescreens.FormatGitErrDetail(cachedNSErr, cachedNSRes.Stderr)),
 				Err: cachedNSErr,
 			}
@@ -902,7 +853,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 				caseInsensitive,
 			)
 			divergentGit := divergentGitPathsFromPorcelain(
-				porcelainEntries,
+				gitState.porcelainEntries,
 				repoSubpath,
 				blockedMatcher,
 				caseInsensitive,
@@ -944,7 +895,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	}
 
 	// 2. Collect untracked files and classify into blocked / exempt / reviewable.
-	untrackedAll := untrackedEntriesFromPorcelain(porcelainEntries, repoSubpath, caseInsensitive)
+	untrackedAll := untrackedEntriesFromPorcelain(gitState.porcelainEntries, repoSubpath, caseInsensitive)
 	untrackedReviewable := make([]preCommitPathEntry, 0, len(untrackedAll))
 	for _, item := range untrackedAll {
 		if isPathBlocked(item.rel, item.gitPath, blockedMatcher) {
@@ -973,225 +924,239 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	}
 	sort.Strings(blockedFiles)
 
-	// 3. Assemble raw uncommitted diff stat + unified diff (tracked + synthetic untracked).
-	var (
-		rawDiffStat    string
-		rawDiffText    string
-		zeroChangeExit bool
-	)
-	if len(reviewableFiles) == 0 {
-		zeroChangeExit = true
-	} else {
-		var statParts []string
-		var diffBuilder strings.Builder
+	return preCommitFileSet{
+		reviewableFiles:      reviewableFiles,
+		exemptFiles:          exemptFiles,
+		blockedFiles:         blockedFiles,
+		excludedGitPaths:     excludedGitPaths,
+		hasTrackedReviewable: hasTrackedReviewable,
+		stagedDiffGitPaths:   stagedDiffGitPaths,
+		untrackedReviewable:  untrackedReviewable,
+	}, nil
+}
 
-		if hasTrackedReviewable {
-			pathspecs := make([]string, 0, 2+len(excludedGitPaths))
-			pathspecs = append(pathspecs, "--", scope)
-			for _, p := range excludedGitPaths {
-				pathspecs = append(pathspecs, ":(exclude,literal)"+p)
-			}
+func appendPreCommitDiffText(diffBuilder *strings.Builder, header, body string) {
+	if body == "" {
+		return
+	}
+	if diffBuilder.Len() > 0 && !strings.HasSuffix(diffBuilder.String(), "\n") {
+		diffBuilder.WriteByte('\n')
+	}
+	if header != "" {
+		diffBuilder.WriteString(header)
+	}
+	diffBuilder.WriteString(body)
+}
 
-			statArgs := []string{
-				"-c", "core.quotepath=false",
-				"diff",
-				"--no-ext-diff",
-				"--no-textconv",
-				"--no-color",
-				"--stat",
-			}
-			if hasHead {
-				statArgs = append(statArgs, "HEAD")
-			} else {
-				statArgs = append(statArgs, "--cached")
-			}
-			statArgs = append(statArgs, pathspecs...)
-			statRes, statErr := gitutil.RunGit(ctx, gitToplevel, statArgs...)
-			if statErr != nil {
-				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate pre-commit diff stat: %s", prescreens.FormatGitErrDetail(statErr, statRes.Stderr)),
-					Err: statErr,
-				}
-			}
-			if trimmed := strings.TrimRight(statRes.Stdout, "\r\n"); trimmed != "" {
-				statParts = append(statParts, trimmed)
-			}
-
-			diffArgs := []string{
-				"-c", "core.quotepath=false",
-				"diff",
-				"--no-ext-diff",
-				"--no-textconv",
-				"--no-color",
-				"--src-prefix=a/",
-				"--dst-prefix=b/",
-			}
-			if hasHead {
-				diffArgs = append(diffArgs, "HEAD")
-			} else {
-				diffArgs = append(diffArgs, "--cached")
-			}
-			diffArgs = append(diffArgs, pathspecs...)
-			diffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, diffArgs...)
-			if diffErr != nil {
-				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate pre-commit diff: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
-					Err: diffErr,
-				}
-			}
-			if diffRes.Stdout != "" {
-				diffBuilder.WriteString(diffRes.Stdout)
-			}
-
-			// On unborn HEAD, also include unstaged edits on top of staged files.
-			if !hasHead {
-				divergent := divergentEntriesFromPorcelain(porcelainEntries, repoSubpath, exemptPatterns, blockedMatcher, caseInsensitive)
-				if len(divergent) > 0 {
-					divStatArgs := []string{
-						"-c", "core.quotepath=false",
-						"diff",
-						"--no-ext-diff",
-						"--no-textconv",
-						"--no-color",
-						"--stat",
-						"--",
-					}
-					divArgs := []string{
-						"-c", "core.quotepath=false",
-						"diff",
-						"--no-ext-diff",
-						"--no-textconv",
-						"--no-color",
-						"--src-prefix=a/",
-						"--dst-prefix=b/",
-						"--",
-					}
-					for _, d := range divergent {
-						divStatArgs = append(divStatArgs, ":(literal)"+d.gitPath)
-						divArgs = append(divArgs, ":(literal)"+d.gitPath)
-					}
-					divStatRes, divStatErr := gitutil.RunGit(ctx, gitToplevel, divStatArgs...)
-					if divStatErr != nil {
-						return nil, &SweepPrepError{
-							Msg: fmt.Sprintf("unable to generate pre-commit unstaged diff stat on unborn HEAD: %s", prescreens.FormatGitErrDetail(divStatErr, divStatRes.Stderr)),
-							Err: divStatErr,
-						}
-					}
-					if trimmed := strings.TrimRight(divStatRes.Stdout, "\r\n"); trimmed != "" {
-						statParts = append(statParts, "# Unstaged Working-Tree Diff (index -> worktree)\n"+trimmed)
-					}
-					divRes, divErr := gitutil.RunGit(ctx, gitToplevel, divArgs...)
-					if divErr != nil {
-						return nil, &SweepPrepError{
-							Msg: fmt.Sprintf("unable to generate pre-commit unstaged diff on unborn HEAD: %s", prescreens.FormatGitErrDetail(divErr, divRes.Stderr)),
-							Err: divErr,
-						}
-					}
-					if divRes.Stdout != "" {
-						if diffBuilder.Len() > 0 && !strings.HasSuffix(diffBuilder.String(), "\n") {
-							diffBuilder.WriteByte('\n')
-						}
-						diffBuilder.WriteString(divRes.Stdout)
-					}
-				}
-			}
-		}
-
-		if len(stagedDiffGitPaths) > 0 {
-			stStatArgs := []string{
-				"-c", "core.quotepath=false",
-				"diff",
-				"--cached",
-				"--no-ext-diff",
-				"--no-textconv",
-				"--no-color",
-				"--stat",
-				"HEAD",
-				"--",
-			}
-			stDiffArgs := []string{
-				"-c", "core.quotepath=false",
-				"diff",
-				"--cached",
-				"--no-ext-diff",
-				"--no-textconv",
-				"--no-color",
-				"--src-prefix=a/",
-				"--dst-prefix=b/",
-				"HEAD",
-				"--",
-			}
-			for _, gp := range stagedDiffGitPaths {
-				stStatArgs = append(stStatArgs, ":(literal)"+gp)
-				stDiffArgs = append(stDiffArgs, ":(literal)"+gp)
-			}
-			stStatRes, stStatErr := gitutil.RunGit(ctx, gitToplevel, stStatArgs...)
-			if stStatErr != nil {
-				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate staged pre-commit diff stat: %s", prescreens.FormatGitErrDetail(stStatErr, stStatRes.Stderr)),
-					Err: stStatErr,
-				}
-			}
-			if trimmed := strings.TrimRight(stStatRes.Stdout, "\r\n"); trimmed != "" {
-				statParts = append(statParts, "# Staged Index Diff (HEAD -> index)\n"+trimmed)
-			}
-			stDiffRes, stDiffErr := gitutil.RunGit(ctx, gitToplevel, stDiffArgs...)
-			if stDiffErr != nil {
-				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate staged pre-commit diff: %s", prescreens.FormatGitErrDetail(stDiffErr, stDiffRes.Stderr)),
-					Err: stDiffErr,
-				}
-			}
-			if stDiffRes.Stdout != "" {
-				if diffBuilder.Len() > 0 && !strings.HasSuffix(diffBuilder.String(), "\n") {
-					diffBuilder.WriteByte('\n')
-				}
-				diffBuilder.WriteString("# Staged Index Diff (HEAD -> index)\n")
-				diffBuilder.WriteString(stDiffRes.Stdout)
-			}
-		}
-
-		if len(untrackedReviewable) > 0 {
-			untrackedStatLines, untrackedDiff := synthesizePreCommitUntrackedDiff(root, untrackedReviewable)
-			if len(untrackedStatLines) > 0 {
-				statParts = append(statParts, strings.Join(untrackedStatLines, "\n"))
-			}
-			if untrackedDiff != "" {
-				if diffBuilder.Len() > 0 && !strings.HasSuffix(diffBuilder.String(), "\n") {
-					diffBuilder.WriteByte('\n')
-				}
-				diffBuilder.WriteString(untrackedDiff)
-			}
-		}
-
-		rawDiffStat = strings.Join(statParts, "\n")
-		rawDiffText = diffBuilder.String()
+func assemblePreCommitDiff(
+	ctx context.Context,
+	root string,
+	gitToplevel string,
+	scope string,
+	repoSubpath string,
+	exemptPatterns []string,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
+	caseInsensitive bool,
+	gitState preCommitGitState,
+	files preCommitFileSet,
+) (preCommitDiffBundle, error) {
+	if len(files.reviewableFiles) == 0 {
+		return preCommitDiffBundle{zeroChangeExit: true}, nil
 	}
 
-	reviewablePaths := make([]string, 0, len(reviewableFiles))
-	seenReviewable := make(map[string]bool)
-	for _, cf := range reviewableFiles {
-		if cf.Path != "" && !seenReviewable[cf.Path] {
-			seenReviewable[cf.Path] = true
-			reviewablePaths = append(reviewablePaths, cf.Path)
+	var statParts []string
+	var diffBuilder strings.Builder
+
+	if files.hasTrackedReviewable {
+		pathspecs := make([]string, 0, 2+len(files.excludedGitPaths))
+		pathspecs = append(pathspecs, "--", scope)
+		for _, p := range files.excludedGitPaths {
+			pathspecs = append(pathspecs, ":(exclude,literal)"+p)
 		}
-		if cf.OldPath != nil && *cf.OldPath != "" &&
-			!prescreens.IsPathExempt(*cf.OldPath, exemptPatterns) &&
-			!seenReviewable[*cf.OldPath] {
-			seenReviewable[*cf.OldPath] = true
-			reviewablePaths = append(reviewablePaths, *cf.OldPath)
+
+		statArgs := []string{
+			"-c", "core.quotepath=false",
+			"diff",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-color",
+			"--stat",
+		}
+		diffArgs := []string{
+			"-c", "core.quotepath=false",
+			"diff",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-color",
+			"--src-prefix=a/",
+			"--dst-prefix=b/",
+		}
+		if gitState.hasHead {
+			statArgs = append(statArgs, "HEAD")
+			diffArgs = append(diffArgs, "HEAD")
+		} else {
+			statArgs = append(statArgs, "--cached")
+			diffArgs = append(diffArgs, "--cached")
+		}
+		statArgs = append(statArgs, pathspecs...)
+		diffArgs = append(diffArgs, pathspecs...)
+
+		statRes, statErr := gitutil.RunGit(ctx, gitToplevel, statArgs...)
+		if statErr != nil {
+			return preCommitDiffBundle{}, &SweepPrepError{
+				Msg: fmt.Sprintf("unable to generate pre-commit diff stat: %s", prescreens.FormatGitErrDetail(statErr, statRes.Stderr)),
+				Err: statErr,
+			}
+		}
+		if trimmed := strings.TrimRight(statRes.Stdout, "\r\n"); trimmed != "" {
+			statParts = append(statParts, trimmed)
+		}
+
+		diffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, diffArgs...)
+		if diffErr != nil {
+			return preCommitDiffBundle{}, &SweepPrepError{
+				Msg: fmt.Sprintf("unable to generate pre-commit diff: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
+				Err: diffErr,
+			}
+		}
+		if diffRes.Stdout != "" {
+			diffBuilder.WriteString(diffRes.Stdout)
+		}
+
+		// On unborn HEAD, also include unstaged edits on top of staged files.
+		if !gitState.hasHead {
+			divergent := divergentEntriesFromPorcelain(gitState.porcelainEntries, repoSubpath, exemptPatterns, blockedMatcher, caseInsensitive)
+			if len(divergent) > 0 {
+				divStatArgs := []string{
+					"-c", "core.quotepath=false",
+					"diff",
+					"--no-ext-diff",
+					"--no-textconv",
+					"--no-color",
+					"--stat",
+					"--",
+				}
+				divArgs := []string{
+					"-c", "core.quotepath=false",
+					"diff",
+					"--no-ext-diff",
+					"--no-textconv",
+					"--no-color",
+					"--src-prefix=a/",
+					"--dst-prefix=b/",
+					"--",
+				}
+				for _, d := range divergent {
+					divStatArgs = append(divStatArgs, ":(literal)"+d.gitPath)
+					divArgs = append(divArgs, ":(literal)"+d.gitPath)
+				}
+				divStatRes, divStatErr := gitutil.RunGit(ctx, gitToplevel, divStatArgs...)
+				if divStatErr != nil {
+					return preCommitDiffBundle{}, &SweepPrepError{
+						Msg: fmt.Sprintf("unable to generate pre-commit unstaged diff stat on unborn HEAD: %s", prescreens.FormatGitErrDetail(divStatErr, divStatRes.Stderr)),
+						Err: divStatErr,
+					}
+				}
+				if trimmed := strings.TrimRight(divStatRes.Stdout, "\r\n"); trimmed != "" {
+					statParts = append(statParts, "# Unstaged Working-Tree Diff (index -> worktree)\n"+trimmed)
+				}
+				divRes, divErr := gitutil.RunGit(ctx, gitToplevel, divArgs...)
+				if divErr != nil {
+					return preCommitDiffBundle{}, &SweepPrepError{
+						Msg: fmt.Sprintf("unable to generate pre-commit unstaged diff on unborn HEAD: %s", prescreens.FormatGitErrDetail(divErr, divRes.Stderr)),
+						Err: divErr,
+					}
+				}
+				appendPreCommitDiffText(&diffBuilder, "", divRes.Stdout)
+			}
 		}
 	}
+
+	if len(files.stagedDiffGitPaths) > 0 {
+		stStatArgs := []string{
+			"-c", "core.quotepath=false",
+			"diff",
+			"--cached",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-color",
+			"--stat",
+			"HEAD",
+			"--",
+		}
+		stDiffArgs := []string{
+			"-c", "core.quotepath=false",
+			"diff",
+			"--cached",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-color",
+			"--src-prefix=a/",
+			"--dst-prefix=b/",
+			"HEAD",
+			"--",
+		}
+		for _, gp := range files.stagedDiffGitPaths {
+			stStatArgs = append(stStatArgs, ":(literal)"+gp)
+			stDiffArgs = append(stDiffArgs, ":(literal)"+gp)
+		}
+		stStatRes, stStatErr := gitutil.RunGit(ctx, gitToplevel, stStatArgs...)
+		if stStatErr != nil {
+			return preCommitDiffBundle{}, &SweepPrepError{
+				Msg: fmt.Sprintf("unable to generate staged pre-commit diff stat: %s", prescreens.FormatGitErrDetail(stStatErr, stStatRes.Stderr)),
+				Err: stStatErr,
+			}
+		}
+		if trimmed := strings.TrimRight(stStatRes.Stdout, "\r\n"); trimmed != "" {
+			statParts = append(statParts, "# Staged Index Diff (HEAD -> index)\n"+trimmed)
+		}
+		stDiffRes, stDiffErr := gitutil.RunGit(ctx, gitToplevel, stDiffArgs...)
+		if stDiffErr != nil {
+			return preCommitDiffBundle{}, &SweepPrepError{
+				Msg: fmt.Sprintf("unable to generate staged pre-commit diff: %s", prescreens.FormatGitErrDetail(stDiffErr, stDiffRes.Stderr)),
+				Err: stDiffErr,
+			}
+		}
+		appendPreCommitDiffText(&diffBuilder, "# Staged Index Diff (HEAD -> index)\n", stDiffRes.Stdout)
+	}
+
+	if len(files.untrackedReviewable) > 0 {
+		untrackedStatLines, untrackedDiff := synthesizePreCommitUntrackedDiff(root, files.untrackedReviewable)
+		if len(untrackedStatLines) > 0 {
+			statParts = append(statParts, strings.Join(untrackedStatLines, "\n"))
+		}
+		appendPreCommitDiffText(&diffBuilder, "", untrackedDiff)
+	}
+
+	return preCommitDiffBundle{
+		rawDiffStat: strings.Join(statParts, "\n"),
+		rawDiffText: diffBuilder.String(),
+	}, nil
+}
+
+func runPreCommitPrescreensAndRedaction(
+	root string,
+	cfg *config.Config,
+	repoSubpath string,
+	caseInsensitive bool,
+	exemptPatterns []string,
+	files preCommitFileSet,
+	diffBundle preCommitDiffBundle,
+	checkList []checks.CheckResult,
+	opts SweepOptions,
+	includePrescreens bool,
+) preCommitAuditResult {
+	reviewablePaths := collectReviewablePaths(files.reviewableFiles, exemptPatterns)
 
 	securityAuditEnabled := cfg.Bar.SecurityAudit
 	performanceAuditEnabled := cfg.Bar.PerformanceAudit
 
 	securityTriggers := []skills.SecurityTrigger{}
 	surfacePerfTriggers := []skills.PerformanceTrigger{}
-	if len(reviewableFiles) > 0 && (securityAuditEnabled || performanceAuditEnabled) {
+	if len(files.reviewableFiles) > 0 && (securityAuditEnabled || performanceAuditEnabled) {
 		securityTriggers, surfacePerfTriggers = skills.DetectAuditSurfaces(
 			reviewablePaths,
-			rawDiffText,
+			diffBundle.rawDiffText,
 			skills.AuditSurfaceOptions{
 				RepoSubpath:        repoSubpath,
 				IncludeSecurity:    securityAuditEnabled,
@@ -1204,59 +1169,178 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	// Run static pre-screens on the unredacted diff so secret_scan catches secrets.
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	perfPrescreenFindings := []prescreens.PrescreenFinding{}
-	if !opts.SkipChecks && includePrescreens && !zeroChangeExit {
-		psReport := runSweepPrescreens(root, rawDiffText, reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg)
+	if !opts.SkipChecks && includePrescreens && !diffBundle.zeroChangeExit {
+		psReport := runSweepPrescreens(root, diffBundle.rawDiffText, files.reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg)
 		prescreenFindings = psReport.Findings
 		perfPrescreenFindings = psReport.PerfFindings
 		checkList = append(checkList, psReport.Checks...)
 	}
 
 	ok := !checks.HasFailures(checkList)
-
-	performanceTriggers := []skills.PerformanceTrigger{}
-	if performanceAuditEnabled && len(reviewableFiles) > 0 {
-		var prescreenPerfTriggers []skills.PerformanceTrigger
-		if len(perfPrescreenFindings) > 0 {
-			perfByPath := make(map[string][]string)
-			for _, pf := range perfPrescreenFindings {
-				loc := pf.Path
-				if pf.Line != nil {
-					loc = fmt.Sprintf("%s:%d", pf.Path, *pf.Line)
-				}
-				reason := fmt.Sprintf("perf_prescreen [%s] at %s: %s", pf.RuleID, loc, pf.Summary)
-				bucket := perfByPath[pf.Path]
-				if !containsString(bucket, reason) {
-					perfByPath[pf.Path] = append(bucket, reason)
-				}
-			}
-			paths := make([]string, 0, len(perfByPath))
-			for p := range perfByPath {
-				paths = append(paths, p)
-			}
-			sort.Strings(paths)
-			for _, p := range paths {
-				prescreenPerfTriggers = append(prescreenPerfTriggers, skills.PerformanceTrigger{
-					Category: "perf_prescreen",
-					Path:     p,
-					Reasons:  perfByPath[p],
-				})
-			}
-		}
-		performanceTriggers = mergePerformanceTriggers(surfacePerfTriggers, prescreenPerfTriggers)
-	}
-	performanceAuditRequired := len(performanceTriggers) > 0
-
-	performanceDomains := []string{}
-	if performanceAuditRequired {
-		for _, fd := range perfspecs.ResolvePerfFocusDomains(toPerfTriggerInputs(performanceTriggers)) {
-			performanceDomains = append(performanceDomains, fd[0])
-		}
-	}
+	performanceTriggers, performanceAuditRequired, performanceDomains := resolvePerformanceTriggersAndDomains(
+		performanceAuditEnabled,
+		len(files.reviewableFiles) > 0,
+		surfacePerfTriggers,
+		perfPrescreenFindings,
+	)
 
 	// Unconditionally redact matched secrets across stat and diff before symbol extraction & rendering.
-	redactedDiffStat := prescreens.RedactSecretsInText(rawDiffStat)
-	redactedDiffText := prescreens.RedactSecretsInText(rawDiffText)
-	diffBytes := len(redactedDiffText)
+	redactedDiffStat := prescreens.RedactSecretsInText(diffBundle.rawDiffStat)
+	redactedDiffText := prescreens.RedactSecretsInText(diffBundle.rawDiffText)
+
+	return preCommitAuditResult{
+		reviewablePaths:          reviewablePaths,
+		securityAuditEnabled:     securityAuditEnabled,
+		performanceAuditEnabled:  performanceAuditEnabled,
+		securityTriggers:         securityTriggers,
+		securityAuditRequired:    securityAuditRequired,
+		performanceTriggers:      performanceTriggers,
+		performanceAuditRequired: performanceAuditRequired,
+		performanceDomains:       performanceDomains,
+		prescreenFindings:        prescreenFindings,
+		checkList:                checkList,
+		ok:                       ok,
+		redactedDiffStat:         redactedDiffStat,
+		redactedDiffText:         redactedDiffText,
+		diffBytes:                len(redactedDiffText),
+	}
+}
+
+func routePreCommitSpecialists(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	skillsHome string,
+	effectiveBase string,
+	audit preCommitAuditResult,
+	opts SweepOptions,
+) (*skills.DiffSkillRouting, *skills.RepoContextPacket, error) {
+	liveCtx, ctxErr := skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
+	if ctxErr != nil {
+		return nil, nil, ctxErr
+	}
+	inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
+		RepoRoot:       root,
+		HomeDir:        skillsHome,
+		IncludeManaged: false,
+	})
+	if serr != nil {
+		return nil, nil, serr
+	}
+	secFiles := uniqueSecurityTriggerPaths(audit.securityTriggers)
+	perfFiles := sortedUniquePerfTriggerPaths(audit.performanceTriggers)
+	routing, merr := skills.MatchSkillsFromPaths(audit.reviewablePaths, inventory, skills.MatchFromPathsOptions{
+		SecuritySensitive:    audit.securityAuditRequired,
+		SecurityFiles:        secFiles,
+		PerformanceSensitive: audit.performanceAuditRequired,
+		PerformanceFiles:     perfFiles,
+		IncludeCodeReview:    skills.Bool(true),
+		IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
+		IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
+		Limit:                3,
+		BaseRef:              skills.String(effectiveBase),
+		RepoRoot:             root,
+		Config:               cfg,
+		ContextPacket:        liveCtx,
+		CacheDirOverride:     opts.CacheDirOverride,
+		Now:                  opts.Now,
+		HomeDir:              skillsHome,
+	})
+	if merr != nil {
+		return nil, nil, merr
+	}
+	prioritizeTriageDomain(&routing)
+	return &routing, liveCtx, nil
+}
+
+func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*SweepPrepReport, error) {
+	if opts.PrevSHA != nil {
+		return nil, &SweepPrepError{Msg: "cannot combine --pre-commit with --prev-sha"}
+	}
+	if opts.TestCmd != nil && !opts.RunTests {
+		return nil, &SweepPrepError{Msg: "--test-cmd requires --run-tests"}
+	}
+	testTimeout := defaultTestTimeoutSec
+	if opts.TestTimeout != nil {
+		testTimeout = *opts.TestTimeout
+	}
+	if testTimeout <= 0 {
+		return nil, &SweepPrepError{Msg: "test_timeout must be a positive integer"}
+	}
+
+	autoRefs := opts.AutoRefs == nil || *opts.AutoRefs
+	includeSkills := opts.IncludeSkills == nil || *opts.IncludeSkills
+	includePrescreens := opts.IncludePrescreens == nil || *opts.IncludePrescreens
+
+	resolvedHome, skillsHome, err := resolveSweepHomeDirs(opts.HomeDir, opts.SkillsHome)
+	if err != nil {
+		return nil, err
+	}
+
+	rootPre, err := resolveSweepRepoRoot(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	cfg, err := loadSweepConfig(ctx, rootPre, resolvedHome)
+	if err != nil {
+		return nil, err
+	}
+
+	root, gitToplevel, repoSubpath, scope, err := resolveRepoAndGitRoot(ctx, rootPre)
+	if err != nil {
+		return nil, err
+	}
+	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
+
+	rawBase := cfg.Git.DefaultBranch
+	if opts.BaseRef != nil {
+		rawBase = *opts.BaseRef
+	}
+	effectiveBase, err := validateBaseRef(rawBase, "base ref")
+	if err != nil {
+		return nil, err
+	}
+
+	gitState, err := resolvePreCommitGitState(ctx, gitToplevel, scope, repoSubpath, caseInsensitive, effectiveBase, opts.BaseRef != nil)
+	if err != nil {
+		return nil, err
+	}
+
+	checkList, priorFindings, priorFindingsErrNote, testResult, err := runPreCommitChecksPhase(
+		ctx,
+		root,
+		cfg,
+		resolvedHome,
+		gitState,
+		effectiveBase,
+		opts,
+		testTimeout,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// Enforce zero exemptions in Global Mode; honor bar.exempt_review_files in Project Mode.
+	var exemptPatterns []string
+	if cfg.Mode == config.ModeProject {
+		exemptPatterns = prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
+	}
+	blockedMatcher := gitutil.CompileBlockedStagedGlobs(cfg.Git.BlockedStagedGlobs)
+
+	files, err := collectPreCommitChangedFiles(ctx, gitToplevel, scope, repoSubpath, exemptPatterns, blockedMatcher, caseInsensitive, gitState)
+	if err != nil {
+		return nil, err
+	}
+
+	diffBundle, err := assemblePreCommitDiff(ctx, root, gitToplevel, scope, repoSubpath, exemptPatterns, blockedMatcher, caseInsensitive, gitState, files)
+	if err != nil {
+		return nil, err
+	}
+
+	audit := runPreCommitPrescreensAndRedaction(root, cfg, repoSubpath, caseInsensitive, exemptPatterns, files, diffBundle, checkList, opts, includePrescreens)
+	diffBundle.rawDiffStat = ""
+	diffBundle.rawDiffText = ""
 
 	// Collect bounded working-tree interaction refs (skipping blocked globs and redacting secrets).
 	interactionRefs, err := collectInteractionRefsWithFilter(
@@ -1268,7 +1352,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		exemptPatterns,
 		blockedMatcher,
 		caseInsensitive,
-		redactedDiffText,
+		audit.redactedDiffText,
 		opts.GrepPatterns,
 		autoRefs,
 	)
@@ -1280,75 +1364,42 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		specialistRouting *skills.DiffSkillRouting
 		liveCtx           *skills.RepoContextPacket
 	)
-	if includeSkills && !zeroChangeExit {
-		var ctxErr error
-		liveCtx, ctxErr = skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
-		if ctxErr != nil {
-			return nil, ctxErr
+	if includeSkills && !diffBundle.zeroChangeExit {
+		specialistRouting, liveCtx, err = routePreCommitSpecialists(ctx, root, cfg, skillsHome, effectiveBase, audit, opts)
+		if err != nil {
+			return nil, err
 		}
-		inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
-			RepoRoot:       root,
-			HomeDir:        skillsHome,
-			IncludeManaged: false,
-		})
-		if serr != nil {
-			return nil, serr
-		}
-		secFiles := uniqueSecurityTriggerPaths(securityTriggers)
-		perfFiles := sortedUniquePerfTriggerPaths(performanceTriggers)
-		routing, merr := skills.MatchSkillsFromPaths(reviewablePaths, inventory, skills.MatchFromPathsOptions{
-			SecuritySensitive:    securityAuditRequired,
-			SecurityFiles:        secFiles,
-			PerformanceSensitive: performanceAuditRequired,
-			PerformanceFiles:     perfFiles,
-			IncludeCodeReview:    skills.Bool(true),
-			IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
-			IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
-			Limit:                3,
-			BaseRef:              skills.String(effectiveBase),
-			RepoRoot:             root,
-			Config:               cfg,
-			ContextPacket:        liveCtx,
-			CacheDirOverride:     opts.CacheDirOverride,
-			Now:                  opts.Now,
-			HomeDir:              skillsHome,
-		})
-		if merr != nil {
-			return nil, merr
-		}
-		prioritizeTriageDomain(&routing)
-		specialistRouting = &routing
 	}
 
 	bundleMarkdown := renderPreCommitBundle(PreCommitRenderInput{
 		Mode:                     cfg.Mode,
 		Profile:                  cfg.Profile,
-		Branch:                   branch,
+		Branch:                   gitState.branch,
 		BaseRef:                  effectiveBase,
-		BaseSHA:                  baseSHA,
-		HeadSHA:                  headSHA,
-		MergeBase:                mergeBase,
-		Dirty:                    dirty,
-		DirtyFiles:               dirtyFiles,
-		Checks:                   checkList,
+		BaseSHA:                  gitState.baseSHA,
+		HeadSHA:                  gitState.headSHA,
+		MergeBase:                gitState.mergeBase,
+		Dirty:                    gitState.dirty,
+		DirtyFiles:               gitState.dirtyFiles,
+		Checks:                   audit.checkList,
 		SkipChecks:               opts.SkipChecks,
-		ReviewableFiles:          reviewableFiles,
-		ExemptFiles:              exemptFiles,
-		BlockedFiles:             blockedFiles,
-		DiffStat:                 redactedDiffStat,
-		DiffText:                 redactedDiffText,
-		ZeroChangeExit:           zeroChangeExit,
-		SecurityAuditEnabled:     securityAuditEnabled,
-		SecurityAuditRequired:    securityAuditRequired,
-		SecurityTriggers:         securityTriggers,
-		PerformanceAuditEnabled:  performanceAuditEnabled,
-		PerformanceAuditRequired: performanceAuditRequired,
-		PerformanceTriggers:      performanceTriggers,
+		ReviewableFiles:          files.reviewableFiles,
+		ExemptFiles:              files.exemptFiles,
+		BlockedFiles:             files.blockedFiles,
+		DiffStat:                 audit.redactedDiffStat,
+		DiffText:                 audit.redactedDiffText,
+		ZeroChangeExit:           diffBundle.zeroChangeExit,
+		SecurityAuditEnabled:     audit.securityAuditEnabled,
+		SecurityAuditRequired:    audit.securityAuditRequired,
+		SecurityTriggers:         audit.securityTriggers,
+		PerformanceAuditEnabled:  audit.performanceAuditEnabled,
+		PerformanceAuditRequired: audit.performanceAuditRequired,
+		PerformanceTriggers:      audit.performanceTriggers,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
 		LiveRepoContext:          liveCtx,
 		TestResult:               testResult,
-		PrescreenFindings:        prescreenFindings,
+		PrescreenFindings:        audit.prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
 		PriorFindings:            priorFindings,
 		PriorFindingsError:       priorFindingsErrNote,
@@ -1364,44 +1415,46 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	}
 
 	return &SweepPrepReport{
-		OK:                       ok,
+		OK:                       audit.ok,
 		Mode:                     cfg.Mode,
 		RepoRoot:                 root,
 		GitToplevel:              gitToplevel,
-		Branch:                   branch,
+		Branch:                   gitState.branch,
 		BaseRef:                  effectiveBase,
-		BaseSHA:                  baseSHA,
-		HeadSHA:                  headSHA,
-		MergeBase:                mergeBase,
-		Dirty:                    dirty,
-		DirtyFiles:               dirtyFiles,
-		Checks:                   checkList,
-		ReviewableFiles:          reviewableFiles,
-		ExemptFiles:              exemptFiles,
-		DiffStat:                 redactedDiffStat,
-		DiffText:                 redactedDiffText,
-		DiffBytes:                diffBytes,
-		ZeroChangeExit:           zeroChangeExit,
+		BaseSHA:                  gitState.baseSHA,
+		HeadSHA:                  gitState.headSHA,
+		MergeBase:                gitState.mergeBase,
+		Dirty:                    gitState.dirty,
+		DirtyFiles:               gitState.dirtyFiles,
+		Checks:                   audit.checkList,
+		ReviewableFiles:          files.reviewableFiles,
+		ExemptFiles:              files.exemptFiles,
+		DiffStat:                 audit.redactedDiffStat,
+		DiffText:                 audit.redactedDiffText,
+		DiffBytes:                audit.diffBytes,
+		ZeroChangeExit:           diffBundle.zeroChangeExit,
 		BundleMarkdown:           bundleMarkdown,
 		BundlePath:               bundlePath,
 		PrevSHA:                  nil,
 		IncrementalDiffStat:      "",
 		IncrementalDiffText:      "",
 		IncrementalDiffBytes:     0,
-		SecurityAuditEnabled:     securityAuditEnabled,
-		SecurityAuditRequired:    securityAuditRequired,
-		SecurityTriggers:         securityTriggers,
-		PerformanceAuditEnabled:  performanceAuditEnabled,
-		PerformanceAuditRequired: performanceAuditRequired,
-		PerformanceTriggers:      performanceTriggers,
-		PerformanceDomains:       performanceDomains,
+		SecurityAuditEnabled:     audit.securityAuditEnabled,
+		SecurityAuditRequired:    audit.securityAuditRequired,
+		SecurityTriggers:         audit.securityTriggers,
+		PerformanceAuditEnabled:  audit.performanceAuditEnabled,
+		PerformanceAuditRequired: audit.performanceAuditRequired,
+		PerformanceTriggers:      audit.performanceTriggers,
+		PerformanceDomains:       audit.performanceDomains,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
 		LiveRepoContext:          liveCtx,
 		TestResult:               testResult,
-		PrescreenFindings:        prescreenFindings,
+		PrescreenFindings:        audit.prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
 		PreCommit:                true,
 		PriorFindings:            priorFindings,
+		SimplifyTriggers:         []string{},
+		SimplifyScopePaths:       []string{},
 	}, nil
 }

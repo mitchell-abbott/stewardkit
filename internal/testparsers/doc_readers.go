@@ -315,11 +315,8 @@ func LooksLikeDocRef(value string) bool {
 	if DocBasenames[base] {
 		return true
 	}
-	if strings.HasSuffix(normalized, ".md") &&
-		(strings.HasPrefix(normalized, "docs/") || strings.Contains(normalized, "/docs/")) {
-		return true
-	}
-	return false
+	return strings.HasSuffix(normalized, ".md") &&
+		(strings.HasPrefix(normalized, "docs/") || strings.Contains(normalized, "/docs/"))
 }
 
 func matchRustRawStringSpan(text string, start int) (bodyStart, bodyEnd, closeEnd int, ok bool) {

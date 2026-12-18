@@ -10,6 +10,124 @@ import (
 
 const r2MaxAdversarialDuration = 5 * time.Second
 
+type r2LinearTimeCase struct {
+	name string
+	src  string
+}
+
+func assertR2LinearTimeCases(t *testing.T, label, subtestPrefix string, discover func(string) DiscoveredFileTests, cases []r2LinearTimeCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(subtestPrefix+tc.name, func(t *testing.T) {
+			start := time.Now()
+			_ = discover(tc.src)
+			if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
+				t.Fatalf("%s %s took too long: %v", label, tc.name, elapsed)
+			}
+		})
+	}
+}
+
+func assertR2DeepNestedSuiteLinearTime(
+	t *testing.T,
+	label string,
+	discover func(string) DiscoveredFileTests,
+	openSuite, testBody, closeSuite, suitePrefix, unclosedCall string,
+) {
+	t.Helper()
+	const depth = 2000
+	var b strings.Builder
+	for i := 0; i < depth; i++ {
+		b.WriteString(openSuite)
+	}
+	b.WriteString(strings.Repeat(";", 20000))
+	b.WriteString(testBody)
+	for i := 0; i < depth; i++ {
+		b.WriteString(closeSuite)
+	}
+	start := time.Now()
+	res := discover(b.String())
+	if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
+		t.Fatalf("deep nested %s took too long: %v", label, elapsed)
+	}
+	expected := strings.Repeat(suitePrefix, depth) + "dup"
+	if len(res.LiteralTests) != 2 || res.LiteralTests[0] != expected || res.LiteralTests[1] != expected {
+		t.Fatalf("unexpected %s disambiguated tests: count=%d", label, len(res.LiteralTests))
+	}
+	if unclosedCall != "" {
+		start = time.Now()
+		_ = discover(strings.Repeat(unclosedCall, 50000))
+		if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
+			t.Fatalf("unclosed %s %s took too long: %v", label, unclosedCall, elapsed)
+		}
+	}
+}
+
+type r2PathContentParityCase struct {
+	rel         string
+	content     string
+	wantMatched bool
+	wantNeeds   bool
+	wantContent bool
+	wantIsTest  bool
+}
+
+func assertR2PathOnlyAndContentParity(
+	t *testing.T,
+	lang string,
+	pathOnly func(string, string) (bool, bool),
+	contentFn func(string) bool,
+	fileFn func(string, string) bool,
+	cases []r2PathContentParityCase,
+) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, tc := range cases {
+		t.Run(tc.rel, func(t *testing.T) {
+			fullPath := filepath.Join(dir, filepath.FromSlash(tc.rel))
+			if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := os.WriteFile(fullPath, []byte(tc.content), 0o644); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+
+			gotMatched, gotNeeds := pathOnly(fullPath, tc.rel)
+			if gotMatched != tc.wantMatched || gotNeeds != tc.wantNeeds {
+				t.Fatalf("Is%sTestPathOnly(%q) = (%v, %v), want (%v, %v)",
+					lang, tc.rel, gotMatched, gotNeeds, tc.wantMatched, tc.wantNeeds)
+			}
+			if gotContent := contentFn(tc.content); gotContent != tc.wantContent {
+				t.Fatalf("Is%sTestContent(%q) = %v, want %v", lang, tc.rel, gotContent, tc.wantContent)
+			}
+			gotFile := fileFn(fullPath, tc.rel)
+			if gotFile != tc.wantIsTest {
+				t.Fatalf("Is%sTestFile(%q) = %v, want %v", lang, tc.rel, gotFile, tc.wantIsTest)
+			}
+			// Verify 1:1 composition equivalence with Is<Lang>TestFile.
+			composed := gotMatched || (gotNeeds && contentFn(tc.content))
+			if composed != gotFile {
+				t.Fatalf("composed matcher (%v) != Is%sTestFile (%v) for %q", composed, lang, gotFile, tc.rel)
+			}
+		})
+	}
+}
+
+func buildDeepNestedBudgetSource(depth, tests int, open, testStmt string) string {
+	var b strings.Builder
+	b.Grow(depth*(len(open)+1) + tests*len(testStmt))
+	for i := 0; i < depth; i++ {
+		b.WriteString(open)
+	}
+	for i := 0; i < tests; i++ {
+		b.WriteString(testStmt)
+	}
+	for i := 0; i < depth; i++ {
+		b.WriteByte('}')
+	}
+	return b.String()
+}
+
 func TestR2JSNestedTemplateLiteralNoStackOverflow(t *testing.T) {
 	// Unclosed 50,000-deep nested template literals must not overflow the stack.
 	unclosed := strings.Repeat("`${", 50000)
@@ -35,27 +153,16 @@ func TestR2JSNestedTemplateLiteralNoStackOverflow(t *testing.T) {
 }
 
 func TestR2JSDeepNestedDescribeLowMemoryLinearTime(t *testing.T) {
-	const depth = 2000
-	var b strings.Builder
-	for i := 0; i < depth; i++ {
-		b.WriteString(`describe("s", () => {`)
-	}
-	b.WriteString(strings.Repeat(";", 20000))
-	b.WriteString(`test("dup", () => {}); test("dup", () => {});`)
-	for i := 0; i < depth; i++ {
-		b.WriteString(`});`)
-	}
-	src := b.String()
-
-	start := time.Now()
-	res := DiscoverJSTestsSource(src)
-	if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-		t.Fatalf("deep nested JS describe took too long: %v", elapsed)
-	}
-	expectedPrefix := strings.Repeat("s > ", depth) + "dup"
-	if len(res.LiteralTests) != 2 || res.LiteralTests[0] != expectedPrefix || res.LiteralTests[1] != expectedPrefix {
-		t.Fatalf("unexpected disambiguated tests: count=%d len0=%d", len(res.LiteralTests), len(res.LiteralTests[0]))
-	}
+	assertR2DeepNestedSuiteLinearTime(
+		t,
+		"JS describe",
+		DiscoverJSTestsSource,
+		`describe("s", () => {`,
+		`test("dup", () => {}); test("dup", () => {});`,
+		`});`,
+		"s > ",
+		"",
+	)
 }
 
 func TestR2JSUnclosedRegexLineLinearTime(t *testing.T) {
@@ -79,234 +186,97 @@ func TestR2JSUnclosedRegexLineLinearTime(t *testing.T) {
 }
 
 func TestR2JSUnclosedTestCallsAndTypeArgsLinearTime(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		src  string
-	}{
+	assertR2LinearTimeCases(t, "JS", "", DiscoverJSTestsSource, []r2LinearTimeCase{
 		{"unclosed_test", strings.Repeat("test(", 50000)},
 		{"unclosed_describe", strings.Repeat(`describe("s", (`, 50000)},
 		{"unclosed_ts_each", strings.Repeat("test.each<", 50000) + ">"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			start := time.Now()
-			_ = DiscoverJSTestsSource(tc.src)
-			if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-				t.Fatalf("%s took too long: %v", tc.name, elapsed)
-			}
-		})
-	}
+	})
 }
 
 func TestR2DartDeepNestedGroupAndUnclosedCallsLinearTime(t *testing.T) {
-	const depth = 2000
-	var b strings.Builder
-	for i := 0; i < depth; i++ {
-		b.WriteString(`group('g', () {`)
-	}
-	b.WriteString(strings.Repeat(";", 20000))
-	b.WriteString(`test('dup', () {}); test('dup', () {});`)
-	for i := 0; i < depth; i++ {
-		b.WriteString(`});`)
-	}
-	start := time.Now()
-	res := DiscoverDartTestsSource(b.String())
-	if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-		t.Fatalf("deep nested Dart group took too long: %v", elapsed)
-	}
-	expected := strings.Repeat("g > ", depth) + "dup"
-	if len(res.LiteralTests) != 2 || res.LiteralTests[0] != expected || res.LiteralTests[1] != expected {
-		t.Fatalf("unexpected Dart disambiguated tests: count=%d", len(res.LiteralTests))
-	}
-
-	start = time.Now()
-	_ = DiscoverDartTestsSource(strings.Repeat("test(", 50000))
-	if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-		t.Fatalf("unclosed Dart test( took too long: %v", elapsed)
-	}
+	assertR2DeepNestedSuiteLinearTime(
+		t,
+		"Dart group",
+		DiscoverDartTestsSource,
+		`group('g', () {`,
+		`test('dup', () {}); test('dup', () {});`,
+		`});`,
+		"g > ",
+		"test(",
+	)
 }
 
 func TestR2ScalaDeepNestedDescribeAndUnclosedCallsLinearTime(t *testing.T) {
-	const depth = 2000
-	var b strings.Builder
-	for i := 0; i < depth; i++ {
-		b.WriteString(`describe("s") {`)
-	}
-	b.WriteString(strings.Repeat(";", 20000))
-	b.WriteString(`test("dup") {}; test("dup") {}`)
-	for i := 0; i < depth; i++ {
-		b.WriteString(`}`)
-	}
-	start := time.Now()
-	res := DiscoverScalaTestsSource(b.String())
-	if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-		t.Fatalf("deep nested Scala describe took too long: %v", elapsed)
-	}
-	expected := strings.Repeat("s > ", depth) + "dup"
-	if len(res.LiteralTests) != 2 || res.LiteralTests[0] != expected || res.LiteralTests[1] != expected {
-		t.Fatalf("unexpected Scala disambiguated tests: count=%d", len(res.LiteralTests))
-	}
-
-	start = time.Now()
-	_ = DiscoverScalaTestsSource(strings.Repeat("test(", 50000))
-	if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-		t.Fatalf("unclosed Scala test( took too long: %v", elapsed)
-	}
+	assertR2DeepNestedSuiteLinearTime(
+		t,
+		"Scala describe",
+		DiscoverScalaTestsSource,
+		`describe("s") {`,
+		`test("dup") {}; test("dup") {}`,
+		`}`,
+		"s > ",
+		"test(",
+	)
 }
 
 func TestR2RDeepNestedDescribeAndUnclosedCallsLinearTime(t *testing.T) {
-	const depth = 2000
-	var b strings.Builder
-	for i := 0; i < depth; i++ {
-		b.WriteString(`describe("s", {`)
-	}
-	b.WriteString(strings.Repeat(";", 20000))
-	b.WriteString(`it("dup", {}); it("dup", {})`)
-	for i := 0; i < depth; i++ {
-		b.WriteString(`})`)
-	}
-	start := time.Now()
-	res := DiscoverRTestsSource(b.String())
-	if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-		t.Fatalf("deep nested R describe took too long: %v", elapsed)
-	}
-	expected := strings.Repeat("s > ", depth) + "dup"
-	if len(res.LiteralTests) != 2 || res.LiteralTests[0] != expected || res.LiteralTests[1] != expected {
-		t.Fatalf("unexpected R disambiguated tests: count=%d", len(res.LiteralTests))
-	}
-
-	start = time.Now()
-	_ = DiscoverRTestsSource(strings.Repeat("test_that(", 50000))
-	if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-		t.Fatalf("unclosed R test_that( took too long: %v", elapsed)
-	}
+	assertR2DeepNestedSuiteLinearTime(
+		t,
+		"R describe",
+		DiscoverRTestsSource,
+		`describe("s", {`,
+		`it("dup", {}); it("dup", {})`,
+		`})`,
+		"s > ",
+		"test_that(",
+	)
 }
 
 func TestR2CSharpAdversarialLinearTime(t *testing.T) {
-	cases := []struct {
-		name string
-		src  string
-	}{
+	assertR2LinearTimeCases(t, "C#", "", DiscoverCSharpTestsSource, []r2LinearTimeCase{
 		{"unclosed_attr", strings.Repeat("[", 50000)},
 		{"stacked_fact", strings.Repeat("[Fact]", 50000)},
 		{"repeated_class_decl", strings.Repeat("public class A ", 50000) + "{}"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			start := time.Now()
-			_ = DiscoverCSharpTestsSource(tc.src)
-			if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-				t.Fatalf("C# %s took too long: %v", tc.name, elapsed)
-			}
-		})
-	}
+	})
 }
 
 func TestR2RustAdversarialLinearTime(t *testing.T) {
-	cases := []struct {
-		name string
-		src  string
-	}{
+	assertR2LinearTimeCases(t, "Rust", "", DiscoverRustTestsSource, []r2LinearTimeCase{
 		{"unclosed_outer_attr", strings.Repeat("#[", 50000)},
 		{"unclosed_inner_attr", strings.Repeat("#![", 50000)},
 		{"unclosed_generics", strings.Repeat("fn a<", 50000)},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			start := time.Now()
-			_ = DiscoverRustTestsSource(tc.src)
-			if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-				t.Fatalf("Rust %s took too long: %v", tc.name, elapsed)
-			}
-		})
-	}
+	})
 }
 
 func TestR2JVMAdversarialLinearTime(t *testing.T) {
-	javaCases := []struct {
-		name string
-		src  string
-	}{
+	assertR2LinearTimeCases(t, "Java", "java_", DiscoverJavaTestsSource, []r2LinearTimeCase{
 		{"unclosed_annotation", strings.Repeat("@Test(", 50000)},
 		{"stacked_test_annotations", strings.Repeat("@Test ", 50000)},
-	}
-	for _, tc := range javaCases {
-		t.Run("java_"+tc.name, func(t *testing.T) {
-			start := time.Now()
-			_ = DiscoverJavaTestsSource(tc.src)
-			if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-				t.Fatalf("Java %s took too long: %v", tc.name, elapsed)
-			}
-		})
-	}
-
-	ktCases := []struct {
-		name string
-		src  string
-	}{
+	})
+	assertR2LinearTimeCases(t, "Kotlin", "kotlin_", DiscoverKotlinTestsSource, []r2LinearTimeCase{
 		{"unclosed_annotation", strings.Repeat("@Test(", 50000)},
 		{"unclosed_generics", strings.Repeat("fun <", 50000)},
-	}
-	for _, tc := range ktCases {
-		t.Run("kotlin_"+tc.name, func(t *testing.T) {
-			start := time.Now()
-			_ = DiscoverKotlinTestsSource(tc.src)
-			if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-				t.Fatalf("Kotlin %s took too long: %v", tc.name, elapsed)
-			}
-		})
-	}
+	})
 }
 
 func TestR2PHPAdversarialLinearTime(t *testing.T) {
-	cases := []struct {
-		name string
-		src  string
-	}{
+	assertR2LinearTimeCases(t, "PHP", "", DiscoverPHPTestsSource, []r2LinearTimeCase{
 		{"unclosed_attr", "<?php " + strings.Repeat("#[", 50000)},
 		{"unclosed_pest_test", "<?php " + strings.Repeat("test(", 50000)},
 		{"unmatched_close_bracket_before_class", "<?php " + strings.Repeat("] class A ", 50000)},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			start := time.Now()
-			_ = DiscoverPHPTestsSource(tc.src)
-			if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-				t.Fatalf("PHP %s took too long: %v", tc.name, elapsed)
-			}
-		})
-	}
+	})
 }
 
 func TestR2CppAdversarialLinearTime(t *testing.T) {
-	cases := []struct {
-		name string
-		src  string
-	}{
+	assertR2LinearTimeCases(t, "C++", "", DiscoverCppTestsSource, []r2LinearTimeCase{
 		{"unclosed_gtest", strings.Repeat("TEST(", 50000)},
 		{"unclosed_static_assert", strings.Repeat("static_assert(", 50000)},
 		{"many_angles_in_test", "TEST(" + strings.Repeat("a < ", 50000) + "b)"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			start := time.Now()
-			_ = DiscoverCppTestsSource(tc.src)
-			if elapsed := time.Since(start); elapsed > r2MaxAdversarialDuration {
-				t.Fatalf("C++ %s took too long: %v", tc.name, elapsed)
-			}
-		})
-	}
+	})
 }
 
 func TestR2RustPathOnlyAndContentParity(t *testing.T) {
-	dir := t.TempDir()
-	cases := []struct {
-		rel          string
-		content      string
-		wantMatched  bool
-		wantNeeds    bool
-		wantContent  bool
-		wantIsTest   bool
-	}{
+	assertR2PathOnlyAndContentParity(t, "Rust", IsRustTestPathOnly, IsRustTestContent, IsRustTestFile, []r2PathContentParityCase{
 		{"src/main.py", "#[test]", false, false, true, false},
 		{"src/foo_test.rs", "fn helper() {}", true, false, false, true},
 		{"src/foo_tests.rs", "fn helper() {}", true, false, false, true},
@@ -321,49 +291,11 @@ func TestR2RustPathOnlyAndContentParity(t *testing.T) {
 		{"src/rstest_unit.rs", "#[rstest]\nfn t() {}", false, true, true, true},
 		{"src/case_unit.rs", "#[test_case(1)]\nfn t() {}", false, true, true, true},
 		{"src/wasm_unit.rs", "#[wasm_bindgen_test]\nfn t() {}", false, true, true, true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.rel, func(t *testing.T) {
-			fullPath := filepath.Join(dir, filepath.FromSlash(tc.rel))
-			if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-				t.Fatalf("mkdir: %v", err)
-			}
-			if err := os.WriteFile(fullPath, []byte(tc.content), 0o644); err != nil {
-				t.Fatalf("write: %v", err)
-			}
-
-			gotMatched, gotNeeds := IsRustTestPathOnly(fullPath, tc.rel)
-			if gotMatched != tc.wantMatched || gotNeeds != tc.wantNeeds {
-				t.Fatalf("IsRustTestPathOnly(%q) = (%v, %v), want (%v, %v)",
-					tc.rel, gotMatched, gotNeeds, tc.wantMatched, tc.wantNeeds)
-			}
-			if gotContent := IsRustTestContent(tc.content); gotContent != tc.wantContent {
-				t.Fatalf("IsRustTestContent(%q) = %v, want %v", tc.rel, gotContent, tc.wantContent)
-			}
-			gotFile := IsRustTestFile(fullPath, tc.rel)
-			if gotFile != tc.wantIsTest {
-				t.Fatalf("IsRustTestFile(%q) = %v, want %v", tc.rel, gotFile, tc.wantIsTest)
-			}
-			// Verify 1:1 composition equivalence with IsRustTestFile.
-			composed := gotMatched || (gotNeeds && IsRustTestContent(tc.content))
-			if composed != gotFile {
-				t.Fatalf("composed matcher (%v) != IsRustTestFile (%v) for %q", composed, gotFile, tc.rel)
-			}
-		})
-	}
+	})
 }
 
 func TestR2ZigPathOnlyAndContentParity(t *testing.T) {
-	dir := t.TempDir()
-	cases := []struct {
-		rel         string
-		content     string
-		wantMatched bool
-		wantNeeds   bool
-		wantContent bool
-		wantIsTest  bool
-	}{
+	assertR2PathOnlyAndContentParity(t, "Zig", IsZigTestPathOnly, IsZigTestContent, IsZigTestFile, []r2PathContentParityCase{
 		{"src/main.rs", `test "x" {}`, false, false, true, false},
 		{"src/math_test.zig", "pub fn add() void {}", true, false, false, true},
 		{"src/test_math.zig", "pub fn add() void {}", true, false, false, true},
@@ -373,36 +305,7 @@ func TestR2ZigPathOnlyAndContentParity(t *testing.T) {
 		{"src/inline_named.zig", "const x = 1;\ntest \"adds\" {\n}\n", false, true, true, true},
 		{"src/inline_anon.zig", "test {\n}\n", false, true, true, true},
 		{"src/inline_decl.zig", "test Foo {\n}\n", false, true, true, true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.rel, func(t *testing.T) {
-			fullPath := filepath.Join(dir, filepath.FromSlash(tc.rel))
-			if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-				t.Fatalf("mkdir: %v", err)
-			}
-			if err := os.WriteFile(fullPath, []byte(tc.content), 0o644); err != nil {
-				t.Fatalf("write: %v", err)
-			}
-
-			gotMatched, gotNeeds := IsZigTestPathOnly(fullPath, tc.rel)
-			if gotMatched != tc.wantMatched || gotNeeds != tc.wantNeeds {
-				t.Fatalf("IsZigTestPathOnly(%q) = (%v, %v), want (%v, %v)",
-					tc.rel, gotMatched, gotNeeds, tc.wantMatched, tc.wantNeeds)
-			}
-			if gotContent := IsZigTestContent(tc.content); gotContent != tc.wantContent {
-				t.Fatalf("IsZigTestContent(%q) = %v, want %v", tc.rel, gotContent, tc.wantContent)
-			}
-			gotFile := IsZigTestFile(fullPath, tc.rel)
-			if gotFile != tc.wantIsTest {
-				t.Fatalf("IsZigTestFile(%q) = %v, want %v", tc.rel, gotFile, tc.wantIsTest)
-			}
-			composed := gotMatched || (gotNeeds && IsZigTestContent(tc.content))
-			if composed != gotFile {
-				t.Fatalf("composed matcher (%v) != IsZigTestFile (%v) for %q", composed, gotFile, tc.rel)
-			}
-		})
-	}
+	})
 }
 
 func TestR2AdversarialVBNetSingleLineBracketAndHashLinearTime(t *testing.T) {
@@ -455,57 +358,6 @@ func TestR2AdversarialClassModuleOutputBudget(t *testing.T) {
 		return b.String()
 	}
 
-	buildDeepRust := func() string {
-		const depth = 5000
-		const tests = 3000 // ~15 KB prefix * 3000 = ~45 MB > 40 MiB budget
-		var b strings.Builder
-		b.Grow(depth*8 + tests*16)
-		for i := 0; i < depth; i++ {
-			b.WriteString("mod aa{")
-		}
-		for i := 0; i < tests; i++ {
-			b.WriteString("#[test]fn t(){}")
-		}
-		for i := 0; i < depth; i++ {
-			b.WriteByte('}')
-		}
-		return b.String()
-	}
-
-	buildDeepJava := func() string {
-		const depth = 5000
-		const tests = 3000
-		var b strings.Builder
-		b.Grow(depth*10 + tests*18)
-		for i := 0; i < depth; i++ {
-			b.WriteString("class AA{")
-		}
-		for i := 0; i < tests; i++ {
-			b.WriteString("@Test void t(){}")
-		}
-		for i := 0; i < depth; i++ {
-			b.WriteByte('}')
-		}
-		return b.String()
-	}
-
-	buildDeepKotlin := func() string {
-		const depth = 5000
-		const tests = 3000
-		var b strings.Builder
-		b.Grow(depth*10 + tests*17)
-		for i := 0; i < depth; i++ {
-			b.WriteString("class AA{")
-		}
-		for i := 0; i < tests; i++ {
-			b.WriteString("@Test fun t(){}")
-		}
-		for i := 0; i < depth; i++ {
-			b.WriteByte('}')
-		}
-		return b.String()
-	}
-
 	cases := []struct {
 		name     string
 		discover func(string) DiscoveredFileTests
@@ -514,7 +366,7 @@ func TestR2AdversarialClassModuleOutputBudget(t *testing.T) {
 		{
 			name:     "rust_deep_nested_mods",
 			discover: DiscoverRustTestsSource,
-			src:      buildDeepRust(),
+			src:      buildDeepNestedBudgetSource(5000, 3000, "mod aa{", "#[test]fn t(){}"),
 		},
 		{
 			name:     "rust_huge_mod_name",
@@ -524,7 +376,7 @@ func TestR2AdversarialClassModuleOutputBudget(t *testing.T) {
 		{
 			name:     "java_deep_nested_classes",
 			discover: DiscoverJavaTestsSource,
-			src:      buildDeepJava(),
+			src:      buildDeepNestedBudgetSource(5000, 3000, "class AA{", "@Test void t(){}"),
 		},
 		{
 			name:     "java_huge_class_name",
@@ -534,7 +386,7 @@ func TestR2AdversarialClassModuleOutputBudget(t *testing.T) {
 		{
 			name:     "kotlin_deep_nested_classes",
 			discover: DiscoverKotlinTestsSource,
-			src:      buildDeepKotlin(),
+			src:      buildDeepNestedBudgetSource(5000, 3000, "class AA{", "@Test fun t(){}"),
 		},
 		{
 			name:     "kotlin_huge_class_name",

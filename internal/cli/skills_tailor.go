@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -59,10 +60,9 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 		fileFlags    []string
 		taskFlag     string
 		storageFlag  string
-		homeFlag     string
 		cacheDirFlag string
 		outFlag      string
-		asJSON       bool
+		common       homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -71,50 +71,29 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(domainFlag) == "" {
-				return a.emitError("skills tailor-brief", &skills.SkillsError{Msg: "--domain is required"}, asJSON)
+				return a.emitError("skills tailor-brief", &skills.SkillsError{Msg: "--domain is required"}, common.asJSON)
 			}
 			slug, err := skills.ValidateDomainSlug(domainFlag)
 			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
+				return a.emitError("skills tailor-brief", err, common.asJSON)
 			}
 
-			repo, err := config.FindRepoRoot(repoFlag)
+			tailorCtx, err := loadTailorRepoContext(cmd.Context(), repoFlag, common.home)
 			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
+				return a.emitError("skills tailor-brief", err, common.asJSON)
 			}
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
-			}
-			cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
-			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
-			}
-			if cfg.Mode == config.ModeExcluded {
-				return a.emitError("skills tailor-brief", &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}, asJSON)
-			}
+			cfg, pkt := tailorCtx.cfg, tailorCtx.pkt
 
-			pkt, err := skills.InspectRepoContext(cmd.Context(), repo, cfg, skills.TailorContextOptions{})
-			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
-			}
-
-			storeOpts := skills.TailorStoreOptions{
-				RepoRoot:         pkt.RepoRoot,
-				Config:           cfg,
-				CacheDirOverride: cacheDirFlag,
-				StorageOverride:  storageFlag,
-				HomeDir:          homeDir,
-			}
+			storeOpts := tailorCtx.storeOptions(cacheDirFlag, storageFlag)
 			targetPath, storageKind, err := skills.TailoredSkillPath(storeOpts, slug)
 			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
+				return a.emitError("skills tailor-brief", err, common.asJSON)
 			}
 
 			explicitBase := cmd.Flags().Changed("base")
 			diffFiles, err := skills.CollectTailorChangedFiles(cmd.Context(), pkt.RepoRoot, cfg, baseFlag, explicitBase)
 			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
+				return a.emitError("skills tailor-brief", err, common.asJSON)
 			}
 			changedFiles := mergeUniqueStrings(diffFiles, flattenCSV(fileFlags))
 
@@ -127,37 +106,34 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 				ChangedFiles: changedFiles,
 			})
 			if err != nil {
-				return a.emitError("skills tailor-brief", err, asJSON)
+				return a.emitError("skills tailor-brief", err, common.asJSON)
 			}
 
 			writtenPath := ""
 			if cmd.Flags().Changed("out") {
 				trimmedOut := strings.TrimSpace(outFlag)
 				if trimmedOut == "" {
-					return a.emitError("skills tailor-brief", &skills.SkillsError{Msg: "--out path must be non-empty"}, asJSON)
+					return a.emitError("skills tailor-brief", &skills.SkillsError{Msg: "--out path must be non-empty"}, common.asJSON)
 				}
 				if strings.HasSuffix(trimmedOut, "/") || (runtime.GOOS == "windows" && strings.HasSuffix(trimmedOut, `\`)) {
-					return a.emitError("skills tailor-brief", &skills.SkillsError{Msg: fmt.Sprintf("output path must not end with a path separator: %s", outFlag)}, asJSON)
+					return a.emitError("skills tailor-brief", &skills.SkillsError{Msg: fmt.Sprintf("output path must not end with a path separator: %s", outFlag)}, common.asJSON)
 				}
 				expandedOut, expErr := config.ExpandUser(trimmedOut)
 				if expErr != nil {
-					return a.emitError("skills tailor-brief", expErr, asJSON)
+					return a.emitError("skills tailor-brief", expErr, common.asJSON)
 				}
 				saved, writeErr := fsutil.WriteFileSafelyForRepo(expandedOut, pkt.RepoRoot, []byte(briefMD))
 				if writeErr != nil {
-					return a.emitError("skills tailor-brief", writeErr, asJSON)
+					return a.emitError("skills tailor-brief", writeErr, common.asJSON)
 				}
 				writtenPath = saved
 			}
 
 			bp := skills.BlueprintForDomain(slug)
-			warnings := pkt.Warnings
-			if warnings == nil {
-				warnings = []string{}
-			}
+			warnings := nonNilStrings(pkt.Warnings)
 
-			if asJSON {
-				payload := tailorBriefJSONPayload{
+			if common.asJSON {
+				return a.emitCommandJSON("skills tailor-brief", tailorBriefJSONPayload{
 					OK:            true,
 					Domain:        slug,
 					Kind:          bp.Kind,
@@ -171,11 +147,7 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 					Task:          taskFlag,
 					BriefMarkdown: briefMD,
 					Warnings:      warnings,
-				}
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("skills tailor-brief", err, false)
-				}
-				return nil
+				})
 			}
 
 			if writtenPath != "" {
@@ -210,10 +182,9 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 	cmd.Flags().StringArrayVar(&fileFlags, "file", nil, "Explicit changed file path(s) to include in the focus overlay (repeatable or comma-separated).")
 	cmd.Flags().StringVar(&taskFlag, "task", "", "Optional active task description for the focus overlay.")
 	cmd.Flags().StringVar(&storageFlag, "storage", "", "Override storage mode ('cache' or 'repo'; 'repo' requires Project Mode).")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override external tailored specialist cache base directory.")
 	cmd.Flags().StringVar(&outFlag, "out", "", "Write rendered brief Markdown safely to this file path.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output structured brief metadata and Markdown as JSON.")
+	common.bind(cmd.Flags(), "Output structured brief metadata and Markdown as JSON.")
 	return cmd
 }
 
@@ -221,10 +192,9 @@ func (a *App) newSkillsValidateCommand() *cobra.Command {
 	var (
 		domainFlag        string
 		repoFlag          string
-		homeFlag          string
 		noRepo            bool
 		strictFingerprint bool
-		asJSON            bool
+		common            homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -232,9 +202,9 @@ func (a *App) newSkillsValidateCommand() *cobra.Command {
 		Short: "Validate a tailored SKILL.md for structure, depth, stack grounding, secrets, and anti-poisoning guardrails.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			homeDir, err := resolveHomeFlag(homeFlag)
+			homeDir, err := resolveHomeFlag(common.home)
 			if err != nil {
-				return a.emitError("skills validate", err, asJSON)
+				return a.emitError("skills validate", err, common.asJSON)
 			}
 			opts := skills.ValidateTailoredOptions{
 				Domain:            domainFlag,
@@ -244,24 +214,18 @@ func (a *App) newSkillsValidateCommand() *cobra.Command {
 			if !noRepo {
 				repo, err := config.FindRepoRoot(repoFlag)
 				if err != nil {
-					return a.emitError("skills validate", err, asJSON)
+					return a.emitError("skills validate", err, common.asJSON)
 				}
 				opts.RepoRoot = repo
 			}
 
 			result, err := skills.ValidateTailoredSkillFile(cmd.Context(), args[0], opts)
 			if err != nil {
-				return a.emitError("skills validate", err, asJSON)
+				return a.emitError("skills validate", err, common.asJSON)
 			}
 
-			if asJSON {
-				if err := emitJSON(a.Stdout, result); err != nil {
-					return a.emitError("skills validate", err, false)
-				}
-				if !result.OK {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+			if common.asJSON {
+				return a.emitCommandJSONStatus("skills validate", result, result.OK)
 			}
 
 			status := "PASS"
@@ -301,19 +265,15 @@ func (a *App) newSkillsValidateCommand() *cobra.Command {
 				rows = append(rows, [3]string{"WARN", w.Code, formatValidationIssue(w)})
 			}
 			printTable(a.Stdout, rows)
-			if !result.OK {
-				return &exitError{code: 1, reported: true}
-			}
-			return nil
+			return statusExitError(result.OK)
 		},
 	}
 
 	cmd.Flags().StringVar(&domainFlag, "domain", "", "Expected specialist domain slug.")
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Repository directory for live stack-grounding and freshness checks (default: .).")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().BoolVar(&noRepo, "no-repo", false, "Skip repository stack-grounding and freshness checks.")
 	cmd.Flags().BoolVar(&strictFingerprint, "strict-fingerprint", false, "Treat stale version, fingerprint, or TTL against --repo as validation errors.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output validation results as JSON.")
+	common.bind(cmd.Flags(), "Output validation results as JSON.")
 	return cmd
 }
 
@@ -324,11 +284,9 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 		storageFlag    string
 		harnessFlags   []string
 		harnessesFlags []string
-		homeFlag       string
 		cacheDirFlag   string
 		forceFlag      bool
-		dryRunFlag     bool
-		asJSON         bool
+		common         dryRunHomeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -338,27 +296,12 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			targetArg := strings.TrimSpace(args[0])
 			if targetArg == "" {
-				return a.emitError("skills promote", &skills.SkillsError{Msg: "promote source domain or path must be non-empty"}, asJSON)
+				return a.emitError("skills promote", &skills.SkillsError{Msg: "promote source domain or path must be non-empty"}, common.asJSON)
 			}
 
-			repo, err := config.FindRepoRoot(repoFlag)
+			repo, homeDir, cfg, err := loadTailorRepoConfig(cmd.Context(), repoFlag, common.home)
 			if err != nil {
-				return a.emitError("skills promote", err, asJSON)
-			}
-			if err := verifyCLIRepoDir(repo, repoFlag); err != nil {
-				return a.emitError("skills promote", err, asJSON)
-			}
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("skills promote", err, asJSON)
-			}
-
-			cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
-			if err != nil {
-				return a.emitError("skills promote", err, asJSON)
-			}
-			if cfg.Mode == config.ModeExcluded {
-				return a.emitError("skills promote", &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}, asJSON)
+				return a.emitError("skills promote", err, common.asJSON)
 			}
 
 			var selectedHarnesses []string
@@ -366,7 +309,7 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 				combined := append(slices.Clone(harnessFlags), harnessesFlags...)
 				selectedHarnesses, err = parseStrictHarnessFlags(combined)
 				if err != nil {
-					return a.emitError("skills promote", err, asJSON)
+					return a.emitError("skills promote", err, common.asJSON)
 				}
 			}
 
@@ -382,12 +325,12 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 				Harnesses: selectedHarnesses,
 				HomeDir:   homeDir,
 				Force:     forceFlag,
-				DryRun:    dryRunFlag,
+				DryRun:    common.dryRun,
 			}
 
 			if isPromoteFilePathArg(targetArg) {
 				if cmd.Flags().Changed("storage") {
-					return a.emitError("skills promote", &skills.SkillsError{Msg: "cannot combine --storage with an explicit file path source"}, asJSON)
+					return a.emitError("skills promote", &skills.SkillsError{Msg: "cannot combine --storage with an explicit file path source"}, common.asJSON)
 				}
 				promoteOpts.SourcePath = targetArg
 			} else {
@@ -396,18 +339,14 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 
 			res, err := skills.PromoteTailoredSkill(promoteOpts)
 			if err != nil {
-				return a.emitError("skills promote", err, asJSON)
+				return a.emitError("skills promote", err, common.asJSON)
 			}
 
-			if asJSON {
-				payload := promoteTailoredJSONPayload{
+			if common.asJSON {
+				return a.emitCommandJSON("skills promote", promoteTailoredJSONPayload{
 					OK:                    true,
 					PromoteTailoredResult: res,
-				}
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("skills promote", err, false)
-				}
-				return nil
+				})
 			}
 
 			rows := make([][3]string, 0, len(res.Actions)+1)
@@ -437,63 +376,38 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 	cmd.Flags().StringVar(&storageFlag, "storage", "", "Source store override ('cache' or 'repo') when promoting by domain.")
 	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, "Target harness ID(s) for --to global (repeatable or comma-separated).")
 	cmd.Flags().StringArrayVar(&harnessesFlags, "harnesses", nil, "Alias for --harness (repeatable or comma-separated).")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored specialist cache base directory.")
 	cmd.Flags().BoolVar(&forceFlag, "force", false, "Overwrite existing destination SKILL.md.")
-	cmd.Flags().BoolVar(&dryRunFlag, "dry-run", false, "Validate and plan promotion without writing files.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output promotion result as JSON.")
+	common.bind(cmd.Flags(), "Validate and plan promotion without writing files.", "Output promotion result as JSON.")
 	return cmd
 }
 
 func (a *App) newSkillsCacheCommand() *cobra.Command {
 	var (
 		repoFlag     string
-		homeFlag     string
 		cacheDirFlag string
-		asJSON       bool
+		common       homeJSONFlags
 	)
 
 	runList := func(cmd *cobra.Command, _ []string) error {
-		repo, err := config.FindRepoRoot(repoFlag)
+		tailorCtx, err := loadTailorRepoContext(cmd.Context(), repoFlag, common.home)
 		if err != nil {
-			return a.emitError("skills cache list", err, asJSON)
+			return a.emitError("skills cache list", err, common.asJSON)
 		}
-		homeDir, err := resolveHomeFlag(homeFlag)
-		if err != nil {
-			return a.emitError("skills cache list", err, asJSON)
-		}
-		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
-		if err != nil {
-			return a.emitError("skills cache list", err, asJSON)
-		}
-		if cfg.Mode == config.ModeExcluded {
-			return a.emitError("skills cache list", &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}, asJSON)
-		}
-		pkt, err := skills.InspectRepoContext(cmd.Context(), repo, cfg, skills.TailorContextOptions{})
-		if err != nil {
-			return a.emitError("skills cache list", err, asJSON)
-		}
-		storeOpts := skills.TailorStoreOptions{
-			RepoRoot:         pkt.RepoRoot,
-			Config:           cfg,
-			CacheDirOverride: cacheDirFlag,
-			StorageOverride:  string(skills.TailoredStorageCache),
-			HomeDir:          homeDir,
-		}
+		pkt := tailorCtx.pkt
+		storeOpts := tailorCtx.storeOptions(cacheDirFlag, string(skills.TailoredStorageCache))
 		cacheDir, _, err := skills.ResolveTailoredStoreDir(storeOpts)
 		if err != nil {
-			return a.emitError("skills cache list", err, asJSON)
+			return a.emitError("skills cache list", err, common.asJSON)
 		}
 		records, warnings, err := skills.ListTailoredSkillsWithWarnings(storeOpts, pkt.Fingerprint)
 		if err != nil {
-			return a.emitError("skills cache list", err, asJSON)
+			return a.emitError("skills cache list", err, common.asJSON)
 		}
 		if records == nil {
 			records = []skills.TailoredSkillRecord{}
 		}
-		if warnings == nil {
-			warnings = []string{}
-		}
+		warnings = nonNilStrings(warnings)
 
 		counts := map[string]int{
 			string(skills.FreshnessFresh):            0,
@@ -506,19 +420,15 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 			counts[string(rec.Freshness)]++
 		}
 
-		if asJSON {
-			payload := cacheListJSONPayload{
+		if common.asJSON {
+			return a.emitCommandJSON("skills cache list", cacheListJSONPayload{
 				OK:       true,
 				CacheDir: cacheDir,
 				RepoID:   pkt.RepoCacheID,
 				Skills:   records,
 				Warnings: warnings,
 				Counts:   counts,
-			}
-			if err := emitJSON(a.Stdout, payload); err != nil {
-				return a.emitError("skills cache list", err, false)
-			}
-			return nil
+			})
 		}
 
 		rows := make([][3]string, 0, len(records)+len(warnings)+2)
@@ -562,85 +472,22 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 	}
 
 	runPrune := func(cmd *cobra.Command, _ []string) error {
-		repo, err := config.FindRepoRoot(repoFlag)
+		tailorCtx, err := loadTailorRepoContext(cmd.Context(), repoFlag, common.home)
 		if err != nil {
-			return a.emitError("skills cache prune", err, asJSON)
+			return a.emitError("skills cache prune", err, common.asJSON)
 		}
-		homeDir, err := resolveHomeFlag(homeFlag)
+		storeOpts := tailorCtx.storeOptions(cacheDirFlag, string(skills.TailoredStorageCache))
+		res, err := skills.PruneTailoredCache(storeOpts, tailorCtx.pkt.Fingerprint)
 		if err != nil {
-			return a.emitError("skills cache prune", err, asJSON)
+			return a.emitError("skills cache prune", err, common.asJSON)
 		}
-		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
-		if err != nil {
-			return a.emitError("skills cache prune", err, asJSON)
-		}
-		if cfg.Mode == config.ModeExcluded {
-			return a.emitError("skills cache prune", &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}, asJSON)
-		}
-		pkt, err := skills.InspectRepoContext(cmd.Context(), repo, cfg, skills.TailorContextOptions{})
-		if err != nil {
-			return a.emitError("skills cache prune", err, asJSON)
-		}
-		storeOpts := skills.TailorStoreOptions{
-			RepoRoot:         pkt.RepoRoot,
-			Config:           cfg,
-			CacheDirOverride: cacheDirFlag,
-			StorageOverride:  string(skills.TailoredStorageCache),
-			HomeDir:          homeDir,
-		}
-		res, err := skills.PruneTailoredCache(storeOpts, pkt.Fingerprint)
-		if err != nil {
-			return a.emitError("skills cache prune", err, asJSON)
-		}
-
-		if asJSON {
-			payload := cacheCleanJSONPayload{
-				OK:                     true,
-				TailorCacheCleanResult: res,
-			}
-			if err := emitJSON(a.Stdout, payload); err != nil {
-				return a.emitError("skills cache prune", err, false)
-			}
-			return nil
-		}
-
-		rows := make([][3]string, 0, len(res.RemovedDomains)+len(res.KeptDomains)+len(res.Skipped)+1)
-		for _, dom := range res.RemovedDomains {
-			rows = append(rows, [3]string{"REMOVED", dom, "pruned stale/invalid cached skill"})
-		}
-		for _, dom := range res.KeptDomains {
-			rows = append(rows, [3]string{"KEPT", dom, "fresh cached skill retained"})
-		}
-		for _, sk := range res.Skipped {
-			rows = append(rows, [3]string{"WARN", "skipped", sk})
-		}
-		rows = append(rows, [3]string{
-			"INFO",
-			"summary",
-			fmt.Sprintf("removed=%d kept=%d (%s)", len(res.RemovedDomains), len(res.KeptDomains), sanitizeTerminalPath(res.CacheDir)),
-		})
-		printTable(a.Stdout, rows)
-		return nil
+		return a.emitCacheCleanResult("skills cache prune", res, "pruned stale/invalid cached skill", true, common.asJSON)
 	}
 
 	runClear := func(cmd *cobra.Command, _ []string) error {
-		repo, err := config.FindRepoRoot(repoFlag)
+		repo, homeDir, cfg, err := loadTailorRepoConfig(cmd.Context(), repoFlag, common.home)
 		if err != nil {
-			return a.emitError("skills cache clear", err, asJSON)
-		}
-		if err := verifyCLIRepoDir(repo, repoFlag); err != nil {
-			return a.emitError("skills cache clear", err, asJSON)
-		}
-		homeDir, err := resolveHomeFlag(homeFlag)
-		if err != nil {
-			return a.emitError("skills cache clear", err, asJSON)
-		}
-		cfg, err := config.Load(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir})
-		if err != nil {
-			return a.emitError("skills cache clear", err, asJSON)
-		}
-		if cfg.Mode == config.ModeExcluded {
-			return a.emitError("skills cache clear", &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}, asJSON)
+			return a.emitError("skills cache clear", err, common.asJSON)
 		}
 		storeOpts := skills.TailorStoreOptions{
 			RepoRoot:         repo,
@@ -651,34 +498,9 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 		}
 		res, err := skills.ClearTailoredCache(storeOpts)
 		if err != nil {
-			return a.emitError("skills cache clear", err, asJSON)
+			return a.emitError("skills cache clear", err, common.asJSON)
 		}
-
-		if asJSON {
-			payload := cacheCleanJSONPayload{
-				OK:                     true,
-				TailorCacheCleanResult: res,
-			}
-			if err := emitJSON(a.Stdout, payload); err != nil {
-				return a.emitError("skills cache clear", err, false)
-			}
-			return nil
-		}
-
-		rows := make([][3]string, 0, len(res.RemovedDomains)+len(res.Skipped)+1)
-		for _, dom := range res.RemovedDomains {
-			rows = append(rows, [3]string{"REMOVED", dom, "cleared cached skill"})
-		}
-		for _, sk := range res.Skipped {
-			rows = append(rows, [3]string{"WARN", "skipped", sk})
-		}
-		rows = append(rows, [3]string{
-			"INFO",
-			"summary",
-			fmt.Sprintf("removed=%d (%s)", len(res.RemovedDomains), sanitizeTerminalPath(res.CacheDir)),
-		})
-		printTable(a.Stdout, rows)
-		return nil
+		return a.emitCacheCleanResult("skills cache clear", res, "cleared cached skill", false, common.asJSON)
 	}
 
 	cacheCmd := &cobra.Command{
@@ -688,9 +510,8 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 		RunE:  runList,
 	}
 	cacheCmd.PersistentFlags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
-	cacheCmd.PersistentFlags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cacheCmd.PersistentFlags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored specialist cache base directory.")
-	cacheCmd.PersistentFlags().BoolVar(&asJSON, "json", false, "Output cache results as JSON.")
+	common.bind(cacheCmd.PersistentFlags(), "Output cache results as JSON.")
 
 	listCmd := &cobra.Command{
 		Use:   "list",
@@ -713,6 +534,103 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 
 	cacheCmd.AddCommand(listCmd, pruneCmd, clearCmd)
 	return cacheCmd
+}
+
+func (a *App) emitCacheCleanResult(command string, res *skills.TailorCacheCleanResult, removedDetail string, includeKept, asJSON bool) error {
+	if asJSON {
+		return a.emitCommandJSON(command, cacheCleanJSONPayload{
+			OK:                     true,
+			TailorCacheCleanResult: res,
+		})
+	}
+	extraCap := len(res.RemovedDomains) + len(res.Skipped) + 1
+	if includeKept {
+		extraCap += len(res.KeptDomains)
+	}
+	rows := make([][3]string, 0, extraCap)
+	for _, dom := range res.RemovedDomains {
+		rows = append(rows, [3]string{"REMOVED", dom, removedDetail})
+	}
+	if includeKept {
+		for _, dom := range res.KeptDomains {
+			rows = append(rows, [3]string{"KEPT", dom, "fresh cached skill retained"})
+		}
+	}
+	for _, sk := range res.Skipped {
+		rows = append(rows, [3]string{"WARN", "skipped", sk})
+	}
+	summary := fmt.Sprintf("removed=%d (%s)", len(res.RemovedDomains), sanitizeTerminalPath(res.CacheDir))
+	if includeKept {
+		summary = fmt.Sprintf("removed=%d kept=%d (%s)", len(res.RemovedDomains), len(res.KeptDomains), sanitizeTerminalPath(res.CacheDir))
+	}
+	rows = append(rows, [3]string{"INFO", "summary", summary})
+	printTable(a.Stdout, rows)
+	return nil
+}
+
+type tailorRepoContext struct {
+	homeDir string
+	cfg     *config.Config
+	pkt     *skills.RepoContextPacket
+}
+
+func (c *tailorRepoContext) storeOptions(cacheDirOverride, storageOverride string) skills.TailorStoreOptions {
+	return skills.TailorStoreOptions{
+		RepoRoot:         c.pkt.RepoRoot,
+		Config:           c.cfg,
+		CacheDirOverride: cacheDirOverride,
+		StorageOverride:  storageOverride,
+		HomeDir:          c.homeDir,
+	}
+}
+
+func loadTailorRepoConfig(ctx context.Context, repoFlag, homeFlag string) (string, string, *config.Config, error) {
+	repo, err := config.FindRepoRoot(repoFlag)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if err := verifyCLIRepoDir(repo, repoFlag); err != nil {
+		return "", "", nil, err
+	}
+	homeDir, err := resolveHomeFlag(homeFlag)
+	if err != nil {
+		return "", "", nil, err
+	}
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: homeDir})
+	if err != nil {
+		return "", "", nil, err
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return "", "", nil, &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}
+	}
+	return repo, homeDir, cfg, nil
+}
+
+func loadTailorRepoContext(ctx context.Context, repoFlag, homeFlag string) (*tailorRepoContext, error) {
+	repo, err := config.FindRepoRoot(repoFlag)
+	if err != nil {
+		return nil, err
+	}
+	homeDir, err := resolveHomeFlag(homeFlag)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: homeDir})
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return nil, &skills.SkillsError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}
+	}
+	pkt, err := skills.InspectRepoContext(ctx, repo, cfg, skills.TailorContextOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return &tailorRepoContext{
+		homeDir: homeDir,
+		cfg:     cfg,
+		pkt:     pkt,
+	}, nil
 }
 
 func mergeUniqueStrings(groups ...[]string) []string {

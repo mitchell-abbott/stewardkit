@@ -73,12 +73,7 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 				return a.emitError("check-tests", errors.New("cannot combine --scaffold with --doc-readers-only"), asJSON)
 			}
 
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			repo, err := config.FindRepoRoot(repoArg)
+			repo, err := resolveRepoRoot(args)
 			if err != nil {
 				return a.emitError("check-tests", err, asJSON)
 			}
@@ -153,23 +148,13 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 					if docReaders == nil {
 						docReaders = []testparsers.DocReaderFinding{}
 					}
-					if parseErrors == nil {
-						parseErrors = []string{}
-					}
-					payload := checkTestsDocReadersJSONPayload{
+					return a.emitCommandJSONStatus("check-tests", checkTestsDocReadersJSONPayload{
 						OK:          ok,
 						Mode:        "doc-readers-only",
 						Repo:        repo,
 						DocReaders:  docReaders,
-						ParseErrors: parseErrors,
-					}
-					if err := emitJSON(a.Stdout, payload); err != nil {
-						return a.emitError("check-tests", err, false)
-					}
-					if !ok {
-						return &exitError{code: 1, reported: true}
-					}
-					return nil
+						ParseErrors: nonNilStrings(parseErrors),
+					}, ok)
 				}
 
 				summary := fmt.Sprintf("doc_readers=%d parse_errors=%d", len(docReaders), len(parseErrors))
@@ -186,10 +171,7 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 					})
 				}
 				printTable(a.Stdout, rows)
-				if !ok {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+				return statusExitError(ok)
 			}
 
 			if docsTests == "" {
@@ -226,28 +208,14 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 					stubs := testparity.RenderMissingTestStubsFromGroups(missingByFile)
 					payload.ScaffoldMarkdown = &stubs
 					payload.MissingByFile = &missingByFile
-					if err := emitJSON(a.Stdout, payload); err != nil {
-						return a.emitError("check-tests", err, false)
-					}
+					ok := report.OK()
 					if stubs != "" {
-						if len(report.ParseErrors) == 0 && len(report.DocReaders) == 0 {
-							return nil
-						}
-						return &exitError{code: 1, reported: true}
+						ok = len(report.ParseErrors) == 0 && len(report.DocReaders) == 0
 					}
-					if !report.OK() {
-						return &exitError{code: 1, reported: true}
-					}
-					return nil
+					return a.emitCommandJSONStatus("check-tests", payload, ok)
 				}
 
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("check-tests", err, false)
-				}
-				if !report.OK() {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+				return a.emitCommandJSONStatus("check-tests", payload, report.OK())
 			}
 
 			if scaffold {
@@ -339,10 +307,7 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 				})
 			}
 			printTable(a.Stdout, rows)
-			if !report.OK() {
-				return &exitError{code: 1, reported: true}
-			}
-			return nil
+			return statusExitError(report.OK())
 		},
 	}
 

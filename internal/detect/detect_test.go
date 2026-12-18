@@ -16,7 +16,9 @@ import (
 	"testing"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/markers"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
 func mustWriteFile(t *testing.T, p, content string) {
@@ -745,6 +747,29 @@ func TestDetectHarnessesAndSkillsIsolation(t *testing.T) {
 	}
 }
 
+func assertAmbientXDGSymlinkDotDotRejected(t *testing.T, repo, home, linkTarget, linkPath, label string) string {
+	t.Helper()
+	if err := os.Symlink(linkTarget, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	rawXDG := linkPath + string(os.PathSeparator) + ".."
+	t.Setenv("XDG_CONFIG_HOME", rawXDG)
+	rep, err := DetectRepoOnboarding(context.Background(), repo, Options{
+		HomeDir:  home,
+		Platform: "linux",
+	})
+	if err != nil {
+		t.Fatalf("DetectRepoOnboarding(%s) failed: %v", label, err)
+	}
+	if slices.Contains(rep.InstalledHarnesses, "opencode") {
+		t.Fatalf("%s must fail closed and ignore ambient XDG_CONFIG_HOME (detected opencode): %v", label, rep.InstalledHarnesses)
+	}
+	if rep.SpecialistSkillCount != 0 {
+		t.Fatalf("%s must count 0 skills, got %d", label, rep.SpecialistSkillCount)
+	}
+	return rawXDG
+}
+
 func TestDetectDelegatesHarnessContainmentDirLinkDotDot(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink containment test requires POSIX symlinks")
@@ -770,26 +795,14 @@ func TestDetectDelegatesHarnessContainmentDirLinkDotDot(t *testing.T) {
 
 	// 1. Symlink dir_link inside home pointing to outside/sub.
 	// Raw path "<home>/dir_link/.." traverses dir_link -> outside/sub -> .. -> outside (escapes home!).
-	dirLink := filepath.Join(home, "dir_link")
-	if err := os.Symlink(outsideSub, dirLink); err != nil {
-		t.Fatal(err)
-	}
-	rawEscapeXDG := dirLink + string(os.PathSeparator) + ".."
-
-	t.Setenv("XDG_CONFIG_HOME", rawEscapeXDG)
-	repEscape, err := DetectRepoOnboarding(context.Background(), repo, Options{
-		HomeDir:  home,
-		Platform: "linux",
-	})
-	if err != nil {
-		t.Fatalf("DetectRepoOnboarding(escape ambient XDG) failed: %v", err)
-	}
-	if slices.Contains(repEscape.InstalledHarnesses, "opencode") {
-		t.Fatalf("ambient XDG_CONFIG_HOME=dir_link/.. escaped home and detected opencode: %v", repEscape.InstalledHarnesses)
-	}
-	if repEscape.SpecialistSkillCount != 0 {
-		t.Fatalf("ambient XDG_CONFIG_HOME=dir_link/.. escaped home and counted %d skills, want 0", repEscape.SpecialistSkillCount)
-	}
+	rawEscapeXDG := assertAmbientXDGSymlinkDotDotRejected(
+		t,
+		repo,
+		home,
+		outsideSub,
+		filepath.Join(home, "dir_link"),
+		"escape ambient XDG",
+	)
 
 	// 2. Dangling symlink inside home: "<home>/dangling_link/.." must fail closed under
 	// internal/harnesses's ResolveDirStrictCycles rather than collapsing to <home> and
@@ -799,26 +812,14 @@ func TestDetectDelegatesHarnessContainmentDirLinkDotDot(t *testing.T) {
 		filepath.Join(home, "opencode", "skills", "dangling-trap", "SKILL.md"),
 		"---\nname: dangling-trap\ndescription: Should not be reached via dangling_link/..\n---\n# Trap\n",
 	)
-	danglingLink := filepath.Join(home, "dangling_link")
-	if err := os.Symlink(filepath.Join(home, "nonexistent_target"), danglingLink); err != nil {
-		t.Fatal(err)
-	}
-	rawDanglingXDG := danglingLink + string(os.PathSeparator) + ".."
-
-	t.Setenv("XDG_CONFIG_HOME", rawDanglingXDG)
-	repDangling, err := DetectRepoOnboarding(context.Background(), repo, Options{
-		HomeDir:  home,
-		Platform: "linux",
-	})
-	if err != nil {
-		t.Fatalf("DetectRepoOnboarding(dangling ambient XDG) failed: %v", err)
-	}
-	if slices.Contains(repDangling.InstalledHarnesses, "opencode") {
-		t.Fatalf("dangling_link/.. must fail closed and ignore ambient XDG_CONFIG_HOME: %v", repDangling.InstalledHarnesses)
-	}
-	if repDangling.SpecialistSkillCount != 0 {
-		t.Fatalf("dangling_link/.. must not count skills from <home>/opencode, got %d", repDangling.SpecialistSkillCount)
-	}
+	_ = assertAmbientXDGSymlinkDotDotRejected(
+		t,
+		repo,
+		home,
+		filepath.Join(home, "nonexistent_target"),
+		filepath.Join(home, "dangling_link"),
+		"dangling ambient XDG",
+	)
 
 	// 3. Explicit Env map preserves raw dir_link/.. segments (never lexically collapsing to <home>/opencode),
 	// so OS resolution lands on <outside>/opencode rather than <home>/opencode.
@@ -849,8 +850,8 @@ func TestDetectDelegatesHarnessContainmentDirLinkDotDot(t *testing.T) {
 	if err := os.Symlink(cycA, cycB); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := defaultDetectInstalledHarnesses(config.ResolveOptions{HomeDir: cycA}); err == nil {
-		t.Fatal("defaultDetectInstalledHarnesses must propagate cyclic HomeDir error")
+	if _, err := harnesses.DetectGlobalHarnesses(config.ResolveOptions{HomeDir: cycA}); err == nil {
+		t.Fatal("harnesses.DetectGlobalHarnesses must propagate cyclic HomeDir error")
 	}
 	if _, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: cycA}); err == nil {
 		t.Fatal("defaultCountSpecialistSkills must propagate cyclic HomeDir error")
@@ -874,8 +875,8 @@ func TestReadSkillTextBoundedUTF8AndTruncation(t *testing.T) {
 		{0xF4, 0x8F, 0xBF}, // 3/4 of U+10FFFF
 	}
 	for _, tail := range validTails {
-		if !isTruncatedUTF8Tail(tail) {
-			t.Errorf("isTruncatedUTF8Tail(% X) = false, want true", tail)
+		if !skills.IsTruncatedUTF8Tail(tail) {
+			t.Errorf("skills.IsTruncatedUTF8Tail(% X) = false, want true", tail)
 		}
 	}
 
@@ -901,8 +902,8 @@ func TestReadSkillTextBoundedUTF8AndTruncation(t *testing.T) {
 		{0xFF},                   // invalid byte
 	}
 	for _, tail := range invalidTails {
-		if isTruncatedUTF8Tail(tail) {
-			t.Errorf("isTruncatedUTF8Tail(% X) = true, want false", tail)
+		if skills.IsTruncatedUTF8Tail(tail) {
+			t.Errorf("skills.IsTruncatedUTF8Tail(% X) = true, want false", tail)
 		}
 	}
 
@@ -943,10 +944,10 @@ func TestReadSkillTextBoundedUTF8AndTruncation(t *testing.T) {
 
 	// 2c. Exact 64 KiB file ending in 0xC3 (not truncated by reader) MUST be rejected.
 	homeExact64K := filepath.Join(tmp, "home_exact_64k")
-	exactBuf := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), maxSkillReadBytes-len(header)-1)...)
+	exactBuf := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), skills.MaxSkillReadBytes-len(header)-1)...)
 	exactBuf = append(exactBuf, 0xC3)
-	if len(exactBuf) != maxSkillReadBytes {
-		t.Fatalf("expected len=%d, got %d", maxSkillReadBytes, len(exactBuf))
+	if len(exactBuf) != skills.MaxSkillReadBytes {
+		t.Fatalf("expected len=%d, got %d", skills.MaxSkillReadBytes, len(exactBuf))
 	}
 	writeSkillBytes(homeExact64K, "exact-bad", exactBuf)
 	if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeExact64K, Env: map[string]string{}}); err != nil || cnt != 0 {
@@ -955,7 +956,7 @@ func TestReadSkillTextBoundedUTF8AndTruncation(t *testing.T) {
 
 	// 2d. Oversized (> 64 KiB) SKILL.md ending at 64 KiB with invalid 0xFF MUST be rejected.
 	homeBigFF := filepath.Join(tmp, "home_big_ff")
-	bigFF := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), maxSkillReadBytes-len(header)-1)...)
+	bigFF := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), skills.MaxSkillReadBytes-len(header)-1)...)
 	bigFF = append(bigFF, 0xFF, 'z', 'z')
 	writeSkillBytes(homeBigFF, "big-ff", bigFF)
 	if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeBigFF, Env: map[string]string{}}); err != nil || cnt != 0 {
@@ -964,7 +965,7 @@ func TestReadSkillTextBoundedUTF8AndTruncation(t *testing.T) {
 
 	// 2e. Oversized (> 64 KiB) SKILL.md ending at 64 KiB with UTF-16 surrogate bytes (0xED 0xA0) MUST be rejected.
 	homeBigSurr := filepath.Join(tmp, "home_big_surr")
-	bigSurr := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), maxSkillReadBytes-len(header)-2)...)
+	bigSurr := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), skills.MaxSkillReadBytes-len(header)-2)...)
 	bigSurr = append(bigSurr, 0xED, 0xA0, 0x80, 'z')
 	writeSkillBytes(homeBigSurr, "big-surr", bigSurr)
 	if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeBigSurr, Env: map[string]string{}}); err != nil || cnt != 0 {
@@ -973,7 +974,7 @@ func TestReadSkillTextBoundedUTF8AndTruncation(t *testing.T) {
 
 	// 2f. Oversized (> 64 KiB) SKILL.md whose 64 KiB cut splits a valid 2-byte rune 'é' (0xC3 0xA9) IS accepted.
 	homeBigEAcute := filepath.Join(tmp, "home_big_eacute")
-	bigEAcute := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), maxSkillReadBytes-len(header)-1)...)
+	bigEAcute := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), skills.MaxSkillReadBytes-len(header)-1)...)
 	bigEAcute = append(bigEAcute, []byte("é trailing")...)
 	writeSkillBytes(homeBigEAcute, "big-eacute", bigEAcute)
 	if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeBigEAcute, Env: map[string]string{}}); err != nil || cnt != 1 {
@@ -983,7 +984,7 @@ func TestReadSkillTextBoundedUTF8AndTruncation(t *testing.T) {
 	// 2g. Oversized (> 64 KiB) SKILL.md whose 64 KiB cut splits a valid 4-byte rune '🚀' after 1, 2, or 3 bytes IS accepted.
 	for _, splitOffset := range []int{1, 2, 3} {
 		homeBigRocket := filepath.Join(tmp, fmt.Sprintf("home_big_rocket_%d", splitOffset))
-		bigRocket := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), maxSkillReadBytes-len(header)-splitOffset)...)
+		bigRocket := append(append([]byte{}, header...), bytes.Repeat([]byte("a"), skills.MaxSkillReadBytes-len(header)-splitOffset)...)
 		bigRocket = append(bigRocket, []byte("🚀 trailing")...)
 		writeSkillBytes(homeBigRocket, fmt.Sprintf("big-rocket-%d", splitOffset), bigRocket)
 		if cnt, err := defaultCountSpecialistSkills(context.Background(), repo, config.ResolveOptions{HomeDir: homeBigRocket, Env: map[string]string{}}); err != nil || cnt != 1 {
@@ -1012,9 +1013,9 @@ func TestParseSkillFrontmatterLargeContinuations(t *testing.T) {
 	sb.WriteString("tail_key: final\n")
 	sb.WriteString("---\n# Body\n")
 
-	fm := parseSkillFrontmatter(sb.String())
+	fm := skills.ParseFrontmatter(sb.String())
 	if fm == nil {
-		t.Fatal("parseSkillFrontmatter returned nil")
+		t.Fatal("skills.ParseFrontmatter returned nil")
 	}
 	if fm["name"] != "perf-skill" {
 		t.Fatalf("name = %q, want perf-skill", fm["name"])

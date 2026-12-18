@@ -401,7 +401,7 @@ func securityHunkRulesForPath(relPath string) []SecurityHunkRule {
 	if len(parts) == 0 {
 		return nil
 	}
-	suffix := strings.ToLower(posixSuffix(parts[len(parts)-1]))
+	suffix := strings.ToLower(perfspecs.PosixSuffix(parts[len(parts)-1]))
 	rules := extToSecurityRules[suffix]
 	if isHelmChartYAMLPath(norm) {
 		if len(rules) == 0 {
@@ -706,19 +706,6 @@ func posixParts(norm string) []string {
 	return out
 }
 
-// posixSuffix mirrors Python's PurePosixPath.suffix.
-func posixSuffix(name string) string {
-	trimmed := strings.TrimLeft(name, ".")
-	if trimmed == "" || strings.HasSuffix(name, ".") {
-		return ""
-	}
-	dotIdx := strings.LastIndexByte(trimmed, '.')
-	if dotIdx < 0 {
-		return ""
-	}
-	return trimmed[dotIdx:]
-}
-
 func isASCIIUpper(b byte) bool {
 	return b >= 'A' && b <= 'Z'
 }
@@ -895,12 +882,9 @@ func isPerfSkippedParts(norm string, partsLower []string, lowerName string) bool
 	if strings.HasPrefix(lowerName, "test_") {
 		return true
 	}
-	if strings.Contains(lowerName, "_test.") ||
+	return strings.Contains(lowerName, "_test.") ||
 		strings.Contains(lowerName, ".test.") ||
-		strings.Contains(lowerName, ".spec.") {
-		return true
-	}
-	return false
+		strings.Contains(lowerName, ".spec.")
 }
 
 func isPerfSkippedPath(relPath string) bool {
@@ -934,7 +918,7 @@ func detectPathPerformanceCategories(relPath string) [][2]string {
 		return nil
 	}
 	lowerNorm := strings.ToLower(norm)
-	suffix := strings.ToLower(posixSuffix(name))
+	suffix := strings.ToLower(perfspecs.PosixSuffix(name))
 
 	var hits [][2]string
 	tokens := extractPathTokens(parts)

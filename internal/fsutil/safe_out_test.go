@@ -7,6 +7,27 @@ import (
 	"testing"
 )
 
+func assertSafeRepoWrite(t *testing.T, label, outPath, repo, content string, wantPOSIXMode os.FileMode) {
+	t.Helper()
+	written, err := WriteFileSafelyForRepo(outPath, repo, []byte(content))
+	if err != nil {
+		t.Fatalf("WriteFileSafelyForRepo(%s) failed: %v", label, err)
+	}
+	got, err := os.ReadFile(written)
+	if err != nil || string(got) != content {
+		t.Fatalf("unexpected %s content (%v): %q", label, err, string(got))
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(written)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != wantPOSIXMode {
+			t.Errorf("%s file mode = %o, want %o", label, info.Mode().Perm(), wantPOSIXMode)
+		}
+	}
+}
+
 func TestWriteFileSafelyForRepoPermissionsAndInvalidPaths(t *testing.T) {
 	tmp := t.TempDir()
 	repo := filepath.Join(tmp, "repo")
@@ -18,44 +39,10 @@ func TestWriteFileSafelyForRepoPermissionsAndInvalidPaths(t *testing.T) {
 	}
 
 	// 1. In-repo write creates nested dirs and writes with 0644 on POSIX.
-	inRepoOut := filepath.Join(repo, "nested", "brief.md")
-	writtenIn, err := WriteFileSafelyForRepo(inRepoOut, repo, []byte("in-repo content"))
-	if err != nil {
-		t.Fatalf("WriteFileSafelyForRepo(in-repo) failed: %v", err)
-	}
-	gotIn, err := os.ReadFile(writtenIn)
-	if err != nil || string(gotIn) != "in-repo content" {
-		t.Fatalf("unexpected in-repo content (%v): %q", err, string(gotIn))
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(writtenIn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o644 {
-			t.Errorf("in-repo file mode = %o, want 0644", info.Mode().Perm())
-		}
-	}
+	assertSafeRepoWrite(t, "in-repo", filepath.Join(repo, "nested", "brief.md"), repo, "in-repo content", 0o644)
 
 	// 2. External write creates nested dirs and writes with 0600 on POSIX.
-	extOut := filepath.Join(outside, "sub", "brief.md")
-	writtenExt, err := WriteFileSafelyForRepo(extOut, repo, []byte("external content"))
-	if err != nil {
-		t.Fatalf("WriteFileSafelyForRepo(external) failed: %v", err)
-	}
-	gotExt, err := os.ReadFile(writtenExt)
-	if err != nil || string(gotExt) != "external content" {
-		t.Fatalf("unexpected external content (%v): %q", err, string(gotExt))
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(writtenExt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Errorf("external file mode = %o, want 0600", info.Mode().Perm())
-		}
-	}
+	assertSafeRepoWrite(t, "external", filepath.Join(outside, "sub", "brief.md"), repo, "external content", 0o600)
 
 	// 3. Reject blank, NUL, trailing separator, trailing "." / "..", and existing directory targets.
 	invalidPaths := []string{

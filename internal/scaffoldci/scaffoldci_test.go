@@ -37,6 +37,23 @@ func mustWriteProjectConfig(t *testing.T, repoRoot string, cfg *config.Config) {
 	}
 }
 
+func mustDefaultConfigForProfile(t *testing.T, profile string) *config.Config {
+	t.Helper()
+	cfg, err := config.DefaultConfigForProfile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func assertWorkflowMatchesLines(t *testing.T, label, got string, wantLines []string) {
+	t.Helper()
+	want := strings.Join(wantLines, "\n") + "\n"
+	if got != want {
+		t.Fatalf("%s mismatch:\ngot:\n%s\nwant:\n%s", label, got, want)
+	}
+}
+
 func extractUsesValues(wf string) []string {
 	var vals []string
 	for _, line := range strings.Split(wf, "\n") {
@@ -170,10 +187,7 @@ func TestScaffoldCIDefaultWorkflowSecurityAndExactStructure(t *testing.T) {
 	tmp := t.TempDir()
 
 	// 1. Strict profile with custom default_branch "release/next"
-	strictCfg, err := config.DefaultConfigForProfile("strict")
-	if err != nil {
-		t.Fatal(err)
-	}
+	strictCfg := mustDefaultConfigForProfile(t, "strict")
 	strictCfg.Harnesses = []string{"claude"}
 	strictCfg.Git.DefaultBranch = "release/next"
 
@@ -247,17 +261,10 @@ func TestScaffoldCIDefaultWorkflowSecurityAndExactStructure(t *testing.T) {
 		"        run: |",
 		"          "+StewardKitRunnerBin+" check-tests --json",
 	)
-	wantStrict := strings.Join(wantStrictLines, "\n") + "\n"
-
-	if strictText != wantStrict {
-		t.Fatalf("strict CI workflow mismatch:\ngot:\n%s\nwant:\n%s", strictText, wantStrict)
-	}
+	assertWorkflowMatchesLines(t, "strict CI workflow", strictText, wantStrictLines)
 
 	// 2. Standard profile: require_tests_doc_parity=false, check_doc_readers=true -> --doc-readers-only
-	stdCfg, err := config.DefaultConfigForProfile("standard")
-	if err != nil {
-		t.Fatal(err)
-	}
+	stdCfg := mustDefaultConfigForProfile(t, "standard")
 	stdCfg.Harnesses = []string{"claude"}
 	stdRepo := filepath.Join(tmp, "standard_repo")
 	mustWriteProjectConfig(t, stdRepo, stdCfg)
@@ -285,10 +292,7 @@ func TestScaffoldCIDefaultWorkflowSecurityAndExactStructure(t *testing.T) {
 
 func TestScaffoldCIWithCheckBarAndSyncNits(t *testing.T) {
 	tmp := t.TempDir()
-	cfg, err := config.DefaultConfigForProfile("standard")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg := mustDefaultConfigForProfile(t, "standard")
 	cfg.Harnesses = []string{"claude"}
 	cfg.Docs.NitsDir = "custom/nits-log"
 
@@ -403,17 +407,10 @@ func TestScaffoldCIWithCheckBarAndSyncNits(t *testing.T) {
 		"          fi",
 		`          `+StewardKitRunnerBin+` "${args[@]}"`,
 	)
-	wantNits := strings.Join(wantNitsLines, "\n") + "\n"
-
-	if nitsText != wantNits {
-		t.Fatalf("sync-nits workflow mismatch:\ngot:\n%s\nwant:\n%s", nitsText, wantNits)
-	}
+	assertWorkflowMatchesLines(t, "sync-nits workflow", nitsText, wantNitsLines)
 
 	// Disabled docs.nits_dir ("") fails closed before creating .github/workflows
-	noNitsCfg, err := config.DefaultConfigForProfile("standard")
-	if err != nil {
-		t.Fatal(err)
-	}
+	noNitsCfg := mustDefaultConfigForProfile(t, "standard")
 	noNitsCfg.Docs.NitsDir = ""
 	noNitsRepo := filepath.Join(tmp, "no_nits_repo")
 	mustWriteProjectConfig(t, noNitsRepo, noNitsCfg)

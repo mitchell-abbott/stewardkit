@@ -71,6 +71,7 @@ func resolveBackfillProfile(origParsed map[string]any) string {
 func simplifyBackfillSpecs(profile string) []backfillKeySpec {
 	def := DefaultSimplifyConfig(profile)
 	return []backfillKeySpec{
+		{key: "auto_sweep", tomlVal: tomlBool(def.AutoSweep), expected: def.AutoSweep},
 		{key: "dedup_prescreen", tomlVal: tomlBool(def.DedupPrescreen), expected: def.DedupPrescreen},
 		{key: "min_lines", tomlVal: fmt.Sprintf("%d", def.MinLines), expected: int64(def.MinLines)},
 		{key: "test_min_lines", tomlVal: fmt.Sprintf("%d", def.TestMinLines), expected: int64(def.TestMinLines)},

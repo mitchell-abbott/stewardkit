@@ -5,7 +5,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 )
 
@@ -26,34 +25,24 @@ type uninstallRepoJSONPayload struct {
 func (a *App) newUninstallRepoCommand() *cobra.Command {
 	var (
 		removeConfig bool
-		dryRun       bool
-		asJSON       bool
+		common       dryRunJSONFlags
 	)
 
-	cmd := &cobra.Command{
-		Use:   "uninstall-repo [repo]",
-		Short: "Remove stewardkit managed blocks from repo harness files (and optionally .stewardkit.toml).",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			repo, err := config.FindRepoRoot(repoArg)
-			if err != nil {
-				return a.emitError("uninstall-repo", err, asJSON)
-			}
-
+	cmd := a.newRepoCommand(
+		"uninstall-repo [repo]",
+		"Remove stewardkit managed blocks from repo harness files (and optionally .stewardkit.toml).",
+		"uninstall-repo",
+		&common.asJSON,
+		func(cmd *cobra.Command, repo string) error {
 			actions, err := installer.UninstallRepo(cmd.Context(), repo, installer.UninstallRepoOptions{
 				RemoveConfig: removeConfig,
-				DryRun:       dryRun,
+				DryRun:       common.dryRun,
 			})
 			if err != nil {
-				return a.emitError("uninstall-repo", err, asJSON)
+				return a.emitError("uninstall-repo", err, common.asJSON)
 			}
 
-			if asJSON {
+			if common.asJSON {
 				jsonActions := make([]uninstallActionJSON, len(actions))
 				for i, act := range actions {
 					jsonActions[i] = uninstallActionJSON{
@@ -62,21 +51,17 @@ func (a *App) newUninstallRepoCommand() *cobra.Command {
 						ByteSize: act.ByteSize,
 					}
 				}
-				payload := uninstallRepoJSONPayload{
+				return a.emitCommandJSON("uninstall-repo", uninstallRepoJSONPayload{
 					OK:           true,
 					Repo:         repo,
-					DryRun:       dryRun,
+					DryRun:       common.dryRun,
 					RemoveConfig: removeConfig,
 					Actions:      jsonActions,
-				}
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("uninstall-repo", err, false)
-				}
-				return nil
+				})
 			}
 
 			prefix := ""
-			if dryRun {
+			if common.dryRun {
 				prefix = "[dry-run] "
 			}
 			rows := make([][3]string, len(actions))
@@ -90,10 +75,9 @@ func (a *App) newUninstallRepoCommand() *cobra.Command {
 			printTable(a.Stdout, rows)
 			return nil
 		},
-	}
+	)
 
 	cmd.Flags().BoolVar(&removeConfig, "remove-config", false, "Also delete .stewardkit.toml from the repository root.")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output uninstall-repo actions as JSON.")
+	common.bind(cmd.Flags(), "", "Output uninstall-repo actions as JSON.")
 	return cmd
 }

@@ -137,35 +137,6 @@ type FindDocReadersOptions struct {
 	CollectParseErrors bool
 }
 
-func joinPreservingRaw(base, rel string) string {
-	sep := string(os.PathSeparator)
-	var parts []string
-	start := 0
-	for i := 0; i < len(rel); i++ {
-		if rel[i] == '/' || rel[i] == '\\' {
-			if i > start {
-				parts = append(parts, rel[start:i])
-			}
-			start = i + 1
-		}
-	}
-	if start < len(rel) {
-		parts = append(parts, rel[start:])
-	}
-	if len(parts) == 0 {
-		return base
-	}
-	tail := strings.Join(parts, sep)
-	if strings.HasSuffix(base, "/") || strings.HasSuffix(base, `\`) {
-		trimmed := strings.TrimRight(base, `/\`)
-		if trimmed == "" {
-			return sep + tail
-		}
-		return trimmed + sep + tail
-	}
-	return base + sep + tail
-}
-
 func relPosixPath(root, target string) (string, error) {
 	rel, err := filepath.Rel(root, target)
 	if err != nil {
@@ -182,7 +153,7 @@ func resolveContainedTestRoot(repoRoot, testRoot string) (string, string) {
 	if fsutil.IsAnchoredPath(raw) {
 		return "", fmt.Sprintf("test root '%s' must be a relative path inside %s", testRoot, repoRoot)
 	}
-	candidate := joinPreservingRaw(repoRoot, raw)
+	candidate := fsutil.JoinPreservingRaw(repoRoot, raw)
 	resolved, err := fsutil.ResolvePathStrictCycles(candidate)
 	if err != nil {
 		return "", fmt.Sprintf("test root '%s' cannot be resolved: %v", testRoot, err)
@@ -203,13 +174,13 @@ func normalizeRelPosix(rel string) string {
 	return rel
 }
 
-// openSubdirRoot opens direct child directory name inside parent as a confined
+// OpenSubdirRoot opens direct child directory name inside parent as a confined
 // *os.Root handle, rejecting symlinks, Windows NTFS directory junctions,
 // non-directories, and concurrent directory-swap races via Lstat + OpenRoot +
 // os.SameFile.
-func openSubdirRoot(parent *os.Root, name string) (*os.Root, bool) {
+func OpenSubdirRoot(parent *os.Root, name string) (*os.Root, bool) {
 	linfo, err := parent.Lstat(name)
-	if err != nil || isInfoSymlinkOrJunction(linfo) || !linfo.IsDir() {
+	if err != nil || fsutil.IsInfoSymlinkOrJunction(linfo) || !linfo.IsDir() {
 		return nil, false
 	}
 	child, err := parent.OpenRoot(name)
@@ -244,7 +215,7 @@ func openRelSubdirRoot(repoRootHandle *os.Root, startRelPosix string) (*os.Root,
 			}
 			return nil, false
 		}
-		next, ok := openSubdirRoot(cur, seg)
+		next, ok := OpenSubdirRoot(cur, seg)
 		if ownsCur {
 			_ = cur.Close()
 		}
@@ -255,6 +226,159 @@ func openRelSubdirRoot(repoRootHandle *os.Root, startRelPosix string) (*os.Root,
 		ownsCur = true
 	}
 	return cur, ownsCur
+}
+
+// RootWalkOptions configures confined pre-order directory traversal over an
+// already-open *os.Root handle.
+type RootWalkOptions struct {
+	// MaxDepth limits recursion depth (0 = startRoot only). Values <= 0 default
+	// to maxWalkDepth (256).
+	MaxDepth int
+	// StartRelPosix is the repo-relative POSIX prefix for startRoot ("" or "."
+	// for the repository root).
+	StartRelPosix string
+	// StartAbs is the optional absolute directory path corresponding to
+	// startRoot; when non-empty, VisitFile receives filepath.Join(curAbs, fname).
+	StartAbs string
+	// RejectPathSepInName skips directory entries whose base name contains '/' or '\'.
+	RejectPathSepInName bool
+	// VerifyEntryLstat runs curRoot.Lstat(name) + fsutil.IsInfoSymlinkOrJunction
+	// on candidate entries before classifying them (handles DT_UNKNOWN
+	// filesystems and Windows junctions/reparse points on files and dirs).
+	VerifyEntryLstat bool
+	// SkipDir returns true to prune a subdirectory before descending.
+	SkipDir func(name, childRelPosix string) bool
+	// MatchFile returns false to skip a regular file before sorting/visiting.
+	MatchFile func(name string) bool
+	// VisitFile is invoked in sorted pre-order for each matched regular file.
+	VisitFile func(dirRoot *os.Root, relFilePosix, absPath, fname string)
+}
+
+// WalkOpenRootPreOrder walks startRoot in deterministic pre-order (sorted
+// regular files first, then sorted subdirectories), descending exclusively via
+// verified OpenSubdirRoot handles.
+func WalkOpenRootPreOrder(startRoot *os.Root, opts RootWalkOptions) {
+	if startRoot == nil {
+		return
+	}
+	maxDepth := opts.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = maxWalkDepth
+	}
+	startRel := opts.StartRelPosix
+	if startRel == "." {
+		startRel = ""
+	}
+	joinRel := func(prefix, name string) string {
+		if prefix == "" {
+			return name
+		}
+		return prefix + "/" + name
+	}
+
+	var walk func(curRoot *os.Root, curRelPosix, curAbs string, depth int)
+	walk = func(curRoot *os.Root, curRelPosix, curAbs string, depth int) {
+		if depth > maxDepth {
+			return
+		}
+		dirFile, err := curRoot.Open(".")
+		if err != nil {
+			return
+		}
+		entries, readErr := dirFile.ReadDir(-1)
+		_ = dirFile.Close()
+		if readErr != nil {
+			return
+		}
+
+		var files []string
+		var dirs []string
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == "" || name == "." || name == ".." {
+				continue
+			}
+			if opts.RejectPathSepInName && strings.ContainsAny(name, `/\`) {
+				continue
+			}
+			typ := entry.Type()
+			if typ&os.ModeSymlink != 0 {
+				continue
+			}
+			if opts.VerifyEntryLstat {
+				if typ.IsDir() {
+					if depth >= maxDepth || (opts.SkipDir != nil && opts.SkipDir(name, joinRel(curRelPosix, name))) {
+						continue
+					}
+				} else if typ.IsRegular() {
+					if opts.MatchFile != nil && !opts.MatchFile(name) {
+						continue
+					}
+				} else if typ != 0 {
+					continue
+				}
+				linfo, lerr := curRoot.Lstat(name)
+				if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) {
+					continue
+				}
+				if linfo.IsDir() {
+					if depth >= maxDepth || (opts.SkipDir != nil && opts.SkipDir(name, joinRel(curRelPosix, name))) {
+						continue
+					}
+					dirs = append(dirs, name)
+					continue
+				}
+				if linfo.Mode().IsRegular() {
+					if opts.MatchFile != nil && !opts.MatchFile(name) {
+						continue
+					}
+					files = append(files, name)
+				}
+				continue
+			}
+			if typ.IsDir() {
+				if depth >= maxDepth || (opts.SkipDir != nil && opts.SkipDir(name, joinRel(curRelPosix, name))) {
+					continue
+				}
+				dirs = append(dirs, name)
+				continue
+			}
+			if typ.IsRegular() {
+				if opts.MatchFile == nil || opts.MatchFile(name) {
+					files = append(files, name)
+				}
+			}
+		}
+
+		sort.Strings(files)
+		sort.Strings(dirs)
+		if opts.VisitFile != nil {
+			for _, fname := range files {
+				absPath := ""
+				if curAbs != "" {
+					absPath = filepath.Join(curAbs, fname)
+				}
+				opts.VisitFile(curRoot, joinRel(curRelPosix, fname), absPath, fname)
+			}
+		}
+		if depth >= maxDepth {
+			return
+		}
+		for _, dname := range dirs {
+			childRoot, ok := OpenSubdirRoot(curRoot, dname)
+			if !ok {
+				continue
+			}
+			childAbs := ""
+			if curAbs != "" {
+				childAbs = filepath.Join(curAbs, dname)
+			}
+			walk(childRoot, joinRel(curRelPosix, dname), childAbs, depth+1)
+			_ = childRoot.Close()
+		}
+	}
+
+	walk(startRoot, startRel, opts.StartAbs, 0)
 }
 
 // walkRootPreOrder walks startRelPosix inside repoRootHandle in pre-order:
@@ -289,75 +413,15 @@ func walkRootPreOrder(
 		startAbs = filepath.Join(repoRootAbs, filepath.FromSlash(normStartRel))
 	}
 
-	var walk func(curRoot *os.Root, curRelPosix, curAbs string, depth int)
-	walk = func(curRoot *os.Root, curRelPosix, curAbs string, depth int) {
-		if depth > maxWalkDepth {
-			return
-		}
-		dirFile, err := curRoot.Open(".")
-		if err != nil {
-			return
-		}
-		entries, readErr := dirFile.ReadDir(-1)
-		_ = dirFile.Close()
-		if readErr != nil {
-			return
-		}
-
-		var files []string
-		var dirs []string
-		for _, entry := range entries {
-			name := entry.Name()
-			if name == "" || name == "." || name == ".." {
-				continue
-			}
-			typ := entry.Type()
-			if typ&os.ModeSymlink != 0 {
-				continue
-			}
-			if typ.IsDir() {
-				if skipDirs[name] {
-					continue
-				}
-				childRel := name
-				if curRelPosix != "." {
-					childRel = curRelPosix + "/" + name
-				}
-				if shouldPruneDir != nil && shouldPruneDir(childRel) {
-					continue
-				}
-				dirs = append(dirs, name)
-				continue
-			}
-			if typ.IsRegular() {
-				files = append(files, name)
-			}
-		}
-
-		sort.Strings(files)
-		sort.Strings(dirs)
-		for _, fname := range files {
-			childRel := fname
-			if curRelPosix != "." {
-				childRel = curRelPosix + "/" + fname
-			}
-			visitFile(curRoot, childRel, filepath.Join(curAbs, fname), fname)
-		}
-		for _, dname := range dirs {
-			childRoot, ok := openSubdirRoot(curRoot, dname)
-			if !ok {
-				continue
-			}
-			childRel := dname
-			if curRelPosix != "." {
-				childRel = curRelPosix + "/" + dname
-			}
-			walk(childRoot, childRel, filepath.Join(curAbs, dname), depth+1)
-			_ = childRoot.Close()
-		}
-	}
-
-	walk(startRoot, normStartRel, startAbs, 0)
+	WalkOpenRootPreOrder(startRoot, RootWalkOptions{
+		MaxDepth:      maxWalkDepth,
+		StartRelPosix: normStartRel,
+		StartAbs:      startAbs,
+		SkipDir: func(name, childRel string) bool {
+			return skipDirs[name] || (shouldPruneDir != nil && shouldPruneDir(childRel))
+		},
+		VisitFile: visitFile,
+	})
 }
 
 func fnmatchMatch(name, pattern string) bool {
@@ -1007,7 +1071,7 @@ func CheckTestsParity(repoRoot string, opts CheckOptions) (*TestParityReport, er
 
 	docCandidate := expandedDoc
 	if !fsutil.IsAnchoredPath(docsTestsPath) && !fsutil.IsAnchoredPath(expandedDoc) {
-		docCandidate = joinPreservingRaw(root, expandedDoc)
+		docCandidate = fsutil.JoinPreservingRaw(root, expandedDoc)
 	}
 
 	report := NewTestParityReport()

@@ -495,10 +495,7 @@ func psIsStmtStart(tokens []Token, idx int) bool {
 	if prev.Line < tokens[idx].Line {
 		return true
 	}
-	if prev.Kind == TokPunct && (prev.Value == ";" || prev.Value == "{" || prev.Value == "}") {
-		return true
-	}
-	return false
+	return prev.Kind == TokPunct && (prev.Value == ";" || prev.Value == "{" || prev.Value == "}")
 }
 
 func psIsMemberOrDecl(tokens []Token, idx int) bool {

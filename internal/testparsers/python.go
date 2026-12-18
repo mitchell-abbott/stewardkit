@@ -1397,11 +1397,8 @@ func (p *pyParser) isParenthesizedWithList() bool {
 					if sawAsAtDepth1 {
 						return true
 					}
-					if sawCommaAtDepth1 && i+1 < len(p.tokens) &&
-						p.tokens[i+1].kind == pyTokPunct && p.tokens[i+1].value == ":" {
-						return true
-					}
-					return false
+					return sawCommaAtDepth1 && i+1 < len(p.tokens) &&
+						p.tokens[i+1].kind == pyTokPunct && p.tokens[i+1].value == ":"
 				}
 			case ",":
 				if depth == 1 {
@@ -2836,10 +2833,6 @@ func pyNodeIsDirectTmpAnchor(sub *pyExpr, tmpVars map[string]bool) bool {
 	return false
 }
 
-func pyExprUsesTmpAnchor(expr *pyExpr, tmpVars map[string]bool) bool {
-	return pyExprUsesTmpAnchorCached(expr, tmpVars, nil)
-}
-
 // pyExprUsesTmpAnchorCached reports whether root or any descendant references a
 // tmp_path/tmpdir/pytest fixture variable or TemporaryDirectory/mkdtemp call.
 // When cache is non-nil (for an immutable tmpVars map), it runs an iterative
@@ -3068,22 +3061,16 @@ func pyIsPathCtor(callee *pyExpr) bool {
 	if callee.kind == pyExprName && callee.strVal == "Path" {
 		return true
 	}
-	if callee.kind == pyExprAttr && callee.strVal == "Path" &&
-		callee.left != nil && callee.left.kind == pyExprName && callee.left.strVal == "pathlib" {
-		return true
-	}
-	return false
+	return callee.kind == pyExprAttr && callee.strVal == "Path" &&
+		callee.left != nil && callee.left.kind == pyExprName && callee.left.strVal == "pathlib"
 }
 
 func pyIsOSPathJoin(callee *pyExpr) bool {
 	if callee == nil || callee.kind != pyExprAttr || callee.strVal != "join" || callee.left == nil {
 		return false
 	}
-	if callee.left.kind == pyExprAttr && callee.left.strVal == "path" &&
-		callee.left.left != nil && callee.left.left.kind == pyExprName && callee.left.left.strVal == "os" {
-		return true
-	}
-	return false
+	return callee.left.kind == pyExprAttr && callee.left.strVal == "path" &&
+		callee.left.left != nil && callee.left.left.kind == pyExprName && callee.left.left.strVal == "os"
 }
 
 func pyPathLiteralParts(expr *pyExpr) []string {
@@ -3227,10 +3214,6 @@ func pyExtractDocRefLayeredCached(expr *pyExpr, localDocVars, moduleDocVars map[
 
 func pyExtractDocRefCached(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool, tmpCache map[*pyExpr]bool) string {
 	return pyExtractDocRefLayeredCached(expr, docVars, nil, tmpVars, tmpCache)
-}
-
-func pyExtractDocRef(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool) string {
-	return pyExtractDocRefCached(expr, docVars, tmpVars, nil)
 }
 
 func pyGetOpenTargetArg(call *pyExpr) *pyExpr {
@@ -3420,7 +3403,7 @@ func pyScanFunctionForDocReaders(
 	var findings []DocReaderFinding
 	seenLines := make(map[int]bool)
 	// tmpVars is completely immutable after propagation above, so memoize
-	// pyExprUsesTmpAnchor bottom-up across the entire call-scanning pass.
+	// pyExprUsesTmpAnchorCached bottom-up across the entire call-scanning pass.
 	tmpAnchorCache := make(map[*pyExpr]bool)
 
 	pyWalkStmt(funcNode, nil, func(e *pyExpr) {

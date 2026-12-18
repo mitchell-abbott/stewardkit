@@ -194,6 +194,7 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 		fmt.Sprintf("installed_stale_days = %d", cfg.Specialists.InstalledStaleDays),
 		"",
 		"[stewardkit.simplify]",
+		fmt.Sprintf("auto_sweep = %s", tomlBool(cfg.Simplify.AutoSweep)),
 		fmt.Sprintf("dedup_prescreen = %s", tomlBool(cfg.Simplify.DedupPrescreen)),
 		fmt.Sprintf("min_lines = %d", cfg.Simplify.MinLines),
 		fmt.Sprintf("test_min_lines = %d", cfg.Simplify.TestMinLines),
@@ -262,6 +263,7 @@ type UserConfigInitOptions struct {
 	SpecialistsMinMatchScore      *float64
 	SpecialistsTTLDays            *int
 	SpecialistsInstalledStaleDays *int
+	SimplifyAutoSweep             *bool
 	SimplifyDedupPrescreen        *bool
 	SimplifyMinLines              *int
 	SimplifyTestMinLines          *int
@@ -402,6 +404,9 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 	}
 
 	simpChecked := DefaultSimplifyConfig(profile)
+	if opts.SimplifyAutoSweep != nil {
+		simpChecked.AutoSweep = *opts.SimplifyAutoSweep
+	}
 	if opts.SimplifyDedupPrescreen != nil {
 		simpChecked.DedupPrescreen = *opts.SimplifyDedupPrescreen
 	}
@@ -508,13 +513,18 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		}
 	}
 
+	emitSimplifyAutoSweep := opts.SimplifyAutoSweep != nil || opts.HasSimplifyDefaults
 	emitSimplifyDedup := opts.SimplifyDedupPrescreen != nil || opts.HasSimplifyDefaults
-	if emitSimplifyDedup ||
+	if emitSimplifyAutoSweep ||
+		emitSimplifyDedup ||
 		opts.SimplifyMinLines != nil ||
 		opts.SimplifyTestMinLines != nil ||
 		opts.SimplifyMinTokens != nil ||
 		opts.HasSimplifyIgnoreGlobs {
 		lines = append(lines, "", "[stewardkit.simplify]")
+		if emitSimplifyAutoSweep {
+			lines = append(lines, fmt.Sprintf("auto_sweep = %s", tomlBool(simpChecked.AutoSweep)))
+		}
 		if emitSimplifyDedup {
 			lines = append(lines, fmt.Sprintf("dedup_prescreen = %s", tomlBool(simpChecked.DedupPrescreen)))
 		}

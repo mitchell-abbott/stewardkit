@@ -124,27 +124,19 @@ func resolveScaffoldTarget(root string, rootExists bool, relDoc string) (string,
 	return relDoc, nil
 }
 
-// InitRepo initializes `.stewardkit.toml`, optional starter docs, optional hardened
-// GitHub Actions CI workflows, optional `.gitignore` / `.gitattributes` entries, and
-// managed harness rule files inside repoRoot.
-func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncReport, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	root, err := resolveRepoRoot(repoRoot)
-	if err != nil {
-		return nil, err
-	}
+type initScaffoldEntry struct {
+	relPath string
+	content string
+}
 
-	profile := "standard"
-	if opts.Profile != nil {
-		profile = *opts.Profile
+func optOrDefault[T any](ptr *T, fallback T) T {
+	if ptr != nil {
+		return *ptr
 	}
-	base, err := config.DefaultConfigForProfile(profile)
-	if err != nil {
-		return nil, err
-	}
+	return fallback
+}
 
+func buildInitDocsConfig(opts InitOptions, base *config.Config) (config.DocsConfig, string, error) {
 	defDocs := config.DefaultDocsConfig()
 	defaultIntent := defDocs.Intent
 	defaultHowItWorks := defDocs.HowItWorks
@@ -160,39 +152,32 @@ func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncRepo
 	}
 
 	docsCfg := config.DocsConfig{
-		Intent:      defaultIntent,
-		HowItWorks:  defaultHowItWorks,
-		Tests:       defaultTests,
-		Findings:    defaultFindings,
-		NitsDir:     defDocs.NitsDir,
-		Timezone:    "local",
-		ClockFormat: "12h",
-	}
-	if opts.DocsIntent != nil {
-		docsCfg.Intent = *opts.DocsIntent
-	}
-	if opts.DocsHowItWorks != nil {
-		docsCfg.HowItWorks = *opts.DocsHowItWorks
-	}
-	if opts.DocsTests != nil {
-		docsCfg.Tests = *opts.DocsTests
-	}
-	if opts.DocsFindings != nil {
-		docsCfg.Findings = *opts.DocsFindings
-	}
-	if opts.NitsDir != nil {
-		docsCfg.NitsDir = *opts.NitsDir
-	}
-	if opts.Timezone != nil {
-		docsCfg.Timezone = *opts.Timezone
-	}
-	if opts.ClockFormat != nil {
-		docsCfg.ClockFormat = *opts.ClockFormat
+		Intent:      optOrDefault(opts.DocsIntent, defaultIntent),
+		HowItWorks:  optOrDefault(opts.DocsHowItWorks, defaultHowItWorks),
+		Tests:       optOrDefault(opts.DocsTests, defaultTests),
+		Findings:    optOrDefault(opts.DocsFindings, defaultFindings),
+		NitsDir:     optOrDefault(opts.NitsDir, defDocs.NitsDir),
+		Timezone:    optOrDefault(opts.Timezone, "local"),
+		ClockFormat: optOrDefault(opts.ClockFormat, "12h"),
 	}
 
 	// Validate docsCfg early so normalized values drive exempt_review_files / protected_files
 	// identically to Python's DocsConfig.__post_init__.
 	if err := docsCfg.Validate(); err != nil {
+		return config.DocsConfig{}, "", err
+	}
+	return docsCfg, defaultDeliveryMode, nil
+}
+
+func buildInitConfig(opts InitOptions) (*config.Config, error) {
+	profile := optOrDefault(opts.Profile, "standard")
+	base, err := config.DefaultConfigForProfile(profile)
+	if err != nil {
+		return nil, err
+	}
+
+	docsCfg, defaultDeliveryMode, err := buildInitDocsConfig(opts, base)
+	if err != nil {
 		return nil, err
 	}
 
@@ -209,66 +194,6 @@ func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncRepo
 		return nil, err
 	}
 
-	orchMode := base.OrchestrationMode
-	if opts.OrchestrationMode != nil {
-		orchMode = *opts.OrchestrationMode
-	}
-	reqSpec := base.RequireSpecialistSkills
-	if opts.RequireSpecialistSkills != nil {
-		reqSpec = *opts.RequireSpecialistSkills
-	}
-	agFile := "AGENTS.md"
-	if opts.AntigravityFile != nil {
-		agFile = *opts.AntigravityFile
-	}
-	copilotApplyTo := "**"
-	if opts.CopilotApplyTo != nil {
-		copilotApplyTo = *opts.CopilotApplyTo
-	}
-	catalog := config.DefaultSpecialistCatalog
-	if opts.RecommendedSpecialistCatalog != nil {
-		catalog = *opts.RecommendedSpecialistCatalog
-	}
-	defaultBranch := "main"
-	if opts.DefaultBranch != nil {
-		defaultBranch = *opts.DefaultBranch
-	}
-	deliveryMode := defaultDeliveryMode
-	if opts.DeliveryMode != nil {
-		deliveryMode = *opts.DeliveryMode
-	}
-	mergeStrategy := "no-ff"
-	if opts.MergeStrategy != nil {
-		mergeStrategy = *opts.MergeStrategy
-	}
-	pushPolicy := config.DefaultGitPushPolicy
-	if opts.PushPolicy != nil {
-		pushPolicy = *opts.PushPolicy
-	}
-	minFreeDiskGB := 5.0
-	if opts.MinFreeDiskGB != nil {
-		minFreeDiskGB = *opts.MinFreeDiskGB
-	}
-	diskCheckPath := ""
-	if opts.DiskCheckPath != nil {
-		diskCheckPath = *opts.DiskCheckPath
-	}
-	realCasesOnly := base.Bar.RealCasesOnly
-	if opts.RealCasesOnly != nil {
-		realCasesOnly = *opts.RealCasesOnly
-	}
-	reqTestsParity := base.Bar.RequireTestsDocParity
-	if opts.RequireTestsDocParity != nil {
-		reqTestsParity = *opts.RequireTestsDocParity
-	}
-	securityAudit := true
-	if opts.SecurityAudit != nil {
-		securityAudit = *opts.SecurityAudit
-	}
-	performanceAudit := true
-	if opts.PerformanceAudit != nil {
-		performanceAudit = *opts.PerformanceAudit
-	}
 	testRoots := []string{"tests"}
 	if len(opts.TestRoots) > 0 {
 		testRoots = slices.Clone(opts.TestRoots)
@@ -277,33 +202,33 @@ func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncRepo
 	cfg := &config.Config{
 		SchemaVersion:                config.CurrentSchemaVersion,
 		Profile:                      base.Profile,
-		OrchestrationMode:            orchMode,
-		RequireSpecialistSkills:      reqSpec,
+		OrchestrationMode:            optOrDefault(opts.OrchestrationMode, base.OrchestrationMode),
+		RequireSpecialistSkills:      optOrDefault(opts.RequireSpecialistSkills, base.RequireSpecialistSkills),
 		Harnesses:                    normalizedHarnesses,
-		AntigravityFile:              agFile,
+		AntigravityFile:              optOrDefault(opts.AntigravityFile, "AGENTS.md"),
 		JunieLegacyGuidelines:        opts.JunieLegacyGuidelines,
-		CopilotApplyTo:               copilotApplyTo,
+		CopilotApplyTo:               optOrDefault(opts.CopilotApplyTo, "**"),
 		SkillsMode:                   "global",
-		RecommendedSpecialistCatalog: catalog,
+		RecommendedSpecialistCatalog: optOrDefault(opts.RecommendedSpecialistCatalog, config.DefaultSpecialistCatalog),
 		Git: config.GitConfig{
-			DefaultBranch:      defaultBranch,
-			DeliveryMode:       deliveryMode,
-			MergeStrategy:      mergeStrategy,
-			PushPolicy:         pushPolicy,
+			DefaultBranch:      optOrDefault(opts.DefaultBranch, "main"),
+			DeliveryMode:       optOrDefault(opts.DeliveryMode, defaultDeliveryMode),
+			MergeStrategy:      optOrDefault(opts.MergeStrategy, "no-ff"),
+			PushPolicy:         optOrDefault(opts.PushPolicy, config.DefaultGitPushPolicy),
 			BlockedStagedGlobs: slices.Clone(config.DefaultBlockedStagedGlobs),
 		},
 		Hygiene: config.HygieneConfig{
-			MinFreeDiskGB:             minFreeDiskGB,
-			DiskCheckPath:             diskCheckPath,
+			MinFreeDiskGB:             optOrDefault(opts.MinFreeDiskGB, 5.0),
+			DiskCheckPath:             optOrDefault(opts.DiskCheckPath, ""),
 			MaxFollowupsBeforeCheckin: base.Hygiene.MaxFollowupsBeforeCheckin,
 			AllowOvernightLoops:       base.Hygiene.AllowOvernightLoops,
 		},
 		Bar: config.BarConfig{
-			RealCasesOnly:         realCasesOnly,
+			RealCasesOnly:         optOrDefault(opts.RealCasesOnly, base.Bar.RealCasesOnly),
 			NoTestFiguresInDocs:   base.Bar.NoTestFiguresInDocs,
-			RequireTestsDocParity: reqTestsParity,
-			SecurityAudit:         securityAudit,
-			PerformanceAudit:      performanceAudit,
+			RequireTestsDocParity: optOrDefault(opts.RequireTestsDocParity, base.Bar.RequireTestsDocParity),
+			SecurityAudit:         optOrDefault(opts.SecurityAudit, true),
+			PerformanceAudit:      optOrDefault(opts.PerformanceAudit, true),
 			ProtectedFiles:        []string{docsCfg.Intent},
 			ExemptReviewFiles:     exemptFiles,
 		},
@@ -320,176 +245,188 @@ func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncRepo
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	return cfg, nil
+}
 
-	rootExists, err := dirExists(root)
+func planInitScaffolds(root string, rootExists bool, cfg *config.Config, opts InitOptions) ([]initScaffoldEntry, error) {
+	if !opts.ScaffoldDocs {
+		return nil, nil
+	}
+	var scaffolds []initScaffoldEntry
+
+	intentTarget, err := resolveScaffoldTarget(root, rootExists, cfg.Docs.Intent)
 	if err != nil {
 		return nil, err
 	}
+	scaffolds = append(scaffolds, initScaffoldEntry{relPath: intentTarget, content: templates.RenderIntentScaffold()})
 
-	type scaffoldEntry struct {
-		relPath string
-		content string
+	howTarget, err := resolveScaffoldTarget(root, rootExists, cfg.Docs.HowItWorks)
+	if err != nil {
+		return nil, err
 	}
-	var scaffolds []scaffoldEntry
-	if opts.ScaffoldDocs {
-		intentTarget, err := resolveScaffoldTarget(root, rootExists, cfg.Docs.Intent)
+	scaffolds = append(scaffolds, initScaffoldEntry{relPath: howTarget, content: templates.RenderHowItWorksScaffold()})
+
+	if cfg.Bar.RequireTestsDocParity {
+		testsTarget, err := resolveScaffoldTarget(root, rootExists, cfg.Docs.Tests)
 		if err != nil {
 			return nil, err
 		}
-		scaffolds = append(scaffolds, scaffoldEntry{relPath: intentTarget, content: templates.RenderIntentScaffold()})
-
-		howTarget, err := resolveScaffoldTarget(root, rootExists, cfg.Docs.HowItWorks)
-		if err != nil {
-			return nil, err
-		}
-		scaffolds = append(scaffolds, scaffoldEntry{relPath: howTarget, content: templates.RenderHowItWorksScaffold()})
-
-		if cfg.Bar.RequireTestsDocParity {
-			testsTarget, err := resolveScaffoldTarget(root, rootExists, cfg.Docs.Tests)
+		scaffolds = append(scaffolds, initScaffoldEntry{relPath: testsTarget, content: templates.RenderTestsScaffold(cfg)})
+	}
+	if cfg.Profile != "light" {
+		if cfg.Docs.Findings != "" {
+			findingsTarget, err := resolveScaffoldTarget(root, rootExists, cfg.Docs.Findings)
 			if err != nil {
 				return nil, err
 			}
-			scaffolds = append(scaffolds, scaffoldEntry{relPath: testsTarget, content: templates.RenderTestsScaffold(cfg)})
+			var findingsContent string
+			if findingsTarget != cfg.Docs.Findings {
+				findingsContent = templates.RenderFindingsDirReadme(cfg)
+			} else {
+				findingsContent = templates.RenderFindingsScaffold(cfg)
+			}
+			scaffolds = append(scaffolds, initScaffoldEntry{relPath: findingsTarget, content: findingsContent})
 		}
-		if cfg.Profile != "light" {
-			if cfg.Docs.Findings != "" {
-				findingsTarget, err := resolveScaffoldTarget(root, rootExists, cfg.Docs.Findings)
-				if err != nil {
-					return nil, err
-				}
-				var findingsContent string
-				if findingsTarget != cfg.Docs.Findings {
-					findingsContent = templates.RenderFindingsDirReadme(cfg)
-				} else {
-					findingsContent = templates.RenderFindingsScaffold(cfg)
-				}
-				scaffolds = append(scaffolds, scaffoldEntry{relPath: findingsTarget, content: findingsContent})
-			}
-			if cfg.Docs.NitsDir != "" {
-				scaffolds = append(scaffolds, scaffoldEntry{
-					relPath: cfg.Docs.NitsDir + "/README.md",
-					content: templates.ScaffoldNitsReadme(cfg),
-				})
-			}
+		if cfg.Docs.NitsDir != "" {
+			scaffolds = append(scaffolds, initScaffoldEntry{
+				relPath: cfg.Docs.NitsDir + "/README.md",
+				content: templates.ScaffoldNitsReadme(cfg),
+			})
 		}
 	}
+	return scaffolds, nil
+}
 
+func prevalidateRegularUTF8File(root, relPath string) error {
+	absPath, err := fsutil.EnsureContained(root, relPath)
+	if err != nil {
+		return &config.ConfigError{Msg: err.Error(), Err: err}
+	}
+	info, lerr := os.Lstat(absPath)
+	if lerr != nil {
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return &config.ConfigError{Msg: fmt.Sprintf("%s must be a regular file: %s", relPath, absPath)}
+	}
+	if _, rerr := fsutil.ReadRegularUTF8InRoot(root, relPath, MaxManagedFileBytes); rerr != nil {
+		return &config.ConfigError{Msg: rerr.Error(), Err: rerr}
+	}
+	return nil
+}
+
+func prevalidateInitTargets(
+	ctx context.Context,
+	root string,
+	rootExists bool,
+	cfg *config.Config,
+	opts InitOptions,
+	scaffolds []initScaffoldEntry,
+) error {
 	if opts.ScaffoldCI {
 		if _, err := scaffoldci.ValidateWorkflowBranch(cfg.Git.DefaultBranch); err != nil {
-			return nil, err
+			return err
 		}
 	}
-
-	// Pre-validate everything fail-closed BEFORE writing any file.
 	if opts.UpdateGitattributes && cfg.Docs.NitsDir != "" {
 		if _, err := FormatGitattributesPattern(cfg.Docs.NitsDir + "/*.md"); err != nil {
-			return nil, err
+			return err
 		}
 	}
-
-	if rootExists {
-		if err := func() error {
-			cfgFile, err := fsutil.EnsureContained(root, config.ConfigFilename)
-			if err != nil {
-				return &config.ConfigError{Msg: err.Error(), Err: err}
-			}
-			if _, lerr := os.Lstat(cfgFile); lerr == nil && !opts.Force {
-				return &config.ConfigError{
-					Msg: fmt.Sprintf(
-						"%s already exists in %s; edit it and run `stewardkit sync`, or pass `--force` to overwrite.",
-						config.ConfigFilename,
-						root,
-					),
-				}
-			}
-			rootHandle, err := os.OpenRoot(root)
-			if err != nil {
-				return &config.ConfigError{
-					Msg: fmt.Sprintf("unable to open repository root %s: %v", root, err),
-					Err: err,
-				}
-			}
-			defer rootHandle.Close()
-
-			for _, sc := range scaffolds {
-				if _, err := fsutil.EnsureContained(root, sc.relPath); err != nil {
-					return &config.ConfigError{Msg: err.Error(), Err: err}
-				}
-				if err := validateExistingAncestorDirs(rootHandle, sc.relPath); err != nil {
-					return err
-				}
-			}
-			if opts.ScaffoldCI {
-				if _, err := scaffoldci.ScaffoldCI(ctx, root, scaffoldci.Options{
-					WithCheckBar: false,
-					WithSyncNits: false,
-					Force:        opts.Force,
-					DryRun:       true,
-					Config:       cfg,
-				}); err != nil {
-					return err
-				}
-			}
-			for _, target := range harnesses.RepoManagedTargets(cfg) {
-				targetAbs, err := fsutil.EnsureContained(root, target.RelPath)
-				if err != nil {
-					return &config.ConfigError{Msg: err.Error(), Err: err}
-				}
-				if err := validateExistingAncestorDirs(rootHandle, target.RelPath); err != nil {
-					return err
-				}
-				if info, lerr := os.Lstat(targetAbs); lerr == nil && !info.Mode().IsRegular() {
-					return &config.ConfigError{
-						Msg: fmt.Sprintf("managed target path is not a regular file: %s", target.RelPath),
-					}
-				}
-			}
-			if opts.UpdateGitignore {
-				giAbs, err := fsutil.EnsureContained(root, ".gitignore")
-				if err != nil {
-					return &config.ConfigError{Msg: err.Error(), Err: err}
-				}
-				if info, lerr := os.Lstat(giAbs); lerr == nil {
-					if !info.Mode().IsRegular() {
-						return &config.ConfigError{Msg: fmt.Sprintf(".gitignore must be a regular file: %s", giAbs)}
-					}
-					if _, rerr := fsutil.ReadRegularUTF8InRoot(root, ".gitignore", MaxManagedFileBytes); rerr != nil {
-						return &config.ConfigError{Msg: rerr.Error(), Err: rerr}
-					}
-				}
-			}
-			if opts.UpdateGitattributes && cfg.Docs.NitsDir != "" {
-				gaAbs, err := fsutil.EnsureContained(root, ".gitattributes")
-				if err != nil {
-					return &config.ConfigError{Msg: err.Error(), Err: err}
-				}
-				if info, lerr := os.Lstat(gaAbs); lerr == nil {
-					if !info.Mode().IsRegular() {
-						return &config.ConfigError{Msg: fmt.Sprintf(".gitattributes must be a regular file: %s", gaAbs)}
-					}
-					if _, rerr := fsutil.ReadRegularUTF8InRoot(root, ".gitattributes", MaxManagedFileBytes); rerr != nil {
-						return &config.ConfigError{Msg: rerr.Error(), Err: rerr}
-					}
-				}
-			}
-			return nil
-		}(); err != nil {
-			return nil, err
-		}
+	if !rootExists {
+		return nil
 	}
 
-	if !opts.DryRun {
-		if !rootExists {
-			if err := os.MkdirAll(root, 0o755); err != nil {
-				return nil, &config.ConfigError{Msg: err.Error(), Err: err}
-			}
-			rootExists = true
-		}
-		if _, err := config.WriteConfig(root, cfg, opts.Full); err != nil {
-			return nil, err
+	cfgFile, err := fsutil.EnsureContained(root, config.ConfigFilename)
+	if err != nil {
+		return &config.ConfigError{Msg: err.Error(), Err: err}
+	}
+	if _, lerr := os.Lstat(cfgFile); lerr == nil && !opts.Force {
+		return &config.ConfigError{
+			Msg: fmt.Sprintf(
+				"%s already exists in %s; edit it and run `stewardkit sync`, or pass `--force` to overwrite.",
+				config.ConfigFilename,
+				root,
+			),
 		}
 	}
+	rootHandle, err := os.OpenRoot(root)
+	if err != nil {
+		return &config.ConfigError{
+			Msg: fmt.Sprintf("unable to open repository root %s: %v", root, err),
+			Err: err,
+		}
+	}
+	defer rootHandle.Close()
 
+	for _, sc := range scaffolds {
+		if _, err := fsutil.EnsureContained(root, sc.relPath); err != nil {
+			return &config.ConfigError{Msg: err.Error(), Err: err}
+		}
+		if err := validateExistingAncestorDirs(rootHandle, sc.relPath); err != nil {
+			return err
+		}
+	}
+	if opts.ScaffoldCI {
+		if _, err := scaffoldci.ScaffoldCI(ctx, root, scaffoldci.Options{
+			WithCheckBar: false,
+			WithSyncNits: false,
+			Force:        opts.Force,
+			DryRun:       true,
+			Config:       cfg,
+		}); err != nil {
+			return err
+		}
+	}
+	for _, target := range harnesses.RepoManagedTargets(cfg) {
+		targetAbs, err := fsutil.EnsureContained(root, target.RelPath)
+		if err != nil {
+			return &config.ConfigError{Msg: err.Error(), Err: err}
+		}
+		if err := validateExistingAncestorDirs(rootHandle, target.RelPath); err != nil {
+			return err
+		}
+		if info, lerr := os.Lstat(targetAbs); lerr == nil && !info.Mode().IsRegular() {
+			return &config.ConfigError{
+				Msg: fmt.Sprintf("managed target path is not a regular file: %s", target.RelPath),
+			}
+		}
+	}
+	if opts.UpdateGitignore {
+		if err := prevalidateRegularUTF8File(root, ".gitignore"); err != nil {
+			return err
+		}
+	}
+	if opts.UpdateGitattributes && cfg.Docs.NitsDir != "" {
+		if err := prevalidateRegularUTF8File(root, ".gitattributes"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeInitConfig(root string, rootExists *bool, cfg *config.Config, opts InitOptions) error {
+	if opts.DryRun {
+		return nil
+	}
+	if !*rootExists {
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			return &config.ConfigError{Msg: err.Error(), Err: err}
+		}
+		*rootExists = true
+	}
+	_, err := config.WriteConfig(root, cfg, opts.Full)
+	return err
+}
+
+func applyInitScaffolds(
+	ctx context.Context,
+	root string,
+	rootExists bool,
+	cfg *config.Config,
+	opts InitOptions,
+	scaffolds []initScaffoldEntry,
+) ([]string, error) {
 	scaffolded := make([]string, 0, len(scaffolds)+1)
 	if opts.ScaffoldDocs {
 		for _, sc := range scaffolds {
@@ -533,23 +470,71 @@ func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncRepo
 			}
 		}
 	}
+	return scaffolded, nil
+}
 
-	var gitignoreStatus *string
+func applyInitGitFiles(root string, cfg *config.Config, opts InitOptions) (gitignoreStatus, gitattributesStatus *string, err error) {
 	if opts.UpdateGitignore {
-		st, err := UpdateGitignoreFile(root, opts.DryRun)
-		if err != nil {
-			return nil, err
+		st, gerr := UpdateGitignoreFile(root, opts.DryRun)
+		if gerr != nil {
+			return nil, nil, gerr
 		}
 		gitignoreStatus = strPtr(st)
 	}
-
-	var gitattributesStatus *string
 	if opts.UpdateGitattributes {
-		st, err := UpdateGitattributesFile(root, cfg.Docs.NitsDir, opts.DryRun)
-		if err != nil {
-			return nil, err
+		st, gerr := UpdateGitattributesFile(root, cfg.Docs.NitsDir, opts.DryRun)
+		if gerr != nil {
+			return nil, nil, gerr
 		}
 		gitattributesStatus = strPtr(st)
+	}
+	return gitignoreStatus, gitattributesStatus, nil
+}
+
+// InitRepo initializes `.stewardkit.toml`, optional starter docs, optional hardened
+// GitHub Actions CI workflows, optional `.gitignore` / `.gitattributes` entries, and
+// managed harness rule files inside repoRoot.
+func InitRepo(ctx context.Context, repoRoot string, opts InitOptions) (*SyncReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	root, err := resolveRepoRoot(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	cfg, err := buildInitConfig(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	rootExists, err := dirExists(root)
+	if err != nil {
+		return nil, err
+	}
+
+	scaffolds, err := planInitScaffolds(root, rootExists, cfg, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	// Pre-validate everything fail-closed BEFORE writing any file.
+	if err := prevalidateInitTargets(ctx, root, rootExists, cfg, opts, scaffolds); err != nil {
+		return nil, err
+	}
+
+	if err := writeInitConfig(root, &rootExists, cfg, opts); err != nil {
+		return nil, err
+	}
+
+	scaffolded, err := applyInitScaffolds(ctx, root, rootExists, cfg, opts, scaffolds)
+	if err != nil {
+		return nil, err
+	}
+
+	gitignoreStatus, gitattributesStatus, err := applyInitGitFiles(root, cfg, opts)
+	if err != nil {
+		return nil, err
 	}
 
 	report, err := SyncRepo(ctx, root, SyncOptions{

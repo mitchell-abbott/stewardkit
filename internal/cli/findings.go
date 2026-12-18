@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -74,10 +75,7 @@ func (a *App) emitFindingsResult(command string, res *findings.FindingsActionRes
 			RenderedMarkdown: res.RenderedMarkdown,
 			Detail:           res.Detail,
 		}
-		if err := emitJSON(a.Stdout, payload); err != nil {
-			return a.emitError(command, err, false)
-		}
-		return nil
+		return a.emitCommandJSON(command, payload)
 	}
 
 	if res.StorageMode == "chat" {
@@ -105,22 +103,54 @@ func (a *App) emitFindingsResult(command string, res *findings.FindingsActionRes
 }
 
 func (a *App) newFindingsCommand() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "findings",
-		Short: "Deterministically list, record, drop, complete, or archive findings ledger entries.",
-		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return fmt.Errorf("missing subcommand for findings (available: record, drop, complete, archive, list)")
-		},
-	}
-
-	cmd.AddCommand(
+	return newParentCommand(
+		"findings",
+		"Deterministically list, record, drop, complete, or archive findings ledger entries.",
 		a.newFindingsRecordCommand(),
 		a.newFindingsDropCommand(),
 		a.newFindingsCompleteCommand(),
 		a.newFindingsArchiveCommand(),
 		a.newFindingsListCommand(),
 	)
+}
+
+type findingsActionParams struct {
+	repoArg string
+	homeDir string
+	branch  *string
+	dryRun  bool
+}
+
+func (a *App) newFindingsActionCommand(
+	useName, short, branchUsage string,
+	bindExtra func(cmd *cobra.Command),
+	run func(ctx context.Context, p findingsActionParams) (*findings.FindingsActionResult, error),
+) *cobra.Command {
+	var (
+		branch string
+		common dryRunHomeJSONFlags
+	)
+	cmdName := "findings " + useName
+	resultLabel := "findings_" + useName
+	cmd := a.newRepoArgHomeCommand(useName+" [repo]", short, cmdName, &common.homeJSONFlags, func(cmd *cobra.Command, repoArg, homeDir string) error {
+		p := findingsActionParams{
+			repoArg: repoArg,
+			homeDir: homeDir,
+			dryRun:  common.dryRun,
+		}
+		applyChangedFlag(cmd.Flags(), "branch", branch, &p.branch)
+
+		res, err := run(cmd.Context(), p)
+		if err != nil {
+			return a.emitError(cmdName, err, common.asJSON)
+		}
+		return a.emitFindingsResult(resultLabel, res, common.asJSON)
+	})
+	if bindExtra != nil {
+		bindExtra(cmd)
+	}
+	cmd.Flags().StringVar(&branch, "branch", "", branchUsage)
+	common.bind(cmd.Flags(), "", "Output result as JSON.")
 	return cmd
 }
 
@@ -131,69 +161,41 @@ func (a *App) newFindingsRecordCommand() *cobra.Command {
 		summary      string
 		triage       string
 		bar          string
-		branch       string
 		branchStatus string
 		step         string
-		dryRun       bool
-		homeFlag     string
-		asJSON       bool
 	)
 
-	cmd := &cobra.Command{
-		Use:   "record [repo]",
-		Short: "Record or update a finding row in the configured findings ledger.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("findings record", err, asJSON)
-			}
-
-			opts := findings.RecordOptions{
+	return a.newFindingsActionCommand(
+		"record",
+		"Record or update a finding row in the configured findings ledger.",
+		"Branch name override (default: auto-detected current git branch).",
+		func(cmd *cobra.Command) {
+			cmd.Flags().StringVar(&findingID, "id", "", "Unique finding ID.")
+			cmd.Flags().StringVar(&status, "status", "", "Finding status (never deletes rows).")
+			cmd.Flags().StringVar(&summary, "summary", "", "Concise finding summary.")
+			cmd.Flags().StringVar(&triage, "triage", "", "Optional triage column value (e.g., Keep).")
+			cmd.Flags().StringVar(&bar, "bar", "", "Optional Bar category column value.")
+			cmd.Flags().StringVar(&branchStatus, "branch-status", "", "Optional status text to update in the Current Branch table.")
+			cmd.Flags().StringVar(&step, "step", "", "Optional timestamped step heading to insert in the active branch section.")
+			_ = cmd.MarkFlagRequired("id")
+			_ = cmd.MarkFlagRequired("status")
+			_ = cmd.MarkFlagRequired("summary")
+		},
+		func(ctx context.Context, p findingsActionParams) (*findings.FindingsActionResult, error) {
+			return findings.RecordFinding(ctx, p.repoArg, findings.RecordOptions{
 				FindingID:    findingID,
 				Status:       status,
 				Summary:      summary,
 				Triage:       triage,
 				Bar:          bar,
+				Branch:       p.branch,
 				BranchStatus: branchStatus,
 				Step:         step,
-				DryRun:       dryRun,
-				HomeDir:      homeDir,
-			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
-
-			res, err := findings.RecordFinding(cmd.Context(), repoArg, opts)
-			if err != nil {
-				return a.emitError("findings record", err, asJSON)
-			}
-			return a.emitFindingsResult("findings_record", res, asJSON)
+				DryRun:       p.dryRun,
+				HomeDir:      p.homeDir,
+			})
 		},
-	}
-
-	cmd.Flags().StringVar(&findingID, "id", "", "Unique finding ID.")
-	cmd.Flags().StringVar(&status, "status", "", "Finding status (never deletes rows).")
-	cmd.Flags().StringVar(&summary, "summary", "", "Concise finding summary.")
-	cmd.Flags().StringVar(&triage, "triage", "", "Optional triage column value (e.g., Keep).")
-	cmd.Flags().StringVar(&bar, "bar", "", "Optional Bar category column value.")
-	cmd.Flags().StringVar(&branch, "branch", "", "Branch name override (default: auto-detected current git branch).")
-	cmd.Flags().StringVar(&branchStatus, "branch-status", "", "Optional status text to update in the Current Branch table.")
-	cmd.Flags().StringVar(&step, "step", "", "Optional timestamped step heading to insert in the active branch section.")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output result as JSON.")
-
-	_ = cmd.MarkFlagRequired("id")
-	_ = cmd.MarkFlagRequired("status")
-	_ = cmd.MarkFlagRequired("summary")
-	return cmd
+	)
 }
 
 func (a *App) newFindingsDropCommand() *cobra.Command {
@@ -201,211 +203,115 @@ func (a *App) newFindingsDropCommand() *cobra.Command {
 		findingID string
 		reason    string
 		summary   string
-		branch    string
-		dryRun    bool
-		homeFlag  string
-		asJSON    bool
 	)
 
-	cmd := &cobra.Command{
-		Use:   "drop [repo]",
-		Short: "Mark a finding Dropped with a mandatory reason and timestamp (never deletes rows).",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("findings drop", err, asJSON)
-			}
-
-			opts := findings.DropOptions{
+	return a.newFindingsActionCommand(
+		"drop",
+		"Mark a finding Dropped with a mandatory reason and timestamp (never deletes rows).",
+		"Branch name override (default: auto-detected current git branch).",
+		func(cmd *cobra.Command) {
+			cmd.Flags().StringVar(&findingID, "id", "", "Finding ID to mark Dropped.")
+			cmd.Flags().StringVar(&reason, "reason", "", "Mandatory reason for dropping the finding.")
+			cmd.Flags().StringVar(&summary, "summary", "", "Optional summary override.")
+			_ = cmd.MarkFlagRequired("id")
+			_ = cmd.MarkFlagRequired("reason")
+		},
+		func(ctx context.Context, p findingsActionParams) (*findings.FindingsActionResult, error) {
+			return findings.DropFinding(ctx, p.repoArg, findings.DropOptions{
 				FindingID: findingID,
 				Reason:    reason,
 				Summary:   summary,
-				DryRun:    dryRun,
-				HomeDir:   homeDir,
-			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
-
-			res, err := findings.DropFinding(cmd.Context(), repoArg, opts)
-			if err != nil {
-				return a.emitError("findings drop", err, asJSON)
-			}
-			return a.emitFindingsResult("findings_drop", res, asJSON)
+				Branch:    p.branch,
+				DryRun:    p.dryRun,
+				HomeDir:   p.homeDir,
+			})
 		},
-	}
-
-	cmd.Flags().StringVar(&findingID, "id", "", "Finding ID to mark Dropped.")
-	cmd.Flags().StringVar(&reason, "reason", "", "Mandatory reason for dropping the finding.")
-	cmd.Flags().StringVar(&summary, "summary", "", "Optional summary override.")
-	cmd.Flags().StringVar(&branch, "branch", "", "Branch name override (default: auto-detected current git branch).")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output result as JSON.")
-
-	_ = cmd.MarkFlagRequired("id")
-	_ = cmd.MarkFlagRequired("reason")
-	return cmd
+	)
 }
 
 func (a *App) newFindingsCompleteCommand() *cobra.Command {
 	var (
 		summary     string
-		branch      string
 		mergeCommit string
-		dryRun      bool
-		homeFlag    string
-		asJSON      bool
 	)
 
-	cmd := &cobra.Command{
-		Use:   "complete [repo]",
-		Short: "Stamp branch completion with timestamp, optional merge commit SHA, and summary.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("findings complete", err, asJSON)
-			}
-
-			opts := findings.CompleteOptions{
-				Summary:     summary,
-				MergeCommit: mergeCommit,
-				DryRun:      dryRun,
-				HomeDir:     homeDir,
-			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
-
-			res, err := findings.CompleteBranch(cmd.Context(), repoArg, opts)
-			if err != nil {
-				return a.emitError("findings complete", err, asJSON)
-			}
-			return a.emitFindingsResult("findings_complete", res, asJSON)
+	return a.newFindingsActionCommand(
+		"complete",
+		"Stamp branch completion with timestamp, optional merge commit SHA, and summary.",
+		"Branch name override (default: auto-detected current git branch).",
+		func(cmd *cobra.Command) {
+			cmd.Flags().StringVar(&summary, "summary", "", "Completion summary for the branch.")
+			cmd.Flags().StringVar(&mergeCommit, "merge-commit", "", "Optional hexadecimal merge commit SHA (7-64 hex chars).")
+			_ = cmd.MarkFlagRequired("summary")
 		},
-	}
-
-	cmd.Flags().StringVar(&summary, "summary", "", "Completion summary for the branch.")
-	cmd.Flags().StringVar(&branch, "branch", "", "Branch name override (default: auto-detected current git branch).")
-	cmd.Flags().StringVar(&mergeCommit, "merge-commit", "", "Optional hexadecimal merge commit SHA (7-64 hex chars).")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output result as JSON.")
-
-	_ = cmd.MarkFlagRequired("summary")
-	return cmd
+		func(ctx context.Context, p findingsActionParams) (*findings.FindingsActionResult, error) {
+			return findings.CompleteBranch(ctx, p.repoArg, findings.CompleteOptions{
+				Summary:     summary,
+				Branch:      p.branch,
+				MergeCommit: mergeCommit,
+				DryRun:      p.dryRun,
+				HomeDir:     p.homeDir,
+			})
+		},
+	)
 }
 
 func (a *App) newFindingsArchiveCommand() *cobra.Command {
 	var (
-		branch     string
 		deleteFile bool
 		keepRecent int
-		dryRun     bool
-		homeFlag   string
-		asJSON     bool
 	)
 
-	cmd := &cobra.Command{
-		Use:   "archive [repo]",
-		Short: "Archive completed branch history (single-file) or archive/delete a per-branch findings file.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("findings archive", err, asJSON)
-			}
-
-			opts := findings.ArchiveOptions{
+	return a.newFindingsActionCommand(
+		"archive",
+		"Archive completed branch history (single-file) or archive/delete a per-branch findings file.",
+		"Branch name for per-branch findings directory mode (default: current git branch).",
+		func(cmd *cobra.Command) {
+			cmd.Flags().BoolVar(&deleteFile, "delete", false, "Delete a per-branch findings file instead of moving to archive/ (rejected in single-file mode).")
+			cmd.Flags().IntVar(&keepRecent, "keep-recent", 0, "Number of newest Completed Branches rows to retain in single-file mode (default: 0).")
+		},
+		func(ctx context.Context, p findingsActionParams) (*findings.FindingsActionResult, error) {
+			return findings.ArchiveFindings(ctx, p.repoArg, findings.ArchiveOptions{
+				Branch:     p.branch,
 				Delete:     deleteFile,
 				KeepRecent: keepRecent,
-				DryRun:     dryRun,
-				HomeDir:    homeDir,
-			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
-
-			res, err := findings.ArchiveFindings(cmd.Context(), repoArg, opts)
-			if err != nil {
-				return a.emitError("findings archive", err, asJSON)
-			}
-			return a.emitFindingsResult("findings_archive", res, asJSON)
+				DryRun:     p.dryRun,
+				HomeDir:    p.homeDir,
+			})
 		},
-	}
-
-	cmd.Flags().StringVar(&branch, "branch", "", "Branch name for per-branch findings directory mode (default: current git branch).")
-	cmd.Flags().BoolVar(&deleteFile, "delete", false, "Delete a per-branch findings file instead of moving to archive/ (rejected in single-file mode).")
-	cmd.Flags().IntVar(&keepRecent, "keep-recent", 0, "Number of newest Completed Branches rows to retain in single-file mode (default: 0).")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output result as JSON.")
-	return cmd
+	)
 }
 
 func (a *App) newFindingsListCommand() *cobra.Command {
 	var (
-		status   string
-		branch   string
-		homeFlag string
-		asJSON   bool
+		status string
+		branch string
+		common homeJSONFlags
 	)
 
-	cmd := &cobra.Command{
-		Use:   "list [repo]",
-		Short: "List, filter, and summarize active findings ledger entries with follow-up and drop-reason gates.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("findings list", err, asJSON)
-			}
-
+	cmd := a.newRepoArgHomeCommand(
+		"list [repo]",
+		"List, filter, and summarize active findings ledger entries with follow-up and drop-reason gates.",
+		"findings list",
+		&common,
+		func(cmd *cobra.Command, repoArg, homeDir string) error {
 			opts := findings.ListOptions{
 				StatusFilter: status,
 				HomeDir:      homeDir,
 			}
-			if cmd.Flags().Changed("branch") {
-				b := branch
-				opts.Branch = &b
-			}
+			applyChangedFlag(cmd.Flags(), "branch", branch, &opts.Branch)
 
 			res, err := findings.ListFindings(cmd.Context(), repoArg, opts)
 			if err != nil {
-				return a.emitError("findings list", err, asJSON)
+				return a.emitError("findings list", err, common.asJSON)
 			}
 
-			if asJSON {
+			if common.asJSON {
 				items := res.Items
 				if items == nil {
 					items = []findings.FindingItem{}
 				}
-				payload := findingsListJSONPayload{
+				return a.emitCommandJSON("findings list", findingsListJSONPayload{
 					OK:                        true,
 					Mode:                      res.Mode,
 					StateMode:                 res.StateMode,
@@ -423,11 +329,7 @@ func (a *App) newFindingsListCommand() *cobra.Command {
 					FollowupCheckinRequired:   res.FollowupCheckinRequired,
 					MissingDropReasons:        nonNilStrings(res.MissingDropReasons),
 					Items:                     items,
-				}
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("findings list", err, false)
-				}
-				return nil
+				})
 			}
 
 			rows := make([][3]string, 0, len(res.Items)+3)
@@ -506,11 +408,10 @@ func (a *App) newFindingsListCommand() *cobra.Command {
 			printTable(a.Stdout, rows)
 			return nil
 		},
-	}
+	)
 
 	cmd.Flags().StringVar(&status, "status", "all", "Filter findings by status category (all, open, closed, dropped, followup).")
 	cmd.Flags().StringVar(&branch, "branch", "", "Branch name override for per-branch findings directory mode (default: auto-detected current git branch).")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output findings list as JSON.")
+	common.bind(cmd.Flags(), "Output findings list as JSON.")
 	return cmd
 }

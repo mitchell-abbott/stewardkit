@@ -91,509 +91,516 @@ func omcInstallMode() string {
 	return "symlink"
 }
 
-func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	tmp := makeTempDirResolved(t)
-	kit := omcMakeKit(t, tmp)
-	home := filepath.Join(tmp, "home")
-
+func omcInstallGlobalAll(t *testing.T, ctx context.Context, kit, home string) {
+	t.Helper()
 	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
 		KitRoot:    kit,
 		HomeDir:    home,
 		Mode:       omcInstallMode(),
 		InstallAll: true,
 	}); err != nil {
-		t.Fatalf("InstallGlobal failed: %v", err)
+		t.Fatalf("InstallGlobal(%s) failed: %v", filepath.Base(home), err)
 	}
+}
+
+func omcInitStrictTailorOffRepo(t *testing.T, ctx context.Context, repo, mode, branch string) {
+	t.Helper()
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		Profile:                 omcStrPtr("strict"),
+		OrchestrationMode:       omcStrPtr(mode),
+		Harnesses:               []string{"claude"},
+		RequireSpecialistSkills: omcBoolPtr(true),
+		RequireTestsDocParity:   omcBoolPtr(false),
+		MinFreeDiskGB:           omcFloatPtr(0.0),
+	}); err != nil {
+		t.Fatalf("InitRepo(%s) failed: %v", mode, err)
+	}
+	repoCfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+	if err != nil {
+		t.Fatalf("Load(%s) failed: %v", mode, err)
+	}
+	repoCfg.Specialists.TailorMissing = "off"
+	if _, err := config.WriteConfig(repo, repoCfg, false); err != nil {
+		t.Fatalf("WriteConfig(%s off) failed: %v", mode, err)
+	}
+	omcInitGitWithFeatureCommit(t, repo, branch)
+}
+
+func omcAssertModeHumanPhrases(t *testing.T, mode, label, output, singleAbsent, autoPresent, subagentsPresent string) {
+	t.Helper()
+	switch mode {
+	case "single-agent":
+		if !strings.Contains(output, "advisory in single-agent mode; specialist skills not required") ||
+			strings.Contains(output, singleAbsent) {
+			t.Errorf("[%s] unexpected %s:\n%s", mode, label, output)
+		}
+	case "auto":
+		if !strings.Contains(output, autoPresent) ||
+			!strings.Contains(output, "Phased Single-Agent Fallback") {
+			t.Errorf("[%s] unexpected %s:\n%s", mode, label, output)
+		}
+	default:
+		if !strings.Contains(output, subagentsPresent) ||
+			strings.Contains(output, "Phased Single-Agent Fallback") {
+			t.Errorf("[%s] unexpected %s:\n%s", mode, label, output)
+		}
+	}
+}
+
+func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := makeTempDirResolved(t)
+	kit := omcMakeKit(t, tmp)
+	home := filepath.Join(tmp, "home")
+	omcInstallGlobalAll(t, ctx, kit, home)
 
 	for _, mode := range []string{"subagents", "auto", "single-agent"} {
 		mode := mode
-		repo := filepath.Join(tmp, "repo_"+strings.ReplaceAll(mode, "-", "_"))
-		if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
-			Profile:                 omcStrPtr("strict"),
-			OrchestrationMode:       omcStrPtr(mode),
-			Harnesses:               []string{"claude"},
-			RequireSpecialistSkills: omcBoolPtr(true),
-			RequireTestsDocParity:   omcBoolPtr(false),
-			MinFreeDiskGB:           omcFloatPtr(0.0),
-		}); err != nil {
-			t.Fatalf("InitRepo(%s) failed: %v", mode, err)
-		}
-		// Explicitly test legacy tailor_missing = "off" pause/fail contract across all orchestration modes.
-		repoCfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
-		if err != nil {
-			t.Fatalf("Load(%s) failed: %v", mode, err)
-		}
-		repoCfg.Specialists.TailorMissing = "off"
-		if _, err := config.WriteConfig(repo, repoCfg, false); err != nil {
-			t.Fatalf("WriteConfig(%s off) failed: %v", mode, err)
-		}
-		omcInitGitWithFeatureCommit(t, repo, "feat/mode-contract")
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			repo := filepath.Join(tmp, "repo_"+strings.ReplaceAll(mode, "-", "_"))
+			// Explicitly test legacy tailor_missing = "off" pause/fail contract across all orchestration modes.
+			omcInitStrictTailorOffRepo(t, ctx, repo, mode, "feat/mode-contract")
 
-		// 0. config & sync honor orchestration_mode cleanly
-		code, cfgJSON, errOut := runCLI(t, nil, "config", repo, "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[%s] config --json failed (%d): out=%s err=%s", mode, code, cfgJSON, errOut)
-		}
-		var cfgPayload map[string]any
-		if err := json.Unmarshal([]byte(cfgJSON), &cfgPayload); err != nil {
-			t.Fatalf("[%s] invalid config JSON: %v\n%s", mode, err, cfgJSON)
-		}
-		cfgInner, _ := cfgPayload["config"].(map[string]any)
-		if cfgInner["orchestration_mode"] != mode || cfgPayload["mode"] != "project" || cfgPayload["profile"] != "strict" {
-			t.Errorf("[%s] unexpected config payload: mode=%v profile=%v orch=%v",
-				mode, cfgPayload["mode"], cfgPayload["profile"], cfgInner["orchestration_mode"])
-		}
-
-		code, syncJSON, errOut := runCLI(t, nil, "sync", repo, "--check", "--json")
-		if code != 0 {
-			t.Fatalf("[%s] sync --check --json failed (%d): out=%s err=%s", mode, code, syncJSON, errOut)
-		}
-		var syncPayload map[string]any
-		if err := json.Unmarshal([]byte(syncJSON), &syncPayload); err != nil {
-			t.Fatalf("[%s] invalid sync JSON: %v", mode, err)
-		}
-		if syncPayload["ok"] != true {
-			t.Errorf("[%s] sync --check ok=%v, want true", mode, syncPayload["ok"])
-		}
-
-		// 1. doctor: single-agent skips specialists with PASS; auto/subagents FAIL with remediation hint,
-		//    and --allow-missing-specialists downgrades FAIL -> WARN.
-		docRep, err := doctor.RunDoctor(ctx, repo, doctor.DoctorOptions{
-			HomeDir:     home,
-			KitRoot:     kit,
-			DiskUsageFn: omcAmpleDisk,
-		})
-		if err != nil {
-			t.Fatalf("[%s] RunDoctor failed: %v", mode, err)
-		}
-		specChk := omcFindCheck(t, docRep.Checks, "specialists")
-		syncChk := omcFindCheck(t, docRep.Checks, "repo_sync")
-		if syncChk.Status != checks.StatusPass {
-			t.Errorf("[%s] doctor repo_sync = %+v, want PASS", mode, syncChk)
-		}
-		if mode == "single-agent" {
-			if doctor.HasFailures(docRep.Checks) {
-				t.Errorf("[%s] doctor expected 0 failures, got checks=%+v", mode, docRep.Checks)
-			}
-			if specChk.Status != checks.StatusPass || !strings.Contains(specChk.Detail, "skipped (orchestration_mode = single-agent)") {
-				t.Errorf("[%s] unexpected specialists check: %+v", mode, specChk)
-			}
-		} else {
-			if !doctor.HasFailures(docRep.Checks) {
-				t.Errorf("[%s] doctor expected failures when specialists missing", mode)
-			}
-			if specChk.Status != checks.StatusFail {
-				t.Errorf("[%s] specialists status = %q, want FAIL", mode, specChk.Status)
-			}
-			if !strings.Contains(specChk.Detail, "orchestration_mode = 'single-agent'") ||
-				!strings.Contains(specChk.Detail, "--allow-missing-specialists") {
-				t.Errorf("[%s] specialists detail missing remediation hint: %q", mode, specChk.Detail)
-			}
-
-			// --allow-missing-specialists downgrades FAIL -> WARN and exits 0
-			code, docAllowJSON, errOut := runCLI(t, nil,
-				"doctor", repo,
-				"--home", home,
-				"--kit-root", kit,
-				"--min-free-disk-gb", "0",
-				"--allow-missing-specialists",
-				"--json",
-			)
+			// 0. config & sync honor orchestration_mode cleanly
+			code, cfgJSON, errOut := runCLI(t, nil, "config", repo, "--home", home, "--json")
 			if code != 0 {
-				t.Fatalf("[%s] doctor --allow-missing-specialists expected exit 0, got %d (out=%s err=%s)",
-					mode, code, docAllowJSON, errOut)
+				t.Fatalf("[%s] config --json failed (%d): out=%s err=%s", mode, code, cfgJSON, errOut)
 			}
-			var docAllowPayload struct {
-				OK     bool                 `json:"ok"`
-				Checks []checks.CheckResult `json:"checks"`
+			var cfgPayload map[string]any
+			if err := json.Unmarshal([]byte(cfgJSON), &cfgPayload); err != nil {
+				t.Fatalf("[%s] invalid config JSON: %v\n%s", mode, err, cfgJSON)
 			}
-			if err := json.Unmarshal([]byte(docAllowJSON), &docAllowPayload); err != nil {
-				t.Fatalf("[%s] invalid doctor JSON: %v", mode, err)
+			cfgInner, _ := cfgPayload["config"].(map[string]any)
+			if cfgInner["orchestration_mode"] != mode || cfgPayload["mode"] != "project" || cfgPayload["profile"] != "strict" {
+				t.Errorf("[%s] unexpected config payload: mode=%v profile=%v orch=%v",
+					mode, cfgPayload["mode"], cfgPayload["profile"], cfgInner["orchestration_mode"])
 			}
-			if !docAllowPayload.OK {
-				t.Errorf("[%s] doctor --allow-missing-specialists ok=false, want true", mode)
-			}
-			allowSpec := omcFindCheck(t, docAllowPayload.Checks, "specialists")
-			if allowSpec.Status != checks.StatusWarn || !strings.Contains(allowSpec.Detail, "--allow-missing-specialists") {
-				t.Errorf("[%s] --allow-missing-specialists specialists = %+v, want WARN with flag hint", mode, allowSpec)
-			}
-		}
 
-		// 1b. doctor with require_specialist_skills = false: never FAILs across any orchestration_mode
-		//     - Empty default catalog -> PASS across all modes
-		//     - Explicit custom catalog -> PASS in single-agent, WARN with catalog in subagents/auto
-		repoNoReq := filepath.Join(tmp, "repo_noreq_"+strings.ReplaceAll(mode, "-", "_"))
-		if _, err := installer.InitRepo(ctx, repoNoReq, installer.InitOptions{
-			Profile:                 omcStrPtr("standard"),
-			OrchestrationMode:       omcStrPtr(mode),
-			Harnesses:               []string{"claude"},
-			RequireSpecialistSkills: omcBoolPtr(false),
-			RequireTestsDocParity:   omcBoolPtr(false),
-			MinFreeDiskGB:           omcFloatPtr(0.0),
-		}); err != nil {
-			t.Fatalf("[%s] InitRepo(noreq) failed: %v", mode, err)
-		}
-		noReqDoc, err := doctor.RunDoctor(ctx, repoNoReq, doctor.DoctorOptions{
-			HomeDir:     home,
-			KitRoot:     kit,
-			DiskUsageFn: omcAmpleDisk,
+			code, syncJSON, errOut := runCLI(t, nil, "sync", repo, "--check", "--json")
+			if code != 0 {
+				t.Fatalf("[%s] sync --check --json failed (%d): out=%s err=%s", mode, code, syncJSON, errOut)
+			}
+			var syncPayload map[string]any
+			if err := json.Unmarshal([]byte(syncJSON), &syncPayload); err != nil {
+				t.Fatalf("[%s] invalid sync JSON: %v", mode, err)
+			}
+			if syncPayload["ok"] != true {
+				t.Errorf("[%s] sync --check ok=%v, want true", mode, syncPayload["ok"])
+			}
+
+			// 1. doctor: single-agent skips specialists with PASS; auto/subagents FAIL with remediation hint,
+			//    and --allow-missing-specialists downgrades FAIL -> WARN.
+			docRep, err := doctor.RunDoctor(ctx, repo, doctor.DoctorOptions{
+				HomeDir:     home,
+				KitRoot:     kit,
+				DiskUsageFn: omcAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("[%s] RunDoctor failed: %v", mode, err)
+			}
+			specChk := omcFindCheck(t, docRep.Checks, "specialists")
+			syncChk := omcFindCheck(t, docRep.Checks, "repo_sync")
+			if syncChk.Status != checks.StatusPass {
+				t.Errorf("[%s] doctor repo_sync = %+v, want PASS", mode, syncChk)
+			}
+			if mode == "single-agent" {
+				if doctor.HasFailures(docRep.Checks) {
+					t.Errorf("[%s] doctor expected 0 failures, got checks=%+v", mode, docRep.Checks)
+				}
+				if specChk.Status != checks.StatusPass || !strings.Contains(specChk.Detail, "skipped (orchestration_mode = single-agent)") {
+					t.Errorf("[%s] unexpected specialists check: %+v", mode, specChk)
+				}
+			} else {
+				if !doctor.HasFailures(docRep.Checks) {
+					t.Errorf("[%s] doctor expected failures when specialists missing", mode)
+				}
+				if specChk.Status != checks.StatusFail {
+					t.Errorf("[%s] specialists status = %q, want FAIL", mode, specChk.Status)
+				}
+				if !strings.Contains(specChk.Detail, "orchestration_mode = 'single-agent'") ||
+					!strings.Contains(specChk.Detail, "--allow-missing-specialists") {
+					t.Errorf("[%s] specialists detail missing remediation hint: %q", mode, specChk.Detail)
+				}
+
+				// --allow-missing-specialists downgrades FAIL -> WARN and exits 0
+				code, docAllowJSON, errOut := runCLI(t, nil,
+					"doctor", repo,
+					"--home", home,
+					"--kit-root", kit,
+					"--min-free-disk-gb", "0",
+					"--allow-missing-specialists",
+					"--json",
+				)
+				if code != 0 {
+					t.Fatalf("[%s] doctor --allow-missing-specialists expected exit 0, got %d (out=%s err=%s)",
+						mode, code, docAllowJSON, errOut)
+				}
+				var docAllowPayload struct {
+					OK     bool                 `json:"ok"`
+					Checks []checks.CheckResult `json:"checks"`
+				}
+				if err := json.Unmarshal([]byte(docAllowJSON), &docAllowPayload); err != nil {
+					t.Fatalf("[%s] invalid doctor JSON: %v", mode, err)
+				}
+				if !docAllowPayload.OK {
+					t.Errorf("[%s] doctor --allow-missing-specialists ok=false, want true", mode)
+				}
+				allowSpec := omcFindCheck(t, docAllowPayload.Checks, "specialists")
+				if allowSpec.Status != checks.StatusWarn || !strings.Contains(allowSpec.Detail, "--allow-missing-specialists") {
+					t.Errorf("[%s] --allow-missing-specialists specialists = %+v, want WARN with flag hint", mode, allowSpec)
+				}
+			}
+
+			// 1b. doctor with require_specialist_skills = false: never FAILs across any orchestration_mode
+			//     - Empty default catalog -> PASS across all modes
+			//     - Explicit custom catalog -> PASS in single-agent, WARN with catalog in subagents/auto
+			repoNoReq := filepath.Join(tmp, "repo_noreq_"+strings.ReplaceAll(mode, "-", "_"))
+			if _, err := installer.InitRepo(ctx, repoNoReq, installer.InitOptions{
+				Profile:                 omcStrPtr("standard"),
+				OrchestrationMode:       omcStrPtr(mode),
+				Harnesses:               []string{"claude"},
+				RequireSpecialistSkills: omcBoolPtr(false),
+				RequireTestsDocParity:   omcBoolPtr(false),
+				MinFreeDiskGB:           omcFloatPtr(0.0),
+			}); err != nil {
+				t.Fatalf("[%s] InitRepo(noreq) failed: %v", mode, err)
+			}
+			noReqDoc, err := doctor.RunDoctor(ctx, repoNoReq, doctor.DoctorOptions{
+				HomeDir:     home,
+				KitRoot:     kit,
+				DiskUsageFn: omcAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("[%s] RunDoctor(noreq) failed: %v", mode, err)
+			}
+			if doctor.HasFailures(noReqDoc.Checks) {
+				t.Errorf("[%s] require_specialist_skills=false should not fail doctor: %+v", mode, noReqDoc.Checks)
+			}
+			noReqSpec := omcFindCheck(t, noReqDoc.Checks, "specialists")
+			if noReqSpec.Status != checks.StatusPass {
+				t.Errorf("[%s] noreq default empty catalog specialists = %+v, want PASS", mode, noReqSpec)
+			}
+
+			const customCatalog = "https://example.com/custom-catalog"
+			noReqCfg, err := config.Load(ctx, repoNoReq, config.LoadOptions{DisableLocal: true, DisableUser: true})
+			if err != nil {
+				t.Fatalf("[%s] Load(noreq) failed: %v", mode, err)
+			}
+			noReqCfg.RecommendedSpecialistCatalog = customCatalog
+			noReqCfg.Specialists.TailorMissing = "off"
+			if _, err := config.WriteConfig(repoNoReq, noReqCfg, false); err != nil {
+				t.Fatalf("[%s] WriteConfig(noreq custom catalog) failed: %v", mode, err)
+			}
+			noReqCatDoc, err := doctor.RunDoctor(ctx, repoNoReq, doctor.DoctorOptions{
+				HomeDir:     home,
+				KitRoot:     kit,
+				DiskUsageFn: omcAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("[%s] RunDoctor(noreq custom catalog) failed: %v", mode, err)
+			}
+			noReqCatSpec := omcFindCheck(t, noReqCatDoc.Checks, "specialists")
+			if mode == "single-agent" {
+				if noReqCatSpec.Status != checks.StatusPass {
+					t.Errorf("[%s] noreq custom catalog specialists = %+v, want PASS", mode, noReqCatSpec)
+				}
+			} else if noReqCatSpec.Status != checks.StatusWarn || !strings.Contains(noReqCatSpec.Detail, customCatalog) {
+				t.Errorf("[%s] noreq custom catalog specialists = %+v, want WARN with custom catalog", mode, noReqCatSpec)
+			}
+
+			// 2. skills list (API + CLI JSON & human)
+			inv, err := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
+				RepoRoot: repo,
+				HomeDir:  home,
+			})
+			if err != nil {
+				t.Fatalf("[%s] DiscoverSkills failed: %v", mode, err)
+			}
+			if inv.OrchestrationMode != mode {
+				t.Errorf("[%s] inventory.OrchestrationMode = %q, want %q", mode, inv.OrchestrationMode, mode)
+			}
+
+			code, listOut, errOut := runCLI(t, nil, "skills", "list", repo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] skills list --json failed (%d): %s %s", mode, code, listOut, errOut)
+			}
+			var listJSON map[string]any
+			if err := json.Unmarshal([]byte(listOut), &listJSON); err != nil {
+				t.Fatalf("[%s] invalid skills list JSON: %v", mode, err)
+			}
+			if listJSON["orchestration_mode"] != mode {
+				t.Errorf("[%s] skills list JSON orchestration_mode = %v, want %q", mode, listJSON["orchestration_mode"], mode)
+			}
+
+			code, listHuman, errOut := runCLI(t, nil, "skills", "list", repo, "--home", home)
+			if code != 0 {
+				t.Fatalf("[%s] skills list human failed (%d): %s %s", mode, code, listHuman, errOut)
+			}
+			omcAssertModeHumanPhrases(t, mode, "skills list human", listHuman,
+				"require_specialist_skills = true", "when delegating", "require_specialist_skills = true")
+
+			// 3. skills match <query> (CLI JSON & human)
+			code, queryOut, errOut := runCLI(t, nil, "skills", "match", "backend", "--repo", repo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] skills match --json failed (%d): %s %s", mode, code, queryOut, errOut)
+			}
+			var queryJSON map[string]any
+			if err := json.Unmarshal([]byte(queryOut), &queryJSON); err != nil {
+				t.Fatalf("[%s] invalid skills match JSON: %v", mode, err)
+			}
+			if queryJSON["orchestration_mode"] != mode {
+				t.Errorf("[%s] skills match JSON orchestration_mode = %v, want %q", mode, queryJSON["orchestration_mode"], mode)
+			}
+
+			code, queryHuman, errOut := runCLI(t, nil, "skills", "match", "backend", "--repo", repo, "--home", home)
+			if code != 0 {
+				t.Fatalf("[%s] skills match human failed (%d): %s %s", mode, code, queryHuman, errOut)
+			}
+			omcAssertModeHumanPhrases(t, mode, "skills match human", queryHuman,
+				"pause for owner approval", "pause for owner approval when delegating", "pause for owner approval)")
+
+			// 4. skills match --from-diff (API + CLI JSON & human)
+			_, routing, _, err := skills.MatchSkillsFromDiff(ctx, repo, skills.MatchFromDiffOptions{
+				HomeDir: home,
+			})
+			if err != nil {
+				t.Fatalf("[%s] MatchSkillsFromDiff failed: %v", mode, err)
+			}
+			if routing.OrchestrationMode != mode {
+				t.Errorf("[%s] routing.OrchestrationMode = %q, want %q", mode, routing.OrchestrationMode, mode)
+			}
+			domNames := omcDomainSet(routing.Domains)
+			if mode == "single-agent" {
+				if routing.PauseRequired || domNames["git-workflow"] || domNames["triage"] {
+					t.Errorf("[%s] single-agent routing should not pause or include git-workflow/triage: %+v", mode, routing)
+				}
+			} else {
+				if !routing.PauseRequired || !domNames["git-workflow"] || !domNames["triage"] {
+					t.Errorf("[%s] routing expected PauseRequired + git-workflow + triage: %+v", mode, routing)
+				}
+			}
+
+			code, diffOut, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] skills match --from-diff --json failed (%d): %s %s", mode, code, diffOut, errOut)
+			}
+			var diffJSON map[string]any
+			if err := json.Unmarshal([]byte(diffOut), &diffJSON); err != nil {
+				t.Fatalf("[%s] invalid diff JSON: %v", mode, err)
+			}
+			if diffJSON["orchestration_mode"] != mode || diffJSON["pause_required"] != (mode != "single-agent") {
+				t.Errorf("[%s] unexpected diff JSON: orch=%v pause=%v", mode, diffJSON["orchestration_mode"], diffJSON["pause_required"])
+			}
+
+			code, diffHuman, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home)
+			if code != 0 {
+				t.Fatalf("[%s] skills match --from-diff human failed (%d): %s %s", mode, code, diffHuman, errOut)
+			}
+			switch mode {
+			case "single-agent":
+				if !strings.Contains(diffHuman, "advisory in single-agent mode; specialist skills not required") ||
+					strings.Contains(diffHuman, "WARN") ||
+					strings.Contains(diffHuman, "pause") {
+					t.Errorf("[%s] unexpected diff human:\n%s", mode, diffHuman)
+				}
+			case "auto":
+				if !strings.Contains(diffHuman, "WARN") ||
+					!strings.Contains(diffHuman, "when delegating") ||
+					!strings.Contains(diffHuman, "Phased Single-Agent Fallback") {
+					t.Errorf("[%s] unexpected diff human:\n%s", mode, diffHuman)
+				}
+			default:
+				if !strings.Contains(diffHuman, "WARN") ||
+					!strings.Contains(diffHuman, "pause") ||
+					strings.Contains(diffHuman, "Phased Single-Agent Fallback") {
+					t.Errorf("[%s] unexpected diff human:\n%s", mode, diffHuman)
+				}
+			}
+
+			// 5. sweep-prep (API + CLI JSON & human + bundle Markdown)
+			spRep, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+				HomeDir:     home,
+				DiskUsageFn: omcAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("[%s] PrepareSweep failed: %v", mode, err)
+			}
+			if !spRep.OK || spRep.OrchestrationMode != mode || spRep.SpecialistRouting == nil || spRep.SpecialistRouting.OrchestrationMode != mode {
+				t.Fatalf("[%s] unexpected sweep-prep report: ok=%v mode=%q routing=%+v",
+					mode, spRep.OK, spRep.OrchestrationMode, spRep.SpecialistRouting)
+			}
+			wantModeBullet := fmt.Sprintf("- **Orchestration Mode:** `%s`", mode)
+			if !strings.Contains(spRep.BundleMarkdown, wantModeBullet) {
+				t.Errorf("[%s] bundle missing %q", mode, wantModeBullet)
+			}
+			spDomains := omcDomainSet(spRep.SpecialistRouting.Domains)
+			switch mode {
+			case "single-agent":
+				if spRep.SpecialistRouting.PauseRequired || spDomains["git-workflow"] || spDomains["triage"] {
+					t.Errorf("[%s] sweep-prep single-agent routing mismatch: %+v", mode, spRep.SpecialistRouting)
+				}
+				wantAdvisory := "_Advisory only (`orchestration_mode = single-agent`): subagent delegation is inactive; specialist binding and pause checks are not required._"
+				if !strings.Contains(spRep.BundleMarkdown, wantAdvisory) || strings.Contains(spRep.BundleMarkdown, "**Pause Required") {
+					t.Errorf("[%s] unexpected single-agent bundle markdown", mode)
+				}
+			case "auto":
+				if !spRep.SpecialistRouting.PauseRequired || !spDomains["git-workflow"] || !spDomains["triage"] {
+					t.Errorf("[%s] sweep-prep auto routing mismatch: %+v", mode, spRep.SpecialistRouting)
+				}
+				if !strings.Contains(spRep.BundleMarkdown, "**Pause Required (when delegating):**") ||
+					!strings.Contains(spRep.BundleMarkdown, "Phased Single-Agent Fallback") {
+					t.Errorf("[%s] unexpected auto bundle markdown", mode)
+				}
+			default:
+				if !spRep.SpecialistRouting.PauseRequired || !spDomains["git-workflow"] || !spDomains["triage"] {
+					t.Errorf("[%s] sweep-prep subagents routing mismatch: %+v", mode, spRep.SpecialistRouting)
+				}
+				if !strings.Contains(spRep.BundleMarkdown, "**Pause Required:**") ||
+					strings.Contains(spRep.BundleMarkdown, "**Pause Required (when delegating):**") {
+					t.Errorf("[%s] unexpected subagents bundle markdown", mode)
+				}
+			}
+
+			code, spOut, errOut := runCLI(t, nil, "sweep-prep", repo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] sweep-prep --json failed (%d): %s %s", mode, code, spOut, errOut)
+			}
+			var spJSON map[string]any
+			if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
+				t.Fatalf("[%s] invalid sweep-prep JSON: %v", mode, err)
+			}
+			srMap := spJSON["specialist_routing"].(map[string]any)
+			if spJSON["orchestration_mode"] != mode ||
+				srMap["orchestration_mode"] != mode ||
+				srMap["pause_required"] != (mode != "single-agent") {
+				t.Errorf("[%s] sweep-prep JSON mismatch: orch=%v sr=%v", mode, spJSON["orchestration_mode"], srMap)
+			}
+
+			code, spHuman, errOut := runCLI(t, nil, "sweep-prep", repo, "--home", home)
+			if code != 0 {
+				t.Fatalf("[%s] sweep-prep human failed (%d): %s %s", mode, code, spHuman, errOut)
+			}
+			switch mode {
+			case "single-agent":
+				if !strings.Contains(spHuman, "INFO") ||
+					!strings.Contains(spHuman, "advisory in single-agent mode; specialist skills not required") ||
+					strings.Contains(spHuman, "WARN  specialists") {
+					t.Errorf("[%s] unexpected sweep-prep human:\n%s", mode, spHuman)
+				}
+			case "auto":
+				if !strings.Contains(spHuman, "pause required when delegating") ||
+					!strings.Contains(spHuman, "Phased Single-Agent Fallback") {
+					t.Errorf("[%s] unexpected sweep-prep human:\n%s", mode, spHuman)
+				}
+			default:
+				if !strings.Contains(spHuman, "(pause required: require_specialist_skills = true)") ||
+					strings.Contains(spHuman, "Phased Single-Agent Fallback") {
+					t.Errorf("[%s] unexpected sweep-prep human:\n%s", mode, spHuman)
+				}
+			}
+
+			// 6. sweep-prep --baseline (API + CLI JSON + bundle Markdown)
+			baseRep, err := sweepprep.PrepareBaselineSweep(ctx, repo, sweepprep.BaselineOptions{
+				HomeDir:     home,
+				DiskUsageFn: omcAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("[%s] PrepareBaselineSweep failed: %v", mode, err)
+			}
+			if !baseRep.OK || baseRep.OrchestrationMode != mode || !strings.Contains(baseRep.BundleMarkdown, wantModeBullet) || len(baseRep.Chunks) == 0 {
+				t.Fatalf("[%s] unexpected baseline report: ok=%v mode=%q chunks=%d",
+					mode, baseRep.OK, baseRep.OrchestrationMode, len(baseRep.Chunks))
+			}
+			for _, ch := range baseRep.Chunks {
+				if ch.SpecialistRouting == nil || ch.SpecialistRouting.OrchestrationMode != mode {
+					t.Fatalf("[%s] chunk %d missing/mismatched specialist routing: %+v", mode, ch.Index, ch.SpecialistRouting)
+				}
+				chDoms := omcDomainSet(ch.SpecialistRouting.Domains)
+				if chDoms["git-workflow"] || chDoms["triage"] {
+					t.Errorf("[%s] baseline chunk %d must never repeat git-workflow/triage: %+v", mode, ch.Index, chDoms)
+				}
+				if ch.SpecialistRouting.PauseRequired != (mode != "single-agent") {
+					t.Errorf("[%s] baseline chunk %d pause_required=%v, want %v", mode, ch.Index, ch.SpecialistRouting.PauseRequired, mode != "single-agent")
+				}
+			}
+			switch mode {
+			case "single-agent":
+				if !strings.Contains(baseRep.BundleMarkdown, "_Advisory only (`orchestration_mode = single-agent`):") ||
+					strings.Contains(baseRep.BundleMarkdown, "**Pause Required") {
+					t.Errorf("[%s] unexpected baseline single-agent bundle", mode)
+				}
+			case "auto":
+				if !strings.Contains(baseRep.BundleMarkdown, "**Pause Required (when delegating):**") {
+					t.Errorf("[%s] unexpected baseline auto bundle", mode)
+				}
+			default:
+				if !strings.Contains(baseRep.BundleMarkdown, "**Pause Required:**") ||
+					strings.Contains(baseRep.BundleMarkdown, "**Pause Required (when delegating):**") {
+					t.Errorf("[%s] unexpected baseline subagents bundle", mode)
+				}
+			}
+
+			code, baseOut, errOut := runCLI(t, nil, "sweep-prep", "--baseline", repo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] sweep-prep --baseline --json failed (%d): %s %s", mode, code, baseOut, errOut)
+			}
+			var baseJSON map[string]any
+			if err := json.Unmarshal([]byte(baseOut), &baseJSON); err != nil {
+				t.Fatalf("[%s] invalid baseline JSON: %v", mode, err)
+			}
+			chunks := baseJSON["chunks"].([]any)
+			ch0SR := chunks[0].(map[string]any)["specialist_routing"].(map[string]any)
+			if baseJSON["orchestration_mode"] != mode ||
+				ch0SR["orchestration_mode"] != mode ||
+				ch0SR["pause_required"] != (mode != "single-agent") {
+				t.Errorf("[%s] baseline JSON mismatch: orch=%v ch0=%v", mode, baseJSON["orchestration_mode"], ch0SR)
+			}
 		})
-		if err != nil {
-			t.Fatalf("[%s] RunDoctor(noreq) failed: %v", mode, err)
-		}
-		if doctor.HasFailures(noReqDoc.Checks) {
-			t.Errorf("[%s] require_specialist_skills=false should not fail doctor: %+v", mode, noReqDoc.Checks)
-		}
-		noReqSpec := omcFindCheck(t, noReqDoc.Checks, "specialists")
-		if noReqSpec.Status != checks.StatusPass {
-			t.Errorf("[%s] noreq default empty catalog specialists = %+v, want PASS", mode, noReqSpec)
-		}
-
-		const customCatalog = "https://example.com/custom-catalog"
-		noReqCfg, err := config.Load(ctx, repoNoReq, config.LoadOptions{DisableLocal: true, DisableUser: true})
-		if err != nil {
-			t.Fatalf("[%s] Load(noreq) failed: %v", mode, err)
-		}
-		noReqCfg.RecommendedSpecialistCatalog = customCatalog
-		noReqCfg.Specialists.TailorMissing = "off"
-		if _, err := config.WriteConfig(repoNoReq, noReqCfg, false); err != nil {
-			t.Fatalf("[%s] WriteConfig(noreq custom catalog) failed: %v", mode, err)
-		}
-		noReqCatDoc, err := doctor.RunDoctor(ctx, repoNoReq, doctor.DoctorOptions{
-			HomeDir:     home,
-			KitRoot:     kit,
-			DiskUsageFn: omcAmpleDisk,
-		})
-		if err != nil {
-			t.Fatalf("[%s] RunDoctor(noreq custom catalog) failed: %v", mode, err)
-		}
-		noReqCatSpec := omcFindCheck(t, noReqCatDoc.Checks, "specialists")
-		if mode == "single-agent" {
-			if noReqCatSpec.Status != checks.StatusPass {
-				t.Errorf("[%s] noreq custom catalog specialists = %+v, want PASS", mode, noReqCatSpec)
-			}
-		} else if noReqCatSpec.Status != checks.StatusWarn || !strings.Contains(noReqCatSpec.Detail, customCatalog) {
-			t.Errorf("[%s] noreq custom catalog specialists = %+v, want WARN with custom catalog", mode, noReqCatSpec)
-		}
-
-		// 2. skills list (API + CLI JSON & human)
-		inv, err := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
-			RepoRoot: repo,
-			HomeDir:  home,
-		})
-		if err != nil {
-			t.Fatalf("[%s] DiscoverSkills failed: %v", mode, err)
-		}
-		if inv.OrchestrationMode != mode {
-			t.Errorf("[%s] inventory.OrchestrationMode = %q, want %q", mode, inv.OrchestrationMode, mode)
-		}
-
-		code, listOut, errOut := runCLI(t, nil, "skills", "list", repo, "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[%s] skills list --json failed (%d): %s %s", mode, code, listOut, errOut)
-		}
-		var listJSON map[string]any
-		if err := json.Unmarshal([]byte(listOut), &listJSON); err != nil {
-			t.Fatalf("[%s] invalid skills list JSON: %v", mode, err)
-		}
-		if listJSON["orchestration_mode"] != mode {
-			t.Errorf("[%s] skills list JSON orchestration_mode = %v, want %q", mode, listJSON["orchestration_mode"], mode)
-		}
-
-		code, listHuman, errOut := runCLI(t, nil, "skills", "list", repo, "--home", home)
-		if code != 0 {
-			t.Fatalf("[%s] skills list human failed (%d): %s %s", mode, code, listHuman, errOut)
-		}
-		switch mode {
-		case "single-agent":
-			if !strings.Contains(listHuman, "advisory in single-agent mode; specialist skills not required") ||
-				strings.Contains(listHuman, "require_specialist_skills = true") {
-				t.Errorf("[%s] unexpected skills list human:\n%s", mode, listHuman)
-			}
-		case "auto":
-			if !strings.Contains(listHuman, "when delegating") ||
-				!strings.Contains(listHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected skills list human:\n%s", mode, listHuman)
-			}
-		default:
-			if !strings.Contains(listHuman, "require_specialist_skills = true") ||
-				strings.Contains(listHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected skills list human:\n%s", mode, listHuman)
-			}
-		}
-
-		// 3. skills match <query> (CLI JSON & human)
-		code, queryOut, errOut := runCLI(t, nil, "skills", "match", "backend", "--repo", repo, "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[%s] skills match --json failed (%d): %s %s", mode, code, queryOut, errOut)
-		}
-		var queryJSON map[string]any
-		if err := json.Unmarshal([]byte(queryOut), &queryJSON); err != nil {
-			t.Fatalf("[%s] invalid skills match JSON: %v", mode, err)
-		}
-		if queryJSON["orchestration_mode"] != mode {
-			t.Errorf("[%s] skills match JSON orchestration_mode = %v, want %q", mode, queryJSON["orchestration_mode"], mode)
-		}
-
-		code, queryHuman, errOut := runCLI(t, nil, "skills", "match", "backend", "--repo", repo, "--home", home)
-		if code != 0 {
-			t.Fatalf("[%s] skills match human failed (%d): %s %s", mode, code, queryHuman, errOut)
-		}
-		switch mode {
-		case "single-agent":
-			if !strings.Contains(queryHuman, "advisory in single-agent mode; specialist skills not required") ||
-				strings.Contains(queryHuman, "pause for owner approval") {
-				t.Errorf("[%s] unexpected skills match human:\n%s", mode, queryHuman)
-			}
-		case "auto":
-			if !strings.Contains(queryHuman, "pause for owner approval when delegating") ||
-				!strings.Contains(queryHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected skills match human:\n%s", mode, queryHuman)
-			}
-		default:
-			if !strings.Contains(queryHuman, "pause for owner approval)") ||
-				strings.Contains(queryHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected skills match human:\n%s", mode, queryHuman)
-			}
-		}
-
-		// 4. skills match --from-diff (API + CLI JSON & human)
-		_, routing, _, err := skills.MatchSkillsFromDiff(ctx, repo, skills.MatchFromDiffOptions{
-			HomeDir: home,
-		})
-		if err != nil {
-			t.Fatalf("[%s] MatchSkillsFromDiff failed: %v", mode, err)
-		}
-		if routing.OrchestrationMode != mode {
-			t.Errorf("[%s] routing.OrchestrationMode = %q, want %q", mode, routing.OrchestrationMode, mode)
-		}
-		domNames := omcDomainSet(routing.Domains)
-		if mode == "single-agent" {
-			if routing.PauseRequired || domNames["git-workflow"] || domNames["triage"] {
-				t.Errorf("[%s] single-agent routing should not pause or include git-workflow/triage: %+v", mode, routing)
-			}
-		} else {
-			if !routing.PauseRequired || !domNames["git-workflow"] || !domNames["triage"] {
-				t.Errorf("[%s] routing expected PauseRequired + git-workflow + triage: %+v", mode, routing)
-			}
-		}
-
-		code, diffOut, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[%s] skills match --from-diff --json failed (%d): %s %s", mode, code, diffOut, errOut)
-		}
-		var diffJSON map[string]any
-		if err := json.Unmarshal([]byte(diffOut), &diffJSON); err != nil {
-			t.Fatalf("[%s] invalid diff JSON: %v", mode, err)
-		}
-		if diffJSON["orchestration_mode"] != mode || diffJSON["pause_required"] != (mode != "single-agent") {
-			t.Errorf("[%s] unexpected diff JSON: orch=%v pause=%v", mode, diffJSON["orchestration_mode"], diffJSON["pause_required"])
-		}
-
-		code, diffHuman, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home)
-		if code != 0 {
-			t.Fatalf("[%s] skills match --from-diff human failed (%d): %s %s", mode, code, diffHuman, errOut)
-		}
-		switch mode {
-		case "single-agent":
-			if !strings.Contains(diffHuman, "advisory in single-agent mode; specialist skills not required") ||
-				strings.Contains(diffHuman, "WARN") ||
-				strings.Contains(diffHuman, "pause") {
-				t.Errorf("[%s] unexpected diff human:\n%s", mode, diffHuman)
-			}
-		case "auto":
-			if !strings.Contains(diffHuman, "WARN") ||
-				!strings.Contains(diffHuman, "when delegating") ||
-				!strings.Contains(diffHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected diff human:\n%s", mode, diffHuman)
-			}
-		default:
-			if !strings.Contains(diffHuman, "WARN") ||
-				!strings.Contains(diffHuman, "pause") ||
-				strings.Contains(diffHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected diff human:\n%s", mode, diffHuman)
-			}
-		}
-
-		// 5. sweep-prep (API + CLI JSON & human + bundle Markdown)
-		spRep, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
-			HomeDir:     home,
-			DiskUsageFn: omcAmpleDisk,
-		})
-		if err != nil {
-			t.Fatalf("[%s] PrepareSweep failed: %v", mode, err)
-		}
-		if !spRep.OK || spRep.OrchestrationMode != mode || spRep.SpecialistRouting == nil || spRep.SpecialistRouting.OrchestrationMode != mode {
-			t.Fatalf("[%s] unexpected sweep-prep report: ok=%v mode=%q routing=%+v",
-				mode, spRep.OK, spRep.OrchestrationMode, spRep.SpecialistRouting)
-		}
-		wantModeBullet := fmt.Sprintf("- **Orchestration Mode:** `%s`", mode)
-		if !strings.Contains(spRep.BundleMarkdown, wantModeBullet) {
-			t.Errorf("[%s] bundle missing %q", mode, wantModeBullet)
-		}
-		spDomains := omcDomainSet(spRep.SpecialistRouting.Domains)
-		switch mode {
-		case "single-agent":
-			if spRep.SpecialistRouting.PauseRequired || spDomains["git-workflow"] || spDomains["triage"] {
-				t.Errorf("[%s] sweep-prep single-agent routing mismatch: %+v", mode, spRep.SpecialistRouting)
-			}
-			wantAdvisory := "_Advisory only (`orchestration_mode = single-agent`): subagent delegation is inactive; specialist binding and pause checks are not required._"
-			if !strings.Contains(spRep.BundleMarkdown, wantAdvisory) || strings.Contains(spRep.BundleMarkdown, "**Pause Required") {
-				t.Errorf("[%s] unexpected single-agent bundle markdown", mode)
-			}
-		case "auto":
-			if !spRep.SpecialistRouting.PauseRequired || !spDomains["git-workflow"] || !spDomains["triage"] {
-				t.Errorf("[%s] sweep-prep auto routing mismatch: %+v", mode, spRep.SpecialistRouting)
-			}
-			if !strings.Contains(spRep.BundleMarkdown, "**Pause Required (when delegating):**") ||
-				!strings.Contains(spRep.BundleMarkdown, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected auto bundle markdown", mode)
-			}
-		default:
-			if !spRep.SpecialistRouting.PauseRequired || !spDomains["git-workflow"] || !spDomains["triage"] {
-				t.Errorf("[%s] sweep-prep subagents routing mismatch: %+v", mode, spRep.SpecialistRouting)
-			}
-			if !strings.Contains(spRep.BundleMarkdown, "**Pause Required:**") ||
-				strings.Contains(spRep.BundleMarkdown, "**Pause Required (when delegating):**") {
-				t.Errorf("[%s] unexpected subagents bundle markdown", mode)
-			}
-		}
-
-		code, spOut, errOut := runCLI(t, nil, "sweep-prep", repo, "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[%s] sweep-prep --json failed (%d): %s %s", mode, code, spOut, errOut)
-		}
-		var spJSON map[string]any
-		if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
-			t.Fatalf("[%s] invalid sweep-prep JSON: %v", mode, err)
-		}
-		srMap := spJSON["specialist_routing"].(map[string]any)
-		if spJSON["orchestration_mode"] != mode ||
-			srMap["orchestration_mode"] != mode ||
-			srMap["pause_required"] != (mode != "single-agent") {
-			t.Errorf("[%s] sweep-prep JSON mismatch: orch=%v sr=%v", mode, spJSON["orchestration_mode"], srMap)
-		}
-
-		code, spHuman, errOut := runCLI(t, nil, "sweep-prep", repo, "--home", home)
-		if code != 0 {
-			t.Fatalf("[%s] sweep-prep human failed (%d): %s %s", mode, code, spHuman, errOut)
-		}
-		switch mode {
-		case "single-agent":
-			if !strings.Contains(spHuman, "INFO") ||
-				!strings.Contains(spHuman, "advisory in single-agent mode; specialist skills not required") ||
-				strings.Contains(spHuman, "WARN  specialists") {
-				t.Errorf("[%s] unexpected sweep-prep human:\n%s", mode, spHuman)
-			}
-		case "auto":
-			if !strings.Contains(spHuman, "pause required when delegating") ||
-				!strings.Contains(spHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected sweep-prep human:\n%s", mode, spHuman)
-			}
-		default:
-			if !strings.Contains(spHuman, "(pause required: require_specialist_skills = true)") ||
-				strings.Contains(spHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected sweep-prep human:\n%s", mode, spHuman)
-			}
-		}
-
-		// 6. sweep-prep --baseline (API + CLI JSON + bundle Markdown)
-		baseRep, err := sweepprep.PrepareBaselineSweep(ctx, repo, sweepprep.BaselineOptions{
-			HomeDir:     home,
-			DiskUsageFn: omcAmpleDisk,
-		})
-		if err != nil {
-			t.Fatalf("[%s] PrepareBaselineSweep failed: %v", mode, err)
-		}
-		if !baseRep.OK || baseRep.OrchestrationMode != mode || !strings.Contains(baseRep.BundleMarkdown, wantModeBullet) || len(baseRep.Chunks) == 0 {
-			t.Fatalf("[%s] unexpected baseline report: ok=%v mode=%q chunks=%d",
-				mode, baseRep.OK, baseRep.OrchestrationMode, len(baseRep.Chunks))
-		}
-		for _, ch := range baseRep.Chunks {
-			if ch.SpecialistRouting == nil || ch.SpecialistRouting.OrchestrationMode != mode {
-				t.Fatalf("[%s] chunk %d missing/mismatched specialist routing: %+v", mode, ch.Index, ch.SpecialistRouting)
-			}
-			chDoms := omcDomainSet(ch.SpecialistRouting.Domains)
-			if chDoms["git-workflow"] || chDoms["triage"] {
-				t.Errorf("[%s] baseline chunk %d must never repeat git-workflow/triage: %+v", mode, ch.Index, chDoms)
-			}
-			if ch.SpecialistRouting.PauseRequired != (mode != "single-agent") {
-				t.Errorf("[%s] baseline chunk %d pause_required=%v, want %v", mode, ch.Index, ch.SpecialistRouting.PauseRequired, mode != "single-agent")
-			}
-		}
-		switch mode {
-		case "single-agent":
-			if !strings.Contains(baseRep.BundleMarkdown, "_Advisory only (`orchestration_mode = single-agent`):") ||
-				strings.Contains(baseRep.BundleMarkdown, "**Pause Required") {
-				t.Errorf("[%s] unexpected baseline single-agent bundle", mode)
-			}
-		case "auto":
-			if !strings.Contains(baseRep.BundleMarkdown, "**Pause Required (when delegating):**") {
-				t.Errorf("[%s] unexpected baseline auto bundle", mode)
-			}
-		default:
-			if !strings.Contains(baseRep.BundleMarkdown, "**Pause Required:**") ||
-				strings.Contains(baseRep.BundleMarkdown, "**Pause Required (when delegating):**") {
-				t.Errorf("[%s] unexpected baseline subagents bundle", mode)
-			}
-		}
-
-		code, baseOut, errOut := runCLI(t, nil, "sweep-prep", "--baseline", repo, "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[%s] sweep-prep --baseline --json failed (%d): %s %s", mode, code, baseOut, errOut)
-		}
-		var baseJSON map[string]any
-		if err := json.Unmarshal([]byte(baseOut), &baseJSON); err != nil {
-			t.Fatalf("[%s] invalid baseline JSON: %v", mode, err)
-		}
-		chunks := baseJSON["chunks"].([]any)
-		ch0SR := chunks[0].(map[string]any)["specialist_routing"].(map[string]any)
-		if baseJSON["orchestration_mode"] != mode ||
-			ch0SR["orchestration_mode"] != mode ||
-			ch0SR["pause_required"] != (mode != "single-agent") {
-			t.Errorf("[%s] baseline JSON mismatch: orch=%v ch0=%v", mode, baseJSON["orchestration_mode"], ch0SR)
-		}
 	}
 
 	// 7. Light profile in auto and subagents emits git-workflow while skipping triage
 	for _, lightMode := range []string{"auto", "subagents"} {
-		lightRepo := filepath.Join(tmp, "repo_light_"+lightMode)
-		if _, err := installer.InitRepo(ctx, lightRepo, installer.InitOptions{
-			Profile:               omcStrPtr("light"),
-			OrchestrationMode:     omcStrPtr(lightMode),
-			Harnesses:             []string{"claude"},
-			RequireTestsDocParity: omcBoolPtr(false),
-			MinFreeDiskGB:         omcFloatPtr(0.0),
-		}); err != nil {
-			t.Fatalf("InitRepo(light/%s) failed: %v", lightMode, err)
-		}
-		omcInitGitWithFeatureCommit(t, lightRepo, "feat/light-"+lightMode)
+		lightMode := lightMode
+		t.Run("light_"+lightMode, func(t *testing.T) {
+			t.Parallel()
+			lightRepo := filepath.Join(tmp, "repo_light_"+lightMode)
+			if _, err := installer.InitRepo(ctx, lightRepo, installer.InitOptions{
+				Profile:               omcStrPtr("light"),
+				OrchestrationMode:     omcStrPtr(lightMode),
+				Harnesses:             []string{"claude"},
+				RequireTestsDocParity: omcBoolPtr(false),
+				MinFreeDiskGB:         omcFloatPtr(0.0),
+			}); err != nil {
+				t.Fatalf("InitRepo(light/%s) failed: %v", lightMode, err)
+			}
+			omcInitGitWithFeatureCommit(t, lightRepo, "feat/light-"+lightMode)
 
-		_, lightRouting, _, err := skills.MatchSkillsFromDiff(ctx, lightRepo, skills.MatchFromDiffOptions{HomeDir: home})
-		if err != nil {
-			t.Fatalf("MatchSkillsFromDiff(light/%s) failed: %v", lightMode, err)
-		}
-		lightDoms := omcDomainSet(lightRouting.Domains)
-		if !lightDoms["git-workflow"] || lightDoms["triage"] {
-			t.Errorf("light/%s diff domains = %+v, want git-workflow without triage", lightMode, lightDoms)
-		}
+			_, lightRouting, _, err := skills.MatchSkillsFromDiff(ctx, lightRepo, skills.MatchFromDiffOptions{HomeDir: home})
+			if err != nil {
+				t.Fatalf("MatchSkillsFromDiff(light/%s) failed: %v", lightMode, err)
+			}
+			lightDoms := omcDomainSet(lightRouting.Domains)
+			if !lightDoms["git-workflow"] || lightDoms["triage"] {
+				t.Errorf("light/%s diff domains = %+v, want git-workflow without triage", lightMode, lightDoms)
+			}
 
-		lightSP, err := sweepprep.PrepareSweep(ctx, lightRepo, sweepprep.SweepOptions{
-			HomeDir:     home,
-			DiskUsageFn: omcAmpleDisk,
+			lightSP, err := sweepprep.PrepareSweep(ctx, lightRepo, sweepprep.SweepOptions{
+				HomeDir:     home,
+				DiskUsageFn: omcAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareSweep(light/%s) failed: %v", lightMode, err)
+			}
+			if lightSP.SpecialistRouting == nil {
+				t.Fatalf("light/%s sweep-prep missing specialist_routing", lightMode)
+			}
+			lightSPDoms := omcDomainSet(lightSP.SpecialistRouting.Domains)
+			if !lightSPDoms["git-workflow"] || lightSPDoms["triage"] {
+				t.Errorf("light/%s sweep-prep domains = %+v, want git-workflow without triage", lightMode, lightSPDoms)
+			}
 		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(light/%s) failed: %v", lightMode, err)
-		}
-		if lightSP.SpecialistRouting == nil {
-			t.Fatalf("light/%s sweep-prep missing specialist_routing", lightMode)
-		}
-		lightSPDoms := omcDomainSet(lightSP.SpecialistRouting.Domains)
-		if !lightSPDoms["git-workflow"] || lightSPDoms["triage"] {
-			t.Errorf("light/%s sweep-prep domains = %+v, want git-workflow without triage", lightMode, lightSPDoms)
-		}
 	}
 }
 
@@ -603,15 +610,7 @@ func TestOrchestrationModeLocalAndUserOverridesOnStrictRepo(t *testing.T) {
 	tmp := makeTempDirResolved(t)
 	kit := omcMakeKit(t, tmp)
 	home := filepath.Join(tmp, "home")
-
-	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
-		KitRoot:    kit,
-		HomeDir:    home,
-		Mode:       omcInstallMode(),
-		InstallAll: true,
-	}); err != nil {
-		t.Fatalf("InstallGlobal failed: %v", err)
-	}
+	omcInstallGlobalAll(t, ctx, kit, home)
 
 	repo := filepath.Join(tmp, "strict_team_repo")
 	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
@@ -821,14 +820,7 @@ func TestOrchestrationModeLocalAndUserOverridesOnStrictRepo(t *testing.T) {
 
 	// 5. User-config (~/.config/stewardkit/config.toml) orchestration_mode fallback & precedence
 	userHome := filepath.Join(tmp, "user_home")
-	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
-		KitRoot:    kit,
-		HomeDir:    userHome,
-		Mode:       omcInstallMode(),
-		InstallAll: true,
-	}); err != nil {
-		t.Fatalf("InstallGlobal(userHome) failed: %v", err)
-	}
+	omcInstallGlobalAll(t, ctx, kit, userHome)
 	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: userHome})
 	if err != nil {
 		t.Fatalf("UserConfigPath failed: %v", err)
@@ -912,25 +904,11 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 
 	// Home with 0 third-party specialist skills (only managed stewardkit skills).
 	emptyHome := filepath.Join(tmp, "empty_home")
-	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
-		KitRoot:    kit,
-		HomeDir:    emptyHome,
-		Mode:       omcInstallMode(),
-		InstallAll: true,
-	}); err != nil {
-		t.Fatalf("InstallGlobal(emptyHome) failed: %v", err)
-	}
+	omcInstallGlobalAll(t, ctx, kit, emptyHome)
 
 	// Home with installed third-party specialists (including triage, git-workflow, code-review, backend).
 	skilledHome := filepath.Join(tmp, "skilled_home")
-	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
-		KitRoot:    kit,
-		HomeDir:    skilledHome,
-		Mode:       omcInstallMode(),
-		InstallAll: true,
-	}); err != nil {
-		t.Fatalf("InstallGlobal(skilledHome) failed: %v", err)
-	}
+	omcInstallGlobalAll(t, ctx, kit, skilledHome)
 	writeFixtureFile(t, skilledHome, ".claude/skills/agency-reality-checker/SKILL.md",
 		"---\nname: agency-reality-checker\ndescription: Reality checker evidence verification QA specialist for independent triage.\n---\n# Reality Checker\n",
 	)
@@ -946,175 +924,145 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 
 	for _, mode := range []string{"subagents", "auto", "single-agent"} {
 		mode := mode
-		repo := filepath.Join(tmp, "precommit_repo_"+strings.ReplaceAll(mode, "-", "_"))
-		if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
-			Profile:                 omcStrPtr("strict"),
-			OrchestrationMode:       omcStrPtr(mode),
-			Harnesses:               []string{"claude"},
-			RequireSpecialistSkills: omcBoolPtr(true),
-			RequireTestsDocParity:   omcBoolPtr(false),
-			MinFreeDiskGB:           omcFloatPtr(0.0),
-		}); err != nil {
-			t.Fatalf("InitRepo(%s) failed: %v", mode, err)
-		}
-		pcCfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
-		if err != nil {
-			t.Fatalf("Load(precommit %s) failed: %v", mode, err)
-		}
-		pcCfg.Specialists.TailorMissing = "off"
-		if _, err := config.WriteConfig(repo, pcCfg, false); err != nil {
-			t.Fatalf("WriteConfig(precommit %s off) failed: %v", mode, err)
-		}
-		omcInitGitWithFeatureCommit(t, repo, "feat/precommit-"+mode)
-		// Create uncommitted working-tree fix for --pre-commit bundling.
-		writeFixtureFile(t, repo, "src/service.py", "VALUE = 3\n")
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			repo := filepath.Join(tmp, "precommit_repo_"+strings.ReplaceAll(mode, "-", "_"))
+			omcInitStrictTailorOffRepo(t, ctx, repo, mode, "feat/precommit-"+mode)
+			// Create uncommitted working-tree fix for --pre-commit bundling.
+			writeFixtureFile(t, repo, "src/service.py", "VALUE = 3\n")
 
-		// A. Without installed specialist skills (require_specialist_skills = true):
-		//    subagents & auto require pause and prioritize triage; single-agent never pauses and renders Single-Agent Triage Hat.
-		repEmpty, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
-			PreCommit:   true,
-			HomeDir:     emptyHome,
-			DiskUsageFn: omcAmpleDisk,
-		})
-		if err != nil {
-			t.Fatalf("[%s] PrepareSweep(pre-commit, emptyHome) failed: %v", mode, err)
-		}
-		if !repEmpty.OK || !repEmpty.PreCommit || repEmpty.OrchestrationMode != mode || repEmpty.SpecialistRouting == nil {
-			t.Fatalf("[%s] unexpected pre-commit report: ok=%v preCommit=%v orch=%q sr=%+v",
-				mode, repEmpty.OK, repEmpty.PreCommit, repEmpty.OrchestrationMode, repEmpty.SpecialistRouting)
-		}
-		domsEmpty := omcDomainSet(repEmpty.SpecialistRouting.Domains)
-		switch mode {
-		case "single-agent":
-			if repEmpty.SpecialistRouting.PauseRequired || domsEmpty["triage"] || domsEmpty["git-workflow"] {
-				t.Errorf("[%s] single-agent pre-commit must not pause or emit triage/git-workflow: %+v", mode, repEmpty.SpecialistRouting)
+			// A. Without installed specialist skills (require_specialist_skills = true):
+			//    subagents & auto require pause and prioritize triage; single-agent never pauses and renders Single-Agent Triage Hat.
+			repEmpty, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+				PreCommit:   true,
+				HomeDir:     emptyHome,
+				DiskUsageFn: omcAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("[%s] PrepareSweep(pre-commit, emptyHome) failed: %v", mode, err)
 			}
-			if !strings.Contains(repEmpty.BundleMarkdown, "Single-Agent Triage Hat") ||
-				!strings.Contains(repEmpty.BundleMarkdown, "_Advisory only (`orchestration_mode = single-agent`):") ||
-				strings.Contains(repEmpty.BundleMarkdown, "**Pause Required") {
-				t.Errorf("[%s] single-agent pre-commit bundle missing Single-Agent Triage Hat or leaked Pause Required", mode)
+			if !repEmpty.OK || !repEmpty.PreCommit || repEmpty.OrchestrationMode != mode || repEmpty.SpecialistRouting == nil {
+				t.Fatalf("[%s] unexpected pre-commit report: ok=%v preCommit=%v orch=%q sr=%+v",
+					mode, repEmpty.OK, repEmpty.PreCommit, repEmpty.OrchestrationMode, repEmpty.SpecialistRouting)
 			}
-		case "auto":
-			if !repEmpty.SpecialistRouting.PauseRequired || !domsEmpty["triage"] || !domsEmpty["git-workflow"] {
-				t.Errorf("[%s] auto pre-commit expected pause_required + triage + git-workflow: %+v", mode, repEmpty.SpecialistRouting)
-			}
-			if len(repEmpty.SpecialistRouting.Domains) == 0 || repEmpty.SpecialistRouting.Domains[0].Domain != "triage" {
-				t.Errorf("[%s] expected triage prioritized first, got %+v", mode, repEmpty.SpecialistRouting.Domains)
-			}
-			if !strings.Contains(repEmpty.BundleMarkdown, "**Pause Required (when delegating):**") ||
-				!strings.Contains(repEmpty.BundleMarkdown, "Phased Single-Agent Fallback") ||
-				strings.Contains(repEmpty.BundleMarkdown, "Single-Agent Triage Hat") {
-				t.Errorf("[%s] unexpected auto pre-commit bundle markdown", mode)
-			}
-		default: // subagents
-			if !repEmpty.SpecialistRouting.PauseRequired || !domsEmpty["triage"] || !domsEmpty["git-workflow"] {
-				t.Errorf("[%s] subagents pre-commit expected pause_required + triage + git-workflow: %+v", mode, repEmpty.SpecialistRouting)
-			}
-			if len(repEmpty.SpecialistRouting.Domains) == 0 || repEmpty.SpecialistRouting.Domains[0].Domain != "triage" {
-				t.Errorf("[%s] expected triage prioritized first, got %+v", mode, repEmpty.SpecialistRouting.Domains)
-			}
-			if !strings.Contains(repEmpty.BundleMarkdown, "**Pause Required:**") ||
-				strings.Contains(repEmpty.BundleMarkdown, "**Pause Required (when delegating):**") ||
-				strings.Contains(repEmpty.BundleMarkdown, "Single-Agent Triage Hat") {
-				t.Errorf("[%s] unexpected subagents pre-commit bundle markdown", mode)
-			}
-		}
-
-		// CLI JSON & human verification without third-party skills.
-		bundleFile := filepath.Join(tmp, "bundle_"+strings.ReplaceAll(mode, "-", "_")+".md")
-		code, emptyJSONOut, errOut := runCLI(t, nil,
-			"sweep-prep", repo,
-			"--pre-commit",
-			"--out", bundleFile,
-			"--home", emptyHome,
-			"--json",
-		)
-		if code != 0 {
-			t.Fatalf("[%s] CLI sweep-prep --pre-commit --json failed (%d): %s %s", mode, code, emptyJSONOut, errOut)
-		}
-		var emptyJSON map[string]any
-		if err := json.Unmarshal([]byte(emptyJSONOut), &emptyJSON); err != nil {
-			t.Fatalf("[%s] invalid pre-commit JSON: %v", mode, err)
-		}
-		srEmpty := emptyJSON["specialist_routing"].(map[string]any)
-		if emptyJSON["pre_commit"] != true ||
-			emptyJSON["orchestration_mode"] != mode ||
-			srEmpty["orchestration_mode"] != mode ||
-			srEmpty["pause_required"] != (mode != "single-agent") {
-			t.Errorf("[%s] CLI pre-commit JSON mismatch: pre_commit=%v orch=%v sr=%v",
-				mode, emptyJSON["pre_commit"], emptyJSON["orchestration_mode"], srEmpty)
-		}
-		if mode == "single-agent" {
-			rawBundle, err := os.ReadFile(bundleFile)
-			if err != nil || !strings.Contains(string(rawBundle), "Single-Agent Triage Hat") {
-				t.Errorf("[%s] CLI written bundle missing Single-Agent Triage Hat (err=%v)", mode, err)
-			}
-		}
-
-		code, emptyHuman, errOut := runCLI(t, nil, "sweep-prep", repo, "--pre-commit", "--home", emptyHome)
-		if code != 0 {
-			t.Fatalf("[%s] CLI sweep-prep --pre-commit human failed (%d): %s %s", mode, code, emptyHuman, errOut)
-		}
-		if !strings.Contains(emptyHuman, "pre-commit") {
-			t.Errorf("[%s] CLI human output missing pre-commit indicator:\n%s", mode, emptyHuman)
-		}
-		switch mode {
-		case "single-agent":
-			if !strings.Contains(emptyHuman, "advisory in single-agent mode; specialist skills not required") ||
-				strings.Contains(emptyHuman, "WARN  specialists") {
-				t.Errorf("[%s] unexpected single-agent pre-commit human:\n%s", mode, emptyHuman)
-			}
-		case "auto":
-			if !strings.Contains(emptyHuman, "pause required when delegating") ||
-				!strings.Contains(emptyHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected auto pre-commit human:\n%s", mode, emptyHuman)
-			}
-		default:
-			if !strings.Contains(emptyHuman, "(pause required: require_specialist_skills = true)") ||
-				strings.Contains(emptyHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected subagents pre-commit human:\n%s", mode, emptyHuman)
-			}
-		}
-
-		// B. With installed specialist skills: subagents & auto bind `triage` specialist cleanly (pause_required=false).
-		code, skilledJSONOut, errOut := runCLI(t, nil,
-			"sweep-prep", repo,
-			"--pre-commit",
-			"--home", skilledHome,
-			"--json",
-		)
-		if code != 0 {
-			t.Fatalf("[%s] CLI sweep-prep --pre-commit (skilledHome) failed (%d): %s %s", mode, code, skilledJSONOut, errOut)
-		}
-		var skilledJSON map[string]any
-		if err := json.Unmarshal([]byte(skilledJSONOut), &skilledJSON); err != nil {
-			t.Fatalf("[%s] invalid skilled pre-commit JSON: %v", mode, err)
-		}
-		srSkilled := skilledJSON["specialist_routing"].(map[string]any)
-		if srSkilled["pause_required"] != false {
-			t.Errorf("[%s] expected pause_required=false when specialists installed, got %v", mode, srSkilled)
-		}
-		domainsList := srSkilled["domains"].([]any)
-		if mode == "single-agent" {
-			for _, rawDom := range domainsList {
-				dom := rawDom.(map[string]any)
-				if dom["domain"] == "triage" || dom["domain"] == "git-workflow" {
-					t.Errorf("[%s] single-agent must not emit %v domain even when skills installed", mode, dom["domain"])
+			domsEmpty := omcDomainSet(repEmpty.SpecialistRouting.Domains)
+			switch mode {
+			case "single-agent":
+				if repEmpty.SpecialistRouting.PauseRequired || domsEmpty["triage"] || domsEmpty["git-workflow"] {
+					t.Errorf("[%s] single-agent pre-commit must not pause or emit triage/git-workflow: %+v", mode, repEmpty.SpecialistRouting)
+				}
+				if !strings.Contains(repEmpty.BundleMarkdown, "Single-Agent Triage Hat") ||
+					!strings.Contains(repEmpty.BundleMarkdown, "_Advisory only (`orchestration_mode = single-agent`):") ||
+					strings.Contains(repEmpty.BundleMarkdown, "**Pause Required") {
+					t.Errorf("[%s] single-agent pre-commit bundle missing Single-Agent Triage Hat or leaked Pause Required", mode)
+				}
+			case "auto":
+				if !repEmpty.SpecialistRouting.PauseRequired || !domsEmpty["triage"] || !domsEmpty["git-workflow"] {
+					t.Errorf("[%s] auto pre-commit expected pause_required + triage + git-workflow: %+v", mode, repEmpty.SpecialistRouting)
+				}
+				if len(repEmpty.SpecialistRouting.Domains) == 0 || repEmpty.SpecialistRouting.Domains[0].Domain != "triage" {
+					t.Errorf("[%s] expected triage prioritized first, got %+v", mode, repEmpty.SpecialistRouting.Domains)
+				}
+				if !strings.Contains(repEmpty.BundleMarkdown, "**Pause Required (when delegating):**") ||
+					!strings.Contains(repEmpty.BundleMarkdown, "Phased Single-Agent Fallback") ||
+					strings.Contains(repEmpty.BundleMarkdown, "Single-Agent Triage Hat") {
+					t.Errorf("[%s] unexpected auto pre-commit bundle markdown", mode)
+				}
+			default: // subagents
+				if !repEmpty.SpecialistRouting.PauseRequired || !domsEmpty["triage"] || !domsEmpty["git-workflow"] {
+					t.Errorf("[%s] subagents pre-commit expected pause_required + triage + git-workflow: %+v", mode, repEmpty.SpecialistRouting)
+				}
+				if len(repEmpty.SpecialistRouting.Domains) == 0 || repEmpty.SpecialistRouting.Domains[0].Domain != "triage" {
+					t.Errorf("[%s] expected triage prioritized first, got %+v", mode, repEmpty.SpecialistRouting.Domains)
+				}
+				if !strings.Contains(repEmpty.BundleMarkdown, "**Pause Required:**") ||
+					strings.Contains(repEmpty.BundleMarkdown, "**Pause Required (when delegating):**") ||
+					strings.Contains(repEmpty.BundleMarkdown, "Single-Agent Triage Hat") {
+					t.Errorf("[%s] unexpected subagents pre-commit bundle markdown", mode)
 				}
 			}
-		} else {
-			if len(domainsList) == 0 {
-				t.Fatalf("[%s] expected non-empty domains with skilledHome", mode)
+
+			// CLI JSON & human verification without third-party skills.
+			bundleFile := filepath.Join(tmp, "bundle_"+strings.ReplaceAll(mode, "-", "_")+".md")
+			code, emptyJSONOut, errOut := runCLI(t, nil,
+				"sweep-prep", repo,
+				"--pre-commit",
+				"--out", bundleFile,
+				"--home", emptyHome,
+				"--json",
+			)
+			if code != 0 {
+				t.Fatalf("[%s] CLI sweep-prep --pre-commit --json failed (%d): %s %s", mode, code, emptyJSONOut, errOut)
 			}
-			firstDom := domainsList[0].(map[string]any)
-			if firstDom["domain"] != "triage" || firstDom["matched"] != true {
-				t.Errorf("[%s] expected domains[0] to be matched triage specialist, got %v", mode, firstDom)
+			var emptyJSON map[string]any
+			if err := json.Unmarshal([]byte(emptyJSONOut), &emptyJSON); err != nil {
+				t.Fatalf("[%s] invalid pre-commit JSON: %v", mode, err)
 			}
-			matches := firstDom["matches"].([]any)
-			if len(matches) == 0 || matches[0].(map[string]any)["name"] != "agency-reality-checker" {
-				t.Errorf("[%s] expected triage specialist bound to agency-reality-checker, got %v", mode, matches)
+			srEmpty := emptyJSON["specialist_routing"].(map[string]any)
+			if emptyJSON["pre_commit"] != true ||
+				emptyJSON["orchestration_mode"] != mode ||
+				srEmpty["orchestration_mode"] != mode ||
+				srEmpty["pause_required"] != (mode != "single-agent") {
+				t.Errorf("[%s] CLI pre-commit JSON mismatch: pre_commit=%v orch=%v sr=%v",
+					mode, emptyJSON["pre_commit"], emptyJSON["orchestration_mode"], srEmpty)
 			}
-		}
+			if mode == "single-agent" {
+				rawBundle, err := os.ReadFile(bundleFile)
+				if err != nil || !strings.Contains(string(rawBundle), "Single-Agent Triage Hat") {
+					t.Errorf("[%s] CLI written bundle missing Single-Agent Triage Hat (err=%v)", mode, err)
+				}
+			}
+
+			code, emptyHuman, errOut := runCLI(t, nil, "sweep-prep", repo, "--pre-commit", "--home", emptyHome)
+			if code != 0 {
+				t.Fatalf("[%s] CLI sweep-prep --pre-commit human failed (%d): %s %s", mode, code, emptyHuman, errOut)
+			}
+			if !strings.Contains(emptyHuman, "pre-commit") {
+				t.Errorf("[%s] CLI human output missing pre-commit indicator:\n%s", mode, emptyHuman)
+			}
+			omcAssertModeHumanPhrases(t, mode, "pre-commit human", emptyHuman,
+				"WARN  specialists", "pause required when delegating", "(pause required: require_specialist_skills = true)")
+
+			// B. With installed specialist skills: subagents & auto bind `triage` specialist cleanly (pause_required=false).
+			code, skilledJSONOut, errOut := runCLI(t, nil,
+				"sweep-prep", repo,
+				"--pre-commit",
+				"--home", skilledHome,
+				"--json",
+			)
+			if code != 0 {
+				t.Fatalf("[%s] CLI sweep-prep --pre-commit (skilledHome) failed (%d): %s %s", mode, code, skilledJSONOut, errOut)
+			}
+			var skilledJSON map[string]any
+			if err := json.Unmarshal([]byte(skilledJSONOut), &skilledJSON); err != nil {
+				t.Fatalf("[%s] invalid skilled pre-commit JSON: %v", mode, err)
+			}
+			srSkilled := skilledJSON["specialist_routing"].(map[string]any)
+			if srSkilled["pause_required"] != false {
+				t.Errorf("[%s] expected pause_required=false when specialists installed, got %v", mode, srSkilled)
+			}
+			domainsList := srSkilled["domains"].([]any)
+			if mode == "single-agent" {
+				for _, rawDom := range domainsList {
+					dom := rawDom.(map[string]any)
+					if dom["domain"] == "triage" || dom["domain"] == "git-workflow" {
+						t.Errorf("[%s] single-agent must not emit %v domain even when skills installed", mode, dom["domain"])
+					}
+				}
+			} else {
+				if len(domainsList) == 0 {
+					t.Fatalf("[%s] expected non-empty domains with skilledHome", mode)
+				}
+				firstDom := domainsList[0].(map[string]any)
+				if firstDom["domain"] != "triage" || firstDom["matched"] != true {
+					t.Errorf("[%s] expected domains[0] to be matched triage specialist, got %v", mode, firstDom)
+				}
+				matches := firstDom["matches"].([]any)
+				if len(matches) == 0 || matches[0].(map[string]any)["name"] != "agency-reality-checker" {
+					t.Errorf("[%s] expected triage specialist bound to agency-reality-checker, got %v", mode, matches)
+				}
+			}
+		})
 	}
 }
 

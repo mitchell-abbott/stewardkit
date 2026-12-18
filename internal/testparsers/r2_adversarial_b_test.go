@@ -6,139 +6,141 @@ import (
 	"testing"
 )
 
+func assertNestedInterpNoStackOverflow(
+	t *testing.T,
+	discover func(string) DiscoveredFileTests,
+	unclosedSrc string,
+	checkUnclosedZero bool,
+	balancedSrc string,
+	wantBalancedTest string,
+) {
+	t.Helper()
+	res := discover(unclosedSrc)
+	if res.ParseError != "" {
+		t.Fatalf("unexpected parse error: %s", res.ParseError)
+	}
+	if checkUnclosedZero && len(res.LiteralTests) != 0 {
+		t.Fatalf("expected 0 tests inside unclosed string, got %d", len(res.LiteralTests))
+	}
+	balRes := discover(balancedSrc)
+	if len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != wantBalancedTest {
+		t.Fatalf("expected [%s], got %v", wantBalancedTest, balRes.LiteralTests)
+	}
+}
+
+func assertNestedSuitesLinearTime(
+	t *testing.T,
+	discover func(string) DiscoveredFileTests,
+	suiteFmt, testFmt, closeStr string,
+	wantCount int,
+) {
+	t.Helper()
+	var sb strings.Builder
+	for i := 0; i < 2000; i++ {
+		fmt.Fprintf(&sb, suiteFmt, i)
+	}
+	for i := 0; i < 10000; i++ {
+		fmt.Fprintf(&sb, testFmt, i)
+	}
+	for i := 0; i < 2000; i++ {
+		sb.WriteString(closeStr)
+	}
+	res := discover(sb.String())
+	if len(res.LiteralTests) != wantCount {
+		t.Fatalf("expected %d tests, got %d", wantCount, len(res.LiteralTests))
+	}
+}
+
 func TestR2AdversarialGroupB_NestedInterpolationsNoStackOverflow(t *testing.T) {
 	const depth = 50000
+	const balancedDepth = 10000
 
 	t.Run("elixir_quoted_interp_50k", func(t *testing.T) {
-		src := strings.Repeat(`"#{`, depth) + "\n" + `test "after deep interp" do :ok end`
-		res := DiscoverElixirTestsSource(src)
-		if res.ParseError != "" {
-			t.Fatalf("unexpected parse error: %s", res.ParseError)
-		}
-		// Unclosed outer string consumes to EOF without stack overflow.
-		if len(res.LiteralTests) != 0 {
-			t.Fatalf("expected 0 tests inside unclosed string, got %d", len(res.LiteralTests))
-		}
-
-		// Also verify balanced nested interpolation preserves following test discovery.
-		const balancedDepth = 10000
-		balSrc := strings.Repeat(`"#{`, balancedDepth) + `1` + strings.Repeat(`}"`, balancedDepth) + "\n" +
-			`test "after balanced interp" do :ok end` + "\n"
-		balRes := DiscoverElixirTestsSource(balSrc)
-		if len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "after balanced interp" {
-			t.Fatalf("expected [after balanced interp], got %v", balRes.LiteralTests)
-		}
+		assertNestedInterpNoStackOverflow(
+			t,
+			DiscoverElixirTestsSource,
+			strings.Repeat(`"#{`, depth)+"\n"+`test "after deep interp" do :ok end`,
+			true,
+			strings.Repeat(`"#{`, balancedDepth)+`1`+strings.Repeat(`}"`, balancedDepth)+"\n"+`test "after balanced interp" do :ok end`+"\n",
+			"after balanced interp",
+		)
 	})
 
 	t.Run("elixir_sigil_interp_50k", func(t *testing.T) {
-		src := strings.Repeat(`~s(#{`, depth)
-		res := DiscoverElixirTestsSource(src)
-		if res.ParseError != "" {
-			t.Fatalf("unexpected parse error: %s", res.ParseError)
-		}
-		const balancedDepth = 10000
-		balSrc := strings.Repeat(`~s(#{`, balancedDepth) + `1` + strings.Repeat(`})`, balancedDepth) + "\n" +
-			`test "after balanced sigil" do :ok end` + "\n"
-		balRes := DiscoverElixirTestsSource(balSrc)
-		if len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "after balanced sigil" {
-			t.Fatalf("expected [after balanced sigil], got %v", balRes.LiteralTests)
-		}
+		assertNestedInterpNoStackOverflow(
+			t,
+			DiscoverElixirTestsSource,
+			strings.Repeat(`~s(#{`, depth),
+			false,
+			strings.Repeat(`~s(#{`, balancedDepth)+`1`+strings.Repeat(`})`, balancedDepth)+"\n"+`test "after balanced sigil" do :ok end`+"\n",
+			"after balanced sigil",
+		)
 	})
 
 	t.Run("bats_dollar_group_50k", func(t *testing.T) {
-		src := strings.Repeat(`$(`, depth)
-		res := DiscoverBatsTestsSource(src)
-		if res.ParseError != "" {
-			t.Fatalf("unexpected parse error: %s", res.ParseError)
-		}
-
-		const balancedDepth = 10000
-		balSrc := "x=" + strings.Repeat(`$(`, balancedDepth) + "echo ok" + strings.Repeat(`)`, balancedDepth) + "\n" +
-			`@test "after deep dollar" { true; }` + "\n"
-		balRes := DiscoverBatsTestsSource(balSrc)
-		if len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "after deep dollar" {
-			t.Fatalf("expected [after deep dollar], got %v", balRes.LiteralTests)
-		}
+		assertNestedInterpNoStackOverflow(
+			t,
+			DiscoverBatsTestsSource,
+			strings.Repeat(`$(`, depth),
+			false,
+			"x="+strings.Repeat(`$(`, balancedDepth)+"echo ok"+strings.Repeat(`)`, balancedDepth)+"\n"+`@test "after deep dollar" { true; }`+"\n",
+			"after deep dollar",
+		)
 	})
 
 	t.Run("bats_dquote_dollar_50k", func(t *testing.T) {
-		src := strings.Repeat(`"$(`, depth)
-		res := DiscoverBatsTestsSource(src)
-		if res.ParseError != "" {
-			t.Fatalf("unexpected parse error: %s", res.ParseError)
-		}
-
-		const balancedDepth = 10000
-		balSrc := "x=" + strings.Repeat(`"$(`, balancedDepth) + "echo ok" + strings.Repeat(`)"`, balancedDepth) + "\n" +
-			`@test "after deep dquote dollar" { true; }` + "\n"
-		balRes := DiscoverBatsTestsSource(balSrc)
-		if len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "after deep dquote dollar" {
-			t.Fatalf("expected [after deep dquote dollar], got %v", balRes.LiteralTests)
-		}
+		assertNestedInterpNoStackOverflow(
+			t,
+			DiscoverBatsTestsSource,
+			strings.Repeat(`"$(`, depth),
+			false,
+			"x="+strings.Repeat(`"$(`, balancedDepth)+"echo ok"+strings.Repeat(`)"`, balancedDepth)+"\n"+`@test "after deep dquote dollar" { true; }`+"\n",
+			"after deep dquote dollar",
+		)
 	})
 
 	t.Run("powershell_dquote_subexpr_50k", func(t *testing.T) {
-		src := strings.Repeat(`"$(`, depth)
-		res := DiscoverPowerShellTestsSource(src)
-		if res.ParseError != "" {
-			t.Fatalf("unexpected parse error: %s", res.ParseError)
-		}
-
-		const balancedDepth = 10000
-		balSrc := "$x = " + strings.Repeat(`"$(`, balancedDepth) + "1" + strings.Repeat(`)"`, balancedDepth) + "\n" +
-			`It 'after deep subexpr' { $true | Should -BeTrue }` + "\n"
-		balRes := DiscoverPowerShellTestsSource(balSrc)
-		if len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "after deep subexpr" {
-			t.Fatalf("expected [after deep subexpr], got %v", balRes.LiteralTests)
-		}
+		assertNestedInterpNoStackOverflow(
+			t,
+			DiscoverPowerShellTestsSource,
+			strings.Repeat(`"$(`, depth),
+			false,
+			"$x = "+strings.Repeat(`"$(`, balancedDepth)+"1"+strings.Repeat(`)"`, balancedDepth)+"\n"+`It 'after deep subexpr' { $true | Should -BeTrue }`+"\n",
+			"after deep subexpr",
+		)
 	})
 
 	t.Run("vbnet_interp_50k", func(t *testing.T) {
-		src := strings.Repeat(`$"{`, depth)
-		res := DiscoverVBNetTestsSource(src)
-		if res.ParseError != "" {
-			t.Fatalf("unexpected parse error: %s", res.ParseError)
-		}
-
-		const balancedDepth = 10000
-		balSrc := "Module M\nDim s = " + strings.Repeat(`$"{`, balancedDepth) + "1" + strings.Repeat(`}"`, balancedDepth) + "\n" +
-			"<Fact>\nPublic Sub AfterDeepInterp()\nEnd Sub\nEnd Module\n"
-		balRes := DiscoverVBNetTestsSource(balSrc)
-		if len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "M.AfterDeepInterp" {
-			t.Fatalf("expected [M.AfterDeepInterp], got %v", balRes.LiteralTests)
-		}
+		assertNestedInterpNoStackOverflow(
+			t,
+			DiscoverVBNetTestsSource,
+			strings.Repeat(`$"{`, depth),
+			false,
+			"Module M\nDim s = "+strings.Repeat(`$"{`, balancedDepth)+"1"+strings.Repeat(`}"`, balancedDepth)+"\n<Fact>\nPublic Sub AfterDeepInterp()\nEnd Sub\nEnd Module\n",
+			"M.AfterDeepInterp",
+		)
 	})
 
 	t.Run("terraform_hcl_template_50k", func(t *testing.T) {
-		src := strings.Repeat(`"${`, depth)
-		res := DiscoverTerraformTestsSource(src)
-		if res.ParseError != "" {
-			t.Fatalf("unexpected parse error: %s", res.ParseError)
-		}
-
-		const balancedDepth = 10000
-		balSrc := "variables {\n  x = " + strings.Repeat(`"${`, balancedDepth) + "1" + strings.Repeat(`}"`, balancedDepth) + "\n}\n" +
-			`run "after_deep_template" {` + "\n}\n"
-		balRes := DiscoverTerraformTestsSource(balSrc)
-		if len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "after_deep_template" {
-			t.Fatalf("expected [after_deep_template], got %v", balRes.LiteralTests)
-		}
+		assertNestedInterpNoStackOverflow(
+			t,
+			DiscoverTerraformTestsSource,
+			strings.Repeat(`"${`, depth),
+			false,
+			"variables {\n  x = "+strings.Repeat(`"${`, balancedDepth)+"1"+strings.Repeat(`}"`, balancedDepth)+"\n}\n"+`run "after_deep_template" {`+"\n}\n",
+			"after_deep_template",
+		)
 	})
 
 	t.Run("rego_template_50k", func(t *testing.T) {
-		src := strings.Repeat(`$"{`, depth)
-		res := DiscoverRegoTestsSource(src)
-		if res.ParseError != "" {
-			t.Fatalf("unexpected parse error: %s", res.ParseError)
-		}
-
-		const balancedDepth = 10000
-		balSrc := "package p\nx := " + strings.Repeat(`$"{`, balancedDepth) + "1" + strings.Repeat(`}"`, balancedDepth) + "\n" +
-			"test_after_deep_template if { true }\n"
-		balRes := DiscoverRegoTestsSource(balSrc)
-		if len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "test_after_deep_template" {
-			t.Fatalf("expected [test_after_deep_template], got %v", balRes.LiteralTests)
-		}
+		assertNestedInterpNoStackOverflow(
+			t,
+			DiscoverRegoTestsSource,
+			strings.Repeat(`$"{`, depth),
+			false,
+			"package p\nx := "+strings.Repeat(`$"{`, balancedDepth)+"1"+strings.Repeat(`}"`, balancedDepth)+"\ntest_after_deep_template if { true }\n",
+			"test_after_deep_template",
+		)
 	})
 }
 
@@ -249,39 +251,13 @@ func TestR2AdversarialGroupB_PerlLinearTime(t *testing.T) {
 	})
 
 	t.Run("2k_nested_subtests_plus_10k_unique_subtests", func(t *testing.T) {
-		var sb strings.Builder
-		for i := 0; i < 2000; i++ {
-			fmt.Fprintf(&sb, "subtest 's%d' => sub {\n", i)
-		}
-		for i := 0; i < 10000; i++ {
-			fmt.Fprintf(&sb, "subtest 't%d' => sub { ok(1); };\n", i)
-		}
-		for i := 0; i < 2000; i++ {
-			sb.WriteString("};\n")
-		}
-		res := DiscoverPerlTestsSource(sb.String())
-		if len(res.LiteralTests) != 12000 {
-			t.Fatalf("expected 12000 tests, got %d", len(res.LiteralTests))
-		}
+		assertNestedSuitesLinearTime(t, DiscoverPerlTestsSource, "subtest 's%d' => sub {\n", "subtest 't%d' => sub { ok(1); };\n", "};\n", 12000)
 	})
 }
 
 func TestR2AdversarialGroupB_LuaElixirPowerShellLinearTime(t *testing.T) {
 	t.Run("lua_2k_nested_suites_plus_10k_tests", func(t *testing.T) {
-		var sb strings.Builder
-		for i := 0; i < 2000; i++ {
-			fmt.Fprintf(&sb, "describe('s%d', function()\n", i)
-		}
-		for i := 0; i < 10000; i++ {
-			fmt.Fprintf(&sb, "it('t%d', function() end)\n", i)
-		}
-		for i := 0; i < 2000; i++ {
-			sb.WriteString("end)\n")
-		}
-		res := DiscoverLuaTestsSource(sb.String())
-		if len(res.LiteralTests) != 10000 {
-			t.Fatalf("expected 10000 tests, got %d", len(res.LiteralTests))
-		}
+		assertNestedSuitesLinearTime(t, DiscoverLuaTestsSource, "describe('s%d', function()\n", "it('t%d', function() end)\n", "end)\n", 10000)
 	})
 
 	t.Run("lua_50k_unclosed_it_paren", func(t *testing.T) {
@@ -293,20 +269,7 @@ func TestR2AdversarialGroupB_LuaElixirPowerShellLinearTime(t *testing.T) {
 	})
 
 	t.Run("elixir_2k_nested_describes_plus_10k_tests", func(t *testing.T) {
-		var sb strings.Builder
-		for i := 0; i < 2000; i++ {
-			fmt.Fprintf(&sb, "describe \"s%d\" do\n", i)
-		}
-		for i := 0; i < 10000; i++ {
-			fmt.Fprintf(&sb, "test \"t%d\" do :ok end\n", i)
-		}
-		for i := 0; i < 2000; i++ {
-			sb.WriteString("end\n")
-		}
-		res := DiscoverElixirTestsSource(sb.String())
-		if len(res.LiteralTests) != 10000 {
-			t.Fatalf("expected 10000 tests, got %d", len(res.LiteralTests))
-		}
+		assertNestedSuitesLinearTime(t, DiscoverElixirTestsSource, "describe \"s%d\" do\n", "test \"t%d\" do :ok end\n", "end\n", 10000)
 	})
 
 	t.Run("elixir_50k_unclosed_test_paren", func(t *testing.T) {
@@ -342,20 +305,7 @@ func TestR2AdversarialGroupB_LuaElixirPowerShellLinearTime(t *testing.T) {
 	})
 
 	t.Run("powershell_2k_nested_describes_plus_10k_tests", func(t *testing.T) {
-		var sb strings.Builder
-		for i := 0; i < 2000; i++ {
-			fmt.Fprintf(&sb, "Describe 's%d' {\n", i)
-		}
-		for i := 0; i < 10000; i++ {
-			fmt.Fprintf(&sb, "It 't%d' { $true }\n", i)
-		}
-		for i := 0; i < 2000; i++ {
-			sb.WriteString("}\n")
-		}
-		res := DiscoverPowerShellTestsSource(sb.String())
-		if len(res.LiteralTests) != 10000 {
-			t.Fatalf("expected 10000 tests, got %d", len(res.LiteralTests))
-		}
+		assertNestedSuitesLinearTime(t, DiscoverPowerShellTestsSource, "Describe 's%d' {\n", "It 't%d' { $true }\n", "}\n", 10000)
 	})
 
 	t.Run("powershell_50k_unclosed_it_paren", func(t *testing.T) {
@@ -415,82 +365,37 @@ func TestR2AdversarialGroupB_OutputBudgetDeepNestedSuites(t *testing.T) {
 	const depth = 5000
 	const dups = 2500
 
-	t.Run("jsts_5k_nested_2500_dup", func(t *testing.T) {
-		src := strings.Repeat(`describe("a", () => {`+"\n", depth) +
-			strings.Repeat(`it("t", () => {});`+"\n", dups) +
-			strings.Repeat("});\n", depth)
-		assertBudgetExceeded(t, DiscoverJSTestsSource(src))
-	})
+	cases := []struct {
+		name     string
+		open     string
+		openN    int
+		body     string
+		bodyN    int
+		close    string
+		closeN   int
+		discover func(string) DiscoveredFileTests
+	}{
+		{"jsts_5k_nested_2500_dup", `describe("a", () => {` + "\n", depth, `it("t", () => {});` + "\n", dups, "});\n", depth, DiscoverJSTestsSource},
+		{"dart_5k_nested_2500_dup", `group("a", () {` + "\n", depth, `test("t", () {});` + "\n", dups, "});\n", depth, DiscoverDartTestsSource},
+		{"r_lang_5k_nested_2500_dup", `describe("a", {` + "\n", depth, `it("t", {})` + "\n", dups, "})\n", depth, DiscoverRTestsSource},
+		{"elixir_5k_nested_2500_dup", "describe \"a\" do\n", depth, "test \"t\" do :ok end\n", dups, "end\n", depth, DiscoverElixirTestsSource},
+		{"powershell_5k_nested_2500_dup", "Describe 'a' {\n", depth, "It 't' { $true }\n", dups, "}\n", depth, DiscoverPowerShellTestsSource},
+		{"lua_5k_nested_2500_dup", "describe('a', function()\n", depth, "it('t', function() end)\n", dups, "end)\n", depth, DiscoverLuaTestsSource},
+		{"perl_subtest_5k_nested_2500_dup", "subtest 'a' => sub {\n", depth, "subtest 't' => sub { ok(1); };\n", dups, "};\n", depth, DiscoverPerlTestsSource},
+		{"ruby_rspec_do_5k_nested_2500_dup", "describe 'a' do\n", depth, "it 't' do end\n", dups, "end\n", depth, DiscoverRubyTestsSource},
+		{"ruby_rspec_interleaved_do_brace_5k_nested_2500_dup", "describe 'a' do\ncontext 'b' {\n", depth / 2, "it 't' do end\n", dups, "}\nend\n", depth / 2, DiscoverRubyTestsSource},
+		{"ruby_minitest_5k_nested_classes_5k_methods", "class A\n", depth, "def test_t; end\n", 5000, "end\n", depth, DiscoverRubyTestsSource},
+		{"ruby_rails_test_5k_nested_classes_2500_dup", "class A\n", depth, "test 't' do end\n", dups, "end\n", depth, DiscoverRubyTestsSource},
+	}
 
-	t.Run("dart_5k_nested_2500_dup", func(t *testing.T) {
-		src := strings.Repeat(`group("a", () {`+"\n", depth) +
-			strings.Repeat(`test("t", () {});`+"\n", dups) +
-			strings.Repeat("});\n", depth)
-		assertBudgetExceeded(t, DiscoverDartTestsSource(src))
-	})
-
-	t.Run("r_lang_5k_nested_2500_dup", func(t *testing.T) {
-		src := strings.Repeat(`describe("a", {`+"\n", depth) +
-			strings.Repeat(`it("t", {})`+"\n", dups) +
-			strings.Repeat("})\n", depth)
-		assertBudgetExceeded(t, DiscoverRTestsSource(src))
-	})
-
-	t.Run("elixir_5k_nested_2500_dup", func(t *testing.T) {
-		src := strings.Repeat("describe \"a\" do\n", depth) +
-			strings.Repeat("test \"t\" do :ok end\n", dups) +
-			strings.Repeat("end\n", depth)
-		assertBudgetExceeded(t, DiscoverElixirTestsSource(src))
-	})
-
-	t.Run("powershell_5k_nested_2500_dup", func(t *testing.T) {
-		src := strings.Repeat("Describe 'a' {\n", depth) +
-			strings.Repeat("It 't' { $true }\n", dups) +
-			strings.Repeat("}\n", depth)
-		assertBudgetExceeded(t, DiscoverPowerShellTestsSource(src))
-	})
-
-	t.Run("lua_5k_nested_2500_dup", func(t *testing.T) {
-		src := strings.Repeat("describe('a', function()\n", depth) +
-			strings.Repeat("it('t', function() end)\n", dups) +
-			strings.Repeat("end)\n", depth)
-		assertBudgetExceeded(t, DiscoverLuaTestsSource(src))
-	})
-
-	t.Run("perl_subtest_5k_nested_2500_dup", func(t *testing.T) {
-		src := strings.Repeat("subtest 'a' => sub {\n", depth) +
-			strings.Repeat("subtest 't' => sub { ok(1); };\n", dups) +
-			strings.Repeat("};\n", depth)
-		assertBudgetExceeded(t, DiscoverPerlTestsSource(src))
-	})
-
-	t.Run("ruby_rspec_do_5k_nested_2500_dup", func(t *testing.T) {
-		src := strings.Repeat("describe 'a' do\n", depth) +
-			strings.Repeat("it 't' do end\n", dups) +
-			strings.Repeat("end\n", depth)
-		assertBudgetExceeded(t, DiscoverRubyTestsSource(src))
-	})
-
-	t.Run("ruby_rspec_interleaved_do_brace_5k_nested_2500_dup", func(t *testing.T) {
-		src := strings.Repeat("describe 'a' do\ncontext 'b' {\n", depth/2) +
-			strings.Repeat("it 't' do end\n", dups) +
-			strings.Repeat("}\nend\n", depth/2)
-		assertBudgetExceeded(t, DiscoverRubyTestsSource(src))
-	})
-
-	t.Run("ruby_minitest_5k_nested_classes_5k_methods", func(t *testing.T) {
-		src := strings.Repeat("class A\n", depth) +
-			strings.Repeat("def test_t; end\n", 5000) +
-			strings.Repeat("end\n", depth)
-		assertBudgetExceeded(t, DiscoverRubyTestsSource(src))
-	})
-
-	t.Run("ruby_rails_test_5k_nested_classes_2500_dup", func(t *testing.T) {
-		src := strings.Repeat("class A\n", depth) +
-			strings.Repeat("test 't' do end\n", dups) +
-			strings.Repeat("end\n", depth)
-		assertBudgetExceeded(t, DiscoverRubyTestsSource(src))
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := strings.Repeat(tc.open, tc.openN) +
+				strings.Repeat(tc.body, tc.bodyN) +
+				strings.Repeat(tc.close, tc.closeN)
+			assertBudgetExceeded(t, tc.discover(src))
+		})
+	}
 
 	t.Run("ruby_describe_joined_len_exact_parity", func(t *testing.T) {
 		var endDesc *rbDescribeNode

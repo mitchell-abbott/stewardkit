@@ -66,39 +66,27 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 		assertExactOrder(t, "perfspecs.LanguagePerfSpecList", perfLangNames, canonLangs)
 
 		// prescreens.DedupLanguageRegistry (27) + DedupCompanionRegistry (9)
-		dedupLangNames := make([]string, len(prescreens.DedupLanguageRegistry))
-		for i, c := range prescreens.DedupLanguageRegistry {
-			dedupLangNames[i] = c.Name
-			if c.Status == prescreens.LanguageSupported {
-				if len(c.Extensions) == 0 {
-					t.Errorf("DedupLanguageRegistry[%q] supported but has empty Extensions", c.Name)
+		assertDedupRegistry := func(t *testing.T, label string, entries []prescreens.LanguageCapability, want []string) {
+			t.Helper()
+			names := make([]string, len(entries))
+			for i, c := range entries {
+				names[i] = c.Name
+				if c.Status == prescreens.LanguageSupported {
+					if len(c.Extensions) == 0 {
+						t.Errorf("%s[%q] supported but has empty Extensions", label, c.Name)
+					}
+				} else if c.Status == prescreens.LanguageNotApplicable {
+					if strings.TrimSpace(c.Rationale) == "" {
+						t.Errorf("%s[%q] not_applicable without Rationale", label, c.Name)
+					}
+				} else {
+					t.Errorf("%s[%q] invalid status %q", label, c.Name, c.Status)
 				}
-			} else if c.Status == prescreens.LanguageNotApplicable {
-				if strings.TrimSpace(c.Rationale) == "" {
-					t.Errorf("DedupLanguageRegistry[%q] not_applicable without Rationale", c.Name)
-				}
-			} else {
-				t.Errorf("DedupLanguageRegistry[%q] invalid status %q", c.Name, c.Status)
 			}
+			assertExactOrder(t, "prescreens."+label, names, want)
 		}
-		assertExactOrder(t, "prescreens.DedupLanguageRegistry", dedupLangNames, canonLangs)
-
-		dedupCompNames := make([]string, len(prescreens.DedupCompanionRegistry))
-		for i, c := range prescreens.DedupCompanionRegistry {
-			dedupCompNames[i] = c.Name
-			if c.Status == prescreens.LanguageSupported {
-				if len(c.Extensions) == 0 {
-					t.Errorf("DedupCompanionRegistry[%q] supported but has empty Extensions", c.Name)
-				}
-			} else if c.Status == prescreens.LanguageNotApplicable {
-				if strings.TrimSpace(c.Rationale) == "" {
-					t.Errorf("DedupCompanionRegistry[%q] not_applicable without Rationale", c.Name)
-				}
-			} else {
-				t.Errorf("DedupCompanionRegistry[%q] invalid status %q", c.Name, c.Status)
-			}
-		}
-		assertExactOrder(t, "prescreens.DedupCompanionRegistry", dedupCompNames, canonCompanions)
+		assertDedupRegistry(t, "DedupLanguageRegistry", prescreens.DedupLanguageRegistry, canonLangs)
+		assertDedupRegistry(t, "DedupCompanionRegistry", prescreens.DedupCompanionRegistry, canonCompanions)
 
 		// prescreens.PerfPrescreenLanguageRegistry (27)
 		perfPreNames := make([]string, len(prescreens.PerfPrescreenLanguageRegistry))
@@ -414,42 +402,31 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 		}
 
 		tmpRepo := t.TempDir()
-		for _, cap := range prescreens.PerfPrescreenLanguageRegistry {
-			if cap.UnboundedReadStatus == prescreens.LanguageSupported {
-				fx, ok := unboundedFixtures[cap.Name]
-				if !ok {
-					t.Fatalf("missing unbounded_read contract fixture for %q", cap.Name)
-				}
-				diff := lpcBuildDiff(fx[0], fx[1])
-				hits := prescreens.ScanDiffPerformance(tmpRepo, diff, "", []string{fx[0]}, nil)
-				found := false
-				for _, h := range hits {
-					if h.RuleID == "perf_unbounded_file_read" {
-						found = true
-						break
-					}
-				}
-				if !found {
-					t.Errorf("ScanDiffPerformance(%s %q) missed perf_unbounded_file_read; got %+v", cap.Name, fx[0], hits)
+		assertPerfFixture := func(t *testing.T, langName, label, wantRuleID string, fixtures map[string][2]string) {
+			t.Helper()
+			fx, ok := fixtures[langName]
+			if !ok {
+				t.Fatalf("missing %s contract fixture for %q", label, langName)
+			}
+			diff := lpcBuildDiff(fx[0], fx[1])
+			hits := prescreens.ScanDiffPerformance(tmpRepo, diff, "", []string{fx[0]}, nil)
+			found := false
+			for _, h := range hits {
+				if h.RuleID == wantRuleID {
+					found = true
+					break
 				}
 			}
+			if !found {
+				t.Errorf("ScanDiffPerformance(%s %q) missed %s; got %+v", langName, fx[0], wantRuleID, hits)
+			}
+		}
+		for _, cap := range prescreens.PerfPrescreenLanguageRegistry {
+			if cap.UnboundedReadStatus == prescreens.LanguageSupported {
+				assertPerfFixture(t, cap.Name, "unbounded_read", "perf_unbounded_file_read", unboundedFixtures)
+			}
 			if cap.RedosRegexStatus == prescreens.LanguageSupported {
-				fx, ok := redosFixtures[cap.Name]
-				if !ok {
-					t.Fatalf("missing redos_regex contract fixture for %q", cap.Name)
-				}
-				diff := lpcBuildDiff(fx[0], fx[1])
-				hits := prescreens.ScanDiffPerformance(tmpRepo, diff, "", []string{fx[0]}, nil)
-				found := false
-				for _, h := range hits {
-					if h.RuleID == "perf_nested_quantifier_regex" {
-						found = true
-						break
-					}
-				}
-				if !found {
-					t.Errorf("ScanDiffPerformance(%s %q) missed perf_nested_quantifier_regex; got %+v", cap.Name, fx[0], hits)
-				}
+				assertPerfFixture(t, cap.Name, "redos_regex", "perf_nested_quantifier_regex", redosFixtures)
 			}
 		}
 

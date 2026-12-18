@@ -21,22 +21,74 @@ func seiAssertEqualSlice(t *testing.T, label string, got, want []string) {
 
 func seiWriteFile(t *testing.T, path, content string) {
 	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
 
-func TestBatsDiscoveryHandlesQuotedTagsHeredocsCommentsAndDynamicTitles(t *testing.T) {
-	if !IsBatsTestFile("tests/cli.bats", "tests/cli.bats") {
-		t.Fatalf("expected cli.bats to match")
+func seiAssertMatcher(t *testing.T, fn func(string, string) bool, positive, negative [][2]string) {
+	t.Helper()
+	for _, p := range positive {
+		if !fn(p[0], p[1]) {
+			t.Fatalf("expected (%q, %q) to match", p[0], p[1])
+		}
 	}
-	if IsBatsTestFile("tests/cli.sh", "tests/cli.sh") || IsBatsTestFile("tests/cli.BATS", "tests/cli.BATS") {
-		t.Fatalf("expected non-.bats files not to match")
+	for _, p := range negative {
+		if fn(p[0], p[1]) {
+			t.Fatalf("expected (%q, %q) not to match", p[0], p[1])
+		}
 	}
+}
 
-	tmpDir := t.TempDir()
-	batsFile := filepath.Join(tmpDir, "cli.bats")
-	seiWriteFile(t, batsFile,
+func seiAssertDiscover(
+	t *testing.T,
+	dir, filename, content string,
+	discover func(string) (DiscoveredFileTests, error),
+	label string,
+	wantLiterals []string,
+	wantDynamic int,
+) {
+	t.Helper()
+	path := filepath.Join(dir, filename)
+	seiWriteFile(t, path, content)
+	res, err := discover(path)
+	if err != nil {
+		t.Fatalf("%s discover: %v", label, err)
+	}
+	if res.ParseError != "" {
+		t.Fatalf("%s unexpected parse_error: %q", label, res.ParseError)
+	}
+	if res.DynamicCount != wantDynamic {
+		t.Fatalf("%s dynamic_count = %d, want %d", label, res.DynamicCount, wantDynamic)
+	}
+	seiAssertEqualSlice(t, label+" literal_tests", res.LiteralTests, wantLiterals)
+}
+
+func tpCreateOversizedFile(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create oversized file %s: %v", path, err)
+	}
+	if err := f.Truncate(MaxParserReadBytes + 1); err != nil {
+		_ = f.Close()
+		t.Fatalf("truncate oversized file %s: %v", path, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close oversized file %s: %v", path, err)
+	}
+}
+
+func TestBatsDiscoveryHandlesQuotedTagsHeredocsCommentsAndDynamicTitles(t *testing.T) {
+	seiAssertMatcher(t, IsBatsTestFile,
+		[][2]string{{"tests/cli.bats", "tests/cli.bats"}},
+		[][2]string{{"tests/cli.sh", "tests/cli.sh"}, {"tests/cli.BATS", "tests/cli.BATS"}},
+	)
+
+	seiAssertDiscover(t, t.TempDir(), "cli.bats",
 		"#!/usr/bin/env bats\n\n"+
 			"# @test \"commented out ignored\" {\n"+
 			"# }\n\n"+
@@ -104,42 +156,30 @@ func TestBatsDiscoveryHandlesQuotedTagsHeredocsCommentsAndDynamicTitles(t *testi
 			"@test \"after double dollar paren\" {\n"+
 			"  true\n"+
 			"}\n",
+		DiscoverBatsTests, "bats",
+		[]string{
+			"prints version",
+			"handles single quotes",
+			"runs tagged suite",
+			"runs quoted tags",
+			"var tag",
+			"cmd tag",
+			"ansi\tcontrol\nline",
+			"after double dollar paren",
+		}, 5,
 	)
-
-	found, err := DiscoverBatsTests(batsFile)
-	if err != nil {
-		t.Fatalf("DiscoverBatsTests: %v", err)
-	}
-	want := []string{
-		"prints version",
-		"handles single quotes",
-		"runs tagged suite",
-		"runs quoted tags",
-		"var tag",
-		"cmd tag",
-		"ansi\tcontrol\nline",
-		"after double dollar paren",
-	}
-	seiAssertEqualSlice(t, "bats literal_tests", found.LiteralTests, want)
-	if found.DynamicCount != 5 {
-		t.Fatalf("bats dynamic_count = %d, want 5", found.DynamicCount)
-	}
 }
 
 func TestPowerShellDiscoveryHandlesPesterDescribeContextItHereStringsAndSubexpressions(t *testing.T) {
-	if !IsPowerShellTestFile("tests/Storage.Tests.ps1", "tests/Storage.Tests.ps1") {
-		t.Fatalf("expected Storage.Tests.ps1 to match")
-	}
-	if !IsPowerShellTestFile("tests/sync.tests.PS1", "tests/sync.tests.PS1") {
-		t.Fatalf("expected case-insensitive .tests.ps1 to match")
-	}
-	if IsPowerShellTestFile("src/Storage.ps1", "src/Storage.ps1") {
-		t.Fatalf("expected non-test .ps1 not to match")
-	}
+	seiAssertMatcher(t, IsPowerShellTestFile,
+		[][2]string{
+			{"tests/Storage.Tests.ps1", "tests/Storage.Tests.ps1"},
+			{"tests/sync.tests.PS1", "tests/sync.tests.PS1"},
+		},
+		[][2]string{{"src/Storage.ps1", "src/Storage.ps1"}},
+	)
 
-	tmpDir := t.TempDir()
-	psFile := filepath.Join(tmpDir, "Storage.Tests.ps1")
-	seiWriteFile(t, psFile,
+	seiAssertDiscover(t, t.TempDir(), "Storage.Tests.ps1",
 		"<#\n"+
 			"  It 'inside block comment ignored' {}\n"+
 			"#>\n"+
@@ -188,44 +228,32 @@ func TestPowerShellDiscoveryHandlesPesterDescribeContextItHereStringsAndSubexpre
 			"    It -Test { $true | Should -BeTrue } -Tag 'Unit', 'Fast' 'trailing positional'\n"+
 			"    It -Test { $true | Should -BeTrue } -Name 'shared case'\n"+
 			"} -Name 'NamedFixture'\n",
+		DiscoverPowerShellTests, "powershell",
+		[]string{
+			"reads bucket's key",
+			`handles "doubled" quotes`,
+			"bound skip",
+			"colon bound",
+			"Storage > when online > shared case",
+			"deferred work",
+			"Storage > when offline > shared case",
+			"trailing named test",
+			"trailing positional",
+			"NamedFixture > shared case",
+		}, 2,
 	)
-
-	found, err := DiscoverPowerShellTests(psFile)
-	if err != nil {
-		t.Fatalf("DiscoverPowerShellTests: %v", err)
-	}
-	want := []string{
-		"reads bucket's key",
-		`handles "doubled" quotes`,
-		"bound skip",
-		"colon bound",
-		"Storage > when online > shared case",
-		"deferred work",
-		"Storage > when offline > shared case",
-		"trailing named test",
-		"trailing positional",
-		"NamedFixture > shared case",
-	}
-	seiAssertEqualSlice(t, "powershell literal_tests", found.LiteralTests, want)
-	if found.DynamicCount != 2 {
-		t.Fatalf("powershell dynamic_count = %d, want 2", found.DynamicCount)
-	}
 }
 
 func TestRDiscoveryHandlesTestthatDescribeItRawStringsAndKeywordArgs(t *testing.T) {
-	if !IsRTestFile("tests/test-stats.R", "tests/test-stats.R") {
-		t.Fatalf("expected test-stats.R to match")
-	}
-	if !IsRTestFile("tests/test_model.r", "tests/test_model.r") {
-		t.Fatalf("expected test_model.r to match")
-	}
-	if IsRTestFile("R/stats.R", "R/stats.R") {
-		t.Fatalf("expected stats.R not to match")
-	}
+	seiAssertMatcher(t, IsRTestFile,
+		[][2]string{
+			{"tests/test-stats.R", "tests/test-stats.R"},
+			{"tests/test_model.r", "tests/test_model.r"},
+		},
+		[][2]string{{"R/stats.R", "R/stats.R"}},
+	)
 
-	tmpDir := t.TempDir()
-	rFile := filepath.Join(tmpDir, "test-stats.R")
-	seiWriteFile(t, rFile,
+	seiAssertDiscover(t, t.TempDir(), "test-stats.R",
 		"# test_that('commented out ignored', {})\n"+
 			"raw1 <- r\"(test_that(\"inside raw paren ignored\", {}))\"\n"+
 			"raw2 <- R\"-[test_that(\"inside raw bracket ignored\", {})]-\"\n"+
@@ -251,42 +279,34 @@ func TestRDiscoveryHandlesTestthatDescribeItRawStringsAndKeywordArgs(t *testing.
 			"})\n\n"+
 			"test_that(paste(\"dynamic\", idx), {})\n"+
 			"it(dynamic_desc, {})\n",
+		DiscoverRTests, "r",
+		[]string{
+			"computes mean",
+			"handles keyword desc",
+			"transposes values",
+			"matrix() > shared case",
+			"pending spec",
+			"vector() > shared case",
+			"uses partial kw",
+			"partial() > shared case",
+		}, 2,
 	)
-
-	found, err := DiscoverRTests(rFile)
-	if err != nil {
-		t.Fatalf("DiscoverRTests: %v", err)
-	}
-	want := []string{
-		"computes mean",
-		"handles keyword desc",
-		"transposes values",
-		"matrix() > shared case",
-		"pending spec",
-		"vector() > shared case",
-		"uses partial kw",
-		"partial() > shared case",
-	}
-	seiAssertEqualSlice(t, "r literal_tests", found.LiteralTests, want)
-	if found.DynamicCount != 2 {
-		t.Fatalf("r dynamic_count = %d, want 2", found.DynamicCount)
-	}
 }
 
 func TestVBNetDiscoveryHandlesXUnitNUnitMSTestInterpolatedStringsREMAndBrackets(t *testing.T) {
-	if !IsVBNetTestFile("OrderTests.vb", "tests/OrderTests.vb") {
-		t.Fatalf("expected OrderTests.vb to match")
-	}
-	if !IsVBNetTestFile("order_test.VB", "tests/order_test.VB") {
-		t.Fatalf("expected order_test.VB to match")
-	}
-	if IsVBNetTestFile("Order.vb", "src/Order.vb") || IsVBNetTestFile("TestHelper.vb", "tests/TestHelper.vb") {
-		t.Fatalf("expected non-test .vb files not to match")
-	}
+	seiAssertMatcher(t, IsVBNetTestFile,
+		[][2]string{
+			{"OrderTests.vb", "tests/OrderTests.vb"},
+			{"order_test.VB", "tests/order_test.VB"},
+		},
+		[][2]string{
+			{"Order.vb", "src/Order.vb"},
+			{"TestHelper.vb", "tests/TestHelper.vb"},
+		},
+	)
 
 	tmpDir := t.TempDir()
-	vbFile := filepath.Join(tmpDir, "OrderTests.vb")
-	seiWriteFile(t, vbFile, `' Single-quote comment: <Fact> Public Sub FakeFromComment()
+	seiAssertDiscover(t, tmpDir, "OrderTests.vb", `' Single-quote comment: <Fact> Public Sub FakeFromComment()
 ''' XML doc comment: <Test> Public Sub FakeFromXmlDoc()
 REM Statement-start REM comment: <TestMethod> Public Sub FakeFromRem()
 #Region "Orders"
@@ -428,35 +448,27 @@ Public Structure OrderStructTests
     End Sub
 End Structure
 #End Region
-`)
-
-	res, err := DiscoverVBNetTests(vbFile)
-	if err != nil {
-		t.Fatalf("DiscoverVBNetTests: %v", err)
-	}
-	if res.DynamicCount != 0 {
-		t.Fatalf("vbnet dynamic_count = %d, want 0", res.DynamicCount)
-	}
-	want := []string{
-		"OrderTests.CalculatesTotal",
-		"OrderTests.AppliesDiscountAsync",
-		"OrderTests.CommaMultilineAttribute",
-		"OrderTests.MultilineBracketedAttributeBlock",
-		"OrderTests.MultilineDottedAttribute",
-		"OrderTests.MultilineTargetSpecifierAttribute",
-		"OrderTests.StackedTestCasesDeduped",
-		"OrderTests.SourceDrivenCase",
-		"OrderTests.LineContinuedMethod",
-		"OrderTests.DataDrivenMsTest",
-		"OrderTests.NestedSpec.End",
-		"OrderModuleTests.ModuleLevelTest",
-		"OrderStructTests.StructLevelTest",
-	}
-	seiAssertEqualSlice(t, "vbnet literal_tests", res.LiteralTests, want)
+`,
+		DiscoverVBNetTests, "vbnet",
+		[]string{
+			"OrderTests.CalculatesTotal",
+			"OrderTests.AppliesDiscountAsync",
+			"OrderTests.CommaMultilineAttribute",
+			"OrderTests.MultilineBracketedAttributeBlock",
+			"OrderTests.MultilineDottedAttribute",
+			"OrderTests.MultilineTargetSpecifierAttribute",
+			"OrderTests.StackedTestCasesDeduped",
+			"OrderTests.SourceDrivenCase",
+			"OrderTests.LineContinuedMethod",
+			"OrderTests.DataDrivenMsTest",
+			"OrderTests.NestedSpec.End",
+			"OrderModuleTests.ModuleLevelTest",
+			"OrderStructTests.StructLevelTest",
+		}, 0,
+	)
 
 	// Termination safety on unclosed string, interpolated string, format spec, and attribute block at EOF
-	unclosed := filepath.Join(tmpDir, "UnclosedTests.vb")
-	seiWriteFile(t, unclosed,
+	seiAssertDiscover(t, tmpDir, "UnclosedTests.vb",
 		"Public Class BrokenTests\n"+
 			"  Private ReadOnly _badFmt As String = $\"{1:00\"\n"+
 			"  <Fact>\n"+
@@ -464,28 +476,25 @@ End Structure
 			"  End Sub\n"+
 			"  <Fact\n"+
 			"  Dim s = $\"unclosed {1\n",
+		DiscoverVBNetTests, "vbnet unclosed",
+		[]string{"BrokenTests.AfterUnclosedFormatSpec"}, 0,
 	)
-	unclosedRes, err := DiscoverVBNetTests(unclosed)
-	if err != nil {
-		t.Fatalf("DiscoverVBNetTests unclosed: %v", err)
-	}
-	seiAssertEqualSlice(t, "vbnet unclosed", unclosedRes.LiteralTests, []string{"BrokenTests.AfterUnclosedFormatSpec"})
 }
 
 func TestSQLDiscoveryHandlesPgTAPtSQLtDollarQuotesBracketIdentsAndComments(t *testing.T) {
-	if !IsSQLTestFile("users_test.sql", "tests/users_test.sql") {
-		t.Fatalf("expected users_test.sql to match")
-	}
-	if !IsSQLTestFile("test_orders.SQL", "tests/test_orders.SQL") {
-		t.Fatalf("expected test_orders.SQL to match")
-	}
-	if IsSQLTestFile("001_schema.sql", "migrations/001_schema.sql") || IsSQLTestFile("helpers.sql", "tests/helpers.sql") {
-		t.Fatalf("expected non-test .sql files not to match")
-	}
+	seiAssertMatcher(t, IsSQLTestFile,
+		[][2]string{
+			{"users_test.sql", "tests/users_test.sql"},
+			{"test_orders.SQL", "tests/test_orders.SQL"},
+		},
+		[][2]string{
+			{"001_schema.sql", "migrations/001_schema.sql"},
+			{"helpers.sql", "tests/helpers.sql"},
+		},
+	)
 
 	tmpDir := t.TempDir()
-	pgtapFile := filepath.Join(tmpDir, "users_test.sql")
-	seiWriteFile(t, pgtapFile, `-- Line comment: CREATE FUNCTION test_fake_comment() RETURNS SETOF TEXT AS $$ $$ LANGUAGE plpgsql;
+	seiAssertDiscover(t, tmpDir, "users_test.sql", `-- Line comment: CREATE FUNCTION test_fake_comment() RETURNS SETOF TEXT AS $$ $$ LANGUAGE plpgsql;
 /* Outer comment
    /* Nested comment: CREATE FUNCTION test_fake_nested() RETURNS SETOF TEXT AS $$ $$ LANGUAGE plpgsql; */
    CREATE OR REPLACE FUNCTION test_still_commented() RETURNS SETOF TEXT AS $$ $$ LANGUAGE plpgsql;
@@ -541,26 +550,19 @@ GRANT CREATE ON SCHEMA public TO tester;
 REVOKE CREATE ON SCHEMA public FROM tester;
 GRANT EXECUTE ON FUNCTION public.test_creates_user() TO tester;
 REVOKE EXECUTE ON FUNCTION public.test_creates_user() FROM tester;
-`)
+`,
+		DiscoverSQLTests, "pgtap",
+		[]string{
+			"public.test_creates_user",
+			`AuditSchema.test_logs_"quoted"_event`,
+			"test_bare_name",
+			"public.test_after_arrays_and_dollar_ident",
+			"dbo.test_after_unclosed_array",
+			"public.test_after_2d_array",
+		}, 0,
+	)
 
-	pgRes, err := DiscoverSQLTests(pgtapFile)
-	if err != nil {
-		t.Fatalf("DiscoverSQLTests pgTAP: %v", err)
-	}
-	if pgRes.DynamicCount != 0 {
-		t.Fatalf("pgtap dynamic_count = %d, want 0", pgRes.DynamicCount)
-	}
-	seiAssertEqualSlice(t, "pgtap literal_tests", pgRes.LiteralTests, []string{
-		"public.test_creates_user",
-		`AuditSchema.test_logs_"quoted"_event`,
-		"test_bare_name",
-		"public.test_after_arrays_and_dollar_ident",
-		"dbo.test_after_unclosed_array",
-		"public.test_after_2d_array",
-	})
-
-	tsqltFile := filepath.Join(tmpDir, "test_orders.sql")
-	seiWriteFile(t, tsqltFile, `-- tSQLt suite
+	seiAssertDiscover(t, tmpDir, "test_orders.sql", `-- tSQLt suite
 CREATE PROCEDURE [OrderTests].[SetUp]
 AS
 BEGIN
@@ -598,64 +600,46 @@ END;
 GO
 
 DROP PROCEDURE [OrderTests].[test calculates total];
-`)
+`,
+		DiscoverSQLTests, "tsqlt",
+		[]string{
+			"OrderTests.test calculates total",
+			"OrderTests.test handles ]bracket] name",
+			"dbo.TestAppliesTax",
+		}, 0,
+	)
 
-	tsqlRes, err := DiscoverSQLTests(tsqltFile)
-	if err != nil {
-		t.Fatalf("DiscoverSQLTests tSQLt: %v", err)
-	}
-	if tsqlRes.DynamicCount != 0 {
-		t.Fatalf("tsqlt dynamic_count = %d, want 0", tsqlRes.DynamicCount)
-	}
-	seiAssertEqualSlice(t, "tsqlt literal_tests", tsqlRes.LiteralTests, []string{
-		"OrderTests.test calculates total",
-		"OrderTests.test handles ]bracket] name",
-		"dbo.TestAppliesTax",
-	})
-
-	unclosed := filepath.Join(tmpDir, "broken_test.sql")
-	seiWriteFile(t, unclosed,
+	seiAssertDiscover(t, tmpDir, "broken_test.sql",
 		"SELECT [unclosed_bracket\n"+
 			"CREATE PROC [dbo].[test_bracketed_after_unclosed] AS SELECT 1;\n"+
 			"CREATE FUNCTION public.test_after_unclosed_bracket() RETURNS SETOF TEXT AS $$ SELECT pass('ok'); $$ LANGUAGE sql;\n"+
 			"/* unclosed /* nested\n"+
 			"$$ unclosed dollar quote",
+		DiscoverSQLTests, "sql unclosed",
+		[]string{
+			"dbo.test_bracketed_after_unclosed",
+			"public.test_after_unclosed_bracket",
+		}, 0,
 	)
-	unclosedRes, err := DiscoverSQLTests(unclosed)
-	if err != nil {
-		t.Fatalf("DiscoverSQLTests unclosed: %v", err)
-	}
-	seiAssertEqualSlice(t, "sql unclosed", unclosedRes.LiteralTests, []string{
-		"dbo.test_bracketed_after_unclosed",
-		"public.test_after_unclosed_bracket",
-	})
 
-	eofBracket := filepath.Join(tmpDir, "eof_bracket_test.sql")
-	seiWriteFile(t, eofBracket, "SELECT [eof_bracket")
-	eofRes, err := DiscoverSQLTests(eofBracket)
-	if err != nil {
-		t.Fatalf("DiscoverSQLTests eof_bracket: %v", err)
-	}
-	seiAssertEqualSlice(t, "sql eof_bracket", eofRes.LiteralTests, []string{})
+	seiAssertDiscover(t, tmpDir, "eof_bracket_test.sql", "SELECT [eof_bracket", DiscoverSQLTests, "sql eof_bracket", []string{}, 0)
 }
 
 func TestCOBOLDiscoveryHandlesCobolcheckTestsuitesTestcasesFixedAndFreeComments(t *testing.T) {
-	if !IsCOBOLTestFile("payroll_test.cbl", "tests/payroll_test.cbl") {
-		t.Fatalf("expected payroll_test.cbl to match")
-	}
-	if !IsCOBOLTestFile("TEST_LEDGER.COB", "tests/TEST_LEDGER.COB") {
-		t.Fatalf("expected TEST_LEDGER.COB to match")
-	}
-	if !IsCOBOLTestFile("payroll.cut", "tests/payroll.cut") {
-		t.Fatalf("expected payroll.cut to match")
-	}
-	if IsCOBOLTestFile("payroll.cbl", "src/payroll.cbl") || IsCOBOLTestFile("ledger.cob", "src/ledger.cob") {
-		t.Fatalf("expected non-test cobol files not to match")
-	}
+	seiAssertMatcher(t, IsCOBOLTestFile,
+		[][2]string{
+			{"payroll_test.cbl", "tests/payroll_test.cbl"},
+			{"TEST_LEDGER.COB", "tests/TEST_LEDGER.COB"},
+			{"payroll.cut", "tests/payroll.cut"},
+		},
+		[][2]string{
+			{"payroll.cbl", "src/payroll.cbl"},
+			{"ledger.cob", "src/ledger.cob"},
+		},
+	)
 
 	tmpDir := t.TempDir()
-	cutFile := filepath.Join(tmpDir, "payroll.cut")
-	seiWriteFile(t, cutFile, `      * Fixed-format col-7 star comment: TESTCASE 'fake col7 star'
+	seiAssertDiscover(t, tmpDir, "payroll.cut", `      * Fixed-format col-7 star comment: TESTCASE 'fake col7 star'
 000010* Fixed-format numbered col-7 star comment: TESTCASE 'fake num star'
 000020/ Fixed-format col-7 slash comment: TESTCASE 'fake num slash'
 000030D Fixed-format col-7 upper debug line: TESTCASE 'fake debug upper'
@@ -699,64 +683,46 @@ func TestCOBOLDiscoveryHandlesCobolcheckTestsuitesTestcasesFixedAndFreeComments(
                "handles zero hours"
            TESTCASE
                "handles multiline declaration"
-`)
+`,
+		DiscoverCOBOLTests, "cobol",
+		[]string{
+			"calculates regular pay",
+			`handles "overtime" rate`,
+			"after period on same line",
+			"after numeric period",
+			"after numbered paragraph",
+			"right-padded sequence",
+			"left-padded sequence",
+			"after six-space display",
+			"after six-space label",
+			"Hourly Payroll > handles zero hours",
+			"Salaried Payroll > handles zero hours",
+			"handles 'bonuses'",
+			"Multiline Suite > handles zero hours",
+			"handles multiline declaration",
+		}, 1,
+	)
 
-	res, err := DiscoverCOBOLTests(cutFile)
-	if err != nil {
-		t.Fatalf("DiscoverCOBOLTests: %v", err)
-	}
-	want := []string{
-		"calculates regular pay",
-		`handles "overtime" rate`,
-		"after period on same line",
-		"after numeric period",
-		"after numbered paragraph",
-		"right-padded sequence",
-		"left-padded sequence",
-		"after six-space display",
-		"after six-space label",
-		"Hourly Payroll > handles zero hours",
-		"Salaried Payroll > handles zero hours",
-		"handles 'bonuses'",
-		"Multiline Suite > handles zero hours",
-		"handles multiline declaration",
-	}
-	seiAssertEqualSlice(t, "cobol literal_tests", res.LiteralTests, want)
-	if res.DynamicCount != 1 {
-		t.Fatalf("cobol dynamic_count = %d, want 1", res.DynamicCount)
-	}
-
-	unclosed := filepath.Join(tmpDir, "unclosed.cut")
-	seiWriteFile(t, unclosed, "TESTCASE \"unterminated literal\n")
-	unclosedRes, err := DiscoverCOBOLTests(unclosed)
-	if err != nil {
-		t.Fatalf("DiscoverCOBOLTests unclosed: %v", err)
-	}
-	seiAssertEqualSlice(t, "cobol unclosed", unclosedRes.LiteralTests, []string{"unterminated literal"})
+	seiAssertDiscover(t, tmpDir, "unclosed.cut", "TESTCASE \"unterminated literal\n", DiscoverCOBOLTests, "cobol unclosed", []string{"unterminated literal"}, 0)
 }
 
 func TestTerraformDiscoveryHandlesHCLJSONTofutestHeredocsAndInterpolations(t *testing.T) {
-	if !IsTerraformTestFile("network.tftest.hcl", "tests/network.tftest.hcl") {
-		t.Fatalf("expected network.tftest.hcl to match")
-	}
-	if !IsTerraformTestFile("network.tftest.json", "tests/network.tftest.json") {
-		t.Fatalf("expected network.tftest.json to match")
-	}
-	if !IsTerraformTestFile("storage.tofutest.hcl", "tests/storage.tofutest.hcl") {
-		t.Fatalf("expected storage.tofutest.hcl to match")
-	}
-	if !IsTerraformTestFile("STORAGE.TOFUTEST.JSON", "tests/STORAGE.TOFUTEST.JSON") {
-		t.Fatalf("expected STORAGE.TOFUTEST.JSON to match")
-	}
-	if IsTerraformTestFile("main.tf", "main.tf") ||
-		IsTerraformTestFile("config.hcl", "config.hcl") ||
-		IsTerraformTestFile("vars.json", "vars.json") {
-		t.Fatalf("expected non-test terraform files not to match")
-	}
+	seiAssertMatcher(t, IsTerraformTestFile,
+		[][2]string{
+			{"network.tftest.hcl", "tests/network.tftest.hcl"},
+			{"network.tftest.json", "tests/network.tftest.json"},
+			{"storage.tofutest.hcl", "tests/storage.tofutest.hcl"},
+			{"STORAGE.TOFUTEST.JSON", "tests/STORAGE.TOFUTEST.JSON"},
+		},
+		[][2]string{
+			{"main.tf", "main.tf"},
+			{"config.hcl", "config.hcl"},
+			{"vars.json", "vars.json"},
+		},
+	)
 
 	tmpDir := t.TempDir()
-	hclFile := filepath.Join(tmpDir, "network.tftest.hcl")
-	seiWriteFile(t, hclFile, "\ufeff"+`# Hash comment: run "fake_hash" {}
+	seiAssertDiscover(t, tmpDir, "network.tftest.hcl", "\ufeff"+`# Hash comment: run "fake_hash" {}
 // Slash comment: run "fake_slash" {}
 /* Block comment:
    run "fake_block" {}
@@ -793,28 +759,18 @@ run unquoted-plan-check /* inline comment */ {
 }
 
 run "handles \"quoted\" \u0041 label" {} run "inline_second" {}
-`)
-
-	hclRes, err := DiscoverTerraformTests(hclFile)
-	if err != nil {
-		t.Fatalf("DiscoverTerraformTests HCL: %v", err)
-	}
-	if hclRes.ParseError != "" {
-		t.Fatalf("unexpected parse_error: %q", hclRes.ParseError)
-	}
-	if hclRes.DynamicCount != 0 {
-		t.Fatalf("terraform dynamic_count = %d, want 0", hclRes.DynamicCount)
-	}
-	seiAssertEqualSlice(t, "terraform HCL", hclRes.LiteralTests, []string{
-		"valid_plan",
-		"unquoted-plan-check",
-		`handles "quoted" A label`,
-		"inline_second",
-	})
+`,
+		DiscoverTerraformTests, "terraform HCL",
+		[]string{
+			"valid_plan",
+			"unquoted-plan-check",
+			`handles "quoted" A label`,
+			"inline_second",
+		}, 0,
+	)
 
 	// JSON object form (insertion order must be preserved!)
-	jsonObj := filepath.Join(tmpDir, "vpc.tftest.json")
-	seiWriteFile(t, jsonObj,
+	seiAssertDiscover(t, tmpDir, "vpc.tftest.json",
 		"\ufeff{\n"+
 			"  \"variables\": {\"region\": \"us-east-1\"},\n"+
 			"  \"mock_provider\": {\"aws\": {}},\n"+
@@ -823,23 +779,16 @@ run "handles \"quoted\" \u0041 label" {} run "inline_second" {}
 			"    \"tags_subnets\": {\"command\": \"apply\"}\n"+
 			"  }\n"+
 			"}\n",
+		DiscoverTerraformTests, "terraform JSON obj",
+		[]string{"creates_vpc", "tags_subnets"}, 0,
 	)
-	objRes, err := DiscoverTerraformTests(jsonObj)
-	if err != nil {
-		t.Fatalf("DiscoverTerraformTests JSON obj: %v", err)
-	}
-	if objRes.ParseError != "" {
-		t.Fatalf("unexpected JSON obj parse_error: %q", objRes.ParseError)
-	}
-	seiAssertEqualSlice(t, "terraform JSON obj", objRes.LiteralTests, []string{"creates_vpc", "tags_subnets"})
 
 	// Also verify DiscoverTerraformTestsSource handles JSON object directly
 	srcObjRes := DiscoverTerraformTestsSource(`{"run":{"alpha":{},"beta":{},"gamma":{}}}`)
 	seiAssertEqualSlice(t, "terraform source JSON obj", srcObjRes.LiteralTests, []string{"alpha", "beta", "gamma"})
 
 	// JSON canonical ordered list form (.tofutest.json)
-	jsonList := filepath.Join(tmpDir, "ordered.tofutest.json")
-	seiWriteFile(t, jsonList,
+	seiAssertDiscover(t, tmpDir, "ordered.tofutest.json",
 		"{\n"+
 			"  \"override_module\": {},\n"+
 			"  \"run\": [\n"+
@@ -847,15 +796,9 @@ run "handles \"quoted\" \u0041 label" {} run "inline_second" {}
 			"    {\"verify_outputs\": {\"command\": \"plan\"}}\n"+
 			"  ]\n"+
 			"}\n",
+		DiscoverTerraformTests, "terraform JSON list",
+		[]string{"setup_state", "verify_outputs"}, 0,
 	)
-	listRes, err := DiscoverTerraformTests(jsonList)
-	if err != nil {
-		t.Fatalf("DiscoverTerraformTests JSON list: %v", err)
-	}
-	if listRes.ParseError != "" {
-		t.Fatalf("unexpected JSON list parse_error: %q", listRes.ParseError)
-	}
-	seiAssertEqualSlice(t, "terraform JSON list", listRes.LiteralTests, []string{"setup_state", "verify_outputs"})
 
 	// Invalid JSON reports parse_error cleanly (streaming decoder edge cases)
 	badJSON := filepath.Join(tmpDir, "broken.tftest.json")
@@ -893,51 +836,35 @@ run "handles \"quoted\" \u0041 label" {} run "inline_second" {}
 
 	// Top-level non-object JSON returns empty test list cleanly without crashing
 	for idxCase, payload := range []string{"[1, 2]", `"hello"`, "null"} {
-		nonObj := filepath.Join(tmpDir, "non_obj_"+string(rune('0'+idxCase))+".tftest.json")
-		seiWriteFile(t, nonObj, payload)
-		nonObjRes, err := DiscoverTerraformTests(nonObj)
-		if err != nil {
-			t.Fatalf("DiscoverTerraformTests non-obj %d: %v", idxCase, err)
-		}
-		if nonObjRes.ParseError != "" {
-			t.Fatalf("unexpected parse_error on %s: %q", payload, nonObjRes.ParseError)
-		}
-		if nonObjRes.DynamicCount != 0 {
-			t.Fatalf("unexpected dynamic_count on %s: %d", payload, nonObjRes.DynamicCount)
-		}
-		seiAssertEqualSlice(t, "terraform non-obj", nonObjRes.LiteralTests, []string{})
+		seiAssertDiscover(t, tmpDir, "non_obj_"+string(rune('0'+idxCase))+".tftest.json", payload, DiscoverTerraformTests, "terraform non-obj", []string{}, 0)
 	}
 
 	// EOF termination safety on unclosed heredoc, string interpolation, and block comment
-	unclosedHCL := filepath.Join(tmpDir, "unclosed.tofutest.hcl")
-	seiWriteFile(t, unclosedHCL,
+	seiAssertDiscover(t, tmpDir, "unclosed.tofutest.hcl",
 		"run \"before_unclosed\" {}\n"+
 			"variables {\n"+
 			"  x = \"${\"unclosed\n"+
 			"  y = <<EOF\n"+
 			"run \"never_reached\" {}\n",
+		DiscoverTerraformTests, "terraform unclosed",
+		[]string{"before_unclosed"}, 0,
 	)
-	unclosedRes, err := DiscoverTerraformTests(unclosedHCL)
-	if err != nil {
-		t.Fatalf("DiscoverTerraformTests unclosed: %v", err)
-	}
-	seiAssertEqualSlice(t, "terraform unclosed", unclosedRes.LiteralTests, []string{"before_unclosed"})
 }
 
 func TestRegoDiscoveryHandlesV0V1RulesHelpersRawAndTemplateStrings(t *testing.T) {
-	if !IsRegoTestFile("authz_test.rego", "policy/authz_test.rego") {
-		t.Fatalf("expected authz_test.rego to match")
-	}
-	if !IsRegoTestFile("RBAC_TEST.REGO", "policy/RBAC_TEST.REGO") {
-		t.Fatalf("expected RBAC_TEST.REGO to match")
-	}
-	if IsRegoTestFile("authz.rego", "policy/authz.rego") || IsRegoTestFile("test_helpers.rego", "policy/test_helpers.rego") {
-		t.Fatalf("expected non-test .rego files not to match")
-	}
+	seiAssertMatcher(t, IsRegoTestFile,
+		[][2]string{
+			{"authz_test.rego", "policy/authz_test.rego"},
+			{"RBAC_TEST.REGO", "policy/RBAC_TEST.REGO"},
+		},
+		[][2]string{
+			{"authz.rego", "policy/authz.rego"},
+			{"test_helpers.rego", "policy/test_helpers.rego"},
+		},
+	)
 
 	tmpDir := t.TempDir()
-	regoFile := filepath.Join(tmpDir, "authz_test.rego")
-	seiWriteFile(t, regoFile, "\ufeff"+
+	seiAssertDiscover(t, tmpDir, "authz_test.rego", "\ufeff"+
 		"# Comment: test_fake_comment if { true }\n"+
 		"package test_authz_pkg\n\n"+
 		"import rego.v1\n"+
@@ -1014,60 +941,45 @@ func TestRegoDiscoveryHandlesV0V1RulesHelpersRawAndTemplateStrings(t *testing.T)
 		"    false\n"+
 		"}\n\n"+
 		"test_semi_a if { true }; test_semi_b if { true }\n",
+		DiscoverRegoTests, "rego",
+		[]string{
+			"test_v0_block",
+			"test_outer",
+			"test_v0_assign_eq",
+			"test_v1_if",
+			"test_v1_assign",
+			"test_v1_single_line",
+			"test_multiline_head",
+			"test_incremental",
+			"test_semi_a",
+			"test_semi_b",
+		}, 0,
 	)
 
-	res, err := DiscoverRegoTests(regoFile)
-	if err != nil {
-		t.Fatalf("DiscoverRegoTests: %v", err)
-	}
-	if res.ParseError != "" {
-		t.Fatalf("unexpected parse_error: %q", res.ParseError)
-	}
-	if res.DynamicCount != 0 {
-		t.Fatalf("rego dynamic_count = %d, want 0", res.DynamicCount)
-	}
-	seiAssertEqualSlice(t, "rego literal_tests", res.LiteralTests, []string{
-		"test_v0_block",
-		"test_outer",
-		"test_v0_assign_eq",
-		"test_v1_if",
-		"test_v1_assign",
-		"test_v1_single_line",
-		"test_multiline_head",
-		"test_incremental",
-		"test_semi_a",
-		"test_semi_b",
-	})
-
-	unclosed := filepath.Join(tmpDir, "unclosed_test.rego")
-	seiWriteFile(t, unclosed,
+	seiAssertDiscover(t, tmpDir, "unclosed_test.rego",
 		"test_before_eof if { true }\n"+
 			"bad := $`unclosed { \"x\n"+
 			"test_hidden if { true }\n",
+		DiscoverRegoTests, "rego unclosed",
+		[]string{"test_before_eof"}, 0,
 	)
-	unclosedRes, err := DiscoverRegoTests(unclosed)
-	if err != nil {
-		t.Fatalf("DiscoverRegoTests unclosed: %v", err)
-	}
-	seiAssertEqualSlice(t, "rego unclosed", unclosedRes.LiteralTests, []string{"test_before_eof"})
 }
 
 func TestHelmDiscoveryHandlesUnittestSuitesMultidocBlockScalarsAndNestedKeys(t *testing.T) {
-	if !IsHelmTestFile("deployment_test.yaml", "tests/deployment_test.yaml") {
-		t.Fatalf("expected deployment_test.yaml to match")
-	}
-	if !IsHelmTestFile("SERVICE_TEST.YML", "tests/SERVICE_TEST.YML") {
-		t.Fatalf("expected SERVICE_TEST.YML to match")
-	}
-	if IsHelmTestFile("values.yaml", "values.yaml") ||
-		IsHelmTestFile("deployment.yml", "templates/deployment.yml") ||
-		IsHelmTestFile("test_helper.yaml", "tests/test_helper.yaml") {
-		t.Fatalf("expected non-test yaml files not to match")
-	}
+	seiAssertMatcher(t, IsHelmTestFile,
+		[][2]string{
+			{"deployment_test.yaml", "tests/deployment_test.yaml"},
+			{"SERVICE_TEST.YML", "tests/SERVICE_TEST.YML"},
+		},
+		[][2]string{
+			{"values.yaml", "values.yaml"},
+			{"deployment.yml", "templates/deployment.yml"},
+			{"test_helper.yaml", "tests/test_helper.yaml"},
+		},
+	)
 
 	tmpDir := t.TempDir()
-	helmFile := filepath.Join(tmpDir, "deployment_test.yaml")
-	seiWriteFile(t, helmFile, "\ufeff"+`# Helm unittest multi-doc suite
+	seiAssertDiscover(t, tmpDir, "deployment_test.yaml", "\ufeff"+`# Helm unittest multi-doc suite
 suite: Deployment Suite # trailing comment
 templates:
   - deployment.yaml
@@ -1170,38 +1082,28 @@ tests:
 suite: Empty Suite
 tests: []
 ...
-`)
-
-	res, err := DiscoverHelmTests(helmFile)
-	if err != nil {
-		t.Fatalf("DiscoverHelmTests: %v", err)
-	}
-	if res.ParseError != "" {
-		t.Fatalf("unexpected parse_error: %q", res.ParseError)
-	}
-	if res.DynamicCount != 0 {
-		t.Fatalf("helm dynamic_count = %d, want 0", res.DynamicCount)
-	}
-	seiAssertEqualSlice(t, "helm literal_tests", res.LiteralTests, []string{
-		"renders app#1 cleanly",
-		`sets "replicas" A and folds multiline double quote`,
-		"handles 'single' quotes and multiline single quote",
-		"folds block scalar description",
-		"next line scalar title",
-		"Deployment Suite > shared duplicate title",
-		"zero-indented first test",
-		"Service Suite > shared duplicate title",
-		"renders flow double",
-		"renders 'single' flow",
-		"json style flow",
-		"Flow Suite > shared duplicate title",
-		"block seq flow item",
-		"next line flow item",
-	})
+`,
+		DiscoverHelmTests, "helm",
+		[]string{
+			"renders app#1 cleanly",
+			`sets "replicas" A and folds multiline double quote`,
+			"handles 'single' quotes and multiline single quote",
+			"folds block scalar description",
+			"next line scalar title",
+			"Deployment Suite > shared duplicate title",
+			"zero-indented first test",
+			"Service Suite > shared duplicate title",
+			"renders flow double",
+			"renders 'single' flow",
+			"json style flow",
+			"Flow Suite > shared duplicate title",
+			"block seq flow item",
+			"next line flow item",
+		}, 0,
+	)
 
 	// EOF termination safety on unclosed quote, escaped-newline before doc marker, and block scalar
-	unclosed := filepath.Join(tmpDir, "unclosed_test.yml")
-	seiWriteFile(t, unclosed,
+	seiAssertDiscover(t, tmpDir, "unclosed_test.yml",
 		"tests:\n"+
 			"  - it: valid before eof\n"+
 			"    set:\n"+
@@ -1212,33 +1114,26 @@ tests: []
 			"    set:\n"+
 			"      bad: \"unterminated quote\n"+
 			"  - it: swallowed by unclosed quote\n",
+		DiscoverHelmTests, "helm unclosed",
+		[]string{
+			"valid before eof",
+			"recovered after marker",
+		}, 0,
 	)
-	unclosedRes, err := DiscoverHelmTests(unclosed)
-	if err != nil {
-		t.Fatalf("DiscoverHelmTests unclosed: %v", err)
-	}
-	seiAssertEqualSlice(t, "helm unclosed", unclosedRes.LiteralTests, []string{
-		"valid before eof",
-		"recovered after marker",
-	})
 
 	// Compact flow mappings without space after `:` before `{` or `[`
-	compactFlow := filepath.Join(tmpDir, "compact_flow_test.yaml")
-	seiWriteFile(t, compactFlow,
+	seiAssertDiscover(t, tmpDir, "compact_flow_test.yaml",
 		"tests:\n"+
 			"  - {set:{replicas: 2}, it: \"renders compact flow\"}\n"+
 			"---\n"+
 			"tests: [{asserts:[{equal: {path: spec.replicas, value: 2}}], it: \"first\"}, {it: \"second\"}]\n",
+		DiscoverHelmTests, "helm compact flow",
+		[]string{
+			"renders compact flow",
+			"first",
+			"second",
+		}, 0,
 	)
-	compactRes, err := DiscoverHelmTests(compactFlow)
-	if err != nil {
-		t.Fatalf("DiscoverHelmTests compactFlow: %v", err)
-	}
-	seiAssertEqualSlice(t, "helm compact flow", compactRes.LiteralTests, []string{
-		"renders compact flow",
-		"first",
-		"second",
-	})
 }
 
 func TestScriptingEnterpriseIaCRejectsSymlinksAndOversizedFiles(t *testing.T) {
@@ -1278,17 +1173,7 @@ func TestScriptingEnterpriseIaCRejectsSymlinksAndOversizedFiles(t *testing.T) {
 
 	// Oversized file (> MaxParserReadBytes) rejection across all 9 parsers
 	bigFile := filepath.Join(tmpDir, "oversized_payload")
-	f, err := os.Create(bigFile)
-	if err != nil {
-		t.Fatalf("create big file: %v", err)
-	}
-	if err := f.Truncate(MaxParserReadBytes + 1); err != nil {
-		_ = f.Close()
-		t.Fatalf("truncate big file: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("close big file: %v", err)
-	}
+	tpCreateOversizedFile(t, bigFile)
 
 	for _, tc := range cases {
 		if _, err := tc.discover(bigFile); err == nil {

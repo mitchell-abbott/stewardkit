@@ -651,110 +651,31 @@ func TestSharedR2CFamilyLinearTimeAndNoStackOverflow(t *testing.T) {
 
 	// 6. 50,000 deeply nested string interpolations across Swift, C#, Kotlin, Dart, Scala, PHP.
 	const depth = 50000
+	lexerCfg := func(set func(*LexerConfig)) LexerConfig {
+		c := DefaultLexerConfig()
+		set(&c)
+		return c
+	}
 	nestingCases := []struct {
 		name string
-		cfg  func() LexerConfig
+		cfg  LexerConfig
 		open string
 		shut string
 	}{
-		{
-			name: "swift_double_quote",
-			cfg: func() LexerConfig {
-				c := DefaultLexerConfig()
-				c.SwiftInterpolatedStrings = true
-				return c
-			},
-			open: `"\(`,
-			shut: `)"`,
-		},
-		{
-			name: "swift_extended",
-			cfg: func() LexerConfig {
-				c := DefaultLexerConfig()
-				c.SwiftExtendedStrings = true
-				c.SwiftInterpolatedStrings = true
-				return c
-			},
-			open: `#"a\#(`,
-			shut: `)"#`,
-		},
-		{
-			name: "csharp_interpolated",
-			cfg: func() LexerConfig {
-				c := DefaultLexerConfig()
-				c.CSharpInterpolatedStrings = true
-				return c
-			},
-			open: `$"{`,
-			shut: `}"`,
-		},
-		{
-			name: "csharp_verbatim_interpolated",
-			cfg: func() LexerConfig {
-				c := DefaultLexerConfig()
-				c.CSharpVerbatimStrings = true
-				c.CSharpInterpolatedStrings = true
-				return c
-			},
-			open: `$@"{`,
-			shut: `}"`,
-		},
-		{
-			name: "csharp_raw_interpolated",
-			cfg: func() LexerConfig {
-				c := DefaultLexerConfig()
-				c.CSharpRawStrings = true
-				c.CSharpInterpolatedStrings = true
-				return c
-			},
-			open: `$$"""{{`,
-			shut: `}}"""`,
-		},
-		{
-			name: "kotlin_interpolated",
-			cfg: func() LexerConfig {
-				c := DefaultLexerConfig()
-				c.KotlinInterpolatedStrings = true
-				return c
-			},
-			open: `"${`,
-			shut: `}"`,
-		},
-		{
-			name: "dart_interpolated",
-			cfg: func() LexerConfig {
-				c := DefaultLexerConfig()
-				c.DartStrings = true
-				return c
-			},
-			open: `"${`,
-			shut: `}"`,
-		},
-		{
-			name: "scala_interpolated",
-			cfg: func() LexerConfig {
-				c := DefaultLexerConfig()
-				c.ScalaStrings = true
-				return c
-			},
-			open: `s"${`,
-			shut: `}"`,
-		},
-		{
-			name: "php_interpolated",
-			cfg: func() LexerConfig {
-				c := DefaultLexerConfig()
-				c.PHPInterpolatedStrings = true
-				return c
-			},
-			open: `"${`,
-			shut: `}"`,
-		},
+		{"swift_double_quote", lexerCfg(func(c *LexerConfig) { c.SwiftInterpolatedStrings = true }), `"\(`, `)"`},
+		{"swift_extended", lexerCfg(func(c *LexerConfig) { c.SwiftExtendedStrings = true; c.SwiftInterpolatedStrings = true }), `#"a\#(`, `)"#`},
+		{"csharp_interpolated", lexerCfg(func(c *LexerConfig) { c.CSharpInterpolatedStrings = true }), `$"{`, `}"`},
+		{"csharp_verbatim_interpolated", lexerCfg(func(c *LexerConfig) { c.CSharpVerbatimStrings = true; c.CSharpInterpolatedStrings = true }), `$@"{`, `}"`},
+		{"csharp_raw_interpolated", lexerCfg(func(c *LexerConfig) { c.CSharpRawStrings = true; c.CSharpInterpolatedStrings = true }), `$$"""{{`, `}}"""`},
+		{"kotlin_interpolated", lexerCfg(func(c *LexerConfig) { c.KotlinInterpolatedStrings = true }), `"${`, `}"`},
+		{"dart_interpolated", lexerCfg(func(c *LexerConfig) { c.DartStrings = true }), `"${`, `}"`},
+		{"scala_interpolated", lexerCfg(func(c *LexerConfig) { c.ScalaStrings = true }), `s"${`, `}"`},
+		{"php_interpolated", lexerCfg(func(c *LexerConfig) { c.PHPInterpolatedStrings = true }), `"${`, `}"`},
 	}
 
 	for _, tc := range nestingCases {
 		t.Run("nested_50k_"+tc.name, func(t *testing.T) {
-			cfg := tc.cfg()
+			cfg := tc.cfg
 			src := strings.Repeat(tc.open, depth) + "x" + strings.Repeat(tc.shut, depth) + " after"
 			start := time.Now()
 			toks := TokenizeCFamily(src, &cfg)

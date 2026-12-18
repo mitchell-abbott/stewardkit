@@ -1026,11 +1026,6 @@ func hashIdentFNV1aFold(ident string, fold bool) uint64 {
 	return h
 }
 
-// extractRedactedSnippet builds a compact, secret-redacted 1-to-3 line snippet.
-func extractRedactedSnippet(lines []string, startLine, endLine int) string {
-	return prescreens.ExtractRedactedSnippet(lines, startLine, endLine)
-}
-
 type indentLine struct {
 	indent  int
 	trimmed string

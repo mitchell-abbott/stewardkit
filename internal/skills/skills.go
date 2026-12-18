@@ -816,9 +816,9 @@ func ParseFrontmatter(text string) map[string]string {
 	return data
 }
 
-// isTruncatedUTF8Tail reports whether tail (1..3 bytes) is a valid incomplete
+// IsTruncatedUTF8Tail reports whether tail (1..3 bytes) is a valid incomplete
 // leading UTF-8 sequence per RFC 3629.
-func isTruncatedUTF8Tail(tail []byte) bool {
+func IsTruncatedUTF8Tail(tail []byte) bool {
 	n := len(tail)
 	if n < 1 || n > 3 {
 		return false
@@ -887,7 +887,7 @@ func decodeBoundedSkillUTF8(skillMD string, raw []byte) (string, string) {
 	}
 	if truncated {
 		badIdx := firstInvalidUTF8Index(data)
-		if badIdx >= 0 && len(data)-badIdx <= 3 && isTruncatedUTF8Tail(data[badIdx:]) {
+		if badIdx >= 0 && len(data)-badIdx <= 3 && IsTruncatedUTF8Tail(data[badIdx:]) {
 			return string(data[:badIdx]), ""
 		}
 	}
@@ -910,7 +910,7 @@ func normalizeSelectedHarnesses(selected []string) ([]string, error) {
 		if !allowedSet[cleaned] {
 			return nil, newSkillsError(
 				"unknown harness %q; allowed values: %s",
-				redactSkillsText(raw),
+				prescreens.RedactSecretsInText(raw),
 				strings.Join(canonical, ", "),
 			)
 		}
@@ -934,37 +934,6 @@ func canonicalPathKey(p string) string {
 		return strings.ToLower(clean)
 	}
 	return clean
-}
-
-func pythonReprString(s string) string {
-	quote := byte('\'')
-	if strings.ContainsRune(s, '\'') && !strings.ContainsRune(s, '"') {
-		quote = '"'
-	}
-	var b strings.Builder
-	b.Grow(len(s) + 2)
-	b.WriteByte(quote)
-	for _, r := range s {
-		switch {
-		case r == '\\':
-			b.WriteString(`\\`)
-		case r == rune(quote):
-			b.WriteByte('\\')
-			b.WriteByte(quote)
-		case r == '\t':
-			b.WriteString(`\t`)
-		case r == '\n':
-			b.WriteString(`\n`)
-		case r == '\r':
-			b.WriteString(`\r`)
-		case r < 0x20 || r == 0x7f:
-			fmt.Fprintf(&b, `\x%02x`, r)
-		default:
-			b.WriteRune(r)
-		}
-	}
-	b.WriteByte(quote)
-	return b.String()
 }
 
 // DiscoverOptions configures DiscoverSkills.
@@ -1176,7 +1145,7 @@ func discoverSkillsWithConfig(
 			return
 		}
 
-		text, readWarn := readSkillTextBounded(canonical)
+		text, readWarn := ReadSkillTextBounded(canonical)
 		if readWarn != "" {
 			warn(readWarn)
 			return
@@ -1188,7 +1157,7 @@ func discoverSkillsWithConfig(
 			warn(fmt.Sprintf(
 				"%s: missing or malformed YAML frontmatter; falling back to directory name %s",
 				canonical,
-				pythonReprString(dirName),
+				prescreens.PythonReprString(dirName),
 			))
 			name = dirName
 			description = ""

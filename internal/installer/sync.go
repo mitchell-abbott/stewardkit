@@ -374,8 +374,8 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 			report.Errors = append(report.Errors, fmt.Sprintf(
 				"%s: %s bytes exceeds max rule size of %s bytes",
 				target.RelPath,
-				formatIntWithCommas(byteLen),
-				formatIntWithCommas(target.MaxBytes),
+				FormatIntWithCommas(byteLen),
+				FormatIntWithCommas(target.MaxBytes),
 			))
 			report.Results = append(report.Results, FileSyncResult{
 				RelPath:   target.RelPath,

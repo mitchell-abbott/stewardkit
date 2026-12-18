@@ -220,17 +220,14 @@ func rlangIsValidTestthatCall(tokens []Token, idx int) bool {
 		return false
 	}
 	if prev.Kind == TokPunct && prev.Value == ":" {
-		if idx >= 3 &&
+		return idx >= 3 &&
 			tokens[idx-2].Kind == TokPunct &&
 			tokens[idx-2].Value == ":" &&
 			tokens[idx-3].Kind == TokIdent &&
 			tokens[idx-3].Value == "testthat" &&
 			!(idx >= 4 &&
 				tokens[idx-4].Kind == TokPunct &&
-				(tokens[idx-4].Value == "." || tokens[idx-4].Value == "$" || tokens[idx-4].Value == "@" || tokens[idx-4].Value == ":")) {
-			return true
-		}
-		return false
+				(tokens[idx-4].Value == "." || tokens[idx-4].Value == "$" || tokens[idx-4].Value == "@" || tokens[idx-4].Value == ":"))
 	}
 	return true
 }

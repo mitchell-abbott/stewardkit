@@ -1389,6 +1389,31 @@ func TestTailoredStoreWriteInspectListAndFreshnessStates(t *testing.T) {
 	})
 }
 
+func seedTailoredCacheDomain(
+	t *testing.T,
+	repo, cacheDir, domain string,
+	live TailorFingerprint,
+	fixedNow time.Time,
+) (TailorStoreOptions, string) {
+	t.Helper()
+	opts := TailorStoreOptions{
+		RepoRoot:         repo,
+		Config:           makeGlobalConfig(30),
+		CacheDirOverride: cacheDir,
+		Now:              func() time.Time { return fixedNow },
+	}
+	if _, err := WriteTailoredSkill(opts, domain, makeTailoredSkillDoc(
+		"stewardkit-tailored-"+domain, domain, live.StewardKitVersion, live.StackManifestHash, live.RulesHash, fixedNow.Format(time.RFC3339),
+	)); err != nil {
+		t.Fatalf("WriteTailoredSkill(%s) failed: %v", domain, err)
+	}
+	cDir, _, err := ResolveTailoredStoreDir(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return opts, cDir
+}
+
 func TestPruneAndClearTailoredCacheSymlinkSafe(t *testing.T) {
 	tmp := t.TempDir()
 	repo := filepath.Join(tmp, "repo")
@@ -1475,21 +1500,7 @@ func TestPruneAndClearTailoredCacheSymlinkSafe(t *testing.T) {
 		if err := os.MkdirAll(cleanRepo, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cleanOpts := TailorStoreOptions{
-			RepoRoot:         cleanRepo,
-			Config:           makeGlobalConfig(30),
-			CacheDirOverride: cleanCache,
-			Now:              func() time.Time { return fixedNow },
-		}
-		if _, err := WriteTailoredSkill(cleanOpts, "backend", makeTailoredSkillDoc(
-			"stewardkit-tailored-backend", "backend", live.StewardKitVersion, live.StackManifestHash, live.RulesHash, fixedNow.Format(time.RFC3339),
-		)); err != nil {
-			t.Fatal(err)
-		}
-		cDir, _, err := ResolveTailoredStoreDir(cleanOpts)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cleanOpts, cDir := seedTailoredCacheDomain(t, cleanRepo, cleanCache, "backend", live, fixedNow)
 		if _, err := ClearTailoredCache(cleanOpts); err != nil {
 			t.Fatalf("ClearTailoredCache failed: %v", err)
 		}
@@ -1551,21 +1562,7 @@ func TestPruneAndClearTailoredCacheSymlinkSafe(t *testing.T) {
 		if err := os.WriteFile(padPrecious, []byte("DO NOT TOUCH"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		padOpts := TailorStoreOptions{
-			RepoRoot:         padRepo,
-			Config:           makeGlobalConfig(30),
-			CacheDirOverride: padCache,
-			Now:              func() time.Time { return fixedNow },
-		}
-		if _, err := WriteTailoredSkill(padOpts, "backend", makeTailoredSkillDoc(
-			"stewardkit-tailored-backend", "backend", live.StewardKitVersion, live.StackManifestHash, live.RulesHash, fixedNow.Format(time.RFC3339),
-		)); err != nil {
-			t.Fatal(err)
-		}
-		cDir, _, err := ResolveTailoredStoreDir(padOpts)
-		if err != nil {
-			t.Fatal(err)
-		}
+		padOpts, cDir := seedTailoredCacheDomain(t, padRepo, padCache, "backend", live, fixedNow)
 		paddedDir := filepath.Join(cDir, " backend ")
 		if err := os.MkdirAll(paddedDir, 0o700); err != nil {
 			t.Fatal(err)

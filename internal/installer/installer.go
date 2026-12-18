@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
@@ -317,12 +318,13 @@ func dirExists(p string) (bool, error) {
 	return true, nil
 }
 
-func formatIntWithCommas(n int) string {
+// FormatIntWithCommas formats an integer with ASCII comma thousands separators.
+func FormatIntWithCommas(n int) string {
 	neg := n < 0
 	if neg {
 		n = -n
 	}
-	s := fmt.Sprintf("%d", n)
+	s := strconv.Itoa(n)
 	if len(s) <= 3 {
 		if neg {
 			return "-" + s

@@ -32,44 +32,27 @@ type configJSONPayload struct {
 }
 
 func (a *App) newConfigCommand() *cobra.Command {
-	var (
-		homeFlag string
-		asJSON   bool
-	)
+	var common homeJSONFlags
 
-	cmd := &cobra.Command{
-		Use:   "config [repo]",
-		Short: "Show effective resolved configuration, mode, timezone, overrides, and provenance.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("config", err, asJSON)
-			}
-
-			repo, err := config.FindRepoRoot(repoArg)
-			if err != nil {
-				return a.emitError("config", err, asJSON)
-			}
-
+	cmd := a.newRepoHomeCommand(
+		"config [repo]",
+		"Show effective resolved configuration, mode, timezone, overrides, and provenance.",
+		"config",
+		&common,
+		func(cmd *cobra.Command, homeDir, repo string) error {
 			ctx := cmd.Context()
 			resolved, err := config.ResolveWithSources(ctx, repo, config.LoadOptions{
 				HomeDir: homeDir,
 			})
 			if err != nil {
-				return a.emitError("config", err, asJSON)
+				return a.emitError("config", err, common.asJSON)
 			}
 			cfg := resolved.Config
 			sources := resolved.Sources
 
 			resolvedTZ, err := timeutil.ResolveTimezone(cfg.Docs.Timezone)
 			if err != nil {
-				return a.emitError("config", err, asJSON)
+				return a.emitError("config", err, common.asJSON)
 			}
 
 			var isGitRepo bool
@@ -85,7 +68,7 @@ func (a *App) newConfigCommand() *cobra.Command {
 			if cfg.Mode == config.ModeGlobal && cfg.Projectless.StateMode == "external" {
 				dir, err := config.ExternalStateDir(repo, config.ResolveOptions{HomeDir: homeDir})
 				if err != nil {
-					return a.emitError("config", err, asJSON)
+					return a.emitError("config", err, common.asJSON)
 				}
 				extState = &dir
 			}
@@ -108,48 +91,31 @@ func (a *App) newConfigCommand() *cobra.Command {
 
 			cfgDict := cfg.ToDict()
 
-			if asJSON {
+			if common.asJSON {
 				var userCfgPtr *string
 				if cfg.UserConfigPath != "" {
 					uc := cfg.UserConfigPath
 					userCfgPtr = &uc
 				}
-				excludePaths := cfg.Projectless.ExcludePaths
-				if excludePaths == nil {
-					excludePaths = []string{}
-				}
-				userOverrides := cfg.UserOverrides
-				if userOverrides == nil {
-					userOverrides = []string{}
-				}
-				localOverrides := cfg.LocalOverrides
-				if localOverrides == nil {
-					localOverrides = []string{}
-				}
-
-				payload := configJSONPayload{
+				return a.emitCommandJSON("config", configJSONPayload{
 					Mode:                  cfg.Mode,
 					GitRepo:               isGitRepo,
 					InferredDefaultBranch: inferredDefaultBranch,
 					UserConfig:            userCfgPtr,
 					Projectless: configProjectlessPayload{
 						StateMode:        cfg.Projectless.StateMode,
-						ExcludePaths:     excludePaths,
+						ExcludePaths:     nonNilStrings(cfg.Projectless.ExcludePaths),
 						ExternalStateDir: extState,
 					},
 					Profile:          cfg.Profile,
 					ResolvedTimezone: resolvedTZ,
-					UserOverrides:    userOverrides,
-					LocalOverrides:   localOverrides,
+					UserOverrides:    nonNilStrings(cfg.UserOverrides),
+					LocalOverrides:   nonNilStrings(cfg.LocalOverrides),
 					SyncDrift:        syncDrift,
 					Warnings:         warnings,
 					Config:           cfgDict,
 					Sources:          sources,
-				}
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("config", err, false)
-				}
-				return nil
+				})
 			}
 
 			userCfgDisplay := "(none)"
@@ -200,10 +166,9 @@ func (a *App) newConfigCommand() *cobra.Command {
 			printTable(a.Stdout, rows)
 			return nil
 		},
-	}
+	)
 
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output resolved configuration and provenance as JSON.")
+	common.bind(cmd.Flags(), "Output resolved configuration and provenance as JSON.")
 	return cmd
 }
 

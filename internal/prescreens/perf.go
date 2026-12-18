@@ -416,10 +416,7 @@ func isPerfExcludedPath(relPath string) bool {
 		return true
 	}
 	stem := posixStem(name)
-	if strings.HasSuffix(stem, "_test") || strings.HasSuffix(stem, ".test") || strings.HasSuffix(stem, ".spec") {
-		return true
-	}
-	return false
+	return strings.HasSuffix(stem, "_test") || strings.HasSuffix(stem, ".test") || strings.HasSuffix(stem, ".spec")
 }
 
 // uintStrGt compares two non-negative ASCII decimal strings (a > b) without integer overflow.
@@ -973,11 +970,7 @@ func extractPerlQRLiterals(line string) []string {
 	return literals
 }
 
-// extractRegexLiteralsFromLine extracts regex string literals passed to regex compilation/matching APIs in strictly O(len(line)).
-func extractRegexLiteralsFromLine(line string) []string {
-	return extractRegexLiteralsFromLineForPath(line, "")
-}
-
+// extractRegexLiteralsFromLineForPath extracts regex string literals passed to regex compilation/matching APIs in strictly O(len(line)).
 func extractRegexLiteralsFromLineForPath(line, relPath string) []string {
 	ext := strings.ToLower(path.Ext(relPath))
 	var firstArgREs []*regexp.Regexp

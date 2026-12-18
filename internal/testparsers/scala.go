@@ -99,10 +99,7 @@ func scalaIsMemberOrDecl(tokens []Token, idx int) bool {
 	if prev.Kind == TokPunct && prev.Value == "." {
 		return true
 	}
-	if prev.Kind == TokIdent && scalaDeclPrevIdents[prev.Value] {
-		return true
-	}
-	return false
+	return prev.Kind == TokIdent && scalaDeclPrevIdents[prev.Value]
 }
 
 func scalaReadFirstArg(tokens []Token, openParenIdx int, dt *DelimTable) ([]Token, string, int) {

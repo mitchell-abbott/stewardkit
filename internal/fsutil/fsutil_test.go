@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -326,6 +327,32 @@ func TestIsWithinRootForOS(t *testing.T) {
 	if IsWithinRoot(tmp, filepath.Join(tmp, "..", "outside")) {
 		t.Fatalf("IsWithinRoot(%q, outside) = true, want false", tmp)
 	}
+
+	t.Run("IsTrulyAbsoluteEnvPath", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			in   string
+			want bool
+		}{
+			{"", false},
+			{"/tmp/dir", true},
+			{"/tmp/\x00bad", false},
+			{"relative/dir", false},
+			{`\rootrel`, false},
+			{`C:rel`, false},
+			{`C:\Users\Alice`, true},
+			{`c:/Users/Alice`, true},
+			{`\\server\share`, true},
+			{`\\server\share\sub`, true},
+			{`\\server`, false},
+			{`\\\server\share`, false},
+			{`\\/server/share`, false},
+		} {
+			if got := IsTrulyAbsoluteEnvPath(tc.in); got != tc.want {
+				t.Errorf("IsTrulyAbsoluteEnvPath(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		}
+	})
 }
 
 func TestEnsureContained(t *testing.T) {
@@ -834,6 +861,69 @@ func TestRawParentDir(t *testing.T) {
 			t.Errorf("RawParentDir(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}
+
+	t.Run("split_raw_segments_and_join_preserving_raw", func(t *testing.T) {
+		splitCases := []struct {
+			in   string
+			want []string
+		}{
+			{in: "", want: nil},
+			{in: `///\\\`, want: nil},
+			{in: "a/b/c", want: []string{"a", "b", "c"}},
+			{in: `a\b/c\`, want: []string{"a", "b", "c"}},
+			{in: `../docs/./tests\..\intent.md`, want: []string{"..", "docs", ".", "tests", "..", "intent.md"}},
+		}
+		for _, tc := range splitCases {
+			if got := SplitRawSegments(tc.in); !slices.Equal(got, tc.want) {
+				t.Errorf("SplitRawSegments(%q) = %#v, want %#v", tc.in, got, tc.want)
+			}
+		}
+
+		sep := string(os.PathSeparator)
+		joinCases := []struct {
+			base string
+			rel  string
+			want string
+		}{
+			{base: "/repo", rel: "", want: "/repo"},
+			{base: "/repo", rel: `//\\`, want: "/repo"},
+			{base: "/repo", rel: `docs/tests.md`, want: "/repo" + sep + "docs" + sep + "tests.md"},
+			{base: "/repo/", rel: `..\docs/tests.md`, want: "/repo" + sep + ".." + sep + "docs" + sep + "tests.md"},
+			{base: `/repo///\`, rel: `a\b/./..`, want: "/repo" + sep + "a" + sep + "b" + sep + "." + sep + ".."},
+			{base: "/", rel: `a/b`, want: sep + "a" + sep + "b"},
+			{base: `///\`, rel: `a\b`, want: sep + "a" + sep + "b"},
+			{base: "", rel: `a/b`, want: sep + "a" + sep + "b"},
+			{base: `C:\repo\`, rel: `sub/file.txt`, want: `C:\repo` + sep + "sub" + sep + "file.txt"},
+		}
+		for _, tc := range joinCases {
+			if got := JoinPreservingRaw(tc.base, tc.rel); got != tc.want {
+				t.Errorf("JoinPreservingRaw(%q, %q) = %q, want %q", tc.base, tc.rel, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("join_preserving_raw_segments", func(t *testing.T) {
+		sep := string(os.PathSeparator)
+		segCases := []struct {
+			base  string
+			parts []string
+			want  string
+		}{
+			{base: "/repo", parts: nil, want: "/repo"},
+			{base: "", parts: nil, want: ""},
+			{base: "", parts: []string{"a", "b"}, want: "a" + sep + "b"},
+			{base: "/", parts: []string{"a", "b"}, want: sep + "a" + sep + "b"},
+			{base: `///\`, parts: []string{"a", "b"}, want: sep + "a" + sep + "b"},
+			{base: "/repo/", parts: []string{"..", "docs", ".", "tests.md"}, want: "/repo" + sep + ".." + sep + "docs" + sep + "." + sep + "tests.md"},
+			{base: "/repo", parts: []string{"stewardkit", "config.toml"}, want: "/repo" + sep + "stewardkit" + sep + "config.toml"},
+			{base: `C:\repo\`, parts: []string{"sub", "file.txt"}, want: `C:\repo` + sep + "sub" + sep + "file.txt"},
+		}
+		for _, tc := range segCases {
+			if got := JoinPreservingRawSegments(tc.base, tc.parts); got != tc.want {
+				t.Errorf("JoinPreservingRawSegments(%q, %#v) = %q, want %q", tc.base, tc.parts, got, tc.want)
+			}
+		}
+	})
 }
 
 func TestResolveDirStrictCycles(t *testing.T) {
@@ -1089,55 +1179,40 @@ func TestWriteFileAtomic(t *testing.T) {
 	tmp := t.TempDir()
 	target := filepath.Join(tmp, "nested", "data.txt")
 
+	assertFileContentAndMode := func(label, wantContent string, wantPerm os.FileMode) {
+		t.Helper()
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != wantContent {
+			t.Fatalf("read after %s = (%q, %v), want (%q, nil)", label, string(got), err, wantContent)
+		}
+		if runtime.GOOS != "windows" {
+			info, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != wantPerm {
+				t.Fatalf("mode after %s = %o, want %04o", label, info.Mode().Perm(), wantPerm)
+			}
+		}
+	}
+
 	// Initial atomic creation with explicit permissions
 	if err := WriteFileAtomic(target, []byte("v1\n"), 0o600); err != nil {
 		t.Fatalf("WriteFileAtomic(create) failed: %v", err)
 	}
-	got, err := os.ReadFile(target)
-	if err != nil || string(got) != "v1\n" {
-		t.Fatalf("read after create = (%q, %v), want (%q, nil)", string(got), err, "v1\n")
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("mode after create = %o, want 0600", info.Mode().Perm())
-		}
-	}
+	assertFileContentAndMode("create", "v1\n", 0o600)
 
 	// Overwrite with perm=0 preserves existing mode (0600)
 	if err := WriteFileAtomic(target, []byte("v2\n"), 0); err != nil {
 		t.Fatalf("WriteFileAtomic(preserve mode) failed: %v", err)
 	}
-	got, err = os.ReadFile(target)
-	if err != nil || string(got) != "v2\n" {
-		t.Fatalf("read after update = (%q, %v), want (%q, nil)", string(got), err, "v2\n")
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("mode after preserve update = %o, want 0600", info.Mode().Perm())
-		}
-	}
+	assertFileContentAndMode("preserve update", "v2\n", 0o600)
 
 	// Overwrite with explicit non-zero perm updates mode
 	if err := WriteFileAtomic(target, []byte("v3\n"), 0o644); err != nil {
 		t.Fatalf("WriteFileAtomic(override mode) failed: %v", err)
 	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o644 {
-			t.Fatalf("mode after override = %o, want 0644", info.Mode().Perm())
-		}
-	}
+	assertFileContentAndMode("override", "v3\n", 0o644)
 
 	// Ensure no leftover temp files exist in parent dir
 	entries, err := os.ReadDir(filepath.Dir(target))

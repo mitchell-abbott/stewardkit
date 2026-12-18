@@ -10,11 +10,11 @@ import (
 	"syscall"
 )
 
-// readSkillTextBounded safely opens a canonical regular SKILL.md non-blocking
+// ReadSkillTextBounded safely opens a canonical regular SKILL.md non-blocking
 // without following symlinks, reads at most MaxSkillReadBytes (+1 to detect
 // truncation), and validates strict UTF-8 with RFC 3629-safe truncation.
 // Returns (text, warning).
-func readSkillTextBounded(skillMD string) (string, string) {
+func ReadSkillTextBounded(skillMD string) (string, string) {
 	st, err := os.Stat(skillMD)
 	if err != nil {
 		return "", fmt.Sprintf("%s: unable to inspect file (%v)", skillMD, err)

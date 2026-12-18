@@ -841,13 +841,10 @@ func rbCanStartRegex(tokens []Token, source string, idx int) bool {
 			return true
 		}
 		// Unparenthesized method call with regex arg: `match /don't/`
-		if idx > 0 &&
+		return idx > 0 &&
 			(source[idx-1] == ' ' || source[idx-1] == '\t' || source[idx-1] == '\n' || source[idx-1] == '\r') &&
 			idx+1 < len(source) &&
-			source[idx+1] != ' ' && source[idx+1] != '\t' && source[idx+1] != '\n' && source[idx+1] != '\r' && source[idx+1] != '=' {
-			return true
-		}
-		return false
+			source[idx+1] != ' ' && source[idx+1] != '\t' && source[idx+1] != '\n' && source[idx+1] != '\r' && source[idx+1] != '='
 	}
 	if prev.Kind == rbTokKWKey {
 		return true
@@ -1246,14 +1243,11 @@ func rbIsMemberAccess(tokens []Token, idx int) bool {
 	if prev.Kind == TokPunct && prev.Value == "." {
 		return true
 	}
-	if prev.Kind == TokPunct &&
+	return prev.Kind == TokPunct &&
 		prev.Value == ":" &&
 		idx >= 2 &&
 		tokens[idx-2].Kind == TokPunct &&
-		tokens[idx-2].Value == ":" {
-		return true
-	}
-	return false
+		tokens[idx-2].Value == ":"
 }
 
 func rbIsStmtStart(tokens []Token, idx int) bool {
@@ -1270,11 +1264,8 @@ func rbIsStmtStart(tokens []Token, idx int) bool {
 	if prev.Kind == TokIdent && (prev.Value == "do" || prev.Value == "then" || prev.Value == "else") {
 		return true
 	}
-	if prev.Kind == TokPunct && prev.Value == "|" {
-		// Block param list `|x| it "foo" do`
-		return true
-	}
-	return false
+	// Block param list `|x| it "foo" do`
+	return prev.Kind == TokPunct && prev.Value == "|"
 }
 
 func rbIsCondOpener(tokens []Token, idx int) bool {
@@ -1298,10 +1289,7 @@ func rbIsCondOpener(tokens []Token, idx int) bool {
 	if prev.Kind == rbTokKWKey {
 		return true
 	}
-	if prev.Kind == TokIdent && rbCondStartPrevIdents[prev.Value] {
-		return true
-	}
-	return false
+	return prev.Kind == TokIdent && rbCondStartPrevIdents[prev.Value]
 }
 
 func rbIsEndlessDef(tokens []Token, defIdx int, dt *DelimTable) bool {

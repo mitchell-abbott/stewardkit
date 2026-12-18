@@ -38,16 +38,7 @@ func TestTailorContextAndStoreRejectRealFIFOWithoutBlocking(t *testing.T) {
 	if len(pkt.Manifests) != 1 || pkt.Manifests[0].Path != "go.mod" {
 		t.Fatalf("expected only go.mod manifest, got %+v", pkt.Manifests)
 	}
-	foundFIFOWarn := false
-	for _, w := range pkt.Warnings {
-		if strings.Contains(w, "Makefile") && strings.Contains(w, "regular") {
-			foundFIFOWarn = true
-			break
-		}
-	}
-	if !foundFIFOWarn {
-		t.Fatalf("expected non-regular warning for FIFO Makefile, got %v", pkt.Warnings)
-	}
+	assertWarningContainsAll(t, pkt.Warnings, "non-regular FIFO Makefile", "Makefile", "regular")
 
 	// 2. FIFO SKILL.md in cache store must be marked invalid without blocking.
 	fixedNow := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)

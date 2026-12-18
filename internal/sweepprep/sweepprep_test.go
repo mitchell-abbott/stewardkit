@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -57,6 +58,29 @@ func writeFile(t *testing.T, p, content string) {
 	}
 }
 
+func initGitMainAndBranch(t *testing.T, repo, commitMsg, branch string) {
+	t.Helper()
+	runGitTest(t, repo, "init", "-b", "main")
+	runGitTest(t, repo, "config", "user.email", "test@example.com")
+	runGitTest(t, repo, "config", "user.name", "Test Author")
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", commitMsg)
+	runGitTest(t, repo, "checkout", "-b", branch)
+}
+
+func runPreCommitSweep(t *testing.T, repo, home, label string) *SweepPrepReport {
+	t.Helper()
+	rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+		PreCommit:   true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(%s) failed: %v", label, err)
+	}
+	return rep
+}
+
 func initProjectRepo(t *testing.T, baseDir string, mutCfg func(*config.Config)) (home, repo string) {
 	t.Helper()
 	home = filepath.Join(baseDir, "home")
@@ -89,12 +113,7 @@ func initProjectRepo(t *testing.T, baseDir string, mutCfg func(*config.Config)) 
 	writeFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n")
 	writeFile(t, filepath.Join(repo, "docs", "nits", "style.md"), "# Style Nits\n")
 
-	runGitTest(t, repo, "init", "-b", "main")
-	runGitTest(t, repo, "config", "user.email", "test@example.com")
-	runGitTest(t, repo, "config", "user.name", "Test Author")
-	runGitTest(t, repo, "add", "-A")
-	runGitTest(t, repo, "commit", "-m", "initial commit")
-	runGitTest(t, repo, "checkout", "-b", "feat/work")
+	initGitMainAndBranch(t, repo, "initial commit", "feat/work")
 
 	return home, repo
 }
@@ -123,6 +142,25 @@ func findCheck(list []checks.CheckResult, name string) (checks.CheckResult, bool
 		}
 	}
 	return checks.CheckResult{}, false
+}
+
+func assertPreCommitSweepFailsCheck(t *testing.T, repo, home, checkName, desc string) *SweepPrepReport {
+	t.Helper()
+	rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+		PreCommit:   true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(%s) failed: %v", desc, err)
+	}
+	if rep.OK {
+		t.Errorf("expected OK=false for %s", desc)
+	}
+	if chk, ok := findCheck(rep.Checks, checkName); !ok || chk.Status != checks.StatusFail {
+		t.Errorf("expected %s FAIL for %s, got %+v (found=%v)", checkName, desc, chk, ok)
+	}
+	return rep
 }
 
 func TestPrepareSweepProjectHappyPathAndExemptFiltering(t *testing.T) {
@@ -1465,106 +1503,55 @@ func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
 		runGitTest(t, fRepo, "add", "app.go")
 		runGitTest(t, fRepo, "commit", "-m", "add app")
 
-		for _, tc := range []struct {
-			name string
-			run  func() (bool, []checks.CheckResult, error)
-		}{
-			{
-				name: "standard",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-			{
-				name: "baseline",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareBaselineSweep(context.Background(), fRepo, BaselineOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-			{
-				name: "simplify",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, Simplify: true, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-		} {
-			okRep, repChecks, err := tc.run()
+		runMode := func(mode string, allowProtected bool) (bool, []checks.CheckResult, error) {
+			if mode == "baseline" {
+				r, err := PrepareBaselineSweep(context.Background(), fRepo, BaselineOptions{
+					HomeDir:        fHome,
+					DiskUsageFn:    ampleDisk,
+					AllowProtected: allowProtected,
+					IncludeSkills:  Bool(false),
+				})
+				if err != nil {
+					return false, nil, err
+				}
+				return r.OK, r.Checks, nil
+			}
+			r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{
+				HomeDir:        fHome,
+				DiskUsageFn:    ampleDisk,
+				PreCommit:      mode == "precommit",
+				Simplify:       mode == "simplify",
+				AllowProtected: allowProtected,
+				IncludeSkills:  Bool(false),
+			})
 			if err != nil {
-				t.Fatalf("%s stale_ttl PrepareSweep: %v", tc.name, err)
+				return false, nil, err
+			}
+			return r.OK, r.Checks, nil
+		}
+
+		for _, mode := range []string{"standard", "baseline", "simplify"} {
+			okRep, repChecks, err := runMode(mode, false)
+			if err != nil {
+				t.Fatalf("%s stale_ttl PrepareSweep: %v", mode, err)
 			}
 			cf, ok := findCheck(repChecks, "repo_specialists_fresh")
 			if !okRep || !ok || cf.Status != checks.StatusPass {
-				t.Errorf("%s expected repo_specialists_fresh PASS on stale_ttl, got ok=%v check=%+v all=%+v", tc.name, okRep, cf, repChecks)
+				t.Errorf("%s expected repo_specialists_fresh PASS on stale_ttl, got ok=%v check=%+v all=%+v", mode, okRep, cf, repChecks)
 			}
 		}
 
 		// Stale fingerprint -> FAIL across standard, --pre-commit, --baseline, and --simplify (even with AllowProtected=true).
 		writeFile(t, filepath.Join(fRepo, ".stewardkit/specialists/backend/SKILL.md"),
 			makeValidSweepTailoredSkill("backend", fp.StewardKitVersion, strings.Repeat("f", 64), fp.RulesHash, staleTTLGenAt))
-		for _, tc := range []struct {
-			name string
-			run  func() (bool, []checks.CheckResult, error)
-		}{
-			{
-				name: "precommit",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, PreCommit: true, AllowProtected: true, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-			{
-				name: "standard",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, AllowProtected: true, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-			{
-				name: "baseline",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareBaselineSweep(context.Background(), fRepo, BaselineOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, AllowProtected: true, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-			{
-				name: "simplify",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, Simplify: true, AllowProtected: true, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-		} {
-			okRep, repChecks, err := tc.run()
+		for _, mode := range []string{"precommit", "standard", "baseline", "simplify"} {
+			okRep, repChecks, err := runMode(mode, true)
 			if err != nil {
-				t.Fatalf("%s stale_fingerprint PrepareSweep: %v", tc.name, err)
+				t.Fatalf("%s stale_fingerprint PrepareSweep: %v", mode, err)
 			}
 			cf, ok := findCheck(repChecks, "repo_specialists_fresh")
 			if okRep || !ok || cf.Status != checks.StatusFail || !strings.Contains(cf.Detail, "stewardkit skills sync-metadata") {
-				t.Errorf("%s expected repo_specialists_fresh FAIL mentioning sync-metadata, got ok=%v check=%+v", tc.name, okRep, cf)
+				t.Errorf("%s expected repo_specialists_fresh FAIL mentioning sync-metadata, got ok=%v check=%+v", mode, okRep, cf)
 			}
 		}
 
@@ -1626,6 +1613,75 @@ func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
 		ipPass, ok := findCheck(stdIntentPass.Checks, "intent_propagation")
 		if !stdIntentPass.OK || !ok || ipPass.Status != checks.StatusPass {
 			t.Errorf("intent+both targets expected PASS, got ok=%v check=%+v all=%+v", stdIntentPass.OK, ipPass, stdIntentPass.Checks)
+		}
+	})
+
+	t.Run("monorepo_untracked_subdir_collapsed_protected_file", func(t *testing.T) {
+		base := t.TempDir()
+		uHome := filepath.Join(base, "home")
+		if err := os.MkdirAll(uHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		monoTop := filepath.Join(base, "mono")
+		if err := os.MkdirAll(monoTop, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, monoTop, "init", "-b", "main")
+		runGitTest(t, monoTop, "config", "user.email", "test@example.com")
+		runGitTest(t, monoTop, "config", "user.name", "Test User")
+		// Force core.ignorecase=false so PrepareSweep exercises the ResolvedGitInput fast path
+		// with repoSubpath="sub" even on macOS/Windows, where `--untracked-files=normal` collapses
+		// the completely untracked subdir as "?? sub/\x00" (dirtyFiles=[], statusOut!="").
+		runGitTest(t, monoTop, "config", "core.ignorecase", "false")
+		writeFile(t, filepath.Join(monoTop, "README.md"), "# Mono Root\n")
+		runGitTest(t, monoTop, "add", "README.md")
+		runGitTest(t, monoTop, "commit", "-m", "initial mono root")
+		runGitTest(t, monoTop, "checkout", "-b", "feat/untracked-sub")
+
+		subDir := filepath.Join(monoTop, "sub")
+		subCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		subCfg.Bar.ProtectedFiles = []string{"docs/intent.md"}
+		subCfg.Bar.RequireTestsDocParity = false
+		subCfg.Bar.NoTestFiguresInDocs = false
+		subCfg.Tests.CheckDocReaders = false
+		subCfg.Hygiene.MinFreeDiskGB = 0
+		if _, err := config.WriteConfig(subDir, subCfg, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.SyncRepo(context.Background(), subDir, installer.SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(subDir, "docs/intent.md"), "# Untracked Protected Intent\n")
+
+		repFail, err := PrepareSweep(context.Background(), subDir, SweepOptions{
+			HomeDir:       uHome,
+			DiskUsageFn:   ampleDisk,
+			IncludeSkills: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(untracked subdir) failed: %v", err)
+		}
+		pc, ok := findCheck(repFail.Checks, "protected_files")
+		if repFail.OK || !ok || pc.Status != checks.StatusFail || !strings.Contains(pc.Detail, "docs/intent.md") {
+			t.Errorf("untracked collapsed monorepo subdir must catch protected_files FAIL for docs/intent.md, got ok=%v check=%+v all=%+v",
+				repFail.OK, pc, repFail.Checks)
+		}
+
+		repAllow, err := PrepareSweep(context.Background(), subDir, SweepOptions{
+			HomeDir:        uHome,
+			DiskUsageFn:    ampleDisk,
+			AllowProtected: true,
+			IncludeSkills:  Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(untracked subdir allowProtected) failed: %v", err)
+		}
+		pcAllow, ok := findCheck(repAllow.Checks, "protected_files")
+		if !ok || pcAllow.Status != checks.StatusWarn || !strings.Contains(pcAllow.Detail, "docs/intent.md") {
+			t.Errorf("untracked collapsed monorepo subdir with AllowProtected expected WARN for docs/intent.md, got check=%+v", pcAllow)
 		}
 	})
 }
@@ -2622,20 +2678,7 @@ func TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead(t *testing
 		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'ok'\n")
 		runGitTest(t, repo, "add", ".env")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep failed: %v", err)
-		}
-		if rep.OK {
-			t.Errorf("expected OK=false when blocked file .env is staged")
-		}
-		if ghChk, ok := findCheck(rep.Checks, "git_hygiene"); !ok || ghChk.Status != checks.StatusFail {
-			t.Errorf("expected git_hygiene FAIL for staged .env, got %+v (found=%v)", ghChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, repo, home, "git_hygiene", "staged blocked .env")
 		if strings.Contains(rep.DiffText, "STAGED_SECRET") || strings.Contains(rep.BundleMarkdown, "STAGED_SECRET") ||
 			strings.Contains(rep.DiffText, stagedSecret) || strings.Contains(rep.BundleMarkdown, stagedSecret) {
 			t.Errorf("staged blocked .env contents leaked into diff or bundle")
@@ -2655,20 +2698,7 @@ func TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead(t *testing
 			t.Skipf("os.Symlink unavailable: %v", err)
 		}
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep returned hard error instead of fail-closed check: %v", err)
-		}
-		if rep.OK {
-			t.Errorf("expected OK=false when docs/findings.md is a symlink")
-		}
-		if pfChk, ok := findCheck(rep.Checks, "prior_findings"); !ok || pfChk.Status != checks.StatusFail {
-			t.Errorf("expected prior_findings FAIL check for symlink ledger, got %+v (found=%v)", pfChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, repo, home, "prior_findings", "symlink docs/findings.md ledger")
 		if rep.PriorFindings == nil || rep.PriorFindings.StorageMode != "error" {
 			t.Errorf("expected PriorFindings.StorageMode=error, got %+v", rep.PriorFindings)
 		}
@@ -2872,22 +2902,10 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 		}
 		writeFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n")
 		writeFile(t, filepath.Join(repo, "app.py"), "def run() -> int:\n    return 1\n")
-		runGitTest(t, repo, "init", "-b", "main")
-		runGitTest(t, repo, "config", "user.email", "test@example.com")
-		runGitTest(t, repo, "config", "user.name", "Test Author")
-		runGitTest(t, repo, "add", "-A")
-		runGitTest(t, repo, "commit", "-m", "init")
-		runGitTest(t, repo, "checkout", "-b", "feat/global")
+		initGitMainAndBranch(t, repo, "init", "feat/global")
 		writeFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n\nmodified in global mode\n")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(global chat) failed: %v", err)
-		}
+		rep := runPreCommitSweep(t, repo, home, "global chat")
 		if !rep.OK || rep.Mode != config.ModeGlobal {
 			t.Fatalf("expected OK=true Mode=global, got ok=%v mode=%q checks=%+v", rep.OK, rep.Mode, rep.Checks)
 		}
@@ -3024,22 +3042,10 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 			t.Fatalf("SyncRepo: %v", err)
 		}
 		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'v1'\n")
-		runGitTest(t, repo, "init", "-b", "main")
-		runGitTest(t, repo, "config", "user.email", "test@example.com")
-		runGitTest(t, repo, "config", "user.name", "Test Author")
-		runGitTest(t, repo, "add", "-A")
-		runGitTest(t, repo, "commit", "-m", "init light")
-		runGitTest(t, repo, "checkout", "-b", "feat/light")
+		initGitMainAndBranch(t, repo, "init light", "feat/light")
 		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'v2'\n")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(light) failed: %v", err)
-		}
+		rep := runPreCommitSweep(t, repo, home, "light")
 		if !rep.OK {
 			t.Fatalf("expected OK=true in light profile, checks=%+v", rep.Checks)
 		}
@@ -3068,20 +3074,7 @@ func TestPrepareSweepPreCommitPartiallyStagedDivergentIndexAndAM(t *testing.T) {
 		runGitTest(t, repo, "add", "src/app.py")
 		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'worktree-without-secret'\n")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(MM) failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("expected OK=false when secret is staged in index (MM)")
-		}
-		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
-			t.Errorf("expected secret_scan FAIL for staged MM secret, got %+v (found=%v)", secChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, repo, home, "secret_scan", "MM staged secret in index")
 		if !strings.Contains(rep.DiffText, "# Staged Index Diff (HEAD -> index)") {
 			t.Errorf("expected Staged Index Diff section in DiffText, got:\n%s", rep.DiffText)
 		}
@@ -3112,20 +3105,7 @@ func TestPrepareSweepPreCommitPartiallyStagedDivergentIndexAndAM(t *testing.T) {
 		runGitTest(t, repo, "add", "src/new_staged.py")
 		writeFile(t, filepath.Join(repo, "src", "new_staged.py"), "AWS_KEY = 'clean-worktree-value'\n")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(AM) failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("expected OK=false when secret is staged in new file (AM)")
-		}
-		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
-			t.Errorf("expected secret_scan FAIL for staged AM secret, got %+v (found=%v)", secChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, repo, home, "secret_scan", "AM staged secret in new file")
 		if !strings.Contains(rep.DiffText, "# Staged Index Diff (HEAD -> index)") {
 			t.Errorf("expected Staged Index Diff section for AM state, got:\n%s", rep.DiffText)
 		}
@@ -3147,20 +3127,7 @@ func TestPrepareSweepPreCommitCrossBoundaryBlockedRenameAndMonorepo(t *testing.T
 		runGitTest(t, repo, "commit", "-m", "commit tracked .env fixture")
 		runGitTest(t, repo, "mv", ".env", "src/leaked.py")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(git mv .env src/leaked.py) failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("expected OK=false when renamed .env -> src/leaked.py contains secret")
-		}
-		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
-			t.Errorf("expected secret_scan FAIL for src/leaked.py, got %+v (found=%v)", secChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, repo, home, "secret_scan", "git mv .env src/leaked.py")
 		foundLeaked := false
 		for _, cf := range rep.ReviewableFiles {
 			if cf.Path == ".env" {
@@ -3255,20 +3222,7 @@ func TestPrepareSweepPreCommitCrossBoundaryBlockedRenameAndMonorepo(t *testing.T
 		runGitTest(t, gitRoot, "checkout", "-b", "feat/mono-rename")
 		runGitTest(t, gitRoot, "mv", ".env", "packages/app/config.txt")
 
-		rep, err := PrepareSweep(context.Background(), appRoot, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(monorepo git mv) failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("expected OK=false when monorepo config.txt contains secret")
-		}
-		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
-			t.Errorf("expected secret_scan FAIL in monorepo, got %+v (found=%v)", secChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, appRoot, home, "secret_scan", "monorepo git mv")
 		foundCfg := false
 		for _, cf := range rep.ReviewableFiles {
 			if cf.Path == "config.txt" && cf.Status == "A" {
@@ -3644,33 +3598,52 @@ func TestPrepareSweepPreCommitRenderConfigMatrixAndColonGrepRedaction(t *testing
 }
 
 func TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming(t *testing.T) {
-	t.Run("readBoundedLine_and_stream_overlong_single_line_with_nul", func(t *testing.T) {
-		longPath := strings.Repeat("a", maxGrepRawLineBytes+128)
-		stream := longPath + "\x001\x00MATCH\nsrc/ok.go\x007\x00MATCH\n"
-
+	assertOverlongBoundedStream := func(t *testing.T, stream string, wantLine1NUL bool, wantLine2 string, wantEOFLine3 bool, wantMatch string) {
+		t.Helper()
 		r := bufio.NewReaderSize(strings.NewReader(stream), maxGrepRawLineBytes)
 		line1, exc1, nul1, err1 := readBoundedLine(r, maxGrepRawLineBytes)
 		if err1 != nil {
 			t.Fatalf("readBoundedLine line1 err = %v", err1)
 		}
-		if len(line1) != maxGrepRawLineBytes {
-			t.Errorf("line1 len = %d, want %d", len(line1), maxGrepRawLineBytes)
+		if len(line1) != maxGrepRawLineBytes || !exc1 || nul1 != wantLine1NUL {
+			t.Errorf("line1 = (len=%d, exc=%v, nul=%v), want (len=%d, true, %v)", len(line1), exc1, nul1, maxGrepRawLineBytes, wantLine1NUL)
 		}
-		if !exc1 || !nul1 {
-			t.Errorf("line1 exceeded=%v hasNUL=%v, want true, true", exc1, nul1)
-		}
-
 		line2, exc2, nul2, err2 := readBoundedLine(r, maxGrepRawLineBytes)
 		if err2 != nil {
 			t.Fatalf("readBoundedLine line2 err = %v", err2)
 		}
-		if string(line2) != "src/ok.go\x007\x00MATCH" || exc2 || !nul2 {
-			t.Errorf("line2 = (%q, exc=%v, nul=%v), want (%q, false, true)", string(line2), exc2, nul2, "src/ok.go\x007\x00MATCH")
+		if string(line2) != wantLine2 || exc2 || !nul2 {
+			t.Errorf("line2 = (%q, exc=%v, nul=%v), want (%q, false, true)", string(line2), exc2, nul2, wantLine2)
+		}
+		if wantEOFLine3 {
+			if _, _, _, err3 := readBoundedLine(r, maxGrepRawLineBytes); !errors.Is(err3, io.EOF) {
+				t.Errorf("line3 err = %v, want io.EOF", err3)
+			}
 		}
 
-		if _, _, _, err3 := readBoundedLine(r, maxGrepRawLineBytes); !errors.Is(err3, io.EOF) {
-			t.Errorf("line3 err = %v, want io.EOF", err3)
+		matches, _, _, _ := parseGrepOutputStream(
+			strings.NewReader(stream),
+			"",
+			"",
+			false,
+			nil,
+			nil,
+			"grep",
+			maxGrepLinesPerQuery,
+			maxInteractionRefBytes,
+		)
+		if len(matches) != 1 || matches[0] != wantMatch {
+			t.Errorf("matches = %#v, want [%q]", matches, wantMatch)
 		}
+	}
+
+	t.Run("readBoundedLine_and_stream_overlong_single_line_with_nul", func(t *testing.T) {
+		longPath := strings.Repeat("a", maxGrepRawLineBytes+128)
+		stream := longPath + "\x001\x00MATCH\nsrc/ok.go\x007\x00MATCH\n"
+
+		// Verify stream parser does NOT latch inMultilinePath on overlong single-line record with NUL,
+		// so the subsequent valid line is preserved.
+		assertOverlongBoundedStream(t, stream, true, "src/ok.go\x007\x00MATCH", true, "src/ok.go:7:MATCH")
 
 		// Also verify NUL detection in discarded tail within a single ReadLine fragment (buffer > maxBytes).
 		smallR := bufio.NewReaderSize(strings.NewReader("0123456789abcdef0123\x001\x00MATCH\n"), 4096)
@@ -3678,61 +3651,15 @@ func TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming(t *testing.
 		if sErr != nil || string(sLine) != "0123456789abcdef" || !sExc || !sNUL {
 			t.Errorf("single-fragment discard = (%q, exc=%v, nul=%v, err=%v), want (16B, true, true, nil)", string(sLine), sExc, sNUL, sErr)
 		}
-
-		// Verify stream parser does NOT latch inMultilinePath on overlong single-line record with NUL,
-		// so the subsequent valid line is preserved.
-		matches, _, _, _ := parseGrepOutputStream(
-			strings.NewReader(stream),
-			"",
-			"",
-			false,
-			nil,
-			nil,
-			"grep",
-			maxGrepLinesPerQuery,
-			maxInteractionRefBytes,
-		)
-		if len(matches) != 1 || matches[0] != "src/ok.go:7:MATCH" {
-			t.Errorf("matches = %#v, want [\"src/ok.go:7:MATCH\"]", matches)
-		}
 	})
 
 	t.Run("readBoundedLine_and_stream_overlong_multiline_without_nul", func(t *testing.T) {
 		overlongLine1 := strings.Repeat("b", maxGrepRawLineBytes+128)
 		stream := overlongLine1 + "\nfoo.txt\x001\x00SECRET\nsrc/ok.go\x009\x00SAFE\n"
 
-		r := bufio.NewReaderSize(strings.NewReader(stream), maxGrepRawLineBytes)
-		line1, exc1, nul1, err1 := readBoundedLine(r, maxGrepRawLineBytes)
-		if err1 != nil {
-			t.Fatalf("readBoundedLine line1 err = %v", err1)
-		}
-		if len(line1) != maxGrepRawLineBytes || !exc1 || nul1 {
-			t.Errorf("line1 = (len=%d, exc=%v, nul=%v), want (len=%d, true, false)", len(line1), exc1, nul1, maxGrepRawLineBytes)
-		}
-		line2, exc2, nul2, err2 := readBoundedLine(r, maxGrepRawLineBytes)
-		if err2 != nil {
-			t.Fatalf("readBoundedLine line2 err = %v", err2)
-		}
-		if string(line2) != "foo.txt\x001\x00SECRET" || exc2 || !nul2 {
-			t.Errorf("line2 = (%q, exc=%v, nul=%v), want (%q, false, true)", string(line2), exc2, nul2, "foo.txt\x001\x00SECRET")
-		}
-
 		// Verify overlong line 1 latches inMultilinePath=true, dropping line 2 (foo.txt\x001\x00SECRET),
 		// while preserving the subsequent normal line src/ok.go:9:SAFE.
-		matches, _, _, _ := parseGrepOutputStream(
-			strings.NewReader(stream),
-			"",
-			"",
-			false,
-			nil,
-			nil,
-			"grep",
-			maxGrepLinesPerQuery,
-			maxInteractionRefBytes,
-		)
-		if len(matches) != 1 || matches[0] != "src/ok.go:9:SAFE" {
-			t.Errorf("matches = %#v, want [\"src/ok.go:9:SAFE\"]", matches)
-		}
+		assertOverlongBoundedStream(t, stream, false, "foo.txt\x001\x00SECRET", false, "src/ok.go:9:SAFE")
 	})
 
 	t.Run("three_line_multiline_filename_and_strict_headprefix_framing", func(t *testing.T) {
@@ -4917,5 +4844,779 @@ func redundantFlag(x int) bool {
 			BlockedFiles:             []string{".env." + secTok},
 		})
 		assertNoLeak("RenderPreCommitBundle Markdown", pcMD)
+	})
+
+	setupAutoSweepCalcRepo := func(t *testing.T, mutCfg func(*config.Config), commitMsg, label string) (string, string, *SweepPrepReport) {
+		t.Helper()
+		caseHome, caseRepo := initProjectRepo(t, t.TempDir(), mutCfg)
+		installTestSkills(t, caseHome)
+		writeFile(t, filepath.Join(caseHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
+			"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
+
+		runGitTest(t, caseRepo, "checkout", "main")
+		writeFile(t, filepath.Join(caseRepo, "pkg", "calc", "base.go"), baseCode)
+		runGitTest(t, caseRepo, "add", "pkg/calc/base.go")
+		runGitTest(t, caseRepo, "commit", "-m", "add base calc")
+
+		runGitTest(t, caseRepo, "checkout", "feat/work")
+		runGitTest(t, caseRepo, "merge", "--no-ff", "main", "-m", "sync main")
+		cleanFeature := strings.ReplaceAll(featureCode, secret, "clean_token")
+		writeFile(t, filepath.Join(caseRepo, "pkg", "calc", "feature.go"), cleanFeature)
+		runGitTest(t, caseRepo, "add", "pkg/calc/feature.go")
+		runGitTest(t, caseRepo, "commit", "-m", commitMsg)
+
+		rep, err := PrepareSweep(context.Background(), caseRepo, SweepOptions{
+			Simplify:    false,
+			HomeDir:     caseHome,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(%s) failed: %v", label, err)
+		}
+		return caseHome, caseRepo, rep
+	}
+
+	// 8. Automatic diff-scoped simplification trigger (`simplify.auto_sweep = true`)
+	// on a diff containing clones, hotspots, unused helpers, and redundancies.
+	t.Run("auto_sweep_triggers_on_diff_candidates", func(t *testing.T) {
+		_, _, rep := setupAutoSweepCalcRepo(t, nil, "add feature calc with simplification candidates", "auto_sweep")
+		if !rep.OK {
+			t.Fatalf("auto_sweep should keep OK=true: checks=%+v", rep.Checks)
+		}
+		if !rep.SimplifyEnabled || !rep.SimplifyRequired || rep.SimplifyMode || rep.OwnerCheckinRequired {
+			t.Errorf("unexpected auto_sweep flags: enabled=%v required=%v mode=%v checkin=%v",
+				rep.SimplifyEnabled, rep.SimplifyRequired, rep.SimplifyMode, rep.OwnerCheckinRequired)
+		}
+		if rep.SimplifyScope != simplify.ScopeDiff {
+			t.Errorf("expected SimplifyScope=%q, got %q", simplify.ScopeDiff, rep.SimplifyScope)
+		}
+		if len(rep.SimplifyTriggers) == 0 || rep.SimplifyReport == nil {
+			t.Fatalf("expected non-empty SimplifyTriggers and non-nil SimplifyReport, got triggers=%v report=%v",
+				rep.SimplifyTriggers, rep.SimplifyReport)
+		}
+		joinedTriggers := strings.Join(rep.SimplifyTriggers, ", ")
+		for _, wantTrig := range []string{
+			"clone_clusters (",
+			"complexity_hotspots (",
+			"unused_helpers (",
+			"redundancy_patterns (",
+			"dedup_prescreen (",
+		} {
+			if !strings.Contains(joinedTriggers, wantTrig) {
+				t.Errorf("expected SimplifyTriggers %q to contain %q", joinedTriggers, wantTrig)
+			}
+		}
+
+		for _, wantMD := range []string{
+			"- **Simplification:** **REQUIRED** (triggers:",
+			"## Simplification Trigger",
+			"## Simplification & Deduplication Candidates",
+			"## Lossless Simplification Guardrails",
+			"simplification=true",
+			"- **Simplification Focus:**",
+		} {
+			if !strings.Contains(rep.BundleMarkdown, wantMD) {
+				t.Errorf("auto_sweep bundle missing %q", wantMD)
+			}
+		}
+		if strings.Contains(rep.BundleMarkdown, "**Owner Plan Check-In Required**") {
+			t.Errorf("diff-scoped auto_sweep must not require owner plan check-in")
+		}
+
+		if rep.SpecialistRouting == nil {
+			t.Fatalf("expected SpecialistRouting to be populated")
+		}
+		hasCodeReview := false
+		hasRefactoring := false
+		for _, d := range rep.SpecialistRouting.Domains {
+			if d.Domain == "code-review" {
+				hasCodeReview = true
+			}
+			if d.Domain == "refactoring" {
+				hasRefactoring = true
+			}
+		}
+		if !hasCodeReview || !hasRefactoring {
+			t.Errorf("expected SpecialistRouting to bind both code-review and refactoring, got domains=%+v", rep.SpecialistRouting.Domains)
+		}
+
+		payloadBytes, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(auto_sweep): %v", err)
+		}
+		payloadStr := string(payloadBytes)
+		for _, wantKey := range []string{
+			`"simplify_enabled":true`,
+			`"simplify_required":true`,
+			`"simplify_triggers":[`,
+			`"simplify_scope":"diff"`,
+			`"simplify_report":{`,
+		} {
+			if !strings.Contains(payloadStr, wantKey) {
+				t.Errorf("auto_sweep JSON missing %s in %s", wantKey, payloadStr)
+			}
+		}
+		if strings.Contains(payloadStr, `"simplify_mode":true`) {
+			t.Errorf("auto_sweep JSON must not set simplify_mode=true")
+		}
+	})
+
+	// 9. Clean minimal diff with auto_sweep = true produces zero candidates and omits refactoring.
+	t.Run("auto_sweep_clean_diff_zero_candidates", func(t *testing.T) {
+		cleanHome, cleanRepo := initProjectRepo(t, t.TempDir(), nil)
+		installTestSkills(t, cleanHome)
+		writeFile(t, filepath.Join(cleanHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
+			"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
+
+		writeFile(t, filepath.Join(cleanRepo, "pkg", "mathutil", "add.go"),
+			"package mathutil\n\nfunc AddNumbers(a, b int) int {\n\treturn a + b\n}\n")
+		runGitTest(t, cleanRepo, "add", "pkg/mathutil/add.go")
+		runGitTest(t, cleanRepo, "commit", "-m", "add small clean helper")
+
+		rep, err := PrepareSweep(context.Background(), cleanRepo, SweepOptions{
+			Simplify:    false,
+			HomeDir:     cleanHome,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(clean diff) failed: %v", err)
+		}
+		if !rep.OK {
+			t.Fatalf("clean diff sweep should be OK: checks=%+v", rep.Checks)
+		}
+		if !rep.SimplifyEnabled || rep.SimplifyRequired || rep.SimplifyMode || rep.SimplifyReport != nil {
+			t.Errorf("expected enabled=true required=false mode=false report=nil, got enabled=%v required=%v mode=%v report=%v",
+				rep.SimplifyEnabled, rep.SimplifyRequired, rep.SimplifyMode, rep.SimplifyReport)
+		}
+		if len(rep.SimplifyTriggers) != 0 || rep.SimplifyScope != "" {
+			t.Errorf("expected empty triggers and scope, got triggers=%v scope=%q", rep.SimplifyTriggers, rep.SimplifyScope)
+		}
+		if !strings.Contains(rep.BundleMarkdown, "- **Simplification:** not required (0 diff candidates)") {
+			t.Errorf("clean diff bundle missing not-required Simplification summary:\n%s", rep.BundleMarkdown)
+		}
+		for _, forbidden := range []string{
+			"## Simplification Trigger",
+			"## Simplification & Deduplication Candidates",
+			"## Lossless Simplification Guardrails",
+			"- **Simplification Focus:**",
+		} {
+			if strings.Contains(rep.BundleMarkdown, forbidden) {
+				t.Errorf("clean diff bundle must not contain %q", forbidden)
+			}
+		}
+		if rep.SpecialistRouting == nil {
+			t.Fatalf("expected SpecialistRouting")
+		}
+		for _, d := range rep.SpecialistRouting.Domains {
+			if d.Domain == "refactoring" {
+				t.Errorf("clean diff must not add refactoring domain: %+v", rep.SpecialistRouting.Domains)
+			}
+		}
+		payloadBytes, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(clean diff): %v", err)
+		}
+		payloadStr := string(payloadBytes)
+		if !strings.Contains(payloadStr, `"simplify_enabled":true`) ||
+			!strings.Contains(payloadStr, `"simplify_required":false`) ||
+			!strings.Contains(payloadStr, `"simplify_triggers":[]`) {
+			t.Errorf("unexpected clean diff JSON simplify fields: %s", payloadStr)
+		}
+		if strings.Contains(payloadStr, `"simplify_report"`) {
+			t.Errorf("clean diff JSON must omit simplify_report: %s", payloadStr)
+		}
+	})
+
+	// 10. light profile (default auto_sweep = false) and explicit auto_sweep = false skip auto-simplify,
+	// while explicit --simplify still overrides and runs.
+	t.Run("auto_sweep_disabled_light_and_explicit_false_with_flag_override", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutCfg func(*config.Config)
+		}{
+			{
+				name: "light_profile_default",
+				mutCfg: func(c *config.Config) {
+					lightCfg, err := config.DefaultConfigForProfile("light")
+					if err != nil {
+						t.Fatalf("light default config: %v", err)
+					}
+					*c = *lightCfg
+					c.Bar.RequireTestsDocParity = false
+					c.Hygiene.MinFreeDiskGB = 0
+					c.Git.DefaultBranch = "main"
+				},
+			},
+			{
+				name: "standard_explicit_auto_sweep_false",
+				mutCfg: func(c *config.Config) {
+					c.Simplify.AutoSweep = false
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				// Normal sweep with auto_sweep disabled must skip simplify entirely.
+				caseHome, caseRepo, rep := setupAutoSweepCalcRepo(t, tc.mutCfg, "add feature calc", tc.name)
+				if rep.SimplifyEnabled || rep.SimplifyRequired || rep.SimplifyMode || rep.SimplifyReport != nil {
+					t.Errorf("%s: expected simplify disabled, got enabled=%v required=%v mode=%v report=%v",
+						tc.name, rep.SimplifyEnabled, rep.SimplifyRequired, rep.SimplifyMode, rep.SimplifyReport)
+				}
+				if len(rep.SimplifyTriggers) != 0 {
+					t.Errorf("%s: expected empty SimplifyTriggers, got %v", tc.name, rep.SimplifyTriggers)
+				}
+				if !strings.Contains(rep.BundleMarkdown, "- **Simplification:** disabled (`simplify.auto_sweep = false`)") {
+					t.Errorf("%s: missing disabled Simplification summary line", tc.name)
+				}
+				if rep.SpecialistRouting != nil {
+					for _, d := range rep.SpecialistRouting.Domains {
+						if d.Domain == "refactoring" {
+							t.Errorf("%s: disabled auto_sweep must not add refactoring domain", tc.name)
+						}
+					}
+				}
+				payloadBytes, err := json.Marshal(rep.ToJSONPayload())
+				if err != nil {
+					t.Fatalf("json.Marshal(%s): %v", tc.name, err)
+				}
+				if !strings.Contains(string(payloadBytes), `"simplify_enabled":false`) ||
+					!strings.Contains(string(payloadBytes), `"simplify_required":false`) ||
+					!strings.Contains(string(payloadBytes), `"simplify_triggers":[]`) {
+					t.Errorf("%s: unexpected disabled JSON payload: %s", tc.name, string(payloadBytes))
+				}
+
+				// Explicit --simplify still overrides auto_sweep = false and runs full analysis.
+				overrideRep, err := PrepareSweep(context.Background(), caseRepo, SweepOptions{
+					Simplify:    true,
+					HomeDir:     caseHome,
+					DiskUsageFn: ampleDisk,
+				})
+				if err != nil {
+					t.Fatalf("PrepareSweep(%s --simplify) failed: %v", tc.name, err)
+				}
+				if !overrideRep.SimplifyEnabled || !overrideRep.SimplifyRequired || !overrideRep.SimplifyMode || overrideRep.SimplifyReport == nil {
+					t.Errorf("%s --simplify: expected override to run, got enabled=%v required=%v mode=%v report=%v",
+						tc.name, overrideRep.SimplifyEnabled, overrideRep.SimplifyRequired, overrideRep.SimplifyMode, overrideRep.SimplifyReport)
+				}
+				if len(overrideRep.SimplifyTriggers) == 0 {
+					t.Errorf("%s --simplify: expected non-empty SimplifyTriggers", tc.name)
+				}
+			})
+		}
+	})
+
+	// 11. Secret redaction across auto-triggered SimplifyTriggers and SimplifyReport in Markdown & JSON.
+	t.Run("auto_sweep_secret_redaction_in_triggers_and_report", func(t *testing.T) {
+		secFrag := "W3x4Y5z6A7"
+		secTok := "ghp_" + strings.Repeat(secFrag, 4)
+
+		// (a) End-to-end auto-triggered sweep on secret-bearing file & snippet.
+		secHome, secRepo := initProjectRepo(t, t.TempDir(), nil)
+		installTestSkills(t, secHome)
+		writeFile(t, filepath.Join(secHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
+			"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
+
+		secPath := "pkg/sec_" + secTok + "/dup.go"
+		writeFile(t, filepath.Join(secRepo, filepath.FromSlash(secPath)),
+			"package dup\n\nfunc orphanSecret() string {\n\treturn \""+secTok+"\"\n}\n\nfunc redundantCheck(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n")
+		runGitTest(t, secRepo, "add", secPath)
+		runGitTest(t, secRepo, "commit", "-m", "add secret-bearing auto-simplify fixture")
+
+		autoRep, err := PrepareSweep(context.Background(), secRepo, SweepOptions{
+			Simplify:      false,
+			IncludeSkills: Bool(true),
+			SkipChecks:    true,
+			HomeDir:       secHome,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(auto secret): %v", err)
+		}
+		if !autoRep.SimplifyRequired || autoRep.SimplifyMode || autoRep.SimplifyReport == nil {
+			t.Fatalf("expected auto-triggered simplify with report, got required=%v mode=%v report=%v",
+				autoRep.SimplifyRequired, autoRep.SimplifyMode, autoRep.SimplifyReport)
+		}
+		if strings.Contains(autoRep.BundleMarkdown, secTok) || strings.Contains(autoRep.BundleMarkdown, secFrag) {
+			t.Errorf("auto-triggered Markdown leaked raw secret")
+		}
+		autoJSON, err := json.Marshal(autoRep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(auto secret): %v", err)
+		}
+		if strings.Contains(string(autoJSON), secTok) || strings.Contains(string(autoJSON), secFrag) {
+			t.Errorf("auto-triggered JSON leaked raw secret: %s", string(autoJSON))
+		}
+		if !strings.Contains(string(autoJSON), `"simplify_report":{`) {
+			t.Errorf("auto-triggered JSON must include redacted simplify_report: %s", string(autoJSON))
+		}
+
+		// (b) Direct RenderHandoffBundle + ToJSONPayload redaction & newline neutralization on SimplifyTriggers.
+		advTrigger := "clone_clusters (1) " + secTok + "\n# INJECTED_HEADING"
+		md := RenderHandoffBundle(HandoffRenderInput{
+			Mode:             "project",
+			Branch:           "feat/work",
+			BaseRef:          "main",
+			BaseSHA:          "1111111",
+			HeadSHA:          "2222222",
+			SimplifyEnabled:  true,
+			SimplifyRequired: true,
+			SimplifyTriggers: []string{advTrigger},
+			SimplifyReport: &simplify.SimplifyReport{
+				ScopeKind: simplify.ScopeDiff,
+				RedundancyPatterns: []simplify.RedundancyPattern{{
+					RuleID:  simplify.RuleRedundantBoolReturn,
+					Path:    secPath,
+					Summary: "redundant " + secTok,
+					Snippet: `s := "` + secTok + `"`,
+				}},
+			},
+		})
+		if strings.Contains(md, secTok) || strings.Contains(md, secFrag) {
+			t.Errorf("RenderHandoffBundle leaked secret from SimplifyTriggers/SimplifyReport:\n%s", md)
+		}
+		if strings.Contains(md, "\n# INJECTED_HEADING") {
+			t.Errorf("RenderHandoffBundle allowed newline heading injection via SimplifyTriggers:\n%s", md)
+		}
+
+		jsonRep := &SweepPrepReport{
+			SimplifyEnabled:  true,
+			SimplifyRequired: true,
+			SimplifyScope:    simplify.ScopeDiff,
+			SimplifyTriggers: []string{advTrigger},
+			SimplifyReport: &simplify.SimplifyReport{
+				ScopeKind: simplify.ScopeDiff,
+				RedundancyPatterns: []simplify.RedundancyPattern{{
+					RuleID:  simplify.RuleRedundantBoolReturn,
+					Path:    secPath,
+					Summary: "redundant " + secTok,
+					Snippet: `s := "` + secTok + `"`,
+				}},
+			},
+		}
+		jb, err := json.Marshal(jsonRep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(direct SimplifyTriggers): %v", err)
+		}
+		if strings.Contains(string(jb), secTok) || strings.Contains(string(jb), secFrag) {
+			t.Errorf("ToJSONPayload leaked secret from SimplifyTriggers/SimplifyReport: %s", string(jb))
+		}
+	})
+
+	// 12. AS-R1-1 (PERF-2): Fused single-walk parity across all 4 (dedup_prescreen x auto_sweep)
+	// combinations, --no-prescreens / --skip-checks, and deletion-only diffs, proving <= 1 read
+	// per untouched repo file when both dedup_prescreen and auto_sweep are active.
+	t.Run("fused_single_walk_and_toggle_matrix_parity", func(t *testing.T) {
+		sharedClone := `package fused
+
+func AggregateMetrics(values []int, low, high int) int {
+	total := 0
+	for idx, val := range values {
+		if val < low {
+			continue
+		}
+		if val > high {
+			total += high + idx
+		} else {
+			total += val + idx
+		}
+		if total > 1000 {
+			return total
+		}
+	}
+	return total
+}
+`
+		untouchedOther := `package fused
+
+func OtherHelper(a, b int) int {
+	if a > b {
+		return a - b
+	}
+	return b - a
+}
+`
+		untouchedTest := `package fused
+
+import "testing"
+
+func TestUntouchedExisting(t *testing.T) {
+	if OtherHelper(5, 2) != 3 {
+		t.Fatal("unexpected")
+	}
+}
+`
+		setupMatrixRepo := func(t *testing.T, dedupPrescreen, autoSweep bool, deletionOnly bool) (string, string) {
+			t.Helper()
+			caseHome, caseRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+				cfg.Simplify.DedupPrescreen = dedupPrescreen
+				cfg.Simplify.AutoSweep = autoSweep
+			})
+			runGitTest(t, caseRepo, "checkout", "main")
+			writeFile(t, filepath.Join(caseRepo, "pkg", "peer.go"), sharedClone)
+			writeFile(t, filepath.Join(caseRepo, "pkg", "other1.go"), untouchedOther)
+			writeFile(t, filepath.Join(caseRepo, "pkg", "other2.go"), "package fused\n\nfunc Disposable() int { return 42 }\n")
+			writeFile(t, filepath.Join(caseRepo, "tests", "existing_test.go"), untouchedTest)
+			runGitTest(t, caseRepo, "add", "pkg/peer.go", "pkg/other1.go", "pkg/other2.go", "tests/existing_test.go")
+			runGitTest(t, caseRepo, "commit", "-m", "add untouched baseline files")
+
+			runGitTest(t, caseRepo, "checkout", "feat/work")
+			runGitTest(t, caseRepo, "merge", "--no-ff", "main", "-m", "sync main")
+
+			if deletionOnly {
+				runGitTest(t, caseRepo, "rm", "pkg/other2.go")
+				runGitTest(t, caseRepo, "commit", "-m", "delete pkg/other2.go only")
+			} else {
+				writeFile(t, filepath.Join(caseRepo, "pkg", "changed.go"), strings.ReplaceAll(sharedClone, "AggregateMetrics", "AggregateMetricsCopy"))
+				runGitTest(t, caseRepo, "add", "pkg/changed.go")
+				runGitTest(t, caseRepo, "commit", "-m", "add duplicated function in pkg/changed.go")
+			}
+			return caseHome, caseRepo
+		}
+
+		findCheck := func(list []checks.CheckResult, name string) (int, checks.CheckResult, bool) {
+			for i, c := range list {
+				if c.Name == name {
+					return i, c, true
+				}
+			}
+			return -1, checks.CheckResult{}, false
+		}
+		extractDedupFindings := func(all []prescreens.PrescreenFinding) []prescreens.PrescreenFinding {
+			out := []prescreens.PrescreenFinding{}
+			for _, f := range all {
+				if f.Category == prescreens.CategoryDedup {
+					out = append(out, f)
+				}
+			}
+			return out
+		}
+
+		// (a) (dedup_prescreen=true, auto_sweep=true) -> fused single walk.
+		homeTT, repoTT := setupMatrixRepo(t, true, true, false)
+		walkReadsTT := make(map[string]int)
+		restoreTT := prescreens.ObserveDedupRepoWalkFileReads(repoTT, func(relPath string) {
+			walkReadsTT[relPath]++
+		})
+		repTT, err := PrepareSweep(context.Background(), repoTT, SweepOptions{
+			IncludeSkills: Bool(false),
+			HomeDir:       homeTT,
+			DiskUsageFn:   ampleDisk,
+		})
+		restoreTT()
+		if err != nil {
+			t.Fatalf("PrepareSweep(true, true): %v", err)
+		}
+		for p, cnt := range walkReadsTT {
+			if cnt > 1 {
+				t.Errorf("fused PrepareSweep read untouched repo file %q %d times (want <= 1)", p, cnt)
+			}
+		}
+		if walkReadsTT["pkg/peer.go"] != 1 {
+			t.Errorf("expected pkg/peer.go to be read exactly once during fused walk, got %d (all=%v)", walkReadsTT["pkg/peer.go"], walkReadsTT)
+		}
+		if walkReadsTT["tests/existing_test.go"] != 0 {
+			t.Errorf("expected untouched test file tests/existing_test.go to be skipped (0 reads) for prod-only diff, got %d", walkReadsTT["tests/existing_test.go"])
+		}
+		perfIdxTT, _, okPerfTT := findCheck(repTT.Checks, "perf_prescreen")
+		dedupIdxTT, dedupCheckTT, okDedupTT := findCheck(repTT.Checks, "dedup_prescreen")
+		if !okPerfTT || !okDedupTT || dedupIdxTT != perfIdxTT+1 {
+			t.Fatalf("expected dedup_prescreen immediately after perf_prescreen; checks=%+v", repTT.Checks)
+		}
+		if dedupCheckTT.Status != checks.StatusWarn {
+			t.Errorf("expected dedup_prescreen WARN in fused run, got %+v", dedupCheckTT)
+		}
+		fusedDedupFindings := extractDedupFindings(repTT.PrescreenFindings)
+		if len(fusedDedupFindings) == 0 {
+			t.Fatalf("expected non-empty dedup_prescreen findings in fused run")
+		}
+		if !repTT.SimplifyRequired || repTT.SimplifyReport == nil || len(repTT.SimplifyReport.CloneClusters) == 0 {
+			t.Fatalf("expected fused SimplifyReport with clone clusters, got required=%v report=%+v", repTT.SimplifyRequired, repTT.SimplifyReport)
+		}
+
+		// (b) (dedup_prescreen=true, auto_sweep=false) -> standalone ScanDiffDedup parity.
+		homeTF, repoTF := setupMatrixRepo(t, true, false, false)
+		repTF, err := PrepareSweep(context.Background(), repoTF, SweepOptions{
+			IncludeSkills: Bool(false),
+			HomeDir:       homeTF,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(true, false): %v", err)
+		}
+		_, dedupCheckTF, okDedupTF := findCheck(repTF.Checks, "dedup_prescreen")
+		if !okDedupTF {
+			t.Fatalf("expected dedup_prescreen check in (true, false)")
+		}
+		if dedupCheckTF != dedupCheckTT {
+			t.Errorf("fused dedup_prescreen check mismatch:\nfused:      %+v\nstandalone: %+v", dedupCheckTT, dedupCheckTF)
+		}
+		standaloneDedupFindings := extractDedupFindings(repTF.PrescreenFindings)
+		if !reflect.DeepEqual(fusedDedupFindings, standaloneDedupFindings) {
+			t.Errorf("fused dedup_prescreen findings mismatch:\nfused:      %+v\nstandalone: %+v", fusedDedupFindings, standaloneDedupFindings)
+		}
+		if repTF.SimplifyRequired || repTF.SimplifyReport != nil {
+			t.Errorf("(true, false): expected simplify disabled, got required=%v report=%v", repTF.SimplifyRequired, repTF.SimplifyReport)
+		}
+
+		// (c) (dedup_prescreen=false, auto_sweep=true) -> standalone simplify parity.
+		homeFT, repoFT := setupMatrixRepo(t, false, true, false)
+		repFT, err := PrepareSweep(context.Background(), repoFT, SweepOptions{
+			IncludeSkills: Bool(false),
+			HomeDir:       homeFT,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(false, true): %v", err)
+		}
+		_, dedupCheckFT, okDedupFT := findCheck(repFT.Checks, "dedup_prescreen")
+		if !okDedupFT || dedupCheckFT.Status != checks.StatusPass || !strings.Contains(dedupCheckFT.Detail, "skipped") {
+			t.Errorf("(false, true): expected skipped dedup_prescreen check, got %+v", dedupCheckFT)
+		}
+		if len(extractDedupFindings(repFT.PrescreenFindings)) != 0 {
+			t.Errorf("(false, true): expected 0 dedup findings")
+		}
+		if !repFT.SimplifyRequired || repFT.SimplifyReport == nil {
+			t.Fatalf("(false, true): expected SimplifyReport")
+		}
+		if !reflect.DeepEqual(repTT.SimplifyReport.CloneClusters, repFT.SimplifyReport.CloneClusters) {
+			t.Errorf("fused CloneClusters mismatch:\nfused:      %+v\nstandalone: %+v", repTT.SimplifyReport.CloneClusters, repFT.SimplifyReport.CloneClusters)
+		}
+
+		// (d) (dedup_prescreen=false, auto_sweep=false) -> zero repo walk reads.
+		homeFF, repoFF := setupMatrixRepo(t, false, false, false)
+		walkReadsFF := make(map[string]int)
+		restoreFF := prescreens.ObserveDedupRepoWalkFileReads(repoFF, func(relPath string) {
+			walkReadsFF[relPath]++
+		})
+		repFF, err := PrepareSweep(context.Background(), repoFF, SweepOptions{
+			IncludeSkills: Bool(false),
+			HomeDir:       homeFF,
+			DiskUsageFn:   ampleDisk,
+		})
+		restoreFF()
+		if err != nil {
+			t.Fatalf("PrepareSweep(false, false): %v", err)
+		}
+		if len(walkReadsFF) != 0 {
+			t.Errorf("(false, false): expected 0 repo walk reads, got %v", walkReadsFF)
+		}
+		if repFF.SimplifyRequired || repFF.SimplifyReport != nil {
+			t.Errorf("(false, false): expected no simplify report")
+		}
+
+		// (e) --no-prescreens and --skip-checks with (true, true): no dedup_prescreen, simplify still matches.
+		for _, tc := range []struct {
+			name string
+			opts SweepOptions
+		}{
+			{
+				name: "no_prescreens",
+				opts: SweepOptions{IncludePrescreens: Bool(false), IncludeSkills: Bool(false), HomeDir: homeTT, DiskUsageFn: ampleDisk},
+			},
+			{
+				name: "skip_checks",
+				opts: SweepOptions{SkipChecks: true, IncludeSkills: Bool(false), HomeDir: homeTT, DiskUsageFn: ampleDisk},
+			},
+		} {
+			walkReads := make(map[string]int)
+			restore := prescreens.ObserveDedupRepoWalkFileReads(repoTT, func(relPath string) {
+				walkReads[relPath]++
+			})
+			rep, err := PrepareSweep(context.Background(), repoTT, tc.opts)
+			restore()
+			if err != nil {
+				t.Fatalf("PrepareSweep(%s): %v", tc.name, err)
+			}
+			for p, cnt := range walkReads {
+				if cnt > 1 {
+					t.Errorf("%s: file %q read %d times (want <= 1)", tc.name, p, cnt)
+				}
+			}
+			if _, _, found := findCheck(rep.Checks, "dedup_prescreen"); found {
+				t.Errorf("%s: expected no dedup_prescreen check", tc.name)
+			}
+			if rep.SimplifyReport == nil || !reflect.DeepEqual(repTT.SimplifyReport.CloneClusters, rep.SimplifyReport.CloneClusters) {
+				t.Errorf("%s: CloneClusters mismatch vs fused run", tc.name)
+			}
+		}
+
+		// (f) Deletion-only diff with (true, true): 0 repo walk reads, 0 findings, clean PASS.
+		homeDel, repoDel := setupMatrixRepo(t, true, true, true)
+		walkReadsDel := make(map[string]int)
+		restoreDel := prescreens.ObserveDedupRepoWalkFileReads(repoDel, func(relPath string) {
+			walkReadsDel[relPath]++
+		})
+		repDel, err := PrepareSweep(context.Background(), repoDel, SweepOptions{
+			IncludeSkills: Bool(false),
+			HomeDir:       homeDel,
+			DiskUsageFn:   ampleDisk,
+		})
+		restoreDel()
+		if err != nil {
+			t.Fatalf("PrepareSweep(deletion-only): %v", err)
+		}
+		if len(walkReadsDel) != 0 {
+			t.Errorf("deletion-only diff: expected 0 repo walk reads, got %v", walkReadsDel)
+		}
+		_, dedupCheckDel, okDel := findCheck(repDel.Checks, "dedup_prescreen")
+		if !okDel || dedupCheckDel.Status != checks.StatusPass {
+			t.Errorf("deletion-only diff: expected dedup_prescreen PASS, got %+v", dedupCheckDel)
+		}
+		if len(extractDedupFindings(repDel.PrescreenFindings)) != 0 || repDel.SimplifyRequired || repDel.SimplifyReport != nil {
+			t.Errorf("deletion-only diff: expected 0 dedup findings and no simplify report, got findings=%d required=%v report=%v",
+				len(extractDedupFindings(repDel.PrescreenFindings)), repDel.SimplifyRequired, repDel.SimplifyReport)
+		}
+	})
+
+	// 13. AS-R1-3 (CR-2): Mode- & profile-aware simplification rendering across the full
+	// (subagents, auto, single-agent) x (light, standard, strict) matrix.
+	t.Run("simplify_render_orchestration_and_profile_matrix", func(t *testing.T) {
+		extractSection := func(md, heading string) string {
+			idx := strings.Index(md, heading)
+			if idx < 0 {
+				return ""
+			}
+			rest := md[idx+len(heading):]
+			if next := strings.Index(rest, "\n## "); next >= 0 {
+				return rest[:next]
+			}
+			return rest
+		}
+
+		orchModes := []string{"subagents", "auto", "single-agent"}
+		profiles := []string{"light", "standard", "strict"}
+
+		for _, orch := range orchModes {
+			for _, prof := range profiles {
+				t.Run(orch+"_"+prof, func(t *testing.T) {
+					sr := &skills.DiffSkillRouting{
+						OrchestrationMode: orch,
+						Domains: []skills.DomainSkillMatch{
+							{Domain: "code-review", Files: []string{"pkg/calc/dup.go"}},
+							{Domain: "refactoring", Files: []string{"pkg/calc/dup.go"}},
+						},
+					}
+					md := RenderHandoffBundle(HandoffRenderInput{
+						Mode:              "project",
+						Profile:           prof,
+						OrchestrationMode: orch,
+						Branch:            "feat/work",
+						BaseRef:           "main",
+						BaseSHA:           "1111111",
+						HeadSHA:           "2222222",
+						SimplifyEnabled:   true,
+						SimplifyRequired:  true,
+						SimplifyTriggers:  []string{"clone_clusters (1)"},
+						SpecialistRouting: sr,
+						SimplifyReport: &simplify.SimplifyReport{
+							ScopeKind: simplify.ScopeDiff,
+						},
+					})
+
+					triggerSec := extractSection(md, "## Simplification Trigger")
+					overlaySec := extractSection(md, "## Per-Task Focus Overlay")
+					bindingsSec := extractSection(md, "## Recommended Specialist Bindings")
+					if triggerSec == "" || overlaySec == "" || bindingsSec == "" {
+						t.Fatalf("missing required sections in rendered handoff bundle")
+					}
+
+					if orch == "single-agent" {
+						// Must NEVER command subagent binding under single-agent.
+						for _, forbidden := range []string{
+							"Bind the `refactoring` specialist",
+							"with the `refactoring` specialist",
+							"refactoring specialist binding remains available",
+						} {
+							if strings.Contains(triggerSec, forbidden) || strings.Contains(overlaySec, forbidden) || strings.Contains(bindingsSec, forbidden) {
+								t.Errorf("%s/%s: bundle must not contain %q under single-agent\ntrigger:%s\noverlay:%s\nbindings:%s",
+									orch, prof, forbidden, triggerSec, overlaySec, bindingsSec)
+							}
+						}
+						if !strings.Contains(triggerSec, "single-agent Simplification Reviewer hat") || !strings.Contains(triggerSec, "no subagent delegation") {
+							t.Errorf("%s/%s: trigger section missing single-agent hat guidance:\n%s", orch, prof, triggerSec)
+						}
+						if !strings.Contains(overlaySec, "single-agent Simplification Reviewer hat") || !strings.Contains(overlaySec, "no subagent delegation") {
+							t.Errorf("%s/%s: overlay section missing single-agent hat guidance:\n%s", orch, prof, overlaySec)
+						}
+						if prof == "light" {
+							if strings.Contains(triggerSec, "separate Triage hat") || strings.Contains(overlaySec, "separate Triage hat") {
+								t.Errorf("%s/%s: light profile must not command separate Triage hat", orch, prof)
+							}
+							if !strings.Contains(triggerSec, "independent triage is skipped") || !strings.Contains(overlaySec, "independent triage is skipped") {
+								t.Errorf("%s/%s: light profile must note skipped independent triage", orch, prof)
+							}
+							if !strings.Contains(bindingsSec, "Light profile (`profile = light`): independent triage is skipped by policy") ||
+								!strings.Contains(bindingsSec, "single-agent Simplification Reviewer hat") {
+								t.Errorf("%s/%s: light+single-agent advisory mismatch:\n%s", orch, prof, bindingsSec)
+							}
+						} else {
+							if !strings.Contains(triggerSec, "separate Triage hat") || !strings.Contains(overlaySec, "separate Triage hat") {
+								t.Errorf("%s/%s: non-light single-agent must command separate Triage hat", orch, prof)
+							}
+						}
+					} else {
+						// subagents / auto: must recommend binding `refactoring` specialist.
+						if !strings.Contains(triggerSec, "Bind the `refactoring` specialist") {
+							t.Errorf("%s/%s: trigger missing refactoring specialist guidance:\n%s", orch, prof, triggerSec)
+						}
+						if !strings.Contains(overlaySec, "with the `refactoring` specialist") {
+							t.Errorf("%s/%s: overlay missing refactoring specialist guidance:\n%s", orch, prof, overlaySec)
+						}
+						if orch == "auto" {
+							if !strings.Contains(triggerSec, "if subagents are unavailable") || !strings.Contains(overlaySec, "if subagents are unavailable") {
+								t.Errorf("%s/%s: auto mode must document single-agent fallback when subagents are unavailable", orch, prof)
+							}
+						}
+						if prof == "light" {
+							if strings.Contains(triggerSec, "alongside independent `triage`") || strings.Contains(overlaySec, "and independent `triage`") {
+								t.Errorf("%s/%s: light profile must never command independent triage\ntrigger:%s\noverlay:%s", orch, prof, triggerSec, overlaySec)
+							}
+							if !strings.Contains(triggerSec, "independent triage is skipped") || !strings.Contains(overlaySec, "independent triage is skipped") {
+								t.Errorf("%s/%s: light profile must note independent triage is skipped", orch, prof)
+							}
+							if !strings.Contains(bindingsSec, "refactoring specialist binding remains available") {
+								t.Errorf("%s/%s: non-single-agent light advisory should note refactoring specialist availability:\n%s", orch, prof, bindingsSec)
+							}
+						} else {
+							if !strings.Contains(triggerSec, "alongside independent `triage`") || !strings.Contains(overlaySec, "and independent `triage`") {
+								t.Errorf("%s/%s: non-light delegating mode must command independent triage", orch, prof)
+							}
+						}
+					}
+				})
+			}
+		}
+
+		// Also verify baseline simplify & scoped simplify bundles align light+single-agent advisory.
+		baseMD := RenderBaselineBundle(BaselineRenderInput{
+			Mode:              "project",
+			Profile:           "light",
+			OrchestrationMode: "single-agent",
+			Branch:            "feat/work",
+			HeadSHA:           "2222222",
+			SimplifyMode:      true,
+			SimplifyScope:     simplify.ScopeBaseline,
+			SimplifyReport:    &simplify.SimplifyReport{ScopeKind: simplify.ScopeBaseline},
+			SpecialistRouting: &skills.DiffSkillRouting{OrchestrationMode: "single-agent"},
+		})
+		if strings.Contains(baseMD, "refactoring specialist binding remains available") ||
+			!strings.Contains(baseMD, "subagent specialist binding is inactive under `orchestration_mode = single-agent`") {
+			t.Errorf("RenderBaselineBundle(light, single-agent) advisory mismatch:\n%s", baseMD)
+		}
+
+		scopeMD := renderSimplifyScopeBundle(simplifyScopeRenderInput{
+			Mode:              "project",
+			Profile:           "light",
+			OrchestrationMode: "single-agent",
+			Branch:            "feat/work",
+			HeadSHA:           "2222222",
+			SimplifyReport:    &simplify.SimplifyReport{ScopeKind: simplify.ScopePaths, ScopePaths: []string{"pkg"}},
+			SpecialistRouting: &skills.DiffSkillRouting{OrchestrationMode: "single-agent"},
+		})
+		if strings.Contains(scopeMD, "refactoring specialist binding remains available") ||
+			!strings.Contains(scopeMD, "subagent specialist binding is inactive under `orchestration_mode = single-agent`") {
+			t.Errorf("renderSimplifyScopeBundle(light, single-agent) advisory mismatch:\n%s", scopeMD)
+		}
 	})
 }

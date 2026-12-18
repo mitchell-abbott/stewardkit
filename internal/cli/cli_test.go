@@ -28,6 +28,22 @@ func runCLI(t *testing.T, app *cli.App, args ...string) (int, string, string) {
 	return code, stdout.String(), stderr.String()
 }
 
+func runCLIJSONOK(t *testing.T, label string, args ...string) map[string]any {
+	t.Helper()
+	code, out, errOut := runCLI(t, nil, args...)
+	if code != 0 {
+		t.Fatalf("[%s] failed (code=%d): stdout=%s stderr=%s", label, code, out, errOut)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("[%s] invalid JSON: %v\n%s", label, err, out)
+	}
+	if payload["ok"] != true {
+		t.Errorf("[%s] ok = %v, want true", label, payload["ok"])
+	}
+	return payload
+}
+
 func TestVersionFlag(t *testing.T) {
 	t.Parallel()
 	code, out, errOut := runCLI(t, nil, "--version")
@@ -904,7 +920,7 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 		t.Errorf("user-config must never contain storage: %+v", specMap)
 	}
 	simpMap, hasSimp := ucMap["simplify"].(map[string]any)
-	if !hasSimp || simpMap["dedup_prescreen"] != true || simpMap["min_lines"] != 8.0 || simpMap["test_min_lines"] != 15.0 || simpMap["min_tokens"] != 50.0 {
+	if !hasSimp || simpMap["auto_sweep"] != true || simpMap["dedup_prescreen"] != true || simpMap["min_lines"] != 8.0 || simpMap["test_min_lines"] != 15.0 || simpMap["min_tokens"] != 50.0 {
 		t.Errorf("unexpected user-config show simplify: %+v", ucMap["simplify"])
 	}
 	// Fresh user-config init immediately passes user-config backfill as unchanged.

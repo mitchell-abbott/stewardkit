@@ -18,6 +18,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 const (
@@ -183,14 +184,14 @@ func ValidateDomainSlug(domain string) (string, error) {
 	if !domainSlugRE.MatchString(trimmed) {
 		return "", newSkillsError(
 			"invalid domain slug %q: must match ^[a-z0-9][a-z0-9-]{0,63}$ (lowercase alphanumeric and hyphens only)",
-			redactSkillsText(domain),
+			prescreens.RedactSecretsInText(domain),
 		)
 	}
 	if windowsReservedDomainSlugs[trimmed] {
-		return "", newSkillsError("invalid domain slug %q: reserved Windows device name", redactSkillsText(domain))
+		return "", newSkillsError("invalid domain slug %q: reserved Windows device name", prescreens.RedactSecretsInText(domain))
 	}
 	if isReservedManagedSkillName(trimmed) {
-		return "", newSkillsError("invalid domain slug %q: reserved StewardKit managed skill name", redactSkillsText(domain))
+		return "", newSkillsError("invalid domain slug %q: reserved StewardKit managed skill name", prescreens.RedactSecretsInText(domain))
 	}
 	return trimmed, nil
 }
@@ -373,25 +374,35 @@ func checkSymlinksBeforeDotDotForOS(raw, label, goos string) error {
 	return nil
 }
 
+func lstatNonSymlinkDir(path, rawPath, label string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return wrapSkillsError(err, "unable to inspect %s %q: %v", label, prescreens.RedactSecretsInText(rawPath), err)
+	}
+	if fsutil.IsInfoSymlinkOrJunction(info) {
+		return wrapSkillsError(fsutil.ErrSymlinkOrJunction, "%s must not be a symlink or junction: %s", label, rawPath)
+	}
+	if !info.IsDir() {
+		return newSkillsError("%s is not a directory: %s", label, rawPath)
+	}
+	return nil
+}
+
 // validateDirPathNoSymlinkLeaf checks that rawPath does not resolve through a
 // symlink/junction leaf (including `link/`, `link/.`, and `real/link/..` forms)
 // and returns the strictly resolved directory path.
 func validateDirPathNoSymlinkLeaf(rawPath, label string) (string, error) {
 	stripped := stripTrailingDirMarkers(rawPath)
-	if linfo, lerr := os.Lstat(stripped); lerr == nil {
-		if fsutil.IsInfoSymlinkOrJunction(linfo) {
-			return "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "%s must not be a symlink or junction: %s", label, rawPath)
-		}
-		if !linfo.IsDir() {
-			return "", newSkillsError("%s is not a directory: %s", label, rawPath)
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return "", wrapSkillsError(lerr, "unable to inspect %s %q: %v", label, redactSkillsText(rawPath), lerr)
+	if err := lstatNonSymlinkDir(stripped, rawPath, label); err != nil {
+		return "", err
 	}
 
 	resolvedRaw, err := fsutil.ResolveDirStrictCycles(rawPath)
 	if err != nil {
-		return "", wrapSkillsError(err, "invalid %s %q: %v", label, redactSkillsText(rawPath), err)
+		return "", wrapSkillsError(err, "invalid %s %q: %v", label, prescreens.RedactSecretsInText(rawPath), err)
 	}
 
 	if pathHasDotDotSegment(rawPath) {
@@ -399,19 +410,12 @@ func validateDirPathNoSymlinkLeaf(rawPath, label string) (string, error) {
 			return "", err
 		}
 		cleaned := filepath.Clean(stripped)
-		if cinfo, cerr := os.Lstat(cleaned); cerr == nil {
-			if fsutil.IsInfoSymlinkOrJunction(cinfo) {
-				return "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "%s must not be a symlink or junction: %s", label, rawPath)
-			}
-			if !cinfo.IsDir() {
-				return "", newSkillsError("%s is not a directory: %s", label, rawPath)
-			}
-		} else if !errors.Is(cerr, os.ErrNotExist) {
-			return "", wrapSkillsError(cerr, "unable to inspect %s %q: %v", label, redactSkillsText(rawPath), cerr)
+		if err := lstatNonSymlinkDir(cleaned, rawPath, label); err != nil {
+			return "", err
 		}
 		resolvedClean, cerr := fsutil.ResolveDirStrictCycles(cleaned)
 		if cerr != nil {
-			return "", wrapSkillsError(cerr, "invalid %s %q: %v", label, redactSkillsText(rawPath), cerr)
+			return "", wrapSkillsError(cerr, "invalid %s %q: %v", label, prescreens.RedactSecretsInText(rawPath), cerr)
 		}
 		if canonicalPathKey(resolvedRaw) != canonicalPathKey(resolvedClean) {
 			return "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "%s traverses symlink or junction via '..': %s", label, rawPath)
@@ -465,7 +469,7 @@ func openVerifiedSegmentsInRoot(baseDir string, segments []string) (*os.Root, st
 	for _, seg := range segments {
 		if seg == "" || seg == "." || seg == ".." {
 			_ = cur.Close()
-			return nil, "", newSkillsError("invalid store path segment %q under %s", redactSkillsText(seg), redactSkillsText(baseDir))
+			return nil, "", newSkillsError("invalid store path segment %q under %s", prescreens.RedactSecretsInText(seg), prescreens.RedactSecretsInText(baseDir))
 		}
 		nextPath := filepath.Join(curPath, seg)
 		linfo, lerr := cur.Lstat(seg)
@@ -623,7 +627,7 @@ func resolveTailorCacheBaseForStore(opts TailorStoreOptions) (string, error) {
 					envHome = strings.TrimSpace(opts.Env["HOME"])
 				}
 				if envHome == "" {
-					return "", newSkillsError("unable to expand '~' in home directory %q from explicit environment (HOME/USERPROFILE not set)", redactSkillsText(homeRaw))
+					return "", newSkillsError("unable to expand '~' in home directory %q from explicit environment (HOME/USERPROFILE not set)", prescreens.RedactSecretsInText(homeRaw))
 				}
 				if homeRaw == "~" {
 					homeRaw = envHome
@@ -631,7 +635,7 @@ func resolveTailorCacheBaseForStore(opts TailorStoreOptions) (string, error) {
 					homeRaw = filepath.Join(envHome, homeRaw[2:])
 				}
 			} else {
-				return "", newSkillsError("unsupported tilde user expansion in home directory %q under explicit environment", redactSkillsText(homeRaw))
+				return "", newSkillsError("unsupported tilde user expansion in home directory %q under explicit environment", prescreens.RedactSecretsInText(homeRaw))
 			}
 		}
 		return validateCacheBaseDir(osNativeCacheSubdir(homeRaw, plat), "home cache directory")
@@ -654,11 +658,11 @@ func resolveTailorCacheBaseForStore(opts TailorStoreOptions) (string, error) {
 	if rawHome := strings.TrimSpace(opts.HomeDir); rawHome != "" {
 		expanded, expErr := config.ExpandUser(rawHome)
 		if expErr != nil {
-			return "", wrapSkillsError(expErr, "unable to expand home directory %q: %v", redactSkillsText(rawHome), expErr)
+			return "", wrapSkillsError(expErr, "unable to expand home directory %q: %v", prescreens.RedactSecretsInText(rawHome), expErr)
 		}
 		resolved, rerr := fsutil.ResolveDirStrictCycles(expanded)
 		if rerr != nil {
-			return "", wrapSkillsError(rerr, "unable to resolve home directory %q: %v", redactSkillsText(rawHome), rerr)
+			return "", wrapSkillsError(rerr, "unable to resolve home directory %q: %v", prescreens.RedactSecretsInText(rawHome), rerr)
 		}
 		homePath = resolved
 		customHome = realHome == "" || !equalResolvedPathForOS(homePath, realHome, plat)
@@ -749,7 +753,7 @@ func validateCacheBaseDir(raw, label string) (string, error) {
 	}
 	expanded, err := config.ExpandUser(raw)
 	if err != nil {
-		return "", wrapSkillsError(err, "unable to expand %s %q: %v", label, redactSkillsText(raw), err)
+		return "", wrapSkillsError(err, "unable to expand %s %q: %v", label, prescreens.RedactSecretsInText(raw), err)
 	}
 	return validateDirPathNoSymlinkLeaf(expanded, label)
 }
@@ -772,6 +776,29 @@ func rejectSymlinkOrNonDirIfExists(p string) error {
 	return nil
 }
 
+func validateRepoSpecialistsRelDir(rawRepoDir string) (string, error) {
+	repoDir := rawRepoDir
+	if strings.TrimSpace(repoDir) == "" {
+		repoDir = config.DefaultSpecialistsRepoDir
+	}
+	specCheck := config.DefaultSpecialistsConfig()
+	specCheck.RepoDir = repoDir
+	if err := specCheck.Validate(); err != nil {
+		return "", wrapSkillsError(err, "invalid specialists.repo_dir: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+	return specCheck.RepoDir, nil
+}
+
+func splitCleanRelSegments(cleanedRelDir string) []string {
+	segs := make([]string, 0, 4)
+	for _, seg := range strings.Split(cleanedRelDir, "/") {
+		if seg != "" && seg != "." {
+			segs = append(segs, seg)
+		}
+	}
+	return segs
+}
+
 func resolveRepoSpecialistsComponents(repoRoot string, cfg *config.Config) (resolvedRepo, cleanedRepoDir, contained string, err error) {
 	if cfg != nil && cfg.Mode == config.ModeExcluded {
 		return "", "", "", newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
@@ -779,24 +806,18 @@ func resolveRepoSpecialistsComponents(repoRoot string, cfg *config.Config) (reso
 	if cfg == nil || cfg.Mode != config.ModeProject {
 		return "", "", "", newSkillsError("repo specialists storage requires Project Mode (.stewardkit.toml); Global Mode uses external cache only")
 	}
-	repoDir := cfg.Specialists.RepoDir
-	if strings.TrimSpace(repoDir) == "" {
-		repoDir = config.DefaultSpecialistsRepoDir
+	cleanedRepoDir, err = validateRepoSpecialistsRelDir(cfg.Specialists.RepoDir)
+	if err != nil {
+		return "", "", "", err
 	}
-	specCheck := config.DefaultSpecialistsConfig()
-	specCheck.RepoDir = repoDir
-	if err := specCheck.Validate(); err != nil {
-		return "", "", "", wrapSkillsError(err, "invalid specialists.repo_dir: %v", err)
-	}
-	cleanedRepoDir = specCheck.RepoDir
 
 	expandedRepo, err := config.ExpandUser(strings.TrimSpace(repoRoot))
 	if err != nil {
-		return "", "", "", wrapSkillsError(err, "unable to expand repository root %q: %v", redactSkillsText(repoRoot), err)
+		return "", "", "", wrapSkillsError(err, "unable to expand repository root %q: %v", prescreens.RedactSecretsInText(repoRoot), err)
 	}
 	resolvedRepo, err = fsutil.ResolveDirStrictCycles(expandedRepo)
 	if err != nil {
-		return "", "", "", wrapSkillsError(err, "unable to resolve repository directory %q: %v", redactSkillsText(repoRoot), err)
+		return "", "", "", wrapSkillsError(err, "unable to resolve repository directory %q: %v", prescreens.RedactSecretsInText(repoRoot), err)
 	}
 	info, statErr := os.Stat(resolvedRepo)
 	if statErr != nil || !info.IsDir() {
@@ -837,13 +858,7 @@ func openVerifiedRepoStoreRoot(repoRoot string, cfg *config.Config) (*os.Root, s
 	if err != nil {
 		return nil, "", err
 	}
-	var segs []string
-	for _, seg := range strings.Split(cleanedRepoDir, "/") {
-		if seg != "" && seg != "." {
-			segs = append(segs, seg)
-		}
-	}
-	return openVerifiedSegmentsInRoot(resolvedRepo, segs)
+	return openVerifiedSegmentsInRoot(resolvedRepo, splitCleanRelSegments(cleanedRepoDir))
 }
 
 func openVerifiedCacheStoreRoot(opts TailorStoreOptions) (*os.Root, string, error) {
@@ -919,7 +934,7 @@ func resolveEffectiveStorage(opts TailorStoreOptions) (TailoredStorageKind, erro
 		}
 		return TailoredStorageRepo, nil
 	default:
-		return "", newSkillsError("invalid specialists storage %q: must be 'cache' or 'repo'", redactSkillsText(requested))
+		return "", newSkillsError("invalid specialists storage %q: must be 'cache' or 'repo'", prescreens.RedactSecretsInText(requested))
 	}
 }
 
@@ -1074,7 +1089,7 @@ func evaluateTailoredContent(
 	}
 	meta.Domain = slug
 	if expectedDomain != "" && slug != expectedDomain {
-		return finish(meta, FreshnessInvalid, fmt.Sprintf("frontmatter domain %q does not match expected domain %q", redactSkillsText(slug), redactSkillsText(expectedDomain)))
+		return finish(meta, FreshnessInvalid, fmt.Sprintf("frontmatter domain %q does not match expected domain %q", prescreens.RedactSecretsInText(slug), prescreens.RedactSecretsInText(expectedDomain)))
 	}
 	if ver == "" {
 		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'stewardkit_version'")
@@ -1090,7 +1105,7 @@ func evaluateTailoredContent(
 	}
 	genTime, err := time.Parse(time.RFC3339Nano, genRaw)
 	if err != nil {
-		return finish(meta, FreshnessInvalid, fmt.Sprintf("invalid RFC3339 'generated_at' timestamp %q", redactSkillsText(genRaw)))
+		return finish(meta, FreshnessInvalid, fmt.Sprintf("invalid RFC3339 'generated_at' timestamp %q", prescreens.RedactSecretsInText(genRaw)))
 	}
 
 	if live.StewardKitVersion != "" && meta.StewardKitVersion != live.StewardKitVersion {
@@ -1470,6 +1485,24 @@ func ValidateAllTailoredSkillsInStore(
 	}
 	defer rootHandle.Close()
 
+	slugs, warnings, err := readStoreDomainSlugsInOpenRoot(rootHandle, storeDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	records := make([]TailoredSkillValidationRecord, 0, len(slugs))
+	for _, name := range slugs {
+		if rec, exists := validateTailoredSkillInOpenRoot(ctx, rootHandle, storeDir, name, kind, opts, pkt); exists && rec != nil {
+			records = append(records, *rec)
+		}
+	}
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].Domain < records[j].Domain
+	})
+	return records, warnings, nil
+}
+
+func readStoreDomainSlugsInOpenRoot(rootHandle *os.Root, storeDir string) ([]string, []string, error) {
 	dirFile, err := rootHandle.Open(".")
 	if err != nil {
 		return nil, nil, wrapSkillsError(err, "unable to list store directory %s: %v", storeDir, err)
@@ -1487,7 +1520,7 @@ func ValidateAllTailoredSkillsInStore(
 		warnings = append(warnings, fmt.Sprintf("store directory %s exceeds %d entries; listing truncated", storeDir, maxStoreDirEntries))
 	}
 
-	records := make([]TailoredSkillValidationRecord, 0, len(entries))
+	slugs := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") {
@@ -1496,14 +1529,10 @@ func ValidateAllTailoredSkillsInStore(
 		if slug, err := ValidateDomainSlug(name); err != nil || slug != name {
 			continue
 		}
-		if rec, exists := validateTailoredSkillInOpenRoot(ctx, rootHandle, storeDir, name, kind, opts, pkt); exists && rec != nil {
-			records = append(records, *rec)
-		}
+		slugs = append(slugs, name)
 	}
-	sort.Slice(records, func(i, j int) bool {
-		return records[i].Domain < records[j].Domain
-	})
-	return records, warnings, nil
+	sort.Strings(slugs)
+	return slugs, warnings, nil
 }
 
 // ListTailoredSkills lists and evaluates all tailored skills in the repository's active store.
@@ -1526,33 +1555,14 @@ func ListTailoredSkillsWithWarnings(opts TailorStoreOptions, live TailorFingerpr
 	}
 	defer rootHandle.Close()
 
-	dirFile, err := rootHandle.Open(".")
+	slugs, warnings, err := readStoreDomainSlugsInOpenRoot(rootHandle, storeDir)
 	if err != nil {
-		return nil, nil, wrapSkillsError(err, "unable to list store directory %s: %v", storeDir, err)
-	}
-	defer dirFile.Close()
-
-	entries, readErr := dirFile.ReadDir(maxStoreDirEntries + 1)
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return nil, nil, wrapSkillsError(readErr, "unable to list store directory %s: %v", storeDir, readErr)
-	}
-
-	warnings := make([]string, 0)
-	if len(entries) > maxStoreDirEntries {
-		entries = entries[:maxStoreDirEntries]
-		warnings = append(warnings, fmt.Sprintf("store directory %s exceeds %d entries; listing truncated", storeDir, maxStoreDirEntries))
+		return nil, nil, err
 	}
 
 	ttlDays := effectiveTTLDays(opts.Config)
-	records := make([]TailoredSkillRecord, 0, len(entries))
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		if slug, err := ValidateDomainSlug(name); err != nil || slug != name {
-			continue
-		}
+	records := make([]TailoredSkillRecord, 0, len(slugs))
+	for _, name := range slugs {
 		if rec, exists := inspectTailoredSkillInOpenRoot(rootHandle, storeDir, name, live, ttlDays, kind, opts.Now, false); exists {
 			records = append(records, rec)
 		}
@@ -1642,11 +1652,11 @@ func WriteTailoredSkill(opts TailorStoreOptions, domain, content string) (string
 		}
 		expandedRepo, err := config.ExpandUser(strings.TrimSpace(opts.RepoRoot))
 		if err != nil {
-			return "", wrapSkillsError(err, "unable to expand repository root %q: %v", redactSkillsText(opts.RepoRoot), err)
+			return "", wrapSkillsError(err, "unable to expand repository root %q: %v", prescreens.RedactSecretsInText(opts.RepoRoot), err)
 		}
 		resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
 		if err != nil {
-			return "", wrapSkillsError(err, "unable to resolve repository root %q: %v", redactSkillsText(opts.RepoRoot), err)
+			return "", wrapSkillsError(err, "unable to resolve repository root %q: %v", prescreens.RedactSecretsInText(opts.RepoRoot), err)
 		}
 		relRepoDir, err := filepath.Rel(resolvedRepo, repoDirPath)
 		if err != nil {
@@ -1704,18 +1714,18 @@ func verifyExistingRepoDir(repoRoot string) error {
 	}
 	expanded, err := config.ExpandUser(trimmed)
 	if err != nil {
-		return wrapSkillsError(err, "unable to expand repository root %q: %v", redactSkillsText(repoRoot), err)
+		return wrapSkillsError(err, "unable to expand repository root %q: %v", prescreens.RedactSecretsInText(repoRoot), err)
 	}
 	resolved, err := fsutil.ResolveDirStrictCycles(expanded)
 	if err != nil {
-		return wrapSkillsError(err, "unable to resolve repository directory %q: %v", redactSkillsText(repoRoot), err)
+		return wrapSkillsError(err, "unable to resolve repository directory %q: %v", prescreens.RedactSecretsInText(repoRoot), err)
 	}
 	info, statErr := os.Stat(resolved)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return newSkillsError("repository directory does not exist: %s", repoRoot)
 		}
-		return wrapSkillsError(statErr, "unable to inspect repository directory %q: %v", redactSkillsText(repoRoot), statErr)
+		return wrapSkillsError(statErr, "unable to inspect repository directory %q: %v", prescreens.RedactSecretsInText(repoRoot), statErr)
 	}
 	if !info.IsDir() {
 		return newSkillsError("repository path is not a directory: %s", resolved)
@@ -1876,7 +1886,7 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 	}
 	target := strings.ToLower(strings.TrimSpace(opts.Target))
 	if target != "global" && target != "repo" {
-		return nil, newSkillsError("promote target must be 'global' or 'repo' (got %q)", redactSkillsText(opts.Target))
+		return nil, newSkillsError("promote target must be 'global' or 'repo' (got %q)", prescreens.RedactSecretsInText(opts.Target))
 	}
 
 	if target == "repo" {
@@ -1986,11 +1996,11 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 		}
 		expandedRepo, err := config.ExpandUser(strings.TrimSpace(opts.Store.RepoRoot))
 		if err != nil {
-			return nil, wrapSkillsError(err, "unable to expand repository root %q: %v", redactSkillsText(opts.Store.RepoRoot), err)
+			return nil, wrapSkillsError(err, "unable to expand repository root %q: %v", prescreens.RedactSecretsInText(opts.Store.RepoRoot), err)
 		}
 		resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
 		if err != nil {
-			return nil, wrapSkillsError(err, "unable to resolve repository root %q: %v", redactSkillsText(opts.Store.RepoRoot), err)
+			return nil, wrapSkillsError(err, "unable to resolve repository root %q: %v", prescreens.RedactSecretsInText(opts.Store.RepoRoot), err)
 		}
 		relRepoDir, err := filepath.Rel(resolvedRepo, repoDirPath)
 		if err != nil {
@@ -2233,7 +2243,7 @@ func loadPromotionSource(
 		}
 	}
 	if !found {
-		return "", "", "", "", newSkillsError("tailored skill for domain %q not found in %s store", redactSkillsText(slug), kind)
+		return "", "", "", "", newSkillsError("tailored skill for domain %q not found in %s store", prescreens.RedactSecretsInText(slug), kind)
 	}
 	if ParseFrontmatter(text) == nil {
 		return "", "", "", "", newSkillsError("source tailored skill %s has missing or malformed YAML frontmatter", p)

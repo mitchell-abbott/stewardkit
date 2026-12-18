@@ -2,29 +2,26 @@ package detect
 
 import (
 	"context"
-	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
-const maxSkillReadBytes = 65_536
-
-var managedSkillNames = map[string]bool{
-	"steward-init":        true,
-	"steward-orchestrate": true,
-	"steward-sweep":       true,
-	"steward-intent-bar":  true,
-	"steward-simplify":    true,
-}
+var managedSkillNames = func() map[string]bool {
+	m := make(map[string]bool, len(installer.ManagedSkillNames))
+	for _, n := range installer.ManagedSkillNames {
+		m[strings.ToLower(strings.TrimSpace(n))] = true
+	}
+	return m
+}()
 
 func splitLinesNoEOL(s string) []string {
 	if s == "" {
@@ -53,10 +50,6 @@ func splitLinesNoEOL(s string) []string {
 func dirExistsSafe(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && info.IsDir()
-}
-
-func defaultDetectInstalledHarnesses(opts config.ResolveOptions) ([]string, error) {
-	return harnesses.DetectGlobalHarnesses(opts)
 }
 
 // defaultCountSpecialistSkills mirrors `skills.discover_skills(include_managed=False)`.
@@ -136,12 +129,12 @@ func defaultCountSpecialistSkills(ctx context.Context, repoRoot string, opts con
 		if seenCanonical[key] {
 			return
 		}
-		text, ok := readSkillTextBounded(canonical)
-		if !ok {
+		text, readWarn := skills.ReadSkillTextBounded(canonical)
+		if readWarn != "" {
 			return
 		}
 		name := dirName
-		if fm := parseSkillFrontmatter(text); fm != nil {
+		if fm := skills.ParseFrontmatter(text); fm != nil {
 			if rawName := strings.TrimSpace(fm["name"]); rawName != "" {
 				name = rawName
 			}
@@ -160,6 +153,32 @@ func defaultCountSpecialistSkills(ctx context.Context, repoRoot string, opts con
 		return cand
 	}
 
+	var scanSkillDir func(dir string, descend bool)
+	scanSkillDir = func(dir string, descend bool) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") || managedSkillNames[name] {
+				continue
+			}
+			entryPath := filepath.Join(dir, name)
+			if !validateDirEntry(entryPath) {
+				continue
+			}
+			if skillMD := probeSkillMD(entryPath); skillMD != "" {
+				inspectSkillMD(skillMD, name)
+				continue
+			}
+			if descend {
+				scanSkillDir(entryPath, false)
+			}
+		}
+	}
+
 	for _, hid := range harnessesToScan {
 		spec, ok := harnesses.Lookup(hid)
 		if !ok {
@@ -170,308 +189,16 @@ func defaultCountSpecialistSkills(ctx context.Context, repoRoot string, opts con
 			return 0, err
 		}
 		for _, sdir := range dirs.SpecialistSkillDirs {
-			isLink, err := fsutil.IsSymlinkOrJunction(sdir)
-			if err != nil {
-				continue
-			}
-			if isLink {
-				if _, err := fsutil.ResolvePathStrictCycles(sdir); err != nil {
-					continue
-				}
-				if _, err := os.Stat(sdir); err != nil {
-					continue
-				}
-			}
-			if !dirExistsSafe(sdir) {
+			if !validateDirEntry(sdir) {
 				continue
 			}
 			resolvedSdir, err := fsutil.ResolveDirStrictCycles(sdir)
 			if err != nil {
 				continue
 			}
-			children, err := os.ReadDir(resolvedSdir)
-			if err != nil {
-				continue
-			}
-			sort.Slice(children, func(i, j int) bool { return children[i].Name() < children[j].Name() })
-			for _, child := range children {
-				cname := child.Name()
-				if strings.HasPrefix(cname, ".") || managedSkillNames[cname] {
-					continue
-				}
-				childPath := filepath.Join(resolvedSdir, cname)
-				if !validateDirEntry(childPath) {
-					continue
-				}
-				if flatMD := probeSkillMD(childPath); flatMD != "" {
-					inspectSkillMD(flatMD, cname)
-					continue
-				}
-				grandchildren, err := os.ReadDir(childPath)
-				if err != nil {
-					continue
-				}
-				sort.Slice(grandchildren, func(i, j int) bool { return grandchildren[i].Name() < grandchildren[j].Name() })
-				for _, gc := range grandchildren {
-					gname := gc.Name()
-					if strings.HasPrefix(gname, ".") || managedSkillNames[gname] {
-						continue
-					}
-					gcPath := filepath.Join(childPath, gname)
-					if !validateDirEntry(gcPath) {
-						continue
-					}
-					if nestedMD := probeSkillMD(gcPath); nestedMD != "" {
-						inspectSkillMD(nestedMD, gname)
-					}
-				}
-			}
+			scanSkillDir(resolvedSdir, true)
 		}
 	}
 
 	return len(seenCanonical), nil
-}
-
-// isTruncatedUTF8Tail reports whether tail (1..3 bytes) is a valid incomplete
-// leading RFC 3629 UTF-8 byte sequence (1:1 parity with skills._is_truncated_utf8_tail).
-func isTruncatedUTF8Tail(tail []byte) bool {
-	n := len(tail)
-	if n < 1 || n > 3 {
-		return false
-	}
-	lead := tail[0]
-	var expected int
-	switch {
-	case lead >= 0xC2 && lead <= 0xDF:
-		expected = 2
-	case lead >= 0xE0 && lead <= 0xEF:
-		expected = 3
-	case lead >= 0xF0 && lead <= 0xF4:
-		expected = 4
-	default:
-		return false
-	}
-	if n >= expected {
-		return false
-	}
-	for _, b := range tail[1:] {
-		if b < 0x80 || b > 0xBF {
-			return false
-		}
-	}
-	if n >= 2 {
-		b1 := tail[1]
-		if lead == 0xE0 && b1 < 0xA0 {
-			return false
-		}
-		if lead == 0xED && b1 > 0x9F {
-			return false
-		}
-		if lead == 0xF0 && b1 < 0x90 {
-			return false
-		}
-		if lead == 0xF4 && b1 > 0x8F {
-			return false
-		}
-	}
-	return true
-}
-
-// readSkillTextBounded opens a canonical regular file non-blocking in a single open
-// via fsutil.OpenInRoot and reads at most maxSkillReadBytes+1 bytes. Only when the
-// file exceeds maxSkillReadBytes (genuine boundary truncation) may a trailing 1..3
-// byte incomplete RFC 3629 UTF-8 sequence be trimmed; short or corrupted UTF-8 files
-// are strictly rejected.
-func readSkillTextBounded(canonical string) (string, bool) {
-	parent := filepath.Dir(canonical)
-	base := filepath.Base(canonical)
-	f, err := fsutil.OpenInRoot(parent, base)
-	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(f, maxSkillReadBytes+1))
-	if err != nil {
-		return "", false
-	}
-
-	truncated := len(raw) > maxSkillReadBytes
-	data := raw
-	if truncated {
-		data = raw[:maxSkillReadBytes]
-	}
-	if utf8.Valid(data) {
-		return string(data), true
-	}
-	if !truncated {
-		return "", false
-	}
-	for trim := 1; trim <= 3 && trim <= len(data); trim++ {
-		prefix := data[:len(data)-trim]
-		tail := data[len(data)-trim:]
-		if isTruncatedUTF8Tail(tail) && utf8.Valid(prefix) {
-			return string(prefix), true
-		}
-	}
-	return "", false
-}
-
-func parseSkillFrontmatter(text string) map[string]string {
-	cleaned := strings.TrimPrefix(text, "\ufeff")
-	lines := splitLinesNoEOL(cleaned)
-	if len(lines) == 0 || strings.TrimRight(lines[0], " \t") != "---" {
-		return nil
-	}
-	endIdx := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimRight(lines[i], " \t") == "---" {
-			endIdx = i
-			break
-		}
-	}
-	if endIdx < 0 {
-		return nil
-	}
-	data := make(map[string]string)
-	var currentKey, blockStyle string
-	var blockLines []string
-	var contParts []string
-
-	flushBlock := func() {
-		if currentKey != "" && blockStyle != "" {
-			data[currentKey] = finalizeBlockScalar(blockLines, blockStyle)
-		}
-		blockStyle = ""
-		blockLines = nil
-	}
-
-	flushCont := func() {
-		if currentKey != "" && len(contParts) > 0 {
-			data[currentKey] = strings.TrimSpace(strings.Join(contParts, " "))
-		}
-		contParts = nil
-	}
-
-	for _, raw := range lines[1:endIdx] {
-		isIndented := strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")
-		if blockStyle != "" {
-			if strings.TrimSpace(raw) == "" || isIndented {
-				blockLines = append(blockLines, raw)
-				continue
-			}
-			flushBlock()
-		}
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if isIndented && currentKey != "" {
-			if len(contParts) == 0 && data[currentKey] != "" {
-				contParts = append(contParts, data[currentKey])
-			}
-			contParts = append(contParts, trimmed)
-			continue
-		}
-		flushCont()
-		colonIdx := strings.IndexByte(raw, ':')
-		if colonIdx < 0 {
-			return nil
-		}
-		key := strings.TrimSpace(raw[:colonIdx])
-		if key == "" {
-			return nil
-		}
-		val := strings.TrimSpace(raw[colonIdx+1:])
-		if val == ">" || val == ">-" || val == ">+" {
-			data[key] = ""
-			currentKey = key
-			blockStyle = "folded"
-			blockLines = nil
-			continue
-		}
-		if val == "|" || val == "|-" || val == "|+" {
-			data[key] = ""
-			currentKey = key
-			blockStyle = "literal"
-			blockLines = nil
-			continue
-		}
-		data[key] = unquoteYAMLScalar(val)
-		currentKey = key
-	}
-	flushBlock()
-	flushCont()
-	return data
-}
-
-func unquoteYAMLScalar(val string) string {
-	if len(val) >= 2 && val[0] == val[len(val)-1] {
-		if val[0] == '\'' {
-			inner := val[1 : len(val)-1]
-			if strings.Contains(strings.ReplaceAll(inner, "''", ""), "'") {
-				return val
-			}
-			return strings.ReplaceAll(inner, "''", "'")
-		}
-		if val[0] == '"' {
-			var decoded string
-			if err := json.Unmarshal([]byte(val), &decoded); err == nil {
-				return decoded
-			}
-			return val[1 : len(val)-1]
-		}
-	}
-	return val
-}
-
-func finalizeBlockScalar(lines []string, style string) string {
-	end := len(lines)
-	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
-		end--
-	}
-	trimmed := lines[:end]
-	if len(trimmed) == 0 {
-		return ""
-	}
-	if style == "literal" {
-		minIndent := -1
-		for _, line := range trimmed {
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
-			indent := len(line) - len(strings.TrimLeft(line, " \t"))
-			if minIndent < 0 || indent < minIndent {
-				minIndent = indent
-			}
-		}
-		if minIndent < 0 {
-			return ""
-		}
-		dedented := make([]string, len(trimmed))
-		for i, line := range trimmed {
-			if len(line) >= minIndent {
-				dedented[i] = line[minIndent:]
-			}
-		}
-		return strings.Trim(strings.Join(dedented, "\n"), "\n")
-	}
-
-	var paragraphs []string
-	var cur []string
-	for _, line := range trimmed {
-		s := strings.TrimSpace(line)
-		if s == "" {
-			if len(cur) > 0 {
-				paragraphs = append(paragraphs, strings.Join(cur, " "))
-				cur = nil
-			}
-		} else {
-			cur = append(cur, s)
-		}
-	}
-	if len(cur) > 0 {
-		paragraphs = append(paragraphs, strings.Join(cur, " "))
-	}
-	return strings.Join(paragraphs, "\n")
 }

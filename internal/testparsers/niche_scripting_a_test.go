@@ -16,12 +16,7 @@ import (
 func nsaWriteFile(t *testing.T, dir, rel, content string) string {
 	t.Helper()
 	full := filepath.Join(dir, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", full, err)
-	}
-	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-		t.Fatalf("write %s: %v", full, err)
-	}
+	seiWriteFile(t, full, content)
 	return full
 }
 
@@ -891,17 +886,7 @@ func TestNSASymlinkAndOversizedFileGuards(t *testing.T) {
 
 	// 2. Oversized file (> MaxParserReadBytes = 10 MiB) rejection
 	oversized := filepath.Join(tmp, "oversized_test.cpp")
-	f, err := os.Create(oversized)
-	if err != nil {
-		t.Fatalf("create oversized: %v", err)
-	}
-	if err := f.Truncate(MaxParserReadBytes + 1); err != nil {
-		_ = f.Close()
-		t.Fatalf("truncate oversized: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("close oversized: %v", err)
-	}
+	tpCreateOversizedFile(t, oversized)
 	for _, tc := range cases {
 		if _, err := tc.discover(oversized); !errors.Is(err, fsutil.ErrFileTooLarge) {
 			t.Errorf("%s Discover*(oversized) err = %v, want ErrFileTooLarge", tc.name, err)

@@ -14,7 +14,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -351,6 +353,52 @@ func (a *App) emitError(command string, err error, asJSON bool) error {
 	return &exitError{code: 1, reported: true, err: err}
 }
 
+func statusExitError(ok bool) error {
+	if !ok {
+		return &exitError{code: 1, reported: true}
+	}
+	return nil
+}
+
+func (a *App) emitCommandJSON(command string, payload any) error {
+	if err := emitJSON(a.Stdout, payload); err != nil {
+		return a.emitError(command, err, false)
+	}
+	return nil
+}
+
+func (a *App) emitCommandJSONStatus(command string, payload any, ok bool) error {
+	if err := a.emitCommandJSON(command, payload); err != nil {
+		return err
+	}
+	return statusExitError(ok)
+}
+
+func redactedCheckRows(list []checks.CheckResult, extraCap int) [][3]string {
+	rows := make([][3]string, 0, len(list)+extraCap)
+	for _, c := range list {
+		rows = append(rows, [3]string{c.Status, c.Name, prescreens.RedactSecretsInText(c.Detail)})
+	}
+	return rows
+}
+
+func newParentCommand(use, short string, subcommands ...*cobra.Command) *cobra.Command {
+	names := make([]string, 0, len(subcommands))
+	for _, sub := range subcommands {
+		names = append(names, sub.Name())
+	}
+	cmd := &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return fmt.Errorf("missing subcommand for %s (available: %s)", use, strings.Join(names, ", "))
+		},
+	}
+	cmd.AddCommand(subcommands...)
+	return cmd
+}
+
 func printTable(w io.Writer, rows [][3]string) {
 	if len(rows) == 0 {
 		return
@@ -421,5 +469,160 @@ func formatConfigValue(v any) string {
 		return val
 	default:
 		return fmt.Sprintf("%v", val)
+	}
+}
+
+func resolveRepoArg(args []string) string {
+	if len(args) == 1 {
+		return args[0]
+	}
+	return "."
+}
+
+func resolveRepoRoot(args []string) (string, error) {
+	return config.FindRepoRoot(resolveRepoArg(args))
+}
+
+func resolveRepoArgAndHome(args []string, homeFlag string) (repoArg, homeDir string, err error) {
+	homeDir, err = resolveHomeFlag(homeFlag)
+	if err != nil {
+		return "", "", err
+	}
+	return resolveRepoArg(args), homeDir, nil
+}
+
+func resolveHomeAndRepoFromArg(repoArg, homeFlag string) (homeDir, repo string, err error) {
+	homeDir, err = resolveHomeFlag(homeFlag)
+	if err != nil {
+		return "", "", err
+	}
+	repo, err = config.FindRepoRoot(repoArg)
+	if err != nil {
+		return "", "", err
+	}
+	return homeDir, repo, nil
+}
+
+func resolveHomeAndRepo(args []string, homeFlag string) (homeDir, repo string, err error) {
+	return resolveHomeAndRepoFromArg(resolveRepoArg(args), homeFlag)
+}
+
+type homeJSONFlags struct {
+	home   string
+	asJSON bool
+}
+
+func (f *homeJSONFlags) bind(flags *pflag.FlagSet, jsonUsage string) {
+	flags.StringVar(&f.home, "home", "", "Override user home directory.")
+	flags.BoolVar(&f.asJSON, "json", false, jsonUsage)
+}
+
+func bindDryRunFlag(flags *pflag.FlagSet, dst *bool, usage string) {
+	if usage == "" {
+		usage = "Preview without writing."
+	}
+	flags.BoolVar(dst, "dry-run", false, usage)
+}
+
+type dryRunJSONFlags struct {
+	dryRun bool
+	asJSON bool
+}
+
+func (f *dryRunJSONFlags) bind(flags *pflag.FlagSet, dryRunUsage, jsonUsage string) {
+	bindDryRunFlag(flags, &f.dryRun, dryRunUsage)
+	flags.BoolVar(&f.asJSON, "json", false, jsonUsage)
+}
+
+type dryRunHomeJSONFlags struct {
+	dryRun bool
+	homeJSONFlags
+}
+
+func (f *dryRunHomeJSONFlags) bind(flags *pflag.FlagSet, dryRunUsage, jsonUsage string) {
+	bindDryRunFlag(flags, &f.dryRun, dryRunUsage)
+	f.homeJSONFlags.bind(flags, jsonUsage)
+}
+
+func (a *App) newRepoCommand(
+	use, short, errName string,
+	asJSON *bool,
+	run func(cmd *cobra.Command, repo string) error,
+) *cobra.Command {
+	return &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			repo, err := resolveRepoRoot(args)
+			if err != nil {
+				return a.emitError(errName, err, *asJSON)
+			}
+			return run(cmd, repo)
+		},
+	}
+}
+
+func (a *App) newResolvedPairCommand(
+	use, short, errName string,
+	common *homeJSONFlags,
+	resolve func(args []string, homeFlag string) (string, string, error),
+	run func(cmd *cobra.Command, first, second string) error,
+) *cobra.Command {
+	return &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			first, second, err := resolve(args, common.home)
+			if err != nil {
+				return a.emitError(errName, err, common.asJSON)
+			}
+			return run(cmd, first, second)
+		},
+	}
+}
+
+func (a *App) newRepoHomeCommand(
+	use, short, errName string,
+	common *homeJSONFlags,
+	run func(cmd *cobra.Command, homeDir, repo string) error,
+) *cobra.Command {
+	return a.newResolvedPairCommand(use, short, errName, common, resolveHomeAndRepo, run)
+}
+
+func (a *App) newRepoArgHomeCommand(
+	use, short, errName string,
+	common *homeJSONFlags,
+	run func(cmd *cobra.Command, repoArg, homeDir string) error,
+) *cobra.Command {
+	return a.newResolvedPairCommand(use, short, errName, common, resolveRepoArgAndHome, run)
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func applyChangedFlag[T any](flags *pflag.FlagSet, name string, val T, dst **T) {
+	if flags.Changed(name) {
+		v := val
+		*dst = &v
+	}
+}
+
+func applyChangedInvertedBool(flags *pflag.FlagSet, name string, val bool, dst **bool) {
+	applyChangedFlag(flags, name, !val, dst)
+}
+
+func applyChangedBoolPair(flags *pflag.FlagSet, posName string, posVal bool, negName string, negVal bool, dst **bool) {
+	if flags.Changed(posName) {
+		v := posVal
+		*dst = &v
+	} else if flags.Changed(negName) {
+		v := !negVal
+		*dst = &v
 	}
 }

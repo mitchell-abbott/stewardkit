@@ -6,7 +6,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 )
@@ -37,14 +36,5 @@ func TestDiscoverSkillsSkipsRealFIFOWithoutBlocking(t *testing.T) {
 	if len(inv.Skills) != 1 || inv.Skills[0].Name != "healthy" {
 		t.Fatalf("expected only healthy skill, got %+v", inv.Skills)
 	}
-	foundWarn := false
-	for _, w := range inv.Warnings {
-		if strings.Contains(w, "real-fifo") && strings.Contains(w, "non-regular") {
-			foundWarn = true
-			break
-		}
-	}
-	if !foundWarn {
-		t.Fatalf("expected non-regular warning for real-fifo, got %v", inv.Warnings)
-	}
+	assertWarningContainsAll(t, inv.Warnings, "non-regular real-fifo", "real-fifo", "non-regular")
 }

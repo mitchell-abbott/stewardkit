@@ -1,17 +1,18 @@
 ---
 name: steward-simplify
 description: >-
-  Executes Tier 2 lossless code simplification and deduplication: deterministic
-  sweep-prep --simplify analysis across 27 languages and 9 companion formats,
-  read-only refactoring discovery, independent Rule-of-Three triage, owner plan
-  check-in, pre/post test proof, and mandatory frozen steward-sweep.
+  Executes Tier 2 lossless code simplification and deduplication (automatic in
+  steward-sweep when simplify.auto_sweep = true, or on-demand via sweep-prep
+  --simplify / --scope / --baseline across 27 languages and 9 companion
+  formats): read-only refactoring discovery, independent Rule-of-Three triage,
+  owner plan check-in, pre/post test proof, and mandatory frozen steward-sweep.
 ---
 
 # Lossless Code Simplification & Deduplication
 
 ## When to use
 
-Use for opt-in **Tier 2** behavior-preserving simplification and deduplication: diff-scoped pre-PR polish on an active feature branch (`--simplify`), scoped subsystem cleanup (`--simplify --scope <path> [--scope <path>...]`), or chunked whole-repo cleanup (`--simplify --baseline`). Never mix feature additions or bug fixes into a simplification pass. Read `.stewardkit.toml` (+ valid user/local overrides) first (`[stewardkit.simplify]` stays locked out of `.stewardkit.local.toml` and is Global-only in user config).
+Diff-scoped **Tier 2** lossless simplification and deduplication triggers **automatically** as a first-class pass inside `steward-sweep` whenever `[stewardkit.simplify].auto_sweep = true` (profile-aware default: `true` in `standard`/`strict`, `false` in `light`; locked out of `.stewardkit.local.toml`, Global-only in user config; backfilled via `stewardkit sync --backfill-config` and `stewardkit user-config backfill`). Invoke this skill directly with `stewardkit sweep-prep --simplify [--scope <path>... | --baseline]` for on-demand diff-scoped polish (including overriding `auto_sweep = false`), scoped subsystem cleanup (`--scope <path>`), or chunked whole-repo cleanup (`--baseline`). `--scope` and `--baseline` require explicit Owner Plan Check-In (`owner_checkin_required = true`), while diff-scoped runs keep `owner_checkin_required = false`. Never mix feature additions or bug fixes into a dedicated simplification pass. Read `.stewardkit.toml` (+ valid user/local overrides) first.
 - **Global Mode (no `.stewardkit.toml`):** Zero-footprint (never create `.stewardkit.toml`, `.stewardkit/specialists/`, `docs/findings.md`, or `docs/nits/`), infer default branch (`origin/HEAD` -> `main`/`master`; skip git in non-git dirs), keep findings/nits in chat (or external state dir if `projectless.state_mode = "external"`), and stay silent when `mode = "excluded"`.
 
 Related: `steward-sweep`, `steward-orchestrate`, `steward-intent-bar`, `steward-init`.
@@ -27,7 +28,7 @@ Scale ceremony to `[stewardkit].profile`:
 ### Pre-Flight: Branch & Deterministic Analysis
 
 1. **Branch first:** work on a feature branch (e.g., `refactor/<scope>`, never `git.default_branch`; delegate git ops to a matched `git-workflow` specialist when subagents are active, inline under `single-agent`/fallback).
-2. **Run deterministic analysis:** execute **`stewardkit sweep-prep --simplify [--scope <path> [--scope <path>...] | --baseline] [--out <scratchpad>]`** (mutually exclusive with `--pre-commit`; `--scope` requires `--simplify` and cannot combine with `--baseline` or `--prev-sha`; optional `--base`, `--max-bytes` with `--baseline`, `--run-tests`, `--no-skills`, `--json`):
+2. **Run deterministic analysis:** in standard diff-scoped sweeps, `stewardkit sweep-prep` runs this analysis automatically when `simplify.auto_sweep = true` (setting `simplify_enabled = true`, `simplify_required = true`, and `simplify_triggers` whenever candidates exist); for on-demand, scoped, or whole-repo cleanup (or to override `auto_sweep = false`), execute **`stewardkit sweep-prep --simplify [--scope <path> [--scope <path>...] | --baseline] [--out <scratchpad>]`** (mutually exclusive with `--pre-commit`; `--scope` requires `--simplify` and cannot combine with `--baseline` or `--prev-sha`; optional `--base`, `--max-bytes` with `--baseline`, `--run-tests`, `--no-skills`, `--json`):
    - Runs 4 pure-Go deterministic detectors across all **27 canonical languages** and **9 companion format families** (honoring `[stewardkit.simplify]` thresholds, `ignore_globs`, and `bar.exempt_review_files`):
      1. **Ranked Type-1/Type-2 clone clusters** (`### Ranked Clone Clusters`)
      2. **Structural complexity hotspots** (`### Structural Complexity Hotspots`)
@@ -80,7 +81,7 @@ Scale ceremony to `[stewardkit].profile`:
 
 ## Verification
 
-1. Work lives on a feature branch (never `git.default_branch`), and `stewardkit sweep-prep --simplify` ran deterministically with Owner Plan Check-In approved for `--scope` or `--baseline`.
+1. Work lives on a feature branch (never `git.default_branch`), and deterministic simplification analysis ran via automatic `stewardkit sweep-prep` (`simplify.auto_sweep = true`, `owner_checkin_required = false`) or explicit `stewardkit sweep-prep --simplify` (with Owner Plan Check-In approved for `--scope` or `--baseline`).
 2. Read-only discovery bound a matched `refactoring` specialist (`Loaded skill: ...` or `[tailored]`) and independent triage (`profile != light`) bound a distinct `triage` specialist (or dedicated single-agent hats without fabricating delegation), enforcing Lossless Invariants, Rule-of-Three, and zero-caller verification.
 3. Identical pre-refactor and post-refactor test runs are green, `stewardkit check-bar` passes, and `stewardkit check-tests` passes when `bar.require_tests_doc_parity = true`.
 4. The refactored diff cleared a full frozen `steward-sweep` with **0 kept findings** (including Round 2+ pre-commit Fix-Verification Triage if fixes occurred), passed `stewardkit check-delivery`, and completed `stewardkit cleanup`.

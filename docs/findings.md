@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Completed (Dec 18, 2026, 12:23 AM CST) | Round 3 post-CI Windows CRLF fingerprint fix (21924c3) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), and Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #292. |
+| `feat/simplify-auto-sweep-and-cleanup` | — | Completed (Dec 18, 2026, 3:44 PM CST) | Round 4 post-CI Windows speedup (c3899cf: CheckFoldedGitBarGatesWithResolvedGit eliminating 6-7 redundant git spawns per PrepareSweep + parallel CLI mode subtests + collapsed-monorepo regression coverage) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low), and Fresh Performance Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #297. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -23,11 +23,15 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `DG-R1-5` | Keep | Safety bypass | Fixed | R1-5 (SEC-5, Low) — Tightened all four AST security-invariant checks in internal/cli/security_invariants_contract_test.go (slice-literal spreads and git executable variables, internal/skills %q and ModeExcluded coverage plus Truncate*/PythonReprString recursion, and strings.Replace/strings.NewReplacer backslash checks) in Round 2. |
 | `DG-R1-6` | Keep | Wrong docs | Fixed | R1-6 (CR-2, Medium) — Updated docs/how-it-works.md (TestSecurityAndGitInvariantsContract) to match the exact four AST checks and package scopes in Round 2. |
 | `DG-R1-7` | Keep | Wrong docs | Fixed | R1-7 (CR-3, Low) — Updated docs/tests.md (TestCheckProtectedFilesGate, TestSecurityAndGitInvariantsContract, TestSkillsMissingSubcommandListsAllSix, TestSkillsTailorRound2CLIRegressions) to reflect added subtests and sync-metadata coverage in Round 2. |
+| `AS-R1-1` | Keep | Bug / Performance regression | Fixed | PERF-1 (High) + PERF-2 (Medium) — Added scope-seeded streaming clone clustering in prescreens.ScanRepoDedupClustersWithOptions (preventing 200-cluster starvation and untouched-partition RAM retention on diff/scoped sweeps) and fused dedup_prescreen + simplify onto one single os.Root walk in PrepareSweep, with pinning regression tests. |
+| `AS-R1-2` | Keep | Wrong docs | Fixed | CR-1 (Medium) — Aligned stale dedup_prescreen routing prose in skills/steward-intent-bar/SKILL.md, docs/configuration.md, and docs/how-it-works.md with simplify.auto_sweep = true escalation (Intent 1.27). |
+| `AS-R1-3` | Keep | Bug / Config-Matrix Parity | Fixed | CR-2 (Low) — Branched sweep-prep rendered ## Simplification Trigger, ## Per-Task Focus Overlay, and light-profile advisories across orchestration_mode (single-agent vs subagents/auto) x profile (light vs standard/strict), with pinning tests. |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/simplify-auto-sweep-and-cleanup` | — | Dec 18, 2026, 3:44 PM CST | — | Round 4 post-CI Windows speedup (c3899cf: CheckFoldedGitBarGatesWithResolvedGit eliminating 6-7 redundant git spawns per PrepareSweep + parallel CLI mode subtests + collapsed-monorepo regression coverage) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low), and Fresh Performance Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #297. |
 | `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Dec 18, 2026, 12:23 AM CST | — | Round 3 post-CI Windows CRLF fingerprint fix (21924c3) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), and Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #292. |
 | `feat/enforce-specialist-generated-at-rule` | Dec 17, 2026, 10:14 PM CST | Dec 17, 2026, 10:56 PM CST | `cad1796` | Complete (Round 3 DOUBLE-CLEAN on 2daa02d; Security 0/0/0/0, Performance 0/0/0/0, Code 0 Bar findings); merged into `release/next` (PR #286) at `cad1796`. |
 | `release/v1.2.1` | Dec 17, 2026, 9:51 PM CST | Dec 17, 2026, 9:58 PM CST | `5db9e41` | Cut and published `v1.2.1` cleanly via `.github/workflows/release.yml` (7/7 jobs green — all 6 static binaries, SHA-256 `checksums.txt`, SLSA attestations, Homebrew tap, GitHub Release, `main` promotion, and all 11 repo-stored specialists bumped to `1.2.1`) after clearing the mandatory `v1.2.1` Pre-Release Security Audit Gate (`0 Critical \| 0 High \| 0 Medium \| 0 Low` on `d22ee67`). |
